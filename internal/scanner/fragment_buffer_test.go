@@ -1159,9 +1159,13 @@ func TestFragmentBuffer_SinglePassAndCardWhitespaceParity(t *testing.T) {
 		}
 		joined := "plain-a-plain-b"
 		nonCardKey := fragmentCleanKey{scanner: sc, stream: "s1", continuity: "c1", cardText: false}
+		cardKey := fragmentCleanKey{scanner: sc, stream: "s1", continuity: "c1", cardText: true}
 		memo.store(nonCardKey, joined)
 		if got := scanOneFragmentContinuityView(context.Background(), sc, frags, memo, "s1", false); len(got) != 0 {
 			t.Fatalf("unexpected matches on clean partial-memo scan: %+v", got)
+		}
+		if !memo.lookup(cardKey, joined) {
+			t.Fatal("expected unmemoized card view to be scanned and memoized")
 		}
 		// Calling scanFragmentViewPrepared directly on an already-memoized view returns nil immediately.
 		if got := scanFragmentViewPrepared(context.Background(), sc, frags, fragmentScanView{memo: memo, stream: "s1"}, joined, nil, false); got != nil {
