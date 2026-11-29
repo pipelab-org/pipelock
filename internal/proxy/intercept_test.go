@@ -852,18 +852,22 @@ func interceptAndRequestWithProxy(
 	})
 	t.Cleanup(func() { _ = tlsConn.Close() })
 
-	if cfg.FlightRecorder.RequireReceipts {
-		req.Close = true
+	waitForReceipts := shouldWaitForInterceptReceipts(cfg, proxy, req)
+	sendReq := req
+	if waitForReceipts {
+		reqCopy := *req
+		reqCopy.Close = true
+		sendReq = &reqCopy
 	}
-	if err := req.Write(tlsConn); err != nil {
+	if err := sendReq.Write(tlsConn); err != nil {
 		t.Fatalf("write request: %v", err)
 	}
 
-	resp, err := http.ReadResponse(bufio.NewReader(tlsConn), req)
+	resp, err := http.ReadResponse(bufio.NewReader(tlsConn), sendReq)
 	if err != nil {
 		t.Fatalf("read response: %v", err)
 	}
-	if cfg.FlightRecorder.RequireReceipts {
+	if waitForReceipts && resp.StatusCode != http.StatusSwitchingProtocols {
 		waitForInterceptReceipts(t, resp, clientConn, done)
 	}
 	t.Cleanup(func() { _ = resp.Body.Close() })
@@ -919,7 +923,9 @@ func interceptAndRequestWithRecorder(t *testing.T, opts interceptRequestOptions)
 
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
+	done := make(chan struct{})
 	go func() {
+		defer close(done)
 		_ = interceptTunnel(ctx, proxyConn, &InterceptContext{
 			TargetHost:    host,
 			TargetPort:    port,
@@ -945,16 +951,26 @@ func interceptAndRequestWithRecorder(t *testing.T, opts interceptRequestOptions)
 	})
 	t.Cleanup(func() { _ = tlsConn.Close() })
 
-	if err := opts.Request.Write(tlsConn); err != nil {
+	waitForReceipts := shouldWaitForInterceptReceipts(opts.Config, opts.Proxy, opts.Request)
+	sendReq := opts.Request
+	if waitForReceipts {
+		reqCopy := *opts.Request
+		reqCopy.Close = true
+		sendReq = &reqCopy
+	}
+	if err := sendReq.Write(tlsConn); err != nil {
 		t.Fatalf("write request: %v", err)
 	}
 
-	resp, err := http.ReadResponse(bufio.NewReader(tlsConn), opts.Request)
+	resp, err := http.ReadResponse(bufio.NewReader(tlsConn), sendReq)
 	if err != nil {
 		if opts.AllowIncompleteResponse {
 			return nil
 		}
 		t.Fatalf("read response: %v", err)
+	}
+	if waitForReceipts && resp.StatusCode != http.StatusSwitchingProtocols {
+		waitForInterceptReceipts(t, resp, clientConn, done)
 	}
 	t.Cleanup(func() { _ = resp.Body.Close() })
 	return resp
@@ -3974,23 +3990,34 @@ func interceptWithRTResult(
 	})
 	t.Cleanup(func() { _ = tlsConn.Close() })
 
-	if cfg.FlightRecorder.RequireReceipts {
+	waitForReceipts := shouldWaitForInterceptReceipts(cfg, ic.Proxy, req)
+	sendReq := req
+	if waitForReceipts {
 		// This helper serves one request. Let the server close after outcome
 		// emission so an EOF reader need not close during the final flush.
-		req.Close = true
+		reqCopy := *req
+		reqCopy.Close = true
+		sendReq = &reqCopy
 	}
-	if err := req.Write(tlsConn); err != nil {
+	if err := sendReq.Write(tlsConn); err != nil {
 		t.Fatalf("write request: %v", err)
 	}
-	resp, err := http.ReadResponse(bufio.NewReader(tlsConn), req)
+	resp, err := http.ReadResponse(bufio.NewReader(tlsConn), sendReq)
 	if err != nil {
 		return nil, err
 	}
-	if cfg.FlightRecorder.RequireReceipts {
+	if waitForReceipts && resp.StatusCode != http.StatusSwitchingProtocols {
 		waitForInterceptReceipts(t, resp, clientConn, done)
 	}
 	t.Cleanup(func() { _ = resp.Body.Close() })
 	return resp, nil
+}
+
+func shouldWaitForInterceptReceipts(cfg *config.Config, p *Proxy, req *http.Request) bool {
+	if req != nil && req.Header.Get("Upgrade") != "" {
+		return false
+	}
+	return (cfg != nil && cfg.FlightRecorder.RequireReceipts) || (p != nil && p.v3ReceiptsEnabled())
 }
 
 // Receipt-inspection tests wait for storage separately from HTTP delivery.
