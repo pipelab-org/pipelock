@@ -6130,6 +6130,14 @@ func (c *Config) validateTaint() error {
 	if err := validateMCPServerNameList(c.Taint.TrustedMCPServers, "taint.trusted_mcp_servers"); err != nil {
 		return err
 	}
+	if err := validateMCPServerNameList(c.Taint.ExternalMCPServers, "taint.external_mcp_servers"); err != nil {
+		return err
+	}
+	for _, name := range c.Taint.ExternalMCPServers {
+		if c.TaintTrustsMCPServer(name) {
+			return fmt.Errorf("MCP server %q appears in both taint.trusted_mcp_servers and taint.external_mcp_servers", name)
+		}
+	}
 	if err := validatePathGlobs(c.Taint.ProtectedPaths, "taint.protected_paths"); err != nil {
 		return err
 	}

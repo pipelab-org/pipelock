@@ -26,6 +26,7 @@ AllowedImageTypes  # (A) MediaPolicy.EffectiveAllowedImageTypes() -> IsImageType
 MaxImageBytes  # (A) MediaPolicy.EffectiveMaxImageBytes() schema_receiver_methods.go:240 -> mcp/media_policy.go:304
 SaltSource  # (A) Learn normalizer (normalize.go:16) resolves it; contract/privacy/salt.go:58 + cli/contain/config_migrate.go consume the resolved value
 MinimumSignatures  # (A) LearnLock.EffectiveMinimumSignatures() schema.go:1806 -> mcp/contractgate.go:58, proxy/contractgate.go:151
+ExternalMCPServers  # (A) Config.TaintDeclaresExternalMCPServer() schema.go -> runtime/mcp.go applyMCPResponseSuppressOpts
 TrustedMCPServers  # (A) Config.TaintTrustsMCPServer() schema.go:1501 -> runtime/server_lifecycle.go:718, runtime/mcp.go:233, diag/doctor_config_semantics.go:220
 HeartbeatInterval  # (A) FlightRecorder.HeartbeatIntervalDuration() schema.go:1440 -> runtime/server_lifecycle.go:332, runtime/mcp.go:1032
 PromptInjectionDetection  # (A) Config.PromptInjectionMode()/PromptInjectionNotice() prompt_injection.go:19,33 -> cli/runtime/prompt_injection.go:40, cli/diag/doctor_prompt_injection.go:13, cli/explain.go:407; scanner snapshot mode read in scanner/core.go:330

@@ -1147,6 +1147,12 @@ func ForwardScanned(reader transport.MessageReader, writer transport.MessageWrit
 				}
 				continue
 			}
+			// Record exposure before delivery, as the finding branches below
+			// do. Once the line is written, the client can send a dependent
+			// call on another goroutine, and that call's taint check must
+			// already see this response. A failed write leaves the session
+			// marked as exposed, which errs toward asking.
+			observeMCPResponseFindings(taintOpts, toolTaintFindingKinds(toolResult, toolPoisonDetected, toolAcknowledged))
 			if reply, ok := writer.(*mcpV3ReplyWriter); ok && cardDelivery != nil {
 				reply.card, cardDelivery = cardDelivery, nil
 			}
@@ -1171,7 +1177,6 @@ func ForwardScanned(reader transport.MessageReader, writer transport.MessageWrit
 			}
 			commitToolInventory()
 			emitTrackedOutcome(mcpResponseStatus(line), "complete", line)
-			observeMCPResponseFindings(taintOpts, toolTaintFindingKinds(toolResult, toolPoisonDetected, toolAcknowledged))
 			continue
 		}
 

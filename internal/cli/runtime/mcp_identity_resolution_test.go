@@ -172,3 +172,89 @@ func TestApplyMCPResponseSuppressOpts_ArmedTarget(t *testing.T) {
 		t.Fatalf("a label must still be shown in the banner, got %q", server)
 	}
 }
+
+func TestExternalMCPServerUsesArmingName(t *testing.T) {
+	cfg := config.Defaults()
+	cfg.Taint.ExternalMCPServers = []string{resolutionIdentity}
+	for _, tc := range []struct {
+		name string
+		res  identity.Resolution
+		want bool
+	}{
+		{"proven", identity.Resolution{Name: resolutionIdentity, ArmingName: resolutionIdentity}, true},
+		{"self-reported", identity.Resolution{Name: resolutionIdentity}, false},
+		{"other", identity.Resolution{Name: resolutionIdentity, ArmingName: "other"}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var opts mcp.MCPProxyOpts
+			applyMCPResponseSuppressOpts(&opts, cfg, tc.res)
+			if opts.TaintExternalSource != tc.want {
+				t.Fatalf("external = %v, want %v", opts.TaintExternalSource, tc.want)
+			}
+		})
+	}
+}
+
+// The declaration arms only on the operator-supplied name resolved at launch.
+// A subprocess server's own initialize serverInfo never reaches Resolve, so a
+// launch without --server-name cannot be declared external whatever the server
+// calls itself.
+func TestExternalMCPServerRequiresOperatorName(t *testing.T) {
+	cfg := config.Defaults()
+	cfg.Taint.ExternalMCPServers = []string{"indexer"}
+	for _, tc := range []struct {
+		name     string
+		explicit string
+		want     bool
+	}{
+		{"operator name", "indexer", true},
+		{"no operator name", "", false},
+		{"different operator name", "notes", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			res, err := identity.Resolve(cfg, tc.explicit, identity.Transport{Kind: identity.KindSubprocess, Command: []string{"indexer-server"}})
+			if err != nil {
+				t.Fatalf("Resolve: %v", err)
+			}
+			var opts mcp.MCPProxyOpts
+			applyMCPResponseSuppressOpts(&opts, cfg, res)
+			if opts.TaintExternalSource != tc.want {
+				t.Fatalf("external = %v, want %v", opts.TaintExternalSource, tc.want)
+			}
+		})
+	}
+}
+
+// The declaration only adds external classification: a transport that is
+// already external (HTTP/WS) stays external whether or not it is listed.
+func TestExternalMCPServerNeverClearsExternal(t *testing.T) {
+	cfg := config.Defaults()
+	cfg.Taint.ExternalMCPServers = []string{"indexer"}
+	for _, armed := range []string{"indexer", "notes", ""} {
+		opts := mcp.MCPProxyOpts{TaintExternalSource: true}
+		applyMCPResponseSuppressOpts(&opts, cfg, identity.Resolution{Name: armed, ArmingName: armed})
+		if !opts.TaintExternalSource {
+			t.Fatalf("armed=%q cleared external classification", armed)
+		}
+	}
+	opts := mcp.MCPProxyOpts{}
+	applyMCPResponseSuppressOpts(&opts, config.Defaults(), identity.Resolution{Name: "indexer", ArmingName: "indexer"})
+	if opts.TaintExternalSource {
+		t.Fatal("empty list changed classification")
+	}
+}
+
+// Declaring a server external tightens classification, so a strict-mode reload
+// that adds a name is accepted; removing a name loosens it and is refused.
+func TestExternalMCPServerReloadInStrictMode(t *testing.T) {
+	old := config.Defaults()
+	old.Mode = config.ModeStrict
+	added := old.Clone()
+	added.Taint.ExternalMCPServers = []string{"indexer"}
+	if reason := reloadDowngradeRejectReason(old, added, config.ValidateReload(old, added)); reason != "" {
+		t.Fatalf("adding an external server was refused: %s", reason)
+	}
+	if reason := reloadDowngradeRejectReason(added, old, config.ValidateReload(added, old)); reason == "" {
+		t.Fatal("removing an external server in strict mode must be refused")
+	}
+}

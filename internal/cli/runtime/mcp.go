@@ -295,6 +295,7 @@ func applyMCPResponseSuppressOpts(opts *mcp.MCPProxyOpts, cfg *config.Config, re
 			trust = configuredTrust
 		}
 		taintTrusted = cfg.TaintTrustsMCPServer(res.ArmingName)
+		opts.TaintExternalSource = opts.TaintExternalSource || cfg.TaintDeclaresExternalMCPServer(res.ArmingName)
 	}
 	opts.ResponseTrustClass = trust
 	opts.ResponseActionOverride = cfg.MCPResponseActionForServer(res.ArmingName)

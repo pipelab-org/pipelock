@@ -4,10 +4,57 @@
 package config
 
 import (
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
+
+	"gopkg.in/yaml.v3"
 )
+
+// An unused external_mcp_servers list must not appear in generated YAML: older
+// proxies decode strictly and would refuse the unknown key.
+func TestExternalMCPServersOmittedFromYAMLWhenEmpty(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		servers []string
+		want    bool
+	}{
+		{"nil", nil, false},
+		{"empty", []string{}, false},
+		{"set", []string{"indexer"}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := Defaults()
+			cfg.Taint.ExternalMCPServers = tc.servers
+			out, err := yaml.Marshal(cfg)
+			if err != nil {
+				t.Fatalf("marshal: %v", err)
+			}
+			if got := strings.Contains(string(out), "external_mcp_servers"); got != tc.want {
+				t.Fatalf("external_mcp_servers in YAML = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestTaintDeclaresExternalMCPServerRejectsUnprovenName(t *testing.T) {
+	var nilCfg *Config
+	if nilCfg.TaintDeclaresExternalMCPServer("indexer") {
+		t.Fatal("nil config declared a server external")
+	}
+	cfg := Defaults()
+	cfg.Taint.ExternalMCPServers = []string{"indexer"}
+	for _, name := range []string{"", "   "} {
+		if cfg.TaintDeclaresExternalMCPServer(name) {
+			t.Fatalf("blank arming name %q matched a declared server", name)
+		}
+	}
+	if !cfg.TaintDeclaresExternalMCPServer("  indexer ") {
+		t.Fatal("trimmed arming name did not match")
+	}
+}
 
 func TestDefaults_Taint(t *testing.T) {
 	cfg := Defaults()
@@ -206,5 +253,105 @@ func TestTaintTrustedMCPServersTrimLookupAndHash(t *testing.T) {
 	b.Taint.TrustedMCPServers = []string{"code-search", "docs-cache"}
 	if gotA, gotB := a.CanonicalPolicyHash(), b.CanonicalPolicyHash(); gotA != gotB {
 		t.Fatalf("CanonicalPolicyHash reordered trusted_mcp_servers mismatch:\nA=%s\nB=%s", gotA, gotB)
+	}
+}
+
+func TestTaintExternalMCPServerConflict(t *testing.T) {
+	cfg := Defaults()
+	cfg.Taint.TrustedMCPServers = []string{"indexer"}
+	cfg.Taint.ExternalMCPServers = []string{"indexer"}
+	if err := cfg.validateTaint(); err == nil {
+		t.Fatal("conflicting source classifications accepted")
+	}
+}
+
+func TestTaintExternalMCPServerLoad(t *testing.T) {
+	for _, tc := range []struct {
+		name, body         string
+		wantErr, wantMatch bool
+	}{
+		{"omitted", "", false, false},
+		{"null", "taint: {external_mcp_servers: null}", false, false},
+		{"empty", "taint: {external_mcp_servers: []}", false, false},
+		{"name", "taint: {external_mcp_servers: [' indexer ']}", false, true},
+		{"url", "taint: {external_mcp_servers: ['https://example.org']}", true, false},
+		{"slash", "taint: {external_mcp_servers: ['foo/bar']}", true, false},
+		{"blank entry", "taint: {external_mcp_servers: ['']}", true, false},
+		{"conflict", "taint: {external_mcp_servers: [indexer], trusted_mcp_servers: [indexer]}", true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg, err := LoadBytes([]byte(tc.body))
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("error = %v", err)
+			}
+			if err == nil && cfg.TaintDeclaresExternalMCPServer("indexer") != tc.wantMatch {
+				t.Fatal("unexpected lookup")
+			}
+		})
+	}
+}
+
+func TestTaintExternalMCPServerReload(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	r := NewReloader(path)
+	for _, tc := range []struct {
+		body            string
+		valid, external bool
+	}{
+		{"taint: {external_mcp_servers: [indexer]}", true, true},
+		{"taint: {external_mcp_servers: [indexer]}", true, true},
+		{"taint: {external_mcp_servers: [indexer], trusted_mcp_servers: [indexer]}", false, true},
+		{"taint: {external_mcp_servers: []}", true, false},
+	} {
+		if err := os.WriteFile(path, []byte(tc.body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		r.tryReload(ReloadTriggerFile)
+		event := <-r.Reloads()
+		if (event.Err == nil) != tc.valid {
+			t.Fatalf("reload error = %v", event.Err)
+		}
+		if tc.valid {
+			cfg := <-r.Changes()
+			if cfg.TaintDeclaresExternalMCPServer("indexer") != tc.external {
+				t.Fatal("wrong reload state")
+			}
+		} else {
+			select {
+			case <-r.Changes():
+				t.Fatal("invalid reload emitted config")
+			default:
+			}
+		}
+	}
+}
+
+func TestTaintExternalMCPServerCloneHashWarnings(t *testing.T) {
+	a, b := Defaults(), Defaults()
+	a.Taint.ExternalMCPServers = []string{"alpha", "beta"}
+	b.Taint.ExternalMCPServers = []string{"beta", "alpha"}
+	if a.CanonicalPolicyHash() != b.CanonicalPolicyHash() {
+		t.Fatal("order changed hash")
+	}
+	clone := a.Clone()
+	clone.Taint.ExternalMCPServers[0] = "other"
+	if a.Taint.ExternalMCPServers[0] != "alpha" {
+		t.Fatal("clone shares list")
+	}
+	// Adding names tightens classification: no warning, so strict mode and
+	// required contracts accept it. Removing names loosens it: a rejectable warning.
+	warned := func(old, updated *Config) bool {
+		for _, w := range ValidateReload(old, updated) {
+			if w.Field == "taint.external_mcp_servers" {
+				return w.Disposition != ReloadWarningDispositionAdvisory
+			}
+		}
+		return false
+	}
+	if warned(Defaults(), a) {
+		t.Fatal("adding external servers must not warn")
+	}
+	if !warned(a, Defaults()) {
+		t.Fatal("removing external servers must emit a rejectable warning")
 	}
 }
