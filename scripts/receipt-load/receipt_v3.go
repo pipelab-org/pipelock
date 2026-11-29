@@ -148,10 +148,17 @@ func finishV3Integrity(ctx context.Context, run v3IntegrityRun) integrityReport 
 		rep.fail("restart continuity: verified history does not extend the pre-restart tip")
 	}
 	for slot, out := range outcomes {
-		if slot >= plan.total() || !out.ran || out.transportErr || !expectsReceiptHeader(run.mode, plan.blocked(slot)) {
+		if slot >= plan.total() || !out.ran || out.transportErr {
 			continue
 		}
 		h := &rep.ReceiptHeader
+		if !expectsReceiptHeader(run.mode, plan.blocked(slot)) {
+			if out.receiptHeader != "" {
+				h.Mismatch++
+				h.noteProblem(plan.key(slot) + ": unexpected receipt header on uncorrelated response")
+			}
+			continue
+		}
 		h.Expected++
 		blockedAction, found := counts.headerActions[out.receiptHeader]
 		switch {

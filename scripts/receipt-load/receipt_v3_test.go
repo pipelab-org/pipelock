@@ -208,6 +208,7 @@ func TestV3LoadReceiptHeaderCorrelation(t *testing.T) {
 		{name: "wrong verdict", mode: modeRequired, headers: [3]string{allowID, blockID, otherAllowID}, expected: 3, mismatched: 2},
 		{name: "delivery instead of admission", mode: modeRequired, headers: [3]string{blockID, allowID + "-delivery", otherAllowID}, expected: 3, mismatched: 1},
 		{name: "reused", mode: modeRequired, headers: [3]string{blockID, allowID, allowID}, expected: 3, mismatched: 1},
+		{name: "unexpected allow header in best effort", mode: modeBest, headers: [3]string{blockID, allowID}, expected: 1, mismatched: 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var outcomes phaseResult

@@ -7356,8 +7356,8 @@ func (p *Proxy) handleFetch(w http.ResponseWriter, r *http.Request) {
 	deliveredFrom.Shield = shieldSummary
 	w, finishReceiptDelivery := p.startReceiptDelivery(w, r, cfg, deliveredFrom)
 	defer finishReceiptDelivery()
-	if fetchReceipt != nil {
-		w.(*v3DeliveryWriter).admissionID = fetchReceipt.admissionID
+	if delivery, ok := w.(*v3DeliveryWriter); ok && fetchReceipt != nil {
+		delivery.admissionID = fetchReceipt.admissionID
 	}
 	writeErr := encodeJSON(w, http.StatusOK, FetchResponse{
 		URL:           displayURL,
