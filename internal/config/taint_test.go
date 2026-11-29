@@ -39,6 +39,23 @@ func TestExternalMCPServersOmittedFromYAMLWhenEmpty(t *testing.T) {
 	}
 }
 
+func TestTaintDeclaresExternalMCPServerRejectsUnprovenName(t *testing.T) {
+	var nilCfg *Config
+	if nilCfg.TaintDeclaresExternalMCPServer("indexer") {
+		t.Fatal("nil config declared a server external")
+	}
+	cfg := Defaults()
+	cfg.Taint.ExternalMCPServers = []string{"indexer"}
+	for _, name := range []string{"", "   "} {
+		if cfg.TaintDeclaresExternalMCPServer(name) {
+			t.Fatalf("blank arming name %q matched a declared server", name)
+		}
+	}
+	if !cfg.TaintDeclaresExternalMCPServer("  indexer ") {
+		t.Fatal("trimmed arming name did not match")
+	}
+}
+
 func TestDefaults_Taint(t *testing.T) {
 	cfg := Defaults()
 
