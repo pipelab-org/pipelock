@@ -10,6 +10,7 @@ import (
 	"strings"
 
 	"github.com/luckyPipewrench/pipelock/internal/receiptcontent"
+	"github.com/luckyPipewrench/pipelock/internal/session"
 )
 
 const (
@@ -361,6 +362,7 @@ var actionProjection = registerActionProjection()
 func registerActionProjection() *receiptcontent.Producer {
 	schema := receiptcontent.Schema{
 		Kind: "receipt_v3_action", Fields: map[string]receiptcontent.Class{}, Enums: map[string][]string{},
+		FixedValues: map[string][]string{"method": receiptcontent.StandardHTTPMethods()},
 	}
 	addActionProjectionFields(&schema, "", "Action")
 	for _, path := range []string{
@@ -377,6 +379,18 @@ func registerActionProjection() *receiptcontent.Producer {
 	schema.Fields["policy.hash"] = receiptcontent.ComputedDigest
 	schema.Fields["normalization.digest"] = receiptcontent.ComputedDigest
 	schema.Fields["checker.config_hash"] = receiptcontent.ComputedDigest
+	const source = "session.taint_sources[]."
+	schema.Fields[source+"kind"] = receiptcontent.Enum
+	schema.Enums[source+"kind"] = []string{"http_response", "mcp_response", "websocket_response", session.TaintSourceKindCrossAgent}
+	schema.Fields[source+"level"] = receiptcontent.AuthoredScalar
+	schema.Fields[source+"timestamp"] = receiptcontent.AuthoredScalar
+	schema.Fields["shield.pipeline"] = receiptcontent.Enum
+	schema.Enums["shield.pipeline"] = []string{"html", "javascript", "svg", "none"}
+	for name, field := range wireFields["Shield"] {
+		if field.kind == "uint" {
+			schema.Fields["shield."+name] = receiptcontent.AuthoredScalar
+		}
+	}
 	return receiptcontent.Register(schema)
 }
 

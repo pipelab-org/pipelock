@@ -8,7 +8,6 @@ import (
 	"errors"
 	"fmt"
 	"math"
-	"sort"
 	"strings"
 
 	"github.com/luckyPipewrench/pipelock/internal/scanner"
@@ -163,6 +162,9 @@ func Scan(ctx context.Context, det Detector, p *Projection) (Report, error) {
 	}
 	verdict := make(map[string]atomVerdict, len(p.atoms))
 	for _, a := range p.atoms {
+		if a.BridgeOnly {
+			continue // read by the fragment search alone
+		}
 		cached, seen := verdict[a.Text]
 		pattern, contextual := cached.pattern, cached.contextual
 		if !seen {
@@ -200,7 +202,7 @@ func Scan(ctx context.Context, det Detector, p *Projection) (Report, error) {
 	var values strings.Builder
 	var valuePaths, valueFields []string
 	for _, a := range p.atoms {
-		if a.Kind == AtomValue {
+		if a.Kind == AtomValue && !a.BridgeOnly {
 			values.WriteString(a.Text)
 			valuePaths = append(valuePaths, a.Path)
 			valueFields = append(valueFields, a.Field)
@@ -253,7 +255,8 @@ func scanFragments(ctx context.Context, det Detector, p *Projection) (*Finding, 
 	// bridge set once, at its first position.
 	for i, a := range p.atoms {
 		if a.Standalone {
-			continue // scanned alone, structured and joined; never a fragment
+			// Scanned alone, structured and joined; never a candidate or a bridge.
+			continue
 		}
 		if a.Fixed {
 			if _, dup := bridged[a.Text]; !dup {
@@ -280,19 +283,26 @@ func scanFragments(ctx context.Context, det Detector, p *Projection) (*Finding, 
 		}
 		maxSize = size
 	}
+	var cands []fragmentPiece
+	if n > 0 && len(bridges) > 0 {
+		cands = make([]fragmentPiece, len(parts))
+		for i := range cands {
+			cands[i] = fragmentPiece{text: parts[i], path: paths[i], field: fields[i], pos: positions[i]}
+		}
+		// A two-part client search still needs a third slot for the bridge.
+		if err := admitBridges(p.kind, cands, bridges, max(maxSize, 3)); err != nil {
+			return nil, err
+		}
+	}
 	if n >= 2 {
 		if f, err := combineFragments(ctx, det, parts, paths, fields, maxSize); f != nil || err != nil {
 			return f, err
 		}
 	}
-	if n == 0 || len(bridges) == 0 {
+	if len(cands) == 0 {
 		return nil, nil
 	}
-	cands := make([]fragmentPiece, len(parts))
-	for i := range cands {
-		cands[i] = fragmentPiece{text: parts[i], path: paths[i], field: fields[i], pos: positions[i]}
-	}
-	return bridgeFragments(ctx, det, p.kind, cands, bridges, maxSize)
+	return bridgeFragments(ctx, det, cands, bridges, max(maxSize, 3))
 }
 
 // fragmentPiece is one fixed value standing in a bridged combination. pos is
@@ -309,33 +319,49 @@ type fragmentPiece struct {
 // as the client text before and after, reassembles only through the receipt's
 // own "local". Combinations of fixed values alone, or with two or more of
 // them, are not searched; they hold no client text or need a secret that
-// contains two separate constants. The search size is the one the client-only
-// search used, lowered to the widest that fits the same limits. It is never a
-// prefix of a larger combination set, and a receipt whose pairs do not fit is
-// refused, which the client-only search would also have done.
-func bridgeFragments(ctx context.Context, det Detector, kind string, cands, bridges []fragmentPiece, maxSize int) (*Finding, error) {
-	size := widestBridgedSearch(cands, bridges, maxSize)
-	if size < 2 {
-		return nil, &RejectionError{Kind: kind, View: ViewBudget, Reason: fmt.Sprintf("%d content atoms and %d fixed values exceed the reconstruction work bound", len(cands), len(bridges))}
+// contains two separate constants. Refuse if the complete bridged search
+// exceeds the byte or candidate limit.
+func admitBridges(kind string, cands, bridges []fragmentPiece, maxSize int) error {
+	limit, limitOK := combinationCandidates(scanner.SubsequenceMaxParts, scanner.SubsequenceMaxSize)
+	work, workOK := bridgedWork(cands, bridges, maxSize)
+	calls, callsOK := bridgedCandidates(len(cands), len(bridges), maxSize)
+	if !limitOK || !workOK || !callsOK || work > maxFragmentWorkBytes || calls > limit {
+		return &RejectionError{Kind: kind, View: ViewBudget, Reason: fmt.Sprintf("%d content atoms and %d fixed values exceed the reconstruction work bound", len(cands), len(bridges))}
 	}
+	return nil
+}
+
+func bridgeFragments(ctx context.Context, det Detector, cands, bridges []fragmentPiece, maxSize int) (*Finding, error) {
 	var b strings.Builder
 	seen := make(map[string]struct{})
-	piece := make([]fragmentPiece, 0, size)
-	for k := 2; k <= size && k-1 <= len(cands); k++ {
+	piece := make([]fragmentPiece, 0, maxSize)
+	for k := 2; k <= maxSize && k-1 <= len(cands); k++ {
 		idx := make([]int, k-1)
 		for i := range idx {
 			idx[i] = i
 		}
 		for {
+			var candidateBytes int
+			for _, i := range idx {
+				candidateBytes += len(cands[i].text)
+			}
 			for _, br := range bridges {
 				piece = piece[:0]
 				for _, i := range idx {
 					piece = append(piece, cands[i])
 				}
+				// Candidate indices are already in projection order. Insert
+				// the bridge before running the same reconstruction orders.
 				piece = append(piece, br)
-				sort.SliceStable(piece, func(i, j int) bool { return piece[i].pos < piece[j].pos })
+				at := len(piece) - 1
+				for at > 0 && piece[at-1].pos > br.pos {
+					piece[at] = piece[at-1]
+					at--
+				}
+				piece[at] = br
 				for _, order := range fragmentOrders[k] {
 					b.Reset()
+					b.Grow(candidateBytes + len(br.text))
 					for _, o := range order {
 						b.WriteString(piece[o].text)
 					}
@@ -364,27 +390,6 @@ func bridgeFragments(ctx context.Context, det Detector, kind string, cands, brid
 		}
 	}
 	return nil, nil
-}
-
-// widestBridgedSearch returns the largest size in maxSize..2 whose bridged
-// combinations fit the byte budget and the candidate count of a full 20-part
-// search, or 0 when even pairs do not fit.
-func widestBridgedSearch(cands, bridges []fragmentPiece, maxSize int) int {
-	limit, ok := combinationCandidates(scanner.SubsequenceMaxParts, scanner.SubsequenceMaxSize)
-	if !ok || limit <= 0 {
-		return 0
-	}
-	for size := maxSize; size >= 2; size-- {
-		if size-1 > len(cands) {
-			continue
-		}
-		work, wok := bridgedWork(cands, bridges, size)
-		calls, cok := bridgedCandidates(len(cands), len(bridges), size)
-		if wok && cok && work <= maxFragmentWorkBytes && calls <= limit {
-			return size
-		}
-	}
-	return 0
 }
 
 // bridgedCandidates is the number of detector calls a bridged search of sizes
@@ -475,8 +480,13 @@ func combineFragments(ctx context.Context, det Detector, parts, paths, fields []
 			idx[i] = i
 		}
 		for {
+			var candidateBytes int
+			for _, i := range idx {
+				candidateBytes += len(parts[i])
+			}
 			for _, order := range fragmentOrders[size] {
 				b.Reset()
+				b.Grow(candidateBytes)
 				for _, o := range order {
 					b.WriteString(parts[idx[o]])
 				}

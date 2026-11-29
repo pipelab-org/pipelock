@@ -14,6 +14,7 @@ import (
 	"fmt"
 
 	"github.com/luckyPipewrench/pipelock/internal/receiptcontent"
+	"github.com/luckyPipewrench/pipelock/internal/scanner"
 )
 
 var errWriterLineLimit = errors.New("receipt record exceeds the wire line limit")
@@ -181,12 +182,17 @@ func scanWriterRecord(ctx context.Context, det receiptcontent.Detector, kind str
 	if err != nil {
 		return fmt.Errorf("project %s receipt content: %w", kind, err)
 	}
+	ctx, release := scanner.WithSharedDecodes(ctx)
+	defer release()
 	report, err := receiptcontent.Scan(ctx, det, projection)
 	if err != nil {
 		return fmt.Errorf("scan %s receipt content: %w", kind, err)
 	}
 	if err := report.Err(); err != nil {
 		return fmt.Errorf("scan %s receipt content: %w", kind, err)
+	}
+	if err := ctx.Err(); err != nil {
+		return fmt.Errorf("scan %s receipt content: %w", kind, errors.Join(scanner.ErrTextDLPIncomplete, err))
 	}
 	return nil
 }

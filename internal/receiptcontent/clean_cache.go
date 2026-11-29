@@ -74,13 +74,16 @@ func NewCachedDetector(det Detector, entries int) (*CachedDetector, error) {
 
 // Detect is the cached Detector.
 func (d *CachedDetector) Detect(ctx context.Context, text string) scanner.TextDLPResult {
+	if ctx.Err() != nil {
+		return scanner.TextDLPResult{Incomplete: true}
+	}
 	c := &d.cache
 	key := c.digest(text)
 	if c.has(key) {
 		return scanner.TextDLPResult{Clean: true}
 	}
 	res := d.det(ctx, text)
-	if res.Clean && len(res.Matches) == 0 && len(res.InformationalMatches) == 0 {
+	if ctx.Err() == nil && res.Clean && !res.Incomplete && len(res.Matches) == 0 && len(res.InformationalMatches) == 0 {
 		c.add(key)
 	}
 	return res

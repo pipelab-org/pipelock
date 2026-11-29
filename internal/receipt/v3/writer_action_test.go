@@ -51,6 +51,34 @@ func writerTestCount(t *testing.T, result Result, state string) int64 {
 	return 0
 }
 
+func TestRequiredV3ReceiptRefusesIncompleteContent(t *testing.T) {
+	opts := writerTestOptions(t.TempDir())
+	opts.Coverage.ContentScan = true
+	opts.Detector = func(_ context.Context, text string) scanner.TextDLPResult {
+		if strings.Contains(text, "seasonal catalog") {
+			return scanner.TextDLPResult{Incomplete: true}
+		}
+		return scanner.TextDLPResult{Clean: true}
+	}
+	writer := requireWriter(t, opts, localWriterStorage())
+	gate := NewEffectGate(writer)
+	action := writerTestIntent("catalog")
+	action.Session = &Session{TaskLabel: "seasonal catalog"}
+	policy := CapturePolicy(opts.PolicyHash)
+	token, err := gate.Admit(t.Context(), action, policy)
+	if token != nil || !errors.Is(err, scanner.ErrTextDLPIncomplete) {
+		t.Fatalf("admission returned token=%v err=%v, want incomplete scan", token != nil, err)
+	}
+	action.Session = nil
+	token, err = gate.Admit(t.Context(), action, policy)
+	if err != nil || token == nil {
+		t.Fatalf("following clean action returned token=%v err=%v", token != nil, err)
+	}
+	if err := token.SettleOnExit(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestStreamWriterActionBarrierAndRepair(t *testing.T) {
 	for _, faultKind := range []string{"write", "flush", "success"} {
 		t.Run(faultKind, func(t *testing.T) {

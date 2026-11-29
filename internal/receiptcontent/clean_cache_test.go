@@ -97,7 +97,8 @@ func TestCachedDetectorSkipsRepeatedCleanTexts(t *testing.T) {
 func TestCachedDetectorNeverRemembersFindings(t *testing.T) {
 	dirty := scanner.TextDLPResult{Clean: false, Matches: []scanner.TextDLPMatch{{PatternName: "Test Token"}}}
 	warn := scanner.TextDLPResult{Clean: true, InformationalMatches: []scanner.TextDLPMatch{{PatternName: "Test Warn", Warn: true}}}
-	inner := &countingDetector{dirty: map[string]scanner.TextDLPResult{"dirty": dirty, "warn": warn}}
+	incomplete := scanner.TextDLPResult{Clean: true, Incomplete: true}
+	inner := &countingDetector{dirty: map[string]scanner.TextDLPResult{"dirty": dirty, "warn": warn, "incomplete": incomplete}}
 	cached, err := NewCachedDetector(inner.detect, 1<<10)
 	if err != nil {
 		t.Fatal(err)
@@ -105,7 +106,7 @@ func TestCachedDetectorNeverRemembersFindings(t *testing.T) {
 	for _, tc := range []struct {
 		text string
 		want scanner.TextDLPResult
-	}{{"dirty", dirty}, {"warn", warn}} {
+	}{{"dirty", dirty}, {"warn", warn}, {"incomplete", incomplete}} {
 		for range 3 {
 			before := inner.calls.Load()
 			if got := cached.Detect(t.Context(), tc.text); !reflect.DeepEqual(got, tc.want) {

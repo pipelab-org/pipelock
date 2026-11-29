@@ -831,6 +831,9 @@ func (s *Scanner) scanTextDLPViews(ctx context.Context, text, cardView string, o
 	allowance := &assembledAllowance{}
 	originalDecodes := textDecodingMemo(shared, terminalInbound, allowance, kindInsensitive)
 	defer originalDecodes.releaseTextDecodingMemo()
+	if opts.receiptCards {
+		originalDecodes.receiptDecodes = sharedDecodesFrom(ctx)
+	}
 	originalDecodes.scanCtx = ctx
 	originalDecodes.scanStop = !originalDecodes.terminalCanceled()
 	if !s.hasGenericCardPatterns() {
@@ -878,6 +881,7 @@ func (s *Scanner) scanTextDLPViews(ctx context.Context, text, cardView string, o
 		if text != cardView || s.hasGenericCardPatterns() {
 			typedDecodes := textDecodingMemo(shared, terminalInbound, allowance, kindInsensitive)
 			defer typedDecodes.releaseTextDecodingMemo()
+			typedDecodes.receiptDecodes = originalDecodes.receiptDecodes
 			typedDecodes.scanStop = originalDecodes.scanStop
 			typedDecodes.reassemblyPatternLimit = textDLPCardPatterns
 			cardDecodes = typedDecodes
@@ -1598,10 +1602,12 @@ func (s *Scanner) matchDLPPatternsLoweredWithDecodes(text, encoding, proseSource
 			return matches
 		}
 		p := s.dlpPatterns[idx]
-		if decodes != nil && decodes.receiptCards {
-			p = p.forReceipt()
-		}
+		receiptCard := decodes != nil && decodes.receiptCards && p.genericCard
 		if !patterns.includes(p.genericCard) {
+			continue
+		}
+		if receiptCard && p.cardPrefixRetry && !p.cardURL {
+			// The strict floor above owns generic receipt card enumeration.
 			continue
 		}
 		if !p.cardPrefixRetry && s.dlpPreFilter.shapeRejects(p.shapeGate, text, &shape) {
@@ -1663,6 +1669,9 @@ func (s *Scanner) matchDLPPatternsLoweredWithDecodes(text, encoding, proseSource
 				return !m.IsInformational()
 			})
 			continue
+		}
+		if receiptCard {
+			p = p.forReceipt()
 		}
 		pattern := p
 		var example *textByteSpan

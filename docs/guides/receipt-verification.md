@@ -729,6 +729,12 @@ are the values the emitter was configured with; arbitrary payload values are
 client parts. Unknown fields and caller-chosen member names are always client
 parts.
 
+Standard HTTP methods can participate as one fixed piece in v1 and v3 action
+receipt reconstruction. A custom method remains client text. Typed taint
+levels, timestamps, and Browser Shield counters stay in the direct views
+without increasing the reconstruction width. Taint source URLs, receipt
+references, and match reasons still participate as client content.
+
 The decision text Pipelock formats for a receipt (the v1 `pattern` and the v2
 `payload.rule_id`, such as `status=200 bytes=2 reason=complete`) is scanned
 alone, in the joined value list and as structured JSON, but is not a
@@ -753,9 +759,12 @@ text, and is refused whole when they would build more. A receipt with more
 client parts is ordinary evidence, so width alone doesn't refuse it. Pipelock
 then runs every pair, in both orders, when that work and the number of
 combinations stay inside those same limits, and every order of 3 when those fit
-too. The combinations that hold one fixed value run at the widest of those
-sizes that fits the same limits. The receipt is refused whole when even the
-pairs don't fit. A secret split into five or more pieces, into four pieces in
+too. Pipelock checks the cost of the corresponding search with one fixed
+piece before building any fragments. Even when the client-only search covers
+pairs, the fixed-piece search checks pairs of client values joined with that
+piece. When the full fixed-piece search exceeds its budget, Pipelock refuses
+the receipt. Required mode refuses the operation if it cannot record the
+required receipt. A secret split into five or more pieces, into four pieces in
 any order other than forward or reverse, or into three pieces on a receipt too
 wide for the 3-part search, is outside that bound and isn't reassembled. Joins
 of 4 run only on a receipt of at most 20 client parts.

@@ -582,8 +582,27 @@ func TestIncompleteDetectorReturnsScanError(t *testing.T) {
 		}
 	}
 	det := func(context.Context, string) scanner.TextDLPResult { return scanner.TextDLPResult{Incomplete: true} }
-	f, err := bridgeFragments(t.Context(), det, "test", []fragmentPiece{{text: "first", pos: 0}}, []fragmentPiece{{text: "second", pos: 1}}, 2)
+	f, err := bridgeFragments(t.Context(), det, []fragmentPiece{{text: "first", pos: 0}}, []fragmentPiece{{text: "second", pos: 1}}, 2)
 	if f != nil || !errors.Is(err, scanner.ErrTextDLPIncomplete) {
 		t.Fatalf("bridged fragments: finding=%+v error=%v", f, err)
+	}
+}
+
+func TestBridgeBudgetRefusesBeforeFragmentCalls(t *testing.T) {
+	p := Projection{kind: "budget"}
+	for i := range 62 {
+		p.atoms = append(p.atoms, Atom{Text: "catalog page " + strconv.Itoa(i)})
+	}
+	for i := range 8 {
+		p.atoms = append(p.atoms, Atom{Text: "section " + strconv.Itoa(i), Fixed: true})
+	}
+	det := func(context.Context, string) scanner.TextDLPResult {
+		t.Fatal("fragment detector called before the full bridge search was admitted")
+		return scanner.TextDLPResult{Clean: true}
+	}
+	_, err := scanFragments(t.Context(), det, &p)
+	var rejected *RejectionError
+	if !errors.As(err, &rejected) || rejected.View != ViewBudget {
+		t.Fatalf("scan error = %v, want a bridge budget refusal", err)
 	}
 }
