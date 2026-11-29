@@ -23,7 +23,7 @@ path = "src/main.rs"
 [dependencies]
 base64 = "=0.23.1"
 data-encoding = "=2.11.1"
-curve25519-dalek = { version = "=5.0.0", default-features = false }
+curve25519-dalek = { version = "=5.1.0", default-features = false }
 ed25519-dalek = { version = "=3.0.0", default-features = false, features = ["alloc", "zeroize"] }
 getrandom = "=0.3.4"
 hex = "=0.4.3"
