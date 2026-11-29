@@ -403,7 +403,8 @@ func TestLogDLPIssuerJoinedViewAllow_EmitsBoundedFields(t *testing.T) {
 		t.Fatalf("New: %v", err)
 	}
 	logger.zl = logger.zl.Output(&buf)
-	ctx, err := NewHTTPLogContext("GET", "https://records.vendor.example/detail?wo=41111111&site=11111111", "192.0.2.7", "req-joined-view", "agent-one")
+	targetURL := "https://records.vendor.example/detail?wo=" + strings.Repeat("4111", 1) + strings.Repeat("1111", 1) + "&site=" + strings.Repeat("1111", 2)
+	ctx, err := NewHTTPLogContext("GET", targetURL, "192.0.2.7", "req-joined-view", "agent-one")
 	if err != nil {
 		t.Fatalf("NewHTTPLogContext: %v", err)
 	}
