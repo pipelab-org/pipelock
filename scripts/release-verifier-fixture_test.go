@@ -1074,6 +1074,171 @@ func TestReleaseVerifierPublisherBindings(t *testing.T) {
 	}
 }
 
+func TestReleaseVerifierPythonPublisherBindings(t *testing.T) {
+	const (
+		historicalCommit = "9afc5fb74e46f2a4762f592614f5672bb7f3f204"
+		historicalDigest = "sha256:e00bc0b74a0eb9f4edcd10846e1d56ebb9c95d7ff6218f3012afc2465dfd0707"
+		oldRepo          = "luckyPipewrench/pipelock-verify-python"
+		newRepo          = "pipelab-org/pipelock-verify-python"
+	)
+	fixtureCommit := strings.Repeat("a", 40)
+	fixtureDigest := "sha256:" + strings.Repeat("b", 64)
+
+	tests := []struct {
+		name, version, repository, workflow, environment, ref, commit, digest, want string
+	}{
+		{
+			name: "historical 0.4.1 exact tuple", version: "0.4.1", repository: oldRepo,
+			ref: "v0.4.1", commit: historicalCommit, digest: historicalDigest,
+		},
+		{
+			name: "new-org 0.5.0 pending publication", version: "0.5.0", repository: newRepo,
+			ref: "v0.5.0", commit: "pending publication", digest: "pending publication",
+		},
+		{
+			name: "new-org 0.5.0 fixture provenance", version: "0.5.0", repository: newRepo,
+			ref: "v0.5.0", commit: fixtureCommit, digest: fixtureDigest,
+		},
+		{
+			name: "old-owner 0.5.0 rejected", version: "0.5.0", repository: oldRepo,
+			ref: "v0.5.0", commit: fixtureCommit, digest: fixtureDigest,
+			want: "unexpected Python verifier publication contract",
+		},
+		{
+			name: "wrong owner 0.5.0 rejected", version: "0.5.0", repository: "vendor/pipelock-verify-python",
+			ref: "v0.5.0", commit: fixtureCommit, digest: fixtureDigest,
+			want: "unexpected Python verifier publication contract",
+		},
+		{
+			name: "new-org 0.5.0 wrong workflow", version: "0.5.0", repository: newRepo,
+			workflow: ".github/workflows/other.yml", ref: "v0.5.0", commit: fixtureCommit, digest: fixtureDigest,
+			want: "unexpected Python verifier publication contract",
+		},
+		{
+			name: "new-org 0.5.0 wrong environment", version: "0.5.0", repository: newRepo,
+			environment: "other", ref: "v0.5.0", commit: fixtureCommit, digest: fixtureDigest,
+			want: "unexpected Python verifier publication contract",
+		},
+		{
+			name: "new-org 0.5.0 wrong source ref", version: "0.5.0", repository: newRepo,
+			ref: "verifier-v0.5.0", commit: fixtureCommit, digest: fixtureDigest,
+			want: "Python verifier source ref does not match inventory version",
+		},
+		{
+			name: "historical 0.4.1 new owner rejected", version: "0.4.1", repository: newRepo,
+			ref: "v0.4.1", commit: historicalCommit, digest: historicalDigest,
+			want: "unexpected Python verifier publication contract",
+		},
+		{
+			name: "historical 0.4.1 altered commit rejected", version: "0.4.1", repository: oldRepo,
+			ref: "v0.4.1", commit: fixtureCommit, digest: historicalDigest,
+			want: "historical Python verifier source commit mismatch",
+		},
+		{
+			name: "historical 0.4.1 altered digest rejected", version: "0.4.1", repository: oldRepo,
+			ref: "v0.4.1", commit: historicalCommit, digest: fixtureDigest,
+			want: "historical Python verifier artifact digest mismatch",
+		},
+		{
+			name: "historical 0.4.1 altered workflow rejected", version: "0.4.1", repository: oldRepo,
+			workflow: ".github/workflows/other.yml", ref: "v0.4.1", commit: historicalCommit, digest: historicalDigest,
+			want: "unexpected Python verifier publication contract",
+		},
+		{
+			name: "historical 0.4.1 altered environment rejected", version: "0.4.1", repository: oldRepo,
+			environment: "other", ref: "v0.4.1", commit: historicalCommit, digest: historicalDigest,
+			want: "unexpected Python verifier publication contract",
+		},
+		{
+			name: "historical 0.4.1 altered ref rejected", version: "0.4.1", repository: oldRepo,
+			ref: "main", commit: historicalCommit, digest: historicalDigest,
+			want: "Python verifier source ref does not match inventory version",
+		},
+		{
+			name: "unrecognized historical version 0.4.0 rejected", version: "0.4.0", repository: oldRepo,
+			ref: "v0.4.0", commit: fixtureCommit, digest: fixtureDigest,
+			want: "unrecognized historical Python verifier publication version",
+		},
+		{
+			name: "prerelease version rejected", version: "0.5.0-rc1", repository: newRepo,
+			ref: "v0.5.0-rc1", commit: fixtureCommit, digest: fixtureDigest,
+			want: "unsupported Python verifier publication version",
+		},
+		{
+			name: "leading zero version rejected", version: "0.05.0", repository: newRepo,
+			ref: "v0.05.0", commit: fixtureCommit, digest: fixtureDigest,
+			want: "unsupported Python verifier publication version",
+		},
+		{
+			name: "two part version rejected", version: "0.5", repository: newRepo,
+			ref: "v0.5", commit: fixtureCommit, digest: fixtureDigest,
+			want: "unsupported Python verifier publication version",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			root := stageReleaseVerifierInventoryTest(t)
+			rewriteStagedVerifierInventory(t, root, func(inventory map[string]interface{}) {
+				for _, entry := range inventory["verifiers"].([]interface{}) {
+					record := entry.(map[string]interface{})
+					if record["language"] != "Python" {
+						continue
+					}
+					record["version"] = tt.version
+					record["artifact_digest"] = tt.digest
+					publisher := record["publisher"].(map[string]interface{})
+					publisher["repository"] = tt.repository
+					publisher["source_ref"] = tt.ref
+					publisher["source_commit"] = tt.commit
+					if tt.workflow != "" {
+						publisher["workflow"] = tt.workflow
+					}
+					if tt.environment != "" {
+						publisher["environment"] = tt.environment
+					}
+				}
+			})
+			output, err := runReleaseVerifierInventory(t, root)
+			if tt.want == "" {
+				if err != nil {
+					t.Fatalf("Python publisher binding rejected: %v\n%s", err, output)
+				}
+				if !strings.Contains(output, tt.repository) {
+					t.Fatalf("inventory output missing expected repository %q:\n%s", tt.repository, output)
+				}
+			} else if err == nil || !strings.Contains(output, tt.want) {
+				t.Fatalf("error = %v, output = %q, want %q", err, output, tt.want)
+			}
+		})
+	}
+
+	t.Run("new-org 0.5.0 still honors release_blocked before install", func(t *testing.T) {
+		root := stageReleaseVerifierInventoryTest(t)
+		rewriteStagedVerifierInventory(t, root, func(inventory map[string]interface{}) {
+			inventory["release_blocked"] = true
+			for _, entry := range inventory["verifiers"].([]interface{}) {
+				record := entry.(map[string]interface{})
+				if record["language"] != "Python" {
+					continue
+				}
+				record["version"] = "0.5.0"
+				record["artifact_digest"] = "pending publication"
+				publisher := record["publisher"].(map[string]interface{})
+				publisher["repository"] = newRepo
+				publisher["source_ref"] = "v0.5.0"
+				publisher["source_commit"] = "pending publication"
+			}
+		})
+		cmd := exec.CommandContext(t.Context(), "bash", filepath.Join(root, "scripts", "release-verifier-install-gate.sh"), // #nosec G204 -- checked-in script copied under t.TempDir.
+			"--tag", "v3.9.0")
+		output, err := cmd.CombinedOutput()
+		if err == nil || !strings.Contains(string(output), "release is explicitly blocked") {
+			t.Fatalf("expected explicit release block, err=%v output=%q", err, output)
+		}
+	})
+}
+
 func TestReleaseVerifierNPMAttestationToolchain(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("requires bash")
@@ -1338,8 +1503,8 @@ func TestReleaseVerifierRegistryExitCodes(t *testing.T) {
 					case "Rust":
 						v["artifact_digest"] = strings.Repeat("a", 64)
 					case "Python":
-						v["artifact_digest"] = "sha256:" + strings.Repeat("b", 64)
-						v["publisher"].(map[string]interface{})["source_commit"] = strings.Repeat("c", 40)
+						v["artifact_digest"] = "sha256:e00bc0b74a0eb9f4edcd10846e1d56ebb9c95d7ff6218f3012afc2465dfd0707"
+						v["publisher"].(map[string]interface{})["source_commit"] = "9afc5fb74e46f2a4762f592614f5672bb7f3f204"
 					}
 				}
 			})
@@ -1354,7 +1519,7 @@ func TestReleaseVerifierRegistryExitCodes(t *testing.T) {
 			}
 			stubs := map[string]string{
 				"python3": "if [[ $FAILURE == classifier && $1 == -c && $2 == *'outage ='* ]]; then exit 3; fi\nif [[ $FAILURE == parser && $# == 4 && $1 == - && $2 == 0.4.1 ]]; then echo 'unclassified parser failure' >&2; exit 64; fi\nexec " + strconv.Quote(python) + " \"$@\"\n",
-				"git":     "if [[ $1 == ls-remote ]]; then\nif [[ $TARGET == git ]]; then printf '%040d\\trefs/tags/v0.4.1\\n' 0; else printf '%s\\trefs/tags/v0.4.1\\n' " + strings.Repeat("c", 40) + "; fi\nelse exec " + strconv.Quote(git) + " \"$@\"; fi\n",
+				"git":     "if [[ $1 == ls-remote ]]; then\nif [[ $TARGET == git ]]; then printf '%040d\\trefs/tags/v0.4.1\\n' 0; else printf '%s\\trefs/tags/v0.4.1\\n' 9afc5fb74e46f2a4762f592614f5672bb7f3f204; fi\nelse exec " + strconv.Quote(git) + " \"$@\"; fi\n",
 				"npm": `if [[ $1 == --version ]]; then echo 11.12.0; exit 0; fi
 if [[ $TARGET == install ]]; then
   if [[ $1 == install ]]; then
@@ -1411,7 +1576,7 @@ if [[ $target == crates ]]; then
   [[ $TARGET == crates && $FAILURE == mismatch ]] && digest=` + strings.Repeat("d", 64) + `
   printf '{"vers":"%s","cksum":"%s"}' "$RUST_VERSION" "$digest"
 else
-  digest=` + strings.Repeat("b", 64) + `
+  digest=e00bc0b74a0eb9f4edcd10846e1d56ebb9c95d7ff6218f3012afc2465dfd0707
   [[ $TARGET == pypi && $FAILURE == mismatch ]] && digest=` + strings.Repeat("d", 64) + `
   printf '{"urls":[{"packagetype":"bdist_wheel","filename":"pipelock_verify-0.4.1-py3-none-any.whl","digests":{"sha256":"%s"}}]}' "$digest"
 fi
