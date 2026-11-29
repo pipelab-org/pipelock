@@ -351,8 +351,8 @@ func (rp *ReverseProxyHandler) SetRequestPolicyPrepareFn(fn func(*http.Request, 
 // recorded, so a block response carries X-Pipelock-Receipt only when the
 // evidence exists.
 func (rp *ReverseProxyHandler) emitRecordedReceipt(opts receipt.EmitOpts) bool {
-	if rp.owner != nil && rp.owner.receiptEffects.enabled {
-		rp.owner.refuseEffect(receiptEffectContext(opts), rp.cfgPtr.Load(), opts, boundaryUpstreamSend)
+	if rp.owner.v3ReceiptsEnabled() {
+		return rp.owner.refuseEffect(receiptEffectContext(opts), rp.cfgPtr.Load(), opts, boundaryUpstreamSend) != ""
 	}
 	return rp.emitLegacyRecordedReceipt(opts)
 }
@@ -2604,6 +2604,11 @@ func (rp *ReverseProxyHandler) modifyResponse(resp *http.Response) error {
 			return
 		}
 		if !responseReceiptState.responseBlocked {
+			if resp.StatusCode == http.StatusSwitchingProtocols {
+				if effect, ok := resp.Request.Context().Value(reverseReceiptEffectKey{}).(reverseReceiptEffect); ok && effect.delivery != nil {
+					blockreason.SetRecordedReceipt(resp.Header, effect.delivery.admissionID)
+				}
+			}
 			if id := responseReceiptState.admissionReceiptID; id != "" && responseReceiptState.header.Get(blockreason.HeaderRecordedReceipt) == "" {
 				blockreason.SetRecordedReceipt(responseReceiptState.header, id)
 			}
@@ -2613,16 +2618,25 @@ func (rp *ReverseProxyHandler) modifyResponse(resp *http.Response) error {
 			blockreason.StripRecordedReceipt(responseReceiptState.header)
 			return
 		}
-		blockreason.SetRecordedReceipt(resp.Header, responseReceiptState.recordedBlockReceiptID)
+		if !rp.owner.v3ReceiptsEnabled() {
+			blockreason.SetRecordedReceipt(resp.Header, responseReceiptState.recordedBlockReceiptID)
+		}
 		blockreason.SetRecordedReceipt(responseReceiptState.header, responseReceiptState.recordedBlockReceiptID)
 	}()
 	prepareResponseReceipt := func(opts receipt.EmitOpts) receipt.EmitOpts {
 		opts = withReceiptConfig(withReceiptShard(opts, receiptShardFromContext(resp.Request.Context())), cfg)
-		rp.owner.refuseEffect(resp.Request.Context(), cfg, opts, boundaryDownstreamDelivery)
 		return opts
 	}
 	emitReverseReceipt := func(opts receipt.EmitOpts) {
 		opts = prepareResponseReceipt(opts)
+		if rp.owner.v3ReceiptsEnabled() && opts.Verdict == config.ActionBlock {
+			opts.ActionID = ""
+			id := rp.owner.refuseEffect(resp.Request.Context(), cfg, opts, boundaryDownstreamDelivery)
+			if responseReceiptState != nil {
+				responseReceiptState.recordedBlockReceiptID = id
+			}
+			return
+		}
 		if opts.Verdict == config.ActionBlock && rp.emitLegacyRecordedReceipt(opts) {
 			if responseReceiptState != nil {
 				responseReceiptState.recordedBlockReceiptID = opts.ActionID
@@ -2637,7 +2651,9 @@ func (rp *ReverseProxyHandler) modifyResponse(resp *http.Response) error {
 			return
 		}
 		// Asynchronous stream findings cannot change v3 response header state.
-		_ = rp.emitReceipt(prepareResponseReceipt(opts))
+		opts = prepareResponseReceipt(opts)
+		opts.ActionID = ""
+		rp.owner.refuseEffect(resp.Request.Context(), cfg, opts, boundaryDownstreamDelivery)
 	}
 
 	clientIP, _ := resp.Request.Context().Value(ctxKeyClientIP).(string)
@@ -4064,7 +4080,7 @@ func (rp *ReverseProxyHandler) errorHandler(w http.ResponseWriter, r *http.Reque
 		rp.metrics.RecordReverseProxyScanBlocked(scanDirectionRequest, scanner.ScannerSSRF)
 		rp.logger.LogBlocked(actx, scanner.ScannerSSRF, ssrfErr.logDetail())
 		actionID, _ := r.Context().Value(ctxKeyReverseActionID).(string)
-		if actionID == "" {
+		if actionID == "" || rp.owner.v3ReceiptsEnabled() {
 			actionID = receipt.NewActionID()
 		}
 		agent, _ := r.Context().Value(ctxKeyAgent).(string)

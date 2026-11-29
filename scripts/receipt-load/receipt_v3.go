@@ -37,6 +37,7 @@ type v3LoadCounts struct {
 	upstreamEnds    int
 	deliveryIntents int
 	deliveryEnds    int
+	headerActions   map[string]bool
 }
 
 func (n *v3LoadCounts) add(action v3.Action) error {
@@ -48,6 +49,9 @@ func (n *v3LoadCounts) add(action v3.Action) error {
 		return fmt.Errorf("unexpected v3 %s outcome: %s", action.EffectBoundary, action.OutcomeClass)
 	case action.EffectBoundary == "upstream_send" && action.Phase == "intent":
 		n.upstreamIntents++
+		if n.headerActions != nil && action.Verdict == config.ActionAllow {
+			n.headerActions[action.ActionID] = false
+		}
 	case action.EffectBoundary == "upstream_send" && action.Phase == "outcome":
 		n.upstreamEnds++
 	case action.EffectBoundary == "downstream_delivery" && action.Phase == "intent":
@@ -56,6 +60,9 @@ func (n *v3LoadCounts) add(action v3.Action) error {
 		n.deliveryEnds++
 	case action.Phase == "decision" && action.Verdict == "block":
 		n.blockDecisions++
+		if n.headerActions != nil {
+			n.headerActions[action.ActionID] = true
+		}
 	}
 	return nil
 }
@@ -90,6 +97,7 @@ func readLoadV3(ctx context.Context, dir string, key ed25519.PublicKey, counts *
 // v3IntegrityRun is what a finished v3 load run hands to the integrity check.
 type v3IntegrityRun struct {
 	opt      options
+	mode     string
 	dirs     runDirs
 	plan     workload
 	sink     *sink
@@ -129,7 +137,7 @@ func finishV3Integrity(ctx context.Context, run v3IntegrityRun) integrityReport 
 
 	verifyCtx, cancel := context.WithTimeout(ctx, verificationTimeout(opt))
 	defer cancel()
-	var counts v3LoadCounts
+	counts := v3LoadCounts{headerActions: make(map[string]bool)}
 	var result v3.Result
 	rep.Verify, result = verifyLoadV3(verifyCtx, dirs, &counts)
 	if rep.Verify.Exit != 0 {
@@ -138,6 +146,26 @@ func finishV3Integrity(ctx context.Context, run v3IntegrityRun) integrityReport 
 	}
 	if opt.restartAfter > 0 && !v3LoadContinues(result.Histories[0].Streams, opt.restartV3) {
 		rep.fail("restart continuity: verified history does not extend the pre-restart tip")
+	}
+	for slot, out := range outcomes {
+		if slot >= plan.total() || !out.ran || out.transportErr || !expectsReceiptHeader(run.mode, plan.blocked(slot)) {
+			continue
+		}
+		h := &rep.ReceiptHeader
+		h.Expected++
+		blockedAction, found := counts.headerActions[out.receiptHeader]
+		switch {
+		case out.receiptHeader == "":
+			h.Missing++
+			h.noteProblem(plan.key(slot) + ": response carried no receipt header")
+		case !found || blockedAction != plan.blocked(slot):
+			h.Mismatch++
+			h.noteProblem(plan.key(slot) + ": response ActionID is missing, reused or has the wrong verdict")
+		}
+		delete(counts.headerActions, out.receiptHeader)
+	}
+	if h := rep.ReceiptHeader; h.Missing > 0 || h.Mismatch > 0 {
+		rep.fail(fmt.Sprintf("receipt header: %d missing, %d mismatched", h.Missing, h.Mismatch))
 	}
 	allowed := plan.total() - blocked
 	for _, row := range []struct {

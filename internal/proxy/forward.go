@@ -148,7 +148,10 @@ func (p *Proxy) handleConnect(w http.ResponseWriter, r *http.Request) {
 	r = r.WithContext(warnCtx)
 	r = r.WithContext(context.WithValue(r.Context(), ctxKeyReceiptShard, selectedReceiptShard))
 	emitConnectReceipt := func(opts receipt.EmitOpts) {
-		p.refuseEffect(r.Context(), cfg, opts, boundaryTunnelOpen)
+		if p.v3ReceiptsEnabled() && opts.Verdict == config.ActionBlock {
+			blockreason.SetRecordedReceipt(w.Header(), p.refuseEffect(r.Context(), cfg, opts, boundaryTunnelOpen))
+			return
+		}
 		opts = withReceiptShard(opts, selectedReceiptShard)
 		opts = withReceiptConfig(opts, cfg)
 		if e := p.receiptEmitterPtr.Load(); e != nil && p.emitReceiptWithEmitter(opts, e) == nil {
@@ -872,8 +875,12 @@ func (p *Proxy) handleConnect(w http.ResponseWriter, r *http.Request) {
 		if errors.As(err, &ssrfErr) {
 			p.logger.LogBlocked(targetCtx, scanner.ScannerSSRF, ssrfErr.logDetail())
 			p.metrics.RecordTunnelBlocked(agentLabel)
+			refusalID := actionID
+			if p.v3ReceiptsEnabled() {
+				refusalID = receipt.NewActionID()
+			}
 			if p.emitRecordedReceipt(withReceiptShard(receipt.EmitOpts{
-				ActionID:  actionID,
+				ActionID:  refusalID,
 				Verdict:   config.ActionBlock,
 				Layer:     scanner.ScannerSSRF,
 				Pattern:   string(ssrfErr.reason),
@@ -883,7 +890,7 @@ func (p *Proxy) handleConnect(w http.ResponseWriter, r *http.Request) {
 				RequestID: requestID,
 				Agent:     agent,
 			}, selectedReceiptShard)) {
-				blockreason.SetRecordedReceipt(w.Header(), actionID)
+				blockreason.SetRecordedReceipt(w.Header(), refusalID)
 			}
 			writeBlockedError(w, ssrfErr.blockInfo().WithRequestID(requestID), "CONNECT blocked: "+ssrfErr.detail, http.StatusForbidden)
 			outcomeStatus = strconv.Itoa(http.StatusForbidden)
@@ -948,6 +955,7 @@ func (p *Proxy) handleConnect(w http.ResponseWriter, r *http.Request) {
 	// Send 200 Connection Established. A hijacked connection bypasses net/http's
 	// normal header serialization, so carry the already-validated recorded
 	// receipt explicitly when required-receipt admission completed.
+	blockreason.SetRecordedReceipt(w.Header(), p.v3AdmissionReceiptID(tunnelEffect, allowReceipt.ActionID))
 	var handshakeErr error
 	if recordedReceipt := w.Header().Get(blockreason.HeaderRecordedReceipt); recordedReceipt != "" {
 		_, handshakeErr = fmt.Fprintf(clientConn, "HTTP/1.1 200 Connection Established\r\n%s: %s\r\n\r\n", blockreason.HeaderRecordedReceipt, recordedReceipt)
@@ -1198,8 +1206,15 @@ func (p *Proxy) handleForwardHTTP(w http.ResponseWriter, r *http.Request) {
 	// audit context built from r.Context() below reports the real grade.
 	r = r.WithContext(context.WithValue(r.Context(), ctxKeyAgentAuth, string(id.Auth)))
 	refusalBoundary := boundaryUpstreamSend
+	var upstreamAdmitted bool
 	emitForwardReceipt := func(opts receipt.EmitOpts) {
-		p.refuseEffect(r.Context(), cfg, opts, refusalBoundary)
+		if p.v3ReceiptsEnabled() && opts.Verdict == config.ActionBlock {
+			if upstreamAdmitted {
+				opts.ActionID = ""
+			}
+			blockreason.SetRecordedReceipt(w.Header(), p.refuseEffect(r.Context(), cfg, opts, refusalBoundary))
+			return
+		}
 		opts = withReceiptShard(opts, selectedReceiptShard)
 		opts = withReceiptConfig(opts, cfg)
 		if opts.Layer == nativeStreamCloseLayer {
@@ -2745,6 +2760,7 @@ func (p *Proxy) handleForwardHTTP(w http.ResponseWriter, r *http.Request) {
 		writeReceiptEffectRefusal(w, forwardAllowReceipt.RequestID)
 		return
 	}
+	upstreamAdmitted = upstreamEffect != nil
 	defer func() { p.settleEffect(r.Context(), forwardAllowReceipt, upstreamEffect) }()
 	// Required receipt scanning and durability, effect admission, and
 	// envelope signing that buffers an unread body can outlast task
@@ -2759,7 +2775,7 @@ func (p *Proxy) handleForwardHTTP(w http.ResponseWriter, r *http.Request) {
 			reason, detail = session.TaskApprovalStale, staleTaskDetail
 		}
 		if reason != "" {
-			p.refuseAdmittedEffect(r.Context(), forwardAllowReceipt, upstreamEffect)
+			blockreason.SetRecordedReceipt(w.Header(), p.refuseAdmittedEffect(r.Context(), forwardAllowReceipt, upstreamEffect))
 		}
 		if reason != "" && !p.legacyReceiptsRequired(cfg) && !p.receiptEffects.enabled {
 			// No intent receipt was recorded, so the refusal is the only
@@ -2791,7 +2807,7 @@ func (p *Proxy) handleForwardHTTP(w http.ResponseWriter, r *http.Request) {
 	// A reload while the body was read or admission waited can revoke the
 	// replay evidence that relieved the URL. Refuse rather than send on it.
 	if replayUsed && !replay.current() {
-		p.refuseAdmittedEffect(r.Context(), forwardAllowReceipt, upstreamEffect)
+		blockreason.SetRecordedReceipt(w.Header(), p.refuseAdmittedEffect(r.Context(), forwardAllowReceipt, upstreamEffect))
 		p.logger.LogBlocked(actx, issuerQueryReplayStaleLayer, "replay evidence revoked before send")
 		p.metrics.RecordBlocked(r.URL.Hostname(), issuerQueryReplayStaleLayer, time.Since(start), agentLabel)
 		outcomeStatus, outcomeBytes, outcomeReason = strconv.Itoa(http.StatusForbidden), 0, issuerQueryReplayStaleLayer
@@ -2893,6 +2909,9 @@ func (p *Proxy) handleForwardHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	w, finishReceiptDelivery := p.startReceiptDelivery(w, r, cfg, forwardAllowReceipt)
 	defer finishReceiptDelivery()
+	if delivery, ok := w.(*v3DeliveryWriter); ok {
+		delivery.admissionID = p.v3AdmissionReceiptID(upstreamEffect, forwardAllowReceipt.ActionID)
+	}
 	defer func() { safeClose(resp.Body, "resp.Body", p.logger) }()
 	stripUpstreamPipelockNamespace(resp)
 	if !applyFullResponsePolicy(nil, resp) {

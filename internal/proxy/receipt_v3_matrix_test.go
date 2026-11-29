@@ -139,6 +139,64 @@ func newTestV3HTTPProxy(t *testing.T, surface string, required bool, createTemp 
 	return p, writer, dir, keys
 }
 
+func TestV3RecordedRefusalID(t *testing.T) {
+	for _, tc := range []struct {
+		name                 string
+		mint, admitted, fail bool
+	}{
+		{name: "caller supplied ID"},
+		{name: "minted ID", mint: true},
+		{name: "admitted refusal", admitted: true},
+		{name: "admitted refusal write failure", admitted: true, fail: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var fault func(string, string) (v3.StreamFile, error)
+			if tc.fail {
+				fault = v3AppendFault(3, true)
+			}
+			p, writer, dir, keys := newTestV3HTTPProxy(t, TransportForward, true, fault)
+			opts := receipt.EmitOpts{
+				Transport: TransportForward, Method: http.MethodGet, Target: "http://api.vendor.example",
+				ActionID: receipt.NewActionID(), Verdict: config.ActionBlock,
+			}
+			var recordedID string
+			if tc.admitted {
+				opts.Verdict = config.ActionAllow
+				token, err := p.admitEffect(t.Context(), p.CurrentConfig(), opts, boundaryUpstreamSend)
+				if err != nil {
+					t.Fatal(err)
+				}
+				recordedID = p.refuseAdmittedEffect(t.Context(), opts, token)
+			} else {
+				if tc.mint {
+					opts.ActionID = ""
+				}
+				recordedID = p.refuseEffect(t.Context(), p.CurrentConfig(), opts, boundaryUpstreamSend)
+			}
+			if err := writer.Close(t.Context(), nil); err != nil {
+				t.Fatal(err)
+			}
+			if tc.fail {
+				if recordedID != "" {
+					t.Fatalf("failed refusal returned %q", recordedID)
+				}
+				return
+			}
+			if recordedID == "" || (!tc.mint && recordedID != opts.ActionID) {
+				t.Fatalf("refusal returned %q for caller ID %q", recordedID, opts.ActionID)
+			}
+			matched := false
+			result, err := v3.VerifyPathsWithActions(t.Context(), []string{dir}, v3.Options{Directory: true, Keys: keys}, func(action v3.Action) error {
+				matched = matched || action.ActionID == recordedID && action.Verdict == config.ActionBlock
+				return nil
+			})
+			if err != nil || result.Verdict != "VALID" || !matched {
+				t.Fatalf("refusal %q did not verify: %s %v", recordedID, result.Verdict, err)
+			}
+		})
+	}
+}
+
 func TestV3HTTPTransportParity(t *testing.T) {
 	for _, surface := range []string{TransportFetch, TransportForward, TransportConnect, transportInterceptReceipt, TransportReverse, TransportWS} {
 		for _, required := range []bool{false, true} {
@@ -147,6 +205,7 @@ func TestV3HTTPTransportParity(t *testing.T) {
 				fault    func(string, string) (v3.StreamFile, error)
 				released bool
 				closed   bool
+				disabled bool
 				blocked  bool
 			}{
 				{name: "ok", released: true},
@@ -154,8 +213,15 @@ func TestV3HTTPTransportParity(t *testing.T) {
 				{name: "intent flush failure", fault: v3FirstAppendFault(false)},
 				{name: "writer unavailable", closed: true, released: !required},
 				{name: "policy block", blocked: true},
+				{name: "policy block with closed writer", blocked: true, closed: true},
+				{name: "receipts disabled allow", released: true, disabled: true},
+				{name: "receipts disabled block", blocked: true, disabled: true},
 			} {
 				t.Run(fmt.Sprintf("%s/required=%t/%s", surface, required, tc.name), func(t *testing.T) {
+					if required && tc.disabled {
+						t.Skip("disabled receipts use best-effort enforcement")
+					}
+					noWriter := tc.closed || tc.disabled
 					p, writer, dir, keys := newTestV3HTTPProxy(t, surface, required, tc.fault, func(cfg *config.Config) {
 						cfg.FlightRecorder.RequireReceipts = required
 						if tc.blocked && surface != TransportReverse {
@@ -166,6 +232,9 @@ func TestV3HTTPTransportParity(t *testing.T) {
 						if err := writer.Close(t.Context(), nil); err != nil {
 							t.Fatal(err)
 						}
+					}
+					if tc.disabled {
+						p.receiptEffects = proxyReceiptEffects{}
 					}
 					var reached, intentVisible atomic.Int64
 					type intentObservation struct {
@@ -183,7 +252,7 @@ func TestV3HTTPTransportParity(t *testing.T) {
 						default:
 						}
 					}
-					if surface == TransportConnect && !tc.closed {
+					if surface == TransportConnect && !noWriter {
 						p.dialer = v3ObservedDialer{contextDialer: p.dialer, beforeDial: func() {
 							checkIntent(boundaryTunnelOpen)
 						}}
@@ -191,7 +260,7 @@ func TestV3HTTPTransportParity(t *testing.T) {
 					observe := func() {
 						reached.Add(1)
 						if surface == TransportWS {
-							if !tc.closed {
+							if !noWriter {
 								checkIntent(boundaryUpstreamSend)
 							}
 							return
@@ -205,7 +274,8 @@ func TestV3HTTPTransportParity(t *testing.T) {
 							intentVisible.Add(1)
 						}
 					}
-					status, _ := exerciseV3Transport(t, p, surface, v3TransportExercise{policyBlock: tc.blocked}, observe)
+					var headers http.Header
+					status, _ := exerciseV3Transport(t, p, surface, v3TransportExercise{policyBlock: tc.blocked, headers: &headers}, observe)
 					select {
 					case prior := <-priorIntent:
 						if prior.err != nil {
@@ -218,7 +288,7 @@ func TestV3HTTPTransportParity(t *testing.T) {
 							intentVisible.Add(1)
 						}
 					default:
-						if tc.released && !tc.closed && (surface == TransportWS || surface == TransportConnect) {
+						if tc.released && !noWriter && (surface == TransportWS || surface == TransportConnect) {
 							t.Fatal("missing pre-effect observation")
 						}
 					}
@@ -228,7 +298,7 @@ func TestV3HTTPTransportParity(t *testing.T) {
 							want = http.StatusSwitchingProtocols
 						}
 						expectedPrior := int64(1)
-						if tc.closed {
+						if noWriter {
 							expectedPrior = 0
 						}
 						if status != want || reached.Load() != 1 || intentVisible.Load() != expectedPrior {
@@ -240,14 +310,36 @@ func TestV3HTTPTransportParity(t *testing.T) {
 					if err := writer.Close(t.Context(), nil); err != nil {
 						t.Fatal(err)
 					}
-					result, err := v3.VerifyPaths(t.Context(), []string{dir}, v3.Options{Directory: true, Keys: keys})
+					var actions []v3.Action
+					result, err := v3.VerifyPathsWithActions(t.Context(), []string{dir}, v3.Options{Directory: true, Keys: keys}, func(action v3.Action) error {
+						actions = append(actions, action)
+						return nil
+					})
 					if err != nil || result.Integrity != "ok" {
 						t.Fatalf("receipt verification: %+v (%v)", result, err)
 					}
 					if (tc.released || tc.closed || tc.blocked) && result.Verdict != "VALID" {
 						t.Fatalf("verdict=%s findings=%v", result.Verdict, result.Findings)
 					}
-					if tc.blocked && (result.Counts.Decisions == nil ||
+					id := headers.Get(blockreason.HeaderRecordedReceipt)
+					if !noWriter && (tc.blocked || required && tc.released) {
+						phase, verdict, boundary := "intent", config.ActionAllow, boundaryUpstreamSend
+						if surface == TransportConnect {
+							boundary = boundaryTunnelOpen
+						}
+						if tc.blocked {
+							phase, verdict = "decision", config.ActionBlock
+						}
+						if id == "" || !slices.ContainsFunc(actions, func(action v3.Action) bool {
+							return action.ActionID == id && action.Transport == surface && action.Phase == phase &&
+								action.Verdict == verdict && action.EffectBoundary == boundary
+						}) {
+							t.Errorf("response receipt %q does not identify a verified %s %s record", id, surface, verdict)
+						}
+					} else if id != "" {
+						t.Errorf("unexpected response receipt %q", id)
+					}
+					if tc.blocked && !noWriter && (result.Counts.Decisions == nil ||
 						!slices.Contains(*result.Counts.Decisions, v3.StateCount{State: "blocked", Count: 1})) {
 						t.Fatalf("expected one policy refusal: %+v", result)
 					}
@@ -257,7 +349,7 @@ func TestV3HTTPTransportParity(t *testing.T) {
 							t.Fatalf("expected one repaired refusal and zero completed effects: %+v", result)
 						}
 					}
-					if tc.released && !tc.closed {
+					if tc.released && !noWriter {
 						assertV3TransportEffects(t, dir, surface)
 					}
 				})
@@ -281,7 +373,10 @@ func (d v3ObservedDialer) DialContext(ctx context.Context, network, addr string)
 	return d.contextDialer.DialContext(ctx, network, addr)
 }
 
+const fixtureUpstreamReceiptID = "0190a3c4-1234-7abc-89ab-0123456789ab"
+
 type v3TransportExercise struct {
+	headers       *http.Header
 	ctx           context.Context
 	policyBlock   bool
 	upstreamError bool
@@ -303,6 +398,7 @@ func exerciseV3Transport(t *testing.T, p *Proxy, surface string, exercise v3Tran
 	}
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		observe()
+		w.Header().Set(blockreason.HeaderRecordedReceipt, fixtureUpstreamReceiptID)
 		if exercise.redirect && r.URL.Path != "/final" {
 			http.Redirect(w, r, "/final", http.StatusFound)
 			return
@@ -372,6 +468,9 @@ func exerciseV3Transport(t *testing.T, p *Proxy, surface string, exercise v3Tran
 		reply := requestWSHandshake(t, strings.TrimPrefix(server.URL, "http://"), strings.TrimPrefix(upstream.URL, "http://"), nil)
 		_ = reply.Body.Close()
 		waitForV3Transport(t, done)
+		if exercise.headers != nil {
+			*exercise.headers = reply.Header
+		}
 		return reply.StatusCode, ""
 	case transportInterceptReceipt:
 		cache, pool, cfg, _, logger, m := testInterceptSetup(t)
@@ -405,7 +504,7 @@ func exerciseV3Transport(t *testing.T, p *Proxy, surface string, exercise v3Tran
 			// TLS connection and hiding the refusal from the observer.
 			req := request("https://" + testLoopbackIP + "/example")
 			newInterceptHandler(ic, rt).ServeHTTP(downstream, req)
-			return response.Code, response.Body.String()
+			return v3ObservedResponse(exercise, response.Result(), response.Body.String())
 		}
 		clientConn, proxyConn := net.Pipe()
 		t.Cleanup(func() { _ = clientConn.Close() })
@@ -433,11 +532,18 @@ func exerciseV3Transport(t *testing.T, p *Proxy, surface string, exercise v3Tran
 		if err != nil {
 			t.Fatal(err)
 		}
-		return reply.StatusCode, string(body)
+		return v3ObservedResponse(exercise, reply, string(body))
 	default:
 		t.Fatalf("unknown surface %q", surface)
 	}
-	return response.Result().StatusCode, response.Body.String()
+	return v3ObservedResponse(exercise, response.Result(), response.Body.String())
+}
+
+func v3ObservedResponse(exercise v3TransportExercise, reply *http.Response, body string) (int, string) {
+	if exercise.headers != nil {
+		*exercise.headers = reply.Header
+	}
+	return reply.StatusCode, body
 }
 
 func exerciseV3Connect(t *testing.T, p *Proxy, exercise v3TransportExercise, observe func()) int {
@@ -489,7 +595,8 @@ func exerciseV3Connect(t *testing.T, p *Proxy, exercise v3TransportExercise, obs
 		_ = target.Close()
 	}
 	waitForV3Transport(t, accepted)
-	return reply.StatusCode
+	status, _ := v3ObservedResponse(exercise, reply, "")
+	return status
 }
 
 func waitForV3Transport(t *testing.T, done <-chan struct{}) {
@@ -808,6 +915,9 @@ func TestV3AdaptiveDeliveryRefusal(t *testing.T) {
 				observer.Header().Get(blockreason.HeaderReason) != string(blockreason.EscalationLevel) ||
 				strings.Contains(observer.Body.String(), "example content") {
 				t.Fatalf("adaptive response status=%d body=%q err=%v", observer.Code, observer.Body, err)
+			}
+			if id := observer.Result().Header.Get(blockreason.HeaderRecordedReceipt); id != "" {
+				t.Errorf("uniform adaptive refusal exposed receipt %q", id)
 			}
 			for _, status := range []int{http.StatusOK, http.StatusEarlyHints} {
 				observer := httptest.NewRecorder()
@@ -1683,20 +1793,24 @@ func TestV3DeliveryPreservesKillSwitchRefusal(t *testing.T) {
 func TestV3BufferedResponseEvidence(t *testing.T) {
 	for _, tc := range []struct{ surface, action string }{
 		{TransportForward, config.ActionWarn},
+		{TransportForward, config.ActionBlock},
 		{TransportFetch, config.ActionWarn},
 		{TransportFetch, config.ActionBlock},
 		{TransportReverse, config.ActionWarn},
+		{TransportReverse, config.ActionBlock},
 		{transportInterceptReceipt, config.ActionWarn},
 		{transportInterceptReceipt, config.ActionBlock},
 	} {
 		t.Run(tc.surface+"/"+tc.action, func(t *testing.T) {
 			const marker = "POLICY_MARKER"
-			p, writer, dir, _ := newTestV3HTTPProxy(t, tc.surface, false, nil, func(cfg *config.Config) {
+			p, writer, dir, _ := newTestV3HTTPProxy(t, tc.surface, true, nil, func(cfg *config.Config) {
+				cfg.FlightRecorder.RequireReceipts = true
 				cfg.ResponseScanning.Enabled = true
 				cfg.ResponseScanning.Action = tc.action
 				cfg.ResponseScanning.Patterns = []config.ResponseScanPattern{{Name: "response marker", Regex: marker}}
 			})
-			status, body := exerciseV3Transport(t, p, tc.surface, v3TransportExercise{ctx: t.Context(), responseBody: marker}, func() {})
+			var headers http.Header
+			status, body := exerciseV3Transport(t, p, tc.surface, v3TransportExercise{ctx: t.Context(), responseBody: marker, headers: &headers}, func() {})
 			wantStatus := http.StatusOK
 			if tc.action == config.ActionBlock {
 				wantStatus = http.StatusForbidden
@@ -1712,10 +1826,13 @@ func TestV3BufferedResponseEvidence(t *testing.T) {
 			}
 			actions := readV3TransportActions(t, dir)
 			for _, action := range actions {
-				if action.Layer != responseScanLayer || action.Verdict != tc.action || action.EffectBoundary != boundaryDownstreamDelivery {
+				if action.Verdict != tc.action || action.EffectBoundary != boundaryDownstreamDelivery {
 					continue
 				}
 				if tc.action == config.ActionBlock && action.Phase == "decision" {
+					if ids := headers.Values(blockreason.HeaderRecordedReceipt); !slices.Equal(ids, []string{action.ActionID}) {
+						t.Errorf("response receipt %q does not reference block %q exactly once", ids, action.ActionID)
+					}
 					return
 				}
 				if tc.action == config.ActionWarn && action.Phase == "intent" {

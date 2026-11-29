@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"strconv"
 
+	"github.com/luckyPipewrench/pipelock/internal/blockreason"
 	"github.com/luckyPipewrench/pipelock/internal/decide"
 	"github.com/luckyPipewrench/pipelock/internal/httpstream"
 	"github.com/luckyPipewrench/pipelock/internal/receipt"
@@ -27,6 +28,8 @@ type mcpListenerDenialWriter struct {
 	direction      string
 	wroteHeader    bool
 	localReply     *mcpListenerLocalReply
+	v3ReplyRefused bool
+	v3RefusalID    string
 	replyOwner     listenerReplyOwner
 	uniform        bool
 	uniformMessage string
@@ -72,6 +75,7 @@ func (r *mcpListenerLocalReply) WriteMessage(msg []byte) error {
 	if r.status != http.StatusNoContent && r.status != http.StatusNotModified {
 		w.Header().Set("Content-Length", strconv.Itoa(len(msg)))
 	}
+	r.writer.setRecordedReceipt()
 	w.WriteHeader(r.status)
 	if len(msg) != 0 {
 		n, err := w.Write(msg)
@@ -102,7 +106,7 @@ func (r *mcpListenerLocalReply) finish() {
 	if body == nil {
 		body = []byte{}
 	}
-	reply := mcpV3ReplyWriter{base: r, opts: r.opts, log: r.log, request: evidence}
+	reply := mcpV3ReplyWriter{base: r, opts: r.opts, log: r.log, request: evidence, beforeDeniedWrite: r.writer.recordV3RefusalID}
 	var err error
 	withListenerWriteDeadline(r.writer, func() {
 		switch {
@@ -111,6 +115,7 @@ func (r *mcpListenerLocalReply) finish() {
 			err = reply.WriteMessage(body)
 		case r.blocked != nil:
 			reply.request = r.blocked.v3Evidence
+			reply.recordedRefusalID = r.blocked.v3RefusalID
 			err = reply.deliverDenial(body, r.blocked.v3RefusalSigned, r.blocked.v3RefusalErr)
 		case r.writer.descriptor.kind != "":
 			err = reply.writeDeniedMessage(body)
@@ -129,7 +134,24 @@ func (w *mcpListenerDenialWriter) wireHeader(status int) {
 		local.status = status
 		return
 	}
+	w.setRecordedReceipt()
 	w.ResponseWriter.WriteHeader(status)
+}
+
+func (w *mcpListenerDenialWriter) recordV3RefusalID(id string) {
+	w.v3ReplyRefused = true
+	w.v3RefusalID = id
+}
+
+func (w *mcpListenerDenialWriter) setRecordedReceipt() {
+	if w.localReply == nil || w.uniform {
+		return
+	}
+	if w.v3ReplyRefused {
+		blockreason.SetRecordedReceipt(w.Header(), w.v3RefusalID)
+	} else if exchange := w.localReply.exchange; w.replyOwner == listenerReplyEffect && w.descriptor.kind == "" && exchange != nil {
+		blockreason.SetRecordedReceipt(w.Header(), exchange.admissionReceiptID())
+	}
 }
 
 func (w *mcpListenerDenialWriter) wireBody(p []byte) (int, error) {

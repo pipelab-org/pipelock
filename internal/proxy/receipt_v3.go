@@ -75,12 +75,25 @@ func (p *Proxy) admitEffect(ctx context.Context, cfg *config.Config, opts receip
 	return token, err
 }
 
-func (p *Proxy) refuseEffect(ctx context.Context, cfg *config.Config, opts receipt.EmitOpts, boundary string) {
-	if p == nil || !p.receiptEffects.enabled || opts.Verdict != config.ActionBlock {
-		return
+// refuseEffect returns the ID only after the signed refusal is recorded.
+func (p *Proxy) refuseEffect(ctx context.Context, cfg *config.Config, opts receipt.EmitOpts, boundary string) string {
+	if !p.v3ReceiptsEnabled() || opts.Verdict != config.ActionBlock {
+		return ""
 	}
-	opts.ActionID = receipt.NewActionID()
-	_ = p.recordEffectRefusal(ctx, cfg, opts, boundary)
+	if opts.ActionID == "" {
+		opts.ActionID = receipt.NewActionID()
+	}
+	if err := p.recordEffectRefusal(ctx, cfg, opts, boundary); err != nil {
+		return ""
+	}
+	return opts.ActionID
+}
+
+func (p *Proxy) v3AdmissionReceiptID(token *proxyEffectToken, actionID string) string {
+	if token != nil && p.receiptEffects.gate.RequiresReceipts() {
+		return actionID
+	}
+	return ""
 }
 
 func (p *Proxy) recordEffectRefusal(ctx context.Context, cfg *config.Config, opts receipt.EmitOpts, boundary string) error {
@@ -178,6 +191,9 @@ func roundTripReceiptEffect(base http.RoundTripper, req *http.Request) (*http.Re
 	if err != nil {
 		return nil, newReceiptEmissionBlockedRequest(err)
 	}
+	if effect.delivery != nil {
+		effect.delivery.admissionID = effect.owner.v3AdmissionReceiptID(token, effect.options.ActionID)
+	}
 	defer effect.owner.settleEffect(ctx, effect.options, token)
 	resp, err := base.RoundTrip(req)
 	effect.owner.confirmObservedEffect(ctx, effect.options, token, resp != nil)
@@ -187,9 +203,10 @@ func roundTripReceiptEffect(base http.RoundTripper, req *http.Request) (*http.Re
 type fetchReceiptEffectKey struct{}
 
 type fetchReceiptEffect struct {
-	p    *Proxy
-	cfg  *config.Config
-	opts receipt.EmitOpts
+	p           *Proxy
+	cfg         *config.Config
+	opts        receipt.EmitOpts
+	admissionID string
 }
 
 func (s *fetchReceiptEffect) redirect(req *http.Request, cfg *config.Config, gate ContractGateOutput) {
@@ -199,6 +216,7 @@ func (s *fetchReceiptEffect) redirect(req *http.Request, cfg *config.Config, gat
 		Target: req.URL.String(), Method: req.Method, Verdict: gate.Verdict,
 	})
 	s.cfg = cfg
+	s.admissionID = ""
 }
 
 type fetchReceiptTransport struct {
@@ -219,6 +237,7 @@ func (t fetchReceiptTransport) RoundTrip(req *http.Request) (*http.Response, err
 		}
 		return nil, newReceiptEmissionBlockedRequest(err)
 	}
+	s.admissionID = s.p.v3AdmissionReceiptID(token, opts.ActionID)
 	defer s.p.settleEffect(ctx, opts, token)
 	resp, err := t.base.RoundTrip(req)
 	s.p.confirmObservedEffect(ctx, opts, token, resp != nil)
@@ -333,10 +352,15 @@ func (e *proxyEffectEvidence) takeUpstream() ([]scanner.CredentialAudienceAllow,
 	return allows, upstream
 }
 
-func (p *Proxy) refuseAdmittedEffect(ctx context.Context, opts receipt.EmitOpts, token *proxyEffectToken) {
+func (p *Proxy) refuseAdmittedEffect(ctx context.Context, opts receipt.EmitOpts, token *proxyEffectToken) string {
+	if token == nil {
+		return ""
+	}
 	if err := token.Refuse(ctx); err != nil {
 		p.logReceiptEmissionFailure(opts, err)
+		return ""
 	}
+	return opts.ActionID
 }
 
 func collectReceiptResponseEvidence(opts receipt.EmitOpts, request []context.Context) {

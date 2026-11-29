@@ -418,7 +418,7 @@
       "fields": "`phase`, `effect_relation`, and `outcome_class` from the observed completion, refusal, or transport error, `policy.source` is `request_snapshot` with the digest of the config revision that decided this action, retained from that revision; otherwise `unavailable` and `hash` is omitted. A hash read at emit from the live resolver is not that revision, and the action ID is the original decision's, `caller.authn` is `none`, `contract` is included when this call sets the contract gate result, and omitted otherwise.",
       "when": "An admitted CONNECT tunnel ends and its required opening intent has a correlated outcome."
     },
-    "internal/proxy/forward.go/(*Proxy).handleConnect/emitRecordedReceipt/2ed05bb432b1ecc8": {
+    "internal/proxy/forward.go/(*Proxy).handleConnect/emitRecordedReceipt/08c2d9350efbfe26": {
       "fields": "`phase` and `effect_relation` from the decision that gates dialing, `policy.source` is `request_snapshot` with the digest of the config revision that decided this action, retained from that revision; otherwise `unavailable` and `hash` is omitted. A hash read at emit from the live resolver is not that revision, `caller.authn` is `none`.",
       "when": "`err != nil` and `errors.As(err, &ssrfErr)`. Records `ActionBlock`"
     },
@@ -1798,9 +1798,8 @@
     "internal/proxy/reverse.go/(*ReverseProxyHandler).emitLegacyRecordedReceipt/emitReceiptWithEmitter/3abafec052492eea": "Carries the producer's selected decision and attribution to the v1 or v2 writer.",
     "internal/proxy/reverse.go/(*ReverseProxyHandler).emitRecordedReceipt/emitLegacyRecordedReceipt/56535e2e707d6638": "Forwards the caller's selected reverse-proxy receipt to the legacy writer after v3 refusal handling.",
     "internal/proxy/reverse.go/(*ReverseProxyHandler).modifyResponse/emitLegacyRecordedReceipt/49319ccec9e21dc8": "Carries the effect boundary and decision context selected by its caller.",
-    "internal/proxy/reverse.go/(*ReverseProxyHandler).modifyResponse/emitReceipt/ad0544692308fd07": "Forwards the SSE callback's selected response decision to the legacy writer after v3 refusal handling, without updating response headers.",
     "internal/proxy/reverse.go/(*ReverseProxyHandler).modifyResponse/emitReverseReceipt/7fb3aa66db57510f": "Forwards the SSE callback's selected response decision to the existing reverse response receipt helper when v3 receipt effects are disabled.",
-    "internal/proxy/receipt_v3.go/(*Proxy).refuseEffect/recordEffectRefusal/61a6afc580d1e325": "The shared receipt adapter forwards decision attribution and the producer boundary to the receipt emitter.",
+    "internal/proxy/receipt_v3.go/(*Proxy).refuseEffect/recordEffectRefusal/1f02f09b016ade75": "The shared receipt adapter forwards decision attribution and the producer boundary to the receipt emitter.",
     "internal/proxy/sse.go/(*Proxy).legacySSEFindingConfirmer/sseFindingReceiptConfirmer/46d9a19dc80806ed": "The shared receipt adapter forwards decision attribution and the producer boundary to the receipt emitter.",
     "internal/mcp/receipt_v3.go/(MCPProxyOpts).admitV3CardBatch/AdmitBatch/c4caa5d6d38146cd": "Admits the signature and baseline checks with the request policy and attribution supplied by the Agent Card producer.",
     "internal/proxy/receipt_v3.go/(*Proxy).admitV3CardAcceptance/AdmitBatch/0ed04b1b137c0426": "Admits the signature and baseline checks with the request policy and attribution supplied by the Agent Card producer.",
@@ -1892,7 +1891,7 @@
     "internal/proxy/bodyscan.go/(*Proxy).evalHeaderDLP/recordCredentialAudienceAllows/9c82ca7412ec77dc": "upstream_send",
     "internal/proxy/forward.go/(*Proxy).handleConnect/emitForwardDenial/2c491386d87dec0b": "none",
     "internal/proxy/forward.go/(*Proxy).handleConnect/emitOutcomeReceipt/f630c3466dd17a6c": "tunnel_open",
-    "internal/proxy/forward.go/(*Proxy).handleConnect/emitRecordedReceipt/2ed05bb432b1ecc8": "tunnel_open",
+    "internal/proxy/forward.go/(*Proxy).handleConnect/emitRecordedReceipt/08c2d9350efbfe26": "tunnel_open",
     "internal/proxy/forward.go/(*Proxy).handleConnect/emitRequestPolicyReceipt/58c76ccbed0e20bf": "none",
     "internal/proxy/forward.go/(*Proxy).handleConnect/emitRequiredReceipt/7fdfae56770e80fc": "tunnel_open",
     "internal/proxy/forward.go/(*Proxy).handleConnect/recordCredentialAudienceAllows/12f1b18b4f6ac421": "tunnel_open",

@@ -1681,7 +1681,9 @@ func (p *Proxy) recordDecision(verdict, layer, pattern, transport, requestID str
 // allocated-but-unrecorded id would be false evidence, so block writers use
 // this and fail toward silence.
 func (p *Proxy) emitRecordedReceipt(opts receipt.EmitOpts) bool {
-	p.refuseEffect(receiptEffectContext(opts), p.cfgPtr.Load(), opts, boundaryForProxyDecision(opts.Transport))
+	if p.v3ReceiptsEnabled() {
+		return p.refuseEffect(receiptEffectContext(opts), p.cfgPtr.Load(), opts, boundaryForProxyDecision(opts.Transport)) != ""
+	}
 	if cfg := p.cfgPtr.Load(); cfg != nil {
 		opts = withReceiptConfig(opts, cfg)
 	}
@@ -5673,8 +5675,18 @@ func (p *Proxy) handleFetch(w http.ResponseWriter, r *http.Request) {
 	// it only at fetch time would report "unknown" for each event on the way.
 	r = r.WithContext(context.WithValue(r.Context(), ctxKeyAgentAuth, string(id.Auth)))
 	refusalBoundary := boundaryUpstreamSend
+	var fetchAttempted bool
 	emitFetchReceipt := func(opts receipt.EmitOpts) {
-		p.refuseEffect(r.Context(), cfg, opts, refusalBoundary)
+		if p.v3ReceiptsEnabled() && opts.Verdict == config.ActionBlock {
+			if fetchAttempted {
+				opts.ActionID = ""
+			}
+			id := p.refuseEffect(r.Context(), cfg, opts, refusalBoundary)
+			if opts.Layer != blockLayerReceiptEmission {
+				blockreason.SetRecordedReceipt(w.Header(), id)
+			}
+			return
+		}
 		opts = withReceiptShard(opts, selectedReceiptShard)
 		opts = withReceiptConfig(opts, cfg)
 		if e := p.receiptEmitterPtr.Load(); e != nil && p.emitReceiptWithEmitter(opts, e) == nil {
@@ -6783,6 +6795,7 @@ func (p *Proxy) handleFetch(w http.ResponseWriter, r *http.Request) {
 	}()
 
 	responseencoding.RequestIdentity(req.Header)
+	fetchAttempted = true
 	req, fetchReceipt := p.startFetchReceiptEffects(req, cfg, fetchAllowReceipt)
 	resp, err := p.client.Do(req) //nolint:gosec // G704: URL validated by scanner pipeline before reaching here
 	deliveredFrom := fetchAllowReceipt
@@ -7343,6 +7356,9 @@ func (p *Proxy) handleFetch(w http.ResponseWriter, r *http.Request) {
 	deliveredFrom.Shield = shieldSummary
 	w, finishReceiptDelivery := p.startReceiptDelivery(w, r, cfg, deliveredFrom)
 	defer finishReceiptDelivery()
+	if fetchReceipt != nil {
+		w.(*v3DeliveryWriter).admissionID = fetchReceipt.admissionID
+	}
 	writeErr := encodeJSON(w, http.StatusOK, FetchResponse{
 		URL:           displayURL,
 		Agent:         agent,
@@ -7461,7 +7477,11 @@ func (p *Proxy) filterAndActOnResponseScan(in responseScanContext) (blocked bool
 
 	out = content
 	emitResponseReceipt := func(opts receipt.EmitOpts) {
-		p.refuseEffect(reqCtx, cfg, opts, boundaryDownstreamDelivery)
+		if p.v3ReceiptsEnabled() && opts.Verdict == config.ActionBlock {
+			opts.ActionID = ""
+			blockreason.SetRecordedReceipt(w.Header(), p.refuseEffect(reqCtx, cfg, opts, boundaryDownstreamDelivery))
+			return
+		}
 		if e := p.receiptEmitterPtr.Load(); e != nil && p.emitReceiptWithEmitter(withReceiptConfig(opts, cfg), e) == nil {
 			blockreason.SetRecordedReceipt(w.Header(), opts.ActionID)
 		}

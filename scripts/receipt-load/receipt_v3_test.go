@@ -162,6 +162,71 @@ func TestV3LoadVerificationReport(t *testing.T) {
 	}
 }
 
+func TestV3LoadReceiptHeaderCorrelation(t *testing.T) {
+	const blockID, allowID, otherAllowID = "fixture-action", "fixture-allow", "fixture-other-allow"
+	dirs := newRunDirs(filepath.Join(t.TempDir(), "run"))
+	if err := dirs.create(); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(dirs.keys, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	actions := []v3.Action{blockedLoadAction()}
+	attempt := int64(1)
+	for _, id := range []string{allowID, otherAllowID} {
+		intent := blockedLoadAction()
+		intent.ActionID, intent.Phase, intent.Verdict = id, "intent", config.ActionAllow
+		intent.Attempt, intent.EffectRelation = &attempt, "before"
+		outcome := intent
+		outcome.Phase, outcome.EffectRelation, outcome.OutcomeClass = "outcome", "after", "completed"
+		delivery, delivered := intent, outcome
+		for _, action := range []*v3.Action{&delivery, &delivered} {
+			action.ActionID, action.ParentActionID = id+"-delivery", id
+			action.EffectBoundary = "downstream_delivery"
+		}
+		actions = append(actions, intent, outcome, delivery, delivered)
+	}
+	_, pub := testreceipt.V3(t, dirs.recorder, false, actions...)
+	if err := signing.SavePublicKey(pub, filepath.Join(dirs.keys, "flight-recorder-signing.key.pub")); err != nil {
+		t.Fatal(err)
+	}
+	plan := newWorkload(0, 0, 3)
+	receiver := &sink{plan: plan, seen: make([]atomic.Int32, plan.total())}
+	receiver.seen[1].Store(1)
+	receiver.seen[2].Store(1)
+	for _, tc := range []struct {
+		name, mode          string
+		headers             [3]string
+		expected            int
+		missing, mismatched int
+	}{
+		{name: "required", mode: modeRequired, headers: [3]string{blockID, allowID, otherAllowID}, expected: 3},
+		{name: "best effort", mode: modeBest, headers: [3]string{blockID}, expected: 1},
+		{name: "absent block", mode: modeBest, expected: 1, missing: 1},
+		{name: "absent allow", mode: modeRequired, headers: [3]string{blockID, "", otherAllowID}, expected: 3, missing: 1},
+		{name: "unknown", mode: modeBest, headers: [3]string{"different-action"}, expected: 1, mismatched: 1},
+		{name: "wrong verdict", mode: modeRequired, headers: [3]string{allowID, blockID, otherAllowID}, expected: 3, mismatched: 2},
+		{name: "delivery instead of admission", mode: modeRequired, headers: [3]string{blockID, allowID + "-delivery", otherAllowID}, expected: 3, mismatched: 1},
+		{name: "reused", mode: modeRequired, headers: [3]string{blockID, allowID, allowID}, expected: 3, mismatched: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var outcomes phaseResult
+			for _, id := range tc.headers {
+				outcomes.outcomes = append(outcomes.outcomes, requestOutcome{ran: true, receiptHeader: id})
+			}
+			got := finishIntegrity(t.Context(), options{receiptFormat: config.ReceiptFormatV3}, tc.mode, dirs, nil, plan, receiver, phaseResult{}, outcomes, time.Time{}, shutdownReport{Clean: true}, nil)
+			wantVerdict := verdictPass
+			if tc.missing+tc.mismatched > 0 {
+				wantVerdict = verdictFail
+			}
+			header := got.ReceiptHeader
+			if got.Verdict != wantVerdict || header.Expected != tc.expected || header.Missing != tc.missing || header.Mismatch != tc.mismatched {
+				t.Fatalf("integrity = %+v", got)
+			}
+		})
+	}
+}
+
 func TestV3LoadCountsAndRestartTip(t *testing.T) {
 	var counts v3LoadCounts
 	for _, boundary := range []string{"upstream_send", "downstream_delivery"} {
