@@ -261,8 +261,6 @@ type MCPProxyOpts struct {
 	// TaintExternalSource marks responses from this MCP transport as external
 	// content by default (HTTP/SSE and WebSocket upstreams).
 	TaintExternalSource bool
-	// TaintExternalSourceFn reports the current operator declaration.
-	TaintExternalSourceFn func() bool
 	// TaintTrustedSource marks this MCP server's responses as operator-trusted
 	// for taint classification. Independent findings such as DLP and tool
 	// poisoning can still raise hostile taint.
@@ -864,11 +862,7 @@ func (o MCPProxyOpts) mcpResponseTaintExternal() bool {
 	if o.TaintTrustedSourceFn != nil {
 		trusted = o.TaintTrustedSourceFn()
 	}
-	external := o.TaintExternalSource
-	if o.TaintExternalSourceFn != nil {
-		external = external || o.TaintExternalSourceFn()
-	}
-	return external && !trusted
+	return o.TaintExternalSource && !trusted
 }
 
 func (o MCPProxyOpts) cee() *CEEDeps {

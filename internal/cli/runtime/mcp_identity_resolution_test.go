@@ -224,3 +224,37 @@ func TestExternalMCPServerRequiresOperatorName(t *testing.T) {
 		})
 	}
 }
+
+// The declaration only adds external classification: a transport that is
+// already external (HTTP/WS) stays external whether or not it is listed.
+func TestExternalMCPServerNeverClearsExternal(t *testing.T) {
+	cfg := config.Defaults()
+	cfg.Taint.ExternalMCPServers = []string{"indexer"}
+	for _, armed := range []string{"indexer", "notes", ""} {
+		opts := mcp.MCPProxyOpts{TaintExternalSource: true}
+		applyMCPResponseSuppressOpts(&opts, cfg, identity.Resolution{Name: armed, ArmingName: armed})
+		if !opts.TaintExternalSource {
+			t.Fatalf("armed=%q cleared external classification", armed)
+		}
+	}
+	opts := mcp.MCPProxyOpts{}
+	applyMCPResponseSuppressOpts(&opts, config.Defaults(), identity.Resolution{Name: "indexer", ArmingName: "indexer"})
+	if opts.TaintExternalSource {
+		t.Fatal("empty list changed classification")
+	}
+}
+
+// Declaring a server external tightens classification, so a strict-mode reload
+// that adds a name is accepted; removing a name loosens it and is refused.
+func TestExternalMCPServerReloadInStrictMode(t *testing.T) {
+	old := config.Defaults()
+	old.Mode = config.ModeStrict
+	added := old.Clone()
+	added.Taint.ExternalMCPServers = []string{"indexer"}
+	if reason := reloadDowngradeRejectReason(old, added, config.ValidateReload(old, added)); reason != "" {
+		t.Fatalf("adding an external server was refused: %s", reason)
+	}
+	if reason := reloadDowngradeRejectReason(added, old, config.ValidateReload(added, old)); reason == "" {
+		t.Fatal("removing an external server in strict mode must be refused")
+	}
+}

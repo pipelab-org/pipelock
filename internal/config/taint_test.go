@@ -231,6 +231,7 @@ func TestTaintExternalMCPServerLoad(t *testing.T) {
 		{"name", "taint: {external_mcp_servers: [' indexer ']}", false, true},
 		{"url", "taint: {external_mcp_servers: ['https://example.org']}", true, false},
 		{"slash", "taint: {external_mcp_servers: ['foo/bar']}", true, false},
+		{"blank entry", "taint: {external_mcp_servers: ['']}", true, false},
 		{"conflict", "taint: {external_mcp_servers: [indexer], trusted_mcp_servers: [indexer]}", true, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -292,15 +293,20 @@ func TestTaintExternalMCPServerCloneHashWarnings(t *testing.T) {
 	if a.Taint.ExternalMCPServers[0] != "alpha" {
 		t.Fatal("clone shares list")
 	}
-	for _, pair := range [][2]*Config{{Defaults(), a}, {a, Defaults()}} {
-		found := false
-		for _, w := range ValidateReload(pair[0], pair[1]) {
+	// Adding names tightens classification: no warning, so strict mode and
+	// required contracts accept it. Removing names loosens it: a rejectable warning.
+	warned := func(old, updated *Config) bool {
+		for _, w := range ValidateReload(old, updated) {
 			if w.Field == "taint.external_mcp_servers" {
-				found = true
+				return w.Disposition != ReloadWarningDispositionAdvisory
 			}
 		}
-		if !found {
-			t.Fatal("missing reload warning")
-		}
+		return false
+	}
+	if warned(Defaults(), a) {
+		t.Fatal("adding external servers must not warn")
+	}
+	if !warned(a, Defaults()) {
+		t.Fatal("removing external servers must emit a rejectable warning")
 	}
 }

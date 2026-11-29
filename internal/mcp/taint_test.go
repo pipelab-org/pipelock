@@ -888,30 +888,6 @@ func TestEvaluateMCPTaint_RuntimeTaskOverrideHonorsBoundary(t *testing.T) {
 	}
 }
 
-func TestMCPExternalSourceReload(t *testing.T) {
-	external, trusted := false, false
-	opts := MCPProxyOpts{TaintExternalSourceFn: func() bool { return external }, TaintTrustedSourceFn: func() bool { return trusted }}
-	if opts.mcpResponseTaintExternal() {
-		t.Fatal("default external")
-	}
-	external = true
-	if !opts.mcpResponseTaintExternal() {
-		t.Fatal("addition ignored")
-	}
-	trusted = true
-	if opts.mcpResponseTaintExternal() {
-		t.Fatal("trust ignored")
-	}
-	trusted, external = false, false
-	if opts.mcpResponseTaintExternal() {
-		t.Fatal("removal ignored")
-	}
-	opts.TaintExternalSource = true
-	if !opts.mcpResponseTaintExternal() {
-		t.Fatal("transport external cleared")
-	}
-}
-
 // A stdio response is external only when the operator declared the proven
 // server; an undeclared stdio server keeps today's internal_generated default.
 func TestForwardScanned_StdioDeclaredExternalContaminatesSession(t *testing.T) {
@@ -937,7 +913,7 @@ func TestForwardScanned_StdioDeclaredExternalContaminatesSession(t *testing.T) {
 				transport.NewStdioWriter(&out),
 				&bytes.Buffer{},
 				nil,
-				MCPProxyOpts{Scanner: sc, Rec: rec, TaintCfg: &cfg.Taint, TaintExternalSourceFn: func() bool { return declared }},
+				MCPProxyOpts{Scanner: sc, Rec: rec, TaintCfg: &cfg.Taint, TaintExternalSource: declared},
 			); err != nil {
 				t.Fatalf("ForwardScanned() error = %v", err)
 			}
