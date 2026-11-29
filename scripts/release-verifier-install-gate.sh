@@ -158,7 +158,7 @@ expected = {
     "Python": {
         "package": "pipelock-verify",
         "install_source": "PyPI",
-        "repository": "luckyPipewrench/pipelock-verify-python",
+        "repository": "pipelab-org/pipelock-verify-python",
         "workflow": ".github/workflows/release.yml",
         "environment": "pypi",
     },
@@ -191,6 +191,39 @@ def verifier_repository(entry):
         raise SystemExit("unrecognized historical verifier publication version")
     return "pipelab-org/pipelock"
 
+# Published Python verifier releases before the repository transfer retain their
+# original publisher identity. Each exception binds the version, tag, peeled
+# commit, and wheel digest; it does not authorize the old owner to publish
+# another release.
+historical_python_sources = {
+    "0.4.1": (
+        "9afc5fb74e46f2a4762f592614f5672bb7f3f204",
+        "sha256:e00bc0b74a0eb9f4edcd10846e1d56ebb9c95d7ff6218f3012afc2465dfd0707",
+    ),
+}
+
+def python_verifier_repository(entry):
+    version = entry["version"]
+    publisher = entry["publisher"]
+    if publisher["source_ref"] != f"v{version}":
+        raise SystemExit("Python verifier source ref does not match inventory version")
+    if version in historical_python_sources:
+        expected_commit, expected_digest = historical_python_sources[version]
+        if publisher["source_commit"] != expected_commit:
+            raise SystemExit("historical Python verifier source commit mismatch")
+        if entry["artifact_digest"] != expected_digest:
+            raise SystemExit("historical Python verifier artifact digest mismatch")
+        return "luckyPipewrench/pipelock-verify-python"
+    parts = version.split(".")
+    if len(parts) != 3 or any(
+        not part.isascii() or not part.isdecimal() or (len(part) > 1 and part.startswith("0"))
+        for part in parts
+    ):
+        raise SystemExit("unsupported Python verifier publication version")
+    if tuple(map(int, parts)) <= (0, 4, 1):
+        raise SystemExit("unrecognized historical Python verifier publication version")
+    return "pipelab-org/pipelock-verify-python"
+
 seen = set()
 for entry in inventory.get("verifiers", []):
     publisher = entry.get("publisher", {})
@@ -206,6 +239,8 @@ for entry in inventory.get("verifiers", []):
     contract = dict(expected[language])
     if language in {"TypeScript", "Rust"}:
         contract["repository"] = verifier_repository(entry)
+    elif language == "Python":
+        contract["repository"] = python_verifier_repository(entry)
     actual = {
         "package": entry["package"],
         "install_source": entry["install_source"],
