@@ -196,7 +196,8 @@ func gluedMatchNames(matches []TextDLPMatch) []string {
 // Forcing gluedCandidateConfirmedInSource true reports that card twice.
 func TestGluedCandidateConfirmedInSourceChangesCardCount(t *testing.T) {
 	s := gluedBoundaryScanner(t)
-	got := s.ScanTextForDLP(context.Background(), "a4111 1111 1111 1111")
+	sample := "a" + strings.Join([]string{"4111", "1111", "1111", "1111"}, " ")
+	got := s.ScanTextForDLP(context.Background(), sample)
 	n := 0
 	for _, match := range got.Matches {
 		if match.PatternName == "Credit Card Number" {
