@@ -2718,7 +2718,9 @@ func TestV3FetchUpstreamErrorReceiptHeader(t *testing.T) {
 			if rec.Code != http.StatusBadGateway {
 				t.Fatalf("status = %d, want %d, body = %q", rec.Code, http.StatusBadGateway, rec.Body.String())
 			}
-			gotHeader := rec.Header().Get(blockreason.HeaderRecordedReceipt)
+			resp := rec.Result()
+			defer func() { _ = resp.Body.Close() }()
+			gotHeader := resp.Header.Get(blockreason.HeaderRecordedReceipt)
 			if err := writer.Close(t.Context(), nil); err != nil {
 				t.Fatal(err)
 			}
