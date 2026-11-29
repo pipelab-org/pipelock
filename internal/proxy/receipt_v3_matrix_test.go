@@ -1200,6 +1200,83 @@ func TestV3InterceptIssuerQueryBatch(t *testing.T) {
 	t.Fatal("intercept send lacked supporting issuer allowances")
 }
 
+type v3DeliveryOutcomeObserveFile struct {
+	*os.File
+	onDeliveryOutcome func()
+}
+
+func (f *v3DeliveryOutcomeObserveFile) Write(data []byte) (int, error) {
+	n, err := f.File.Write(data)
+	if err == nil && bytes.Contains(data, []byte(`"effect_boundary":"downstream_delivery"`)) &&
+		bytes.Contains(data, []byte(`"phase":"outcome"`)) && f.onDeliveryOutcome != nil {
+		f.onDeliveryOutcome()
+	}
+	return n, err
+}
+
+func TestInterceptAndRequestWithRecorderWaitsForV3ReceiptSettlement(t *testing.T) {
+	const targetHost = "elsewhere.vendor.example"
+	for _, required := range []bool{false, true} {
+		t.Run(fmt.Sprintf("required=%t", required), func(t *testing.T) {
+			e := newDelegationEnv(t, func(c *config.Config) {
+				c.FetchProxy.Monitoring.IssuedRedirectDelegations[0].TargetOrigins = []string{"https://" + targetHost}
+				c.FlightRecorder.RequireReceipts = required
+			})
+			var deliveryOutcomes atomic.Int32
+			observeCreateTemp := func(dir, pattern string) (v3.StreamFile, error) {
+				file, err := os.CreateTemp(dir, pattern)
+				if err != nil {
+					return nil, err
+				}
+				return &v3DeliveryOutcomeObserveFile{
+					File: file,
+					onDeliveryOutcome: func() {
+						deliveryOutcomes.Add(1)
+					},
+				}, nil
+			}
+			_, writer, dir, keys := newTestV3HTTPProxy(t, transportInterceptReceipt, required, observeCreateTemp)
+			WithV3ReceiptWriter(writer)(e.p)
+			rph := newReceiptProxyHelperWithMetrics(t, e.m)
+			e.p.receiptEmitterPtr.Store(rph.emitter)
+
+			first, second := joinedCardHalves()
+			target := joinedDetailURL(targetHost, "wo="+first+"&site="+second+"&"+delegationTicketQuery())
+			e.issue(http.StatusFound, target)
+			if got := e.do("agent-one", http.MethodGet, delegationSourceURL()); got != http.StatusFound {
+				t.Fatalf("source redirect status = %d, want 302", got)
+			}
+			if got := deliveryOutcomes.Load(); got != 1 {
+				t.Fatalf("downstream_delivery outcomes after request 1 = %d, want 1 before e.do returns", got)
+			}
+			targetURL, err := url.Parse(target)
+			if err != nil {
+				t.Fatal(err)
+			}
+			e.servePage(targetURL.RequestURI())
+			if got := e.do("agent-one", http.MethodGet, "https://"+targetHost+"/records/list"); got != http.StatusOK {
+				t.Fatalf("destination page status = %d, want 200", got)
+			}
+			if got := deliveryOutcomes.Load(); got != 2 {
+				t.Fatalf("downstream_delivery outcomes after request 2 = %d, want 2 before e.do returns", got)
+			}
+			if got := e.do("agent-one", http.MethodGet, target); got != http.StatusOK {
+				t.Fatalf("issued URL status = %d, want 200", got)
+			}
+			if got := deliveryOutcomes.Load(); got != 3 {
+				t.Fatalf("downstream_delivery outcomes after request 3 = %d, want 3 before e.do returns", got)
+			}
+			if err := writer.Close(t.Context(), nil); err != nil {
+				t.Fatal(err)
+			}
+			result, err := v3.VerifyPaths(t.Context(), []string{dir}, v3.Options{Directory: true, Keys: keys})
+			if err != nil || result.Verdict != "VALID" {
+				t.Fatalf("verification: %+v (%v)", result, err)
+			}
+		})
+	}
+}
+
 func runV3MatrixUpstreamError(t *testing.T) {
 	for _, surface := range []string{TransportFetch, TransportForward, TransportConnect, transportInterceptReceipt, TransportReverse, TransportWS} {
 		for _, required := range []bool{false, true} {
