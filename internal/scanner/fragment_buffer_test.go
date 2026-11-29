@@ -1167,6 +1167,15 @@ func TestFragmentBuffer_SinglePassAndCardWhitespaceParity(t *testing.T) {
 		if !memo.lookup(cardKey, joined) {
 			t.Fatal("expected unmemoized card view to be scanned and memoized")
 		}
+		// Reciprocal case: seed only cardKey and verify nonCardKey is scanned and memoized.
+		cardOnlyMemo := &fragmentCleanMemo{limit: 4096}
+		cardOnlyMemo.store(cardKey, joined)
+		if got := scanOneFragmentContinuityView(context.Background(), sc, frags, cardOnlyMemo, "s1", false); len(got) != 0 {
+			t.Fatalf("unexpected matches on clean reciprocal partial-memo scan: %+v", got)
+		}
+		if !cardOnlyMemo.lookup(nonCardKey, joined) {
+			t.Fatal("expected unmemoized non-card view to be scanned and memoized")
+		}
 		// Calling scanFragmentViewPrepared directly on an already-memoized view returns nil immediately.
 		if got := scanFragmentViewPrepared(context.Background(), sc, frags, fragmentScanView{memo: memo, stream: "s1"}, joined, nil, false); got != nil {
 			t.Fatalf("expected nil on direct memoized hit, got: %+v", got)
