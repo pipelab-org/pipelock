@@ -1114,4 +1114,81 @@ func TestFragmentBuffer_SinglePassAndCardWhitespaceParity(t *testing.T) {
 		}
 		t.Fatalf("expected double-base64 split card to be detected, got: %+v", got)
 	})
+
+	t.Run("fewer_than_min_fragments_returns_nil", func(t *testing.T) {
+		frags := []fragment{{data: []byte("only-one"), continuity: []byte("c1")}}
+		if got := scanOneFragmentContinuityView(context.Background(), sc, frags, nil, "s1", false); got != nil {
+			t.Fatalf("expected nil for single fragment, got: %+v", got)
+		}
+	})
+
+	t.Run("join_normalized_fragments_reports_unstable_normalizer", func(t *testing.T) {
+		frags := []fragment{{data: []byte("a")}, {data: []byte("b")}}
+		if _, ok := joinNormalizedFragments(frags, func([]byte) ([]byte, bool) { return nil, false }); ok {
+			t.Fatal("expected unstable normalizer to report ok=false")
+		}
+	})
+
+	t.Run("no_generic_card_patterns_skips_card_view", func(t *testing.T) {
+		cfg := config.Defaults()
+		cfg.Internal = nil
+		cfg.SSRF.IPAllowlist = []string{"127.0.0.0/8", "::1/128"}
+		cfg.DLP.Patterns = []config.DLPPattern{
+			{Name: "Custom Secret", Regex: `CSECRET_[A-Z0-9]{12}`, Severity: config.SeverityHigh},
+		}
+		noCardSC := MustNew(cfg)
+		t.Cleanup(noCardSC.Close)
+		if noCardSC.hasGenericCardPatterns() {
+			t.Fatal("expected scanner without generic card patterns")
+		}
+		frags := []fragment{
+			{data: []byte("CSECRET_ABCD"), sourceRequestID: []byte("f1"), continuity: []byte("c1")},
+			{data: []byte("EFGH1234"), sourceRequestID: []byte("f2"), continuity: []byte("c1")},
+		}
+		got := scanOneFragmentContinuityView(context.Background(), noCardSC, frags, nil, "s1", false)
+		if len(got) != 1 || got[0].PatternName != "Custom Secret" {
+			t.Fatalf("expected Custom Secret match without card patterns, got: %+v", got)
+		}
+	})
+
+	t.Run("partial_memo_hit_scans_only_unmemoized_view", func(t *testing.T) {
+		memo := &fragmentCleanMemo{limit: 4096}
+		frags := []fragment{
+			{data: []byte("plain-a-"), continuity: []byte("c1")},
+			{data: []byte("plain-b"), continuity: []byte("c1")},
+		}
+		joined := "plain-a-plain-b"
+		nonCardKey := fragmentCleanKey{scanner: sc, stream: "s1", continuity: "c1", cardText: false}
+		memo.store(nonCardKey, joined)
+		if got := scanOneFragmentContinuityView(context.Background(), sc, frags, memo, "s1", false); len(got) != 0 {
+			t.Fatalf("unexpected matches on clean partial-memo scan: %+v", got)
+		}
+		// Calling scanFragmentViewPrepared directly on an already-memoized view returns nil immediately.
+		if got := scanFragmentViewPrepared(context.Background(), sc, frags, fragmentScanView{memo: memo, stream: "s1"}, joined, nil, false); got != nil {
+			t.Fatalf("expected nil on direct memoized hit, got: %+v", got)
+		}
+	})
+
+	t.Run("crlf_split_card_with_warn_mode_luhn_emits_no_spurious_warning", func(t *testing.T) {
+		cfg := config.Defaults()
+		cfg.Internal = nil
+		cfg.SSRF.IPAllowlist = []string{"127.0.0.0/8", "::1/128"}
+		for i := range cfg.DLP.Patterns {
+			if cfg.DLP.Patterns[i].Name == "Credit Card Number" {
+				cfg.DLP.Patterns[i].Action = config.ActionWarn
+			}
+		}
+		warnSC := MustNew(cfg)
+		t.Cleanup(warnSC.Close)
+		var warnings int
+		warnSC.SetDLPWarnHook(func(context.Context, string, string) { warnings++ })
+		frags := []fragment{
+			{data: []byte(card[:8] + "\r\n"), sourceRequestID: []byte("f1"), continuity: []byte("c1")},
+			{data: []byte(card[8:]), sourceRequestID: []byte("f2"), continuity: []byte("c1")},
+		}
+		got := scanOneFragmentContinuityView(context.Background(), warnSC, frags, nil, "s1", false)
+		if len(got) != 0 || warnings != 0 {
+			t.Fatalf("expected no match or warning across CRLF card split, got matches=%+v warnings=%d", got, warnings)
+		}
+	})
 }
