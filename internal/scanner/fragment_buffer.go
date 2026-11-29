@@ -951,35 +951,7 @@ type fragmentScanView struct {
 	tagView, cards bool
 }
 
-func scanOneFragmentContinuityView(ctx context.Context, sc *Scanner, fragments []fragment, memo *fragmentCleanMemo, stream string, tagView bool) []DLPMatch {
-	matches := scanFragmentView(ctx, sc, fragments, fragmentScanView{memo: memo, stream: stream, tagView: tagView})
-	cards := scanFragmentView(ctx, sc, fragments, fragmentScanView{memo: memo, stream: stream, tagView: tagView, cards: true})
-	return append(matches, cards...)
-}
-
-func scanFragmentView(ctx context.Context, sc *Scanner, fragments []fragment, view fragmentScanView) []DLPMatch {
-	memo, stream, tagView := view.memo, view.stream, view.tagView
-	normalizeView := normalizeFragmentForDLP
-	if view.cards {
-		normalizeView = normalizeFragmentForCardText
-	}
-	seenWarning := false
-	scan := func(text string, quiet bool) TextDLPResult {
-		result := sc.ScanTextForDLPQuiet(ctx, text)
-		seenWarning = seenWarning || len(result.InformationalMatches) > 0
-		result.Matches = slices.DeleteFunc(result.Matches, func(m TextDLPMatch) bool { return m.genericCard != view.cards })
-		result.InformationalMatches = slices.DeleteFunc(result.InformationalMatches, func(m TextDLPMatch) bool { return m.genericCard != view.cards })
-		result.Clean = len(result.Matches) == 0 && !result.Incomplete
-		if !quiet {
-			sc.EmitTextDLPWarnMatches(ctx, result.InformationalMatches)
-		}
-		return result
-	}
-
-	if len(fragments) < minFragmentsForMatch {
-		return nil
-	}
-
+func joinNormalizedFragments(fragments []fragment, normalizeView func([]byte) ([]byte, bool)) (string, bool) {
 	var buf strings.Builder
 	size := 0
 	for _, f := range fragments {
@@ -992,17 +964,147 @@ func scanFragmentView(ctx context.Context, sc *Scanner, fragments []fragment, vi
 			// Scanner spans index another normalization pass. If the bounded
 			// pipeline does not reach a fixed point, no fragment boundary can be
 			// trusted; block without claiming contributor provenance.
-			return []DLPMatch{{PatternName: fragmentDLPNormalizationFailure}}
+			return "", false
 		}
 		_, _ = buf.Write(normalized)
 	}
+	return buf.String(), true
+}
 
-	text := buf.String()
-	key := fragmentCleanKey{scanner: sc, stream: stream, continuity: string(fragments[0].continuity), unicodeTags: tagView, cardText: view.cards}
-	if memo != nil && memo.lookup(key, text) {
+func fragmentsHaveCardWhitespace(fragments []fragment) bool {
+	for _, f := range fragments {
+		if bytes.ContainsAny(f.data, "\t\n\r") {
+			return true
+		}
+	}
+	return false
+}
+
+func splitFragmentViewResult(combined TextDLPResult, cards bool) TextDLPResult {
+	out := TextDLPResult{
+		Incomplete: combined.Incomplete,
+	}
+	for _, m := range combined.Matches {
+		if m.genericCard == cards {
+			out.Matches = append(out.Matches, m)
+		}
+	}
+	for _, m := range combined.InformationalMatches {
+		if m.genericCard == cards {
+			out.InformationalMatches = append(out.InformationalMatches, m)
+		}
+	}
+	out.Clean = len(out.Matches) == 0 && !out.Incomplete
+	return out
+}
+
+func scanOneFragmentContinuityView(ctx context.Context, sc *Scanner, fragments []fragment, memo *fragmentCleanMemo, stream string, tagView bool) []DLPMatch {
+	if len(fragments) < minFragmentsForMatch {
 		return nil
 	}
-	result := scan(text, false)
+	nonCardView := fragmentScanView{memo: memo, stream: stream, tagView: tagView}
+	cardView := fragmentScanView{memo: memo, stream: stream, tagView: tagView, cards: true}
+
+	text, ok := joinNormalizedFragments(fragments, normalizeFragmentForDLP)
+	if !sc.hasGenericCardPatterns() {
+		if !ok {
+			return []DLPMatch{{PatternName: fragmentDLPNormalizationFailure}}
+		}
+		return scanFragmentViewPrepared(ctx, sc, fragments, nonCardView, text, nil, false)
+	}
+
+	var (
+		cardText string
+		cardOK   bool
+	)
+	if !fragmentsHaveCardWhitespace(fragments) {
+		// normalize.ForCardText is identical to normalize.ForDLP when no
+		// fragment contains \t, \n, or \r.
+		cardText, cardOK = text, ok
+	} else {
+		cardText, cardOK = joinNormalizedFragments(fragments, normalizeFragmentForCardText)
+	}
+
+	if !ok || !cardOK {
+		var matches []DLPMatch
+		if !ok {
+			matches = append(matches, DLPMatch{PatternName: fragmentDLPNormalizationFailure})
+		} else {
+			matches = append(matches, scanFragmentViewPrepared(ctx, sc, fragments, nonCardView, text, nil, false)...)
+		}
+		if !cardOK {
+			matches = append(matches, DLPMatch{PatternName: fragmentDLPNormalizationFailure})
+		} else {
+			matches = append(matches, scanFragmentViewPrepared(ctx, sc, fragments, cardView, cardText, nil, false)...)
+		}
+		return matches
+	}
+
+	nonCardKey := fragmentCleanKey{scanner: sc, stream: stream, continuity: string(fragments[0].continuity), unicodeTags: tagView, cardText: false}
+	cardKey := fragmentCleanKey{scanner: sc, stream: stream, continuity: string(fragments[0].continuity), unicodeTags: tagView, cardText: true}
+	nonCardClean := memo != nil && memo.lookup(nonCardKey, text)
+	cardClean := memo != nil && memo.lookup(cardKey, cardText)
+	if nonCardClean && cardClean {
+		return nil
+	}
+
+	if !nonCardClean && !cardClean && text == cardText {
+		combined := sc.ScanTextForDLPQuiet(ctx, text)
+		seenWarning := len(combined.InformationalMatches) > 0
+		if combined.Clean && len(combined.Matches) == 0 && !seenWarning {
+			if memo != nil {
+				memo.store(nonCardKey, text)
+				memo.store(cardKey, cardText)
+			}
+			return nil
+		}
+		nonCardRes := splitFragmentViewResult(combined, false)
+		cardRes := splitFragmentViewResult(combined, true)
+		matches := scanFragmentViewPrepared(ctx, sc, fragments, nonCardView, text, &nonCardRes, seenWarning)
+		cards := scanFragmentViewPrepared(ctx, sc, fragments, cardView, cardText, &cardRes, seenWarning)
+		return append(matches, cards...)
+	}
+
+	var matches []DLPMatch
+	if !nonCardClean {
+		matches = append(matches, scanFragmentViewPrepared(ctx, sc, fragments, nonCardView, text, nil, false)...)
+	}
+	if !cardClean {
+		matches = append(matches, scanFragmentViewPrepared(ctx, sc, fragments, cardView, cardText, nil, false)...)
+	}
+	return matches
+}
+
+func scanFragmentViewPrepared(ctx context.Context, sc *Scanner, fragments []fragment, view fragmentScanView, text string, preScanned *TextDLPResult, preSeenWarning bool) []DLPMatch {
+	memo, stream, tagView := view.memo, view.stream, view.tagView
+	normalizeView := normalizeFragmentForDLP
+	if view.cards {
+		normalizeView = normalizeFragmentForCardText
+	}
+	seenWarning := preSeenWarning
+	scan := func(candidate string, quiet bool) TextDLPResult {
+		result := sc.ScanTextForDLPQuiet(ctx, candidate)
+		seenWarning = seenWarning || len(result.InformationalMatches) > 0
+		result.Matches = slices.DeleteFunc(result.Matches, func(m TextDLPMatch) bool { return m.genericCard != view.cards })
+		result.InformationalMatches = slices.DeleteFunc(result.InformationalMatches, func(m TextDLPMatch) bool { return m.genericCard != view.cards })
+		result.Clean = len(result.Matches) == 0 && !result.Incomplete
+		if !quiet {
+			sc.EmitTextDLPWarnMatches(ctx, result.InformationalMatches)
+		}
+		return result
+	}
+
+	key := fragmentCleanKey{scanner: sc, stream: stream, continuity: string(fragments[0].continuity), unicodeTags: tagView, cardText: view.cards}
+	var result TextDLPResult
+	if preScanned != nil {
+		result = *preScanned
+		sc.EmitTextDLPWarnMatches(ctx, result.InformationalMatches)
+	} else {
+		if memo != nil && memo.lookup(key, text) {
+			return nil
+		}
+		result = scan(text, false)
+	}
 	if result.Clean && len(result.Matches) == 0 && len(result.InformationalMatches) == 0 && !seenWarning {
 		if memo != nil {
 			memo.store(key, text)
