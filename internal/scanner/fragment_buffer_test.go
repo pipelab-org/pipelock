@@ -1027,3 +1027,91 @@ func TestFragmentCardCandidatePublicExampleExclusion(t *testing.T) {
 		t.Fatalf("published test card became a cross-fragment finding: %+v", match)
 	}
 }
+
+func TestFragmentBuffer_SinglePassAndCardWhitespaceParity(t *testing.T) {
+	sc := testFragmentScanner()
+	t.Cleanup(sc.Close)
+
+	card := cardtest.Issuer("4019", 16)
+	aws := "AKIA" + testAWSKeySuffix
+
+	t.Run("clean_plain_fragments_memoize_both_views_in_one_pass", func(t *testing.T) {
+		memo := &fragmentCleanMemo{limit: 4096}
+		frags := []fragment{
+			{data: []byte("benign-part-one-"), continuity: []byte("c1")},
+			{data: []byte("benign-part-two"), continuity: []byte("c1")},
+		}
+		if got := scanOneFragmentContinuityView(context.Background(), sc, frags, memo, "s1", false); len(got) != 0 {
+			t.Fatalf("unexpected matches on clean fragments: %+v", got)
+		}
+		joined := "benign-part-one-benign-part-two"
+		nonCardKey := fragmentCleanKey{scanner: sc, stream: "s1", continuity: "c1", cardText: false}
+		cardKey := fragmentCleanKey{scanner: sc, stream: "s1", continuity: "c1", cardText: true}
+		if !memo.lookup(nonCardKey, joined) || !memo.lookup(cardKey, joined) {
+			t.Fatal("expected both non-card and card clean keys to be memoized after single pass")
+		}
+	})
+
+	t.Run("plain_split_non_card_and_card_both_detected", func(t *testing.T) {
+		frags := []fragment{
+			{data: []byte("k=" + aws[:8]), sourceRequestID: []byte("f1"), continuity: []byte("c1")},
+			{data: []byte(aws[8:] + " c=" + card[:8]), sourceRequestID: []byte("f2"), continuity: []byte("c1")},
+			{data: []byte(card[8:]), sourceRequestID: []byte("f3"), continuity: []byte("c1")},
+		}
+		got := scanOneFragmentContinuityView(context.Background(), sc, frags, nil, "s1", false)
+		var sawAWS, sawCard bool
+		for _, m := range got {
+			if strings.Contains(m.PatternName, "AWS") {
+				sawAWS = true
+			}
+			if m.PatternName == "Credit Card Number" {
+				sawCard = true
+			}
+		}
+		if !sawAWS || !sawCard {
+			t.Fatalf("expected both AWS and Credit Card Number matches, got: %+v", got)
+		}
+	})
+
+	t.Run("newline_keeps_card_boundary_while_catching_non_card_split", func(t *testing.T) {
+		frags := []fragment{
+			{data: []byte(aws[:8] + "\n"), sourceRequestID: []byte("f1"), continuity: []byte("c1")},
+			{data: []byte(aws[8:] + " " + card[:8] + "\n"), sourceRequestID: []byte("f2"), continuity: []byte("c1")},
+			{data: []byte(card[8:]), sourceRequestID: []byte("f3"), continuity: []byte("c1")},
+		}
+		got := scanOneFragmentContinuityView(context.Background(), sc, frags, nil, "s1", false)
+		var sawAWS, sawCard bool
+		for _, m := range got {
+			if strings.Contains(m.PatternName, "AWS") {
+				sawAWS = true
+			}
+			if m.PatternName == "Credit Card Number" {
+				sawCard = true
+			}
+		}
+		if !sawAWS {
+			t.Fatalf("expected split AWS credential across newline to be detected, got: %+v", got)
+		}
+		if sawCard {
+			t.Fatalf("expected newline-separated card fragments not to fuse in card view, got: %+v", got)
+		}
+	})
+
+	t.Run("double_base64_split_card_detected_end_to_end", func(t *testing.T) {
+		fb := NewFragmentBuffer(65536, 1000, testWindowSecs)
+		t.Cleanup(fb.Close)
+		inner := base64.StdEncoding.EncodeToString([]byte(card))
+		outer := base64.StdEncoding.EncodeToString([]byte(inner)) + "x"
+		mid := len(outer) / 2
+		owner, stream := testCEEIdentity(testSessionB), testCEEStream(testSessionB)
+		fb.Append(owner, []byte(outer[:mid]))
+		fb.Append(owner, []byte(outer[mid:]))
+		got := fb.ScanForSecrets(context.Background(), stream, sc)
+		for _, m := range got {
+			if m.PatternName == "Credit Card Number" {
+				return
+			}
+		}
+		t.Fatalf("expected double-base64 split card to be detected, got: %+v", got)
+	})
+}
