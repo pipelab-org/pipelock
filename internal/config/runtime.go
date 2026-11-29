@@ -380,6 +380,9 @@ func (c *Config) Clone() *Config {
 	if c.RequestBodyScanning.SigV4CredentialRoutes != nil {
 		clone.RequestBodyScanning.SigV4CredentialRoutes = cloneRequestBodySigV4CredentialRoutes(c.RequestBodyScanning.SigV4CredentialRoutes)
 	}
+	if c.Taint.ExternalMCPServers != nil {
+		clone.Taint.ExternalMCPServers = append([]string(nil), c.Taint.ExternalMCPServers...)
+	}
 	if c.Taint.TrustedMCPServers != nil {
 		clone.Taint.TrustedMCPServers = append([]string(nil), c.Taint.TrustedMCPServers...)
 	}

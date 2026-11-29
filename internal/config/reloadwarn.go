@@ -332,6 +332,12 @@ func ValidateReload(old, updated *Config) []ReloadWarning {
 				Message: fmt.Sprintf("taint-trusted MCP servers added: %s — clean responses from these servers no longer contaminate the session", strings.Join(added, ", ")),
 			})
 		}
+		if added := exactStringsAdded(old.Taint.ExternalMCPServers, updated.Taint.ExternalMCPServers); len(added) > 0 {
+			warnings = append(warnings, ReloadWarning{Field: "taint.external_mcp_servers", Message: fmt.Sprintf("external MCP servers added: %s", strings.Join(added, ", "))})
+		}
+		if removed := exactStringsAdded(updated.Taint.ExternalMCPServers, old.Taint.ExternalMCPServers); len(removed) > 0 {
+			warnings = append(warnings, ReloadWarning{Field: "taint.external_mcp_servers", Message: fmt.Sprintf("external MCP servers removed: %s", strings.Join(removed, ", "))})
+		}
 		if removed := removedPatterns(old.Taint.ProtectedPaths, updated.Taint.ProtectedPaths); len(removed) > 0 {
 			warnings = append(warnings, ReloadWarning{
 				Field:   "taint.protected_paths",

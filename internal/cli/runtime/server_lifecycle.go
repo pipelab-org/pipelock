@@ -1105,6 +1105,11 @@ func (s *Server) Start(ctx context.Context) (startErr error) {
 			return c != nil && c.TaintTrustsMCPServer(mcpIdentity.armingName(c))
 		}
 
+		mcpTaintExternalFn := func() bool {
+			c := s.proxy.CurrentConfig()
+			return c != nil && c.TaintDeclaresExternalMCPServer(mcpIdentity.armingName(c))
+		}
+
 		mcpErr = make(chan error, 1)
 		lifecycleWG.Add(1)
 		go func() {
@@ -1162,6 +1167,7 @@ func (s *Server) Start(ctx context.Context) (startErr error) {
 				RedactionCfgFn:           mcpRedactionCfgFn,
 				TaintCfgFn:               mcpTaintCfgFn,
 				TaintTrustedSourceFn:     mcpTaintTrustedFn,
+				TaintExternalSourceFn:    mcpTaintExternalFn,
 				A2ACfgFn:                 mcpA2ACfgFn,
 				CardBaseline:             mcp.NewCardBaseline(1000),
 				A2ACardURL:               s.opts.MCPUpstream,

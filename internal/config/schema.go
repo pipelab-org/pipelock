@@ -2278,6 +2278,7 @@ type MediationEnvelopeReplayCache struct {
 type TaintConfig struct {
 	Enabled                bool                 `yaml:"enabled"`
 	AllowlistedDomains     []string             `yaml:"allowlisted_domains"`
+	ExternalMCPServers     []string             `yaml:"external_mcp_servers" json:"external_mcp_servers,omitempty"`
 	TrustedMCPServers      []string             `yaml:"trusted_mcp_servers" json:"trusted_mcp_servers,omitempty"`
 	ProtectedPaths         []string             `yaml:"protected_paths"`
 	ElevatedPaths          []string             `yaml:"elevated_paths"`
@@ -2296,6 +2297,20 @@ func (c *Config) TaintTrustsMCPServer(serverName string) bool {
 	}
 	for _, trusted := range c.Taint.TrustedMCPServers {
 		if strings.TrimSpace(trusted) == serverName {
+			return true
+		}
+	}
+	return false
+}
+
+// TaintDeclaresExternalMCPServer reports an operator-declared external source.
+func (c *Config) TaintDeclaresExternalMCPServer(serverName string) bool {
+	serverName = strings.TrimSpace(serverName)
+	if c == nil || serverName == "" {
+		return false
+	}
+	for _, name := range c.Taint.ExternalMCPServers {
+		if strings.TrimSpace(name) == serverName {
 			return true
 		}
 	}

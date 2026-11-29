@@ -367,6 +367,9 @@ func (c *Config) ApplyDefaults() {
 		c.ResponseScanning.MCPServers[i].Server = strings.TrimSpace(c.ResponseScanning.MCPServers[i].Server)
 		c.ResponseScanning.MCPServers[i].Trust = strings.ToLower(strings.TrimSpace(c.ResponseScanning.MCPServers[i].Trust))
 	}
+	for i := range c.Taint.ExternalMCPServers {
+		c.Taint.ExternalMCPServers[i] = strings.TrimSpace(c.Taint.ExternalMCPServers[i])
+	}
 	for i := range c.Taint.TrustedMCPServers {
 		c.Taint.TrustedMCPServers[i] = strings.TrimSpace(c.Taint.TrustedMCPServers[i])
 	}

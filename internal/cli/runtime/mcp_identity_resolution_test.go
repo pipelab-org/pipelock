@@ -172,3 +172,55 @@ func TestApplyMCPResponseSuppressOpts_ArmedTarget(t *testing.T) {
 		t.Fatalf("a label must still be shown in the banner, got %q", server)
 	}
 }
+
+func TestExternalMCPServerUsesArmingName(t *testing.T) {
+	cfg := config.Defaults()
+	cfg.Taint.ExternalMCPServers = []string{resolutionIdentity}
+	for _, tc := range []struct {
+		name string
+		res  identity.Resolution
+		want bool
+	}{
+		{"proven", identity.Resolution{Name: resolutionIdentity, ArmingName: resolutionIdentity}, true},
+		{"self-reported", identity.Resolution{Name: resolutionIdentity}, false},
+		{"other", identity.Resolution{Name: resolutionIdentity, ArmingName: "other"}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var opts mcp.MCPProxyOpts
+			applyMCPResponseSuppressOpts(&opts, cfg, tc.res)
+			if opts.TaintExternalSource != tc.want {
+				t.Fatalf("external = %v, want %v", opts.TaintExternalSource, tc.want)
+			}
+		})
+	}
+}
+
+// The declaration arms only on the operator-supplied name resolved at launch.
+// A subprocess server's own initialize serverInfo never reaches Resolve, so a
+// launch without --server-name cannot be declared external whatever the server
+// calls itself.
+func TestExternalMCPServerRequiresOperatorName(t *testing.T) {
+	cfg := config.Defaults()
+	cfg.Taint.ExternalMCPServers = []string{"indexer"}
+	for _, tc := range []struct {
+		name     string
+		explicit string
+		want     bool
+	}{
+		{"operator name", "indexer", true},
+		{"no operator name", "", false},
+		{"different operator name", "notes", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			res, err := identity.Resolve(cfg, tc.explicit, identity.Transport{Kind: identity.KindSubprocess, Command: []string{"indexer-server"}})
+			if err != nil {
+				t.Fatalf("Resolve: %v", err)
+			}
+			var opts mcp.MCPProxyOpts
+			applyMCPResponseSuppressOpts(&opts, cfg, res)
+			if opts.TaintExternalSource != tc.want {
+				t.Fatalf("external = %v, want %v", opts.TaintExternalSource, tc.want)
+			}
+		})
+	}
+}

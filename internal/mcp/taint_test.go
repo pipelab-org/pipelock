@@ -887,3 +887,64 @@ func TestEvaluateMCPTaint_RuntimeTaskOverrideHonorsBoundary(t *testing.T) {
 		t.Fatalf("decision after task boundary = %v, want ask", decision.Result.Decision)
 	}
 }
+
+func TestMCPExternalSourceReload(t *testing.T) {
+	external, trusted := false, false
+	opts := MCPProxyOpts{TaintExternalSourceFn: func() bool { return external }, TaintTrustedSourceFn: func() bool { return trusted }}
+	if opts.mcpResponseTaintExternal() {
+		t.Fatal("default external")
+	}
+	external = true
+	if !opts.mcpResponseTaintExternal() {
+		t.Fatal("addition ignored")
+	}
+	trusted = true
+	if opts.mcpResponseTaintExternal() {
+		t.Fatal("trust ignored")
+	}
+	trusted, external = false, false
+	if opts.mcpResponseTaintExternal() {
+		t.Fatal("removal ignored")
+	}
+	opts.TaintExternalSource = true
+	if !opts.mcpResponseTaintExternal() {
+		t.Fatal("transport external cleared")
+	}
+}
+
+// A stdio response is external only when the operator declared the proven
+// server; an undeclared stdio server keeps today's internal_generated default.
+func TestForwardScanned_StdioDeclaredExternalContaminatesSession(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name        string
+		declared    bool
+		wantLevel   session.TaintLevel
+		wantTainted bool
+	}{
+		{"declared", true, session.TaintExternalUntrusted, true},
+		{"undeclared", false, session.TaintInternalGenerated, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			sc := testScannerWithAction(t, config.ActionWarn)
+			rec := &taintRecorder{}
+			cfg := config.Defaults()
+			declared := tc.declared
+			var out bytes.Buffer
+			if _, err := ForwardScanned(
+				transport.NewStdioReader(bytes.NewBufferString(cleanResponse+"\n")),
+				transport.NewStdioWriter(&out),
+				&bytes.Buffer{},
+				nil,
+				MCPProxyOpts{Scanner: sc, Rec: rec, TaintCfg: &cfg.Taint, TaintExternalSourceFn: func() bool { return declared }},
+			); err != nil {
+				t.Fatalf("ForwardScanned() error = %v", err)
+			}
+			risk := rec.RiskSnapshot()
+			if risk.Contaminated != tc.wantTainted || risk.Level != tc.wantLevel {
+				t.Fatalf("contaminated=%v level=%v, want %v %v", risk.Contaminated, risk.Level, tc.wantTainted, tc.wantLevel)
+			}
+		})
+	}
+}

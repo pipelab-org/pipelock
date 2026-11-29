@@ -4576,7 +4576,7 @@ Classifies each session by the content it observed and escalates scrutiny on pro
 
 MCP history requires an active taint recorder. `pipelock run` uses a shared HTTP and MCP session store whenever taint or session profiling is enabled. Standalone `pipelock mcp proxy` creates its session store when taint or session profiling is enabled. With `--sandbox`, the MCP invocation and its Linux HTTP(S) egress bridge share one recorder: recorded MCP exposure affects later bridge requests, and bridge responses affect later MCP calls. A taint-enabled bridge refuses startup without a shared risk and task recorder. Subprocess stdio and stdio-to-HTTP/WS upstreams use invocation-scoped, in-memory state. Listener state uses authenticated principals or the legacy session partition described above. These scopes don't promise persistence across process restarts or state expiry/eviction. `pipelock doctor`, `explain mcp-response`, and the dashboard report configuration prerequisites without claiming live coverage.
 
-For subprocess stdio, content origin is **undeclared**. Responses default to `internal_generated`; that label doesn't establish that the content was generated locally or is trustworthy. The embedding API's `TaintExternalSource` option can declare external content, but `mcp proxy` has no corresponding CLI flag. HTTP/SSE and WS upstreams declare external content by default. `taint.trusted_mcp_servers` affects future source classification for the resolved server and keeps existing hostile history.
+For subprocess stdio, content origin is **undeclared**. Responses default to `internal_generated`; that label doesn't establish that the content was generated locally or is trustworthy. `taint.external_mcp_servers` opts named servers in: their responses are classified as external content. A name matches only the operator-supplied `pipelock mcp proxy --server-name` label or a registered `mcp_identities` name, never the name a server reports about itself. Unlisted stdio servers stay undeclared. Standalone stdio reads the list at startup; the listener applies reloads to new decisions. HTTP/SSE and WS upstreams declare external content by default. `taint.trusted_mcp_servers` affects future source classification for the resolved server and keeps existing hostile history.
 
 A finding based on wording alone is a taint warning. It preserves the response's source classification, even when the same warning appears repeatedly. Independent response findings such as DLP and tool poisoning still raise hostile taint when recorded, including when they accompany a wording warning. Response delivery follows the configured scanner action. When a wording-only response is delivered, later actions use the session's existing taint and the applicable request-side checks, including MCP tool policy.
 
@@ -4590,6 +4590,7 @@ taint:
     - "docs.anthropic.com"
     - "docs.github.com"
     - "developer.mozilla.org"
+  external_mcp_servers: []             # opt-in: --server-name labels or registered names whose responses count as external
   trusted_mcp_servers:                 # MCP server names (--server-name labels or registered names) trusted for source classification
     - "docs-cache"
   protected_paths:                     # tainted sessions are blocked (or escalated) on these paths
@@ -4624,6 +4625,7 @@ taint:
 | `recent_sources` | int | `10` | How many recent taint sources to keep per session for receipt reporting. |
 | `fail_safe_classification` | bool | `false` | When true, unknown or low-confidence read/tool classifications are treated as protected instead of passing the read-only shortcut. |
 | `allowlisted_domains` | []string | 3 high-trust documentation domains | Responses use the `allowlisted_reference` source level. Independent findings can still raise hostile taint. Supports `MatchDomain` wildcards. |
+| `external_mcp_servers` | []string | empty | Opt-in: MCP server names (the `--server-name` label or a registered `mcp_identities` name) whose responses are classified as external content. A server's self-reported name never matches. A name in both this list and `trusted_mcp_servers` is a configuration error; URLs and slashes are rejected. |
 | `trusted_mcp_servers` | []string | empty | MCP server names whose responses do not raise source-based taint. Entries match the server name, the `pipelock mcp proxy --server-name` operator label or a registered `mcp_identities` name; URLs and slashes are rejected. Response scanning remains active, and independent findings such as DLP and tool poisoning can still raise hostile taint. |
 | `protected_paths` | []string | 7 patterns (see above) | Globs for file paths or tool args that are blocked for tainted sessions. |
 | `elevated_paths` | []string | `*/config/*`, `*/middleware*` | Globs that trigger warn/ask rather than block. |

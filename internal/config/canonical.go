@@ -336,6 +336,7 @@ func (c *Config) policySemanticView() canonicalPolicyView {
 	// never change which destination receives a credential.
 	view.DLP.GitHubEnterpriseHosts = canonicalHostSet(view.DLP.GitHubEnterpriseHosts)
 	view.DLP.GitLabHosts = canonicalHostSet(view.DLP.GitLabHosts)
+	view.Taint.ExternalMCPServers = sortedCopy(view.Taint.ExternalMCPServers)
 	view.Taint.TrustedMCPServers = sortedCopy(view.Taint.TrustedMCPServers)
 	view.A2AScanning.TrustedAgentCardKeys = canonicalA2ATrustedCardKeys(view.A2AScanning.TrustedAgentCardKeys)
 	view.ResponseScanning.ExemptDomains = canonicalHostSet(view.ResponseScanning.ExemptDomains)
