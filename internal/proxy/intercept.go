@@ -236,14 +236,17 @@ func interceptEmitBoundaryReceipt(ic *InterceptContext, opts receipt.EmitOpts, b
 		opts = withReceiptConfig(opts, ic.Config)
 	}
 	if ic.Proxy.v3ReceiptsEnabled() && opts.Verdict == config.ActionBlock {
+		v3Opts := opts
 		if ic.upstreamAdmitted || boundary == boundaryDownstreamDelivery {
-			opts.ActionID = ""
+			v3Opts.ActionID = ""
 		}
-		id := ic.Proxy.refuseEffect(receiptEffectContext(opts), ic.Config, opts, boundary)
+		id := ic.Proxy.refuseEffect(receiptEffectContext(v3Opts), ic.Config, v3Opts, boundary)
 		if ic.receiptHeader != nil {
 			blockreason.SetRecordedReceipt(ic.receiptHeader, id)
 		}
-		return nil
+		if ic.Proxy.receiptEmitterPtr.Load() == nil && ic.Proxy.receiptGroupPtr.Load() == nil {
+			return nil
+		}
 	}
 	opts = withReceiptShard(opts, ic.receiptShard)
 	if opts.Layer == nativeStreamCloseLayer {

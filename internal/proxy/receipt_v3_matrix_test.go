@@ -1423,9 +1423,12 @@ func TestV3ReverseSSERefusal(t *testing.T) {
 			body, _ := io.ReadAll(resp.Body)
 			_ = resp.Body.Close()
 			waitForV3Transport(t, done)
-			if !bytes.Contains(body, []byte("first-event")) || bytes.Contains(body, []byte(withheldFieldEvent)) ||
-				resp.Header.Get(blockreason.HeaderRecordedReceipt) != "" {
+			gotHeader := resp.Header.Get(blockreason.HeaderRecordedReceipt)
+			if !bytes.Contains(body, []byte("first-event")) || bytes.Contains(body, []byte(withheldFieldEvent)) {
 				t.Fatalf("unexpected SSE delivery: status=%d body=%q", resp.StatusCode, body)
+			}
+			if !required && gotHeader != "" {
+				t.Fatalf("unexpected best-effort SSE receipt header: %q", gotHeader)
 			}
 			if err := writer.Close(t.Context(), nil); err != nil {
 				t.Fatal(err)
@@ -1435,14 +1438,24 @@ func TestV3ReverseSSERefusal(t *testing.T) {
 				t.Fatalf("verification: %+v (%v)", result, err)
 			}
 			actions := readV3TransportActions(t, dir)
+			var admissionID, refusalID string
 			refusals := 0
 			for _, action := range actions {
+				if action.Phase == "intent" && action.EffectBoundary == boundaryUpstreamSend {
+					admissionID = action.ActionID
+				}
 				if action.Phase == "decision" && action.Verdict == config.ActionBlock && action.EffectBoundary == boundaryDownstreamDelivery {
 					refusals++
+					refusalID = action.ActionID
 				}
 			}
 			if refusals != 1 {
 				t.Fatalf("downstream refusals=%d, want 1", refusals)
+			}
+			if required {
+				if admissionID == "" || gotHeader != admissionID || gotHeader == refusalID {
+					t.Fatalf("required SSE %s = %q, want upstream admission %q (refusal %q)", blockreason.HeaderRecordedReceipt, gotHeader, admissionID, refusalID)
+				}
 			}
 		})
 	}
