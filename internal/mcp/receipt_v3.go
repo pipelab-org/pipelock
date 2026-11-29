@@ -576,11 +576,12 @@ func (o MCPProxyOpts) localV3ReplyWriter(writer transport.MessageWriter, log io.
 }
 
 type mcpV3LocalWriter struct {
-	base       transport.MessageWriter
-	opts       MCPProxyOpts
-	log        io.Writer
-	send       *mcpV3Exchange
-	sendDenied bool
+	base              transport.MessageWriter
+	opts              MCPProxyOpts
+	log               io.Writer
+	send              *mcpV3Exchange
+	sendDenied        bool
+	beforeDeniedWrite func(string)
 }
 
 func (w *mcpV3LocalWriter) replyWriter(id json.RawMessage) mcpV3ReplyWriter {
@@ -588,7 +589,7 @@ func (w *mcpV3LocalWriter) replyWriter(id json.RawMessage) mcpV3ReplyWriter {
 	if w.send != nil {
 		request = w.send.request
 	}
-	return mcpV3ReplyWriter{base: w.base, opts: w.opts, log: w.log, request: request, sendDenied: w.sendDenied}
+	return mcpV3ReplyWriter{base: w.base, opts: w.opts, log: w.log, request: request, sendDenied: w.sendDenied, beforeDeniedWrite: w.beforeDeniedWrite}
 }
 
 func (w *mcpV3LocalWriter) WriteMessage(msg []byte) error {
@@ -615,6 +616,7 @@ func (w *mcpV3LocalWriter) writeInputDenial(br BlockedRequest, msg []byte) error
 		}
 		return w.reportDenialFailure(msg, writeMCPForwardedMessage(&reply, msg))
 	}
+	reply.recordedRefusalID = br.v3RefusalID
 	return w.reportDenialFailure(msg, reply.deliverDenial(msg, br.v3RefusalSigned, br.v3RefusalErr))
 }
 
@@ -639,6 +641,8 @@ type mcpV3ReplyWriter struct {
 	sendDenied          bool
 	streamFlushObserved *bool
 	takeAdmitted        func() (*v3.EffectToken, bool)
+	recordedRefusalID   string
+	beforeDeniedWrite   func(string)
 }
 
 var errMCPV3ReplyAdmission = errors.New("MCP reply receipt admission")
@@ -661,6 +665,9 @@ func (w *mcpV3ReplyWriter) WriteMessage(msg []byte) error {
 		return err
 	}
 	if w.sendDenied {
+		if w.beforeDeniedWrite != nil {
+			w.beforeDeniedWrite(w.recordedRefusalID)
+		}
 		err = deliverMCPDeniedMessage(w.base, msg)
 	} else {
 		err = writeMCPForwardedMessage(w.base, msg)
@@ -693,7 +700,11 @@ func (w *mcpV3ReplyWriter) deliverDenial(msg []byte, signed bool, refusalErr err
 		return nil
 	}
 	if !signed && refusalErr == nil {
-		refusalErr = w.opts.refuseV3Reply(w.opts.warnContext(), mcpV3ReplyEvidence(w.request))
+		refusal := mcpV3ReplyEvidence(w.request)
+		refusalErr = w.opts.refuseV3Reply(w.opts.warnContext(), refusal)
+		if refusalErr == nil {
+			w.recordedRefusalID = refusal.ActionID
+		}
 	}
 	if refusalErr != nil {
 		logMCPV3Error(w.log, refusalErr)
@@ -729,6 +740,7 @@ type mcpV3NetworkExchange struct {
 	listReply                     *mcpV3ReplyReservation
 	replyEvidence                 receipt.EmitOpts
 	replyAdmitted                 bool
+	beforeDeniedWrite             func(string)
 	sent, observed, wrote, framed bool
 }
 
@@ -760,6 +772,13 @@ func (x *mcpV3NetworkExchange) admitList(frame MCPFrame, evidence receipt.EmitOp
 		x.listReply = &mcpV3ReplyReservation{token: token}
 	}
 	return nil, lock.Lock(x.ctx)
+}
+
+func (x *mcpV3NetworkExchange) admissionReceiptID() string {
+	if x.send != nil && x.send.token != nil && x.opts.receiptEffects.gate.RequiresReceipts() {
+		return x.send.request.ActionID
+	}
+	return ""
 }
 
 func (x *mcpV3NetworkExchange) admitReply() error {
@@ -821,7 +840,7 @@ func (w *mcpV3NetworkStreamWriter) messageWriter(msg []byte, frame MCPFrame, cor
 	opts := x.opts
 	opts.WarnContext = x.ctx
 	reply := &mcpV3ReplyWriter{
-		base: w.base, opts: opts, log: x.log, streamFlushObserved: &w.flushObserved,
+		base: w.base, opts: opts, log: x.log, streamFlushObserved: &w.flushObserved, beforeDeniedWrite: x.beforeDeniedWrite,
 		request: receipt.EmitOpts{RequestID: id, Method: frame.Method, Target: firstNonEmpty(frame.Method, "mcp://event"), Transport: opts.Transport},
 	}
 	if correlated && isResponse(msg) && id != "" && id == x.send.request.RequestID {
@@ -848,12 +867,12 @@ func (w *mcpV3NetworkStreamWriter) localReplyWriter() transport.MessageWriter {
 	x := w.exchange
 	opts := x.opts
 	opts.WarnContext = x.ctx
-	return opts.localV3ReplyWriter(w.base, x.log, nil)
+	return &mcpV3LocalWriter{base: w.base, opts: opts, log: x.log, beforeDeniedWrite: x.beforeDeniedWrite}
 }
 
 func (x *mcpV3NetworkExchange) deliverDeniedReply(base transport.MessageWriter, msg []byte) error {
 	opts := x.opts
 	opts.WarnContext = x.ctx
-	reply := mcpV3ReplyWriter{base: base, opts: opts, log: x.log, request: x.send.request}
+	reply := mcpV3ReplyWriter{base: base, opts: opts, log: x.log, request: x.send.request, beforeDeniedWrite: x.beforeDeniedWrite}
 	return reply.writeDeniedMessage(msg)
 }

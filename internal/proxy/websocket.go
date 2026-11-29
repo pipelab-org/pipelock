@@ -171,7 +171,7 @@ func wsFrameEffectBoundary(direction string) string {
 }
 
 func (r *wsRelay) refuseFrameEffect(opts receipt.EmitOpts, boundary string) {
-	opts.ParentActionID = r.requestActionID
+	opts.ActionID, opts.ParentActionID = "", r.requestActionID
 	r.proxy.refuseEffect(receiptEffectContext(opts), r.cfg, opts, boundary)
 }
 
@@ -351,8 +351,16 @@ func (p *Proxy) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 	// Carry the provenance grade from the moment identity resolves, so every
 	// audit context built from r.Context() below reports the real grade.
 	r = r.WithContext(context.WithValue(r.Context(), ctxKeyAgentAuth, string(id.Auth)))
+	var v3AdmissionID string
+	var upstreamAdmitted bool
 	emitWebSocketReceipt := func(opts receipt.EmitOpts) {
-		p.refuseEffect(r.Context(), cfg, opts, boundaryUpstreamSend)
+		if p.v3ReceiptsEnabled() && opts.Verdict == config.ActionBlock {
+			if upstreamAdmitted {
+				opts.ActionID = ""
+			}
+			blockreason.SetRecordedReceipt(w.Header(), p.refuseEffect(r.Context(), cfg, opts, boundaryUpstreamSend))
+			return
+		}
 		opts = withReceiptShard(opts, selectedReceiptShard)
 		if opts.Layer == nativeStreamCloseLayer {
 			opts = opts.NativeTerminal()
@@ -998,6 +1006,7 @@ func (p *Proxy) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 		// reply headers must carry the confirmed receipt ID. Copy no other fields.
 		replyHeaders := make(http.Header)
 		blockreason.SetRecordedReceipt(replyHeaders, w.Header().Get(blockreason.HeaderRecordedReceipt))
+		blockreason.SetRecordedReceipt(replyHeaders, v3AdmissionID)
 		upgrader := ws.HTTPUpgrader{
 			Timeout:  10 * time.Second,
 			Header:   replyHeaders,
@@ -1249,6 +1258,8 @@ func (p *Proxy) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 		writeReceiptEffectRefusal(w, admissionReceipt.RequestID)
 		return
 	}
+	upstreamAdmitted = upstreamEffect != nil
+	v3AdmissionID = p.v3AdmissionReceiptID(upstreamEffect, admissionReceipt.ActionID)
 	defer func() { p.settleEffect(r.Context(), admissionReceipt, upstreamEffect) }()
 	if cfg.FlightRecorder.RequireReceipts || p.receiptEffects.enabled {
 		// Upgrade the client connection only after the required intent receipt is

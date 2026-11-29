@@ -212,6 +212,7 @@ func (v InputVerdict) IsEntropyOnly() bool {
 // generating an error response (used for redirect success results).
 type BlockedRequest struct {
 	v3RefusalSigned   bool
+	v3RefusalID       string
 	v3RefusalErr      error
 	v3Evidence        receipt.EmitOpts
 	v3ReplyParent     *mcpV3Exchange

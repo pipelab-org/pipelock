@@ -1034,6 +1034,7 @@ func RunHTTPListenerProxy(
 		effect := mcpV3NetworkExchange{ctx: r.Context(), opts: requestBaseOpts, log: safeLogW}
 		if w.localReply != nil {
 			w.localReply.exchange = &effect
+			effect.beforeDeniedWrite = w.recordV3RefusalID
 		}
 		var endDeletedSession func()
 		defer func() {
@@ -2705,6 +2706,11 @@ func RunHTTPListenerProxy(
 			releaseContract()
 			clearReplySession()
 			err := effect.opts.refuseV3Reply(effect.ctx, effect.replyEvidence)
+			id := ""
+			if err == nil {
+				id = effect.replyEvidence.ActionID
+			}
+			w.recordV3RefusalID(id)
 			logMCPV3Error(safeLogW, err)
 			if err != nil && effect.opts.receiptEffects.gate.RequiresReceipts() {
 				_ = httpstream.Abort(r.Context(), err)
@@ -3129,7 +3135,7 @@ func setListenerCORSHeaders(headers http.Header, origin string) {
 	headers.Set("Access-Control-Allow-Origin", origin)
 	headers.Set("Access-Control-Allow-Methods", strings.Join([]string{http.MethodPost, http.MethodGet, http.MethodDelete}, ", "))
 	headers.Set("Access-Control-Allow-Headers", listenerCORSAllowedHeaders)
-	headers.Set("Access-Control-Expose-Headers", strings.Join([]string{"Mcp-Session-Id", "Pipelock-Session-Token", "X-Pipelock-Receipt", "WWW-Authenticate", blockreason.HeaderReason, blockreason.HeaderVersion, blockreason.HeaderSeverity, blockreason.HeaderRetry, blockreason.HeaderLayer}, ", "))
+	headers.Set("Access-Control-Expose-Headers", strings.Join([]string{"Mcp-Session-Id", "Pipelock-Session-Token", blockreason.HeaderRecordedReceipt, "WWW-Authenticate", blockreason.HeaderReason, blockreason.HeaderVersion, blockreason.HeaderSeverity, blockreason.HeaderRetry, blockreason.HeaderLayer}, ", "))
 	headers.Add("Vary", "Origin")
 	headers.Add("Vary", "Access-Control-Request-Method")
 	headers.Add("Vary", "Access-Control-Request-Headers")

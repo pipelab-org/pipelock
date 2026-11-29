@@ -28,6 +28,7 @@ import (
 
 	"github.com/luckyPipewrench/pipelock/internal/ael"
 	"github.com/luckyPipewrench/pipelock/internal/authlimit"
+	"github.com/luckyPipewrench/pipelock/internal/blockreason"
 	"github.com/luckyPipewrench/pipelock/internal/config"
 	"github.com/luckyPipewrench/pipelock/internal/deferred"
 	"github.com/luckyPipewrench/pipelock/internal/mcp/policy"
@@ -579,6 +580,104 @@ func TestMCPV3NetworkReplyCancellationSettlesReservation(t *testing.T) {
 	}
 }
 
+func TestMCPV3ListenerReceiptHeader(t *testing.T) {
+	const request = `{"jsonrpc":"2.0","id":1,"method":"tools/list"}`
+	const upstreamReceipt = "0190a3c4-1234-7abc-89ab-0123456789ab"
+	for _, tc := range []struct {
+		name                                string
+		required, blocked, closed, disabled bool
+	}{
+		{name: "required allow", required: true},
+		{name: "optional allow"},
+		{name: "required block", required: true, blocked: true},
+		{name: "optional block", blocked: true},
+		{name: "optional closed writer block", blocked: true, closed: true},
+		{name: "required closed writer allow", required: true, closed: true},
+		{name: "receipts disabled", disabled: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			const surface = deferred.SurfaceMCPHTTPListener
+			var writerOpts v3.StreamWriterOptions
+			opts := MCPProxyOpts{Scanner: testScannerWithAction(t, config.ActionBlock), Transport: surface}
+			var writer *v3.StreamWriter
+			if !tc.disabled {
+				writerOpts = mcpMatrixWriterOptions(t, v3MCPMatrixRow{required: tc.required}, surface, nil, nil)
+				var err error
+				writer, err = v3.OpenStreamWriter(t.Context(), writerOpts)
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() { _ = writer.Close(context.Background(), nil) })
+				opts = opts.WithV3ReceiptWriter(writer)
+				if tc.closed {
+					if err := writer.Close(t.Context(), nil); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+			if tc.blocked {
+				opts.KillSwitch = deferKillTestController()
+				opts.KillSwitch.SetAPI(true)
+			}
+			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if tc.blocked || tc.closed {
+					t.Error("refused request reached upstream")
+				}
+				w.Header().Set(blockreason.HeaderRecordedReceipt, upstreamReceipt)
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = io.WriteString(w, `{"jsonrpc":"2.0","id":1,"result":{"tools":[]}}`)
+			}))
+			defer upstream.Close()
+			baseURL, _ := startListenerProxyWithOpts(t, upstream.URL, opts)
+			req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, baseURL, strings.NewReader(request))
+			if err != nil {
+				t.Fatal(err)
+			}
+			req.Header.Set("Content-Type", "application/json")
+			resp, err := http.DefaultClient.Do(req)
+			if tc.closed && resp == nil && errors.Is(err, io.EOF) {
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = resp.Body.Close() }()
+			body, err := io.ReadAll(resp.Body)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !tc.closed && resp.StatusCode != http.StatusOK {
+				t.Fatalf("response = %d %s", resp.StatusCode, body)
+			}
+			id := resp.Header.Get(blockreason.HeaderRecordedReceipt)
+			if tc.closed || tc.disabled || (!tc.required && !tc.blocked) {
+				if id != "" {
+					t.Fatalf("unexpected response receipt %q", id)
+				}
+				return
+			}
+			drainMCPReceiptProducers(t)
+			if err := writer.Close(t.Context(), nil); err != nil {
+				t.Fatal(err)
+			}
+			phase, verdict, boundary := "intent", config.ActionAllow, mcpUpstreamSendBoundary
+			if tc.blocked {
+				phase, verdict, boundary = "decision", config.ActionBlock, mcpDownstreamDeliveryBoundary
+			}
+			matched := false
+			keys := []ed25519.PublicKey{writerOpts.SigningKey.Public().(ed25519.PublicKey)}
+			result, err := v3.VerifyPathsWithActions(t.Context(), []string{writerOpts.Dir}, v3.Options{Directory: true, Keys: keys}, func(action v3.Action) error {
+				matched = matched || id != "" && action.ActionID == id && action.Transport == surface &&
+					action.Phase == phase && action.Verdict == verdict && action.EffectBoundary == boundary
+				return nil
+			})
+			if err != nil || result.Verdict != "VALID" || !matched {
+				t.Fatalf("response receipt %q does not identify a verified %s record: %s %v", id, verdict, result.Verdict, err)
+			}
+		})
+	}
+}
+
 func TestMCPV3ListenerLocalRefusalDelivery(t *testing.T) {
 	opts, writer, observer := localMCPReceiptFixture(t, v3MCPMatrixRow{required: true}, deferred.SurfaceMCPHTTPListener)
 	opts.KillSwitch = deferKillTestController()
@@ -769,6 +868,9 @@ func TestMCPV3ListenerLegacyMethodReceipts(t *testing.T) {
 				waitForMCPV3DeliveryOutcome(t, client.dir)
 				actions := localMCPReceiptActions(t, writer, client.dir)
 				if scenario == "intent write fail" {
+					if id := resp.Header.Get(blockreason.HeaderRecordedReceipt); id != "" {
+						t.Errorf("admission failure advertised %q", id)
+					}
 					if resp.StatusCode != http.StatusServiceUnavailable || len(calls) != 0 {
 						t.Fatalf("failed admission: status=%d upstream calls=%d", resp.StatusCode, len(calls))
 					}
@@ -792,6 +894,9 @@ func TestMCPV3ListenerLegacyMethodReceipts(t *testing.T) {
 					case mcpDownstreamDeliveryBoundary:
 						reply = action
 					}
+				}
+				if id := resp.Header.Get(blockreason.HeaderRecordedReceipt); id == "" || id != send.ActionID {
+					t.Errorf("response receipt %q does not identify the send intent %q", id, send.ActionID)
 				}
 				if send.ActionID == "" || send.OutcomeClass != "completed" ||
 					reply.ParentActionID != send.ActionID || reply.OutcomeClass != outcome {

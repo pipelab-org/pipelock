@@ -138,8 +138,12 @@ func scanHTTPInputDecision(msg []byte, logW io.Writer, sessionKey, auditSessionK
 		if result.Blocked != nil {
 			if opts.receiptEffects.enabled {
 				result.Blocked.v3Evidence = result.v3Evidence
-				result.Blocked.v3RefusalErr = opts.refuseV3Reply(opts.warnContext(), mcpV3ReplyEvidence(result.v3Evidence))
+				refusal := mcpV3ReplyEvidence(result.v3Evidence)
+				result.Blocked.v3RefusalErr = opts.refuseV3Reply(opts.warnContext(), refusal)
 				result.Blocked.v3RefusalSigned = result.Blocked.v3RefusalErr == nil
+				if result.Blocked.v3RefusalSigned {
+					result.Blocked.v3RefusalID = refusal.ActionID
+				}
 			}
 			result.Blocked = inputMCPDenial(opts, denialAudit, result.Blocked)
 		}

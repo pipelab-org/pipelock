@@ -120,9 +120,11 @@ type InterceptContext struct {
 	Redaction      *redactionRuntime
 	Proxy          *Proxy
 	// receiptShard is selected once for each decrypted inner HTTP request.
-	receiptShard    receipt.EmitOpts
-	tunnelAdmission receipt.EmitOpts
-	EnvelopeEmitter *envelope.Emitter
+	receiptShard     receipt.EmitOpts
+	receiptHeader    http.Header
+	upstreamAdmitted bool
+	tunnelAdmission  receipt.EmitOpts
+	EnvelopeEmitter  *envelope.Emitter
 	// EnvelopeEmitterSet distinguishes an explicit nil admission snapshot
 	// from tests that omitted the snapshot entirely.
 	EnvelopeEmitterSet   bool
@@ -233,7 +235,19 @@ func interceptEmitBoundaryReceipt(ic *InterceptContext, opts receipt.EmitOpts, b
 	if ic.Config != nil {
 		opts = withReceiptConfig(opts, ic.Config)
 	}
-	ic.Proxy.refuseEffect(receiptEffectContext(opts), ic.Config, opts, boundary)
+	if ic.Proxy.v3ReceiptsEnabled() && opts.Verdict == config.ActionBlock {
+		v3Opts := opts
+		if ic.upstreamAdmitted || boundary == boundaryDownstreamDelivery {
+			v3Opts.ActionID = ""
+		}
+		id := ic.Proxy.refuseEffect(receiptEffectContext(v3Opts), ic.Config, v3Opts, boundary)
+		if ic.receiptHeader != nil {
+			blockreason.SetRecordedReceipt(ic.receiptHeader, id)
+		}
+		if ic.Proxy.receiptEmitterPtr.Load() == nil && ic.Proxy.receiptGroupPtr.Load() == nil {
+			return nil
+		}
+	}
 	opts = withReceiptShard(opts, ic.receiptShard)
 	if opts.Layer == nativeStreamCloseLayer {
 		opts = opts.NativeTerminal()
@@ -695,6 +709,7 @@ func newInterceptHandler(
 		requestContext := *ic
 		ic := &requestContext
 		ic.taintConfigCache = taintCache
+		ic.receiptHeader = w.Header()
 		w = ic.Proxy.withAdaptiveRefusal(w, adaptiveRefusalOptions{config: ic.Config, agent: ic.Agent, clientIP: ic.ClientIP, auth: ic.ActorAuth, host: func() string { return ic.TargetHost }, transport: "intercept", level: func() int { return interceptEscalationLevel(ic) }})
 		if ic.Proxy != nil {
 			var admissionErr error
@@ -2501,6 +2516,7 @@ func newInterceptHandler(
 			interceptUpstream = &upstreamBodyStallTransport{base: upstream, stall: time.Duration(seconds) * time.Second}
 		}
 		upstreamEffect, effectErr := ic.Proxy.admitEffect(r.Context(), ic.Config, allowReceipt, boundaryUpstreamSend)
+		ic.upstreamAdmitted = upstreamEffect != nil
 		if effectErr != nil {
 			writeReceiptEffectRefusal(w, allowReceipt.RequestID)
 			return
@@ -2516,7 +2532,7 @@ func newInterceptHandler(
 		// A reload while the body was read or admission waited can revoke the
 		// replay evidence that relieved the URL. Refuse rather than send on it.
 		if replayRelieved && !replay.current() {
-			ic.Proxy.refuseAdmittedEffect(r.Context(), allowReceipt, upstreamEffect)
+			blockreason.SetRecordedReceipt(w.Header(), ic.Proxy.refuseAdmittedEffect(r.Context(), allowReceipt, upstreamEffect))
 			ic.Logger.LogBlocked(actx, issuerQueryReplayStaleLayer, "replay evidence revoked before send")
 			writeBlockedError(w,
 				blockInfoFor(blockreason.QueryEntropy, issuerQueryReplayStaleLayer).WithRequestID(ic.RequestID),
@@ -2527,7 +2543,7 @@ func newInterceptHandler(
 		// The same holds for numeric card-join evidence: a reload or identity
 		// downgrade can retire the server-first store after the rescan.
 		if numericRelieved && !numericReliefCurrent(ic.issuerServerIDStore(), numericReliefSession, r.URL, numericReliefSets) {
-			ic.Proxy.refuseAdmittedEffect(r.Context(), allowReceipt, upstreamEffect)
+			blockreason.SetRecordedReceipt(w.Header(), ic.Proxy.refuseAdmittedEffect(r.Context(), allowReceipt, upstreamEffect))
 			ic.Logger.LogBlocked(actx, issuerNumericCardJoinStaleLayer, "numeric card-join evidence revoked before send")
 			writeBlockedError(w,
 				blockInfoFor(blockreason.DLPMatch, issuerNumericCardJoinStaleLayer).WithRequestID(ic.RequestID),
@@ -2589,6 +2605,9 @@ func newInterceptHandler(
 		}
 		w, finishReceiptDelivery := ic.Proxy.startReceiptDelivery(w, r, ic.Config, allowReceipt)
 		defer finishReceiptDelivery()
+		if delivery, ok := w.(*v3DeliveryWriter); ok {
+			delivery.admissionID = ic.Proxy.v3AdmissionReceiptID(upstreamEffect, allowReceipt.ActionID)
+		}
 		defer resp.Body.Close() //nolint:errcheck // response body
 		replay.recordResponse(r, resp)
 

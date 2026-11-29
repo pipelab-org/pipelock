@@ -21,6 +21,8 @@ import (
 
 type v3DeliveryWriter struct {
 	http.ResponseWriter
+	admissionID string
+
 	proxy    *Proxy
 	cfg      *config.Config
 	request  *http.Request
@@ -82,6 +84,7 @@ func (w *v3DeliveryWriter) adaptiveRefused() bool {
 		return false
 	}
 	opts := w.options
+	opts.ActionID = ""
 	opts.Verdict, opts.Layer, opts.Pattern = config.ActionBlock, adaptive.Header().Get(blockreason.HeaderLayer), adaptiveBlockedReason
 	w.proxy.refuseEffect(w.request.Context(), w.cfg, opts, boundaryDownstreamDelivery)
 	w.denied = errReceiptAdaptiveRefusal
@@ -121,6 +124,9 @@ func (w *v3DeliveryWriter) WriteHeader(status int) {
 			return
 		}
 		w.token = token
+		if w.Header().Get(blockreason.HeaderRecordedReceipt) == "" {
+			blockreason.SetRecordedReceipt(w.Header(), w.admissionID)
+		}
 		w.length, w.framed = responseFrameLength(w.request, status, w.Header())
 	}
 	w.ResponseWriter.WriteHeader(status)
