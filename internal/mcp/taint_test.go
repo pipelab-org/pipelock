@@ -890,6 +890,41 @@ func TestEvaluateMCPTaint_RuntimeTaskOverrideHonorsBoundary(t *testing.T) {
 
 // A stdio response is external only when the operator declared the proven
 // server; an undeclared stdio server keeps today's internal_generated default.
+// riskAtDeliveryWriter snapshots session risk at the moment a response is
+// written, which is the earliest point a client could send a dependent call.
+type riskAtDeliveryWriter struct {
+	rec   *taintRecorder
+	risks []session.SessionRisk
+}
+
+func (w *riskAtDeliveryWriter) WriteMessage(_ []byte) error {
+	w.risks = append(w.risks, w.rec.RiskSnapshot())
+	return nil
+}
+
+func TestForwardScanned_CleanResponseTaintRecordedBeforeDelivery(t *testing.T) {
+	t.Parallel()
+	sc := testScannerWithAction(t, config.ActionWarn)
+	rec := &taintRecorder{}
+	cfg := config.Defaults()
+	writer := &riskAtDeliveryWriter{rec: rec}
+	if _, err := ForwardScanned(
+		transport.NewStdioReader(bytes.NewBufferString(cleanResponse+"\n")),
+		writer,
+		&bytes.Buffer{},
+		nil,
+		MCPProxyOpts{Scanner: sc, Rec: rec, TaintCfg: &cfg.Taint, TaintExternalSource: true},
+	); err != nil {
+		t.Fatalf("ForwardScanned() error = %v", err)
+	}
+	if len(writer.risks) != 1 {
+		t.Fatalf("delivered %d messages, want 1", len(writer.risks))
+	}
+	if risk := writer.risks[0]; !risk.Contaminated || risk.Level != session.TaintExternalUntrusted {
+		t.Fatalf("at delivery: contaminated=%v level=%v, want external taint recorded before the client sees the response", risk.Contaminated, risk.Level)
+	}
+}
+
 func TestForwardScanned_StdioDeclaredExternalContaminatesSession(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct {

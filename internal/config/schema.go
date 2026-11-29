@@ -2278,7 +2278,7 @@ type MediationEnvelopeReplayCache struct {
 type TaintConfig struct {
 	Enabled                bool                 `yaml:"enabled"`
 	AllowlistedDomains     []string             `yaml:"allowlisted_domains"`
-	ExternalMCPServers     []string             `yaml:"external_mcp_servers" json:"external_mcp_servers,omitempty"`
+	ExternalMCPServers     []string             `yaml:"external_mcp_servers,omitempty" json:"external_mcp_servers,omitempty"`
 	TrustedMCPServers      []string             `yaml:"trusted_mcp_servers" json:"trusted_mcp_servers,omitempty"`
 	ProtectedPaths         []string             `yaml:"protected_paths"`
 	ElevatedPaths          []string             `yaml:"elevated_paths"`

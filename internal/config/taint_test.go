@@ -9,7 +9,35 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"gopkg.in/yaml.v3"
 )
+
+// An unused external_mcp_servers list must not appear in generated YAML: older
+// proxies decode strictly and would refuse the unknown key.
+func TestExternalMCPServersOmittedFromYAMLWhenEmpty(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		servers []string
+		want    bool
+	}{
+		{"nil", nil, false},
+		{"empty", []string{}, false},
+		{"set", []string{"indexer"}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := Defaults()
+			cfg.Taint.ExternalMCPServers = tc.servers
+			out, err := yaml.Marshal(cfg)
+			if err != nil {
+				t.Fatalf("marshal: %v", err)
+			}
+			if got := strings.Contains(string(out), "external_mcp_servers"); got != tc.want {
+				t.Fatalf("external_mcp_servers in YAML = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
 
 func TestDefaults_Taint(t *testing.T) {
 	cfg := Defaults()
