@@ -146,13 +146,18 @@ func TestV3RecordedRefusalID(t *testing.T) {
 	}{
 		{name: "caller supplied ID"},
 		{name: "minted ID", mint: true},
+		{name: "direct refusal write failure", fail: true},
 		{name: "admitted refusal", admitted: true},
 		{name: "admitted refusal write failure", admitted: true, fail: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var fault func(string, string) (v3.StreamFile, error)
 			if tc.fail {
-				fault = v3AppendFault(3, true)
+				failAt := 2
+				if tc.admitted {
+					failAt = 3
+				}
+				fault = v3AppendFault(failAt, true)
 			}
 			p, writer, dir, keys := newTestV3HTTPProxy(t, TransportForward, true, fault)
 			opts := receipt.EmitOpts{
@@ -2681,3 +2686,65 @@ func (w *v3FirstSSEFlushFault) FlushError() error {
 	}
 	return nil
 }
+
+func TestV3FetchUpstreamErrorReceiptHeader(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		required  bool
+		bodyError bool
+	}{
+		{name: "required/body_read_error", required: true, bodyError: true},
+		{name: "required/roundtrip_error", required: true, bodyError: false},
+		{name: "best_effort/body_read_error", required: false, bodyError: true},
+		{name: "best_effort/roundtrip_error", required: false, bodyError: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p, writer, dir, keys := newTestV3HTTPProxy(t, TransportFetch, tc.required, nil)
+			p.client.Transport = fetchReceiptTransport{
+				base: roundTripperFunc(func(req *http.Request) (*http.Response, error) {
+					if !tc.bodyError {
+						return nil, errors.New("upstream dial failed")
+					}
+					return &http.Response{
+						StatusCode: http.StatusOK,
+						Header:     http.Header{"Content-Type": {"text/plain"}},
+						Body:       io.NopCloser(v3BodyErrReader{err: errors.New("upstream body read failed")}),
+						Request:    req,
+					}, nil
+				}),
+			}
+			rec := httptest.NewRecorder()
+			p.handleFetch(rec, httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/fetch?url=https://api.vendor.example/content", http.NoBody))
+			if rec.Code != http.StatusBadGateway {
+				t.Fatalf("status = %d, want %d, body = %q", rec.Code, http.StatusBadGateway, rec.Body.String())
+			}
+			gotHeader := rec.Header().Get(blockreason.HeaderRecordedReceipt)
+			if err := writer.Close(t.Context(), nil); err != nil {
+				t.Fatal(err)
+			}
+			result, err := v3.VerifyPaths(t.Context(), []string{dir}, v3.Options{Directory: true, Keys: keys})
+			if err != nil || result.Verdict != "VALID" {
+				t.Fatalf("verification: %+v (%v)", result, err)
+			}
+			if !tc.required {
+				if gotHeader != "" {
+					t.Fatalf("best-effort 502 %s = %q, want empty", blockreason.HeaderRecordedReceipt, gotHeader)
+				}
+				return
+			}
+			var admissionID string
+			for _, action := range readV3TransportActions(t, dir) {
+				if action.Phase == "intent" && action.EffectBoundary == boundaryUpstreamSend {
+					admissionID = action.ActionID
+				}
+			}
+			if admissionID == "" || gotHeader != admissionID {
+				t.Fatalf("required 502 %s = %q, want upstream admission %q", blockreason.HeaderRecordedReceipt, gotHeader, admissionID)
+			}
+		})
+	}
+}
+
+type v3BodyErrReader struct{ err error }
+
+func (r v3BodyErrReader) Read([]byte) (int, error) { return 0, r.err }

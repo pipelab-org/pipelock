@@ -6895,6 +6895,9 @@ func (p *Proxy) handleFetch(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		log.LogError(actx, err)
+		if fetchReceipt != nil && fetchReceipt.admissionID != "" {
+			blockreason.SetRecordedReceipt(w.Header(), fetchReceipt.admissionID)
+		}
 		writeJSON(w, http.StatusBadGateway, FetchResponse{
 			URL:   displayURL,
 			Agent: agent,
@@ -6957,6 +6960,9 @@ func (p *Proxy) handleFetch(w http.ResponseWriter, r *http.Request) {
 	capturedBytes = int64(len(body))
 	if err != nil {
 		log.LogError(actx, err)
+		if fetchReceipt != nil && fetchReceipt.admissionID != "" {
+			blockreason.SetRecordedReceipt(w.Header(), fetchReceipt.admissionID)
+		}
 		writeJSON(w, http.StatusBadGateway, FetchResponse{
 			URL:   displayURL,
 			Agent: agent,
