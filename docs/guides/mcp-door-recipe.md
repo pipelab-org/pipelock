@@ -49,9 +49,18 @@ mcp_door:
 
 ## Restrict a tool to selected callers
 
-Add this rule to the same `door.yaml` to reserve `publish_report` for the caller enrolled above. Other enrolled callers can still use tools outside the rule. A newly enrolled caller receives HTTP 403 for `publish_report` until you add its pair to `except_callers`.
+Add the `mcp_tool_policy` section below to the same `door.yaml` to reserve `publish_report` for the caller enrolled above. Other enrolled callers can still use tools outside the rule. A newly enrolled caller receives HTTP 403 for `publish_report` until you add its pair to `except_callers`. The complete JWT version of `door.yaml` then reads:
 
 ```yaml
+mcp_door:
+  enabled: true
+  mode: jwt
+  issuer: https://idp.example.com/realms/example
+  audience: https://mcp.vendor.example/mcp
+  jwks_file: /etc/pipelock/issuer-public.jwks.json
+  enrollments:
+    - subject: caller-subject
+      client_id: mcp-caller
 mcp_tool_policy:
   enabled: true
   action: block

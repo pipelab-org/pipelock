@@ -2369,9 +2369,18 @@ Shell obfuscation detection is built-in for `arg_pattern`: backslash escapes, `$
 
 ### Verified caller selectors
 
-Use `except_callers` on a block rule to restrict a tool to selected callers. This example uses the pair in the [door enrollment example](#oauth-caller-verification-mcp_door).
+Use `except_callers` on a block rule to restrict a tool to selected callers. This example extends the [door enrollment example](#oauth-caller-verification-mcp_door) and uses its pair.
 
 ```yaml
+mcp_door:
+  enabled: true
+  mode: jwt
+  issuer: https://issuer.example
+  audience: https://resource.example/mcp
+  jwks_file: /etc/pipelock/issuer-public.jwks.json
+  enrollments:
+    - subject: user-reference
+      client_id: registered-client
 mcp_tool_policy:
   enabled: true
   action: block
