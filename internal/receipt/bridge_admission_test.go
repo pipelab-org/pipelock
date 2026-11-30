@@ -63,14 +63,18 @@ func benignBridgeOptions(sources int) EmitOpts {
 
 func TestBenignTenSourceReceiptAdmission(t *testing.T) {
 	em := benignBridgeEmitter(t)
-	opts := benignBridgeOptions(10)
-	opts.ActionID = NewActionID()
-	if err := em.EmitDurable(opts); err != nil {
-		t.Fatal(err)
+	var wantSeq uint64
+	for sources := range 11 {
+		opts := benignBridgeOptions(sources)
+		opts.ActionID = NewActionID()
+		if err := em.EmitDurable(opts); err != nil {
+			t.Fatalf("sources=%d: EmitDurable() err = %v", sources, err)
+		}
+		wantSeq++
 	}
 	snapshot, ok := em.HealthSnapshot()
-	if !ok || snapshot.ChainSeq != 1 {
-		t.Fatalf("health snapshot = %+v, available = %v, want one durable receipt", snapshot, ok)
+	if !ok || snapshot.ChainSeq != wantSeq {
+		t.Fatalf("health snapshot = %+v, available = %v, want %d durable receipts", snapshot, ok, wantSeq)
 	}
 }
 

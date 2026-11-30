@@ -243,9 +243,11 @@ func Scan(ctx context.Context, det Detector, p *Projection) (Report, error) {
 // {3, 2} whose byte total and candidate count stay inside the limits of the
 // 20-part search, and refuses before building a candidate when even the pairs
 // do not fit. It never scans a prefix of a larger combination set. Before any
-// fragment is enumerated, admitBridges also preflights the complete bridged
-// search at max(maxSize, 3) and refuses the receipt if it exceeds the byte or
-// candidate bound. Joins of 4 stay inside the 20-part receipt.
+// fragment is enumerated, admitBridges also preflights the bridged search in
+// {max(maxSize, 3) .. 3}: receipts of at most 20 client parts try size 4 and
+// fall back to size 3 if the 4-part bridged search exceeds the bound, keeping
+// admission monotonic across the 20-part boundary, and never narrow below 3.
+// Joins of 4 stay inside the 20-part receipt.
 func scanFragments(ctx context.Context, det Detector, p *Projection) (*Finding, error) {
 	var parts, paths, fields []string
 	var positions []int
@@ -286,13 +288,16 @@ func scanFragments(ctx context.Context, det Detector, p *Projection) (*Finding, 
 		maxSize = size
 	}
 	var cands []fragmentPiece
+	bridgeSize := 0
 	if n > 0 && len(bridges) > 0 {
 		cands = make([]fragmentPiece, len(parts))
 		for i := range cands {
 			cands[i] = fragmentPiece{text: parts[i], path: paths[i], field: fields[i], pos: positions[i]}
 		}
 		// A two-part client search still needs a third slot for the bridge.
-		if err := admitBridges(p.kind, cands, bridges, max(maxSize, 3)); err != nil {
+		var err error
+		bridgeSize, err = admitBridges(p.kind, cands, bridges, max(maxSize, 3))
+		if err != nil {
 			return nil, err
 		}
 	}
@@ -304,7 +309,7 @@ func scanFragments(ctx context.Context, det Detector, p *Projection) (*Finding, 
 	if len(cands) == 0 {
 		return nil, nil
 	}
-	return bridgeFragments(ctx, det, cands, bridges, max(maxSize, 3))
+	return bridgeFragments(ctx, det, cands, bridges, bridgeSize)
 }
 
 // fragmentPiece is one fixed value standing in a bridged combination. pos is
@@ -315,17 +320,26 @@ type fragmentPiece struct {
 	pos               int
 }
 
-// admitBridges preflights the complete bridged search of sizes 2..maxSize
-// before any fragment is built, refusing with ViewBudget if the bridged byte
-// or candidate count exceeds the reconstruction work bound.
-func admitBridges(kind string, cands, bridges []fragmentPiece, maxSize int) error {
+// admitBridges selects the widest bridged search in maxSize..3 that fits the
+// reconstruction byte and candidate bounds before any fragment is built.
+// Receipts of at most SubsequenceMaxParts client atoms try size 4 and fall
+// back to size 3 when the 4-part bridged term exceeds the limit so admission
+// stays monotonic across the 20-atom boundary. It never narrows below size 3:
+// if the complete 3-part bridged search exceeds the bound, it refuses with
+// ViewBudget.
+func admitBridges(kind string, cands, bridges []fragmentPiece, maxSize int) (int, error) {
 	limit, limitOK := combinationCandidates(scanner.SubsequenceMaxParts, scanner.SubsequenceMaxSize)
-	work, workOK := bridgedWork(cands, bridges, maxSize)
-	calls, callsOK := bridgedCandidates(len(cands), len(bridges), maxSize)
-	if !limitOK || !workOK || !callsOK || work > maxFragmentWorkBytes || calls > limit {
-		return &RejectionError{Kind: kind, View: ViewBudget, Reason: fmt.Sprintf("%d content atoms and %d fixed values exceed the reconstruction work bound", len(cands), len(bridges))}
+	if !limitOK {
+		return 0, &RejectionError{Kind: kind, View: ViewBudget, Reason: fmt.Sprintf("%d content atoms and %d fixed values exceed the reconstruction work bound", len(cands), len(bridges))}
 	}
-	return nil
+	for size := max(maxSize, 3); size >= 3; size-- {
+		work, workOK := bridgedWork(cands, bridges, size)
+		calls, callsOK := bridgedCandidates(len(cands), len(bridges), size)
+		if workOK && callsOK && work <= maxFragmentWorkBytes && calls <= limit {
+			return size, nil
+		}
+	}
+	return 0, &RejectionError{Kind: kind, View: ViewBudget, Reason: fmt.Sprintf("%d content atoms and %d fixed values exceed the reconstruction work bound", len(cands), len(bridges))}
 }
 
 // bridgeFragments completes the search over combinations that hold exactly one

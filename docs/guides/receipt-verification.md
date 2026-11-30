@@ -760,9 +760,13 @@ client parts is ordinary evidence, so width alone doesn't refuse it. Pipelock
 then runs every pair, in both orders, when that work and the number of
 combinations stay inside those same limits, and every order of 3 when those fit
 too. Pipelock checks the cost of the corresponding search with one fixed
-piece before building any fragments. Even when the client-only search covers
-pairs, the fixed-piece search checks pairs of client values joined with that
-piece. When the full fixed-piece search exceeds its budget, Pipelock refuses
+piece before building any fragments. Receipts of at most 20 client parts try
+the 4-part fixed-piece search and fall back to the complete 3-part fixed-piece
+search when the 4-part bridged term exceeds the budget, so admission stays
+monotonic across the 20-part boundary; even when the client-only search covers
+pairs, the fixed-piece search always requires the complete 3-part search (pairs
+of client values joined with one fixed piece). When the complete 3-part
+fixed-piece search exceeds its budget, Pipelock refuses
 the receipt. Contract, session, and task fields count as client atoms alongside
 taint-source URLs and match reasons: with typical fixed values (~7), the
 16,910-combination budget admits roughly 27 client atoms, leaving only about

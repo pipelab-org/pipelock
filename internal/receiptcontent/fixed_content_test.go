@@ -6,6 +6,7 @@ package receiptcontent
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 
@@ -218,6 +219,37 @@ func TestBridgedSearchStaysInsideTheWorkBound(t *testing.T) {
 		}
 		if !sawFullBridgeJoin {
 			t.Fatal("complete 4-part reverse bridged join was not scanned")
+		}
+	})
+	t.Run("admission stays monotonic across 16 to 21 client atoms with 8 fixed values", func(t *testing.T) {
+		fixed := []string{"f0", "f1", "f2", "f3", "f4", "f5", "f6", "f7"}
+		for clientCount := 16; clientCount <= 21; clientCount++ {
+			t.Run(fmt.Sprintf("clients_%d", clientCount), func(t *testing.T) {
+				values := make([]string, 0, clientCount+len(fixed))
+				for i := range clientCount {
+					values = append(values, fmt.Sprintf("c%02d", i))
+				}
+				values = append(values, fixed...)
+				p, err := base.WithFixedValues(map[string][]string{"f[]": fixed}).Project(mustJSON(t, map[string]any{"f": values}))
+				if err != nil {
+					t.Fatal(err)
+				}
+				var sawThreePartBridge bool
+				det := func(_ context.Context, text string) scanner.TextDLPResult {
+					// Reverse 3-part bridged join of two client atoms + one fixed piece.
+					if text == "f0c01c00" {
+						sawThreePartBridge = true
+					}
+					return clean(nil, text)
+				}
+				rep, err := Scan(t.Context(), det, p)
+				if err != nil || !rep.Clean() {
+					t.Fatalf("clientCount=%d: report %+v, err %v", clientCount, rep, err)
+				}
+				if !sawThreePartBridge {
+					t.Fatalf("clientCount=%d: complete 3-part bridged join was not scanned", clientCount)
+				}
+			})
 		}
 	})
 	t.Run("pairs that cannot fit refuse the receipt", func(t *testing.T) {
