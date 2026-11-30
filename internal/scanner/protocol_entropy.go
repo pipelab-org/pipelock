@@ -34,6 +34,14 @@ const (
 	// a static asset name before its path segment is scored. Rollup's default
 	// hash length is eight: src/utils/hashPlaceholders.ts, DEFAULT_HASH_SIZE.
 	maxAssetHashSlotLen = 8
+
+	// pathStructureDelimiters are the RFC 3986 section 3.3 path sub-delims except
+	// '+' (a Base64 character), plus ':' and '@'.
+	pathStructureDelimiters = "!$&'()*,;=:@"
+
+	// maxPathStructureDelimiters bounds the delimiters, beyond one per UUID,
+	// that a segment may have set aside. The value is chosen, not published.
+	maxPathStructureDelimiters = 8
 )
 
 // assetExtensions are the static asset suffixes whose trailing build-hash
@@ -346,12 +354,99 @@ func (s *Scanner) pathEntropy(path string) (float64, bool) {
 	return s.pathEntropySkipping(path, nil)
 }
 
+// isUniformHexUUID reports whether s is a canonical RFC 9562 UUID in one case.
+func isUniformHexUUID(s string) bool {
+	if len(s) != 36 || s[8] != '-' || s[13] != '-' || s[18] != '-' || s[23] != '-' {
+		return false
+	}
+	hasLower, hasUpper := false, false
+	for i := 0; i < len(s); i++ {
+		if i == 8 || i == 13 || i == 18 || i == 23 {
+			continue
+		}
+		c := s[i]
+		switch {
+		case c >= '0' && c <= '9':
+		case c >= 'a' && c <= 'f':
+			hasLower = true
+		case c >= 'A' && c <= 'F':
+			hasUpper = true
+		default:
+			return false
+		}
+	}
+	return !hasLower || !hasUpper
+}
+
+// pathSegmentStructureAllows reports whether a blocked request-path segment
+// passes once URL addressing syntax is accounted for. It never adds a block.
+func (s *Scanner) pathSegmentStructureAllows(segment string) bool {
+	if !strings.ContainsAny(segment, pathStructureDelimiters) {
+		return false
+	}
+	delimCount := 0
+	for i := 0; i < len(segment); i++ {
+		if strings.IndexByte(pathStructureDelimiters, segment[i]) >= 0 {
+			delimCount++
+		}
+	}
+	parts := strings.FieldsFunc(segment, func(r rune) bool {
+		return strings.ContainsRune(pathStructureDelimiters, r)
+	})
+	var uuids, other []string
+	for _, p := range parts {
+		if isUniformHexUUID(p) {
+			uuids = append(uuids, p)
+		} else {
+			other = append(other, p)
+		}
+	}
+	joined := strings.Join(other, "")
+	extraDelims := delimCount - len(uuids)
+	if extraDelims > maxPathStructureDelimiters {
+		return false
+	}
+	for _, u := range uuids {
+		if _, blocked := s.pathSubjectEntropy(u); blocked {
+			return false
+		}
+	}
+	for _, p := range other {
+		if _, blocked := s.pathSegmentEntropy(p); blocked {
+			return false
+		}
+	}
+	if len(uuids) == 0 && math.Log2(float64(len(joined))) <= s.entropyThreshold {
+		return false
+	}
+	if len(joined) < s.entropyMinLen {
+		return len(uuids) > 0 && len(joined) == 0
+	}
+	_, blocked := s.pathSegmentEntropy(joined)
+	return !blocked
+}
+
 // pathEntropySkipping scores path like pathEntropy but leaves out each
 // segment skip accepts. Only a segment that would block is offered to skip.
+// It deliberately does not account for URL addressing syntax; only
+// requestPathEntropy does, for the request URL's own path.
 func (s *Scanner) pathEntropySkipping(path string, skip func(segment string) bool) (float64, bool) {
+	return s.pathEntropyScore(path, false, skip)
+}
+
+// requestPathEntropy scores the request URL's own path. Unlike paths of URLs
+// carried inside query values, it accounts for URL addressing syntax.
+func (s *Scanner) requestPathEntropy(path string, skip func(segment string) bool) (float64, bool) {
+	return s.pathEntropyScore(path, true, skip)
+}
+
+func (s *Scanner) pathEntropyScore(path string, structure bool, skip func(segment string) bool) (float64, bool) {
 	segments := strings.Split(path, "/")
 	for i, segment := range segments {
 		entropy, blocked := s.pathSegmentEntropy(segment)
+		if blocked && structure && s.pathSegmentStructureAllows(segment) {
+			blocked = false
+		}
 		if blocked && skip != nil && skip(segment) {
 			continue
 		}
