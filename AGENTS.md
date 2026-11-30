@@ -171,6 +171,7 @@ net.ListenConfig{}.Listen(ctx, ...)   // free port binding
 - Transport or security behavior changes need parity tests across applicable surfaces and exploit-style regression cases.
 - Example config snippets are executable claims; render and validate Helm/YAML examples instead of prose-checking them.
 - Stateful security features need create, rotate, revoke, recover, and inspect/approve coverage.
+- Changing rule-bundle fields or a format version in `internal/rules` also changes the contract that `pipelock-rules` publishes; see [Bundle format contract](docs/rules.md#bundle-format-contract).
 
 ## Code Style
 

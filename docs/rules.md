@@ -206,6 +206,16 @@ The official registry also publishes the independently versioned
 `healthcare-phi-pii` community bundle for regex-detectable healthcare and
 financial identifiers.
 
+## Bundle format contract
+
+The published bundles and the reader in this repository share one format contract, and the [`pipelock-rules`](https://github.com/pipelab-org/pipelock-rules) repository owns the published side:
+
+- [`compatibility/contract.yaml`](https://github.com/pipelab-org/pipelock-rules/blob/main/compatibility/contract.yaml) pins each format version to its JSON schema digest, and records each published bundle's digest, `min_pipelock` and the newest Pipelock release it was tested with.
+- [`compatibility/pipelock-rules-format-v1.schema.json`](https://github.com/pipelab-org/pipelock-rules/blob/main/compatibility/pipelock-rules-format-v1.schema.json) is the schema for `format_version: 1`.
+- [`scripts/check-compatibility-contract.py`](https://github.com/pipelab-org/pipelock-rules/blob/main/scripts/check-compatibility-contract.py) validates the contract against the exact published bytes.
+
+On this side, the bundle fields are read in `internal/rules` (the `Bundle` type in `internal/rules/bundle.go`, loaded by `internal/rules/loader.go`). A change to which fields the loader accepts, or to a format version's meaning, needs a matching update to that contract. Check it before changing either side.
+
 ## Verifying Signatures
 
 ```bash
