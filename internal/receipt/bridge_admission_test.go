@@ -7,6 +7,7 @@ import (
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
+	"errors"
 	"fmt"
 	"math"
 	"net/http"
@@ -98,6 +99,32 @@ func TestStandardTaintSourceKindsParity(t *testing.T) {
 		if !slices.Contains(kinds, want) {
 			t.Fatalf("StandardTaintSourceKinds() = %v, missing %q", kinds, want)
 		}
+	}
+}
+
+func TestTenSourceReceiptWithContractAndSessionFieldsRefusesOverBudget(t *testing.T) {
+	em := benignBridgeEmitter(t)
+	opts := benignBridgeOptions(10)
+	opts.ActionID = NewActionID()
+	opts.RequestID = "req-catalog-contract"
+	opts.Agent = "catalog-agent"
+	opts.SessionID = "sess-catalog-1"
+	opts.SessionTaskID = "task-catalog-1"
+	opts.SessionTaskLabel = "summarize catalog"
+	opts.ContractWinningSource = "policy-bundle"
+	opts.ContractRuleID = "rule-allow-catalog"
+	opts.ContractSelectorID = "sel-catalog-read"
+	for i := range opts.RecentTaintSources {
+		opts.RecentTaintSources[i].Timestamp = time.Date(2026, 1, 1, 0, 0, i, 0, time.UTC)
+	}
+	err := em.EmitDurable(opts)
+	var rej *receiptcontent.RejectionError
+	if !errors.As(err, &rej) || rej.View != receiptcontent.ViewBudget {
+		t.Fatalf("EmitDurable() err = %v, want ViewBudget refusal", err)
+	}
+	snapshot, ok := em.HealthSnapshot()
+	if !ok || snapshot.ChainSeq != 0 {
+		t.Fatalf("health snapshot = %+v, available = %v, want an empty chain", snapshot, ok)
 	}
 }
 

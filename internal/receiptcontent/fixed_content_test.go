@@ -204,10 +204,11 @@ func TestBridgedSearchStaysInsideTheWorkBound(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		var sawFullJoin bool
+		var sawFullBridgeJoin bool
 		det := func(_ context.Context, text string) scanner.TextDLPResult {
-			if text == "a0a1a2"+short {
-				sawFullJoin = true
+			// Reverse order is produced only by bridgeFragments, not ViewValues.
+			if text == short+"a2a1a0" {
+				sawFullBridgeJoin = true
 			}
 			return clean(nil, text)
 		}
@@ -215,8 +216,8 @@ func TestBridgedSearchStaysInsideTheWorkBound(t *testing.T) {
 		if err != nil || !rep.Clean() {
 			t.Fatalf("report %+v, err %v", rep, err)
 		}
-		if !sawFullJoin {
-			t.Fatal("complete 4-part bridged join was not scanned")
+		if !sawFullBridgeJoin {
+			t.Fatal("complete 4-part reverse bridged join was not scanned")
 		}
 	})
 	t.Run("pairs that cannot fit refuse the receipt", func(t *testing.T) {
