@@ -442,3 +442,33 @@ func TestLoadUnlicensedContainedAgentListener(t *testing.T) {
 		})
 	}
 }
+
+func TestLoadRejectsToolPolicyCallersBeforeAgentLicenseGate(t *testing.T) {
+	t.Setenv("PIPELOCK_LICENSE_KEY", "")
+	const doc = `mcp_door:
+  enabled: true
+  mode: jwt
+  issuer: https://issuer.example
+  audience: https://resource.example/mcp
+  jwks_file: /keys.json
+  enrollments: [{subject: enrolled, client_id: fixture-client}]
+agents:
+  unlicensed-agent:
+    mcp_tool_policy:
+      enabled: true
+      action: block
+      rules:
+        - name: restricted
+          tool_pattern: '^publish_report$'
+          SELECTOR: [{subject: enrolled, client_id: fixture-client}]
+`
+	for _, selector := range []string{"callers", "except_callers"} {
+		t.Run(selector, func(t *testing.T) {
+			_, err := config.LoadBytes([]byte(strings.Replace(doc, "SELECTOR", selector, 1)))
+			if err == nil || !strings.Contains(err.Error(), "agents.unlicensed-agent.mcp_tool_policy") ||
+				!strings.Contains(err.Error(), "caller selectors") {
+				t.Fatalf("LoadBytes accepted or hid the unsupported agent selector: %v", err)
+			}
+		})
+	}
+}

@@ -146,6 +146,9 @@ func runReplay(cmd *cobra.Command, opts replayOpts) error {
 	_, _ = fmt.Fprintf(w, "Original hash: %s\n", diff.OriginalConfigHash)
 	_, _ = fmt.Fprintf(w, "Candidate hash:%s\n", diff.CandidateConfigHash)
 	writeCaptureSurfaceStatus(w, diff)
+	for _, selector := range diff.CallerSelectors {
+		_, _ = fmt.Fprintln(w, selector)
+	}
 
 	// Write HTML report if requested.
 	if opts.reportPath != "" {

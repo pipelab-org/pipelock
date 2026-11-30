@@ -599,12 +599,24 @@ func checkDoctorMCPWrapperFeatures(cfg *config.Config) doctorReportCheck {
 	if configured {
 		status = doctorStatusWarn
 	}
+	detail := "effective configuration by mode: " + strings.Join(modes, "; ") + "; topology, reachability, and enforcement are unproven"
+	if cfg.MCPToolPolicy.Enabled {
+		var selectors []string
+		for _, rule := range cfg.MCPToolPolicy.Rules {
+			if selector := rule.CallerSelectorDescription(); selector != "" {
+				selectors = append(selectors, selector)
+			}
+		}
+		if len(selectors) > 0 {
+			detail += ". " + strings.Join(selectors, " ")
+		}
+	}
 	return doctorReportCheck{
 		Name:       "mcp_wrapper_scanning",
 		Surface:    doctorSurfaceMCP,
 		Status:     status,
 		Configured: configured,
-		Detail:     "effective configuration by mode: " + strings.Join(modes, "; ") + "; topology, reachability, and enforcement are unproven",
+		Detail:     detail,
 		Next:       "prove the agent uses the intended MCP proxy or listener; scan mode only inspects supplied input",
 	}
 }

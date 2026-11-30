@@ -19,6 +19,7 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/config"
 	"github.com/luckyPipewrench/pipelock/internal/extract"
 	"github.com/luckyPipewrench/pipelock/internal/mcp/a2amethods"
+	"github.com/luckyPipewrench/pipelock/internal/mcp/door"
 	"github.com/luckyPipewrench/pipelock/internal/mcp/jsonrpc"
 	"github.com/luckyPipewrench/pipelock/internal/normalize"
 	"github.com/luckyPipewrench/pipelock/internal/redact"
@@ -181,6 +182,32 @@ type CompiledRule struct {
 	Action           string // per-rule override, empty = use Config.Action
 	RedirectProfile  string // key in redirect_profiles (when action=redirect)
 	ResolutionPolicy config.DeferResolutionPolicy
+
+	callerSelectorDescription string
+	callers                   []config.MCPDoorEnrollment
+	exceptCallers             []config.MCPDoorEnrollment
+}
+
+type requestCaller struct {
+	door     bool
+	identity *door.Identity
+}
+
+// matchesCaller applies the selector to the verifier's exact subject/client pair.
+func (r *CompiledRule) matchesCaller(caller requestCaller) bool {
+	if r.callers == nil && r.exceptCallers == nil {
+		return true
+	}
+	if caller.identity == nil {
+		// A door request without its verified identity cannot take an
+		// exemption or skip a caller-scoped rule.
+		return caller.door || r.callers == nil
+	}
+	pair := config.MCPDoorEnrollment{Subject: caller.identity.Subject, ClientID: caller.identity.ClientID}
+	if r.callers != nil {
+		return slices.Contains(r.callers, pair)
+	}
+	return !slices.Contains(r.exceptCallers, pair)
 }
 
 // Verdict describes the outcome of checking a tool call against policy.
@@ -231,6 +258,10 @@ func New(cfg config.MCPToolPolicy) *Config {
 			ArgLenLT:        r.ArgLenLT,
 			Action:          r.Action,
 			RedirectProfile: r.RedirectProfile,
+
+			callerSelectorDescription: r.CallerSelectorDescription(),
+			callers:                   slices.Clone(r.Callers),
+			exceptCallers:             slices.Clone(r.ExceptCallers),
 		}
 		if r.ResolutionPolicy != nil {
 			compiled.ResolutionPolicy = *r.ResolutionPolicy
@@ -250,6 +281,33 @@ func New(cfg config.MCPToolPolicy) *Config {
 		pc.Rules = append(pc.Rules, compiled)
 	}
 	return pc
+}
+
+// CallerSelectorNotes reports selectors that can affect a tool's door verdict.
+// Diagnostics without a specific tool pass an empty name to list all selectors.
+func (pc *Config) CallerSelectorNotes(toolName string) []string {
+	if pc == nil {
+		return nil
+	}
+	primary, baseline := policyToolNames(toolName)
+	var notes []string
+	for _, rule := range pc.Rules {
+		if note := rule.callerSelectorDescription; note != "" && (toolName == "" || rule.matchesToolName(primary, baseline)) {
+			notes = append(notes, note)
+		}
+	}
+	return notes
+}
+
+func policyToolNames(toolName string) (primary, baseline string) {
+	// The policy pre-normalizer maps Cyrillic в→b and н→n for names like
+	// bash and nc. The shared map uses в→v and н→h for names like vi and sh.
+	// Keep both views because applying the pre-normalizer loses the shared view.
+	return normalize.ForMatching(policyPreNormalize.Replace(toolName)), normalize.ForMatching(toolName)
+}
+
+func (r *CompiledRule) matchesToolName(primary, baseline string) bool {
+	return r.ToolPattern.MatchString(primary) || r.ToolPattern.MatchString(baseline)
 }
 
 // CheckToolCall evaluates a tool call against policy rules.
@@ -423,6 +481,7 @@ func uniqueStrings(values []string) []string {
 // exception (see proveGitBuiltins); a shape is used only where it reproduces
 // proofArgs.
 type toolCallOptions struct {
+	caller     requestCaller
 	checkInput bool
 	proofArgs  []string
 	proofShape json.RawMessage
@@ -435,15 +494,7 @@ func (pc *Config) checkToolCallWithArgs(toolName string, argStrings []string, ra
 		return Verdict{}
 	}
 
-	// Two tool-name normalization views catch both policy-specific and
-	// baseline confusable mappings. The policy pre-normalizer maps Cyrillic
-	// в→b and н→n (for bash/base64/node/npm/nc), but the shared confusable
-	// map maps в→v and н→h (for mv/shred/vi/sh). Running the pre-normalizer
-	// first permanently destroys the baseline mappings, so we check BOTH:
-	//  - policyToolName: policyPreNormalize then ForMatching (catches curl, sudo, bash, etc.)
-	//  - baselineToolName: ForMatching only (catches mv, vi, sh, etc.)
-	policyToolName := normalize.ForMatching(policyPreNormalize.Replace(toolName))
-	baselineToolName := normalize.ForMatching(toolName)
+	policyToolName, baselineToolName := policyToolNames(toolName)
 
 	// Flatten multi-token values (e.g. "-r -f" → ["-r", "-f"]) so that
 	// flags split within a single field are treated as separate tokens.
@@ -519,8 +570,11 @@ func (pc *Config) checkToolCallWithArgs(toolName string, argStrings []string, ra
 	}
 
 	for _, rule := range pc.Rules {
+		if !rule.matchesCaller(opts.caller) {
+			continue
+		}
 		// Check tool name against both normalization views.
-		if !rule.ToolPattern.MatchString(policyToolName) && !rule.ToolPattern.MatchString(baselineToolName) {
+		if !rule.matchesToolName(policyToolName, baselineToolName) {
 			continue
 		}
 
@@ -1441,6 +1495,17 @@ func canonicalStructuralValue(value interface{}) (string, bool) {
 // CheckRequest evaluates a JSON-RPC request (single or batch) against policy.
 // Returns a clean verdict for non-callable methods and unparseable messages.
 func (pc *Config) CheckRequest(line []byte) Verdict {
+	return pc.checkRequest(line, requestCaller{})
+}
+
+// CheckDoorRequest evaluates a request on an enabled MCP door with the
+// identity supplied by the verifier. Missing identity never exempts the
+// request from a caller-scoped rule.
+func (pc *Config) CheckDoorRequest(line []byte, identity *door.Identity) Verdict {
+	return pc.checkRequest(line, requestCaller{door: true, identity: identity})
+}
+
+func (pc *Config) checkRequest(line []byte, caller requestCaller) Verdict {
 	if pc == nil {
 		return Verdict{}
 	}
@@ -1452,14 +1517,14 @@ func (pc *Config) CheckRequest(line []byte) Verdict {
 
 	// Batch request - iterate elements.
 	if trimmed[0] == '[' {
-		return pc.checkBatch(trimmed)
+		return pc.checkBatch(trimmed, caller)
 	}
 
-	return pc.checkSingle(trimmed)
+	return pc.checkSingle(trimmed, caller)
 }
 
 // checkSingle parses one JSON-RPC request and checks it against policy.
-func (pc *Config) checkSingle(line []byte) Verdict {
+func (pc *Config) checkSingle(line []byte, caller requestCaller) Verdict {
 	if err := jsonrpc.ValidateMessageKeys(bytes.TrimSpace(line)); err != nil {
 		return jsonKeyGuardVerdict(err)
 	}
@@ -1494,7 +1559,7 @@ func (pc *Config) checkSingle(line []byte) Verdict {
 
 	// The arguments' JSON shape is kept for the Git builtin exception even when
 	// no rule reads raw arguments.
-	return pc.checkToolCallWithArgs(tc.Name, argStrings, rawArgs, toolCallOptions{checkInput: true, proofArgs: argStrings, proofShape: tc.Arguments})
+	return pc.checkToolCallWithArgs(tc.Name, argStrings, rawArgs, toolCallOptions{caller: caller, checkInput: true, proofArgs: argStrings, proofShape: tc.Arguments})
 }
 
 // ArgValues returns the string values of JSON arguments, in sorted-key
@@ -1638,7 +1703,7 @@ func uninspectableStructuralArgsVerdict(ruleName string) Verdict {
 }
 
 // checkBatch evaluates a batch of JSON-RPC requests and aggregates policy results.
-func (pc *Config) checkBatch(line []byte) Verdict {
+func (pc *Config) checkBatch(line []byte, caller requestCaller) Verdict {
 	if err := jsonrpc.ValidateMessageKeys(line); err != nil {
 		return jsonKeyGuardVerdict(err)
 	}
@@ -1654,7 +1719,7 @@ func (pc *Config) checkBatch(line []byte) Verdict {
 	var resolutionPolicy config.DeferResolutionPolicy
 
 	for _, elem := range batch {
-		v := pc.checkSingle(elem)
+		v := pc.checkSingle(elem, caller)
 		if v.Matched {
 			ruleDecision = ruleDecision && v.RuleDecision
 			allRules = append(allRules, v.Rules...)

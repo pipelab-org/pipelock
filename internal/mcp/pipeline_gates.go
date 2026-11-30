@@ -632,7 +632,11 @@ func EvaluateMCPInputGates(
 
 	// policy.
 	if policyCfg != nil {
-		eval.PolicyVerdict = policyCfg.CheckRequest(msg)
+		if opts.ListenerDoor != nil {
+			eval.PolicyVerdict = policyCfg.CheckDoorRequest(msg, opts.v3DoorIdentity)
+		} else {
+			eval.PolicyVerdict = policyCfg.CheckRequest(msg)
+		}
 	}
 
 	// chain. Mutates chain-matcher session state; ordering

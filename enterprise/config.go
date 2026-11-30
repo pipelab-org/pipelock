@@ -480,6 +480,9 @@ func MergeAgentProfile(base *config.Config, profile *config.AgentProfile) (*conf
 		merged.SessionProfiling.AnomalyAction = profile.SessionProfiling.AnomalyAction
 	}
 	if profile.MCPToolPolicy != nil {
+		if err := profile.MCPToolPolicy.ValidateNoCallerSelectors("agent profile mcp_tool_policy"); err != nil {
+			return nil, err
+		}
 		// Wholesale replacement: setting mcp_tool_policy on an agent
 		// replaces the entire base section, consistent with rate_limit
 		// and session_profiling behavior.

@@ -47,6 +47,22 @@ mcp_door:
       client_id: mcp-caller
 ```
 
+## Restrict a tool to selected callers
+
+Add this rule to the same `door.yaml` to reserve `publish_report` for the caller enrolled above. Other enrolled callers can still use tools outside the rule. A newly enrolled caller receives HTTP 403 for `publish_report` until you add its pair to `except_callers`.
+
+```yaml
+mcp_tool_policy:
+  enabled: true
+  action: block
+  rules:
+    - name: restrict-report-publishing
+      tool_pattern: '^publish_report$'
+      except_callers:
+        - subject: caller-subject
+          client_id: mcp-caller
+```
+
 ## Start the listener
 
 ```bash
