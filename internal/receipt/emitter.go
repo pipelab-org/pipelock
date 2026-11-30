@@ -31,6 +31,7 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/receiptcontent"
 	"github.com/luckyPipewrench/pipelock/internal/recorder"
 	"github.com/luckyPipewrench/pipelock/internal/redact"
+	"github.com/luckyPipewrench/pipelock/internal/scanner"
 	"github.com/luckyPipewrench/pipelock/internal/session"
 	"github.com/luckyPipewrench/pipelock/internal/verification"
 )
@@ -1021,6 +1022,11 @@ func (e *Emitter) emitWithControl(opts EmitOpts, durable bool, buildControl lock
 	if healthErr := e.HealthError(); healthErr != nil {
 		e.recordFailure(FailReasonUnavailable)
 		return fmt.Errorf("receipt emitter unhealthy: %w", healthErr)
+	}
+	if !lifecycle && opts.ContentScanContext != nil {
+		if err := opts.ContentScanContext.Err(); err != nil {
+			return fmt.Errorf("validating receipt content: %w", errors.Join(scanner.ErrTextDLPIncomplete, err))
+		}
 	}
 
 	if e.rootEmitted || e.closeEmitted && opts.DecisionPhase == DecisionPhaseOutcome {

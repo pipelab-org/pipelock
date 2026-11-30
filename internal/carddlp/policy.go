@@ -83,6 +83,15 @@ func VisitCorroborated(text string, yield func(Candidate) bool) bool {
 // to the ForCardText-normalized view.
 func VisitStrict(text string, yield func(Candidate) bool) bool {
 	text = normalize.ForCardText(text)
+	digits := 0
+	for i := 0; i < len(text) && digits < MinDigits; i++ {
+		if digit(text[i]) {
+			digits++
+		}
+	}
+	if digits < MinDigits {
+		return false
+	}
 	if Visit(text, false, func(c Candidate) bool {
 		if c.PublicExample || IsPublicTestPAN(c.Digits) {
 			return false
@@ -95,6 +104,11 @@ func VisitStrict(text string, yield func(Candidate) bool) bool {
 	var offsets []int
 	flush := func() bool {
 		digits := run.String()
+		if len(digits) < MinDigits {
+			run.Reset()
+			offsets = offsets[:0]
+			return false
+		}
 		publicEnds := make([]int, len(digits))
 		for public := range publicTestPANs {
 			for offset := 0; offset < len(digits); {

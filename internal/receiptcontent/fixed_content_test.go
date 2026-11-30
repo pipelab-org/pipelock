@@ -6,6 +6,7 @@ package receiptcontent
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 
@@ -185,23 +186,70 @@ func TestBridgedSearchStaysInsideTheWorkBound(t *testing.T) {
 	fields := map[string]Class{"f": Content, "f[]": Content}
 	base := &Producer{schema: &Schema{Kind: "test.fixed_bridge_budget", Fields: fields}}
 	clean := func(_ context.Context, _ string) scanner.TextDLPResult { return scanner.TextDLPResult{Clean: true} }
-	t.Run("search narrows to the widest size that fits", func(t *testing.T) {
+	t.Run("over-budget bridged search refuses the receipt", func(t *testing.T) {
 		values := []string{"a0", "a1", "a2", long}
 		p, err := base.WithFixedValues(map[string][]string{"f[]": {long}}).Project(mustJSON(t, map[string]any{"f": values}))
 		if err != nil {
 			t.Fatal(err)
 		}
-		var longest int
+		_, err = Scan(t.Context(), clean, p)
+		var rej *RejectionError
+		if !errors.As(err, &rej) || rej.View != ViewBudget {
+			t.Fatalf("err = %v, want a budget refusal", err)
+		}
+	})
+	t.Run("complete bridged search under budget runs at full size", func(t *testing.T) {
+		short := strings.Repeat("y", 1024)
+		values := []string{"a0", "a1", "a2", short}
+		p, err := base.WithFixedValues(map[string][]string{"f[]": {short}}).Project(mustJSON(t, map[string]any{"f": values}))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var sawFullBridgeJoin bool
 		det := func(_ context.Context, text string) scanner.TextDLPResult {
-			longest = max(longest, len(text))
+			// Reverse order is produced only by bridgeFragments, not ViewValues.
+			if text == short+"a2a1a0" {
+				sawFullBridgeJoin = true
+			}
 			return clean(nil, text)
 		}
 		rep, err := Scan(t.Context(), det, p)
 		if err != nil || !rep.Clean() {
 			t.Fatalf("report %+v, err %v", rep, err)
 		}
-		if longest < len(long) {
-			t.Fatalf("bridged pairs were not searched: longest text %d", longest)
+		if !sawFullBridgeJoin {
+			t.Fatal("complete 4-part reverse bridged join was not scanned")
+		}
+	})
+	t.Run("admission stays monotonic across 16 to 21 client atoms with 8 fixed values", func(t *testing.T) {
+		fixed := []string{"f0", "f1", "f2", "f3", "f4", "f5", "f6", "f7"}
+		for clientCount := 16; clientCount <= 21; clientCount++ {
+			t.Run(fmt.Sprintf("clients_%d", clientCount), func(t *testing.T) {
+				values := make([]string, 0, clientCount+len(fixed))
+				for i := range clientCount {
+					values = append(values, fmt.Sprintf("c%02d", i))
+				}
+				values = append(values, fixed...)
+				p, err := base.WithFixedValues(map[string][]string{"f[]": fixed}).Project(mustJSON(t, map[string]any{"f": values}))
+				if err != nil {
+					t.Fatal(err)
+				}
+				var sawThreePartBridge bool
+				det := func(_ context.Context, text string) scanner.TextDLPResult {
+					// Reverse 3-part bridged join of two client atoms + one fixed piece.
+					if text == "f0c01c00" {
+						sawThreePartBridge = true
+					}
+					return clean(nil, text)
+				}
+				rep, err := Scan(t.Context(), det, p)
+				if err != nil || !rep.Clean() {
+					t.Fatalf("clientCount=%d: report %+v, err %v", clientCount, rep, err)
+				}
+				if !sawThreePartBridge {
+					t.Fatalf("clientCount=%d: complete 3-part bridged join was not scanned", clientCount)
+				}
+			})
 		}
 	})
 	t.Run("pairs that cannot fit refuse the receipt", func(t *testing.T) {

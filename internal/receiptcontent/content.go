@@ -25,10 +25,12 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/http"
 	"sort"
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/luckyPipewrench/pipelock/internal/digestorigin"
 	"github.com/luckyPipewrench/pipelock/internal/jsonscan"
@@ -81,7 +83,32 @@ const (
 	// ProvenTaskID excludes a task-prefixed ID only with this process's origin proof.
 	// Caller-chosen task IDs remain scanned identities.
 	ProvenTaskID
+	// AuthoredScalar keeps typed producer metadata in the direct views, while
+	// keeping it out of fragment reconstruction. Other shapes remain content.
+	AuthoredScalar
 )
+
+// StandardHTTPMethods returns the closed HTTP method vocabulary used by
+// action receipt producers. Other methods remain caller-controlled text.
+func StandardHTTPMethods() []string {
+	return []string{
+		http.MethodGet, http.MethodHead, http.MethodPost, http.MethodPut, http.MethodPatch,
+		http.MethodDelete, http.MethodConnect, http.MethodOptions, http.MethodTrace,
+	}
+}
+
+// StandardTaintSourceKinds returns the closed taint-source kind vocabulary
+// emitted by Pipelock's HTTP, MCP, WebSocket, and cross-agent taint recorders.
+// Values outside this list remain caller-controlled content.
+func StandardTaintSourceKinds() []string {
+	return []string{"http_response", "mcp_response", "websocket_response", "cross_agent"}
+}
+
+// StandardShieldPipelines returns the closed Browser Shield pipeline vocabulary
+// emitted in action receipts. Values outside this list remain content.
+func StandardShieldPipelines() []string {
+	return []string{"html", "javascript", "svg", "none"}
+}
 
 // Limits bound projection work before any expanded allocation. MaxDetailBytes
 // equals the recorder's single-entry line limit; receipts are far below it.
@@ -149,7 +176,7 @@ func Register(s Schema) *Producer {
 	}
 	p := &Producer{schema: &Schema{Kind: s.Kind, Outer: s.Outer, Fields: map[string]Class{}}, enums: map[string]map[string]struct{}{}}
 	for path, class := range s.Fields {
-		if class < Content || class > ProvenTaskID {
+		if class < Content || class > AuthoredScalar {
 			panic(fmt.Sprintf("receiptcontent: %s: invalid class for %q", s.Kind, path))
 		}
 		p.schema.Fields[path] = class
@@ -188,7 +215,7 @@ func (p *Producer) WithFixedValues(values map[string][]string) *Producer {
 	}
 	for path, list := range values {
 		class, declared := p.schema.Fields[path]
-		if !declared || (class != Content && class != Identity && class != RunSession) {
+		if !declared || (class != Content && class != Identity && class != RunSession && class != Enum) {
 			panic(fmt.Sprintf("receiptcontent: %s: fixed values require a declared content leaf %q", p.Kind(), path))
 		}
 		set := make(map[string]struct{}, len(fixed[path])+len(list))
@@ -264,6 +291,8 @@ type Atom struct {
 	// bridges client fragments, but is not itself a client fragment.
 	Fixed    bool
 	Identity bool
+	// BridgeOnly marks a recognized enum read only by fragment reconstruction.
+	BridgeOnly bool
 	// Standalone marks Content that stays out of the fragment search (see the
 	// Standalone class); it is still scanned in every other view.
 	Standalone bool
@@ -390,7 +419,11 @@ func project(p *Producer, detail []byte, outer *Outer) (*Projection, error) {
 		// class must not satisfy a prior scan's redaction decision. Fragment
 		// eligibility is also bound, so a scan under a narrower search cannot
 		// attest a projection with a wider search.
-		_, _ = fmt.Fprintf(h, "\x00%s\x00%d\x00%t\x00%t\x00%t", a.Path, a.Kind, a.Identity, a.Fixed, a.Standalone)
+		_, _ = fmt.Fprintf(h, "\x00%s\x00%d\x00%t\x00%t\x00%t\x00%t", a.Path, a.Kind, a.Identity, a.Fixed, a.Standalone, a.BridgeOnly)
+		if a.BridgeOnly {
+			// The structured JSON does not carry this value.
+			_, _ = fmt.Fprintf(h, "\x00%d:%s", len(a.Text), a.Text)
+		}
 	}
 	proj := &Projection{kind: kind, atoms: w.atoms, structured: structured}
 	copy(proj.digest[:], h.Sum(nil))
@@ -497,6 +530,9 @@ func (w *walker) leaf(v any, text, schemaPath, path string, class Class, classif
 		switch class {
 		case Enum:
 			if _, ok := w.p.enums[schemaPath][text]; ok {
+				if _, bridge := w.p.fixed[schemaPath][text]; bridge {
+					w.atoms = append(w.atoms, Atom{Path: path, Field: schemaPath, Kind: AtomValue, Fixed: true, BridgeOnly: true, Text: text})
+				}
 				return nil, false, nil
 			}
 		case ProvenID, ProvenRequestID, ProvenTaskID:
@@ -541,7 +577,19 @@ func (w *walker) leaf(v any, text, schemaPath, path string, class Class, classif
 	if classified && w.p != nil {
 		_, fixed = w.p.fixed[schemaPath][text]
 	}
-	standalone := classified && class == Standalone && !fixed
+	standalone := classified && !fixed && (class == Standalone || class == AuthoredScalar && authoredScalar(v, text))
 	w.atoms = append(w.atoms, Atom{Path: path, Field: schemaPath, Kind: AtomValue, Identity: identity, Fixed: fixed, Standalone: standalone, Text: text})
 	return v, true, nil
+}
+
+func authoredScalar(v any, text string) bool {
+	// Producer counters and canonical time.Time values fit in this bound.
+	if len(text) > 48 {
+		return false
+	}
+	if _, numeric := v.(json.Number); numeric {
+		return true
+	}
+	stamp, err := time.Parse(time.RFC3339Nano, text)
+	return err == nil && stamp.Format(time.RFC3339Nano) == text
 }

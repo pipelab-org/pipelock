@@ -36,13 +36,14 @@ type decodingMemoKey struct {
 // stopped at a depth or work bound with decodable work left. It is a property of the
 // scan, not of one view, so it survives cache hits and unretained decodes.
 type decodingMemo struct {
-	receiptCards        bool          // strict policy follows the existing decode pipeline
-	cardPolicyStrict    bool          // reconstructed card runs never use bare-text warn policy
-	urlCardDecodes      *decodingMemo // deferred card-only views finalize after the parent
-	minimumDecodedBytes int           // necessary output width for a restricted pattern partition
-	urlCardWork         uint64        // scan-local URL work makes a decoded result ineligible for caching
-	cardSource          bool          // match cards on their boundary-preserving source in a shared pass
-	cardText            bool          // preserve table and line boundaries for card-only scans
+	receiptCards        bool           // strict policy follows the existing decode pipeline
+	receiptDecodes      *sharedDecodes // immutable decode outputs only, with local replay accounting
+	cardPolicyStrict    bool           // reconstructed card runs never use bare-text warn policy
+	urlCardDecodes      *decodingMemo  // deferred card-only views finalize after the parent
+	minimumDecodedBytes int            // necessary output width for a restricted pattern partition
+	urlCardWork         uint64         // scan-local URL work makes a decoded result ineligible for caching
+	cardSource          bool           // match cards on their boundary-preserving source in a shared pass
+	cardText            bool           // preserve table and line boundaries for card-only scans
 	// urlAccounting marks a URL scan's memo. URL checks keep the inbound
 	// decode accounting for their direction, but their verdicts depend on
 	// whether a rescan finished cleanly, so a work-budget stop there is not
@@ -142,6 +143,15 @@ type decodingMemo struct {
 // another; retained projection metadata has its own cleared storage pool.
 var textDecodingMemoPool = sync.Pool{New: func() any { return &decodingMemo{} }}
 
+// A receipt reconstructs many short views. Recycle their small maps after
+// clearing them. The scan's original entry/byte admission rules still apply.
+const maxRecycledReceiptEntries = 48
+
+var (
+	receiptDecodedMatchesPool = sync.Pool{}
+	receiptNormalizedPool     = sync.Pool{}
+)
+
 func textDecodingMemo(shared *sharedDecodes, inbound bool, allowance *assembledAllowance, kindInsensitive bool) *decodingMemo {
 	memo, _ := textDecodingMemoPool.Get().(*decodingMemo)
 	if memo == nil {
@@ -156,6 +166,16 @@ func (m *decodingMemo) releaseTextDecodingMemo() {
 	m.releaseProjection()
 	if m.urlCardDecodes != nil {
 		m.urlCardDecodes.releaseTextDecodingMemo()
+	}
+	if m.receiptCards {
+		if m.decodedMatches != nil && len(m.decodedMatches) <= maxRecycledReceiptEntries {
+			clear(m.decodedMatches)
+			receiptDecodedMatchesPool.Put(m.decodedMatches)
+		}
+		if m.normalized != nil && len(m.normalized) <= maxRecycledReceiptEntries {
+			clear(m.normalized)
+			receiptNormalizedPool.Put(m.normalized)
+		}
 	}
 	*m = decodingMemo{}
 	textDecodingMemoPool.Put(m)
@@ -722,6 +742,8 @@ func (m *decodingMemo) decodeRun(text string, includeURL bool, minPrefix, credit
 	var complete bool
 	if prior.matches(key) {
 		decoded, complete, resumed = prior.views, prior.complete, prior.resumed
+	} else if m.receiptDecodes != nil {
+		decoded, complete, _, resumed = m.receiptDecodes.decodeDetailed(key)
 	} else {
 		mode.knownResumed = &resumed
 		decoded, complete = decodeEncodingsForScan(text, includeURL, minPrefix, mode, nil)
@@ -848,7 +870,12 @@ func (m *decodingMemo) retainNormalized(text, normalized string) {
 		return
 	}
 	if m.normalized == nil {
-		m.normalized = make(map[string]string)
+		if m.receiptCards {
+			m.normalized, _ = receiptNormalizedPool.Get().(map[string]string)
+		}
+		if m.normalized == nil {
+			m.normalized = make(map[string]string)
+		}
 	}
 	m.normalized[text] = normalized
 	m.retainedBytes += len(text) + len(normalized)
@@ -1011,7 +1038,12 @@ func (m *decodingMemo) retainDecodedMatchesAt(key decodedMatchCacheKey, matches 
 		return
 	}
 	if m.decodedMatches == nil {
-		m.decodedMatches = make(map[decodedMatchCacheKey][]TextDLPMatch)
+		if m.receiptCards {
+			m.decodedMatches, _ = receiptDecodedMatchesPool.Get().(map[decodedMatchCacheKey][]TextDLPMatch)
+		}
+		if m.decodedMatches == nil {
+			m.decodedMatches = make(map[decodedMatchCacheKey][]TextDLPMatch)
+		}
 	}
 	m.decodedMatches[key] = matches
 	m.decodedMatchesBytes += cost

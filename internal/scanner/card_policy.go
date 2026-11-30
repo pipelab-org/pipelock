@@ -150,14 +150,14 @@ func strictReceiptCardMatch(text, encoding string) (TextDLPMatch, bool) {
 	text = normalize.ForCardText(text)
 	var candidate carddlp.Candidate
 	found := carddlp.VisitStrict(text, func(c carddlp.Candidate) bool { candidate = c; return true })
-	viewLabel := dlpViewLabel(encoding)
-	if !found && json.Valid([]byte(text)) {
-		for _, atom := range extract.AllStringsFromJSONResult(json.RawMessage(text)).Atoms {
+	fromJSON := false
+	if !found && receiptCardJSONCandidate(text) && json.Valid([]byte(text)) {
+		for _, atom := range extract.AllStringsFromJSONOrderedResult(json.RawMessage(text)).Atoms {
 			view := normalize.ForCardText(atom.Text)
 			if carddlp.VisitStrict(view, func(c carddlp.Candidate) bool { candidate = c; return true }) {
 				text = view
 				found = true
-				viewLabel = spanViewLabel("json_value", viewLabel)
+				fromJSON = true
 				break
 			}
 		}
@@ -165,10 +165,38 @@ func strictReceiptCardMatch(text, encoding string) (TextDLPMatch, bool) {
 	if !found {
 		return TextDLPMatch{}, false
 	}
+	viewLabel := dlpViewLabel(encoding)
+	if fromJSON {
+		viewLabel = spanViewLabel("json_value", viewLabel)
+	}
 	const pattern = "Credit Card Number"
 	return TextDLPMatch{
 		genericCard: true, cardPrefixRetry: true, PatternName: pattern, Severity: config.SeverityHigh, CardConfidence: "high", Encoded: encoding,
 		valueIdentity: sha256.Sum256([]byte(text[candidate.Start:candidate.End])), hasValueIdentity: true,
 		span: newMatchSpan(candidate.Start, candidate.End, viewLabel, pattern, "", ""),
 	}, true
+}
+
+// Only containers, strings and numbers can contribute numeric text to the
+// JSON view. A boolean or null cannot produce a card candidate.
+func receiptCardJSONCandidate(text string) bool {
+	text = strings.TrimLeft(text, " \t\r\n")
+	if text == "" {
+		return false
+	}
+	switch text[0] {
+	case '{', '[', '"':
+		return true
+	case '-', '0', '1', '2', '3', '4', '5', '6', '7', '8', '9':
+		// A numeric JSON root cannot contain prose or wrapper syntax.
+		// The JSON parser still validates its grammar.
+		for _, b := range []byte(text[1:]) {
+			if !isASCIIDigit(b) && !strings.ContainsRune("eE+-. \t\r\n", rune(b)) {
+				return false
+			}
+		}
+		return true
+	default:
+		return false
+	}
 }

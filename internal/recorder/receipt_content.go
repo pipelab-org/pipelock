@@ -90,8 +90,13 @@ func (r *Recorder) ScanReceiptContent(ctx context.Context, p *receiptcontent.Pro
 		return receiptcontent.Report{}, nil, err
 	}
 	rep, err := receiptcontent.Scan(ctx, det, proj)
-	if ctxErr := ctx.Err(); ctxErr != nil && errors.Is(err, scanner.ErrTextDLPIncomplete) {
-		err = errors.Join(err, ctxErr)
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		switch {
+		case errors.Is(err, scanner.ErrTextDLPIncomplete):
+			err = errors.Join(err, ctxErr)
+		case err == nil && rep.Clean():
+			err = errors.Join(scanner.ErrTextDLPIncomplete, ctxErr)
+		}
 	}
 	if err != nil || !rep.Clean() {
 		return rep, nil, err
