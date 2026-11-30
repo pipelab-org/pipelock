@@ -19,8 +19,6 @@ const (
 	pathDelimSiteHost   = "contoso.sharepoint.com"
 	pathDelimLowerUUID1 = "0b5f8d3e-6a91-4c27-9e44-1d2c3b4a5f60"
 	pathDelimLowerUUID2 = "7e19c0a2-3b8d-4f56-a1e7-9c0d2b3e4f81"
-	pathDelimUpperUUID1 = "0B5F8D3E-6A91-4C27-9E44-1D2C3B4A5F60"
-	pathDelimUpperUUID2 = "7E19C0A2-3B8D-4F56-A1E7-9C0D2B3E4F81"
 	pathDelimRandAlpha  = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
 )
 
@@ -75,16 +73,6 @@ func TestPathDelimiterEntropy_BenignStructure(t *testing.T) {
 			segment: "2026-Q4_BudgetPlan_v3.Final.xlsx:",
 		},
 		{
-			name:    "Graph composite site ID with lower-case GUIDs",
-			url:     "https://graph.microsoft.com/v1.0/sites/" + pathDelimSiteHost + "," + pathDelimLowerUUID1 + "," + pathDelimLowerUUID2 + "/drives",
-			segment: pathDelimSiteHost + "," + pathDelimLowerUUID1 + "," + pathDelimLowerUUID2,
-		},
-		{
-			name:    "Graph composite site ID with upper-case GUIDs",
-			url:     "https://graph.microsoft.com/v1.0/sites/" + pathDelimSiteHost + "," + pathDelimUpperUUID1 + "," + pathDelimUpperUUID2 + "/drives",
-			segment: pathDelimSiteHost + "," + pathDelimUpperUUID1 + "," + pathDelimUpperUUID2,
-		},
-		{
 			name:    "SharePoint REST file add",
 			url:     "https://" + pathDelimSiteHost + "/sites/company/_api/web/GetFolderByServerRelativeUrl('Shared%20Documents')/Files/add(url='Q4_2026_Budget_v2.xlsx',overwrite=false)",
 			segment: "add(url='Q4_2026_Budget_v2.xlsx',overwrite=false)",
@@ -125,8 +113,8 @@ func TestPathDelimiterEntropy_HighEntropyStillBlocks(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			if got := s.Scan(context.Background(), tt.url); got.Allowed {
-				t.Fatalf("Allowed = true, want blocked")
+			if got := s.Scan(context.Background(), tt.url); got.Allowed || got.Scanner != ScannerEntropy {
+				t.Fatalf("Allowed = %v (%s %s), want an entropy block", got.Allowed, got.Scanner, got.Reason)
 			}
 		})
 	}
@@ -148,12 +136,8 @@ func TestPathSegmentStructureAllows_Invariants(t *testing.T) {
 		{"each component is scored on its own", "name=" + random + ";note=" + strings.Repeat("a", 120), false},
 		{"high-entropy content across components is not cleared", strings.Join([]string{random[:16], random[16:32], random[32:]}, ","), false},
 		{"more delimiters than the fixed bound are not cleared", strings.Repeat("Quarterly-", 3) + strings.Repeat("a=b;", 5) + "x=" + strings.Repeat("Report", 4), false},
+		{"composite site IDs are left to issued-ID relief", pathDelimSiteHost + "," + pathDelimLowerUUID1 + "," + pathDelimLowerUUID2, false},
 		{"content too short to be judged keeps the raw verdict", strings.Join([]string{random[:7], random[7:14], random[14:21]}, ":") + ":", false},
-		{"short random content beside a GUID keeps the raw verdict", random[:19] + "," + pathDelimLowerUUID1, false},
-		{"short lower-case content beside a GUID keeps the raw verdict", strings.ToLower(pathDelimRandom(6, 19)) + "," + pathDelimLowerUUID1, false},
-		{"short lower-case content beside two GUIDs keeps the raw verdict", strings.ToLower(pathDelimRandom(7, 19)) + "," + pathDelimLowerUUID1 + "," + pathDelimLowerUUID2, false},
-		{"GUID list longer than the delimiter bound is cleared", pathDelimSiteHost + "," + strings.Join([]string{pathDelimLowerUUID1, pathDelimUpperUUID2, pathDelimLowerUUID2, pathDelimUpperUUID1, pathDelimLowerUUID1, pathDelimUpperUUID2, pathDelimLowerUUID2, pathDelimUpperUUID1, pathDelimLowerUUID1}, ","), true},
-		{"mixed-case GUID is not treated as a GUID", pathDelimSiteHost + ",0b5F8d3E-6a91-4C27-9e44-1D2c3B4a5F60," + pathDelimLowerUUID2, false},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -161,20 +145,6 @@ func TestPathSegmentStructureAllows_Invariants(t *testing.T) {
 				t.Fatalf("pathSegmentStructureAllows = %v, want %v", got, tt.want)
 			}
 		})
-	}
-}
-
-// TestPathSegmentStructureAllows_LowThresholdScoresGUIDs confirms GUID
-// components are scored, not skipped, when an operator lowers the threshold.
-func TestPathSegmentStructureAllows_LowThresholdScoresGUIDs(t *testing.T) {
-	cfg := config.Defaults()
-	cfg.Internal = nil
-	cfg.FetchProxy.Monitoring.EntropyThreshold = 3.5
-	s := MustNew(cfg)
-	defer s.Close()
-	seg := pathDelimSiteHost + "," + pathDelimLowerUUID1 + "," + pathDelimLowerUUID2
-	if s.pathSegmentStructureAllows(seg) {
-		t.Fatal("GUID components must be scored against the configured threshold")
 	}
 }
 
@@ -195,27 +165,6 @@ func TestPathDelimiterEntropy_NeverAddsBlock(t *testing.T) {
 	}
 }
 
-func TestIsUniformHexUUID(t *testing.T) {
-	tests := []struct {
-		in   string
-		want bool
-	}{
-		{pathDelimLowerUUID1, true},
-		{pathDelimUpperUUID1, true},
-		{"0b5F8d3E-6a91-4C27-9e44-1D2c3B4a5F60", false},
-		{"0b5f8d3e6a914c279e441d2c3b4a5f60", false},
-		{"0b5f8d3e-6a91-4c27-9e44-1d2c3b4a5f6g", false},
-		{"0b5f8d3e-6a91-4c27-9e44_1d2c3b4a5f60", false},
-	}
-	for _, tt := range tests {
-		t.Run(tt.in, func(t *testing.T) {
-			if got := isUniformHexUUID(tt.in); got != tt.want {
-				t.Fatalf("isUniformHexUUID(%q) = %v, want %v", tt.in, got, tt.want)
-			}
-		})
-	}
-}
-
 // TestPathDelimiterEntropy_QueryValuesUnchanged confirms the rule applies only
 // to the request URL's own path, not to URLs carried inside query values.
 func TestPathDelimiterEntropy_QueryValuesUnchanged(t *testing.T) {
@@ -225,8 +174,8 @@ func TestPathDelimiterEntropy_QueryValuesUnchanged(t *testing.T) {
 		t.Fatalf("request path: Allowed = false (%s %s), want true", got.Scanner, got.Reason)
 	}
 	carried := "https://api.example.com/redirect?to=" + url.QueryEscape(inner)
-	if got := s.Scan(context.Background(), carried); got.Allowed {
-		t.Fatal("URL carried in a query value: Allowed = true, want the existing block")
+	if got := s.Scan(context.Background(), carried); got.Allowed || got.Scanner != ScannerEntropy {
+		t.Fatalf("URL carried in a query value: Allowed = %v (%s %s), want the existing entropy block", got.Allowed, got.Scanner, got.Reason)
 	}
 }
 
