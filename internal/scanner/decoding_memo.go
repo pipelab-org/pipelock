@@ -292,12 +292,14 @@ func (k decodedMatchKey) match(normalized string, lowered *dlpLoweredBytes, memo
 // that reads it. The same retention limits as one scan stop caching, never
 // decoding.
 type sharedDecodes struct {
-	mu            sync.Mutex
-	store         decodingMemo
-	lowered       map[string]int
-	loweredValues []dlpLoweredBytes
-	loweredBytes  int
-	work          *sharedDLPWork // set only on non-pooled stores used by tests
+	mu                  sync.Mutex
+	store               decodingMemo
+	lowered             map[string]int
+	loweredValues       []dlpLoweredBytes
+	loweredBytes        int
+	receiptGrammar      map[*assembledShape]map[string]bool
+	receiptGrammarBytes int
+	work                *sharedDLPWork // set only on non-pooled stores used by tests
 }
 
 type sharedDecodesKey struct{}
@@ -318,6 +320,8 @@ func WithSharedDecodes(ctx context.Context) (context.Context, func()) {
 	// A caller may still hold a released context. Its immutable computations
 	// remain valid, but any entries it added belong to the old borrow.
 	shared.store.reset()
+	clear(shared.receiptGrammar)
+	shared.receiptGrammarBytes = 0
 	clear(shared.lowered)
 	clear(shared.loweredValues)
 	shared.loweredValues = shared.loweredValues[:0]
@@ -327,6 +331,8 @@ func WithSharedDecodes(ctx context.Context) (context.Context, func()) {
 	return context.WithValue(ctx, sharedDecodesKey{}, shared), func() {
 		shared.mu.Lock()
 		shared.store.reset()
+		clear(shared.receiptGrammar)
+		shared.receiptGrammarBytes = 0
 		clear(shared.lowered)
 		clear(shared.loweredValues)
 		shared.loweredValues = shared.loweredValues[:0]
@@ -1071,4 +1077,41 @@ func cardDecodeMayFit(text string, minimum int) bool {
 		}
 	}
 	return false
+}
+
+// receiptGrammarMatch reuses the context-independent result of matching one
+// immutable shape against an exact decoded window. The caller still derives
+// the window and runs the admission, lane, and allowance logic for its own
+// candidate. A cache miss (including one caused by the bound) uses the same
+// grammar evaluation.
+func (s *sharedDecodes) receiptGrammarMatch(shape *assembledShape, data []byte) bool {
+	if s == nil {
+		return shape.matchGrammar(data)
+	}
+	s.mu.Lock()
+	result, ok := s.receiptGrammar[shape][string(data)]
+	s.mu.Unlock()
+	if ok {
+		return result
+	}
+	result = shape.matchGrammar(data)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	const entryOverhead = 32
+	cost := len(data) + entryOverhead
+	if cost <= maxDecodeTotalBytes-s.receiptGrammarBytes {
+		if s.receiptGrammar == nil {
+			s.receiptGrammar = make(map[*assembledShape]map[string]bool)
+		}
+		table := s.receiptGrammar[shape]
+		if table == nil {
+			table = make(map[string]bool)
+			s.receiptGrammar[shape] = table
+		}
+		if _, ok := table[string(data)]; !ok {
+			table[string(data)] = result
+			s.receiptGrammarBytes += cost
+		}
+	}
+	return result
 }

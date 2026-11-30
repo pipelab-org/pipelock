@@ -168,6 +168,7 @@ type assembledGrammarKey struct {
 type assembledGrammarCache struct {
 	entries map[assembledGrammarKey]*assembledGrammarEntry
 	origins map[assembledOriginKey]assembledOriginEntry
+	receipt *sharedDecodes
 }
 
 // A cue that confirms a genuine match lies inside it, so its last complete
@@ -218,6 +219,13 @@ func (s *assembledShape) grammarNear(text string, position assembledPosition, ca
 		entry.scratch = data
 		return entry.result
 	}
+	result := cache.receipt.receiptGrammarMatch(s, data)
+	entry.previous, entry.scratch = data, entry.previous[:0]
+	entry.valid, entry.result = true, result
+	return result
+}
+
+func (s *assembledShape) matchGrammar(data []byte) bool {
 	var result bool
 	switch {
 	case s.validate != nil && s.validate.cardPrefixRetry:
@@ -234,8 +242,6 @@ func (s *assembledShape) grammarNear(text string, position assembledPosition, ca
 	default:
 		result = s.local.Match(data) || s.gluedNear(string(data))
 	}
-	entry.previous, entry.scratch = data, entry.previous[:0]
-	entry.valid, entry.result = true, result
 	return result
 }
 
