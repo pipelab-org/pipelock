@@ -297,7 +297,12 @@ func TestMCPDoorGuideRecipe(t *testing.T) {
 	signer, keyPath := runtimeDoorIssuer(t)
 	selectorSection := mcpDoorGuideSection(t, string(guide), "Restrict a tool to selected callers")
 	selectorYAML := mcpDoorGuideYAML(t, selectorSection)
-	path := writeDoorConfig(t, strings.Replace(raw, jwksPlaceholder, strconv.Quote(keyPath), 1)+"\n"+selectorYAML)
+	// The selector example is the complete JWT door.yaml with the policy
+	// section added, so it must start with the guide's JWT example unchanged.
+	if !strings.HasPrefix(selectorYAML, strings.TrimSpace(raw)+"\n") {
+		t.Fatal("the selector example must extend the guide's JWT door.yaml unchanged")
+	}
+	path := writeDoorConfig(t, strings.Replace(selectorYAML, jwksPlaceholder, strconv.Quote(keyPath), 1))
 	cfg, err := config.Load(path)
 	if err != nil {
 		t.Fatal(err)
