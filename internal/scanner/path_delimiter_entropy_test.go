@@ -229,3 +229,19 @@ func TestPathDelimiterEntropy_QueryValuesUnchanged(t *testing.T) {
 		t.Fatal("URL carried in a query value: Allowed = true, want the existing block")
 	}
 }
+
+// TestPathDelimiterEntropy_IssuerSkipKeepsStructure confirms a segment cleared
+// for addressing syntax stays cleared when another segment in the same path is
+// relieved as an origin-issued ID.
+func TestPathDelimiterEntropy_IssuerSkipKeepsStructure(t *testing.T) {
+	s := pathDelimScanner(t)
+	issued := pathDelimRandom(8, 40)
+	ctx := WithIssuerSegmentAllowance(context.Background(), func(segment string) bool { return segment == issued })
+	u := pathDelimGraphBase[:len(pathDelimGraphBase)-len("me/drive/")] + "drives/" + issued + "/root:/Fixture_Export_QM7-2026_vB2_drafts.pdf:/content"
+	if got := s.Scan(context.Background(), u); got.Allowed {
+		t.Fatal("fixture no longer exercises issuer relief: path passes without it")
+	}
+	if got := s.Scan(ctx, u); !got.Allowed {
+		t.Fatalf("Allowed = false (%s %s), want true", got.Scanner, got.Reason)
+	}
+}

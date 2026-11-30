@@ -40,7 +40,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- Fixed false-positive path entropy blocks for ordinary URL addressing syntax, including Microsoft Graph uploads.
+- Fixed false-positive path entropy blocks for ordinary URL addressing syntax, including Microsoft Graph uploads. ([#2340](https://github.com/pipelab-org/pipelock/pull/2340))
 - Google OAuth access tokens in Bearer Authorization headers no longer trigger DLP findings on the compiled Google coding-client API, telemetry, and user-info routes; other destinations and query/body copies remain scanned.
 
 - The built-in Together AI Key pattern now matches Together's `tgp_v1_` keys. The old `tok_` shape had no publisher source and, matched case-insensitively, flagged Google OAuth access tokens in `Authorization` headers whose body happened to contain `Tok_` followed by 40 letters and digits. Configs that copied the old preset regex should take the new one from `configs/`.
