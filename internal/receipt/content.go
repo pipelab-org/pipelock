@@ -84,11 +84,9 @@ var actionReceiptEnums = map[string][]string{
 	},
 	// The request method comes from the client; only the standard methods
 	// are a known vocabulary.
-	"action_record.method": standardHTTPMethods,
-	"action_record.recent_taint_sources[].kind": {
-		"http_response", "mcp_response", "websocket_response", session.TaintSourceKindCrossAgent,
-	},
-	"action_record.shield.pipeline": {"html", "javascript", "svg", "none"},
+	"action_record.method":                      standardHTTPMethods,
+	"action_record.recent_taint_sources[].kind": receiptcontent.StandardTaintSourceKinds(),
+	"action_record.shield.pipeline":             receiptcontent.StandardShieldPipelines(),
 }
 
 // anonymousAgent is the agent name Pipelock records for a request that names

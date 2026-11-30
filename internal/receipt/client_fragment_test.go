@@ -76,11 +76,12 @@ func TestActionReceiptDetectorCallBudget(t *testing.T) {
 		{"block GET", EmitOpts{ActionID: NewActionID(), Target: testTarget, Verdict: "block", Transport: testTransport, Method: "GET", Layer: "dlp", Pattern: "credential"}, 700},
 		// The shape the forward proxy writes for every request: taint and
 		// authority labels are enums and must not multiply the search.
+		// Standard HTTP methods participate as one fixed bridge piece (+5 calls).
 		{"forward request with taint labels", EmitOpts{
 			ActionID: NewActionID(), Target: testTarget, Verdict: "allow", Transport: "forward", Method: "GET", RequestID: "req-2743",
 			DecisionPhase: DecisionPhaseIntent, SessionTaintLevel: "trusted", AuthorityKind: "user_broad",
 			TaintDecision: "allow", TaintDecisionReason: "taint_safe_read_only_action",
-		}, 200},
+		}, 210},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			raw, err := json.Marshal(Receipt{Version: ReceiptVersion, ActionRecord: f.em.contentRecord(tc.opts, ActionRead, SideEffectExternalRead, ReversibilityFull, testConfigHash)})

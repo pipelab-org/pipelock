@@ -82,7 +82,7 @@ func emitReceiptWithFullSourceHistory(t *testing.T, version string, fixture sour
 		em := receipt.NewEmitter(receipt.EmitterConfig{Recorder: r, PrivKey: key, ConfigHash: policyHash, Principal: "local", Actor: "pipelock"})
 		for i := range 10 {
 			opts.RecentTaintSources = append(opts.RecentTaintSources, session.TaintSourceRef{
-				URL: fmt.Sprintf("https://api.vendor.example/source/%d", i), Kind: "fetch",
+				URL: fmt.Sprintf("https://api.vendor.example/source/%d", i), Kind: "http_response",
 				Level: session.TaintExternalUntrusted, Timestamp: time.Date(2026, 1, 1, 0, 0, i, 0, time.UTC), MatchReason: "external",
 			})
 		}

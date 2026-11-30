@@ -97,6 +97,19 @@ func StandardHTTPMethods() []string {
 	}
 }
 
+// StandardTaintSourceKinds returns the closed taint-source kind vocabulary
+// emitted by Pipelock's HTTP, MCP, WebSocket, and cross-agent taint recorders.
+// Values outside this list remain caller-controlled content.
+func StandardTaintSourceKinds() []string {
+	return []string{"http_response", "mcp_response", "websocket_response", "cross_agent"}
+}
+
+// StandardShieldPipelines returns the closed Browser Shield pipeline vocabulary
+// emitted in action receipts. Values outside this list remain content.
+func StandardShieldPipelines() []string {
+	return []string{"html", "javascript", "svg", "none"}
+}
+
 // Limits bound projection work before any expanded allocation. MaxDetailBytes
 // equals the recorder's single-entry line limit; receipts are far below it.
 const (

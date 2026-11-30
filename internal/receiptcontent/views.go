@@ -242,8 +242,10 @@ func Scan(ctx context.Context, det Detector, p *Projection) (Report, error) {
 // The wide path runs the largest complete search in
 // {3, 2} whose byte total and candidate count stay inside the limits of the
 // 20-part search, and refuses before building a candidate when even the pairs
-// do not fit. It never scans a prefix of a larger combination set. Joins of
-// 4 stay inside the 20-part receipt.
+// do not fit. It never scans a prefix of a larger combination set. Before any
+// fragment is enumerated, admitBridges also preflights the complete bridged
+// search at max(maxSize, 3) and refuses the receipt if it exceeds the byte or
+// candidate bound. Joins of 4 stay inside the 20-part receipt.
 func scanFragments(ctx context.Context, det Detector, p *Projection) (*Finding, error) {
 	var parts, paths, fields []string
 	var positions []int
@@ -313,14 +315,9 @@ type fragmentPiece struct {
 	pos               int
 }
 
-// bridgeFragments completes the search over combinations that hold exactly one
-// fixed value. A fixed value cannot carry a client fragment, but the text a
-// detector matches may contain one: a credential with "local" inside it, split
-// as the client text before and after, reassembles only through the receipt's
-// own "local". Combinations of fixed values alone, or with two or more of
-// them, are not searched; they hold no client text or need a secret that
-// contains two separate constants. Refuse if the complete bridged search
-// exceeds the byte or candidate limit.
+// admitBridges preflights the complete bridged search of sizes 2..maxSize
+// before any fragment is built, refusing with ViewBudget if the bridged byte
+// or candidate count exceeds the reconstruction work bound.
 func admitBridges(kind string, cands, bridges []fragmentPiece, maxSize int) error {
 	limit, limitOK := combinationCandidates(scanner.SubsequenceMaxParts, scanner.SubsequenceMaxSize)
 	work, workOK := bridgedWork(cands, bridges, maxSize)
@@ -331,6 +328,13 @@ func admitBridges(kind string, cands, bridges []fragmentPiece, maxSize int) erro
 	return nil
 }
 
+// bridgeFragments completes the search over combinations that hold exactly one
+// fixed value. A fixed value cannot carry a client fragment, but the text a
+// detector matches may contain one: a credential with "local" inside it, split
+// as the client text before and after, reassembles only through the receipt's
+// own "local". Combinations of fixed values alone, or with two or more of
+// them, are not searched; they hold no client text or need a secret that
+// contains two separate constants. Callers must call admitBridges first.
 func bridgeFragments(ctx context.Context, det Detector, cands, bridges []fragmentPiece, maxSize int) (*Finding, error) {
 	var b strings.Builder
 	seen := make(map[string]struct{})

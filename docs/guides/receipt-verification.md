@@ -763,7 +763,10 @@ too. Pipelock checks the cost of the corresponding search with one fixed
 piece before building any fragments. Even when the client-only search covers
 pairs, the fixed-piece search checks pairs of client values joined with that
 piece. When the full fixed-piece search exceeds its budget, Pipelock refuses
-the receipt. Required mode refuses the operation if it cannot record the
+the receipt (with typical fixed values, receipts stay within the 16,910-combination
+budget up to roughly 20–25 client parts; wider receipts with extra caller-supplied
+fields or non-standard taint-source kinds can exceed the budget). Required mode
+refuses the operation if it cannot record the
 required receipt. A secret split into five or more pieces, into four pieces in
 any order other than forward or reverse, or into three pieces on a receipt too
 wide for the 3-part search, is outside that bound and isn't reassembled. Joins

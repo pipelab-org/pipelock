@@ -10,10 +10,13 @@ import (
 	"fmt"
 	"math"
 	"net/http"
+	"slices"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/luckyPipewrench/pipelock/internal/config"
+	"github.com/luckyPipewrench/pipelock/internal/receiptcontent"
 	"github.com/luckyPipewrench/pipelock/internal/recorder"
 	"github.com/luckyPipewrench/pipelock/internal/scanner"
 	"github.com/luckyPipewrench/pipelock/internal/session"
@@ -67,6 +70,34 @@ func TestBenignTenSourceReceiptAdmission(t *testing.T) {
 	snapshot, ok := em.HealthSnapshot()
 	if !ok || snapshot.ChainSeq != 1 {
 		t.Fatalf("health snapshot = %+v, available = %v, want one durable receipt", snapshot, ok)
+	}
+}
+
+func TestBenignProductionShapedTenSourceReceiptAdmission(t *testing.T) {
+	em := benignBridgeEmitter(t)
+	opts := benignBridgeOptions(10)
+	opts.ActionID = NewActionID()
+	opts.RequestID = "req-catalog-10src"
+	opts.Agent = "catalog-agent"
+	opts.SessionTaskLabel = "summarize catalog"
+	for i := range opts.RecentTaintSources {
+		opts.RecentTaintSources[i].Timestamp = time.Date(2026, 1, 1, 0, 0, i, 0, time.UTC)
+	}
+	if err := em.EmitDurable(opts); err != nil {
+		t.Fatal(err)
+	}
+	snapshot, ok := em.HealthSnapshot()
+	if !ok || snapshot.ChainSeq != 1 {
+		t.Fatalf("health snapshot = %+v, available = %v, want one durable receipt", snapshot, ok)
+	}
+}
+
+func TestStandardTaintSourceKindsParity(t *testing.T) {
+	kinds := receiptcontent.StandardTaintSourceKinds()
+	for _, want := range []string{"http_response", "mcp_response", "websocket_response", session.TaintSourceKindCrossAgent} {
+		if !slices.Contains(kinds, want) {
+			t.Fatalf("StandardTaintSourceKinds() = %v, missing %q", kinds, want)
+		}
 	}
 }
 
