@@ -279,6 +279,7 @@ func RunHTTPListenerProxy(
 		ToolCfgFn:                 nil,
 		PolicyCfg:                 opts.policyCfg(),
 		PolicyCfgFn:               opts.PolicyCfgFn,
+		ListenerDoor:              opts.ListenerDoor,
 		KillSwitch:                opts.KillSwitch,
 		ChainMatcher:              opts.chainMatcher(),
 		ChainMatcherFn:            opts.ChainMatcherFn,

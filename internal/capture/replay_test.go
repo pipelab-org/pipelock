@@ -4,6 +4,7 @@
 package capture
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"errors"
@@ -1209,4 +1210,48 @@ func deepCaptureJSONObject(value string, depth int) string {
 		b.WriteByte('}')
 	}
 	return b.String()
+}
+
+func TestReplayToolPolicyVerifiedCallerScope(t *testing.T) {
+	pair := config.MCPDoorEnrollment{Subject: "enrolled", ClientID: "fixture-client"}
+	for _, tc := range []struct {
+		name, target, method string
+		evidenceOnly         bool
+	}{
+		{"matching tool", "restricted", "tools/call", true},
+		{"matching A2A method", "", "message/send", true},
+		{"unrelated tool", "different", "tools/call", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := config.Defaults()
+			cfg.MCPToolPolicy = config.MCPToolPolicy{Enabled: true, Action: config.ActionBlock, Rules: []config.ToolPolicyRule{{
+				Name: "conditional", ToolPattern: "^(restricted|message/send)$", Callers: []config.MCPDoorEnrollment{pair},
+			}}}
+			summary := CaptureSummary{
+				Surface: SurfaceToolPolicy, EffectiveAction: config.ActionBlock,
+				Request: CaptureRequest{ToolName: tc.target, MCPMethod: tc.method},
+			}
+			result := NewReplayEngine(cfg, nil).ReplayRecord(summary, "")
+			if !tc.evidenceOnly {
+				if result.EvidenceOnly || result.CandidateAction != config.ActionAllow || len(result.CallerSelectors) != 0 {
+					t.Fatalf("unrelated tool should replay normally: %+v", result)
+				}
+				return
+			}
+			if !result.EvidenceOnly || result.CandidateAction != "" || result.Changed {
+				t.Fatalf("replay asserted a door outcome without identity: %+v", result)
+			}
+			diff := ComputeDiff([]ReplayedRecord{{Summary: summary, Result: result}}, 0, 0, "", "")
+			notes := strings.Join(diff.CallerSelectors, " ")
+			if diff.NewAllows != 0 || diff.Replayed != 0 || len(diff.AllRecords[0].CallerSelectors) != 1 ||
+				!strings.Contains(notes, "callers") || !strings.Contains(notes, pair.ClientID) || !strings.Contains(notes, "depends on the verified door caller") {
+				t.Fatalf("diff reports a definitive verdict or omits the selector: %+v", diff)
+			}
+			var out bytes.Buffer
+			if err := RenderDiffHTML(&out, diff); err != nil || !strings.Contains(out.String(), "No changed verdicts among replayed records") ||
+				!strings.Contains(out.String(), "depends on the verified door caller") {
+				t.Fatalf("HTML replay report omitted the caller scope (%v)", err)
+			}
+		})
+	}
 }

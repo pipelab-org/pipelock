@@ -66,3 +66,25 @@ func TestDoctorMCPCompatibilityWarnings(t *testing.T) {
 		}
 	}
 }
+
+func TestDoctorMCPCallerSelectorDetails(t *testing.T) {
+	pair := config.MCPDoorEnrollment{Subject: "enrolled", ClientID: "fixture-client"}
+	for _, tc := range []struct {
+		name string
+		rule config.ToolPolicyRule
+	}{
+		{"callers", config.ToolPolicyRule{Callers: []config.MCPDoorEnrollment{pair}}},
+		{"except_callers", config.ToolPolicyRule{ExceptCallers: []config.MCPDoorEnrollment{pair}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := config.Defaults()
+			cfg.MCPToolPolicy = config.MCPToolPolicy{Enabled: true, Action: config.ActionBlock, Rules: []config.ToolPolicyRule{tc.rule}}
+			detail := checkDoctorMCPWrapperFeatures(cfg).Detail
+			for _, part := range []string{tc.name, pair.Subject, pair.ClientID, "depends on the verified door caller"} {
+				if !strings.Contains(detail, part) {
+					t.Fatalf("doctor missing %q in %s", part, detail)
+				}
+			}
+		})
+	}
+}

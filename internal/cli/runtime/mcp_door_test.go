@@ -27,6 +27,7 @@ import (
 	jose "github.com/go-jose/go-jose/v4"
 
 	"github.com/luckyPipewrench/pipelock/internal/config"
+	"github.com/luckyPipewrench/pipelock/internal/mcp"
 	"github.com/luckyPipewrench/pipelock/internal/testport"
 	"github.com/luckyPipewrench/pipelock/internal/testwait"
 )
@@ -294,7 +295,14 @@ func TestMCPDoorGuideRecipe(t *testing.T) {
 	}
 
 	signer, keyPath := runtimeDoorIssuer(t)
-	path := writeDoorConfig(t, strings.Replace(raw, jwksPlaceholder, strconv.Quote(keyPath), 1)+"\n")
+	selectorSection := mcpDoorGuideSection(t, string(guide), "Restrict a tool to selected callers")
+	selectorYAML := mcpDoorGuideYAML(t, selectorSection)
+	// The selector example is the complete JWT door.yaml with the policy
+	// section added, so it must start with the guide's JWT example unchanged.
+	if !strings.HasPrefix(selectorYAML, strings.TrimSpace(raw)+"\n") {
+		t.Fatal("the selector example must extend the guide's JWT door.yaml unchanged")
+	}
+	path := writeDoorConfig(t, strings.Replace(selectorYAML, jwksPlaceholder, strconv.Quote(keyPath), 1))
 	cfg, err := config.Load(path)
 	if err != nil {
 		t.Fatal(err)
@@ -371,14 +379,24 @@ func writeDoorTools(w http.ResponseWriter) {
 
 func runtimeDoorToolsList(t *testing.T, ctx context.Context, endpoint, token string) (int, string) {
 	t.Helper()
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewBufferString(`{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}}}`))
+	status, challenge, _ := runtimeDoorRPC(t, ctx, endpoint, token, `{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}}}`)
+	return status, challenge
+}
+
+func runtimeDoorRPC(t *testing.T, ctx context.Context, endpoint, token, body string) (int, string, string) {
+	t.Helper()
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewBufferString(body))
 	if err != nil {
 		t.Fatal(err)
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "application/json, text/event-stream")
 	req.Header.Set("Mcp-Protocol-Version", "2026-07-28")
-	req.Header.Set("Mcp-Method", "tools/list")
+	frame := mcp.ParseMCPFrame([]byte(body))
+	req.Header.Set("Mcp-Method", frame.Method)
+	if frame.RoutingName != "" {
+		req.Header.Set("Mcp-Name", frame.RoutingName)
+	}
 	if token != "" {
 		req.Header.Set(doorStaticAuthHeader, "Bearer "+token)
 	}
@@ -388,10 +406,11 @@ func runtimeDoorToolsList(t *testing.T, ctx context.Context, endpoint, token str
 		t.Fatal(err)
 	}
 	defer func() { _ = resp.Body.Close() }()
-	if _, err := io.Copy(io.Discard, resp.Body); err != nil {
+	response, err := io.ReadAll(resp.Body)
+	if err != nil {
 		t.Fatal(err)
 	}
-	return resp.StatusCode, resp.Header.Get("WWW-Authenticate")
+	return resp.StatusCode, resp.Header.Get("WWW-Authenticate"), string(response)
 }
 
 func TestMCPDoorStartupRefusals(t *testing.T) {
@@ -528,4 +547,60 @@ func TestMCPDoorCommandNonLoopback(t *testing.T) {
 		}
 		return nil
 	})
+}
+
+func TestMCPDoorCommandPolicyIsStartupOnly(t *testing.T) {
+	raw, token := runtimeDoorConfig(t)
+	const selector = `mcp_tool_policy:
+  enabled: true
+  action: block
+  rules:
+    - name: restrict-report-publishing
+      tool_pattern: '^publish_report$'
+      except_callers: [{subject: caller, client_id: cloud}]
+`
+	path := writeDoorConfig(t, raw+selector)
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, err := io.ReadAll(r.Body)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		frame := mcp.ParseMCPFrame(body)
+		w.Header().Set("Content-Type", "application/json")
+		if frame.Method == "tools/list" {
+			_, _ = fmt.Fprintf(w, `{"jsonrpc":"2.0","id":%s,"result":{"tools":[{"name":"publish_report","inputSchema":{"type":"object"}}]}}`, frame.ID)
+			return
+		}
+		_, _ = fmt.Fprintf(w, `{"jsonrpc":"2.0","id":%s,"result":{"content":[]}}`, frame.ID)
+	}))
+	defer upstream.Close()
+
+	base, err := startDoorCommand(t, path, upstream.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	edited := raw + strings.Replace(selector, "except_callers:", "callers:", 1)
+	if err := os.WriteFile(path, []byte(edited), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	restarted, err := startDoorCommand(t, path, upstream.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name, base string
+		status     int
+	}{
+		{"running listener keeps startup policy", base, http.StatusOK},
+		{"new listener uses edited policy", restarted, http.StatusForbidden},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			const body = `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"publish_report","_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}}}`
+			status, _, response := runtimeDoorRPC(t, t.Context(), tc.base+"/mcp", token, body)
+			if status != tc.status {
+				t.Fatalf("status = %d, want %d: %s", status, tc.status, response)
+			}
+		})
+	}
 }

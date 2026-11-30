@@ -640,3 +640,66 @@ func TestHashFile_Nonexistent(t *testing.T) {
 		t.Errorf("expected 'reading file' in error, got: %v", err)
 	}
 }
+
+func TestReplayCmd_VerifiedCallerScope(t *testing.T) {
+	sessions := t.TempDir()
+	w, err := capture.NewWriter(capture.WriterConfig{
+		RecorderConfig: recorder.Config{Enabled: true, Dir: sessions, MaxEntriesPerFile: 100},
+		QueueSize:      64, BuildVersion: testBuildVersion, BuildSHA: testBuildSHA,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	w.ObserveToolPolicyVerdict(t.Context(), &capture.ToolPolicyRecord{
+		Subsurface: "mcp_tool_policy", Transport: "mcp_http_listener", SessionID: testCaptureSession,
+		EffectiveAction: config.ActionBlock, Outcome: capture.OutcomeBlocked,
+		Request: capture.CaptureRequest{MCPMethod: "tools/call", ToolName: "publish_report"},
+	})
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	raw := `mcp_door:
+  enabled: true
+  mode: jwt
+  issuer: https://issuer.example
+  audience: https://resource.example/mcp
+  jwks_file: /keys.json
+  enrollments: [{subject: enrolled, client_id: fixture-client}]
+mcp_tool_policy:
+  enabled: true
+  action: block
+  rules:
+    - name: conditional
+      tool_pattern: '^publish_report$'
+      callers: [{subject: enrolled, client_id: fixture-client}]
+`
+	dir := t.TempDir()
+	configPath := filepath.Join(dir, "candidate.yaml")
+	if err := os.WriteFile(configPath, []byte(raw), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	reportPath := filepath.Join(dir, "report.json")
+	cmd := Cmd()
+	cmd.SetArgs([]string{"replay", "--config", configPath, "--sessions", sessions, "--report-json", reportPath})
+	var out bytes.Buffer
+	cmd.SetOut(&out)
+	cmd.SetErr(&out)
+	if err := cmd.Execute(); err != nil {
+		t.Fatalf("replay: %v (%s)", err, &out)
+	}
+	if output := out.String(); !strings.Contains(output, "fixture-client") || !strings.Contains(output, "depends on the verified door caller") {
+		t.Fatalf("missing caller scope in replay output: %s", output)
+	}
+	data, err := os.ReadFile(filepath.Clean(reportPath))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var report capture.DiffReport
+	if err := json.Unmarshal(data, &report); err != nil {
+		t.Fatal(err)
+	}
+	if report.EvidenceOnly != 1 || report.NewAllows != 0 || len(report.AllRecords) != 1 || report.AllRecords[0].CandidateAction != "" {
+		t.Fatalf("replay reported a definitive decision: %+v", report)
+	}
+}

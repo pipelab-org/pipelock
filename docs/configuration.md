@@ -2132,7 +2132,7 @@ The introspection endpoint is pinned in configuration, requires HTTPS and is con
 
 Only `active` is universally required by RFC 7662. This door profile explicitly requires `active: true`, `aud` containing the configured audience, a future `exp`, a nonempty `sub`, and a nonempty `client_id`. If `required_scopes` is nonempty, `scope` is also required. Issuer identity is bound to the configured authenticated endpoint; an `iss` field, when returned, must equal the configured issuer. An issuer that returns only `active` can't satisfy this profile. An optional `nbf` or `iat` can't lie in the future.
 
-Enrollment admits exact verified `subject`/`client_id` pairs. An empty enrollment list denies every verified caller. `required_scopes` requires every listed scope; omitting the list adds no scope requirement. These scopes control entry to the listener. They don't select tool policies. Identity-based tool policy and signed identity receipt fields are separate capabilities. Client headers, MCP metadata, body fields and `Mcp-Session-Id` don't select the verified principal. Listener state is partitioned by resource, issuer, subject and client ID; token refresh alone doesn't create a new identity.
+Enrollment admits exact verified `subject`/`client_id` pairs. An empty enrollment list denies every verified caller. `required_scopes` requires every listed scope; omitting the list adds no scope requirement. These scopes control entry to the listener. Use [verified caller selectors](#verified-caller-selectors) to scope tool rules to enrolled callers. Client headers, MCP metadata, body fields and `Mcp-Session-Id` don't select the verified principal. Listener state is partitioned by resource, issuer, subject and client ID; token refresh alone doesn't create a new identity.
 
 | Admission result | HTTP response |
 |---|---|
@@ -2366,6 +2366,42 @@ Path arguments are matched as the text the caller sends, and a link can make tha
 Receipt action classification also recognizes these aliases. Authority grants retain raw-name action matching: receipt alias inference does not broaden the tool identities an existing grant authorizes. Name-based classification is a heuristic, not proof of a tool's actual effects.
 
 Shell obfuscation detection is built-in for `arg_pattern`: backslash escapes, `$IFS` substitution and octal/hex escapes are decoded before matching. Rules also try a bounded alternative reading: unresolved parameters read as unset (`r${u}m` reads as `rm`, `${x:-rm}` as `rm`), flat comma-separated brace items join the surrounding word (`{r,}m` reads as `rm m`), and short brackets listing supported literal characters read as each one (`r[m]` reads as `rm`). This reading adds matches without clearing an earlier incomplete check. It is a conservative text check, not a shell interpreter: quotes have already been removed, so quoted text is read too. That catches a command a nested shell runs (`bash -c 'r[m] -rf /'`), and it also means a quoted search for such a spelling can match a deny rule. The reading also applies to literal file-tool paths and Git argument values, even where no shell interprets their expansion syntax. When the reading cannot finish within its bounds (parameters nested more than eight deep, one word expanding to more than 64 words, or expansions adding more than 64 words across the command), the affected rules report an incomplete check, which `on_incomplete_check` turns into a warning or a block. A variable the text assigns (`x=rm;$x`) is read wherever the text uses it, in any order. A command that uses a variable with more than one assigned value is read once with each value, so an assignment in a loop, function or conditional, or one written after the use, is still read; a value the shell would not have used can match too. A newline, a trailing comment, or a redirection ends an assignment the same way `;` does, several assignments can share a line, and `+=` appends. A redirection target may contain spaces or a process substitution. An assignment followed by a redirection is read even when a later command word would make it local to that command. `export`, `declare`, `typeset`, `local` and `readonly` still assign when another operand follows. A following parameter expansion is read as an assignment (`A=r $u`), including when that expansion would have named a command. A value extended this way is followed once, in the order written, not through appends a script repeats or skips. When a variable has more values than the text can be read with (the extra copies are held to the larger of 8 KiB and the text's own size), its uses are read with the first value and the affected rules report an incomplete check, as above. Text whose assignments cannot be read at all within a size bound, such as a value that doubles each time it is read, blocks the call as `uninspectable_shell_construction`. That block does not consult `on_incomplete_check`. Nested braces, assignments made through parameter expansion, assigned values that contain spaces, arrays, and substring forms such as `${x:0:1}` are not resolved. A variable the text assigns anywhere is not also read as unset. Neither are arbitrary run-time variable values or the files a wildcard (`*`, `?`, ranges or classes) matches; see [Bypass Resistance](bypass-resistance.md#architectural-limits). See [Redirect Action (v2.0)](#redirect-action-v20) for redirect profile configuration.
+
+### Verified caller selectors
+
+Use `except_callers` on a block rule to restrict a tool to selected callers. This example extends the [door enrollment example](#oauth-caller-verification-mcp_door) and uses its pair.
+
+```yaml
+mcp_door:
+  enabled: true
+  mode: jwt
+  issuer: https://issuer.example
+  audience: https://resource.example/mcp
+  jwks_file: /etc/pipelock/issuer-public.jwks.json
+  enrollments:
+    - subject: user-reference
+      client_id: registered-client
+mcp_tool_policy:
+  enabled: true
+  action: block
+  rules:
+    - name: restrict-report-publishing
+      tool_pattern: '^publish_report$'
+      except_callers:
+        - subject: user-reference
+          client_id: registered-client
+```
+
+| Rule field | When the rule can match |
+|------------|-------------------------|
+| `except_callers` | The door verified a different pair, or the request has no verified door identity. The rule also applies on surfaces without a door. Newly enrolled callers are covered by the rule until you add their pair. |
+| `callers` | Use this for extra restrictions on the listed callers. The rule can match when the door verified one of those pairs. A newly enrolled caller gets no restriction from this rule until you add its pair. |
+
+Both fields take a list of `{subject: ..., client_id: ...}` pairs. Both values must match the same enrollment byte for byte. The door profile supplies the issuer and resource. Tool and argument matchers still apply. On a door listener, missing verified identity cannot exempt a request from either selector.
+
+Verified caller identity is available only on the HTTP MCP listener with `mcp_door` enabled. Request headers and JSON-RPC parameters cannot supply a policy identity. Pipelock refuses both fields on one rule, empty lists, invalid or missing identifiers, duplicate pairs, and pairs absent from `mcp_door.enrollments`. It also refuses selectors when the door is disabled, in agent profile policies, or in Conductor policy bundles.
+
+The door listener reads its policy and enrollments at startup. Restart it after editing either. An enforcing block rule returns HTTP 403 before any upstream dial. With v3 receipts enabled, the denial records the rule and the verified caller's resource, issuer, subject, and client ID. The bearer token is never recorded.
 
 ### Defer Action
 

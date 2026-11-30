@@ -263,7 +263,11 @@
         {{end}}
     </div>
 
-    <h2>Changed Verdicts</h2>
+    {{if .CallerSelectors}}<h2>Caller-dependent records</h2>
+    <ul>
+        {{range .CallerSelectors}}<li>{{.}}</li>{{end}}
+    </ul>
+    {{end}}<h2>Changed Verdicts</h2>
 
     {{if .Changes}}
     <table>
@@ -302,6 +306,8 @@
         {{end}}
         </tbody>
     </table>
+    {{else if .CallerSelectors}}
+    <div class="no-changes">No changed verdicts among replayed records.</div>
     {{else}}
     <div class="no-changes">No changed verdicts — candidate config matches original behavior.</div>
     {{end}}

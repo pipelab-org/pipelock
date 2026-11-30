@@ -12,6 +12,7 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/config"
 	"github.com/luckyPipewrench/pipelock/internal/contract"
 	"github.com/luckyPipewrench/pipelock/internal/contract/inference/normalize"
+	"github.com/luckyPipewrench/pipelock/internal/mcp/a2amethods"
 	"github.com/luckyPipewrench/pipelock/internal/mcp/jsonrpc"
 	"github.com/luckyPipewrench/pipelock/internal/mcp/policy"
 	"github.com/luckyPipewrench/pipelock/internal/scanner"
@@ -27,8 +28,8 @@ type ReplayResult struct {
 	CandidateAction string
 	// Changed is true when OriginalAction != CandidateAction.
 	Changed bool
-	// EvidenceOnly is true for stateful surfaces (CEE, tool_scan) that
-	// cannot be replayed from a single entry in v1.
+	// EvidenceOnly is true when the record lacks state required to replay
+	// the verdict, including a verified caller for caller-scoped policy.
 	EvidenceOnly bool
 	// SummaryOnly is true when the capture has no scanner input and
 	// therefore cannot be replayed.
@@ -41,6 +42,8 @@ type ReplayResult struct {
 	SidecarDecrypted bool
 	// CandidateFindings holds findings produced by the candidate scanner.
 	CandidateFindings []Finding
+	// CallerSelectors explains which rules need a verified door caller.
+	CallerSelectors []string `json:",omitempty"`
 	// Assessment reports an external wording assessment, including warn failures.
 	Assessment *scanner.InjectionAssessment `json:",omitempty"`
 }
@@ -396,6 +399,13 @@ func (re *ReplayEngine) replayToolPolicy(summary CaptureSummary) ReplayResult {
 	pc := policy.New(re.cfg.MCPToolPolicy)
 
 	toolName := summary.Request.ToolName
+	selectorTarget := toolName
+	if selectorTarget == "" {
+		selectorTarget, _ = a2amethods.Canonical(summary.Request.MCPMethod)
+	}
+	if notes := pc.CallerSelectorNotes(selectorTarget); len(notes) > 0 {
+		return ReplayResult{OriginalAction: summary.EffectiveAction, EvidenceOnly: true, CallerSelectors: notes}
+	}
 	argsJSON := summary.Request.ToolArgsJSON
 
 	var argStrings []string

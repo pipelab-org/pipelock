@@ -80,6 +80,8 @@ type explainReport struct {
 	WarnMatches   []explainWarnMatch  `json:"warn_matches,omitempty"`
 	AgentReason   string              `json:"agent_reason,omitempty"`
 	Remediation   *explainRemediation `json:"remediation,omitempty"`
+
+	WithoutVerifiedDoorCaller bool `json:"without_verified_door_caller,omitempty"`
 }
 
 type explainWarnMatch struct {
@@ -693,6 +695,10 @@ func buildExplainSurfaceReport(cmd *cobra.Command, cfg *config.Config, cfgLabel,
 	}
 	defer sc.Close()
 	pc := policy.New(cfg.MCPToolPolicy)
+	if notes := pc.CallerSelectorNotes(""); len(notes) > 0 {
+		report.WithoutVerifiedDoorCaller = true
+		report.Notes = append(report.Notes, notes...)
+	}
 	// Explain answers what an agent hook on this host would decide, so it
 	// resolves paths here the same way the hooks do.
 	pc.EnableLocalPathIdentity()
@@ -941,8 +947,12 @@ func printExplainReport(w io.Writer, report explainReport, opts explainPrintOpti
 	}
 	_, _ = fmt.Fprintln(w)
 
+	verdictLabel := "Verdict"
+	if report.WithoutVerifiedDoorCaller {
+		verdictLabel = "Verdict without a verified door caller"
+	}
 	if report.Allowed {
-		_, _ = fmt.Fprintln(w, "Verdict: ALLOWED")
+		_, _ = fmt.Fprintf(w, "%s: ALLOWED\n", verdictLabel)
 		_, _ = fmt.Fprintf(w, "Score:   %.2f\n", report.Score)
 		for _, note := range report.Notes {
 			printExplainField(w, "note", note, false, opts)
@@ -950,7 +960,7 @@ func printExplainReport(w io.Writer, report explainReport, opts explainPrintOpti
 		return
 	}
 
-	_, _ = fmt.Fprintln(w, "Verdict: BLOCKED")
+	_, _ = fmt.Fprintf(w, "%s: BLOCKED\n", verdictLabel)
 	printExplainField(w, "Scanner", report.Scanner, false, opts)
 	printExplainField(w, "Layer", report.Layer, false, opts)
 	if report.TargetView != "" {
