@@ -140,6 +140,9 @@ func runWithContext(ctx context.Context, f flags) error {
 	if err != nil {
 		return err
 	}
+	if _, _, err := validateOutputTarget(f.output); err != nil {
+		return err
+	}
 	if err := ctx.Err(); err != nil {
 		return fmt.Errorf("benchmark canceled: %w", err)
 	}
@@ -610,10 +613,11 @@ func resolveOutputTarget(path string) (string, error) {
 					rawParent := cur[:idx]
 					if hasDotDotSegment(rawParent) {
 						resolvedParent, parentErr := filepath.EvalSymlinks(rawParent)
-						if parentErr != nil {
+						if parentErr == nil {
+							cur = filepath.Join(resolvedParent, cur[idx+1:])
+						} else if hops > 0 {
 							return "", fmt.Errorf("resolve output parent %q: %w", rawParent, parentErr)
 						}
-						cur = filepath.Join(resolvedParent, cur[idx+1:])
 					}
 				}
 				return filepath.Clean(cur), nil
@@ -659,20 +663,29 @@ func resolveOutputTarget(path string) (string, error) {
 	return "", fmt.Errorf("too many symlinks resolving output path %q", path)
 }
 
-func writeJSON(ctx context.Context, path string, r *Report) error {
+func validateOutputTarget(path string) (string, os.FileMode, error) {
 	// Preserve existing symlinks (including dangling symlinks on first publish,
 	// matching the previous OpenFile behavior) by resolving the link destination
 	// before atomic replacement.
 	target, err := resolveOutputTarget(path)
 	if err != nil {
-		return err
+		return "", 0, err
 	}
 	if info, err := os.Lstat(target); err == nil {
 		if !info.Mode().IsRegular() {
-			return fmt.Errorf("output path %q is not a regular file (mode %s)", target, info.Mode())
+			return "", 0, fmt.Errorf("output path %q is not a regular file (mode %s)", target, info.Mode())
 		}
+		return target, info.Mode().Perm(), nil
 	} else if !errors.Is(err, os.ErrNotExist) {
-		return fmt.Errorf("stat output path %q: %w", target, err)
+		return "", 0, fmt.Errorf("stat output path %q: %w", target, err)
+	}
+	return target, 0o600, nil
+}
+
+func writeJSON(ctx context.Context, path string, r *Report) error {
+	target, perm, err := validateOutputTarget(path)
+	if err != nil {
+		return err
 	}
 	dir := filepath.Dir(target)
 	if err := os.MkdirAll(dir, 0o750); err != nil {
@@ -691,6 +704,13 @@ func writeJSON(ctx context.Context, path string, r *Report) error {
 			_ = os.Remove(tmpPath)
 		}
 	}()
+
+	if perm != 0o600 {
+		if err := tmp.Chmod(perm); err != nil {
+			_ = tmp.Close()
+			return err
+		}
+	}
 
 	enc := json.NewEncoder(tmp)
 	enc.SetIndent("", "  ")

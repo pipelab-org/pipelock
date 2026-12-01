@@ -589,6 +589,57 @@ func TestWriteJSON_PreservesSymlink(t *testing.T) {
 	if string(gotOuterAfterBroken) != string(outerSentinel) {
 		t.Fatalf("outer file was overwritten through missing/../out.json: got %q, want %q", gotOuterAfterBroken, outerSentinel)
 	}
+
+	// Plain user path containing ".." with a not-yet-existing parent directory
+	// must create the parent directory and publish cleanly.
+	dotDotNew := dir + string(os.PathSeparator) + "sub" + string(os.PathSeparator) + ".." + string(os.PathSeparator) + "new-results" + string(os.PathSeparator) + "results.json"
+	if err := writeJSON(context.Background(), dotDotNew, &Report{BenchVersion: "0.1.0", Mode: "dotdot-new"}); err != nil {
+		t.Fatalf("writeJSON with plain .. and absent parent: %v", err)
+	}
+	gotDotDot, err := os.ReadFile(filepath.Clean(filepath.Join(dir, "new-results", "results.json")))
+	if err != nil {
+		t.Fatalf("read new-results/results.json: %v", err)
+	}
+	var dotDotDecoded Report
+	if err := json.Unmarshal(gotDotDot, &dotDotDecoded); err != nil {
+		t.Fatalf("unmarshal new-results/results.json: %v", err)
+	}
+	if dotDotDecoded.Mode != "dotdot-new" {
+		t.Fatalf("new-results/results.json mode = %q, want dotdot-new", dotDotDecoded.Mode)
+	}
+}
+
+func TestWriteJSON_PreservesExistingMode(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	outPath := filepath.Join(dir, "shared.json")
+	f, err := os.OpenFile(filepath.Clean(outPath), os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
+	if err != nil {
+		t.Fatalf("create shared.json: %v", err)
+	}
+	if _, err := f.WriteString("{\"mode\":\"old\"}\n"); err != nil {
+		_ = f.Close()
+		t.Fatalf("write shared.json: %v", err)
+	}
+	if err := f.Chmod(0o644); err != nil {
+		_ = f.Close()
+		t.Fatalf("chmod shared.json: %v", err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatalf("close shared.json: %v", err)
+	}
+
+	if err := writeJSON(context.Background(), outPath, &Report{BenchVersion: "0.1.0", Mode: "preserved"}); err != nil {
+		t.Fatalf("writeJSON onto 0644 file: %v", err)
+	}
+	info, err := os.Stat(outPath)
+	if err != nil {
+		t.Fatalf("stat shared.json: %v", err)
+	}
+	if perm := info.Mode().Perm(); perm != 0o644 {
+		t.Fatalf("mode = %o, want 0644", perm)
+	}
 }
 
 func TestRunWithContext_EarlyCancelDoesNotSpawnPipelock(t *testing.T) {
@@ -660,5 +711,27 @@ func TestRunWithContext_EarlyCancelDoesNotSpawnPipelock(t *testing.T) {
 	}
 	if string(got) != string(sentinel) {
 		t.Fatalf("existing output was modified on cancel: got %q, want %q", got, sentinel)
+	}
+
+	// Non-regular output target must fail early in runWithContext before
+	// spawning pipelock, even with a live context.
+	badOutDir := filepath.Join(dir, "out-is-dir")
+	if err := os.Mkdir(badOutDir, 0o750); err != nil {
+		t.Fatalf("mkdir out-is-dir: %v", err)
+	}
+	err = runWithContext(context.Background(), flags{
+		pipelockBinary: binA,
+		mcpStdioBinary: binB,
+		configDir:      cfgDir,
+		output:         badOutDir,
+		iterations:     1,
+		coldStartIter:  1,
+		memoryInterval: time.Second,
+	})
+	if err == nil || !strings.Contains(err.Error(), "not a regular file") {
+		t.Fatalf("runWithContext with directory output = %v, want not a regular file error", err)
+	}
+	if _, statErr := os.Stat(marker); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("pipelock stub should not have been spawned for invalid output path (stat err = %v)", statErr)
 	}
 }
