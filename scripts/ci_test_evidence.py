@@ -99,22 +99,24 @@ def main():
         when the build includes no Go files of the package (an enterprise-only
         package in the OSS build). Go decides; build constraints and file
         name suffixes are its rules, not ours."""
-        if remaining() <= 0:
-            report['capped'] = True
-            return BROKEN  # never examined; the run below records the cap
-        cmd = ['go', 'test', '-list', '.*']
-        if args.tags:
-            cmd += ['-tags', args.tags]
-        cmd.append(package)
-        rc, out, err = bounded(cmd, cwd=tree)
-        if rc is None:
-            report['capped'] = True
-            return BROKEN
-        if rc != 0:
-            text = (out + err).decode('utf-8', 'replace')
-            if 'build constraints exclude all Go files' in text or 'no Go files' in text:
-                return None
-            return BROKEN  # does not build at head; the run below reports it
+        tags = ['-tags', args.tags] if args.tags else []
+        for cmd in (['go', 'list', '-e', '-json'] + tags + [package], ['go', 'test', '-list', '.*'] + tags + [package]):
+            if remaining() <= 0:
+                report['capped'] = True
+                return BROKEN  # never examined; the run below records the cap
+            rc, out, err = bounded(cmd, cwd=tree)
+            if rc is None:
+                report['capped'] = True
+                return BROKEN
+            if cmd[1] == 'list':
+                try:
+                    error = (json.loads(out).get('Error') or {}).get('Err', '')
+                except (ValueError, AttributeError):
+                    return BROKEN
+                if 'build constraints exclude all Go files' in error or 'no Go files' in error:
+                    return None
+            elif rc != 0:
+                return BROKEN  # does not build at head; the run below reports it
         return {line for line in out.decode('utf-8', 'replace').splitlines() if line.startswith('Test')}
 
     def tests_at(tree, package, names):
@@ -235,14 +237,21 @@ def main():
                                     classification = 'timed_out'
                                 row.update(classification=classification, evidence=False)
                     stage = 'restore-base-code'
-                    if remaining() > 0:
+                    head_passes = any(info['head'].get(row['name']) == 'pass' for package, info in state.items()
+                                      for row in report['tests'] if row['package'] == package)
+                    restored = False
+                    if head_passes and not report['capped'] and remaining() > 0:
                         command(['git', 'restore', '--source=' + args.base, '--worktree', '--no-overlay', '--', '.'] + RESTORE_EXCLUDES, cwd=headtree)
+                        restored = True
                     stage = 'changed-tests'
                     for package, info in state.items():
                         rows = [row for row in report['tests'] if row['package'] == package
                                 and info['head'].get(row['name']) == 'pass']
                         # Running the others on base code could only hang or spend the cap.
-                        events, status = tests_at(headtree, package, {row['name'] for row in rows})
+                        if restored:
+                            events, status = tests_at(headtree, package, {row['name'] for row in rows})
+                        else:
+                            events, status = {}, ('capped' if rows else 'not_needed')
                         info['entry']['hybrid'] = status
                         for row in rows:
                             action = events.get(row['name'])

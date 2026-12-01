@@ -220,6 +220,26 @@ func TestLogsPanic(t *testing.T) { t.Log("panic: test timed out after 1s"); if V
             self.assertTrue(packages['./r']['unexamined'])
             self.assertTrue(data['incomplete'])
 
+    def test_built_package_importing_an_excluded_one_is_broken_not_excluded(self):
+        # p builds in the OSS build; at head a helper imports ent, which only the
+        # enterprise build has. That is a compile failure of p, never a sign that
+        # the OSS build excludes p, so it must not read as clean.
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            _, write, commit = repo(root)
+            write('ent/e.go', '//go:build enterprise\n\npackage ent\nfunc On() bool { return true }\n')
+            write('p/code.go', 'package p\n')
+            write('p/p_test.go', 'package p\nimport "testing"\nfunc TestOld(t *testing.T) {}\n')
+            base = commit('base')
+            write('p/helper_test.go', 'package p\nimport ("testing"; "example.test/evidence/ent")\n'
+                  'func TestUsesEnt(t *testing.T) { _ = ent.On() }\n')
+            head = commit('head')
+            data = report(root, base, head)
+            package = {p['package']: p for p in data['packages']}['./p']
+            self.assertNotIn('observation', package)
+            self.assertEqual(package['head'], 'build_failed')
+            self.assertTrue(data['incomplete'])
+
     def test_hang_at_head_is_timed_out_without_a_crash(self):
         # A test that hangs at head spends the cap before base code is restored.
         # It must still be classified, and the report must not fail.
