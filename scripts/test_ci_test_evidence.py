@@ -8,8 +8,12 @@ import os
 from pathlib import Path
 import subprocess
 import tempfile
-import time
 import unittest
+
+if __package__:
+    from .ci_test_evidence import summary
+else:
+    from ci_test_evidence import summary
 
 SCRIPT = Path(__file__).with_name('ci_test_evidence.py')
 SELECTOR = Path(__file__).with_name('ci_changed_tests.go')
@@ -137,27 +141,65 @@ func TestLogsPanic(t *testing.T) { t.Log("panic: test timed out after 1s"); if V
                             '--out', str(divergent), '--selector', str(SELECTOR)], cwd=root, check=True)
             self.assertIn('TestOther', {r['name'] for r in json.loads(divergent.read_text())['removed']})
 
-    def test_hang_on_base_is_timed_out_not_evidence(self):
+    def test_hybrid_timeout_preserves_finished_and_later_results(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
             _, write, commit = repo(root)
-            write('h/code.go', 'package h\nfunc Ready() bool { return false }\n')
-            write('h/h_test.go', 'package h\nimport "testing"\nfunc TestOld(t *testing.T) {}\n')
+            for package in ('h', 'z'):
+                write(f'{package}/code.go', f'package {package}\nfunc Ready() bool {{ return false }}\n')
             base = commit('base')
-            write('h/code.go', 'package h\nfunc Ready() bool { return true }\n')
-            write('h/h_test.go', 'package h\nimport "testing"\nfunc TestOld(t *testing.T) {}\n'
-                  'func TestWaits(t *testing.T) { if !Ready() { select {} } }\n')
+            for package in ('h', 'z'):
+                write(f'{package}/code.go', f'package {package}\nfunc Ready() bool {{ return true }}\n')
+                write(f'{package}/code_test.go', f'package {package}\nimport "testing"\n'
+                      'func TestFixed(t *testing.T) { if !Ready() { t.Fatal("base failure") } }\n'
+                      + ('func TestWaits(t *testing.T) { if !Ready() { select {} } }\n' if package == 'h' else ''))
             head = commit('head')
-            began = time.monotonic()
-            data = report(root, base, head, '--cap-seconds', '40', timeout=120)
-            self.assertLess(time.monotonic() - began, 90)
-            row = {r['name']: r for r in data['tests']}['TestWaits']
-            # It passed at head, so the run on base code was reached and hung there.
-            self.assertEqual({p['package']: p for p in data['packages']}['./h']['hybrid'], 'timed_out')
-            self.assertEqual(row['classification'], 'timed_out')
-            self.assertFalse(row['evidence'])
-            self.assertTrue(data['capped'])
+            data = report(root, base, head, '--cap-seconds', '24', timeout=60)
+            rows = {(r['package'], r['name']): r for r in data['tests']}
+            packages = {p['package']: p for p in data['packages']}
+            self.assertEqual(packages['./h']['hybrid'], 'timed_out')
+            self.assertEqual(rows['./h', 'TestWaits']['classification'], 'timed_out')
+            self.assertFalse(rows['./h', 'TestWaits']['evidence'])
+            self.assertEqual(rows['./h', 'TestFixed']['classification'], 'fails_on_base')
+            self.assertTrue(rows['./h', 'TestFixed']['evidence'])
+            self.assertEqual(rows['./z', 'TestFixed']['classification'], 'fails_on_base')
+            self.assertTrue(rows['./z', 'TestFixed']['evidence'])
+            self.assertFalse(data['capped'])
             self.assertTrue(data['incomplete'])
+
+    def test_known_absent_skips_do_not_make_the_report_incomplete(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            _, write, commit = repo(root)
+            write('p/code.go', 'package p\n')
+            write('p/old_test.go', 'package p\nimport "testing"\nfunc TestParent(t *testing.T) {}\n')
+            base = commit('base')
+            write('p/new_test.go', 'package p\nimport "testing"\nfunc TestNew(t *testing.T) { t.Skip("new") }\n')
+            write('q/new_test.go', 'package q\nimport "testing"\nfunc TestNew(t *testing.T) { t.Skip("new package") }\n')
+            head = commit('head')
+            data = report(root, base, head)
+            packages = {p['package']: p for p in data['packages']}
+            self.assertEqual(packages['./p'].get('base_absent_skips'), ['TestNew'])
+            self.assertEqual(packages['./q'].get('base_absent_skips'), ['TestNew'])
+            self.assertFalse(data['incomplete'])
+
+            write('p/old_test.go', 'package p\nimport "testing"\n'
+                  'func TestParent(t *testing.T) { t.Run("dynamic", func(t *testing.T) { t.Skip("new case") }) }\n')
+            head = commit('dynamic')
+            data = report(root, base, head)
+            package = {p['package']: p for p in data['packages']}['./p']
+            self.assertEqual(package['unresolved_skips'], ['TestParent/dynamic'])
+            self.assertTrue(data['incomplete'])
+
+    def test_summary_renders_package_notes_as_code(self):
+        text = summary(dict(tags='', incomplete=True, capped=False, tests=[], newly_skipped=[], removed=[],
+                            packages=[dict(package='p`ath', ambiguous=['TestShared'],
+                                           unresolved_skips=['TestParent/[docs](/docs)'],
+                                           base_absent_skips=['TestNew'])]))
+        self.assertIn("`p'ath`", text)
+        self.assertIn('`TestShared`', text)
+        self.assertIn('`TestParent/[docs](/docs)`', text)
+        self.assertIn('`TestNew`', text)
 
     def test_enterprise_tests_need_the_enterprise_build(self):
         with tempfile.TemporaryDirectory() as temp:
