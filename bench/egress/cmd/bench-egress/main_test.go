@@ -413,14 +413,14 @@ func TestWriteJSON_AtomicAndPreservesExisting(t *testing.T) {
 		}
 	}
 
-	// Attempting to write onto a directory path fails on rename and must leave
-	// no leftover temp file in the parent directory.
+	// Attempting to write onto a non-regular path (such as an existing directory
+	// or FIFO) must fail before staging any temp file.
 	dirTarget := filepath.Join(dir, "existing-dir")
 	if err := os.Mkdir(dirTarget, 0o750); err != nil {
 		t.Fatalf("mkdir: %v", err)
 	}
-	if err := writeJSON(ctx, dirTarget, second); err == nil {
-		t.Fatal("expected error writing JSON onto directory path, got nil")
+	if err := writeJSON(ctx, dirTarget, second); err == nil || !strings.Contains(err.Error(), "not a regular file") {
+		t.Fatalf("writeJSON onto directory = %v, want not a regular file error", err)
 	}
 	entries, err = os.ReadDir(dir)
 	if err != nil {
@@ -538,6 +538,56 @@ func TestWriteJSON_PreservesSymlink(t *testing.T) {
 	}
 	if subDecoded.Mode != "sub-out" {
 		t.Fatalf("sub/out.json mode = %q, want sub-out", subDecoded.Mode)
+	}
+
+	// Relative symlink reached through an intermediate directory symlink with
+	// ".." (nested/../latest-sub.json where sub/latest-sub.json -> rel-out.json)
+	// must publish to sub/rel-out.json, not dir/rel-out.json.
+	if err := os.Symlink("rel-out.json", filepath.Join(dir, "sub", "latest-sub.json")); err != nil {
+		t.Fatalf("symlink sub/latest-sub.json: %v", err)
+	}
+	outerRel := filepath.Join(dir, "rel-out.json")
+	if err := os.WriteFile(outerRel, outerSentinel, 0o600); err != nil {
+		t.Fatalf("write outer rel-out.json: %v", err)
+	}
+	if err := writeJSON(context.Background(), dir+string(os.PathSeparator)+"nested/../latest-sub.json", &Report{BenchVersion: "0.1.0", Mode: "sub-rel"}); err != nil {
+		t.Fatalf("writeJSON through nested/../latest-sub.json: %v", err)
+	}
+	gotOuterRel, err := os.ReadFile(filepath.Clean(outerRel))
+	if err != nil {
+		t.Fatalf("read outer rel-out.json: %v", err)
+	}
+	if string(gotOuterRel) != string(outerSentinel) {
+		t.Fatalf("outer rel-out.json was overwritten: got %q, want %q", gotOuterRel, outerSentinel)
+	}
+	gotSubRel, err := os.ReadFile(filepath.Clean(filepath.Join(dir, "sub", "rel-out.json")))
+	if err != nil {
+		t.Fatalf("read sub/rel-out.json: %v", err)
+	}
+	var subRelDecoded Report
+	if err := json.Unmarshal(gotSubRel, &subRelDecoded); err != nil {
+		t.Fatalf("unmarshal sub/rel-out.json: %v", err)
+	}
+	if subRelDecoded.Mode != "sub-rel" {
+		t.Fatalf("sub/rel-out.json mode = %q, want sub-rel", subRelDecoded.Mode)
+	}
+
+	// Symlink with a missing intermediate directory before ".."
+	// (broken.json -> missing/../out.json) must fail rather than lexically
+	// collapsing "missing/.." and overwriting the sibling out.json.
+	brokenLink := filepath.Join(dir, "broken.json")
+	if err := os.Symlink("missing/../out.json", brokenLink); err != nil {
+		t.Fatalf("symlink broken.json: %v", err)
+	}
+	if err := writeJSON(context.Background(), brokenLink, &Report{BenchVersion: "0.1.0", Mode: "should-fail"}); err == nil {
+		t.Fatal("expected error writing through missing/../out.json symlink, got nil")
+	}
+	gotOuterAfterBroken, err := os.ReadFile(filepath.Clean(outerFile))
+	if err != nil {
+		t.Fatalf("read outer file after broken symlink: %v", err)
+	}
+	if string(gotOuterAfterBroken) != string(outerSentinel) {
+		t.Fatalf("outer file was overwritten through missing/../out.json: got %q, want %q", gotOuterAfterBroken, outerSentinel)
 	}
 }
 

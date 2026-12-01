@@ -172,7 +172,7 @@ func runWithContext(ctx context.Context, f flags) error {
 		}
 		stopped = true
 		_ = pipelockProc.Process.Kill()
-		_, _ = pipelockProc.Process.Wait()
+		_ = pipelockProc.Wait()
 	}
 	defer stopPipelock()
 
@@ -396,7 +396,7 @@ func startPipelock(ctx context.Context, binary, configPath string) (string, *exe
 		time.Sleep(50 * time.Millisecond)
 	}
 	_ = cmd.Process.Kill()
-	_, _ = cmd.Process.Wait()
+	_ = cmd.Wait()
 	return "", nil, 0, fmt.Errorf("pipelock did not become ready at %s within 10s", listen)
 }
 
@@ -584,6 +584,15 @@ func absOrSelf(p string) string {
 	return abs
 }
 
+func hasDotDotSegment(p string) bool {
+	for _, seg := range strings.Split(p, string(os.PathSeparator)) {
+		if seg == ".." {
+			return true
+		}
+	}
+	return false
+}
+
 func resolveOutputTarget(path string) (string, error) {
 	const maxSymlinkHops = 255
 	cur := path
@@ -597,6 +606,16 @@ func resolveOutputTarget(path string) (string, error) {
 		info, err := os.Lstat(cur)
 		if err != nil {
 			if errors.Is(err, os.ErrNotExist) {
+				if idx := strings.LastIndexByte(cur, os.PathSeparator); idx > 0 {
+					rawParent := cur[:idx]
+					if hasDotDotSegment(rawParent) {
+						resolvedParent, parentErr := filepath.EvalSymlinks(rawParent)
+						if parentErr != nil {
+							return "", fmt.Errorf("resolve output parent %q: %w", rawParent, parentErr)
+						}
+						cur = filepath.Join(resolvedParent, cur[idx+1:])
+					}
+				}
 				return filepath.Clean(cur), nil
 			}
 			return "", fmt.Errorf("stat output path %q: %w", cur, err)
@@ -613,7 +632,16 @@ func resolveOutputTarget(path string) (string, error) {
 			return "", fmt.Errorf("read output symlink %q: %w", cur, err)
 		}
 		if !filepath.IsAbs(linkDest) {
-			cur = filepath.Dir(cur) + string(os.PathSeparator) + linkDest
+			parent := "."
+			if idx := strings.LastIndexByte(cur, os.PathSeparator); idx > 0 {
+				parent = cur[:idx]
+			} else if idx == 0 {
+				parent = string(os.PathSeparator)
+			}
+			if resolvedParent, err := filepath.EvalSymlinks(parent); err == nil {
+				parent = resolvedParent
+			}
+			cur = parent + string(os.PathSeparator) + linkDest
 		} else {
 			cur = linkDest
 		}
@@ -638,6 +666,13 @@ func writeJSON(ctx context.Context, path string, r *Report) error {
 	target, err := resolveOutputTarget(path)
 	if err != nil {
 		return err
+	}
+	if info, err := os.Lstat(target); err == nil {
+		if !info.Mode().IsRegular() {
+			return fmt.Errorf("output path %q is not a regular file (mode %s)", target, info.Mode())
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("stat output path %q: %w", target, err)
 	}
 	dir := filepath.Dir(target)
 	if err := os.MkdirAll(dir, 0o750); err != nil {

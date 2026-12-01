@@ -244,6 +244,7 @@ class StatsContract(unittest.TestCase):
             "Chain patterns:    10",
             "Preset files:      7",
             "Direct deps:       28",
+            "--- PASS: TestCanonicalStats (0.00s)",
         ):
             self.assertIn(expected, result.stdout)
         self.assertNotIn("noise line", result.stdout)
@@ -291,7 +292,8 @@ if [[ -n "${{GOTMPDIR:-}}" ]]; then
   printf 'go-tmpdir:%s\\n' "$GOTMPDIR" >> "{log_path}"
 fi
 printf 'go-build:%s\\n' "$out" >> "{log_path}"
-cat > "$out" <<'EOF'
+if [[ "$(basename "$out")" == "bench-egress" ]]; then
+  cat > "$out" <<'EOF'
 #!/usr/bin/env bash
 set -euo pipefail
 printf 'bench-args:%s\\n' "$*" >> "{log_path}"
@@ -309,6 +311,13 @@ if [[ {bench_exit} -eq 0 && -n "$out_file" ]]; then
 fi
 exit {bench_exit}
 EOF
+else
+  cat > "$out" <<'EOF'
+#!/usr/bin/env bash
+printf 'unexpected direct invocation of %s\\n' "$0" >&2
+exit 99
+EOF
+fi
 chmod +x "$out"
 """,
                 encoding="utf-8",
