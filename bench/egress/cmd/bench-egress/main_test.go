@@ -226,6 +226,29 @@ func TestCheckReportErrors(t *testing.T) {
 			wantSubst: "memory: proc read failed",
 		},
 		{
+			name: "transient metrics scrape error with samples passes",
+			ctx:  context.Background(),
+			f:    fullFlags,
+			report: func() *Report {
+				r := populatedReport()
+				r.Memory.Error = "metrics scrape: context deadline exceeded"
+				return r
+			}(),
+		},
+		{
+			name: "metrics scrape error without samples fails",
+			ctx:  context.Background(),
+			f:    fullFlags,
+			report: func() *Report {
+				r := populatedReport()
+				r.Memory.Samples = nil
+				r.Memory.Error = "metrics scrape: connection refused"
+				return r
+			}(),
+			wantErr:   true,
+			wantSubst: "memory: metrics scrape: connection refused",
+		},
+		{
 			name: "missing memory samples fail when memory enabled",
 			ctx:  context.Background(),
 			f:    fullFlags,
@@ -445,6 +468,35 @@ func TestWriteJSON_PreservesSymlink(t *testing.T) {
 	}
 	if decoded.Mode != "updated" {
 		t.Fatalf("canonical mode = %q, want updated", decoded.Mode)
+	}
+
+	// Dangling symlink (first publish before canonical target exists) must
+	// create the target and preserve the symlink.
+	danglingTarget := filepath.Join(dir, "first-publish.json")
+	danglingLink := filepath.Join(dir, "dangling.json")
+	if err := os.Symlink(danglingTarget, danglingLink); err != nil {
+		t.Fatalf("dangling symlink: %v", err)
+	}
+	if err := writeJSON(context.Background(), danglingLink, &Report{BenchVersion: "0.1.0", Mode: "first"}); err != nil {
+		t.Fatalf("writeJSON through dangling symlink: %v", err)
+	}
+	linfo, err = os.Lstat(danglingLink)
+	if err != nil {
+		t.Fatalf("lstat %s: %v", danglingLink, err)
+	}
+	if linfo.Mode()&os.ModeSymlink == 0 {
+		t.Fatalf("expected %s to remain a symlink, got mode %v", danglingLink, linfo.Mode())
+	}
+	raw, err = os.ReadFile(filepath.Clean(danglingTarget))
+	if err != nil {
+		t.Fatalf("read dangling target: %v", err)
+	}
+	var firstDecoded Report
+	if err := json.Unmarshal(raw, &firstDecoded); err != nil {
+		t.Fatalf("unmarshal dangling target: %v", err)
+	}
+	if firstDecoded.Mode != "first" {
+		t.Fatalf("dangling target mode = %q, want first", firstDecoded.Mode)
 	}
 }
 

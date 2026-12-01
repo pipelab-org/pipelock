@@ -15,6 +15,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -270,7 +271,8 @@ func checkReportErrors(ctx context.Context, f flags, r *Report) error {
 			errs = append(errs, fmt.Sprintf("%s: no samples collected", entry.name))
 		}
 	}
-	if r.Memory.Error != "" {
+	advisoryScrapeErr := strings.HasPrefix(r.Memory.Error, "metrics scrape: ") && len(r.Memory.Samples) > 0
+	if r.Memory.Error != "" && !advisoryScrapeErr {
 		errs = append(errs, fmt.Sprintf("memory: %s", r.Memory.Error))
 	} else if f.memoryDuration > 0 && len(r.Memory.Samples) == 0 {
 		errs = append(errs, "memory: no samples collected")
@@ -582,16 +584,39 @@ func absOrSelf(p string) string {
 	return abs
 }
 
-func writeJSON(ctx context.Context, path string, r *Report) error {
-	target := filepath.Clean(path)
-	// Preserve existing symlinks (matching the previous OpenFile behavior) by
-	// resolving the link destination before atomic replacement.
-	if info, err := os.Lstat(target); err == nil && info.Mode()&os.ModeSymlink != 0 {
-		resolved, err := filepath.EvalSymlinks(target)
+func resolveOutputTarget(path string) (string, error) {
+	const maxSymlinkHops = 40
+	cur := filepath.Clean(path)
+	for i := 0; i < maxSymlinkHops; i++ {
+		info, err := os.Lstat(cur)
 		if err != nil {
-			return fmt.Errorf("resolve output symlink %q: %w", target, err)
+			if errors.Is(err, os.ErrNotExist) {
+				return cur, nil
+			}
+			return "", fmt.Errorf("stat output path %q: %w", cur, err)
 		}
-		target = filepath.Clean(resolved)
+		if info.Mode()&os.ModeSymlink == 0 {
+			return cur, nil
+		}
+		linkDest, err := os.Readlink(cur)
+		if err != nil {
+			return "", fmt.Errorf("read output symlink %q: %w", cur, err)
+		}
+		if !filepath.IsAbs(linkDest) {
+			linkDest = filepath.Join(filepath.Dir(cur), linkDest)
+		}
+		cur = filepath.Clean(linkDest)
+	}
+	return "", fmt.Errorf("too many symlinks resolving output path %q", path)
+}
+
+func writeJSON(ctx context.Context, path string, r *Report) error {
+	// Preserve existing symlinks (including dangling symlinks on first publish,
+	// matching the previous OpenFile behavior) by resolving the link destination
+	// before atomic replacement.
+	target, err := resolveOutputTarget(path)
+	if err != nil {
+		return err
 	}
 	dir := filepath.Dir(target)
 	if err := os.MkdirAll(dir, 0o750); err != nil {
