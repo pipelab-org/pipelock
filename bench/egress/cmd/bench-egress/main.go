@@ -587,17 +587,72 @@ func absOrSelf(p string) string {
 	return abs
 }
 
-func hasDotDotSegment(p string) bool {
-	for _, seg := range strings.Split(p, string(os.PathSeparator)) {
-		if seg == ".." {
-			return true
+func splitRawParentBase(p string) (string, string) {
+	idx := strings.LastIndexByte(p, os.PathSeparator)
+	if idx < 0 {
+		return ".", p
+	}
+	if idx == 0 {
+		return string(os.PathSeparator), p[1:]
+	}
+	return p[:idx], p[idx+1:]
+}
+
+// resolveParentPrefix resolves the longest existing prefix of rawParent through
+// symlinks without lexically collapsing ".." over symlinks or missing
+// directories, then appends the non-existent tail components. Any ".." in the
+// non-existent tail or any non-ErrNotExist lookup error fails closed.
+func resolveParentPrefix(rawParent string) (string, error) {
+	if rawParent == "" {
+		return ".", nil
+	}
+	prefix := rawParent
+	var tail []string
+	for {
+		resolved, err := filepath.EvalSymlinks(prefix)
+		if err == nil {
+			for _, seg := range tail {
+				if seg == ".." {
+					return "", fmt.Errorf("resolve output parent %q: %w", rawParent, os.ErrNotExist)
+				}
+			}
+			parts := make([]string, 0, 1+len(tail))
+			parts = append(parts, resolved)
+			for i := len(tail) - 1; i >= 0; i-- {
+				parts = append(parts, tail[i])
+			}
+			return filepath.Join(parts...), nil
+		}
+		if !errors.Is(err, os.ErrNotExist) {
+			return "", fmt.Errorf("resolve output parent %q: %w", rawParent, err)
+		}
+		trimmed := strings.TrimRight(prefix, string(os.PathSeparator))
+		if trimmed == "" || trimmed == "." {
+			return "", fmt.Errorf("resolve output parent %q: %w", rawParent, err)
+		}
+		idx := strings.LastIndexByte(trimmed, os.PathSeparator)
+		if idx < 0 {
+			tail = append(tail, trimmed)
+			prefix = "."
+			continue
+		}
+		seg := trimmed[idx+1:]
+		if seg != "" && seg != "." {
+			tail = append(tail, seg)
+		}
+		if idx == 0 {
+			prefix = string(os.PathSeparator)
+		} else {
+			prefix = trimmed[:idx]
 		}
 	}
-	return false
 }
 
 func resolveOutputTarget(path string) (string, error) {
 	const maxSymlinkHops = 255
+	if path == "" || strings.HasSuffix(path, string(os.PathSeparator)) {
+		return "", fmt.Errorf("output path %q is not a regular file", path)
+	}
 	cur := path
 	for hops := 0; hops <= maxSymlinkHops; hops++ {
 		if resolved, err := filepath.EvalSymlinks(cur); err == nil {
@@ -609,18 +664,15 @@ func resolveOutputTarget(path string) (string, error) {
 		info, err := os.Lstat(cur)
 		if err != nil {
 			if errors.Is(err, os.ErrNotExist) {
-				if idx := strings.LastIndexByte(cur, os.PathSeparator); idx > 0 {
-					rawParent := cur[:idx]
-					if hasDotDotSegment(rawParent) {
-						resolvedParent, parentErr := filepath.EvalSymlinks(rawParent)
-						if parentErr == nil {
-							cur = filepath.Join(resolvedParent, cur[idx+1:])
-						} else if hops > 0 {
-							return "", fmt.Errorf("resolve output parent %q: %w", rawParent, parentErr)
-						}
-					}
+				rawParent, base := splitRawParentBase(cur)
+				if base == "" || base == "." || base == ".." {
+					return "", fmt.Errorf("output path %q is not a regular file", path)
 				}
-				return filepath.Clean(cur), nil
+				resolvedParent, parentErr := resolveParentPrefix(rawParent)
+				if parentErr != nil {
+					return "", parentErr
+				}
+				return filepath.Join(resolvedParent, base), nil
 			}
 			return "", fmt.Errorf("stat output path %q: %w", cur, err)
 		}
@@ -636,28 +688,20 @@ func resolveOutputTarget(path string) (string, error) {
 			return "", fmt.Errorf("read output symlink %q: %w", cur, err)
 		}
 		if !filepath.IsAbs(linkDest) {
-			parent := "."
-			if idx := strings.LastIndexByte(cur, os.PathSeparator); idx > 0 {
-				parent = cur[:idx]
-			} else if idx == 0 {
-				parent = string(os.PathSeparator)
+			rawParent, _ := splitRawParentBase(cur)
+			if resolvedParent, err := filepath.EvalSymlinks(rawParent); err == nil {
+				rawParent = resolvedParent
 			}
-			if resolvedParent, err := filepath.EvalSymlinks(parent); err == nil {
-				parent = resolvedParent
-			}
-			cur = parent + string(os.PathSeparator) + linkDest
+			cur = rawParent + string(os.PathSeparator) + linkDest
 		} else {
 			cur = linkDest
 		}
 		// Resolve the parent directory before cleaning so ".." after an
 		// intermediate symlink follows the symlinked directory instead of
 		// lexically collapsing.
-		if idx := strings.LastIndexByte(cur, os.PathSeparator); idx > 0 {
-			rawParent := cur[:idx]
-			base := cur[idx+1:]
-			if resolvedParent, err := filepath.EvalSymlinks(rawParent); err == nil {
-				cur = filepath.Join(resolvedParent, base)
-			}
+		rawParent, base := splitRawParentBase(cur)
+		if resolvedParent, err := filepath.EvalSymlinks(rawParent); err == nil {
+			cur = filepath.Join(resolvedParent, base)
 		}
 	}
 	return "", fmt.Errorf("too many symlinks resolving output path %q", path)

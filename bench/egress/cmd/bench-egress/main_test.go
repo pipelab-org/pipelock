@@ -607,6 +607,28 @@ func TestWriteJSON_PreservesSymlink(t *testing.T) {
 	if dotDotDecoded.Mode != "dotdot-new" {
 		t.Fatalf("new-results/results.json mode = %q, want dotdot-new", dotDotDecoded.Mode)
 	}
+
+	// Plain user path traversing a symlinked directory followed by ".." and a
+	// not-yet-existing child directory (nested/../absent-child/results.json)
+	// must publish under sub/absent-child/results.json, NOT dir/absent-child/results.json.
+	symlinkDotDotNew := dir + string(os.PathSeparator) + "nested" + string(os.PathSeparator) + ".." + string(os.PathSeparator) + "absent-child" + string(os.PathSeparator) + "results.json"
+	if err := writeJSON(context.Background(), symlinkDotDotNew, &Report{BenchVersion: "0.1.0", Mode: "symlink-dotdot-new"}); err != nil {
+		t.Fatalf("writeJSON with nested/../absent-child/results.json: %v", err)
+	}
+	if _, statErr := os.Stat(filepath.Join(dir, "absent-child", "results.json")); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("lexical path dir/absent-child/results.json should not exist (stat err = %v)", statErr)
+	}
+	gotSymlinkDotDot, err := os.ReadFile(filepath.Clean(filepath.Join(dir, "sub", "absent-child", "results.json")))
+	if err != nil {
+		t.Fatalf("read sub/absent-child/results.json: %v", err)
+	}
+	var symlinkDotDotDecoded Report
+	if err := json.Unmarshal(gotSymlinkDotDot, &symlinkDotDotDecoded); err != nil {
+		t.Fatalf("unmarshal sub/absent-child/results.json: %v", err)
+	}
+	if symlinkDotDotDecoded.Mode != "symlink-dotdot-new" {
+		t.Fatalf("sub/absent-child/results.json mode = %q, want symlink-dotdot-new", symlinkDotDotDecoded.Mode)
+	}
 }
 
 func TestWriteJSON_PreservesExistingMode(t *testing.T) {
