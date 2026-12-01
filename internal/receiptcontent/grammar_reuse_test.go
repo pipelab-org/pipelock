@@ -56,7 +56,7 @@ func TestReceiptGrammarReuseProjectionParity(t *testing.T) {
 			t.Cleanup(reference.Close)
 			candidate := scanner.MustNew(cfg)
 			t.Cleanup(candidate.Close)
-			rng := rand.New(rand.NewPCG(20261130, 227)) //nolint:gosec // Deterministic synthetic test data.
+			rng := rand.New(rand.NewPCG(20261130, 227)) // #nosec G404 -- reproducible synthetic projection corpus.
 			views := make(map[View]int)
 			informational := 0
 			for i := range projections {
