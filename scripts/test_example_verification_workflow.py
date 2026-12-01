@@ -78,6 +78,7 @@ class ExampleVerificationWorkflowTest(unittest.TestCase):
         pull_request_paths = event_paths(self.workflow, "pull_request")
         self.assertEqual(push_paths, pull_request_paths)
         self.assertIn(".dockerignore", push_paths)
+        self.assertIn("enterprise/**", push_paths)
         self.assertIn("examples/**", push_paths)
         self.assertIn("configs/**", push_paths)
         self.assertIn("scripts/git-version.sh", push_paths)

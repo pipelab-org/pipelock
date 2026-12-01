@@ -152,6 +152,7 @@ class SpecialistWorkflowTriggerTest(unittest.TestCase):
         for changed in (
             ".dockerignore",
             "configs/balanced.yaml",
+            "enterprise/conductor/audit_segment.go",
             "scripts/git-version.sh",
         ):
             self.assertTrue(is_selected(push_paths, changed), changed)

@@ -53,7 +53,7 @@ EOF
   esac
 done
 
-build_dir="$(mktemp -d "${TMPDIR:-/tmp}/pipelock-bench-egress.XXXXXX")"
+build_dir="$(mktemp -d "$PWD/bench/egress/.build.XXXXXX")"
 cleanup() {
   rm -rf "$build_dir"
 }

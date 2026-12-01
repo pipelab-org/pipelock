@@ -193,7 +193,7 @@ fuzz:
 	@python3 scripts/fuzz-targets.py
 
 stats: ## Print canonical stats
-	@bash -c 'out="$$(go test -race -count=1 -run "^TestCanonicalStats$$" -v ./internal/config/ 2>&1)"; status=$$?; if [ "$$status" -ne 0 ]; then printf "%s\n" "$$out" >&2; exit "$$status"; fi; if ! printf "%s\n" "$$out" | grep -q -- "--- PASS: TestCanonicalStats" || ! printf "%s\n" "$$out" | grep -q "DLP patterns:"; then printf "%s\n" "$$out" >&2; echo "stats: TestCanonicalStats did not produce expected output" >&2; exit 1; fi; printf "%s\n" "$$out" | grep -E "DLP patterns|Response patterns|Chain patterns|Preset files|Direct deps|PASS|FAIL|---"'
+	@bash -c 'out="$$(go test -race -count=1 -run "^TestCanonicalStats$$" -v ./internal/config/ 2>&1)"; status=$$?; if [ "$$status" -ne 0 ]; then printf "%s\n" "$$out" >&2; exit "$$status"; fi; for required in "--- PASS: TestCanonicalStats" "DLP patterns:" "Response patterns:" "Chain patterns:" "Preset files:" "Direct deps:"; do if ! printf "%s\n" "$$out" | grep -qF -- "$$required"; then printf "%s\n" "$$out" >&2; echo "stats: TestCanonicalStats did not produce expected output (missing: $$required)" >&2; exit 1; fi; done; printf "%s\n" "$$out" | grep -E "DLP patterns|Response patterns|Chain patterns|Preset files|Direct deps|PASS|FAIL|---"'
 
 docs-check: ## Check public docs, release surfaces and local links
 	@./scripts/docs-check.sh

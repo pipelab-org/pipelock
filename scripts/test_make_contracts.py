@@ -169,12 +169,54 @@ class StatsContract(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn("did not produce expected output", result.stderr)
 
+    def test_stats_propagates_nonzero_exit_even_with_complete_output(self):
+        result = self._run_stats(
+            "#!/bin/sh\n"
+            "echo 'DLP patterns:      74'\n"
+            "echo 'Response patterns: 34'\n"
+            "echo 'Chain patterns:    10'\n"
+            "echo 'Preset files:      7'\n"
+            "echo 'Direct deps:       28'\n"
+            "echo '--- PASS: TestCanonicalStats (0.00s)'\n"
+            "echo 'PASS'\n"
+            "exit 7\n"
+        )
+        self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+        self.assertIn("Error 7", result.stdout + result.stderr)
+
+    def test_stats_rejects_partial_stats_output(self):
+        result = self._run_stats(
+            "#!/bin/sh\n"
+            "echo 'DLP patterns:      74'\n"
+            "echo '--- PASS: TestCanonicalStats (0.00s)'\n"
+            "echo 'PASS'\n"
+            "exit 0\n"
+        )
+        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("did not produce expected output", result.stderr)
+
     def test_stats_succeeds_and_filters_expected_lines(self):
         result = self._run_stats(
-            "#!/bin/sh\necho 'noise line'\necho 'DLP patterns: 74'\necho '--- PASS: TestCanonicalStats (0.00s)'\necho 'PASS'\nexit 0\n"
+            "#!/bin/sh\n"
+            "echo 'noise line'\n"
+            "echo 'DLP patterns:      74'\n"
+            "echo 'Response patterns: 34'\n"
+            "echo 'Chain patterns:    10'\n"
+            "echo 'Preset files:      7'\n"
+            "echo 'Direct deps:       28'\n"
+            "echo '--- PASS: TestCanonicalStats (0.00s)'\n"
+            "echo 'PASS'\n"
+            "exit 0\n"
         )
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertIn("DLP patterns: 74", result.stdout)
+        for expected in (
+            "DLP patterns:      74",
+            "Response patterns: 34",
+            "Chain patterns:    10",
+            "Preset files:      7",
+            "Direct deps:       28",
+        ):
+            self.assertIn(expected, result.stdout)
         self.assertNotIn("noise line", result.stdout)
 
 
@@ -217,7 +259,12 @@ chmod +x "$out"
                 encoding="utf-8",
             )
             fake_go.chmod(0o755)
-            env = {**os.environ, "PATH": f"{bin_dir}:{os.environ['PATH']}"}
+            env = {
+                **os.environ,
+                "PATH": f"{bin_dir}:{os.environ['PATH']}",
+                # Ensure executable staging does not rely on TMPDIR (which may be noexec).
+                "TMPDIR": str(root / "nonexistent-tmpdir"),
+            }
             resolved_args = [a.replace("{ROOT}", str(root)) for a in args]
             result = subprocess.run(
                 ["bash", str(script), *resolved_args],

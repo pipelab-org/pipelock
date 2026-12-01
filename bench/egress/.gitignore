@@ -3,3 +3,4 @@
 results.json
 sample-results.json
 *.results.json
+.build.*/
