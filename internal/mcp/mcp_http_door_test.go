@@ -25,6 +25,7 @@ import (
 	"time"
 
 	jose "github.com/go-jose/go-jose/v4"
+	"gopkg.in/yaml.v3"
 
 	"github.com/luckyPipewrench/pipelock/internal/blockreason"
 	"github.com/luckyPipewrench/pipelock/internal/config"
@@ -58,7 +59,7 @@ func newDoorFixture(t *testing.T, mode string) doorFixture {
 			"iat": time.Now().Add(-time.Minute).Unix(), "exp": time.Now().Add(time.Hour).Unix(), "jti": "fixture", "scope": "tools:read",
 		}
 		switch name {
-		case "b":
+		case "b", "selector-fixture-b":
 			c["sub"] = "b"
 		case "bad":
 			c["active"] = false
@@ -665,5 +666,129 @@ func TestHTTPListener_DoorToolPolicyDenial(t *testing.T) {
 				})
 			}
 		})
+	}
+}
+
+func TestHTTPListener_DoorCallerSelectors(t *testing.T) {
+	for _, mode := range []string{config.MCPDoorJWT, config.MCPDoorIntrospection} {
+		t.Run(mode, func(t *testing.T) {
+			f := newDoorFixture(t, mode)
+			for _, tc := range []struct {
+				selector, allowed, denied string
+			}{
+				{"callers", "a", "b"},
+				{"except_callers", "b", "a"},
+			} {
+				t.Run(tc.selector, func(t *testing.T) {
+					upstream, calls := principalStateUpstream(t)
+					var dials atomic.Int32
+					dialer := &net.Dialer{}
+					opts, writer, observer := localMCPReceiptFixture(t, v3MCPMatrixRow{required: true}, "mcp_http_listener")
+					opts.ListenerDoor = f.verifier
+					opts.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+						dials.Add(1)
+						return dialer.DialContext(ctx, network, addr)
+					}
+					const ruleName = "restricted-caller"
+					var rule config.ToolPolicyRule
+					raw := "name: " + ruleName + "\ntool_pattern: '^restricted$'\n" + tc.selector + ": [{subject: b, client_id: cloud}]\n"
+					if err := yaml.Unmarshal([]byte(raw), &rule); err != nil {
+						t.Fatal(err)
+					}
+					opts.PolicyCfg = policy.New(config.MCPToolPolicy{Enabled: true, Action: config.ActionBlock, Rules: []config.ToolPolicyRule{rule}})
+					base, _ := startListenerProxyWithOpts(t, upstream.URL, opts)
+
+					var deniedToken string
+					for _, req := range []struct {
+						subject, hint string
+						status        int
+						dialCount     int32
+					}{
+						{tc.denied, tc.allowed, http.StatusForbidden, 0},
+						{tc.allowed, tc.denied, http.StatusOK, 1},
+					} {
+						token := f.token("selector-fixture-" + req.subject)
+						if req.status == http.StatusForbidden {
+							deniedToken = token
+						}
+						hints := fmt.Sprintf(`{"subject":%q,"client_id":"cloud"}`, req.hint)
+						body := bytes.Replace(principalControlToolCall(1, "restricted", hints), []byte(`"_meta":{`),
+							[]byte(fmt.Sprintf(`"subject":%q,"client_id":"cloud","_meta":{"subject":%q,"client_id":"cloud",`, req.hint, req.hint)), 1)
+						resp := doorRPC(t, base, http.MethodPost, token, body, func(r *http.Request) {
+							r.Header.Set("X-Subject", req.hint)
+							r.Header.Set("X-Client-ID", "cloud")
+						})
+						response, err := io.ReadAll(resp.Body)
+						_ = resp.Body.Close()
+						if err != nil || resp.StatusCode != req.status || dials.Load() != req.dialCount || calls.Load() != req.dialCount {
+							t.Fatalf("subject %s: status %d, dials %d, calls %d, body %s, read error %v", req.subject, resp.StatusCode, dials.Load(), calls.Load(), response, err)
+						}
+					}
+
+					denials := 0
+					for _, action := range localMCPReceiptActions(t, writer, observer.dir) {
+						encoded, err := json.Marshal(action)
+						if err != nil {
+							t.Fatal(err)
+						}
+						if bytes.Contains(encoded, []byte(deniedToken)) {
+							t.Fatal("receipt included the denied request's bearer token")
+						}
+						if action.Phase != "decision" || action.Verdict != config.ActionBlock {
+							continue
+						}
+						denials++
+						caller := action.Caller
+						if action.Layer != mcpReceiptLayerPolicy || action.Pattern != ruleName || caller.Authn != "mcp_door_verified" ||
+							caller.Subject != tc.denied || caller.ClientID != "cloud" || caller.Issuer != doorTestIssuer || caller.Resource != doorTestResource {
+							t.Fatalf("wrong rule or caller in policy denial: %+v", action)
+						}
+					}
+					if denials != 1 {
+						t.Fatalf("signed policy denials = %d, want 1", denials)
+					}
+				})
+			}
+		})
+	}
+}
+
+func TestHTTPListener_DoorMissingPolicyIdentity(t *testing.T) {
+	f := newDoorFixture(t, config.MCPDoorIntrospection)
+	pair := config.MCPDoorEnrollment{Subject: "a", ClientID: "cloud"}
+	msg := principalControlToolCall(1, "restricted", "{}")
+	pc := policy.New(config.MCPToolPolicy{Enabled: true, Action: config.ActionBlock, Rules: []config.ToolPolicyRule{
+		{Name: "restricted", ToolPattern: "^restricted$", Callers: []config.MCPDoorEnrollment{pair}},
+	}})
+	for _, tc := range []struct {
+		name      string
+		verifier  *door.Verifier
+		wantBlock bool
+	}{
+		{"door expects verified identity", f.verifier, true},
+		{"no door", nil, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			opts := MCPProxyOpts{PolicyCfg: pc, ListenerDoor: tc.verifier}
+			got := EvaluateMCPInputGates(t.Context(), ParseMCPFrame(msg), msg, "", opts, config.ActionBlock, config.ActionBlock, false)
+			if (got.PolicyVerdict.Action == config.ActionBlock) != tc.wantBlock {
+				t.Fatalf("policy verdict = %+v, want block = %v", got.PolicyVerdict, tc.wantBlock)
+			}
+		})
+	}
+}
+
+func TestHTTPListener_DoorSelectorWarnDoesNotBlock(t *testing.T) {
+	f := newDoorFixture(t, config.MCPDoorIntrospection)
+	upstream, calls := principalStateUpstream(t)
+	opts := MCPProxyOpts{Scanner: testScannerForHTTP(t), ListenerDoor: f.verifier}
+	opts.PolicyCfg = policy.New(config.MCPToolPolicy{Enabled: true, Action: config.ActionWarn, Rules: []config.ToolPolicyRule{
+		{Name: "warn-caller", ToolPattern: "^restricted$", Callers: []config.MCPDoorEnrollment{{Subject: "a", ClientID: "cloud"}}},
+	}})
+	base, _ := startListenerProxyWithOpts(t, upstream.URL, opts)
+	resp := doorRPC(t, base, http.MethodPost, f.token("a"), principalControlToolCall(1, "restricted", "{}"), nil)
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode != http.StatusOK || calls.Load() != 1 {
+		t.Fatalf("caller-scoped warn returned %d with %d upstream calls", resp.StatusCode, calls.Load())
 	}
 }

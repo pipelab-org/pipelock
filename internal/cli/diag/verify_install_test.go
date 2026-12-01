@@ -1277,3 +1277,25 @@ func TestVerifyReportQuotesConfigPath(t *testing.T) {
 		})
 	}
 }
+
+func TestCheckScanningPolicy_VerifiedCallerScope(t *testing.T) {
+	pair := config.MCPDoorEnrollment{Subject: "enrolled", ClientID: "fixture-client"}
+	for _, tc := range []struct {
+		name string
+		rule config.ToolPolicyRule
+	}{
+		{"callers", config.ToolPolicyRule{ToolPattern: "^bash$", Callers: []config.MCPDoorEnrollment{pair}}},
+		{"except_callers", config.ToolPolicyRule{ToolPattern: "^bash$", ExceptCallers: []config.MCPDoorEnrollment{pair}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			env := testScanEnv(t)
+			env.Cfg.MCPToolPolicy = config.MCPToolPolicy{Enabled: true, Action: config.ActionBlock, Rules: []config.ToolPolicyRule{tc.rule}}
+			env.PolicyCfg = policy.New(env.Cfg.MCPToolPolicy)
+			out := checkScanningPolicy(env)
+			if out.Status != verifyStatusUnknown || !strings.Contains(out.Detail, tc.name) ||
+				!strings.Contains(out.Detail, pair.ClientID) || !strings.Contains(out.Detail, "depends on the verified door caller") {
+				t.Fatalf("verify-install asserted a definitive door result: %+v", out)
+			}
+		})
+	}
+}

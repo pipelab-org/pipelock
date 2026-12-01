@@ -263,7 +263,12 @@ func validateConductorBundleRawResponsePatterns(patterns []ResponseScanPattern) 
 	return nil
 }
 
+const conductorToolPolicyPath = "conductor policy bundle mcp_tool_policy"
+
 func validateConductorBundleRawToolPolicyRules(rules []ToolPolicyRule) error {
+	if err := (MCPToolPolicy{Rules: rules}).ValidateNoCallerSelectors(conductorToolPolicyPath); err != nil {
+		return err
+	}
 	for i, r := range rules {
 		if r.Name == "" {
 			return fmt.Errorf("mcp_tool_policy rule %d missing name", i)

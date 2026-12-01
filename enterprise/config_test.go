@@ -1824,3 +1824,28 @@ func TestValidateAgents_APIAllowlistRefusesRegistryWildcard(t *testing.T) {
 		t.Errorf("a private-boundary wildcard must stay accepted on a per-agent allowlist: %v", err)
 	}
 }
+
+func TestMergeAgentProfile_DoorCallerSelectors(t *testing.T) {
+	pair := config.MCPDoorEnrollment{Subject: "fixture", ClientID: "fixture-client"}
+	for _, tc := range []struct {
+		name                   string
+		callers, exceptCallers []config.MCPDoorEnrollment
+	}{
+		{name: "callers", callers: []config.MCPDoorEnrollment{pair}},
+		{name: "except_callers", exceptCallers: []config.MCPDoorEnrollment{pair}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			base := config.Defaults()
+			base.MCPToolPolicy.Rules = []config.ToolPolicyRule{{
+				Name: "restricted", ToolPattern: "^restricted$", Callers: tc.callers, ExceptCallers: tc.exceptCallers,
+			}}
+			if _, err := MergeAgentProfile(base, nil); err != nil {
+				t.Fatalf("nil profile rejected the base tool policy: %v", err)
+			}
+			_, err := MergeAgentProfile(base, &config.AgentProfile{MCPToolPolicy: &base.MCPToolPolicy})
+			if err == nil || !strings.Contains(err.Error(), "agent profile mcp_tool_policy") || !strings.Contains(err.Error(), "caller selectors") {
+				t.Fatalf("profile merge error = %v, want caller selector refusal", err)
+			}
+		})
+	}
+}

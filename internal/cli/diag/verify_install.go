@@ -588,6 +588,9 @@ func checkScanningPolicy(env *VerifyEnv) VerifyResult {
 	if !env.Cfg.MCPToolPolicy.Enabled {
 		return VerifyResult{Status: verifyStatusFail, Detail: "mcp_tool_policy is disabled in config"}
 	}
+	if notes := env.PolicyCfg.CallerSelectorNotes("bash"); len(notes) > 0 {
+		return VerifyResult{Status: verifyStatusUnknown, Detail: strings.Join(notes, " ")}
+	}
 	action := decide.Action{
 		Source: "verify",
 		Kind:   decide.EventShellExecution,

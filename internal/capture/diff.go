@@ -48,6 +48,7 @@ type DiffReport struct {
 	Skipped             int                      `json:"skipped"`
 	Changes             []DiffEntry              `json:"changes"`
 	AllRecords          []DiffEntry              `json:"all_records,omitempty"`
+	CallerSelectors     []string                 `json:"caller_selectors,omitempty"`
 	CaptureSurfaces     map[string]SurfaceStatus `json:"capture_surfaces,omitempty"`
 }
 
@@ -68,6 +69,7 @@ type DiffEntry struct {
 	SummaryOnly       bool           `json:"summary_only"`
 	ChangeType        string         `json:"change_type"`
 	CandidateFindings []Finding      `json:"candidate_findings,omitempty"`
+	CallerSelectors   []string       `json:"caller_selectors,omitempty"`
 }
 
 // ComputeDiff classifies each replayed record and returns a DiffReport.
@@ -86,6 +88,7 @@ func ComputeDiff(records []ReplayedRecord, dropped, skipped int, originalHash, c
 		CaptureSurfaces:     map[string]SurfaceStatus{},
 	}
 
+	selectors := make(map[string]struct{})
 	for _, r := range records {
 		entry := DiffEntry{
 			Summary:           r.Summary,
@@ -95,6 +98,10 @@ func ComputeDiff(records []ReplayedRecord, dropped, skipped int, originalHash, c
 			EvidenceOnly:      r.Result.EvidenceOnly,
 			SummaryOnly:       r.Result.SummaryOnly,
 			CandidateFindings: r.Result.CandidateFindings,
+			CallerSelectors:   r.Result.CallerSelectors,
+		}
+		for _, selector := range entry.CallerSelectors {
+			selectors[selector] = struct{}{}
 		}
 
 		switch {
@@ -130,6 +137,10 @@ func ComputeDiff(records []ReplayedRecord, dropped, skipped int, originalHash, c
 		report.recordSurfaceStatus(r.Summary.Surface, r.Result.CaptureGrade, r.Result.SidecarDecrypted)
 	}
 
+	for selector := range selectors {
+		report.CallerSelectors = append(report.CallerSelectors, selector)
+	}
+	sort.Strings(report.CallerSelectors)
 	if len(report.CaptureSurfaces) == 0 {
 		report.CaptureSurfaces = nil
 	}

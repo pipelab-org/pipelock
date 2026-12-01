@@ -21,11 +21,11 @@ import (
 )
 
 type loadOptions struct {
-	resolveLicense             bool
-	resolveRuntimeCredentials  bool
-	skipValidate               bool
-	skipRuntimePathResolution  bool
-	fullValidateWithoutLicense bool
+	resolveLicense            bool
+	resolveRuntimeCredentials bool
+	skipValidate              bool
+	skipRuntimePathResolution bool
+	policyBundle              bool
 }
 
 // Load reads, parses, defaults, and validates a Pipelock config file.
@@ -57,9 +57,9 @@ func LoadBytes(data []byte) (*Config, error) {
 func LoadPolicyBundleBytes(data []byte) (*Config, error) {
 	copied := append([]byte(nil), data...)
 	return loadBytes(copied, "<policy-bundle>", ".", loadOptions{
-		resolveLicense:             false,
-		skipRuntimePathResolution:  true,
-		fullValidateWithoutLicense: true,
+		resolveLicense:            false,
+		skipRuntimePathResolution: true,
+		policyBundle:              true,
 	})
 }
 
@@ -155,6 +155,16 @@ func loadBytes(data []byte, sourceName, configDir string, opts loadOptions) (*Co
 		return nil, fmt.Errorf("invalid config: %w", err)
 	}
 
+	// Reject selectors in agent profiles before license gating can strip them.
+	if err := cfg.validateAgentToolPolicyCallerSelectors(); err != nil {
+		return nil, fmt.Errorf("invalid config: %w", err)
+	}
+	if opts.policyBundle {
+		if err := cfg.MCPToolPolicy.ValidateNoCallerSelectors(conductorToolPolicyPath); err != nil {
+			return nil, err
+		}
+	}
+
 	cfg.rawBytes = data
 
 	// Reconcile the deprecated mcp_tool_scanning.new_tool_action alias into
@@ -183,7 +193,7 @@ func loadBytes(data []byte, sourceName, configDir string, opts loadOptions) (*Co
 	// Validate named-agent sandbox overrides before the enterprise license gate
 	// can strip named profiles. A configuration must not become valid merely
 	// because its currently unavailable edition would ignore the bad profile.
-	if !opts.skipValidate && (opts.resolveLicense || opts.fullValidateWithoutLicense) {
+	if !opts.skipValidate && (opts.resolveLicense || opts.policyBundle) {
 		if err := cfg.validateAgentSandboxOverrides(time.Now()); err != nil {
 			return nil, fmt.Errorf("invalid config: %w", err)
 		}
@@ -280,7 +290,7 @@ func loadBytes(data []byte, sourceName, configDir string, opts loadOptions) (*Co
 	}
 
 	if !opts.skipValidate {
-		if opts.resolveLicense || opts.fullValidateWithoutLicense {
+		if opts.resolveLicense || opts.policyBundle {
 			if err := cfg.Validate(); err != nil {
 				return nil, fmt.Errorf("invalid config: %w", err)
 			}

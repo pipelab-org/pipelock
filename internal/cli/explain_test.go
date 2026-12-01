@@ -1070,3 +1070,43 @@ func TestExplainGoogleEditorIDScope(t *testing.T) {
 		})
 	}
 }
+
+func TestExplainToolVerifiedCallerScope(t *testing.T) {
+	raw := `mcp_door:
+  enabled: true
+  mode: jwt
+  issuer: https://issuer.example
+  audience: https://resource.example/mcp
+  jwks_file: /keys.json
+  enrollments: [{subject: first, client_id: fixture-client}]
+mcp_tool_policy:
+  enabled: true
+  action: block
+  rules:
+    - name: conditional
+      tool_pattern: '^mcp__fixture__run$'
+      %s: [{subject: first, client_id: fixture-client}]
+`
+	for _, tc := range []struct {
+		selector, verdict string
+		allowed           bool
+	}{
+		{"callers", "ALLOWED", true},
+		{"except_callers", "BLOCKED", false},
+	} {
+		t.Run(tc.selector, func(t *testing.T) {
+			path := writeConfig(t, fmt.Sprintf(raw, tc.selector))
+			report, _ := decodeExplainJSON(t, "--config", path, "--tool", "mcp__fixture__run", "--input", "{}")
+			notes := strings.Join(report.Notes, " ")
+			if report.Allowed != tc.allowed || !report.WithoutVerifiedDoorCaller || !strings.Contains(notes, tc.selector) ||
+				!strings.Contains(notes, "fixture-client") || !strings.Contains(notes, "depends on the verified door caller") {
+				t.Fatalf("unqualified tool policy verdict: %+v", report)
+			}
+			var out bytes.Buffer
+			printExplainReport(&out, report, explainPrintOptions{})
+			if !strings.Contains(out.String(), "Verdict without a verified door caller: "+tc.verdict) {
+				t.Fatalf("text verdict hid caller scope: %s", out.String())
+			}
+		})
+	}
+}

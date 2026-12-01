@@ -507,6 +507,8 @@ func cloneToolPolicyRules(src []ToolPolicyRule) []ToolPolicyRule {
 	dst := make([]ToolPolicyRule, len(src))
 	for i := range src {
 		dst[i] = src[i]
+		dst[i].Callers = slices.Clone(src[i].Callers)
+		dst[i].ExceptCallers = slices.Clone(src[i].ExceptCallers)
 		if src[i].ArgNumberGT != nil {
 			v := *src[i].ArgNumberGT
 			dst[i].ArgNumberGT = &v

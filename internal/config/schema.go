@@ -887,6 +887,8 @@ func (p *DeferResolutionPolicy) HasAffirmativeSignal() bool {
 // ArgKey optionally scopes ArgPattern to values under matching top-level argument
 // keys only. Without ArgKey, ArgPattern matches against ALL argument values.
 type ToolPolicyRule struct {
+	Callers          []MCPDoorEnrollment    `yaml:"callers,omitempty" json:"callers,omitempty"`
+	ExceptCallers    []MCPDoorEnrollment    `yaml:"except_callers,omitempty" json:"except_callers,omitempty"`
 	Name             string                 `yaml:"name"`
 	ToolPattern      string                 `yaml:"tool_pattern"`                 // regex matching tool name
 	ArgPattern       string                 `yaml:"arg_pattern"`                  // regex matching argument values (optional)
