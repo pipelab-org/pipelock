@@ -585,7 +585,7 @@ func absOrSelf(p string) string {
 }
 
 func resolveOutputTarget(path string) (string, error) {
-	const maxSymlinkHops = 40
+	const maxSymlinkHops = 255
 	cur := path
 	for hops := 0; hops <= maxSymlinkHops; hops++ {
 		if resolved, err := filepath.EvalSymlinks(cur); err == nil {
