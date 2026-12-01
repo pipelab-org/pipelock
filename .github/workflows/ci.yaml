@@ -130,7 +130,8 @@ jobs:
     if: ${{ github.event_name == 'pull_request' && needs.changed-files.outputs.test_evidence == 'true' }}
     runs-on: ubuntu-latest
     continue-on-error: true
-    timeout-minutes: 27
+    # Above the sum of the step timeouts, so the fallback and upload still run.
+    timeout-minutes: 35
     permissions:
       contents: read
     strategy:
@@ -178,6 +179,7 @@ jobs:
         env:
           REPORT_OUTCOME: ${{ steps.report.outcome }}
           MATRIX_VARIANT: ${{ matrix.variant }}
+          TAGS: ${{ matrix.tags }}
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: |
@@ -185,7 +187,7 @@ jobs:
           # already recorded itself as incomplete (it names the failed stage).
           # Anything else becomes an incomplete record; nothing reads as clean.
           if ! python3 -c 'import json, os, sys; d = json.load(open("test-evidence.json")); sys.exit(0 if isinstance(d, dict) and d.get("schema") == "test-evidence-report/v1" and (os.environ["REPORT_OUTCOME"] == "success" or d.get("incomplete") is True) else 1)'; then
-            python3 scripts/ci_test_evidence.py --base "$BASE_SHA" --head "$HEAD_SHA" --out test-evidence.json --write-incomplete --stage workflow
+            python3 scripts/ci_test_evidence.py --base "$BASE_SHA" --head "$HEAD_SHA" --tags "${TAGS:-}" --out test-evidence.json --write-incomplete --stage workflow
             echo "Test evidence report (${MATRIX_VARIANT:-unknown} build) is incomplete: the report step did not produce a usable report." >> "${GITHUB_STEP_SUMMARY:-/dev/null}"
           fi
       - name: Upload test evidence

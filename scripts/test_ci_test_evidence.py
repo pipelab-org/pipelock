@@ -47,7 +47,8 @@ class EvidenceTest(unittest.TestCase):
             root = Path(temp)
             run, write, _ = repo(root)
             write('p/code.go', 'package p\nfunc Value() int { return 0 }\n')
-            write('p/unrelated_test.go', 'package p\nimport "testing"\nfunc TestUnrelatedSkip(t *testing.T) { t.Skip("always") }\n')
+            write('p/unrelated_test.go', 'package p\nimport "testing"\n'
+                  'func TestUnrelatedSkip(t *testing.T) { if Value() == 1 { t.Skip("now") } }\n')
             write('p/helper_test.go', 'package p\nimport "testing"\nfunc helper(t *testing.T) {}\n')
             write('p/value_test.go', '''package p
 import "testing"
@@ -80,6 +81,7 @@ func TestLogsPanic(t *testing.T) { t.Log("panic: test timed out after 1s"); if V
 ''')
             write('p/testdata/é.txt', 'head')
             write('testdata/root.txt', 'head')
+            write('p/only_windows_test.go', 'package p\nimport "testing"\nfunc TestWindowsOnly(t *testing.T) {}\n')
             write('_hidden/x_test.go', 'package hidden\nimport "testing"\nfunc TestHidden(t *testing.T) {}\n')
             write('p/norace_test.go', '//go:build !race\n\npackage p\nimport "testing"\nfunc TestOnlyNoRace(t *testing.T) {}\n')
             (root / 'p/testdata/link').unlink()
@@ -106,6 +108,7 @@ func TestLogsPanic(t *testing.T) { t.Log("panic: test timed out after 1s"); if V
             packages = {p['package']: p for p in data['packages']}
             # Only tests in changed test files run; an unchanged skipping test does not.
             self.assertNotIn('TestUnrelatedSkip', packages['./p']['head_run'])
+            self.assertNotIn('TestWindowsOnly', packages['./p']['head_run'])
             self.assertNotIn('TestUnrelatedSkip', {r['name'] for r in data['newly_skipped']})
             # A fixture directory with no Go package beside it is noted, not run;
             # underscore directories are ignored as cmd/go ignores them.
@@ -160,18 +163,60 @@ func TestLogsPanic(t *testing.T) { t.Log("panic: test timed out after 1s"); if V
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
             _, write, commit = repo(root)
-            write('e/code.go', 'package e\nfunc Value() int { return 0 }\n')
+            write('e/code.go', '//go:build enterprise\n\npackage e\nfunc Value() int { return 0 }\n')
             base = commit('base')
-            write('e/code.go', 'package e\nfunc Value() int { return 1 }\n')
+            write('e/code.go', '//go:build enterprise\n\npackage e\nfunc Value() int { return 1 }\n')
             write('e/e_test.go', '//go:build enterprise\n\npackage e\nimport "testing"\n'
                   'func TestEnterprise(t *testing.T) { if Value() != 1 { t.Fatal("bad") } }\n')
             head = commit('head')
             oss = report(root, base, head)
             self.assertNotIn('TestEnterprise', {r['name'] for r in oss['tests']})
+            self.assertEqual(oss['packages'], [{'package': './e', 'observation': 'not_in_this_build'}])
+            self.assertFalse(oss['incomplete'])
             enterprise = report(root, base, head, '--tags', 'enterprise')
             row = {r['name']: r for r in enterprise['tests']}['TestEnterprise']
             self.assertEqual(row['classification'], 'fails_on_base')
             self.assertTrue(row['evidence'])
+
+    def test_helper_only_change_is_reported_unexamined(self):
+        # A changed helper with no changed test function names nothing to run;
+        # the report must say so rather than read as complete.
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            _, write, commit = repo(root)
+            write('p/code.go', 'package p\n')
+            write('p/helper_test.go', 'package p\nimport "testing"\nfunc helper(t *testing.T) {}\n')
+            write('p/value_test.go', 'package p\nimport "testing"\nfunc TestCaller(t *testing.T) { helper(t) }\n')
+            base = commit('base')
+            write('p/helper_test.go', 'package p\nimport "testing"\nfunc helper(t *testing.T) { t.Skip("silenced") }\n')
+            head = commit('head')
+            out = root / 'summary.md'
+            data = report(root, base, head, '--summary', str(out))
+            package = {p['package']: p for p in data['packages']}['./p']
+            self.assertTrue(package['unexamined'])
+            self.assertTrue(data['incomplete'])
+            self.assertIn('nothing here was examined', out.read_text())
+
+    def test_head_failure_cannot_spoil_sibling_evidence(self):
+        # TestHeadFail fails at head and would hang on base code. It must not be
+        # run on base code, so TestGood's evidence stands and the cap is untouched.
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            _, write, commit = repo(root)
+            write('p/code.go', 'package p\nfunc Fixed() bool { return false }\n')
+            write('p/old_test.go', 'package p\nimport "testing"\nfunc TestOld(t *testing.T) {}\n')
+            base = commit('base')
+            write('p/code.go', 'package p\nfunc Fixed() bool { return true }\n')
+            write('p/code_test.go', 'package p\nimport "testing"\n'
+                  'func TestGood(t *testing.T) { if !Fixed() { t.Fatal("bug") } }\n'
+                  'func TestHeadFail(t *testing.T) { if !Fixed() { select {} }; t.Fatal("head") }\n')
+            head = commit('head')
+            data = report(root, base, head, '--cap-seconds', '60', timeout=120)
+            rows = {r['name']: r for r in data['tests']}
+            self.assertEqual(rows['TestGood']['classification'], 'fails_on_base')
+            self.assertTrue(rows['TestGood']['evidence'])
+            self.assertEqual(rows['TestHeadFail']['classification'], 'fails_on_head')
+            self.assertFalse(data['capped'])
 
     def test_incomplete(self):
         with tempfile.TemporaryDirectory() as temp:

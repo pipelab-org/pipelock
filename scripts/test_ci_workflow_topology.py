@@ -699,7 +699,8 @@ class CIWorkflowTopologyTest(unittest.TestCase):
                 (cwd / 'scripts' / 'ci_test_evidence.py').symlink_to(script)
                 if content is not None:
                     (cwd / 'test-evidence.json').write_text(content, encoding='utf-8')
-                env = {'PATH': '/usr/bin:/bin', 'REPORT_OUTCOME': outcome, 'BASE_SHA': 'b', 'HEAD_SHA': 'h'}
+                env = {'PATH': '/usr/bin:/bin', 'REPORT_OUTCOME': outcome, 'BASE_SHA': 'b', 'HEAD_SHA': 'h',
+                       'TAGS': 'enterprise', 'MATRIX_VARIANT': 'enterprise'}
                 subprocess.run(['bash', '-e', '-c', step['run']], cwd=cwd, env=env, check=True, timeout=60)
                 data = json.loads((cwd / 'test-evidence.json').read_text(encoding='utf-8'))
                 if stage is None:
@@ -707,6 +708,9 @@ class CIWorkflowTopologyTest(unittest.TestCase):
                 else:
                     self.assertIs(data['incomplete'], True)
                     self.assertEqual(data['stage'], stage)
+                    if stage == 'workflow':
+                        # The enterprise leg's fallback must not label itself OSS.
+                        self.assertEqual(data['tags'], 'enterprise')
 
     def test_receipt_load_failure_artifacts(self):
         jobs = yaml.safe_load(WORKFLOW.read_text())["jobs"]

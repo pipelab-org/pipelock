@@ -93,6 +93,25 @@ def main():
         result = command(['go', 'run', args.selector, '--base', base, '--head', head, '--tags', args.tags, '--no-race'])
         return json.loads(result.stdout)
 
+    def listed(tree, package):
+        """Top-level tests Go builds for this package under these tags, or None
+        when the build includes no Go files of the package (an enterprise-only
+        package in the OSS build). Go decides; build constraints and file
+        name suffixes are its rules, not ours."""
+        cmd = ['go', 'test', '-list', '.*']
+        if args.tags:
+            cmd += ['-tags', args.tags]
+        cmd.append(package)
+        rc, out, err = bounded(cmd, cwd=tree)
+        if rc is None:
+            raise subprocess.TimeoutExpired(cmd, args.cap_seconds)
+        if rc != 0:
+            text = (out + err).decode('utf-8', 'replace')
+            if 'build constraints exclude all Go files' in text or 'no Go files' in text:
+                return None
+            return set()  # does not build at head; the run below reports it
+        return {line for line in out.decode('utf-8', 'replace').splitlines() if line.startswith('Test')}
+
     def tests_at(tree, package, names):
         """Run only the named top-level tests (their subtests included).
         Returns per-test outcomes, keyed by full name, and a run status."""
@@ -172,6 +191,10 @@ def main():
                             # repository-level testdata/) has nothing to run.
                             report['packages'].append(dict(package=package, observation='no_go_package'))
                             continue
+                        built = listed(headtree, package)
+                        if built is None:
+                            report['packages'].append(dict(package=package, observation='not_in_this_build'))
+                            continue
                         names = {row['name'] for row in report['tests'] if row['package'] == package}
                         for name in changed_files.get(package_dir, []):
                             source = Path(headtree, name)
@@ -179,16 +202,26 @@ def main():
                                 continue  # deleted at head; its tests are in `removed`
                             text = source.read_text(encoding='utf-8', errors='replace')
                             names.update(n for n in TEST_FUNC.findall(text) if test_name(n))
+                        if built:
+                            names &= built  # a file this build excludes contributes nothing
                         head_events, head_status = tests_at(headtree, package, names)
-                        state[package] = dict(head=head_events, entry=dict(
-                            package=package, head=head_status, head_run=sorted(names)))
-                        report['packages'].append(state[package]['entry'])
+                        entry = dict(package=package, head=head_status, head_run=sorted(names))
+                        if not names:
+                            # Test inputs changed here (a fixture or a helper) but no
+                            # changed test function names a test to run. Running the
+                            # whole package is out of bounds, so say nothing was examined.
+                            entry['unexamined'] = True
+                        state[package] = dict(head=head_events, entry=entry)
+                        report['packages'].append(entry)
                     stage = 'restore-base-code'
                     command(['git', 'restore', '--source=' + args.base, '--worktree', '--no-overlay', '--', '.'] + RESTORE_EXCLUDES, cwd=headtree)
                     stage = 'changed-tests'
                     for package, info in state.items():
                         rows = [row for row in report['tests'] if row['package'] == package]
-                        events, status = tests_at(headtree, package, {row['name'] for row in rows})
+                        # Only a test that passed at head can show anything on base code;
+                        # running the others there could only hang or spend the cap.
+                        passed = {row['name'] for row in rows if info['head'].get(row['name']) == 'pass'}
+                        events, status = tests_at(headtree, package, passed)
                         info['entry']['hybrid'] = status
                         for row in rows:
                             at_head, action = info['head'].get(row['name']), events.get(row['name'])
@@ -196,6 +229,8 @@ def main():
                                 # Only a test that passes at head can show anything
                                 # by failing on base code.
                                 classification = {'fail': 'fails_on_head', 'skip': 'skipped'}.get(at_head, 'unknown')
+                                if at_head in (None, 'run') and info['entry']['head'] == 'timed_out':
+                                    classification = 'timed_out'
                             elif status == 'timed_out' and action not in ('pass', 'skip'):
                                 # A run that timed out ends its tests with a failure
                                 # the test did not decide.
@@ -211,7 +246,7 @@ def main():
                         for name in skips:
                             if base_events.get(name) in ('pass', 'fail'):
                                 report['newly_skipped'].append(dict(package=package, name=name, base_result=base_events[name]))
-                        info['entry']['unresolved_skips'] = [n for n in skips if n not in base_events]
+                        info['entry']['unresolved_skips'] = [n for n in skips if base_events.get(n) not in ('pass', 'fail', 'skip')]
                 finally:
                     for tree in reversed(worktrees):
                         try:
@@ -222,7 +257,7 @@ def main():
             report['capped'] = report['capped'] or remaining() <= 0
             report['incomplete'] = report['capped'] or any(
                 r['classification'] in ('unknown', 'timed_out') for r in report['tests']) or any(
-                'observation' not in p and (p['head'] not in ('completed', 'not_needed')
+                'observation' not in p and (p.get('unexamined') or p['head'] not in ('completed', 'not_needed')
                                             or p.get('hybrid') not in ('completed', 'not_needed')
                                             or p.get('base') not in ('completed', 'not_needed')
                                             or p.get('unresolved_skips')) for p in report['packages'])
@@ -259,6 +294,8 @@ def summary(report):
             notes.append(f"- `{p['package']}`: {p['observation']}")
             continue
         runs = [f'{k}: {p.get(k)}' for k in ('head', 'hybrid', 'base') if p.get(k) not in ('completed', 'not_needed')]
+        if p.get('unexamined'):
+            notes.append(f"- `{p['package']}`: test inputs changed, but no changed test function was found to run; nothing here was examined")
         if runs:
             notes.append(f"- `{p['package']}`: " + ', '.join(runs))
         if p.get('unresolved_skips'):
