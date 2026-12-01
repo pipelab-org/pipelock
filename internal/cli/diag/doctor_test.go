@@ -790,8 +790,8 @@ func TestDoctorHelpersAndStatusTags(t *testing.T) {
 		t.Fatalf("write file: %v", err)
 	}
 
-	if missing := missingReadablePaths("", file, dir); len(missing) != 1 || missing[0] != "<empty>" {
-		t.Fatalf("missingReadablePaths = %+v, want only empty path", missing)
+	if missing := missingByPredicate(pathReadable, "", file, dir); len(missing) != 1 || missing[0] != "<empty>" {
+		t.Fatalf("missingByPredicate(pathReadable) = %+v, want only empty path", missing)
 	}
 	if missing := missingReadableFiles("", file, dir); len(missing) != 2 || missing[0] != "<empty>" || missing[1] != dir {
 		t.Fatalf("missingReadableFiles = %+v, want empty and directory", missing)

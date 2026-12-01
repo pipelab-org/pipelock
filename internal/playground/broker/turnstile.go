@@ -109,34 +109,6 @@ func (s *SeenTokens) MarkSeen(token string) bool {
 	return true
 }
 
-// CheckAndMark atomically checks whether a token has been seen. If not, it
-// marks it and returns true (proceed). If already present and not expired, it
-// returns false (reject). Expired entries for other tokens are lazily evicted.
-//
-// Deprecated: use IsSeen + MarkSeen for the post-verify record pattern.
-// Retained for backward compatibility with tests that exercise the old API.
-func (s *SeenTokens) CheckAndMark(token string) bool {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	now := s.now()
-
-	// Lazy eviction of expired entries to cap growth.
-	for k, exp := range s.m {
-		if !now.Before(exp) {
-			delete(s.m, k)
-		}
-	}
-
-	if exp, exists := s.m[token]; exists && now.Before(exp) {
-		return false
-	}
-	if len(s.m) >= s.max {
-		return false
-	}
-	s.m[token] = now.Add(s.ttl)
-	return true
-}
-
 // ReplayGuardVerifier wraps a HumanVerifier with broker-side token replay
 // prevention. A token is recorded as consumed ONLY after a successful
 // upstream verification, so an attacker spraying invalid tokens cannot

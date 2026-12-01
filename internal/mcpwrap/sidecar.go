@@ -103,12 +103,12 @@ func RollbackSidecarWrites(ops []SidecarOp) {
 	}
 }
 
-// extractHeaderLines reads, validates, and returns the operator's HTTP header
+// ExtractHeaderLines reads, validates, and returns the operator's HTTP header
 // declarations as "Key: Value" lines ready for a sidecar file. The runtime
 // parser repeats these checks at startup; doing them here means a bad header
 // fails install rather than surfacing only after the agent starts. Returns nil
 // when the server has no headers block.
-func extractHeaderLines(server map[string]interface{}) ([]string, error) {
+func ExtractHeaderLines(server map[string]interface{}) ([]string, error) {
 	headers, ok := server[FieldHeaders].(map[string]interface{})
 	if !ok || len(headers) == 0 {
 		return nil, nil
@@ -133,11 +133,11 @@ func extractHeaderLines(server map[string]interface{}) ([]string, error) {
 	return lines, nil
 }
 
-// headerSidecarDir returns the operator-private directory where install writes
+// HeaderSidecarDir returns the operator-private directory where install writes
 // header sidecar files. Operator-private (0o700) so other local users cannot
 // read credential headers, even with /proc visibility. Shared by every
 // integration so sidecars live in one predictable, lockable place.
-func headerSidecarDir() (string, error) {
+func HeaderSidecarDir() (string, error) {
 	home, err := os.UserHomeDir()
 	if err != nil {
 		return "", fmt.Errorf("finding home directory: %w", err)
@@ -145,14 +145,14 @@ func headerSidecarDir() (string, error) {
 	return filepath.Join(home, ".config", "pipelock", "wrap-headers"), nil
 }
 
-// headerSidecarPath returns the absolute path of the sidecar file for the
+// HeaderSidecarPath returns the absolute path of the sidecar file for the
 // given (target config, server name) pair. The hash of the absolute config
 // path keeps sidecars from different installations from colliding on a shared
 // server name (e.g. two configs both declaring "remote"). The hash of the raw
 // server name keeps names that sanitize to the same path component (e.g.
 // "prod/api" and "prod_api") from sharing one sidecar.
-func headerSidecarPath(targetConfigPath, serverName string) (string, error) {
-	dir, err := headerSidecarDir()
+func HeaderSidecarPath(targetConfigPath, serverName string) (string, error) {
+	dir, err := HeaderSidecarDir()
 	if err != nil {
 		return "", err
 	}
@@ -171,12 +171,12 @@ func headerSidecarPath(targetConfigPath, serverName string) (string, error) {
 	return filepath.Join(dir, configPrefix+"-"+serverPrefix+"-"+safeName+".headers"), nil
 }
 
-// validatedHeaderSidecarDeletePath resolves and containment-checks a sidecar
+// ValidatedHeaderSidecarDeletePath resolves and containment-checks a sidecar
 // path read from (untrusted) on-disk metadata before a delete. It rejects
 // relative paths, paths not ending in .headers, and any path that escapes the
 // sidecar dir (lexically or via symlink) so a tampered _pipelock block cannot
 // turn remove into an arbitrary-file delete.
-func validatedHeaderSidecarDeletePath(path string) (string, error) {
+func ValidatedHeaderSidecarDeletePath(path string) (string, error) {
 	if path == "" {
 		return "", nil
 	}
@@ -186,7 +186,7 @@ func validatedHeaderSidecarDeletePath(path string) (string, error) {
 	if !strings.HasSuffix(filepath.Base(path), ".headers") {
 		return "", fmt.Errorf("invalid _pipelock metadata: header sidecar path must end in .headers")
 	}
-	dir, err := headerSidecarDir()
+	dir, err := HeaderSidecarDir()
 	if err != nil {
 		return "", err
 	}

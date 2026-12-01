@@ -532,10 +532,6 @@ func validateMCPDeferSurface(surface string, cfg *config.Config) error {
 // MCP response security finding.
 var ErrMCPResponseSecurityFinding = errors.New("MCP response security finding detected")
 
-// ErrInjectionDetected is kept for compatibility. Deprecated: use
-// ErrMCPResponseSecurityFinding.
-var ErrInjectionDetected = ErrMCPResponseSecurityFinding
-
 // ErrMCPScanMalformedInput is returned when pipelock mcp scan could not fully
 // inspect a line. It carries the exit code this binary reserves for bad input
 // rather than the security-finding code, because "this could not be scanned"

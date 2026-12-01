@@ -348,9 +348,6 @@ func applyDoWGate(opts MCPProxyOpts, eval *MCPInputEvaluation, enforcementIdenti
 		return true
 	}
 	subjectKey := opts.DoWSubjectKey
-	if subjectKey == "" {
-		subjectKey = opts.DoWSessionKey
-	}
 	if opts.DoWEnforceSubjectTrust && subjectKey == "" {
 		eval.DoWAllowed = false
 		eval.DoWAction = config.ActionBlock

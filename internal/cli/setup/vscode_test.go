@@ -10,6 +10,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	sharedmcpwrap "github.com/luckyPipewrench/pipelock/internal/mcpwrap"
 )
 
 const (
@@ -1136,7 +1138,7 @@ func TestUnwrapVscodeServer_HTTPWithHeaders(t *testing.T) {
 func TestUnwrapVscodeServer_HeaderSidecarDeletePathValidated(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)
-	sidecarPath, err := headerSidecarPath(filepath.Join(home, ".vscode", "mcp.json"), "remote")
+	sidecarPath, err := sharedmcpwrap.HeaderSidecarPath(filepath.Join(home, ".vscode", "mcp.json"), "remote")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1192,7 +1194,7 @@ func TestUnwrapVscodeServer_RejectsEscapingHeaderSidecarPath(t *testing.T) {
 func TestUnwrapVscodeServer_RejectsSymlinkEscapingHeaderSidecarPath(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)
-	dir, err := headerSidecarDir()
+	dir, err := sharedmcpwrap.HeaderSidecarDir()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1899,11 +1901,11 @@ func TestHeaderSidecarPath_DistinguishesSanitizedNameCollisions(t *testing.T) {
 	t.Setenv("HOME", home)
 	configPath := filepath.Join(home, ".cline", "mcp.json")
 
-	slashed, err := headerSidecarPath(configPath, "prod/api")
+	slashed, err := sharedmcpwrap.HeaderSidecarPath(configPath, "prod/api")
 	if err != nil {
 		t.Fatal(err)
 	}
-	underscored, err := headerSidecarPath(configPath, "prod_api")
+	underscored, err := sharedmcpwrap.HeaderSidecarPath(configPath, "prod_api")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1915,7 +1917,7 @@ func TestHeaderSidecarPath_DistinguishesSanitizedNameCollisions(t *testing.T) {
 	}
 
 	longName := strings.Repeat("a", 512)
-	longPath, err := headerSidecarPath(configPath, longName)
+	longPath, err := sharedmcpwrap.HeaderSidecarPath(configPath, longName)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1927,13 +1929,13 @@ func TestHeaderSidecarPath_DistinguishesSanitizedNameCollisions(t *testing.T) {
 func TestValidatedHeaderSidecarDeletePath_FailClosedBranches(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)
-	dir, err := headerSidecarDir()
+	dir, err := sharedmcpwrap.HeaderSidecarDir()
 	if err != nil {
 		t.Fatal(err)
 	}
 	inside := filepath.Join(dir, "valid.headers")
 
-	got, err := validatedHeaderSidecarDeletePath("")
+	got, err := sharedmcpwrap.ValidatedHeaderSidecarDeletePath("")
 	if err != nil {
 		t.Fatalf("empty path returned error: %v", err)
 	}
@@ -1968,22 +1970,18 @@ func TestValidatedHeaderSidecarDeletePath_FailClosedBranches(t *testing.T) {
 		},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			if _, err := validatedHeaderSidecarDeletePath(tt.path); err == nil || !strings.Contains(err.Error(), tt.want) {
-				t.Fatalf("validatedHeaderSidecarDeletePath(%q) err = %v, want containing %q", tt.path, err, tt.want)
+			if _, err := sharedmcpwrap.ValidatedHeaderSidecarDeletePath(tt.path); err == nil || !strings.Contains(err.Error(), tt.want) {
+				t.Fatalf("sharedmcpwrap.ValidatedHeaderSidecarDeletePath(%q) err = %v, want containing %q", tt.path, err, tt.want)
 			}
 		})
 	}
 
-	got, err = validatedHeaderSidecarDeletePath(inside)
+	got, err = sharedmcpwrap.ValidatedHeaderSidecarDeletePath(inside)
 	if err != nil {
 		t.Fatalf("inside missing path returned error: %v", err)
 	}
 	if got != inside {
 		t.Fatalf("inside missing path = %q, want %q", got, inside)
-	}
-
-	if pathWithinDir(dir, dir) {
-		t.Fatal("pathWithinDir accepted the directory itself")
 	}
 }
 
@@ -1993,7 +1991,7 @@ func TestExtractHeaderLines_ValueValidationMatchesRuntime(t *testing.T) {
 			"X-Display-Name": "Cafe\u00e9",
 		},
 	}
-	lines, err := extractHeaderLines(server)
+	lines, err := sharedmcpwrap.ExtractHeaderLines(server)
 	if err != nil {
 		t.Fatalf("extractHeaderLines accepted runtime-valid non-ASCII value: %v", err)
 	}
@@ -2006,7 +2004,7 @@ func TestExtractHeaderLines_ValueValidationMatchesRuntime(t *testing.T) {
 			"X-Display-Name": "Cafe\u2003hidden",
 		},
 	}
-	if _, err := extractHeaderLines(server); err == nil {
+	if _, err := sharedmcpwrap.ExtractHeaderLines(server); err == nil {
 		t.Fatal("expected unicode whitespace in header value to be rejected")
 	}
 }
@@ -2021,7 +2019,7 @@ func TestApplySidecarOps_RollsBackOnPartialWriteFailure(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)
 
-	first, err := headerSidecarPath(filepath.Join(home, "a", "mcp.json"), "first")
+	first, err := sharedmcpwrap.HeaderSidecarPath(filepath.Join(home, "a", "mcp.json"), "first")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -2056,11 +2054,11 @@ func TestApplySidecarOps_DeletesNeverRollBackWrites(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)
 
-	deletePath, err := headerSidecarPath(filepath.Join(home, "a", "mcp.json"), "delete-target")
+	deletePath, err := sharedmcpwrap.HeaderSidecarPath(filepath.Join(home, "a", "mcp.json"), "delete-target")
 	if err != nil {
 		t.Fatal(err)
 	}
-	writePath, err := headerSidecarPath(filepath.Join(home, "b", "mcp.json"), "write-target")
+	writePath, err := sharedmcpwrap.HeaderSidecarPath(filepath.Join(home, "b", "mcp.json"), "write-target")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -2103,11 +2101,11 @@ func TestRollbackSidecarWrites_DeletesAllWrites(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)
 
-	one, err := headerSidecarPath(filepath.Join(home, "a", "mcp.json"), "one")
+	one, err := sharedmcpwrap.HeaderSidecarPath(filepath.Join(home, "a", "mcp.json"), "one")
 	if err != nil {
 		t.Fatal(err)
 	}
-	two, err := headerSidecarPath(filepath.Join(home, "b", "mcp.json"), "two")
+	two, err := sharedmcpwrap.HeaderSidecarPath(filepath.Join(home, "b", "mcp.json"), "two")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -2139,7 +2137,7 @@ func TestRollbackSidecarWrites_DeletesAllWrites(t *testing.T) {
 func TestRollbackSidecarWritesRestoresReplacedContent(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)
-	path, err := headerSidecarPath(filepath.Join(home, "mcp.json"), "server")
+	path, err := sharedmcpwrap.HeaderSidecarPath(filepath.Join(home, "mcp.json"), "server")
 	if err != nil {
 		t.Fatal(err)
 	}

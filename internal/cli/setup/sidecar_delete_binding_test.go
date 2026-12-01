@@ -8,6 +8,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	sharedmcpwrap "github.com/luckyPipewrench/pipelock/internal/mcpwrap"
 )
 
 // victimSidecar creates a sidecar belonging to a DIFFERENT (config, server)
@@ -16,7 +18,7 @@ import (
 func victimSidecar(t *testing.T) (string, []byte) {
 	t.Helper()
 	victimConfig := filepath.Join(t.TempDir(), "global", "mcp.json")
-	path, err := headerSidecarPath(victimConfig, "victim")
+	path, err := sharedmcpwrap.HeaderSidecarPath(victimConfig, "victim")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -75,7 +77,7 @@ func TestUnwrapServers_DeleteTargetIsDerivedNotMetadata(t *testing.T) {
 
 	const configPath = "/configs/mcp.json"
 	const serverName = "evil"
-	want, err := headerSidecarPath(configPath, serverName)
+	want, err := sharedmcpwrap.HeaderSidecarPath(configPath, serverName)
 	if err != nil {
 		t.Fatal(err)
 	}
