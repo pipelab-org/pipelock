@@ -197,6 +197,51 @@ func TestLogsPanic(t *testing.T) { t.Log("panic: test timed out after 1s"); if V
             self.assertTrue(data['incomplete'])
             self.assertIn('nothing here was examined', out.read_text())
 
+    def test_package_with_no_test_in_this_build_is_unexamined(self):
+        # q builds here, but its changed test files are Windows-only or hold only
+        # TestMain; r changed only a dot-file fixture. None of it runs, so the
+        # report must say so instead of reading as clean.
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            _, write, commit = repo(root)
+            write('q/code.go', 'package q\n')
+            write('q/main_test.go', 'package q\nimport ("os"; "testing")\nfunc TestMain(m *testing.M) { os.Exit(m.Run()) }\n')
+            write('r/code.go', 'package r\n')
+            write('r/testdata/.gitattributes', 'base\n')
+            base = commit('base')
+            write('q/main_test.go', 'package q\nimport ("os"; "testing")\nfunc TestMain(m *testing.M) { os.Exit(m.Run() + 0) }\n')
+            write('q/only_windows_test.go', 'package q\nimport "testing"\nfunc TestWindowsOnly(t *testing.T) {}\n')
+            write('r/testdata/.gitattributes', 'head\n')
+            head = commit('head')
+            data = report(root, base, head)
+            packages = {p['package']: p for p in data['packages']}
+            self.assertEqual(packages['./q']['head_run'], [])
+            self.assertTrue(packages['./q']['unexamined'])
+            self.assertTrue(packages['./r']['unexamined'])
+            self.assertTrue(data['incomplete'])
+
+    def test_hang_at_head_is_timed_out_without_a_crash(self):
+        # A test that hangs at head spends the cap before base code is restored.
+        # It must still be classified, and the report must not fail.
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            _, write, commit = repo(root)
+            write('h/h_test.go', 'package h\nimport "testing"\nfunc TestOld(t *testing.T) {}\n')
+            base = commit('base')
+            # The slow init spends the slack between Go's whole-second -timeout
+            # and the cap, so the cap is truly gone when the head run ends.
+            write('h/h_test.go', 'package h\nimport ("testing"; "time")\n'
+                  'func init() { time.Sleep(3 * time.Second) }\n'
+                  'func TestOld(t *testing.T) {}\n'
+                  'func TestHangsAtHead(t *testing.T) { select {} }\n')
+            head = commit('head')
+            data = report(root, base, head, '--cap-seconds', '15', timeout=120)
+            self.assertNotIn('error', data)
+            row = {r['name']: r for r in data['tests']}['TestHangsAtHead']
+            self.assertEqual(row['classification'], 'timed_out')
+            self.assertFalse(row['evidence'])
+            self.assertTrue(data['capped'])
+
     def test_head_failure_cannot_spoil_sibling_evidence(self):
         # TestHeadFail fails at head and would hang on base code. It must not be
         # run on base code, so TestGood's evidence stands and the cap is untouched.

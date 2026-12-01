@@ -681,6 +681,15 @@ class CIWorkflowTopologyTest(unittest.TestCase):
         # recorded an incomplete run (its stage names what failed).
         step = next(s for s in workflow_jobs()['test-evidence-report']['steps']
                     if s.get('name') == 'Ensure incomplete report exists')
+        # The shell below is run with these values injected, so the workflow
+        # must bind each one the same way, or the injection proves nothing.
+        self.assertEqual(step['env'], {
+            'REPORT_OUTCOME': '${{ steps.report.outcome }}',
+            'MATRIX_VARIANT': '${{ matrix.variant }}',
+            'TAGS': '${{ matrix.tags }}',
+            'BASE_SHA': '${{ github.event.pull_request.base.sha }}',
+            'HEAD_SHA': '${{ github.event.pull_request.head.sha }}',
+        })
         script = ROOT / 'scripts' / 'ci_test_evidence.py'
         good = {'schema': 'test-evidence-report/v1', 'incomplete': False, 'tests': []}
         own = {'schema': 'test-evidence-report/v1', 'incomplete': True, 'stage': 'changed-tests'}

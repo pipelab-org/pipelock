@@ -20,6 +20,7 @@ import time
 from pathlib import Path
 
 SCHEMA = 'test-evidence-report/v1'
+BROKEN = 'does-not-build'
 TIMEOUT_PANIC = 'panic: test timed out after'
 TEST_FUNC = re.compile(r'^func (Test\w*)\(', re.MULTILINE)
 RESTORE_EXCLUDES = [':(exclude,glob)**/*_test.go', ':(exclude,glob)**/testdata/**', ':(exclude,glob)**/testdata']
@@ -32,7 +33,7 @@ def ignored(parts):
 
 def test_name(name):
     """A Go test function: Test, or Test followed by a non-lowercase rune."""
-    return name == 'Test' or not name[4].islower()
+    return name != 'TestMain' and (name == 'Test' or not name[4].islower())
 
 
 def main():
@@ -98,18 +99,22 @@ def main():
         when the build includes no Go files of the package (an enterprise-only
         package in the OSS build). Go decides; build constraints and file
         name suffixes are its rules, not ours."""
+        if remaining() <= 0:
+            report['capped'] = True
+            return BROKEN  # never examined; the run below records the cap
         cmd = ['go', 'test', '-list', '.*']
         if args.tags:
             cmd += ['-tags', args.tags]
         cmd.append(package)
         rc, out, err = bounded(cmd, cwd=tree)
         if rc is None:
-            raise subprocess.TimeoutExpired(cmd, args.cap_seconds)
+            report['capped'] = True
+            return BROKEN
         if rc != 0:
             text = (out + err).decode('utf-8', 'replace')
             if 'build constraints exclude all Go files' in text or 'no Go files' in text:
                 return None
-            return set()  # does not build at head; the run below reports it
+            return BROKEN  # does not build at head; the run below reports it
         return {line for line in out.decode('utf-8', 'replace').splitlines() if line.startswith('Test')}
 
     def tests_at(tree, package, names):
@@ -165,11 +170,13 @@ def main():
             for raw_name in diff.split(b'\0'):
                 name = os.fsdecode(raw_name)
                 parts = name.split('/')
-                if not name or ignored(parts[:-1]) or parts[-1].startswith(('.', '_')):
+                if not name:
                     continue
                 if 'testdata' in parts:
+                    if ignored(parts[:parts.index('testdata')]):
+                        continue
                     dirs.add('/'.join(parts[:parts.index('testdata')]) or '.')
-                elif name.endswith('_test.go'):
+                elif name.endswith('_test.go') and not ignored(parts[:-1]) and not parts[-1].startswith(('.', '_')):
                     package_dir = str(Path(name).parent)
                     dirs.add(package_dir)
                     changed_files.setdefault(package_dir, []).append(name)
@@ -202,8 +209,10 @@ def main():
                                 continue  # deleted at head; its tests are in `removed`
                             text = source.read_text(encoding='utf-8', errors='replace')
                             names.update(n for n in TEST_FUNC.findall(text) if test_name(n))
-                        if built:
-                            names &= built  # a file this build excludes contributes nothing
+                        if built is not BROKEN:
+                            # A file this build excludes contributes nothing, even when
+                            # that leaves this build with no test here at all.
+                            names &= built
                         head_events, head_status = tests_at(headtree, package, names)
                         entry = dict(package=package, head=head_status, head_run=sorted(names))
                         if not names:
@@ -213,25 +222,31 @@ def main():
                             entry['unexamined'] = True
                         state[package] = dict(head=head_events, entry=entry)
                         report['packages'].append(entry)
-                    stage = 'restore-base-code'
-                    command(['git', 'restore', '--source=' + args.base, '--worktree', '--no-overlay', '--', '.'] + RESTORE_EXCLUDES, cwd=headtree)
-                    stage = 'changed-tests'
+                    # Only a test that passes at head can show anything by failing
+                    # on base code; the rest are classified from head alone.
                     for package, info in state.items():
-                        rows = [row for row in report['tests'] if row['package'] == package]
-                        # Only a test that passed at head can show anything on base code;
-                        # running the others there could only hang or spend the cap.
-                        passed = {row['name'] for row in rows if info['head'].get(row['name']) == 'pass'}
-                        events, status = tests_at(headtree, package, passed)
-                        info['entry']['hybrid'] = status
-                        for row in rows:
-                            at_head, action = info['head'].get(row['name']), events.get(row['name'])
+                        for row in report['tests']:
+                            if row['package'] != package:
+                                continue
+                            at_head = info['head'].get(row['name'])
                             if at_head != 'pass':
-                                # Only a test that passes at head can show anything
-                                # by failing on base code.
                                 classification = {'fail': 'fails_on_head', 'skip': 'skipped'}.get(at_head, 'unknown')
                                 if at_head in (None, 'run') and info['entry']['head'] == 'timed_out':
                                     classification = 'timed_out'
-                            elif status == 'timed_out' and action not in ('pass', 'skip'):
+                                row.update(classification=classification, evidence=False)
+                    stage = 'restore-base-code'
+                    if remaining() > 0:
+                        command(['git', 'restore', '--source=' + args.base, '--worktree', '--no-overlay', '--', '.'] + RESTORE_EXCLUDES, cwd=headtree)
+                    stage = 'changed-tests'
+                    for package, info in state.items():
+                        rows = [row for row in report['tests'] if row['package'] == package
+                                and info['head'].get(row['name']) == 'pass']
+                        # Running the others on base code could only hang or spend the cap.
+                        events, status = tests_at(headtree, package, {row['name'] for row in rows})
+                        info['entry']['hybrid'] = status
+                        for row in rows:
+                            action = events.get(row['name'])
+                            if status == 'timed_out' and action not in ('pass', 'skip'):
                                 # A run that timed out ends its tests with a failure
                                 # the test did not decide.
                                 classification = 'timed_out'
