@@ -133,6 +133,17 @@ jobs:
     timeout-minutes: 27
     permissions:
       contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - variant: oss
+            tags: ''
+          - variant: enterprise
+            tags: enterprise
+    env:
+      # Base and head must use setup-go's toolchain, without auto-upgrades.
+      GOTOOLCHAIN: local
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -142,22 +153,31 @@ jobs:
         with:
           go-version: '1.26'
           cache: false
+      - name: Download dependencies
+        timeout-minutes: 5
+        run: bash scripts/ci-retry.sh go mod download
       - name: Produce test evidence
         id: report
         timeout-minutes: 23
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          TAGS: ${{ matrix.tags }}
         run: |
-          set -euo pipefail
-          base=$(git merge-base "$BASE_SHA" "$HEAD_SHA")
-          python3 scripts/ci_test_evidence.py --base "$base" --head "$HEAD_SHA" --out test-evidence.json --summary test-evidence.md
-          cat test-evidence.md >> "$GITHUB_STEP_SUMMARY"
+          set -uo pipefail
+          base=$(git merge-base "$BASE_SHA" "$HEAD_SHA") || exit 1
+          # A failing report still writes its summary; publish it before exiting.
+          rc=0
+          python3 scripts/ci_test_evidence.py --base "$base" --head "$HEAD_SHA" --tags "$TAGS" \
+            --out test-evidence.json --summary test-evidence.md || rc=$?
+          if [ -f test-evidence.md ]; then cat test-evidence.md >> "$GITHUB_STEP_SUMMARY"; fi
+          exit "$rc"
       - name: Ensure incomplete report exists
         if: ${{ always() }}
         timeout-minutes: 1
         env:
           REPORT_OUTCOME: ${{ steps.report.outcome }}
+          MATRIX_VARIANT: ${{ matrix.variant }}
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: |
@@ -166,12 +186,13 @@ jobs:
           # Anything else becomes an incomplete record; nothing reads as clean.
           if ! python3 -c 'import json, os, sys; d = json.load(open("test-evidence.json")); sys.exit(0 if isinstance(d, dict) and d.get("schema") == "test-evidence-report/v1" and (os.environ["REPORT_OUTCOME"] == "success" or d.get("incomplete") is True) else 1)'; then
             python3 scripts/ci_test_evidence.py --base "$BASE_SHA" --head "$HEAD_SHA" --out test-evidence.json --write-incomplete --stage workflow
+            echo "Test evidence report (${MATRIX_VARIANT:-unknown} build) is incomplete: the report step did not produce a usable report." >> "${GITHUB_STEP_SUMMARY:-/dev/null}"
           fi
       - name: Upload test evidence
         if: ${{ always() }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: test-evidence-report
+          name: test-evidence-report-${{ matrix.variant }}
           path: test-evidence.json
           if-no-files-found: error
           retention-days: 7
@@ -219,6 +240,7 @@ jobs:
           persist-credentials: false
 
       - name: Detect changed test inputs
+        if: ${{ github.event_name == 'pull_request' }}
         continue-on-error: true
         id: evidence_paths
         env:
@@ -231,7 +253,7 @@ jobs:
           changed=false
           while IFS= read -r -d '' path; do
             case "$path" in
-              *_test.go|testdata/*|*/testdata/*) changed=true ;;
+              *_test.go|testdata|*/testdata|testdata/*|*/testdata/*) changed=true ;;
             esac
           done < "$RUNNER_TEMP/test-inputs"
           echo "changed=$changed" >> "$GITHUB_OUTPUT"

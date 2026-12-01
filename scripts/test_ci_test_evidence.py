@@ -15,19 +15,39 @@ SCRIPT = Path(__file__).with_name('ci_test_evidence.py')
 SELECTOR = Path(__file__).with_name('ci_changed_tests.go')
 
 
+def repo(root):
+    def run(*args):
+        return subprocess.check_output(args, cwd=root, text=True).strip()
+
+    def write(name, text):
+        target = root / name
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(text)
+
+    def commit(message):
+        run('git', 'add', '-A')
+        run('git', '-c', 'user.name=Test', '-c', 'user.email=test@example.test', 'commit', '-qm', message)
+        return run('git', 'rev-parse', 'HEAD')
+
+    run('git', 'init', '-q')
+    write('go.mod', 'module example.test/evidence\n\ngo 1.26\n')
+    return run, write, commit
+
+
+def report(root, base, head, *extra, timeout=300):
+    out = root / 'report.json'
+    subprocess.run(['python3', str(SCRIPT), '--base', base, '--head', head, '--out', str(out),
+                    '--selector', str(SELECTOR), *extra], cwd=root, timeout=timeout)
+    return json.loads(out.read_text())
+
+
 class EvidenceTest(unittest.TestCase):
     def test_comparison(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
-            def run(*args):
-                return subprocess.check_output(args, cwd=root, text=True).strip()
-            def write(name, text):
-                target = root / name
-                target.parent.mkdir(parents=True, exist_ok=True)
-                target.write_text(text)
-            run('git', 'init', '-q')
-            write('go.mod', 'module example.test/evidence\n\ngo 1.26\n')
+            run, write, _ = repo(root)
             write('p/code.go', 'package p\nfunc Value() int { return 0 }\n')
+            write('p/unrelated_test.go', 'package p\nimport "testing"\nfunc TestUnrelatedSkip(t *testing.T) { t.Skip("always") }\n')
             write('p/helper_test.go', 'package p\nimport "testing"\nfunc helper(t *testing.T) {}\n')
             write('p/value_test.go', '''package p
 import "testing"
@@ -35,8 +55,12 @@ func TestEvidence(t *testing.T) { if Value() != 0 { t.Fatal("bad") } }
 func TestRemoved(t *testing.T) {}
 func TestSub(t *testing.T) { t.Run("case", func(t *testing.T) {}) }
 func TestHelper(t *testing.T) { helper(t) }
+func TestHeadFails(t *testing.T) { t.Fatal("base") }
+func TestSkipAfterFailure(t *testing.T) { t.Fatal("base") }
+func TestLogsPanic(t *testing.T) { t.Log("panic: test timed out after 1s"); if Value() != 0 { t.Fatal("bad") } }
 ''')
             write('p/testdata/é.txt', 'base')
+            write('testdata/root.txt', 'base')
             write('p/testdata/other', 'base')
             os.symlink('other', root / 'p/testdata/link')
             run('git', 'add', '.')
@@ -50,8 +74,13 @@ func TestEvidence(t *testing.T) { if Value() != 1 { t.Fatal("bad") }; b, _ := os
 func TestPass(t *testing.T) { b, _ := os.ReadFile("testdata/link"); if string(b) != "head" { t.Fatal("fixture") } }
 func TestSub(t *testing.T) { t.Run("case", func(t *testing.T) { t.Skip("later") }) }
 func TestHelper(t *testing.T) { helper(t) }
+func TestHeadFails(t *testing.T) { t.Fatal("head") }
+func TestSkipAfterFailure(t *testing.T) { t.Skip("head") }
+func TestLogsPanic(t *testing.T) { t.Log("panic: test timed out after 1s"); if Value() != 1 { t.Fatal("bad") } }
 ''')
             write('p/testdata/é.txt', 'head')
+            write('testdata/root.txt', 'head')
+            write('_hidden/x_test.go', 'package hidden\nimport "testing"\nfunc TestHidden(t *testing.T) {}\n')
             write('p/norace_test.go', '//go:build !race\n\npackage p\nimport "testing"\nfunc TestOnlyNoRace(t *testing.T) {}\n')
             (root / 'p/testdata/link').unlink()
             os.symlink('é.txt', root / 'p/testdata/link')
@@ -66,10 +95,27 @@ func TestHelper(t *testing.T) { helper(t) }
             rows = {r['name']: r for r in data['tests']}
             self.assertEqual(rows['TestEvidence']['classification'], 'fails_on_base')
             self.assertTrue(rows['TestEvidence']['evidence'])
+            skipped = {r['name']: r for r in data['newly_skipped']}
+            self.assertEqual(skipped['TestSkipAfterFailure']['base_result'], 'fail')
+            self.assertEqual(rows['TestHeadFails']['classification'], 'fails_on_head')
+            self.assertFalse(rows['TestHeadFails']['evidence'])
+            # A test that only logs Go's timeout phrase is not a timeout.
+            self.assertEqual(rows['TestLogsPanic']['classification'], 'fails_on_base')
+            self.assertTrue(rows['TestLogsPanic']['evidence'])
+            self.assertFalse(data['capped'])
+            packages = {p['package']: p for p in data['packages']}
+            # Only tests in changed test files run; an unchanged skipping test does not.
+            self.assertNotIn('TestUnrelatedSkip', packages['./p']['head_run'])
+            self.assertNotIn('TestUnrelatedSkip', {r['name'] for r in data['newly_skipped']})
+            # A fixture directory with no Go package beside it is noted, not run;
+            # underscore directories are ignored as cmd/go ignores them.
+            self.assertEqual(packages['./.'], {'package': './.', 'observation': 'no_go_package'})
+            self.assertNotIn('./_hidden', packages)
             self.assertEqual(rows['TestPass']['classification'], 'passes_on_base')
             self.assertEqual(rows['TestOnlyNoRace']['classification'], 'passes_on_base')
             self.assertEqual(rows['TestBuild']['classification'], 'unknown')
-            self.assertEqual({r['name'] for r in data['newly_skipped']}, {'TestSub/case', 'TestHelper'})
+            self.assertEqual({r['name'] for r in data['newly_skipped']},
+                             {'TestSub/case', 'TestHelper', 'TestSkipAfterFailure'})
             self.assertIn('TestRemoved', {r['name'] for r in data['removed']})
             self.assertTrue(data['incomplete'])
             capped = root / 'capped.json'
@@ -87,23 +133,45 @@ func TestHelper(t *testing.T) { helper(t) }
             subprocess.run(['python3', str(SCRIPT), '--base', side, '--head', head,
                             '--out', str(divergent), '--selector', str(SELECTOR)], cwd=root, check=True)
             self.assertIn('TestOther', {r['name'] for r in json.loads(divergent.read_text())['removed']})
-            write('p/hang_test.go', 'package p\nimport "testing"\nfunc TestHang(t *testing.T) { select {} }\n')
-            run('git', 'add', 'p/hang_test.go')
-            run('git', '-c', 'user.name=Test', '-c', 'user.email=test@example.test', 'commit', '-qm', 'hang')
-            hung_head = run('git', 'rev-parse', 'HEAD')
-            capped = root / 'hang-report.json'
+
+    def test_hang_on_base_is_timed_out_not_evidence(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            _, write, commit = repo(root)
+            write('h/code.go', 'package h\nfunc Ready() bool { return false }\n')
+            write('h/h_test.go', 'package h\nimport "testing"\nfunc TestOld(t *testing.T) {}\n')
+            base = commit('base')
+            write('h/code.go', 'package h\nfunc Ready() bool { return true }\n')
+            write('h/h_test.go', 'package h\nimport "testing"\nfunc TestOld(t *testing.T) {}\n'
+                  'func TestWaits(t *testing.T) { if !Ready() { select {} } }\n')
+            head = commit('head')
             began = time.monotonic()
-            subprocess.run(['python3', str(SCRIPT), '--base', side, '--head', hung_head,
-                            '--out', str(capped), '--cap-seconds', '3', '--selector', str(SELECTOR)],
-                           cwd=root, timeout=90)
-            # The cap holds even when a hung test would run forever: Go's own
-            # -timeout and the report's kill both stop it well inside 90s.
-            self.assertLess(time.monotonic() - began, 60)
-            stopped = json.loads(capped.read_text())
-            self.assertTrue(stopped['capped'])
-            hang = {r['name']: r for r in stopped['tests']}['TestHang']
-            self.assertIn(hang['classification'], ('unknown', 'timed_out'))
-            self.assertFalse(hang['evidence'])
+            data = report(root, base, head, '--cap-seconds', '40', timeout=120)
+            self.assertLess(time.monotonic() - began, 90)
+            row = {r['name']: r for r in data['tests']}['TestWaits']
+            # It passed at head, so the run on base code was reached and hung there.
+            self.assertEqual({p['package']: p for p in data['packages']}['./h']['hybrid'], 'timed_out')
+            self.assertEqual(row['classification'], 'timed_out')
+            self.assertFalse(row['evidence'])
+            self.assertTrue(data['capped'])
+            self.assertTrue(data['incomplete'])
+
+    def test_enterprise_tests_need_the_enterprise_build(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            _, write, commit = repo(root)
+            write('e/code.go', 'package e\nfunc Value() int { return 0 }\n')
+            base = commit('base')
+            write('e/code.go', 'package e\nfunc Value() int { return 1 }\n')
+            write('e/e_test.go', '//go:build enterprise\n\npackage e\nimport "testing"\n'
+                  'func TestEnterprise(t *testing.T) { if Value() != 1 { t.Fatal("bad") } }\n')
+            head = commit('head')
+            oss = report(root, base, head)
+            self.assertNotIn('TestEnterprise', {r['name'] for r in oss['tests']})
+            enterprise = report(root, base, head, '--tags', 'enterprise')
+            row = {r['name']: r for r in enterprise['tests']}['TestEnterprise']
+            self.assertEqual(row['classification'], 'fails_on_base')
+            self.assertTrue(row['evidence'])
 
     def test_incomplete(self):
         with tempfile.TemporaryDirectory() as temp:

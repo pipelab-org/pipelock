@@ -642,6 +642,39 @@ class CIWorkflowTopologyTest(unittest.TestCase):
                 needs = [needs]
             self.assertNotIn('test-evidence-report', needs, name)
 
+    def test_evidence_report_covers_both_builds_and_publishes_failures(self):
+        jobs = workflow_jobs()
+        job = jobs['test-evidence-report']
+        self.assertEqual({(e['variant'], e['tags']) for e in job['strategy']['matrix']['include']},
+                         {('oss', ''), ('enterprise', 'enterprise')})
+        steps = {s.get('name'): s for s in job['steps']}
+        self.assertEqual(steps['Produce test evidence']['env']['TAGS'], '${{ matrix.tags }}')
+        detect = next(s for s in jobs['changed-files']['steps'] if s.get('id') == 'evidence_paths')
+        self.assertEqual(detect['if'], "${{ github.event_name == 'pull_request' }}")
+        with tempfile.TemporaryDirectory() as temp:
+            cwd = Path(temp)
+            # The detect step, as written, on a path named exactly testdata
+            # (a symlink to a fixture tree changes no file below it).
+            fake_git = cwd / 'bin' / 'git'
+            fake_git.parent.mkdir()
+            fake_git.write_text('#!/bin/sh\nif [ "$1" = merge-base ]; then echo base; else printf "p/testdata\\0"; fi\n')
+            fake_git.chmod(0o700)
+            out = cwd / 'out'
+            env = {'PATH': f'{fake_git.parent}:/usr/bin:/bin', 'BASE_SHA': 'b', 'HEAD_SHA': 'h',
+                   'RUNNER_TEMP': temp, 'GITHUB_OUTPUT': str(out)}
+            subprocess.run(['bash', '-c', detect['run']], cwd=cwd, env=env, check=True, timeout=60)
+            self.assertIn('changed=true', out.read_text(encoding='utf-8'))
+            # The report step, as written: a failing report still lands in the
+            # job summary, and the step keeps the failing exit status.
+            (cwd / 'scripts').mkdir()
+            (cwd / 'scripts' / 'ci_test_evidence.py').write_text(
+                'import sys\nopen("test-evidence.md", "w").write("partial summary\\n")\nsys.exit(1)\n')
+            summary = cwd / 'summary.md'
+            env.update(GITHUB_STEP_SUMMARY=str(summary), TAGS='enterprise')
+            result = subprocess.run(['bash', '-c', steps['Produce test evidence']['run']], cwd=cwd, env=env, timeout=60)
+            self.assertEqual(result.returncode, 1)
+            self.assertIn('partial summary', summary.read_text(encoding='utf-8'))
+
     def test_evidence_fallback_never_reads_as_clean(self):
         # Execute the workflow's fallback shell exactly as written. A report
         # survives only when the step succeeded, or when the script itself

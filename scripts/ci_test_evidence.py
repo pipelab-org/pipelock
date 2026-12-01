@@ -2,22 +2,41 @@
 # Copyright 2026 Pipelock contributors
 # SPDX-License-Identifier: Apache-2.0
 
-"""Produce bounded, report-only observations about changed Go tests."""
+"""Produce bounded, report-only observations about changed Go tests.
+
+Order: run the tests in changed test files at head, restore every non-test
+file to base in that head checkout and run the changed tests again (head tests
+on base code), then run base only for tests that skipped at head. Every go test
+run is filtered with -run; no package is run whole.
+"""
 import argparse
 import json
 import os
-import signal
-from pathlib import Path
 import re
+import signal
 import subprocess
 import tempfile
 import time
+from pathlib import Path
 
-START = time.monotonic()
 SCHEMA = 'test-evidence-report/v1'
+TIMEOUT_PANIC = 'panic: test timed out after'
+TEST_FUNC = re.compile(r'^func (Test\w*)\(', re.MULTILINE)
+RESTORE_EXCLUDES = [':(exclude,glob)**/*_test.go', ':(exclude,glob)**/testdata/**', ':(exclude,glob)**/testdata']
+
+
+def ignored(parts):
+    """Paths cmd/go skips during ./... walks: vendor, dot and underscore dirs."""
+    return any(p == 'vendor' or (p.startswith(('.', '_')) and p != '.') for p in parts)
+
+
+def test_name(name):
+    """A Go test function: Test, or Test followed by a non-lowercase rune."""
+    return name == 'Test' or not name[4].islower()
 
 
 def main():
+    start = time.monotonic()
     parser = argparse.ArgumentParser()
     parser.add_argument('--base', default='')
     parser.add_argument('--head', default='')
@@ -35,7 +54,7 @@ def main():
     worktrees = []
 
     def remaining():
-        return max(0, args.cap_seconds - (time.monotonic() - START))
+        return max(0, args.cap_seconds - (time.monotonic() - start))
 
     def bounded(cmd, cwd=None, grace=0.0):
         """Run cmd with output in files, not pipes, so a descendant that
@@ -47,7 +66,10 @@ def main():
             try:
                 rc = process.wait(timeout=remaining() + grace)
             except subprocess.TimeoutExpired:
-                os.killpg(process.pid, signal.SIGKILL)
+                try:
+                    os.killpg(process.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
                 try:
                     process.wait(timeout=5)
                 except subprocess.TimeoutExpired:
@@ -71,21 +93,23 @@ def main():
         result = command(['go', 'run', args.selector, '--base', base, '--head', head, '--tags', args.tags, '--no-race'])
         return json.loads(result.stdout)
 
-    def tests_at(tree, package, pattern=None):
+    def tests_at(tree, package, names):
+        """Run only the named top-level tests (their subtests included).
+        Returns per-test outcomes, keyed by full name, and a run status."""
+        if not names:
+            return {}, 'not_needed'
         if remaining() <= 0:
+            report['capped'] = True
             return {}, 'capped'
         # Go's own -timeout stops the test binary wherever it runs; the
-        # report's kill after a short grace is the backstop.
+        # report's kill after a short grace is the backstop. Both come from
+        # the cap, so either one means the cap was reached.
         cmd = ['go', 'test', '-json', '-count=1', '-timeout', f'{max(1, int(remaining()))}s']
         if args.tags:
             cmd += ['-tags', args.tags]
-        if pattern:
-            cmd += ['-run', pattern]
-        cmd.append(package)
+        cmd += ['-run', '^(' + '|'.join(re.escape(n) for n in sorted(names)) + ')$', package]
         returncode, raw, _ = bounded(cmd, cwd=tree, grace=10)
-        status = 'timed_out' if returncode is None or b'panic: test timed out' in raw else 'completed'
-        events = {}
-        build_failed = False
+        events, build_failed, go_timeout = {}, False, False
         for line in raw.splitlines():
             try:
                 event = json.loads(line)
@@ -94,11 +118,18 @@ def main():
             name, action = event.get('Test'), event.get('Action')
             if action == 'build-fail':
                 build_failed = True
+            # Go prints its timeout panic unindented; a test's own log line
+            # quoting the phrase is indented and does not count.
+            if action == 'output' and str(event.get('Output', '')).startswith(TIMEOUT_PANIC):
+                go_timeout = True
             if name and action in ('run', 'pass', 'fail', 'skip'):
                 events[name] = action
-        if status == 'completed' and (build_failed or returncode and 'fail' not in events.values()):
-            status = 'build_failed'
-        return events, status
+        if returncode is None or (returncode != 0 and go_timeout):
+            report['capped'] = True
+            return events, 'timed_out'
+        if build_failed or (returncode and 'fail' not in events.values()):
+            return events, 'build_failed'
+        return events, 'completed'
 
     try:
         if args.write_incomplete:
@@ -110,15 +141,21 @@ def main():
             reverse = selection(args.head, args.base)
             report['removed'] = [dict(package=x['package'], name=x['name'], file=x['file']) for x in reverse if x['new']]
             report['tests'] = [dict(package=x['package'], name=x['name'], file=x['file'], classification='unknown', evidence=False) for x in selected]
-            diff = command(['git', 'diff', '--name-only', '--no-renames', '-z', args.base, args.head]).stdout.decode().split('\0')
-            dirs = set()
-            for name in diff:
+            diff = command(['git', 'diff', '--name-only', '--no-renames', '-z', args.base, args.head]).stdout
+            changed_files, dirs = {}, set()
+            for raw_name in diff.split(b'\0'):
+                name = os.fsdecode(raw_name)
                 parts = name.split('/')
-                if name.endswith('_test.go') and 'testdata' not in parts:
-                    dirs.add(str(Path(name).parent))
-                elif 'testdata' in parts:
+                if not name or ignored(parts[:-1]) or parts[-1].startswith(('.', '_')):
+                    continue
+                if 'testdata' in parts:
                     dirs.add('/'.join(parts[:parts.index('testdata')]) or '.')
-            packages = sorted('./' + d for d in dirs)
+                elif name.endswith('_test.go'):
+                    package_dir = str(Path(name).parent)
+                    dirs.add(package_dir)
+                    changed_files.setdefault(package_dir, []).append(name)
+            for row in report['tests']:
+                dirs.add(row['package'].removeprefix('./'))
             stage = 'worktrees'
             with tempfile.TemporaryDirectory(prefix='test-evidence-') as temp:
                 headtree, basetree = str(Path(temp) / 'head'), str(Path(temp) / 'base')
@@ -126,60 +163,109 @@ def main():
                     for tree, ref in ((headtree, args.head), (basetree, args.base)):
                         command(['git', 'worktree', 'add', '--detach', tree, ref])
                         worktrees.append(tree)
-                    stage = 'head-and-base-tests'
-                    for package in packages:
-                        he, hs = tests_at(headtree, package)
-                        skips = [name for name, action in he.items() if action == 'skip']
-                        be, bs = tests_at(basetree, package) if skips else ({}, 'not_needed')
-                        for name in skips:
-                            if be.get(name) == 'pass':
-                                report['newly_skipped'].append(dict(package=package, name=name))
-                        report['packages'].append(dict(package=package, head=hs, base=bs,
-                                                       unresolved_skips=[n for n in skips if n not in be]))
-                    stage = 'restore-base-code'
-                    command(['git', 'restore', '--source=' + args.base, '--worktree', '--no-overlay', '--', '.',
-                             ':(exclude,glob)**/*_test.go', ':(exclude,glob)**/testdata/**', ':(exclude,glob)**/testdata'], cwd=headtree)
-                    stage = 'changed-tests'
-                    for package in packages:
-                        rows = [row for row in report['tests'] if row['package'] == package]
-                        if not rows:
+                    stage = 'head-tests'
+                    state = {}
+                    for package_dir in sorted(dirs):
+                        package = './' + package_dir  # the selector's form, ./. for the root
+                        if not any(p.suffix == '.go' for p in Path(headtree, package_dir).glob('*.go')):
+                            # A fixture directory with no Go package beside it (a
+                            # repository-level testdata/) has nothing to run.
+                            report['packages'].append(dict(package=package, observation='no_go_package'))
                             continue
-                        pattern = '^(' + '|'.join(re.escape(row['name']) for row in rows) + ')$'
-                        events, status = tests_at(headtree, package, pattern)
+                        names = {row['name'] for row in report['tests'] if row['package'] == package}
+                        for name in changed_files.get(package_dir, []):
+                            source = Path(headtree, name)
+                            if not source.is_file():
+                                continue  # deleted at head; its tests are in `removed`
+                            text = source.read_text(encoding='utf-8', errors='replace')
+                            names.update(n for n in TEST_FUNC.findall(text) if test_name(n))
+                        head_events, head_status = tests_at(headtree, package, names)
+                        state[package] = dict(head=head_events, entry=dict(
+                            package=package, head=head_status, head_run=sorted(names)))
+                        report['packages'].append(state[package]['entry'])
+                    stage = 'restore-base-code'
+                    command(['git', 'restore', '--source=' + args.base, '--worktree', '--no-overlay', '--', '.'] + RESTORE_EXCLUDES, cwd=headtree)
+                    stage = 'changed-tests'
+                    for package, info in state.items():
+                        rows = [row for row in report['tests'] if row['package'] == package]
+                        events, status = tests_at(headtree, package, {row['name'] for row in rows})
+                        info['entry']['hybrid'] = status
                         for row in rows:
-                            action = events.get(row['name'])
-                            classification = {'fail': 'fails_on_base', 'pass': 'passes_on_base', 'skip': 'skipped'}.get(action, 'unknown')
-                            # A run that timed out ends its tests with a failure the test
-                            # did not decide; only a finished pass or skip still stands.
-                            if status == 'timed_out' and action not in ('pass', 'skip'):
+                            at_head, action = info['head'].get(row['name']), events.get(row['name'])
+                            if at_head != 'pass':
+                                # Only a test that passes at head can show anything
+                                # by failing on base code.
+                                classification = {'fail': 'fails_on_head', 'skip': 'skipped'}.get(at_head, 'unknown')
+                            elif status == 'timed_out' and action not in ('pass', 'skip'):
+                                # A run that timed out ends its tests with a failure
+                                # the test did not decide.
                                 classification = 'timed_out'
+                            else:
+                                classification = {'fail': 'fails_on_base', 'pass': 'passes_on_base', 'skip': 'skipped'}.get(action, 'unknown')
                             row.update(classification=classification, evidence=classification == 'fails_on_base')
-                        next(p for p in report['packages'] if p['package'] == package)['hybrid'] = status
+                    stage = 'base-skips'
+                    for package, info in state.items():
+                        skips = sorted(n for n, a in info['head'].items() if a == 'skip')
+                        base_events, base_status = tests_at(basetree, package, {n.split('/')[0] for n in skips})
+                        info['entry']['base'] = base_status
+                        for name in skips:
+                            if base_events.get(name) in ('pass', 'fail'):
+                                report['newly_skipped'].append(dict(package=package, name=name, base_result=base_events[name]))
+                        info['entry']['unresolved_skips'] = [n for n in skips if n not in base_events]
                 finally:
                     for tree in reversed(worktrees):
-                        subprocess.run(['git', 'worktree', 'remove', '--force', tree], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True)
-            report['capped'] = remaining() <= 0
-            report['incomplete'] = report['capped'] or any(r['classification'] in ('unknown', 'timed_out') for r in report['tests']) or any(p['head'] != 'completed' or p['base'] not in ('completed', 'not_needed') or p.get('hybrid', 'completed') != 'completed' or p['unresolved_skips'] for p in report['packages'])
+                        try:
+                            subprocess.run(['git', 'worktree', 'remove', '--force', tree], stdout=subprocess.DEVNULL,
+                                           stderr=subprocess.DEVNULL, timeout=60)
+                        except Exception:  # cleanup never masks the original outcome
+                            pass
+            report['capped'] = report['capped'] or remaining() <= 0
+            report['incomplete'] = report['capped'] or any(
+                r['classification'] in ('unknown', 'timed_out') for r in report['tests']) or any(
+                'observation' not in p and (p['head'] not in ('completed', 'not_needed')
+                                            or p.get('hybrid') not in ('completed', 'not_needed')
+                                            or p.get('base') not in ('completed', 'not_needed')
+                                            or p.get('unresolved_skips')) for p in report['packages'])
     except Exception as exc:
         report.update(incomplete=True, stage=stage, error=str(exc))
         if isinstance(exc, subprocess.TimeoutExpired):
             report['capped'] = True
     Path(args.out).write_text(json.dumps(report, indent=2) + '\n')
     if args.summary:
-        lines = ['## Test evidence report', '',
-                 'Only a test that ran and failed on base code is evidence. A pass, skip, build failure, timeout, or unknown is not evidence. This report is informational.', '',
-                 f"Incomplete: {report['incomplete']}; capped: {report['capped']}.", '']
-        for title, key in (('Changed tests', 'tests'), ('Newly skipped', 'newly_skipped'), ('Removed', 'removed')):
-            lines += ['### ' + title, '']
-            for row in report[key]:
-                description = row.get('classification', '')
-                label = (row['package'] + ' / ' + row['name']).replace('\n', ' ').replace('`', "'")
-                lines.append(f'- `{label}` {description}')
-            if not report[key]:
-                lines.append('- None observed.')
-            lines.append('')
-        Path(args.summary).write_text('\n'.join(lines))
+        Path(args.summary).write_text(summary(report))
     return 1 if 'error' in report else 0
+
+
+def summary(report):
+    def label(row):
+        return '`' + (row['package'] + ' / ' + row['name']).replace('\n', ' ').replace('`', "'") + '`'
+    lines = [f"## Test evidence report ({report['tags'] or 'oss'} build)", '',
+             'Only a test that passes at head and fails on base code is evidence. A pass, skip, failure at head, '
+             'build failure, timeout, or unknown is not evidence. This report is informational and does not gate merging.', '',
+             f"Incomplete: {report['incomplete']}; capped: {report['capped']}."]
+    if report.get('stage') and report['incomplete']:
+        lines.append(f"Stopped at stage `{report['stage']}`: {report.get('error', 'no detail recorded')}".replace('\n', ' '))
+    lines.append('')
+    sections = (('Changed tests', 'tests', lambda r: r['classification']),
+                ('Skipped at head, ran at base', 'newly_skipped', lambda r: 'base: ' + r['base_result']),
+                ('Removed', 'removed', lambda r: ''))
+    for title, key, describe in sections:
+        lines += ['### ' + title, '']
+        lines += [f'- {label(r)} {describe(r)}'.rstrip() for r in report[key]] or ['- None observed.']
+        lines.append('')
+    notes = []
+    for p in report['packages']:
+        if 'observation' in p:
+            notes.append(f"- `{p['package']}`: {p['observation']}")
+            continue
+        runs = [f'{k}: {p.get(k)}' for k in ('head', 'hybrid', 'base') if p.get(k) not in ('completed', 'not_needed')]
+        if runs:
+            notes.append(f"- `{p['package']}`: " + ', '.join(runs))
+        if p.get('unresolved_skips'):
+            notes.append(f"- `{p['package']}`: skipped at head, not observed at base: " + ', '.join(p['unresolved_skips']))
+    if notes:
+        lines += ['### Packages', ''] + notes + ['']
+    return '\n'.join(lines)
 
 
 if __name__ == '__main__':
