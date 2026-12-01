@@ -6145,7 +6145,7 @@ func (s *Scanner) checkEntropyWithContextAt(ctx context.Context, parsed *url.URL
 	if !skipPath {
 		// Only entropy is relieved for a path the same origin issued: the rest
 		// of the pipeline already ran or still runs on this URL.
-		entropy, blocked := s.pathEntropy(path)
+		entropy, blocked := s.requestPathEntropy(path, nil)
 		if blocked && issuerPathAllowed(ctx, parsed.EscapedPath()) {
 			blocked = false
 			relieved = true
@@ -6153,7 +6153,7 @@ func (s *Scanner) checkEntropyWithContextAt(ctx context.Context, parsed *url.URL
 		if blocked {
 			// Rescore without the segments the origin issued as object IDs;
 			// any other high-entropy segment still blocks.
-			entropy, blocked = s.pathEntropySkipping(path, func(segment string) bool {
+			entropy, blocked = s.requestPathEntropy(path, func(segment string) bool {
 				allowed := issuerSegmentAllowed(ctx, segment)
 				relieved = relieved || allowed
 				return allowed
