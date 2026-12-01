@@ -156,7 +156,7 @@ See [docs/benchmarks.md](docs/benchmarks.md) for methodology and results.
 
 ## Python dependencies
 
-Python is used across repository tooling and verification (`scripts/`, `sdk/verifiers/python/`, `examples/`, `test/`, `internal/`, and `testdata/python_verifier_fixture/`). Hash-pinned `requirements*.txt` lockfiles are maintained at `.github/requirements-scripts-test.txt`, `sdk/verifiers/python/requirements.txt`, and `testdata/python_verifier_fixture/requirements.txt`.
+Python is used across repository tooling and verification (`scripts/`, `sdk/verifiers/python/`, `sdk/conformance/`, `examples/`, `test/`, `internal/`, and `testdata/python_verifier_fixture/`). Hash-pinned `requirements*.txt` lockfiles are maintained at `.github/requirements-scripts-test.txt`, `sdk/verifiers/python/requirements.txt`, `sdk/conformance/pyverify-requirements.txt`, and `testdata/python_verifier_fixture/requirements.txt`.
 
 Generated Python lockfiles (`requirements*.txt`) use exact `==` versions and `--hash` entries. Source manifests (`requirements*.in`) may use version ranges; generated lockfiles may not use `>=`, `<=`, `~=`, `>`, `<`, or `===`.
 
@@ -233,7 +233,7 @@ configs/               7 preset config files (balanced, strict, audit, claude-co
 docs/                  Guides, OWASP mapping, comparison
 ```
 
-Go unit and integration tests live alongside their packages (`*_test.go`) with package-local `testdata/` fixtures. See [Project Structure in README.md](README.md#project-structure) for the other top-level directories (`sdk/`, `schemas/`, `charts/`, `examples/`, `deploy/`, `bench/`, `benchmark/`, `test/`, `testdata/`, `tests/`, `scripts/`, `tools/`).
+Go unit and integration tests live alongside their packages (`*_test.go`) with package-local `testdata/` fixtures. Other top-level directories include `sdk/` (reference verifiers and conformance vectors), `schemas/`, `charts/`, `examples/`, `deploy/`, `bench/` (in-repo overhead harness), `benchmark/` (Gauntlet CI pins), `test/` (manual integration/conformance rigs), `testdata/` (Python golden-vector fixture), `tests/` (standalone WebSocket probe helper), `scripts/`, and `tools/`.
 
 ## Architecture
 

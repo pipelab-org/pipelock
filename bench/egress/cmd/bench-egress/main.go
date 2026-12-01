@@ -105,7 +105,29 @@ func run() error {
 	return runWithContext(ctx, f)
 }
 
+func validateFlags(f flags) error {
+	if f.iterations < 0 {
+		return fmt.Errorf("invalid --iterations %d: must be >= 0", f.iterations)
+	}
+	if f.warmup < 0 {
+		return fmt.Errorf("invalid --warmup %d: must be >= 0", f.warmup)
+	}
+	if f.coldStartIter < 0 {
+		return fmt.Errorf("invalid --coldstart-iterations %d: must be >= 0", f.coldStartIter)
+	}
+	if f.memoryDuration < 0 {
+		return fmt.Errorf("invalid --memory-duration %s: must be >= 0", f.memoryDuration)
+	}
+	if f.memoryInterval < 0 || (f.memoryDuration > 0 && f.memoryInterval <= 0) {
+		return fmt.Errorf("invalid --memory-interval %s: must be > 0", f.memoryInterval)
+	}
+	return nil
+}
+
 func runWithContext(ctx context.Context, f flags) error {
+	if err := validateFlags(f); err != nil {
+		return err
+	}
 	// Validate inputs early so we don't waste minutes before failing.
 	if _, err := os.Stat(f.pipelockBinary); err != nil {
 		return fmt.Errorf("pipelock binary %q: %w", f.pipelockBinary, err)
@@ -208,44 +230,59 @@ func runWithContext(ctx context.Context, f flags) error {
 	}
 	report.ColdStart = harness.RunColdStart(ctx, csCfg)
 
+	return finalizeReport(ctx, f, report)
+}
+
+func finalizeReport(ctx context.Context, f flags, report *Report) error {
 	// Refuse to overwrite an existing valid report if the run was canceled or
-	// any measurement phase failed.
-	if err := checkReportErrors(ctx, report); err != nil {
+	// any measurement phase failed or produced zero expected samples.
+	if err := checkReportErrors(ctx, f, report); err != nil {
 		return err
 	}
 
 	// Phase 3: emit JSON atomically.
 	report.FinishedAt = time.Now().UTC().Format(time.RFC3339)
-	if err := writeJSON(f.output, report); err != nil {
+	if err := writeJSON(ctx, f.output, report); err != nil {
 		return fmt.Errorf("write json: %w", err)
 	}
 	_, _ = fmt.Fprintf(os.Stderr, "[bench-egress] wrote %s\n", f.output)
 	return nil
 }
 
-func checkReportErrors(ctx context.Context, r *Report) error {
+func checkReportErrors(ctx context.Context, f flags, r *Report) error {
 	if err := ctx.Err(); err != nil {
 		return fmt.Errorf("benchmark canceled: %w", err)
 	}
 	var errs []string
 	for _, entry := range []struct {
 		name string
-		err  string
+		res  harness.TransportResult
 	}{
-		{"http", r.Latency.HTTP.Error},
-		{"sse", r.Latency.SSE.Error},
-		{"toolchain", r.Latency.Toolchain.Error},
-		{"websocket", r.Latency.WebSocket.Error},
-		{"mcp_stdio", r.Latency.MCPStdio.Error},
-		{"memory", r.Memory.Error},
+		{"http", r.Latency.HTTP},
+		{"sse", r.Latency.SSE},
+		{"toolchain", r.Latency.Toolchain},
+		{"websocket", r.Latency.WebSocket},
+		{"mcp_stdio", r.Latency.MCPStdio},
 	} {
-		if entry.err != "" {
-			errs = append(errs, fmt.Sprintf("%s: %s", entry.name, entry.err))
+		if entry.res.Error != "" {
+			errs = append(errs, fmt.Sprintf("%s: %s", entry.name, entry.res.Error))
+		} else if f.iterations > 0 && (entry.res.Direct.N == 0 || entry.res.Proxied.N == 0) {
+			errs = append(errs, fmt.Sprintf("%s: no samples collected", entry.name))
 		}
+	}
+	if r.Memory.Error != "" {
+		errs = append(errs, fmt.Sprintf("memory: %s", r.Memory.Error))
+	} else if f.memoryDuration > 0 && len(r.Memory.Samples) == 0 {
+		errs = append(errs, "memory: no samples collected")
+	}
+	if f.coldStartIter > 0 && len(r.ColdStart) == 0 {
+		errs = append(errs, "cold_start: no results collected")
 	}
 	for _, cs := range r.ColdStart {
 		if cs.Error != "" {
 			errs = append(errs, fmt.Sprintf("cold_start[%s]: %s", cs.Config, cs.Error))
+		} else if f.coldStartIter > 0 && (cs.ProcessStarted.N == 0 || cs.HealthReady.N == 0 || cs.FirstRequest.N == 0) {
+			errs = append(errs, fmt.Sprintf("cold_start[%s]: no samples collected", cs.Config))
 		}
 	}
 	if len(errs) > 0 {
@@ -545,14 +582,23 @@ func absOrSelf(p string) string {
 	return abs
 }
 
-func writeJSON(path string, r *Report) error {
-	clean := filepath.Clean(path)
-	dir := filepath.Dir(clean)
+func writeJSON(ctx context.Context, path string, r *Report) error {
+	target := filepath.Clean(path)
+	// Preserve existing symlinks (matching the previous OpenFile behavior) by
+	// resolving the link destination before atomic replacement.
+	if info, err := os.Lstat(target); err == nil && info.Mode()&os.ModeSymlink != 0 {
+		resolved, err := filepath.EvalSymlinks(target)
+		if err != nil {
+			return fmt.Errorf("resolve output symlink %q: %w", target, err)
+		}
+		target = filepath.Clean(resolved)
+	}
+	dir := filepath.Dir(target)
 	if err := os.MkdirAll(dir, 0o750); err != nil {
 		return err
 	}
-	// Write to a sibling temp file and rename so a mid-write failure never
-	// truncates a previously valid benchmark report.
+	// Write to a sibling temp file and rename so a mid-write failure or late
+	// cancellation never truncates a previously valid benchmark report.
 	tmp, err := os.CreateTemp(dir, ".bench-egress-*.tmp")
 	if err != nil {
 		return err
@@ -565,10 +611,6 @@ func writeJSON(path string, r *Report) error {
 		}
 	}()
 
-	if err := tmp.Chmod(0o600); err != nil {
-		_ = tmp.Close()
-		return err
-	}
 	enc := json.NewEncoder(tmp)
 	enc.SetIndent("", "  ")
 	if err := enc.Encode(r); err != nil {
@@ -582,7 +624,10 @@ func writeJSON(path string, r *Report) error {
 	if err := tmp.Close(); err != nil {
 		return err
 	}
-	if err := os.Rename(tmpPath, clean); err != nil {
+	if err := ctx.Err(); err != nil {
+		return fmt.Errorf("benchmark canceled before publishing report: %w", err)
+	}
+	if err := os.Rename(tmpPath, target); err != nil {
 		return err
 	}
 	keep = true

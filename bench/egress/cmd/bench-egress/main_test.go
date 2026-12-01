@@ -11,107 +11,97 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/luckyPipewrench/pipelock/bench/egress/harness"
 )
 
-func TestCheckReportErrors(t *testing.T) {
-	t.Parallel()
+func populatedReport() *Report {
+	sample := harness.TransportResult{
+		Direct:  harness.Stats{N: 1},
+		Proxied: harness.Stats{N: 1},
+	}
+	return &Report{
+		Latency: LatencyResults{
+			HTTP:      sample,
+			SSE:       sample,
+			Toolchain: sample,
+			WebSocket: sample,
+			MCPStdio:  sample,
+		},
+		Memory: harness.MemoryResult{
+			Samples: []harness.MemorySample{{RSSKB: 1024}},
+		},
+		ColdStart: []harness.ColdStartResult{
+			{
+				Config:         "minimal",
+				ProcessStarted: harness.Stats{N: 1},
+				HealthReady:    harness.Stats{N: 1},
+				FirstRequest:   harness.Stats{N: 1},
+			},
+		},
+	}
+}
 
-	canceledCtx, cancel := context.WithCancel(context.Background())
-	cancel()
+func TestValidateFlags(t *testing.T) {
+	t.Parallel()
 
 	tests := []struct {
 		name      string
-		ctx       context.Context
-		report    *Report
+		f         flags
 		wantErr   bool
 		wantSubst string
 	}{
 		{
-			name:   "clean report passes",
-			ctx:    context.Background(),
-			report: &Report{},
+			name: "valid quick flags",
+			f:    flags{iterations: 10, warmup: 2, coldStartIter: 1, memoryInterval: 10 * time.Second},
 		},
 		{
-			name:      "canceled context fails",
-			ctx:       canceledCtx,
-			report:    &Report{},
-			wantErr:   true,
-			wantSubst: "benchmark canceled",
+			name: "valid release flags",
+			f:    flags{iterations: 100, warmup: 10, coldStartIter: 3, memoryDuration: time.Minute, memoryInterval: 5 * time.Second},
 		},
 		{
-			name: "http error fails",
-			ctx:  context.Background(),
-			report: &Report{
-				Latency: LatencyResults{HTTP: harness.TransportResult{Error: "dial refused"}},
-			},
+			name:      "negative iterations",
+			f:         flags{iterations: -1, memoryInterval: time.Second},
 			wantErr:   true,
-			wantSubst: "http: dial refused",
+			wantSubst: "--iterations",
 		},
 		{
-			name: "sse error fails",
-			ctx:  context.Background(),
-			report: &Report{
-				Latency: LatencyResults{SSE: harness.TransportResult{Error: "stream broken"}},
-			},
+			name:      "negative warmup",
+			f:         flags{warmup: -1, memoryInterval: time.Second},
 			wantErr:   true,
-			wantSubst: "sse: stream broken",
+			wantSubst: "--warmup",
 		},
 		{
-			name: "toolchain error fails",
-			ctx:  context.Background(),
-			report: &Report{
-				Latency: LatencyResults{Toolchain: harness.TransportResult{Error: "bad status"}},
-			},
+			name:      "negative coldstart iterations",
+			f:         flags{coldStartIter: -1, memoryInterval: time.Second},
 			wantErr:   true,
-			wantSubst: "toolchain: bad status",
+			wantSubst: "--coldstart-iterations",
 		},
 		{
-			name: "websocket error fails",
-			ctx:  context.Background(),
-			report: &Report{
-				Latency: LatencyResults{WebSocket: harness.TransportResult{Error: "upgrade failed"}},
-			},
+			name:      "negative memory duration",
+			f:         flags{memoryDuration: -time.Second, memoryInterval: time.Second},
 			wantErr:   true,
-			wantSubst: "websocket: upgrade failed",
+			wantSubst: "--memory-duration",
 		},
 		{
-			name: "mcp_stdio error fails",
-			ctx:  context.Background(),
-			report: &Report{
-				Latency: LatencyResults{MCPStdio: harness.TransportResult{Error: "eof"}},
-			},
+			name:      "negative memory interval",
+			f:         flags{memoryInterval: -time.Second},
 			wantErr:   true,
-			wantSubst: "mcp_stdio: eof",
+			wantSubst: "--memory-interval",
 		},
 		{
-			name: "memory error fails",
-			ctx:  context.Background(),
-			report: &Report{
-				Memory: harness.MemoryResult{Error: "proc read failed"},
-			},
+			name:      "zero memory interval with memory enabled",
+			f:         flags{memoryDuration: time.Second, memoryInterval: 0},
 			wantErr:   true,
-			wantSubst: "memory: proc read failed",
-		},
-		{
-			name: "cold start error fails",
-			ctx:  context.Background(),
-			report: &Report{
-				ColdStart: []harness.ColdStartResult{
-					{Config: "minimal"},
-					{Config: "default", Error: "context canceled"},
-				},
-			},
-			wantErr:   true,
-			wantSubst: "cold_start[default]: context canceled",
+			wantSubst: "--memory-interval",
 		},
 	}
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			err := checkReportErrors(tc.ctx, tc.report)
+			err := validateFlags(tc.f)
 			if tc.wantErr {
 				if err == nil {
 					t.Fatalf("expected error containing %q, got nil", tc.wantSubst)
@@ -128,14 +118,219 @@ func TestCheckReportErrors(t *testing.T) {
 	}
 }
 
-func TestWriteJSON_AtomicAndPreservesExistingOnError(t *testing.T) {
+func TestCheckReportErrors(t *testing.T) {
+	t.Parallel()
+
+	canceledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	fullFlags := flags{
+		iterations:     1,
+		coldStartIter:  1,
+		memoryDuration: time.Second,
+		memoryInterval: time.Second,
+	}
+
+	tests := []struct {
+		name      string
+		ctx       context.Context
+		f         flags
+		report    *Report
+		wantErr   bool
+		wantSubst string
+	}{
+		{
+			name:   "clean populated report passes",
+			ctx:    context.Background(),
+			f:      fullFlags,
+			report: populatedReport(),
+		},
+		{
+			name:      "canceled context fails",
+			ctx:       canceledCtx,
+			f:         fullFlags,
+			report:    populatedReport(),
+			wantErr:   true,
+			wantSubst: "benchmark canceled",
+		},
+		{
+			name: "http error fails",
+			ctx:  context.Background(),
+			f:    flags{},
+			report: &Report{
+				Latency: LatencyResults{HTTP: harness.TransportResult{Error: "dial refused"}},
+			},
+			wantErr:   true,
+			wantSubst: "http: dial refused",
+		},
+		{
+			name: "sse error fails",
+			ctx:  context.Background(),
+			f:    flags{},
+			report: &Report{
+				Latency: LatencyResults{SSE: harness.TransportResult{Error: "stream broken"}},
+			},
+			wantErr:   true,
+			wantSubst: "sse: stream broken",
+		},
+		{
+			name: "toolchain error fails",
+			ctx:  context.Background(),
+			f:    flags{},
+			report: &Report{
+				Latency: LatencyResults{Toolchain: harness.TransportResult{Error: "bad status"}},
+			},
+			wantErr:   true,
+			wantSubst: "toolchain: bad status",
+		},
+		{
+			name: "websocket error fails",
+			ctx:  context.Background(),
+			f:    flags{},
+			report: &Report{
+				Latency: LatencyResults{WebSocket: harness.TransportResult{Error: "upgrade failed"}},
+			},
+			wantErr:   true,
+			wantSubst: "websocket: upgrade failed",
+		},
+		{
+			name: "mcp_stdio error fails",
+			ctx:  context.Background(),
+			f:    flags{},
+			report: &Report{
+				Latency: LatencyResults{MCPStdio: harness.TransportResult{Error: "eof"}},
+			},
+			wantErr:   true,
+			wantSubst: "mcp_stdio: eof",
+		},
+		{
+			name: "missing latency samples fail when iterations enabled",
+			ctx:  context.Background(),
+			f:    flags{iterations: 5},
+			report: func() *Report {
+				r := populatedReport()
+				r.Latency.HTTP.Proxied.N = 0
+				return r
+			}(),
+			wantErr:   true,
+			wantSubst: "http: no samples collected",
+		},
+		{
+			name: "memory error fails",
+			ctx:  context.Background(),
+			f:    flags{},
+			report: &Report{
+				Memory: harness.MemoryResult{Error: "proc read failed"},
+			},
+			wantErr:   true,
+			wantSubst: "memory: proc read failed",
+		},
+		{
+			name: "missing memory samples fail when memory enabled",
+			ctx:  context.Background(),
+			f:    fullFlags,
+			report: func() *Report {
+				r := populatedReport()
+				r.Memory.Samples = nil
+				return r
+			}(),
+			wantErr:   true,
+			wantSubst: "memory: no samples collected",
+		},
+		{
+			name: "cold start error fails",
+			ctx:  context.Background(),
+			f:    flags{},
+			report: &Report{
+				ColdStart: []harness.ColdStartResult{
+					{Config: "minimal"},
+					{Config: "default", Error: "context canceled"},
+				},
+			},
+			wantErr:   true,
+			wantSubst: "cold_start[default]: context canceled",
+		},
+		{
+			name: "empty cold start slice fails when cold start enabled",
+			ctx:  context.Background(),
+			f:    fullFlags,
+			report: func() *Report {
+				r := populatedReport()
+				r.ColdStart = nil
+				return r
+			}(),
+			wantErr:   true,
+			wantSubst: "cold_start: no results collected",
+		},
+		{
+			name: "zero cold start samples fail when cold start enabled",
+			ctx:  context.Background(),
+			f:    fullFlags,
+			report: func() *Report {
+				r := populatedReport()
+				r.ColdStart[0].FirstRequest.N = 0
+				return r
+			}(),
+			wantErr:   true,
+			wantSubst: "cold_start[minimal]: no samples collected",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			err := checkReportErrors(tc.ctx, tc.f, tc.report)
+			if tc.wantErr {
+				if err == nil {
+					t.Fatalf("expected error containing %q, got nil", tc.wantSubst)
+				}
+				if !strings.Contains(err.Error(), tc.wantSubst) {
+					t.Fatalf("error %q does not contain %q", err.Error(), tc.wantSubst)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+		})
+	}
+}
+
+func TestFinalizeReport_PreservesExistingOnError(t *testing.T) {
 	t.Parallel()
 
 	dir := t.TempDir()
 	outPath := filepath.Join(dir, "results.json")
+	sentinel := []byte("{\"bench_version\":\"0.1.0\",\"mode\":\"good-prior-run\"}\n")
+	if err := os.WriteFile(outPath, sentinel, 0o600); err != nil {
+		t.Fatalf("write sentinel: %v", err)
+	}
+
+	bad := populatedReport()
+	bad.Latency.HTTP.Error = "upstream reset"
+	err := finalizeReport(context.Background(), flags{output: outPath, iterations: 1, coldStartIter: 1}, bad)
+	if err == nil {
+		t.Fatal("expected finalizeReport error for failed measurement, got nil")
+	}
+
+	got, readErr := os.ReadFile(filepath.Clean(outPath))
+	if readErr != nil {
+		t.Fatalf("read %s: %v", outPath, readErr)
+	}
+	if string(got) != string(sentinel) {
+		t.Fatalf("existing output was overwritten on report error: got %q, want %q", got, sentinel)
+	}
+}
+
+func TestWriteJSON_AtomicAndPreservesExisting(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	outPath := filepath.Join(dir, "results.json")
+	ctx := context.Background()
 
 	first := &Report{BenchVersion: "0.1.0", Mode: "quick"}
-	if err := writeJSON(outPath, first); err != nil {
+	if err := writeJSON(ctx, outPath, first); err != nil {
 		t.Fatalf("first writeJSON: %v", err)
 	}
 	info, err := os.Stat(outPath)
@@ -147,7 +342,7 @@ func TestWriteJSON_AtomicAndPreservesExistingOnError(t *testing.T) {
 	}
 
 	second := &Report{BenchVersion: "0.1.0", Mode: "release"}
-	if err := writeJSON(outPath, second); err != nil {
+	if err := writeJSON(ctx, outPath, second); err != nil {
 		t.Fatalf("second writeJSON: %v", err)
 	}
 	raw, err := os.ReadFile(filepath.Clean(outPath))
@@ -171,13 +366,37 @@ func TestWriteJSON_AtomicAndPreservesExistingOnError(t *testing.T) {
 		t.Fatalf("unexpected directory entries: %v", entries)
 	}
 
+	// Canceled context must abort before renaming onto the existing good report.
+	canceledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	third := &Report{BenchVersion: "0.1.0", Mode: "canceled-run"}
+	if err := writeJSON(canceledCtx, outPath, third); !errors.Is(err, context.Canceled) {
+		t.Fatalf("writeJSON with canceled ctx = %v, want context.Canceled", err)
+	}
+	afterCancel, err := os.ReadFile(filepath.Clean(outPath))
+	if err != nil {
+		t.Fatalf("read after canceled write: %v", err)
+	}
+	if string(afterCancel) != string(raw) {
+		t.Fatalf("canceled writeJSON modified existing output: got %q, want %q", afterCancel, raw)
+	}
+	entries, err = os.ReadDir(dir)
+	if err != nil {
+		t.Fatalf("readdir after canceled write: %v", err)
+	}
+	for _, e := range entries {
+		if strings.HasPrefix(e.Name(), ".bench-egress-") {
+			t.Fatalf("leftover temp file after canceled write: %s", e.Name())
+		}
+	}
+
 	// Attempting to write onto a directory path fails on rename and must leave
 	// no leftover temp file in the parent directory.
 	dirTarget := filepath.Join(dir, "existing-dir")
 	if err := os.Mkdir(dirTarget, 0o750); err != nil {
 		t.Fatalf("mkdir: %v", err)
 	}
-	if err := writeJSON(dirTarget, second); err == nil {
+	if err := writeJSON(ctx, dirTarget, second); err == nil {
 		t.Fatal("expected error writing JSON onto directory path, got nil")
 	}
 	entries, err = os.ReadDir(dir)
@@ -191,16 +410,56 @@ func TestWriteJSON_AtomicAndPreservesExistingOnError(t *testing.T) {
 	}
 }
 
-func TestRunWithContext_PreservesExistingOutputOnCancel(t *testing.T) {
+func TestWriteJSON_PreservesSymlink(t *testing.T) {
 	t.Parallel()
 
 	dir := t.TempDir()
+	canonical := filepath.Join(dir, "canonical.json")
+	if err := os.WriteFile(canonical, []byte("{\"mode\":\"old\"}\n"), 0o600); err != nil {
+		t.Fatalf("write canonical: %v", err)
+	}
+	linkPath := filepath.Join(dir, "latest.json")
+	if err := os.Symlink(canonical, linkPath); err != nil {
+		t.Fatalf("symlink: %v", err)
+	}
+
+	if err := writeJSON(context.Background(), linkPath, &Report{BenchVersion: "0.1.0", Mode: "updated"}); err != nil {
+		t.Fatalf("writeJSON through symlink: %v", err)
+	}
+
+	linfo, err := os.Lstat(linkPath)
+	if err != nil {
+		t.Fatalf("lstat %s: %v", linkPath, err)
+	}
+	if linfo.Mode()&os.ModeSymlink == 0 {
+		t.Fatalf("expected %s to remain a symlink, got mode %v", linkPath, linfo.Mode())
+	}
+
+	raw, err := os.ReadFile(filepath.Clean(canonical))
+	if err != nil {
+		t.Fatalf("read canonical: %v", err)
+	}
+	var decoded Report
+	if err := json.Unmarshal(raw, &decoded); err != nil {
+		t.Fatalf("unmarshal canonical: %v", err)
+	}
+	if decoded.Mode != "updated" {
+		t.Fatalf("canonical mode = %q, want updated", decoded.Mode)
+	}
+}
+
+func TestRunWithContext_EarlyCancelDoesNotSpawnPipelock(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	marker := filepath.Join(dir, "pipelock-invoked")
 	binA := filepath.Join(dir, "pipelock")
 	binB := filepath.Join(dir, "mcpstdio")
-	if err := os.WriteFile(binA, []byte("#!/bin/sh\nexit 0\n"), 0o600); err != nil {
+	stub := "#!/bin/sh\necho spawned > \"" + marker + "\"\nexit 0\n"
+	if err := os.WriteFile(binA, []byte(stub), 0o700); err != nil { //nolint:gosec // executable test stub in TempDir
 		t.Fatalf("write stub binary: %v", err)
 	}
-	if err := os.WriteFile(binB, []byte("#!/bin/sh\nexit 0\n"), 0o600); err != nil {
+	if err := os.WriteFile(binB, []byte("#!/bin/sh\nexit 0\n"), 0o700); err != nil { //nolint:gosec // executable test stub in TempDir
 		t.Fatalf("write stub binary: %v", err)
 	}
 	cfgDir := filepath.Join(dir, "configs")
@@ -229,9 +488,13 @@ func TestRunWithContext_PreservesExistingOutputOnCancel(t *testing.T) {
 		output:         outPath,
 		iterations:     1,
 		coldStartIter:  1,
+		memoryInterval: time.Second,
 	})
 	if !errors.Is(err, context.Canceled) {
 		t.Fatalf("runWithContext error = %v, want context.Canceled", err)
+	}
+	if _, statErr := os.Stat(marker); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("pipelock stub should not have been spawned on canceled context (stat err = %v)", statErr)
 	}
 
 	got, readErr := os.ReadFile(filepath.Clean(outPath))
