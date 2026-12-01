@@ -53,7 +53,7 @@ test-runtime-critical:
 
 # Test shards mirror CI (scripts/ci_test_packages.py): the four heavy package
 # trees (proxy, scanner, mcp and cli/runtime, each split by measured test time
-# into sub-shards) plus three balanced rest shards. Their union is the same test set as
+# into sub-shards) plus eight balanced rest shards. Their union is the same test set as
 # `make test`. The proxy sub-shards run their two packages sequentially to match
 # CI's peak-memory cap. Use these to reproduce one CI shard locally, or
 # to run the full suite in scoped chunks instead of the single monolithic
@@ -193,7 +193,7 @@ fuzz:
 	@python3 scripts/fuzz-targets.py
 
 stats: ## Print canonical stats
-	@go test -race -count=1 -run TestCanonicalStats -v ./internal/config/ 2>&1 | grep -E 'DLP patterns|Response patterns|Chain patterns|Preset files|Direct deps|PASS|FAIL|---'
+	@bash -c 'out="$$(go test -race -count=1 -run "^TestCanonicalStats$$" -v ./internal/config/ 2>&1)"; status=$$?; if [ "$$status" -ne 0 ]; then printf "%s\n" "$$out" >&2; exit "$$status"; fi; if ! printf "%s\n" "$$out" | grep -q -- "--- PASS: TestCanonicalStats" || ! printf "%s\n" "$$out" | grep -q "DLP patterns:"; then printf "%s\n" "$$out" >&2; echo "stats: TestCanonicalStats did not produce expected output" >&2; exit 1; fi; printf "%s\n" "$$out" | grep -E "DLP patterns|Response patterns|Chain patterns|Preset files|Direct deps|PASS|FAIL|---"'
 
 docs-check: ## Check public docs, release surfaces and local links
 	@./scripts/docs-check.sh

@@ -2,12 +2,18 @@
 # Copyright 2026 Pipelock contributors
 # SPDX-License-Identifier: Apache-2.0
 
-"""Cross-implementation verifier for v2.4 learn-and-lock golden vectors.
+"""Cross-implementation Python verifier fixture for Go-emitted golden vectors.
 
-Loads each Go-emitted golden fixture, independently recomputes the JCS
-preimage in Python, and verifies the Ed25519 PureEdDSA signature against
-the RFC 8032 test public key. Proves byte-identical canonicalization
+Loads each Go-emitted golden fixture (contract, manifest, tombstone, key
+roster, verification metadata, and evidence receipt), independently recomputes
+the JCS preimage in Python, and verifies the Ed25519 PureEdDSA signature
+against the RFC 8032 test public key. Proves byte-identical canonicalization
 between the Go and Python implementations.
+
+This script is a test fixture executed by
+internal/contract/python_roundtrip_test.go. The in-repo AARP conformance
+reference lives under sdk/verifiers/python/, and the published user-facing
+Python verifier package is pipelock-verify on PyPI.
 
 Usage:
     python3 verify.py <golden-dir>

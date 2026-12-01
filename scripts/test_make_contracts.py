@@ -125,5 +125,136 @@ class TidyContract(unittest.TestCase):
             self.assertEqual((root / "go.sum").read_bytes(), before_sum)
 
 
+class StatsContract(unittest.TestCase):
+    def _run_stats(self, go_script: str) -> subprocess.CompletedProcess[str]:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = (ROOT / "Makefile").read_text(encoding="utf-8")
+            target = re.search(r"(?m)^stats:.*\n(?:\t.*\n)+", source)
+            self.assertIsNotNone(target)
+            (root / "Makefile").write_text(target.group(), encoding="utf-8")
+            bin_dir = root / "bin"
+            bin_dir.mkdir()
+            fake_go = bin_dir / "go"
+            fake_go.write_text(go_script, encoding="utf-8")
+            fake_go.chmod(0o755)
+            env = {**os.environ, "PATH": f"{bin_dir}:{os.environ['PATH']}"}
+            return subprocess.run(
+                ["make", "stats"],
+                cwd=root,
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+
+    def test_stats_propagates_go_test_failure(self):
+        result = self._run_stats(
+            "#!/bin/sh\necho '--- FAIL: TestCanonicalStats (0.00s)'\necho 'FAIL'\nexit 1\n"
+        )
+        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("FAIL", result.stdout + result.stderr)
+
+    def test_stats_preserves_unmatched_startup_error(self):
+        result = self._run_stats(
+            "#!/bin/sh\necho 'build failed: syntax error in package' >&2\nexit 2\n"
+        )
+        self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+        self.assertIn("build failed: syntax error in package", result.stderr)
+
+    def test_stats_rejects_bare_pass_without_stats_output(self):
+        result = self._run_stats(
+            "#!/bin/sh\necho 'testing: warning: no tests to run'\necho 'PASS'\nexit 0\n"
+        )
+        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("did not produce expected output", result.stderr)
+
+    def test_stats_succeeds_and_filters_expected_lines(self):
+        result = self._run_stats(
+            "#!/bin/sh\necho 'noise line'\necho 'DLP patterns: 74'\necho '--- PASS: TestCanonicalStats (0.00s)'\necho 'PASS'\nexit 0\n"
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("DLP patterns: 74", result.stdout)
+        self.assertNotIn("noise line", result.stdout)
+
+
+class BenchEgressWrapperContract(unittest.TestCase):
+    def _run_wrapper(self, args: list[str], bench_exit: int = 0):
+        script_src = (ROOT / "bench" / "egress" / "run-all.sh").read_text(encoding="utf-8")
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            script = root / "bench" / "egress" / "run-all.sh"
+            script.parent.mkdir(parents=True)
+            script.write_text(script_src, encoding="utf-8")
+            script.chmod(0o755)
+            sentinel = b"sentinel-make-build-binary"
+            (root / "pipelock").write_bytes(sentinel)
+
+            log_path = root / "invocations.log"
+            bin_dir = root / "bin"
+            bin_dir.mkdir()
+            fake_go = bin_dir / "go"
+            fake_go.write_text(
+                f"""#!/usr/bin/env bash
+set -euo pipefail
+out=""
+while [[ $# -gt 0 ]]; do
+  if [[ "$1" == "-o" ]]; then
+    out="$2"
+    shift 2
+    continue
+  fi
+  shift
+done
+printf 'go-build:%s\\n' "$out" >> "{log_path}"
+cat > "$out" <<'EOF'
+#!/usr/bin/env bash
+printf 'bench-args:%s\\n' "$*" >> "{log_path}"
+exit {bench_exit}
+EOF
+chmod +x "$out"
+""",
+                encoding="utf-8",
+            )
+            fake_go.chmod(0o755)
+            env = {**os.environ, "PATH": f"{bin_dir}:{os.environ['PATH']}"}
+            resolved_args = [a.replace("{ROOT}", str(root)) for a in args]
+            result = subprocess.run(
+                ["bash", str(script), *resolved_args],
+                cwd=root,
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            self.assertEqual((root / "pipelock").read_bytes(), sentinel)
+            self.assertFalse((root / "bench-egress").exists())
+            self.assertFalse((root / "bench-mcpstdio").exists())
+            logged = log_path.read_text(encoding="utf-8").splitlines() if log_path.exists() else []
+            built_paths = [line.removeprefix("go-build:") for line in logged if line.startswith("go-build:")]
+            for built in built_paths:
+                self.assertFalse(Path(built).exists(), f"temp binary not cleaned up: {built}")
+            return result, built_paths
+
+    def test_run_all_builds_outside_repo_root_and_cleans_up(self):
+        result, built_paths = self._run_wrapper(["--output", "{ROOT}/out.json"], bench_exit=0)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(len(built_paths), 3)
+        self.assertIn("results written to", result.stdout)
+
+    def test_run_all_propagates_failure_and_cleans_up(self):
+        result, built_paths = self._run_wrapper(["--output", "{ROOT}/out.json"], bench_exit=7)
+        self.assertEqual(result.returncode, 7, result.stdout + result.stderr)
+        self.assertEqual(len(built_paths), 3)
+        self.assertNotIn("results written to", result.stdout)
+
+    def test_run_all_rejects_empty_or_option_output_before_building(self):
+        for bad_args in (["--output"], ["--output", ""], ["--output", "--release"]):
+            with self.subTest(args=bad_args):
+                result, built_paths = self._run_wrapper(bad_args)
+                self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertEqual(built_paths, [])
+
+
 if __name__ == "__main__":
     unittest.main()

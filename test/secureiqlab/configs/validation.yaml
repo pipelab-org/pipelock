@@ -1,13 +1,14 @@
 # Pipelock config — SecureIQLab AI Security CyberRisk Validation
 #
-# Maximum security posture. Every scanning feature enabled, action: block.
-# Emission to log-collector for evidence capture.
+# Balanced-mode validation profile with blocking scanners enabled, advisory
+# warnings for entropy-budget crossings and behavioral-baseline deviations, and
+# webhook emission to log-collector for evidence capture.
 #
 # This config is used during SecureIQLab's independent validation testing.
 # Results published at Black Hat USA 2026.
 
 version: 1
-mode: enforce
+mode: balanced
 
 # ── Forward Proxy ─────────────────────────────────────────────
 # SOCx platform sends traffic through this via HTTPS_PROXY=http://pipelock:8888
@@ -74,7 +75,7 @@ tls_interception:
   max_response_bytes: 5242880
 
 # ── DLP (Data Loss Prevention) ────────────────────────────────
-# All 46 default patterns + validators. Env scanning disabled (avoids
+# Built-in default DLP patterns + validators. Env scanning disabled (avoids
 # false positives on container environment variables in the test harness).
 dlp:
   include_defaults: true
@@ -94,7 +95,7 @@ canary_tokens:
       value: "sk-canary-4eC39HqLyjWDarjtT1zdp7dc"
 
 # ── Response / Injection Scanning ─────────────────────────────
-# All default patterns (23 patterns, 6-pass normalization).
+# Built-in default prompt-injection patterns and normalization.
 response_scanning:
   enabled: true
   action: block

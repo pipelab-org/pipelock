@@ -21,7 +21,7 @@
 #   7. Run `pipelock cline remove --path <fixture>`.
 #   8. Assert the restored config matches the seed file byte-for-byte.
 #
-# Usage: bash tests/e2e/cline-install.sh
+# Usage: bash scripts/e2e/cline-install.sh
 # Exit:  0 if all assertions pass, 1 on first failure.
 
 set -euo pipefail

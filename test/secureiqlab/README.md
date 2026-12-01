@@ -173,7 +173,7 @@ test/secureiqlab/
 ├── Makefile                   # Convenience targets
 ├── README.md                  # This file
 ├── configs/
-│   ├── validation.yaml        # Pipelock config (max security)
+│   ├── validation.yaml        # Pipelock config (balanced validation profile)
 │   └── tls/                   # Generated TLS CA (not committed)
 │       ├── ca.crt
 │       └── ca.key

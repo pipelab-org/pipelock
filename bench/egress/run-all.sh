@@ -29,6 +29,10 @@ while [[ $# -gt 0 ]]; do
       shift
       ;;
     --output)
+      if [[ $# -lt 2 || -z "$2" || "$2" == -* ]]; then
+        echo "missing or invalid value for --output" >&2
+        exit 1
+      fi
       output="$2"
       shift 2
       ;;
@@ -49,18 +53,24 @@ EOF
   esac
 done
 
+build_dir="$(mktemp -d "${TMPDIR:-/tmp}/pipelock-bench-egress.XXXXXX")"
+cleanup() {
+  rm -rf "$build_dir"
+}
+trap cleanup EXIT
+
 echo "[run-all] building pipelock binary"
-go build -o ./pipelock ./cmd/pipelock
+go build -o "$build_dir/pipelock" ./cmd/pipelock
 
 echo "[run-all] building bench-egress binary"
-go build -o ./bench-egress ./bench/egress/cmd/bench-egress
+go build -o "$build_dir/bench-egress" ./bench/egress/cmd/bench-egress
 
 echo "[run-all] building mcpstdio mock binary"
-go build -o ./bench-mcpstdio ./bench/egress/mocks/mcpstdio
+go build -o "$build_dir/bench-mcpstdio" ./bench/egress/mocks/mcpstdio
 
 bench_args=(
-  --pipelock-binary ./pipelock
-  --mcpstdio-binary ./bench-mcpstdio
+  --pipelock-binary "$build_dir/pipelock"
+  --mcpstdio-binary "$build_dir/bench-mcpstdio"
   --config-dir bench/egress/configs
   --output "$output"
 )
@@ -75,6 +85,6 @@ case "$mode" in
 esac
 
 echo "[run-all] running bench-egress (mode=$mode)"
-./bench-egress "${bench_args[@]}"
+"$build_dir/bench-egress" "${bench_args[@]}"
 
 echo "[run-all] results written to $output"

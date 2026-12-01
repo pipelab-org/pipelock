@@ -6,7 +6,7 @@
 # Shows a 4-step attack escalation: raw key, encoded key, DNS exfil, then clean pass.
 #
 # Record:
-#   asciinema rec assets/demo.cast -c "bash examples/demo-site.sh" --cols 80 --rows 24
+#   asciinema rec assets/demo.cast -c "bash examples/demo-readme.sh" --cols 80 --rows 24
 # Convert:
 #   agg assets/demo.cast assets/demo.gif --theme monokai --font-size 16
 
