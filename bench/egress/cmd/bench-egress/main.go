@@ -102,7 +102,10 @@ func run() error {
 	f := parseFlags()
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer cancel()
+	return runWithContext(ctx, f)
+}
 
+func runWithContext(ctx context.Context, f flags) error {
 	// Validate inputs early so we don't waste minutes before failing.
 	if _, err := os.Stat(f.pipelockBinary); err != nil {
 		return fmt.Errorf("pipelock binary %q: %w", f.pipelockBinary, err)
@@ -113,6 +116,9 @@ func run() error {
 	configs, err := loadConfigSpecs(f.configDir)
 	if err != nil {
 		return err
+	}
+	if err := ctx.Err(); err != nil {
+		return fmt.Errorf("benchmark canceled: %w", err)
 	}
 
 	report := newReport(f)
@@ -136,6 +142,16 @@ func run() error {
 	if err != nil {
 		return fmt.Errorf("start pipelock for latency: %w", err)
 	}
+	stopped := false
+	stopPipelock := func() {
+		if stopped {
+			return
+		}
+		stopped = true
+		_ = pipelockProc.Process.Kill()
+		_, _ = pipelockProc.Process.Wait()
+	}
+	defer stopPipelock()
 
 	pipelockURL := "http://" + listen
 	metricsURL := "http://" + metricsListen + "/metrics"
@@ -148,7 +164,7 @@ func run() error {
 	latencyCfg.Iterations = f.iterations
 	latencyCfg.Warmup = f.warmup
 
-	fmt.Fprintf(os.Stderr, "[bench-egress] latency: %d iterations (warmup %d) through pipelock at %s\n",
+	_, _ = fmt.Fprintf(os.Stderr, "[bench-egress] latency: %d iterations (warmup %d) through pipelock at %s\n",
 		latencyCfg.Iterations, latencyCfg.Warmup, listen)
 
 	report.Latency.HTTP = harness.RunHTTP(ctx, latencyCfg)
@@ -157,10 +173,14 @@ func run() error {
 	report.Latency.WebSocket = harness.RunWebSocket(ctx, latencyCfg)
 	report.Latency.MCPStdio = harness.RunMCPStdio(ctx, latencyCfg, f.mcpStdioBinary, f.pipelockBinary, defaultCfg)
 
+	if err := ctx.Err(); err != nil {
+		return fmt.Errorf("benchmark canceled during latency phase: %w", err)
+	}
+
 	// Memory measurement uses the same long-lived pipelock instance and
 	// scrapes Go runtime collectors from the metrics endpoint each tick.
 	if f.memoryDuration > 0 {
-		fmt.Fprintf(os.Stderr, "[bench-egress] memory: %s @ %s (metrics: %s)\n",
+		_, _ = fmt.Fprintf(os.Stderr, "[bench-egress] memory: %s @ %s (metrics: %s)\n",
 			f.memoryDuration, f.memoryInterval, metricsURL)
 		memCfg := harness.MemoryConfig{
 			PID:            pipelockPID,
@@ -169,14 +189,16 @@ func run() error {
 			MetricsURL:     metricsURL,
 		}
 		report.Memory = harness.RunMemory(ctx, memCfg)
+		if err := ctx.Err(); err != nil {
+			return fmt.Errorf("benchmark canceled during memory phase: %w", err)
+		}
 	}
 
 	// Tear down the latency pipelock before cold-start so port reuse is clean.
-	_ = pipelockProc.Process.Kill()
-	_, _ = pipelockProc.Process.Wait()
+	stopPipelock()
 
 	// Phase 2: cold-start measurement across all three configs.
-	fmt.Fprintf(os.Stderr, "[bench-egress] cold-start: %d iterations across %d configs\n",
+	_, _ = fmt.Fprintf(os.Stderr, "[bench-egress] cold-start: %d iterations across %d configs\n",
 		f.coldStartIter, len(configs))
 	csCfg := harness.ColdStartConfig{
 		PipelockBinary: f.pipelockBinary,
@@ -186,12 +208,49 @@ func run() error {
 	}
 	report.ColdStart = harness.RunColdStart(ctx, csCfg)
 
-	// Phase 3: emit JSON.
+	// Refuse to overwrite an existing valid report if the run was canceled or
+	// any measurement phase failed.
+	if err := checkReportErrors(ctx, report); err != nil {
+		return err
+	}
+
+	// Phase 3: emit JSON atomically.
 	report.FinishedAt = time.Now().UTC().Format(time.RFC3339)
 	if err := writeJSON(f.output, report); err != nil {
 		return fmt.Errorf("write json: %w", err)
 	}
-	fmt.Fprintf(os.Stderr, "[bench-egress] wrote %s\n", f.output)
+	_, _ = fmt.Fprintf(os.Stderr, "[bench-egress] wrote %s\n", f.output)
+	return nil
+}
+
+func checkReportErrors(ctx context.Context, r *Report) error {
+	if err := ctx.Err(); err != nil {
+		return fmt.Errorf("benchmark canceled: %w", err)
+	}
+	var errs []string
+	for _, entry := range []struct {
+		name string
+		err  string
+	}{
+		{"http", r.Latency.HTTP.Error},
+		{"sse", r.Latency.SSE.Error},
+		{"toolchain", r.Latency.Toolchain.Error},
+		{"websocket", r.Latency.WebSocket.Error},
+		{"mcp_stdio", r.Latency.MCPStdio.Error},
+		{"memory", r.Memory.Error},
+	} {
+		if entry.err != "" {
+			errs = append(errs, fmt.Sprintf("%s: %s", entry.name, entry.err))
+		}
+	}
+	for _, cs := range r.ColdStart {
+		if cs.Error != "" {
+			errs = append(errs, fmt.Sprintf("cold_start[%s]: %s", cs.Config, cs.Error))
+		}
+	}
+	if len(errs) > 0 {
+		return fmt.Errorf("benchmark failed (%s); output not updated", strings.Join(errs, "; "))
+	}
 	return nil
 }
 
@@ -488,16 +547,44 @@ func absOrSelf(p string) string {
 
 func writeJSON(path string, r *Report) error {
 	clean := filepath.Clean(path)
-	if err := os.MkdirAll(filepath.Dir(clean), 0o750); err != nil {
+	dir := filepath.Dir(clean)
+	if err := os.MkdirAll(dir, 0o750); err != nil {
 		return err
 	}
-	// G304: path is supplied by the bench operator via --output.
-	f, err := os.OpenFile(clean, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600) //nolint:gosec
+	// Write to a sibling temp file and rename so a mid-write failure never
+	// truncates a previously valid benchmark report.
+	tmp, err := os.CreateTemp(dir, ".bench-egress-*.tmp")
 	if err != nil {
 		return err
 	}
-	defer func() { _ = f.Close() }()
-	enc := json.NewEncoder(f)
+	tmpPath := tmp.Name()
+	keep := false
+	defer func() {
+		if !keep {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+
+	if err := tmp.Chmod(0o600); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	enc := json.NewEncoder(tmp)
 	enc.SetIndent("", "  ")
-	return enc.Encode(r)
+	if err := enc.Encode(r); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpPath, clean); err != nil {
+		return err
+	}
+	keep = true
+	return nil
 }
