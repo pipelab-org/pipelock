@@ -23,6 +23,7 @@ type assembledShape struct {
 	id           int
 	minimum      int
 	window       int
+	minDigits    uint8
 	local        *regexp.Regexp
 	validate     *compiledPattern
 	validateRule bool
@@ -50,6 +51,7 @@ func newAssembledShape(id int, expr string) (*assembledShape, error) {
 	// A finite grammar bounds the bytes of any match, including folded runes.
 	if n := reassemblyMaxBytes(tree); n > 0 && n <= maxReassembledTokenLen {
 		s.window = n
+		s.minDigits = regexpTreeMinASCIIDigits(tree)
 		s.local = mustCompileScannerRegexp(tree.String())
 	}
 	// Join the existing regex-derived shape analysis. A rune-length lower
@@ -168,6 +170,7 @@ type assembledGrammarKey struct {
 type assembledGrammarCache struct {
 	entries map[assembledGrammarKey]*assembledGrammarEntry
 	origins map[assembledOriginKey]assembledOriginEntry
+	receipt *sharedDecodes
 }
 
 // A cue that confirms a genuine match lies inside it, so its last complete
@@ -218,6 +221,13 @@ func (s *assembledShape) grammarNear(text string, position assembledPosition, ca
 		entry.scratch = data
 		return entry.result
 	}
+	result := cache.receipt.receiptGrammarMatch(s, data)
+	entry.previous, entry.scratch = data, entry.previous[:0]
+	entry.valid, entry.result = true, result
+	return result
+}
+
+func (s *assembledShape) matchGrammar(data []byte) bool {
 	var result bool
 	switch {
 	case s.validate != nil && s.validate.cardPrefixRetry:
@@ -232,10 +242,10 @@ func (s *assembledShape) grammarNear(text string, position assembledPosition, ca
 		_, _, result = s.validate.firstAcceptedSpan(string(data), nil)
 		result = result || s.gluedNear(string(data))
 	default:
-		result = s.local.Match(data) || s.gluedNear(string(data))
+		// The digit floor is for this exact grammar and decoded window.
+		// The separate glued grammar has its own matching requirements.
+		result = (hasMinimumASCIIDigits(data, s.minDigits) && s.local.Match(data)) || s.gluedNear(string(data))
 	}
-	entry.previous, entry.scratch = data, entry.previous[:0]
-	entry.valid, entry.result = true, result
 	return result
 }
 
