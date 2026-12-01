@@ -262,6 +262,27 @@ func TestLogsPanic(t *testing.T) { t.Log("panic: test timed out after 1s"); if V
             self.assertFalse(row['evidence'])
             self.assertTrue(data['incomplete'])
 
+    def test_name_ambiguous_only_at_base_is_not_compared(self):
+        # Base declares TestShared in both test packages: the internal one skips,
+        # the external one passes. Head deletes the external one. The base run
+        # would merge both under one name, so the skip must stay unresolved, not
+        # be reported as newly skipped.
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            _, write, commit = repo(root)
+            write('p/code.go', 'package p\n')
+            write('p/in_test.go', 'package p\nimport "testing"\nfunc TestShared(t *testing.T) { t.Skip("always") }\n')
+            write('p/ex_test.go', 'package p_test\nimport "testing"\nfunc TestShared(t *testing.T) {}\n')
+            base = commit('base')
+            (root / 'p/ex_test.go').unlink()
+            write('p/in_test.go', 'package p\nimport "testing"\nfunc TestShared(t *testing.T) { t.Skip("still") }\n')
+            head = commit('head')
+            data = report(root, base, head)
+            self.assertNotIn('TestShared', {r['name'] for r in data['newly_skipped']})
+            package = {p['package']: p for p in data['packages']}['./p']
+            self.assertEqual(package['unresolved_skips'], ['TestShared'])
+            self.assertTrue(data['incomplete'])
+
     def test_changed_file_outside_this_build_contributes_no_names(self):
         # Only the Windows file changed; its TestShared must not pull in the
         # unchanged Linux TestShared that this build compiles.

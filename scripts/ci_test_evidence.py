@@ -279,12 +279,22 @@ def main():
                     stage = 'base-skips'
                     for package, info in state.items():
                         skips = sorted(n for n, a in info['head'].items() if a == 'skip')
-                        base_events, base_status = tests_at(basetree, package, {n.split('/')[0] for n in skips})
+                        tops = {n.split('/')[0] for n in skips}
+                        # Base can declare a name in both its test packages even when
+                        # head does not; go test -json then merges their results, so
+                        # such a name is never compared.
+                        listing = listed(basetree, package) if tops else None
+                        base_ambiguous = listing[1] if isinstance(listing, tuple) else set()
+                        base_events, base_status = tests_at(basetree, package, tops - base_ambiguous)
                         info['entry']['base'] = base_status
                         for name in skips:
+                            if name.split('/')[0] in base_ambiguous:
+                                continue
                             if base_events.get(name) in ('pass', 'fail'):
                                 report['newly_skipped'].append(dict(package=package, name=name, base_result=base_events[name]))
-                        info['entry']['unresolved_skips'] = [n for n in skips if base_events.get(n) not in ('pass', 'fail', 'skip')]
+                        info['entry']['unresolved_skips'] = [
+                            n for n in skips if n.split('/')[0] in base_ambiguous
+                            or base_events.get(n) not in ('pass', 'fail', 'skip')]
                 finally:
                     for tree in reversed(worktrees):
                         try:
