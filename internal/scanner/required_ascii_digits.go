@@ -96,7 +96,7 @@ func multiplyASCIIDigitMinimum(minimum uint8, count int) uint8 {
 // hasMinimumASCIIDigits stops counting as soon as the necessary floor is met.
 // A shortfall only rules out work whose grammar independently proves that
 // floor, including the decimal decoder's minimum accepted-number run length.
-func hasMinimumASCIIDigits(text string, minimum uint8) bool {
+func hasMinimumASCIIDigits[T ~string | ~[]byte](text T, minimum uint8) bool {
 	if minimum == 0 {
 		return true
 	}

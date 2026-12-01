@@ -581,6 +581,9 @@ func assembledLayer(p *reassemblyPlan, text string, budget *assembledBudget, ski
 	}
 	scan := assembledScan{p: p, text: text, budget: budget}
 	var grammarCache assembledGrammarCache
+	if budget.memo != nil {
+		grammarCache.receipt = budget.memo.receiptDecodes
+	}
 	for codec := range reassemblyCodecs {
 		if budget.stopped {
 			scan.result.stopped = true

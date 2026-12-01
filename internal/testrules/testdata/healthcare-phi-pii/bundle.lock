@@ -1,0 +1,4 @@
+installed_version: 2026.05.1
+source: https://github.com/luckyPipewrench/pipelock-rules/tree/main/published/healthcare-phi-pii
+bundle_sha256: 74cc0cb579795c7d2cdff523170aaf3874c47dbc70f349673cf504dee11c639c
+unsigned: true
