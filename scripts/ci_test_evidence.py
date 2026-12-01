@@ -11,6 +11,7 @@ run is filtered with -run; no package is run whole.
 """
 import argparse
 import json
+import math
 import os
 import re
 import signal
@@ -21,7 +22,6 @@ from pathlib import Path
 
 SCHEMA = 'test-evidence-report/v1'
 BROKEN = 'does-not-build'
-TIMEOUT_PANIC = 'panic: test timed out after'
 TEST_FUNC = re.compile(r'^func (Test\w*)\(', re.MULTILINE)
 RESTORE_EXCLUDES = [':(exclude,glob)**/*_test.go', ':(exclude,glob)**/testdata/**', ':(exclude,glob)**/testdata']
 
@@ -66,7 +66,7 @@ def main():
             return time.monotonic() + remaining() / work_left
         return None
 
-    def bounded(cmd, cwd=None, *, deadline=None, grace=0.0):
+    def bounded(cmd, cwd=None, *, deadline=None):
         """Run cmd with output in files, not pipes, so a descendant that
         outlives a kill (a wrapper may start the real tool in another
         process group) cannot hold the report open. Returns (rc or None
@@ -74,7 +74,7 @@ def main():
         with tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err:
             process = subprocess.Popen(cmd, cwd=cwd, stdout=out, stderr=err, start_new_session=True)
             try:
-                rc = process.wait(timeout=remaining(deadline) + grace)
+                rc = process.wait(timeout=remaining(deadline))
             except subprocess.TimeoutExpired:
                 try:
                     os.killpg(process.pid, signal.SIGKILL)
@@ -146,14 +146,14 @@ def main():
                 report['capped'] = True
                 return {}, 'capped'
             return {}, 'timed_out'
-        # Go's alarm covers the test binary. The process deadline also covers
-        # compilation and startup, including visits with less than a second left.
-        cmd = ['go', 'test', '-json', '-count=1', '-timeout', f'{max(1, int(budget))}s']
+        # Our process deadline includes compilation and startup. Round up
+        # Go's binary timeout so its alarm remains a backstop for that deadline.
+        cmd = ['go', 'test', '-json', '-count=1', '-timeout', f'{math.ceil(budget)}s']
         if args.tags:
             cmd += ['-tags', args.tags]
         cmd += ['-run', '^(' + '|'.join(re.escape(n) for n in sorted(names)) + ')$', package]
-        returncode, raw, _ = bounded(cmd, cwd=tree, deadline=deadline, grace=10 if deadline is None else 0)
-        events, build_failed, go_timeout = {}, False, False
+        returncode, raw, _ = bounded(cmd, cwd=tree, deadline=deadline)
+        events, build_failed = {}, False
         for line in raw.splitlines():
             try:
                 event = json.loads(line)
@@ -162,15 +162,14 @@ def main():
             name, action = event.get('Test'), event.get('Action')
             if action == 'build-fail':
                 build_failed = True
-            # Go's timeout panic is unindented, unlike t.Log. A passing test
-            # can still print that text directly to stdout.
-            if returncode != 0 and action == 'output' and str(event.get('Output', '')).startswith(TIMEOUT_PANIC):
-                go_timeout = True
-            if not go_timeout and name and action in ('run', 'pass', 'fail', 'skip'):
+            if name and action in ('run', 'pass', 'fail', 'skip'):
                 events[name] = action
-        if returncode is None or go_timeout:
+        # Only the process supervisor can establish that its deadline expired.
+        if returncode is None:
             report['capped'] |= deadline is None or remaining() <= 0
             return events, 'timed_out'
+        if returncode and 'run' in events.values():
+            return events, 'interrupted'
         if build_failed or (returncode and 'fail' not in events.values()):
             return events, 'build_failed'
         return events, 'completed'

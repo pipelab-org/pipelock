@@ -141,7 +141,7 @@ func TestLogsPanic(t *testing.T) { t.Log("panic: test timed out after 1s"); if V
                             '--out', str(divergent), '--selector', str(SELECTOR)], cwd=root, check=True)
             self.assertIn('TestOther', {r['name'] for r in json.loads(divergent.read_text())['removed']})
 
-    def test_successful_run_keeps_events_after_timeout_like_stdout(self):
+    def test_timeout_like_stdout_does_not_change_terminal_results(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
             _, write, commit = repo(root)
@@ -150,8 +150,8 @@ func TestLogsPanic(t *testing.T) { t.Log("panic: test timed out after 1s"); if V
             write('p/code.go', 'package p\nfunc Ready() bool { return true }\n')
             write('p/output_test.go', 'package p\nimport ("fmt"; "testing")\n'
                   'func TestOutput(t *testing.T) {\n'
-                  '    if !Ready() { t.Fatal("base failure") }\n'
                   '    fmt.Println("panic: test timed out after 1s")\n'
+                  '    if !Ready() { t.Fatal("base failure") }\n'
                   '}\n')
             head = commit('head')
             data = report(root, base, head)
@@ -369,8 +369,7 @@ func TestLogsPanic(t *testing.T) { t.Log("panic: test timed out after 1s"); if V
             _, write, commit = repo(root)
             write('h/h_test.go', 'package h\nimport "testing"\nfunc TestOld(t *testing.T) {}\n')
             base = commit('base')
-            # The slow init spends the slack between Go's whole-second -timeout
-            # and the cap, so the cap is truly gone when the head run ends.
+            # Initialization also counts toward the process deadline.
             write('h/h_test.go', 'package h\nimport ("testing"; "time")\n'
                   'func init() { time.Sleep(3 * time.Second) }\n'
                   'func TestOld(t *testing.T) {}\n'
