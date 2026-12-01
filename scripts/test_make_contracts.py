@@ -184,10 +184,31 @@ class StatsContract(unittest.TestCase):
         self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
         self.assertIn("Error 7", result.stdout + result.stderr)
 
-    def test_stats_rejects_partial_stats_output(self):
+    def test_stats_rejects_each_missing_requirement_individually(self):
+        complete_lines = [
+            "DLP patterns:      74",
+            "Response patterns: 34",
+            "Chain patterns:    10",
+            "Preset files:      7",
+            "Direct deps:       28",
+            "--- PASS: TestCanonicalStats (0.00s)",
+        ]
+        for idx, omitted in enumerate(complete_lines):
+            with self.subTest(omitted=omitted):
+                remaining = complete_lines[:idx] + complete_lines[idx + 1 :]
+                body = "\n".join(f"echo '{line}'" for line in remaining)
+                result = self._run_stats(f"#!/bin/sh\n{body}\necho 'PASS'\nexit 0\n")
+                self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertIn("did not produce expected output", result.stderr)
+
+    def test_stats_rejects_non_numeric_field_value(self):
         result = self._run_stats(
             "#!/bin/sh\n"
             "echo 'DLP patterns:      74'\n"
+            "echo 'Response patterns: 34'\n"
+            "echo 'Chain patterns:    10'\n"
+            "echo 'Preset files:      7'\n"
+            "echo 'warning: Direct deps: unavailable'\n"
             "echo '--- PASS: TestCanonicalStats (0.00s)'\n"
             "echo 'PASS'\n"
             "exit 0\n"
@@ -221,10 +242,17 @@ class StatsContract(unittest.TestCase):
 
 
 class BenchEgressWrapperContract(unittest.TestCase):
-    def _run_wrapper(self, args: list[str], bench_exit: int = 0):
+    def _run_wrapper(
+        self,
+        args: list[str],
+        bench_exit: int = 0,
+        readonly_bench_dir: bool = False,
+        readonly_root: bool = False,
+    ):
         script_src = (ROOT / "bench" / "egress" / "run-all.sh").read_text(encoding="utf-8")
         with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
+            root = Path(directory) / "repo"
+            root.mkdir()
             script = root / "bench" / "egress" / "run-all.sh"
             script.parent.mkdir(parents=True)
             script.write_text(script_src, encoding="utf-8")
@@ -232,8 +260,8 @@ class BenchEgressWrapperContract(unittest.TestCase):
             sentinel = b"sentinel-make-build-binary"
             (root / "pipelock").write_bytes(sentinel)
 
-            log_path = root / "invocations.log"
-            bin_dir = root / "bin"
+            log_path = Path(directory) / "invocations.log"
+            bin_dir = Path(directory) / "bin"
             bin_dir.mkdir()
             fake_go = bin_dir / "go"
             fake_go.write_text(
@@ -259,21 +287,33 @@ chmod +x "$out"
                 encoding="utf-8",
             )
             fake_go.chmod(0o755)
+            tmpdir = Path(directory) / ("exec-tmp" if readonly_root else "nonexistent-tmpdir")
+            if readonly_root:
+                tmpdir.mkdir()
             env = {
                 **os.environ,
                 "PATH": f"{bin_dir}:{os.environ['PATH']}",
-                # Ensure executable staging does not rely on TMPDIR (which may be noexec).
-                "TMPDIR": str(root / "nonexistent-tmpdir"),
+                "TMPDIR": str(tmpdir),
             }
             resolved_args = [a.replace("{ROOT}", str(root)) for a in args]
-            result = subprocess.run(
-                ["bash", str(script), *resolved_args],
-                cwd=root,
-                env=env,
-                capture_output=True,
-                text=True,
-                timeout=15,
-            )
+            if readonly_bench_dir:
+                script.parent.chmod(0o555)
+            if readonly_root:
+                root.chmod(0o555)
+            try:
+                result = subprocess.run(
+                    ["bash", str(script), *resolved_args],
+                    cwd=root,
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    timeout=15,
+                )
+            finally:
+                if readonly_root:
+                    root.chmod(0o755)
+                if readonly_bench_dir:
+                    script.parent.chmod(0o755)
             self.assertEqual((root / "pipelock").read_bytes(), sentinel)
             self.assertFalse((root / "bench-egress").exists())
             self.assertFalse((root / "bench-mcpstdio").exists())
@@ -281,24 +321,43 @@ chmod +x "$out"
             built_paths = [line.removeprefix("go-build:") for line in logged if line.startswith("go-build:")]
             for built in built_paths:
                 self.assertFalse(Path(built).exists(), f"temp binary not cleaned up: {built}")
-            return result, built_paths
+            return result, built_paths, logged
 
     def test_run_all_builds_outside_repo_root_and_cleans_up(self):
-        result, built_paths = self._run_wrapper(["--output", "{ROOT}/out.json"], bench_exit=0)
+        result, built_paths, _ = self._run_wrapper(["--output", "{ROOT}/out.json"], bench_exit=0)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(len(built_paths), 3)
         self.assertIn("results written to", result.stdout)
 
+    def test_run_all_handles_readonly_bench_dir_and_readonly_root(self):
+        result_ro_bench, built_ro_bench, _ = self._run_wrapper(
+            ["--output", "{ROOT}/out.json"], readonly_bench_dir=True
+        )
+        self.assertEqual(result_ro_bench.returncode, 0, result_ro_bench.stdout + result_ro_bench.stderr)
+        self.assertEqual(len(built_ro_bench), 3)
+
+        result_ro_root, built_ro_root, _ = self._run_wrapper(
+            ["--output", "{ROOT}/out.json"], readonly_root=True
+        )
+        self.assertEqual(result_ro_root.returncode, 0, result_ro_root.stdout + result_ro_root.stderr)
+        self.assertEqual(len(built_ro_root), 3)
+
+    def test_run_all_accepts_dash_leading_output_filename(self):
+        result, built_paths, logged = self._run_wrapper(["--output", "-overhead.json"])
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(len(built_paths), 3)
+        self.assertTrue(any("--output -overhead.json" in line for line in logged), logged)
+
     def test_run_all_propagates_failure_and_cleans_up(self):
-        result, built_paths = self._run_wrapper(["--output", "{ROOT}/out.json"], bench_exit=7)
+        result, built_paths, _ = self._run_wrapper(["--output", "{ROOT}/out.json"], bench_exit=7)
         self.assertEqual(result.returncode, 7, result.stdout + result.stderr)
         self.assertEqual(len(built_paths), 3)
         self.assertNotIn("results written to", result.stdout)
 
-    def test_run_all_rejects_empty_or_option_output_before_building(self):
-        for bad_args in (["--output"], ["--output", ""], ["--output", "--release"]):
+    def test_run_all_rejects_missing_empty_or_flag_output_before_building(self):
+        for bad_args in (["--output"], ["--output", ""], ["--output", "--release"], ["--output", "--help"]):
             with self.subTest(args=bad_args):
-                result, built_paths = self._run_wrapper(bad_args)
+                result, built_paths, _ = self._run_wrapper(bad_args)
                 self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
                 self.assertEqual(built_paths, [])
 

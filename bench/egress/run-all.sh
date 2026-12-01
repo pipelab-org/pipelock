@@ -29,10 +29,16 @@ while [[ $# -gt 0 ]]; do
       shift
       ;;
     --output)
-      if [[ $# -lt 2 || -z "$2" || "$2" == -* ]]; then
+      if [[ $# -lt 2 ]]; then
         echo "missing or invalid value for --output" >&2
         exit 1
       fi
+      case "$2" in
+        ""|--release|--long|--output|-h|--help)
+          echo "missing or invalid value for --output" >&2
+          exit 1
+          ;;
+      esac
       output="$2"
       shift 2
       ;;
@@ -53,7 +59,31 @@ EOF
   esac
 done
 
-build_dir="$(mktemp -d "$PWD/bench/egress/.build.XXXXXX")"
+make_exec_build_dir() {
+  local base dir probe
+  for base in "$PWD" "${TMPDIR:-/tmp}"; do
+    [[ -d "$base" && -w "$base" ]] || continue
+    if [[ "$base" == "$PWD" ]]; then
+      dir="$(mktemp -d "$base/.bench-egress-build.XXXXXX" 2>/dev/null || true)"
+    else
+      dir="$(mktemp -d "$base/pipelock-bench-egress.XXXXXX" 2>/dev/null || true)"
+    fi
+    [[ -n "$dir" ]] || continue
+    probe="$dir/.exec-probe"
+    if printf '#!/bin/sh\nexit 0\n' > "$probe" 2>/dev/null \
+      && chmod +x "$probe" 2>/dev/null \
+      && "$probe" >/dev/null 2>&1; then
+      rm -f "$probe"
+      printf '%s\n' "$dir"
+      return 0
+    fi
+    rm -rf "$dir"
+  done
+  echo "could not create an executable temporary build directory" >&2
+  return 1
+}
+
+build_dir="$(make_exec_build_dir)"
 cleanup() {
   rm -rf "$build_dir"
 }
