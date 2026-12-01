@@ -125,6 +125,57 @@ jobs:
             --exclude sdk/conformance/testdata/aarp-corpus/ \
             < "${diff_file}"
 
+  test-evidence-report:
+    needs: [changed-files]
+    if: ${{ github.event_name == 'pull_request' && needs.changed-files.outputs.test_evidence == 'true' }}
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    timeout-minutes: 27
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7
+        with:
+          go-version: '1.26'
+          cache: false
+      - name: Produce test evidence
+        id: report
+        timeout-minutes: 23
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          base=$(git merge-base "$BASE_SHA" "$HEAD_SHA")
+          python3 scripts/ci_test_evidence.py --base "$base" --head "$HEAD_SHA" --out test-evidence.json --summary test-evidence.md
+          cat test-evidence.md >> "$GITHUB_STEP_SUMMARY"
+      - name: Ensure incomplete report exists
+        if: ${{ always() }}
+        timeout-minutes: 1
+        env:
+          REPORT_OUTCOME: ${{ steps.report.outcome }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          # Keep a parsable report when the step succeeded, or when the script
+          # already recorded itself as incomplete (it names the failed stage).
+          # Anything else becomes an incomplete record; nothing reads as clean.
+          if ! python3 -c 'import json, os, sys; d = json.load(open("test-evidence.json")); sys.exit(0 if isinstance(d, dict) and d.get("schema") == "test-evidence-report/v1" and (os.environ["REPORT_OUTCOME"] == "success" or d.get("incomplete") is True) else 1)'; then
+            python3 scripts/ci_test_evidence.py --base "$BASE_SHA" --head "$HEAD_SHA" --out test-evidence.json --write-incomplete --stage workflow
+          fi
+      - name: Upload test evidence
+        if: ${{ always() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: test-evidence-report
+          path: test-evidence.json
+          if-no-files-found: error
+          retention-days: 7
+
   # Merge groups use the same test selection as pull requests on the combined
   # commit. The classifier compares the queue base/head, including Go toolchain changes.
   # The full Go 1.26 race lane remains main-push-only; cache writes stay main-push-only.
@@ -153,6 +204,7 @@ jobs:
       actions: read
       pull-requests: read
     outputs:
+      test_evidence: ${{ steps.evidence_paths.outputs.changed }}
       go_toolchain: ${{ steps.check.outputs.go_toolchain }}
       docs_only: ${{ steps.docs.outputs.docs_only }}
       queue_tree_tested: ${{ steps.reuse.outputs.queue_tree_tested || 'false' }}
@@ -165,6 +217,24 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
+
+      - name: Detect changed test inputs
+        continue-on-error: true
+        id: evidence_paths
+        env:
+          BASE_SHA: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || github.event.merge_group.base_sha }}
+          HEAD_SHA: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.event.merge_group.head_sha }}
+        run: |
+          set -euo pipefail
+          base=$(git merge-base "$BASE_SHA" "$HEAD_SHA")
+          git diff --name-only --no-renames -z "$base" "$HEAD_SHA" > "$RUNNER_TEMP/test-inputs"
+          changed=false
+          while IFS= read -r -d '' path; do
+            case "$path" in
+              *_test.go|testdata/*|*/testdata/*) changed=true ;;
+            esac
+          done < "$RUNNER_TEMP/test-inputs"
+          echo "changed=$changed" >> "$GITHUB_OUTPUT"
 
       # The toolchain detector compares parsed setup-go steps, so PyYAML is a
       # real dependency here, installed hash-pinned as in lint-policy.

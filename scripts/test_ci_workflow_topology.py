@@ -629,6 +629,52 @@ def topology_errors(jobs: dict) -> list[str]:
 
 
 class CIWorkflowTopologyTest(unittest.TestCase):
+    def test_evidence_report_is_independent(self):
+        jobs = workflow_jobs()
+        job = jobs['test-evidence-report']
+        self.assertIs(job['continue-on-error'], True)
+        self.assertEqual(job['needs'], ['changed-files'])
+        self.assertEqual(job['if'], "${{ github.event_name == 'pull_request' && needs.changed-files.outputs.test_evidence == 'true' }}")
+        self.assertEqual(jobs['changed-files']['outputs']['test_evidence'], '${{ steps.evidence_paths.outputs.changed }}')
+        for name, other in jobs.items():
+            needs = other.get('needs', [])
+            if isinstance(needs, str):
+                needs = [needs]
+            self.assertNotIn('test-evidence-report', needs, name)
+
+    def test_evidence_fallback_never_reads_as_clean(self):
+        # Execute the workflow's fallback shell exactly as written. A report
+        # survives only when the step succeeded, or when the script itself
+        # recorded an incomplete run (its stage names what failed).
+        step = next(s for s in workflow_jobs()['test-evidence-report']['steps']
+                    if s.get('name') == 'Ensure incomplete report exists')
+        script = ROOT / 'scripts' / 'ci_test_evidence.py'
+        good = {'schema': 'test-evidence-report/v1', 'incomplete': False, 'tests': []}
+        own = {'schema': 'test-evidence-report/v1', 'incomplete': True, 'stage': 'changed-tests'}
+        cases = [
+            ('missing', 'success', None, 'workflow'),
+            ('kept on success', 'success', json.dumps(good), None),
+            ('script incomplete kept', 'failure', json.dumps(own), 'changed-tests'),
+            ('complete-looking after failure', 'failure', json.dumps(good), 'workflow'),
+            ('garbage', 'failure', '{trunc', 'workflow'),
+            ('wrong schema on success', 'success', json.dumps({'schema': 'other', 'incomplete': False}), 'workflow'),
+        ]
+        for label, outcome, content, stage in cases:
+            with self.subTest(label), tempfile.TemporaryDirectory() as temp:
+                cwd = Path(temp)
+                (cwd / 'scripts').mkdir()
+                (cwd / 'scripts' / 'ci_test_evidence.py').symlink_to(script)
+                if content is not None:
+                    (cwd / 'test-evidence.json').write_text(content, encoding='utf-8')
+                env = {'PATH': '/usr/bin:/bin', 'REPORT_OUTCOME': outcome, 'BASE_SHA': 'b', 'HEAD_SHA': 'h'}
+                subprocess.run(['bash', '-e', '-c', step['run']], cwd=cwd, env=env, check=True, timeout=60)
+                data = json.loads((cwd / 'test-evidence.json').read_text(encoding='utf-8'))
+                if stage is None:
+                    self.assertEqual(data, good)
+                else:
+                    self.assertIs(data['incomplete'], True)
+                    self.assertEqual(data['stage'], stage)
+
     def test_receipt_load_failure_artifacts(self):
         jobs = yaml.safe_load(WORKFLOW.read_text())["jobs"]
         for name in ("test-unit-go126", "test-oss-go126", "test-oss-go127", "test-enterprise-go126", "test-enterprise-go127", "test-changed-race-go126"):
