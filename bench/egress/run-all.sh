@@ -90,13 +90,13 @@ cleanup() {
 trap cleanup EXIT
 
 echo "[run-all] building pipelock binary"
-go build -o "$build_dir/pipelock" ./cmd/pipelock
+GOTMPDIR="$build_dir" go build -o "$build_dir/pipelock" ./cmd/pipelock
 
 echo "[run-all] building bench-egress binary"
-go build -o "$build_dir/bench-egress" ./bench/egress/cmd/bench-egress
+GOTMPDIR="$build_dir" go build -o "$build_dir/bench-egress" ./bench/egress/cmd/bench-egress
 
 echo "[run-all] building mcpstdio mock binary"
-go build -o "$build_dir/bench-mcpstdio" ./bench/egress/mocks/mcpstdio
+GOTMPDIR="$build_dir" go build -o "$build_dir/bench-mcpstdio" ./bench/egress/mocks/mcpstdio
 
 bench_args=(
   --pipelock-binary "$build_dir/pipelock"

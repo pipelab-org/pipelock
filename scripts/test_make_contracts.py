@@ -172,11 +172,11 @@ class StatsContract(unittest.TestCase):
     def test_stats_propagates_nonzero_exit_even_with_complete_output(self):
         result = self._run_stats(
             "#!/bin/sh\n"
-            "echo 'DLP patterns:      74'\n"
-            "echo 'Response patterns: 34'\n"
-            "echo 'Chain patterns:    10'\n"
-            "echo 'Preset files:      7'\n"
-            "echo 'Direct deps:       28'\n"
+            "echo '    stats_test.go:60: DLP patterns:      74'\n"
+            "echo '    stats_test.go:61: Response patterns: 34'\n"
+            "echo '    stats_test.go:62: Chain patterns:    10'\n"
+            "echo '    stats_test.go:63: Preset files:      7'\n"
+            "echo '    stats_test.go:64: Direct deps:       28'\n"
             "echo '--- PASS: TestCanonicalStats (0.00s)'\n"
             "echo 'PASS'\n"
             "exit 7\n"
@@ -186,11 +186,11 @@ class StatsContract(unittest.TestCase):
 
     def test_stats_rejects_each_missing_requirement_individually(self):
         complete_lines = [
-            "DLP patterns:      74",
-            "Response patterns: 34",
-            "Chain patterns:    10",
-            "Preset files:      7",
-            "Direct deps:       28",
+            "    stats_test.go:60: DLP patterns:      74",
+            "    stats_test.go:61: Response patterns: 34",
+            "    stats_test.go:62: Chain patterns:    10",
+            "    stats_test.go:63: Preset files:      7",
+            "    stats_test.go:64: Direct deps:       28",
             "--- PASS: TestCanonicalStats (0.00s)",
         ]
         for idx, omitted in enumerate(complete_lines):
@@ -201,30 +201,38 @@ class StatsContract(unittest.TestCase):
                 self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
                 self.assertIn("did not produce expected output", result.stderr)
 
-    def test_stats_rejects_non_numeric_field_value(self):
-        result = self._run_stats(
-            "#!/bin/sh\n"
-            "echo 'DLP patterns:      74'\n"
-            "echo 'Response patterns: 34'\n"
-            "echo 'Chain patterns:    10'\n"
-            "echo 'Preset files:      7'\n"
-            "echo 'warning: Direct deps: unavailable'\n"
-            "echo '--- PASS: TestCanonicalStats (0.00s)'\n"
-            "echo 'PASS'\n"
-            "exit 0\n"
-        )
-        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertIn("did not produce expected output", result.stderr)
+    def test_stats_rejects_non_numeric_or_diagnostic_field_values(self):
+        base_fields = [
+            ("DLP patterns", "    stats_test.go:60: DLP patterns:      74"),
+            ("Response patterns", "    stats_test.go:61: Response patterns: 34"),
+            ("Chain patterns", "    stats_test.go:62: Chain patterns:    10"),
+            ("Preset files", "    stats_test.go:63: Preset files:      7"),
+            ("Direct deps", "    stats_test.go:64: Direct deps:       28"),
+        ]
+        for idx, (label, _) in enumerate(base_fields):
+            for kind, bad_line in (
+                ("non-numeric", f"    stats_test.go:64: {label}: unavailable"),
+                ("diagnostic-suffix", f"    stats_test.go:64: diagnostic count unavailable. {label}: 0"),
+            ):
+                with self.subTest(label=label, kind=kind):
+                    lines = [line for _, line in base_fields]
+                    lines[idx] = bad_line
+                    body = "\n".join(f"echo '{line}'" for line in lines)
+                    result = self._run_stats(
+                        f"#!/bin/sh\n{body}\necho '--- PASS: TestCanonicalStats (0.00s)'\necho 'PASS'\nexit 0\n"
+                    )
+                    self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+                    self.assertIn("did not produce expected output", result.stderr)
 
     def test_stats_succeeds_and_filters_expected_lines(self):
         result = self._run_stats(
             "#!/bin/sh\n"
             "echo 'noise line'\n"
-            "echo 'DLP patterns:      74'\n"
-            "echo 'Response patterns: 34'\n"
-            "echo 'Chain patterns:    10'\n"
-            "echo 'Preset files:      7'\n"
-            "echo 'Direct deps:       28'\n"
+            "echo '    stats_test.go:60: DLP patterns:      74'\n"
+            "echo '    stats_test.go:61: Response patterns: 34'\n"
+            "echo '    stats_test.go:62: Chain patterns:    10'\n"
+            "echo '    stats_test.go:63: Preset files:      7'\n"
+            "echo '    stats_test.go:64: Direct deps:       28'\n"
             "echo '--- PASS: TestCanonicalStats (0.00s)'\n"
             "echo 'PASS'\n"
             "exit 0\n"
@@ -248,6 +256,7 @@ class BenchEgressWrapperContract(unittest.TestCase):
         bench_exit: int = 0,
         readonly_bench_dir: bool = False,
         readonly_root: bool = False,
+        simulate_noexec_root: bool = False,
     ):
         script_src = (ROOT / "bench" / "egress" / "run-all.sh").read_text(encoding="utf-8")
         with tempfile.TemporaryDirectory() as directory:
@@ -276,10 +285,26 @@ while [[ $# -gt 0 ]]; do
   fi
   shift
 done
+if [[ -n "${{GOTMPDIR:-}}" ]]; then
+  test -d "$GOTMPDIR"
+fi
 printf 'go-build:%s\\n' "$out" >> "{log_path}"
 cat > "$out" <<'EOF'
 #!/usr/bin/env bash
+set -euo pipefail
 printf 'bench-args:%s\\n' "$*" >> "{log_path}"
+out_file=""
+while [[ $# -gt 0 ]]; do
+  if [[ "$1" == "--output" ]]; then
+    out_file="$2"
+    shift 2
+    continue
+  fi
+  shift
+done
+if [[ {bench_exit} -eq 0 && -n "$out_file" ]]; then
+  printf '{{}}\\n' > "$out_file"
+fi
 exit {bench_exit}
 EOF
 chmod +x "$out"
@@ -287,15 +312,33 @@ chmod +x "$out"
                 encoding="utf-8",
             )
             fake_go.chmod(0o755)
-            tmpdir = Path(directory) / ("exec-tmp" if readonly_root else "nonexistent-tmpdir")
-            if readonly_root:
+            if simulate_noexec_root:
+                real_chmod = shutil.which("chmod")
+                self.assertIsNotNone(real_chmod)
+                fake_chmod = bin_dir / "chmod"
+                fake_chmod.write_text(
+                    f"""#!/usr/bin/env bash
+if [[ "$1" == "+x" && "$2" == "{root}/.bench-egress-build."* ]]; then
+  exec "{real_chmod}" -x "$2"
+fi
+exec "{real_chmod}" "$@"
+""",
+                    encoding="utf-8",
+                )
+                fake_chmod.chmod(0o755)
+
+            tmpdir = Path(directory) / ("exec-tmp" if (readonly_root or simulate_noexec_root) else "nonexistent-tmpdir")
+            if readonly_root or simulate_noexec_root:
                 tmpdir.mkdir()
             env = {
                 **os.environ,
                 "PATH": f"{bin_dir}:{os.environ['PATH']}",
                 "TMPDIR": str(tmpdir),
             }
-            resolved_args = [a.replace("{ROOT}", str(root)) for a in args]
+            resolved_args = [
+                a.replace("{ROOT}", str(root)).replace("{DIR}", str(directory))
+                for a in args
+            ]
             if readonly_bench_dir:
                 script.parent.chmod(0o555)
             if readonly_root:
@@ -321,44 +364,64 @@ chmod +x "$out"
             built_paths = [line.removeprefix("go-build:") for line in logged if line.startswith("go-build:")]
             for built in built_paths:
                 self.assertFalse(Path(built).exists(), f"temp binary not cleaned up: {built}")
-            return result, built_paths, logged
+            return result, built_paths, logged, tmpdir
 
     def test_run_all_builds_outside_repo_root_and_cleans_up(self):
-        result, built_paths, _ = self._run_wrapper(["--output", "{ROOT}/out.json"], bench_exit=0)
+        result, built_paths, _, _ = self._run_wrapper(["--output", "{DIR}/out.json"], bench_exit=0)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(len(built_paths), 3)
         self.assertIn("results written to", result.stdout)
 
     def test_run_all_handles_readonly_bench_dir_and_readonly_root(self):
-        result_ro_bench, built_ro_bench, _ = self._run_wrapper(
-            ["--output", "{ROOT}/out.json"], readonly_bench_dir=True
+        result_ro_bench, built_ro_bench, _, _ = self._run_wrapper(
+            ["--output", "{DIR}/out.json"], readonly_bench_dir=True
         )
         self.assertEqual(result_ro_bench.returncode, 0, result_ro_bench.stdout + result_ro_bench.stderr)
         self.assertEqual(len(built_ro_bench), 3)
 
-        result_ro_root, built_ro_root, _ = self._run_wrapper(
-            ["--output", "{ROOT}/out.json"], readonly_root=True
+        result_ro_root, built_ro_root, _, tmpdir = self._run_wrapper(
+            ["--output", "{DIR}/out.json"], readonly_root=True
         )
         self.assertEqual(result_ro_root.returncode, 0, result_ro_root.stdout + result_ro_root.stderr)
         self.assertEqual(len(built_ro_root), 3)
+        for built in built_ro_root:
+            self.assertTrue(built.startswith(str(tmpdir) + "/"), built)
+
+    def test_run_all_falls_back_when_root_refuses_execution(self):
+        result, built_paths, _, tmpdir = self._run_wrapper(
+            ["--output", "{DIR}/out.json"], simulate_noexec_root=True
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(len(built_paths), 3)
+        for built in built_paths:
+            self.assertTrue(built.startswith(str(tmpdir) + "/"), built)
 
     def test_run_all_accepts_dash_leading_output_filename(self):
-        result, built_paths, logged = self._run_wrapper(["--output", "-overhead.json"])
+        result, built_paths, logged, _ = self._run_wrapper(["--output", "-overhead.json"])
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(len(built_paths), 3)
         self.assertTrue(any("--output -overhead.json" in line for line in logged), logged)
 
     def test_run_all_propagates_failure_and_cleans_up(self):
-        result, built_paths, _ = self._run_wrapper(["--output", "{ROOT}/out.json"], bench_exit=7)
+        result, built_paths, _, _ = self._run_wrapper(["--output", "{DIR}/out.json"], bench_exit=7)
         self.assertEqual(result.returncode, 7, result.stdout + result.stderr)
         self.assertEqual(len(built_paths), 3)
         self.assertNotIn("results written to", result.stdout)
 
     def test_run_all_rejects_missing_empty_or_flag_output_before_building(self):
-        for bad_args in (["--output"], ["--output", ""], ["--output", "--release"], ["--output", "--help"]):
+        for bad_args in (
+            ["--output"],
+            ["--output", ""],
+            ["--output", "--release"],
+            ["--output", "--long"],
+            ["--output", "--output"],
+            ["--output", "-h"],
+            ["--output", "--help"],
+        ):
             with self.subTest(args=bad_args):
-                result, built_paths, _ = self._run_wrapper(bad_args)
+                result, built_paths, _, _ = self._run_wrapper(bad_args)
                 self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertIn("missing or invalid value for --output", result.stderr)
                 self.assertEqual(built_paths, [])
 
 
