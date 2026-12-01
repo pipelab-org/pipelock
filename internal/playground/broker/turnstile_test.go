@@ -326,7 +326,7 @@ func TestSeenTokens_Defaults(t *testing.T) {
 	if seen.now == nil {
 		t.Fatal("now func is nil")
 	}
-	if !seen.CheckAndMark("default-token") {
+	if !seen.MarkSeen("default-token") {
 		t.Fatal("default seen-token cache should accept first token")
 	}
 }
@@ -337,14 +337,14 @@ func TestSeenTokens_ReplayRejected(t *testing.T) {
 	clock := func() time.Time { return now }
 	seen := NewSeenTokens(defaultSeenTokenTTL, clock)
 
-	if !seen.CheckAndMark("tok-a") {
-		t.Fatal("first CheckAndMark should accept")
+	if !seen.MarkSeen("tok-a") {
+		t.Fatal("first MarkSeen should accept")
 	}
-	if seen.CheckAndMark("tok-a") {
-		t.Fatal("second CheckAndMark for same token should reject")
+	if seen.MarkSeen("tok-a") {
+		t.Fatal("second MarkSeen for same token should reject")
 	}
 	// A different token is fine.
-	if !seen.CheckAndMark("tok-b") {
+	if !seen.MarkSeen("tok-b") {
 		t.Fatal("different token should be accepted")
 	}
 }
@@ -355,12 +355,12 @@ func TestSeenTokens_ExpiredTokenAllowed(t *testing.T) {
 	clock := func() time.Time { return now }
 	seen := NewSeenTokens(2*time.Minute, clock)
 
-	if !seen.CheckAndMark("tok-expire") {
-		t.Fatal("first CheckAndMark should accept")
+	if !seen.MarkSeen("tok-expire") {
+		t.Fatal("first MarkSeen should accept")
 	}
 	// Advance clock past TTL.
 	now = now.Add(3 * time.Minute)
-	if !seen.CheckAndMark("tok-expire") {
+	if !seen.MarkSeen("tok-expire") {
 		t.Fatal("token should be accepted again after TTL expires")
 	}
 }
@@ -372,14 +372,14 @@ func TestSeenTokens_CapFailsClosedUntilExpiry(t *testing.T) {
 	seen := NewSeenTokens(2*time.Minute, clock)
 	seen.max = 2
 
-	if !seen.CheckAndMark("tok-a") || !seen.CheckAndMark("tok-b") {
+	if !seen.MarkSeen("tok-a") || !seen.MarkSeen("tok-b") {
 		t.Fatal("initial tokens should be accepted")
 	}
-	if seen.CheckAndMark("tok-c") {
+	if seen.MarkSeen("tok-c") {
 		t.Fatal("cache at capacity should reject new tokens fail-closed")
 	}
 	now = now.Add(3 * time.Minute)
-	if !seen.CheckAndMark("tok-c") {
+	if !seen.MarkSeen("tok-c") {
 		t.Fatal("cache should accept after expired entries are evicted")
 	}
 }
@@ -394,7 +394,7 @@ func TestSeenTokens_ConcurrentRace(t *testing.T) {
 	for range goroutines {
 		go func() {
 			<-start
-			accepted <- seen.CheckAndMark(tok)
+			accepted <- seen.MarkSeen(tok)
 		}()
 	}
 	close(start)
@@ -405,7 +405,7 @@ func TestSeenTokens_ConcurrentRace(t *testing.T) {
 		}
 	}
 	if wins != 1 {
-		t.Fatalf("concurrent CheckAndMark accepted %d, want exactly 1", wins)
+		t.Fatalf("concurrent MarkSeen accepted %d, want exactly 1", wins)
 	}
 }
 

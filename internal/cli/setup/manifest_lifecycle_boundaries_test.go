@@ -9,6 +9,8 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+
+	sharedmcpwrap "github.com/luckyPipewrench/pipelock/internal/mcpwrap"
 )
 
 func TestProxyEnvTransaction_DoesNotPublishPartialMutation(t *testing.T) {
@@ -265,7 +267,7 @@ func TestVscodeRemove_InvalidMetadataLeavesConfigAndSidecarUntouched(t *testing.
 		t.Fatal(err)
 	}
 
-	sidecar, err := headerSidecarPath(filepath.Join(".vscode", "mcp.json"), "remote")
+	sidecar, err := sharedmcpwrap.HeaderSidecarPath(filepath.Join(".vscode", "mcp.json"), "remote")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -302,7 +304,7 @@ func TestVscodeRemove_BackupFailureDoesNotDeleteSidecar(t *testing.T) {
 		t.Fatal(err)
 	}
 	target := filepath.Join(vsDir, "mcp.json")
-	sidecar, err := headerSidecarPath(target, "remote")
+	sidecar, err := sharedmcpwrap.HeaderSidecarPath(target, "remote")
 	if err != nil {
 		t.Fatal(err)
 	}

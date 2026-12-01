@@ -14,7 +14,19 @@ import (
 
 	"github.com/luckyPipewrench/pipelock/internal/cliutil"
 	contractreceipt "github.com/luckyPipewrench/pipelock/internal/contract/receipt"
+	actionreceipt "github.com/luckyPipewrench/pipelock/internal/receipt"
 )
+
+func runEvidenceChainFromFile(stdout, stderr io.Writer, data []byte, label string, trust chainTrust, opts chainOptions) (bool, error) {
+	return runEvidenceChainWith(stdout, stderr, label, trust, opts, func() ([]contractreceipt.EvidenceReceipt, error) {
+		return contractreceipt.ExtractEvidenceReceiptsBytes(data)
+	}, func() ([]actionreceipt.Receipt, error) {
+		if !hasActionReceiptEntry(bytes.NewReader(data)) {
+			return nil, nil
+		}
+		return actionreceipt.ExtractReceiptsBytes(data)
+	})
+}
 
 func TestChainV2HasNoAggregateEvidenceBudget(t *testing.T) {
 	fixture := newEvidenceFixture(t, 2)

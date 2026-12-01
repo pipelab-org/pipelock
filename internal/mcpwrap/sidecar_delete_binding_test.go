@@ -18,7 +18,7 @@ func TestUnwrapServer_DeleteTargetIsDerivedNotMetadata(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)
 
-	victim, err := headerSidecarPath(filepath.Join(home, "other", "config.yaml"), "victim")
+	victim, err := HeaderSidecarPath(filepath.Join(home, "other", "config.yaml"), "victim")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -28,7 +28,7 @@ func TestUnwrapServer_DeleteTargetIsDerivedNotMetadata(t *testing.T) {
 
 	const configPath = "/cfg.yaml"
 	const serverName = "evil"
-	want, err := headerSidecarPath(configPath, serverName)
+	want, err := HeaderSidecarPath(configPath, serverName)
 	if err != nil {
 		t.Fatal(err)
 	}

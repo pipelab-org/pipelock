@@ -1094,10 +1094,6 @@ func checkDoctorDeploymentBoundary(_ *config.Config) doctorReportCheck {
 	}
 }
 
-func missingReadablePaths(paths ...string) []string {
-	return missingByPredicate(pathReadable, paths...)
-}
-
 func missingReadableFiles(paths ...string) []string {
 	return missingByPredicate(pathReadableFile, paths...)
 }

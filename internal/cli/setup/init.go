@@ -783,10 +783,6 @@ func runInitCanary(cfg *config.Config) *initCanaryResult {
 	return scanCanaryResult(cfg, initCanaryURL(cfg))
 }
 
-func scanCanaryURL(cfg *config.Config, canaryURL string) bool {
-	return scanCanaryResult(cfg, canaryURL).Detected
-}
-
 func scanCanaryResult(cfg *config.Config, canaryURL string) *initCanaryResult {
 	sc, err := scanner.New(cfg)
 	if err != nil {

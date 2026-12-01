@@ -669,27 +669,5 @@ func writeCursorHooksFile(targetDir, targetPath string, output []byte) error {
 	if err := os.MkdirAll(targetDir, 0o750); err != nil {
 		return fmt.Errorf("creating directory %s: %w", targetDir, err)
 	}
-	tmpFile, err := os.CreateTemp(targetDir, "hooks-*.json.tmp")
-	if err != nil {
-		return fmt.Errorf("creating temp file: %w", err)
-	}
-	tmpPath := tmpFile.Name()
-	if _, err := tmpFile.Write(output); err != nil {
-		_ = tmpFile.Close()
-		_ = os.Remove(tmpPath)
-		return fmt.Errorf("writing temp file: %w", err)
-	}
-	if err := tmpFile.Close(); err != nil {
-		_ = os.Remove(tmpPath)
-		return fmt.Errorf("closing temp file: %w", err)
-	}
-	if err := os.Chmod(tmpPath, 0o600); err != nil {
-		_ = os.Remove(tmpPath)
-		return fmt.Errorf("setting permissions: %w", err)
-	}
-	if err := os.Rename(tmpPath, targetPath); err != nil {
-		_ = os.Remove(tmpPath)
-		return fmt.Errorf("renaming temp file to %s: %w", targetPath, err)
-	}
-	return nil
+	return vscodeAtomicWrite(targetPath, output, targetDir)
 }

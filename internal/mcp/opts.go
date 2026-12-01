@@ -347,8 +347,6 @@ type MCPProxyOpts struct {
 	// privacy-safe audit correlation after DoWSubjectKey has been blanked by a
 	// minimum-trust refusal. It does not participate in enforcement.
 	DoWAttribution DoWAttribution
-	// DoWSessionKey is a deprecated alias for older direct pipeline callers.
-	DoWSessionKey string
 	// DoWSubjectAgent and DoWSubjectAgentAuth are the configured fallback
 	// identity components used when no future authenticated MCP principal is
 	// available. Only bound/config-default auth contributes the agent name.

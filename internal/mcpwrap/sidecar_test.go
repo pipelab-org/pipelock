@@ -27,7 +27,7 @@ func TestApplySidecarOps_WriteThenDelete(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)
 
-	path, err := headerSidecarPath("/cfg/config.yaml", "remote")
+	path, err := HeaderSidecarPath("/cfg/config.yaml", "remote")
 	if err != nil {
 		t.Fatalf("headerSidecarPath: %v", err)
 	}
@@ -66,7 +66,7 @@ func TestApplySidecarOps_RollsBackOnWriteFailure(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)
 
-	good, err := headerSidecarPath("/cfg/config.yaml", "good")
+	good, err := HeaderSidecarPath("/cfg/config.yaml", "good")
 	if err != nil {
 		t.Fatalf("headerSidecarPath: %v", err)
 	}
@@ -94,8 +94,8 @@ func TestRollbackSidecarWrites(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)
 
-	one, _ := headerSidecarPath("/cfg.yaml", "one")
-	two, _ := headerSidecarPath("/cfg.yaml", "two")
+	one, _ := HeaderSidecarPath("/cfg.yaml", "one")
+	two, _ := HeaderSidecarPath("/cfg.yaml", "two")
 	ops := []SidecarOp{SidecarWrite(one, []byte("A: 1\n")), SidecarWrite(two, []byte("B: 2\n"))}
 	if err := ApplySidecarOps(ops); err != nil {
 		t.Fatalf("apply: %v", err)
@@ -113,14 +113,14 @@ func TestHeaderSidecarPath_CollisionSafe(t *testing.T) {
 	t.Setenv("HOME", home)
 
 	// Same server name, different config paths -> different sidecars.
-	a, _ := headerSidecarPath("/home/a/mcp.json", "remote")
-	b, _ := headerSidecarPath("/home/b/mcp.json", "remote")
+	a, _ := HeaderSidecarPath("/home/a/mcp.json", "remote")
+	b, _ := HeaderSidecarPath("/home/b/mcp.json", "remote")
 	if a == b {
 		t.Error("different config paths collided on one sidecar")
 	}
 	// Names that sanitize to the same component -> different sidecars (hashed).
-	slashed, _ := headerSidecarPath("/cfg.yaml", "prod/api")
-	under, _ := headerSidecarPath("/cfg.yaml", "prod_api")
+	slashed, _ := HeaderSidecarPath("/cfg.yaml", "prod/api")
+	under, _ := HeaderSidecarPath("/cfg.yaml", "prod_api")
 	if slashed == under {
 		t.Error("prod/api and prod_api collided despite sanitization")
 	}
@@ -156,11 +156,11 @@ func TestValidatedHeaderSidecarDeletePath(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)
 
-	if got, err := validatedHeaderSidecarDeletePath(""); err != nil || got != "" {
+	if got, err := ValidatedHeaderSidecarDeletePath(""); err != nil || got != "" {
 		t.Errorf("empty path: got %q err %v", got, err)
 	}
-	inside, _ := headerSidecarPath("/cfg.yaml", "ok")
-	if got, err := validatedHeaderSidecarDeletePath(inside); err != nil || got != inside {
+	inside, _ := HeaderSidecarPath("/cfg.yaml", "ok")
+	if got, err := ValidatedHeaderSidecarDeletePath(inside); err != nil || got != inside {
 		t.Errorf("valid inside path rejected: got %q err %v", got, err)
 	}
 
@@ -174,7 +174,7 @@ func TestValidatedHeaderSidecarDeletePath(t *testing.T) {
 	}
 	for _, tc := range bad {
 		t.Run(tc.name, func(t *testing.T) {
-			if _, err := validatedHeaderSidecarDeletePath(tc.path); err == nil || !strings.Contains(err.Error(), tc.want) {
+			if _, err := ValidatedHeaderSidecarDeletePath(tc.path); err == nil || !strings.Contains(err.Error(), tc.want) {
 				t.Fatalf("path %q err = %v, want containing %q", tc.path, err, tc.want)
 			}
 		})
@@ -185,11 +185,11 @@ func TestExtractHeaderLines(t *testing.T) {
 	t.Parallel()
 
 	// No headers -> nil.
-	if lines, err := extractHeaderLines(map[string]interface{}{}); err != nil || lines != nil {
+	if lines, err := ExtractHeaderLines(map[string]interface{}{}); err != nil || lines != nil {
 		t.Errorf("no headers: lines=%v err=%v", lines, err)
 	}
 	// Sorted, "Key: Value" form, whitespace trimmed.
-	lines, err := extractHeaderLines(map[string]interface{}{
+	lines, err := ExtractHeaderLines(map[string]interface{}{
 		FieldHeaders: map[string]interface{}{"X-B": " 2 ", "X-A": "1"},
 	})
 	if err != nil {

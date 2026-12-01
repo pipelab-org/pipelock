@@ -333,7 +333,7 @@ func wrapServer(server map[string]interface{}, exe, configFile, targetConfigPath
 		}
 		meta.OriginalURL = originalURL
 
-		headerLines, err := extractHeaderLines(server)
+		headerLines, err := ExtractHeaderLines(server)
 		if err != nil {
 			return nil, nil, nil, err
 		}
@@ -367,7 +367,7 @@ func wrapServer(server map[string]interface{}, exe, configFile, targetConfigPath
 			headerLines, headerCarrierFlags = splitVSCodeHeaders(headerLines, serverName, result)
 		}
 		if len(headerLines) > 0 {
-			path, err := headerSidecarPath(targetConfigPath, serverName)
+			path, err := HeaderSidecarPath(targetConfigPath, serverName)
 			if err != nil {
 				return nil, nil, nil, err
 			}
@@ -484,10 +484,10 @@ func UnwrapServer(server map[string]interface{}, targetConfigPath, serverName st
 
 	var plan *SidecarOp
 	if meta.HeaderSidecarPath != "" {
-		if _, err := validatedHeaderSidecarDeletePath(meta.HeaderSidecarPath); err != nil {
+		if _, err := ValidatedHeaderSidecarDeletePath(meta.HeaderSidecarPath); err != nil {
 			return nil, nil, err
 		}
-		path, err := headerSidecarPath(targetConfigPath, serverName)
+		path, err := HeaderSidecarPath(targetConfigPath, serverName)
 		if err != nil {
 			return nil, nil, err
 		}
