@@ -162,13 +162,13 @@ def main():
             name, action = event.get('Test'), event.get('Action')
             if action == 'build-fail':
                 build_failed = True
-            # Go prints its timeout panic unindented; a test's own log line
-            # quoting the phrase is indented and does not count.
-            if action == 'output' and str(event.get('Output', '')).startswith(TIMEOUT_PANIC):
+            # Go's timeout panic is unindented, unlike t.Log. A passing test
+            # can still print that text directly to stdout.
+            if returncode != 0 and action == 'output' and str(event.get('Output', '')).startswith(TIMEOUT_PANIC):
                 go_timeout = True
             if not go_timeout and name and action in ('run', 'pass', 'fail', 'skip'):
                 events[name] = action
-        if returncode is None or (returncode != 0 and go_timeout):
+        if returncode is None or go_timeout:
             report['capped'] |= deadline is None or remaining() <= 0
             return events, 'timed_out'
         if build_failed or (returncode and 'fail' not in events.values()):

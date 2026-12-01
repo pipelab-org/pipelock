@@ -141,6 +141,25 @@ func TestLogsPanic(t *testing.T) { t.Log("panic: test timed out after 1s"); if V
                             '--out', str(divergent), '--selector', str(SELECTOR)], cwd=root, check=True)
             self.assertIn('TestOther', {r['name'] for r in json.loads(divergent.read_text())['removed']})
 
+    def test_successful_run_keeps_events_after_timeout_like_stdout(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            _, write, commit = repo(root)
+            write('p/code.go', 'package p\nfunc Ready() bool { return false }\n')
+            base = commit('base')
+            write('p/code.go', 'package p\nfunc Ready() bool { return true }\n')
+            write('p/output_test.go', 'package p\nimport ("fmt"; "testing")\n'
+                  'func TestOutput(t *testing.T) {\n'
+                  '    if !Ready() { t.Fatal("base failure") }\n'
+                  '    fmt.Println("panic: test timed out after 1s")\n'
+                  '}\n')
+            head = commit('head')
+            data = report(root, base, head)
+            row, = data['tests']
+            self.assertEqual(row['classification'], 'fails_on_base')
+            self.assertTrue(row['evidence'])
+            self.assertFalse(data['incomplete'])
+
     def test_hybrid_timeout_preserves_finished_and_later_results(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
