@@ -2,7 +2,7 @@
 
 End-to-end latency, cold-start, and steady-state memory measurement for a running pipelock instance. Five transports: HTTP, SSE, tool-call chain, MCP stdio, WebSocket. All backends are deterministic in-repo mocks so numbers are reproducible without external API keys.
 
-The goal is to answer **"how much does pipelock add to my agent's request path?"** with numbers a reader can re-run on their own machine. It is **not** a competitive benchmark and not a security correctness benchmark — see [`agent-egress-bench`](https://github.com/luckyPipewrench/agent-egress-bench) for accuracy.
+The goal is to answer **"how much does pipelock add to my agent's request path?"** with numbers a reader can re-run on their own machine. It is **not** a competitive benchmark and not a security correctness benchmark — see [`agent-egress-bench`](https://github.com/pipelab-org/agent-egress-bench) for accuracy. (Pinned Gauntlet release, baseline, and acceptance policy files for CI live separately under `benchmark/`.)
 
 ## Quick start
 
@@ -157,7 +157,7 @@ bench/egress/
     default.yaml     Balanced + default patterns
     full.yaml        Strict + every scanner
   cmd/bench-egress/  Entry binary
-  run-all.sh         Wrapper that builds pipelock + bench-egress + mcpstdio and runs
+  run-all.sh         Wrapper that builds pipelock + bench-egress + mcpstdio in a temporary directory and runs
   README.md          (this file)
 ```
 

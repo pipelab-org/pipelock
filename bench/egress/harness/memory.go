@@ -7,6 +7,7 @@ import (
 	"bufio"
 	"context"
 	"fmt"
+	"io"
 	"math"
 	"net/http"
 	"os"
@@ -300,13 +301,19 @@ func readProcStatus(pid int) (MemorySample, error) {
 		return MemorySample{}, fmt.Errorf("open status: %w", err)
 	}
 	defer func() { _ = f.Close() }()
+	return parseProcStatus(f)
+}
+
+func parseProcStatus(r io.Reader) (MemorySample, error) {
 	var sample MemorySample
-	sc := bufio.NewScanner(f)
+	var sawRSS bool
+	sc := bufio.NewScanner(r)
 	for sc.Scan() {
 		line := sc.Text()
 		switch {
 		case strings.HasPrefix(line, "VmRSS:"):
 			sample.RSSKB = parseKB(line)
+			sawRSS = sample.RSSKB > 0
 		case strings.HasPrefix(line, "VmPeak:"):
 			sample.VmPeakKB = parseKB(line)
 		case strings.HasPrefix(line, "VmSize:"):
@@ -315,6 +322,9 @@ func readProcStatus(pid int) (MemorySample, error) {
 	}
 	if err := sc.Err(); err != nil {
 		return MemorySample{}, err
+	}
+	if !sawRSS {
+		return MemorySample{}, fmt.Errorf("proc status missing valid VmRSS")
 	}
 	return sample, nil
 }

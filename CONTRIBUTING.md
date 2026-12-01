@@ -69,7 +69,7 @@ golangci-lint run --build-tags enterprise ./...
 
 `make fuzz` runs the targets in [`.github/fuzz-targets.json`](.github/fuzz-targets.json) for 30 seconds each. Add new native Go fuzz functions to that manifest; `python3 -m unittest scripts.test_go_fuzz_workflow` checks that every function is listed and that the Makefile and workflow use the same list.
 
-The advisory pull-request workflow runs each target in a separate job on Go 1.27, because Go 1.26's fuzzer can report a clean run as failed when `-fuzztime` expires ([go.dev/issue/75804](https://go.dev/issue/75804)). Use Go 1.27 or later to reproduce CI results. Each job starts from checked-in `testdata/fuzz` corpora and `f.Add` seeds, with fresh Go cache storage and no downloads from earlier runs. Any failure of the fuzz step, including a crash, fails the job; the job then uploads the target's `testdata/fuzz` directory for debugging when Go wrote a failing input there (a crash on an `f.Add` seed writes none). Debug artifacts are never restored as input, and newly discovered interesting inputs do not persist between CI runs. This uses Go's native fuzz engine without libFuzzer or sanitizer instrumentation.
+The advisory pull-request workflow runs each target in a separate job on Go 1.27, because Go 1.26's fuzzer can report a clean run as failed when `-fuzztime` expires ([go.dev/issue/75804](https://go.dev/issue/75804)). Use Go 1.27 or later to reproduce CI results. Each job starts from each target's `f.Add` seeds (plus any package-relative `testdata/fuzz/<target>/` corpus if checked in; none are checked in today), with fresh Go cache storage and no downloads from earlier runs. Any failure of the fuzz step, including a crash, fails the job; the job then uploads the target's `testdata/fuzz` directory for debugging when Go wrote a failing input there (a crash on an `f.Add` seed writes none). Debug artifacts are never restored as input, and newly discovered interesting inputs do not persist between CI runs. This uses Go's native fuzz engine without libFuzzer or sanitizer instrumentation.
 
 ## Pull Requests
 
@@ -156,9 +156,7 @@ See [docs/benchmarks.md](docs/benchmarks.md) for methodology and results.
 
 ## Python dependencies
 
-A small amount of Python lives in the repo: the cross-implementation
-verifier fixture at `testdata/python_verifier_fixture/` and the
-script-test dependency at `.github/requirements-scripts-test.txt`.
+Python is used across repository tooling and verification (`scripts/`, `sdk/verifiers/python/`, `sdk/conformance/`, `examples/`, `test/`, `internal/`, and `testdata/python_verifier_fixture/`). Hash-pinned `requirements*.txt` lockfiles are maintained at `.github/requirements-scripts-test.txt`, `sdk/verifiers/python/requirements.txt`, `sdk/conformance/pyverify-requirements.txt`, and `testdata/python_verifier_fixture/requirements.txt`.
 
 Generated Python lockfiles (`requirements*.txt`) use exact `==` versions and `--hash` entries. Source manifests (`requirements*.in`) may use version ranges; generated lockfiles may not use `>=`, `<=`, `~=`, `>`, `<`, or `===`.
 
@@ -234,6 +232,8 @@ enterprise/            Multi-agent features (ELv2, see enterprise/LICENSE)
 configs/               7 preset config files (balanced, strict, audit, claude-code, cursor, generic-agent, hostile-model)
 docs/                  Guides, OWASP mapping, comparison
 ```
+
+Go unit and integration tests live alongside their packages (`*_test.go`) with package-local `testdata/` fixtures. Other top-level directories include `sdk/` (reference verifiers and conformance vectors), `schemas/`, `charts/`, `examples/`, `deploy/`, `bench/` (in-repo overhead harness), `benchmark/` (Gauntlet CI pins), `test/` (manual integration/conformance rigs and standalone WebSocket probe helper), `testdata/` (Python golden-vector fixture), `scripts/`, and `tools/`.
 
 ## Architecture
 
