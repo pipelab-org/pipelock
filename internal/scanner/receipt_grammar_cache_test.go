@@ -4,8 +4,11 @@
 package scanner
 
 import (
+	"encoding/base32"
 	"regexp"
 	"testing"
+
+	"github.com/luckyPipewrench/pipelock/internal/config"
 )
 
 func TestReceiptGrammarMatchCache(t *testing.T) {
@@ -65,5 +68,46 @@ func TestReceiptGrammarMatchCacheDoesNotRetainOverBudget(t *testing.T) {
 	}
 	if len(cache.receiptGrammar) != 0 || cache.receiptGrammarBytes != maxDecodeTotalBytes {
 		t.Fatal("grammar cache retained an over-budget entry")
+	}
+}
+
+func TestReceiptGrammarCacheWiring(t *testing.T) {
+	cfg := config.Defaults()
+	cfg.DLP.ScanEnv = false
+	const patternName = "Synthetic record"
+	cfg.DLP.Patterns = []config.DLPPattern{{Name: patternName, Regex: `[A-Z]{16}`}}
+	s := MustNew(cfg)
+	t.Cleanup(s.Close)
+	ctx, release := WithSharedDecodes(t.Context())
+	defer release()
+	cache := sharedDecodesFrom(ctx)
+	evaluations := 0
+	for _, shape := range s.reassemblyPlan.assembled.shapes {
+		if s.reassemblyPlan.patterns[shape.id].name == patternName {
+			shape.validate = &compiledPattern{re: shape.local, validate: func(string) bool {
+				evaluations++
+				return true
+			}}
+		}
+	}
+	const fixture = "SAMPLEWINDOWTEXT"
+	text := base32.StdEncoding.WithPadding(base32.NoPadding).EncodeToString([]byte(fixture))
+	first := 0
+	for run := range 2 {
+		result := s.ScanTextForReceiptDLP(ctx, text)
+		if result.Clean || result.Incomplete {
+			t.Fatalf("scan %d: clean=%t incomplete=%t", run, result.Clean, result.Incomplete)
+		}
+		if len(cache.receiptGrammar) == 0 {
+			t.Fatal("receipt scanner did not populate its shared grammar cache")
+		}
+		if run == 0 {
+			if evaluations == 0 {
+				t.Fatal("fixture did not exercise the grammar validator")
+			}
+			first = evaluations
+		} else if evaluations != first {
+			t.Fatalf("second receipt scan evaluated %d cached windows", evaluations-first)
+		}
 	}
 }
