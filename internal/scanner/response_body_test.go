@@ -1115,14 +1115,16 @@ func fillSeededBinary(buf []byte, seed uint64) {
 	}
 }
 
-// The 24 seeds are split across two tests so CI can place each half on a
-// different race shard; together they cover the same seed range.
+// Split the 24 seeds into four top-level tests so CI can place each group
+// independently and keep each group under the early per-test race ceiling.
 func TestScanResponseBody_SeededRandomBinaryIsClean(t *testing.T) {
-	assertSeededRandomBinaryClean(t, 0, 12)
+	assertSeededRandomBinaryClean(t, 0, 6)
 }
 
-// Seeds 12-24 are two top-level tests: as one, the race detector put it within
-// noise of the CI ceiling for a single top-level test.
+func TestScanResponseBody_SeededRandomBinaryIsCleanMiddleSeeds(t *testing.T) {
+	assertSeededRandomBinaryClean(t, 6, 12)
+}
+
 func TestScanResponseBody_SeededRandomBinaryIsCleanUpperSeeds(t *testing.T) {
 	assertSeededRandomBinaryClean(t, 12, 18)
 }

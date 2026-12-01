@@ -9,9 +9,16 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
+
+var issuerFixtureSequence atomic.Uint64
+
+func issuerFixtureName(prefix string) string {
+	return prefix + "." + strconv.FormatUint(issuerFixtureSequence.Add(1), 10)
+}
 
 func digestOf(s string) string {
 	sum := sha256.Sum256([]byte(s))
@@ -22,13 +29,13 @@ func digestOf(s string) string {
 func advanceClock(t *testing.T, d time.Duration) {
 	t.Helper()
 	mu.Lock()
-	saved := now
+	savedClock, savedPrune := now, lastPrune
 	base := now()
 	now = func() time.Time { return base.Add(d) }
 	mu.Unlock()
 	t.Cleanup(func() {
 		mu.Lock()
-		now = saved
+		now, lastPrune = savedClock, savedPrune
 		mu.Unlock()
 	})
 }
@@ -58,12 +65,14 @@ func waitReleased(t *testing.T, digests ...string) {
 }
 
 func TestSumAndComputed(t *testing.T) {
-	iss := NewIssuer("test.record")
-	d := digestOf("config bytes")
+	name := issuerFixtureName("test.record")
+	iss := NewIssuer(name)
+	input := "config bytes for " + name
+	d := digestOf(input)
 	if Computed(d) {
 		t.Fatal("digest computed before it was recorded")
 	}
-	got := iss.Sum([]byte("config bytes"))
+	got := iss.Sum([]byte(input))
 	if got.String() != d || !got.Held() || !Computed(d) {
 		t.Fatalf("recorded digest not computed: %q", got)
 	}
@@ -85,7 +94,7 @@ func TestSumAndComputed(t *testing.T) {
 
 func TestChosenDigestCannotAcquireOrigin(t *testing.T) {
 	chosen := strings.Repeat("ab57", 16)
-	iss := NewIssuer("test.chosen")
+	iss := NewIssuer(issuerFixtureName("test.chosen"))
 	computed := iss.Sum([]byte(chosen))
 	if computed.String() == chosen || Computed(chosen) || !Computed(computed.String()) {
 		t.Fatal("a chosen digest acquired origin instead of its computed hash")
@@ -118,7 +127,7 @@ func TestChosenDigestCannotAcquireOrigin(t *testing.T) {
 // survives any number of unrelated digests, their collection, and the
 // grace period, and the dropped ones are forgotten so memory stays bounded.
 func TestHeldOriginSurvivesUnrelatedDigests(t *testing.T) {
-	iss := NewIssuer("test.flood")
+	iss := NewIssuer(issuerFixtureName("test.flood"))
 	held := iss.Sum([]byte("long-lived policy"))
 	const flood = 2 * 4096
 	dropped := make([]string, 0, flood)
@@ -156,7 +165,7 @@ func TestHeldOriginSurvivesUnrelatedDigests(t *testing.T) {
 }
 
 func TestReleasedOriginHasGraceAndRetainExtendsIt(t *testing.T) {
-	iss := NewIssuer("test.grace")
+	iss := NewIssuer(issuerFixtureName("test.grace"))
 	s := iss.Sum([]byte("handed to an emitter")).String()
 	other := iss.Sum([]byte("never retained")).String()
 	waitReleased(t, s, other)
@@ -182,8 +191,9 @@ func TestReleasedOriginHasGraceAndRetainExtendsIt(t *testing.T) {
 }
 
 func TestNewIssuerRefusesDuplicatesAndEmpty(t *testing.T) {
-	NewIssuer("test.dup")
-	for name, issuer := range map[string]string{"duplicate": "test.dup", "empty": ""} {
+	duplicate := issuerFixtureName("test.dup")
+	NewIssuer(duplicate)
+	for name, issuer := range map[string]string{"duplicate": duplicate, "empty": ""} {
 		func() {
 			defer func() {
 				if recover() == nil {
