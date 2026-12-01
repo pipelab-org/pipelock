@@ -20,6 +20,7 @@ on:
       - 'cmd/pipelock/**'
       - 'cmd/pipelock-verifier/**'
       - 'cmd/pipelock-verifier-wasm/**'
+      - 'configs/**'
       - 'deploy/wasm-verify/**'
       - 'Makefile'
       - 'internal/**'
@@ -30,6 +31,7 @@ on:
       - 'sdk/conformance/**'
       - 'release/verifier-installers.json'
       - 'scripts/release-verifier-install-gate.sh'
+      - 'scripts/release-verifier-install-gate-lib.sh'
       - '.github/workflows/verifiers.yaml'
   pull_request:
     paths:
@@ -40,6 +42,7 @@ on:
       - 'cmd/pipelock/**'
       - 'cmd/pipelock-verifier/**'
       - 'cmd/pipelock-verifier-wasm/**'
+      - 'configs/**'
       - 'deploy/wasm-verify/**'
       - 'Makefile'
       - 'internal/**'
@@ -50,6 +53,7 @@ on:
       - 'sdk/conformance/**'
       - 'release/verifier-installers.json'
       - 'scripts/release-verifier-install-gate.sh'
+      - 'scripts/release-verifier-install-gate-lib.sh'
       - '.github/workflows/verifiers.yaml'
 
 concurrency:

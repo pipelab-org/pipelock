@@ -233,7 +233,7 @@ configs/               7 preset config files (balanced, strict, audit, claude-co
 docs/                  Guides, OWASP mapping, comparison
 ```
 
-Go unit and integration tests live alongside their packages (`*_test.go`) with package-local `testdata/` fixtures. Other top-level directories include `sdk/` (reference verifiers and conformance vectors), `schemas/`, `charts/`, `examples/`, `deploy/`, `bench/` (in-repo overhead harness), `benchmark/` (Gauntlet CI pins), `test/` (manual integration/conformance rigs), `testdata/` (Python golden-vector fixture), `tests/` (standalone WebSocket probe helper), `scripts/`, and `tools/`.
+Go unit and integration tests live alongside their packages (`*_test.go`) with package-local `testdata/` fixtures. Other top-level directories include `sdk/` (reference verifiers and conformance vectors), `schemas/`, `charts/`, `examples/`, `deploy/`, `bench/` (in-repo overhead harness), `benchmark/` (Gauntlet CI pins), `test/` (manual integration/conformance rigs and standalone WebSocket probe helper), `testdata/` (Python golden-vector fixture), `scripts/`, and `tools/`.
 
 ## Architecture
 

@@ -52,6 +52,7 @@ pipelock-audit.log
 
 # Temp build dir for generate.sh
 .gen-shadow-*
+/.bench-egress-build.*/
 /pipelock-playground-demo
 /pipelock-playground-broker
 /pipelock-playground-live

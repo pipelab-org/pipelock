@@ -97,6 +97,7 @@ class SpecialistWorkflowTriggerTest(unittest.TestCase):
             "cmd/pipelock/**",
             "cmd/pipelock-verifier/**",
             "cmd/pipelock-verifier-wasm/**",
+            "configs/**",
             "deploy/wasm-verify/**",
             "Makefile",
             "internal/**",
@@ -104,6 +105,8 @@ class SpecialistWorkflowTriggerTest(unittest.TestCase):
             "sdk/verifiers/**",
             "sdk/audit-packet/**",
             "sdk/conformance/**",
+            "scripts/release-verifier-install-gate.sh",
+            "scripts/release-verifier-install-gate-lib.sh",
             ".github/workflows/verifiers.yaml",
         ):
             self.assertIn(expected, push_paths)
@@ -122,6 +125,8 @@ class SpecialistWorkflowTriggerTest(unittest.TestCase):
             "sdk/verifiers/ts/package-lock.json",
             "sdk/conformance/corpus-gate.sh",
             "sdk/audit-packet/v0.json",
+            "configs/balanced.yaml",
+            "scripts/release-verifier-install-gate-lib.sh",
         ):
             self.assertTrue(is_selected(push_paths, changed), changed)
         for unrelated in (
@@ -139,10 +144,18 @@ class SpecialistWorkflowTriggerTest(unittest.TestCase):
         self.assertNotIn("if:", job)
 
     def test_example_push_and_pr_inputs_stay_equivalent(self):
+        push_paths = event_paths(self.examples, "push")
         self.assertEqual(
-            event_paths(self.examples, "push"),
+            push_paths,
             event_paths(self.examples, "pull_request"),
         )
+        for changed in (
+            ".dockerignore",
+            "configs/balanced.yaml",
+            "enterprise/conductor/audit_segment.go",
+            "scripts/git-version.sh",
+        ):
+            self.assertTrue(is_selected(push_paths, changed), changed)
 
     def test_native_fuzz_selects_actual_fuzzer_inputs_but_not_docs(self):
         paths = event_paths(self.fuzz, "pull_request")

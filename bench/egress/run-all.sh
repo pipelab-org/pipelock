@@ -29,6 +29,16 @@ while [[ $# -gt 0 ]]; do
       shift
       ;;
     --output)
+      if [[ $# -lt 2 ]]; then
+        echo "missing or invalid value for --output" >&2
+        exit 1
+      fi
+      case "$2" in
+        ""|--release|--long|--output|-h|--help)
+          echo "missing or invalid value for --output" >&2
+          exit 1
+          ;;
+      esac
       output="$2"
       shift 2
       ;;
@@ -49,18 +59,57 @@ EOF
   esac
 done
 
+make_exec_build_dir() {
+  local base dir probe
+  for base in "$PWD" "${TMPDIR:-/tmp}"; do
+    [[ -d "$base" && -w "$base" ]] || continue
+    if [[ "$base" == "$PWD" ]]; then
+      dir="$(mktemp -d "$base/.bench-egress-build.XXXXXX" 2>/dev/null || true)"
+    else
+      dir="$(mktemp -d "$base/pipelock-bench-egress.XXXXXX" 2>/dev/null || true)"
+    fi
+    [[ -n "$dir" ]] || continue
+    probe="$dir/.exec-probe"
+    if printf '#!/bin/sh\nexit 0\n' > "$probe" 2>/dev/null \
+      && chmod +x "$probe" 2>/dev/null \
+      && "$probe" >/dev/null 2>&1; then
+      rm -f "$probe"
+      printf '%s\n' "$dir"
+      return 0
+    fi
+    rm -rf "$dir"
+  done
+  echo "could not create an executable temporary build directory" >&2
+  return 1
+}
+
+build_dir="$(make_exec_build_dir)"
+cleanup() {
+  rm -rf "$build_dir"
+}
+trap cleanup EXIT
+
+go_tmpdir="${GOTMPDIR:-}"
+if [[ -z "$go_tmpdir" || ! -d "$go_tmpdir" || ! -w "$go_tmpdir" ]]; then
+  if [[ -n "${TMPDIR:-}" && -d "$TMPDIR" && -w "$TMPDIR" ]]; then
+    go_tmpdir="$TMPDIR"
+  else
+    go_tmpdir="$build_dir"
+  fi
+fi
+
 echo "[run-all] building pipelock binary"
-go build -o ./pipelock ./cmd/pipelock
+GOTMPDIR="$go_tmpdir" go build -o "$build_dir/pipelock" ./cmd/pipelock
 
 echo "[run-all] building bench-egress binary"
-go build -o ./bench-egress ./bench/egress/cmd/bench-egress
+GOTMPDIR="$go_tmpdir" go build -o "$build_dir/bench-egress" ./bench/egress/cmd/bench-egress
 
 echo "[run-all] building mcpstdio mock binary"
-go build -o ./bench-mcpstdio ./bench/egress/mocks/mcpstdio
+GOTMPDIR="$go_tmpdir" go build -o "$build_dir/bench-mcpstdio" ./bench/egress/mocks/mcpstdio
 
 bench_args=(
-  --pipelock-binary ./pipelock
-  --mcpstdio-binary ./bench-mcpstdio
+  --pipelock-binary "$build_dir/pipelock"
+  --mcpstdio-binary "$build_dir/bench-mcpstdio"
   --config-dir bench/egress/configs
   --output "$output"
 )
@@ -75,6 +124,6 @@ case "$mode" in
 esac
 
 echo "[run-all] running bench-egress (mode=$mode)"
-./bench-egress "${bench_args[@]}"
+"$build_dir/bench-egress" "${bench_args[@]}"
 
 echo "[run-all] results written to $output"

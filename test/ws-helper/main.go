@@ -14,7 +14,7 @@
 //	ws-helper send-compressed <url> <payload>   Send an RSV1 frame, print response, "CLOSED", "HTTP_<status>", or "DIAL_FAILED".
 //	ws-helper serve-html <port> <html>          Start an HTTP server that returns <html> as text/html.
 //
-// Build: go build -o /tmp/ws-helper ./tests/ws-helper
+// Build: go build -o /tmp/ws-helper ./test/ws-helper
 package main
 
 import (

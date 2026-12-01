@@ -367,7 +367,7 @@ func TestClineInstall_BackupCreated(t *testing.T) {
 // source round-trips byte-exact through install + remove. Prior to the
 // ArgsPresent metadata field, unwrap dropped empty args entirely because
 // the restore branch gated on len(meta.OriginalArgs) > 0; the E2E harness
-// in tests/e2e/cline-install.sh surfaced this in production-shaped configs.
+// in scripts/e2e/cline-install.sh surfaced this in production-shaped configs.
 func TestClineRoundTrip_PreservesEmptyArgs(t *testing.T) {
 	path := writeClineFile(t, testClineStdioEmptyArgs)
 
