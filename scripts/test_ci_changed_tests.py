@@ -83,6 +83,8 @@ func Testhelper() {}
                 'package fixture\nimport "testing"\nfunc TestPlatform(t *testing.T) { t.Log("linux") }\n')
             (root / "race_test.go").write_text(
                 '//go:build race\n\npackage fixture\nimport "testing"\nfunc TestRace(t *testing.T) {}\n')
+            (root / "norace_test.go").write_text(
+                '//go:build !race\n\npackage fixture\nimport "testing"\nfunc TestNoRace(t *testing.T) {}\n')
             (root / "testdata").mkdir()
             (root / "testdata" / "fixture_test.go").write_text("intentionally invalid fixture")
             (root / "_ignored_test.go").write_text("intentionally invalid fixture")
@@ -97,6 +99,10 @@ func Testhelper() {}
             # and the enterprise-tagged file only under -tags enterprise.
             self.assertEqual({test["name"] for test in oss_tests}, common)
             self.assertEqual({test["name"] for test in enterprise_tests}, common | {"TestEnterprise"})
+            no_race = subprocess.run([str(self.binary), "--no-race", "--base", base, "--head", head],
+                                     cwd=root, check=True, capture_output=True, text=True)
+            self.assertEqual({test["name"] for test in json.loads(no_race.stdout)},
+                             (common - {"TestRace"}) | {"TestNoRace"})
             # A body edit or a move to another file of the same package is not new;
             # a name only another platform's base file declared is.
             self.assertEqual({test["name"] for test in oss_tests if not test["new"]}, {"TestBody", "TestMoved"})

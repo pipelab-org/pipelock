@@ -206,8 +206,11 @@ func main() {
 	base := flag.String("base", "", "base Git revision (normally the merge base)")
 	head := flag.String("head", "HEAD", "head Git revision")
 	tags := flag.String("tags", "", "comma-separated build tags of the measured variant")
+	noRace := flag.Bool("no-race", false, "select tests without the race build tag")
 	flag.Parse()
-	buildCtx.BuildTags = []string{"race"}
+	if !*noRace {
+		buildCtx.BuildTags = []string{"race"}
+	}
 	for _, tag := range strings.Split(*tags, ",") {
 		if tag != "" {
 			buildCtx.BuildTags = append(buildCtx.BuildTags, tag)
