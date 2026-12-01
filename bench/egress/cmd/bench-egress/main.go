@@ -586,26 +586,47 @@ func absOrSelf(p string) string {
 
 func resolveOutputTarget(path string) (string, error) {
 	const maxSymlinkHops = 40
-	cur := filepath.Clean(path)
-	for i := 0; i < maxSymlinkHops; i++ {
+	cur := path
+	for hops := 0; hops <= maxSymlinkHops; hops++ {
+		if resolved, err := filepath.EvalSymlinks(cur); err == nil {
+			return filepath.Clean(resolved), nil
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return "", fmt.Errorf("resolve output path %q: %w", cur, err)
+		}
+
 		info, err := os.Lstat(cur)
 		if err != nil {
 			if errors.Is(err, os.ErrNotExist) {
-				return cur, nil
+				return filepath.Clean(cur), nil
 			}
 			return "", fmt.Errorf("stat output path %q: %w", cur, err)
 		}
 		if info.Mode()&os.ModeSymlink == 0 {
-			return cur, nil
+			return filepath.Clean(cur), nil
 		}
+		if hops == maxSymlinkHops {
+			return "", fmt.Errorf("too many symlinks resolving output path %q", path)
+		}
+
 		linkDest, err := os.Readlink(cur)
 		if err != nil {
 			return "", fmt.Errorf("read output symlink %q: %w", cur, err)
 		}
 		if !filepath.IsAbs(linkDest) {
-			linkDest = filepath.Join(filepath.Dir(cur), linkDest)
+			cur = filepath.Dir(cur) + string(os.PathSeparator) + linkDest
+		} else {
+			cur = linkDest
 		}
-		cur = filepath.Clean(linkDest)
+		// Resolve the parent directory before cleaning so ".." after an
+		// intermediate symlink follows the symlinked directory instead of
+		// lexically collapsing.
+		if idx := strings.LastIndexByte(cur, os.PathSeparator); idx > 0 {
+			rawParent := cur[:idx]
+			base := cur[idx+1:]
+			if resolvedParent, err := filepath.EvalSymlinks(rawParent); err == nil {
+				cur = filepath.Join(resolvedParent, base)
+			}
+		}
 	}
 	return "", fmt.Errorf("too many symlinks resolving output path %q", path)
 }

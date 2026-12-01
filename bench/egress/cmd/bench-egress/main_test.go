@@ -498,6 +498,47 @@ func TestWriteJSON_PreservesSymlink(t *testing.T) {
 	if firstDecoded.Mode != "first" {
 		t.Fatalf("dangling target mode = %q, want first", firstDecoded.Mode)
 	}
+
+	// Symlink destination containing ".." after an intermediate directory
+	// symlink must resolve through the symlinked directory rather than
+	// lexically collapsing to the outer directory.
+	subChild := filepath.Join(dir, "sub", "child")
+	if err := os.MkdirAll(subChild, 0o750); err != nil {
+		t.Fatalf("mkdir sub/child: %v", err)
+	}
+	if err := os.Symlink(subChild, filepath.Join(dir, "nested")); err != nil {
+		t.Fatalf("symlink nested: %v", err)
+	}
+	outerFile := filepath.Join(dir, "out.json")
+	outerSentinel := []byte("{\"mode\":\"outer-untouched\"}\n")
+	if err := os.WriteFile(outerFile, outerSentinel, 0o600); err != nil {
+		t.Fatalf("write outer sentinel: %v", err)
+	}
+	reportLink := filepath.Join(dir, "report.json")
+	if err := os.Symlink("nested/../out.json", reportLink); err != nil {
+		t.Fatalf("symlink report.json: %v", err)
+	}
+	if err := writeJSON(context.Background(), reportLink, &Report{BenchVersion: "0.1.0", Mode: "sub-out"}); err != nil {
+		t.Fatalf("writeJSON through nested/../out.json symlink: %v", err)
+	}
+	gotOuter, err := os.ReadFile(filepath.Clean(outerFile))
+	if err != nil {
+		t.Fatalf("read outer file: %v", err)
+	}
+	if string(gotOuter) != string(outerSentinel) {
+		t.Fatalf("outer file was overwritten: got %q, want %q", gotOuter, outerSentinel)
+	}
+	gotSub, err := os.ReadFile(filepath.Clean(filepath.Join(dir, "sub", "out.json")))
+	if err != nil {
+		t.Fatalf("read sub/out.json: %v", err)
+	}
+	var subDecoded Report
+	if err := json.Unmarshal(gotSub, &subDecoded); err != nil {
+		t.Fatalf("unmarshal sub/out.json: %v", err)
+	}
+	if subDecoded.Mode != "sub-out" {
+		t.Fatalf("sub/out.json mode = %q, want sub-out", subDecoded.Mode)
+	}
 }
 
 func TestRunWithContext_EarlyCancelDoesNotSpawnPipelock(t *testing.T) {
