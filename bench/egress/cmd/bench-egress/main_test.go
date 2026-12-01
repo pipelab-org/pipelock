@@ -549,12 +549,26 @@ func TestRunWithContext_EarlyCancelDoesNotSpawnPipelock(t *testing.T) {
 	binA := filepath.Join(dir, "pipelock")
 	binB := filepath.Join(dir, "mcpstdio")
 	stub := "#!/bin/sh\necho spawned > \"" + marker + "\"\nexit 0\n"
-	if err := os.WriteFile(binA, []byte(stub), 0o700); err != nil { //nolint:gosec // executable test stub in TempDir
-		t.Fatalf("write stub binary: %v", err)
+	writeExecStub := func(path, content string) {
+		t.Helper()
+		f, err := os.OpenFile(filepath.Clean(path), os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
+		if err != nil {
+			t.Fatalf("create stub binary: %v", err)
+		}
+		if _, err := f.WriteString(content); err != nil {
+			_ = f.Close()
+			t.Fatalf("write stub binary: %v", err)
+		}
+		if err := f.Chmod(0o700); err != nil {
+			_ = f.Close()
+			t.Fatalf("chmod stub binary: %v", err)
+		}
+		if err := f.Close(); err != nil {
+			t.Fatalf("close stub binary: %v", err)
+		}
 	}
-	if err := os.WriteFile(binB, []byte("#!/bin/sh\nexit 0\n"), 0o700); err != nil { //nolint:gosec // executable test stub in TempDir
-		t.Fatalf("write stub binary: %v", err)
-	}
+	writeExecStub(binA, stub)
+	writeExecStub(binB, "#!/bin/sh\nexit 0\n")
 	cfgDir := filepath.Join(dir, "configs")
 	if err := os.MkdirAll(cfgDir, 0o750); err != nil {
 		t.Fatalf("mkdir configs: %v", err)
