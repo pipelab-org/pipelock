@@ -34,6 +34,14 @@ const (
 	// a static asset name before its path segment is scored. Rollup's default
 	// hash length is eight: src/utils/hashPlaceholders.ts, DEFAULT_HASH_SIZE.
 	maxAssetHashSlotLen = 8
+
+	// pathStructureDelimiters are the RFC 3986 section 3.3 path sub-delims except
+	// '+' (a Base64 character), plus ':' and '@'.
+	pathStructureDelimiters = "!$&'()*,;=:@"
+
+	// maxPathStructureDelimiters bounds the delimiters a segment may have set
+	// aside. The value is chosen, not published.
+	maxPathStructureDelimiters = 8
 )
 
 // assetExtensions are the static asset suffixes whose trailing build-hash
@@ -346,12 +354,56 @@ func (s *Scanner) pathEntropy(path string) (float64, bool) {
 	return s.pathEntropySkipping(path, nil)
 }
 
+// pathSegmentStructureAllows reports whether a blocked request-path segment
+// passes once URL addressing syntax is accounted for. It never adds a block.
+// Identifiers such as composite site IDs are left to origin-issued ID relief.
+func (s *Scanner) pathSegmentStructureAllows(segment string) bool {
+	delimCount := 0
+	for i := 0; i < len(segment); i++ {
+		if strings.IndexByte(pathStructureDelimiters, segment[i]) >= 0 {
+			delimCount++
+		}
+	}
+	if delimCount == 0 || delimCount > maxPathStructureDelimiters {
+		return false
+	}
+	parts := strings.FieldsFunc(segment, func(r rune) bool {
+		return strings.ContainsRune(pathStructureDelimiters, r)
+	})
+	for _, p := range parts {
+		if _, blocked := s.pathSegmentEntropy(p); blocked {
+			return false
+		}
+	}
+	joined := strings.Join(parts, "")
+	if len(joined) < s.entropyMinLen || math.Log2(float64(len(joined))) <= s.entropyThreshold {
+		return false
+	}
+	_, blocked := s.pathSegmentEntropy(joined)
+	return !blocked
+}
+
 // pathEntropySkipping scores path like pathEntropy but leaves out each
 // segment skip accepts. Only a segment that would block is offered to skip.
+// It deliberately does not account for URL addressing syntax; only
+// requestPathEntropy does, for the request URL's own path.
 func (s *Scanner) pathEntropySkipping(path string, skip func(segment string) bool) (float64, bool) {
+	return s.pathEntropyScore(path, false, skip)
+}
+
+// requestPathEntropy scores the request URL's own path. Unlike paths of URLs
+// carried inside query values, it accounts for URL addressing syntax.
+func (s *Scanner) requestPathEntropy(path string, skip func(segment string) bool) (float64, bool) {
+	return s.pathEntropyScore(path, true, skip)
+}
+
+func (s *Scanner) pathEntropyScore(path string, structure bool, skip func(segment string) bool) (float64, bool) {
 	segments := strings.Split(path, "/")
 	for i, segment := range segments {
 		entropy, blocked := s.pathSegmentEntropy(segment)
+		if blocked && structure && s.pathSegmentStructureAllows(segment) {
+			blocked = false
+		}
 		if blocked && skip != nil && skip(segment) {
 			continue
 		}
