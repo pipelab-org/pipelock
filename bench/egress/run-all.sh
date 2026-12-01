@@ -89,14 +89,23 @@ cleanup() {
 }
 trap cleanup EXIT
 
+go_tmpdir="${GOTMPDIR:-}"
+if [[ -z "$go_tmpdir" || ! -d "$go_tmpdir" || ! -w "$go_tmpdir" ]]; then
+  if [[ -n "${TMPDIR:-}" && -d "$TMPDIR" && -w "$TMPDIR" ]]; then
+    go_tmpdir="$TMPDIR"
+  else
+    go_tmpdir="$build_dir"
+  fi
+fi
+
 echo "[run-all] building pipelock binary"
-GOTMPDIR="$build_dir" go build -o "$build_dir/pipelock" ./cmd/pipelock
+GOTMPDIR="$go_tmpdir" go build -o "$build_dir/pipelock" ./cmd/pipelock
 
 echo "[run-all] building bench-egress binary"
-GOTMPDIR="$build_dir" go build -o "$build_dir/bench-egress" ./bench/egress/cmd/bench-egress
+GOTMPDIR="$go_tmpdir" go build -o "$build_dir/bench-egress" ./bench/egress/cmd/bench-egress
 
 echo "[run-all] building mcpstdio mock binary"
-GOTMPDIR="$build_dir" go build -o "$build_dir/bench-mcpstdio" ./bench/egress/mocks/mcpstdio
+GOTMPDIR="$go_tmpdir" go build -o "$build_dir/bench-mcpstdio" ./bench/egress/mocks/mcpstdio
 
 bench_args=(
   --pipelock-binary "$build_dir/pipelock"

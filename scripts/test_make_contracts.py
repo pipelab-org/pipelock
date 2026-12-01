@@ -257,6 +257,7 @@ class BenchEgressWrapperContract(unittest.TestCase):
         readonly_bench_dir: bool = False,
         readonly_root: bool = False,
         simulate_noexec_root: bool = False,
+        extra_env: dict[str, str] | None = None,
     ):
         script_src = (ROOT / "bench" / "egress" / "run-all.sh").read_text(encoding="utf-8")
         with tempfile.TemporaryDirectory() as directory:
@@ -287,6 +288,7 @@ while [[ $# -gt 0 ]]; do
 done
 if [[ -n "${{GOTMPDIR:-}}" ]]; then
   test -d "$GOTMPDIR"
+  printf 'go-tmpdir:%s\\n' "$GOTMPDIR" >> "{log_path}"
 fi
 printf 'go-build:%s\\n' "$out" >> "{log_path}"
 cat > "$out" <<'EOF'
@@ -335,6 +337,8 @@ exec "{real_chmod}" "$@"
                 "PATH": f"{bin_dir}:{os.environ['PATH']}",
                 "TMPDIR": str(tmpdir),
             }
+            if extra_env:
+                env.update(extra_env)
             resolved_args = [
                 a.replace("{ROOT}", str(root)).replace("{DIR}", str(directory))
                 for a in args
@@ -343,6 +347,11 @@ exec "{real_chmod}" "$@"
                 script.parent.chmod(0o555)
             if readonly_root:
                 root.chmod(0o555)
+                if os.access(root, os.W_OK):
+                    root.chmod(0o755)
+                    if readonly_bench_dir:
+                        script.parent.chmod(0o755)
+                    self.skipTest("directory write denial is ineffective in this environment")
             try:
                 result = subprocess.run(
                     ["bash", str(script), *resolved_args],
@@ -371,6 +380,17 @@ exec "{real_chmod}" "$@"
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(len(built_paths), 3)
         self.assertIn("results written to", result.stdout)
+
+    def test_run_all_honors_explicit_gotmpdir(self):
+        with tempfile.TemporaryDirectory() as custom_gotmp:
+            result, built_paths, logged, _ = self._run_wrapper(
+                ["--output", "{DIR}/out.json"],
+                extra_env={"GOTMPDIR": custom_gotmp},
+            )
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertEqual(len(built_paths), 3)
+            gotmp_lines = [line.removeprefix("go-tmpdir:") for line in logged if line.startswith("go-tmpdir:")]
+            self.assertEqual(gotmp_lines, [custom_gotmp] * 3)
 
     def test_run_all_handles_readonly_bench_dir_and_readonly_root(self):
         result_ro_bench, built_ro_bench, _, _ = self._run_wrapper(
