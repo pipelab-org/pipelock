@@ -23,6 +23,7 @@ type assembledShape struct {
 	id           int
 	minimum      int
 	window       int
+	minDigits    uint8
 	local        *regexp.Regexp
 	validate     *compiledPattern
 	validateRule bool
@@ -50,6 +51,7 @@ func newAssembledShape(id int, expr string) (*assembledShape, error) {
 	// A finite grammar bounds the bytes of any match, including folded runes.
 	if n := reassemblyMaxBytes(tree); n > 0 && n <= maxReassembledTokenLen {
 		s.window = n
+		s.minDigits = regexpTreeMinASCIIDigits(tree)
 		s.local = mustCompileScannerRegexp(tree.String())
 	}
 	// Join the existing regex-derived shape analysis. A rune-length lower
@@ -240,7 +242,9 @@ func (s *assembledShape) matchGrammar(data []byte) bool {
 		_, _, result = s.validate.firstAcceptedSpan(string(data), nil)
 		result = result || s.gluedNear(string(data))
 	default:
-		result = s.local.Match(data) || s.gluedNear(string(data))
+		// The digit floor is for this exact grammar and decoded window.
+		// The separate glued grammar has its own matching requirements.
+		result = (hasMinimumASCIIDigits(data, s.minDigits) && s.local.Match(data)) || s.gluedNear(string(data))
 	}
 	return result
 }
