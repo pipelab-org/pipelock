@@ -95,11 +95,15 @@ def main():
         return json.loads(result.stdout)
 
     def listed(tree, package):
-        """Top-level tests Go builds for this package under these tags, or None
-        when the build includes no Go files of the package (an enterprise-only
-        package in the OSS build). Go decides; build constraints and file
-        name suffixes are its rules, not ours."""
+        """What Go builds for this package under these tags: (test names, names
+        declared more than once, test file names), or None when the build
+        includes no Go files of the package (an enterprise-only package in the
+        OSS build), or BROKEN. Go decides; build constraints and file name
+        suffixes are its rules, not ours. An internal and an external test
+        package may both declare a name, and go test -json reports both under
+        it, so such a name cannot be attributed to one declaration."""
         tags = ['-tags', args.tags] if args.tags else []
+        files = set()
         for cmd in (['go', 'list', '-e', '-json'] + tags + [package], ['go', 'test', '-list', '.*'] + tags + [package]):
             if remaining() <= 0:
                 report['capped'] = True
@@ -110,14 +114,17 @@ def main():
                 return BROKEN
             if cmd[1] == 'list':
                 try:
-                    error = (json.loads(out).get('Error') or {}).get('Err', '')
-                except (ValueError, AttributeError):
+                    info = json.loads(out)
+                    error = (info.get('Error') or {}).get('Err', '')
+                    files = set(info.get('TestGoFiles') or []) | set(info.get('XTestGoFiles') or [])
+                except (ValueError, AttributeError, TypeError):
                     return BROKEN
                 if 'build constraints exclude all Go files' in error or 'no Go files' in error:
                     return None
             elif rc != 0:
                 return BROKEN  # does not build at head; the run below reports it
-        return {line for line in out.decode('utf-8', 'replace').splitlines() if line.startswith('Test')}
+        names = [line for line in out.decode('utf-8', 'replace').splitlines() if line.startswith('Test')]
+        return set(names), {n for n in names if names.count(n) > 1}, files
 
     def tests_at(tree, package, names):
         """Run only the named top-level tests (their subtests included).
@@ -204,20 +211,27 @@ def main():
                         if built is None:
                             report['packages'].append(dict(package=package, observation='not_in_this_build'))
                             continue
+                        built, ambiguous, files = (None, set(), None) if built is BROKEN else built
                         names = {row['name'] for row in report['tests'] if row['package'] == package}
                         for name in changed_files.get(package_dir, []):
                             source = Path(headtree, name)
                             if not source.is_file():
                                 continue  # deleted at head; its tests are in `removed`
+                            if files is not None and source.name not in files:
+                                continue  # this build does not compile the file
                             text = source.read_text(encoding='utf-8', errors='replace')
                             names.update(n for n in TEST_FUNC.findall(text) if test_name(n))
-                        if built is not BROKEN:
+                        if built is not None:
                             # A file this build excludes contributes nothing, even when
                             # that leaves this build with no test here at all.
                             names &= built
+                        unclear = sorted(names & ambiguous)
+                        names -= ambiguous
                         head_events, head_status = tests_at(headtree, package, names)
                         entry = dict(package=package, head=head_status, head_run=sorted(names))
-                        if not names:
+                        if unclear:
+                            entry['ambiguous'] = unclear
+                        if not names and not unclear:
                             # Test inputs changed here (a fixture or a helper) but no
                             # changed test function names a test to run. Running the
                             # whole package is out of bounds, so say nothing was examined.
@@ -281,7 +295,7 @@ def main():
             report['capped'] = report['capped'] or remaining() <= 0
             report['incomplete'] = report['capped'] or any(
                 r['classification'] in ('unknown', 'timed_out') for r in report['tests']) or any(
-                'observation' not in p and (p.get('unexamined') or p['head'] not in ('completed', 'not_needed')
+                'observation' not in p and (p.get('unexamined') or p.get('ambiguous') or p['head'] not in ('completed', 'not_needed')
                                             or p.get('hybrid') not in ('completed', 'not_needed')
                                             or p.get('base') not in ('completed', 'not_needed')
                                             or p.get('unresolved_skips')) for p in report['packages'])
@@ -318,6 +332,8 @@ def summary(report):
             notes.append(f"- `{p['package']}`: {p['observation']}")
             continue
         runs = [f'{k}: {p.get(k)}' for k in ('head', 'hybrid', 'base') if p.get(k) not in ('completed', 'not_needed')]
+        if p.get('ambiguous'):
+            notes.append(f"- `{p['package']}`: declared in both the package and its external test package, so not attributed: " + ', '.join(p['ambiguous']))
         if p.get('unexamined'):
             notes.append(f"- `{p['package']}`: test inputs changed, but no changed test function was found to run; nothing here was examined")
         if runs:

@@ -126,8 +126,11 @@ jobs:
             < "${diff_file}"
 
   test-evidence-report:
-    needs: [changed-files]
-    if: ${{ github.event_name == 'pull_request' && needs.changed-files.outputs.test_evidence == 'true' }}
+    needs: [security-scan, changed-files]
+    # Like the other jobs that run pull request code, only after the security
+    # scan succeeds. Runs unless detection positively found no test inputs: a
+    # failed or missing detection result runs the report rather than skipping it.
+    if: ${{ !cancelled() && needs.security-scan.result == 'success' && github.event_name == 'pull_request' && needs.changed-files.outputs.test_evidence != 'false' }}
     runs-on: ubuntu-latest
     continue-on-error: true
     # Above the sum of the step timeouts, so the fallback and upload still run.

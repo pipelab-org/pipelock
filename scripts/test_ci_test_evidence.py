@@ -240,6 +240,45 @@ func TestLogsPanic(t *testing.T) { t.Log("panic: test timed out after 1s"); if V
             self.assertEqual(package['head'], 'build_failed')
             self.assertTrue(data['incomplete'])
 
+    def test_name_declared_in_both_test_packages_is_not_attributed(self):
+        # go test -json reports an internal and an external TestShared under the
+        # same name, so neither result can be credited to the changed one.
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            _, write, commit = repo(root)
+            write('p/code.go', 'package p\nfunc Value() int { return 0 }\n')
+            write('p/in_test.go', 'package p\nimport "testing"\nfunc TestShared(t *testing.T) {}\n')
+            write('p/ex_test.go', 'package p_test\nimport ("testing"; "example.test/evidence/p")\n'
+                  'func TestShared(t *testing.T) { if p.Value() != 1 { t.Fatal("base") } }\n')
+            base = commit('base')
+            write('p/code.go', 'package p\nfunc Value() int { return 1 }\n')
+            write('p/in_test.go', 'package p\nimport "testing"\nfunc TestShared(t *testing.T) { t.Log("edited") }\n')
+            head = commit('head')
+            data = report(root, base, head)
+            package = {p['package']: p for p in data['packages']}['./p']
+            self.assertEqual(package['ambiguous'], ['TestShared'])
+            row = {r['name']: r for r in data['tests']}['TestShared']
+            self.assertEqual(row['classification'], 'unknown')
+            self.assertFalse(row['evidence'])
+            self.assertTrue(data['incomplete'])
+
+    def test_changed_file_outside_this_build_contributes_no_names(self):
+        # Only the Windows file changed; its TestShared must not pull in the
+        # unchanged Linux TestShared that this build compiles.
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            _, write, commit = repo(root)
+            write('w/code.go', 'package w\n')
+            write('w/shared_linux_test.go', 'package w\nimport "testing"\nfunc TestShared(t *testing.T) { t.Skip("linux") }\n')
+            write('w/shared_windows_test.go', 'package w\nimport "testing"\nfunc TestShared(t *testing.T) {}\n')
+            base = commit('base')
+            write('w/shared_windows_test.go', 'package w\nimport "testing"\nfunc TestShared(t *testing.T) { t.Log("edited") }\n')
+            head = commit('head')
+            data = report(root, base, head)
+            package = {p['package']: p for p in data['packages']}['./w']
+            self.assertEqual(package['head_run'], [])
+            self.assertTrue(package['unexamined'])
+
     def test_hang_at_head_is_timed_out_without_a_crash(self):
         # A test that hangs at head spends the cap before base code is restored.
         # It must still be classified, and the report must not fail.

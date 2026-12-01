@@ -633,8 +633,8 @@ class CIWorkflowTopologyTest(unittest.TestCase):
         jobs = workflow_jobs()
         job = jobs['test-evidence-report']
         self.assertIs(job['continue-on-error'], True)
-        self.assertEqual(job['needs'], ['changed-files'])
-        self.assertEqual(job['if'], "${{ github.event_name == 'pull_request' && needs.changed-files.outputs.test_evidence == 'true' }}")
+        self.assertEqual(job['needs'], ['security-scan', 'changed-files'])
+        self.assertEqual(job['if'], "${{ !cancelled() && needs.security-scan.result == 'success' && github.event_name == 'pull_request' && needs.changed-files.outputs.test_evidence != 'false' }}")
         self.assertEqual(jobs['changed-files']['outputs']['test_evidence'], '${{ steps.evidence_paths.outputs.changed }}')
         for name, other in jobs.items():
             needs = other.get('needs', [])
