@@ -11,6 +11,9 @@ const (
 	taintUnknownLabel      = "unknown"
 	taintProfileStrict     = "strict"
 	taintProfilePermissive = "permissive"
+	// TaintSafeTransportHandshakeReason is the policy decision reason for
+	// pinned, zero-parameter transport bootstrap handshakes.
+	TaintSafeTransportHandshakeReason = "taint_safe_transport_handshake"
 )
 
 // TaintLevel describes the trust level of content recently observed by a
@@ -40,6 +43,9 @@ const (
 	ActionClassNetwork
 	// Unknown includes undeclared MCP calls, including unverified delegation.
 	ActionClassUnknown
+	// Transport covers pinned, zero-parameter transport bootstrap handshakes
+	// (such as Slack Socket Mode apps.connections.open) with no body or query.
+	ActionClassTransport
 )
 
 // ActionSensitivity describes the sensitivity of a target object/action.
@@ -416,6 +422,8 @@ func (a ActionClass) String() string {
 		return "publish"
 	case ActionClassNetwork:
 		return "network"
+	case ActionClassTransport:
+		return "transport"
 	default:
 		return taintUnknownLabel
 	}
@@ -492,6 +500,9 @@ func (pm PolicyMatrix) EvaluateWithOptions(
 ) PolicyDecisionResult {
 	if isAlwaysAllowedAction(action) && (!opts.FailSafeClassification || opts.ClassificationConfident) {
 		return PolicyDecisionResult{Decision: PolicyAllow, Reason: "taint_safe_read_only_action"}
+	}
+	if action == ActionClassTransport && (!opts.FailSafeClassification || opts.ClassificationConfident) {
+		return PolicyDecisionResult{Decision: PolicyAllow, Reason: TaintSafeTransportHandshakeReason}
 	}
 
 	if !taintLevelEscalates(taint) {

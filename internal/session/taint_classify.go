@@ -23,6 +23,24 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/scanner"
 )
 
+// TransportHandshakeRoute pins a zero-parameter transport bootstrap route that
+// is classified as ActionClassTransport when strictly bodyless and queryless.
+type TransportHandshakeRoute struct {
+	Method string
+	Scheme string
+	Host   string
+	Path   string
+}
+
+var defaultTransportHandshakes = []TransportHandshakeRoute{
+	{
+		Method: http.MethodPost,
+		Scheme: "https",
+		Host:   "slack.com",
+		Path:   "/api/apps.connections.open",
+	},
+}
+
 // ClassificationOptions controls action classification.
 type ClassificationOptions struct {
 	FailSafe bool
@@ -32,6 +50,61 @@ type ClassificationOptions struct {
 	// body. A read-shaped method with a body moves data upstream, so it is
 	// classified like the body-bearing write methods.
 	RequestBody bool
+	// Scheme, Host, EscapedPath, RawQuery, and HasUserinfo carry the parsed
+	// HTTP request target metadata needed to match pinned transport handshake
+	// routes without altering callers that omit them.
+	Scheme              string
+	Host                string
+	EscapedPath         string
+	RawQuery            string
+	HasUserinfo         bool
+	TransportHandshakes []TransportHandshakeRoute
+}
+
+// MatchesTransportHandshakeRoute reports whether the non-body HTTP request
+// components exactly match a built-in pinned transport handshake route.
+func MatchesTransportHandshakeRoute(method, scheme, host, escapedPath, rawQuery string) bool {
+	return matchesTransportHandshakeRoutes(defaultTransportHandshakes, method, scheme, host, escapedPath, rawQuery)
+}
+
+func matchesTransportHandshakeRoutes(routes []TransportHandshakeRoute, method, scheme, host, escapedPath, rawQuery string) bool {
+	if rawQuery != "" || !isExactTransportHostname(host) || !isCleanTransportPath(escapedPath) {
+		return false
+	}
+	for _, route := range routes {
+		if route.Method == "" || route.Scheme == "" || route.Path == "" || !isExactTransportHostname(route.Host) {
+			continue
+		}
+		if strings.EqualFold(method, route.Method) &&
+			strings.EqualFold(scheme, route.Scheme) &&
+			strings.EqualFold(host, route.Host) &&
+			escapedPath == route.Path {
+			return true
+		}
+	}
+	return false
+}
+
+func isExactTransportHostname(host string) bool {
+	if host == "" || strings.HasSuffix(host, ".") || strings.ContainsAny(host, ":[]/\\ \t\r\n") {
+		return false
+	}
+	return net.ParseIP(host) == nil
+}
+
+func isCleanTransportPath(escapedPath string) bool {
+	if escapedPath == "" || !strings.HasPrefix(escapedPath, "/") {
+		return false
+	}
+	if strings.ContainsAny(escapedPath, "%\\") || strings.Contains(escapedPath, "//") {
+		return false
+	}
+	for _, segment := range strings.Split(escapedPath, "/") {
+		if segment == "." || segment == ".." {
+			return false
+		}
+	}
+	return true
 }
 
 // ActionClassification carries an action class plus whether classification
@@ -177,7 +250,14 @@ func ClassifyHTTPActionWithOptions(method, targetPath string, protectedPatterns,
 			return ActionClassification{Class: ActionClassPublish, Sensitivity: pathClass.Sensitivity, Confident: pathClass.Confident}
 		}
 		return ActionClassification{Class: ActionClassRead, Sensitivity: failSafeSensitivity(opts, pathClass.Confident), Confident: pathClass.Confident}
-	case http.MethodPost, http.MethodPut, http.MethodPatch, http.MethodDelete, methodQuery:
+	case http.MethodPost:
+		if !opts.RequestBody && !opts.HasUserinfo && opts.Scheme != "" && opts.Host != "" &&
+			(MatchesTransportHandshakeRoute(method, opts.Scheme, opts.Host, opts.EscapedPath, opts.RawQuery) ||
+				matchesTransportHandshakeRoutes(opts.TransportHandshakes, method, opts.Scheme, opts.Host, opts.EscapedPath, opts.RawQuery)) {
+			return ActionClassification{Class: ActionClassTransport, Sensitivity: SensitivityNormal, Confident: true}
+		}
+		return ActionClassification{Class: ActionClassPublish, Sensitivity: pathClass.Sensitivity, Confident: pathClass.Confident}
+	case http.MethodPut, http.MethodPatch, http.MethodDelete, methodQuery:
 		// The HTTP QUERY method (draft-ietf-httpbis-safe-method-w-body) carries a
 		// request body; classify it with the body-bearing write methods so an
 		// agent cannot move a body to an upstream at lower taint risk than POST.

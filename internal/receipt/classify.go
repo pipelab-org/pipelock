@@ -107,7 +107,7 @@ func ClassifyMCPToolForAuthority(toolName, mcpMethod string) ActionType {
 // verb, so they intentionally fall back to unclassified.
 func ClassifySessionAction(action session.ActionClass) ActionType {
 	switch action {
-	case session.ActionClassRead, session.ActionClassBrowse:
+	case session.ActionClassRead, session.ActionClassBrowse, session.ActionClassTransport:
 		return ActionRead
 	case session.ActionClassSummarize:
 		return ActionDerive

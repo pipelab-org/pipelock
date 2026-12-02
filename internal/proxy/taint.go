@@ -251,17 +251,19 @@ func requestHasBody(r *http.Request) bool {
 // that ends the stream with an empty DATA frame sends it right after HEADERS.
 const unknownLengthBodyWait = 500 * time.Millisecond
 
-// settleUnknownLengthBody resolves a read-shaped HTTP/2 request whose length
-// is unknown. A client may send HEADERS without END_STREAM and then end the
-// stream with an empty DATA frame, so the server reports an unknown length for
-// a request that carries no body, and requestHasBody counts it as one. This
-// waits up to wait for the first body byte or end of stream. A stream that
-// ends empty is returned as a bodyless request. Data, a read error, or no
-// answer within wait keeps the body, and with it the publish classification;
-// any byte already read is replayed to later readers.
+// settleUnknownLengthBody resolves a read-shaped HTTP/2 request or a pinned
+// transport handshake POST whose length is unknown. A client may send HEADERS
+// without END_STREAM and then end the stream with an empty DATA frame, so the
+// server reports an unknown length for a request that carries no body, and
+// requestHasBody counts it as one. This waits up to wait for the first body
+// byte or end of stream. A stream that ends empty is returned as a bodyless
+// request. Data, a read error, or no answer within wait keeps the body, and
+// with it the publish classification; any byte already read is replayed to
+// later readers.
 //
 // HTTP/1.1 chunked requests are left alone: they keep counting as bodied.
-// Only methods whose class depends on body presence are settled.
+// Only methods whose class depends on body presence (and pinned transport
+// handshake POST routes) are settled.
 func settleUnknownLengthBody(r *http.Request, wait time.Duration) *http.Request {
 	if r == nil || r.ProtoMajor < 2 || r.ContentLength >= 0 || len(r.TransferEncoding) > 0 || len(r.Trailer) > 0 ||
 		r.Body == nil || r.Body == http.NoBody {
@@ -269,6 +271,11 @@ func settleUnknownLengthBody(r *http.Request, wait time.Duration) *http.Request 
 	}
 	switch strings.ToUpper(r.Method) {
 	case http.MethodGet, http.MethodHead, http.MethodOptions, http.MethodTrace:
+	case http.MethodPost:
+		if r.URL == nil || r.URL.User != nil ||
+			!session.MatchesTransportHandshakeRoute(r.Method, r.URL.Scheme, transportHandshakeHost(r.URL), r.URL.EscapedPath(), r.URL.RawQuery) {
+			return r
+		}
 	default:
 		return r
 	}
@@ -398,6 +405,19 @@ func retainedRequestBody(req *http.Request, limit int) []byte {
 	return data
 }
 
+// transportHandshakeHost returns the bare hostname only for the pinned default
+// HTTPS port (omitted or 443). Non-default ports preserve host:port so
+// MatchesTransportHandshakeRoute rejects them fail-closed.
+func transportHandshakeHost(u *url.URL) string {
+	if u == nil {
+		return ""
+	}
+	if port := u.Port(); port != "" && port != "443" {
+		return u.Host
+	}
+	return u.Hostname()
+}
+
 func evaluateHTTPTaskTaint(cfg *config.Config, rec session.Recorder, method string, parsedURL *url.URL, body bool, task *forwardTaskAction) taintDecision {
 	decision := taintDecision{
 		ActionClass: session.ActionClassRead,
@@ -415,6 +435,11 @@ func evaluateHTTPTaskTaint(cfg *config.Config, rec session.Recorder, method stri
 	classified := session.ClassifyHTTPActionWithOptions(method, parsedURL.Path, cfg.Taint.ProtectedPaths, cfg.Taint.ElevatedPaths, session.ClassificationOptions{
 		FailSafe:    cfg.Taint.FailSafeClassification,
 		RequestBody: body,
+		Scheme:      parsedURL.Scheme,
+		Host:        transportHandshakeHost(parsedURL),
+		EscapedPath: parsedURL.EscapedPath(),
+		RawQuery:    parsedURL.RawQuery,
+		HasUserinfo: parsedURL.User != nil,
 	})
 	decision.ActionClass = classified.Class
 	decision.Sensitivity = classified.Sensitivity
