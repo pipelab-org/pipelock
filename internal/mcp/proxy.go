@@ -21,6 +21,7 @@ import (
 
 	"github.com/luckyPipewrench/pipelock/internal/ael"
 	"github.com/luckyPipewrench/pipelock/internal/capture"
+	"github.com/luckyPipewrench/pipelock/internal/checker"
 	"github.com/luckyPipewrench/pipelock/internal/config"
 	decide "github.com/luckyPipewrench/pipelock/internal/decide"
 	"github.com/luckyPipewrench/pipelock/internal/envcontrol"
@@ -1458,7 +1459,7 @@ func writeUnparseableResponse(o unparseableResponseOptions) (bool, []byte, error
 	denialAudit := mcpResponseInspectionBlockAudit("MCP response is unparseable")
 	_, _ = fmt.Fprintf(logW, "pipelock: line %d: %s\n", lineNum, detail)
 	scanCtx := opts.warnContext()
-	rawResult := sc.ScanBufferedInjection(scanCtx, scanner.BufferedInjectionScan{Surface: config.InjectionSurfaceMCPToolResult, Transport: mcpCheckerTransport(scanCtx), Content: string(frame.Raw)})
+	rawResult := sc.ScanBufferedInjection(checker.WithItemContext(scanCtx, checker.AbsentField(checker.FieldMCPMessage, checker.AbsentUnparseable), checker.AbsentField(checker.FieldMCPMethod, checker.AbsentUnparseable)), scanner.BufferedInjectionScan{Surface: config.InjectionSurfaceMCPToolResult, Transport: mcpCheckerTransport(scanCtx), Content: string(frame.Raw)})
 	foundInjection := !rawResult.Clean
 	if rawResult.Failed() && sc.ExternalInjectionSurface(config.InjectionSurfaceMCPToolResult) {
 		foundInjection = false

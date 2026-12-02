@@ -22,6 +22,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/luckyPipewrench/pipelock/internal/checker"
 	"github.com/luckyPipewrench/pipelock/internal/config"
 	"github.com/luckyPipewrench/pipelock/internal/extract"
 	"github.com/luckyPipewrench/pipelock/internal/jsonnumber"
@@ -303,7 +304,7 @@ func scanResponseObject(trimmed []byte, sc *scanner.Scanner, opts ResponseScanOp
 			dlpViews = append(dlpViews, responseDLPView{text: key, card: key, structural: true})
 		}
 	}
-	surfaceCtx := scanner.WithInjectionSurface(opts.scanContext(), config.InjectionSurfaceMCPToolResult)
+	surfaceCtx := withMCPResultContext(scanner.WithInjectionSurface(opts.scanContext(), config.InjectionSurfaceMCPToolResult), rpc)
 	result, dlpMatches, droppedDLP := scanResponseViewsWithCards(surfaceCtx, sc, opts, views, dlpViews)
 	if result.Failed() {
 		return jsonrpc.ScanVerdict{ID: rpc.ID, Action: config.ActionBlock, Error: "response scan failed: " + result.ScanError}
@@ -889,7 +890,7 @@ func scanToolsListNonToolFieldsContext(ctx context.Context, line []byte, sc *sca
 	for _, key := range cardKeys {
 		dlpViews = append(dlpViews, responseDLPView{text: key, card: key, structural: true})
 	}
-	siblingCtx := scanner.WithInjectionSurface(ctx, config.InjectionSurfaceMCPToolResult)
+	siblingCtx := withMCPResultContext(scanner.WithInjectionSurface(ctx, config.InjectionSurfaceMCPToolResult), rpc)
 	siblingText := joinResponseText(text, envelopeText)
 	result, dlpMatches, droppedDLP := scanResponseViewsWithCards(siblingCtx, sc, opts, []string{siblingText}, dlpViews)
 	if result.Failed() {
@@ -1855,4 +1856,14 @@ func joinNumericChannel(existing, more string) string {
 	default:
 		return existing + "," + more
 	}
+}
+
+// withMCPResultContext attaches the checker categories an MCP result's own
+// envelope proves. The request method needs request correlation, which this
+// path does not have, so it is marked absent instead of guessed.
+func withMCPResultContext(ctx context.Context, rpc jsonrpc.RPCResponse) context.Context {
+	hasID := len(rpc.ID) > 0 && string(rpc.ID) != "null"
+	return checker.WithItemContext(ctx,
+		checker.MCPMessageField(hasID, rpc.Method, len(rpc.Error) > 0 && string(rpc.Error) != "null"),
+		checker.AbsentField(checker.FieldMCPMethod, checker.AbsentNotCorrelated))
 }

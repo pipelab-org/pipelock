@@ -41,6 +41,18 @@ Assess each part independently. A part can be a separate extraction or an altern
 
 Completeness is mandatory: `complete` has no reason; `partial` requires a typed reason. Partial input never yields a complete benign assessment. Context is optional, with no implicit conversation history. Each value declares a name, value, origin, and trust label. `untrusted` is valid for any named origin; `authenticated` is accepted only with `origin: operator`. Tool output cannot assert authenticated intent. Callers establish provenance and redact credentials before submission; labels alone do not authenticate a source.
 
+Pipelock fills `context` with fixed categories it derives from the traffic it observed, with `origin: pipelock_derived` and `trust: untrusted`. A surface always carries its fields. A field Pipelock cannot supply carries an `absent:` reason instead of being left out. No raw path, host, URL, header value, server name or tool argument is sent.
+
+| Surface | Field | Values |
+|---|---|---|
+| `http_response`, `browser_shield` | `content_type` | `html`, `json`, `xml`, `markdown`, `plain`, `javascript`, `css`, `csv`, `other` |
+| `hook_tool_input`, `hook_tool_result` | `file_kind` | `doc`, `code`, `config`, `data`, `log`, `other` (from the file extension) |
+| `hook_tool_input`, `hook_tool_result` | `path_role` | `tests`, `docs`, `fixtures`, `locale`, `examples`, `changelog`, `other` (from the base name and the last two directory names) |
+| `mcp_tool_result` | `mcp_message` | `result`, `error`, `notification`, `request` (from the message envelope) |
+| `mcp_tool_result`, `mcp_tool_input` | `mcp_method` | `tools_call`, `resources_read`, `prompts_get`, `other` |
+
+Absent reasons: `absent:not_observed` (this path doesn't supply the field), `absent:not_declared` (the message carried no value), `absent:no_path` (the tool call names no file), `absent:not_correlated` (the response wasn't matched to its request; every MCP result today) and `absent:unparseable`. Other surfaces carry no context. The categories come from agent- or upstream-controlled inputs, so a checker must treat them as hints, never as authority.
+
 `text` is supported. `action` and `image` are reserved kind names for future action-time and image checks. The client returns `not_checked/unsupported` without a network call for these and unknown kinds. The optional `payload` JSON field reserves their structured payloads, including proposed tool calls and authenticated task labels. Those formats remain future work; text items must omit `payload`. A server that does not implement a requested kind must return `not_checked/unsupported`.
 
 ## Response
