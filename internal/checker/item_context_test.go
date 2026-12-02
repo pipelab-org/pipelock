@@ -76,14 +76,16 @@ func TestMCPFields(t *testing.T) {
 		hasID  bool
 		method string
 		err    bool
+		result bool
 		want   string
 	}{
-		{true, "", false, "result"},
-		{true, "", true, "error"},
-		{false, "notifications/progress", false, "notification"},
-		{true, "sampling/createMessage", false, "request"},
+		{true, "", false, true, "result"},
+		{true, "", true, false, "error"},
+		{false, "notifications/progress", false, false, "notification"},
+		{true, "sampling/createMessage", false, false, "request"},
+		{true, "", false, false, checker.AbsentUnparseable}, // id only: nothing proves a result
 	} {
-		if got := checker.MCPMessageField(tc.hasID, tc.method, tc.err).Value; got != tc.want {
+		if got := checker.MCPMessageField(tc.hasID, tc.method, tc.err, tc.result).Value; got != tc.want {
 			t.Errorf("%+v: got %s", tc, got)
 		}
 	}
@@ -152,7 +154,8 @@ func TestWithItemContextLaterValueWins(t *testing.T) {
 	if got := valueOf(t, checker.SurfaceContext(ctx, config.InjectionSurfaceHTTPResponse), checker.FieldContentType); got != "json" {
 		t.Fatalf("got %s", got)
 	}
-	if got := checker.SurfaceContext(nil, config.InjectionSurfaceHTTPResponse); len(got) != 1 { //nolint:staticcheck // nil context is part of the contract
+	var none context.Context // a nil context is part of the contract
+	if got := checker.SurfaceContext(none, config.InjectionSurfaceHTTPResponse); len(got) != 1 {
 		t.Fatalf("nil context: %+v", got)
 	}
 }
@@ -161,7 +164,7 @@ func TestWithItemContextDefaultsKeepsExisting(t *testing.T) {
 	ctx := checker.WithItemContext(context.Background(), checker.MCPMethodField("tools/call"))
 	ctx = checker.WithItemContextDefaults(ctx,
 		checker.AbsentField(checker.FieldMCPMethod, checker.AbsentNotCorrelated),
-		checker.MCPMessageField(true, "", false))
+		checker.MCPMessageField(true, "", false, true))
 	got := checker.SurfaceContext(ctx, config.InjectionSurfaceMCPToolResult)
 	if valueOf(t, got, checker.FieldMCPMethod) != "tools_call" || valueOf(t, got, checker.FieldMCPMessage) != "result" {
 		t.Fatalf("got %+v", got)

@@ -1865,7 +1865,7 @@ func joinNumericChannel(existing, more string) string {
 func withMCPResultContext(ctx context.Context, rpc jsonrpc.RPCResponse) context.Context {
 	hasID := len(rpc.ID) > 0 && string(rpc.ID) != "null"
 	ctx = checker.WithItemContext(ctx,
-		checker.MCPMessageField(hasID, rpc.Method, len(rpc.Error) > 0 && string(rpc.Error) != "null"))
+		checker.MCPMessageField(hasID, rpc.Method, len(rpc.Error) > 0 && string(rpc.Error) != "null", len(rpc.Result) > 0))
 	return checker.WithItemContextDefaults(ctx, checker.AbsentField(checker.FieldMCPMethod, checker.AbsentNotCorrelated))
 }
 

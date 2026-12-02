@@ -152,3 +152,17 @@ func TestCheckerItemContextOffByDefault(t *testing.T) {
 		t.Fatalf("context sent without send_context: %+v", ctx)
 	}
 }
+
+// An envelope with an id but no result, error or method proves no message
+// kind, so an opted-in checker is told it was unparseable, not "result".
+func TestCheckerItemContextEnvelopeWithoutResult(t *testing.T) {
+	m := newMockChecker(t, mockBenign)
+	sc := contextScanner(t, m.srv.URL+"/check", true)
+	_ = ScanResponseOpts([]byte(`{"jsonrpc":"2.0","id":7,"extra":"ordinary text"}`), sc, ResponseScanOptions{})
+	if m.requests.Load() == 0 {
+		t.Fatal("checker not called for the envelope text")
+	}
+	if got := contextValue(m.item(), checker.FieldMCPMessage); got != checker.AbsentUnparseable {
+		t.Fatalf("mcp_message=%q; context=%+v", got, m.item().Context)
+	}
+}
