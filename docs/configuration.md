@@ -4761,6 +4761,7 @@ Task boundaries are surfaced on every emitted receipt as `session_task_id`, and 
 
 - **Taint level** reflects the response source and any independent findings that raise hostile taint. Wording alone preserves the source level. For URL/HTTP responses, `taint.allowlisted_domains` identifies allowlisted sources. For MCP responses, `taint.trusted_mcp_servers` matches the proxy's `--server-name` label or registered `mcp_identities` name, and `taint.external_mcp_servers` marks a subprocess stdio server external by its `--server-name` label.
 - **Action sensitivity** is derived from the target path (or tool-argument path) against `protected_paths` and `elevated_paths`.
+- **Pinned transport handshakes** (`ActionClassTransport`, receipt reason `taint_safe_transport_handshake`): strictly bodyless, queryless `POST https://slack.com/api/apps.connections.open` (Slack Socket Mode bootstrap) is classified as a built-in transport handshake rather than `publish`, so it can proceed after untrusted or hostile exposure without requiring an exact task permission, subject to independent controls such as DLP, URL scanning, and the kill switch. Any request body, chunked framing, trailers, query string, userinfo, non-HTTPS scheme, or non-canonical path falls back to `publish`. `taint.trust_overrides` does not cover transport-handshake classification.
 - **Authority kind** records which authority tier gated the action: `external`, `policy`, `user_broad`, `user_exact`, or `operator_override`.
 
 ### Receipts
