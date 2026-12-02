@@ -4,6 +4,7 @@
 package decide
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"slices"
@@ -657,7 +658,8 @@ func hookToolInputContext(toolInput string) context.Context {
 		checker.AbsentField(checker.FieldPathRole, checker.AbsentUnparseable),
 	}
 	var fields map[string]json.RawMessage
-	if json.Unmarshal([]byte(toolInput), &fields) != nil {
+	if json.Unmarshal([]byte(toolInput), &fields) != nil || fields == nil {
+		// fields stays nil for a top-level JSON null.
 		return checker.WithItemContext(context.Background(), unparseable...)
 	}
 	for _, key := range hookFilePathKeys {
@@ -666,8 +668,8 @@ func hookToolInputContext(toolInput string) context.Context {
 			continue
 		}
 		var path string
-		if json.Unmarshal(raw, &path) != nil {
-			// A path key whose value isn't a string can't be classified.
+		if bytes.Equal(bytes.TrimSpace(raw), []byte("null")) || json.Unmarshal(raw, &path) != nil {
+			// A path key whose value isn't a string (null included) can't be classified.
 			return checker.WithItemContext(context.Background(), unparseable...)
 		}
 		if path != "" {

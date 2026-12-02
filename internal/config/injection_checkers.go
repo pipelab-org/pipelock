@@ -161,6 +161,10 @@ func (c InjectionCheckerConfig) clone() InjectionCheckerConfig {
 		v := *c.SendContentOffHost
 		out.SendContentOffHost = &v
 	}
+	if c.SendContext != nil {
+		v := *c.SendContext
+		out.SendContext = &v
+	}
 	return out
 }
 
@@ -204,6 +208,10 @@ func (c InjectionCheckerConfig) canonicalString() string {
 	field("max_request_bytes", fmt.Sprint(c.MaxRequestBytes))
 	field("max_response_bytes", fmt.Sprint(c.MaxResponseBytes))
 	field("send_content_off_host", fmt.Sprint(c.SendContentOffHost != nil && *c.SendContentOffHost))
+	// Bound only when on, so configs without it keep their existing digest.
+	if c.SendContext != nil && *c.SendContext {
+		field("send_context", "true")
+	}
 	return b.String()
 }
 
