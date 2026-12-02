@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/luckyPipewrench/pipelock/internal/config"
 	"github.com/luckyPipewrench/pipelock/internal/mcp/tools"
@@ -169,8 +170,15 @@ func TestStatelessListenerRestoresAcknowledgmentIdentity(t *testing.T) {
 			set.Revoke()
 		}
 		opts := listenerStatelessRequestOpts(MCPProxyOpts{
-			Scanner:       testScannerWithAction(t, config.ActionWarn),
-			ToolCfg:       &tools.ToolScanConfig{Action: config.ActionBlock, CredentialAcks: set},
+			Scanner: testScannerWithAction(t, config.ActionWarn),
+			ToolCfg: &tools.ToolScanConfig{
+				Action:         config.ActionBlock,
+				CredentialAcks: set,
+				// The shared acknowledgment fixture expires 2026-12-01 and is paired
+				// with this injected clock; the wall clock made the test fail once
+				// that date passed.
+				Now: func() time.Time { return time.Date(2026, 10, 8, 15, 30, 0, 0, time.UTC) },
+			},
 			ServerName:    proxyAckServer,
 			ServerBinding: proxyAckBinding,
 		})
