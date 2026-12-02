@@ -1190,7 +1190,7 @@ func New(cfg *config.Config, logger *audit.Logger, sc *scanner.Scanner, m *metri
 			// net/http copies custom headers to redirected requests. Recheck
 			// destination-bound credentials against this hop before dispatch.
 			if currentCfg.RequestBodyScanning.Enabled && currentCfg.RequestBodyScanning.ScanHeaders {
-				if headerResult := scanRequestHeadersForTarget(req.Context(), req.Header, currentCfg, currentScanner, redirectURL); headerResult != nil {
+				if headerResult := scanRequestHeadersForTarget(context.WithValue(req.Context(), headerDLPMethodKey{}, req.Method), req.Header, currentCfg, currentScanner, redirectURL); headerResult != nil {
 					action, hardBlock := headerDLPDecision(headerResult, currentCfg)
 					if hardBlock || (action == config.ActionBlock && currentCfg.EnforceEnabled()) {
 						redirectReason := headerResult.withAudienceExplanation("redirect headers are not allowed at destination")

@@ -4,6 +4,7 @@
 package scanner
 
 import (
+	"net/http"
 	"net/url"
 	"strings"
 
@@ -147,6 +148,15 @@ func audienceAPIEndpointAllowed(candidate credentialAudienceCandidate, host, tar
 	case "Slack Token", "Slack App Token", "Slack Workflow Token":
 		// https://docs.slack.dev/apis/web-api/ (Authorization Bearer, /api).
 		// https://docs.slack.dev/ai/slack-mcp-server/ (Bearer, /mcp).
+		// https://docs.slack.dev/messaging/working-with-files/ documents
+		// HTTPS GET of Slack-hosted /files-pri/ URLs with a Bearer token.
+		if host == "files.slack.com" {
+			_, exactBearer := matchedBearerToken(candidate)
+			return candidate.patternName == "Slack Token" && candidate.requestMethod == http.MethodGet &&
+				surface == CredentialAudienceAuthorizationHeaderSurface && exactBearer &&
+				u.Scheme == "https" && (u.Port() == "" || u.Port() == "443") &&
+				strings.HasPrefix(path, "/files-pri/") && path != "/files-pri/"
+		}
 		if host == "mcp.slack.com" {
 			return path == "/mcp"
 		}

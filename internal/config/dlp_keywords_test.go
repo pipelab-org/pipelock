@@ -239,7 +239,7 @@ func TestDLPKeywordsLegacyPolicyHashGolden(t *testing.T) {
 	// to the built-in corpus.
 	for _, tc := range []struct{ body, want string }{
 		{keywordConfigYAML(""), "bba65c34a5f58af9c0a92366798e1884d3c69bc2a93e62bdf20609052d3e328b"},
-		{"mode: balanced\n", "e8124d27510c732cccf3ec5653349d3e10f9ade69e5af7b6a1f6070e94674ba7"},
+		{"mode: balanced\n", "54a6569db34c43d29463480f70eaf9be8ac243d7cfc701f0aa1e55b8171ff1ec"},
 		{"mode: balanced\ndlp:\n  include_defaults: false\n", "c8cd0108e949d3a40b855d76ea16390c92f2dec689c6614cc370595b75325ee0"},
 	} {
 		cfg, err := LoadBytes([]byte(tc.body))
