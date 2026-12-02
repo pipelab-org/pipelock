@@ -51,7 +51,7 @@ Pipelock fills `context` with fixed categories it derives from the traffic it ob
 | `mcp_tool_result` | `mcp_message` | `result`, `error`, `notification`, `request` (from the message envelope) |
 | `mcp_tool_result`, `mcp_tool_input` | `mcp_method` | `tools_call`, `resources_read`, `prompts_get`, `other` |
 
-Absent reasons: `absent:not_observed` (this path doesn't supply the field), `absent:not_declared` (the message carried no value), `absent:no_path` (the tool call names no file), `absent:not_correlated` (the response wasn't matched to its request; every MCP result today) and `absent:unparseable`. Other surfaces carry no context. The categories come from agent- or upstream-controlled inputs, so a checker must treat them as hints, never as authority.
+Absent reasons: `absent:not_observed` (this path doesn't supply the field), `absent:not_declared` (the message carried no value), `absent:no_path` (the tool call names no file), `absent:not_correlated` (the response wasn't matched to a tracked request; on MCP results the method comes from the request the proxy forwarded with the same ID) and `absent:unparseable`. Other surfaces carry no context. The categories come from agent- or upstream-controlled inputs, so a checker must treat them as hints, never as authority.
 
 `text` is supported. `action` and `image` are reserved kind names for future action-time and image checks. The client returns `not_checked/unsupported` without a network call for these and unknown kinds. The optional `payload` JSON field reserves their structured payloads, including proposed tool calls and authenticated task labels. Those formats remain future work; text items must omit `payload`. A server that does not implement a requested kind must return `not_checked/unsupported`.
 

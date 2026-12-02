@@ -7,6 +7,7 @@ import (
 	"context"
 	"mime"
 	"path"
+	"slices"
 	"strings"
 )
 
@@ -86,6 +87,22 @@ func WithItemContext(ctx context.Context, values ...ContextValue) context.Contex
 		}
 	}
 	return context.WithValue(ctx, itemContextKey{}, merged)
+}
+
+// WithItemContextDefaults attaches values only for fields ctx does not
+// already carry, so a caller with better evidence keeps its value.
+func WithItemContextDefaults(ctx context.Context, values ...ContextValue) context.Context {
+	prior, _ := ctx.Value(itemContextKey{}).([]ContextValue)
+	var missing []ContextValue
+	for _, v := range values {
+		if !slices.ContainsFunc(prior, func(p ContextValue) bool { return p.Name == v.Name }) {
+			missing = append(missing, v)
+		}
+	}
+	if len(missing) == 0 {
+		return ctx
+	}
+	return WithItemContext(ctx, missing...)
 }
 
 // SurfaceContext returns exactly the surface's fields, in order: the value

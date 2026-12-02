@@ -611,6 +611,9 @@ func ForwardScanned(reader transport.MessageReader, writer transport.MessageWrit
 			}
 		}
 
+		// The matched request's method reaches checker items as a fixed category.
+		lineScanOpts := respScanOpts.withRequestMethod(trackedMethod)
+
 		switch stream := baseWriter.(type) {
 		case *mcpV3NetworkStreamWriter:
 			writer = stream.messageWriter(line, frame, correlated)
@@ -1057,9 +1060,9 @@ func ForwardScanned(reader transport.MessageReader, writer transport.MessageWrit
 		// nil-tool-config full-response scanning contract (ScanResponseDispatch)
 		// rather than exempting tool descriptions that nobody has inspected.
 		if isToolsList && !toolCfg.HeaderContractsOnly {
-			verdict = scanToolsListNonToolFieldsContext(opts.warnContext(), line, sc, respScanOpts)
+			verdict = scanToolsListNonToolFieldsContext(withRequestMethodContext(opts.warnContext(), trackedMethod), line, sc, lineScanOpts)
 		} else {
-			a2aOpts := opts.a2aResponseOpts(respScanOpts)
+			a2aOpts := opts.a2aResponseOpts(lineScanOpts)
 			a2aOpts.Method = trackedMethod
 			if opts.requireReceipts() || opts.receiptEffects.enabled {
 				a2aOpts.ConfirmCardAcceptance = func(candidate AgentCardScanResult) error {
@@ -1270,7 +1273,7 @@ func ForwardScanned(reader transport.MessageReader, writer transport.MessageWrit
 						outbound = blockResponseReason(verdict.ID, "inbound DLP finding cannot be safely stripped")
 						writeContext = "writing block response"
 					} else {
-						actualAction, msg := stripOrBlockMessageWithOptions(line, sc, logW, verdict.ID, opts.warnContext(), respScanOpts)
+						actualAction, msg := stripOrBlockMessageWithOptions(line, sc, logW, verdict.ID, opts.warnContext(), lineScanOpts)
 						effectiveAction = actualAction
 						outbound = msg
 						writeContext = "writing strip/block response"
@@ -1293,7 +1296,7 @@ func ForwardScanned(reader transport.MessageReader, writer transport.MessageWrit
 				outbound = blockResponseReason(verdict.ID, "inbound DLP finding cannot be safely stripped")
 				writeContext = "writing block response"
 			} else {
-				actualAction, msg := stripOrBlockMessageWithOptions(line, sc, logW, verdict.ID, opts.warnContext(), respScanOpts)
+				actualAction, msg := stripOrBlockMessageWithOptions(line, sc, logW, verdict.ID, opts.warnContext(), lineScanOpts)
 				effectiveAction = actualAction
 				outbound = msg
 				writeContext = "writing strip/block response"

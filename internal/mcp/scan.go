@@ -1859,11 +1859,32 @@ func joinNumericChannel(existing, more string) string {
 }
 
 // withMCPResultContext attaches the checker categories an MCP result's own
-// envelope proves. The request method needs request correlation, which this
-// path does not have, so it is marked absent instead of guessed.
+// envelope proves. The request method comes from the proxy's request tracker
+// (withRequestMethod); without a matched request it is marked absent instead
+// of guessed.
 func withMCPResultContext(ctx context.Context, rpc jsonrpc.RPCResponse) context.Context {
 	hasID := len(rpc.ID) > 0 && string(rpc.ID) != "null"
-	return checker.WithItemContext(ctx,
-		checker.MCPMessageField(hasID, rpc.Method, len(rpc.Error) > 0 && string(rpc.Error) != "null"),
-		checker.AbsentField(checker.FieldMCPMethod, checker.AbsentNotCorrelated))
+	ctx = checker.WithItemContext(ctx,
+		checker.MCPMessageField(hasID, rpc.Method, len(rpc.Error) > 0 && string(rpc.Error) != "null"))
+	return checker.WithItemContextDefaults(ctx, checker.AbsentField(checker.FieldMCPMethod, checker.AbsentNotCorrelated))
+}
+
+// withRequestMethod returns options whose checker items name the method of the
+// request this response answers, as a fixed category. An empty method (no
+// matched request) leaves the field absent:not_correlated.
+func (o ResponseScanOptions) withRequestMethod(method string) ResponseScanOptions {
+	if method == "" {
+		return o
+	}
+	o.Context = withRequestMethodContext(o.scanContext(), method)
+	return o
+}
+
+// withRequestMethodContext is withRequestMethod for paths that scan with an
+// explicit context instead of the options' context.
+func withRequestMethodContext(ctx context.Context, method string) context.Context {
+	if method == "" {
+		return ctx
+	}
+	return checker.WithItemContext(ctx, checker.MCPMethodField(method))
 }

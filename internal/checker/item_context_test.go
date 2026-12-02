@@ -156,3 +156,18 @@ func TestWithItemContextLaterValueWins(t *testing.T) {
 		t.Fatalf("nil context: %+v", got)
 	}
 }
+
+func TestWithItemContextDefaultsKeepsExisting(t *testing.T) {
+	ctx := checker.WithItemContext(context.Background(), checker.MCPMethodField("tools/call"))
+	ctx = checker.WithItemContextDefaults(ctx,
+		checker.AbsentField(checker.FieldMCPMethod, checker.AbsentNotCorrelated),
+		checker.MCPMessageField(true, "", false))
+	got := checker.SurfaceContext(ctx, config.InjectionSurfaceMCPToolResult)
+	if valueOf(t, got, checker.FieldMCPMethod) != "tools_call" || valueOf(t, got, checker.FieldMCPMessage) != "result" {
+		t.Fatalf("got %+v", got)
+	}
+	bare := checker.WithItemContextDefaults(context.Background(), checker.AbsentField(checker.FieldMCPMethod, checker.AbsentNotCorrelated))
+	if valueOf(t, checker.SurfaceContext(bare, config.InjectionSurfaceMCPToolResult), checker.FieldMCPMethod) != checker.AbsentNotCorrelated {
+		t.Fatal("default not applied to an empty context")
+	}
+}
