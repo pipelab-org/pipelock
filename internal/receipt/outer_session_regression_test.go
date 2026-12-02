@@ -212,24 +212,25 @@ func TestGeneratedRunSuffixIsNeverDetectorInput(t *testing.T) {
 	}
 }
 
+var derivedSummaryTestProducer = receiptcontent.Register(receiptcontent.Schema{
+	Kind:   "recorder.test.derived_summary",
+	Fields: map[string]receiptcontent.Class{"a": receiptcontent.Content, "b": receiptcontent.Content},
+	Outer: func(detail []byte) (receiptcontent.Outer, error) {
+		var d struct{ A, B string }
+		err := json.Unmarshal(detail, &d)
+		return receiptcontent.Outer{Type: "evidence_receipt", EventKind: "k", Summary: d.A + ":" + d.B}, err
+	},
+})
+
 // Round-3 F2: structural equality proves a mirror's origin, not that its
 // changed representation was scanned. A Summary formatted from clean atoms
 // can form a detector-positive string; the derived mirror is in the views.
 func TestReviewR3DerivedSummaryCanCreateSecret(t *testing.T) {
 	rec, _, _ := sessionTestRecorder(t, nil, config.DLPPattern{Name: "review-derived", Regex: `leftfragment:rightfragment`, Severity: config.SeverityHigh})
-	p := receiptcontent.Register(receiptcontent.Schema{
-		Kind:   "recorder.test.derived_summary",
-		Fields: map[string]receiptcontent.Class{"a": receiptcontent.Content, "b": receiptcontent.Content},
-		Outer: func(detail []byte) (receiptcontent.Outer, error) {
-			var d struct{ A, B string }
-			err := json.Unmarshal(detail, &d)
-			return receiptcontent.Outer{Type: "evidence_receipt", EventKind: "k", Summary: d.A + ":" + d.B}, err
-		},
-	})
-	if _, err := rec.BindLifecycleContent(p, []byte(`{"a":"leftfragment","b":"rightfragment"}`)); !errors.Is(err, receiptcontent.ErrRejected) || !strings.Contains(err.Error(), receiptcontent.OuterKey) {
+	if _, err := rec.BindLifecycleContent(derivedSummaryTestProducer, []byte(`{"a":"leftfragment","b":"rightfragment"}`)); !errors.Is(err, receiptcontent.ErrRejected) || !strings.Contains(err.Error(), receiptcontent.OuterKey) {
 		t.Fatalf("derived summary err = %v, want rejection naming the mirror", err)
 	}
-	if _, err := rec.BindLifecycleContent(p, []byte(`{"a":"left","b":"right"}`)); err != nil {
+	if _, err := rec.BindLifecycleContent(derivedSummaryTestProducer, []byte(`{"a":"left","b":"right"}`)); err != nil {
 		t.Fatalf("clean derived summary refused: %v", err)
 	}
 }

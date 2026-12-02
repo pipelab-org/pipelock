@@ -22,6 +22,8 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/scanner"
 )
 
+var unrelatedTestDigestIssuer = digestorigin.NewIssuer("proxydecision.test.unrelated")
+
 func TestComputedContractDigestsDoNotRefuseProxyDecisions(t *testing.T) {
 	requireComputedContractDigestsRecorded(t)
 }
@@ -32,9 +34,8 @@ func TestComputedContractDigestsDoNotRefuseProxyDecisions(t *testing.T) {
 // contract and manifest hashes again. Origins now live with their holders,
 // so no number of unrelated digests can crowd them out.
 func TestComputedDigestsSurviveUnrelatedOrigins(t *testing.T) {
-	issuer := digestorigin.NewIssuer("proxydecision.test.unrelated")
 	for i := 0; i < 2*4096; i++ {
-		issuer.Sum([]byte("unrelated-" + strconv.Itoa(i)))
+		unrelatedTestDigestIssuer.Sum([]byte("unrelated-" + strconv.Itoa(i)))
 	}
 	requireComputedContractDigestsRecorded(t)
 }
