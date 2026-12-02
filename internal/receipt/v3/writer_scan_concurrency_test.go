@@ -486,3 +486,79 @@ func TestPreparationErrorClosedState(t *testing.T) {
 		t.Fatalf("fatal close disposition: %v", err)
 	}
 }
+
+func TestPreparedAdmissionBatchStopsAtSegmentBudget(t *testing.T) {
+	opts := writerTestOptions(t.TempDir())
+	opts.Coverage.ContentScan = true
+	var laterScans atomic.Int64
+	opts.Detector = func(_ context.Context, text string) scanner.TextDLPResult {
+		if strings.Contains(text, "later-batch-action") {
+			laterScans.Add(1)
+		}
+		return scanner.TextDLPResult{Clean: true}
+	}
+	w := requireWriter(t, opts, localWriterStorage())
+	before := w.active.appended
+	policy := CapturePolicy(opts.PolicyHash)
+	first := writerTestIntent("first")
+	first.Policy = policy.ActionPolicy()
+	detail, err := encodeWriterJSON(first)
+	if err != nil {
+		t.Fatal(err)
+	}
+	w.fileBytes = maxLineBytes + len(detail)
+	err = w.WriteAdmissionBatch(t.Context(), []Action{first, writerTestIntent("other"), writerTestIntent("later-batch-action")}, policy)
+	w.fileBytes = writerFileBytes
+	if err == nil || !strings.Contains(err.Error(), "exceeds the segment limit") {
+		t.Fatalf("batch error = %v", err)
+	}
+	if got := laterScans.Load(); got != 0 {
+		t.Fatalf("later action scanned %d times after batch exceeded budget", got)
+	}
+	if w.active.appended != before {
+		t.Fatal("oversized batch appended records")
+	}
+}
+
+func TestPreparedActionBoundaryErrors(t *testing.T) {
+	opts := writerTestOptions(t.TempDir())
+	w := requireWriter(t, opts, localWriterStorage())
+	action := writerTestIntent("oversized")
+	action.Target = strings.Repeat("x", maxLineBytes)
+	if _, err := w.prepareAction(t.Context(), action); !errors.Is(err, errWriterLineLimit) {
+		t.Fatalf("oversized action: %v", err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if err := w.preparationError(ctx, errWriterBatchLimit); !errors.Is(err, context.Canceled) || !errors.Is(err, errWriterBatchLimit) {
+		t.Fatalf("cancelled preparation: %v", err)
+	}
+	if err := w.Close(t.Context(), nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := w.prepareAction(t.Context(), writerTestIntent("closed")); !errors.Is(err, errWriterClosed) {
+		t.Fatalf("closed preparation: %v", err)
+	}
+}
+
+func TestPreparedAdmissionBatchRetainsWireBudget(t *testing.T) {
+	opts := writerTestOptions(t.TempDir())
+	w := requireWriter(t, opts, localWriterStorage())
+	policy := CapturePolicy(opts.PolicyHash)
+	action := writerTestIntent("first")
+	action.Policy = policy.ActionPolicy()
+	detail, err := encodeWriterJSON(action)
+	if err != nil {
+		t.Fatal(err)
+	}
+	before := w.active.appended
+	w.fileBytes = maxLineBytes + len(detail)
+	err = w.WriteAdmissionBatch(t.Context(), []Action{action}, policy)
+	w.fileBytes = writerFileBytes
+	if !errors.Is(err, errWriterBatchLimit) {
+		t.Fatalf("wire budget error = %v", err)
+	}
+	if w.active.appended != before {
+		t.Fatal("wire-oversized batch appended records")
+	}
+}

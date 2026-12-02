@@ -12,6 +12,8 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/receiptcontent"
 )
 
+var errWriterBatchLimit = errors.New("receipt admission batch exceeds the segment limit")
+
 const (
 	phaseDecision   = "decision"
 	phaseHold       = "hold"
@@ -147,6 +149,7 @@ func (w *StreamWriter) WriteAdmissionBatch(ctx context.Context, actions []Action
 	if err := w.waitForAppend(ctx, &held); err != nil {
 		return err
 	}
+	remaining := w.fileBytes - maxLineBytes
 	w.releaseHeld(&held)
 	prepared := make([]scannedAction, 0, len(batch))
 	for _, action := range batch {
@@ -154,6 +157,12 @@ func (w *StreamWriter) WriteAdmissionBatch(ctx context.Context, actions []Action
 		if err != nil {
 			return w.preparationError(ctx, err)
 		}
+		// Body bytes are a lower bound on the final signed wire size. Stop
+		// retaining and scanning more actions once even that cannot fit.
+		if len(body.detail) > remaining {
+			return w.preparationError(ctx, errWriterBatchLimit)
+		}
+		remaining -= len(body.detail)
 		prepared = append(prepared, body)
 	}
 	if err := w.acquire(ctx); err != nil {
@@ -197,7 +206,7 @@ func (w *StreamWriter) appendBatch(ctx context.Context, ticket *writeTicket, pre
 				return err
 			}
 			if len(line) > w.fileBytes-maxLineBytes-len(batch) {
-				return errors.New("receipt admission batch exceeds the segment limit")
+				return errWriterBatchLimit
 			}
 			batch = append(batch, line...)
 			tip.Record = pos
