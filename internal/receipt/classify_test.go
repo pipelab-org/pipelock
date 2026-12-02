@@ -199,6 +199,7 @@ func TestClassifySessionAction(t *testing.T) {
 	}{
 		{name: "read", action: session.ActionClassRead, want: ActionRead},
 		{name: "browse", action: session.ActionClassBrowse, want: ActionRead},
+		{name: "transport", action: session.ActionClassTransport, want: ActionRead},
 		{name: "summarize", action: session.ActionClassSummarize, want: ActionDerive},
 		{name: "write", action: session.ActionClassWrite, want: ActionWrite},
 		{name: "publish", action: session.ActionClassPublish, want: ActionWrite},
