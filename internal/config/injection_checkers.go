@@ -77,6 +77,10 @@ type InjectionCheckerConfig struct {
 	MaxRequestBytes    int64                     `yaml:"max_request_bytes" json:"max_request_bytes"`
 	MaxResponseBytes   int64                     `yaml:"max_response_bytes" json:"max_response_bytes"`
 	SendContentOffHost *bool                     `yaml:"send_content_off_host,omitempty" json:"send_content_off_host,omitempty"`
+	// SendContext opts this checker into the derived context categories
+	// (checker.Item.Context). Omitted or false sends items without context,
+	// so enabling a checker never changes its input by itself.
+	SendContext *bool `yaml:"send_context,omitempty" json:"send_context,omitempty"`
 }
 
 // EffectiveEndpoint returns the configured endpoint or the type default.

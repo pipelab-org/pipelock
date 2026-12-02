@@ -14,9 +14,34 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/mcp/jsonrpc"
 	"github.com/luckyPipewrench/pipelock/internal/mcp/tools"
 	"github.com/luckyPipewrench/pipelock/internal/mcp/transport"
+	"github.com/luckyPipewrench/pipelock/internal/scanner"
 )
 
 const benignToolResult = `{"jsonrpc":"2.0","id":7,"result":{"content":[{"type":"text","text":"The quarterly report lists three open tasks."}]}}`
+
+// contextScanner binds the mock checker to MCP tool results in warn mode,
+// with send_context set as given.
+func contextScanner(t *testing.T, endpoint string, send bool) *scanner.Scanner {
+	t.Helper()
+	cfg := config.Defaults()
+	cfg.Internal = nil
+	cfg.DLP.ScanEnv = false
+	cfg.ResponseScanning.Action = config.ActionBlock
+	cfg.MCPToolScanning.Enabled = true
+	cfg.MCPToolScanning.Action = config.ActionWarn
+	def := checkerDefinition(endpoint, 2000)
+	def.SendContext = &send
+	cfg.PromptInjectionDetection = &config.PromptInjectionDetection{
+		Surfaces: resultBinding(config.InjectionModeWarn),
+		Checkers: map[string]config.InjectionCheckerConfig{"mock": def},
+	}
+	if err := cfg.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	sc := scanner.MustNew(cfg)
+	t.Cleanup(sc.Close)
+	return sc
+}
 
 func contextValue(item checker.Item, name string) string {
 	for _, v := range item.Context {
@@ -43,7 +68,7 @@ func TestCheckerItemContextMCPResultMethod(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			m := newMockChecker(t, mockBenign)
-			sc, _ := externalScanner(t, m.srv.URL+"/check", "", resultBinding(config.InjectionModeWarn))
+			sc := contextScanner(t, m.srv.URL+"/check", true)
 			var tracker *RequestTracker
 			if tc.method != "" {
 				tracker = NewRequestTracker()
@@ -91,7 +116,7 @@ func TestResponseScanOptionsWithRequestMethod(t *testing.T) {
 // path; that path must carry the tracked method too.
 func TestCheckerItemContextToolsListSibling(t *testing.T) {
 	m := newMockChecker(t, mockBenign)
-	sc, _ := externalScanner(t, m.srv.URL+"/check", "", resultBinding(config.InjectionModeWarn))
+	sc := contextScanner(t, m.srv.URL+"/check", true)
 	tracker := NewRequestTracker()
 	tracker.TrackRequest(json.RawMessage("1"), "tools/list")
 	line := `{"jsonrpc":"2.0","id":1,"result":{"tools":[{"name":"lookup","description":"Looks up public documentation"}],"nextCursor":"catalog page two"}}`
@@ -105,5 +130,25 @@ func TestCheckerItemContextToolsListSibling(t *testing.T) {
 	}
 	if got := contextValue(m.item(), checker.FieldMCPMethod); got != "other" {
 		t.Fatalf("mcp_method=%q; context=%+v", got, m.item().Context)
+	}
+}
+
+// Without send_context the checker receives the same item it did before
+// context existed: no context at all, even for a correlated tools/call.
+func TestCheckerItemContextOffByDefault(t *testing.T) {
+	m := newMockChecker(t, mockBenign)
+	sc, _ := externalScanner(t, m.srv.URL+"/check", "", resultBinding(config.InjectionModeWarn))
+	tracker := NewRequestTracker()
+	tracker.TrackRequest(json.RawMessage("7"), "tools/call")
+	var out, log bytes.Buffer
+	if _, err := ForwardScanned(transport.NewStdioReader(strings.NewReader(benignToolResult+"\n")), transport.NewStdioWriter(&out), &log, tracker,
+		MCPProxyOpts{Scanner: sc, ResponseActionOverride: config.ActionWarn, Transport: transportMCPStdio}); err != nil {
+		t.Fatal(err)
+	}
+	if m.requests.Load() == 0 {
+		t.Fatalf("checker not called; log=%s", log.String())
+	}
+	if ctx := m.item().Context; ctx != nil {
+		t.Fatalf("context sent without send_context: %+v", ctx)
 	}
 }

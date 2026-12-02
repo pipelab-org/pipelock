@@ -652,13 +652,26 @@ var hookFilePathKeys = []string{"file_path", "path", "notebook_path"}
 // hookToolInputContext derives checker file categories from a hook's tool
 // input. Only the categories leave this function, never the path itself.
 func hookToolInputContext(toolInput string) context.Context {
+	unparseable := []checker.ContextValue{
+		checker.AbsentField(checker.FieldFileKind, checker.AbsentUnparseable),
+		checker.AbsentField(checker.FieldPathRole, checker.AbsentUnparseable),
+	}
 	var fields map[string]json.RawMessage
-	if json.Unmarshal([]byte(toolInput), &fields) == nil {
-		for _, key := range hookFilePathKeys {
-			var path string
-			if json.Unmarshal(fields[key], &path) == nil && path != "" {
-				return checker.WithItemContext(context.Background(), checker.FileFields(path)...)
-			}
+	if json.Unmarshal([]byte(toolInput), &fields) != nil {
+		return checker.WithItemContext(context.Background(), unparseable...)
+	}
+	for _, key := range hookFilePathKeys {
+		raw, present := fields[key]
+		if !present {
+			continue
+		}
+		var path string
+		if json.Unmarshal(raw, &path) != nil {
+			// A path key whose value isn't a string can't be classified.
+			return checker.WithItemContext(context.Background(), unparseable...)
+		}
+		if path != "" {
+			return checker.WithItemContext(context.Background(), checker.FileFields(path)...)
 		}
 	}
 	return checker.WithItemContext(context.Background(), checker.FileFields("")...)

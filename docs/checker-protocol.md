@@ -41,7 +41,7 @@ Assess each part independently. A part can be a separate extraction or an altern
 
 Completeness is mandatory: `complete` has no reason; `partial` requires a typed reason. Partial input never yields a complete benign assessment. Context is optional, with no implicit conversation history. Each value declares a name, value, origin, and trust label. `untrusted` is valid for any named origin; `authenticated` is accepted only with `origin: operator`. Tool output cannot assert authenticated intent. Callers establish provenance and redact credentials before submission; labels alone do not authenticate a source.
 
-Pipelock fills `context` with fixed categories it derives from the traffic it observed, with `origin: pipelock_derived` and `trust: untrusted`. A surface always carries its fields. A field Pipelock cannot supply carries an `absent:` reason instead of being left out. No raw path, host, URL, header value, server name or tool argument is sent.
+When the checker's configuration sets `send_context: true`, Pipelock fills `context` with fixed categories it derives from the traffic it observed (without it, `context` is omitted), with `origin: pipelock_derived` and `trust: untrusted`. A surface always carries its fields. A field Pipelock cannot supply carries an `absent:` reason instead of being left out. No raw path, host, URL, header value, server name or tool argument is sent.
 
 | Surface | Field | Values |
 |---|---|---|

@@ -1527,6 +1527,12 @@ Rules:
   is required whenever the endpoint is neither a Unix socket nor a numeric
   loopback address, and always for `jev`. Startup and `pipelock doctor` name
   each such checker, its host and the surfaces whose content it receives.
+- `send_context: true` sends that checker the derived context categories
+  described in [checker-protocol.md](checker-protocol.md) (content type, file
+  kind and role, MCP message and method). Omitted, null or `false` sends items
+  without context, so turning a checker on never changes its input by itself.
+  A checker can weigh these categories, so enabling them can change its
+  verdicts; they come from agent- or upstream-controlled inputs and are hints.
 - Credentials are named by environment variable (`authorization_env`,
   `api_key_env`) and read at startup and reload. An unset variable is a
   startup warning, and that checker then reports every item unassessed.
