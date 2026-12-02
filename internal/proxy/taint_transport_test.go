@@ -21,6 +21,68 @@ import (
 
 const slackTransportHandshakeURL = "https://slack.com/api/apps.connections.open"
 
+func TestSlackAuthTestTaintBootstrap(t *testing.T) {
+	const authPath = "/api/auth.test"
+	for _, level := range []session.TaintLevel{session.TaintExternalUntrusted, session.TaintExternalHostile} {
+		t.Run(level.String(), func(t *testing.T) {
+			p, _, rec, _, ic := newTaintInterceptFixture(t, func(cfg *config.Config) {
+				cfg.Taint.Enabled = true
+				cfg.Taint.Policy = config.ModeStrict
+				cfg.Taint.FailSafeClassification = true
+			})
+			ic.TargetHost = "slack.com"
+			ic.TargetPort = "443"
+			taintTransportExposure(t, rec, p.CurrentConfig(), level)
+
+			var upstreamCalls atomic.Int32
+			handler := newInterceptHandler(ic, roundTripperFunc(func(r *http.Request) (*http.Response, error) {
+				upstreamCalls.Add(1)
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     http.Header{"Content-Type": {"application/json"}},
+					Body:       io.NopCloser(strings.NewReader(`{"ok":true}`)),
+					Request:    r,
+				}, nil
+			}))
+			server := httptest.NewTLSServer(handler)
+			t.Cleanup(server.Close)
+
+			for _, tc := range []struct {
+				name       string
+				path       string
+				body       string
+				wantStatus int
+				wantCalls  int32
+			}{
+				{name: "identity check", path: authPath, wantStatus: http.StatusOK, wantCalls: 1},
+				{name: "query", path: authPath + "?example=1", wantStatus: http.StatusForbidden},
+				{name: "body", path: authPath, body: "example=1", wantStatus: http.StatusForbidden},
+				{name: "message publish", path: "/api/chat.postMessage", wantStatus: http.StatusForbidden},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, server.URL+tc.path, strings.NewReader(tc.body))
+					if err != nil {
+						t.Fatal(err)
+					}
+					req.Host = "slack.com:443"
+					req.Header.Set("Authorization", "Bearer fixture-only")
+					before := upstreamCalls.Load()
+					resp, err := server.Client().Do(req)
+					if err != nil {
+						t.Fatal(err)
+					}
+					_, _ = io.Copy(io.Discard, resp.Body)
+					_ = resp.Body.Close()
+					calls := upstreamCalls.Load() - before
+					if resp.StatusCode != tc.wantStatus || calls != tc.wantCalls {
+						t.Fatalf("status=%d upstream calls=%d, want %d/%d", resp.StatusCode, calls, tc.wantStatus, tc.wantCalls)
+					}
+				})
+			}
+		})
+	}
+}
+
 func taintTransportExposure(t *testing.T, rec session.Recorder, cfg *config.Config, level session.TaintLevel) {
 	t.Helper()
 	switch level {

@@ -39,6 +39,13 @@ var defaultTransportHandshakes = []TransportHandshakeRoute{
 		Host:   "slack.com",
 		Path:   "/api/apps.connections.open",
 	},
+	{
+		// Slack workspace authentication checks identity before Socket Mode starts.
+		Method: http.MethodPost,
+		Scheme: "https",
+		Host:   "slack.com",
+		Path:   "/api/auth.test",
+	},
 }
 
 // ClassificationOptions controls action classification.
