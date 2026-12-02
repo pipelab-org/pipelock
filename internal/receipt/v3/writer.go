@@ -15,6 +15,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"sync"
 	"time"
@@ -57,9 +58,10 @@ type StreamWriterOptions struct {
 	// OnFatalError reports an unusable successor or failed repair replay.
 	OnFatalError   func(error)
 	idleFlushDelay *time.Duration
-	Detector       receiptcontent.Detector
-	Clock          func() time.Time
-	Random         io.Reader
+	// Detector must support concurrent calls when content scanning is enabled.
+	Detector receiptcontent.Detector
+	Clock    func() time.Time
+	Random   io.Reader
 
 	// CreateTempFile creates a new file in dir, as os.CreateTemp does.
 	// A nil factory uses the local filesystem directly.
@@ -83,6 +85,7 @@ type StreamWriter struct {
 	lock          *recorder.EvidenceCeremonyLock
 	storage       writerStorage
 	gate          chan struct{}
+	scanSlots     chan struct{}
 	detector      receiptcontent.Detector
 	open          StreamOpen
 	signer        string
@@ -173,7 +176,8 @@ func openStreamWriter(ctx context.Context, opts StreamWriterOptions, storage wri
 	slices.Sort(coverage.Surfaces)
 	w := &StreamWriter{
 		dir: dir, key: key, signer: Digest(public), lock: lock, storage: storage,
-		gate: make(chan struct{}, 1), detector: opts.Detector, holds: make(map[string]string),
+		scanSlots: make(chan struct{}, runtime.GOMAXPROCS(0)),
+		gate:      make(chan struct{}, 1), detector: opts.Detector, holds: make(map[string]string),
 		now: opts.Clock, random: opts.Random, fileBytes: writerFileBytes,
 		idleFlushDelay:     defaultIdleFlushDelay,
 		onDelayedSyncError: opts.OnDelayedSyncError, onFatalError: opts.OnFatalError,
@@ -463,6 +467,8 @@ func (w *StreamWriter) releaseHeld(held *bool) {
 // ErrWriterUnavailable means writes cannot resume on this writer.
 var ErrWriterUnavailable = errors.New("receipt writer is unavailable")
 
+var errWriterClosed = fmt.Errorf("%w: closed", ErrWriterUnavailable)
+
 var errWriterNeedsRestart = errors.New("receipt writer needs a verified restart")
 
 func (w *StreamWriter) restartError() error {
@@ -587,7 +593,7 @@ func (w *StreamWriter) waitForAppend(ctx context.Context, held *bool) error {
 	}
 	select {
 	case <-w.closeRequested:
-		return fmt.Errorf("%w: closed", ErrWriterUnavailable)
+		return errWriterClosed
 	default:
 	}
 	return w.ensureStream(ctx)
@@ -629,7 +635,7 @@ func (w *StreamWriter) WriteHeartbeat(ctx context.Context) error {
 		return err
 	}
 	w.active.beat++
-	return w.waitTicket(ticket)
+	return w.waitTicketReleased(ticket, &held)
 }
 
 // Rollover closes the current stream and publishes its successor under the

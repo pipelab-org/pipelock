@@ -56,10 +56,71 @@ func encodeWriterJSON(value any) ([]byte, error) {
 	return out, nil
 }
 
-func (w *StreamWriter) encode(ctx context.Context, common Common, body any) ([]byte, string, error) {
-	detail, err := encodeWriterJSON(body)
+// scannedAction binds immutable body bytes to the writer whose detector checked
+// them. Sequence numbers and signatures are assigned later, under the gate.
+type scannedAction struct {
+	writer *StreamWriter
+	detail string
+}
+
+func (w *StreamWriter) prepareAction(ctx context.Context, action Action) (scannedAction, error) {
+	select {
+	case <-w.closeRequested:
+		return scannedAction{}, errWriterClosed
+	default:
+	}
+
+	detail, err := encodeWriterJSON(action)
 	if err != nil {
-		return nil, "", err
+		return scannedAction{}, err
+	}
+	if len(detail) > maxLineBytes {
+		return scannedAction{}, errWriterLineLimit
+	}
+	parser := payloadParser{data: detail}
+	values, parsed := parser.object(2)
+	if !parsed || parser.pos != len(detail) {
+		return scannedAction{}, errors.New("receipt action is outside the canonical wire layout")
+	}
+	if err := validateWriterBody(Common{Kind: kindAction, BodyV: wireKinds[kindAction].version}, values); err != nil {
+		return scannedAction{}, err
+	}
+	if w.open.Coverage.ContentScan {
+		select {
+		case w.scanSlots <- struct{}{}:
+			defer func() { <-w.scanSlots }()
+		case <-w.closeRequested:
+			return scannedAction{}, errWriterClosed
+		case <-ctx.Done():
+			return scannedAction{}, errors.Join(scanner.ErrTextDLPIncomplete, ctx.Err())
+		}
+		// A ready slot and close can race in select. Recheck before scanning.
+		select {
+		case <-w.closeRequested:
+			return scannedAction{}, errWriterClosed
+		default:
+		}
+		if err := scanWriterRecord(ctx, w.detector, kindAction, detail); err != nil {
+			return scannedAction{}, err
+		}
+	}
+	return scannedAction{writer: w, detail: string(detail)}, nil
+}
+
+func (w *StreamWriter) encode(ctx context.Context, common Common, body any) ([]byte, string, error) {
+	prepared, isPrepared := body.(scannedAction)
+	var detail []byte
+	if isPrepared {
+		if prepared.writer != w || common.Kind != kindAction || prepared.detail == "" {
+			return nil, "", errors.New("receipt prepared body does not belong to this writer and kind")
+		}
+		detail = []byte(prepared.detail)
+	} else {
+		var err error
+		detail, err = encodeWriterJSON(body)
+		if err != nil {
+			return nil, "", err
+		}
 	}
 	common.Body = detail
 	payload, err := encodeWriterJSON(common)
@@ -83,7 +144,7 @@ func (w *StreamWriter) encode(ctx context.Context, common Common, body any) ([]b
 	if err := validateWriterBody(common, values["body"].(map[string]any)); err != nil {
 		return nil, "", err
 	}
-	if w.open.Coverage.ContentScan {
+	if w.open.Coverage.ContentScan && !isPrepared {
 		if err := scanWriterRecord(ctx, w.detector, common.Kind, detail); err != nil {
 			return nil, "", err
 		}
