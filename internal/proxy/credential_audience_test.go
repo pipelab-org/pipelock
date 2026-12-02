@@ -1459,3 +1459,108 @@ func TestInterceptTunnel_CredentialEndpointAdmission(t *testing.T) {
 		})
 	}
 }
+
+func TestSlackHostedFileCredentialAudience(t *testing.T) {
+	cfg := config.Defaults()
+	cfg.RequestBodyScanning.HeaderMode = config.HeaderModeAll
+	sc := scanner.MustNew(cfg)
+	defer sc.Close()
+
+	const target = "https://files.slack.com/files-pri/TTEST-FTEST/screenshot.png"
+	const token = "xox" + "b-test-fixture-not-a-real-credential"
+	for _, tc := range []struct {
+		name, method, url, header, value string
+		allow                            bool
+	}{
+		{"private GET", http.MethodGet, target, "Authorization", "Bearer " + token, true},
+		{"write", http.MethodPost, target, "Authorization", "Bearer " + token, false},
+		{"upload", http.MethodGet, "https://files.slack.com/upload/v1/test", "Authorization", "Bearer " + token, false},
+		{"untrusted host", http.MethodGet, "https://files.slack.com.vendor.example/files-pri/test", "Authorization", "Bearer " + token, false},
+		{"wrong header", http.MethodGet, target, "X-Token", token, false},
+		{"wrong scheme", http.MethodGet, strings.Replace(target, "https:", "wss:", 1), "Authorization", "Bearer " + token, false},
+		{"wrong port", http.MethodGet, strings.Replace(target, ".com/", ".com:9443/", 1), "Authorization", "Bearer " + token, false},
+		{"partial token", http.MethodGet, target, "Authorization", "Bearer other_" + token, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := httptest.NewRequestWithContext(t.Context(), tc.method, tc.url, nil)
+			r.Header.Set(tc.header, tc.value)
+			r.Header.Set("Accept", "image/png")
+			ctx := context.WithValue(r.Context(), headerDLPMethodKey{}, r.Method)
+			result := scanRequestHeadersForTarget(ctx, r.Header, cfg, sc, tc.url)
+			if allowed := result == nil || result.Clean; allowed != tc.allow {
+				t.Fatalf("allowed = %t, want %t", allowed, tc.allow)
+			}
+		})
+	}
+}
+
+func TestSlackHostedFileHTTPTransports(t *testing.T) {
+	const target = "https://files.slack.com/files-pri/TTEST-FTEST/screenshot.png"
+	const token = "xox" + "b-test-fixture-not-a-real-credential"
+	bearer := "Bearer " + token
+	for _, transport := range []string{"forward", "intercept", "fetch"} {
+		t.Run(transport, func(t *testing.T) {
+			for _, tc := range []struct {
+				name, method, url, body string
+				want                    int
+			}{
+				{"download", http.MethodGet, target, "", http.StatusOK},
+				{"write", http.MethodPost, target, "", http.StatusForbidden},
+				{"query", http.MethodGet, target + "?credential=" + token, "", http.StatusForbidden},
+				{"body", http.MethodGet, target, token, http.StatusForbidden},
+			} {
+				if transport == "fetch" && (tc.method != http.MethodGet || tc.body != "") {
+					continue
+				}
+				t.Run(tc.name, func(t *testing.T) {
+					hits := 0
+					rt := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+						hits++
+						if r.Method != http.MethodGet || r.URL.Hostname() != "files.slack.com" || r.Header.Get("Authorization") != bearer {
+							t.Error("mock upstream received the wrong method, authority or authorization")
+						}
+						w := httptest.NewRecorder()
+						_, _ = w.WriteString("ok")
+						resp := w.Result()
+						resp.Request = r
+						return resp, nil
+					})
+					p := newForwardBoundaryProxy(t, func(cfg *config.Config) {
+						cfg.RequestBodyScanning.Enabled = true
+						cfg.RequestBodyScanning.ScanHeaders = true
+						cfg.RequestBodyScanning.Action = config.ActionBlock
+					}, rt)
+					req := httptest.NewRequestWithContext(t.Context(), tc.method, tc.url, strings.NewReader(tc.body))
+					req.Header.Set("Authorization", bearer)
+					req.Header.Set("Content-Type", "text/plain")
+					w := httptest.NewRecorder()
+					want := tc.want
+					switch transport {
+					case "forward":
+						p.handleForwardHTTP(w, req)
+					case "intercept":
+						ic := &InterceptContext{
+							TargetHost: "files.slack.com", TargetPort: "443", Config: p.cfgPtr.Load(),
+							Scanner: p.scannerPtr.Load(), Logger: p.logger, Metrics: p.metrics,
+							Proxy: p, RequestID: "slack-download-test", ClientIP: "192.0.2.1", Agent: agentAnonymous,
+						}
+						newInterceptHandler(ic, rt).ServeHTTP(w, req)
+					case "fetch":
+						// Fetch constructs its own request and never relays inbound Authorization.
+						want = http.StatusForbidden
+						req = httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/fetch?url="+url.QueryEscape(tc.url), nil)
+						req.Header.Set("Authorization", bearer)
+						p.handleFetch(w, req)
+					}
+					wantHits := 0
+					if want == http.StatusOK {
+						wantHits = 1
+					}
+					if w.Code != want || hits != wantHits {
+						t.Fatalf("status=%d hits=%d, want status=%d hits=%d", w.Code, hits, want, wantHits)
+					}
+				})
+			}
+		})
+	}
+}

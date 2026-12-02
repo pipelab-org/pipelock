@@ -311,14 +311,16 @@ var defaultDLPPatternSet = []DLPPattern{
 	// Slack's hosted MCP server accepts user tokens at https://mcp.slack.com/mcp.
 	// Those user tokens share the Slack Token pattern with bot and legacy token
 	// forms, so the compiled audience remains pattern-scoped: every xox* token is
-	// allowed only to these two exact Slack-owned authorities. A Socket Mode
-	// client opens its gateway on
-	// the pre-authenticated wss:// URL returned by apps.connections.open, which
+	// allowed only at the documented routes on these Slack-owned authorities.
+	// Private-file downloads have an additional HTTPS GET and Bearer requirement.
+	// A Socket Mode client opens its gateway on the pre-authenticated wss://
+	// URL returned by apps.connections.open, which
 	// carries its own ticket, so no token is re-presented to that subdomain and
 	// it is deliberately not an audience host.
 	// Sources: https://docs.slack.dev/apis/web-api/
 	// https://docs.slack.dev/ai/slack-mcp-server/
-	{Name: "Slack Token", Regex: `xox[bpras]-[0-9a-zA-Z-]{15,}`, Severity: SeverityCritical, CredentialAudienceHosts: []string{"slack.com", "mcp.slack.com"}, CredentialAudienceCarrierMask: CredentialAudienceCarrierAuthorizationBearer},
+	// https://docs.slack.dev/messaging/working-with-files/
+	{Name: "Slack Token", Regex: `xox[bpras]-[0-9a-zA-Z-]{15,}`, Severity: SeverityCritical, CredentialAudienceHosts: []string{"slack.com", "mcp.slack.com", "files.slack.com"}, CredentialAudienceCarrierMask: CredentialAudienceCarrierAuthorizationBearer},
 	// The app-level token authenticates apps.connections.open, also on
 	// https://slack.com/api/..., so it shares the exact-host audience.
 	// Source: https://docs.slack.dev/reference/methods/apps.connections.open/

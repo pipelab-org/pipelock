@@ -475,7 +475,7 @@ const (
 	// Bumped for the boundary-preserving canonical card candidate grammar.
 	// CardBareAction is included in the effective DLP policy identity.
 	// Re-bumped for the Google OAuth coding-client audience hosts.
-	goldenHashDefaults = "1b8d1a258ce5d4ecfcbe49b1292333f89a95e3514687668c5eb12584591d1f3c"
+	goldenHashDefaults = "b8ba492dd40904c1300334a5b2fb8ebc829b006122ffbcbc883e6956e35c3cb5"
 
 	// goldenHashRichConfig pins the hash for goldenRichYAML loaded via
 	// config.Load, post-ApplyDefaults + Validate. Covers a broad,
@@ -728,7 +728,7 @@ const (
 	// omits request_policy, so ApplyDefaults fills the new field.
 	// Re-bumped with goldenHashDefaults for the canonical card grammar.
 	// Re-bumped with goldenHashDefaults for Google OAuth audience hosts.
-	goldenHashRichConfig = "b0c7d1e43147d138ad6df7e237d076912502f861ea45ba6955167fdf77815d77"
+	goldenHashRichConfig = "1fa21a8521b7c27dd360be5a55af2cd0d44c991c7bbaa1b28882f161e601cf47"
 )
 
 // goldenRichYAML is the canonical fixture for goldenHashRichConfig. It
@@ -1311,8 +1311,8 @@ func TestCanonicalPolicyHash_NewToolAdmissionVocabularyGolden(t *testing.T) {
 		// Gateway carrier, the publisher SDK Together host and the JWT sign-in
 		// bearer carrier, matching the default and rich-config goldens above.
 		// They inherit the RFC 9110 default URI limit of 8000 octets.
-		{name: "admit remains warn", admission: NewToolAdmit, wantHash: "4379fc217a4d3f1d1115aeef2afb5f107dd708a5904c1a7a824a2eb36bc9145a"},
-		{name: "withhold remains block", admission: NewToolWithhold, wantHash: "240bbf3d80f7dec0d790e7d5a7c1a80bd8cf57d2b9fe03aaf732fa0b90966f6e"},
+		{name: "admit remains warn", admission: NewToolAdmit, wantHash: "b023b175df3e770482024f3a8a04991171f2e17e5ee4c018d0e93b5b90d31bfe"},
+		{name: "withhold remains block", admission: NewToolWithhold, wantHash: "fb12a0aa445bdd1d2faea009a024bd108290de2aaea643060adfb21fe8ea7cee"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

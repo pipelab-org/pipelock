@@ -87,7 +87,7 @@ func TestBuiltInCredentialAudienceHosts_ReplaceDerivedProviderDefaults(t *testin
 		// app-level tokens are presented only to the Web API. Slack Token is also a
 		// core-floor pattern, so these prove a compiled audience attaches to a core
 		// pattern (its issuing authorities) while YAML still cannot reach the floor.
-		"Slack Token":             {"slack.com", "mcp.slack.com"},
+		"Slack Token":             {"slack.com", "mcp.slack.com", "files.slack.com"},
 		"Slack App Token":         {"slack.com"},
 		"Slack Workflow Token":    {"slack.com"},
 		"GitHub Token":            {"api.github.com", "uploads.github.com", "rubygems.pkg.github.com"},

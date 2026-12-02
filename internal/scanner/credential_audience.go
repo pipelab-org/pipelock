@@ -52,6 +52,7 @@ type credentialAudienceCandidate struct {
 	carrierMask       uint32
 	gitHosts          []string
 	registryHosts     []string
+	requestMethod     string
 	headerValue       string
 	valueIdentity     [32]byte
 	hasValueIdentity  bool
@@ -720,10 +721,10 @@ func (s *Scanner) credentialAudienceAllowsAt(pattern *compiledPattern, target, s
 }
 
 func (s *Scanner) credentialAudienceAllowsWithHeaderAt(pattern *compiledPattern, target, surface, headerValue, matchedValue string, now time.Time) (CredentialAudienceAllow, bool) {
-	return s.credentialAudienceAllowsWithBearerAt(pattern, target, surface, headerValue, nil, matchedValue, now)
+	return s.credentialAudienceAllowsWithBearerAt(pattern, target, surface, headerValue, nil, matchedValue, "", now)
 }
 
-func (s *Scanner) credentialAudienceAllowsWithBearerAt(pattern *compiledPattern, target, surface, headerValue string, bearer *parsedBearer, matchedValue string, now time.Time) (CredentialAudienceAllow, bool) {
+func (s *Scanner) credentialAudienceAllowsWithBearerAt(pattern *compiledPattern, target, surface, headerValue string, bearer *parsedBearer, matchedValue, requestMethod string, now time.Time) (CredentialAudienceAllow, bool) {
 	if pattern == nil {
 		return CredentialAudienceAllow{}, false
 	}
@@ -734,6 +735,7 @@ func (s *Scanner) credentialAudienceAllowsWithBearerAt(pattern *compiledPattern,
 		carrierMask:       pattern.credentialAudienceCarrierMask,
 		gitHosts:          pattern.credentialAudienceGitHosts,
 		registryHosts:     pattern.credentialAudienceRegistryHosts,
+		requestMethod:     requestMethod,
 		headerValue:       headerValue,
 		valueIdentity:     sha256.Sum256([]byte(matchedValue)),
 		hasValueIdentity:  matchedValue != "",
@@ -828,17 +830,22 @@ func CredentialAudienceMismatchExplanation(mismatches []CredentialAudienceMismat
 // destination-free surfaces (notably MCP stdio and MCP HTTP/SSE input) must not
 // call it and therefore remain fail-closed.
 func (s *Scanner) FilterTextDLPMatchesForDestination(matches []TextDLPMatch, target, surface string) ([]TextDLPMatch, []CredentialAudienceAllow) {
-	return s.filterTextDLPMatchesForDestination(matches, target, surface, "")
+	return s.filterTextDLPMatchesForDestination(matches, target, surface, "", "")
 }
 
 // FilterHeaderDLPMatches applies the audience rule to one header value.
 // Registry Basic and registry bearer need that value; without it those
 // carriers fail closed. Other carriers ignore it.
 func (s *Scanner) FilterHeaderDLPMatches(matches []TextDLPMatch, target, headerName, value string) ([]TextDLPMatch, []CredentialAudienceAllow) {
-	return s.filterTextDLPMatchesForDestination(matches, target, CredentialAudienceHeaderSurface(headerName, value), value)
+	return s.FilterHTTPHeaderDLPMatches(matches, target, headerName, value, "")
 }
 
-func (s *Scanner) filterTextDLPMatchesForDestination(matches []TextDLPMatch, target, surface, headerValue string) ([]TextDLPMatch, []CredentialAudienceAllow) {
+// FilterHTTPHeaderDLPMatches also checks the upstream method for read-only audiences.
+func (s *Scanner) FilterHTTPHeaderDLPMatches(matches []TextDLPMatch, target, headerName, value, requestMethod string) ([]TextDLPMatch, []CredentialAudienceAllow) {
+	return s.filterTextDLPMatchesForDestination(matches, target, CredentialAudienceHeaderSurface(headerName, value), value, requestMethod)
+}
+
+func (s *Scanner) filterTextDLPMatchesForDestination(matches []TextDLPMatch, target, surface, headerValue, requestMethod string) ([]TextDLPMatch, []CredentialAudienceAllow) {
 	if len(matches) == 0 {
 		return matches, nil
 	}
@@ -851,6 +858,7 @@ func (s *Scanner) filterTextDLPMatchesForDestination(matches []TextDLPMatch, tar
 		candidates[i].carrierMask = match.credentialAudienceCarrierMask
 		candidates[i].gitHosts = match.credentialAudienceGitHosts
 		candidates[i].registryHosts = match.credentialAudienceRegistryHosts
+		candidates[i].requestMethod = requestMethod
 		candidates[i].headerValue = headerValue
 		candidates[i].valueIdentity = match.valueIdentity
 		candidates[i].hasValueIdentity = match.hasValueIdentity
@@ -874,6 +882,12 @@ func (s *Scanner) filterTextDLPMatchesForDestination(matches []TextDLPMatch, tar
 // as an unowned header and blocks it. The scrubbed copy decides only the
 // Authorization-only patterns; see MergeJoinedHeaderMatches.
 func (s *Scanner) ScrubAuthorizedCredentialFromJoinedHeaders(headerName, value, target string) string {
+	return s.ScrubAuthorizedHTTPHeaderForJoinedScan(headerName, value, target, "")
+}
+
+// ScrubAuthorizedHTTPHeaderForJoinedScan uses the outbound request method for
+// read-only audiences.
+func (s *Scanner) ScrubAuthorizedHTTPHeaderForJoinedScan(headerName, value, target, requestMethod string) string {
 	surface := CredentialAudienceHeaderSurface(headerName, value)
 	if surface == "header" {
 		return value
@@ -890,7 +904,7 @@ func (s *Scanner) ScrubAuthorizedCredentialFromJoinedHeaders(headerName, value, 
 		bearer := parseBearer(headerValue)
 		now := s.currentTime()
 		value = pattern.re.ReplaceAllStringFunc(value, func(matchedValue string) string {
-			if _, ok := s.credentialAudienceAllowsWithBearerAt(pattern, target, surface, headerValue, bearer, matchedValue, now); ok {
+			if _, ok := s.credentialAudienceAllowsWithBearerAt(pattern, target, surface, headerValue, bearer, matchedValue, requestMethod, now); ok {
 				return authorizedCredentialPlaceholder
 			}
 			return matchedValue
@@ -935,7 +949,7 @@ func (s *Scanner) scrubAuthorizedEncodedFields(value, target, surface string) st
 		if len(restricted) == 0 {
 			continue
 		}
-		kept, allows := s.filterTextDLPMatchesForDestination(restricted, target, surface, field)
+		kept, allows := s.filterTextDLPMatchesForDestination(restricted, target, surface, field, "")
 		if len(kept) == 0 && len(allows) > 0 {
 			value = strings.Replace(value, field, authorizedCredentialPlaceholder, 1)
 		}

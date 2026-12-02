@@ -3045,6 +3045,10 @@ func headerDLPStopsRequest(scanErr string, hardBlock bool, action string, enforc
 	return scanErr != "" || hardBlock || (action == config.ActionBlock && enforce)
 }
 
+// headerDLPMethodKey carries the outbound HTTP method. Methodless scans
+// (including CONNECT and /fetch inbound headers) cannot earn read-only grants.
+type headerDLPMethodKey struct{}
+
 // scanRequestHeadersWithAudience applies the same destination-aware compiled
 // credential exception as URL and body DLP. An empty or invalid target keeps
 // the match, preserving the original fail-closed header behavior.
@@ -3081,9 +3085,10 @@ func scanRequestHeadersWithAudience(ctx context.Context, headers http.Header, cf
 	collectDropped := func(match scanner.TextDLPMatch, reason string) {
 		dropped = append(dropped, droppedBodyDLPMatch{match: match, reason: reason})
 	}
+	requestMethod, _ := ctx.Value(headerDLPMethodKey{}).(string)
 	matchedHeaders := map[string]struct{}{}
 	addMatches := func(headerName, value string, matches []scanner.TextDLPMatch) {
-		matches, allows := sc.FilterHeaderDLPMatches(matches, target, headerName, value)
+		matches, allows := sc.FilterHTTPHeaderDLPMatches(matches, target, headerName, value, requestMethod)
 		audienceAllows = append(audienceAllows, allows...)
 		filtered := filterBodyDLPMatches(matches, target, suppress, disabled, collectDropped)
 		if len(filtered) == 0 {
@@ -3154,7 +3159,7 @@ func scanRequestHeadersWithAudience(ctx context.Context, headers http.Header, cf
 			scanVal := headerValueForDLP(name, v, target, len(values))
 			joinedVal := scanVal
 			if scanner.CredentialAudienceHeaderSurface(name, scanVal) != "header" {
-				joinedVal = sc.ScrubAuthorizedCredentialFromJoinedHeaders(name, scanVal, target)
+				joinedVal = sc.ScrubAuthorizedHTTPHeaderForJoinedScan(name, scanVal, target, requestMethod)
 			}
 			joinedValues = append(joinedValues, joinedHeaderValue{scanVal, joinedVal})
 			scrubbed = scrubbed || joinedVal != scanVal
