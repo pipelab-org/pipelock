@@ -15,6 +15,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -102,7 +103,32 @@ func run() error {
 	f := parseFlags()
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer cancel()
+	return runWithContext(ctx, f)
+}
 
+func validateFlags(f flags) error {
+	if f.iterations < 0 {
+		return fmt.Errorf("invalid --iterations %d: must be >= 0", f.iterations)
+	}
+	if f.warmup < 0 {
+		return fmt.Errorf("invalid --warmup %d: must be >= 0", f.warmup)
+	}
+	if f.coldStartIter < 0 {
+		return fmt.Errorf("invalid --coldstart-iterations %d: must be >= 0", f.coldStartIter)
+	}
+	if f.memoryDuration < 0 {
+		return fmt.Errorf("invalid --memory-duration %s: must be >= 0", f.memoryDuration)
+	}
+	if f.memoryInterval < 0 || (f.memoryDuration > 0 && f.memoryInterval <= 0) {
+		return fmt.Errorf("invalid --memory-interval %s: must be > 0", f.memoryInterval)
+	}
+	return nil
+}
+
+func runWithContext(ctx context.Context, f flags) error {
+	if err := validateFlags(f); err != nil {
+		return err
+	}
 	// Validate inputs early so we don't waste minutes before failing.
 	if _, err := os.Stat(f.pipelockBinary); err != nil {
 		return fmt.Errorf("pipelock binary %q: %w", f.pipelockBinary, err)
@@ -113,6 +139,12 @@ func run() error {
 	configs, err := loadConfigSpecs(f.configDir)
 	if err != nil {
 		return err
+	}
+	if _, _, err := validateOutputTarget(f.output); err != nil {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
+		return fmt.Errorf("benchmark canceled: %w", err)
 	}
 
 	report := newReport(f)
@@ -136,6 +168,16 @@ func run() error {
 	if err != nil {
 		return fmt.Errorf("start pipelock for latency: %w", err)
 	}
+	stopped := false
+	stopPipelock := func() {
+		if stopped {
+			return
+		}
+		stopped = true
+		_ = pipelockProc.Process.Kill()
+		_ = pipelockProc.Wait()
+	}
+	defer stopPipelock()
 
 	pipelockURL := "http://" + listen
 	metricsURL := "http://" + metricsListen + "/metrics"
@@ -148,7 +190,7 @@ func run() error {
 	latencyCfg.Iterations = f.iterations
 	latencyCfg.Warmup = f.warmup
 
-	fmt.Fprintf(os.Stderr, "[bench-egress] latency: %d iterations (warmup %d) through pipelock at %s\n",
+	_, _ = fmt.Fprintf(os.Stderr, "[bench-egress] latency: %d iterations (warmup %d) through pipelock at %s\n",
 		latencyCfg.Iterations, latencyCfg.Warmup, listen)
 
 	report.Latency.HTTP = harness.RunHTTP(ctx, latencyCfg)
@@ -157,10 +199,14 @@ func run() error {
 	report.Latency.WebSocket = harness.RunWebSocket(ctx, latencyCfg)
 	report.Latency.MCPStdio = harness.RunMCPStdio(ctx, latencyCfg, f.mcpStdioBinary, f.pipelockBinary, defaultCfg)
 
+	if err := ctx.Err(); err != nil {
+		return fmt.Errorf("benchmark canceled during latency phase: %w", err)
+	}
+
 	// Memory measurement uses the same long-lived pipelock instance and
 	// scrapes Go runtime collectors from the metrics endpoint each tick.
 	if f.memoryDuration > 0 {
-		fmt.Fprintf(os.Stderr, "[bench-egress] memory: %s @ %s (metrics: %s)\n",
+		_, _ = fmt.Fprintf(os.Stderr, "[bench-egress] memory: %s @ %s (metrics: %s)\n",
 			f.memoryDuration, f.memoryInterval, metricsURL)
 		memCfg := harness.MemoryConfig{
 			PID:            pipelockPID,
@@ -169,14 +215,16 @@ func run() error {
 			MetricsURL:     metricsURL,
 		}
 		report.Memory = harness.RunMemory(ctx, memCfg)
+		if err := ctx.Err(); err != nil {
+			return fmt.Errorf("benchmark canceled during memory phase: %w", err)
+		}
 	}
 
 	// Tear down the latency pipelock before cold-start so port reuse is clean.
-	_ = pipelockProc.Process.Kill()
-	_, _ = pipelockProc.Process.Wait()
+	stopPipelock()
 
 	// Phase 2: cold-start measurement across all three configs.
-	fmt.Fprintf(os.Stderr, "[bench-egress] cold-start: %d iterations across %d configs\n",
+	_, _ = fmt.Fprintf(os.Stderr, "[bench-egress] cold-start: %d iterations across %d configs\n",
 		f.coldStartIter, len(configs))
 	csCfg := harness.ColdStartConfig{
 		PipelockBinary: f.pipelockBinary,
@@ -186,12 +234,65 @@ func run() error {
 	}
 	report.ColdStart = harness.RunColdStart(ctx, csCfg)
 
-	// Phase 3: emit JSON.
+	return finalizeReport(ctx, f, report)
+}
+
+func finalizeReport(ctx context.Context, f flags, report *Report) error {
+	// Refuse to overwrite an existing valid report if the run was canceled or
+	// any measurement phase failed or produced zero expected samples.
+	if err := checkReportErrors(ctx, f, report); err != nil {
+		return err
+	}
+
+	// Phase 3: emit JSON atomically.
 	report.FinishedAt = time.Now().UTC().Format(time.RFC3339)
-	if err := writeJSON(f.output, report); err != nil {
+	if err := writeJSON(ctx, f.output, report); err != nil {
 		return fmt.Errorf("write json: %w", err)
 	}
-	fmt.Fprintf(os.Stderr, "[bench-egress] wrote %s\n", f.output)
+	_, _ = fmt.Fprintf(os.Stderr, "[bench-egress] wrote %s\n", f.output)
+	return nil
+}
+
+func checkReportErrors(ctx context.Context, f flags, r *Report) error {
+	if err := ctx.Err(); err != nil {
+		return fmt.Errorf("benchmark canceled: %w", err)
+	}
+	var errs []string
+	for _, entry := range []struct {
+		name string
+		res  harness.TransportResult
+	}{
+		{"http", r.Latency.HTTP},
+		{"sse", r.Latency.SSE},
+		{"toolchain", r.Latency.Toolchain},
+		{"websocket", r.Latency.WebSocket},
+		{"mcp_stdio", r.Latency.MCPStdio},
+	} {
+		if entry.res.Error != "" {
+			errs = append(errs, fmt.Sprintf("%s: %s", entry.name, entry.res.Error))
+		} else if f.iterations > 0 && (entry.res.Direct.N == 0 || entry.res.Proxied.N == 0) {
+			errs = append(errs, fmt.Sprintf("%s: no samples collected", entry.name))
+		}
+	}
+	advisoryScrapeErr := strings.HasPrefix(r.Memory.Error, "metrics scrape: ") && len(r.Memory.Samples) > 0
+	if r.Memory.Error != "" && !advisoryScrapeErr {
+		errs = append(errs, fmt.Sprintf("memory: %s", r.Memory.Error))
+	} else if f.memoryDuration > 0 && len(r.Memory.Samples) == 0 {
+		errs = append(errs, "memory: no samples collected")
+	}
+	if f.coldStartIter > 0 && len(r.ColdStart) == 0 {
+		errs = append(errs, "cold_start: no results collected")
+	}
+	for _, cs := range r.ColdStart {
+		if cs.Error != "" {
+			errs = append(errs, fmt.Sprintf("cold_start[%s]: %s", cs.Config, cs.Error))
+		} else if f.coldStartIter > 0 && (cs.ProcessStarted.N == 0 || cs.HealthReady.N == 0 || cs.FirstRequest.N == 0) {
+			errs = append(errs, fmt.Sprintf("cold_start[%s]: no samples collected", cs.Config))
+		}
+	}
+	if len(errs) > 0 {
+		return fmt.Errorf("benchmark failed (%s); output not updated", strings.Join(errs, "; "))
+	}
 	return nil
 }
 
@@ -298,7 +399,7 @@ func startPipelock(ctx context.Context, binary, configPath string) (string, *exe
 		time.Sleep(50 * time.Millisecond)
 	}
 	_ = cmd.Process.Kill()
-	_, _ = cmd.Process.Wait()
+	_ = cmd.Wait()
 	return "", nil, 0, fmt.Errorf("pipelock did not become ready at %s within 10s", listen)
 }
 
@@ -486,18 +587,194 @@ func absOrSelf(p string) string {
 	return abs
 }
 
-func writeJSON(path string, r *Report) error {
-	clean := filepath.Clean(path)
-	if err := os.MkdirAll(filepath.Dir(clean), 0o750); err != nil {
-		return err
+func splitRawParentBase(p string) (string, string) {
+	idx := strings.LastIndexByte(p, os.PathSeparator)
+	if idx < 0 {
+		return ".", p
 	}
-	// G304: path is supplied by the bench operator via --output.
-	f, err := os.OpenFile(clean, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600) //nolint:gosec
+	if idx == 0 {
+		return string(os.PathSeparator), p[1:]
+	}
+	return p[:idx], p[idx+1:]
+}
+
+// resolveParentPrefix resolves the longest existing prefix of rawParent through
+// symlinks without lexically collapsing ".." over symlinks or missing
+// directories, then appends the non-existent tail components. Any ".." in the
+// non-existent tail or any non-ErrNotExist lookup error fails closed.
+func resolveParentPrefix(rawParent string) (string, error) {
+	if rawParent == "" {
+		return ".", nil
+	}
+	prefix := rawParent
+	var tail []string
+	for {
+		resolved, err := filepath.EvalSymlinks(prefix)
+		if err == nil {
+			for _, seg := range tail {
+				if seg == ".." {
+					return "", fmt.Errorf("resolve output parent %q: %w", rawParent, os.ErrNotExist)
+				}
+			}
+			parts := make([]string, 0, 1+len(tail))
+			parts = append(parts, resolved)
+			for i := len(tail) - 1; i >= 0; i-- {
+				parts = append(parts, tail[i])
+			}
+			return filepath.Join(parts...), nil
+		}
+		if !errors.Is(err, os.ErrNotExist) {
+			return "", fmt.Errorf("resolve output parent %q: %w", rawParent, err)
+		}
+		trimmed := strings.TrimRight(prefix, string(os.PathSeparator))
+		if trimmed == "" || trimmed == "." {
+			return "", fmt.Errorf("resolve output parent %q: %w", rawParent, err)
+		}
+		idx := strings.LastIndexByte(trimmed, os.PathSeparator)
+		if idx < 0 {
+			tail = append(tail, trimmed)
+			prefix = "."
+			continue
+		}
+		seg := trimmed[idx+1:]
+		if seg != "" && seg != "." {
+			tail = append(tail, seg)
+		}
+		if idx == 0 {
+			prefix = string(os.PathSeparator)
+		} else {
+			prefix = trimmed[:idx]
+		}
+	}
+}
+
+func resolveOutputTarget(path string) (string, error) {
+	const maxSymlinkHops = 255
+	if path == "" || strings.HasSuffix(path, string(os.PathSeparator)) {
+		return "", fmt.Errorf("output path %q is not a regular file", path)
+	}
+	cur := path
+	for hops := 0; hops <= maxSymlinkHops; hops++ {
+		if resolved, err := filepath.EvalSymlinks(cur); err == nil {
+			return filepath.Clean(resolved), nil
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return "", fmt.Errorf("resolve output path %q: %w", cur, err)
+		}
+
+		info, err := os.Lstat(cur)
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				rawParent, base := splitRawParentBase(cur)
+				if base == "" || base == "." || base == ".." {
+					return "", fmt.Errorf("output path %q is not a regular file", path)
+				}
+				resolvedParent, parentErr := resolveParentPrefix(rawParent)
+				if parentErr != nil {
+					return "", parentErr
+				}
+				return filepath.Join(resolvedParent, base), nil
+			}
+			return "", fmt.Errorf("stat output path %q: %w", cur, err)
+		}
+		if info.Mode()&os.ModeSymlink == 0 {
+			return filepath.Clean(cur), nil
+		}
+		if hops == maxSymlinkHops {
+			return "", fmt.Errorf("too many symlinks resolving output path %q", path)
+		}
+
+		linkDest, err := os.Readlink(cur)
+		if err != nil {
+			return "", fmt.Errorf("read output symlink %q: %w", cur, err)
+		}
+		if !filepath.IsAbs(linkDest) {
+			rawParent, _ := splitRawParentBase(cur)
+			if resolvedParent, err := filepath.EvalSymlinks(rawParent); err == nil {
+				rawParent = resolvedParent
+			}
+			cur = rawParent + string(os.PathSeparator) + linkDest
+		} else {
+			cur = linkDest
+		}
+		// Resolve the parent directory before cleaning so ".." after an
+		// intermediate symlink follows the symlinked directory instead of
+		// lexically collapsing.
+		rawParent, base := splitRawParentBase(cur)
+		if resolvedParent, err := filepath.EvalSymlinks(rawParent); err == nil {
+			cur = filepath.Join(resolvedParent, base)
+		}
+	}
+	return "", fmt.Errorf("too many symlinks resolving output path %q", path)
+}
+
+func validateOutputTarget(path string) (string, os.FileMode, error) {
+	// Preserve existing symlinks (including dangling symlinks on first publish,
+	// matching the previous OpenFile behavior) by resolving the link destination
+	// before atomic replacement.
+	target, err := resolveOutputTarget(path)
+	if err != nil {
+		return "", 0, err
+	}
+	if info, err := os.Lstat(target); err == nil {
+		if !info.Mode().IsRegular() {
+			return "", 0, fmt.Errorf("output path %q is not a regular file (mode %s)", target, info.Mode())
+		}
+		return target, info.Mode().Perm(), nil
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return "", 0, fmt.Errorf("stat output path %q: %w", target, err)
+	}
+	return target, 0o600, nil
+}
+
+func writeJSON(ctx context.Context, path string, r *Report) error {
+	target, perm, err := validateOutputTarget(path)
 	if err != nil {
 		return err
 	}
-	defer func() { _ = f.Close() }()
-	enc := json.NewEncoder(f)
+	dir := filepath.Dir(target)
+	if err := os.MkdirAll(dir, 0o750); err != nil {
+		return err
+	}
+	// Write to a sibling temp file and rename so a mid-write failure or late
+	// cancellation never truncates a previously valid benchmark report.
+	tmp, err := os.CreateTemp(dir, ".bench-egress-*.tmp")
+	if err != nil {
+		return err
+	}
+	tmpPath := tmp.Name()
+	keep := false
+	defer func() {
+		if !keep {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+
+	if perm != 0o600 {
+		if err := tmp.Chmod(perm); err != nil {
+			_ = tmp.Close()
+			return err
+		}
+	}
+
+	enc := json.NewEncoder(tmp)
 	enc.SetIndent("", "  ")
-	return enc.Encode(r)
+	if err := enc.Encode(r); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
+		return fmt.Errorf("benchmark canceled before publishing report: %w", err)
+	}
+	if err := os.Rename(tmpPath, target); err != nil {
+		return err
+	}
+	keep = true
+	return nil
 }

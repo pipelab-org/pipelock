@@ -157,7 +157,7 @@ of input. Raw reasoning tokens are not.
 
 ## Worked example
 
-The [`tool-response-injection`](/examples/tool-response-injection/)
+The [`tool-response-injection`](../../examples/tool-response-injection/)
 example ships with Pipelock and runs the whole loop end-to-end. It
 uses a deliberately malicious MCP server that returns a prompt-
 injection payload disguised as a game result.
@@ -352,7 +352,7 @@ deployment-level fix, not a product-level one.
 - **Verification mechanics:** [`receipt-verification.md`](receipt-verification.md)
 - **SIEM transport options:** [`siem-integration.md`](siem-integration.md)
 - **Transport coverage matrix:** [`receipt-transports.md`](receipt-transports.md)
-- **Worked example:** [`examples/tool-response-injection/`](/examples/tool-response-injection/)
+- **Worked example:** [`examples/tool-response-injection/`](../../examples/tool-response-injection/)
 - **PyPI verifier:** <https://pypi.org/project/Pipelock-verify/>
 
 If you are integrating Pipelock receipts into a detection pipeline

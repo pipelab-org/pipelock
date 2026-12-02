@@ -51,9 +51,11 @@ response_scanning:
 
 mcp_input_scanning:
   enabled: false
+  action: warn
 
 mcp_tool_scanning:
   enabled: false
+  action: warn
 
 ssrf:
   ip_allowlist:

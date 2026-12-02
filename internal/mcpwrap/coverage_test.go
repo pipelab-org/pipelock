@@ -15,11 +15,11 @@ import (
 func TestHeaderSidecarPath_NoHome(t *testing.T) {
 	t.Setenv("HOME", "")
 
-	if _, err := headerSidecarPath("/c.yaml", "s"); err == nil {
-		t.Fatal("headerSidecarPath: expected error when HOME is unset")
+	if _, err := HeaderSidecarPath("/c.yaml", "s"); err == nil {
+		t.Fatal("HeaderSidecarPath: expected error when HOME is unset")
 	}
-	if _, err := validatedHeaderSidecarDeletePath("/abs/x.headers"); err == nil {
-		t.Fatal("validatedHeaderSidecarDeletePath: expected error when HOME is unset")
+	if _, err := ValidatedHeaderSidecarDeletePath("/abs/x.headers"); err == nil {
+		t.Fatal("ValidatedHeaderSidecarDeletePath: expected error when HOME is unset")
 	}
 }
 
@@ -67,7 +67,7 @@ func TestValidatedHeaderSidecarDeletePath_SymlinkEscape(t *testing.T) {
 	if err := os.Symlink(target, link); err != nil {
 		t.Skipf("symlinks unavailable: %v", err)
 	}
-	if _, err := validatedHeaderSidecarDeletePath(link); err == nil || !strings.Contains(err.Error(), "resolves outside") {
+	if _, err := ValidatedHeaderSidecarDeletePath(link); err == nil || !strings.Contains(err.Error(), "resolves outside") {
 		t.Fatalf("symlink escape not rejected: %v", err)
 	}
 }

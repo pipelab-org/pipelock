@@ -4,17 +4,13 @@
 package setup
 
 import (
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"runtime"
-	"sort"
 	"strings"
-	"unicode"
 
 	"github.com/spf13/cobra"
 
@@ -621,7 +617,7 @@ func wrapVscodeServer(server map[string]interface{}, exe, configFile, targetConf
 		}
 
 		meta.OriginalURL = originalURL
-		headerLines, err := extractHeaderLines(server)
+		headerLines, err := sharedmcpwrap.ExtractHeaderLines(server)
 		if err != nil {
 			return nil, nil, nil, err
 		}
@@ -640,7 +636,7 @@ func wrapVscodeServer(server map[string]interface{}, exe, configFile, targetConf
 			plan         *sidecarOp
 		)
 		if len(headerLines) > 0 {
-			path, err := headerSidecarPath(targetConfigPath, serverName)
+			path, err := sharedmcpwrap.HeaderSidecarPath(targetConfigPath, serverName)
 			if err != nil {
 				return nil, nil, nil, err
 			}
@@ -701,10 +697,10 @@ func unwrapVscodeServer(server map[string]interface{}, targetConfigPath, serverN
 
 	var plan *sidecarOp
 	if meta.HeaderSidecarPath != "" {
-		if _, err := validatedHeaderSidecarDeletePath(meta.HeaderSidecarPath); err != nil {
+		if _, err := sharedmcpwrap.ValidatedHeaderSidecarDeletePath(meta.HeaderSidecarPath); err != nil {
 			return nil, nil, err
 		}
-		path, err := headerSidecarPath(targetConfigPath, serverName)
+		path, err := sharedmcpwrap.HeaderSidecarPath(targetConfigPath, serverName)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -788,144 +784,6 @@ func buildEnvFlags(server map[string]interface{}) []string {
 	return flags
 }
 
-// extractHeaderLines reads, validates, and returns the operator's HTTP header
-// declarations as "Key: Value" lines ready for a sidecar file. The runtime
-// parser repeats these checks at startup; doing them here means a bad header
-// fails install rather than surfacing only after the agent starts. Returns
-// nil when the server has no headers block.
-func extractHeaderLines(server map[string]interface{}) ([]string, error) {
-	headers, ok := server["headers"].(map[string]interface{})
-	if !ok || len(headers) == 0 {
-		return nil, nil
-	}
-
-	lines := make([]string, 0, len(headers))
-	for key, raw := range headers {
-		value, ok := raw.(string)
-		if !ok {
-			return nil, fmt.Errorf("header %q has non-string value of type %T; only string header values are supported", key, raw)
-		}
-		key = strings.Trim(key, " \t")
-		value = strings.Trim(value, " \t")
-		if err := validateSetupHeader(key, value); err != nil {
-			return nil, err
-		}
-		lines = append(lines, key+": "+value)
-	}
-	// Deterministic ordering so the sidecar file is stable across reinstalls
-	// even when Go's map iteration order shifts.
-	sort.Strings(lines)
-	return lines, nil
-}
-
-// headerSidecarDir returns the operator-private directory where the install
-// command writes header sidecar files. Operator-private (0o700) so other
-// local users cannot read credential headers, even with /proc visibility.
-func headerSidecarDir() (string, error) {
-	home, err := os.UserHomeDir()
-	if err != nil {
-		return "", fmt.Errorf("finding home directory: %w", err)
-	}
-	return filepath.Join(home, ".config", "pipelock", "wrap-headers"), nil
-}
-
-// headerSidecarPath returns the absolute path of the sidecar file for the
-// given (target IDE config, server name) pair. The hash of the absolute
-// config path keeps sidecars from different IDE installations from colliding
-// on a shared server name (e.g. two Cline configs both declaring "remote").
-// The hash of the raw server name keeps names that sanitize to the same path
-// component (e.g. "prod/api" and "prod_api") from sharing one sidecar.
-func headerSidecarPath(targetConfigPath, serverName string) (string, error) {
-	dir, err := headerSidecarDir()
-	if err != nil {
-		return "", err
-	}
-	abs, err := filepath.Abs(filepath.Clean(targetConfigPath))
-	if err != nil {
-		return "", fmt.Errorf("resolving config path for sidecar: %w", err)
-	}
-	configSum := sha256.Sum256([]byte(abs))
-	configPrefix := hex.EncodeToString(configSum[:])[:16]
-	serverSum := sha256.Sum256([]byte(serverName))
-	serverPrefix := hex.EncodeToString(serverSum[:])[:16]
-	safeName := sanitizeSidecarComponent(serverName)
-	if len(safeName) > 80 {
-		safeName = safeName[:80]
-	}
-	return filepath.Join(dir, configPrefix+"-"+serverPrefix+"-"+safeName+".headers"), nil
-}
-
-func validatedHeaderSidecarDeletePath(path string) (string, error) {
-	if path == "" {
-		return "", nil
-	}
-	if !filepath.IsAbs(path) {
-		return "", fmt.Errorf("invalid _pipelock metadata: header sidecar path must be absolute")
-	}
-	if !strings.HasSuffix(filepath.Base(path), ".headers") {
-		return "", fmt.Errorf("invalid _pipelock metadata: header sidecar path must end in .headers")
-	}
-	dir, err := headerSidecarDir()
-	if err != nil {
-		return "", err
-	}
-	cleanDir, err := filepath.Abs(filepath.Clean(dir))
-	if err != nil {
-		return "", fmt.Errorf("resolving header sidecar dir: %w", err)
-	}
-	cleanPath, err := filepath.Abs(filepath.Clean(path))
-	if err != nil {
-		return "", fmt.Errorf("resolving header sidecar path: %w", err)
-	}
-	if !pathWithinDir(cleanDir, cleanPath) {
-		return "", fmt.Errorf("invalid _pipelock metadata: header sidecar path escapes %s", cleanDir)
-	}
-
-	resolvedDir := cleanDir
-	if realDir, err := filepath.EvalSymlinks(cleanDir); err == nil {
-		resolvedDir = realDir
-	}
-	if realPath, err := filepath.EvalSymlinks(cleanPath); err == nil {
-		if !pathWithinDir(resolvedDir, realPath) {
-			return "", fmt.Errorf("invalid _pipelock metadata: header sidecar path resolves outside %s", resolvedDir)
-		}
-	} else if !errors.Is(err, os.ErrNotExist) {
-		return "", fmt.Errorf("resolving header sidecar path symlinks: %w", err)
-	}
-
-	return cleanPath, nil
-}
-
-func pathWithinDir(dir, path string) bool {
-	rel, err := filepath.Rel(dir, path)
-	if err != nil || rel == "." || rel == "" {
-		return false
-	}
-	return rel != ".." && !strings.HasPrefix(rel, ".."+string(os.PathSeparator))
-}
-
-// sanitizeSidecarComponent strips characters that have meaning in path
-// segments so an attacker-named MCP server cannot redirect the sidecar
-// elsewhere. Replace anything outside [A-Za-z0-9._-] with '_'.
-func sanitizeSidecarComponent(s string) string {
-	var b strings.Builder
-	b.Grow(len(s))
-	for _, r := range s {
-		switch {
-		case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z', r >= '0' && r <= '9':
-			b.WriteRune(r)
-		case r == '.', r == '_', r == '-':
-			b.WriteRune(r)
-		default:
-			b.WriteByte('_')
-		}
-	}
-	if b.Len() == 0 {
-		return "_"
-	}
-	return b.String()
-}
-
 // commitHeaderSidecar atomically writes a sidecar body to path at 0o600
 // under a 0o700 parent. This is the side-effecting half of the sidecar
 // lifecycle; the deciding half is done by the wrap helpers, which produce
@@ -980,61 +838,6 @@ func removeHeaderSidecar(path string) error {
 		return fmt.Errorf("removing header sidecar: %w", err)
 	}
 	return nil
-}
-
-func validateSetupHeader(key, value string) error {
-	if key == "" {
-		return fmt.Errorf("header key is empty")
-	}
-	if !validSetupHeaderName(key) {
-		return fmt.Errorf("header %q has invalid characters", key)
-	}
-	switch strings.ToLower(key) {
-	case "content-type", "accept", "mcp-session-id", "content-length", "transfer-encoding", "host":
-		return fmt.Errorf("header %q is managed by the MCP HTTP transport and cannot be passed through", key)
-	}
-	if !validSetupHeaderValue(value) {
-		return fmt.Errorf("header %q has invalid value characters", key)
-	}
-	return nil
-}
-
-func validSetupHeaderName(key string) bool {
-	// HTTP header names are ASCII tokens (RFC 7230 §3.2.6); iterate by byte
-	// so any non-ASCII byte is rejected by isSetupHTTPTokenChar.
-	for i := 0; i < len(key); i++ {
-		if !isSetupHTTPTokenChar(key[i]) {
-			return false
-		}
-	}
-	return true
-}
-
-func isSetupHTTPTokenChar(c byte) bool {
-	if c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' {
-		return true
-	}
-	switch c {
-	case '!', '#', '$', '%', '&', '\'', '*', '+', '-', '.', '^', '_', '`', '|', '~':
-		return true
-	default:
-		return false
-	}
-}
-
-func validSetupHeaderValue(value string) bool {
-	for _, r := range value {
-		if r == '\t' || r == ' ' {
-			continue
-		}
-		if r < 0x20 || r == 0x7f {
-			return false
-		}
-		if r > 127 && unicode.IsSpace(r) {
-			return false
-		}
-	}
-	return true
 }
 
 // interfaceSliceToStrings converts []interface{} (from JSON unmarshal) to []string.

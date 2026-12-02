@@ -629,6 +629,98 @@ def topology_errors(jobs: dict) -> list[str]:
 
 
 class CIWorkflowTopologyTest(unittest.TestCase):
+    def test_evidence_report_is_independent(self):
+        jobs = workflow_jobs()
+        job = jobs['test-evidence-report']
+        self.assertIs(job['continue-on-error'], True)
+        self.assertEqual(job['needs'], ['security-scan', 'changed-files'])
+        self.assertEqual(job['if'], "${{ !cancelled() && needs.security-scan.result == 'success' && github.event_name == 'pull_request' && needs.changed-files.outputs.test_evidence != 'false' }}")
+        self.assertEqual(jobs['changed-files']['outputs']['test_evidence'], '${{ steps.evidence_paths.outputs.changed }}')
+        for name, other in jobs.items():
+            needs = other.get('needs', [])
+            if isinstance(needs, str):
+                needs = [needs]
+            self.assertNotIn('test-evidence-report', needs, name)
+
+    def test_evidence_report_covers_both_builds_and_publishes_failures(self):
+        jobs = workflow_jobs()
+        job = jobs['test-evidence-report']
+        self.assertEqual({(e['variant'], e['tags']) for e in job['strategy']['matrix']['include']},
+                         {('oss', ''), ('enterprise', 'enterprise')})
+        steps = {s.get('name'): s for s in job['steps']}
+        self.assertEqual(steps['Produce test evidence']['env']['TAGS'], '${{ matrix.tags }}')
+        detect = next(s for s in jobs['changed-files']['steps'] if s.get('id') == 'evidence_paths')
+        self.assertEqual(detect['if'], "${{ github.event_name == 'pull_request' }}")
+        with tempfile.TemporaryDirectory() as temp:
+            cwd = Path(temp)
+            # The detect step, as written, on a path named exactly testdata
+            # (a symlink to a fixture tree changes no file below it).
+            fake_git = cwd / 'bin' / 'git'
+            fake_git.parent.mkdir()
+            fake_git.write_text('#!/bin/sh\nif [ "$1" = merge-base ]; then echo base; else printf "p/testdata\\0"; fi\n')
+            fake_git.chmod(0o700)
+            out = cwd / 'out'
+            env = {'PATH': f'{fake_git.parent}:/usr/bin:/bin', 'BASE_SHA': 'b', 'HEAD_SHA': 'h',
+                   'RUNNER_TEMP': temp, 'GITHUB_OUTPUT': str(out)}
+            subprocess.run(['bash', '-c', detect['run']], cwd=cwd, env=env, check=True, timeout=60)
+            self.assertIn('changed=true', out.read_text(encoding='utf-8'))
+            # The report step, as written: a failing report still lands in the
+            # job summary, and the step keeps the failing exit status.
+            (cwd / 'scripts').mkdir()
+            (cwd / 'scripts' / 'ci_test_evidence.py').write_text(
+                'import sys\nopen("test-evidence.md", "w").write("partial summary\\n")\nsys.exit(1)\n')
+            summary = cwd / 'summary.md'
+            env.update(GITHUB_STEP_SUMMARY=str(summary), TAGS='enterprise')
+            result = subprocess.run(['bash', '-c', steps['Produce test evidence']['run']], cwd=cwd, env=env, timeout=60)
+            self.assertEqual(result.returncode, 1)
+            self.assertIn('partial summary', summary.read_text(encoding='utf-8'))
+
+    def test_evidence_fallback_never_reads_as_clean(self):
+        # Execute the workflow's fallback shell exactly as written. A report
+        # survives only when the step succeeded, or when the script itself
+        # recorded an incomplete run (its stage names what failed).
+        step = next(s for s in workflow_jobs()['test-evidence-report']['steps']
+                    if s.get('name') == 'Ensure incomplete report exists')
+        # The shell below is run with these values injected, so the workflow
+        # must bind each one the same way, or the injection proves nothing.
+        self.assertEqual(step['env'], {
+            'REPORT_OUTCOME': '${{ steps.report.outcome }}',
+            'MATRIX_VARIANT': '${{ matrix.variant }}',
+            'TAGS': '${{ matrix.tags }}',
+            'BASE_SHA': '${{ github.event.pull_request.base.sha }}',
+            'HEAD_SHA': '${{ github.event.pull_request.head.sha }}',
+        })
+        script = ROOT / 'scripts' / 'ci_test_evidence.py'
+        good = {'schema': 'test-evidence-report/v1', 'incomplete': False, 'tests': []}
+        own = {'schema': 'test-evidence-report/v1', 'incomplete': True, 'stage': 'changed-tests'}
+        cases = [
+            ('missing', 'success', None, 'workflow'),
+            ('kept on success', 'success', json.dumps(good), None),
+            ('script incomplete kept', 'failure', json.dumps(own), 'changed-tests'),
+            ('complete-looking after failure', 'failure', json.dumps(good), 'workflow'),
+            ('garbage', 'failure', '{trunc', 'workflow'),
+            ('wrong schema on success', 'success', json.dumps({'schema': 'other', 'incomplete': False}), 'workflow'),
+        ]
+        for label, outcome, content, stage in cases:
+            with self.subTest(label), tempfile.TemporaryDirectory() as temp:
+                cwd = Path(temp)
+                (cwd / 'scripts').mkdir()
+                (cwd / 'scripts' / 'ci_test_evidence.py').symlink_to(script)
+                if content is not None:
+                    (cwd / 'test-evidence.json').write_text(content, encoding='utf-8')
+                env = {'PATH': '/usr/bin:/bin', 'REPORT_OUTCOME': outcome, 'BASE_SHA': 'b', 'HEAD_SHA': 'h',
+                       'TAGS': 'enterprise', 'MATRIX_VARIANT': 'enterprise'}
+                subprocess.run(['bash', '-e', '-c', step['run']], cwd=cwd, env=env, check=True, timeout=60)
+                data = json.loads((cwd / 'test-evidence.json').read_text(encoding='utf-8'))
+                if stage is None:
+                    self.assertEqual(data, good)
+                else:
+                    self.assertIs(data['incomplete'], True)
+                    self.assertEqual(data['stage'], stage)
+                    if stage == 'workflow':
+                        # The enterprise leg's fallback must not label itself OSS.
+                        self.assertEqual(data['tags'], 'enterprise')
+
     def test_receipt_load_failure_artifacts(self):
         jobs = yaml.safe_load(WORKFLOW.read_text())["jobs"]
         for name in ("test-unit-go126", "test-oss-go126", "test-oss-go127", "test-enterprise-go126", "test-enterprise-go127", "test-changed-race-go126"):

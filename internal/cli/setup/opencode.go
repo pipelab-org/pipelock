@@ -14,6 +14,8 @@ import (
 	"strings"
 
 	"github.com/spf13/cobra"
+
+	sharedmcpwrap "github.com/luckyPipewrench/pipelock/internal/mcpwrap"
 )
 
 // OpenCode is MCP-native and stores servers under the top-level "mcp" key in
@@ -399,7 +401,7 @@ func wrapOpenCodeServer(server map[string]interface{}, exe, configFile, targetCo
 		}
 
 		meta.OriginalURL = originalURL
-		headerLines, err := extractHeaderLines(server)
+		headerLines, err := sharedmcpwrap.ExtractHeaderLines(server)
 		if err != nil {
 			return nil, nil, nil, err
 		}
@@ -419,7 +421,7 @@ func wrapOpenCodeServer(server map[string]interface{}, exe, configFile, targetCo
 			plan         *sidecarOp
 		)
 		if len(headerLines) > 0 {
-			path, err := headerSidecarPath(targetConfigPath, serverName)
+			path, err := sharedmcpwrap.HeaderSidecarPath(targetConfigPath, serverName)
 			if err != nil {
 				return nil, nil, nil, err
 			}
@@ -470,10 +472,10 @@ func unwrapOpenCodeServer(server map[string]interface{}, targetConfigPath, serve
 
 	var plan *sidecarOp
 	if meta.HeaderSidecarPath != "" {
-		if _, err := validatedHeaderSidecarDeletePath(meta.HeaderSidecarPath); err != nil {
+		if _, err := sharedmcpwrap.ValidatedHeaderSidecarDeletePath(meta.HeaderSidecarPath); err != nil {
 			return nil, nil, err
 		}
-		path, err := headerSidecarPath(targetConfigPath, serverName)
+		path, err := sharedmcpwrap.HeaderSidecarPath(targetConfigPath, serverName)
 		if err != nil {
 			return nil, nil, err
 		}

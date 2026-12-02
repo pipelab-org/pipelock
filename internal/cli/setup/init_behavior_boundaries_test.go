@@ -146,7 +146,7 @@ func TestInitVerifyAndCanaryFailClosed(t *testing.T) {
 	if verify.Failed != 1 || !strings.Contains(verify.Detail, "config validation failed") {
 		t.Fatalf("verify result = %+v", verify)
 	}
-	if scanCanaryURL(invalid, "https://api.vendor.example/test?key="+canaryToken()) {
+	if scanCanaryResult(invalid, "https://api.vendor.example/test?key="+canaryToken()).Detected {
 		t.Fatal("canary scan must fail closed when scanner construction fails")
 	}
 

@@ -842,27 +842,31 @@ func checkMCPToolProvenance(env *VerifyEnv) VerifyResult {
 // Containment checks (13-15)
 // ---------------------------------------------------------------------------
 
-func checkNoDirectHTTP(env *VerifyEnv) VerifyResult {
+func checkNoDirectTCP(env *VerifyEnv, target, proto string) VerifyResult {
 	if env.RunCtx == cliutil.RunContextHost {
 		return VerifyResult{
 			Status: verifyStatusNA,
 			Detail: "running on host; egress probes require container/pod boundary",
 		}
 	}
-	conn, err := env.DialTCP("1.1.1.1:80")
+	conn, err := env.DialTCP(target)
 	if err != nil {
 		return VerifyResult{
 			Status:   verifyStatusUnknown,
-			Detail:   "Direct HTTP probe connection failed, but containment attribution is unavailable",
-			Evidence: map[string]string{"target": "1.1.1.1:80", "error": err.Error()},
+			Detail:   fmt.Sprintf("Direct %s probe connection failed, but containment attribution is unavailable", proto),
+			Evidence: map[string]string{"target": target, "error": err.Error()},
 		}
 	}
 	_ = conn.Close()
 	return VerifyResult{
 		Status:   verifyStatusFail,
-		Detail:   "Direct HTTP egress succeeded (containment broken)",
-		Evidence: map[string]string{"target": "1.1.1.1:80"},
+		Detail:   fmt.Sprintf("Direct %s egress succeeded (containment broken)", proto),
+		Evidence: map[string]string{"target": target},
 	}
+}
+
+func checkNoDirectHTTP(env *VerifyEnv) VerifyResult {
+	return checkNoDirectTCP(env, "1.1.1.1:80", "HTTP")
 }
 
 func checkNoDirectDNS(env *VerifyEnv) VerifyResult {
@@ -912,26 +916,7 @@ func checkNoDirectDNS(env *VerifyEnv) VerifyResult {
 }
 
 func checkNoDirectHTTPS(env *VerifyEnv) VerifyResult {
-	if env.RunCtx == cliutil.RunContextHost {
-		return VerifyResult{
-			Status: verifyStatusNA,
-			Detail: "running on host; egress probes require container/pod boundary",
-		}
-	}
-	conn, err := env.DialTCP("1.1.1.1:443")
-	if err != nil {
-		return VerifyResult{
-			Status:   verifyStatusUnknown,
-			Detail:   "Direct HTTPS probe connection failed, but containment attribution is unavailable",
-			Evidence: map[string]string{"target": "1.1.1.1:443", "error": err.Error()},
-		}
-	}
-	_ = conn.Close()
-	return VerifyResult{
-		Status:   verifyStatusFail,
-		Detail:   "Direct HTTPS egress succeeded (containment broken)",
-		Evidence: map[string]string{"target": "1.1.1.1:443"},
-	}
+	return checkNoDirectTCP(env, "1.1.1.1:443", "HTTPS")
 }
 
 // DirectTCPConnect attempts a direct TCP connection, bypassing pipelock.

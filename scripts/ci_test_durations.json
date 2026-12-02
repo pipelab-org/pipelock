@@ -11430,7 +11430,7 @@
   "github.com/luckyPipewrench/pipelock/scripts/teststability": 1.0,
   "github.com/luckyPipewrench/pipelock/sdk/audit-packet": 1.1,
   "github.com/luckyPipewrench/pipelock/sdk/conformance": 5.7,
-  "github.com/luckyPipewrench/pipelock/tests/ws-helper": 0.1,
+  "github.com/luckyPipewrench/pipelock/test/ws-helper": 0.1,
   "github.com/luckyPipewrench/pipelock/tools/gen-shadow-example": 0.2
  }
 }

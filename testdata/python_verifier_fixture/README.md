@@ -1,8 +1,13 @@
-# Python verifier — cross-implementation conformance for v2.4 learn-and-lock
+# Python verifier fixture — cross-implementation golden-vector checks
 
-Independently verifies the Ed25519 signatures on Go-emitted golden vectors,
-proving byte-identical JCS canonicalization between the Go and Python
-implementations.
+Independently verifies the Ed25519 signatures on Go-emitted golden vectors
+(contract, manifest, tombstone, key roster, verification metadata, and evidence
+receipt), proving byte-identical JCS canonicalization between Go and Python.
+
+This directory is an internal test fixture consumed by
+`internal/contract/python_roundtrip_test.go`. The in-repo AARP conformance
+reference lives at `sdk/verifiers/python/`, and the published user-facing Python
+verifier package is `pipelock-verify` on PyPI.
 
 ## Usage
 

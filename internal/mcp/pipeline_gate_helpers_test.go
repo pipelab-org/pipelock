@@ -313,12 +313,12 @@ func TestEvaluateSessionBindingUsesFrameMethodWhenMethodEmpty(t *testing.T) {
 	}
 }
 
-func TestApplyDoWGateUsesSessionKeyWhenSubjectEmpty(t *testing.T) {
+func TestApplyDoWGatePassesSubjectKey(t *testing.T) {
 	t.Parallel()
 
 	var gotSubject string
 	opts := MCPProxyOpts{
-		DoWSessionKey: "sess-fallback",
+		DoWSubjectKey: "sess-subject",
 		DoWEnabledFn:  func() bool { return true },
 		DoWCheck: func(subject, _, _ string) (bool, string, string, string) {
 			gotSubject = subject
@@ -329,8 +329,8 @@ func TestApplyDoWGateUsesSessionKeyWhenSubjectEmpty(t *testing.T) {
 	if applyDoWGate(opts, &eval, "read_file", MCPFrame{Method: methodToolsCall}, nil) {
 		t.Fatal("allowing DoW check blocked")
 	}
-	if gotSubject != "sess-fallback" {
-		t.Fatalf("DoW subject = %q, want session-key fallback", gotSubject)
+	if gotSubject != "sess-subject" {
+		t.Fatalf("DoW subject = %q, want sess-subject", gotSubject)
 	}
 }
 

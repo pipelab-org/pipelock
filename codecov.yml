@@ -58,7 +58,7 @@ ignore:
   - "internal/cli/runtime/emit_forwarder_enterprise.go"
   - "internal/metrics/conductor.go"
   - "internal/metrics/siem_forwarder.go"
-  - "tests/ws-helper/**"
+  - "test/ws-helper/**"
   # Golden-fixture generator for the verifiable-shadow-rollout example. It
   # imports internal packages to deterministically emit a signed shadow bundle
   # and is validated by running it and verifying the output through the

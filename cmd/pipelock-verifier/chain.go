@@ -788,17 +788,6 @@ func runEvidenceChainWith(stdout, stderr io.Writer, label string, trust chainTru
 	return true, verifyEvidenceChain(stdout, stderr, label, receipts, actionReceipts, trust, opts)
 }
 
-func runEvidenceChainFromFile(stdout, stderr io.Writer, data []byte, label string, trust chainTrust, opts chainOptions) (bool, error) {
-	return runEvidenceChainWith(stdout, stderr, label, trust, opts, func() ([]contractreceipt.EvidenceReceipt, error) {
-		return contractreceipt.ExtractEvidenceReceiptsBytes(data)
-	}, func() ([]actionreceipt.Receipt, error) {
-		if !hasActionReceiptEntry(bytes.NewReader(data)) {
-			return nil, nil
-		}
-		return actionreceipt.ExtractReceiptsBytes(data)
-	})
-}
-
 func readChainSessionInput(location recorder.EvidenceLocation, session string) ([]actionreceipt.Receipt, []contractreceipt.EvidenceReceipt, error) {
 	var actions []actionreceipt.Receipt
 	var evidence []contractreceipt.EvidenceReceipt

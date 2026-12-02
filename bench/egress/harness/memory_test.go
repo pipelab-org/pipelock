@@ -85,6 +85,37 @@ func TestReadProcStatus_NonexistentPID(t *testing.T) {
 	}
 }
 
+func TestParseProcStatus_RequiresValidVmRSS(t *testing.T) {
+	t.Parallel()
+
+	t.Run("valid status", func(t *testing.T) {
+		t.Parallel()
+		got, err := parseProcStatus(strings.NewReader("Name:\tpipelock\nVmPeak:\t20480 kB\nVmSize:\t10240 kB\nVmRSS:\t4096 kB\n"))
+		if err != nil {
+			t.Fatalf("parseProcStatus: %v", err)
+		}
+		if got.RSSKB != 4096 || got.VmPeakKB != 20480 || got.VmSizeKB != 10240 {
+			t.Fatalf("got %+v", got)
+		}
+	})
+
+	for _, tc := range []struct {
+		name string
+		body string
+	}{
+		{"zombie without VmRSS", "Name:\tpipelock\nState:\tZ (zombie)\n"},
+		{"zero VmRSS", "Name:\tpipelock\nVmRSS:\t0 kB\n"},
+		{"malformed VmRSS", "Name:\tpipelock\nVmRSS:\tinvalid kB\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			if _, err := parseProcStatus(strings.NewReader(tc.body)); err == nil {
+				t.Fatalf("expected error for %s, got nil", tc.name)
+			}
+		})
+	}
+}
+
 func TestParsePromFloatBytes(t *testing.T) {
 	t.Parallel()
 	cases := []struct {

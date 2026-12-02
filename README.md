@@ -757,11 +757,22 @@ internal/
   integrity/           SHA256 file integrity monitoring
   report/              HTML/JSON audit report generation
 enterprise/            Multi-agent features (ELv2)
-sdk/conformance/       Cross-implementation receipt verification test vectors
+sdk/                   Reference verifiers (Python/Rust/TS; user-facing Python package is `pipelock-verify` on PyPI), audit-packet, anchor-bundle, conformance vectors
+schemas/               Public attestation predicate schemas
 charts/                Helm chart for Kubernetes deployment
-configs/               7 built-in preset config files
+configs/               7 built-in preset config files (plus Grafana dashboard JSON)
+examples/              Runnable walkthroughs (`verify.sh` cases run via `make verify-examples`)
+deploy/                Playground and WASM verifier build/packaging harnesses
+bench/                 In-repo egress overhead benchmark (`bench/egress/`) and historical scanner baseline
+benchmark/             Pinned Gauntlet release, baseline, and acceptance policy files for CI
+test/                  Manual integration/conformance rigs and standalone WebSocket probe helper (`test/README.md`)
+testdata/              Cross-implementation Python verifier fixture invoked by `internal/contract` Go tests
+scripts/               CI, release, E2E (`scripts/e2e/`), and repository verification tooling
+tools/                 Developer and example-generation utilities
 docs/                  Guides, references, compliance mappings
 ```
+
+Go unit and integration tests live alongside their packages (`*_test.go`) under `cmd/`, `internal/`, `enterprise/`, and `sdk/`, with package-local fixtures in `testdata/` subdirectories.
 
 ---
 
