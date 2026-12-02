@@ -1925,7 +1925,7 @@ func newInterceptHandler(
 					return
 				}
 			}
-			headerResult := scanRequestHeadersForTargetWithAudience(r.Context(), scanHeaders, ic.Config, ic.Scanner, targetURL, func(match scanner.TextDLPMatch, reason string) {
+			headerResult := scanRequestHeadersForTargetWithAudience(context.WithValue(r.Context(), headerDLPMethodKey{}, r.Method), scanHeaders, ic.Config, ic.Scanner, targetURL, func(match scanner.TextDLPMatch, reason string) {
 				if ic.Logger != nil {
 					ic.Logger.LogDLPDropped(actx, match.PatternName, match.Severity, "header", reason)
 				}
