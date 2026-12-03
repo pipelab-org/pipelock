@@ -498,6 +498,89 @@ func TestTaintTrustOverrideBodyConstraintsValidationAndClone(t *testing.T) {
 	}
 }
 
+func TestTaintAfterHostileConfigLoadAndReload(t *testing.T) {
+	const action = "action_match: 'publish:post:https://api.vendor.example:8318/v1/responses'"
+	expiry := "expires_at: " + time.Now().UTC().Add(24*time.Hour).Format(time.RFC3339)
+	const enabled = "after_hostile: true"
+	for _, tc := range []struct {
+		name, fields, wantErr string
+		wantEnabled           bool
+	}{
+		{"enabled", "scope: action, " + action + ", " + expiry + ", " + enabled, "", true},
+		{"omitted", "scope: action, " + action + ", " + expiry, "", false},
+		{"null", "scope: action, " + action + ", " + expiry + ", after_hostile: null", "", false},
+		{"false", "scope: action, " + action + ", " + expiry + ", after_hostile: false", "", false},
+		{"scope", "scope: source, source_match: 'api.vendor.example', " + action + ", " + expiry + ", " + enabled, "scope=action", false},
+		{"wildcard", "scope: action, action_match: 'publish:post:https://api.vendor.example/*', " + expiry + ", " + enabled, "wildcard", false},
+		{"empty action", "scope: action, " + expiry + ", " + enabled, "action_match", false},
+		{"source", "scope: action, source_match: 'api.vendor.example', " + action + ", " + expiry + ", " + enabled, "source_match", false},
+		{"missing expiry", "scope: action, " + action + ", " + enabled, "expires_at", false},
+		{"graphql constraint", "scope: action, " + action + ", " + expiry + ", " + enabled + ", graphql: {operation_types: [query]}", "cannot be combined with graphql or json_fields body constraints", false},
+		{"json_fields constraint", "scope: action, " + action + ", " + expiry + ", " + enabled + ", json_fields: {channel: [D1]}", "cannot be combined with graphql or json_fields body constraints", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			body := []byte("taint: {trust_overrides: [{" + tc.fields + "}]}")
+			check := func(err error) {
+				t.Helper()
+				if tc.wantErr == "" && err != nil || tc.wantErr != "" && (err == nil || !strings.Contains(err.Error(), tc.wantErr)) {
+					t.Fatalf("error = %v, want %q", err, tc.wantErr)
+				}
+			}
+			cfg, err := LoadBytes(body)
+			check(err)
+			key := "after_hostile: true"
+			if err == nil {
+				encoded, err := yaml.Marshal(cfg.Taint.TrustOverrides[0])
+				if err != nil || strings.Contains(string(encoded), key) != tc.wantEnabled {
+					t.Fatalf("override = %s, error = %v, enabled = %t", encoded, err, tc.wantEnabled)
+				}
+			}
+
+			path := filepath.Join(t.TempDir(), "config.yaml")
+			r := NewReloader(path)
+			if err := os.WriteFile(path, body, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			r.tryReload(ReloadTriggerFile)
+			check((<-r.Reloads()).Err)
+			select {
+			case <-r.Changes():
+				if tc.wantErr != "" {
+					t.Fatal("invalid reload emitted config")
+				}
+			default:
+				if tc.wantErr == "" {
+					t.Fatal("valid reload did not emit config")
+				}
+			}
+		})
+	}
+
+	now := time.Now().UTC()
+	actionRef := "publish:post:https://api.vendor.example:8318/v1/responses"
+	cfg := TaintConfig{
+		TrustOverrides: []TaintTrustOverride{
+			{
+				Scope:        "action",
+				ActionMatch:  actionRef,
+				AfterHostile: true,
+				GraphQL:      &TaintTrustOverrideGraphQL{OperationTypes: []string{"query"}},
+				ExpiresAt:    now.Add(time.Hour),
+			},
+			{
+				Scope:        "action",
+				ActionMatch:  actionRef,
+				AfterHostile: true,
+				JSONFields:   map[string][]string{"channel": {"D1"}},
+				ExpiresAt:    now.Add(time.Hour),
+			},
+		},
+	}
+	if cfg.AllowsActionAfterHostile(actionRef, now) {
+		t.Fatal("AllowsActionAfterHostile() must fail closed when HTTP body constraints are present")
+	}
+}
+
 func TestValidateReload_TaintTrustOverrideBodyConstraints(t *testing.T) {
 	future := time.Now().UTC().Add(time.Hour)
 	makeCfg := func(override TaintTrustOverride) *Config {
@@ -574,5 +657,40 @@ func TestValidateReload_TaintTrustOverrideBodyConstraints(t *testing.T) {
 	}
 	if !hasWarn(oneChannel, noChannelConstraint) {
 		t.Fatal("removing json_fields constraint must warn")
+	}
+}
+
+func TestAfterHostileTaintReloadWarning(t *testing.T) {
+	old := Defaults()
+	old.Taint.TrustOverrides = []TaintTrustOverride{{
+		Scope: "action", ActionMatch: "publish:post:https://api.vendor.example/v1/responses", ExpiresAt: time.Now().Add(time.Hour),
+	}}
+	active := old.Clone()
+	active.Taint.TrustOverrides[0].AfterHostile = true
+	if old.CanonicalPolicyHash() == active.CanonicalPolicyHash() {
+		t.Fatal("changing after_hostile left the policy hash unchanged")
+	}
+	for _, tc := range []struct {
+		name         string
+		old, updated *Config
+		warn         bool
+	}{
+		{"enable", old, active, true},
+		{"unchanged", active, active.Clone(), false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var warned bool
+			for _, w := range ValidateReload(tc.old, tc.updated) {
+				if w.Field == "taint.trust_overrides" {
+					if w.Disposition == ReloadWarningDispositionAdvisory || !strings.Contains(w.Message, "after_hostile=true") {
+						t.Fatalf("unexpected warning: %+v", w)
+					}
+					warned = true
+				}
+			}
+			if warned != tc.warn {
+				t.Fatalf("warned = %t, want %t", warned, tc.warn)
+			}
+		})
 	}
 }

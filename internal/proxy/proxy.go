@@ -1226,7 +1226,7 @@ func New(cfg *config.Config, logger *audit.Logger, sc *scanner.Scanner, m *metri
 				// new destination as a separate action.
 				redirectTask = &forwardTaskAction{}
 			}
-			redirectTaint := evaluateHTTPTaskTaint(currentCfg, redirectRec, req.Method, req.URL, requestHasBody(req), redirectTask)
+			redirectTaint := evaluateHTTPActionTaint(currentCfg, redirectRec, req.Method, req.URL, requestHasBody(req), redirectTask, true)
 			if redirectTaint.Result.Reason == session.TaskPermissionRequired {
 				redirectTaint.Result.Decision = session.PolicyBlock
 			}

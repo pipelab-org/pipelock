@@ -807,3 +807,30 @@ func TestExemptions_TaintTrustOverrideBodyPredicatesAndExpiry(t *testing.T) {
 		}
 	}
 }
+
+func TestExemptions_TaintTrustOverrideShowsAfterHostile(t *testing.T) {
+	t.Parallel()
+
+	for _, afterHostile := range []bool{false, true} {
+		cfg := &config.Config{Taint: config.TaintConfig{TrustOverrides: []config.TaintTrustOverride{{
+			Scope:        "action",
+			ActionMatch:  "publish:post:https://api.vendor.example/v1/responses",
+			AfterHostile: afterHostile,
+			ExpiresAt:    time.Now().Add(time.Hour),
+		}}}}
+		var shown bool
+		for _, entry := range NewReadModel(Options{Config: cfg}).Exemptions().Entries {
+			if entry.Knob != "taint.trust_overrides" {
+				continue
+			}
+			for _, attribute := range entry.Attributes {
+				if attribute.Name == "after_hostile" && attribute.Value == "true" {
+					shown = true
+				}
+			}
+		}
+		if shown != afterHostile {
+			t.Fatalf("after_hostile=%t shown=%t", afterHostile, shown)
+		}
+	}
+}

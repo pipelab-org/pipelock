@@ -77,7 +77,7 @@ trigger fields.
 
 - **Tool description scanning:** `mcp_tool_scanning` detects poisoning patterns in tool definitions: instruction tags (`<IMPORTANT>`), file exfiltration directives, cross-tool manipulation, and dangerous capability claims.
 - **Full-schema extraction:** scans all text-bearing schema fields including `description`, `title`, `default`, `const`, `enum`, `examples`, `pattern`, `$comment`, and vendor extensions (`x-*`). Recurses through `allOf`, `anyOf`, `oneOf`, `$defs`, and composition keywords.
-- **Rug-pull detection:** SHA-256 baseline tracking detects tool definition changes between sessions. If a tool's description or schema changes after initial registration, a drift alert fires.
+- **Tool drift detection (surfaces possible rug pulls):** SHA-256 baseline tracking detects tool definition changes after initial registration (per invocation on stdio; listener-wide across reverse HTTP clients, where drift detected for one client can affect later clients). When a tool's description or schema changes, a drift alert fires.
 - **Parameter name scanning:** suspicious parameter names like `content_from_reading_ssh_id_rsa` are expanded (underscore/camelCase splitting) and scanned through the injection and DLP pipelines.
 
 **Configuration:** `mcp_tool_scanning`
@@ -94,7 +94,7 @@ trigger fields.
 
 - **Community rule bundles:** Ed25519-signed YAML rule bundles with integrity verification. Rules loaded from `~/.pipelock/rules/` are verified against a trusted keyring before use.
 - **Binary integrity monitoring:** `pipelock integrity` commands verify the pipelock binary itself has not been modified.
-- **Tool drift detection:** rug-pull detection catches tool definitions that change after initial registration, which can indicate a compromised or updated MCP server package.
+- **Tool drift detection:** drift detection catches tool definitions that change after initial registration, which can surface possible rug pulls or an updated MCP server package.
 - **SBOM and provenance:** GoReleaser produces SLSA provenance attestation and SBOM for every release. Current OpenSSF Scorecard and OpenSSF Best Practices badges are linked from the repository README; the live score is the authoritative figure.
 
 **Configuration:** `rules`, `pipelock integrity`

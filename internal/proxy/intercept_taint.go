@@ -244,7 +244,8 @@ func recheckInterceptTaint(ic *InterceptContext, r *http.Request, body []byte) s
 	// stale on rotation; a fresh allow stands on the new task's own state. A
 	// stored grant must still match now, as on the forward path.
 	reason := taskTaintRecheckReason(ic.taint, after, ic.taintRequiresReauth)
-	if after.Result.Decision != session.PolicyBlock && !interceptTaskAdmissionCurrent(ic) {
+	if !ic.Proxy.afterHostileOverrideCurrent(after) ||
+		(after.Result.Decision != session.PolicyBlock && !interceptTaskAdmissionCurrent(ic)) {
 		reason = session.TaskApprovalStale
 	}
 	if reason != "" {

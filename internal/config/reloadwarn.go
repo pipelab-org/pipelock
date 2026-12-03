@@ -1840,6 +1840,9 @@ func taintOverridesAdded(old, updated []TaintTrustOverride) []string {
 }
 
 func taintOverrideScopeAndFiltersCovered(next, prev TaintTrustOverride) bool {
+	if next.AfterHostile && !prev.AfterHostile {
+		return false
+	}
 	if next.Scope != prev.Scope {
 		return false
 	}
@@ -1908,6 +1911,10 @@ func removedPatterns(old, updated []string) []string {
 }
 
 func taintOverrideReloadKey(override TaintTrustOverride) string {
+	if override.AfterHostile {
+		// Exact matches distinguish case and whitespace in the action ref.
+		return fmt.Sprintf("scope=action action=%s after_hostile=true", override.ActionMatch)
+	}
 	scope := override.Scope
 	source := override.SourceMatch
 	action := override.ActionMatch

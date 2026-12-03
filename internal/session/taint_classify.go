@@ -714,6 +714,25 @@ func extractMCPActionTargets(raw string) (mcpActionTargets, bool) {
 	return targets, true
 }
 
+// MCPExactTaintTarget returns the sole recognized target, if any. Distinct
+// targets, even with different sensitivities, cannot share an exact override.
+func MCPExactTaintTarget(argsJSON string) (string, bool) {
+	if argsJSON == "" {
+		return "", true
+	}
+	targets, ok := extractMCPActionTargets(argsJSON)
+	if !ok || len(targets.refs) == 0 {
+		return "", ok
+	}
+	ref := targets.refs[0]
+	for _, other := range targets.refs[1:] {
+		if other != ref {
+			return "", false
+		}
+	}
+	return ref, true
+}
+
 func mcpArgumentRoleForKey(key string) mcpArgumentRole {
 	tokens := splitArgumentKey(key)
 	for _, token := range tokens {

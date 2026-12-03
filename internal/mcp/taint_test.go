@@ -997,3 +997,43 @@ func TestForwardScanned_StdioDeclaredExternalContaminatesSession(t *testing.T) {
 		})
 	}
 }
+
+func TestAfterHostileMCPOverrides(t *testing.T) {
+	for _, tc := range []struct {
+		name, tool, args string
+		class            session.ActionClass
+		afterHostile     bool
+		wantReason       string
+	}{
+		{"exact", "write_file", `{"path":"/repo/config.yml","content":"ready"}`, session.ActionClassWrite, true, session.TaintTrustOverrideAfterHostile},
+		{"ordinary", "write_file", `{"path":"/repo/config.yml","content":"ready"}`, session.ActionClassWrite, false, session.TaskPermissionRequired},
+		{"distinct targets", "write_file", `{"path":"/repo/config.yml","target":"/repo/other.yml","content":"ready"}`, session.ActionClassWrite, true, session.TaskPermissionRequired},
+		{"case differs", "write_file", `{"path":"/repo/Config.yml","content":"ready"}`, session.ActionClassWrite, true, session.TaskPermissionRequired},
+		{"different sensitivity targets", "write_file", `{"path":"/repo/auth/config.yml","target":"/repo/other.yml","content":"ready"}`, session.ActionClassWrite, true, session.TaskPermissionRequired},
+		{"secret", "read_secret", `{"path":"/repo/.env"}`, session.ActionClassSecret, true, session.TaskPermissionRequired},
+		{"exec", "execute_command", `{"command":"pwd"}`, session.ActionClassExec, true, session.TaskPermissionRequired},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := config.Defaults()
+			rec := &taintRecorder{}
+			rec.ObserveRisk(session.RiskObservation{
+				Source: session.TaintSourceRef{Kind: "mcp_response", Level: session.TaintExternalHostile},
+			})
+			opts := MCPProxyOpts{Rec: rec, TaintCfg: &cfg.Taint}
+			baseline := evaluateMCPTaint(opts, tc.tool, tc.args)
+			if baseline.ActionClass != tc.class || baseline.Result.Reason != session.TaskPermissionRequired || len(baseline.OverrideRefs) == 0 {
+				t.Fatalf("fixture: class=%v result=%+v refs=%v", baseline.ActionClass, baseline.Result, baseline.OverrideRefs)
+			}
+			if tc.name == "distinct targets" && len(baseline.OverrideRefs) != 2 {
+				t.Fatalf("fixture has no competing target: %v", baseline.OverrideRefs)
+			}
+			cfg.Taint.TrustOverrides = []config.TaintTrustOverride{{
+				Scope: "action", AfterHostile: tc.afterHostile, ActionMatch: baseline.OverrideRefs[0], ExpiresAt: nowPlusHour(t),
+			}}
+			got := evaluateMCPTaint(opts, tc.tool, tc.args)
+			if got.Result.Reason != tc.wantReason || (got.Result.Decision == session.PolicyAllow) != (tc.wantReason == session.TaintTrustOverrideAfterHostile) {
+				t.Fatalf("decision=%+v, want %q", got.Result, tc.wantReason)
+			}
+		})
+	}
+}

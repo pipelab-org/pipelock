@@ -263,9 +263,15 @@ func enumerateExemptionEntries(cfg *config.Config) []ExemptionEntry {
 		if scope == "" {
 			scope = override.SourceMatch
 		}
+		afterHostile := ""
+		if override.AfterHostile {
+			// This entry also clears the hostile task check, so show it.
+			afterHostile = "true"
+		}
 		entries = append(entries, newExemptionEntry("Taint trust", "taint.trust_overrides", scope, scope,
 			attrIfSet("source_match", override.SourceMatch),
 			attrIfSet("action_match", override.ActionMatch),
+			attrIfSet("after_hostile", afterHostile),
 			attrIfSet("graphql.operation_types", formatTaintOverrideGraphQL(override.GraphQL)),
 			attrIfSet("json_fields", formatTaintOverrideJSONFields(override.JSONFields)),
 			attrIfSet("expires_at", formatTaintOverrideExpiresAt(override.ExpiresAt)),

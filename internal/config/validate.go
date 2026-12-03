@@ -6149,6 +6149,18 @@ func (c *Config) validateTaint() error {
 		return err
 	}
 	for i, override := range c.Taint.TrustOverrides {
+		if override.AfterHostile {
+			switch {
+			case override.Scope != "action":
+				return fmt.Errorf("taint.trust_overrides[%d].after_hostile requires scope=action", i)
+			case strings.Contains(override.ActionMatch, "*"):
+				return fmt.Errorf("taint.trust_overrides[%d].after_hostile does not allow wildcards in action_match", i)
+			case override.SourceMatch != "":
+				return fmt.Errorf("taint.trust_overrides[%d].after_hostile does not allow source_match", i)
+			case override.HasHTTPBodyConstraints():
+				return fmt.Errorf("taint.trust_overrides[%d].after_hostile cannot be combined with graphql or json_fields body constraints", i)
+			}
+		}
 		if override.Scope == "" {
 			return fmt.Errorf("taint.trust_overrides[%d].scope is required", i)
 		}
@@ -6230,6 +6242,22 @@ func validateTaintTrustOverrideBodyConstraints(index int, override TaintTrustOve
 		}
 	}
 	return nil
+}
+
+// AllowsActionAfterHostile reports whether an exact, unexpired config override
+// covers the action. Match the action reference literally, including query and
+// case-sensitive operation or path components.
+func (c TaintConfig) AllowsActionAfterHostile(actionRef string, now time.Time) bool {
+	if actionRef == "" {
+		return false
+	}
+	for _, override := range c.TrustOverrides {
+		if override.AfterHostile && !override.HasHTTPBodyConstraints() && override.Scope == "action" && override.SourceMatch == "" &&
+			override.ActionMatch == actionRef && !strings.Contains(override.ActionMatch, "*") && override.ExpiresAt.After(now) {
+			return true
+		}
+	}
+	return false
 }
 
 func validateMCPServerNameList(serverNames []string, label string) error {

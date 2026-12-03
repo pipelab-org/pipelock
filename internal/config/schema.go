@@ -2330,14 +2330,15 @@ type TaintTrustOverrideGraphQL struct {
 
 // TaintTrustOverride grants a narrow, expiring trust exemption.
 type TaintTrustOverride struct {
-	Scope       string                     `yaml:"scope"`
-	SourceMatch string                     `yaml:"source_match"`
-	ActionMatch string                     `yaml:"action_match"`
-	GraphQL     *TaintTrustOverrideGraphQL `yaml:"graphql,omitempty" json:",omitempty"`
-	JSONFields  map[string][]string        `yaml:"json_fields,omitempty" json:",omitempty"`
-	ExpiresAt   time.Time                  `yaml:"expires_at"`
-	GrantedBy   string                     `yaml:"granted_by"`
-	Reason      string                     `yaml:"reason"`
+	Scope        string                     `yaml:"scope"`
+	SourceMatch  string                     `yaml:"source_match"`
+	ActionMatch  string                     `yaml:"action_match"`
+	AfterHostile bool                       `yaml:"after_hostile,omitempty" json:"after_hostile,omitempty"`
+	GraphQL      *TaintTrustOverrideGraphQL `yaml:"graphql,omitempty" json:",omitempty"`
+	JSONFields   map[string][]string        `yaml:"json_fields,omitempty" json:",omitempty"`
+	ExpiresAt    time.Time                  `yaml:"expires_at"`
+	GrantedBy    string                     `yaml:"granted_by"`
+	Reason       string                     `yaml:"reason"`
 }
 
 // HasHTTPBodyConstraints reports whether the override requires inspecting an

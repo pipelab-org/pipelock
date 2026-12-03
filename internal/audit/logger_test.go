@@ -6272,3 +6272,31 @@ func TestLogAdaptiveRecoveryResidualScore(t *testing.T) {
 		t.Fatalf("expiry audit event = %+v", ev)
 	}
 }
+
+func TestAfterHostileAuditRemediation(t *testing.T) {
+	logger, sink := newLoggerWithEmitter(t)
+	t.Cleanup(logger.Close)
+	ctx := mustHTTPLogContext(t, http.MethodPost, "https://api.vendor.example/v1/responses", "req-task")
+	for _, tc := range []struct {
+		decision, reason string
+	}{
+		{"ask", "task_permission_required"},
+		{"block", "task_approval_unavailable (no operator channel)"},
+		{"block", "task_approval_stale"},
+		{"allow", "taint_trust_override_after_hostile"},
+	} {
+		logger.LogTaintDecision(ctx, TaintDecision{Decision: tc.decision, Reason: tc.reason})
+		ev, ok := sink.lastEvent()
+		if !ok || ev.Fields["reason"] != tc.reason {
+			t.Fatalf("expected audit event for %q, got %+v", tc.reason, ev)
+		}
+		hint, hasHint := ev.Fields["remediation_hint"].(string)
+		if tc.decision == "allow" {
+			if hasHint {
+				t.Fatalf("allowed action has a remediation hint: %s", hint)
+			}
+		} else if !strings.Contains(hint, "POST /api/v1/sessions/{key}/task") || !strings.Contains(hint, "after_hostile: true") {
+			t.Fatalf("incorrect remediation for %q: %q", tc.reason, hint)
+		}
+	}
+}
