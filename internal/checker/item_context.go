@@ -150,7 +150,10 @@ func ContentTypeField(header string) ContextValue {
 	}
 	media, _, err := mime.ParseMediaType(header)
 	if err != nil {
-		return derived(FieldContentType, "other")
+		// A malformed parameter (duplicate or bare) must not hide the media
+		// type the proxy itself scans by, so fall back to the essence before
+		// the first ';', as the browser shield's classifier does.
+		media = mediaTypeEssence(header)
 	}
 	switch {
 	case media == "text/html" || media == "application/xhtml+xml":
@@ -229,10 +232,14 @@ func FileFields(p string) []ContextValue {
 }
 
 // MCPMessageField classifies a JSON-RPC message by its envelope shape. An
-// envelope with no method, error or result member proves none of them and is
-// reported unparseable rather than assumed to be a result.
+// envelope with no method, error or result member proves none of them, and one
+// carrying a method together with an error or result claims two kinds at once;
+// both are reported unparseable rather than labelled by whichever member is
+// checked first.
 func MCPMessageField(hasID bool, method string, hasError, hasResult bool) ContextValue {
 	switch {
+	case method != "" && (hasError || hasResult):
+		return derived(FieldMCPMessage, AbsentUnparseable)
 	case method != "" && hasID:
 		return derived(FieldMCPMessage, "request")
 	case method != "":
@@ -243,6 +250,18 @@ func MCPMessageField(hasID bool, method string, hasError, hasResult bool) Contex
 		return derived(FieldMCPMessage, "result")
 	}
 	return derived(FieldMCPMessage, AbsentUnparseable)
+}
+
+// mediaTypeEssence returns the lowercased type/subtype before the first ';',
+// or "" when that part is not a single type/subtype pair.
+func mediaTypeEssence(header string) string {
+	base, _, _ := strings.Cut(header, ";")
+	base = strings.ToLower(strings.TrimSpace(base))
+	typeName, subtype, ok := strings.Cut(base, "/")
+	if !ok || typeName == "" || subtype == "" || strings.ContainsAny(subtype, "/ \t") || strings.ContainsAny(typeName, " \t") {
+		return ""
+	}
+	return base
 }
 
 // MCPMethodField maps a JSON-RPC request method to a category.

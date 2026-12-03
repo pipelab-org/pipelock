@@ -42,6 +42,12 @@ func TestContentTypeField(t *testing.T) {
 		"not a media type;;":                "other",
 		"TEXT/HTML":                         "html",
 		"application/vnd.api.example+json ": "json",
+		// Malformed parameters keep the media type the proxy scans by.
+		"text/html; charset=utf-8; charset=latin1": "html",
+		"application/json; charset":                "json",
+		" Text/HTML ;;":                            "html",
+		"text / html; charset":                     "other",
+		"text/html/x; charset":                     "other",
 	} {
 		if got := checker.ContentTypeField(header); got.Value != want || got.Name != checker.FieldContentType {
 			t.Errorf("%q: got %+v, want %s", header, got, want)
@@ -88,6 +94,10 @@ func TestMCPFields(t *testing.T) {
 		{false, "notifications/progress", false, false, "notification"},
 		{true, "sampling/createMessage", false, false, "request"},
 		{true, "", false, false, checker.AbsentUnparseable}, // id only: nothing proves a result
+		// A method alongside a result or error claims two kinds at once.
+		{true, "x", false, true, checker.AbsentUnparseable},
+		{true, "x", true, false, checker.AbsentUnparseable},
+		{false, "x", false, true, checker.AbsentUnparseable},
 	} {
 		if got := checker.MCPMessageField(tc.hasID, tc.method, tc.err, tc.result).Value; got != tc.want {
 			t.Errorf("%+v: got %s", tc, got)

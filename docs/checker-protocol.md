@@ -48,7 +48,7 @@ When the checker's configuration sets `send_context: true`, Pipelock fills `cont
 | `http_response`, `browser_shield` | `content_type` | `html`, `json`, `xml`, `markdown`, `plain`, `javascript`, `css`, `csv`, `other` |
 | `hook_tool_input`, `hook_tool_result` | `file_kind` | `doc`, `code`, `config`, `data`, `log`, `other` (from the file extension) |
 | `hook_tool_input`, `hook_tool_result` | `path_role` | `tests`, `docs`, `fixtures`, `locale`, `examples`, `changelog`, `other` (from the base name and the last two directory names) |
-| `mcp_tool_result` | `mcp_message` | `result`, `error`, `notification`, `request` (from the message envelope) |
+| `mcp_tool_result` | `mcp_message` | `result`, `error`, `notification`, `request` (from the message envelope; an envelope with no method, error or result, or a method together with an error or result, is `absent:unparseable`) |
 | `mcp_tool_result`, `mcp_tool_input` | `mcp_method` | `tools_call`, `resources_read`, `prompts_get`, `other` |
 
 Absent reasons: `absent:not_observed` (this path doesn't supply the field), `absent:not_declared` (the message carried no value), `absent:no_path` (the tool call names no file), `absent:not_correlated` (the response wasn't matched to a tracked request; on MCP results the method comes from the request the proxy forwarded with the same ID) and `absent:unparseable`. Other surfaces carry no context. The categories come from agent- or upstream-controlled inputs, so a checker must treat them as hints, never as authority.

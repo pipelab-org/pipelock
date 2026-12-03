@@ -168,6 +168,21 @@ func TestCheckerItemContextEnvelopeWithoutResult(t *testing.T) {
 	}
 }
 
+// A server reply carrying both a method and a result is delivered as a result,
+// but its envelope claims two kinds, so the checker is told it is unparseable
+// rather than that it is a request.
+func TestCheckerItemContextMethodWithResult(t *testing.T) {
+	m := newMockChecker(t, mockBenign)
+	sc := contextScanner(t, m.srv.URL+"/check")
+	_ = ScanResponseOpts([]byte(`{"jsonrpc":"2.0","id":7,"method":"x","result":{"content":[{"type":"text","text":"ordinary text"}]}}`), sc, ResponseScanOptions{})
+	if m.requests.Load() == 0 {
+		t.Fatal("checker not called for the result text")
+	}
+	if got := contextValue(m.item(), checker.FieldMCPMessage); got != checker.AbsentUnparseable {
+		t.Fatalf("mcp_message=%q; context=%+v", got, m.item().Context)
+	}
+}
+
 // An A2A-shaped result reaches the result checker with the same envelope
 // category as the ordinary result path.
 func TestCheckerItemContextA2AResult(t *testing.T) {
