@@ -2552,6 +2552,9 @@ func newInterceptHandler(
 			emitBlockedPostRoundTripOutcome(http.StatusForbidden, issuerNumericCardJoinStaleLayer)
 			return
 		}
+		if ic.taint.Result.Reason == session.TaintTrustOverrideAfterHostile {
+			ic.Logger.LogTaintDecision(actx, ic.taint.auditDecision())
+		}
 		resp, err := interceptUpstream.RoundTrip(r.WithContext(httptrace.WithClientTrace(r.Context(), &httptrace.ClientTrace{
 			GotConn: func(httptrace.GotConnInfo) {
 				connAt.CompareAndSwap(0, int64(time.Since(base))+1)

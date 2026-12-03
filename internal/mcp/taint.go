@@ -162,7 +162,16 @@ func evaluateMCPTaskTaint(opts MCPProxyOpts, toolName, argsJSON string, action s
 		},
 	)
 	switch decision.Result.Reason {
-	case session.TaskPermissionRequired, session.TaskPermissionGranted:
+	case session.TaskPermissionRequired:
+		if decision.ActionClass != session.ActionClassSecret && decision.ActionClass != session.ActionClassExec {
+			if ref := mcpExactOverrideRef(taintCfg, toolName, argsJSON); ref != "" {
+				decision.ActionRef = ref
+				decision.Result = session.PolicyDecisionResult{Decision: session.PolicyAllow, Reason: session.TaintTrustOverrideAfterHostile}
+			}
+		}
+		decision.taskAction = action
+		return decision
+	case session.TaskPermissionGranted:
 		decision.taskAction = action
 		return decision
 	}
@@ -177,7 +186,8 @@ func evaluateMCPTaskTaint(opts MCPProxyOpts, toolName, argsJSON string, action s
 			return decision
 		}
 	}
-	if taintTrustOverrideApplies(taintCfg.TrustOverrides, decision.Risk, decision.OverrideRefs) {
+	if taintTrustOverrideApplies(taintCfg.TrustOverrides, decision.Risk, decision.OverrideRefs) ||
+		(decision.Risk.Level < session.TaintExternalHostile && mcpExactOverrideRef(taintCfg, toolName, argsJSON) != "") {
 		decision.Result = session.PolicyDecisionResult{
 			Decision: session.PolicyAllow,
 			Reason:   "taint_trust_override",
@@ -274,7 +284,7 @@ func mcpTaskReleaseRefusal(opts MCPProxyOpts, frame MCPFrame, admitted taintDeci
 		return session.TaskApprovalStale + " (the task changed before release)"
 	}
 	switch current.Result.Reason {
-	case session.TaskPermissionGranted:
+	case session.TaskPermissionGranted, session.TaintTrustOverrideAfterHostile:
 		if !redirected {
 			return ""
 		}
@@ -329,6 +339,24 @@ func buildHITLRequestForTaint(toolName, reason, preview string) *hitl.Request {
 	}
 }
 
+func mcpExactOverrideRef(cfg *config.TaintConfig, toolName, argsJSON string) string {
+	if len(cfg.TrustOverrides) == 0 || toolName == "" {
+		return ""
+	}
+	target, ok := session.MCPExactTaintTarget(argsJSON)
+	if !ok {
+		return ""
+	}
+	ref := "mcp:" + toolName
+	if target != "" {
+		ref += ":" + target
+	}
+	if cfg.AllowsActionAfterHostile(ref, time.Now()) {
+		return ref
+	}
+	return ""
+}
+
 func mcpActionRef(toolName, target string) string {
 	parts := []string{"mcp", strings.ToLower(strings.TrimSpace(toolName))}
 	if strings.TrimSpace(target) != "" {
@@ -363,6 +391,9 @@ func mcpReportedActionRef(refs []string, primary string) string {
 
 func taintTrustOverrideApplies(overrides []config.TaintTrustOverride, risk session.SessionRisk, actionRefs []string) bool {
 	for _, override := range overrides {
+		if override.AfterHostile {
+			continue
+		}
 		if !override.ExpiresAt.IsZero() && override.ExpiresAt.Before(time.Now().UTC()) {
 			continue
 		}

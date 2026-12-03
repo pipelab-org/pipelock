@@ -267,6 +267,7 @@ func (c *Config) Clone() *Config {
 		return nil
 	}
 	clone := *c
+	clone.Taint.TrustOverrides = slices.Clone(c.Taint.TrustOverrides)
 	clone.RequestPolicy.Rules = slices.Clone(c.RequestPolicy.Rules)
 	for i := range clone.RequestPolicy.Rules {
 		if previous := c.RequestPolicy.Rules[i].Except; previous != nil {

@@ -18,17 +18,20 @@ import (
 	"os"
 	"runtime"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/luckyPipewrench/pipelock/internal/audit"
 	"github.com/luckyPipewrench/pipelock/internal/blockreason"
 	"github.com/luckyPipewrench/pipelock/internal/config"
 	"github.com/luckyPipewrench/pipelock/internal/edition"
 	"github.com/luckyPipewrench/pipelock/internal/envelope"
 	"github.com/luckyPipewrench/pipelock/internal/hitl"
+	"github.com/luckyPipewrench/pipelock/internal/killswitch"
 	"github.com/luckyPipewrench/pipelock/internal/receipt"
 	"github.com/luckyPipewrench/pipelock/internal/receiptcontent"
 	"github.com/luckyPipewrench/pipelock/internal/recorder"
@@ -851,4 +854,207 @@ func waitForQueuedReceiptScan(t *testing.T, rec *recorder.Recorder) <-chan struc
 	})
 	t.Cleanup(func() { rec.SetContentScanWaitForTest(nil) })
 	return queued
+}
+
+func TestAfterHostileForward(t *testing.T) {
+	const target = "http://peer.vendor.example/v1/responses"
+	const ref = "publish:post:" + target
+	const unavailable = "task_approval_unavailable"
+	const actor = "bound-worker"
+	for _, tc := range []struct {
+		name, ref, layer string
+		afterHostile     bool
+		status           int
+	}{
+		{name: "ordinary", ref: ref, status: http.StatusForbidden, layer: "taint_policy"},
+		{name: "exact", ref: ref, afterHostile: true, status: http.StatusNoContent},
+		{name: "host", ref: "publish:post:http://relay.internal.example/v1/responses", afterHostile: true, status: http.StatusForbidden, layer: "taint_policy"},
+		{name: "port", ref: "publish:post:http://peer.vendor.example:8318/v1/responses", afterHostile: true, status: http.StatusForbidden, layer: "taint_policy"},
+		{name: "path", ref: ref + "/other", afterHostile: true, status: http.StatusForbidden, layer: "taint_policy"},
+		{name: "query", ref: ref + "?view=full", afterHostile: true, status: http.StatusForbidden, layer: "taint_policy"},
+		{name: "scheme", ref: "publish:post:https://peer.vendor.example/v1/responses", afterHostile: true, status: http.StatusForbidden, layer: "taint_policy"},
+		{name: "method", ref: "publish:put:" + target, afterHostile: true, status: http.StatusForbidden, layer: "taint_policy"},
+		{name: "expired", ref: ref, afterHostile: true, status: http.StatusForbidden, layer: "taint_policy"},
+		{name: "runtime", status: http.StatusForbidden, layer: "taint_policy"},
+		{name: "untrusted", ref: ref, status: http.StatusNoContent},
+		{name: "request policy", ref: ref, afterHostile: true, status: http.StatusForbidden, layer: scanner.AuditRequestPolicy},
+		{name: "DLP", ref: ref, afterHostile: true, status: http.StatusForbidden, layer: scanner.ScannerBodyDLP},
+		{name: "kill switch", ref: ref, afterHostile: true, status: http.StatusForbidden, layer: scanner.AuditKillSwitch},
+		{name: "airlock", ref: ref, afterHostile: true, status: http.StatusForbidden, layer: scanner.AuditAirlock},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var calls atomic.Int32
+			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				calls.Add(1)
+				w.WriteHeader(http.StatusNoContent)
+			}))
+			t.Cleanup(upstream.Close)
+			var logs attackLogBuffer
+			logger, err := audit.NewWithStream("json", "stdout", "", true, true, &logs)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(logger.Close)
+			_, p, stop := setupForwardProxyWithLogger(t, logger, func(cfg *config.Config) {
+				cfg.SessionProfiling.Enabled = true
+				cfg.Agents = map[string]config.AgentProfile{actor: {}}
+				if tc.name == "runtime" {
+					cfg.KillSwitch.APIToken = "test-operator"
+				}
+				if tc.ref != "" {
+					override := config.TaintTrustOverride{Scope: "action", ActionMatch: tc.ref, AfterHostile: tc.afterHostile, ExpiresAt: time.Now().Add(time.Hour)}
+					if tc.name == "expired" {
+						override.ExpiresAt = time.Now().Add(-time.Hour)
+					}
+					cfg.Taint.TrustOverrides = []config.TaintTrustOverride{override}
+				}
+				switch tc.layer {
+				case scanner.AuditRequestPolicy:
+					configureAfterHostileRequestBlock(cfg, "peer.vendor.example")
+				case scanner.ScannerBodyDLP:
+					cfg.RequestBodyScanning.Enabled = true
+					cfg.RequestBodyScanning.Action = config.ActionBlock
+				case scanner.AuditAirlock:
+					cfg.AdaptiveEnforcement.Enabled = true
+					cfg.Airlock.Enabled = true
+				}
+			})
+			t.Cleanup(stop)
+			p.approver = nil
+			installForwardTestDialer(p, upstream.Listener.Addr().String())
+			receipts := newReceiptProxyHelperWithMetrics(t, p.metrics)
+			p.receiptEmitterPtr.Store(receipts.emitter)
+
+			body := "hello"
+			if tc.layer == scanner.ScannerBodyDLP {
+				body = "credential=" + "AKIA" + "IOSFODNN7EXAMPLE"
+			}
+			req := httptest.NewRequestWithContext(edition.WithAgentOverride(t.Context(), actor), http.MethodPost, target, strings.NewReader(body))
+			req.Header.Set("Content-Type", "text/plain")
+			clientIP, _ := requestMeta(req)
+			cfg := p.CurrentConfig()
+			_, id := p.resolveAgentFromRequest(req)
+			key := responseTaintSessionKey(cfg, id.Name, clientIP, id.Auth)
+			rec := p.sessionMgrPtr.Load().GetOrCreate(key)
+			if tc.name == "untrusted" {
+				observeHTTPResponseTaint(rec, cfg, "https://docs.vendor.example/page", "text/plain", "forward_response", false)
+			} else {
+				observeHTTPResponseFindings(rec, cfg, "https://docs.vendor.example/page", "text/plain", "forward_response", []session.HostileFindingKind{session.FindingDLP})
+			}
+			switch tc.name {
+			case "runtime":
+				payload, err := json.Marshal(trustOverrideRequest{Scope: "task", ActionMatch: ref, ExpiresAt: time.Now().Add(time.Hour)})
+				if err != nil {
+					t.Fatal(err)
+				}
+				trust := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/api/v1/sessions/"+url.PathEscape(key)+"/trust", bytes.NewReader(payload))
+				trust.Header.Set("Authorization", "Bearer "+cfg.KillSwitch.APIToken)
+				reply := httptest.NewRecorder()
+				p.SessionAPI().HandleTrust(reply, trust)
+				if reply.Code != http.StatusOK {
+					t.Fatalf("trust install returned %d: %s", reply.Code, reply.Body)
+				}
+				if !runtimeTrustOverrideApplies(rec.RuntimeTrustOverrides(), rec.TaskSnapshot(), rec.RiskSnapshot(), ref) {
+					t.Fatal("runtime override fixture does not match")
+				}
+			case "kill switch":
+				p.ks = killswitch.New(cfg)
+				p.ks.SetAPI(true)
+				p.client.Transport = killSwitchEgressTransport{next: p.client.Transport, ks: p.ks, onDeny: p.recordEgressKillSwitchDeny}
+			case "airlock":
+				rec.ForceSetAirlockTierAllScopes(config.AirlockTierHard, airlockTriggerManual, airlockSourceAdminAPI)
+			}
+			if tc.afterHostile && tc.ref == ref && tc.name != "expired" {
+				d := evaluateHTTPTaskTaint(cfg, rec, req.Method, req.URL, true, &forwardTaskAction{})
+				if d.Result.Reason != session.TaintTrustOverrideAfterHostile {
+					t.Fatalf("expected override to clear taint step, got %+v", d.Result)
+				}
+			}
+			w := httptest.NewRecorder()
+			p.handleForwardHTTP(w, req)
+			wantCalls := int32(0)
+			if tc.status == http.StatusNoContent {
+				wantCalls = 1
+			}
+			if w.Code != tc.status || calls.Load() != wantCalls {
+				t.Fatalf("status=%d calls=%d body=%s, want %d and %d", w.Code, calls.Load(), w.Body, tc.status, wantCalls)
+			}
+			if tc.layer == "taint_policy" && !strings.Contains(w.Body.String(), unavailable) {
+				t.Fatalf("response lacks %s: %s", unavailable, w.Body)
+			}
+			if tc.layer != "" && !strings.Contains(logs.String(), tc.layer) {
+				t.Fatalf("missing %s audit evidence: %s", tc.layer, logs.String())
+			}
+			switch tc.name {
+			case "ordinary":
+				for _, want := range []string{unavailable, "POST /api/v1/sessions/{key}/task", "after_hostile: true"} {
+					if !strings.Contains(logs.String(), want) {
+						t.Fatalf("refusal audit lacks %q: %s", want, logs.String())
+					}
+				}
+			case "exact", "untrusted":
+				wantReason := session.TaintTrustOverrideAfterHostile
+				if tc.name == "untrusted" {
+					wantReason = "taint_trust_override"
+				} else if !strings.Contains(logs.String(), wantReason) {
+					t.Fatalf("allow audit lacks %s: %s", wantReason, logs.String())
+				}
+				if !slices.ContainsFunc(receipts.findReceipts(t), func(r receipt.Receipt) bool {
+					return r.ActionRecord.TaintDecisionReason == wantReason && r.ActionRecord.TaintDecision == config.ActionAllow
+				}) {
+					t.Fatalf("missing allowed receipt with %q", wantReason)
+				}
+			}
+		})
+	}
+}
+
+func configureAfterHostileRequestBlock(cfg *config.Config, host string) {
+	cfg.RequestPolicy.Enabled = true
+	cfg.RequestPolicy.Rules = []config.RequestPolicyRule{{
+		Name: "deny-responses", Action: config.ActionBlock, Reason: "request policy fixture",
+		Route: config.RequestPolicyRoute{Hosts: []string{host}, Methods: []string{http.MethodPost}, PathPrefixes: []string{"/v1/responses"}},
+	}}
+}
+
+func TestAfterHostileForwardRedirects(t *testing.T) {
+	const root = "http://peer.vendor.example"
+	for _, status := range []int{http.StatusTemporaryRedirect, http.StatusPermanentRedirect} {
+		t.Run(strconv.Itoa(status), func(t *testing.T) {
+			var starts, hops atomic.Int32
+			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+				if req.URL.Path == "/start" {
+					starts.Add(1)
+					w.Header().Set("Location", root+"/hop")
+					w.WriteHeader(status)
+					return
+				}
+				hops.Add(1)
+				w.WriteHeader(http.StatusNoContent)
+			}))
+			t.Cleanup(upstream.Close)
+			_, p, stop := setupForwardProxyWithInstance(t, func(cfg *config.Config) {
+				cfg.SessionProfiling.Enabled = true
+				for _, path := range []string{"/start", "/hop"} {
+					cfg.Taint.TrustOverrides = append(cfg.Taint.TrustOverrides, config.TaintTrustOverride{
+						Scope: "action", AfterHostile: true, ActionMatch: "publish:post:" + root + path, ExpiresAt: time.Now().Add(time.Hour),
+					})
+				}
+			})
+			t.Cleanup(stop)
+			p.approver = nil
+			installForwardTestDialer(p, upstream.Listener.Addr().String())
+			cfg := p.CurrentConfig()
+			req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, root+"/start", nil)
+			clientIP, _ := requestMeta(req)
+			_, id := p.resolveAgentFromRequest(req)
+			rec := p.sessionMgrPtr.Load().GetOrCreate(responseTaintSessionKey(cfg, id.Name, clientIP, id.Auth))
+			observeHTTPResponseFindings(rec, cfg, "https://docs.vendor.example/page", "text/plain", "forward_response", []session.HostileFindingKind{session.FindingDLP})
+			w := httptest.NewRecorder()
+			p.handleForwardHTTP(w, req)
+			if w.Code != http.StatusForbidden || starts.Load() != 1 || hops.Load() != 0 || !strings.Contains(w.Body.String(), session.TaskPermissionRequired) {
+				t.Fatalf("status=%d starts=%d hops=%d, body=%s", w.Code, starts.Load(), hops.Load(), w.Body)
+			}
+		})
+	}
 }
