@@ -38,6 +38,7 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/envelope"
 	"github.com/luckyPipewrench/pipelock/internal/identitykey"
 	"github.com/luckyPipewrench/pipelock/internal/jsonnumber"
+	"github.com/luckyPipewrench/pipelock/internal/jsonscan"
 	"github.com/luckyPipewrench/pipelock/internal/license"
 	"github.com/luckyPipewrench/pipelock/internal/media"
 	"github.com/luckyPipewrench/pipelock/internal/secperm"
@@ -6198,14 +6199,17 @@ func validateTaintTrustOverrideBodyConstraints(index int, override TaintTrustOve
 			seenOps[op] = struct{}{}
 		}
 	}
-	if len(override.JSONFields) > 0 {
+	if override.JSONFields != nil {
+		if len(override.JSONFields) == 0 {
+			return fmt.Errorf("taint.trust_overrides[%d].json_fields must not be empty", index)
+		}
 		seenFields := make(map[string]string, len(override.JSONFields))
 		for field, vals := range override.JSONFields {
 			trimmed := strings.TrimSpace(field)
 			if trimmed == "" || trimmed != field {
 				return fmt.Errorf("taint.trust_overrides[%d].json_fields key %q must be non-empty without surrounding whitespace", index, field)
 			}
-			lowerField := strings.ToLower(field)
+			lowerField := jsonscan.FoldKey(field)
 			if prev, dup := seenFields[lowerField]; dup {
 				return fmt.Errorf("taint.trust_overrides[%d].json_fields key %q conflicts case-insensitively with %q", index, field, prev)
 			}

@@ -136,6 +136,7 @@ type InterceptContext struct {
 	taint                taintDecision
 	taintTask            forwardTaskAction
 	taintRequiresReauth  bool
+	slackStartup         slackIdentityStartup
 	KillSwitch           *killswitch.Controller
 	sizeExemptScanBudget *sizeExemptScanBudget
 }
@@ -982,6 +983,7 @@ func newInterceptHandler(
 		}
 
 		initInterceptTaint(ic, r)
+		ic.slackStartup = ic.beginSlackIdentityStartup(r)
 
 		interceptScanCtx := scanner.WithDLPWarnContext(r.Context(), scanner.DLPWarnContext{
 			Method: r.Method, URL: targetURL, Target: target,

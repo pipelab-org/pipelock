@@ -174,10 +174,46 @@ func TestSlackStartupProofRequiresAssessment(t *testing.T) {
 			if result.Code != http.StatusOK {
 				t.Fatalf("startup status %d", result.Code)
 			}
-			if rec.slackIdentity.Load() != nil {
+			rec.mu.Lock()
+			proof := rec.slackIdentity
+			rec.mu.Unlock()
+			if proof != nil {
 				t.Fatal("ineligible response established a workspace identity")
 			}
 		})
+	}
+}
+
+func TestSlackStartupResetGeneration(t *testing.T) {
+	_, _, rec, _, ic := newTaintInterceptFixture(t, func(c *config.Config) {
+		c.Taint.Enabled = true
+	})
+	ic.Recorder = rec
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "https://slack.com/api/auth.test", nil)
+	req.Header.Set("Authorization", "Bearer fixture-only")
+	resp := &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": {"application/json"}}}
+	body := []byte(`{"ok":true,"team_id":"T123"}`)
+
+	ic.slackStartup = ic.beginSlackIdentityStartup(req)
+	if ic.slackStartup.state != rec {
+		t.Fatal("startup did not capture the session")
+	}
+	rec.Reset(false)
+	ic.rememberSlackIdentity(req, resp, body)
+	rec.mu.Lock()
+	stale := rec.slackIdentity
+	rec.mu.Unlock()
+	if stale != nil {
+		t.Fatal("response from an earlier session generation was recorded")
+	}
+
+	ic.slackStartup = ic.beginSlackIdentityStartup(req)
+	ic.rememberSlackIdentity(req, resp, body)
+	rec.mu.Lock()
+	fresh := rec.slackIdentity
+	rec.mu.Unlock()
+	if fresh == nil {
+		t.Fatal("startup in the current generation did not establish proof")
 	}
 }
 

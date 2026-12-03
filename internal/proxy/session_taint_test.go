@@ -162,6 +162,18 @@ func TestEvaluateHTTPTaint_TrustOverrideHonorsScope(t *testing.T) {
 	if decision.Result.Decision != session.PolicyAsk {
 		t.Fatalf("decision = %v, want ask when scope=source has no source_match", decision.Result.Decision)
 	}
+
+	// Preserve an existing grant that spelled the default port explicitly.
+	cfg.Taint.TrustOverrides = []config.TaintTrustOverride{{
+		Scope:       "action",
+		ActionMatch: "publish:post:https://api.example.com:443/auth/update",
+		ExpiresAt:   time.Now().UTC().Add(time.Hour),
+	}}
+	targetURL.Host = "api.example.com:443"
+	decision = evaluateHTTPTaint(cfg, sess, http.MethodPost, targetURL, false)
+	if decision.Result.Reason != "taint_trust_override" || decision.ActionRef != "publish:post:https://api.example.com/auth/update" {
+		t.Fatalf("explicit-port grant: reason=%q action=%q", decision.Result.Reason, decision.ActionRef)
+	}
 }
 
 func TestEvaluateHTTPTaint_TrustOverrideUsesActiveSourceOnly(t *testing.T) {

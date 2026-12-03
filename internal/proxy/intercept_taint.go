@@ -20,21 +20,10 @@ import (
 const interceptTaintPolicyLayer = "taint_policy"
 
 func initInterceptTaint(ic *InterceptContext, r *http.Request) {
-	ic.taintConfig = ic.Config
+	ic.refreshInterceptTaintConfig()
 	ic.taintRecorder = ic.Recorder
-	if ic.Proxy != nil {
-		if ic.Proxy.taintRecorder != nil {
-			ic.taintRecorder = ic.Proxy.taintRecorder
-		}
-		// Tunnels retain their scanner/identity admission snapshot. Taint is
-		// request-scoped: load its live policy without replacing the recorder
-		// or forgetting exposure acquired before a reload.
-		if live := ic.Proxy.CurrentConfig(); live != nil && live != ic.Config {
-			if ic.taintConfigCache == nil {
-				ic.taintConfigCache = &interceptTaintConfigCache{}
-			}
-			ic.taintConfig = ic.taintConfigCache.get(ic.Config, live)
-		}
+	if ic.Proxy != nil && ic.Proxy.taintRecorder != nil {
+		ic.taintRecorder = ic.Proxy.taintRecorder
 	}
 	if ic.ActorAuth == envelope.ActorAuthBound && (ic.Proxy == nil || ic.Proxy.taintRecorder == nil) {
 		ic.taintTask.subject = "forward:" + ic.Agent
@@ -43,6 +32,24 @@ func initInterceptTaint(ic *InterceptContext, r *http.Request) {
 		ic.taintTask.subject = sharedTaskSubject(ic.Proxy.taintRecorder)
 	}
 	ic.taint = ic.evaluateInterceptRequestTaint(r)
+}
+
+// Tunnels pin their scanner and recorder, while taint policy is loaded for
+// each request and again before send so an intervening reload can revoke it.
+func (ic *InterceptContext) refreshInterceptTaintConfig() {
+	if ic.Config == nil {
+		return
+	}
+	ic.taintConfig = ic.Config
+	if ic.Proxy == nil {
+		return
+	}
+	if live := ic.Proxy.CurrentConfig(); live != nil && live != ic.Config {
+		if ic.taintConfigCache == nil {
+			ic.taintConfigCache = &interceptTaintConfigCache{}
+		}
+		ic.taintConfig = ic.taintConfigCache.get(ic.Config, live)
+	}
 }
 
 func withInterceptTaint(ic *InterceptContext, opts receipt.EmitOpts) receipt.EmitOpts {
@@ -67,6 +74,9 @@ func (c *interceptTaintConfigCache) get(admission, live *config.Config) *config.
 	if c.admission != admission || c.live != live {
 		c.effective = admission.Clone()
 		c.effective.Taint = live.Taint
+		if hasHTTPBodyTrustOverrides(admission) || hasHTTPBodyTrustOverrides(live) {
+			c.effective.RequestBodyScanning.MaxBodyBytes = min(taintBodyLimit(admission), taintBodyLimit(live))
+		}
 		c.admission, c.live = admission, live
 	}
 	return c.effective
@@ -208,6 +218,9 @@ func interceptTaskAdmissionCurrent(ic *InterceptContext) bool {
 // intent storage, and otherwise records the decision the request is released
 // under. Approval cannot be requested here: retry through admission.
 func recheckInterceptTaint(ic *InterceptContext, r *http.Request, body []byte) string {
+	if hasHTTPBodyTrustOverrides(ic.taintConfig) || (ic.Proxy != nil && hasHTTPBodyTrustOverrides(ic.Proxy.CurrentConfig())) {
+		ic.refreshInterceptTaintConfig()
+	}
 	bodyCtx := buildHTTPTaintBodyContext(ic.taintConfig, r, body)
 	after := ic.evaluateInterceptRequestTaintWithBody(r, bodyCtx)
 	if after.Result.Reason == session.TaskPermissionRequired && !ic.taintTask.action.Valid() {

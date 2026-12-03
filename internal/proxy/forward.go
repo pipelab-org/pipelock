@@ -2813,7 +2813,15 @@ func (p *Proxy) handleForwardHTTP(w http.ResponseWriter, r *http.Request) {
 		admissionCurrent := taskAdmissionCurrent()
 		// Read the live decision either way so a refusal records the current
 		// task and exposure, not the admission-time state.
-		after, reason := forwardPreSendTaintRecheck(cfg, forwardRec, outReq, forwardBodyBytes, &forwardTask, taintAdmission{decision: forwardTaint, reauthorized: forwardRequiresReauth})
+		recheckCfg := cfg
+		if live := p.CurrentConfig(); live != nil && live != cfg &&
+			(hasHTTPBodyTrustOverrides(cfg) || hasHTTPBodyTrustOverrides(live)) {
+			// Keep the request's scanned body bound and use the current taint
+			// policy so a reload can revoke an override before release.
+			recheckCfg = &config.Config{Taint: live.Taint, RequestBodyScanning: cfg.RequestBodyScanning}
+			recheckCfg.RequestBodyScanning.MaxBodyBytes = min(taintBodyLimit(cfg), taintBodyLimit(live))
+		}
+		after, reason := forwardPreSendTaintRecheck(recheckCfg, forwardRec, outReq, forwardBodyBytes, &forwardTask, taintAdmission{decision: forwardTaint, reauthorized: forwardRequiresReauth})
 		detail := "session exposure changed after the request was admitted"
 		if !admissionCurrent {
 			reason, detail = session.TaskApprovalStale, staleTaskDetail

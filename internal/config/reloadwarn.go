@@ -1840,32 +1840,19 @@ func taintOverridesAdded(old, updated []TaintTrustOverride) []string {
 }
 
 func taintOverrideScopeAndFiltersCovered(next, prev TaintTrustOverride) bool {
-	if !strings.EqualFold(strings.TrimSpace(next.Scope), strings.TrimSpace(prev.Scope)) {
+	if next.Scope != prev.Scope {
 		return false
 	}
-	nextSrc := strings.ToLower(strings.TrimSpace(next.SourceMatch))
-	prevSrc := strings.ToLower(strings.TrimSpace(prev.SourceMatch))
-	nextAct := strings.ToLower(strings.TrimSpace(next.ActionMatch))
-	prevAct := strings.ToLower(strings.TrimSpace(prev.ActionMatch))
-	switch strings.ToLower(strings.TrimSpace(next.Scope)) {
+	// The HTTP matcher applies source and action globs with exact casing.
+	switch next.Scope {
 	case "source":
-		if nextSrc != prevSrc {
-			return false
-		}
-		if prevAct != "" && nextAct != prevAct {
-			return false
-		}
-		return true
+		return next.SourceMatch == prev.SourceMatch &&
+			(prev.ActionMatch == "" || next.ActionMatch == prev.ActionMatch)
 	case "action":
-		if nextAct != prevAct {
-			return false
-		}
-		if prevSrc != "" && nextSrc != prevSrc {
-			return false
-		}
-		return true
+		return next.ActionMatch == prev.ActionMatch &&
+			(prev.SourceMatch == "" || next.SourceMatch == prev.SourceMatch)
 	default:
-		return nextSrc == prevSrc && nextAct == prevAct
+		return next.SourceMatch == prev.SourceMatch && next.ActionMatch == prev.ActionMatch
 	}
 }
 
@@ -1921,9 +1908,9 @@ func removedPatterns(old, updated []string) []string {
 }
 
 func taintOverrideReloadKey(override TaintTrustOverride) string {
-	scope := strings.ToLower(strings.TrimSpace(override.Scope))
-	source := strings.ToLower(strings.TrimSpace(override.SourceMatch))
-	action := strings.ToLower(strings.TrimSpace(override.ActionMatch))
+	scope := override.Scope
+	source := override.SourceMatch
+	action := override.ActionMatch
 
 	var base string
 	switch scope {
@@ -1954,13 +1941,7 @@ func taintOverrideReloadKey(override TaintTrustOverride) string {
 			keys = append(keys, k)
 		}
 		sort.Strings(keys)
-		parts := make([]string, 0, len(keys))
-		for _, k := range keys {
-			vals := append([]string(nil), override.JSONFields[k]...)
-			sort.Strings(vals)
-			parts = append(parts, fmt.Sprintf("%s=%s", k, strings.Join(vals, "|")))
-		}
-		base += " json_fields=" + strings.Join(parts, ",")
+		base += " json_fields=" + strings.Join(keys, ",")
 	}
 	return base
 }

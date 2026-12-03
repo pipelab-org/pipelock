@@ -2343,7 +2343,7 @@ type TaintTrustOverride struct {
 // HasHTTPBodyConstraints reports whether the override requires inspecting an
 // HTTP request body before it can match.
 func (o TaintTrustOverride) HasHTTPBodyConstraints() bool {
-	return o.GraphQL != nil || len(o.JSONFields) > 0
+	return o.GraphQL != nil || o.JSONFields != nil
 }
 
 // MCPBinaryIntegrity configures pre-spawn hash verification for MCP subprocesses.

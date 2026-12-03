@@ -11,7 +11,6 @@ import (
 	"net/http"
 	"slices"
 	"strings"
-	"unicode/utf8"
 
 	"github.com/luckyPipewrench/pipelock/internal/config"
 	"github.com/luckyPipewrench/pipelock/internal/jsonscan"
@@ -20,14 +19,16 @@ import (
 )
 
 type httpTaintBodyContext struct {
-	method      string
 	headers     http.Header
-	contentType string
 	hasTrailer  bool
 	rawBody     []byte
 	bodyPresent bool
 	maxBytes    int
 }
+
+type bodyReadFailure struct{ err error }
+
+func (f bodyReadFailure) Read([]byte) (int, error) { return 0, f.err }
 
 type multiReadCloser struct {
 	io.Reader
@@ -41,8 +42,12 @@ func taintBodyLimit(cfg *config.Config) int {
 	return defaultRequestPolicyMaxBodyBytes
 }
 
+func hasHTTPBodyTrustOverrides(cfg *config.Config) bool {
+	return cfg != nil && slices.ContainsFunc(cfg.Taint.TrustOverrides, config.TaintTrustOverride.HasHTTPBodyConstraints)
+}
+
 func buildHTTPTaintBodyContext(cfg *config.Config, r *http.Request, body []byte) *httpTaintBodyContext {
-	if r == nil {
+	if r == nil || !hasHTTPBodyTrustOverrides(cfg) {
 		return nil
 	}
 	limit := taintBodyLimit(cfg)
@@ -50,12 +55,10 @@ func buildHTTPTaintBodyContext(cfg *config.Config, r *http.Request, body []byte)
 		body = retainedRequestBody(r, limit)
 	}
 	return &httpTaintBodyContext{
-		method:      r.Method,
 		headers:     r.Header,
-		contentType: r.Header.Get(headerContentType),
 		hasTrailer:  len(r.Trailer) > 0 || len(r.Header.Values("Trailer")) > 0,
 		rawBody:     body,
-		bodyPresent: body != nil || r.Body == nil || r.Body == http.NoBody,
+		bodyPresent: body != nil && (r.ContentLength < 0 || int64(len(body)) == r.ContentLength),
 		maxBytes:    limit,
 	}
 }
@@ -76,11 +79,10 @@ func bufferRequestBodyForTaint(r *http.Request, body *[]byte, limit int) []byte 
 	origBody := r.Body
 	raw, err := io.ReadAll(io.LimitReader(origBody, int64(limit)+1))
 	if err != nil {
-		_ = origBody.Close()
-		r.Body = http.NoBody
+		r.Body = multiReadCloser{Reader: io.MultiReader(bytes.NewReader(raw), bodyReadFailure{err}), Closer: origBody}
 		return nil
 	}
-	if len(raw) > limit {
+	if len(raw) > limit || (r.ContentLength >= 0 && int64(len(raw)) != r.ContentLength) {
 		r.Body = multiReadCloser{Reader: io.MultiReader(bytes.NewReader(raw), origBody), Closer: origBody}
 		return nil
 	}
@@ -101,14 +103,15 @@ func taintOverrideBodyMatches(override config.TaintTrustOverride, ctx *httpTaint
 	if !override.HasHTTPBodyConstraints() {
 		return true
 	}
-	if ctx == nil || !ctx.bodyPresent || ctx.hasTrailer {
+	if ctx == nil || !ctx.bodyPresent || ctx.hasTrailer ||
+		len(ctx.rawBody) == 0 || len(ctx.rawBody) > ctx.maxBytes || reqpolicy.HasMethodOverride(ctx.headers) {
 		return false
 	}
-	baseMethod := strings.ToUpper(strings.TrimSpace(ctx.method))
-	if reqpolicy.EffectiveMethod(ctx.method, ctx.headers) != baseMethod {
+	contentTypes := ctx.headers.Values(headerContentType)
+	if len(contentTypes) != 1 {
 		return false
 	}
-	mediaType, params, err := mime.ParseMediaType(ctx.contentType)
+	mediaType, params, err := mime.ParseMediaType(contentTypes[0])
 	if err != nil || !strings.EqualFold(mediaType, "application/json") {
 		return false
 	}
@@ -122,7 +125,7 @@ func taintOverrideBodyMatches(override config.TaintTrustOverride, ctx *httpTaint
 	if override.GraphQL != nil && !taintOverrideGraphQLMatches(override.GraphQL, decoded) {
 		return false
 	}
-	if len(override.JSONFields) > 0 && !taintOverrideJSONFieldsMatch(override.JSONFields, decoded) {
+	if override.JSONFields != nil && (len(override.JSONFields) == 0 || !taintOverrideJSONFieldsMatch(override.JSONFields, decoded)) {
 		return false
 	}
 	return true
@@ -139,11 +142,8 @@ func decodeHTTPTaintOverrideBody(ctx *httpTaintBodyContext) ([]byte, bool) {
 	if coding == "" {
 		return ctx.rawBody, true
 	}
-	if len(ctx.rawBody) == 0 {
-		return nil, false
-	}
 	decoded, err := responseencoding.ReadDecoded(coding, ctx.rawBody, ctx.maxBytes)
-	if err != nil {
+	if err != nil || len(decoded) > ctx.maxBytes {
 		return nil, false
 	}
 	return decoded, true
@@ -151,6 +151,9 @@ func decodeHTTPTaintOverrideBody(ctx *httpTaintBodyContext) ([]byte, bool) {
 
 func taintOverrideGraphQLMatches(pred *config.TaintTrustOverrideGraphQL, body []byte) bool {
 	if pred == nil || len(pred.OperationTypes) == 0 {
+		return false
+	}
+	if err := jsonscan.ValidateKeys(body, jsonscan.MaxDecoderNestingDepth); err != nil {
 		return false
 	}
 	ops, parseOK, opaque := reqpolicy.ExtractGraphQL(body)
@@ -170,20 +173,13 @@ func taintOverrideGraphQLMatches(pred *config.TaintTrustOverrideGraphQL, body []
 }
 
 func taintOverrideJSONFieldsMatch(fields map[string][]string, body []byte) bool {
-	trimmed := bytes.TrimSpace(body)
-	if len(trimmed) == 0 || trimmed[0] != '{' || !utf8.Valid(trimmed) {
+	if err := jsonscan.ValidateKeys(body, jsonscan.MaxDecoderNestingDepth); err != nil {
 		return false
 	}
-	if err := jsonscan.ValidateKeys(trimmed, jsonscan.MaxDecoderNestingDepth); err != nil {
-		return false
-	}
-	dec := json.NewDecoder(bytes.NewReader(trimmed))
+	dec := json.NewDecoder(bytes.NewReader(body))
+	dec.UseNumber()
 	var obj map[string]any
 	if err := dec.Decode(&obj); err != nil || obj == nil {
-		return false
-	}
-	var trailing any
-	if err := dec.Decode(&trailing); err != io.EOF {
 		return false
 	}
 	for field, allowedValues := range fields {

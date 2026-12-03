@@ -460,6 +460,10 @@ func classifyHTTPTaskTaintWithBody(cfg *config.Config, rec session.Recorder, met
 	decision.ActionClass = classified.Class
 	decision.Sensitivity = classified.Sensitivity
 	decision.ActionRef = httpActionRef(decision.ActionClass, method, parsedURL)
+	legacyRef := decision.ActionRef
+	if host := strings.ToLower(parsedURL.Host); host != canonicalActionRefHost(strings.ToLower(parsedURL.Scheme), parsedURL) {
+		legacyRef = formatHTTPActionRef(decision.ActionClass, method, parsedURL, host)
+	}
 	var matched bool
 	if state, ok := rec.(session.TaskPermissionState); ok && task != nil {
 		decision.Risk, decision.Task, matched = state.TaskPolicySnapshot(task.subject, task.action)
@@ -480,13 +484,15 @@ func classifyHTTPTaskTaintWithBody(cfg *config.Config, rec session.Recorder, met
 		return decision
 	}
 	if tp, ok := rec.(session.TaskContextProvider); ok {
-		if runtimeTrustOverrideApplies(tp.RuntimeTrustOverrides(), decision.Task, decision.Risk, decision.ActionRef) {
+		overrides := tp.RuntimeTrustOverrides()
+		if runtimeTrustOverrideApplies(overrides, decision.Task, decision.Risk, decision.ActionRef) ||
+			(legacyRef != decision.ActionRef && runtimeTrustOverrideApplies(overrides, decision.Task, decision.Risk, legacyRef)) {
 			decision.Result = session.PolicyDecisionResult{Decision: session.PolicyAllow, Reason: "taint_runtime_task_override"}
 			decision.TaskOverrideApplied = true
 			return decision
 		}
 	}
-	if trustOverrideAppliesWithBody(cfg.Taint.TrustOverrides, decision.Risk, decision.ActionRef, bodyCtx) {
+	if trustOverrideAppliesWithBody(cfg.Taint.TrustOverrides, decision.Risk, decision.ActionRef, legacyRef, bodyCtx) {
 		decision.Result = session.PolicyDecisionResult{Decision: session.PolicyAllow, Reason: "taint_trust_override"}
 	}
 	return decision
@@ -546,22 +552,22 @@ func forwardTaskAdmissionCurrent(rec session.Recorder, task forwardTaskAction, d
 }
 
 func httpActionRef(action session.ActionClass, method string, parsedURL *url.URL) string {
-	actionName := strings.ToLower(action.String())
-	methodName := strings.ToLower(method)
 	if parsedURL == nil {
-		return fmt.Sprintf("%s:%s", actionName, methodName)
+		return fmt.Sprintf("%s:%s", strings.ToLower(action.String()), strings.ToLower(method))
 	}
-	scheme := strings.ToLower(parsedURL.Scheme)
-	host := canonicalActionRefHost(scheme, parsedURL)
+	return formatHTTPActionRef(action, method, parsedURL, canonicalActionRefHost(strings.ToLower(parsedURL.Scheme), parsedURL))
+}
+
+func formatHTTPActionRef(action session.ActionClass, method string, parsedURL *url.URL, host string) string {
 	requestURI := parsedURL.RequestURI()
 	if requestURI == "" {
 		requestURI = "/"
 	}
 	return fmt.Sprintf(
 		"%s:%s:%s://%s%s",
-		actionName,
-		methodName,
-		scheme,
+		strings.ToLower(action.String()),
+		strings.ToLower(method),
+		strings.ToLower(parsedURL.Scheme),
 		host,
 		requestURI,
 	)
@@ -584,16 +590,17 @@ func canonicalActionRefHost(scheme string, u *url.URL) string {
 }
 
 func trustOverrideApplies(overrides []config.TaintTrustOverride, risk session.SessionRisk, actionRef string) bool {
-	return trustOverrideAppliesWithBody(overrides, risk, actionRef, nil)
+	return trustOverrideAppliesWithBody(overrides, risk, actionRef, actionRef, nil)
 }
 
-func trustOverrideAppliesWithBody(overrides []config.TaintTrustOverride, risk session.SessionRisk, actionRef string, bodyCtx *httpTaintBodyContext) bool {
+func trustOverrideAppliesWithBody(overrides []config.TaintTrustOverride, risk session.SessionRisk, actionRef, legacyRef string, bodyCtx *httpTaintBodyContext) bool {
 	now := time.Now().UTC()
 	for _, override := range overrides {
 		if !override.ExpiresAt.IsZero() && override.ExpiresAt.Before(now) {
 			continue
 		}
-		if !overrideMatches(override, risk, actionRef) {
+		if !overrideMatches(override, risk, actionRef) &&
+			(override.HasHTTPBodyConstraints() || legacyRef == actionRef || !overrideMatches(override, risk, legacyRef)) {
 			continue
 		}
 		if !taintOverrideBodyMatches(override, bodyCtx) {

@@ -372,6 +372,26 @@ func TestTaintTrustOverrideBodyConstraintsValidationAndClone(t *testing.T) {
 			yaml: "taint:\n  trust_overrides:\n    - scope: action\n      action_match: 'publish:post:https://chat.vendor.example/api/chat.postMessage'\n      json_fields:\n        channel: ['D0123456789']\n      expires_at: " + future.Format(time.RFC3339) + "\n      granted_by: operator\n      reason: pinned dm channel\n",
 		},
 		{
+			name:    "empty json_fields mapping rejected",
+			yaml:    "taint:\n  trust_overrides:\n    - scope: action\n      action_match: 'publish:post:https://api.vendor.example/example'\n      json_fields: {}\n      expires_at: " + future.Format(time.RFC3339) + "\n",
+			wantErr: "json_fields must not be empty",
+		},
+		{
+			name:    "null json_fields rejected",
+			yaml:    "taint:\n  trust_overrides:\n    - scope: action\n      action_match: 'publish:post:https://api.vendor.example/example'\n      json_fields: null\n      expires_at: " + future.Format(time.RFC3339) + "\n",
+			wantErr: "json_fields must be a nonempty mapping",
+		},
+		{
+			name:    "null graphql rejected",
+			yaml:    "taint:\n  trust_overrides:\n    - scope: action\n      action_match: 'publish:post:https://api.vendor.example/example'\n      graphql: null\n      expires_at: " + future.Format(time.RFC3339) + "\n",
+			wantErr: "graphql must be a mapping",
+		},
+		{
+			name:    "unknown graphql field rejected",
+			yaml:    "taint:\n  trust_overrides:\n    - scope: action\n      action_match: 'publish:post:https://api.vendor.example/example'\n      graphql: {operation_types: [query], extra: true}\n      expires_at: " + future.Format(time.RFC3339) + "\n",
+			wantErr: "field extra not found",
+		},
+		{
 			name:    "empty graphql operation_types rejected",
 			yaml:    "taint:\n  trust_overrides:\n    - scope: action\n      action_match: 'publish:post:https://api.vendor.example/api/graphql'\n      graphql:\n        operation_types: []\n      expires_at: " + future.Format(time.RFC3339) + "\n",
 			wantErr: "operation_types must not be empty",
@@ -489,6 +509,12 @@ func TestValidateReload_TaintTrustOverrideBodyConstraints(t *testing.T) {
 		Scope: "action", ActionMatch: "publish:post:https://chat.vendor.example/api/chat.postMessage",
 		ExpiresAt: future,
 	})
+
+	changedPath := queryOnly.Clone()
+	changedPath.Taint.TrustOverrides[0].ActionMatch = "publish:post:https://api.vendor.example/api/GraphQL"
+	if !hasWarn(queryOnly, changedPath) {
+		t.Fatal("changing the case of an action path must warn")
+	}
 
 	if hasWarn(queryOnly, queryOnly) {
 		t.Fatal("unchanged graphql override must not warn")

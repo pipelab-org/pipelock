@@ -67,6 +67,22 @@ func gzipPayload(t *testing.T, data string) []byte {
 	return buf.Bytes()
 }
 
+func TestDecodeHTTPTaintOverrideBodyBound(t *testing.T) {
+	body := strings.Repeat("x", 256)
+	ctx := &httpTaintBodyContext{
+		headers:  http.Header{"Content-Encoding": {"gzip"}},
+		rawBody:  gzipPayload(t, body),
+		maxBytes: len(body),
+	}
+	if got, ok := decodeHTTPTaintOverrideBody(ctx); !ok || string(got) != body {
+		t.Fatalf("decoding at the limit: size=%d accepted=%t", len(got), ok)
+	}
+	ctx.maxBytes--
+	if got, ok := decodeHTTPTaintOverrideBody(ctx); ok || got != nil {
+		t.Fatalf("decoding above the limit: size=%d accepted=%t", len(got), ok)
+	}
+}
+
 func TestTaintOverrideBodyConstraints_AdversarialMatrix(t *testing.T) {
 	t.Parallel()
 
@@ -352,9 +368,7 @@ func TestTaintOverrideBodyConstraints_AdversarialMatrix(t *testing.T) {
 				headers.Set(k, v)
 			}
 			ctx := &httpTaintBodyContext{
-				method:      http.MethodPost,
 				headers:     headers,
-				contentType: tc.contentType,
 				hasTrailer:  tc.hasTrailer,
 				rawBody:     tc.body,
 				bodyPresent: !tc.bodyMissing,
@@ -793,6 +807,16 @@ func TestPreSendRecheck_BodyConstrainedOverrides(t *testing.T) {
 	ic := &InterceptContext{taintConfig: cfg, taintRecorder: sess, taint: cleanAdmitted}
 	if reason := recheckInterceptTaint(ic, queryReq, queryBody); reason != "" || ic.taint.Result.Reason != "taint_trust_override" {
 		t.Fatalf("intercept recheck query: reason=%q after=%+v, want empty reason + taint_trust_override", reason, ic.taint.Result)
+	}
+
+	proxy := &Proxy{}
+	revised := cfg.Clone()
+	revised.Taint.TrustOverrides = nil
+	proxy.cfgPtr.Store(revised)
+	ic.Proxy = proxy
+	ic.Config = cfg
+	if reason := recheckInterceptTaint(ic, queryReq, queryBody); reason != "external_publish_after_untrusted_external_exposure" {
+		t.Fatalf("intercept recheck after override removal: reason=%q", reason)
 	}
 
 	mutReq, mutBody := makeReq(`{"query":"mutation { invoiceCreate { id } }"}`)

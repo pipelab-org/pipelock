@@ -146,12 +146,13 @@ func (m *sessionMutex) Lock() {
 
 // SessionState tracks behavioral state for a single agent session.
 type SessionState struct {
-	slackIdentity atomic.Pointer[slackIdentityProof]
-	mu            sessionMutex
-	key           string
-	kind          string // "identity" or "invocation" - set at creation, not inferred from key
-	created       time.Time
-	lastActivity  time.Time
+	slackIdentity           *slackIdentityProof // guarded by mu
+	slackIdentityGeneration uint64              // guarded by mu
+	mu                      sessionMutex
+	key                     string
+	kind                    string // "identity" or "invocation" - set at creation, not inferred from key
+	created                 time.Time
+	lastActivity            time.Time
 
 	// Domain tracking (rolling window)
 	domainWindows []domainEntry
@@ -1205,7 +1206,8 @@ func (s *SessionState) Reset(cancelInFlight bool) (prevScore float64, prevLevel 
 // Callers are responsible for holding s.mu AND s.airlock.mu. Lock
 // order is sess.mu > sess.airlock.mu; acquire in that order.
 func (s *SessionState) resetWhileLocked(cancelInFlight bool) (prevScore float64, prevLevel int) {
-	s.slackIdentity.Store(nil)
+	s.slackIdentity = nil
+	s.slackIdentityGeneration++
 	prevScore = s.threatScore
 	prevLevel = s.escalationLevel
 
