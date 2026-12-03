@@ -20,7 +20,7 @@ make build
 # pipelock version <version>
 ```
 
-`make build` writes the binary to `./pipelock` in the repository root; a bare `pipelock` runs whichever copy is first on `PATH` instead of the one you just built.
+`make build` writes the binary to `./pipelock` in the repository root. A bare `pipelock` may run another copy from `PATH`.
 
 ## Development Workflow
 
