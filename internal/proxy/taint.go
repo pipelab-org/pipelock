@@ -771,12 +771,16 @@ func (p *Proxy) afterHostileOverrideCurrent(d taintDecision) bool {
 	if (!d.AfterHostileOverride && d.Result.Reason != session.TaintTrustOverrideAfterHostile) || p == nil {
 		return true
 	}
-	ref := d.AfterHostileRef
-	if ref == "" {
-		ref = d.ActionRef
-	}
 	cfg := p.CurrentConfig()
-	return cfg != nil && cfg.Taint.Enabled && cfg.Taint.AllowsActionAfterHostile(ref, time.Now())
+	if cfg == nil || !cfg.Taint.Enabled {
+		return false
+	}
+	canonicalRef := d.AfterHostileRef
+	if canonicalRef == "" {
+		canonicalRef = d.ActionRef
+	}
+	_, ok := matchAfterHostileHTTPAction(cfg, canonicalRef, d.ActionRef, time.Now())
+	return ok
 }
 
 func (d taintDecision) auditDecision() audit.TaintDecision {

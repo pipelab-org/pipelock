@@ -1150,11 +1150,21 @@ func TestAfterHostileOverrideDefaultPortUserinfoAndBelowHostileReload(t *testing
 		t.Fatal("expected revoked below-hostile after_hostile override to fail live config check")
 	}
 
-	// Explicit default-port action_match still matches default-port HTTPS.
+	// Explicit default-port action_match still matches default-port HTTPS, and
+	// reloading from the canonical form to the explicit :443 form keeps the
+	// admitted request valid while removing both still fails closed.
 	explicitPortCfg := cfg.Clone()
 	explicitPortCfg.Taint.TrustOverrides[0].ActionMatch = "publish:post:https://api.vendor.example:443/v1/responses"
 	if got := evaluateHTTPTaskTaint(explicitPortCfg, hostileRec, http.MethodPost, defaultPortURL, true, task); got.Result.Reason != session.TaintTrustOverrideAfterHostile {
 		t.Fatalf("explicit :443 action_match = %+v, want %s", got.Result, session.TaintTrustOverrideAfterHostile)
+	}
+	p.cfgPtr.Store(explicitPortCfg)
+	if !p.afterHostileOverrideCurrent(belowHostile) {
+		t.Fatal("expected live explicit :443 override to satisfy canonical admission after reload")
+	}
+	p.cfgPtr.Store(updated)
+	if p.afterHostileOverrideCurrent(belowHostile) {
+		t.Fatal("expected removing both canonical and explicit :443 overrides to fail live check")
 	}
 
 	// Clean-session request already allowed by matrix must not flag AfterHostileOverride.
