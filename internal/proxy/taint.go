@@ -615,10 +615,14 @@ func (p *Proxy) liveAgentConfig(profile string) *config.Config {
 }
 
 // splitHTTPActionRef splits an HTTP actionRef or action_match pattern around
-// its scheme ("https://" or "http://") into prefix, lowercased scheme,
-// authority (host[:port]), and remaining path/query/fragment.
+// the scheme ("https://" or "http://") at the URL boundary (before any path,
+// query, or fragment) into prefix, lowercased scheme, authority (host[:port]),
+// and remaining path/query/fragment.
 func splitHTTPActionRef(s string) (prefix, scheme, authority, rest string, ok bool) {
 	lower := strings.ToLower(s)
+	bestIdx := -1
+	bestScheme := ""
+	bestLen := 0
 	for _, candidate := range []struct {
 		name   string
 		marker string
@@ -627,18 +631,22 @@ func splitHTTPActionRef(s string) (prefix, scheme, authority, rest string, ok bo
 		{name: "http", marker: "http://"},
 	} {
 		idx := strings.Index(lower, candidate.marker)
-		if idx < 0 {
-			continue
+		if idx >= 0 && (bestIdx < 0 || idx < bestIdx) {
+			bestIdx = idx
+			bestScheme = candidate.name
+			bestLen = len(candidate.marker)
 		}
-		authStart := idx + len(candidate.marker)
-		tail := s[authStart:]
-		authEnd := strings.IndexAny(tail, "/?#")
-		if authEnd < 0 {
-			authEnd = len(tail)
-		}
-		return s[:idx], candidate.name, tail[:authEnd], tail[authEnd:], true
 	}
-	return "", "", "", "", false
+	if bestIdx < 0 || strings.ContainsAny(s[:bestIdx], "/?#") {
+		return "", "", "", "", false
+	}
+	authStart := bestIdx + bestLen
+	tail := s[authStart:]
+	authEnd := strings.IndexAny(tail, "/?#")
+	if authEnd < 0 {
+		authEnd = len(tail)
+	}
+	return s[:bestIdx], bestScheme, tail[:authEnd], tail[authEnd:], true
 }
 
 // splitAuthorityHostPort splits a host[:port] authority while keeping brackets
@@ -820,8 +828,9 @@ func wildcardMatch(value, pattern string) bool {
 // taintAdmission is the decision a request was admitted under and whether
 // that admission relied on operator reauthorization.
 type taintAdmission struct {
-	decision     taintDecision
-	reauthorized bool
+	decision           taintDecision
+	reauthorized       bool
+	ingressHasTrailers bool
 }
 
 // forwardPreSendTaintRecheck re-evaluates taint for a forward request whose
@@ -833,6 +842,9 @@ type taintAdmission struct {
 // admission bound to its task. Approval cannot be requested at this point.
 func forwardPreSendTaintRecheck(cfg *config.Config, rec session.Recorder, outReq *http.Request, body []byte, task *forwardTaskAction, admission taintAdmission) (taintDecision, string) {
 	bodyCtx := buildHTTPTaintBodyContext(cfg, outReq, body)
+	if bodyCtx != nil && admission.ingressHasTrailers {
+		bodyCtx.hasTrailer = true
+	}
 	after := evaluateHTTPTaskTaintWithBody(cfg, rec, outReq.Method, outReq.URL, requestHasBody(outReq), task, bodyCtx)
 	if after.Result.Reason == session.TaskPermissionRequired && !task.action.Valid() {
 		// Exposure arrived after admission, so the exact action was never

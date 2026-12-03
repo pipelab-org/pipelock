@@ -907,6 +907,12 @@ func TestTaintTrustOverride_BodyConstrainedExplicitDefaultPorts(t *testing.T) {
 			GraphQL:     &config.TaintTrustOverrideGraphQL{OperationTypes: []string{"query"}},
 			ExpiresAt:   future,
 		},
+		{
+			Scope:       "action",
+			ActionMatch: "publish:post:http://api.vendor.example:80/submit*",
+			JSONFields:  map[string][]string{"channel": {"D0123456789"}},
+			ExpiresAt:   future,
+		},
 	}
 
 	sess := &SessionState{}
@@ -1031,6 +1037,20 @@ func TestTaintTrustOverride_BodyConstrainedExplicitDefaultPorts(t *testing.T) {
 			body:          `{"query":"query { jobs { totalCount } }"}`,
 			wantCandidate: true,
 			wantDecision:  session.PolicyAllow,
+		},
+		{
+			name:          "http :80 override matches request with https URL in query",
+			target:        "http://api.vendor.example/submit?next=https://docs.vendor.example/",
+			body:          `{"channel":"D0123456789","text":"ok"}`,
+			wantCandidate: true,
+			wantDecision:  session.PolicyAllow,
+		},
+		{
+			name:          "http :80 override rejects non-default :8080 even with https URL in query",
+			target:        "http://api.vendor.example:8080/submit?next=https://docs.vendor.example/",
+			body:          `{"channel":"D0123456789","text":"ok"}`,
+			wantCandidate: false,
+			wantDecision:  session.PolicyAsk,
 		},
 	}
 
@@ -1340,6 +1360,57 @@ func TestTaintTrustOverride_NamedAgentReleaseRecheckIsolation(t *testing.T) {
 		t.Fatalf("intercept recheck worker after reload revocation: reason=%q, want refusal", reason)
 	}
 
+	// Intercept recheck: named profile starts permissive with no body overrides
+	// (and global also has no body overrides), then reloads to balanced with its
+	// first profile-local body override for another endpoint. Release recheck
+	// must inspect the live named profile, refresh, and refuse the untrusted publish.
+	globalNoOverrides := globalCfg.Clone()
+	globalNoOverrides.Taint.TrustOverrides = nil
+	migratingPermissive := globalNoOverrides.Clone()
+	migratingPermissive.Taint.Policy = config.ModePermissive
+	migratingBalanced := globalNoOverrides.Clone()
+	migratingBalanced.Taint.Policy = config.ModeBalanced
+	migratingBalanced.Taint.TrustOverrides = []config.TaintTrustOverride{
+		{
+			Scope:       "action",
+			ActionMatch: "publish:post:https://other.vendor.example/api/graphql",
+			GraphQL:     &config.TaintTrustOverrideGraphQL{OperationTypes: []string{"query"}},
+			ExpiresAt:   future,
+		},
+	}
+	pMig := &Proxy{}
+	pMig.cfgPtr.Store(globalNoOverrides)
+	pMig.editionPtr.Store(&editionSnapshot{Edition: &namedProfileTestEdition{
+		fallback: &edition.ResolvedAgent{Name: edition.ProfileDefault, Config: globalNoOverrides, Budget: edition.NoopBudget},
+		profiles: map[string]*edition.ResolvedAgent{
+			"migrating": {Name: "migrating", Config: migratingPermissive, Budget: edition.NoopBudget},
+		},
+	}})
+	migSess := &SessionState{}
+	observeHTTPResponseTaint(migSess, migratingPermissive, "https://untrusted.vendor.example/page", "text/html", "http_response", false)
+	permAdmitted := evaluateHTTPTaskTaint(migratingPermissive, migSess, http.MethodPost, mustParseURL(t, "https://api.vendor.example/api/graphql"), true, &forwardTaskAction{})
+	if permAdmitted.Result.Decision != session.PolicyAllow {
+		t.Fatalf("permissive admission = %+v, want allow", permAdmitted.Result)
+	}
+	icMig := &InterceptContext{
+		Proxy:         pMig,
+		Config:        migratingPermissive,
+		taintConfig:   migratingPermissive,
+		Agent:         "migrating",
+		Profile:       "migrating",
+		taintRecorder: migSess,
+		taint:         permAdmitted,
+	}
+	pMig.editionPtr.Store(&editionSnapshot{Edition: &namedProfileTestEdition{
+		fallback: &edition.ResolvedAgent{Name: edition.ProfileDefault, Config: globalNoOverrides, Budget: edition.NoopBudget},
+		profiles: map[string]*edition.ResolvedAgent{
+			"migrating": {Name: "migrating", Config: migratingBalanced, Budget: edition.NoopBudget},
+		},
+	}})
+	if reason := recheckInterceptTaint(icMig, makeQueryReq(), queryPayload); reason != "external_publish_after_untrusted_external_exposure" {
+		t.Fatalf("intercept recheck migrating profile after first local override reload: reason=%q, want refusal", reason)
+	}
+
 	// Forward path end-to-end: trigger late untrusted exposure during request-body
 	// reading (after clean initial admission) so the decision reaches the pre-send
 	// release recheck at forward.go.
@@ -1462,3 +1533,155 @@ func (c *callbackReadCloser) Read(p []byte) (int, error) {
 }
 
 func (c *callbackReadCloser) Close() error { return nil }
+
+type eofTrailerReadCloser struct {
+	r     io.Reader
+	onEOF func()
+	fired atomic.Bool
+}
+
+func (e *eofTrailerReadCloser) Read(p []byte) (int, error) {
+	n, err := e.r.Read(p)
+	if errors.Is(err, io.EOF) && e.onEOF != nil && e.fired.CompareAndSwap(false, true) {
+		e.onEOF()
+	}
+	return n, err
+}
+
+func (e *eofTrailerReadCloser) Close() error { return nil }
+
+func TestForwardTaint_EOFTrailerAndLateOverrideEvidence(t *testing.T) {
+	future := time.Now().UTC().Add(time.Hour)
+	queryPayload := `{"query":"query { jobs { totalCount } }"}`
+
+	t.Run("undeclared EOF trailer blocks override while trailer-free control allows", func(t *testing.T) {
+		for _, tc := range []struct {
+			name        string
+			withTrailer bool
+			wantStatus  int
+			wantCalls   int32
+		}{
+			{name: "trailer-free control", withTrailer: false, wantStatus: http.StatusOK, wantCalls: 1},
+			{name: "undeclared EOF trailer", withTrailer: true, wantStatus: http.StatusForbidden, wantCalls: 0},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				fp, _, frec, _, _ := newTaintInterceptFixture(t, func(cfg *config.Config) {
+					cfg.ForwardProxy.Enabled = true
+					cfg.RequestBodyScanning.Enabled = false
+					cfg.Taint.Enabled = true
+					cfg.Taint.Policy = config.ModeBalanced
+					cfg.Taint.TrustOverrides = []config.TaintTrustOverride{
+						{
+							Scope:       "action",
+							ActionMatch: "publish:post:https://api.vendor.example/api/graphql",
+							GraphQL:     &config.TaintTrustOverrideGraphQL{OperationTypes: []string{"query"}},
+							ExpiresAt:   future,
+						},
+					}
+					cfg.DNS.HostOverrides = map[string][]string{"api.vendor.example": {"127.0.0.1"}}
+					cfg.SSRF.IPAllowlist = []string{"127.0.0.0/8"}
+				})
+				WithTaintRecorder(frec)(fp)
+				var calls atomic.Int32
+				fp.client = &http.Client{Transport: forwardBoundaryRoundTripper(func(r *http.Request) (*http.Response, error) {
+					calls.Add(1)
+					return &http.Response{
+						StatusCode: http.StatusOK,
+						Header:     http.Header{"Content-Type": {"application/json"}},
+						Body:       io.NopCloser(strings.NewReader(`{"data":{}}`)),
+						Request:    r,
+					}, nil
+				})}
+				taintTransportExposure(t, frec, fp.CurrentConfig(), session.TaintExternalUntrusted)
+
+				req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "https://api.vendor.example/api/graphql", nil)
+				req.ContentLength = -1
+				req.TransferEncoding = []string{"chunked"}
+				req.Header.Set("Content-Type", "application/json")
+				req.RemoteAddr = net.JoinHostPort(testLoopbackIP, "43228")
+				req.Body = &eofTrailerReadCloser{
+					r: strings.NewReader(queryPayload),
+					onEOF: func() {
+						if tc.withTrailer {
+							req.Trailer = http.Header{"X-Undeclared-Trailer": {"1"}}
+						}
+					},
+				}
+
+				w := httptest.NewRecorder()
+				fp.handleForwardHTTP(w, req)
+				if w.Code != tc.wantStatus || calls.Load() != tc.wantCalls {
+					t.Fatalf("%s: status=%d calls=%d body=%q, want %d/%d", tc.name, w.Code, calls.Load(), w.Body.String(), tc.wantStatus, tc.wantCalls)
+				}
+			})
+		}
+	})
+
+	t.Run("clean start allowed by late body override records untrusted override evidence", func(t *testing.T) {
+		fp, _, frec, _, _ := newTaintInterceptFixture(t, func(cfg *config.Config) {
+			cfg.ForwardProxy.Enabled = true
+			cfg.RequestBodyScanning.Enabled = true
+			cfg.RequestBodyScanning.MaxBodyBytes = 64 * 1024
+			cfg.Taint.Enabled = true
+			cfg.Taint.Policy = config.ModeBalanced
+			cfg.Taint.TrustOverrides = []config.TaintTrustOverride{
+				{
+					Scope:       "action",
+					ActionMatch: "publish:post:https://api.vendor.example/api/graphql",
+					GraphQL:     &config.TaintTrustOverrideGraphQL{OperationTypes: []string{"query"}},
+					ExpiresAt:   future,
+				},
+			}
+			cfg.DNS.HostOverrides = map[string][]string{"api.vendor.example": {"127.0.0.1"}}
+			cfg.SSRF.IPAllowlist = []string{"127.0.0.0/8"}
+		})
+		WithTaintRecorder(frec)(fp)
+		receipts := newReceiptProxyHelperWithMetrics(t, fp.metrics)
+		receipts.emitSessionOpen(t)
+		fp.receiptEmitterPtr.Store(receipts.emitter)
+
+		var calls atomic.Int32
+		fp.client = &http.Client{Transport: forwardBoundaryRoundTripper(func(r *http.Request) (*http.Response, error) {
+			calls.Add(1)
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{"Content-Type": {"application/json"}},
+				Body:       io.NopCloser(strings.NewReader(`{"data":{}}`)),
+				Request:    r,
+			}, nil
+		})}
+
+		var tainted atomic.Bool
+		req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "https://api.vendor.example/api/graphql", &callbackReadCloser{
+			r: strings.NewReader(queryPayload),
+			onRead: func() {
+				if tainted.CompareAndSwap(false, true) {
+					observeHTTPResponseTaint(frec, fp.CurrentConfig(), "https://untrusted.vendor.example/page", "text/html", "http_response", false)
+				}
+			},
+		})
+		req.ContentLength = int64(len(queryPayload))
+		req.Header.Set("Content-Type", "application/json")
+		req.RemoteAddr = net.JoinHostPort(testLoopbackIP, "43229")
+
+		w := httptest.NewRecorder()
+		fp.handleForwardHTTP(w, req)
+		if !tainted.Load() {
+			t.Fatal("body hook did not fire")
+		}
+		if w.Code != http.StatusOK || calls.Load() != 1 {
+			t.Fatalf("late body override allow: status=%d calls=%d body=%q, want 200/1", w.Code, calls.Load(), w.Body.String())
+		}
+		assertVerifiedTaintOverrideReceipt(t, receipts, "taint_trust_override")
+		chain := receipts.findReceipts(t)
+		var sawUntrustedOverride bool
+		for _, rcp := range chain {
+			if rcp.ActionRecord.TaintDecisionReason == "taint_trust_override" && rcp.ActionRecord.SessionTaintLevel == session.TaintExternalUntrusted.String() {
+				sawUntrustedOverride = true
+			}
+		}
+		if !sawUntrustedOverride {
+			t.Fatalf("allow receipt did not record external_untrusted + taint_trust_override")
+		}
+	})
+}

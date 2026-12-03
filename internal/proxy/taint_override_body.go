@@ -46,6 +46,10 @@ func hasHTTPBodyTrustOverrides(cfg *config.Config) bool {
 	return cfg != nil && slices.ContainsFunc(cfg.Taint.TrustOverrides, config.TaintTrustOverride.HasHTTPBodyConstraints)
 }
 
+func hasRequestTrailers(r *http.Request) bool {
+	return r != nil && (len(r.Trailer) > 0 || len(r.Header.Values("Trailer")) > 0)
+}
+
 func buildHTTPTaintBodyContext(cfg *config.Config, r *http.Request, body []byte) *httpTaintBodyContext {
 	if r == nil || !hasHTTPBodyTrustOverrides(cfg) {
 		return nil
@@ -56,11 +60,19 @@ func buildHTTPTaintBodyContext(cfg *config.Config, r *http.Request, body []byte)
 	}
 	return &httpTaintBodyContext{
 		headers:     r.Header,
-		hasTrailer:  len(r.Trailer) > 0 || len(r.Header.Values("Trailer")) > 0,
+		hasTrailer:  hasRequestTrailers(r),
 		rawBody:     body,
 		bodyPresent: body != nil && (r.ContentLength < 0 || int64(len(body)) == r.ContentLength),
 		maxBytes:    limit,
 	}
+}
+
+func buildHTTPTaintBodyContextWithIngress(cfg *config.Config, req, ingressReq *http.Request, body []byte) *httpTaintBodyContext {
+	bodyCtx := buildHTTPTaintBodyContext(cfg, req, body)
+	if bodyCtx != nil && hasRequestTrailers(ingressReq) {
+		bodyCtx.hasTrailer = true
+	}
+	return bodyCtx
 }
 
 // bufferRequestBodyForTaint reads and re-wraps r.Body up to limit bytes when no

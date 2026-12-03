@@ -34,6 +34,16 @@ func initInterceptTaint(ic *InterceptContext, r *http.Request) {
 	ic.taint = ic.evaluateInterceptRequestTaint(r)
 }
 
+func (ic *InterceptContext) taintProfileName() string {
+	if ic.Profile != "" {
+		return ic.Profile
+	}
+	if ic.Agent != "" && ic.Agent != agentAnonymous {
+		return ic.Agent
+	}
+	return ""
+}
+
 // Tunnels pin their scanner and recorder, while taint policy is loaded for
 // each request and again before send so an intervening reload can revoke it.
 func (ic *InterceptContext) refreshInterceptTaintConfig() {
@@ -44,11 +54,7 @@ func (ic *InterceptContext) refreshInterceptTaintConfig() {
 	if ic.Proxy == nil {
 		return
 	}
-	profile := ic.Profile
-	if profile == "" && ic.Agent != "" && ic.Agent != agentAnonymous {
-		profile = ic.Agent
-	}
-	if live := ic.Proxy.liveAgentConfig(profile); live != nil && live != ic.Config {
+	if live := ic.Proxy.liveAgentConfig(ic.taintProfileName()); live != nil && live != ic.Config {
 		if ic.taintConfigCache == nil {
 			ic.taintConfigCache = &interceptTaintConfigCache{}
 		}
@@ -101,7 +107,7 @@ func admitInterceptTaint(ic *InterceptContext, w http.ResponseWriter, body *[]by
 	if body != nil {
 		bodyBytes = *body
 	}
-	bodyCtx := buildHTTPTaintBodyContext(ic.taintConfig, r, bodyBytes)
+	bodyCtx := buildHTTPTaintBodyContextWithIngress(ic.taintConfig, r, ic.taintIngressReq, bodyBytes)
 	decision := ic.evaluateInterceptRequestTaintWithBody(r, bodyCtx)
 	if ic.taint.Result.Reason == session.TaskPermissionRequired && ic.taint.Task.CurrentTaskID != decision.Task.CurrentTaskID {
 		decision.Result = session.PolicyDecisionResult{Decision: session.PolicyBlock, Reason: session.TaskApprovalStale}
@@ -110,7 +116,7 @@ func admitInterceptTaint(ic *InterceptContext, w http.ResponseWriter, body *[]by
 		ic.taintConfig != nil && (bodyCtx == nil || !bodyCtx.bodyPresent) &&
 		hasCandidateBodyTrustOverride(ic.taintConfig.Taint.TrustOverrides, decision.Risk, decision.ActionRef, decision.LegacyActionRef) {
 		bodyBytes = bufferRequestBodyForTaint(r, body, taintBodyLimit(ic.taintConfig))
-		bodyCtx = buildHTTPTaintBodyContext(ic.taintConfig, r, bodyBytes)
+		bodyCtx = buildHTTPTaintBodyContextWithIngress(ic.taintConfig, r, ic.taintIngressReq, bodyBytes)
 		decision = ic.evaluateInterceptRequestTaintWithBody(r, bodyCtx)
 	}
 	if decision.Result.Reason == session.TaskPermissionRequired {
@@ -222,10 +228,10 @@ func interceptTaskAdmissionCurrent(ic *InterceptContext) bool {
 // intent storage, and otherwise records the decision the request is released
 // under. Approval cannot be requested here: retry through admission.
 func recheckInterceptTaint(ic *InterceptContext, r *http.Request, body []byte) string {
-	if hasHTTPBodyTrustOverrides(ic.taintConfig) || (ic.Proxy != nil && hasHTTPBodyTrustOverrides(ic.Proxy.CurrentConfig())) {
+	if hasHTTPBodyTrustOverrides(ic.taintConfig) || (ic.Proxy != nil && hasHTTPBodyTrustOverrides(ic.Proxy.liveAgentConfig(ic.taintProfileName()))) {
 		ic.refreshInterceptTaintConfig()
 	}
-	bodyCtx := buildHTTPTaintBodyContext(ic.taintConfig, r, body)
+	bodyCtx := buildHTTPTaintBodyContextWithIngress(ic.taintConfig, r, ic.taintIngressReq, body)
 	after := ic.evaluateInterceptRequestTaintWithBody(r, bodyCtx)
 	if after.Result.Reason == session.TaskPermissionRequired && !ic.taintTask.action.Valid() {
 		// Exposure arrived after a clean admission, so the exact action was
