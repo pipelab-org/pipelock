@@ -676,14 +676,18 @@ func TestAfterHostileTaintReloadWarning(t *testing.T) {
 		warn         bool
 	}{
 		{"enable", old, active, true},
+		{"switch to ordinary matcher", active, old, true},
 		{"unchanged", active, active.Clone(), false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var warned bool
 			for _, w := range ValidateReload(tc.old, tc.updated) {
 				if w.Field == "taint.trust_overrides" {
-					if w.Disposition == ReloadWarningDispositionAdvisory || !strings.Contains(w.Message, "after_hostile=true") {
-						t.Fatalf("unexpected warning: %+v", w)
+					if w.Disposition == ReloadWarningDispositionAdvisory {
+						t.Fatalf("unexpected advisory warning: %+v", w)
+					}
+					if enabled := tc.updated.Taint.TrustOverrides[0].AfterHostile; enabled != strings.Contains(w.Message, "after_hostile=true") {
+						t.Fatalf("warning does not describe the updated override: %+v", w)
 					}
 					warned = true
 				}

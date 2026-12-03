@@ -1840,7 +1840,9 @@ func taintOverridesAdded(old, updated []TaintTrustOverride) []string {
 }
 
 func taintOverrideScopeAndFiltersCovered(next, prev TaintTrustOverride) bool {
-	if next.AfterHostile && !prev.AfterHostile {
+	// Ordinary patterns and hostile literal references use different matching
+	// rules, so neither mode proves coverage for the other on reload.
+	if next.AfterHostile != prev.AfterHostile {
 		return false
 	}
 	if next.Scope != prev.Scope {
