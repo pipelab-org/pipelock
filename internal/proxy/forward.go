@@ -2480,10 +2480,11 @@ func (p *Proxy) handleForwardHTTP(w http.ResponseWriter, r *http.Request) {
 		ctx = context.WithValue(ctx, ctxKeyEntropyWarnRoute, forwardEntropyWarnRoute)
 	}
 	ctx = withAllowedSSRFDialScanSnapshot(ctx, sc, r.URL.Hostname(), effectiveURLPort(r.URL), result)
-	// A plain-HTTP send reaches the host just as an intercepted one does, so
-	// record it before forwarding: no value it carries may later mint as an
-	// ID that host issued.
-	p.recordIssuerForwardSent(cfg, agent, clientIP, id.Auth, r, forwardBodyBytes)
+	// Record the request before forwarding so a value it carries cannot later
+	// mint as a server-issued ID. Deferred taint admission records at release.
+	if !forwardDeferredBodyOverride {
+		p.recordIssuerForwardSent(cfg, agent, clientIP, id.Auth, r, forwardBodyBytes)
+	}
 	outReq := r.Clone(ctx)
 	outReq.RequestURI = "" // required for http.Client
 	// The URL authority is the value policy admitted. Never propagate a
@@ -2868,6 +2869,13 @@ func (p *Proxy) handleForwardHTTP(w http.ResponseWriter, r *http.Request) {
 			blockInfoFor(blockreason.QueryEntropy, issuerQueryReplayStaleLayer).WithRequestID(requestID),
 			"blocked: query replay evidence revoked before send", http.StatusForbidden)
 		return
+	}
+	if forwardDeferredBodyOverride {
+		issuerBody := forwardBodyBytes
+		if issuerBody == nil {
+			issuerBody = retainedRequestBody(outReq, taintBodyLimit(cfg))
+		}
+		p.recordIssuerForwardSent(cfg, agent, clientIP, id.Auth, outReq, issuerBody)
 	}
 	resp, err := replay.forwardClient(p.client).Do(outReq)
 	p.confirmObservedEffect(r.Context(), forwardAllowReceipt, upstreamEffect, resp != nil)

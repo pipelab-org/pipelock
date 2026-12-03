@@ -669,6 +669,8 @@ func TestForwardTaint_BodyConstrainedOverridesParity(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			p, _, rec, _, _ := newTaintInterceptFixture(t, func(cfg *config.Config) {
 				cfg.ForwardProxy.Enabled = true
+				cfg.DefaultAgentIdentity = "reader"
+				cfg.BindDefaultAgentIdentity = true
 				cfg.RequestBodyScanning.Enabled = bodyScanEnabled
 				cfg.RequestBodyScanning.MaxBodyBytes = 64 * 1024
 				cfg.Taint.Enabled = true
@@ -697,6 +699,9 @@ func TestForwardTaint_BodyConstrainedOverridesParity(t *testing.T) {
 					},
 				}
 			})
+			WithTaintRecorder(rec)(p)
+			issuerHistory := newIssuerQueryStore()
+			p.issuerCookieRuntime.Store(&issuerCookieRuntime{cfg: p.CurrentConfig(), query: issuerHistory})
 			receipts := newReceiptProxyHelperWithMetrics(t, p.metrics)
 			receipts.emitSessionOpen(t)
 			p.receiptEmitterPtr.Store(receipts.emitter)
@@ -717,27 +722,43 @@ func TestForwardTaint_BodyConstrainedOverridesParity(t *testing.T) {
 
 			taintTransportExposure(t, rec, p.CurrentConfig(), session.TaintExternalUntrusted)
 
+			var issuerSessionKey string
 			send := func(target, body string) *httptest.ResponseRecorder {
 				req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, target, strings.NewReader(body))
 				req.RemoteAddr = net.JoinHostPort(testLoopbackIP, "43211")
 				req.Header.Set("Content-Type", "application/json")
+				_, actor := p.resolveAgentFromRequest(req)
+				issuerSessionKey = sessionKeyFor(p.CurrentConfig(), actor.Name, testLoopbackIP, actor.Auth)
 				w := httptest.NewRecorder()
 				p.handleForwardHTTP(w, req)
 				return w
 			}
 
-			// Read-only GraphQL query allowed
+			// A refused request never reaches the upstream or its sent history.
 			before := upstreamCalls.Load()
+			if w := send("https://api.vendor.example/api/graphql", `{"query":"mutation { invoiceCreate { id } }"}`); w.Code != http.StatusForbidden || upstreamCalls.Load() != before {
+				t.Fatalf("forward graphql mutation: status=%d calls=%d resp=%q, want 403/0", w.Code, upstreamCalls.Load()-before, w.Body.String())
+			}
+			issuerHistory.mu.Lock()
+			hasDeniedHistory := len(issuerHistory.history) != 0
+			issuerHistory.mu.Unlock()
+			if hasDeniedHistory {
+				t.Fatal("refused request created issuer sent history")
+			}
+
+			// Read-only GraphQL query allowed
 			qBody := `{"query":"query { jobs { totalCount } }"}`
 			if w := send("https://api.vendor.example/api/graphql", qBody); w.Code != http.StatusOK || upstreamCalls.Load() != before+1 || lastBody != qBody {
 				t.Fatalf("forward graphql query: status=%d calls=%d body=%q resp=%q", w.Code, upstreamCalls.Load()-before, lastBody, w.Body.String())
 			}
 			assertVerifiedTaintOverrideReceipt(t, receipts, "taint_trust_override")
-
-			// GraphQL mutation blocked 403
-			before = upstreamCalls.Load()
-			if w := send("https://api.vendor.example/api/graphql", `{"query":"mutation { invoiceCreate { id } }"}`); w.Code != http.StatusForbidden || upstreamCalls.Load() != before {
-				t.Fatalf("forward graphql mutation: status=%d calls=%d resp=%q, want 403/0", w.Code, upstreamCalls.Load()-before, w.Body.String())
+			issuerTarget := mustParseURL(t, "https://api.vendor.example/api/graphql")
+			issuerHistory.mu.Lock()
+			bucket := issuerHistory.idDestinationLocked(issuerSessionKey, issuerTarget)
+			hasCompleteHistory := bucket != nil && bucket.block == issuerHistoryComplete
+			issuerHistory.mu.Unlock()
+			if !hasCompleteHistory {
+				t.Fatal("forwarded request did not record complete issuer sent history")
 			}
 
 			// Pinned channel allowed
