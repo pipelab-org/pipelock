@@ -1149,4 +1149,21 @@ func TestAfterHostileOverrideDefaultPortUserinfoAndBelowHostileReload(t *testing
 	if p.afterHostileOverrideCurrent(belowHostile) {
 		t.Fatal("expected revoked below-hostile after_hostile override to fail live config check")
 	}
+
+	// Explicit default-port action_match still matches default-port HTTPS.
+	explicitPortCfg := cfg.Clone()
+	explicitPortCfg.Taint.TrustOverrides[0].ActionMatch = "publish:post:https://api.vendor.example:443/v1/responses"
+	if got := evaluateHTTPTaskTaint(explicitPortCfg, hostileRec, http.MethodPost, defaultPortURL, true, task); got.Result.Reason != session.TaintTrustOverrideAfterHostile {
+		t.Fatalf("explicit :443 action_match = %+v, want %s", got.Result, session.TaintTrustOverrideAfterHostile)
+	}
+
+	// Clean-session request already allowed by matrix must not flag AfterHostileOverride.
+	cleanRec := &SessionState{}
+	cleanDecision := evaluateHTTPTaskTaint(cfg, cleanRec, http.MethodPost, defaultPortURL, true, task)
+	if cleanDecision.Result.Decision != session.PolicyAllow || cleanDecision.AfterHostileOverride {
+		t.Fatalf("clean-session decision = %+v, want allow without AfterHostileOverride", cleanDecision)
+	}
+	if !p.afterHostileOverrideCurrent(cleanDecision) {
+		t.Fatal("expected clean-session decision to stay valid after override removal")
+	}
 }

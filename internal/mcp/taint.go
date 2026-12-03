@@ -194,6 +194,8 @@ func evaluateMCPTaskTaint(opts MCPProxyOpts, toolName, argsJSON string, action s
 			Reason:   "taint_trust_override",
 		}
 	} else if decision.Risk.Level < session.TaintExternalHostile &&
+		decision.Result.Decision != session.PolicyAllow &&
+		decision.Result.Decision != session.PolicyWarn &&
 		decision.ActionClass != session.ActionClassSecret &&
 		decision.ActionClass != session.ActionClassExec &&
 		mcpExactOverrideRef(taintCfg, toolName, argsJSON) != "" {

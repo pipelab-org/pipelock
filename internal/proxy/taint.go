@@ -470,10 +470,12 @@ func evaluateHTTPActionTaint(cfg *config.Config, rec session.Recorder, method st
 	afterHostileRef := httpAfterHostileActionRef(decision.ActionClass, method, parsedURL)
 	switch decision.Result.Reason {
 	case session.TaskPermissionRequired:
-		if afterHostileEligible && cfg.Taint.AllowsActionAfterHostile(afterHostileRef, time.Now()) {
-			decision.Result = session.PolicyDecisionResult{Decision: session.PolicyAllow, Reason: session.TaintTrustOverrideAfterHostile}
-			decision.AfterHostileOverride = true
-			decision.AfterHostileRef = afterHostileRef
+		if afterHostileEligible {
+			if matchedRef, ok := matchAfterHostileHTTPAction(cfg, afterHostileRef, decision.ActionRef, time.Now()); ok {
+				decision.Result = session.PolicyDecisionResult{Decision: session.PolicyAllow, Reason: session.TaintTrustOverrideAfterHostile}
+				decision.AfterHostileOverride = true
+				decision.AfterHostileRef = matchedRef
+			}
 		}
 		return decision
 	case session.TaskPermissionGranted:
@@ -488,10 +490,15 @@ func evaluateHTTPActionTaint(cfg *config.Config, rec session.Recorder, method st
 	}
 	if trustOverrideApplies(cfg.Taint.TrustOverrides, decision.Risk, decision.ActionRef) {
 		decision.Result = session.PolicyDecisionResult{Decision: session.PolicyAllow, Reason: "taint_trust_override"}
-	} else if afterHostileEligible && decision.Risk.Level < session.TaintExternalHostile && cfg.Taint.AllowsActionAfterHostile(afterHostileRef, time.Now()) {
-		decision.Result = session.PolicyDecisionResult{Decision: session.PolicyAllow, Reason: "taint_trust_override"}
-		decision.AfterHostileOverride = true
-		decision.AfterHostileRef = afterHostileRef
+	} else if afterHostileEligible &&
+		decision.Risk.Level < session.TaintExternalHostile &&
+		decision.Result.Decision != session.PolicyAllow &&
+		decision.Result.Decision != session.PolicyWarn {
+		if matchedRef, ok := matchAfterHostileHTTPAction(cfg, afterHostileRef, decision.ActionRef, time.Now()); ok {
+			decision.Result = session.PolicyDecisionResult{Decision: session.PolicyAllow, Reason: "taint_trust_override"}
+			decision.AfterHostileOverride = true
+			decision.AfterHostileRef = matchedRef
+		}
 	}
 	return decision
 }
@@ -547,6 +554,16 @@ func forwardTaskAdmissionCurrent(rec session.Recorder, task forwardTaskAction, d
 	}
 	_, current, matched := state.TaskPolicySnapshot(task.subject, task.action)
 	return current.CurrentTaskID == decision.Task.CurrentTaskID && (decision.Result.Reason != session.TaskPermissionGranted || matched)
+}
+
+func matchAfterHostileHTTPAction(cfg *config.Config, canonicalRef, rawRef string, now time.Time) (string, bool) {
+	if cfg.Taint.AllowsActionAfterHostile(canonicalRef, now) {
+		return canonicalRef, true
+	}
+	if rawRef != "" && rawRef != canonicalRef && cfg.Taint.AllowsActionAfterHostile(rawRef, now) {
+		return rawRef, true
+	}
+	return "", false
 }
 
 func httpAfterHostileActionRef(action session.ActionClass, method string, parsedURL *url.URL) string {

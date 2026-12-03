@@ -1431,4 +1431,19 @@ func TestMCPAfterHostileOverrideExcludesSecretExecAndRedirectBelowHostile(t *tes
 	if reason := mcpTaskReleaseRefusal(opts, writeFrame, admitted, false); !strings.HasPrefix(reason, session.TaskApprovalStale) {
 		t.Fatalf("below-hostile revoked release = %q, want %s", reason, session.TaskApprovalStale)
 	}
+
+	// A clean session does not need the override, so matching it must not flag
+	// AfterHostileOverride or break a tool-policy redirect.
+	cleanCfg := config.Defaults()
+	cleanCfg.Taint.TrustOverrides = []config.TaintTrustOverride{{
+		Scope: "action", AfterHostile: true, ActionMatch: "mcp:write_file:/repo/config.yml", ExpiresAt: time.Now().Add(time.Hour),
+	}}
+	cleanOpts := MCPProxyOpts{Rec: &listenerDiagnosisRecorder{}, TaintCfg: &cleanCfg.Taint}
+	cleanAdmitted := evaluateMCPTaskTaint(cleanOpts, "write_file", mcpFrameCallableArgs(writeFrame), mcpTaskAction(cleanOpts, writeFrame))
+	if cleanAdmitted.Result.Decision != session.PolicyAllow || cleanAdmitted.AfterHostileOverride {
+		t.Fatalf("clean-session write = %+v, want allow without AfterHostileOverride", cleanAdmitted)
+	}
+	if reason := mcpTaskReleaseRefusal(cleanOpts, writeFrame, cleanAdmitted, true); reason != "" {
+		t.Fatalf("clean-session redirected release = %q, want allow", reason)
+	}
 }
