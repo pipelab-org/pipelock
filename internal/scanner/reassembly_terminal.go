@@ -584,6 +584,8 @@ func assembledLayer(p *reassemblyPlan, text string, budget *assembledBudget, ski
 	if budget.memo != nil {
 		grammarCache.receipt = budget.memo.receiptDecodes
 	}
+	var predecoded [5][8]assembledPredecodedLane
+	usePredecode := len(text) <= maxAssembledPredecodeBytes && !disableAssembledPredecodeForTest
 	for codec := range reassemblyCodecs {
 		if budget.stopped {
 			scan.result.stopped = true
@@ -649,8 +651,18 @@ func assembledLayer(p *reassemblyPlan, text string, budget *assembledBudget, ski
 					if budget.decoderOnly && !p.assembled.decoderAllowed[shape.id] || scan.checked[codec] != nil && scan.checked[codec][shape.id]&(uint8(1)<<uint(phase)) != 0 {
 						continue
 					}
-					if (symbols-phase)*c.width >= 8 && shape.pair(codec, phase, symbols, previous, v) && shape.run(text, codec, phase, symbols, rawEnd, &grammarCache) {
-						cue(phase, shape.id, nil)
+					if (symbols-phase)*c.width >= 8 && shape.pair(codec, phase, symbols, previous, v) {
+						var matched bool
+						if usePredecode {
+							pl := &predecoded[codec][phase]
+							pl.init(text, codec, phase)
+							matched = shape.runPredecoded(pl, assembledPosition{codec, phase, symbols, rawEnd}, &grammarCache)
+						} else {
+							matched = shape.run(text, codec, phase, symbols, rawEnd, &grammarCache)
+						}
+						if matched {
+							cue(phase, shape.id, nil)
+						}
 					}
 				}
 			}

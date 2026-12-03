@@ -75,6 +75,25 @@ func TestReceiptDetectorCacheBinding(t *testing.T) {
 	}
 }
 
+func TestReceiptScannerCacheIsContentAuthority(t *testing.T) {
+	cfg := config.Defaults()
+	cfg.DLP.ScanEnv = false
+	sc := scanner.MustNew(cfg)
+	t.Cleanup(sc.Close)
+	rec, err := NewWithScanner(Config{Enabled: true, Dir: t.TempDir(), Redact: true}, sc, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = rec.Close() })
+	if rec.contentCache == nil || rec.contentDetector != nil {
+		t.Fatal("scanner-backed receipt scans must use the cache as their authority")
+	}
+	_, content, err := rec.ScanReceiptContent(t.Context(), outerTestProducer, []byte(`{"sig":"generated","note":"ordinary"}`))
+	if err != nil || content == nil {
+		t.Fatalf("scan: content=%v err=%v", content, err)
+	}
+}
+
 func TestReceiptContentBoundsConcurrentInspection(t *testing.T) {
 	sc := scanner.MustNew(config.Defaults())
 	t.Cleanup(sc.Close)

@@ -2157,10 +2157,19 @@ func NewWithScanner(cfg Config, sc *scanner.Scanner, key ed25519.PrivateKey) (*R
 			return nil, err
 		}
 		r.contentCache = cached
-		r.contentDetector = cached.Detect
+		r.contentDetector = nil
 		r.contentScanSlots = make(chan struct{}, runtime.GOMAXPROCS(0))
 	}
 	return r, nil
+}
+
+// ReceiptDetector returns the detector this recorder applies to receipt
+// content, or nil when receipt redaction is disabled.
+func (r *Recorder) ReceiptContentCache() *receiptcontent.CachedDetector {
+	if r == nil || r.nop || !r.cfg.Redact {
+		return nil
+	}
+	return r.contentCache
 }
 
 // ImmutableReceiptRedactor returns the recorder's redactor only when its

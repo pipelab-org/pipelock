@@ -146,15 +146,41 @@ func ApplyReceiptCardPolicy(text string, result TextDLPResult) TextDLPResult {
 	return result
 }
 
+func mayContainStrictReceiptCardASCII(text string) bool {
+	digits := 0
+	hasBackslash := false
+	for i := range len(text) {
+		b := text[i]
+		if b >= utf8.RuneSelf {
+			return true
+		}
+		if b >= '0' && b <= '9' {
+			digits++
+			if digits >= carddlp.MinDigits {
+				return true
+			}
+		} else if b == '\\' {
+			hasBackslash = true
+		}
+	}
+	return hasBackslash && strings.Contains(text, `\u`) && receiptCardJSONCandidate(text)
+}
+
 func strictReceiptCardMatch(text, encoding string) (TextDLPMatch, bool) {
-	text = normalize.ForCardText(text)
+	if !mayContainStrictReceiptCardASCII(text) {
+		return TextDLPMatch{}, false
+	}
+	return strictReceiptCardMatchNormalized(normalize.ForCardText(text), encoding)
+}
+
+func strictReceiptCardMatchNormalized(text, encoding string) (TextDLPMatch, bool) {
 	var candidate carddlp.Candidate
-	found := carddlp.VisitStrict(text, func(c carddlp.Candidate) bool { candidate = c; return true })
+	found := carddlp.VisitStrictNormalized(text, func(c carddlp.Candidate) bool { candidate = c; return true })
 	fromJSON := false
 	if !found && receiptCardJSONCandidate(text) && json.Valid([]byte(text)) {
 		for _, atom := range extract.AllStringsFromJSONOrderedResult(json.RawMessage(text)).Atoms {
 			view := normalize.ForCardText(atom.Text)
-			if carddlp.VisitStrict(view, func(c carddlp.Candidate) bool { candidate = c; return true }) {
+			if carddlp.VisitStrictNormalized(view, func(c carddlp.Candidate) bool { candidate = c; return true }) {
 				text = view
 				found = true
 				fromJSON = true
