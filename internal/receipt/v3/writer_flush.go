@@ -52,6 +52,14 @@ func (w *StreamWriter) waitTicket(ticket *writeTicket) error {
 	return ticket.err
 }
 
+// waitTicketReleased is for callers that do no more work under the gate.
+// Closing done publishes the final ticket disposition to its reader.
+func (w *StreamWriter) waitTicketReleased(ticket *writeTicket, held *bool) error {
+	w.releaseHeld(held)
+	<-ticket.done
+	return ticket.err
+}
+
 // wakeFlush is edge-triggered. The flusher checks the queues again under the
 // gate each time it wakes or completes a Sync.
 func (w *StreamWriter) wakeFlush() {

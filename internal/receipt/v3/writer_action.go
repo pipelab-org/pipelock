@@ -12,6 +12,8 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/receiptcontent"
 )
 
+var errWriterBatchLimit = errors.New("receipt admission batch exceeds the segment limit")
+
 const (
 	phaseDecision   = "decision"
 	phaseHold       = "hold"
@@ -64,6 +66,18 @@ func (w *StreamWriter) writeAction(ctx context.Context, action Action, policy Po
 	if !actionShape(action, w.open.Coverage.ReceiptsRequired) {
 		return errors.New("receipt action does not match its effect phase")
 	}
+	if err := w.waitForAppend(ctx, &held); err != nil {
+		return err
+	}
+	w.releaseHeld(&held)
+	prepared, err := w.prepareAction(ctx, action)
+	if err != nil {
+		return w.preparationError(ctx, err)
+	}
+	if err := w.acquire(ctx); err != nil {
+		return err
+	}
+	held = true
 	if err := w.prepareAppend(ctx, 1, &held); err != nil {
 		return err
 	}
@@ -95,13 +109,13 @@ func (w *StreamWriter) writeAction(ctx context.Context, action Action, policy Po
 		pendingAction.Attempt = &attempt
 	}
 	ticket := newWriteTicket(ctx, []Action{pendingAction}, mode)
-	if err := w.appendRecord(ctx, kindAction, action, ticket, &held); err != nil {
+	if err := w.appendRecord(ctx, kindAction, prepared, ticket, &held); err != nil {
 		return err
 	}
 	if mode == writeObserved {
 		return nil
 	}
-	return w.waitTicket(ticket)
+	return w.waitTicketReleased(ticket, &held)
 }
 
 // WriteAdmissionBatch reserves consecutive positions for the intents and
@@ -132,29 +146,67 @@ func (w *StreamWriter) WriteAdmissionBatch(ctx context.Context, actions []Action
 		action.Policy = policy.ActionPolicy()
 		batch = append(batch, action)
 	}
+	if err := w.waitForAppend(ctx, &held); err != nil {
+		return err
+	}
+	remaining := w.fileBytes - maxLineBytes
+	w.releaseHeld(&held)
+	prepared := make([]scannedAction, 0, len(batch))
+	for _, action := range batch {
+		body, err := w.prepareAction(ctx, action)
+		if err != nil {
+			return w.preparationError(ctx, err)
+		}
+		// Body bytes are a lower bound on the final signed wire size. Stop
+		// retaining and scanning more actions once even that cannot fit.
+		if len(body.detail) > remaining {
+			return w.preparationError(ctx, errWriterBatchLimit)
+		}
+		remaining -= len(body.detail)
+		prepared = append(prepared, body)
+	}
+	if err := w.acquire(ctx); err != nil {
+		return err
+	}
+	held = true
 	if err := w.prepareAppend(ctx, int64(len(batch)), &held); err != nil {
 		return err
 	}
 	ticket := newWriteTicket(ctx, batch, writeConfirmed)
-	if err := w.appendBatch(ctx, ticket, &held); err != nil {
+	if err := w.appendBatch(ctx, ticket, prepared, &held); err != nil {
 		return err
 	}
-	return w.waitTicket(ticket)
+	return w.waitTicketReleased(ticket, &held)
 }
 
-func (w *StreamWriter) appendBatch(ctx context.Context, ticket *writeTicket, held *bool) error {
+// preparationError uses the same recovery barrier as append. A scan failure
+// must not let optional admission return before an active recovery settles.
+func (w *StreamWriter) preparationError(ctx context.Context, cause error) error {
+	if err := w.acquire(ctx); err != nil {
+		return errors.Join(cause, err)
+	}
+	held := true
+	defer w.releaseHeld(&held)
+	state := w.waitForAppend(ctx, &held)
+	if errors.Is(cause, errWriterClosed) && state != nil {
+		return state
+	}
+	return errors.Join(cause, state)
+}
+
+func (w *StreamWriter) appendBatch(ctx context.Context, ticket *writeTicket, prepared []scannedAction, held *bool) error {
 	for {
 		before := w.active.appended
 		tip := before
 		var batch []byte
-		for _, action := range ticket.actions {
+		for _, action := range prepared {
 			tip.Seq++
 			line, pos, err := w.encode(ctx, w.common(kindAction, w.active.id, tip.Record, tip.Seq), action)
 			if err != nil {
 				return err
 			}
 			if len(line) > w.fileBytes-maxLineBytes-len(batch) {
-				return errors.New("receipt admission batch exceeds the segment limit")
+				return errWriterBatchLimit
 			}
 			batch = append(batch, line...)
 			tip.Record = pos
