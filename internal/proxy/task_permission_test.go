@@ -1155,15 +1155,20 @@ func TestAfterHostileOverrideDefaultPortUserinfoAndBelowHostileReload(t *testing
 	// admitted request valid while removing both still fails closed.
 	explicitPortCfg := cfg.Clone()
 	explicitPortCfg.Taint.TrustOverrides[0].ActionMatch = "publish:post:https://api.vendor.example:443/v1/responses"
-	if got := evaluateHTTPTaskTaint(explicitPortCfg, hostileRec, http.MethodPost, defaultPortURL, true, task); got.Result.Reason != session.TaintTrustOverrideAfterHostile {
-		t.Fatalf("explicit :443 action_match = %+v, want %s", got.Result, session.TaintTrustOverrideAfterHostile)
+	explicitAdmitted := evaluateHTTPTaskTaint(explicitPortCfg, hostileRec, http.MethodPost, defaultPortURL, true, task)
+	if explicitAdmitted.Result.Reason != session.TaintTrustOverrideAfterHostile {
+		t.Fatalf("explicit :443 action_match = %+v, want %s", explicitAdmitted.Result, session.TaintTrustOverrideAfterHostile)
+	}
+	p.cfgPtr.Store(cfg)
+	if !p.afterHostileOverrideCurrent(explicitAdmitted) {
+		t.Fatal("expected live canonical override to satisfy explicit :443 admission after reload")
 	}
 	p.cfgPtr.Store(explicitPortCfg)
 	if !p.afterHostileOverrideCurrent(belowHostile) {
 		t.Fatal("expected live explicit :443 override to satisfy canonical admission after reload")
 	}
 	p.cfgPtr.Store(updated)
-	if p.afterHostileOverrideCurrent(belowHostile) {
+	if p.afterHostileOverrideCurrent(belowHostile) || p.afterHostileOverrideCurrent(explicitAdmitted) {
 		t.Fatal("expected removing both canonical and explicit :443 overrides to fail live check")
 	}
 

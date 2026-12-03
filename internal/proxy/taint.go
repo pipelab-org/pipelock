@@ -470,12 +470,10 @@ func evaluateHTTPActionTaint(cfg *config.Config, rec session.Recorder, method st
 	afterHostileRef := httpAfterHostileActionRef(decision.ActionClass, method, parsedURL)
 	switch decision.Result.Reason {
 	case session.TaskPermissionRequired:
-		if afterHostileEligible {
-			if matchedRef, ok := matchAfterHostileHTTPAction(cfg, afterHostileRef, decision.ActionRef, time.Now()); ok {
-				decision.Result = session.PolicyDecisionResult{Decision: session.PolicyAllow, Reason: session.TaintTrustOverrideAfterHostile}
-				decision.AfterHostileOverride = true
-				decision.AfterHostileRef = matchedRef
-			}
+		if afterHostileEligible && matchAfterHostileHTTPAction(cfg, afterHostileRef, decision.ActionRef, time.Now()) {
+			decision.Result = session.PolicyDecisionResult{Decision: session.PolicyAllow, Reason: session.TaintTrustOverrideAfterHostile}
+			decision.AfterHostileOverride = true
+			decision.AfterHostileRef = afterHostileRef
 		}
 		return decision
 	case session.TaskPermissionGranted:
@@ -493,12 +491,11 @@ func evaluateHTTPActionTaint(cfg *config.Config, rec session.Recorder, method st
 	} else if afterHostileEligible &&
 		decision.Risk.Level < session.TaintExternalHostile &&
 		decision.Result.Decision != session.PolicyAllow &&
-		decision.Result.Decision != session.PolicyWarn {
-		if matchedRef, ok := matchAfterHostileHTTPAction(cfg, afterHostileRef, decision.ActionRef, time.Now()); ok {
-			decision.Result = session.PolicyDecisionResult{Decision: session.PolicyAllow, Reason: "taint_trust_override"}
-			decision.AfterHostileOverride = true
-			decision.AfterHostileRef = matchedRef
-		}
+		decision.Result.Decision != session.PolicyWarn &&
+		matchAfterHostileHTTPAction(cfg, afterHostileRef, decision.ActionRef, time.Now()) {
+		decision.Result = session.PolicyDecisionResult{Decision: session.PolicyAllow, Reason: "taint_trust_override"}
+		decision.AfterHostileOverride = true
+		decision.AfterHostileRef = afterHostileRef
 	}
 	return decision
 }
@@ -556,14 +553,11 @@ func forwardTaskAdmissionCurrent(rec session.Recorder, task forwardTaskAction, d
 	return current.CurrentTaskID == decision.Task.CurrentTaskID && (decision.Result.Reason != session.TaskPermissionGranted || matched)
 }
 
-func matchAfterHostileHTTPAction(cfg *config.Config, canonicalRef, rawRef string, now time.Time) (string, bool) {
+func matchAfterHostileHTTPAction(cfg *config.Config, canonicalRef, rawRef string, now time.Time) bool {
 	if cfg.Taint.AllowsActionAfterHostile(canonicalRef, now) {
-		return canonicalRef, true
+		return true
 	}
-	if rawRef != "" && rawRef != canonicalRef && cfg.Taint.AllowsActionAfterHostile(rawRef, now) {
-		return rawRef, true
-	}
-	return "", false
+	return rawRef != "" && rawRef != canonicalRef && cfg.Taint.AllowsActionAfterHostile(rawRef, now)
 }
 
 func httpAfterHostileActionRef(action session.ActionClass, method string, parsedURL *url.URL) string {
@@ -779,8 +773,7 @@ func (p *Proxy) afterHostileOverrideCurrent(d taintDecision) bool {
 	if canonicalRef == "" {
 		canonicalRef = d.ActionRef
 	}
-	_, ok := matchAfterHostileHTTPAction(cfg, canonicalRef, d.ActionRef, time.Now())
-	return ok
+	return matchAfterHostileHTTPAction(cfg, canonicalRef, d.ActionRef, time.Now())
 }
 
 func (d taintDecision) auditDecision() audit.TaintDecision {
