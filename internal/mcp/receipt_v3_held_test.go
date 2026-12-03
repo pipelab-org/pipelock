@@ -309,6 +309,7 @@ func TestMCPV3HeldAncestryWitnesses(t *testing.T) {
 			defer cancel()
 			sends := make(chan string, 2)
 			parentMaySend := make(chan struct{})
+			parentResolved := make(chan struct{})
 			allowParentSend := sync.OnceFunc(func() { close(parentMaySend) })
 			defer allowParentSend()
 			// The simulated peer records only actual send calls, independently of the
@@ -347,7 +348,21 @@ func TestMCPV3HeldAncestryWitnesses(t *testing.T) {
 				}
 			}
 			for _, id := range []string{"parent", "child"} {
-				if err := manager.Hold(v3ManagerAction(opts, id, resolve(id))); err != nil {
+				held := v3ManagerAction(opts, id, resolve(id))
+				if id == "child" && tc.failedPhase == "correction" {
+					// Isolate correction recovery. A concurrent child append could
+					// leave an unconfirmed tail when the correction retires the stream.
+					confirm := held.Receipt.ConfirmResolution
+					held.Receipt.ConfirmResolution = func(ctx context.Context, res deferred.Resolution) (string, error) {
+						select {
+						case <-parentResolved:
+							return confirm(ctx, res)
+						case <-ctx.Done():
+							return "", ctx.Err()
+						}
+					}
+				}
+				if err := manager.Hold(held); err != nil {
 					t.Fatal(err)
 				}
 			}
@@ -363,6 +378,7 @@ func TestMCPV3HeldAncestryWitnesses(t *testing.T) {
 			}
 			parent := make(chan heldResolveResult, 1)
 			go func() {
+				defer close(parentResolved)
 				decision, err := manager.ResolveApprovalResultContext(ctx, "parent", decision, deferred.SourceOperator)
 				parent <- heldResolveResult{decision: decision, err: err}
 			}()
