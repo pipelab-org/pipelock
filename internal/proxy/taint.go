@@ -423,10 +423,14 @@ func transportHandshakeHost(u *url.URL) string {
 }
 
 func evaluateHTTPTaskTaint(cfg *config.Config, rec session.Recorder, method string, parsedURL *url.URL, body bool, task *forwardTaskAction) taintDecision {
-	return classifyHTTPTaskTaint(cfg, rec, method, parsedURL, body, task, false)
+	return classifyHTTPTaskTaintWithBody(cfg, rec, method, parsedURL, body, task, false, nil)
 }
 
-func classifyHTTPTaskTaint(cfg *config.Config, rec session.Recorder, method string, parsedURL *url.URL, body bool, task *forwardTaskAction, confirmedSlackQuery bool) taintDecision {
+func evaluateHTTPTaskTaintWithBody(cfg *config.Config, rec session.Recorder, method string, parsedURL *url.URL, body bool, task *forwardTaskAction, bodyCtx *httpTaintBodyContext) taintDecision {
+	return classifyHTTPTaskTaintWithBody(cfg, rec, method, parsedURL, body, task, false, bodyCtx)
+}
+
+func classifyHTTPTaskTaintWithBody(cfg *config.Config, rec session.Recorder, method string, parsedURL *url.URL, body bool, task *forwardTaskAction, confirmedSlackQuery bool, bodyCtx *httpTaintBodyContext) taintDecision {
 	decision := taintDecision{
 		ActionClass: session.ActionClassRead,
 		Sensitivity: session.SensitivityNormal,
@@ -482,7 +486,7 @@ func classifyHTTPTaskTaint(cfg *config.Config, rec session.Recorder, method stri
 			return decision
 		}
 	}
-	if trustOverrideApplies(cfg.Taint.TrustOverrides, decision.Risk, decision.ActionRef) {
+	if trustOverrideAppliesWithBody(cfg.Taint.TrustOverrides, decision.Risk, decision.ActionRef, bodyCtx) {
 		decision.Result = session.PolicyDecisionResult{Decision: session.PolicyAllow, Reason: "taint_trust_override"}
 	}
 	return decision
@@ -547,6 +551,8 @@ func httpActionRef(action session.ActionClass, method string, parsedURL *url.URL
 	if parsedURL == nil {
 		return fmt.Sprintf("%s:%s", actionName, methodName)
 	}
+	scheme := strings.ToLower(parsedURL.Scheme)
+	host := canonicalActionRefHost(scheme, parsedURL)
 	requestURI := parsedURL.RequestURI()
 	if requestURI == "" {
 		requestURI = "/"
@@ -555,13 +561,33 @@ func httpActionRef(action session.ActionClass, method string, parsedURL *url.URL
 		"%s:%s:%s://%s%s",
 		actionName,
 		methodName,
-		strings.ToLower(parsedURL.Scheme),
-		strings.ToLower(parsedURL.Host),
+		scheme,
+		host,
 		requestURI,
 	)
 }
 
+// canonicalActionRefHost strips the redundant default port (:443 for https,
+// :80 for http) so TLS-intercepted URLs (which carry :443 from CONNECT) match
+// the same action_match expressions as forward-proxy URLs. Non-default ports
+// are preserved verbatim.
+func canonicalActionRefHost(scheme string, u *url.URL) string {
+	port := u.Port()
+	if (scheme == "https" && port == "443") || (scheme == "http" && port == "80") {
+		hostname := strings.ToLower(u.Hostname())
+		if strings.Contains(hostname, ":") {
+			return "[" + hostname + "]"
+		}
+		return hostname
+	}
+	return strings.ToLower(u.Host)
+}
+
 func trustOverrideApplies(overrides []config.TaintTrustOverride, risk session.SessionRisk, actionRef string) bool {
+	return trustOverrideAppliesWithBody(overrides, risk, actionRef, nil)
+}
+
+func trustOverrideAppliesWithBody(overrides []config.TaintTrustOverride, risk session.SessionRisk, actionRef string, bodyCtx *httpTaintBodyContext) bool {
 	now := time.Now().UTC()
 	for _, override := range overrides {
 		if !override.ExpiresAt.IsZero() && override.ExpiresAt.Before(now) {
@@ -570,7 +596,26 @@ func trustOverrideApplies(overrides []config.TaintTrustOverride, risk session.Se
 		if !overrideMatches(override, risk, actionRef) {
 			continue
 		}
+		if !taintOverrideBodyMatches(override, bodyCtx) {
+			continue
+		}
 		return true
+	}
+	return false
+}
+
+func hasCandidateBodyTrustOverride(overrides []config.TaintTrustOverride, risk session.SessionRisk, actionRef string) bool {
+	now := time.Now().UTC()
+	for _, override := range overrides {
+		if !override.HasHTTPBodyConstraints() {
+			continue
+		}
+		if !override.ExpiresAt.IsZero() && override.ExpiresAt.Before(now) {
+			continue
+		}
+		if overrideMatches(override, risk, actionRef) {
+			return true
+		}
 	}
 	return false
 }
@@ -671,13 +716,14 @@ type taintAdmission struct {
 // approval of this exact action still covers it); or a task change for an
 // admission bound to its task. Approval cannot be requested at this point.
 func forwardPreSendTaintRecheck(cfg *config.Config, rec session.Recorder, outReq *http.Request, body []byte, task *forwardTaskAction, admission taintAdmission) (taintDecision, string) {
-	after := evaluateHTTPTaskTaint(cfg, rec, outReq.Method, outReq.URL, requestHasBody(outReq), task)
+	bodyCtx := buildHTTPTaintBodyContext(cfg, outReq, body)
+	after := evaluateHTTPTaskTaintWithBody(cfg, rec, outReq.Method, outReq.URL, requestHasBody(outReq), task, bodyCtx)
 	if after.Result.Reason == session.TaskPermissionRequired && !task.action.Valid() {
 		// Exposure arrived after admission, so the exact action was never
 		// bound. Bind it now so an existing exact grant can still match; an
 		// unbuffered body yields no action and stays refused.
 		task.action = task.lateRequestTaskAction(outReq, body, taskActionBodyLimit(cfg))
-		after = evaluateHTTPTaskTaint(cfg, rec, outReq.Method, outReq.URL, requestHasBody(outReq), task)
+		after = evaluateHTTPTaskTaintWithBody(cfg, rec, outReq.Method, outReq.URL, requestHasBody(outReq), task, bodyCtx)
 	}
 	return after, taskTaintRecheckReason(admission.decision, after, admission.reauthorized)
 }

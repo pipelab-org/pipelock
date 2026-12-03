@@ -1602,7 +1602,10 @@ func (p *Proxy) handleForwardHTTP(w http.ResponseWriter, r *http.Request) {
 		gitPushObserved = observed
 	}
 
-	if forwardTaint.Result.Reason != session.TaskPermissionRequired &&
+	forwardDeferredBodyOverride := forwardTaint.Result.Decision == session.PolicyAsk &&
+		forwardTaint.Result.Reason != session.TaskPermissionRequired &&
+		hasCandidateBodyTrustOverride(cfg.Taint.TrustOverrides, forwardTaint.Risk, forwardTaint.ActionRef)
+	if forwardTaint.Result.Reason != session.TaskPermissionRequired && !forwardDeferredBodyOverride &&
 		(forwardTaint.Result.Decision == session.PolicyAsk || forwardTaint.Result.Decision == session.PolicyBlock) {
 		p.logger.LogTaintDecision(
 			actx,
@@ -1646,7 +1649,7 @@ func (p *Proxy) handleForwardHTTP(w http.ResponseWriter, r *http.Request) {
 			"blocked: "+forwardTaint.Result.Reason, http.StatusForbidden)
 		return
 	case session.PolicyAsk:
-		if forwardTaint.Result.Reason == session.TaskPermissionRequired {
+		if forwardTaint.Result.Reason == session.TaskPermissionRequired || forwardDeferredBodyOverride {
 			break // Match or ask once the complete outbound request is available.
 		}
 		forwardRequiresReauth = true
@@ -2539,17 +2542,26 @@ func (p *Proxy) handleForwardHTTP(w http.ResponseWriter, r *http.Request) {
 		})))
 		writeTaskDenialResponse(reason, detail)
 	}
-	taskTaint := evaluateHTTPTaskTaint(cfg, forwardRec, outReq.Method, outReq.URL, requestHasBody(outReq), &forwardTask)
+	forwardTaintBodyCtx := buildHTTPTaintBodyContext(cfg, outReq, forwardBodyBytes)
+	taskTaint := evaluateHTTPTaskTaintWithBody(cfg, forwardRec, outReq.Method, outReq.URL, requestHasBody(outReq), &forwardTask, forwardTaintBodyCtx)
 	if forwardTaint.Result.Reason == session.TaskPermissionRequired && forwardTaint.Task.CurrentTaskID != taskTaint.Task.CurrentTaskID {
 		writeTaskDenial(session.TaskApprovalStale, "the task changed before this action could be evaluated")
 		return
+	}
+	if taskTaint.Result.Decision == session.PolicyAsk && taskTaint.Result.Reason != session.TaskPermissionRequired &&
+		(forwardTaintBodyCtx == nil || !forwardTaintBodyCtx.bodyPresent) &&
+		hasCandidateBodyTrustOverride(cfg.Taint.TrustOverrides, taskTaint.Risk, taskTaint.ActionRef) {
+		bufferRequestBodyForTaint(outReq, &forwardBodyBytes, taintBodyLimit(cfg))
+		forwardTaintBodyCtx = buildHTTPTaintBodyContext(cfg, outReq, forwardBodyBytes)
+		taskTaint = evaluateHTTPTaskTaintWithBody(cfg, forwardRec, outReq.Method, outReq.URL, requestHasBody(outReq), &forwardTask, forwardTaintBodyCtx)
 	}
 	if taskTaint.Result.Reason == session.TaskPermissionRequired {
 		// Exposure recorded after admission can make the live decision the
 		// first to require permission; bind on the full body then too.
 		bufferBodyForTaskAction()
 		forwardTask.action = forwardRequestTaskAction(outReq, forwardBodyBytes)
-		matchedTask := evaluateHTTPTaskTaint(cfg, forwardRec, outReq.Method, outReq.URL, requestHasBody(outReq), &forwardTask)
+		forwardTaintBodyCtx = buildHTTPTaintBodyContext(cfg, outReq, forwardBodyBytes)
+		matchedTask := evaluateHTTPTaskTaintWithBody(cfg, forwardRec, outReq.Method, outReq.URL, requestHasBody(outReq), &forwardTask, forwardTaintBodyCtx)
 		if matchedTask.Task.CurrentTaskID != taskTaint.Task.CurrentTaskID {
 			writeTaskDenial(session.TaskApprovalStale, "the task changed before this action could be evaluated")
 			return
@@ -2571,21 +2583,52 @@ func (p *Proxy) handleForwardHTTP(w http.ResponseWriter, r *http.Request) {
 		// scanned (a concurrent response or shared MCP recorder). Enforce a
 		// stricter pre-send result instead of keeping the earlier decision.
 		switch taskTaint.Result.Decision {
+		case session.PolicyAllow:
+			if forwardDeferredBodyOverride {
+				forwardTaint = taskTaint
+			}
 		case session.PolicyBlock:
 			forwardTaint = taskTaint
 			writeTaskDenial(taskTaint.Result.Reason, "session exposure changed before this request was sent")
 			return
 		case session.PolicyAsk:
-			if forwardTaint.Result.Decision != session.PolicyAsk {
+			if forwardTaint.Result.Decision != session.PolicyAsk || forwardDeferredBodyOverride {
 				forwardTaint = taskTaint
 				forwardRequiresReauth = true
+				if forwardDeferredBodyOverride {
+					p.logger.LogTaintDecision(
+						actx,
+						audit.TaintDecision{
+							TaintLevel:  forwardTaint.Risk.Level.String(),
+							ActionClass: forwardTaint.ActionClass.String(),
+							Sensitivity: forwardTaint.Sensitivity.String(),
+							Authority:   forwardTaint.Authority.String(),
+							Decision:    forwardTaint.Result.Decision.String(),
+							Reason:      forwardTaint.Result.Reason,
+							SourceURL:   forwardTaint.Risk.SecurityOriginURL(),
+							SourceKind:  forwardTaint.Risk.SecurityOriginKind(),
+						},
+					)
+				}
 				if approved, blockReason := p.resolveTaintAsk(agent, targetURL, r.Method, taskTaint.Result.Reason); !approved {
+					if forwardDeferredBodyOverride {
+						forwardTaint.Result = session.PolicyDecisionResult{Decision: session.PolicyBlock, Reason: blockReason}
+						emitForwardReceipt(withForwardRedaction(forwardBlockReceiptOpts(ForwardBlockReceiptInput{
+							ActionID: actionID, RequestID: requestID, Agent: agent, Method: r.Method, Target: targetURL,
+							Layer: "taint_policy", Pattern: blockReason, Taint: forwardTaint,
+						})))
+						p.metrics.RecordBlocked(r.URL.Hostname(), "taint_policy", time.Since(start), agentLabel)
+						writeBlockedError(w,
+							blockInfoFor(blockreason.AuthorityMismatch, "taint_policy").WithRequestID(requestID),
+							"blocked: "+blockReason, http.StatusForbidden)
+						return
+					}
 					writeTaskDenial(blockReason, "session exposure changed before this request was sent")
 					return
 				}
 				// Exposure may change again while the operator decides. Only a
 				// result no stricter than the approved ask may proceed.
-				if after := evaluateHTTPTaskTaint(cfg, forwardRec, outReq.Method, outReq.URL, requestHasBody(outReq), &forwardTask); after.Result.Decision == session.PolicyBlock ||
+				if after := evaluateHTTPTaskTaintWithBody(cfg, forwardRec, outReq.Method, outReq.URL, requestHasBody(outReq), &forwardTask, forwardTaintBodyCtx); after.Result.Decision == session.PolicyBlock ||
 					after.Result.Reason == session.TaskPermissionRequired || after.Task.CurrentTaskID != taskTaint.Task.CurrentTaskID {
 					reason := after.Result.Reason
 					if after.Result.Decision != session.PolicyBlock {

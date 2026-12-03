@@ -2319,14 +2319,31 @@ func (c *Config) TaintDeclaresExternalMCPServer(serverName string) bool {
 	return false
 }
 
+// TaintTrustOverrideGraphQL constrains an HTTP taint trust override to
+// GraphQL-over-HTTP JSON bodies whose every extracted operation has one of the
+// allowed OperationTypes (for example, ["query"] for read-only access). Parse
+// errors, opaque operations (such as APQ hashes), empty operation sets, and
+// any disallowed operation in a document or batch fail closed.
+type TaintTrustOverrideGraphQL struct {
+	OperationTypes []string `yaml:"operation_types"`
+}
+
 // TaintTrustOverride grants a narrow, expiring trust exemption.
 type TaintTrustOverride struct {
-	Scope       string    `yaml:"scope"`
-	SourceMatch string    `yaml:"source_match"`
-	ActionMatch string    `yaml:"action_match"`
-	ExpiresAt   time.Time `yaml:"expires_at"`
-	GrantedBy   string    `yaml:"granted_by"`
-	Reason      string    `yaml:"reason"`
+	Scope       string                     `yaml:"scope"`
+	SourceMatch string                     `yaml:"source_match"`
+	ActionMatch string                     `yaml:"action_match"`
+	GraphQL     *TaintTrustOverrideGraphQL `yaml:"graphql,omitempty"`
+	JSONFields  map[string][]string        `yaml:"json_fields,omitempty"`
+	ExpiresAt   time.Time                  `yaml:"expires_at"`
+	GrantedBy   string                     `yaml:"granted_by"`
+	Reason      string                     `yaml:"reason"`
+}
+
+// HasHTTPBodyConstraints reports whether the override requires inspecting an
+// HTTP request body before it can match.
+func (o TaintTrustOverride) HasHTTPBodyConstraints() bool {
+	return o.GraphQL != nil || len(o.JSONFields) > 0
 }
 
 // MCPBinaryIntegrity configures pre-spawn hash verification for MCP subprocesses.

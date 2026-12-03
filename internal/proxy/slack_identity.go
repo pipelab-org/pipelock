@@ -83,5 +83,9 @@ func (ic *InterceptContext) confirmedSlackQuery(r *http.Request) bool {
 }
 
 func (ic *InterceptContext) evaluateInterceptRequestTaint(r *http.Request) taintDecision {
-	return classifyHTTPTaskTaint(ic.taintConfig, ic.taintRecorder, r.Method, r.URL, requestHasBody(r), &ic.taintTask, ic.confirmedSlackQuery(r))
+	return ic.evaluateInterceptRequestTaintWithBody(r, nil)
+}
+
+func (ic *InterceptContext) evaluateInterceptRequestTaintWithBody(r *http.Request, bodyCtx *httpTaintBodyContext) taintDecision {
+	return classifyHTTPTaskTaintWithBody(ic.taintConfig, ic.taintRecorder, r.Method, r.URL, requestHasBody(r), &ic.taintTask, ic.confirmedSlackQuery(r), bodyCtx)
 }

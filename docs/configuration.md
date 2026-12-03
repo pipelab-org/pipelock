@@ -4745,16 +4745,41 @@ Configured overrides accept risk only within their matching scope and expiry (fo
 
 ### Trust overrides
 
-`trust_overrides` grants a scoped, time-limited exemption that lets a tainted session perform an otherwise-blocked action.
+`trust_overrides` grants a scoped, time-limited exemption that lets an untrusted tainted session perform an otherwise-blocked action without switching `taint.policy` to `permissive`. Overrides never bypass hostile-taint task permission requirements (`task_permission_required`), DLP, SSRF, `request_policy`, or the kill switch.
 
 | Field | Description |
 |-------|-------------|
 | `scope` | `action` (requires `action_match`, optional `source_match`) or `source` (requires `source_match`, optional `action_match`). |
 | `source_match` | Glob over the URL/domain that originated the taint. Required for `scope: source`; optional additional filter for `scope: action`. |
-| `action_match` | Glob over the path or tool-arg being attempted. Required for `scope: action`; optional additional filter for `scope: source`. |
+| `action_match` | Glob over the path or tool-arg being attempted (for HTTP, `<class>:<method>:<scheme>://<host><path-and-query>`). Required for `scope: action`; optional additional filter for `scope: source`. |
+| `graphql` | Optional HTTP-only body predicate with `operation_types` (`query`, `mutation`, `subscription`). Matches only when the request has `Content-Type: application/json` (UTF-8), a complete decodable body within `request_body_scanning.max_body_bytes`, valid GraphQL-over-HTTP JSON (single or batch) with at least one extracted operation, no opaque/APQ entries, and every extracted operation's type is listed in `operation_types`. Any mutation in a mixed document or batch fails closed. |
+| `json_fields` | Optional HTTP-only map of top-level JSON field names to exact allowed string values (for example, `channel: ["D0123456789"]`). Matches only when the body is a single valid UTF-8 JSON object without duplicate or case-aliased keys, without trailers or HTTP method-override headers, and every listed field is present as a string matching one of its allowed values. |
 | `expires_at` | RFC3339 timestamp. After this instant the override is ignored. |
 | `granted_by` | Free-text owner attribution. Appears in receipts. |
 | `reason` | Free-text justification. Appears in receipts. |
+
+`graphql` and `json_fields` apply only to HTTP forward and TLS-intercepted requests (including pre-send rechecks). They never match MCP tool calls, non-JSON bodies, undecodable `Content-Encoding`, unbuffered/oversized bodies, or requests carrying trailers or method-override headers. Widening or removing a body constraint on reload emits a `taint.trust_overrides` reload downgrade warning.
+
+Example: allow read-only GraphQL queries and replies pinned to one chat channel on a headless proxy while keeping `taint.policy: balanced`:
+
+```yaml
+taint:
+  trust_overrides:
+    - scope: action
+      action_match: "publish:post:https://api.vendor.example/api/graphql"
+      graphql:
+        operation_types: ["query"]
+      expires_at: "2027-06-01T00:00:00Z"
+      granted_by: "operator"
+      reason: "Read-only GraphQL queries after untrusted reads"
+    - scope: action
+      action_match: "publish:post:https://chat.vendor.example/api/chat.postMessage"
+      json_fields:
+        channel: ["D0123456789"]
+      expires_at: "2027-06-01T00:00:00Z"
+      granted_by: "operator"
+      reason: "Replies pinned to one operator DM channel"
+```
 
 Overrides are additive and never *remove* taint. Config-file overrides change the taint decision result to `allow` for the matching source or action while the session remains tainted. Receipts reflect that through `taint_decision_reason: "taint_trust_override"`. `authority_kind` continues to report the authority tier that backed the action (`user_broad`, `user_exact`, `operator_override`, and so on), not a synthetic `trust-override` value.
 

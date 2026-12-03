@@ -295,6 +295,25 @@ func (c *Config) Clone() *Config {
 	clone.RequestBodyScanning.ContentEntropyExclusions = slices.Clone(c.RequestBodyScanning.ContentEntropyExclusions)
 	clone.WebSocketProxy.ContentEntropyExclusions = slices.Clone(c.WebSocketProxy.ContentEntropyExclusions)
 	clone.DestinationGrants = append([]DestinationGrant(nil), c.DestinationGrants...)
+	if len(c.Taint.TrustOverrides) > 0 {
+		clone.Taint.TrustOverrides = make([]TaintTrustOverride, len(c.Taint.TrustOverrides))
+		for i, override := range c.Taint.TrustOverrides {
+			copied := override
+			if override.GraphQL != nil {
+				gql := *override.GraphQL
+				gql.OperationTypes = slices.Clone(override.GraphQL.OperationTypes)
+				copied.GraphQL = &gql
+			}
+			if override.JSONFields != nil {
+				fields := make(map[string][]string, len(override.JSONFields))
+				for k, vals := range override.JSONFields {
+					fields[k] = slices.Clone(vals)
+				}
+				copied.JSONFields = fields
+			}
+			clone.Taint.TrustOverrides[i] = copied
+		}
+	}
 
 	// The field is a *canonicalHashCacheHolder so the struct copy above
 	// duplicated the pointer, not the atomic.Value (atomic.Value forbids

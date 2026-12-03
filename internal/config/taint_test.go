@@ -355,3 +355,163 @@ func TestTaintExternalMCPServerCloneHashWarnings(t *testing.T) {
 		t.Fatal("removing external servers must emit a rejectable warning")
 	}
 }
+
+func TestTaintTrustOverrideBodyConstraintsValidationAndClone(t *testing.T) {
+	future := time.Now().UTC().Add(time.Hour)
+	tests := []struct {
+		name    string
+		yaml    string
+		wantErr string
+	}{
+		{
+			name: "valid graphql query only",
+			yaml: "taint:\n  trust_overrides:\n    - scope: action\n      action_match: 'publish:post:https://api.vendor.example/api/graphql'\n      graphql:\n        operation_types: ['query']\n      expires_at: " + future.Format(time.RFC3339) + "\n      granted_by: operator\n      reason: read-only graphql\n",
+		},
+		{
+			name: "valid json_fields channel pin",
+			yaml: "taint:\n  trust_overrides:\n    - scope: action\n      action_match: 'publish:post:https://chat.vendor.example/api/chat.postMessage'\n      json_fields:\n        channel: ['D0123456789']\n      expires_at: " + future.Format(time.RFC3339) + "\n      granted_by: operator\n      reason: pinned dm channel\n",
+		},
+		{
+			name:    "empty graphql operation_types rejected",
+			yaml:    "taint:\n  trust_overrides:\n    - scope: action\n      action_match: 'publish:post:https://api.vendor.example/api/graphql'\n      graphql:\n        operation_types: []\n      expires_at: " + future.Format(time.RFC3339) + "\n",
+			wantErr: "operation_types must not be empty",
+		},
+		{
+			name:    "invalid graphql operation type rejected",
+			yaml:    "taint:\n  trust_overrides:\n    - scope: action\n      action_match: 'publish:post:https://api.vendor.example/api/graphql'\n      graphql:\n        operation_types: ['delete']\n      expires_at: " + future.Format(time.RFC3339) + "\n",
+			wantErr: "must be query, mutation, or subscription",
+		},
+		{
+			name:    "duplicate graphql operation type rejected",
+			yaml:    "taint:\n  trust_overrides:\n    - scope: action\n      action_match: 'publish:post:https://api.vendor.example/api/graphql'\n      graphql:\n        operation_types: ['query', 'QUERY']\n      expires_at: " + future.Format(time.RFC3339) + "\n",
+			wantErr: "duplicates an earlier operation type",
+		},
+		{
+			name:    "mcp action_match with HTTP body constraints rejected",
+			yaml:    "taint:\n  trust_overrides:\n    - scope: action\n      action_match: 'mcp:write_file*'\n      json_fields:\n        channel: ['D1']\n      expires_at: " + future.Format(time.RFC3339) + "\n",
+			wantErr: "cannot be used with MCP action_match",
+		},
+		{
+			name:    "json_fields empty key rejected",
+			yaml:    "taint:\n  trust_overrides:\n    - scope: action\n      action_match: 'publish:post:https://chat.vendor.example/api/chat.postMessage'\n      json_fields:\n        ' ': ['D1']\n      expires_at: " + future.Format(time.RFC3339) + "\n",
+			wantErr: "must be non-empty without surrounding whitespace",
+		},
+		{
+			name:    "json_fields case-colliding keys rejected",
+			yaml:    "taint:\n  trust_overrides:\n    - scope: action\n      action_match: 'publish:post:https://chat.vendor.example/api/chat.postMessage'\n      json_fields:\n        channel: ['D1']\n        Channel: ['D2']\n      expires_at: " + future.Format(time.RFC3339) + "\n",
+			wantErr: "conflicts case-insensitively",
+		},
+		{
+			name:    "json_fields empty values rejected",
+			yaml:    "taint:\n  trust_overrides:\n    - scope: action\n      action_match: 'publish:post:https://chat.vendor.example/api/chat.postMessage'\n      json_fields:\n        channel: []\n      expires_at: " + future.Format(time.RFC3339) + "\n",
+			wantErr: "must specify at least one allowed value",
+		},
+		{
+			name:    "json_fields empty value string rejected",
+			yaml:    "taint:\n  trust_overrides:\n    - scope: action\n      action_match: 'publish:post:https://chat.vendor.example/api/chat.postMessage'\n      json_fields:\n        channel: ['']\n      expires_at: " + future.Format(time.RFC3339) + "\n",
+			wantErr: "must not be empty",
+		},
+		{
+			name:    "json_fields duplicate value rejected",
+			yaml:    "taint:\n  trust_overrides:\n    - scope: action\n      action_match: 'publish:post:https://chat.vendor.example/api/chat.postMessage'\n      json_fields:\n        channel: ['D1', 'D1']\n      expires_at: " + future.Format(time.RFC3339) + "\n",
+			wantErr: "duplicates an earlier value",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg, err := LoadBytes([]byte(tc.yaml))
+			if tc.wantErr == "" {
+				if err != nil {
+					t.Fatalf("LoadBytes() error = %v", err)
+				}
+				clone := cfg.Clone()
+				if clone.Taint.TrustOverrides[0].GraphQL != nil {
+					clone.Taint.TrustOverrides[0].GraphQL.OperationTypes[0] = "mutation"
+					if cfg.Taint.TrustOverrides[0].GraphQL.OperationTypes[0] != "query" {
+						t.Fatal("Clone() aliased GraphQL.OperationTypes")
+					}
+				}
+				if clone.Taint.TrustOverrides[0].JSONFields != nil {
+					clone.Taint.TrustOverrides[0].JSONFields["channel"][0] = "C_OTHER"
+					if cfg.Taint.TrustOverrides[0].JSONFields["channel"][0] != "D0123456789" {
+						t.Fatal("Clone() aliased JSONFields")
+					}
+				}
+				return
+			}
+			if err == nil {
+				t.Fatalf("LoadBytes() succeeded, want error containing %q", tc.wantErr)
+			}
+			if !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("LoadBytes() error = %v, want substring %q", err, tc.wantErr)
+			}
+		})
+	}
+}
+
+func TestValidateReload_TaintTrustOverrideBodyConstraints(t *testing.T) {
+	future := time.Now().UTC().Add(time.Hour)
+	makeCfg := func(override TaintTrustOverride) *Config {
+		cfg := Defaults()
+		cfg.Taint.TrustOverrides = []TaintTrustOverride{override}
+		return cfg
+	}
+	hasWarn := func(oldCfg, newCfg *Config) bool {
+		for _, w := range ValidateReload(oldCfg, newCfg) {
+			if w.Field == "taint.trust_overrides" {
+				return true
+			}
+		}
+		return false
+	}
+
+	unconstrained := makeCfg(TaintTrustOverride{
+		Scope: "action", ActionMatch: "publish:post:https://api.vendor.example/api/graphql", ExpiresAt: future,
+	})
+	queryOnly := makeCfg(TaintTrustOverride{
+		Scope: "action", ActionMatch: "publish:post:https://api.vendor.example/api/graphql",
+		GraphQL: &TaintTrustOverrideGraphQL{OperationTypes: []string{"query"}}, ExpiresAt: future,
+	})
+	queryAndMutation := makeCfg(TaintTrustOverride{
+		Scope: "action", ActionMatch: "publish:post:https://api.vendor.example/api/graphql",
+		GraphQL: &TaintTrustOverrideGraphQL{OperationTypes: []string{"query", "mutation"}}, ExpiresAt: future,
+	})
+	oneChannel := makeCfg(TaintTrustOverride{
+		Scope: "action", ActionMatch: "publish:post:https://chat.vendor.example/api/chat.postMessage",
+		JSONFields: map[string][]string{"channel": {"D1"}}, ExpiresAt: future,
+	})
+	twoChannels := makeCfg(TaintTrustOverride{
+		Scope: "action", ActionMatch: "publish:post:https://chat.vendor.example/api/chat.postMessage",
+		JSONFields: map[string][]string{"channel": {"D1", "D2"}}, ExpiresAt: future,
+	})
+	noChannelConstraint := makeCfg(TaintTrustOverride{
+		Scope: "action", ActionMatch: "publish:post:https://chat.vendor.example/api/chat.postMessage",
+		ExpiresAt: future,
+	})
+
+	if hasWarn(queryOnly, queryOnly) {
+		t.Fatal("unchanged graphql override must not warn")
+	}
+	if hasWarn(unconstrained, queryOnly) {
+		t.Fatal("adding graphql constraint tightens override and must not warn")
+	}
+	if hasWarn(queryAndMutation, queryOnly) {
+		t.Fatal("narrowing graphql operation_types must not warn")
+	}
+	if !hasWarn(queryOnly, queryAndMutation) {
+		t.Fatal("adding mutation to graphql operation_types must warn")
+	}
+	if !hasWarn(queryOnly, unconstrained) {
+		t.Fatal("removing graphql constraint must warn")
+	}
+	if hasWarn(twoChannels, oneChannel) {
+		t.Fatal("narrowing json_fields values must not warn")
+	}
+	if !hasWarn(oneChannel, twoChannels) {
+		t.Fatal("widening json_fields values must warn")
+	}
+	if !hasWarn(oneChannel, noChannelConstraint) {
+		t.Fatal("removing json_fields constraint must warn")
+	}
+}

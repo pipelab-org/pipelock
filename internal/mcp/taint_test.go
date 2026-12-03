@@ -819,6 +819,44 @@ func TestEvaluateMCPTaint_TrustOverrideDoesNotConferTaskPermission(t *testing.T)
 	}
 }
 
+func TestEvaluateMCPTaint_HTTPBodyConstrainedOverrideNeverMatchesMCP(t *testing.T) {
+	t.Parallel()
+
+	sc := testScannerWithAction(t, config.ActionWarn)
+	cfg := config.Defaults()
+	rec := &taintRecorder{}
+	rec.ObserveRisk(session.RiskObservation{
+		Source: session.TaintSourceRef{
+			URL:   "https://docs.vendor.example/untrusted",
+			Kind:  "http_response",
+			Level: session.TaintExternalUntrusted,
+		},
+	})
+	cfg.Taint.TrustOverrides = []config.TaintTrustOverride{
+		{
+			Scope:       "action",
+			ActionMatch: "*",
+			GraphQL:     &config.TaintTrustOverrideGraphQL{OperationTypes: []string{"query"}},
+			ExpiresAt:   nowPlusHour(t),
+		},
+		{
+			Scope:       "action",
+			ActionMatch: "*",
+			JSONFields:  map[string][]string{"channel": {"D0123456789"}},
+			ExpiresAt:   nowPlusHour(t),
+		},
+	}
+
+	decision := evaluateMCPTaint(MCPProxyOpts{
+		Scanner:  sc,
+		Rec:      rec,
+		TaintCfg: &cfg.Taint,
+	}, "write_file", `{"path":"/repo/auth/middleware.go","content":"x"}`)
+	if decision.Result.Decision != session.PolicyAsk {
+		t.Fatalf("decision = %v, want PolicyAsk (HTTP body-constrained override must not match MCP)", decision.Result)
+	}
+}
+
 func nowPlusHour(t *testing.T) time.Time {
 	t.Helper()
 	return time.Now().UTC().Add(time.Hour)

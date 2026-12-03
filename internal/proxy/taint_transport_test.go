@@ -34,6 +34,9 @@ func TestSlackAuthTestTaintBootstrap(t *testing.T) {
 			})
 			ic.TargetHost = "slack.com"
 			ic.TargetPort = "443"
+			receipts := newReceiptProxyHelperWithMetrics(t, p.metrics)
+			receipts.emitSessionOpen(t)
+			p.receiptEmitterPtr.Store(receipts.emitter)
 			taintTransportExposure(t, rec, p.CurrentConfig(), level)
 
 			var upstreamCalls atomic.Int32
@@ -111,6 +114,7 @@ func TestSlackAuthTestTaintBootstrap(t *testing.T) {
 				})
 			}
 			// The signed authority reference uses the complete mediated URI.
+			assertVerifiedTransportReceipt(t, receipts, "https://slack.com:443")
 			req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "https://slack.com/api/auth.test?team_id=T0123456789", nil)
 			req.Header.Set("Authorization", "Bearer fixture-only")
 			ic.Recorder = rec
@@ -557,6 +561,9 @@ func TestInterceptTaintTransportHandshakeHTTP2UnknownLength(t *testing.T) {
 			})
 			ic.TargetHost = "slack.com"
 			ic.TargetPort = "443"
+			receipts := newReceiptProxyHelperWithMetrics(t, p.metrics)
+			receipts.emitSessionOpen(t)
+			p.receiptEmitterPtr.Store(receipts.emitter)
 			taintTransportExposure(t, rec, p.CurrentConfig(), level)
 
 			var upstreamCalls atomic.Int32
