@@ -89,68 +89,69 @@ func TestDecodeBudgetLargeStdioInput(t *testing.T) {
 	}
 }
 
-func TestDecodeBudgetInboundURLPolicy(t *testing.T) {
+func TestDecodeBudgetInboundURLPolicyFallbackFloor(t *testing.T) {
+	assertDecodeBudgetInboundURLPolicy(t, false)
+}
+
+func TestDecodeBudgetInboundURLPolicyDirectFloor(t *testing.T) {
+	assertDecodeBudgetInboundURLPolicy(t, true)
+}
+
+func assertDecodeBudgetInboundURLPolicy(t *testing.T, largeLimit bool) {
+	t.Helper()
 	nested := `\u0068ello`
 	for range 80 {
 		nested = strings.ReplaceAll(nested, `\`, `\u005c`)
 	}
 	uri := "https://api.vendor.example/" + strings.Repeat("!", 128*1024) + nested
-	for _, largeLimit := range []bool{false, true} {
-		name := "fallback floor"
-		if largeLimit {
-			name = "direct floor"
+	cfg := config.Defaults()
+	cfg.Internal = nil
+	cfg.APIAllowlist = nil
+	cfg.DLP.ScanEnv = false
+	if largeLimit {
+		cfg.FetchProxy.Monitoring.MaxURLLength = len(uri) + 1
+	}
+	sc := scanner.MustNew(cfg)
+	t.Cleanup(sc.Close)
+	a2a := enabledA2ACfg()
+	a2a.Action = config.ActionWarn
+	body, err := json.Marshal(map[string]any{"file": map[string]string{"uri": uri}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	out := ScanA2ARequestBody(t.Context(), body, sc, a2a)
+	if out.Action != config.ActionBlock {
+		t.Fatal("outbound URL work limit did not block")
+	}
+	found := false
+	for _, finding := range out.URLFindings {
+		found = found || scanner.IsURLInspectionLimitResult(finding)
+	}
+	if !found {
+		t.Fatal("outbound refusal did not include the URL work limit")
+	}
+	in := ScanA2AResponseBody(t.Context(), body, sc, a2a)
+	if in.Action == config.ActionBlock {
+		t.Fatal("inbound URL refused at a work limit")
+	}
+	for _, finding := range in.URLFindings {
+		if scanner.IsURLInspectionLimitResult(finding) {
+			t.Fatal("inbound URL acquired a new work limit")
 		}
-		t.Run(name, func(t *testing.T) {
-			cfg := config.Defaults()
-			cfg.Internal = nil
-			cfg.APIAllowlist = nil
-			cfg.DLP.ScanEnv = false
-			if largeLimit {
-				cfg.FetchProxy.Monitoring.MaxURLLength = len(uri) + 1
-			}
-			sc := scanner.MustNew(cfg)
-			t.Cleanup(sc.Close)
-			a2a := enabledA2ACfg()
-			a2a.Action = config.ActionWarn
-			body, err := json.Marshal(map[string]any{"file": map[string]string{"uri": uri}})
-			if err != nil {
-				t.Fatal(err)
-			}
-			out := ScanA2ARequestBody(t.Context(), body, sc, a2a)
-			if out.Action != config.ActionBlock {
-				t.Fatal("outbound URL work limit did not block")
-			}
-			found := false
-			for _, finding := range out.URLFindings {
-				found = found || scanner.IsURLInspectionLimitResult(finding)
-			}
-			if !found {
-				t.Fatal("outbound refusal did not include the URL work limit")
-			}
-			in := ScanA2AResponseBody(t.Context(), body, sc, a2a)
-			if in.Action == config.ActionBlock {
-				t.Fatal("inbound URL refused at a work limit")
-			}
-			for _, finding := range in.URLFindings {
-				if scanner.IsURLInspectionLimitResult(finding) {
-					t.Fatal("inbound URL acquired a new work limit")
-				}
-			}
-			// The prior URL depth and credential floors still hold for responses.
-			// docs/bypass-resistance.md pins 500 rounds; this needs 501.
-			percent := "%68"
-			for range 500 {
-				percent = strings.ReplaceAll(percent, "%", "%25")
-			}
-			for _, protectedURI := range []string{"https://api.vendor.example/" + percent + "ello", "https://api.vendor.example/" + "AK" + "IA" + "Q9W8E7R6T5Y4U3I2"} {
-				protected, marshalErr := json.Marshal(map[string]any{"file": map[string]string{"uri": protectedURI}})
-				if marshalErr != nil {
-					t.Fatal(marshalErr)
-				}
-				if result := ScanA2AResponseBody(t.Context(), protected, sc, a2a); result.Action != config.ActionBlock {
-					t.Fatal("inbound URL lost an existing depth or credential floor")
-				}
-			}
-		})
+	}
+	// The prior URL depth and credential floors still hold for responses.
+	// docs/bypass-resistance.md pins 500 rounds; this needs 501.
+	percent := "%68"
+	for range 500 {
+		percent = strings.ReplaceAll(percent, "%", "%25")
+	}
+	for _, protectedURI := range []string{"https://api.vendor.example/" + percent + "ello", "https://api.vendor.example/" + "AK" + "IA" + "Q9W8E7R6T5Y4U3I2"} {
+		protected, marshalErr := json.Marshal(map[string]any{"file": map[string]string{"uri": protectedURI}})
+		if marshalErr != nil {
+			t.Fatal(marshalErr)
+		}
+		if result := ScanA2AResponseBody(t.Context(), protected, sc, a2a); result.Action != config.ActionBlock {
+			t.Fatal("inbound URL lost an existing depth or credential floor")
+		}
 	}
 }
