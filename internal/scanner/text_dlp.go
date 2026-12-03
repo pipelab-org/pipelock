@@ -2305,9 +2305,13 @@ func notePositionedTextSegmentDecodeBudget(views []string, decodes *decodingMemo
 		if i == 0 {
 			viewPositions = positions
 		}
+		seen := make(map[string]struct{})
 		viewPositions.walkSegments(text, func(seg string, start int) bool {
 			if decodes.stopRequested() {
 				return false
+			}
+			if _, dup := seen[seg]; dup {
+				return true
 			}
 			source.observeAt(seg, start)
 			if decodes.inspectionIncomplete() {
@@ -2316,6 +2320,7 @@ func notePositionedTextSegmentDecodeBudget(views []string, decodes *decodingMemo
 			if len(seg) >= 10 {
 				decodes.decode(seg, true)
 			}
+			seen[seg] = struct{}{}
 			return true
 		})
 		source.release()
@@ -2343,24 +2348,34 @@ func (s *Scanner) decodePositionedTextSegments(text string, decodes *decodingMem
 	source := decodes.reassemblySegmentSource(text)
 	defer source.release()
 	var matches []TextDLPMatch
+	seenClean := make(map[string]struct{})
 	positions.walkSegments(text, func(seg string, start int) bool {
 		if decodes.stopRequested() {
 			return false
 		}
-		source.observeAt(seg, start)
-		if len(seg) < 10 {
+		if _, dup := seenClean[seg]; dup {
 			return true
 		}
+		source.observeAt(seg, start)
+		if len(seg) < 10 {
+			seenClean[seg] = struct{}{}
+			return true
+		}
+		matched := false
 		for _, d := range decodes.decode(seg, true) {
 			if decodes.stopRequested() {
 				return false
 			}
 			if m := decodes.matchDecodedFor(s, d.text, d.encoding, patterns); len(m) > 0 {
+				matched = true
 				matches = append(matches, gate.keep(m)...)
 				if gate.done() {
 					return false
 				}
 			}
+		}
+		if !matched {
+			seenClean[seg] = struct{}{}
 		}
 		return true
 	})
