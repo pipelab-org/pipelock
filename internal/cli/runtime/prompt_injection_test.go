@@ -242,3 +242,75 @@ func TestPromptInjectionDetectionSandboxStartupDisclosure(t *testing.T) {
 		})
 	}
 }
+
+// Runtimes without an audit sink (sandbox, mcp scan) must still surface
+// external checker findings, failures and dropped watch calls on stderr,
+// while a complete benign watch result stays quiet.
+func TestPromptInjectionStderrReportsCheckerOutcomes(t *testing.T) {
+	cfg := config.Defaults()
+	cfg.Internal = nil
+	sc, err := scanner.New(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(sc.Close)
+	var stderr bytes.Buffer
+	wirePromptInjectionStderr(sc, &stderr)
+
+	for _, tc := range []struct {
+		name  string
+		ev    scanner.InjectionCheckerEvent
+		want  string
+		quiet bool
+	}{
+		{
+			name: "deciding finding", ev: scanner.InjectionCheckerEvent{Checker: "local", Surface: config.InjectionSurfaceMCPToolResult, Mode: config.InjectionModeBlock, State: "finding", Reason: scanner.FindingReason},
+			want: `checker="local" surface="mcp_tool_result" mode="block" state="finding" reason="suspicious" watch=false dropped=false`,
+		},
+		{
+			name: "deciding failure", ev: scanner.InjectionCheckerEvent{Checker: "local", Surface: config.InjectionSurfaceMCPToolResult, Mode: config.InjectionModeWarn, State: "not_assessed", Reason: "timeout"},
+			want: `state="not_assessed" reason="timeout" watch=false`,
+		},
+		{
+			name: "watch finding", ev: scanner.InjectionCheckerEvent{Checker: "w", Surface: config.InjectionSurfaceMCPToolResult, Mode: config.InjectionModeWarn, State: "finding", Reason: scanner.FindingReason, Watch: true},
+			want: `checker="w" surface="mcp_tool_result" mode="warn" state="finding" reason="suspicious" watch=true dropped=false`,
+		},
+		{
+			name: "watch dropped", ev: scanner.InjectionCheckerEvent{Checker: "w", Surface: config.InjectionSurfaceMCPToolResult, Watch: true, Dropped: true},
+			want: `checker="w" surface="mcp_tool_result" mode="" state="" reason="" watch=true dropped=true`,
+		},
+		{
+			name: "watch benign", ev: scanner.InjectionCheckerEvent{Checker: "w", Surface: config.InjectionSurfaceMCPToolResult, Mode: config.InjectionModeWarn, State: "benign", Reason: "benign", Watch: true},
+			quiet: true,
+		},
+		{
+			name: "quoted name", ev: scanner.InjectionCheckerEvent{Checker: "a\nb", Surface: config.InjectionSurfaceMCPToolResult, State: "finding", Reason: scanner.FindingReason},
+			want: `checker="a\nb"`,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			stderr.Reset()
+			sc.ReportInjectionChecker(t.Context(), tc.ev)
+			got := stderr.String()
+			if tc.quiet {
+				if got != "" {
+					t.Fatalf("benign watch result printed: %q", got)
+				}
+				return
+			}
+			if !strings.HasPrefix(got, "pipelock: injection checker outcome: ") || !strings.Contains(got, tc.want) || strings.Count(got, "\n") != 1 {
+				t.Fatalf("stderr = %q, want one line containing %q", got, tc.want)
+			}
+		})
+	}
+
+	t.Run("transport and server suffix", func(t *testing.T) {
+		stderr.Reset()
+		ctx := scanner.WithDLPWarnContext(t.Context(), scanner.DLPWarnContext{Transport: "mcp_stdio", ServerName: "docs\nsrv"})
+		sc.ReportInjectionChecker(ctx, scanner.InjectionCheckerEvent{Checker: "local", Surface: config.InjectionSurfaceMCPToolResult, State: "finding", Reason: scanner.FindingReason})
+		want := `dropped=false transport="mcp_stdio" mcp_server="docs\nsrv"` + "\n"
+		if got := stderr.String(); !strings.HasSuffix(got, want) || strings.Count(got, "\n") != 1 {
+			t.Fatalf("stderr = %q, want one line ending %q", got, want)
+		}
+	})
+}

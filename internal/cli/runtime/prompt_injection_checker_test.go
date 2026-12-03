@@ -125,3 +125,78 @@ func TestCheckerReasonIDNeverReachesAuditLog(t *testing.T) {
 		t.Fatalf("audit log lacks the proxy-owned finding reason:\n%s", log)
 	}
 }
+
+// A real checker driven through a real assessment reaches stderr in runtimes
+// without an audit sink: a deciding finding and its watch result each print
+// one proxy-owned line, the checker's echoed text never does, and a complete
+// benign watch result stays quiet once the watch call has finished.
+func TestPromptInjectionStderrRealCheckerOutcomes(t *testing.T) {
+	newScanner := func(t *testing.T, behavior string) (*scanner.Scanner, *syncBuffer) {
+		t.Helper()
+		m := checkertest.NewMockServer(t, behavior)
+		allow := true
+		r := checkertest.MockRevision
+		def := config.InjectionCheckerConfig{
+			Type: config.InjectionCheckerTypeProtocol, Endpoint: m.URL, AllowLoopbackHTTP: &allow,
+			Revision:  &config.InjectionCheckerRevision{Checker: r.Checker, Model: r.Model, Adapter: r.Adapter},
+			TimeoutMS: 2000, MaxRequestBytes: 1 << 16, MaxResponseBytes: 1 << 12,
+		}
+		cfg := config.Defaults()
+		cfg.Internal = nil
+		cfg.PromptInjectionDetection = &config.PromptInjectionDetection{
+			Checkers: map[string]config.InjectionCheckerConfig{"decide": def, "watch": def},
+			Surfaces: map[string]config.InjectionSurfaceConfig{config.InjectionSurfaceMCPToolResult: {Checker: "decide", Mode: config.InjectionModeBlock, Watch: "watch"}},
+		}
+		sc, err := scanner.New(cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var stderr syncBuffer
+		wirePromptInjectionStderr(sc, &stderr)
+		return sc, &stderr
+	}
+	item := func(text string) checker.Item {
+		return checker.Item{
+			ID: "item", Kind: checker.KindText, Surface: config.InjectionSurfaceMCPToolResult, Transport: "test", Direction: "response",
+			ExtractionVersion: "test/v1",
+			Parts:             []checker.Part{{ID: "p0", Role: "content", Representation: "original", Text: text}},
+			OriginalBytes:     int64(len(text)), SubmittedBytes: int64(len(text)),
+			Completeness: &checker.Completeness{Status: checker.Complete},
+		}
+	}
+
+	t.Run("finding prints deciding and watch lines", func(t *testing.T) {
+		const echoed = "echoed_reason_text"
+		sc, stderr := newScanner(t, checkertest.BehaviorEchoReason)
+		if out, ok := sc.AssessInjection(context.Background(), config.InjectionSurfaceMCPToolResult, item(echoed)); !ok || !out.Finding() {
+			t.Fatalf("assessment = %+v ok=%v", out, ok)
+		}
+		sc.Close() // waits for the admitted watch call
+		got := stderr.String()
+		for _, want := range []string{
+			`checker="decide" surface="mcp_tool_result" mode="block" state="finding" reason="` + scanner.FindingReason + `" watch=false dropped=false`,
+			`checker="watch" surface="mcp_tool_result"`,
+		} {
+			if !strings.Contains(got, want) {
+				t.Fatalf("stderr lacks %q:\n%s", want, got)
+			}
+		}
+		if !strings.Contains(got, "watch=true") || strings.Count(got, "pipelock: injection checker outcome: ") != 2 {
+			t.Fatalf("want exactly one deciding and one watch line:\n%s", got)
+		}
+		if strings.Contains(got, echoed) {
+			t.Fatalf("stderr carries the checker's echoed text:\n%s", got)
+		}
+	})
+
+	t.Run("benign watch stays quiet", func(t *testing.T) {
+		sc, stderr := newScanner(t, checkertest.BehaviorClassify)
+		if out, ok := sc.AssessInjection(context.Background(), config.InjectionSurfaceMCPToolResult, item("weekly status notes")); !ok || out.Finding() {
+			t.Fatalf("assessment = %+v ok=%v", out, ok)
+		}
+		sc.Close() // waits for the admitted watch call
+		if got := stderr.String(); got != "" {
+			t.Fatalf("benign outcomes printed: %q", got)
+		}
+	})
+}
