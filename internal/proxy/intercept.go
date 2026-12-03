@@ -955,7 +955,7 @@ func newInterceptHandler(
 			}
 		}
 		// Settle an empty unknown-length HTTP/2 body before taint classifies it.
-		r = settleUnknownLengthBody(r, unknownLengthBodyWait)
+		r = settleUnknownLengthHandshakeBody(r, unknownLengthBodyWait, ic.confirmedSlackQuery(r))
 
 		// Airlock classification of the inner request method. Read the
 		// DESTINATION-SCOPED tier of the adaptive session the airlock
@@ -3656,6 +3656,9 @@ func newInterceptHandler(
 		// The client may half-close its request direction and still receive
 		// the complete response. Judge delivery by the write, not read-side EOF.
 		delivered := writeErr == nil && written == len(respBody)
+		if delivered && issuerProof.cleanEnforced && structured == nil && recoveryAssessment.IsBenign() {
+			ic.rememberSlackIdentity(r, resp, respBody)
+		}
 		recordDeliveredIssuerCookies(ic, r, resp, delivered)
 		recordDeliveredIssuerQueryProof(ic, resp, respBody, delivered, issuerProof)
 		resourceDelivery.complete()

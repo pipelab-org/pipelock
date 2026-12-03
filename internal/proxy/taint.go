@@ -265,6 +265,10 @@ const unknownLengthBodyWait = 500 * time.Millisecond
 // Only methods whose class depends on body presence (and pinned transport
 // handshake POST routes) are settled.
 func settleUnknownLengthBody(r *http.Request, wait time.Duration) *http.Request {
+	return settleUnknownLengthHandshakeBody(r, wait, false)
+}
+
+func settleUnknownLengthHandshakeBody(r *http.Request, wait time.Duration, confirmedSlackQuery bool) *http.Request {
 	if r == nil || r.ProtoMajor < 2 || r.ContentLength >= 0 || len(r.TransferEncoding) > 0 || len(r.Trailer) > 0 ||
 		r.Body == nil || r.Body == http.NoBody {
 		return r
@@ -273,7 +277,7 @@ func settleUnknownLengthBody(r *http.Request, wait time.Duration) *http.Request 
 	case http.MethodGet, http.MethodHead, http.MethodOptions, http.MethodTrace:
 	case http.MethodPost:
 		if r.URL == nil || r.URL.User != nil ||
-			!session.MatchesTransportHandshakeRoute(r.Method, r.URL.Scheme, transportHandshakeHost(r.URL), r.URL.EscapedPath(), r.URL.RawQuery) {
+			!confirmedSlackQuery && !session.MatchesTransportHandshakeRoute(r.Method, r.URL.Scheme, transportHandshakeHost(r.URL), r.URL.EscapedPath(), r.URL.RawQuery) {
 			return r
 		}
 	default:
@@ -419,6 +423,10 @@ func transportHandshakeHost(u *url.URL) string {
 }
 
 func evaluateHTTPTaskTaint(cfg *config.Config, rec session.Recorder, method string, parsedURL *url.URL, body bool, task *forwardTaskAction) taintDecision {
+	return classifyHTTPTaskTaint(cfg, rec, method, parsedURL, body, task, false)
+}
+
+func classifyHTTPTaskTaint(cfg *config.Config, rec session.Recorder, method string, parsedURL *url.URL, body bool, task *forwardTaskAction, confirmedSlackQuery bool) taintDecision {
 	decision := taintDecision{
 		ActionClass: session.ActionClassRead,
 		Sensitivity: session.SensitivityNormal,
@@ -432,13 +440,17 @@ func evaluateHTTPTaskTaint(cfg *config.Config, rec session.Recorder, method stri
 	if rs, ok := rec.(session.RiskState); ok {
 		decision.Risk = rs.RiskSnapshot()
 	}
+	classificationQuery := parsedURL.RawQuery
+	if confirmedSlackQuery {
+		classificationQuery = ""
+	}
 	classified := session.ClassifyHTTPActionWithOptions(method, parsedURL.Path, cfg.Taint.ProtectedPaths, cfg.Taint.ElevatedPaths, session.ClassificationOptions{
 		FailSafe:    cfg.Taint.FailSafeClassification,
 		RequestBody: body,
 		Scheme:      parsedURL.Scheme,
 		Host:        transportHandshakeHost(parsedURL),
 		EscapedPath: parsedURL.EscapedPath(),
-		RawQuery:    parsedURL.RawQuery,
+		RawQuery:    classificationQuery,
 		HasUserinfo: parsedURL.User != nil,
 	})
 	decision.ActionClass = classified.Class
