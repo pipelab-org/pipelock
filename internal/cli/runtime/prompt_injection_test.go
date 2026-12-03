@@ -303,4 +303,14 @@ func TestPromptInjectionStderrReportsCheckerOutcomes(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("transport and server suffix", func(t *testing.T) {
+		stderr.Reset()
+		ctx := scanner.WithDLPWarnContext(t.Context(), scanner.DLPWarnContext{Transport: "mcp_stdio", ServerName: "docs\nsrv"})
+		sc.ReportInjectionChecker(ctx, scanner.InjectionCheckerEvent{Checker: "local", Surface: config.InjectionSurfaceMCPToolResult, State: "finding", Reason: scanner.FindingReason})
+		want := `dropped=false transport="mcp_stdio" mcp_server="docs\nsrv"` + "\n"
+		if got := stderr.String(); !strings.HasSuffix(got, want) || strings.Count(got, "\n") != 1 {
+			t.Fatalf("stderr = %q, want one line ending %q", got, want)
+		}
+	})
 }
