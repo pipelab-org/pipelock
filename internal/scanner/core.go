@@ -684,12 +684,17 @@ func (s *Scanner) decodeCoreDLPPositionedSegments(text string, decodes *decoding
 	source := decodes.reassemblySegmentSource(text)
 	defer source.release()
 	var matches []TextDLPMatch
+	seenClean := make(map[string]struct{})
 	positions.walkSegments(text, func(seg string, start int) bool {
 		if decodes.stopRequested() {
 			return false
 		}
+		if _, dup := seenClean[seg]; dup {
+			return true
+		}
 		source.observeAt(seg, start)
 		if len(seg) < 10 {
+			seenClean[seg] = struct{}{}
 			return true
 		}
 		for _, d := range decodes.decode(seg, true) {
@@ -698,6 +703,7 @@ func (s *Scanner) decodeCoreDLPPositionedSegments(text string, decodes *decoding
 				return false
 			}
 		}
+		seenClean[seg] = struct{}{}
 		return true
 	})
 	return matches
