@@ -28,60 +28,59 @@ var grammarReuseProducer = Register(Schema{
 	FixedValues: map[string][]string{"bridge": {"local", "review"}},
 })
 
+func TestReceiptGrammarReuseProjectionParityDefault(t *testing.T) {
+	assertReceiptGrammarReuseProjectionParity(t, nil)
+}
+
+func TestReceiptGrammarReuseProjectionParityHealthcare(t *testing.T) {
+	assertReceiptGrammarReuseProjectionParity(t, testrules.MergeHealthcare)
+}
+
 // An uncached detector supplies the reference: receiptcontent's traversal is
 // identical, and without shared decodes the scanner runs the original grammar
 // evaluation on every window. The two scanners have independent terminal caches.
-func TestReceiptGrammarReuseProjectionParity(t *testing.T) {
+func assertReceiptGrammarReuseProjectionParity(t *testing.T, mergeRules func(testing.TB, *config.Config)) {
+	t.Helper()
 	const projections = 2048
-	for _, tc := range []struct {
-		name string
-		load func(testing.TB, *config.Config)
-	}{
-		{name: "default"},
-		{name: "healthcare-phi-pii", load: testrules.MergeHealthcare},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			cfg := config.Defaults()
-			cfg.DLP.ScanEnv = false
-			if tc.load != nil {
-				tc.load(t, cfg)
-			}
-			cfg.CanaryTokens = config.CanaryTokens{Enabled: true, Tokens: []config.CanaryToken{{
-				Name: "projection_test_canary", Value: canaryFixture,
-			}}}
-			cfg.DLP.Patterns = append(cfg.DLP.Patterns, config.DLPPattern{
-				Name: "synthetic review notice", Regex: grammarReuseNotice, Severity: config.SeverityLow, Action: config.ActionWarn,
-			})
-			reference := scanner.MustNew(cfg)
-			t.Cleanup(reference.Close)
-			candidate := scanner.MustNew(cfg)
-			t.Cleanup(candidate.Close)
-			rng := rand.New(rand.NewPCG(20261130, 227)) // #nosec G404 -- reproducible synthetic projection corpus.
-			views := make(map[View]int)
-			informational := 0
-			for i := range projections {
-				p := grammarReuseProjection(t, rng, i)
-				want, wantErr := Scan(t.Context(), reference.ScanTextForReceiptDLP, p)
-				ctx, release := scanner.WithSharedDecodes(t.Context())
-				got, gotErr := Scan(ctx, candidate.ScanTextForReceiptDLP, p)
-				release()
-				if !reflect.DeepEqual(gotErr, wantErr) || !reflect.DeepEqual(got, want) {
-					t.Fatalf("projection %d: got report %+v, error %v; want report %+v, error %v", i, got, gotErr, want, wantErr)
-				}
-				informational += len(got.InformationalMatches)
-				if !got.Clean() {
-					views[got.Findings[0].View]++
-				}
-			}
-			if views[ViewFragments] == 0 || views[ViewAtom] == 0 {
-				t.Fatalf("projection corpus needs fragment and atom findings, got %v", views)
-			}
-			if informational == 0 {
-				t.Fatal("projection corpus needs informational matches")
-			}
-			t.Logf("%d projections matched exactly; first finding views %v, informational matches %d", projections, views, informational)
-		})
+	cfg := config.Defaults()
+	cfg.DLP.ScanEnv = false
+	if mergeRules != nil {
+		mergeRules(t, cfg)
 	}
+	cfg.CanaryTokens = config.CanaryTokens{Enabled: true, Tokens: []config.CanaryToken{{
+		Name: "projection_test_canary", Value: canaryFixture,
+	}}}
+	cfg.DLP.Patterns = append(cfg.DLP.Patterns, config.DLPPattern{
+		Name: "synthetic review notice", Regex: grammarReuseNotice, Severity: config.SeverityLow, Action: config.ActionWarn,
+	})
+	reference := scanner.MustNew(cfg)
+	t.Cleanup(reference.Close)
+	candidate := scanner.MustNew(cfg)
+	t.Cleanup(candidate.Close)
+	rng := rand.New(rand.NewPCG(20261130, 227)) // #nosec G404 -- reproducible synthetic projection corpus.
+	views := make(map[View]int)
+	informational := 0
+	for i := range projections {
+		p := grammarReuseProjection(t, rng, i)
+		want, wantErr := Scan(t.Context(), reference.ScanTextForReceiptDLP, p)
+		ctx, release := scanner.WithSharedDecodes(t.Context())
+		got, gotErr := Scan(ctx, candidate.ScanTextForReceiptDLP, p)
+		release()
+		if !reflect.DeepEqual(gotErr, wantErr) || !reflect.DeepEqual(got, want) {
+			t.Fatalf("projection %d: got report %+v, error %v; want report %+v, error %v", i, got, gotErr, want, wantErr)
+		}
+		informational += len(got.InformationalMatches)
+		if !got.Clean() {
+			views[got.Findings[0].View]++
+		}
+	}
+	if views[ViewFragments] == 0 || views[ViewAtom] == 0 {
+		t.Fatalf("projection corpus needs fragment and atom findings, got %v", views)
+	}
+	if informational == 0 {
+		t.Fatal("projection corpus needs informational matches")
+	}
+	t.Logf("%d projections matched exactly; first finding views %v, informational matches %d", projections, views, informational)
 }
 
 func grammarReuseProjection(t *testing.T, rng *rand.Rand, index int) *Projection {
