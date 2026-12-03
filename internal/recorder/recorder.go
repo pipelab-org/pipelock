@@ -2163,8 +2163,11 @@ func NewWithScanner(cfg Config, sc *scanner.Scanner, key ed25519.PrivateKey) (*R
 	return r, nil
 }
 
-// ReceiptDetector returns the detector this recorder applies to receipt
-// content, or nil when receipt redaction is disabled.
+// ReceiptContentCache returns the clean-result cache that owns this recorder's
+// receipt content detector and exact clean-subsequence reuse, or nil when
+// receipt redaction is disabled or the detector is not scanner-bound. The cache
+// lives and dies with the recorder, so a reload that replaces the request
+// scanner never changes it.
 func (r *Recorder) ReceiptContentCache() *receiptcontent.CachedDetector {
 	if r == nil || r.nop || !r.cfg.Redact {
 		return nil
