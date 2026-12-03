@@ -66,14 +66,16 @@ func isNilSessionRecorder(rec session.Recorder) bool {
 }
 
 type taintDecision struct {
-	Risk                session.SessionRisk
-	Task                session.TaskContext
-	ActionClass         session.ActionClass
-	Sensitivity         session.ActionSensitivity
-	Authority           session.AuthorityKind
-	Result              session.PolicyDecisionResult
-	ActionRef           string
-	TaskOverrideApplied bool
+	Risk                 session.SessionRisk
+	Task                 session.TaskContext
+	ActionClass          session.ActionClass
+	Sensitivity          session.ActionSensitivity
+	Authority            session.AuthorityKind
+	Result               session.PolicyDecisionResult
+	ActionRef            string
+	AfterHostileRef      string
+	AfterHostileOverride bool
+	TaskOverrideApplied  bool
 }
 
 func responseTaintSessionKey(cfg *config.Config, agent, clientIP string, auth envelope.ActorAuth) string {
@@ -464,10 +466,14 @@ func evaluateHTTPActionTaint(cfg *config.Config, rec session.Recorder, method st
 			TaskPermissionMatched:   matched,
 		},
 	)
+	afterHostileEligible := !automaticRedirect && parsedURL.User == nil
+	afterHostileRef := httpAfterHostileActionRef(decision.ActionClass, method, parsedURL)
 	switch decision.Result.Reason {
 	case session.TaskPermissionRequired:
-		if !automaticRedirect && cfg.Taint.AllowsActionAfterHostile(decision.ActionRef, time.Now()) {
+		if afterHostileEligible && cfg.Taint.AllowsActionAfterHostile(afterHostileRef, time.Now()) {
 			decision.Result = session.PolicyDecisionResult{Decision: session.PolicyAllow, Reason: session.TaintTrustOverrideAfterHostile}
+			decision.AfterHostileOverride = true
+			decision.AfterHostileRef = afterHostileRef
 		}
 		return decision
 	case session.TaskPermissionGranted:
@@ -480,9 +486,12 @@ func evaluateHTTPActionTaint(cfg *config.Config, rec session.Recorder, method st
 			return decision
 		}
 	}
-	if trustOverrideApplies(cfg.Taint.TrustOverrides, decision.Risk, decision.ActionRef) ||
-		(!automaticRedirect && decision.Risk.Level < session.TaintExternalHostile && cfg.Taint.AllowsActionAfterHostile(decision.ActionRef, time.Now())) {
+	if trustOverrideApplies(cfg.Taint.TrustOverrides, decision.Risk, decision.ActionRef) {
 		decision.Result = session.PolicyDecisionResult{Decision: session.PolicyAllow, Reason: "taint_trust_override"}
+	} else if afterHostileEligible && decision.Risk.Level < session.TaintExternalHostile && cfg.Taint.AllowsActionAfterHostile(afterHostileRef, time.Now()) {
+		decision.Result = session.PolicyDecisionResult{Decision: session.PolicyAllow, Reason: "taint_trust_override"}
+		decision.AfterHostileOverride = true
+		decision.AfterHostileRef = afterHostileRef
 	}
 	return decision
 }
@@ -538,6 +547,34 @@ func forwardTaskAdmissionCurrent(rec session.Recorder, task forwardTaskAction, d
 	}
 	_, current, matched := state.TaskPolicySnapshot(task.subject, task.action)
 	return current.CurrentTaskID == decision.Task.CurrentTaskID && (decision.Result.Reason != session.TaskPermissionGranted || matched)
+}
+
+func httpAfterHostileActionRef(action session.ActionClass, method string, parsedURL *url.URL) string {
+	if parsedURL == nil {
+		return httpActionRef(action, method, nil)
+	}
+	scheme := strings.ToLower(parsedURL.Scheme)
+	host := strings.ToLower(parsedURL.Host)
+	if port := parsedURL.Port(); (scheme == "https" && port == "443") || (scheme == "http" && port == "80") {
+		hostname := strings.ToLower(parsedURL.Hostname())
+		if strings.Contains(hostname, ":") {
+			host = "[" + hostname + "]"
+		} else {
+			host = hostname
+		}
+	}
+	requestURI := parsedURL.RequestURI()
+	if requestURI == "" {
+		requestURI = "/"
+	}
+	return fmt.Sprintf(
+		"%s:%s:%s://%s%s",
+		strings.ToLower(action.String()),
+		strings.ToLower(method),
+		scheme,
+		host,
+		requestURI,
+	)
 }
 
 func httpActionRef(action session.ActionClass, method string, parsedURL *url.URL) string {
@@ -706,17 +743,23 @@ func releaseTaintDecision(admitted, after taintDecision) taintDecision {
 		released.Result = after.Result
 		released.Authority = after.Authority
 		released.ActionRef = after.ActionRef
+		released.AfterHostileRef = after.AfterHostileRef
+		released.AfterHostileOverride = after.AfterHostileOverride
 		released.TaskOverrideApplied = after.TaskOverrideApplied
 	}
 	return released
 }
 
 func (p *Proxy) afterHostileOverrideCurrent(d taintDecision) bool {
-	if d.Result.Reason != session.TaintTrustOverrideAfterHostile || p == nil {
+	if (!d.AfterHostileOverride && d.Result.Reason != session.TaintTrustOverrideAfterHostile) || p == nil {
 		return true
 	}
+	ref := d.AfterHostileRef
+	if ref == "" {
+		ref = d.ActionRef
+	}
 	cfg := p.CurrentConfig()
-	return cfg != nil && cfg.Taint.Enabled && cfg.Taint.AllowsActionAfterHostile(d.ActionRef, time.Now())
+	return cfg != nil && cfg.Taint.Enabled && cfg.Taint.AllowsActionAfterHostile(ref, time.Now())
 }
 
 func (d taintDecision) auditDecision() audit.TaintDecision {

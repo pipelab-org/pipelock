@@ -1088,3 +1088,65 @@ func TestAfterHostileOverrideMatchesLiterallyBelowHostile(t *testing.T) {
 		t.Fatalf("glob-like action = %+v, want no override", got.Result)
 	}
 }
+
+func TestAfterHostileOverrideDefaultPortUserinfoAndBelowHostileReload(t *testing.T) {
+	_, p, stop := setupForwardProxyWithInstance(t, func(cfg *config.Config) {
+		cfg.Taint.Enabled = true
+		cfg.Taint.TrustOverrides = []config.TaintTrustOverride{{
+			Scope:        "action",
+			AfterHostile: true,
+			ActionMatch:  "publish:post:https://api.vendor.example/v1/responses",
+			ExpiresAt:    time.Now().Add(time.Hour),
+		}}
+	})
+	t.Cleanup(stop)
+	cfg := p.CurrentConfig()
+
+	hostileRec := &SessionState{}
+	observeHTTPResponseFindings(hostileRec, cfg, "https://docs.vendor.example/page", "text/plain", "forward_response", []session.HostileFindingKind{session.FindingDLP})
+	task := &forwardTaskAction{subject: "test", action: session.TaskAction{Method: http.MethodPost, Destination: "https://api.vendor.example:443/v1/responses", Digest: "abc"}}
+
+	defaultPortURL, err := url.Parse("https://api.vendor.example:443/v1/responses")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := evaluateHTTPTaskTaint(cfg, hostileRec, http.MethodPost, defaultPortURL, true, task); got.Result.Reason != session.TaintTrustOverrideAfterHostile {
+		t.Fatalf("default-port intercepted HTTPS = %+v, want %s", got.Result, session.TaintTrustOverrideAfterHostile)
+	}
+
+	otherPortURL, err := url.Parse("https://api.vendor.example:8443/v1/responses")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := evaluateHTTPTaskTaint(cfg, hostileRec, http.MethodPost, otherPortURL, true, task); got.Result.Decision == session.PolicyAllow {
+		t.Fatalf("non-default port = %+v, want refusal", got.Result)
+	}
+
+	userinfoURL, err := url.Parse("https://user:pass@api.vendor.example/v1/responses")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := evaluateHTTPTaskTaint(cfg, hostileRec, http.MethodPost, userinfoURL, true, task); got.Result.Decision == session.PolicyAllow {
+		t.Fatalf("userinfo URL under hostile taint = %+v, want refusal", got.Result)
+	}
+
+	untrustedRec := &SessionState{}
+	observeHTTPResponseTaint(untrustedRec, cfg, "https://docs.vendor.example/page", "text/plain", "forward_response", false)
+	if got := evaluateHTTPTaskTaint(cfg, untrustedRec, http.MethodPost, userinfoURL, true, task); got.Result.Decision == session.PolicyAllow {
+		t.Fatalf("userinfo URL below hostile taint = %+v, want refusal", got.Result)
+	}
+
+	belowHostile := evaluateHTTPTaskTaint(cfg, untrustedRec, http.MethodPost, defaultPortURL, true, task)
+	if belowHostile.Result.Reason != "taint_trust_override" || !belowHostile.AfterHostileOverride {
+		t.Fatalf("below-hostile admission = %+v, want taint_trust_override with AfterHostileOverride", belowHostile)
+	}
+	if !p.afterHostileOverrideCurrent(belowHostile) {
+		t.Fatal("expected live config to confirm unchanged below-hostile after_hostile override")
+	}
+	updated := cfg.Clone()
+	updated.Taint.TrustOverrides = nil
+	p.cfgPtr.Store(updated)
+	if p.afterHostileOverrideCurrent(belowHostile) {
+		t.Fatal("expected revoked below-hostile after_hostile override to fail live config check")
+	}
+}

@@ -358,7 +358,7 @@ func TestTaintExternalMCPServerCloneHashWarnings(t *testing.T) {
 
 func TestTaintAfterHostileConfigLoadAndReload(t *testing.T) {
 	const action = "action_match: 'publish:post:https://api.vendor.example:8318/v1/responses'"
-	const expiry = "expires_at: 2099-01-01T00:00:00Z"
+	expiry := "expires_at: " + time.Now().UTC().Add(24*time.Hour).Format(time.RFC3339)
 	const enabled = "after_hostile: true"
 	for _, tc := range []struct {
 		name, fields, wantErr string

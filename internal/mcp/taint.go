@@ -64,18 +64,19 @@ const (
 )
 
 type taintDecision struct {
-	Risk                session.SessionRisk
-	Task                session.TaskContext
-	ActionClass         session.ActionClass
-	Sensitivity         session.ActionSensitivity
-	Authority           session.AuthorityKind
-	Result              session.PolicyDecisionResult
-	ActionRef           string
-	OverrideRefs        []string
-	RequiresReauth      bool
-	TaskOverrideApplied bool
-	taskAction          session.TaskAction
-	taskRefusal         string
+	Risk                 session.SessionRisk
+	Task                 session.TaskContext
+	ActionClass          session.ActionClass
+	Sensitivity          session.ActionSensitivity
+	Authority            session.AuthorityKind
+	Result               session.PolicyDecisionResult
+	ActionRef            string
+	OverrideRefs         []string
+	RequiresReauth       bool
+	AfterHostileOverride bool
+	TaskOverrideApplied  bool
+	taskAction           session.TaskAction
+	taskRefusal          string
 }
 
 func observeMCPResponseTaint(opts MCPProxyOpts, promptHit bool) {
@@ -166,6 +167,7 @@ func evaluateMCPTaskTaint(opts MCPProxyOpts, toolName, argsJSON string, action s
 		if decision.ActionClass != session.ActionClassSecret && decision.ActionClass != session.ActionClassExec {
 			if ref := mcpExactOverrideRef(taintCfg, toolName, argsJSON); ref != "" {
 				decision.ActionRef = ref
+				decision.AfterHostileOverride = true
 				decision.Result = session.PolicyDecisionResult{Decision: session.PolicyAllow, Reason: session.TaintTrustOverrideAfterHostile}
 			}
 		}
@@ -186,8 +188,16 @@ func evaluateMCPTaskTaint(opts MCPProxyOpts, toolName, argsJSON string, action s
 			return decision
 		}
 	}
-	if taintTrustOverrideApplies(taintCfg.TrustOverrides, decision.Risk, decision.OverrideRefs) ||
-		(decision.Risk.Level < session.TaintExternalHostile && mcpExactOverrideRef(taintCfg, toolName, argsJSON) != "") {
+	if taintTrustOverrideApplies(taintCfg.TrustOverrides, decision.Risk, decision.OverrideRefs) {
+		decision.Result = session.PolicyDecisionResult{
+			Decision: session.PolicyAllow,
+			Reason:   "taint_trust_override",
+		}
+	} else if decision.Risk.Level < session.TaintExternalHostile &&
+		decision.ActionClass != session.ActionClassSecret &&
+		decision.ActionClass != session.ActionClassExec &&
+		mcpExactOverrideRef(taintCfg, toolName, argsJSON) != "" {
+		decision.AfterHostileOverride = true
 		decision.Result = session.PolicyDecisionResult{
 			Decision: session.PolicyAllow,
 			Reason:   "taint_trust_override",
@@ -260,7 +270,7 @@ func (d *taintDecision) recordTaskReleaseRefusal(refusal string) string {
 }
 
 func mcpTaskReleaseRefusal(opts MCPProxyOpts, frame MCPFrame, admitted taintDecision, redirected bool) string {
-	if admitted.taskAction.Digest == "" {
+	if admitted.taskAction.Digest == "" && !admitted.AfterHostileOverride {
 		state, ok := opts.Rec.(session.RiskState)
 		if !ok || state.RiskSnapshot().Level < session.TaintExternalHostile {
 			return ""
@@ -298,6 +308,9 @@ func mcpTaskReleaseRefusal(opts MCPProxyOpts, frame MCPFrame, admitted taintDeci
 		// turned hostile) is refused unless this exact action was approved.
 		switch current.Result.Decision {
 		case session.PolicyAllow, session.PolicyWarn:
+			if redirected && (admitted.AfterHostileOverride || current.AfterHostileOverride) {
+				break
+			}
 			return ""
 		case session.PolicyAsk:
 			if !redirected && admitted.RequiresReauth && current.taskAction == admitted.taskAction {
@@ -307,6 +320,9 @@ func mcpTaskReleaseRefusal(opts MCPProxyOpts, frame MCPFrame, admitted taintDeci
 	}
 	if redirected {
 		return session.TaskPermissionRequired + " (a tool-policy redirect changes the approved destination)"
+	}
+	if admitted.Result.Reason == session.TaintTrustOverrideAfterHostile || admitted.AfterHostileOverride {
+		return session.TaskApprovalStale + " (the after_hostile override expired or was removed before release)"
 	}
 	return session.TaskPermissionRequired + " (the action needs a current task permission or approval before release)"
 }
