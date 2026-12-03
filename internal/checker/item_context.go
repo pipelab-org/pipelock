@@ -185,6 +185,13 @@ var fileKinds = map[string]string{
 	".log": "log",
 }
 
+// changelogNames are whole base names (extension removed) that mark release
+// history; a name that only starts with one, such as newsletter, does not.
+var changelogNames = map[string]bool{
+	"changelog": true, "changes": true, "news": true, "history": true,
+	"release_notes": true, "release-notes": true, "releases": true,
+}
+
 var pathRoles = map[string]string{
 	"test": "tests", "tests": "tests", "__tests__": "tests", "spec": "tests", "specs": "tests", "testdata": "tests",
 	"doc": "docs", "docs": "docs", "documentation": "docs",
@@ -207,7 +214,7 @@ func FileFields(p string) []ContextValue {
 		kind = "other"
 	}
 	role := "other"
-	if strings.HasPrefix(base, "changelog") || strings.HasPrefix(base, "news") || strings.HasPrefix(base, "history") {
+	if changelogNames[strings.TrimSuffix(base, path.Ext(base))] {
 		role = "changelog"
 	} else {
 		dirs := strings.Split(strings.Trim(path.Dir(p), "/"), "/")

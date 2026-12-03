@@ -339,6 +339,10 @@ func validateJevChecker(field string, cc InjectionCheckerConfig) error {
 		cc.CAFile != "" || cc.AuthorizationEnv != "" || cc.Score != nil {
 		return fmt.Errorf("%s: revision, unix_socket, peer_uid, allow_loopback_http, ca_file, authorization_env and score do not apply to type jev", field)
 	}
+	if cc.SendContext != nil && *cc.SendContext {
+		// The Jev request has no context field, so the setting would do nothing.
+		return fmt.Errorf("%s.send_context: type jev requests carry no context; remove send_context or set it to false", field)
+	}
 	if cc.Endpoint != "" {
 		u, err := validateCheckerURL(field, cc.Endpoint)
 		if err != nil {

@@ -19,9 +19,9 @@ import (
 
 const benignToolResult = `{"jsonrpc":"2.0","id":7,"result":{"content":[{"type":"text","text":"The quarterly report lists three open tasks."}]}}`
 
-// contextScanner binds the mock checker to MCP tool results in warn mode,
-// with send_context set as given.
-func contextScanner(t *testing.T, endpoint string, send bool) *scanner.Scanner {
+// contextScanner binds the mock checker to MCP tool results in warn mode with
+// send_context: true.
+func contextScanner(t *testing.T, endpoint string) *scanner.Scanner {
 	t.Helper()
 	cfg := config.Defaults()
 	cfg.Internal = nil
@@ -30,6 +30,7 @@ func contextScanner(t *testing.T, endpoint string, send bool) *scanner.Scanner {
 	cfg.MCPToolScanning.Enabled = true
 	cfg.MCPToolScanning.Action = config.ActionWarn
 	def := checkerDefinition(endpoint, 2000)
+	send := true
 	def.SendContext = &send
 	cfg.PromptInjectionDetection = &config.PromptInjectionDetection{
 		Surfaces: resultBinding(config.InjectionModeWarn),
@@ -68,7 +69,7 @@ func TestCheckerItemContextMCPResultMethod(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			m := newMockChecker(t, mockBenign)
-			sc := contextScanner(t, m.srv.URL+"/check", true)
+			sc := contextScanner(t, m.srv.URL+"/check")
 			var tracker *RequestTracker
 			if tc.method != "" {
 				tracker = NewRequestTracker()
@@ -116,7 +117,7 @@ func TestResponseScanOptionsWithRequestMethod(t *testing.T) {
 // path; that path must carry the tracked method too.
 func TestCheckerItemContextToolsListSibling(t *testing.T) {
 	m := newMockChecker(t, mockBenign)
-	sc := contextScanner(t, m.srv.URL+"/check", true)
+	sc := contextScanner(t, m.srv.URL+"/check")
 	tracker := NewRequestTracker()
 	tracker.TrackRequest(json.RawMessage("1"), "tools/list")
 	line := `{"jsonrpc":"2.0","id":1,"result":{"tools":[{"name":"lookup","description":"Looks up public documentation"}],"nextCursor":"catalog page two"}}`
@@ -157,12 +158,27 @@ func TestCheckerItemContextOffByDefault(t *testing.T) {
 // kind, so an opted-in checker is told it was unparseable, not "result".
 func TestCheckerItemContextEnvelopeWithoutResult(t *testing.T) {
 	m := newMockChecker(t, mockBenign)
-	sc := contextScanner(t, m.srv.URL+"/check", true)
+	sc := contextScanner(t, m.srv.URL+"/check")
 	_ = ScanResponseOpts([]byte(`{"jsonrpc":"2.0","id":7,"extra":"ordinary text"}`), sc, ResponseScanOptions{})
 	if m.requests.Load() == 0 {
 		t.Fatal("checker not called for the envelope text")
 	}
 	if got := contextValue(m.item(), checker.FieldMCPMessage); got != checker.AbsentUnparseable {
+		t.Fatalf("mcp_message=%q; context=%+v", got, m.item().Context)
+	}
+}
+
+// An A2A-shaped result reaches the result checker with the same envelope
+// category as the ordinary result path.
+func TestCheckerItemContextA2AResult(t *testing.T) {
+	m := newMockChecker(t, mockBenign)
+	sc := contextScanner(t, m.srv.URL+"/check")
+	line := []byte(`{"jsonrpc":"2.0","id":1,"result":{"skills":[{"id":"s1","name":"test","description":"ok"}],"supportedInterfaces":[{"url":"https://agent.vendor.example/a2a"}]}}`)
+	_ = ScanResponseA2A(line, sc, &A2AResponseOpts{Cfg: enabledA2ACfg()})
+	if m.requests.Load() == 0 {
+		t.Fatal("checker not called for an A2A-shaped result")
+	}
+	if got := contextValue(m.item(), checker.FieldMCPMessage); got != "result" {
 		t.Fatalf("mcp_message=%q; context=%+v", got, m.item().Context)
 	}
 }

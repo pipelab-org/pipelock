@@ -1380,6 +1380,10 @@ func ScanResponseA2A(line []byte, sc *scanner.Scanner, a2aOpts *A2AResponseOpts)
 		}
 		// The checker's own timeout bounds its call, not the A2A scan budget.
 		ctx := scanner.WithInjectionSurface(a2aOpts.ScanOpts.scanContext(), config.InjectionSurfaceMCPToolResult)
+		var rpc jsonrpc.RPCResponse
+		if json.Unmarshal(bytes.TrimSpace(line), &rpc) == nil {
+			ctx = withMCPResultContext(ctx, rpc) // same envelope categories as the ordinary result path
+		}
 		return applyResponseChecker(ctx, sc, a2aOpts.ScanOpts, len(line), verdict, whole.Text)
 	}
 

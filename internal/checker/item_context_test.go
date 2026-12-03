@@ -59,6 +59,10 @@ func TestFileFields(t *testing.T) {
 		{"web/locales/en.yaml", "config", "locale"},
 		{"examples/demo/main.py", "code", "examples"},
 		{"CHANGELOG.md", "doc", "changelog"},
+		{"docs/HISTORY.rst", "doc", "changelog"},
+		{"pkg/newsletter.ts", "code", "other"},     // a prefix alone isn't a changelog
+		{"tests/history_test.go", "code", "tests"}, // nor does it hide the directory role
+		{"src/changelog_parser.py", "code", "other"},
 		{`C:\repo\fixtures\input.csv`, "data", "fixtures"},
 		{"/var/log/app/server.log", "log", "other"},
 		{"Makefile", "other", "other"},

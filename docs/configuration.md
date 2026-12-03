@@ -1533,6 +1533,7 @@ Rules:
   without context, so turning a checker on never changes its input by itself.
   A checker can weigh these categories, so enabling them can change its
   verdicts; they come from agent- or upstream-controlled inputs and are hints.
+  `jev` requests carry no context, so `send_context: true` is refused there.
 - Credentials are named by environment variable (`authorization_env`,
   `api_key_env`) and read at startup and reload. An unset variable is a
   startup warning, and that checker then reports every item unassessed.

@@ -3,7 +3,10 @@
 
 package config
 
-import "testing"
+import (
+	"strings"
+	"testing"
+)
 
 func sendContextPolicyConfig(send *bool) *Config {
 	allow := true
@@ -45,5 +48,25 @@ func TestSendContextSnapshotIsCopied(t *testing.T) {
 	cc, ok := p.Checker("c")
 	if !ok || cc.SendContext == nil || !*cc.SendContext {
 		t.Fatalf("snapshot followed the source pointer: %+v", cc.SendContext)
+	}
+}
+
+// A jev request has no context field, so send_context: true is refused rather
+// than silently ignored; false is accepted.
+func TestSendContextRejectedForJev(t *testing.T) {
+	yes, no := true, false
+	jev := func(send *bool) error {
+		cfg := Defaults()
+		cfg.PromptInjectionDetection = &PromptInjectionDetection{Checkers: map[string]InjectionCheckerConfig{"j": {
+			Type: InjectionCheckerTypeJev, Model: "jev-1.14.0", APIKeyEnv: "SEND_CONTEXT_TEST" + "_KEY", Threshold: func() *float64 { v := 0.5; return &v }(),
+			TimeoutMS: 1000, MaxRequestBytes: 1 << 16, MaxResponseBytes: 1 << 12, SendContentOffHost: &yes, SendContext: send,
+		}}}
+		return cfg.Validate()
+	}
+	if err := jev(&yes); err == nil || !strings.Contains(err.Error(), "send_context") {
+		t.Fatalf("jev with send_context: true validated: %v", err)
+	}
+	if err := jev(&no); err != nil {
+		t.Fatalf("jev with send_context: false rejected: %v", err)
 	}
 }
