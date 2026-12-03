@@ -140,7 +140,7 @@ func admitInterceptTaint(ic *InterceptContext, w http.ResponseWriter, body *[]by
 			}
 		}
 		ic.taintTask.action = forwardRequestTaskAction(r, bodyBytes)
-		bodyCtx = buildHTTPTaintBodyContext(ic.taintConfig, r, bodyBytes)
+		bodyCtx = buildHTTPTaintBodyContextWithIngress(ic.taintConfig, r, ic.taintIngressReq, bodyBytes)
 		matched := ic.evaluateInterceptRequestTaintWithBody(r, bodyCtx)
 		if matched.Task.CurrentTaskID != decision.Task.CurrentTaskID {
 			matched.Result = session.PolicyDecisionResult{Decision: session.PolicyBlock, Reason: session.TaskApprovalStale}
