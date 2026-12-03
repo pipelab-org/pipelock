@@ -889,6 +889,24 @@ func TestTaintTrustOverride_BodyConstrainedExplicitDefaultPorts(t *testing.T) {
 			GraphQL:     &config.TaintTrustOverrideGraphQL{OperationTypes: []string{"query"}},
 			ExpiresAt:   future,
 		},
+		{
+			Scope:       "action",
+			ActionMatch: "publish:post:https://*.wild.example:443/api/graphql",
+			GraphQL:     &config.TaintTrustOverrideGraphQL{OperationTypes: []string{"query"}},
+			ExpiresAt:   future,
+		},
+		{
+			Scope:       "action",
+			ActionMatch: "publish:post:https://*:443/wildcard-only",
+			GraphQL:     &config.TaintTrustOverrideGraphQL{OperationTypes: []string{"query"}},
+			ExpiresAt:   future,
+		},
+		{
+			Scope:       "action",
+			ActionMatch: "publish:post:https://portwild.vendor.example:*/api/graphql",
+			GraphQL:     &config.TaintTrustOverrideGraphQL{OperationTypes: []string{"query"}},
+			ExpiresAt:   future,
+		},
 	}
 
 	sess := &SessionState{}
@@ -972,14 +990,60 @@ func TestTaintTrustOverride_BodyConstrainedExplicitDefaultPorts(t *testing.T) {
 			wantCandidate: false,
 			wantDecision:  session.PolicyAsk,
 		},
+		{
+			name:          "wildcard host :443 matches omitted default port",
+			target:        "https://sub.wild.example/api/graphql",
+			body:          `{"query":"query { jobs { totalCount } }"}`,
+			wantCandidate: true,
+			wantDecision:  session.PolicyAllow,
+		},
+		{
+			name:          "wildcard host :443 matches explicit :443",
+			target:        "https://sub.wild.example:443/api/graphql",
+			body:          `{"query":"query { jobs { totalCount } }"}`,
+			wantCandidate: true,
+			wantDecision:  session.PolicyAllow,
+		},
+		{
+			name:          "wildcard host :443 rejects explicit non-default :8443",
+			target:        "https://sub.wild.example:8443/api/graphql",
+			body:          `{"query":"query { jobs { totalCount } }"}`,
+			wantCandidate: false,
+			wantDecision:  session.PolicyAsk,
+		},
+		{
+			name:          "star host :443 matches default port and rejects :8443",
+			target:        "https://any.vendor.example/wildcard-only",
+			body:          `{"query":"query { jobs { totalCount } }"}`,
+			wantCandidate: true,
+			wantDecision:  session.PolicyAllow,
+		},
+		{
+			name:          "star host :443 rejects non-default :8443",
+			target:        "https://any.vendor.example:8443/wildcard-only",
+			body:          `{"query":"query { jobs { totalCount } }"}`,
+			wantCandidate: false,
+			wantDecision:  session.PolicyAsk,
+		},
+		{
+			name:          "wildcard port pattern agrees on explicit :443 candidate and final match",
+			target:        "https://portwild.vendor.example:443/api/graphql",
+			body:          `{"query":"query { jobs { totalCount } }"}`,
+			wantCandidate: true,
+			wantDecision:  session.PolicyAllow,
+		},
 	}
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			u := mustParseURL(t, tc.target)
 			actionRef := httpActionRef(session.ActionClassPublish, http.MethodPost, u)
-			if got := hasCandidateBodyTrustOverride(cfg.Taint.TrustOverrides, risk, actionRef); got != tc.wantCandidate {
-				t.Fatalf("hasCandidateBodyTrustOverride(%q) = %t, want %t", actionRef, got, tc.wantCandidate)
+			legacyRef := actionRef
+			if host := strings.ToLower(u.Host); host != canonicalActionRefHost(strings.ToLower(u.Scheme), u) {
+				legacyRef = formatHTTPActionRef(session.ActionClassPublish, http.MethodPost, u, host)
+			}
+			if got := hasCandidateBodyTrustOverride(cfg.Taint.TrustOverrides, risk, actionRef, legacyRef); got != tc.wantCandidate {
+				t.Fatalf("hasCandidateBodyTrustOverride(%q, %q) = %t, want %t", actionRef, legacyRef, got, tc.wantCandidate)
 			}
 			raw := []byte(tc.body)
 			req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, tc.target, bytes.NewReader(raw))
@@ -990,6 +1054,62 @@ func TestTaintTrustOverride_BodyConstrainedExplicitDefaultPorts(t *testing.T) {
 				t.Fatalf("decision = %v (%q), want %v", dec.Result.Decision, dec.Result.Reason, tc.wantDecision)
 			}
 		})
+	}
+
+	// Runtime task override with wildcard host + explicit :443 must also reject :8443.
+	rtOverrides := []session.TrustOverride{
+		{
+			Scope:       taintScopeTask,
+			TaskID:      "task-1",
+			ActionMatch: "publish:post:https://*:443/api/graphql",
+			ExpiresAt:   future,
+		},
+	}
+	taskCtx := session.TaskContext{CurrentTaskID: "task-1"}
+	if !runtimeTrustOverrideApplies(rtOverrides, taskCtx, risk, "publish:post:https://api.vendor.example/api/graphql") {
+		t.Fatal("runtime override with *:443 did not match omitted default port")
+	}
+	if runtimeTrustOverrideApplies(rtOverrides, taskCtx, risk, "publish:post:https://api.vendor.example:8443/api/graphql") {
+		t.Fatal("runtime override with *:443 matched explicit non-default port :8443")
+	}
+
+	// End-to-end forward proxy: explicit :443 request matching wildcard-port pattern
+	// must defer body admission and allow a read-only GraphQL query headlessly.
+	fp, _, frec, _, _ := newTaintInterceptFixture(t, func(c *config.Config) {
+		c.ForwardProxy.Enabled = true
+		c.RequestBodyScanning.Enabled = false
+		c.Taint.Enabled = true
+		c.Taint.Policy = config.ModeBalanced
+		c.Taint.TrustOverrides = []config.TaintTrustOverride{
+			{
+				Scope:       "action",
+				ActionMatch: "publish:post:https://portwild.vendor.example:*/api/graphql",
+				GraphQL:     &config.TaintTrustOverrideGraphQL{OperationTypes: []string{"query"}},
+				ExpiresAt:   future,
+			},
+		}
+		c.DNS.HostOverrides = map[string][]string{"portwild.vendor.example": {"127.0.0.1"}}
+		c.SSRF.IPAllowlist = []string{"127.0.0.0/8"}
+	})
+	WithTaintRecorder(frec)(fp)
+	var calls atomic.Int32
+	fp.client = &http.Client{Transport: forwardBoundaryRoundTripper(func(r *http.Request) (*http.Response, error) {
+		calls.Add(1)
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{"Content-Type": {"application/json"}},
+			Body:       io.NopCloser(strings.NewReader(`{"data":{}}`)),
+			Request:    r,
+		}, nil
+	})}
+	taintTransportExposure(t, frec, fp.CurrentConfig(), session.TaintExternalUntrusted)
+	fwdReq := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "https://portwild.vendor.example:443/api/graphql", strings.NewReader(`{"query":"query { jobs { totalCount } }"}`))
+	fwdReq.Header.Set("Content-Type", "application/json")
+	fwdReq.RemoteAddr = net.JoinHostPort(testLoopbackIP, "43225")
+	fwdW := httptest.NewRecorder()
+	fp.handleForwardHTTP(fwdW, fwdReq)
+	if fwdW.Code != http.StatusOK || calls.Load() != 1 {
+		t.Fatalf("forward explicit :443 wildcard-port override: status=%d calls=%d body=%q, want 200/1", fwdW.Code, calls.Load(), fwdW.Body.String())
 	}
 }
 

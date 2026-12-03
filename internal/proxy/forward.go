@@ -1604,7 +1604,7 @@ func (p *Proxy) handleForwardHTTP(w http.ResponseWriter, r *http.Request) {
 
 	forwardDeferredBodyOverride := forwardTaint.Result.Decision == session.PolicyAsk &&
 		forwardTaint.Result.Reason != session.TaskPermissionRequired &&
-		hasCandidateBodyTrustOverride(cfg.Taint.TrustOverrides, forwardTaint.Risk, forwardTaint.ActionRef)
+		hasCandidateBodyTrustOverride(cfg.Taint.TrustOverrides, forwardTaint.Risk, forwardTaint.ActionRef, forwardTaint.LegacyActionRef)
 	if forwardTaint.Result.Reason != session.TaskPermissionRequired && !forwardDeferredBodyOverride &&
 		(forwardTaint.Result.Decision == session.PolicyAsk || forwardTaint.Result.Decision == session.PolicyBlock) {
 		p.logger.LogTaintDecision(
@@ -2551,7 +2551,7 @@ func (p *Proxy) handleForwardHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	if taskTaint.Result.Decision == session.PolicyAsk && taskTaint.Result.Reason != session.TaskPermissionRequired &&
 		(forwardTaintBodyCtx == nil || !forwardTaintBodyCtx.bodyPresent) &&
-		hasCandidateBodyTrustOverride(cfg.Taint.TrustOverrides, taskTaint.Risk, taskTaint.ActionRef) {
+		hasCandidateBodyTrustOverride(cfg.Taint.TrustOverrides, taskTaint.Risk, taskTaint.ActionRef, taskTaint.LegacyActionRef) {
 		bufferRequestBodyForTaint(outReq, &forwardBodyBytes, taintBodyLimit(cfg))
 		forwardTaintBodyCtx = buildHTTPTaintBodyContext(cfg, outReq, forwardBodyBytes)
 		taskTaint = evaluateHTTPTaskTaintWithBody(cfg, forwardRec, outReq.Method, outReq.URL, requestHasBody(outReq), &forwardTask, forwardTaintBodyCtx)

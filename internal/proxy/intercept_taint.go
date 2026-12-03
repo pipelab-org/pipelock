@@ -108,7 +108,7 @@ func admitInterceptTaint(ic *InterceptContext, w http.ResponseWriter, body *[]by
 	}
 	if decision.Result.Decision == session.PolicyAsk && decision.Result.Reason != session.TaskPermissionRequired &&
 		ic.taintConfig != nil && (bodyCtx == nil || !bodyCtx.bodyPresent) &&
-		hasCandidateBodyTrustOverride(ic.taintConfig.Taint.TrustOverrides, decision.Risk, decision.ActionRef) {
+		hasCandidateBodyTrustOverride(ic.taintConfig.Taint.TrustOverrides, decision.Risk, decision.ActionRef, decision.LegacyActionRef) {
 		bodyBytes = bufferRequestBodyForTaint(r, body, taintBodyLimit(ic.taintConfig))
 		bodyCtx = buildHTTPTaintBodyContext(ic.taintConfig, r, bodyBytes)
 		decision = ic.evaluateInterceptRequestTaintWithBody(r, bodyCtx)

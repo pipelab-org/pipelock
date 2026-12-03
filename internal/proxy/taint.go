@@ -73,6 +73,7 @@ type taintDecision struct {
 	Authority           session.AuthorityKind
 	Result              session.PolicyDecisionResult
 	ActionRef           string
+	LegacyActionRef     string
 	TaskOverrideApplied bool
 }
 
@@ -465,6 +466,7 @@ func classifyHTTPTaskTaintWithBody(cfg *config.Config, rec session.Recorder, met
 	if host := strings.ToLower(parsedURL.Host); host != canonicalActionRefHost(strings.ToLower(parsedURL.Scheme), parsedURL) {
 		legacyRef = formatHTTPActionRef(decision.ActionClass, method, parsedURL, host)
 	}
+	decision.LegacyActionRef = legacyRef
 	var matched bool
 	if state, ok := rec.(session.TaskPermissionState); ok && task != nil {
 		decision.Risk, decision.Task, matched = state.TaskPolicySnapshot(task.subject, task.action)
@@ -612,36 +614,89 @@ func (p *Proxy) liveAgentConfig(profile string) *config.Config {
 	return p.CurrentConfig()
 }
 
-// canonicalActionMatchPattern strips an explicit default port (:443 for https,
-// :80 for http) from the authority segment of an HTTP action_match pattern so
-// overrides written with explicit default ports match canonical actionRefs in
-// both candidate matching and final matching. Non-default ports are preserved.
-func canonicalActionMatchPattern(pattern string) string {
-	lower := strings.ToLower(pattern)
-	for _, spec := range []struct {
-		scheme      string
-		defaultPort string
+// splitHTTPActionRef splits an HTTP actionRef or action_match pattern around
+// its scheme ("https://" or "http://") into prefix, lowercased scheme,
+// authority (host[:port]), and remaining path/query/fragment.
+func splitHTTPActionRef(s string) (prefix, scheme, authority, rest string, ok bool) {
+	lower := strings.ToLower(s)
+	for _, candidate := range []struct {
+		name   string
+		marker string
 	}{
-		{scheme: "https://", defaultPort: ":443"},
-		{scheme: "http://", defaultPort: ":80"},
+		{name: "https", marker: "https://"},
+		{name: "http", marker: "http://"},
 	} {
-		idx := strings.Index(lower, spec.scheme)
+		idx := strings.Index(lower, candidate.marker)
 		if idx < 0 {
 			continue
 		}
-		authStart := idx + len(spec.scheme)
-		rest := pattern[authStart:]
-		authEnd := strings.IndexAny(rest, "/?#")
+		authStart := idx + len(candidate.marker)
+		tail := s[authStart:]
+		authEnd := strings.IndexAny(tail, "/?#")
 		if authEnd < 0 {
-			authEnd = len(rest)
+			authEnd = len(tail)
 		}
-		authority := rest[:authEnd]
-		if len(authority) > len(spec.defaultPort) && strings.HasSuffix(authority, spec.defaultPort) {
-			return pattern[:authStart] + authority[:len(authority)-len(spec.defaultPort)] + rest[authEnd:]
-		}
-		return pattern
+		return s[:idx], candidate.name, tail[:authEnd], tail[authEnd:], true
 	}
-	return pattern
+	return "", "", "", "", false
+}
+
+// splitAuthorityHostPort splits a host[:port] authority while keeping brackets
+// on IPv6 literals intact.
+func splitAuthorityHostPort(authority string) (host, port string) {
+	if strings.HasPrefix(authority, "[") {
+		if end := strings.IndexByte(authority, ']'); end >= 0 {
+			if end+1 < len(authority) && authority[end+1] == ':' {
+				return authority[:end+1], authority[end+2:]
+			}
+			return authority, ""
+		}
+		return authority, ""
+	}
+	if colon := strings.LastIndexByte(authority, ':'); colon >= 0 {
+		return authority[:colon], authority[colon+1:]
+	}
+	return authority, ""
+}
+
+// actionRefMatchesPattern matches an actionRef against an action_match wildcard
+// pattern while keeping explicit default-port constraints (:443 for https, :80
+// for http) separate from host wildcards. A pattern such as
+// "publish:post:https://*:443/api/graphql" matches requests on the omitted or
+// explicit default port 443 and rejects explicit non-default ports such as
+// ":8443".
+func actionRefMatchesPattern(actionRef, pattern string) bool {
+	patPrefix, patScheme, patAuthority, patRest, patOK := splitHTTPActionRef(pattern)
+	if patOK {
+		defaultPort := ":80"
+		defaultPortNum := "80"
+		if patScheme == "https" {
+			defaultPort = ":443"
+			defaultPortNum = "443"
+		}
+		if len(patAuthority) > len(defaultPort) && strings.HasSuffix(patAuthority, defaultPort) {
+			hostPattern := patAuthority[:len(patAuthority)-len(defaultPort)]
+			refPrefix, refScheme, refAuthority, refRest, refOK := splitHTTPActionRef(actionRef)
+			if !refOK || refScheme != patScheme {
+				return false
+			}
+			refHost, refPort := splitAuthorityHostPort(refAuthority)
+			if refHost == "" || (refPort != "" && refPort != defaultPortNum) {
+				return false
+			}
+			return wildcardMatch(refPrefix, patPrefix) &&
+				wildcardMatch(refHost, hostPattern) &&
+				wildcardMatch(refRest, patRest)
+		}
+	}
+	return wildcardMatch(actionRef, pattern)
+}
+
+func overrideMatchesAnyRef(override config.TaintTrustOverride, risk session.SessionRisk, actionRef, legacyRef string) bool {
+	if overrideMatches(override, risk, actionRef) {
+		return true
+	}
+	return legacyRef != "" && legacyRef != actionRef && overrideMatches(override, risk, legacyRef)
 }
 
 func trustOverrideApplies(overrides []config.TaintTrustOverride, risk session.SessionRisk, actionRef string) bool {
@@ -654,8 +709,7 @@ func trustOverrideAppliesWithBody(overrides []config.TaintTrustOverride, risk se
 		if !override.ExpiresAt.IsZero() && override.ExpiresAt.Before(now) {
 			continue
 		}
-		if !overrideMatches(override, risk, actionRef) &&
-			(legacyRef == actionRef || !overrideMatches(override, risk, legacyRef)) {
+		if !overrideMatchesAnyRef(override, risk, actionRef, legacyRef) {
 			continue
 		}
 		if !taintOverrideBodyMatches(override, bodyCtx) {
@@ -666,7 +720,7 @@ func trustOverrideAppliesWithBody(overrides []config.TaintTrustOverride, risk se
 	return false
 }
 
-func hasCandidateBodyTrustOverride(overrides []config.TaintTrustOverride, risk session.SessionRisk, actionRef string) bool {
+func hasCandidateBodyTrustOverride(overrides []config.TaintTrustOverride, risk session.SessionRisk, actionRef, legacyRef string) bool {
 	now := time.Now().UTC()
 	for _, override := range overrides {
 		if !override.HasHTTPBodyConstraints() {
@@ -675,7 +729,7 @@ func hasCandidateBodyTrustOverride(overrides []config.TaintTrustOverride, risk s
 		if !override.ExpiresAt.IsZero() && override.ExpiresAt.Before(now) {
 			continue
 		}
-		if overrideMatches(override, risk, actionRef) {
+		if overrideMatchesAnyRef(override, risk, actionRef, legacyRef) {
 			return true
 		}
 	}
@@ -683,10 +737,9 @@ func hasCandidateBodyTrustOverride(overrides []config.TaintTrustOverride, risk s
 }
 
 func overrideMatches(override config.TaintTrustOverride, risk session.SessionRisk, actionRef string) bool {
-	actionPattern := canonicalActionMatchPattern(override.ActionMatch)
 	switch override.Scope {
 	case taintScopeAction:
-		if actionPattern == "" || !wildcardMatch(actionRef, actionPattern) {
+		if override.ActionMatch == "" || !actionRefMatchesPattern(actionRef, override.ActionMatch) {
 			return false
 		}
 		if override.SourceMatch != "" && !riskSourceMatches(risk, override.SourceMatch) {
@@ -697,7 +750,7 @@ func overrideMatches(override config.TaintTrustOverride, risk session.SessionRis
 		if override.SourceMatch == "" || !riskSourceMatches(risk, override.SourceMatch) {
 			return false
 		}
-		if actionPattern != "" && !wildcardMatch(actionRef, actionPattern) {
+		if override.ActionMatch != "" && !actionRefMatchesPattern(actionRef, override.ActionMatch) {
 			return false
 		}
 		return true
@@ -718,7 +771,7 @@ func runtimeTrustOverrideApplies(overrides []session.TrustOverride, task session
 		if !override.ExpiresAt.IsZero() && override.ExpiresAt.Before(now) {
 			continue
 		}
-		if override.ActionMatch != "" && !wildcardMatch(actionRef, canonicalActionMatchPattern(override.ActionMatch)) {
+		if override.ActionMatch != "" && !actionRefMatchesPattern(actionRef, override.ActionMatch) {
 			continue
 		}
 		if override.SourceMatch != "" && !riskSourceMatches(risk, override.SourceMatch) {
