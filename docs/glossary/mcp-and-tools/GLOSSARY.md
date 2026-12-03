@@ -41,7 +41,7 @@ A sequence of tool activity considered together for a security decision.
 _Avoid_: single tool call, receipt chain
 
 **Taint**:
-A session-level classification, derived from untrusted content the agent has observed, that escalates scrutiny of later protected actions.
+A session-level classification, derived from untrusted content the agent has observed, that can affect later protected-action decisions depending on policy.
 _Avoid_: per-datum label, permanent data classification, proof of compromise
 
 **Verified Caller**:

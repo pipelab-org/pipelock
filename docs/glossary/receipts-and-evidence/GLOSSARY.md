@@ -31,7 +31,7 @@ A periodic record of **Hash Chain** state that can be signed.
 _Avoid_: guarantee of a complete history, external anchor
 
 **Transcript Root**:
-The hash of the final receipt in a verified writer chain, identifying that chain's presented end. The **Flight Recorder** also writes this value as a sealing entry on clean shutdown; a run without that entry has no end commitment.
+The hash of the final receipt in a verified writer chain, identifying that chain's presented end. The **Flight Recorder** also writes this value as a sealing entry on clean shutdown; without that entry, the recorder seal is absent, though a legacy chain's end can still be proven against an independently supplied expected head.
 _Avoid_: proof of all activity, automatically independent witness
 
 **Anchor**:

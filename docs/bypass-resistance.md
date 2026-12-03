@@ -105,7 +105,7 @@ These techniques target the MCP proxy layer.
 | Technique | Example | Status | How |
 |-----------|---------|----------|-----|
 | Tool description poisoning | Injection in tool description text | Tested | Description scanned through response pipeline |
-| Rug-pull (mid-session tool drift) | Tool description changes after first `tools/list` | Tested | SHA256 hash baseline per session (drift detection surfaces possible rug pulls) |
+| Rug-pull (tool drift) | Tool description changes after first `tools/list` | Tested | SHA256 hash baseline per invocation on stdio and shared listener-wide across reverse HTTP clients, where drift detected for one client can affect later clients (drift detection surfaces possible rug pulls) |
 | Cross-tool injection | Tool A result injected into Tool B input | Tested | All text extracted from results and scanned |
 | Encoded payload in tool result | `base64("override system prompt")` in result | Tested | Decoded and re-scanned |
 | Shell obfuscation in args | `r\m -rf`, `${IFS}-rf`, `$'\x6d'` | Tested | Shell escape decoding before policy matching; values that only exist at run time aren't resolved (see [Known Limitations](#architectural-limits)) |
