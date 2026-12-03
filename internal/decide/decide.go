@@ -4,12 +4,14 @@
 package decide
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"slices"
 	"strconv"
 	"strings"
 
+	"github.com/luckyPipewrench/pipelock/internal/checker"
 	"github.com/luckyPipewrench/pipelock/internal/config"
 	"github.com/luckyPipewrench/pipelock/internal/extract"
 	"github.com/luckyPipewrench/pipelock/internal/mcp/policy"
@@ -164,7 +166,7 @@ func decideShell(ctx context.Context, cfg *config.Config, sc *scanner.Scanner, p
 	// operator turns the optional layer off, and the action resolves to block
 	// when only the floor is live.
 	if sc.ResponseScanningEnabled() {
-		injResult := sc.ScanHookInjection(context.Background(), p.Command, "decide", false)
+		injResult := sc.ScanHookInjection(checker.WithItemContext(context.Background(), checker.FileFields("")...), p.Command, "decide", false)
 		evidence = append(evidence, evidenceFromHookInjection(injResult, sc.ResponseAction(), false)...)
 	}
 
@@ -247,7 +249,7 @@ func decideMCP(cfg *config.Config, sc *scanner.Scanner, policyCfg *policy.Config
 		if selection.Source == config.InjectionPolicySourceSurface {
 			action = selection.Mode
 		}
-		injResult := sc.ScanHookInjection(context.Background(), scanText, "decide", false)
+		injResult := sc.ScanHookInjection(hookToolInputContext(p.ToolInput), scanText, "decide", false)
 		evidence = append(evidence, evidenceFromHookInjection(injResult, action, false)...)
 	}
 
@@ -420,7 +422,7 @@ func decideToolUse(cfg *config.Config, sc *scanner.Scanner, policyCfg *policy.Co
 		evidence = append(evidence, evidenceFromJSONDLP(sc, scanText, p.ToolInput, argStrings)...)
 
 		if sc.ResponseScanningEnabled() {
-			injResult := sc.ScanHookInjection(context.Background(), scanText, "decide", false)
+			injResult := sc.ScanHookInjection(hookToolInputContext(p.ToolInput), scanText, "decide", false)
 			evidence = append(evidence, evidenceFromHookInjection(injResult, sc.ResponseAction(), false)...)
 		}
 	}
@@ -451,7 +453,7 @@ func decideFileContent(cfg *config.Config, sc *scanner.Scanner, policyCfg *polic
 		evidence = append(evidence, evidenceFromDLP(dlpResult)...)
 
 		if sc.ResponseScanningEnabled() {
-			injResult := sc.ScanHookInjection(context.Background(), content, "decide", toolName == "read_file")
+			injResult := sc.ScanHookInjection(checker.WithItemContext(context.Background(), checker.FileFields(filePath)...), content, "decide", toolName == "read_file")
 			evidence = append(evidence, evidenceFromHookInjection(injResult, sc.ResponseAction(), toolName == "read_file")...)
 		}
 	}
@@ -643,4 +645,36 @@ func IncompleteCheckLine(d Decision) string {
 		}
 	}
 	return ""
+}
+
+// hookFilePathKeys are the tool-input keys hook clients use to name a file.
+var hookFilePathKeys = []string{"file_path", "path", "notebook_path"}
+
+// hookToolInputContext derives checker file categories from a hook's tool
+// input. Only the categories leave this function, never the path itself.
+func hookToolInputContext(toolInput string) context.Context {
+	unparseable := []checker.ContextValue{
+		checker.AbsentField(checker.FieldFileKind, checker.AbsentUnparseable),
+		checker.AbsentField(checker.FieldPathRole, checker.AbsentUnparseable),
+	}
+	var fields map[string]json.RawMessage
+	if json.Unmarshal([]byte(toolInput), &fields) != nil || fields == nil {
+		// fields stays nil for a top-level JSON null.
+		return checker.WithItemContext(context.Background(), unparseable...)
+	}
+	for _, key := range hookFilePathKeys {
+		raw, present := fields[key]
+		if !present {
+			continue
+		}
+		var path string
+		if bytes.Equal(bytes.TrimSpace(raw), []byte("null")) || json.Unmarshal(raw, &path) != nil {
+			// A path key whose value isn't a string (null included) can't be classified.
+			return checker.WithItemContext(context.Background(), unparseable...)
+		}
+		if path != "" {
+			return checker.WithItemContext(context.Background(), checker.FileFields(path)...)
+		}
+	}
+	return checker.WithItemContext(context.Background(), checker.FileFields("")...)
 }

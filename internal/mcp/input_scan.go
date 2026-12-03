@@ -13,6 +13,7 @@ import (
 	"golang.org/x/net/idna"
 
 	"github.com/luckyPipewrench/pipelock/internal/addressprotect"
+	"github.com/luckyPipewrench/pipelock/internal/checker"
 	"github.com/luckyPipewrench/pipelock/internal/config"
 	"github.com/luckyPipewrench/pipelock/internal/extract"
 	"github.com/luckyPipewrench/pipelock/internal/jsonnumber"
@@ -507,7 +508,7 @@ func scanRequestForAgent(ctx context.Context, line []byte, sc *scanner.Scanner, 
 		if err := dlpResult.Err(); err != nil {
 			return InputVerdict{ID: rpc.ID, Method: rpc.Method, Action: config.ActionBlock, Error: "response scan incomplete: " + err.Error()}
 		}
-		injResult = sc.ComposeBufferedInjection(ctx, scanner.BufferedInjectionScan{Surface: config.InjectionSurfaceMCPToolInput, Transport: mcpCheckerTransport(ctx), Direction: "request", Content: raw, Texts: mcpInputCheckerTexts(raw, strs)}, injResult)
+		injResult = sc.ComposeBufferedInjection(checker.WithItemContext(ctx, checker.MCPMethodField(rpc.Method)), scanner.BufferedInjectionScan{Surface: config.InjectionSurfaceMCPToolInput, Transport: mcpCheckerTransport(ctx), Direction: "request", Content: raw, Texts: mcpInputCheckerTexts(raw, strs)}, injResult)
 		if injResult.Failed() {
 			return InputVerdict{ID: rpc.ID, Method: rpc.Method, Clean: false, Action: config.ActionBlock, Error: "response scan incomplete: " + injResult.ScanError}
 		}
@@ -631,7 +632,7 @@ func scanRequestForAgent(ctx context.Context, line []byte, sc *scanner.Scanner, 
 	if err := dlpResult.Err(); err != nil {
 		return InputVerdict{ID: rpc.ID, Method: rpc.Method, Action: config.ActionBlock, Error: "response scan incomplete: " + err.Error()}
 	}
-	injResult = sc.ComposeBufferedInjection(ctx, scanner.BufferedInjectionScan{Surface: config.InjectionSurfaceMCPToolInput, Transport: mcpCheckerTransport(ctx), Direction: "request", Content: joined, Texts: mcpInputCheckerTexts(joined, strs)}, injResult)
+	injResult = sc.ComposeBufferedInjection(checker.WithItemContext(ctx, checker.MCPMethodField(rpc.Method)), scanner.BufferedInjectionScan{Surface: config.InjectionSurfaceMCPToolInput, Transport: mcpCheckerTransport(ctx), Direction: "request", Content: joined, Texts: mcpInputCheckerTexts(joined, strs)}, injResult)
 	if injResult.Failed() {
 		return InputVerdict{ID: rpc.ID, Method: rpc.Method, Clean: false, Action: config.ActionBlock, Error: "response scan incomplete: " + injResult.ScanError}
 	}
@@ -750,7 +751,7 @@ func scanRawBeforeForward(ctx context.Context, raw []byte, sc *scanner.Scanner, 
 	if err := dlpResult.Err(); err != nil {
 		return InputVerdict{ID: recoveredID, Action: config.ActionBlock, Error: "response scan incomplete: " + err.Error()}
 	}
-	injResult = sc.ComposeBufferedInjection(ctx, scanner.BufferedInjectionScan{Surface: config.InjectionSurfaceMCPToolInput, Transport: mcpCheckerTransport(ctx), Direction: "request", Content: text, Texts: mcpInputCheckerTexts(text, strs)}, injResult)
+	injResult = sc.ComposeBufferedInjection(checker.WithItemContext(ctx, checker.AbsentField(checker.FieldMCPMethod, checker.AbsentUnparseable)), scanner.BufferedInjectionScan{Surface: config.InjectionSurfaceMCPToolInput, Transport: mcpCheckerTransport(ctx), Direction: "request", Content: text, Texts: mcpInputCheckerTexts(text, strs)}, injResult)
 	if injResult.Failed() {
 		return InputVerdict{ID: recoveredID, Clean: false, Action: config.ActionBlock, Error: "response scan incomplete: " + injResult.ScanError}
 	}

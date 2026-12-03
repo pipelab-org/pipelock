@@ -23,6 +23,7 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/authority"
 	"github.com/luckyPipewrench/pipelock/internal/blockreason"
 	"github.com/luckyPipewrench/pipelock/internal/capture"
+	"github.com/luckyPipewrench/pipelock/internal/checker"
 	"github.com/luckyPipewrench/pipelock/internal/config"
 	"github.com/luckyPipewrench/pipelock/internal/decide"
 	"github.com/luckyPipewrench/pipelock/internal/envelope"
@@ -3785,7 +3786,7 @@ func (p *Proxy) handleForwardHTTP(w http.ResponseWriter, r *http.Request) {
 		// is enabled, even if response scanning is off.
 		var recoveryAssessment scanner.InjectionAssessment
 		if sc.ResponseScanningEnabled() && (!fwdAuthenticatedArtifact || structured != nil) {
-			scanResult := scanStructuredResponse(r.Context(), sc, cfg, respBody, resp.Request.URL.String(), structured)
+			scanResult := scanStructuredResponse(checker.WithItemContext(r.Context(), checker.ContentTypeField(resp.Header.Get("Content-Type"))), sc, cfg, respBody, resp.Request.URL.String(), structured)
 			scanResult = retainStructuredShieldScan(preShieldScan, scanResult, respBody, structured)
 			recoveryAssessment = scanResult.RecoveryAssessment()
 			if structured != nil {
