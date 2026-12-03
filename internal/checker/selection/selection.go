@@ -72,6 +72,7 @@ func build(cc config.InjectionCheckerConfig, generation string) (checker.Checker
 		Timeout:          time.Duration(cc.TimeoutMS) * time.Millisecond,
 		MaxRequestBytes:  cc.MaxRequestBytes,
 		MaxResponseBytes: cc.MaxResponseBytes,
+		SendContext:      cc.SendContext != nil && *cc.SendContext,
 	}
 	switch cc.Type {
 	case config.InjectionCheckerTypeJev:

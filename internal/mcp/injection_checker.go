@@ -56,6 +56,7 @@ func applyResponseChecker(ctx context.Context, sc *scanner.Scanner, opts Respons
 	}
 	item := checkerItem(config.InjectionSurfaceMCPToolResult, opts.checkerTransport(), originalBytes, parts)
 	item.Completeness = completeness
+	item.Context = checker.SurfaceContext(ctx, config.InjectionSurfaceMCPToolResult)
 	ext, ok := sc.AssessInjection(ctx, config.InjectionSurfaceMCPToolResult, item)
 	if !ok {
 		return verdict

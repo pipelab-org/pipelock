@@ -21,6 +21,7 @@ import (
 
 	"github.com/luckyPipewrench/pipelock/internal/ael"
 	"github.com/luckyPipewrench/pipelock/internal/capture"
+	"github.com/luckyPipewrench/pipelock/internal/checker"
 	"github.com/luckyPipewrench/pipelock/internal/config"
 	decide "github.com/luckyPipewrench/pipelock/internal/decide"
 	"github.com/luckyPipewrench/pipelock/internal/envcontrol"
@@ -610,6 +611,9 @@ func ForwardScanned(reader transport.MessageReader, writer transport.MessageWrit
 			}
 		}
 
+		// The matched request's method reaches checker items as a fixed category.
+		lineScanOpts := respScanOpts.withRequestMethod(trackedMethod)
+
 		switch stream := baseWriter.(type) {
 		case *mcpV3NetworkStreamWriter:
 			writer = stream.messageWriter(line, frame, correlated)
@@ -1056,9 +1060,9 @@ func ForwardScanned(reader transport.MessageReader, writer transport.MessageWrit
 		// nil-tool-config full-response scanning contract (ScanResponseDispatch)
 		// rather than exempting tool descriptions that nobody has inspected.
 		if isToolsList && !toolCfg.HeaderContractsOnly {
-			verdict = scanToolsListNonToolFieldsContext(opts.warnContext(), line, sc, respScanOpts)
+			verdict = scanToolsListNonToolFieldsContext(withRequestMethodContext(opts.warnContext(), trackedMethod), line, sc, lineScanOpts)
 		} else {
-			a2aOpts := opts.a2aResponseOpts(respScanOpts)
+			a2aOpts := opts.a2aResponseOpts(lineScanOpts)
 			a2aOpts.Method = trackedMethod
 			if opts.requireReceipts() || opts.receiptEffects.enabled {
 				a2aOpts.ConfirmCardAcceptance = func(candidate AgentCardScanResult) error {
@@ -1269,7 +1273,7 @@ func ForwardScanned(reader transport.MessageReader, writer transport.MessageWrit
 						outbound = blockResponseReason(verdict.ID, "inbound DLP finding cannot be safely stripped")
 						writeContext = "writing block response"
 					} else {
-						actualAction, msg := stripOrBlockMessageWithOptions(line, sc, logW, verdict.ID, opts.warnContext(), respScanOpts)
+						actualAction, msg := stripOrBlockMessageWithOptions(line, sc, logW, verdict.ID, opts.warnContext(), lineScanOpts)
 						effectiveAction = actualAction
 						outbound = msg
 						writeContext = "writing strip/block response"
@@ -1292,7 +1296,7 @@ func ForwardScanned(reader transport.MessageReader, writer transport.MessageWrit
 				outbound = blockResponseReason(verdict.ID, "inbound DLP finding cannot be safely stripped")
 				writeContext = "writing block response"
 			} else {
-				actualAction, msg := stripOrBlockMessageWithOptions(line, sc, logW, verdict.ID, opts.warnContext(), respScanOpts)
+				actualAction, msg := stripOrBlockMessageWithOptions(line, sc, logW, verdict.ID, opts.warnContext(), lineScanOpts)
 				effectiveAction = actualAction
 				outbound = msg
 				writeContext = "writing strip/block response"
@@ -1458,7 +1462,7 @@ func writeUnparseableResponse(o unparseableResponseOptions) (bool, []byte, error
 	denialAudit := mcpResponseInspectionBlockAudit("MCP response is unparseable")
 	_, _ = fmt.Fprintf(logW, "pipelock: line %d: %s\n", lineNum, detail)
 	scanCtx := opts.warnContext()
-	rawResult := sc.ScanBufferedInjection(scanCtx, scanner.BufferedInjectionScan{Surface: config.InjectionSurfaceMCPToolResult, Transport: mcpCheckerTransport(scanCtx), Content: string(frame.Raw)})
+	rawResult := sc.ScanBufferedInjection(checker.WithItemContext(scanCtx, checker.AbsentField(checker.FieldMCPMessage, checker.AbsentUnparseable), checker.AbsentField(checker.FieldMCPMethod, checker.AbsentUnparseable)), scanner.BufferedInjectionScan{Surface: config.InjectionSurfaceMCPToolResult, Transport: mcpCheckerTransport(scanCtx), Content: string(frame.Raw)})
 	foundInjection := !rawResult.Clean
 	if rawResult.Failed() && sc.ExternalInjectionSurface(config.InjectionSurfaceMCPToolResult) {
 		foundInjection = false

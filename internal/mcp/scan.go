@@ -22,6 +22,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/luckyPipewrench/pipelock/internal/checker"
 	"github.com/luckyPipewrench/pipelock/internal/config"
 	"github.com/luckyPipewrench/pipelock/internal/extract"
 	"github.com/luckyPipewrench/pipelock/internal/jsonnumber"
@@ -303,7 +304,7 @@ func scanResponseObject(trimmed []byte, sc *scanner.Scanner, opts ResponseScanOp
 			dlpViews = append(dlpViews, responseDLPView{text: key, card: key, structural: true})
 		}
 	}
-	surfaceCtx := scanner.WithInjectionSurface(opts.scanContext(), config.InjectionSurfaceMCPToolResult)
+	surfaceCtx := withMCPResultContext(scanner.WithInjectionSurface(opts.scanContext(), config.InjectionSurfaceMCPToolResult), rpc)
 	result, dlpMatches, droppedDLP := scanResponseViewsWithCards(surfaceCtx, sc, opts, views, dlpViews)
 	if result.Failed() {
 		return jsonrpc.ScanVerdict{ID: rpc.ID, Action: config.ActionBlock, Error: "response scan failed: " + result.ScanError}
@@ -889,7 +890,7 @@ func scanToolsListNonToolFieldsContext(ctx context.Context, line []byte, sc *sca
 	for _, key := range cardKeys {
 		dlpViews = append(dlpViews, responseDLPView{text: key, card: key, structural: true})
 	}
-	siblingCtx := scanner.WithInjectionSurface(ctx, config.InjectionSurfaceMCPToolResult)
+	siblingCtx := withMCPResultContext(scanner.WithInjectionSurface(ctx, config.InjectionSurfaceMCPToolResult), rpc)
 	siblingText := joinResponseText(text, envelopeText)
 	result, dlpMatches, droppedDLP := scanResponseViewsWithCards(siblingCtx, sc, opts, []string{siblingText}, dlpViews)
 	if result.Failed() {
@@ -1379,6 +1380,10 @@ func ScanResponseA2A(line []byte, sc *scanner.Scanner, a2aOpts *A2AResponseOpts)
 		}
 		// The checker's own timeout bounds its call, not the A2A scan budget.
 		ctx := scanner.WithInjectionSurface(a2aOpts.ScanOpts.scanContext(), config.InjectionSurfaceMCPToolResult)
+		var rpc jsonrpc.RPCResponse
+		if json.Unmarshal(bytes.TrimSpace(line), &rpc) == nil {
+			ctx = withMCPResultContext(ctx, rpc) // same envelope categories as the ordinary result path
+		}
 		return applyResponseChecker(ctx, sc, a2aOpts.ScanOpts, len(line), verdict, whole.Text)
 	}
 
@@ -1855,4 +1860,38 @@ func joinNumericChannel(existing, more string) string {
 	default:
 		return existing + "," + more
 	}
+}
+
+// withMCPResultContext attaches the checker categories an MCP result's own
+// envelope proves. The request method comes from the proxy's request tracker
+// (withRequestMethod); without a matched request it is marked absent instead
+// of guessed.
+func withMCPResultContext(ctx context.Context, rpc jsonrpc.RPCResponse) context.Context {
+	hasID := len(rpc.ID) > 0 && string(rpc.ID) != "null"
+	hasError := len(rpc.Error) > 0 && string(rpc.Error) != "null"
+	// A null result is still a result on its own, but beside a real error it
+	// carries nothing and does not make the envelope claim a second kind.
+	hasResult := len(rpc.Result) > 0 && (!hasError || string(rpc.Result) != "null")
+	ctx = checker.WithItemContext(ctx, checker.MCPMessageField(hasID, rpc.Method, hasError, hasResult))
+	return checker.WithItemContextDefaults(ctx, checker.AbsentField(checker.FieldMCPMethod, checker.AbsentNotCorrelated))
+}
+
+// withRequestMethod returns options whose checker items name the method of the
+// request this response answers, as a fixed category. An empty method (no
+// matched request) leaves the field absent:not_correlated.
+func (o ResponseScanOptions) withRequestMethod(method string) ResponseScanOptions {
+	if method == "" {
+		return o
+	}
+	o.Context = withRequestMethodContext(o.scanContext(), method)
+	return o
+}
+
+// withRequestMethodContext is withRequestMethod for paths that scan with an
+// explicit context instead of the options' context.
+func withRequestMethodContext(ctx context.Context, method string) context.Context {
+	if method == "" {
+		return ctx
+	}
+	return checker.WithItemContext(ctx, checker.MCPMethodField(method))
 }

@@ -117,6 +117,7 @@ func (s *Scanner) ComposeBufferedInjection(ctx context.Context, o BufferedInject
 		Transport: transport, Direction: direction, ExtractionVersion: "buffered-text/v2",
 		Parts: parts, OriginalBytes: originalBytes, SubmittedBytes: builder.submitted,
 		Completeness: builder.completeness(o.Completeness),
+		Context:      checker.SurfaceContext(ctx, o.Surface),
 	}
 	ext, ok := s.AssessInjection(ctx, o.Surface, item)
 	if !ok {

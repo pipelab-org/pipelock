@@ -130,7 +130,7 @@ func (s *Scanner) AssessInjection(ctx context.Context, surface string, item chec
 	if b.Policy.Mode == checker.ModeBlock {
 		mode = config.InjectionModeBlock
 	}
-	out := ExternalAssessment{Checker: b.Name, Mode: mode, Assessment: b.Checker.Check(ctx, item, b.Policy)}
+	out := ExternalAssessment{Checker: b.Name, Mode: mode, Assessment: b.Checker.Check(ctx, itemFor(b.Policy, item), b.Policy)}
 	if out.Assessment.State != checker.StateBenign {
 		s.ReportInjectionChecker(ctx, InjectionCheckerEvent{
 			Checker: b.Name, Surface: surface, Mode: mode,
@@ -151,7 +151,7 @@ func (s *Scanner) watchInjection(ctx context.Context, set *selection.Set, surfac
 	if !ok {
 		return
 	}
-	admitted := set.Watch(ctx, b, item, func(a checker.Assessment) {
+	admitted := set.Watch(ctx, b, itemFor(b.Policy, item), func(a checker.Assessment) {
 		reason := ExternalAssessment{Assessment: a}.Reason()
 		s.ReportInjectionChecker(context.WithoutCancel(ctx), InjectionCheckerEvent{
 			Checker: b.Name, Surface: surface, Mode: config.InjectionModeWarn,
@@ -161,4 +161,13 @@ func (s *Scanner) watchInjection(ctx context.Context, set *selection.Set, surfac
 	if !admitted {
 		s.ReportInjectionChecker(ctx, InjectionCheckerEvent{Checker: b.Name, Surface: surface, Watch: true, Dropped: true})
 	}
+}
+
+// itemFor returns the item a checker receives: derived context only reaches a
+// checker whose operator opted in with send_context.
+func itemFor(p checker.Policy, item checker.Item) checker.Item {
+	if !p.SendContext {
+		item.Context = nil
+	}
+	return item
 }

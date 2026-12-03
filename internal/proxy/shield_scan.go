@@ -13,6 +13,7 @@ import (
 
 	readability "github.com/go-shiori/go-readability"
 
+	"github.com/luckyPipewrench/pipelock/internal/checker"
 	"github.com/luckyPipewrench/pipelock/internal/config"
 	"github.com/luckyPipewrench/pipelock/internal/scanner"
 	"github.com/luckyPipewrench/pipelock/internal/shield"
@@ -23,12 +24,13 @@ import (
 // markup; only the existing extraction-failure fallback scans raw HTML.
 type fetchResponseSurface struct {
 	content, title, hidden string
+	contentType            string // header value; only its category reaches a checker
 	html, readabilityOK    bool
 	extractionErr          error
 }
 
 func deriveFetchResponse(body []byte, contentType string, target *url.URL) fetchResponseSurface {
-	surface := fetchResponseSurface{content: string(body)}
+	surface := fetchResponseSurface{content: string(body), contentType: contentType}
 	mediaType, valid := shieldMediaTypeEssence(contentType)
 	surface.html = valid && (mediaType == "text/html" || mediaType == "application/xhtml+xml") && !scanner.IsVerifiedImageResponseBody(body)
 	if !surface.html {
@@ -62,7 +64,7 @@ func scanFetchResponse(ctx context.Context, sc *scanner.Scanner, cfg *config.Con
 	if scanner.InjectionSurfaceFromContext(ctx) == config.InjectionSurfaceBrowserShield {
 		key = config.InjectionSurfaceBrowserShield
 	}
-	ctx = scanner.WithInjectionSurface(ctx, key)
+	ctx = checker.WithItemContext(scanner.WithInjectionSurface(ctx, key), checker.ContentTypeField(surface.contentType))
 	defer func() {
 		text := surface.content
 		if surface.title != "" {
@@ -121,6 +123,7 @@ func scanBeforeShield(ctx context.Context, sc *scanner.Scanner, cfg *config.Conf
 		return nil
 	}
 	contentType := responseContentType(headers)
+	ctx = checker.WithItemContext(ctx, checker.ContentTypeField(contentType))
 	if shieldLeavesBodyUnchanged(detectShieldPipelineForResponse(contentType, body, headers)) {
 		return nil
 	}

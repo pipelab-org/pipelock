@@ -197,6 +197,9 @@ type Policy struct {
 	MaxRequestBytes  int64
 	MaxResponseBytes int64
 	Scale            *Scale
+	// SendContext reports whether the operator opted this checker into
+	// derived item context. Without it, Context is removed before sending.
+	SendContext bool
 }
 
 const (

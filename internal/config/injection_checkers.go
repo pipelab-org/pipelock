@@ -77,6 +77,10 @@ type InjectionCheckerConfig struct {
 	MaxRequestBytes    int64                     `yaml:"max_request_bytes" json:"max_request_bytes"`
 	MaxResponseBytes   int64                     `yaml:"max_response_bytes" json:"max_response_bytes"`
 	SendContentOffHost *bool                     `yaml:"send_content_off_host,omitempty" json:"send_content_off_host,omitempty"`
+	// SendContext opts this checker into the derived context categories
+	// (checker.Item.Context). Omitted or false sends items without context,
+	// so enabling a checker never changes its input by itself.
+	SendContext *bool `yaml:"send_context,omitempty" json:"send_context,omitempty"`
 }
 
 // EffectiveEndpoint returns the configured endpoint or the type default.
@@ -157,6 +161,10 @@ func (c InjectionCheckerConfig) clone() InjectionCheckerConfig {
 		v := *c.SendContentOffHost
 		out.SendContentOffHost = &v
 	}
+	if c.SendContext != nil {
+		v := *c.SendContext
+		out.SendContext = &v
+	}
 	return out
 }
 
@@ -200,6 +208,10 @@ func (c InjectionCheckerConfig) canonicalString() string {
 	field("max_request_bytes", fmt.Sprint(c.MaxRequestBytes))
 	field("max_response_bytes", fmt.Sprint(c.MaxResponseBytes))
 	field("send_content_off_host", fmt.Sprint(c.SendContentOffHost != nil && *c.SendContentOffHost))
+	// Bound only when on, so configs without it keep their existing digest.
+	if c.SendContext != nil && *c.SendContext {
+		field("send_context", "true")
+	}
 	return b.String()
 }
 
@@ -326,6 +338,10 @@ func validateJevChecker(field string, cc InjectionCheckerConfig) error {
 	if cc.Revision != nil || cc.UnixSocket != "" || cc.PeerUID != nil || cc.AllowLoopbackHTTP != nil ||
 		cc.CAFile != "" || cc.AuthorizationEnv != "" || cc.Score != nil {
 		return fmt.Errorf("%s: revision, unix_socket, peer_uid, allow_loopback_http, ca_file, authorization_env and score do not apply to type jev", field)
+	}
+	if cc.SendContext != nil && *cc.SendContext {
+		// The Jev request has no context field, so the setting would do nothing.
+		return fmt.Errorf("%s.send_context: type jev requests carry no context; remove send_context or set it to false", field)
 	}
 	if cc.Endpoint != "" {
 		u, err := validateCheckerURL(field, cc.Endpoint)
