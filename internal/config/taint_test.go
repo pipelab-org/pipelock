@@ -510,6 +510,13 @@ func TestValidateReload_TaintTrustOverrideBodyConstraints(t *testing.T) {
 		ExpiresAt: future,
 	})
 
+	if queryOnly.CanonicalPolicyHash() == unconstrained.CanonicalPolicyHash() {
+		t.Fatal("policy hash must include a configured GraphQL predicate")
+	}
+	if oneChannel.CanonicalPolicyHash() == noChannelConstraint.CanonicalPolicyHash() {
+		t.Fatal("policy hash must include configured JSON field predicates")
+	}
+
 	changedPath := queryOnly.Clone()
 	changedPath.Taint.TrustOverrides[0].ActionMatch = "publish:post:https://api.vendor.example/api/GraphQL"
 	if !hasWarn(queryOnly, changedPath) {

@@ -374,10 +374,10 @@ type RequestPolicyRule struct {
 	Action        string                      `yaml:"action"` // block | warn
 	Shadow        bool                        `yaml:"shadow"` // log the would-be action, forward anyway
 	Route         RequestPolicyRoute          `yaml:"route"`
-	GraphQL       *RequestPolicyGraphQL       `yaml:"graphql,omitempty"`       // optional GraphQL operation predicate
-	Discriminator *RequestPolicyDiscriminator `yaml:"discriminator,omitempty"` // optional JSON discriminator-field predicate
-	Except        *RequestPolicyException     `yaml:"except,omitempty"`        // exact JSON values that exempt this block rule
-	Reason        string                      `yaml:"reason"`                  // operator-facing explanation (never logged with content)
+	GraphQL       *RequestPolicyGraphQL       `yaml:"graphql,omitempty" json:",omitempty"` // optional GraphQL operation predicate
+	Discriminator *RequestPolicyDiscriminator `yaml:"discriminator,omitempty"`             // optional JSON discriminator-field predicate
+	Except        *RequestPolicyException     `yaml:"except,omitempty"`                    // exact JSON values that exempt this block rule
+	Reason        string                      `yaml:"reason"`                              // operator-facing explanation (never logged with content)
 }
 
 // RequestPolicyException exempts a block by an exact top-level JSON string or
@@ -2333,8 +2333,8 @@ type TaintTrustOverride struct {
 	Scope       string                     `yaml:"scope"`
 	SourceMatch string                     `yaml:"source_match"`
 	ActionMatch string                     `yaml:"action_match"`
-	GraphQL     *TaintTrustOverrideGraphQL `yaml:"graphql,omitempty"`
-	JSONFields  map[string][]string        `yaml:"json_fields,omitempty"`
+	GraphQL     *TaintTrustOverrideGraphQL `yaml:"graphql,omitempty" json:",omitempty"`
+	JSONFields  map[string][]string        `yaml:"json_fields,omitempty" json:",omitempty"`
 	ExpiresAt   time.Time                  `yaml:"expires_at"`
 	GrantedBy   string                     `yaml:"granted_by"`
 	Reason      string                     `yaml:"reason"`
