@@ -20,12 +20,12 @@ pipelock discover --home /home/example --project /home/example/project
 
 ## Worked example: `unconfirmed` wrapper
 
-You can reproduce an `unconfirmed` result without launching any client or MCP server by creating a throwaway home directory with one wrapped Claude Code entry and pointing `discover` at it with `--home` (keeping the wrapper command as an absolute path):
+You can reproduce an `unconfirmed` result without launching any client or MCP server by creating a throwaway home directory with one wrapped Claude Code entry and pointing `discover` at it with `--home`. Use the same absolute executable path in the JSON `command` and the `discover` invocation (for example `/usr/local/bin/pipelock`, or `"$(pwd)/pipelock"` for a local `make build`), otherwise discovery reports the entry as `unprotected`:
 
 ```bash
 demo_home=$(mktemp -d)
 printf '{"mcpServers":{"demo":{"command":"/usr/local/bin/pipelock","args":["mcp","proxy","--","/bin/echo","hi"]}}}' > "$demo_home/.claude.json"
-pipelock discover --home "$demo_home"
+/usr/local/bin/pipelock discover --home "$demo_home"
 echo "exit: $?"
 ```
 
