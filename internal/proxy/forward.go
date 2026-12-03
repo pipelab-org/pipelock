@@ -2815,10 +2815,15 @@ func (p *Proxy) handleForwardHTTP(w http.ResponseWriter, r *http.Request) {
 		// Read the live decision either way so a refusal records the current
 		// task and exposure, not the admission-time state.
 		recheckCfg := cfg
-		if live := p.CurrentConfig(); live != nil && live != cfg &&
+		recheckProfile := id.Profile
+		if recheckProfile == "" {
+			recheckProfile = resolved.Name
+		}
+		if live := p.liveAgentConfig(recheckProfile); live != nil && live != cfg &&
 			(hasHTTPBodyTrustOverrides(cfg) || hasHTTPBodyTrustOverrides(live)) {
-			// Keep the request's scanned body bound and use the current taint
-			// policy so a reload can revoke an override before release.
+			// Keep the request's scanned body bound and use the agent's current
+			// taint policy so a reload can revoke an override before release
+			// without substituting the global policy for a named agent.
 			recheckCfg = &config.Config{Taint: live.Taint, RequestBodyScanning: cfg.RequestBodyScanning}
 			recheckCfg.RequestBodyScanning.MaxBodyBytes = min(taintBodyLimit(cfg), taintBodyLimit(live))
 		}

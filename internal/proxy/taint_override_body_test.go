@@ -6,6 +6,8 @@ package proxy
 import (
 	"bytes"
 	"compress/gzip"
+	"context"
+	"errors"
 	"io"
 	"net"
 	"net/http"
@@ -17,7 +19,10 @@ import (
 	"time"
 
 	"github.com/luckyPipewrench/pipelock/internal/config"
+	"github.com/luckyPipewrench/pipelock/internal/edition"
+	"github.com/luckyPipewrench/pipelock/internal/envelope"
 	"github.com/luckyPipewrench/pipelock/internal/receipt"
+	"github.com/luckyPipewrench/pipelock/internal/scanner"
 	"github.com/luckyPipewrench/pipelock/internal/session"
 )
 
@@ -859,3 +864,481 @@ func TestPreSendRecheck_BodyConstrainedOverrides(t *testing.T) {
 		t.Fatalf("intercept recheck hostile query: reason=%q, want %q", reason, session.TaskApprovalStale)
 	}
 }
+
+func TestTaintTrustOverride_BodyConstrainedExplicitDefaultPorts(t *testing.T) {
+	future := time.Now().UTC().Add(time.Hour)
+	cfg := config.Defaults()
+	cfg.Taint.Enabled = true
+	cfg.Taint.Policy = config.ModeBalanced
+	cfg.Taint.TrustOverrides = []config.TaintTrustOverride{
+		{
+			Scope:       "action",
+			ActionMatch: "publish:post:https://api.vendor.example:443/api/graphql",
+			GraphQL:     &config.TaintTrustOverrideGraphQL{OperationTypes: []string{"query"}},
+			ExpiresAt:   future,
+		},
+		{
+			Scope:       "action",
+			ActionMatch: "publish:post:http://api.vendor.example:80/api/chat.postMessage",
+			JSONFields:  map[string][]string{"channel": {"D0123456789"}},
+			ExpiresAt:   future,
+		},
+		{
+			Scope:       "action",
+			ActionMatch: "publish:post:https://alt.vendor.example:8443/api/graphql",
+			GraphQL:     &config.TaintTrustOverrideGraphQL{OperationTypes: []string{"query"}},
+			ExpiresAt:   future,
+		},
+	}
+
+	sess := &SessionState{}
+	observeHTTPResponseTaint(sess, cfg, "https://untrusted.vendor.example/page", "text/html", "http_response", false)
+	risk := sess.RiskSnapshot()
+
+	tests := []struct {
+		name          string
+		target        string
+		body          string
+		wantCandidate bool
+		wantDecision  session.PolicyDecision
+	}{
+		{
+			name:          "https canonical matches explicit :443 override query",
+			target:        "https://api.vendor.example/api/graphql",
+			body:          `{"query":"query { jobs { totalCount } }"}`,
+			wantCandidate: true,
+			wantDecision:  session.PolicyAllow,
+		},
+		{
+			name:          "https explicit :443 matches explicit :443 override query",
+			target:        "https://api.vendor.example:443/api/graphql",
+			body:          `{"query":"query { jobs { totalCount } }"}`,
+			wantCandidate: true,
+			wantDecision:  session.PolicyAllow,
+		},
+		{
+			name:          "https explicit :443 still blocks mutation",
+			target:        "https://api.vendor.example/api/graphql",
+			body:          `{"query":"mutation { invoiceCreate { id } }"}`,
+			wantCandidate: true,
+			wantDecision:  session.PolicyAsk,
+		},
+		{
+			name:          "https non-default :8443 does not match :443 override",
+			target:        "https://api.vendor.example:8443/api/graphql",
+			body:          `{"query":"query { jobs { totalCount } }"}`,
+			wantCandidate: false,
+			wantDecision:  session.PolicyAsk,
+		},
+		{
+			name:          "http canonical matches explicit :80 override channel",
+			target:        "http://api.vendor.example/api/chat.postMessage",
+			body:          `{"channel":"D0123456789","text":"ok"}`,
+			wantCandidate: true,
+			wantDecision:  session.PolicyAllow,
+		},
+		{
+			name:          "http explicit :80 matches explicit :80 override channel",
+			target:        "http://api.vendor.example:80/api/chat.postMessage",
+			body:          `{"channel":"D0123456789","text":"ok"}`,
+			wantCandidate: true,
+			wantDecision:  session.PolicyAllow,
+		},
+		{
+			name:          "http explicit :80 still blocks wrong channel",
+			target:        "http://api.vendor.example/api/chat.postMessage",
+			body:          `{"channel":"C_OTHER","text":"no"}`,
+			wantCandidate: true,
+			wantDecision:  session.PolicyAsk,
+		},
+		{
+			name:          "http non-default :8080 does not match :80 override",
+			target:        "http://api.vendor.example:8080/api/chat.postMessage",
+			body:          `{"channel":"D0123456789","text":"ok"}`,
+			wantCandidate: false,
+			wantDecision:  session.PolicyAsk,
+		},
+		{
+			name:          "non-default :8443 pattern preserved and matches :8443",
+			target:        "https://alt.vendor.example:8443/api/graphql",
+			body:          `{"query":"query { jobs { totalCount } }"}`,
+			wantCandidate: true,
+			wantDecision:  session.PolicyAllow,
+		},
+		{
+			name:          "non-default :8443 pattern does not match default :443",
+			target:        "https://alt.vendor.example/api/graphql",
+			body:          `{"query":"query { jobs { totalCount } }"}`,
+			wantCandidate: false,
+			wantDecision:  session.PolicyAsk,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			u := mustParseURL(t, tc.target)
+			actionRef := httpActionRef(session.ActionClassPublish, http.MethodPost, u)
+			if got := hasCandidateBodyTrustOverride(cfg.Taint.TrustOverrides, risk, actionRef); got != tc.wantCandidate {
+				t.Fatalf("hasCandidateBodyTrustOverride(%q) = %t, want %t", actionRef, got, tc.wantCandidate)
+			}
+			raw := []byte(tc.body)
+			req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, tc.target, bytes.NewReader(raw))
+			req.Header.Set("Content-Type", "application/json")
+			bodyCtx := buildHTTPTaintBodyContext(cfg, req, raw)
+			dec := evaluateHTTPTaskTaintWithBody(cfg, sess, http.MethodPost, u, true, &forwardTaskAction{}, bodyCtx)
+			if dec.Result.Decision != tc.wantDecision {
+				t.Fatalf("decision = %v (%q), want %v", dec.Result.Decision, dec.Result.Reason, tc.wantDecision)
+			}
+		})
+	}
+}
+
+type partialFailReadCloser struct {
+	prefix []byte
+	read   bool
+	err    error
+	closed atomic.Bool
+}
+
+func (p *partialFailReadCloser) Read(dst []byte) (int, error) {
+	if !p.read {
+		p.read = true
+		n := copy(dst, p.prefix)
+		p.prefix = p.prefix[n:]
+		if len(p.prefix) == 0 {
+			return n, nil
+		}
+		p.read = false
+		return n, nil
+	}
+	return 0, p.err
+}
+
+func (p *partialFailReadCloser) Close() error {
+	p.closed.Store(true)
+	return nil
+}
+
+func TestTaintTrustOverride_BufferBodyPartialReadFailure(t *testing.T) {
+	future := time.Now().UTC().Add(time.Hour)
+	cfg := config.Defaults()
+	cfg.Taint.Enabled = true
+	cfg.Taint.Policy = config.ModeBalanced
+	cfg.Taint.TrustOverrides = []config.TaintTrustOverride{
+		{
+			Scope:       "action",
+			ActionMatch: "publish:post:https://api.vendor.example/api/graphql",
+			GraphQL:     &config.TaintTrustOverrideGraphQL{OperationTypes: []string{"query"}},
+			ExpiresAt:   future,
+		},
+	}
+	sess := &SessionState{}
+	observeHTTPResponseTaint(sess, cfg, "https://untrusted.vendor.example/page", "text/html", "http_response", false)
+	u := mustParseURL(t, "https://api.vendor.example/api/graphql")
+
+	t.Run("successful read control", func(t *testing.T) {
+		payload := `{"query":"query { jobs { totalCount } }"}`
+		req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, u.String(), io.NopCloser(strings.NewReader(payload)))
+		req.ContentLength = -1
+		req.Header.Set("Content-Type", "application/json")
+
+		got := bufferRequestBodyForTaint(req, nil, 1024)
+		if string(got) != payload {
+			t.Fatalf("bufferRequestBodyForTaint() = %q, want %q", got, payload)
+		}
+		bodyCtx := buildHTTPTaintBodyContext(cfg, req, got)
+		dec := evaluateHTTPTaskTaintWithBody(cfg, sess, http.MethodPost, u, true, &forwardTaskAction{}, bodyCtx)
+		if dec.Result.Decision != session.PolicyAllow || dec.Result.Reason != "taint_trust_override" {
+			t.Fatalf("control decision = %+v, want allow/taint_trust_override", dec.Result)
+		}
+		restored, err := io.ReadAll(req.Body)
+		if err != nil || string(restored) != payload {
+			t.Fatalf("restored body = %q err=%v, want %q/nil", restored, err, payload)
+		}
+	})
+
+	t.Run("partial read failure restores prefix error and closes original", func(t *testing.T) {
+		wantErr := errors.New("simulated stream reset")
+		orig := &partialFailReadCloser{prefix: []byte(`{"query":"query`), err: wantErr}
+		req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, u.String(), orig)
+		req.ContentLength = -1
+		req.Header.Set("Content-Type", "application/json")
+
+		if got := bufferRequestBodyForTaint(req, nil, 1024); got != nil {
+			t.Fatalf("bufferRequestBodyForTaint() = %q, want nil on read error", got)
+		}
+		bodyCtx := buildHTTPTaintBodyContext(cfg, req, nil)
+		dec := evaluateHTTPTaskTaintWithBody(cfg, sess, http.MethodPost, u, true, &forwardTaskAction{}, bodyCtx)
+		if dec.Result.Decision != session.PolicyAsk {
+			t.Fatalf("partial-failure decision = %+v, want ask", dec.Result)
+		}
+		data, err := io.ReadAll(req.Body)
+		if string(data) != `{"query":"query` {
+			t.Fatalf("restored prefix = %q, want %q", data, `{"query":"query`)
+		}
+		if !errors.Is(err, wantErr) {
+			t.Fatalf("restored err = %v, want %v", err, wantErr)
+		}
+		if err := req.Body.Close(); err != nil {
+			t.Fatalf("Close() error = %v", err)
+		}
+		if !orig.closed.Load() {
+			t.Fatal("closing restored body did not close original body")
+		}
+	})
+}
+
+type namedProfileTestEdition struct {
+	profiles map[string]*edition.ResolvedAgent
+	fallback *edition.ResolvedAgent
+}
+
+func (e *namedProfileTestEdition) ResolveAgent(_ context.Context, r *http.Request) (*edition.ResolvedAgent, edition.AgentIdentity) {
+	if name := r.Header.Get("X-Test-Agent"); name != "" {
+		if ra, ok := e.profiles[name]; ok {
+			return ra, edition.AgentIdentity{Name: name, Profile: name, Auth: envelope.ActorAuthBound}
+		}
+	}
+	return e.fallback, edition.AgentIdentity{Name: edition.ProfileDefault, Profile: edition.ProfileDefault, Auth: envelope.ActorAuthUnknown}
+}
+
+func (e *namedProfileTestEdition) LookupProfile(name string) (*edition.ResolvedAgent, bool) {
+	if ra, ok := e.profiles[name]; ok {
+		return ra, true
+	}
+	return e.fallback, name == "" || name == edition.ProfileDefault
+}
+
+func (e *namedProfileTestEdition) Reload(_ *config.Config, _ *scanner.Scanner) (edition.Edition, error) {
+	return e, nil
+}
+
+func (e *namedProfileTestEdition) KnownProfiles() map[string]bool {
+	known := make(map[string]bool, len(e.profiles))
+	for name := range e.profiles {
+		known[name] = true
+	}
+	return known
+}
+
+func (e *namedProfileTestEdition) Ports() map[string]string { return nil }
+func (e *namedProfileTestEdition) Close()                   {}
+
+func TestTaintTrustOverride_NamedAgentReleaseRecheckIsolation(t *testing.T) {
+	future := time.Now().UTC().Add(time.Hour)
+	queryOverride := []config.TaintTrustOverride{
+		{
+			Scope:       "action",
+			ActionMatch: "publish:post:https://api.vendor.example/api/graphql",
+			GraphQL:     &config.TaintTrustOverrideGraphQL{OperationTypes: []string{"query"}},
+			ExpiresAt:   future,
+		},
+	}
+
+	globalCfg := config.Defaults()
+	globalCfg.ForwardProxy.Enabled = true
+	globalCfg.Taint.Enabled = true
+	globalCfg.Taint.Policy = config.ModeBalanced
+	globalCfg.Taint.TrustOverrides = queryOverride
+	globalCfg.DNS.HostOverrides = map[string][]string{"api.vendor.example": {"127.0.0.1"}}
+	globalCfg.SSRF.IPAllowlist = []string{"127.0.0.0/8"}
+
+	strictAgentCfg := globalCfg.Clone()
+	strictAgentCfg.Taint.TrustOverrides = nil
+
+	workerWithOverrideCfg := globalCfg.Clone()
+	workerRevokedCfg := globalCfg.Clone()
+	workerRevokedCfg.Taint.TrustOverrides = nil
+
+	makeEdition := func(workerCfg *config.Config) *namedProfileTestEdition {
+		return &namedProfileTestEdition{
+			fallback: &edition.ResolvedAgent{Name: edition.ProfileDefault, Config: globalCfg, Budget: edition.NoopBudget},
+			profiles: map[string]*edition.ResolvedAgent{
+				"strict-agent": {Name: "strict-agent", Config: strictAgentCfg, Budget: edition.NoopBudget},
+				"worker":       {Name: "worker", Config: workerCfg, Budget: edition.NoopBudget},
+			},
+		}
+	}
+
+	p := &Proxy{}
+	p.cfgPtr.Store(globalCfg)
+	p.editionPtr.Store(&editionSnapshot{Edition: makeEdition(workerWithOverrideCfg)})
+
+	// Global has a body override, while strict-agent has none.
+	// Intercept and forward liveAgentConfig must keep strict-agent's own policy.
+	if got := p.liveAgentConfig("strict-agent"); got != strictAgentCfg {
+		t.Fatal("liveAgentConfig(strict-agent) did not return strict-agent's own config")
+	}
+
+	queryPayload := []byte(`{"query":"query { jobs { totalCount } }"}`)
+	makeQueryReq := func() *http.Request {
+		req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "https://api.vendor.example/api/graphql", bytes.NewReader(queryPayload))
+		req.Header.Set("Content-Type", "application/json")
+		return req
+	}
+
+	// Intercept recheck: strict-agent admitted clean, then tainted untrusted.
+	// Must refuse under strict-agent's policy instead of inheriting globalCfg's override.
+	strictSess := &SessionState{}
+	cleanStrict := evaluateHTTPTaskTaint(strictAgentCfg, strictSess, http.MethodPost, mustParseURL(t, "https://api.vendor.example/api/graphql"), true, &forwardTaskAction{})
+	observeHTTPResponseTaint(strictSess, strictAgentCfg, "https://untrusted.vendor.example/page", "text/html", "http_response", false)
+
+	icStrict := &InterceptContext{
+		Proxy:         p,
+		Config:        strictAgentCfg,
+		taintConfig:   strictAgentCfg,
+		Agent:         "strict-agent",
+		Profile:       "strict-agent",
+		taintRecorder: strictSess,
+		taint:         cleanStrict,
+	}
+	if reason := recheckInterceptTaint(icStrict, makeQueryReq(), queryPayload); reason != "external_publish_after_untrusted_external_exposure" {
+		t.Fatalf("intercept recheck strict-agent: reason=%q, want refusal (global override leaked)", reason)
+	}
+
+	// Intercept recheck: worker starts with override (allowed), then reload revokes
+	// worker's override while globalCfg still retains its override -> must refuse.
+	workerSess := &SessionState{}
+	cleanWorker := evaluateHTTPTaskTaint(workerWithOverrideCfg, workerSess, http.MethodPost, mustParseURL(t, "https://api.vendor.example/api/graphql"), true, &forwardTaskAction{})
+	observeHTTPResponseTaint(workerSess, workerWithOverrideCfg, "https://untrusted.vendor.example/page", "text/html", "http_response", false)
+
+	icWorker := &InterceptContext{
+		Proxy:         p,
+		Config:        workerWithOverrideCfg,
+		taintConfig:   workerWithOverrideCfg,
+		Agent:         "worker",
+		Profile:       "worker",
+		taintRecorder: workerSess,
+		taint:         cleanWorker,
+	}
+	if reason := recheckInterceptTaint(icWorker, makeQueryReq(), queryPayload); reason != "" {
+		t.Fatalf("intercept recheck worker before reload: reason=%q, want allow", reason)
+	}
+
+	p.editionPtr.Store(&editionSnapshot{Edition: makeEdition(workerRevokedCfg)})
+	if reason := recheckInterceptTaint(icWorker, makeQueryReq(), queryPayload); reason != "external_publish_after_untrusted_external_exposure" {
+		t.Fatalf("intercept recheck worker after reload revocation: reason=%q, want refusal", reason)
+	}
+
+	// Forward path end-to-end: trigger late untrusted exposure during request-body
+	// reading (after clean initial admission) so the decision reaches the pre-send
+	// release recheck at forward.go.
+	for _, tc := range []struct {
+		name           string
+		agent          string
+		onBodyRead     func(fp *Proxy, frec *SessionState, strictCfg, revokedCfg *config.Config, sc *scanner.Scanner)
+		wantStatusCode int
+		wantCalls      int32
+	}{
+		{
+			name:  "worker control keeps own override on release recheck",
+			agent: "worker",
+			onBodyRead: func(_ *Proxy, frec *SessionState, strictCfg, _ *config.Config, _ *scanner.Scanner) {
+				observeHTTPResponseTaint(frec, strictCfg, "https://untrusted.vendor.example/page", "text/html", "http_response", false)
+			},
+			wantStatusCode: http.StatusOK,
+			wantCalls:      1,
+		},
+		{
+			name:  "strict-agent does not inherit global override on release recheck",
+			agent: "strict-agent",
+			onBodyRead: func(_ *Proxy, frec *SessionState, strictCfg, _ *config.Config, _ *scanner.Scanner) {
+				observeHTTPResponseTaint(frec, strictCfg, "https://untrusted.vendor.example/page", "text/html", "http_response", false)
+			},
+			wantStatusCode: http.StatusForbidden,
+			wantCalls:      0,
+		},
+		{
+			name:  "worker reload revocation blocks on release recheck despite global override",
+			agent: "worker",
+			onBodyRead: func(fp *Proxy, frec *SessionState, strictCfg, revokedCfg *config.Config, sc *scanner.Scanner) {
+				observeHTTPResponseTaint(frec, revokedCfg, "https://untrusted.vendor.example/page", "text/html", "http_response", false)
+				fp.editionPtr.Store(&editionSnapshot{Edition: &namedProfileTestEdition{
+					fallback: &edition.ResolvedAgent{Name: edition.ProfileDefault, Config: fp.CurrentConfig(), Scanner: sc, Budget: edition.NoopBudget},
+					profiles: map[string]*edition.ResolvedAgent{
+						"strict-agent": {Name: "strict-agent", Config: strictCfg, Scanner: sc, Budget: edition.NoopBudget},
+						"worker":       {Name: "worker", Config: revokedCfg, Scanner: sc, Budget: edition.NoopBudget},
+					},
+				}})
+			},
+			wantStatusCode: http.StatusForbidden,
+			wantCalls:      0,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fp, _, frec, _, _ := newTaintInterceptFixture(t, func(cfg *config.Config) {
+				cfg.ForwardProxy.Enabled = true
+				cfg.RequestBodyScanning.Enabled = true
+				cfg.RequestBodyScanning.MaxBodyBytes = 64 * 1024
+				cfg.Taint.Enabled = true
+				cfg.Taint.Policy = config.ModeBalanced
+				cfg.Taint.TrustOverrides = queryOverride
+				cfg.DNS.HostOverrides = map[string][]string{"api.vendor.example": {"127.0.0.1"}}
+				cfg.SSRF.IPAllowlist = []string{"127.0.0.0/8"}
+			})
+			WithTaintRecorder(frec)(fp)
+			sc := fp.scannerPtr.Load()
+			strictForwardCfg := fp.CurrentConfig().Clone()
+			strictForwardCfg.Taint.TrustOverrides = nil
+			workerInitCfg := fp.CurrentConfig().Clone()
+			workerRevokedForwardCfg := fp.CurrentConfig().Clone()
+			workerRevokedForwardCfg.Taint.TrustOverrides = nil
+
+			fp.editionPtr.Store(&editionSnapshot{Edition: &namedProfileTestEdition{
+				fallback: &edition.ResolvedAgent{Name: edition.ProfileDefault, Config: fp.CurrentConfig(), Scanner: sc, Budget: edition.NoopBudget},
+				profiles: map[string]*edition.ResolvedAgent{
+					"strict-agent": {Name: "strict-agent", Config: strictForwardCfg, Scanner: sc, Budget: edition.NoopBudget},
+					"worker":       {Name: "worker", Config: workerInitCfg, Scanner: sc, Budget: edition.NoopBudget},
+				},
+			}})
+
+			var upstreamCalls atomic.Int32
+			fp.client = &http.Client{Transport: forwardBoundaryRoundTripper(func(r *http.Request) (*http.Response, error) {
+				upstreamCalls.Add(1)
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     http.Header{"Content-Type": {"application/json"}},
+					Body:       io.NopCloser(strings.NewReader(`{"data":{}}`)),
+					Request:    r,
+				}, nil
+			})}
+
+			var triggered atomic.Bool
+			hookBody := &callbackReadCloser{
+				r: bytes.NewReader(queryPayload),
+				onRead: func() {
+					if triggered.CompareAndSwap(false, true) {
+						tc.onBodyRead(fp, frec, strictForwardCfg, workerRevokedForwardCfg, sc)
+					}
+				},
+			}
+			req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "https://api.vendor.example/api/graphql", hookBody)
+			req.ContentLength = int64(len(queryPayload))
+			req.Header.Set("Content-Type", "application/json")
+			req.RemoteAddr = net.JoinHostPort(testLoopbackIP, "43219")
+			req.Header.Set("X-Test-Agent", tc.agent)
+			w := httptest.NewRecorder()
+			fp.handleForwardHTTP(w, req)
+			if !triggered.Load() {
+				t.Fatal("request body hook did not fire; request never reached release recheck")
+			}
+			if w.Code != tc.wantStatusCode || upstreamCalls.Load() != tc.wantCalls {
+				t.Fatalf("%s: status=%d calls=%d body=%q, want %d/%d", tc.name, w.Code, upstreamCalls.Load(), w.Body.String(), tc.wantStatusCode, tc.wantCalls)
+			}
+		})
+	}
+}
+
+type callbackReadCloser struct {
+	r      io.Reader
+	onRead func()
+}
+
+func (c *callbackReadCloser) Read(p []byte) (int, error) {
+	if c.onRead != nil {
+		c.onRead()
+	}
+	return c.r.Read(p)
+}
+
+func (c *callbackReadCloser) Close() error { return nil }

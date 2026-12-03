@@ -6,6 +6,7 @@ package config
 import (
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -359,17 +360,21 @@ func TestTaintExternalMCPServerCloneHashWarnings(t *testing.T) {
 func TestTaintTrustOverrideBodyConstraintsValidationAndClone(t *testing.T) {
 	future := time.Now().UTC().Add(time.Hour)
 	tests := []struct {
-		name    string
-		yaml    string
-		wantErr string
+		name           string
+		yaml           string
+		wantErr        string
+		wantGraphQL    []string
+		wantJSONFields map[string][]string
 	}{
 		{
-			name: "valid graphql query only",
-			yaml: "taint:\n  trust_overrides:\n    - scope: action\n      action_match: 'publish:post:https://api.vendor.example/api/graphql'\n      graphql:\n        operation_types: ['query']\n      expires_at: " + future.Format(time.RFC3339) + "\n      granted_by: operator\n      reason: read-only graphql\n",
+			name:        "valid graphql query only",
+			yaml:        "taint:\n  trust_overrides:\n    - scope: action\n      action_match: 'publish:post:https://api.vendor.example/api/graphql'\n      graphql:\n        operation_types: ['query']\n      expires_at: " + future.Format(time.RFC3339) + "\n      granted_by: operator\n      reason: read-only graphql\n",
+			wantGraphQL: []string{"query"},
 		},
 		{
-			name: "valid json_fields channel pin",
-			yaml: "taint:\n  trust_overrides:\n    - scope: action\n      action_match: 'publish:post:https://chat.vendor.example/api/chat.postMessage'\n      json_fields:\n        channel: ['D0123456789']\n      expires_at: " + future.Format(time.RFC3339) + "\n      granted_by: operator\n      reason: pinned dm channel\n",
+			name:           "valid json_fields channel pin",
+			yaml:           "taint:\n  trust_overrides:\n    - scope: action\n      action_match: 'publish:post:https://chat.vendor.example/api/chat.postMessage'\n      json_fields:\n        channel: ['D0123456789']\n      expires_at: " + future.Format(time.RFC3339) + "\n      granted_by: operator\n      reason: pinned dm channel\n",
+			wantJSONFields: map[string][]string{"channel": {"D0123456789"}},
 		},
 		{
 			name:    "empty json_fields mapping rejected",
@@ -444,6 +449,29 @@ func TestTaintTrustOverrideBodyConstraintsValidationAndClone(t *testing.T) {
 			if tc.wantErr == "" {
 				if err != nil {
 					t.Fatalf("LoadBytes() error = %v", err)
+				}
+				if len(cfg.Taint.TrustOverrides) != 1 {
+					t.Fatalf("LoadBytes() decoded %d trust overrides, want 1", len(cfg.Taint.TrustOverrides))
+				}
+				got := cfg.Taint.TrustOverrides[0]
+				if tc.wantGraphQL != nil {
+					if got.GraphQL == nil || !slices.Equal(got.GraphQL.OperationTypes, tc.wantGraphQL) {
+						t.Fatalf("LoadBytes() GraphQL = %+v, want operation_types %v", got.GraphQL, tc.wantGraphQL)
+					}
+				} else if got.GraphQL != nil {
+					t.Fatalf("LoadBytes() GraphQL = %+v, want nil", got.GraphQL)
+				}
+				if tc.wantJSONFields != nil {
+					if len(got.JSONFields) != len(tc.wantJSONFields) {
+						t.Fatalf("LoadBytes() JSONFields = %v, want %v", got.JSONFields, tc.wantJSONFields)
+					}
+					for k, wantVals := range tc.wantJSONFields {
+						if !slices.Equal(got.JSONFields[k], wantVals) {
+							t.Fatalf("LoadBytes() JSONFields[%q] = %v, want %v", k, got.JSONFields[k], wantVals)
+						}
+					}
+				} else if got.JSONFields != nil {
+					t.Fatalf("LoadBytes() JSONFields = %v, want nil", got.JSONFields)
 				}
 				clone := cfg.Clone()
 				if clone.Taint.TrustOverrides[0].GraphQL != nil {

@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/luckyPipewrench/pipelock/internal/config"
+	"github.com/luckyPipewrench/pipelock/internal/edition"
 	"github.com/luckyPipewrench/pipelock/internal/envelope"
 	"github.com/luckyPipewrench/pipelock/internal/hitl"
 	"github.com/luckyPipewrench/pipelock/internal/receipt"
@@ -589,6 +590,60 @@ func canonicalActionRefHost(scheme string, u *url.URL) string {
 	return strings.ToLower(u.Host)
 }
 
+// liveAgentConfig returns the live config for profile from the active edition
+// so named-agent reloads and release rechecks never substitute the global
+// config's taint policy for an agent's own policy. When no edition is installed
+// (or a unit test swaps cfgPtr directly on a profile-less edition without
+// Reload), it falls back to CurrentConfig().
+func (p *Proxy) liveAgentConfig(profile string) *config.Config {
+	if p == nil {
+		return nil
+	}
+	if profile == "" || profile == agentAnonymous {
+		profile = edition.ProfileDefault
+	}
+	if snap := p.editionPtr.Load(); snap != nil && snap.Edition != nil {
+		if resolved, found := snap.LookupProfile(profile); resolved != nil && resolved.Config != nil {
+			if len(snap.KnownProfiles()) > 0 || (found && profile != edition.ProfileDefault) {
+				return resolved.Config
+			}
+		}
+	}
+	return p.CurrentConfig()
+}
+
+// canonicalActionMatchPattern strips an explicit default port (:443 for https,
+// :80 for http) from the authority segment of an HTTP action_match pattern so
+// overrides written with explicit default ports match canonical actionRefs in
+// both candidate matching and final matching. Non-default ports are preserved.
+func canonicalActionMatchPattern(pattern string) string {
+	lower := strings.ToLower(pattern)
+	for _, spec := range []struct {
+		scheme      string
+		defaultPort string
+	}{
+		{scheme: "https://", defaultPort: ":443"},
+		{scheme: "http://", defaultPort: ":80"},
+	} {
+		idx := strings.Index(lower, spec.scheme)
+		if idx < 0 {
+			continue
+		}
+		authStart := idx + len(spec.scheme)
+		rest := pattern[authStart:]
+		authEnd := strings.IndexAny(rest, "/?#")
+		if authEnd < 0 {
+			authEnd = len(rest)
+		}
+		authority := rest[:authEnd]
+		if len(authority) > len(spec.defaultPort) && strings.HasSuffix(authority, spec.defaultPort) {
+			return pattern[:authStart] + authority[:len(authority)-len(spec.defaultPort)] + rest[authEnd:]
+		}
+		return pattern
+	}
+	return pattern
+}
+
 func trustOverrideApplies(overrides []config.TaintTrustOverride, risk session.SessionRisk, actionRef string) bool {
 	return trustOverrideAppliesWithBody(overrides, risk, actionRef, actionRef, nil)
 }
@@ -600,7 +655,7 @@ func trustOverrideAppliesWithBody(overrides []config.TaintTrustOverride, risk se
 			continue
 		}
 		if !overrideMatches(override, risk, actionRef) &&
-			(override.HasHTTPBodyConstraints() || legacyRef == actionRef || !overrideMatches(override, risk, legacyRef)) {
+			(legacyRef == actionRef || !overrideMatches(override, risk, legacyRef)) {
 			continue
 		}
 		if !taintOverrideBodyMatches(override, bodyCtx) {
@@ -628,9 +683,10 @@ func hasCandidateBodyTrustOverride(overrides []config.TaintTrustOverride, risk s
 }
 
 func overrideMatches(override config.TaintTrustOverride, risk session.SessionRisk, actionRef string) bool {
+	actionPattern := canonicalActionMatchPattern(override.ActionMatch)
 	switch override.Scope {
 	case taintScopeAction:
-		if override.ActionMatch == "" || !wildcardMatch(actionRef, override.ActionMatch) {
+		if actionPattern == "" || !wildcardMatch(actionRef, actionPattern) {
 			return false
 		}
 		if override.SourceMatch != "" && !riskSourceMatches(risk, override.SourceMatch) {
@@ -641,7 +697,7 @@ func overrideMatches(override config.TaintTrustOverride, risk session.SessionRis
 		if override.SourceMatch == "" || !riskSourceMatches(risk, override.SourceMatch) {
 			return false
 		}
-		if override.ActionMatch != "" && !wildcardMatch(actionRef, override.ActionMatch) {
+		if actionPattern != "" && !wildcardMatch(actionRef, actionPattern) {
 			return false
 		}
 		return true
@@ -662,7 +718,7 @@ func runtimeTrustOverrideApplies(overrides []session.TrustOverride, task session
 		if !override.ExpiresAt.IsZero() && override.ExpiresAt.Before(now) {
 			continue
 		}
-		if override.ActionMatch != "" && !wildcardMatch(actionRef, override.ActionMatch) {
+		if override.ActionMatch != "" && !wildcardMatch(actionRef, canonicalActionMatchPattern(override.ActionMatch)) {
 			continue
 		}
 		if override.SourceMatch != "" && !riskSourceMatches(risk, override.SourceMatch) {

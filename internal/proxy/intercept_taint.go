@@ -44,7 +44,11 @@ func (ic *InterceptContext) refreshInterceptTaintConfig() {
 	if ic.Proxy == nil {
 		return
 	}
-	if live := ic.Proxy.CurrentConfig(); live != nil && live != ic.Config {
+	profile := ic.Profile
+	if profile == "" && ic.Agent != "" && ic.Agent != agentAnonymous {
+		profile = ic.Agent
+	}
+	if live := ic.Proxy.liveAgentConfig(profile); live != nil && live != ic.Config {
 		if ic.taintConfigCache == nil {
 			ic.taintConfigCache = &interceptTaintConfigCache{}
 		}
