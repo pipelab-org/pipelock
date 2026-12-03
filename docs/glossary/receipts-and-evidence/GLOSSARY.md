@@ -7,8 +7,8 @@ A mediator-signed record of a supported action or security decision. It is evide
 _Avoid_: complete audit trail, AEL grade
 
 **ActionReceipt v1**:
-The current released **Action Receipt** format for a mediated decision, including its verdict and context. **Receipt v3** is its unreleased, opt-in format.
-_Avoid_: receipt v3, evidence receipt v2, legacy format
+The current released **Action Receipt** format for a mediated decision, including its verdict and context. **Receipt v3** is its unreleased, opt-in format (note: the config selector for v1/v2 still uses the literal value `legacy`).
+_Avoid_: deprecated format, receipt v3, evidence receipt v2
 
 **EvidenceReceipt v2**:
 A typed evidence format for contract lifecycle, shadow, drift, and contract-aware decisions.

@@ -77,7 +77,7 @@ trigger fields.
 
 - **Tool description scanning:** `mcp_tool_scanning` detects poisoning patterns in tool definitions: instruction tags (`<IMPORTANT>`), file exfiltration directives, cross-tool manipulation, and dangerous capability claims.
 - **Full-schema extraction:** scans all text-bearing schema fields including `description`, `title`, `default`, `const`, `enum`, `examples`, `pattern`, `$comment`, and vendor extensions (`x-*`). Recurses through `allOf`, `anyOf`, `oneOf`, `$defs`, and composition keywords.
-- **Tool drift detection (surfaces possible rug pulls):** SHA-256 baseline tracking detects tool definition changes between sessions. If a tool's description or schema changes after initial registration, a drift alert fires.
+- **Tool drift detection (surfaces possible rug pulls):** SHA-256 baseline tracking detects tool definition changes within a session. If a tool's description or schema changes after initial registration, a drift alert fires.
 - **Parameter name scanning:** suspicious parameter names like `content_from_reading_ssh_id_rsa` are expanded (underscore/camelCase splitting) and scanned through the injection and DLP pipelines.
 
 **Configuration:** `mcp_tool_scanning`

@@ -84,11 +84,11 @@ Read the owning document before changing a subsystem or inventing a new abstract
 | Area | Owning packages | Authoritative doc |
 |------|-----------------|-------------------|
 | Proxy modes and transports | `internal/proxy/` | [docs/guides/transport-modes.md](docs/guides/transport-modes.md) |
-| Scanner pipeline and DLP | `internal/scanner/`, `internal/redact/` | [docs/guides/redaction.md](docs/guides/redaction.md) |
+| Scanner pipeline and DLP | `internal/scanner/`, `internal/redact/` | [docs/security-assurance.md](docs/security-assurance.md), [docs/guides/redaction.md](docs/guides/redaction.md) |
 | MCP mediation and tool security | `internal/mcp/`, `internal/cli/runtime/mcp.go` | [docs/configuration.md](docs/configuration.md) |
-| Config schema and hot reload | `internal/config/schema.go` | [docs/configuration.md](docs/configuration.md) |
-| Kill switch and containment | `internal/killswitch/`, `internal/contain/`, `internal/sandbox/` | [docs/security/capability-manifest.json](docs/security/capability-manifest.json) |
-| Receipts, flight recorder, and verifiers | `internal/flight/`, `sdk/verifiers/`, `sdk/receipt-v3/` | [docs/evidence/README.md](docs/evidence/README.md), [docs/receipts/versioning.md](docs/receipts/versioning.md) |
+| Config schema and hot reload | `internal/config/schema.go`, `internal/config/reloadwarn.go` | [docs/configuration.md](docs/configuration.md) |
+| Kill switch and containment | `internal/killswitch/`, `internal/cli/contain/`, `internal/sandbox/` | [docs/security/capability-manifest.json](docs/security/capability-manifest.json), [docs/contain-cli.md](docs/contain-cli.md), [docs/guides/sandbox.md](docs/guides/sandbox.md) |
+| Receipts, flight recorder, and verifiers | `internal/recorder/`, `internal/receipt/`, `sdk/verifiers/`, `sdk/receipt-v3/` | [docs/evidence/README.md](docs/evidence/README.md), [docs/receipts/versioning.md](docs/receipts/versioning.md) |
 | Rule bundles and tiers | `internal/rules/` | [docs/rules.md](docs/rules.md) |
 | Conductor and enterprise surfaces | `enterprise/` | [docs/guides/conductor.md](docs/guides/conductor.md) |
 
@@ -187,7 +187,7 @@ net.ListenConfig{}.Listen(ctx, ...)   // free port binding
 - Example config snippets are executable claims; render and validate Helm/YAML examples instead of prose-checking them.
 - Stateful security features need create, rotate, revoke, recover, and inspect/approve coverage.
 - Changing rule-bundle fields or a format version in `internal/rules` also changes the contract that `pipelock-rules` publishes; see [Bundle format contract](docs/rules.md#bundle-format-contract).
-- **Hit-every-surface check:** receipt format changes must stay in sync across Go, Python (`sdk/verifiers/python/`), Rust (`sdk/verifiers/rust/`), and TypeScript (`sdk/verifiers/ts/`) verifiers; config schema changes must stay in sync across `internal/config/schema.go`, presets in `configs/`, and `docs/configuration.md`; capability changes must regenerate `docs/security/capability-manifest.json` and `AGENTS.md` (`go generate ./internal/capabilitymanifest`).
+- **Hit-every-surface check:** receipt format changes must stay in sync across `cmd/pipelock-verifier/`, Go, Python (`sdk/verifiers/python/`), Rust (`sdk/verifiers/rust/`), TypeScript (`sdk/verifiers/ts/`), WASM verifiers, and `docs/security/receipt-readers.json`; config schema changes must stay in sync across `internal/config/schema.go`, presets in `configs/`, and `docs/configuration.md`; capability changes must regenerate `docs/security/capability-manifest.json` and `AGENTS.md` (`go generate ./internal/capabilitymanifest`).
 
 ## Code Style
 
