@@ -74,7 +74,7 @@ historical damage cannot.
 
 The recorder captures two categories of evidence:
 
-- **Enforcement decisions**: every allow, block, warn, redirect, and ask verdict with the scanner layer, pattern name, match text, transport, and tool name that triggered it.
+- **Enforcement decisions**: each recorded allow, block, warn, redirect, and ask verdict with the scanner layer, pattern name, match text, transport, and tool name that triggered it.
 - **Checkpoint entries**: periodic summaries covering N entries, with an Ed25519 signature over the chain state.
 
 Each entry has a type field. Common types: `decision`, `checkpoint`. Session IDs tie entries to a specific proxy session.
@@ -532,7 +532,9 @@ SHA256(v \0 seq \0 ts \0 session_id \0 trace_id \0 type \0 transport \0 summary 
 
 V2 inserts `event_kind` after `type`. V3 inserts `chain_kind` and
 `writer_instance_id` after `session_id`. The recorder continues writing v2
-during the reader-first compatibility window.
+during the reader-first compatibility window. These flight-recorder entry
+schema versions (`v1`/`v2`/`v3`) are separate from the unreleased opt-in
+Receipt v3 format (`docs/specs/receipt-v3.md`).
 
 The first entry in a writer chain has `prev_hash: "genesis"`. Each subsequent entry's `prev_hash` must equal the `hash` of the previous entry from that writer. Any gap, deletion, modification, or concurrent-writer fork breaks the chain. Current binaries give every process run its own chain, so processes sharing a recorder directory do not fork each other. An older binary writing the legacy `proxy` session alongside another writer still can. The whole-corpus auditor installed by `pipelock init` detects the resulting damage; run `pipelock evidence doctor DIR` manually when investigating its alert. The doctor reports symptoms rather than causes; a concurrent-writer fork and a deliberate edit can produce the same structure.
 

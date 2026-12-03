@@ -77,6 +77,21 @@ Three proxy modes share the main listener:
 - **Forward proxy** (`CONNECT` and absolute-URI): standard HTTP proxy mode; hostnames enter the scanner pipeline.
 - **WebSocket** (`/ws?url=...`): bidirectional frame scanning, header DLP, and fragment reassembly.
 
+### Package Roles And Area-To-Doc Map
+
+Read the owning document before changing a subsystem or inventing a new abstraction. Canonical domain vocabulary lives in [docs/glossary/GLOSSARY-MAP.md](docs/glossary/GLOSSARY-MAP.md).
+
+| Area | Owning packages | Authoritative doc |
+|------|-----------------|-------------------|
+| Proxy modes and transports | `internal/proxy/` | [docs/guides/transport-modes.md](docs/guides/transport-modes.md) |
+| Scanner pipeline and DLP | `internal/scanner/`, `internal/redact/` | [docs/guides/redaction.md](docs/guides/redaction.md) |
+| MCP mediation and tool security | `internal/mcp/`, `internal/cli/runtime/mcp.go` | [docs/configuration.md](docs/configuration.md) |
+| Config schema and hot reload | `internal/config/schema.go` | [docs/configuration.md](docs/configuration.md) |
+| Kill switch and containment | `internal/killswitch/`, `internal/contain/`, `internal/sandbox/` | [docs/security/capability-manifest.json](docs/security/capability-manifest.json) |
+| Receipts, flight recorder, and verifiers | `internal/flight/`, `sdk/verifiers/`, `sdk/receipt-v3/` | [docs/evidence/README.md](docs/evidence/README.md), [docs/receipts/versioning.md](docs/receipts/versioning.md) |
+| Rule bundles and tiers | `internal/rules/` | [docs/rules.md](docs/rules.md) |
+| Conductor and enterprise surfaces | `enterprise/` | [docs/guides/conductor.md](docs/guides/conductor.md) |
+
 ### Scanner Pipeline
 
 `internal/scanner/scanner.go` is the source of truth. Max URL length is checked before parsing. After parsing and hostname canonicalization, URL scanning currently runs:
@@ -172,6 +187,7 @@ net.ListenConfig{}.Listen(ctx, ...)   // free port binding
 - Example config snippets are executable claims; render and validate Helm/YAML examples instead of prose-checking them.
 - Stateful security features need create, rotate, revoke, recover, and inspect/approve coverage.
 - Changing rule-bundle fields or a format version in `internal/rules` also changes the contract that `pipelock-rules` publishes; see [Bundle format contract](docs/rules.md#bundle-format-contract).
+- **Hit-every-surface check:** receipt format changes must stay in sync across Go, Python (`sdk/verifiers/python/`), Rust (`sdk/verifiers/rust/`), and TypeScript (`sdk/verifiers/ts/`) verifiers; config schema changes must stay in sync across `internal/config/schema.go`, presets in `configs/`, and `docs/configuration.md`; capability changes must regenerate `docs/security/capability-manifest.json` and `AGENTS.md` (`go generate ./internal/capabilitymanifest`).
 
 ## Code Style
 
