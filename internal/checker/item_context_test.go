@@ -98,6 +98,8 @@ func TestMCPFields(t *testing.T) {
 		{true, "x", false, true, checker.AbsentUnparseable},
 		{true, "x", true, false, checker.AbsentUnparseable},
 		{false, "x", false, true, checker.AbsentUnparseable},
+		{true, "", true, true, checker.AbsentUnparseable},
+		{true, "x", true, true, checker.AbsentUnparseable},
 	} {
 		if got := checker.MCPMessageField(tc.hasID, tc.method, tc.err, tc.result).Value; got != tc.want {
 			t.Errorf("%+v: got %s", tc, got)

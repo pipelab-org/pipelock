@@ -183,6 +183,25 @@ func TestCheckerItemContextMethodWithResult(t *testing.T) {
 	}
 }
 
+// An error beside a null result is an error envelope; an error beside a real
+// result claims two kinds and is unparseable.
+func TestCheckerItemContextErrorWithResult(t *testing.T) {
+	for _, tc := range []struct{ line, want string }{
+		{`{"jsonrpc":"2.0","id":7,"result":null,"error":{"code":-32000,"message":"ordinary text"}}`, "error"},
+		{`{"jsonrpc":"2.0","id":7,"result":{"content":[{"type":"text","text":"ordinary text"}]},"error":{"code":-32000,"message":"ordinary text"}}`, checker.AbsentUnparseable},
+	} {
+		m := newMockChecker(t, mockBenign)
+		sc := contextScanner(t, m.srv.URL+"/check")
+		_ = ScanResponseOpts([]byte(tc.line), sc, ResponseScanOptions{})
+		if m.requests.Load() == 0 {
+			t.Fatalf("checker not called for %s", tc.line)
+		}
+		if got := contextValue(m.item(), checker.FieldMCPMessage); got != tc.want {
+			t.Fatalf("%s: mcp_message=%q, want %q", tc.line, got, tc.want)
+		}
+	}
+}
+
 // An A2A-shaped result reaches the result checker with the same envelope
 // category as the ordinary result path.
 func TestCheckerItemContextA2AResult(t *testing.T) {

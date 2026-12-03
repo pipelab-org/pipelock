@@ -1868,8 +1868,11 @@ func joinNumericChannel(existing, more string) string {
 // of guessed.
 func withMCPResultContext(ctx context.Context, rpc jsonrpc.RPCResponse) context.Context {
 	hasID := len(rpc.ID) > 0 && string(rpc.ID) != "null"
-	ctx = checker.WithItemContext(ctx,
-		checker.MCPMessageField(hasID, rpc.Method, len(rpc.Error) > 0 && string(rpc.Error) != "null", len(rpc.Result) > 0))
+	hasError := len(rpc.Error) > 0 && string(rpc.Error) != "null"
+	// A null result is still a result on its own, but beside a real error it
+	// carries nothing and does not make the envelope claim a second kind.
+	hasResult := len(rpc.Result) > 0 && (!hasError || string(rpc.Result) != "null")
+	ctx = checker.WithItemContext(ctx, checker.MCPMessageField(hasID, rpc.Method, hasError, hasResult))
 	return checker.WithItemContextDefaults(ctx, checker.AbsentField(checker.FieldMCPMethod, checker.AbsentNotCorrelated))
 }
 

@@ -233,12 +233,17 @@ func FileFields(p string) []ContextValue {
 
 // MCPMessageField classifies a JSON-RPC message by its envelope shape. An
 // envelope with no method, error or result member proves none of them, and one
-// carrying a method together with an error or result claims two kinds at once;
-// both are reported unparseable rather than labelled by whichever member is
-// checked first.
+// carrying more than one of them claims two kinds at once; both are reported
+// unparseable rather than labelled by whichever member is checked first.
 func MCPMessageField(hasID bool, method string, hasError, hasResult bool) ContextValue {
+	kinds := 0
+	for _, present := range []bool{method != "", hasError, hasResult} {
+		if present {
+			kinds++
+		}
+	}
 	switch {
-	case method != "" && (hasError || hasResult):
+	case kinds > 1:
 		return derived(FieldMCPMessage, AbsentUnparseable)
 	case method != "" && hasID:
 		return derived(FieldMCPMessage, "request")
