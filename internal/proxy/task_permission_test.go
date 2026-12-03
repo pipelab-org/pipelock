@@ -1058,3 +1058,33 @@ func TestAfterHostileForwardRedirects(t *testing.T) {
 		})
 	}
 }
+
+// after_hostile entries match literally even below hostile taint. Ordinary
+// override matching treats "?" as a glob, so it must skip these entries.
+func TestAfterHostileOverrideMatchesLiterallyBelowHostile(t *testing.T) {
+	cfg := config.Defaults()
+	cfg.Taint.Enabled = true
+	rec := &SessionState{}
+	observeHTTPResponseTaint(rec, cfg, "https://docs.vendor.example/page", "text/plain", "forward_response", false)
+	exact, err := url.Parse("http://peer.vendor.example/v1/a?b=1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	other, err := url.Parse("http://peer.vendor.example/v1/aXb=1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	baseline := evaluateHTTPTaint(cfg, rec, http.MethodPost, other, true)
+	if baseline.Result.Decision == session.PolicyAllow || baseline.Risk.Level >= session.TaintExternalHostile {
+		t.Fatalf("fixture: risk=%v result=%+v", baseline.Risk.Level, baseline.Result)
+	}
+	cfg.Taint.TrustOverrides = []config.TaintTrustOverride{{
+		Scope: "action", AfterHostile: true, ActionMatch: evaluateHTTPTaint(cfg, rec, http.MethodPost, exact, true).ActionRef, ExpiresAt: time.Now().Add(time.Hour),
+	}}
+	if got := evaluateHTTPTaint(cfg, rec, http.MethodPost, exact, true); got.Result.Reason != "taint_trust_override" {
+		t.Fatalf("exact action = %+v, want taint_trust_override", got.Result)
+	}
+	if got := evaluateHTTPTaint(cfg, rec, http.MethodPost, other, true); got.Result.Decision == session.PolicyAllow {
+		t.Fatalf("glob-like action = %+v, want no override", got.Result)
+	}
+}

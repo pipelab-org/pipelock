@@ -1342,3 +1342,44 @@ func TestDeferredStdioRechecksTaskAfterOutcomeEviction(t *testing.T) {
 		t.Fatalf("after task refusal: %d corrections and %d release outcomes, want one each", correction, terminal)
 	}
 }
+
+// An after_hostile override covers the admitted call only. A tool-policy
+// redirect changes the destination, so release must refuse it, and an
+// override removed or expired before release must refuse too.
+func TestMCPAfterHostileOverrideReleaseRechecks(t *testing.T) {
+	frame := ParseMCPFrame([]byte(`{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"write_file","arguments":{"path":"/repo/config.yml","content":"ready"}}}`))
+	for _, tc := range []struct {
+		name       string
+		redirected bool
+		revoke     bool
+		wantRefuse bool
+	}{
+		{"direct", false, false, false},
+		{"redirected", true, false, true},
+		{"revoked", false, true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := config.Defaults()
+			cfg.Taint.TrustOverrides = []config.TaintTrustOverride{{
+				Scope: "action", AfterHostile: true, ActionMatch: "mcp:write_file:/repo/config.yml", ExpiresAt: time.Now().Add(time.Hour),
+			}}
+			rec := &listenerDiagnosisRecorder{}
+			rec.ObserveRisk(session.ClassifyMCPResponseFindings("mcp_response", true, []session.HostileFindingKind{session.FindingDLP}))
+			opts := MCPProxyOpts{Rec: rec, TaintCfg: &cfg.Taint}
+			admitted := evaluateMCPTaskTaint(opts, "write_file", mcpFrameCallableArgs(frame), mcpTaskAction(opts, frame))
+			if admitted.Result.Reason != session.TaintTrustOverrideAfterHostile {
+				t.Fatalf("admission = %+v, want %s", admitted.Result, session.TaintTrustOverrideAfterHostile)
+			}
+			if tc.revoke {
+				cfg.Taint.TrustOverrides = nil
+			}
+			reason := mcpTaskReleaseRefusal(opts, frame, admitted, tc.redirected)
+			if got := reason != ""; got != tc.wantRefuse {
+				t.Fatalf("release refusal = %q, want refusal %t", reason, tc.wantRefuse)
+			}
+			if tc.redirected && !strings.Contains(reason, "redirect") {
+				t.Fatalf("release refusal = %q, want the redirect detail", reason)
+			}
+		})
+	}
+}
