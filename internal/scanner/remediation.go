@@ -861,6 +861,16 @@ func subdomainReasonGuidance(reason string) (RemediationGuidance, bool) {
 func guidanceForResult(label, reason string) (g RemediationGuidance, ok bool) {
 	nested := reason
 	reason = stripNestedURLReasonPrefix(reason)
+	if label == AuditTaintPolicy {
+		code, _, _ := strings.Cut(reason, " ")
+		if code == "task_permission_required" || code == "task_action_unavailable" ||
+			(strings.HasPrefix(code, "task_approval_") && code != "task_approval_granted") {
+			return RemediationGuidance{
+				OperatorKnob: "For a verified session, grant the exact operation with POST /api/v1/sessions/{key}/task. For eligible direct actions, configure an expiring `taint.trust_overrides` entry with `scope: action`, `after_hostile: true`, and an exact `action_match`.",
+				AgentReason:  auditPolicyAgentReason,
+			}, true
+		}
+	}
 	// An unread file is not a credential match. The published parse_error
 	// reason already covers input that could not be fully scanned, so this
 	// branch only replaces the operator and agent sentences. A reason that

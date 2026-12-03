@@ -14,10 +14,11 @@ import (
 )
 
 const (
-	TaskPermissionRequired = "task_permission_required"
-	TaskPermissionGranted  = "task_permission_granted"
-	TaskApprovalGranted    = "task_approval_granted"
-	TaskApprovalStale      = "task_approval_stale"
+	TaskPermissionRequired         = "task_permission_required"
+	TaintTrustOverrideAfterHostile = "taint_trust_override_after_hostile"
+	TaskPermissionGranted          = "task_permission_granted"
+	TaskApprovalGranted            = "task_approval_granted"
+	TaskApprovalStale              = "task_approval_stale"
 )
 
 // TaskAction identifies the effect-bearing parts of a request. Digest covers

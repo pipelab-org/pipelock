@@ -1079,7 +1079,7 @@ func ForwardScannedInput(
 			recordDoWMetric(m, config.ActionWarn, opts)
 			recordAdaptiveFinding(session.SignalWarning, scanner.ScannerDenialOfWallet, eval.DoWReason)
 		}
-		if eval.TaintApproved {
+		if eval.TaintApproved || eval.TaintDecision.Result.Reason == session.TaintTrustOverrideAfterHostile {
 			logTaintDecision()
 		}
 

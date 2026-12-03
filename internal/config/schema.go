@@ -2321,12 +2321,13 @@ func (c *Config) TaintDeclaresExternalMCPServer(serverName string) bool {
 
 // TaintTrustOverride grants a narrow, expiring trust exemption.
 type TaintTrustOverride struct {
-	Scope       string    `yaml:"scope"`
-	SourceMatch string    `yaml:"source_match"`
-	ActionMatch string    `yaml:"action_match"`
-	ExpiresAt   time.Time `yaml:"expires_at"`
-	GrantedBy   string    `yaml:"granted_by"`
-	Reason      string    `yaml:"reason"`
+	Scope        string    `yaml:"scope"`
+	SourceMatch  string    `yaml:"source_match"`
+	ActionMatch  string    `yaml:"action_match"`
+	AfterHostile bool      `yaml:"after_hostile,omitempty" json:"after_hostile,omitempty"`
+	ExpiresAt    time.Time `yaml:"expires_at"`
+	GrantedBy    string    `yaml:"granted_by"`
+	Reason       string    `yaml:"reason"`
 }
 
 // MCPBinaryIntegrity configures pre-spawn hash verification for MCP subprocesses.

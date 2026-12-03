@@ -18,6 +18,7 @@ import (
 	"sync"
 	"testing"
 	"testing/iotest"
+	"testing/synctest"
 	"time"
 
 	"github.com/luckyPipewrench/pipelock/internal/audit"
@@ -875,4 +876,118 @@ func TestInterceptTaintPreSendRechecksEnvelopeSigning(t *testing.T) {
 			t.Logf("status=%d upstream_calls=%d signing_hooks=%d", w.Code, upstreamCalls, hookCalls)
 		})
 	}
+}
+
+func TestAfterHostileIntercept(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		afterHostile bool
+		status       int
+	}{
+		{"ordinary", false, http.StatusForbidden},
+		{"exact", true, http.StatusOK},
+		{"request policy", true, http.StatusForbidden},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p, handler, rec, base, _ := newTaintInterceptFixture(t, func(cfg *config.Config) {
+				if tc.name == "request policy" {
+					configureAfterHostileRequestBlock(cfg, interceptTaintHost)
+				}
+			})
+			target := base + "/v1/responses"
+			cfg := p.CurrentConfig().Clone()
+			cfg.Taint.TrustOverrides = []config.TaintTrustOverride{{
+				Scope: "action", AfterHostile: tc.afterHostile, ActionMatch: "publish:post:" + target, ExpiresAt: time.Now().Add(time.Hour),
+			}}
+			p.cfgPtr.Store(cfg)
+			p.approver = nil
+			observeHTTPResponseFindings(rec, cfg, "https://docs.vendor.example/page", "text/plain", "forward_response", []session.HostileFindingKind{session.FindingDLP})
+			req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, target, nil)
+			d := evaluateHTTPTaskTaint(cfg, rec, req.Method, req.URL, false, &forwardTaskAction{})
+			if tc.afterHostile && d.Result.Reason != session.TaintTrustOverrideAfterHostile {
+				t.Fatalf("expected override to clear taint step, got %+v", d.Result)
+			}
+			receipts := newReceiptProxyHelperWithMetrics(t, p.metrics)
+			p.receiptEmitterPtr.Store(receipts.emitter)
+			w := httptest.NewRecorder()
+			handler.ServeHTTP(w, req)
+			if w.Code != tc.status {
+				t.Fatalf("status=%d body=%s, want %d", w.Code, w.Body, tc.status)
+			}
+			switch tc.name {
+			case "ordinary":
+				if !strings.Contains(w.Body.String(), "task_approval_unavailable") {
+					t.Fatalf("unexpected refusal: %s", w.Body)
+				}
+			case "exact":
+				if !slices.ContainsFunc(receipts.findReceipts(t), func(r receipt.Receipt) bool {
+					return r.ActionRecord.TaintDecisionReason == session.TaintTrustOverrideAfterHostile &&
+						r.ActionRecord.TaintDecision == config.ActionAllow
+				}) {
+					t.Fatal("missing allowed intercept receipt with after_hostile evidence")
+				}
+			case "request policy":
+				if !strings.Contains(w.Body.String(), "request policy fixture") {
+					t.Fatalf("unexpected refusal: %s", w.Body)
+				}
+			}
+		})
+	}
+}
+
+func TestAfterHostileInterceptRechecksExpiryAndReload(t *testing.T) {
+	for _, change := range []string{"revoked", "unchanged"} {
+		t.Run(change, func(t *testing.T) {
+			p, _, rec, base, ic := newTaintInterceptFixture(t, nil)
+			cfg := p.CurrentConfig().Clone()
+			target := base + "/v1/responses"
+			cfg.Taint.TrustOverrides = []config.TaintTrustOverride{{
+				Scope: "action", AfterHostile: true, ActionMatch: "publish:post:" + target, ExpiresAt: time.Now().Add(time.Hour),
+			}}
+			p.cfgPtr.Store(cfg)
+			ic.Recorder = rec
+			observeHTTPResponseFindings(rec, cfg, "https://docs.vendor.example/page", "text/plain", "forward_response", []session.HostileFindingKind{session.FindingDLP})
+			req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, target, nil)
+			initInterceptTaint(ic, req)
+			if ic.taint.Result.Reason != session.TaintTrustOverrideAfterHostile {
+				t.Fatalf("admission: %+v", ic.taint.Result)
+			}
+
+			want := session.TaskApprovalStale
+			switch change {
+			case "revoked":
+				reloaded := cfg.Clone()
+				reloaded.Taint.TrustOverrides = nil
+				p.cfgPtr.Store(reloaded)
+			case "unchanged":
+				want = ""
+			}
+			if got := recheckInterceptTaint(ic, req, nil); got != want {
+				t.Fatalf("recheck reason=%q, want %q", got, want)
+			}
+		})
+	}
+}
+
+func TestAfterHostileInterceptExpiresBeforeRelease(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const target = "https://api.vendor.example:8318/v1/responses"
+		cfg := config.Defaults()
+		cfg.Taint.TrustOverrides = []config.TaintTrustOverride{{
+			Scope: "action", AfterHostile: true, ActionMatch: "publish:post:" + target, ExpiresAt: time.Now().Add(time.Second),
+		}}
+		rec := &SessionState{}
+		ic := &InterceptContext{Config: cfg, Recorder: rec}
+		observeHTTPResponseFindings(rec, cfg, "https://docs.vendor.example/page", "text/plain", "forward_response", []session.HostileFindingKind{session.FindingDLP})
+		req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, target, nil)
+		initInterceptTaint(ic, req)
+		if ic.taint.Result.Reason != session.TaintTrustOverrideAfterHostile {
+			t.Fatalf("admission: %+v", ic.taint.Result)
+		}
+		// synctest advances a virtual clock as soon as this test blocks.
+		<-time.After(time.Second)
+		if got := recheckInterceptTaint(ic, req, nil); got != session.TaskApprovalStale || ic.taint.Result.Decision != session.PolicyBlock {
+			t.Fatalf("expiry recheck reason=%q decision=%+v", got, ic.taint.Result)
+		}
+	})
 }

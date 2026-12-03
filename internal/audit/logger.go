@@ -930,6 +930,10 @@ type TaintDecision struct {
 
 // LogTaintDecision logs a taint-aware policy evaluation for a sensitive action.
 func (l *Logger) LogTaintDecision(ctx LogContext, d TaintDecision) {
+	var hint string
+	if d.Decision != "allow" {
+		hint = scannerpkg.OperatorHintForResult(scannerpkg.AuditTaintPolicy, d.Reason)
+	}
 	e := newLogEntry(l.zl.Warn(), EventTaintDecision).
 		optStr("method", ctx.method).
 		str("url", dropURLContentSegments(ctx.url, false)).
@@ -943,7 +947,7 @@ func (l *Logger) LogTaintDecision(ctx LogContext, d TaintDecision) {
 		str("authority_kind", d.Authority).
 		str("decision", d.Decision).
 		str("reason", d.Reason).
-		optStr("remediation_hint", scannerpkg.OperatorHintForResult(scannerpkg.AuditTaintPolicy, d.Reason)).
+		optStr("remediation_hint", hint).
 		optStr("source_url", dropURLContentSegments(d.SourceURL, false)).
 		optStr("source_kind", d.SourceKind)
 	e.msg("taint policy decision")

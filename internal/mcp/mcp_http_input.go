@@ -650,7 +650,7 @@ func scanHTTPInputDecision(msg []byte, logW io.Writer, sessionKey, auditSessionK
 	// finding is adaptive-neutral; DoW warn logs, records an anomaly,
 	// and records a near-miss. These happen after the switch so block
 	// dispatches skip them.
-	if eval.TaintApproved {
+	if eval.TaintApproved || eval.TaintDecision.Result.Reason == session.TaintTrustOverrideAfterHostile {
 		logTaintDecision()
 	}
 	if !eval.A2AResult.Clean && eval.A2AEffectiveAction != "" && eval.A2AEffectiveAction != config.ActionBlock {

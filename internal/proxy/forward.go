@@ -2527,6 +2527,7 @@ func (p *Proxy) handleForwardHTTP(w http.ResponseWriter, r *http.Request) {
 		bufferBodyForTaskAction()
 	}
 	writeTaskDenialResponse := func(reason, detail string) {
+		p.logger.LogBlocked(actx, scanner.AuditTaintPolicy, reason)
 		p.metrics.RecordBlocked(r.URL.Hostname(), "taint_policy", time.Since(start), agentLabel)
 		writeBlockedError(w, blockInfoFor(blockreason.AuthorityMismatch, "taint_policy").WithRequestID(requestID),
 			"blocked: "+reason+" ("+detail+")", http.StatusForbidden)
@@ -2557,7 +2558,7 @@ func (p *Proxy) handleForwardHTTP(w http.ResponseWriter, r *http.Request) {
 		taskTaint = matchedTask
 	}
 	switch taskTaint.Result.Reason {
-	case session.TaskPermissionGranted:
+	case session.TaskPermissionGranted, session.TaintTrustOverrideAfterHostile:
 		forwardTaint = taskTaint
 	case session.TaskPermissionRequired:
 		forwardTaint = taskTaint
@@ -2775,6 +2776,9 @@ func (p *Proxy) handleForwardHTTP(w http.ResponseWriter, r *http.Request) {
 		if !admissionCurrent {
 			reason, detail = session.TaskApprovalStale, staleTaskDetail
 		}
+		if !p.afterHostileOverrideCurrent(after) {
+			reason, detail = session.TaskApprovalStale, "the after_hostile override expired or was removed before release"
+		}
 		if reason != "" {
 			blockreason.SetRecordedReceipt(w.Header(), p.refuseAdmittedEffect(r.Context(), forwardAllowReceipt, upstreamEffect))
 		}
@@ -2817,6 +2821,9 @@ func (p *Proxy) handleForwardHTTP(w http.ResponseWriter, r *http.Request) {
 			blockInfoFor(blockreason.QueryEntropy, issuerQueryReplayStaleLayer).WithRequestID(requestID),
 			"blocked: query replay evidence revoked before send", http.StatusForbidden)
 		return
+	}
+	if forwardTaint.Result.Reason == session.TaintTrustOverrideAfterHostile {
+		p.logger.LogTaintDecision(actx, forwardTaint.auditDecision())
 	}
 	resp, err := replay.forwardClient(p.client).Do(outReq)
 	p.confirmObservedEffect(r.Context(), forwardAllowReceipt, upstreamEffect, resp != nil)

@@ -97,7 +97,7 @@ func TestMCPTaintDiagnostics_RecoveryParity(t *testing.T) {
 	if guidance != MCPTaintRecoveryGuidance || guidance == "" || !strings.Contains(string(docs), guidance) {
 		t.Fatal("configuration recovery guidance and docs differ")
 	}
-	for _, want := range []string{"Every MCP session", "runtime trust grants are rejected for all", "action-scoped taint.trust_overrides entry without source_match", "pipelock run applies it on reload", "standalone pipelock mcp proxy reads taint config only at startup"} {
+	for _, want := range []string{"Every MCP session", "runtime trust grants are rejected for all", "scope: action, after_hostile: true, and an exact action_match", "Leave source_match empty", "Secret and exec calls and tool redirects", "pipelock run applies it on reload", "standalone pipelock mcp proxy reads taint config only at startup"} {
 		if !strings.Contains(guidance, want) {
 			t.Errorf("recovery omitted %q", want)
 		}

@@ -995,3 +995,68 @@ func TestInterceptPostEffectRecheckRefusalWritesDenialReceipt(t *testing.T) {
 		t.Fatalf("taint denial receipt missing or stale: %+v", denial)
 	}
 }
+
+// An after_hostile override must still exist in the live config when a
+// forward request is released. Envelope signing runs between admission and the
+// send; a reload that removes the override during it must refuse the send.
+func TestForwardAfterHostileOverrideRecheckedAfterReload(t *testing.T) {
+	for _, revoke := range []bool{false, true} {
+		t.Run(map[bool]string{false: "unchanged", true: "revoked_during_signing"}[revoke], func(t *testing.T) {
+			p, _, _, target, _ := newTaintInterceptFixture(t, func(cfg *config.Config) {
+				cfg.ForwardProxy.Enabled = true
+				cfg.RequestBodyScanning.Enabled = false
+				cfg.DNS.HostOverrides = map[string][]string{interceptTaintHost: {"93.184.216.34"}}
+			})
+			rec := &SessionState{}
+			WithTaintRecorder(rec)(p)
+			target = strings.Replace(target, "https://", "http://", 1)
+			observeHTTPResponseFindings(rec, p.CurrentConfig(), "http://untrusted.example/page", "text/html", "forward_response", []session.HostileFindingKind{session.FindingDLP})
+			req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, target, strings.NewReader("payload=1"))
+			req.Header.Set("Content-Type", "text/plain")
+			baseline := evaluateHTTPTaskTaint(p.CurrentConfig(), rec, req.Method, req.URL, true, &forwardTaskAction{})
+			if baseline.Result.Reason != session.TaskPermissionRequired {
+				t.Fatalf("fixture: %+v", baseline.Result)
+			}
+			// The request resolves the config published at construction; set the
+			// override there before any request runs.
+			p.CurrentConfig().Taint.TrustOverrides = []config.TaintTrustOverride{{
+				Scope: "action", AfterHostile: true, ActionMatch: baseline.ActionRef, ExpiresAt: time.Now().Add(time.Hour),
+			}}
+			receipts := newReceiptProxyHelperWithMetrics(t, p.metrics)
+			p.receiptEmitterPtr.Store(receipts.emitter)
+			signed := false
+			nonce := &exposingBody{r: rand.Reader, expose: func() {
+				signed = true
+				if revoke {
+					reloaded := p.CurrentConfig().Clone()
+					reloaded.Taint.TrustOverrides = nil
+					p.cfgPtr.Store(reloaded)
+				}
+			}}
+			signer, err := envelope.NewSigner(envelope.SignerConfig{PrivKey: receipts.priv, KeyID: "signing-test", SignedComponents: []string{"@method", "@target-uri"}, RandReader: nonce})
+			if err != nil {
+				t.Fatal(err)
+			}
+			p.envelopeEmitterPtr.Store(envelope.NewEmitter(envelope.EmitterConfig{Signer: signer}))
+			var upstreamCalls atomic.Int32
+			p.client = &http.Client{Transport: forwardBoundaryRoundTripper(func(r *http.Request) (*http.Response, error) {
+				upstreamCalls.Add(1)
+				return &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": {"text/plain"}}, Body: io.NopCloser(strings.NewReader("ok")), Request: r}, nil
+			})}
+			w := httptest.NewRecorder()
+			p.handleForwardHTTP(w, req)
+			if !signed {
+				t.Fatalf("signing never ran, so the reload hook did not fire: status=%d body=%s", w.Code, w.Body)
+			}
+			if !revoke {
+				if w.Code != http.StatusOK || upstreamCalls.Load() != 1 {
+					t.Fatalf("status=%d calls=%d body=%s, want the override to release the request", w.Code, upstreamCalls.Load(), w.Body)
+				}
+				return
+			}
+			if w.Code != http.StatusForbidden || upstreamCalls.Load() != 0 || !strings.Contains(w.Body.String(), session.TaskApprovalStale) {
+				t.Fatalf("status=%d calls=%d body=%s, want %s before send", w.Code, upstreamCalls.Load(), w.Body, session.TaskApprovalStale)
+			}
+		})
+	}
+}

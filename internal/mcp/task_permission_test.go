@@ -1342,3 +1342,108 @@ func TestDeferredStdioRechecksTaskAfterOutcomeEviction(t *testing.T) {
 		t.Fatalf("after task refusal: %d corrections and %d release outcomes, want one each", correction, terminal)
 	}
 }
+
+// An after_hostile override covers the admitted call only. A tool-policy
+// redirect changes the destination, so release must refuse it, and an
+// override removed or expired before release must refuse with task_approval_stale.
+func TestMCPAfterHostileOverrideReleaseRechecks(t *testing.T) {
+	frame := ParseMCPFrame([]byte(`{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"write_file","arguments":{"path":"/repo/config.yml","content":"ready"}}}`))
+	for _, tc := range []struct {
+		name       string
+		redirected bool
+		revoke     bool
+		expire     bool
+		wantReason string
+	}{
+		{"direct", false, false, false, ""},
+		{"redirected", true, false, false, session.TaskPermissionRequired},
+		{"revoked", false, true, false, session.TaskApprovalStale},
+		{"expired", false, false, true, session.TaskApprovalStale},
+		{"redirected_and_revoked", true, true, false, session.TaskPermissionRequired},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := config.Defaults()
+			cfg.Taint.TrustOverrides = []config.TaintTrustOverride{{
+				Scope: "action", AfterHostile: true, ActionMatch: "mcp:write_file:/repo/config.yml", ExpiresAt: time.Now().Add(time.Hour),
+			}}
+			rec := &listenerDiagnosisRecorder{}
+			rec.ObserveRisk(session.ClassifyMCPResponseFindings("mcp_response", true, []session.HostileFindingKind{session.FindingDLP}))
+			opts := MCPProxyOpts{Rec: rec, TaintCfg: &cfg.Taint}
+			admitted := evaluateMCPTaskTaint(opts, "write_file", mcpFrameCallableArgs(frame), mcpTaskAction(opts, frame))
+			if admitted.Result.Reason != session.TaintTrustOverrideAfterHostile {
+				t.Fatalf("admission = %+v, want %s", admitted.Result, session.TaintTrustOverrideAfterHostile)
+			}
+			if tc.revoke {
+				cfg.Taint.TrustOverrides = nil
+			}
+			if tc.expire {
+				cfg.Taint.TrustOverrides[0].ExpiresAt = time.Now().Add(-time.Minute)
+			}
+			reason := mcpTaskReleaseRefusal(opts, frame, admitted, tc.redirected)
+			if tc.wantReason == "" {
+				if reason != "" {
+					t.Fatalf("release refusal = %q, want allow", reason)
+				}
+				return
+			}
+			if !strings.HasPrefix(reason, tc.wantReason) {
+				t.Fatalf("release refusal = %q, want prefix %q", reason, tc.wantReason)
+			}
+			if tc.redirected && !strings.Contains(reason, "redirect") {
+				t.Fatalf("release refusal = %q, want the redirect detail", reason)
+			}
+		})
+	}
+}
+
+func TestMCPAfterHostileOverrideExcludesSecretExecAndRedirectBelowHostile(t *testing.T) {
+	cfg := config.Defaults()
+	cfg.Taint.Policy = "strict"
+	cfg.Taint.ProtectedPaths = []string{"/repo/config.yml"}
+	cfg.Taint.TrustOverrides = []config.TaintTrustOverride{
+		{Scope: "action", AfterHostile: true, ActionMatch: "mcp:run_command", ExpiresAt: time.Now().Add(time.Hour)},
+		{Scope: "action", AfterHostile: true, ActionMatch: "mcp:read_file:/repo/.env", ExpiresAt: time.Now().Add(time.Hour)},
+		{Scope: "action", AfterHostile: true, ActionMatch: "mcp:write_file:/repo/config.yml", ExpiresAt: time.Now().Add(time.Hour)},
+	}
+	rec := &listenerDiagnosisRecorder{}
+	rec.ObserveRisk(session.ClassifyMCPResponseFindings("mcp_response", true, nil))
+	opts := MCPProxyOpts{Rec: rec, TaintCfg: &cfg.Taint}
+
+	execFrame := ParseMCPFrame([]byte(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"run_command","arguments":{"cmd":"id"}}}`))
+	if got := evaluateMCPTaskTaint(opts, "run_command", mcpFrameCallableArgs(execFrame), mcpTaskAction(opts, execFrame)); got.Result.Decision == session.PolicyAllow {
+		t.Fatalf("below-hostile exec call = %+v, want refusal/ask", got.Result)
+	}
+
+	secretFrame := ParseMCPFrame([]byte(`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"read_file","arguments":{"path":"/repo/.env"}}}`))
+	if got := evaluateMCPTaskTaint(opts, "read_file", mcpFrameCallableArgs(secretFrame), mcpTaskAction(opts, secretFrame)); got.Result.Decision == session.PolicyAllow {
+		t.Fatalf("below-hostile secret call = %+v, want refusal/ask", got.Result)
+	}
+
+	writeFrame := ParseMCPFrame([]byte(`{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"write_file","arguments":{"path":"/repo/config.yml","content":"ok"}}}`))
+	admitted := evaluateMCPTaskTaint(opts, "write_file", mcpFrameCallableArgs(writeFrame), mcpTaskAction(opts, writeFrame))
+	if admitted.Result.Decision != session.PolicyAllow || !admitted.AfterHostileOverride {
+		t.Fatalf("below-hostile write admission = %+v, want allow with AfterHostileOverride", admitted)
+	}
+	if reason := mcpTaskReleaseRefusal(opts, writeFrame, admitted, true); !strings.HasPrefix(reason, session.TaskPermissionRequired) || !strings.Contains(reason, "redirect") {
+		t.Fatalf("below-hostile redirected release = %q, want redirect refusal", reason)
+	}
+	cfg.Taint.TrustOverrides = nil
+	if reason := mcpTaskReleaseRefusal(opts, writeFrame, admitted, false); !strings.HasPrefix(reason, session.TaskApprovalStale) {
+		t.Fatalf("below-hostile revoked release = %q, want %s", reason, session.TaskApprovalStale)
+	}
+
+	// A clean session does not need the override, so matching it must not flag
+	// AfterHostileOverride or break a tool-policy redirect.
+	cleanCfg := config.Defaults()
+	cleanCfg.Taint.TrustOverrides = []config.TaintTrustOverride{{
+		Scope: "action", AfterHostile: true, ActionMatch: "mcp:write_file:/repo/config.yml", ExpiresAt: time.Now().Add(time.Hour),
+	}}
+	cleanOpts := MCPProxyOpts{Rec: &listenerDiagnosisRecorder{}, TaintCfg: &cleanCfg.Taint}
+	cleanAdmitted := evaluateMCPTaskTaint(cleanOpts, "write_file", mcpFrameCallableArgs(writeFrame), mcpTaskAction(cleanOpts, writeFrame))
+	if cleanAdmitted.Result.Decision != session.PolicyAllow || cleanAdmitted.AfterHostileOverride {
+		t.Fatalf("clean-session write = %+v, want allow without AfterHostileOverride", cleanAdmitted)
+	}
+	if reason := mcpTaskReleaseRefusal(cleanOpts, writeFrame, cleanAdmitted, true); reason != "" {
+		t.Fatalf("clean-session redirected release = %q, want allow", reason)
+	}
+}

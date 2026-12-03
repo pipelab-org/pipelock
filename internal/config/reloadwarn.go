@@ -1845,6 +1845,10 @@ func removedPatterns(old, updated []string) []string {
 }
 
 func taintOverrideReloadKey(override TaintTrustOverride) string {
+	if override.AfterHostile {
+		// Exact matches distinguish case and whitespace in the action ref.
+		return fmt.Sprintf("scope=action action=%s after_hostile=true", override.ActionMatch)
+	}
 	scope := strings.ToLower(strings.TrimSpace(override.Scope))
 	source := strings.ToLower(strings.TrimSpace(override.SourceMatch))
 	action := strings.ToLower(strings.TrimSpace(override.ActionMatch))
