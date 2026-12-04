@@ -172,6 +172,15 @@ func TestDocsLocalLinksResolve(t *testing.T) {
 
 var agentsBacktickTokenPattern = regexp.MustCompile("`([^`\\s]+)`")
 
+func isAgentsKnownFileExt(rel string) bool {
+	for _, ext := range []string{".go", ".md", ".sh", ".py", ".json", ".yaml", ".yml", ".toml", ".mod", ".sum"} {
+		if strings.HasSuffix(rel, ext) {
+			return true
+		}
+	}
+	return false
+}
+
 func TestDocsAgentsRepoPathsExist(t *testing.T) {
 	t.Parallel()
 
@@ -188,33 +197,56 @@ func TestDocsAgentsRepoPathsExist(t *testing.T) {
 	}
 
 	body := readDocAccuracyFile(t, root, "AGENTS.md")
-	matches := agentsBacktickTokenPattern.FindAllStringSubmatch(body, -1)
 	seen := make(map[string]struct{})
-	for _, match := range matches {
-		token := match[1]
-		if strings.ContainsAny(token, "*<>?{}") || strings.Contains(token, "://") {
+	inAreaMap := false
+	for _, line := range strings.Split(body, "\n") {
+		trimmed := strings.TrimSpace(line)
+		if strings.HasPrefix(trimmed, "### Package Roles And Area-To-Doc Map") {
+			inAreaMap = true
 			continue
 		}
-		slash := strings.IndexByte(token, '/')
-		if slash <= 0 {
-			continue
+		if inAreaMap && strings.HasPrefix(trimmed, "#") {
+			inAreaMap = false
 		}
-		prefix := token[:slash]
-		if _, ok := topDirs[prefix]; !ok {
-			continue
-		}
-		rel := token
-		if colon := strings.IndexByte(rel, ':'); colon > 0 {
-			rel = rel[:colon]
-		}
-		rel = strings.TrimRight(rel, "/")
-		if _, dup := seen[rel]; dup {
-			continue
-		}
-		seen[rel] = struct{}{}
-		target := filepath.Join(root, filepath.FromSlash(rel))
-		if _, statErr := os.Stat(target); statErr != nil {
-			t.Errorf("AGENTS.md: referenced repo path does not exist: %s", token)
+		inAreaMapRow := inAreaMap && strings.HasPrefix(trimmed, "|")
+		for _, match := range agentsBacktickTokenPattern.FindAllStringSubmatch(line, -1) {
+			token := match[1]
+			if strings.ContainsAny(token, "*<>?{}") || strings.Contains(token, "://") || strings.HasSuffix(token, "/...") {
+				continue
+			}
+			rel := token
+			if hash := strings.IndexByte(rel, '#'); hash > 0 {
+				rel = rel[:hash]
+			}
+			if colon := strings.IndexByte(rel, ':'); colon > 0 {
+				rel = rel[:colon]
+			}
+			rel = strings.TrimRight(rel, "/")
+			if rel == "" || strings.HasPrefix(rel, "/") || strings.HasPrefix(rel, "-") {
+				continue
+			}
+			check := inAreaMapRow
+			if !check {
+				if slash := strings.IndexByte(rel, '/'); slash > 0 {
+					if _, ok := topDirs[rel[:slash]]; ok {
+						check = true
+					}
+				}
+				if strings.Contains(rel, "/") && isAgentsKnownFileExt(rel) && !strings.HasPrefix(rel, ".") {
+					check = true
+				}
+			}
+			if !check {
+				continue
+			}
+			if _, dup := seen[rel]; dup {
+				continue
+			}
+			seen[rel] = struct{}{}
+			target := filepath.Join(root, filepath.FromSlash(rel))
+			if _, statErr := os.Stat(target); statErr != nil {
+				t.Errorf("AGENTS.md: referenced repo path does not exist: %s", token)
+			}
 		}
 	}
 	if len(seen) == 0 {
