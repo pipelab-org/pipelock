@@ -37,9 +37,15 @@ type ApprovalReachabilityContext struct {
 	// standalone `pipelock mcp proxy` ("mcp_stdio", "mcp_http_upstream",
 	// "mcp_http_listener", "mcp_ws"). Empty evaluates all configured surfaces.
 	RuntimeSurface string
-	// AdminAPIConfigured overrides static detection when the running process
-	// knows whether an authenticated session/deferred admin API is mounted.
+	// AdminAPIConfigured overrides static detection when a running HTTP proxy
+	// knows whether its authenticated session admin API is mounted.
 	AdminAPIConfigured *bool
+	// MCPTaskAPIConfigured overrides static detection when a running MCP proxy
+	// knows whether its authenticated /api/v1/sessions/{key}/task API is mounted.
+	MCPTaskAPIConfigured *bool
+	// MCPDeferAPIConfigured overrides static detection when a running MCP proxy
+	// knows whether its authenticated /api/v1/deferred API is mounted.
+	MCPDeferAPIConfigured *bool
 }
 
 // ApprovalSurfaceAssessment describes approval reachability for one
@@ -70,7 +76,8 @@ func (c *Config) AssessApprovalReachability(ctx ApprovalReachabilityContext) []A
 	deferActive := c.hasMCPDeferPolicy()
 
 	proxyAdminAPI := c.proxySessionAPIReady(ctx)
-	mcpAdminAPI := c.mcpOperatorAPIReady(ctx)
+	mcpTaskAPI := c.mcpTaskAPIReady(ctx)
+	mcpDeferAPI := c.mcpDeferAPIReady(ctx)
 	hasBoundAgents := len(c.Agents) > 0 || (c.BindDefaultAgentIdentity && c.DefaultAgentIdentity != "")
 
 	include := func(surface string) bool {
@@ -247,7 +254,7 @@ func (c *Config) AssessApprovalReachability(ctx ApprovalReachabilityContext) []A
 			continue
 		}
 		if taintAsks {
-			if mcpAdminAPI {
+			if mcpTaskAPI {
 				out = append(out, ApprovalSurfaceAssessment{
 					Surface:       surface,
 					Producer:      "taint",
@@ -261,8 +268,8 @@ func (c *Config) AssessApprovalReachability(ctx ApprovalReachabilityContext) []A
 					Producer:      "taint",
 					Configured:    true,
 					Answerability: ApprovalAnswerabilityUnreachableClosed,
-					Detail:        fmt.Sprintf("answerability=unreachable_fail_closed: %s uses stdin for JSON-RPC (no inline terminal approval) and no authenticated operator API is configured, so taint asks fail closed", surface),
-					Next:          "Configure kill_switch.api_listen and an API token for exact task grants, or declare an explicit scoped rule.",
+					Detail:        fmt.Sprintf("answerability=unreachable_fail_closed: %s uses stdin for JSON-RPC (no inline terminal approval) and no authenticated MCP task API is configured (requires session_profiling.enabled, kill_switch.api_listen, and API token), so taint asks fail closed", surface),
+					Next:          "Enable session_profiling and configure kill_switch.api_listen + API token for exact task grants, or declare an explicit scoped rule.",
 				})
 			}
 		}
@@ -289,7 +296,7 @@ func (c *Config) AssessApprovalReachability(ctx ApprovalReachabilityContext) []A
 			})
 		}
 		if deferActive {
-			out = append(out, c.assessMCPDeferSurface(surface, mcpAdminAPI))
+			out = append(out, c.assessMCPDeferSurface(surface, mcpDeferAPI))
 		}
 	}
 
@@ -305,7 +312,7 @@ func (c *Config) AssessApprovalReachability(ctx ApprovalReachabilityContext) []A
 					Answerability: ApprovalAnswerabilityInteractiveTTY,
 					Detail:        "answerability=interactive_tty: MCP HTTP listener taint asks can prompt only on the proxy process terminal; anonymous stateless callers have no cross-request taint or runtime task grant",
 				})
-			case mcpAdminAPI || proxyAdminAPI:
+			case mcpTaskAPI:
 				out = append(out, ApprovalSurfaceAssessment{
 					Surface:       "mcp_http_listener",
 					Producer:      "taint",
@@ -319,7 +326,7 @@ func (c *Config) AssessApprovalReachability(ctx ApprovalReachabilityContext) []A
 					Producer:      "taint",
 					Configured:    true,
 					Answerability: ApprovalAnswerabilityUnreachableClosed,
-					Detail:        "answerability=unreachable_fail_closed: MCP HTTP listener stdin is non-terminal and no authenticated operator task API is configured, so taint asks fail closed",
+					Detail:        "answerability=unreachable_fail_closed: MCP HTTP listener stdin is non-terminal and no authenticated MCP task API is configured (requires session_profiling.enabled, kill_switch.api_listen, and API token), so taint asks fail closed",
 				})
 			}
 		}
@@ -371,7 +378,7 @@ func (c *Config) AssessApprovalReachability(ctx ApprovalReachabilityContext) []A
 	// 9. MCP over WebSocket.
 	if include("mcp_ws") {
 		if taintAsks {
-			if mcpAdminAPI {
+			if mcpTaskAPI {
 				out = append(out, ApprovalSurfaceAssessment{
 					Surface:       "mcp_ws",
 					Producer:      "taint",
@@ -385,8 +392,8 @@ func (c *Config) AssessApprovalReachability(ctx ApprovalReachabilityContext) []A
 					Producer:      "taint",
 					Configured:    true,
 					Answerability: ApprovalAnswerabilityUnreachableClosed,
-					Detail:        "answerability=unreachable_fail_closed: mcp_ws uses stdin for JSON-RPC (no inline terminal approval) and no authenticated operator API is configured, so taint asks fail closed",
-					Next:          "Configure kill_switch.api_listen and an API token for exact task grants, or declare an explicit scoped rule.",
+					Detail:        "answerability=unreachable_fail_closed: mcp_ws uses stdin for JSON-RPC (no inline terminal approval) and no authenticated MCP task API is configured (requires session_profiling.enabled, kill_switch.api_listen, and API token), so taint asks fail closed",
+					Next:          "Enable session_profiling and configure kill_switch.api_listen + API token for exact task grants, or declare an explicit scoped rule.",
 				})
 			}
 		}
@@ -637,11 +644,18 @@ func (c *Config) proxySessionAPIReady(ctx ApprovalReachabilityContext) bool {
 	return (c.Taint.Enabled || c.SessionProfiling.Enabled) && c.EffectiveKillSwitchAPIToken() != ""
 }
 
-func (c *Config) mcpOperatorAPIReady(ctx ApprovalReachabilityContext) bool {
-	if ctx.AdminAPIConfigured != nil {
-		return *ctx.AdminAPIConfigured
+func (c *Config) mcpTaskAPIReady(ctx ApprovalReachabilityContext) bool {
+	if ctx.MCPTaskAPIConfigured != nil {
+		return *ctx.MCPTaskAPIConfigured
 	}
-	return c.KillSwitch.APIListen != "" && c.EffectiveKillSwitchAPIToken() != ""
+	return c.SessionProfiling.Enabled && c.KillSwitch.APIListen != "" && c.EffectiveKillSwitchAPIToken() != ""
+}
+
+func (c *Config) mcpDeferAPIReady(ctx ApprovalReachabilityContext) bool {
+	if ctx.MCPDeferAPIConfigured != nil {
+		return *ctx.MCPDeferAPIConfigured
+	}
+	return c.Defer.Enabled && c.KillSwitch.APIListen != "" && c.EffectiveKillSwitchAPIToken() != ""
 }
 
 // FormatApprovalReachabilityNotices returns concise operator lines summarizing

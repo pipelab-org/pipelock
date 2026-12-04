@@ -1650,6 +1650,7 @@ Key-free evidence capture:
 			}
 			defer stopOperatorAPI()
 			taskOperatorAPI := cfg.KillSwitch.APIListen != "" && operatorSessions.Load() != nil
+			deferOperatorAPI := cfg.KillSwitch.APIListen != "" && deferManager != nil && deferManager.Enabled()
 			if hasUpstream {
 				if len(envVars) > 0 {
 					_, _ = fmt.Fprintln(cmd.ErrOrStderr(), "warning: --env is ignored in HTTP transport mode (no child process)")
@@ -1740,9 +1741,10 @@ Key-free evidence capture:
 					_, _ = fmt.Fprintf(cmd.ErrOrStderr(), "pipelock: MCP reverse proxy %s -> %s (response=%s, trust=%s, server=%s, input=%s, tools=%s, policy=%s)\n",
 						listenAddr, RedactEndpoint(upstreamURL), respAction, respTrust, respServer, inputAction, toolAction, policyAction)
 					emitApprovalReachabilityNotices(cmd.ErrOrStderr(), "pipelock: approvals: ", cfg, config.ApprovalReachabilityContext{
-						StdinIsTerminal:    approverIsTerminal(approver),
-						RuntimeSurface:     "mcp_http_listener",
-						AdminAPIConfigured: &taskOperatorAPI,
+						StdinIsTerminal:       approverIsTerminal(approver),
+						RuntimeSurface:        "mcp_http_listener",
+						MCPTaskAPIConfigured:  &taskOperatorAPI,
+						MCPDeferAPIConfigured: &deferOperatorAPI,
 					})
 					listenerOpts.ListenerShutdownTimeout = listenerShutdownTimeout
 					if err := mcp.RunHTTPListenerProxy(ctx, mcpLn, upstreamURL, cmd.ErrOrStderr(), listenerOpts); err != nil {
@@ -1801,9 +1803,10 @@ Key-free evidence capture:
 					_, _ = fmt.Fprintf(cmd.ErrOrStderr(), "pipelock: proxying WS upstream %s (response=%s, trust=%s, server=%s, input=%s, tools=%s, policy=%s)\n",
 						RedactEndpoint(upstreamURL), respAction, respTrust, respServer, inputAction, toolAction, policyAction)
 					emitApprovalReachabilityNotices(cmd.ErrOrStderr(), "pipelock: approvals: ", cfg, config.ApprovalReachabilityContext{
-						StdinIsTerminal:    false,
-						RuntimeSurface:     "mcp_ws",
-						AdminAPIConfigured: &taskOperatorAPI,
+						StdinIsTerminal:       false,
+						RuntimeSurface:        "mcp_ws",
+						MCPTaskAPIConfigured:  &taskOperatorAPI,
+						MCPDeferAPIConfigured: &deferOperatorAPI,
 					})
 					if err := mcp.RunWSProxy(ctx, cmd.InOrStdin(), cmd.OutOrStdout(), cmd.ErrOrStderr(), upstreamURL, wsOpts); err != nil {
 						if heartbeatErr := requiredHeartbeatErr(); heartbeatErr != nil {
@@ -1860,9 +1863,10 @@ Key-free evidence capture:
 				_, _ = fmt.Fprintf(cmd.ErrOrStderr(), "pipelock: proxying upstream %s (response=%s, trust=%s, server=%s, input=%s, tools=%s, policy=%s)\n",
 					RedactEndpoint(upstreamURL), respAction, respTrust, respServer, inputAction, toolAction, policyAction)
 				emitApprovalReachabilityNotices(cmd.ErrOrStderr(), "pipelock: approvals: ", cfg, config.ApprovalReachabilityContext{
-					StdinIsTerminal:    false,
-					RuntimeSurface:     "mcp_http_upstream",
-					AdminAPIConfigured: &taskOperatorAPI,
+					StdinIsTerminal:       false,
+					RuntimeSurface:        "mcp_http_upstream",
+					MCPTaskAPIConfigured:  &taskOperatorAPI,
+					MCPDeferAPIConfigured: &deferOperatorAPI,
 				})
 				if err := mcp.RunHTTPProxy(ctx, cmd.InOrStdin(), cmd.OutOrStdout(), cmd.ErrOrStderr(), upstreamURL, extraHeaders, httpOpts); err != nil {
 					if heartbeatErr := requiredHeartbeatErr(); heartbeatErr != nil {
@@ -2065,9 +2069,10 @@ Key-free evidence capture:
 					"pipelock: proxying MCP server %v [SANDBOXED] (response=%s, trust=%s, server=%s, input=%s, tools=%s, policy=%s, workspace=%s)\n",
 					serverCmd, respAction, respTrust, respServer, inputAction, toolAction, policyAction, workspace)
 				emitApprovalReachabilityNotices(cmd.ErrOrStderr(), "pipelock: approvals: ", cfg, config.ApprovalReachabilityContext{
-					StdinIsTerminal:    false,
-					RuntimeSurface:     "mcp_stdio",
-					AdminAPIConfigured: &taskOperatorAPI,
+					StdinIsTerminal:       false,
+					RuntimeSurface:        "mcp_stdio",
+					MCPTaskAPIConfigured:  &taskOperatorAPI,
+					MCPDeferAPIConfigured: &deferOperatorAPI,
 				})
 				// Report orphan-cleanup availability once, before the server
 				// launches, so the operator learns it up front. The proxy path
@@ -2228,9 +2233,10 @@ Key-free evidence capture:
 			_, _ = fmt.Fprintf(cmd.ErrOrStderr(), "pipelock: proxying MCP server %v (response=%s, trust=%s, server=%s, input=%s, tools=%s, policy=%s)\n",
 				serverCmd, respAction, respTrust, respServer, inputAction, toolAction, policyAction)
 			emitApprovalReachabilityNotices(cmd.ErrOrStderr(), "pipelock: approvals: ", cfg, config.ApprovalReachabilityContext{
-				StdinIsTerminal:    false,
-				RuntimeSurface:     "mcp_stdio",
-				AdminAPIConfigured: &taskOperatorAPI,
+				StdinIsTerminal:       false,
+				RuntimeSurface:        "mcp_stdio",
+				MCPTaskAPIConfigured:  &taskOperatorAPI,
+				MCPDeferAPIConfigured: &deferOperatorAPI,
 			})
 			// Report orphan-cleanup availability once, before the server
 			// launches. The plain stdio path has no strict mode, so this is

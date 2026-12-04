@@ -65,9 +65,10 @@ func TestEmitApprovalReachabilityNotices(t *testing.T) {
 	// Single-surface MCP stdio notice omits HTTP surfaces.
 	buf.Reset()
 	emitApprovalReachabilityNotices(&buf, "pipelock: approvals: ", cfg, config.ApprovalReachabilityContext{
-		StdinIsTerminal:    false,
-		RuntimeSurface:     "mcp_stdio",
-		AdminAPIConfigured: &adminReady,
+		StdinIsTerminal:       false,
+		RuntimeSurface:        "mcp_stdio",
+		MCPTaskAPIConfigured:  &adminReady,
+		MCPDeferAPIConfigured: &adminReady,
 	})
 	mcpOut := buf.String()
 	if !strings.Contains(mcpOut, "mcp_stdio/taint") || strings.Contains(mcpOut, "forward_http/") {

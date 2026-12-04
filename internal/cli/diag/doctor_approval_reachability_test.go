@@ -147,6 +147,27 @@ func TestDoctorApprovalReachability_ExplicitAskWarns(t *testing.T) {
 	if !foundInv {
 		t.Fatal("missing approval_reachability_mcp_stdio_defer check")
 	}
+
+	// Taint-only config with APIListen + APIToken but SessionProfiling disabled
+	// must report mcp_stdio_taint unreachable (not ok/reachable).
+	cfgNoProf := config.Defaults()
+	cfgNoProf.Taint.Enabled = true
+	cfgNoProf.SessionProfiling.Enabled = false
+	cfgNoProf.KillSwitch.APIListen = "127.0.0.1:9999"
+	cfgNoProf.KillSwitch.APIToken = "synthetic-operator-token"
+	noProfReport := buildDoctorReport(cfgNoProf, "taint-no-profiling")
+	foundNoProf := false
+	for _, c := range noProfReport.Checks {
+		if c.Name == "approval_reachability_mcp_stdio_taint" {
+			foundNoProf = true
+			if c.Status != doctorStatusInfo || c.Reachable {
+				t.Errorf("taint-only MCP doctor check = %+v, want info/reachable=false", c)
+			}
+		}
+	}
+	if !foundNoProf {
+		t.Fatal("missing approval_reachability_mcp_stdio_taint check")
+	}
 }
 
 func TestDoctorCmd_FreshShippedPresetsJSON(t *testing.T) {

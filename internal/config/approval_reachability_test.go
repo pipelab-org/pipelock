@@ -240,22 +240,22 @@ func TestAssessApprovalReachability_EdgeAndNilBranches(t *testing.T) {
 	cfgDefer.MCPToolPolicy.Action = ActionDefer
 	adminFalse := false
 	gotDefer := cfgDefer.AssessApprovalReachability(ApprovalReachabilityContext{
-		RuntimeSurface:     "mcp_stdio",
-		AdminAPIConfigured: &adminFalse,
+		RuntimeSurface:        "mcp_stdio",
+		MCPDeferAPIConfigured: &adminFalse,
 	})
 	if len(gotDefer) != 1 || gotDefer[0].Answerability != ApprovalAnswerabilityUnreachableClosed || !gotDefer[0].ExplicitAskWarn || !strings.Contains(gotDefer[0].Detail, "timeout=2s") {
 		t.Fatalf("unbacked defer = %+v", gotDefer)
 	}
 
-	// MCP HTTP listener with admin API and explicit AdminAPIConfigured=true.
+	// MCP HTTP listener with admin API and explicit MCPTaskAPIConfigured=true.
 	adminTrue := true
 	cfgListener := Defaults()
 	cfgListener.ResponseScanning.Enabled = true
 	cfgListener.ResponseScanning.Action = ActionAsk
 	gotListener := cfgListener.AssessApprovalReachability(ApprovalReachabilityContext{
-		StdinIsTerminal:    false,
-		RuntimeSurface:     "mcp_http_listener",
-		AdminAPIConfigured: &adminTrue,
+		StdinIsTerminal:      false,
+		RuntimeSurface:       "mcp_http_listener",
+		MCPTaskAPIConfigured: &adminTrue,
 	})
 	if len(gotListener) != 2 || gotListener[0].Answerability != ApprovalAnswerabilityOperatorAPIGrant || gotListener[1].Answerability != ApprovalAnswerabilityUnreachableClosed {
 		t.Fatalf("listener with admin API + response ask = %+v", gotListener)
@@ -284,8 +284,8 @@ func TestAssessApprovalReachability_DeferRulePolicyAccuracy(t *testing.T) {
 	for _, adminAPI := range []bool{false, true} {
 		a := adminAPI
 		got := cfg.AssessApprovalReachability(ApprovalReachabilityContext{
-			RuntimeSurface:     "mcp_stdio",
-			AdminAPIConfigured: &a,
+			RuntimeSurface:        "mcp_stdio",
+			MCPDeferAPIConfigured: &a,
 		})
 		if len(got) != 1 {
 			t.Fatalf("inventory-only (adminAPI=%v) len=%d, want 1: %+v", adminAPI, len(got), got)
@@ -315,8 +315,8 @@ func TestAssessApprovalReachability_DeferRulePolicyAccuracy(t *testing.T) {
 	}}
 	adminFalse := false
 	gotUnbound := cfgUnbound.AssessApprovalReachability(ApprovalReachabilityContext{
-		RuntimeSurface:     "mcp_stdio",
-		AdminAPIConfigured: &adminFalse,
+		RuntimeSurface:        "mcp_stdio",
+		MCPDeferAPIConfigured: &adminFalse,
 	})
 	if len(gotUnbound) != 1 || gotUnbound[0].Answerability != ApprovalAnswerabilityUnreachableClosed || !gotUnbound[0].ExplicitAskWarn {
 		t.Fatalf("unbound approval defer = %+v, want unreachable_fail_closed warn", gotUnbound)
@@ -337,8 +337,8 @@ func TestAssessApprovalReachability_DeferRulePolicyAccuracy(t *testing.T) {
 	}}
 	adminTrue := true
 	gotStepUp := cfgStepUp.AssessApprovalReachability(ApprovalReachabilityContext{
-		RuntimeSurface:     "mcp_stdio",
-		AdminAPIConfigured: &adminTrue,
+		RuntimeSurface:        "mcp_stdio",
+		MCPDeferAPIConfigured: &adminTrue,
 	})
 	if len(gotStepUp) != 1 || gotStepUp[0].Answerability != ApprovalAnswerabilityUnreachableClosed || !gotStepUp[0].ExplicitAskWarn {
 		t.Fatalf("step-up-only defer = %+v, want unreachable_fail_closed warn", gotStepUp)
@@ -378,15 +378,15 @@ func TestAssessApprovalReachability_DeferRulePolicyAccuracy(t *testing.T) {
 		},
 	}
 	gotMixedResolver := cfgMixed.AssessApprovalReachability(ApprovalReachabilityContext{
-		RuntimeSurface:     "mcp_stdio",
-		AdminAPIConfigured: &adminFalse,
+		RuntimeSurface:        "mcp_stdio",
+		MCPDeferAPIConfigured: &adminFalse,
 	})
 	if len(gotMixedResolver) != 1 || gotMixedResolver[0].Answerability != ApprovalAnswerabilityDeferResolverOnly || !strings.Contains(gotMixedResolver[0].Detail, "1 tool_inventory_baseline-only") {
 		t.Fatalf("mixed defer (resolver) = %+v", gotMixedResolver)
 	}
 	gotMixedAdmin := cfgMixed.AssessApprovalReachability(ApprovalReachabilityContext{
-		RuntimeSurface:     "mcp_stdio",
-		AdminAPIConfigured: &adminTrue,
+		RuntimeSurface:        "mcp_stdio",
+		MCPDeferAPIConfigured: &adminTrue,
 	})
 	if len(gotMixedAdmin) != 1 || gotMixedAdmin[0].Answerability != ApprovalAnswerabilityOperatorAPIGrant || !strings.Contains(gotMixedAdmin[0].Detail, "1 tool_inventory_baseline-only") {
 		t.Fatalf("mixed defer (admin) = %+v", gotMixedAdmin)
@@ -418,5 +418,64 @@ func TestAssessApprovalReachability_MCPWSResponseAskWithoutTaint(t *testing.T) {
 	}
 	if got[0].Surface != "mcp_ws" || got[0].Producer != "response_scanning" || got[0].Answerability != ApprovalAnswerabilityUnreachableClosed || !got[0].ExplicitAskWarn {
 		t.Fatalf("mcp_ws response_scanning = %+v, want (mcp_ws, response_scanning, unreachable_fail_closed, warn=true)", got[0])
+	}
+}
+
+func TestAssessApprovalReachability_MCPTaskAPIRequiresSessionProfiling(t *testing.T) {
+	// Taint enabled + session_profiling disabled + APIListen + APIToken:
+	// MCP /api/v1/sessions/{key}/task is NOT mounted (mcp.go:1249 requires
+	// session_profiling.enabled), while /api/v1/deferred IS mounted when defer
+	// is enabled. Forward HTTP still mounts /api/v1/sessions/{key}/task via
+	// sessionManagerEnabled(cfg) when bound agents exist.
+	cfg := Defaults()
+	cfg.ForwardProxy.Enabled = true
+	cfg.Taint.Enabled = true
+	cfg.Taint.Policy = ModeBalanced
+	cfg.SessionProfiling.Enabled = false
+	cfg.KillSwitch.APIListen = "127.0.0.1:9999"
+	cfg.KillSwitch.APIToken = "synthetic-operator-token"
+	cfg.Agents = map[string]AgentProfile{"worker": {}}
+	cfg.Defer.Enabled = true
+	cfg.MCPToolPolicy.Enabled = true
+	cfg.MCPToolPolicy.Rules = []ToolPolicyRule{{
+		Name:        "defer-writes",
+		ToolPattern: "^write_",
+		Action:      ActionDefer,
+		ResolutionPolicy: &DeferResolutionPolicy{
+			AllowOn: DeferAllowOn{Approval: true},
+		},
+	}}
+
+	got := cfg.AssessApprovalReachability(ApprovalReachabilityContext{StdinIsTerminal: false})
+	byKey := make(map[string]ApprovalSurfaceAssessment, len(got))
+	for _, a := range got {
+		byKey[a.Surface+"/"+a.Producer] = a
+	}
+
+	for _, key := range []string{"mcp_stdio/taint", "mcp_http_upstream/taint", "mcp_http_listener/taint", "mcp_ws/taint"} {
+		if a := byKey[key]; a.Answerability != ApprovalAnswerabilityUnreachableClosed {
+			t.Errorf("%s with session_profiling=false = %q, want unreachable_fail_closed", key, a.Answerability)
+		}
+	}
+	if a := byKey["mcp_stdio/defer"]; a.Answerability != ApprovalAnswerabilityOperatorAPIGrant {
+		t.Errorf("mcp_stdio/defer with defer=true + api_listen + token = %q, want operator_api_grantable", a.Answerability)
+	}
+	if a := byKey["forward_http/taint"]; a.Answerability != ApprovalAnswerabilityOperatorAPIGrant {
+		t.Errorf("forward_http/taint with taint=true + token + bound agent = %q, want operator_api_grantable", a.Answerability)
+	}
+
+	// MCP HTTP listener with session_profiling=true + APIToken + empty APIListen
+	// MUST NOT inherit proxyAdminAPI (pipelock mcp proxy requires api_listen).
+	cfgNoListen := Defaults()
+	cfgNoListen.Taint.Enabled = true
+	cfgNoListen.SessionProfiling.Enabled = true
+	cfgNoListen.KillSwitch.APIListen = ""
+	cfgNoListen.KillSwitch.APIToken = "synthetic-operator-token"
+	gotNoListen := cfgNoListen.AssessApprovalReachability(ApprovalReachabilityContext{
+		StdinIsTerminal: false,
+		RuntimeSurface:  "mcp_http_listener",
+	})
+	if len(gotNoListen) != 1 || gotNoListen[0].Answerability != ApprovalAnswerabilityUnreachableClosed {
+		t.Fatalf("mcp_http_listener without api_listen = %+v, want unreachable_fail_closed", gotNoListen)
 	}
 }
