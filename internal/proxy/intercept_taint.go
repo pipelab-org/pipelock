@@ -82,7 +82,8 @@ func (c *interceptTaintConfigCache) get(admission, live *config.Config) *config.
 	if c.admission != admission || c.live != live {
 		c.effective = admission.Clone()
 		c.effective.Taint = live.Taint
-		if hasHTTPBodyTrustOverrides(admission) || hasHTTPBodyTrustOverrides(live) {
+		if hasHTTPBodyTrustOverrides(admission) || hasHTTPBodyTrustOverrides(live) ||
+			hasMCPHTTPEndpoints(admission) || hasMCPHTTPEndpoints(live) {
 			c.effective.RequestBodyScanning.MaxBodyBytes = min(taintBodyLimit(admission), taintBodyLimit(live))
 		}
 		c.admission, c.live = admission, live

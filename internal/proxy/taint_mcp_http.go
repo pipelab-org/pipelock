@@ -125,16 +125,24 @@ func hasNonIdentityContentEncoding(h http.Header) bool {
 	return false
 }
 
+// isSingleJSONContentType requires exactly one application/json Content-Type
+// whose charset, if declared, is UTF-8. RFC 8259 requires UTF-8 JSON between
+// systems and defines no charset parameter, but common MCP servers decode a
+// declared charset (body-parser accepts any "utf-*", including UTF-7). A body
+// classified as UTF-8 here could then decode upstream to a different message.
 func isSingleJSONContentType(h http.Header) bool {
 	values := h.Values("Content-Type")
 	if len(values) != 1 {
 		return false
 	}
-	mediaType, _, err := mime.ParseMediaType(values[0])
-	if err != nil {
+	mediaType, params, err := mime.ParseMediaType(values[0])
+	if err != nil || !strings.EqualFold(mediaType, "application/json") {
 		return false
 	}
-	return strings.EqualFold(mediaType, "application/json")
+	if cs, ok := params["charset"]; ok && !strings.EqualFold(strings.TrimSpace(cs), "utf-8") {
+		return false
+	}
+	return true
 }
 
 // classifyMCPHTTPRequest classifies a buffered POST JSON-RPC 2.0 body sent to a

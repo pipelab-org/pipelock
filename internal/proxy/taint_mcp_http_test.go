@@ -81,6 +81,18 @@ func TestEvaluateHTTPRequestTaintMCPHTTPEndpoints(t *testing.T) {
 		}
 	})
 
+	t.Run("explicit utf-8 charset still classifies", func(t *testing.T) {
+		const body = `{"jsonrpc":"2.0","id":1,"method":"tools/list"}`
+		for _, ct := range []string{"application/json; charset=utf-8", `application/json; charset="UTF-8"`} {
+			req := newMCPHTTPTestRequest(t, endpoint, body)
+			req.Header.Set("Content-Type", ct)
+			got := evaluateHTTPRequestTaint(cfg, taintSession(session.TaintExternalUntrusted), req, []byte(body), &forwardTaskAction{subject: "forward:test"}, false)
+			if got.ActionClass != session.ActionClassRead || got.Result.Decision != session.PolicyAllow {
+				t.Fatalf("%s: class=%s decision=%s, want read allow", ct, got.ActionClass, got.Result.Decision)
+			}
+		}
+	})
+
 	t.Run("tools/list with matching routing metadata", func(t *testing.T) {
 		const body = `{"jsonrpc":"2.0","id":1,"method":"tools/list"}`
 		req := newMCPHTTPTestRequest(t, endpoint, body)
@@ -348,6 +360,35 @@ func TestEvaluateHTTPRequestTaintMCPHTTPEndpoints(t *testing.T) {
 					req := newMCPHTTPTestRequest(t, endpoint, b)
 					req.Header.Set("Mcp-Param-Channel-Id", "C999")
 					return req, []byte(b), false
+				},
+			},
+			{
+				name: "routing headers name a different call than the body",
+				mutate: func() (*http.Request, []byte, bool) {
+					req := newMCPHTTPTestRequest(t, endpoint, validBody)
+					req.Header.Set("Mcp-Method", "tools/call")
+					req.Header.Set("Mcp-Name", "send-mail")
+					return req, []byte(validBody), false
+				},
+			},
+			{
+				// Read as UTF-8 this is a cursor-only tools/list. A server that
+				// decodes the declared UTF-7 charset sees the +ACI- runs as quotes
+				// and a later, last-wins tools/call to a mutating tool.
+				name: "utf-7 charset smuggles tools/call",
+				mutate: func() (*http.Request, []byte, bool) {
+					b := `{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{"cursor":"+ACI-}, +ACI-method+ACI-: +ACI-tools/call+ACI-, +ACI-params+ACI-: {+ACI-name+ACI-: +ACI-send-mail+ACI-, +ACI-x+ACI-: +ACI-"}}`
+					req := newMCPHTTPTestRequest(t, endpoint, b)
+					req.Header.Set("Content-Type", "application/json; charset=utf-7")
+					return req, []byte(b), false
+				},
+			},
+			{
+				name: "utf-16 charset",
+				mutate: func() (*http.Request, []byte, bool) {
+					req := newMCPHTTPTestRequest(t, endpoint, validBody)
+					req.Header.Set("Content-Type", "application/json; charset=UTF-16")
+					return req, []byte(validBody), false
 				},
 			},
 		}

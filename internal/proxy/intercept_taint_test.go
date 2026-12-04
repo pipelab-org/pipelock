@@ -627,6 +627,21 @@ func TestInterceptTaintConfigCache(t *testing.T) {
 	}
 }
 
+// A configured MCP endpoint classifies the buffered body, so a reload that
+// lowers the body bound applies to the intercept recheck as on the forward path.
+func TestInterceptTaintConfigCacheMCPEndpointBodyLimit(t *testing.T) {
+	admission := config.Defaults()
+	admission.Taint.Enabled = true
+	admission.Taint.MCPHTTPEndpoints = []string{"https://mcp.vendor.example/mcp"}
+	admission.RequestBodyScanning.MaxBodyBytes = 1 << 20
+	live := admission.Clone()
+	live.RequestBodyScanning.MaxBodyBytes = 1024
+	got := (&interceptTaintConfigCache{}).get(admission, live)
+	if got.RequestBodyScanning.MaxBodyBytes != 1024 {
+		t.Fatalf("MaxBodyBytes=%d, want the lower live bound 1024", got.RequestBodyScanning.MaxBodyBytes)
+	}
+}
+
 // subjectCapturingState records the subject and action admission checks use.
 type subjectCapturingState struct {
 	*SessionState
