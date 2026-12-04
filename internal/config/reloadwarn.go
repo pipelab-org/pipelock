@@ -5,6 +5,7 @@ package config
 
 import (
 	"fmt"
+	"maps"
 	"net"
 	"reflect"
 	"slices"
@@ -1886,8 +1887,13 @@ func taintOverrideBodyConstraintsCovered(next, prev TaintTrustOverride) bool {
 			}
 		}
 	}
-	for field, prevVals := range prev.JSONFields {
-		nextVals, ok := next.JSONFields[field]
+	return taintOverrideFieldsCovered(next.JSONFields, prev.JSONFields) &&
+		taintOverrideFieldsCovered(next.FormFields, prev.FormFields)
+}
+
+func taintOverrideFieldsCovered(next, prev map[string][]string) bool {
+	for field, prevVals := range prev {
+		nextVals, ok := next[field]
 		if !ok {
 			return false
 		}
@@ -1951,12 +1957,10 @@ func taintOverrideReloadKey(override TaintTrustOverride) string {
 		base += " graphql=" + strings.Join(ops, "|")
 	}
 	if len(override.JSONFields) > 0 {
-		keys := make([]string, 0, len(override.JSONFields))
-		for k := range override.JSONFields {
-			keys = append(keys, k)
-		}
-		sort.Strings(keys)
-		base += " json_fields=" + strings.Join(keys, ",")
+		base += " json_fields=" + strings.Join(slices.Sorted(maps.Keys(override.JSONFields)), ",")
+	}
+	if len(override.FormFields) > 0 {
+		base += " form_fields=" + strings.Join(slices.Sorted(maps.Keys(override.FormFields)), ",")
 	}
 	return base
 }

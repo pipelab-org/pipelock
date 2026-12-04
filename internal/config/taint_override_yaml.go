@@ -26,5 +26,8 @@ func (o *TaintTrustOverride) UnmarshalYAML(decode func(any) error) error {
 	if _, present := fields["json_fields"]; present && o.JSONFields == nil {
 		return fmt.Errorf("taint.trust_overrides: json_fields must be a nonempty mapping")
 	}
+	if _, present := fields["form_fields"]; present && o.FormFields == nil {
+		return fmt.Errorf("taint.trust_overrides: form_fields must be a nonempty mapping")
+	}
 	return nil
 }

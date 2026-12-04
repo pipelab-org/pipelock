@@ -9,8 +9,10 @@ import (
 	"io"
 	"mime"
 	"net/http"
+	"net/url"
 	"slices"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/luckyPipewrench/pipelock/internal/config"
 	"github.com/luckyPipewrench/pipelock/internal/jsonscan"
@@ -19,12 +21,28 @@ import (
 )
 
 type httpTaintBodyContext struct {
-	req         *http.Request
-	headers     http.Header
-	hasTrailer  bool
-	rawBody     []byte
-	bodyPresent bool
-	maxBytes    int
+	req                       *http.Request
+	headers                   http.Header
+	hasTrailer                bool
+	ingressRejectsFormHeaders bool
+	rawBody                   []byte
+	bodyPresent               bool
+	maxBytes                  int
+}
+
+// Capture method-override and trailer declarations before hop-by-hop removal.
+// Keep the request for trailers that become visible only after reading the body.
+type httpTaintIngress struct {
+	request           *http.Request
+	rejectFormHeaders bool
+}
+
+func captureHTTPTaintIngress(r *http.Request) httpTaintIngress {
+	_, hasFormOverrideHeader := r.Header["_method"]
+	return httpTaintIngress{
+		request:           r,
+		rejectFormHeaders: hasFormOverrideHeader || reqpolicy.HasMethodOverride(r.Header) || hasRequestTrailers(r),
+	}
 }
 
 type bodyReadFailure struct{ err error }
@@ -73,10 +91,11 @@ func buildHTTPTaintBodyContext(cfg *config.Config, r *http.Request, body []byte)
 	}
 }
 
-func buildHTTPTaintBodyContextWithIngress(cfg *config.Config, req, ingressReq *http.Request, body []byte) *httpTaintBodyContext {
+func buildHTTPTaintBodyContextWithIngress(cfg *config.Config, req *http.Request, ingress httpTaintIngress, body []byte) *httpTaintBodyContext {
 	bodyCtx := buildHTTPTaintBodyContext(cfg, req, body)
-	if bodyCtx != nil && hasRequestTrailers(ingressReq) {
-		bodyCtx.hasTrailer = true
+	if bodyCtx != nil {
+		bodyCtx.hasTrailer = bodyCtx.hasTrailer || hasRequestTrailers(ingress.request)
+		bodyCtx.ingressRejectsFormHeaders = ingress.rejectFormHeaders
 	}
 	return bodyCtx
 }
@@ -129,6 +148,9 @@ func taintOverrideBodyMatches(override config.TaintTrustOverride, ctx *httpTaint
 	if len(contentTypes) != 1 {
 		return false
 	}
+	if override.FormFields != nil {
+		return taintOverrideFormBodyMatches(override, ctx, contentTypes[0])
+	}
 	mediaType, params, err := mime.ParseMediaType(contentTypes[0])
 	if err != nil || !strings.EqualFold(mediaType, "application/json") {
 		return false
@@ -147,6 +169,65 @@ func taintOverrideBodyMatches(override config.TaintTrustOverride, ctx *httpTaint
 		return false
 	}
 	return true
+}
+
+func taintOverrideFormBodyMatches(override config.TaintTrustOverride, ctx *httpTaintBodyContext, contentType string) bool {
+	_, hasFormOverrideHeader := ctx.headers["_method"]
+	if len(override.FormFields) == 0 || override.GraphQL != nil || override.JSONFields != nil ||
+		ctx.req == nil || ctx.req.URL == nil || ctx.req.URL.RawQuery != "" ||
+		ctx.ingressRejectsFormHeaders || hasFormOverrideHeader ||
+		!taintOverrideFormContentType(contentType) {
+		return false
+	}
+	decoded, ok := decodeHTTPTaintOverrideBody(ctx)
+	return ok && taintOverrideFormFieldsMatch(override.FormFields, string(decoded))
+}
+
+func taintOverrideFormContentType(header string) bool {
+	if hasAmbiguousCharsetParam(header) {
+		return false
+	}
+	mediaType, params, err := mime.ParseMediaType(header)
+	if err != nil || mediaType != "application/x-www-form-urlencoded" {
+		return false
+	}
+	charset, hasCharset := params["charset"]
+	return !hasCharset || strings.EqualFold(charset, "utf-8")
+}
+
+func taintOverrideFormFieldsMatch(fields map[string][]string, body string) bool {
+	if strings.Contains(body, ";") {
+		return false
+	}
+	seen := make(map[string]struct{}, len(fields))
+	matched := 0
+	for pair := range strings.SplitSeq(body, "&") {
+		rawKey, rawValue, ok := strings.Cut(pair, "=")
+		if !ok || rawKey == "" {
+			return false
+		}
+		key, err := url.QueryUnescape(rawKey)
+		if err != nil || !utf8.ValidString(key) {
+			return false
+		}
+		folded := jsonscan.FoldKey(key)
+		if _, duplicate := seen[folded]; duplicate {
+			return false
+		}
+		seen[folded] = struct{}{}
+
+		value, err := url.QueryUnescape(rawValue)
+		if err != nil || !utf8.ValidString(value) {
+			return false
+		}
+		if allowed, pinned := fields[key]; pinned {
+			if !slices.Contains(allowed, value) {
+				return false
+			}
+			matched++
+		}
+	}
+	return matched == len(fields)
 }
 
 func decodeHTTPTaintOverrideBody(ctx *httpTaintBodyContext) ([]byte, bool) {
