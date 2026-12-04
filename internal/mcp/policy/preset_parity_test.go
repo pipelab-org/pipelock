@@ -295,11 +295,11 @@ func TestPresetShellLinkRulesMatchDefaults(t *testing.T) {
 	want := map[string]string{}
 	for _, rule := range DefaultToolPolicyRules() {
 		switch rule.Name {
-		case "Persistence Path Write via Command", "Shell Profile Write via Command", "Audit Log Tampering":
+		case "Persistence Path Write via Command", "Shell Profile Write via Command", "Audit Log Tampering", "Agent Control File Write via Command":
 			want[rule.Name] = rule.ArgPattern
 		}
 	}
-	if len(want) != 3 {
+	if len(want) != 4 {
 		t.Fatalf("expected all operand-aware defaults, found %d", len(want))
 	}
 	presets, err := filepath.Glob(filepath.Join("..", "..", "..", "configs", "*.yaml"))
