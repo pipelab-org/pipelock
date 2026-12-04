@@ -2296,7 +2296,7 @@ func DefaultToolPolicyRules() []config.ToolPolicyRule {
 		{
 			Name:        "Agent Control File Write via Command",
 			ToolPattern: `(?i)^(bash|shell|exec|run_command|execute|terminal|bash_exec)$`,
-			ArgPattern:  `(?i)(>{1,2}\|?\s*[^;|&]*` + agentControlPathPattern + `|\b(?:tee|sed\s+-i)\s+[^;|&]*` + agentControlPathPattern + `|\b(?:cp|mv|install|ln)\b\s+(?:-[^\s;|&]+\s+)*[^-\s;|&]\S*[^;|&]*` + agentControlPathPattern + `[^\s;|&]*\s*$|` + ddOutputOperandPattern + `(?:` + ddOutputPathPrefixPattern + `/|[\x22\x27])?` + agentControlPathBody + `|\bgit\s+config\s+(?:--(?:global|local|system|worktree)\s+)*core\.hooksPath\s+\S+)`,
+			ArgPattern:  `(?i)(>{1,2}\|?\s*[^;|&]*` + agentControlPathPattern + `|\b(?:tee|sed\s+-i)\s+[^;|&]*` + agentControlPathPattern + `|\b(?:cp|mv|install|ln)\b\s+(?:-[^\s;|&]+\s+)*[^-\s;|&]\S*[^;|&]*` + agentControlPathPattern + `[^\s;|&]*\s*$|` + ddOutputOperandPattern + `(?:` + ddOutputPathPrefixPattern + `/|[\x22\x27])?` + agentControlPathBody + `|\bgit\s+(?:(?:-[Cc]\s+\S+|--(?:git-dir|work-tree|namespace)(?:=\S+|\s+\S+)|--\S+)\s+)*config\s+(?:--(?:global|local|system|worktree)\s+|--file(?:=\S+|\s+\S+)\s+|-f\s+\S+\s+)*core\.hooksPath\s+\S+)`,
 			Action:      config.ActionBlock,
 		},
 		{

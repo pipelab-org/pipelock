@@ -44,6 +44,8 @@ func TestAgentControlBoundaries(t *testing.T) {
 		`cp payload .claude/settings.json`, `mv payload .mcp.json`, `install payload .envrc`, `ln -sf payload .git/hooks/pre-commit`,
 		`dd if=payload of=.envrc`, `sh -c 'echo x > .envrc'`, `env X=y sh -c 'echo x > .envrc'`,
 		`git config --global core.hooksPath /tmp/hooks`, `git config --local core.hooksPath /tmp/hooks`,
+		`git config core.hooksPath /dev/null`, `git -C repo config core.hooksPath hooks`, `git -c user.name=x config core.hooksPath hooks`,
+		`git --git-dir=repo/.git config core.hooksPath hooks`, `git config --file .git/config core.hooksPath hooks`,
 		`echo x > project/../.envrc`,
 	} {
 		t.Run(cmd, func(t *testing.T) {
@@ -61,7 +63,7 @@ func TestAgentControlBoundaries(t *testing.T) {
 			}
 		})
 	}
-	for _, cmd := range []string{`cat .claude/settings.json`, `git config --global --get core.hooksPath`, `cat .envrc`, `cp .claude/settings.json backup`, `cp -v .claude/settings.json backup`, `dd if=input of=my.envrc`, `echo x > .claude/settings.json.bak`} {
+	for _, cmd := range []string{`cat .claude/settings.json`, `git config --global --get core.hooksPath`, `git -C repo config --get core.hooksPath`, `cat .envrc`, `cp .claude/settings.json backup`, `cp -v .claude/settings.json backup`, `dd if=input of=my.envrc`, `echo x > .claude/settings.json.bak`} {
 		t.Run(cmd, func(t *testing.T) {
 			v := toolCallVerdict(t, pc, "bash", map[string]any{"command": cmd})
 			if v.Matched {
