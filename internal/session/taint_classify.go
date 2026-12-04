@@ -1119,9 +1119,9 @@ func isPublicationOperation(name string) bool {
 		case "add", "create", "update", "edit", "post", "send", "publish":
 			for _, object := range words[i+1:] {
 				switch object {
-				case "comment", "comments", "message", "release", "gist":
+				case "comment", "comments", "message", "messages", "release", "releases", "gist", "gists":
 					return true
-				case "note":
+				case "note", "notes":
 					if slices.Contains(words[:i], "issue") || slices.Contains(words[i+1:], "issue") || slices.Contains(words[i+1:], "request") || slices.Contains(words[i+1:], "workitem") || slices.Contains(words[i+1:], "work") {
 						return true
 					}
