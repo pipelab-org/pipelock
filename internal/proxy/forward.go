@@ -1679,7 +1679,7 @@ func (p *Proxy) handleForwardHTTP(w http.ResponseWriter, r *http.Request) {
 					TaskOverrideApplied: forwardTaint.TaskOverrideApplied,
 				})
 				p.metrics.RecordBlocked(r.URL.Hostname(), "taint_policy", time.Since(start), agentLabel)
-				hint := setTaintUnavailableHint(w, blockReason, forwardTaint.ActionClass)
+				hint := setTaintUnavailableHintFor(w, blockReason, forwardTaint.ActionClass, p.taintRefusalRemedy(forwardTask))
 				writeBlockedError(w,
 					blockInfoFor(blockreason.AuthorityMismatch, "taint_policy").WithRequestID(requestID),
 					withTaintHint("blocked: "+blockReason, hint), http.StatusForbidden)
@@ -2538,7 +2538,7 @@ func (p *Proxy) handleForwardHTTP(w http.ResponseWriter, r *http.Request) {
 	writeTaskDenial := func(reason, detail string) {
 		hint := w.Header().Get("X-Pipelock-Hint")
 		if hint == "" {
-			hint = setTaintUnavailableHint(w, reason, forwardTaint.ActionClass)
+			hint = setTaintUnavailableHintFor(w, reason, forwardTaint.ActionClass, p.taintRefusalRemedy(forwardTask))
 		}
 		if hint != "" {
 			detail += "; " + hint
@@ -2630,13 +2630,13 @@ func (p *Proxy) handleForwardHTTP(w http.ResponseWriter, r *http.Request) {
 							Layer: "taint_policy", Pattern: blockReason, Taint: forwardTaint,
 						})))
 						p.metrics.RecordBlocked(r.URL.Hostname(), "taint_policy", time.Since(start), agentLabel)
-						hint := setTaintUnavailableHint(w, blockReason, taskTaint.ActionClass)
+						hint := setTaintUnavailableHintFor(w, blockReason, taskTaint.ActionClass, p.taintRefusalRemedy(forwardTask))
 						writeBlockedError(w,
 							blockInfoFor(blockreason.AuthorityMismatch, "taint_policy").WithRequestID(requestID),
 							withTaintHint("blocked: "+blockReason, hint), http.StatusForbidden)
 						return
 					}
-					setTaintUnavailableHint(w, blockReason, taskTaint.ActionClass)
+					setTaintUnavailableHintFor(w, blockReason, taskTaint.ActionClass, p.taintRefusalRemedy(forwardTask))
 					writeTaskDenial(blockReason, "session exposure changed before this request was sent")
 					return
 				}

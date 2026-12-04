@@ -4,6 +4,9 @@
 package runtime
 
 import (
+	"fmt"
+	"io"
+
 	"github.com/luckyPipewrench/pipelock/internal/config"
 	"github.com/luckyPipewrench/pipelock/internal/hitl"
 )
@@ -23,4 +26,17 @@ func newRuntimeApprover(cfg *config.Config) *hitl.Approver {
 		return nil
 	}
 	return hitl.New(cfg.ResponseScanning.AskTimeoutSeconds)
+}
+
+func approverIsTerminal(a *hitl.Approver) bool {
+	return a != nil && a.IsTerminal()
+}
+
+func emitApprovalReachabilityNotices(w io.Writer, prefix string, cfg *config.Config, ctx config.ApprovalReachabilityContext) {
+	if w == nil || cfg == nil {
+		return
+	}
+	for _, line := range config.FormatApprovalReachabilityNotices(cfg.AssessApprovalReachability(ctx)) {
+		_, _ = fmt.Fprintf(w, "%s%s\n", prefix, line)
+	}
 }

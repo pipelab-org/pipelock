@@ -1,0 +1,148 @@
+// Copyright 2026 Josh Waldrep
+// SPDX-License-Identifier: Apache-2.0
+
+package diag
+
+import (
+	"bytes"
+	"encoding/json"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/luckyPipewrench/pipelock/internal/config"
+)
+
+func TestDoctorApprovalReachability_HeadlessVsInteractive(t *testing.T) {
+	if got := checkDoctorApprovalReachability(nil); got != nil {
+		t.Fatalf("nil config checks = %+v, want nil", got)
+	}
+	orig := doctorStdinIsTerminal
+	t.Cleanup(func() { doctorStdinIsTerminal = orig })
+
+	cfg := config.Defaults()
+	cfg.ForwardProxy.Enabled = true
+	cfg.TLSInterception.Enabled = true
+	cfg.WebSocketProxy.Enabled = true
+
+	// Headless (non-TTY): default taint reports info + unreachable_fail_closed
+	// without raising a spurious warning exit on fresh installs; opaque surfaces
+	// (CONNECT passthrough, /ws) are explicitly reported as unsupported_opaque.
+	doctorStdinIsTerminal = func() bool { return false }
+	headless := buildDoctorReport(cfg, "fresh-balanced")
+	checkByName := func(r doctorReport, name string) (doctorReportCheck, bool) {
+		for _, c := range r.Checks {
+			if c.Name == name {
+				return c, true
+			}
+		}
+		return doctorReportCheck{}, false
+	}
+
+	fwd, ok := checkByName(headless, "approval_reachability_forward_http_taint")
+	if !ok {
+		t.Fatal("missing approval_reachability_forward_http_taint check")
+	}
+	if fwd.Status != doctorStatusInfo || fwd.Reachable || !strings.Contains(fwd.Detail, "unreachable_fail_closed") {
+		t.Errorf("headless forward_http_taint = %+v", fwd)
+	}
+
+	conn, ok := checkByName(headless, "approval_reachability_connect_passthrough_transport")
+	if !ok || conn.Reachable || !strings.Contains(conn.Detail, "unsupported_opaque") {
+		t.Errorf("headless connect_passthrough = %+v (ok=%v)", conn, ok)
+	}
+
+	wsCheck, ok := checkByName(headless, "approval_reachability_websocket_websocket")
+	if !ok || wsCheck.Reachable || !strings.Contains(wsCheck.Detail, "unsupported_opaque") {
+		t.Errorf("headless websocket = %+v (ok=%v)", wsCheck, ok)
+	}
+
+	// Interactive TTY: forward_http_taint becomes reachable OK, while MCP stdio
+	// remains unreachable_fail_closed because stdin carries JSON-RPC.
+	doctorStdinIsTerminal = func() bool { return true }
+	ttyReport := buildDoctorReport(cfg, "fresh-balanced")
+	fwdTTY, ok := checkByName(ttyReport, "approval_reachability_forward_http_taint")
+	if !ok || fwdTTY.Status != doctorStatusOK || !fwdTTY.Reachable || !strings.Contains(fwdTTY.Detail, "interactive_tty") {
+		t.Errorf("tty forward_http_taint = %+v (ok=%v)", fwdTTY, ok)
+	}
+	stdioTTY, ok := checkByName(ttyReport, "approval_reachability_mcp_stdio_taint")
+	if !ok || stdioTTY.Reachable || !strings.Contains(stdioTTY.Detail, "unreachable_fail_closed") {
+		t.Errorf("tty mcp_stdio_taint = %+v (ok=%v)", stdioTTY, ok)
+	}
+}
+
+func TestDoctorApprovalReachability_ExplicitAskWarns(t *testing.T) {
+	orig := doctorStdinIsTerminal
+	t.Cleanup(func() { doctorStdinIsTerminal = orig })
+	doctorStdinIsTerminal = func() bool { return false }
+
+	cfg := config.Defaults()
+	cfg.ForwardProxy.Enabled = true
+	cfg.ResponseScanning.Enabled = true
+	cfg.ResponseScanning.Action = config.ActionAsk
+	cfg.SessionProfiling.Enabled = true
+	cfg.BehavioralBaseline.Enabled = true
+	cfg.BehavioralBaseline.DeviationAction = config.ActionAsk
+	cfg.Defer.Enabled = true
+	cfg.MCPToolPolicy.Enabled = true
+	cfg.MCPToolPolicy.Rules = []config.ToolPolicyRule{{Name: "defer-writes", ToolPattern: "^write_", Action: config.ActionDefer}}
+
+	report := buildDoctorReport(cfg, "explicit-ask")
+	wantWarn := map[string]bool{
+		"approval_reachability_forward_http_response_scanning":   false,
+		"approval_reachability_forward_http_behavioral_baseline": false,
+		"approval_reachability_fetch_response_scanning":          false,
+		"approval_reachability_mcp_stdio_defer":                  false,
+	}
+	for _, c := range report.Checks {
+		if _, tracked := wantWarn[c.Name]; tracked {
+			if c.Status != doctorStatusWarn {
+				t.Errorf("%s status = %q, want warn", c.Name, c.Status)
+			}
+			wantWarn[c.Name] = true
+		}
+	}
+	for name, seen := range wantWarn {
+		if !seen {
+			t.Errorf("missing expected warn check %s", name)
+		}
+	}
+}
+
+func TestDoctorCmd_FreshShippedPresetsJSON(t *testing.T) {
+	orig := doctorStdinIsTerminal
+	t.Cleanup(func() { doctorStdinIsTerminal = orig })
+	doctorStdinIsTerminal = func() bool { return false }
+
+	for _, preset := range []string{"balanced.yaml", "strict.yaml", "audit.yaml"} {
+		t.Run(preset, func(t *testing.T) {
+			cfgPath := filepath.Join("..", "..", "..", "configs", preset)
+			cmd := DoctorCmd()
+			var out bytes.Buffer
+			cmd.SetOut(&out)
+			cmd.SetErr(&out)
+			cmd.SetArgs([]string{"--config", cfgPath, "--json"})
+			_ = cmd.Execute() // shipped presets may exit 1 for unrelated host checks; JSON must still decode
+
+			var report doctorReport
+			if err := json.Unmarshal(out.Bytes(), &report); err != nil {
+				t.Fatalf("decode doctor JSON for %s: %v\noutput=%s", preset, err, out.String())
+			}
+			foundApproval := false
+			for _, c := range report.Checks {
+				if strings.HasPrefix(c.Name, "approval_reachability_") {
+					foundApproval = true
+					break
+				}
+			}
+			if preset == "audit.yaml" {
+				// audit.yaml sets taint.policy: permissive and response_scanning.action: warn -> no active ask checks
+				if foundApproval {
+					t.Errorf("audit.yaml (permissive taint, warn response scan) unexpectedly emitted approval reachability checks")
+				}
+			} else if !foundApproval {
+				t.Errorf("%s expected approval_reachability_* checks in doctor JSON", preset)
+			}
+		})
+	}
+}

@@ -1,0 +1,492 @@
+// Copyright 2026 Josh Waldrep
+// SPDX-License-Identifier: Apache-2.0
+
+package config
+
+import "fmt"
+
+// ApprovalAnswerability classifies whether an approval or held-action check on
+// a given surface can actually reach an operator in the current runtime.
+type ApprovalAnswerability string
+
+const (
+	// ApprovalAnswerabilityInteractiveTTY means os.Stdin is a live terminal
+	// wired to hitl.Approver on this surface.
+	ApprovalAnswerabilityInteractiveTTY ApprovalAnswerability = "interactive_tty"
+	// ApprovalAnswerabilityOperatorAPIGrant means inline terminal prompting is
+	// unavailable, but an authenticated operator admin API can grant exact
+	// actions for verified subjects or resolve held MCP actions.
+	ApprovalAnswerabilityOperatorAPIGrant ApprovalAnswerability = "operator_api_grantable"
+	// ApprovalAnswerabilityDeferResolverOnly means an MCP defer rule has a
+	// configured resolver profile, without an authenticated deferred admin API.
+	ApprovalAnswerabilityDeferResolverOnly ApprovalAnswerability = "defer_resolver_only"
+	// ApprovalAnswerabilityUnreachableClosed means no interactive terminal or
+	// runtime operator path can answer prompts on this surface; every triggered
+	// ask fails closed.
+	ApprovalAnswerabilityUnreachableClosed ApprovalAnswerability = "unreachable_fail_closed"
+	// ApprovalAnswerabilityUnsupportedOpaque means the surface is opaque to
+	// action-level inspection or lacks a resume/approval contract altogether.
+	ApprovalAnswerabilityUnsupportedOpaque ApprovalAnswerability = "unsupported_opaque"
+)
+
+// ApprovalReachabilityContext supplies runtime environment facts that static
+// YAML alone cannot establish.
+type ApprovalReachabilityContext struct {
+	StdinIsTerminal bool
+	// RuntimeSurface narrows reporting for single-surface processes such as
+	// standalone `pipelock mcp proxy` ("mcp_stdio", "mcp_http_upstream",
+	// "mcp_http_listener", "mcp_ws"). Empty evaluates all configured surfaces.
+	RuntimeSurface string
+	// AdminAPIConfigured overrides static detection when the running process
+	// knows whether an authenticated session/deferred admin API is mounted.
+	AdminAPIConfigured *bool
+}
+
+// ApprovalSurfaceAssessment describes approval reachability for one
+// (surface, producer) pair.
+type ApprovalSurfaceAssessment struct {
+	Surface         string                `json:"surface"`
+	Producer        string                `json:"producer"`
+	Configured      bool                  `json:"configured"`
+	Answerability   ApprovalAnswerability `json:"answerability"`
+	ExplicitAskWarn bool                  `json:"explicit_ask_warn"`
+	Detail          string                `json:"detail"`
+	Next            string                `json:"next,omitempty"`
+}
+
+// AssessApprovalReachability reports, per configured surface and ask/defer
+// producer, whether an approval can actually reach an operator or fails closed.
+// It changes no policy or runtime decision.
+func (c *Config) AssessApprovalReachability(ctx ApprovalReachabilityContext) []ApprovalSurfaceAssessment {
+	if c == nil {
+		return nil
+	}
+
+	taintAsks := c.Taint.Enabled && c.Taint.Policy != ModePermissive
+	responseAsk := c.ResponseScanning.Enabled && c.ResponseScanning.Action == ActionAsk
+	baselineAsk := c.SessionProfiling.Enabled && c.BehavioralBaseline.Enabled && c.BehavioralBaseline.DeviationAction == ActionAsk
+	a2aAsk := c.A2AScanning.Enabled && c.A2AScanning.Action == ActionAsk
+	mcpInputAsk := c.MCPInputScanning.Enabled && c.MCPInputScanning.Action == ActionAsk
+	deferActive := c.hasMCPDeferPolicy()
+
+	proxyAdminAPI := c.proxySessionAPIReady(ctx)
+	mcpAdminAPI := c.mcpOperatorAPIReady(ctx)
+	hasBoundAgents := len(c.Agents) > 0 || (c.BindDefaultAgentIdentity && c.DefaultAgentIdentity != "")
+
+	include := func(surface string) bool {
+		return ctx.RuntimeSurface == "" || ctx.RuntimeSurface == surface
+	}
+
+	var out []ApprovalSurfaceAssessment
+
+	// 1. Plain HTTP forward proxy.
+	if include("forward_http") && c.ForwardProxy.Enabled {
+		if taintAsks {
+			out = append(out, assessHTTPTaintSurface("forward_http", ctx.StdinIsTerminal, proxyAdminAPI, hasBoundAgents))
+		}
+		if responseAsk {
+			out = append(out, ApprovalSurfaceAssessment{
+				Surface:         "forward_http",
+				Producer:        "response_scanning",
+				Configured:      true,
+				Answerability:   ApprovalAnswerabilityUnreachableClosed,
+				ExplicitAskWarn: true,
+				Detail:          "answerability=unreachable_fail_closed: forward HTTP response_scanning.action=ask always blocks without prompting a terminal",
+				Next:            "Set response_scanning.action to block, strip, or warn for forward proxy traffic.",
+			})
+		}
+		if baselineAsk {
+			out = append(out, ApprovalSurfaceAssessment{
+				Surface:         "forward_http",
+				Producer:        "behavioral_baseline",
+				Configured:      true,
+				Answerability:   ApprovalAnswerabilityUnreachableClosed,
+				ExplicitAskWarn: true,
+				Detail:          "answerability=unreachable_fail_closed: behavioral_baseline.deviation_action=ask blocks without prompting a terminal",
+				Next:            "Set behavioral_baseline.deviation_action to block or warn to match actual enforcement.",
+			})
+		}
+		if a2aAsk {
+			out = append(out, ApprovalSurfaceAssessment{
+				Surface:         "forward_http",
+				Producer:        "a2a_scanning",
+				Configured:      true,
+				Answerability:   ApprovalAnswerabilityUnreachableClosed,
+				ExplicitAskWarn: true,
+				Detail:          "answerability=unreachable_fail_closed: a2a_scanning.action=ask fails closed on HTTP proxy traffic without prompting",
+				Next:            "Set a2a_scanning.action to block or warn.",
+			})
+		}
+	}
+
+	// 2. HTTPS TLS interception.
+	if include("tls_intercept") && c.ForwardProxy.Enabled && c.TLSInterception.Enabled {
+		if taintAsks {
+			out = append(out, assessHTTPTaintSurface("tls_intercept", ctx.StdinIsTerminal, proxyAdminAPI, hasBoundAgents))
+		}
+		if responseAsk {
+			out = append(out, ApprovalSurfaceAssessment{
+				Surface:         "tls_intercept",
+				Producer:        "response_scanning",
+				Configured:      true,
+				Answerability:   ApprovalAnswerabilityUnreachableClosed,
+				ExplicitAskWarn: true,
+				Detail:          "answerability=unreachable_fail_closed: TLS-intercepted response_scanning.action=ask fails closed without prompting a terminal",
+				Next:            "Set response_scanning.action to block, strip, or warn.",
+			})
+		}
+		if a2aAsk {
+			out = append(out, ApprovalSurfaceAssessment{
+				Surface:         "tls_intercept",
+				Producer:        "a2a_scanning",
+				Configured:      true,
+				Answerability:   ApprovalAnswerabilityUnreachableClosed,
+				ExplicitAskWarn: true,
+				Detail:          "answerability=unreachable_fail_closed: TLS-intercepted a2a_scanning.action=ask fails closed without prompting",
+				Next:            "Set a2a_scanning.action to block or warn.",
+			})
+		}
+	}
+
+	// 3. HTTPS CONNECT passthrough (opaque tunnel).
+	if include("connect_passthrough") && c.ForwardProxy.Enabled && (taintAsks || responseAsk || deferActive) {
+		detail := "answerability=unsupported_opaque: HTTPS CONNECT passthrough tunnels see host:port only; action-level taint approval, response-scan ask, and deferred holds cannot inspect or resume opaque tunnels"
+		if c.TLSInterception.Enabled {
+			detail = "answerability=unsupported_opaque: non-intercepted HTTPS CONNECT tunnels (passthrough domains or non-intercepted hosts) see host:port only; action-level approval is unavailable on those tunnels"
+		}
+		out = append(out, ApprovalSurfaceAssessment{
+			Surface:       "connect_passthrough",
+			Producer:      "transport",
+			Configured:    true,
+			Answerability: ApprovalAnswerabilityUnsupportedOpaque,
+			Detail:        detail,
+		})
+	}
+
+	// 4. /fetch endpoint.
+	if include("fetch") && responseAsk {
+		if ctx.StdinIsTerminal {
+			out = append(out, ApprovalSurfaceAssessment{
+				Surface:       "fetch",
+				Producer:      "response_scanning",
+				Configured:    true,
+				Answerability: ApprovalAnswerabilityInteractiveTTY,
+				Detail:        "answerability=interactive_tty: /fetch response_scanning.action=ask can prompt on the attached terminal",
+			})
+		} else {
+			out = append(out, ApprovalSurfaceAssessment{
+				Surface:         "fetch",
+				Producer:        "response_scanning",
+				Configured:      true,
+				Answerability:   ApprovalAnswerabilityUnreachableClosed,
+				ExplicitAskWarn: true,
+				Detail:          "answerability=unreachable_fail_closed: /fetch response_scanning.action=ask has non-terminal stdin and will fail closed to 403 block",
+				Next:            "Run with an interactive terminal or set response_scanning.action to block, strip, or warn.",
+			})
+		}
+	}
+
+	// 5. Reverse HTTP proxy.
+	if include("reverse_http") && c.ReverseProxy.Enabled {
+		if taintAsks {
+			if ctx.StdinIsTerminal {
+				out = append(out, ApprovalSurfaceAssessment{
+					Surface:       "reverse_http",
+					Producer:      "taint",
+					Configured:    true,
+					Answerability: ApprovalAnswerabilityInteractiveTTY,
+					Detail:        "answerability=interactive_tty: reverse HTTP taint asks can prompt on the attached terminal; no /api/v1/sessions/{key}/task runtime grant path exists on reverse proxy",
+				})
+			} else {
+				out = append(out, ApprovalSurfaceAssessment{
+					Surface:       "reverse_http",
+					Producer:      "taint",
+					Configured:    true,
+					Answerability: ApprovalAnswerabilityUnreachableClosed,
+					Detail:        "answerability=unreachable_fail_closed: reverse HTTP taint asks have non-terminal stdin and no runtime task-grant API, so asks fail closed",
+				})
+			}
+		}
+		if responseAsk {
+			out = append(out, ApprovalSurfaceAssessment{
+				Surface:         "reverse_http",
+				Producer:        "response_scanning",
+				Configured:      true,
+				Answerability:   ApprovalAnswerabilityUnreachableClosed,
+				ExplicitAskWarn: true,
+				Detail:          "answerability=unreachable_fail_closed: reverse HTTP response_scanning.action=ask blocks unconditionally without prompting (including in audit mode)",
+				Next:            "Set response_scanning.action to block, strip, or warn.",
+			})
+		}
+	}
+
+	// 6. Generic WebSocket proxy (/ws).
+	if include("websocket") && c.WebSocketProxy.Enabled && (taintAsks || responseAsk || deferActive) {
+		detail := "answerability=unsupported_opaque: generic /ws relay is outside taint enforcement and has no deferred resume path"
+		explicitWarn := false
+		next := ""
+		if responseAsk {
+			detail = "answerability=unsupported_opaque: generic /ws relay is outside taint enforcement and response_scanning.action=ask closes the WebSocket with a policy violation without prompting"
+			explicitWarn = true
+			next = "Set response_scanning.action to block, strip, or warn for headless /ws traffic."
+		}
+		out = append(out, ApprovalSurfaceAssessment{
+			Surface:         "websocket",
+			Producer:        "websocket",
+			Configured:      true,
+			Answerability:   ApprovalAnswerabilityUnsupportedOpaque,
+			ExplicitAskWarn: explicitWarn,
+			Detail:          detail,
+			Next:            next,
+		})
+	}
+
+	// 7. MCP stdio & stdio-to-HTTP upstream (client side is stdio JSON-RPC).
+	for _, surface := range []string{"mcp_stdio", "mcp_http_upstream"} {
+		if !include(surface) {
+			continue
+		}
+		if taintAsks {
+			if mcpAdminAPI {
+				out = append(out, ApprovalSurfaceAssessment{
+					Surface:       surface,
+					Producer:      "taint",
+					Configured:    true,
+					Answerability: ApprovalAnswerabilityOperatorAPIGrant,
+					Detail:        fmt.Sprintf("answerability=operator_api_grantable: %s uses stdin for JSON-RPC so inline terminal approval is unavailable; verified invocations can receive exact grants via POST /api/v1/sessions/{key}/task", surface),
+				})
+			} else {
+				out = append(out, ApprovalSurfaceAssessment{
+					Surface:       surface,
+					Producer:      "taint",
+					Configured:    true,
+					Answerability: ApprovalAnswerabilityUnreachableClosed,
+					Detail:        fmt.Sprintf("answerability=unreachable_fail_closed: %s uses stdin for JSON-RPC (no inline terminal approval) and no authenticated operator API is configured, so taint asks fail closed", surface),
+					Next:          "Configure kill_switch.api_listen and an API token for exact task grants, or declare an explicit scoped rule.",
+				})
+			}
+		}
+		if responseAsk {
+			out = append(out, ApprovalSurfaceAssessment{
+				Surface:         surface,
+				Producer:        "response_scanning",
+				Configured:      true,
+				Answerability:   ApprovalAnswerabilityUnreachableClosed,
+				ExplicitAskWarn: true,
+				Detail:          fmt.Sprintf("answerability=unreachable_fail_closed: %s uses stdin for JSON-RPC so response_scanning.action=ask cannot prompt a terminal and always blocks", surface),
+				Next:            "Set response_scanning.action to block, strip, or warn for stdio-facing MCP wrappers.",
+			})
+		}
+		if mcpInputAsk || baselineAsk {
+			out = append(out, ApprovalSurfaceAssessment{
+				Surface:         surface,
+				Producer:        "mcp_input_or_baseline",
+				Configured:      true,
+				Answerability:   ApprovalAnswerabilityUnreachableClosed,
+				ExplicitAskWarn: true,
+				Detail:          fmt.Sprintf("answerability=unreachable_fail_closed: %s input/baseline ask actions always fail closed without prompting", surface),
+				Next:            "Use block or warn for mcp_input_scanning and behavioral_baseline actions.",
+			})
+		}
+		if deferActive {
+			out = append(out, c.assessMCPDeferSurface(surface, mcpAdminAPI))
+		}
+	}
+
+	// 8. MCP HTTP listener (--listen).
+	if include("mcp_http_listener") {
+		if taintAsks {
+			switch {
+			case ctx.StdinIsTerminal:
+				out = append(out, ApprovalSurfaceAssessment{
+					Surface:       "mcp_http_listener",
+					Producer:      "taint",
+					Configured:    true,
+					Answerability: ApprovalAnswerabilityInteractiveTTY,
+					Detail:        "answerability=interactive_tty: MCP HTTP listener taint asks can prompt only on the proxy process terminal; anonymous stateless callers have no cross-request taint or runtime task grant",
+				})
+			case mcpAdminAPI || proxyAdminAPI:
+				out = append(out, ApprovalSurfaceAssessment{
+					Surface:       "mcp_http_listener",
+					Producer:      "taint",
+					Configured:    true,
+					Answerability: ApprovalAnswerabilityOperatorAPIGrant,
+					Detail:        "answerability=operator_api_grantable: MCP HTTP listener stdin is non-terminal; verified caller sessions can receive exact /api/v1/sessions/{key}/task grants, while anonymous stateless callers cannot",
+				})
+			default:
+				out = append(out, ApprovalSurfaceAssessment{
+					Surface:       "mcp_http_listener",
+					Producer:      "taint",
+					Configured:    true,
+					Answerability: ApprovalAnswerabilityUnreachableClosed,
+					Detail:        "answerability=unreachable_fail_closed: MCP HTTP listener stdin is non-terminal and no authenticated operator task API is configured, so taint asks fail closed",
+				})
+			}
+		}
+		if responseAsk && !ctx.StdinIsTerminal {
+			out = append(out, ApprovalSurfaceAssessment{
+				Surface:         "mcp_http_listener",
+				Producer:        "response_scanning",
+				Configured:      true,
+				Answerability:   ApprovalAnswerabilityUnreachableClosed,
+				ExplicitAskWarn: true,
+				Detail:          "answerability=unreachable_fail_closed: MCP HTTP listener response_scanning.action=ask has non-terminal stdin and fails closed",
+				Next:            "Run on an interactive terminal or set response_scanning.action to block, strip, or warn.",
+			})
+		}
+		if deferActive && ctx.RuntimeSurface == "mcp_http_listener" {
+			out = append(out, ApprovalSurfaceAssessment{
+				Surface:         "mcp_http_listener",
+				Producer:        "defer",
+				Configured:      true,
+				Answerability:   ApprovalAnswerabilityUnsupportedOpaque,
+				ExplicitAskWarn: true,
+				Detail:          "answerability=unsupported_opaque: held MCP actions (defer) are not supported on the MCP HTTP listener transport",
+				Next:            "Use mcp_stdio or mcp_http_upstream for defer rules, or use block/warn on the HTTP listener.",
+			})
+		}
+	}
+
+	// 9. MCP over WebSocket.
+	if include("mcp_ws") {
+		if taintAsks || responseAsk {
+			out = append(out, ApprovalSurfaceAssessment{
+				Surface:       "mcp_ws",
+				Producer:      "taint",
+				Configured:    true,
+				Answerability: ApprovalAnswerabilityUnreachableClosed,
+				Detail:        "answerability=unreachable_fail_closed: MCP-over-WebSocket stdio bridge cannot prompt stdin for inline approval",
+			})
+		}
+		if deferActive {
+			out = append(out, ApprovalSurfaceAssessment{
+				Surface:         "mcp_ws",
+				Producer:        "defer",
+				Configured:      true,
+				Answerability:   ApprovalAnswerabilityUnsupportedOpaque,
+				ExplicitAskWarn: true,
+				Detail:          "answerability=unsupported_opaque: held MCP actions (defer) are not supported on MCP-over-WebSocket",
+				Next:            "Use mcp_stdio or mcp_http_upstream for defer rules.",
+			})
+		}
+	}
+
+	return out
+}
+
+func assessHTTPTaintSurface(surface string, stdinIsTerminal, adminAPI, hasBoundAgents bool) ApprovalSurfaceAssessment {
+	switch {
+	case stdinIsTerminal:
+		return ApprovalSurfaceAssessment{
+			Surface:       surface,
+			Producer:      "taint",
+			Configured:    true,
+			Answerability: ApprovalAnswerabilityInteractiveTTY,
+			Detail:        fmt.Sprintf("answerability=interactive_tty: %s taint asks can prompt on the attached terminal; anonymous local sessions still cannot receive /api/v1/sessions/{key}/task grants", surface),
+		}
+	case adminAPI && hasBoundAgents:
+		return ApprovalSurfaceAssessment{
+			Surface:       surface,
+			Producer:      "taint",
+			Configured:    true,
+			Answerability: ApprovalAnswerabilityOperatorAPIGrant,
+			Detail:        fmt.Sprintf("answerability=operator_api_grantable: %s stdin is non-terminal; bound agent sessions can receive exact /api/v1/sessions/{key}/task grants, while anonymous clients fail closed with no runtime grant path", surface),
+		}
+	default:
+		detail := fmt.Sprintf("answerability=unreachable_fail_closed: %s stdin is non-terminal and ", surface)
+		switch {
+		case !adminAPI && !hasBoundAgents:
+			detail += "no authenticated session API or bound agent identities are configured, so taint asks fail closed"
+		case !adminAPI:
+			detail += "no authenticated session API token is configured, so taint asks fail closed"
+		default:
+			detail += "no bound agent identities are configured (anonymous IP sessions cannot receive /api/v1/sessions/{key}/task grants), so taint asks fail closed"
+		}
+		return ApprovalSurfaceAssessment{
+			Surface:       surface,
+			Producer:      "taint",
+			Configured:    true,
+			Answerability: ApprovalAnswerabilityUnreachableClosed,
+			Detail:        detail,
+			Next:          "Use bound agent identities with an authenticated session API for exact task grants, or declare an explicit scoped rule.",
+		}
+	}
+}
+
+func (c *Config) assessMCPDeferSurface(surface string, adminAPI bool) ApprovalSurfaceAssessment {
+	hasResolvers := len(c.MCPToolPolicy.DeferResolverProfiles) > 0
+	timeout := c.Defer.TimeoutSeconds
+	if timeout <= 0 {
+		timeout = 2
+	}
+	switch {
+	case adminAPI:
+		return ApprovalSurfaceAssessment{
+			Surface:       surface,
+			Producer:      "defer",
+			Configured:    true,
+			Answerability: ApprovalAnswerabilityOperatorAPIGrant,
+			Detail:        fmt.Sprintf("answerability=operator_api_grantable: %s held actions (defer, timeout=%ds) can be resolved via /api/v1/deferred; defer governs mcp_tool_policy rules only, not taint asks", surface, timeout),
+		}
+	case hasResolvers:
+		return ApprovalSurfaceAssessment{
+			Surface:       surface,
+			Producer:      "defer",
+			Configured:    true,
+			Answerability: ApprovalAnswerabilityDeferResolverOnly,
+			Detail:        fmt.Sprintf("answerability=defer_resolver_only: %s held actions (defer, timeout=%ds) rely on configured defer_resolver_profiles with no /api/v1/deferred admin API; defer governs mcp_tool_policy rules only, not taint asks", surface, timeout),
+		}
+	default:
+		return ApprovalSurfaceAssessment{
+			Surface:         surface,
+			Producer:        "defer",
+			Configured:      true,
+			Answerability:   ApprovalAnswerabilityUnreachableClosed,
+			ExplicitAskWarn: true,
+			Detail:          fmt.Sprintf("answerability=unreachable_fail_closed: %s defer is enabled (timeout=%ds) without an authenticated /api/v1/deferred API or resolver profile, so held actions will time out closed", surface, timeout),
+			Next:            "Configure kill_switch.api_listen + api_token or a defer_resolver_profile.",
+		}
+	}
+}
+
+func (c *Config) hasMCPDeferPolicy() bool {
+	if !c.MCPToolPolicy.Enabled {
+		return false
+	}
+	if c.MCPToolPolicy.Action == ActionDefer {
+		return true
+	}
+	for _, r := range c.MCPToolPolicy.Rules {
+		if r.Action == ActionDefer {
+			return true
+		}
+	}
+	return false
+}
+
+func (c *Config) proxySessionAPIReady(ctx ApprovalReachabilityContext) bool {
+	if ctx.AdminAPIConfigured != nil {
+		return *ctx.AdminAPIConfigured
+	}
+	return c.SessionProfiling.Enabled && c.EffectiveKillSwitchAPIToken() != ""
+}
+
+func (c *Config) mcpOperatorAPIReady(ctx ApprovalReachabilityContext) bool {
+	if ctx.AdminAPIConfigured != nil {
+		return *ctx.AdminAPIConfigured
+	}
+	return c.KillSwitch.APIListen != "" && c.EffectiveKillSwitchAPIToken() != ""
+}
+
+// FormatApprovalReachabilityNotices returns concise operator lines summarizing
+// unreachable or opaque approval surfaces for startup and reload banners.
+func FormatApprovalReachabilityNotices(assessments []ApprovalSurfaceAssessment) []string {
+	var lines []string
+	for _, a := range assessments {
+		switch a.Answerability {
+		case ApprovalAnswerabilityUnreachableClosed, ApprovalAnswerabilityUnsupportedOpaque:
+			lines = append(lines, fmt.Sprintf("%s/%s: %s", a.Surface, a.Producer, a.Detail))
+		}
+	}
+	return lines
+}

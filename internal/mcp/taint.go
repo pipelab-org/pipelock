@@ -78,6 +78,7 @@ type taintDecision struct {
 	taskAction           session.TaskAction
 	taskRefusal          string
 	approvalUnavailable  bool
+	refusalRemedy        session.TaintRefusalRemedy
 }
 
 func observeMCPResponseTaint(opts MCPProxyOpts, promptHit bool) {
@@ -252,9 +253,15 @@ func resolveMCPTaskApproval(opts MCPProxyOpts, decision *taintDecision, name str
 	decision.Result = session.PolicyDecisionResult{Decision: session.PolicyBlock, Reason: reason}
 	decision.taskRefusal = detail
 	decision.approvalUnavailable = reason == "task_approval_unavailable"
-	if opts.TaskOperatorAPI && decision.taskAction.Valid() && opts.taskSubject != "" {
+	switch {
+	case opts.TaskOperatorAPI && decision.taskAction.Valid() && opts.taskSubject != "":
+		decision.refusalRemedy = session.TaintRemedyOperatorGrant
 		decision.taskRefusal += "; an operator can grant this action using POST /api/v1/sessions/{key}/task"
 		decision.taskRefusal += "; destination " + decision.taskAction.Destination + ", digest " + decision.taskAction.Digest
+	case opts.taskSubject == "":
+		decision.refusalRemedy = session.TaintRemedyUnsupportedSurface
+	default:
+		decision.refusalRemedy = session.TaintRemedyConfigScope
 	}
 	return false
 }
@@ -265,7 +272,7 @@ func (d taintDecision) refusalMessage() string {
 		message += " (" + d.taskRefusal + ")"
 	}
 	if d.approvalUnavailable {
-		message += "; " + session.TaintApprovalUnavailableHint(d.ActionClass)
+		message += "; " + session.TaintApprovalUnavailableHintFor(d.ActionClass, d.refusalRemedy)
 	}
 	return message
 }
@@ -275,8 +282,12 @@ func (d taintDecision) refusalData() json.RawMessage {
 		return nil
 	}
 	data, _ := json.Marshal(struct {
-		Hint string `json:"hint"`
-	}{Hint: session.TaintApprovalUnavailableHint(d.ActionClass)})
+		Hint   string `json:"hint"`
+		Remedy string `json:"remedy"`
+	}{
+		Hint:   session.TaintApprovalUnavailableHintFor(d.ActionClass, d.refusalRemedy),
+		Remedy: d.refusalRemedy.String(),
+	})
 	return data
 }
 

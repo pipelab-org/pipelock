@@ -318,6 +318,12 @@ func truncate(s string, maxLen int) string {
 	return string(runes[:maxLen]) + "..."
 }
 
+// StdinIsTerminal reports whether os.Stdin is a real terminal device that can
+// answer interactive approval prompts (rejecting pipes, files, and /dev/null).
+func StdinIsTerminal() bool {
+	return isStdinTerminal()
+}
+
 // isStdinTerminal checks if os.Stdin is a terminal device.
 func isStdinTerminal() bool {
 	fi, err := os.Stdin.Stat()

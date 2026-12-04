@@ -1098,15 +1098,33 @@ func taskTaintRecheckReason(admitted, after taintDecision, reauthorized bool) st
 	return ""
 }
 
+func (p *Proxy) taintRefusalRemedy(task forwardTaskAction) session.TaintRefusalRemedy {
+	if task.subject == "" {
+		return session.TaintRemedyUnsupportedSurface
+	}
+	if p != nil && p.sessionAPI != nil && p.sessionAPI.currentAPIToken() != "" {
+		return session.TaintRemedyOperatorGrant
+	}
+	return session.TaintRemedyConfigScope
+}
+
 func taintUnavailableHint(reason string, class session.ActionClass) string {
+	return taintUnavailableHintFor(reason, class, session.TaintRemedyConfigScope)
+}
+
+func taintUnavailableHintFor(reason string, class session.ActionClass, remedy session.TaintRefusalRemedy) string {
 	if strings.HasSuffix(reason, " (no HITL approver)") || strings.HasSuffix(reason, " (HITL stdin is not a terminal)") || reason == "task_approval_unavailable" {
-		return session.TaintApprovalUnavailableHint(class)
+		return session.TaintApprovalUnavailableHintFor(class, remedy)
 	}
 	return ""
 }
 
 func setTaintUnavailableHint(w http.ResponseWriter, reason string, class session.ActionClass) string {
-	hint := taintUnavailableHint(reason, class)
+	return setTaintUnavailableHintFor(w, reason, class, session.TaintRemedyConfigScope)
+}
+
+func setTaintUnavailableHintFor(w http.ResponseWriter, reason string, class session.ActionClass, remedy session.TaintRefusalRemedy) string {
+	hint := taintUnavailableHintFor(reason, class, remedy)
 	if hint != "" {
 		w.Header().Set("X-Pipelock-Hint", hint)
 	}
