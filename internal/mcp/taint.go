@@ -424,6 +424,9 @@ func taintTrustOverrideApplies(overrides []config.TaintTrustOverride, risk sessi
 }
 
 func taintOverrideMatches(override config.TaintTrustOverride, risk session.SessionRisk, actionRefs []string) bool {
+	if override.HasHTTPBodyConstraints() {
+		return false
+	}
 	switch override.Scope {
 	case taintScopeAction:
 		if override.ActionMatch == "" || !allTaintActionRefsMatch(actionRefs, override.ActionMatch) {

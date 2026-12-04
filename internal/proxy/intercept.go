@@ -133,9 +133,11 @@ type InterceptContext struct {
 	taintRecorder        session.Recorder
 	taintConfig          *config.Config
 	taintConfigCache     *interceptTaintConfigCache
+	taintIngressReq      *http.Request
 	taint                taintDecision
 	taintTask            forwardTaskAction
 	taintRequiresReauth  bool
+	slackStartup         slackIdentityStartup
 	KillSwitch           *killswitch.Controller
 	sizeExemptScanBudget *sizeExemptScanBudget
 }
@@ -703,6 +705,7 @@ func newInterceptHandler(
 	_ = interceptSizeExemptScanBudget(ic)
 	taintCache := &interceptTaintConfigCache{}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		ingressReq := r
 		r = ic.Proxy.withReceiptEvidence(r)
 		// Registered first so it runs last; see responseExposureHolds.
 		exposureHolds := &responseExposureHolds{}
@@ -710,6 +713,7 @@ func newInterceptHandler(
 		requestContext := *ic
 		ic := &requestContext
 		ic.taintConfigCache = taintCache
+		ic.taintIngressReq = ingressReq
 		ic.receiptHeader = w.Header()
 		w = ic.Proxy.withAdaptiveRefusal(w, adaptiveRefusalOptions{config: ic.Config, agent: ic.Agent, clientIP: ic.ClientIP, auth: ic.ActorAuth, host: func() string { return ic.TargetHost }, transport: "intercept", level: func() int { return interceptEscalationLevel(ic) }})
 		if ic.Proxy != nil {
@@ -955,7 +959,7 @@ func newInterceptHandler(
 			}
 		}
 		// Settle an empty unknown-length HTTP/2 body before taint classifies it.
-		r = settleUnknownLengthBody(r, unknownLengthBodyWait)
+		r = settleUnknownLengthHandshakeBody(r, unknownLengthBodyWait, ic.confirmedSlackQuery(r))
 
 		// Airlock classification of the inner request method. Read the
 		// DESTINATION-SCOPED tier of the adaptive session the airlock
@@ -982,6 +986,7 @@ func newInterceptHandler(
 		}
 
 		initInterceptTaint(ic, r)
+		ic.slackStartup = ic.beginSlackIdentityStartup(r)
 
 		interceptScanCtx := scanner.WithDLPWarnContext(r.Context(), scanner.DLPWarnContext{
 			Method: r.Method, URL: targetURL, Target: target,
@@ -3659,6 +3664,9 @@ func newInterceptHandler(
 		// The client may half-close its request direction and still receive
 		// the complete response. Judge delivery by the write, not read-side EOF.
 		delivered := writeErr == nil && written == len(respBody)
+		if delivered && issuerProof.cleanEnforced && structured == nil && recoveryAssessment.IsBenign() {
+			ic.rememberSlackIdentity(r, resp, respBody)
+		}
 		recordDeliveredIssuerCookies(ic, r, resp, delivered)
 		recordDeliveredIssuerQueryProof(ic, resp, respBody, delivered, issuerProof)
 		resourceDelivery.complete()

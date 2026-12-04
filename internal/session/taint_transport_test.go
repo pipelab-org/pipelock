@@ -43,6 +43,23 @@ func TestMatchesTransportHandshakeRoute(t *testing.T) {
 			want:        true,
 		},
 		{
+			name:        "slack_auth_test_exact",
+			method:      http.MethodPost,
+			scheme:      "https",
+			host:        "slack.com",
+			escapedPath: "/api/auth.test",
+			want:        true,
+		},
+		{
+			name:        "slack_auth_test_with_query_rejected",
+			method:      http.MethodPost,
+			scheme:      "https",
+			host:        "slack.com",
+			escapedPath: "/api/auth.test",
+			rawQuery:    "team_id=T0123456789",
+			want:        false,
+		},
+		{
 			name:        "slack_socket_mode_case_insensitive_method_scheme_host",
 			method:      "post",
 			scheme:      "HTTPS",

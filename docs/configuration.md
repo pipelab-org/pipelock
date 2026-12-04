@@ -4745,17 +4745,42 @@ Configured overrides accept risk only within their matching scope and expiry (fo
 
 ### Trust overrides
 
-`trust_overrides` grants a scoped, time-limited exemption that lets a tainted session perform an otherwise-blocked action.
+`trust_overrides` grants a scoped, time-limited exemption that lets a tainted session perform an otherwise-blocked action without switching `taint.policy` to `permissive`. Ordinary overrides never bypass hostile-taint task permission requirements (`task_permission_required`); only an exact `after_hostile: true` entry can clear eligible hostile checks. Overrides never bypass DLP, SSRF, `request_policy`, or the kill switch.
 
 | Field | Description |
 |-------|-------------|
 | `scope` | `action` (requires `action_match`, optional `source_match`) or `source` (requires `source_match`, optional `action_match`). |
 | `source_match` | Glob over the URL/domain that originated the taint. Required for `scope: source`; optional additional filter for `scope: action`. |
-| `action_match` | Glob over the path or tool-arg being attempted. Required for `scope: action`; optional additional filter for `scope: source`. |
-| `after_hostile` | Defaults to false. Set to true only with `scope: action`, a literal `action_match` without `*`, an empty `source_match`, and an expiry. |
+| `action_match` | Glob over the path or tool-arg being attempted (for HTTP, `<class>:<method>:<scheme>://<host><path-and-query>`). Required for `scope: action`; optional additional filter for `scope: source`. |
+| `after_hostile` | Defaults to false. Set to true only with `scope: action`, a literal `action_match` without `*`, an empty `source_match`, no `graphql`/`json_fields` body constraints, and an expiry. |
+| `graphql` | Optional HTTP-only body predicate with `operation_types` (`query`, `mutation`, `subscription`). Matches only when the request has `Content-Type: application/json` (UTF-8), a complete decodable body within `request_body_scanning.max_body_bytes`, valid GraphQL-over-HTTP JSON (single or batch) with at least one extracted operation, no opaque/APQ entries, and every extracted operation's type is listed in `operation_types`. With a query-only allowlist, a mutation anywhere in a document or batch prevents a match. |
+| `json_fields` | Optional HTTP-only map of top-level JSON field names to exact allowed string values (for example, `channel: ["D0123456789"]`). Matches only when the body is a single valid UTF-8 JSON object without duplicate keys or case aliases of a configured field, without trailers or HTTP method-override headers, and every listed field is present as a string matching one of its allowed values. |
 | `expires_at` | RFC3339 timestamp. After this instant the override is ignored. |
 | `granted_by` | Free-text owner attribution. Appears in receipts. |
 | `reason` | Free-text justification. Appears in receipts. |
+
+`graphql` and `json_fields` apply only to HTTP forward and TLS-intercepted requests (including pre-send rechecks). They never match MCP tool calls, non-JSON bodies, undecodable `Content-Encoding`, unbuffered/oversized bodies, or requests carrying trailers or method-override headers. Widening or removing a body constraint on reload emits a `taint.trust_overrides` reload downgrade warning.
+
+Example: allow read-only GraphQL queries and replies pinned to one chat channel on a headless proxy while keeping `taint.policy: balanced`:
+
+```yaml
+taint:
+  trust_overrides:
+    - scope: action
+      action_match: "publish:post:https://api.vendor.example/api/graphql"
+      graphql:
+        operation_types: ["query"]
+      expires_at: "2027-06-01T00:00:00Z"
+      granted_by: "operator"
+      reason: "Read-only GraphQL queries after untrusted reads"
+    - scope: action
+      action_match: "publish:post:https://chat.vendor.example/api/chat.postMessage"
+      json_fields:
+        channel: ["D0123456789"]
+      expires_at: "2027-06-01T00:00:00Z"
+      granted_by: "operator"
+      reason: "Replies pinned to one operator DM channel"
+```
 
 Overrides are additive and never *remove* taint. Config-file overrides change the taint decision result to `allow` for the matching source or action while the session remains tainted. Receipts reflect that through `taint_decision_reason: "taint_trust_override"`. `authority_kind` continues to report the authority tier that backed the action (`user_broad`, `user_exact`, `operator_override`, and so on), not a synthetic `trust-override` value.
 
@@ -4783,7 +4808,7 @@ Task boundaries are surfaced on every emitted receipt as `session_task_id`, and 
 
 - **Taint level** reflects the response source and any independent findings that raise hostile taint. Wording alone preserves the source level. For URL/HTTP responses, `taint.allowlisted_domains` identifies allowlisted sources. For MCP responses, `taint.trusted_mcp_servers` matches the proxy's `--server-name` label or registered `mcp_identities` name, and `taint.external_mcp_servers` marks a subprocess stdio server external by its `--server-name` label.
 - **Action sensitivity** is derived from the target path (or tool-argument path) against `protected_paths` and `elevated_paths`.
-- **Pinned transport handshakes** (`ActionClassTransport`, receipt reason `taint_safe_transport_handshake`): strictly bodyless, queryless `POST https://slack.com/api/apps.connections.open` (Slack Socket Mode bootstrap) is classified as a built-in transport handshake rather than `publish`, so it can proceed after untrusted or hostile exposure without requiring an exact task permission, subject to independent controls such as DLP, URL scanning, and the kill switch. Any request body, chunked framing, trailers, query string, userinfo, non-HTTPS scheme, or non-canonical path falls back to `publish`. `taint.trust_overrides` does not cover transport-handshake classification.
+- **Pinned transport handshakes** (`ActionClassTransport`, receipt reason `taint_safe_transport_handshake`) cover strictly bodyless, queryless POSTs to `https://slack.com/api/auth.test` (workspace identity check) and `https://slack.com/api/apps.connections.open` (Socket Mode bootstrap). These requests can proceed after untrusted or hostile exposure without an exact task permission. DLP, URL scanning, and the kill switch still apply. A body, chunked framing, trailers, an unconfirmed query string, userinfo, a non-default port, a non-HTTPS scheme, or a non-canonical path puts a POST back in the `publish` class. On intercepted HTTPS, a bodyless `auth.test` POST may carry exactly the `team_id` confirmed by Slack in a clean, scanned startup response for the same session and bearer credential. Each session retains one confirmed bearer and workspace ID (a `T…` ID). A later successful startup for another bot or workspace replaces that confirmation. Enterprise organization IDs (`E…`) and requests with bodies are ineligible. Session reset or a change of session identity requires a fresh startup check. TLS passthrough, audit-only operation, disabled or exempt scanning, and responses with findings or an incomplete assessment cannot establish confirmation. `taint.trust_overrides` does not cover transport-handshake classification.
 - **Authority kind** records which authority tier gated the action: `external`, `policy`, `user_broad`, `user_exact`, or `operator_override`.
 
 ### Receipts

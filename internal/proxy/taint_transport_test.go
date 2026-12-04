@@ -16,10 +16,208 @@ import (
 
 	"github.com/luckyPipewrench/pipelock/internal/config"
 	"github.com/luckyPipewrench/pipelock/internal/receipt"
+	"github.com/luckyPipewrench/pipelock/internal/scanner"
 	"github.com/luckyPipewrench/pipelock/internal/session"
 )
 
 const slackTransportHandshakeURL = "https://slack.com/api/apps.connections.open"
+
+func TestSlackAuthTestTaintBootstrap(t *testing.T) {
+	const authPath = "/api/auth.test"
+	for _, level := range []session.TaintLevel{session.TaintExternalUntrusted, session.TaintExternalHostile} {
+		t.Run(level.String(), func(t *testing.T) {
+			p, _, rec, _, ic := newTaintInterceptFixture(t, func(cfg *config.Config) {
+				cfg.RequestBodyScanning.Enabled = false
+				cfg.Taint.Enabled = true
+				cfg.Taint.Policy = config.ModeStrict
+				cfg.Taint.FailSafeClassification = true
+			})
+			ic.TargetHost = "slack.com"
+			ic.TargetPort = "443"
+			receipts := newReceiptProxyHelperWithMetrics(t, p.metrics)
+			receipts.emitSessionOpen(t)
+			p.receiptEmitterPtr.Store(receipts.emitter)
+			taintTransportExposure(t, rec, p.CurrentConfig(), level)
+
+			var upstreamCalls atomic.Int32
+			handler := newInterceptHandler(ic, roundTripperFunc(func(r *http.Request) (*http.Response, error) {
+				upstreamCalls.Add(1)
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     http.Header{"Content-Type": {"application/json; charset=utf-8"}},
+					Body:       io.NopCloser(strings.NewReader(`{"ok":true,"team_id":"T0123456789"}`)),
+					Request:    r,
+				}, nil
+			}))
+			var unknownBodies atomic.Int32
+			server := httptest.NewUnstartedServer(shapeRecorder(handler, &unknownBodies))
+			server.EnableHTTP2 = true
+			server.StartTLS()
+			t.Cleanup(server.Close)
+
+			for _, tc := range []struct {
+				name                string
+				path                string
+				body                string
+				wantStatus          int
+				wantCalls           int32
+				differentCredential bool
+				reload              bool
+				unknownLength       bool
+			}{
+				{name: "unconfirmed workspace", path: authPath + "?team_id=T0123456789", wantStatus: http.StatusForbidden},
+				{name: "identity check", path: authPath, wantStatus: http.StatusOK, wantCalls: 1},
+				{name: "confirmed workspace", path: authPath + "?team_id=T0123456789", wantStatus: http.StatusOK, wantCalls: 1},
+				{name: "confirmed workspace after reload over HTTP2", path: authPath + "?team_id=T0123456789", reload: true, unknownLength: true, wantStatus: http.StatusOK, wantCalls: 1},
+				{name: "confirmed workspace with body", path: authPath + "?team_id=T0123456789", unknownLength: true, body: "fixture", wantStatus: http.StatusForbidden},
+				{name: "different credential", path: authPath + "?team_id=T0123456789", differentCredential: true, wantStatus: http.StatusForbidden},
+				{name: "other workspace", path: authPath + "?team_id=T0987654321", wantStatus: http.StatusForbidden},
+				{name: "query", path: authPath + "?example=1", wantStatus: http.StatusForbidden},
+				{name: "body", path: authPath, body: "example=1", wantStatus: http.StatusForbidden},
+				{name: "message publish", path: "/api/chat.postMessage", wantStatus: http.StatusForbidden},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, server.URL+tc.path, strings.NewReader(tc.body))
+					if err != nil {
+						t.Fatal(err)
+					}
+					if tc.reload {
+						cfg := p.CurrentConfig().Clone()
+						if !p.Reload(cfg, scanner.MustNew(cfg)) {
+							t.Fatal("fixture config reload failed")
+						}
+					}
+					if tc.unknownLength {
+						req.ContentLength = -1
+						req.Body = io.NopCloser(strings.NewReader(tc.body))
+					}
+					req.Host = "slack.com:443"
+					req.Header.Set("Authorization", "Bearer fixture-only")
+					if tc.differentCredential {
+						req.Header.Set("Authorization", "Bearer other-fixture")
+					}
+					beforeShape := unknownBodies.Load()
+					before := upstreamCalls.Load()
+					resp, err := server.Client().Do(req)
+					if err != nil {
+						t.Fatal(err)
+					}
+					_, _ = io.Copy(io.Discard, resp.Body)
+					_ = resp.Body.Close()
+					if tc.unknownLength && (resp.ProtoMajor != 2 || unknownBodies.Load() != beforeShape+1) {
+						t.Fatalf("expected HTTP/2, got %s", resp.Proto)
+					}
+					calls := upstreamCalls.Load() - before
+					if resp.StatusCode != tc.wantStatus || calls != tc.wantCalls {
+						t.Fatalf("status=%d upstream calls=%d, want %d/%d", resp.StatusCode, calls, tc.wantStatus, tc.wantCalls)
+					}
+				})
+			}
+			// The signed authority reference uses the complete mediated URI.
+			assertVerifiedTransportReceipt(t, receipts, "https://slack.com:443")
+			req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "https://slack.com/api/auth.test?team_id=T0123456789", nil)
+			req.Header.Set("Authorization", "Bearer fixture-only")
+			ic.Recorder = rec
+			initInterceptTaint(ic, req)
+			if ic.taint.ActionRef != "transport:post:"+req.URL.String() {
+				t.Fatalf("unexpected action reference %q", ic.taint.ActionRef)
+			}
+			rec.Reset(false)
+			if ic.confirmedSlackQuery(req) {
+				t.Fatal("reset retained workspace proof")
+			}
+		})
+	}
+}
+
+// A successful identity response can be delivered even when the configured
+// scanner did not fully assess it. Delivery alone cannot confer trust.
+func TestSlackStartupProofRequiresAssessment(t *testing.T) {
+	off := false
+	for _, tc := range []struct {
+		name      string
+		configure func(*config.Config)
+		response  string
+		wantProof bool
+	}{
+		{"eligible control", nil, "", true},
+		{"scanning disabled", func(c *config.Config) { c.ResponseScanning.Enabled = false }, "", false},
+		{"wording disabled", func(c *config.Config) { c.PromptInjectionDetection = &config.PromptInjectionDetection{Enabled: &off} }, "", false},
+		{"domain exempt", func(c *config.Config) { c.ResponseScanning.ExemptDomains = []string{"slack.com"} }, "", false},
+		{"audit only", func(c *config.Config) { c.Enforce = &off }, "", false},
+		{"api error", nil, `{"ok":false,"team_id":"T123"}`, false},
+		{"duplicate team", nil, `{"ok":true,"team_id":"T123","team_id":"T123"}`, false},
+		{"case folded key", nil, `{"OK":true,"team_id":"T123"}`, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, _, rec, _, ic := newTaintInterceptFixture(t, func(c *config.Config) {
+				c.Taint.Enabled = true
+				if tc.configure != nil {
+					tc.configure(c)
+				}
+			})
+			// The normal fixture builds its scanner before applying per-test config.
+			ic.Scanner = scanner.MustNew(ic.Config)
+			t.Cleanup(ic.Scanner.Close)
+			ic.TargetHost = "slack.com"
+			ic.TargetPort = "443"
+			ic.Recorder = rec
+			response := tc.response
+			if response == "" {
+				response = `{"ok":true,"team_id":"T123"}`
+			}
+			handler := newInterceptHandler(ic, roundTripperFunc(func(r *http.Request) (*http.Response, error) {
+				return &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": {"application/json; charset=utf-8"}}, Body: io.NopCloser(strings.NewReader(response)), Request: r}, nil
+			}))
+			req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "https://slack.com/api/auth.test", nil)
+			req.Header.Set("Authorization", "Bearer fixture-only")
+			result := httptest.NewRecorder()
+			handler.ServeHTTP(result, req)
+			if result.Code != http.StatusOK {
+				t.Fatalf("startup status %d", result.Code)
+			}
+			rec.mu.Lock()
+			proof := rec.slackIdentity
+			rec.mu.Unlock()
+			if (proof != nil) != tc.wantProof {
+				t.Fatalf("workspace identity recorded=%t, want %t", proof != nil, tc.wantProof)
+			}
+		})
+	}
+}
+
+func TestSlackStartupResetGeneration(t *testing.T) {
+	_, _, rec, _, ic := newTaintInterceptFixture(t, func(c *config.Config) {
+		c.Taint.Enabled = true
+	})
+	ic.Recorder = rec
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "https://slack.com/api/auth.test", nil)
+	req.Header.Set("Authorization", "Bearer fixture-only")
+	resp := &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": {"application/json"}}}
+	body := []byte(`{"ok":true,"team_id":"T123"}`)
+
+	ic.slackStartup = ic.beginSlackIdentityStartup(req)
+	if ic.slackStartup.state != rec {
+		t.Fatal("startup did not capture the session")
+	}
+	rec.Reset(false)
+	ic.rememberSlackIdentity(req, resp, body)
+	rec.mu.Lock()
+	stale := rec.slackIdentity
+	rec.mu.Unlock()
+	if stale != nil {
+		t.Fatal("response from an earlier session generation was recorded")
+	}
+
+	ic.slackStartup = ic.beginSlackIdentityStartup(req)
+	ic.rememberSlackIdentity(req, resp, body)
+	rec.mu.Lock()
+	fresh := rec.slackIdentity
+	rec.mu.Unlock()
+	if fresh == nil {
+		t.Fatal("startup in the current generation did not establish proof")
+	}
+}
 
 func taintTransportExposure(t *testing.T, rec session.Recorder, cfg *config.Config, level session.TaintLevel) {
 	t.Helper()
@@ -60,45 +258,53 @@ func assertVerifiedTransportReceipt(t *testing.T, receipts *receiptProxyHelper, 
 }
 
 func TestForwardTaintTransportHandshake(t *testing.T) {
-	for _, level := range []session.TaintLevel{session.TaintExternalUntrusted, session.TaintExternalHostile} {
-		t.Run("allowed_"+level.String(), func(t *testing.T) {
-			p, _, rec, _, _ := newTaintInterceptFixture(t, func(cfg *config.Config) {
-				cfg.ForwardProxy.Enabled = true
-				cfg.Taint.Enabled = true
-				cfg.Taint.Policy = config.ModeStrict
-				cfg.Taint.FailSafeClassification = true
-				cfg.Taint.ProtectedPaths = append(cfg.Taint.ProtectedPaths, "*/api/*")
-				cfg.Taint.ElevatedPaths = append(cfg.Taint.ElevatedPaths, "*apps.connections.open*")
-				cfg.DNS.HostOverrides = map[string][]string{"slack.com": {"127.0.0.1"}}
-				cfg.SSRF.IPAllowlist = []string{"127.0.0.0/8"}
+	for _, route := range []struct {
+		name string
+		url  string
+	}{
+		{name: "apps_connections_open", url: slackTransportHandshakeURL},
+		{name: "auth_test", url: "https://slack.com/api/auth.test"},
+	} {
+		for _, level := range []session.TaintLevel{session.TaintExternalUntrusted, session.TaintExternalHostile} {
+			t.Run("allowed_"+route.name+"_"+level.String(), func(t *testing.T) {
+				p, _, rec, _, _ := newTaintInterceptFixture(t, func(cfg *config.Config) {
+					cfg.ForwardProxy.Enabled = true
+					cfg.Taint.Enabled = true
+					cfg.Taint.Policy = config.ModeStrict
+					cfg.Taint.FailSafeClassification = true
+					cfg.Taint.ProtectedPaths = append(cfg.Taint.ProtectedPaths, "*/api/*")
+					cfg.Taint.ElevatedPaths = append(cfg.Taint.ElevatedPaths, "*apps.connections.open*", "*auth.test*")
+					cfg.DNS.HostOverrides = map[string][]string{"slack.com": {"127.0.0.1"}}
+					cfg.SSRF.IPAllowlist = []string{"127.0.0.0/8"}
+				})
+				receipts := newReceiptProxyHelperWithMetrics(t, p.metrics)
+				receipts.emitSessionOpen(t)
+				p.receiptEmitterPtr.Store(receipts.emitter)
+
+				var upstreamCalls atomic.Int32
+				p.client = &http.Client{Transport: forwardBoundaryRoundTripper(func(r *http.Request) (*http.Response, error) {
+					upstreamCalls.Add(1)
+					return &http.Response{
+						StatusCode: http.StatusOK,
+						Header:     http.Header{"Content-Type": {"application/json"}},
+						Body:       io.NopCloser(strings.NewReader(`{"ok":true,"url":"wss://wss-primary.slack.com/link/?ticket=1"}`)),
+						Request:    r,
+					}, nil
+				})}
+
+				taintTransportExposure(t, rec, p.CurrentConfig(), level)
+
+				req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, route.url, http.NoBody)
+				req.RemoteAddr = net.JoinHostPort(testLoopbackIP, "43210")
+				w := httptest.NewRecorder()
+				p.handleForwardHTTP(w, req)
+
+				if w.Code != http.StatusOK || upstreamCalls.Load() != 1 {
+					t.Fatalf("forward handshake status=%d calls=%d body=%s", w.Code, upstreamCalls.Load(), w.Body.String())
+				}
+				assertVerifiedTransportReceipt(t, receipts, "https://slack.com")
 			})
-			receipts := newReceiptProxyHelperWithMetrics(t, p.metrics)
-			receipts.emitSessionOpen(t)
-			p.receiptEmitterPtr.Store(receipts.emitter)
-
-			var upstreamCalls atomic.Int32
-			p.client = &http.Client{Transport: forwardBoundaryRoundTripper(func(r *http.Request) (*http.Response, error) {
-				upstreamCalls.Add(1)
-				return &http.Response{
-					StatusCode: http.StatusOK,
-					Header:     http.Header{"Content-Type": {"application/json"}},
-					Body:       io.NopCloser(strings.NewReader(`{"ok":true,"url":"wss://wss-primary.slack.com/link/?ticket=1"}`)),
-					Request:    r,
-				}, nil
-			})}
-
-			taintTransportExposure(t, rec, p.CurrentConfig(), level)
-
-			req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, slackTransportHandshakeURL, http.NoBody)
-			req.RemoteAddr = net.JoinHostPort(testLoopbackIP, "43210")
-			w := httptest.NewRecorder()
-			p.handleForwardHTTP(w, req)
-
-			if w.Code != http.StatusOK || upstreamCalls.Load() != 1 {
-				t.Fatalf("forward handshake status=%d calls=%d body=%s", w.Code, upstreamCalls.Load(), w.Body.String())
-			}
-			assertVerifiedTransportReceipt(t, receipts, "https://slack.com")
-		})
+		}
 	}
 
 	negatives := []struct {
@@ -113,6 +319,10 @@ func TestForwardTaintTransportHandshake(t *testing.T) {
 		{
 			name:   "non_empty_query",
 			target: "https://slack.com/api/apps.connections.open?x=1",
+		},
+		{
+			name:   "auth_test_with_team_id_query",
+			target: "https://slack.com/api/auth.test?team_id=T123",
 		},
 		{
 			name:   "one_byte_body",
@@ -401,6 +611,9 @@ func TestInterceptTaintTransportHandshakeHTTP2UnknownLength(t *testing.T) {
 			})
 			ic.TargetHost = "slack.com"
 			ic.TargetPort = "443"
+			receipts := newReceiptProxyHelperWithMetrics(t, p.metrics)
+			receipts.emitSessionOpen(t)
+			p.receiptEmitterPtr.Store(receipts.emitter)
 			taintTransportExposure(t, rec, p.CurrentConfig(), level)
 
 			var upstreamCalls atomic.Int32
