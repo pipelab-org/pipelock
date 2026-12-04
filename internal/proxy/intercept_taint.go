@@ -197,6 +197,8 @@ func admitInterceptTaint(ic *InterceptContext, w http.ResponseWriter, body *[]by
 			}
 		}
 	}
+	setTaintUnavailableHint(w, ic.taint.Result.Reason, decision.ActionClass)
+	setTaintUnavailableHint(w, reason, decision.ActionClass)
 	refuseInterceptTaint(ic, w, reason, opts)
 	return false
 }
@@ -204,7 +206,7 @@ func admitInterceptTaint(ic *InterceptContext, w http.ResponseWriter, body *[]by
 func writeInterceptTaintRefusal(ic *InterceptContext, w http.ResponseWriter, actx audit.LogContext, reason string) {
 	ic.Logger.LogBlocked(actx, interceptTaintPolicyLayer, reason)
 	ic.Metrics.RecordTLSRequestBlocked(interceptTaintPolicyLayer)
-	writeBlockedError(w, blockInfoFor(blockreason.AuthorityMismatch, interceptTaintPolicyLayer).WithRequestID(ic.RequestID), "blocked: "+reason, http.StatusForbidden)
+	writeBlockedError(w, blockInfoFor(blockreason.AuthorityMismatch, interceptTaintPolicyLayer).WithRequestID(ic.RequestID), withTaintHint("blocked: "+reason, w.Header().Get("X-Pipelock-Hint")), http.StatusForbidden)
 }
 
 func refuseInterceptTaint(ic *InterceptContext, w http.ResponseWriter, reason string, admission interceptTaintAdmissionOptions) {
