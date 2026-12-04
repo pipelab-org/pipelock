@@ -257,12 +257,14 @@ func TestTaintFormFieldsPreSendRecheck(t *testing.T) {
 		name, body, query, want string
 		ingressOverride         bool
 		incomplete              bool
+		lateTrailer             bool
 	}{
 		{name: "matching body", body: taintFormBody},
 		{name: "wrong body", body: "grant_type=other&client_id=worker", want: denied},
 		{name: "query", body: taintFormBody, query: "?scope=read", want: denied},
 		{name: "method override stripped on egress", body: taintFormBody, ingressOverride: true, want: denied},
 		{name: "incomplete body", body: taintFormBody, incomplete: true, want: denied},
+		{name: "trailer visible after ingress capture", body: taintFormBody, lateTrailer: true, want: denied},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			req := makeReq(t, tc.body, tc.query)
@@ -275,6 +277,9 @@ func TestTaintFormFieldsPreSendRecheck(t *testing.T) {
 			}
 			capturedIngress := captureHTTPTaintIngress(ingress)
 			ingress.Header.Del("_method")
+			if tc.lateTrailer {
+				ingress.Trailer = http.Header{"X-Checksum": {"sample"}}
+			}
 			body := []byte(tc.body)
 			after, reason := forwardPreSendTaintRecheck(cfg, sess, req, body, &forwardTaskAction{}, taintAdmission{
 				decision: admitted,
@@ -315,6 +320,15 @@ func TestTaintFormFieldsBracketAliases(t *testing.T) {
 			}
 		})
 	}
+	t.Run("php single-space append index conflicts with index 0", func(t *testing.T) {
+		spaceAppendFields := map[string][]string{"grant[ ]": {"refresh_token"}}
+		if !taintOverrideFormFieldsMatch(spaceAppendFields, "grant%5B+%5D=refresh_token") {
+			t.Fatal("matching space-append form body did not match")
+		}
+		if taintOverrideFormFieldsMatch(spaceAppendFields, "grant%5B+%5D=refresh_token&grant%5B0%5D=password") {
+			t.Fatal("space-append form body with index-0 overwrite matched")
+		}
+	})
 }
 
 func TestTaintFormFieldAliases(t *testing.T) {

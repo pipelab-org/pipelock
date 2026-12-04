@@ -52,7 +52,7 @@ func taintFormArrayPath(rest string) string {
 			// An incomplete nested index can change how the root is stored.
 			return ""
 		}
-		if closeIndex == 0 {
+		if closeIndex == 0 || rest[end+1:end+1+closeIndex] == " " {
 			break
 		}
 		end += closeIndex + 2
