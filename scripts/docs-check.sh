@@ -238,6 +238,6 @@ for workflow in examples/ci-workflow.yaml examples/ci-workflow-advanced.yaml; do
 done
 
 echo "docs-check: validating current claims and local Markdown links"
-go test -count=1 -run 'TestDocs(DeclareLiveStatsAndDefaults|LocalLinksResolve|AgentsRepoPathsExist)$' ./internal/config/
+go test -count=1 -run 'TestDocs(DeclareLiveStatsAndDefaults|LocalLinksResolve|AgentsRepoPathsExist(_RejectsDefects)?)$' ./internal/config/
 
 echo "docs-check: ok"

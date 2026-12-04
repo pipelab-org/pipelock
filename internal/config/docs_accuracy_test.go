@@ -173,7 +173,7 @@ func TestDocsLocalLinksResolve(t *testing.T) {
 var agentsBacktickTokenPattern = regexp.MustCompile("`([^`\\s]+)`")
 
 func isAgentsKnownFileExt(rel string) bool {
-	for _, ext := range []string{".go", ".md", ".sh", ".py", ".json", ".yaml", ".yml", ".toml", ".mod", ".sum"} {
+	for _, ext := range []string{".go", ".md", ".sh", ".py", ".rs", ".ts", ".js", ".mjs", ".json", ".yaml", ".yml", ".toml", ".mod", ".sum", ".txt"} {
 		if strings.HasSuffix(rel, ext) {
 			return true
 		}
@@ -181,13 +181,10 @@ func isAgentsKnownFileExt(rel string) bool {
 	return false
 }
 
-func TestDocsAgentsRepoPathsExist(t *testing.T) {
-	t.Parallel()
-
-	root := repoRootForDocsAccuracy(t)
+func checkAgentsRepoPaths(root, body string) []string {
 	entries, err := os.ReadDir(root)
 	if err != nil {
-		t.Fatalf("read repo root: %v", err)
+		return []string{fmt.Sprintf("read repo root: %v", err)}
 	}
 	topDirs := make(map[string]struct{}, len(entries))
 	for _, entry := range entries {
@@ -196,11 +193,11 @@ func TestDocsAgentsRepoPathsExist(t *testing.T) {
 		}
 	}
 
-	body := readDocAccuracyFile(t, root, "AGENTS.md")
+	var errs []string
 	seen := make(map[string]struct{})
 	inAreaMap := false
 	areaMapHeadingFound := false
-	areaMapRows := 0
+	areaMapChecked := 0
 	for _, line := range strings.Split(body, "\n") {
 		trimmed := strings.TrimSpace(line)
 		if strings.HasPrefix(trimmed, "### Package Roles And Area-To-Doc Map") {
@@ -212,9 +209,6 @@ func TestDocsAgentsRepoPathsExist(t *testing.T) {
 			inAreaMap = false
 		}
 		inAreaMapRow := inAreaMap && strings.HasPrefix(trimmed, "|")
-		if inAreaMapRow {
-			areaMapRows++
-		}
 		for _, match := range agentsBacktickTokenPattern.FindAllStringSubmatch(line, -1) {
 			token := match[1]
 			if strings.ContainsAny(token, "*<>?{}") || strings.Contains(token, "://") || strings.HasSuffix(token, "/...") {
@@ -246,21 +240,70 @@ func TestDocsAgentsRepoPathsExist(t *testing.T) {
 			if !check {
 				continue
 			}
+			if inAreaMapRow {
+				areaMapChecked++
+			}
 			if _, dup := seen[rel]; dup {
 				continue
 			}
 			seen[rel] = struct{}{}
 			target := filepath.Join(root, filepath.FromSlash(rel))
 			if _, statErr := os.Stat(target); statErr != nil {
-				t.Errorf("AGENTS.md: referenced repo path does not exist: %s", token)
+				errs = append(errs, fmt.Sprintf("AGENTS.md: referenced repo path does not exist: %s", token))
 			}
 		}
 	}
-	if !areaMapHeadingFound || areaMapRows == 0 {
-		t.Fatal("AGENTS.md: expected Package Roles And Area-To-Doc Map heading and table rows")
+	if !areaMapHeadingFound || areaMapChecked == 0 {
+		errs = append(errs, "AGENTS.md: expected Package Roles And Area-To-Doc Map heading with at least one checked path")
 	}
 	if len(seen) == 0 {
-		t.Fatal("AGENTS.md: expected at least one backticked repository path to verify")
+		errs = append(errs, "AGENTS.md: expected at least one backticked repository path to verify")
+	}
+	return errs
+}
+
+func TestDocsAgentsRepoPathsExist(t *testing.T) {
+	t.Parallel()
+
+	root := repoRootForDocsAccuracy(t)
+	body := readDocAccuracyFile(t, root, "AGENTS.md")
+	for _, msg := range checkAgentsRepoPaths(root, body) {
+		t.Error(msg)
+	}
+}
+
+func TestDocsAgentsRepoPathsExist_RejectsDefects(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(dir, "internal/proxy"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "internal/proxy/proxy.go"), []byte("package proxy\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	valid := "### Package Roles And Area-To-Doc Map\n| Area | Owning packages |\n|---|---|\n| Proxy | `internal/proxy/` |\nSee `internal/proxy/proxy.go:1`.\n"
+	if errs := checkAgentsRepoPaths(dir, valid); len(errs) != 0 {
+		t.Fatalf("expected valid fixture to pass, got %v", errs)
+	}
+
+	cases := []struct {
+		name string
+		body string
+	}{
+		{name: "missing heading", body: "See `internal/proxy/proxy.go`.\n"},
+		{name: "header and separator only", body: "### Package Roles And Area-To-Doc Map\n| Area | Owning packages |\n|---|---|\n"},
+		{name: "missing area-map path", body: "### Package Roles And Area-To-Doc Map\n| Area | Owning packages |\n|---|---|\n| Proxy | `internl/proxy/` |\n"},
+		{name: "missing slash file with rs ext", body: valid + "See `missing/file.rs`.\n"},
+		{name: "missing dot-slash file", body: valid + "See `./scripts/nope.sh`.\n"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if errs := checkAgentsRepoPaths(dir, tc.body); len(errs) == 0 {
+				t.Fatalf("expected %s to fail, got no errors", tc.name)
+			}
+		})
 	}
 }
 
