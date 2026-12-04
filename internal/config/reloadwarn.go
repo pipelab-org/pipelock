@@ -360,6 +360,12 @@ func ValidateReload(old, updated *Config) []ReloadWarning {
 				Message: fmt.Sprintf("taint trust overrides added: %s", strings.Join(added, ", ")),
 			})
 		}
+		if downgraded := taintMCPToolClassesDowngraded(old.Taint.MCPToolClasses, updated.Taint.MCPToolClasses); len(downgraded) > 0 {
+			warnings = append(warnings, ReloadWarning{
+				Field:   "taint.mcp_tool_classes",
+				Message: fmt.Sprintf("taint MCP tool classes weakened or removed: %s", strings.Join(downgraded, ", ")),
+			})
+		}
 	}
 
 	// MCP session binding disabled
@@ -1813,6 +1819,41 @@ func exactStringsAdded(old, updated []string) []string {
 		}
 	}
 	return added
+}
+
+func taintMCPToolClassesDowngraded(old, updated map[string]string) []string {
+	rank := map[string]int{
+		"read":    1,
+		"write":   2,
+		"publish": 3,
+		"exec":    4,
+	}
+	var downgraded []string
+	for tool, oldRaw := range old {
+		oldClass := strings.ToLower(strings.TrimSpace(oldRaw))
+		newRaw, exists := updated[tool]
+		if !exists {
+			if rank[oldClass] >= rank["write"] {
+				downgraded = append(downgraded, fmt.Sprintf("%s (removed %s)", tool, oldClass))
+			}
+			continue
+		}
+		newClass := strings.ToLower(strings.TrimSpace(newRaw))
+		if rank[newClass] < rank[oldClass] {
+			downgraded = append(downgraded, fmt.Sprintf("%s (%s->%s)", tool, oldClass, newClass))
+		}
+	}
+	for tool, newRaw := range updated {
+		if _, existed := old[tool]; existed {
+			continue
+		}
+		newClass := strings.ToLower(strings.TrimSpace(newRaw))
+		if newClass == "read" || newClass == "write" {
+			downgraded = append(downgraded, fmt.Sprintf("%s (added %s)", tool, newClass))
+		}
+	}
+	sort.Strings(downgraded)
+	return downgraded
 }
 
 func taintOverridesAdded(old, updated []TaintTrustOverride) []string {

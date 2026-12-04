@@ -1,0 +1,134 @@
+// Copyright 2026 Josh Waldrep
+// SPDX-License-Identifier: Apache-2.0
+
+package config
+
+import (
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+func TestValidateTaintMCPToolClasses(t *testing.T) {
+	t.Parallel()
+
+	t.Run("accepts_valid_classes_and_normalizes_case", func(t *testing.T) {
+		t.Parallel()
+		yamlData := []byte(`
+mode: balanced
+taint:
+  mcp_tool_classes:
+    custom_query: " READ "
+    local_scratch: "Write"
+    mcp__crm__post_customer_reply: "PUBLISH"
+    run_migration: "exec"
+`)
+		path := filepath.Join(t.TempDir(), "pipelock.yaml")
+		if err := os.WriteFile(path, yamlData, 0o600); err != nil {
+			t.Fatalf("write temp config: %v", err)
+		}
+		cfg, err := Load(path)
+		if err != nil {
+			t.Fatalf("Load() unexpected error: %v", err)
+		}
+		if got := cfg.Taint.MCPToolClasses["custom_query"]; got != "read" {
+			t.Errorf("normalized custom_query = %q, want read", got)
+		}
+		if got := cfg.Taint.MCPToolClasses["mcp__crm__post_customer_reply"]; got != "publish" {
+			t.Errorf("normalized publish entry = %q, want publish", got)
+		}
+	})
+
+	t.Run("rejects_invalid_keys_and_values", func(t *testing.T) {
+		t.Parallel()
+		cases := []struct {
+			name    string
+			entries map[string]string
+		}{
+			{"empty_key", map[string]string{"": "publish"}},
+			{"leading_space_key", map[string]string{" add_comment": "publish"}},
+			{"trailing_space_key", map[string]string{"add_comment ": "publish"}},
+			{"embedded_space_key", map[string]string{"add comment": "publish"}},
+			{"control_char_key", map[string]string{"add\ncomment": "publish"}},
+			{"invalid_class", map[string]string{"add_comment": "allow"}},
+			{"unknown_class", map[string]string{"add_comment": "unknown"}},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+				cfg := Defaults()
+				cfg.Taint.MCPToolClasses = tc.entries
+				if err := cfg.Validate(); err == nil {
+					t.Fatalf("Validate() succeeded for %s (%v), want error", tc.name, tc.entries)
+				}
+			})
+		}
+	})
+}
+
+func TestTaintMCPToolClasses_CloneCanonicalAndReloadDowngrade(t *testing.T) {
+	t.Parallel()
+
+	// Clone isolates map mutations.
+	base := Defaults()
+	base.Taint.MCPToolClasses = map[string]string{"custom_publish": "publish"}
+	cloned := base.Clone()
+	cloned.Taint.MCPToolClasses["custom_publish"] = "read"
+	if base.Taint.MCPToolClasses["custom_publish"] != "publish" {
+		t.Fatal("Clone() aliased Taint.MCPToolClasses")
+	}
+
+	// Omitted vs empty map hash identically; adding a class changes policy hash.
+	nilMap := Defaults()
+	emptyMap := Defaults()
+	emptyMap.Taint.MCPToolClasses = map[string]string{}
+	if nilMap.CanonicalPolicyHash() != emptyMap.CanonicalPolicyHash() {
+		t.Fatal("nil and empty Taint.MCPToolClasses produced different canonical hashes")
+	}
+	if nilMap.CanonicalPolicyHash() == base.CanonicalPolicyHash() {
+		t.Fatal("non-empty Taint.MCPToolClasses did not change canonical policy hash")
+	}
+
+	// Reload downgrade guard: weakening, removing write/publish/exec, or adding
+	// read/write overrides produces a security-downgrade warning; strictly
+	// stricter updates produce none.
+	oldCfg := Defaults()
+	oldCfg.Taint.Enabled = true
+	oldCfg.Taint.MCPToolClasses = map[string]string{
+		"tool_a": "publish",
+		"tool_b": "exec",
+		"tool_c": "write",
+		"tool_d": "read",
+	}
+
+	stricter := oldCfg.Clone()
+	stricter.Taint.MCPToolClasses["tool_c"] = "publish"
+	stricter.Taint.MCPToolClasses["tool_d"] = "write"
+	stricter.Taint.MCPToolClasses["tool_e"] = "publish"
+	stricter.Taint.MCPToolClasses["tool_f"] = "exec"
+	for _, w := range ValidateReload(oldCfg, stricter) {
+		if w.Field == "taint.mcp_tool_classes" {
+			t.Fatalf("strictly stricter mcp_tool_classes update triggered downgrade warning: %+v", w)
+		}
+	}
+
+	weaker := oldCfg.Clone()
+	weaker.Taint.MCPToolClasses["tool_a"] = "write"  // lowered rank
+	delete(weaker.Taint.MCPToolClasses, "tool_b")    // removed exec
+	weaker.Taint.MCPToolClasses["tool_new"] = "read" // added read override
+	found := false
+	for _, w := range ValidateReload(oldCfg, weaker) {
+		if w.Field == "taint.mcp_tool_classes" {
+			found = true
+			for _, want := range []string{"tool_a (publish->write)", "tool_b (removed exec)", "tool_new (added read)"} {
+				if !strings.Contains(w.Message, want) {
+					t.Errorf("warning %q missing %q", w.Message, want)
+				}
+			}
+		}
+	}
+	if !found {
+		t.Fatal("expected taint.mcp_tool_classes reload downgrade warning")
+	}
+}

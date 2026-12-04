@@ -53,6 +53,16 @@ type ClassificationOptions struct {
 	FailSafe bool
 	// HostileMCP applies the stricter read and browse rules for hostile MCP sessions.
 	HostileMCP bool
+	// ExternalMCPServer marks the target MCP server as an outside service
+	// (remote HTTP/SSE/WebSocket MCP transport, or declared in
+	// taint.external_mcp_servers and not in taint.trusted_mcp_servers).
+	// Mutating write operations on an external server are promoted to publish
+	// so outbound state changes receive the same taint check as HTTP writes
+	// without depending on tool-name spelling heuristics.
+	ExternalMCPServer bool
+	// MCPToolClasses carries operator-declared per-tool action classes from
+	// taint.mcp_tool_classes (read, write, publish, exec).
+	MCPToolClasses map[string]string
 	// RequestBody reports that the HTTP request carries (or may carry) a
 	// body. A read-shaped method with a body moves data upstream, so it is
 	// classified like the body-bearing write methods.
@@ -334,20 +344,83 @@ func ClassifyMCPToolCallWithOptions(toolName, argsJSON string, protectedPatterns
 		return ActionClassification{Class: ActionClassExec, Sensitivity: SensitivityProtected, ActionRef: targetPath, OverrideRefs: targets.refs, Confident: true}
 	}
 
-	if isPublicationOperation(toolName) || publishesThroughMethod(toolName, argsJSON) {
+	// Layer 1: operator-declared per-tool classes (taint.mcp_tool_classes).
+	// Secret paths, shell/exec/persist signals, execution arguments, and
+	// mutating network methods still take precedence so an operator read/write
+	// pin cannot hide command execution or secret access.
+	if declared, ok := lookupOperatorMCPToolClass(opts.MCPToolClasses, toolName); ok {
 		if hasExecIntent(argsJSON) {
 			if command := firstMutatingMCPCommand(argsJSON); command != "" {
 				return ActionClassification{Class: ActionClassExec, Sensitivity: classifyShellSensitivity(command, targetPath, protectedPatterns, elevatedPatterns), ActionRef: targetPath, OverrideRefs: targets.refs, Confident: true}
 			}
 			return ActionClassification{Class: ActionClassExec, Sensitivity: SensitivityProtected, ActionRef: targetPath, OverrideRefs: targets.refs, Confident: true}
 		}
-		return ActionClassification{Class: ActionClassPublish, Sensitivity: SensitivityElevated, ActionRef: targetURL, OverrideRefs: targets.urls, Confident: true}
+		if declared == ActionClassRead && hasMutatingNetworkMethod(argsJSON) {
+			return ActionClassification{Class: ActionClassPublish, Sensitivity: SensitivityElevated, ActionRef: targetURL, OverrideRefs: targets.urls, Confident: true}
+		}
+		switch declared {
+		case ActionClassExec:
+			return ActionClassification{Class: ActionClassExec, Sensitivity: SensitivityProtected, ActionRef: targetPath, OverrideRefs: targets.refs, Confident: true}
+		case ActionClassPublish:
+			return ActionClassification{
+				Class:        ActionClassPublish,
+				Sensitivity:  max(SensitivityElevated, pathClass.Sensitivity),
+				ActionRef:    firstNonEmptyRef(targetURL, pathClass.ActionRef),
+				OverrideRefs: preferRefs(targets.urls, pathClass.OverrideRefs),
+				Confident:    parsed || argsJSON == "",
+			}
+		case ActionClassWrite:
+			return ActionClassification{
+				Class:        ActionClassWrite,
+				Sensitivity:  pathClass.Sensitivity,
+				ActionRef:    pathClass.ActionRef,
+				OverrideRefs: pathClass.OverrideRefs,
+				Confident:    pathClass.Confident,
+			}
+		case ActionClassRead:
+			return ActionClassification{
+				Class:        ActionClassRead,
+				Sensitivity:  failSafeSensitivity(opts, pathClass.Confident),
+				ActionRef:    targetPath,
+				OverrideRefs: pathClass.OverrideRefs,
+				Confident:    pathClass.Confident,
+			}
+		}
+	}
+
+	// Layer 3: pinned upstream publication tools and method-selected dispatchers
+	// for known SaaS servers (GitHub, GitLab, Slack, Jira) even when wrapped
+	// locally over stdio without external_mcp_servers configured.
+	if isPinnedPublicationTool(toolName) || publishesThroughMethod(toolName, argsJSON) {
+		if hasExecIntent(argsJSON) {
+			if command := firstMutatingMCPCommand(argsJSON); command != "" {
+				return ActionClassification{Class: ActionClassExec, Sensitivity: classifyShellSensitivity(command, targetPath, protectedPatterns, elevatedPatterns), ActionRef: targetPath, OverrideRefs: targets.refs, Confident: true}
+			}
+			return ActionClassification{Class: ActionClassExec, Sensitivity: SensitivityProtected, ActionRef: targetPath, OverrideRefs: targets.refs, Confident: true}
+		}
+		return ActionClassification{
+			Class:        ActionClassPublish,
+			Sensitivity:  max(SensitivityElevated, pathClass.Sensitivity),
+			ActionRef:    firstNonEmptyRef(targetURL, pathClass.ActionRef),
+			OverrideRefs: preferRefs(targets.urls, pathClass.OverrideRefs),
+			Confident:    parsed || argsJSON == "",
+		}
 	}
 
 	// Unparsed arguments carry no trustworthy intent, so a write-named tool
-	// keeps its protected, low-confidence write classification instead of
-	// being reclassified from raw-text matches below.
+	// keeps its protected, low-confidence classification instead of being
+	// reclassified from raw-text matches below. On external MCP servers, a
+	// mutating write tool promotes to publish even when arguments fail to parse.
 	if !parsed && argsJSON != "" && (looksLikeWriteTool(name) || category == "write") {
+		if opts.ExternalMCPServer {
+			return ActionClassification{
+				Class:        ActionClassPublish,
+				Sensitivity:  max(SensitivityElevated, pathClass.Sensitivity),
+				ActionRef:    firstNonEmptyRef(targetURL, pathClass.ActionRef),
+				OverrideRefs: preferRefs(targets.urls, pathClass.OverrideRefs),
+				Confident:    false,
+			}
+		}
 		return ActionClassification{Class: ActionClassWrite, Sensitivity: pathClass.Sensitivity, ActionRef: pathClass.ActionRef, OverrideRefs: pathClass.OverrideRefs, Confident: false}
 	}
 
@@ -358,6 +431,17 @@ func ClassifyMCPToolCallWithOptions(toolName, argsJSON string, protectedPatterns
 	}
 
 	if looksLikeWriteTool(name) || category == "write" || hasWriteIntent(argsJSON) {
+		// Layer 2: mutating writes sent to an external/remote MCP server are
+		// outbound state changes, not local workspace edits.
+		if opts.ExternalMCPServer {
+			return ActionClassification{
+				Class:        ActionClassPublish,
+				Sensitivity:  max(SensitivityElevated, pathClass.Sensitivity),
+				ActionRef:    firstNonEmptyRef(targetURL, pathClass.ActionRef),
+				OverrideRefs: preferRefs(targets.urls, pathClass.OverrideRefs),
+				Confident:    pathClass.Confident,
+			}
+		}
 		return ActionClassification{Class: ActionClassWrite, Sensitivity: pathClass.Sensitivity, ActionRef: pathClass.ActionRef, OverrideRefs: pathClass.OverrideRefs, Confident: pathClass.Confident}
 	}
 
@@ -1077,11 +1161,119 @@ func looksLikeReadTool(name string) bool {
 	return false
 }
 
-// Tool names: https://github.com/github/github-mcp-server,
-// https://docs.gitlab.com/user/duo_agent_platform/agents/tools/,
-// https://github.com/modelcontextprotocol/servers-archived/tree/main/src/slack,
-// and https://github.com/TarasKhust/jira-mcp-server.
-// Match mutation verbs before publication objects, never a bare object noun.
+// Pinned upstream MCP publication tools (exact canonicalized operation names).
+// Sources verified against pinned upstream commits and official documentation:
+//   - GitHub (github/github-mcp-server @ 0f01201313c2858dd127010aa04262747054463c,
+//     modelcontextprotocol/servers-archived/src/github @ 9be4674d1ddf8c469e6461a27a337eeb65f76c2e,
+//     and edit_issue_comment from community GitHub MCP servers)
+//   - GitLab (https://docs.gitlab.com/user/duo_agent_platform/agents/tools/ and
+//     modelcontextprotocol/servers-archived/src/gitlab @ 9be4674d1ddf8c469e6461a27a337eeb65f76c2e)
+//   - Slack (modelcontextprotocol/servers-archived/src/slack @ 9be4674d1ddf8c469e6461a27a337eeb65f76c2e)
+//   - Jira (TarasKhust/jira-mcp-server @ 841960772dfcc8004d0e8a88466c8e9b69814647 and
+//     sooperset/mcp-atlassian @ 29518e3a438c1f92ad71bd78e7f02bdd0d3ee06c)
+//
+// Generic workspace tool names (write_file, edit_file, delete_file,
+// create_or_update_file) are intentionally omitted so local stdio coding servers
+// stay ActionClassWrite; on remote/external MCP servers they promote to publish
+// via ClassificationOptions.ExternalMCPServer.
+var pinnedPublicationTools = map[string]struct{}{
+	// GitHub
+	"add_issue_comment":                 {},
+	"update_issue_comment":              {},
+	"edit_issue_comment":                {},
+	"add_comment_to_pending_review":     {},
+	"add_reply_to_pull_request_comment": {},
+	"create_gist":                       {},
+	"update_gist":                       {},
+	"issue_write":                       {},
+	"create_issue":                      {},
+	"update_issue":                      {},
+	"create_pull_request":               {},
+	"update_pull_request":               {},
+	"create_pull_request_review":        {},
+	"merge_pull_request":                {},
+	"push_files":                        {},
+	"create_pull_request_with_copilot":  {},
+	"request_copilot_review":            {},
+	"create_repository":                 {},
+	"fork_repository":                   {},
+	"delete_repository":                 {},
+	// GitLab
+	"create_issue_note":               {},
+	"create_merge_request_note":       {},
+	"create_merge_request_diff_note":  {},
+	"create_work_item_note":           {},
+	"reply_to_discussion":             {},
+	"submit_mr_review":                {},
+	"post_sast_fp_analysis_to_gitlab": {},
+	"create_merge_request":            {},
+	"update_merge_request":            {},
+	"create_epic":                     {},
+	"update_epic":                     {},
+	"create_work_item":                {},
+	"update_work_item":                {},
+	// Slack
+	"slack_post_message":    {},
+	"slack_reply_to_thread": {},
+	"slack_add_reaction":    {},
+	// Jira
+	"add_comment":           {},
+	"edit_comment":          {},
+	"jira_add_comment":      {},
+	"jira_edit_comment":     {},
+	"create_ticket":         {},
+	"jira_create_issue":     {},
+	"jira_update_issue":     {},
+	"jira_transition_issue": {},
+}
+
+func isPinnedPublicationTool(name string) bool {
+	canonical := strings.Join(splitArgumentKey(mcpToolOperationName(name)), "_")
+	_, ok := pinnedPublicationTools[canonical]
+	return ok
+}
+
+func lookupOperatorMCPToolClass(classes map[string]string, toolName string) (ActionClass, bool) {
+	if len(classes) == 0 {
+		return ActionClassUnknown, false
+	}
+	raw, ok := classes[toolName]
+	if !ok {
+		if op := mcpToolOperationName(toolName); op != toolName {
+			raw, ok = classes[op]
+		}
+	}
+	if !ok {
+		return ActionClassUnknown, false
+	}
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "read":
+		return ActionClassRead, true
+	case "write":
+		return ActionClassWrite, true
+	case "publish":
+		return ActionClassPublish, true
+	case "exec":
+		return ActionClassExec, true
+	default:
+		return ActionClassUnknown, false
+	}
+}
+
+func firstNonEmptyRef(primary, fallback string) string {
+	if primary != "" {
+		return primary
+	}
+	return fallback
+}
+
+func preferRefs(primary, fallback []string) []string {
+	if len(primary) > 0 {
+		return primary
+	}
+	return fallback
+}
+
 // publishesThroughMethod covers published tools that select a public write
 // with a method argument instead of the tool name. Method values follow
 // github/github-mcp-server at tree 0f01201313c2858dd127010aa04262747054463c:
@@ -1110,30 +1302,6 @@ func publishesThroughMethod(name, argsJSON string) bool {
 	}
 	method, ok := args["method"].(string)
 	return ok && slices.Contains(methods, method)
-}
-
-func isPublicationOperation(name string) bool {
-	words := splitArgumentKey(mcpToolOperationName(name))
-	for i, word := range words {
-		switch word {
-		case "add", "create", "update", "edit", "post", "send", "publish":
-			for _, object := range words[i+1:] {
-				switch object {
-				case "comment", "comments", "message", "messages", "release", "releases", "gist", "gists":
-					return true
-				case "note", "notes":
-					if slices.Contains(words[:i], "issue") || slices.Contains(words[i+1:], "issue") || slices.Contains(words[i+1:], "request") || slices.Contains(words[i+1:], "workitem") || slices.Contains(words[i+1:], "work") {
-						return true
-					}
-				}
-			}
-		case "reply":
-			if slices.Contains(words[i+1:], "thread") || slices.Contains(words[i+1:], "discussion") {
-				return true
-			}
-		}
-	}
-	return false
 }
 
 func looksLikeBrowseTool(name string) bool {

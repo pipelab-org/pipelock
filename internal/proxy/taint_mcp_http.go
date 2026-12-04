@@ -326,8 +326,10 @@ func classifyMCPHTTPRequest(
 			cfg.Taint.ProtectedPaths,
 			cfg.Taint.ElevatedPaths,
 			session.ClassificationOptions{
-				FailSafe:   cfg.Taint.FailSafeClassification,
-				HostileMCP: risk.Level >= session.TaintExternalHostile,
+				FailSafe:          cfg.Taint.FailSafeClassification,
+				HostileMCP:        risk.Level >= session.TaintExternalHostile,
+				ExternalMCPServer: true,
+				MCPToolClasses:    cfg.Taint.MCPToolClasses,
 			},
 		)
 		// The HTTP/intercept proxy has no MCP tool-inventory baseline, so an
