@@ -80,7 +80,7 @@ class DocsGuideLinksTest(unittest.TestCase):
         result = self.run_gate()
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn("example-guide-links: OK (1 guide/example relationships)", result.stdout)
-        for output in ("brand-check fixture", f"docs-check: release registry OK (v{self.current_version})", "go fixture", "AgentsRepoPathsExist", "docs-check: ok"):
+        for output in ("brand-check fixture", f"docs-check: release registry OK (v{self.current_version})", "go fixture", "AgentsRepoPathsExist(_RejectsDefects)?", "docs-check: ok"):
             self.assertIn(output, result.stdout)
 
     def test_missing_backlink_fails(self):
