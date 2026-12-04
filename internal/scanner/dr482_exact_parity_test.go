@@ -118,3 +118,147 @@ func TestDR482ReceiptScanCancellation(t *testing.T) {
 		t.Fatalf("canceled scan = %+v, want Incomplete=true Clean=false", res)
 	}
 }
+
+func TestDR482AssembledPredecodeGrammarWindow(t *testing.T) {
+	t.Cleanup(func() { disableAssembledPredecodeForTest = false })
+	admittedByLayer := func(p *reassemblyPlan, text string) bool {
+		probe := assembledBudget{admissionOnly: true}
+		assembledLayer(p, text, &probe, 0)
+		return probe.admitted
+	}
+
+	t.Run("full_width_and_forward_lookahead", func(t *testing.T) {
+		// Each rune in the 32-rune class is 4 UTF-8 bytes (too wide for literal
+		// enumeration, so it enters assembled shapes with s.minimum = 100 and
+		// s.window = 400). A 100-rune match is 400 bytes, equal to s.window.
+		// In base64 the run threshold caps at 128 symbols (96 decoded bytes), so
+		// with a 480-byte prefix (5 * 96) cues land at offsets 0, 96, 192, 288 and
+		// 384 inside [480, 880). Narrowing window to s.window/2 + utf8.UTFMax (204)
+		// leaves only the 8-byte midpoint band [196, 204], which every cue misses;
+		// dropping the forward half (hi = lo + window) truncates before byte 880 at
+		// every cue <= 864 and starts past byte 480 at cue 960.
+		cfg := config.Defaults()
+		cfg.DLP.ScanEnv = false
+		cfg.DLP.Patterns = []config.DLPPattern{
+			{
+				Name:     "Synthetic Wide UTF8 Shape",
+				Regex:    "[\U00010000-\U0001001F]{100}",
+				Severity: config.SeverityHigh,
+			},
+		}
+		sc := MustNew(cfg)
+		t.Cleanup(sc.Close)
+
+		if len(sc.reassemblyPlan.assembled.shapes) != 1 || sc.reassemblyPlan.assembled.shapes[0].window != 400 {
+			t.Fatalf("unexpected compiled shapes: %+v", sc.reassemblyPlan.assembled.shapes)
+		}
+
+		secret := strings.Repeat("\U00010000", 100)
+		raw := strings.Repeat("!", 480) + secret + strings.Repeat("!", 21)
+		// Leading "A" shifts the base64 payload to phase 1 so the phase-0 token
+		// normalizer decodes noise and only assembledLayer can find the match.
+		text := "A" + base64.StdEncoding.EncodeToString([]byte(raw))
+		if len(text) > maxAssembledPredecodeBytes {
+			t.Fatalf("input length %d exceeds maxAssembledPredecodeBytes %d", len(text), maxAssembledPredecodeBytes)
+		}
+
+		disableAssembledPredecodeForTest = true
+		wantAdmit := admittedByLayer(sc.reassemblyPlan, text)
+		wantScan := sc.ScanTextForReceiptDLP(t.Context(), text)
+		disableAssembledPredecodeForTest = false
+
+		gotAdmit := admittedByLayer(sc.reassemblyPlan, text)
+		gotScan := sc.ScanTextForReceiptDLP(t.Context(), text)
+
+		if !wantAdmit {
+			t.Errorf("streaming assembledLayer admission = false, want true")
+		}
+		if gotAdmit != wantAdmit {
+			t.Errorf("predecoded assembledLayer admission = %v, want %v (streaming)", gotAdmit, wantAdmit)
+		}
+		if wantScan.Clean || len(wantScan.Matches) == 0 {
+			t.Errorf("streaming ScanTextForReceiptDLP = %+v, want match", wantScan)
+		}
+		if !reflect.DeepEqual(gotScan, wantScan) {
+			t.Errorf("predecoded ScanTextForReceiptDLP = %+v, want %+v", gotScan, wantScan)
+		}
+	})
+
+	t.Run("boundary_context_margin", func(t *testing.T) {
+		// For \b[0-9]{5}-[0-9]{5}(?:-[0-9]{6})?\b, s.minimum is 11 (base64 cue
+		// stride 12 symbols = 9 decoded bytes) and s.window is 72 (8 * 9 bytes).
+		// Placing "ooo" (0x6f, whose four base64 symbols are all incompatible with
+		// [0-9-]) immediately before an 11-byte candidate followed by 61 '-' bytes
+		// fires the eighth cue at count = start + s.window. Streaming keeps
+		// window = s.window + utf8.UTFMax so lo includes "ooo" and rejects the lane;
+		// dropping + utf8.UTFMax sets lo = start, trimming "ooo" off the slice so
+		// the predecoded screen admits a lane the streaming screen rejects.
+		cfg := config.Defaults()
+		cfg.DLP.ScanEnv = false
+		cfg.DLP.Patterns = []config.DLPPattern{
+			{
+				Name:     "Synthetic Boundary Shape",
+				Regex:    `\b[0-9]{5}-[0-9]{5}(?:-[0-9]{6})?\b`,
+				Severity: config.SeverityHigh,
+			},
+		}
+		sc := MustNew(cfg)
+		t.Cleanup(sc.Close)
+
+		if len(sc.reassemblyPlan.assembled.shapes) != 1 || sc.reassemblyPlan.assembled.shapes[0].window != 72 {
+			t.Fatalf("unexpected compiled shapes: %+v", sc.reassemblyPlan.assembled.shapes)
+		}
+
+		token := "12345" + "-" + "67890"
+		gluedRaw := strings.Repeat("~", 81) + "ooo" + token + strings.Repeat("-", 61) + strings.Repeat("~", 18)
+		gluedText := reassemblyBang(base64.StdEncoding.EncodeToString([]byte(gluedRaw)))
+		if len(gluedText) > maxAssembledPredecodeBytes {
+			t.Fatalf("glued input length %d exceeds maxAssembledPredecodeBytes %d", len(gluedText), maxAssembledPredecodeBytes)
+		}
+
+		disableAssembledPredecodeForTest = true
+		wantGluedAdmit := admittedByLayer(sc.reassemblyPlan, gluedText)
+		wantGluedScan := sc.ScanTextForReceiptDLP(t.Context(), gluedText)
+		disableAssembledPredecodeForTest = false
+
+		gotGluedAdmit := admittedByLayer(sc.reassemblyPlan, gluedText)
+		gotGluedScan := sc.ScanTextForReceiptDLP(t.Context(), gluedText)
+
+		if wantGluedAdmit {
+			t.Fatalf("streaming assembledLayer admission(glued) = true, want false")
+		}
+		if gotGluedAdmit != wantGluedAdmit {
+			t.Fatalf("predecoded assembledLayer admission(glued) = %v, want %v (streaming)", gotGluedAdmit, wantGluedAdmit)
+		}
+		if !wantGluedScan.Clean || !reflect.DeepEqual(gotGluedScan, wantGluedScan) {
+			t.Fatalf("glued scan got = %+v, want clean %+v", gotGluedScan, wantGluedScan)
+		}
+
+		// Positive control with the same rule and non-word boundary at base64 phase 1
+		// confirms the full scan finds the value via assembledLayer and fails open if
+		// forward lookahead is dropped.
+		validRaw := strings.Repeat("~", 81) + "~~~" + token + strings.Repeat("~", 18)
+		validText := "A" + base64.StdEncoding.EncodeToString([]byte(validRaw))
+		if len(validText) > maxAssembledPredecodeBytes {
+			t.Fatalf("valid input length %d exceeds maxAssembledPredecodeBytes %d", len(validText), maxAssembledPredecodeBytes)
+		}
+
+		disableAssembledPredecodeForTest = true
+		wantValidAdmit := admittedByLayer(sc.reassemblyPlan, validText)
+		wantValidScan := sc.ScanTextForReceiptDLP(t.Context(), validText)
+		disableAssembledPredecodeForTest = false
+
+		gotValidAdmit := admittedByLayer(sc.reassemblyPlan, validText)
+		gotValidScan := sc.ScanTextForReceiptDLP(t.Context(), validText)
+
+		if !wantValidAdmit || gotValidAdmit != wantValidAdmit {
+			t.Errorf("valid assembledLayer admission got = %v, want = %v", gotValidAdmit, wantValidAdmit)
+		}
+		if wantValidScan.Clean || len(wantValidScan.Matches) == 0 {
+			t.Errorf("streaming ScanTextForReceiptDLP(valid) = %+v, want match", wantValidScan)
+		}
+		if !reflect.DeepEqual(gotValidScan, wantValidScan) {
+			t.Errorf("predecoded ScanTextForReceiptDLP(valid) = %+v, want %+v", gotValidScan, wantValidScan)
+		}
+	})
+}
