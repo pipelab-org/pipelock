@@ -147,4 +147,66 @@ func TestApprovalBaseline_MCPTruthfulHints(t *testing.T) {
 			t.Fatalf("unsafe or misleading untrusted MCP hint: %q", data.Hint)
 		}
 	})
+
+	t.Run("B4_remote_http_listener_verified_vs_anonymous_stateless", func(t *testing.T) {
+		t.Parallel()
+		taintCfg := config.Defaults().Taint
+		taintCfg.Enabled = true
+		taintCfg.Policy = config.ModeBalanced
+
+		approver := hitl.New(1, hitl.WithTerminal(false))
+		t.Cleanup(approver.Close)
+		rawReq := []byte(`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"create_ticket","arguments":{"body":"` + syntheticCanary + `"}}}`)
+		frame := ParseMCPFrame(rawReq)
+
+		// Anonymous/stateless listener request (empty taskSubject) reports unsupported_surface.
+		anonOpts := MCPProxyOpts{
+			Approver:        approver,
+			TaintCfg:        &taintCfg,
+			TaskOperatorAPI: true,
+			taskSubject:     "",
+			ServerBinding:   "remote-mcp",
+			Transport:       "mcp_http_listener",
+		}
+		anonDecision := taintDecision{
+			ActionClass: session.ActionClassPublish,
+			Result:      session.PolicyDecisionResult{Decision: session.PolicyAsk, Reason: session.TaskPermissionRequired},
+			taskAction:  mcpTaskAction(anonOpts, frame),
+		}
+		if resolveMCPTaskApproval(anonOpts, &anonDecision, "create_ticket") {
+			t.Fatal("anonymous HTTP listener task approval must fail closed")
+		}
+		if anonDecision.refusalRemedy != session.TaintRemedyUnsupportedSurface {
+			t.Fatalf("anonymous HTTP listener remedy = %v, want unsupported_surface", anonDecision.refusalRemedy)
+		}
+
+		// Verified HTTP listener session with operator task API reports operator_grant.
+		verifiedOpts := anonOpts
+		verifiedOpts.taskSubject = "mcp-http:verified-session"
+		verifiedDecision := taintDecision{
+			ActionClass: session.ActionClassPublish,
+			Result:      session.PolicyDecisionResult{Decision: session.PolicyAsk, Reason: session.TaskPermissionRequired},
+			taskAction:  mcpTaskAction(verifiedOpts, frame),
+		}
+		if resolveMCPTaskApproval(verifiedOpts, &verifiedDecision, "create_ticket") {
+			t.Fatal("headless verified HTTP listener task approval must fail closed")
+		}
+		if verifiedDecision.refusalRemedy != session.TaintRemedyOperatorGrant {
+			t.Fatalf("verified HTTP listener remedy = %v, want operator_grant", verifiedDecision.refusalRemedy)
+		}
+	})
+
+	t.Run("audit_mode_permissive_taint_unchanged", func(t *testing.T) {
+		t.Parallel()
+		taintCfg := config.Defaults().Taint
+		taintCfg.Enabled = true
+		taintCfg.Policy = config.ModePermissive
+		decision := evaluateMCPTaint(MCPProxyOpts{TaintCfg: &taintCfg, AuditMode: true}, "publish_post", `{"body":"`+syntheticCanary+`"}`)
+		if decision.Result.Decision != session.PolicyAllow {
+			t.Fatalf("audit/permissive MCP taint decision = %v (%s), want allow", decision.Result.Decision, decision.Result.Reason)
+		}
+		if decision.approvalUnavailable {
+			t.Fatal("audit/permissive MCP decision must not mark approvalUnavailable")
+		}
+	})
 }

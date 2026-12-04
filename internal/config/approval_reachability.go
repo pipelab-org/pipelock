@@ -641,7 +641,7 @@ func (c *Config) proxySessionAPIReady(ctx ApprovalReachabilityContext) bool {
 	if ctx.AdminAPIConfigured != nil {
 		return *ctx.AdminAPIConfigured
 	}
-	return (c.Taint.Enabled || c.SessionProfiling.Enabled) && c.EffectiveKillSwitchAPIToken() != ""
+	return c.SessionProfiling.Enabled && c.EffectiveKillSwitchAPIToken() != ""
 }
 
 func (c *Config) mcpTaskAPIReady(ctx ApprovalReachabilityContext) bool {

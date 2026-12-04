@@ -460,8 +460,8 @@ func TestAssessApprovalReachability_MCPTaskAPIRequiresSessionProfiling(t *testin
 	if a := byKey["mcp_stdio/defer"]; a.Answerability != ApprovalAnswerabilityOperatorAPIGrant {
 		t.Errorf("mcp_stdio/defer with defer=true + api_listen + token = %q, want operator_api_grantable", a.Answerability)
 	}
-	if a := byKey["forward_http/taint"]; a.Answerability != ApprovalAnswerabilityOperatorAPIGrant {
-		t.Errorf("forward_http/taint with taint=true + token + bound agent = %q, want operator_api_grantable", a.Answerability)
+	if a := byKey["forward_http/taint"]; a.Answerability != ApprovalAnswerabilityUnreachableClosed {
+		t.Errorf("forward_http/taint with session_profiling=false = %q, want unreachable_fail_closed", a.Answerability)
 	}
 
 	// MCP HTTP listener with session_profiling=true + APIToken + empty APIListen

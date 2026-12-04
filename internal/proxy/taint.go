@@ -1103,7 +1103,9 @@ func (p *Proxy) taintRefusalRemedy(task forwardTaskAction) session.TaintRefusalR
 		return session.TaintRemedyUnsupportedSurface
 	}
 	if p != nil && p.sessionAPI != nil && p.sessionAPI.currentAPIToken() != "" && p.sessionMgrPtr.Load() != nil {
-		return session.TaintRemedyOperatorGrant
+		if cfg := p.cfgPtr.Load(); cfg != nil && cfg.SessionProfiling.Enabled {
+			return session.TaintRemedyOperatorGrant
+		}
 	}
 	return session.TaintRemedyConfigScope
 }

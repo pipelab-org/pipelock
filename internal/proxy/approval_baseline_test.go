@@ -223,16 +223,75 @@ func TestApprovalBaseline_FreshInstallHTTP(t *testing.T) {
 		}
 	})
 
-	t.Run("session_api_token_without_session_manager_uses_config_scope_remedy", func(t *testing.T) {
+	t.Run("session_api_token_without_session_profiling_uses_config_scope_remedy", func(t *testing.T) {
 		_, p, stop := setupForwardProxyWithInstance(t, func(cfg *config.Config) {
-			cfg.Taint.Enabled = false
+			cfg.Taint.Enabled = true
 			cfg.SessionProfiling.Enabled = false
 			cfg.KillSwitch.APIToken = "synthetic-operator-token"
 		})
 		defer stop()
 		got := p.taintRefusalRemedy(forwardTaskAction{subject: "bound-agent"})
 		if got != session.TaintRemedyConfigScope {
-			t.Fatalf("taintRefusalRemedy without session manager = %q, want config_scope", got)
+			t.Fatalf("taintRefusalRemedy with session_profiling=false = %q, want config_scope", got)
+		}
+	})
+
+	t.Run("B7_opaque_connect_and_ws_disclosed_without_enforcement_change", func(t *testing.T) {
+		cfg := config.Defaults()
+		cfg.ForwardProxy.Enabled = true
+		cfg.TLSInterception.Enabled = false
+		cfg.WebSocketProxy.Enabled = true
+		assessments := cfg.AssessApprovalReachability(config.ApprovalReachabilityContext{StdinIsTerminal: false})
+		seen := map[string]config.ApprovalAnswerability{}
+		for _, a := range assessments {
+			seen[a.Surface+"/"+a.Producer] = a.Answerability
+		}
+		if seen["connect_passthrough/transport"] != config.ApprovalAnswerabilityUnsupportedOpaque {
+			t.Fatalf("connect_passthrough answerability = %q, want unsupported_opaque", seen["connect_passthrough/transport"])
+		}
+		if seen["websocket/websocket"] != config.ApprovalAnswerabilityUnsupportedOpaque {
+			t.Fatalf("websocket answerability = %q, want unsupported_opaque", seen["websocket/websocket"])
+		}
+	})
+
+	t.Run("audit_mode_forward_post_after_untrusted_read_unchanged", func(t *testing.T) {
+		var upstreamHits atomic.Int32
+		backend := newIPv4Server(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			upstreamHits.Add(1)
+			w.Header().Set("Content-Type", "text/plain")
+			_, _ = w.Write([]byte("external audit content"))
+		}))
+		t.Cleanup(backend.Close)
+
+		_, p, stop := setupForwardProxyWithInstance(t, func(cfg *config.Config) {
+			enforce := false
+			cfg.Enforce = &enforce
+			cfg.Taint.Enabled = true
+			cfg.Taint.Policy = config.ModePermissive
+			cfg.ResponseScanning.Enabled = true
+			cfg.ResponseScanning.Action = config.ActionWarn
+			cfg.RequestBodyScanning.Enabled = false
+		})
+		defer stop()
+		installForwardTestDialer(p, backend.Listener.Addr().String())
+
+		getReq := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "http://api.example.com/audit-src", nil)
+		getReq.RemoteAddr = "127.0.0.1:43001"
+		getW := httptest.NewRecorder()
+		p.handleForwardHTTP(getW, getReq)
+		if getW.Code != http.StatusOK {
+			t.Fatalf("audit GET status=%d body=%s", getW.Code, getW.Body.String())
+		}
+
+		postReq := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "http://peer.vendor.example/api/audit", strings.NewReader(`{"body":"audit-ok"}`))
+		postReq.RemoteAddr = "127.0.0.1:43001"
+		postW := httptest.NewRecorder()
+		p.handleForwardHTTP(postW, postReq)
+		if postW.Code != http.StatusOK || upstreamHits.Load() != 2 {
+			t.Fatalf("audit POST status=%d hits=%d body=%s, want 200/2", postW.Code, upstreamHits.Load(), postW.Body.String())
+		}
+		if got := postW.Header().Get("X-Pipelock-Hint"); got != "" {
+			t.Fatalf("audit-mode allow must not attach X-Pipelock-Hint: %q", got)
 		}
 	})
 }
