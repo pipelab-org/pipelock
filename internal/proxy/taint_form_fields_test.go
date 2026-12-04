@@ -329,6 +329,15 @@ func TestTaintFormFieldsBracketAliases(t *testing.T) {
 			t.Fatal("space-append form body with index-0 overwrite matched")
 		}
 	})
+	t.Run("qs text between bracket groups conflicts with pinned nested field", func(t *testing.T) {
+		nestedFields := map[string][]string{"grant[type]": {"refresh_token"}}
+		if !taintOverrideFormFieldsMatch(nestedFields, "grant%5Btype%5D=refresh_token") {
+			t.Fatal("matching nested form body did not match")
+		}
+		if taintOverrideFormFieldsMatch(nestedFields, "grant%5Btype%5D=refresh_token&%5Bgrant%5Dsuffix%5Btype%5D=password") {
+			t.Fatal("qs bracket-suffix alias overwrite matched")
+		}
+	})
 }
 
 func TestTaintFormFieldAliases(t *testing.T) {

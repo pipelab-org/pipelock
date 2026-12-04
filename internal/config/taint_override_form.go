@@ -19,13 +19,17 @@ var (
 )
 
 // TaintFormFieldAliases holds the paths lenient form parsers can store a key
-// under: PHP's mangled name and the bracket path read by Rack 2 and qs.
-type TaintFormFieldAliases [2]string
+// under: PHP's mangled name, Rack 2's bracket path, and qs's bracket-group path.
+type TaintFormFieldAliases [3]string
 
 // TaintFormFieldAlias returns the names used to detect overlapping fields in
 // lenient form parsers. Exact field matching still uses the original key.
 func TaintFormFieldAlias(key string) TaintFormFieldAliases {
-	return TaintFormFieldAliases{taintFormPHPAlias(key), taintFormBracketAlias(key)}
+	return TaintFormFieldAliases{
+		taintFormPHPAlias(key),
+		taintFormBracketAlias(key),
+		taintFormQSAlias(key),
+	}
 }
 
 func taintFormPHPAlias(key string) string {
@@ -83,6 +87,44 @@ func taintFormBracketAlias(key string) string {
 			path.WriteString("[" + key[:end] + "]")
 		}
 		key = key[end:]
+	}
+	return jsonscan.FoldKey(path.String())
+}
+
+// qs extracts a leading prefix (before the first "[") and then only bracketed
+// "[...]" segments, ignoring text between "]" and the next "[".
+func taintFormQSAlias(key string) string {
+	var path strings.Builder
+	if i := strings.IndexByte(key, '['); i < 0 {
+		return jsonscan.FoldKey(key)
+	} else if i > 0 {
+		path.WriteString(key[:i])
+		key = key[i:]
+	}
+	for {
+		openIdx := strings.IndexByte(key, '[')
+		if openIdx < 0 {
+			break
+		}
+		rest := key[openIdx+1:]
+		closeIdx := strings.IndexByte(rest, ']')
+		if closeIdx < 0 {
+			if path.Len() == 0 {
+				path.WriteString(rest)
+			} else {
+				path.WriteString("[" + rest + "]")
+			}
+			break
+		}
+		seg := rest[:closeIdx]
+		if path.Len() == 0 {
+			path.WriteString(seg)
+		} else if seg == "" {
+			break
+		} else {
+			path.WriteString("[" + seg + "]")
+		}
+		key = rest[closeIdx+1:]
 	}
 	return jsonscan.FoldKey(path.String())
 }
