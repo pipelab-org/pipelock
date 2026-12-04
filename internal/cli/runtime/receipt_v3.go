@@ -85,11 +85,17 @@ func openRuntimeReceiptV3(ctx context.Context, cfg *config.Config, key ed25519.P
 		}
 	}
 	rules := wireReceipt.DefaultCanonicalizationProfile()
+	cache := rec.ReceiptContentCache()
+	detector := rec.ReceiptDetector()
+	if cache != nil {
+		detector = nil
+	}
 	return v3.OpenStreamWriter(ctx, v3.StreamWriterOptions{
 		Dir: fr.Dir, SigningKey: key, PriorSignerKeys: keys,
 		Identity:   v3.Writer{Instance: receipt.NewActionID(), Product: "Pipelock", Version: cliutil.Version},
 		PolicyHash: "sha256:" + strings.TrimPrefix(cfg.CanonicalPolicyHash(), "sha256:"),
-		Posture:    binding, RecorderSession: rec.SessionID(), Detector: rec.ReceiptDetector(),
+		Posture:    binding, RecorderSession: rec.SessionID(), Detector: detector,
+		CleanCache:   cache,
 		Heartbeat:    time.Duration(fr.HeartbeatIntervalSecondsForReceipt()) * time.Second,
 		OnFatalError: opts.onFatalError, OnDelayedSyncError: opts.onDelayedSyncError,
 		Coverage: v3.Coverage{

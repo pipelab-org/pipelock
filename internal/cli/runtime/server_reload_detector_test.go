@@ -123,3 +123,62 @@ func TestStrictReloadAppliesCanaryWithDetectorNotice(t *testing.T) {
 		t.Fatalf("missing receipt notice:\n%s", errout.String())
 	}
 }
+
+// The receipt content cache belongs to the recorder, and the recorder keeps the
+// scanner generation it was built with. A reload that adds a rule replaces the
+// request scanner only, so a text the startup generation judged clean stays
+// clean for receipts until a restart builds a new recorder and a new cache.
+func TestReloadKeepsReceiptCacheOnStartupScanner(t *testing.T) {
+	const secret = "receipt-reload-secret-fixture"
+	dir := t.TempDir()
+	base := fmt.Sprintf("mode: balanced\nflight_recorder:\n  enabled: true\n  sign_checkpoints: false\n  dir: %q\ndlp:\n  scan_env: false\n", dir)
+	errout := &syncBuffer{}
+	s, err := NewServer(ServerOpts{ConfigFile: writeServerTestConfig(t, base), Stdout: &syncBuffer{}, Stderr: errout})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(s.cleanup)
+	cache := s.recorder.ReceiptContentCache()
+	if cache == nil {
+		t.Fatal("recorder has no receipt content cache")
+	}
+	if res := cache.Detect(t.Context(), secret); !res.Clean {
+		t.Fatalf("startup generation already blocks the fixture: %+v", res)
+	}
+	warm := cache.Len()
+	startup := s.proxy.ScannerPtr().Load()
+
+	candidate := base + "  patterns:\n    - name: reload-fixture\n      regex: receipt-reload-secret-fixture\n      severity: high\n"
+	writeReloadCandidate(t, s, candidate)
+	if out := s.ReloadFile(); out.Verdict != proxy.ReloadRestartRequired || !slices.Contains(out.RestartRequiredFields, reloadReceiptDetectorField) {
+		t.Fatalf("reload outcome: %+v\nstderr:\n%s", out, errout.String())
+	}
+	live := s.proxy.ScannerPtr().Load()
+	if live == startup {
+		t.Fatal("reload did not replace the request scanner")
+	}
+	if res := live.ScanTextForDLPQuiet(t.Context(), secret); res.Clean {
+		t.Fatal("reloaded request scanner does not enforce the new rule")
+	}
+	if s.recorder.ReceiptContentCache() != cache || cache.Len() != warm {
+		t.Fatal("reload replaced or disturbed the receipt content cache")
+	}
+	if res := cache.Detect(t.Context(), secret); !res.Clean {
+		t.Fatal("receipt cache followed the reloaded scanner without a restart")
+	}
+
+	restartedBase := fmt.Sprintf("mode: balanced\nflight_recorder:\n  enabled: true\n  sign_checkpoints: false\n  dir: %q\ndlp:\n  scan_env: false\n", t.TempDir())
+	restartedConfig := restartedBase + "  patterns:\n    - name: reload-fixture\n      regex: receipt-reload-secret-fixture\n      severity: high\n"
+	restarted, err := NewServer(ServerOpts{ConfigFile: writeServerTestConfig(t, restartedConfig), Stdout: &syncBuffer{}, Stderr: &syncBuffer{}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(restarted.cleanup)
+	fresh := restarted.recorder.ReceiptContentCache()
+	if fresh == nil || fresh == cache {
+		t.Fatal("restart reused the old receipt content cache")
+	}
+	if res := fresh.Detect(t.Context(), secret); res.Clean {
+		t.Fatal("restarted receipt cache misses the new rule")
+	}
+}

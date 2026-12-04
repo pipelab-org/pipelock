@@ -12,6 +12,7 @@ import (
 	"sync"
 	"unicode"
 
+	"github.com/luckyPipewrench/pipelock/internal/carddlp"
 	"github.com/luckyPipewrench/pipelock/internal/normalize"
 )
 
@@ -246,9 +247,23 @@ type decodedMatchKey struct {
 	// Normalized core keys cannot alias source-context lookup keys.
 	normalizedCore bool
 	// cardOnly marks a configured-pattern result restricted to card rules.
-	cardOnly   bool
-	cardSource bool
+	cardOnly     bool
+	cardSource   bool
+	receiptCards bool
 }
+
+type shortDecodedMatchKey struct {
+	scanner        *Scanner
+	text           string
+	encoding       string
+	core           bool
+	normalizedCore bool
+	cardOnly       bool
+	cardSource     bool
+	receiptCards   bool
+}
+
+const maxShortDecodedMatchBytes = 64
 
 // decodedMatchCacheKey stores a decodedMatchKey without its candidate text.
 // The retained entry holds the SHA-256 digest and length of that text, so a
@@ -263,6 +278,7 @@ type decodedMatchCacheKey struct {
 	normalizedCore bool
 	cardOnly       bool
 	cardSource     bool
+	receiptCards   bool
 }
 
 // decodedMatchEntrySize is one retained entry's fixed storage: its key and
@@ -270,7 +286,11 @@ type decodedMatchCacheKey struct {
 var decodedMatchEntrySize = int(reflect.TypeFor[decodedMatchCacheKey]().Size() + reflect.TypeFor[[]TextDLPMatch]().Size())
 
 func (k decodedMatchKey) cacheKey() decodedMatchCacheKey {
-	return decodedMatchCacheKey{scanner: k.scanner, digest: sum256String(k.text), length: len(k.text), encoding: k.encoding, core: k.core, normalizedCore: k.normalizedCore, cardOnly: k.cardOnly, cardSource: k.cardSource}
+	return decodedMatchCacheKey{scanner: k.scanner, digest: sum256String(k.text), length: len(k.text), encoding: k.encoding, core: k.core, normalizedCore: k.normalizedCore, cardOnly: k.cardOnly, cardSource: k.cardSource, receiptCards: k.receiptCards}
+}
+
+func (k decodedMatchKey) shortKey() shortDecodedMatchKey {
+	return shortDecodedMatchKey(k)
 }
 
 func (k decodedMatchKey) match(normalized string, lowered *dlpLoweredBytes, memo *decodingMemo) []TextDLPMatch {
@@ -291,9 +311,21 @@ func (k decodedMatchKey) match(normalized string, lowered *dlpLoweredBytes, memo
 // each scan's own decodingMemo; an incomplete entry still marks every scan
 // that reads it. The same retention limits as one scan stop caching, never
 // decoding.
+type seedCleanSegKey struct {
+	seg            string
+	minWords       int
+	verifyChecksum bool
+}
+
 type sharedDecodes struct {
 	mu                  sync.Mutex
 	store               decodingMemo
+	receiptNormalized   map[string]string
+	receiptNormBytes    int
+	shortDecodedMatches map[shortDecodedMatchKey][]TextDLPMatch
+	shortDecodedBytes   int
+	seedCleanSeg        map[seedCleanSegKey]struct{}
+	seedCleanBytes      int
 	lowered             map[string]int
 	loweredValues       []dlpLoweredBytes
 	loweredBytes        int
@@ -320,6 +352,12 @@ func WithSharedDecodes(ctx context.Context) (context.Context, func()) {
 	// A caller may still hold a released context. Its immutable computations
 	// remain valid, but any entries it added belong to the old borrow.
 	shared.store.reset()
+	clear(shared.receiptNormalized)
+	shared.receiptNormBytes = 0
+	clear(shared.shortDecodedMatches)
+	shared.shortDecodedBytes = 0
+	clear(shared.seedCleanSeg)
+	shared.seedCleanBytes = 0
 	clear(shared.receiptGrammar)
 	shared.receiptGrammarBytes = 0
 	clear(shared.lowered)
@@ -331,6 +369,12 @@ func WithSharedDecodes(ctx context.Context) (context.Context, func()) {
 	return context.WithValue(ctx, sharedDecodesKey{}, shared), func() {
 		shared.mu.Lock()
 		shared.store.reset()
+		clear(shared.receiptNormalized)
+		shared.receiptNormBytes = 0
+		clear(shared.shortDecodedMatches)
+		shared.shortDecodedBytes = 0
+		clear(shared.seedCleanSeg)
+		shared.seedCleanBytes = 0
 		clear(shared.receiptGrammar)
 		shared.receiptGrammarBytes = 0
 		clear(shared.lowered)
@@ -412,28 +456,91 @@ func (s *sharedDecodes) matchDecoded(key decodedMatchKey, memo *decodingMemo) []
 	if key.core {
 		filter = key.scanner.core.dlpPreFilter
 	}
-	if filter.rejectsUnnormalizedLength(key.text) {
+	if (!key.receiptCards || key.core || filter.minimumRunes <= carddlp.MinDigits) && filter.rejectsUnnormalizedLength(key.text) {
 		return nil
+	}
+	origText := key.text
+	isReceipt := memo != nil && memo.receiptDecodes == s
+	normFor := func(t string) string {
+		if isReceipt {
+			return s.normalizeReceipt(t)
+		}
+		return s.normalize(t)
 	}
 	var normalized string
 	if key.core {
 		// Core matching consumes only normalized bytes. Configured matching
 		// also consumes key.text as source context, and retains its exact key.
-		normalized = s.normalize(key.text)
+		normalized = normFor(key.text)
 		key.text = normalized
 		key.normalizedCore = true
+	}
+	if isReceipt && len(key.text) <= maxShortDecodedMatchBytes {
+		sk := key.shortKey()
+		s.mu.Lock()
+		cached, ok := s.shortDecodedMatches[sk]
+		s.mu.Unlock()
+		if ok {
+			if isReceipt {
+				if normalized == "" {
+					normalized = normFor(origText)
+				}
+				if normalized != origText {
+					memo.reassemblyDerive(origText, normalized)
+				}
+			}
+			return slices.Clone(cached)
+		}
+		if !key.core {
+			normalized = normFor(origText)
+		}
+		if isReceipt && normalized != origText {
+			memo.reassemblyDerive(origText, normalized)
+		}
+		if !key.cardOnly && (!key.receiptCards || key.core || filter.minimumRunes <= carddlp.MinDigits) && !filter.admitsLength(normalized) {
+			s.retainShortDecodedMatches(sk, nil)
+			return nil
+		}
+		var lowered dlpLoweredBytes
+		if !key.cardOnly {
+			lowered = s.loweredFor(normalized)
+		}
+		if s.work != nil {
+			s.work.matchBytes.Add(uint64(len(normalized)))
+		}
+		var urlWork uint64
+		if memo != nil {
+			urlWork = memo.urlCardWork
+		}
+		matches := key.match(normalized, &lowered, memo)
+		if memo.terminalCanceled() || memo != nil && memo.urlCardWork != urlWork {
+			return slices.Clone(matches)
+		}
+		s.retainShortDecodedMatches(sk, matches)
+		return slices.Clone(matches)
 	}
 	cacheKey := key.cacheKey()
 	s.mu.Lock()
 	cached, ok := s.store.decodedMatches[cacheKey]
 	s.mu.Unlock()
 	if ok {
+		if isReceipt {
+			if normalized == "" {
+				normalized = normFor(origText)
+			}
+			if normalized != origText {
+				memo.reassemblyDerive(origText, normalized)
+			}
+		}
 		return slices.Clone(cached)
 	}
 	if !key.core {
-		normalized = s.normalize(key.text)
+		normalized = normFor(origText)
 	}
-	if !key.cardOnly && !filter.admitsLength(normalized) {
+	if isReceipt && normalized != origText {
+		memo.reassemblyDerive(origText, normalized)
+	}
+	if !key.cardOnly && (!key.receiptCards || key.core || filter.minimumRunes <= carddlp.MinDigits) && !filter.admitsLength(normalized) {
 		s.mu.Lock()
 		s.store.retainDecodedMatchesAt(cacheKey, nil)
 		s.mu.Unlock()
@@ -458,6 +565,84 @@ func (s *sharedDecodes) matchDecoded(key decodedMatchKey, memo *decodingMemo) []
 	s.store.retainDecodedMatchesAt(cacheKey, matches)
 	s.mu.Unlock()
 	return slices.Clone(matches)
+}
+
+func (s *sharedDecodes) normalizeReceipt(text string) string {
+	s.mu.Lock()
+	normalized, ok := s.receiptNormalized[text]
+	s.mu.Unlock()
+	if ok {
+		return normalized
+	}
+	normalized = normalize.ForDLP(text)
+	cost := len(text) + len(normalized) + 48
+	s.mu.Lock()
+	if existing, exists := s.receiptNormalized[text]; exists {
+		s.mu.Unlock()
+		return existing
+	}
+	if len(s.receiptNormalized) < maxDecodeCandidates*4 && cost <= maxDecodeTotalBytes-s.receiptNormBytes {
+		if s.receiptNormalized == nil {
+			s.receiptNormalized = make(map[string]string)
+		}
+		s.receiptNormalized[strings.Clone(text)] = normalized
+		s.receiptNormBytes += cost
+	}
+	s.mu.Unlock()
+	return normalized
+}
+
+func (s *sharedDecodes) retainShortDecodedMatches(sk shortDecodedMatchKey, matches []TextDLPMatch) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if _, ok := s.shortDecodedMatches[sk]; ok {
+		return
+	}
+	cost := len(sk.text) + len(sk.encoding) + 64 + cap(matches)*textDLPMatchSize
+	for _, match := range matches[:cap(matches)] {
+		cost += len(match.span.ViewLabel)
+	}
+	if len(s.shortDecodedMatches) >= maxDecodeCandidates*4 || cost > maxDecodeTotalBytes-s.shortDecodedBytes {
+		return
+	}
+	if s.shortDecodedMatches == nil {
+		s.shortDecodedMatches = make(map[shortDecodedMatchKey][]TextDLPMatch)
+	}
+	sk.text = strings.Clone(sk.text)
+	s.shortDecodedMatches[sk] = matches
+	s.shortDecodedBytes += cost
+}
+
+func (s *sharedDecodes) hasSeedCleanSeg(seg string, minWords int, verifyChecksum bool) bool {
+	if s == nil {
+		return false
+	}
+	s.mu.Lock()
+	_, ok := s.seedCleanSeg[seedCleanSegKey{seg: seg, minWords: minWords, verifyChecksum: verifyChecksum}]
+	s.mu.Unlock()
+	return ok
+}
+
+func (s *sharedDecodes) addSeedCleanSeg(seg string, minWords int, verifyChecksum bool) {
+	if s == nil || len(seg) > maxShortDecodedMatchBytes*4 {
+		return
+	}
+	key := seedCleanSegKey{seg: seg, minWords: minWords, verifyChecksum: verifyChecksum}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if _, ok := s.seedCleanSeg[key]; ok {
+		return
+	}
+	cost := len(seg) + 48
+	if len(s.seedCleanSeg) >= maxDecodeCandidates*4 || cost > maxDecodeTotalBytes-s.seedCleanBytes {
+		return
+	}
+	if s.seedCleanSeg == nil {
+		s.seedCleanSeg = make(map[seedCleanSegKey]struct{})
+	}
+	key.seg = strings.Clone(seg)
+	s.seedCleanSeg[key] = struct{}{}
+	s.seedCleanBytes += cost
 }
 
 var loweredViewSize = int(reflect.TypeFor[dlpLoweredBytes]().Size())
@@ -856,6 +1041,9 @@ func (m *decodingMemo) normalizeUntracked(text string) string {
 	if m.shared != nil {
 		return m.shared.normalize(text)
 	}
+	if m.receiptDecodes != nil {
+		return m.receiptDecodes.normalizeReceipt(text)
+	}
 	if normalized, ok := m.normalized[text]; ok {
 		return normalized
 	}
@@ -974,6 +1162,10 @@ func (m *decodingMemo) matchDecodedKeyWithNormalization(key decodedMatchKey, run
 	}
 	if m.shared != nil {
 		return m.shared.matchDecoded(key, m)
+	}
+	if m.receiptDecodes != nil {
+		key.receiptCards = m.receiptCards
+		return m.receiptDecodes.matchDecoded(key, m)
 	}
 	cacheKey := key.cacheKey()
 	if cached, ok := m.decodedMatches[cacheKey]; ok {

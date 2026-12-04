@@ -60,8 +60,11 @@ type StreamWriterOptions struct {
 	idleFlushDelay *time.Duration
 	// Detector must support concurrent calls when content scanning is enabled.
 	Detector receiptcontent.Detector
-	Clock    func() time.Time
-	Random   io.Reader
+	// CleanCache supplies the detector and exact clean-subsequence reuse.
+	// It cannot be supplied together with Detector.
+	CleanCache *receiptcontent.CachedDetector
+	Clock      func() time.Time
+	Random     io.Reader
 
 	// CreateTempFile creates a new file in dir, as os.CreateTemp does.
 	// A nil factory uses the local filesystem directly.
@@ -87,6 +90,7 @@ type StreamWriter struct {
 	gate          chan struct{}
 	scanSlots     chan struct{}
 	detector      receiptcontent.Detector
+	cleanCache    *receiptcontent.CachedDetector
 	open          StreamOpen
 	signer        string
 	now           func() time.Time
@@ -150,8 +154,15 @@ func openStreamWriter(ctx context.Context, opts StreamWriterOptions, storage wri
 	if !key.Equal(opts.SigningKey) {
 		return nil, errors.New("receipt signing key does not match its public key")
 	}
-	if opts.Coverage.ContentScan && opts.Detector == nil {
+	if opts.Coverage.ContentScan && opts.Detector == nil && opts.CleanCache == nil {
 		return nil, errors.New("receipt content scanning requires a detector")
+	}
+	if opts.Detector != nil && opts.CleanCache != nil {
+		return nil, errors.New("receipt detector and clean cache are mutually exclusive")
+	}
+	detector := opts.Detector
+	if detector == nil && opts.CleanCache != nil {
+		detector = opts.CleanCache.Detect
 	}
 	dir, err := filepath.Abs(opts.Dir)
 	if err != nil {
@@ -177,7 +188,7 @@ func openStreamWriter(ctx context.Context, opts StreamWriterOptions, storage wri
 	w := &StreamWriter{
 		dir: dir, key: key, signer: Digest(public), lock: lock, storage: storage,
 		scanSlots: make(chan struct{}, runtime.GOMAXPROCS(0)),
-		gate:      make(chan struct{}, 1), detector: opts.Detector, holds: make(map[string]string),
+		gate:      make(chan struct{}, 1), detector: detector, cleanCache: opts.CleanCache, holds: make(map[string]string),
 		now: opts.Clock, random: opts.Random, fileBytes: writerFileBytes,
 		idleFlushDelay:     defaultIdleFlushDelay,
 		onDelayedSyncError: opts.OnDelayedSyncError, onFatalError: opts.OnFatalError,

@@ -82,7 +82,13 @@ func VisitCorroborated(text string, yield func(Candidate) bool) bool {
 // traffic-grammar card written inside it still stands. Returned offsets refer
 // to the ForCardText-normalized view.
 func VisitStrict(text string, yield func(Candidate) bool) bool {
-	text = normalize.ForCardText(text)
+	return VisitStrictNormalized(normalize.ForCardText(text), yield)
+}
+
+// VisitStrictNormalized runs the strict card screen on text exactly as given.
+// ForCardText is not idempotent (a confusable can map to a letter that the next
+// pass folds again), so callers that must match VisitStrict use VisitStrict.
+func VisitStrictNormalized(text string, yield func(Candidate) bool) bool {
 	digits := 0
 	for i := 0; i < len(text) && digits < MinDigits; i++ {
 		if digit(text[i]) {

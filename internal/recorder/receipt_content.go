@@ -34,7 +34,13 @@ func (r *Recorder) ReceiptDetector() receiptcontent.Detector {
 	if r == nil || r.nop || !r.cfg.Redact {
 		return nil
 	}
-	return r.contentDetector
+	if r.contentDetector != nil {
+		return r.contentDetector
+	}
+	if r.contentCache != nil {
+		return r.contentCache.Detect
+	}
+	return nil
 }
 
 // ScanReceiptContent projects detail with the producer's registered schema
@@ -89,7 +95,12 @@ func (r *Recorder) ScanReceiptContent(ctx context.Context, p *receiptcontent.Pro
 	if err != nil {
 		return receiptcontent.Report{}, nil, err
 	}
-	rep, err := receiptcontent.Scan(ctx, det, proj)
+	var rep receiptcontent.Report
+	if r.contentDetector == nil && r.contentCache != nil {
+		rep, err = r.contentCache.Scan(ctx, proj)
+	} else {
+		rep, err = receiptcontent.Scan(ctx, det, proj)
+	}
 	if ctxErr := ctx.Err(); ctxErr != nil {
 		switch {
 		case errors.Is(err, scanner.ErrTextDLPIncomplete):
