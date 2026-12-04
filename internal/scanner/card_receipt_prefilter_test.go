@@ -4,7 +4,6 @@
 package scanner
 
 import (
-	"math/rand"
 	"strings"
 	"testing"
 
@@ -45,11 +44,11 @@ func TestStrictReceiptCardScreenMatchesNormalizedFloor(t *testing.T) {
 		"0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "4019", "3622", " ", "-", ".", "a", "x", "\x01", "\u200b", "\u00a0",
 		"４", "０", "٤", `4`, `"c":"`, `"}`, "{", "[", "]", "\n", "=", "_",
 	}
-	r := rand.New(rand.NewSource(482)) //nolint:gosec // deterministic test input, not security randomness
+	r := newTestRand(482)
 	for range 20000 {
 		var b strings.Builder
-		for n := 1 + r.Intn(24); n > 0; n-- {
-			b.WriteString(pieces[r.Intn(len(pieces))])
+		for n := 1 + r.IntN(24); n > 0; n-- {
+			b.WriteString(pieces[r.IntN(len(pieces))])
 		}
 		check(t, b.String())
 	}

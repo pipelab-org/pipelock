@@ -7,7 +7,6 @@ import (
 	"encoding/base32"
 	"encoding/base64"
 	"encoding/hex"
-	"math/rand"
 	"reflect"
 	"strings"
 	"testing"
@@ -44,27 +43,27 @@ func TestDR482AssembledPredecodeRandomDifferential(t *testing.T) {
 		hex.EncodeToString, base32.StdEncoding.EncodeToString,
 	}
 	alphabet := "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789"
-	r := rand.New(rand.NewSource(482)) //nolint:gosec // deterministic test input, not security randomness
+	r := newTestRand(482)
 	noise := func(n int) string {
 		var b strings.Builder
 		for range n {
-			b.WriteByte(alphabet[r.Intn(len(alphabet))])
+			b.WriteByte(alphabet[r.IntN(len(alphabet))])
 		}
 		return b.String()
 	}
 
 	var inputs []string
 	for range 1500 {
-		secret := secrets[r.Intn(len(secrets))]
-		encoded := encoders[r.Intn(len(encoders))]([]byte(secret))
-		if r.Intn(3) == 0 {
-			encoded = encoders[r.Intn(len(encoders))]([]byte(encoded))
+		secret := secrets[r.IntN(len(secrets))]
+		encoded := encoders[r.IntN(len(encoders))]([]byte(secret))
+		if r.IntN(3) == 0 {
+			encoded = encoders[r.IntN(len(encoders))]([]byte(encoded))
 		}
-		cut := r.Intn(len(encoded) + 1)
-		pad := []string{"", " ", "-", ".", "/", "="}[r.Intn(6)]
-		text := noise(r.Intn(160)) + pad + encoded[:cut] + pad + encoded[cut:] + pad + noise(r.Intn(80))
-		if r.Intn(6) == 0 {
-			text = text[:r.Intn(len(text))]
+		cut := r.IntN(len(encoded) + 1)
+		pad := []string{"", " ", "-", ".", "/", "="}[r.IntN(6)]
+		text := noise(r.IntN(160)) + pad + encoded[:cut] + pad + encoded[cut:] + pad + noise(r.IntN(80))
+		if r.IntN(6) == 0 {
+			text = text[:r.IntN(len(text))]
 		}
 		inputs = append(inputs, text)
 	}
