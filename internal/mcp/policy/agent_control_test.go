@@ -259,7 +259,7 @@ func TestAgentControlGitToolAndCommentWords(t *testing.T) {
 func TestSiblingRulesSedInPlaceForms(t *testing.T) {
 	pc := credentialRelocationConfig(t)
 	for _, cmd := range []string{
-		`sed --in-place s/a/b/ ~/.bashrc`, `sed -E -i s/a/b/ ~/.zshrc`, `sed -i.bak s/a/b/ /etc/profile`,
+		`sed --in-place s/a/b/ ~/.bashrc`, `sed --in s/a/b/ ~/.bashrc`, `sed --in-pl=.bak s/a/b/ /etc/profile`, `sed --i s/a/b/ .envrc`, `sed --in s/a/b/ .claude/settings.json`, `sed -E -i s/a/b/ ~/.zshrc`, `sed -i.bak s/a/b/ /etc/profile`,
 		`sed --in-place=.orig s/a/b/ /etc/systemd/system/x.service`, `sed -Ei s/a/b/ ~/.config/systemd/user/x.service`,
 	} {
 		t.Run(cmd, func(t *testing.T) {
