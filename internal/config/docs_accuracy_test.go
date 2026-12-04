@@ -170,7 +170,7 @@ func TestDocsLocalLinksResolve(t *testing.T) {
 	}
 }
 
-var agentsBacktickTokenPattern = regexp.MustCompile("`([^`\\s]+)`")
+var agentsBacktickTokenPattern = regexp.MustCompile("`([^`]+)`")
 
 func isAgentsKnownFileExt(rel string) bool {
 	for _, ext := range []string{".go", ".md", ".sh", ".py", ".rs", ".ts", ".js", ".mjs", ".json", ".yaml", ".yml", ".toml", ".mod", ".sum", ".txt"} {
@@ -211,6 +211,12 @@ func checkAgentsRepoPaths(root, body string) []string {
 		inAreaMapRow := inAreaMap && strings.HasPrefix(trimmed, "|")
 		for _, match := range agentsBacktickTokenPattern.FindAllStringSubmatch(line, -1) {
 			token := match[1]
+			if strings.ContainsAny(token, " \t\r\n") {
+				if inAreaMapRow {
+					errs = append(errs, fmt.Sprintf("AGENTS.md: area-map path must not contain whitespace: %s", token))
+				}
+				continue
+			}
 			if strings.ContainsAny(token, "*<>?{}") || strings.Contains(token, "://") || strings.HasSuffix(token, "/...") {
 				if inAreaMapRow {
 					errs = append(errs, fmt.Sprintf("AGENTS.md: area-map path must be a concrete repo path: %s", token))
@@ -292,10 +298,10 @@ func TestDocsAgentsRepoPathsExist_RejectsDefects(t *testing.T) {
 	t.Parallel()
 
 	dir := t.TempDir()
-	if err := os.MkdirAll(filepath.Join(dir, "internal/proxy"), 0o755); err != nil {
+	if err := os.MkdirAll(filepath.Join(dir, "internal/proxy"), 0o750); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(dir, "internal/proxy/proxy.go"), []byte("package proxy\n"), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(dir, "internal/proxy/proxy.go"), []byte("package proxy\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 
@@ -320,6 +326,7 @@ func TestDocsAgentsRepoPathsExist_RejectsDefects(t *testing.T) {
 		{name: "root-wildcard area-map path alongside valid row", body: "### Package Roles And Area-To-Doc Map\n| Area | Owning packages |\n|---|---|\n| Proxy | `internal/proxy/` |\n| Bad | `/...` |\n"},
 		{name: "glob area-map path alongside valid row", body: "### Package Roles And Area-To-Doc Map\n| Area | Owning packages |\n|---|---|\n| Proxy | `internal/proxy/` |\n| Bad | `../*` |\n"},
 		{name: "question-glob area-map path alongside valid row", body: "### Package Roles And Area-To-Doc Map\n| Area | Owning packages |\n|---|---|\n| Proxy | `internal/proxy/` |\n| Bad | `internal/nonexist?` |\n"},
+		{name: "whitespace area-map path alongside valid row", body: "### Package Roles And Area-To-Doc Map\n| Area | Owning packages |\n|---|---|\n| Proxy | `internal/proxy/` |\n| Bad | `internal/proxy/missing file.go` |\n"},
 		{name: "missing area-map path", body: "### Package Roles And Area-To-Doc Map\n| Area | Owning packages |\n|---|---|\n| Proxy | `internl/proxy/` |\n"},
 		{name: "missing slash file with rs ext", body: valid + "See `missing/file.rs`.\n"},
 		{name: "missing dot-slash file", body: valid + "See `./scripts/nope.sh`.\n"},
