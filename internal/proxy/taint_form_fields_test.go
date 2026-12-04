@@ -337,6 +337,9 @@ func TestTaintFormFieldsBracketAliases(t *testing.T) {
 		if taintOverrideFormFieldsMatch(nestedFields, "grant%5Btype%5D=refresh_token&%5Bgrant%5Dsuffix%5Btype%5D=password") {
 			t.Fatal("qs bracket-suffix alias overwrite matched")
 		}
+		if taintOverrideFormFieldsMatch(nestedFields, "grant%5Btype%5D=refresh_token&%5Bgrant%5Dsuffix%5B%5Btype%5D%5D=password") {
+			t.Fatal("qs nested-open bracket-suffix alias overwrite matched")
+		}
 	})
 }
 

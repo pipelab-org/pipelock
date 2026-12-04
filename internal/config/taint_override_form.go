@@ -109,6 +109,9 @@ func taintFormQSAlias(key string) string {
 		rest := key[openIdx+1:]
 		closeIdx := strings.IndexByte(rest, ']')
 		if closeIdx < 0 {
+			if lastOpen := strings.LastIndexByte(rest, '['); lastOpen >= 0 {
+				rest = rest[lastOpen+1:]
+			}
 			if path.Len() == 0 {
 				path.WriteString(rest)
 			} else {
@@ -117,6 +120,9 @@ func taintFormQSAlias(key string) string {
 			break
 		}
 		seg := rest[:closeIdx]
+		if nestedOpen := strings.LastIndexByte(seg, '['); nestedOpen >= 0 {
+			seg = seg[nestedOpen+1:]
+		}
 		if path.Len() == 0 {
 			path.WriteString(seg)
 		} else if seg == "" {
