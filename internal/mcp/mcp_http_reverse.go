@@ -3435,6 +3435,14 @@ func validMCPRoutingHeader(values []string) bool {
 	return validVisibleSingletonHeader(values, 8192)
 }
 
+// MatchesHTTPRoutingHeaders checks whether present routing headers have valid
+// syntax and agree with the parsed JSON-RPC method and routing name.
+func (frame MCPFrame) MatchesHTTPRoutingHeaders(headers http.Header) bool {
+	return validMCPRoutingHeader(headers.Values(listenerMCPMethod)) &&
+		validMCPRoutingHeader(headers.Values(listenerMCPName)) &&
+		routingHeaderMatchesFrame(headers, frame)
+}
+
 // routingHeaderMatchesFrame reports whether the client's routing headers agree
 // with the JSON-RPC body Pipelock scanned. Disagreement means Pipelock applies
 // policy to one call while the upstream routes another, so it is refused rather

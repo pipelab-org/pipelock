@@ -483,6 +483,9 @@ func evaluateHTTPActionTaintWithRequest(cfg *config.Config, rec session.Recorder
 			HasUserinfo: parsedURL.User != nil,
 		})
 		decision.ActionClass = classified.Class
+		if cfg.Taint.MatchesMCPHTTPEndpoint(parsedURL) {
+			decision.ActionClass = session.ActionClassPublish
+		}
 		decision.Sensitivity = classified.Sensitivity
 		decision.ActionRef = httpActionRef(decision.ActionClass, method, parsedURL)
 		classifiedConfident = classified.Confident
@@ -807,6 +810,8 @@ func releaseTaintDecision(admitted, after taintDecision) taintDecision {
 	if after.Result.Decision == session.PolicyAllow && admitted.Result.Reason != session.TaskApprovalGranted {
 		released.Result = after.Result
 		released.Authority = after.Authority
+		released.ActionClass = after.ActionClass
+		released.Sensitivity = after.Sensitivity
 		released.ActionRef = after.ActionRef
 		released.AfterHostileRef = after.AfterHostileRef
 		released.AfterHostileOverride = after.AfterHostileOverride
@@ -827,7 +832,11 @@ func (p *Proxy) afterHostileOverrideCurrent(d taintDecision) bool {
 	if canonicalRef == "" {
 		canonicalRef = d.ActionRef
 	}
-	return matchAfterHostileHTTPAction(cfg, canonicalRef, d.ActionRef, time.Now())
+	now := time.Now()
+	if strings.HasPrefix(canonicalRef, "mcp:") {
+		return cfg.Taint.AllowsActionAfterHostile(canonicalRef, now)
+	}
+	return matchAfterHostileHTTPAction(cfg, canonicalRef, d.ActionRef, now)
 }
 
 func (d taintDecision) auditDecision() audit.TaintDecision {

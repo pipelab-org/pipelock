@@ -7,6 +7,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"io"
+	"math"
 	"mime"
 	"net/http"
 	"net/url"
@@ -46,7 +47,7 @@ func shouldBufferBodyForMCPHTTPTaint(cfg *config.Config, req *http.Request) bool
 	if cfg == nil || !cfg.Taint.Enabled || len(cfg.Taint.MCPHTTPEndpoints) == 0 || req == nil || req.URL == nil {
 		return false
 	}
-	if !strings.EqualFold(req.Method, http.MethodPost) || req.URL.User != nil {
+	if req.Method != http.MethodPost || req.URL.User != nil {
 		return false
 	}
 	if !cfg.Taint.MatchesMCPHTTPEndpoint(req.URL) {
@@ -67,7 +68,11 @@ func bufferBoundedRequestBody(req *http.Request, maxBytes int) ([]byte, bool) {
 		return nil, false
 	}
 	orig := req.Body
-	body, err := io.ReadAll(io.LimitReader(orig, int64(maxBytes)+1))
+	limit := int64(maxBytes)
+	if limit < math.MaxInt64 {
+		limit++
+	}
+	body, err := io.ReadAll(io.LimitReader(orig, limit))
 	if err != nil || len(body) > maxBytes {
 		req.Body = struct {
 			io.Reader
@@ -102,10 +107,8 @@ func mcpHTTPRecheckConfig(snapshot, live *config.Config, target *url.URL) *confi
 
 func hasHTTPMethodOverrideHeader(h http.Header) bool {
 	for _, name := range []string{"X-HTTP-Method-Override", "X-Method-Override", "X-HTTP-Method"} {
-		for _, v := range h.Values(name) {
-			if strings.TrimSpace(v) != "" {
-				return true
-			}
+		if len(h.Values(name)) > 0 {
+			return true
 		}
 	}
 	return false
@@ -148,8 +151,12 @@ func classifyMCPHTTPRequest(
 	if automaticRedirect || len(body) == 0 || !shouldBufferBodyForMCPHTTPTaint(cfg, req) {
 		return mcpHTTPClassification{}, false
 	}
+	if len(body) > cfg.RequestBodyScanning.MaxBodyBytes {
+		return mcpHTTPClassification{}, false
+	}
 	frame := mcp.ParseMCPFrame(body)
-	if frame.ParseErr != nil || frame.KeyValidationErr != nil || frame.IsBatch || frame.Method == "" {
+	if frame.ParseErr != nil || frame.KeyValidationErr != nil || frame.IsBatch || frame.Method == "" ||
+		!frame.MatchesHTTPRoutingHeaders(req.Header) {
 		return mcpHTTPClassification{}, false
 	}
 	var env struct {
@@ -290,11 +297,11 @@ func classifyMCPHTTPRequest(
 
 func hasEmptyOrAbsentMCPParams(raw json.RawMessage) bool {
 	trimmed := bytes.TrimSpace(raw)
-	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+	if len(trimmed) == 0 {
 		return true
 	}
 	var obj map[string]json.RawMessage
-	if err := json.Unmarshal(trimmed, &obj); err != nil {
+	if err := json.Unmarshal(trimmed, &obj); err != nil || obj == nil {
 		return false
 	}
 	return len(obj) == 0
@@ -302,19 +309,19 @@ func hasEmptyOrAbsentMCPParams(raw json.RawMessage) bool {
 
 func hasCursorOnlyMCPParams(raw json.RawMessage) bool {
 	trimmed := bytes.TrimSpace(raw)
-	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+	if len(trimmed) == 0 {
 		return true
 	}
 	var obj map[string]json.RawMessage
-	if err := json.Unmarshal(trimmed, &obj); err != nil {
+	if err := json.Unmarshal(trimmed, &obj); err != nil || obj == nil {
 		return false
 	}
 	for k, v := range obj {
 		if k != "cursor" {
 			return false
 		}
-		var cursor string
-		if err := json.Unmarshal(v, &cursor); err != nil {
+		var cursor *string
+		if err := json.Unmarshal(v, &cursor); err != nil || cursor == nil {
 			return false
 		}
 	}

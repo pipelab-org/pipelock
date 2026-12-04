@@ -8,6 +8,7 @@ import (
 	"context"
 	"crypto/rand"
 	"io"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -67,7 +68,7 @@ func TestEvaluateHTTPRequestTaintMCPHTTPEndpoints(t *testing.T) {
 			for _, tc := range bodies {
 				t.Run(level.String()+"/"+tc.name, func(t *testing.T) {
 					rec := taintSession(level)
-					req := newMCPHTTPTestRequest(t, endpoint+"?mode=cli&readonly=true", tc.body)
+					req := newMCPHTTPTestRequest(t, endpoint, tc.body)
 					got := evaluateHTTPRequestTaint(cfg, rec, req, []byte(tc.body), &forwardTaskAction{subject: "forward:test"}, false)
 					if got.Result.Decision != session.PolicyAllow {
 						t.Fatalf("expected PolicyAllow, got %s (%s)", got.Result.Decision, got.Result.Reason)
@@ -77,6 +78,16 @@ func TestEvaluateHTTPRequestTaintMCPHTTPEndpoints(t *testing.T) {
 					}
 				})
 			}
+		}
+	})
+
+	t.Run("tools/list with matching routing metadata", func(t *testing.T) {
+		const body = `{"jsonrpc":"2.0","id":1,"method":"tools/list"}`
+		req := newMCPHTTPTestRequest(t, endpoint, body)
+		req.Header.Set("Mcp-Method", "tools/list")
+		got := evaluateHTTPRequestTaint(cfg, taintSession(session.TaintExternalUntrusted), req, []byte(body), &forwardTaskAction{subject: "forward:test"}, false)
+		if got.ActionClass != session.ActionClassRead || got.Result.Decision != session.PolicyAllow {
+			t.Fatalf("class=%s decision=%s, want read allow", got.ActionClass, got.Result.Decision)
 		}
 	})
 
@@ -171,6 +182,19 @@ func TestEvaluateHTTPRequestTaintMCPHTTPEndpoints(t *testing.T) {
 				name: "unconfigured endpoint",
 				mutate: func() (*http.Request, []byte, bool) {
 					return newMCPHTTPTestRequest(t, "https://other.vendor.example/mcp", validBody), []byte(validBody), false
+				},
+			},
+			{
+				name: "bodyless GET to MCP endpoint",
+				mutate: func() (*http.Request, []byte, bool) {
+					req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, endpoint, nil)
+					return req, nil, false
+				},
+			},
+			{
+				name: "endpoint URL query does not match",
+				mutate: func() (*http.Request, []byte, bool) {
+					return newMCPHTTPTestRequest(t, endpoint+"?mode=cli", validBody), []byte(validBody), false
 				},
 			},
 			{
@@ -289,6 +313,28 @@ func TestEvaluateHTTPRequestTaintMCPHTTPEndpoints(t *testing.T) {
 				},
 			},
 			{
+				name: "tools/list with null params",
+				mutate: func() (*http.Request, []byte, bool) {
+					b := `{"jsonrpc":"2.0","id":1,"method":"tools/list","params":null}`
+					return newMCPHTTPTestRequest(t, endpoint, b), []byte(b), false
+				},
+			},
+			{
+				name: "empty MCP method metadata",
+				mutate: func() (*http.Request, []byte, bool) {
+					req := newMCPHTTPTestRequest(t, endpoint, validBody)
+					req.Header.Set("Mcp-Method", "")
+					return req, []byte(validBody), false
+				},
+			},
+			{
+				name: "tools/list with null cursor",
+				mutate: func() (*http.Request, []byte, bool) {
+					b := `{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{"cursor":null}}`
+					return newMCPHTTPTestRequest(t, endpoint, b), []byte(b), false
+				},
+			},
+			{
 				name: "tools/call with unknown tool name",
 				mutate: func() (*http.Request, []byte, bool) {
 					b := `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"opaque_vendor_action","arguments":{"id":"42"}}}`
@@ -310,6 +356,32 @@ func TestEvaluateHTTPRequestTaintMCPHTTPEndpoints(t *testing.T) {
 			})
 		}
 	})
+}
+
+func TestMCPHTTPAfterHostileRecheckUsesExactReference(t *testing.T) {
+	p := &Proxy{}
+	cfg := config.Defaults()
+	cfg.Taint.Enabled = true
+	cfg.Taint.TrustOverrides = []config.TaintTrustOverride{{
+		Scope:        "action",
+		ActionMatch:  "mcp:read_file:/tmp/document",
+		AfterHostile: true,
+		ExpiresAt:    time.Now().Add(time.Hour),
+	}}
+	p.cfgPtr.Store(cfg)
+
+	decision := taintDecision{
+		ActionRef:            "mcp:read_file:/tmp/document",
+		AfterHostileOverride: true,
+		AfterHostileRef:      "mcp:read_file:/tmp/Document",
+	}
+	if p.afterHostileOverrideCurrent(decision) {
+		t.Fatal("an override for a different case-sensitive resource must not authorize release")
+	}
+	decision.AfterHostileRef = decision.ActionRef
+	if !p.afterHostileOverrideCurrent(decision) {
+		t.Fatal("the exact, unexpired override should authorize release")
+	}
 }
 
 func TestForwardProxyMCPHTTPEndpointsTaint(t *testing.T) {
@@ -514,6 +586,7 @@ func TestBufferBoundedRequestBodyPreservesOversizedBody(t *testing.T) {
 		wantOK   bool
 	}{
 		{"fits", len(payload), true},
+		{"maximum configured bound", math.MaxInt, true},
 		{"oversized", len(payload) - 1, false},
 		{"unbounded", 0, false},
 	} {

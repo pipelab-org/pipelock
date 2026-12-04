@@ -14,9 +14,8 @@ import (
 
 // MatchesMCPHTTPEndpoint reports whether parsedURL targets a configured
 // remote Streamable HTTP MCP endpoint. Matching normalizes scheme, host, and
-// default ports (:443 for https, :80 for http), requires an exact clean path,
-// and ignores request query parameters. Requests with userinfo or non-clean
-// paths never match.
+// default ports (:443 for https, :80 for http) and requires an exact clean
+// path without a query, fragment, or userinfo.
 func (c TaintConfig) MatchesMCPHTTPEndpoint(parsedURL *url.URL) bool {
 	if parsedURL == nil || parsedURL.User != nil || len(c.MCPHTTPEndpoints) == 0 {
 		return false
@@ -43,7 +42,7 @@ func validateMCPHTTPEndpoints(endpoints []string) error {
 			return fmt.Errorf("%s: %w", field, err)
 		}
 		if _, dup := seen[canonical]; dup {
-			return fmt.Errorf("%s %q duplicates an earlier MCP HTTP endpoint", field, raw)
+			return fmt.Errorf("%s duplicates an earlier MCP HTTP endpoint", field)
 		}
 		seen[canonical] = struct{}{}
 	}
@@ -55,38 +54,38 @@ func canonicalMCPHTTPEndpoint(raw string) (string, error) {
 		return "", fmt.Errorf("endpoint URL must be non-empty without leading or trailing whitespace")
 	}
 	if strings.Contains(raw, "*") {
-		return "", fmt.Errorf("endpoint URL %q must not contain wildcards", raw)
+		return "", fmt.Errorf("endpoint URL must not contain wildcards")
 	}
 	if strings.Contains(raw, "?") {
-		return "", fmt.Errorf("endpoint URL %q must not include a query string", raw)
+		return "", fmt.Errorf("endpoint URL must not include a query string")
 	}
 	if strings.Contains(raw, "#") {
-		return "", fmt.Errorf("endpoint URL %q must not include a fragment", raw)
+		return "", fmt.Errorf("endpoint URL must not include a fragment")
 	}
 	parsed, err := url.Parse(raw)
 	if err != nil {
-		return "", fmt.Errorf("invalid endpoint URL %q: %w", raw, err)
+		return "", fmt.Errorf("invalid endpoint URL syntax")
 	}
 	if parsed.User != nil {
-		return "", fmt.Errorf("endpoint URL %q must not include userinfo", raw)
+		return "", fmt.Errorf("endpoint URL must not include userinfo")
 	}
 	scheme := strings.ToLower(parsed.Scheme)
 	if scheme != "http" && scheme != "https" {
-		return "", fmt.Errorf("endpoint URL %q must use http or https scheme", raw)
+		return "", fmt.Errorf("endpoint URL must use http or https scheme")
 	}
 	host, err := canonicalMCPHTTPHost(scheme, parsed)
 	if err != nil {
-		return "", fmt.Errorf("endpoint URL %q: %w", raw, err)
+		return "", fmt.Errorf("endpoint URL: %w", err)
 	}
 	escapedPath := parsed.EscapedPath()
 	if !isCleanMCPHTTPEndpointPath(escapedPath) {
-		return "", fmt.Errorf("endpoint URL %q must specify a clean path starting with /", raw)
+		return "", fmt.Errorf("endpoint URL must specify a clean path starting with /")
 	}
 	return scheme + "://" + host + escapedPath, nil
 }
 
 func canonicalMCPHTTPRequestTarget(parsed *url.URL) (string, bool) {
-	if parsed == nil || parsed.User != nil {
+	if parsed == nil || parsed.User != nil || parsed.Opaque != "" || parsed.RawQuery != "" || parsed.ForceQuery || parsed.Fragment != "" {
 		return "", false
 	}
 	scheme := strings.ToLower(parsed.Scheme)
@@ -107,13 +106,13 @@ func canonicalMCPHTTPRequestTarget(parsed *url.URL) (string, bool) {
 func canonicalMCPHTTPHost(scheme string, parsed *url.URL) (string, error) {
 	hostname := strings.ToLower(parsed.Hostname())
 	if hostname == "" || strings.HasSuffix(hostname, ".") || strings.ContainsAny(hostname, " \t\r\n/\\*") {
-		return "", fmt.Errorf("invalid host %q", parsed.Host)
+		return "", fmt.Errorf("invalid host")
 	}
 	port := parsed.Port()
 	if port != "" {
 		portNum, err := strconv.Atoi(port)
 		if err != nil || portNum < 1 || portNum > 65535 {
-			return "", fmt.Errorf("invalid port %q", port)
+			return "", fmt.Errorf("invalid port")
 		}
 		if (scheme == "https" && port == "443") || (scheme == "http" && port == "80") {
 			port = ""
@@ -143,31 +142,23 @@ func isCleanMCPHTTPEndpointPath(escapedPath string) bool {
 	return true
 }
 
-func mcpHTTPEndpointsAdded(oldEndpoints, newEndpoints []string) []string {
-	existing := make(map[string]struct{}, len(oldEndpoints))
+func countAddedMCPHTTPEndpoints(oldEndpoints, newEndpoints []string) int {
+	seen := make(map[string]struct{}, len(oldEndpoints)+len(newEndpoints))
 	for _, raw := range oldEndpoints {
 		if canonical, err := canonicalMCPHTTPEndpoint(raw); err == nil {
-			existing[canonical] = struct{}{}
+			seen[canonical] = struct{}{}
 		}
 	}
-	var added []string
-	seenAdded := make(map[string]struct{}, len(newEndpoints))
+	added := 0
 	for _, raw := range newEndpoints {
 		canonical, err := canonicalMCPHTTPEndpoint(raw)
 		if err != nil {
-			canonical = strings.TrimSpace(raw)
-		}
-		if canonical == "" {
 			continue
 		}
-		if _, ok := existing[canonical]; ok {
-			continue
+		if _, ok := seen[canonical]; !ok {
+			seen[canonical] = struct{}{}
+			added++
 		}
-		if _, dup := seenAdded[canonical]; dup {
-			continue
-		}
-		seenAdded[canonical] = struct{}{}
-		added = append(added, canonical)
 	}
 	return added
 }

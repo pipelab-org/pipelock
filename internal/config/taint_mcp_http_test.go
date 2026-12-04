@@ -58,6 +58,27 @@ func TestValidateTaintMCPHTTPEndpoints(t *testing.T) {
 		})
 	}
 
+	t.Run("invalid endpoint values omitted from diagnostics", func(t *testing.T) {
+		const privateValue = "endpoint-test-secret"
+		endpoints := []string{
+			"https://user:" + privateValue + "@mcp.vendor.example/mcp",
+			"https://mcp.vendor.example/mcp?token=" + privateValue,
+			"https://mcp.vendor.example/mcp#" + privateValue,
+			"https://user:" + privateValue + "@[invalid/mcp",
+		}
+		for i, endpoint := range endpoints {
+			cfg := Defaults()
+			cfg.Taint.MCPHTTPEndpoints = []string{endpoint}
+			err := cfg.Validate()
+			if err == nil || !strings.Contains(err.Error(), "taint.mcp_http_endpoints[0]") {
+				t.Fatalf("case %d must report the invalid config field", i)
+			}
+			if strings.Contains(err.Error(), privateValue) {
+				t.Fatalf("case %d exposes the endpoint value", i)
+			}
+		}
+	})
+
 	t.Run("duplicate canonical endpoints rejected", func(t *testing.T) {
 		cfg := Defaults()
 		cfg.Taint.MCPHTTPEndpoints = []string{
@@ -87,7 +108,9 @@ func TestTaintConfigMatchesMCPHTTPEndpoint(t *testing.T) {
 		{"exact match", "https://mcp.vendor.example/mcp", true},
 		{"explicit default https port", "https://mcp.vendor.example:443/mcp", true},
 		{"uppercase host and scheme", "HTTPS://MCP.VENDOR.EXAMPLE/mcp", true},
-		{"incoming query params allowed", "https://mcp.vendor.example/mcp?mode=cli&readonly=true", true},
+		{"query mismatch", "https://mcp.vendor.example/mcp?mode=cli&readonly=true", false},
+		{"empty query mismatch", "https://mcp.vendor.example/mcp?", false},
+		{"fragment mismatch", "https://mcp.vendor.example/mcp#fragment", false},
 		{"non-default port match", "https://relay.internal.example:8443/v1/mcp", true},
 		{"non-default port mismatch", "https://relay.internal.example/v1/mcp", false},
 		{"explicit default http port", "http://mcp.local.example/mcp", true},
@@ -135,15 +158,19 @@ func TestTaintMCPHTTPEndpointsCloneAndReloadWarnings(t *testing.T) {
 	// Adding a new endpoint should warn.
 	addedCfg := oldCfg.Clone()
 	addedCfg.Taint.MCPHTTPEndpoints = append(slices.Clone(oldCfg.Taint.MCPHTTPEndpoints), "https://relay.internal.example/mcp")
-	warnings = ValidateReload(oldCfg, addedCfg)
-	found := false
-	for _, w := range warnings {
-		if w.Field == "taint.mcp_http_endpoints" && strings.Contains(w.Message, "https://relay.internal.example/mcp") {
-			found = true
+	for _, previouslyEnabled := range []bool{false, true} {
+		old := oldCfg.Clone()
+		old.Taint.Enabled = previouslyEnabled
+		warnings := ValidateReload(old, addedCfg)
+		found := false
+		for _, w := range warnings {
+			if w.Field == "taint.mcp_http_endpoints" && strings.Contains(w.Message, "added 1 ") {
+				found = true
+			}
 		}
-	}
-	if !found {
-		t.Fatalf("expected reload warning for added taint.mcp_http_endpoints, got: %+v", warnings)
+		if !found {
+			t.Fatalf("expected reload warning with old taint.enabled=%v, got: %+v", previouslyEnabled, warnings)
+		}
 	}
 }
 
