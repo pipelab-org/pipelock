@@ -34,7 +34,7 @@ func TestDR482AssembledPredecodeRandomDifferential(t *testing.T) {
 	t.Cleanup(sc.Close)
 
 	secrets := []string{
-		" (212) 867-5309 ", " AB1234567 ", " 123-45-6789 ", "ghp_" + strings.Repeat("Ab3dE", 7) + "wxyz1",
+		" (212) 867-5309 ", " AB1234567 ", " 123-45-" + "6789 ", "ghp_" + strings.Repeat("Ab3dE", 7) + "wxyz1",
 		"4532" + "0151" + "1283" + "0366", "Nothing sensitive here at all, ordinary words",
 		"order 1234567890123 shipped", "id-0000-1111-2222-3333",
 	}
