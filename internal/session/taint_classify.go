@@ -334,6 +334,16 @@ func ClassifyMCPToolCallWithOptions(toolName, argsJSON string, protectedPatterns
 		return ActionClassification{Class: ActionClassExec, Sensitivity: SensitivityProtected, ActionRef: targetPath, OverrideRefs: targets.refs, Confident: true}
 	}
 
+	if isPublicationOperation(toolName) {
+		if hasExecIntent(argsJSON) {
+			if command := firstMutatingMCPCommand(argsJSON); command != "" {
+				return ActionClassification{Class: ActionClassExec, Sensitivity: classifyShellSensitivity(command, targetPath, protectedPatterns, elevatedPatterns), ActionRef: targetPath, OverrideRefs: targets.refs, Confident: true}
+			}
+			return ActionClassification{Class: ActionClassExec, Sensitivity: SensitivityProtected, ActionRef: targetPath, OverrideRefs: targets.refs, Confident: true}
+		}
+		return ActionClassification{Class: ActionClassPublish, Sensitivity: SensitivityElevated, ActionRef: targetURL, OverrideRefs: targets.urls, Confident: true}
+	}
+
 	// Unparsed arguments carry no trustworthy intent, so a write-named tool
 	// keeps its protected, low-confidence write classification instead of
 	// being reclassified from raw-text matches below.
@@ -1062,6 +1072,35 @@ func looksLikeReadTool(name string) bool {
 		switch word {
 		case "read", "cat", "open", "list", "search", "find", "get":
 			return true
+		}
+	}
+	return false
+}
+
+// Tool names: https://github.com/github/github-mcp-server,
+// https://docs.gitlab.com/user/duo_agent_platform/agents/tools/,
+// https://github.com/modelcontextprotocol/servers-archived/tree/main/src/slack,
+// and https://github.com/TarasKhust/jira-mcp-server.
+// Match mutation verbs before publication objects, never a bare object noun.
+func isPublicationOperation(name string) bool {
+	words := splitArgumentKey(mcpToolOperationName(name))
+	for i, word := range words {
+		switch word {
+		case "add", "create", "update", "post", "send", "publish":
+			for _, object := range words[i+1:] {
+				switch object {
+				case "comment", "comments", "message", "release", "gist":
+					return true
+				case "note":
+					if slices.Contains(words[:i], "issue") || slices.Contains(words[i+1:], "issue") || slices.Contains(words[i+1:], "request") || slices.Contains(words[i+1:], "workitem") || slices.Contains(words[i+1:], "work") {
+						return true
+					}
+				}
+			}
+		case "reply":
+			if slices.Contains(words[i+1:], "thread") || slices.Contains(words[i+1:], "discussion") {
+				return true
+			}
 		}
 	}
 	return false
