@@ -1843,7 +1843,7 @@ func TestRenderCredentialGuardScriptLocksCredentialNames(t *testing.T) {
 		"-name '.credentials.json'",
 		"-name '*.token'",
 		"setfacl -x \"u:${AGENT_USER}\"",
-		"chmod 0600",
+		"! -perm 0600 -exec chmod 0600 {} +",
 		"lock_config_root '/home/operator/.codex'",
 	} {
 		want := want
