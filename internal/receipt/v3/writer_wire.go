@@ -100,7 +100,7 @@ func (w *StreamWriter) prepareAction(ctx context.Context, action Action) (scanne
 			return scannedAction{}, errWriterClosed
 		default:
 		}
-		if err := scanWriterRecord(ctx, w.detector, kindAction, detail); err != nil {
+		if err := scanWriterRecordWithCache(ctx, w.detector, w.cleanCache, kindAction, detail); err != nil {
 			return scannedAction{}, err
 		}
 	}
@@ -145,7 +145,7 @@ func (w *StreamWriter) encode(ctx context.Context, common Common, body any) ([]b
 		return nil, "", err
 	}
 	if w.open.Coverage.ContentScan && !isPrepared {
-		if err := scanWriterRecord(ctx, w.detector, common.Kind, detail); err != nil {
+		if err := scanWriterRecordWithCache(ctx, w.detector, w.cleanCache, common.Kind, detail); err != nil {
 			return nil, "", err
 		}
 	}
@@ -226,6 +226,10 @@ var heartbeatProjection = receiptcontent.Register(receiptcontent.Schema{
 })
 
 func scanWriterRecord(ctx context.Context, det receiptcontent.Detector, kind string, detail []byte) error {
+	return scanWriterRecordWithCache(ctx, det, nil, kind, detail)
+}
+
+func scanWriterRecordWithCache(ctx context.Context, det receiptcontent.Detector, cleanCache *receiptcontent.CachedDetector, kind string, detail []byte) error {
 	var producer *receiptcontent.Producer
 	switch kind {
 	case kindAction:
@@ -245,8 +249,16 @@ func scanWriterRecord(ctx context.Context, det receiptcontent.Detector, kind str
 	}
 	ctx, release := scanner.WithSharedDecodes(ctx)
 	defer release()
-	report, err := receiptcontent.Scan(ctx, det, projection)
+	var report receiptcontent.Report
+	if cleanCache != nil {
+		report, err = cleanCache.Scan(ctx, projection)
+	} else {
+		report, err = receiptcontent.Scan(ctx, det, projection)
+	}
 	if err != nil {
+		if ctx.Err() != nil && errors.Is(err, scanner.ErrTextDLPIncomplete) {
+			err = errors.Join(err, ctx.Err())
+		}
 		return fmt.Errorf("scan %s receipt content: %w", kind, err)
 	}
 	if err := report.Err(); err != nil {

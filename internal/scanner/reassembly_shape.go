@@ -139,6 +139,112 @@ func (s *assembledShape) compatible(offset, width, value int) bool {
 	return true
 }
 
+// maxAssembledPredecodeBytes bounds the raw view length for lazy per-(codec, phase)
+// lane pre-decoding during shape screening. Receipt fragments and short segments
+// fall well inside this bound; longer inputs retain the streaming origin cursor.
+const maxAssembledPredecodeBytes = 4096
+
+// disableAssembledPredecodeForTest forces the legacy streaming path for differential tests.
+var disableAssembledPredecodeForTest bool
+
+type assembledPredecodedLane struct {
+	ready       bool
+	data        []byte
+	digitPrefix []uint16
+	dataBuf     [64]byte
+	prefixBuf   [65]uint16
+}
+
+func (l *assembledPredecodedLane) init(text string, codec, phase int) {
+	if l.ready {
+		return
+	}
+	l.ready = true
+	c := &reassemblyCodecs[codec]
+	maxOut := (len(text)*c.width + 7) / 8
+	var data []byte
+	var prefix []uint16
+	if maxOut <= len(l.dataBuf) {
+		data = l.dataBuf[:0]
+		prefix = l.prefixBuf[:1]
+		prefix[0] = 0
+	} else {
+		data = make([]byte, 0, maxOut)
+		prefix = make([]uint16, 1, maxOut+1)
+	}
+	var bits uint32
+	nbits, drop := 0, phase*c.width
+	var digits uint16
+	for i := 0; i < len(text); i++ {
+		value := c.values[text[i]]
+		if value < 0 {
+			continue
+		}
+		if drop >= c.width {
+			drop -= c.width
+			continue
+		}
+		n := c.width - drop
+		drop = 0
+		bits = bits<<uint(n) | uint32(value)&uint32((1<<n)-1)
+		nbits += n
+		if nbits >= 8 {
+			nbits -= 8
+			b := byte(bits >> uint(nbits) & 255)
+			data = append(data, b)
+			if b >= '0' && b <= '9' {
+				digits++
+			}
+			prefix = append(prefix, digits)
+		}
+	}
+	l.data = data
+	l.digitPrefix = prefix
+}
+
+func (s *assembledShape) runPredecoded(lane *assembledPredecodedLane, position assembledPosition, cache *assembledGrammarCache) bool {
+	// Fast exact digit floor over the entire decoded lane: if the whole lane has
+	// fewer ASCII digits than s.minDigits, no sub-window can satisfy local.Match.
+	if s.local != nil && s.validate == nil && s.glued == nil && int(lane.digitPrefix[len(lane.data)]) < int(s.minDigits) {
+		return false
+	}
+	c := &reassemblyCodecs[position.codec]
+	count := (position.symbols - position.phase) * c.width / 8
+	if count <= 0 || count > len(lane.data) {
+		return false
+	}
+	// Exact classRun over predecoded bytes.
+	required := min(s.minimum, maxReassembledTokenLen)
+	startByte := max(0, count-required)
+	consecutive := 0
+	for p := count - 1; p >= startByte; p-- {
+		if !s.members[lane.data[p]] {
+			break
+		}
+		consecutive++
+	}
+	if consecutive == 0 {
+		return false
+	}
+	for p := count; consecutive < required; p++ {
+		if p >= len(lane.data) || !s.members[lane.data[p]] {
+			return false
+		}
+		consecutive++
+	}
+	// Exact grammarNear over predecoded bytes.
+	if s.local == nil {
+		return true
+	}
+	window := s.window + utf8.UTFMax
+	lo := max(0, count-window)
+	hi := min(len(lane.data), lo+2*window)
+	if s.validate == nil && s.glued == nil && int(lane.digitPrefix[hi]-lane.digitPrefix[lo]) < int(s.minDigits) {
+		return false
+	}
+	return cache.receipt.receiptGrammarMatch(s, lane.data[lo:hi])
+}
+
 // The symbol screen is a conservative bit projection. Confirm a complete
 // class run around its last complete phase byte before admitting a lane. A
 // genuine match contains a minimum-length class run and supplies an interior

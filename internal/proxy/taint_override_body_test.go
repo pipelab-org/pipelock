@@ -741,8 +741,8 @@ func TestForwardTaint_BodyConstrainedOverridesParity(t *testing.T) {
 
 			// A refused request never reaches the upstream or its sent history.
 			before := upstreamCalls.Load()
-			if w := send("https://api.vendor.example/api/graphql", `{"query":"mutation { invoiceCreate { id } }"}`); w.Code != http.StatusForbidden || upstreamCalls.Load() != before {
-				t.Fatalf("forward graphql mutation: status=%d calls=%d resp=%q, want 403/0", w.Code, upstreamCalls.Load()-before, w.Body.String())
+			if w := send("https://api.vendor.example/api/graphql", `{"query":"mutation { invoiceCreate { id } }"}`); w.Code != http.StatusForbidden || upstreamCalls.Load() != before || w.Header().Get("X-Pipelock-Hint") != session.TaintApprovalUnavailableHint(session.ActionClassPublish) || !strings.Contains(w.Body.String(), w.Header().Get("X-Pipelock-Hint")) {
+				t.Fatalf("forward graphql mutation: status=%d calls=%d hint=%q resp=%q, want 403/0", w.Code, upstreamCalls.Load()-before, w.Header().Get("X-Pipelock-Hint"), w.Body.String())
 			}
 			issuerHistory.mu.Lock()
 			hasDeniedHistory := len(issuerHistory.history) != 0

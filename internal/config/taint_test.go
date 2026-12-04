@@ -515,8 +515,8 @@ func TestTaintAfterHostileConfigLoadAndReload(t *testing.T) {
 		{"empty action", "scope: action, " + expiry + ", " + enabled, "action_match", false},
 		{"source", "scope: action, source_match: 'api.vendor.example', " + action + ", " + expiry + ", " + enabled, "source_match", false},
 		{"missing expiry", "scope: action, " + action + ", " + enabled, "expires_at", false},
-		{"graphql constraint", "scope: action, " + action + ", " + expiry + ", " + enabled + ", graphql: {operation_types: [query]}", "cannot be combined with graphql or json_fields body constraints", false},
-		{"json_fields constraint", "scope: action, " + action + ", " + expiry + ", " + enabled + ", json_fields: {channel: [D1]}", "cannot be combined with graphql or json_fields body constraints", false},
+		{"graphql constraint", "scope: action, " + action + ", " + expiry + ", " + enabled + ", graphql: {operation_types: [query]}", "cannot be combined with graphql, json_fields, or form_fields body constraints", false},
+		{"json_fields constraint", "scope: action, " + action + ", " + expiry + ", " + enabled + ", json_fields: {channel: [D1]}", "cannot be combined with graphql, json_fields, or form_fields body constraints", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			body := []byte("taint: {trust_overrides: [{" + tc.fields + "}]}")

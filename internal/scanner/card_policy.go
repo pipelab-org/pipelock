@@ -146,16 +146,45 @@ func ApplyReceiptCardPolicy(text string, result TextDLPResult) TextDLPResult {
 	return result
 }
 
+func mayContainStrictReceiptCardASCII(text string) bool {
+	digits := 0
+	hasBackslash := false
+	for i := range len(text) {
+		b := text[i]
+		if b >= utf8.RuneSelf {
+			return true
+		}
+		if b >= '0' && b <= '9' {
+			digits++
+			if digits >= carddlp.MinDigits {
+				return true
+			}
+		} else if b == '\\' {
+			hasBackslash = true
+		}
+	}
+	return hasBackslash && strings.Contains(text, `\u`) && receiptCardJSONCandidate(text)
+}
+
 func strictReceiptCardMatch(text, encoding string) (TextDLPMatch, bool) {
-	text = normalize.ForCardText(text)
+	if !mayContainStrictReceiptCardASCII(text) {
+		return TextDLPMatch{}, false
+	}
+	return strictReceiptCardMatchNormalized(normalize.ForCardText(text), encoding)
+}
+
+func strictReceiptCardMatchNormalized(text, encoding string) (TextDLPMatch, bool) {
+	// ForCardText is not idempotent, and VisitStrict reports offsets into the
+	// view it normalizes again. Scan and slice that same twice-normalized view.
+	view := normalize.ForCardText(text)
 	var candidate carddlp.Candidate
-	found := carddlp.VisitStrict(text, func(c carddlp.Candidate) bool { candidate = c; return true })
+	found := carddlp.VisitStrictNormalized(view, func(c carddlp.Candidate) bool { candidate = c; return true })
 	fromJSON := false
 	if !found && receiptCardJSONCandidate(text) && json.Valid([]byte(text)) {
 		for _, atom := range extract.AllStringsFromJSONOrderedResult(json.RawMessage(text)).Atoms {
-			view := normalize.ForCardText(atom.Text)
-			if carddlp.VisitStrict(view, func(c carddlp.Candidate) bool { candidate = c; return true }) {
-				text = view
+			atomView := normalize.ForCardText(normalize.ForCardText(atom.Text))
+			if carddlp.VisitStrictNormalized(atomView, func(c carddlp.Candidate) bool { candidate = c; return true }) {
+				view = atomView
 				found = true
 				fromJSON = true
 				break
@@ -172,7 +201,7 @@ func strictReceiptCardMatch(text, encoding string) (TextDLPMatch, bool) {
 	const pattern = "Credit Card Number"
 	return TextDLPMatch{
 		genericCard: true, cardPrefixRetry: true, PatternName: pattern, Severity: config.SeverityHigh, CardConfidence: "high", Encoded: encoding,
-		valueIdentity: sha256.Sum256([]byte(text[candidate.Start:candidate.End])), hasValueIdentity: true,
+		valueIdentity: sha256.Sum256([]byte(view[candidate.Start:candidate.End])), hasValueIdentity: true,
 		span: newMatchSpan(candidate.Start, candidate.End, viewLabel, pattern, "", ""),
 	}, true
 }

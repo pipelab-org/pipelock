@@ -1254,13 +1254,24 @@ func (s *Scanner) scanTextForDLPDetectorsInner(ctx context.Context, text string,
 		// to maintain parity. Catches encoded seed phrases embedded in URLs within
 		// MCP tool arguments (e.g., "visit https://evil/<base64-seed> now").
 		segments := textDLPSegments(seedText)
+		var segCleanCheck []string
 		for _, seg := range segments {
 			if len(seg) < 20 { // seed phrases are long; skip short segments
 				continue
 			}
+			if decodes != nil && decodes.receiptDecodes != nil && !normalize.ContainsTags(seg) && decodes.receiptDecodes.hasSeedCleanSeg(seg, s.seedMinWords, s.seedVerifyChecksum) {
+				continue
+			}
+			hadTags := normalize.ContainsTags(seg)
 			for _, d := range decodeEncodings(seg) {
+				if !hadTags && normalize.ContainsTags(d.text) {
+					hadTags = true
+				}
 				addSeedCandidate(seedCandidate{d.text, d.encoding, spanViewLabel(d.encoding+"_decoded", "text_segment")})
 				appendInvisibleSpacedSeedCandidate(d.text, d.encoding, spanViewLabel(d.encoding+"_decoded", "text_segment"))
+			}
+			if decodes != nil && decodes.receiptDecodes != nil && !hadTags {
+				segCleanCheck = append(segCleanCheck, seg)
 			}
 		}
 		// Seed matching preserves word boundaries. Expand tag-bearing raw and
@@ -1288,8 +1299,10 @@ func (s *Scanner) scanTextForDLPDetectorsInner(ctx context.Context, text string,
 		for _, candidate := range candidates {
 			appendTagSeedCandidates(candidate.text)
 		}
+		seedFound := false
 		for _, c := range candidates {
 			if seedMatches := seedprotect.DetectSpans(c.text, s.seedMinWords, s.seedVerifyChecksum); len(seedMatches) > 0 {
+				seedFound = true
 				span := seedMatches[0]
 				matches = append(matches, TextDLPMatch{
 					PatternName: "BIP-39 Seed Phrase",
@@ -1309,6 +1322,11 @@ func (s *Scanner) scanTextForDLPDetectorsInner(ctx context.Context, text string,
 					hasValueIdentity: true,
 				})
 				break // one seed match per scan is sufficient
+			}
+		}
+		if !seedFound && len(segCleanCheck) > 0 && decodes != nil && decodes.receiptDecodes != nil && !decodes.terminalCanceled() {
+			for _, seg := range segCleanCheck {
+				decodes.receiptDecodes.addSeedCleanSeg(seg, s.seedMinWords, s.seedVerifyChecksum)
 			}
 		}
 	}
@@ -1403,8 +1421,11 @@ func (s *Scanner) scanTextForDLPDetectorsInner(ctx context.Context, text string,
 	// Fixpoint encoding decode: try base64, hex, base32, and URL decoding
 	// until no new bounded candidates appear. Catches base64(secret),
 	// hex(secret), and nested chains (e.g., base64(hex(secret))).
+	wholeCleanedClean := false
 	if !decodes.stopRequested() {
+		before := len(matches)
 		matches = append(matches, s.decodeAndMatchWithDecodes(cleaned, decodes, opts.patterns)...)
+		wholeCleanedClean = len(matches) == before && !decodes.stopRequested()
 	}
 	if !decodes.stopRequested() && (normalize.ContainsTags(text) || (hasTextEncoding(text) && text != cleaned)) {
 		matches = append(matches, s.decodeAndMatchWithDecodes(text, decodes, opts.patterns)...)
@@ -1428,7 +1449,7 @@ func (s *Scanner) scanTextForDLPDetectorsInner(ctx context.Context, text string,
 			if i == 0 {
 				viewPositions = positions
 			}
-			matches = append(matches, s.decodePositionedTextSegments(view.text, decodes, opts.patterns, gate, viewPositions)...)
+			matches = append(matches, s.decodePositionedTextSegmentsSkip(view.text, decodes, opts.patterns, gate, viewPositions, wholeCleanedClean && view.text == cleaned)...)
 		}
 		if !gate.done() {
 			matches = append(matches, s.decodeSplitHexRunsWithDecodes(text, decodes, opts.patterns, gate)...)
@@ -2339,6 +2360,10 @@ func (s *Scanner) decodeTextSegmentsWithDecodes(text string, decodes *decodingMe
 }
 
 func (s *Scanner) decodePositionedTextSegments(text string, decodes *decodingMemo, patterns textDLPPatternSet, gate *textDLPDecodeGate, positions *matchingView) []TextDLPMatch {
+	return s.decodePositionedTextSegmentsSkip(text, decodes, patterns, gate, positions, false)
+}
+
+func (s *Scanner) decodePositionedTextSegmentsSkip(text string, decodes *decodingMemo, patterns textDLPPatternSet, gate *textDLPDecodeGate, positions *matchingView, wholeMatchedClean bool) []TextDLPMatch {
 	if gate == nil {
 		gate = newTextDLPDecodeGate(textDLPOptions{patterns: patterns}, nil)
 	}
@@ -2357,7 +2382,7 @@ func (s *Scanner) decodePositionedTextSegments(text string, decodes *decodingMem
 			return true
 		}
 		source.observeAt(seg, start)
-		if len(seg) < 10 {
+		if len(seg) < 10 || (wholeMatchedClean && seg == text) {
 			seenClean[seg] = struct{}{}
 			return true
 		}

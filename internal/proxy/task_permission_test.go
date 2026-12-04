@@ -83,8 +83,10 @@ func TestForwardTaskPermissionChecksEffectiveRequestAfterHostileExposure(t *test
 		t.Fatal("missing live actor recorder")
 	}
 	observeHTTPResponseFindings(rec, p.cfgPtr.Load(), "http://status.vendor.example/source", "text/plain", "forward_response", []session.HostileFindingKind{session.FindingDLP})
-	if w := forward(http.MethodPost, target, "ready"); w.Code != http.StatusForbidden || upstreamCalls.Load() != 1 || !strings.Contains(w.Body.String(), "task_approval_unavailable") {
-		t.Fatalf("outside-task POST: status=%d deliveries=%d body=%s", w.Code, upstreamCalls.Load(), w.Body)
+	deniedW := forward(http.MethodPost, target, "ready")
+	hint := session.TaintApprovalUnavailableHint(session.ActionClassPublish)
+	if deniedW.Code != http.StatusForbidden || upstreamCalls.Load() != 1 || !strings.Contains(deniedW.Body.String(), "task_approval_unavailable") || deniedW.Header().Get("X-Pipelock-Hint") != hint || !strings.Contains(deniedW.Body.String(), hint) {
+		t.Fatalf("outside-task POST: status=%d deliveries=%d hint=%q body=%s", deniedW.Code, upstreamCalls.Load(), deniedW.Header().Get("X-Pipelock-Hint"), deniedW.Body)
 	}
 	responseencoding.RequestIdentity(probe.Header)
 	action := forwardRequestTaskAction(probe, []byte("ready"))

@@ -16,7 +16,11 @@ Thanks for your interest in making AI agents more secure.
 git clone https://github.com/pipelab-org/pipelock.git
 cd pipelock
 make build
+./pipelock --version
+# pipelock version <version>
 ```
+
+`make build` writes the binary to `./pipelock` in the repository root. A bare `pipelock` may run another copy from `PATH`.
 
 ## Development Workflow
 

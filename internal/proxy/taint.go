@@ -91,13 +91,16 @@ func (p *Proxy) resolveTaintAsk(agent, target, method, reason string) (bool, str
 	case !p.approver.IsTerminal():
 		return false, reason + " (HITL stdin is not a terminal)"
 	}
-	decision := p.approver.Ask(&hitl.Request{
+	outcome := p.approver.AskOutcome(&hitl.Request{
 		Agent:   agent,
 		URL:     target,
 		Reason:  reason,
 		Preview: fmt.Sprintf("%s %s", method, target),
 	})
-	return decision == hitl.DecisionAllow, reason
+	if outcome == hitl.OutcomeUnavailable {
+		return false, reason + " (no HITL approver)"
+	}
+	return outcome == hitl.OutcomeAllow, reason
 }
 
 func observeHTTPResponseTaint(rec session.Recorder, cfg *config.Config, rawURL, contentType, kind string, promptHit bool) {
@@ -973,6 +976,7 @@ func wildcardMatch(value, pattern string) bool {
 type taintAdmission struct {
 	decision           taintDecision
 	reauthorized       bool
+	ingress            httpTaintIngress
 	ingressHasTrailers bool
 }
 
@@ -984,7 +988,7 @@ type taintAdmission struct {
 // approval of this exact action still covers it); or a task change for an
 // admission bound to its task. Approval cannot be requested at this point.
 func forwardPreSendTaintRecheck(cfg *config.Config, rec session.Recorder, outReq *http.Request, body []byte, task *forwardTaskAction, admission taintAdmission) (taintDecision, string) {
-	bodyCtx := buildHTTPTaintBodyContext(cfg, outReq, body)
+	bodyCtx := buildHTTPTaintBodyContextWithIngress(cfg, outReq, admission.ingress, body)
 	if bodyCtx != nil && admission.ingressHasTrailers {
 		bodyCtx.hasTrailer = true
 	}
@@ -1093,4 +1097,26 @@ func taskTaintRecheckReason(admitted, after taintDecision, reauthorized bool) st
 		return after.Result.Reason
 	}
 	return ""
+}
+
+func taintUnavailableHint(reason string, class session.ActionClass) string {
+	if strings.HasSuffix(reason, " (no HITL approver)") || strings.HasSuffix(reason, " (HITL stdin is not a terminal)") || reason == "task_approval_unavailable" {
+		return session.TaintApprovalUnavailableHint(class)
+	}
+	return ""
+}
+
+func setTaintUnavailableHint(w http.ResponseWriter, reason string, class session.ActionClass) string {
+	hint := taintUnavailableHint(reason, class)
+	if hint != "" {
+		w.Header().Set("X-Pipelock-Hint", hint)
+	}
+	return hint
+}
+
+func withTaintHint(reason, hint string) string {
+	if hint == "" {
+		return reason
+	}
+	return reason + " " + hint
 }

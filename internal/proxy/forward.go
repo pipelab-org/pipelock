@@ -1166,7 +1166,7 @@ func connectPostCEEAdaptiveState(snapshot ceeEntropySnapshot, fallback session.R
 // (e.g., GET http://example.com/path). Scans the URL, forwards the
 // request, and streams the raw response back to the client.
 func (p *Proxy) handleForwardHTTP(w http.ResponseWriter, r *http.Request) {
-	ingressReq := r
+	taintIngress := captureHTTPTaintIngress(r)
 	r = p.withReceiptEvidence(r)
 	// Registered first so it runs last; see responseExposureHolds.
 	exposureHolds := &responseExposureHolds{}
@@ -1679,9 +1679,10 @@ func (p *Proxy) handleForwardHTTP(w http.ResponseWriter, r *http.Request) {
 					TaskOverrideApplied: forwardTaint.TaskOverrideApplied,
 				})
 				p.metrics.RecordBlocked(r.URL.Hostname(), "taint_policy", time.Since(start), agentLabel)
+				hint := setTaintUnavailableHint(w, blockReason, forwardTaint.ActionClass)
 				writeBlockedError(w,
 					blockInfoFor(blockreason.AuthorityMismatch, "taint_policy").WithRequestID(requestID),
-					"blocked: "+blockReason, http.StatusForbidden)
+					withTaintHint("blocked: "+blockReason, hint), http.StatusForbidden)
 				return
 			}
 			forwardTaint.Authority = session.AuthorityOperatorOverride
@@ -2535,6 +2536,13 @@ func (p *Proxy) handleForwardHTTP(w http.ResponseWriter, r *http.Request) {
 			"blocked: "+reason+" ("+detail+")", http.StatusForbidden)
 	}
 	writeTaskDenial := func(reason, detail string) {
+		hint := w.Header().Get("X-Pipelock-Hint")
+		if hint == "" {
+			hint = setTaintUnavailableHint(w, reason, forwardTaint.ActionClass)
+		}
+		if hint != "" {
+			detail += "; " + hint
+		}
 		forwardTaint.Result = session.PolicyDecisionResult{Decision: session.PolicyBlock, Reason: reason}
 		emitForwardReceipt(withForwardRedaction(forwardBlockReceiptOpts(ForwardBlockReceiptInput{
 			ActionID: actionID, RequestID: requestID, Agent: agent, Method: r.Method, Target: targetURL,
@@ -2542,7 +2550,7 @@ func (p *Proxy) handleForwardHTTP(w http.ResponseWriter, r *http.Request) {
 		})))
 		writeTaskDenialResponse(reason, detail)
 	}
-	forwardTaintBodyCtx := buildHTTPTaintBodyContextWithIngress(cfg, outReq, ingressReq, forwardBodyBytes)
+	forwardTaintBodyCtx := buildHTTPTaintBodyContextWithIngress(cfg, outReq, taintIngress, forwardBodyBytes)
 	taskTaint := evaluateHTTPTaskTaintWithBody(cfg, forwardRec, outReq.Method, outReq.URL, requestHasBody(outReq), &forwardTask, forwardTaintBodyCtx)
 	if forwardTaint.Result.Reason == session.TaskPermissionRequired && forwardTaint.Task.CurrentTaskID != taskTaint.Task.CurrentTaskID {
 		writeTaskDenial(session.TaskApprovalStale, "the task changed before this action could be evaluated")
@@ -2552,7 +2560,7 @@ func (p *Proxy) handleForwardHTTP(w http.ResponseWriter, r *http.Request) {
 		(forwardTaintBodyCtx == nil || !forwardTaintBodyCtx.bodyPresent) &&
 		hasCandidateBodyTrustOverride(cfg.Taint.TrustOverrides, taskTaint.Risk, taskTaint.ActionRef, taskTaint.LegacyActionRef) {
 		bufferRequestBodyForTaint(outReq, &forwardBodyBytes, taintBodyLimit(cfg))
-		forwardTaintBodyCtx = buildHTTPTaintBodyContextWithIngress(cfg, outReq, ingressReq, forwardBodyBytes)
+		forwardTaintBodyCtx = buildHTTPTaintBodyContextWithIngress(cfg, outReq, taintIngress, forwardBodyBytes)
 		taskTaint = evaluateHTTPTaskTaintWithBody(cfg, forwardRec, outReq.Method, outReq.URL, requestHasBody(outReq), &forwardTask, forwardTaintBodyCtx)
 	}
 	if taskTaint.Result.Reason == session.TaskPermissionRequired {
@@ -2560,7 +2568,7 @@ func (p *Proxy) handleForwardHTTP(w http.ResponseWriter, r *http.Request) {
 		// first to require permission; bind on the full body then too.
 		bufferBodyForTaskAction()
 		forwardTask.action = forwardRequestTaskAction(outReq, forwardBodyBytes)
-		forwardTaintBodyCtx = buildHTTPTaintBodyContextWithIngress(cfg, outReq, ingressReq, forwardBodyBytes)
+		forwardTaintBodyCtx = buildHTTPTaintBodyContextWithIngress(cfg, outReq, taintIngress, forwardBodyBytes)
 		matchedTask := evaluateHTTPTaskTaintWithBody(cfg, forwardRec, outReq.Method, outReq.URL, requestHasBody(outReq), &forwardTask, forwardTaintBodyCtx)
 		if matchedTask.Task.CurrentTaskID != taskTaint.Task.CurrentTaskID {
 			writeTaskDenial(session.TaskApprovalStale, "the task changed before this action could be evaluated")
@@ -2622,11 +2630,13 @@ func (p *Proxy) handleForwardHTTP(w http.ResponseWriter, r *http.Request) {
 							Layer: "taint_policy", Pattern: blockReason, Taint: forwardTaint,
 						})))
 						p.metrics.RecordBlocked(r.URL.Hostname(), "taint_policy", time.Since(start), agentLabel)
+						hint := setTaintUnavailableHint(w, blockReason, taskTaint.ActionClass)
 						writeBlockedError(w,
 							blockInfoFor(blockreason.AuthorityMismatch, "taint_policy").WithRequestID(requestID),
-							"blocked: "+blockReason, http.StatusForbidden)
+							withTaintHint("blocked: "+blockReason, hint), http.StatusForbidden)
 						return
 					}
+					setTaintUnavailableHint(w, blockReason, taskTaint.ActionClass)
 					writeTaskDenial(blockReason, "session exposure changed before this request was sent")
 					return
 				}
@@ -2833,7 +2843,8 @@ func (p *Proxy) handleForwardHTTP(w http.ResponseWriter, r *http.Request) {
 		after, reason := forwardPreSendTaintRecheck(recheckCfg, forwardRec, outReq, forwardBodyBytes, &forwardTask, taintAdmission{
 			decision:           forwardTaint,
 			reauthorized:       forwardRequiresReauth,
-			ingressHasTrailers: hasRequestTrailers(ingressReq) || hasRequestTrailers(r),
+			ingress:            taintIngress,
+			ingressHasTrailers: hasRequestTrailers(r),
 		})
 		detail := "session exposure changed after the request was admitted"
 		if !admissionCurrent {
@@ -2972,9 +2983,12 @@ func (p *Proxy) handleForwardHTTP(w http.ResponseWriter, r *http.Request) {
 			if strings.HasPrefix(blockedErr.reason, "redirect blocked:") && cfg.ExplainBlocksEnabled() {
 				w.Header().Set("X-Pipelock-Hint", "Request was redirected to a different origin. Cross-origin redirects are blocked to prevent open redirect attacks.")
 			}
+			if blockedErr.hint != "" {
+				w.Header().Set("X-Pipelock-Hint", blockedErr.hint)
+			}
 			writeBlockedError(w,
 				redirectBlockedInfo(blockedErr).WithRequestID(requestID),
-				"blocked: "+blockedErr.reason, http.StatusForbidden)
+				withTaintHint("blocked: "+blockedErr.reason, blockedErr.hint), http.StatusForbidden)
 			outcomeStatus = strconv.Itoa(http.StatusForbidden)
 			outcomeReason = blockedErr.layer
 			return

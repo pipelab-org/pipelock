@@ -143,6 +143,10 @@ func firstPattern(res scanner.TextDLPResult) string {
 // Scan runs the union of views over p. It returns a *RejectionError only for
 // a budget refusal; detector hits are returned in the Report.
 func Scan(ctx context.Context, det Detector, p *Projection) (Report, error) {
+	return scanWithCleanCache(ctx, det, p, nil)
+}
+
+func scanWithCleanCache(ctx context.Context, det Detector, p *Projection, cleanCache *CachedDetector) (Report, error) {
 	rep := Report{kind: p.kind}
 	if det == nil {
 		return rep, errors.New("receiptcontent: scan requires a detector")
@@ -220,7 +224,9 @@ func Scan(ctx context.Context, det Detector, p *Projection) (Report, error) {
 	}
 
 	// (iii) Bounded fragment-aware reconstruction.
-	f, err := scanFragments(ctx, det, p)
+	f, err := scanFragmentsWithCache(ctx, det, p, cleanCache, func() bool {
+		return len(rep.InformationalMatches) == 0
+	})
 	if err != nil {
 		return rep, err
 	}
@@ -249,6 +255,10 @@ func Scan(ctx context.Context, det Detector, p *Projection) (Report, error) {
 // admission monotonic across the 20-part boundary, and never narrow below 3.
 // Joins of 4 stay inside the 20-part receipt.
 func scanFragments(ctx context.Context, det Detector, p *Projection) (*Finding, error) {
+	return scanFragmentsWithCache(ctx, det, p, nil, nil)
+}
+
+func scanFragmentsWithCache(ctx context.Context, det Detector, p *Projection, cleanCache *CachedDetector, noInfo func() bool) (*Finding, error) {
 	var parts, paths, fields []string
 	var positions []int
 	var bridges []fragmentPiece
@@ -302,14 +312,23 @@ func scanFragments(ctx context.Context, det Detector, p *Projection) (*Finding, 
 		}
 	}
 	if n >= 2 {
-		if f, err := combineFragments(ctx, det, parts, paths, fields, maxSize); f != nil || err != nil {
+		var covered []bool
+		if cleanCache != nil && n <= scanner.SubsequenceMaxParts {
+			covered = cleanCache.matchCleanSubsequence(parts, maxSize)
+		}
+		if f, err := combineFragmentsWithSkip(ctx, det, parts, paths, fields, maxSize, covered); f != nil || err != nil {
 			return f, err
 		}
 	}
-	if len(cands) == 0 {
-		return nil, nil
+	if len(cands) > 0 {
+		if f, err := bridgeFragments(ctx, det, cands, bridges, bridgeSize); f != nil || err != nil {
+			return f, err
+		}
 	}
-	return bridgeFragments(ctx, det, cands, bridges, bridgeSize)
+	if cleanCache != nil && n >= 2 && n <= scanner.SubsequenceMaxParts && ctx.Err() == nil && (noInfo == nil || noInfo()) {
+		cleanCache.recordCleanTuple(parts, maxSize)
+	}
+	return nil, nil
 }
 
 // fragmentPiece is one fixed value standing in a bridged combination. pos is
@@ -486,7 +505,10 @@ func bridgedWork(cands, bridges []fragmentPiece, maxSize int) (int64, bool) {
 // 2 and 3 fragments is tried, and both directions of 4. Projection order is
 // fixed by the schema's sorted keys, so a caller choosing which field holds
 // which fragment controls the order.
-func combineFragments(ctx context.Context, det Detector, parts, paths, fields []string, maxSize int) (*Finding, error) {
+func combineFragmentsWithSkip(ctx context.Context, det Detector, parts, paths, fields []string, maxSize int, covered []bool) (*Finding, error) {
+	if ctx.Err() != nil {
+		return nil, scanner.ErrTextDLPIncomplete
+	}
 	n := len(parts)
 	var b strings.Builder
 	// Repeated occurrences retain their combination positions, but equal
@@ -498,6 +520,21 @@ func combineFragments(ctx context.Context, det Detector, parts, paths, fields []
 			idx[i] = i
 		}
 		for {
+			if len(covered) == n {
+				allCovered := true
+				for _, i := range idx {
+					if !covered[i] {
+						allCovered = false
+						break
+					}
+				}
+				if allCovered {
+					if !scanner.NextSubsequence(idx, n) {
+						break
+					}
+					continue
+				}
+			}
 			var candidateBytes int
 			for _, i := range idx {
 				candidateBytes += len(parts[i])
@@ -530,6 +567,9 @@ func combineFragments(ctx context.Context, det Detector, parts, paths, fields []
 				break
 			}
 		}
+	}
+	if ctx.Err() != nil {
+		return nil, scanner.ErrTextDLPIncomplete
 	}
 	return nil, nil
 }

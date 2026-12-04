@@ -572,7 +572,7 @@ func (s *Scanner) scanCoreDLPWithPositions(text string, decodes *decodingMemo, p
 		}
 	}
 	if len(matches) == 0 && !decodes.stopRequested() {
-		matches = append(matches, s.decodeCoreDLPPositionedSegments(cleaned, decodes, positions)...)
+		matches = append(matches, s.decodeCoreDLPPositionedSegmentsSkip(cleaned, decodes, positions, decodes != nil && decodes.receiptDecodes != nil)...)
 	}
 
 	return deduplicateMatches(matches)
@@ -681,6 +681,10 @@ func (s *Scanner) decodeCoreDLPTextSegmentsWithDecodes(text string, decodes *dec
 }
 
 func (s *Scanner) decodeCoreDLPPositionedSegments(text string, decodes *decodingMemo, positions *matchingView) []TextDLPMatch {
+	return s.decodeCoreDLPPositionedSegmentsSkip(text, decodes, positions, false)
+}
+
+func (s *Scanner) decodeCoreDLPPositionedSegmentsSkip(text string, decodes *decodingMemo, positions *matchingView, wholeMatchedClean bool) []TextDLPMatch {
 	source := decodes.reassemblySegmentSource(text)
 	defer source.release()
 	var matches []TextDLPMatch
@@ -693,7 +697,7 @@ func (s *Scanner) decodeCoreDLPPositionedSegments(text string, decodes *decoding
 			return true
 		}
 		source.observeAt(seg, start)
-		if len(seg) < 10 {
+		if len(seg) < 10 || (wholeMatchedClean && seg == text) {
 			seenClean[seg] = struct{}{}
 			return true
 		}

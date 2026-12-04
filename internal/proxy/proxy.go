@@ -226,6 +226,7 @@ type blockedRequestError struct {
 	detail string
 	target string
 	taint  *taintDecision
+	hint   string
 	// receiptPattern retains the decisive pattern when reason includes diagnostics.
 	receiptPattern string
 }
@@ -282,6 +283,7 @@ func newRedirectBlockedRequest(originLayer, reason string) *blockedRequestError 
 func newRedirectTaintBlockedRequest(decision taintDecision, reason string) *blockedRequestError {
 	blockedErr := newRedirectBlockedRequest("taint_policy", reason)
 	blockedErr.taint = &decision
+	blockedErr.hint = taintUnavailableHint(reason, decision.ActionClass)
 	return blockedErr
 }
 
@@ -6866,6 +6868,11 @@ func (p *Proxy) handleFetch(w http.ResponseWriter, r *http.Request) {
 			// rather than a generic "redirect" bucket.
 			if strings.HasPrefix(blockedErr.reason, "redirect blocked:") && cfg.ExplainBlocksEnabled() {
 				resp.Hint = "Request was redirected to a different origin. Cross-origin redirects are blocked to prevent open redirect attacks."
+			}
+			if blockedErr.hint != "" {
+				w.Header().Set("X-Pipelock-Hint", blockedErr.hint)
+				resp.BlockReason += "; " + blockedErr.hint
+				resp.Hint = blockedErr.hint
 			}
 			emitFetchReceipt(receipt.EmitOpts{
 				ActionID:            actionID,

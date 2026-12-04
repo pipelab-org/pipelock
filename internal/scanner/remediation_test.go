@@ -541,6 +541,7 @@ func TestOperatorHintForResultResolvesAuditReasons(t *testing.T) {
 		{"URL tool scanning inspection", ScannerMCPToolScanning, "tools/list cannot be safely inspected: tool_inventory_capacity", "does not override this refusal"},
 		{"session deny alias", AuditSessionDeny, "critical", "affected identity session"},
 		{"A2A header alias", AuditA2AHeader, "a2a: A2A-Extensions header contains blocked URI", "a2a_scanning.action"},
+		{"taint policy", AuditTaintPolicy, "external_publish_after_untrusted_external_exposure", "`form_fields` for queryless form requests"},
 		{"redaction non JSON route", AuditRedaction, "redaction blocked request: non_json_body", "redaction.allowlist_unparseable_routes"},
 		{"MCP cross-request entropy", AuditCrossRequestEntropy, "cross-request entropy budget exceeded: 900/800 bits", "entropy_budget.bits_per_window"},
 		{"submit method", AuditReverseSubmit, "submit profile: method GET not in allowed_methods", "reverse_proxy.allowed_methods"},
