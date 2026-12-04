@@ -306,3 +306,41 @@ func TestDeclaredWriteNetworkMethodLocal(t *testing.T) {
 		t.Fatalf("class = %s, want publish", got.Class)
 	}
 }
+
+// TestPinnedManifestMutationsPublish keeps the registry aligned with every
+// mutating tool in the pinned manifests: sooperset/mcp-atlassian @
+// 29518e3a438c1f92ad71bd78e7f02bdd0d3ee06c (every tool tagged "write" in
+// servers/jira.py and servers/confluence.py), TarasKhust/jira-mcp-server @
+// 841960772dfcc8004d0e8a88466c8e9b69814647 (src/tools/*.ts), the GitLab Duo
+// Agent Platform tool reference (create_commit stays generic, like create_branch),
+// and github/github-mcp-server @
+// 0f01201313c2858dd127010aa04262747054463c (mark_all_notifications_read).
+// An undeclared stdio-wrapped server must not leave these as write, unknown
+// or read.
+func TestPinnedManifestMutationsPublish(t *testing.T) {
+	t.Parallel()
+	tools := []string{
+		"jira_add_watcher", "jira_remove_watcher", "jira_create_issue", "jira_batch_create_issues",
+		"jira_update_issue", "jira_assign_issue", "jira_delete_issue", "jira_move_issue",
+		"jira_add_comment", "jira_edit_comment", "jira_add_worklog", "jira_link_to_epic",
+		"jira_create_issue_link", "jira_create_remote_issue_link", "jira_remove_issue_link", "jira_transition_issue",
+		"jira_create_sprint", "jira_update_sprint", "jira_add_issues_to_sprint", "jira_move_issues_to_backlog",
+		"jira_create_customer_request", "jira_create_version", "jira_batch_create_versions", "jira_update_version",
+		"jira_update_proforma_form_answers",
+		"confluence_add_label", "confluence_create_page", "confluence_update_page", "confluence_update_page_section",
+		"confluence_delete_page", "confluence_move_page", "confluence_add_comment", "confluence_reply_to_comment",
+		"confluence_add_inline_comment", "confluence_upload_attachment", "confluence_upload_attachments", "confluence_delete_attachment",
+		"confluence_create_page_from_template", "confluence_set_page_restrictions", "confluence_copy_page",
+		"create_version", "delete_all_comments", "delete_attachment", "delete_comment",
+		"delete_issue", "update_status",
+		"mark_all_notifications_read",
+	}
+	for _, tool := range tools {
+		for _, external := range []bool{false, true} {
+			got := session.ClassifyMCPToolCallWithOptions(tool, `{"id":"1"}`, nil, nil, session.ClassificationOptions{ExternalMCPServer: external})
+			if got.Class != session.ActionClassPublish {
+				t.Errorf("%s external=%v class = %s, want publish", tool, external, got.Class)
+			}
+		}
+	}
+}
