@@ -341,6 +341,15 @@ func TestEvaluateHTTPRequestTaintMCPHTTPEndpoints(t *testing.T) {
 					return newMCPHTTPTestRequest(t, endpoint, b), []byte(b), false
 				},
 			},
+			{
+				name: "mirrored Mcp-Param header fails closed",
+				mutate: func() (*http.Request, []byte, bool) {
+					b := `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"slack_read_channel","arguments":{"channel_id":"C123"}}}`
+					req := newMCPHTTPTestRequest(t, endpoint, b)
+					req.Header.Set("Mcp-Param-Channel-Id", "C999")
+					return req, []byte(b), false
+				},
+			},
 		}
 
 		for _, tc := range cases {

@@ -38,6 +38,7 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/envelope"
 	"github.com/luckyPipewrench/pipelock/internal/identitykey"
 	"github.com/luckyPipewrench/pipelock/internal/jsonnumber"
+	"github.com/luckyPipewrench/pipelock/internal/jsonscan"
 	"github.com/luckyPipewrench/pipelock/internal/license"
 	"github.com/luckyPipewrench/pipelock/internal/media"
 	"github.com/luckyPipewrench/pipelock/internal/secperm"
@@ -6159,6 +6160,8 @@ func (c *Config) validateTaint() error {
 				return fmt.Errorf("taint.trust_overrides[%d].after_hostile does not allow wildcards in action_match", i)
 			case override.SourceMatch != "":
 				return fmt.Errorf("taint.trust_overrides[%d].after_hostile does not allow source_match", i)
+			case override.HasHTTPBodyConstraints():
+				return fmt.Errorf("taint.trust_overrides[%d].after_hostile cannot be combined with graphql or json_fields body constraints", i)
 			}
 		}
 		if override.Scope == "" {
@@ -6179,6 +6182,67 @@ func (c *Config) validateTaint() error {
 		if override.ExpiresAt.IsZero() {
 			return fmt.Errorf("taint.trust_overrides[%d].expires_at is required", i)
 		}
+		if err := validateTaintTrustOverrideBodyConstraints(i, override); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func validateTaintTrustOverrideBodyConstraints(index int, override TaintTrustOverride) error {
+	if !override.HasHTTPBodyConstraints() {
+		return nil
+	}
+	if strings.HasPrefix(strings.ToLower(strings.TrimSpace(override.ActionMatch)), "mcp:") {
+		return fmt.Errorf("taint.trust_overrides[%d]: HTTP body constraints (graphql/json_fields) cannot be used with MCP action_match %q", index, override.ActionMatch)
+	}
+	if override.GraphQL != nil {
+		if len(override.GraphQL.OperationTypes) == 0 {
+			return fmt.Errorf("taint.trust_overrides[%d].graphql.operation_types must not be empty", index)
+		}
+		seenOps := make(map[string]struct{}, len(override.GraphQL.OperationTypes))
+		for j, raw := range override.GraphQL.OperationTypes {
+			op := strings.ToLower(strings.TrimSpace(raw))
+			switch op {
+			case "query", "mutation", "subscription":
+			default:
+				return fmt.Errorf("taint.trust_overrides[%d].graphql.operation_types[%d] %q: must be query, mutation, or subscription", index, j, raw)
+			}
+			if _, dup := seenOps[op]; dup {
+				return fmt.Errorf("taint.trust_overrides[%d].graphql.operation_types[%d] %q duplicates an earlier operation type", index, j, raw)
+			}
+			seenOps[op] = struct{}{}
+		}
+	}
+	if override.JSONFields != nil {
+		if len(override.JSONFields) == 0 {
+			return fmt.Errorf("taint.trust_overrides[%d].json_fields must not be empty", index)
+		}
+		seenFields := make(map[string]string, len(override.JSONFields))
+		for field, vals := range override.JSONFields {
+			trimmed := strings.TrimSpace(field)
+			if trimmed == "" || trimmed != field {
+				return fmt.Errorf("taint.trust_overrides[%d].json_fields key %q must be non-empty without surrounding whitespace", index, field)
+			}
+			lowerField := jsonscan.FoldKey(field)
+			if prev, dup := seenFields[lowerField]; dup {
+				return fmt.Errorf("taint.trust_overrides[%d].json_fields key %q conflicts case-insensitively with %q", index, field, prev)
+			}
+			seenFields[lowerField] = field
+			if len(vals) == 0 {
+				return fmt.Errorf("taint.trust_overrides[%d].json_fields[%q] must specify at least one allowed value", index, field)
+			}
+			seenVals := make(map[string]struct{}, len(vals))
+			for j, v := range vals {
+				if v == "" {
+					return fmt.Errorf("taint.trust_overrides[%d].json_fields[%q][%d] must not be empty", index, field, j)
+				}
+				if _, dup := seenVals[v]; dup {
+					return fmt.Errorf("taint.trust_overrides[%d].json_fields[%q][%d] %q duplicates an earlier value", index, field, j, v)
+				}
+				seenVals[v] = struct{}{}
+			}
+		}
 	}
 	return nil
 }
@@ -6191,7 +6255,7 @@ func (c TaintConfig) AllowsActionAfterHostile(actionRef string, now time.Time) b
 		return false
 	}
 	for _, override := range c.TrustOverrides {
-		if override.AfterHostile && override.Scope == "action" && override.SourceMatch == "" &&
+		if override.AfterHostile && !override.HasHTTPBodyConstraints() && override.Scope == "action" && override.SourceMatch == "" &&
 			override.ActionMatch == actionRef && !strings.Contains(override.ActionMatch, "*") && override.ExpiresAt.After(now) {
 			return true
 		}

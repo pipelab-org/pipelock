@@ -1815,25 +1815,93 @@ func exactStringsAdded(old, updated []string) []string {
 }
 
 func taintOverridesAdded(old, updated []TaintTrustOverride) []string {
-	oldExpiry := make(map[string]time.Time, len(old))
-	for _, override := range old {
-		key := taintOverrideReloadKey(override)
-		if expiry, exists := oldExpiry[key]; !exists || override.ExpiresAt.After(expiry) {
-			oldExpiry[key] = override.ExpiresAt
-		}
-	}
 	var added []string
-	for _, override := range updated {
-		key := taintOverrideReloadKey(override)
-		oldExpiresAt, exists := oldExpiry[key]
-		switch {
-		case !exists:
+	for _, next := range updated {
+		covered := false
+		sameIdentityExtended := false
+		for _, prev := range old {
+			if !taintOverrideScopeAndFiltersCovered(next, prev) {
+				continue
+			}
+			if !taintOverrideBodyConstraintsCovered(next, prev) {
+				continue
+			}
+			if !next.ExpiresAt.After(prev.ExpiresAt) {
+				covered = true
+				break
+			}
+			sameIdentityExtended = true
+		}
+		if covered {
+			continue
+		}
+		key := taintOverrideReloadKey(next)
+		if sameIdentityExtended && !next.ExpiresAt.IsZero() {
+			added = append(added, fmt.Sprintf("%s expires_at=%s", key, next.ExpiresAt.UTC().Format(time.RFC3339)))
+		} else {
 			added = append(added, key)
-		case override.ExpiresAt.After(oldExpiresAt):
-			added = append(added, fmt.Sprintf("%s expires_at=%s", key, override.ExpiresAt.UTC().Format(time.RFC3339)))
 		}
 	}
 	return added
+}
+
+func taintOverrideScopeAndFiltersCovered(next, prev TaintTrustOverride) bool {
+	// Ordinary patterns and hostile literal references use different matching
+	// rules, so neither mode proves coverage for the other on reload.
+	if next.AfterHostile != prev.AfterHostile {
+		return false
+	}
+	if next.Scope != prev.Scope {
+		return false
+	}
+	// The HTTP matcher applies source and action globs with exact casing.
+	switch next.Scope {
+	case "source":
+		return next.SourceMatch == prev.SourceMatch &&
+			(prev.ActionMatch == "" || next.ActionMatch == prev.ActionMatch)
+	case "action":
+		return next.ActionMatch == prev.ActionMatch &&
+			(prev.SourceMatch == "" || next.SourceMatch == prev.SourceMatch)
+	default:
+		return next.SourceMatch == prev.SourceMatch && next.ActionMatch == prev.ActionMatch
+	}
+}
+
+// taintOverrideBodyConstraintsCovered reports whether next's HTTP body
+// constraints are at least as restrictive as prev's. Adding a constraint or
+// shrinking its allowed set is covered (tightening); removing a constraint or
+// admitting any new operation type or field value is not (widening).
+func taintOverrideBodyConstraintsCovered(next, prev TaintTrustOverride) bool {
+	if prev.GraphQL != nil {
+		if next.GraphQL == nil {
+			return false
+		}
+		prevOps := make(map[string]struct{}, len(prev.GraphQL.OperationTypes))
+		for _, op := range prev.GraphQL.OperationTypes {
+			prevOps[strings.ToLower(strings.TrimSpace(op))] = struct{}{}
+		}
+		for _, op := range next.GraphQL.OperationTypes {
+			if _, ok := prevOps[strings.ToLower(strings.TrimSpace(op))]; !ok {
+				return false
+			}
+		}
+	}
+	for field, prevVals := range prev.JSONFields {
+		nextVals, ok := next.JSONFields[field]
+		if !ok {
+			return false
+		}
+		allowed := make(map[string]struct{}, len(prevVals))
+		for _, v := range prevVals {
+			allowed[v] = struct{}{}
+		}
+		for _, v := range nextVals {
+			if _, ok := allowed[v]; !ok {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 func removedPatterns(old, updated []string) []string {
@@ -1855,18 +1923,42 @@ func taintOverrideReloadKey(override TaintTrustOverride) string {
 		// Exact matches distinguish case and whitespace in the action ref.
 		return fmt.Sprintf("scope=action action=%s after_hostile=true", override.ActionMatch)
 	}
-	scope := strings.ToLower(strings.TrimSpace(override.Scope))
-	source := strings.ToLower(strings.TrimSpace(override.SourceMatch))
-	action := strings.ToLower(strings.TrimSpace(override.ActionMatch))
+	scope := override.Scope
+	source := override.SourceMatch
+	action := override.ActionMatch
 
+	var base string
 	switch scope {
 	case "source":
-		return fmt.Sprintf("scope=%s source=%s", scope, source)
+		base = fmt.Sprintf("scope=%s source=%s", scope, source)
+		if action != "" {
+			base += " action=" + action
+		}
 	case "action":
-		return fmt.Sprintf("scope=%s action=%s", scope, action)
+		base = fmt.Sprintf("scope=%s action=%s", scope, action)
+		if source != "" {
+			base += " source=" + source
+		}
 	default:
-		return fmt.Sprintf("scope=%s source=%s action=%s", scope, source, action)
+		base = fmt.Sprintf("scope=%s source=%s action=%s", scope, source, action)
 	}
+	if override.GraphQL != nil {
+		ops := make([]string, 0, len(override.GraphQL.OperationTypes))
+		for _, op := range override.GraphQL.OperationTypes {
+			ops = append(ops, strings.ToLower(strings.TrimSpace(op)))
+		}
+		sort.Strings(ops)
+		base += " graphql=" + strings.Join(ops, "|")
+	}
+	if len(override.JSONFields) > 0 {
+		keys := make([]string, 0, len(override.JSONFields))
+		for k := range override.JSONFields {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		base += " json_fields=" + strings.Join(keys, ",")
+	}
+	return base
 }
 
 // ssrfIPAllowlistExpanded returns CIDR strings from updated that expand coverage

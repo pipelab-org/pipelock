@@ -10,7 +10,6 @@ import (
 	"math"
 	"mime"
 	"net/http"
-	"net/url"
 	"slices"
 	"strings"
 
@@ -53,7 +52,9 @@ func shouldBufferBodyForMCPHTTPTaint(cfg *config.Config, req *http.Request) bool
 	if !cfg.Taint.MatchesMCPHTTPEndpoint(req.URL) {
 		return false
 	}
-	if len(req.Trailer) > 0 || hasHTTPMethodOverrideHeader(req.Header) || hasNonIdentityContentEncoding(req.Header) {
+	if len(req.Trailer) > 0 || len(req.Header.Values("Trailer")) > 0 ||
+		hasHTTPMethodOverrideHeader(req.Header) || hasNonIdentityContentEncoding(req.Header) ||
+		hasMCPParamMirrorHeader(req.Header) {
 		return false
 	}
 	return isSingleJSONContentType(req.Header)
@@ -89,25 +90,23 @@ func bufferBoundedRequestBody(req *http.Request, maxBytes int) ([]byte, bool) {
 	return body, true
 }
 
-// mcpHTTPRecheckConfig returns the config a pre-send taint recheck evaluates.
-// A request admitted under MCP JSON-RPC classification loses it when a reload
-// removed its endpoint or disabled taint before release: the recheck then sees
-// the blanket HTTP classification and refuses a result that is now stricter.
-func mcpHTTPRecheckConfig(snapshot, live *config.Config, target *url.URL) *config.Config {
-	if snapshot == nil || live == nil || live == snapshot || !snapshot.Taint.MatchesMCPHTTPEndpoint(target) {
-		return snapshot
-	}
-	if live.Taint.Enabled && live.Taint.MatchesMCPHTTPEndpoint(target) {
-		return snapshot
-	}
-	revoked := snapshot.Clone()
-	revoked.Taint.MCPHTTPEndpoints = nil
-	return revoked
-}
-
 func hasHTTPMethodOverrideHeader(h http.Header) bool {
 	for _, name := range []string{"X-HTTP-Method-Override", "X-Method-Override", "X-HTTP-Method"} {
 		if len(h.Values(name)) > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+// hasMCPParamMirrorHeader reports whether any MCP 2026-07-28 mirrored
+// parameter header (Mcp-Param-*) is present. The forward/intercept proxy does
+// not hold the upstream tool schema required to validate mirrored parameters
+// against the JSON-RPC body, so any mirrored header fails closed to publish.
+func hasMCPParamMirrorHeader(h http.Header) bool {
+	const prefix = "Mcp-Param-"
+	for name := range h {
+		if len(name) >= len(prefix) && strings.EqualFold(name[:len(prefix)], prefix) {
 			return true
 		}
 	}

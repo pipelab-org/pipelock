@@ -21,6 +21,7 @@ import (
 
 	"github.com/luckyPipewrench/pipelock/internal/audit"
 	"github.com/luckyPipewrench/pipelock/internal/config"
+	"github.com/luckyPipewrench/pipelock/internal/edition"
 	"github.com/luckyPipewrench/pipelock/internal/envelope"
 	"github.com/luckyPipewrench/pipelock/internal/hitl"
 	"github.com/luckyPipewrench/pipelock/internal/receipt"
@@ -73,6 +74,7 @@ type taintDecision struct {
 	Authority            session.AuthorityKind
 	Result               session.PolicyDecisionResult
 	ActionRef            string
+	LegacyActionRef      string
 	AfterHostileRef      string
 	AfterHostileOverride bool
 	TaskOverrideApplied  bool
@@ -268,6 +270,10 @@ const unknownLengthBodyWait = 500 * time.Millisecond
 // Only methods whose class depends on body presence (and pinned transport
 // handshake POST routes) are settled.
 func settleUnknownLengthBody(r *http.Request, wait time.Duration) *http.Request {
+	return settleUnknownLengthHandshakeBody(r, wait, false)
+}
+
+func settleUnknownLengthHandshakeBody(r *http.Request, wait time.Duration, confirmedSlackQuery bool) *http.Request {
 	if r == nil || r.ProtoMajor < 2 || r.ContentLength >= 0 || len(r.TransferEncoding) > 0 || len(r.Trailer) > 0 ||
 		r.Body == nil || r.Body == http.NoBody {
 		return r
@@ -276,7 +282,7 @@ func settleUnknownLengthBody(r *http.Request, wait time.Duration) *http.Request 
 	case http.MethodGet, http.MethodHead, http.MethodOptions, http.MethodTrace:
 	case http.MethodPost:
 		if r.URL == nil || r.URL.User != nil ||
-			!session.MatchesTransportHandshakeRoute(r.Method, r.URL.Scheme, transportHandshakeHost(r.URL), r.URL.EscapedPath(), r.URL.RawQuery) {
+			!confirmedSlackQuery && !session.MatchesTransportHandshakeRoute(r.Method, r.URL.Scheme, transportHandshakeHost(r.URL), r.URL.EscapedPath(), r.URL.RawQuery) {
 			return r
 		}
 	default:
@@ -421,22 +427,51 @@ func transportHandshakeHost(u *url.URL) string {
 	return u.Hostname()
 }
 
+type httpTaintEvalOptions struct {
+	automaticRedirect   bool
+	confirmedSlackQuery bool
+	bodyCtx             *httpTaintBodyContext
+}
+
 func evaluateHTTPTaskTaint(cfg *config.Config, rec session.Recorder, method string, parsedURL *url.URL, body bool, task *forwardTaskAction) taintDecision {
 	return evaluateHTTPActionTaint(cfg, rec, method, parsedURL, body, task, false)
 }
 
 func evaluateHTTPActionTaint(cfg *config.Config, rec session.Recorder, method string, parsedURL *url.URL, body bool, task *forwardTaskAction, automaticRedirect bool) taintDecision {
-	return evaluateHTTPActionTaintWithRequest(cfg, rec, nil, method, parsedURL, body, nil, task, automaticRedirect)
+	return classifyHTTPActionTaint(cfg, rec, method, parsedURL, body, task, httpTaintEvalOptions{
+		automaticRedirect: automaticRedirect,
+	})
 }
 
 func evaluateHTTPRequestTaint(cfg *config.Config, rec session.Recorder, req *http.Request, body []byte, task *forwardTaskAction, automaticRedirect bool) taintDecision {
 	if req == nil {
-		return evaluateHTTPActionTaintWithRequest(cfg, rec, nil, "", nil, false, nil, task, automaticRedirect)
+		return classifyHTTPActionTaint(cfg, rec, "", nil, false, task, httpTaintEvalOptions{automaticRedirect: automaticRedirect})
 	}
-	return evaluateHTTPActionTaintWithRequest(cfg, rec, req, req.Method, req.URL, requestHasBody(req) || len(body) > 0, body, task, automaticRedirect)
+	bodyCtx := buildHTTPTaintBodyContext(cfg, req, body)
+	if bodyCtx != nil && body != nil {
+		bodyCtx.rawBody = body
+		bodyCtx.bodyPresent = true
+	}
+	return classifyHTTPActionTaint(cfg, rec, req.Method, req.URL, requestHasBody(req) || len(body) > 0, task, httpTaintEvalOptions{
+		automaticRedirect: automaticRedirect,
+		bodyCtx:           bodyCtx,
+	})
 }
 
-func evaluateHTTPActionTaintWithRequest(cfg *config.Config, rec session.Recorder, req *http.Request, method string, parsedURL *url.URL, body bool, bodyBytes []byte, task *forwardTaskAction, automaticRedirect bool) taintDecision {
+func evaluateHTTPTaskTaintWithBody(cfg *config.Config, rec session.Recorder, method string, parsedURL *url.URL, body bool, task *forwardTaskAction, bodyCtx *httpTaintBodyContext) taintDecision {
+	return classifyHTTPActionTaint(cfg, rec, method, parsedURL, body, task, httpTaintEvalOptions{
+		bodyCtx: bodyCtx,
+	})
+}
+
+func classifyHTTPTaskTaintWithBody(cfg *config.Config, rec session.Recorder, method string, parsedURL *url.URL, body bool, task *forwardTaskAction, confirmedSlackQuery bool, bodyCtx *httpTaintBodyContext) taintDecision {
+	return classifyHTTPActionTaint(cfg, rec, method, parsedURL, body, task, httpTaintEvalOptions{
+		confirmedSlackQuery: confirmedSlackQuery,
+		bodyCtx:             bodyCtx,
+	})
+}
+
+func classifyHTTPActionTaint(cfg *config.Config, rec session.Recorder, method string, parsedURL *url.URL, body bool, task *forwardTaskAction, opts httpTaintEvalOptions) taintDecision {
 	decision := taintDecision{
 		ActionClass: session.ActionClassRead,
 		Sensitivity: session.SensitivityNormal,
@@ -463,23 +498,30 @@ func evaluateHTTPActionTaintWithRequest(cfg *config.Config, rec session.Recorder
 		classifiedConfident bool
 		mcpClassified       bool
 		mcpClass            mcpHTTPClassification
+		legacyRef           string
 	)
-	if req != nil {
-		mcpClass, mcpClassified = classifyMCPHTTPRequest(cfg, req, bodyBytes, decision.Risk, automaticRedirect)
+	if opts.bodyCtx != nil && opts.bodyCtx.req != nil && !opts.bodyCtx.hasTrailer && opts.bodyCtx.bodyPresent {
+		mcpClass, mcpClassified = classifyMCPHTTPRequest(cfg, opts.bodyCtx.req, opts.bodyCtx.rawBody, decision.Risk, opts.automaticRedirect)
 	}
 	if mcpClassified {
 		decision.ActionClass = mcpClass.Class
 		decision.Sensitivity = mcpClass.Sensitivity
 		decision.ActionRef = mcpClass.ActionRef
+		legacyRef = mcpClass.ActionRef
+		decision.LegacyActionRef = legacyRef
 		classifiedConfident = mcpClass.Confident
 	} else {
+		classificationQuery := parsedURL.RawQuery
+		if opts.confirmedSlackQuery {
+			classificationQuery = ""
+		}
 		classified := session.ClassifyHTTPActionWithOptions(method, parsedURL.Path, cfg.Taint.ProtectedPaths, cfg.Taint.ElevatedPaths, session.ClassificationOptions{
 			FailSafe:    cfg.Taint.FailSafeClassification,
 			RequestBody: body,
 			Scheme:      parsedURL.Scheme,
 			Host:        transportHandshakeHost(parsedURL),
 			EscapedPath: parsedURL.EscapedPath(),
-			RawQuery:    parsedURL.RawQuery,
+			RawQuery:    classificationQuery,
 			HasUserinfo: parsedURL.User != nil,
 		})
 		decision.ActionClass = classified.Class
@@ -488,6 +530,11 @@ func evaluateHTTPActionTaintWithRequest(cfg *config.Config, rec session.Recorder
 		}
 		decision.Sensitivity = classified.Sensitivity
 		decision.ActionRef = httpActionRef(decision.ActionClass, method, parsedURL)
+		legacyRef = decision.ActionRef
+		if host := strings.ToLower(parsedURL.Host); host != canonicalActionRefHost(strings.ToLower(parsedURL.Scheme), parsedURL) {
+			legacyRef = formatHTTPActionRef(decision.ActionClass, method, parsedURL, host)
+		}
+		decision.LegacyActionRef = legacyRef
 		classifiedConfident = classified.Confident
 	}
 	decision.Result = session.PolicyMatrix{Profile: cfg.Taint.Policy}.EvaluateWithOptions(
@@ -499,7 +546,7 @@ func evaluateHTTPActionTaintWithRequest(cfg *config.Config, rec session.Recorder
 			TaskPermissionMatched:   matched,
 		},
 	)
-	afterHostileEligible := !automaticRedirect && parsedURL.User == nil
+	afterHostileEligible := !opts.automaticRedirect && parsedURL.User == nil
 	afterHostileRef := httpAfterHostileActionRef(decision.ActionClass, method, parsedURL)
 	if mcpClassified {
 		afterHostileRef = mcpClass.ExactAfterHostileRef
@@ -511,7 +558,7 @@ func evaluateHTTPActionTaintWithRequest(cfg *config.Config, rec session.Recorder
 		if mcpClassified {
 			return afterHostileRef != "" && cfg.Taint.AllowsActionAfterHostile(afterHostileRef, now)
 		}
-		return matchAfterHostileHTTPAction(cfg, afterHostileRef, decision.ActionRef, now)
+		return matchAfterHostileHTTPAction(cfg, afterHostileRef, legacyRef, now)
 	}
 	switch decision.Result.Reason {
 	case session.TaskPermissionRequired:
@@ -525,11 +572,13 @@ func evaluateHTTPActionTaintWithRequest(cfg *config.Config, rec session.Recorder
 		return decision
 	}
 	if tp, ok := rec.(session.TaskContextProvider); ok {
+		overrides := tp.RuntimeTrustOverrides()
 		var runtimeMatched bool
 		if mcpClassified {
-			runtimeMatched = runtimeTrustOverrideAppliesAll(tp.RuntimeTrustOverrides(), decision.Task, decision.Risk, mcpClass.OverrideRefs)
+			runtimeMatched = runtimeTrustOverrideAppliesAll(overrides, decision.Task, decision.Risk, mcpClass.OverrideRefs)
 		} else {
-			runtimeMatched = runtimeTrustOverrideApplies(tp.RuntimeTrustOverrides(), decision.Task, decision.Risk, decision.ActionRef)
+			runtimeMatched = runtimeTrustOverrideApplies(overrides, decision.Task, decision.Risk, decision.ActionRef) ||
+				(legacyRef != decision.ActionRef && runtimeTrustOverrideApplies(overrides, decision.Task, decision.Risk, legacyRef))
 		}
 		if runtimeMatched {
 			decision.Result = session.PolicyDecisionResult{Decision: session.PolicyAllow, Reason: "taint_runtime_task_override"}
@@ -541,7 +590,7 @@ func evaluateHTTPActionTaintWithRequest(cfg *config.Config, rec session.Recorder
 	if mcpClassified {
 		configOverrideMatched = trustOverrideAppliesAll(cfg.Taint.TrustOverrides, decision.Risk, mcpClass.OverrideRefs)
 	} else {
-		configOverrideMatched = trustOverrideApplies(cfg.Taint.TrustOverrides, decision.Risk, decision.ActionRef)
+		configOverrideMatched = trustOverrideAppliesWithBody(cfg.Taint.TrustOverrides, decision.Risk, decision.ActionRef, legacyRef, opts.bodyCtx)
 	}
 	if configOverrideMatched {
 		decision.Result = session.PolicyDecisionResult{Decision: session.PolicyAllow, Reason: "taint_trust_override"}
@@ -646,26 +695,163 @@ func httpAfterHostileActionRef(action session.ActionClass, method string, parsed
 }
 
 func httpActionRef(action session.ActionClass, method string, parsedURL *url.URL) string {
-	actionName := strings.ToLower(action.String())
-	methodName := strings.ToLower(method)
 	if parsedURL == nil {
-		return fmt.Sprintf("%s:%s", actionName, methodName)
+		return fmt.Sprintf("%s:%s", strings.ToLower(action.String()), strings.ToLower(method))
 	}
+	return formatHTTPActionRef(action, method, parsedURL, canonicalActionRefHost(strings.ToLower(parsedURL.Scheme), parsedURL))
+}
+
+func formatHTTPActionRef(action session.ActionClass, method string, parsedURL *url.URL, host string) string {
 	requestURI := parsedURL.RequestURI()
 	if requestURI == "" {
 		requestURI = "/"
 	}
 	return fmt.Sprintf(
 		"%s:%s:%s://%s%s",
-		actionName,
-		methodName,
+		strings.ToLower(action.String()),
+		strings.ToLower(method),
 		strings.ToLower(parsedURL.Scheme),
-		strings.ToLower(parsedURL.Host),
+		host,
 		requestURI,
 	)
 }
 
+// canonicalActionRefHost strips the redundant default port (:443 for https,
+// :80 for http) so TLS-intercepted URLs (which carry :443 from CONNECT) match
+// the same action_match expressions as forward-proxy URLs. Non-default ports
+// are preserved verbatim.
+func canonicalActionRefHost(scheme string, u *url.URL) string {
+	port := u.Port()
+	if (scheme == "https" && port == "443") || (scheme == "http" && port == "80") {
+		hostname := strings.ToLower(u.Hostname())
+		if strings.Contains(hostname, ":") {
+			return "[" + hostname + "]"
+		}
+		return hostname
+	}
+	return strings.ToLower(u.Host)
+}
+
+// liveAgentConfig returns the live config for profile from the active edition
+// so named-agent reloads and release rechecks never substitute the global
+// config's taint policy for an agent's own policy. When no edition is installed
+// (or a unit test swaps cfgPtr directly on a profile-less edition without
+// Reload), it falls back to CurrentConfig().
+func (p *Proxy) liveAgentConfig(profile string) *config.Config {
+	if p == nil {
+		return nil
+	}
+	if profile == "" || profile == agentAnonymous {
+		profile = edition.ProfileDefault
+	}
+	if snap := p.editionPtr.Load(); snap != nil && snap.Edition != nil {
+		if resolved, found := snap.LookupProfile(profile); resolved != nil && resolved.Config != nil {
+			if len(snap.KnownProfiles()) > 0 || (found && profile != edition.ProfileDefault) {
+				return resolved.Config
+			}
+		}
+	}
+	return p.CurrentConfig()
+}
+
+// splitHTTPActionRef splits an HTTP actionRef or action_match pattern around
+// the scheme ("https://" or "http://") at the URL boundary (before any path,
+// query, or fragment) into prefix, lowercased scheme, authority (host[:port]),
+// and remaining path/query/fragment.
+func splitHTTPActionRef(s string) (prefix, scheme, authority, rest string, ok bool) {
+	lower := strings.ToLower(s)
+	bestIdx := -1
+	bestScheme := ""
+	bestLen := 0
+	for _, candidate := range []struct {
+		name   string
+		marker string
+	}{
+		{name: "https", marker: "https://"},
+		{name: "http", marker: "http://"},
+	} {
+		idx := strings.Index(lower, candidate.marker)
+		if idx >= 0 && (bestIdx < 0 || idx < bestIdx) {
+			bestIdx = idx
+			bestScheme = candidate.name
+			bestLen = len(candidate.marker)
+		}
+	}
+	if bestIdx < 0 || strings.ContainsAny(s[:bestIdx], "/?#") {
+		return "", "", "", "", false
+	}
+	authStart := bestIdx + bestLen
+	tail := s[authStart:]
+	authEnd := strings.IndexAny(tail, "/?#")
+	if authEnd < 0 {
+		authEnd = len(tail)
+	}
+	return s[:bestIdx], bestScheme, tail[:authEnd], tail[authEnd:], true
+}
+
+// splitAuthorityHostPort splits a host[:port] authority while keeping brackets
+// on IPv6 literals intact.
+func splitAuthorityHostPort(authority string) (host, port string) {
+	if strings.HasPrefix(authority, "[") {
+		if end := strings.IndexByte(authority, ']'); end >= 0 {
+			if end+1 < len(authority) && authority[end+1] == ':' {
+				return authority[:end+1], authority[end+2:]
+			}
+			return authority, ""
+		}
+		return authority, ""
+	}
+	if colon := strings.LastIndexByte(authority, ':'); colon >= 0 {
+		return authority[:colon], authority[colon+1:]
+	}
+	return authority, ""
+}
+
+// actionRefMatchesPattern matches an actionRef against an action_match wildcard
+// pattern while keeping explicit default-port constraints (:443 for https, :80
+// for http) separate from host wildcards. A pattern such as
+// "publish:post:https://*:443/api/graphql" matches requests on the omitted or
+// explicit default port 443 and rejects explicit non-default ports such as
+// ":8443".
+func actionRefMatchesPattern(actionRef, pattern string) bool {
+	patPrefix, patScheme, patAuthority, patRest, patOK := splitHTTPActionRef(pattern)
+	if patOK {
+		defaultPort := ":80"
+		defaultPortNum := "80"
+		if patScheme == "https" {
+			defaultPort = ":443"
+			defaultPortNum = "443"
+		}
+		if len(patAuthority) > len(defaultPort) && strings.HasSuffix(patAuthority, defaultPort) {
+			hostPattern := patAuthority[:len(patAuthority)-len(defaultPort)]
+			refPrefix, refScheme, refAuthority, refRest, refOK := splitHTTPActionRef(actionRef)
+			if !refOK || refScheme != patScheme {
+				return false
+			}
+			refHost, refPort := splitAuthorityHostPort(refAuthority)
+			if refHost == "" || (refPort != "" && refPort != defaultPortNum) {
+				return false
+			}
+			return wildcardMatch(refPrefix, patPrefix) &&
+				wildcardMatch(refHost, hostPattern) &&
+				wildcardMatch(refRest, patRest)
+		}
+	}
+	return wildcardMatch(actionRef, pattern)
+}
+
+func overrideMatchesAnyRef(override config.TaintTrustOverride, risk session.SessionRisk, actionRef, legacyRef string) bool {
+	if overrideMatches(override, risk, actionRef) {
+		return true
+	}
+	return legacyRef != "" && legacyRef != actionRef && overrideMatches(override, risk, legacyRef)
+}
+
 func trustOverrideApplies(overrides []config.TaintTrustOverride, risk session.SessionRisk, actionRef string) bool {
+	return trustOverrideAppliesWithBody(overrides, risk, actionRef, actionRef, nil)
+}
+
+func trustOverrideAppliesWithBody(overrides []config.TaintTrustOverride, risk session.SessionRisk, actionRef, legacyRef string, bodyCtx *httpTaintBodyContext) bool {
 	now := time.Now().UTC()
 	for _, override := range overrides {
 		if override.AfterHostile {
@@ -674,7 +860,10 @@ func trustOverrideApplies(overrides []config.TaintTrustOverride, risk session.Se
 		if !override.ExpiresAt.IsZero() && override.ExpiresAt.Before(now) {
 			continue
 		}
-		if !overrideMatches(override, risk, actionRef) {
+		if !overrideMatchesAnyRef(override, risk, actionRef, legacyRef) {
+			continue
+		}
+		if !taintOverrideBodyMatches(override, bodyCtx) {
 			continue
 		}
 		return true
@@ -682,10 +871,26 @@ func trustOverrideApplies(overrides []config.TaintTrustOverride, risk session.Se
 	return false
 }
 
+func hasCandidateBodyTrustOverride(overrides []config.TaintTrustOverride, risk session.SessionRisk, actionRef, legacyRef string) bool {
+	now := time.Now().UTC()
+	for _, override := range overrides {
+		if override.AfterHostile || !override.HasHTTPBodyConstraints() {
+			continue
+		}
+		if !override.ExpiresAt.IsZero() && override.ExpiresAt.Before(now) {
+			continue
+		}
+		if overrideMatchesAnyRef(override, risk, actionRef, legacyRef) {
+			return true
+		}
+	}
+	return false
+}
+
 func overrideMatches(override config.TaintTrustOverride, risk session.SessionRisk, actionRef string) bool {
 	switch override.Scope {
 	case taintScopeAction:
-		if override.ActionMatch == "" || !wildcardMatch(actionRef, override.ActionMatch) {
+		if override.ActionMatch == "" || !actionRefMatchesPattern(actionRef, override.ActionMatch) {
 			return false
 		}
 		if override.SourceMatch != "" && !riskSourceMatches(risk, override.SourceMatch) {
@@ -696,7 +901,7 @@ func overrideMatches(override config.TaintTrustOverride, risk session.SessionRis
 		if override.SourceMatch == "" || !riskSourceMatches(risk, override.SourceMatch) {
 			return false
 		}
-		if override.ActionMatch != "" && !wildcardMatch(actionRef, override.ActionMatch) {
+		if override.ActionMatch != "" && !actionRefMatchesPattern(actionRef, override.ActionMatch) {
 			return false
 		}
 		return true
@@ -717,7 +922,7 @@ func runtimeTrustOverrideApplies(overrides []session.TrustOverride, task session
 		if !override.ExpiresAt.IsZero() && override.ExpiresAt.Before(now) {
 			continue
 		}
-		if override.ActionMatch != "" && !wildcardMatch(actionRef, override.ActionMatch) {
+		if override.ActionMatch != "" && !actionRefMatchesPattern(actionRef, override.ActionMatch) {
 			continue
 		}
 		if override.SourceMatch != "" && !riskSourceMatches(risk, override.SourceMatch) {
@@ -766,8 +971,9 @@ func wildcardMatch(value, pattern string) bool {
 // taintAdmission is the decision a request was admitted under and whether
 // that admission relied on operator reauthorization.
 type taintAdmission struct {
-	decision     taintDecision
-	reauthorized bool
+	decision           taintDecision
+	reauthorized       bool
+	ingressHasTrailers bool
 }
 
 // forwardPreSendTaintRecheck re-evaluates taint for a forward request whose
@@ -778,13 +984,17 @@ type taintAdmission struct {
 // approval of this exact action still covers it); or a task change for an
 // admission bound to its task. Approval cannot be requested at this point.
 func forwardPreSendTaintRecheck(cfg *config.Config, rec session.Recorder, outReq *http.Request, body []byte, task *forwardTaskAction, admission taintAdmission) (taintDecision, string) {
-	after := evaluateHTTPRequestTaint(cfg, rec, outReq, body, task, false)
+	bodyCtx := buildHTTPTaintBodyContext(cfg, outReq, body)
+	if bodyCtx != nil && admission.ingressHasTrailers {
+		bodyCtx.hasTrailer = true
+	}
+	after := evaluateHTTPTaskTaintWithBody(cfg, rec, outReq.Method, outReq.URL, requestHasBody(outReq), task, bodyCtx)
 	if after.Result.Reason == session.TaskPermissionRequired && !task.action.Valid() {
 		// Exposure arrived after admission, so the exact action was never
 		// bound. Bind it now so an existing exact grant can still match; an
 		// unbuffered body yields no action and stays refused.
 		task.action = task.lateRequestTaskAction(outReq, body, taskActionBodyLimit(cfg))
-		after = evaluateHTTPRequestTaint(cfg, rec, outReq, body, task, false)
+		after = evaluateHTTPTaskTaintWithBody(cfg, rec, outReq.Method, outReq.URL, requestHasBody(outReq), task, bodyCtx)
 	}
 	return after, taskTaintRecheckReason(admission.decision, after, admission.reauthorized)
 }
@@ -813,6 +1023,7 @@ func releaseTaintDecision(admitted, after taintDecision) taintDecision {
 		released.ActionClass = after.ActionClass
 		released.Sensitivity = after.Sensitivity
 		released.ActionRef = after.ActionRef
+		released.LegacyActionRef = after.LegacyActionRef
 		released.AfterHostileRef = after.AfterHostileRef
 		released.AfterHostileOverride = after.AfterHostileOverride
 		released.TaskOverrideApplied = after.TaskOverrideApplied
@@ -836,7 +1047,11 @@ func (p *Proxy) afterHostileOverrideCurrent(d taintDecision) bool {
 	if strings.HasPrefix(canonicalRef, "mcp:") {
 		return cfg.Taint.AllowsActionAfterHostile(canonicalRef, now)
 	}
-	return matchAfterHostileHTTPAction(cfg, canonicalRef, d.ActionRef, now)
+	rawRef := d.LegacyActionRef
+	if rawRef == "" {
+		rawRef = d.ActionRef
+	}
+	return matchAfterHostileHTTPAction(cfg, canonicalRef, rawRef, now)
 }
 
 func (d taintDecision) auditDecision() audit.TaintDecision {
