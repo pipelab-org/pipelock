@@ -131,6 +131,7 @@ func testTaintFormFieldsHTTPTransport(t *testing.T, scheme string, bodyScan bool
 		{name: "quoted UTF-8 and unrelated parameter", body: taintFormBody, headers: http.Header{
 			"Content-Type": {taintFormMediaType + `; profile="test; charset=example"; charset="UTF-8"`},
 		}, allow: true},
+		{name: "unrelated nested fields", body: taintFormBody + "&metadata[a]=1&metadata[b]=2&user.name=x", allow: true},
 		{name: "wrong value", body: "grant_type=authorization_code&client_id=worker"},
 		{name: "value case", body: "grant_type=REFRESH_TOKEN&client_id=worker"},
 		{name: "key case", body: "Grant_type=refresh_token&client_id=worker"},
@@ -140,6 +141,18 @@ func testTaintFormFieldsHTTPTransport(t *testing.T, scheme string, bodyScan bool
 		{name: "case alias after decoding", body: taintFormBody + "&%47rant_type=refresh_token"},
 		{name: "duplicate extra field", body: taintFormBody + "&scope=read&%73cope=read"},
 		{name: "unicode case alias in extra field", body: taintFormBody + "&key=one&%E2%84%AAey=two"},
+		// Lenient parsers such as PHP map these keys onto grant_type, and a
+		// later occurrence replaces the value Pipelock checked.
+		{name: "dot alias of pinned field", body: taintFormBody + "&grant.type=password"},
+		{name: "space alias of pinned field", body: taintFormBody + "&grant+type=password"},
+		{name: "leading space alias of pinned field", body: taintFormBody + "&+grant_type=password"},
+		{name: "unmatched bracket alias of pinned field", body: taintFormBody + "&grant%5Btype=password"},
+		{name: "array alias of pinned field", body: taintFormBody + "&grant_type%5B%5D=password"},
+		{name: "method override field", body: taintFormBody + "&_method=DELETE"},
+		{name: "mangled method override field", body: taintFormBody + "&.method=DELETE"},
+		{name: "nested method override field", body: taintFormBody + "&_method[x]=DELETE"},
+		// PHP treats decoded names as C strings, so a NUL truncates the name.
+		{name: "NUL-truncated alias of pinned field", body: taintFormBody + "&grant_type%00x=password"},
 		{name: "raw semicolon", body: taintFormBody + "&scope=read;write"},
 		{name: "empty segment", body: taintFormBody + "&&scope=read"},
 		{name: "trailing delimiter", body: taintFormBody + "&"},

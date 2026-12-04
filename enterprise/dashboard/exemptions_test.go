@@ -834,3 +834,30 @@ func TestExemptions_TaintTrustOverrideShowsAfterHostile(t *testing.T) {
 		}
 	}
 }
+
+func TestExemptions_TaintTrustOverrideShowsFormFields(t *testing.T) {
+	t.Parallel()
+
+	cfg := &config.Config{Taint: config.TaintConfig{TrustOverrides: []config.TaintTrustOverride{{
+		Scope:       "action",
+		ActionMatch: "publish:post:https://api.vendor.example/oauth/token",
+		FormFields:  map[string][]string{"grant_type": {"refresh_token", "client_credentials"}, "client_id": {"worker"}},
+		ExpiresAt:   time.Now().Add(time.Hour),
+	}}}}
+	entries := NewReadModel(Options{Config: cfg}).Exemptions().Entries
+	if len(entries) != 1 {
+		t.Fatalf("len(Entries) = %d, want 1; entries=%+v", len(entries), entries)
+	}
+	var got string
+	for _, attribute := range entries[0].Attributes {
+		if attribute.Name == "form_fields" {
+			got = attribute.Value
+		}
+		if attribute.Name == "json_fields" {
+			t.Fatalf("form-only override unexpectedly included json_fields: %+v", entries[0].Attributes)
+		}
+	}
+	if want := "client_id=[worker]; grant_type=[client_credentials, refresh_token]"; got != want {
+		t.Fatalf("form_fields = %q, want %q", got, want)
+	}
+}

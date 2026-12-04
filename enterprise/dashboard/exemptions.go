@@ -273,7 +273,8 @@ func enumerateExemptionEntries(cfg *config.Config) []ExemptionEntry {
 			attrIfSet("action_match", override.ActionMatch),
 			attrIfSet("after_hostile", afterHostile),
 			attrIfSet("graphql.operation_types", formatTaintOverrideGraphQL(override.GraphQL)),
-			attrIfSet("json_fields", formatTaintOverrideJSONFields(override.JSONFields)),
+			attrIfSet("json_fields", formatTaintOverrideFields(override.JSONFields)),
+			attrIfSet("form_fields", formatTaintOverrideFields(override.FormFields)),
 			attrIfSet("expires_at", formatTaintOverrideExpiresAt(override.ExpiresAt)),
 			attrIfSet("reason", override.Reason),
 		))
@@ -376,7 +377,7 @@ func formatTaintOverrideGraphQL(gql *config.TaintTrustOverrideGraphQL) string {
 	return strings.Join(ops, ", ")
 }
 
-func formatTaintOverrideJSONFields(fields map[string][]string) string {
+func formatTaintOverrideFields(fields map[string][]string) string {
 	if fields == nil {
 		return ""
 	}

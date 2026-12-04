@@ -195,10 +195,47 @@ func taintOverrideFormContentType(header string) bool {
 	return !hasCharset || strings.EqualFold(charset, "utf-8")
 }
 
+// formMethodOverrideField is the body field that Rack, Symfony and Laravel
+// read to tunnel a different effective method through a form POST.
+const formMethodOverrideField = "_method"
+
+var (
+	formKeyNameMangler   = strings.NewReplacer(" ", "_", ".", "_")
+	formKeySuffixMangler = strings.NewReplacer(" ", "_", ".", "_", "[", "_")
+)
+
+// formKeyAlias approximates the top-level name a lenient form parser gives a
+// key. PHP drops leading spaces, turns spaces and dots in the name into "_",
+// builds an array from "name[...]" and turns an unmatched "[" into "_". It
+// also reads names as C strings, so callers reject a decoded NUL first. A
+// distinct body key with a pinned field's alias could replace that field's
+// value upstream after Pipelock checked the exact key.
+func formKeyAlias(key string) string {
+	key = strings.TrimLeft(key, " ")
+	base, rest := key, ""
+	if i := strings.IndexByte(key, '['); i >= 0 {
+		base, rest = key[:i], key[i:]
+		if !strings.Contains(rest, "]") {
+			rest = "_" + formKeySuffixMangler.Replace(rest[1:])
+		}
+	}
+	return jsonscan.FoldKey(formKeyNameMangler.Replace(base) + rest)
+}
+
+// formAliasCollides reports whether alias names target itself or nests below it.
+func formAliasCollides(alias, target string) bool {
+	return alias == target || strings.HasPrefix(alias, target+"[")
+}
+
 func taintOverrideFormFieldsMatch(fields map[string][]string, body string) bool {
 	if strings.Contains(body, ";") {
 		return false
 	}
+	pinnedAliases := make(map[string]string, len(fields))
+	for pinned := range fields {
+		pinnedAliases[pinned] = formKeyAlias(pinned)
+	}
+	methodAlias := formKeyAlias(formMethodOverrideField)
 	seen := make(map[string]struct{}, len(fields))
 	matched := 0
 	for pair := range strings.SplitSeq(body, "&") {
@@ -207,7 +244,7 @@ func taintOverrideFormFieldsMatch(fields map[string][]string, body string) bool 
 			return false
 		}
 		key, err := url.QueryUnescape(rawKey)
-		if err != nil || !utf8.ValidString(key) {
+		if err != nil || !utf8.ValidString(key) || strings.IndexByte(key, 0) >= 0 {
 			return false
 		}
 		folded := jsonscan.FoldKey(key)
@@ -215,6 +252,15 @@ func taintOverrideFormFieldsMatch(fields map[string][]string, body string) bool 
 			return false
 		}
 		seen[folded] = struct{}{}
+		alias := formKeyAlias(key)
+		if formAliasCollides(alias, methodAlias) {
+			return false
+		}
+		for pinned, pinnedAlias := range pinnedAliases {
+			if key != pinned && formAliasCollides(alias, pinnedAlias) {
+				return false
+			}
+		}
 
 		value, err := url.QueryUnescape(rawValue)
 		if err != nil || !utf8.ValidString(value) {
