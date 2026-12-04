@@ -181,7 +181,7 @@ func TestAgentControlDirectoryAndSedForms(t *testing.T) {
 		})
 	}
 	for _, cmd := range []string{
-		`ls .claude`, `cp .claude/settings.json backup`, `cp .claude/settings.json ~/backups/settings.json`, `cp -v .envrc /tmp/envrc.bak`, `cp .git/hooks/pre-commit hooks-backup/`, `cp -r .claude backup`, `mv .claude .claude.bak`,
+		`ls .claude`, `cp .claude/settings.json backup`, `cp .claude/settings.json ~/backups/settings.json`, `cp -v .envrc /tmp/envrc.bak`, `cp -r .claude/hooks backup-hooks`, `cp .git/hooks/pre-commit hooks-backup/`, `cp -r .claude backup`, `mv .claude .claude.bak`,
 		`sed -n p .claude/settings.json`, `sed s/a/b/ .envrc`, `cp notes.md docs/claude`,
 	} {
 		t.Run("allowed/"+cmd, func(t *testing.T) {
@@ -198,7 +198,7 @@ func TestAgentControlDirectoryOperandEnds(t *testing.T) {
 	for _, cmd := range []string{
 		`cp /tmp/settings.json .claude > /dev/null`, `cp /tmp/settings.json .claude # backup`, `cp /tmp/settings.json .claude/.`,
 		`mv /tmp/settings.json ~/.codex 2>/dev/null`, `cp /tmp/settings.json .claude</dev/null`,
-		`cp /tmp/a#b/settings.json .claude`, `cp x .claude/settings.json -f`, `mv x .envrc --force`, `cp x .claude -f`, `cp /tmp/a#b/settings.json .claude # note`,
+		`cp /tmp/a#b/settings.json .claude`, `cp x .claude/settings.json -f`, `echo x | tee .envrc`, `tee .claude/settings.json < /tmp/x`, `cp -l .claude/settings.json settings-alias`, `cp -s .envrc envrc-link`, `cp --link .git/hooks/pre-commit hook-alias`, `cp --symbolic-link ~/.codex/config.toml cfg`, `mv x .envrc --force`, `cp x .claude -f`, `cp /tmp/a#b/settings.json .claude # note`,
 	} {
 		t.Run(cmd, func(t *testing.T) {
 			v := toolCallVerdict(t, pc, "bash", map[string]any{"command": cmd})
