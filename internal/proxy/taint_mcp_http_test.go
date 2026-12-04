@@ -7,6 +7,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"errors"
 	"io"
 	"math"
 	"net/http"
@@ -711,6 +712,23 @@ func TestBufferBoundedRequestBodyPreservesOversizedBody(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("partial read error preserved", func(t *testing.T) {
+		wantErr := errors.New("simulated body read failure")
+		prefix := "partial-json-prefix"
+		req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "http://mcp.vendor.example/mcp", io.NopCloser(io.MultiReader(strings.NewReader(prefix), bodyReadFailure{err: wantErr})))
+		got, ok := bufferBoundedRequestBody(req, 1024)
+		if ok || got != nil {
+			t.Fatalf("bufferBoundedRequestBody = (%q, %v), want (nil, false)", got, ok)
+		}
+		forwarded, err := io.ReadAll(req.Body)
+		if !errors.Is(err, wantErr) {
+			t.Fatalf("read error = %v, want %v", err, wantErr)
+		}
+		if string(forwarded) != prefix {
+			t.Fatalf("forwarded prefix = %q, want %q", forwarded, prefix)
+		}
+	})
 }
 
 func TestForwardProxyMCPHTTPOversizedBodyForwardedIntact(t *testing.T) {

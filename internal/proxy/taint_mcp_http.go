@@ -74,11 +74,18 @@ func bufferBoundedRequestBody(req *http.Request, maxBytes int) ([]byte, bool) {
 		limit++
 	}
 	body, err := io.ReadAll(io.LimitReader(orig, limit))
-	if err != nil || len(body) > maxBytes {
-		req.Body = struct {
-			io.Reader
-			io.Closer
-		}{io.MultiReader(bytes.NewReader(body), orig), orig}
+	if err != nil {
+		req.Body = multiReadCloser{
+			Reader: io.MultiReader(bytes.NewReader(body), bodyReadFailure{err: err}),
+			Closer: orig,
+		}
+		return nil, false
+	}
+	if len(body) > maxBytes {
+		req.Body = multiReadCloser{
+			Reader: io.MultiReader(bytes.NewReader(body), orig),
+			Closer: orig,
+		}
 		return nil, false
 	}
 	_ = orig.Close()

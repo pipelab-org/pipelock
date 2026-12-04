@@ -2486,7 +2486,7 @@ func (p *Proxy) handleForwardHTTP(w http.ResponseWriter, r *http.Request) {
 	ctx = withAllowedSSRFDialScanSnapshot(ctx, sc, r.URL.Hostname(), effectiveURLPort(r.URL), result)
 	// Record the request before forwarding so a value it carries cannot later
 	// mint as a server-issued ID. Deferred taint admission records at release.
-	if !forwardDeferredBodyOverride {
+	if !forwardDeferredBodyOverride && !forwardTaintDeferred {
 		p.recordIssuerForwardSent(cfg, agent, clientIP, id.Auth, r, forwardBodyBytes)
 	}
 	outReq := r.Clone(ctx)
@@ -2885,7 +2885,7 @@ func (p *Proxy) handleForwardHTTP(w http.ResponseWriter, r *http.Request) {
 			"blocked: query replay evidence revoked before send", http.StatusForbidden)
 		return
 	}
-	if forwardDeferredBodyOverride {
+	if forwardDeferredBodyOverride || forwardTaintDeferred {
 		issuerBody := forwardBodyBytes
 		if issuerBody == nil {
 			issuerBody = retainedRequestBody(outReq, taintBodyLimit(cfg))
