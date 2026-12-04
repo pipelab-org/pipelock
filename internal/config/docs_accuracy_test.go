@@ -170,31 +170,55 @@ func TestDocsLocalLinksResolve(t *testing.T) {
 	}
 }
 
-var agentsRepoPathPattern = regexp.MustCompile("`((?:internal|cmd|docs|sdk|scripts|examples|enterprise|configs|release|test|\\.github|charts|deploy|pkg)/[A-Za-z0-9._/-]+)`")
+var agentsBacktickTokenPattern = regexp.MustCompile("`([^`\\s]+)`")
 
 func TestDocsAgentsRepoPathsExist(t *testing.T) {
 	t.Parallel()
 
 	root := repoRootForDocsAccuracy(t)
-	body := readDocAccuracyFile(t, root, "AGENTS.md")
-	matches := agentsRepoPathPattern.FindAllStringSubmatch(body, -1)
-	if len(matches) == 0 {
-		t.Fatal("AGENTS.md: expected at least one backticked repository path to verify")
+	entries, err := os.ReadDir(root)
+	if err != nil {
+		t.Fatalf("read repo root: %v", err)
 	}
-	seen := make(map[string]struct{}, len(matches))
+	topDirs := make(map[string]struct{}, len(entries))
+	for _, entry := range entries {
+		if entry.IsDir() && entry.Name() != ".git" {
+			topDirs[entry.Name()] = struct{}{}
+		}
+	}
+
+	body := readDocAccuracyFile(t, root, "AGENTS.md")
+	matches := agentsBacktickTokenPattern.FindAllStringSubmatch(body, -1)
+	seen := make(map[string]struct{})
 	for _, match := range matches {
-		rel := strings.TrimRight(match[1], "/")
-		if rel == "" {
+		token := match[1]
+		if strings.ContainsAny(token, "*<>?{}") || strings.Contains(token, "://") {
 			continue
 		}
+		slash := strings.IndexByte(token, '/')
+		if slash <= 0 {
+			continue
+		}
+		prefix := token[:slash]
+		if _, ok := topDirs[prefix]; !ok {
+			continue
+		}
+		rel := token
+		if colon := strings.IndexByte(rel, ':'); colon > 0 {
+			rel = rel[:colon]
+		}
+		rel = strings.TrimRight(rel, "/")
 		if _, dup := seen[rel]; dup {
 			continue
 		}
 		seen[rel] = struct{}{}
 		target := filepath.Join(root, filepath.FromSlash(rel))
-		if _, err := os.Stat(target); err != nil {
-			t.Errorf("AGENTS.md: referenced repo path does not exist: %s", match[1])
+		if _, statErr := os.Stat(target); statErr != nil {
+			t.Errorf("AGENTS.md: referenced repo path does not exist: %s", token)
 		}
+	}
+	if len(seen) == 0 {
+		t.Fatal("AGENTS.md: expected at least one backticked repository path to verify")
 	}
 }
 
