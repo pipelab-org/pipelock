@@ -38,6 +38,7 @@ func TestExternalVsLocalMCPActionClassification(t *testing.T) {
 	t.Run("remote_external_server_promotes_writes_but_allows_reads", func(t *testing.T) {
 		t.Parallel()
 		cfg := config.Defaults()
+		cfg.Taint.MCPToolClasses = map[string]string{"edit_page": "write"}
 		opts := MCPProxyOpts{
 			Scanner:             testScannerWithAction(t, config.ActionWarn),
 			Rec:                 taintedRecorder(),
@@ -118,7 +119,7 @@ func TestExternalVsLocalMCPActionClassification(t *testing.T) {
 			TaintCfg:            &cfg.Taint,
 			TaintExternalSource: true,
 			TaintTrustedSource:  true,
-			Transport:           transportMCPHTTP,
+			Transport:           transportMCPStdio,
 		}
 		writeMsg := []byte(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"edit_scratch","arguments":{"path":"/tmp/a.txt"}}}`)
 		if blocked := scanHTTPInput(writeMsg, &bytes.Buffer{}, "sess", "sess", trustedOpts); blocked != nil {
@@ -129,4 +130,19 @@ func TestExternalVsLocalMCPActionClassification(t *testing.T) {
 			t.Fatal("operator-pinned publish tool reply_to_threads was not refused headless")
 		}
 	})
+}
+
+func TestTrustedRemoteWriteStillPublishes(t *testing.T) {
+	for _, transport := range []string{"mcp_http_upstream", "mcp_http_listener", "mcp_ws"} {
+		t.Run(transport, func(t *testing.T) {
+			cfg := config.Defaults()
+			rec := &taintRecorder{}
+			rec.ObserveRisk(session.RiskObservation{Source: session.TaintSourceRef{Level: session.TaintExternalUntrusted}})
+			opts := MCPProxyOpts{Rec: rec, TaintCfg: &cfg.Taint, TaintExternalSource: true, TaintTrustedSource: true, Transport: transport}
+			got := evaluateMCPTaskTaint(opts, "edit_page", `{"path":"/tmp/page"}`, session.TaskAction{})
+			if got.ActionClass != session.ActionClassPublish {
+				t.Fatalf("class = %s, want publish", got.ActionClass)
+			}
+		})
+	}
 }

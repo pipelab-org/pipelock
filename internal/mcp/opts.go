@@ -855,6 +855,16 @@ func (o MCPProxyOpts) taintCfg() *config.TaintConfig {
 	return o.TaintCfg
 }
 
+// Remote transport writes cross a service boundary even when its responses are trusted.
+func (o MCPProxyOpts) mcpActionExternal() bool {
+	switch o.Transport {
+	case "mcp_http_upstream", "mcp_http_listener", "mcp_ws":
+		return true
+	default:
+		return o.mcpResponseTaintExternal()
+	}
+}
+
 func (o MCPProxyOpts) mcpResponseTaintExternal() bool {
 	trusted := o.TaintTrustedSource
 	if o.TaintTrustedSourceFn != nil {

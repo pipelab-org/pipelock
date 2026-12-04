@@ -355,7 +355,7 @@ func ClassifyMCPToolCallWithOptions(toolName, argsJSON string, protectedPatterns
 			}
 			return ActionClassification{Class: ActionClassExec, Sensitivity: SensitivityProtected, ActionRef: targetPath, OverrideRefs: targets.refs, Confident: true}
 		}
-		if declared == ActionClassRead && hasMutatingNetworkMethod(argsJSON) {
+		if (declared == ActionClassRead || declared == ActionClassWrite) && hasMutatingNetworkMethod(argsJSON) {
 			return ActionClassification{Class: ActionClassPublish, Sensitivity: SensitivityElevated, ActionRef: targetURL, OverrideRefs: targets.urls, Confident: true}
 		}
 		switch declared {
@@ -370,6 +370,9 @@ func ClassifyMCPToolCallWithOptions(toolName, argsJSON string, protectedPatterns
 				Confident:    parsed || argsJSON == "",
 			}
 		case ActionClassWrite:
+			if opts.ExternalMCPServer {
+				return ActionClassification{Class: ActionClassPublish, Sensitivity: max(SensitivityElevated, pathClass.Sensitivity), ActionRef: firstNonEmptyRef(targetURL, pathClass.ActionRef), OverrideRefs: preferRefs(targets.urls, pathClass.OverrideRefs), Confident: pathClass.Confident}
+			}
 			return ActionClassification{
 				Class:        ActionClassWrite,
 				Sensitivity:  pathClass.Sensitivity,

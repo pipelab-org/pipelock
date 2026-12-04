@@ -187,7 +187,7 @@ func TestOperatorMCPToolClassesPrecedence(t *testing.T) {
 	t.Parallel()
 
 	// Operator pins unknown/custom tools to publish or exec, and can explicitly
-	// keep a specific external tool as write or read.
+	// classify custom writes and reads.
 	opts := session.ClassificationOptions{
 		ExternalMCPServer: true,
 		MCPToolClasses: map[string]string{
@@ -206,7 +206,8 @@ func TestOperatorMCPToolClassesPrecedence(t *testing.T) {
 		{"mcp__forum__reply_to_threads", `{"thread_id":"t1","body":"hi"}`, session.ActionClassPublish},
 		{"add.comment", `{"body":"hi"}`, session.ActionClassPublish},
 		{"custom_migrator", `{"target":"db"}`, session.ActionClassExec},
-		{"scratch_write", `{"path":"/tmp/scratch.txt"}`, session.ActionClassWrite},
+		{"scratch_write", `{"path":"/tmp/scratch.txt"}`, session.ActionClassPublish},
+		{"scratch_write", `{"method":"DELETE"}`, session.ActionClassPublish},
 		{"custom_lookup", `{"id":"123"}`, session.ActionClassRead},
 		// Non-downgradeable security invariants: secret paths, exec intent, and
 		// mutating network methods still override operator read/write pins.
@@ -285,5 +286,13 @@ func TestPublicationMethodTools(t *testing.T) {
 				t.Fatalf("class = %s, want publish=%v", got, tc.publish)
 			}
 		})
+	}
+}
+
+func TestDeclaredWriteNetworkMethodLocal(t *testing.T) {
+	opts := session.ClassificationOptions{MCPToolClasses: map[string]string{"custom_op": "write"}}
+	got := session.ClassifyMCPToolCallWithOptions("custom_op", `{"method":"DELETE"}`, nil, nil, opts)
+	if got.Class != session.ActionClassPublish {
+		t.Fatalf("class = %s, want publish", got.Class)
 	}
 }

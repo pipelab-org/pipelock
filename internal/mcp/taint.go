@@ -142,7 +142,7 @@ func evaluateMCPTaskTaint(opts MCPProxyOpts, toolName, argsJSON string, action s
 		session.ClassificationOptions{
 			FailSafe:          taintCfg.FailSafeClassification,
 			HostileMCP:        decision.Risk.Level >= session.TaintExternalHostile,
-			ExternalMCPServer: opts.mcpResponseTaintExternal(),
+			ExternalMCPServer: opts.mcpActionExternal(),
 			MCPToolClasses:    taintCfg.MCPToolClasses,
 		},
 	)
