@@ -133,7 +133,7 @@ func TestExternalVsLocalMCPActionClassification(t *testing.T) {
 }
 
 func TestTrustedRemoteWriteStillPublishes(t *testing.T) {
-	for _, transport := range []string{"mcp_http_upstream", "mcp_http_listener", "mcp_ws"} {
+	for _, transport := range []string{transportMCPHTTP, "mcp_http_upstream", "mcp_http_listener", "mcp_ws"} {
 		t.Run(transport, func(t *testing.T) {
 			cfg := config.Defaults()
 			rec := &taintRecorder{}
