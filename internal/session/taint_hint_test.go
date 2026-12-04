@@ -16,7 +16,7 @@ func TestTaintApprovalUnavailableHint(t *testing.T) {
 		{ActionClassPublish, "publish"}, {ActionClassWrite, "write"}, {ActionClass(255), "unknown"},
 	} {
 		hint := TaintApprovalUnavailableHint(tc.class)
-		if !strings.Contains(hint, tc.want) || !strings.Contains(hint, "untrusted") || !strings.Contains(hint, "approval") || !strings.Contains(hint, "clean session") {
+		if !strings.Contains(hint, tc.want) || !strings.Contains(hint, "untrusted") || !strings.Contains(hint, "approver") || !strings.Contains(hint, "Tell the user") || strings.Contains(hint, "clean session") {
 			t.Errorf("hint = %q", hint)
 		}
 		if len(hint) > 256 || strings.ContainsAny(hint, "\r\n") {
