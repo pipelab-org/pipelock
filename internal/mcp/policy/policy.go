@@ -2052,8 +2052,8 @@ const (
 	// copy, move or link destination; the copied file keeps its own name inside it.
 	agentControlDirDestination = `[\x22\x27]?(?:[^\s;|&\x22\x27]*/)?\.(?:claude|cursor|gemini|codex)(?:/\.?)?[\x22\x27]?`
 	// commandOperandEnd ends a final operand: end of command, a separator,
-	// a comment, or an output or input redirection.
-	commandOperandEnd       = `\s*(?:$|[;|&#]|[0-9]*[<>])`
+	// a comment that starts a word, or an output or input redirection.
+	commandOperandEnd       = `\s*(?:$|[;|&]|\s#|[0-9]*[<>])`
 	shellProfilePathPattern = `(?:^|[\\/])\.(?:bashrc|bash_profile|profile|zshrc|zprofile|zshenv|bash_logout)\b|/etc/profile\b`
 	// The audit namespaces are matched as path segments anywhere in the value,
 	// not only at an absolute-path start. A start anchor treated `//var/log/x`,
@@ -2301,8 +2301,8 @@ func DefaultToolPolicyRules() []config.ToolPolicyRule {
 		},
 		{
 			Name:        "Agent Control File Write via Command",
-			ToolPattern: `(?i)^(bash|shell|exec|run_command|execute|terminal|bash_exec)$`,
-			ArgPattern:  `(?i)(>{1,2}\|?\s*(?:[^;|&\s]*/)?` + agentControlPathBody + `|>{1,2}\|?\s*[^;|&]*` + agentControlPathPattern + `|\btee\s+[^;|&]*` + agentControlPathPattern + `|\bsed\b[^;|&]*?\s(?:-[a-z]*i[^\s;|&]*|--in-place(?:=[^\s;|&]*)?)\s[^;|&]*` + agentControlPathPattern + `|\b(?:cp|mv|install|ln|link)\b(?:\s+[^\s;|&<>#][^\s;|&<>]*)+\s+` + agentControlDirDestination + commandOperandEnd + `|\b(?:cp|mv|install|ln)\b[^;|&]*?(?:--target-directory(?:=|\s+)|\s-[a-z]*t\s*)` + agentControlDirDestination + `(?:\s|$|[;|&])|\b(?:cp|mv|install|ln)\b\s+(?:-[^\s;|&]+\s+)*[^-\s;|&]\S*[^;|&]*` + agentControlPathPattern + `[^\s;|&]*\s*$|\b(?:cp|mv|install|ln)\b[^;|&]*\s(?:--target-directory(?:=|\s+)|-t\s*|-[a-zA-Z]*t\s*)(?:[^\s;|&]*/)?[\x22\x27]?` + agentControlPathBody + `|\b(?:ln|link)\b(?:\s+[^\s;|&]+)*\s+(?:[^\s;|&]*/)?` + agentControlPathBody + `[^;|&]*|\blink\b(?:\s+[^\s;|&]+)+\s+(?:[^\s;|&]*/)?` + agentControlPathBody + `|` + ddOutputOperandPattern + `(?:` + ddOutputPathPrefixPattern + `/|[\x22\x27])?` + agentControlPathBody + `|\bgit\s+(?:(?:-[Cc]\s+\S+|--(?:git-dir|work-tree|namespace)(?:=\S+|\s+\S+)|--\S+)\s+)*config\s+(?:set\s+|--(?:global|local|system|worktree|add|replace-all|fixed-value|all|append|bool|int|bool-or-int|path|expiry-date|includes|no-includes)\s+|--(?:file|type)(?:=\S+|\s+\S+)\s+|-f\s+\S+\s+)*[\x22\x27]?core\.hooksPath[\x22\x27]?\s+\S+)`,
+			ToolPattern: `(?i)^(bash|shell|exec|run_command|execute|terminal|bash_exec|git)$`,
+			ArgPattern:  `(?i)(>{1,2}\|?\s*(?:[^;|&\s]*/)?` + agentControlPathBody + `|>{1,2}\|?\s*[^;|&]*` + agentControlPathPattern + `|\btee\s+[^;|&]*` + agentControlPathPattern + `|\bsed\b[^;|&]*?\s(?:-[a-z]*i[^\s;|&]*|--in-place(?:=[^\s;|&]*)?)\s[^;|&]*` + agentControlPathPattern + `|\b(?:cp|mv|install|ln|link)\b(?:\s+[^\s;|&<>#][^\s;|&<>]*)+\s+` + agentControlDirDestination + commandOperandEnd + `|\b(?:cp|mv|install|ln)\b[^;|&]*?(?:--target-directory(?:=|\s+)|\s-[a-z]*t\s*)` + agentControlDirDestination + `(?:\s|$|[;|&])|\b(?:cp|mv|install|ln)\b\s+(?:-[^\s;|&]+\s+)*[^-\s;|&]\S*[^;|&]*` + agentControlPathPattern + `[^\s;|&]*\s*$|\b(?:cp|mv|install|ln)\b[^;|&]*\s(?:--target-directory(?:=|\s+)|-t\s*|-[a-zA-Z]*t\s*)(?:[^\s;|&]*/)?[\x22\x27]?` + agentControlPathBody + `|\b(?:ln|link)\b(?:\s+[^\s;|&]+)*\s+(?:[^\s;|&]*/)?` + agentControlPathBody + `[^;|&]*|\blink\b(?:\s+[^\s;|&]+)+\s+(?:[^\s;|&]*/)?` + agentControlPathBody + `|` + ddOutputOperandPattern + `(?:` + ddOutputPathPrefixPattern + `/|[\x22\x27])?` + agentControlPathBody + `|(?:^|\bgit\s+(?:(?:-[Cc]\s+\S+|--(?:git-dir|work-tree|namespace)(?:=\S+|\s+\S+)|--\S+)\s+)*|[;|&]\s*)config\s+(?:set\s+|--(?:global|local|system|worktree|add|replace-all|fixed-value|all|append|bool|int|bool-or-int|path|expiry-date|includes|no-includes)\s+|--(?:file|type)(?:=\S+|\s+\S+)\s+|-f\s+\S+\s+)*[\x22\x27]?core\.hooksPath[\x22\x27]?\s+\S+)`,
 			Action:      config.ActionBlock,
 		},
 		{

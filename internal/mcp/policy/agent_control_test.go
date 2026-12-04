@@ -218,3 +218,37 @@ func TestAgentControlDirectoryOperandEnds(t *testing.T) {
 		})
 	}
 }
+
+func TestAgentControlGitToolAndCommentWords(t *testing.T) {
+	pc := credentialRelocationConfig(t)
+	for _, args := range []map[string]any{
+		{"args": "config core.hooksPath ./hooks"},
+		{"args": "config core.hooksPath hooks"},
+		{"args": "config --local core.hooksPath hooks"},
+		{"args": []string{"config", "core.hooksPath", "hooks"}},
+		{"command": "git config core.hooksPath hooks"},
+	} {
+		t.Run(fmt.Sprint(args), func(t *testing.T) {
+			v := toolCallVerdict(t, pc, "git", args)
+			if v.Action != config.ActionBlock {
+				t.Errorf("action=%q rules=%v", v.Action, v.Rules)
+			}
+		})
+	}
+	for _, args := range []map[string]any{{"args": "config --get core.hooksPath"}, {"args": "status"}} {
+		t.Run("allowed/"+fmt.Sprint(args), func(t *testing.T) {
+			v := toolCallVerdict(t, pc, "git", args)
+			if v.Action == config.ActionBlock {
+				t.Errorf("unexpected block: %v", v.Rules)
+			}
+		})
+	}
+	for _, cmd := range []string{`cp /tmp/notes.txt .claude#backup`, `cp /tmp/notes.txt .claude#`} {
+		t.Run("allowed/"+cmd, func(t *testing.T) {
+			v := toolCallVerdict(t, pc, "bash", map[string]any{"command": cmd})
+			if v.Matched {
+				t.Errorf("unexpected match: %v", v.Rules)
+			}
+		})
+	}
+}
