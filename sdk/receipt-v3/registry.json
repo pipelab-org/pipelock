@@ -618,11 +618,11 @@
       "fields": "`phase` and `effect_relation` record that no release is attempted, `policy.source` is `request_snapshot` with the digest of the config revision that decided this action, retained from that revision; otherwise `unavailable` and `hash` is omitted. A hash read at emit from the live resolver is not that revision, `caller.authn` is `none`.",
       "when": "`gitPush.Block` and `block`. Records `ActionBlock`"
     },
-    "internal/proxy/forward.go/(*Proxy).handleForwardHTTP/emitForwardReceipt/d83ed1019c91d580": {
+    "internal/proxy/forward.go/(*Proxy).handleForwardHTTP/emitForwardReceipt/b860f9c7be009ad8": {
       "fields": "`phase` and `effect_relation` record that no release is attempted, `policy.source` is `request_snapshot` with the digest of the config revision that decided this action, retained from that revision; otherwise `unavailable` and `hash` is omitted. A hash read at emit from the live resolver is not that revision, `caller.authn` is `none`.",
       "when": "`session.PolicyBlock`. Records `ActionBlock`"
     },
-    "internal/proxy/forward.go/(*Proxy).handleForwardHTTP/emitForwardReceipt/8bfca0c92cdae5ec": {
+    "internal/proxy/forward.go/(*Proxy).handleForwardHTTP/emitForwardReceipt/600a5cbd9f320f8d": {
       "fields": "`phase` and `effect_relation` record that no release is attempted, `policy.source` is `request_snapshot` with the digest of the config revision that decided this action, retained from that revision; otherwise `unavailable` and `hash` is omitted. A hash read at emit from the live resolver is not that revision, `caller.authn` is `none`.",
       "when": "`session.PolicyAsk` and `!approved`. Records `ActionBlock`"
     },
@@ -1582,7 +1582,7 @@
       "fields": "Request-time MCP decision and authority attribution from the held call, when available.",
       "when": "A hold and its optional parent are confirmed before the hold is exposed to approval."
     },
-    "internal/proxy/forward.go/(*Proxy).handleForwardHTTP/emitForwardReceipt/0b0305960cc90641": {
+    "internal/proxy/forward.go/(*Proxy).handleForwardHTTP/emitForwardReceipt/1b927bddd7a51a53": {
       "fields": "`phase` and `effect_relation` record that no release is attempted, `policy.source` is `request_snapshot` with the digest of the config revision that decided this action, retained from that revision; otherwise `unavailable` and `hash` is omitted. A hash read at emit from the live resolver is not that revision, `caller.authn` is `none`, `redaction` is included when an applied rewrite carries its summary, and omitted otherwise.",
       "when": "`session.PolicyAsk`, `forwardDeferredBodyOverride`, and `!approved`. Records `ActionBlock`"
     }
@@ -1945,8 +1945,8 @@
     "internal/proxy/forward.go/(*Proxy).handleForwardHTTP/emitForwardReceipt/b734a4ee4f8271a4": "none",
     "internal/proxy/forward.go/(*Proxy).handleForwardHTTP/emitForwardReceipt/4d5fbace6fc3d3bb": "none",
     "internal/proxy/forward.go/(*Proxy).handleForwardHTTP/emitForwardReceipt/351d024ebc2c3e90": "none",
-    "internal/proxy/forward.go/(*Proxy).handleForwardHTTP/emitForwardReceipt/d83ed1019c91d580": "none",
-    "internal/proxy/forward.go/(*Proxy).handleForwardHTTP/emitForwardReceipt/8bfca0c92cdae5ec": "none",
+    "internal/proxy/forward.go/(*Proxy).handleForwardHTTP/emitForwardReceipt/b860f9c7be009ad8": "none",
+    "internal/proxy/forward.go/(*Proxy).handleForwardHTTP/emitForwardReceipt/600a5cbd9f320f8d": "none",
     "internal/proxy/forward.go/(*Proxy).handleForwardHTTP/emitForwardReceipt/a760573e87698f88": "none",
     "internal/proxy/forward.go/(*Proxy).handleForwardHTTP/emitOutcomeReceiptWithPattern/6cc623550ad8bbeb": "upstream_send",
     "internal/proxy/forward.go/(*Proxy).handleForwardHTTP/emitRequestPolicyReceipt/58c76ccbed0e20bf": "upstream_send",
@@ -2186,7 +2186,7 @@
     "internal/mcp/receipt_v3.go/(MCPProxyOpts).refuseV3HoldAdmission/Refuse/ce6a2157d50c8247": "approval_prompt",
     "internal/mcp/receipt_v3.go/(MCPProxyOpts).setupV3Hold/RecordApproval/303677f473e4d501": "approval_prompt",
     "internal/mcp/receipt_v3.go/(MCPProxyOpts).setupV3Hold/RecordApproval/b911cbba2c22a98c": "approval_prompt",
-    "internal/proxy/forward.go/(*Proxy).handleForwardHTTP/emitForwardReceipt/0b0305960cc90641": "none"
+    "internal/proxy/forward.go/(*Proxy).handleForwardHTTP/emitForwardReceipt/1b927bddd7a51a53": "none"
   },
   "enums": {
     "action_policy_source": [
