@@ -10,6 +10,23 @@ import (
 	"testing"
 )
 
+func TestTaintMCPToolClassPersist(t *testing.T) {
+	cfg := Defaults()
+	cfg.Taint.Enabled = true
+	cfg.Taint.MCPToolClasses = map[string]string{"custom_operation": "persist"}
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("persist class rejected: %v", err)
+	}
+	weaker := cfg.Clone()
+	weaker.Taint.MCPToolClasses["custom_operation"] = "read"
+	for _, warning := range ValidateReload(cfg, weaker) {
+		if warning.Field == "taint.mcp_tool_classes" {
+			return
+		}
+	}
+	t.Fatal("persist to read downgrade was not warned")
+}
+
 func TestValidateTaintMCPToolClasses(t *testing.T) {
 	t.Parallel()
 

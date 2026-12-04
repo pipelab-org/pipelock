@@ -61,7 +61,7 @@ type ClassificationOptions struct {
 	// without depending on tool-name spelling heuristics.
 	ExternalMCPServer bool
 	// MCPToolClasses carries operator-declared per-tool action classes from
-	// taint.mcp_tool_classes (read, write, publish, exec).
+	// taint.mcp_tool_classes (read, write, publish, exec, persist).
 	MCPToolClasses map[string]string
 	// RequestBody reports that the HTTP request carries (or may carry) a
 	// body. A read-shaped method with a body moves data upstream, so it is
@@ -1335,7 +1335,7 @@ func lookupOperatorMCPToolClass(classes map[string]string, toolName string) (Act
 		return ActionClassWrite, true
 	case "publish":
 		return ActionClassPublish, true
-	case "exec":
+	case "exec", "persist":
 		return ActionClassExec, true
 	default:
 		return ActionClassUnknown, false

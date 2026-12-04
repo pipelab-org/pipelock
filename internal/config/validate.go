@@ -6204,9 +6204,9 @@ func validateTaintMCPToolClasses(classes map[string]string) error {
 		}
 		class := strings.ToLower(strings.TrimSpace(rawClass))
 		switch class {
-		case "read", "write", "publish", "exec":
+		case "read", "write", "publish", "exec", "persist":
 		default:
-			return fmt.Errorf("taint.mcp_tool_classes[%q] has invalid class %q: must be read, write, publish, or exec", tool, rawClass)
+			return fmt.Errorf("taint.mcp_tool_classes[%q] has invalid class %q: must be read, write, publish, exec, or persist", tool, rawClass)
 		}
 	}
 	return nil

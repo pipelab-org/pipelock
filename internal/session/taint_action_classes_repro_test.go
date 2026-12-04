@@ -307,6 +307,14 @@ func TestDeclaredWriteNetworkMethodLocal(t *testing.T) {
 	}
 }
 
+func TestOperatorMCPToolClassPersist(t *testing.T) {
+	opts := session.ClassificationOptions{MCPToolClasses: map[string]string{"custom_operation": "persist"}}
+	got := session.ClassifyMCPToolCallWithOptions("custom_operation", `{}`, nil, nil, opts)
+	if got.Class != session.ActionClassExec || got.Sensitivity != session.SensitivityProtected {
+		t.Fatalf("persist class = %+v, want protected exec", got)
+	}
+}
+
 // TestPinnedManifestMutationsPublish keeps the registry aligned with every
 // mutating tool in the pinned manifests: sooperset/mcp-atlassian @
 // 29518e3a438c1f92ad71bd78e7f02bdd0d3ee06c (every tool tagged "write" in

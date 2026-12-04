@@ -1827,6 +1827,7 @@ func taintMCPToolClassesDowngraded(old, updated map[string]string) []string {
 		"write":   2,
 		"publish": 3,
 		"exec":    4,
+		"persist": 4,
 	}
 	var downgraded []string
 	for tool, oldRaw := range old {
