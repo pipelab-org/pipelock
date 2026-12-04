@@ -1086,7 +1086,7 @@ func isPublicationOperation(name string) bool {
 	words := splitArgumentKey(mcpToolOperationName(name))
 	for i, word := range words {
 		switch word {
-		case "add", "create", "update", "post", "send", "publish":
+		case "add", "create", "update", "edit", "post", "send", "publish":
 			for _, object := range words[i+1:] {
 				switch object {
 				case "comment", "comments", "message", "release", "gist":
