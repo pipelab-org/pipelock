@@ -311,9 +311,10 @@ func TestCleanTupleCacheDifferentialAndCancellation(t *testing.T) {
 				ctx, cancel := context.WithCancel(t.Context())
 				defer cancel()
 				var calls int
+				armed := false
 				localCached, err := NewCachedDetector(func(c context.Context, text string) scanner.TextDLPResult {
 					calls++
-					if calls == cancelAfter {
+					if armed && calls == cancelAfter {
 						cancel()
 					}
 					return sc.ScanTextForReceiptDLP(c, text)
@@ -331,6 +332,10 @@ func TestCleanTupleCacheDifferentialAndCancellation(t *testing.T) {
 				}
 				// Now scan with a new request ID and cancel mid-way.
 				calls = 0
+				armed = true
+				if ctx.Err() != nil {
+					t.Fatalf("ctx canceled before the measured scan: %v", ctx.Err())
+				}
 				proj, err := ProjectUnproven(makeDetail(baseFields(fmt.Sprintf("new-cancel-%d", cancelAfter))), nil)
 				if err != nil {
 					t.Fatal(err)

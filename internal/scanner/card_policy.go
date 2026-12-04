@@ -175,12 +175,12 @@ func strictReceiptCardMatch(text, encoding string) (TextDLPMatch, bool) {
 
 func strictReceiptCardMatchNormalized(text, encoding string) (TextDLPMatch, bool) {
 	var candidate carddlp.Candidate
-	found := carddlp.VisitStrictNormalized(text, func(c carddlp.Candidate) bool { candidate = c; return true })
+	found := carddlp.VisitStrict(text, func(c carddlp.Candidate) bool { candidate = c; return true })
 	fromJSON := false
 	if !found && receiptCardJSONCandidate(text) && json.Valid([]byte(text)) {
 		for _, atom := range extract.AllStringsFromJSONOrderedResult(json.RawMessage(text)).Atoms {
 			view := normalize.ForCardText(atom.Text)
-			if carddlp.VisitStrictNormalized(view, func(c carddlp.Candidate) bool { candidate = c; return true }) {
+			if carddlp.VisitStrict(view, func(c carddlp.Candidate) bool { candidate = c; return true }) {
 				text = view
 				found = true
 				fromJSON = true

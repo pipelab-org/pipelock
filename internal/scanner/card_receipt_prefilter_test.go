@@ -53,3 +53,14 @@ func TestStrictReceiptCardScreenMatchesNormalizedFloor(t *testing.T) {
 		check(t, b.String())
 	}
 }
+
+// A confusable label that needs two card-text normalization passes to read as
+// "card_" must still report the card, as the merge base did.
+func TestStrictReceiptCardHomoglyphLabelNeedsSecondPass(t *testing.T) {
+	pan := "4532" + "0151" + "1283" + "0366"
+	for _, text := range []string{"cάrd_" + pan, "{\"x\":\"cάrd_" + pan + "\"}"} {
+		if _, ok := strictReceiptCardMatch(text, ""); !ok {
+			t.Fatalf("strictReceiptCardMatch(%q) missed the card", text)
+		}
+	}
+}
