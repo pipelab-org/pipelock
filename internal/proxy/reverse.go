@@ -1560,6 +1560,7 @@ func (rp *ReverseProxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request)
 			case session.PolicyAsk:
 				approved, blockReason := rp.owner.resolveTaintAsk(agent, targetURL, r.Method, reverseTaint.Result.Reason)
 				if !approved {
+					setTaintUnavailableHint(w, blockReason, reverseTaint.ActionClass)
 					emitReverseTaintBlock(blockReason)
 					return
 				}
@@ -4137,6 +4138,9 @@ func writeReverseProxyBlock(w http.ResponseWriter, status int, info blockreason.
 		Blocked:     true,
 		BlockReason: reason,
 		Direction:   scanDirectionRequest,
+	}
+	if hint := w.Header().Get("X-Pipelock-Hint"); hint != "" {
+		resp.BlockReason += "; " + hint
 	}
 	body, _ := json.Marshal(resp)
 	body = append(body, '\n')

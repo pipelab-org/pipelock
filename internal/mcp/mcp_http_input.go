@@ -641,6 +641,7 @@ func scanHTTPInputDecision(msg []byte, logW io.Writer, sessionKey, auditSessionK
 			LogMessage:     "blocked by taint policy",
 			ErrorCode:      -32002,
 			ErrorMessage:   eval.TaintDecision.refusalMessage(),
+			ErrorData:      eval.TaintDecision.refusalData(),
 		}
 		return result
 	}

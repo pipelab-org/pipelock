@@ -696,6 +696,7 @@ func EvaluateMCPInputGates(
 			preview := strings.TrimSpace(fmt.Sprintf("%s %s", taintIdentity, eval.TaintDecision.ActionRef))
 			approved, hasApprover := taintDecisionRequiresApproval(opts, taintIdentity, taintApprovalReason(eval.TaintDecision), preview)
 			if !hasApprover || !approved {
+				eval.TaintDecision.approvalUnavailable = !hasApprover
 				eval.BlockingGate = blockingGateTaintAskDenied
 				return eval
 			}
@@ -997,6 +998,7 @@ func evaluateMCPInputGatesStdio(
 			preview := strings.TrimSpace(fmt.Sprintf("%s %s", taintIdentity, eval.TaintDecision.ActionRef))
 			approved, hasApprover := taintDecisionRequiresApproval(opts, taintIdentity, taintApprovalReason(eval.TaintDecision), preview)
 			if !hasApprover || !approved {
+				eval.TaintDecision.approvalUnavailable = !hasApprover
 				eval.BlockingGate = blockingGateTaintAskDenied
 				return eval
 			}

@@ -23,6 +23,7 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/hitl"
 	"github.com/luckyPipewrench/pipelock/internal/metrics"
 	"github.com/luckyPipewrench/pipelock/internal/scanner"
+	"github.com/luckyPipewrench/pipelock/internal/session"
 )
 
 func redirectPolicyTestProxy(t *testing.T, opts ...Option) (*Proxy, *config.Config, *scanner.Scanner) {
@@ -105,6 +106,9 @@ func TestCheckRedirect_TaintedProtectedActionBlocks(t *testing.T) {
 	}
 	if blockedErr.taint == nil || blockedErr.taint.Result.Decision.String() != "ask" {
 		t.Fatalf("redirect taint decision = %+v, want ask", blockedErr.taint)
+	}
+	if blockedErr.hint != session.TaintApprovalUnavailableHint(blockedErr.taint.ActionClass) {
+		t.Fatalf("redirect hint=%q", blockedErr.hint)
 	}
 }
 

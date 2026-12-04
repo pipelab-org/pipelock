@@ -274,8 +274,10 @@ func TestInterceptTaintHostileResponseFindings(t *testing.T) {
 		t.Fatalf("intercept response findings=%+v", got)
 	}
 	p.approver = nil
-	if w := interceptTaintRequest(t, handler, http.MethodPost, target); w.Code != http.StatusForbidden || !strings.Contains(w.Body.String(), "task_approval_unavailable") {
-		t.Fatalf("POST after hostile response status=%d body=%s", w.Code, w.Body)
+	w := interceptTaintRequest(t, handler, http.MethodPost, target)
+	hint := session.TaintApprovalUnavailableHint(session.ActionClassPublish)
+	if w.Code != http.StatusForbidden || !strings.Contains(w.Body.String(), "task_approval_unavailable") || w.Header().Get("X-Pipelock-Hint") != hint || !strings.Contains(w.Body.String(), hint) {
+		t.Fatalf("POST after hostile response status=%d hint=%q body=%s", w.Code, w.Header().Get("X-Pipelock-Hint"), w.Body)
 	}
 }
 

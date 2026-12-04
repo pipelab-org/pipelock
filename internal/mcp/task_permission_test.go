@@ -123,6 +123,7 @@ func TestStdioTaskPermissionNonTerminalApprover(t *testing.T) {
 		config.ActionWarn, config.ActionBlock, blocked, nil, nil, opts)
 	denial := <-blocked
 	if out.Len() != 0 || !strings.Contains(denial.ErrorMessage, "task_approval_unavailable") ||
+		!strings.Contains(string(denial.ErrorData), session.TaintApprovalUnavailableHint(session.ActionClassWrite)) ||
 		!strings.Contains(denial.ErrorMessage, "not a terminal") {
 		t.Fatalf("upstream=%s denial=%q", out.String(), denial.ErrorMessage)
 	}
