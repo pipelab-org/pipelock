@@ -334,7 +334,7 @@ func ClassifyMCPToolCallWithOptions(toolName, argsJSON string, protectedPatterns
 		return ActionClassification{Class: ActionClassExec, Sensitivity: SensitivityProtected, ActionRef: targetPath, OverrideRefs: targets.refs, Confident: true}
 	}
 
-	if isPublicationOperation(toolName) {
+	if isPublicationOperation(toolName) || publishesThroughMethod(toolName, argsJSON) {
 		if hasExecIntent(argsJSON) {
 			if command := firstMutatingMCPCommand(argsJSON); command != "" {
 				return ActionClassification{Class: ActionClassExec, Sensitivity: classifyShellSensitivity(command, targetPath, protectedPatterns, elevatedPatterns), ActionRef: targetPath, OverrideRefs: targets.refs, Confident: true}
@@ -1082,6 +1082,36 @@ func looksLikeReadTool(name string) bool {
 // https://github.com/modelcontextprotocol/servers-archived/tree/main/src/slack,
 // and https://github.com/TarasKhust/jira-mcp-server.
 // Match mutation verbs before publication objects, never a bare object noun.
+// publishesThroughMethod covers published tools that select a public write
+// with a method argument instead of the tool name. Method values follow
+// github/github-mcp-server at tree 0f01201313c2858dd127010aa04262747054463c:
+// discussion_comment_write (README "Discussions": add, reply and update post
+// comment text) and pull_request_review_write (pkg/github/pullrequests.go:
+// create can submit a review with an event, submit_pending publishes one).
+// Only a top-level, case-sensitive published method qualifies; delete and
+// thread-resolution methods keep their existing classification.
+func publishesThroughMethod(name, argsJSON string) bool {
+	var methods []string
+	switch strings.Join(splitArgumentKey(mcpToolOperationName(name)), "_") {
+	case "discussion_comment_write":
+		methods = []string{"add", "reply", "update"}
+	case "pull_request_review_write":
+		methods = []string{"create", "submit_pending"}
+	default:
+		return false
+	}
+	decoded, ok := decodeJSONValue(argsJSON)
+	if !ok {
+		return false
+	}
+	args, ok := decoded.(map[string]any)
+	if !ok {
+		return false
+	}
+	method, ok := args["method"].(string)
+	return ok && slices.Contains(methods, method)
+}
+
 func isPublicationOperation(name string) bool {
 	words := splitArgumentKey(mcpToolOperationName(name))
 	for i, word := range words {

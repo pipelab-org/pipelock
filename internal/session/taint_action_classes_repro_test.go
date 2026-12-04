@@ -84,3 +84,31 @@ func TestPublicationToolEffectPrecedence(t *testing.T) {
 		})
 	}
 }
+
+func TestPublicationMethodTools(t *testing.T) {
+	cases := []struct {
+		tool, args string
+		publish    bool
+	}{
+		{"discussion_comment_write", `{"method":"add","body":"x"}`, true},
+		{"discussion_comment_write", `{"method":"reply","body":"x"}`, true},
+		{"discussion_comment_write", `{"method":"update","body":"x"}`, true},
+		{"mcp__github__discussion_comment_write", `{"method":"reply","body":"x"}`, true},
+		{"pull_request_review_write", `{"method":"create","event":"COMMENT","body":"x"}`, true},
+		{"pull_request_review_write", `{"method":"submit_pending","event":"APPROVE"}`, true},
+		{"discussion_comment_write", `{"method":"mark_answer","commentNodeID":"n"}`, false},
+		{"discussion_comment_write", `{"method":"Reply","body":"x"}`, false},
+		{"discussion_comment_write", `{"body":"x"}`, false},
+		{"pull_request_review_write", `{"method":"resolve_thread","threadId":"t"}`, false},
+		{"pull_request_review_write", `{"method":"delete_pending"}`, false},
+		{"pull_request_review_write", `not json`, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.tool+" "+tc.args, func(t *testing.T) {
+			got, _, _ := session.ClassifyMCPToolCall(tc.tool, tc.args, nil, nil)
+			if (got == session.ActionClassPublish) != tc.publish {
+				t.Fatalf("class = %s, want publish=%v", got, tc.publish)
+			}
+		})
+	}
+}
