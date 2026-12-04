@@ -12,7 +12,7 @@ import (
 
 func TestTaintFormFieldsYAML(t *testing.T) {
 	const action = "scope: action, action_match: 'publish:post:https://api.vendor.example/token'"
-	const expiry = ", expires_at: '2099-01-01T00:00:00Z'}]\n"
+	expiry := ", expires_at: '" + time.Now().UTC().Add(24*time.Hour).Format(time.RFC3339) + "'}]\n"
 	for _, tc := range []struct {
 		name    string
 		entry   string
