@@ -174,14 +174,17 @@ func strictReceiptCardMatch(text, encoding string) (TextDLPMatch, bool) {
 }
 
 func strictReceiptCardMatchNormalized(text, encoding string) (TextDLPMatch, bool) {
+	// ForCardText is not idempotent, and VisitStrict reports offsets into the
+	// view it normalizes again. Scan and slice that same twice-normalized view.
+	view := normalize.ForCardText(text)
 	var candidate carddlp.Candidate
-	found := carddlp.VisitStrict(text, func(c carddlp.Candidate) bool { candidate = c; return true })
+	found := carddlp.VisitStrictNormalized(view, func(c carddlp.Candidate) bool { candidate = c; return true })
 	fromJSON := false
 	if !found && receiptCardJSONCandidate(text) && json.Valid([]byte(text)) {
 		for _, atom := range extract.AllStringsFromJSONOrderedResult(json.RawMessage(text)).Atoms {
-			view := normalize.ForCardText(atom.Text)
-			if carddlp.VisitStrict(view, func(c carddlp.Candidate) bool { candidate = c; return true }) {
-				text = view
+			atomView := normalize.ForCardText(normalize.ForCardText(atom.Text))
+			if carddlp.VisitStrictNormalized(atomView, func(c carddlp.Candidate) bool { candidate = c; return true }) {
+				view = atomView
 				found = true
 				fromJSON = true
 				break
@@ -198,7 +201,7 @@ func strictReceiptCardMatchNormalized(text, encoding string) (TextDLPMatch, bool
 	const pattern = "Credit Card Number"
 	return TextDLPMatch{
 		genericCard: true, cardPrefixRetry: true, PatternName: pattern, Severity: config.SeverityHigh, CardConfidence: "high", Encoded: encoding,
-		valueIdentity: sha256.Sum256([]byte(text[candidate.Start:candidate.End])), hasValueIdentity: true,
+		valueIdentity: sha256.Sum256([]byte(view[candidate.Start:candidate.End])), hasValueIdentity: true,
 		span: newMatchSpan(candidate.Start, candidate.End, viewLabel, pattern, "", ""),
 	}, true
 }

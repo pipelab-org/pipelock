@@ -4,6 +4,7 @@
 package scanner
 
 import (
+	"crypto/sha256"
 	"strings"
 	"testing"
 
@@ -59,8 +60,12 @@ func TestStrictReceiptCardScreenMatchesNormalizedFloor(t *testing.T) {
 func TestStrictReceiptCardHomoglyphLabelNeedsSecondPass(t *testing.T) {
 	pan := "4532" + "0151" + "1283" + "0366"
 	for _, text := range []string{"cάrd_" + pan, "{\"x\":\"cάrd_" + pan + "\"}"} {
-		if _, ok := strictReceiptCardMatch(text, ""); !ok {
+		m, ok := strictReceiptCardMatch(text, "")
+		if !ok {
 			t.Fatalf("strictReceiptCardMatch(%q) missed the card", text)
+		}
+		if !m.hasValueIdentity || m.valueIdentity != sha256.Sum256([]byte(pan)) {
+			t.Fatalf("strictReceiptCardMatch(%q) identity does not cover exactly the card digits", text)
 		}
 	}
 }
