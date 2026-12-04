@@ -323,24 +323,45 @@ func (c *Config) AssessApprovalReachability(ctx ApprovalReachabilityContext) []A
 				})
 			}
 		}
-		if responseAsk && !ctx.StdinIsTerminal {
+		if responseAsk {
+			if ctx.StdinIsTerminal {
+				out = append(out, ApprovalSurfaceAssessment{
+					Surface:       "mcp_http_listener",
+					Producer:      "response_scanning",
+					Configured:    true,
+					Answerability: ApprovalAnswerabilityInteractiveTTY,
+					Detail:        "answerability=interactive_tty: MCP HTTP listener response_scanning.action=ask can prompt on the attached proxy process terminal",
+				})
+			} else {
+				out = append(out, ApprovalSurfaceAssessment{
+					Surface:         "mcp_http_listener",
+					Producer:        "response_scanning",
+					Configured:      true,
+					Answerability:   ApprovalAnswerabilityUnreachableClosed,
+					ExplicitAskWarn: true,
+					Detail:          "answerability=unreachable_fail_closed: MCP HTTP listener response_scanning.action=ask has non-terminal stdin and fails closed",
+					Next:            "Run on an interactive terminal or set response_scanning.action to block, strip, or warn.",
+				})
+			}
+		}
+		if mcpInputAsk || baselineAsk {
 			out = append(out, ApprovalSurfaceAssessment{
 				Surface:         "mcp_http_listener",
-				Producer:        "response_scanning",
+				Producer:        "mcp_input_or_baseline",
 				Configured:      true,
 				Answerability:   ApprovalAnswerabilityUnreachableClosed,
 				ExplicitAskWarn: true,
-				Detail:          "answerability=unreachable_fail_closed: MCP HTTP listener response_scanning.action=ask has non-terminal stdin and fails closed",
-				Next:            "Run on an interactive terminal or set response_scanning.action to block, strip, or warn.",
+				Detail:          "answerability=unreachable_fail_closed: mcp_http_listener input/baseline ask actions always fail closed without prompting",
+				Next:            "Use block or warn for mcp_input_scanning and behavioral_baseline actions.",
 			})
 		}
-		if deferActive && ctx.RuntimeSurface == "mcp_http_listener" {
+		if deferActive {
 			out = append(out, ApprovalSurfaceAssessment{
 				Surface:         "mcp_http_listener",
 				Producer:        "defer",
 				Configured:      true,
 				Answerability:   ApprovalAnswerabilityUnsupportedOpaque,
-				ExplicitAskWarn: true,
+				ExplicitAskWarn: ctx.RuntimeSurface == "mcp_http_listener",
 				Detail:          "answerability=unsupported_opaque: held MCP actions (defer) are not supported on the MCP HTTP listener transport",
 				Next:            "Use mcp_stdio or mcp_http_upstream for defer rules, or use block/warn on the HTTP listener.",
 			})
@@ -349,13 +370,46 @@ func (c *Config) AssessApprovalReachability(ctx ApprovalReachabilityContext) []A
 
 	// 9. MCP over WebSocket.
 	if include("mcp_ws") {
-		if taintAsks || responseAsk {
+		if taintAsks {
+			if mcpAdminAPI {
+				out = append(out, ApprovalSurfaceAssessment{
+					Surface:       "mcp_ws",
+					Producer:      "taint",
+					Configured:    true,
+					Answerability: ApprovalAnswerabilityOperatorAPIGrant,
+					Detail:        "answerability=operator_api_grantable: mcp_ws uses stdin for JSON-RPC so inline terminal approval is unavailable; verified invocations can receive exact grants via POST /api/v1/sessions/{key}/task",
+				})
+			} else {
+				out = append(out, ApprovalSurfaceAssessment{
+					Surface:       "mcp_ws",
+					Producer:      "taint",
+					Configured:    true,
+					Answerability: ApprovalAnswerabilityUnreachableClosed,
+					Detail:        "answerability=unreachable_fail_closed: mcp_ws uses stdin for JSON-RPC (no inline terminal approval) and no authenticated operator API is configured, so taint asks fail closed",
+					Next:          "Configure kill_switch.api_listen and an API token for exact task grants, or declare an explicit scoped rule.",
+				})
+			}
+		}
+		if responseAsk {
 			out = append(out, ApprovalSurfaceAssessment{
-				Surface:       "mcp_ws",
-				Producer:      "taint",
-				Configured:    true,
-				Answerability: ApprovalAnswerabilityUnreachableClosed,
-				Detail:        "answerability=unreachable_fail_closed: MCP-over-WebSocket stdio bridge cannot prompt stdin for inline approval",
+				Surface:         "mcp_ws",
+				Producer:        "response_scanning",
+				Configured:      true,
+				Answerability:   ApprovalAnswerabilityUnreachableClosed,
+				ExplicitAskWarn: true,
+				Detail:          "answerability=unreachable_fail_closed: mcp_ws uses stdin for JSON-RPC so response_scanning.action=ask cannot prompt a terminal and always blocks",
+				Next:            "Set response_scanning.action to block, strip, or warn for stdio-facing MCP wrappers.",
+			})
+		}
+		if mcpInputAsk || baselineAsk {
+			out = append(out, ApprovalSurfaceAssessment{
+				Surface:         "mcp_ws",
+				Producer:        "mcp_input_or_baseline",
+				Configured:      true,
+				Answerability:   ApprovalAnswerabilityUnreachableClosed,
+				ExplicitAskWarn: true,
+				Detail:          "answerability=unreachable_fail_closed: mcp_ws input/baseline ask actions always fail closed without prompting",
+				Next:            "Use block or warn for mcp_input_scanning and behavioral_baseline actions.",
 			})
 		}
 		if deferActive {
@@ -364,11 +418,31 @@ func (c *Config) AssessApprovalReachability(ctx ApprovalReachabilityContext) []A
 				Producer:        "defer",
 				Configured:      true,
 				Answerability:   ApprovalAnswerabilityUnsupportedOpaque,
-				ExplicitAskWarn: true,
+				ExplicitAskWarn: ctx.RuntimeSurface == "mcp_ws",
 				Detail:          "answerability=unsupported_opaque: held MCP actions (defer) are not supported on MCP-over-WebSocket",
 				Next:            "Use mcp_stdio or mcp_http_upstream for defer rules.",
 			})
 		}
+	}
+
+	// 10. Non-mediated sibling channels disclosed in full-config diagnostics.
+	if ctx.RuntimeSurface == "" && taintAsks {
+		out = append(out,
+			ApprovalSurfaceAssessment{
+				Surface:       "native_hooks",
+				Producer:      "channel",
+				Configured:    false,
+				Answerability: ApprovalAnswerabilityUnsupportedOpaque,
+				Detail:        "answerability=unsupported_opaque: harness-native tools and hooks (such as local shell or CLI commands) run outside Pipelock taint/task checks unless their network traffic traverses the intercepted HTTP proxy",
+			},
+			ApprovalSurfaceAssessment{
+				Surface:       "browser",
+				Producer:      "channel",
+				Configured:    false,
+				Answerability: ApprovalAnswerabilityUnsupportedOpaque,
+				Detail:        "answerability=unsupported_opaque: non-MCP browser automation is outside Pipelock tool-level taint checks unless browser HTTPS traffic traverses the intercepted HTTP proxy",
+			},
+		)
 	}
 
 	return out
@@ -413,38 +487,126 @@ func assessHTTPTaintSurface(surface string, stdinIsTerminal, adminAPI, hasBoundA
 	}
 }
 
+type mcpDeferRuleSummary struct {
+	allowApprovalRules        int
+	allowApprovalWithResolver int
+	stepUpOnlyRules           int
+	inventoryOnlyRules        int
+	unresolvableRules         int
+}
+
+func (c *Config) summarizeMCPDeferRules() mcpDeferRuleSummary {
+	var s mcpDeferRuleSummary
+	if !c.MCPToolPolicy.Enabled {
+		return s
+	}
+	matchedRule := false
+	for _, r := range c.MCPToolPolicy.Rules {
+		effectiveAction := r.Action
+		if effectiveAction == "" {
+			effectiveAction = c.MCPToolPolicy.Action
+		}
+		if effectiveAction != ActionDefer {
+			continue
+		}
+		matchedRule = true
+		rp := r.ResolutionPolicy
+		if rp == nil || !rp.HasAffirmativeSignal() {
+			s.unresolvableRules++
+			continue
+		}
+		switch {
+		case rp.AllowOn.Approval:
+			s.allowApprovalRules++
+			if rp.ResolverProfile != "" {
+				if _, ok := c.MCPToolPolicy.DeferResolverProfiles[rp.ResolverProfile]; ok {
+					s.allowApprovalWithResolver++
+				}
+			}
+		case rp.StepUpOn.ApprovalRequestsHuman:
+			s.stepUpOnlyRules++
+		case rp.AllowOn.ToolInventoryBaseline:
+			s.inventoryOnlyRules++
+		}
+	}
+	if !matchedRule && c.MCPToolPolicy.Action == ActionDefer {
+		s.unresolvableRules++
+	}
+	return s
+}
+
 func (c *Config) assessMCPDeferSurface(surface string, adminAPI bool) ApprovalSurfaceAssessment {
-	hasResolvers := len(c.MCPToolPolicy.DeferResolverProfiles) > 0
 	timeout := c.Defer.TimeoutSeconds
 	if timeout <= 0 {
 		timeout = 2
 	}
+	summary := c.summarizeMCPDeferRules()
+	inventoryNote := ""
+	if summary.inventoryOnlyRules > 0 {
+		inventoryNote = fmt.Sprintf("; %d tool_inventory_baseline-only rule(s) ignore operator approval and resolve only on baseline confirmation", summary.inventoryOnlyRules)
+	}
+
 	switch {
-	case adminAPI:
-		return ApprovalSurfaceAssessment{
-			Surface:       surface,
-			Producer:      "defer",
-			Configured:    true,
-			Answerability: ApprovalAnswerabilityOperatorAPIGrant,
-			Detail:        fmt.Sprintf("answerability=operator_api_grantable: %s held actions (defer, timeout=%ds) can be resolved via /api/v1/deferred; defer governs mcp_tool_policy rules only, not taint asks", surface, timeout),
-		}
-	case hasResolvers:
-		return ApprovalSurfaceAssessment{
-			Surface:       surface,
-			Producer:      "defer",
-			Configured:    true,
-			Answerability: ApprovalAnswerabilityDeferResolverOnly,
-			Detail:        fmt.Sprintf("answerability=defer_resolver_only: %s held actions (defer, timeout=%ds) rely on configured defer_resolver_profiles with no /api/v1/deferred admin API; defer governs mcp_tool_policy rules only, not taint asks", surface, timeout),
-		}
-	default:
+	case summary.unresolvableRules > 0:
 		return ApprovalSurfaceAssessment{
 			Surface:         surface,
 			Producer:        "defer",
 			Configured:      true,
 			Answerability:   ApprovalAnswerabilityUnreachableClosed,
 			ExplicitAskWarn: true,
-			Detail:          fmt.Sprintf("answerability=unreachable_fail_closed: %s defer is enabled (timeout=%ds) without an authenticated /api/v1/deferred API or resolver profile, so held actions will time out closed", surface, timeout),
-			Next:            "Configure kill_switch.api_listen + api_token or a defer_resolver_profile.",
+			Detail:          fmt.Sprintf("answerability=unreachable_fail_closed: %s has %d defer rule(s) (timeout=%ds) without an affirmative resolution_policy, so held actions will time out closed", surface, summary.unresolvableRules, timeout),
+			Next:            "Configure resolution_policy.allow_on.approval with a bound defer_resolver_profile (or /api/v1/deferred API), or tool_inventory_baseline, or use block/warn.",
+		}
+	case summary.stepUpOnlyRules > 0:
+		return ApprovalSurfaceAssessment{
+			Surface:         surface,
+			Producer:        "defer",
+			Configured:      true,
+			Answerability:   ApprovalAnswerabilityUnreachableClosed,
+			ExplicitAskWarn: true,
+			Detail:          fmt.Sprintf("answerability=unreachable_fail_closed: %s has %d defer rule(s) (timeout=%ds) permitting only step_up_on.approval_requests_human without allow_on.approval; MCP defer release denies non-allow resolutions", surface, summary.stepUpOnlyRules, timeout),
+			Next:            "Enable resolution_policy.allow_on.approval with a bound defer_resolver_profile or /api/v1/deferred API, or use block/warn.",
+		}
+	case summary.allowApprovalRules > 0:
+		allApprovalBound := summary.allowApprovalWithResolver == summary.allowApprovalRules
+		switch {
+		case adminAPI:
+			return ApprovalSurfaceAssessment{
+				Surface:       surface,
+				Producer:      "defer",
+				Configured:    true,
+				Answerability: ApprovalAnswerabilityOperatorAPIGrant,
+				Detail:        fmt.Sprintf("answerability=operator_api_grantable: %s held actions (defer, timeout=%ds) with allow_on.approval can be resolved via /api/v1/deferred; defer governs mcp_tool_policy rules only, not taint asks%s", surface, timeout, inventoryNote),
+			}
+		case allApprovalBound:
+			return ApprovalSurfaceAssessment{
+				Surface:       surface,
+				Producer:      "defer",
+				Configured:    true,
+				Answerability: ApprovalAnswerabilityDeferResolverOnly,
+				Detail:        fmt.Sprintf("answerability=defer_resolver_only: %s held actions (defer, timeout=%ds) with allow_on.approval rely on bound defer_resolver_profiles with no /api/v1/deferred admin API; defer governs mcp_tool_policy rules only, not taint asks%s", surface, timeout, inventoryNote),
+			}
+		default:
+			return ApprovalSurfaceAssessment{
+				Surface:         surface,
+				Producer:        "defer",
+				Configured:      true,
+				Answerability:   ApprovalAnswerabilityUnreachableClosed,
+				ExplicitAskWarn: true,
+				Detail:          fmt.Sprintf("answerability=unreachable_fail_closed: %s has defer approval rule(s) (timeout=%ds) without a bound defer_resolver_profile or authenticated /api/v1/deferred API, so held actions will time out closed", surface, timeout),
+				Next:            "Bind resolution_policy.resolver_profile to an entry in defer_resolver_profiles, or configure kill_switch.api_listen and an API token.",
+			}
+		}
+	default:
+		// All active defer rules rely exclusively on tool_inventory_baseline;
+		// human/operator approval cannot open them (approvalDecision resolves
+		// non-permitted allow to block). Valid config, so emit info (not warn).
+		return ApprovalSurfaceAssessment{
+			Surface:       surface,
+			Producer:      "defer",
+			Configured:    true,
+			Answerability: ApprovalAnswerabilityUnreachableClosed,
+			Detail:        fmt.Sprintf("answerability=unreachable_fail_closed: %s defer rule(s) (timeout=%ds) allow resolution only via tool_inventory_baseline, not operator approval or defer_resolver_profiles; operator approve resolves closed", surface, timeout),
 		}
 	}
 }
@@ -453,11 +615,15 @@ func (c *Config) hasMCPDeferPolicy() bool {
 	if !c.MCPToolPolicy.Enabled {
 		return false
 	}
-	if c.MCPToolPolicy.Action == ActionDefer {
-		return true
+	if len(c.MCPToolPolicy.Rules) == 0 {
+		return c.MCPToolPolicy.Action == ActionDefer
 	}
 	for _, r := range c.MCPToolPolicy.Rules {
-		if r.Action == ActionDefer {
+		effectiveAction := r.Action
+		if effectiveAction == "" {
+			effectiveAction = c.MCPToolPolicy.Action
+		}
+		if effectiveAction == ActionDefer {
 			return true
 		}
 	}
@@ -468,7 +634,7 @@ func (c *Config) proxySessionAPIReady(ctx ApprovalReachabilityContext) bool {
 	if ctx.AdminAPIConfigured != nil {
 		return *ctx.AdminAPIConfigured
 	}
-	return c.SessionProfiling.Enabled && c.EffectiveKillSwitchAPIToken() != ""
+	return (c.Taint.Enabled || c.SessionProfiling.Enabled) && c.EffectiveKillSwitchAPIToken() != ""
 }
 
 func (c *Config) mcpOperatorAPIReady(ctx ApprovalReachabilityContext) bool {

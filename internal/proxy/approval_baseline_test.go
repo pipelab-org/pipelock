@@ -222,4 +222,17 @@ func TestApprovalBaseline_FreshInstallHTTP(t *testing.T) {
 			t.Fatalf("headless /fetch response ask status=%d, want 403; body=%s", w.Code, w.Body.String())
 		}
 	})
+
+	t.Run("session_api_token_without_session_manager_uses_config_scope_remedy", func(t *testing.T) {
+		_, p, stop := setupForwardProxyWithInstance(t, func(cfg *config.Config) {
+			cfg.Taint.Enabled = false
+			cfg.SessionProfiling.Enabled = false
+			cfg.KillSwitch.APIToken = "synthetic-operator-token"
+		})
+		defer stop()
+		got := p.taintRefusalRemedy(forwardTaskAction{subject: "bound-agent"})
+		if got != session.TaintRemedyConfigScope {
+			t.Fatalf("taintRefusalRemedy without session manager = %q, want config_scope", got)
+		}
+	})
 }

@@ -41,14 +41,19 @@ func TestAssessApprovalReachability_FreshBalancedHeadless(t *testing.T) {
 		}
 	}
 
-	// Opaque surfaces (B7) must be disclosed explicitly as unsupported_opaque.
-	for _, key := range []string{"connect_passthrough/transport", "websocket/websocket"} {
+	// Opaque surfaces (B7) and non-mediated sibling channels must be disclosed explicitly as unsupported_opaque.
+	for _, key := range []string{
+		"connect_passthrough/transport",
+		"websocket/websocket",
+		"native_hooks/channel",
+		"browser/channel",
+	} {
 		a, ok := byKey[key]
 		if !ok {
 			t.Fatalf("missing opaque assessment for %s", key)
 		}
-		if a.Answerability != ApprovalAnswerabilityUnsupportedOpaque {
-			t.Errorf("%s answerability = %q, want %q", key, a.Answerability, ApprovalAnswerabilityUnsupportedOpaque)
+		if a.Answerability != ApprovalAnswerabilityUnsupportedOpaque || a.ExplicitAskWarn {
+			t.Errorf("%s = (%q, warn=%v), want (unsupported_opaque, false)", key, a.Answerability, a.ExplicitAskWarn)
 		}
 	}
 
@@ -80,20 +85,21 @@ func TestAssessApprovalReachability_ExplicitAskHardcodedBlocksAndTTY(t *testing.
 		byKey[a.Surface+"/"+a.Producer] = a
 	}
 
-	// Interactive TTY reaches taint on forward/intercept/reverse/listener and /fetch response_scanning.
+	// Interactive TTY reaches taint on forward/intercept/reverse/listener and /fetch & listener response_scanning.
 	for _, key := range []string{
 		"forward_http/taint",
 		"tls_intercept/taint",
 		"reverse_http/taint",
 		"fetch/response_scanning",
 		"mcp_http_listener/taint",
+		"mcp_http_listener/response_scanning",
 	} {
 		if a := byKey[key]; a.Answerability != ApprovalAnswerabilityInteractiveTTY {
 			t.Errorf("%s with TTY = %q, want interactive_tty", key, a.Answerability)
 		}
 	}
 
-	// Even with a live TTY, hardcoded fail-closed ActionAsk surfaces and stdio MCP cannot prompt.
+	// Even with a live TTY, hardcoded fail-closed ActionAsk surfaces and stdio/WS MCP cannot prompt.
 	for _, key := range []string{
 		"forward_http/response_scanning",
 		"forward_http/behavioral_baseline",
@@ -103,6 +109,9 @@ func TestAssessApprovalReachability_ExplicitAskHardcodedBlocksAndTTY(t *testing.
 		"reverse_http/response_scanning",
 		"mcp_stdio/response_scanning",
 		"mcp_stdio/mcp_input_or_baseline",
+		"mcp_http_listener/mcp_input_or_baseline",
+		"mcp_ws/response_scanning",
+		"mcp_ws/mcp_input_or_baseline",
 	} {
 		a, ok := byKey[key]
 		if !ok {
@@ -124,7 +133,15 @@ func TestAssessApprovalReachability_OperatorAPIAndDefer(t *testing.T) {
 	cfg.Defer.Enabled = true
 	cfg.Defer.TimeoutSeconds = 5
 	cfg.MCPToolPolicy.Enabled = true
-	cfg.MCPToolPolicy.Rules = []ToolPolicyRule{{Name: "defer-writes", ToolPattern: "^write_", Action: ActionDefer}}
+	cfg.MCPToolPolicy.Rules = []ToolPolicyRule{{
+		Name:        "defer-writes",
+		ToolPattern: "^write_",
+		Action:      ActionDefer,
+		ResolutionPolicy: &DeferResolutionPolicy{
+			ResolverProfile: "resolver",
+			AllowOn:         DeferAllowOn{Approval: true},
+		},
+	}}
 
 	got := cfg.AssessApprovalReachability(ApprovalReachabilityContext{StdinIsTerminal: false})
 	byKey := make(map[string]ApprovalSurfaceAssessment, len(got))
@@ -135,8 +152,17 @@ func TestAssessApprovalReachability_OperatorAPIAndDefer(t *testing.T) {
 	if a := byKey["forward_http/taint"]; a.Answerability != ApprovalAnswerabilityOperatorAPIGrant {
 		t.Errorf("forward_http/taint = %q, want operator_api_grantable", a.Answerability)
 	}
+	if a := byKey["mcp_ws/taint"]; a.Answerability != ApprovalAnswerabilityOperatorAPIGrant {
+		t.Errorf("mcp_ws/taint = %q, want operator_api_grantable", a.Answerability)
+	}
 	if a := byKey["mcp_stdio/defer"]; a.Answerability != ApprovalAnswerabilityOperatorAPIGrant || !strings.Contains(a.Detail, "timeout=5s") {
 		t.Errorf("mcp_stdio/defer = %+v", a)
+	}
+	// Static full-config diagnostics report unsupported defer transports as info (no spurious warn on valid stdio defer).
+	for _, key := range []string{"mcp_http_listener/defer", "mcp_ws/defer"} {
+		if a := byKey[key]; a.Answerability != ApprovalAnswerabilityUnsupportedOpaque || a.ExplicitAskWarn {
+			t.Errorf("static %s = (%q, warn=%v), want (unsupported_opaque, false)", key, a.Answerability, a.ExplicitAskWarn)
+		}
 	}
 
 	// Defer with resolver profile only (no admin API) reports defer_resolver_only.
@@ -233,5 +259,164 @@ func TestAssessApprovalReachability_EdgeAndNilBranches(t *testing.T) {
 	})
 	if len(gotListener) != 2 || gotListener[0].Answerability != ApprovalAnswerabilityOperatorAPIGrant || gotListener[1].Answerability != ApprovalAnswerabilityUnreachableClosed {
 		t.Fatalf("listener with admin API + response ask = %+v", gotListener)
+	}
+}
+
+func TestAssessApprovalReachability_DeferRulePolicyAccuracy(t *testing.T) {
+	// 1. Valid tool_inventory_baseline-only defer rule + unrelated resolver profile
+	// MUST NOT report defer_resolver_only (nor operator_api_grantable with admin API).
+	cfg := Defaults()
+	cfg.Taint.Enabled = false
+	cfg.Defer.Enabled = true
+	cfg.MCPToolPolicy.Enabled = true
+	cfg.MCPToolPolicy.DeferResolverProfiles = map[string]DeferResolverProfile{
+		"unrelated": {Exec: []string{"/usr/bin/true"}},
+	}
+	cfg.MCPToolPolicy.Rules = []ToolPolicyRule{{
+		Name:        "defer-inventory-only",
+		ToolPattern: "^sync_",
+		Action:      ActionDefer,
+		ResolutionPolicy: &DeferResolutionPolicy{
+			AllowOn: DeferAllowOn{ToolInventoryBaseline: true},
+		},
+	}}
+
+	for _, adminAPI := range []bool{false, true} {
+		a := adminAPI
+		got := cfg.AssessApprovalReachability(ApprovalReachabilityContext{
+			RuntimeSurface:     "mcp_stdio",
+			AdminAPIConfigured: &a,
+		})
+		if len(got) != 1 {
+			t.Fatalf("inventory-only (adminAPI=%v) len=%d, want 1: %+v", adminAPI, len(got), got)
+		}
+		if got[0].Answerability != ApprovalAnswerabilityUnreachableClosed || got[0].ExplicitAskWarn || !strings.Contains(got[0].Detail, "tool_inventory_baseline") {
+			t.Errorf("inventory-only (adminAPI=%v) = %+v, want unreachable_fail_closed info mentioning tool_inventory_baseline", adminAPI, got[0])
+		}
+	}
+
+	// 2. Approval rule whose resolver_profile is missing/unknown MUST warn
+	// unreachable_fail_closed even when an unrelated resolver profile exists.
+	cfgUnbound := Defaults()
+	cfgUnbound.Taint.Enabled = false
+	cfgUnbound.Defer.Enabled = true
+	cfgUnbound.MCPToolPolicy.Enabled = true
+	cfgUnbound.MCPToolPolicy.DeferResolverProfiles = map[string]DeferResolverProfile{
+		"other": {Exec: []string{"/usr/bin/true"}},
+	}
+	cfgUnbound.MCPToolPolicy.Rules = []ToolPolicyRule{{
+		Name:        "defer-unbound-approval",
+		ToolPattern: "^write_",
+		Action:      ActionDefer,
+		ResolutionPolicy: &DeferResolutionPolicy{
+			ResolverProfile: "missing",
+			AllowOn:         DeferAllowOn{Approval: true},
+		},
+	}}
+	adminFalse := false
+	gotUnbound := cfgUnbound.AssessApprovalReachability(ApprovalReachabilityContext{
+		RuntimeSurface:     "mcp_stdio",
+		AdminAPIConfigured: &adminFalse,
+	})
+	if len(gotUnbound) != 1 || gotUnbound[0].Answerability != ApprovalAnswerabilityUnreachableClosed || !gotUnbound[0].ExplicitAskWarn {
+		t.Fatalf("unbound approval defer = %+v, want unreachable_fail_closed warn", gotUnbound)
+	}
+
+	// 3. Step-up-only defer rule (without allow_on.approval) warns fail-closed even with admin API.
+	cfgStepUp := Defaults()
+	cfgStepUp.Taint.Enabled = false
+	cfgStepUp.Defer.Enabled = true
+	cfgStepUp.MCPToolPolicy.Enabled = true
+	cfgStepUp.MCPToolPolicy.Rules = []ToolPolicyRule{{
+		Name:        "defer-step-up-only",
+		ToolPattern: "^delete_",
+		Action:      ActionDefer,
+		ResolutionPolicy: &DeferResolutionPolicy{
+			StepUpOn: DeferStepUpOn{ApprovalRequestsHuman: true},
+		},
+	}}
+	adminTrue := true
+	gotStepUp := cfgStepUp.AssessApprovalReachability(ApprovalReachabilityContext{
+		RuntimeSurface:     "mcp_stdio",
+		AdminAPIConfigured: &adminTrue,
+	})
+	if len(gotStepUp) != 1 || gotStepUp[0].Answerability != ApprovalAnswerabilityUnreachableClosed || !gotStepUp[0].ExplicitAskWarn {
+		t.Fatalf("step-up-only defer = %+v, want unreachable_fail_closed warn", gotStepUp)
+	}
+
+	// 4. Mixed approval + inventory-baseline rules note the inventory-baseline-only rule count.
+	cfgMixed := Defaults()
+	cfgMixed.Taint.Enabled = false
+	cfgMixed.Defer.Enabled = true
+	cfgMixed.MCPToolPolicy.Enabled = true
+	cfgMixed.MCPToolPolicy.Action = ActionDefer
+	cfgMixed.MCPToolPolicy.DeferResolverProfiles = map[string]DeferResolverProfile{
+		"bound": {Exec: []string{"/usr/bin/true"}},
+	}
+	cfgMixed.MCPToolPolicy.Rules = []ToolPolicyRule{
+		{
+			Name:        "defer-approval",
+			ToolPattern: "^write_",
+			// inherits top-level ActionDefer
+			ResolutionPolicy: &DeferResolutionPolicy{
+				ResolverProfile: "bound",
+				AllowOn:         DeferAllowOn{Approval: true},
+			},
+		},
+		{
+			Name:        "defer-inventory",
+			ToolPattern: "^sync_",
+			Action:      ActionDefer,
+			ResolutionPolicy: &DeferResolutionPolicy{
+				AllowOn: DeferAllowOn{ToolInventoryBaseline: true},
+			},
+		},
+		{
+			Name:        "block-shell",
+			ToolPattern: "^shell$",
+			Action:      ActionBlock,
+		},
+	}
+	gotMixedResolver := cfgMixed.AssessApprovalReachability(ApprovalReachabilityContext{
+		RuntimeSurface:     "mcp_stdio",
+		AdminAPIConfigured: &adminFalse,
+	})
+	if len(gotMixedResolver) != 1 || gotMixedResolver[0].Answerability != ApprovalAnswerabilityDeferResolverOnly || !strings.Contains(gotMixedResolver[0].Detail, "1 tool_inventory_baseline-only") {
+		t.Fatalf("mixed defer (resolver) = %+v", gotMixedResolver)
+	}
+	gotMixedAdmin := cfgMixed.AssessApprovalReachability(ApprovalReachabilityContext{
+		RuntimeSurface:     "mcp_stdio",
+		AdminAPIConfigured: &adminTrue,
+	})
+	if len(gotMixedAdmin) != 1 || gotMixedAdmin[0].Answerability != ApprovalAnswerabilityOperatorAPIGrant || !strings.Contains(gotMixedAdmin[0].Detail, "1 tool_inventory_baseline-only") {
+		t.Fatalf("mixed defer (admin) = %+v", gotMixedAdmin)
+	}
+
+	// 5. Top-level ActionDefer overridden on every rule to ActionBlock has no active defer policy.
+	cfgOverridden := Defaults()
+	cfgOverridden.Taint.Enabled = false
+	cfgOverridden.MCPToolPolicy.Enabled = true
+	cfgOverridden.MCPToolPolicy.Action = ActionDefer
+	cfgOverridden.MCPToolPolicy.Rules = []ToolPolicyRule{{Name: "block-all", ToolPattern: ".*", Action: ActionBlock}}
+	if got := cfgOverridden.AssessApprovalReachability(ApprovalReachabilityContext{RuntimeSurface: "mcp_stdio"}); len(got) != 0 {
+		t.Fatalf("overridden defer rules unexpectedly emitted %+v", got)
+	}
+}
+
+func TestAssessApprovalReachability_MCPWSResponseAskWithoutTaint(t *testing.T) {
+	cfg := Defaults()
+	cfg.Taint.Enabled = false
+	cfg.ResponseScanning.Enabled = true
+	cfg.ResponseScanning.Action = ActionAsk
+
+	got := cfg.AssessApprovalReachability(ApprovalReachabilityContext{
+		StdinIsTerminal: false,
+		RuntimeSurface:  "mcp_ws",
+	})
+	if len(got) != 1 {
+		t.Fatalf("mcp_ws with taint=false response_scanning=ask len=%d, want 1: %+v", len(got), got)
+	}
+	if got[0].Surface != "mcp_ws" || got[0].Producer != "response_scanning" || got[0].Answerability != ApprovalAnswerabilityUnreachableClosed || !got[0].ExplicitAskWarn {
+		t.Fatalf("mcp_ws response_scanning = %+v, want (mcp_ws, response_scanning, unreachable_fail_closed, warn=true)", got[0])
 	}
 }

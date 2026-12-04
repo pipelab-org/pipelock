@@ -31,6 +31,8 @@ func approvalAssessmentToDoctorCheck(a config.ApprovalSurfaceAssessment) doctorR
 	switch a.Surface {
 	case "mcp_stdio", "mcp_http_upstream", "mcp_http_listener", "mcp_ws":
 		surface = doctorSurfaceMCP
+	case "native_hooks", "browser":
+		surface = doctorSurfaceHost
 	}
 
 	reachable := false

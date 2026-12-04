@@ -57,6 +57,13 @@ func TestDoctorApprovalReachability_HeadlessVsInteractive(t *testing.T) {
 		t.Errorf("headless websocket = %+v (ok=%v)", wsCheck, ok)
 	}
 
+	for _, channelName := range []string{"approval_reachability_native_hooks_channel", "approval_reachability_browser_channel"} {
+		ch, ok := checkByName(headless, channelName)
+		if !ok || ch.Surface != doctorSurfaceHost || ch.Status != doctorStatusInfo || ch.Reachable || !strings.Contains(ch.Detail, "unsupported_opaque") {
+			t.Errorf("headless %s = %+v (ok=%v)", channelName, ch, ok)
+		}
+	}
+
 	// Interactive TTY: forward_http_taint becomes reachable OK, while MCP stdio
 	// remains unreachable_fail_closed because stdin carries JSON-RPC.
 	doctorStdinIsTerminal = func() bool { return true }
@@ -89,10 +96,12 @@ func TestDoctorApprovalReachability_ExplicitAskWarns(t *testing.T) {
 
 	report := buildDoctorReport(cfg, "explicit-ask")
 	wantWarn := map[string]bool{
-		"approval_reachability_forward_http_response_scanning":   false,
-		"approval_reachability_forward_http_behavioral_baseline": false,
-		"approval_reachability_fetch_response_scanning":          false,
-		"approval_reachability_mcp_stdio_defer":                  false,
+		"approval_reachability_forward_http_response_scanning":          false,
+		"approval_reachability_forward_http_behavioral_baseline":        false,
+		"approval_reachability_fetch_response_scanning":                 false,
+		"approval_reachability_mcp_stdio_defer":                         false,
+		"approval_reachability_mcp_ws_response_scanning":                false,
+		"approval_reachability_mcp_http_listener_mcp_input_or_baseline": false,
 	}
 	for _, c := range report.Checks {
 		if _, tracked := wantWarn[c.Name]; tracked {
@@ -106,6 +115,37 @@ func TestDoctorApprovalReachability_ExplicitAskWarns(t *testing.T) {
 		if !seen {
 			t.Errorf("missing expected warn check %s", name)
 		}
+	}
+
+	// Valid tool_inventory_baseline-only defer rule + unrelated resolver profile
+	// must report unreachable info (not ok/reachable) in doctor output.
+	cfgInv := config.Defaults()
+	cfgInv.Taint.Enabled = false
+	cfgInv.Defer.Enabled = true
+	cfgInv.MCPToolPolicy.Enabled = true
+	cfgInv.MCPToolPolicy.DeferResolverProfiles = map[string]config.DeferResolverProfile{
+		"unrelated": {Exec: []string{"/usr/bin/true"}},
+	}
+	cfgInv.MCPToolPolicy.Rules = []config.ToolPolicyRule{{
+		Name:        "inventory-baseline-defer",
+		ToolPattern: "^sync_",
+		Action:      config.ActionDefer,
+		ResolutionPolicy: &config.DeferResolutionPolicy{
+			AllowOn: config.DeferAllowOn{ToolInventoryBaseline: true},
+		},
+	}}
+	invReport := buildDoctorReport(cfgInv, "inventory-defer")
+	foundInv := false
+	for _, c := range invReport.Checks {
+		if c.Name == "approval_reachability_mcp_stdio_defer" {
+			foundInv = true
+			if c.Status != doctorStatusInfo || c.Reachable || !strings.Contains(c.Detail, "tool_inventory_baseline") {
+				t.Errorf("inventory-only defer check = %+v, want info/reachable=false", c)
+			}
+		}
+	}
+	if !foundInv {
+		t.Fatal("missing approval_reachability_mcp_stdio_defer check")
 	}
 }
 
