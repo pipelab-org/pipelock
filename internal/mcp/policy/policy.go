@@ -2187,7 +2187,7 @@ func DefaultToolPolicyRules() []config.ToolPolicyRule {
 			// for later reads or writes outside the visible protected namespace.
 			Name:        "Protected Path Link Creation",
 			ToolPattern: `(?i)^(` + fileLinkToolPattern + `)$`,
-			ArgPattern:  `(?i)(` + persistencePathPattern + `|` + shellProfilePathPattern + `|` + credentialWritePathPattern + `|` + agentControlPathPattern + `)`,
+			ArgPattern:  `(?i)(` + persistencePathPattern + `|` + shellProfilePathPattern + `|` + agentControlPathPattern + `|` + credentialWritePathPattern + `)`,
 			Action:      config.ActionBlock,
 		},
 		{
