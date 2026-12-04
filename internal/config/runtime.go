@@ -267,6 +267,7 @@ func (c *Config) Clone() *Config {
 		return nil
 	}
 	clone := *c
+	clone.Taint.MCPHTTPEndpoints = slices.Clone(c.Taint.MCPHTTPEndpoints)
 	clone.RequestPolicy.Rules = slices.Clone(c.RequestPolicy.Rules)
 	for i := range clone.RequestPolicy.Rules {
 		if previous := c.RequestPolicy.Rules[i].Except; previous != nil {

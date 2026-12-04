@@ -19,6 +19,7 @@ import (
 )
 
 type httpTaintBodyContext struct {
+	req         *http.Request
 	headers     http.Header
 	hasTrailer  bool
 	rawBody     []byte
@@ -42,6 +43,10 @@ func taintBodyLimit(cfg *config.Config) int {
 	return defaultRequestPolicyMaxBodyBytes
 }
 
+func hasMCPHTTPEndpoints(cfg *config.Config) bool {
+	return cfg != nil && cfg.Taint.Enabled && len(cfg.Taint.MCPHTTPEndpoints) > 0
+}
+
 func hasHTTPBodyTrustOverrides(cfg *config.Config) bool {
 	return cfg != nil && slices.ContainsFunc(cfg.Taint.TrustOverrides, config.TaintTrustOverride.HasHTTPBodyConstraints)
 }
@@ -51,7 +56,7 @@ func hasRequestTrailers(r *http.Request) bool {
 }
 
 func buildHTTPTaintBodyContext(cfg *config.Config, r *http.Request, body []byte) *httpTaintBodyContext {
-	if r == nil || !hasHTTPBodyTrustOverrides(cfg) {
+	if r == nil || (!hasHTTPBodyTrustOverrides(cfg) && !hasMCPHTTPEndpoints(cfg)) {
 		return nil
 	}
 	limit := taintBodyLimit(cfg)
@@ -59,6 +64,7 @@ func buildHTTPTaintBodyContext(cfg *config.Config, r *http.Request, body []byte)
 		body = retainedRequestBody(r, limit)
 	}
 	return &httpTaintBodyContext{
+		req:         r,
 		headers:     r.Header,
 		hasTrailer:  hasRequestTrailers(r),
 		rawBody:     body,

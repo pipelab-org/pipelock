@@ -443,6 +443,21 @@ func evaluateHTTPActionTaint(cfg *config.Config, rec session.Recorder, method st
 	})
 }
 
+func evaluateHTTPRequestTaint(cfg *config.Config, rec session.Recorder, req *http.Request, body []byte, task *forwardTaskAction, automaticRedirect bool) taintDecision {
+	if req == nil {
+		return classifyHTTPActionTaint(cfg, rec, "", nil, false, task, httpTaintEvalOptions{automaticRedirect: automaticRedirect})
+	}
+	bodyCtx := buildHTTPTaintBodyContext(cfg, req, body)
+	if bodyCtx != nil && body != nil {
+		bodyCtx.rawBody = body
+		bodyCtx.bodyPresent = true
+	}
+	return classifyHTTPActionTaint(cfg, rec, req.Method, req.URL, requestHasBody(req) || len(body) > 0, task, httpTaintEvalOptions{
+		automaticRedirect: automaticRedirect,
+		bodyCtx:           bodyCtx,
+	})
+}
+
 func evaluateHTTPTaskTaintWithBody(cfg *config.Config, rec session.Recorder, method string, parsedURL *url.URL, body bool, task *forwardTaskAction, bodyCtx *httpTaintBodyContext) taintDecision {
 	return classifyHTTPActionTaint(cfg, rec, method, parsedURL, body, task, httpTaintEvalOptions{
 		bodyCtx: bodyCtx,
@@ -467,50 +482,87 @@ func classifyHTTPActionTaint(cfg *config.Config, rec session.Recorder, method st
 		return decision
 	}
 
+	// Read risk first as the HTTP evaluator always has; a task snapshot then
+	// replaces it, so MCP classification and policy see one consistent state.
 	if rs, ok := rec.(session.RiskState); ok {
 		decision.Risk = rs.RiskSnapshot()
 	}
-	classificationQuery := parsedURL.RawQuery
-	if opts.confirmedSlackQuery {
-		classificationQuery = ""
-	}
-	classified := session.ClassifyHTTPActionWithOptions(method, parsedURL.Path, cfg.Taint.ProtectedPaths, cfg.Taint.ElevatedPaths, session.ClassificationOptions{
-		FailSafe:    cfg.Taint.FailSafeClassification,
-		RequestBody: body,
-		Scheme:      parsedURL.Scheme,
-		Host:        transportHandshakeHost(parsedURL),
-		EscapedPath: parsedURL.EscapedPath(),
-		RawQuery:    classificationQuery,
-		HasUserinfo: parsedURL.User != nil,
-	})
-	decision.ActionClass = classified.Class
-	decision.Sensitivity = classified.Sensitivity
-	decision.ActionRef = httpActionRef(decision.ActionClass, method, parsedURL)
-	legacyRef := decision.ActionRef
-	if host := strings.ToLower(parsedURL.Host); host != canonicalActionRefHost(strings.ToLower(parsedURL.Scheme), parsedURL) {
-		legacyRef = formatHTTPActionRef(decision.ActionClass, method, parsedURL, host)
-	}
-	decision.LegacyActionRef = legacyRef
 	var matched bool
 	if state, ok := rec.(session.TaskPermissionState); ok && task != nil {
 		decision.Risk, decision.Task, matched = state.TaskPolicySnapshot(task.subject, task.action)
 	} else if tp, ok := rec.(session.TaskContextProvider); ok {
 		decision.Task = tp.TaskSnapshot()
 	}
+
+	var (
+		classifiedConfident bool
+		mcpClassified       bool
+		mcpClass            mcpHTTPClassification
+		legacyRef           string
+	)
+	if opts.bodyCtx != nil && opts.bodyCtx.req != nil && !opts.bodyCtx.hasTrailer && opts.bodyCtx.bodyPresent {
+		mcpClass, mcpClassified = classifyMCPHTTPRequest(cfg, opts.bodyCtx.req, opts.bodyCtx.rawBody, decision.Risk, opts.automaticRedirect)
+	}
+	if mcpClassified {
+		decision.ActionClass = mcpClass.Class
+		decision.Sensitivity = mcpClass.Sensitivity
+		decision.ActionRef = mcpClass.ActionRef
+		legacyRef = mcpClass.ActionRef
+		decision.LegacyActionRef = legacyRef
+		classifiedConfident = mcpClass.Confident
+	} else {
+		classificationQuery := parsedURL.RawQuery
+		if opts.confirmedSlackQuery {
+			classificationQuery = ""
+		}
+		classified := session.ClassifyHTTPActionWithOptions(method, parsedURL.Path, cfg.Taint.ProtectedPaths, cfg.Taint.ElevatedPaths, session.ClassificationOptions{
+			FailSafe:    cfg.Taint.FailSafeClassification,
+			RequestBody: body,
+			Scheme:      parsedURL.Scheme,
+			Host:        transportHandshakeHost(parsedURL),
+			EscapedPath: parsedURL.EscapedPath(),
+			RawQuery:    classificationQuery,
+			HasUserinfo: parsedURL.User != nil,
+		})
+		decision.ActionClass = classified.Class
+		if cfg.Taint.MatchesMCPHTTPEndpoint(parsedURL) {
+			decision.ActionClass = session.ActionClassPublish
+		}
+		decision.Sensitivity = classified.Sensitivity
+		decision.ActionRef = httpActionRef(decision.ActionClass, method, parsedURL)
+		legacyRef = decision.ActionRef
+		if host := strings.ToLower(parsedURL.Host); host != canonicalActionRefHost(strings.ToLower(parsedURL.Scheme), parsedURL) {
+			legacyRef = formatHTTPActionRef(decision.ActionClass, method, parsedURL, host)
+		}
+		decision.LegacyActionRef = legacyRef
+		classifiedConfident = classified.Confident
+	}
 	decision.Result = session.PolicyMatrix{Profile: cfg.Taint.Policy}.EvaluateWithOptions(
 		decision.Risk.Level, decision.ActionClass, decision.Sensitivity, decision.Authority,
 		session.PolicyEvaluateOptions{
 			FailSafeClassification:  cfg.Taint.FailSafeClassification,
-			ClassificationConfident: classified.Confident,
+			ClassificationConfident: classifiedConfident,
 			CheckTaskPermission:     task != nil,
 			TaskPermissionMatched:   matched,
 		},
 	)
 	afterHostileEligible := !opts.automaticRedirect && parsedURL.User == nil
 	afterHostileRef := httpAfterHostileActionRef(decision.ActionClass, method, parsedURL)
+	if mcpClassified {
+		afterHostileRef = mcpClass.ExactAfterHostileRef
+	}
+	matchAfterHostile := func(now time.Time) bool {
+		if !afterHostileEligible {
+			return false
+		}
+		if mcpClassified {
+			return afterHostileRef != "" && cfg.Taint.AllowsActionAfterHostile(afterHostileRef, now)
+		}
+		return matchAfterHostileHTTPAction(cfg, afterHostileRef, legacyRef, now)
+	}
 	switch decision.Result.Reason {
 	case session.TaskPermissionRequired:
-		if afterHostileEligible && matchAfterHostileHTTPAction(cfg, afterHostileRef, legacyRef, time.Now()) {
+		if matchAfterHostile(time.Now()) {
 			decision.Result = session.PolicyDecisionResult{Decision: session.PolicyAllow, Reason: session.TaintTrustOverrideAfterHostile}
 			decision.AfterHostileOverride = true
 			decision.AfterHostileRef = afterHostileRef
@@ -521,20 +573,32 @@ func classifyHTTPActionTaint(cfg *config.Config, rec session.Recorder, method st
 	}
 	if tp, ok := rec.(session.TaskContextProvider); ok {
 		overrides := tp.RuntimeTrustOverrides()
-		if runtimeTrustOverrideApplies(overrides, decision.Task, decision.Risk, decision.ActionRef) ||
-			(legacyRef != decision.ActionRef && runtimeTrustOverrideApplies(overrides, decision.Task, decision.Risk, legacyRef)) {
+		var runtimeMatched bool
+		if mcpClassified {
+			runtimeMatched = runtimeTrustOverrideAppliesAll(overrides, decision.Task, decision.Risk, mcpClass.OverrideRefs)
+		} else {
+			runtimeMatched = runtimeTrustOverrideApplies(overrides, decision.Task, decision.Risk, decision.ActionRef) ||
+				(legacyRef != decision.ActionRef && runtimeTrustOverrideApplies(overrides, decision.Task, decision.Risk, legacyRef))
+		}
+		if runtimeMatched {
 			decision.Result = session.PolicyDecisionResult{Decision: session.PolicyAllow, Reason: "taint_runtime_task_override"}
 			decision.TaskOverrideApplied = true
 			return decision
 		}
 	}
-	if trustOverrideAppliesWithBody(cfg.Taint.TrustOverrides, decision.Risk, decision.ActionRef, legacyRef, opts.bodyCtx) {
+	var configOverrideMatched bool
+	if mcpClassified {
+		configOverrideMatched = trustOverrideAppliesAll(cfg.Taint.TrustOverrides, decision.Risk, mcpClass.OverrideRefs)
+	} else {
+		configOverrideMatched = trustOverrideAppliesWithBody(cfg.Taint.TrustOverrides, decision.Risk, decision.ActionRef, legacyRef, opts.bodyCtx)
+	}
+	if configOverrideMatched {
 		decision.Result = session.PolicyDecisionResult{Decision: session.PolicyAllow, Reason: "taint_trust_override"}
 	} else if afterHostileEligible &&
 		decision.Risk.Level < session.TaintExternalHostile &&
 		decision.Result.Decision != session.PolicyAllow &&
 		decision.Result.Decision != session.PolicyWarn &&
-		matchAfterHostileHTTPAction(cfg, afterHostileRef, legacyRef, time.Now()) {
+		matchAfterHostile(time.Now()) {
 		decision.Result = session.PolicyDecisionResult{Decision: session.PolicyAllow, Reason: "taint_trust_override"}
 		decision.AfterHostileOverride = true
 		decision.AfterHostileRef = afterHostileRef
@@ -956,6 +1020,8 @@ func releaseTaintDecision(admitted, after taintDecision) taintDecision {
 	if after.Result.Decision == session.PolicyAllow && admitted.Result.Reason != session.TaskApprovalGranted {
 		released.Result = after.Result
 		released.Authority = after.Authority
+		released.ActionClass = after.ActionClass
+		released.Sensitivity = after.Sensitivity
 		released.ActionRef = after.ActionRef
 		released.LegacyActionRef = after.LegacyActionRef
 		released.AfterHostileRef = after.AfterHostileRef
@@ -977,11 +1043,15 @@ func (p *Proxy) afterHostileOverrideCurrent(d taintDecision) bool {
 	if canonicalRef == "" {
 		canonicalRef = d.ActionRef
 	}
+	now := time.Now()
+	if strings.HasPrefix(canonicalRef, "mcp:") {
+		return cfg.Taint.AllowsActionAfterHostile(canonicalRef, now)
+	}
 	rawRef := d.LegacyActionRef
 	if rawRef == "" {
 		rawRef = d.ActionRef
 	}
-	return matchAfterHostileHTTPAction(cfg, canonicalRef, rawRef, time.Now())
+	return matchAfterHostileHTTPAction(cfg, canonicalRef, rawRef, now)
 }
 
 func (d taintDecision) auditDecision() audit.TaintDecision {

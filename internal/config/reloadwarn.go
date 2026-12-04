@@ -319,6 +319,12 @@ func ValidateReload(old, updated *Config) []ReloadWarning {
 			Message: fmt.Sprintf("taint policy downgraded from %s to %s", old.Taint.Policy, updated.Taint.Policy),
 		})
 	}
+	if added := countAddedMCPHTTPEndpoints(old.Taint.MCPHTTPEndpoints, updated.Taint.MCPHTTPEndpoints); added > 0 {
+		warnings = append(warnings, ReloadWarning{
+			Field:   "taint.mcp_http_endpoints",
+			Message: fmt.Sprintf("added %d taint MCP HTTP endpoint(s). When taint is enabled, POST JSON-RPC requests to them use MCP method and tool taint classification", added),
+		})
+	}
 	if old.Taint.Enabled && updated.Taint.Enabled {
 		if added := passthroughDomainsAdded(old.Taint.AllowlistedDomains, updated.Taint.AllowlistedDomains); len(added) > 0 {
 			warnings = append(warnings, ReloadWarning{

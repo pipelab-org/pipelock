@@ -4,8 +4,6 @@
 package proxy
 
 import (
-	"bytes"
-	"io"
 	"net/http"
 	"sync"
 
@@ -84,7 +82,8 @@ func (c *interceptTaintConfigCache) get(admission, live *config.Config) *config.
 	if c.admission != admission || c.live != live {
 		c.effective = admission.Clone()
 		c.effective.Taint = live.Taint
-		if hasHTTPBodyTrustOverrides(admission) || hasHTTPBodyTrustOverrides(live) {
+		if hasHTTPBodyTrustOverrides(admission) || hasHTTPBodyTrustOverrides(live) ||
+			hasMCPHTTPEndpoints(admission) || hasMCPHTTPEndpoints(live) {
 			c.effective.RequestBodyScanning.MaxBodyBytes = min(taintBodyLimit(admission), taintBodyLimit(live))
 		}
 		c.admission, c.live = admission, live
@@ -99,6 +98,27 @@ type interceptTaintAdmissionOptions struct {
 	wrapReceipt func(receipt.EmitOpts) receipt.EmitOpts
 }
 
+func bufferInterceptRequestBody(ic *InterceptContext, r *http.Request, body *[]byte) []byte {
+	var bodyBytes []byte
+	if body != nil {
+		bodyBytes = *body
+	}
+	if bodyBytes != nil || ic.taintConfig == nil {
+		return bodyBytes
+	}
+	// Even with request-body scanning disabled, an exact permission or
+	// configured MCP HTTP endpoint classification must account for every byte.
+	// Reuse the configured request body bound; an oversized body stays unbound
+	// and is still forwarded complete if policy allows it.
+	if buffered, ok := bufferBoundedRequestBody(r, ic.taintConfig.RequestBodyScanning.MaxBodyBytes); ok {
+		bodyBytes = buffered
+		if body != nil {
+			*body = buffered
+		}
+	}
+	return bodyBytes
+}
+
 // admitInterceptTaint evaluates the effective outbound request after scanning
 // and internal-header removal, before signatures, receipts, or upstream writes.
 func admitInterceptTaint(ic *InterceptContext, w http.ResponseWriter, body *[]byte, opts interceptTaintAdmissionOptions) bool {
@@ -106,6 +126,9 @@ func admitInterceptTaint(ic *InterceptContext, w http.ResponseWriter, body *[]by
 	var bodyBytes []byte
 	if body != nil {
 		bodyBytes = *body
+	}
+	if shouldBufferBodyForMCPHTTPTaint(ic.taintConfig, r) {
+		bodyBytes = bufferInterceptRequestBody(ic, r, body)
 	}
 	bodyCtx := buildHTTPTaintBodyContextWithIngress(ic.taintConfig, r, ic.taintIngressReq, bodyBytes)
 	decision := ic.evaluateInterceptRequestTaintWithBody(r, bodyCtx)
@@ -120,25 +143,7 @@ func admitInterceptTaint(ic *InterceptContext, w http.ResponseWriter, body *[]by
 		decision = ic.evaluateInterceptRequestTaintWithBody(r, bodyCtx)
 	}
 	if decision.Result.Reason == session.TaskPermissionRequired {
-		if bodyBytes == nil && r.Body != nil && r.Body != http.NoBody && ic.taintConfig != nil && ic.taintConfig.RequestBodyScanning.MaxBodyBytes > 0 {
-			maxBytes := ic.taintConfig.RequestBodyScanning.MaxBodyBytes
-			// Even with request-body scanning disabled, an exact permission must
-			// account for every byte. Reuse the configured request body bound.
-			buffered, err := io.ReadAll(io.LimitReader(r.Body, int64(maxBytes)+1))
-			_ = r.Body.Close()
-			if err == nil && len(buffered) <= maxBytes {
-				bodyBytes = buffered
-				if body != nil {
-					*body = buffered
-				}
-				r.Body = io.NopCloser(bytes.NewReader(buffered))
-				r.ContentLength = int64(len(buffered))
-				bodyCopy := buffered
-				r.GetBody = func() (io.ReadCloser, error) {
-					return io.NopCloser(bytes.NewReader(bodyCopy)), nil
-				}
-			}
-		}
+		bodyBytes = bufferInterceptRequestBody(ic, r, body)
 		ic.taintTask.action = forwardRequestTaskAction(r, bodyBytes)
 		bodyCtx = buildHTTPTaintBodyContextWithIngress(ic.taintConfig, r, ic.taintIngressReq, bodyBytes)
 		matched := ic.evaluateInterceptRequestTaintWithBody(r, bodyCtx)
@@ -228,7 +233,8 @@ func interceptTaskAdmissionCurrent(ic *InterceptContext) bool {
 // intent storage, and otherwise records the decision the request is released
 // under. Approval cannot be requested here: retry through admission.
 func recheckInterceptTaint(ic *InterceptContext, r *http.Request, body []byte) string {
-	if hasHTTPBodyTrustOverrides(ic.taintConfig) || (ic.Proxy != nil && hasHTTPBodyTrustOverrides(ic.Proxy.liveAgentConfig(ic.taintProfileName()))) {
+	if hasHTTPBodyTrustOverrides(ic.taintConfig) || hasMCPHTTPEndpoints(ic.taintConfig) ||
+		(ic.Proxy != nil && (hasHTTPBodyTrustOverrides(ic.Proxy.liveAgentConfig(ic.taintProfileName())) || hasMCPHTTPEndpoints(ic.Proxy.liveAgentConfig(ic.taintProfileName())))) {
 		ic.refreshInterceptTaintConfig()
 	}
 	bodyCtx := buildHTTPTaintBodyContextWithIngress(ic.taintConfig, r, ic.taintIngressReq, body)

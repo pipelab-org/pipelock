@@ -1472,6 +1472,7 @@ func (p *Proxy) handleForwardHTTP(w http.ResponseWriter, r *http.Request) {
 	// Settle an empty unknown-length HTTP/2 body before taint classifies it.
 	r = settleUnknownLengthBody(r, unknownLengthBodyWait)
 	forwardTaint := evaluateHTTPTaskTaint(cfg, forwardRec, r.Method, r.URL, requestHasBody(r), &forwardTask)
+	forwardTaintDeferred := shouldBufferBodyForMCPHTTPTaint(cfg, r)
 	forwardRequiresReauth := false
 
 	// Airlock action classification for forward proxy. Admission reads the same
@@ -1606,7 +1607,7 @@ func (p *Proxy) handleForwardHTTP(w http.ResponseWriter, r *http.Request) {
 	forwardDeferredBodyOverride := forwardTaint.Result.Decision == session.PolicyAsk &&
 		forwardTaint.Result.Reason != session.TaskPermissionRequired &&
 		hasCandidateBodyTrustOverride(cfg.Taint.TrustOverrides, forwardTaint.Risk, forwardTaint.ActionRef, forwardTaint.LegacyActionRef)
-	if forwardTaint.Result.Reason != session.TaskPermissionRequired && !forwardDeferredBodyOverride &&
+	if !forwardTaintDeferred && forwardTaint.Result.Reason != session.TaskPermissionRequired && !forwardDeferredBodyOverride &&
 		(forwardTaint.Result.Decision == session.PolicyAsk || forwardTaint.Result.Decision == session.PolicyBlock) {
 		p.logger.LogTaintDecision(
 			actx,
@@ -1622,45 +1623,14 @@ func (p *Proxy) handleForwardHTTP(w http.ResponseWriter, r *http.Request) {
 			},
 		)
 	}
-	switch forwardTaint.Result.Decision {
-	case session.PolicyBlock:
-		emitForwardReceipt(receipt.EmitOpts{
-			ActionID:            actionID,
-			Verdict:             config.ActionBlock,
-			Layer:               "taint_policy",
-			Pattern:             forwardTaint.Result.Reason,
-			Transport:           "forward",
-			Method:              r.Method,
-			Target:              targetURL,
-			RequestID:           requestID,
-			Agent:               agent,
-			SessionTaintLevel:   forwardTaint.Risk.Level.String(),
-			SessionContaminated: forwardTaint.Risk.Contaminated,
-			RecentTaintSources:  forwardTaint.Risk.Sources,
-			SessionTaskID:       forwardTaint.Task.CurrentTaskID,
-			SessionTaskLabel:    forwardTaint.Task.CurrentTaskLabel,
-			AuthorityKind:       forwardTaint.Authority.String(),
-			TaintDecision:       forwardTaint.Result.Decision.String(),
-			TaintDecisionReason: forwardTaint.Result.Reason,
-			TaskOverrideApplied: forwardTaint.TaskOverrideApplied,
-		})
-		p.metrics.RecordBlocked(r.URL.Hostname(), "taint_policy", time.Since(start), agentLabel)
-		writeBlockedError(w,
-			blockInfoFor(blockreason.AuthorityMismatch, "taint_policy").WithRequestID(requestID),
-			"blocked: "+forwardTaint.Result.Reason, http.StatusForbidden)
-		return
-	case session.PolicyAsk:
-		if forwardTaint.Result.Reason == session.TaskPermissionRequired || forwardDeferredBodyOverride {
-			break // Match or ask once the complete outbound request is available.
-		}
-		forwardRequiresReauth = true
-		approved, blockReason := p.resolveTaintAsk(agent, targetURL, r.Method, forwardTaint.Result.Reason)
-		if !approved {
+	if !forwardTaintDeferred {
+		switch forwardTaint.Result.Decision {
+		case session.PolicyBlock:
 			emitForwardReceipt(receipt.EmitOpts{
 				ActionID:            actionID,
 				Verdict:             config.ActionBlock,
 				Layer:               "taint_policy",
-				Pattern:             blockReason,
+				Pattern:             forwardTaint.Result.Reason,
 				Transport:           "forward",
 				Method:              r.Method,
 				Target:              targetURL,
@@ -1679,10 +1649,43 @@ func (p *Proxy) handleForwardHTTP(w http.ResponseWriter, r *http.Request) {
 			p.metrics.RecordBlocked(r.URL.Hostname(), "taint_policy", time.Since(start), agentLabel)
 			writeBlockedError(w,
 				blockInfoFor(blockreason.AuthorityMismatch, "taint_policy").WithRequestID(requestID),
-				"blocked: "+blockReason, http.StatusForbidden)
+				"blocked: "+forwardTaint.Result.Reason, http.StatusForbidden)
 			return
+		case session.PolicyAsk:
+			if forwardTaint.Result.Reason == session.TaskPermissionRequired || forwardDeferredBodyOverride {
+				break // Match or ask once the complete outbound request is available.
+			}
+			forwardRequiresReauth = true
+			approved, blockReason := p.resolveTaintAsk(agent, targetURL, r.Method, forwardTaint.Result.Reason)
+			if !approved {
+				emitForwardReceipt(receipt.EmitOpts{
+					ActionID:            actionID,
+					Verdict:             config.ActionBlock,
+					Layer:               "taint_policy",
+					Pattern:             blockReason,
+					Transport:           "forward",
+					Method:              r.Method,
+					Target:              targetURL,
+					RequestID:           requestID,
+					Agent:               agent,
+					SessionTaintLevel:   forwardTaint.Risk.Level.String(),
+					SessionContaminated: forwardTaint.Risk.Contaminated,
+					RecentTaintSources:  forwardTaint.Risk.Sources,
+					SessionTaskID:       forwardTaint.Task.CurrentTaskID,
+					SessionTaskLabel:    forwardTaint.Task.CurrentTaskLabel,
+					AuthorityKind:       forwardTaint.Authority.String(),
+					TaintDecision:       forwardTaint.Result.Decision.String(),
+					TaintDecisionReason: forwardTaint.Result.Reason,
+					TaskOverrideApplied: forwardTaint.TaskOverrideApplied,
+				})
+				p.metrics.RecordBlocked(r.URL.Hostname(), "taint_policy", time.Since(start), agentLabel)
+				writeBlockedError(w,
+					blockInfoFor(blockreason.AuthorityMismatch, "taint_policy").WithRequestID(requestID),
+					"blocked: "+blockReason, http.StatusForbidden)
+				return
+			}
+			forwardTaint.Authority = session.AuthorityOperatorOverride
 		}
-		forwardTaint.Authority = session.AuthorityOperatorOverride
 	}
 
 	// Budget admission check: enforce request count and domain limits.
@@ -2483,7 +2486,7 @@ func (p *Proxy) handleForwardHTTP(w http.ResponseWriter, r *http.Request) {
 	ctx = withAllowedSSRFDialScanSnapshot(ctx, sc, r.URL.Hostname(), effectiveURLPort(r.URL), result)
 	// Record the request before forwarding so a value it carries cannot later
 	// mint as a server-issued ID. Deferred taint admission records at release.
-	if !forwardDeferredBodyOverride {
+	if !forwardDeferredBodyOverride && !forwardTaintDeferred {
 		p.recordIssuerForwardSent(cfg, agent, clientIP, id.Auth, r, forwardBodyBytes)
 	}
 	outReq := r.Clone(ctx)
@@ -2512,23 +2515,17 @@ func (p *Proxy) handleForwardHTTP(w http.ResponseWriter, r *http.Request) {
 
 	// Even with request-body scanning disabled, an exact permission must
 	// account for every byte. Reuse the configured request body bound; a
-	// failed or oversized read leaves the body unbound and refused.
+	// failed or oversized read leaves the body unbound and refused, while
+	// the bytes still forwarded on an allowed path stay complete and ordered.
 	bufferBodyForTaskAction := func() {
-		if forwardBodyBytes != nil || outReq.Body == nil || outReq.Body == http.NoBody {
+		if forwardBodyBytes != nil {
 			return
 		}
-		body, err := io.ReadAll(io.LimitReader(outReq.Body, int64(cfg.RequestBodyScanning.MaxBodyBytes)+1))
-		_ = outReq.Body.Close()
-		if err == nil && len(body) <= cfg.RequestBodyScanning.MaxBodyBytes {
+		if body, ok := bufferBoundedRequestBody(outReq, cfg.RequestBodyScanning.MaxBodyBytes); ok {
 			forwardBodyBytes = body
-			outReq.Body = io.NopCloser(bytes.NewReader(body))
-			outReq.ContentLength = int64(len(body))
-			outReq.GetBody = func() (io.ReadCloser, error) {
-				return io.NopCloser(bytes.NewReader(body)), nil
-			}
 		}
 	}
-	if forwardTaint.Result.Reason == session.TaskPermissionRequired {
+	if forwardTaint.Result.Reason == session.TaskPermissionRequired || shouldBufferBodyForMCPHTTPTaint(cfg, outReq) {
 		bufferBodyForTaskAction()
 	}
 	writeTaskDenialResponse := func(reason, detail string) {
@@ -2571,6 +2568,10 @@ func (p *Proxy) handleForwardHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		taskTaint = matchedTask
 	}
+	if forwardTaintDeferred && taskTaint.Result.Reason != session.TaskPermissionRequired &&
+		(taskTaint.Result.Decision == session.PolicyAsk || taskTaint.Result.Decision == session.PolicyBlock) {
+		p.logger.LogTaintDecision(actx, taskTaint.auditDecision())
+	}
 	switch taskTaint.Result.Reason {
 	case session.TaskPermissionGranted, session.TaintTrustOverrideAfterHostile:
 		forwardTaint = taskTaint
@@ -2586,8 +2587,8 @@ func (p *Proxy) handleForwardHTTP(w http.ResponseWriter, r *http.Request) {
 		// scanned (a concurrent response or shared MCP recorder). Enforce a
 		// stricter pre-send result instead of keeping the earlier decision.
 		switch taskTaint.Result.Decision {
-		case session.PolicyAllow:
-			if forwardDeferredBodyOverride || taskTaint.Result.Reason == "taint_trust_override" {
+		case session.PolicyAllow, session.PolicyWarn:
+			if forwardTaintDeferred || forwardDeferredBodyOverride || taskTaint.Result.Reason == "taint_trust_override" {
 				forwardTaint = taskTaint
 			}
 		case session.PolicyBlock:
@@ -2595,7 +2596,7 @@ func (p *Proxy) handleForwardHTTP(w http.ResponseWriter, r *http.Request) {
 			writeTaskDenial(taskTaint.Result.Reason, "session exposure changed before this request was sent")
 			return
 		case session.PolicyAsk:
-			if forwardTaint.Result.Decision != session.PolicyAsk || forwardDeferredBodyOverride {
+			if forwardTaintDeferred || forwardDeferredBodyOverride || forwardTaint.Result.Decision != session.PolicyAsk {
 				forwardTaint = taskTaint
 				forwardRequiresReauth = true
 				if forwardDeferredBodyOverride {
@@ -2822,10 +2823,10 @@ func (p *Proxy) handleForwardHTTP(w http.ResponseWriter, r *http.Request) {
 			recheckProfile = resolved.Name
 		}
 		if live := p.liveAgentConfig(recheckProfile); live != nil && live != cfg &&
-			(hasHTTPBodyTrustOverrides(cfg) || hasHTTPBodyTrustOverrides(live)) {
+			(hasHTTPBodyTrustOverrides(cfg) || hasHTTPBodyTrustOverrides(live) || hasMCPHTTPEndpoints(cfg) || hasMCPHTTPEndpoints(live)) {
 			// Keep the request's scanned body bound and use the agent's current
-			// taint policy so a reload can revoke an override before release
-			// without substituting the global policy for a named agent.
+			// taint policy so a reload can revoke an override or MCP endpoint
+			// before release without substituting the global policy for a named agent.
 			recheckCfg = &config.Config{Taint: live.Taint, RequestBodyScanning: cfg.RequestBodyScanning}
 			recheckCfg.RequestBodyScanning.MaxBodyBytes = min(taintBodyLimit(cfg), taintBodyLimit(live))
 		}
@@ -2884,7 +2885,7 @@ func (p *Proxy) handleForwardHTTP(w http.ResponseWriter, r *http.Request) {
 			"blocked: query replay evidence revoked before send", http.StatusForbidden)
 		return
 	}
-	if forwardDeferredBodyOverride {
+	if forwardDeferredBodyOverride || forwardTaintDeferred {
 		issuerBody := forwardBodyBytes
 		if issuerBody == nil {
 			issuerBody = retainedRequestBody(outReq, taintBodyLimit(cfg))
