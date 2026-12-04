@@ -198,7 +198,7 @@ func TestAgentControlDirectoryOperandEnds(t *testing.T) {
 	for _, cmd := range []string{
 		`cp /tmp/settings.json .claude > /dev/null`, `cp /tmp/settings.json .claude # backup`, `cp /tmp/settings.json .claude/.`,
 		`mv /tmp/settings.json ~/.codex 2>/dev/null`, `cp /tmp/settings.json .claude</dev/null`,
-		`cp /tmp/a#b/settings.json .claude`, `cp /tmp/a#b/settings.json .claude # note`,
+		`cp /tmp/a#b/settings.json .claude`, `cp x .claude/settings.json -f`, `mv x .envrc --force`, `cp x .claude -f`, `cp /tmp/a#b/settings.json .claude # note`,
 	} {
 		t.Run(cmd, func(t *testing.T) {
 			v := toolCallVerdict(t, pc, "bash", map[string]any{"command": cmd})
