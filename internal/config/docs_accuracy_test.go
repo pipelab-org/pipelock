@@ -223,7 +223,11 @@ func checkAgentsRepoPaths(root, body string) []string {
 			}
 			rel = strings.TrimPrefix(rel, "./")
 			rel = strings.TrimRight(rel, "/")
-			if rel == "" || rel == "." || rel == ".." || strings.HasPrefix(rel, "/") || strings.HasPrefix(rel, "-") || strings.HasPrefix(rel, "../") {
+			if rel == "" || strings.HasPrefix(rel, "/") || strings.HasPrefix(rel, "-") {
+				continue
+			}
+			rel = filepath.ToSlash(filepath.Clean(rel))
+			if rel == "." || rel == ".." || strings.HasPrefix(rel, "../") {
 				continue
 			}
 			check := inAreaMapRow
@@ -295,6 +299,7 @@ func TestDocsAgentsRepoPathsExist_RejectsDefects(t *testing.T) {
 		{name: "missing heading", body: "See `internal/proxy/proxy.go`.\n"},
 		{name: "header and separator only", body: "### Package Roles And Area-To-Doc Map\n| Area | Owning packages |\n|---|---|\n"},
 		{name: "dot-only area-map path", body: "### Package Roles And Area-To-Doc Map\n| Area | Owning packages |\n|---|---|\n| Proxy | `.` |\n"},
+		{name: "parent-traversal area-map path", body: "### Package Roles And Area-To-Doc Map\n| Area | Owning packages |\n|---|---|\n| Proxy | `internal/..` |\n"},
 		{name: "missing area-map path", body: "### Package Roles And Area-To-Doc Map\n| Area | Owning packages |\n|---|---|\n| Proxy | `internl/proxy/` |\n"},
 		{name: "missing slash file with rs ext", body: valid + "See `missing/file.rs`.\n"},
 		{name: "missing dot-slash file", body: valid + "See `./scripts/nope.sh`.\n"},
