@@ -181,7 +181,7 @@ func TestAgentControlDirectoryAndSedForms(t *testing.T) {
 		})
 	}
 	for _, cmd := range []string{
-		`ls .claude`, `cp .claude/settings.json backup`, `cp -r .claude backup`, `mv .claude .claude.bak`,
+		`ls .claude`, `cp .claude/settings.json backup`, `cp .claude/settings.json ~/backups/settings.json`, `cp -v .envrc /tmp/envrc.bak`, `cp .git/hooks/pre-commit hooks-backup/`, `cp -r .claude backup`, `mv .claude .claude.bak`,
 		`sed -n p .claude/settings.json`, `sed s/a/b/ .envrc`, `cp notes.md docs/claude`,
 	} {
 		t.Run("allowed/"+cmd, func(t *testing.T) {
@@ -228,6 +228,8 @@ func TestAgentControlGitToolAndCommentWords(t *testing.T) {
 		{"args": []string{"config", "core.hooksPath", "hooks"}},
 		{"command": "git config core.hooksPath hooks"},
 		{"args": "-C . config core.hooksPath x"},
+		{"args": "config --local -- core.hooksPath hooks"},
+		{"command": "git config -- core.hooksPath hooks"},
 		{"args": "--no-pager config core.hooksPath x"},
 		{"args": "--git-dir=.git config core.hooksPath x"},
 	} {
