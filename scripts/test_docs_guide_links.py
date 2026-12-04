@@ -35,7 +35,7 @@ class DocsGuideLinksTest(unittest.TestCase):
             (self.root / directory).mkdir(parents=True, exist_ok=True)
         for source in ("scripts/docs-check.sh", "examples/check_guide_links.py"):
             shutil.copyfile(ROOT / source, self.root / source)
-        for name in ("README.md", "CLAUDE.md", "CONTRIBUTING.md", "GOVERNANCE.md", "SECURITY.md"):
+        for name in ("README.md", "AGENTS.md", "CLAUDE.md", "CONTRIBUTING.md", "GOVERNANCE.md", "SECURITY.md"):
             (self.root / name).write_text("", encoding="utf-8")
         for name in (
             "guides/deployment-recipes.md", "guides/health.md", "guides/conductor.md", "guides/conductor-operator-runbook.md",
@@ -55,7 +55,7 @@ class DocsGuideLinksTest(unittest.TestCase):
         )
         for command in ("go",):
             path = self.bin / command
-            path.write_text(f"#!/usr/bin/env bash\nprintf '%s\\n' '{command} fixture'\n", encoding="utf-8")
+            path.write_text(f"#!/usr/bin/env bash\nprintf '%s %s\\n' '{command} fixture' \"$*\"\n", encoding="utf-8")
             path.chmod(0o700)
         self.guide = self.root / "docs/guides/sample.md"
         self.readme = self.root / "examples/sample/README.md"
@@ -80,7 +80,7 @@ class DocsGuideLinksTest(unittest.TestCase):
         result = self.run_gate()
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn("example-guide-links: OK (1 guide/example relationships)", result.stdout)
-        for output in ("brand-check fixture", f"docs-check: release registry OK (v{self.current_version})", "go fixture", "docs-check: ok"):
+        for output in ("brand-check fixture", f"docs-check: release registry OK (v{self.current_version})", "go fixture", "AgentsRepoPathsExist(_RejectsDefects)?", "docs-check: ok"):
             self.assertIn(output, result.stdout)
 
     def test_missing_backlink_fails(self):
@@ -104,6 +104,12 @@ class DocsGuideLinksTest(unittest.TestCase):
 
     def test_existing_stale_claim_check_still_fails(self):
         (self.root / "README.md").write_text("143 attack cases\n", encoding="utf-8")
+        result = self.run_gate()
+        self.assert_failure(result)
+        self.assertIn("docs-check: failed: found stale gauntlet corpus count", result.stdout)
+
+    def test_stale_claim_in_agents_md_fails(self):
+        (self.root / "AGENTS.md").write_text("143 attack cases\n", encoding="utf-8")
         result = self.run_gate()
         self.assert_failure(result)
         self.assertIn("docs-check: failed: found stale gauntlet corpus count", result.stdout)

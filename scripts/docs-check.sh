@@ -8,7 +8,7 @@ set -euo pipefail
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$repo_root"
 
-scope=(README.md CLAUDE.md CONTRIBUTING.md GOVERNANCE.md SECURITY.md docs examples)
+scope=(README.md AGENTS.md CLAUDE.md CONTRIBUTING.md GOVERNANCE.md SECURITY.md docs examples)
 
 if ! command -v rg >/dev/null 2>&1; then
 	echo "docs-check: failed: rg is required" >&2
@@ -238,6 +238,6 @@ for workflow in examples/ci-workflow.yaml examples/ci-workflow-advanced.yaml; do
 done
 
 echo "docs-check: validating current claims and local Markdown links"
-go test -count=1 -run 'TestDocs(DeclareLiveStatsAndDefaults|LocalLinksResolve)$' ./internal/config/
+go test -count=1 -run 'TestDocs(DeclareLiveStatsAndDefaults|LocalLinksResolve|AgentsRepoPathsExist(_RejectsDefects)?)$' ./internal/config/
 
 echo "docs-check: ok"
