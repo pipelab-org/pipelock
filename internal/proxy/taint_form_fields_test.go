@@ -294,6 +294,29 @@ func TestTaintFormFieldsPreSendRecheck(t *testing.T) {
 	}
 }
 
+// Rack 2 and qs read a leading bracket group as the root name, and Rack 2
+// also treats stray closing brackets as separators. Both transports call
+// this matcher; the transport table above covers the wiring.
+func TestTaintFormFieldsBracketAliases(t *testing.T) {
+	fields := map[string][]string{"grant_type": {"refresh_token"}, "client_id": {"worker"}}
+	if !taintOverrideFormFieldsMatch(fields, taintFormBody) {
+		t.Fatal("baseline form body did not match")
+	}
+	for _, tc := range []struct{ name, extra string }{
+		{"leading bracket alias of pinned field", "&%5Bgrant_type%5D=password"},
+		{"trailing bracket alias of pinned field", "&grant_type%5D=password"},
+		{"doubled bracket alias of pinned field", "&%5B%5Bgrant_type%5D%5D=password"},
+		{"leading bracket method override field", "&%5B_method%5D=DELETE"},
+		{"trailing bracket method override field", "&_method%5D=DELETE"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if taintOverrideFormFieldsMatch(fields, taintFormBody+tc.extra) {
+				t.Fatalf("form body with %q matched", tc.extra)
+			}
+		})
+	}
+}
+
 func TestTaintFormFieldAliases(t *testing.T) {
 	for _, tc := range []struct {
 		name, left, right string
@@ -302,7 +325,13 @@ func TestTaintFormFieldAliases(t *testing.T) {
 		{"array suffix", "details[name]suffix", "details[name]", true},
 		{"scalar and nested", "details", "details[name]", true},
 		{"append and index", "details[]", "details[0]", true},
+		{"leading bracket root", "[details]", "details", true},
+		{"leading append root", "[]details", "details[name]", true},
+		{"closing bracket separator", "details]name", "details[name]", true},
+		{"doubled brackets", "details[[name]]", "details[name]", true},
+		{"bracket root and append index", "[details][]", "details[0]", true},
 		{"distinct siblings", "details[name]", "details[color]", false},
+		{"distinct bracket siblings", "[details][name]", "details[color]", false},
 		{"distinct roots", "details.extra[name]", "details[name]", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

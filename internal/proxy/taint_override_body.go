@@ -199,7 +199,7 @@ func taintOverrideFormFieldsMatch(fields map[string][]string, body string) bool 
 	if strings.Contains(body, ";") {
 		return false
 	}
-	pinnedAliases := make(map[string]string, len(fields))
+	pinnedAliases := make(map[string]config.TaintFormFieldAliases, len(fields))
 	for pinned := range fields {
 		pinnedAliases[pinned] = config.TaintFormFieldAlias(pinned)
 	}

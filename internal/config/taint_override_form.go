@@ -18,9 +18,17 @@ var (
 	formKeySuffixMangler = strings.NewReplacer(" ", "_", ".", "_", "[", "_")
 )
 
-// TaintFormFieldAlias returns the name used to detect overlapping fields in
+// TaintFormFieldAliases holds the paths lenient form parsers can store a key
+// under: PHP's mangled name and the bracket path read by Rack 2 and qs.
+type TaintFormFieldAliases [2]string
+
+// TaintFormFieldAlias returns the names used to detect overlapping fields in
 // lenient form parsers. Exact field matching still uses the original key.
-func TaintFormFieldAlias(key string) string {
+func TaintFormFieldAlias(key string) TaintFormFieldAliases {
+	return TaintFormFieldAliases{taintFormPHPAlias(key), taintFormBracketAlias(key)}
+}
+
+func taintFormPHPAlias(key string) string {
 	key = strings.TrimLeft(key, " ")
 	base, rest := key, ""
 	if i := strings.IndexByte(key, '['); i >= 0 {
@@ -52,14 +60,47 @@ func taintFormArrayPath(rest string) string {
 	return rest[:end]
 }
 
+// Rack 2 skips opening and closing brackets around each name segment, and qs
+// reads a leading bracket group as the root name. An append index after the
+// root can select any position, so compare such a path at its parent.
+func taintFormBracketAlias(key string) string {
+	var path strings.Builder
+	for key != "" {
+		if path.Len() > 0 && strings.HasPrefix(key, "[]") {
+			break
+		}
+		if key[0] == '[' || key[0] == ']' {
+			key = key[1:]
+			continue
+		}
+		end := strings.IndexAny(key, "[]")
+		if end < 0 {
+			end = len(key)
+		}
+		if path.Len() == 0 {
+			path.WriteString(key[:end])
+		} else {
+			path.WriteString("[" + key[:end] + "]")
+		}
+		key = key[end:]
+	}
+	return jsonscan.FoldKey(path.String())
+}
+
 // TaintFormAliasesConflict reports whether either field can overwrite the
-// other by naming the same field or its ancestor or descendant.
-func TaintFormAliasesConflict(left, right string) bool {
-	return left == right || strings.HasPrefix(left, right+"[") || strings.HasPrefix(right, left+"[")
+// other in any modeled parser by naming the same field or its ancestor or
+// descendant.
+func TaintFormAliasesConflict(left, right TaintFormFieldAliases) bool {
+	for i := range left {
+		if left[i] == right[i] || strings.HasPrefix(left[i], right[i]+"[") || strings.HasPrefix(right[i], left[i]+"[") {
+			return true
+		}
+	}
+	return false
 }
 
 func validateTaintOverrideFormNames(index int, fields map[string][]string) error {
-	aliases := make(map[string]string, len(fields))
+	aliases := make(map[string]TaintFormFieldAliases, len(fields))
 	methodAlias := TaintFormFieldAlias(TaintFormMethodOverrideField)
 	for field := range fields {
 		alias := TaintFormFieldAlias(field)

@@ -35,6 +35,8 @@ func TestTaintFormFieldsYAML(t *testing.T) {
 		{"control in key", action + ", form_fields: {\"a\\tb\": [value]}", "control characters"},
 		{"reserved method field", action + ", form_fields: {_method: [value]}", "reserved for method overrides"},
 		{"reserved method alias", action + ", form_fields: {.method: [value]}", "reserved for method overrides"},
+		{"reserved bracketed method alias", action + ", form_fields: {'[_method]': [value]}", "reserved for method overrides"},
+		{"colliding bracket aliases", action + ", form_fields: {field: [one], 'field]': [two]}", "aliases configured field"},
 		{"colliding field aliases", action + ", form_fields: {field_name: [one], field.name: [two]}", "aliases configured field"},
 		{"distinct nested field names", action + ", form_fields: {grant_type: [refresh_token], 'fields[name]': [one], 'fields[color]': [two]}", ""},
 		{"case alias", action + ", form_fields: {key: [one], KEY: [two]}", "conflicts case-insensitively"},
