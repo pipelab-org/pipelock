@@ -594,6 +594,10 @@ func TestReverseTaintAskRefusedWithoutApproverBlocks(t *testing.T) {
 	if resp.Code != http.StatusForbidden {
 		t.Fatalf("write under untrusted taint with the ask refused (no approver) must be denied, got %d: %s", resp.Code, resp.Body.String())
 	}
+	hint := session.TaintApprovalUnavailableHint(session.ActionClassPublish)
+	if resp.Header().Get("X-Pipelock-Hint") != hint || !strings.Contains(resp.Body.String(), hint) {
+		t.Fatalf("hint=%q body=%s", resp.Header().Get("X-Pipelock-Hint"), resp.Body.String())
+	}
 	headerID := resp.Header().Get(blockreason.HeaderRecordedReceipt)
 	closeRecorder()
 	assertReverseBlockReceipt(t, dir, headerID, pubKey, config.ActionBlock, "taint_policy")

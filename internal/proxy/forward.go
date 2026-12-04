@@ -1679,9 +1679,10 @@ func (p *Proxy) handleForwardHTTP(w http.ResponseWriter, r *http.Request) {
 					TaskOverrideApplied: forwardTaint.TaskOverrideApplied,
 				})
 				p.metrics.RecordBlocked(r.URL.Hostname(), "taint_policy", time.Since(start), agentLabel)
+				hint := setTaintUnavailableHint(w, blockReason, forwardTaint.ActionClass)
 				writeBlockedError(w,
 					blockInfoFor(blockreason.AuthorityMismatch, "taint_policy").WithRequestID(requestID),
-					"blocked: "+blockReason, http.StatusForbidden)
+					withTaintHint("blocked: "+blockReason, hint), http.StatusForbidden)
 				return
 			}
 			forwardTaint.Authority = session.AuthorityOperatorOverride
@@ -2535,6 +2536,13 @@ func (p *Proxy) handleForwardHTTP(w http.ResponseWriter, r *http.Request) {
 			"blocked: "+reason+" ("+detail+")", http.StatusForbidden)
 	}
 	writeTaskDenial := func(reason, detail string) {
+		hint := w.Header().Get("X-Pipelock-Hint")
+		if hint == "" {
+			hint = setTaintUnavailableHint(w, reason, forwardTaint.ActionClass)
+		}
+		if hint != "" {
+			detail += "; " + hint
+		}
 		forwardTaint.Result = session.PolicyDecisionResult{Decision: session.PolicyBlock, Reason: reason}
 		emitForwardReceipt(withForwardRedaction(forwardBlockReceiptOpts(ForwardBlockReceiptInput{
 			ActionID: actionID, RequestID: requestID, Agent: agent, Method: r.Method, Target: targetURL,
@@ -2622,11 +2630,13 @@ func (p *Proxy) handleForwardHTTP(w http.ResponseWriter, r *http.Request) {
 							Layer: "taint_policy", Pattern: blockReason, Taint: forwardTaint,
 						})))
 						p.metrics.RecordBlocked(r.URL.Hostname(), "taint_policy", time.Since(start), agentLabel)
+						hint := setTaintUnavailableHint(w, blockReason, taskTaint.ActionClass)
 						writeBlockedError(w,
 							blockInfoFor(blockreason.AuthorityMismatch, "taint_policy").WithRequestID(requestID),
-							"blocked: "+blockReason, http.StatusForbidden)
+							withTaintHint("blocked: "+blockReason, hint), http.StatusForbidden)
 						return
 					}
+					setTaintUnavailableHint(w, blockReason, taskTaint.ActionClass)
 					writeTaskDenial(blockReason, "session exposure changed before this request was sent")
 					return
 				}
@@ -2972,9 +2982,12 @@ func (p *Proxy) handleForwardHTTP(w http.ResponseWriter, r *http.Request) {
 			if strings.HasPrefix(blockedErr.reason, "redirect blocked:") && cfg.ExplainBlocksEnabled() {
 				w.Header().Set("X-Pipelock-Hint", "Request was redirected to a different origin. Cross-origin redirects are blocked to prevent open redirect attacks.")
 			}
+			if blockedErr.hint != "" {
+				w.Header().Set("X-Pipelock-Hint", blockedErr.hint)
+			}
 			writeBlockedError(w,
 				redirectBlockedInfo(blockedErr).WithRequestID(requestID),
-				"blocked: "+blockedErr.reason, http.StatusForbidden)
+				withTaintHint("blocked: "+blockedErr.reason, blockedErr.hint), http.StatusForbidden)
 			outcomeStatus = strconv.Itoa(http.StatusForbidden)
 			outcomeReason = blockedErr.layer
 			return
