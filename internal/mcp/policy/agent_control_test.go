@@ -181,7 +181,7 @@ func TestAgentControlDirectoryAndSedForms(t *testing.T) {
 		})
 	}
 	for _, cmd := range []string{
-		`ls .claude`, `cp .claude/settings.json backup`, `cp .claude/settings.json ~/backups/settings.json`, `cp -v .envrc /tmp/envrc.bak`, `cp -r .claude/hooks backup-hooks`, `cp .git/hooks/pre-commit hooks-backup/`, `cp -r .claude backup`, `mv .claude .claude.bak`,
+		`ls .claude`, `cp .claude/settings.json backup`, `cp .claude/settings.json ~/backups/settings.json`, `cp -v .envrc /tmp/envrc.bak`, `cp -r .claude/hooks backup-hooks`, `cp -l .claude/settings.json.bak alias`, `cp -s .envrc.example alias`, `cp --link .mcp.json.orig alias`, `cp .git/hooks/pre-commit hooks-backup/`, `cp -r .claude backup`, `mv .claude .claude.bak`,
 		`sed -n p .claude/settings.json`, `sed s/a/b/ .envrc`, `cp notes.md docs/claude`,
 	} {
 		t.Run("allowed/"+cmd, func(t *testing.T) {
