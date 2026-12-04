@@ -58,6 +58,7 @@ func TestEvaluateHTTPRequestTaintMCPHTTPEndpoints(t *testing.T) {
 			{"notifications/initialized", `{"jsonrpc":"2.0","method":"notifications/initialized"}`, session.ActionClassTransport},
 			{"ping", `{"jsonrpc":"2.0","id":2,"method":"ping"}`, session.ActionClassTransport},
 			{"tools/list", `{"jsonrpc":"2.0","id":3,"method":"tools/list"}`, session.ActionClassRead},
+			{"tools/list paginated", `{"jsonrpc":"2.0","id":3,"method":"tools/list","params":{"cursor":"page-2"}}`, session.ActionClassRead},
 			{"resources/list", `{"jsonrpc":"2.0","id":4,"method":"resources/list"}`, session.ActionClassRead},
 			{"resources/templates/list", `{"jsonrpc":"2.0","id":5,"method":"resources/templates/list"}`, session.ActionClassRead},
 			{"prompts/list", `{"jsonrpc":"2.0","id":6,"method":"prompts/list"}`, session.ActionClassRead},
@@ -264,6 +265,34 @@ func TestEvaluateHTTPRequestTaintMCPHTTPEndpoints(t *testing.T) {
 				name: "unbuffered nil body",
 				mutate: func() (*http.Request, []byte, bool) {
 					return newMCPHTTPTestRequest(t, endpoint, validBody), nil, false
+				},
+			},
+			{
+				name: "ping with non-empty params",
+				mutate: func() (*http.Request, []byte, bool) {
+					b := `{"jsonrpc":"2.0","id":1,"method":"ping","params":{"leak":"data"}}`
+					return newMCPHTTPTestRequest(t, endpoint, b), []byte(b), false
+				},
+			},
+			{
+				name: "notifications/initialized with non-empty params",
+				mutate: func() (*http.Request, []byte, bool) {
+					b := `{"jsonrpc":"2.0","method":"notifications/initialized","params":{"extra":"x"}}`
+					return newMCPHTTPTestRequest(t, endpoint, b), []byte(b), false
+				},
+			},
+			{
+				name: "tools/list with non-cursor params",
+				mutate: func() (*http.Request, []byte, bool) {
+					b := `{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{"cursor":"p2","extra":"leak"}}`
+					return newMCPHTTPTestRequest(t, endpoint, b), []byte(b), false
+				},
+			},
+			{
+				name: "tools/call with unknown tool name",
+				mutate: func() (*http.Request, []byte, bool) {
+					b := `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"opaque_vendor_action","arguments":{"id":"42"}}}`
+					return newMCPHTTPTestRequest(t, endpoint, b), []byte(b), false
 				},
 			},
 		}

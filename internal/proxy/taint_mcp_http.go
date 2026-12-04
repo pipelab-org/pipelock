@@ -165,7 +165,20 @@ func classifyMCPHTTPRequest(
 	}
 
 	switch frame.Method {
-	case mcpHTTPMethodInitialize, mcpHTTPMethodNotificationsInitialized, mcpHTTPMethodPing:
+	case mcpHTTPMethodInitialize:
+		ref := "mcp:" + frame.Method
+		return mcpHTTPClassification{
+			Class:        session.ActionClassTransport,
+			Sensitivity:  session.SensitivityNormal,
+			Confident:    true,
+			ActionRef:    ref,
+			OverrideRefs: []string{ref},
+		}, true
+
+	case mcpHTTPMethodNotificationsInitialized, mcpHTTPMethodPing:
+		if !hasEmptyOrAbsentMCPParams(env.Params) {
+			return mcpHTTPClassification{}, false
+		}
 		ref := "mcp:" + frame.Method
 		return mcpHTTPClassification{
 			Class:        session.ActionClassTransport,
@@ -176,6 +189,9 @@ func classifyMCPHTTPRequest(
 		}, true
 
 	case mcpHTTPMethodToolsList, mcpHTTPMethodResourcesList, mcpHTTPMethodResourcesTemplatesList, mcpHTTPMethodPromptsList:
+		if !hasCursorOnlyMCPParams(env.Params) {
+			return mcpHTTPClassification{}, false
+		}
 		ref := "mcp:" + frame.Method
 		return mcpHTTPClassification{
 			Class:        session.ActionClassRead,
@@ -238,6 +254,11 @@ func classifyMCPHTTPRequest(
 				HostileMCP: risk.Level >= session.TaintExternalHostile,
 			},
 		)
+		// The HTTP/intercept proxy has no MCP tool-inventory baseline, so an
+		// unrecognized tool name must not relax an HTTP POST below publish.
+		if classified.Class == session.ActionClassUnknown {
+			return mcpHTTPClassification{}, false
+		}
 		primaryRef := mcpHTTPActionRef(frame.ToolCallName, classified.ActionRef)
 		overrideRefs := mcpHTTPOverrideRefs(frame.ToolCallName, classified.OverrideRefs, primaryRef)
 		reportedRef := primaryRef
@@ -265,6 +286,39 @@ func classifyMCPHTTPRequest(
 	default:
 		return mcpHTTPClassification{}, false
 	}
+}
+
+func hasEmptyOrAbsentMCPParams(raw json.RawMessage) bool {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return true
+	}
+	var obj map[string]json.RawMessage
+	if err := json.Unmarshal(trimmed, &obj); err != nil {
+		return false
+	}
+	return len(obj) == 0
+}
+
+func hasCursorOnlyMCPParams(raw json.RawMessage) bool {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return true
+	}
+	var obj map[string]json.RawMessage
+	if err := json.Unmarshal(trimmed, &obj); err != nil {
+		return false
+	}
+	for k, v := range obj {
+		if k != "cursor" {
+			return false
+		}
+		var cursor string
+		if err := json.Unmarshal(v, &cursor); err != nil {
+			return false
+		}
+	}
+	return true
 }
 
 func mcpHTTPActionRef(toolName, target string) string {
