@@ -38,7 +38,7 @@ type httpTaintIngress struct {
 }
 
 func captureHTTPTaintIngress(r *http.Request) httpTaintIngress {
-	_, hasFormOverrideHeader := r.Header["_method"]
+	_, hasFormOverrideHeader := r.Header[config.TaintFormMethodOverrideField]
 	return httpTaintIngress{
 		request:           r,
 		rejectFormHeaders: hasFormOverrideHeader || reqpolicy.HasMethodOverride(r.Header) || hasRequestTrailers(r),
@@ -172,7 +172,7 @@ func taintOverrideBodyMatches(override config.TaintTrustOverride, ctx *httpTaint
 }
 
 func taintOverrideFormBodyMatches(override config.TaintTrustOverride, ctx *httpTaintBodyContext, contentType string) bool {
-	_, hasFormOverrideHeader := ctx.headers["_method"]
+	_, hasFormOverrideHeader := ctx.headers[config.TaintFormMethodOverrideField]
 	if len(override.FormFields) == 0 || override.GraphQL != nil || override.JSONFields != nil ||
 		ctx.req == nil || ctx.req.URL == nil || ctx.req.URL.RawQuery != "" ||
 		ctx.ingressRejectsFormHeaders || hasFormOverrideHeader ||
@@ -195,47 +195,15 @@ func taintOverrideFormContentType(header string) bool {
 	return !hasCharset || strings.EqualFold(charset, "utf-8")
 }
 
-// formMethodOverrideField is the body field that Rack, Symfony and Laravel
-// read to tunnel a different effective method through a form POST.
-const formMethodOverrideField = "_method"
-
-var (
-	formKeyNameMangler   = strings.NewReplacer(" ", "_", ".", "_")
-	formKeySuffixMangler = strings.NewReplacer(" ", "_", ".", "_", "[", "_")
-)
-
-// formKeyAlias approximates the top-level name a lenient form parser gives a
-// key. PHP drops leading spaces, turns spaces and dots in the name into "_",
-// builds an array from "name[...]" and turns an unmatched "[" into "_". It
-// also reads names as C strings, so callers reject a decoded NUL first. A
-// distinct body key with a pinned field's alias could replace that field's
-// value upstream after Pipelock checked the exact key.
-func formKeyAlias(key string) string {
-	key = strings.TrimLeft(key, " ")
-	base, rest := key, ""
-	if i := strings.IndexByte(key, '['); i >= 0 {
-		base, rest = key[:i], key[i:]
-		if !strings.Contains(rest, "]") {
-			rest = "_" + formKeySuffixMangler.Replace(rest[1:])
-		}
-	}
-	return jsonscan.FoldKey(formKeyNameMangler.Replace(base) + rest)
-}
-
-// formAliasCollides reports whether alias names target itself or nests below it.
-func formAliasCollides(alias, target string) bool {
-	return alias == target || strings.HasPrefix(alias, target+"[")
-}
-
 func taintOverrideFormFieldsMatch(fields map[string][]string, body string) bool {
 	if strings.Contains(body, ";") {
 		return false
 	}
 	pinnedAliases := make(map[string]string, len(fields))
 	for pinned := range fields {
-		pinnedAliases[pinned] = formKeyAlias(pinned)
+		pinnedAliases[pinned] = config.TaintFormFieldAlias(pinned)
 	}
-	methodAlias := formKeyAlias(formMethodOverrideField)
+	methodAlias := config.TaintFormFieldAlias(config.TaintFormMethodOverrideField)
 	seen := make(map[string]struct{}, len(fields))
 	matched := 0
 	for pair := range strings.SplitSeq(body, "&") {
@@ -252,12 +220,12 @@ func taintOverrideFormFieldsMatch(fields map[string][]string, body string) bool 
 			return false
 		}
 		seen[folded] = struct{}{}
-		alias := formKeyAlias(key)
-		if formAliasCollides(alias, methodAlias) {
+		alias := config.TaintFormFieldAlias(key)
+		if config.TaintFormAliasesConflict(alias, methodAlias) {
 			return false
 		}
 		for pinned, pinnedAlias := range pinnedAliases {
-			if key != pinned && formAliasCollides(alias, pinnedAlias) {
+			if key != pinned && config.TaintFormAliasesConflict(alias, pinnedAlias) {
 				return false
 			}
 		}

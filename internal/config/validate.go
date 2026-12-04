@@ -6205,7 +6205,10 @@ func validateTaintTrustOverrideBodyConstraints(index int, override TaintTrustOve
 		case override.GraphQL != nil || override.JSONFields != nil:
 			return fmt.Errorf("taint.trust_overrides[%d].form_fields cannot be combined with graphql or json_fields", index)
 		}
-		return validateTaintOverrideFieldValues(index, "form_fields", override.FormFields)
+		if err := validateTaintOverrideFieldValues(index, "form_fields", override.FormFields); err != nil {
+			return err
+		}
+		return validateTaintOverrideFormNames(index, override.FormFields)
 	}
 	if override.GraphQL != nil {
 		if len(override.GraphQL.OperationTypes) == 0 {

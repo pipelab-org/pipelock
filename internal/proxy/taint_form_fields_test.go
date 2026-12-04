@@ -10,6 +10,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"testing"
 	"time"
@@ -126,6 +127,9 @@ func testTaintFormFieldsHTTPTransport(t *testing.T, scheme string, bodyScan bool
 		trailer, allow     bool
 	}{
 		{name: "exact values", body: taintFormBody, allow: true},
+		{name: "standard form encoder", body: (url.Values{
+			"grant_type": {"refresh_token"}, "client_id": {"worker"}, "label": {"café + tea"},
+		}).Encode(), allow: true},
 		{name: "second allowed value", body: "grant_type=client_credentials&client_id=worker", allow: true},
 		{name: "url decoding and extra fields", body: "%67rant_type=refresh%5Ftoken&client_id=worker&scope=team+read%2Bwrite%3B&extra=", allow: true},
 		{name: "quoted UTF-8 and unrelated parameter", body: taintFormBody, headers: http.Header{
@@ -285,6 +289,25 @@ func TestTaintFormFieldsPreSendRecheck(t *testing.T) {
 			}
 			if tc.want == "" && (after.Result.Reason != "taint_trust_override" || ic.taint.Result.Reason != after.Result.Reason) {
 				t.Fatalf("form override missing from release decisions: forward=%+v intercept=%+v", after.Result, ic.taint.Result)
+			}
+		})
+	}
+}
+
+func TestTaintFormFieldAliases(t *testing.T) {
+	for _, tc := range []struct {
+		name, left, right string
+		conflict          bool
+	}{
+		{"array suffix", "details[name]suffix", "details[name]", true},
+		{"scalar and nested", "details", "details[name]", true},
+		{"append and index", "details[]", "details[0]", true},
+		{"distinct siblings", "details[name]", "details[color]", false},
+		{"distinct roots", "details.extra[name]", "details[name]", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := config.TaintFormAliasesConflict(config.TaintFormFieldAlias(tc.left), config.TaintFormFieldAlias(tc.right)); got != tc.conflict {
+				t.Fatalf("alias conflict = %t, want %t", got, tc.conflict)
 			}
 		})
 	}

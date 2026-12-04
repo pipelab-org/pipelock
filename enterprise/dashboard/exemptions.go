@@ -9,6 +9,7 @@ package dashboard
 import (
 	"fmt"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -273,8 +274,8 @@ func enumerateExemptionEntries(cfg *config.Config) []ExemptionEntry {
 			attrIfSet("action_match", override.ActionMatch),
 			attrIfSet("after_hostile", afterHostile),
 			attrIfSet("graphql.operation_types", formatTaintOverrideGraphQL(override.GraphQL)),
-			attrIfSet("json_fields", formatTaintOverrideFields(override.JSONFields)),
-			attrIfSet("form_fields", formatTaintOverrideFields(override.FormFields)),
+			attrIfSet("json_fields", formatTaintOverrideFields(override.JSONFields, false)),
+			attrIfSet("form_fields", formatTaintOverrideFields(override.FormFields, true)),
 			attrIfSet("expires_at", formatTaintOverrideExpiresAt(override.ExpiresAt)),
 			attrIfSet("reason", override.Reason),
 		))
@@ -377,7 +378,7 @@ func formatTaintOverrideGraphQL(gql *config.TaintTrustOverrideGraphQL) string {
 	return strings.Join(ops, ", ")
 }
 
-func formatTaintOverrideFields(fields map[string][]string) string {
+func formatTaintOverrideFields(fields map[string][]string, quote bool) string {
 	if fields == nil {
 		return ""
 	}
@@ -393,6 +394,12 @@ func formatTaintOverrideFields(fields map[string][]string) string {
 	for _, k := range keys {
 		vals := append([]string(nil), fields[k]...)
 		sort.Strings(vals)
+		if quote {
+			k = strconv.Quote(k)
+			for i := range vals {
+				vals[i] = strconv.Quote(vals[i])
+			}
+		}
 		parts = append(parts, fmt.Sprintf("%s=[%s]", k, strings.Join(vals, ", ")))
 	}
 	return strings.Join(parts, "; ")
