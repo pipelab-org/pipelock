@@ -255,3 +255,26 @@ func TestAgentControlGitToolAndCommentWords(t *testing.T) {
 		})
 	}
 }
+
+func TestSiblingRulesSedInPlaceForms(t *testing.T) {
+	pc := credentialRelocationConfig(t)
+	for _, cmd := range []string{
+		`sed --in-place s/a/b/ ~/.bashrc`, `sed -E -i s/a/b/ ~/.zshrc`, `sed -i.bak s/a/b/ /etc/profile`,
+		`sed --in-place=.orig s/a/b/ /etc/systemd/system/x.service`, `sed -Ei s/a/b/ ~/.config/systemd/user/x.service`,
+	} {
+		t.Run(cmd, func(t *testing.T) {
+			v := toolCallVerdict(t, pc, "bash", map[string]any{"command": cmd})
+			if v.Action != config.ActionBlock {
+				t.Errorf("action=%q rules=%v", v.Action, v.Rules)
+			}
+		})
+	}
+	for _, cmd := range []string{`sed -n p ~/.bashrc`, `sed s/a/b/ /etc/systemd/system/x.service`} {
+		t.Run("allowed/"+cmd, func(t *testing.T) {
+			v := toolCallVerdict(t, pc, "bash", map[string]any{"command": cmd})
+			if v.Action == config.ActionBlock {
+				t.Errorf("unexpected block: %v", v.Rules)
+			}
+		})
+	}
+}
