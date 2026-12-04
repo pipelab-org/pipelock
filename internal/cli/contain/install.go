@@ -777,7 +777,7 @@ func renderCredentialGuardScript(agentUser, operatorHome, bashPath string) strin
 	b.WriteString("  shift\n")
 	b.WriteString("  [[ -d \"$root\" ]] || return 0\n")
 	b.WriteString("  find \"$root\" \"$@\" -type f \\( " + nameExpr + " \\) -exec setfacl -x \"u:${AGENT_USER}\" {} +\n")
-	b.WriteString("  find \"$root\" \"$@\" -type f \\( " + nameExpr + " \\) -exec chmod 0600 {} +\n")
+	b.WriteString("  find \"$root\" \"$@\" -type f \\( " + nameExpr + " \\) ! -perm 0600 -exec chmod 0600 {} +\n")
 	b.WriteString("}\n\n")
 	b.WriteString("lock_config_root() {\n")
 	b.WriteString("  local root=\"$1\"\n")
