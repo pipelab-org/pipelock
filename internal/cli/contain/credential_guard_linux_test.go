@@ -4,7 +4,6 @@
 package contain
 
 import (
-	"context"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -22,31 +21,31 @@ func TestCredentialGuardPreservesLockedFileChangeTime(t *testing.T) {
 	if err := os.WriteFile(path, []byte("test"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Chmod(path, 0o644); err != nil { //nolint:gosec // Exercise a widened temporary credential.
+	// Widen the temporary credential so the first guard run must repair it.
+	if err := syscall.Chmod(path, 0o644); err != nil {
 		t.Fatal(err)
 	}
+	scriptPath := filepath.Join(t.TempDir(), "plk-cred-guard")
 	script := renderCredentialGuardScript(strconv.Itoa(os.Getuid()), home, "/bin/bash")
-	run := func() {
-		t.Helper()
-		cmd := exec.CommandContext(context.Background(), "bash", "-c", script) //nolint:gosec // Script is generated from test-owned inputs.
+	if err := os.WriteFile(scriptPath, []byte(script), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var stats [2]os.FileInfo
+	for i := range stats {
+		cmd := exec.CommandContext(t.Context(), "bash", scriptPath)
 		if out, err := cmd.CombinedOutput(); err != nil {
-			t.Fatalf("credential guard: %v: %s", err, out)
+			t.Fatalf("credential guard run %d: %v: %s", i+1, err, out)
 		}
+		info, err := os.Stat(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		stats[i] = info
 	}
-	run()
-	before, err := os.Stat(path)
-	if err != nil {
-		t.Fatal(err)
+	if stats[0].Mode().Perm() != 0o600 {
+		t.Fatalf("mode = %o, want 0600", stats[0].Mode().Perm())
 	}
-	if before.Mode().Perm() != 0o600 {
-		t.Fatalf("mode = %o, want 0600", before.Mode().Perm())
-	}
-	run()
-	after, err := os.Stat(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if before.Sys().(*syscall.Stat_t).Ctim != after.Sys().(*syscall.Stat_t).Ctim {
+	if stats[0].Sys().(*syscall.Stat_t).Ctim != stats[1].Sys().(*syscall.Stat_t).Ctim {
 		t.Fatal("credential change time changed on second guard run")
 	}
 }

@@ -139,6 +139,11 @@ linters:
       - path: internal/cli/contain/network_namespace_test\.go
         linters: [gosec]
         text: "G204"
+      # The credential guard test runs the fixed bash program over the guard
+      # script it rendered into its own temporary directory.
+      - path: internal/cli/contain/credential_guard_linux_test\.go
+        linters: [gosec]
+        text: "G204"
       # File-sentry coverage tests make a directory unreadable to prove the
       # arming and doctor paths report an inaccessible subtree, then restore
       # traversal so the temporary-directory cleanup can delete it. Restoring
