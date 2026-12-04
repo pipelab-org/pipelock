@@ -162,3 +162,33 @@ func TestAgentControlGitConfigForms(t *testing.T) {
 		})
 	}
 }
+
+func TestAgentControlDirectoryAndSedForms(t *testing.T) {
+	pc := credentialRelocationConfig(t)
+	for _, cmd := range []string{
+		`cp /tmp/settings.json .claude`, `cp /tmp/settings.json .claude/`, `mv /tmp/settings.json .claude`,
+		`cp -t .claude /tmp/settings.json`, `cp --target-directory=.claude /tmp/settings.json`,
+		`install /tmp/mcp.json ~/.cursor`, `cp /tmp/settings.json $HOME/.gemini && echo ok`, `mv /tmp/config.toml ~/.codex/`,
+		`link /tmp/settings.json .claude`, `ln -s /tmp/settings.json .claude`,
+		`sed --in-place s/a/b/ .claude/settings.json`, `sed --in-place=.bak s/a/b/ .claude/settings.json`,
+		`sed -E -i s/a/b/ .claude/settings.json`, `sed -i.bak s/a/b/ .envrc`, `sed -Ei s/a/b/ .mcp.json`,
+	} {
+		t.Run(cmd, func(t *testing.T) {
+			v := toolCallVerdict(t, pc, "bash", map[string]any{"command": cmd})
+			if v.Action != config.ActionBlock {
+				t.Errorf("action=%q rules=%v", v.Action, v.Rules)
+			}
+		})
+	}
+	for _, cmd := range []string{
+		`ls .claude`, `cp .claude/settings.json backup`, `cp -r .claude backup`, `mv .claude .claude.bak`,
+		`sed -n p .claude/settings.json`, `sed s/a/b/ .envrc`, `cp notes.md docs/claude`,
+	} {
+		t.Run("allowed/"+cmd, func(t *testing.T) {
+			v := toolCallVerdict(t, pc, "bash", map[string]any{"command": cmd})
+			if v.Matched {
+				t.Errorf("unexpected match: %v", v.Rules)
+			}
+		})
+	}
+}
