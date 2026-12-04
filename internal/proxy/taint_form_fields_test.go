@@ -340,6 +340,13 @@ func TestTaintFormFieldsBracketAliases(t *testing.T) {
 		if taintOverrideFormFieldsMatch(nestedFields, "grant%5Btype%5D=refresh_token&%5Bgrant%5Dsuffix%5B%5Btype%5D%5D=password") {
 			t.Fatal("qs nested-open bracket-suffix alias overwrite matched")
 		}
+		indexedFields := map[string][]string{"grant[type][0]": {"refresh_token"}}
+		if !taintOverrideFormFieldsMatch(indexedFields, "grant%5Btype%5D%5B0%5D=refresh_token") {
+			t.Fatal("matching indexed form body did not match")
+		}
+		if taintOverrideFormFieldsMatch(indexedFields, "%5Bgrant%5Dsuffix%5Btype%5D%5B%5Bother=password&grant%5Btype%5D%5B0%5D=refresh_token") {
+			t.Fatal("qs unclosed trailing bracket suffix alias overwrite matched")
+		}
 	})
 }
 

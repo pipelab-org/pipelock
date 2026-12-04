@@ -109,13 +109,11 @@ func taintFormQSAlias(key string) string {
 		rest := key[openIdx+1:]
 		closeIdx := strings.IndexByte(rest, ']')
 		if closeIdx < 0 {
-			if lastOpen := strings.LastIndexByte(rest, '['); lastOpen >= 0 {
-				rest = rest[lastOpen+1:]
-			}
 			if path.Len() == 0 {
+				if lastOpen := strings.LastIndexByte(rest, '['); lastOpen >= 0 {
+					rest = rest[lastOpen+1:]
+				}
 				path.WriteString(rest)
-			} else {
-				path.WriteString("[" + rest + "]")
 			}
 			break
 		}
