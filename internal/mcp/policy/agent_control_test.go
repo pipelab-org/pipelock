@@ -227,6 +227,9 @@ func TestAgentControlGitToolAndCommentWords(t *testing.T) {
 		{"args": "config --local core.hooksPath hooks"},
 		{"args": []string{"config", "core.hooksPath", "hooks"}},
 		{"command": "git config core.hooksPath hooks"},
+		{"args": "-C . config core.hooksPath x"},
+		{"args": "--no-pager config core.hooksPath x"},
+		{"args": "--git-dir=.git config core.hooksPath x"},
 	} {
 		t.Run(fmt.Sprint(args), func(t *testing.T) {
 			v := toolCallVerdict(t, pc, "git", args)
