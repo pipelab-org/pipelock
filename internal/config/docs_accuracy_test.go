@@ -199,16 +199,22 @@ func TestDocsAgentsRepoPathsExist(t *testing.T) {
 	body := readDocAccuracyFile(t, root, "AGENTS.md")
 	seen := make(map[string]struct{})
 	inAreaMap := false
+	areaMapHeadingFound := false
+	areaMapRows := 0
 	for _, line := range strings.Split(body, "\n") {
 		trimmed := strings.TrimSpace(line)
 		if strings.HasPrefix(trimmed, "### Package Roles And Area-To-Doc Map") {
 			inAreaMap = true
+			areaMapHeadingFound = true
 			continue
 		}
 		if inAreaMap && strings.HasPrefix(trimmed, "#") {
 			inAreaMap = false
 		}
 		inAreaMapRow := inAreaMap && strings.HasPrefix(trimmed, "|")
+		if inAreaMapRow {
+			areaMapRows++
+		}
 		for _, match := range agentsBacktickTokenPattern.FindAllStringSubmatch(line, -1) {
 			token := match[1]
 			if strings.ContainsAny(token, "*<>?{}") || strings.Contains(token, "://") || strings.HasSuffix(token, "/...") {
@@ -221,6 +227,7 @@ func TestDocsAgentsRepoPathsExist(t *testing.T) {
 			if colon := strings.IndexByte(rel, ':'); colon > 0 {
 				rel = rel[:colon]
 			}
+			rel = strings.TrimPrefix(rel, "./")
 			rel = strings.TrimRight(rel, "/")
 			if rel == "" || strings.HasPrefix(rel, "/") || strings.HasPrefix(rel, "-") {
 				continue
@@ -248,6 +255,9 @@ func TestDocsAgentsRepoPathsExist(t *testing.T) {
 				t.Errorf("AGENTS.md: referenced repo path does not exist: %s", token)
 			}
 		}
+	}
+	if !areaMapHeadingFound || areaMapRows == 0 {
+		t.Fatal("AGENTS.md: expected Package Roles And Area-To-Doc Map heading and table rows")
 	}
 	if len(seen) == 0 {
 		t.Fatal("AGENTS.md: expected at least one backticked repository path to verify")
