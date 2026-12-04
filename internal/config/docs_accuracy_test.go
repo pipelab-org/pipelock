@@ -170,7 +170,7 @@ func TestDocsLocalLinksResolve(t *testing.T) {
 	}
 }
 
-var agentsRepoPathPattern = regexp.MustCompile("`((?:internal|cmd|docs|sdk|scripts|examples|enterprise)/[A-Za-z0-9._/-]+)`")
+var agentsRepoPathPattern = regexp.MustCompile("`((?:internal|cmd|docs|sdk|scripts|examples|enterprise|configs|release|test|\\.github|charts|deploy|pkg)/[A-Za-z0-9._/-]+)`")
 
 func TestDocsAgentsRepoPathsExist(t *testing.T) {
 	t.Parallel()
