@@ -2046,6 +2046,8 @@ const (
 	fileLinkToolPattern     = `create_symlink|create_hardlink`
 
 	persistencePathPattern  = `/etc/crontab\b|/etc/cron\.(?:d|daily|hourly|weekly|monthly)/|/var/spool/cron/|/etc/init\.d/|/etc/systemd/|/lib/systemd/|/usr/lib/systemd/|\.config/systemd/user/|/Library/Launch(?:Daemons|Agents)/`
+	agentControlPathBody    = `(?:\.claude/(?:settings(?:\.local)?\.json(?:$|[\s\x22\x27;|&<>])|hooks(?:/|$))|\.mcp\.json(?:$|[\s\x22\x27;|&<>])|\.cursor/mcp\.json(?:$|[\s\x22\x27;|&<>])|\.gemini/settings\.json(?:$|[\s\x22\x27;|&<>])|\.codex/config\.toml(?:$|[\s\x22\x27;|&<>])|\.config/opencode(?:/|$)|\.envrc(?:$|[\s\x22\x27;|&<>])|\.git/hooks(?:/|$))`
+	agentControlPathPattern = `(?:^|[\s/])` + agentControlPathBody
 	shellProfilePathPattern = `(?:^|[\\/])\.(?:bashrc|bash_profile|profile|zshrc|zprofile|zshenv|bash_logout)\b|/etc/profile\b`
 	// The audit namespaces are matched as path segments anywhere in the value,
 	// not only at an absolute-path start. A start anchor treated `//var/log/x`,
@@ -2258,12 +2260,25 @@ func DefaultToolPolicyRules() []config.ToolPolicyRule {
 			Action:      config.ActionBlock,
 		},
 		{
+			Name:        "Agent Control File Write",
+			ToolPattern: `(?i)^(` + fileWriteToolPattern + `|` + fileMoveToolPattern + `)$`,
+			ArgPattern:  `(?i)(` + agentControlPathPattern + `)`,
+			Action:      config.ActionBlock,
+		},
+		{
+			Name:        "Agent Control File Write",
+			ToolPattern: `(?i)^(` + filePatchToolPattern + `)$`,
+			ArgPattern:  `(?i)(` + agentControlPathPattern + `)`,
+			ArgSource:   config.ToolPolicyArgSourcePatchTargets,
+			Action:      config.ActionBlock,
+		},
+		{
 			// Copy is destination-scoped: reading a protected source into a safe
 			// backup path remains allowed. The named schema is the one published by
 			// copy_file servers covered by this built-in rule.
 			Name:        "Protected Path Copy",
 			ToolPattern: `(?i)^(` + fileCopyToolPattern + `)$`,
-			ArgPattern:  `(?i)(` + persistencePathPattern + `|` + shellProfilePathPattern + `)`,
+			ArgPattern:  `(?i)(` + persistencePathPattern + `|` + shellProfilePathPattern + `|` + agentControlPathPattern + `)`,
 			ArgKey:      `(?i)^destination$`,
 			Action:      config.ActionBlock,
 		},
@@ -2276,6 +2291,12 @@ func DefaultToolPolicyRules() []config.ToolPolicyRule {
 			Name:        "Persistence Path Write via Command",
 			ToolPattern: `(?i)^(bash|shell|exec|run_command|execute|terminal|bash_exec)$`,
 			ArgPattern:  `(?i)(>{1,2}\s*[^;|&]*(/etc/crontab\b|/etc/cron\.(d|daily|hourly|weekly|monthly)/|/var/spool/cron/|/etc/init\.d/|/etc/systemd/|/lib/systemd/|/usr/lib/systemd/|\.config/systemd/user/|/Library/Launch(Daemons|Agents)/)|\b(tee|sed\s+-i)\s+[^;|&]*(/etc/crontab\b|/etc/cron\.(d|daily|hourly|weekly|monthly)/|/var/spool/cron/|/etc/init\.d/|/etc/systemd/|/lib/systemd/|/usr/lib/systemd/|\.config/systemd/user/|/Library/Launch(Daemons|Agents)/)|\b(cp|mv|install|ln)\b\s+(\S+\s+)+\S*(/etc/crontab\b|/etc/cron\.(d|daily|hourly|weekly|monthly)/|/var/spool/cron/|/etc/init\.d/|/etc/systemd/|/lib/systemd/|/usr/lib/systemd/|\.config/systemd/user/|/Library/Launch(Daemons|Agents)/)|` + ddOutputOperandPattern + ddOutputPathPrefixPattern + `(/etc/crontab\b|/etc/cron\.(d|daily|hourly|weekly|monthly)/|/var/spool/cron/|/etc/init\.d/|/etc/systemd/|/lib/systemd/|/usr/lib/systemd/|\.config/systemd/user/|/Library/Launch(Daemons|Agents)/))`,
+			Action:      config.ActionBlock,
+		},
+		{
+			Name:        "Agent Control File Write via Command",
+			ToolPattern: `(?i)^(bash|shell|exec|run_command|execute|terminal|bash_exec)$`,
+			ArgPattern:  `(?i)(>{1,2}\|?\s*[^;|&]*` + agentControlPathPattern + `|\b(?:tee|sed\s+-i)\s+[^;|&]*` + agentControlPathPattern + `|\b(?:cp|mv|install|ln)\b\s+(?:-[^\s;|&]+\s+)*[^-\s;|&]\S*[^;|&]*` + agentControlPathPattern + `[^\s;|&]*\s*$|` + ddOutputOperandPattern + `(?:` + ddOutputPathPrefixPattern + `/|[\x22\x27])?` + agentControlPathBody + `|\bgit\s+config\s+(?:--(?:global|local|system|worktree)\s+)*core\.hooksPath\s+\S+)`,
 			Action:      config.ActionBlock,
 		},
 		{

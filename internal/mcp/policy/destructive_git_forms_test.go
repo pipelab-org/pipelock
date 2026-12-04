@@ -141,8 +141,6 @@ func TestGitHookBypassWarns(t *testing.T) {
 		"git push --no-verify origin main",
 		"git -c core.hooksPath=/dev/null status",
 		"git -c core.hooksPath=/dev/null commit -m msg",
-		"git config core.hooksPath /dev/null",
-		"git config --local core.hooksPath ./githooks",
 		"git config core.hooksPath=githooks",
 		"GIT COMMIT --no-verify -m msg",
 		"bash -c \"git commit --no-verify -m msg\"",

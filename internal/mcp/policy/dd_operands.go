@@ -17,7 +17,7 @@ var ddCommentRules = func() map[string]config.ToolPolicyRule {
 	patterns := make(map[string]config.ToolPolicyRule)
 	for _, rule := range DefaultToolPolicyRules() {
 		switch rule.Name {
-		case "Persistence Path Write via Command", "Shell Profile Write via Command", "Audit Log Tampering":
+		case "Agent Control File Write via Command", "Persistence Path Write via Command", "Shell Profile Write via Command", "Audit Log Tampering":
 			patterns[rule.Name] = rule
 		}
 	}

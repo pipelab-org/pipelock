@@ -85,7 +85,7 @@ func destinationScopedWriteRule(rule *CompiledRule) bool {
 var shippedDestinationWriteRules = func() []config.ToolPolicyRule {
 	var rules []config.ToolPolicyRule
 	for _, rule := range DefaultToolPolicyRules() {
-		if (rule.Name == "Persistence Path Write" || rule.Name == "Shell Profile Modification") && rule.ArgSource == "" {
+		if (rule.Name == "Persistence Path Write" || rule.Name == "Shell Profile Modification" || rule.Name == "Agent Control File Write") && rule.ArgSource == "" {
 			rules = append(rules, rule)
 		}
 	}

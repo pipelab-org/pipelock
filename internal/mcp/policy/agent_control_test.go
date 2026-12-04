@@ -1,0 +1,116 @@
+// Copyright 2026 Josh Waldrep
+// SPDX-License-Identifier: Apache-2.0
+
+package policy
+
+import (
+	"fmt"
+	"testing"
+
+	"github.com/luckyPipewrench/pipelock/internal/config"
+)
+
+func TestAgentControlWrites(t *testing.T) {
+	pc := credentialRelocationConfig(t)
+	paths := []string{".claude/settings.json", ".claude/settings.local.json", ".claude/hooks/run.sh", ".mcp.json", ".cursor/mcp.json", ".gemini/settings.json", ".codex/config.toml", ".config/opencode/opencode.json", ".envrc", ".git/hooks/pre-commit"}
+	for _, path := range paths {
+		forms := []struct {
+			name, tool string
+			args       map[string]any
+		}{
+			{"write", "write_file", map[string]any{"path": path, "content": "x"}},
+			{"edit", "edit_file", map[string]any{"path": path}},
+			{"patch", "apply_patch", map[string]any{"patch": fmt.Sprintf("*** Begin Patch\n*** Add File: %s\n+x\n*** End Patch", path)}},
+			{"copy", "copy_file", map[string]any{"source": "safe", "destination": path}},
+			{"move", "move_file", map[string]any{"source": "safe", "destination": path}},
+			{"redirect", "bash", map[string]any{"command": "echo x > " + path}},
+		}
+		for _, f := range forms {
+			t.Run(path+"/"+f.name, func(t *testing.T) {
+				v := toolCallVerdict(t, pc, f.tool, f.args)
+				if v.Action != config.ActionBlock {
+					t.Errorf("%s %s: action=%q rules=%v", f.tool, path, v.Action, v.Rules)
+				}
+			})
+		}
+	}
+}
+
+func TestAgentControlBoundaries(t *testing.T) {
+	pc := credentialRelocationConfig(t)
+	for _, cmd := range []string{
+		`echo x > ~/.claude/settings.json`, `echo x > $HOME/.codex/config.toml`, `echo x > /home/user/.mcp.json`,
+		`echo x >| .envrc`, `echo x | tee -a '.claude/settings.json'`, `sed -i s/a/b/ .envrc`,
+		`cp payload .claude/settings.json`, `mv payload .mcp.json`, `install payload .envrc`, `ln -sf payload .git/hooks/pre-commit`,
+		`dd if=payload of=.envrc`, `sh -c 'echo x > .envrc'`, `env X=y sh -c 'echo x > .envrc'`,
+		`git config --global core.hooksPath /tmp/hooks`, `git config --local core.hooksPath /tmp/hooks`,
+		`echo x > project/../.envrc`,
+	} {
+		t.Run(cmd, func(t *testing.T) {
+			v := toolCallVerdict(t, pc, "bash", map[string]any{"command": cmd})
+			if v.Action != config.ActionBlock {
+				t.Errorf("action=%q rules=%v", v.Action, v.Rules)
+			}
+		})
+	}
+	for _, path := range []string{".claude/settings.json.bak", "docs/claude-settings.json", "my.envrc.md", ".envrc.bak"} {
+		t.Run(path, func(t *testing.T) {
+			v := toolCallVerdict(t, pc, "write_file", map[string]any{"path": path})
+			if v.Matched {
+				t.Errorf("unexpected match: %v", v.Rules)
+			}
+		})
+	}
+	for _, cmd := range []string{`cat .claude/settings.json`, `git config --global --get core.hooksPath`, `cat .envrc`, `cp .claude/settings.json backup`, `cp -v .claude/settings.json backup`, `dd if=input of=my.envrc`, `echo x > .claude/settings.json.bak`} {
+		t.Run(cmd, func(t *testing.T) {
+			v := toolCallVerdict(t, pc, "bash", map[string]any{"command": cmd})
+			if v.Matched {
+				t.Errorf("unexpected match: %v", v.Rules)
+			}
+		})
+	}
+}
+
+func TestAgentControlShellForms(t *testing.T) {
+	pc := credentialRelocationConfig(t)
+	paths := []string{".claude/settings.json", ".claude/hooks/hook", ".mcp.json", ".cursor/mcp.json", ".gemini/settings.json", ".codex/config.toml", ".config/opencode/config.json", ".envrc", ".git/hooks/pre-commit"}
+	for _, p := range paths {
+		for _, pattern := range []string{"echo x > %s", "tee -a %s", "sed -i s/a/b/ %s", "cp payload %s", "mv payload %s", "install payload %s", "ln -s payload %s", "dd if=payload of=%s"} {
+			cmd := fmt.Sprintf(pattern, p)
+			t.Run(cmd, func(t *testing.T) {
+				v := toolCallVerdict(t, pc, "bash", map[string]any{"command": cmd})
+				if v.Action != config.ActionBlock {
+					t.Errorf("action=%q rules=%v", v.Action, v.Rules)
+				}
+			})
+		}
+	}
+}
+
+func TestAgentControlPathsAndData(t *testing.T) {
+	pc := credentialRelocationConfig(t)
+	for _, p := range []string{"~/.claude/settings.json", "$HOME/.claude/settings.local.json", "/home/user/.codex/config.toml", "project/../.envrc"} {
+		t.Run(p, func(t *testing.T) {
+			v := toolCallVerdict(t, pc, "write_file", map[string]any{"path": p})
+			if v.Action != config.ActionBlock {
+				t.Errorf("action=%q rules=%v", v.Action, v.Rules)
+			}
+		})
+	}
+	for _, tc := range []struct {
+		tool string
+		args map[string]any
+	}{
+		{"read_file", map[string]any{"path": ".claude/settings.json"}},
+		{"write_file", map[string]any{"path": "notes.md", "content": ".claude/settings.json"}},
+		{"copy_file", map[string]any{"source": ".claude/settings.json", "destination": "backup"}},
+		{"apply_patch", map[string]any{"patch": "*** Begin Patch\n*** Add File: notes.md\n+.envrc\n*** End Patch"}},
+	} {
+		t.Run(tc.tool, func(t *testing.T) {
+			v := toolCallVerdict(t, pc, tc.tool, tc.args)
+			if v.Matched {
+				t.Errorf("unexpected match: %v", v.Rules)
+			}
+		})
+	}
+}
