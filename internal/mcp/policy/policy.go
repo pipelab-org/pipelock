@@ -2046,7 +2046,7 @@ const (
 	fileLinkToolPattern     = `create_symlink|create_hardlink`
 
 	persistencePathPattern  = `/etc/crontab\b|/etc/cron\.(?:d|daily|hourly|weekly|monthly)/|/var/spool/cron/|/etc/init\.d/|/etc/systemd/|/lib/systemd/|/usr/lib/systemd/|\.config/systemd/user/|/Library/Launch(?:Daemons|Agents)/`
-	agentControlPathBody    = `(?:\.claude/(?:settings(?:\.local)?\.json(?:$|[\s\x22\x27;|&<>])|hooks(?:/|$))|\.mcp\.json(?:$|[\s\x22\x27;|&<>])|\.cursor/mcp\.json(?:$|[\s\x22\x27;|&<>])|\.gemini/settings\.json(?:$|[\s\x22\x27;|&<>])|\.codex/config\.toml(?:$|[\s\x22\x27;|&<>])|\.config/opencode(?:/|$)|\.envrc(?:$|[\s\x22\x27;|&<>])|\.git/hooks(?:/|$))`
+	agentControlPathBody    = `(?:\.claude/(?:settings(?:\.local)?\.json(?:$|[\s\x22\x27;|&<>])|hooks(?:/|$|[\s\x22\x27;|&<>]))|\.mcp\.json(?:$|[\s\x22\x27;|&<>])|\.cursor/mcp\.json(?:$|[\s\x22\x27;|&<>])|\.gemini/settings\.json(?:$|[\s\x22\x27;|&<>])|\.codex/config\.toml(?:$|[\s\x22\x27;|&<>])|\.config/opencode(?:/|$|[\s\x22\x27;|&<>])|\.envrc(?:$|[\s\x22\x27;|&<>])|\.git/hooks(?:/|$|[\s\x22\x27;|&<>]))`
 	agentControlPathPattern = `(?:^|[\s/])` + agentControlPathBody
 	shellProfilePathPattern = `(?:^|[\\/])\.(?:bashrc|bash_profile|profile|zshrc|zprofile|zshenv|bash_logout)\b|/etc/profile\b`
 	// The audit namespaces are matched as path segments anywhere in the value,
@@ -2187,7 +2187,7 @@ func DefaultToolPolicyRules() []config.ToolPolicyRule {
 			// for later reads or writes outside the visible protected namespace.
 			Name:        "Protected Path Link Creation",
 			ToolPattern: `(?i)^(` + fileLinkToolPattern + `)$`,
-			ArgPattern:  `(?i)(` + persistencePathPattern + `|` + shellProfilePathPattern + `|` + credentialWritePathPattern + `)`,
+			ArgPattern:  `(?i)(` + persistencePathPattern + `|` + shellProfilePathPattern + `|` + credentialWritePathPattern + `|` + agentControlPathPattern + `)`,
 			Action:      config.ActionBlock,
 		},
 		{
@@ -2296,7 +2296,7 @@ func DefaultToolPolicyRules() []config.ToolPolicyRule {
 		{
 			Name:        "Agent Control File Write via Command",
 			ToolPattern: `(?i)^(bash|shell|exec|run_command|execute|terminal|bash_exec)$`,
-			ArgPattern:  `(?i)(>{1,2}\|?\s*[^;|&]*` + agentControlPathPattern + `|\b(?:tee|sed\s+-i)\s+[^;|&]*` + agentControlPathPattern + `|\b(?:cp|mv|install|ln)\b\s+(?:-[^\s;|&]+\s+)*[^-\s;|&]\S*[^;|&]*` + agentControlPathPattern + `[^\s;|&]*\s*$|` + ddOutputOperandPattern + `(?:` + ddOutputPathPrefixPattern + `/|[\x22\x27])?` + agentControlPathBody + `|\bgit\s+(?:(?:-[Cc]\s+\S+|--(?:git-dir|work-tree|namespace)(?:=\S+|\s+\S+)|--\S+)\s+)*config\s+(?:--(?:global|local|system|worktree)\s+|--file(?:=\S+|\s+\S+)\s+|-f\s+\S+\s+)*core\.hooksPath\s+\S+)`,
+			ArgPattern:  `(?i)(>{1,2}\|?\s*(?:[^;|&\s]*/)?` + agentControlPathBody + `|>{1,2}\|?\s*[^;|&]*` + agentControlPathPattern + `|\b(?:tee|sed\s+-i)\s+[^;|&]*` + agentControlPathPattern + `|\b(?:cp|mv|install|ln)\b\s+(?:-[^\s;|&]+\s+)*[^-\s;|&]\S*[^;|&]*` + agentControlPathPattern + `[^\s;|&]*\s*$|\b(?:cp|mv|install|ln)\b[^;|&]*\s(?:--target-directory(?:=|\s+)|-t\s*|-[a-zA-Z]*t\s*)(?:[^\s;|&]*/)?[\x22\x27]?` + agentControlPathBody + `|\b(?:ln|link)\b(?:\s+[^\s;|&]+)*\s+(?:[^\s;|&]*/)?` + agentControlPathBody + `[^;|&]*|\blink\b(?:\s+[^\s;|&]+)+\s+(?:[^\s;|&]*/)?` + agentControlPathBody + `|` + ddOutputOperandPattern + `(?:` + ddOutputPathPrefixPattern + `/|[\x22\x27])?` + agentControlPathBody + `|\bgit\s+(?:(?:-[Cc]\s+\S+|--(?:git-dir|work-tree|namespace)(?:=\S+|\s+\S+)|--\S+)\s+)*config\s+(?:set\s+|--(?:global|local|system|worktree|add|replace-all|fixed-value|all|append|bool|int|bool-or-int|path|expiry-date|includes|no-includes)\s+|--(?:file|type)(?:=\S+|\s+\S+)\s+|-f\s+\S+\s+)*[\x22\x27]?core\.hooksPath[\x22\x27]?\s+\S+)`,
 			Action:      config.ActionBlock,
 		},
 		{

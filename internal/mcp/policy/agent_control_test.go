@@ -116,3 +116,49 @@ func TestAgentControlPathsAndData(t *testing.T) {
 		})
 	}
 }
+
+func TestAgentControlLinkTools(t *testing.T) {
+	pc := credentialRelocationConfig(t)
+	for _, tool := range []string{"create_symlink", "create_hardlink"} {
+		for _, path := range []string{".claude/settings.json", ".claude/hooks/run", ".mcp.json", ".cursor/mcp.json", ".gemini/settings.json", ".codex/config.toml", ".config/opencode/config.json", ".envrc", ".git/hooks/pre-commit"} {
+			t.Run(tool+"/"+path, func(t *testing.T) {
+				assertPolicyCall(t, pc, tool, map[string]any{"target": "safe", "link_path": path}, "Protected Path Link Creation", config.ActionBlock)
+			})
+		}
+	}
+}
+
+func TestAgentControlCompactRedirect(t *testing.T) {
+	pc := credentialRelocationConfig(t)
+	for _, cmd := range []string{"echo x >.envrc", "echo x >>.claude/settings.json", "cat >.mcp.json"} {
+		t.Run(cmd, func(t *testing.T) {
+			assertPolicyCall(t, pc, "bash", map[string]any{"command": cmd}, "Agent Control File Write via Command", config.ActionBlock)
+		})
+	}
+}
+
+func TestAgentControlCommandDestinations(t *testing.T) {
+	pc := credentialRelocationConfig(t)
+	for _, cmd := range []string{"cp --target-directory=.git/hooks payload", "cp --target-directory .claude/hooks x", "cp -t .git/hooks payload", "mv payload -t .claude/hooks", "install -t .git/hooks payload", "ln -t .git/hooks payload", "link payload .envrc", "link .envrc alias"} {
+		t.Run(cmd, func(t *testing.T) {
+			assertPolicyCall(t, pc, "bash", map[string]any{"command": cmd}, "Agent Control File Write via Command", config.ActionBlock)
+		})
+	}
+}
+
+func TestAgentControlGitConfigForms(t *testing.T) {
+	pc := credentialRelocationConfig(t)
+	for _, cmd := range []string{`git config set core.hooksPath x`, `git config --add core.hooksPath x`, `git config --replace-all core.hooksPath x`, `git config --fixed-value core.hooksPath x`, `git config --type=path core.hooksPath x`, `git config --type path core.hooksPath x`, `git config set --all core.hooksPath x`, `git config "core.hooksPath" x`} {
+		t.Run(cmd, func(t *testing.T) {
+			assertPolicyCall(t, pc, "bash", map[string]any{"command": cmd}, "Agent Control File Write via Command", config.ActionBlock)
+		})
+	}
+	for _, cmd := range []string{`git config --get core.hooksPath`, `git config --get-all core.hooksPath`, `git config --get-regexp core.hooksPath`, `git config --list`, `git config get core.hooksPath`, `git config --unset core.hooksPath`, `git config --unset-all core.hooksPath`} {
+		t.Run(cmd, func(t *testing.T) {
+			v := toolCallVerdict(t, pc, "bash", map[string]any{"command": cmd})
+			if v.Matched {
+				t.Errorf("unexpected match: %v", v.Rules)
+			}
+		})
+	}
+}
