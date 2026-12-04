@@ -55,7 +55,7 @@ class DocsGuideLinksTest(unittest.TestCase):
         )
         for command in ("go",):
             path = self.bin / command
-            path.write_text(f"#!/usr/bin/env bash\nprintf '%s\\n' '{command} fixture'\n", encoding="utf-8")
+            path.write_text(f"#!/usr/bin/env bash\nprintf '%s %s\\n' '{command} fixture' \"$*\"\n", encoding="utf-8")
             path.chmod(0o700)
         self.guide = self.root / "docs/guides/sample.md"
         self.readme = self.root / "examples/sample/README.md"
@@ -80,7 +80,7 @@ class DocsGuideLinksTest(unittest.TestCase):
         result = self.run_gate()
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn("example-guide-links: OK (1 guide/example relationships)", result.stdout)
-        for output in ("brand-check fixture", f"docs-check: release registry OK (v{self.current_version})", "go fixture", "docs-check: ok"):
+        for output in ("brand-check fixture", f"docs-check: release registry OK (v{self.current_version})", "go fixture", "AgentsRepoPathsExist", "docs-check: ok"):
             self.assertIn(output, result.stdout)
 
     def test_missing_backlink_fails(self):

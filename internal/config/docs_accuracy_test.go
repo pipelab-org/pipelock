@@ -223,11 +223,20 @@ func checkAgentsRepoPaths(root, body string) []string {
 			}
 			rel = strings.TrimPrefix(rel, "./")
 			rel = strings.TrimRight(rel, "/")
-			if rel == "" || strings.HasPrefix(rel, "/") || strings.HasPrefix(rel, "-") {
+			if rel == "" || strings.HasPrefix(rel, "-") {
+				continue
+			}
+			if strings.HasPrefix(rel, "/") {
+				if inAreaMapRow {
+					errs = append(errs, fmt.Sprintf("AGENTS.md: area-map path must be repo-relative: %s", token))
+				}
 				continue
 			}
 			rel = filepath.ToSlash(filepath.Clean(rel))
 			if rel == "." || rel == ".." || strings.HasPrefix(rel, "../") {
+				if inAreaMapRow {
+					errs = append(errs, fmt.Sprintf("AGENTS.md: area-map path must stay within repo: %s", token))
+				}
 				continue
 			}
 			check := inAreaMapRow
@@ -259,9 +268,6 @@ func checkAgentsRepoPaths(root, body string) []string {
 	}
 	if !areaMapHeadingFound || areaMapChecked == 0 {
 		errs = append(errs, "AGENTS.md: expected Package Roles And Area-To-Doc Map heading with at least one checked path")
-	}
-	if len(seen) == 0 {
-		errs = append(errs, "AGENTS.md: expected at least one backticked repository path to verify")
 	}
 	return errs
 }
@@ -297,9 +303,11 @@ func TestDocsAgentsRepoPathsExist_RejectsDefects(t *testing.T) {
 		body string
 	}{
 		{name: "missing heading", body: "See `internal/proxy/proxy.go`.\n"},
-		{name: "header and separator only", body: "### Package Roles And Area-To-Doc Map\n| Area | Owning packages |\n|---|---|\n"},
-		{name: "dot-only area-map path", body: "### Package Roles And Area-To-Doc Map\n| Area | Owning packages |\n|---|---|\n| Proxy | `.` |\n"},
-		{name: "parent-traversal area-map path", body: "### Package Roles And Area-To-Doc Map\n| Area | Owning packages |\n|---|---|\n| Proxy | `internal/..` |\n"},
+		{name: "empty table with valid prose path", body: "### Package Roles And Area-To-Doc Map\n| Area | Owning packages |\n|---|---|\n\n### Other\nSee `internal/proxy/proxy.go`.\n"},
+		{name: "dot-only area-map path alongside valid row", body: "### Package Roles And Area-To-Doc Map\n| Area | Owning packages |\n|---|---|\n| Proxy | `internal/proxy/` |\n| Bad | `.` |\n"},
+		{name: "parent-traversal area-map path alongside valid row", body: "### Package Roles And Area-To-Doc Map\n| Area | Owning packages |\n|---|---|\n| Proxy | `internal/proxy/` |\n| Bad | `internal/..` |\n"},
+		{name: "escaping area-map path alongside valid row", body: "### Package Roles And Area-To-Doc Map\n| Area | Owning packages |\n|---|---|\n| Proxy | `internal/proxy/` |\n| Bad | `../etc/passwd` |\n"},
+		{name: "absolute area-map path alongside valid row", body: "### Package Roles And Area-To-Doc Map\n| Area | Owning packages |\n|---|---|\n| Proxy | `internal/proxy/` |\n| Bad | `/etc/passwd` |\n"},
 		{name: "missing area-map path", body: "### Package Roles And Area-To-Doc Map\n| Area | Owning packages |\n|---|---|\n| Proxy | `internl/proxy/` |\n"},
 		{name: "missing slash file with rs ext", body: valid + "See `missing/file.rs`.\n"},
 		{name: "missing dot-slash file", body: valid + "See `./scripts/nope.sh`.\n"},
