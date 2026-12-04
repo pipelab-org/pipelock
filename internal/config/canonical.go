@@ -338,6 +338,7 @@ func (c *Config) policySemanticView() canonicalPolicyView {
 	view.DLP.GitLabHosts = canonicalHostSet(view.DLP.GitLabHosts)
 	view.Taint.ExternalMCPServers = sortedCopy(view.Taint.ExternalMCPServers)
 	view.Taint.TrustedMCPServers = sortedCopy(view.Taint.TrustedMCPServers)
+	view.Taint.MCPHTTPEndpoints = canonicalMCPHTTPEndpointSet(view.Taint.MCPHTTPEndpoints)
 	view.A2AScanning.TrustedAgentCardKeys = canonicalA2ATrustedCardKeys(view.A2AScanning.TrustedAgentCardKeys)
 	view.ResponseScanning.ExemptDomains = canonicalHostSet(view.ResponseScanning.ExemptDomains)
 	view.ResponseScanning.SizeExemptDomains = canonicalHostSet(view.ResponseScanning.SizeExemptDomains)

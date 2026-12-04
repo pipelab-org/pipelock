@@ -4,8 +4,6 @@
 package proxy
 
 import (
-	"bytes"
-	"io"
 	"net/http"
 	"sync"
 
@@ -84,25 +82,17 @@ func bufferInterceptRequestBody(ic *InterceptContext, r *http.Request, body *[]b
 	if body != nil {
 		bodyBytes = *body
 	}
-	if bodyBytes != nil || r.Body == nil || r.Body == http.NoBody || ic.taintConfig == nil || ic.taintConfig.RequestBodyScanning.MaxBodyBytes <= 0 {
+	if bodyBytes != nil || ic.taintConfig == nil {
 		return bodyBytes
 	}
-	maxBytes := ic.taintConfig.RequestBodyScanning.MaxBodyBytes
 	// Even with request-body scanning disabled, an exact permission or
 	// configured MCP HTTP endpoint classification must account for every byte.
-	// Reuse the configured request body bound.
-	buffered, err := io.ReadAll(io.LimitReader(r.Body, int64(maxBytes)+1))
-	_ = r.Body.Close()
-	if err == nil && len(buffered) <= maxBytes {
+	// Reuse the configured request body bound; an oversized body stays unbound
+	// and is still forwarded complete if policy allows it.
+	if buffered, ok := bufferBoundedRequestBody(r, ic.taintConfig.RequestBodyScanning.MaxBodyBytes); ok {
 		bodyBytes = buffered
 		if body != nil {
 			*body = buffered
-		}
-		r.Body = io.NopCloser(bytes.NewReader(buffered))
-		r.ContentLength = int64(len(buffered))
-		bodyCopy := buffered
-		r.GetBody = func() (io.ReadCloser, error) {
-			return io.NopCloser(bytes.NewReader(bodyCopy)), nil
 		}
 	}
 	return bodyBytes
@@ -213,13 +203,17 @@ func interceptTaskAdmissionCurrent(ic *InterceptContext) bool {
 // intent storage, and otherwise records the decision the request is released
 // under. Approval cannot be requested here: retry through admission.
 func recheckInterceptTaint(ic *InterceptContext, r *http.Request, body []byte) string {
-	after := evaluateHTTPRequestTaint(ic.taintConfig, ic.taintRecorder, r, body, &ic.taintTask, false)
+	taintCfg := ic.taintConfig
+	if ic.Proxy != nil {
+		taintCfg = mcpHTTPRecheckConfig(taintCfg, ic.Proxy.CurrentConfig(), r.URL)
+	}
+	after := evaluateHTTPRequestTaint(taintCfg, ic.taintRecorder, r, body, &ic.taintTask, false)
 	if after.Result.Reason == session.TaskPermissionRequired && !ic.taintTask.action.Valid() {
 		// Exposure arrived after a clean admission, so the exact action was
 		// never bound. Bind it now so an existing exact grant can still match;
 		// an unbuffered body yields no action and stays refused.
-		ic.taintTask.action = ic.taintTask.lateRequestTaskAction(r, body, taskActionBodyLimit(ic.taintConfig))
-		after = evaluateHTTPRequestTaint(ic.taintConfig, ic.taintRecorder, r, body, &ic.taintTask, false)
+		ic.taintTask.action = ic.taintTask.lateRequestTaskAction(r, body, taskActionBodyLimit(taintCfg))
+		after = evaluateHTTPRequestTaint(taintCfg, ic.taintRecorder, r, body, &ic.taintTask, false)
 	}
 	// Only admissions bound to a task (an approved ask or an exact grant) go
 	// stale on rotation; a fresh allow stands on the new task's own state. A

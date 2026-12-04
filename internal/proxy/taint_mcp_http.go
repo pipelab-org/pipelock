@@ -4,9 +4,12 @@
 package proxy
 
 import (
+	"bytes"
 	"encoding/json"
+	"io"
 	"mime"
 	"net/http"
+	"net/url"
 	"slices"
 	"strings"
 
@@ -53,6 +56,48 @@ func shouldBufferBodyForMCPHTTPTaint(cfg *config.Config, req *http.Request) bool
 		return false
 	}
 	return isSingleJSONContentType(req.Header)
+}
+
+// bufferBoundedRequestBody reads req's body when it fits within maxBytes and
+// makes it replayable. An oversized, failed, or unbounded read returns ok=false
+// and leaves the body unbound for classification, but still forwards every byte
+// in order: the consumed prefix is replayed ahead of the unread remainder.
+func bufferBoundedRequestBody(req *http.Request, maxBytes int) ([]byte, bool) {
+	if req == nil || req.Body == nil || req.Body == http.NoBody || maxBytes <= 0 {
+		return nil, false
+	}
+	orig := req.Body
+	body, err := io.ReadAll(io.LimitReader(orig, int64(maxBytes)+1))
+	if err != nil || len(body) > maxBytes {
+		req.Body = struct {
+			io.Reader
+			io.Closer
+		}{io.MultiReader(bytes.NewReader(body), orig), orig}
+		return nil, false
+	}
+	_ = orig.Close()
+	req.Body = io.NopCloser(bytes.NewReader(body))
+	req.ContentLength = int64(len(body))
+	req.GetBody = func() (io.ReadCloser, error) {
+		return io.NopCloser(bytes.NewReader(body)), nil
+	}
+	return body, true
+}
+
+// mcpHTTPRecheckConfig returns the config a pre-send taint recheck evaluates.
+// A request admitted under MCP JSON-RPC classification loses it when a reload
+// removed its endpoint or disabled taint before release: the recheck then sees
+// the blanket HTTP classification and refuses a result that is now stricter.
+func mcpHTTPRecheckConfig(snapshot, live *config.Config, target *url.URL) *config.Config {
+	if snapshot == nil || live == nil || live == snapshot || !snapshot.Taint.MatchesMCPHTTPEndpoint(target) {
+		return snapshot
+	}
+	if live.Taint.Enabled && live.Taint.MatchesMCPHTTPEndpoint(target) {
+		return snapshot
+	}
+	revoked := snapshot.Clone()
+	revoked.Taint.MCPHTTPEndpoints = nil
+	return revoked
 }
 
 func hasHTTPMethodOverrideHeader(h http.Header) bool {

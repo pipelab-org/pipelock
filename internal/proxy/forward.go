@@ -2510,20 +2510,14 @@ func (p *Proxy) handleForwardHTTP(w http.ResponseWriter, r *http.Request) {
 
 	// Even with request-body scanning disabled, an exact permission must
 	// account for every byte. Reuse the configured request body bound; a
-	// failed or oversized read leaves the body unbound and refused.
+	// failed or oversized read leaves the body unbound and refused, while
+	// the bytes still forwarded on an allowed path stay complete and ordered.
 	bufferBodyForTaskAction := func() {
-		if forwardBodyBytes != nil || outReq.Body == nil || outReq.Body == http.NoBody {
+		if forwardBodyBytes != nil {
 			return
 		}
-		body, err := io.ReadAll(io.LimitReader(outReq.Body, int64(cfg.RequestBodyScanning.MaxBodyBytes)+1))
-		_ = outReq.Body.Close()
-		if err == nil && len(body) <= cfg.RequestBodyScanning.MaxBodyBytes {
+		if body, ok := bufferBoundedRequestBody(outReq, cfg.RequestBodyScanning.MaxBodyBytes); ok {
 			forwardBodyBytes = body
-			outReq.Body = io.NopCloser(bytes.NewReader(body))
-			outReq.ContentLength = int64(len(body))
-			outReq.GetBody = func() (io.ReadCloser, error) {
-				return io.NopCloser(bytes.NewReader(body)), nil
-			}
 		}
 	}
 	if forwardTaint.Result.Reason == session.TaskPermissionRequired || shouldBufferBodyForMCPHTTPTaint(cfg, outReq) {
@@ -2782,7 +2776,7 @@ func (p *Proxy) handleForwardHTTP(w http.ResponseWriter, r *http.Request) {
 		admissionCurrent := taskAdmissionCurrent()
 		// Read the live decision either way so a refusal records the current
 		// task and exposure, not the admission-time state.
-		after, reason := forwardPreSendTaintRecheck(cfg, forwardRec, outReq, forwardBodyBytes, &forwardTask, taintAdmission{decision: forwardTaint, reauthorized: forwardRequiresReauth})
+		after, reason := forwardPreSendTaintRecheck(mcpHTTPRecheckConfig(cfg, p.CurrentConfig(), outReq.URL), forwardRec, outReq, forwardBodyBytes, &forwardTask, taintAdmission{decision: forwardTaint, reauthorized: forwardRequiresReauth})
 		detail := "session exposure changed after the request was admitted"
 		if !admissionCurrent {
 			reason, detail = session.TaskApprovalStale, staleTaskDetail

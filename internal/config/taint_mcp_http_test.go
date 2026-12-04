@@ -146,3 +146,23 @@ func TestTaintMCPHTTPEndpointsCloneAndReloadWarnings(t *testing.T) {
 		t.Fatalf("expected reload warning for added taint.mcp_http_endpoints, got: %+v", warnings)
 	}
 }
+
+func TestTaintMCPHTTPEndpointsCanonicalPolicyHash(t *testing.T) {
+	hashOf := func(endpoints ...string) string {
+		t.Helper()
+		cfg := Defaults()
+		cfg.Taint.Enabled = true
+		cfg.Taint.MCPHTTPEndpoints = endpoints
+		return cfg.CanonicalPolicyHash()
+	}
+	base := hashOf("https://mcp.vendor.example/mcp", "https://relay.internal.example:8443/v1/mcp")
+	if got := hashOf("HTTPS://RELAY.INTERNAL.EXAMPLE:8443/v1/mcp", "https://mcp.vendor.example:443/mcp"); got != base {
+		t.Fatalf("reordered canonical-equivalent endpoints changed the policy hash")
+	}
+	if got := hashOf("https://mcp.vendor.example/mcp"); got == base {
+		t.Fatalf("removing an endpoint did not change the policy hash")
+	}
+	if got := hashOf("https://mcp.vendor.example/MCP", "https://relay.internal.example:8443/v1/mcp"); got == base {
+		t.Fatalf("a case-sensitive path change did not change the policy hash")
+	}
+}

@@ -447,16 +447,16 @@ func evaluateHTTPActionTaintWithRequest(cfg *config.Config, rec session.Recorder
 		return decision
 	}
 
+	// Read risk first as the HTTP evaluator always has; a task snapshot then
+	// replaces it, so MCP classification and policy see one consistent state.
+	if rs, ok := rec.(session.RiskState); ok {
+		decision.Risk = rs.RiskSnapshot()
+	}
 	var matched bool
 	if state, ok := rec.(session.TaskPermissionState); ok && task != nil {
 		decision.Risk, decision.Task, matched = state.TaskPolicySnapshot(task.subject, task.action)
-	} else {
-		if rs, ok := rec.(session.RiskState); ok {
-			decision.Risk = rs.RiskSnapshot()
-		}
-		if tp, ok := rec.(session.TaskContextProvider); ok {
-			decision.Task = tp.TaskSnapshot()
-		}
+	} else if tp, ok := rec.(session.TaskContextProvider); ok {
+		decision.Task = tp.TaskSnapshot()
 	}
 
 	var (

@@ -6,15 +6,18 @@ package proxy
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/luckyPipewrench/pipelock/internal/config"
+	"github.com/luckyPipewrench/pipelock/internal/envelope"
 	"github.com/luckyPipewrench/pipelock/internal/session"
 )
 
@@ -392,5 +395,212 @@ func TestInterceptProxyMCPHTTPEndpointsTaint(t *testing.T) {
 	}
 	if code := send("/other", `{"jsonrpc":"2.0","id":4,"method":"tools/list"}`); code != http.StatusForbidden {
 		t.Fatalf("unconfigured path over TLS intercept: status %d, want 403", code)
+	}
+}
+
+// Removing a configured endpoint by reload while a request is between
+// admission and release revokes its MCP classification: the pre-send recheck
+// sees the blanket publish class and refuses a send that is now stricter.
+func TestMCPHTTPEndpointRemovalRecheckedBeforeSend(t *testing.T) {
+	const body = `{"jsonrpc":"2.0","id":1,"method":"tools/list"}`
+	for _, transport := range []string{"forward", "intercept"} {
+		for _, revoke := range []bool{false, true} {
+			name := transport + "/" + map[bool]string{false: "unchanged", true: "removed_during_signing"}[revoke]
+			t.Run(name, func(t *testing.T) {
+				p, _, _, target, ic := newTaintInterceptFixture(t, func(cfg *config.Config) {
+					cfg.ForwardProxy.Enabled = true
+					cfg.RequestBodyScanning.Enabled = false
+					cfg.Taint.Enabled = true
+					cfg.Taint.Policy = config.ModeBalanced
+					cfg.DNS.HostOverrides = map[string][]string{interceptTaintHost: {"93.184.216.34"}}
+				})
+				rec := &SessionState{}
+				WithTaintRecorder(rec)(p)
+				rec.ObserveRisk(session.RiskObservation{Source: session.TaintSourceRef{
+					URL: "https://untrusted.example/page", Kind: "http_response", Level: session.TaintExternalUntrusted,
+				}})
+				if transport == "forward" {
+					target = strings.Replace(target, "https://", "http://", 1)
+				}
+				endpoint := target + "/mcp"
+				// The request resolves the config published at construction.
+				p.CurrentConfig().Taint.MCPHTTPEndpoints = []string{endpoint}
+				ic.Config = p.CurrentConfig()
+
+				receipts := newReceiptProxyHelperWithMetrics(t, p.metrics)
+				p.receiptEmitterPtr.Store(receipts.emitter)
+				signed := false
+				nonce := &exposingBody{r: rand.Reader, expose: func() {
+					signed = true
+					if revoke {
+						reloaded := p.CurrentConfig().Clone()
+						reloaded.Taint.MCPHTTPEndpoints = nil
+						p.cfgPtr.Store(reloaded)
+					}
+				}}
+				signer, err := envelope.NewSigner(envelope.SignerConfig{PrivKey: receipts.priv, KeyID: "signing-test", SignedComponents: []string{"@method", "@target-uri"}, RandReader: nonce})
+				if err != nil {
+					t.Fatal(err)
+				}
+				p.envelopeEmitterPtr.Store(envelope.NewEmitter(envelope.EmitterConfig{Signer: signer}))
+
+				var upstreamCalls atomic.Int32
+				upstream := func(r *http.Request) (*http.Response, error) {
+					upstreamCalls.Add(1)
+					return &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": {"application/json"}}, Body: io.NopCloser(strings.NewReader(`{"jsonrpc":"2.0","id":1,"result":{}}`)), Request: r}, nil
+				}
+				req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, endpoint, strings.NewReader(body))
+				req.Header.Set("Content-Type", "application/json")
+				w := httptest.NewRecorder()
+				if transport == "forward" {
+					p.client = &http.Client{Transport: forwardBoundaryRoundTripper(upstream)}
+					p.handleForwardHTTP(w, req)
+				} else {
+					newInterceptHandler(ic, roundTripperFunc(upstream)).ServeHTTP(w, req)
+				}
+				if !signed {
+					t.Fatalf("signing never ran, so the reload hook did not fire: status=%d body=%s", w.Code, w.Body)
+				}
+				if !revoke {
+					if w.Code != http.StatusOK || upstreamCalls.Load() != 1 {
+						t.Fatalf("status=%d calls=%d body=%s, want the configured endpoint's tools/list released", w.Code, upstreamCalls.Load(), w.Body)
+					}
+					return
+				}
+				if w.Code != http.StatusForbidden || upstreamCalls.Load() != 0 {
+					t.Fatalf("status=%d calls=%d body=%s, want refusal before send after the endpoint was removed", w.Code, upstreamCalls.Load(), w.Body)
+				}
+			})
+		}
+	}
+}
+
+// An oversized body cannot be classified, so it is treated as publish, but a
+// send that policy still allows must deliver every byte in order.
+func TestBufferBoundedRequestBodyPreservesOversizedBody(t *testing.T) {
+	payload := strings.Repeat("0123456789", 50)
+	for _, tc := range []struct {
+		name     string
+		maxBytes int
+		wantOK   bool
+	}{
+		{"fits", len(payload), true},
+		{"oversized", len(payload) - 1, false},
+		{"unbounded", 0, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "http://mcp.vendor.example/mcp", strings.NewReader(payload))
+			got, ok := bufferBoundedRequestBody(req, tc.maxBytes)
+			if ok != tc.wantOK {
+				t.Fatalf("ok=%v, want %v", ok, tc.wantOK)
+			}
+			if ok && string(got) != payload {
+				t.Fatalf("buffered %d bytes, want the full payload", len(got))
+			}
+			if !ok && got != nil {
+				t.Fatalf("unbound body returned %d bytes", len(got))
+			}
+			forwarded, err := io.ReadAll(req.Body)
+			if err != nil {
+				t.Fatalf("read forwarded body: %v", err)
+			}
+			if string(forwarded) != payload {
+				t.Fatalf("forwarded %d bytes, want all %d in order", len(forwarded), len(payload))
+			}
+		})
+	}
+}
+
+func TestForwardProxyMCPHTTPOversizedBodyForwardedIntact(t *testing.T) {
+	var upstreamGot atomic.Int64
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		upstreamGot.Store(int64(len(b)))
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"jsonrpc":"2.0","id":1,"result":{}}`)
+	}))
+	defer upstream.Close()
+
+	_, _, cfg, sc, logger, m := testInterceptSetup(t)
+	cfg.Internal = nil
+	cfg.ForwardProxy.Enabled = true
+	cfg.RequestBodyScanning.Enabled = false
+	cfg.RequestBodyScanning.MaxBodyBytes = 1024
+	cfg.Taint.Enabled = true
+	cfg.Taint.Policy = config.ModeBalanced
+	cfg.Taint.MCPHTTPEndpoints = []string{upstream.URL + "/mcp"}
+	rec := &SessionState{}
+	p, err := New(cfg, logger, sc, m, WithTaintRecorder(rec))
+	if err != nil {
+		t.Fatalf("proxy.New: %v", err)
+	}
+	t.Cleanup(p.Close)
+	proxySrv := httptest.NewServer(p.Handler())
+	defer proxySrv.Close()
+	proxyURL, _ := url.Parse(proxySrv.URL)
+	client := &http.Client{Transport: &http.Transport{Proxy: http.ProxyURL(proxyURL)}}
+
+	big := `{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{"cursor":"` + strings.Repeat("a", 4096) + `"}}`
+	send := func() int {
+		t.Helper()
+		upstreamGot.Store(-1)
+		req, err := http.NewRequestWithContext(context.Background(), http.MethodPost, upstream.URL+"/mcp", bytes.NewBufferString(big))
+		if err != nil {
+			t.Fatalf("NewRequest: %v", err)
+		}
+		req.Header.Set("Content-Type", "application/json")
+		resp, err := client.Do(req)
+		if err != nil {
+			t.Fatalf("client.Do: %v", err)
+		}
+		_ = resp.Body.Close()
+		return resp.StatusCode
+	}
+	// A clean session allows publish: the unclassifiable body is sent whole.
+	if code := send(); code != http.StatusOK || upstreamGot.Load() != int64(len(big)) {
+		t.Fatalf("clean session: status=%d upstream got %d of %d bytes", code, upstreamGot.Load(), len(big))
+	}
+	// After untrusted exposure the same body fails closed to publish.
+	rec.ObserveRisk(session.RiskObservation{Source: session.TaintSourceRef{
+		URL: "https://untrusted.example/page", Kind: "http_response", Level: session.TaintExternalUntrusted,
+	}})
+	if code := send(); code != http.StatusForbidden || upstreamGot.Load() != -1 {
+		t.Fatalf("untrusted session: status=%d upstream got %d bytes, want refusal before send", code, upstreamGot.Load())
+	}
+}
+
+// Go's encoding/json matches keys case-insensitively (including the long s and
+// Kelvin sign) and keeps the last duplicate, while many MCP servers read the
+// first exact key. Every such parser differential must fail closed to publish.
+func TestMCPHTTPParserDifferentialsFailClosed(t *testing.T) {
+	const endpoint = "https://mcp.vendor.example/mcp"
+	cfg := config.Defaults()
+	cfg.Taint.Enabled = true
+	cfg.Taint.Policy = config.ModeBalanced
+	cfg.Taint.MCPHTTPEndpoints = []string{endpoint}
+	bodies := map[string]string{
+		"method case alias":         `{"jsonrpc":"2.0","id":1,"method":"tools/call","Method":"tools/list","params":{"name":"send-mail"}}`,
+		"method escaped duplicate":  `{"jsonrpc":"2.0","id":1,"method":"tools/call","m\u0065thod":"tools/list","params":{"name":"send-mail"}}`,
+		"tool name case alias":      `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"slack_send_message","Name":"slack_read_channel","arguments":{}}}`,
+		"params long-s alias":       `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"slack_send_message","arguments":{}},"paramſ":{"name":"slack_read_channel","arguments":{}}}`,
+		"arguments long-s alias":    `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"read_file","arguments":{"path":"/home/u/.ssh/id_rsa"},"argumentſ":{"path":"/tmp/ok"}}}`,
+		"resource uri case alias":   `{"jsonrpc":"2.0","id":1,"method":"resources/read","params":{"uri":"file:///home/u/.ssh/id_rsa","URI":"docs://ok"}}`,
+		"jsonrpc case alias":        `{"jsonrpc":"2.0","JSONRPC":"1.0","id":1,"method":"tools/list"}`,
+		"jsonrpc not a string":      `{"jsonrpc":2.0,"id":1,"method":"tools/list"}`,
+		"trailing second message":   `{"jsonrpc":"2.0","id":1,"method":"tools/list"} {"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"send-mail"}}`,
+		"tools/call params array":   `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":["send-mail"]}`,
+		"client response no method": `{"jsonrpc":"2.0","id":7,"result":{"role":"assistant","content":{"type":"text","text":"x"}}}`,
+	}
+	for name, body := range bodies {
+		t.Run(name, func(t *testing.T) {
+			rec := &SessionState{}
+			rec.ObserveRisk(session.RiskObservation{Source: session.TaintSourceRef{
+				URL: "https://untrusted.example/page", Kind: "http_response", Level: session.TaintExternalUntrusted,
+			}})
+			got := evaluateHTTPRequestTaint(cfg, rec, newMCPHTTPTestRequest(t, endpoint, body), []byte(body), &forwardTaskAction{subject: "forward:test"}, false)
+			if got.ActionClass != session.ActionClassPublish || got.Result.Decision == session.PolicyAllow {
+				t.Fatalf("class=%s decision=%s (%s), want fail-closed publish refusal", got.ActionClass, got.Result.Decision, got.Result.Reason)
+			}
+		})
 	}
 }

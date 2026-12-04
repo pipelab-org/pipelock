@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 )
@@ -169,4 +170,24 @@ func mcpHTTPEndpointsAdded(oldEndpoints, newEndpoints []string) []string {
 		added = append(added, canonical)
 	}
 	return added
+}
+
+// canonicalMCPHTTPEndpointSet returns the sorted canonical endpoint forms, so
+// list order, scheme or host case, and default ports never change the policy
+// hash while the endpoints matched stay the same.
+func canonicalMCPHTTPEndpointSet(endpoints []string) []string {
+	if len(endpoints) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(endpoints))
+	for _, raw := range endpoints {
+		if canonical, err := canonicalMCPHTTPEndpoint(raw); err == nil {
+			raw = canonical
+		}
+		if !slices.Contains(out, raw) {
+			out = append(out, raw)
+		}
+	}
+	slices.Sort(out)
+	return out
 }
