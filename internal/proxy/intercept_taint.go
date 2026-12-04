@@ -79,40 +79,54 @@ type interceptTaintAdmissionOptions struct {
 	wrapReceipt func(receipt.EmitOpts) receipt.EmitOpts
 }
 
+func bufferInterceptRequestBody(ic *InterceptContext, r *http.Request, body *[]byte) []byte {
+	var bodyBytes []byte
+	if body != nil {
+		bodyBytes = *body
+	}
+	if bodyBytes != nil || r.Body == nil || r.Body == http.NoBody || ic.taintConfig == nil || ic.taintConfig.RequestBodyScanning.MaxBodyBytes <= 0 {
+		return bodyBytes
+	}
+	maxBytes := ic.taintConfig.RequestBodyScanning.MaxBodyBytes
+	// Even with request-body scanning disabled, an exact permission or
+	// configured MCP HTTP endpoint classification must account for every byte.
+	// Reuse the configured request body bound.
+	buffered, err := io.ReadAll(io.LimitReader(r.Body, int64(maxBytes)+1))
+	_ = r.Body.Close()
+	if err == nil && len(buffered) <= maxBytes {
+		bodyBytes = buffered
+		if body != nil {
+			*body = buffered
+		}
+		r.Body = io.NopCloser(bytes.NewReader(buffered))
+		r.ContentLength = int64(len(buffered))
+		bodyCopy := buffered
+		r.GetBody = func() (io.ReadCloser, error) {
+			return io.NopCloser(bytes.NewReader(bodyCopy)), nil
+		}
+	}
+	return bodyBytes
+}
+
 // admitInterceptTaint evaluates the effective outbound request after scanning
 // and internal-header removal, before signatures, receipts, or upstream writes.
 func admitInterceptTaint(ic *InterceptContext, w http.ResponseWriter, body *[]byte, opts interceptTaintAdmissionOptions) bool {
 	r, actx := opts.request, opts.logContext
-	decision := evaluateHTTPTaskTaint(ic.taintConfig, ic.taintRecorder, r.Method, r.URL, requestHasBody(r), &ic.taintTask)
+	var bodyBytes []byte
+	if body != nil {
+		bodyBytes = *body
+	}
+	if shouldBufferBodyForMCPHTTPTaint(ic.taintConfig, r) {
+		bodyBytes = bufferInterceptRequestBody(ic, r, body)
+	}
+	decision := evaluateHTTPRequestTaint(ic.taintConfig, ic.taintRecorder, r, bodyBytes, &ic.taintTask, false)
 	if ic.taint.Result.Reason == session.TaskPermissionRequired && ic.taint.Task.CurrentTaskID != decision.Task.CurrentTaskID {
 		decision.Result = session.PolicyDecisionResult{Decision: session.PolicyBlock, Reason: session.TaskApprovalStale}
 	}
 	if decision.Result.Reason == session.TaskPermissionRequired {
-		var bodyBytes []byte
-		if body != nil {
-			bodyBytes = *body
-		}
-		if bodyBytes == nil && r.Body != nil && r.Body != http.NoBody && ic.taintConfig != nil && ic.taintConfig.RequestBodyScanning.MaxBodyBytes > 0 {
-			maxBytes := ic.taintConfig.RequestBodyScanning.MaxBodyBytes
-			// Even with request-body scanning disabled, an exact permission must
-			// account for every byte. Reuse the configured request body bound.
-			buffered, err := io.ReadAll(io.LimitReader(r.Body, int64(maxBytes)+1))
-			_ = r.Body.Close()
-			if err == nil && len(buffered) <= maxBytes {
-				bodyBytes = buffered
-				if body != nil {
-					*body = buffered
-				}
-				r.Body = io.NopCloser(bytes.NewReader(buffered))
-				r.ContentLength = int64(len(buffered))
-				bodyCopy := buffered
-				r.GetBody = func() (io.ReadCloser, error) {
-					return io.NopCloser(bytes.NewReader(bodyCopy)), nil
-				}
-			}
-		}
+		bodyBytes = bufferInterceptRequestBody(ic, r, body)
 		ic.taintTask.action = forwardRequestTaskAction(r, bodyBytes)
-		matched := evaluateHTTPTaskTaint(ic.taintConfig, ic.taintRecorder, r.Method, r.URL, requestHasBody(r), &ic.taintTask)
+		matched := evaluateHTTPRequestTaint(ic.taintConfig, ic.taintRecorder, r, bodyBytes, &ic.taintTask, false)
 		if matched.Task.CurrentTaskID != decision.Task.CurrentTaskID {
 			matched.Result = session.PolicyDecisionResult{Decision: session.PolicyBlock, Reason: session.TaskApprovalStale}
 		}
@@ -149,7 +163,7 @@ func admitInterceptTaint(ic *InterceptContext, w http.ResponseWriter, body *[]by
 			if approved {
 				// Exposure may change while the operator decides. Only a result
 				// no stricter than the approved ask may proceed.
-				after := evaluateHTTPTaskTaint(ic.taintConfig, ic.taintRecorder, r.Method, r.URL, requestHasBody(r), &ic.taintTask)
+				after := evaluateHTTPRequestTaint(ic.taintConfig, ic.taintRecorder, r, bodyBytes, &ic.taintTask, false)
 				switch {
 				case after.Result.Decision == session.PolicyBlock:
 					reason = after.Result.Reason
@@ -199,13 +213,13 @@ func interceptTaskAdmissionCurrent(ic *InterceptContext) bool {
 // intent storage, and otherwise records the decision the request is released
 // under. Approval cannot be requested here: retry through admission.
 func recheckInterceptTaint(ic *InterceptContext, r *http.Request, body []byte) string {
-	after := evaluateHTTPTaskTaint(ic.taintConfig, ic.taintRecorder, r.Method, r.URL, requestHasBody(r), &ic.taintTask)
+	after := evaluateHTTPRequestTaint(ic.taintConfig, ic.taintRecorder, r, body, &ic.taintTask, false)
 	if after.Result.Reason == session.TaskPermissionRequired && !ic.taintTask.action.Valid() {
 		// Exposure arrived after a clean admission, so the exact action was
 		// never bound. Bind it now so an existing exact grant can still match;
 		// an unbuffered body yields no action and stays refused.
 		ic.taintTask.action = ic.taintTask.lateRequestTaskAction(r, body, taskActionBodyLimit(ic.taintConfig))
-		after = evaluateHTTPTaskTaint(ic.taintConfig, ic.taintRecorder, r.Method, r.URL, requestHasBody(r), &ic.taintTask)
+		after = evaluateHTTPRequestTaint(ic.taintConfig, ic.taintRecorder, r, body, &ic.taintTask, false)
 	}
 	// Only admissions bound to a task (an approved ask or an exact grant) go
 	// stale on rotation; a fresh allow stands on the new task's own state. A

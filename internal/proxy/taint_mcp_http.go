@@ -1,0 +1,269 @@
+// Copyright 2026 Pipelock contributors
+// SPDX-License-Identifier: Apache-2.0
+
+package proxy
+
+import (
+	"encoding/json"
+	"mime"
+	"net/http"
+	"slices"
+	"strings"
+
+	"github.com/luckyPipewrench/pipelock/internal/config"
+	"github.com/luckyPipewrench/pipelock/internal/mcp"
+	"github.com/luckyPipewrench/pipelock/internal/session"
+)
+
+const (
+	mcpHTTPMethodInitialize               = "initialize"
+	mcpHTTPMethodNotificationsInitialized = "notifications/initialized"
+	mcpHTTPMethodPing                     = "ping"
+	mcpHTTPMethodToolsList                = "tools/list"
+	mcpHTTPMethodResourcesList            = "resources/list"
+	mcpHTTPMethodResourcesTemplatesList   = "resources/templates/list"
+	mcpHTTPMethodPromptsList              = "prompts/list"
+	mcpHTTPMethodResourcesRead            = "resources/read"
+	mcpHTTPMethodToolsCall                = "tools/call"
+)
+
+type mcpHTTPClassification struct {
+	Class                session.ActionClass
+	Sensitivity          session.ActionSensitivity
+	Confident            bool
+	ActionRef            string
+	OverrideRefs         []string
+	ExactAfterHostileRef string
+}
+
+// shouldBufferBodyForMCPHTTPTaint reports whether req targets a configured
+// remote HTTP MCP endpoint under the wire preconditions required for MCP
+// JSON-RPC taint classification.
+func shouldBufferBodyForMCPHTTPTaint(cfg *config.Config, req *http.Request) bool {
+	if cfg == nil || !cfg.Taint.Enabled || len(cfg.Taint.MCPHTTPEndpoints) == 0 || req == nil || req.URL == nil {
+		return false
+	}
+	if !strings.EqualFold(req.Method, http.MethodPost) || req.URL.User != nil {
+		return false
+	}
+	if !cfg.Taint.MatchesMCPHTTPEndpoint(req.URL) {
+		return false
+	}
+	if len(req.Trailer) > 0 || hasHTTPMethodOverrideHeader(req.Header) || hasNonIdentityContentEncoding(req.Header) {
+		return false
+	}
+	return isSingleJSONContentType(req.Header)
+}
+
+func hasHTTPMethodOverrideHeader(h http.Header) bool {
+	for _, name := range []string{"X-HTTP-Method-Override", "X-Method-Override", "X-HTTP-Method"} {
+		for _, v := range h.Values(name) {
+			if strings.TrimSpace(v) != "" {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func hasNonIdentityContentEncoding(h http.Header) bool {
+	for _, raw := range h.Values("Content-Encoding") {
+		for _, part := range strings.Split(raw, ",") {
+			enc := strings.ToLower(strings.TrimSpace(part))
+			if enc != "" && enc != "identity" {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func isSingleJSONContentType(h http.Header) bool {
+	values := h.Values("Content-Type")
+	if len(values) != 1 {
+		return false
+	}
+	mediaType, _, err := mime.ParseMediaType(values[0])
+	if err != nil {
+		return false
+	}
+	return strings.EqualFold(mediaType, "application/json")
+}
+
+// classifyMCPHTTPRequest classifies a buffered POST JSON-RPC 2.0 body sent to a
+// configured remote HTTP MCP endpoint. Any wire, JSON-RPC, or unknown-method
+// failure returns ok=false so callers fail closed to ActionClassPublish.
+func classifyMCPHTTPRequest(
+	cfg *config.Config,
+	req *http.Request,
+	body []byte,
+	risk session.SessionRisk,
+	automaticRedirect bool,
+) (mcpHTTPClassification, bool) {
+	if automaticRedirect || len(body) == 0 || !shouldBufferBodyForMCPHTTPTaint(cfg, req) {
+		return mcpHTTPClassification{}, false
+	}
+	frame := mcp.ParseMCPFrame(body)
+	if frame.ParseErr != nil || frame.KeyValidationErr != nil || frame.IsBatch || frame.Method == "" {
+		return mcpHTTPClassification{}, false
+	}
+	var env struct {
+		JSONRPC json.RawMessage `json:"jsonrpc"`
+		Params  json.RawMessage `json:"params"`
+	}
+	if err := json.Unmarshal(body, &env); err != nil {
+		return mcpHTTPClassification{}, false
+	}
+	var version string
+	if len(env.JSONRPC) == 0 || json.Unmarshal(env.JSONRPC, &version) != nil || version != "2.0" {
+		return mcpHTTPClassification{}, false
+	}
+
+	switch frame.Method {
+	case mcpHTTPMethodInitialize, mcpHTTPMethodNotificationsInitialized, mcpHTTPMethodPing:
+		ref := "mcp:" + frame.Method
+		return mcpHTTPClassification{
+			Class:        session.ActionClassTransport,
+			Sensitivity:  session.SensitivityNormal,
+			Confident:    true,
+			ActionRef:    ref,
+			OverrideRefs: []string{ref},
+		}, true
+
+	case mcpHTTPMethodToolsList, mcpHTTPMethodResourcesList, mcpHTTPMethodResourcesTemplatesList, mcpHTTPMethodPromptsList:
+		ref := "mcp:" + frame.Method
+		return mcpHTTPClassification{
+			Class:        session.ActionClassRead,
+			Sensitivity:  session.SensitivityNormal,
+			Confident:    true,
+			ActionRef:    ref,
+			OverrideRefs: []string{ref},
+		}, true
+
+	case mcpHTTPMethodResourcesRead:
+		var params struct {
+			URI json.RawMessage `json:"uri"`
+		}
+		if len(env.Params) == 0 || json.Unmarshal(env.Params, &params) != nil || len(params.URI) == 0 {
+			return mcpHTTPClassification{}, false
+		}
+		var uri string
+		if json.Unmarshal(params.URI, &uri) != nil || strings.TrimSpace(uri) == "" {
+			return mcpHTTPClassification{}, false
+		}
+		classified := session.ClassifyMCPToolCallWithOptions(
+			"resources_read",
+			string(env.Params),
+			cfg.Taint.ProtectedPaths,
+			cfg.Taint.ElevatedPaths,
+			session.ClassificationOptions{
+				FailSafe:   cfg.Taint.FailSafeClassification,
+				HostileMCP: risk.Level >= session.TaintExternalHostile,
+			},
+		)
+		ref := mcpHTTPActionRef(mcpHTTPMethodResourcesRead, uri)
+		exactRef := ""
+		if classified.Class != session.ActionClassSecret && classified.Class != session.ActionClassExec {
+			exactRef = "mcp:" + mcpHTTPMethodResourcesRead + ":" + uri
+		}
+		return mcpHTTPClassification{
+			Class:                classified.Class,
+			Sensitivity:          classified.Sensitivity,
+			Confident:            classified.Confident,
+			ActionRef:            ref,
+			OverrideRefs:         []string{ref},
+			ExactAfterHostileRef: exactRef,
+		}, true
+
+	case mcpHTTPMethodToolsCall:
+		if strings.TrimSpace(frame.ToolCallName) == "" {
+			return mcpHTTPClassification{}, false
+		}
+		argsJSON := ""
+		if len(frame.Args) > 0 {
+			argsJSON = string(frame.Args)
+		}
+		classified := session.ClassifyMCPToolCallWithOptions(
+			frame.ToolCallName,
+			argsJSON,
+			cfg.Taint.ProtectedPaths,
+			cfg.Taint.ElevatedPaths,
+			session.ClassificationOptions{
+				FailSafe:   cfg.Taint.FailSafeClassification,
+				HostileMCP: risk.Level >= session.TaintExternalHostile,
+			},
+		)
+		primaryRef := mcpHTTPActionRef(frame.ToolCallName, classified.ActionRef)
+		overrideRefs := mcpHTTPOverrideRefs(frame.ToolCallName, classified.OverrideRefs, primaryRef)
+		reportedRef := primaryRef
+		if len(overrideRefs) > 1 {
+			reportedRef = strings.Join(overrideRefs, ", ")
+		}
+		exactRef := ""
+		if classified.Class != session.ActionClassSecret && classified.Class != session.ActionClassExec {
+			if target, ok := session.MCPExactTaintTarget(argsJSON); ok {
+				exactRef = "mcp:" + frame.ToolCallName
+				if target != "" {
+					exactRef += ":" + target
+				}
+			}
+		}
+		return mcpHTTPClassification{
+			Class:                classified.Class,
+			Sensitivity:          classified.Sensitivity,
+			Confident:            classified.Confident,
+			ActionRef:            reportedRef,
+			OverrideRefs:         overrideRefs,
+			ExactAfterHostileRef: exactRef,
+		}, true
+
+	default:
+		return mcpHTTPClassification{}, false
+	}
+}
+
+func mcpHTTPActionRef(toolName, target string) string {
+	parts := []string{"mcp", strings.ToLower(strings.TrimSpace(toolName))}
+	if trimmed := strings.TrimSpace(target); trimmed != "" {
+		parts = append(parts, strings.ToLower(trimmed))
+	}
+	return strings.Join(parts, ":")
+}
+
+func mcpHTTPOverrideRefs(toolName string, targets []string, primary string) []string {
+	if len(targets) == 0 {
+		return []string{primary}
+	}
+	refs := make([]string, 0, len(targets))
+	for _, target := range targets {
+		ref := mcpHTTPActionRef(toolName, target)
+		if !slices.Contains(refs, ref) {
+			refs = append(refs, ref)
+		}
+	}
+	return refs
+}
+
+func trustOverrideAppliesAll(overrides []config.TaintTrustOverride, risk session.SessionRisk, actionRefs []string) bool {
+	if len(actionRefs) == 0 {
+		return false
+	}
+	for _, ref := range actionRefs {
+		if !trustOverrideApplies(overrides, risk, ref) {
+			return false
+		}
+	}
+	return true
+}
+
+func runtimeTrustOverrideAppliesAll(overrides []session.TrustOverride, task session.TaskContext, risk session.SessionRisk, actionRefs []string) bool {
+	if len(actionRefs) == 0 {
+		return false
+	}
+	for _, ref := range actionRefs {
+		if !runtimeTrustOverrideApplies(overrides, task, risk, ref) {
+			return false
+		}
+	}
+	return true
+}

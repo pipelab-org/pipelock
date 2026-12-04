@@ -6136,6 +6136,9 @@ func (c *Config) validateTaint() error {
 	if err := validateMCPServerNameList(c.Taint.ExternalMCPServers, "taint.external_mcp_servers"); err != nil {
 		return err
 	}
+	if err := validateMCPHTTPEndpoints(c.Taint.MCPHTTPEndpoints); err != nil {
+		return err
+	}
 	for _, name := range c.Taint.ExternalMCPServers {
 		if c.TaintTrustsMCPServer(name) {
 			return fmt.Errorf("MCP server %q appears in both taint.trusted_mcp_servers and taint.external_mcp_servers", name)
