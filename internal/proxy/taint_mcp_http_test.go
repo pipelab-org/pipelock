@@ -29,6 +29,56 @@ func newMCPHTTPTestRequest(t *testing.T, rawURL, body string) *http.Request {
 	return req
 }
 
+func TestMCPHTTPContentTypeCharset(t *testing.T) {
+	const jsonType = "application/json"
+	for _, tc := range []struct {
+		name   string
+		params string
+		valid  bool
+	}{
+		{name: "omitted", valid: true},
+		{name: "quoted UTF-8", params: `; charset="UTF-8"`, valid: true},
+		{name: "UTF8 alias", params: "; charset=utf8"},
+		{name: "duplicate charset", params: "; charset=utf-8; Charset=utf-8"},
+		{name: "extended charset", params: "; charset*=utf-8''utf-8"},
+		{name: "continued charset", params: "; charset*0=utf-8"},
+		{name: "quoted whitespace", params: `; charset=" utf-8 "`},
+		{name: "unrelated quoted parameter", params: `; profile="test; charset=example"; charset=utf-8`, valid: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			header := http.Header{"Content-Type": {jsonType + tc.params}}
+			if got := isSingleJSONContentType(header); got != tc.valid {
+				t.Fatalf("isSingleJSONContentType = %t, want %t", got, tc.valid)
+			}
+		})
+	}
+}
+
+func TestMCPHTTPRequiresUTF8JSON(t *testing.T) {
+	const endpoint = "https://mcp.vendor.example/mcp"
+	cfg := config.Defaults()
+	cfg.Taint.Enabled = true
+	cfg.Taint.MCPHTTPEndpoints = []string{endpoint}
+	const body = `{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{"cursor":"café"}}`
+	for _, tc := range []struct {
+		name  string
+		body  string
+		valid bool
+	}{
+		{name: "valid UTF-8", body: body, valid: true},
+		{name: "BOM", body: "\uFEFF" + body},
+		{name: "invalid UTF-8", body: strings.Replace(body, "é", "\xe9", 1)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req := newMCPHTTPTestRequest(t, endpoint, tc.body)
+			_, got := classifyMCPHTTPRequest(cfg, req, []byte(tc.body), session.SessionRisk{}, false)
+			if got != tc.valid {
+				t.Fatalf("classification success = %t, want %t", got, tc.valid)
+			}
+		})
+	}
+}
+
 func TestEvaluateHTTPRequestTaintMCPHTTPEndpoints(t *testing.T) {
 	const endpoint = "https://mcp.vendor.example/mcp"
 	cfg := config.Defaults()

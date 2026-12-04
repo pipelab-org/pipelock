@@ -126,23 +126,78 @@ func hasNonIdentityContentEncoding(h http.Header) bool {
 }
 
 // isSingleJSONContentType requires exactly one application/json Content-Type
-// whose charset, if declared, is UTF-8. RFC 8259 requires UTF-8 JSON between
-// systems and defines no charset parameter, but common MCP servers decode a
-// declared charset (body-parser accepts any "utf-*", including UTF-7). A body
+// whose charset, if declared, is exact UTF-8 without duplicate or RFC 2231
+// extended charset parameters. RFC 8259 requires UTF-8 JSON between systems
+// and defines no charset parameter, while common MCP servers decode a declared
+// charset (body-parser accepts any "utf-*", including UTF-7). A body
 // classified as UTF-8 here could then decode upstream to a different message.
 func isSingleJSONContentType(h http.Header) bool {
 	values := h.Values("Content-Type")
 	if len(values) != 1 {
 		return false
 	}
-	mediaType, params, err := mime.ParseMediaType(values[0])
+	raw := values[0]
+	if hasAmbiguousCharsetParam(raw) {
+		return false
+	}
+	mediaType, params, err := mime.ParseMediaType(raw)
 	if err != nil || !strings.EqualFold(mediaType, "application/json") {
 		return false
 	}
-	if cs, ok := params["charset"]; ok && !strings.EqualFold(strings.TrimSpace(cs), "utf-8") {
+	if cs, ok := params["charset"]; ok && !strings.EqualFold(cs, "utf-8") {
 		return false
 	}
 	return true
+}
+
+// hasAmbiguousCharsetParam rejects duplicate charset parameters and RFC 2231
+// extended/continued charset parameters (charset*, charset*0, ...) outside
+// quoted parameter values so parsers cannot disagree on the declared charset.
+func hasAmbiguousCharsetParam(raw string) bool {
+	inQuotes := false
+	escaped := false
+	charsetCount := 0
+	for i := 0; i < len(raw); i++ {
+		ch := raw[i]
+		if inQuotes {
+			if escaped {
+				escaped = false
+				continue
+			}
+			switch ch {
+			case '\\':
+				escaped = true
+			case '"':
+				inQuotes = false
+			}
+			continue
+		}
+		if ch == '"' {
+			inQuotes = true
+			continue
+		}
+		if ch != ';' {
+			continue
+		}
+		start := i + 1
+		for start < len(raw) && (raw[start] == ' ' || raw[start] == '\t') {
+			start++
+		}
+		end := start
+		for end < len(raw) && raw[end] != '=' && raw[end] != ';' {
+			end++
+		}
+		name := strings.ToLower(strings.TrimSpace(raw[start:end]))
+		if name == "charset" {
+			charsetCount++
+			if charsetCount > 1 {
+				return true
+			}
+		} else if strings.HasPrefix(name, "charset*") {
+			return true
+		}
+	}
+	return false
 }
 
 // classifyMCPHTTPRequest classifies a buffered POST JSON-RPC 2.0 body sent to a
