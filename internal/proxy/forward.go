@@ -1166,7 +1166,7 @@ func connectPostCEEAdaptiveState(snapshot ceeEntropySnapshot, fallback session.R
 // (e.g., GET http://example.com/path). Scans the URL, forwards the
 // request, and streams the raw response back to the client.
 func (p *Proxy) handleForwardHTTP(w http.ResponseWriter, r *http.Request) {
-	ingressReq := r
+	taintIngress := captureHTTPTaintIngress(r)
 	r = p.withReceiptEvidence(r)
 	// Registered first so it runs last; see responseExposureHolds.
 	exposureHolds := &responseExposureHolds{}
@@ -2550,7 +2550,7 @@ func (p *Proxy) handleForwardHTTP(w http.ResponseWriter, r *http.Request) {
 		})))
 		writeTaskDenialResponse(reason, detail)
 	}
-	forwardTaintBodyCtx := buildHTTPTaintBodyContextWithIngress(cfg, outReq, ingressReq, forwardBodyBytes)
+	forwardTaintBodyCtx := buildHTTPTaintBodyContextWithIngress(cfg, outReq, taintIngress, forwardBodyBytes)
 	taskTaint := evaluateHTTPTaskTaintWithBody(cfg, forwardRec, outReq.Method, outReq.URL, requestHasBody(outReq), &forwardTask, forwardTaintBodyCtx)
 	if forwardTaint.Result.Reason == session.TaskPermissionRequired && forwardTaint.Task.CurrentTaskID != taskTaint.Task.CurrentTaskID {
 		writeTaskDenial(session.TaskApprovalStale, "the task changed before this action could be evaluated")
@@ -2560,7 +2560,7 @@ func (p *Proxy) handleForwardHTTP(w http.ResponseWriter, r *http.Request) {
 		(forwardTaintBodyCtx == nil || !forwardTaintBodyCtx.bodyPresent) &&
 		hasCandidateBodyTrustOverride(cfg.Taint.TrustOverrides, taskTaint.Risk, taskTaint.ActionRef, taskTaint.LegacyActionRef) {
 		bufferRequestBodyForTaint(outReq, &forwardBodyBytes, taintBodyLimit(cfg))
-		forwardTaintBodyCtx = buildHTTPTaintBodyContextWithIngress(cfg, outReq, ingressReq, forwardBodyBytes)
+		forwardTaintBodyCtx = buildHTTPTaintBodyContextWithIngress(cfg, outReq, taintIngress, forwardBodyBytes)
 		taskTaint = evaluateHTTPTaskTaintWithBody(cfg, forwardRec, outReq.Method, outReq.URL, requestHasBody(outReq), &forwardTask, forwardTaintBodyCtx)
 	}
 	if taskTaint.Result.Reason == session.TaskPermissionRequired {
@@ -2568,7 +2568,7 @@ func (p *Proxy) handleForwardHTTP(w http.ResponseWriter, r *http.Request) {
 		// first to require permission; bind on the full body then too.
 		bufferBodyForTaskAction()
 		forwardTask.action = forwardRequestTaskAction(outReq, forwardBodyBytes)
-		forwardTaintBodyCtx = buildHTTPTaintBodyContextWithIngress(cfg, outReq, ingressReq, forwardBodyBytes)
+		forwardTaintBodyCtx = buildHTTPTaintBodyContextWithIngress(cfg, outReq, taintIngress, forwardBodyBytes)
 		matchedTask := evaluateHTTPTaskTaintWithBody(cfg, forwardRec, outReq.Method, outReq.URL, requestHasBody(outReq), &forwardTask, forwardTaintBodyCtx)
 		if matchedTask.Task.CurrentTaskID != taskTaint.Task.CurrentTaskID {
 			writeTaskDenial(session.TaskApprovalStale, "the task changed before this action could be evaluated")
@@ -2843,7 +2843,8 @@ func (p *Proxy) handleForwardHTTP(w http.ResponseWriter, r *http.Request) {
 		after, reason := forwardPreSendTaintRecheck(recheckCfg, forwardRec, outReq, forwardBodyBytes, &forwardTask, taintAdmission{
 			decision:           forwardTaint,
 			reauthorized:       forwardRequiresReauth,
-			ingressHasTrailers: hasRequestTrailers(ingressReq) || hasRequestTrailers(r),
+			ingress:            taintIngress,
+			ingressHasTrailers: hasRequestTrailers(r),
 		})
 		detail := "session exposure changed after the request was admitted"
 		if !admissionCurrent {

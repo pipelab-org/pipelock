@@ -133,7 +133,7 @@ type InterceptContext struct {
 	taintRecorder        session.Recorder
 	taintConfig          *config.Config
 	taintConfigCache     *interceptTaintConfigCache
-	taintIngressReq      *http.Request
+	taintIngress         httpTaintIngress
 	taint                taintDecision
 	taintTask            forwardTaskAction
 	taintRequiresReauth  bool
@@ -705,7 +705,7 @@ func newInterceptHandler(
 	_ = interceptSizeExemptScanBudget(ic)
 	taintCache := &interceptTaintConfigCache{}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		ingressReq := r
+		taintIngress := captureHTTPTaintIngress(r)
 		r = ic.Proxy.withReceiptEvidence(r)
 		// Registered first so it runs last; see responseExposureHolds.
 		exposureHolds := &responseExposureHolds{}
@@ -713,7 +713,7 @@ func newInterceptHandler(
 		requestContext := *ic
 		ic := &requestContext
 		ic.taintConfigCache = taintCache
-		ic.taintIngressReq = ingressReq
+		ic.taintIngress = taintIngress
 		ic.receiptHeader = w.Header()
 		w = ic.Proxy.withAdaptiveRefusal(w, adaptiveRefusalOptions{config: ic.Config, agent: ic.Agent, clientIP: ic.ClientIP, auth: ic.ActorAuth, host: func() string { return ic.TargetHost }, transport: "intercept", level: func() int { return interceptEscalationLevel(ic) }})
 		if ic.Proxy != nil {

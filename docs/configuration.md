@@ -4755,16 +4755,19 @@ Configured overrides accept risk only within their matching scope and expiry (fo
 | `scope` | `action` (requires `action_match`, optional `source_match`) or `source` (requires `source_match`, optional `action_match`). |
 | `source_match` | Glob over the URL/domain that originated the taint. Required for `scope: source`; optional additional filter for `scope: action`. |
 | `action_match` | Glob over the path or tool-arg being attempted (for HTTP, `<class>:<method>:<scheme>://<host><path-and-query>`). Required for `scope: action`; optional additional filter for `scope: source`. |
-| `after_hostile` | Defaults to false. Set to true only with `scope: action`, a literal `action_match` without `*`, an empty `source_match`, no `graphql`/`json_fields` body constraints, and an expiry. |
+| `after_hostile` | Defaults to false. Set to true only with `scope: action`, a literal `action_match` without `*`, an empty `source_match`, no body constraints, and an expiry. |
 | `graphql` | Optional HTTP-only body predicate with `operation_types` (`query`, `mutation`, `subscription`). Matches only when the request has `Content-Type: application/json` (UTF-8), a complete decodable body within `request_body_scanning.max_body_bytes`, valid GraphQL-over-HTTP JSON (single or batch) with at least one extracted operation, no opaque/APQ entries, and every extracted operation's type is listed in `operation_types`. With a query-only allowlist, a mutation anywhere in a document or batch prevents a match. |
 | `json_fields` | Optional HTTP-only map of top-level JSON field names to exact allowed string values (for example, `channel: ["D0123456789"]`). Matches only when the body is a single valid UTF-8 JSON object without duplicate keys or case aliases of a configured field, without trailers or HTTP method-override headers, and every listed field is present as a string matching one of its allowed values. |
+| `form_fields` | Optional HTTP-only map of nonempty string field names to lists of nonempty, exact, case-sensitive string values. Configured fields must not alias each other or the reserved method-override field. Requires `scope: action` and `action_match`. Omit `graphql` and `json_fields` and leave `after_hostile` unset or false. |
 | `expires_at` | RFC3339 timestamp. After this instant the override is ignored. |
 | `granted_by` | Free-text owner attribution. Appears in receipts. |
 | `reason` | Free-text justification. Appears in receipts. |
 
-`graphql` and `json_fields` apply only to HTTP forward and TLS-intercepted requests (including pre-send rechecks). They never match MCP tool calls, non-JSON bodies, undecodable `Content-Encoding`, unbuffered/oversized bodies, or requests carrying trailers or method-override headers. Widening or removing a body constraint on reload emits a `taint.trust_overrides` reload downgrade warning.
+Body predicates apply only to forward HTTP and TLS-intercepted HTTPS requests, including pre-send rechecks. They require a complete body within `request_body_scanning.max_body_bytes` (5 MiB by default), before and after any gzip or deflate decoding. Requests carrying trailers or method-override headers are ineligible. Widening or removing a body constraint, changing its type, or extending an override's expiry emits a `taint.trust_overrides` reload downgrade warning.
 
-Example: allow read-only GraphQL queries and replies pinned to one chat channel on a headless proxy while keeping `taint.policy: balanced`:
+`form_fields` requires a queryless request with one `Content-Type: application/x-www-form-urlencoded` header. The charset may be omitted or specified once as UTF-8. Each pair must have a nonempty key and an `=` separator, and both the key and value must decode as valid UTF-8. Each configured key must occur once with an allowed value. Additional fields are allowed if no decoded keys repeat or differ only in case, and none overlap a configured field or `_method`. A raw semicolon anywhere in the body, a decoded NUL in a key, an `_method` header or body field, or a field name overlapping a configured field prevents a form match. Pipelock checks for case variants, names with spaces or dots that map to underscores, and overlapping bracket paths, including names wrapped in brackets, split by a stray closing bracket, or separated by text between bracket groups. Confirm that the destination uses the same decoded fields and values before adding an override.
+
+These overrides allow read-only GraphQL queries, replies pinned to one chat channel, or requests for one OAuth grant type while keeping `taint.policy: balanced`.
 
 ```yaml
 taint:
@@ -4783,6 +4786,13 @@ taint:
       expires_at: "2027-06-01T00:00:00Z"
       granted_by: "operator"
       reason: "Replies pinned to one operator DM channel"
+    - scope: action
+      action_match: "publish:post:https://api.vendor.example/oauth/token"
+      form_fields:
+        grant_type: ["refresh_token"]
+      expires_at: "2027-06-01T00:00:00Z"
+      granted_by: "operator"
+      reason: "Refresh the service session after untrusted reads"
 ```
 
 Overrides are additive and never *remove* taint. Config-file overrides change the taint decision result to `allow` for the matching source or action while the session remains tainted. Receipts reflect that through `taint_decision_reason: "taint_trust_override"`. `authority_kind` continues to report the authority tier that backed the action (`user_broad`, `user_exact`, `operator_override`, and so on), not a synthetic `trust-override` value.

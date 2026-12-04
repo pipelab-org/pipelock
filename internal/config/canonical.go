@@ -339,6 +339,7 @@ func (c *Config) policySemanticView() canonicalPolicyView {
 	view.Taint.ExternalMCPServers = sortedCopy(view.Taint.ExternalMCPServers)
 	view.Taint.TrustedMCPServers = sortedCopy(view.Taint.TrustedMCPServers)
 	view.Taint.MCPHTTPEndpoints = canonicalMCPHTTPEndpointSet(view.Taint.MCPHTTPEndpoints)
+	view.Taint.TrustOverrides = canonicalTaintTrustOverrides(view.Taint.TrustOverrides)
 	view.A2AScanning.TrustedAgentCardKeys = canonicalA2ATrustedCardKeys(view.A2AScanning.TrustedAgentCardKeys)
 	view.ResponseScanning.ExemptDomains = canonicalHostSet(view.ResponseScanning.ExemptDomains)
 	view.ResponseScanning.SizeExemptDomains = canonicalHostSet(view.ResponseScanning.SizeExemptDomains)
@@ -662,6 +663,22 @@ func canonicalRedactionProviders(enabled bool, providers map[string]redact.Provi
 		out[name] = cpy
 	}
 	return out
+}
+
+// canonicalTaintTrustOverrides sorts form values on a private copy because
+// their order has no effect on matching. JSON marshaling orders the map keys.
+func canonicalTaintTrustOverrides(overrides []TaintTrustOverride) []TaintTrustOverride {
+	if !slices.ContainsFunc(overrides, func(o TaintTrustOverride) bool { return len(o.FormFields) > 0 }) {
+		return overrides
+	}
+	canonical := slices.Clone(overrides)
+	for i, override := range overrides {
+		canonical[i].FormFields = cloneTaintOverrideFields(override.FormFields)
+		for _, values := range canonical[i].FormFields {
+			slices.Sort(values)
+		}
+	}
+	return canonical
 }
 
 // sortedCopy returns a sorted copy of s. Nil in, nil out so that an

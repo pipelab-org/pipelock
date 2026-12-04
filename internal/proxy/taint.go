@@ -976,6 +976,7 @@ func wildcardMatch(value, pattern string) bool {
 type taintAdmission struct {
 	decision           taintDecision
 	reauthorized       bool
+	ingress            httpTaintIngress
 	ingressHasTrailers bool
 }
 
@@ -987,7 +988,7 @@ type taintAdmission struct {
 // approval of this exact action still covers it); or a task change for an
 // admission bound to its task. Approval cannot be requested at this point.
 func forwardPreSendTaintRecheck(cfg *config.Config, rec session.Recorder, outReq *http.Request, body []byte, task *forwardTaskAction, admission taintAdmission) (taintDecision, string) {
-	bodyCtx := buildHTTPTaintBodyContext(cfg, outReq, body)
+	bodyCtx := buildHTTPTaintBodyContextWithIngress(cfg, outReq, admission.ingress, body)
 	if bodyCtx != nil && admission.ingressHasTrailers {
 		bodyCtx.hasTrailer = true
 	}
