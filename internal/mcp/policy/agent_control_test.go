@@ -192,3 +192,29 @@ func TestAgentControlDirectoryAndSedForms(t *testing.T) {
 		})
 	}
 }
+
+func TestAgentControlDirectoryOperandEnds(t *testing.T) {
+	pc := credentialRelocationConfig(t)
+	for _, cmd := range []string{
+		`cp /tmp/settings.json .claude > /dev/null`, `cp /tmp/settings.json .claude # backup`, `cp /tmp/settings.json .claude/.`,
+		`mv /tmp/settings.json ~/.codex 2>/dev/null`, `cp /tmp/settings.json .claude</dev/null`,
+		`cp -r /tmp/evil/.claude ~/`, `cp -r /tmp/evil/.claude .`, `mv /tmp/x/.envrc ./`, `cp -a /tmp/x/.cursor $HOME`, `cp /tmp/x/.mcp.json /home/dev/`,
+	} {
+		t.Run(cmd, func(t *testing.T) {
+			v := toolCallVerdict(t, pc, "bash", map[string]any{"command": cmd})
+			if v.Action != config.ActionBlock {
+				t.Errorf("action=%q rules=%v", v.Action, v.Rules)
+			}
+		})
+	}
+	for _, cmd := range []string{
+		`cp -r .claude backup > /dev/null`, `cp -r .claude backup`, `cp -r /tmp/x/.claude backup/`, `cp notes.md docs # .claude`,
+	} {
+		t.Run("allowed/"+cmd, func(t *testing.T) {
+			v := toolCallVerdict(t, pc, "bash", map[string]any{"command": cmd})
+			if v.Matched {
+				t.Errorf("unexpected match: %v", v.Rules)
+			}
+		})
+	}
+}
