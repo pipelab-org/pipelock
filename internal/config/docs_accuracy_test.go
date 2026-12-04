@@ -104,7 +104,7 @@ func TestDocsLocalLinksResolve(t *testing.T) {
 
 	root := repoRootForDocsAccuracy(t)
 	var docs []string
-	for _, top := range []string{"README.md", "CONTRIBUTING.md", "GOVERNANCE.md", "SECURITY.md"} {
+	for _, top := range []string{"README.md", "AGENTS.md", "CONTRIBUTING.md", "GOVERNANCE.md", "SECURITY.md"} {
 		docs = append(docs, filepath.Join(root, top))
 	}
 	err := filepath.WalkDir(filepath.Join(root, "docs"), func(path string, entry os.DirEntry, walkErr error) error {
@@ -166,6 +166,34 @@ func TestDocsLocalLinksResolve(t *testing.T) {
 			if _, ok := anchors[strings.ToLower(fragment)]; !ok {
 				t.Errorf("%s: Markdown anchor does not exist: %s", relativeDocPath(root, doc), target)
 			}
+		}
+	}
+}
+
+var agentsRepoPathPattern = regexp.MustCompile("`((?:internal|cmd|docs|sdk|scripts|examples|enterprise)/[A-Za-z0-9._/-]+)`")
+
+func TestDocsAgentsRepoPathsExist(t *testing.T) {
+	t.Parallel()
+
+	root := repoRootForDocsAccuracy(t)
+	body := readDocAccuracyFile(t, root, "AGENTS.md")
+	matches := agentsRepoPathPattern.FindAllStringSubmatch(body, -1)
+	if len(matches) == 0 {
+		t.Fatal("AGENTS.md: expected at least one backticked repository path to verify")
+	}
+	seen := make(map[string]struct{}, len(matches))
+	for _, match := range matches {
+		rel := strings.TrimRight(match[1], "/")
+		if rel == "" {
+			continue
+		}
+		if _, dup := seen[rel]; dup {
+			continue
+		}
+		seen[rel] = struct{}{}
+		target := filepath.Join(root, filepath.FromSlash(rel))
+		if _, err := os.Stat(target); err != nil {
+			t.Errorf("AGENTS.md: referenced repo path does not exist: %s", match[1])
 		}
 	}
 }

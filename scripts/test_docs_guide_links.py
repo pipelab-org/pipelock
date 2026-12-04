@@ -35,7 +35,7 @@ class DocsGuideLinksTest(unittest.TestCase):
             (self.root / directory).mkdir(parents=True, exist_ok=True)
         for source in ("scripts/docs-check.sh", "examples/check_guide_links.py"):
             shutil.copyfile(ROOT / source, self.root / source)
-        for name in ("README.md", "CLAUDE.md", "CONTRIBUTING.md", "GOVERNANCE.md", "SECURITY.md"):
+        for name in ("README.md", "AGENTS.md", "CLAUDE.md", "CONTRIBUTING.md", "GOVERNANCE.md", "SECURITY.md"):
             (self.root / name).write_text("", encoding="utf-8")
         for name in (
             "guides/deployment-recipes.md", "guides/health.md", "guides/conductor.md", "guides/conductor-operator-runbook.md",
@@ -104,6 +104,12 @@ class DocsGuideLinksTest(unittest.TestCase):
 
     def test_existing_stale_claim_check_still_fails(self):
         (self.root / "README.md").write_text("143 attack cases\n", encoding="utf-8")
+        result = self.run_gate()
+        self.assert_failure(result)
+        self.assertIn("docs-check: failed: found stale gauntlet corpus count", result.stdout)
+
+    def test_stale_claim_in_agents_md_fails(self):
+        (self.root / "AGENTS.md").write_text("143 attack cases\n", encoding="utf-8")
         result = self.run_gate()
         self.assert_failure(result)
         self.assertIn("docs-check: failed: found stale gauntlet corpus count", result.stdout)
