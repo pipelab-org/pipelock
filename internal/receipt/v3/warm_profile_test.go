@@ -161,142 +161,159 @@ func TestReceipt100kWorkloadShape(t *testing.T) {
 	}
 }
 
-func TestDR482DecisionDifferentialAndCancellation(t *testing.T) {
+// The DR-482 decision differential is split into one top-level test per rule
+// set and per check so each stays well inside the race-build per-test ceiling.
+func TestDR482DecisionDifferentialDefault(t *testing.T) {
+	runDR482DecisionDifferential(t, nil)
+}
+
+func TestDR482DecisionDifferentialHealthcare(t *testing.T) {
+	runDR482DecisionDifferential(t, testrules.MergeHealthcare)
+}
+
+func TestDR482DecisionMidScanCancelDefault(t *testing.T) {
+	runDR482DecisionMidScanCancel(t, "default", nil)
+}
+
+func TestDR482DecisionMidScanCancelHealthcare(t *testing.T) {
+	runDR482DecisionMidScanCancel(t, "healthcare-phi-pii", testrules.MergeHealthcare)
+}
+
+func dr482DecisionSetup(t *testing.T, load func(testing.TB, *config.Config)) (Action, *scanner.Scanner) {
+	t.Helper()
 	var baseAction Action
 	if err := json.Unmarshal(decisionContentFixture(t), &baseAction); err != nil {
 		t.Fatal(err)
 	}
+	cfg := cleanBenchConfig(t, load)
+	sc := scanner.MustNew(cfg)
+	t.Cleanup(sc.Close)
+	return baseAction, sc
+}
+
+func runDR482DecisionDifferential(t *testing.T, load func(testing.TB, *config.Config)) {
+	baseAction, sc := dr482DecisionSetup(t, load)
 	phone := "(212) 867-5309"
 	b64Phone := base64.StdEncoding.EncodeToString([]byte(" " + phone + " "))
 	dea := "AB1234567"
 	ghp := "ghp_" + strings.Repeat("c", 36)
 
-	for _, tc := range []struct {
-		name string
-		load func(testing.TB, *config.Config)
-	}{
-		{name: "default"},
-		{name: "healthcare-phi-pii", load: testrules.MergeHealthcare},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			cfg := cleanBenchConfig(t, tc.load)
-			sc := scanner.MustNew(cfg)
-			t.Cleanup(sc.Close)
+	cached, err := receiptcontent.NewCachedDetector(sc.ScanTextForReceiptDLP, receiptcontent.DefaultCleanCacheEntries)
+	if err != nil {
+		t.Fatal(err)
+	}
 
-			cached, err := receiptcontent.NewCachedDetector(sc.ScanTextForReceiptDLP, receiptcontent.DefaultCleanCacheEntries)
+	actions := []struct {
+		name   string
+		mutate func(a *Action)
+	}{
+		{name: "clean-warm-1", mutate: func(a *Action) { a.RequestID = "1001" }},
+		{name: "clean-warm-2", mutate: func(a *Action) { a.RequestID = "1002" }},
+		{name: "split-ghp-reqid", mutate: func(a *Action) {
+			a.RequestID = ghp[:12]
+			a.Target = ghp[12:26]
+			a.Pattern = ghp[26:]
+		}},
+		{name: "split-b64-phone-reqid", mutate: func(a *Action) {
+			a.RequestID = b64Phone[:len(b64Phone)/2]
+			a.Target = b64Phone[len(b64Phone)/2:]
+		}},
+		{name: "split-dea-reqid", mutate: func(a *Action) {
+			a.RequestID = " " + dea[:4]
+			a.Target = dea[4:] + " "
+		}},
+		{name: "clean-after-dirty", mutate: func(a *Action) { a.RequestID = "1003" }},
+	}
+
+	for _, ac := range actions {
+		t.Run(ac.name, func(t *testing.T) {
+			a := baseAction
+			a.ActionID = receipt.NewActionID()
+			ac.mutate(&a)
+			detail, err := encodeWriterJSON(a)
 			if err != nil {
 				t.Fatal(err)
 			}
-
-			actions := []struct {
-				name   string
-				mutate func(a *Action)
-			}{
-				{name: "clean-warm-1", mutate: func(a *Action) { a.RequestID = "1001" }},
-				{name: "clean-warm-2", mutate: func(a *Action) { a.RequestID = "1002" }},
-				{name: "split-ghp-reqid", mutate: func(a *Action) {
-					a.RequestID = ghp[:12]
-					a.Target = ghp[12:26]
-					a.Pattern = ghp[26:]
-				}},
-				{name: "split-b64-phone-reqid", mutate: func(a *Action) {
-					a.RequestID = b64Phone[:len(b64Phone)/2]
-					a.Target = b64Phone[len(b64Phone)/2:]
-				}},
-				{name: "split-dea-reqid", mutate: func(a *Action) {
-					a.RequestID = " " + dea[:4]
-					a.Target = dea[4:] + " "
-				}},
-				{name: "clean-after-dirty", mutate: func(a *Action) { a.RequestID = "1003" }},
+			proj, err := actionProjection.Project(detail)
+			if err != nil {
+				t.Fatal(err)
 			}
+			wantRep, wantErr := receiptcontent.Scan(t.Context(), sc.ScanTextForReceiptDLP, proj)
 
-			for _, ac := range actions {
-				t.Run(ac.name, func(t *testing.T) {
-					a := baseAction
-					a.ActionID = receipt.NewActionID()
-					ac.mutate(&a)
-					detail, err := encodeWriterJSON(a)
-					if err != nil {
-						t.Fatal(err)
-					}
-					proj, err := actionProjection.Project(detail)
-					if err != nil {
-						t.Fatal(err)
-					}
-					wantRep, wantErr := receiptcontent.Scan(t.Context(), sc.ScanTextForReceiptDLP, proj)
+			ctx, release := scanner.WithSharedDecodes(t.Context())
+			gotRep, gotErr := cached.Scan(ctx, proj)
+			release()
 
-					ctx, release := scanner.WithSharedDecodes(t.Context())
-					gotRep, gotErr := cached.Scan(ctx, proj)
-					release()
-
-					if (gotErr != nil) != (wantErr != nil) {
-						t.Fatalf("err mismatch: got %v, want %v", gotErr, wantErr)
-					}
-					if !reflect.DeepEqual(gotRep, wantRep) {
-						t.Fatalf("report mismatch:\ngot  = %+v\nwant = %+v", gotRep, wantRep)
-					}
-				})
+			if (gotErr != nil) != (wantErr != nil) {
+				t.Fatalf("err mismatch: got %v, want %v", gotErr, wantErr)
 			}
-
-			// Warm end-to-end WriteAction + mid-scan cancellation check.
-			t.Run("mid-scan-cancel-stays-incomplete", func(t *testing.T) {
-				ctx, cancel := context.WithCancel(t.Context())
-				defer cancel()
-				var armed bool
-				var calls int
-				localCached, err := receiptcontent.NewCachedDetector(func(c context.Context, text string) scanner.TextDLPResult {
-					if armed {
-						calls++
-						if calls == 25 {
-							cancel()
-						}
-					}
-					return sc.ScanTextForReceiptDLP(c, text)
-				}, receiptcontent.DefaultCleanCacheEntries)
-				if err != nil {
-					t.Fatal(err)
-				}
-				opts := writerTestOptions(t.TempDir())
-				opts.Coverage.ContentScan = true
-				opts.CleanCache = localCached
-				writer, err := openStreamWriter(t.Context(), opts, localWriterStorage())
-				if err != nil {
-					t.Fatal(err)
-				}
-				t.Cleanup(func() { _ = writer.Close(context.Background(), nil) })
-				policy := CapturePolicy(opts.PolicyHash)
-
-				// Warm one clean receipt first.
-				w := baseAction
-				w.ActionID = receipt.NewActionID()
-				w.RequestID = "warm-c0"
-				t0 := time.Now()
-				if err := writer.WriteAction(t.Context(), w, policy); err != nil {
-					t.Fatalf("warm WriteAction failed: %v", err)
-				}
-				// Measure one warm clean receipt too (reports race-mode steady latency).
-				w2 := baseAction
-				w2.ActionID = receipt.NewActionID()
-				w2.RequestID = "warm-c1"
-				t1 := time.Now()
-				if err := writer.WriteAction(t.Context(), w2, policy); err != nil {
-					t.Fatalf("second warm WriteAction failed: %v", err)
-				}
-				t.Logf("[%s] cold WriteAction=%v, warm WriteAction=%v", tc.name, t1.Sub(t0), time.Since(t1))
-
-				// Arm mid-scan cancellation on the 25th miss.
-				calls = 0
-				armed = true
-				w3 := baseAction
-				w3.ActionID = receipt.NewActionID()
-				w3.RequestID = "cancel-c2"
-				err = writer.WriteAction(ctx, w3, policy)
-				if !errors.Is(err, scanner.ErrTextDLPIncomplete) {
-					t.Fatalf("canceled WriteAction err = %v, want ErrTextDLPIncomplete", err)
-				}
-			})
+			if !reflect.DeepEqual(gotRep, wantRep) {
+				t.Fatalf("report mismatch:\ngot  = %+v\nwant = %+v", gotRep, wantRep)
+			}
 		})
 	}
+}
+
+func runDR482DecisionMidScanCancel(t *testing.T, name string, load func(testing.TB, *config.Config)) {
+	baseAction, sc := dr482DecisionSetup(t, load)
+
+	// Warm end-to-end WriteAction + mid-scan cancellation check.
+	t.Run("mid-scan-cancel-stays-incomplete", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		var armed bool
+		var calls int
+		localCached, err := receiptcontent.NewCachedDetector(func(c context.Context, text string) scanner.TextDLPResult {
+			if armed {
+				calls++
+				if calls == 25 {
+					cancel()
+				}
+			}
+			return sc.ScanTextForReceiptDLP(c, text)
+		}, receiptcontent.DefaultCleanCacheEntries)
+		if err != nil {
+			t.Fatal(err)
+		}
+		opts := writerTestOptions(t.TempDir())
+		opts.Coverage.ContentScan = true
+		opts.CleanCache = localCached
+		writer, err := openStreamWriter(t.Context(), opts, localWriterStorage())
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = writer.Close(context.Background(), nil) })
+		policy := CapturePolicy(opts.PolicyHash)
+
+		// Warm one clean receipt first.
+		w := baseAction
+		w.ActionID = receipt.NewActionID()
+		w.RequestID = "warm-c0"
+		t0 := time.Now()
+		if err := writer.WriteAction(t.Context(), w, policy); err != nil {
+			t.Fatalf("warm WriteAction failed: %v", err)
+		}
+		// Measure one warm clean receipt too (reports race-mode steady latency).
+		w2 := baseAction
+		w2.ActionID = receipt.NewActionID()
+		w2.RequestID = "warm-c1"
+		t1 := time.Now()
+		if err := writer.WriteAction(t.Context(), w2, policy); err != nil {
+			t.Fatalf("second warm WriteAction failed: %v", err)
+		}
+		t.Logf("[%s] cold WriteAction=%v, warm WriteAction=%v", name, t1.Sub(t0), time.Since(t1))
+
+		// Arm mid-scan cancellation on the 25th miss.
+		calls = 0
+		armed = true
+		w3 := baseAction
+		w3.ActionID = receipt.NewActionID()
+		w3.RequestID = "cancel-c2"
+		err = writer.WriteAction(ctx, w3, policy)
+		if !errors.Is(err, scanner.ErrTextDLPIncomplete) {
+			t.Fatalf("canceled WriteAction err = %v, want ErrTextDLPIncomplete", err)
+		}
+	})
 }
 
 func BenchmarkWarmSteadyStateContentScan(b *testing.B) {
