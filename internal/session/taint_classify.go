@@ -1360,17 +1360,21 @@ func preferRefs(primary, fallback []string) []string {
 // with a method argument instead of the tool name. Method values follow
 // github/github-mcp-server at tree 0f01201313c2858dd127010aa04262747054463c:
 // discussion_comment_write (README "Discussions": add, reply and update post
-// comment text) and pull_request_review_write (pkg/github/pullrequests.go:
-// create can submit a review with an event, submit_pending publishes one).
-// Only a top-level, case-sensitive published method qualifies; delete and
-// thread-resolution methods keep their existing classification.
+// comment text; the discussions toolset is not on the default manifest) and
+// pull_request_review_write (pkg/github/pullrequests.go, default pull_requests
+// toolset via pullRequestsConsolidatedRule). create and submit_pending publish
+// a review. delete_pending, resolve_thread and unresolve_thread call
+// DeletePendingPullRequestReview and ResolveReviewThread and are public
+// mutations on that same default tool. Only a top-level, case-sensitive
+// published method qualifies. Discussion methods other than add, reply and
+// update stay outside this pin because that toolset is opt-in.
 func publishesThroughMethod(name, argsJSON string) bool {
 	var methods []string
 	switch strings.Join(splitArgumentKey(mcpToolOperationName(name)), "_") {
 	case "discussion_comment_write":
 		methods = []string{"add", "reply", "update"}
 	case "pull_request_review_write":
-		methods = []string{"create", "submit_pending"}
+		methods = []string{"create", "submit_pending", "delete_pending", "resolve_thread", "unresolve_thread"}
 	default:
 		return false
 	}

@@ -284,8 +284,9 @@ func TestPublicationMethodTools(t *testing.T) {
 		{"discussion_comment_write", `{"method":"mark_answer","commentNodeID":"n"}`, false},
 		{"discussion_comment_write", `{"method":"Reply","body":"x"}`, false},
 		{"discussion_comment_write", `{"body":"x"}`, false},
-		{"pull_request_review_write", `{"method":"resolve_thread","threadId":"t"}`, false},
-		{"pull_request_review_write", `{"method":"delete_pending"}`, false},
+		{"pull_request_review_write", `{"method":"delete_pending"}`, true},
+		{"pull_request_review_write", `{"method":"resolve_thread","threadId":"t"}`, true},
+		{"pull_request_review_write", `{"method":"unresolve_thread","threadId":"t"}`, true},
 		{"pull_request_review_write", `not json`, false},
 	}
 	for _, tc := range cases {
