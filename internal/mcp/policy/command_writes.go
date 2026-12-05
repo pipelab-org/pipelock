@@ -317,6 +317,9 @@ type cwWalker struct {
 	// stdin is the text a heredoc or here-string feeds the command being
 	// walked, nil when its standard input is a pipe, a file or inherited.
 	stdin *cwStdin
+	// homeOverflow reports a HOME assigned more values than the walker
+	// keeps, so home-relative targets cannot be resolved.
+	homeOverflow bool
 }
 
 // cwStdin is the text a statement feeds a command's standard input.
@@ -388,7 +391,12 @@ func (w *cwWalker) addSingle(list *[]string, target string, tree bool) {
 	if w.cwd != "" && !path.IsAbs(target) && !strings.HasPrefix(target, "~") && !strings.HasPrefix(target, "$") && !isWindowsAbs(target) {
 		spellings = append(spellings, path.Join(w.cwd, target))
 	}
-	// A home-relative target follows a HOME the text assigned.
+	// A home-relative target follows a HOME the text assigned. Past the
+	// value cap, a home-relative target names a file the text cannot show.
+	if w.homeOverflow && (strings.HasPrefix(target, "~") || strings.HasPrefix(target, "$HOME")) {
+		w.partial = true
+		w.opaqueTargets = true
+	}
 	for _, home := range w.vars["HOME"] {
 		for _, pre := range []string{"~", "$HOME"} {
 			if rest, ok := strings.CutPrefix(target, pre); ok && (rest == "" || rest[0] == '/') {
@@ -505,8 +513,29 @@ func (w *cwWalker) recordVar(name, val string) {
 	if w.vars == nil {
 		w.vars = make(map[string][]string)
 	}
-	if len(w.vars[name]) < maxRecordedVarValues && !containsString(w.vars[name], val) {
-		w.vars[name] = append(w.vars[name], val)
+	if containsString(w.vars[name], val) {
+		return
+	}
+	if len(w.vars[name]) >= maxRecordedVarValues {
+		// A value past the cap is not followed where the variable is used;
+		// read it as a possible target instead of dropping it.
+		w.partial = true
+		if name == "HOME" {
+			w.homeOverflow = true
+		}
+		w.possibly(val)
+		w.scriptWords(val)
+		return
+	}
+	w.vars[name] = append(w.vars[name], val)
+}
+
+// noteHomeAssignment records HOME=value given as a command prefix, an env
+// argument or a sudo-style assignment word: a shell the command starts
+// expands ~ and $HOME through it.
+func (w *cwWalker) noteHomeAssignment(word string) {
+	if name, val, ok := strings.Cut(word, "="); ok && name == "HOME" {
+		w.recordVar("HOME", val)
 	}
 }
 
@@ -908,9 +937,10 @@ func (w *cwWalker) walkAssign(a *syntax.Assign, perCommand bool, depth int) {
 		if !perCommand && name != "" && !v.dynamic && v.val != "" {
 			w.recordVar(name, v.val)
 		}
-		if !perCommand && name == "HOME" && v.dynamic {
-			// A HOME the text sets at run time still moves ~ and $HOME; keep
-			// its written form so home-relative targets read through it.
+		if name == "HOME" && (perCommand || v.dynamic) {
+			// A HOME set for one command reaches the shells it starts, and
+			// one set at run time keeps its written form; home-relative
+			// targets read through both.
 			w.recordVar(name, v.val)
 			for _, pv := range v.possibleVals {
 				w.recordVar(name, pv)
@@ -1907,6 +1937,7 @@ func (w *cwWalker) commandWordsWithPipe(wordVals, pipedFrom []cwWordVal, depth i
 	pipedStrs := cwWordStrings(pipedFrom)
 	for len(wordVals) > 0 {
 		if isAssignment(wordVals[0].val) {
+			w.noteHomeAssignment(wordVals[0].val)
 			_, value, _ := strings.Cut(wordVals[0].val, "=")
 			w.possibly(value)
 			w.scriptWords(value)
@@ -2500,6 +2531,13 @@ func (w *cwWalker) unwrapWords(wordVals []cwWordVal, pipedFrom []string, depth i
 	name := cwCommandName(wordVals[0].val)
 	argVals := wordVals[1:]
 	args := cwWordStrings(argVals)
+	// Wrappers such as sudo and env take NAME=value words that set HOME for
+	// the command they run; their option readers skip those words.
+	for _, a := range args {
+		if isAssignment(a) {
+			w.noteHomeAssignment(a)
+		}
+	}
 	sliceFrom := func(rest []string) []cwWordVal {
 		if len(rest) == 0 {
 			return nil
@@ -2986,6 +3024,7 @@ func (w *cwWalker) env(args []string, depth int) ([]string, bool) {
 				}
 			}
 		case isAssignment(a):
+			w.noteHomeAssignment(a)
 		default:
 			return args[i:], false
 		}

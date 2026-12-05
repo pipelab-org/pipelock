@@ -694,12 +694,23 @@ func TestCommandWriteTargetsSecurityAndReviewFixes(t *testing.T) {
 			`export HOME=$PWD/.claude; cp payload ~/settings.json`,
 			`declare HOME=.claude; cp payload ~/settings.json`,
 			`HOME=/work/.claude; cp payload ~`,
+			`HOME=.claude/subdir bash -c 'cp payload ~/../settings.json'`,
+			`env HOME=.claude/subdir bash -c 'cp payload ~/../settings.json'`,
+			`HOME=.claude/subdir bash <<<'cp payload ~/../settings.json'`,
+			`sudo HOME=.claude bash -c 'cp payload ~/settings.json'`,
 		} {
 			t.Run(cmd, func(t *testing.T) {
 				assertShellBlockedBy(t, pcWarn, cmd, ruleAgentControlCmd)
 			})
 		}
 		assertShellUnmatched(t, pcStrict, `HOME=/tmp/h; echo x > ~/notes.txt`)
+		// A value past the per-variable cap is read as a possible target.
+		assertShellBlockedBy(t, pcStrict,
+			`HOME=a; HOME=b; HOME=c; HOME=d; HOME=e; HOME=f; HOME=g; HOME=h; HOME=.claude/subdir; cp payload ~/../settings.json`,
+			incompletePairCheckRule)
+		assertShellBlockedBy(t, pcStrict,
+			`set -- a b c; set -- d e f; set -- g h i; set -- .envrc; cp payload "$@"`,
+			incompletePairCheckRule)
 	})
 
 	t.Run("a syntax error later does not hide an earlier write", func(t *testing.T) {
