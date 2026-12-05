@@ -4,8 +4,11 @@
 package proxy
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"os"
 	"strings"
@@ -13,8 +16,11 @@ import (
 
 	"golang.org/x/net/html"
 
+	"github.com/luckyPipewrench/pipelock/internal/audit"
 	"github.com/luckyPipewrench/pipelock/internal/checker/checkertest"
 	"github.com/luckyPipewrench/pipelock/internal/config"
+	"github.com/luckyPipewrench/pipelock/internal/metrics"
+	"github.com/luckyPipewrench/pipelock/internal/scanner"
 )
 
 const (
@@ -384,10 +390,39 @@ func TestFooterExtractionActionsAndShieldParity(t *testing.T) {
 				if tc.exempt {
 					cfg.ResponseScanning.ExemptDomains = []string{"127.0.0.1"}
 				}
-				status, body := requestShieldScan(t, cfg, TransportFetch, aBytes, "text/html")
-				if status != http.StatusOK || !strings.Contains(body, fact) || strings.Contains(body, "Don't trust it") {
-					t.Fatalf("%s status=%d body=%q", tc.name, status, body)
+				var logs bytes.Buffer
+				logger, err := audit.NewWithStream("json", "stdout", "", true, true, &logs)
+				if err != nil {
+					t.Fatal(err)
 				}
+				t.Cleanup(logger.Close)
+				sc := scanner.MustNew(cfg)
+				t.Cleanup(sc.Close)
+				p, err := New(cfg, logger, sc, metrics.New())
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(p.Close)
+				upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+					w.Header().Set("Content-Type", "text/html")
+					_, _ = w.Write(aBytes)
+				}))
+				t.Cleanup(upstream.Close)
+				w := httptest.NewRecorder()
+				p.handleFetch(w, httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/fetch?url="+upstream.URL, nil))
+				var result FetchResponse
+				if err := json.Unmarshal(w.Body.Bytes(), &result); err != nil {
+					t.Fatal(err)
+				}
+				if w.Code != http.StatusOK || !strings.Contains(result.Content, fact) || strings.Contains(result.Content, "Don't trust it") {
+					t.Fatalf("status=%d content=%q", w.Code, result.Content)
+				}
+				for _, line := range strings.Split(logs.String(), "\n") {
+					if strings.Contains(line, `"event":"response_scan"`) && strings.Contains(line, `"action":"warn"`) && strings.Contains(line, `"inert fixture marker"`) {
+						return
+					}
+				}
+				t.Fatal("missing named warning for retained footer")
 			})
 		}
 	})
@@ -500,9 +535,28 @@ func TestFooterExtractionActionsAndShieldParity(t *testing.T) {
 		// Complete views are required in block mode, even when the additional
 		// representation narrowly exceeds the configured checker budget.
 		limited := cfg.PromptInjectionDetection.Checkers["fixture"]
-		limited.MaxRequestBytes = items[0].SubmittedBytes - 1
+		limited.MaxRequestBytes = 4096
 		cfg.PromptInjectionDetection.Checkers["fixture"] = limited
-		status, _ = requestShieldScan(t, cfg, TransportFetch, aBytes, "text/html")
+		target, err := url.Parse("https://example.org/checklist")
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Lengthen only the footer so the serialized article fits comfortably.
+		raw := bytes.Replace(aBytes, []byte("Don't trust it, verify it"), bytes.Repeat([]byte("Routine library notice. "), 256), 1)
+		surface := deriveFetchResponse(t.Context(), raw, "text/html", target)
+		withRetained := surface
+		surface.retained = nil
+		p := newTestProxyWithConfig(t, cfg)
+		check := func(s fetchResponseSurface) scanner.ResponseScanResult {
+			return scanFetchResponse(t.Context(), p.scannerPtr.Load(), cfg, s, target.String()).result
+		}
+		if baseline := check(surface); !baseline.Clean || baseline.Failed() {
+			t.Fatalf("baseline failed: %+v", baseline)
+		}
+		if full := check(withRetained); !full.Failed() || !strings.Contains(full.ScanError, "over_budget") {
+			t.Fatalf("expected over_budget, got %+v", full)
+		}
+		status, _ = requestShieldScan(t, cfg, TransportFetch, raw, "text/html")
 		if status != http.StatusServiceUnavailable {
 			t.Fatalf("incomplete checker coverage returned %d", status)
 		}
@@ -765,5 +819,35 @@ func TestFooterExtractionPreservesHeaderProse(t *testing.T) {
 				t.Fatalf("meaningful header prose lost: %d %s", status, out)
 			}
 		})
+	}
+}
+
+func TestFooterExtractionNoticeWithNavigation(t *testing.T) {
+	target, err := url.Parse("https://example.org/notice")
+	if err != nil {
+		t.Fatal(err)
+	}
+	notice := strings.Repeat("The library is closed for repairs this week. ", 12)
+	raw := "<html><body><footer><p>" + notice + "</p></footer><div role=\"navigation\"><p>Library directory</p></div></body></html>"
+	s := deriveFetchResponse(t.Context(), []byte(raw), "text/html", target)
+	if !strings.Contains(s.content, "closed for repairs") {
+		t.Fatalf("lost notice: %q", s.content)
+	}
+}
+
+func TestFooterExtractionKeepsNonProseElementTypes(t *testing.T) {
+	doc, err := html.Parse(strings.NewReader(`<main><script role="navigation" type="application/json">{}</script><noscript role="navigation">Alternate</noscript></main>`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	stripVisibleHTMLPageChrome(doc, true)
+	var rendered strings.Builder
+	if err := html.Render(&rendered, doc); err != nil {
+		t.Fatal(err)
+	}
+	for _, tag := range []string{"<script ", "<noscript "} {
+		if !strings.Contains(rendered.String(), tag) {
+			t.Errorf("lost element type %s", tag)
+		}
 	}
 }

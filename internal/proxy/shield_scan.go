@@ -37,6 +37,13 @@ type fetchResponseSurface struct {
 	retained               []string
 }
 
+func (s fetchResponseSurface) articleScanText() string {
+	if s.title == "" {
+		return s.content
+	}
+	return s.title + "\n" + s.content
+}
+
 func deriveFetchResponse(ctx context.Context, body []byte, contentType string, target *url.URL) fetchResponseSurface {
 	surface := fetchResponseSurface{content: string(body), contentType: contentType, originalBytes: int64(len(body))}
 	mediaType, valid := shieldMediaTypeEssence(contentType)
@@ -81,51 +88,46 @@ func deriveFetchResponse(ctx context.Context, body []byte, contentType string, t
 		if ctx.Err() != nil {
 			break
 		}
-		if alt, ok := fetchArticleWithoutPageChrome(doc, target, navigation); ok {
-			switch {
-			case !surface.readabilityOK:
-				// Retain the raw HTML fallback that primary extraction would
-				// have scanned so chrome recovery never drops scan coverage.
-				if surface.content != "" {
-					surface.retained = append(surface.retained, surface.content)
-				}
-				surface.content, surface.title = alt.TextContent, alt.Title
-				surface.readabilityOK = true
-			case !strings.Contains(surface.content, alt.TextContent):
-				// Replace displaced extraction with the chrome-stripped article so
-				// delivery stays clean and deduplicated, while retaining any
-				// displaced text on the classification-only scan surface.
-				orig := surface.content
-				if surface.title != "" {
-					orig = surface.title + "\n" + orig
-				}
-				surface.content = alt.TextContent
-				if surface.title == "" {
-					surface.title = alt.Title
-				}
-				// Keep the exact previous title/content scan, including matches
-				// spanning its boundary or anchored to the old representation.
-				surface.retained = append(surface.retained, orig)
+		if !stripVisibleHTMLPageChrome(doc, navigation) {
+			continue
+		}
+		alt, retryErr := readability.FromDocument(doc, target)
+		if retryErr != nil {
+			break
+		}
+		if alt.TextContent == "" {
+			// With only navigation left after footer removal, deliver the
+			// original notice and keep the intermediate view for classification.
+			if navigation && article.TextContent != "" && len(surface.retained) > 0 {
+				surface.retained[len(surface.retained)-1] = surface.articleScanText()
+				surface.content, surface.title = article.TextContent, article.Title
 			}
+			continue
+		}
+		switch {
+		case !surface.readabilityOK:
+			// Retain the raw HTML fallback that primary extraction would
+			// have scanned so chrome recovery never drops scan coverage.
+			if surface.content != "" {
+				surface.retained = append(surface.retained, surface.content)
+			}
+			surface.content, surface.title = alt.TextContent, alt.Title
+			surface.readabilityOK = true
+		case !strings.Contains(surface.content, alt.TextContent):
+			// Replace displaced extraction with the chrome-stripped article so
+			// delivery stays clean and deduplicated, while retaining any
+			// displaced text on the classification-only scan surface.
+			orig := surface.articleScanText()
+			surface.content = alt.TextContent
+			if surface.title == "" {
+				surface.title = alt.Title
+			}
+			// Keep the exact previous title/content scan, including matches
+			// spanning its boundary or anchored to the old representation.
+			surface.retained = append(surface.retained, orig)
 		}
 	}
 	return surface
-}
-
-// fetchArticleWithoutPageChrome removes visible HTML footer landmarks (<footer>
-// and ARIA role="contentinfo") or navigation landmarks before candidate
-// selection. It reuses the decoded document so charset decoding and Unicode
-// normalization match the primary pass, and skips re-extraction when no
-// visible non-empty target chrome element is present.
-func fetchArticleWithoutPageChrome(doc *html.Node, target *url.URL, navigation bool) (readability.Article, bool) {
-	if doc == nil || !stripVisibleHTMLPageChrome(doc, navigation) {
-		return readability.Article{}, false
-	}
-	article, err := readability.FromDocument(doc, target)
-	if err != nil || article.TextContent == "" {
-		return readability.Article{}, false
-	}
-	return article, true
 }
 
 // stripVisibleHTMLPageChrome removes footer landmarks (navigation=false) or
@@ -149,7 +151,9 @@ func stripPageLandmarks(n *html.Node, concealed, navigation, inContent bool) boo
 				if inContent {
 					// Keep local attribution and navigation in document order. A
 					// neutral wrapper stops Readability treating them as global chrome.
-					child.DataAtom, child.Data = atom.Div, "div"
+					if child.DataAtom != atom.Script && child.DataAtom != atom.Noscript {
+						child.DataAtom, child.Data = atom.Div, "div"
+					}
 				} else {
 					n.RemoveChild(child)
 					if !childConcealed && nodeHasVisibleText(child) {
@@ -244,10 +248,7 @@ func scanFetchResponse(ctx context.Context, sc *scanner.Scanner, cfg *config.Con
 	}
 	ctx = checker.WithItemContext(scanner.WithInjectionSurface(ctx, key), checker.ContentTypeField(surface.contentType))
 	defer func() {
-		text := surface.content
-		if surface.title != "" {
-			text = surface.title + "\n" + text
-		}
+		text := surface.articleScanText()
 		texts := make([]string, 0, 2+len(surface.retained))
 		texts = append(texts, text, surface.hidden)
 		texts = append(texts, surface.retained...)
