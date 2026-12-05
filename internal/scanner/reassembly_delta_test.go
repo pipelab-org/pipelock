@@ -5,6 +5,7 @@ package scanner
 
 import (
 	"context"
+	"encoding/base32"
 	"encoding/base64"
 	"encoding/hex"
 	"fmt"
@@ -461,5 +462,108 @@ func TestReassemblyDelta_SelfPrefixEntityGapDoesNotHideNestedKey(t *testing.T) {
 				t.Fatalf("split=%d offset=%d: key missed: clean=%v incomplete=%v matches=%v", split, offset, res.Clean, res.Incomplete, matchNames(res.Matches))
 			}
 		}
+	}
+}
+
+func freshNestedBudget() *assembledBudget {
+	return &assembledBudget{patterns: textDLPAllPatterns, produced: map[assembledIdentity]struct{}{}}
+}
+
+func nestedBaseCount(b *assembledBudget) int {
+	if b.delta == nil {
+		return 0
+	}
+	return len(b.delta.nestedBases[textDLPAllPatterns])
+}
+
+// An unbounded pattern can be completed by an edit far beyond every cue margin:
+// the connection-string cue sits at the start of a long password and only the
+// closing '@' changes. A base whose lane search met such a pattern must force
+// a complete inner inspection of every variant aligned to it.
+func TestReassemblyDelta_FarEditCompletesUnboundedPattern(t *testing.T) {
+	p := reassemblyTestPlan(t)
+	rng := rand.New(rand.NewPCG(9, 9)) // #nosec G404 -- deterministic synthetic password generator.
+	const alnum = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789"
+	var pw strings.Builder
+	for range 1500 {
+		pw.WriteByte(alnum[rng.IntN(len(alnum))])
+	}
+	encoders := map[string]func([]byte) string{
+		"base64": base64.StdEncoding.EncodeToString,
+		"base32": base32.StdEncoding.EncodeToString,
+		"hex":    hex.EncodeToString,
+	}
+	for name, encode := range encoders {
+		build := func(sep string) string {
+			inner := encode([]byte("postgres://u:" + pw.String() + sep + "db/x"))
+			plain := strings.Repeat("ghij klmn opqr ", 150) + " " + inner + " " + strings.Repeat("stuv wxyz ", 150)
+			return hex.EncodeToString([]byte(plain))
+		}
+		variant := build("@")
+		if got := reassemblyDecision(assembledNestedHexAdmitted(p, variant, freshNestedBudget())); got != "DETECT" {
+			t.Fatalf("%s: fresh inspection of the variant = %s, want DETECT", name, got)
+		}
+		shared := freshNestedBudget()
+		if got := reassemblyDecision(assembledNestedHexAdmitted(p, build("#"), shared)); got == "DETECT" {
+			t.Fatalf("%s: base without the closing '@' must not match", name)
+		}
+		got := assembledNestedHexAdmitted(p, variant, shared)
+		if nestedBaseCount(shared) != 1 {
+			t.Fatalf("%s: variant did not reuse the stored base (bases=%d)", name, nestedBaseCount(shared))
+		}
+		if reassemblyDecision(got) != "DETECT" {
+			t.Fatalf("%s: far edit completing an unbounded pattern was missed after base reuse: %s", name, reassemblyDecision(got))
+		}
+	}
+}
+
+// Reuse depends on the stored base reproducing the variant's unchanged bytes.
+// If a stored view ever disagrees with the true view, the variant must take
+// the complete path rather than probe windows built from the wrong bytes.
+func TestReassemblyDelta_StoredViewMismatchFallsBackToFullInspection(t *testing.T) {
+	p := reassemblyTestPlan(t)
+	keyHex := hex.EncodeToString([]byte(inspectionLimitAWSKey()))
+	filler := strings.Repeat("ghijk lmnop qrstu vwxyz ", 120)
+	view := filler + " " + keyHex + " " + filler
+	broken := []byte(view)
+	broken[len(filler)+1+len(keyHex)-3] = 'z'
+	variant := hex.EncodeToString([]byte(view))
+
+	shared := freshNestedBudget()
+	assembledNestedHexAdmitted(p, hex.EncodeToString(broken), shared)
+	if nestedBaseCount(shared) != 1 {
+		t.Fatalf("base not stored (bases=%d)", nestedBaseCount(shared))
+	}
+	base := shared.delta.nestedBases[textDLPAllPatterns][0]
+	for phase := range base.views {
+		base.views[phase] = strings.Repeat("!", len(base.views[phase]))
+	}
+	if got := reassemblyDecision(assembledNestedHexAdmitted(p, variant, shared)); got != "DETECT" {
+		t.Fatalf("variant aligned to a mismatched stored view = %s, want DETECT", got)
+	}
+}
+
+// A localized variant pays for the bytes it decodes anew, and only for those:
+// changed bytes are charged, the reused remainder is not.
+func TestReassemblyDelta_ChargesOnlyChangedBytes(t *testing.T) {
+	p := reassemblyTestPlan(t)
+	filler := strings.Repeat("ghijk lmnop qrstu vwxyz ", 400)
+	base := hex.EncodeToString([]byte(filler))
+	edited := []byte(filler)
+	edited[len(edited)/2] = 'q'
+	variant := hex.EncodeToString(edited)
+
+	shared := freshNestedBudget()
+	assembledNestedHexAdmitted(p, base, shared)
+	before := shared.used
+	if r := assembledNestedHexAdmitted(p, variant, shared); r.incomplete || len(r.findings) != 0 {
+		t.Fatalf("benign variant: %+v", r)
+	}
+	if nestedBaseCount(shared) != 1 {
+		t.Fatalf("variant did not reuse the stored base (bases=%d)", nestedBaseCount(shared))
+	}
+	charged := shared.used - before
+	if charged <= 0 || charged >= len(variant)/4 {
+		t.Fatalf("localized variant charged %d bytes, want more than 0 and well under the %d-byte full view", charged, len(variant)/2)
 	}
 }
