@@ -2852,7 +2852,7 @@ func (c *Config) validateMCPToolPolicy() error {
 }
 
 func validateToolPolicyArgSource(r ToolPolicyRule) error {
-	if r.ArgSource != "" && r.ArgSource != ToolPolicyArgSourcePatchTargets {
+	if r.ArgSource != "" && r.ArgSource != ToolPolicyArgSourcePatchTargets && r.ArgSource != ToolPolicyArgSourceCommandWriteTargets && r.ArgSource != ToolPolicyArgSourceCommandChangeTargets {
 		return fmt.Errorf("mcp_tool_policy rule %q has invalid arg_source %q", r.Name, r.ArgSource)
 	}
 	if r.ArgSource != "" && r.ArgPattern == "" {
