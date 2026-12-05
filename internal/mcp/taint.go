@@ -64,21 +64,22 @@ const (
 )
 
 type taintDecision struct {
-	Risk                 session.SessionRisk
-	Task                 session.TaskContext
-	ActionClass          session.ActionClass
-	Sensitivity          session.ActionSensitivity
-	Authority            session.AuthorityKind
-	Result               session.PolicyDecisionResult
-	ActionRef            string
-	OverrideRefs         []string
-	RequiresReauth       bool
-	AfterHostileOverride bool
-	TaskOverrideApplied  bool
-	taskAction           session.TaskAction
-	taskRefusal          string
-	approvalUnavailable  bool
-	refusalRemedy        session.TaintRefusalRemedy
+	Risk                    session.SessionRisk
+	Task                    session.TaskContext
+	ActionClass             session.ActionClass
+	Sensitivity             session.ActionSensitivity
+	Authority               session.AuthorityKind
+	Result                  session.PolicyDecisionResult
+	ActionRef               string
+	OverrideRefs            []string
+	RequiresReauth          bool
+	AfterHostileOverride    bool
+	TaskOverrideApplied     bool
+	taskAction              session.TaskAction
+	taskRefusal             string
+	approvalUnavailable     bool
+	exactOverrideIneligible bool
+	refusalRemedy           session.TaintRefusalRemedy
 }
 
 func observeMCPResponseTaint(opts MCPProxyOpts, promptHit bool) {
@@ -168,6 +169,8 @@ func evaluateMCPTaskTaint(opts MCPProxyOpts, toolName, argsJSON string, action s
 	)
 	switch decision.Result.Reason {
 	case session.TaskPermissionRequired:
+		_, exactOK := session.MCPExactTaintTarget(argsJSON)
+		decision.exactOverrideIneligible = toolName == "" || !exactOK
 		if decision.ActionClass != session.ActionClassSecret && decision.ActionClass != session.ActionClassExec {
 			if ref := mcpExactOverrideRef(taintCfg, toolName, argsJSON); ref != "" {
 				decision.ActionRef = ref
@@ -263,10 +266,12 @@ func resolveMCPTaskApproval(opts MCPProxyOpts, decision *taintDecision, name str
 	case opts.taskSubject == "":
 		decision.refusalRemedy = session.TaintRemedyUnsupportedSurface
 	case decision.ActionClass == session.ActionClassSecret || decision.ActionClass == session.ActionClassExec ||
+		decision.exactOverrideIneligible ||
 		(decision.ActionRef == "" && len(decision.OverrideRefs) == 0):
 		// Action-scoped after_hostile trust overrides cannot match secret/exec
-		// classes or calls without an extracted target, so do not advertise a
-		// scoped rule that would have no effect.
+		// classes, multi-target calls rejected by MCPExactTaintTarget, or calls
+		// without an extracted target, so do not advertise a scoped rule that
+		// would have no effect.
 		decision.refusalRemedy = session.TaintRemedyUnsupportedSurface
 	default:
 		decision.refusalRemedy = session.TaintRemedyConfigScope

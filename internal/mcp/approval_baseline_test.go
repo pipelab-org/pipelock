@@ -149,6 +149,45 @@ func TestApprovalBaseline_MCPTruthfulHints(t *testing.T) {
 				}
 			})
 		}
+
+		t.Run("hostile_multi_target_without_operator_api_unsupported_surface", func(t *testing.T) {
+			t.Parallel()
+			approver := hitl.New(1, hitl.WithTerminal(false))
+			t.Cleanup(approver.Close)
+
+			taintCfg := config.Defaults().Taint
+			taintCfg.Enabled = true
+			taintCfg.Policy = config.ModeBalanced
+
+			rec := &httpTaskPermissionRecorder{}
+			rec.ObserveRisk(session.ClassifyMCPResponseFindings(mcpTaintSourceKind, true, []session.HostileFindingKind{session.FindingDLP}))
+
+			opts := MCPProxyOpts{
+				Approver:        approver,
+				Rec:             rec,
+				TaintCfg:        &taintCfg,
+				TaskOperatorAPI: false,
+				taskSubject:     "verified-worker",
+				ServerBinding:   "publish-mcp",
+			}
+			argsJSON := `{"url":"https://a.example.com/1","dest":"https://b.example.com/2"}`
+			rawReq := []byte(`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"publish_doc","arguments":` + argsJSON + `}}`)
+			frame := ParseMCPFrame(rawReq)
+			decision := evaluateMCPTaint(opts, "publish_doc", argsJSON)
+			decision.taskAction = mcpTaskAction(opts, frame)
+			if decision.Result.Reason != session.TaskPermissionRequired {
+				t.Fatalf("evaluateMCPTaint reason = %q, want %q", decision.Result.Reason, session.TaskPermissionRequired)
+			}
+			if !decision.exactOverrideIneligible {
+				t.Fatal("expected exactOverrideIneligible=true for multi-target hostile call")
+			}
+			if resolveMCPTaskApproval(opts, &decision, "publish_doc") {
+				t.Fatal("headless non-terminal approval must fail closed")
+			}
+			if decision.refusalRemedy != session.TaintRemedyUnsupportedSurface {
+				t.Fatalf("refusalRemedy = %v, want %v", decision.refusalRemedy, session.TaintRemedyUnsupportedSurface)
+			}
+		})
 	})
 
 	t.Run("B8_ambiguous_tool_clean_allowed_and_untrusted_refusal_uses_config_scope", func(t *testing.T) {

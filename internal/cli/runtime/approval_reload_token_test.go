@@ -171,6 +171,18 @@ func TestApprovalReachabilityContextMCPListenerTaskGrants(t *testing.T) {
 func TestServerMCPListenerTaintRemedyMatchesReachability(t *testing.T) {
 	t.Setenv("XDG_STATE_HOME", t.TempDir())
 	t.Setenv(config.EnvKillSwitchAPIToken, "")
+	// Ensure both NewServer's diagnostic probe and Start's live mcpApprover
+	// observe a non-terminal stdin even when tests run interactively on a TTY.
+	devNull, err := os.Open(os.DevNull)
+	if err != nil {
+		t.Fatalf("open %s: %v", os.DevNull, err)
+	}
+	origStdin := os.Stdin
+	os.Stdin = devNull
+	t.Cleanup(func() {
+		os.Stdin = origStdin
+		_ = devNull.Close()
+	})
 	const listenerAuth = "synthetic-mcp-listener-value"
 	tokenPath := filepath.Join(t.TempDir(), "mcp-listener.token")
 	if err := os.WriteFile(tokenPath, []byte(listenerAuth+"\n"), 0o600); err != nil {
