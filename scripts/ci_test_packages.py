@@ -44,6 +44,7 @@ import json
 import math
 import os
 import re
+import stat
 import shlex
 import signal
 import subprocess
@@ -238,7 +239,11 @@ def _unquote_go_mod_token(token: str) -> str:
 
 
 def _read_module_path(go_mod: Path) -> str:
-    if not _safe_is_file(go_mod):
+    try:
+        mode = go_mod.stat().st_mode
+    except (FileNotFoundError, NotADirectoryError):
+        return ""
+    if not stat.S_ISREG(mode):
         return ""
     # Permission and I/O failures stay errors. An unreadable module path is
     # not an empty path, or a toolchain tree would be scanned as project source.
@@ -317,6 +322,8 @@ def _toolchain_file_markers(path: Path) -> bool:
 
 
 def _is_go_toolchain_root(path: Path) -> bool:
+    if not os.access(path, os.X_OK):
+        return False
     go_mod = path / "src" / "go.mod"
     try:
         module = _read_module_path(go_mod)

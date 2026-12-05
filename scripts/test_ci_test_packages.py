@@ -748,6 +748,25 @@ class TestTestNameSplit(unittest.TestCase):
             finally:
                 os.chmod(src, 0o600)
 
+    def test_unsearchable_toolchain_src_requires_another_marker(self) -> None:
+        if os.name == "nt" or os.geteuid() == 0:
+            self.skipTest("requires Unix directory search permissions")
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            candidate = root / "candidate"
+            src = candidate / "src"
+            src.mkdir(parents=True)
+            (src / "go.mod").write_text("module std\n", encoding="utf-8")
+            src.chmod(0)
+            try:
+                with self.assertRaisesRegex(OSError, "src/go.mod"):
+                    ci_test_packages.go_tool_dirs(root)
+                (candidate / "pkg/tool").mkdir(parents=True)
+                (candidate / "go.env").touch()
+                self.assertTrue(ci_test_packages.should_skip_repo_dir(candidate, []))
+            finally:
+                src.chmod(0o700)
+
     def test_unsearchable_subdirectory_does_not_crash_go_tool_dirs(self) -> None:
         if os.name == "nt" or (hasattr(os, "geteuid") and os.geteuid() == 0):
             self.skipTest("chmod 0 does not deny directory traversal on Windows or as root")
