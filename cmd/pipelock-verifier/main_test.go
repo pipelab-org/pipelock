@@ -43,6 +43,7 @@ const (
 func TestChainHelpExitCodes(t *testing.T) {
 	for _, tc := range []struct{ name, text string }{
 		{"legacy prefix", "prints VALID PREFIX, END UNPROVEN and exits 3"},
+		{"legacy unpinned", "exit 1\nunless --allow-unpinned is set, even with --allow-prefix"},
 		{"v3 incomplete", "INCOMPLETE or UNSUPPORTED evidence exits 3"},
 		{"v3 prefix trust", "Otherwise, without a pinned --key it exits 1 unless --allow-unpinned is set"},
 	} {

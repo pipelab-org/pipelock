@@ -116,7 +116,8 @@ while keeping that label. A terminal signed session_close in a per-run
 session, a group close, or an independently supplied
 --expect-head/--expect-seq proves its endpoint. Restart links, recovery
 seals, and closes in a legacy shared session such as "proxy" do not. JSON separates integrity,
-end_proof, scope, and signer trust.
+end_proof, scope, and signer trust. Without a pinned --key, these chains exit 1
+unless --allow-unpinned is set, even with --allow-prefix.
 
 For v3, INCOMPLETE or UNSUPPORTED evidence exits 3, as does a valid prefix
 with an unproven end by default. --allow-prefix accepts only the prefix.
