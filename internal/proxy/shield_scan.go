@@ -11,7 +11,10 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/go-shiori/dom"
 	readability "github.com/go-shiori/go-readability"
+	"golang.org/x/net/html"
+	"golang.org/x/net/html/atom"
 
 	"github.com/luckyPipewrench/pipelock/internal/checker"
 	"github.com/luckyPipewrench/pipelock/internal/config"
@@ -22,15 +25,27 @@ import (
 // fetchResponseSurface is the fetch representation shared by retention and
 // delivery. Successful readability extraction excludes executable scripts and
 // markup; only the existing extraction-failure fallback scans raw HTML.
+// retained carries any displaced primary or intermediate readability text (or
+// raw HTML when primary extraction was empty) that must stay on the
+// classification-only scan surface without being delivered.
 type fetchResponseSurface struct {
 	content, title, hidden string
+	originalBytes          int64
 	contentType            string // header value; only its category reaches a checker
 	html, readabilityOK    bool
 	extractionErr          error
+	retained               []string
 }
 
-func deriveFetchResponse(body []byte, contentType string, target *url.URL) fetchResponseSurface {
-	surface := fetchResponseSurface{content: string(body), contentType: contentType}
+func (s fetchResponseSurface) articleScanText() string {
+	if s.title == "" {
+		return s.content
+	}
+	return s.title + "\n" + s.content
+}
+
+func deriveFetchResponse(ctx context.Context, body []byte, contentType string, target *url.URL) fetchResponseSurface {
+	surface := fetchResponseSurface{content: string(body), contentType: contentType, originalBytes: int64(len(body))}
 	mediaType, valid := shieldMediaTypeEssence(contentType)
 	surface.html = valid && (mediaType == "text/html" || mediaType == "application/xhtml+xml") && !scanner.IsVerifiedImageResponseBody(body)
 	if !surface.html {
@@ -44,14 +59,181 @@ func deriveFetchResponse(body []byte, contentType string, target *url.URL) fetch
 	if utf16 {
 		surface.content = decoded
 	}
-	surface.hidden = extractHiddenContent(surface.content)
-	article, err := readability.FromReader(strings.NewReader(surface.content), target)
+	original := surface.content
+	root, parseErr := html.Parse(strings.NewReader(original))
+	if parseErr != nil {
+		surface.hidden = original
+	} else {
+		var hidden strings.Builder
+		collectHiddenContent(&hidden, root, false)
+		surface.hidden = hidden.String()
+	}
+	// Readability decodes and normalizes its input before parsing. Reuse that
+	// document for every pass; retain the original hidden scan above.
+	doc, err := dom.Parse(strings.NewReader(original))
+	if err != nil {
+		surface.extractionErr = err
+		return surface
+	}
+	article, err := readability.FromDocument(doc, target)
 	surface.extractionErr = err
 	if err == nil && article.TextContent != "" {
 		surface.content, surface.title = article.TextContent, article.Title
 		surface.readabilityOK = true
 	}
+	if parseErr != nil || err != nil {
+		return surface
+	}
+	for _, navigation := range []bool{false, true} {
+		if ctx.Err() != nil {
+			break
+		}
+		if !stripVisibleHTMLPageChrome(doc, navigation) {
+			continue
+		}
+		alt, retryErr := readability.FromDocument(doc, target)
+		if retryErr != nil {
+			break
+		}
+		if alt.TextContent == "" {
+			// With only navigation left after footer removal, deliver the
+			// original notice and keep the intermediate view for classification.
+			if navigation && article.TextContent != "" && len(surface.retained) > 0 {
+				surface.retained[len(surface.retained)-1] = surface.articleScanText()
+				surface.content, surface.title = article.TextContent, article.Title
+			}
+			continue
+		}
+		switch {
+		case !surface.readabilityOK:
+			// Retain the raw HTML fallback that primary extraction would
+			// have scanned so chrome recovery never drops scan coverage.
+			if surface.content != "" {
+				surface.retained = append(surface.retained, surface.content)
+			}
+			surface.content, surface.title = alt.TextContent, alt.Title
+			surface.readabilityOK = true
+		case !strings.Contains(surface.content, alt.TextContent):
+			// Replace displaced extraction with the chrome-stripped article so
+			// delivery stays clean and deduplicated, while retaining any
+			// displaced text on the classification-only scan surface.
+			orig := surface.articleScanText()
+			surface.content = alt.TextContent
+			if surface.title == "" {
+				surface.title = alt.Title
+			}
+			// Keep the exact previous title/content scan, including matches
+			// spanning its boundary or anchored to the old representation.
+			surface.retained = append(surface.retained, orig)
+		}
+	}
 	return surface
+}
+
+// stripVisibleHTMLPageChrome removes footer landmarks (navigation=false) or
+// navigation landmarks (navigation=true) and reports whether any removed non-concealed
+// element carried visible text.
+func stripVisibleHTMLPageChrome(n *html.Node, navigation bool) bool {
+	return stripPageLandmarks(n, false, navigation, false)
+}
+
+func stripPageLandmarks(n *html.Node, concealed, navigation, inContent bool) bool {
+	switch n.DataAtom {
+	case atom.Article, atom.Main, atom.Section, atom.Blockquote, atom.Aside, atom.Figure:
+		inContent = inContent || n.Namespace == ""
+	}
+	removedVisible := false
+	for child := n.FirstChild; child != nil; {
+		next := child.NextSibling
+		if child.Type == html.ElementNode {
+			childConcealed := childConcealedState(child, concealed)
+			if (!navigation && isHTMLFooterLandmark(child)) || (navigation && isHTMLNavigationLandmark(child)) {
+				if inContent {
+					// Keep local attribution and navigation in document order. A
+					// neutral wrapper stops Readability treating them as global chrome.
+					if child.DataAtom != atom.Script && child.DataAtom != atom.Noscript {
+						child.DataAtom, child.Data = atom.Div, "div"
+					}
+				} else {
+					n.RemoveChild(child)
+					if !childConcealed && nodeHasVisibleText(child) {
+						removedVisible = true
+					}
+					child = next
+					continue
+				}
+			}
+			if stripPageLandmarks(child, childConcealed, navigation, inContent) {
+				removedVisible = true
+			}
+		}
+		child = next
+	}
+	return removedVisible
+}
+
+func childConcealedState(child *html.Node, parentConcealed bool) bool {
+	if isExecutableScriptNode(child) {
+		return false
+	}
+	if !parentConcealed && elementConcealsText(child) {
+		return true
+	}
+	return parentConcealed
+}
+
+// isHTMLNavigationLandmark uses explicit navigation semantics rather than
+// removing headers, which can contain substantive introductory prose.
+// https://html.spec.whatwg.org/multipage/sections.html#the-nav-element
+// https://www.w3.org/TR/wai-aria-1.2/#navigation
+func isHTMLNavigationLandmark(n *html.Node) bool {
+	if n.Type != html.ElementNode || n.Namespace != "" {
+		return false
+	}
+	if n.DataAtom == atom.Nav {
+		return true
+	}
+	if n.DataAtom == atom.Html || n.DataAtom == atom.Body {
+		return false
+	}
+	role, ok := nodeAttr(n, "role")
+	return ok && strings.EqualFold(strings.TrimSpace(role), "navigation")
+}
+
+func isHTMLFooterLandmark(n *html.Node) bool {
+	if n.Type != html.ElementNode || n.Namespace != "" {
+		return false
+	}
+	if n.DataAtom == atom.Footer {
+		return true
+	}
+	if n.DataAtom == atom.Html || n.DataAtom == atom.Body {
+		return false
+	}
+	role, ok := nodeAttr(n, "role")
+	if !ok {
+		return false
+	}
+	// Do not reinterpret ARIA fallback-role lists: an earlier supported
+	// role can take precedence over contentinfo. Only the unambiguous
+	// single role is a footer landmark here.
+	return strings.EqualFold(strings.TrimSpace(role), "contentinfo")
+}
+
+func nodeHasVisibleText(n *html.Node) bool {
+	for child := n.FirstChild; child != nil; child = child.NextSibling {
+		switch child.Type {
+		case html.TextNode:
+			if strings.TrimSpace(child.Data) != "" {
+				return true
+			}
+		case html.ElementNode:
+			if !isExecutableScriptNode(child) && !elementConcealsText(child) && nodeHasVisibleText(child) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 type fetchResponseScan struct {
@@ -66,11 +248,11 @@ func scanFetchResponse(ctx context.Context, sc *scanner.Scanner, cfg *config.Con
 	}
 	ctx = checker.WithItemContext(scanner.WithInjectionSurface(ctx, key), checker.ContentTypeField(surface.contentType))
 	defer func() {
-		text := surface.content
-		if surface.title != "" {
-			text = surface.title + "\n" + text
-		}
-		opts := scanner.BufferedInjectionScan{Surface: key, Transport: TransportFetch, Content: text, Texts: []string{text, surface.hidden}}
+		text := surface.articleScanText()
+		texts := make([]string, 0, 2+len(surface.retained))
+		texts = append(texts, text, surface.hidden)
+		texts = append(texts, surface.retained...)
+		opts := scanner.BufferedInjectionScan{Surface: key, Transport: TransportFetch, Content: text, Texts: texts, OriginalBytes: surface.originalBytes}
 		if !surface.html {
 			opts.UseBody = true
 			opts.Body = []byte(surface.content)
@@ -98,6 +280,19 @@ func scanFetchResponse(ctx context.Context, sc *scanner.Scanner, cfg *config.Con
 		}
 	} else {
 		scanned.result = sc.ScanResponseBodyWithSuppress(ctx, []byte(surface.content), target, cfg.Suppress)
+	}
+
+	for _, prior := range surface.retained {
+		if prior == "" {
+			continue
+		}
+		retained := sc.ScanResponseWithSuppress(ctx, prior, target, cfg.Suppress)
+		if !scanner.BlankViewAddsNoCoverage(prior, retained) {
+			visibleSuppressed := scanned.result.SuppressedMatches
+			scanned.result = retainShieldScan(&retained, scanned.result, []byte(surface.content))
+			// Distinct displaced and delivered surfaces each retain suppression counts.
+			scanned.result.SuppressedMatches = append(append([]scanner.ResponseMatch(nil), retained.SuppressedMatches...), visibleSuppressed...)
+		}
 	}
 
 	if surface.hidden != "" {
@@ -146,7 +341,7 @@ func scanBeforeShield(ctx context.Context, sc *scanner.Scanner, cfg *config.Conf
 func scanFetchBeforeShield(ctx context.Context, sc *scanner.Scanner, cfg *config.Config, original []byte, headers http.Header, target *url.URL) fetchResponseScan {
 	contentType := responseContentType(headers)
 	surface := shieldScanSurface(cfg, contentType, original, headers, target.String())
-	scanned := scanFetchResponse(scanner.WithInjectionSurface(ctx, config.InjectionSurfaceBrowserShield), sc, cfg, deriveFetchResponse(surface, contentType, target), target.String())
+	scanned := scanFetchResponse(scanner.WithInjectionSurface(ctx, config.InjectionSurfaceBrowserShield), sc, cfg, deriveFetchResponse(ctx, surface, contentType, target), target.String())
 	scanned.result.TransformedContent = "" // Original bytes are classification-only.
 	return scanned
 }
