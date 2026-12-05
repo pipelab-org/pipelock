@@ -5530,7 +5530,7 @@ var nonSecretEnvNames = map[string]struct{}{
 	"LANG": {}, "LANGUAGE": {}, "TZ": {},
 	// Proxy bypass lists hold host names and CIDRs, never credentials. The
 	// proxy URL variables themselves can carry userinfo and stay scanned.
-	"NO_PROXY": {},
+	"NO_PROXY": {}, "NPM_CONFIG_NOPROXY": {},
 	// Display
 	"DISPLAY": {}, "WAYLAND_DISPLAY": {},
 	// Editor
