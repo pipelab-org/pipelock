@@ -204,10 +204,24 @@ func TestApprovalBaseline_MCPTruthfulHints(t *testing.T) {
 
 	t.Run("audit_mode_permissive_taint_unchanged", func(t *testing.T) {
 		t.Parallel()
-		taintCfg := config.Defaults().Taint
-		taintCfg.Enabled = true
-		taintCfg.Policy = config.ModePermissive
-		decision := evaluateMCPTaint(MCPProxyOpts{TaintCfg: &taintCfg, AuditMode: true}, "publish_post", `{"body":"`+syntheticCanary+`"}`)
+		rec := &listenerDiagnosisRecorder{}
+		rec.ObserveRisk(session.RiskObservation{Source: session.TaintSourceRef{Level: session.TaintExternalUntrusted}})
+
+		// Enforcing control: the same tainted recorder and publish call requires
+		// approval under balanced policy.
+		enforcingCfg := config.Defaults().Taint
+		enforcingCfg.Enabled = true
+		enforcingCfg.Policy = config.ModeBalanced
+		enforcingDecision := evaluateMCPTaint(MCPProxyOpts{Rec: rec, TaintCfg: &enforcingCfg, AuditMode: false}, "publish_post", `{"body":"`+syntheticCanary+`"}`)
+		if enforcingDecision.Result.Decision == session.PolicyAllow {
+			t.Fatalf("enforcing balanced MCP taint unexpectedly allowed tainted publish: %+v", enforcingDecision.Result)
+		}
+
+		// Audit/permissive config allows the same tainted call without setting approvalUnavailable.
+		auditCfg := config.Defaults().Taint
+		auditCfg.Enabled = true
+		auditCfg.Policy = config.ModePermissive
+		decision := evaluateMCPTaint(MCPProxyOpts{Rec: rec, TaintCfg: &auditCfg, AuditMode: true}, "publish_post", `{"body":"`+syntheticCanary+`"}`)
 		if decision.Result.Decision != session.PolicyAllow {
 			t.Fatalf("audit/permissive MCP taint decision = %v (%s), want allow", decision.Result.Decision, decision.Result.Reason)
 		}

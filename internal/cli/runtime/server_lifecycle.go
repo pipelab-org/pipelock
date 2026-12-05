@@ -613,11 +613,7 @@ func (s *Server) Start(ctx context.Context) (startErr error) {
 	for addr, name := range s.proxy.Ports() {
 		_, _ = fmt.Fprintf(s.opts.Stderr, "  Agent:  %s -> http://%s\n", name, addr)
 	}
-	adminAPIReady := s.proxy.SessionAPI() != nil && cfg.EffectiveKillSwitchAPIToken() != "" && cfg.SessionProfiling.Enabled
-	emitApprovalReachabilityNotices(s.opts.Stderr, "  Approvals: ", cfg, config.ApprovalReachabilityContext{
-		StdinIsTerminal:    s.approverIsTerminal,
-		AdminAPIConfigured: &adminAPIReady,
-	})
+	emitApprovalReachabilityNotices(s.opts.Stderr, "  Approvals: ", cfg, s.approvalReachabilityContext(cfg))
 
 	if len(s.opts.AgentArgs) > 0 {
 		_, _ = fmt.Fprintf(s.opts.Stderr, "  Agent:  %v\n", s.opts.AgentArgs)

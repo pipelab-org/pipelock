@@ -3,7 +3,10 @@
 
 package config
 
-import "fmt"
+import (
+	"fmt"
+	"slices"
+)
 
 // ApprovalAnswerability classifies whether an approval or held-action check on
 // a given surface can actually reach an operator in the current runtime.
@@ -35,8 +38,14 @@ type ApprovalReachabilityContext struct {
 	StdinIsTerminal bool
 	// RuntimeSurface narrows reporting for single-surface processes such as
 	// standalone `pipelock mcp proxy` ("mcp_stdio", "mcp_http_upstream",
-	// "mcp_http_listener", "mcp_ws"). Empty evaluates all configured surfaces.
+	// "mcp_http_listener", "mcp_ws"). Empty evaluates all configured surfaces
+	// unless RuntimeSurfaces is set.
 	RuntimeSurface string
+	// RuntimeSurfaces narrows reporting for multi-surface processes such as
+	// `pipelock run` so startup and reload notices cover only the transports
+	// that process actually serves. When both RuntimeSurface and
+	// RuntimeSurfaces are empty, all configured surfaces are evaluated (doctor).
+	RuntimeSurfaces []string
 	// AdminAPIConfigured overrides static detection when a running HTTP proxy
 	// knows whether its authenticated session admin API is mounted.
 	AdminAPIConfigured *bool
@@ -87,15 +96,23 @@ func (c *Config) AssessApprovalReachability(ctx ApprovalReachabilityContext) []A
 	hasBoundAgents := c.hasInfrastructureBoundAgent()
 
 	include := func(surface string) bool {
-		return ctx.RuntimeSurface == "" || ctx.RuntimeSurface == surface
+		if ctx.RuntimeSurface != "" {
+			return ctx.RuntimeSurface == surface
+		}
+		if len(ctx.RuntimeSurfaces) > 0 {
+			return slices.Contains(ctx.RuntimeSurfaces, surface)
+		}
+		return true
 	}
+	runtimeScoped := ctx.RuntimeSurface != "" || len(ctx.RuntimeSurfaces) > 0
+	hasAPIToken := c.EffectiveKillSwitchAPIToken() != ""
 
 	var out []ApprovalSurfaceAssessment
 
 	// 1. Plain HTTP forward proxy.
 	if include("forward_http") && c.ForwardProxy.Enabled {
 		if taintAsks {
-			out = append(out, assessHTTPTaintSurface("forward_http", ctx.StdinIsTerminal, proxyAdminAPI, hasBoundAgents))
+			out = append(out, assessHTTPTaintSurface("forward_http", ctx.StdinIsTerminal, proxyAdminAPI, hasBoundAgents, c.SessionProfiling.Enabled, hasAPIToken))
 		}
 		if responseAsk {
 			out = append(out, ApprovalSurfaceAssessment{
@@ -135,7 +152,7 @@ func (c *Config) AssessApprovalReachability(ctx ApprovalReachabilityContext) []A
 	// 2. HTTPS TLS interception.
 	if include("tls_intercept") && c.ForwardProxy.Enabled && c.TLSInterception.Enabled {
 		if taintAsks {
-			out = append(out, assessHTTPTaintSurface("tls_intercept", ctx.StdinIsTerminal, proxyAdminAPI, hasBoundAgents))
+			out = append(out, assessHTTPTaintSurface("tls_intercept", ctx.StdinIsTerminal, proxyAdminAPI, hasBoundAgents, c.SessionProfiling.Enabled, hasAPIToken))
 		}
 		if responseAsk {
 			out = append(out, ApprovalSurfaceAssessment{
@@ -285,7 +302,7 @@ func (c *Config) AssessApprovalReachability(ctx ApprovalReachabilityContext) []A
 				Producer:        "response_scanning",
 				Configured:      true,
 				Answerability:   ApprovalAnswerabilityUnreachableClosed,
-				ExplicitAskWarn: true,
+				ExplicitAskWarn: ctx.RuntimeSurface == surface,
 				Detail:          fmt.Sprintf("answerability=unreachable_fail_closed: %s uses stdin for JSON-RPC so response_scanning.action=ask cannot prompt a terminal and always blocks", surface),
 				Next:            "Set response_scanning.action to block, strip, or warn for stdio-facing MCP wrappers.",
 			})
@@ -296,7 +313,7 @@ func (c *Config) AssessApprovalReachability(ctx ApprovalReachabilityContext) []A
 				Producer:        "mcp_input_or_baseline",
 				Configured:      true,
 				Answerability:   ApprovalAnswerabilityUnreachableClosed,
-				ExplicitAskWarn: true,
+				ExplicitAskWarn: mcpInputAsk || ctx.RuntimeSurface == surface,
 				Detail:          fmt.Sprintf("answerability=unreachable_fail_closed: %s input/baseline ask actions always fail closed without prompting", surface),
 				Next:            "Use block or warn for mcp_input_scanning and behavioral_baseline actions.",
 			})
@@ -361,7 +378,7 @@ func (c *Config) AssessApprovalReachability(ctx ApprovalReachabilityContext) []A
 					Producer:        "response_scanning",
 					Configured:      true,
 					Answerability:   ApprovalAnswerabilityUnreachableClosed,
-					ExplicitAskWarn: true,
+					ExplicitAskWarn: ctx.RuntimeSurface == "mcp_http_listener",
 					Detail:          "answerability=unreachable_fail_closed: MCP HTTP listener response_scanning.action=ask has non-terminal stdin and fails closed",
 					Next:            "Run on an interactive terminal or set response_scanning.action to block, strip, or warn.",
 				})
@@ -373,7 +390,7 @@ func (c *Config) AssessApprovalReachability(ctx ApprovalReachabilityContext) []A
 				Producer:        "mcp_input_or_baseline",
 				Configured:      true,
 				Answerability:   ApprovalAnswerabilityUnreachableClosed,
-				ExplicitAskWarn: true,
+				ExplicitAskWarn: mcpInputAsk || ctx.RuntimeSurface == "mcp_http_listener",
 				Detail:          "answerability=unreachable_fail_closed: mcp_http_listener input/baseline ask actions always fail closed without prompting",
 				Next:            "Use block or warn for mcp_input_scanning and behavioral_baseline actions.",
 			})
@@ -419,7 +436,7 @@ func (c *Config) AssessApprovalReachability(ctx ApprovalReachabilityContext) []A
 				Producer:        "response_scanning",
 				Configured:      true,
 				Answerability:   ApprovalAnswerabilityUnreachableClosed,
-				ExplicitAskWarn: true,
+				ExplicitAskWarn: ctx.RuntimeSurface == "mcp_ws",
 				Detail:          "answerability=unreachable_fail_closed: mcp_ws uses stdin for JSON-RPC so response_scanning.action=ask cannot prompt a terminal and always blocks",
 				Next:            "Set response_scanning.action to block, strip, or warn for stdio-facing MCP wrappers.",
 			})
@@ -430,7 +447,7 @@ func (c *Config) AssessApprovalReachability(ctx ApprovalReachabilityContext) []A
 				Producer:        "mcp_input_or_baseline",
 				Configured:      true,
 				Answerability:   ApprovalAnswerabilityUnreachableClosed,
-				ExplicitAskWarn: true,
+				ExplicitAskWarn: mcpInputAsk || ctx.RuntimeSurface == "mcp_ws",
 				Detail:          "answerability=unreachable_fail_closed: mcp_ws input/baseline ask actions always fail closed without prompting",
 				Next:            "Use block or warn for mcp_input_scanning and behavioral_baseline actions.",
 			})
@@ -449,7 +466,7 @@ func (c *Config) AssessApprovalReachability(ctx ApprovalReachabilityContext) []A
 	}
 
 	// 10. Non-mediated sibling channels disclosed in full-config diagnostics.
-	if ctx.RuntimeSurface == "" && taintAsks {
+	if !runtimeScoped && taintAsks {
 		out = append(out,
 			ApprovalSurfaceAssessment{
 				Surface:       "native_hooks",
@@ -486,7 +503,7 @@ func (c *Config) hasInfrastructureBoundAgent() bool {
 	return false
 }
 
-func assessHTTPTaintSurface(surface string, stdinIsTerminal, adminAPI, hasBoundAgents bool) ApprovalSurfaceAssessment {
+func assessHTTPTaintSurface(surface string, stdinIsTerminal, adminAPI, hasBoundAgents, sessionProfilingEnabled, hasAPIToken bool) ApprovalSurfaceAssessment {
 	switch {
 	case stdinIsTerminal:
 		return ApprovalSurfaceAssessment{
@@ -502,17 +519,21 @@ func assessHTTPTaintSurface(surface string, stdinIsTerminal, adminAPI, hasBoundA
 			Producer:      "taint",
 			Configured:    true,
 			Answerability: ApprovalAnswerabilityOperatorAPIGrant,
-			Detail:        fmt.Sprintf("answerability=operator_api_grantable: %s stdin is non-terminal; listener- or source_cidrs-bound agent sessions can receive exact /api/v1/sessions/{key}/task grants, while header-declared, default-identity and anonymous clients fail closed with no runtime grant path", surface),
+			Detail:        fmt.Sprintf("answerability=operator_api_grantable: %s stdin is non-terminal; listener- or source_cidrs-bound agent sessions can receive exact /api/v1/sessions/{key}/task grants, while non-hostile untrusted asks on identity sessions can use /api/v1/sessions/{key}/trust", surface),
 		}
 	default:
 		detail := fmt.Sprintf("answerability=unreachable_fail_closed: %s stdin is non-terminal and ", surface)
 		switch {
 		case !adminAPI && !hasBoundAgents:
-			detail += "no authenticated session API or listener/source_cidrs-bound agent identities are configured, so taint asks fail closed"
+			detail += "no authenticated session API (requires session_profiling.enabled and API token) or listener/source_cidrs-bound agent identities are configured, so taint asks fail closed"
+		case !adminAPI && !sessionProfilingEnabled && hasAPIToken:
+			detail += "session_profiling.enabled is false (the session API returns 503 until profiling is enabled), so taint asks fail closed"
+		case !adminAPI && !sessionProfilingEnabled:
+			detail += "session_profiling.enabled is false and no authenticated session API token is configured, so taint asks fail closed"
 		case !adminAPI:
 			detail += "no authenticated session API token is configured, so taint asks fail closed"
 		default:
-			detail += "no listener/source_cidrs-bound agent identities are configured (anonymous, header-declared and default-identity sessions have no verified task subject and cannot receive /api/v1/sessions/{key}/task grants), so taint asks fail closed"
+			detail += "no listener/source_cidrs-bound agent identities are configured (anonymous, header-declared and default-identity sessions have no verified task subject and cannot receive /api/v1/sessions/{key}/task grants; non-hostile untrusted asks can still use /api/v1/sessions/{key}/trust), so hostile task asks fail closed"
 		}
 		return ApprovalSurfaceAssessment{
 			Surface:       surface,
@@ -520,7 +541,7 @@ func assessHTTPTaintSurface(surface string, stdinIsTerminal, adminAPI, hasBoundA
 			Configured:    true,
 			Answerability: ApprovalAnswerabilityUnreachableClosed,
 			Detail:        detail,
-			Next:          "Bind an agent with a per-agent listener or source_cidrs and configure an authenticated session API for exact task grants, or declare an explicit scoped rule.",
+			Next:          "Enable session_profiling, configure an authenticated session API token, and bind an agent with a per-agent listener or source_cidrs for exact task grants, or declare an explicit scoped rule.",
 		}
 	}
 }
@@ -561,10 +582,13 @@ func (c *Config) summarizeMCPDeferRules() mcpDeferRuleSummary {
 					s.allowApprovalWithResolver++
 				}
 			}
+		case rp.AllowOn.ToolInventoryBaseline:
+			// A rule that enables both tool_inventory_baseline and
+			// step_up_on.approval_requests_human can still release on a clean
+			// baseline confirmation, so do not classify it as step-up-only.
+			s.inventoryOnlyRules++
 		case rp.StepUpOn.ApprovalRequestsHuman:
 			s.stepUpOnlyRules++
-		case rp.AllowOn.ToolInventoryBaseline:
-			s.inventoryOnlyRules++
 		}
 	}
 	if !matchedRule && c.MCPToolPolicy.Action == ActionDefer {
@@ -593,7 +617,7 @@ func (c *Config) assessMCPDeferSurface(surface string, adminAPI bool) ApprovalSu
 			Answerability:   ApprovalAnswerabilityUnreachableClosed,
 			ExplicitAskWarn: true,
 			Detail:          fmt.Sprintf("answerability=unreachable_fail_closed: %s has %d defer rule(s) (timeout=%ds) without an affirmative resolution_policy, so held actions will time out closed", surface, summary.unresolvableRules, timeout),
-			Next:            "Configure resolution_policy.allow_on.approval with a bound defer_resolver_profile (or /api/v1/deferred API), or tool_inventory_baseline, or use block/warn.",
+			Next:            "Configure resolution_policy.allow_on.approval with a bound defer_resolver_profile (and optionally kill_switch.api_listen + API token for /api/v1/deferred as an additional channel), or tool_inventory_baseline, or use block/warn.",
 		}
 	case summary.stepUpOnlyRules > 0:
 		return ApprovalSurfaceAssessment{
@@ -603,7 +627,7 @@ func (c *Config) assessMCPDeferSurface(surface string, adminAPI bool) ApprovalSu
 			Answerability:   ApprovalAnswerabilityUnreachableClosed,
 			ExplicitAskWarn: true,
 			Detail:          fmt.Sprintf("answerability=unreachable_fail_closed: %s has %d defer rule(s) (timeout=%ds) permitting only step_up_on.approval_requests_human without allow_on.approval; MCP defer release denies non-allow resolutions", surface, summary.stepUpOnlyRules, timeout),
-			Next:            "Enable resolution_policy.allow_on.approval with a bound defer_resolver_profile or /api/v1/deferred API, or use block/warn.",
+			Next:            "Enable resolution_policy.allow_on.approval while keeping a bound defer_resolver_profile (and optionally configure /api/v1/deferred as an additional channel), or use block/warn.",
 		}
 	case summary.allowApprovalRules > 0:
 		allApprovalBound := summary.allowApprovalWithResolver == summary.allowApprovalRules

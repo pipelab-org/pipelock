@@ -197,7 +197,10 @@ func admitInterceptTaint(ic *InterceptContext, w http.ResponseWriter, body *[]by
 			}
 		}
 	}
-	remedy := p.taintRefusalRemedy(ic.taintTask)
+	remedy := p.nonTaskTaintRefusalRemedy()
+	if decision.Result.Reason == session.TaskPermissionRequired {
+		remedy = p.taintRefusalRemedy(ic.taintTask)
+	}
 	setTaintUnavailableHintFor(w, ic.taint.Result.Reason, decision.ActionClass, remedy)
 	setTaintUnavailableHintFor(w, reason, decision.ActionClass, remedy)
 	refuseInterceptTaint(ic, w, reason, opts)

@@ -1101,20 +1101,33 @@ func taskTaintRecheckReason(admitted, after taintDecision, reauthorized bool) st
 	return ""
 }
 
+func (p *Proxy) sessionAPIReady() bool {
+	if p == nil || p.sessionAPI == nil || p.sessionAPI.currentAPIToken() == "" || p.sessionMgrPtr.Load() == nil {
+		return false
+	}
+	cfg := p.cfgPtr.Load()
+	return cfg != nil && cfg.SessionProfiling.Enabled
+}
+
 func (p *Proxy) taintRefusalRemedy(task forwardTaskAction) session.TaintRefusalRemedy {
 	if task.subject == "" {
 		return session.TaintRemedyUnsupportedSurface
 	}
-	if p != nil && p.sessionAPI != nil && p.sessionAPI.currentAPIToken() != "" && p.sessionMgrPtr.Load() != nil {
-		if cfg := p.cfgPtr.Load(); cfg != nil && cfg.SessionProfiling.Enabled {
-			return session.TaintRemedyOperatorGrant
-		}
+	if p.sessionAPIReady() {
+		return session.TaintRemedyOperatorGrant
 	}
 	return session.TaintRemedyConfigScope
 }
 
-func taintUnavailableHint(reason string, class session.ActionClass) string {
-	return taintUnavailableHintFor(reason, class, session.TaintRemedyConfigScope)
+// nonTaskTaintRefusalRemedy classifies non-hostile untrusted asks, which
+// consult runtime /api/v1/sessions/{key}/trust overrides on any HTTP identity
+// session when the operator session API is ready, and otherwise rely on static
+// taint.trust_overrides config scope.
+func (p *Proxy) nonTaskTaintRefusalRemedy() session.TaintRefusalRemedy {
+	if p.sessionAPIReady() {
+		return session.TaintRemedyOperatorGrant
+	}
+	return session.TaintRemedyConfigScope
 }
 
 func taintUnavailableHintFor(reason string, class session.ActionClass, remedy session.TaintRefusalRemedy) string {

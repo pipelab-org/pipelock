@@ -324,13 +324,9 @@ func StdinIsTerminal() bool {
 	return isStdinTerminal()
 }
 
-// isStdinTerminal checks if os.Stdin is a terminal device.
+// isStdinTerminal checks if os.Stdin is a real terminal device.
 func isStdinTerminal() bool {
-	fi, err := os.Stdin.Stat()
-	if err != nil {
-		return false
-	}
-	return isTerminalInfo(fi)
+	return isFileTerminal(os.Stdin)
 }
 
 // isTerminalInfo treats a character device as a terminal unless it is the null

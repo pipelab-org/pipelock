@@ -26,6 +26,7 @@ import (
 // operator API handlers across the configuration matrix. Any future drift
 // between static readiness checks and real route mounting fails this oracle.
 func TestApprovalReachabilityProducerOracle(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
 	t.Setenv(config.EnvKillSwitchAPIToken, "")
 	const token = "oracle-synthetic-operator-token"
 
@@ -57,13 +58,17 @@ func TestApprovalReachabilityProducerOracle(t *testing.T) {
 						}
 						defer p.Close()
 
-						req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/v1/sessions", nil)
+						req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/api/v1/sessions/oracle-probe/task", strings.NewReader("{"))
 						if withToken {
 							req.Header.Set("Authorization", "Bearer "+token)
 						}
 						w := httptest.NewRecorder()
 						p.Handler().ServeHTTP(w, req)
-						liveSessionAPIReady := w.Code == http.StatusOK
+						// HandleTask returns 400 on malformed JSON only when the
+						// task route is mounted, authenticated, and backed by an
+						// active SessionManager (absent route is 404; disabled
+						// profiling or missing token is 503/401).
+						liveSessionAPIReady := w.Code == http.StatusBadRequest
 
 						got := cfg.AssessApprovalReachability(config.ApprovalReachabilityContext{
 							StdinIsTerminal: false,
@@ -131,13 +136,13 @@ func TestApprovalReachabilityProducerOracle(t *testing.T) {
 							var startup bytes.Buffer
 							ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 							defer cancel()
+							wantStartupErr := withListen && !withToken && (sessionProf || deferEnabled)
 							stop, err := startMCPOperatorAPI(ctx, cfg, deferMgr, audit.NewNop(), &startup, &sessions)
+							if (err != nil) != wantStartupErr {
+								t.Fatalf("startMCPOperatorAPI err=%v, wantErr=%t (prof=%t defer=%t listen=%t token=%t)",
+									err, wantStartupErr, sessionProf, deferEnabled, withListen, withToken)
+							}
 							if err != nil {
-								// Missing token with api_listen and active task/defer consumer is a startup error,
-								// so neither API is reachable.
-								if withToken {
-									t.Fatalf("unexpected startMCPOperatorAPI error with token: %v", err)
-								}
 								got := cfg.AssessApprovalReachability(config.ApprovalReachabilityContext{
 									StdinIsTerminal: false,
 									RuntimeSurface:  "mcp_stdio",
@@ -156,8 +161,18 @@ func TestApprovalReachabilityProducerOracle(t *testing.T) {
 							if fields := strings.Fields(startup.String()); len(fields) >= 6 {
 								addr := fields[5]
 								client := &http.Client{Timeout: 2 * time.Second}
-								probe := func(path string) bool {
-									req, _ := http.NewRequestWithContext(ctx, http.MethodGet, "http://"+addr+path, nil)
+								probeTask := func() bool {
+									req, _ := http.NewRequestWithContext(ctx, http.MethodPost, "http://"+addr+"/api/v1/sessions/oracle-probe/task", strings.NewReader("{"))
+									req.Header.Set("Authorization", "Bearer "+token)
+									resp, reqErr := client.Do(req)
+									if reqErr != nil {
+										return false
+									}
+									_ = resp.Body.Close()
+									return resp.StatusCode == http.StatusBadRequest
+								}
+								probeDefer := func() bool {
+									req, _ := http.NewRequestWithContext(ctx, http.MethodGet, "http://"+addr+"/api/v1/deferred", nil)
 									req.Header.Set("Authorization", "Bearer "+token)
 									resp, reqErr := client.Do(req)
 									if reqErr != nil {
@@ -166,8 +181,8 @@ func TestApprovalReachabilityProducerOracle(t *testing.T) {
 									_ = resp.Body.Close()
 									return resp.StatusCode == http.StatusOK
 								}
-								liveTaskReady = probe("/api/v1/sessions")
-								liveDeferReady = probe("/api/v1/deferred")
+								liveTaskReady = probeTask()
+								liveDeferReady = probeDefer()
 							}
 
 							got := cfg.AssessApprovalReachability(config.ApprovalReachabilityContext{

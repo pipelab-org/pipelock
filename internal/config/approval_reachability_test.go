@@ -99,7 +99,9 @@ func TestAssessApprovalReachability_ExplicitAskHardcodedBlocksAndTTY(t *testing.
 		}
 	}
 
-	// Even with a live TTY, hardcoded fail-closed ActionAsk surfaces and stdio/WS MCP cannot prompt.
+	// Even with a live TTY, hardcoded fail-closed ActionAsk surfaces cannot prompt.
+	// On full-config diagnostics, shared response_scanning.action=ask stays info on
+	// MCP transports while MCP-specific mcp_input_scanning.action=ask still warns.
 	for _, key := range []string{
 		"forward_http/response_scanning",
 		"forward_http/behavioral_baseline",
@@ -107,10 +109,8 @@ func TestAssessApprovalReachability_ExplicitAskHardcodedBlocksAndTTY(t *testing.
 		"tls_intercept/response_scanning",
 		"tls_intercept/a2a_scanning",
 		"reverse_http/response_scanning",
-		"mcp_stdio/response_scanning",
 		"mcp_stdio/mcp_input_or_baseline",
 		"mcp_http_listener/mcp_input_or_baseline",
-		"mcp_ws/response_scanning",
 		"mcp_ws/mcp_input_or_baseline",
 	} {
 		a, ok := byKey[key]
@@ -119,6 +119,18 @@ func TestAssessApprovalReachability_ExplicitAskHardcodedBlocksAndTTY(t *testing.
 		}
 		if a.Answerability != ApprovalAnswerabilityUnreachableClosed || !a.ExplicitAskWarn {
 			t.Errorf("%s = (%q, warn=%v), want (unreachable_fail_closed, true)", key, a.Answerability, a.ExplicitAskWarn)
+		}
+	}
+	for _, key := range []string{
+		"mcp_stdio/response_scanning",
+		"mcp_ws/response_scanning",
+	} {
+		a, ok := byKey[key]
+		if !ok {
+			t.Fatalf("missing assessment for %s", key)
+		}
+		if a.Answerability != ApprovalAnswerabilityUnreachableClosed || a.ExplicitAskWarn {
+			t.Errorf("full-config %s = (%q, warn=%v), want (unreachable_fail_closed, false)", key, a.Answerability, a.ExplicitAskWarn)
 		}
 	}
 }
@@ -215,13 +227,22 @@ func TestAssessApprovalReachability_EdgeAndNilBranches(t *testing.T) {
 		t.Fatalf("nil config returned %+v, want nil", got)
 	}
 
-	// Bound agents without admin API, and admin API without bound agents.
+	// Bound agents without session_profiling vs without token vs token without bound agents.
 	cfg := Defaults()
 	cfg.ForwardProxy.Enabled = true
 	cfg.Agents = map[string]AgentProfile{"worker": {Listeners: []string{"127.0.0.1:18081"}}}
+	cfg.SessionProfiling.Enabled = true
 	gotBoundNoAPI := cfg.AssessApprovalReachability(ApprovalReachabilityContext{RuntimeSurface: "forward_http"})
 	if len(gotBoundNoAPI) != 1 || !strings.Contains(gotBoundNoAPI[0].Detail, "no authenticated session API token") {
 		t.Fatalf("bound without API = %+v", gotBoundNoAPI)
+	}
+
+	cfgProfOff := cfg.Clone()
+	cfgProfOff.SessionProfiling.Enabled = false
+	cfgProfOff.KillSwitch.APIToken = "synthetic-token"
+	gotProfOff := cfgProfOff.AssessApprovalReachability(ApprovalReachabilityContext{RuntimeSurface: "forward_http"})
+	if len(gotProfOff) != 1 || !strings.Contains(gotProfOff[0].Detail, "session_profiling.enabled is false") || strings.Contains(gotProfOff[0].Detail, "no authenticated session API token") {
+		t.Fatalf("bound with token but session_profiling=false = %+v", gotProfOff)
 	}
 
 	cfg.Agents = nil
@@ -357,6 +378,29 @@ func TestAssessApprovalReachability_DeferRulePolicyAccuracy(t *testing.T) {
 		t.Fatalf("step-up-only defer = %+v, want unreachable_fail_closed warn", gotStepUp)
 	}
 
+	// 3b. Mixed step_up_on + allow_on.tool_inventory_baseline can still release
+	// on clean baseline confirmation, so it must NOT report step-up-only warn.
+	cfgMixedStepUpInv := Defaults()
+	cfgMixedStepUpInv.Taint.Enabled = false
+	cfgMixedStepUpInv.Defer.Enabled = true
+	cfgMixedStepUpInv.MCPToolPolicy.Enabled = true
+	cfgMixedStepUpInv.MCPToolPolicy.Rules = []ToolPolicyRule{{
+		Name:        "defer-step-up-and-inventory",
+		ToolPattern: "^sync_",
+		Action:      ActionDefer,
+		ResolutionPolicy: &DeferResolutionPolicy{
+			AllowOn:  DeferAllowOn{ToolInventoryBaseline: true},
+			StepUpOn: DeferStepUpOn{ApprovalRequestsHuman: true},
+		},
+	}}
+	gotMixedStepUpInv := cfgMixedStepUpInv.AssessApprovalReachability(ApprovalReachabilityContext{
+		RuntimeSurface:        "mcp_stdio",
+		MCPDeferAPIConfigured: &adminTrue,
+	})
+	if len(gotMixedStepUpInv) != 1 || gotMixedStepUpInv[0].Answerability != ApprovalAnswerabilityUnreachableClosed || gotMixedStepUpInv[0].ExplicitAskWarn || !strings.Contains(gotMixedStepUpInv[0].Detail, "tool_inventory_baseline") {
+		t.Fatalf("mixed step-up+inventory defer = %+v, want unreachable_fail_closed info mentioning tool_inventory_baseline", gotMixedStepUpInv)
+	}
+
 	// 4. Mixed approval + inventory-baseline rules note the inventory-baseline-only rule count.
 	cfgMixed := Defaults()
 	cfgMixed.Taint.Enabled = false
@@ -477,19 +521,33 @@ func TestAssessApprovalReachability_MCPTaskAPIRequiresSessionProfiling(t *testin
 		t.Errorf("forward_http/taint with session_profiling=false = %q, want unreachable_fail_closed", a.Answerability)
 	}
 
-	// MCP HTTP listener with session_profiling=true + APIToken + empty APIListen
-	// MUST NOT inherit proxyAdminAPI (pipelock mcp proxy requires api_listen).
+	// MCP HTTP listener with session_profiling=true + APIToken + caller auth
+	// + empty APIListen MUST NOT inherit proxyAdminAPI (pipelock mcp proxy
+	// requires api_listen). Control with APIListen set MUST be grantable.
+	authTrue := true
 	cfgNoListen := Defaults()
 	cfgNoListen.Taint.Enabled = true
 	cfgNoListen.SessionProfiling.Enabled = true
 	cfgNoListen.KillSwitch.APIListen = ""
 	cfgNoListen.KillSwitch.APIToken = "synthetic-operator-token"
 	gotNoListen := cfgNoListen.AssessApprovalReachability(ApprovalReachabilityContext{
-		StdinIsTerminal: false,
-		RuntimeSurface:  "mcp_http_listener",
+		StdinIsTerminal:           false,
+		RuntimeSurface:            "mcp_http_listener",
+		MCPListenerAuthConfigured: &authTrue,
 	})
 	if len(gotNoListen) != 1 || gotNoListen[0].Answerability != ApprovalAnswerabilityUnreachableClosed {
 		t.Fatalf("mcp_http_listener without api_listen = %+v, want unreachable_fail_closed", gotNoListen)
+	}
+
+	cfgWithListen := cfgNoListen.Clone()
+	cfgWithListen.KillSwitch.APIListen = "127.0.0.1:9999"
+	gotWithListen := cfgWithListen.AssessApprovalReachability(ApprovalReachabilityContext{
+		StdinIsTerminal:           false,
+		RuntimeSurface:            "mcp_http_listener",
+		MCPListenerAuthConfigured: &authTrue,
+	})
+	if len(gotWithListen) != 1 || gotWithListen[0].Answerability != ApprovalAnswerabilityOperatorAPIGrant {
+		t.Fatalf("mcp_http_listener with api_listen + caller auth = %+v, want operator_api_grantable", gotWithListen)
 	}
 }
 

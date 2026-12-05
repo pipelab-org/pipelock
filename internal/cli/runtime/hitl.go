@@ -40,3 +40,23 @@ func emitApprovalReachabilityNotices(w io.Writer, prefix string, cfg *config.Con
 		_, _ = fmt.Fprintf(w, "%s%s\n", prefix, line)
 	}
 }
+
+func (s *Server) approvalReachabilityContext(cfg *config.Config) config.ApprovalReachabilityContext {
+	adminAPIReady := s.proxy.SessionAPI() != nil && cfg.EffectiveKillSwitchAPIToken() != "" && cfg.SessionProfiling.Enabled
+	surfaces := []string{"forward_http", "tls_intercept", "connect_passthrough", "fetch", "reverse_http", "websocket"}
+	ctx := config.ApprovalReachabilityContext{
+		StdinIsTerminal:    s.approverIsTerminal,
+		RuntimeSurfaces:    surfaces,
+		AdminAPIConfigured: &adminAPIReady,
+	}
+	if s.hasMCPListen {
+		ctx.RuntimeSurfaces = append(ctx.RuntimeSurfaces, "mcp_http_listener")
+		mcpTaskReady := false
+		mcpDeferReady := false
+		mcpListenerAuth := s.mcpListenerBearerToken != "" || s.opts.MCPAuthTokenFile != ""
+		ctx.MCPTaskAPIConfigured = &mcpTaskReady
+		ctx.MCPDeferAPIConfigured = &mcpDeferReady
+		ctx.MCPListenerAuthConfigured = &mcpListenerAuth
+	}
+	return ctx
+}

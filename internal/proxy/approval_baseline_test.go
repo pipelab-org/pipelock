@@ -67,9 +67,10 @@ func TestApprovalBaseline_FreshInstallHTTP(t *testing.T) {
 			t.Fatalf("external GET status=%d hits=%d body=%s", getW.Code, upstreamHits.Load(), getW.Body.String())
 		}
 
-		// Post after untrusted read fails closed on headless proxy; anonymous
-		// session must report unsupported_surface (never advertise operator /task grant)
-		// and must never echo the synthetic payload canary.
+		// Post after non-hostile untrusted read fails closed on headless proxy;
+		// without an active session API, an anonymous session relies on config_scope
+		// (taint.trust_overrides) and must never advertise an inactive operator
+		// session API or echo the synthetic payload canary.
 		postReq := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "http://peer.vendor.example/api/issues/1/comments", strings.NewReader(`{"body":"`+syntheticCanary+`"}`))
 		postReq.RemoteAddr = "127.0.0.1:41001"
 		postW := httptest.NewRecorder()
@@ -77,7 +78,7 @@ func TestApprovalBaseline_FreshInstallHTTP(t *testing.T) {
 		if postW.Code != http.StatusForbidden || upstreamHits.Load() != 2 {
 			t.Fatalf("post-taint POST status=%d hits=%d body=%s", postW.Code, upstreamHits.Load(), postW.Body.String())
 		}
-		wantHint := session.TaintApprovalUnavailableHintFor(session.ActionClassPublish, session.TaintRemedyUnsupportedSurface)
+		wantHint := session.TaintApprovalUnavailableHintFor(session.ActionClassPublish, session.TaintRemedyConfigScope)
 		if got := postW.Header().Get("X-Pipelock-Hint"); got != wantHint {
 			t.Fatalf("anonymous forward X-Pipelock-Hint = %q, want %q", got, wantHint)
 		}
@@ -85,7 +86,57 @@ func TestApprovalBaseline_FreshInstallHTTP(t *testing.T) {
 			t.Fatalf("refusal leaked request payload canary: hint=%q body=%q", postW.Header().Get("X-Pipelock-Hint"), postW.Body.String())
 		}
 		if strings.Contains(postW.Header().Get("X-Pipelock-Hint"), "operator session API") {
-			t.Fatalf("anonymous surface must not advertise operator session API grant: %q", postW.Header().Get("X-Pipelock-Hint"))
+			t.Fatalf("headless proxy without session API must not advertise operator session API grant: %q", postW.Header().Get("X-Pipelock-Hint"))
+		}
+	})
+
+	t.Run("B1_anonymous_non_task_ask_with_session_api_offers_operator_grant_for_trust", func(t *testing.T) {
+		var upstreamHits atomic.Int32
+		backend := newIPv4Server(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			upstreamHits.Add(1)
+			w.Header().Set("Content-Type", "text/plain")
+			_, _ = w.Write([]byte("untrusted external read"))
+		}))
+		t.Cleanup(backend.Close)
+
+		_, p, stop := setupForwardProxyWithInstance(t, func(cfg *config.Config) {
+			cfg.SessionProfiling.Enabled = true
+			cfg.KillSwitch.APIToken = "synthetic-operator-token"
+			cfg.Taint.Enabled = true
+			cfg.Taint.Policy = config.ModeBalanced
+			cfg.ResponseScanning.Enabled = true
+			cfg.ResponseScanning.Action = config.ActionWarn
+			cfg.RequestBodyScanning.Enabled = false
+		})
+		defer stop()
+		approver := hitl.New(1, hitl.WithTerminal(false))
+		t.Cleanup(approver.Close)
+		p.approver = approver
+		installForwardTestDialer(p, backend.Listener.Addr().String())
+
+		getReq := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "http://api.example.com/feed", nil)
+		getReq.RemoteAddr = "127.0.0.1:41999"
+		getW := httptest.NewRecorder()
+		p.handleForwardHTTP(getW, getReq)
+		if getW.Code != http.StatusOK {
+			t.Fatalf("GET status=%d body=%s", getW.Code, getW.Body.String())
+		}
+
+		// Non-hostile untrusted ask can be cleared via /api/v1/sessions/{key}/trust
+		// even on an anonymous HTTP session when the operator session API is ready.
+		postReq := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "http://peer.vendor.example/api/post", strings.NewReader("payload"))
+		postReq.RemoteAddr = "127.0.0.1:41999"
+		postW := httptest.NewRecorder()
+		p.handleForwardHTTP(postW, postReq)
+		if postW.Code != http.StatusForbidden {
+			t.Fatalf("POST status=%d body=%s", postW.Code, postW.Body.String())
+		}
+		wantHint := session.TaintApprovalUnavailableHintFor(session.ActionClassPublish, session.TaintRemedyOperatorGrant)
+		if got := postW.Header().Get("X-Pipelock-Hint"); got != wantHint {
+			t.Fatalf("anonymous non-task ask with session API hint = %q, want %q", got, wantHint)
+		}
+		if strings.Contains(postW.Body.String(), "POST /api/v1/sessions/{key}/task") {
+			t.Fatalf("non-task ask must not advertise POST /task in body: %s", postW.Body.String())
 		}
 	})
 
@@ -256,43 +307,59 @@ func TestApprovalBaseline_FreshInstallHTTP(t *testing.T) {
 	})
 
 	t.Run("audit_mode_forward_post_after_untrusted_read_unchanged", func(t *testing.T) {
-		var upstreamHits atomic.Int32
-		backend := newIPv4Server(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-			upstreamHits.Add(1)
-			w.Header().Set("Content-Type", "text/plain")
-			_, _ = w.Write([]byte("external audit content"))
-		}))
-		t.Cleanup(backend.Close)
+		runPair := func(auditMode bool) (int, int32, string) {
+			var upstreamHits atomic.Int32
+			backend := newIPv4Server(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				upstreamHits.Add(1)
+				w.Header().Set("Content-Type", "text/plain")
+				_, _ = w.Write([]byte("external audit content"))
+			}))
+			t.Cleanup(backend.Close)
 
-		_, p, stop := setupForwardProxyWithInstance(t, func(cfg *config.Config) {
-			enforce := false
-			cfg.Enforce = &enforce
-			cfg.Taint.Enabled = true
-			cfg.Taint.Policy = config.ModePermissive
-			cfg.ResponseScanning.Enabled = true
-			cfg.ResponseScanning.Action = config.ActionWarn
-			cfg.RequestBodyScanning.Enabled = false
-		})
-		defer stop()
-		installForwardTestDialer(p, backend.Listener.Addr().String())
+			_, p, stop := setupForwardProxyWithInstance(t, func(cfg *config.Config) {
+				enforce := !auditMode
+				cfg.Enforce = &enforce
+				cfg.Taint.Enabled = true
+				if auditMode {
+					cfg.Taint.Policy = config.ModePermissive
+				} else {
+					cfg.Taint.Policy = config.ModeBalanced
+				}
+				cfg.ResponseScanning.Enabled = true
+				cfg.ResponseScanning.Action = config.ActionWarn
+				cfg.RequestBodyScanning.Enabled = false
+			})
+			defer stop()
+			approver := hitl.New(1, hitl.WithTerminal(false))
+			t.Cleanup(approver.Close)
+			p.approver = approver
+			installForwardTestDialer(p, backend.Listener.Addr().String())
 
-		getReq := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "http://api.example.com/audit-src", nil)
-		getReq.RemoteAddr = "127.0.0.1:43001"
-		getW := httptest.NewRecorder()
-		p.handleForwardHTTP(getW, getReq)
-		if getW.Code != http.StatusOK {
-			t.Fatalf("audit GET status=%d body=%s", getW.Code, getW.Body.String())
+			getReq := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "http://api.example.com/audit-src", nil)
+			getReq.RemoteAddr = "127.0.0.1:43001"
+			getW := httptest.NewRecorder()
+			p.handleForwardHTTP(getW, getReq)
+			if getW.Code != http.StatusOK {
+				t.Fatalf("GET (audit=%t) status=%d body=%s", auditMode, getW.Code, getW.Body.String())
+			}
+
+			postReq := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "http://peer.vendor.example/api/audit", strings.NewReader(`{"body":"audit-ok"}`))
+			postReq.RemoteAddr = "127.0.0.1:43001"
+			postW := httptest.NewRecorder()
+			p.handleForwardHTTP(postW, postReq)
+			return postW.Code, upstreamHits.Load(), postW.Header().Get("X-Pipelock-Hint")
 		}
 
-		postReq := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "http://peer.vendor.example/api/audit", strings.NewReader(`{"body":"audit-ok"}`))
-		postReq.RemoteAddr = "127.0.0.1:43001"
-		postW := httptest.NewRecorder()
-		p.handleForwardHTTP(postW, postReq)
-		if postW.Code != http.StatusOK || upstreamHits.Load() != 2 {
-			t.Fatalf("audit POST status=%d hits=%d body=%s, want 200/2", postW.Code, upstreamHits.Load(), postW.Body.String())
+		// Enforcing control must refuse the same post-untrusted POST with a hint.
+		enfCode, enfHits, enfHint := runPair(false)
+		if enfCode != http.StatusForbidden || enfHits != 1 || enfHint == "" {
+			t.Fatalf("enforcing control POST status=%d hits=%d hint=%q, want 403/1/non-empty", enfCode, enfHits, enfHint)
 		}
-		if got := postW.Header().Get("X-Pipelock-Hint"); got != "" {
-			t.Fatalf("audit-mode allow must not attach X-Pipelock-Hint: %q", got)
+
+		// Audit mode must allow the same POST without attaching a refusal hint.
+		audCode, audHits, audHint := runPair(true)
+		if audCode != http.StatusOK || audHits != 2 || audHint != "" {
+			t.Fatalf("audit POST status=%d hits=%d hint=%q, want 200/2/empty", audCode, audHits, audHint)
 		}
 	})
 }

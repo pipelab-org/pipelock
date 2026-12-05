@@ -5,19 +5,18 @@ package diag
 
 import (
 	"github.com/luckyPipewrench/pipelock/internal/config"
-	"github.com/luckyPipewrench/pipelock/internal/hitl"
 )
-
-// doctorStdinIsTerminal is a package hook so tests can deterministically verify
-// both interactive-TTY and headless/non-TTY doctor reports.
-var doctorStdinIsTerminal = hitl.StdinIsTerminal
 
 func checkDoctorApprovalReachability(cfg *config.Config) []doctorReportCheck {
 	if cfg == nil {
 		return nil
 	}
+	// Doctor inspects static YAML and cannot know whether the deployed proxy
+	// process runs attached to an interactive terminal. Evaluate headless so an
+	// operator running `pipelock doctor` from SSH never gets a false OK for a
+	// daemon or container deployment.
 	assessments := cfg.AssessApprovalReachability(config.ApprovalReachabilityContext{
-		StdinIsTerminal: doctorStdinIsTerminal(),
+		StdinIsTerminal: false,
 	})
 	checks := make([]doctorReportCheck, 0, len(assessments))
 	for _, a := range assessments {
