@@ -122,7 +122,7 @@ For v1/v2 chains, exit 0 = integrity verified and the end proven for the declare
 
 For v3, INCOMPLETE or UNSUPPORTED evidence exits 3, as does a valid prefix
 with an unproven end by default. --allow-prefix accepts only the prefix.
-Without a pinned --key it exits 1 unless --allow-unpinned is set.
+Otherwise, without a pinned --key it exits 1 unless --allow-unpinned is set.
 Results with accepted gaps may also exit 0. Invalid evidence exits 1; usage or configuration errors exit 2.
 
 Exit 0 = the receipt is valid and the requested report was delivered; exit 1 = invalid, malformed, refused (a symlink inside an evidence directory, an entry filed under the wrong session), or report delivery failed; exit 2 = usage or configuration error, such as a malformed --key or a missing directory.

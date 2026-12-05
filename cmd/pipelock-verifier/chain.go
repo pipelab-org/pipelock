@@ -120,7 +120,7 @@ end_proof, scope, and signer trust.
 
 For v3, INCOMPLETE or UNSUPPORTED evidence exits 3, as does a valid prefix
 with an unproven end by default. --allow-prefix accepts only the prefix.
-Without a pinned --key it exits 1 unless --allow-unpinned is set.
+Otherwise, without a pinned --key it exits 1 unless --allow-unpinned is set.
 Results with accepted gaps may also exit 0. Invalid evidence exits 1.`,
 		Args: func(cmd *cobra.Command, args []string) error {
 			if len(args) == 0 || opts.asDir {

@@ -44,7 +44,7 @@ func TestChainHelpExitCodes(t *testing.T) {
 	for _, tc := range []struct{ name, text string }{
 		{"legacy prefix", "prints VALID PREFIX, END UNPROVEN and exits 3"},
 		{"v3 incomplete", "INCOMPLETE or UNSUPPORTED evidence exits 3"},
-		{"v3 prefix trust", "exits 1 unless --allow-unpinned is set"},
+		{"v3 prefix trust", "Otherwise, without a pinned --key it exits 1 unless --allow-unpinned is set"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			if !strings.Contains(newChainCmd().Long, tc.text) {
