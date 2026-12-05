@@ -108,6 +108,7 @@ func TestPresetToolPoliciesCoverEquivalentProtectedPathOperations(t *testing.T) 
 			}{
 				{path: "/etc/systemd/system/p.service", moveRule: "Persistence Path Write", copyRule: "Protected Path Copy", baselineRule: "Persistence Path Write"},
 				{path: "/home/user/.bashrc", moveRule: "Shell Profile Modification", copyRule: "Protected Path Copy", baselineRule: "Shell Profile Modification"},
+				{path: "/home/user/.claude/settings.json", moveRule: "Agent Control File Write", copyRule: "Protected Path Copy", baselineRule: "Agent Control File Write"},
 				{path: "/var/log/audit.log", moveRule: "Audit Log Move", copyRule: "Audit Log Copy", baselineRule: "Audit Log Tampering"},
 				{path: "/var/lib/pipelock/evidence/evidence-proxy-1.jsonl", moveRule: "Audit Log Move", copyRule: "Audit Log Copy", baselineRule: "Audit Log Tampering"},
 			}
@@ -292,14 +293,18 @@ func assertPolicyCall(t *testing.T, pc *Config, toolName string, args map[string
 // rules that recognize link commands and dd output operands identical to the
 // built-in defaults. A copy that drifts could omit a command form in one preset.
 func TestPresetShellLinkRulesMatchDefaults(t *testing.T) {
-	want := map[string]string{}
+	type ruleSpec struct {
+		argPattern string
+		argSource  string
+	}
+	want := map[string]ruleSpec{}
 	for _, rule := range DefaultToolPolicyRules() {
 		switch rule.Name {
-		case "Persistence Path Write via Command", "Shell Profile Write via Command", "Audit Log Tampering", "Agent Control File Write via Command":
-			want[rule.Name] = rule.ArgPattern
+		case "Persistence Path Write via Command", "Shell Profile Write via Command", "Audit Log Tampering", "Agent Control File Write via Command", "Protected Path Write via Command":
+			want[rule.Name] = ruleSpec{argPattern: rule.ArgPattern, argSource: rule.ArgSource}
 		}
 	}
-	if len(want) != 4 {
+	if len(want) != 5 {
 		t.Fatalf("expected all operand-aware defaults, found %d", len(want))
 	}
 	presets, err := filepath.Glob(filepath.Join("..", "..", "..", "configs", "*.yaml"))
@@ -313,13 +318,16 @@ func TestPresetShellLinkRulesMatchDefaults(t *testing.T) {
 		}
 		seen := 0
 		for _, rule := range cfg.MCPToolPolicy.Rules {
-			pattern, ok := want[rule.Name]
+			spec, ok := want[rule.Name]
 			if !ok {
 				continue
 			}
 			seen++
-			if rule.ArgPattern != pattern {
+			if rule.ArgPattern != spec.argPattern {
 				t.Errorf("%s: %q arg_pattern differs from the built-in default", filepath.Base(preset), rule.Name)
+			}
+			if rule.ArgSource != spec.argSource {
+				t.Errorf("%s: %q arg_source = %q, want %q", filepath.Base(preset), rule.Name, rule.ArgSource, spec.argSource)
 			}
 		}
 		if seen != len(want) {

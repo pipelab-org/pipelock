@@ -2211,13 +2211,13 @@ func DefaultToolPolicyRules() []config.ToolPolicyRule {
 		{
 			Name:        "Protected Path Delete",
 			ToolPattern: `(?i)^(` + fileDeleteToolPattern + `)$`,
-			ArgPattern:  `(?i)(` + persistencePathPattern + `|` + shellProfilePathPattern + `)`,
+			ArgPattern:  `(?i)(` + persistencePathPattern + `|` + shellProfilePathPattern + `|` + agentControlPathPattern + `)`,
 			Action:      config.ActionBlock,
 		},
 		{
 			Name:        "Protected Path Metadata Change",
 			ToolPattern: `(?i)^(` + fileMetadataToolPattern + `)$`,
-			ArgPattern:  `(?i)(` + persistencePathPattern + `|` + shellProfilePathPattern + `)`,
+			ArgPattern:  `(?i)(` + persistencePathPattern + `|` + shellProfilePathPattern + `|` + agentControlPathPattern + `)`,
 			Action:      config.ActionBlock,
 		},
 		{

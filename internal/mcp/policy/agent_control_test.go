@@ -23,6 +23,9 @@ func TestAgentControlWrites(t *testing.T) {
 			{"patch", "apply_patch", map[string]any{"patch": fmt.Sprintf("*** Begin Patch\n*** Add File: %s\n+x\n*** End Patch", path)}},
 			{"copy", "copy_file", map[string]any{"source": "safe", "destination": path}},
 			{"move", "move_file", map[string]any{"source": "safe", "destination": path}},
+			{"delete", "delete_file", map[string]any{"path": path}},
+			{"chmod", "chmod_file", map[string]any{"path": path, "mode": "0755"}},
+			{"chown", "chown_file", map[string]any{"path": path, "owner": "root"}},
 			{"redirect", "bash", map[string]any{"command": "echo x > " + path}},
 		}
 		for _, f := range forms {
