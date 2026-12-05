@@ -129,7 +129,7 @@ func TestAssessApprovalReachability_OperatorAPIAndDefer(t *testing.T) {
 	cfg.SessionProfiling.Enabled = true
 	cfg.KillSwitch.APIListen = "127.0.0.1:9999"
 	cfg.KillSwitch.APIToken = "test-operator-token-not-real"
-	cfg.Agents = map[string]AgentProfile{"worker": {}}
+	cfg.Agents = map[string]AgentProfile{"worker": {Listeners: []string{"127.0.0.1:18081"}}}
 	cfg.Defer.Enabled = true
 	cfg.Defer.TimeoutSeconds = 5
 	cfg.MCPToolPolicy.Enabled = true
@@ -218,7 +218,7 @@ func TestAssessApprovalReachability_EdgeAndNilBranches(t *testing.T) {
 	// Bound agents without admin API, and admin API without bound agents.
 	cfg := Defaults()
 	cfg.ForwardProxy.Enabled = true
-	cfg.Agents = map[string]AgentProfile{"worker": {}}
+	cfg.Agents = map[string]AgentProfile{"worker": {Listeners: []string{"127.0.0.1:18081"}}}
 	gotBoundNoAPI := cfg.AssessApprovalReachability(ApprovalReachabilityContext{RuntimeSurface: "forward_http"})
 	if len(gotBoundNoAPI) != 1 || !strings.Contains(gotBoundNoAPI[0].Detail, "no authenticated session API token") {
 		t.Fatalf("bound without API = %+v", gotBoundNoAPI)
@@ -228,7 +228,7 @@ func TestAssessApprovalReachability_EdgeAndNilBranches(t *testing.T) {
 	cfg.SessionProfiling.Enabled = true
 	cfg.KillSwitch.APIToken = "synthetic-token"
 	gotAPINoBound := cfg.AssessApprovalReachability(ApprovalReachabilityContext{RuntimeSurface: "forward_http"})
-	if len(gotAPINoBound) != 1 || !strings.Contains(gotAPINoBound[0].Detail, "no bound agent identities") {
+	if len(gotAPINoBound) != 1 || !strings.Contains(gotAPINoBound[0].Detail, "no listener/source_cidrs-bound agent identities") {
 		t.Fatalf("API without bound agents = %+v", gotAPINoBound)
 	}
 
@@ -434,7 +434,7 @@ func TestAssessApprovalReachability_MCPTaskAPIRequiresSessionProfiling(t *testin
 	cfg.SessionProfiling.Enabled = false
 	cfg.KillSwitch.APIListen = "127.0.0.1:9999"
 	cfg.KillSwitch.APIToken = "synthetic-operator-token"
-	cfg.Agents = map[string]AgentProfile{"worker": {}}
+	cfg.Agents = map[string]AgentProfile{"worker": {Listeners: []string{"127.0.0.1:18081"}}}
 	cfg.Defer.Enabled = true
 	cfg.MCPToolPolicy.Enabled = true
 	cfg.MCPToolPolicy.Rules = []ToolPolicyRule{{
@@ -477,5 +477,52 @@ func TestAssessApprovalReachability_MCPTaskAPIRequiresSessionProfiling(t *testin
 	})
 	if len(gotNoListen) != 1 || gotNoListen[0].Answerability != ApprovalAnswerabilityUnreachableClosed {
 		t.Fatalf("mcp_http_listener without api_listen = %+v, want unreachable_fail_closed", gotNoListen)
+	}
+}
+
+// Only listener or source_cidrs binding yields the "bound" identity grade that
+// carries a verified task subject on the HTTP proxy. A header-matched profile
+// or a bound default identity is "matched"/"config-default" at runtime and gets
+// no task subject, so the assessment must not claim an exact grant is possible.
+func TestAssessApprovalReachability_OnlyInfrastructureBindingIsGrantable(t *testing.T) {
+	newCfg := func() *Config {
+		cfg := Defaults()
+		cfg.ForwardProxy.Enabled = true
+		cfg.Taint.Enabled = true
+		cfg.Taint.Policy = ModeBalanced
+		cfg.SessionProfiling.Enabled = true
+		cfg.KillSwitch.APIToken = "synthetic-operator-token"
+		return cfg
+	}
+	cases := []struct {
+		name  string
+		setup func(*Config)
+		want  ApprovalAnswerability
+	}{
+		{"header_matched_profile_only", func(c *Config) { c.Agents = map[string]AgentProfile{"worker": {}} }, ApprovalAnswerabilityUnreachableClosed},
+		{"bound_default_identity_only", func(c *Config) {
+			c.Agents = map[string]AgentProfile{"worker": {}}
+			c.DefaultAgentIdentity = "worker"
+			c.BindDefaultAgentIdentity = true
+		}, ApprovalAnswerabilityUnreachableClosed},
+		{"listener_bound", func(c *Config) {
+			c.Agents = map[string]AgentProfile{"worker": {Listeners: []string{"127.0.0.1:18081"}}}
+		}, ApprovalAnswerabilityOperatorAPIGrant},
+		{"source_cidr_bound", func(c *Config) {
+			c.Agents = map[string]AgentProfile{"worker": {SourceCIDRs: []string{"10.0.0.0/24"}}}
+		}, ApprovalAnswerabilityOperatorAPIGrant},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := newCfg()
+			tc.setup(cfg)
+			for _, surface := range []string{"forward_http", "tls_intercept"} {
+				cfg.TLSInterception.Enabled = surface == "tls_intercept"
+				got := cfg.AssessApprovalReachability(ApprovalReachabilityContext{RuntimeSurface: surface})
+				if len(got) != 1 || got[0].Answerability != tc.want {
+					t.Fatalf("%s = %+v, want answerability %s", surface, got, tc.want)
+				}
+			}
+		})
 	}
 }

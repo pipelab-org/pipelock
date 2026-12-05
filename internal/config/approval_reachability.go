@@ -78,7 +78,7 @@ func (c *Config) AssessApprovalReachability(ctx ApprovalReachabilityContext) []A
 	proxyAdminAPI := c.proxySessionAPIReady(ctx)
 	mcpTaskAPI := c.mcpTaskAPIReady(ctx)
 	mcpDeferAPI := c.mcpDeferAPIReady(ctx)
-	hasBoundAgents := len(c.Agents) > 0 || (c.BindDefaultAgentIdentity && c.DefaultAgentIdentity != "")
+	hasBoundAgents := c.hasInfrastructureBoundAgent()
 
 	include := func(surface string) bool {
 		return ctx.RuntimeSurface == "" || ctx.RuntimeSurface == surface
@@ -455,6 +455,21 @@ func (c *Config) AssessApprovalReachability(ctx ApprovalReachabilityContext) []A
 	return out
 }
 
+// hasInfrastructureBoundAgent reports whether any agent profile can resolve to
+// the spoof-proof "bound" identity grade. Only that grade carries a verified
+// task subject on the HTTP proxy, which an exact task grant requires. A
+// per-agent listener or a source_cidrs match establishes it. A profile selected
+// by the X-Pipelock-Agent header (matched), or by default_agent_identity
+// (config-default, even with bind_default_agent_identity), does not.
+func (c *Config) hasInfrastructureBoundAgent() bool {
+	for _, profile := range c.Agents {
+		if len(profile.Listeners) > 0 || len(profile.SourceCIDRs) > 0 {
+			return true
+		}
+	}
+	return false
+}
+
 func assessHTTPTaintSurface(surface string, stdinIsTerminal, adminAPI, hasBoundAgents bool) ApprovalSurfaceAssessment {
 	switch {
 	case stdinIsTerminal:
@@ -471,17 +486,17 @@ func assessHTTPTaintSurface(surface string, stdinIsTerminal, adminAPI, hasBoundA
 			Producer:      "taint",
 			Configured:    true,
 			Answerability: ApprovalAnswerabilityOperatorAPIGrant,
-			Detail:        fmt.Sprintf("answerability=operator_api_grantable: %s stdin is non-terminal; bound agent sessions can receive exact /api/v1/sessions/{key}/task grants, while anonymous clients fail closed with no runtime grant path", surface),
+			Detail:        fmt.Sprintf("answerability=operator_api_grantable: %s stdin is non-terminal; listener- or source_cidrs-bound agent sessions can receive exact /api/v1/sessions/{key}/task grants, while header-declared, default-identity and anonymous clients fail closed with no runtime grant path", surface),
 		}
 	default:
 		detail := fmt.Sprintf("answerability=unreachable_fail_closed: %s stdin is non-terminal and ", surface)
 		switch {
 		case !adminAPI && !hasBoundAgents:
-			detail += "no authenticated session API or bound agent identities are configured, so taint asks fail closed"
+			detail += "no authenticated session API or listener/source_cidrs-bound agent identities are configured, so taint asks fail closed"
 		case !adminAPI:
 			detail += "no authenticated session API token is configured, so taint asks fail closed"
 		default:
-			detail += "no bound agent identities are configured (anonymous IP sessions cannot receive /api/v1/sessions/{key}/task grants), so taint asks fail closed"
+			detail += "no listener/source_cidrs-bound agent identities are configured (anonymous, header-declared and default-identity sessions have no verified task subject and cannot receive /api/v1/sessions/{key}/task grants), so taint asks fail closed"
 		}
 		return ApprovalSurfaceAssessment{
 			Surface:       surface,
@@ -489,7 +504,7 @@ func assessHTTPTaintSurface(surface string, stdinIsTerminal, adminAPI, hasBoundA
 			Configured:    true,
 			Answerability: ApprovalAnswerabilityUnreachableClosed,
 			Detail:        detail,
-			Next:          "Use bound agent identities with an authenticated session API for exact task grants, or declare an explicit scoped rule.",
+			Next:          "Bind an agent with a per-agent listener or source_cidrs and configure an authenticated session API for exact task grants, or declare an explicit scoped rule.",
 		}
 	}
 }

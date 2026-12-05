@@ -44,8 +44,11 @@ func TestApprovalReachabilityProducerOracle(t *testing.T) {
 							cfg.KillSwitch.APIToken = token
 						}
 						if withBoundAgent {
-							cfg.BindDefaultAgentIdentity = true
-							cfg.DefaultAgentIdentity = "worker"
+							// Only listener or source_cidrs binding yields the
+							// verified task subject a grant needs; the proxy
+							// package's identity-grade oracle proves a bound
+							// default or header-matched profile does not.
+							cfg.Agents = map[string]config.AgentProfile{"worker": {Listeners: []string{"127.0.0.1:18081"}}}
 						}
 
 						p, err := proxy.New(cfg, audit.NewNop(), nil, nil)

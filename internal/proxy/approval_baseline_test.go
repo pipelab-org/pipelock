@@ -4,6 +4,7 @@
 package proxy
 
 import (
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -406,5 +407,100 @@ func TestTaintRefusalHintNamesTaskPostWhenProfilingEnabled(t *testing.T) {
 	}
 	if !strings.Contains(body, route) {
 		t.Fatalf("ready operator route omitted from refusal: %s", body)
+	}
+}
+
+// The doctor's operator_api_grantable claim must match what a real forward
+// request on each identity grade experiences. A task grant needs a verified
+// task subject, which only the bound (listener or source_cidrs) grade carries;
+// header-matched and default-identity sessions are refused with no grant route.
+func TestApprovalReachabilityMatchesRuntimeForIdentityGrades(t *testing.T) {
+	const target = "http://peer.vendor.example/api/postMessage"
+	cases := []struct {
+		name       string
+		setup      func(*config.Config)
+		request    func(t *testing.T) *http.Request
+		wantRemedy session.TaintRefusalRemedy
+	}{
+		{
+			name: "bound_default_identity_is_config_default",
+			setup: func(cfg *config.Config) {
+				cfg.Agents = map[string]config.AgentProfile{"worker": {}}
+				cfg.DefaultAgentIdentity = "worker"
+				cfg.BindDefaultAgentIdentity = true
+			},
+			request: func(t *testing.T) *http.Request {
+				return httptest.NewRequestWithContext(t.Context(), http.MethodPost, target, strings.NewReader("hello"))
+			},
+			wantRemedy: session.TaintRemedyUnsupportedSurface,
+		},
+		{
+			name:  "header_matched_profile",
+			setup: func(cfg *config.Config) { cfg.Agents = map[string]config.AgentProfile{"worker": {}} },
+			request: func(t *testing.T) *http.Request {
+				r := httptest.NewRequestWithContext(t.Context(), http.MethodPost, target, strings.NewReader("hello"))
+				r.Header.Set("X-Pipelock-Agent", "worker")
+				return r
+			},
+			wantRemedy: session.TaintRemedyUnsupportedSurface,
+		},
+		{
+			name: "listener_bound_profile",
+			setup: func(cfg *config.Config) {
+				cfg.Agents = map[string]config.AgentProfile{"worker": {Listeners: []string{"127.0.0.1:18081"}}}
+			},
+			request: func(t *testing.T) *http.Request {
+				ctx := edition.WithAgentOverride(t.Context(), "worker")
+				return httptest.NewRequestWithContext(ctx, http.MethodPost, target, strings.NewReader("hello"))
+			},
+			wantRemedy: session.TaintRemedyOperatorGrant,
+		},
+	}
+	for i, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			backend := newIPv4Server(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.WriteHeader(http.StatusNoContent)
+			}))
+			t.Cleanup(backend.Close)
+			_, proxy, stop := setupForwardProxyWithInstance(t, func(cfg *config.Config) {
+				cfg.SessionProfiling.Enabled = true
+				cfg.Taint.Enabled = true
+				cfg.Taint.Policy = config.ModeBalanced
+				cfg.KillSwitch.APIToken = "synthetic-operator-token"
+				tc.setup(cfg)
+			})
+			defer stop()
+			proxy.approver = nil
+			installForwardTestDialer(proxy, backend.Listener.Addr().String())
+
+			req := tc.request(t)
+			req.Header.Set("Content-Type", "text/plain")
+			req.RemoteAddr = fmt.Sprintf("127.0.0.1:%d", 42200+i)
+			cfg := proxy.CurrentConfig()
+			_, id := proxy.resolveAgentFromRequest(req)
+			clientIP, _ := requestMeta(req)
+			rec := proxy.sessionMgrPtr.Load().GetOrCreate(responseTaintSessionKey(cfg, id.Name, clientIP, id.Auth))
+			observeHTTPResponseFindings(rec, cfg, "https://docs.vendor.example/page", "text/plain", "forward_response", []session.HostileFindingKind{session.FindingDLP})
+
+			w := httptest.NewRecorder()
+			proxy.handleForwardHTTP(w, req)
+			if w.Code != http.StatusForbidden || !strings.Contains(w.Body.String(), "task_approval_unavailable") {
+				t.Fatalf("status=%d body=%s", w.Code, w.Body.String())
+			}
+			wantHint := session.TaintApprovalUnavailableHintFor(session.ActionClassPublish, tc.wantRemedy)
+			if got := w.Header().Get("X-Pipelock-Hint"); got != wantHint {
+				t.Fatalf("hint = %q, want %q (auth=%s)", got, wantHint, id.Auth)
+			}
+
+			doctor := cfg.AssessApprovalReachability(config.ApprovalReachabilityContext{RuntimeSurface: "forward_http"})
+			if len(doctor) != 1 {
+				t.Fatalf("doctor assessments = %+v", doctor)
+			}
+			doctorGrantable := doctor[0].Answerability == config.ApprovalAnswerabilityOperatorAPIGrant
+			runtimeGrantable := tc.wantRemedy == session.TaintRemedyOperatorGrant
+			if doctorGrantable != runtimeGrantable {
+				t.Fatalf("doctor grantable=%t (%s) but the live refusal remedy is %s", doctorGrantable, doctor[0].Answerability, tc.wantRemedy)
+			}
+		})
 	}
 }
