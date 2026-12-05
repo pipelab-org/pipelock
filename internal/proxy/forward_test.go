@@ -1361,7 +1361,7 @@ func forwardTaintAskPost(t *testing.T, approver *hitl.Approver) (int, string, in
 	}
 	if postResp.StatusCode == http.StatusForbidden {
 		hint := postResp.Header.Get("X-Pipelock-Hint")
-		if hint != session.TaintApprovalUnavailableHint(session.ActionClassPublish) || !strings.Contains(string(got), hint) {
+		if hint != session.TaintApprovalUnavailableHintFor(session.ActionClassPublish, session.TaintRemedyConfigScope) || !strings.Contains(string(got), hint) {
 			t.Fatalf("hint=%q body=%q", hint, got)
 		}
 	}

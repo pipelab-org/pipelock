@@ -16,6 +16,7 @@ import (
 	"net/http/httptest"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -123,7 +124,7 @@ func TestStdioTaskPermissionNonTerminalApprover(t *testing.T) {
 		config.ActionWarn, config.ActionBlock, blocked, nil, nil, opts)
 	denial := <-blocked
 	if out.Len() != 0 || !strings.Contains(denial.ErrorMessage, "task_approval_unavailable") ||
-		!strings.Contains(string(denial.ErrorData), session.TaintApprovalUnavailableHint(session.ActionClassWrite)) ||
+		!strings.Contains(string(denial.ErrorData), session.TaintApprovalUnavailableHintFor(session.ActionClassWrite, session.TaintRemedyUnsupportedSurface)) ||
 		!strings.Contains(denial.ErrorMessage, "not a terminal") {
 		t.Fatalf("upstream=%s denial=%q", out.String(), denial.ErrorMessage)
 	}
@@ -283,20 +284,35 @@ func (taskPermissionTestStore) Delete(string)                         {}
 
 type httpTaskPermissionRecorder struct {
 	listenerDiagnosisRecorder
-	subject  string
-	action   session.TaskAction
-	rotated  atomic.Bool
-	checks   int
-	expireAt int
-	expired  atomic.Bool
+	subjectMu sync.Mutex
+	subject   string
+	action    session.TaskAction
+	rotated   atomic.Bool
+	checks    int
+	expireAt  int
+	expired   atomic.Bool
 }
 
-func (r *httpTaskPermissionRecorder) BindTaskSubject(subject string) { r.subject = subject }
+func (r *httpTaskPermissionRecorder) BindTaskSubject(subject string) {
+	r.subjectMu.Lock()
+	r.subject = subject
+	r.subjectMu.Unlock()
+}
+
+func (r *httpTaskPermissionRecorder) boundSubject() string {
+	r.subjectMu.Lock()
+	defer r.subjectMu.Unlock()
+	return r.subject
+}
 
 func (r *httpTaskPermissionRecorder) TaskPolicySnapshot(subject string, action session.TaskAction) (session.SessionRisk, session.TaskContext, bool) {
+	r.subjectMu.Lock()
+	bound := r.subject
 	r.checks++
-	matched := subject != "" && subject == r.subject && action == r.action && !r.rotated.Load() && !r.expired.Load()
-	if r.expireAt > 0 && r.checks >= r.expireAt {
+	checks := r.checks
+	r.subjectMu.Unlock()
+	matched := subject != "" && subject == bound && action == r.action && !r.rotated.Load() && !r.expired.Load()
+	if r.expireAt > 0 && checks >= r.expireAt {
 		matched = false
 	}
 	return r.RiskSnapshot(), r.TaskSnapshot(), matched

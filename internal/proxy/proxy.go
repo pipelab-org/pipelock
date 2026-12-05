@@ -283,7 +283,7 @@ func newRedirectBlockedRequest(originLayer, reason string) *blockedRequestError 
 func newRedirectTaintBlockedRequest(decision taintDecision, reason string) *blockedRequestError {
 	blockedErr := newRedirectBlockedRequest("taint_policy", reason)
 	blockedErr.taint = &decision
-	blockedErr.hint = taintUnavailableHint(reason, decision.ActionClass)
+	blockedErr.hint = taintUnavailableHintFor(reason, decision.ActionClass, session.TaintRemedyUnsupportedSurface)
 	return blockedErr
 }
 

@@ -804,6 +804,16 @@ func (s *Server) executeReloadLocked(newCfg *config.Config, restoringPriorPolicy
 	if needsHITLApprover(newCfg) && !s.hasApprover {
 		_, _ = fmt.Fprintln(s.opts.Stderr, "WARNING: config reloaded to HITL ask mode but approver was not initialized at startup; detections will be blocked")
 	}
+	var oldNotices []string
+	if oldCfg != nil {
+		oldNotices = config.FormatApprovalReachabilityNotices(oldCfg.AssessApprovalReachability(s.approvalReachabilityContext(oldCfg)))
+	}
+	newNotices := config.FormatApprovalReachabilityNotices(newCfg.AssessApprovalReachability(s.approvalReachabilityContext(newCfg)))
+	if !slices.Equal(oldNotices, newNotices) {
+		for _, line := range newNotices {
+			_, _ = fmt.Fprintf(s.opts.Stderr, "INFO: approval reachability after reload: %s\n", line)
+		}
+	}
 	reloadHash := newCfg.Hash()
 	if s.reloadDurablePending {
 		s.logger.LogConfigReload("pending", "awaiting durable Conductor activation", reloadHash)

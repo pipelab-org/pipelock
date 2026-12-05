@@ -211,6 +211,7 @@ func buildDoctorReport(cfg *config.Config, cfgLabel string) doctorReport {
 			Configured: cfg.Taint.Enabled, Detail: diagnostic.Message,
 		})
 	}
+	report.Checks = append(report.Checks, checkDoctorApprovalReachability(cfg)...)
 	report.Checks = append(report.Checks, checkDoctorAvailableKnobs(cfg)...)
 	report.Summary = retallyDoctorSummary(report.Checks)
 	return report
