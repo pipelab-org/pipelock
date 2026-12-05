@@ -118,7 +118,12 @@ passed explicitly. Alternatively, pass --rotation-endorsement for each
 old-key-signed rotation authorization and pin only the genesis root key. The
 endorsement path never uses trust-on-first-use: at least one --key is required.
 
-For chains, exit 0 = integrity verified and the end proven for the declared scope; exit 3 = VALID PREFIX, END UNPROVEN. --allow-prefix returns 0 for that prefix while keeping its label. JSON reports integrity, end_proof, scope, and signer trust separately. Session closes and whole-recorder transcript roots with trailing signed checkpoints in per-run sessions, group closes, or independently supplied --expect-head/--expect-seq establish the corresponding endpoint. Restart links, recovery seals, and closes in a legacy shared session such as "proxy" do not. Fleet-report signatures are verified, but current fleet-report formats do not prove a final chain endpoint, so verification reports VALID PREFIX, END UNPROVEN and exits 3 by default. --allow-prefix returns 0 for a valid fleet-report prefix while retaining that label; fleet reports do not accept --expect-head or --expect-seq.
+For v1/v2 chains, exit 0 = integrity verified and the end proven for the declared scope; exit 3 = VALID PREFIX, END UNPROVEN. --allow-prefix returns 0 for that prefix while keeping its label. JSON reports integrity, end_proof, scope, and signer trust separately. Session closes and whole-recorder transcript roots with trailing signed checkpoints in per-run sessions, group closes, or independently supplied --expect-head/--expect-seq establish the corresponding endpoint. Restart links, recovery seals, and closes in a legacy shared session such as "proxy" do not. Fleet-report signatures are verified, but current fleet-report formats do not prove a final chain endpoint, so verification reports VALID PREFIX, END UNPROVEN and exits 3 by default. --allow-prefix returns 0 for a valid fleet-report prefix while retaining that label; fleet reports do not accept --expect-head or --expect-seq. Without a pinned --key, chains and fleet reports exit 1 unless --allow-unpinned is set, even with --allow-prefix.
+
+For v3, INCOMPLETE or UNSUPPORTED evidence exits 3, as does a valid prefix
+with an unproven end by default. --allow-prefix accepts only the prefix.
+Otherwise, without a pinned --key it exits 1 unless --allow-unpinned is set.
+Results with accepted gaps may also exit 0. Invalid evidence exits 1; usage or configuration errors exit 2.
 
 Exit 0 = the receipt is valid and the requested report was delivered; exit 1 = invalid, malformed, refused (a symlink inside an evidence directory, an entry filed under the wrong session), or report delivery failed; exit 2 = usage or configuration error, such as a malformed --key or a missing directory.
 
