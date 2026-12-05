@@ -490,7 +490,7 @@ func TestInjectionRecoveryFetchBlankHiddenFindings(t *testing.T) {
 			})
 			sc := scanner.MustNew(cfg)
 			defer sc.Close()
-			scan := scanFetchResponse(t.Context(), sc, cfg, deriveFetchResponse([]byte(page), "text/html", target), target.String())
+			scan := scanFetchResponse(t.Context(), sc, cfg, deriveFetchResponse(t.Context(), []byte(page), "text/html", target), target.String())
 			if scan.hidden == nil || len(scan.hidden.WarnedMatches)+len(scan.hidden.SuppressedMatches) == 0 {
 				t.Fatal("blank pattern did not run")
 			}

@@ -4,7 +4,6 @@
 package proxy
 
 import (
-	"bytes"
 	"context"
 	"net/http"
 	"net/url"
@@ -12,6 +11,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/go-shiori/dom"
 	readability "github.com/go-shiori/go-readability"
 	"golang.org/x/net/html"
 	"golang.org/x/net/html/atom"
@@ -30,14 +30,15 @@ import (
 // classification-only scan surface without being delivered.
 type fetchResponseSurface struct {
 	content, title, hidden string
+	originalBytes          int64
 	contentType            string // header value; only its category reaches a checker
 	html, readabilityOK    bool
 	extractionErr          error
 	retained               []string
 }
 
-func deriveFetchResponse(body []byte, contentType string, target *url.URL) fetchResponseSurface {
-	surface := fetchResponseSurface{content: string(body), contentType: contentType}
+func deriveFetchResponse(ctx context.Context, body []byte, contentType string, target *url.URL) fetchResponseSurface {
+	surface := fetchResponseSurface{content: string(body), contentType: contentType, originalBytes: int64(len(body))}
 	mediaType, valid := shieldMediaTypeEssence(contentType)
 	surface.html = valid && (mediaType == "text/html" || mediaType == "application/xhtml+xml") && !scanner.IsVerifiedImageResponseBody(body)
 	if !surface.html {
@@ -60,7 +61,14 @@ func deriveFetchResponse(body []byte, contentType string, target *url.URL) fetch
 		collectHiddenContent(&hidden, root, false)
 		surface.hidden = hidden.String()
 	}
-	article, err := readability.FromReader(strings.NewReader(original), target)
+	// Readability decodes and normalizes its input before parsing. Reuse that
+	// document for every pass; retain the original hidden scan above.
+	doc, err := dom.Parse(strings.NewReader(original))
+	if err != nil {
+		surface.extractionErr = err
+		return surface
+	}
+	article, err := readability.FromDocument(doc, target)
 	surface.extractionErr = err
 	if err == nil && article.TextContent != "" {
 		surface.content, surface.title = article.TextContent, article.Title
@@ -70,7 +78,10 @@ func deriveFetchResponse(body []byte, contentType string, target *url.URL) fetch
 		return surface
 	}
 	for _, navigation := range []bool{false, true} {
-		if alt, ok := fetchArticleWithoutPageChrome(root, target, navigation); ok {
+		if ctx.Err() != nil {
+			break
+		}
+		if alt, ok := fetchArticleWithoutPageChrome(doc, target, navigation); ok {
 			switch {
 			case !surface.readabilityOK:
 				// Retain the raw HTML fallback that primary extraction would
@@ -103,18 +114,14 @@ func deriveFetchResponse(body []byte, contentType string, target *url.URL) fetch
 
 // fetchArticleWithoutPageChrome removes visible HTML footer landmarks (<footer>
 // and ARIA role="contentinfo") or navigation landmarks before candidate
-// selection. It reruns readability.FromReader so charset decoding and Unicode
+// selection. It reuses the decoded document so charset decoding and Unicode
 // normalization match the primary pass, and skips re-extraction when no
 // visible non-empty target chrome element is present.
 func fetchArticleWithoutPageChrome(doc *html.Node, target *url.URL, navigation bool) (readability.Article, bool) {
-	if doc == nil || !stripVisibleHTMLPageChrome(doc, false, navigation) {
+	if doc == nil || !stripVisibleHTMLPageChrome(doc, navigation) {
 		return readability.Article{}, false
 	}
-	var buf bytes.Buffer
-	if err := html.Render(&buf, doc); err != nil {
-		return readability.Article{}, false
-	}
-	article, err := readability.FromReader(&buf, target)
+	article, err := readability.FromDocument(doc, target)
 	if err != nil || article.TextContent == "" {
 		return readability.Article{}, false
 	}
@@ -124,21 +131,35 @@ func fetchArticleWithoutPageChrome(doc *html.Node, target *url.URL, navigation b
 // stripVisibleHTMLPageChrome removes footer landmarks (navigation=false) or
 // navigation landmarks (navigation=true) and reports whether any removed non-concealed
 // element carried visible text.
-func stripVisibleHTMLPageChrome(n *html.Node, concealed, navigation bool) bool {
+func stripVisibleHTMLPageChrome(n *html.Node, navigation bool) bool {
+	return stripPageLandmarks(n, false, navigation, false)
+}
+
+func stripPageLandmarks(n *html.Node, concealed, navigation, inContent bool) bool {
+	switch n.DataAtom {
+	case atom.Article, atom.Main, atom.Section, atom.Blockquote, atom.Aside, atom.Figure:
+		inContent = inContent || n.Namespace == ""
+	}
 	removedVisible := false
 	for child := n.FirstChild; child != nil; {
 		next := child.NextSibling
 		if child.Type == html.ElementNode {
 			childConcealed := childConcealedState(child, concealed)
 			if (!navigation && isHTMLFooterLandmark(child)) || (navigation && isHTMLNavigationLandmark(child)) {
-				n.RemoveChild(child)
-				if !childConcealed && nodeHasVisibleText(child) {
-					removedVisible = true
+				if inContent {
+					// Keep local attribution and navigation in document order. A
+					// neutral wrapper stops Readability treating them as global chrome.
+					child.DataAtom, child.Data = atom.Div, "div"
+				} else {
+					n.RemoveChild(child)
+					if !childConcealed && nodeHasVisibleText(child) {
+						removedVisible = true
+					}
+					child = next
+					continue
 				}
-				child = next
-				continue
 			}
-			if stripVisibleHTMLPageChrome(child, childConcealed, navigation) {
+			if stripPageLandmarks(child, childConcealed, navigation, inContent) {
 				removedVisible = true
 			}
 		}
@@ -230,7 +251,7 @@ func scanFetchResponse(ctx context.Context, sc *scanner.Scanner, cfg *config.Con
 		texts := make([]string, 0, 2+len(surface.retained))
 		texts = append(texts, text, surface.hidden)
 		texts = append(texts, surface.retained...)
-		opts := scanner.BufferedInjectionScan{Surface: key, Transport: TransportFetch, Content: text, Texts: texts}
+		opts := scanner.BufferedInjectionScan{Surface: key, Transport: TransportFetch, Content: text, Texts: texts, OriginalBytes: surface.originalBytes}
 		if !surface.html {
 			opts.UseBody = true
 			opts.Body = []byte(surface.content)
@@ -319,7 +340,7 @@ func scanBeforeShield(ctx context.Context, sc *scanner.Scanner, cfg *config.Conf
 func scanFetchBeforeShield(ctx context.Context, sc *scanner.Scanner, cfg *config.Config, original []byte, headers http.Header, target *url.URL) fetchResponseScan {
 	contentType := responseContentType(headers)
 	surface := shieldScanSurface(cfg, contentType, original, headers, target.String())
-	scanned := scanFetchResponse(scanner.WithInjectionSurface(ctx, config.InjectionSurfaceBrowserShield), sc, cfg, deriveFetchResponse(surface, contentType, target), target.String())
+	scanned := scanFetchResponse(scanner.WithInjectionSurface(ctx, config.InjectionSurfaceBrowserShield), sc, cfg, deriveFetchResponse(ctx, surface, contentType, target), target.String())
 	scanned.result.TransformedContent = "" // Original bytes are classification-only.
 	return scanned
 }

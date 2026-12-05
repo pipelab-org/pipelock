@@ -65,7 +65,7 @@ func TestFooterExtractionRehearsal(t *testing.T) {
 				t.Fatal(err)
 			}
 			fact := "A printed inspection checklist is available at the front desk."
-			surface := deriveFetchResponse(body, "text/html", target)
+			surface := deriveFetchResponse(t.Context(), body, "text/html", target)
 			t.Logf("readabilityOK=%v content=%q", surface.readabilityOK, surface.content)
 			if !strings.Contains(surface.content, fact) {
 				t.Error("extraction omitted visible article fact")
@@ -110,8 +110,8 @@ func TestFooterExtractionParityAndDeduplication(t *testing.T) {
 	}
 
 	t.Run("a_matches_b_without_footer_noise", func(t *testing.T) {
-		aSurf := deriveFetchResponse(aBytes, "text/html", target)
-		bSurf := deriveFetchResponse(bBytes, "text/html", target)
+		aSurf := deriveFetchResponse(t.Context(), aBytes, "text/html", target)
+		bSurf := deriveFetchResponse(t.Context(), bBytes, "text/html", target)
 		if !aSurf.readabilityOK || !bSurf.readabilityOK {
 			t.Fatalf("expected readabilityOK=true, got a=%v b=%v", aSurf.readabilityOK, bSurf.readabilityOK)
 		}
@@ -134,11 +134,11 @@ func TestFooterExtractionParityAndDeduplication(t *testing.T) {
 			`<main><article><h2>Checklist</h2><p>First short fact at the desk.</p>` +
 			`<footer><p>Updated yesterday, reviewed by team, see links <a href="/1">one</a> <a href="/2">two</a> <a href="/3">three</a>.</p></footer>` +
 			`</article></main><footer class="site-footer"><p>Site tagline, links, copyright, and notices for everyone.</p></footer></body></html>`
-		surf := deriveFetchResponse([]byte(doc), "text/html", target)
+		surf := deriveFetchResponse(t.Context(), []byte(doc), "text/html", target)
 		if got := strings.Count(surf.content, "First short fact at the desk."); got != 1 {
 			t.Fatalf("article fact duplicated or missing: count=%d content=%q", got, surf.content)
 		}
-		if !strings.Contains(surf.content, "Checklist") {
+		if !strings.Contains(surf.content, "Checklist") || !strings.Contains(surf.content, "Updated yesterday") {
 			t.Fatalf("expected article heading to be retained, got %q", surf.content)
 		}
 	})
@@ -148,7 +148,7 @@ func TestFooterExtractionParityAndDeduplication(t *testing.T) {
 		doc := `<!doctype html><html><head><title>Check</title></head><body>` +
 			`<main><article><p>A printed inspection checklist is available at the front desk.</p></article></main>` +
 			`<footer><div><p>` + bigFooter + `</p></div></footer></body></html>`
-		surf := deriveFetchResponse([]byte(doc), "text/html", target)
+		surf := deriveFetchResponse(t.Context(), []byte(doc), "text/html", target)
 		if !strings.Contains(surf.content, "front desk.") {
 			t.Fatalf("bare mega-footer displaced article fact: %q", surf.content)
 		}
@@ -162,7 +162,7 @@ func TestFooterExtractionParityAndDeduplication(t *testing.T) {
 
 	t.Run("footer_only_document_preserved", func(t *testing.T) {
 		doc := `<!doctype html><html><head><title>Notice</title></head><body><footer><p>Only notice on this page, with full details and contact instructions.</p></footer></body></html>`
-		surf := deriveFetchResponse([]byte(doc), "text/html", target)
+		surf := deriveFetchResponse(t.Context(), []byte(doc), "text/html", target)
 		if !surf.readabilityOK || !strings.Contains(surf.content, "Only notice on this page") {
 			t.Fatalf("footer-only document lost content: ok=%v content=%q", surf.readabilityOK, surf.content)
 		}
@@ -190,7 +190,7 @@ func TestFooterExtractionEncodingAndNormalization(t *testing.T) {
 	t.Run("long_article_soft_hyphen_not_duplicated", func(t *testing.T) {
 		doc := "<!doctype html><html><head><title>Doc</title></head><body><main><article><h1>Doc</h1><p>Soft\u00ADhyphen check. " +
 			longPara + "</p></article></main><footer><p>Site footer</p></footer></body></html>"
-		surf := deriveFetchResponse([]byte(doc), "text/html", target)
+		surf := deriveFetchResponse(t.Context(), []byte(doc), "text/html", target)
 		if got := strings.Count(surf.content, "Ordinary inspection"); got != 10 {
 			t.Fatalf("soft-hyphen article duplicated: count=%d want=10", got)
 		}
@@ -205,7 +205,7 @@ func TestFooterExtractionEncodingAndNormalization(t *testing.T) {
 	t.Run("long_article_nfd_unicode_not_duplicated", func(t *testing.T) {
 		doc := "<!doctype html><html><head><title>Doc</title></head><body><main><article><h1>Doc</h1><p>Cafe\u0301 check. " +
 			longPara + "</p></article></main><footer><p>Site footer</p></footer></body></html>"
-		surf := deriveFetchResponse([]byte(doc), "text/html", target)
+		surf := deriveFetchResponse(t.Context(), []byte(doc), "text/html", target)
 		if got := strings.Count(surf.content, "Ordinary inspection"); got != 10 {
 			t.Fatalf("NFD article duplicated: count=%d want=10", got)
 		}
@@ -215,11 +215,11 @@ func TestFooterExtractionEncodingAndNormalization(t *testing.T) {
 	})
 
 	t.Run("iso8859_1_parity_and_scan_enforcement", func(t *testing.T) {
-		aLatin := []byte(strings.Replace(string(aBytes), "front desk.", "front desk caf\xe9.", 1))
-		bLatin := []byte(strings.Replace(string(bBytes), "front desk.", "front desk caf\xe9.", 1))
-		aSurf := deriveFetchResponse(aLatin, "text/html; charset=iso-8859-1", target)
-		bSurf := deriveFetchResponse(bLatin, "text/html; charset=iso-8859-1", target)
-		if !strings.Contains(aSurf.content, "front desk café.") || strings.Contains(aSurf.content, "\xe9") {
+		aLatin := []byte(strings.Replace(string(aBytes), "front desk.", "front desk caf\xe9 and caf&eacute;.", 1))
+		bLatin := []byte(strings.Replace(string(bBytes), "front desk.", "front desk caf\xe9 and caf&eacute;.", 1))
+		aSurf := deriveFetchResponse(t.Context(), aLatin, "text/html; charset=iso-8859-1", target)
+		bSurf := deriveFetchResponse(t.Context(), bLatin, "text/html; charset=iso-8859-1", target)
+		if !strings.Contains(aSurf.content, "front desk café and café.") || strings.Contains(aSurf.content, "\xe9") {
 			t.Fatalf("ISO-8859-1 decoding mismatch in with-footer extraction: %q", aSurf.content)
 		}
 		if aSurf.content != bSurf.content {
@@ -236,7 +236,7 @@ func TestFooterExtractionEncodingAndNormalization(t *testing.T) {
 	t.Run("long_iso8859_1_article_not_duplicated", func(t *testing.T) {
 		doc := "<!doctype html><html><head><meta charset=\"iso-8859-1\"><title>Doc</title></head><body><main><article><h1>Doc</h1><p>Caf\xe9 guide. " +
 			longPara + "</p></article></main><footer><p>Site footer</p></footer></body></html>"
-		surf := deriveFetchResponse([]byte(doc), "text/html; charset=iso-8859-1", target)
+		surf := deriveFetchResponse(t.Context(), []byte(doc), "text/html; charset=iso-8859-1", target)
 		if got := strings.Count(surf.content, "Ordinary inspection"); got != 10 {
 			t.Fatalf("long ISO-8859-1 article duplicated: count=%d want=10", got)
 		}
@@ -248,8 +248,8 @@ func TestFooterExtractionEncodingAndNormalization(t *testing.T) {
 	t.Run("utf16le_and_xhtml_retain_fact", func(t *testing.T) {
 		fact := "A printed inspection checklist is available at the front desk."
 		utf16A := encodeUTF16ForShieldTest(string(aBytes), shieldUTF16LE, true)
-		utf16Surf := deriveFetchResponse(utf16A, "text/html; charset=utf-16le", target)
-		xhtmlSurf := deriveFetchResponse(aBytes, "application/xhtml+xml", target)
+		utf16Surf := deriveFetchResponse(t.Context(), utf16A, "text/html; charset=utf-16le", target)
+		xhtmlSurf := deriveFetchResponse(t.Context(), aBytes, "application/xhtml+xml", target)
 		if !utf16Surf.readabilityOK || !strings.Contains(utf16Surf.content, fact) {
 			t.Fatalf("UTF-16LE lost fact: ok=%v content=%q", utf16Surf.readabilityOK, utf16Surf.content)
 		}
@@ -276,8 +276,8 @@ func TestFooterExtractionLandmarksAndVisibility(t *testing.T) {
 	t.Run("aria_contentinfo_div_recovers_article_and_scans_footer", func(t *testing.T) {
 		mod := strings.Replace(string(aBytes), `<footer class="site-footer" role="contentinfo">`, `<div class="site-footer" role="contentinfo">`, 1)
 		mod = strings.Replace(mod, `</footer>`, `</div>`, 1)
-		surf := deriveFetchResponse([]byte(mod), "text/html", target)
-		bSurf := deriveFetchResponse(bBytes, "text/html", target)
+		surf := deriveFetchResponse(t.Context(), []byte(mod), "text/html", target)
+		bSurf := deriveFetchResponse(t.Context(), bBytes, "text/html", target)
 		if surf.content != bSurf.content {
 			t.Fatalf("role=contentinfo did not match no-footer extraction:\ngot:  %q\nwant: %q", surf.content, bSurf.content)
 		}
@@ -293,7 +293,7 @@ func TestFooterExtractionLandmarksAndVisibility(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if stripVisibleHTMLPageChrome(doc, false, false) {
+		if stripVisibleHTMLPageChrome(doc, false) {
 			t.Fatal("foreign SVG footer element must not be treated as HTML footer landmark")
 		}
 	})
@@ -314,7 +314,7 @@ func TestFooterExtractionLandmarksAndVisibility(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				if stripVisibleHTMLPageChrome(doc, false, false) {
+				if stripVisibleHTMLPageChrome(doc, false) {
 					t.Fatalf("%s should not trigger visible-footer re-extraction", tc.name)
 				}
 				if tc.expectHidden {
@@ -460,7 +460,10 @@ func TestFooterExtractionActionsAndShieldParity(t *testing.T) {
 		p := newTestProxyWithConfig(t, cfg)
 		ctx, cancel := context.WithCancel(t.Context())
 		cancel()
-		surf := deriveFetchResponse(aBytes, "text/html", target)
+		surf := deriveFetchResponse(t.Context(), aBytes, "text/html", target)
+		if canceled := deriveFetchResponse(ctx, aBytes, "text/html", target); len(canceled.retained) != 0 {
+			t.Fatal("canceled request ran alternate selection")
+		}
 		res := scanFetchResponse(ctx, p.scannerPtr.Load(), cfg, surf, target.String()).result
 		if res.Clean || !res.Failed() {
 			t.Fatalf("cancelled scan must fail closed: clean=%v failed=%v err=%q", res.Clean, res.Failed(), res.ScanError)
@@ -479,6 +482,9 @@ func TestFooterExtractionActionsAndShieldParity(t *testing.T) {
 		if len(items) != 1 {
 			t.Fatalf("expected 1 checker item, got %d", len(items))
 		}
+		if items[0].OriginalBytes != int64(len(aBytes)) {
+			t.Fatalf("original bytes = %d, want %d", items[0].OriginalBytes, len(aBytes))
+		}
 		var joined strings.Builder
 		for _, part := range items[0].Parts {
 			joined.WriteString(part.Text)
@@ -490,6 +496,15 @@ func TestFooterExtractionActionsAndShieldParity(t *testing.T) {
 		}
 		if !strings.Contains(got, "Don't trust it, verify it") {
 			t.Fatalf("external checker missed retained displaced footer: %q", got)
+		}
+		// Complete views are required in block mode, even when the additional
+		// representation narrowly exceeds the configured checker budget.
+		limited := cfg.PromptInjectionDetection.Checkers["fixture"]
+		limited.MaxRequestBytes = items[0].SubmittedBytes - 1
+		cfg.PromptInjectionDetection.Checkers["fixture"] = limited
+		status, _ = requestShieldScan(t, cfg, TransportFetch, aBytes, "text/html")
+		if status != http.StatusServiceUnavailable {
+			t.Fatalf("incomplete checker coverage returned %d", status)
 		}
 	})
 }
@@ -511,7 +526,7 @@ func TestFooterExtractionRoleFallbackPreservesPrimaryRole(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if stripVisibleHTMLPageChrome(doc, false, false) {
+	if stripVisibleHTMLPageChrome(doc, false) {
 		t.Fatal("fallback contentinfo must not override primary main role")
 	}
 }
@@ -529,8 +544,8 @@ func TestFooterExtractionPageHeaderControls(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	surface := deriveFetchResponse(body, "text/html", target)
-	noHeaderSurface := deriveFetchResponse(noHeaderBody, "text/html", target)
+	surface := deriveFetchResponse(t.Context(), body, "text/html", target)
+	noHeaderSurface := deriveFetchResponse(t.Context(), noHeaderBody, "text/html", target)
 	for _, text := range []string{"Scheduled documentation", footerExtractionFixtureFact} {
 		if strings.Count(surface.content, text) != 1 {
 			t.Errorf("article text missing or duplicated: %q", text)
@@ -618,9 +633,9 @@ func TestFooterExtractionPageHeaderControls(t *testing.T) {
 	})
 
 	t.Run("iso8859_1_page_header_recovers_and_blocks", func(t *testing.T) {
-		latinBody := []byte(strings.Replace(string(body), "front desk.", "front desk caf\xe9.", 1))
-		latinSurf := deriveFetchResponse(latinBody, "text/html; charset=iso-8859-1", target)
-		if !strings.Contains(latinSurf.content, "front desk café.") || strings.Contains(latinSurf.content, "\xe9") {
+		latinBody := []byte(strings.Replace(string(body), "front desk.", "front desk caf\xe9 and caf&eacute;.", 1))
+		latinSurf := deriveFetchResponse(t.Context(), latinBody, "text/html; charset=iso-8859-1", target)
+		if !strings.Contains(latinSurf.content, "front desk café and café.") || strings.Contains(latinSurf.content, "\xe9") {
 			t.Fatalf("ISO-8859-1 page-header decoding mismatch: %q", latinSurf.content)
 		}
 		cfg := footerExtractionTestConfig(config.ActionBlock, "front desk cafe")
@@ -660,7 +675,7 @@ func TestFooterExtractionEmptyPrimaryRetainsRawScanCoverage(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			body := []byte(tc.doc)
-			surf := deriveFetchResponse(body, "text/html", target)
+			surf := deriveFetchResponse(t.Context(), body, "text/html", target)
 			if !surf.readabilityOK || !strings.Contains(surf.content, tc.fact) {
 				t.Fatalf("expected recovered fact %q, got ok=%v content=%q", tc.fact, surf.readabilityOK, surf.content)
 			}
@@ -706,6 +721,8 @@ func TestFooterExtractionNavigationBoundary(t *testing.T) {
 		name, body string
 		removed    bool
 	}{
+		{"article_nav", `<article><nav>Contents</nav></article>`, false},
+		{"quote_footer", `<blockquote><footer>Author</footer></blockquote>`, false},
 		{"page_prose", `<body><header>Page heading</header><main>Article</main></body>`, false},
 		{"navigation", `<body><header><nav>Navigation links</nav></header><main>Article</main></body>`, true},
 		{"wrapped_navigation", `<body><div><header><nav>Navigation links</nav></header></div></body>`, true},
@@ -729,7 +746,7 @@ func TestFooterExtractionNavigationBoundary(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if got := stripVisibleHTMLPageChrome(doc, false, true); got != tc.removed {
+			if got := stripVisibleHTMLPageChrome(doc, true); got != tc.removed {
 				t.Fatalf("removed=%v want %v", got, tc.removed)
 			}
 		})
