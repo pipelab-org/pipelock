@@ -41,8 +41,15 @@ func emitApprovalReachabilityNotices(w io.Writer, prefix string, cfg *config.Con
 	}
 }
 
+func (s *Server) adminSessionAPIReady(cfg *config.Config) bool {
+	if s == nil || s.proxy == nil || cfg == nil {
+		return false
+	}
+	return s.proxy.SessionAPI() != nil && cfg.EffectiveKillSwitchAPIToken() != "" && cfg.SessionProfiling.Enabled
+}
+
 func (s *Server) approvalReachabilityContext(cfg *config.Config) config.ApprovalReachabilityContext {
-	adminAPIReady := s.proxy.SessionAPI() != nil && cfg.EffectiveKillSwitchAPIToken() != "" && cfg.SessionProfiling.Enabled
+	adminAPIReady := s.adminSessionAPIReady(cfg)
 	surfaces := []string{"forward_http", "tls_intercept", "connect_passthrough", "fetch", "reverse_http", "websocket"}
 	ctx := config.ApprovalReachabilityContext{
 		StdinIsTerminal:    s.approverIsTerminal,

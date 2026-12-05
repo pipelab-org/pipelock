@@ -256,7 +256,7 @@ func resolveMCPTaskApproval(opts MCPProxyOpts, decision *taintDecision, name str
 	decision.taskRefusal = detail
 	decision.approvalUnavailable = reason == "task_approval_unavailable"
 	switch {
-	case opts.TaskOperatorAPI && decision.taskAction.Valid() && opts.taskSubject != "":
+	case opts.taskOperatorAPI() && decision.taskAction.Valid() && opts.taskSubject != "":
 		decision.refusalRemedy = session.TaintRemedyOperatorGrant
 		decision.taskRefusal += "; an operator can grant this action using POST /api/v1/sessions/{key}/task"
 		decision.taskRefusal += "; destination " + decision.taskAction.Destination + ", digest " + decision.taskAction.Digest

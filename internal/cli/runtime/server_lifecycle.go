@@ -1118,6 +1118,9 @@ func (s *Server) Start(ctx context.Context) (startErr error) {
 				mcpCaptureObs = s.captureWriter
 			}
 			listenerOpts := mcp.MCPProxyOpts{
+				TaskOperatorAPIFn: func() bool {
+					return s.adminSessionAPIReady(s.proxy.CurrentConfig())
+				},
 				ListenerBearerToken:          s.mcpListenerBearerToken,
 				ListenerAllowedOrigins:       s.opts.MCPAllowedOrigins,
 				ListenerAllowUnauthenticated: s.opts.MCPAllowUnauthenticated,

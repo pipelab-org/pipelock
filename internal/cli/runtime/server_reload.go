@@ -804,7 +804,10 @@ func (s *Server) executeReloadLocked(newCfg *config.Config, restoringPriorPolicy
 	if needsHITLApprover(newCfg) && !s.hasApprover {
 		_, _ = fmt.Fprintln(s.opts.Stderr, "WARNING: config reloaded to HITL ask mode but approver was not initialized at startup; detections will be blocked")
 	}
-	oldNotices := config.FormatApprovalReachabilityNotices(oldCfg.AssessApprovalReachability(s.approvalReachabilityContext(oldCfg)))
+	var oldNotices []string
+	if oldCfg != nil {
+		oldNotices = config.FormatApprovalReachabilityNotices(oldCfg.AssessApprovalReachability(s.approvalReachabilityContext(oldCfg)))
+	}
 	newNotices := config.FormatApprovalReachabilityNotices(newCfg.AssessApprovalReachability(s.approvalReachabilityContext(newCfg)))
 	if !slices.Equal(oldNotices, newNotices) {
 		for _, line := range newNotices {

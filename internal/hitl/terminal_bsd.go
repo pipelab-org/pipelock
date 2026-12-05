@@ -16,10 +16,17 @@ func isFileTerminal(f *os.File) bool {
 	if f == nil {
 		return false
 	}
-	fd := f.Fd()
-	if fd > math.MaxInt {
+	rawConn, err := f.SyscallConn()
+	if err != nil {
 		return false
 	}
-	_, err := unix.IoctlGetTermios(int(fd), unix.TIOCGETA)
-	return err == nil
+	var isTTY bool
+	ctrlErr := rawConn.Control(func(fd uintptr) {
+		if fd > math.MaxInt {
+			return
+		}
+		_, ioctlErr := unix.IoctlGetTermios(int(fd), unix.TIOCGETA)
+		isTTY = ioctlErr == nil
+	})
+	return ctrlErr == nil && isTTY
 }
