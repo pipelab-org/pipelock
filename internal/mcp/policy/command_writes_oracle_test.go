@@ -208,6 +208,15 @@ func TestCommandWriteTargetsBashOracle(t *testing.T) {
 		{name: "heredoc-unquoted-param-cmdsub", cmd: "cat <<EOF >/dev/null\n${x:-$(cp payload out.txt)}\nEOF"},
 		{name: "heredoc-unquoted-dollar-bslf-cmdsub", cmd: "cat <<EOF >/dev/null\n$\\\n(cp payload out.txt)\nEOF"},
 		{name: "heredoc-crlf-delim-compare", cmd: "cat <<EOF\r\nhello\r\nEOF\r\ncp payload out.txt"},
+		// A shell or cat|shell reading its script from a heredoc or here-string.
+		{name: "herestring-to-bash", cmd: "bash <<<'cp payload out.txt'"},
+		{name: "herestring-to-bash-dash-s", cmd: "bash -s <<<'cp payload out.txt'"},
+		{name: "heredoc-to-sh", cmd: "sh <<'EOF'\ncp payload out.txt\nEOF"},
+		{name: "heredoc-unquoted-escaped-dollar-to-bash", cmd: "bash <<EOF\nf=out.txt; cp payload \\$f\nEOF"},
+		{name: "heredoc-cat-pipe-bash", cmd: "cat <<'EOF' | bash\ncp payload out.txt\nEOF"},
+		{name: "herestring-dev-stdin", cmd: "bash /dev/stdin <<<'cp payload out.txt'"},
+		{name: "herestring-group-inherits", cmd: "{ bash; } <<<'cp payload out.txt'"},
+		{name: "heredoc-as-data-not-script", cmd: "cat <<'EOF' >/dev/null\ncp payload out.txt\nEOF", expectNoWrite: true},
 		// Arithmetic (( )) and $[ ] with << bitshift and nested substitutions
 		{name: "arith-cmd-lshift", cmd: "(( 1 << 2 )); cp payload out.txt"},
 		{name: "arith-exp-lshift", cmd: "echo $(( 1 << 2 )) >/dev/null; cp payload out.txt"},

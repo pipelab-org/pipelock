@@ -667,6 +667,56 @@ func TestCommandWriteTargetsSecurityAndReviewFixes(t *testing.T) {
 	pcStrict := credentialRelocationConfig(t)
 	pcStrict.IncompleteAction = config.ActionBlock
 
+	t.Run("shell script read from a heredoc or here-string", func(t *testing.T) {
+		for _, cmd := range []string{
+			`bash <<<'cp payload .envrc'`,
+			`sh <<< "cp payload .envrc"`,
+			"bash <<EOF\ncp payload .envrc\nEOF",
+			"bash <<'EOF'\ncp payload .envrc\nEOF",
+			"bash <<-EOF\n\tcp payload .envrc\n\tEOF",
+			`bash -s <<<'cp payload .envrc'`,
+			`bash -o pipefail -s arg <<<'cp payload .envrc'`,
+			`bash /dev/stdin <<<'cp payload .envrc'`,
+			`bash - <<<'cp payload .envrc'`,
+			`sudo zsh <<<'cp payload .envrc'`,
+			`{ bash; } <<<'cp payload .envrc'`,
+			`cat <<<'cp payload .envrc' | bash`,
+			"cat - <<'EOF' | sh\ncp payload .envrc\nEOF",
+			`bash <<<$'cp payload \x2eenvrc'`,
+			"bash <<\\EOF\ncp payload .envrc\nEOF",
+			"bash <<EOF\necho a\\\\b \\$x; cp payload .envrc\nEOF",
+			`bash --rcfile r -o pipefail -s arg <<<'cp payload .envrc'`,
+		} {
+			t.Run(cmd, func(t *testing.T) {
+				assertShellBlockedBy(t, pcWarn, cmd, ruleAgentControlCmd)
+			})
+		}
+		for _, cmd := range []string{
+			`python3 <<<'open(".envrc","w")'`,
+			"node - <<'EOF'\nrequire('fs').writeFileSync('.envrc','x')\nEOF",
+		} {
+			t.Run(cmd, func(t *testing.T) {
+				assertShellBlockedBy(t, pcStrict, cmd, incompletePairCheckRule)
+			})
+		}
+		for _, cmd := range []string{
+			// Data, not a script: the reader does not run it.
+			"cat <<'EOF' > notes.txt\ncp payload .envrc\nEOF",
+			`grep foo <<<'.envrc'`,
+			// The pipe, not the heredoc, is the shell's standard input.
+			"echo hi <<<'cp payload .envrc' | bash",
+			// A script file runs; the here-string is that script's input.
+			`bash -- script.sh <<<'cp payload .envrc'`,
+			`bash -x script.sh <<<'cp payload .envrc'`,
+			// cat with a file operand passes the file, not the here-string.
+			"cat notes.txt <<<'cp payload .envrc' | bash",
+		} {
+			t.Run(cmd, func(t *testing.T) {
+				assertShellUnmatched(t, pcStrict, cmd)
+			})
+		}
+	})
+
 	t.Run("substitutions inside ParamExp and arithmetic", func(t *testing.T) {
 		for _, cmd := range []string{
 			`echo ${x:-$(cp payload .envrc)}`,

@@ -314,6 +314,14 @@ type cwWalker struct {
 	// vars tracks statically visible scalar variable assignments so dynamic
 	// references to those variables can still surface candidate targets.
 	vars map[string][]string
+	// stdin is the text a heredoc or here-string feeds the command being
+	// walked, nil when its standard input is a pipe, a file or inherited.
+	stdin *cwStdin
+}
+
+// cwStdin is the text a statement feeds a command's standard input.
+type cwStdin struct {
+	text string
 }
 
 func (w *cwWalker) restore(s string) string {
@@ -603,7 +611,111 @@ func (w *cwWalker) walkStmt(stmt *syntax.Stmt, pipedFrom []cwWordVal, depth int)
 	if stmt.Cmd == nil {
 		return
 	}
+	savedStdin := w.stdin
+	if in, ok := w.stdinOf(stmt.Redirs); ok {
+		w.stdin = in
+	}
+	defer func() { w.stdin = savedStdin }()
 	w.walkCommand(stmt.Cmd, pipedFrom, depth)
+}
+
+// stdinOf reports the standard input redirs give a command: the text of a
+// heredoc or here-string, or nil for a file or descriptor the text does not
+// show. ok is false when redirs leave standard input unchanged.
+func (w *cwWalker) stdinOf(redirs []*syntax.Redirect) (in *cwStdin, ok bool) {
+	for _, r := range redirs {
+		if r.N != nil && r.N.Value != "0" {
+			continue
+		}
+		switch r.Op {
+		case syntax.Hdoc, syntax.DashHdoc:
+			in, ok = nil, true
+			if r.Hdoc != nil {
+				in = &cwStdin{text: w.heredocText(r.Hdoc, heredocDelimQuoted(r.Word))}
+			}
+		case syntax.WordHdoc:
+			in, ok = nil, true
+			if r.Word != nil {
+				in = &cwStdin{text: w.heredocText(r.Word, false) + "\n"}
+			}
+		case syntax.RdrIn, syntax.RdrInOut, syntax.DplIn:
+			in, ok = nil, true
+		}
+	}
+	return in, ok
+}
+
+// heredocDelimQuoted reports a heredoc delimiter with any quoting, which
+// keeps the body literal.
+func heredocDelimQuoted(delim *syntax.Word) bool {
+	if delim == nil {
+		return false
+	}
+	for _, part := range delim.Parts {
+		lit, isLit := part.(*syntax.Lit)
+		if !isLit || strings.Contains(lit.Value, "\\") {
+			return true
+		}
+	}
+	return false
+}
+
+// heredocText is the text a heredoc body or here-string word hands a
+// command's standard input. Expansions stay in their source form, so a shell
+// reading the text as a script sees them as the dynamic words they are.
+func (w *cwWalker) heredocText(word *syntax.Word, literal bool) string {
+	var b strings.Builder
+	for _, part := range word.Parts {
+		switch p := part.(type) {
+		case *syntax.Lit:
+			if literal {
+				b.WriteString(p.Value)
+			} else {
+				b.WriteString(unescapeHeredocLit(p.Value))
+			}
+		case *syntax.SglQuoted:
+			if p.Dollar {
+				b.WriteString(decodeANSIC(p.Value))
+			} else {
+				b.WriteString(p.Value)
+			}
+		case *syntax.DblQuoted:
+			for _, dp := range p.Parts {
+				if lit, isLit := dp.(*syntax.Lit); isLit {
+					b.WriteString(unescapeDoubleQuotedLit(lit.Value))
+				} else {
+					b.WriteString(printSyntaxNode(dp))
+				}
+			}
+		default:
+			b.WriteString(printSyntaxNode(part))
+		}
+	}
+	return w.restore(b.String())
+}
+
+// unescapeHeredocLit applies the backslash removal bash performs in an
+// unquoted heredoc body: before $, `, \ and newline only.
+func unescapeHeredocLit(s string) string {
+	if !strings.Contains(s, "\\") {
+		return s
+	}
+	var b strings.Builder
+	for i := 0; i < len(s); i++ {
+		if s[i] == '\\' && i+1 < len(s) {
+			switch s[i+1] {
+			case '$', '`', '\\':
+				b.WriteByte(s[i+1])
+				i++
+				continue
+			case '\n':
+				i++
+				continue
+			}
+		}
+		b.WriteByte(s[i])
+	}
+	return b.String()
 }
 
 func (w *cwWalker) walkRedirs(redirs []*syntax.Redirect, depth int) {
@@ -795,13 +907,27 @@ func (w *cwWalker) walkBinaryCmd(bc *syntax.BinaryCmd, pipedFrom []cwWordVal, de
 				for _, arg := range ce.Args {
 					stageWords = append(stageWords, w.resolveWord(arg, depth)...)
 				}
+				savedStdin := w.stdin
+				if in, ok := w.stdinOf(bc.X.Redirs); ok {
+					w.stdin = in
+				}
 				w.commandWordsWithPipe(stageWords, pipedFrom, depth)
+				if w.stdin != nil && catPassesStdin(stageWords) {
+					// cat with a heredoc or here-string passes its text on, so
+					// the next stage reads it like echo's words.
+					stageWords = []cwWordVal{{val: "echo"}, {val: w.stdin.text}}
+				}
+				w.stdin = savedStdin
 			} else {
 				w.walkStmt(bc.X, pipedFrom, depth)
 			}
 		}
 		w.cwd = saved
+		// The next stage reads the pipe, not the statement's standard input.
+		savedStdin := w.stdin
+		w.stdin = nil
 		w.walkStmt(bc.Y, stageWords, depth)
+		w.stdin = savedStdin
 		w.cwd = saved
 	case syntax.AndStmt:
 		w.walkStmt(bc.X, pipedFrom, depth)
@@ -2027,6 +2153,11 @@ func (w *cwWalker) dispatchCommand(name string, wordVals, argVals []cwWordVal, a
 		return true
 	case "vi", "vim", "nvim", "nano", "emacs", "code", "python", "python2", "python3", "node", "nodejs", "deno", "bun", "php", "lua", "osascript", "pwsh", "make", "npm", "npx", "pnpm", "yarn", "go", "cargo", "docker", "podman", "kubectl", "ssh", "crontab", "systemctl", "launchctl":
 		w.unknownWords(argVals)
+		if w.stdin != nil {
+			// A program read from a heredoc or here-string: the paths it
+			// names are possible targets, as with python -c.
+			w.scriptWords(w.stdin.text)
+		}
 		return true
 	default:
 		if readOnlyUtilities[name] {
@@ -2246,6 +2377,20 @@ func readLeadingOptions(args []string, shortValues string, longValues []string) 
 
 // pipedLiteralWords extracts literal text values emitted by `echo` or `printf`
 // in the preceding pipeline stage.
+// catPassesStdin reports a cat stage with no file operands, which copies its
+// standard input to the pipe unchanged.
+func catPassesStdin(words []cwWordVal) bool {
+	if len(words) == 0 || words[0].dynamic || cwCommandName(words[0].val) != "cat" {
+		return false
+	}
+	for _, a := range words[1:] {
+		if a.dynamic || !strings.HasPrefix(a.val, "-") {
+			return false
+		}
+	}
+	return true
+}
+
 func pipedLiteralWords(prev []string) ([]string, bool) {
 	for len(prev) > 0 && isAssignment(prev[0]) {
 		prev = prev[1:]
@@ -2437,6 +2582,12 @@ func (w *cwWalker) unwrapWords(wordVals []cwWordVal, pipedFrom []string, depth i
 			}
 			return nil, true
 		}
+		if w.stdin != nil && shellReadsStdin(args) {
+			// A shell reading its script from a heredoc or here-string.
+			w.script(w.stdin.text, depth+1)
+			w.unknownWords(argVals)
+			return nil, true
+		}
 		// A shell given a script file runs commands the text does not show.
 		w.partial = true
 		w.unknownWords(argVals)
@@ -2623,6 +2774,39 @@ func (w *cwWalker) suLike(args []string, depth int) ([]string, bool) {
 // shellScriptArg returns the command string of sh -c and its relatives: the
 // first operand after an option word that contains c, along with any trailing
 // positional arguments passed to that script and the index of the script arg.
+// shellReadsStdin reports a shell invocation without -c that reads its
+// script from standard input: no script operand, -s, or a script operand
+// naming standard input.
+func shellReadsStdin(args []string) bool {
+	ops := plainOperands(args, "oO", []string{"rcfile", "init-file"})
+	if len(ops) == 0 {
+		return true
+	}
+	switch ops[0] {
+	case "-", "/dev/stdin", "/dev/fd/0", "/proc/self/fd/0":
+		return true
+	}
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		if a == "--" || len(a) < 2 || a[0] != '-' && a[0] != '+' {
+			return false
+		}
+		if strings.HasPrefix(a, "--") {
+			if a == "--rcfile" || a == "--init-file" {
+				i++
+			}
+			continue
+		}
+		if a[0] == '-' && strings.ContainsRune(a[1:], 's') {
+			return true
+		}
+		if strings.ContainsAny(a[1:], "oO") {
+			i++
+		}
+	}
+	return false
+}
+
 func shellScriptArg(args []string) (script string, extra []string, scriptIdx int, ok bool) {
 	cflag := false
 	endOpts := false
