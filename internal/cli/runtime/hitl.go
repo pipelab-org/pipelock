@@ -51,7 +51,11 @@ func (s *Server) approvalReachabilityContext(cfg *config.Config) config.Approval
 	}
 	if s.hasMCPListen {
 		ctx.RuntimeSurfaces = append(ctx.RuntimeSurfaces, "mcp_http_listener")
-		mcpTaskReady := false
+		// pipelock run --mcp-listen shares s.proxy.SessionStore() with the
+		// admin session API, so authenticated listener sessions can receive
+		// /api/v1/sessions/{key}/task grants whenever the admin session API is
+		// mounted and active.
+		mcpTaskReady := adminAPIReady
 		mcpDeferReady := false
 		mcpListenerAuth := s.mcpListenerBearerToken != "" || s.opts.MCPAuthTokenFile != ""
 		ctx.MCPTaskAPIConfigured = &mcpTaskReady

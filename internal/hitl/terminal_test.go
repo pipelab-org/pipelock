@@ -31,3 +31,15 @@ func TestIsFileTerminalRejectsNonTerminalCharDevices(t *testing.T) {
 		t.Error("isFileTerminal(nil) = true, want false")
 	}
 }
+
+func TestIsFileTerminalAcceptsPseudoTerminal(t *testing.T) {
+	t.Parallel()
+	ptmx, err := os.OpenFile("/dev/ptmx", os.O_RDWR, 0)
+	if err != nil {
+		t.Skipf("open /dev/ptmx: %v", err)
+	}
+	defer func() { _ = ptmx.Close() }()
+	if !isFileTerminal(ptmx) {
+		t.Error("isFileTerminal(/dev/ptmx) = false, want true")
+	}
+}

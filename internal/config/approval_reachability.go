@@ -524,12 +524,16 @@ func assessHTTPTaintSurface(surface string, stdinIsTerminal, adminAPI, hasBoundA
 	default:
 		detail := fmt.Sprintf("answerability=unreachable_fail_closed: %s stdin is non-terminal and ", surface)
 		switch {
+		case !adminAPI && !hasBoundAgents && sessionProfilingEnabled && hasAPIToken:
+			detail += "an API token is configured, but the session API is not mounted (restart required) and no listener/source_cidrs-bound agent identities are configured, so taint asks fail closed"
 		case !adminAPI && !hasBoundAgents:
 			detail += "no authenticated session API (requires session_profiling.enabled and API token) or listener/source_cidrs-bound agent identities are configured, so taint asks fail closed"
 		case !adminAPI && !sessionProfilingEnabled && hasAPIToken:
 			detail += "session_profiling.enabled is false (the session API returns 503 until profiling is enabled), so taint asks fail closed"
 		case !adminAPI && !sessionProfilingEnabled:
 			detail += "session_profiling.enabled is false and no authenticated session API token is configured, so taint asks fail closed"
+		case !adminAPI && hasAPIToken:
+			detail += "an API token is configured, but the session API is not mounted (restart required), so taint asks fail closed"
 		case !adminAPI:
 			detail += "no authenticated session API token is configured, so taint asks fail closed"
 		default:
