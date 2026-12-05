@@ -150,6 +150,44 @@ func TestTaintMCPToolClasses_CloneCanonicalAndReloadDowngrade(t *testing.T) {
 	}
 }
 
+func TestTaintMCPToolClassesReloadExactDeclaration(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name, exact, previous, next string
+		wantWarning                 bool
+	}{
+		{"claude alias", "mcp__vendor__custom_job", "exec", "publish", true},
+		{"dotted alias", "vendor.custom_job", "persist", "publish", true},
+		{"colon alias", "vendor:custom_job", "exec", "publish", true},
+		{"same protection", "vendor.custom_job", "persist", "exec", false},
+		{"stronger protection", "vendor.custom_job", "publish", "persist", false},
+		{"unrelated dotted name", "first.vendor.custom_job", "exec", "publish", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			old := Defaults()
+			old.Taint.Enabled = true
+			old.Taint.MCPToolClasses = map[string]string{"custom_job": tc.previous}
+			updated := old.Clone()
+			updated.Taint.MCPToolClasses[tc.exact] = tc.next
+
+			for _, warning := range ValidateReload(old, updated) {
+				if warning.Field != "taint.mcp_tool_classes" {
+					continue
+				}
+				detail := tc.exact + " (" + tc.previous + "->" + tc.next + ")"
+				if !tc.wantWarning || !strings.Contains(warning.Message, detail) {
+					t.Errorf("unexpected downgrade warning: %s", warning.Message)
+				}
+				return
+			}
+			if tc.wantWarning {
+				t.Errorf("expected downgrade warning for %s", tc.exact)
+			}
+		})
+	}
+}
+
 // TestTaintMCPToolClassesCanonicalHashIgnoresSpelling pins the canonical-view
 // normalization: programmatic configs that skip ApplyDefaults must hash the
 // same as their normalized spelling, and a real class change must not.

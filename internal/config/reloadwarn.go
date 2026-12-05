@@ -1849,6 +1849,14 @@ func taintMCPToolClassesDowngraded(old, updated map[string]string) []string {
 			continue
 		}
 		newClass := strings.ToLower(strings.TrimSpace(newRaw))
+		// A new exact declaration takes precedence over the prior operation pin.
+		if operation, ok := normalize.MCPToolNameAlias(tool); ok && operation != tool {
+			oldClass := strings.ToLower(strings.TrimSpace(old[operation]))
+			if rank[newClass] < rank[oldClass] {
+				downgraded = append(downgraded, fmt.Sprintf("%s (%s->%s)", tool, oldClass, newClass))
+				continue
+			}
+		}
 		if newClass == "read" || newClass == "write" {
 			downgraded = append(downgraded, fmt.Sprintf("%s (added %s)", tool, newClass))
 		}
