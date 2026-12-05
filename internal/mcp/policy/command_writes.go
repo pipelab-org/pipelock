@@ -391,25 +391,77 @@ func (w *cwWalker) addSingle(list *[]string, target string, tree bool) {
 	if w.cwd != "" && !path.IsAbs(target) && !strings.HasPrefix(target, "~") && !strings.HasPrefix(target, "$") && !isWindowsAbs(target) {
 		spellings = append(spellings, path.Join(w.cwd, target))
 	}
-	// A home-relative target follows a HOME the text assigned. Past the
-	// value cap, a home-relative target names a file the text cannot show.
-	if w.homeOverflow && (strings.HasPrefix(target, "~") || strings.HasPrefix(target, "$HOME")) {
-		w.partial = true
-		w.opaqueTargets = true
-	}
-	for _, home := range w.vars["HOME"] {
-		for _, pre := range []string{"~", "$HOME"} {
-			if rest, ok := strings.CutPrefix(target, pre); ok && (rest == "" || rest[0] == '/') {
-				spellings = append(spellings, path.Join(home, rest))
-			}
-		}
-	}
+	spellings = append(spellings, w.varPrefixSpellings(spellings)...)
 	for _, sp := range spellings {
 		*list = append(*list, sp)
 		if tree && sp != "/" {
 			*list = append(*list, sp+"/")
 		}
 	}
+}
+
+// varPrefixSpellings returns the spellings of targets that start with a
+// variable the text assigned, or one with a known default location:
+// ~ and $HOME through each assigned HOME, $XDG_CONFIG_HOME through its
+// assigned values and ~/.config, and any other $NAME through its assigned
+// values. Past the HOME value cap, a home-relative target names a file the
+// text cannot show.
+func (w *cwWalker) varPrefixSpellings(targets []string) []string {
+	var out []string
+	for _, t := range targets {
+		name, rest, ok := leadingVarRef(t)
+		if !ok {
+			continue
+		}
+		if name == "HOME" && w.homeOverflow {
+			w.partial = true
+			w.opaqueTargets = true
+		}
+		values := w.vars[name]
+		if name == "XDG_CONFIG_HOME" {
+			values = append(slices.Clip(values), "~/.config")
+		}
+		for _, v := range values {
+			sp := path.Join(v, rest)
+			out = append(out, sp)
+			if name != "HOME" {
+				// A default or assigned value may itself be home-relative.
+				if hn, hrest, hok := leadingVarRef(sp); hok && hn == "HOME" {
+					for _, home := range w.vars["HOME"] {
+						out = append(out, path.Join(home, hrest))
+					}
+				}
+			}
+		}
+	}
+	return out
+}
+
+// leadingVarRef splits a target that starts with ~, $NAME or ${NAME}
+// followed by / or the end into the variable name (HOME for ~) and the rest.
+func leadingVarRef(t string) (name, rest string, ok bool) {
+	switch {
+	case strings.HasPrefix(t, "~"):
+		name, rest = "HOME", t[1:]
+	case strings.HasPrefix(t, "${"):
+		end := strings.IndexByte(t, '}')
+		if end < 0 {
+			return "", "", false
+		}
+		name, rest = t[2:end], t[end+1:]
+	case strings.HasPrefix(t, "$"):
+		end := 1
+		for end < len(t) && (t[end] == '_' || t[end] >= 'A' && t[end] <= 'Z' || t[end] >= 'a' && t[end] <= 'z' || end > 1 && t[end] >= '0' && t[end] <= '9') {
+			end++
+		}
+		name, rest = t[1:end], t[end:]
+	default:
+		return "", "", false
+	}
+	if name == "" || rest != "" && rest[0] != '/' {
+		return "", "", false
+	}
+	return name, rest, true
 }
 
 func (w *cwWalker) addTo(list *[]string, target string, tree bool) {
@@ -3045,7 +3097,8 @@ func joinDir(cwd, dir string) string {
 func (w *cwWalker) changeDir(args []string) {
 	ops := plainOperands(args, "", nil)
 	if len(ops) == 0 {
-		w.cwd = ""
+		// cd with no operand changes to HOME.
+		w.cwd = "~"
 		return
 	}
 	w.cwd = joinDir(w.cwd, ops[0])

@@ -227,6 +227,7 @@ func TestCommandWriteTargetsBashOracle(t *testing.T) {
 		{name: "home-env-nested-shell", cmd: "mkdir -p sub/inner; env HOME=sub/inner bash -c 'cp payload ~/../out.txt'"},
 		{name: "home-past-cap", cmd: "mkdir -p sub/inner; HOME=a; HOME=b; HOME=c; HOME=d; HOME=e; HOME=f; HOME=g; HOME=h; HOME=sub/inner; cp payload ~/../out.txt"},
 		{name: "set-past-cap-across-calls", cmd: "set -- a b c; set -- d e f; set -- g h i; set -- out.txt; cp payload \"$@\""},
+		{name: "cd-no-arg-reassigned-home", cmd: "mkdir -p sub; HOME=sub; cd; cp ../payload out.txt"},
 		{name: "write-then-syntax-error", cmd: "cp payload out.txt\n("},
 		{name: "heredoc-as-data-not-script", cmd: "cat <<'EOF' >/dev/null\ncp payload out.txt\nEOF", expectNoWrite: true},
 		// Arithmetic (( )) and $[ ] with << bitshift and nested substitutions

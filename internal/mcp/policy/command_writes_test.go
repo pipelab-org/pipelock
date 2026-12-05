@@ -704,6 +704,18 @@ func TestCommandWriteTargetsSecurityAndReviewFixes(t *testing.T) {
 			})
 		}
 		assertShellUnmatched(t, pcStrict, `HOME=/tmp/h; echo x > ~/notes.txt`)
+		// cd with no operand goes to the assigned HOME.
+		assertShellBlockedBy(t, pcWarn, `HOME=.claude; cd; cp payload settings.json`, ruleAgentControlCmd)
+		assertShellBlockedBy(t, pcWarn, `cd; cd .claude && cp payload settings.json`, ruleAgentControlCmd)
+		// XDG_CONFIG_HOME defaults to ~/.config and follows an assignment.
+		for _, cmd := range []string{
+			`echo x > "$XDG_CONFIG_HOME/opencode/opencode.json"`,
+			`echo x > "${XDG_CONFIG_HOME}/opencode/opencode.json"`,
+			`XDG_CONFIG_HOME=/work/.config; echo x > "$XDG_CONFIG_HOME/opencode/opencode.json"`,
+		} {
+			assertShellBlockedBy(t, pcStrict, cmd, incompletePairCheckRule)
+		}
+		assertShellUnmatched(t, pcStrict, `echo x > "$XDG_CONFIG_HOME/other/app.json"`)
 		// A value past the per-variable cap is read as a possible target.
 		assertShellBlockedBy(t, pcStrict,
 			`HOME=a; HOME=b; HOME=c; HOME=d; HOME=e; HOME=f; HOME=g; HOME=h; HOME=.claude/subdir; cp payload ~/../settings.json`,
