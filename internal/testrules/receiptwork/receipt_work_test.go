@@ -118,11 +118,11 @@ func TestReceiptWorkSmoke(t *testing.T) {
 		Default:    ReceiptWorkLimit{MaxCalls: 2, MaxAllocs: 50_000},
 		Healthcare: ReceiptWorkLimit{MaxCalls: 2, MaxAllocs: 50_000},
 	}
-	ReceiptWork(t, budget, func(_ *testing.T, _ *config.Config, detect receiptcontent.Detector) func() {
+	ReceiptWork(t, budget, func(profileT *testing.T, _ *config.Config, detect receiptcontent.Detector) func() {
 		return func() {
-			res := detect(t.Context(), "benign synthetic text")
+			res := detect(profileT.Context(), "benign synthetic text")
 			if !res.Clean {
-				t.Fatalf("unexpected match: %+v", res)
+				profileT.Fatalf("unexpected match: %+v", res)
 			}
 		}
 	})
