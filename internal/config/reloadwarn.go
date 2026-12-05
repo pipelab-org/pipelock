@@ -14,6 +14,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/luckyPipewrench/pipelock/internal/mcp/actionclass"
 	"github.com/luckyPipewrench/pipelock/internal/normalize"
 )
 
@@ -1843,9 +1844,24 @@ func taintMCPToolClassesReloadChanges(old, updated map[string]string) (downgrade
 			if rank[oldClass] >= rank["publish"] {
 				downgraded = append(downgraded, fmt.Sprintf("%s (removed %s)", tool, oldClass))
 			} else if oldClass == "write" {
-				// Removing a write pin can tighten a pinned-publish or external
-				// tool, so keep it advisory rather than blocking strict reloads.
-				advisory = append(advisory, fmt.Sprintf("%s (removed write)", tool))
+				// Removing a write pin is advisory only when the fallback is
+				// established to remain at least write (an active operation pin
+				// or built-in write/publish classification). Otherwise fail
+				// closed because dropping write can weaken protection.
+				fallbackAtLeastWrite := actionclass.FallbackAtLeastWrite(tool)
+				if !fallbackAtLeastWrite {
+					if operation, ok := normalize.MCPToolNameAlias(tool); ok && operation != tool {
+						if newOpRaw, hasOp := updated[operation]; hasOp {
+							newOpClass := strings.ToLower(strings.TrimSpace(newOpRaw))
+							fallbackAtLeastWrite = rank[newOpClass] >= rank["write"]
+						}
+					}
+				}
+				if fallbackAtLeastWrite {
+					advisory = append(advisory, fmt.Sprintf("%s (removed write)", tool))
+				} else {
+					downgraded = append(downgraded, fmt.Sprintf("%s (removed write)", tool))
+				}
 			}
 			continue
 		}
@@ -1873,9 +1889,15 @@ func taintMCPToolClassesReloadChanges(old, updated map[string]string) (downgrade
 		case "read":
 			downgraded = append(downgraded, fmt.Sprintf("%s (added read)", tool))
 		case "write":
-			// Adding a write pin can tighten an unclassified tool, so keep it
-			// advisory unless it weakens an existing operation pin above.
-			advisory = append(advisory, fmt.Sprintf("%s (added write)", tool))
+			// Adding a write pin weakens any tool whose built-in name
+			// classification can reach publish (e.g. add_comment or
+			// pull_request_review_write on local stdio). Keep advisory
+			// treatment only when built-in publish evidence is absent.
+			if actionclass.HasPublishNameEvidence(tool) {
+				downgraded = append(downgraded, fmt.Sprintf("%s (added write)", tool))
+			} else {
+				advisory = append(advisory, fmt.Sprintf("%s (added write)", tool))
+			}
 		}
 	}
 	sort.Strings(downgraded)

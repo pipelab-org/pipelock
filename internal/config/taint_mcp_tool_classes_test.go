@@ -213,28 +213,69 @@ func TestTaintMCPToolClassesReloadWriteAdvisoryVsDowngrade(t *testing.T) {
 	oldCfg := Defaults()
 	oldCfg.Taint.Enabled = true
 	oldCfg.Taint.MCPToolClasses = map[string]string{
-		"add_comment": "write",
-		"deploy_prod": "publish",
+		"add_comment":       "write",
+		"write_file":        "write",
+		"custom_pinned":     "write",
+		"custom_job":        "publish",
+		"vendor:custom_job": "write",
+		"deploy_prod":       "publish",
 	}
 
-	// Removing a write pin or adding a new write pin (that doesn't weaken an
-	// existing operation pin) emits only an advisory warning so strict reloads
+	// Removing a write pin whose fallback is proven >= write (pinned publish,
+	// built-in write, or an active publish operation pin) or adding a write pin
+	// for an unclassified tool emits only an advisory warning so strict reloads
 	// that tighten policy aren't blocked.
-	writeChanged := oldCfg.Clone()
-	delete(writeChanged.Taint.MCPToolClasses, "add_comment")
-	writeChanged.Taint.MCPToolClasses["custom_tool"] = "write"
+	writeTightened := oldCfg.Clone()
+	delete(writeTightened.Taint.MCPToolClasses, "add_comment")
+	delete(writeTightened.Taint.MCPToolClasses, "write_file")
+	delete(writeTightened.Taint.MCPToolClasses, "vendor:custom_job")
+	writeTightened.Taint.MCPToolClasses["custom_tool"] = "write"
 	var sawAdvisory bool
-	for _, w := range ValidateReload(oldCfg, writeChanged) {
+	for _, w := range ValidateReload(oldCfg, writeTightened) {
 		if w.Field != "taint.mcp_tool_classes" {
 			continue
 		}
 		if w.Disposition != ReloadWarningDispositionAdvisory {
-			t.Fatalf("write-only pin change emitted non-advisory warning: %+v", w)
+			t.Fatalf("tightening write-only pin change emitted non-advisory warning: %+v", w)
 		}
 		sawAdvisory = true
 	}
 	if !sawAdvisory {
-		t.Fatal("expected advisory notice for write pin change")
+		t.Fatal("expected advisory notice for tightening write pin changes")
+	}
+
+	// Adding a write pin for a tool with built-in publish classification must
+	// emit a rejectable downgrade warning (blocked by strict reload).
+	for _, tool := range []string{"add_comment", "create_issue", "github:add_issue_comment", "pull_request_review_write", "post_message", "upload_artifact"} {
+		t.Run("add_write_downgrades_"+tool, func(t *testing.T) {
+			fresh := Defaults()
+			fresh.Taint.Enabled = true
+			updated := fresh.Clone()
+			updated.Taint.MCPToolClasses = map[string]string{tool: "write"}
+			var sawRejectable bool
+			for _, w := range ValidateReload(fresh, updated) {
+				if w.Field == "taint.mcp_tool_classes" && w.Disposition == "" && strings.Contains(w.Message, tool+" (added write)") {
+					sawRejectable = true
+				}
+			}
+			if !sawRejectable {
+				t.Fatalf("expected rejectable downgrade warning when adding %s: write", tool)
+			}
+		})
+	}
+
+	// Removing a write pin for an unclassified tool can weaken protection and
+	// must emit a rejectable downgrade warning.
+	unclassifiedRemoved := oldCfg.Clone()
+	delete(unclassifiedRemoved.Taint.MCPToolClasses, "custom_pinned")
+	var sawRemovedWriteRejectable bool
+	for _, w := range ValidateReload(oldCfg, unclassifiedRemoved) {
+		if w.Field == "taint.mcp_tool_classes" && w.Disposition == "" && strings.Contains(w.Message, "custom_pinned (removed write)") {
+			sawRemovedWriteRejectable = true
+		}
+	}
+	if !sawRemovedWriteRejectable {
+		t.Fatal("expected rejectable downgrade warning when removing write pin on unclassified tool")
 	}
 
 	// Removing a publish pin remains a rejectable downgrade warning.
