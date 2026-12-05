@@ -84,13 +84,15 @@ func deriveFetchResponse(ctx context.Context, body []byte, contentType string, t
 	if parseErr != nil || err != nil {
 		return surface
 	}
-	preservePrimary := false
+	var notices []string
 	for _, navigation := range []bool{false, true} {
 		if ctx.Err() != nil {
 			break
 		}
 		removed := stripVisibleHTMLPageChrome(doc, navigation)
-		preservePrimary = preservePrimary || removed.plainFooter
+		if !navigation {
+			notices = removed.notices
+		}
 		if !removed.visible {
 			continue
 		}
@@ -99,11 +101,11 @@ func deriveFetchResponse(ctx context.Context, body []byte, contentType string, t
 			break
 		}
 		if alt.TextContent == "" {
-			// With only navigation left after footer removal, deliver the
-			// original notice and keep the intermediate view for classification.
-			if navigation && article.TextContent != "" && len(surface.retained) > 0 {
-				surface.retained[len(surface.retained)-1] = surface.articleScanText()
-				surface.content, surface.title = article.TextContent, article.Title
+			// A navigation-only intermediate view cannot supply article prose.
+			if navigation && len(notices) > 0 {
+				surface.retained = append(surface.retained, surface.articleScanText())
+				surface.content = strings.Join(notices, "\n")
+				surface.readabilityOK = true
 			}
 			continue
 		}
@@ -130,18 +132,26 @@ func deriveFetchResponse(ctx context.Context, body []byte, contentType string, t
 			surface.retained = append(surface.retained, orig)
 		}
 	}
-	// Preserve previously delivered prose when a page-level footer has no
-	// visible navigation landmark. Only reuse Readability's primary text:
-	// the raw fallback and hidden scan surfaces are never appended to it.
-	if preservePrimary && article.TextContent != "" && !strings.Contains(surface.content, article.TextContent) {
-		surface.retained = append(surface.retained, surface.articleScanText())
-		surface.content += "\n" + article.TextContent
+	// Supplement recovered articles only with text from the removed footer
+	// itself. A primary or intermediate view can be entirely navigation.
+	if surface.readabilityOK && len(surface.retained) > 0 && len(notices) > 0 {
+		missing := notices[:0]
+		for _, notice := range notices {
+			if !strings.Contains(surface.content, notice) {
+				missing = append(missing, notice)
+			}
+		}
+		if len(missing) > 0 {
+			surface.retained = append(surface.retained, surface.articleScanText())
+			surface.content += "\n" + strings.Join(missing, "\n")
+		}
 	}
 	return surface
 }
 
 type removedPageChrome struct {
-	visible, plainFooter bool
+	visible bool
+	notices []string
 }
 
 func stripVisibleHTMLPageChrome(n *html.Node, navigation bool) (removed removedPageChrome) {
@@ -166,13 +176,15 @@ func stripPageLandmarks(n *html.Node, concealed, navigation, inContent bool, rem
 						child.DataAtom, child.Data = atom.Div, "div"
 					}
 				} else {
-					n.RemoveChild(child)
 					if !childConcealed && nodeHasVisibleText(child) {
 						removed.visible = true
 						if !navigation && !hasVisibleNavigation(child) {
-							removed.plainFooter = true
+							if notice := plainFooterText(child); notice != "" {
+								removed.notices = append(removed.notices, notice)
+							}
 						}
 					}
+					n.RemoveChild(child)
 					child = next
 					continue
 				}
@@ -180,6 +192,50 @@ func stripPageLandmarks(n *html.Node, concealed, navigation, inContent bool, rem
 			stripPageLandmarks(child, childConcealed, navigation, inContent, removed)
 		}
 		child = next
+	}
+}
+
+// Preserve prose and inline formatting boundaries without converting markup,
+// non-rendered content or an enclosing navigation landmark to reader text.
+func plainFooterText(footer *html.Node) string {
+	for n := footer; n != nil; n = n.Parent {
+		if n.Namespace != "" || n.DataAtom == atom.Template || isHTMLNavigationLandmark(n) || hiddenFooterText(n) {
+			return ""
+		}
+	}
+	var text strings.Builder
+	writeFooterProse(&text, footer)
+	return strings.Join(strings.Fields(text.String()), " ")
+}
+
+func hiddenFooterText(n *html.Node) bool {
+	aria, _ := nodeAttr(n, "aria-hidden")
+	return strings.EqualFold(strings.TrimSpace(aria), "true") || elementConcealsText(n)
+}
+
+func writeFooterProse(text *strings.Builder, n *html.Node) {
+	if n.Type == html.TextNode {
+		text.WriteString(n.Data)
+		return
+	}
+	if n.Type != html.ElementNode || n.Namespace != "" || hiddenFooterText(n) {
+		return
+	}
+	block := false
+	switch n.DataAtom {
+	case atom.Footer, atom.Div, atom.P, atom.Section, atom.Article, atom.Address, atom.Br, atom.Blockquote, atom.Li, atom.Ul, atom.Ol, atom.H1, atom.H2, atom.H3, atom.H4, atom.H5, atom.H6:
+		text.WriteByte(' ')
+		block = true
+	case atom.Span, atom.A, atom.Em, atom.Strong, atom.B, atom.I, atom.Code, atom.Small, atom.Time, atom.Abbr, atom.Cite, atom.Mark, atom.Sub, atom.Sup, atom.U, atom.S:
+		// Inline boundaries need no separator.
+	default:
+		return
+	}
+	for child := n.FirstChild; child != nil; child = child.NextSibling {
+		writeFooterProse(text, child)
+	}
+	if block {
+		text.WriteByte(' ')
 	}
 }
 

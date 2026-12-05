@@ -139,12 +139,12 @@ func TestFooterExtractionParityAndDeduplication(t *testing.T) {
 		doc := `<!doctype html><html><head><title>Doc</title></head><body>` +
 			`<main><article><h2>Checklist</h2><p>First short fact at the desk.</p>` +
 			`<footer><p>Updated yesterday, reviewed by team, see links <a href="/1">one</a> <a href="/2">two</a> <a href="/3">three</a>.</p></footer>` +
-			`</article></main><footer class="site-footer"><p>Site tagline, links, copyright, and notices for everyone.</p></footer></body></html>`
+			`<blockquote><p>Quoted guidance.</p><footer>Library staff attribution.</footer></blockquote><p>Closing paragraph.</p></article></main><footer class="site-footer"><p>Site tagline, links, copyright, and notices for everyone.</p></footer></body></html>`
 		surf := deriveFetchResponse(t.Context(), []byte(doc), "text/html", target)
 		if got := strings.Count(surf.content, "First short fact at the desk."); got != 1 {
 			t.Fatalf("article fact duplicated or missing: count=%d content=%q", got, surf.content)
 		}
-		if !strings.Contains(surf.content, "Checklist") || !strings.Contains(surf.content, "Updated yesterday") {
+		if !strings.Contains(surf.content, "Checklist") || !strings.Contains(surf.content, "Updated yesterday") || !strings.Contains(surf.content, "Library staff attribution.") || !strings.Contains(surf.content, "Closing paragraph.") {
 			t.Fatalf("expected article heading to be retained, got %q", surf.content)
 		}
 	})
@@ -869,5 +869,24 @@ func TestFooterExtractionLeavesStylesheetOutOfArticle(t *testing.T) {
 	surface := deriveFetchResponse(t.Context(), []byte(body), "text/html", target)
 	if !surface.readabilityOK || !strings.Contains(surface.content, fact) || strings.Contains(surface.content, stylesheet) {
 		t.Fatalf("unexpected article: %q", surface.content)
+	}
+}
+
+func TestFooterExtractionSeparatesNavigationAndNotice(t *testing.T) {
+	const nav = "Library directory lists branches, collections and reading rooms. "
+	const notice = "Use the west entrance."
+	for _, article := range []string{"Collect the form upstairs.", ""} {
+		raw := "<body><header><div role=\"navigation\"><p>" + strings.Repeat(nav, 20) + "</p></div></header><main><p>" + article + "</p></main><footer><p>Use the <em>west</em> entrance.</p><span hidden>hidden-marker</span><script type=\"application/json\">" + `{"name":"data-marker"}` + "</script></footer></body>"
+		target, err := url.Parse("https://example.org/library")
+		if err != nil {
+			t.Fatal(err)
+		}
+		s := deriveFetchResponse(t.Context(), []byte(raw), "text/html", target)
+		if !strings.Contains(s.content, article) || strings.Count(s.content, notice) != 1 || strings.Contains(s.content, "directory") || strings.Contains(s.content, "marker") {
+			t.Errorf("article=%q delivered=%q", article, s.content)
+		}
+		if !retainedContains(s.retained, "directory") {
+			t.Error("lost original navigation scan")
+		}
 	}
 }
