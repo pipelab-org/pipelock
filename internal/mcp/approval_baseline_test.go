@@ -438,7 +438,7 @@ func TestApprovalBaseline_MCPHTTPListenerAuthParity(t *testing.T) {
 				if rpcResp.Error == nil || rpcResp.Error.Code != -32002 {
 					t.Fatalf("expected JSON-RPC -32002 refusal, got %s", res.body)
 				}
-				wantHint := session.TaintApprovalUnavailableHintFor(session.ActionClassWrite, tc.wantRemedy)
+				wantHint := session.TaintApprovalUnavailableHintFor(session.ActionClassPublish, tc.wantRemedy)
 				if rpcResp.Error.Data.Remedy != tc.wantRemedy.String() || rpcResp.Error.Data.Hint != wantHint {
 					t.Fatalf("live refusal data = %+v, want remedy=%q hint=%q", rpcResp.Error.Data, tc.wantRemedy.String(), wantHint)
 				}
