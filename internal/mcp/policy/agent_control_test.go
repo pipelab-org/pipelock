@@ -187,7 +187,7 @@ func TestAgentControlDirectoryAndSedForms(t *testing.T) {
 	} {
 		t.Run("allowed/"+cmd, func(t *testing.T) {
 			v := toolCallVerdict(t, pc, "bash", map[string]any{"command": cmd})
-			if v.Matched {
+			if definiteRuleMatch(v) {
 				t.Errorf("unexpected match: %v", v.Rules)
 			}
 		})
@@ -213,7 +213,7 @@ func TestAgentControlDirectoryOperandEnds(t *testing.T) {
 	} {
 		t.Run("allowed/"+cmd, func(t *testing.T) {
 			v := toolCallVerdict(t, pc, "bash", map[string]any{"command": cmd})
-			if v.Matched {
+			if definiteRuleMatch(v) {
 				t.Errorf("unexpected match: %v", v.Rules)
 			}
 		})
@@ -280,4 +280,18 @@ func TestSiblingRulesSedInPlaceForms(t *testing.T) {
 			}
 		})
 	}
+}
+
+// definiteRuleMatch reports a match by any rule other than an incomplete
+// check. A copy out of a protected path whose destination may be a directory
+// is an incomplete check by design (see commandTargetMatch.match): allowed
+// under the default warn action, refused only where on_incomplete_check is
+// block.
+func definiteRuleMatch(v Verdict) bool {
+	for _, r := range v.Rules {
+		if r != incompletePairCheckRule {
+			return true
+		}
+	}
+	return false
 }

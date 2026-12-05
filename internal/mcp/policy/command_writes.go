@@ -44,8 +44,9 @@ import (
 const maxCommandWriteDepth = 6
 
 // maxCommandWriteTargets bounds the targets one call collects. A call that
-// would collect more is reported partial.
-const maxCommandWriteTargets = 512
+// would collect more is reported as overflowing, and every command target
+// rule it does not match definitely reports an incomplete check.
+const maxCommandWriteTargets = 4096
 
 // commandWriteTargetSet is the result of reading command text.
 type commandWriteTargetSet struct {
@@ -61,6 +62,8 @@ type commandWriteTargetSet struct {
 	// file into a directory duplicates content already trusted there.
 	joins    []cwJoin
 	possible []string
+	// overflow reports that targets were dropped at maxCommandWriteTargets.
+	overflow bool
 	// partial reports that the text exceeded a bound or could not be read
 	// as shell text (an open quote or substitution). Every path-like word
 	// of the unread text is then a possible target.
@@ -94,7 +97,7 @@ func extractCommandWriteTargets(values []string, gitTool bool) commandWriteTarge
 			w.script(v, 0)
 		}
 	}
-	return commandWriteTargetSet{definite: w.definite, changed: w.changed, joins: w.joins, possible: w.possible, partial: w.partial}
+	return commandWriteTargetSet{definite: w.definite, changed: w.changed, joins: w.joins, possible: w.possible, partial: w.partial, overflow: w.overflow}
 }
 
 type cwRedirect struct {
@@ -404,6 +407,7 @@ func isAllDigits(s string) bool {
 
 // cwWalker collects targets across the commands of one call.
 type cwWalker struct {
+	overflow bool
 	definite []string
 	changed  []string
 	joins    []cwJoin
@@ -416,7 +420,7 @@ type cwWalker struct {
 
 func (w *cwWalker) full() bool {
 	if len(w.definite)+len(w.changed)+len(w.joins)+len(w.possible) >= maxCommandWriteTargets {
-		w.partial = true
+		w.partial, w.overflow = true, true
 		return true
 	}
 	return false
@@ -460,19 +464,39 @@ func (w *cwWalker) writeTree(target string) { w.addTo(&w.definite, target, true)
 func (w *cwWalker) change(target string) { w.addTo(&w.changed, target, true) }
 
 // cwJoin is a file placed in a destination directory under its source's
-// base name.
+// base name. explicit reports that the destination is certainly a directory.
 type cwJoin struct {
 	target, source string
+	explicit       bool
 }
 
-func (w *cwWalker) join(dir, source string) {
+// explicitDir reports a destination spelled as a directory: a trailing
+// separator, ".", "..", "~", or a trailing "/." or "/..".
+func explicitDir(dest string) bool {
+	switch {
+	case strings.HasSuffix(dest, "/"), dest == ".", dest == "..", dest == "~",
+		strings.HasSuffix(dest, "/."), strings.HasSuffix(dest, "/.."):
+		return true
+	}
+	return false
+}
+
+// join records source placed under its base name in dir. A destination not
+// known to be a directory whose name extends the source's name, such as
+// .bashrc.bak for .bashrc, is the copy itself, not a directory.
+func (w *cwWalker) join(dir, source string, explicit bool) {
 	if dir == "" || source == "" || w.full() {
 		return
 	}
+	explicit = explicit || explicitDir(dir)
+	base, destBase := path.Base(source), path.Base(dir)
+	if !explicit && destBase != base && strings.HasPrefix(destBase, base) {
+		return
+	}
 	var targets []string
-	w.addTo(&targets, path.Join(dir, path.Base(source)), false)
+	w.addTo(&targets, path.Join(dir, base), false)
 	for _, t := range targets {
-		w.joins = append(w.joins, cwJoin{target: t, source: source})
+		w.joins = append(w.joins, cwJoin{target: t, source: source, explicit: explicit})
 	}
 }
 
@@ -523,9 +547,10 @@ func (w *cwWalker) script(s string, depth int) {
 }
 
 // cwCommandName is the utility a command word runs: its base name, without a
-// leading backslash that suppresses alias expansion.
+// leading backslash that suppresses alias expansion, in lower case.
 func cwCommandName(word string) string {
-	return path.Base(strings.TrimPrefix(word, `\`))
+	// Lower case: a case-insensitive file system runs CP as cp.
+	return strings.ToLower(path.Base(strings.TrimPrefix(word, `\`)))
 }
 
 func isAssignment(word string) bool {
@@ -622,6 +647,38 @@ func (w *cwWalker) command(words []string, depth int) {
 		w.optionTarget(args, "d", nil, "xZ", nil)
 	case "git":
 		w.git(words, depth)
+	case "less", "more":
+		w.optionTarget(args, "o", []string{"log-file", "LOG-FILE"}, "OxbhjpPtTyz#", []string{"pattern", "tag", "tag-file", "tabs", "shift", "window", "prompt", "rscroll", "lesskey-file", "lesskey-src"})
+		w.optionTarget(args, "O", nil, "oxbhjpPtTyz#", nil)
+	case "tree":
+		w.optionTarget(args, "o", nil, "LPIH", []string{"filelimit", "timefmt", "charset", "sort", "fromfile"})
+	case "iconv":
+		w.optionTarget(args, "o", []string{"output"}, "ft", []string{"from-code", "to-code"})
+	case "base64", "base32", "basenc":
+		w.optionTarget(args, "o", []string{"output"}, "iwb", []string{"input", "wrap", "break"})
+	case "xxd":
+		w.xxd(args)
+	case "history":
+		for _, a := range args {
+			if strings.HasPrefix(a, "-") && strings.ContainsAny(a, "wa") {
+				if ops := plainOperands(args, "d", nil); len(ops) > 0 {
+					w.write(ops[0])
+				} else {
+					w.write("~/.bash_history")
+				}
+				break
+			}
+		}
+	case "rg", "ag", "ack", "bat", "batcat", "file", "tput", "hostname", "date", "kill", "ps", "pgrep", "lsof", "ss", "netstat", "ip", "ifconfig", "dig", "host", "nslookup", "ping", "uptime", "free", "top", "htop", "whereis", "hash", "clear", "pr", "exa", "eza", "lsd":
+		// Mostly readers, but each has an option that writes a file or
+		// runs a command (rg --pre, file -C, bat --generate-config-file,
+		// hostname -F, date -f, pr -o, ...). Read only with no option that
+		// takes such an effect is too fine a line to draw per utility, so
+		// a protected path given to one is a possible target.
+		if readerOnlyArgs(args) {
+			return
+		}
+		w.unknown(args)
 	case "ed", "ex":
 		w.operandsAfterOptions(args, "", nil, false)
 	case "vi", "vim", "nvim", "nano", "emacs", "code", "python", "python2", "python3", "node", "nodejs", "deno", "bun", "php", "lua", "osascript", "pwsh", "make", "npm", "npx", "pnpm", "yarn", "go", "cargo", "docker", "podman", "kubectl", "ssh", "crontab", "systemctl", "launchctl":
@@ -640,16 +697,38 @@ func (w *cwWalker) command(words []string, depth int) {
 // readOnlyUtilities name no file they write. Output redirections still do.
 var readOnlyUtilities = func() map[string]bool {
 	m := make(map[string]bool)
-	for _, n := range strings.Fields(`cat bat batcat less more head tail grep egrep fgrep rg ag ack ls exa eza lsd stat file wc diff cmp comm
+	// Only utilities with no option that writes a file or runs a command.
+	// Readers that have such an option (less -o, tree -o, xxd -r, iconv -o,
+	// base64 -o, rg --pre, history -w, file -C) have their own handlers.
+	for _, n := range strings.Fields(`cat head tail grep egrep fgrep ls stat wc diff cmp comm
 		sha1sum sha224sum sha256sum sha384sum sha512sum md5sum b2sum cksum sum shasum jq test [ readlink realpath basename dirname du df
-		tree xxd od hexdump strings nl cut tr column fold rev tac paste join fmt pr expand unexpand echo printf true false : pwd type which
-		whereis whoami id date uname hostname printenv sleep wait popd source . export unset local declare typeset readonly set shift read
-		exit return kill ps pgrep jobs history alias unalias hash getconf locale tput clear seq yes base32 base64 iconv
-		find lsof ss netstat ip ifconfig dig host nslookup ping uptime free top htop env command`) {
+		od hexdump strings nl cut tr column fold rev tac paste join fmt expand unexpand echo printf true false : pwd type which
+		whoami id uname printenv sleep wait popd source . export unset local declare typeset readonly set shift read
+		exit return jobs alias unalias getconf locale seq yes find`) {
 		m[n] = true
 	}
 	return m
 }()
+
+// readerOnlyArgs reports that a mostly-reading utility was given no option
+// at all, so none of its writing or command-running options applies.
+func readerOnlyArgs(args []string) bool {
+	for _, a := range args {
+		if strings.HasPrefix(a, "-") && a != "-" && a != "--" {
+			return false
+		}
+	}
+	return true
+}
+
+// xxd writes its second operand; with -r it converts a dump back to bytes,
+// and without an output operand it writes standard output.
+func (w *cwWalker) xxd(args []string) {
+	ops := plainOperands(args, "cglosn", []string{"cols", "groupsize", "len", "seek", "name"})
+	if len(ops) >= 2 {
+		w.write(ops[1])
+	}
+}
 
 // unwrap reads a command that runs the rest of its words as another command,
 // returning those words. done reports that the command was read in full
@@ -738,12 +817,18 @@ func (w *cwWalker) unwrap(words []string, depth int) (next []string, done bool) 
 // first operand after an option word that contains c.
 func shellScriptArg(args []string) (string, bool) {
 	cflag := false
-	for i, a := range args {
+	for i := 0; i < len(args); i++ {
+		a := args[i]
 		if a == "--" {
 			continue
 		}
 		if a == "--command" && i+1 < len(args) {
 			return args[i+1], true
+		}
+		if a == "-o" || a == "+o" || a == "-O" || a == "+O" || a == "--rcfile" || a == "--init-file" {
+			// The option name or file is the next word, not an operand.
+			i++
+			continue
 		}
 		if strings.HasPrefix(a, "-") && !strings.HasPrefix(a, "--") && len(a) > 1 {
 			if strings.Contains(a[1:], "c") {
@@ -976,7 +1061,7 @@ func (w *cwWalker) copyLike(name string, args []string) {
 		w.write(targetDir)
 		sources = ops
 		for _, src := range sources {
-			w.join(targetDir, src)
+			w.join(targetDir, src, true)
 		}
 	case len(ops) >= 2:
 		dest := ops[len(ops)-1]
@@ -984,7 +1069,7 @@ func (w *cwWalker) copyLike(name string, args []string) {
 		writeDest(dest)
 		if !noTargetDir {
 			for _, src := range sources {
-				w.join(dest, src)
+				w.join(dest, src, len(sources) > 1)
 			}
 		}
 	case len(ops) == 1 && linkMode:
@@ -1085,8 +1170,8 @@ func containsString(list []string, s string) bool {
 // sed edits its file operands when -i or --in-place is given. The script is
 // the first operand unless -e or -f supplied it.
 func (w *cwWalker) sed(args []string) {
-	inPlace, scripted := false, false
-	var ops []string
+	inPlace, scripted, scriptFile := false, false, false
+	var ops, scripts []string
 	for i := 0; i < len(args); i++ {
 		a := args[i]
 		switch {
@@ -1101,8 +1186,17 @@ func (w *cwWalker) sed(args []string) {
 				inPlace = true
 			case "expression", "file":
 				scripted = true
-				if !hasValue {
+				value := ""
+				if hasValue {
+					_, value, _ = strings.Cut(a, "=")
+				} else if i+1 < len(args) {
 					i++
+					value = args[i]
+				}
+				if full == "file" {
+					scriptFile = true
+				} else {
+					scripts = append(scripts, value)
 				}
 			case "line-length":
 				if !hasValue {
@@ -1118,8 +1212,15 @@ func (w *cwWalker) sed(args []string) {
 					break cluster // the rest is the backup suffix
 				case 'e', 'f':
 					scripted = true
-					if j == len(a)-1 {
+					value := a[j+1:]
+					if value == "" && i+1 < len(args) {
 						i++
+						value = args[i]
+					}
+					if a[j] == 'f' {
+						scriptFile = true
+					} else {
+						scripts = append(scripts, value)
 					}
 					break cluster
 				case 'l':
@@ -1133,14 +1234,44 @@ func (w *cwWalker) sed(args []string) {
 			ops = append(ops, a)
 		}
 	}
+	if !scripted && len(ops) > 0 {
+		scripts = append(scripts, ops[0])
+		ops = ops[1:]
+	}
+	for _, script := range scripts {
+		w.sedScript(script)
+	}
+	if scriptFile {
+		// A script file may hold w or e commands the text does not show.
+		for _, op := range ops {
+			w.possibly(op)
+		}
+	}
 	if !inPlace {
 		return
 	}
-	if !scripted && len(ops) > 0 {
-		ops = ops[1:]
-	}
 	for _, op := range ops {
 		w.write(op)
+	}
+}
+
+// sedWriteRe matches a sed w or W command, or the w flag of an s command,
+// with its file name: GNU sed manual, "Commands for sed gurus" and "The s
+// command". The file name runs to the end of the line.
+var sedWriteRe = regexp.MustCompile(`(?:^|[;{}\n0-9$/!])\s*[wW]\s*([^\n;}]+)`)
+
+// sedExecRe matches a sed e command or the e flag of an s command, which
+// run a shell command (GNU extension).
+var sedExecRe = regexp.MustCompile(`(?:^|[;{}\n0-9$/!])\s*e(?:\s|$|;)|/[gpiImM0-9]*e[gpiImM0-9]*(?:\s|$|;)`)
+
+func (w *cwWalker) sedScript(script string) {
+	for _, m := range sedWriteRe.FindAllStringSubmatch(script, -1) {
+		if f := strings.TrimSpace(m[1]); f != "" && f != "/dev/stdout" && f != "/dev/stderr" {
+			w.write(f)
+		}
+	}
+	if sedExecRe.MatchString(script) {
+		w.scriptWords(script)
 	}
 }
 
@@ -1208,7 +1339,7 @@ func (w *cwWalker) scriptWords(text string) {
 // awk edits its files with -i inplace (gawk); a script that redirects
 // output or runs a command may write files the text names.
 func (w *cwWalker) awk(args []string) {
-	opts, ops := readOptions(args, "fvFiE", []string{"file", "assign", "field-separator", "include", "load", "exec"})
+	opts, ops := readOptions(args, "fvFiEe", []string{"file", "assign", "field-separator", "include", "load", "exec", "source"})
 	inPlace, scripted := false, false
 	for _, o := range opts {
 		switch o.name {
@@ -1218,6 +1349,11 @@ func (w *cwWalker) awk(args []string) {
 			}
 		case "f", "file", "E", "exec":
 			scripted = true
+		case "e", "source":
+			scripted = true
+			if strings.ContainsAny(o.value, ">|") || strings.Contains(o.value, "system") {
+				w.scriptWords(o.value)
+			}
 		}
 	}
 	if !scripted && len(ops) > 0 {
@@ -1288,7 +1424,7 @@ func (w *cwWalker) remoteCopy(name string, args []string) {
 	w.writeTree(dest)
 	for _, src := range ops[:len(ops)-1] {
 		if !strings.HasSuffix(src, "/") {
-			w.join(dest, src)
+			w.join(dest, src, len(ops) > 2)
 		}
 	}
 	if hasOption(opts, "remove-source-files") {
@@ -1476,7 +1612,7 @@ sub:
 			w.writeTree(dest)
 			for _, src := range ops[:len(ops)-1] {
 				w.change(src)
-				w.join(dest, src)
+				w.join(dest, src, len(ops) > 2)
 			}
 		}
 	case "rm":
@@ -1527,6 +1663,7 @@ func (w *cwWalker) gitConfig(args []string) {
 type commandTargetMatch struct {
 	definite, changed, possible []string
 	joins                       []cwJoin
+	overflow                    bool
 }
 
 // commandWriteTargets reads the targets of the submitted values and of each
@@ -1545,6 +1682,7 @@ func (pc *Config) commandWriteTargets(argStrings []string, views []argView, gitT
 		all.changed = append(all.changed, set.changed...)
 		all.joins = append(all.joins, set.joins...)
 		all.possible = append(all.possible, set.possible...)
+		all.overflow = all.overflow || set.overflow
 	}
 	for _, t := range texts {
 		collect(extractCommandWriteTargets([]string{t}, gitTool))
@@ -1558,29 +1696,42 @@ func (pc *Config) commandWriteTargets(argStrings []string, views []argView, gitT
 		notes = appendUniqueNotes(notes, n)
 		return out
 	}
-	m := commandTargetMatch{definite: expand(all.definite), changed: expand(all.changed), possible: expand(all.possible)}
+	m := commandTargetMatch{definite: expand(all.definite), changed: expand(all.changed), possible: expand(all.possible), overflow: all.overflow}
 	for _, j := range all.joins {
 		for _, t := range expand([]string{j.target}) {
-			m.joins = append(m.joins, cwJoin{target: t, source: j.source})
+			m.joins = append(m.joins, cwJoin{target: t, source: j.source, explicit: j.explicit})
 		}
 	}
 	return m, notes
 }
 
 // match reports whether pattern matches a target of the rule's source, or
-// failing that whether it matches a possible target. A file copied into a
-// directory under a base name the pattern already protects in its source
-// duplicates that file; it is not a write of new content.
+// failing that whether it matches a possible target.
+//
+// A file joined into a destination under its own base name is a definite
+// target when only the destination's path makes it protected (cp payload
+// .claude). When the source's own name is protected, the copy may be a
+// backup of a trusted file (cp ~/.bashrc /tmp/backup) or a staged file put
+// in place (cp /tmp/x/.bashrc ~/); the text cannot tell them apart, so the
+// join is a possible target and reports an incomplete check.
+//
+// Targets dropped at the collection bound leave every rule without a
+// definite match incomplete.
 func (m commandTargetMatch) match(pattern *regexp.Regexp, changes bool) (matched, possible bool) {
 	if anyMatch(pattern, m.definite) || changes && anyMatch(pattern, m.changed) {
 		return true, false
 	}
+	possible = m.overflow || anyMatch(pattern, m.possible)
 	for _, j := range m.joins {
-		if pattern.MatchString(j.target) && !pattern.MatchString(j.source) && !pattern.MatchString(path.Clean(j.source)) {
+		if !pattern.MatchString(j.target) {
+			continue
+		}
+		if !pattern.MatchString(j.source) && !pattern.MatchString(path.Clean(j.source)) {
 			return true, false
 		}
+		possible = true
 	}
-	return false, anyMatch(pattern, m.possible)
+	return false, possible
 }
 
 func anyMatch(pattern *regexp.Regexp, values []string) bool {

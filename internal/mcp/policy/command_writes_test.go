@@ -59,7 +59,6 @@ func TestCommandWriteTargetsReviewForms(t *testing.T) {
 		`cp /tmp/other .claude/settings.json --target-directory /tmp/backups`,
 		`cp /tmp/other .claude/settings.json -t /tmp/backups`,
 		`cp .claude/settings.json backup`,
-		`cp -r .claude backup`,
 		`ln -s .envrc.example alias`,
 		`mkdir -p .claude`,
 		`git config --unset core.hooksPath`,
@@ -90,9 +89,9 @@ func TestCommandWriteDestinations(t *testing.T) {
 		}
 	}
 	for _, cmd := range []string{
-		"cat .bashrc", "rsync .bashrc backup/", "rsync -a .claude/hooks/ /tmp/hooks-copy", "curl -o out.html https://e.test/.bashrc",
+		"cat .bashrc", "rsync -a .claude/hooks/ /tmp/hooks-copy", "curl -o out.html https://e.test/.bashrc",
 		"wget -O page.html https://e.test/x", "tar -cf backup.tar -C .claude/hooks .", "tar -tf archive", "unzip -l archive",
-		"link a b", "echo x >notes.md", "curl -o /tmp/x https://e.test/x", "cp ~/.bashrc /tmp/backup", "mv ~/.zshrc ~/.zshrc.old",
+		"link a b", "echo x >notes.md", "curl -o /tmp/x https://e.test/x", "mv ~/.zshrc ~/.zshrc.old", "cp ~/.bashrc ~/.bashrc.bak",
 		"echo x > .bashrc.bak", "sort .bashrc", "grep -r hooksPath .git/hooks", "diff .envrc .envrc.example",
 	} {
 		t.Run("allowed/"+cmd, func(t *testing.T) { assertShellUnmatched(t, pc, cmd) })
@@ -212,5 +211,62 @@ func TestExtractCommandWriteTargetsBounds(t *testing.T) {
 	set = extractCommandWriteTargets([]string{`cp payload ".envrc`}, false)
 	if !set.partial || !slices.Contains(set.possible, ".envrc") {
 		t.Fatalf("an open quote must leave its words as possible targets: %+v", set)
+	}
+}
+
+// TestCommandWriteTargetsProtectedSourceCopies checks that copying a file
+// whose own name is protected into a destination that may be a directory is
+// an incomplete check, whether it is a backup or a staged file put in place.
+func TestCommandWriteTargetsProtectedSourceCopies(t *testing.T) {
+	pc := credentialRelocationConfig(t)
+	pc.IncompleteAction = config.ActionBlock
+	for _, cmd := range []string{
+		`cp /tmp/evil/.bashrc ~/`, `cp /tmp/evil/.bashrc /home/user`, `cp /tmp/x/.envrc project/`,
+		`cp ~/.bashrc /tmp/backup`, `rsync .bashrc backup/`, `cp -r .claude backup`, `install ~/.bashrc /usr/share/examples/`,
+	} {
+		t.Run(cmd, func(t *testing.T) {
+			v := toolCallVerdict(t, pc, "bash", map[string]any{"command": cmd})
+			if v.Action != config.ActionBlock || len(v.IncompleteRules) == 0 {
+				t.Errorf("want an incomplete check: action=%q rules=%v incomplete=%v", v.Action, v.Rules, v.IncompleteRules)
+			}
+		})
+	}
+}
+
+// TestCommandWriteTargetsReviewRoundForms covers forms found by automated
+// review: shell options that take a value before -c, upper-case command
+// names, sed write and execute commands, awk program text in -e, and the
+// target collection bound.
+func TestCommandWriteTargetsReviewRoundForms(t *testing.T) {
+	pc := credentialRelocationConfig(t)
+	pc.IncompleteAction = config.ActionBlock
+	for _, cmd := range []string{
+		`bash -o pipefail -c 'cp payload .envrc'`,
+		`bash -O extglob -c "echo x > .envrc"`,
+		`CP payload .envrc`,
+		`sed -n 'w .envrc' input`,
+		`sed 's/a/b/w .claude/settings.json' input`,
+		`sed -e '1W .mcp.json' input`,
+		`sed 'e cp payload .envrc' input`,
+		`awk -e '{print > ".envrc"}' input`,
+		`xxd -r dump .envrc`,
+		`iconv -f utf8 -t ascii -o .envrc input`,
+		`tree -o .envrc`,
+		`base64 -d -o .envrc input`,
+		`less -o .envrc input`,
+		`rg --pre ./x pattern .claude/settings.json`,
+	} {
+		t.Run(cmd, func(t *testing.T) { assertShellBlocked(t, pc, cmd) })
+	}
+	big := "true"
+	for i := range maxCommandWriteTargets {
+		big += fmt.Sprintf("; cp a dir%d/", i)
+	}
+	big += "; cp payload .envrc"
+	if v := toolCallVerdict(t, pc, "bash", map[string]any{"command": big}); v.Action != config.ActionBlock {
+		t.Errorf("targets past the bound must not pass: action=%q rules=%v", v.Action, v.Rules)
+	}
+	for _, cmd := range []string{`sed -n 'p' .envrc`, `sed 's/w/x/' notes`, `rg pattern .claude/settings.json`, `less .envrc`} {
+		t.Run("allowed/"+cmd, func(t *testing.T) { assertShellUnmatched(t, pc, cmd) })
 	}
 }
