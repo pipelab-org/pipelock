@@ -7,11 +7,12 @@ import (
 	"go/ast"
 	"go/parser"
 	"go/token"
-	"io/fs"
 	"path/filepath"
 	"strconv"
 	"strings"
 	"testing"
+
+	"github.com/luckyPipewrench/pipelock/internal/testwalk"
 )
 
 func TestMixedReceiptProfileOptIns(t *testing.T) {
@@ -27,28 +28,16 @@ func TestMixedReceiptProfileOptIns(t *testing.T) {
 		"internal/receipt/v3/command/command.go:ResolveDirectory:ResolveEvidenceLocation":                     1,
 	}
 	got := make(map[string]int)
-	err := filepath.WalkDir(root, func(path string, entry fs.DirEntry, err error) error {
+	err := testwalk.WalkGoFiles(root, testwalk.Options{}, func(goFile testwalk.GoFile) error {
+		src, err := goFile.Read()
 		if err != nil {
 			return err
 		}
-		if entry.IsDir() {
-			if entry.Name() == ".git" || entry.Name() == "node_modules" {
-				return fs.SkipDir
-			}
-			return nil
-		}
-		if !strings.HasSuffix(path, ".go") || strings.HasSuffix(path, "_test.go") {
-			return nil
-		}
-		relative, err := filepath.Rel(root, path)
+		file, err := parser.ParseFile(token.NewFileSet(), goFile.Path, src, parser.SkipObjectResolution)
 		if err != nil {
 			return err
 		}
-		relative = filepath.ToSlash(relative)
-		file, err := parser.ParseFile(token.NewFileSet(), path, nil, parser.SkipObjectResolution)
-		if err != nil {
-			return err
-		}
+		relative := goFile.Rel
 		references, raw := profileModeReferences(file)
 		if raw != 0 {
 			t.Errorf("%s has %d raw EvidenceReadMode literal conversions; use named modes", relative, raw)

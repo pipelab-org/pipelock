@@ -14,6 +14,7 @@ import (
 	"testing"
 
 	"github.com/luckyPipewrench/pipelock/internal/blockreason"
+	"github.com/luckyPipewrench/pipelock/internal/testwalk"
 )
 
 // blockreasonImportPath is the canonical import path the matrix anchors on.
@@ -237,34 +238,25 @@ func collectBlockReasonReferences(root string) (map[string][]string, error) {
 	hits := make(map[string][]string)
 	fset := token.NewFileSet()
 
-	err := filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
-		if err != nil {
-			return err
+	err := testwalk.WalkGoFiles(root, testwalk.Options{
+		SkipDir: func(rel string) bool {
+			// Skip the blockreason package itself; the constants are defined
+			// there and self-reference would mask missing production callers.
+			return rel == "internal/blockreason"
+		},
+	}, func(goFile testwalk.GoFile) error {
+		src, readErr := goFile.Read()
+		if readErr != nil {
+			return readErr
 		}
-		if d.IsDir() {
-			name := d.Name()
-			if name == "vendor" || name == ".git" || name == "node_modules" || strings.HasPrefix(name, ".") {
-				return filepath.SkipDir
-			}
-			return nil
-		}
-		if !strings.HasSuffix(path, ".go") || strings.HasSuffix(path, "_test.go") {
-			return nil
-		}
-		// Skip the blockreason package itself; the constants are defined
-		// there and self-reference would mask missing production callers.
-		if strings.Contains(filepath.ToSlash(path), "/internal/blockreason/") {
-			return nil
-		}
-
-		f, parseErr := parser.ParseFile(fset, path, nil, parser.SkipObjectResolution)
+		f, parseErr := parser.ParseFile(fset, goFile.Path, src, parser.SkipObjectResolution)
 		if parseErr != nil {
-			// Tolerate parse errors (e.g. test fixtures that include
+			// Tolerate parse errors (e.g. fixtures that include
 			// intentionally invalid Go) so the matrix never bricks the
-			// suite on unrelated breakage. The fmt-imported file would
-			// just be skipped.
+			// suite on unrelated breakage.
 			return nil
 		}
+		path := goFile.Path
 		// Build the per-file alias set keyed on the import PATH, not the
 		// identifier name. This is the bug class CodeRabbit flagged: a
 		// looser `pkg.Name == "blockreason"` selector match would (a)

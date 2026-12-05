@@ -11,6 +11,8 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+
+	"github.com/luckyPipewrench/pipelock/internal/testwalk"
 )
 
 func TestDisplayDoesNotFeedVerificationPaths(t *testing.T) {
@@ -57,22 +59,8 @@ func TestDisplayDoesNotFeedVerificationPaths(t *testing.T) {
 
 func displaySourcePaths(root string) ([]string, error) {
 	var paths []string
-	err := filepath.WalkDir(root, func(path string, d os.DirEntry, err error) error {
-		if err != nil {
-			return err
-		}
-		if d.IsDir() {
-			// Go package discovery ignores dot- and underscore-prefixed
-			// directories. Runtime tests create and remove scratch trees here.
-			if path != root && (strings.HasPrefix(d.Name(), ".") || strings.HasPrefix(d.Name(), "_") || d.Name() == "vendor") {
-				return filepath.SkipDir
-			}
-			return nil
-		}
-		if !strings.HasSuffix(path, ".go") {
-			return nil
-		}
-		paths = append(paths, filepath.Clean(path))
+	err := testwalk.WalkGoFiles(root, testwalk.Options{IncludeTests: true}, func(file testwalk.GoFile) error {
+		paths = append(paths, filepath.Clean(file.Path))
 		return nil
 	})
 	return paths, err
@@ -80,24 +68,44 @@ func displaySourcePaths(root string) ([]string, error) {
 
 func TestDisplaySourcePathsExcludesScratchDirectories(t *testing.T) {
 	root := t.TempDir()
-	for _, dir := range []string{"internal/verify", ".runtime-conductor-apply-123/audit-queue", "_scratch", "vendor/example"} {
-		path := filepath.Join(root, dir)
-		if err := os.MkdirAll(path, 0o750); err != nil {
+	write := func(rel, content string) {
+		t.Helper()
+		full := filepath.Join(root, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(full), 0o750); err != nil {
 			t.Fatal(err)
 		}
-		if err := os.WriteFile(filepath.Join(path, "source.go"), []byte("package verify\nimport _ \""+displayImportPath+"\"\n"), 0o600); err != nil {
+		if err := os.WriteFile(full, []byte(content), 0o600); err != nil {
 			t.Fatal(err)
 		}
 	}
+	const forbidden = "package verify\nimport _ \"" + displayImportPath + "\"\n"
+	write("go.mod", "module example.com/project\n\ngo 1.26\n")
+	write("internal/verify/source.go", forbidden)
+	write("sdk/sub/go.mod", "module example.com/project/sdk/sub\n\ngo 1.26\n")
+	write("sdk/sub/source.go", forbidden)
+	for _, dir := range []string{".runtime-conductor-apply-123/audit-queue", "_scratch", "vendor/example", "testdata"} {
+		write(dir+"/source.go", forbidden)
+	}
+	// Non-project Go toolchain and standalone module must be skipped.
+	write("go/VERSION", "go1.27.3\n")
+	write("go/pkg/tool/linux_amd64/compile", "")
+	write("go/src/go.mod", "module std\n\ngo 1.27\n")
+	write("go/test/bad.go", "package p\nfunc broken( {\n")
+	write("tools/demo/go.mod", "module example.com/other/demo\n\ngo 1.26\n")
+	write("tools/demo/main.go", forbidden)
+
 	paths, err := displaySourcePaths(root)
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := filepath.Join(root, "internal", "verify", "source.go")
-	if len(paths) != 1 || paths[0] != want {
-		t.Fatalf("source paths = %v, want only %s", paths, want)
+	want := []string{
+		filepath.Join(root, "internal", "verify", "source.go"),
+		filepath.Join(root, "sdk", "sub", "source.go"),
 	}
-	data, err := os.ReadFile(filepath.Clean(want))
+	if len(paths) != len(want) || paths[0] != want[0] || paths[1] != want[1] {
+		t.Fatalf("source paths = %v, want %v", paths, want)
+	}
+	data, err := os.ReadFile(filepath.Clean(want[0]))
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -691,6 +691,15 @@ class TestTestNameSplit(unittest.TestCase):
                 "other/o.go": 'package other\nimport "os/exec"\nfunc O() { _ = exec.Command("git", "status") }\n',
                 # The go tool never compiles testdata.
                 "own/testdata/f.go": 'package f\nfunc F() { exec.Command("go") }\n',
+                # Non-project Go toolchains, nested modules, vendor, and _ dirs are skipped.
+                "go/VERSION": "go1.27.3\n",
+                "go/pkg/tool/linux_amd64/compile": "",
+                "go/src/go.mod": "module std\n",
+                "go/src/cmd/go/run.go": 'package main\nimport "os/exec"\nfunc B() { _ = exec.Command("go", "build") }\n',
+                "tools/demo/go.mod": "module example.com/other/demo\n",
+                "tools/demo/run.go": 'package demo\nimport "os/exec"\nfunc B() { _ = exec.Command("go", "build") }\n',
+                "vendor/v/v.go": 'package v\nimport "os/exec"\nfunc B() { _ = exec.Command("go", "build") }\n',
+                "_scratch/s.go": 'package s\nimport "os/exec"\nfunc B() { _ = exec.Command("go", "build") }\n',
             }
             for name, text in files.items():
                 path = root / name

@@ -10,13 +10,14 @@ import (
 	"go/parser"
 	"go/token"
 	"go/types"
-	"io/fs"
 	"os"
 	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
 	"testing"
+
+	"github.com/luckyPipewrench/pipelock/internal/testwalk"
 )
 
 // execWriteBaseline lists, per test file, how many executable fixtures are
@@ -57,46 +58,21 @@ func TestScannerMustNewHasNoNonTestCallers(t *testing.T) {
 	t.Parallel()
 
 	repoRoot := moduleRoot(t)
-	// Read through an os.Root so every read is confined to the repo and a
-	// symlink cannot redirect it outside during the walk.
-	root, rootErr := os.OpenRoot(repoRoot)
-	if rootErr != nil {
-		t.Fatalf("open repo root: %v", rootErr)
-	}
-	defer func() { _ = root.Close() }()
 	var offenders []string
-	err := filepath.WalkDir(repoRoot, func(path string, d os.DirEntry, err error) error {
-		if err != nil {
-			return err
-		}
-		if d.IsDir() {
-			switch d.Name() {
-			case ".git", "vendor":
-				return filepath.SkipDir
-			default:
-				return nil
-			}
-		}
-		if !strings.HasSuffix(path, ".go") || strings.HasSuffix(path, "_test.go") {
-			return nil
-		}
-		rel, relErr := filepath.Rel(repoRoot, path)
-		if relErr != nil {
-			return relErr
-		}
-		data, readErr := root.ReadFile(rel)
+	err := testwalk.WalkGoFiles(repoRoot, testwalk.Options{}, func(file testwalk.GoFile) error {
+		data, readErr := file.Read()
 		if readErr != nil {
 			return readErr
 		}
 		text := string(data)
 		if strings.Contains(text, "scanner.MustNew(") {
-			offenders = append(offenders, rel)
+			offenders = append(offenders, file.Rel)
 			return nil
 		}
-		if strings.HasPrefix(rel, filepath.Join("internal", "scanner")+string(filepath.Separator)) &&
-			rel != filepath.Join("internal", "scanner", "scanner.go") &&
+		if strings.HasPrefix(file.Rel, "internal/scanner/") &&
+			file.Rel != "internal/scanner/scanner.go" &&
 			strings.Contains(text, "MustNew(") {
-			offenders = append(offenders, rel)
+			offenders = append(offenders, file.Rel)
 		}
 		return nil
 	})
@@ -151,35 +127,71 @@ func ignored(p, dir string) {
 	}
 }
 
+func TestExecWriteScanSkipsToolchainAndKeepsFirstParty(t *testing.T) {
+	t.Parallel()
+
+	root := t.TempDir()
+	write := func(rel, content string) {
+		t.Helper()
+		full := filepath.Join(root, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(full), 0o750); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	execTest := `package p
+import "os"
+func f() { _ = os.WriteFile("x", nil, 0o755) }
+`
+	write("go.mod", "module example.com/project\n\ngo 1.26\n")
+	write("internal/foo/foo_test.go", execTest)
+	write("sdk/sub/go.mod", "module example.com/project/sdk/sub\n\ngo 1.26\n")
+	write("sdk/sub/sub_test.go", execTest)
+	// Non-project Go toolchain and standalone module must be skipped.
+	write("go/VERSION", "go1.27.3\n")
+	write("go/pkg/tool/linux_amd64/compile", "")
+	write("go/src/go.mod", "module std\n\ngo 1.27\n")
+	write("go/src/os/exec/exec_test.go", execTest)
+	write("go/test/bad_test.go", "package p\nfunc broken( {\n")
+	write("tools/demo/go.mod", "module example.com/other/demo\n\ngo 1.26\n")
+	write("tools/demo/demo_test.go", execTest)
+
+	got, err := scanExecWrites(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := map[string]int{
+		"internal/foo/foo_test.go": 1,
+		"sdk/sub/sub_test.go":      1,
+	}
+	if fmt.Sprint(got) != fmt.Sprint(want) {
+		t.Fatalf("scan = %v, want %v", got, want)
+	}
+}
+
 // scanExecWrites returns, per slash-separated path under root, the number of
 // executable fixture writes in _test.go files outside this package.
 func scanExecWrites(root string) (map[string]int, error) {
 	out := map[string]int{}
 	fset := token.NewFileSet()
-	err := filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
+	err := testwalk.WalkGoFiles(root, testwalk.Options{
+		OnlyTests: true,
+		SkipDir: func(rel string) bool {
+			return rel == "internal/testexec"
+		},
+	}, func(file testwalk.GoFile) error {
+		src, err := file.Read()
 		if err != nil {
-			return err
+			return fmt.Errorf("read %s: %w", file.Rel, err)
 		}
-		rel, err := filepath.Rel(root, path)
+		f, err := parser.ParseFile(fset, file.Path, src, parser.SkipObjectResolution)
 		if err != nil {
-			return err
-		}
-		rel = filepath.ToSlash(rel)
-		if d.IsDir() {
-			if rel != "." && (strings.HasPrefix(d.Name(), ".") || d.Name() == "testdata" || d.Name() == "vendor" || d.Name() == "node_modules" || rel == "internal/testexec") {
-				return filepath.SkipDir
-			}
-			return nil
-		}
-		if !strings.HasSuffix(path, "_test.go") {
-			return nil
-		}
-		f, err := parser.ParseFile(fset, path, nil, parser.SkipObjectResolution)
-		if err != nil {
-			return fmt.Errorf("parse %s: %w", rel, err)
+			return fmt.Errorf("parse %s: %w", file.Rel, err)
 		}
 		if n := countExecWrites(f); n > 0 {
-			out[rel] = n
+			out[file.Rel] = n
 		}
 		return nil
 	})

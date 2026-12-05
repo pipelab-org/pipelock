@@ -9,11 +9,13 @@ import (
 	"go/ast"
 	"go/parser"
 	"go/token"
-	"os"
+	"path"
 	"path/filepath"
 	"runtime"
 	"strings"
 	"testing"
+
+	"github.com/luckyPipewrench/pipelock/internal/testwalk"
 )
 
 const receiptMaturityModulePath = "github.com/luckyPipewrench/pipelock"
@@ -129,30 +131,19 @@ func loadProductionFunctions(t *testing.T) map[string]*productionFunction {
 	t.Helper()
 	root := receiptMaturityRepositoryRoot(t)
 	functions := make(map[string]*productionFunction)
-	err := filepath.WalkDir(root, func(path string, d os.DirEntry, walkErr error) error {
-		if walkErr != nil {
-			return walkErr
-		}
-		if d.IsDir() {
-			if d.Name() == ".git" || d.Name() == "vendor" {
-				return filepath.SkipDir
-			}
-			return nil
-		}
-		if !strings.HasSuffix(path, ".go") || strings.HasSuffix(path, "_test.go") {
-			return nil
-		}
-		file, err := parser.ParseFile(token.NewFileSet(), path, nil, 0)
+	err := testwalk.WalkGoFiles(root, testwalk.Options{}, func(goFile testwalk.GoFile) error {
+		src, err := goFile.Read()
 		if err != nil {
 			return err
 		}
-		rel, err := filepath.Rel(root, filepath.Dir(path))
+		file, err := parser.ParseFile(token.NewFileSet(), goFile.Path, src, 0)
 		if err != nil {
 			return err
 		}
+		relDir := path.Dir(goFile.Rel)
 		packagePath := receiptMaturityModulePath
-		if rel != "." {
-			packagePath += "/" + filepath.ToSlash(rel)
+		if relDir != "." {
+			packagePath += "/" + relDir
 		}
 		imports := importPaths(file)
 		for _, declaration := range file.Decls {

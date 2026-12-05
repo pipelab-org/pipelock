@@ -217,6 +217,69 @@ def runs_external_program(text: str) -> bool:
     return False
 
 
+def _read_module_path(go_mod: Path) -> str:
+    if not go_mod.is_file():
+        return ""
+    try:
+        text = go_mod.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return ""
+    for line in text.splitlines():
+        line = line.split("//", 1)[0].strip()
+        if not line:
+            continue
+        fields = line.split()
+        if len(fields) == 2 and fields[0] == "module":
+            return fields[1].strip('"')
+        return ""
+    return ""
+
+
+def _is_go_toolchain_root(path: Path) -> bool:
+    if _read_module_path(path / "src" / "go.mod") == "std":
+        return True
+    if not (path / "pkg" / "tool").is_dir():
+        return False
+    version = path / "VERSION"
+    if version.is_file():
+        try:
+            first = version.read_text(encoding="utf-8", errors="replace").splitlines()[0].strip()
+            if first.startswith(("go1.", "devel ")):
+                return True
+        except (OSError, IndexError):
+            pass
+    return (
+        (path / "go.env").is_file()
+        or (path / "bin" / "go").is_file()
+        or (path / "bin" / "go.exe").is_file()
+    )
+
+
+def _go_env_skip_dirs() -> list[Path]:
+    raw: list[str] = []
+    for key in ("GOROOT", "GOMODCACHE", "GOCACHE", "GOTOOLDIR"):
+        value = os.environ.get(key, "").strip()
+        if value:
+            raw.append(value)
+    for entry in os.environ.get("GOPATH", "").split(os.pathsep):
+        entry = entry.strip()
+        if entry:
+            raw.append(entry)
+            raw.append(os.path.join(entry, "pkg", "mod"))
+    return [Path(item) for item in raw if Path(item).is_dir()]
+
+
+def _should_skip_repo_dir(path: Path, env_skip_dirs: list[Path]) -> bool:
+    name = path.name
+    if name.startswith((".", "_")) or name in {"testdata", "vendor", "node_modules"}:
+        return True
+    if any(os.path.samefile(path, skip) for skip in env_skip_dirs):
+        return True
+    if (path / "go.mod").is_file():
+        return True
+    return _is_go_toolchain_root(path)
+
+
 def go_tool_dirs(root: Path = ROOT) -> tuple[set[str], set[str]]:
     """Repository-relative directories whose tests run fresh.
 
@@ -228,13 +291,17 @@ def go_tool_dirs(root: Path = ROOT) -> tuple[set[str], set[str]]:
     """
     library: set[str] = set()
     test: set[str] = set()
+    env_skip_dirs = _go_env_skip_dirs()
     for directory, subdirs, files in os.walk(root):
-        subdirs[:] = sorted(d for d in subdirs if not d.startswith(".") and d not in {"testdata", "node_modules"})
+        dir_path = Path(directory)
+        subdirs[:] = sorted(
+            d for d in subdirs if not _should_skip_repo_dir(dir_path / d, env_skip_dirs)
+        )
         for filename in files:
             if not filename.endswith(".go"):
                 continue
-            text = (Path(directory) / filename).read_text(encoding="utf-8", errors="replace")
-            rel = Path(directory).relative_to(root).as_posix()
+            text = (dir_path / filename).read_text(encoding="utf-8", errors="replace")
+            rel = dir_path.relative_to(root).as_posix()
             if GO_TOOL_EXEC_RE.search(text) and GO_TOOL_NAME_RE.search(text):
                 (test if filename.endswith("_test.go") else library).add(rel)
             elif filename.endswith("_test.go") and runs_external_program(text):

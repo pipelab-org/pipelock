@@ -195,6 +195,36 @@ class NativeFuzzWorkflowTest(unittest.TestCase):
             self.assertRegex(action, r"@[0-9a-f]{40}$")
             self.assertIn("uses: " + action, main)
 
+    def test_check_targets_skips_toolchain_and_keeps_project_packages(self):
+        runner = load_runner()
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "go.mod").write_text("module example.com/project\n\ngo 1.26\n")
+            (root / "internal/a").mkdir(parents=True)
+            (root / "internal/a/a_test.go").write_text("package a\nfunc FuzzReal(f *testing.F) {}\n")
+            # Go toolchain, nested module, and ignored dirs with Fuzz* tests must be skipped.
+            (root / "go/pkg/tool/linux_amd64").mkdir(parents=True)
+            (root / "go/src/net/url").mkdir(parents=True)
+            (root / "go/VERSION").write_text("go1.27.3\n")
+            (root / "go/src/go.mod").write_text("module std\n")
+            (root / "go/src/net/url/url_test.go").write_text("package url\nfunc FuzzStdlib(f *testing.F) {}\n")
+            (root / "tools/demo").mkdir(parents=True)
+            (root / "tools/demo/go.mod").write_text("module example.com/other/demo\n")
+            (root / "tools/demo/demo_test.go").write_text("package demo\nfunc FuzzDemo(f *testing.F) {}\n")
+            (root / ".cache").mkdir(parents=True)
+            (root / ".cache/c_test.go").write_text("package c\nfunc FuzzCache(f *testing.F) {}\n")
+            (root / "testdata").mkdir(parents=True)
+            (root / "testdata/t_test.go").write_text("package t\nfunc FuzzFixture(f *testing.F) {}\n")
+
+            manifest = {"include": [{"package": "./internal/a", "target": "FuzzReal"}]}
+            runner.check_targets(root, manifest)
+
+            # A real unlisted project fuzz target in a new top-level package must still fail.
+            (root / "pkg/newpkg").mkdir(parents=True)
+            (root / "pkg/newpkg/n_test.go").write_text("package newpkg\nfunc FuzzUnlisted(f *testing.F) {}\n")
+            with self.assertRaisesRegex(AssertionError, "FuzzUnlisted"):
+                runner.check_targets(root, manifest)
+
 
 if __name__ == "__main__":
     unittest.main()

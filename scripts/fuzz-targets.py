@@ -6,6 +6,7 @@
 
 import argparse
 import json
+import os
 from pathlib import Path
 import re
 import subprocess
@@ -20,10 +21,90 @@ FUZZ_DECLARATION = re.compile(r"(?m)^func\s+(Fuzz\w+)\s*\(\s*\w+\s+\*testing\.F\
 FUZZ_EXECUTIONS = re.compile(r"(?m)^fuzz: elapsed: [^,\n]+, execs: [1-9][0-9]* ")
 
 
+def _read_module_path(go_mod: Path) -> str:
+    if not go_mod.is_file():
+        return ""
+    try:
+        text = go_mod.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return ""
+    for line in text.splitlines():
+        line = line.split("//", 1)[0].strip()
+        if not line:
+            continue
+        fields = line.split()
+        if len(fields) == 2 and fields[0] == "module":
+            return fields[1].strip('"')
+        return ""
+    return ""
+
+
+def _is_go_toolchain_root(path: Path) -> bool:
+    if _read_module_path(path / "src" / "go.mod") == "std":
+        return True
+    if not (path / "pkg" / "tool").is_dir():
+        return False
+    version = path / "VERSION"
+    if version.is_file():
+        try:
+            first = version.read_text(encoding="utf-8", errors="replace").splitlines()[0].strip()
+            if first.startswith(("go1.", "devel ")):
+                return True
+        except (OSError, IndexError):
+            pass
+    return (
+        (path / "go.env").is_file()
+        or (path / "bin" / "go").is_file()
+        or (path / "bin" / "go.exe").is_file()
+    )
+
+
+def _go_env_skip_dirs() -> list[Path]:
+    raw: list[str] = []
+    for key in ("GOROOT", "GOMODCACHE", "GOCACHE", "GOTOOLDIR"):
+        value = os.environ.get(key, "").strip()
+        if value:
+            raw.append(value)
+    for entry in os.environ.get("GOPATH", "").split(os.pathsep):
+        entry = entry.strip()
+        if entry:
+            raw.append(entry)
+            raw.append(os.path.join(entry, "pkg", "mod"))
+    dirs: list[Path] = []
+    for item in raw:
+        candidate = Path(item)
+        if candidate.is_dir():
+            dirs.append(candidate)
+    return dirs
+
+
+def _should_skip_dir(path: Path, env_skip_dirs: list[Path]) -> bool:
+    name = path.name
+    if name.startswith((".", "_")) or name in {"testdata", "vendor", "node_modules"}:
+        return True
+    if any(os.path.samefile(path, skip) for skip in env_skip_dirs):
+        return True
+    if (path / "go.mod").is_file():
+        return True
+    return _is_go_toolchain_root(path)
+
+
+def _iter_main_module_test_files(root: Path):
+    env_skip_dirs = _go_env_skip_dirs()
+    for directory, subdirs, files in os.walk(root):
+        dir_path = Path(directory)
+        subdirs[:] = sorted(
+            d for d in subdirs if not _should_skip_dir(dir_path / d, env_skip_dirs)
+        )
+        for filename in sorted(files):
+            if filename.endswith("_test.go"):
+                yield dir_path / filename
+
+
 def check_targets(root, manifest):
     declared = {
         ("./" + path.parent.relative_to(root).as_posix(), target)
-        for path in root.rglob("*_test.go")
+        for path in _iter_main_module_test_files(root)
         for target in FUZZ_DECLARATION.findall(path.read_text(encoding="utf-8"))
     }
     rows = manifest["include"]
