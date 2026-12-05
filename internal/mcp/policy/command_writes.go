@@ -495,6 +495,9 @@ func (w *cwWalker) unreadable(text string) {
 	}
 }
 
+// maxRecordedVarValues bounds the values kept per variable name.
+const maxRecordedVarValues = 8
+
 func (w *cwWalker) recordVar(name, val string) {
 	if name == "" || val == "" {
 		return
@@ -502,7 +505,7 @@ func (w *cwWalker) recordVar(name, val string) {
 	if w.vars == nil {
 		w.vars = make(map[string][]string)
 	}
-	if len(w.vars[name]) < 8 && !containsString(w.vars[name], val) {
+	if len(w.vars[name]) < maxRecordedVarValues && !containsString(w.vars[name], val) {
 		w.vars[name] = append(w.vars[name], val)
 	}
 }
@@ -1559,6 +1562,11 @@ func (w *cwWalker) evalParamExp(pe *syntax.ParamExp) (text string, dynamic bool,
 		if known := w.vars[pe.Param.Value]; len(known) > 0 {
 			extra = append(extra, known...)
 		}
+		if isAllDigits(pe.Param.Value) {
+			// shift and set inside functions move values between positions,
+			// so any value set assigned may reach any $N.
+			extra = append(extra, w.vars["@"]...)
+		}
 	}
 	if pe.Exp != nil && pe.Exp.Word != nil {
 		// Surface static fallback text (e.g. ${TARGET:-.envrc}) as a possible
@@ -2038,11 +2046,20 @@ func (w *cwWalker) dispatchCommand(name string, wordVals, argVals []cwWordVal, a
 	case "set":
 		// set -- a b (or set a b) assigns the positional parameters that
 		// $@, $* and $1... later read.
-		for i, v := range setPositionalArgs(argVals) {
+		positional := setPositionalArgs(argVals)
+		for i, v := range positional {
 			w.recordVar("@", v.val)
 			w.recordVar(strconv.Itoa(i+1), v.val)
 			if v.dynamic {
 				w.recordDynamicWord(v)
+			}
+		}
+		if len(positional) > maxRecordedVarValues {
+			// Values past the record cap are not followed through $@ and
+			// $N; read every one as a possible target instead.
+			w.partial = true
+			for _, v := range positional {
+				w.possibly(v.val)
 			}
 		}
 		return true

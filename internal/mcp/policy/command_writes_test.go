@@ -674,6 +674,10 @@ func TestCommandWriteTargetsSecurityAndReviewFixes(t *testing.T) {
 			`set -- .envrc; cp payload $*`,
 			`set -e -o pipefail -- .envrc; cp payload "$@"`,
 			`set +x .envrc; cp payload "$1"`,
+			`set -- a .envrc; shift; cp payload "$1"`,
+			`f() { cp payload "$2"; }; set -- a .envrc; f "$@"`,
+			`set -- a b c d e f g h .envrc; cp payload "$9"`,
+			`set -- a b c d e f g h .envrc; shift 8; cp payload "$@"`,
 		} {
 			t.Run(cmd, func(t *testing.T) {
 				assertShellBlockedBy(t, pcStrict, cmd, incompletePairCheckRule)

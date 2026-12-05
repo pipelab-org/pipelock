@@ -218,6 +218,8 @@ func TestCommandWriteTargetsBashOracle(t *testing.T) {
 		{name: "herestring-group-inherits", cmd: "{ bash; } <<<'cp payload out.txt'"},
 		// Positional parameters, a reassigned HOME, and a syntax error after a write.
 		{name: "set-positional-at", cmd: "set -- out.txt; cp payload \"$@\""},
+		{name: "set-positional-shift", cmd: "set -- a out.txt; shift; echo hi > \"$1\""},
+		{name: "set-positional-past-cap", cmd: "set -- a b c d e f g h out.txt; shift 8; cp payload \"$@\""},
 		{name: "set-positional-one", cmd: "set -- out.txt; echo hi > \"$1\""},
 		{name: "home-reassigned-tilde", cmd: "mkdir -p sub; HOME=sub; echo hi > ~/out.txt"},
 		{name: "home-reassigned-param", cmd: "mkdir -p sub; export HOME=sub; cp payload \"$HOME/out.txt\""},
