@@ -16,6 +16,8 @@ func TestHasPublishNameEvidenceAndFallbackAtLeastWrite(t *testing.T) {
 		{"add_comment", true, true},
 		{"github:add_comment", true, true},
 		{"mcp__github__create_issue", true, true},
+		{"create_release", true, true},
+		{"update_release", true, true},
 		{"pull_request_review_write", true, true},
 		{"discussion_comment_write", true, true},
 		{"post_message", true, false},

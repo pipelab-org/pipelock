@@ -1844,18 +1844,20 @@ func taintMCPToolClassesReloadChanges(old, updated map[string]string) (downgrade
 			if rank[oldClass] >= rank["publish"] {
 				downgraded = append(downgraded, fmt.Sprintf("%s (removed %s)", tool, oldClass))
 			} else if oldClass == "write" {
-				// Removing a write pin is advisory only when the fallback is
-				// established to remain at least write (an active operation pin
-				// or built-in write/publish classification). Otherwise fail
-				// closed because dropping write can weaken protection.
-				fallbackAtLeastWrite := actionclass.FallbackAtLeastWrite(tool)
-				if !fallbackAtLeastWrite {
-					if operation, ok := normalize.MCPToolNameAlias(tool); ok && operation != tool {
-						if newOpRaw, hasOp := updated[operation]; hasOp {
-							newOpClass := strings.ToLower(strings.TrimSpace(newOpRaw))
-							fallbackAtLeastWrite = rank[newOpClass] >= rank["write"]
-						}
+				// Removing a write pin is advisory only when the effective
+				// fallback is established to remain at least write. Check any
+				// remaining operation declaration first because runtime lookup
+				// honors it before built-in name classification.
+				var fallbackAtLeastWrite bool
+				if operation, ok := normalize.MCPToolNameAlias(tool); ok && operation != tool {
+					if newOpRaw, hasOp := updated[operation]; hasOp {
+						newOpClass := strings.ToLower(strings.TrimSpace(newOpRaw))
+						fallbackAtLeastWrite = rank[newOpClass] >= rank["write"]
+					} else {
+						fallbackAtLeastWrite = actionclass.FallbackAtLeastWrite(tool)
 					}
+				} else {
+					fallbackAtLeastWrite = actionclass.FallbackAtLeastWrite(tool)
 				}
 				if fallbackAtLeastWrite {
 					advisory = append(advisory, fmt.Sprintf("%s (removed write)", tool))

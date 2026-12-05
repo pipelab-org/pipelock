@@ -26,6 +26,8 @@ func TestPinnedPublicationToolClasses(t *testing.T) {
 		{"add_reply_to_pull_request_comment", session.ActionClassPublish},
 		{"create_gist", session.ActionClassPublish},
 		{"update_gist", session.ActionClassPublish},
+		{"create_release", session.ActionClassPublish},
+		{"update_release", session.ActionClassPublish},
 		{"issue_write", session.ActionClassPublish},
 		{"sub_issue_write", session.ActionClassPublish},
 		{"label_write", session.ActionClassPublish},

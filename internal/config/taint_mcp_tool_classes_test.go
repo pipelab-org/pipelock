@@ -278,6 +278,27 @@ func TestTaintMCPToolClassesReloadWriteAdvisoryVsDowngrade(t *testing.T) {
 		t.Fatal("expected rejectable downgrade warning when removing write pin on unclassified tool")
 	}
 
+	// Removing an exact write pin when a remaining operation pin is weaker
+	// (e.g. write_file: read) must emit a rejectable downgrade warning rather
+	// than falling through to built-in write-name heuristics.
+	opDowngradeOld := Defaults()
+	opDowngradeOld.Taint.Enabled = true
+	opDowngradeOld.Taint.MCPToolClasses = map[string]string{
+		"write_file":        "read",
+		"vendor:write_file": "write",
+	}
+	opDowngradeUpdated := opDowngradeOld.Clone()
+	delete(opDowngradeUpdated.Taint.MCPToolClasses, "vendor:write_file")
+	var sawOpDowngradeRejectable bool
+	for _, w := range ValidateReload(opDowngradeOld, opDowngradeUpdated) {
+		if w.Field == "taint.mcp_tool_classes" && w.Disposition == "" && strings.Contains(w.Message, "vendor:write_file (removed write)") {
+			sawOpDowngradeRejectable = true
+		}
+	}
+	if !sawOpDowngradeRejectable {
+		t.Fatal("expected rejectable downgrade warning when removing vendor:write_file exposes write_file: read")
+	}
+
 	// Removing a publish pin remains a rejectable downgrade warning.
 	publishRemoved := oldCfg.Clone()
 	delete(publishRemoved.Taint.MCPToolClasses, "deploy_prod")

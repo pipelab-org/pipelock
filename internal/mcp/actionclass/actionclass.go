@@ -38,6 +38,8 @@ var pinnedPublicationTools = map[string]struct{}{
 	"add_reply_to_pull_request_comment":           {},
 	"create_gist":                                 {},
 	"update_gist":                                 {},
+	"create_release":                              {},
+	"update_release":                              {},
 	"issue_write":                                 {},
 	"sub_issue_write":                             {},
 	"label_write":                                 {},
