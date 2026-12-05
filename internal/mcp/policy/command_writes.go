@@ -409,26 +409,31 @@ func (w *cwWalker) addSingle(list *[]string, target string, tree bool) {
 func (w *cwWalker) varPrefixSpellings(targets []string) []string {
 	var out []string
 	for _, t := range targets {
+		if w.homeOverflow && (strings.HasPrefix(t, "~") || strings.HasPrefix(t, "$HOME") || strings.HasPrefix(t, "${HOME")) {
+			w.partial = true
+			w.opaqueTargets = true
+		}
 		name, rest, ok := leadingVarRef(t)
 		if !ok {
 			continue
-		}
-		if name == "HOME" && w.homeOverflow {
-			w.partial = true
-			w.opaqueTargets = true
 		}
 		values := w.vars[name]
 		if name == "XDG_CONFIG_HOME" {
 			values = append(slices.Clip(values), "~/.config")
 		}
 		for _, v := range values {
-			sp := path.Join(v, rest)
+			// The value and the rest join as written: $HOME.claude with
+			// HOME=/work/ reads /work/.claude.
+			sp := v + rest
 			out = append(out, sp)
+			if c := path.Clean(sp); c != sp {
+				out = append(out, c)
+			}
 			if name != "HOME" {
 				// A default or assigned value may itself be home-relative.
 				if hn, hrest, hok := leadingVarRef(sp); hok && hn == "HOME" {
 					for _, home := range w.vars["HOME"] {
-						out = append(out, path.Join(home, hrest))
+						out = append(out, home+hrest, path.Clean(home+hrest))
 					}
 				}
 			}
@@ -437,8 +442,9 @@ func (w *cwWalker) varPrefixSpellings(targets []string) []string {
 	return out
 }
 
-// leadingVarRef splits a target that starts with ~, $NAME or ${NAME}
-// followed by / or the end into the variable name (HOME for ~) and the rest.
+// leadingVarRef splits a target that starts with ~ (followed by / or the
+// end), $NAME or ${NAME} into the variable name (HOME for ~) and the rest,
+// which may continue the name's value directly ($HOME.claude).
 func leadingVarRef(t string) (name, rest string, ok bool) {
 	switch {
 	case strings.HasPrefix(t, "~"):
@@ -458,7 +464,7 @@ func leadingVarRef(t string) (name, rest string, ok bool) {
 	default:
 		return "", "", false
 	}
-	if name == "" || rest != "" && rest[0] != '/' {
+	if name == "" || t[0] == '~' && rest != "" && rest[0] != '/' {
 		return "", "", false
 	}
 	return name, rest, true

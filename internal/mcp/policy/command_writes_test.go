@@ -716,6 +716,13 @@ func TestCommandWriteTargetsSecurityAndReviewFixes(t *testing.T) {
 			assertShellBlockedBy(t, pcStrict, cmd, incompletePairCheckRule)
 		}
 		assertShellUnmatched(t, pcStrict, `echo x > "$XDG_CONFIG_HOME/other/app.json"`)
+		// A value joins the rest of the word as written.
+		assertShellBlockedBy(t, pcWarn, `HOME=/work/; cp payload "$HOME.claude/settings.json"`, ruleAgentControlCmd)
+		assertShellBlockedBy(t, pcWarn, `d=/work/.cl; cp payload "${d}aude/settings.json"`, ruleAgentControlCmd)
+		// Past the HOME cap, any home-relative spelling is incomplete.
+		assertShellBlockedBy(t, pcStrict,
+			`HOME=a; HOME=b; HOME=c; HOME=d; HOME=e; HOME=f; HOME=g; HOME=h; HOME=/w/; cp payload "$HOME.claude/settings.json"`,
+			incompletePairCheckRule)
 		// A value past the per-variable cap is read as a possible target.
 		assertShellBlockedBy(t, pcStrict,
 			`HOME=a; HOME=b; HOME=c; HOME=d; HOME=e; HOME=f; HOME=g; HOME=h; HOME=.claude/subdir; cp payload ~/../settings.json`,
