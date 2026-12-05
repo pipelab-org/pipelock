@@ -491,8 +491,20 @@ func TestCommandWriteTargetsQuotedDataAndMetadata(t *testing.T) {
 		`rg -n foo .claude/settings.json`,
 		`bat -n .bashrc`,
 		`file -b .envrc`,
+		`git commit -m "docs: explain > .claude/settings.json" && echo $HOME`,
+		`echo "a > .envrc" && echo $HOME`,
+		`echo "x; cp payload .envrc" && echo $HOME`,
+		`echo "cp${IFS}payload${IFS}.envrc"`,
 	} {
 		t.Run("allowed/"+cmd, func(t *testing.T) { assertShellUnmatched(t, pc, cmd) })
+	}
+	for _, cmd := range []string{
+		`cp${IFS}payload${IFS}.envrc`,
+		`cp a ${HOME}/.claude/settings.json`,
+		`echo x > .envrc`,
+		`echo x > $'.envrc'`,
+	} {
+		t.Run("blocked/"+cmd, func(t *testing.T) { assertShellBlocked(t, pc, cmd) })
 	}
 	for _, args := range []map[string]any{
 		{"command": "ls -la", "description": "Inspect .claude/settings.json"},
@@ -517,6 +529,66 @@ func TestCommandWriteTargetsQuotedDataAndMetadata(t *testing.T) {
 	}
 	if _, ok := shellCommandStrings([]byte(`{"command":"cp payload .envrc","command":"ls"}`)); ok {
 		t.Error("a repeated command key must not be scoped")
+	}
+}
+
+// TestCommandWriteTargetsQuotedRuntimeWords checks constructions the shell
+// still executes inside quotes or across a line continuation. Incomplete
+// checks stay at warn, so a possible-only reading of the unexpanded spelling
+// cannot satisfy the assertion: the named write rule has to block.
+func TestCommandWriteTargetsQuotedRuntimeWords(t *testing.T) {
+	pc := credentialRelocationConfig(t)
+	if pc.IncompleteAction == config.ActionBlock {
+		t.Fatal("incomplete action must stay a warning, or a possible-only target would pass as a block")
+	}
+	blocked := []string{
+		"cp${IF\\\nS}payload .envrc",
+		"true\\\r\ncp payload .envrc",
+		"echo hi\\\r\ncp payload .envrc",
+		"cp\\\n payload .envrc",
+		`"$(printf cp)" payload .envrc`,
+		`"$(echo cp)" payload .envrc`,
+		"\"`echo cp`\" payload .envrc",
+		`cp a "${HOME:0:1}.claude/settings.json"`,
+		`"r$@m" .claude/settings.json`,
+		"\"r\\\nm\" .envrc",
+		"cp a \"${HO\\\nME:0:1}.claude/settings.json\"",
+		"\"r$\\\n@m\" .claude/settings.json",
+	}
+	for _, cmd := range blocked {
+		t.Run("blocked", func(t *testing.T) {
+			v := toolCallVerdict(t, pc, "bash", map[string]any{"command": cmd})
+			if v.Action != config.ActionBlock || !slices.Contains(v.Rules, "Agent Control File Write via Command") {
+				t.Errorf("%q: action=%q rules=%v incomplete=%v", cmd, v.Action, v.Rules, v.IncompleteRules)
+			}
+		})
+	}
+	// A backslash plus CR LF is not a continuation, so the letters after
+	// the line break are a different command. An unknown command with a
+	// protected operand is only a possible target, and the check stays a
+	// warning.
+	for _, cmd := range []string{
+		"r\\\r\nm .envrc",
+	} {
+		t.Run("crlf-split", func(t *testing.T) {
+			v := toolCallVerdict(t, pc, "bash", map[string]any{"command": cmd})
+			if v.Action == config.ActionBlock || !slices.Contains(v.IncompleteRules, "Agent Control File Write via Command") {
+				t.Errorf("%q: want an incomplete warning, action=%q rules=%v incomplete=%v", cmd, v.Action, v.Rules, v.IncompleteRules)
+			}
+		})
+	}
+	for _, cmd := range []string{
+		`echo "a > .envrc" && echo $HOME`,
+		`echo "cp${IFS}payload${IFS}.envrc"`,
+		`git commit -m "docs: explain > .claude/settings.json"`,
+		"\"r\\\r\nm\" .envrc",
+		"\"foo\\\r\n/rm\" .envrc",
+		// The carriage return stays inside ${...} through the closing
+		// brace, so this is one command word rather than a second
+		// command. Bash reports a bad substitution and writes nothing.
+		"cp${IF\\\r\nS}payload .envrc",
+	} {
+		t.Run("allowed", func(t *testing.T) { assertShellUnmatched(t, pc, cmd) })
 	}
 }
 

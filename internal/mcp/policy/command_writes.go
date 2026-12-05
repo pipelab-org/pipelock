@@ -9,9 +9,10 @@ import (
 	"net/url"
 	"path"
 	"regexp"
-	"slices"
 	"strconv"
 	"strings"
+
+	"github.com/luckyPipewrench/pipelock/internal/normalize"
 )
 
 // Command write targets are the files a shell command creates, modifies,
@@ -475,12 +476,11 @@ func (l *cwLexer) run() {
 			l.quoted = true
 			l.doubleQuoted()
 		case c == '\\':
+			// Bash deletes only a backslash followed by LF. A backslash,
+			// CR, LF is not a continuation: the backslash escapes the CR
+			// into the word and the LF starts the next command.
 			if l.i+1 < len(s) && s[l.i+1] == '\n' {
 				l.i++
-				break
-			}
-			if l.i+2 < len(s) && s[l.i+1] == '\r' && s[l.i+2] == '\n' {
-				l.i += 2
 				break
 			}
 			l.startWord()
@@ -756,6 +756,14 @@ func (w *cwWalker) commandWithPipe(words, pipedFrom []string, depth int) {
 	}
 	name := cwCommandName(words[0])
 	args := words[1:]
+	if strings.ContainsAny(words[0], "\r\n") {
+		// Bash does not remove an unquoted backslash plus CR LF. Inside
+		// double quotes it removes a backslash plus LF, not a backslash
+		// plus CR LF. A carriage return or newline that remains in the
+		// command word is part of the name, so path.Base must not call
+		// those letters rm or cp, and the shell finds no such command.
+		return
+	}
 	switch name {
 	case "for", "case", "esac", "in", "select":
 		// Loop and case words hold data, not commands; the commands in
@@ -2586,6 +2594,230 @@ func shellCommandStrings(raw json.RawMessage) ([]string, bool) {
 	return cmds, len(cmds) > 0
 }
 
+// quotePreservingRewrites expands unquoted shell constructions in s while
+// leaving quoted, ANSI-C, and backslash-escaped text quoted. The extra
+// spellings are the policy and baseline confusable views: one ForMatching
+// pass maps Cyrillic в to v, and the policy pre-normalizer maps it to b.
+// Quotes are not stripped; the shell lexer decodes ANSI-C and backslash
+// escapes when these spellings are read.
+func quotePreservingRewrites(s string) []string {
+	bases := []string{
+		s,
+		normalize.ForMatching(policyPreNormalize.Replace(s)),
+		normalize.ForMatching(s),
+		normalize.ForPolicy(policyPreNormalize.Replace(s)),
+	}
+	seen := map[string]bool{s: true}
+	var out []string
+	for _, base := range bases {
+		expanded := quotePreservingExpand(base)
+		if expanded == "" || seen[expanded] {
+			continue
+		}
+		seen[expanded] = true
+		out = append(out, expanded)
+	}
+	return out
+}
+
+// expandUnquotedShell applies the unquoted half of argument normalization:
+// printf/echo substitutions, empty positional parameters, ${HOME:0:1} as /,
+// brace lists, and $IFS as a blank. It does not decode escapes or remove quotes.
+func expandUnquotedShell(s string) string {
+	s = backtickCmdSubRe.ReplaceAllString(s, "$1")
+	s = simpleCmdSubRe.ReplaceAllString(s, "$1")
+	s = shellPositionalRe.ReplaceAllString(s, "")
+	s = shellHomeSlashRe.ReplaceAllString(s, "/")
+	s = expandBraces(s)
+	return shellExpansionRe.ReplaceAllString(s, " ")
+}
+
+// quotePreservingExpand copies single quotes and ANSI-C quotes verbatim,
+// including the quotes, and expands only the unquoted spans between them.
+// A backslash followed by LF in an unquoted span is the line continuation
+// the shell lexer deletes, so it is joined before $IFS and the other
+// unquoted expansions. A backslash, CR, LF is not: bash escapes the CR and
+// the LF starts the next command. A backslash and the
+// byte after it otherwise stay together, so \" does not open a quote.
+// Double quotes keep their quote characters. Inside them, continuations,
+// printf/echo substitutions, empty positionals and ${HOME:0:1} are resolved,
+// because those change the word the shell runs. $IFS and braces are not:
+// double quotes suppress the split. Nested substitutions are skipped while
+// finding the closing quote, so a quote they contain does not end the region.
+func quotePreservingExpand(s string) string {
+	var b, raw strings.Builder
+	flush := func() {
+		if raw.Len() == 0 {
+			return
+		}
+		b.WriteString(expandUnquotedShell(raw.String()))
+		raw.Reset()
+	}
+	for i := 0; i < len(s); {
+		if n := unquotedContinuationLen(s, i); n > 0 {
+			i += n
+			continue
+		}
+		if s[i] == '\\' && i+1 < len(s) {
+			raw.WriteByte('\\')
+			raw.WriteByte(s[i+1])
+			i += 2
+			continue
+		}
+		if s[i] == '$' && i+1 < len(s) && s[i+1] == '\'' {
+			flush()
+			end := endANSIQuoted(s, i+1)
+			b.WriteString(s[i:end])
+			i = end
+			continue
+		}
+		if s[i] == '\'' || s[i] == '"' {
+			flush()
+			end := endQuotedRegion(s, i)
+			region := s[i:end]
+			if s[i] == '"' {
+				region = expandDoubleQuoted(region)
+			}
+			b.WriteString(region)
+			i = end
+			continue
+		}
+		raw.WriteByte(s[i])
+		i++
+	}
+	flush()
+	return b.String()
+}
+
+// unquotedContinuationLen is the length of a backslash-newline the shell
+// lexer deletes before it reads an unquoted word. Only a backslash followed
+// by LF counts. A backslash, CR, LF does not: bash keeps the CR in the word.
+// Zero means s[i] is not that continuation.
+func unquotedContinuationLen(s string, i int) int {
+	if i >= len(s) || s[i] != '\\' || i+1 >= len(s) || s[i+1] != '\n' {
+		return 0
+	}
+	return 2
+}
+
+// expandDoubleQuoted resolves the expansions a double-quoted word still
+// performs, and leaves the quote characters in place so the shell lexer
+// does not treat the word as syntax. Line continuations match the lexer:
+// a backslash-newline is removed, and a backslash that is itself escaped
+// does not start one. printf/echo substitutions, $@ and ${HOME:0:1} are
+// applied. $IFS and brace lists are not, because the quotes suppress them.
+func expandDoubleQuoted(region string) string {
+	region = joinDoubleQuotedContinuations(region)
+	region = backtickCmdSubRe.ReplaceAllString(region, "$1")
+	region = simpleCmdSubRe.ReplaceAllString(region, "$1")
+	region = shellPositionalRe.ReplaceAllString(region, "")
+	return shellHomeSlashRe.ReplaceAllString(region, "/")
+}
+
+// joinDoubleQuotedContinuations removes a backslash-newline inside a double
+// quoted region, which the shell lexer deletes rather than writing into the
+// word. An escaped backslash is kept, so \\<newline> stays a backslash and
+// a newline. A backslash plus CR LF is not a continuation inside quotes
+// either: bash removes only a backslash followed by LF.
+func joinDoubleQuotedContinuations(s string) string {
+	if !strings.Contains(s, "\\\n") {
+		return s
+	}
+	var b strings.Builder
+	b.Grow(len(s))
+	for i := 0; i < len(s); i++ {
+		if s[i] == '\\' && i+1 < len(s) && strings.IndexByte("$`\"\\\n", s[i+1]) >= 0 {
+			if s[i+1] == '\n' {
+				i++
+				continue
+			}
+			b.WriteByte('\\')
+			b.WriteByte(s[i+1])
+			i++
+			continue
+		}
+		b.WriteByte(s[i])
+	}
+	return b.String()
+}
+
+// endQuotedRegion returns the index just past a single- or double-quoted
+// region that starts at open. An unclosed quote runs to the end of s.
+func endQuotedRegion(s string, open int) int {
+	if s[open] == '\'' {
+		j := strings.IndexByte(s[open+1:], '\'')
+		if j < 0 {
+			return len(s)
+		}
+		return open + j + 2
+	}
+	for j := open + 1; j < len(s); j++ {
+		switch s[j] {
+		case '"':
+			return j + 1
+		case '\\':
+			if j+1 < len(s) && strings.IndexByte("$`\"\\\n", s[j+1]) >= 0 {
+				j++
+			}
+		case '$', '`':
+			if next := skipQuotedSubstitution(s, j); next > j {
+				j = next - 1
+			}
+		}
+	}
+	return len(s)
+}
+
+// endANSIQuoted returns the index just past an ANSI-C quote whose opening
+// single quote is at quote. A backslash escapes the next byte, including a
+// quote, matching the shell lexer.
+func endANSIQuoted(s string, quote int) int {
+	for j := quote + 1; j < len(s); j++ {
+		if s[j] == '\\' && j+1 < len(s) {
+			j++
+			continue
+		}
+		if s[j] == '\'' {
+			return j + 1
+		}
+	}
+	return len(s)
+}
+
+// skipQuotedSubstitution returns the index just past a $(...), ${...} or
+// backtick substitution starting at i, or i when s[i] is not one. The
+// parenthesis scan is the shell lexer's, so quotes inside the substitution
+// do not end the surrounding double-quoted region.
+func skipQuotedSubstitution(s string, i int) int {
+	switch {
+	case strings.HasPrefix(s[i:], "$(("), strings.HasPrefix(s[i:], "$("):
+		end, ok := (&cwLexer{s: s}).balanced(i + 1)
+		if !ok {
+			return len(s)
+		}
+		return end + 1
+	case strings.HasPrefix(s[i:], "${"):
+		end := strings.IndexByte(s[i:], '}')
+		if end < 0 {
+			return len(s)
+		}
+		return i + end + 1
+	case i < len(s) && s[i] == '`':
+		for j := i + 1; j < len(s); j++ {
+			if s[j] == '\\' && j+1 < len(s) {
+				j++
+				continue
+			}
+			if s[j] == '`' {
+				return j + 1
+			}
+		}
+		return len(s)
+	default:
+		return i
+	}
+}
+
 // normalizationMayRewrite reports text with a construct the argument views
 // resolve differently from a plain shell reading.
 func normalizationMayRewrite(s string) bool {
@@ -2608,34 +2840,23 @@ type commandTargetMatch struct {
 	overflow                    bool
 }
 
-// commandWriteTargets reads the targets of the submitted values and of each
-// normalized view of them, so a spelling the views resolve (quotes, $IFS,
-// escapes, look-alike characters) is read as the command it runs. When
-// checkInput is false (the CheckToolCallJSON key pass), values are inspected
-// individually rather than joined with object keys, so a key such as "cmd"
-// cannot turn a read-only command into an unknown utility.
-func (pc *Config) commandWriteTargets(argStrings []string, views []argView, gitTool, checkInput bool) (commandTargetMatch, []string) {
+// commandWriteTargets reads the targets of the submitted values. A spelling
+// normalization ($IFS, braces, command substitutions, look-alike characters)
+// is expanded without stripping quotes and read again, so quoted data stays
+// data. Double quotes still run command substitutions, empty positionals and
+// ${HOME:0:1}, which change the word the shell executes. Re-reading a
+// quote-stripped view turned a commit message such as
+// "explain > .claude/settings.json" into a redirection as soon as any other
+// expansion made that view eligible.
+func (pc *Config) commandWriteTargets(argStrings []string, gitTool bool) (commandTargetMatch, []string) {
 	texts := append([]string(nil), argStrings...)
-	// A normalized view removes quotes and joins lines, so re-reading it
-	// as shell text turns quoted data into commands. Read the views only
-	// when the submitted text has a construct normalization resolves:
-	// expansions, escapes, braces, backquotes or non-ASCII look-alikes.
-	rewritten := slices.ContainsFunc(argStrings, normalizationMayRewrite)
-	if checkInput && rewritten {
-		for _, v := range views {
-			if v.joined != "" && !containsString(texts, v.joined) {
-				texts = append(texts, v.joined)
-			}
+	for _, s := range argStrings {
+		if !normalizationMayRewrite(s) {
+			continue
 		}
-	} else if rewritten {
-		for _, s := range argStrings {
-			if !normalizationMayRewrite(s) {
-				continue
-			}
-			for _, v := range buildArgViews([]string{s}, false, nil, false) {
-				if v.joined != "" && !containsString(texts, v.joined) {
-					texts = append(texts, v.joined)
-				}
+		for _, expanded := range quotePreservingRewrites(s) {
+			if expanded != "" && !containsString(texts, expanded) {
+				texts = append(texts, expanded)
 			}
 		}
 	}

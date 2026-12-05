@@ -662,17 +662,17 @@ func (pc *Config) checkToolCallWithArgs(toolName string, argStrings []string, ra
 			var targets commandTargetMatch
 			if rule.ArgKey != nil {
 				var notes []string
-				targets, notes = pc.commandWriteTargets(commandTargetArgs, ruleViews, gitTool, checkInput)
+				targets, notes = pc.commandWriteTargets(commandTargetArgs, gitTool)
 				linkNotes = appendUniqueNotes(linkNotes, notes)
 			} else {
 				if commandTargets == nil {
-					cmdArgs, cmdViews := argStrings, views
+					cmdArgs := argStrings
 					if !gitTool && checkInput {
 						if scoped, ok := shellCommandStrings(rawArgs); ok {
-							cmdArgs, cmdViews = scoped, buildArgViews(scoped, false, nil, true)
+							cmdArgs = scoped
 						}
 					}
-					m, notes := pc.commandWriteTargets(cmdArgs, cmdViews, gitTool, checkInput)
+					m, notes := pc.commandWriteTargets(cmdArgs, gitTool)
 					commandTargets = &m
 					linkNotes = appendUniqueNotes(linkNotes, notes)
 				}
