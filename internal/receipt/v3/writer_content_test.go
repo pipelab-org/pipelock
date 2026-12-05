@@ -17,6 +17,11 @@ import (
 
 func decisionContentFixture(t testing.TB) []byte {
 	t.Helper()
+	return decisionContentFixtureWithPolicy(t, Digest(nil))
+}
+
+func decisionContentFixtureWithPolicy(t testing.TB, policyHash string) []byte {
+	t.Helper()
 	action := Action{
 		ActionID: receipt.NewActionID(), Phase: phaseDecision, Verdict: config.ActionBlock,
 		Actor: "pipelock", Principal: "workspace-reader", ActionType: string(receipt.ActionRead),
@@ -30,7 +35,7 @@ func decisionContentFixture(t testing.TB) []byte {
 		Layer: "mcp_tool_policy", Pattern: "deny_sample_reader", Severity: config.SeverityHigh,
 		Method: "tools/call", RequestID: "1", Target: "read_sample",
 		Session:   &Session{ID: "sample-workspace", TaskLabel: "read-sample"},
-		Transport: "mcp_http_listener", Policy: CapturePolicy(Digest(nil)).ActionPolicy(),
+		Transport: "mcp_http_listener", Policy: CapturePolicy(policyHash).ActionPolicy(),
 	}
 	detail, err := encodeWriterJSON(action)
 	if err != nil {
