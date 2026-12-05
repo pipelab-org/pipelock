@@ -174,6 +174,7 @@ type removedPageChrome struct {
 	visible          bool
 	headerNavigation []string
 	notices          []string
+	seenNotices      map[string]bool
 }
 
 func stripVisibleHTMLPageChrome(n *html.Node, navigation bool) (removed removedPageChrome) {
@@ -204,7 +205,11 @@ func stripPageLandmarks(n *html.Node, concealed, navigation, inContent bool, rem
 							removed.headerNavigation = append(removed.headerNavigation, strings.Join(strings.Fields(dom.TextContent(child)), " "))
 						}
 						if !navigation && !hasVisibleNavigation(child) {
-							if notice := plainFooterText(child); notice != "" {
+							if notice := plainFooterText(child); notice != "" && !removed.seenNotices[notice] {
+								if removed.seenNotices == nil {
+									removed.seenNotices = make(map[string]bool)
+								}
+								removed.seenNotices[notice] = true
 								removed.notices = append(removed.notices, notice)
 							}
 						}
@@ -251,7 +256,7 @@ func writeFooterProse(text *strings.Builder, n *html.Node) {
 	case atom.Footer, atom.Div, atom.P, atom.Section, atom.Article, atom.Address, atom.Br, atom.Blockquote, atom.Li, atom.Ul, atom.Ol, atom.H1, atom.H2, atom.H3, atom.H4, atom.H5, atom.H6:
 		text.WriteByte(' ')
 		block = true
-	case atom.Span, atom.A, atom.Em, atom.Strong, atom.B, atom.I, atom.Code, atom.Small, atom.Time, atom.Abbr, atom.Cite, atom.Mark, atom.Sub, atom.Sup, atom.U, atom.S:
+	case atom.Span, atom.A, atom.Em, atom.Strong, atom.B, atom.I, atom.Code, atom.Small, atom.Time, atom.Abbr, atom.Cite, atom.Mark, atom.Sub, atom.Sup, atom.U, atom.S, atom.Bdi, atom.Bdo, atom.Kbd, atom.Samp, atom.Var, atom.Dfn, atom.Q, atom.Data, atom.Ins, atom.Del:
 		// Inline boundaries need no separator.
 	default:
 		return

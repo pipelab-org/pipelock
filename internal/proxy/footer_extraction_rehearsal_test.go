@@ -11,9 +11,12 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"os"
+	"slices"
 	"strings"
 	"testing"
 
+	"github.com/go-shiori/dom"
+	readability "github.com/go-shiori/go-readability"
 	"golang.org/x/net/html"
 
 	"github.com/luckyPipewrench/pipelock/internal/audit"
@@ -303,8 +306,16 @@ func TestFooterExtractionLandmarksAndVisibility(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		svg := dom.GetElementsByTagName(doc, "svg")[0]
+		footer := svg.FirstChild
+		if footer == nil || footer.Namespace != "svg" || footer.Data != "footer" {
+			t.Fatal("expected SVG footer fixture")
+		}
 		if stripVisibleHTMLPageChrome(doc, false).visible {
 			t.Fatal("foreign SVG footer element must not be treated as HTML footer landmark")
+		}
+		if footer.Parent != svg || svg.FirstChild != footer {
+			t.Fatal("foreign footer detached")
 		}
 	})
 
@@ -715,8 +726,7 @@ func TestFooterExtractionEmptyPrimaryRetainsRawScanCoverage(t *testing.T) {
 		{
 			name: "empty_primary_footer_recovery",
 			doc: `<!doctype html><html><head><title>Test</title></head><body>` +
-				`<article><p>Short fact.</p></article>` +
-				`<div><footer><p>` + strings.Repeat("Footer text with inert_footer_token and commas, clauses, words, details. ", 10) + `</p></footer></div>` +
+				`<div><footer><aside><p>` + strings.Repeat("Footer text with inert_footer_token and commas, clauses, words, details. ", 10) + `</p></aside></footer></div><main><p>Short fact.</p></main>` +
 				`</body></html>`,
 			fact:   "Short fact.",
 			marker: "inert_footer_token",
@@ -732,13 +742,17 @@ func TestFooterExtractionEmptyPrimaryRetainsRawScanCoverage(t *testing.T) {
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			primary, err := readability.FromReader(strings.NewReader(tc.doc), target)
+			if err != nil || primary.TextContent != "" {
+				t.Fatalf("expected empty primary, got %q (%v)", primary.TextContent, err)
+			}
 			body := []byte(tc.doc)
 			surf := deriveFetchResponse(t.Context(), body, "text/html", target)
 			if !surf.readabilityOK || !strings.Contains(surf.content, tc.fact) {
 				t.Fatalf("expected recovered fact %q, got ok=%v content=%q", tc.fact, surf.readabilityOK, surf.content)
 			}
-			if !retainedContains(surf.retained, tc.marker) {
-				t.Fatalf("empty primary fallback must retain raw scan text containing %q", tc.marker)
+			if !slices.Contains(surf.retained, tc.doc) {
+				t.Fatalf("empty primary fallback lost the original HTML for %s", tc.name)
 			}
 			// Benign fetch delivers the clean recovered fact.
 			stOK, outOK := requestShieldScan(t, footerExtractionTestConfig(config.ActionBlock), TransportFetch, body, "text/html")
@@ -762,12 +776,14 @@ func TestFooterExtractionEmptyPrimaryRetainsRawScanCoverage(t *testing.T) {
 			if len(items) != 1 {
 				t.Fatalf("expected 1 checker item, got %d", len(items))
 			}
+			rawFound := false
 			var joined strings.Builder
 			for _, part := range items[0].Parts {
+				rawFound = rawFound || part.Text == tc.doc
 				joined.WriteString(part.Text)
 				joined.WriteByte('\n')
 			}
-			if got := joined.String(); !strings.Contains(got, tc.fact) || !strings.Contains(got, tc.marker) {
+			if got := joined.String(); !strings.Contains(got, tc.fact) || !rawFound {
 				t.Fatalf("external checker missed fact or retained marker: %q", got)
 			}
 		})
@@ -777,35 +793,48 @@ func TestFooterExtractionEmptyPrimaryRetainsRawScanCoverage(t *testing.T) {
 func TestFooterExtractionNavigationBoundary(t *testing.T) {
 	for _, tc := range []struct {
 		name, body string
-		removed    bool
+		retry      bool
+		tag, after string
 	}{
-		{"article_nav", `<article><nav>Contents</nav></article>`, false},
-		{"quote_footer", `<blockquote><footer>Author</footer></blockquote>`, false},
-		{"page_prose", `<body><header>Page heading</header><main>Article</main></body>`, false},
-		{"navigation", `<body><header><nav>Navigation links</nav></header><main>Article</main></body>`, true},
-		{"wrapped_navigation", `<body><div><header><nav>Navigation links</nav></header></div></body>`, true},
-		{"aria_navigation", `<body><div role="navigation">Navigation links</div></body>`, true},
-		{"fallback_role", `<body><main role="main navigation">Article</main></body>`, false},
-		{"body_role_navigation", `<body role="navigation"><main>Article</main></body>`, false},
-		{"html_role_navigation", `<html role="navigation"><body><main>Article</main></body></html>`, false},
-		{"hidden_navigation", `<body><nav hidden>Navigation links</nav></body>`, false},
-		{"foreign_navigation", `<body><svg><nav>Foreign links</nav></svg></body>`, false},
-		{"article", `<body><article><header>Article heading</header><p>Article</p></article></body>`, false},
-		{"wrapped", `<body><div><header>Nested heading</header></div></body>`, false},
-		{"display_none", `<body><nav style="display:none">Hidden links</nav></body>`, false},
-		{"body_hidden", `<body hidden><nav>Hidden links</nav></body>`, false},
-		{"html_display_none", `<html style="display:none"><body><nav>Hidden links</nav></body></html>`, false},
-		{"comment_only", `<body><nav><!-- concealed links --></nav></body>`, false},
-		{"style_only", `<body><nav><style>.x{color:red}</style></nav></body>`, false},
-		{"empty", `<body><nav> </nav></body>`, false},
+		{"article_nav", `<article><nav>Contents</nav></article>`, false, "nav", "div"},
+		{"quote_footer", `<blockquote><footer>Author</footer></blockquote>`, false, "footer", "footer"},
+		{"page_prose", `<body><header>Page heading</header><main>Article</main></body>`, false, "header", "header"},
+		{"navigation", `<body><header><nav>Navigation links</nav></header><main>Article</main></body>`, true, "nav", ""},
+		{"wrapped_navigation", `<body><div><header><nav>Navigation links</nav></header></div></body>`, true, "nav", ""},
+		{"aria_navigation", `<body><div role="navigation">Navigation links</div></body>`, true, "div", ""},
+		{"fallback_role", `<body><main role="main navigation">Article</main></body>`, false, "main", "main"},
+		{"body_role_navigation", `<body role="navigation"><main>Article</main></body>`, false, "body", "body"},
+		{"html_role_navigation", `<html role="navigation"><body><main>Article</main></body></html>`, false, "html", "html"},
+		{"hidden_navigation", `<body><nav hidden>Navigation links</nav></body>`, false, "nav", ""},
+		{"foreign_navigation", `<body><svg><nav>Foreign links</nav></svg></body>`, false, "nav", "nav"},
+		{"article", `<body><article><header>Article heading</header><p>Article</p></article></body>`, false, "header", "header"},
+		{"wrapped", `<body><div><header>Nested heading</header></div></body>`, false, "header", "header"},
+		{"display_none", `<body><nav style="display:none">Hidden links</nav></body>`, false, "nav", ""},
+		{"body_hidden", `<body hidden><nav>Hidden links</nav></body>`, false, "nav", ""},
+		{"html_display_none", `<html style="display:none"><body><nav>Hidden links</nav></body></html>`, false, "nav", ""},
+		{"comment_only", `<body><nav><!-- concealed links --></nav></body>`, false, "nav", ""},
+		{"style_only", `<body><nav><style>.x{color:red}</style></nav></body>`, false, "nav", ""},
+		{"empty", `<body><nav> </nav></body>`, false, "nav", ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			doc, err := html.Parse(strings.NewReader(tc.body))
 			if err != nil {
 				t.Fatal(err)
 			}
-			if got := stripVisibleHTMLPageChrome(doc, true).visible; got != tc.removed {
-				t.Fatalf("removed=%v want %v", got, tc.removed)
+			node := dom.GetElementsByTagName(doc, tc.tag)[0]
+			parent := node.Parent
+			if got := stripVisibleHTMLPageChrome(doc, true).visible; got != tc.retry {
+				t.Fatalf("removed=%v want %v", got, tc.retry)
+			}
+			if tc.after == "" {
+				if node.Parent != nil {
+					t.Fatal("landmark still attached")
+				}
+			} else if node.Parent != parent || node.Data != tc.after {
+				t.Fatalf("expected attached %s", tc.after)
+			}
+			if tc.name == "article_nav" && (parent.Data != "article" || dom.TextContent(parent) != "Contents") {
+				t.Fatal("article lost its local navigation text")
 			}
 		})
 	}
@@ -872,17 +901,31 @@ func TestFooterExtractionLeavesStylesheetOutOfArticle(t *testing.T) {
 	}
 }
 
+func TestFooterExtractionInlineNoticeText(t *testing.T) {
+	for _, tag := range []string{"bdi", "bdo", "q", "data", "kbd", "samp", "var", "dfn", "ins", "del"} {
+		t.Run(tag, func(t *testing.T) {
+			doc, err := html.Parse(strings.NewReader("<footer>Way<" + tag + ">find</" + tag + ">ing<style>.quiet{}</style><span hidden>staff</span><template>draft</template><svg><text>map</text></svg></footer>"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := plainFooterText(dom.GetElementsByTagName(doc, "footer")[0]); got != "Wayfinding" {
+				t.Fatalf("footer text = %q", got)
+			}
+		})
+	}
+}
+
 func TestFooterExtractionSeparatesNavigationAndNotice(t *testing.T) {
 	const nav = "Library directory lists branches, collections and reading rooms. "
 	const notice = "Use the west entrance."
 	for _, article := range []string{"Collect the form upstairs.", ""} {
-		raw := "<body><header><div role=\"navigation\"><p>" + strings.Repeat(nav, 20) + "</p></div></header><main><p>" + article + "</p></main><footer><p>Use the <em>west</em> entrance.</p><span hidden>hidden-marker</span><script type=\"application/json\">" + `{"name":"data-marker"}` + "</script></footer></body>"
+		raw := "<body><header><div role=\"navigation\"><p>" + strings.Repeat(nav, 20) + "</p></div></header><main><p>" + article + "</p></main><footer><p>Use the <em><bdi>west</bdi></em> entrance.</p><span hidden>hidden-marker</span><script type=\"application/json\">" + `{"name":"data-marker"}` + "</script></footer><footer>Bring a form.</footer><footer>Use the west entrance.</footer></body>"
 		target, err := url.Parse("https://example.org/library")
 		if err != nil {
 			t.Fatal(err)
 		}
 		s := deriveFetchResponse(t.Context(), []byte(raw), "text/html", target)
-		if !strings.Contains(s.content, article) || strings.Count(s.content, notice) != 1 || strings.Contains(s.content, "directory") || strings.Contains(s.content, "marker") {
+		if !strings.Contains(s.content, article) || strings.Count(s.content, notice) != 1 || !strings.Contains(s.content, notice+"\nBring a form.") || strings.Contains(s.content, "directory") || strings.Contains(s.content, "marker") {
 			t.Errorf("article=%q delivered=%q", article, s.content)
 		}
 		if !retainedContains(s.retained, "directory") {
