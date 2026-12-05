@@ -954,7 +954,7 @@ type responseChainRanges map[responseChainKey][]regexpWindowRange
 // index and planning full chains belongs after candidate selection.
 func (pf *responsePreFilter) sparseDeltaRanges(content string, view *responsePreFilterView, patterns []*compiledPattern) responseChainRanges {
 	delta := view.delta
-	if view.positions == nil || view.outboundMatch != nil || delta == nil || len(delta.edits) == 0 ||
+	if view.positions == nil || delta == nil || len(delta.edits) == 0 ||
 		len(delta.edits) > matchingMaxEdits || len(pf.deltaWidths) == 0 {
 		return nil
 	}
@@ -992,7 +992,7 @@ func (pf *responsePreFilter) deltaChainWindows(re *regexp.Regexp, content string
 }
 
 func (pf *responsePreFilter) chainRanges(content string, view *responsePreFilterView, patterns []*compiledPattern, indices []int, ranges responseChainRanges) responseChainRanges {
-	if view.positions == nil || view.outboundMatch != nil || len(pf.chains) == 0 && view.delta == nil {
+	if view.positions == nil || len(pf.chains) == 0 && view.delta == nil {
 		return nil
 	}
 	var localScratch responseChainScratch

@@ -134,7 +134,7 @@ func (pf *responsePreFilter) patternsToCheckWithMemo(content string, cached *res
 	}
 	var pairs responseGatePairs
 	gateReady := false
-	identical := cached.outboundMatch == nil && cached.delta != nil && len(cached.delta.edits) == 0
+	identical := cached.delta != nil && len(cached.delta.edits) == 0
 	var view *responseFoldView
 	var forward *responseFoldView
 	hits := make([]int, 0, len(pf.gates))

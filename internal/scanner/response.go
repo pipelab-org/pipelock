@@ -1168,7 +1168,7 @@ func matchPatternsPreFilteredWithMemo(pf *responsePreFilter, patterns []*compile
 			match = pf.windowMatcher(content, view, patterns, fallback)
 		}
 	}
-	if delta := view.delta; delta != nil && view.outboundMatch == nil && len(pf.deltaWidths) != 0 {
+	if delta := view.delta; delta != nil && len(pf.deltaWidths) != 0 {
 		full := match
 		match = func(p *compiledPattern, text string) []ResponseMatch {
 			if plan, ok := pf.deltaWidths[p.re]; ok && p.responseMemoRegexp == p.re && !hasExternalTransferCompanions(p) {
