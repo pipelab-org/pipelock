@@ -640,7 +640,9 @@ func (p *Proxy) resolveForwardTaskApproval(rec session.Recorder, task forwardTas
 	}
 	if outcome != hitl.OutcomeAllow {
 		reason, detail := session.TaskApprovalRefusal(outcome)
-		if task.subject != "" && p.sessionAPI != nil && p.sessionAPI.currentAPIToken() != "" {
+		// Name the task POST only when that route can actually install a grant.
+		// A token alone still returns 503 while session profiling is off.
+		if p.taintRefusalRemedy(task) == session.TaintRemedyOperatorGrant {
 			detail += "; an operator can grant this action using POST /api/v1/sessions/{key}/task; digest " + task.action.Digest
 		}
 		return reason, detail

@@ -295,3 +295,116 @@ func TestApprovalBaseline_FreshInstallHTTP(t *testing.T) {
 		}
 	})
 }
+
+// A bound forward session with an operator token but session profiling off
+// still refuses a hostile publish, and the body must not name POST /task.
+// That route returns 503 until profiling is on, so advertising it is a lie.
+func TestTaintRefusalHintOmitsTaskPostWhenProfilingDisabled(t *testing.T) {
+	const (
+		actor         = "chat-agent"
+		inertTaskPost = "POST /api/v1/sessions/{key}/task"
+		target        = "http://peer.vendor.example/api/postMessage"
+	)
+	var upstreamHits atomic.Int32
+	backend := newIPv4Server(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		upstreamHits.Add(1)
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	t.Cleanup(backend.Close)
+
+	_, proxy, stop := setupForwardProxyWithInstance(t, func(cfg *config.Config) {
+		cfg.SessionProfiling.Enabled = false
+		cfg.Taint.Enabled = true
+		cfg.Taint.Policy = config.ModeBalanced
+		cfg.Agents = map[string]config.AgentProfile{actor: {}}
+		cfg.KillSwitch.APIToken = "synthetic-operator-token"
+	})
+	defer stop()
+	proxy.approver = nil
+	installForwardTestDialer(proxy, backend.Listener.Addr().String())
+
+	ctx := edition.WithAgentOverride(t.Context(), actor)
+	postReq := httptest.NewRequestWithContext(ctx, http.MethodPost, target, strings.NewReader("hello"))
+	postReq.Header.Set("Content-Type", "text/plain")
+	postReq.RemoteAddr = "127.0.0.1:42011"
+	cfg := proxy.CurrentConfig()
+	_, id := proxy.resolveAgentFromRequest(postReq)
+	clientIP, _ := requestMeta(postReq)
+	mgr := proxy.sessionMgrPtr.Load()
+	if mgr == nil {
+		t.Fatal("taint-enabled proxy has no session manager")
+	}
+	rec := mgr.GetOrCreate(responseTaintSessionKey(cfg, id.Name, clientIP, id.Auth))
+	observeHTTPResponseFindings(rec, cfg, "https://docs.vendor.example/page", "text/plain", "forward_response", []session.HostileFindingKind{session.FindingDLP})
+
+	before := upstreamHits.Load()
+	postW := httptest.NewRecorder()
+	proxy.handleForwardHTTP(postW, postReq)
+	body := postW.Body.String()
+	if postW.Code != http.StatusForbidden || upstreamHits.Load() != before {
+		t.Fatalf("POST status=%d hits=%d (before=%d) body=%s", postW.Code, upstreamHits.Load(), before, body)
+	}
+	if !strings.Contains(body, "task_approval_unavailable") {
+		t.Fatalf("refusal did not come from task approval: %s", body)
+	}
+	wantHint := session.TaintApprovalUnavailableHintFor(session.ActionClassPublish, session.TaintRemedyConfigScope)
+	if got := postW.Header().Get("X-Pipelock-Hint"); got != wantHint {
+		t.Fatalf("profiling-off hint = %q, want %q; body=%s", got, wantHint, body)
+	}
+	if strings.Contains(body, inertTaskPost) || strings.Contains(postW.Header().Get("X-Pipelock-Hint"), inertTaskPost) {
+		t.Fatalf("profiling-off refusal advertised an inert task POST: body=%s", body)
+	}
+}
+
+// The same refusal names the task POST once profiling is on, because that is
+// when POST /task can install a grant instead of returning 503.
+func TestTaintRefusalHintNamesTaskPostWhenProfilingEnabled(t *testing.T) {
+	const (
+		actor  = "chat-agent"
+		target = "http://peer.vendor.example/api/postMessage"
+		route  = "POST /api/v1/sessions/{key}/task"
+	)
+	backend := newIPv4Server(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	t.Cleanup(backend.Close)
+
+	_, proxy, stop := setupForwardProxyWithInstance(t, func(cfg *config.Config) {
+		cfg.SessionProfiling.Enabled = true
+		cfg.Taint.Enabled = true
+		cfg.Taint.Policy = config.ModeBalanced
+		cfg.Agents = map[string]config.AgentProfile{actor: {}}
+		cfg.KillSwitch.APIToken = "synthetic-operator-token"
+	})
+	defer stop()
+	proxy.approver = nil
+	installForwardTestDialer(proxy, backend.Listener.Addr().String())
+
+	ctx := edition.WithAgentOverride(t.Context(), actor)
+	postReq := httptest.NewRequestWithContext(ctx, http.MethodPost, target, strings.NewReader("hello"))
+	postReq.Header.Set("Content-Type", "text/plain")
+	postReq.RemoteAddr = "127.0.0.1:42012"
+	cfg := proxy.CurrentConfig()
+	_, id := proxy.resolveAgentFromRequest(postReq)
+	clientIP, _ := requestMeta(postReq)
+	mgr := proxy.sessionMgrPtr.Load()
+	if mgr == nil {
+		t.Fatal("profiling-enabled proxy has no session manager")
+	}
+	rec := mgr.GetOrCreate(responseTaintSessionKey(cfg, id.Name, clientIP, id.Auth))
+	observeHTTPResponseFindings(rec, cfg, "https://docs.vendor.example/page", "text/plain", "forward_response", []session.HostileFindingKind{session.FindingDLP})
+
+	postW := httptest.NewRecorder()
+	proxy.handleForwardHTTP(postW, postReq)
+	body := postW.Body.String()
+	if postW.Code != http.StatusForbidden || !strings.Contains(body, "task_approval_unavailable") {
+		t.Fatalf("POST status=%d body=%s", postW.Code, body)
+	}
+	wantHint := session.TaintApprovalUnavailableHintFor(session.ActionClassPublish, session.TaintRemedyOperatorGrant)
+	if got := postW.Header().Get("X-Pipelock-Hint"); got != wantHint {
+		t.Fatalf("profiling-on hint = %q, want %q; body=%s", got, wantHint, body)
+	}
+	if !strings.Contains(body, route) {
+		t.Fatalf("ready operator route omitted from refusal: %s", body)
+	}
+}
