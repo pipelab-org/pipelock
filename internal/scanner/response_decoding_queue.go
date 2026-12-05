@@ -109,11 +109,10 @@ func newInjectionDecodeQueue(root string, shareLines bool) injectionDecodeQueue 
 		views:  []storedInjectionView{{injectionDecodeView: injectionDecodeView{text: root}}},
 		flat:   map[string]struct{}{root: {}},
 		packed: make(map[int]map[[32]byte][]int),
+		first:  make(map[string]int),
 	}
 	if shareLines {
 		q.lines = make(map[string]string)
-	} else {
-		q.first = make(map[string]int)
 	}
 	return q
 }

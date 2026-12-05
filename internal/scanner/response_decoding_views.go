@@ -75,13 +75,10 @@ func (s *Scanner) walkAdditionalInjectionViews(ctx context.Context, content, tar
 		ctx = context.Background()
 	}
 	outbound, _ := ctx.Value(outboundInjectionContextKey{}).(bool)
-	var chainWindows *responseChainWindowMemo
+	chainWindows := &responseChainWindowMemo{}
 	var buffers responseMatchingBuffers
 	var alternateDeltaParent *responseDeltaParent
 	alternateDeltaIndex := -1
-	if !outbound {
-		chainWindows = &responseChainWindowMemo{}
-	}
 	var deltaParent *responseDeltaParent
 	deltaHead := -1
 	incomplete := false
@@ -114,7 +111,7 @@ func (s *Scanner) walkAdditionalInjectionViews(ctx context.Context, content, tar
 			return true
 		}
 		memo := newResponseMatchMemo(len(view.text))
-		if memo != nil && !outbound {
+		if memo != nil {
 			memo.chainWindows = chainWindows
 			memo.buffers = &buffers
 		}
@@ -136,7 +133,7 @@ func (s *Scanner) walkAdditionalInjectionViews(ctx context.Context, content, tar
 		}
 		checked := s.scanResponseMatchesWithOptions(ctx, view.text, target, suppress, responseScanOptions{skipEncodedDecode: true}, memo)
 		memo.releaseMatchingViews()
-		if memo != nil && !outbound && checked.Clean && !checked.Failed() &&
+		if memo != nil && checked.Clean && !checked.Failed() &&
 			len(checked.WarnedMatches)+len(checked.SuppressedMatches)+len(checked.ObservedCoreMatches) == 0 {
 			*proof = memo.deltaProof
 		}
@@ -171,9 +168,7 @@ func (s *Scanner) walkAdditionalInjectionViews(ctx context.Context, content, tar
 func visitAdditionalInjectionViews(ctx context.Context, content string, options injectionWalkOptions, visit func(int, injectionDecodeView, injectionDecodeView, injectionDecodeAlignment, bool, *responseDeltaProof) bool) (bool, error) {
 	outbound, _ := ctx.Value(outboundInjectionContextKey{}).(bool)
 	queue := newInjectionDecodeQueue(content, outbound)
-	if !outbound {
-		queue.views[0].proof = options.rootProof
-	}
+	queue.views[0].proof = options.rootProof
 	used := 0
 	expanded := 0
 	sparseExpanded := 0
@@ -223,13 +218,13 @@ func visitAdditionalInjectionViews(ctx context.Context, content string, options 
 			}
 			stored, cost := queue.prepare(view.text, remaining, !charge)
 			sparse := charge && len(view.text) <= inboundSparseInjectionDecodeBytes-sparseExpanded
-			aligned := !outbound && view.label != "" && len(view.text) >= responseMemoMinBytes && (cost <= remaining || sparse)
+			aligned := view.label != "" && len(view.text) >= responseMemoMinBytes && (cost <= remaining || sparse)
 			var alignment injectionDecodeAlignment
 			if aligned {
 				alignment = queue.align(head, parent, view)
 				if sparse {
-					if sparse, sparseCost := alignment.prepare(view.text, remaining); sparseCost != 0 {
-						stored, cost = sparse, sparseCost
+					if packed, sparseCost := alignment.prepare(view.text, remaining); sparseCost != 0 && sparseCost < cost {
+						stored, cost = packed, sparseCost
 						sparseExpanded += len(view.text)
 					}
 				}
