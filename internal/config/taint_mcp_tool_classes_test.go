@@ -207,3 +207,46 @@ func TestTaintMCPToolClassesCanonicalHashIgnoresSpelling(t *testing.T) {
 		t.Fatal("different mcp_tool_classes value produced the same canonical hash")
 	}
 }
+
+func TestTaintMCPToolClassesReloadWriteAdvisoryVsDowngrade(t *testing.T) {
+	t.Parallel()
+	oldCfg := Defaults()
+	oldCfg.Taint.Enabled = true
+	oldCfg.Taint.MCPToolClasses = map[string]string{
+		"add_comment": "write",
+		"deploy_prod": "publish",
+	}
+
+	// Removing a write pin or adding a new write pin (that doesn't weaken an
+	// existing operation pin) emits only an advisory warning so strict reloads
+	// that tighten policy aren't blocked.
+	writeChanged := oldCfg.Clone()
+	delete(writeChanged.Taint.MCPToolClasses, "add_comment")
+	writeChanged.Taint.MCPToolClasses["custom_tool"] = "write"
+	var sawAdvisory bool
+	for _, w := range ValidateReload(oldCfg, writeChanged) {
+		if w.Field != "taint.mcp_tool_classes" {
+			continue
+		}
+		if w.Disposition != ReloadWarningDispositionAdvisory {
+			t.Fatalf("write-only pin change emitted non-advisory warning: %+v", w)
+		}
+		sawAdvisory = true
+	}
+	if !sawAdvisory {
+		t.Fatal("expected advisory notice for write pin change")
+	}
+
+	// Removing a publish pin remains a rejectable downgrade warning.
+	publishRemoved := oldCfg.Clone()
+	delete(publishRemoved.Taint.MCPToolClasses, "deploy_prod")
+	var sawRejectable bool
+	for _, w := range ValidateReload(oldCfg, publishRemoved) {
+		if w.Field == "taint.mcp_tool_classes" && w.Disposition == "" && strings.Contains(w.Message, "deploy_prod (removed publish)") {
+			sawRejectable = true
+		}
+	}
+	if !sawRejectable {
+		t.Fatal("expected rejectable downgrade warning when removing publish pin")
+	}
+}

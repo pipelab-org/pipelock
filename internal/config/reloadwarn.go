@@ -360,11 +360,18 @@ func ValidateReload(old, updated *Config) []ReloadWarning {
 				Message: fmt.Sprintf("taint trust overrides added: %s", strings.Join(added, ", ")),
 			})
 		}
-		if downgraded := taintMCPToolClassesDowngraded(old.Taint.MCPToolClasses, updated.Taint.MCPToolClasses); len(downgraded) > 0 {
+		downgraded, advisory := taintMCPToolClassesReloadChanges(old.Taint.MCPToolClasses, updated.Taint.MCPToolClasses)
+		if len(downgraded) > 0 {
 			warnings = append(warnings, ReloadWarning{
 				Field:   "taint.mcp_tool_classes",
 				Message: fmt.Sprintf("taint MCP tool classes weakened or removed: %s", strings.Join(downgraded, ", ")),
 			})
+		}
+		if len(advisory) > 0 {
+			warnings = append(warnings, advisoryReloadWarning(
+				"taint.mcp_tool_classes",
+				fmt.Sprintf("taint MCP tool classes write pin changed: %s", strings.Join(advisory, ", ")),
+			))
 		}
 	}
 
@@ -1821,7 +1828,7 @@ func exactStringsAdded(old, updated []string) []string {
 	return added
 }
 
-func taintMCPToolClassesDowngraded(old, updated map[string]string) []string {
+func taintMCPToolClassesReloadChanges(old, updated map[string]string) (downgraded, advisory []string) {
 	rank := map[string]int{
 		"read":    1,
 		"write":   2,
@@ -1829,13 +1836,16 @@ func taintMCPToolClassesDowngraded(old, updated map[string]string) []string {
 		"exec":    4,
 		"persist": 4,
 	}
-	var downgraded []string
 	for tool, oldRaw := range old {
 		oldClass := strings.ToLower(strings.TrimSpace(oldRaw))
 		newRaw, exists := updated[tool]
 		if !exists {
-			if rank[oldClass] >= rank["write"] {
+			if rank[oldClass] >= rank["publish"] {
 				downgraded = append(downgraded, fmt.Sprintf("%s (removed %s)", tool, oldClass))
+			} else if oldClass == "write" {
+				// Removing a write pin can tighten a pinned-publish or external
+				// tool, so keep it advisory rather than blocking strict reloads.
+				advisory = append(advisory, fmt.Sprintf("%s (removed write)", tool))
 			}
 			continue
 		}
@@ -1851,18 +1861,26 @@ func taintMCPToolClassesDowngraded(old, updated map[string]string) []string {
 		newClass := strings.ToLower(strings.TrimSpace(newRaw))
 		// A new exact declaration takes precedence over the prior operation pin.
 		if operation, ok := normalize.MCPToolNameAlias(tool); ok && operation != tool {
-			oldClass := strings.ToLower(strings.TrimSpace(old[operation]))
-			if rank[newClass] < rank[oldClass] {
-				downgraded = append(downgraded, fmt.Sprintf("%s (%s->%s)", tool, oldClass, newClass))
+			if oldOpRaw, hadOp := old[operation]; hadOp {
+				oldClass := strings.ToLower(strings.TrimSpace(oldOpRaw))
+				if rank[newClass] < rank[oldClass] {
+					downgraded = append(downgraded, fmt.Sprintf("%s (%s->%s)", tool, oldClass, newClass))
+				}
 				continue
 			}
 		}
-		if newClass == "read" || newClass == "write" {
-			downgraded = append(downgraded, fmt.Sprintf("%s (added %s)", tool, newClass))
+		switch newClass {
+		case "read":
+			downgraded = append(downgraded, fmt.Sprintf("%s (added read)", tool))
+		case "write":
+			// Adding a write pin can tighten an unclassified tool, so keep it
+			// advisory unless it weakens an existing operation pin above.
+			advisory = append(advisory, fmt.Sprintf("%s (added write)", tool))
 		}
 	}
 	sort.Strings(downgraded)
-	return downgraded
+	sort.Strings(advisory)
+	return downgraded, advisory
 }
 
 func taintOverridesAdded(old, updated []TaintTrustOverride) []string {

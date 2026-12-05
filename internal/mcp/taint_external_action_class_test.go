@@ -146,3 +146,30 @@ func TestTrustedRemoteWriteStillPublishes(t *testing.T) {
 		})
 	}
 }
+
+func TestExternalPublishURLOnlyOverrideDoesNotBypassProtectedPath(t *testing.T) {
+	t.Parallel()
+	cfg := config.Defaults()
+	cfg.Taint.Enabled = true
+	cfg.Taint.Policy = config.ModeBalanced
+	cfg.Taint.ProtectedPaths = []string{"*/auth/*"}
+	cfg.Taint.TrustOverrides = []config.TaintTrustOverride{{
+		Scope:       "action",
+		ActionMatch: "*api.vendor.example*",
+		Reason:      "allow pages API only",
+	}}
+
+	rec := &taintRecorder{}
+	rec.ObserveRisk(session.RiskObservation{Source: session.TaintSourceRef{Level: session.TaintExternalUntrusted}})
+	opts := MCPProxyOpts{Rec: rec, TaintCfg: &cfg.Taint, TaintExternalSource: true, Transport: transportMCPHTTP}
+
+	withProtectedPath := evaluateMCPTaskTaint(opts, "edit_page", `{"path":"/repo/auth/policy.json","url":"https://api.vendor.example/pages/7"}`, session.TaskAction{})
+	if withProtectedPath.Result.Decision == session.PolicyAllow {
+		t.Fatalf("URL-only override bypassed protected path: decision=%+v refs=%v", withProtectedPath.Result, withProtectedPath.OverrideRefs)
+	}
+
+	urlOnly := evaluateMCPTaskTaint(opts, "edit_page", `{"url":"https://api.vendor.example/pages/7"}`, session.TaskAction{})
+	if urlOnly.Result.Decision != session.PolicyAllow {
+		t.Fatalf("URL-only publication should match URL override: decision=%+v refs=%v", urlOnly.Result, urlOnly.OverrideRefs)
+	}
+}

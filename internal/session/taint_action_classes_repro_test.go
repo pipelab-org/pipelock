@@ -4,6 +4,7 @@
 package session_test
 
 import (
+	"slices"
 	"testing"
 
 	"github.com/luckyPipewrench/pipelock/internal/session"
@@ -383,4 +384,80 @@ func TestWriteVerbSubstringReadNamesNeedOperatorPin(t *testing.T) {
 			t.Errorf("%s pinned read on external server class = %s, want read", tool, pinned.Class)
 		}
 	}
+}
+
+func TestPublishRetainsProtectedPathOverrideRefsWithURL(t *testing.T) {
+	t.Parallel()
+	const (
+		protectedPath = "/repo/auth/policy.json"
+		pageURL       = "https://api.vendor.example/pages/7"
+		bothArgs      = `{"path":"/repo/auth/policy.json","url":"https://api.vendor.example/pages/7"}`
+		urlOnlyArgs   = `{"url":"https://api.vendor.example/pages/7"}`
+	)
+	protected := []string{"*/auth/*"}
+
+	cases := []struct {
+		name string
+		tool string
+		args string
+		opts session.ClassificationOptions
+	}{
+		{
+			name: "external_generic_write",
+			tool: "edit_page",
+			args: bothArgs,
+			opts: session.ClassificationOptions{ExternalMCPServer: true},
+		},
+		{
+			name: "declared_publish",
+			tool: "custom_page",
+			args: bothArgs,
+			opts: session.ClassificationOptions{MCPToolClasses: map[string]string{"custom_page": "publish"}},
+		},
+		{
+			name: "declared_external_write",
+			tool: "custom_page",
+			args: bothArgs,
+			opts: session.ClassificationOptions{ExternalMCPServer: true, MCPToolClasses: map[string]string{"custom_page": "write"}},
+		},
+		{
+			name: "pinned_publish",
+			tool: "add_issue_comment",
+			args: bothArgs,
+			opts: session.ClassificationOptions{},
+		},
+		{
+			name: "declared_read_with_mutating_network_method",
+			tool: "custom_page",
+			args: `{"path":"/repo/auth/policy.json","url":"https://api.vendor.example/pages/7","method":"DELETE"}`,
+			opts: session.ClassificationOptions{MCPToolClasses: map[string]string{"custom_page": "read"}},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			got := session.ClassifyMCPToolCallWithOptions(tc.tool, tc.args, protected, nil, tc.opts)
+			if got.Class != session.ActionClassPublish {
+				t.Fatalf("class = %s, want publish", got.Class)
+			}
+			if got.Sensitivity != session.SensitivityProtected {
+				t.Fatalf("sensitivity = %v, want protected", got.Sensitivity)
+			}
+			if !slices.Contains(got.OverrideRefs, protectedPath) || !slices.Contains(got.OverrideRefs, pageURL) {
+				t.Fatalf("OverrideRefs = %v, want both %q and %q", got.OverrideRefs, protectedPath, pageURL)
+			}
+		})
+	}
+
+	t.Run("url_only_publish_unchanged", func(t *testing.T) {
+		t.Parallel()
+		got := session.ClassifyMCPToolCallWithOptions("edit_page", urlOnlyArgs, protected, nil, session.ClassificationOptions{ExternalMCPServer: true})
+		if got.Class != session.ActionClassPublish {
+			t.Fatalf("class = %s, want publish", got.Class)
+		}
+		if len(got.OverrideRefs) != 1 || got.OverrideRefs[0] != pageURL {
+			t.Fatalf("OverrideRefs = %v, want [%q]", got.OverrideRefs, pageURL)
+		}
+	})
 }

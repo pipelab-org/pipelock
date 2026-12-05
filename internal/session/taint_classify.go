@@ -356,7 +356,7 @@ func ClassifyMCPToolCallWithOptions(toolName, argsJSON string, protectedPatterns
 			return ActionClassification{Class: ActionClassExec, Sensitivity: SensitivityProtected, ActionRef: targetPath, OverrideRefs: targets.refs, Confident: true}
 		}
 		if (declared == ActionClassRead || declared == ActionClassWrite) && hasMutatingNetworkMethod(argsJSON) {
-			return ActionClassification{Class: ActionClassPublish, Sensitivity: SensitivityElevated, ActionRef: targetURL, OverrideRefs: targets.urls, Confident: true}
+			return ActionClassification{Class: ActionClassPublish, Sensitivity: max(SensitivityElevated, pathClass.Sensitivity), ActionRef: firstNonEmptyRef(targetURL, pathClass.ActionRef), OverrideRefs: combineRefs(targets.urls, pathClass.OverrideRefs), Confident: true}
 		}
 		switch declared {
 		case ActionClassExec:
@@ -366,12 +366,12 @@ func ClassifyMCPToolCallWithOptions(toolName, argsJSON string, protectedPatterns
 				Class:        ActionClassPublish,
 				Sensitivity:  max(SensitivityElevated, pathClass.Sensitivity),
 				ActionRef:    firstNonEmptyRef(targetURL, pathClass.ActionRef),
-				OverrideRefs: preferRefs(targets.urls, pathClass.OverrideRefs),
+				OverrideRefs: combineRefs(targets.urls, pathClass.OverrideRefs),
 				Confident:    parsed || argsJSON == "",
 			}
 		case ActionClassWrite:
 			if opts.ExternalMCPServer {
-				return ActionClassification{Class: ActionClassPublish, Sensitivity: max(SensitivityElevated, pathClass.Sensitivity), ActionRef: firstNonEmptyRef(targetURL, pathClass.ActionRef), OverrideRefs: preferRefs(targets.urls, pathClass.OverrideRefs), Confident: pathClass.Confident}
+				return ActionClassification{Class: ActionClassPublish, Sensitivity: max(SensitivityElevated, pathClass.Sensitivity), ActionRef: firstNonEmptyRef(targetURL, pathClass.ActionRef), OverrideRefs: combineRefs(targets.urls, pathClass.OverrideRefs), Confident: pathClass.Confident}
 			}
 			return ActionClassification{
 				Class:        ActionClassWrite,
@@ -405,7 +405,7 @@ func ClassifyMCPToolCallWithOptions(toolName, argsJSON string, protectedPatterns
 			Class:        ActionClassPublish,
 			Sensitivity:  max(SensitivityElevated, pathClass.Sensitivity),
 			ActionRef:    firstNonEmptyRef(targetURL, pathClass.ActionRef),
-			OverrideRefs: preferRefs(targets.urls, pathClass.OverrideRefs),
+			OverrideRefs: combineRefs(targets.urls, pathClass.OverrideRefs),
 			Confident:    parsed || argsJSON == "",
 		}
 	}
@@ -420,7 +420,7 @@ func ClassifyMCPToolCallWithOptions(toolName, argsJSON string, protectedPatterns
 				Class:        ActionClassPublish,
 				Sensitivity:  max(SensitivityElevated, pathClass.Sensitivity),
 				ActionRef:    firstNonEmptyRef(targetURL, pathClass.ActionRef),
-				OverrideRefs: preferRefs(targets.urls, pathClass.OverrideRefs),
+				OverrideRefs: combineRefs(targets.urls, pathClass.OverrideRefs),
 				Confident:    false,
 			}
 		}
@@ -441,7 +441,7 @@ func ClassifyMCPToolCallWithOptions(toolName, argsJSON string, protectedPatterns
 				Class:        ActionClassPublish,
 				Sensitivity:  max(SensitivityElevated, pathClass.Sensitivity),
 				ActionRef:    firstNonEmptyRef(targetURL, pathClass.ActionRef),
-				OverrideRefs: preferRefs(targets.urls, pathClass.OverrideRefs),
+				OverrideRefs: combineRefs(targets.urls, pathClass.OverrideRefs),
 				Confident:    pathClass.Confident,
 			}
 		}
@@ -1349,11 +1349,28 @@ func firstNonEmptyRef(primary, fallback string) string {
 	return fallback
 }
 
-func preferRefs(primary, fallback []string) []string {
-	if len(primary) > 0 {
+func combineRefs(primary, secondary []string) []string {
+	if len(primary) == 0 {
+		return secondary
+	}
+	if len(secondary) == 0 {
 		return primary
 	}
-	return fallback
+	refs := make([]string, 0, len(primary)+len(secondary))
+	seen := make(map[string]struct{}, len(primary)+len(secondary))
+	for _, list := range [][]string{primary, secondary} {
+		for _, ref := range list {
+			if ref == "" {
+				continue
+			}
+			if _, ok := seen[ref]; ok {
+				continue
+			}
+			seen[ref] = struct{}{}
+			refs = append(refs, ref)
+		}
+	}
+	return refs
 }
 
 // publishesThroughMethod covers published tools that select a public write
