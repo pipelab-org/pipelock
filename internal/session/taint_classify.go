@@ -1365,8 +1365,9 @@ func preferRefs(primary, fallback []string) []string {
 // toolset via pullRequestsConsolidatedRule). create and submit_pending publish
 // a review. delete_pending, resolve_thread and unresolve_thread call
 // DeletePendingPullRequestReview and ResolveReviewThread and are public
-// mutations on that same default tool. Only a top-level, case-sensitive
-// published method qualifies. Discussion methods other than add, reply and
+// mutations on that same default tool. Only a top-level published method
+// value qualifies, matched case-sensitively under a case-insensitive "method"
+// key. Discussion methods other than add, reply and
 // update stay outside this pin because that toolset is opt-in.
 func publishesThroughMethod(name, argsJSON string) bool {
 	var methods []string
@@ -1386,8 +1387,20 @@ func publishesThroughMethod(name, argsJSON string) bool {
 	if !ok {
 		return false
 	}
-	method, ok := args["method"].(string)
-	return ok && slices.Contains(methods, method)
+	// The pinned pull_request_review_write normalizer keeps legacy WeakDecode
+	// semantics, so the server accepts a case-variant key such as "Method".
+	// Match the key case-insensitively; the method value stays exact. Any
+	// case-variant key that carries a published method qualifies, because the
+	// server's choice between colliding variants is not ours to predict.
+	for key, value := range args {
+		if !strings.EqualFold(key, "method") {
+			continue
+		}
+		if method, ok := value.(string); ok && slices.Contains(methods, method) {
+			return true
+		}
+	}
+	return false
 }
 
 func looksLikeBrowseTool(name string) bool {

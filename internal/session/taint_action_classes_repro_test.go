@@ -288,6 +288,16 @@ func TestPublicationMethodTools(t *testing.T) {
 		{"pull_request_review_write", `{"method":"resolve_thread","threadId":"t"}`, true},
 		{"pull_request_review_write", `{"method":"unresolve_thread","threadId":"t"}`, true},
 		{"pull_request_review_write", `not json`, false},
+		// The pinned server's argument normalizer keeps case-insensitive keys,
+		// so a case-variant "method" key still executes the published method.
+		{"pull_request_review_write", `{"Method":"create","body":"x"}`, true},
+		{"pull_request_review_write", `{"METHOD":"delete_pending"}`, true},
+		{"pull_request_review_write", `{"mEthod":"resolve_thread","threadId":"t"}`, true},
+		{"mcp__github__pull_request_review_write", `{"Method":"submit_pending"}`, true},
+		{"pull_request_review_write", `{"method":"get","METHOD":"create"}`, true},
+		{"pull_request_review_write", `{"Method":"Create"}`, false},
+		{"pull_request_review_write", `{"methods":"create"}`, false},
+		{"pull_request_review_write", `{"args":{"Method":"create"}}`, false},
 	}
 	for _, tc := range cases {
 		t.Run(tc.tool+" "+tc.args, func(t *testing.T) {
