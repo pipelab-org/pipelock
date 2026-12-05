@@ -401,6 +401,14 @@ func TestExtractEnvSecrets_SkipsNonSecretNames(t *testing.T) {
 	t.Setenv("GITHUB_API_URL", "https://api.github.com")
 	t.Setenv("GITHUB_GRAPHQL_URL", "https://api.github.com/graphql")
 	t.Setenv("GITHUB_SERVER_URL", "https://github.com")
+	testTZ := "America/Argentina/Buenos_Aires"
+	testNoProxy := "localhost,127.0.0.1,::1,.internal.example"
+	testLowerNoProxy := "localhost,127.0.0.1,.lower.example"
+	testNpmNoProxy := "localhost,127.0.0.1,.npm.example"
+	t.Setenv("TZ", testTZ)
+	t.Setenv("NO_PROXY", testNoProxy)
+	t.Setenv("no_proxy", testLowerNoProxy)
+	t.Setenv("npm_config_noproxy", testNpmNoProxy)
 
 	// Also set a real secret to confirm those still get collected.
 	// Split at regex boundary to avoid self-scan false positive.
@@ -421,6 +429,10 @@ func TestExtractEnvSecrets_SkipsNonSecretNames(t *testing.T) {
 		"https://api.github.com":         "GITHUB_API_URL",
 		"https://api.github.com/graphql": "GITHUB_GRAPHQL_URL",
 		"https://github.com":             "GITHUB_SERVER_URL",
+		testTZ:                           "TZ",
+		testNoProxy:                      "NO_PROXY",
+		testLowerNoProxy:                 "no_proxy",
+		testNpmNoProxy:                   "npm_config_noproxy",
 	}
 	for _, s := range secrets {
 		if name, ok := skipped[s]; ok {
@@ -462,6 +474,13 @@ func TestIsNonSecretEnvName(t *testing.T) {
 		{"GITHUB_API_URL", true},
 		{"GITHUB_GRAPHQL_URL", true},
 		{"GITHUB_SERVER_URL", true},
+		{"TZ", true},
+		{"tz", true},
+		{"NO_PROXY", true},
+		{"no_proxy", true},
+		{"No_Proxy", true},
+		{"npm_config_noproxy", true},
+		{"NPM_CONFIG_NOPROXY", true},
 		// Prefix matches
 		{"LC_ALL", true},
 		{"LC_CTYPE", true},
@@ -482,6 +501,15 @@ func TestIsNonSecretEnvName(t *testing.T) {
 		{"ANTHROPIC_API_KEY", false},
 		{"PIPELOCK_TOKEN", false},
 		{"GITHUB_TOKEN", false},
+		// Proxy URLs can embed userinfo credentials, so they stay scanned.
+		{"HTTP_PROXY", false},
+		{"http_proxy", false},
+		{"HTTPS_PROXY", false},
+		{"https_proxy", false},
+		{"ALL_PROXY", false},
+		{"all_proxy", false},
+		{"npm_config_proxy", false},
+		{"npm_config_https_proxy", false},
 	}
 
 	for _, tt := range tests {
@@ -511,6 +539,102 @@ func TestScan_EnvLeakDetection_PWDNotBlocked(t *testing.T) {
 		t.Errorf("PWD value in URL should not be blocked, got: scanner=%s reason=%s",
 			result.Scanner, result.Reason)
 	}
+}
+
+func TestScan_EnvLeakDetection_TZAndNoProxyNotBlocked(t *testing.T) {
+	realSecret := syntheticEnvSecret()
+	// The proxy password must differ from realSecret so the HTTPS_PROXY
+	// control fails on its own if proxy URL variables stop being scanned.
+	proxyCred := "http://svc" + ":" + "Pq7wE3rT9yU2" + "iO5pA8sDf6Gh" + "@proxy.vendor.example:8080"
+	if strings.Contains(proxyCred, realSecret) {
+		t.Fatal("proxy control must not reuse the real env secret")
+	}
+
+	clearVars := []string{
+		"TZ", "tz",
+		"NO_PROXY", "no_proxy",
+		"npm_config_noproxy", "NPM_CONFIG_NOPROXY",
+		"HTTP_PROXY", "http_proxy",
+		"HTTPS_PROXY", "https_proxy",
+		"ALL_PROXY", "all_proxy",
+	}
+
+	cases := []struct {
+		name    string
+		envName string
+		value   string
+	}{
+		{name: "TZ exact min length boundary", envName: "TZ", value: "America/New_York"},
+		{name: "NO_PROXY uppercase", envName: "NO_PROXY", value: "localhost,127.0.0.1,::1"},
+		{name: "no_proxy lowercase", envName: "no_proxy", value: "localhost,127.0.0.1,.lower.example"},
+		{name: "npm_config_noproxy", envName: "npm_config_noproxy", value: "localhost,127.0.0.1,.npm.example"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, k := range clearVars {
+				t.Setenv(k, "")
+			}
+			t.Setenv(tc.envName, tc.value)
+			t.Setenv("PIPELOCK_TEST_REAL_ENV_SECRET", realSecret)
+			t.Setenv("HTTPS_PROXY", proxyCred)
+
+			cfg := testConfig()
+			cfg.DLP.ScanEnv = true
+			cfg.DLP.Patterns = nil
+			cfg.FetchProxy.Monitoring.EntropyThreshold = 0
+			s := MustNew(cfg)
+			defer s.Close()
+
+			if textRes := s.ScanTextForDLP(context.Background(), `{"setting":"`+tc.value+`"}`); !textRes.Clean {
+				t.Errorf("%s value in request text must not be flagged, got %+v", tc.envName, textRes.Matches)
+			}
+			if urlRes := s.Scan(context.Background(), "https://api.vendor.example/?v="+tc.value); !urlRes.Allowed {
+				t.Errorf("%s value in URL must not be blocked, got scanner=%s reason=%s", tc.envName, urlRes.Scanner, urlRes.Reason)
+			}
+			for _, redacted := range s.RedactionSecretValues().Env {
+				if redacted == tc.value {
+					t.Errorf("%s value %q must not enter RedactionSecretValues().Env", tc.envName, tc.value)
+				}
+			}
+
+			// Positive controls: genuine env secrets and credential-bearing proxy URLs stay caught.
+			if textRes := s.ScanTextForDLP(context.Background(), "leak "+realSecret); textRes.Clean {
+				t.Error("real env secret in request text must still be flagged")
+			}
+			if urlRes := s.Scan(context.Background(), "https://api.vendor.example/?k="+realSecret); urlRes.Allowed {
+				t.Error("real env secret in URL must still be blocked")
+			}
+			if textRes := s.ScanTextForDLP(context.Background(), "proxy "+proxyCred); textRes.Clean {
+				t.Error("credential-bearing HTTPS_PROXY value must still be flagged")
+			}
+		})
+	}
+
+	t.Run("explicit secrets_file override", func(t *testing.T) {
+		for _, k := range clearVars {
+			t.Setenv(k, "")
+		}
+		tzVal := "America/New_York"
+		t.Setenv("TZ", tzVal)
+
+		secretsPath := filepath.Join(t.TempDir(), "secrets.txt")
+		if err := os.WriteFile(secretsPath, []byte(tzVal+"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		cfg := testConfig()
+		cfg.DLP.ScanEnv = true
+		cfg.DLP.Patterns = nil
+		cfg.DLP.SecretsFile = secretsPath
+		s := MustNew(cfg)
+		defer s.Close()
+
+		res := s.ScanTextForDLP(context.Background(), "tz="+tzVal)
+		if res.Clean || len(res.Matches) != 1 || res.Matches[0].PatternName != "Known Secret Leak" {
+			t.Fatalf("explicit secrets_file entry must still match even when name is skipped, got clean=%v matches=%+v", res.Clean, res.Matches)
+		}
+	})
 }
 
 func TestScan_EnvLeakDetection_GenericMessage(t *testing.T) {
