@@ -707,6 +707,33 @@ class TestTestNameSplit(unittest.TestCase):
                 path.write_text(text, encoding="utf-8")
             self.assertEqual(ci_test_packages.go_tool_dirs(root), ({"lib"}, {"own"}))
 
+    def test_unreadable_toolchain_module_is_not_scanned(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            src = root / "go/src/go.mod"
+            src.parent.mkdir(parents=True)
+            src.write_text("module std\n", encoding="utf-8")
+            tool = root / "go/src/cmd/go/run.go"
+            tool.parent.mkdir(parents=True)
+            tool.write_text(
+                'package main\nimport "os/exec"\nfunc B() { _ = exec.Command("go", "build") }\n',
+                encoding="utf-8",
+            )
+            os.chmod(src, 0)
+            try:
+                with self.assertRaises(OSError):
+                    ci_test_packages.go_tool_dirs(root)
+            finally:
+                os.chmod(src, 0o600)
+            (root / "go/pkg/tool").mkdir(parents=True)
+            (root / "go/bin").mkdir(parents=True)
+            (root / "go/bin/go").write_text("#!/bin/sh\n", encoding="utf-8")
+            os.chmod(src, 0)
+            try:
+                self.assertEqual(ci_test_packages.go_tool_dirs(root), (set(), set()))
+            finally:
+                os.chmod(src, 0o600)
+
     def test_test_files_that_start_other_programs_run_fresh(self) -> None:
         reads = ci_test_packages.runs_external_program
         # A program reading repository files outside the test process.

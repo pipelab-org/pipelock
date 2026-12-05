@@ -213,6 +213,80 @@ func TestWalkGoFilesRelativeRootAndEnvVars(t *testing.T) {
 	}
 }
 
+func TestWalkGoFilesUnreadableModulePathFailsClosed(t *testing.T) {
+	const broken = "package p\nfunc broken( {\n"
+	writeUnreadable := func(t *testing.T, base, rel, content string) {
+		t.Helper()
+		writeFixtureFile(t, base, rel, content)
+		full := filepath.Join(base, filepath.FromSlash(rel))
+		if err := os.Chmod(full, 0); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(full, 0o600) })
+	}
+
+	t.Run("nested module path", func(t *testing.T) {
+		repo := t.TempDir()
+		writeFixtureFile(t, repo, "go.mod", "module example.com/project\n\ngo 1.26\n")
+		writeFixtureFile(t, repo, "internal/proxy/forward.go", "package proxy\n")
+		writeUnreadable(t, repo, "sdk/sub/go.mod", "module example.com/project/sdk/sub\n\ngo 1.26\n")
+		writeFixtureFile(t, repo, "sdk/sub/broken.go", broken)
+
+		err := WalkGoFiles(repo, Options{EnvSkipDirs: []string{}}, func(GoFile) error { return nil })
+		if err == nil || !strings.Contains(err.Error(), "sdk/sub/go.mod") {
+			t.Fatalf("got err %v, want an error naming sdk/sub/go.mod", err)
+		}
+	})
+
+	t.Run("root module path", func(t *testing.T) {
+		repo := t.TempDir()
+		writeUnreadable(t, repo, "go.mod", "module example.com/project\n\ngo 1.26\n")
+		writeFixtureFile(t, repo, "sdk/sub/go.mod", "module example.com/project/sdk/sub\n\ngo 1.26\n")
+		writeFixtureFile(t, repo, "sdk/sub/broken.go", broken)
+
+		err := WalkGoFiles(repo, Options{EnvSkipDirs: []string{}}, func(GoFile) error { return nil })
+		if err == nil || !strings.Contains(err.Error(), "go.mod") {
+			t.Fatalf("got err %v, want an error naming go.mod", err)
+		}
+	})
+
+	t.Run("toolchain src module without another marker", func(t *testing.T) {
+		repo := t.TempDir()
+		writeFixtureFile(t, repo, "go.mod", "module example.com/project\n\ngo 1.26\n")
+		writeFixtureFile(t, repo, "internal/proxy/forward.go", "package proxy\n")
+		writeUnreadable(t, repo, "go/src/go.mod", "module std\n\ngo 1.27\n")
+		writeFixtureFile(t, repo, "go/test/bad.go", broken)
+
+		var seen []string
+		err := WalkGoFiles(repo, Options{EnvSkipDirs: []string{}}, func(f GoFile) error {
+			seen = append(seen, f.Rel)
+			return nil
+		})
+		if err == nil || !strings.Contains(err.Error(), "go/src/go.mod") {
+			t.Fatalf("got err %v, seen %v, want an error naming go/src/go.mod", err, seen)
+		}
+		if slices.Contains(seen, "go/test/bad.go") {
+			t.Fatalf("toolchain sibling was scanned: %v", seen)
+		}
+	})
+
+	t.Run("unreadable src module still skips when another marker matches", func(t *testing.T) {
+		repo := t.TempDir()
+		writeFixtureFile(t, repo, "go.mod", "module example.com/project\n\ngo 1.26\n")
+		writeFixtureFile(t, repo, "internal/proxy/forward.go", "package proxy\n")
+		writeUnreadable(t, repo, "go/src/go.mod", "module std\n\ngo 1.27\n")
+		writeFixtureFile(t, repo, "go/pkg/tool/linux_amd64/compile", "")
+		writeFixtureFile(t, repo, "go/bin/go", "#!/bin/sh\n")
+		writeFixtureFile(t, repo, "go/test/bad.go", broken)
+
+		got := collectRels(t, repo, Options{EnvSkipDirs: []string{}})
+		want := []string{"internal/proxy/forward.go"}
+		if !slices.Equal(got, want) {
+			t.Fatalf("got %v, want %v", got, want)
+		}
+	})
+}
+
 func TestWalkGoFilesErrors(t *testing.T) {
 	t.Run("missing root returns error", func(t *testing.T) {
 		err := WalkGoFiles(filepath.Join(t.TempDir(), "does-not-exist"), Options{EnvSkipDirs: []string{}}, func(GoFile) error {

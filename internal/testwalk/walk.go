@@ -17,6 +17,9 @@
 // N >= 2). That preserves coverage for first-party sub-modules that can share
 // internal/ visibility with the root module while skipping module caches,
 // stray repository clones, Go stdlib trees, and standalone helper modules.
+// A module file or toolchain VERSION that exists but cannot be read fails
+// the walk. It is not treated as absent, and it is not a reason to skip
+// the directory, unless another toolchain marker already identifies it.
 package testwalk
 
 import (
@@ -76,7 +79,10 @@ func WalkGoFiles(root string, opts Options, fn func(GoFile) error) error {
 		envDirs = GoEnvSkipDirs()
 	}
 	skipInfos := statExistingDirs(envDirs)
-	rootModule := readModulePath(walkRoot, "go.mod")
+	rootModule, err := readModulePath(walkRoot, "go.mod")
+	if err != nil {
+		return err
+	}
 
 	return filepath.WalkDir(cleanRoot, func(path string, entry fs.DirEntry, walkErr error) error {
 		if walkErr != nil {
@@ -91,7 +97,11 @@ func WalkGoFiles(root string, opts Options, fn func(GoFile) error) error {
 			if rel == "." {
 				return nil
 			}
-			if shouldSkipDir(walkRoot, relOS, rel, entry, rootModule, opts, skipInfos) {
+			skip, err := shouldSkipDir(walkRoot, relOS, rel, entry, rootModule, opts, skipInfos)
+			if err != nil {
+				return err
+			}
+			if skip {
 				return filepath.SkipDir
 			}
 			return nil
@@ -154,56 +164,86 @@ func shouldSkipDir(
 	rootModule string,
 	opts Options,
 	skipInfos []os.FileInfo,
-) bool {
+) (bool, error) {
 	name := entry.Name()
 	if strings.HasPrefix(name, ".") || strings.HasPrefix(name, "_") ||
 		name == "testdata" || name == "vendor" || name == "node_modules" {
-		return true
+		return true, nil
 	}
 	if opts.SkipDir != nil && opts.SkipDir(rel) {
-		return true
+		return true, nil
 	}
 	if len(skipInfos) > 0 {
 		if info, err := entry.Info(); err == nil {
 			if slices.ContainsFunc(skipInfos, func(skip os.FileInfo) bool {
 				return os.SameFile(info, skip)
 			}) {
-				return true
+				return true, nil
 			}
 		}
 	}
 	if isRegularFileInRoot(walkRoot, filepath.Join(relOS, "go.mod")) {
 		if opts.MainModuleOnly {
-			return true
+			return true, nil
 		}
-		subModule := readModulePath(walkRoot, filepath.Join(relOS, "go.mod"))
+		subModule, err := readModulePath(walkRoot, filepath.Join(relOS, "go.mod"))
+		if err != nil {
+			return false, err
+		}
 		if !isNestedFirstPartySubmodule(rootModule, rel, subModule) {
-			return true
+			return true, nil
 		}
 	}
 	return isGoToolchainRoot(walkRoot, relOS)
 }
 
-func isGoToolchainRoot(walkRoot *os.Root, relOS string) bool {
-	if readModulePath(walkRoot, filepath.Join(relOS, "src", "go.mod")) == "std" {
-		return true
+func isGoToolchainRoot(walkRoot *os.Root, relOS string) (bool, error) {
+	module, err := readModulePath(walkRoot, filepath.Join(relOS, "src", "go.mod"))
+	if err == nil && module == "std" {
+		return true, nil
 	}
-	if !isDirInRoot(walkRoot, filepath.Join(relOS, "pkg", "tool")) {
-		return false
+	marked, markErr := toolchainFileMarkers(walkRoot, relOS)
+	if marked {
+		return true, nil
 	}
-	return isGoVersionFile(walkRoot, filepath.Join(relOS, "VERSION")) ||
-		isRegularFileInRoot(walkRoot, filepath.Join(relOS, "go.env")) ||
-		isRegularFileInRoot(walkRoot, filepath.Join(relOS, "bin", "go")) ||
-		isRegularFileInRoot(walkRoot, filepath.Join(relOS, "bin", "go.exe"))
+	if err != nil {
+		return false, err
+	}
+	if markErr != nil {
+		return false, markErr
+	}
+	return false, nil
 }
 
-func readModulePath(walkRoot *os.Root, relOS string) string {
+// toolchainFileMarkers reports whether relOS has the cmd/go pkg/tool layout
+// paired with a toolchain marker. A VERSION file that exists but cannot be
+// read is an error only when no other marker identifies the tree.
+func toolchainFileMarkers(walkRoot *os.Root, relOS string) (bool, error) {
+	if !isDirInRoot(walkRoot, filepath.Join(relOS, "pkg", "tool")) {
+		return false, nil
+	}
+	version, err := isGoVersionFile(walkRoot, filepath.Join(relOS, "VERSION"))
+	if version {
+		return true, nil
+	}
+	if isRegularFileInRoot(walkRoot, filepath.Join(relOS, "go.env")) ||
+		isRegularFileInRoot(walkRoot, filepath.Join(relOS, "bin", "go")) ||
+		isRegularFileInRoot(walkRoot, filepath.Join(relOS, "bin", "go.exe")) {
+		return true, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return false, nil
+}
+
+func readModulePath(walkRoot *os.Root, relOS string) (string, error) {
 	if !isRegularFileInRoot(walkRoot, relOS) {
-		return ""
+		return "", nil
 	}
 	raw, err := walkRoot.ReadFile(relOS)
 	if err != nil {
-		return ""
+		return "", fmt.Errorf("read module path %s: %w", filepath.ToSlash(relOS), err)
 	}
 	for line := range strings.SplitSeq(string(raw), "\n") {
 		line, _, _ = strings.Cut(line, "//")
@@ -213,11 +253,11 @@ func readModulePath(walkRoot *os.Root, relOS string) string {
 		}
 		fields := strings.Fields(line)
 		if len(fields) == 2 && fields[0] == "module" {
-			return strings.Trim(fields[1], `"`)
+			return strings.Trim(fields[1], `"`), nil
 		}
-		return ""
+		return "", nil
 	}
-	return ""
+	return "", nil
 }
 
 func isNestedFirstPartySubmodule(rootModule, rel, subModule string) bool {
@@ -240,17 +280,17 @@ func isMajorVersionNumber(s string) bool {
 	return err == nil && n >= 2
 }
 
-func isGoVersionFile(walkRoot *os.Root, relOS string) bool {
+func isGoVersionFile(walkRoot *os.Root, relOS string) (bool, error) {
 	if !isRegularFileInRoot(walkRoot, relOS) {
-		return false
+		return false, nil
 	}
 	raw, err := walkRoot.ReadFile(relOS)
 	if err != nil {
-		return false
+		return false, fmt.Errorf("read toolchain version %s: %w", filepath.ToSlash(relOS), err)
 	}
 	firstLine, _, _ := strings.Cut(string(raw), "\n")
 	firstLine = strings.TrimSpace(firstLine)
-	return strings.HasPrefix(firstLine, "go1.") || strings.HasPrefix(firstLine, "devel ")
+	return strings.HasPrefix(firstLine, "go1.") || strings.HasPrefix(firstLine, "devel "), nil
 }
 
 func isRegularFileInRoot(walkRoot *os.Root, relOS string) bool {

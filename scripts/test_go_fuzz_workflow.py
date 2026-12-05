@@ -225,6 +225,34 @@ class NativeFuzzWorkflowTest(unittest.TestCase):
             with self.assertRaisesRegex(AssertionError, "FuzzUnlisted"):
                 runner.check_targets(root, manifest)
 
+    def test_unreadable_toolchain_module_is_not_treated_as_project_source(self):
+        runner = load_runner()
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "go.mod").write_text("module example.com/project\n\ngo 1.26\n")
+            (root / "internal/a").mkdir(parents=True)
+            (root / "internal/a/a_test.go").write_text("package a\nfunc FuzzReal(f *testing.F) {}\n")
+            src_mod = root / "go/src/go.mod"
+            src_mod.parent.mkdir(parents=True)
+            src_mod.write_text("module std\n")
+            (root / "go/test").mkdir()
+            (root / "go/test/bad_test.go").write_text("package bad\nfunc FuzzStdlib(f *testing.F) {}\n")
+            os.chmod(src_mod, 0)
+            manifest = {"include": [{"package": "./internal/a", "target": "FuzzReal"}]}
+            try:
+                with self.assertRaises(OSError):
+                    runner.check_targets(root, manifest)
+            finally:
+                os.chmod(src_mod, 0o600)
+            (root / "go/pkg/tool/linux_amd64").mkdir(parents=True)
+            (root / "go/bin").mkdir()
+            (root / "go/bin/go").write_text("#!/bin/sh\n")
+            os.chmod(src_mod, 0)
+            try:
+                runner.check_targets(root, manifest)
+            finally:
+                os.chmod(src_mod, 0o600)
+
 
 if __name__ == "__main__":
     unittest.main()

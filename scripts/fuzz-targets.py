@@ -24,10 +24,9 @@ FUZZ_EXECUTIONS = re.compile(r"(?m)^fuzz: elapsed: [^,\n]+, execs: [1-9][0-9]* "
 def _read_module_path(go_mod: Path) -> str:
     if not go_mod.is_file():
         return ""
-    try:
-        text = go_mod.read_text(encoding="utf-8", errors="replace")
-    except OSError:
-        return ""
+    # Permission and I/O failures stay errors. An unreadable module path is
+    # not an empty path, or a toolchain tree would be scanned as project source.
+    text = go_mod.read_text(encoding="utf-8", errors="replace")
     for line in text.splitlines():
         line = line.split("//", 1)[0].strip()
         if not line:
@@ -39,24 +38,49 @@ def _read_module_path(go_mod: Path) -> str:
     return ""
 
 
-def _is_go_toolchain_root(path: Path) -> bool:
-    if _read_module_path(path / "src" / "go.mod") == "std":
-        return True
+def _toolchain_file_markers(path: Path) -> bool:
+    """True when pkg/tool is paired with a readable toolchain marker.
+
+    An unreadable VERSION is ignored when go.env or bin/go already identifies
+    the tree. It is an error when it is the only marker.
+    """
     if not (path / "pkg" / "tool").is_dir():
         return False
     version = path / "VERSION"
+    version_error = None
     if version.is_file():
         try:
-            first = version.read_text(encoding="utf-8", errors="replace").splitlines()[0].strip()
+            lines = version.read_text(encoding="utf-8", errors="replace").splitlines()
+            first = lines[0].strip() if lines else ""
             if first.startswith(("go1.", "devel ")):
                 return True
-        except (OSError, IndexError):
-            pass
-    return (
+        except OSError as err:
+            version_error = err
+    if (
         (path / "go.env").is_file()
         or (path / "bin" / "go").is_file()
         or (path / "bin" / "go.exe").is_file()
-    )
+    ):
+        return True
+    if version_error is not None:
+        raise version_error
+    return False
+
+
+def _is_go_toolchain_root(path: Path) -> bool:
+    go_mod = path / "src" / "go.mod"
+    try:
+        module = _read_module_path(go_mod)
+    except OSError:
+        module = None
+    else:
+        if module == "std":
+            return True
+    if _toolchain_file_markers(path):
+        return True
+    if module is None:
+        raise OSError(f"cannot read {go_mod}")
+    return False
 
 
 def _go_env_skip_dirs() -> list[Path]:
