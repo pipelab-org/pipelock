@@ -9,6 +9,7 @@ import (
 	"net/url"
 	"path"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -711,16 +712,6 @@ func (w *cwWalker) walkCommand(cmd syntax.Command, pipedFrom []cwWordVal, depth 
 		}
 	default:
 		w.partial = true
-		syntax.Walk(cmd, func(n syntax.Node) bool {
-			if n == cmd {
-				return true
-			}
-			if s, ok := n.(*syntax.Stmt); ok {
-				w.walkStmt(s, nil, depth+1)
-				return false
-			}
-			return true
-		})
 	}
 }
 
@@ -883,15 +874,6 @@ func (w *cwWalker) walkFuncDecl(fd *syntax.FuncDecl, depth int) {
 		w.funcs[fd.Name.Value] = true
 		w.funcs[cwCommandName(fd.Name.Value)] = true
 	}
-	for _, n := range fd.Names {
-		if n != nil {
-			w.funcs[n.Value] = true
-			w.funcs[cwCommandName(n.Value)] = true
-		}
-	}
-	for _, arg := range fd.Args {
-		w.walkWordSubsts(arg, depth)
-	}
 	if fd.Body != nil {
 		saved := w.cwd
 		w.walkStmt(fd.Body, nil, depth)
@@ -943,12 +925,6 @@ func (w *cwWalker) walkArithm(expr syntax.ArithmExpr, depth int) {
 		w.walkArithm(e.X, depth)
 	case *syntax.ParenArithm:
 		w.walkArithm(e.X, depth)
-	case *syntax.FlagsArithm:
-		w.walkArithm(e.X, depth)
-	case *syntax.CallArithm:
-		for _, a := range e.Args {
-			w.walkArithm(a, depth)
-		}
 	case *syntax.Word:
 		w.walkWordSubsts(e, depth)
 	}
@@ -1093,14 +1069,8 @@ func (w *cwWalker) walkParamExpNested(pe *syntax.ParamExp, depth int) {
 	if pe == nil {
 		return
 	}
-	if pe.NestedParam != nil {
-		w.walkWordPartSubsts(pe.NestedParam, depth)
-	}
 	if pe.Index != nil {
 		w.walkArithm(pe.Index, depth)
-	}
-	for _, sub := range pe.Subscripts {
-		w.walkArithm(sub, depth)
 	}
 	if pe.Slice != nil {
 		w.walkArithm(pe.Slice.Offset, depth)
@@ -1929,7 +1899,7 @@ func (w *cwWalker) dispatchCommand(name string, wordVals, argVals []cwWordVal, a
 		w.markDynamicWriterArgs(argVals)
 		return true
 	case "tee", "sponge":
-		w.operandsAfterOptions(args, "", nil, false)
+		w.operandsAfterOptions(args, "", nil)
 		w.markDynamicWriterArgs(argVals)
 		return true
 	case "dd":
@@ -2052,7 +2022,7 @@ func (w *cwWalker) dispatchCommand(name string, wordVals, argVals []cwWordVal, a
 		w.unknownWords(argVals)
 		return true
 	case "ed", "ex":
-		w.operandsAfterOptions(args, "", nil, false)
+		w.operandsAfterOptions(args, "", nil)
 		w.markDynamicWriterArgs(argVals)
 		return true
 	case "vi", "vim", "nvim", "nano", "emacs", "code", "python", "python2", "python3", "node", "nodejs", "deno", "bun", "php", "lua", "osascript", "pwsh", "make", "npm", "npx", "pnpm", "yarn", "go", "cargo", "docker", "podman", "kubectl", "ssh", "crontab", "systemctl", "launchctl":
@@ -2317,7 +2287,7 @@ func (w *cwWalker) unwrapWords(wordVals []cwWordVal, pipedFrom []string, depth i
 		// Preserve dynamic flags for suffix slices of argVals when rest is a
 		// suffix of args.
 		offset := len(args) - len(rest)
-		if offset >= 0 && offset <= len(argVals) && slicesEqualStrings(args[offset:], rest) {
+		if offset >= 0 && offset <= len(argVals) && slices.Equal(args[offset:], rest) {
 			return argVals[offset:]
 		}
 		out := make([]cwWordVal, len(rest))
@@ -2511,18 +2481,6 @@ func (w *cwWalker) unwrapIP(argVals []cwWordVal, args []string) ([]cwWordVal, bo
 		}
 	}
 	return nil, false
-}
-
-func slicesEqualStrings(a, b []string) bool {
-	if len(a) != len(b) {
-		return false
-	}
-	for i := range a {
-		if a[i] != b[i] {
-			return false
-		}
-	}
-	return true
 }
 
 func (w *cwWalker) xargs(args, pipedFrom []string, depth int) ([]string, bool) {
@@ -3046,13 +3004,9 @@ func (w *cwWalker) modeLike(name string, args []string) {
 	}
 }
 
-func (w *cwWalker) operandsAfterOptions(args []string, shortValues string, longValues []string, tree bool) {
+func (w *cwWalker) operandsAfterOptions(args []string, shortValues string, longValues []string) {
 	for _, op := range plainOperands(args, shortValues, longValues) {
-		if tree {
-			w.writeTree(op)
-		} else {
-			w.write(op)
-		}
+		w.write(op)
 	}
 }
 

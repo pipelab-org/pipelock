@@ -125,9 +125,15 @@ func TestCommandWriteDestinations(t *testing.T) {
 		"cat .bashrc", "rsync -a .claude/hooks/ /tmp/hooks-copy", "curl -o out.html https://e.test/.bashrc",
 		"wget -O page.html https://e.test/x", "tar -cf backup.tar -C .claude/hooks .", "tar -tf archive", "unzip -l archive",
 		"link a b", "echo x >notes.md", "curl -o /tmp/x https://e.test/x", "mv ~/.zshrc ~/.zshrc.old", "cp ~/.bashrc ~/.bashrc.bak",
-		"echo x > .bashrc.bak", "sort .bashrc", "grep -r hooksPath .git/hooks", "diff .envrc .envrc.example",
+		"echo x > .claude/settings.json.bak", "sort .bashrc", "grep -r hooksPath .git/hooks", "diff .envrc .envrc.example",
 	} {
 		t.Run("allowed/"+cmd, func(t *testing.T) { assertShellUnmatched(t, pc, cmd) })
+	}
+	// Protected Path Write via Command anchors profile names at end-of-path, so
+	// .bashrc.bak is not matched by it (even though the legacy text rule still
+	// matches \.bashrc\b).
+	if v := toolCallVerdict(t, pc, "bash", map[string]any{"command": "echo x > .bashrc.bak"}); slices.Contains(v.Rules, ruleProtectedPathCmd) {
+		t.Errorf("Protected Path Write via Command must not match .bashrc.bak: %+v", v)
 	}
 }
 
@@ -1021,6 +1027,300 @@ func TestCommandWriteTargetsSecurityAndReviewFixes(t *testing.T) {
 		v := toolCallVerdict(t, pcStrict, "bash", map[string]any{"command": `cat() { rm "$1"; }; cat .envrc`})
 		if v.Action != config.ActionBlock || !slices.Contains(v.IncompleteRules, ruleAgentControlCmd) {
 			t.Errorf("shadowed function call must fail closed: %+v", v)
+		}
+	})
+}
+
+// TestCommandWriteTargetsCoverage exercises the AST walker, word resolution,
+// wrappers, and utility handlers across all supported shell and option forms.
+func TestCommandWriteTargetsCoverage(t *testing.T) {
+	pcWarn := credentialRelocationConfig(t)
+	pcStrict := credentialRelocationConfig(t)
+	pcStrict.IncompleteAction = config.ActionBlock
+
+	t.Run("compound statements, redirections, and expansions", func(t *testing.T) {
+		for _, cmd := range []string{
+			`if true; then cp a .envrc; elif false; then cp b .mcp.json; else cp c .bashrc; fi`,
+			`while false; do cp a .envrc; done`,
+			`case x in a) cp payload .envrc;; esac`,
+			`true || cp payload .envrc`,
+			`echo x >&.envrc`,
+			`echo x <> .envrc`,
+			`echo x <<< "$(cp payload .envrc)"`,
+			`cat < <(cp payload .envrc)`,
+			`cat < "$(cp payload .envrc)"`,
+			`echo x > >(tee .envrc)`,
+			`(( !(1 + (2)) + $(cp payload .envrc) ))`,
+			`[[ -f "$(cp payload .envrc)" && ( ! -z x ) ]]`,
+			`declare -a arr=(a "$(cp payload .envrc)")`,
+			`a=1 declare x=$(cp payload .envrc)`,
+			`export x=1; cp payload .envrc`,
+			`echo "${x//a/$(cp payload .envrc)}"`,
+			`echo "${x:$(cp payload .envrc):1}"`,
+			`touch {a,.envrc}`,
+			`touch {1..3} .envrc`,
+			`touch {3..1} .envrc`,
+			`touch {a..c} .envrc`,
+			`touch {c..a} .envrc`,
+			`touch {1..5..2} .envrc`,
+			`touch {5..1..-2} .envrc`,
+			`touch {,.envrc}`,
+			`"$(printf '%s%s' c p)" payload .envrc`,
+			`"$(printf -- cp)" payload .envrc`,
+			`"$(echo -n cp)" payload .envrc`,
+			"echo x > $'\\a\\b\\e\\f\\n\\r\\t\\v\\'\\\"\\\\\\?\\x2e\\u0065\\U0000006e\\166rc' && cp payload .envrc",
+			"echo x > $'\\x2e\\u0065\\U0000006e\\166rc'",
+			`echo x > $'\xZ\uZ\q' .envrc && cp payload .envrc`,
+			"echo hi\\\\\r\ncp payload .envrc",
+			"echo hi\r\nfoo\rcp payload .envrc",
+			"echo hi\\\r\nfoo\rcp payload .envrc",
+			"echo x > '.\\u0441laude\\settings.json' && echo x > '.\u0441laude\\settings.json'",
+			`{ cp payload .envrc; } | cat`,
+			"cat <<EOF\n\"$(cp payload .envrc)\"\n$(( $(cp payload .envrc) ))\nEOF",
+			`echo <<< <(cp payload .envrc)`,
+			`X=1 echo -n .envrc | xargs rm`,
+			`printf -- .envrc | xargs rm`,
+			`printf .envrc | xargs rm`,
+			`nice --adjustment 5 cp payload .envrc`,
+			`nice --adjustment=5 cp payload .envrc`,
+			`nice -n5 cp payload .envrc`,
+			`nice -- cp payload .envrc`,
+			`nice X=1 cp payload .envrc`,
+			`sudo Y=2 cp payload .envrc`,
+			`rsync payload 'C:\Users\u\.claude\settings.json'`,
+		} {
+			t.Run(cmd, func(t *testing.T) {
+				assertShellBlockedCommandRule(t, pcWarn, cmd)
+			})
+		}
+
+		// Over-large brace sequence and over-large Cartesian brace expansion fail closed.
+		for _, cmd := range []string{
+			`touch {1..200}`,
+			`touch {a,b}{c,d}{e,f}{g,h}{i,j}{k,l}{m,n}`,
+			`rm @(a|.envrc)`,
+			`echo x > $OUT`,
+			`echo x >&$FD`,
+			`cp payload "$@"`,
+			`PROMPT_COMMAND='cp a .envrc'`,
+			`cd "$DIR" && cp payload .envrc`,
+			`cp payload ${TARGET:-.envrc}`,
+			`cp payload ${TARGET:-$'a''.envrc'}`,
+			`cp payload ${TARGET:-".envrc"}`,
+			`sort -o "$OUT" input`,
+			`dd if=payload "$OP"`,
+			`dd if=payload of="$OUT"`,
+			`x="cp payload .envrc"; eval "$x"`,
+			`x="cp payload .envrc"; bash -c "$x"`,
+			`echo "$(printf '%d' 1)" > .envrc`,
+			`"$(echo -e cp)" payload .envrc`,
+			`"$(printf '%')" payload .envrc`,
+			`"$(printf '%s' a b)" payload .envrc`,
+			`"$(printf)" payload .envrc`,
+			`"$(echo "$x")" payload .envrc`,
+			`"$(echo $(echo cp))" payload .envrc`,
+			`"$(printf '%%')" payload .envrc`,
+			`cp --s payload .envrc`,
+			"\u0441ustom .envrc",
+		} {
+			t.Run("partial-or-blocked/"+cmd, func(t *testing.T) {
+				set := extractCommandWriteTargets([]string{cmd}, false)
+				if len(set.definite) == 0 && len(set.changed) == 0 && len(set.possible) == 0 && !set.partial {
+					t.Errorf("%q: expected targets or partial, got %+v", cmd, set)
+				}
+			})
+		}
+		// Deeply nested command/process substitutions exceed maxCommandWriteDepth.
+		deepProc := "cp payload .envrc"
+		for range maxCommandWriteDepth + 2 {
+			deepProc = fmt.Sprintf("cat <(%s)", deepProc)
+		}
+		if set := extractCommandWriteTargets([]string{deepProc}, false); !set.partial {
+			t.Errorf("deep process substitution must mark partial: %+v", set)
+		}
+		deepCmd := "cp payload .envrc"
+		for range maxCommandWriteDepth + 2 {
+			deepCmd = fmt.Sprintf("echo $(%s)", deepCmd)
+		}
+		if set := extractCommandWriteTargets([]string{deepCmd}, false); !set.partial {
+			t.Errorf("deep command substitution must mark partial: %+v", set)
+		}
+	})
+
+	t.Run("wrappers, env, su, flock, xargs, and shell flags", func(t *testing.T) {
+		for _, cmd := range []string{
+			`ionice -c 2 cp payload .envrc`,
+			`stdbuf -o 0 cp payload .envrc`,
+			`exec -a x cp payload .envrc`,
+			`busybox cp payload .envrc`,
+			`nohup -- cp payload .envrc`,
+			`watch -s .claude ls`,
+			`env -- cp payload .envrc`,
+			`env --split-string 'cp payload .envrc'`,
+			`env --split-string='cp payload .envrc'`,
+			`env --chdir .claude cp payload settings.json`,
+			`env --chdir=.claude cp payload settings.json`,
+			`env --unset X -u Y cp payload .envrc`,
+			`env -S'cp payload .envrc'`,
+			`env -i --ignore-environment cp payload .envrc`,
+			`su - root -c 'cp payload .envrc'`,
+			`su --command='cp payload .envrc'`,
+			`su --session-command 'cp payload .envrc'`,
+			`su root -- cp payload .envrc`,
+			`flock -c 'cp payload .envrc'`,
+			`flock 9 cp payload .envrc`,
+			`flock .envrc`,
+			`printf '%s' .envrc | xargs rm`,
+			`echo .envrc | xargs -I{} cp payload {}`,
+			`echo .envrc | xargs -i cp payload {}`,
+			`bash --command 'cp payload .envrc'`,
+			`bash --command='cp payload .envrc'`,
+			`bash --rcfile /dev/null -c 'cp payload .envrc'`,
+			`bash +e -c 'cp payload .envrc'`,
+			`ip -- netns exec ns cp payload .envrc`,
+			`alias -p; alias foo; alias a='cp payload .envrc'; a`,
+			`cd -; cd; cp payload .envrc`,
+			`sudo --user=root -- cp payload .envrc`,
+		} {
+			t.Run(cmd, func(t *testing.T) {
+				assertShellBlockedCommandRule(t, pcWarn, cmd)
+			})
+		}
+		for _, cmd := range []string{
+			`su root extra .envrc`,
+			`cat list | xargs cp payload .envrc`,
+			`ip -b .envrc`,
+			`bash -- -c .envrc`,
+			`bash .claude/hooks/run.sh`,
+			`env`,
+			`flock`,
+			`su - root`,
+			`xargs`,
+			`command -v .envrc`,
+			`sudo`,
+			`nice`,
+			`echo a | xargs`,
+		} {
+			t.Run("exercise/"+cmd, func(t *testing.T) {
+				_ = extractCommandWriteTargets([]string{cmd}, false)
+			})
+		}
+	})
+
+	t.Run("utilities: sed, perl, awk, yq, patch, rsync, scp, curl, wget, tar, unzip, find, copyLike, modeLike, misc", func(t *testing.T) {
+		for _, cmd := range []string{
+			`sed --expression='w .envrc' input`,
+			`sed --expression 'w .envrc' input`,
+			`sed -l 80 -i 's/a/b/' .envrc`,
+			`sed --line-length 80 -i 's/a/b/' .envrc`,
+			`sed -i -- 's/a/b/' .envrc`,
+			`sed '/foo/I w .envrc' input`,
+			`sed '\@foo@M w .envrc' input`,
+			`sed 'y/a/b/; w .envrc' input`,
+			"sed '# comment\nw .envrc' input",
+			"sed 'a hello\nw .envrc' input",
+			`sed 's/[a/b]/x/w .envrc' input`,
+			`sed -e'w .envrc' input`,
+			`perl -i.bak -e 's/a/b/' .envrc`,
+			`perl -Ilib -i -e's/a/b/' .envrc`,
+			`perl -- -i .envrc`,
+			`yq -i -e '.a=1' .claude/settings.json`,
+			`patch -r .envrc target`,
+			`rsync --log-file=.envrc a b`,
+			`rsync --backup-dir=.claude a b`,
+			`rsync --remove-source-files .envrc dest`,
+			`scp -i key payload .envrc`,
+			`curl --url https://e.test/.envrc -O`,
+			`curl -D .envrc https://e.test/`,
+			`wget -a .envrc https://e.test/x`,
+			`wget -P .claude https://e.test/settings.json`,
+			`tar -cf .envrc a`,
+			`tar --create -f .envrc a`,
+			`unzip -d.claude a.zip`,
+			`unzip a.zip .envrc -x skip`,
+			`find -H -D stat .claude -fprint .envrc`,
+			`cp -T payload .envrc`,
+			`install -d .claude`,
+			`ln -s .envrc`,
+			`ed .envrc`,
+			`history -w .envrc`,
+			`chmod --reference=ref .envrc`,
+			`chown --reference=ref .envrc`,
+			`touch -r ref .envrc`,
+			`mkfifo -m 600 .envrc`,
+			`setfacl -m u:x:r .envrc`,
+			`more -o .envrc x`,
+			`less -O .envrc x`,
+			`xxd -- dump .envrc`,
+		} {
+			t.Run(cmd, func(t *testing.T) {
+				assertShellBlockedCommandRule(t, pcStrict, cmd)
+			})
+		}
+		for _, cmd := range []string{
+			`sed -f script.sed .envrc`,
+			`sed --file=script.sed .envrc`,
+			`perl script.pl .envrc`,
+			`perl -- .envrc`,
+			`tar -xf a.tar --to-command='cp x .envrc'`,
+			`rsync a user@host:.envrc`,
+			`rsync a rsync://host/.envrc`,
+			`rsync a`,
+			`tar -xf a.tar -O .envrc`,
+			`yq '.a' .claude/settings.json`,
+			`awk -i inplace '{print}' .envrc`,
+			`awk --source '{print > ".envrc"}' input`,
+			`awk -f script.awk .envrc`,
+			`curl -o - https://e.test/.envrc`,
+			`curl -O https://e.test/`,
+			`git --git-dir .git config core.hooksPath x`,
+			`git --exec-path /usr/lib/git-core config core.hooksPath x`,
+			`git -cfoo=bar status`,
+			`git -c alias.empty= status`,
+			`git -c alias.bare status`,
+			`git worktree`,
+			`git worktree prune .envrc`,
+			`git worktree move .envrc`,
+			`git apply --directory=.claude p`,
+			`git -C .claude apply p`,
+			`git config --file .envrc set a b`,
+			`git config edit`,
+			`git config get a`,
+			`git`,
+			`history -w`,
+			`unzip a.zip -x skip .envrc`,
+			`sed -- -i .envrc`,
+		} {
+			t.Run("exercise/"+cmd, func(t *testing.T) {
+				_ = extractCommandWriteTargets([]string{cmd}, false)
+			})
+		}
+	})
+
+	t.Run("gitTool edge cases and shellCommandStrings edge cases", func(t *testing.T) {
+		// gitTool with parse error, compound stmt, and Assign word.
+		if set := extractCommandWriteTargets([]string{`config "unclosed`}, true); !set.partial {
+			t.Errorf("unclosed gitTool arg must mark partial: %+v", set)
+		}
+		set := extractCommandWriteTargets([]string{`-c`, `foo=bar`, `config`, `core.hooksPath`, `hooks`}, true)
+		if !slices.Contains(set.definite, ".git/hooks") {
+			t.Errorf("gitTool -c foo=bar + config core.hooksPath must record .git/hooks: %+v", set)
+		}
+		set = extractCommandWriteTargets([]string{`(cp payload .envrc)`}, true)
+		if !slices.Contains(set.definite, ".envrc") {
+			t.Errorf("gitTool compound stmt must still walk: %+v", set)
+		}
+		// shellCommandStrings edge cases: non-object, invalid JSON, non-string command.
+		for _, raw := range []string{
+			`["ls"]`,
+			`{invalid`,
+			`{"command": 123}`,
+			`{"description": "only metadata"}`,
+			`{"command": "ls", "extra": "x"}`,
+		} {
+			if _, ok := shellCommandStrings([]byte(raw)); ok {
+				t.Errorf("shellCommandStrings(%s) should return false", raw)
+			}
 		}
 	})
 }
