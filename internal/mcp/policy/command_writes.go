@@ -388,6 +388,14 @@ func (w *cwWalker) addSingle(list *[]string, target string, tree bool) {
 	if w.cwd != "" && !path.IsAbs(target) && !strings.HasPrefix(target, "~") && !strings.HasPrefix(target, "$") && !isWindowsAbs(target) {
 		spellings = append(spellings, path.Join(w.cwd, target))
 	}
+	// A home-relative target follows a HOME the text assigned.
+	for _, home := range w.vars["HOME"] {
+		for _, pre := range []string{"~", "$HOME"} {
+			if rest, ok := strings.CutPrefix(target, pre); ok && (rest == "" || rest[0] == '/') {
+				spellings = append(spellings, path.Join(home, rest))
+			}
+		}
+	}
 	for _, sp := range spellings {
 		*list = append(*list, sp)
 		if tree && sp != "/" {
@@ -573,23 +581,31 @@ func (w *cwWalker) script(s string, depth int) {
 			w.cwd = savedCwd
 		}
 		w.sentinel = view.sentinel
-		p := syntax.NewParser(syntax.Variant(syntax.LangBash))
-		f, err := p.Parse(strings.NewReader(view.src), "")
+		// Walk each statement as soon as it parses, so the commands before a
+		// syntax error keep their definite targets: a broken tail must not
+		// turn a readable write into an incomplete check.
+		var err error
+		for st, perr := range syntax.NewParser(syntax.Variant(syntax.LangBash)).StmtsSeq(strings.NewReader(view.src)) {
+			if perr != nil {
+				err = perr
+				break
+			}
+			w.walkStmt(st, nil, depth)
+		}
 		if err != nil {
 			// Work around mvdan.cc/sh/v3/syntax failing on unquoted `$\<LF>(`
 			// (which bash joins into `$(...)` before command substitution).
 			if strings.Contains(view.src, "$\\\n") {
 				joined := strings.ReplaceAll(view.src, "$\\\n", "$")
 				if f2, err2 := syntax.NewParser(syntax.Variant(syntax.LangBash)).Parse(strings.NewReader(joined), ""); err2 == nil {
+					w.cwd = savedCwd
 					w.walkStmts(f2.Stmts, depth)
 					continue
 				}
 			}
 			// Anything the parser rejects fails closed to partial/possible.
 			w.unreadable(s)
-			continue
 		}
-		w.walkStmts(f.Stmts, depth)
 	}
 }
 
@@ -888,6 +904,14 @@ func (w *cwWalker) walkAssign(a *syntax.Assign, perCommand bool, depth int) {
 		}
 		if !perCommand && name != "" && !v.dynamic && v.val != "" {
 			w.recordVar(name, v.val)
+		}
+		if !perCommand && name == "HOME" && v.dynamic {
+			// A HOME the text sets at run time still moves ~ and $HOME; keep
+			// its written form so home-relative targets read through it.
+			w.recordVar(name, v.val)
+			for _, pv := range v.possibleVals {
+				w.recordVar(name, pv)
+			}
 		}
 	}
 }
@@ -1523,6 +1547,10 @@ func (w *cwWalker) evalParamExp(pe *syntax.ParamExp) (text string, dynamic bool,
 	case isHomeSlash(pe):
 		return "/", false, nil
 	case isSimpleParam(pe, "@") || isSimpleParam(pe, "*"):
+		if known := w.vars["@"]; len(known) > 0 {
+			// Positional parameters the text set with `set --`.
+			return w.restore(printSyntaxNode(pe)), true, known
+		}
 		// Empty positional parameter (e.g. "r$@m" -> "rm"). A standalone "$@"
 		// word is still marked dynamic by resolveWord.
 		return "", false, nil
@@ -1972,6 +2000,25 @@ func quoteArgsForRescan(args []string) []string {
 	return out
 }
 
+// setPositionalArgs returns the words `set` assigns to the positional
+// parameters: those after --, or from the first word that is not an option.
+func setPositionalArgs(args []cwWordVal) []cwWordVal {
+	for i := 0; i < len(args); i++ {
+		a := args[i].val
+		switch {
+		case a == "--" || a == "-":
+			return args[i+1:]
+		case len(a) > 1 && (a[0] == '-' || a[0] == '+'):
+			if strings.ContainsRune(a[1:], 'o') {
+				i++
+			}
+		default:
+			return args[i:]
+		}
+	}
+	return nil
+}
+
 func isKnownNonReadOnlyCommand(name string) bool {
 	switch name {
 	case "cp", "mv", "install", "ln", "link", "rm", "rmdir", "unlink", "shred", "mkfifo", "mknod",
@@ -1988,6 +2035,17 @@ func isKnownNonReadOnlyCommand(name string) bool {
 
 func (w *cwWalker) dispatchCommand(name string, wordVals, argVals []cwWordVal, args []string, depth int, keepCwd *bool) bool {
 	switch name {
+	case "set":
+		// set -- a b (or set a b) assigns the positional parameters that
+		// $@, $* and $1... later read.
+		for i, v := range setPositionalArgs(argVals) {
+			w.recordVar("@", v.val)
+			w.recordVar(strconv.Itoa(i+1), v.val)
+			if v.dynamic {
+				w.recordDynamicWord(v)
+			}
+		}
+		return true
 	case "cd", "pushd":
 		if cwAnyDynamic(argVals) {
 			// Dynamic directory change means subsequent relative paths are unknown.

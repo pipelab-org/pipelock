@@ -667,6 +667,50 @@ func TestCommandWriteTargetsSecurityAndReviewFixes(t *testing.T) {
 	pcStrict := credentialRelocationConfig(t)
 	pcStrict.IncompleteAction = config.ActionBlock
 
+	t.Run("positional parameters set by the text", func(t *testing.T) {
+		for _, cmd := range []string{
+			`set -- .envrc; cp payload "$@"`,
+			`set -- .envrc; echo hi > "$1"`,
+			`set -- .envrc; cp payload $*`,
+			`set -e -o pipefail -- .envrc; cp payload "$@"`,
+			`set +x .envrc; cp payload "$1"`,
+		} {
+			t.Run(cmd, func(t *testing.T) {
+				assertShellBlockedBy(t, pcStrict, cmd, incompletePairCheckRule)
+			})
+		}
+		assertShellUnmatched(t, pcStrict, `set -o pipefail; cp payload /tmp/out`)
+		assertShellUnmatched(t, pcStrict, `set -- notes.txt; cp payload "$@"`)
+	})
+
+	t.Run("home-relative targets follow a reassigned HOME", func(t *testing.T) {
+		for _, cmd := range []string{
+			`HOME=.claude; echo x > "$HOME/settings.json"`,
+			`HOME=.claude; echo x > ~/settings.json`,
+			`export HOME=$PWD/.claude; cp payload ~/settings.json`,
+			`declare HOME=.claude; cp payload ~/settings.json`,
+			`HOME=/work/.claude; cp payload ~`,
+		} {
+			t.Run(cmd, func(t *testing.T) {
+				assertShellBlockedBy(t, pcWarn, cmd, ruleAgentControlCmd)
+			})
+		}
+		assertShellUnmatched(t, pcStrict, `HOME=/tmp/h; echo x > ~/notes.txt`)
+	})
+
+	t.Run("a syntax error later does not hide an earlier write", func(t *testing.T) {
+		for _, cmd := range []string{
+			"cp payload .envrc; (",
+			"cp payload .envrc\nfi",
+			"cp payload .claude/settings.json; echo $(",
+			"cp payload .envrc; case",
+		} {
+			t.Run(cmd, func(t *testing.T) {
+				assertShellBlockedBy(t, pcWarn, cmd, ruleAgentControlCmd)
+			})
+		}
+	})
+
 	t.Run("shell script read from a heredoc or here-string", func(t *testing.T) {
 		for _, cmd := range []string{
 			`bash <<<'cp payload .envrc'`,

@@ -216,6 +216,12 @@ func TestCommandWriteTargetsBashOracle(t *testing.T) {
 		{name: "heredoc-cat-pipe-bash", cmd: "cat <<'EOF' | bash\ncp payload out.txt\nEOF"},
 		{name: "herestring-dev-stdin", cmd: "bash /dev/stdin <<<'cp payload out.txt'"},
 		{name: "herestring-group-inherits", cmd: "{ bash; } <<<'cp payload out.txt'"},
+		// Positional parameters, a reassigned HOME, and a syntax error after a write.
+		{name: "set-positional-at", cmd: "set -- out.txt; cp payload \"$@\""},
+		{name: "set-positional-one", cmd: "set -- out.txt; echo hi > \"$1\""},
+		{name: "home-reassigned-tilde", cmd: "mkdir -p sub; HOME=sub; echo hi > ~/out.txt"},
+		{name: "home-reassigned-param", cmd: "mkdir -p sub; export HOME=sub; cp payload \"$HOME/out.txt\""},
+		{name: "write-then-syntax-error", cmd: "cp payload out.txt\n("},
 		{name: "heredoc-as-data-not-script", cmd: "cat <<'EOF' >/dev/null\ncp payload out.txt\nEOF", expectNoWrite: true},
 		// Arithmetic (( )) and $[ ] with << bitshift and nested substitutions
 		{name: "arith-cmd-lshift", cmd: "(( 1 << 2 )); cp payload out.txt"},
