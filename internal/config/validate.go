@@ -6140,6 +6140,9 @@ func (c *Config) validateTaint() error {
 	if err := validateMCPHTTPEndpoints(c.Taint.MCPHTTPEndpoints); err != nil {
 		return err
 	}
+	if err := validateTaintMCPToolClasses(c.Taint.MCPToolClasses); err != nil {
+		return err
+	}
 	for _, name := range c.Taint.ExternalMCPServers {
 		if c.TaintTrustsMCPServer(name) {
 			return fmt.Errorf("MCP server %q appears in both taint.trusted_mcp_servers and taint.external_mcp_servers", name)
@@ -6184,6 +6187,26 @@ func (c *Config) validateTaint() error {
 		}
 		if err := validateTaintTrustOverrideBodyConstraints(i, override); err != nil {
 			return err
+		}
+	}
+	return nil
+}
+
+func validateTaintMCPToolClasses(classes map[string]string) error {
+	for tool, rawClass := range classes {
+		if tool == "" || strings.TrimSpace(tool) != tool {
+			return fmt.Errorf("taint.mcp_tool_classes key %q must be a non-empty MCP tool name without leading or trailing whitespace", tool)
+		}
+		for _, r := range tool {
+			if r <= 0x20 || r == 0x7f {
+				return fmt.Errorf("taint.mcp_tool_classes key %q contains whitespace or control characters", tool)
+			}
+		}
+		class := strings.ToLower(strings.TrimSpace(rawClass))
+		switch class {
+		case "read", "write", "publish", "exec", "persist":
+		default:
+			return fmt.Errorf("taint.mcp_tool_classes[%q] has invalid class %q: must be read, write, publish, exec, or persist", tool, rawClass)
 		}
 	}
 	return nil
