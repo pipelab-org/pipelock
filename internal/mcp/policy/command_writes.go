@@ -432,6 +432,10 @@ func (w *cwWalker) varPrefixSpellings(targets []string) []string {
 			if name != "HOME" {
 				// A default or assigned value may itself be home-relative.
 				if hn, hrest, hok := leadingVarRef(sp); hok && hn == "HOME" {
+					if w.homeOverflow {
+						w.partial = true
+						w.opaqueTargets = true
+					}
 					for _, home := range w.vars["HOME"] {
 						out = append(out, home+hrest, path.Clean(home+hrest))
 					}

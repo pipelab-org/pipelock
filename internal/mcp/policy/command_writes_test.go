@@ -723,6 +723,13 @@ func TestCommandWriteTargetsSecurityAndReviewFixes(t *testing.T) {
 		assertShellBlockedBy(t, pcStrict,
 			`HOME=a; HOME=b; HOME=c; HOME=d; HOME=e; HOME=f; HOME=g; HOME=h; HOME=/w/; cp payload "$HOME.claude/settings.json"`,
 			incompletePairCheckRule)
+		// A value that is itself home-relative reads through the overflow too.
+		assertShellBlockedBy(t, pcStrict,
+			`HOME=a; HOME=b; HOME=c; HOME=d; HOME=e; HOME=f; HOME=g; HOME=h; HOME=/w; echo x > "$XDG_CONFIG_HOME/app/x.json"`,
+			incompletePairCheckRule)
+		assertShellBlockedBy(t, pcStrict,
+			`HOME=a; HOME=b; HOME=c; HOME=d; HOME=e; HOME=f; HOME=g; HOME=h; HOME=/w; d=$HOME/x; echo x > "$d/y"`,
+			incompletePairCheckRule)
 		// A value past the per-variable cap is read as a possible target.
 		assertShellBlockedBy(t, pcStrict,
 			`HOME=a; HOME=b; HOME=c; HOME=d; HOME=e; HOME=f; HOME=g; HOME=h; HOME=.claude/subdir; cp payload ~/../settings.json`,
