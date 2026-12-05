@@ -98,6 +98,7 @@ type decodingMemo struct {
 	scanStop                bool
 	assembledCharged        map[string]*assembledCharges
 	assembledChargeRegistry *assembledChargeRegistry
+	assembledDelta          *assembledDeltaRegistry
 	reassemblyInspected     int
 	reassemblyProduced      map[assembledIdentity]struct{}
 	reassemblyPlan          *reassemblyPlan

@@ -65,6 +65,9 @@ func assembledNestedHexAdmitted(p *reassemblyPlan, text string, budget *assemble
 	previousPolicy := budget.decoderOnly
 	budget.decoderOnly = true
 	defer func() { budget.decoderOnly = previousPolicy }()
+	if len(text) >= assembledDeltaMinBytes {
+		return assembledNestedHexIncremental(p, text, budget)
+	}
 	views := assembledHexViews(text, budget)
 	if budget.incomplete {
 		result.incomplete = true
