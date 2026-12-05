@@ -851,3 +851,19 @@ func TestFooterExtractionKeepsNonProseElementTypes(t *testing.T) {
 		}
 	}
 }
+
+func TestFooterExtractionLeavesStylesheetOutOfArticle(t *testing.T) {
+	const fact = "The library opens on Thursday."
+	const stylesheet = ".shelf { color: blue; }"
+	body := "<main><article><p>" + strings.Repeat(fact+" ", 30) +
+		"</p><style role=\"contentinfo\">" + stylesheet +
+		"</style></article></main><footer>Library directory</footer>"
+	target, err := url.Parse("https://example.org/library")
+	if err != nil {
+		t.Fatal(err)
+	}
+	surface := deriveFetchResponse(t.Context(), []byte(body), "text/html", target)
+	if !surface.readabilityOK || !strings.Contains(surface.content, fact) || strings.Contains(surface.content, stylesheet) {
+		t.Fatalf("unexpected article: %q", surface.content)
+	}
+}

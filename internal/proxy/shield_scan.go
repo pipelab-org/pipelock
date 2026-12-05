@@ -149,9 +149,9 @@ func stripPageLandmarks(n *html.Node, concealed, navigation, inContent bool) boo
 			childConcealed := childConcealedState(child, concealed)
 			if (!navigation && isHTMLFooterLandmark(child)) || (navigation && isHTMLNavigationLandmark(child)) {
 				if inContent {
-					// Keep local attribution and navigation in document order. A
-					// neutral wrapper stops Readability treating them as global chrome.
-					if child.DataAtom != atom.Script && child.DataAtom != atom.Noscript {
+					// Neutralize native landmark tags for Readability. A role on
+					// any other element must preserve its original HTML semantics.
+					if child.DataAtom == atom.Footer || child.DataAtom == atom.Nav {
 						child.DataAtom, child.Data = atom.Div, "div"
 					}
 				} else {
