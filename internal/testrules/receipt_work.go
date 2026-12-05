@@ -5,8 +5,12 @@ package testrules
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
+	"strings"
 	"testing"
 
 	"github.com/luckyPipewrench/pipelock/internal/config"
@@ -14,27 +18,48 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/scanner"
 )
 
+// ReceiptWorkLimit bounds one rule profile's synchronous detector calls and
+// Go heap allocations during a cold receipt content scan.
+type ReceiptWorkLimit struct {
+	MaxCalls  int
+	MaxAllocs int
+}
+
+// ReceiptWorkBudget bounds the default and healthcare-phi-pii rule profiles.
+type ReceiptWorkBudget struct {
+	Default    ReceiptWorkLimit
+	Healthcare ReceiptWorkLimit
+}
+
 // ReceiptWork runs the same cold scan with the default and healthcare rules.
-func ReceiptWork(t *testing.T, maxCalls, maxAllocs int, prepare func(*testing.T, *config.Config, receiptcontent.Detector) func()) {
+func ReceiptWork(t *testing.T, budget ReceiptWorkBudget, prepare func(*testing.T, *config.Config, receiptcontent.Detector) func()) {
 	t.Helper()
+	if prepare == nil {
+		t.Fatal("receipt work fixture requires a prepare callback")
+	}
+	caller := receiptWorkCaller()
 	const fixtureValue = "receipt-budget-known-value.fixture.example"
 	secrets := filepath.Join(t.TempDir(), "receipt-test-values")
 	if err := os.WriteFile(secrets, []byte(fixtureValue+"\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	for _, rules := range []struct {
+	for _, profile := range []struct {
 		name  string
+		limit ReceiptWorkLimit
 		merge func(testing.TB, *config.Config)
 	}{
-		{name: "default"},
-		{name: "healthcare-phi-pii", merge: MergeHealthcare},
+		{name: "default", limit: budget.Default},
+		{name: "healthcare-phi-pii", limit: budget.Healthcare, merge: MergeHealthcare},
 	} {
-		t.Run(rules.name, func(t *testing.T) {
+		t.Run(profile.name, func(t *testing.T) {
+			if err := validateReceiptWorkLimit(profile.limit); err != nil {
+				t.Fatal(err)
+			}
 			cfg := config.Defaults()
 			cfg.DLP.ScanEnv = false
 			cfg.DLP.SecretsFile = secrets
-			if rules.merge != nil {
-				rules.merge(t, cfg)
+			if profile.merge != nil {
+				profile.merge(t, cfg)
 			}
 			sc, err := scanner.New(cfg)
 			if err != nil {
@@ -51,19 +76,79 @@ func ReceiptWork(t *testing.T, maxCalls, maxAllocs int, prepare func(*testing.T,
 				return sc.ScanTextForReceiptDLP(ctx, text)
 			}
 			run := prepare(t, cfg, detect)
-			var peakCalls int
+			if run == nil {
+				t.Fatal("receipt work prepare returned nil run function")
+			}
+			var runs, warmupCalls, measuredCalls int
 			allocs := testing.AllocsPerRun(1, func() {
 				calls = 0
 				run()
 				if calls == 0 {
 					t.Fatal("receipt work fixture never reached the detector")
 				}
-				peakCalls = max(peakCalls, calls)
+				runs++
+				if runs == 1 {
+					warmupCalls = calls
+				} else {
+					measuredCalls = calls
+				}
 			})
-			t.Logf("detector calls %d (limit %d), allocations %.0f (limit %d)", peakCalls, maxCalls, allocs, maxAllocs)
-			if peakCalls > maxCalls || allocs > float64(maxAllocs) {
-				t.Error("receipt scan exceeds its work budget. Measure base and head with this fixture and explain any intentional coverage cost before changing the budget.")
+			if err := checkReceiptWorkRepeatability(runs, warmupCalls, measuredCalls); err != nil {
+				t.Fatal(err)
+			}
+			t.Logf("detector calls %d (limit %d), allocations %.0f (limit %d)", measuredCalls, profile.limit.MaxCalls, allocs, profile.limit.MaxAllocs)
+			if msg := evaluateReceiptWorkBudget(t.Name(), caller, measuredCalls, allocs, profile.limit); msg != "" {
+				t.Error(msg)
 			}
 		})
 	}
+}
+
+func receiptWorkCaller() string {
+	_, file, line, ok := runtime.Caller(2)
+	if !ok {
+		return "calling test"
+	}
+	return fmt.Sprintf("%s/%s:%d", filepath.Base(filepath.Dir(file)), filepath.Base(file), line)
+}
+
+func validateReceiptWorkLimit(limit ReceiptWorkLimit) error {
+	if limit.MaxCalls <= 0 || limit.MaxAllocs <= 0 {
+		return fmt.Errorf("receipt work budget limits must be positive (got calls=%d, allocs=%d)", limit.MaxCalls, limit.MaxAllocs)
+	}
+	return nil
+}
+
+func checkReceiptWorkRepeatability(runs, warmupCalls, measuredCalls int) error {
+	if runs < 2 {
+		return fmt.Errorf("receipt work fixture ran %d time(s); expected warmup and measured run", runs)
+	}
+	if warmupCalls <= 0 || measuredCalls <= 0 {
+		return errors.New("receipt work fixture recorded zero detector calls")
+	}
+	if warmupCalls != measuredCalls {
+		return fmt.Errorf(
+			"receipt work fixture is not cold-repeatable (warmup=%d calls, measured=%d calls); cross-run state would understate allocations",
+			warmupCalls, measuredCalls,
+		)
+	}
+	return nil
+}
+
+func evaluateReceiptWorkBudget(testName, caller string, calls int, allocs float64, limit ReceiptWorkLimit) string {
+	var exceeded []string
+	if calls > limit.MaxCalls {
+		exceeded = append(exceeded, fmt.Sprintf("detector calls %d > limit %d", calls, limit.MaxCalls))
+	}
+	if allocs > float64(limit.MaxAllocs) {
+		exceeded = append(exceeded, fmt.Sprintf("allocations %.0f > limit %d", allocs, limit.MaxAllocs))
+	}
+	if len(exceeded) == 0 {
+		return ""
+	}
+	rootTest, _, _ := strings.Cut(testName, "/")
+	return fmt.Sprintf(
+		"%s exceeded receipt work budget (%s). Reproduce with `go test -v -count=1 -run '^%s$'` on base and head across both rule profiles and supported Go toolchains (and check scripts/receipt-load for end-to-end CPU), then explain any intentional coverage cost in the PR before raising the limit at %s.",
+		testName, strings.Join(exceeded, "; "), rootTest, caller,
+	)
 }

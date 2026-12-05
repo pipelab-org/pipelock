@@ -15,15 +15,20 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/config"
 	"github.com/luckyPipewrench/pipelock/internal/receiptcontent"
 	"github.com/luckyPipewrench/pipelock/internal/recorder"
+	"github.com/luckyPipewrench/pipelock/internal/scanner"
 	"github.com/luckyPipewrench/pipelock/internal/session"
 	"github.com/luckyPipewrench/pipelock/internal/testrules"
 )
 
 func TestActionReceiptContentWorkBudget(t *testing.T) {
-	// Allow roughly 10% more calls and 15% more allocations than the
-	// more expensive profile. Lower the ceilings when cold scan work falls.
-	const maxCalls, maxAllocs = 20_000, 22_000_000
-	testrules.ReceiptWork(t, maxCalls, maxAllocs, prepareActionReceiptWork)
+	// Per-profile ceilings roughly 10-12% above measured calls and 15% above
+	// the higher Go 1.26/1.27 allocation count. Lower ceilings when cold scan
+	// work falls.
+	budget := testrules.ReceiptWorkBudget{
+		Default:    testrules.ReceiptWorkLimit{MaxCalls: 20_000, MaxAllocs: 15_000_000},
+		Healthcare: testrules.ReceiptWorkLimit{MaxCalls: 20_000, MaxAllocs: 16_200_000},
+	}
+	testrules.ReceiptWork(t, budget, prepareActionReceiptWork)
 }
 
 func prepareActionReceiptWork(t *testing.T, cfg *config.Config, detect receiptcontent.Detector) func() {
@@ -67,7 +72,11 @@ func prepareActionReceiptWork(t *testing.T, cfg *config.Config, detect receiptco
 	return func() {
 		for _, tmpl := range pair {
 			tmpl.ActionRecord.RecentTaintSources = slices.Clone(tmpl.ActionRecord.RecentTaintSources)
-			scanned, scan, err := em.scanActionContent(t.Context(), tmpl)
+			// Match production's per-projection shared decode store without
+			// enabling the recorder's cross-receipt clean cache.
+			ctx, release := scanner.WithSharedDecodes(t.Context())
+			scanned, scan, err := em.scanActionContent(ctx, tmpl)
+			release()
 			if err != nil || scan == nil {
 				t.Fatalf("%s receipt content scan failed: %v", tmpl.ActionRecord.DecisionPhase, err)
 			}
