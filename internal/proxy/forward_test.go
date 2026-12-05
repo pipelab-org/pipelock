@@ -45,6 +45,7 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/metrics"
 	"github.com/luckyPipewrench/pipelock/internal/receipt"
 	"github.com/luckyPipewrench/pipelock/internal/scanner"
+	"github.com/luckyPipewrench/pipelock/internal/session"
 	"github.com/luckyPipewrench/pipelock/internal/testwait"
 )
 
@@ -1358,6 +1359,12 @@ func forwardTaintAskPost(t *testing.T, approver *hitl.Approver) (int, string, in
 	if err != nil {
 		t.Fatalf("read POST response: %v", err)
 	}
+	if postResp.StatusCode == http.StatusForbidden {
+		hint := postResp.Header.Get("X-Pipelock-Hint")
+		if hint != session.TaintApprovalUnavailableHint(session.ActionClassPublish) || !strings.Contains(string(got), hint) {
+			t.Fatalf("hint=%q body=%q", hint, got)
+		}
+	}
 	return postResp.StatusCode, string(got), hits.Load()
 }
 
@@ -1398,6 +1405,15 @@ func TestForwardProxy_TaintAskNonTerminalApproverBlocksWithReason(t *testing.T) 
 	}
 	if !strings.Contains(body, "external_publish_after_untrusted_external_exposure (HITL stdin is not a terminal)") {
 		t.Fatalf("body missing non-terminal taint reason:\n%s", body)
+	}
+}
+
+func TestForwardProxy_TaintAskClosedApproverBlocksWithReason(t *testing.T) {
+	approver := hitl.New(1, hitl.WithTerminal(true), hitl.WithInput(strings.NewReader("")), hitl.WithOutput(io.Discard))
+	approver.Close()
+	status, body, hits := forwardTaintAskPost(t, approver)
+	if status != http.StatusForbidden || hits != 0 || !strings.Contains(body, "no HITL approver") {
+		t.Fatalf("status=%d hits=%d body=%q", status, hits, body)
 	}
 }
 

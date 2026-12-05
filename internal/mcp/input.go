@@ -1055,6 +1055,7 @@ func ForwardScannedInput(
 				LogMessage:     fmt.Sprintf("pipelock: input line %d: blocked by taint policy", lineNum),
 				ErrorCode:      -32002,
 				ErrorMessage:   taintDecision.refusalMessage(),
+				ErrorData:      taintDecision.refusalData(),
 			}, blockedCh)
 			_ = emitToolReceipt(config.ActionBlock)
 			continue

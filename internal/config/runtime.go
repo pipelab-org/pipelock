@@ -305,13 +305,8 @@ func (c *Config) Clone() *Config {
 				gql.OperationTypes = slices.Clone(override.GraphQL.OperationTypes)
 				copied.GraphQL = &gql
 			}
-			if override.JSONFields != nil {
-				fields := make(map[string][]string, len(override.JSONFields))
-				for k, vals := range override.JSONFields {
-					fields[k] = slices.Clone(vals)
-				}
-				copied.JSONFields = fields
-			}
+			copied.JSONFields = cloneTaintOverrideFields(override.JSONFields)
+			copied.FormFields = cloneTaintOverrideFields(override.FormFields)
 			clone.Taint.TrustOverrides[i] = copied
 		}
 	}
@@ -433,6 +428,17 @@ func (c *Config) Clone() *Config {
 	}
 
 	return &clone
+}
+
+func cloneTaintOverrideFields(fields map[string][]string) map[string][]string {
+	if fields == nil {
+		return nil
+	}
+	cloned := make(map[string][]string, len(fields))
+	for field, values := range fields {
+		cloned[field] = slices.Clone(values)
+	}
+	return cloned
 }
 
 func cloneRequestBodySigV4CredentialRoutes(entries []RequestBodySigV4CredentialRoute) []RequestBodySigV4CredentialRoute {

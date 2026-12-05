@@ -77,6 +77,7 @@ type taintDecision struct {
 	TaskOverrideApplied  bool
 	taskAction           session.TaskAction
 	taskRefusal          string
+	approvalUnavailable  bool
 }
 
 func observeMCPResponseTaint(opts MCPProxyOpts, promptHit bool) {
@@ -250,6 +251,7 @@ func resolveMCPTaskApproval(opts MCPProxyOpts, decision *taintDecision, name str
 	reason, detail := session.TaskApprovalRefusal(outcome)
 	decision.Result = session.PolicyDecisionResult{Decision: session.PolicyBlock, Reason: reason}
 	decision.taskRefusal = detail
+	decision.approvalUnavailable = reason == "task_approval_unavailable"
 	if opts.TaskOperatorAPI && decision.taskAction.Valid() && opts.taskSubject != "" {
 		decision.taskRefusal += "; an operator can grant this action using POST /api/v1/sessions/{key}/task"
 		decision.taskRefusal += "; destination " + decision.taskAction.Destination + ", digest " + decision.taskAction.Digest
@@ -262,7 +264,20 @@ func (d taintDecision) refusalMessage() string {
 	if d.taskRefusal != "" {
 		message += " (" + d.taskRefusal + ")"
 	}
+	if d.approvalUnavailable {
+		message += "; " + session.TaintApprovalUnavailableHint(d.ActionClass)
+	}
 	return message
+}
+
+func (d taintDecision) refusalData() json.RawMessage {
+	if !d.approvalUnavailable {
+		return nil
+	}
+	data, _ := json.Marshal(struct {
+		Hint string `json:"hint"`
+	}{Hint: session.TaintApprovalUnavailableHint(d.ActionClass)})
+	return data
 }
 
 func (d *taintDecision) recordTaskReleaseRefusal(refusal string) string {
@@ -333,8 +348,8 @@ func taintDecisionRequiresApproval(opts MCPProxyOpts, toolName, reason, preview 
 	if opts.Approver == nil {
 		return false, false
 	}
-	decision := opts.Approver.Ask(buildHITLRequestForTaint(toolName, reason, preview))
-	return decision == hitl.DecisionAllow, true
+	outcome := opts.Approver.AskOutcome(buildHITLRequestForTaint(toolName, reason, preview))
+	return outcome == hitl.OutcomeAllow, outcome != hitl.OutcomeUnavailable && outcome != hitl.OutcomeNonTerminal
 }
 
 func approveTaintDecision(decision *taintDecision) {
