@@ -8,14 +8,12 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"fmt"
-	"html"
 	"math/rand/v2"
 	"slices"
 	"strings"
 	"testing"
 
 	"github.com/luckyPipewrench/pipelock/internal/config"
-	"github.com/luckyPipewrench/pipelock/internal/normalize"
 )
 
 // generateMarkedProse builds a deterministic harmless body matching the real
@@ -303,47 +301,23 @@ func TestReassemblyDelta_AdversarialDenseEditsFailClosed(t *testing.T) {
 }
 
 func TestReassemblyDelta_VirtualSegmentsExactParity(t *testing.T) {
-	// Differential check: buildAssembledHexSegs and buildAssembledEscapedSegs
-	// must reproduce the exact bytes of assembledHexViews and unescaping across
-	// randomized insertions, deletions (including BOF/EOF and parity flips),
-	// substitutions, and HTML/JSON escapes.
+	// Differential check: buildAssembledHexSegs must reproduce the exact bytes
+	// of assembledHexViews across randomized insertions, deletions (including
+	// BOF/EOF and parity flips), and substitutions.
 	rng := rand.New(rand.NewPCG(99, 1337)) // #nosec G404 -- deterministic differential test generator.
 	const hexAlpha = "0123456789abcdef"
 	const letters = "abcdefghijklmnopqrstuvwxyz"
 
-	// Build a base whose hex-decoded views contain realistic HTML and JSON escapes.
 	var basePlain strings.Builder
-	for i := range 600 {
-		switch i % 30 {
-		case 5:
-			basePlain.WriteString("&lt;x&gt;")
-		case 12:
-			basePlain.WriteString("&#65;")
-		case 20:
-			basePlain.WriteString(`\u0042`)
-		default:
-			basePlain.WriteByte(letters[rng.IntN(len(letters))])
-		}
+	for range 600 {
+		basePlain.WriteByte(letters[rng.IntN(len(letters))])
 	}
 	baseNibbles := hex.EncodeToString([]byte(basePlain.String()))
 	baseBudget := &assembledBudget{}
 	baseViews := assembledHexViews(baseNibbles, baseBudget)
 	base := &assembledNestedBase{
-		nibbles:        baseNibbles,
-		views:          baseViews,
-		escapedDeltaOK: [2][3]bool{{true, true, true}, {true, true, true}},
-	}
-	for ph := range 2 {
-		for esc := 1; esc <= 2; esc++ {
-			dec := assembledUnescapeString(baseViews[ph], esc)
-			if dec != baseViews[ph] {
-				base.hasEscape[esc] = true
-				base.escaped[ph][esc] = dec
-				ed, _, ok := responseDeltaEditsWithin(baseViews[ph], dec, assembledDeltaMaxEdits)
-				base.escapedEdits[ph][esc] = ed
-				base.escapedDeltaOK[ph][esc] = ok
-			}
-		}
+		nibbles: baseNibbles,
+		views:   baseViews,
 	}
 
 	for trial := range 100 {
@@ -391,23 +365,6 @@ func TestReassemblyDelta_VirtualSegmentsExactParity(t *testing.T) {
 			if gotView != wantViews[ph] {
 				t.Fatalf("trial %d phase %d: hex seg mismatch (got len %d, want len %d)", trial, ph, len(gotView), len(wantViews[ph]))
 			}
-			for esc := 1; esc <= 2; esc++ {
-				if !base.hasEscape[esc] || !base.escapedDeltaOK[0][esc] || !base.escapedDeltaOK[1][esc] {
-					continue
-				}
-				escSegs, _, anyChange := buildAssembledEscapedSegs(segs, base, esc)
-				gotEsc := assembledSegsMaterialize(escSegs)
-				wantEsc := html.UnescapeString(wantViews[ph])
-				if esc == 2 {
-					wantEsc = normalize.DecodeJSONUnicodeEscapes(wantViews[ph])
-				}
-				if gotEsc != wantEsc {
-					t.Fatalf("trial %d phase %d esc %d: escaped seg mismatch (got len %d, want len %d)", trial, ph, esc, len(gotEsc), len(wantEsc))
-				}
-				if (wantEsc != wantViews[ph]) && !anyChange {
-					t.Fatalf("trial %d phase %d esc %d: anyChange=false when escape changed bytes", trial, ph, esc)
-				}
-			}
 		}
 	}
 }
@@ -437,9 +394,8 @@ func TestReassemblyDelta_TopLevelLayerBenignCueDoesNotExhaustBudget(t *testing.T
 
 	// An overlong fw_ token (no trailing word boundary) passes the mandatory
 	// prefix verifier and triggers searchLane in top-level assembledLayer on
-	// the base view, then fails the full regex's trailing \b. Incremental layer
-	// reuse must avoid recharging the entire lane across marked variants while
-	// still catching a real key revealed by an edit.
+	// the base view, then fails the full regex's trailing \b. Ensure this
+	// stays clean while still catching a real key revealed by an edit.
 	benignCueHex := reassemblyBang(hex.EncodeToString([]byte("fw_" + strings.Repeat("A", 30))))
 	body := generateMarkedProse(16_000, true) + " " + benignCueHex
 	res := sc.ScanTextForDLP(t.Context(), body)

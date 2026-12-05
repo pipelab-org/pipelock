@@ -5,7 +5,6 @@ package scanner
 
 import (
 	"html"
-	"sort"
 	"strings"
 	"unicode/utf8"
 
@@ -22,12 +21,6 @@ const (
 	// assembledDeltaMaxEdits caps edits per delta alignment; densely edited
 	// adversarial variants fall back to full inspection and full charging.
 	assembledDeltaMaxEdits = 512
-
-	// Longest HTML5 named entity is 33 bytes (&CounterClockwiseContourIntegral;).
-	// Numeric entities (&#... / &#x...) expand further across contiguous digits.
-	assembledHTMLMarginBytes = 36
-	// Longest JSON unicode escape is a surrogate pair (\uXXXX\uYYYY = 12 bytes).
-	assembledJSONEscapeMarginBytes = 16
 )
 
 func (set textDLPPatternSet) covers(need textDLPPatternSet) bool {
@@ -103,8 +96,6 @@ func (a *assembledPlan) computeCueMargins() {
 type assembledDeltaRegistry struct {
 	nestedBases [textDLPCardPatterns + 1][]*assembledNestedBase
 	nestedBytes int
-	layerBases  [textDLPCardPatterns + 1][5][]*assembledLayerBase
-	layerBytes  int
 }
 
 func (r *assembledDeltaRegistry) findNestedBases(patterns textDLPPatternSet) [2][]*assembledNestedBase {
@@ -114,21 +105,8 @@ func (r *assembledDeltaRegistry) findNestedBases(patterns textDLPPatternSet) [2]
 	return [2][]*assembledNestedBase{r.nestedBases[textDLPAllPatterns], r.nestedBases[patterns]}
 }
 
-func (r *assembledDeltaRegistry) findLayerBases(patterns textDLPPatternSet, codec int) [2][]*assembledLayerBase {
-	if patterns == textDLPAllPatterns {
-		return [2][]*assembledLayerBase{r.layerBases[textDLPAllPatterns][codec], nil}
-	}
-	return [2][]*assembledLayerBase{r.layerBases[textDLPAllPatterns][codec], r.layerBases[patterns][codec]}
-}
-
 func assembledNestedBaseCost(base *assembledNestedBase) int {
-	cost := len(base.nibbles) + len(base.views[0]) + len(base.views[1])
-	for ph := range 2 {
-		for esc := 1; esc <= 2; esc++ {
-			cost += len(base.escaped[ph][esc])
-		}
-	}
-	return cost
+	return len(base.nibbles) + len(base.views[0]) + len(base.views[1])
 }
 
 func (r *assembledDeltaRegistry) storeNestedBase(base *assembledNestedBase) {
@@ -161,56 +139,13 @@ func (r *assembledDeltaRegistry) storeNestedBase(base *assembledNestedBase) {
 	r.nestedBytes += cost - oldCost
 }
 
-func (r *assembledDeltaRegistry) storeLayerBase(codec int, base *assembledLayerBase) {
-	cost := len(base.symbols)
-	if cost > maxDecodeTotalBytes {
-		return
-	}
-	slot := &r.layerBases[base.patterns][codec]
-	if len(*slot) < assembledDeltaMaxBases && cost <= maxDecodeTotalBytes-r.layerBytes {
-		*slot = append(*slot, base)
-		r.layerBytes += cost
-		return
-	}
-	smallest := -1
-	for i, existing := range *slot {
-		if len(existing.symbols) < len(base.symbols) && (smallest < 0 || len(existing.symbols) < len((*slot)[smallest].symbols)) {
-			smallest = i
-		}
-	}
-	if smallest < 0 {
-		return
-	}
-	oldCost := len((*slot)[smallest].symbols)
-	if cost-oldCost > maxDecodeTotalBytes-r.layerBytes {
-		return
-	}
-	(*slot)[smallest] = base
-	r.layerBytes += cost - oldCost
-}
-
-type assembledLayerBase struct {
-	plan       *reassemblyPlan
-	patterns   textDLPPatternSet
-	textual    bool
-	symbols    string
-	recheck    bool
-	hasKeyword bool
-}
-
 type assembledNestedBase struct {
-	plan                *reassemblyPlan
-	patterns            textDLPPatternSet
-	nibbles             string
-	views               [2]string
-	layerRecheck        uint8
-	hasKeyword          bool
-	hasEscape           [3]bool
-	escaped             [2][3]string
-	escapedEdits        [2][3][]matchingEdit
-	escapedDeltaOK      [2][3]bool
-	escapedLayerRecheck [3]uint8
-	escapedPlainRecheck [3]bool
+	plan         *reassemblyPlan
+	patterns     textDLPPatternSet
+	nibbles      string
+	views        [2]string
+	layerRecheck uint8
+	hasKeyword   bool
 }
 
 func (b *assembledBudget) ensureDelta() *assembledDeltaRegistry {
@@ -241,182 +176,10 @@ func assembledExtractSymbols(text string, codec int, budget *assembledBudget) (s
 	return string(out), true
 }
 
-// assembledExtractSymbolsMask projects text onto the canonical alphabet bytes
-// of every codec selected in mask in a single pass over text.
-func assembledExtractSymbolsMask(text string, mask uint8, budget *assembledBudget) ([5]string, bool) {
-	var bufs [5][]byte
-	for codec := range reassemblyCodecs {
-		if mask&(1<<uint(codec)) != 0 {
-			bufs[codec] = make([]byte, 0, len(text)/2)
-		}
-	}
-	nextCancel := responseBodyContextCheckBytes
-	for i := range len(text) {
-		if i >= nextCancel {
-			nextCancel = i + responseBodyContextCheckBytes
-			if budget.strideCanceled() {
-				return [5]string{}, false
-			}
-		}
-		b := text[i]
-		if decoderAlphabetClasses[b] == 0 {
-			continue
-		}
-		for codec := range reassemblyCodecs {
-			if mask&(1<<uint(codec)) == 0 {
-				continue
-			}
-			if v := reassemblyCodecs[codec].values[b]; v >= 0 {
-				bufs[codec] = append(bufs[codec], reassemblyCodecs[codec].alphabet[v])
-			}
-		}
-	}
-	var out [5]string
-	for codec := range bufs {
-		if len(bufs[codec]) > 0 {
-			out[codec] = string(bufs[codec])
-		}
-	}
-	return out, true
-}
-
 type assembledByteSeg struct {
 	data      string
-	basePhase int
-	baseStart int
 	viewStart int
 	changed   bool
-}
-
-type assembledRange struct{ start, end int }
-
-// assembledLayerIncremental runs top-level assembledLayer while skipping any
-// codec whose projection aligns to an already-inspected base view with no cues
-// overlapping the edit windows. Returns the result and the bitmask of codecs
-// proved clean via delta reuse.
-func assembledLayerIncremental(p *reassemblyPlan, text string, budget *assembledBudget, skip uint8) (reassemblyResult, uint8) {
-	if len(text) < assembledDeltaMinBytes || skip == 31 || budget == nil || budget.admissionOnly {
-		return assembledLayer(p, text, budget, skip), 0
-	}
-	delta := budget.ensureDelta()
-	mask := uint8(31) &^ skip
-	syms, ok := assembledExtractSymbolsMask(text, mask, budget)
-	if !ok {
-		return reassemblyResult{stopped: true}, 0
-	}
-	var extraSkip uint8
-	var recordMask uint8
-	keywordsActive := budget.memo.keywordsActive()
-
-	for codec := range reassemblyCodecs {
-		if skip&(1<<uint(codec)) != 0 {
-			continue
-		}
-		extracted := syms[codec]
-		if len(extracted) < 2 {
-			continue
-		}
-		aligned := false
-		for _, bases := range delta.findLayerBases(budget.patterns, codec) {
-			for _, base := range bases {
-				if base.plan != p || !base.patterns.covers(budget.patterns) {
-					continue
-				}
-				if !budget.decoderOnly && !base.textual {
-					continue
-				}
-				edits, _, matched := responseDeltaEditsWithin(base.symbols, extracted, assembledDeltaMaxEdits)
-				if !matched {
-					continue
-				}
-				aligned = true
-				if base.recheck || (keywordsActive && base.hasKeyword) {
-					break
-				}
-				if len(edits) == 0 {
-					extraSkip |= 1 << uint(codec)
-					break
-				}
-				admitted, stopped := assembledProbeSymbolWindows(p, extracted, codec, edits, budget)
-				if stopped {
-					budget.stopped = true
-					return reassemblyResult{stopped: true}, extraSkip
-				}
-				if !admitted {
-					extraSkip |= 1 << uint(codec)
-				}
-				break
-			}
-			if aligned {
-				break
-			}
-		}
-		if !aligned {
-			recordMask |= 1 << uint(codec)
-		}
-	}
-
-	if skip|extraSkip == 31 {
-		return reassemblyResult{}, extraSkip
-	}
-	budget.recheckMask = 0
-	budget.keywordAdmitted = false
-	res := assembledLayer(p, text, budget, skip|extraSkip)
-	if !res.stopped && !budget.stopped && !res.incomplete && !budget.incomplete && recordMask != 0 {
-		for codec := range reassemblyCodecs {
-			if recordMask&(1<<uint(codec)) == 0 || len(syms[codec]) < 2 {
-				continue
-			}
-			delta.storeLayerBase(codec, &assembledLayerBase{
-				plan:       p,
-				patterns:   budget.patterns,
-				textual:    !budget.decoderOnly,
-				symbols:    syms[codec],
-				recheck:    budget.recheckMask&(1<<uint(codec)) != 0,
-				hasKeyword: budget.keywordAdmitted,
-			})
-		}
-	}
-	return res, extraSkip
-}
-
-func assembledProbeSymbolWindows(p *reassemblyPlan, symbols string, codec int, edits []matchingEdit, budget *assembledBudget) (admitted, stopped bool) {
-	margin := p.assembled.cueMargin[codec]
-	codecSkip := uint8(31) &^ (1 << uint(codec))
-	start, end := -1, -1
-	runWindow := func(lo, hi int) (bool, bool) {
-		probe := assembledBudget{
-			memo:          budget.memo,
-			patterns:      budget.patterns,
-			decoderOnly:   budget.decoderOnly,
-			admissionOnly: true,
-		}
-		r := assembledLayer(p, symbols[lo:hi], &probe, codecSkip)
-		if r.stopped || probe.stopped {
-			return false, true
-		}
-		return probe.admitted, false
-	}
-	for _, edit := range edits {
-		lo := max(0, edit.viewStart-margin)
-		hi := min(len(symbols), edit.viewEnd+margin)
-		if start < 0 {
-			start, end = lo, hi
-			continue
-		}
-		if lo <= end {
-			end = max(end, hi)
-			continue
-		}
-		if adm, st := runWindow(start, end); adm || st {
-			return adm, st
-		}
-		start, end = lo, hi
-	}
-	if start >= 0 {
-		return runWindow(start, end)
-	}
-	return false, false
 }
 
 // assembledNestedHexIncremental inspects nested-hex views incrementally against
@@ -467,11 +230,10 @@ func assembledNestedHexFull(p *reassemblyPlan, text, nibbles string, budget *ass
 	var base *assembledNestedBase
 	if recordBase {
 		base = &assembledNestedBase{
-			plan:           p,
-			patterns:       budget.patterns,
-			nibbles:        nibbles,
-			views:          views,
-			escapedDeltaOK: [2][3]bool{{true, true, true}, {true, true, true}},
+			plan:     p,
+			patterns: budget.patterns,
+			nibbles:  nibbles,
+			views:    views,
 		}
 	}
 	for phase, view := range views {
@@ -494,30 +256,15 @@ func assembledNestedHexFull(p *reassemblyPlan, text, nibbles string, budget *ass
 		}
 		var prior string
 		for escape := 1; escape <= 2; escape++ {
-			decoded := view
-			if escape == 1 && strings.Contains(view, "&") {
-				decoded = html.UnescapeString(view)
-			}
-			if escape == 2 && strings.Contains(view, `\u`) {
-				decoded = normalize.DecodeJSONUnicodeEscapes(view)
-			}
+			decoded := assembledUnescapeString(view, escape)
 			if decoded == view || decoded == prior {
 				continue
 			}
 			prior = decoded
-			escRes, plainRecheck, layerRecheck, kwAdmitted := assembledNestedHexRunEscape(p, view, decoded, escape, budget, 0)
+			escRes, kwAdmitted := assembledNestedHexRunEscape(p, view, decoded, escape, budget)
 			assembledMerge(&result, escRes)
 			if base != nil {
-				base.hasEscape[escape] = true
-				base.escaped[phase][escape] = decoded
-				base.escapedPlainRecheck[escape] = base.escapedPlainRecheck[escape] || plainRecheck
-				base.escapedLayerRecheck[escape] |= layerRecheck
 				base.hasKeyword = base.hasKeyword || kwAdmitted
-				if !budget.stopped && !result.stopped && !budget.incomplete {
-					eEdits, _, eOK := responseDeltaEditsWithin(view, decoded, assembledDeltaMaxEdits)
-					base.escapedEdits[phase][escape] = eEdits
-					base.escapedDeltaOK[phase][escape] = eOK
-				}
 			}
 			if budget.stopped || result.stopped || budget.incomplete {
 				break
@@ -539,9 +286,8 @@ func assembledNestedHexFull(p *reassemblyPlan, text, nibbles string, budget *ass
 }
 
 // assembledNestedHexRunEscape runs Step II (escape decode plain matching +
-// inner assembledLayer) for one hex phase and escape kind. alreadyCharged is
-// subtracted from len(decoded) when escalating from an incremental escape pass.
-func assembledNestedHexRunEscape(p *reassemblyPlan, view, decoded string, escape int, budget *assembledBudget, alreadyCharged int) (result reassemblyResult, plainRecheck bool, layerRecheck uint8, kwAdmitted bool) {
+// inner assembledLayer) for one hex phase and escape kind.
+func assembledNestedHexRunEscape(p *reassemblyPlan, view, decoded string, escape int, budget *assembledBudget) (result reassemblyResult, kwAdmitted bool) {
 	encoding := encodingHTML
 	if escape == 2 {
 		encoding = encodingJSONUnicode
@@ -549,15 +295,14 @@ func assembledNestedHexRunEscape(p *reassemblyPlan, view, decoded string, escape
 	if budget.memo.keywordsActive() {
 		budget.memo.registerKeywordTransform(view, decoded, encoding)
 	}
-	toCharge := max(0, len(decoded)-alreadyCharged)
 	remaining := maxDecodeTotalBytes - budget.used
-	if toCharge > remaining {
+	if len(decoded) > remaining {
 		budget.used = maxDecodeTotalBytes
 		budget.incomplete = true
 		result.incomplete = true
-		return result, true, 31, false
+		return result, false
 	}
-	budget.used += toCharge
+	budget.used += len(decoded)
 
 	plain := assembledScan{p: p, text: decoded, budget: budget, encoding: encoding, viewLabel: spanViewLabel("reassembly", encodingHex, encoding)}
 	for id, pattern := range p.patterns {
@@ -579,7 +324,6 @@ func assembledNestedHexRunEscape(p *reassemblyPlan, view, decoded string, escape
 		}
 		if ok {
 			plain.produce(id, decoded, start, end)
-			plainRecheck = true
 			if pattern.keywords != nil {
 				kwAdmitted = true
 			}
@@ -590,31 +334,16 @@ func assembledNestedHexRunEscape(p *reassemblyPlan, view, decoded string, escape
 			noKW.keywords = nil
 			noKW.keywordContext = nil
 			if _, _, rawOK := noKW.matchSpanInView(decoded, decoded); rawOK {
-				plainRecheck = true
 				kwAdmitted = true
 			}
 		}
 	}
-	if !plainRecheck {
-		for _, id := range p.assembled.plainUnbounded {
-			if !budget.patterns.includes(p.patterns[id].genericCard) {
-				continue
-			}
-			anchor := p.assembled.plainUnboundedAnchor[id]
-			if anchor == nil || anchor.MatchString(decoded) {
-				plainRecheck = true
-				break
-			}
-		}
-	}
 	assembledMerge(&result, plain.result)
-	budget.recheckMask = 0
 	budget.keywordAdmitted = false
 	more := assembledLayer(p, decoded, budget, 0)
-	layerRecheck = budget.recheckMask
 	kwAdmitted = kwAdmitted || budget.keywordAdmitted
 	assembledMerge(&result, more)
-	return result, plainRecheck, layerRecheck, kwAdmitted
+	return result, kwAdmitted
 }
 
 // buildAssembledHexSegs partitions textViews[phase] into unchanged slices of
@@ -632,7 +361,7 @@ func buildAssembledHexSegs(base *assembledNestedBase, nibbles string, edits []ma
 			return
 		}
 		if lo == hi {
-			segs = append(segs, assembledByteSeg{basePhase: -1, viewStart: lo, changed: true})
+			segs = append(segs, assembledByteSeg{viewStart: lo, changed: true})
 			return
 		}
 		buf := make([]byte, hi-lo)
@@ -641,7 +370,7 @@ func buildAssembledHexSegs(base *assembledNestedBase, nibbles string, edits []ma
 			loNib := byte(reassemblyCodecs[0].values[nibbles[2*j+phase+1]] & 15)
 			buf[j-lo] = hiNib<<4 | loNib
 		}
-		segs = append(segs, assembledByteSeg{data: string(buf), basePhase: -1, viewStart: lo, changed: true})
+		segs = append(segs, assembledByteSeg{data: string(buf), viewStart: lo, changed: true})
 	}
 
 	prevJHi := 0
@@ -674,8 +403,6 @@ func buildAssembledHexSegs(base *assembledNestedBase, nibbles string, edits []ma
 		baseByteHi := baseByteLo + (jHi - jLo)
 		segs = append(segs, assembledByteSeg{
 			data:      base.views[basePhase][baseByteLo:baseByteHi],
-			basePhase: basePhase,
-			baseStart: baseByteLo,
 			viewStart: jLo,
 			changed:   false,
 		})
@@ -708,37 +435,6 @@ func assembledSegsMaterialize(segs []assembledByteSeg) string {
 		b.WriteString(seg.data)
 	}
 	return b.String()
-}
-
-func assembledSegsSlice(segs []assembledByteSeg, lo, hi int) string {
-	if hi <= lo || len(segs) == 0 {
-		return ""
-	}
-	idx := sort.Search(len(segs), func(i int) bool {
-		return segs[i].viewStart+len(segs[i].data) > lo
-	})
-	var b strings.Builder
-	b.Grow(hi - lo)
-	for i := idx; i < len(segs) && segs[i].viewStart < hi; i++ {
-		seg := segs[i]
-		if len(seg.data) == 0 {
-			continue
-		}
-		sLo := max(0, lo-seg.viewStart)
-		sHi := min(len(seg.data), hi-seg.viewStart)
-		if sHi > sLo {
-			b.WriteString(seg.data[sLo:sHi])
-		}
-	}
-	return b.String()
-}
-
-func assembledSegsByteAt(segs []assembledByteSeg, pos int) byte {
-	idx := sort.Search(len(segs), func(i int) bool {
-		return segs[i].viewStart+len(segs[i].data) > pos
-	})
-	seg := segs[idx]
-	return seg.data[pos-seg.viewStart]
 }
 
 // assembledProbeSegsLayer tests whether any inner-codec cue fires within
@@ -858,14 +554,6 @@ func assembledProbeSegsLayer(p *reassemblyPlan, segs []assembledByteSeg, budget 
 	return false, false
 }
 
-func isHTMLNumericBodyByte(b byte) bool {
-	return b >= '0' && b <= '9' || b >= 'a' && b <= 'f' || b >= 'A' && b <= 'F' || b == 'x' || b == 'X' || b == '#'
-}
-
-func isHTMLNumericTailByte(b byte) bool {
-	return b >= '0' && b <= '9' || b >= 'a' && b <= 'f' || b >= 'A' && b <= 'F'
-}
-
 func assembledUnescapeString(s string, escape int) string {
 	if escape == 1 {
 		if !strings.Contains(s, "&") {
@@ -877,236 +565,6 @@ func assembledUnescapeString(s string, escape int) string {
 		return s
 	}
 	return normalize.DecodeJSONUnicodeEscapes(s)
-}
-
-func assembledEscapeRanges(segs []assembledByteSeg, escape int) []assembledRange {
-	total := assembledSegsLen(segs)
-	margin := assembledJSONEscapeMarginBytes
-	if escape == 1 {
-		margin = assembledHTMLMarginBytes
-	}
-	var ranges []assembledRange
-	for _, seg := range segs {
-		if !seg.changed {
-			continue
-		}
-		lo := max(0, seg.viewStart-margin)
-		hi := min(total, seg.viewStart+len(seg.data)+margin)
-		if escape == 1 {
-			for lo > 0 && isHTMLNumericBodyByte(assembledSegsByteAt(segs, lo-1)) {
-				lo--
-			}
-			if lo > 0 && assembledSegsByteAt(segs, lo-1) == '&' {
-				lo--
-			}
-			for hi < total && isHTMLNumericTailByte(assembledSegsByteAt(segs, hi)) {
-				hi++
-			}
-			if hi < total && assembledSegsByteAt(segs, hi) == ';' {
-				hi++
-			}
-		}
-		if n := len(ranges); n > 0 && lo <= ranges[n-1].end {
-			ranges[n-1].end = max(ranges[n-1].end, hi)
-		} else {
-			ranges = append(ranges, assembledRange{lo, hi})
-		}
-	}
-	return ranges
-}
-
-// expandRangeForBaseEscapes widens r if either endpoint falls inside an
-// unchanged segment's own base escape edit, ensuring every unchanged gap aligns
-// cleanly to base.escaped[basePhase][escape].
-func expandRangesForBaseEscapes(segs []assembledByteSeg, base *assembledNestedBase, escape int, ranges []assembledRange) []assembledRange {
-	total := assembledSegsLen(segs)
-	adjustPoint := func(pos int, isEnd bool) int {
-		if pos <= 0 || pos >= total {
-			return pos
-		}
-		idx := sort.Search(len(segs), func(i int) bool {
-			return segs[i].viewStart+len(segs[i].data) > pos
-		})
-		if idx >= len(segs) {
-			return pos
-		}
-		seg := segs[idx]
-		if seg.changed || seg.basePhase < 0 {
-			return pos
-		}
-		edits := base.escapedEdits[seg.basePhase][escape]
-		if len(edits) == 0 {
-			return pos
-		}
-		basePos := seg.baseStart + (pos - seg.viewStart)
-		ei := sort.Search(len(edits), func(i int) bool { return edits[i].sourceEnd > basePos })
-		if ei < len(edits) && edits[ei].sourceStart <= basePos {
-			if isEnd {
-				delta := edits[ei].sourceEnd - basePos
-				return min(total, pos+delta)
-			}
-			delta := basePos - edits[ei].sourceStart
-			return max(0, pos-delta)
-		}
-		return pos
-	}
-	var merged []assembledRange
-	for _, r := range ranges {
-		lo := adjustPoint(r.start, false)
-		hi := adjustPoint(r.end, true)
-		if n := len(merged); n > 0 && lo <= merged[n-1].end {
-			merged[n-1].end = max(merged[n-1].end, hi)
-		} else {
-			merged = append(merged, assembledRange{lo, hi})
-		}
-	}
-	return merged
-}
-
-// projectBaseEscapedSlice maps an unchanged byte slice [baseLo, baseHi) in
-// base.views[basePhase] (whose endpoints do not cut any base escape edit) to
-// its exact slice in base.escaped[basePhase][escape].
-func projectBaseEscapedSlice(base *assembledNestedBase, basePhase, escape, baseLo, baseHi int) (string, bool) {
-	escaped := base.escaped[basePhase][escape]
-	if escaped == "" {
-		return base.views[basePhase][baseLo:baseHi], false
-	}
-	edits := base.escapedEdits[basePhase][escape]
-	mapOff := func(srcOff int) int {
-		i := sort.Search(len(edits), func(i int) bool { return edits[i].sourceEnd > srcOff })
-		if i == 0 {
-			return srcOff
-		}
-		prev := edits[i-1]
-		return srcOff + (prev.viewEnd - prev.sourceEnd)
-	}
-	escLo := mapOff(baseLo)
-	escHi := mapOff(baseHi)
-	// Any base edit inside [baseLo, baseHi) means this unchanged slice changed.
-	i := sort.Search(len(edits), func(i int) bool { return edits[i].sourceEnd > baseLo })
-	hasEdit := i < len(edits) && edits[i].sourceStart < baseHi
-	return escaped[escLo:escHi], hasEdit
-}
-
-func buildAssembledEscapedSegs(segs []assembledByteSeg, base *assembledNestedBase, escape int) (out []assembledByteSeg, changedBytes int, anyChange bool) {
-	ranges := expandRangesForBaseEscapes(segs, base, escape, assembledEscapeRanges(segs, escape))
-	total := assembledSegsLen(segs)
-	outPos := 0
-	emitUnchanged := func(gapLo, gapHi int) {
-		if gapHi <= gapLo {
-			return
-		}
-		idx := sort.Search(len(segs), func(i int) bool {
-			return segs[i].viewStart+len(segs[i].data) > gapLo
-		})
-		for i := idx; i < len(segs) && segs[i].viewStart < gapHi; i++ {
-			seg := segs[i]
-			if len(seg.data) == 0 {
-				continue
-			}
-			sLo := max(0, gapLo-seg.viewStart)
-			sHi := min(len(seg.data), gapHi-seg.viewStart)
-			if sHi <= sLo {
-				continue
-			}
-			// Gap lies strictly outside all changed segments, so seg.basePhase >= 0.
-			slice, hasEdit := projectBaseEscapedSlice(base, seg.basePhase, escape, seg.baseStart+sLo, seg.baseStart+sHi)
-			if hasEdit {
-				anyChange = true
-			}
-			out = append(out, assembledByteSeg{
-				data:      slice,
-				basePhase: seg.basePhase,
-				viewStart: outPos,
-				changed:   false,
-			})
-			outPos += len(slice)
-		}
-	}
-	cursor := 0
-	for _, r := range ranges {
-		emitUnchanged(cursor, r.start)
-		raw := assembledSegsSlice(segs, r.start, r.end)
-		dec := assembledUnescapeString(raw, escape)
-		if dec != raw {
-			anyChange = true
-		}
-		out = append(out, assembledByteSeg{
-			data:      dec,
-			basePhase: -1,
-			viewStart: outPos,
-			changed:   true,
-		})
-		outPos += len(dec)
-		changedBytes += len(dec)
-		cursor = r.end
-	}
-	emitUnchanged(cursor, total)
-	return out, changedBytes, anyChange
-}
-
-// assembledProbeEscapedPlain checks whether any decoder-allowed plain pattern
-// can match across a changed region of escapedSegs.
-func assembledProbeEscapedPlain(p *reassemblyPlan, escapedSegs []assembledByteSeg, budget *assembledBudget) bool {
-	total := assembledSegsLen(escapedSegs)
-	finiteMargin := p.assembled.plainMaxFiniteBytes + 2*utf8.UTFMax
-	unboundedMargin := 0
-	for _, id := range p.assembled.plainUnbounded {
-		if !budget.patterns.includes(p.patterns[id].genericCard) {
-			continue
-		}
-		if p.assembled.plainUnboundedAnchor[id] == nil {
-			return true
-		}
-		unboundedMargin = max(unboundedMargin, p.assembled.plainUnboundedAnchorBytes[id])
-	}
-	margin := max(finiteMargin, unboundedMargin)
-	var ranges []assembledRange
-	for _, seg := range escapedSegs {
-		if !seg.changed {
-			continue
-		}
-		lo := max(0, seg.viewStart-margin)
-		hi := min(total, seg.viewStart+len(seg.data)+margin)
-		if n := len(ranges); n > 0 && lo <= ranges[n-1].end {
-			ranges[n-1].end = max(ranges[n-1].end, hi)
-		} else {
-			ranges = append(ranges, assembledRange{lo, hi})
-		}
-	}
-	for _, r := range ranges {
-		win := assembledSegsSlice(escapedSegs, r.start, r.end)
-		for _, id := range p.assembled.plainUnbounded {
-			if !budget.patterns.includes(p.patterns[id].genericCard) {
-				continue
-			}
-			if p.assembled.plainUnboundedAnchor[id].MatchString(win) {
-				return true
-			}
-		}
-		for id, pattern := range p.patterns {
-			pattern = p.assembled.terminalPattern(id, pattern)
-			if pattern == nil || !p.assembled.decoderAllowed[id] || !budget.patterns.includes(pattern.genericCard) {
-				continue
-			}
-			if maxB := p.assembled.patternMaxBytes[id]; maxB < 0 || maxB > maxReassembledTokenLen {
-				continue
-			}
-			if pattern.keywords != nil {
-				noKW := *pattern
-				noKW.keywords = nil
-				noKW.keywordContext = nil
-				if _, _, ok := noKW.matchSpanInView(win, win); ok {
-					return true
-				}
-				continue
-			}
-			if _, _, ok := pattern.matchSpanInView(win, win); ok {
-				return true
-			}
-		}
-	}
-	return false
 }
 
 // assembledNibbleView decodes one hex phase of an already projected nibble
@@ -1202,6 +660,7 @@ func assembledNestedHexDelta(p *reassemblyPlan, text, nibbles string, base *asse
 		// Step II: HTML entity and JSON unicode escape passes. The true decoded
 		// view decides, exactly as the complete path does, whether an escape
 		// changes anything and whether it repeats the previous escape's result.
+		// Any view with an active escape takes the complete escape path.
 		var prior string
 		for escape := 1; escape <= 2; escape++ {
 			decoded := assembledUnescapeString(truth[phase], escape)
@@ -1209,56 +668,13 @@ func assembledNestedHexDelta(p *reassemblyPlan, text, nibbles string, base *asse
 				continue
 			}
 			prior = decoded
-			runFullEscape := func(alreadyCharged int) bool {
-				if !materializeFull() {
-					return false
-				}
-				escRes, _, _, _ := assembledNestedHexRunEscape(p, fullView, decoded, escape, budget, alreadyCharged)
-				assembledMerge(&result, escRes)
-				return !budget.stopped && !result.stopped && !budget.incomplete
-			}
-
-			if !base.hasEscape[escape] || !base.escapedDeltaOK[0][escape] || !base.escapedDeltaOK[1][escape] ||
-				base.escapedPlainRecheck[escape] || base.escapedLayerRecheck[escape] != 0 ||
-				(keywordsActive && base.hasKeyword) {
-				if !runFullEscape(0) {
-					break
-				}
-				continue
-			}
-
-			// The base escape map comes from a byte diff, which need not follow
-			// entity boundaries ("&amp;" keeps its leading "&" as unchanged).
-			// Reuse only a reconstruction that equals the true decoded view.
-			escapedSegs, changedBytes, _ := buildAssembledEscapedSegs(segs, base, escape)
-			if assembledSegsMaterialize(escapedSegs) != decoded {
-				if !runFullEscape(0) {
-					break
-				}
-				continue
-			}
-			if changedBytes > maxDecodeTotalBytes-budget.used {
-				budget.used = maxDecodeTotalBytes
-				budget.incomplete = true
-				result.incomplete = true
+			if !materializeFull() {
 				break
 			}
-			budget.used += changedBytes
-
-			needFullEsc := assembledProbeEscapedPlain(p, escapedSegs, budget)
-			if !needFullEsc {
-				admitted, stopped := assembledProbeSegsLayer(p, escapedSegs, budget)
-				if stopped {
-					budget.stopped = true
-					result.stopped = true
-					return result
-				}
-				needFullEsc = admitted
-			}
-			if needFullEsc {
-				if !runFullEscape(changedBytes) {
-					break
-				}
+			escRes, _ := assembledNestedHexRunEscape(p, fullView, decoded, escape, budget)
+			assembledMerge(&result, escRes)
+			if budget.stopped || result.stopped || budget.incomplete {
+				break
 			}
 		}
 		if budget.stopped || result.stopped || budget.incomplete {

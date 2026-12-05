@@ -280,7 +280,7 @@ func (m *decodingMemo) reassemblyInspect(view int) bool {
 	budget := &m.reassemblyBudget
 	*budget = assembledBudget{memo: m, used: m.assembledBytes, produced: m.reassemblyProduced, patterns: m.reassemblyPatterns, decoderOnly: !m.textualView(text), charged: m.assembledCharged, registry: m.assembledChargeRegistry, delta: m.assembledDelta}
 	skip := m.assembledSkip(view)
-	r, deltaSkip := assembledLayerIncremental(m.reassemblyPlan, text, budget, skip)
+	r := assembledLayer(m.reassemblyPlan, text, budget, skip)
 	// A walk stopped by cancellation has not proved this view empty, and it
 	// must not become an inspection-limit finding.
 	stopped := r.stopped || budget.stopped
@@ -294,7 +294,7 @@ func (m *decodingMemo) reassemblyInspect(view int) bool {
 			stopped = stopped || r.stopped || budget.stopped
 		}
 	}
-	if !stopped && skip == 0 && deltaSkip == 0 && !nested && !budget.admitted && !budget.incomplete && m.reassemblyPendingReplay[view] == nil {
+	if !stopped && skip == 0 && !nested && !budget.admitted && !budget.incomplete && m.reassemblyPendingReplay[view] == nil {
 		m.reassemblyPlan.emptyTerminal(key, true)
 	}
 	m.assembledBytes = budget.used

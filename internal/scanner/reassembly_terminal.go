@@ -22,32 +22,26 @@ import (
 // Inputs are raw bytes; non-alphabet bytes do not advance the symbol index.
 // This terminal handles one RFC layer, with no sparse or escape transducer.
 type assembledPlan struct {
-	nestedHex                 bool
-	nestedMinimum             int
-	shapeGroups               [textDLPCardPatterns + 1][5][]assembledShapeGroup
-	shapes                    []*assembledShape
-	unscreened                []int // Named residuals; these retain only historical scanner coverage.
-	admitted                  []*regexp.Regexp
-	active                    []bool
-	decoderAllowed            []bool
-	raw                       [5]literalAutomaton[reassemblyNeedle]
-	verify                    []*regexp.Regexp
-	literalBytes              []int
-	patternMaxBytes           []int
-	cueMargin                 [5]int
-	plainMaxFiniteBytes       int
-	plainUnbounded            []int
-	plainUnboundedAnchor      []*regexp.Regexp
-	plainUnboundedAnchorBytes []int
+	nestedHex       bool
+	nestedMinimum   int
+	shapeGroups     [textDLPCardPatterns + 1][5][]assembledShapeGroup
+	shapes          []*assembledShape
+	unscreened      []int // Named residuals; these retain only historical scanner coverage.
+	admitted        []*regexp.Regexp
+	active          []bool
+	decoderAllowed  []bool
+	raw             [5]literalAutomaton[reassemblyNeedle]
+	verify          []*regexp.Regexp
+	literalBytes    []int
+	patternMaxBytes []int
+	cueMargin       [5]int
 }
 
 func compileAssembledPlan(p *reassemblyPlan) (*assembledPlan, error) {
 	a := &assembledPlan{
-		verify:                    make([]*regexp.Regexp, len(p.patterns)),
-		literalBytes:              make([]int, len(p.patterns)),
-		patternMaxBytes:           make([]int, len(p.patterns)),
-		plainUnboundedAnchor:      make([]*regexp.Regexp, len(p.patterns)),
-		plainUnboundedAnchorBytes: make([]int, len(p.patterns)),
+		verify:          make([]*regexp.Regexp, len(p.patterns)),
+		literalBytes:    make([]int, len(p.patterns)),
+		patternMaxBytes: make([]int, len(p.patterns)),
 	}
 	for i := range a.patternMaxBytes {
 		a.patternMaxBytes[i] = -1
@@ -112,15 +106,7 @@ func compileAssembledPlan(p *reassemblyPlan) (*assembledPlan, error) {
 		}
 		a.active[id] = true
 		a.decoderAllowed[id] = canonical[pattern.name] == pattern.re.String() || assembledRawAdmits(tree)
-		maxB := reassemblyMaxBytes(tree)
-		a.patternMaxBytes[id] = maxB
-		if a.decoderAllowed[id] {
-			if maxB >= 0 && maxB <= maxReassembledTokenLen {
-				a.plainMaxFiniteBytes = max(a.plainMaxFiniteBytes, maxB)
-			} else {
-				a.plainUnbounded = append(a.plainUnbounded, id)
-			}
-		}
+		a.patternMaxBytes[id] = reassemblyMaxBytes(tree)
 		kind := 0
 		if canonical[pattern.name] == pattern.re.String() {
 			switch pattern.name {
@@ -201,22 +187,6 @@ func compileAssembledPlan(p *reassemblyPlan) (*assembledPlan, error) {
 			if prefix != nil {
 				a.verify[id] = prefix
 				a.literalBytes[id] = max(a.literalBytes[id], size)
-			}
-			if a.decoderAllowed[id] && (maxB < 0 || maxB > maxReassembledTokenLen) {
-				switch {
-				case prefix != nil:
-					a.plainUnboundedAnchor[id] = mustCompileScannerRegexp(strings.TrimPrefix(prefix.String(), "^"))
-					a.plainUnboundedAnchorBytes[id] = size
-				case kind == 1:
-					// Discord Bot Token: every match contains either "mfa." or ".<6 token runes>.".
-					a.plainUnboundedAnchor[id] = mustCompileScannerRegexp(`(?i:\.[A-Za-z0-9_-]{6}\.|mfa\.)`)
-					a.plainUnboundedAnchorBytes[id] = 8 * utf8.UTFMax
-				default:
-					a.plainUnboundedAnchor[id] = mustCompileScannerRegexp("(?:" + strings.Join(quoted, "|") + ")")
-					for _, lit := range literals {
-						a.plainUnboundedAnchorBytes[id] = max(a.plainUnboundedAnchorBytes[id], len(lit)*utf8.UTFMax)
-					}
-				}
 			}
 		}
 	}
