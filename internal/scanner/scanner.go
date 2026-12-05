@@ -5525,8 +5525,12 @@ var nonSecretEnvNames = map[string]struct{}{
 	// Shell and terminal
 	"SHELL": {}, "SHLVL": {}, "TERM": {}, "TERM_PROGRAM": {},
 	"COLORTERM": {}, "COLORFGBG": {},
-	// Locale
-	"LANG": {}, "LANGUAGE": {},
+	// Locale and time zone. A TZ name such as an IANA zone ID clears the
+	// length and entropy floors but is public configuration.
+	"LANG": {}, "LANGUAGE": {}, "TZ": {},
+	// Proxy bypass lists hold host names and CIDRs, never credentials. The
+	// proxy URL variables themselves can carry userinfo and stay scanned.
+	"NO_PROXY": {},
 	// Display
 	"DISPLAY": {}, "WAYLAND_DISPLAY": {},
 	// Editor

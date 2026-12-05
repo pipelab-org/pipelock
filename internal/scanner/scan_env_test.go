@@ -401,6 +401,10 @@ func TestExtractEnvSecrets_SkipsNonSecretNames(t *testing.T) {
 	t.Setenv("GITHUB_API_URL", "https://api.github.com")
 	t.Setenv("GITHUB_GRAPHQL_URL", "https://api.github.com/graphql")
 	t.Setenv("GITHUB_SERVER_URL", "https://github.com")
+	testTZ := "America/Argentina/Buenos_Aires"
+	testNoProxy := "localhost,127.0.0.1,::1,.internal.example"
+	t.Setenv("TZ", testTZ)
+	t.Setenv("NO_PROXY", testNoProxy)
 
 	// Also set a real secret to confirm those still get collected.
 	// Split at regex boundary to avoid self-scan false positive.
@@ -421,6 +425,8 @@ func TestExtractEnvSecrets_SkipsNonSecretNames(t *testing.T) {
 		"https://api.github.com":         "GITHUB_API_URL",
 		"https://api.github.com/graphql": "GITHUB_GRAPHQL_URL",
 		"https://github.com":             "GITHUB_SERVER_URL",
+		testTZ:                           "TZ",
+		testNoProxy:                      "NO_PROXY",
 	}
 	for _, s := range secrets {
 		if name, ok := skipped[s]; ok {
@@ -462,6 +468,9 @@ func TestIsNonSecretEnvName(t *testing.T) {
 		{"GITHUB_API_URL", true},
 		{"GITHUB_GRAPHQL_URL", true},
 		{"GITHUB_SERVER_URL", true},
+		{"TZ", true},
+		{"NO_PROXY", true},
+		{"no_proxy", true},
 		// Prefix matches
 		{"LC_ALL", true},
 		{"LC_CTYPE", true},
@@ -482,6 +491,11 @@ func TestIsNonSecretEnvName(t *testing.T) {
 		{"ANTHROPIC_API_KEY", false},
 		{"PIPELOCK_TOKEN", false},
 		{"GITHUB_TOKEN", false},
+		// Proxy URLs can embed userinfo credentials, so they stay scanned.
+		{"HTTP_PROXY", false},
+		{"HTTPS_PROXY", false},
+		{"ALL_PROXY", false},
+		{"https_proxy", false},
 	}
 
 	for _, tt := range tests {
