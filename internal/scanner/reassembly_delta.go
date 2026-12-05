@@ -1109,12 +1109,37 @@ func assembledProbeEscapedPlain(p *reassemblyPlan, escapedSegs []assembledByteSe
 	return false
 }
 
+// assembledNibbleView decodes one hex phase of an already projected nibble
+// string. It verifies reconstructed segments only, so it charges nothing.
+func assembledNibbleView(nibbles string, phase int) string {
+	n := max(0, (len(nibbles)-phase)/2)
+	buf := make([]byte, n)
+	for j := range n {
+		hi := byte(reassemblyCodecs[0].values[nibbles[2*j+phase]] & 15)
+		lo := byte(reassemblyCodecs[0].values[nibbles[2*j+phase+1]] & 15)
+		buf[j] = hi<<4 | lo
+	}
+	return string(buf)
+}
+
 func assembledNestedHexDelta(p *reassemblyPlan, text, nibbles string, base *assembledNestedBase, edits []matchingEdit, budget *assembledBudget) (result reassemblyResult) {
+	// Reuse is sound only when every unchanged segment is a contiguous slice of
+	// an inspected base view and the reconstruction equals the true view. Any
+	// disagreement falls back to complete inspection before anything is charged.
+	var allSegs [2][]assembledByteSeg
+	var truth [2]string
+	for phase := range 2 {
+		allSegs[phase] = buildAssembledHexSegs(base, nibbles, edits, phase)
+		truth[phase] = assembledNibbleView(nibbles, phase)
+		if assembledSegsMaterialize(allSegs[phase]) != truth[phase] {
+			return assembledNestedHexFull(p, text, nibbles, budget, false)
+		}
+	}
 	charges := budget.chargesFor(text)
 	keywordsActive := budget.memo.keywordsActive()
 
 	for phase := range 2 {
-		segs := buildAssembledHexSegs(base, nibbles, edits, phase)
+		segs := allSegs[phase]
 		if len(segs) == 0 {
 			continue
 		}
@@ -1144,7 +1169,7 @@ func assembledNestedHexDelta(p *reassemblyPlan, text, nibbles string, base *asse
 					return false
 				}
 			}
-			fullView = assembledSegsMaterialize(segs)
+			fullView = truth[phase]
 			fullReady = true
 			if keywordsActive {
 				budget.memo.registerReassemblyKeywordView(text, fullView, 0, phase)
@@ -1174,42 +1199,26 @@ func assembledNestedHexDelta(p *reassemblyPlan, text, nibbles string, base *asse
 			}
 		}
 
-		// Step II: HTML entity and JSON unicode escape passes.
-		var priorFull string
+		// Step II: HTML entity and JSON unicode escape passes. The true decoded
+		// view decides, exactly as the complete path does, whether an escape
+		// changes anything and whether it repeats the previous escape's result.
+		var prior string
 		for escape := 1; escape <= 2; escape++ {
+			decoded := assembledUnescapeString(truth[phase], escape)
+			if decoded == truth[phase] || decoded == prior {
+				continue
+			}
+			prior = decoded
 			runFullEscape := func(alreadyCharged int) bool {
 				if !materializeFull() {
 					return false
 				}
-				decoded := assembledUnescapeString(fullView, escape)
-				if decoded == fullView || decoded == priorFull {
-					return true
-				}
-				priorFull = decoded
 				escRes, _, _, _ := assembledNestedHexRunEscape(p, fullView, decoded, escape, budget, alreadyCharged)
 				assembledMerge(&result, escRes)
 				return !budget.stopped && !result.stopped && !budget.incomplete
 			}
 
-			if !base.hasEscape[escape] {
-				anyChanged := false
-				for _, r := range assembledEscapeRanges(segs, escape) {
-					win := assembledSegsSlice(segs, r.start, r.end)
-					if assembledUnescapeString(win, escape) != win {
-						anyChanged = true
-						break
-					}
-				}
-				if !anyChanged {
-					continue
-				}
-				if !runFullEscape(0) {
-					break
-				}
-				continue
-			}
-
-			if !base.escapedDeltaOK[0][escape] || !base.escapedDeltaOK[1][escape] ||
+			if !base.hasEscape[escape] || !base.escapedDeltaOK[0][escape] || !base.escapedDeltaOK[1][escape] ||
 				base.escapedPlainRecheck[escape] || base.escapedLayerRecheck[escape] != 0 ||
 				(keywordsActive && base.hasKeyword) {
 				if !runFullEscape(0) {
@@ -1218,8 +1227,14 @@ func assembledNestedHexDelta(p *reassemblyPlan, text, nibbles string, base *asse
 				continue
 			}
 
-			escapedSegs, changedBytes, anyChange := buildAssembledEscapedSegs(segs, base, escape)
-			if !anyChange {
+			// The base escape map comes from a byte diff, which need not follow
+			// entity boundaries ("&amp;" keeps its leading "&" as unchanged).
+			// Reuse only a reconstruction that equals the true decoded view.
+			escapedSegs, changedBytes, _ := buildAssembledEscapedSegs(segs, base, escape)
+			if assembledSegsMaterialize(escapedSegs) != decoded {
+				if !runFullEscape(0) {
+					break
+				}
 				continue
 			}
 			if changedBytes > maxDecodeTotalBytes-budget.used {

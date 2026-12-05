@@ -457,3 +457,53 @@ func TestReassemblyDelta_TopLevelLayerBenignCueDoesNotExhaustBudget(t *testing.T
 		t.Fatalf("real key missed when benign cue existed in base: clean=%v matches=%v", res2.Clean, matchNames(res2.Matches))
 	}
 }
+
+// A byte diff from a hex view to its HTML-decoded form keeps the leading "&"
+// of "&amp;" as unchanged and records only "amp;" as deleted. A reuse window
+// that starts inside that entity would otherwise rebuild "&amp;" where the
+// true decoded view has "&", and the phantom "amp" symbols break the inner hex
+// cue of a key that only the decoded variant carries.
+func TestReassemblyDelta_SelfPrefixEntityGapDoesNotHideNestedKey(t *testing.T) {
+	cfg := config.Defaults()
+	cfg.Internal = nil
+	cfg.DLP.ScanEnv = false
+	sc := MustNew(cfg)
+	t.Cleanup(sc.Close)
+	p := sc.reassemblyPlan
+
+	keyHex := hex.EncodeToString([]byte(inspectionLimitAWSKey()))
+	filler := strings.Repeat("ghijk lmnop qrstu vwxyz ", 120)
+	for split := 1; split <= 5; split++ {
+		for offset := 36; offset <= 42; offset++ {
+			prefix := filler + "&amp;ghij " + filler[:300]
+			payload := keyHex[:split] + "&amp;" + keyHex[split:]
+			changed := len(prefix) + split + offset
+			if changed >= len(prefix)+len(payload) {
+				continue
+			}
+			view := prefix + payload + " " + filler
+			broken := []byte(view)
+			broken[changed] = 'z'
+
+			// Direct terminal parity: a base inspected first must not hide the
+			// key a fresh inspection of the variant finds.
+			variant := hex.EncodeToString([]byte(view))
+			shared := &assembledBudget{patterns: textDLPAllPatterns, produced: map[assembledIdentity]struct{}{}}
+			assembledNestedHexAdmitted(p, hex.EncodeToString(broken), shared)
+			got := assembledNestedHexAdmitted(p, variant, shared)
+			want := assembledNestedHexAdmitted(p, variant, &assembledBudget{patterns: textDLPAllPatterns, produced: map[assembledIdentity]struct{}{}})
+			if reassemblyDecision(want) != "DETECT" || reassemblyDecision(got) != "DETECT" {
+				t.Fatalf("split=%d offset=%d: fresh=%s after-base=%s", split, offset, reassemblyDecision(want), reassemblyDecision(got))
+			}
+
+			// End to end: only the HTML-decoded whole-body variant restores the
+			// outer nibble that completes the key.
+			cut := 2*changed + 1
+			body := reassemblyBang(variant[:cut]) + fmt.Sprintf("&#%d;", variant[cut]) + reassemblyBang(variant[cut+1:])
+			res := sc.ScanTextForDLP(t.Context(), body)
+			if !slices.Contains(matchNames(res.Matches), "AWS Access ID") {
+				t.Fatalf("split=%d offset=%d: key missed: clean=%v incomplete=%v matches=%v", split, offset, res.Clean, res.Incomplete, matchNames(res.Matches))
+			}
+		}
+	}
+}
