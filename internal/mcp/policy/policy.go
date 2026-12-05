@@ -666,7 +666,13 @@ func (pc *Config) checkToolCallWithArgs(toolName string, argStrings []string, ra
 				linkNotes = appendUniqueNotes(linkNotes, notes)
 			} else {
 				if commandTargets == nil {
-					m, notes := pc.commandWriteTargets(argStrings, views, gitTool, checkInput)
+					cmdArgs, cmdViews := argStrings, views
+					if !gitTool && checkInput {
+						if scoped, ok := shellCommandStrings(rawArgs); ok {
+							cmdArgs, cmdViews = scoped, buildArgViews(scoped, false, nil, true)
+						}
+					}
+					m, notes := pc.commandWriteTargets(cmdArgs, cmdViews, gitTool, checkInput)
 					commandTargets = &m
 					linkNotes = appendUniqueNotes(linkNotes, notes)
 				}
@@ -2353,7 +2359,7 @@ func DefaultToolPolicyRules() []config.ToolPolicyRule {
 			// directory options, option words after operands, download and
 			// extraction outputs, moves and links of whole directories.
 			Name:        "Protected Path Write via Command",
-			ToolPattern: `(?i)^(bash|shell|exec|run_command|execute|terminal|bash_exec)$`,
+			ToolPattern: `(?i)^(bash|shell|exec|run_command|execute|terminal|bash_exec|git)$`,
 			ArgPattern:  `(?i)(` + persistencePathPattern + `|` + profileWriteTargetPattern + `)`,
 			ArgSource:   config.ToolPolicyArgSourceCommandWriteTargets,
 			Action:      config.ActionBlock,

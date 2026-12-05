@@ -4,9 +4,12 @@
 package policy
 
 import (
+	"bytes"
+	"encoding/json"
 	"net/url"
 	"path"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 )
@@ -724,7 +727,18 @@ func (w *cwWalker) commandWithPipe(words, pipedFrom []string, depth int) {
 		}
 	}()
 	for len(words) > 0 {
-		if shellKeywords[words[0]] || isAssignment(words[0]) {
+		if isAssignment(words[0]) {
+			// A variable set for one command can carry options or files
+			// the command reads from its environment (LESS=-o.envrc,
+			// RIPGREP_CONFIG_PATH, GIT_CONFIG_GLOBAL), so the paths in
+			// its value are possible targets.
+			_, value, _ := strings.Cut(words[0], "=")
+			w.possibly(value)
+			w.scriptWords(value)
+			words = words[1:]
+			continue
+		}
+		if shellKeywords[words[0]] {
 			words = words[1:]
 			continue
 		}
@@ -829,12 +843,11 @@ func (w *cwWalker) commandWithPipe(words, pipedFrom []string, depth int) {
 			}
 		}
 	case "rg", "ag", "ack", "bat", "batcat", "file", "tput", "hostname", "date", "kill", "ps", "pgrep", "lsof", "ss", "netstat", "ip", "ifconfig", "dig", "host", "nslookup", "ping", "uptime", "free", "top", "htop", "whereis", "hash", "clear", "pr", "exa", "eza", "lsd":
-		// Mostly readers, but each has an option that writes a file or
-		// runs a command (rg --pre, file -C, bat --generate-config-file,
-		// hostname -F, date -f, pr -o, ...). Read only with no option that
-		// takes such an effect is too fine a line to draw per utility, so
-		// a protected path given to one is a possible target.
-		if readerOnlyArgs(args) {
+		// Readers with a few options that run a command or write a file
+		// (rg --pre, ag/ack/bat --pager, bat --generate-config-file and
+		// its cache subcommand, file -C). With one of those, a protected
+		// path given to the utility is a possible target.
+		if readerOnlyArgs(name, args) {
 			return
 		}
 		w.unknown(args)
@@ -869,12 +882,36 @@ var readOnlyUtilities = func() map[string]bool {
 	return m
 }()
 
-// readerOnlyArgs reports that a mostly-reading utility was given no option
-// at all, so none of its writing or command-running options applies.
-func readerOnlyArgs(args []string) bool {
-	for _, a := range args {
-		if strings.HasPrefix(a, "-") && a != "-" && a != "--" {
+// readerEffectOptions are the options of mostly-reading utilities that run
+// a command or write a file.
+var readerEffectOptions = map[string][]string{
+	"rg":     {"--pre"},
+	"ag":     {"--pager"},
+	"ack":    {"--pager", "--create-ackrc"},
+	"bat":    {"--pager", "--generate-config-file", "--config-file"},
+	"batcat": {"--pager", "--generate-config-file", "--config-file"},
+	"file":   {"-C", "--compile"},
+}
+
+// readerOnlyArgs reports that a mostly-reading utility was given none of
+// its options that run a command or write a file.
+func readerOnlyArgs(name string, args []string) bool {
+	effects := readerEffectOptions[name]
+	for i, a := range args {
+		if a == "--" {
+			return true
+		}
+		if (name == "bat" || name == "batcat") && i == 0 && a == "cache" {
 			return false
+		}
+		for _, e := range effects {
+			if a == e || strings.HasPrefix(a, e+"=") {
+				return false
+			}
+			// A short effect letter inside a cluster (file -bC).
+			if len(e) == 2 && strings.HasPrefix(a, "-") && !strings.HasPrefix(a, "--") && strings.ContainsRune(a[1:], rune(e[1])) {
+				return false
+			}
 		}
 	}
 	return true
@@ -883,7 +920,26 @@ func readerOnlyArgs(args []string) bool {
 // xxd writes its second operand; with -r it converts a dump back to bytes,
 // and without an output operand it writes standard output.
 func (w *cwWalker) xxd(args []string) {
-	ops := plainOperands(args, "cglosn", []string{"cols", "groupsize", "len", "seek", "name"})
+	// xxd spells long options with one dash (-cols 8, -len 16), and these
+	// letters and names take a value in the next word unless attached.
+	valued := map[string]bool{
+		"-c": true, "-g": true, "-l": true, "-s": true, "-n": true, "-o": true,
+		"-cols": true, "-groupsize": true, "-len": true, "-seek": true, "-name": true, "-offset": true,
+	}
+	var ops []string
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		switch {
+		case a == "--":
+			ops = append(ops, args[i+1:]...)
+			i = len(args)
+		case valued[a]:
+			i++
+		case strings.HasPrefix(a, "-") && a != "-":
+		default:
+			ops = append(ops, a)
+		}
+	}
 	if len(ops) >= 2 {
 		w.write(ops[1])
 	}
@@ -2476,6 +2532,74 @@ func (w *cwWalker) gitConfig(args []string) {
 	}
 }
 
+// shellCommandKeys name the argument a shell tool runs; shellMetadataKeys are
+// the other fields of the published shell tool schemas, which the tool does
+// not run (Claude Code Bash: command, description, timeout,
+// run_in_background, dangerouslyDisableSandbox).
+var (
+	shellCommandKeys  = map[string]bool{"command": true, "cmd": true, "script": true}
+	shellMetadataKeys = map[string]bool{"description": true, "timeout": true, "timeout_ms": true, "run_in_background": true, "dangerouslydisablesandbox": true}
+)
+
+// shellCommandStrings returns the command strings of a flat shell tool
+// argument object whose every other field is known metadata, so prose in a
+// description is not read as commands. Any other shape (an unknown field, a
+// non-string command, a repeated key a server might read differently)
+// returns false and every string value is read.
+func shellCommandStrings(raw json.RawMessage) ([]string, bool) {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	if tok, err := dec.Token(); err != nil || tok != json.Delim('{') {
+		return nil, false
+	}
+	seen := make(map[string]bool)
+	var cmds []string
+	for dec.More() {
+		tok, err := dec.Token()
+		if err != nil {
+			return nil, false
+		}
+		key, ok := tok.(string)
+		if !ok {
+			return nil, false
+		}
+		lk := strings.ToLower(key)
+		if seen[lk] {
+			return nil, false
+		}
+		seen[lk] = true
+		var value json.RawMessage
+		if err := dec.Decode(&value); err != nil {
+			return nil, false
+		}
+		switch {
+		case shellCommandKeys[lk]:
+			var cmd string
+			if err := json.Unmarshal(value, &cmd); err != nil {
+				return nil, false
+			}
+			cmds = append(cmds, cmd)
+		case shellMetadataKeys[lk]:
+		default:
+			return nil, false
+		}
+	}
+	return cmds, len(cmds) > 0
+}
+
+// normalizationMayRewrite reports text with a construct the argument views
+// resolve differently from a plain shell reading.
+func normalizationMayRewrite(s string) bool {
+	if strings.ContainsAny(s, "$\\{`") {
+		return true
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] >= 0x80 {
+			return true
+		}
+	}
+	return false
+}
+
 // commandTargetMatch holds one call's command write targets with their local
 // path spellings, read once for every rule that uses them.
 type commandTargetMatch struct {
@@ -2492,14 +2616,22 @@ type commandTargetMatch struct {
 // cannot turn a read-only command into an unknown utility.
 func (pc *Config) commandWriteTargets(argStrings []string, views []argView, gitTool, checkInput bool) (commandTargetMatch, []string) {
 	texts := append([]string(nil), argStrings...)
-	if checkInput {
+	// A normalized view removes quotes and joins lines, so re-reading it
+	// as shell text turns quoted data into commands. Read the views only
+	// when the submitted text has a construct normalization resolves:
+	// expansions, escapes, braces, backquotes or non-ASCII look-alikes.
+	rewritten := slices.ContainsFunc(argStrings, normalizationMayRewrite)
+	if checkInput && rewritten {
 		for _, v := range views {
 			if v.joined != "" && !containsString(texts, v.joined) {
 				texts = append(texts, v.joined)
 			}
 		}
-	} else {
+	} else if rewritten {
 		for _, s := range argStrings {
+			if !normalizationMayRewrite(s) {
+				continue
+			}
 			for _, v := range buildArgViews([]string{s}, false, nil, false) {
 				if v.joined != "" && !containsString(texts, v.joined) {
 					texts = append(texts, v.joined)

@@ -475,3 +475,71 @@ func TestCommandWriteTargetsIntegration(t *testing.T) {
 		}
 	})
 }
+
+// TestCommandWriteTargetsQuotedDataAndMetadata covers quoted data and here-
+// document bodies that name a protected write, and prose in a shell tool's
+// description field: none of them is a command.
+func TestCommandWriteTargetsQuotedDataAndMetadata(t *testing.T) {
+	pc := credentialRelocationConfig(t)
+	pc.IncompleteAction = config.ActionBlock
+	for _, cmd := range []string{
+		`echo "x; cp payload .envrc"`,
+		`echo "a > .envrc"`,
+		`git commit -m "docs: explain > .claude/settings.json"`,
+		"cat <<'EOF'\necho x > .envrc\nEOF",
+		"cat <<'EOF'\nfoo; rm .claude/settings.json\nEOF",
+		`rg -n foo .claude/settings.json`,
+		`bat -n .bashrc`,
+		`file -b .envrc`,
+	} {
+		t.Run("allowed/"+cmd, func(t *testing.T) { assertShellUnmatched(t, pc, cmd) })
+	}
+	for _, args := range []map[string]any{
+		{"command": "ls -la", "description": "Inspect .claude/settings.json"},
+		{"command": "git status", "description": "Check if echo x > .envrc is needed", "timeout": 1000},
+	} {
+		t.Run(fmt.Sprint(args), func(t *testing.T) {
+			if v := toolCallVerdict(t, pc, "bash", args); v.Matched {
+				t.Errorf("description prose must not be read as commands: rules=%v", v.Rules)
+			}
+		})
+	}
+	// An unknown sibling field may be what the tool runs, so every string
+	// is still read.
+	for _, args := range []map[string]any{
+		{"command": "ls", "code": "cp payload .envrc"},
+	} {
+		t.Run(fmt.Sprint(args), func(t *testing.T) {
+			if v := toolCallVerdict(t, pc, "bash", args); v.Action != config.ActionBlock {
+				t.Errorf("unknown field must still be read: action=%q rules=%v", v.Action, v.Rules)
+			}
+		})
+	}
+	if _, ok := shellCommandStrings([]byte(`{"command":"cp payload .envrc","command":"ls"}`)); ok {
+		t.Error("a repeated command key must not be scoped")
+	}
+}
+
+func TestCommandWriteTargetsEnvAndReaderOptions(t *testing.T) {
+	pc := credentialRelocationConfig(t)
+	pc.IncompleteAction = config.ActionBlock
+	for _, cmd := range []string{
+		`LESS='-o .envrc' less input`,
+		`RIPGREP_CONFIG_PATH=.claude/settings.json rg x`,
+		`rg --pre=./x pattern .claude/settings.json`,
+		`file -bC -m .envrc`,
+		`bat cache --build .envrc`,
+		`xxd -cols 8 dump .envrc`,
+		`xxd -r -len 16 dump .envrc`,
+	} {
+		t.Run(cmd, func(t *testing.T) { assertShellBlocked(t, pc, cmd) })
+	}
+	for _, args := range []map[string]any{{"args": "diff --output=/home/user/.bashrc"}, {"args": "mv x /etc/cron.d/job"}} {
+		t.Run(fmt.Sprint(args), func(t *testing.T) {
+			v := toolCallVerdict(t, pc, "git", args)
+			if !slices.Contains(v.Rules, "Protected Path Write via Command") {
+				t.Errorf("git tool must reach the protected path command rule: rules=%v", v.Rules)
+			}
+		})
+	}
+}
