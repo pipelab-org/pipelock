@@ -25,6 +25,11 @@ type storedInjectionView struct {
 	size   int
 	parent int
 	edits  []injectionDecodeEdit
+	// lineage is the view this one was decoded from. parent is only the
+	// storage base of a packed view.
+	lineage   int
+	nesting   injectionNesting
+	nestReady bool
 }
 
 type injectionDecodeEdit struct {
@@ -106,7 +111,7 @@ func (v storedInjectionView) decodeView() injectionDecodeView {
 
 func newInjectionDecodeQueue(root string, shareLines bool) injectionDecodeQueue {
 	q := injectionDecodeQueue{
-		views:  []storedInjectionView{{injectionDecodeView: injectionDecodeView{text: root}}},
+		views:  []storedInjectionView{{injectionDecodeView: injectionDecodeView{text: root}, nestReady: true}},
 		flat:   map[string]struct{}{root: {}},
 		packed: make(map[int]map[[32]byte][]int),
 		first:  make(map[string]int),
@@ -273,4 +278,18 @@ func (q *injectionDecodeQueue) add(stored storedInjectionView, view injectionDec
 	}
 	stored.injectionDecodeView = view
 	q.views = append(q.views, stored)
+}
+
+// nesting returns the byte nesting levels of a view, derived on first use
+// from its lineage. Only views whose lineage reaches the depth cap need it.
+func (q *injectionDecodeQueue) nesting(index int) injectionNesting {
+	stored := &q.views[index]
+	if !stored.nestReady {
+		lineage := stored.lineage
+		parent := q.nesting(lineage)
+		nesting := deriveInjectionNesting(q.decodeView(lineage).text, parent, q.decodeView(index).text)
+		stored = &q.views[index]
+		stored.nesting, stored.nestReady = nesting, true
+	}
+	return stored.nesting
 }

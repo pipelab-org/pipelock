@@ -165,24 +165,93 @@ func (s *Scanner) walkAdditionalInjectionViews(ctx context.Context, content, tar
 
 // visitAdditionalInjectionViews owns queue admission and decode limits. The
 // visitor can stop after a finding and can record a negative matching proof.
+//
+// The walk has two phases. The first is the lineage-capped walk: a view is
+// decoded only while fewer than responseDecodeMaxDepth transforms produced
+// it, and storage and budgets are unchanged. Ordinary text often holds more
+// independent escape kinds than that, so a lineage can pass the cap with no
+// byte decoded twice. The second phase therefore takes the views the first
+// phase dropped at the lineage cap or the retained-byte budget, and admits
+// them and their descendants by byte nesting levels instead. It has its own
+// retained-byte allowance and shares every other limit. Because the first
+// phase is unchanged and finishes first, every view it inspects is still
+// inspected, and a walk the first phase completes is the whole walk.
 func visitAdditionalInjectionViews(ctx context.Context, content string, options injectionWalkOptions, visit func(int, injectionDecodeView, injectionDecodeView, injectionDecodeAlignment, bool, *responseDeltaProof) bool) (bool, error) {
 	outbound, _ := ctx.Value(outboundInjectionContextKey{}).(bool)
 	queue := newInjectionDecodeQueue(content, outbound)
 	queue.views[0].proof = options.rootProof
-	used := 0
-	expanded := 0
-	sparseExpanded := 0
-	incomplete := false
-	for head := 0; head < len(queue.views); head++ {
+	w := injectionWalk{queue: &queue, outbound: outbound, workLimit: options.outboundWorkLimit, visit: visit}
+	if stop, err := w.expand(ctx, 0, false); stop || err != nil {
+		return w.incomplete || w.pending > 0, err
+	}
+	extended := len(queue.views)
+	deferred := w.deferred
+	w.deferred, w.extended = nil, true
+	var nestingHead int
+	var parentNesting injectionNesting
+	nestingReady := false
+	for i, d := range deferred {
 		if err := ctx.Err(); err != nil {
-			return incomplete, err
+			return true, err
 		}
-		parent := queue.decodeView(head)
+		if d.pending {
+			w.pending--
+		}
+		parent := queue.decodeView(d.head)
+		nested := parent.depth >= responseDecodeMaxDepth
+		if nested && (!nestingReady || nestingHead != d.head) {
+			nestingHead, parentNesting, nestingReady = d.head, queue.nesting(d.head), true
+		}
+		if !w.admit(d.head, parent, nested, parentNesting, d.view) {
+			for _, rest := range deferred[i+1:] {
+				w.incomplete = w.incomplete || rest.pending
+			}
+			return w.incomplete, nil
+		}
+	}
+	if stop, err := w.expand(ctx, extended, true); stop || err != nil {
+		return w.incomplete, err
+	}
+	return w.incomplete, ctx.Err()
+}
+
+type injectionWalk struct {
+	queue     *injectionDecodeQueue
+	outbound  bool
+	workLimit int
+	visit     func(int, injectionDecodeView, injectionDecodeView, injectionDecodeAlignment, bool, *responseDeltaProof) bool
+	// used is the lineage-capped phase's retained-byte charge. extendedUsed
+	// is the second phase's own allowance. Both phases share expanded,
+	// sparseExpanded and the candidate count.
+	used, extendedUsed, expanded, sparseExpanded int
+	extended                                     bool
+	incomplete                                   bool
+	// deferred holds views the first phase dropped at the lineage cap or the
+	// retained-byte budget. pending counts those the first phase would have
+	// reported as incomplete.
+	deferred []injectionDeferredView
+	pending  int
+}
+
+type injectionDeferredView struct {
+	head    int
+	view    injectionDecodeView
+	pending bool
+}
+
+// expand decodes heads from start onward. It reports stop when the visitor
+// ended the walk.
+func (w *injectionWalk) expand(ctx context.Context, start int, extended bool) (bool, error) {
+	for head := start; head < len(w.queue.views); head++ {
+		if err := ctx.Err(); err != nil {
+			return false, err
+		}
+		parent := w.queue.decodeView(head)
 		if len(parent.text) > maxDecodeTotalBytes {
 			// The caller already scanned this text. A larger plain payload is
 			// not a decoding limit; only a transform we will not open is.
 			if additionalInjectionTransformApplies(parent.text) || normalize.ContainsTags(parent.text) || hasTextEncoding(parent.text) {
-				incomplete = true
+				w.incomplete = true
 			}
 			continue
 		}
@@ -190,75 +259,125 @@ func visitAdditionalInjectionViews(ctx context.Context, content string, options 
 		views, outcome := expandResponseDecodeStep(context.Background(), parent.text, responseDecodeStepOptions{
 			applied: parent.applied, additionalInjection: true, recoverQP: true,
 		})
-		incomplete = incomplete || outcome.Truncated
+		w.incomplete = w.incomplete || outcome.Truncated
+		// A lineage within the cap needs no byte levels: no byte can be
+		// deeper than its lineage.
+		nested := extended && parent.depth >= responseDecodeMaxDepth
+		var parentNesting injectionNesting
+		if nested && len(views) != 0 {
+			parentNesting = w.queue.nesting(head)
+		}
 		for _, view := range views {
-			digest, duplicate := queue.lookup(view.text)
-			if duplicate {
-				continue
-			}
-			// One transform of the scanned input, and HTML extraction of that
-			// transform, must not push each other out of the retained-byte
-			// budget. Charging them did: tag stripping was dropped on a page
-			// still inside the response cap, including after entity decoding.
-			htmlOfDecoded := view.label == injectionHTMLTextLabel && parent.depth == 1 && !strings.Contains(parent.applied, injectionHTMLTextLabel)
-			charge := parent.depth > 0 && !htmlOfDecoded
-			if parent.depth >= responseDecodeMaxDepth || len(queue.views) >= maxDecodeCandidates || len(view.text) > maxDecodeTotalBytes ||
-				(outbound && charge && len(view.text) > options.outboundWorkLimit-expanded) {
-				// A leftover shorter than an encoded segment cannot hold a phrase.
-				// The same floor is minSegmentDecodeLen.
-				if view.label == "" && len(view.text) < minSegmentDecodeLen {
-					continue
-				}
-				incomplete = true
-				continue
-			}
-			remaining := maxDecodeTotalBytes
-			if charge {
-				remaining -= used
-			}
-			stored, cost := queue.prepare(view.text, remaining, !charge)
-			sparse := charge && len(view.text) <= inboundSparseInjectionDecodeBytes-sparseExpanded
-			aligned := view.label != "" && len(view.text) >= responseMemoMinBytes && (cost <= remaining || sparse)
-			var alignment injectionDecodeAlignment
-			if aligned {
-				alignment = queue.align(head, parent, view)
-				if sparse {
-					if packed, sparseCost := alignment.prepare(view.text, remaining); sparseCost != 0 && sparseCost < cost {
-						stored, cost = packed, sparseCost
-						sparseExpanded += len(view.text)
-					}
-				}
-			}
-			if cost > remaining {
-				incomplete = incomplete || view.label != "" || len(view.text) >= minSegmentDecodeLen
-				continue
-			}
-			if aligned {
-				if _, exists := queue.first[view.label]; !exists {
-					queue.first[view.label] = len(queue.views)
-				}
-			}
-			view.depth = parent.depth + 1
-			if view.label == "" {
-				// A legacy payload is new text. Transforms run again; the
-				// inherited label is provenance for the coordinates only.
-				view.applied = ""
-				view.label = parent.label
-			} else {
-				view.applied = spanViewLabel(view.label, parent.applied)
-				view.label = spanViewLabel(view.label, parent.label)
-			}
-			queue.add(stored, view, digest)
-			if charge {
-				used += cost
-				expanded += len(view.text)
-			}
-			if !visit(head, parent, view, alignment, aligned, &queue.views[len(queue.views)-1].proof) {
-				return incomplete, nil
+			if !w.admit(head, parent, nested, parentNesting, view) {
+				return true, nil
 			}
 		}
 	}
-	return incomplete, ctx.Err()
+	return false, nil
+}
+
+// drop records a view that was not inspected. In the first phase, a view
+// dropped at the lineage cap or the retained-byte budget waits for the
+// second phase instead.
+func (w *injectionWalk) drop(head int, view injectionDecodeView, deferrable, reported bool) {
+	if deferrable && !w.extended {
+		w.deferred = append(w.deferred, injectionDeferredView{head: head, view: view, pending: reported})
+		if reported {
+			w.pending++
+		}
+		return
+	}
+	w.incomplete = w.incomplete || reported
+}
+
+// admit adds one decoded view and visits it. It reports false when the
+// visitor ended the walk.
+func (w *injectionWalk) admit(head int, parent injectionDecodeView, nested bool, parentNesting injectionNesting, view injectionDecodeView) bool {
+	queue := w.queue
+	digest, duplicate := queue.lookup(view.text)
+	if duplicate {
+		return true
+	}
+	level := parent.depth + 1
+	var nesting injectionNesting
+	if nested {
+		nesting = deriveInjectionNesting(parent.text, parentNesting, view.text)
+		level = nesting.level
+	}
+	// A leftover shorter than an encoded segment cannot hold a phrase.
+	// The same floor is minSegmentDecodeLen.
+	reported := view.label != "" || len(view.text) >= minSegmentDecodeLen
+	// One transform of the scanned input, and HTML extraction of that
+	// transform, must not push each other out of the retained-byte
+	// budget. Charging them did: tag stripping was dropped on a page
+	// still inside the response cap, including after entity decoding.
+	htmlOfDecoded := view.label == injectionHTMLTextLabel && parent.depth == 1 && !strings.Contains(parent.applied, injectionHTMLTextLabel)
+	charge := parent.depth > 0 && !htmlOfDecoded
+	if len(queue.views) >= maxDecodeCandidates || len(view.text) > maxDecodeTotalBytes ||
+		(w.outbound && charge && len(view.text) > w.workLimit-w.expanded) {
+		w.drop(head, view, false, reported)
+		return true
+	}
+	if level > responseDecodeMaxDepth {
+		w.drop(head, view, true, reported)
+		return true
+	}
+	used := &w.used
+	if w.extended {
+		used = &w.extendedUsed
+	}
+	remaining := maxDecodeTotalBytes
+	if charge {
+		remaining -= *used
+	}
+	stored, cost := queue.prepare(view.text, remaining, !charge)
+	sparse := charge && len(view.text) <= inboundSparseInjectionDecodeBytes-w.sparseExpanded
+	// In the second phase, a legacy transform of the whole view, such as
+	// quoted-printable decoding, aligns and packs like a labeled one. A
+	// decoded payload is new text, and its alignment fails on the length
+	// check.
+	aligned := (view.label != "" || w.extended) && len(view.text) >= responseMemoMinBytes && (cost <= remaining || sparse)
+	var alignment injectionDecodeAlignment
+	if aligned {
+		alignment = queue.align(head, parent, view)
+		if sparse {
+			if packed, sparseCost := alignment.prepare(view.text, remaining); sparseCost != 0 && sparseCost < cost {
+				stored, cost = packed, sparseCost
+				w.sparseExpanded += len(view.text)
+			}
+		}
+	}
+	if cost > remaining {
+		w.drop(head, view, true, reported)
+		return true
+	}
+	if aligned && view.label != "" {
+		if _, exists := queue.first[view.label]; !exists {
+			queue.first[view.label] = len(queue.views)
+		}
+	}
+	if !aligned && view.label == "" && len(view.text) >= responseMemoMinBytes {
+		// A first-phase legacy view keeps its flat storage and charge. The
+		// matcher can still skip unchanged bytes against a proven parent.
+		alignment, aligned = queue.align(head, parent, view), true
+	}
+	view.depth = parent.depth + 1
+	if view.label == "" {
+		// A legacy payload is new text. Transforms run again; the
+		// inherited label is provenance for the coordinates only.
+		view.applied = ""
+		view.label = parent.label
+	} else {
+		view.applied = spanViewLabel(view.label, parent.applied)
+		view.label = spanViewLabel(view.label, parent.label)
+	}
+	stored.lineage, stored.nesting, stored.nestReady = head, nesting, nested
+	queue.add(stored, view, digest)
+	if charge {
+		*used += cost
+		w.expanded += len(view.text)
+	}
+	return w.visit(head, parent, view, alignment, aligned, &queue.views[len(queue.views)-1].proof)
 }
 
 func hasAdditionalInjectionEncoding(text string) bool {
