@@ -697,6 +697,7 @@ func EvaluateMCPInputGates(
 			approved, hasApprover := taintDecisionRequiresApproval(opts, taintIdentity, taintApprovalReason(eval.TaintDecision), preview)
 			if !hasApprover || !approved {
 				eval.TaintDecision.approvalUnavailable = !hasApprover
+				eval.TaintDecision.refusalRemedy = session.TaintRemedyConfigScope
 				eval.BlockingGate = blockingGateTaintAskDenied
 				return eval
 			}
@@ -999,6 +1000,7 @@ func evaluateMCPInputGatesStdio(
 			approved, hasApprover := taintDecisionRequiresApproval(opts, taintIdentity, taintApprovalReason(eval.TaintDecision), preview)
 			if !hasApprover || !approved {
 				eval.TaintDecision.approvalUnavailable = !hasApprover
+				eval.TaintDecision.refusalRemedy = session.TaintRemedyConfigScope
 				eval.BlockingGate = blockingGateTaintAskDenied
 				return eval
 			}
