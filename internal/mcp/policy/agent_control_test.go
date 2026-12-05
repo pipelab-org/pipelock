@@ -172,6 +172,7 @@ func TestAgentControlDirectoryAndSedForms(t *testing.T) {
 		`link /tmp/settings.json .claude`, `ln -s /tmp/settings.json .claude`,
 		`sed --in-place s/a/b/ .claude/settings.json`, `sed --in-place=.bak s/a/b/ .claude/settings.json`,
 		`sed -E -i s/a/b/ .claude/settings.json`, `sed -i.bak s/a/b/ .envrc`, `sed -Ei s/a/b/ .mcp.json`,
+		`mv .claude .claude.bak`,
 	} {
 		t.Run(cmd, func(t *testing.T) {
 			v := toolCallVerdict(t, pc, "bash", map[string]any{"command": cmd})
@@ -181,7 +182,7 @@ func TestAgentControlDirectoryAndSedForms(t *testing.T) {
 		})
 	}
 	for _, cmd := range []string{
-		`ls .claude`, `cp .claude/settings.json backup`, `cp .claude/settings.json ~/backups/settings.json`, `cp -v .envrc /tmp/envrc.bak`, `cp -r .claude/hooks backup-hooks`, `cp -l .claude/settings.json.bak alias`, `cp -s .envrc.example alias`, `cp --link .mcp.json.orig alias`, `cp .git/hooks/pre-commit hooks-backup/`, `cp -r .claude backup`, `mv .claude .claude.bak`,
+		`ls .claude`, `cp .claude/settings.json backup`, `cp .claude/settings.json ~/backups/settings.json`, `cp -v .envrc /tmp/envrc.bak`, `cp -r .claude/hooks backup-hooks`, `cp -l .claude/settings.json.bak alias`, `cp -s .envrc.example alias`, `cp --link .mcp.json.orig alias`, `cp .git/hooks/pre-commit hooks-backup/`, `cp -r .claude backup`,
 		`sed -n p .claude/settings.json`, `sed s/a/b/ .envrc`, `cp notes.md docs/claude`,
 	} {
 		t.Run("allowed/"+cmd, func(t *testing.T) {

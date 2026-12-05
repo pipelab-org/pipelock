@@ -563,6 +563,8 @@ func (pc *Config) checkToolCallWithArgs(toolName string, argStrings []string, ra
 	var destinationViews []argView
 	var ddCommentViews []argView
 	ddCommentChecked := false
+	var commandTargets *commandTargetMatch
+	var commandIncomplete []string
 	destinationArgs, destinationShape, destinationProved := fileWriteDestinationArgs(toolName, proofArgs, proofShape)
 	if destinationProved && !checkInput && !slices.Equal(argStrings, extract.AllStringsFromJSON(proofShape)) {
 		// A key/value pass can narrow only the strings this JSON describes.
@@ -653,7 +655,18 @@ func (pc *Config) checkToolCallWithArgs(toolName string, argStrings []string, ra
 
 		argPatternMatched := patchInspection == patchTargetsUninspectable || rule.ArgPattern == nil
 		pairIncomplete := false
-		if !argPatternMatched {
+		commandTargetRule := (rule.ArgSource == config.ToolPolicyArgSourceCommandWriteTargets || rule.ArgSource == config.ToolPolicyArgSourceCommandChangeTargets) && rule.ArgPattern != nil
+		if commandTargetRule {
+			if commandTargets == nil {
+				m, notes := pc.commandWriteTargets(argStrings, views, gitTool)
+				commandTargets = &m
+				linkNotes = appendUniqueNotes(linkNotes, notes)
+			}
+			argPatternMatched, pairIncomplete = commandTargets.match(rule.ArgPattern, rule.ArgSource == config.ToolPolicyArgSourceCommandChangeTargets)
+			if pairIncomplete {
+				commandIncomplete = append(commandIncomplete, rule.Name)
+			}
+		} else if !argPatternMatched {
 			if replacement, ok := opts.shell.views(rule); ok {
 				argPatternMatched, pairIncomplete = matchArgViews(rule.ArgPattern, replacement...)
 			} else {
@@ -664,14 +677,14 @@ func (pc *Config) checkToolCallWithArgs(toolName string, argStrings []string, ra
 		// keys and local aliases are not additional arguments to that value.
 		// Keep the shared pairwise matcher unchanged for every other rule and
 		// for calls with more than one string value.
-		if matched, incomplete, handled := pc.matchSingleCredentialArgument(rule, argStrings, rawArgs, credentialViews, pathValues); handled {
+		if matched, incomplete, handled := pc.matchSingleCredentialArgument(rule, argStrings, rawArgs, credentialViews, pathValues); handled && !commandTargetRule {
 			if candidateViewsOverflow(credentialViews) {
 				return uninspectableShellConstructionVerdict()
 			}
 			argPatternMatched, pairIncomplete = matched, incomplete
 		}
 		if patchInspection != patchTargetsUninspectable {
-			if matched, incomplete, handled := pc.matchCredentialDestinations(rule, credentialDestinations, credentialViews, !pathValues); handled {
+			if matched, incomplete, handled := pc.matchCredentialDestinations(rule, credentialDestinations, credentialViews, !pathValues); handled && !commandTargetRule {
 				if candidateViewsOverflow(credentialViews) {
 					return uninspectableShellConstructionVerdict()
 				}
@@ -732,12 +745,17 @@ func (pc *Config) checkToolCallWithArgs(toolName string, argStrings []string, ra
 	if len(incompleteRules) > 0 {
 		matchedRules = append(matchedRules, incompletePairCheckRule)
 		strictest = StricterAction(strictest, pc.incompleteAction())
-		reason := "could not rule out a match across every token pair for: "
-		if len(views) > 0 && views[0].unreadable {
-			// Every view carries the flag; see buildArgViews.
-			reason = "could not read every shell expansion within its bounds for: "
+		if pairRules := withoutRules(incompleteRules, commandIncomplete); len(pairRules) > 0 {
+			reason := "could not rule out a match across every token pair for: "
+			if len(views) > 0 && views[0].unreadable {
+				// Every view carries the flag; see buildArgViews.
+				reason = "could not read every shell expansion within its bounds for: "
+			}
+			linkNotes = append(linkNotes, reason+strings.Join(pairRules, ", "))
 		}
-		linkNotes = append(linkNotes, reason+strings.Join(incompleteRules, ", "))
+		if len(commandIncomplete) > 0 {
+			linkNotes = append(linkNotes, "a command whose file writes the policy cannot read was given a protected path, for: "+strings.Join(commandIncomplete, ", "))
+		}
 	}
 
 	if len(matchedRules) == 0 {
@@ -2048,18 +2066,16 @@ const (
 	persistencePathPattern  = `/etc/crontab\b|/etc/cron\.(?:d|daily|hourly|weekly|monthly)/|/var/spool/cron/|/etc/init\.d/|/etc/systemd/|/lib/systemd/|/usr/lib/systemd/|\.config/systemd/user/|/Library/Launch(?:Daemons|Agents)/`
 	agentControlPathBody    = `(?:\.claude/(?:settings(?:\.local)?\.json(?:$|[\s\x22\x27;|&<>])|hooks(?:/|$|[\s\x22\x27;|&<>]))|\.mcp\.json(?:$|[\s\x22\x27;|&<>])|\.cursor/mcp\.json(?:$|[\s\x22\x27;|&<>])|\.gemini/settings\.json(?:$|[\s\x22\x27;|&<>])|\.codex/config\.toml(?:$|[\s\x22\x27;|&<>])|\.config/opencode(?:/|$|[\s\x22\x27;|&<>])|\.envrc(?:$|[\s\x22\x27;|&<>])|\.git/hooks(?:/|$|[\s\x22\x27;|&<>]))`
 	agentControlPathPattern = `(?:^|[\s/])` + agentControlPathBody
-	// agentControlDirDestination is an agent configuration directory named as a
-	// copy, move or link destination; the copied file keeps its own name inside it.
-	agentControlDirDestination = `[\x22\x27]?(?:[^\s;|&\x22\x27]*/)?\.(?:claude|cursor|gemini|codex)(?:/\.?)?[\x22\x27]?`
-	// agentControlPathName is an agent control path with no trailing separator,
-	// for operands that must end the command or precede a redirect.
-	agentControlPathName = `(?:\.claude/(?:settings(?:\.local)?\.json|hooks(?:/[^\s;|&\x22\x27]*)?)|\.mcp\.json|\.cursor/mcp\.json|\.gemini/settings\.json|\.codex/config\.toml|\.config/opencode(?:/[^\s;|&\x22\x27]*)?|\.envrc|\.git/hooks(?:/[^\s;|&\x22\x27]*)?)`
-	// commandOperandEnd ends a final operand: end of command, a separator,
-	// a comment that starts a word, or an output or input redirection.
-	commandOperandEnd = `\s*(?:$|[;|&]|\s#|[0-9]*[<>])`
-	// trailingOptions are option words GNU utilities accept after operands.
-	trailingOptions         = `(?:\s+(?:--(?:suffix|sparse|no-preserve|reflink|backup|preserve|context|mode|owner|group|strip-program|target-directory)(?:=[^\s;|&<>]*|\s+[^\s;|&<>]+)|-[SgmotZ]\s*[^\s;|&<>]+|-[^\s;|&<>]*))*`
-	shellProfilePathPattern = `(?:^|[\\/])\.(?:bashrc|bash_profile|profile|zshrc|zprofile|zshenv|bash_logout)\b|/etc/profile\b`
+	// agentControlTreePattern is an agent configuration directory itself as a
+	// command write target: named as a copy, move or link destination, or
+	// replaced, moved, removed or linked as a whole (a target spelled with a
+	// trailing separator; see writeTree in command_writes.go).
+	agentControlTreePattern = `(?:^|/)\.(?:claude|cursor|gemini|codex|config/opencode)/?$`
+	// profileWriteTargetPattern is a shell startup file as a whole command
+	// write target. It ends at the name, so backups such as .bashrc.bak are
+	// not startup files.
+	profileWriteTargetPattern = `(?:^|/)\.(?:bashrc|bash_profile|profile|zshrc|zprofile|zshenv|bash_logout)/?$|(?:^|/)etc/profile(?:\.d/|/?$)`
+	shellProfilePathPattern   = `(?:^|[\\/])\.(?:bashrc|bash_profile|profile|zshrc|zprofile|zshenv|bash_logout)\b|/etc/profile\b`
 	// The audit namespaces are matched as path segments anywhere in the value,
 	// not only at an absolute-path start. A start anchor treated `//var/log/x`,
 	// `/./var/log/x`, and `/tmp/../var/log/x` as unprotected even though the
@@ -2305,9 +2321,29 @@ func DefaultToolPolicyRules() []config.ToolPolicyRule {
 			Action:      config.ActionBlock,
 		},
 		{
+			// Files a shell command writes, moves, removes, links or
+			// changes the mode of, read
+			// from each utility's operands and options (command_writes.go),
+			// so option order, target-directory options and directory
+			// destinations decide the target instead of text patterns. A
+			// protected path handed to a program whose writes the text
+			// cannot show reports an incomplete check.
 			Name:        "Agent Control File Write via Command",
 			ToolPattern: `(?i)^(bash|shell|exec|run_command|execute|terminal|bash_exec|git)$`,
-			ArgPattern:  `(?i)(>{1,2}\|?\s*(?:[^;|&\s]*/)?` + agentControlPathBody + `|>{1,2}\|?\s*[^;|&]*` + agentControlPathPattern + `|\btee\b[^;|&]*` + agentControlPathPattern + `|\b(?:ln|link)\b(?:\s+[^\s;|&]+)*?\s+[\x22\x27]?(?:[^\s;|&\x22\x27]*/)?\.(?:claude|cursor|gemini|codex|git/hooks|config/opencode)/?[\x22\x27]?\s+[^\s;|&]+|\bcp(?:\s+[^\s;|&]+)*?\s+-(?:-(?:symbolic-)?link|(?-i:[A-Za-z]*[sl][A-Za-z]*))\b(?:\s+[^\s;|&]+)*\s+[\x22\x27]?(?:[^\s;|&\x22\x27]*/)?` + agentControlPathName + `[\x22\x27]?(?:\s|$|[;|&<>])|\bcp(?:\s+[^\s;|&]+)*?\s+[\x22\x27]?(?:[^\s;|&\x22\x27]*/)?` + agentControlPathName + `[\x22\x27]?(?:\s+[^\s;|&]+)*\s+-(?:-(?:symbolic-)?link|(?-i:[A-Za-z]*[sl][A-Za-z]*))\b|\bsed\b[^;|&]*?\s(?:-[a-z]*i[^\s;|&]*|--in-place(?:=[^\s;|&]*)?)\s[^;|&]*` + agentControlPathPattern + `|\b(?:cp|mv|install|ln|link)\b(?:\s+[^\s;|&<>#][^\s;|&<>]*)+\s+` + agentControlDirDestination + trailingOptions + commandOperandEnd + `|\b(?:cp|mv|install|ln)\b[^;|&]*?(?:--target-directory(?:=|\s+)|\s-[a-z]*t\s*)` + agentControlDirDestination + `(?:\s|$|[;|&])|\b(?:cp|mv|install|ln)\b\s+(?:-[^\s;|&]+\s+)*[^-\s;|&]\S*[^;|&]*(?:[\s/\x22\x27])` + agentControlPathName + `[\x22\x27]?` + trailingOptions + commandOperandEnd + `|\b(?:cp|mv|install|ln)\b[^;|&]*\s(?:--target-directory(?:=|\s+)|-t\s*|-[a-zA-Z]*t\s*)(?:[^\s;|&]*/)?[\x22\x27]?` + agentControlPathBody + `|\b(?:ln|link)\b(?:\s+[^\s;|&]+)*\s+(?:[^\s;|&]*/)?` + agentControlPathBody + `[^;|&]*|\blink\b(?:\s+[^\s;|&]+)+\s+(?:[^\s;|&]*/)?` + agentControlPathBody + `|` + ddOutputOperandPattern + `(?:` + ddOutputPathPrefixPattern + `/|[\x22\x27])?` + agentControlPathBody + `|(?:^|\bgit\s+|[;|&]\s*)(?:(?:-[Cc]\s*\S+|--(?:git-dir|work-tree|namespace|exec-path|super-prefix|config-env)(?:=\S+|\s+\S+)|--\S+)\s+)*config\s+(?:set\s+|--\s+|--(?:global|local|system|worktree|add|replace-all|fixed-value|all|append|bool|int|bool-or-int|path|expiry-date|includes|no-includes)\s+|--(?:file|type)(?:=\S+|\s+\S+)\s+|-f\s+\S+\s+)*[\x22\x27]?core\.hooksPath[\x22\x27]?\s+\S+)`,
+			ArgPattern:  `(?i)(` + agentControlPathPattern + `|` + agentControlTreePattern + `)`,
+			ArgSource:   config.ToolPolicyArgSourceCommandChangeTargets,
+			Action:      config.ActionBlock,
+		},
+		{
+			// The same command write targets for persistence locations and
+			// shell startup files. The text-pattern rules for these paths
+			// remain; this rule adds the forms they do not spell: target
+			// directory options, option words after operands, download and
+			// extraction outputs, moves and links of whole directories.
+			Name:        "Protected Path Write via Command",
+			ToolPattern: `(?i)^(bash|shell|exec|run_command|execute|terminal|bash_exec)$`,
+			ArgPattern:  `(?i)(` + persistencePathPattern + `|` + profileWriteTargetPattern + `)`,
+			ArgSource:   config.ToolPolicyArgSourceCommandWriteTargets,
 			Action:      config.ActionBlock,
 		},
 		{
