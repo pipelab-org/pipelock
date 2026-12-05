@@ -564,7 +564,9 @@ func (pc *Config) checkToolCallWithArgs(toolName string, argStrings []string, ra
 	var ddCommentViews []argView
 	ddCommentChecked := false
 	var commandTargets *commandTargetMatch
+	var commandTargetViews []argView
 	var commandIncomplete []string
+	var commandOverflowRules, commandPartialRules, commandPossibleRules []string
 	destinationArgs, destinationShape, destinationProved := fileWriteDestinationArgs(toolName, proofArgs, proofShape)
 	if destinationProved && !checkInput && !slices.Equal(argStrings, extract.AllStringsFromJSON(proofShape)) {
 		// A key/value pass can narrow only the strings this JSON describes.
@@ -658,30 +660,41 @@ func (pc *Config) checkToolCallWithArgs(toolName string, argStrings []string, ra
 		argPatternMatched := patchInspection == patchTargetsUninspectable || rule.ArgPattern == nil
 		pairIncomplete := false
 		commandTargetRule := (rule.ArgSource == config.ToolPolicyArgSourceCommandWriteTargets || rule.ArgSource == config.ToolPolicyArgSourceCommandChangeTargets) && rule.ArgPattern != nil
+		commandIncKind := commandIncompleteNone
 		if commandTargetRule {
 			var targets commandTargetMatch
+			var cmdViews []argView
 			if rule.ArgKey != nil {
 				var notes []string
 				targets, notes = pc.commandWriteTargets(commandTargetArgs, gitTool)
 				linkNotes = appendUniqueNotes(linkNotes, notes)
+				cmdViews = ruleViews
 			} else {
 				if commandTargets == nil {
 					cmdArgs := argStrings
+					cmdViews = views
 					if !gitTool && checkInput {
-						if scoped, ok := shellCommandStrings(rawArgs); ok {
+						shellShape := rawArgs
+						if len(shellShape) == 0 {
+							shellShape = proofShape
+						}
+						if scoped, ok := shellCommandStrings(shellShape); ok {
 							cmdArgs = scoped
+							cmdViews = buildArgViews(scoped, false, nil, true)
 						}
 					}
 					m, notes := pc.commandWriteTargets(cmdArgs, gitTool)
 					commandTargets = &m
+					commandTargetViews = cmdViews
 					linkNotes = appendUniqueNotes(linkNotes, notes)
+				} else {
+					cmdViews = commandTargetViews
 				}
 				targets = *commandTargets
 			}
-			argPatternMatched, pairIncomplete = targets.match(rule.ArgPattern, rule.ArgSource == config.ToolPolicyArgSourceCommandChangeTargets)
-			if pairIncomplete {
-				commandIncomplete = append(commandIncomplete, rule.Name)
-			} else if !argPatternMatched && len(ruleViews) > 0 && ruleViews[0].unreadable {
+			argPatternMatched, commandIncKind = targets.match(rule.ArgPattern, rule.ArgSource == config.ToolPolicyArgSourceCommandChangeTargets)
+			pairIncomplete = commandIncKind != commandIncompleteNone
+			if !argPatternMatched && !pairIncomplete && len(cmdViews) > 0 && cmdViews[0].unreadable {
 				pairIncomplete = true
 			}
 		} else if !argPatternMatched {
@@ -719,6 +732,17 @@ func (pc *Config) checkToolCallWithArgs(toolName string, argStrings []string, ra
 				}
 				if structuralMatched {
 					incompleteRules = append(incompleteRules, rule.Name)
+					if commandIncKind != commandIncompleteNone {
+						commandIncomplete = append(commandIncomplete, rule.Name)
+						switch commandIncKind {
+						case commandIncompleteOverflow:
+							commandOverflowRules = append(commandOverflowRules, rule.Name)
+						case commandIncompletePartial:
+							commandPartialRules = append(commandPartialRules, rule.Name)
+						case commandIncompletePossiblePath:
+							commandPossibleRules = append(commandPossibleRules, rule.Name)
+						}
+					}
 				}
 			}
 			continue
@@ -733,6 +757,17 @@ func (pc *Config) checkToolCallWithArgs(toolName string, argStrings []string, ra
 		}
 		if pairIncomplete {
 			incompleteRules = append(incompleteRules, rule.Name)
+			if commandIncKind != commandIncompleteNone {
+				commandIncomplete = append(commandIncomplete, rule.Name)
+				switch commandIncKind {
+				case commandIncompleteOverflow:
+					commandOverflowRules = append(commandOverflowRules, rule.Name)
+				case commandIncompletePartial:
+					commandPartialRules = append(commandPartialRules, rule.Name)
+				case commandIncompletePossiblePath:
+					commandPossibleRules = append(commandPossibleRules, rule.Name)
+				}
+			}
 		}
 
 		matchedRule := rule.Name
@@ -771,8 +806,14 @@ func (pc *Config) checkToolCallWithArgs(toolName string, argStrings []string, ra
 			}
 			linkNotes = append(linkNotes, reason+strings.Join(pairRules, ", "))
 		}
-		if len(commandIncomplete) > 0 {
-			linkNotes = append(linkNotes, "a command whose file writes the policy cannot read was given a protected path, for: "+strings.Join(commandIncomplete, ", "))
+		if len(commandOverflowRules) > 0 {
+			linkNotes = append(linkNotes, "command target collection reached its limit, for: "+strings.Join(commandOverflowRules, ", "))
+		}
+		if len(commandPartialRules) > 0 {
+			linkNotes = append(linkNotes, "a command's file writes could not be fully determined, for: "+strings.Join(commandPartialRules, ", "))
+		}
+		if len(commandPossibleRules) > 0 {
+			linkNotes = append(linkNotes, "a command whose file writes the policy cannot read was given a protected path, for: "+strings.Join(commandPossibleRules, ", "))
 		}
 	}
 
@@ -2081,14 +2122,20 @@ const (
 	fileMetadataToolPattern = `chmod_file|chown_file`
 	fileLinkToolPattern     = `create_symlink|create_hardlink`
 
-	persistencePathPattern  = `/etc/crontab\b|/etc/cron\.(?:d|daily|hourly|weekly|monthly)/|/var/spool/cron/|/etc/init\.d/|/etc/systemd/|/lib/systemd/|/usr/lib/systemd/|\.config/systemd/user/|/Library/Launch(?:Daemons|Agents)/`
-	agentControlPathBody    = `(?:\.claude/(?:settings(?:\.local)?\.json(?:$|[\s\x22\x27;|&<>])|hooks(?:/|$|[\s\x22\x27;|&<>]))|\.mcp\.json(?:$|[\s\x22\x27;|&<>])|\.cursor/mcp\.json(?:$|[\s\x22\x27;|&<>])|\.gemini/settings\.json(?:$|[\s\x22\x27;|&<>])|\.codex/config\.toml(?:$|[\s\x22\x27;|&<>])|\.config/opencode(?:/|$|[\s\x22\x27;|&<>])|\.envrc(?:$|[\s\x22\x27;|&<>])|\.git/hooks(?:/|$|[\s\x22\x27;|&<>]))`
-	agentControlPathPattern = `(?:^|[\s/])` + agentControlPathBody
-	// agentControlTreePattern is an agent configuration directory itself as a
-	// command write target: named as a copy, move or link destination, or
-	// replaced, moved, removed or linked as a whole (a target spelled with a
-	// trailing separator; see writeTree in command_writes.go).
-	agentControlTreePattern = `(?:^|/)\.(?:claude|cursor|gemini|codex|config/opencode)/?$`
+	persistencePathPattern        = `/etc/crontab\b|/etc/cron\.(?:d|daily|hourly|weekly|monthly)/|/var/spool/cron/|/etc/init\.d/|/etc/systemd/|/lib/systemd/|/usr/lib/systemd/|\.config/systemd/user/|/Library/Launch(?:Daemons|Agents)/`
+	persistenceWriteTargetPattern = `/etc/crontab/?$|/etc/cron\.(?:d|daily|hourly|weekly|monthly)/|/var/spool/cron/|/etc/init\.d/|/etc/systemd/|/lib/systemd/|/usr/lib/systemd/|\.config/systemd/user/|/Library/Launch(?:Daemons|Agents)/`
+	agentControlPathBody          = `(?:\.claude/(?:settings(?:\.local)?\.json(?:$|[\s\x22\x27;|&<>])|hooks(?:/|$|[\s\x22\x27;|&<>]))|\.mcp\.json(?:$|[\s\x22\x27;|&<>])|\.cursor/mcp\.json(?:$|[\s\x22\x27;|&<>])|\.gemini/settings\.json(?:$|[\s\x22\x27;|&<>])|\.codex/config\.toml(?:$|[\s\x22\x27;|&<>])|\.config/opencode(?:/|$|[\s\x22\x27;|&<>])|\.envrc(?:$|[\s\x22\x27;|&<>])|\.git/hooks(?:/|$|[\s\x22\x27;|&<>]))`
+	agentControlPathPattern       = `(?:^|[\s/])` + agentControlPathBody
+	// agentControlWriteTargetPattern matches whole filenames and subtrees for
+	// command_change_targets, where each candidate is an individual extracted
+	// path rather than multi-word command text (so ".envrc draft" does not
+	// match ".envrc").
+	agentControlWriteTargetPattern = `(?:^|/)(?:\.claude/(?:settings(?:\.local)?\.json|hooks(?:/.*)?)|\.mcp\.json|\.cursor/mcp\.json|\.gemini/settings\.json|\.codex/config\.toml|\.config/opencode(?:/.*)?|\.envrc|\.git/hooks(?:/.*)?)$`
+	// agentControlTreePattern is an agent configuration or repository control
+	// directory itself as a command write target: named as a copy, move or link
+	// destination, or replaced, moved, removed or linked as a whole (a target
+	// spelled with a trailing separator; see writeTree in command_writes.go).
+	agentControlTreePattern = `(?:^|/)\.(?:claude|cursor|gemini|codex|config/opencode|git)/?$`
 	// profileWriteTargetPattern is a shell startup file as a whole command
 	// write target. It ends at the name, so backups such as .bashrc.bak are
 	// not startup files.
@@ -2348,7 +2395,7 @@ func DefaultToolPolicyRules() []config.ToolPolicyRule {
 			// cannot show reports an incomplete check.
 			Name:        "Agent Control File Write via Command",
 			ToolPattern: `(?i)^(bash|shell|exec|run_command|execute|terminal|bash_exec|git)$`,
-			ArgPattern:  `(?i)(` + agentControlPathPattern + `|` + agentControlTreePattern + `)`,
+			ArgPattern:  `(?i)(` + agentControlWriteTargetPattern + `|` + agentControlTreePattern + `)`,
 			ArgSource:   config.ToolPolicyArgSourceCommandChangeTargets,
 			Action:      config.ActionBlock,
 		},
@@ -2360,7 +2407,7 @@ func DefaultToolPolicyRules() []config.ToolPolicyRule {
 			// extraction outputs, moves and links of whole directories.
 			Name:        "Protected Path Write via Command",
 			ToolPattern: `(?i)^(bash|shell|exec|run_command|execute|terminal|bash_exec|git)$`,
-			ArgPattern:  `(?i)(` + persistencePathPattern + `|` + profileWriteTargetPattern + `)`,
+			ArgPattern:  `(?i)(` + persistenceWriteTargetPattern + `|` + profileWriteTargetPattern + `)`,
 			ArgSource:   config.ToolPolicyArgSourceCommandWriteTargets,
 			Action:      config.ActionBlock,
 		},

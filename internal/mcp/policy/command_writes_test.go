@@ -554,6 +554,9 @@ func TestCommandWriteTargetsQuotedRuntimeWords(t *testing.T) {
 		"\"r\\\nm\" .envrc",
 		"cp a \"${HO\\\nME:0:1}.claude/settings.json\"",
 		"\"r$\\\n@m\" .claude/settings.json",
+		// A line break inside a parent directory name still runs the basename utility.
+		"\"foo\\\r\n/rm\" .envrc",
+		"./d\ne/cp src .claude/settings.json",
 	}
 	for _, cmd := range blocked {
 		t.Run("blocked", func(t *testing.T) {
@@ -564,11 +567,13 @@ func TestCommandWriteTargetsQuotedRuntimeWords(t *testing.T) {
 		})
 	}
 	// A backslash plus CR LF is not a continuation, so the letters after
-	// the line break are a different command. An unknown command with a
-	// protected operand is only a possible target, and the check stays a
-	// warning.
+	// the line break are a different command. A basename that still contains
+	// CR or LF, or an unparseable substitution, fails closed to an incomplete
+	// warning (not a definite block and not a silent pass).
 	for _, cmd := range []string{
 		"r\\\r\nm .envrc",
+		"\"r\\\r\nm\" .envrc",
+		"cp${IF\\\r\nS}payload .envrc",
 	} {
 		t.Run("crlf-split", func(t *testing.T) {
 			v := toolCallVerdict(t, pc, "bash", map[string]any{"command": cmd})
@@ -581,12 +586,6 @@ func TestCommandWriteTargetsQuotedRuntimeWords(t *testing.T) {
 		`echo "a > .envrc" && echo $HOME`,
 		`echo "cp${IFS}payload${IFS}.envrc"`,
 		`git commit -m "docs: explain > .claude/settings.json"`,
-		"\"r\\\r\nm\" .envrc",
-		"\"foo\\\r\n/rm\" .envrc",
-		// The carriage return stays inside ${...} through the closing
-		// brace, so this is one command word rather than a second
-		// command. Bash reports a bad substitution and writes nothing.
-		"cp${IF\\\r\nS}payload .envrc",
 	} {
 		t.Run("allowed", func(t *testing.T) { assertShellUnmatched(t, pc, cmd) })
 	}
