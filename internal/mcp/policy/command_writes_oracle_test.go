@@ -27,7 +27,12 @@ type oracleFileState struct {
 func snapshotSandboxTree(t *testing.T, root string) map[string]oracleFileState {
 	t.Helper()
 	state := make(map[string]oracleFileState)
-	err := filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
+	rootDir, err := os.OpenRoot(root)
+	if err != nil {
+		t.Fatalf("open root %s: %v", root, err)
+	}
+	defer func() { _ = rootDir.Close() }()
+	err = filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return err
 		}
@@ -38,7 +43,7 @@ func snapshotSandboxTree(t *testing.T, root string) map[string]oracleFileState {
 		if err != nil {
 			return err
 		}
-		rel = filepath.ToSlash(rel)
+		relSlash := filepath.ToSlash(rel)
 		info, err := os.Lstat(p)
 		if err != nil {
 			return err
@@ -52,14 +57,14 @@ func snapshotSandboxTree(t *testing.T, root string) map[string]oracleFileState {
 				entry.symlink = target
 			}
 		} else if info.Mode().IsRegular() {
-			data, err := os.ReadFile(p)
+			data, err := rootDir.ReadFile(rel)
 			if err != nil {
 				return err
 			}
 			sum := sha256.Sum256(data)
 			entry.hash = hex.EncodeToString(sum[:])
 		}
-		state[rel] = entry
+		state[relSlash] = entry
 		return nil
 	})
 	if err != nil {

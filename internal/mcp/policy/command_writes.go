@@ -1157,7 +1157,7 @@ func (w *cwWalker) resolveWord(word *syntax.Word, depth int) []cwWordVal {
 				flushGroup()
 				continue
 			}
-			text, dyn, extra := w.evalParamExp(p, depth)
+			text, dyn, extra := w.evalParamExp(p)
 			appendLiteral(text, dyn, extra)
 		case *syntax.CmdSubst:
 			if lit, ok := w.resolveSimpleCmdSubst(p, depth); ok {
@@ -1245,7 +1245,7 @@ func (w *cwWalker) resolveDblQuoted(dq *syntax.DblQuoted, cur *[]cwWordVal, dept
 			appendTo(w.restore(unescapeDoubleQuotedLit(p.Value)), false, nil)
 		case *syntax.ParamExp:
 			w.walkParamExpNested(p, depth)
-			text, dyn, extra := w.evalParamExp(p, depth)
+			text, dyn, extra := w.evalParamExp(p)
 			appendTo(text, dyn, extra)
 		case *syntax.CmdSubst:
 			if lit, ok := w.resolveSimpleCmdSubst(p, depth); ok {
@@ -1354,17 +1354,17 @@ func expandBraceSequence(elems []*syntax.Word) ([]string, bool) {
 	if len(startStr) == 1 && len(endStr) == 1 {
 		a, b := startStr[0], endStr[0]
 		if (a >= 'a' && a <= 'z' && b >= 'a' && b <= 'z') || (a >= 'A' && a <= 'Z' && b >= 'A' && b <= 'Z') {
-			dir := step
+			rdir := rune(step)
 			if a > b {
-				dir = -step
+				rdir = -rune(step)
 			}
 			var out []string
-			for x := int(a); ; x += dir {
-				out = append(out, string(byte(x)))
+			for x := rune(a); ; x += rdir {
+				out = append(out, string(x))
 				if len(out) > maxCommandBraceExpansions {
 					return nil, false
 				}
-				if (dir > 0 && x+dir > int(b)) || (dir < 0 && x+dir < int(b)) {
+				if (rdir > 0 && x+rdir > rune(b)) || (rdir < 0 && x+rdir < rune(b)) {
 					break
 				}
 			}
@@ -1390,7 +1390,7 @@ func isHomeSlash(pe *syntax.ParamExp) bool {
 	return ok1 && ok2 && off.Lit() == "0" && ln.Lit() == "1"
 }
 
-func (w *cwWalker) evalParamExp(pe *syntax.ParamExp, depth int) (text string, dynamic bool, extra []string) {
+func (w *cwWalker) evalParamExp(pe *syntax.ParamExp) (text string, dynamic bool, extra []string) {
 	switch {
 	case isSimpleParam(pe, "HOME"):
 		return "$HOME", false, nil
@@ -1657,7 +1657,7 @@ func decodeANSIC(s string) string {
 				end++
 			}
 			if end > i+1 {
-				if v, err := strconv.ParseUint(s[i+1:end], 16, 32); err == nil {
+				if v, err := strconv.ParseInt(s[i+1:end], 16, 32); err == nil && v >= 0 && v <= 0x10FFFF {
 					b.WriteRune(rune(v))
 					i = end - 1
 					continue
