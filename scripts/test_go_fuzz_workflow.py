@@ -226,6 +226,8 @@ class NativeFuzzWorkflowTest(unittest.TestCase):
                 runner.check_targets(root, manifest)
 
     def test_unreadable_toolchain_module_is_not_treated_as_project_source(self):
+        if os.name == "nt" or (hasattr(os, "geteuid") and os.geteuid() == 0):
+            self.skipTest("chmod 0 does not deny file reads on Windows or as root")
         runner = load_runner()
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

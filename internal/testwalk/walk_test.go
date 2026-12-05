@@ -7,6 +7,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -214,6 +215,9 @@ func TestWalkGoFilesRelativeRootAndEnvVars(t *testing.T) {
 }
 
 func TestWalkGoFilesUnreadableModulePathFailsClosed(t *testing.T) {
+	if runtime.GOOS == "windows" || os.Geteuid() == 0 {
+		t.Skip("chmod 0 does not deny file reads on Windows or as root")
+	}
 	const broken = "package p\nfunc broken( {\n"
 	writeUnreadable := func(t *testing.T, base, rel, content string) {
 		t.Helper()

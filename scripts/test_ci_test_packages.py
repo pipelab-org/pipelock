@@ -708,6 +708,8 @@ class TestTestNameSplit(unittest.TestCase):
             self.assertEqual(ci_test_packages.go_tool_dirs(root), ({"lib"}, {"own"}))
 
     def test_unreadable_toolchain_module_is_not_scanned(self) -> None:
+        if os.name == "nt" or (hasattr(os, "geteuid") and os.geteuid() == 0):
+            self.skipTest("chmod 0 does not deny file reads on Windows or as root")
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
             src = root / "go/src/go.mod"
