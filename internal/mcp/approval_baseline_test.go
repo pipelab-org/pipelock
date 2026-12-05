@@ -33,24 +33,56 @@ func TestApprovalBaseline_MCPTruthfulHints(t *testing.T) {
 
 		cases := []struct {
 			name            string
+			actionClass     session.ActionClass
+			actionRef       string
 			taskOperatorAPI bool
 			taskSubject     string
 			wantRemedy      session.TaintRefusalRemedy
 		}{
 			{
 				name:            "verified_with_operator_api",
+				actionClass:     session.ActionClassWrite,
+				actionRef:       "notes.txt",
 				taskOperatorAPI: true,
 				taskSubject:     "mcp:calendar-server",
 				wantRemedy:      session.TaintRemedyOperatorGrant,
 			},
 			{
 				name:            "verified_without_operator_api",
+				actionClass:     session.ActionClassWrite,
+				actionRef:       "notes.txt",
 				taskOperatorAPI: false,
 				taskSubject:     "mcp:calendar-server",
 				wantRemedy:      session.TaintRemedyConfigScope,
 			},
 			{
+				name:            "verified_without_operator_api_exec_unsupported",
+				actionClass:     session.ActionClassExec,
+				actionRef:       "notes.txt",
+				taskOperatorAPI: false,
+				taskSubject:     "mcp:calendar-server",
+				wantRemedy:      session.TaintRemedyUnsupportedSurface,
+			},
+			{
+				name:            "verified_without_operator_api_secret_unsupported",
+				actionClass:     session.ActionClassSecret,
+				actionRef:       "/etc/shadow",
+				taskOperatorAPI: false,
+				taskSubject:     "mcp:calendar-server",
+				wantRemedy:      session.TaintRemedyUnsupportedSurface,
+			},
+			{
+				name:            "verified_without_operator_api_targetless_unsupported",
+				actionClass:     session.ActionClassWrite,
+				actionRef:       "",
+				taskOperatorAPI: false,
+				taskSubject:     "mcp:calendar-server",
+				wantRemedy:      session.TaintRemedyUnsupportedSurface,
+			},
+			{
 				name:            "unbound_subject_unsupported_surface",
+				actionClass:     session.ActionClassWrite,
+				actionRef:       "notes.txt",
 				taskOperatorAPI: true,
 				taskSubject:     "",
 				wantRemedy:      session.TaintRemedyUnsupportedSurface,
@@ -77,7 +109,8 @@ func TestApprovalBaseline_MCPTruthfulHints(t *testing.T) {
 				rawReq := []byte(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"manage_event","arguments":{"calendar_id":"primary","summary":"` + syntheticCanary + `"}}}`)
 				frame := ParseMCPFrame(rawReq)
 				decision := taintDecision{
-					ActionClass: session.ActionClassWrite,
+					ActionClass: tc.actionClass,
+					ActionRef:   tc.actionRef,
 					Result:      session.PolicyDecisionResult{Decision: session.PolicyAsk, Reason: session.TaskPermissionRequired},
 					taskAction:  mcpTaskAction(opts, frame),
 				}
@@ -92,7 +125,7 @@ func TestApprovalBaseline_MCPTruthfulHints(t *testing.T) {
 					t.Fatalf("refusalRemedy = %v, want %v", decision.refusalRemedy, tc.wantRemedy)
 				}
 
-				wantHint := session.TaintApprovalUnavailableHintFor(session.ActionClassWrite, tc.wantRemedy)
+				wantHint := session.TaintApprovalUnavailableHintFor(tc.actionClass, tc.wantRemedy)
 				msg := decision.refusalMessage()
 				if !strings.Contains(msg, wantHint) {
 					t.Fatalf("refusalMessage = %q, missing hint %q", msg, wantHint)
@@ -123,26 +156,35 @@ func TestApprovalBaseline_MCPTruthfulHints(t *testing.T) {
 		taintCfg := config.Defaults().Taint
 		taintCfg.Enabled = true
 		taintCfg.Policy = config.ModeBalanced
+		taintCfg.MCPToolClasses = map[string]string{"sync_item": "publish"}
 
-		// Clean session: ambiguous tool allowed (no clean-session nag gate).
-		cleanDecision := evaluateMCPTaint(MCPProxyOpts{TaintCfg: &taintCfg}, "sync_item", `{"id":"42","note":"`+syntheticCanary+`"}`)
-		if cleanDecision.Result.Decision != session.PolicyAllow {
-			t.Fatalf("clean session ambiguous tool decision = %v (%s), want allow", cleanDecision.Result.Decision, cleanDecision.Result.Reason)
+		rawReq := []byte(`{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"sync_item","arguments":{"id":"42","note":"` + syntheticCanary + `"}}}`)
+		frame := ParseMCPFrame(rawReq)
+
+		// Clean session allow control through the real request gate.
+		cleanEval := EvaluateMCPInputGates(context.Background(), frame, rawReq, "b8-clean", MCPProxyOpts{
+			TaintCfg: &taintCfg,
+		}, "", "", false)
+		if cleanEval.BlockingGate != "" || cleanEval.TaintDecision.Result.Decision != session.PolicyAllow {
+			t.Fatalf("clean session decision = gate:%v decision:%v (%s), want allow", cleanEval.BlockingGate, cleanEval.TaintDecision.Result.Decision, cleanEval.TaintDecision.Result.Reason)
 		}
 
-		// Non-hostile untrusted refusal carries config_scope remedy (MCP invocation
-		// sessions reject /trust overrides), with zero arg leakage.
-		untrusted := taintDecision{
-			ActionClass:         session.ActionClassPublish,
-			Result:              session.PolicyDecisionResult{Decision: session.PolicyBlock, Reason: "external_publish_after_untrusted_external_exposure"},
-			approvalUnavailable: true,
-			refusalRemedy:       session.TaintRemedyConfigScope,
+		// Untrusted exposure through the real request gate must refuse with
+		// config_scope and zero argument canary leakage.
+		rec := &listenerDiagnosisRecorder{}
+		rec.ObserveRisk(session.RiskObservation{Source: session.TaintSourceRef{Level: session.TaintExternalUntrusted}})
+		taintedEval := EvaluateMCPInputGates(context.Background(), frame, rawReq, "b8-tainted", MCPProxyOpts{
+			Rec:      rec,
+			TaintCfg: &taintCfg,
+		}, "", "", false)
+		if taintedEval.BlockingGate != blockingGateTaintAskDenied {
+			t.Fatalf("tainted BlockingGate = %v, want blockingGateTaintAskDenied", taintedEval.BlockingGate)
 		}
 		var data struct {
 			Hint   string `json:"hint"`
 			Remedy string `json:"remedy"`
 		}
-		if err := json.Unmarshal(untrusted.refusalData(), &data); err != nil {
+		if err := json.Unmarshal(taintedEval.TaintDecision.refusalData(), &data); err != nil {
 			t.Fatalf("unmarshal refusalData: %v", err)
 		}
 		wantHint := session.TaintApprovalUnavailableHintFor(session.ActionClassPublish, session.TaintRemedyConfigScope)
@@ -207,26 +249,36 @@ func TestApprovalBaseline_MCPTruthfulHints(t *testing.T) {
 		rec := &listenerDiagnosisRecorder{}
 		rec.ObserveRisk(session.RiskObservation{Source: session.TaintSourceRef{Level: session.TaintExternalUntrusted}})
 
-		// Enforcing control: the same tainted recorder and publish call requires
-		// approval under balanced policy.
-		enforcingCfg := config.Defaults().Taint
-		enforcingCfg.Enabled = true
-		enforcingCfg.Policy = config.ModeBalanced
-		enforcingDecision := evaluateMCPTaint(MCPProxyOpts{Rec: rec, TaintCfg: &enforcingCfg, AuditMode: false}, "publish_post", `{"body":"`+syntheticCanary+`"}`)
-		if enforcingDecision.Result.Decision == session.PolicyAllow {
-			t.Fatalf("enforcing balanced MCP taint unexpectedly allowed tainted publish: %+v", enforcingDecision.Result)
+		// Exercise the real request gate on the same tainted publish call under
+		// balanced enforcing config vs mode: audit (which resolves taint.policy
+		// to permissive).
+		rawReq := []byte(`{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"publish_post","arguments":{"body":"` + syntheticCanary + `"}}}`)
+		frame := ParseMCPFrame(rawReq)
+
+		balancedCfg := config.Defaults()
+		balancedCfg.Taint.Enabled = true
+		balancedCfg.Taint.Policy = config.ModeBalanced
+		enforcingEval := EvaluateMCPInputGates(context.Background(), frame, rawReq, "audit-ctrl", MCPProxyOpts{
+			Rec:      rec,
+			TaintCfg: &balancedCfg.Taint,
+		}, "", "", false)
+		if enforcingEval.BlockingGate != blockingGateTaintAskDenied || !enforcingEval.TaintDecision.approvalUnavailable {
+			t.Fatalf("enforcing balanced MCP request gate = gate:%v approvalUnavailable:%v, want blocked+unavailable",
+				enforcingEval.BlockingGate, enforcingEval.TaintDecision.approvalUnavailable)
 		}
 
-		// Audit/permissive config allows the same tainted call without setting approvalUnavailable.
-		auditCfg := config.Defaults().Taint
-		auditCfg.Enabled = true
-		auditCfg.Policy = config.ModePermissive
-		decision := evaluateMCPTaint(MCPProxyOpts{Rec: rec, TaintCfg: &auditCfg, AuditMode: true}, "publish_post", `{"body":"`+syntheticCanary+`"}`)
-		if decision.Result.Decision != session.PolicyAllow {
-			t.Fatalf("audit/permissive MCP taint decision = %v (%s), want allow", decision.Result.Decision, decision.Result.Reason)
+		permissiveCfg := config.Defaults()
+		permissiveCfg.Taint.Enabled = true
+		permissiveCfg.Taint.Policy = config.ModePermissive
+		permissiveEval := EvaluateMCPInputGates(context.Background(), frame, rawReq, "permissive-mode", MCPProxyOpts{
+			Rec:      rec,
+			TaintCfg: &permissiveCfg.Taint,
+		}, "", "", false)
+		if permissiveEval.BlockingGate != "" {
+			t.Fatalf("permissive MCP request gate = %q, want empty (allowed)", permissiveEval.BlockingGate)
 		}
-		if decision.approvalUnavailable {
-			t.Fatal("audit/permissive MCP decision must not mark approvalUnavailable")
+		if permissiveEval.TaintDecision.approvalUnavailable || permissiveEval.TaintDecision.refusalData() != nil {
+			t.Fatalf("permissive MCP decision must not emit approvalUnavailable/refusalData: %+v", permissiveEval.TaintDecision)
 		}
 	})
 }
@@ -416,8 +468,9 @@ func TestApprovalBaseline_MCPHTTPListenerAuthParity(t *testing.T) {
 			if res.status != tc.wantHTTPStatus {
 				t.Fatalf("HTTP status = %d, want %d (body=%s)", res.status, tc.wantHTTPStatus, res.body)
 			}
-			if gotBound := rec.subject != ""; gotBound != tc.wantSubjectBound {
-				t.Fatalf("bound taskSubject = %q (bound=%t), want bound=%t", rec.subject, gotBound, tc.wantSubjectBound)
+			boundSubject := rec.boundSubject()
+			if gotBound := boundSubject != ""; gotBound != tc.wantSubjectBound {
+				t.Fatalf("bound taskSubject = %q (bound=%t), want bound=%t", boundSubject, gotBound, tc.wantSubjectBound)
 			}
 
 			liveGrantable := false

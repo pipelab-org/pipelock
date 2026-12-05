@@ -262,6 +262,12 @@ func resolveMCPTaskApproval(opts MCPProxyOpts, decision *taintDecision, name str
 		decision.taskRefusal += "; destination " + decision.taskAction.Destination + ", digest " + decision.taskAction.Digest
 	case opts.taskSubject == "":
 		decision.refusalRemedy = session.TaintRemedyUnsupportedSurface
+	case decision.ActionClass == session.ActionClassSecret || decision.ActionClass == session.ActionClassExec ||
+		(decision.ActionRef == "" && len(decision.OverrideRefs) == 0):
+		// Action-scoped after_hostile trust overrides cannot match secret/exec
+		// classes or calls without an extracted target, so do not advertise a
+		// scoped rule that would have no effect.
+		decision.refusalRemedy = session.TaintRemedyUnsupportedSurface
 	default:
 		decision.refusalRemedy = session.TaintRemedyConfigScope
 	}
