@@ -352,3 +352,24 @@ func TestPinnedManifestMutationsPublish(t *testing.T) {
 		}
 	}
 }
+
+// TestWriteVerbSubstringReadNamesNeedOperatorPin documents the substring rule:
+// a read-shaped name that contains a write word (list_updates, get_credit_balance)
+// is a write, so an outside service promotes it to publish. The operator remedy
+// named in docs/configuration.md must actually restore read.
+func TestWriteVerbSubstringReadNamesNeedOperatorPin(t *testing.T) {
+	t.Parallel()
+	for _, tool := range []string{"list_updates", "get_credit_balance", "list_dispatch_events"} {
+		bare := session.ClassifyMCPToolCallWithOptions(tool, `{"id":"1"}`, nil, nil, session.ClassificationOptions{ExternalMCPServer: true})
+		if bare.Class != session.ActionClassPublish {
+			t.Errorf("%s on external server class = %s, want publish (substring write word)", tool, bare.Class)
+		}
+		pinned := session.ClassifyMCPToolCallWithOptions(tool, `{"id":"1"}`, nil, nil, session.ClassificationOptions{
+			ExternalMCPServer: true,
+			MCPToolClasses:    map[string]string{tool: "read"},
+		})
+		if pinned.Class != session.ActionClassRead {
+			t.Errorf("%s pinned read on external server class = %s, want read", tool, pinned.Class)
+		}
+	}
+}

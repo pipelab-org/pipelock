@@ -149,3 +149,23 @@ func TestTaintMCPToolClasses_CloneCanonicalAndReloadDowngrade(t *testing.T) {
 		t.Fatal("expected taint.mcp_tool_classes reload downgrade warning")
 	}
 }
+
+// TestTaintMCPToolClassesCanonicalHashIgnoresSpelling pins the canonical-view
+// normalization: programmatic configs that skip ApplyDefaults must hash the
+// same as their normalized spelling, and a real class change must not.
+func TestTaintMCPToolClassesCanonicalHashIgnoresSpelling(t *testing.T) {
+	t.Parallel()
+
+	spelled := Defaults()
+	spelled.Taint.MCPToolClasses = map[string]string{"custom_operation": " PERSIST "}
+	normalized := Defaults()
+	normalized.Taint.MCPToolClasses = map[string]string{"custom_operation": "persist"}
+	if spelled.CanonicalPolicyHash() != normalized.CanonicalPolicyHash() {
+		t.Fatal("equivalent mcp_tool_classes spellings produced different canonical hashes")
+	}
+	other := Defaults()
+	other.Taint.MCPToolClasses = map[string]string{"custom_operation": "read"}
+	if other.CanonicalPolicyHash() == normalized.CanonicalPolicyHash() {
+		t.Fatal("different mcp_tool_classes value produced the same canonical hash")
+	}
+}

@@ -835,6 +835,10 @@ func TestMCPHTTPEndpointsPromoteExternalWritesAndHonorToolClasses(t *testing.T) 
 	cfg.Taint.MCPToolClasses = map[string]string{
 		"custom_vendor_read": "read",
 		"custom_vendor_sync": "publish",
+		// No name evidence: without the declaration these are unknown and the
+		// HTTP path refuses them as publish, so a dropped MCPToolClasses fails.
+		"vendor_status": "read",
+		"vendor_job":    "persist",
 	}
 
 	tainted := func() *SessionState {
@@ -861,10 +865,19 @@ func TestMCPHTTPEndpointsPromoteExternalWritesAndHonorToolClasses(t *testing.T) 
 	for _, body := range []string{
 		`{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"list_issues","arguments":{"owner":"o","repo":"r"}}}`,
 		`{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"custom_vendor_read","arguments":{"id":"1"}}}`,
+		`{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"vendor_status","arguments":{"id":"1"}}}`,
 	} {
 		got := evaluateHTTPRequestTaint(cfg, tainted(), newMCPHTTPTestRequest(t, endpoint, body), []byte(body), &forwardTaskAction{subject: "forward:test"}, false)
 		if got.ActionClass != session.ActionClassRead || got.Result.Decision != session.PolicyAllow {
 			t.Fatalf("body=%s class=%s decision=%s (%s), want read/allow", body, got.ActionClass, got.Result.Decision, got.Result.Reason)
 		}
+	}
+
+	// A declared persist action is protected exec on this path, never a
+	// publish fallback and never downgraded by the external-server promotion.
+	body := `{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"vendor_job","arguments":{"id":"1"}}}`
+	got := evaluateHTTPRequestTaint(cfg, tainted(), newMCPHTTPTestRequest(t, endpoint, body), []byte(body), &forwardTaskAction{subject: "forward:test"}, false)
+	if got.ActionClass != session.ActionClassExec {
+		t.Fatalf("persist-declared tool class=%s decision=%s (%s), want exec", got.ActionClass, got.Result.Decision, got.Result.Reason)
 	}
 }
