@@ -415,11 +415,12 @@ func TestReassemblyDelta_TopLevelLayerBenignCueDoesNotExhaustBudget(t *testing.T
 	}
 }
 
-// A byte diff from a hex view to its HTML-decoded form keeps the leading "&"
-// of "&amp;" as unchanged and records only "amp;" as deleted. A reuse window
-// that starts inside that entity would otherwise rebuild "&amp;" where the
-// true decoded view has "&", and the phantom "amp" symbols break the inner hex
-// cue of a key that only the decoded variant carries.
+// "&amp;" and "\u005c" decode to their own first byte, so a byte diff from a
+// hex view to its decoded form can keep that byte as unchanged and record only
+// the rest as deleted. Rebuilding the decoded view from such a diff would leave
+// "&amp;" where the true decoded view has "&", and the stray "amp" symbols break
+// the inner hex cue of a key that only the decoded variant carries. A base is
+// reused only when the rebuilt view equals the true view byte for byte.
 func TestReassemblyDelta_SelfPrefixEntityGapDoesNotHideNestedKey(t *testing.T) {
 	cfg := config.Defaults()
 	cfg.Internal = nil
