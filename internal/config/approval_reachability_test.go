@@ -247,18 +247,31 @@ func TestAssessApprovalReachability_EdgeAndNilBranches(t *testing.T) {
 		t.Fatalf("unbacked defer = %+v", gotDefer)
 	}
 
-	// MCP HTTP listener with admin API and explicit MCPTaskAPIConfigured=true.
+	// MCP HTTP listener with admin API and caller auth (MCPTaskAPIConfigured=true,
+	// MCPListenerAuthConfigured=true) reports operator_api_grantable for taint and
+	// unreachable_fail_closed for response_scanning=ask; without caller auth it
+	// reports unreachable_fail_closed for taint too.
 	adminTrue := true
+	authTrue := true
 	cfgListener := Defaults()
 	cfgListener.ResponseScanning.Enabled = true
 	cfgListener.ResponseScanning.Action = ActionAsk
 	gotListener := cfgListener.AssessApprovalReachability(ApprovalReachabilityContext{
+		StdinIsTerminal:           false,
+		RuntimeSurface:            "mcp_http_listener",
+		MCPTaskAPIConfigured:      &adminTrue,
+		MCPListenerAuthConfigured: &authTrue,
+	})
+	if len(gotListener) != 2 || gotListener[0].Answerability != ApprovalAnswerabilityOperatorAPIGrant || gotListener[1].Answerability != ApprovalAnswerabilityUnreachableClosed {
+		t.Fatalf("listener with admin API + caller auth + response ask = %+v", gotListener)
+	}
+	gotListenerNoAuth := cfgListener.AssessApprovalReachability(ApprovalReachabilityContext{
 		StdinIsTerminal:      false,
 		RuntimeSurface:       "mcp_http_listener",
 		MCPTaskAPIConfigured: &adminTrue,
 	})
-	if len(gotListener) != 2 || gotListener[0].Answerability != ApprovalAnswerabilityOperatorAPIGrant || gotListener[1].Answerability != ApprovalAnswerabilityUnreachableClosed {
-		t.Fatalf("listener with admin API + response ask = %+v", gotListener)
+	if len(gotListenerNoAuth) != 2 || gotListenerNoAuth[0].Answerability != ApprovalAnswerabilityUnreachableClosed || !strings.Contains(gotListenerNoAuth[0].Detail, "no listener caller authentication") {
+		t.Fatalf("listener with admin API but no caller auth = %+v", gotListenerNoAuth)
 	}
 }
 
@@ -522,6 +535,95 @@ func TestAssessApprovalReachability_OnlyInfrastructureBindingIsGrantable(t *test
 				if len(got) != 1 || got[0].Answerability != tc.want {
 					t.Fatalf("%s = %+v, want answerability %s", surface, got, tc.want)
 				}
+			}
+		})
+	}
+}
+
+func TestAssessApprovalReachability_MCPHTTPListenerRequiresCallerAuth(t *testing.T) {
+	boolPtr := func(v bool) *bool { return &v }
+	newCfg := func() *Config {
+		cfg := Defaults()
+		cfg.Taint.Enabled = true
+		cfg.Taint.Policy = ModeBalanced
+		cfg.SessionProfiling.Enabled = true
+		cfg.KillSwitch.APIListen = "127.0.0.1:9999"
+		cfg.KillSwitch.APIToken = "synthetic-operator-token"
+		return cfg
+	}
+
+	cases := []struct {
+		name         string
+		setup        func(*Config)
+		listenerAuth *bool
+		taskAPI      *bool
+		want         ApprovalAnswerability
+		wantSubstr   string
+	}{
+		{
+			name:       "static_no_mcp_door",
+			want:       ApprovalAnswerabilityUnreachableClosed,
+			wantSubstr: "no listener caller authentication",
+		},
+		{
+			name: "static_mcp_door_empty_enrollments",
+			setup: func(c *Config) {
+				c.MCPDoor.Enabled = true
+			},
+			want:       ApprovalAnswerabilityUnreachableClosed,
+			wantSubstr: "no listener caller authentication",
+		},
+		{
+			name: "static_mcp_door_with_enrollment",
+			setup: func(c *Config) {
+				c.MCPDoor.Enabled = true
+				c.MCPDoor.Enrollments = []MCPDoorEnrollment{{Subject: "agent-a", ClientID: "client-a"}}
+			},
+			want:       ApprovalAnswerabilityOperatorAPIGrant,
+			wantSubstr: "authenticated caller sessions",
+		},
+		{
+			name:         "runtime_bearer_token_with_task_api",
+			listenerAuth: boolPtr(true),
+			want:         ApprovalAnswerabilityOperatorAPIGrant,
+			wantSubstr:   "authenticated caller sessions",
+		},
+		{
+			name:         "runtime_bearer_token_without_task_api",
+			listenerAuth: boolPtr(true),
+			taskAPI:      boolPtr(false),
+			want:         ApprovalAnswerabilityUnreachableClosed,
+			wantSubstr:   "no authenticated MCP task API",
+		},
+		{
+			name:         "runtime_unauthenticated_with_task_api",
+			listenerAuth: boolPtr(false),
+			want:         ApprovalAnswerabilityUnreachableClosed,
+			wantSubstr:   "no listener caller authentication",
+		},
+		{
+			name:         "runtime_neither_task_api_nor_auth",
+			listenerAuth: boolPtr(false),
+			taskAPI:      boolPtr(false),
+			want:         ApprovalAnswerabilityUnreachableClosed,
+			wantSubstr:   "no authenticated MCP task API",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := newCfg()
+			if tc.setup != nil {
+				tc.setup(cfg)
+			}
+			got := cfg.AssessApprovalReachability(ApprovalReachabilityContext{
+				StdinIsTerminal:           false,
+				RuntimeSurface:            "mcp_http_listener",
+				MCPTaskAPIConfigured:      tc.taskAPI,
+				MCPListenerAuthConfigured: tc.listenerAuth,
+			})
+			if len(got) != 1 || got[0].Answerability != tc.want || !strings.Contains(got[0].Detail, tc.wantSubstr) {
+				t.Fatalf("mcp_http_listener = %+v, want answerability=%s containing %q", got, tc.want, tc.wantSubstr)
 			}
 		})
 	}

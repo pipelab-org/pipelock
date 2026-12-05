@@ -1740,11 +1740,13 @@ Key-free evidence capture:
 					respAction, respTrust, respServer := mcpResponseLogFields(listenerOpts)
 					_, _ = fmt.Fprintf(cmd.ErrOrStderr(), "pipelock: MCP reverse proxy %s -> %s (response=%s, trust=%s, server=%s, input=%s, tools=%s, policy=%s)\n",
 						listenAddr, RedactEndpoint(upstreamURL), respAction, respTrust, respServer, inputAction, toolAction, policyAction)
+					listenerAuthConfigured := (doorVerifier != nil && len(cfg.MCPDoor.Enrollments) > 0) || listenerAuthToken != ""
 					emitApprovalReachabilityNotices(cmd.ErrOrStderr(), "pipelock: approvals: ", cfg, config.ApprovalReachabilityContext{
-						StdinIsTerminal:       approverIsTerminal(approver),
-						RuntimeSurface:        "mcp_http_listener",
-						MCPTaskAPIConfigured:  &taskOperatorAPI,
-						MCPDeferAPIConfigured: &deferOperatorAPI,
+						StdinIsTerminal:           approverIsTerminal(approver),
+						RuntimeSurface:            "mcp_http_listener",
+						MCPTaskAPIConfigured:      &taskOperatorAPI,
+						MCPDeferAPIConfigured:     &deferOperatorAPI,
+						MCPListenerAuthConfigured: &listenerAuthConfigured,
 					})
 					listenerOpts.ListenerShutdownTimeout = listenerShutdownTimeout
 					if err := mcp.RunHTTPListenerProxy(ctx, mcpLn, upstreamURL, cmd.ErrOrStderr(), listenerOpts); err != nil {

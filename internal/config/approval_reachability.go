@@ -46,6 +46,11 @@ type ApprovalReachabilityContext struct {
 	// MCPDeferAPIConfigured overrides static detection when a running MCP proxy
 	// knows whether its authenticated /api/v1/deferred API is mounted.
 	MCPDeferAPIConfigured *bool
+	// MCPListenerAuthConfigured overrides static detection when a running MCP
+	// HTTP listener knows whether caller authentication (mcp_door with
+	// enrollments, or --listener-auth-token-file) can bind verified task
+	// subjects on incoming requests.
+	MCPListenerAuthConfigured *bool
 }
 
 // ApprovalSurfaceAssessment describes approval reachability for one
@@ -78,6 +83,7 @@ func (c *Config) AssessApprovalReachability(ctx ApprovalReachabilityContext) []A
 	proxyAdminAPI := c.proxySessionAPIReady(ctx)
 	mcpTaskAPI := c.mcpTaskAPIReady(ctx)
 	mcpDeferAPI := c.mcpDeferAPIReady(ctx)
+	mcpListenerAuth := c.mcpListenerAuthReady(ctx)
 	hasBoundAgents := c.hasInfrastructureBoundAgent()
 
 	include := func(surface string) bool {
@@ -312,21 +318,31 @@ func (c *Config) AssessApprovalReachability(ctx ApprovalReachabilityContext) []A
 					Answerability: ApprovalAnswerabilityInteractiveTTY,
 					Detail:        "answerability=interactive_tty: MCP HTTP listener taint asks can prompt only on the proxy process terminal; anonymous stateless callers have no cross-request taint or runtime task grant",
 				})
-			case mcpTaskAPI:
+			case mcpTaskAPI && mcpListenerAuth:
 				out = append(out, ApprovalSurfaceAssessment{
 					Surface:       "mcp_http_listener",
 					Producer:      "taint",
 					Configured:    true,
 					Answerability: ApprovalAnswerabilityOperatorAPIGrant,
-					Detail:        "answerability=operator_api_grantable: MCP HTTP listener stdin is non-terminal; verified caller sessions can receive exact /api/v1/sessions/{key}/task grants, while anonymous stateless callers cannot",
+					Detail:        "answerability=operator_api_grantable: MCP HTTP listener stdin is non-terminal; authenticated caller sessions (mcp_door or --listener-auth-token-file) can receive exact /api/v1/sessions/{key}/task grants, while anonymous stateless callers cannot",
 				})
 			default:
+				detail := "answerability=unreachable_fail_closed: MCP HTTP listener stdin is non-terminal and "
+				switch {
+				case !mcpTaskAPI && !mcpListenerAuth:
+					detail += "no authenticated MCP task API (requires session_profiling.enabled, kill_switch.api_listen, and API token) or listener caller authentication (mcp_door with enrollments, or --listener-auth-token-file) is configured, so taint asks fail closed"
+				case !mcpTaskAPI:
+					detail += "no authenticated MCP task API is configured (requires session_profiling.enabled, kill_switch.api_listen, and API token), so taint asks fail closed"
+				default:
+					detail += "no listener caller authentication (mcp_door with enrollments, or --listener-auth-token-file) is configured, so unauthenticated callers have no verified task subject and cannot receive /api/v1/sessions/{key}/task grants"
+				}
 				out = append(out, ApprovalSurfaceAssessment{
 					Surface:       "mcp_http_listener",
 					Producer:      "taint",
 					Configured:    true,
 					Answerability: ApprovalAnswerabilityUnreachableClosed,
-					Detail:        "answerability=unreachable_fail_closed: MCP HTTP listener stdin is non-terminal and no authenticated MCP task API is configured (requires session_profiling.enabled, kill_switch.api_listen, and API token), so taint asks fail closed",
+					Detail:        detail,
+					Next:          "Configure mcp_door (with enrollments) or --listener-auth-token-file and an authenticated MCP task API for exact task grants, or declare an explicit scoped rule.",
 				})
 			}
 		}
@@ -671,6 +687,13 @@ func (c *Config) mcpDeferAPIReady(ctx ApprovalReachabilityContext) bool {
 		return *ctx.MCPDeferAPIConfigured
 	}
 	return c.Defer.Enabled && c.KillSwitch.APIListen != "" && c.EffectiveKillSwitchAPIToken() != ""
+}
+
+func (c *Config) mcpListenerAuthReady(ctx ApprovalReachabilityContext) bool {
+	if ctx.MCPListenerAuthConfigured != nil {
+		return *ctx.MCPListenerAuthConfigured
+	}
+	return c.MCPDoor.Enabled && len(c.MCPDoor.Enrollments) > 0
 }
 
 // FormatApprovalReachabilityNotices returns concise operator lines summarizing

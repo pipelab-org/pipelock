@@ -168,6 +168,45 @@ func TestDoctorApprovalReachability_ExplicitAskWarns(t *testing.T) {
 	if !foundNoProf {
 		t.Fatal("missing approval_reachability_mcp_stdio_taint check")
 	}
+
+	// MCP HTTP listener requires caller auth (mcp_door with enrollments) in
+	// static YAML before doctor reports approval_reachability_mcp_http_listener_taint
+	// as reachable OK.
+	cfgListenerNoDoor := config.Defaults()
+	cfgListenerNoDoor.Taint.Enabled = true
+	cfgListenerNoDoor.SessionProfiling.Enabled = true
+	cfgListenerNoDoor.KillSwitch.APIListen = "127.0.0.1:9999"
+	cfgListenerNoDoor.KillSwitch.APIToken = "synthetic-operator-token"
+	noDoorReport := buildDoctorReport(cfgListenerNoDoor, "listener-no-door")
+	foundListenerNoDoor := false
+	for _, c := range noDoorReport.Checks {
+		if c.Name == "approval_reachability_mcp_http_listener_taint" {
+			foundListenerNoDoor = true
+			if c.Status != doctorStatusInfo || c.Reachable || !strings.Contains(c.Detail, "unreachable_fail_closed") {
+				t.Errorf("listener without mcp_door = %+v, want info/reachable=false", c)
+			}
+		}
+	}
+	if !foundListenerNoDoor {
+		t.Fatal("missing approval_reachability_mcp_http_listener_taint check without mcp_door")
+	}
+
+	cfgListenerDoor := cfgListenerNoDoor.Clone()
+	cfgListenerDoor.MCPDoor.Enabled = true
+	cfgListenerDoor.MCPDoor.Enrollments = []config.MCPDoorEnrollment{{Subject: "agent-a", ClientID: "client-a"}}
+	doorReport := buildDoctorReport(cfgListenerDoor, "listener-with-door")
+	foundListenerDoor := false
+	for _, c := range doorReport.Checks {
+		if c.Name == "approval_reachability_mcp_http_listener_taint" {
+			foundListenerDoor = true
+			if c.Status != doctorStatusOK || !c.Reachable || !strings.Contains(c.Detail, "operator_api_grantable") {
+				t.Errorf("listener with enrolled mcp_door = %+v, want ok/reachable=true", c)
+			}
+		}
+	}
+	if !foundListenerDoor {
+		t.Fatal("missing approval_reachability_mcp_http_listener_taint check with mcp_door")
+	}
 }
 
 func TestDoctorCmd_FreshShippedPresetsJSON(t *testing.T) {
