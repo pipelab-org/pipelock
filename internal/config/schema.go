@@ -2337,6 +2337,7 @@ type TaintTrustOverride struct {
 	AfterHostile bool                       `yaml:"after_hostile,omitempty" json:"after_hostile,omitempty"`
 	GraphQL      *TaintTrustOverrideGraphQL `yaml:"graphql,omitempty" json:",omitempty"`
 	JSONFields   map[string][]string        `yaml:"json_fields,omitempty" json:",omitempty"`
+	FormFields   map[string][]string        `yaml:"form_fields,omitempty" json:",omitempty"`
 	ExpiresAt    time.Time                  `yaml:"expires_at"`
 	GrantedBy    string                     `yaml:"granted_by"`
 	Reason       string                     `yaml:"reason"`
@@ -2345,7 +2346,7 @@ type TaintTrustOverride struct {
 // HasHTTPBodyConstraints reports whether the override requires inspecting an
 // HTTP request body before it can match.
 func (o TaintTrustOverride) HasHTTPBodyConstraints() bool {
-	return o.GraphQL != nil || o.JSONFields != nil
+	return o.GraphQL != nil || o.JSONFields != nil || o.FormFields != nil
 }
 
 // MCPBinaryIntegrity configures pre-spawn hash verification for MCP subprocesses.

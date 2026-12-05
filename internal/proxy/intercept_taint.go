@@ -130,7 +130,7 @@ func admitInterceptTaint(ic *InterceptContext, w http.ResponseWriter, body *[]by
 	if shouldBufferBodyForMCPHTTPTaint(ic.taintConfig, r) {
 		bodyBytes = bufferInterceptRequestBody(ic, r, body)
 	}
-	bodyCtx := buildHTTPTaintBodyContextWithIngress(ic.taintConfig, r, ic.taintIngressReq, bodyBytes)
+	bodyCtx := buildHTTPTaintBodyContextWithIngress(ic.taintConfig, r, ic.taintIngress, bodyBytes)
 	decision := ic.evaluateInterceptRequestTaintWithBody(r, bodyCtx)
 	if ic.taint.Result.Reason == session.TaskPermissionRequired && ic.taint.Task.CurrentTaskID != decision.Task.CurrentTaskID {
 		decision.Result = session.PolicyDecisionResult{Decision: session.PolicyBlock, Reason: session.TaskApprovalStale}
@@ -139,13 +139,13 @@ func admitInterceptTaint(ic *InterceptContext, w http.ResponseWriter, body *[]by
 		ic.taintConfig != nil && (bodyCtx == nil || !bodyCtx.bodyPresent) &&
 		hasCandidateBodyTrustOverride(ic.taintConfig.Taint.TrustOverrides, decision.Risk, decision.ActionRef, decision.LegacyActionRef) {
 		bodyBytes = bufferRequestBodyForTaint(r, body, taintBodyLimit(ic.taintConfig))
-		bodyCtx = buildHTTPTaintBodyContextWithIngress(ic.taintConfig, r, ic.taintIngressReq, bodyBytes)
+		bodyCtx = buildHTTPTaintBodyContextWithIngress(ic.taintConfig, r, ic.taintIngress, bodyBytes)
 		decision = ic.evaluateInterceptRequestTaintWithBody(r, bodyCtx)
 	}
 	if decision.Result.Reason == session.TaskPermissionRequired {
 		bodyBytes = bufferInterceptRequestBody(ic, r, body)
 		ic.taintTask.action = forwardRequestTaskAction(r, bodyBytes)
-		bodyCtx = buildHTTPTaintBodyContextWithIngress(ic.taintConfig, r, ic.taintIngressReq, bodyBytes)
+		bodyCtx = buildHTTPTaintBodyContextWithIngress(ic.taintConfig, r, ic.taintIngress, bodyBytes)
 		matched := ic.evaluateInterceptRequestTaintWithBody(r, bodyCtx)
 		if matched.Task.CurrentTaskID != decision.Task.CurrentTaskID {
 			matched.Result = session.PolicyDecisionResult{Decision: session.PolicyBlock, Reason: session.TaskApprovalStale}
@@ -240,7 +240,7 @@ func recheckInterceptTaint(ic *InterceptContext, r *http.Request, body []byte) s
 		(ic.Proxy != nil && (hasHTTPBodyTrustOverrides(ic.Proxy.liveAgentConfig(ic.taintProfileName())) || hasMCPHTTPEndpoints(ic.Proxy.liveAgentConfig(ic.taintProfileName())))) {
 		ic.refreshInterceptTaintConfig()
 	}
-	bodyCtx := buildHTTPTaintBodyContextWithIngress(ic.taintConfig, r, ic.taintIngressReq, body)
+	bodyCtx := buildHTTPTaintBodyContextWithIngress(ic.taintConfig, r, ic.taintIngress, body)
 	after := ic.evaluateInterceptRequestTaintWithBody(r, bodyCtx)
 	if after.Result.Reason == session.TaskPermissionRequired && !ic.taintTask.action.Valid() {
 		// Exposure arrived after a clean admission, so the exact action was

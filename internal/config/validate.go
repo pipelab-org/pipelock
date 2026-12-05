@@ -6161,7 +6161,7 @@ func (c *Config) validateTaint() error {
 			case override.SourceMatch != "":
 				return fmt.Errorf("taint.trust_overrides[%d].after_hostile does not allow source_match", i)
 			case override.HasHTTPBodyConstraints():
-				return fmt.Errorf("taint.trust_overrides[%d].after_hostile cannot be combined with graphql or json_fields body constraints", i)
+				return fmt.Errorf("taint.trust_overrides[%d].after_hostile cannot be combined with graphql, json_fields, or form_fields body constraints", i)
 			}
 		}
 		if override.Scope == "" {
@@ -6194,7 +6194,21 @@ func validateTaintTrustOverrideBodyConstraints(index int, override TaintTrustOve
 		return nil
 	}
 	if strings.HasPrefix(strings.ToLower(strings.TrimSpace(override.ActionMatch)), "mcp:") {
-		return fmt.Errorf("taint.trust_overrides[%d]: HTTP body constraints (graphql/json_fields) cannot be used with MCP action_match %q", index, override.ActionMatch)
+		return fmt.Errorf("taint.trust_overrides[%d]: HTTP body constraints (graphql/json_fields/form_fields) cannot be used with MCP action_match %q", index, override.ActionMatch)
+	}
+	if override.FormFields != nil {
+		switch {
+		case override.Scope != "action":
+			return fmt.Errorf("taint.trust_overrides[%d].form_fields requires scope=action", index)
+		case strings.TrimSpace(override.ActionMatch) == "":
+			return fmt.Errorf("taint.trust_overrides[%d].form_fields requires a nonblank action_match", index)
+		case override.GraphQL != nil || override.JSONFields != nil:
+			return fmt.Errorf("taint.trust_overrides[%d].form_fields cannot be combined with graphql or json_fields", index)
+		}
+		if err := validateTaintOverrideFieldValues(index, "form_fields", override.FormFields); err != nil {
+			return err
+		}
+		return validateTaintOverrideFormNames(index, override.FormFields)
 	}
 	if override.GraphQL != nil {
 		if len(override.GraphQL.OperationTypes) == 0 {
@@ -6214,34 +6228,42 @@ func validateTaintTrustOverrideBodyConstraints(index int, override TaintTrustOve
 			seenOps[op] = struct{}{}
 		}
 	}
-	if override.JSONFields != nil {
-		if len(override.JSONFields) == 0 {
-			return fmt.Errorf("taint.trust_overrides[%d].json_fields must not be empty", index)
+	return validateTaintOverrideFieldValues(index, "json_fields", override.JSONFields)
+}
+
+func validateTaintOverrideFieldValues(index int, predicate string, fields map[string][]string) error {
+	if fields == nil {
+		return nil
+	}
+	if len(fields) == 0 {
+		return fmt.Errorf("taint.trust_overrides[%d].%s must not be empty", index, predicate)
+	}
+	seenFields := make(map[string]string, len(fields))
+	for field, vals := range fields {
+		trimmed := strings.TrimSpace(field)
+		if trimmed == "" || trimmed != field {
+			return fmt.Errorf("taint.trust_overrides[%d].%s key %q must be non-empty without surrounding whitespace", index, predicate, field)
 		}
-		seenFields := make(map[string]string, len(override.JSONFields))
-		for field, vals := range override.JSONFields {
-			trimmed := strings.TrimSpace(field)
-			if trimmed == "" || trimmed != field {
-				return fmt.Errorf("taint.trust_overrides[%d].json_fields key %q must be non-empty without surrounding whitespace", index, field)
+		if predicate == "form_fields" && strings.ContainsFunc(field, unicode.IsControl) {
+			return fmt.Errorf("taint.trust_overrides[%d].%s key %q must not contain control characters", index, predicate, field)
+		}
+		folded := jsonscan.FoldKey(field)
+		if prev, dup := seenFields[folded]; dup {
+			return fmt.Errorf("taint.trust_overrides[%d].%s key %q conflicts case-insensitively with %q", index, predicate, field, prev)
+		}
+		seenFields[folded] = field
+		if len(vals) == 0 {
+			return fmt.Errorf("taint.trust_overrides[%d].%s[%q] must specify at least one allowed value", index, predicate, field)
+		}
+		seenVals := make(map[string]struct{}, len(vals))
+		for j, v := range vals {
+			if v == "" {
+				return fmt.Errorf("taint.trust_overrides[%d].%s[%q][%d] must not be empty", index, predicate, field, j)
 			}
-			lowerField := jsonscan.FoldKey(field)
-			if prev, dup := seenFields[lowerField]; dup {
-				return fmt.Errorf("taint.trust_overrides[%d].json_fields key %q conflicts case-insensitively with %q", index, field, prev)
+			if _, dup := seenVals[v]; dup {
+				return fmt.Errorf("taint.trust_overrides[%d].%s[%q][%d] %q duplicates an earlier value", index, predicate, field, j, v)
 			}
-			seenFields[lowerField] = field
-			if len(vals) == 0 {
-				return fmt.Errorf("taint.trust_overrides[%d].json_fields[%q] must specify at least one allowed value", index, field)
-			}
-			seenVals := make(map[string]struct{}, len(vals))
-			for j, v := range vals {
-				if v == "" {
-					return fmt.Errorf("taint.trust_overrides[%d].json_fields[%q][%d] must not be empty", index, field, j)
-				}
-				if _, dup := seenVals[v]; dup {
-					return fmt.Errorf("taint.trust_overrides[%d].json_fields[%q][%d] %q duplicates an earlier value", index, field, j, v)
-				}
-				seenVals[v] = struct{}{}
-			}
+			seenVals[v] = struct{}{}
 		}
 	}
 	return nil

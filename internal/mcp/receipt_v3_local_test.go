@@ -17,6 +17,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"sync/atomic"
@@ -2673,15 +2674,23 @@ func TestMCPV3SandboxDrainInterruptsBlockedOutput(t *testing.T) {
 	defer func() { _ = reader.Close(); _ = output.Close() }()
 	entered := make(chan struct{})
 	done := make(chan error, 1)
+	proxyLog := &syncBuffer{}
+	// A timeout here has been seen only on loaded CI runners; report where the
+	// proxy stood instead of only that the deadline passed.
+	stalled := func(what string) {
+		t.Helper()
+		stack := make([]byte, 1<<20)
+		t.Fatalf("%s\nproxy log:\n%s\ngoroutines:\n%s", what, proxyLog.String(), stack[:runtime.Stack(stack, true)])
+	}
 	go func() {
 		child := exec.CommandContext(deadline, "cat")
 		done <- runProxyWithSandbox(ctx, child, child.Start, strings.NewReader(jsonToolsCallEcho+"\n"),
-			observedPipeWriter{PipeWriter: output, entered: entered}, io.Discard, opts)
+			observedPipeWriter{PipeWriter: output, entered: entered}, proxyLog, opts)
 	}()
 	select {
 	case <-entered:
 	case <-deadline.Done():
-		t.Fatal("denial write never started")
+		stalled("denial write never started")
 	}
 	cancel()
 	select {
@@ -2690,7 +2699,7 @@ func TestMCPV3SandboxDrainInterruptsBlockedOutput(t *testing.T) {
 			t.Fatalf("sandbox shutdown: %v", err)
 		}
 	case <-deadline.Done():
-		t.Fatal("blocked denial write prevented sandbox shutdown")
+		stalled("blocked denial write prevented sandbox shutdown")
 	}
 	testwait.ForContext(t, deadline, func() bool {
 		actions, err := decodeMCPMatrixReceiptFiles(observer.dir, true)
