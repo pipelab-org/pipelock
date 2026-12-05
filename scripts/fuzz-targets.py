@@ -6,6 +6,7 @@
 
 import argparse
 import json
+import os
 from pathlib import Path
 import re
 import subprocess
@@ -20,10 +21,35 @@ FUZZ_DECLARATION = re.compile(r"(?m)^func\s+(Fuzz\w+)\s*\(\s*\w+\s+\*testing\.F\
 FUZZ_EXECUTIONS = re.compile(r"(?m)^fuzz: elapsed: [^,\n]+, execs: [1-9][0-9]* ")
 
 
+def _load_repo_boundary():
+    try:
+        from . import ci_test_packages as mod
+        return mod.go_env_skip_dirs, mod.should_skip_repo_dir
+    except ImportError:
+        script_dir = str(Path(__file__).resolve().parent)
+        if script_dir not in sys.path:
+            sys.path.insert(0, script_dir)
+        import ci_test_packages as mod
+        return mod.go_env_skip_dirs, mod.should_skip_repo_dir
+
+
+def _iter_main_module_test_files(root: Path):
+    go_env_skip_dirs, should_skip_repo_dir = _load_repo_boundary()
+    env_skip_dirs = go_env_skip_dirs()
+    for directory, subdirs, files in os.walk(root):
+        dir_path = Path(directory)
+        subdirs[:] = sorted(
+            d for d in subdirs if not should_skip_repo_dir(dir_path / d, env_skip_dirs)
+        )
+        for filename in sorted(files):
+            if filename.endswith("_test.go"):
+                yield dir_path / filename
+
+
 def check_targets(root, manifest):
     declared = {
         ("./" + path.parent.relative_to(root).as_posix(), target)
-        for path in root.rglob("*_test.go")
+        for path in _iter_main_module_test_files(root)
         for target in FUZZ_DECLARATION.findall(path.read_text(encoding="utf-8"))
     }
     rows = manifest["include"]

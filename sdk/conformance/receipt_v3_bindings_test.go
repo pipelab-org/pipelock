@@ -12,12 +12,13 @@ import (
 	"go/parser"
 	"go/printer"
 	"go/token"
-	"io/fs"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
+
+	"github.com/luckyPipewrench/pipelock/internal/testwalk"
 )
 
 var receiptEmissionCalls = strings.Fields(
@@ -73,27 +74,28 @@ func TestReceiptV3EmitterBindings(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	discovered, err := discoverReceiptEmissionSites(root, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, issue := range receiptBindingIssues(registry, discovered) {
+		t.Error(issue)
+	}
+}
+
+func discoverReceiptEmissionSites(root string, skipEnvDirs []string) ([]receiptEmissionSite, error) {
 	var discovered []receiptEmissionSite
 	fset := token.NewFileSet()
-	err = filepath.WalkDir(root, func(path string, entry fs.DirEntry, walkErr error) error {
-		if walkErr != nil {
-			return walkErr
-		}
-		if entry.IsDir() {
-			if entry.Name() == ".git" || entry.Name() == "node_modules" || entry.Name() == "testdata" {
-				return filepath.SkipDir
-			}
-			return nil
-		}
-		if filepath.Ext(path) != ".go" || strings.HasSuffix(path, "_test.go") {
-			return nil
-		}
-		file, err := parser.ParseFile(fset, path, nil, parser.SkipObjectResolution)
+	err := testwalk.WalkGoFiles(root, testwalk.Options{EnvSkipDirs: skipEnvDirs}, func(file testwalk.GoFile) error {
+		src, err := file.Read()
 		if err != nil {
-			return fmt.Errorf("parse emission sites in %s: %w", path, err)
+			return fmt.Errorf("read emission sites in %s: %w", file.Path, err)
 		}
-		relative := filepath.ToSlash(strings.TrimPrefix(path, root+string(filepath.Separator)))
-		sites, err := receiptEmissionSites(fset, relative, file)
+		parsed, err := parser.ParseFile(fset, file.Path, src, parser.SkipObjectResolution)
+		if err != nil {
+			return fmt.Errorf("parse emission sites in %s: %w", file.Path, err)
+		}
+		sites, err := receiptEmissionSites(fset, file.Rel, parsed)
 		if err != nil {
 			return err
 		}
@@ -101,11 +103,170 @@ func TestReceiptV3EmitterBindings(t *testing.T) {
 		return nil
 	})
 	if err != nil {
-		t.Fatal(err)
+		return nil, err
 	}
-	for _, issue := range receiptBindingIssues(registry, discovered) {
-		t.Error(issue)
+	return discovered, nil
+}
+
+func TestDiscoverReceiptEmissionSitesProjectBoundary(t *testing.T) {
+	writeFile := func(t *testing.T, base, rel, content string) {
+		t.Helper()
+		full := filepath.Join(base, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(full), 0o750); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
 	}
+
+	const (
+		validEmit    = "package p\nfunc f() { emitReceipt(1) }\n"
+		ignoredEmit  = "//go:build ignore\n\npackage main\nfunc main() { EmitSessionClose(1) }\n"
+		foreignEmit  = "package runtime\nfunc f() { ensure(1) }\n"
+		invalidGoSrc = "package p\nfunc broken( {\n"
+	)
+
+	t.Run("skips non-project trees and keeps all project coverage", func(t *testing.T) {
+		parent := t.TempDir()
+		repo := filepath.Join(parent, "repo")
+		writeFile(t, repo, "go.mod", "module example.com/project\n\ngo 1.26\n")
+
+		// Project sources that MUST be discovered.
+		writeFile(t, repo, "internal/proxy/forward.go", validEmit)
+		writeFile(t, repo, "pkg/newfeature/emit.go", validEmit)
+		writeFile(t, repo, "scripts/fixture.go", ignoredEmit)
+		// Nested first-party sub-module stays in scope.
+		writeFile(t, repo, "sdk/sub/go.mod", "module example.com/project/sdk/sub\n\ngo 1.26\n")
+		writeFile(t, repo, "sdk/sub/emit.go", validEmit)
+		// A project directory containing pkg/tool without Go toolchain markers must still be scanned.
+		writeFile(t, repo, "pkg/tool/helper.go", validEmit)
+		// A non-stdlib src/go.mod skips only src/ (nested module), not sibling project code.
+		writeFile(t, repo, "sub/src/go.mod", "module example.com/sub\n\ngo 1.26\n")
+		writeFile(t, repo, "sub/src/ignored.go", invalidGoSrc)
+		writeFile(t, repo, "sub/other/emit.go", validEmit)
+
+		// 1. Full unpacked Go binary toolchain inside the worktree.
+		writeFile(t, repo, "go/VERSION", "go1.27.3\ntime 2026-10-19T22:20:36Z\n")
+		writeFile(t, repo, "go/go.env", "GO111MODULE=\n")
+		writeFile(t, repo, "go/bin/go", "#!/bin/sh\n")
+		writeFile(t, repo, "go/pkg/tool/linux_amd64/compile", "")
+		writeFile(t, repo, "go/src/go.mod", "module std\n\ngo 1.27\n")
+		writeFile(t, repo, "go/src/runtime/tracebuf.go", foreignEmit)
+		writeFile(t, repo, "go/test/syntax/bad.go", invalidGoSrc)
+
+		// 2. Stripped Go binary toolchain without src/.
+		writeFile(t, repo, "tools/custom-go/pkg/tool/linux_amd64/compile", "")
+		writeFile(t, repo, "tools/custom-go/bin/go", "#!/bin/sh\n")
+		writeFile(t, repo, "tools/custom-go/test/bad.go", invalidGoSrc)
+
+		// 3. Unbuilt Go source checkout without pkg/tool/.
+		writeFile(t, repo, "go-src/src/go.mod", "// comment\nmodule std\n")
+		writeFile(t, repo, "go-src/src/runtime/tracebuf.go", foreignEmit)
+		writeFile(t, repo, "go-src/test/bad.go", invalidGoSrc)
+
+		// 4. Separate nested Go module.
+		writeFile(t, repo, "tools/demo-metrics/go.mod", "module example.com/demo\n\ngo 1.26\n")
+		writeFile(t, repo, "tools/demo-metrics/main.go", foreignEmit)
+
+		// 5. Go package-discovery ignores and JS dependencies.
+		writeFile(t, repo, ".go/test/bad.go", invalidGoSrc)
+		writeFile(t, repo, ".cache/bad.go", invalidGoSrc)
+		writeFile(t, repo, "_tools/bad.go", invalidGoSrc)
+		writeFile(t, repo, "vendor/example.com/lib/lib.go", foreignEmit)
+		writeFile(t, repo, "testdata/bad.go", invalidGoSrc)
+		writeFile(t, repo, "node_modules/pkg/bad.go", invalidGoSrc)
+
+		// 6. Active Go environment directory placed inside the worktree without go.mod.
+		writeFile(t, repo, "sandbox-gopath/src/legacy/bad.go", invalidGoSrc)
+		// 7. Module cache under repo when GOPATH equals repo itself.
+		writeFile(t, repo, "pkg/mod/legacy/bad.go", invalidGoSrc)
+
+		skipDirs := []string{
+			parent, // ancestor of repo must not skip repo
+			repo,   // repo itself must not be skipped
+			filepath.Join(repo, "sandbox-gopath"),
+			filepath.Join(repo, "pkg", "mod"),
+		}
+		sites, err := discoverReceiptEmissionSites(repo, skipDirs)
+		if err != nil {
+			t.Fatalf("discoverReceiptEmissionSites failed: %v", err)
+		}
+
+		var gotFiles []string
+		for _, site := range sites {
+			gotFiles = append(gotFiles, site.position.Filename)
+		}
+		slices.Sort(gotFiles)
+		wantFiles := []string{
+			"internal/proxy/forward.go",
+			"pkg/newfeature/emit.go",
+			"pkg/tool/helper.go",
+			"scripts/fixture.go",
+			"sdk/sub/emit.go",
+			"sub/other/emit.go",
+		}
+		if !slices.Equal(gotFiles, wantFiles) {
+			t.Fatalf("discovered files = %v, want %v", gotFiles, wantFiles)
+		}
+	})
+
+	t.Run("relative dot-dot root is not skipped", func(t *testing.T) {
+		repo := t.TempDir()
+		writeFile(t, repo, "go.mod", "module example.com/project\n\ngo 1.26\n")
+		writeFile(t, repo, "internal/proxy/forward.go", validEmit)
+		sub := filepath.Join(repo, "sdk", "conformance")
+		if err := os.MkdirAll(sub, 0o750); err != nil {
+			t.Fatal(err)
+		}
+		t.Chdir(sub)
+
+		sites, err := discoverReceiptEmissionSites("../..", nil)
+		if err != nil {
+			t.Fatalf("discoverReceiptEmissionSites(../..) failed: %v", err)
+		}
+		if len(sites) != 1 || sites[0].position.Filename != "internal/proxy/forward.go" {
+			t.Fatalf("got sites %+v, want internal/proxy/forward.go", sites)
+		}
+	})
+
+	t.Run("syntax error in project file still fails closed", func(t *testing.T) {
+		repo := t.TempDir()
+		writeFile(t, repo, "go.mod", "module example.com/project\n\ngo 1.26\n")
+		writeFile(t, repo, "internal/proxy/broken.go", invalidGoSrc)
+
+		_, err := discoverReceiptEmissionSites(repo, nil)
+		if err == nil || !strings.Contains(err.Error(), "parse emission sites") {
+			t.Fatalf("got err %v, want parse emission sites error", err)
+		}
+	})
+
+	t.Run("goEnvSkipDirs reads active Go environment paths", func(t *testing.T) {
+		repo := t.TempDir()
+		writeFile(t, repo, "go.mod", "module example.com/project\n\ngo 1.26\n")
+		writeFile(t, repo, "internal/proxy/forward.go", validEmit)
+		writeFile(t, repo, "custom-goroot/test/bad.go", invalidGoSrc)
+		writeFile(t, repo, "custom-gopath/src/legacy/bad.go", invalidGoSrc)
+		writeFile(t, repo, "custom-modcache/legacy/bad.go", invalidGoSrc)
+		writeFile(t, repo, "custom-gocache/bad.go", invalidGoSrc)
+
+		t.Setenv("GOROOT", filepath.Join(repo, "custom-goroot"))
+		t.Setenv("GOPATH", strings.Join([]string{
+			filepath.Join(repo, "custom-gopath"),
+			filepath.Join(repo, "missing-gopath"),
+		}, string(os.PathListSeparator)))
+		t.Setenv("GOMODCACHE", filepath.Join(repo, "custom-modcache"))
+		t.Setenv("GOCACHE", filepath.Join(repo, "custom-gocache"))
+		t.Setenv("GOTOOLDIR", "")
+
+		sites, err := discoverReceiptEmissionSites(repo, testwalk.GoEnvSkipDirs())
+		if err != nil {
+			t.Fatalf("discoverReceiptEmissionSites with goEnvSkipDirs failed: %v", err)
+		}
+		if len(sites) != 1 || sites[0].position.Filename != "internal/proxy/forward.go" {
+			t.Fatalf("got sites %+v, want only internal/proxy/forward.go", sites)
+		}
+	})
 }
 
 func receiptBindingIssues(registry receiptBindingRegistry, sites []receiptEmissionSite) []string {
