@@ -210,8 +210,8 @@ func TestFooterExtractionEncodingAndNormalization(t *testing.T) {
 		if strings.Contains(surf.content, "\u00AD") {
 			t.Fatalf("raw soft hyphen leaked into delivered content")
 		}
-		if len(surf.retained) != 0 {
-			t.Fatalf("unchanged normal article should not set retained surface: %q", surf.retained)
+		if len(surf.retained) != 1 || surf.retained[0] != "Site footer" {
+			t.Fatalf("expected only displaced footer text, got %q", surf.retained)
 		}
 	})
 
@@ -902,7 +902,7 @@ func TestFooterExtractionLeavesStylesheetOutOfArticle(t *testing.T) {
 }
 
 func TestFooterExtractionInlineNoticeText(t *testing.T) {
-	for _, tag := range []string{"bdi", "bdo", "q", "data", "kbd", "samp", "var", "dfn", "ins", "del"} {
+	for _, tag := range []string{"label", "bdi", "bdo", "q", "data", "kbd", "samp", "var", "dfn", "ins", "del"} {
 		t.Run(tag, func(t *testing.T) {
 			doc, err := html.Parse(strings.NewReader("<footer>Way<" + tag + ">find</" + tag + ">ing<style>.quiet{}</style><span hidden>staff</span><template>draft</template><svg><text>map</text></svg></footer>"))
 			if err != nil {
@@ -987,5 +987,18 @@ func TestFooterExtractionCheckerNoticeParts(t *testing.T) {
 	}
 	if !combined || !displaced {
 		t.Fatalf("missing delivered or displaced checker view")
+	}
+}
+
+func TestFooterExtractionShortMixedNotice(t *testing.T) {
+	target, err := url.Parse("https://example.org/library")
+	if err != nil {
+		t.Fatal(err)
+	}
+	article := strings.Repeat("Library patrons can reserve books for collection. ", 15)
+	raw := "<main><p>" + article + "</p></main><footer><nav>Catalog menu</nav><label>Collection hours changed.</label></footer>"
+	s := deriveFetchResponse(t.Context(), []byte(raw), "text/html", target)
+	if !strings.Contains(strings.Join(s.retained, "\n"), "Collection hours changed.") || strings.Contains(s.content, "Catalog menu") {
+		t.Fatalf("unexpected article scan text: %q", s.articleScanText())
 	}
 }

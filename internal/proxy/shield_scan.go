@@ -95,7 +95,7 @@ func deriveFetchResponse(ctx context.Context, body []byte, contentType string, t
 		return surface
 	}
 	primaryContent, primaryTitle := surface.content, surface.title
-	var notices []string
+	var notices, scanNotices []string
 	supplement := false
 	for _, navigation := range []bool{false, true} {
 		if ctx.Err() != nil {
@@ -104,6 +104,7 @@ func deriveFetchResponse(ctx context.Context, body []byte, contentType string, t
 		removed := stripVisibleHTMLPageChrome(doc, navigation)
 		if !navigation {
 			notices = removed.notices
+			scanNotices = removed.scanNotices
 		}
 		if !removed.visible || ctx.Err() != nil {
 			continue
@@ -167,6 +168,11 @@ func deriveFetchResponse(ctx context.Context, body []byte, contentType string, t
 			surface.content += "\n" + strings.Join(missing, "\n")
 		}
 	}
+	for _, notice := range scanNotices {
+		if !strings.Contains(surface.articleScanText(), notice) && !slices.ContainsFunc(surface.retained, func(view string) bool { return strings.Contains(view, notice) }) {
+			surface.retained = append(surface.retained, notice)
+		}
+	}
 	return surface
 }
 
@@ -174,6 +180,7 @@ type removedPageChrome struct {
 	visible          bool
 	headerNavigation []string
 	notices          []string
+	scanNotices      []string
 	seenNotices      map[string]bool
 }
 
@@ -204,13 +211,16 @@ func stripPageLandmarks(n *html.Node, concealed, navigation, inContent bool, rem
 						if navigation && child.Parent.DataAtom == atom.Header {
 							removed.headerNavigation = append(removed.headerNavigation, strings.Join(strings.Fields(dom.TextContent(child)), " "))
 						}
-						if !navigation && !hasVisibleNavigation(child) {
+						if !navigation {
 							if notice := plainFooterText(child); notice != "" && !removed.seenNotices[notice] {
 								if removed.seenNotices == nil {
 									removed.seenNotices = make(map[string]bool)
 								}
 								removed.seenNotices[notice] = true
-								removed.notices = append(removed.notices, notice)
+								removed.scanNotices = append(removed.scanNotices, notice)
+								if !hasVisibleNavigation(child) {
+									removed.notices = append(removed.notices, notice)
+								}
 							}
 						}
 					}
@@ -248,7 +258,7 @@ func writeFooterProse(text *strings.Builder, n *html.Node) {
 		text.WriteString(n.Data)
 		return
 	}
-	if n.Type != html.ElementNode || n.Namespace != "" || hiddenFooterText(n) {
+	if n.Type != html.ElementNode || n.Namespace != "" || hiddenFooterText(n) || isHTMLNavigationLandmark(n) {
 		return
 	}
 	block := false
@@ -256,9 +266,7 @@ func writeFooterProse(text *strings.Builder, n *html.Node) {
 	case atom.Footer, atom.Div, atom.P, atom.Section, atom.Article, atom.Address, atom.Br, atom.Blockquote, atom.Li, atom.Ul, atom.Ol, atom.H1, atom.H2, atom.H3, atom.H4, atom.H5, atom.H6:
 		text.WriteByte(' ')
 		block = true
-	case atom.Span, atom.A, atom.Em, atom.Strong, atom.B, atom.I, atom.Code, atom.Small, atom.Time, atom.Abbr, atom.Cite, atom.Mark, atom.Sub, atom.Sup, atom.U, atom.S, atom.Bdi, atom.Bdo, atom.Kbd, atom.Samp, atom.Var, atom.Dfn, atom.Q, atom.Data, atom.Ins, atom.Del:
-		// Inline boundaries need no separator.
-	default:
+	case atom.Template, atom.Head:
 		return
 	}
 	for child := n.FirstChild; child != nil; child = child.NextSibling {
