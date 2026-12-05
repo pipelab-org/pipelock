@@ -73,7 +73,7 @@ func TestEvaluateReceiptWorkBudget(t *testing.T) {
 			wantParts: []string{
 				"TestSample/default",
 				"detector calls 101 > limit 100",
-				"go test -v -count=1 -run '^TestSample$'",
+				"go test -v -count=1 -run '^TestSample$' ./internal/receipt`",
 				"receipt/content_work_test.go:29",
 			},
 		},
@@ -97,7 +97,7 @@ func TestEvaluateReceiptWorkBudget(t *testing.T) {
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			got := evaluateReceiptWorkBudget("TestSample/default", "receipt/content_work_test.go:29", tc.calls, tc.allocs, limit)
+			got := evaluateReceiptWorkBudget("TestSample/default", "receipt/content_work_test.go:29", "./internal/receipt", tc.calls, tc.allocs, limit)
 			if tc.wantEmpty {
 				if got != "" {
 					t.Fatalf("got unexpected failure message: %s", got)
@@ -126,4 +126,21 @@ func TestReceiptWorkSmoke(t *testing.T) {
 			}
 		}
 	})
+}
+
+func TestReceiptWorkPackage(t *testing.T) {
+	for _, tc := range []struct {
+		dir  string
+		want string
+	}{
+		{dir: "/home/runner/work/pipelock/pipelock/internal/receipt", want: "./internal/receipt"},
+		{dir: "/src/pipelock/internal/receipt/v3", want: "./internal/receipt/v3"},
+		{dir: "/src/elsewhere/pkg", want: "./..."},
+	} {
+		t.Run(tc.want, func(t *testing.T) {
+			if got := receiptWorkPackage(tc.dir); got != tc.want {
+				t.Fatalf("receiptWorkPackage(%q) = %q, want %q", tc.dir, got, tc.want)
+			}
+		})
+	}
 }

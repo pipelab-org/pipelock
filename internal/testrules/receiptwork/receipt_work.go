@@ -41,7 +41,7 @@ func ReceiptWork(t *testing.T, budget ReceiptWorkBudget, prepare func(*testing.T
 	if prepare == nil {
 		t.Fatal("receipt work fixture requires a prepare callback")
 	}
-	caller := receiptWorkCaller()
+	caller, pkg := receiptWorkCaller()
 	const fixtureValue = "receipt-budget-known-value.fixture.example"
 	secrets := filepath.Join(t.TempDir(), "receipt-test-values")
 	if err := os.WriteFile(secrets, []byte(fixtureValue+"\n"), 0o600); err != nil {
@@ -101,19 +101,31 @@ func ReceiptWork(t *testing.T, budget ReceiptWorkBudget, prepare func(*testing.T
 				t.Fatal(err)
 			}
 			t.Logf("detector calls %d (limit %d), allocations %.0f (limit %d)", measuredCalls, profile.limit.MaxCalls, allocs, profile.limit.MaxAllocs)
-			if msg := evaluateReceiptWorkBudget(t.Name(), caller, measuredCalls, allocs, profile.limit); msg != "" {
+			if msg := evaluateReceiptWorkBudget(t.Name(), caller, pkg, measuredCalls, allocs, profile.limit); msg != "" {
 				t.Error(msg)
 			}
 		})
 	}
 }
 
-func receiptWorkCaller() string {
+// receiptWorkCaller returns the calling test's file:line and the package path
+// to pass to go test from the repository root.
+func receiptWorkCaller() (location, pkg string) {
 	_, file, line, ok := runtime.Caller(2)
 	if !ok {
-		return "calling test"
+		return "calling test", "./..."
 	}
-	return fmt.Sprintf("%s/%s:%d", filepath.Base(filepath.Dir(file)), filepath.Base(file), line)
+	dir := filepath.ToSlash(filepath.Dir(file))
+	return fmt.Sprintf("%s/%s:%d", filepath.Base(dir), filepath.Base(file), line), receiptWorkPackage(dir)
+}
+
+// receiptWorkPackage turns a source directory into a repository-relative
+// package path. A directory outside internal/ falls back to every package.
+func receiptWorkPackage(dir string) string {
+	if i := strings.LastIndex(dir, "/internal/"); i >= 0 {
+		return "." + dir[i:]
+	}
+	return "./..."
 }
 
 func validateReceiptWorkLimit(limit ReceiptWorkLimit) error {
@@ -139,7 +151,7 @@ func checkReceiptWorkRepeatability(runs, warmupCalls, measuredCalls int) error {
 	return nil
 }
 
-func evaluateReceiptWorkBudget(testName, caller string, calls int, allocs float64, limit ReceiptWorkLimit) string {
+func evaluateReceiptWorkBudget(testName, caller, pkg string, calls int, allocs float64, limit ReceiptWorkLimit) string {
 	var exceeded []string
 	if calls > limit.MaxCalls {
 		exceeded = append(exceeded, fmt.Sprintf("detector calls %d > limit %d", calls, limit.MaxCalls))
@@ -152,7 +164,7 @@ func evaluateReceiptWorkBudget(testName, caller string, calls int, allocs float6
 	}
 	rootTest, _, _ := strings.Cut(testName, "/")
 	return fmt.Sprintf(
-		"%s exceeded receipt work budget (%s). Reproduce with `go test -v -count=1 -run '^%s$'` on base and head across both rule profiles and supported Go toolchains (and check scripts/receipt-load for end-to-end CPU), then explain any intentional coverage cost in the PR before raising the limit at %s.",
-		testName, strings.Join(exceeded, "; "), rootTest, caller,
+		"%s exceeded receipt work budget (%s). Reproduce with `go test -v -count=1 -run '^%s$' %s` from the repository root on base and head across both rule profiles and supported Go toolchains (and check scripts/receipt-load for end-to-end CPU), then explain any intentional coverage cost in the PR before raising the limit at %s.",
+		testName, strings.Join(exceeded, "; "), rootTest, pkg, caller,
 	)
 }
