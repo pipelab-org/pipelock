@@ -4,11 +4,13 @@
 package policy
 
 import (
+	"encoding/json"
 	"fmt"
 	"slices"
 	"testing"
 
 	"github.com/luckyPipewrench/pipelock/internal/config"
+	"github.com/luckyPipewrench/pipelock/internal/extract"
 )
 
 func assertShellBlocked(t *testing.T, pc *Config, cmd string) {
@@ -392,4 +394,84 @@ func TestCommandWriteTargetsAdversarialBypasses(t *testing.T) {
 	} {
 		t.Run("allowed/"+cmd, func(t *testing.T) { assertShellUnmatched(t, pcStrict, cmd) })
 	}
+}
+
+// TestCommandWriteTargetsIntegration covers arg_key scoping, unreadable shell
+// expansion propagation, and CheckToolCallJSON key-pass isolation.
+func TestCommandWriteTargetsIntegration(t *testing.T) {
+	t.Run("arg_key scopes command_write_targets", func(t *testing.T) {
+		pc := New(config.MCPToolPolicy{
+			Enabled: true,
+			Action:  config.ActionBlock,
+			Rules: []config.ToolPolicyRule{{
+				Name:        "Scoped Command Write",
+				ToolPattern: "^bash$",
+				ArgKey:      "^command$",
+				ArgPattern:  `\.envrc$`,
+				ArgSource:   config.ToolPolicyArgSourceCommandWriteTargets,
+				Action:      config.ActionBlock,
+			}},
+		})
+		if v := toolCallVerdict(t, pc, "bash", map[string]any{"command": "ls", "description": "echo x > .envrc"}); v.Matched {
+			t.Fatalf("scoped rule matched non-matching key: %+v", v)
+		}
+		if v := toolCallVerdict(t, pc, "bash", map[string]any{"command": "echo x > .envrc", "description": "safe"}); v.Action != config.ActionBlock {
+			t.Fatalf("scoped rule missed matching key: %+v", v)
+		}
+	})
+
+	t.Run("CheckToolCallJSON key pass does not turn read-only command into unknown utility", func(t *testing.T) {
+		pc := credentialRelocationConfig(t)
+		pc.IncompleteAction = config.ActionBlock
+		for _, args := range []map[string]any{
+			{"cmd": "cat .envrc"},
+			{"script": "cat .claude/settings.json"},
+		} {
+			raw, err := json.Marshal(args)
+			if err != nil {
+				t.Fatal(err)
+			}
+			vals, _ := ArgValues(raw)
+			withKeys := extract.AllStringsFromJSON(raw)
+			if v := pc.CheckToolCallJSON("bash", vals, withKeys, raw); v.Matched {
+				t.Errorf("%v: unexpected match on JSON key pass: %+v", args, v)
+			}
+		}
+		raw, err := json.Marshal(map[string]any{"cp payload .envrc": "x"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		vals, _ := ArgValues(raw)
+		withKeys := extract.AllStringsFromJSON(raw)
+		if v := pc.CheckToolCallJSON("bash", vals, withKeys, raw); v.Action != config.ActionBlock {
+			t.Fatalf("malicious JSON key should still block: %+v", v)
+		}
+	})
+
+	t.Run("unreadable shell expansion triggers incomplete check on command target rule", func(t *testing.T) {
+		pc := New(config.MCPToolPolicy{
+			Enabled:           true,
+			Action:            config.ActionBlock,
+			OnIncompleteCheck: config.ActionBlock,
+			Rules: []config.ToolPolicyRule{{
+				Name:        "Command Write",
+				ToolPattern: "^bash$",
+				ArgPattern:  `\.envrc$`,
+				ArgSource:   config.ToolPolicyArgSourceCommandWriteTargets,
+				Action:      config.ActionBlock,
+			}},
+		})
+		// Build a cyclic assignment ring past maxShellCycleRounds so
+		// resolveShellConstruction sets views[0].unreadable without overflowing.
+		n := maxShellCycleRounds + 4
+		cmd := ""
+		for i := n - 1; i > 0; i-- {
+			cmd += fmt.Sprintf("v%d=$v%d; ", i, i-1)
+		}
+		cmd += fmt.Sprintf("v0=$v%d; v0=.envrc; echo $v%d", n-1, n-1)
+		v := toolCallVerdict(t, pc, "bash", map[string]any{"command": cmd})
+		if v.Action != config.ActionBlock || !slices.Contains(v.IncompleteRules, "Command Write") {
+			t.Fatalf("want incomplete block for unreadable shell expansion, got %+v", v)
+		}
+	})
 }

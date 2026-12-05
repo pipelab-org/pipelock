@@ -615,6 +615,7 @@ func (pc *Config) checkToolCallWithArgs(toolName string, argStrings []string, ra
 		patchInspection := patchTargetsOrdinary
 		patchFallbackArgs := argStrings
 		credentialDestinations := argStrings
+		commandTargetArgs := argStrings
 		if rule.ArgKey != nil && len(rawArgs) == 0 {
 			if rule.hasStructuralValidators() {
 				return uninspectableStructuralArgsVerdict(rule.Name)
@@ -626,6 +627,7 @@ func (pc *Config) checkToolCallWithArgs(toolName string, argStrings []string, ra
 			if scoped.Truncated {
 				return uninspectableJSONDepthVerdict()
 			}
+			commandTargetArgs = scoped.Strings
 			scopedStrings, scopedNotes, truncated := pc.expandToolPaths(scoped.Strings, proofShape, pathValues, rule.ArgKey)
 			if truncated {
 				return uninspectableJSONDepthVerdict()
@@ -657,14 +659,24 @@ func (pc *Config) checkToolCallWithArgs(toolName string, argStrings []string, ra
 		pairIncomplete := false
 		commandTargetRule := (rule.ArgSource == config.ToolPolicyArgSourceCommandWriteTargets || rule.ArgSource == config.ToolPolicyArgSourceCommandChangeTargets) && rule.ArgPattern != nil
 		if commandTargetRule {
-			if commandTargets == nil {
-				m, notes := pc.commandWriteTargets(argStrings, views, gitTool)
-				commandTargets = &m
+			var targets commandTargetMatch
+			if rule.ArgKey != nil {
+				var notes []string
+				targets, notes = pc.commandWriteTargets(commandTargetArgs, ruleViews, gitTool, checkInput)
 				linkNotes = appendUniqueNotes(linkNotes, notes)
+			} else {
+				if commandTargets == nil {
+					m, notes := pc.commandWriteTargets(argStrings, views, gitTool, checkInput)
+					commandTargets = &m
+					linkNotes = appendUniqueNotes(linkNotes, notes)
+				}
+				targets = *commandTargets
 			}
-			argPatternMatched, pairIncomplete = commandTargets.match(rule.ArgPattern, rule.ArgSource == config.ToolPolicyArgSourceCommandChangeTargets)
+			argPatternMatched, pairIncomplete = targets.match(rule.ArgPattern, rule.ArgSource == config.ToolPolicyArgSourceCommandChangeTargets)
 			if pairIncomplete {
 				commandIncomplete = append(commandIncomplete, rule.Name)
+			} else if !argPatternMatched && len(ruleViews) > 0 && ruleViews[0].unreadable {
+				pairIncomplete = true
 			}
 		} else if !argPatternMatched {
 			if replacement, ok := opts.shell.views(rule); ok {

@@ -2486,12 +2486,25 @@ type commandTargetMatch struct {
 
 // commandWriteTargets reads the targets of the submitted values and of each
 // normalized view of them, so a spelling the views resolve (quotes, $IFS,
-// escapes, look-alike characters) is read as the command it runs.
-func (pc *Config) commandWriteTargets(argStrings []string, views []argView, gitTool bool) (commandTargetMatch, []string) {
+// escapes, look-alike characters) is read as the command it runs. When
+// checkInput is false (the CheckToolCallJSON key pass), values are inspected
+// individually rather than joined with object keys, so a key such as "cmd"
+// cannot turn a read-only command into an unknown utility.
+func (pc *Config) commandWriteTargets(argStrings []string, views []argView, gitTool, checkInput bool) (commandTargetMatch, []string) {
 	texts := append([]string(nil), argStrings...)
-	for _, v := range views {
-		if v.joined != "" && !containsString(texts, v.joined) {
-			texts = append(texts, v.joined)
+	if checkInput {
+		for _, v := range views {
+			if v.joined != "" && !containsString(texts, v.joined) {
+				texts = append(texts, v.joined)
+			}
+		}
+	} else {
+		for _, s := range argStrings {
+			for _, v := range buildArgViews([]string{s}, false, nil, false) {
+				if v.joined != "" && !containsString(texts, v.joined) {
+					texts = append(texts, v.joined)
+				}
+			}
 		}
 	}
 	var all commandWriteTargetSet
