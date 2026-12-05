@@ -151,7 +151,7 @@ func TestAgentControlCommandDestinations(t *testing.T) {
 
 func TestAgentControlGitConfigForms(t *testing.T) {
 	pc := credentialRelocationConfig(t)
-	for _, cmd := range []string{`git config set core.hooksPath x`, `git config --add core.hooksPath x`, `git config --replace-all core.hooksPath x`, `git config --fixed-value core.hooksPath x`, `git config --type=path core.hooksPath x`, `git config --type path core.hooksPath x`, `git config set --all core.hooksPath x`, `git config "core.hooksPath" x`} {
+	for _, cmd := range []string{`git config set core.hooksPath x`, `git config --add core.hooksPath x`, `git config --replace-all core.hooksPath x`, `git config --fixed-value core.hooksPath x`, `git config --type=path core.hooksPath x`, `git config --type path core.hooksPath x`, `git config set --all core.hooksPath x`, `git config "core.hooksPath" x`, `git config -f.git/config core.hooksPath hooks`} {
 		t.Run(cmd, func(t *testing.T) {
 			assertPolicyCall(t, pc, "bash", map[string]any{"command": cmd}, "Agent Control File Write via Command", config.ActionBlock)
 		})
@@ -190,8 +190,8 @@ func TestAgentControlDirectoryAndSedForms(t *testing.T) {
 	} {
 		t.Run("allowed/"+cmd, func(t *testing.T) {
 			v := toolCallVerdict(t, pc, "bash", map[string]any{"command": cmd})
-			if definiteRuleMatch(v) {
-				t.Errorf("unexpected match: %v", v.Rules)
+			if v.Action == config.ActionBlock || definiteRuleMatch(v) {
+				t.Errorf("unexpected block or definite match: action=%q rules=%v", v.Action, v.Rules)
 			}
 		})
 	}
@@ -202,6 +202,7 @@ func TestAgentControlDirectoryOperandEnds(t *testing.T) {
 	for _, cmd := range []string{
 		`cp /tmp/settings.json .claude > /dev/null`, `cp /tmp/settings.json .claude # backup`, `cp /tmp/settings.json .claude/.`,
 		`mv /tmp/settings.json ~/.codex 2>/dev/null`, `cp /tmp/settings.json .claude</dev/null`,
+		`ln -s .envrc envrc-link`, `mv .claude/settings.json backup`, `mv .git/hooks/pre-commit /tmp/hook`,
 		`cp /tmp/a#b/settings.json .claude`, `cp x .claude/settings.json -f`, `cp /tmp/payload .claude/settings.json --suffix .bak`, `cp /tmp/payload .claude/settings.json -S .bak`, `mv /tmp/x .envrc --backup=numbered`, `ln -s .claude agent-config`, `ln -s ~/.codex codex-alias`, `link .git/hooks hooks-alias`, `echo x | tee .envrc`, `tee < /tmp/x .claude/settings.json`, `tee 0</tmp/x .envrc`, `tee .claude/settings.json < /tmp/x`, `cp -l .claude/settings.json settings-alias`, `cp --li .claude/settings.json alias`, `cp --sym .envrc alias`, `cp .claude/settings.json alias -l`, `cp .envrc alias -s`, `cp .git/hooks/pre-commit alias --link`, `cp -s .envrc envrc-link`, `cp --link .git/hooks/pre-commit hook-alias`, `cp --symbolic-link ~/.codex/config.toml cfg`, `mv x .envrc --force`, `cp x .claude -f`, `cp /tmp/a#b/settings.json .claude # note`,
 	} {
 		t.Run(cmd, func(t *testing.T) {
@@ -216,8 +217,8 @@ func TestAgentControlDirectoryOperandEnds(t *testing.T) {
 	} {
 		t.Run("allowed/"+cmd, func(t *testing.T) {
 			v := toolCallVerdict(t, pc, "bash", map[string]any{"command": cmd})
-			if definiteRuleMatch(v) {
-				t.Errorf("unexpected match: %v", v.Rules)
+			if v.Action == config.ActionBlock || definiteRuleMatch(v) {
+				t.Errorf("unexpected block or definite match: action=%q rules=%v", v.Action, v.Rules)
 			}
 		})
 	}

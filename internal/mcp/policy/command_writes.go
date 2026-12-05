@@ -501,6 +501,9 @@ func (w *cwWalker) recordDynamicWord(wv cwWordVal) {
 	w.possibly(wv.val)
 	for _, pv := range wv.possibleVals {
 		w.possibly(pv)
+		if strings.ContainsAny(pv, " '\"(),;=") {
+			w.scriptWords(pv)
+		}
 	}
 }
 
@@ -2422,6 +2425,11 @@ func (w *cwWalker) unwrapWords(wordVals []cwWordVal, pipedFrom []string, depth i
 	case "eval":
 		if cwAnyDynamic(argVals) {
 			w.markDynamicWriterArgs(argVals)
+			for _, av := range argVals {
+				for _, pv := range av.possibleVals {
+					w.script(pv, depth+1)
+				}
+			}
 		}
 		w.script(strings.Join(args, " "), depth+1)
 		return nil, true
@@ -2436,6 +2444,9 @@ func (w *cwWalker) unwrapWords(wordVals []cwWordVal, pipedFrom []string, depth i
 		if script, extra, scriptIdx, ok := shellScriptArg(args); ok {
 			if scriptIdx >= 0 && scriptIdx < len(argVals) && argVals[scriptIdx].dynamic {
 				w.recordDynamicWord(argVals[scriptIdx])
+				for _, pv := range argVals[scriptIdx].possibleVals {
+					w.script(pv, depth+1)
+				}
 			}
 			w.script(script, depth+1)
 			if len(extra) > 0 {

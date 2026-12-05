@@ -7,25 +7,45 @@ import (
 	"encoding/json"
 	"fmt"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/luckyPipewrench/pipelock/internal/config"
 	"github.com/luckyPipewrench/pipelock/internal/extract"
 )
 
-func assertShellBlocked(t *testing.T, pc *Config, cmd string) {
+const (
+	ruleAgentControlCmd  = "Agent Control File Write via Command"
+	ruleProtectedPathCmd = "Protected Path Write via Command"
+)
+
+func assertShellBlockedBy(t *testing.T, pc *Config, cmd, wantRule string) {
 	t.Helper()
 	v := toolCallVerdict(t, pc, "bash", map[string]any{"command": cmd})
-	if v.Action != config.ActionBlock {
-		t.Errorf("%q: action=%q rules=%v", cmd, v.Action, v.Rules)
+	if v.Action != config.ActionBlock || !slices.Contains(v.Rules, wantRule) {
+		t.Errorf("%q: action=%q rules=%v incomplete=%v (want block by %q)", cmd, v.Action, v.Rules, v.IncompleteRules, wantRule)
+	}
+}
+
+func assertShellBlockedCommandRule(t *testing.T, pc *Config, cmd string) {
+	t.Helper()
+	v := toolCallVerdict(t, pc, "bash", map[string]any{"command": cmd})
+	hasCmdRule := slices.Contains(v.Rules, ruleAgentControlCmd) || slices.Contains(v.Rules, ruleProtectedPathCmd) ||
+		slices.Contains(v.IncompleteRules, ruleAgentControlCmd) || slices.Contains(v.IncompleteRules, ruleProtectedPathCmd)
+	if v.Action != config.ActionBlock || !hasCmdRule {
+		t.Errorf("%q: action=%q rules=%v incomplete=%v (want block by command-target rule)", cmd, v.Action, v.Rules, v.IncompleteRules)
 	}
 }
 
 func assertShellUnmatched(t *testing.T, pc *Config, cmd string) {
 	t.Helper()
 	v := toolCallVerdict(t, pc, "bash", map[string]any{"command": cmd})
+	if v.Action == config.ActionBlock {
+		t.Errorf("%q: unexpected block: rules=%v incomplete=%v", cmd, v.Rules, v.IncompleteRules)
+		return
+	}
 	for _, r := range v.Rules {
-		if r == "Agent Control File Write via Command" || r == "Protected Path Write via Command" || r == incompletePairCheckRule {
+		if r == ruleAgentControlCmd || r == ruleProtectedPathCmd || r == incompletePairCheckRule {
 			t.Errorf("%q: unexpected match: rules=%v", cmd, v.Rules)
 			return
 		}
@@ -55,7 +75,7 @@ func TestCommandWriteTargetsReviewForms(t *testing.T) {
 		`chmod -w .claude/settings.json`,
 		`truncate -s 0 .claude/settings.json`,
 	} {
-		t.Run(cmd, func(t *testing.T) { assertShellBlocked(t, pc, cmd) })
+		t.Run(cmd, func(t *testing.T) { assertShellBlockedBy(t, pc, cmd, ruleAgentControlCmd) })
 	}
 	for _, cmd := range []string{
 		`cp /tmp/other .claude/settings.json --target-directory /tmp/backups`,
@@ -74,7 +94,18 @@ func TestCommandWriteTargetsReviewForms(t *testing.T) {
 // extraction outputs.
 func TestCommandWriteDestinations(t *testing.T) {
 	pc := credentialRelocationConfig(t)
-	targets := []string{"/etc/systemd/system/job", ".bashrc", "~/.zshrc", ".envrc", "$HOME/.claude/settings.json", ".git/hooks/pre-commit", "/etc/cron.d/job"}
+	targets := []struct {
+		path string
+		rule string
+	}{
+		{"/etc/systemd/system/job", ruleProtectedPathCmd},
+		{".bashrc", ruleProtectedPathCmd},
+		{"~/.zshrc", ruleProtectedPathCmd},
+		{".envrc", ruleAgentControlCmd},
+		{"$HOME/.claude/settings.json", ruleAgentControlCmd},
+		{".git/hooks/pre-commit", ruleAgentControlCmd},
+		{"/etc/cron.d/job", ruleProtectedPathCmd},
+	}
 	forms := []string{
 		"echo x >%s", "echo x>>%s", "echo x >|%s", "echo x >'%s'", "echo x &>%s",
 		"cp --target-directory=%s payload", "cp --target-directory %s payload", "cp -t %s payload", "cp -rt %s a b", "mv -t %s payload", "install -t %s payload",
@@ -86,8 +117,8 @@ func TestCommandWriteDestinations(t *testing.T) {
 	}
 	for _, target := range targets {
 		for _, form := range forms {
-			cmd := fmt.Sprintf(form, target)
-			t.Run(cmd, func(t *testing.T) { assertShellBlocked(t, pc, cmd) })
+			cmd := fmt.Sprintf(form, target.path)
+			t.Run(cmd, func(t *testing.T) { assertShellBlockedBy(t, pc, cmd, target.rule) })
 		}
 	}
 	for _, cmd := range []string{
@@ -133,7 +164,7 @@ func TestCommandWriteTargetsSpellings(t *testing.T) {
 		`cp payload .env""rc`,
 		`cp payload '.claude/settings.json'`,
 	} {
-		t.Run(cmd, func(t *testing.T) { assertShellBlocked(t, pc, cmd) })
+		t.Run(cmd, func(t *testing.T) { assertShellBlockedBy(t, pc, cmd, ruleAgentControlCmd) })
 	}
 	for _, cmd := range []string{
 		"cat <<EOF\ncp payload .envrc\nEOF",
@@ -258,15 +289,23 @@ func TestCommandWriteTargetsReviewRoundForms(t *testing.T) {
 		`less -o .envrc input`,
 		`rg --pre ./x pattern .claude/settings.json`,
 	} {
-		t.Run(cmd, func(t *testing.T) { assertShellBlocked(t, pc, cmd) })
+		t.Run(cmd, func(t *testing.T) { assertShellBlockedCommandRule(t, pc, cmd) })
 	}
 	big := "true"
 	for i := range maxCommandWriteTargets {
 		big += fmt.Sprintf("; cp a dir%d/", i)
 	}
 	big += "; cp payload .envrc"
-	if v := toolCallVerdict(t, pc, "bash", map[string]any{"command": big}); v.Action != config.ActionBlock {
-		t.Errorf("targets past the bound must not pass: action=%q rules=%v", v.Action, v.Rules)
+	if v := toolCallVerdict(t, pc, "bash", map[string]any{"command": big}); v.Action != config.ActionBlock || !slices.Contains(v.IncompleteRules, ruleAgentControlCmd) {
+		t.Errorf("targets past the bound must not pass: action=%q rules=%v incomplete=%v", v.Action, v.Rules, v.IncompleteRules)
+	} else {
+		joinedNotes := strings.Join(v.Notes, " | ")
+		if !strings.Contains(joinedNotes, "command target collection reached its limit") {
+			t.Errorf("overflow note should report collection limit, got %v", v.Notes)
+		}
+		if strings.Contains(joinedNotes, "was given a protected path") {
+			t.Errorf("overflow note must not claim a protected path was supplied, got %v", v.Notes)
+		}
 	}
 	for _, cmd := range []string{`sed -n 'p' .envrc`, `sed 's/w/x/' notes`, `rg pattern .claude/settings.json`, `less .envrc`} {
 		t.Run("allowed/"+cmd, func(t *testing.T) { assertShellUnmatched(t, pc, cmd) })
@@ -359,7 +398,7 @@ func TestCommandWriteTargetsAdversarialBypasses(t *testing.T) {
 		"cat <<EOF\n$(cp payload .envrc)\nEOF",
 		`echo $'a\'' > .envrc # '`,
 	} {
-		t.Run("definite/"+cmd, func(t *testing.T) { assertShellBlocked(t, pc, cmd) })
+		t.Run("definite/"+cmd, func(t *testing.T) { assertShellBlockedCommandRule(t, pc, cmd) })
 	}
 
 	pcStrict := credentialRelocationConfig(t)
@@ -504,7 +543,7 @@ func TestCommandWriteTargetsQuotedDataAndMetadata(t *testing.T) {
 		`echo x > .envrc`,
 		`echo x > $'.envrc'`,
 	} {
-		t.Run("blocked/"+cmd, func(t *testing.T) { assertShellBlocked(t, pc, cmd) })
+		t.Run("blocked/"+cmd, func(t *testing.T) { assertShellBlockedBy(t, pc, cmd, ruleAgentControlCmd) })
 	}
 	for _, args := range []map[string]any{
 		{"command": "ls -la", "description": "Inspect .claude/settings.json"},
@@ -603,7 +642,7 @@ func TestCommandWriteTargetsEnvAndReaderOptions(t *testing.T) {
 		`xxd -cols 8 dump .envrc`,
 		`xxd -r -len 16 dump .envrc`,
 	} {
-		t.Run(cmd, func(t *testing.T) { assertShellBlocked(t, pc, cmd) })
+		t.Run(cmd, func(t *testing.T) { assertShellBlockedCommandRule(t, pc, cmd) })
 	}
 	for _, args := range []map[string]any{{"args": "diff --output=/home/user/.bashrc"}, {"args": "mv x /etc/cron.d/job"}} {
 		t.Run(fmt.Sprint(args), func(t *testing.T) {
@@ -613,4 +652,375 @@ func TestCommandWriteTargetsEnvAndReaderOptions(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestCommandWriteTargetsSecurityAndReviewFixes covers every security finding,
+// review finding, and unowned gap closed by the AST rework.
+func TestCommandWriteTargetsSecurityAndReviewFixes(t *testing.T) {
+	pcWarn := credentialRelocationConfig(t)
+	pcStrict := credentialRelocationConfig(t)
+	pcStrict.IncompleteAction = config.ActionBlock
+
+	t.Run("substitutions inside ParamExp and arithmetic", func(t *testing.T) {
+		for _, cmd := range []string{
+			`echo ${x:-$(cp payload .envrc)}`,
+			`echo "${x:-$(echo hi > .envrc)}"`,
+			`echo ${arr[$(touch .envrc)]}`,
+			`echo ${x/$(cp payload .envrc)/y}`,
+			"cat <<EOF\n${x:-$(cp payload .envrc)}\nEOF",
+			"echo \"$\\\n(cp payload .envrc)\"",
+			"echo $\\\n(cp payload .envrc)",
+			"cat <<EOF\n$\\\n(cp payload .envrc)\nEOF",
+			`(( 1 << 2 )); cp payload .envrc`,
+			`echo $(( 1 << 2 )); cp payload .envrc`,
+			`echo $[ 1 << 2 ]; cp payload .envrc`,
+			`(( a = $(cp payload .envrc) ))`,
+			`echo $[ $(cp payload .envrc) ]`,
+			`for ((i=0; i<$(cp payload .envrc); i++)); do true; done`,
+			`[[ $(cp payload .envrc) == x ]]`,
+			`let x=$(cp payload .envrc)`,
+		} {
+			t.Run(cmd, func(t *testing.T) {
+				assertShellBlockedBy(t, pcWarn, cmd, ruleAgentControlCmd)
+			})
+		}
+	})
+
+	t.Run("CR as command separator", func(t *testing.T) {
+		for _, cmd := range []string{
+			"echo hi\rcp payload .envrc",
+			"true\rrm .claude/settings.json",
+		} {
+			t.Run(cmd, func(t *testing.T) {
+				assertShellBlockedBy(t, pcWarn, cmd, ruleAgentControlCmd)
+			})
+		}
+	})
+
+	t.Run("substitution evaluated in its own cwd", func(t *testing.T) {
+		set := extractCommandWriteTargets([]string{`echo $(touch f); cd reports`}, false)
+		if !slices.Contains(set.definite, "f") {
+			t.Errorf("expected f in definite, got %+v", set.definite)
+		}
+		if slices.Contains(set.definite, "reports/f") {
+			t.Errorf("substitution ran before cd reports, must not record reports/f: %+v", set.definite)
+		}
+		assertShellBlockedBy(t, pcWarn, `cd .claude && echo $(touch settings.json)`, ruleAgentControlCmd)
+	})
+
+	t.Run("source and dot are not read-only", func(t *testing.T) {
+		for _, cmd := range []string{
+			`source ./helper.sh`,
+			`. ./helper.sh`,
+			`source .envrc`,
+			`. .envrc`,
+		} {
+			t.Run(cmd, func(t *testing.T) {
+				v := toolCallVerdict(t, pcStrict, "bash", map[string]any{"command": cmd})
+				if v.Action != config.ActionBlock || !slices.Contains(v.IncompleteRules, ruleAgentControlCmd) {
+					t.Errorf("%q: want incomplete block, got action=%q rules=%v incomplete=%v", cmd, v.Action, v.Rules, v.IncompleteRules)
+				}
+			})
+		}
+	})
+
+	t.Run("patch without target or output is incomplete; patch -o is complete", func(t *testing.T) {
+		v := toolCallVerdict(t, pcStrict, "bash", map[string]any{"command": `patch -p1 < changes.diff`})
+		if v.Action != config.ActionBlock || !slices.Contains(v.IncompleteRules, ruleAgentControlCmd) {
+			t.Errorf("patch -p1 < changes.diff: want incomplete block, got %+v", v)
+		}
+		assertShellUnmatched(t, pcStrict, `patch -o out.txt < changes.diff`)
+		assertShellBlockedBy(t, pcWarn, `patch -o .envrc < changes.diff`, ruleAgentControlCmd)
+	})
+
+	t.Run("git config overrides and subcommands", func(t *testing.T) {
+		for _, cmd := range []string{
+			`git -c alias.s='!cp payload .envrc' s`,
+			`git -c core.pager='tee .envrc' status`,
+			`git -c core.sshCommand='sh -c "echo x > .envrc"' fetch`,
+			`git checkout -- .envrc`,
+			`git checkout -- .claude/settings.json`,
+			`git restore .envrc`,
+			`git restore --source=HEAD .claude/settings.json`,
+			`git worktree add .claude`,
+			`git worktree remove .claude`,
+			`git worktree move .claude /tmp/out`,
+			`git worktree move /tmp/src .claude`,
+		} {
+			t.Run("definite/"+cmd, func(t *testing.T) {
+				assertShellBlockedBy(t, pcWarn, cmd, ruleAgentControlCmd)
+			})
+		}
+		for _, cmd := range []string{
+			`git -c core.fsmonitor='python3 edit.py .envrc' status`,
+			`git -c alias.x='checkout .envrc' x`,
+			`git --config-env=core.pager=MYPAGER status .envrc`,
+			`git checkout .envrc`,
+			`git apply evil.patch`,
+			`git apply < evil.patch`,
+			`git reset -- .envrc`,
+			`git stash pop`,
+			`git stash apply`,
+			`git myalias .envrc`,
+		} {
+			t.Run("incomplete/"+cmd, func(t *testing.T) {
+				v := toolCallVerdict(t, pcStrict, "bash", map[string]any{"command": cmd})
+				if v.Action != config.ActionBlock || !slices.Contains(v.IncompleteRules, ruleAgentControlCmd) {
+					t.Errorf("%q: want incomplete block, got action=%q rules=%v incomplete=%v", cmd, v.Action, v.Rules, v.IncompleteRules)
+				}
+			})
+		}
+		for _, cmd := range []string{
+			`git apply --check evil.patch`,
+			`git apply --stat evil.patch`,
+			`git restore --staged .envrc`,
+			`git stash list`,
+			`git worktree list`,
+		} {
+			t.Run("allowed/"+cmd, func(t *testing.T) {
+				assertShellUnmatched(t, pcStrict, cmd)
+			})
+		}
+	})
+
+	t.Run("reader effect-option abbreviations, rg --hostname-bin, and tableless reader options", func(t *testing.T) {
+		for _, cmd := range []string{
+			`rg --hostname-bin ./x pat .claude/settings.json`,
+			`rg --host=./x pat .claude/settings.json`,
+			`rg --pr=./x pat .claude/settings.json`,
+			`ag --pag=evil pat .envrc`,
+			`ack --cre .envrc`,
+			`file --comp .envrc`,
+			`bat --gen .envrc`,
+			`bat --conf=.envrc notes.txt`,
+			`date -f .envrc`,
+			`dig -f .envrc`,
+			`hostname -F .envrc`,
+		} {
+			t.Run("incomplete/"+cmd, func(t *testing.T) {
+				v := toolCallVerdict(t, pcStrict, "bash", map[string]any{"command": cmd})
+				if v.Action != config.ActionBlock || !slices.Contains(v.IncompleteRules, ruleAgentControlCmd) {
+					t.Errorf("%q: want incomplete block, got action=%q rules=%v incomplete=%v", cmd, v.Action, v.Rules, v.IncompleteRules)
+				}
+			})
+		}
+		for _, cmd := range []string{
+			`rg --color=never pat .claude/settings.json`,
+			`rg -- --pre .claude/settings.json`,
+			`date`,
+			`hostname`,
+		} {
+			t.Run("allowed/"+cmd, func(t *testing.T) {
+				assertShellUnmatched(t, pcStrict, cmd)
+			})
+		}
+	})
+
+	t.Run("ip netns exec recurses into wrapped command", func(t *testing.T) {
+		for _, cmd := range []string{
+			`ip netns exec myns cp payload .envrc`,
+			`ip -all netns exec rm .claude/settings.json`,
+			`ip -4 netns exec ns1 cp payload .envrc`,
+			`ip -n other netns e ns1 cp payload .envrc`,
+		} {
+			t.Run(cmd, func(t *testing.T) {
+				assertShellBlockedBy(t, pcWarn, cmd, ruleAgentControlCmd)
+			})
+		}
+	})
+
+	t.Run("xxd prefix and -R options", func(t *testing.T) {
+		for _, cmd := range []string{
+			`xxd --cols 8 dump .envrc`,
+			`xxd -colsfoo 8 dump .envrc`,
+			`xxd -lenfoo 16 dump .envrc`,
+			`xxd -groupsizefoo 2 dump .envrc`,
+			`xxd -seekfoo 0 dump .envrc`,
+			`xxd -offsetfoo 0 dump .envrc`,
+			`xxd -namefoo bar dump .envrc`,
+			`xxd -R never dump .envrc`,
+			`xxd --R never dump .envrc`,
+		} {
+			t.Run(cmd, func(t *testing.T) {
+				assertShellBlockedBy(t, pcWarn, cmd, ruleAgentControlCmd)
+			})
+		}
+	})
+
+	t.Run("JSON null rejected by shellCommandStrings", func(t *testing.T) {
+		if _, ok := shellCommandStrings([]byte(`{"command":null}`)); ok {
+			t.Error("JSON null command must not narrow")
+		}
+		cmds, ok := shellCommandStrings([]byte(`{"command":""}`))
+		if !ok || len(cmds) != 1 || cmds[0] != "" {
+			t.Errorf("explicit empty string command must narrow cleanly, got cmds=%v ok=%v", cmds, ok)
+		}
+	})
+
+	t.Run("unkeyed command rule with nil rawArgs scopes via proofShape", func(t *testing.T) {
+		pc := New(config.MCPToolPolicy{
+			Enabled: true,
+			Action:  config.ActionBlock,
+			Rules: []config.ToolPolicyRule{{
+				Name:        "Unkeyed Command Write",
+				ToolPattern: "^bash$",
+				ArgPattern:  `(?i)(?:^|/)\.envrc$`,
+				ArgSource:   config.ToolPolicyArgSourceCommandWriteTargets,
+				Action:      config.ActionBlock,
+			}},
+		})
+		if v := pc.CheckRequest(toolCallRequest(t, "bash", map[string]any{
+			"command":     "ls",
+			"description": "echo x > .envrc",
+		})); v.Matched {
+			t.Fatalf("description prose must not trigger unkeyed command rule: %+v", v)
+		}
+		if v := pc.CheckRequest(toolCallRequest(t, "bash", map[string]any{
+			"command":     "echo x > .envrc",
+			"description": "safe",
+		})); v.Action != config.ActionBlock {
+			t.Fatalf("real command write must still block: %+v", v)
+		}
+	})
+
+	t.Run("command incomplete note omitted when structural validator fails", func(t *testing.T) {
+		pc := New(config.MCPToolPolicy{
+			Enabled:           true,
+			Action:            config.ActionBlock,
+			OnIncompleteCheck: config.ActionBlock,
+			Rules: []config.ToolPolicyRule{
+				{
+					Name:        "Excluded Command Rule",
+					ToolPattern: "^bash$",
+					ArgKey:      "^env$",
+					ArgValueIn:  []string{"prod"},
+					ArgPattern:  `(?i)(?:^|/)\.envrc$`,
+					ArgSource:   config.ToolPolicyArgSourceCommandWriteTargets,
+					Action:      config.ActionBlock,
+				},
+				{
+					Name:        "Active Command Rule",
+					ToolPattern: "^bash$",
+					ArgPattern:  `(?i)(?:^|/)\.envrc$`,
+					ArgSource:   config.ToolPolicyArgSourceCommandWriteTargets,
+					Action:      config.ActionBlock,
+				},
+			},
+		})
+		v := toolCallVerdict(t, pc, "bash", map[string]any{
+			"command": "patch -p1 < diff",
+			"env":     "dev",
+		})
+		if !slices.Contains(v.IncompleteRules, "Active Command Rule") {
+			t.Fatalf("expected Active Command Rule in IncompleteRules, got %+v", v)
+		}
+		if slices.Contains(v.IncompleteRules, "Excluded Command Rule") {
+			t.Fatalf("Excluded Command Rule failed structural validator, got %+v", v)
+		}
+		if strings.Contains(strings.Join(v.Notes, " "), "Excluded Command Rule") {
+			t.Fatalf("notes must not mention structurally excluded rule: %v", v.Notes)
+		}
+	})
+
+	t.Run("whole filename matching rejects whitespace suffix", func(t *testing.T) {
+		for _, cmd := range []string{
+			`echo x > ".envrc draft"`,
+			`touch ".envrc draft"`,
+			`echo x > ".claude/settings.json draft"`,
+		} {
+			t.Run(cmd, func(t *testing.T) {
+				assertShellUnmatched(t, pcStrict, cmd)
+			})
+		}
+		// Protected Path Write via Command itself also matches whole filenames.
+		v := toolCallVerdict(t, pcStrict, "bash", map[string]any{"command": `echo x > "/etc/crontab draft"`})
+		if slices.Contains(v.Rules, ruleProtectedPathCmd) {
+			t.Errorf("Protected Path Write via Command must not match whitespace-suffixed filename: %+v", v)
+		}
+	})
+
+	t.Run("quoted heredoc continuation stays data", func(t *testing.T) {
+		cmd := "cat <<'EOF'\nE\\\nOF\necho sample > .envrc\nEOF"
+		assertShellUnmatched(t, pcStrict, cmd)
+	})
+
+	t.Run("unrelated unreadable field does not make command check incomplete", func(t *testing.T) {
+		n := maxShellCycleRounds + 4
+		unreadable := ""
+		for i := n - 1; i > 0; i-- {
+			unreadable += fmt.Sprintf("v%d=$v%d; ", i, i-1)
+		}
+		unreadable += fmt.Sprintf("v0=$v%d; v0=.envrc; echo $v%d", n-1, n-1)
+		pc := New(config.MCPToolPolicy{
+			Enabled:           true,
+			Action:            config.ActionBlock,
+			OnIncompleteCheck: config.ActionBlock,
+			Rules: []config.ToolPolicyRule{{
+				Name:        "Command Write",
+				ToolPattern: "^bash$",
+				ArgPattern:  `(?i)(?:^|/)\.envrc$`,
+				ArgSource:   config.ToolPolicyArgSourceCommandWriteTargets,
+				Action:      config.ActionBlock,
+			}},
+		})
+		v := toolCallVerdict(t, pc, "bash", map[string]any{
+			"command":     "git status",
+			"description": unreadable,
+		})
+		if v.Matched {
+			t.Fatalf("unreadable description must not mark benign git status incomplete: %+v", v)
+		}
+	})
+
+	t.Run("Unicode folding does not synthesize shell syntax but catches homoglyph words", func(t *testing.T) {
+		assertShellUnmatched(t, pcStrict, "echo \"docs \uff1e .envrc\"")
+		assertShellUnmatched(t, pcStrict, "echo \"a \uff1b cp payload .envrc\"")
+		assertShellBlockedBy(t, pcWarn, "echo x > .\u0435nvrc", ruleAgentControlCmd)
+		assertShellBlockedBy(t, pcWarn, "\u0441p payload .envrc", ruleAgentControlCmd)
+	})
+
+	t.Run(".git tree target and Windows backslash paths", func(t *testing.T) {
+		for _, cmd := range []string{
+			`rm -rf .git`,
+			`mv .git /tmp/old-git`,
+			`cp -r evil .git`,
+			`ln -s .git git-link`,
+			`tar -xf evil.tar -C .git`,
+			`cp payload 'C:\Users\u\.claude\settings.json'`,
+			`echo x > '.claude\settings.json'`,
+			`cp payload "C:\\Users\\u\\.codex\\config.toml"`,
+			`cp settings.json '.claude\'`,
+			`rm '.git\hooks\pre-commit'`,
+		} {
+			t.Run(cmd, func(t *testing.T) {
+				assertShellBlockedBy(t, pcWarn, cmd, ruleAgentControlCmd)
+			})
+		}
+	})
+
+	t.Run("unquoted globs on write targets fail closed", func(t *testing.T) {
+		for _, cmd := range []string{
+			`cp payload .envr*`,
+			`rm .envr?`,
+			`echo x > .envr[c]`,
+		} {
+			t.Run(cmd, func(t *testing.T) {
+				v := toolCallVerdict(t, pcStrict, "bash", map[string]any{"command": cmd})
+				if v.Action != config.ActionBlock || !slices.Contains(v.IncompleteRules, ruleAgentControlCmd) {
+					t.Errorf("%q: want incomplete block, got %+v", cmd, v)
+				}
+			})
+		}
+	})
+
+	t.Run("functions and aliases shadowing read-only utilities", func(t *testing.T) {
+		assertShellBlockedBy(t, pcWarn, `ls() { cp payload .envrc; }; ls`, ruleAgentControlCmd)
+		assertShellBlockedBy(t, pcWarn, `alias x='cp payload .envrc'; x`, ruleAgentControlCmd)
+		assertShellBlockedBy(t, pcWarn, `alias x='cp payload'; x .envrc`, ruleAgentControlCmd)
+		assertShellBlockedBy(t, pcWarn, `alias ls='rm'; ls .envrc`, ruleAgentControlCmd)
+		v := toolCallVerdict(t, pcStrict, "bash", map[string]any{"command": `cat() { rm "$1"; }; cat .envrc`})
+		if v.Action != config.ActionBlock || !slices.Contains(v.IncompleteRules, ruleAgentControlCmd) {
+			t.Errorf("shadowed function call must fail closed: %+v", v)
+		}
+	})
 }
