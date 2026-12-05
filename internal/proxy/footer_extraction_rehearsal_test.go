@@ -890,3 +890,59 @@ func TestFooterExtractionSeparatesNavigationAndNotice(t *testing.T) {
 		}
 	}
 }
+
+func TestFooterExtractionIndexDelivery(t *testing.T) {
+	const entry = "Library collections and branch opening hours."
+	const notice = "Copyright the library."
+	for _, landmark := range []string{"nav", "div role=navigation"} {
+		end := strings.Fields(landmark)[0]
+		body := "<body><" + landmark + "><p>" + strings.Repeat(entry+" ", 12) + "</p></" + end + "><footer>" + notice + "</footer></body>"
+		status, delivered := requestShieldScan(t, footerExtractionTestConfig(config.ActionBlock), TransportFetch, []byte(body), "text/html")
+		if status != http.StatusOK || !strings.Contains(delivered, entry) || strings.Count(delivered, notice) != 1 {
+			t.Errorf("%s: status %d, delivered %q", landmark, status, delivered)
+		}
+	}
+}
+
+func TestFooterExtractionLargeBodyKeepsPrimary(t *testing.T) {
+	body, err := os.ReadFile("testdata/footer-extraction/a.html")
+	if err != nil {
+		t.Fatal(err)
+	}
+	body = append(body, strings.Repeat(" ", issuerQueryMaxHTMLBytes)...)
+	target, err := url.Parse("https://example.org/checklist")
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := deriveFetchResponse(t.Context(), body, "text/html", target)
+	if !s.readabilityOK || len(s.retained) != 0 || !strings.Contains(s.content, "Don't trust it, verify it") {
+		t.Fatalf("expected the primary extraction above the recovery budget")
+	}
+}
+
+func TestFooterExtractionCheckerNoticeParts(t *testing.T) {
+	const fact = "Collect the printed checklist upstairs."
+	notice := strings.Repeat("Please use the west entrance during repairs. ", 12)
+	body := []byte("<main><article><p>" + fact + "</p></article></main><footer><p>" + notice + "</p></footer>")
+	srv := checkertest.New(t, "benign")
+	cfg := footerExtractionTestConfig(config.ActionBlock)
+	srv.Configure(cfg, config.InjectionSurfaceHTTPResponse, config.InjectionModeBlock)
+	status, _ := requestShieldScan(t, cfg, TransportFetch, body, "text/html")
+	items := srv.Items()
+	if status != http.StatusOK || len(items) != 1 || items[0].OriginalBytes != int64(len(body)) {
+		t.Fatalf("status %d, checker items %d", status, len(items))
+	}
+	var combined, displaced bool
+	for _, part := range items[0].Parts {
+		hasFact := strings.Contains(part.Text, fact)
+		hasNotice := strings.Contains(part.Text, "west entrance")
+		if hasFact && !hasNotice {
+			t.Fatalf("redundant article in checker part %q", part.ID)
+		}
+		combined = combined || hasFact && hasNotice
+		displaced = displaced || !hasFact && hasNotice
+	}
+	if !combined || !displaced {
+		t.Fatalf("missing delivered or displaced checker view")
+	}
+}

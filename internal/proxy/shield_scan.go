@@ -60,6 +60,9 @@ func deriveFetchResponse(ctx context.Context, body []byte, contentType string, t
 		surface.content = decoded
 	}
 	original := surface.content
+	if ctx.Err() != nil {
+		return surface
+	}
 	root, parseErr := html.Parse(strings.NewReader(original))
 	if parseErr != nil {
 		surface.hidden = original
@@ -70,9 +73,15 @@ func deriveFetchResponse(ctx context.Context, body []byte, contentType string, t
 	}
 	// Readability decodes and normalizes its input before parsing. Reuse that
 	// document for every pass; retain the original hidden scan above.
+	if ctx.Err() != nil {
+		return surface
+	}
 	doc, err := dom.Parse(strings.NewReader(original))
 	if err != nil {
 		surface.extractionErr = err
+		return surface
+	}
+	if ctx.Err() != nil {
 		return surface
 	}
 	article, err := readability.FromDocument(doc, target)
@@ -81,10 +90,13 @@ func deriveFetchResponse(ctx context.Context, body []byte, contentType string, t
 		surface.content, surface.title = article.TextContent, article.Title
 		surface.readabilityOK = true
 	}
-	if parseErr != nil || err != nil {
+	// Apply the existing optional HTML processing budget to alternate extraction.
+	if parseErr != nil || err != nil || len(original) > issuerQueryMaxHTMLBytes || len(body) > issuerQueryMaxHTMLBytes {
 		return surface
 	}
+	primaryContent, primaryTitle := surface.content, surface.title
 	var notices []string
+	supplement := false
 	for _, navigation := range []bool{false, true} {
 		if ctx.Err() != nil {
 			break
@@ -93,7 +105,7 @@ func deriveFetchResponse(ctx context.Context, body []byte, contentType string, t
 		if !navigation {
 			notices = removed.notices
 		}
-		if !removed.visible {
+		if !removed.visible || ctx.Err() != nil {
 			continue
 		}
 		alt, retryErr := readability.FromDocument(doc, target)
@@ -101,8 +113,13 @@ func deriveFetchResponse(ctx context.Context, body []byte, contentType string, t
 			break
 		}
 		if alt.TextContent == "" {
-			// A navigation-only intermediate view cannot supply article prose.
-			if navigation && len(notices) > 0 {
+			if !navigation || len(notices) == 0 {
+				continue
+			}
+			supplement = true
+			// An empty retry is also possible on a useful navigation index.
+			// Drop only an exact page-header menu with a separate main region.
+			if len(dom.GetElementsByTagName(doc, "main")) > 0 && slices.Contains(removed.headerNavigation, strings.Join(strings.Fields(surface.content), " ")) {
 				surface.retained = append(surface.retained, surface.articleScanText())
 				surface.content = strings.Join(notices, "\n")
 				surface.readabilityOK = true
@@ -134,7 +151,7 @@ func deriveFetchResponse(ctx context.Context, body []byte, contentType string, t
 	}
 	// Supplement recovered articles only with text from the removed footer
 	// itself. A primary or intermediate view can be entirely navigation.
-	if surface.readabilityOK && len(surface.retained) > 0 && len(notices) > 0 {
+	if surface.readabilityOK && (supplement || len(surface.retained) > 0) && len(notices) > 0 {
 		missing := notices[:0]
 		for _, notice := range notices {
 			if !strings.Contains(surface.content, notice) {
@@ -142,7 +159,11 @@ func deriveFetchResponse(ctx context.Context, body []byte, contentType string, t
 			}
 		}
 		if len(missing) > 0 {
-			surface.retained = append(surface.retained, surface.articleScanText())
+			// Preserve the original scan boundary if the primary article itself
+			// changes. A newly recovered article is assembled for the first time here.
+			if surface.content == primaryContent && surface.title == primaryTitle {
+				surface.retained = append(surface.retained, surface.articleScanText())
+			}
 			surface.content += "\n" + strings.Join(missing, "\n")
 		}
 	}
@@ -150,8 +171,9 @@ func deriveFetchResponse(ctx context.Context, body []byte, contentType string, t
 }
 
 type removedPageChrome struct {
-	visible bool
-	notices []string
+	visible          bool
+	headerNavigation []string
+	notices          []string
 }
 
 func stripVisibleHTMLPageChrome(n *html.Node, navigation bool) (removed removedPageChrome) {
@@ -178,6 +200,9 @@ func stripPageLandmarks(n *html.Node, concealed, navigation, inContent bool, rem
 				} else {
 					if !childConcealed && nodeHasVisibleText(child) {
 						removed.visible = true
+						if navigation && child.Parent.DataAtom == atom.Header {
+							removed.headerNavigation = append(removed.headerNavigation, strings.Join(strings.Fields(dom.TextContent(child)), " "))
+						}
 						if !navigation && !hasVisibleNavigation(child) {
 							if notice := plainFooterText(child); notice != "" {
 								removed.notices = append(removed.notices, notice)
@@ -333,7 +358,11 @@ func scanFetchResponse(ctx context.Context, sc *scanner.Scanner, cfg *config.Con
 		text := surface.articleScanText()
 		texts := make([]string, 0, 2+len(surface.retained))
 		texts = append(texts, text, surface.hidden)
-		texts = append(texts, surface.retained...)
+		for _, prior := range surface.retained {
+			if !slices.Contains(texts, prior) {
+				texts = append(texts, prior)
+			}
+		}
 		opts := scanner.BufferedInjectionScan{Surface: key, Transport: TransportFetch, Content: text, Texts: texts, OriginalBytes: surface.originalBytes}
 		if !surface.html {
 			opts.UseBody = true
