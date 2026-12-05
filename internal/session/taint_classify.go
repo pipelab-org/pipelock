@@ -18,6 +18,7 @@ import (
 
 	"github.com/luckyPipewrench/pipelock/internal/extract"
 	"github.com/luckyPipewrench/pipelock/internal/jsonscan"
+	"github.com/luckyPipewrench/pipelock/internal/mcp/actionclass"
 	"github.com/luckyPipewrench/pipelock/internal/mcp/chains"
 	"github.com/luckyPipewrench/pipelock/internal/normalize"
 	"github.com/luckyPipewrench/pipelock/internal/scanner"
@@ -53,6 +54,16 @@ type ClassificationOptions struct {
 	FailSafe bool
 	// HostileMCP applies the stricter read and browse rules for hostile MCP sessions.
 	HostileMCP bool
+	// ExternalMCPServer marks the target MCP server as an outside service
+	// (remote HTTP/SSE/WebSocket MCP transport, or declared in
+	// taint.external_mcp_servers and not in taint.trusted_mcp_servers).
+	// Mutating write operations on an external server are promoted to publish
+	// so outbound state changes receive the same taint check as HTTP writes
+	// without depending on tool-name spelling heuristics.
+	ExternalMCPServer bool
+	// MCPToolClasses carries operator-declared per-tool action classes from
+	// taint.mcp_tool_classes (read, write, publish, exec, persist).
+	MCPToolClasses map[string]string
 	// RequestBody reports that the HTTP request carries (or may carry) a
 	// body. A read-shaped method with a body moves data upstream, so it is
 	// classified like the body-bearing write methods.
@@ -334,10 +345,86 @@ func ClassifyMCPToolCallWithOptions(toolName, argsJSON string, protectedPatterns
 		return ActionClassification{Class: ActionClassExec, Sensitivity: SensitivityProtected, ActionRef: targetPath, OverrideRefs: targets.refs, Confident: true}
 	}
 
+	// Layer 1: operator-declared per-tool classes (taint.mcp_tool_classes).
+	// Secret paths, shell/exec/persist signals, execution arguments, and
+	// mutating network methods still take precedence so an operator read/write
+	// pin cannot hide command execution or secret access.
+	if declared, ok := lookupOperatorMCPToolClass(opts.MCPToolClasses, toolName); ok {
+		if hasExecIntent(argsJSON) {
+			if command := firstMutatingMCPCommand(argsJSON); command != "" {
+				return ActionClassification{Class: ActionClassExec, Sensitivity: classifyShellSensitivity(command, targetPath, protectedPatterns, elevatedPatterns), ActionRef: targetPath, OverrideRefs: targets.refs, Confident: true}
+			}
+			return ActionClassification{Class: ActionClassExec, Sensitivity: SensitivityProtected, ActionRef: targetPath, OverrideRefs: targets.refs, Confident: true}
+		}
+		if (declared == ActionClassRead || declared == ActionClassWrite) && hasMutatingNetworkMethod(argsJSON) {
+			return ActionClassification{Class: ActionClassPublish, Sensitivity: max(SensitivityElevated, pathClass.Sensitivity), ActionRef: firstNonEmptyRef(targetURL, pathClass.ActionRef), OverrideRefs: combineRefs(targets.urls, pathClass.OverrideRefs), Confident: true}
+		}
+		switch declared {
+		case ActionClassExec:
+			return ActionClassification{Class: ActionClassExec, Sensitivity: SensitivityProtected, ActionRef: targetPath, OverrideRefs: targets.refs, Confident: true}
+		case ActionClassPublish:
+			return ActionClassification{
+				Class:        ActionClassPublish,
+				Sensitivity:  max(SensitivityElevated, pathClass.Sensitivity),
+				ActionRef:    firstNonEmptyRef(targetURL, pathClass.ActionRef),
+				OverrideRefs: combineRefs(targets.urls, pathClass.OverrideRefs),
+				Confident:    parsed || argsJSON == "",
+			}
+		case ActionClassWrite:
+			if opts.ExternalMCPServer {
+				return ActionClassification{Class: ActionClassPublish, Sensitivity: max(SensitivityElevated, pathClass.Sensitivity), ActionRef: firstNonEmptyRef(targetURL, pathClass.ActionRef), OverrideRefs: combineRefs(targets.urls, pathClass.OverrideRefs), Confident: pathClass.Confident}
+			}
+			return ActionClassification{
+				Class:        ActionClassWrite,
+				Sensitivity:  pathClass.Sensitivity,
+				ActionRef:    pathClass.ActionRef,
+				OverrideRefs: pathClass.OverrideRefs,
+				Confident:    pathClass.Confident,
+			}
+		case ActionClassRead:
+			return ActionClassification{
+				Class:        ActionClassRead,
+				Sensitivity:  failSafeSensitivity(opts, pathClass.Confident),
+				ActionRef:    targetPath,
+				OverrideRefs: pathClass.OverrideRefs,
+				Confident:    pathClass.Confident,
+			}
+		}
+	}
+
+	// Layer 3: pinned upstream publication tools and method-selected dispatchers
+	// for known SaaS servers (GitHub, GitLab, Slack, Jira) even when wrapped
+	// locally over stdio without external_mcp_servers configured.
+	if isPinnedPublicationTool(toolName) || publishesThroughMethod(toolName, argsJSON) {
+		if hasExecIntent(argsJSON) {
+			if command := firstMutatingMCPCommand(argsJSON); command != "" {
+				return ActionClassification{Class: ActionClassExec, Sensitivity: classifyShellSensitivity(command, targetPath, protectedPatterns, elevatedPatterns), ActionRef: targetPath, OverrideRefs: targets.refs, Confident: true}
+			}
+			return ActionClassification{Class: ActionClassExec, Sensitivity: SensitivityProtected, ActionRef: targetPath, OverrideRefs: targets.refs, Confident: true}
+		}
+		return ActionClassification{
+			Class:        ActionClassPublish,
+			Sensitivity:  max(SensitivityElevated, pathClass.Sensitivity),
+			ActionRef:    firstNonEmptyRef(targetURL, pathClass.ActionRef),
+			OverrideRefs: combineRefs(targets.urls, pathClass.OverrideRefs),
+			Confident:    parsed || argsJSON == "",
+		}
+	}
+
 	// Unparsed arguments carry no trustworthy intent, so a write-named tool
-	// keeps its protected, low-confidence write classification instead of
-	// being reclassified from raw-text matches below.
+	// keeps its protected, low-confidence classification instead of being
+	// reclassified from raw-text matches below. On external MCP servers, a
+	// mutating write tool promotes to publish even when arguments fail to parse.
 	if !parsed && argsJSON != "" && (looksLikeWriteTool(name) || category == "write") {
+		if opts.ExternalMCPServer {
+			return ActionClassification{
+				Class:        ActionClassPublish,
+				Sensitivity:  max(SensitivityElevated, pathClass.Sensitivity),
+				ActionRef:    firstNonEmptyRef(targetURL, pathClass.ActionRef),
+				OverrideRefs: combineRefs(targets.urls, pathClass.OverrideRefs),
+				Confident:    false,
+			}
+		}
 		return ActionClassification{Class: ActionClassWrite, Sensitivity: pathClass.Sensitivity, ActionRef: pathClass.ActionRef, OverrideRefs: pathClass.OverrideRefs, Confident: false}
 	}
 
@@ -348,6 +435,17 @@ func ClassifyMCPToolCallWithOptions(toolName, argsJSON string, protectedPatterns
 	}
 
 	if looksLikeWriteTool(name) || category == "write" || hasWriteIntent(argsJSON) {
+		// Layer 2: mutating writes sent to an external/remote MCP server are
+		// outbound state changes, not local workspace edits.
+		if opts.ExternalMCPServer {
+			return ActionClassification{
+				Class:        ActionClassPublish,
+				Sensitivity:  max(SensitivityElevated, pathClass.Sensitivity),
+				ActionRef:    firstNonEmptyRef(targetURL, pathClass.ActionRef),
+				OverrideRefs: combineRefs(targets.urls, pathClass.OverrideRefs),
+				Confident:    pathClass.Confident,
+			}
+		}
 		return ActionClassification{Class: ActionClassWrite, Sensitivity: pathClass.Sensitivity, ActionRef: pathClass.ActionRef, OverrideRefs: pathClass.OverrideRefs, Confident: pathClass.Confident}
 	}
 
@@ -804,30 +902,7 @@ func hasReadOnlyPullRequestMethod(argsJSON string) bool {
 }
 
 func splitArgumentKey(key string) []string {
-	var words []string
-	var word []rune
-	flush := func() {
-		if len(word) == 0 {
-			return
-		}
-		words = append(words, strings.ToLower(string(word)))
-		word = word[:0]
-	}
-	var previous rune
-	for _, current := range key {
-		if !unicode.IsLetter(current) && !unicode.IsDigit(current) {
-			flush()
-			previous = 0
-			continue
-		}
-		if len(word) > 0 && unicode.IsUpper(current) && (unicode.IsLower(previous) || unicode.IsDigit(previous)) {
-			flush()
-		}
-		word = append(word, current)
-		previous = current
-	}
-	flush()
-	return words
+	return actionclass.SplitWords(key)
 }
 
 func isStandaloneArgumentValue(value string) bool {
@@ -1052,7 +1127,7 @@ func looksLikeShellTool(name string) bool {
 }
 
 func looksLikeWriteTool(name string) bool {
-	return containsAny(name, "write", "edit", "update", "create", "delete", "remove", "rename", "move", "patch")
+	return actionclass.LooksLikeWriteName(name)
 }
 
 func looksLikeReadTool(name string) bool {
@@ -1061,6 +1136,110 @@ func looksLikeReadTool(name string) bool {
 	for _, word := range splitArgumentKey(name) {
 		switch word {
 		case "read", "cat", "open", "list", "search", "find", "get":
+			return true
+		}
+	}
+	return false
+}
+
+func isPinnedPublicationTool(name string) bool {
+	return actionclass.IsPinnedPublicationTool(name)
+}
+
+func lookupOperatorMCPToolClass(classes map[string]string, toolName string) (ActionClass, bool) {
+	if len(classes) == 0 {
+		return ActionClassUnknown, false
+	}
+	raw, ok := classes[toolName]
+	if !ok {
+		if op := mcpToolOperationName(toolName); op != toolName {
+			raw, ok = classes[op]
+		}
+	}
+	if !ok {
+		return ActionClassUnknown, false
+	}
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "read":
+		return ActionClassRead, true
+	case "write":
+		return ActionClassWrite, true
+	case "publish":
+		return ActionClassPublish, true
+	case "exec", "persist":
+		return ActionClassExec, true
+	default:
+		return ActionClassUnknown, false
+	}
+}
+
+func firstNonEmptyRef(primary, fallback string) string {
+	if primary != "" {
+		return primary
+	}
+	return fallback
+}
+
+func combineRefs(primary, secondary []string) []string {
+	if len(primary) == 0 {
+		return secondary
+	}
+	if len(secondary) == 0 {
+		return primary
+	}
+	refs := make([]string, 0, len(primary)+len(secondary))
+	seen := make(map[string]struct{}, len(primary)+len(secondary))
+	for _, list := range [][]string{primary, secondary} {
+		for _, ref := range list {
+			if ref == "" {
+				continue
+			}
+			if _, ok := seen[ref]; ok {
+				continue
+			}
+			seen[ref] = struct{}{}
+			refs = append(refs, ref)
+		}
+	}
+	return refs
+}
+
+// publishesThroughMethod covers published tools that select a public write
+// with a method argument instead of the tool name. Method values follow
+// github/github-mcp-server at tree 0f01201313c2858dd127010aa04262747054463c:
+// discussion_comment_write (README "Discussions": add, reply and update post
+// comment text; the discussions toolset is not on the default manifest) and
+// pull_request_review_write (pkg/github/pullrequests.go, default pull_requests
+// toolset via pullRequestsConsolidatedRule). create and submit_pending publish
+// a review. delete_pending, resolve_thread and unresolve_thread call
+// DeletePendingPullRequestReview and ResolveReviewThread and are public
+// mutations on that same default tool. Only a top-level published method
+// value qualifies, matched case-sensitively under a case-insensitive "method"
+// key. Discussion methods other than add, reply and
+// update stay outside this pin because that toolset is opt-in.
+func publishesThroughMethod(name, argsJSON string) bool {
+	methods := actionclass.PublishedMethods(name)
+	if len(methods) == 0 {
+		return false
+	}
+	decoded, ok := decodeJSONValue(argsJSON)
+	if !ok {
+		return false
+	}
+	args, ok := decoded.(map[string]any)
+	if !ok {
+		return false
+	}
+	// The pinned pull_request_review_write normalizer keeps legacy WeakDecode
+	// semantics, so the server accepts a case-variant key such as "Method".
+	// Match the key case-insensitively; the method value stays exact. Any
+	// case-variant key that carries a published method qualifies, because the
+	// server's choice between colliding variants is not ours to predict.
+	for key, value := range args {
+		if !strings.EqualFold(key, "method") {
+			continue
+		}
+		if method, ok := value.(string); ok && slices.Contains(methods, method) {
 			return true
 		}
 	}
@@ -1091,10 +1270,7 @@ func operationHasWord(name, word string) bool {
 }
 
 func mcpToolOperationName(name string) string {
-	if alias, ok := normalize.MCPToolNameAlias(name); ok {
-		return alias
-	}
-	return name
+	return actionclass.OperationName(name)
 }
 
 func hasMCPNetworkNameEvidence(name, argsJSON string) bool {

@@ -4,6 +4,7 @@
 package config
 
 import (
+	"maps"
 	"os"
 	"slices"
 )
@@ -400,6 +401,9 @@ func (c *Config) Clone() *Config {
 	}
 	if c.Taint.TrustedMCPServers != nil {
 		clone.Taint.TrustedMCPServers = append([]string(nil), c.Taint.TrustedMCPServers...)
+	}
+	if c.Taint.MCPToolClasses != nil {
+		clone.Taint.MCPToolClasses = maps.Clone(c.Taint.MCPToolClasses)
 	}
 	clone.MCPIdentities = cloneMCPIdentities(c.MCPIdentities)
 	clone.MCPDoor = c.MCPDoor.Clone()
