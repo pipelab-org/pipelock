@@ -543,7 +543,12 @@ func TestScan_EnvLeakDetection_PWDNotBlocked(t *testing.T) {
 
 func TestScan_EnvLeakDetection_TZAndNoProxyNotBlocked(t *testing.T) {
 	realSecret := syntheticEnvSecret()
-	proxyCred := "http://svc" + ":" + syntheticEnvSecret() + "9@proxy.vendor.example:8080"
+	// The proxy password must differ from realSecret so the HTTPS_PROXY
+	// control fails on its own if proxy URL variables stop being scanned.
+	proxyCred := "http://svc" + ":" + "Pq7wE3rT9yU2" + "iO5pA8sDf6Gh" + "@proxy.vendor.example:8080"
+	if strings.Contains(proxyCred, realSecret) {
+		t.Fatal("proxy control must not reuse the real env secret")
+	}
 
 	clearVars := []string{
 		"TZ", "tz",
