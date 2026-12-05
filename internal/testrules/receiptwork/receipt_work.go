@@ -1,7 +1,10 @@
 // Copyright 2026 Pipelock contributors
 // SPDX-License-Identifier: Apache-2.0
 
-package testrules
+// Package receiptwork holds receipt content scan work budget helpers. It is a
+// separate package from testrules because it imports receiptcontent, whose
+// own tests import testrules.
+package receiptwork
 
 import (
 	"context"
@@ -16,6 +19,7 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/config"
 	"github.com/luckyPipewrench/pipelock/internal/receiptcontent"
 	"github.com/luckyPipewrench/pipelock/internal/scanner"
+	"github.com/luckyPipewrench/pipelock/internal/testrules"
 )
 
 // ReceiptWorkLimit bounds one rule profile's synchronous detector calls and
@@ -49,7 +53,7 @@ func ReceiptWork(t *testing.T, budget ReceiptWorkBudget, prepare func(*testing.T
 		merge func(testing.TB, *config.Config)
 	}{
 		{name: "default", limit: budget.Default},
-		{name: "healthcare-phi-pii", limit: budget.Healthcare, merge: MergeHealthcare},
+		{name: "healthcare-phi-pii", limit: budget.Healthcare, merge: testrules.MergeHealthcare},
 	} {
 		t.Run(profile.name, func(t *testing.T) {
 			if err := validateReceiptWorkLimit(profile.limit); err != nil {

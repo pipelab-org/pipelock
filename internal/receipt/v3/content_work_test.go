@@ -11,18 +11,18 @@ import (
 
 	"github.com/luckyPipewrench/pipelock/internal/config"
 	"github.com/luckyPipewrench/pipelock/internal/receiptcontent"
-	"github.com/luckyPipewrench/pipelock/internal/testrules"
+	"github.com/luckyPipewrench/pipelock/internal/testrules/receiptwork"
 )
 
 func TestDecisionReceiptContentWorkBudget(t *testing.T) {
 	// Per-profile ceilings roughly 10% above measured calls and 15% above the
 	// higher Go 1.26/1.27 allocation count. Lower ceilings when cold scan work
 	// falls.
-	budget := testrules.ReceiptWorkBudget{
-		Default:    testrules.ReceiptWorkLimit{MaxCalls: 9_000, MaxAllocs: 4_050_000},
-		Healthcare: testrules.ReceiptWorkLimit{MaxCalls: 9_000, MaxAllocs: 4_350_000},
+	budget := receiptwork.ReceiptWorkBudget{
+		Default:    receiptwork.ReceiptWorkLimit{MaxCalls: 9_000, MaxAllocs: 4_050_000},
+		Healthcare: receiptwork.ReceiptWorkLimit{MaxCalls: 9_000, MaxAllocs: 4_350_000},
 	}
-	testrules.ReceiptWork(t, budget, prepareDecisionReceiptWork)
+	receiptwork.ReceiptWork(t, budget, prepareDecisionReceiptWork)
 }
 
 func prepareDecisionReceiptWork(t *testing.T, cfg *config.Config, detect receiptcontent.Detector) func() {
