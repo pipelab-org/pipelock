@@ -40,6 +40,20 @@ const (
 	v2ContractHash = "sha256:v2-contract"
 )
 
+func TestChainHelpExitCodes(t *testing.T) {
+	for _, tc := range []struct{ name, text string }{
+		{"legacy prefix", "prints VALID PREFIX, END UNPROVEN and exits 3"},
+		{"v3 incomplete", "INCOMPLETE or UNSUPPORTED evidence exits 3"},
+		{"v3 prefix trust", "exits 1 unless --allow-unpinned is set"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if !strings.Contains(newChainCmd().Long, tc.text) {
+				t.Errorf("help missing %q", tc.text)
+			}
+		})
+	}
+}
+
 // fixture holds a fully signed chain of receipts plus the keys that signed
 // them. Tests reuse this shape to derive packets, evidence files, and
 // signing-key files.

@@ -221,3 +221,17 @@ func TestVerifyReceiptCmdHelpDescribesOutputContract(t *testing.T) {
 		t.Fatal("verify-receipt help does not describe successful report delivery")
 	}
 }
+
+func TestVerifyReceiptHelpExitCodes(t *testing.T) {
+	for _, tc := range []struct{ name, text string }{
+		{"legacy prefix", "exit 3 = VALID PREFIX, END UNPROVEN"},
+		{"v3 incomplete", "INCOMPLETE or UNSUPPORTED evidence exits 3"},
+		{"v3 prefix trust", "exits 1 unless --allow-unpinned is set"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if !strings.Contains(VerifyReceiptCmd().Long, tc.text) {
+				t.Errorf("help missing %q", tc.text)
+			}
+		})
+	}
+}
