@@ -84,11 +84,14 @@ func deriveFetchResponse(ctx context.Context, body []byte, contentType string, t
 	if parseErr != nil || err != nil {
 		return surface
 	}
+	preservePrimary := false
 	for _, navigation := range []bool{false, true} {
 		if ctx.Err() != nil {
 			break
 		}
-		if !stripVisibleHTMLPageChrome(doc, navigation) {
+		removed := stripVisibleHTMLPageChrome(doc, navigation)
+		preservePrimary = preservePrimary || removed.plainFooter
+		if !removed.visible {
 			continue
 		}
 		alt, retryErr := readability.FromDocument(doc, target)
@@ -127,22 +130,30 @@ func deriveFetchResponse(ctx context.Context, body []byte, contentType string, t
 			surface.retained = append(surface.retained, orig)
 		}
 	}
+	// Preserve previously delivered prose when a page-level footer has no
+	// visible navigation landmark. Only reuse Readability's primary text:
+	// the raw fallback and hidden scan surfaces are never appended to it.
+	if preservePrimary && article.TextContent != "" && !strings.Contains(surface.content, article.TextContent) {
+		surface.retained = append(surface.retained, surface.articleScanText())
+		surface.content += "\n" + article.TextContent
+	}
 	return surface
 }
 
-// stripVisibleHTMLPageChrome removes footer landmarks (navigation=false) or
-// navigation landmarks (navigation=true) and reports whether any removed non-concealed
-// element carried visible text.
-func stripVisibleHTMLPageChrome(n *html.Node, navigation bool) bool {
-	return stripPageLandmarks(n, false, navigation, false)
+type removedPageChrome struct {
+	visible, plainFooter bool
 }
 
-func stripPageLandmarks(n *html.Node, concealed, navigation, inContent bool) bool {
+func stripVisibleHTMLPageChrome(n *html.Node, navigation bool) (removed removedPageChrome) {
+	stripPageLandmarks(n, false, navigation, false, &removed)
+	return removed
+}
+
+func stripPageLandmarks(n *html.Node, concealed, navigation, inContent bool, removed *removedPageChrome) {
 	switch n.DataAtom {
 	case atom.Article, atom.Main, atom.Section, atom.Blockquote, atom.Aside, atom.Figure:
 		inContent = inContent || n.Namespace == ""
 	}
-	removedVisible := false
 	for child := n.FirstChild; child != nil; {
 		next := child.NextSibling
 		if child.Type == html.ElementNode {
@@ -157,19 +168,34 @@ func stripPageLandmarks(n *html.Node, concealed, navigation, inContent bool) boo
 				} else {
 					n.RemoveChild(child)
 					if !childConcealed && nodeHasVisibleText(child) {
-						removedVisible = true
+						removed.visible = true
+						if !navigation && !hasVisibleNavigation(child) {
+							removed.plainFooter = true
+						}
 					}
 					child = next
 					continue
 				}
 			}
-			if stripPageLandmarks(child, childConcealed, navigation, inContent) {
-				removedVisible = true
-			}
+			stripPageLandmarks(child, childConcealed, navigation, inContent, removed)
 		}
 		child = next
 	}
-	return removedVisible
+}
+
+func hasVisibleNavigation(n *html.Node) bool {
+	if n.Type != html.ElementNode || elementConcealsText(n) {
+		return false
+	}
+	if isHTMLNavigationLandmark(n) {
+		return nodeHasVisibleText(n)
+	}
+	for child := n.FirstChild; child != nil; child = child.NextSibling {
+		if hasVisibleNavigation(child) {
+			return true
+		}
+	}
+	return false
 }
 
 func childConcealedState(child *html.Node, parentConcealed bool) bool {

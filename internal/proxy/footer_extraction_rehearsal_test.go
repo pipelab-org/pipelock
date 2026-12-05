@@ -149,8 +149,8 @@ func TestFooterExtractionParityAndDeduplication(t *testing.T) {
 		}
 	})
 
-	t.Run("bare_mega_footer_over_500_chars", func(t *testing.T) {
-		bigFooter := strings.Repeat("Footer navigation and legal disclaimer text, with commas, notices, and links. ", 8)
+	t.Run("plain_footer_notice_alongside_short_article", func(t *testing.T) {
+		bigFooter := strings.Repeat("The east stairwell is closed for repairs. Please use the west entrance. ", 8)
 		doc := `<!doctype html><html><head><title>Check</title></head><body>` +
 			`<main><article><p>A printed inspection checklist is available at the front desk.</p></article></main>` +
 			`<footer><div><p>` + bigFooter + `</p></div></footer></body></html>`
@@ -158,11 +158,15 @@ func TestFooterExtractionParityAndDeduplication(t *testing.T) {
 		if !strings.Contains(surf.content, "front desk.") {
 			t.Fatalf("bare mega-footer displaced article fact: %q", surf.content)
 		}
-		if strings.Contains(surf.content, "Footer navigation") {
-			t.Fatalf("delivered content should not include mega-footer chrome: %q", surf.content)
+		if strings.Count(surf.content, strings.TrimSpace(bigFooter)) != 1 {
+			t.Fatalf("expected the complete notice once: %q", surf.content)
 		}
-		if !retainedContains(surf.retained, "Footer navigation") {
-			t.Fatalf("displaced mega-footer should stay on retained scan surface: %q", surf.retained)
+		if !retainedContains(surf.retained, "east stairwell") {
+			t.Fatalf("missing original notice scan surface: %q", surf.retained)
+		}
+		status, content := requestShieldScan(t, footerExtractionTestConfig(config.ActionStrip, "east stairwell"), TransportFetch, []byte(doc), "text/html")
+		if status != http.StatusOK || strings.Contains(content, "east stairwell") || !strings.Contains(content, "west entrance") || !strings.Contains(content, "front desk.") {
+			t.Fatalf("notice strip did not preserve safe text: status=%d content=%q", status, content)
 		}
 	})
 
@@ -299,7 +303,7 @@ func TestFooterExtractionLandmarksAndVisibility(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if stripVisibleHTMLPageChrome(doc, false) {
+		if stripVisibleHTMLPageChrome(doc, false).visible {
 			t.Fatal("foreign SVG footer element must not be treated as HTML footer landmark")
 		}
 	})
@@ -320,7 +324,7 @@ func TestFooterExtractionLandmarksAndVisibility(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				if stripVisibleHTMLPageChrome(doc, false) {
+				if stripVisibleHTMLPageChrome(doc, false).visible {
 					t.Fatalf("%s should not trigger visible-footer re-extraction", tc.name)
 				}
 				if tc.expectHidden {
@@ -580,7 +584,7 @@ func TestFooterExtractionRoleFallbackPreservesPrimaryRole(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if stripVisibleHTMLPageChrome(doc, false) {
+	if stripVisibleHTMLPageChrome(doc, false).visible {
 		t.Fatal("fallback contentinfo must not override primary main role")
 	}
 }
@@ -800,7 +804,7 @@ func TestFooterExtractionNavigationBoundary(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if got := stripVisibleHTMLPageChrome(doc, true); got != tc.removed {
+			if got := stripVisibleHTMLPageChrome(doc, true).visible; got != tc.removed {
 				t.Fatalf("removed=%v want %v", got, tc.removed)
 			}
 		})
