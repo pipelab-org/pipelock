@@ -1,0 +1,459 @@
+// Copyright 2026 Pipelock contributors
+// SPDX-License-Identifier: Apache-2.0
+
+package scanner
+
+import (
+	"context"
+	"encoding/base64"
+	"encoding/hex"
+	"fmt"
+	"html"
+	"math/rand/v2"
+	"slices"
+	"strings"
+	"testing"
+
+	"github.com/luckyPipewrench/pipelock/internal/config"
+	"github.com/luckyPipewrench/pipelock/internal/normalize"
+)
+
+// generateMarkedProse builds a deterministic harmless body matching the real
+// failure shape: ordinary words interspersed with 40-hex commit-hash-like
+// tokens and one instance each of 12 common escape/punctuation tokens.
+func generateMarkedProse(targetBytes int, withMarkers bool) string {
+	words := []string{
+		"agent", "the", "a", "in", "file", "build", "summary", "runs",
+		"of", "tests", "then", "and", "writes", "reads", "changed", "what",
+	}
+	markers := []string{
+		"&amp;", `caf\u00e9`, "x+y", "path%2Fto", "wait…", "ＡＢＣ",
+		`\101\102`, "&#65;&#66;", "a=3Db", "%252F", "&lt;tag&gt;", "01000001",
+	}
+	rng := rand.New(rand.NewPCG(20261205, 42)) // #nosec G404 -- deterministic synthetic test prose generator.
+	var b strings.Builder
+	b.Grow(targetBytes + 256)
+	markerStep := max(1, targetBytes/(len(markers)+1))
+	nextMarker := markerStep
+	markerIdx := 0
+	const hexChars = "0123456789abcdef"
+	var commit [40]byte
+	for b.Len() < targetBytes {
+		if b.Len() > 0 {
+			b.WriteByte(' ')
+		}
+		if withMarkers && markerIdx < len(markers) && b.Len() >= nextMarker {
+			b.WriteString(markers[markerIdx])
+			markerIdx++
+			nextMarker += markerStep
+			continue
+		}
+		if rng.IntN(34) == 0 {
+			for i := range commit {
+				commit[i] = hexChars[rng.IntN(16)]
+			}
+			b.Write(commit[:])
+		} else {
+			b.WriteString(words[rng.IntN(len(words))])
+		}
+	}
+	for withMarkers && markerIdx < len(markers) {
+		b.WriteByte(' ')
+		b.WriteString(markers[markerIdx])
+		markerIdx++
+	}
+	return b.String()
+}
+
+func TestScanTextDLP_LongMarkedContentDoesNotHitInspectionLimit(t *testing.T) {
+	cfg := config.Defaults()
+	cfg.Internal = nil
+	cfg.DLP.ScanEnv = false
+	sc := MustNew(cfg)
+	t.Cleanup(sc.Close)
+
+	body := generateMarkedProse(300_000, true)
+	// Exercise both single-view ScanTextForDLP and paired ScanTextForDLPWithCardView
+	// (the path scanRequestBody uses for JSON bodies, where both memos share
+	// one assembledAllowance).
+	res := sc.ScanTextForDLP(t.Context(), body)
+	if !res.Clean || res.Incomplete || HasInspectionLimit(res.Matches) || len(res.Matches) != 0 {
+		t.Fatalf("harmless 300 KB marked prose refused by ScanTextForDLP: clean=%v incomplete=%v matches=%v", res.Clean, res.Incomplete, matchNames(res.Matches))
+	}
+	paired := sc.ScanTextForDLPWithCardView(t.Context(), body, `{"content":"`+body+`"}`)
+	if !paired.Clean || paired.Incomplete || HasInspectionLimit(paired.Matches) || len(paired.Matches) != 0 {
+		t.Fatalf("harmless 300 KB marked prose refused by ScanTextForDLPWithCardView: clean=%v incomplete=%v matches=%v", paired.Clean, paired.Incomplete, matchNames(paired.Matches))
+	}
+
+	outInj := sc.ScanResponseOutbound(WithOutboundInjectionWork(t.Context()), body)
+	if !outInj.Clean || outInj.Failed() || outInj.InspectionIncomplete {
+		t.Fatalf("harmless 300 KB marked prose failed outbound injection scan: clean=%v incomplete=%v err=%q matches=%d", outInj.Clean, outInj.InspectionIncomplete, outInj.ScanError, len(outInj.Matches))
+	}
+}
+
+func TestReassemblyDelta_MustDetectTransformedSplitSecrets(t *testing.T) {
+	cfg := config.Defaults()
+	cfg.Internal = nil
+	cfg.DLP.ScanEnv = false
+	sc := MustNew(cfg)
+	t.Cleanup(sc.Close)
+
+	key := inspectionLimitAWSKey()
+	// Outer-hex-encoded inner-hex-encoded key: hits nested-hex reassembly.
+	innerHex := hex.EncodeToString([]byte(key))
+	outerHex := hex.EncodeToString([]byte(innerHex))
+
+	// Build a large harmless marked base (> assembledDeltaMinBytes) with
+	// ordinary escapes so multiple whole-body variants are generated.
+	filler := generateMarkedProse(16_000, true)
+
+	t.Run("transformed_secret_near_edit", func(t *testing.T) {
+		// Replace the first two hex chars of innerHex with an HTML entity so the
+		// key is valid ONLY in the entity-decoded variant, right at the edit.
+		splitOuter := reassemblyBang(outerHex[:4]) + fmt.Sprintf("&#%d;", outerHex[4]) + reassemblyBang(outerHex[5:])
+		body := filler[:6000] + " " + splitOuter + " " + filler[6000:]
+		res := sc.ScanTextForDLP(t.Context(), body)
+		if res.Clean || !slices.Contains(matchNames(res.Matches), "AWS Access ID") {
+			t.Fatalf("missed transformed split secret near edit: clean=%v matches=%v", res.Clean, matchNames(res.Matches))
+		}
+	})
+
+	t.Run("transformed_secret_far_from_edit", func(t *testing.T) {
+		// Split the inner hex secret across 6 KB of non-hex separators (in raw
+		// text) AND 6 KB of hex-encoded spaces ("20") so the two halves sit far
+		// apart in byte coordinates, with the second half completed by an edit.
+		mid := len(innerHex) / 2
+		part1 := hex.EncodeToString([]byte(innerHex[:mid]))
+		// 5000 bytes of hex-encoded spaces (0x20 is not in hex alphabet).
+		hexSpaces := strings.Repeat("20", 5000)
+		part2Raw := hex.EncodeToString([]byte(innerHex[mid:]))
+		part2Escaped := fmt.Sprintf("&#%d;", part2Raw[0]) + reassemblyBang(part2Raw[1:])
+		body := filler[:2000] + " " + reassemblyBang(part1) + strings.Repeat("!", 6000) + hexSpaces + part2Escaped + " " + filler[2000:]
+		res := sc.ScanTextForDLP(t.Context(), body)
+		if res.Clean || !slices.Contains(matchNames(res.Matches), "AWS Access ID") {
+			t.Fatalf("missed transformed split secret far from edit: clean=%v matches=%v", res.Clean, matchNames(res.Matches))
+		}
+	})
+
+	t.Run("secret_in_unchanged_region_of_variant", func(t *testing.T) {
+		// Place the split hex key far away in the unchanged tail while an
+		// earlier edit flips hex parity in a variant.
+		body := filler + " " + reassemblyBang(outerHex)
+		res := sc.ScanTextForDLP(t.Context(), body)
+		if res.Clean || !slices.Contains(matchNames(res.Matches), "AWS Access ID") {
+			t.Fatalf("missed secret in unchanged region: clean=%v matches=%v", res.Clean, matchNames(res.Matches))
+		}
+	})
+
+	t.Run("parity_flip_stitches_secret_across_edit", func(t *testing.T) {
+		// Put an odd-nibble escape ("&amp;" -> "&" removes hex nibble 'a')
+		// between two halves of outerHex. In the raw view the two halves sit
+		// in opposite hex phases; in the HTML-decoded variant they align into
+		// the same phase and form the secret.
+		mid := len(outerHex) / 2
+		if mid%2 != 0 {
+			mid++
+		}
+		stitched := reassemblyBang(outerHex[:mid]) + "&amp;" + reassemblyBang(outerHex[mid:])
+		body := filler[:4000] + " " + stitched + " " + filler[4000:]
+		res := sc.ScanTextForDLP(t.Context(), body)
+		if res.Clean || !slices.Contains(matchNames(res.Matches), "AWS Access ID") {
+			t.Fatalf("missed parity-flip stitched secret: clean=%v matches=%v", res.Clean, matchNames(res.Matches))
+		}
+	})
+
+	t.Run("even_nibble_deletion_seam_stitches_secret", func(t *testing.T) {
+		// "=3D" -> "=" deletes two hex nibbles ('3', 'D'), creating a zero-width
+		// byte seam in phase 0 that joins the two halves of outerHex.
+		mid := len(outerHex) / 2
+		if mid%2 != 0 {
+			mid++
+		}
+		seamed := reassemblyBang(outerHex[:mid]) + "=3D" + reassemblyBang(outerHex[mid:])
+		body := filler[:4000] + " " + seamed + " " + filler[4000:]
+		res := sc.ScanTextForDLP(t.Context(), body)
+		if res.Clean || !slices.Contains(matchNames(res.Matches), "AWS Access ID") {
+			t.Fatalf("missed even-nibble deletion seam secret: clean=%v matches=%v", res.Clean, matchNames(res.Matches))
+		}
+	})
+
+	t.Run("nested_hex_escape_in_variant_with_base_escape", func(t *testing.T) {
+		// Base already contains a benign HTML entity inside hex-decoded bytes
+		// (so base.hasEscape[1] == true), while the variant reveals a second
+		// hex-encoded HTML-escaped key near an edit.
+		benignHexHTML := hex.EncodeToString([]byte("&lt;ok&gt;"))
+		keyHTML := fmt.Sprintf("&#%d;&#%d;&#%d;&#%d;%s", key[0], key[1], key[2], key[3], key[4:])
+		keyHexHTML := hex.EncodeToString([]byte(keyHTML))
+		// Hide one nibble of keyHexHTML behind an outer HTML entity so it only
+		// materializes in the HTML-decoded outer variant.
+		variantCarrier := reassemblyBang(keyHexHTML[:4]) + fmt.Sprintf("&#%d;", keyHexHTML[4]) + reassemblyBang(keyHexHTML[5:])
+		body := filler[:2000] + " " + benignHexHTML + " " + filler[2000:8000] + " " + variantCarrier + " " + filler[8000:]
+		res := sc.ScanTextForDLP(t.Context(), body)
+		if res.Clean || !slices.Contains(matchNames(res.Matches), "AWS Access ID") {
+			t.Fatalf("missed nested hex+HTML secret when base had escape: clean=%v matches=%v", res.Clean, matchNames(res.Matches))
+		}
+	})
+
+	t.Run("unbounded_pattern_completed_by_far_edit", func(t *testing.T) {
+		customCfg := config.Defaults()
+		customCfg.Internal = nil
+		customCfg.DLP.ScanEnv = false
+		customCfg.DLP.Patterns = []config.DLPPattern{
+			{Name: "Unbounded Span Secret", Regex: `UNBDSTART[A-Z0-9_]+UNBDEND`, Severity: config.SeverityCritical},
+		}
+		customSC := MustNew(customCfg)
+		t.Cleanup(customSC.Close)
+
+		// Put UNBDSTART in the unchanged prefix (encoded in outer+inner hex) and
+		// complete UNBDEND after 5000 bytes via an outer HTML entity.
+		secretPayload := "UNBDSTART" + strings.Repeat("Z", 600) + "UNBDEND"
+		inner := hex.EncodeToString([]byte(secretPayload))
+		outer := hex.EncodeToString([]byte(inner))
+		cut := len(outer) - 6
+		// Break the final hex bytes in the raw view; HTML entity decode restores them.
+		body := strings.Repeat("z! ", 3000) + reassemblyBang(outer[:cut]) + fmt.Sprintf("&#%d;", outer[cut]) + reassemblyBang(outer[cut+1:]) + strings.Repeat(" z!", 1000)
+		res := customSC.ScanTextForDLP(t.Context(), body)
+		if res.Clean || !slices.Contains(matchNames(res.Matches), "Unbounded Span Secret") {
+			t.Fatalf("missed unbounded pattern completed by far edit: clean=%v matches=%v", res.Clean, matchNames(res.Matches))
+		}
+	})
+
+	t.Run("keyword_gated_pattern_revealed_by_variant_edit", func(t *testing.T) {
+		kwCfg := config.Defaults()
+		kwCfg.Internal = nil
+		kwCfg.DLP.ScanEnv = false
+		kwCfg.DLP.Patterns = []config.DLPPattern{
+			{Name: "Keyword Token", Regex: `KWTX[0-9]{8}`, Severity: config.SeverityHigh, Keywords: []string{"vaultkey"}},
+		}
+		kwSC := MustNew(kwCfg)
+		t.Cleanup(kwSC.Close)
+
+		tokHex := reassemblyBang(hex.EncodeToString([]byte("KWTX12345678")))
+		// In the raw view the keyword is entity-escaped; only the decoded
+		// variant supplies the corroborating keyword next to the token.
+		body := strings.Repeat("neutral text ", 600) + "&#118;aultkey " + tokHex + strings.Repeat(" neutral text", 400)
+		res := kwSC.ScanTextForDLP(t.Context(), body)
+		if res.Clean || !slices.Contains(matchNames(res.Matches), "Keyword Token") {
+			t.Fatalf("missed keyword-gated secret revealed in variant: clean=%v matches=%v", res.Clean, matchNames(res.Matches))
+		}
+	})
+}
+
+func TestReassemblyDelta_MustStillRefuseDeepStackedEncodings(t *testing.T) {
+	cfg := config.Defaults()
+	cfg.Internal = nil
+	cfg.DLP.ScanEnv = false
+	sc := MustNew(cfg)
+	t.Cleanup(sc.Close)
+
+	// Deeply stacked HTML entities past maxHTMLEntityDecodePasses still fail
+	// closed even inside a large marked body.
+	deep := generateMarkedProse(16_000, true) + " &" + strings.Repeat("amp;", maxHTMLEntityDecodePasses+2) + "#105;"
+	res := sc.ScanTextForDLP(t.Context(), deep)
+	if res.Clean || !HasInspectionLimit(res.Matches) {
+		t.Fatalf("deep stacked HTML entities must still fail closed: clean=%v matches=%v", res.Clean, matchNames(res.Matches))
+	}
+
+	// Deeply stacked base64 must still fail closed for outbound injection.
+	b64 := "ordinary neutral text"
+	for range 6 {
+		b64 = base64.StdEncoding.EncodeToString([]byte(b64))
+	}
+	outInj := sc.ScanResponseOutbound(WithOutboundInjectionWork(t.Context()), b64)
+	if outInj.Clean || !outInj.Failed() || !strings.Contains(outInj.ScanError, "injection inspection incomplete") {
+		t.Fatalf("deep stacked base64 must still fail closed outbound: %+v", outInj)
+	}
+}
+
+func TestReassemblyDelta_AdversarialDenseEditsFailClosed(t *testing.T) {
+	p := reassemblyMarkerPlan(t)
+	// Build a base view and many adversarial variants whose edits exceed
+	// assembledDeltaMaxEdits (spread uniformly across the body) so delta
+	// alignment refuses them and every variant pays its full decoded-byte cost,
+	// hitting maxDecodeTotalBytes and failing closed.
+	const unit = "zz0123456789abcdefzz"
+	const count = assembledDeltaMaxEdits + 40
+	base := strings.Repeat(unit, count)
+
+	budget := &assembledBudget{used: maxDecodeTotalBytes - len(base)*3}
+	first := assembledNestedHexAdmitted(p, base, budget)
+	if first.incomplete {
+		t.Fatalf("base view unexpectedly incomplete: used=%d", budget.used)
+	}
+	hitIncomplete := false
+	for v := range 16 {
+		var b strings.Builder
+		b.Grow(len(base))
+		alt := fmt.Sprintf("zz%02x23456789abcdefzz", (v+1)&0xff)
+		for range count {
+			b.WriteString(alt)
+		}
+		r := assembledNestedHexAdmitted(p, b.String(), budget)
+		if r.incomplete {
+			hitIncomplete = true
+			break
+		}
+	}
+	if !hitIncomplete {
+		t.Fatalf("adversarial densely-edited variants escaped maxDecodeTotalBytes: used=%d limit=%d", budget.used, maxDecodeTotalBytes)
+	}
+	if budget.used > maxDecodeTotalBytes {
+		t.Fatalf("budget exceeded maxDecodeTotalBytes: used=%d limit=%d", budget.used, maxDecodeTotalBytes)
+	}
+}
+
+func TestReassemblyDelta_VirtualSegmentsExactParity(t *testing.T) {
+	// Differential check: buildAssembledHexSegs and buildAssembledEscapedSegs
+	// must reproduce the exact bytes of assembledHexViews and unescaping across
+	// randomized insertions, deletions (including BOF/EOF and parity flips),
+	// substitutions, and HTML/JSON escapes.
+	rng := rand.New(rand.NewPCG(99, 1337)) // #nosec G404 -- deterministic differential test generator.
+	const hexAlpha = "0123456789abcdef"
+	const letters = "abcdefghijklmnopqrstuvwxyz"
+
+	// Build a base whose hex-decoded views contain realistic HTML and JSON escapes.
+	var basePlain strings.Builder
+	for i := range 600 {
+		switch i % 30 {
+		case 5:
+			basePlain.WriteString("&lt;x&gt;")
+		case 12:
+			basePlain.WriteString("&#65;")
+		case 20:
+			basePlain.WriteString(`\u0042`)
+		default:
+			basePlain.WriteByte(letters[rng.IntN(len(letters))])
+		}
+	}
+	baseNibbles := hex.EncodeToString([]byte(basePlain.String()))
+	baseBudget := &assembledBudget{}
+	baseViews := assembledHexViews(baseNibbles, baseBudget)
+	base := &assembledNestedBase{
+		nibbles:        baseNibbles,
+		views:          baseViews,
+		escapedDeltaOK: [2][3]bool{{true, true, true}, {true, true, true}},
+	}
+	for ph := range 2 {
+		for esc := 1; esc <= 2; esc++ {
+			dec := assembledUnescapeString(baseViews[ph], esc)
+			if dec != baseViews[ph] {
+				base.hasEscape[esc] = true
+				base.escaped[ph][esc] = dec
+				ed, _, ok := responseDeltaEditsWithin(baseViews[ph], dec, assembledDeltaMaxEdits)
+				base.escapedEdits[ph][esc] = ed
+				base.escapedDeltaOK[ph][esc] = ok
+			}
+		}
+	}
+
+	for trial := range 100 {
+		variant := []byte(baseNibbles)
+		numEdits := 1 + rng.IntN(6)
+		for range numEdits {
+			op := rng.IntN(5)
+			switch op {
+			case 0: // BOF deletion (even or odd)
+				del := 1 + rng.IntN(4)
+				if del < len(variant) {
+					variant = variant[del:]
+				}
+			case 1: // EOF deletion
+				del := 1 + rng.IntN(4)
+				if del < len(variant) {
+					variant = variant[:len(variant)-del]
+				}
+			case 2: // interior insertion (odd or even, may flip parity)
+				pos := rng.IntN(len(variant))
+				insLen := 1 + rng.IntN(5)
+				ins := make([]byte, insLen)
+				for k := range ins {
+					ins[k] = hexAlpha[rng.IntN(16)]
+				}
+				variant = slices.Concat(variant[:pos], ins, variant[pos:])
+			case 3: // interior deletion
+				pos := rng.IntN(len(variant))
+				del := min(1+rng.IntN(4), len(variant)-pos)
+				variant = append(variant[:pos], variant[pos+del:]...)
+			case 4: // substitution
+				pos := rng.IntN(len(variant))
+				variant[pos] = hexAlpha[rng.IntN(16)]
+			}
+		}
+		vStr := string(variant)
+		edits, _, ok := responseDeltaEditsWithin(base.nibbles, vStr, assembledDeltaMaxEdits)
+		if !ok || len(edits) == 0 {
+			continue
+		}
+		wantViews := assembledHexViews(vStr, &assembledBudget{})
+		for ph := range 2 {
+			segs := buildAssembledHexSegs(base, vStr, edits, ph)
+			gotView := assembledSegsMaterialize(segs)
+			if gotView != wantViews[ph] {
+				t.Fatalf("trial %d phase %d: hex seg mismatch (got len %d, want len %d)", trial, ph, len(gotView), len(wantViews[ph]))
+			}
+			for esc := 1; esc <= 2; esc++ {
+				if !base.hasEscape[esc] || !base.escapedDeltaOK[0][esc] || !base.escapedDeltaOK[1][esc] {
+					continue
+				}
+				escSegs, _, anyChange := buildAssembledEscapedSegs(segs, base, esc)
+				gotEsc := assembledSegsMaterialize(escSegs)
+				wantEsc := html.UnescapeString(wantViews[ph])
+				if esc == 2 {
+					wantEsc = normalize.DecodeJSONUnicodeEscapes(wantViews[ph])
+				}
+				if gotEsc != wantEsc {
+					t.Fatalf("trial %d phase %d esc %d: escaped seg mismatch (got len %d, want len %d)", trial, ph, esc, len(gotEsc), len(wantEsc))
+				}
+				if (wantEsc != wantViews[ph]) && !anyChange {
+					t.Fatalf("trial %d phase %d esc %d: anyChange=false when escape changed bytes", trial, ph, esc)
+				}
+			}
+		}
+	}
+}
+
+func TestReassemblyDelta_CancellationDoesNotStorePartialBase(t *testing.T) {
+	p := reassemblyMarkerPlan(t)
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	memo := &decodingMemo{reassemblyPlan: p, scanCtx: ctx, scanStop: true}
+	body := generateMarkedProse(responseBodyContextCheckBytes+4096, false)
+	budget := &assembledBudget{memo: memo}
+	r := assembledNestedHexAdmitted(p, body, budget)
+	if !r.stopped || r.incomplete {
+		t.Fatalf("canceled nested hex should report stopped without incomplete: %+v", r)
+	}
+	if budget.delta != nil && len(budget.delta.nestedBases[textDLPAllPatterns]) != 0 {
+		t.Fatalf("canceled scan must not retain a partial base")
+	}
+}
+
+func TestReassemblyDelta_TopLevelLayerBenignCueDoesNotExhaustBudget(t *testing.T) {
+	cfg := config.Defaults()
+	cfg.Internal = nil
+	cfg.DLP.ScanEnv = false
+	sc := MustNew(cfg)
+	t.Cleanup(sc.Close)
+
+	// An overlong fw_ token (no trailing word boundary) passes the mandatory
+	// prefix verifier and triggers searchLane in top-level assembledLayer on
+	// the base view, then fails the full regex's trailing \b. Incremental layer
+	// reuse must avoid recharging the entire lane across marked variants while
+	// still catching a real key revealed by an edit.
+	benignCueHex := reassemblyBang(hex.EncodeToString([]byte("fw_" + strings.Repeat("A", 30))))
+	body := generateMarkedProse(16_000, true) + " " + benignCueHex
+	res := sc.ScanTextForDLP(t.Context(), body)
+	if !res.Clean || res.Incomplete || HasInspectionLimit(res.Matches) {
+		t.Fatalf("benign overlong cue refused: clean=%v incomplete=%v matches=%v", res.Clean, res.Incomplete, matchNames(res.Matches))
+	}
+
+	// Now also inject a real test key revealed only after HTML entity decoding;
+	// delta reuse on the benign base must still detect the real key.
+	realKeyHex := hex.EncodeToString([]byte(inspectionLimitAWSKey()))
+	realCarrier := reassemblyBang(realKeyHex[:4]) + fmt.Sprintf("&#%d;", realKeyHex[4]) + reassemblyBang(realKeyHex[5:])
+	withReal := body[:6000] + " " + realCarrier + " " + body[6000:]
+	res2 := sc.ScanTextForDLP(t.Context(), withReal)
+	if res2.Clean || !slices.Contains(matchNames(res2.Matches), "AWS Access ID") {
+		t.Fatalf("real key missed when benign cue existed in base: clean=%v matches=%v", res2.Clean, matchNames(res2.Matches))
+	}
+}
