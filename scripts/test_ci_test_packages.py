@@ -736,6 +736,23 @@ class TestTestNameSplit(unittest.TestCase):
             finally:
                 os.chmod(src, 0o600)
 
+    def test_unsearchable_subdirectory_does_not_crash_go_tool_dirs(self) -> None:
+        if os.name == "nt" or (hasattr(os, "geteuid") and os.geteuid() == 0):
+            self.skipTest("chmod 0 does not deny directory traversal on Windows or as root")
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            lib = root / "lib/run.go"
+            lib.parent.mkdir(parents=True)
+            lib.write_text('package lib\nimport "os/exec"\nfunc B() { _ = exec.Command("go", "build") }\n', encoding="utf-8")
+            locked = root / "locked"
+            locked.mkdir()
+            (locked / "secret.go").write_text("package secret\n", encoding="utf-8")
+            os.chmod(locked, 0)
+            try:
+                self.assertEqual(ci_test_packages.go_tool_dirs(root), ({"lib"}, set()))
+            finally:
+                os.chmod(locked, 0o700)
+
     def test_test_files_that_start_other_programs_run_fresh(self) -> None:
         reads = ci_test_packages.runs_external_program
         # A program reading repository files outside the test process.

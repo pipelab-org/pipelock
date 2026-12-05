@@ -217,20 +217,73 @@ def runs_external_program(text: str) -> bool:
     return False
 
 
+def _safe_is_file(path: Path) -> bool:
+    try:
+        return path.is_file()
+    except PermissionError:
+        return False
+
+
+def _safe_is_dir(path: Path) -> bool:
+    try:
+        return path.is_dir()
+    except PermissionError:
+        return False
+
+
+def _unquote_go_mod_token(token: str) -> str:
+    if len(token) >= 2 and token[0] == token[-1] and token[0] in {'"', "`"}:
+        return token[1:-1]
+    return token
+
+
 def _read_module_path(go_mod: Path) -> str:
-    if not go_mod.is_file():
+    if not _safe_is_file(go_mod):
         return ""
     # Permission and I/O failures stay errors. An unreadable module path is
     # not an empty path, or a toolchain tree would be scanned as project source.
     text = go_mod.read_text(encoding="utf-8", errors="replace")
-    for line in text.splitlines():
-        line = line.split("//", 1)[0].strip()
+    in_module_block = False
+    in_other_block = False
+    for raw_line in text.splitlines():
+        line = raw_line.split("//", 1)[0].strip()
         if not line:
             continue
+        if in_other_block:
+            if ")" in line:
+                in_other_block = False
+            continue
+        if in_module_block:
+            if line == ")":
+                in_module_block = False
+                continue
+            token = line.removesuffix(")").strip()
+            fields = token.split()
+            if len(fields) == 1:
+                return _unquote_go_mod_token(fields[0])
+            if ")" in line:
+                in_module_block = False
+            continue
         fields = line.split()
-        if len(fields) == 2 and fields[0] == "module":
-            return fields[1].strip('"')
-        return ""
+        if fields[0] != "module":
+            if "(" in line and ")" not in line:
+                in_other_block = True
+            continue
+        rest = line[len("module"):].strip()
+        if rest.startswith("("):
+            after = rest[1:].strip()
+            if after.endswith(")"):
+                inner = after[:-1].strip().split()
+                if len(inner) == 1:
+                    return _unquote_go_mod_token(inner[0])
+                continue
+            in_module_block = True
+            inner = after.split()
+            if len(inner) == 1:
+                return _unquote_go_mod_token(inner[0])
+            continue
+        if len(fields) == 2:
+            return _unquote_go_mod_token(fields[1])
     return ""
 
 
@@ -240,11 +293,11 @@ def _toolchain_file_markers(path: Path) -> bool:
     An unreadable VERSION is ignored when go.env or bin/go already identifies
     the tree. It is an error when it is the only marker.
     """
-    if not (path / "pkg" / "tool").is_dir():
+    if not _safe_is_dir(path / "pkg" / "tool"):
         return False
     version = path / "VERSION"
     version_error = None
-    if version.is_file():
+    if _safe_is_file(version):
         try:
             lines = version.read_text(encoding="utf-8", errors="replace").splitlines()
             first = lines[0].strip() if lines else ""
@@ -253,9 +306,9 @@ def _toolchain_file_markers(path: Path) -> bool:
         except OSError as err:
             version_error = err
     if (
-        (path / "go.env").is_file()
-        or (path / "bin" / "go").is_file()
-        or (path / "bin" / "go.exe").is_file()
+        _safe_is_file(path / "go.env")
+        or _safe_is_file(path / "bin" / "go")
+        or _safe_is_file(path / "bin" / "go.exe")
     ):
         return True
     if version_error is not None:
@@ -290,7 +343,7 @@ def _go_env_skip_dirs() -> list[Path]:
         if entry:
             raw.append(entry)
             raw.append(os.path.join(entry, "pkg", "mod"))
-    return [Path(item) for item in raw if Path(item).is_dir()]
+    return [Path(item) for item in raw if _safe_is_dir(Path(item))]
 
 
 def _should_skip_repo_dir(path: Path, env_skip_dirs: list[Path]) -> bool:
@@ -299,7 +352,7 @@ def _should_skip_repo_dir(path: Path, env_skip_dirs: list[Path]) -> bool:
         return True
     if any(os.path.samefile(path, skip) for skip in env_skip_dirs):
         return True
-    if (path / "go.mod").is_file():
+    if _safe_is_file(path / "go.mod"):
         return True
     return _is_go_toolchain_root(path)
 

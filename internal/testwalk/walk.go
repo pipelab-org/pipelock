@@ -245,19 +245,86 @@ func readModulePath(walkRoot *os.Root, relOS string) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("read module path %s: %w", filepath.ToSlash(relOS), err)
 	}
+	mod, ok := parseModulePath(raw)
+	if !ok {
+		return "", fmt.Errorf("missing module directive in %s", filepath.ToSlash(relOS))
+	}
+	return mod, nil
+}
+
+func parseModulePath(raw []byte) (string, bool) {
+	inModuleBlock := false
+	inOtherBlock := false
 	for line := range strings.SplitSeq(string(raw), "\n") {
 		line, _, _ = strings.Cut(line, "//")
 		line = strings.TrimSpace(line)
 		if line == "" {
 			continue
 		}
-		fields := strings.Fields(line)
-		if len(fields) == 2 && fields[0] == "module" {
-			return strings.Trim(fields[1], `"`), nil
+		if inOtherBlock {
+			if strings.Contains(line, ")") {
+				inOtherBlock = false
+			}
+			continue
 		}
-		return "", nil
+		if inModuleBlock {
+			if line == ")" {
+				inModuleBlock = false
+				continue
+			}
+			token := strings.TrimSpace(strings.TrimSuffix(line, ")"))
+			fields := strings.Fields(token)
+			if len(fields) == 1 {
+				if mod := unquoteGoModToken(fields[0]); mod != "" {
+					return mod, true
+				}
+			}
+			if strings.Contains(line, ")") {
+				inModuleBlock = false
+			}
+			continue
+		}
+		fields := strings.Fields(line)
+		if fields[0] != "module" {
+			if strings.Contains(line, "(") && !strings.Contains(line, ")") {
+				inOtherBlock = true
+			}
+			continue
+		}
+		rest := strings.TrimSpace(strings.TrimPrefix(line, "module"))
+		if afterOpen, ok := strings.CutPrefix(rest, "("); ok {
+			if beforeClose, closed := strings.CutSuffix(strings.TrimSpace(afterOpen), ")"); closed {
+				inner := strings.Fields(strings.TrimSpace(beforeClose))
+				if len(inner) == 1 {
+					if mod := unquoteGoModToken(inner[0]); mod != "" {
+						return mod, true
+					}
+				}
+				continue
+			}
+			inModuleBlock = true
+			inner := strings.Fields(strings.TrimSpace(afterOpen))
+			if len(inner) == 1 {
+				if mod := unquoteGoModToken(inner[0]); mod != "" {
+					return mod, true
+				}
+			}
+			continue
+		}
+		if len(fields) == 2 {
+			if mod := unquoteGoModToken(fields[1]); mod != "" {
+				return mod, true
+			}
+		}
 	}
-	return "", nil
+	return "", false
+}
+
+func unquoteGoModToken(tok string) string {
+	if len(tok) >= 2 && ((tok[0] == '"' && tok[len(tok)-1] == '"') || (tok[0] == '`' && tok[len(tok)-1] == '`')) {
+		return tok[1 : len(tok)-1]
+	}
+	return tok
 }
 
 func isNestedFirstPartySubmodule(rootModule, rel, subModule string) bool {

@@ -76,8 +76,6 @@ func TestWalkGoFilesProjectBoundary(t *testing.T) {
 	writeFixtureFile(t, repo, "sdk/badv1/bad.go", src)
 	writeFixtureFile(t, repo, "sdk/badv02/go.mod", "module example.com/project/sdk/badv02/v02\n\ngo 1.26\n")
 	writeFixtureFile(t, repo, "sdk/badv02/bad.go", src)
-	writeFixtureFile(t, repo, "sdk/nonmod/go.mod", "// no module directive\ngo 1.26\n")
-	writeFixtureFile(t, repo, "sdk/nonmod/bad.go", src)
 
 	// Go toolchain roots: full binary dist, stripped binary dist (go.env / bin/go / VERSION), unbuilt source tree.
 	writeFixtureFile(t, repo, "go/VERSION", "go1.27.3\ntime 2026-10-19T22:20:36Z\n")
@@ -312,4 +310,43 @@ func TestWalkGoFilesErrors(t *testing.T) {
 			t.Fatalf("got err %v, want %v", err, wantErr)
 		}
 	})
+
+	t.Run("go.mod without module directive fails closed", func(t *testing.T) {
+		repo := t.TempDir()
+		writeFixtureFile(t, repo, "go.mod", "module example.com/project\n\ngo 1.26\n")
+		writeFixtureFile(t, repo, "sdk/nonmod/go.mod", "// no module directive\ngo 1.26\n")
+		writeFixtureFile(t, repo, "sdk/nonmod/a.go", "package a\n")
+
+		err := WalkGoFiles(repo, Options{EnvSkipDirs: []string{}}, func(GoFile) error { return nil })
+		if err == nil || !strings.Contains(err.Error(), "missing module directive in sdk/nonmod/go.mod") {
+			t.Fatalf("got err %v, want missing module directive error", err)
+		}
+	})
+}
+
+func TestWalkGoFilesGoModDirectiveForms(t *testing.T) {
+	const src = "package p\n"
+	repo := t.TempDir()
+	// Root go.mod places go and require block before module directive.
+	writeFixtureFile(t, repo, "go.mod", "go 1.26\n\nrequire (\n\texample.com/dep v1.0.0\n)\n\nmodule (\n\t// comment\n\texample.com/project\n)\n")
+	writeFixtureFile(t, repo, "internal/a/a.go", src)
+	// Nested first-party sub-module with go directive before module.
+	writeFixtureFile(t, repo, "sdk/reordered/go.mod", "go 1.26\nmodule example.com/project/sdk/reordered\n")
+	writeFixtureFile(t, repo, "sdk/reordered/r.go", src)
+	// Nested first-party sub-module using single-line block form and backticks.
+	writeFixtureFile(t, repo, "sdk/block/go.mod", "module (`example.com/project/sdk/block`)\n")
+	writeFixtureFile(t, repo, "sdk/block/b.go", src)
+	// Go toolchain with go directive before module std.
+	writeFixtureFile(t, repo, "go/src/go.mod", "go 1.27\nmodule ( std )\n")
+	writeFixtureFile(t, repo, "go/test/bad.go", src)
+
+	got := collectRels(t, repo, Options{EnvSkipDirs: []string{}})
+	want := []string{
+		"internal/a/a.go",
+		"sdk/block/b.go",
+		"sdk/reordered/r.go",
+	}
+	if !slices.Equal(got, want) {
+		t.Fatalf("got %v, want %v", got, want)
+	}
 }

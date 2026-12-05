@@ -255,6 +255,25 @@ class NativeFuzzWorkflowTest(unittest.TestCase):
             finally:
                 os.chmod(src_mod, 0o600)
 
+    def test_unsearchable_subdirectory_does_not_crash_check_targets(self):
+        if os.name == "nt" or (hasattr(os, "geteuid") and os.geteuid() == 0):
+            self.skipTest("chmod 0 does not deny directory traversal on Windows or as root")
+        runner = load_runner()
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "go.mod").write_text("module example.com/project\n\ngo 1.26\n")
+            (root / "internal/a").mkdir(parents=True)
+            (root / "internal/a/a_test.go").write_text("package a\nfunc FuzzReal(f *testing.F) {}\n")
+            locked = root / "locked"
+            locked.mkdir()
+            (locked / "x_test.go").write_text("package locked\nfunc FuzzLocked(f *testing.F) {}\n")
+            os.chmod(locked, 0)
+            manifest = {"include": [{"package": "./internal/a", "target": "FuzzReal"}]}
+            try:
+                runner.check_targets(root, manifest)
+            finally:
+                os.chmod(locked, 0o700)
+
 
 if __name__ == "__main__":
     unittest.main()
