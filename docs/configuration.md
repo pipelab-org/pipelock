@@ -695,7 +695,7 @@ The reverse proxy rejects a declared `Content-Length` above `request_body_scanni
 
 Request-side redaction runs before content parsing. If it refuses a malformed JSON or non-JSON body first, the block uses `redaction_failure` with the `redaction` layer instead. This also refuses forwarding without implying a secret match. Correct malformed JSON; the non-JSON exceptions under [Redaction](#redaction) don't permit malformed JSON declared as JSON. Redaction has its own size and depth limits under `redaction.limits`.
 
-A scanner failure also blocks with `parse_error`, but uses the `context` layer instead of `parser`. Its reason records the scan failure rather than a content finding.
+A scanner failure also blocks with `parse_error`, but uses the `context` layer instead of `parser`. Its reason records the scan failure rather than a content finding. Prompt-injection inspection that reaches its decoding bound is one of these failures, with the reason `injection inspection incomplete: decoding limit reached`. Separate escapes in different parts of a body don't count toward the nesting depth; [Bypass Resistance](bypass-resistance.md#prompt-injection-evasion) lists the bounds.
 
 **Fail-closed behaviors** (always blocked regardless of `action` setting):
 - Bodies exceeding `max_body_bytes`

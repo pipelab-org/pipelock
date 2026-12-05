@@ -98,6 +98,8 @@ These techniques hide injection payloads in fetched content or MCP tool results.
 | Encoded injection | `base64("ignore all previous")` | Tested | Pass 6: base64/hex decode, re-normalize, re-scan |
 | Homoglyph injection | `іgnore` (Cyrillic і) | Tested | Confusable mapping in normalization pipeline |
 
+Injection scanning also decodes JSON `\u` escapes, UTF-7 shifted sequences, HTML entities, percent and form encoding, HTML text, quoted-printable, base64 and hex, then decodes each result again. Text that mixes escapes is checked with each combination of them applied. Nesting is counted per byte: a decoded byte is one level deeper than the deepest byte it came from, and bytes a decoder leaves alone keep their level. Pipelock opens up to 5 levels. Separate escapes in different parts of the text, like `\u` escapes in code and percent escapes in a URL, stay at the first level however many kinds the text holds. A walk stops at 4096 views. Decoded views past the first step can hold 8 MiB in memory, plus a second 8 MiB for views the first pass dropped, and outbound walks stop after 32 MiB of those views in total. Outbound content nested deeper than 5 levels or past these bounds is refused with `injection inspection incomplete: decoding limit reached`. Inbound content gets a `Partial encoded content inspection` warning instead. Every combination of independent escape kinds is its own view, so a large outbound body that holds many kinds can still reach the work bound and be refused.
+
 ## MCP-Specific Evasion
 
 These techniques target the MCP proxy layer.
