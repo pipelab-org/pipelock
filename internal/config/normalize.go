@@ -373,6 +373,9 @@ func (c *Config) ApplyDefaults() {
 	for i := range c.Taint.TrustedMCPServers {
 		c.Taint.TrustedMCPServers[i] = strings.TrimSpace(c.Taint.TrustedMCPServers[i])
 	}
+	for tool, class := range c.Taint.MCPToolClasses {
+		c.Taint.MCPToolClasses[tool] = strings.ToLower(strings.TrimSpace(class))
+	}
 	// Merge default response scanning patterns with user patterns.
 	// include_defaults (nil/true): defaults load first, user patterns override by name.
 	// include_defaults (false): only user patterns are used (full override).

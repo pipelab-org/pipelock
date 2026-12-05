@@ -140,8 +140,10 @@ func evaluateMCPTaskTaint(opts MCPProxyOpts, toolName, argsJSON string, action s
 		taintCfg.ProtectedPaths,
 		taintCfg.ElevatedPaths,
 		session.ClassificationOptions{
-			FailSafe:   taintCfg.FailSafeClassification,
-			HostileMCP: decision.Risk.Level >= session.TaintExternalHostile,
+			FailSafe:          taintCfg.FailSafeClassification,
+			HostileMCP:        decision.Risk.Level >= session.TaintExternalHostile,
+			ExternalMCPServer: opts.mcpActionExternal(),
+			MCPToolClasses:    taintCfg.MCPToolClasses,
 		},
 	)
 	decision.ActionClass = classified.Class

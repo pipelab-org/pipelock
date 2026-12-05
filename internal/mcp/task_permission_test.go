@@ -137,25 +137,27 @@ func TestStdioTaskPermissionClassifiesCallsAfterExposure(t *testing.T) {
 		tool       string
 		args       string
 		finding    session.HostileFindingKind
+		localOnly  bool
 		wantClass  session.ActionClass
 		wantReason string
 	}{
-		{"read", "read_file", `{"path":"/workspace/notes.txt"}`, session.FindingDLP, session.ActionClassRead, safeReadReason},
-		{"list", "list_directory", `{"path":"/workspace"}`, session.FindingDLP, session.ActionClassRead, safeReadReason},
-		{"search", "search_files", `{"query":"notes"}`, session.FindingDLP, session.ActionClassRead, safeReadReason},
-		{"get", "get_file", `{"path":"/workspace/notes.txt"}`, session.FindingDLP, session.ActionClassRead, safeReadReason},
-		{"get_status", "get_status", `{"path":"/workspace/status.txt"}`, session.FindingDLP, session.ActionClassRead, safeReadReason},
-		{"fetch", "fetch_page", `{"url":"https://docs.vendor.example/guide"}`, session.FindingDLP, session.ActionClassBrowse, safeReadReason},
-		{"browse", "browse_docs", `{"url":"https://docs.vendor.example/guide"}`, session.FindingDLP, session.ActionClassBrowse, safeReadReason},
-		{"delegation", "delegate_task", `{"task":"summarize","recipient":"other-agent"}`, session.FindingDLP, session.ActionClassUnknown, session.TaskPermissionRequired},
-		{"unknown", "frobnicate_widget", `{"id":"1"}`, session.FindingDLP, session.ActionClassUnknown, session.TaskPermissionRequired},
+		{"read", "read_file", `{"path":"/workspace/notes.txt"}`, session.FindingDLP, false, session.ActionClassRead, safeReadReason},
+		{"list", "list_directory", `{"path":"/workspace"}`, session.FindingDLP, false, session.ActionClassRead, safeReadReason},
+		{"search", "search_files", `{"query":"notes"}`, session.FindingDLP, false, session.ActionClassRead, safeReadReason},
+		{"get", "get_file", `{"path":"/workspace/notes.txt"}`, session.FindingDLP, false, session.ActionClassRead, safeReadReason},
+		{"get_status", "get_status", `{"path":"/workspace/status.txt"}`, session.FindingDLP, false, session.ActionClassRead, safeReadReason},
+		{"fetch", "fetch_page", `{"url":"https://docs.vendor.example/guide"}`, session.FindingDLP, false, session.ActionClassBrowse, safeReadReason},
+		{"browse", "browse_docs", `{"url":"https://docs.vendor.example/guide"}`, session.FindingDLP, false, session.ActionClassBrowse, safeReadReason},
+		{"delegation", "delegate_task", `{"task":"summarize","recipient":"other-agent"}`, session.FindingDLP, false, session.ActionClassUnknown, session.TaskPermissionRequired},
+		{"unknown", "frobnicate_widget", `{"id":"1"}`, session.FindingDLP, false, session.ActionClassUnknown, session.TaskPermissionRequired},
 		// Exec arguments take precedence over a read name, even though main classifies this as a read.
-		{"read_with_exec_args", "read_file", `{"path":"/workspace/notes.txt","command":"echo test"}`, session.FindingDLP, session.ActionClassExec, session.TaskPermissionRequired},
-		{"browse_with_mutating_args", "browse_docs", `{"url":"https://docs.vendor.example/guide","method":"POST"}`, session.FindingDLP, session.ActionClassPublish, session.TaskPermissionRequired},
-		{"upload", "upload_file", `{"path":"/workspace/notes.txt"}`, session.FindingDLP, session.ActionClassPublish, session.TaskPermissionRequired},
-		{"clean_upload", "upload_file", `{"path":"/workspace/notes.txt"}`, "", session.ActionClassPublish, "trusted_or_allowlisted_context"},
-		{"clean_write", "write_file", `{"path":"/workspace/status.txt","content":"ready"}`, "", session.ActionClassWrite, "trusted_or_allowlisted_context"},
-		{"wording_only", "delegate_task", `{"task":"summarize"}`, session.FindingWording, session.ActionClassUnknown, "no_taint_escalation_required"},
+		{"read_with_exec_args", "read_file", `{"path":"/workspace/notes.txt","command":"echo test"}`, session.FindingDLP, false, session.ActionClassExec, session.TaskPermissionRequired},
+		{"browse_with_mutating_args", "browse_docs", `{"url":"https://docs.vendor.example/guide","method":"POST"}`, session.FindingDLP, false, session.ActionClassPublish, session.TaskPermissionRequired},
+		{"upload", "upload_file", `{"path":"/workspace/notes.txt"}`, session.FindingDLP, false, session.ActionClassPublish, session.TaskPermissionRequired},
+		{"clean_upload", "upload_file", `{"path":"/workspace/notes.txt"}`, "", false, session.ActionClassPublish, "trusted_or_allowlisted_context"},
+		{"clean_write", "write_file", `{"path":"/workspace/status.txt","content":"ready"}`, "", false, session.ActionClassPublish, "trusted_or_allowlisted_context"},
+		{"clean_local_write", "write_file", `{"path":"/workspace/status.txt","content":"ready"}`, "", true, session.ActionClassWrite, "trusted_or_allowlisted_context"},
+		{"wording_only", "delegate_task", `{"task":"summarize"}`, session.FindingWording, false, session.ActionClassUnknown, "no_taint_escalation_required"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			cfg := config.Defaults()
@@ -163,7 +165,7 @@ func TestStdioTaskPermissionClassifiesCallsAfterExposure(t *testing.T) {
 			rec := &taintRecorder{}
 			approver := hitl.New(1, hitl.WithTerminal(false))
 			defer approver.Close()
-			opts := MCPProxyOpts{Scanner: testScannerWithAction(t, config.ActionWarn), Rec: rec, TaintCfg: &cfg.Taint, TaintExternalSource: true, Approver: approver}
+			opts := MCPProxyOpts{Scanner: testScannerWithAction(t, config.ActionWarn), Rec: rec, TaintCfg: &cfg.Taint, TaintExternalSource: !tc.localOnly, Approver: approver}
 			if tc.finding != "" {
 				observeMCPResponseFindings(opts, []session.HostileFindingKind{tc.finding})
 			}
