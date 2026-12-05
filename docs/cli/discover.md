@@ -18,6 +18,43 @@ pipelock discover --home /home/example --project /home/example/project
 | `unknown` | The entry has neither a command nor a URL. |
 | `protected_pipelock`, `protected_other` | Reserved for confirmed protection evidence. File-only discovery does not emit these statuses. |
 
+## Worked example: `unconfirmed` wrapper
+
+You can reproduce an `unconfirmed` result without launching any client or MCP server by creating a throwaway home directory with one wrapped Claude Code entry and pointing `discover` at it with `--home`. Use the same expanded absolute executable path in both the JSON `command` field and the `discover` invocation (otherwise discovery reports `unprotected`, and passing `'..."$(pwd)/pipelock"...'` inside single quotes would write the literal string instead of expanding it):
+
+```bash
+demo_home=$(mktemp -d)
+pipelock_bin="/usr/local/bin/pipelock"   # or "$(pwd)/pipelock" for a local make build
+printf '{"mcpServers":{"demo":{"command":"%s","args":["mcp","proxy","--","/bin/echo","hi"]}}}\n' "$pipelock_bin" > "$demo_home/.claude.json"
+"$pipelock_bin" discover --home "$demo_home"
+echo "exit: $?"
+```
+
+Trimmed output:
+
+```text
+Pipelock Discovery
+==================
+
+Configs found: 1
+  claude-code      /tmp/tmp.XXXXXX/.claude.json                       1 server(s)
+
+MCP Servers: 1 total
+  Protected (pipelock):  0
+  Protected (other):     0
+  Unprotected:           0
+  Unconfirmed:           1
+  Unknown:               0
+
+Servers needing attention:
+  [LOW   ] [claude-code     ] demo                 /usr/local/bin/pipelock mcp proxy -- /bin/echo hi
+           unconfirmed: Wrapper found in this file; whether the client actually launches it is unconfirmed.
+
+exit: 1
+```
+
+Even though the config file wraps `demo` with `/usr/local/bin/pipelock mcp proxy`, discovery marks it `unconfirmed` and exits `1` rather than reporting it as protected. Reading the config file shows what is configured there, not what the client actually launches at runtime (for example, project layers, profiles, or launch overrides can differ).
+
 Some entries previously reported as protected now report **unconfirmed**. This corrects the scope of the evidence: a wrapped home-level definition can differ from the server a client launches. Human output explains the limitation for each wrapped entry. JSON uses `protection_state: "unconfirmed"`, an `evidence` explanation, and the `summary.unconfirmed` count. Unconfirmed entries are excluded from protected counts. Assessment retains the status, gives it the same partial credit as `unknown`, and includes a finding asking for verification of the effective launch settings. Signed posture capsules include these entries in their existing `unknown` count, which reduces discovery cleanliness and fails strict policy.
 
 `--generate` suggests wrappers for unprotected entries. For unconfirmed entries, it explains that adding another wrapper cannot confirm the launch. It does not nest another wrapper around an existing one. Codex entries marked `enabled = false` remain listed and counted because another configuration layer can enable them.
