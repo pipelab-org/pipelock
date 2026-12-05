@@ -354,8 +354,12 @@ def should_skip_repo_dir(path: Path, env_skip_dirs: list[Path]) -> bool:
     # prune them before probing metadata so an external symlink cannot abort scans.
     if path.is_symlink():
         return True
-    if any(os.path.samefile(path, skip) for skip in env_skip_dirs):
-        return True
+    for skip in env_skip_dirs:
+        try:
+            if os.path.samefile(path, skip):
+                return True
+        except FileNotFoundError:
+            continue
     if _safe_is_file(path / "go.mod"):
         return True
     return _is_go_toolchain_root(path)

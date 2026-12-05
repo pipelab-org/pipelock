@@ -348,6 +348,16 @@ func TestWalkGoFilesErrors(t *testing.T) {
 		}
 	})
 
+	t.Run("invalid quoted module escape fails closed", func(t *testing.T) {
+		repo := t.TempDir()
+		writeFixtureFile(t, repo, "go.mod", "module example.com/project\n")
+		writeFixtureFile(t, repo, "sdk/sub/go.mod", `module "example.com/project/sdk/\q"`+"\n")
+		err := WalkGoFiles(repo, Options{EnvSkipDirs: []string{}}, func(GoFile) error { return nil })
+		if err == nil || !strings.Contains(err.Error(), "sdk/sub/go.mod") {
+			t.Fatalf("got %v, want an error naming sdk/sub/go.mod", err)
+		}
+	})
+
 	t.Run("go.mod without module directive fails closed", func(t *testing.T) {
 		repo := t.TempDir()
 		writeFixtureFile(t, repo, "go.mod", "module example.com/project\n\ngo 1.26\n")

@@ -707,6 +707,18 @@ class TestTestNameSplit(unittest.TestCase):
                 path.write_text(text, encoding="utf-8")
             self.assertEqual(ci_test_packages.go_tool_dirs(root), ({"lib"}, {"own"}))
 
+    def test_missing_env_dir_preserves_other_directory_checks(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            missing = root / "removed-cache"
+            cache = root / "cache"
+            project = root / "project"
+            cache.mkdir()
+            project.mkdir()
+            skips = [missing, cache]
+            self.assertFalse(ci_test_packages.should_skip_repo_dir(project, skips))
+            self.assertTrue(ci_test_packages.should_skip_repo_dir(cache, skips))
+
     def test_unreadable_toolchain_module_is_not_scanned(self) -> None:
         if os.name == "nt" or (hasattr(os, "geteuid") and os.geteuid() == 0):
             self.skipTest("chmod 0 does not deny file reads on Windows or as root")
