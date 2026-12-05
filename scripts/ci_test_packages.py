@@ -332,7 +332,7 @@ def _is_go_toolchain_root(path: Path) -> bool:
     return False
 
 
-def _go_env_skip_dirs() -> list[Path]:
+def go_env_skip_dirs() -> list[Path]:
     raw: list[str] = []
     for key in ("GOROOT", "GOMODCACHE", "GOCACHE", "GOTOOLDIR"):
         value = os.environ.get(key, "").strip()
@@ -346,9 +346,13 @@ def _go_env_skip_dirs() -> list[Path]:
     return [Path(item) for item in raw if _safe_is_dir(Path(item))]
 
 
-def _should_skip_repo_dir(path: Path, env_skip_dirs: list[Path]) -> bool:
+def should_skip_repo_dir(path: Path, env_skip_dirs: list[Path]) -> bool:
     name = path.name
     if name.startswith((".", "_")) or name in {"testdata", "vendor", "node_modules"}:
+        return True
+    # os.walk(..., followlinks=False) never descends into symlinked directories;
+    # prune them before probing metadata so an external symlink cannot abort scans.
+    if path.is_symlink():
         return True
     if any(os.path.samefile(path, skip) for skip in env_skip_dirs):
         return True
@@ -368,11 +372,11 @@ def go_tool_dirs(root: Path = ROOT) -> tuple[set[str], set[str]]:
     """
     library: set[str] = set()
     test: set[str] = set()
-    env_skip_dirs = _go_env_skip_dirs()
+    env_skip_dirs = go_env_skip_dirs()
     for directory, subdirs, files in os.walk(root):
         dir_path = Path(directory)
         subdirs[:] = sorted(
-            d for d in subdirs if not _should_skip_repo_dir(dir_path / d, env_skip_dirs)
+            d for d in subdirs if not should_skip_repo_dir(dir_path / d, env_skip_dirs)
         )
         for filename in files:
             if not filename.endswith(".go"):

@@ -287,6 +287,43 @@ func TestWalkGoFilesUnreadableModulePathFailsClosed(t *testing.T) {
 			t.Fatalf("got %v, want %v", got, want)
 		}
 	})
+
+	t.Run("unreadable VERSION under pkg/tool fails closed without another marker", func(t *testing.T) {
+		repo := t.TempDir()
+		writeFixtureFile(t, repo, "go.mod", "module example.com/project\n\ngo 1.26\n")
+		writeFixtureFile(t, repo, "internal/proxy/forward.go", "package proxy\n")
+		writeFixtureFile(t, repo, "go/pkg/tool/linux_amd64/compile", "")
+		writeUnreadable(t, repo, "go/VERSION", "go1.27.3\n")
+		writeFixtureFile(t, repo, "go/test/bad.go", broken)
+
+		err := WalkGoFiles(repo, Options{EnvSkipDirs: []string{}}, func(GoFile) error { return nil })
+		if err == nil || !strings.Contains(err.Error(), "go/VERSION") {
+			t.Fatalf("got err %v, want error naming go/VERSION", err)
+		}
+
+		// Adding bin/go identifies the toolchain so the walk excludes it cleanly.
+		writeFixtureFile(t, repo, "go/bin/go", "#!/bin/sh\n")
+		got := collectRels(t, repo, Options{EnvSkipDirs: []string{}})
+		want := []string{"internal/proxy/forward.go"}
+		if !slices.Equal(got, want) {
+			t.Fatalf("got %v, want %v", got, want)
+		}
+	})
+
+	t.Run("unreadable top-level go.mod inside toolchain skips when src/go.mod identifies std", func(t *testing.T) {
+		repo := t.TempDir()
+		writeFixtureFile(t, repo, "go.mod", "module example.com/project\n\ngo 1.26\n")
+		writeFixtureFile(t, repo, "internal/proxy/forward.go", "package proxy\n")
+		writeUnreadable(t, repo, "go/go.mod", "module stray\n")
+		writeFixtureFile(t, repo, "go/src/go.mod", "module std\n\ngo 1.27\n")
+		writeFixtureFile(t, repo, "go/test/bad.go", broken)
+
+		got := collectRels(t, repo, Options{EnvSkipDirs: []string{}})
+		want := []string{"internal/proxy/forward.go"}
+		if !slices.Equal(got, want) {
+			t.Fatalf("got %v, want %v", got, want)
+		}
+	})
 }
 
 func TestWalkGoFilesErrors(t *testing.T) {
@@ -336,6 +373,9 @@ func TestWalkGoFilesGoModDirectiveForms(t *testing.T) {
 	// Nested first-party sub-module using single-line block form and backticks.
 	writeFixtureFile(t, repo, "sdk/block/go.mod", "module (`example.com/project/sdk/block`)\n")
 	writeFixtureFile(t, repo, "sdk/block/b.go", src)
+	// Nested first-party sub-module with Go double-quoted escape sequence.
+	writeFixtureFile(t, repo, "sdk/escaped/go.mod", `module "example.com/project/sdk/\x65scaped"`+"\n")
+	writeFixtureFile(t, repo, "sdk/escaped/e.go", src)
 	// Go toolchain with go directive before module std.
 	writeFixtureFile(t, repo, "go/src/go.mod", "go 1.27\nmodule ( std )\n")
 	writeFixtureFile(t, repo, "go/test/bad.go", src)
@@ -344,9 +384,54 @@ func TestWalkGoFilesGoModDirectiveForms(t *testing.T) {
 	want := []string{
 		"internal/a/a.go",
 		"sdk/block/b.go",
+		"sdk/escaped/e.go",
 		"sdk/reordered/r.go",
 	}
 	if !slices.Equal(got, want) {
 		t.Fatalf("got %v, want %v", got, want)
 	}
+}
+
+func TestWalkGoFilesSymlinkedRootAndEscapingGoMod(t *testing.T) {
+	t.Run("symlinked repository root walks all files", func(t *testing.T) {
+		base := t.TempDir()
+		realRepo := filepath.Join(base, "real")
+		linkRepo := filepath.Join(base, "link")
+		writeFixtureFile(t, realRepo, "go.mod", "module example.com/project\n\ngo 1.26\n")
+		writeFixtureFile(t, realRepo, "internal/a/a.go", "package a\n")
+		if err := os.Symlink(realRepo, linkRepo); err != nil {
+			t.Skipf("symlink unsupported: %v", err)
+		}
+
+		var gotPaths []string
+		err := WalkGoFiles(linkRepo, Options{EnvSkipDirs: []string{}}, func(f GoFile) error {
+			if _, err := f.Read(); err != nil {
+				return err
+			}
+			gotPaths = append(gotPaths, f.Path)
+			return nil
+		})
+		if err != nil {
+			t.Fatalf("WalkGoFiles(symlink root): %v", err)
+		}
+		want := []string{filepath.Join(linkRepo, "internal", "a", "a.go")}
+		if !slices.Equal(gotPaths, want) {
+			t.Fatalf("got paths %v, want %v", gotPaths, want)
+		}
+	})
+
+	t.Run("escaping root go.mod symlink fails closed", func(t *testing.T) {
+		outside := t.TempDir()
+		writeFixtureFile(t, outside, "go.mod", "module example.com/outside\n\ngo 1.26\n")
+		repo := t.TempDir()
+		writeFixtureFile(t, repo, "internal/a/a.go", "package a\n")
+		if err := os.Symlink(filepath.Join(outside, "go.mod"), filepath.Join(repo, "go.mod")); err != nil {
+			t.Skipf("symlink unsupported: %v", err)
+		}
+
+		err := WalkGoFiles(repo, Options{EnvSkipDirs: []string{}}, func(GoFile) error { return nil })
+		if err == nil || !strings.Contains(err.Error(), "inspect go.mod") {
+			t.Fatalf("got err %v, want inspect go.mod error", err)
+		}
+	})
 }

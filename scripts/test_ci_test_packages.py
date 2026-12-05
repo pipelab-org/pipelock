@@ -753,6 +753,24 @@ class TestTestNameSplit(unittest.TestCase):
             finally:
                 os.chmod(locked, 0o700)
 
+    def test_symlinked_subdirectory_is_not_probed(self) -> None:
+        if os.name == "nt" or (hasattr(os, "geteuid") and os.geteuid() == 0):
+            self.skipTest("chmod 0 does not deny file reads on Windows or as root")
+        with tempfile.TemporaryDirectory() as outer, tempfile.TemporaryDirectory() as temp:
+            outside_mod = Path(outer) / "src" / "go.mod"
+            outside_mod.parent.mkdir(parents=True)
+            outside_mod.write_text("module std\n", encoding="utf-8")
+            os.chmod(outside_mod, 0)
+            root = Path(temp)
+            lib = root / "lib/run.go"
+            lib.parent.mkdir(parents=True)
+            lib.write_text('package lib\nimport "os/exec"\nfunc B() { _ = exec.Command("go", "build") }\n', encoding="utf-8")
+            os.symlink(outer, root / "linked")
+            try:
+                self.assertEqual(ci_test_packages.go_tool_dirs(root), ({"lib"}, set()))
+            finally:
+                os.chmod(outside_mod, 0o600)
+
     def test_test_files_that_start_other_programs_run_fresh(self) -> None:
         reads = ci_test_packages.runs_external_program
         # A program reading repository files outside the test process.

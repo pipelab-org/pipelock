@@ -23,6 +23,7 @@
 package testwalk
 
 import (
+	"errors"
 	"fmt"
 	"io/fs"
 	"os"
@@ -30,6 +31,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"syscall"
 )
 
 // GoFile describes one discovered Go source file inside the repository root.
@@ -68,7 +70,11 @@ type Options struct {
 // WalkGoFiles walks Go source files under root according to opts.
 func WalkGoFiles(root string, opts Options, fn func(GoFile) error) error {
 	cleanRoot := filepath.Clean(root)
-	walkRoot, err := os.OpenRoot(cleanRoot)
+	resolvedRoot, err := filepath.EvalSymlinks(cleanRoot)
+	if err != nil {
+		return fmt.Errorf("resolve repository root %s: %w", cleanRoot, err)
+	}
+	walkRoot, err := os.OpenRoot(resolvedRoot)
 	if err != nil {
 		return fmt.Errorf("open repository root %s: %w", cleanRoot, err)
 	}
@@ -84,11 +90,11 @@ func WalkGoFiles(root string, opts Options, fn func(GoFile) error) error {
 		return err
 	}
 
-	return filepath.WalkDir(cleanRoot, func(path string, entry fs.DirEntry, walkErr error) error {
+	return filepath.WalkDir(resolvedRoot, func(path string, entry fs.DirEntry, walkErr error) error {
 		if walkErr != nil {
 			return walkErr
 		}
-		relOS, err := filepath.Rel(cleanRoot, path)
+		relOS, err := filepath.Rel(resolvedRoot, path)
 		if err != nil {
 			return err
 		}
@@ -110,7 +116,7 @@ func WalkGoFiles(root string, opts Options, fn func(GoFile) error) error {
 			return nil
 		}
 		return fn(GoFile{
-			Path: path,
+			Path: filepath.Join(cleanRoot, relOS),
 			Rel:  rel,
 			Root: walkRoot,
 		})
@@ -182,12 +188,23 @@ func shouldSkipDir(
 			}
 		}
 	}
-	if isRegularFileInRoot(walkRoot, filepath.Join(relOS, "go.mod")) {
+	goModPath := filepath.Join(relOS, "go.mod")
+	hasGoMod, modStatErr := statRegularFileInRoot(walkRoot, goModPath)
+	if modStatErr != nil {
+		if tc, tcErr := isGoToolchainRoot(walkRoot, relOS); tcErr == nil && tc {
+			return true, nil
+		}
+		return false, modStatErr
+	}
+	if hasGoMod {
 		if opts.MainModuleOnly {
 			return true, nil
 		}
-		subModule, err := readModulePath(walkRoot, filepath.Join(relOS, "go.mod"))
+		subModule, err := readModulePath(walkRoot, goModPath)
 		if err != nil {
+			if tc, tcErr := isGoToolchainRoot(walkRoot, relOS); tcErr == nil && tc {
+				return true, nil
+			}
 			return false, err
 		}
 		if !isNestedFirstPartySubmodule(rootModule, rel, subModule) {
@@ -238,15 +255,19 @@ func toolchainFileMarkers(walkRoot *os.Root, relOS string) (bool, error) {
 }
 
 func readModulePath(walkRoot *os.Root, relOS string) (string, error) {
-	if !isRegularFileInRoot(walkRoot, relOS) {
+	ok, err := statRegularFileInRoot(walkRoot, relOS)
+	if err != nil {
+		return "", err
+	}
+	if !ok {
 		return "", nil
 	}
 	raw, err := walkRoot.ReadFile(relOS)
 	if err != nil {
 		return "", fmt.Errorf("read module path %s: %w", filepath.ToSlash(relOS), err)
 	}
-	mod, ok := parseModulePath(raw)
-	if !ok {
+	mod, found := parseModulePath(raw)
+	if !found {
 		return "", fmt.Errorf("missing module directive in %s", filepath.ToSlash(relOS))
 	}
 	return mod, nil
@@ -321,8 +342,15 @@ func parseModulePath(raw []byte) (string, bool) {
 }
 
 func unquoteGoModToken(tok string) string {
-	if len(tok) >= 2 && ((tok[0] == '"' && tok[len(tok)-1] == '"') || (tok[0] == '`' && tok[len(tok)-1] == '`')) {
+	if len(tok) >= 2 && tok[0] == '`' && tok[len(tok)-1] == '`' {
 		return tok[1 : len(tok)-1]
+	}
+	if len(tok) >= 2 && tok[0] == '"' && tok[len(tok)-1] == '"' {
+		mod, err := strconv.Unquote(tok)
+		if err != nil {
+			return ""
+		}
+		return mod
 	}
 	return tok
 }
@@ -348,7 +376,11 @@ func isMajorVersionNumber(s string) bool {
 }
 
 func isGoVersionFile(walkRoot *os.Root, relOS string) (bool, error) {
-	if !isRegularFileInRoot(walkRoot, relOS) {
+	ok, err := statRegularFileInRoot(walkRoot, relOS)
+	if err != nil {
+		return false, err
+	}
+	if !ok {
 		return false, nil
 	}
 	raw, err := walkRoot.ReadFile(relOS)
@@ -358,6 +390,17 @@ func isGoVersionFile(walkRoot *os.Root, relOS string) (bool, error) {
 	firstLine, _, _ := strings.Cut(string(raw), "\n")
 	firstLine = strings.TrimSpace(firstLine)
 	return strings.HasPrefix(firstLine, "go1.") || strings.HasPrefix(firstLine, "devel "), nil
+}
+
+func statRegularFileInRoot(walkRoot *os.Root, relOS string) (bool, error) {
+	info, err := walkRoot.Stat(relOS)
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) || errors.Is(err, syscall.ENOTDIR) {
+			return false, nil
+		}
+		return false, fmt.Errorf("inspect %s: %w", filepath.ToSlash(relOS), err)
+	}
+	return info.Mode().IsRegular(), nil
 }
 
 func isRegularFileInRoot(walkRoot *os.Root, relOS string) bool {

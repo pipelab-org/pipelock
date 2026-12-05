@@ -274,6 +274,26 @@ class NativeFuzzWorkflowTest(unittest.TestCase):
             finally:
                 os.chmod(locked, 0o700)
 
+    def test_symlinked_subdirectory_is_not_probed(self):
+        if os.name == "nt" or (hasattr(os, "geteuid") and os.geteuid() == 0):
+            self.skipTest("chmod 0 does not deny file reads on Windows or as root")
+        runner = load_runner()
+        with tempfile.TemporaryDirectory() as outer, tempfile.TemporaryDirectory() as directory:
+            outside_mod = Path(outer) / "src" / "go.mod"
+            outside_mod.parent.mkdir(parents=True)
+            outside_mod.write_text("module std\n")
+            os.chmod(outside_mod, 0)
+            root = Path(directory)
+            (root / "go.mod").write_text("module example.com/project\n\ngo 1.26\n")
+            (root / "internal/a").mkdir(parents=True)
+            (root / "internal/a/a_test.go").write_text("package a\nfunc FuzzReal(f *testing.F) {}\n")
+            os.symlink(outer, root / "linked")
+            manifest = {"include": [{"package": "./internal/a", "target": "FuzzReal"}]}
+            try:
+                runner.check_targets(root, manifest)
+            finally:
+                os.chmod(outside_mod, 0o600)
+
 
 if __name__ == "__main__":
     unittest.main()
