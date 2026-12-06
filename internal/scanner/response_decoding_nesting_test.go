@@ -580,6 +580,9 @@ func TestInjectionDecodeSpanAndNestingEdgeCases(t *testing.T) {
 				t.Fatalf("case %d fallback level = %d, want 3", i, got.level)
 			}
 		}
+		if got := deriveInjectionNestingFromSpans(10, parent, 10, []injectionDecodeSpan{{sourceStart: 0, sourceEnd: 1, viewStart: 0, viewEnd: 1}}, false); got.level != 3 {
+			t.Fatalf("unavailable spans fallback level = %d, want 3", got.level)
+		}
 		if got := deriveInjectionNestingFromExtract(10, parent, 4, -1, 5); got.level != 3 {
 			t.Fatalf("invalid extract range level = %d, want 3", got.level)
 		}
