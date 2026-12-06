@@ -12,12 +12,13 @@ import (
 // instead of independent whole-text copies. Inbound scans can retain sparse
 // substitutions against an earlier view. Decoders still see the exact text.
 type injectionDecodeQueue struct {
-	views    []storedInjectionView
-	flat     map[string]struct{}
-	packed   map[int]map[[32]byte][]int
-	lines    map[string]string
-	first    map[string]int
-	onDecode func(int)
+	views           []storedInjectionView
+	flat            map[string]struct{}
+	packed          map[int]map[[32]byte][]int
+	lines           map[string]string
+	first           map[string]int
+	onDecode        func(int)
+	onNestingDerive func(index, bytes int)
 }
 
 type storedInjectionView struct {
@@ -297,48 +298,142 @@ func (q *injectionDecodeQueue) add(stored storedInjectionView, view injectionDec
 	q.views = append(q.views, stored)
 }
 
+const injectionNestWorkMinStep = 256
+
+func (q *injectionDecodeQueue) viewLen(index int) int {
+	v := &q.views[index]
+	if v.lines != nil || v.edits != nil {
+		return v.size
+	}
+	return len(v.text)
+}
+
+func (q *injectionDecodeQueue) nestingStepWorkBytes(parentIndex, childIndex int) int {
+	childLen := q.viewLen(childIndex)
+	if q.views[childIndex].stepKind == injectionStepExtract {
+		return max(childLen, injectionNestWorkMinStep)
+	}
+	return max(q.viewLen(parentIndex), childLen, injectionNestWorkMinStep)
+}
+
+func (q *injectionDecodeQueue) canDeriveNesting(index, work, workLimit int) bool {
+	cur := index
+	total := 0
+	for cur != 0 && !q.views[cur].nestReady {
+		parentIdx := q.views[cur].lineage
+		total += q.nestingStepWorkBytes(parentIdx, cur)
+		if total > workLimit-work {
+			return false
+		}
+		cur = parentIdx
+	}
+	return true
+}
+
 // nesting returns the byte nesting levels of a view, derived on first use
 // from its lineage. Only views whose lineage reaches the depth cap need it.
 // Derived maps are cached in the queue only when their retained run slice fits
 // within the caller's remaining budget; otherwise they are recomputed on demand
-// so exact admission is preserved without exceeding the retained-memory cap.
-func (q *injectionDecodeQueue) nesting(index int, used *int, limit int) injectionNesting {
-	stored := &q.views[index]
-	if !stored.nestReady {
-		lineage := stored.lineage
-		parent := q.nesting(lineage, used, limit)
-		nesting := deriveInjectionNestingForView(q.decodeView(lineage).text, parent, q.decodeView(index))
+// within the caller's per-walk derivation work budget so exact admission is
+// preserved without exceeding retained memory or multiplying CPU.
+func (q *injectionDecodeQueue) nesting(index int, used *int, limit int, work *int, workLimit int) (injectionNesting, bool) {
+	if q.views[index].nestReady {
+		return q.views[index].nesting, true
+	}
+	var chain []int
+	cur := index
+	totalWork := 0
+	for cur != 0 && !q.views[cur].nestReady {
+		parentIdx := q.views[cur].lineage
+		totalWork += q.nestingStepWorkBytes(parentIdx, cur)
+		if work != nil && totalWork > workLimit-*work {
+			return injectionNesting{}, false
+		}
+		chain = append(chain, cur)
+		cur = parentIdx
+	}
+	nesting := q.views[cur].nesting
+	var prevText string
+	prevLoaded := false
+	for i := len(chain) - 1; i >= 0; i-- {
+		next := chain[i]
+		stepCost := q.nestingStepWorkBytes(cur, next)
+		if work != nil {
+			*work += stepCost
+		}
+		if q.onNestingDerive != nil {
+			q.onNestingDerive(next, stepCost)
+		}
+		if q.views[next].stepKind == injectionStepExtract {
+			stored := q.views[next]
+			nesting = deriveInjectionNestingFromExtract(q.viewLen(cur), nesting, q.viewLen(next), stored.sourceStart, stored.sourceEnd)
+			prevLoaded = false
+		} else {
+			if !prevLoaded {
+				prevText = q.decodeView(cur).text
+			}
+			view := q.decodeView(next)
+			nesting = deriveInjectionNestingForView(prevText, nesting, view)
+			prevText = view.text
+			prevLoaded = true
+		}
 		nesting.compact()
 		nestCost := nesting.retainedBytes()
-		stored = &q.views[index]
+		stored := &q.views[next]
 		if nestCost == 0 || (used != nil && nestCost <= limit-*used) {
 			if used != nil {
 				*used += nestCost
 			}
 			stored.nesting, stored.nestReady = nesting, true
 		}
-		return nesting
+		cur = next
 	}
-	return stored.nesting
+	return nesting, true
 }
 
 // exactNesting derives uncompressed per-byte nesting for index from its
 // nearest uncompressed ancestor so admission against responseDecodeMaxDepth
-// never refuses a view due to run compression.
-func (q *injectionDecodeQueue) exactNesting(index int) injectionNesting {
+// never refuses a view due to run compression, bounded by the walk's nesting
+// derivation work budget.
+func (q *injectionDecodeQueue) exactNesting(index int, work *int, workLimit int) (injectionNesting, bool) {
 	var chain []int
 	cur := index
+	totalWork := 0
 	for cur != 0 && (!q.views[cur].nestReady || q.views[cur].nesting.compressed) {
+		parentIdx := q.views[cur].lineage
+		totalWork += q.nestingStepWorkBytes(parentIdx, cur)
+		if work != nil && totalWork > workLimit-*work {
+			return injectionNesting{}, false
+		}
 		chain = append(chain, cur)
-		cur = q.views[cur].lineage
+		cur = parentIdx
 	}
 	exact := q.views[cur].nesting
-	prevText := q.decodeView(cur).text
+	var prevText string
+	prevLoaded := false
 	for i := len(chain) - 1; i >= 0; i-- {
 		next := chain[i]
-		view := q.decodeView(next)
-		exact = deriveInjectionNestingForViewExact(prevText, exact, view)
-		prevText = view.text
+		stepCost := q.nestingStepWorkBytes(cur, next)
+		if work != nil {
+			*work += stepCost
+		}
+		if q.onNestingDerive != nil {
+			q.onNestingDerive(next, stepCost)
+		}
+		if q.views[next].stepKind == injectionStepExtract {
+			stored := q.views[next]
+			exact = deriveInjectionNestingFromExtract(q.viewLen(cur), exact, q.viewLen(next), stored.sourceStart, stored.sourceEnd)
+			prevLoaded = false
+		} else {
+			if !prevLoaded {
+				prevText = q.decodeView(cur).text
+			}
+			view := q.decodeView(next)
+			exact = deriveInjectionNestingForViewExact(prevText, exact, view)
+			prevText = view.text
+			prevLoaded = true
+		}
+		cur = next
 	}
-	return exact
+	return exact, true
 }

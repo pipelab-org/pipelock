@@ -34,6 +34,13 @@ const outboundInjectionDecodeWorkBytes = 4 * maxDecodeTotalBytes
 // in addition to the existing retained-byte, depth and candidate limits.
 const inboundSparseInjectionDecodeBytes = 4 * maxDecodeTotalBytes
 
+// On-demand per-byte nesting derivation (for phase-1 ancestors, uncached maps
+// when the retained budget is full, and exact uncompressed rechecks) re-runs
+// decoder span attribution over parent text. Cap total derivation bytes per
+// walk so uncached or compressed lineages cannot multiply CPU past the decode
+// work bounds.
+const injectionNestingWorkBytes = 4 * maxDecodeTotalBytes
+
 // injectionHTMLTextLabel marks the one HTML extraction on a decode lineage.
 const injectionHTMLTextLabel = "html_text"
 
@@ -79,8 +86,10 @@ func (s *Scanner) scanAdditionalInjectionViewsWithProof(ctx context.Context, con
 
 type injectionWalkOptions struct {
 	outboundWorkLimit    int
+	nestingWorkLimit     int
 	rootProof            responseDeltaProof
 	includeLegacyCovered bool
+	onNestingDerive      func(index, bytes int)
 }
 
 func (s *Scanner) walkAdditionalInjectionViews(ctx context.Context, content, target string, suppress []config.SuppressEntry, result ResponseScanResult, options injectionWalkOptions) (out ResponseScanResult) {
@@ -195,10 +204,12 @@ func runInjectionWalk(ctx context.Context, content string, options injectionWalk
 	outbound, _ := ctx.Value(outboundInjectionContextKey{}).(bool)
 	queue := newInjectionDecodeQueue(content, outbound)
 	queue.views[0].proof = options.rootProof
+	queue.onNestingDerive = options.onNestingDerive
 	w := injectionWalk{
 		queue:                &queue,
 		outbound:             outbound,
 		workLimit:            options.outboundWorkLimit,
+		nestingWorkLimit:     options.nestingWorkLimit,
 		includeLegacyCovered: options.includeLegacyCovered,
 		visit:                visit,
 	}
@@ -232,14 +243,15 @@ type injectionWalk struct {
 	queue                *injectionDecodeQueue
 	outbound             bool
 	workLimit            int
+	nestingWorkLimit     int
 	includeLegacyCovered bool
 	visit                func(int, injectionDecodeView, injectionDecodeView, injectionDecodeAlignment, bool, *responseDeltaProof) bool
 	// used is the lineage-capped phase's retained-byte charge. extendedUsed
 	// is the second phase's own allowance. Both phases share expanded,
-	// sparseExpanded and the candidate count.
-	used, extendedUsed, expanded, sparseExpanded int
-	extended                                     bool
-	incomplete                                   bool
+	// sparseExpanded, nestingWork and the candidate count.
+	used, extendedUsed, expanded, sparseExpanded, nestingWork int
+	extended                                                  bool
+	incomplete                                                bool
 	// deferred holds unique parent head indices whose children the first phase
 	// dropped at the lineage cap or the retained-byte budget. Storing indices
 	// rather than decoded view strings keeps deferred memory bounded while
@@ -247,6 +259,17 @@ type injectionWalk struct {
 	// early stop in phase 1 preserves incompleteness.
 	deferred []injectionDeferredHead
 	pending  int
+}
+
+func (w *injectionWalk) nestingLimit() int {
+	limit := w.nestingWorkLimit
+	if limit <= 0 {
+		limit = injectionNestingWorkBytes
+	}
+	if w.outbound && w.workLimit > 0 && w.workLimit < limit {
+		return w.workLimit
+	}
+	return limit
 }
 
 type injectionDeferredHead struct {
@@ -278,10 +301,12 @@ func (w *injectionWalk) expand(ctx context.Context, start int, extended bool) (b
 }
 
 type injectionParentNesting struct {
-	nesting    injectionNesting
-	ready      bool
-	exact      injectionNesting
-	exactReady bool
+	nesting        injectionNesting
+	ready          bool
+	exhausted      bool
+	exact          injectionNesting
+	exactReady     bool
+	exactExhausted bool
 }
 
 // expandParent decodes one parent head once and admits each produced child.
@@ -300,7 +325,9 @@ func (w *injectionWalk) expandParent(head int, extended bool) (stopped, remainin
 	// A lineage within the cap needs no byte levels: no byte can be
 	// deeper than its lineage.
 	nested := extended && parent.depth >= responseDecodeMaxDepth
-	withSpans := nested && len(w.queue.views) < maxDecodeCandidates && (!w.outbound || w.expanded < w.workLimit)
+	withSpans := nested && len(w.queue.views) < maxDecodeCandidates &&
+		(!w.outbound || w.expanded < w.workLimit) &&
+		w.queue.canDeriveNesting(head, w.nestingWork, w.nestingLimit())
 	// The walk owns cancellation checks at its existing queue boundaries.
 	views, outcome := expandResponseDecodeStep(context.Background(), parent.text, responseDecodeStepOptions{
 		applied: parent.applied, additionalInjection: true, recoverQP: true, withSpans: withSpans,
@@ -369,14 +396,34 @@ func (w *injectionWalk) admit(head int, parent injectionDecodeView, nested bool,
 	var nesting injectionNesting
 	if nested {
 		if !parentNest.ready {
-			parentNest.nesting = queue.nesting(head, used, maxDecodeTotalBytes)
+			if parentNest.exhausted {
+				w.drop(head, false, reported)
+				return true
+			}
+			derived, ok := queue.nesting(head, used, maxDecodeTotalBytes, &w.nestingWork, w.nestingLimit())
+			if !ok {
+				parentNest.exhausted = true
+				w.drop(head, false, reported)
+				return true
+			}
+			parentNest.nesting = derived
 			parentNest.ready = true
 		}
 		nesting = deriveInjectionNestingForView(parent.text, parentNest.nesting, view)
 		level = nesting.level
 		if level > responseDecodeMaxDepth && parentNest.nesting.compressed {
 			if !parentNest.exactReady {
-				parentNest.exact = queue.exactNesting(head)
+				if parentNest.exactExhausted {
+					w.drop(head, false, reported)
+					return true
+				}
+				exactParent, ok := queue.exactNesting(head, &w.nestingWork, w.nestingLimit())
+				if !ok {
+					parentNest.exactExhausted = true
+					w.drop(head, false, reported)
+					return true
+				}
+				parentNest.exact = exactParent
 				parentNest.exactReady = true
 			}
 			exact := deriveInjectionNestingForViewExact(parent.text, parentNest.exact, view)
