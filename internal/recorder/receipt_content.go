@@ -80,6 +80,9 @@ func (r *Recorder) ScanReceiptContent(ctx context.Context, p *receiptcontent.Pro
 		}
 		if acquired {
 			defer func() { <-slots }()
+			if hold := r.contentScanHold.Load(); hold != nil {
+				(*hold)()
+			}
 		}
 		if err := ctx.Err(); err != nil {
 			return receiptcontent.Report{}, nil, errors.Join(scanner.ErrTextDLPIncomplete, err)

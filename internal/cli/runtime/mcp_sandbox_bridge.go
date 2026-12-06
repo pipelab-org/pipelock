@@ -257,7 +257,7 @@ func (b *mcpSandboxBridge) Close() error {
 	}
 	b.closeOnce.Do(func() {
 		if b.serveDone != nil {
-			ctx, cancel := context.WithTimeout(context.Background(), serverShutdownTimeout)
+			ctx, cancel := httpstream.DrainContext(serverShutdownTimeout, nil)
 			defer cancel()
 			if err := httpstream.DrainServer(ctx, b.server); err != nil {
 				b.closeErr = errors.Join(httpstream.ErrShutdownIncomplete, err)
