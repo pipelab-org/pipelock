@@ -48,13 +48,21 @@ class PreflightPlanTest(unittest.TestCase):
             text=True,
         ).stdout
 
-    def preflight(self, *args: str, **env: str) -> subprocess.CompletedProcess:
+    def _clean_env(self, **env: str) -> dict[str, str]:
         environment = os.environ.copy()
         environment.pop("PRE_COMMIT_TO_REF", None)
         environment.pop("PRE_COMMIT_LOCAL_BRANCH", None)
         environment.pop("PIPELOCK_PREFLIGHT_BASE", None)
         environment.update(env)
-        return subprocess.run([sys.executable, str(ROOT / "scripts/ci_preflight.py"), "--repo", str(self.repo), "--dry-run", *args], capture_output=True, text=True, env=environment)
+        return environment
+
+    def preflight(self, *args: str, **env: str) -> subprocess.CompletedProcess:
+        return subprocess.run(
+            [sys.executable, str(ROOT / "scripts/ci_preflight.py"), "--repo", str(self.repo), "--dry-run", *args],
+            capture_output=True,
+            text=True,
+            env=self._clean_env(**env),
+        )
 
     def test_pushed_ref_and_base(self) -> None:
         self._git("checkout", "-b", "feature")
@@ -65,6 +73,20 @@ class PreflightPlanTest(unittest.TestCase):
         matching = self.preflight("--base", self.base, PRE_COMMIT_TO_REF="matching")
         self.assertEqual(matching.returncode, 0, matching.stderr)
         self.assertIn("changed file(s)", matching.stdout)
+        # Staged or unstaged tracked edits differing from pushed HEAD must fail closed
+        # so uncommitted repairs cannot mask a broken commit being pushed.
+        (self.repo / "README.md").write_text("staged repair\n", encoding="utf-8")
+        self._git("add", "README.md")
+        staged_dirty = self.preflight("--base", self.base, PRE_COMMIT_TO_REF=feature)
+        self.assertEqual(staged_dirty.returncode, 1)
+        self.assertIn("uncommitted tracked changes", staged_dirty.stderr)
+        self.assertIn("README.md", staged_dirty.stderr)
+        self._git("reset", "--hard", "HEAD")
+        (self.repo / "README.md").write_text("unstaged edit\n", encoding="utf-8")
+        unstaged_dirty = self.preflight("--base", self.base, PRE_COMMIT_TO_REF=feature)
+        self.assertEqual(unstaged_dirty.returncode, 1)
+        self.assertIn("uncommitted tracked changes", unstaged_dirty.stderr)
+        self._git("checkout", "--", "README.md")
         contained = self.preflight("--base", self.base, PRE_COMMIT_TO_REF=self.base)
         self.assertEqual(contained.returncode, 0, contained.stderr)
         self.assertIn("already contained", contained.stdout)
@@ -368,7 +390,7 @@ class PreflightPlanTest(unittest.TestCase):
             sentinel = Path(fake_bin_dir) / "golangci-lint"
             sentinel.write_text("#!/bin/sh\nexit 99\n", encoding="utf-8")
             sentinel.chmod(0o755)
-            env = os.environ.copy()
+            env = self._clean_env()
             env["PATH"] = f"{fake_bin_dir}{os.pathsep}{env.get('PATH', '')}"
             result = subprocess.run(
                 [sys.executable, str(ROOT / "scripts/ci_preflight.py"), "--repo", str(self.repo), "--base", base, "--skip-race"],
@@ -480,6 +502,7 @@ class PreflightPlanTest(unittest.TestCase):
             [sys.executable, str(ROOT / "scripts" / "ci_preflight.py"), "--repo", str(self.repo), "--base", "refs/nonexistent", "--dry-run"],
             capture_output=True,
             text=True,
+            env=self._clean_env(),
         )
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("cannot resolve base", result.stderr)
@@ -612,6 +635,7 @@ class PreflightPlanTest(unittest.TestCase):
             [sys.executable, str(ROOT / "scripts" / "ci_preflight.py"), "--repo", str(self.repo), "--base", self.base, "--dry-run"],
             capture_output=True,
             text=True,
+            env=self._clean_env(),
         )
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("docs check: make docs-check", result.stdout)

@@ -48,7 +48,7 @@ pre-commit install
 pre-commit install --hook-type pre-push
 ```
 
-The pre-push hook checks `HEAD` against `origin/main` by default and runs `go-mod-tidy` when `go.mod` or `go.sum` changes. Fork contributors can set `PIPELOCK_PREFLIGHT_BASE=upstream/main`. The hook rejects a pushed ref that differs from `HEAD` and has commits ahead of the base; remote deletes and refs already contained in the base are allowed. Because `pre-commit` temporarily stashes unstaged tracked edits while running hooks, run `python3 scripts/ci_preflight.py` directly to check unstaged edits.
+The pre-push hook checks `HEAD` against `origin/main` by default and runs `go-mod-tidy` when `go.mod` or `go.sum` changes. Fork contributors can set `PIPELOCK_PREFLIGHT_BASE=upstream/main`. The hook rejects a pushed ref that differs from `HEAD` and has commits ahead of the base, as well as staged or uncommitted tracked edits that differ from `HEAD`, so preflight validates the exact commit being pushed; remote deletes and refs already contained in the base are allowed. Because `pre-commit` temporarily stashes unstaged tracked edits while running hooks, run `python3 scripts/ci_preflight.py` directly to check unstaged edits.
 
 Before committing, run `make preflight` (or `python3 scripts/ci_preflight.py --dry-run` to inspect the planned checks) to run diff-aware OSS and enterprise `go vet`, cross-target `go vet`, scoped `golangci-lint`, targeted `-race` tests, and policy checks against `origin/main`. You can also run the individual commands directly in both build modes. How much to run depends on the package.
 

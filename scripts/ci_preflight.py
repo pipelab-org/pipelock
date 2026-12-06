@@ -58,6 +58,22 @@ def check_pushed_ref(repo: Path, base_ref: str, pushed_ref: str) -> bool:
         raise ValueError(f"cannot resolve pushed ref {pushed_ref!r}") from exc
     head = _git(repo, "rev-parse", "--verify", "HEAD^{commit}").strip()
     if pushed == head:
+        dirty = sorted(
+            {
+                p
+                for p in (
+                    _git(repo, "diff", "--cached", "--name-only", "-z").split("\0")
+                    + _git(repo, "diff", "--name-only", "-z", "HEAD").split("\0")
+                )
+                if p
+            }
+        )
+        if dirty:
+            sample = ", ".join(dirty[:5]) + (", ..." if len(dirty) > 5 else "")
+            raise ValueError(
+                f"uncommitted tracked changes ({sample}) differ from pushed HEAD ({head[:10]}); "
+                "commit or revert/unstage them so preflight validates the exact commit being pushed"
+            )
         return False
     try:
         base = _git(repo, "rev-parse", "--verify", f"{base_ref}^{{commit}}").strip()
@@ -486,6 +502,8 @@ def main(argv: list[str] | None = None) -> int:
     for label, cmd, extra_env in steps:
         print(f"\n==> {label}", flush=True)
         env = os.environ.copy()
+        env.pop("PRE_COMMIT_TO_REF", None)
+        env.pop("PRE_COMMIT_LOCAL_BRANCH", None)
         env.update(extra_env)
         result = subprocess.run(cmd, cwd=repo, env=env)
         if result.returncode != 0:
