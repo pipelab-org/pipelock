@@ -95,6 +95,14 @@ func wholePathFileRule(rule *CompiledRule) bool {
 	return strings.ReplaceAll(rule.ArgPattern.String(), "(?:", "(") == strings.ReplaceAll(`(?i)(`+agentControlFilePathPattern+`)`, "(?:", "(")
 }
 
+// agentControlTreeRoot is an agent configuration or repository control
+// directory named as a whole path, as the command rule reads it (see
+// agentControlTreePattern): a file tool writing or moving .claude, or a
+// spelling that cleans to it such as .claude/settings.json/.., replaces the
+// whole tree. Names that only contain such a directory name (.claude.bak,
+// x.claude, ".claude draft") are other files.
+var agentControlTreeRoot = regexp.MustCompile(`(?i)` + agentControlTreePattern)
+
 var fileMoveValueToolName = regexp.MustCompile(`(?i)^(?:` + builtinToolNameAliasPrefix + `)?(?:` + fileMoveToolPattern + `)$`)
 
 // movePathValues returns the values of a move call whose arguments are a flat

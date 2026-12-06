@@ -410,6 +410,16 @@ func TestAgentControlFileToolWholePaths(t *testing.T) {
 		{"move_file", map[string]any{"source": "x", "destination": ".envrc/"}},
 		{"apply_patch", patch("Add File", ".envrc/")},
 		{"apply_patch", patch("Add File", ".claude/settings.json/.")},
+		// A protected directory itself, or a spelling that cleans to it,
+		// as the command rule reads a write of the whole tree.
+		{"write_file", map[string]any{"path": ".claude/settings.json/..", "content": "x"}},
+		{"write_file", map[string]any{"path": ".claude", "content": "x"}},
+		{"write_file", map[string]any{"path": "x/.git/", "content": "x"}},
+		{"write_file", map[string]any{"path": `C:\u\.cursor\mcp.json\..`, "content": "x"}},
+		{"write_file", map[string]any{"path": ".config/opencode/a/..", "content": "x"}},
+		{"move_file", map[string]any{"source": ".claude", "destination": "backup"}},
+		{"move_file", map[string]any{"source": "x", "destination": ".gemini/settings.json/.."}},
+		{"apply_patch", patch("Add File", ".codex/config.toml/..")},
 	}
 	unmatched := []call{
 		{"write_file", map[string]any{"path": ".envrc draft", "content": "x"}},
@@ -423,6 +433,16 @@ func TestAgentControlFileToolWholePaths(t *testing.T) {
 		{"write_file", map[string]any{"path": "x/.envrcfoo", "content": "x"}},
 		{"write_file", map[string]any{"path": ".envrc/../notes", "content": "x"}},
 		{"write_file", map[string]any{"path": ".envrc.bak/", "content": "x"}},
+		// Names that only contain a protected directory's name.
+		{"write_file", map[string]any{"path": ".claude draft", "content": "x"}},
+		{"write_file", map[string]any{"path": ".claudex", "content": "x"}},
+		{"write_file", map[string]any{"path": "x.claude", "content": "x"}},
+		{"write_file", map[string]any{"path": ".claude.bak", "content": "x"}},
+		{"write_file", map[string]any{"path": ".claude/settings.json/../notes.md", "content": "x"}},
+		{"write_file", map[string]any{"path": ".gitignore", "content": "x"}},
+		{"write_file", map[string]any{"path": ".github/workflows/ci.yml", "content": "x"}},
+		{"write_file", map[string]any{"path": ".config", "content": "x"}},
+		{"move_file", map[string]any{"source": ".claude.bak", "destination": "x"}},
 	}
 	for name, pc := range configs {
 		for _, c := range matched {

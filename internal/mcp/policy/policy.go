@@ -772,7 +772,7 @@ func (pc *Config) checkToolCallWithArgs(toolName string, argStrings []string, ra
 				pairIncomplete = true
 			}
 		} else if !argPatternMatched && wholeMode {
-			argPatternMatched = anyMatch(rule.ArgPattern, wholePaths)
+			argPatternMatched = anyMatch(rule.ArgPattern, wholePaths) || anyMatch(agentControlTreeRoot, wholePaths)
 			if !argPatternMatched && len(wholeOther) > 0 {
 				argPatternMatched, pairIncomplete = matchArgViews(rule.ArgPattern, wholeOther...)
 			}
