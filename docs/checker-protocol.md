@@ -37,6 +37,9 @@ Send `POST` to an operator-configured endpoint such as `https://api.vendor.examp
 
 Each part has a unique nonempty ID, role, representation label, and exact UTF-8 text. Empty text is valid. Extractors define and version their surface, transport, direction, role, and representation labels. They preserve original and decoded/normalized views as separate ordered parts; producing views is outside this package. `original_bytes` counts source bytes before extraction. `submitted_bytes` is the sum of UTF-8 text bytes across all parts, including extra views, and can exceed original bytes. Neither count measures tokens or proves completeness.
 
+For HTML fetches, article recovery can produce several distinct text views of the same response. The checker receives the delivered text, hidden text, and complete displaced views so it can evaluate wording across each original title and body. These views share the request byte budget, including any normalized representations. In fail-closed block mode, exceeding that budget blocks the fetch. Size the checker budget for the combined request.
+
+
 Assess each part independently. A part can be a separate extraction or an alternative view of the same content. Fragment reconstructions retain their synthetic newline boundaries and use `response_fragments/v1` or `response_fragment_decoded/v1`. Do not join independent parts.
 
 Completeness is mandatory: `complete` has no reason; `partial` requires a typed reason. Partial input never yields a complete benign assessment. Context is optional, with no implicit conversation history. Each value declares a name, value, origin, and trust label. `untrusted` is valid for any named origin; `authenticated` is accepted only with `origin: operator`. Tool output cannot assert authenticated intent. Callers establish provenance and redact credentials before submission; labels alone do not authenticate a source.
