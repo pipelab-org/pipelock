@@ -141,24 +141,6 @@ type AccessOracle struct {
 	Invoke     func(t *testing.T, args []string, out io.Writer, dir string, existingProbe bool) int
 }
 
-// BuildAccessBinary builds the actual CLI for probes that cannot share Go
-// process state with other tests.
-func BuildAccessBinary(t *testing.T, name string, enterprise bool) string {
-	t.Helper()
-	path := filepath.Join(t.TempDir(), name)
-	args := []string{"build", "-o", path}
-	if enterprise {
-		args = append(args, "-tags", "enterprise")
-	}
-	args = append(args, "./cmd/"+name)
-	cmd := exec.CommandContext(t.Context(), "go", args...) // #nosec G204 -- Go build of a known repository command.
-	cmd.Dir = accessRepoRoot(t)
-	if output, err := cmd.CombinedOutput(); err != nil {
-		t.Fatalf("build %s: %v\n%s", name, err, output)
-	}
-	return path
-}
-
 // ExecuteAccessBinary runs an isolated CLI probe without inheriting credentials
 // or the developer's installed integrations. No program receives input on stdin.
 func ExecuteAccessBinary(t *testing.T, binary string, args []string, out io.Writer, side string) int {

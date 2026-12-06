@@ -17,7 +17,7 @@ LDFLAGS := -ldflags "-s -w \
 	-X $(MODULE)/internal/rules.KeyringHex=$(RULES_KEYRING_HEX) \
 	-X $(MODULE)/internal/release.PublicKeyringHex=$(RELEASE_KEYRING_HEX)"
 
-.PHONY: all build build-verifier verify-examples test test-wasm-verifier bench bench-smoke bench-baseline bench-regression bench-egress bench-egress-long bench-egress-release lint test-stability-check clean docker install fmt vet tidy-check fuzz stats docs-check brand-assets brand-check source-header-check reproducible-build-check \
+.PHONY: all build build-verifier verify-examples test test-wasm-verifier bench bench-smoke bench-baseline bench-regression bench-egress bench-egress-long bench-egress-release lint preflight test-stability-check clean docker install fmt vet tidy-check fuzz stats docs-check brand-assets brand-check source-header-check reproducible-build-check \
 	test-runtime-critical test-replay-harness test-sharded test-sharded-enterprise release-audit runtime-policy-audit debt-check release-check hermes-e2e test-liveproof
 
 all: build
@@ -153,6 +153,9 @@ fmt: check-lint-version
 
 vet:
 	go vet ./...
+
+preflight:
+	python3 scripts/ci_preflight.py
 
 lint: check-lint-version vet
 	golangci-lint run ./...
