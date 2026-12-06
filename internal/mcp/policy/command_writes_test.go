@@ -1566,3 +1566,44 @@ func TestCommandWriteTargetsBraceStepClamp(t *testing.T) {
 		t.Run(cmd, func(t *testing.T) { assertShellBlockedBy(t, pc, cmd, ruleAgentControlCmd) })
 	}
 }
+
+// TestCommandWriteTargetsReceivingStdin checks which input a command reads
+// when it is both piped into and redirected: bash connects the pipe first and
+// then applies the command's own redirections, so a here-string, heredoc,
+// file or descriptor on the receiving command replaces the pipe. A
+// redirection inherited from an enclosing group does not.
+func TestCommandWriteTargetsReceivingStdin(t *testing.T) {
+	pc := credentialRelocationConfig(t)
+	pc.IncompleteAction = config.ActionBlock
+	for _, cmd := range []string{
+		`printf 'true' | bash <<< 'echo x > .envrc'`,
+		"printf 'true' | bash 0<<'EOF'\necho x > .envrc\nEOF",
+		`{ printf 'echo x > .envrc' | bash; } <<< true`,
+		`printf 'echo x > .envrc' | bash -s arg`,
+		`printf 'echo x > .envrc' | bash /dev/stdin`,
+		`xargs rm <<< .envrc`,
+		`printf x | xargs rm <<< .envrc`,
+	} {
+		t.Run("definite/"+cmd, func(t *testing.T) { assertShellBlockedCommandRule(t, pc, cmd) })
+	}
+	// Standard input from a file or descriptor the text does not show.
+	for _, cmd := range []string{
+		`printf 'echo x > .envrc' | bash < script.sh`,
+		`printf 'echo x > .envrc' | bash 0<&3`,
+		`printf 'echo x > .envrc' | bash 0>&3`,
+		`bash < script.sh`,
+		`{ bash; } < script.sh`,
+		`printf .envrc | xargs rm < list`,
+		`xargs rm < list`,
+	} {
+		t.Run("incomplete/"+cmd, func(t *testing.T) { assertShellIncompleteCommandRule(t, pc, cmd) })
+	}
+	// The piped text never reaches the shell, or the input is only read.
+	for _, cmd := range []string{
+		`printf 'echo x > .envrc' | bash <<< true`,
+		"printf 'echo x > .envrc' | bash <<'EOF'\ntrue\nEOF",
+		`xargs grep pat < list`,
+	} {
+		t.Run("allowed/"+cmd, func(t *testing.T) { assertShellUnmatched(t, pc, cmd) })
+	}
+}

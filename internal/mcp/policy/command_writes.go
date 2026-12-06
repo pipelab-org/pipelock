@@ -317,6 +317,10 @@ type cwWalker struct {
 	// stdin is the text a heredoc or here-string feeds the command being
 	// walked, nil when its standard input is a pipe, a file or inherited.
 	stdin *cwStdin
+	// stdinUnknown reports that the command's standard input was
+	// redirected from a file or descriptor whose contents the text does
+	// not show.
+	stdinUnknown bool
 	// homeOverflow reports a HOME assigned more values than the walker
 	// keeps, so home-relative targets cannot be resolved.
 	homeOverflow bool
@@ -721,11 +725,14 @@ func (w *cwWalker) walkStmt(stmt *syntax.Stmt, pipedFrom []cwWordVal, depth int)
 	if stmt.Cmd == nil {
 		return
 	}
-	savedStdin := w.stdin
+	savedStdin, savedUnknown := w.stdin, w.stdinUnknown
 	if in, ok := w.stdinOf(stmt.Redirs); ok {
-		w.stdin = in
+		// The statement's own redirection replaces a pipe into it: bash
+		// connects the pipeline first, then applies the redirections.
+		w.stdin, w.stdinUnknown = in, in == nil
+		pipedFrom = nil
 	}
-	defer func() { w.stdin = savedStdin }()
+	defer func() { w.stdin, w.stdinUnknown = savedStdin, savedUnknown }()
 	w.walkCommand(stmt.Cmd, pipedFrom, depth)
 }
 
@@ -736,6 +743,16 @@ func (w *cwWalker) stdinOf(redirs []*syntax.Redirect) (in *cwStdin, ok bool) {
 	for _, r := range redirs {
 		if r.N != nil && r.N.Value != "0" {
 			continue
+		}
+		if r.N != nil {
+			switch r.Op {
+			case syntax.Hdoc, syntax.DashHdoc, syntax.WordHdoc, syntax.RdrIn, syntax.RdrInOut, syntax.DplIn:
+			default:
+				// 0>file, 0>>file, 0>&N and similar replace standard
+				// input with a file or descriptor the text does not show.
+				in, ok = nil, true
+				continue
+			}
 		}
 		switch r.Op {
 		case syntax.Hdoc, syntax.DashHdoc:
@@ -1026,27 +1043,29 @@ func (w *cwWalker) walkBinaryCmd(bc *syntax.BinaryCmd, pipedFrom []cwWordVal, de
 				for _, arg := range ce.Args {
 					stageWords = append(stageWords, w.resolveWord(arg, depth)...)
 				}
-				savedStdin := w.stdin
+				savedStdin, savedUnknown := w.stdin, w.stdinUnknown
+				stagePiped := pipedFrom
 				if in, ok := w.stdinOf(bc.X.Redirs); ok {
-					w.stdin = in
+					w.stdin, w.stdinUnknown = in, in == nil
+					stagePiped = nil
 				}
-				w.commandWordsWithPipe(stageWords, pipedFrom, depth)
+				w.commandWordsWithPipe(stageWords, stagePiped, depth)
 				if w.stdin != nil && catPassesStdin(stageWords) {
 					// cat with a heredoc or here-string passes its text on, so
 					// the next stage reads it like echo's words.
 					stageWords = []cwWordVal{{val: "echo"}, {val: w.stdin.text}}
 				}
-				w.stdin = savedStdin
+				w.stdin, w.stdinUnknown = savedStdin, savedUnknown
 			} else {
 				w.walkStmt(bc.X, pipedFrom, depth)
 			}
 		}
 		w.cwd = saved
 		// The next stage reads the pipe, not the statement's standard input.
-		savedStdin := w.stdin
-		w.stdin = nil
+		savedStdin, savedUnknown := w.stdin, w.stdinUnknown
+		w.stdin, w.stdinUnknown = nil, false
 		w.walkStmt(bc.Y, stageWords, depth)
-		w.stdin = savedStdin
+		w.stdin, w.stdinUnknown = savedStdin, savedUnknown
 		w.cwd = saved
 	case syntax.AndStmt:
 		w.walkStmt(bc.X, pipedFrom, depth)
@@ -2692,7 +2711,12 @@ func (w *cwWalker) unwrapWords(wordVals []cwWordVal, pipedFrom []string, depth i
 	case "ip":
 		return w.unwrapIP(argVals, args)
 	case "xargs":
-		rest, fin := w.xargs(args, pipedFrom, depth)
+		input := pipedFrom
+		if len(input) == 0 && w.stdin != nil {
+			// A heredoc or here-string supplies xargs its input.
+			input = []string{"printf", "%s", w.stdin.text}
+		}
+		rest, fin := w.xargs(args, input, depth)
 		if fin {
 			w.markDynamicWriterArgs(argVals)
 			return nil, true
@@ -2761,8 +2785,10 @@ func (w *cwWalker) unwrapWords(wordVals []cwWordVal, pipedFrom []string, depth i
 			}
 			return nil, true
 		}
-		if len(pipedFrom) > 0 && len(plainOperands(args, "oO", []string{"rcfile", "init-file"})) == 0 {
-			// Commands piped into a shell's standard input.
+		if len(pipedFrom) > 0 && shellReadsStdin(args) {
+			// Commands piped into a shell's standard input. A redirection
+			// on the shell itself replaces the pipe (see walkStmt), so
+			// pipedFrom is empty then.
 			if literals, ok := pipedLiteralWords(pipedFrom); ok {
 				for _, lit := range literals {
 					w.script(lit, depth+1)
@@ -2777,6 +2803,11 @@ func (w *cwWalker) unwrapWords(wordVals []cwWordVal, pipedFrom []string, depth i
 			w.script(w.stdin.text, depth+1)
 			w.unknownWords(argVals)
 			return nil, true
+		}
+		if w.stdinUnknown && shellReadsStdin(args) {
+			// A shell reading its script from a file or descriptor the
+			// text does not show, as source does.
+			w.opaqueTargets = true
 		}
 		// A shell given a script file runs commands the text does not show.
 		w.partial = true
@@ -2826,13 +2857,26 @@ func (w *cwWalker) unwrapIP(argVals []cwWordVal, args []string) ([]cwWordVal, bo
 
 func (w *cwWalker) xargs(args, pipedFrom []string, depth int) ([]string, bool) {
 	opts, rest := readLeadingOptions(args, "ILnPsdEa", []string{"max-lines", "max-args", "max-procs", "max-chars", "delimiter", "arg-file", "process-slot-var"})
-	if len(rest) == 0 || len(pipedFrom) == 0 {
+	if len(rest) == 0 {
 		return rest, false
 	}
 	// Bare read-only utilities (e.g. `find ... | xargs grep pat`) do not write
 	// their piped operands.
 	targetName := cwCommandName(rest[0])
 	if readOnlyUtilities[targetName] && targetName != "find" {
+		return rest, false
+	}
+	if len(pipedFrom) == 0 {
+		argFile := false
+		for _, o := range opts {
+			argFile = argFile || o.name == "a" || o.name == "arg-file"
+		}
+		if w.stdinUnknown && !argFile {
+			// Operands read from a file or descriptor the text does not
+			// show: the command's targets are unknown.
+			w.partial = true
+			w.opaqueTargets = true
+		}
 		return rest, false
 	}
 	repl := ""
