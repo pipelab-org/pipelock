@@ -3,7 +3,10 @@
 
 package scanner
 
-import "sort"
+import (
+	"sort"
+	"unsafe"
+)
 
 // The injection walk applies each transform to a whole view. Ordinary text
 // holds independent escapes in different places: JSON \u escapes in code,
@@ -38,7 +41,26 @@ type injectionNesting struct {
 const (
 	injectionNestMinRuns    = 64
 	injectionNestBytesToRun = 128
+	injectionNestRunCost    = int(unsafe.Sizeof(injectionNestRun{}))
 )
+
+// compact trims excess slice capacity before a nesting map is retained in the
+// decode queue so retainedBytes reflects the exact backing array kept alive.
+func (n *injectionNesting) compact() {
+	if len(n.runs) == 0 {
+		n.runs = nil
+		return
+	}
+	if cap(n.runs) > len(n.runs) {
+		trimmed := make([]injectionNestRun, len(n.runs))
+		copy(trimmed, n.runs)
+		n.runs = trimmed
+	}
+}
+
+func (n injectionNesting) retainedBytes() int {
+	return cap(n.runs) * injectionNestRunCost
+}
 
 func uniformInjectionNesting(size, level int) injectionNesting {
 	if level == 0 || size == 0 {

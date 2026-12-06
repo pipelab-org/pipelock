@@ -299,14 +299,25 @@ func (q *injectionDecodeQueue) add(stored storedInjectionView, view injectionDec
 
 // nesting returns the byte nesting levels of a view, derived on first use
 // from its lineage. Only views whose lineage reaches the depth cap need it.
-func (q *injectionDecodeQueue) nesting(index int) injectionNesting {
+// Derived maps are cached in the queue only when their retained run slice fits
+// within the caller's remaining budget; otherwise they are recomputed on demand
+// so exact admission is preserved without exceeding the retained-memory cap.
+func (q *injectionDecodeQueue) nesting(index int, used *int, limit int) injectionNesting {
 	stored := &q.views[index]
 	if !stored.nestReady {
 		lineage := stored.lineage
-		parent := q.nesting(lineage)
+		parent := q.nesting(lineage, used, limit)
 		nesting := deriveInjectionNestingForView(q.decodeView(lineage).text, parent, q.decodeView(index))
+		nesting.compact()
+		nestCost := nesting.retainedBytes()
 		stored = &q.views[index]
-		stored.nesting, stored.nestReady = nesting, true
+		if nestCost == 0 || (used != nil && nestCost <= limit-*used) {
+			if used != nil {
+				*used += nestCost
+			}
+			stored.nesting, stored.nestReady = nesting, true
+		}
+		return nesting
 	}
 	return stored.nesting
 }

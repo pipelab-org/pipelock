@@ -361,11 +361,15 @@ func (w *injectionWalk) admit(head int, parent injectionDecodeView, nested bool,
 		w.drop(head, false, reported)
 		return true
 	}
+	used := &w.used
+	if w.extended {
+		used = &w.extendedUsed
+	}
 	level := parent.depth + 1
 	var nesting injectionNesting
 	if nested {
 		if !parentNest.ready {
-			parentNest.nesting = queue.nesting(head)
+			parentNest.nesting = queue.nesting(head, used, maxDecodeTotalBytes)
 			parentNest.ready = true
 		}
 		nesting = deriveInjectionNestingForView(parent.text, parentNest.nesting, view)
@@ -389,10 +393,6 @@ func (w *injectionWalk) admit(head int, parent injectionDecodeView, nested bool,
 	if level > responseDecodeMaxDepth {
 		w.drop(head, true, reported)
 		return true
-	}
-	used := &w.used
-	if w.extended {
-		used = &w.extendedUsed
 	}
 	remaining := maxDecodeTotalBytes
 	if charge {
@@ -451,7 +451,15 @@ func (w *injectionWalk) admit(head int, parent injectionDecodeView, nested bool,
 		view.applied = spanViewLabel(view.label, parent.applied)
 		view.label = spanViewLabel(view.label, parent.label)
 	}
-	stored.lineage, stored.nesting, stored.nestReady = head, nesting, nested
+	stored.lineage = head
+	if nested {
+		nesting.compact()
+		nestCost := nesting.retainedBytes()
+		if nestCost == 0 || (charge && nestCost <= remaining-cost) {
+			stored.nesting, stored.nestReady = nesting, true
+			cost += nestCost
+		}
+	}
 	queue.add(stored, view, digest)
 	if charge {
 		*used += cost
