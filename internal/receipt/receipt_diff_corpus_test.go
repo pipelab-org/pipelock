@@ -684,11 +684,16 @@ func (g *diffGen) maybePair(c *diffCase) {
 // diffCorpus is deterministic for (cfg, n): the generator never consults a
 // scanner, so two revisions produce byte-identical inputs.
 func diffCorpus(cfgName string, n int) []diffCase {
-	seed := map[string]uint64{diffCfgDefault: 11, diffCfgHealthcare: 23, diffCfgCustom: 37, diffCfgCustomNoKeyword: 41}[cfgName]
-	// PIPELOCK_RECEIPT_DIFF_SEED selects another corpus of the same shape;
 	// PIPELOCK_RECEIPT_DIFF_MIX=split keeps only split-value cases.
+	return diffCorpusMix(cfgName, n, os.Getenv("PIPELOCK_RECEIPT_DIFF_MIX") == "split")
+}
+
+// diffCorpusMix is diffCorpus with the mix passed in, so a test that needs the
+// full family mix does not depend on the environment.
+func diffCorpusMix(cfgName string, n int, splitOnly bool) []diffCase {
+	seed := map[string]uint64{diffCfgDefault: 11, diffCfgHealthcare: 23, diffCfgCustom: 37, diffCfgCustomNoKeyword: 41}[cfgName]
+	// PIPELOCK_RECEIPT_DIFF_SEED selects another corpus of the same shape.
 	offset, _ := strconv.ParseUint(os.Getenv("PIPELOCK_RECEIPT_DIFF_SEED"), 10, 64)
-	splitOnly := os.Getenv("PIPELOCK_RECEIPT_DIFF_MIX") == "split"
 	g := &diffGen{r: rand.New(rand.NewPCG(seed+offset*1000, 0x5eed)), cfg: cfgName} // #nosec G404 -- reproducible synthetic corpus.
 	cases := make([]diffCase, 0, n)
 	for i := range n {
@@ -839,8 +844,13 @@ func diffNextK(k int64, linear bool) int64 {
 // selector: a paired benign case is named "benign/pair", so excluding the
 // exact family "benign" would let it take a slot.
 func diffCancelCases(cfgName string, n int) []diffCase {
+	return diffSelectCancelCases(diffCorpus(cfgName, n*4), n)
+}
+
+// diffSelectCancelCases takes the first n split-value cases of corpus.
+func diffSelectCancelCases(corpus []diffCase, n int) []diffCase {
 	var out []diffCase
-	for _, c := range diffCorpus(cfgName, n*4) {
+	for _, c := range corpus {
 		if !strings.HasPrefix(c.family, "split/") {
 			continue
 		}
@@ -940,13 +950,16 @@ func TestDiffPlaceSplitKeepsEveryPiece(t *testing.T) {
 }
 
 // TestDiffCancelCasesAreSplitCases checks the selection: every chosen case is
-// a split-value case, including when the corpus holds paired benign cases.
+// a split-value case, including when the corpus holds paired benign cases. It
+// builds an explicit mixed corpus, so PIPELOCK_RECEIPT_DIFF_MIX does not
+// change what it checks.
 func TestDiffCancelCasesAreSplitCases(t *testing.T) {
 	t.Parallel()
 	for _, name := range []string{diffCfgDefault, diffCfgHealthcare, diffCfgCustomNoKeyword} {
 		const n = 40
+		corpus := diffCorpusMix(name, n*4, false)
 		var paired int
-		for _, c := range diffCorpus(name, n*4) {
+		for _, c := range corpus {
 			if c.family == "benign/pair" {
 				paired++
 			}
@@ -954,7 +967,7 @@ func TestDiffCancelCasesAreSplitCases(t *testing.T) {
 		if paired == 0 {
 			t.Fatalf("%s: corpus holds no paired benign case; the selection check would prove nothing", name)
 		}
-		got := diffCancelCases(name, n)
+		got := diffSelectCancelCases(corpus, n)
 		if len(got) != n {
 			t.Fatalf("%s: selected %d cases, want %d", name, len(got), n)
 		}

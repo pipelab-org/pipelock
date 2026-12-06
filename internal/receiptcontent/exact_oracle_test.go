@@ -732,10 +732,6 @@ func TestExactOracleCorpusA_ExistingFixtures(t *testing.T) {
 			// pooled scopes serve every scan, so stale state would carry into
 			// the next, uncanceled scan.
 			t.Run("mid-scan-cancel-shared-decodes-sweep", func(t *testing.T) {
-				sweepCached, err := NewCachedDetector(sc.ScanTextForReceiptDLP, DefaultCleanCacheEntries)
-				if err != nil {
-					t.Fatal(err)
-				}
 				half := func(enc string) *Projection {
 					m := baseMap(enc[:len(enc)/2])
 					m["f_target"] = enc[len(enc)/2:]
@@ -753,45 +749,128 @@ func TestExactOracleCorpusA_ExistingFixtures(t *testing.T) {
 					{name: "clean", proj: mustUnproven(baseMap("req-sweep-1"))},
 				}
 				const maxK = int64(100000) // far above any fixture's checkpoint count
-				var canceled int
-				for _, sw := range sweep {
-					wantRep, wantErr := Scan(t.Context(), sc.ScanTextForReceiptDLP, sw.proj)
-					if wantErr != nil {
-						t.Fatalf("%s: reference scan error: %v", sw.name, wantErr)
+				// detectorEntries counts calls into the real detector; inDetector
+				// counts those during which the countdown tripped, so the
+				// cancellation landed inside detector decode work rather than
+				// at a cache or projection check before it.
+				var detectorEntries, inDetector atomic.Int64
+				var cur atomic.Pointer[oracleCountdownContext]
+				counting := func(c context.Context, text string) scanner.TextDLPResult {
+					detectorEntries.Add(1)
+					cd := cur.Load()
+					live := cd != nil && cd.left.Load() >= 0
+					res := sc.ScanTextForReceiptDLP(c, text)
+					if live && cd.left.Load() < 0 {
+						inDetector.Add(1)
 					}
-					finished := false
-					for k := int64(0); k <= maxK; k++ {
-						cd := newOracleCountdownContext(k)
-						scanCtx, release := scanner.WithSharedDecodes(cd)
-						gotRep, gotErr := sweepCached.Scan(scanCtx, sw.proj)
-						release()
-						if cd.left.Load() < 0 {
-							canceled++
-							if !errors.Is(gotErr, scanner.ErrTextDLPIncomplete) {
-								// Cancel arrived after the last decision: the answer must be the full one.
-								assertExactOracleParity(t, fmt.Sprintf("%s k=%d canceled", sw.name, k), wantRep, wantErr, gotRep, gotErr)
+					return res
+				}
+				sweepCached, err := NewCachedDetector(counting, DefaultCleanCacheEntries)
+				if err != nil {
+					t.Fatal(err)
+				}
+				// A shared detector learns clean texts and tuples from its
+				// earlier attempts, so later ones skip detector work for a clean
+				// fixture; a fresh detector takes the cold path through every
+				// detector call on each attempt.
+				// A cold scan has thousands of checkpoints, and each attempt
+				// re-runs it, so the default run takes every checkpoint up to 32
+				// and then steps by a quarter of k. PIPELOCK_RECEIPT_EXHAUSTIVE
+				// takes every one up to 512 and then steps by a thirty-second
+				// of k. A shared detector's scan ends within a few dozen
+				// attempts, so it always takes every one.
+				nextK := func(mode string, k int64) int64 {
+					switch {
+					case mode == "shared":
+						return k + 1
+					case oracleExhaustive():
+						if k < 512 {
+							return k + 1
+						}
+						return k + k/32
+					case k < 32:
+						return k + 1
+					}
+					return k + k/4
+				}
+				for _, mode := range []string{"fresh", "shared"} {
+					var canceled, modeInDetector int
+					for _, sw := range sweep {
+						wantRep, wantErr := Scan(t.Context(), sc.ScanTextForReceiptDLP, sw.proj)
+						if wantErr != nil {
+							t.Fatalf("%s: reference scan error: %v", sw.name, wantErr)
+						}
+						finished := false
+						fixtureInDetector, attempt := 0, 0
+						for k := int64(0); k <= maxK; k = nextK(mode, k) {
+							cached := sweepCached
+							if mode == "fresh" {
+								cached, err = NewCachedDetector(counting, DefaultCleanCacheEntries)
+								if err != nil {
+									t.Fatal(err)
+								}
 							}
-						} else {
-							assertExactOracleParity(t, fmt.Sprintf("%s k=%d finished", sw.name, k), wantRep, wantErr, gotRep, gotErr)
-						}
+							cd := newOracleCountdownContext(k)
+							cur.Store(cd)
+							entriesBefore, inBefore := detectorEntries.Load(), inDetector.Load()
+							scanCtx, release := scanner.WithSharedDecodes(cd)
+							gotRep, gotErr := cached.Scan(scanCtx, sw.proj)
+							release()
+							tripped := cd.left.Load() < 0
+							if tripped {
+								// A cancellation counts as mid-scan once the scan
+								// has started detector work; k=0 stops at the
+								// first check, before any.
+								if detectorEntries.Load() > entriesBefore {
+									canceled++
+								}
+								if inDetector.Load() > inBefore {
+									modeInDetector++
+									fixtureInDetector++
+								}
+								if !errors.Is(gotErr, scanner.ErrTextDLPIncomplete) {
+									// Cancel arrived after the last decision: the answer must be the full one.
+									assertExactOracleParity(t, fmt.Sprintf("%s %s k=%d canceled", mode, sw.name, k), wantRep, wantErr, gotRep, gotErr)
+								}
+							} else {
+								assertExactOracleParity(t, fmt.Sprintf("%s %s k=%d finished", mode, sw.name, k), wantRep, wantErr, gotRep, gotErr)
+							}
 
-						nextCtx, nextRelease := scanner.WithSharedDecodes(t.Context())
-						nextRep, nextErr := sweepCached.Scan(nextCtx, sw.proj)
-						nextRelease()
-						assertExactOracleParity(t, fmt.Sprintf("%s after k=%d", sw.name, k), wantRep, wantErr, nextRep, nextErr)
-						if cd.left.Load() >= 0 {
-							finished = true
-							break // the scan finished before this checkpoint
+							// The detector that served the canceled scan must give
+							// the full answer next, as it carries whatever the
+							// canceled scan left behind.
+							// A fresh detector's follow-up is a full cold scan, so the
+							// default run takes it on every fourth attempt (the exhaustive
+							// run on every attempt up to 512); the shared detector's
+							// follow-up is cheap and runs every time.
+							cur.Store(nil)
+							attempt++
+							if mode == "shared" || (oracleExhaustive() && k < 512) || attempt%4 == 1 || !tripped {
+								nextCtx, nextRelease := scanner.WithSharedDecodes(t.Context())
+								nextRep, nextErr := cached.Scan(nextCtx, sw.proj)
+								nextRelease()
+								assertExactOracleParity(t, fmt.Sprintf("%s %s after k=%d", mode, sw.name, k), wantRep, wantErr, nextRep, nextErr)
+							}
+							if !tripped {
+								finished = true
+								break // the scan finished before this checkpoint
+							}
+						}
+						if !finished {
+							t.Fatalf("%s %s: scan still canceled at %d checkpoints", mode, sw.name, maxK)
+						}
+						if mode == "fresh" && fixtureInDetector == 0 {
+							t.Fatalf("fresh %s: no cancellation tripped inside a detector call; the cold sweep never reached decode work", sw.name)
 						}
 					}
-					if !finished {
-						t.Fatalf("%s: scan still canceled at %d checkpoints", sw.name, maxK)
+					if canceled == 0 {
+						t.Fatalf("%s: no scan was canceled after detector work started; the sweep checked nothing", mode)
 					}
+					if mode == "fresh" && modeInDetector == 0 {
+						t.Fatalf("%s: no cancellation tripped inside a detector call; the sweep never reached decode work", mode)
+					}
+					t.Logf("%s: %d cancellations after detector work started, %d inside a detector call", mode, canceled, modeInDetector)
 				}
-				if canceled == 0 {
-					t.Fatal("no scan was canceled mid-way; the sweep checked nothing")
-				}
-				t.Logf("%d mid-scan cancellations checked", canceled)
 			})
 		})
 	}
