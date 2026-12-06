@@ -37,9 +37,23 @@ func (w *outboundMatchWork) matcher(ctx context.Context) func(*compiledPattern, 
 		if ctx.Err() != nil {
 			return nil
 		}
+		if hasExternalTransferCompanions(pattern) {
+			if !responsePatternCanMatch(pattern, text) {
+				return nil
+			}
+			locations := responsePatternMatchLocationsWith(pattern, text, func(re *regexp.Regexp, captures bool) [][]int {
+				if ctx.Err() != nil {
+					return nil
+				}
+				return responseRegexpLocations(re, text, captures)
+			})
+			if ctx.Err() != nil {
+				return nil
+			}
+			return responseMatchesAt(pattern, text, locations)
+		}
 		if len(text) >= outboundMatchMinView && strings.Contains(text, "\n") &&
-			pattern.responseMemoRegexp != nil && pattern.responseMemoRegexp == pattern.re &&
-			!hasExternalTransferCompanions(pattern) {
+			pattern.responseMemoRegexp != nil && pattern.responseMemoRegexp == pattern.re {
 			if proof := w.regex(pattern.re); proof != nil && proof.provesEmpty(ctx, text) {
 				return nil
 			}

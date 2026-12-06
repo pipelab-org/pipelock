@@ -39,6 +39,7 @@ type responsePreFilter struct {
 // bytes in its memo. It shares the gate's derived text across pattern groups.
 type responsePreFilterView struct {
 	outboundMatch  func(*compiledPattern, string) []ResponseMatch
+	outboundErr    func() error
 	delta          *responseDeltaView
 	folded         string
 	literals       responseLiteralMemo

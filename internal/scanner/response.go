@@ -1172,7 +1172,7 @@ func matchPatternsPreFilteredWithMemo(pf *responsePreFilter, patterns []*compile
 		full := match
 		match = func(p *compiledPattern, text string) []ResponseMatch {
 			if plan, ok := pf.deltaWidths[p.re]; ok && p.responseMemoRegexp == p.re && !hasExternalTransferCompanions(p) {
-				if result, handled := delta.matchPlanned(p, text, plan); handled {
+				if result, handled := delta.matchPlannedCancel(p, text, plan, view.outboundErr); handled {
 					return result
 				}
 			}
@@ -1183,12 +1183,15 @@ func matchPatternsPreFilteredWithMemo(pf *responsePreFilter, patterns []*compile
 		fallback := match
 		match = func(p *compiledPattern, text string) []ResponseMatch {
 			if ranges, ok := chains.patternWindows(p); ok {
+				if view.outboundErr != nil && view.outboundErr() != nil {
+					return nil
+				}
 				if !responsePatternCanMatch(p, text) {
 					return nil
 				}
-				return responseMatchesAt(p, text, matchResponseChainWindows(p.re, text, ranges, view.positions, false))
+				return responseMatchesAt(p, text, matchResponseChainWindowsCancel(p.re, text, ranges, view.positions, false, view.outboundErr))
 			}
-			if hasExternalTransferCompanions(p) && responsePatternCanMatch(p, text) {
+			if view.outboundMatch == nil && hasExternalTransferCompanions(p) && responsePatternCanMatch(p, text) {
 				locations := responsePatternMatchLocationsWith(p, text, func(re *regexp.Regexp, captures bool) [][]int {
 					ranges, ok := chains[responseChainKey{p, re}]
 					if ok {
