@@ -434,11 +434,45 @@ func (g *Gate) joinReceiptTail(stall, limit time.Duration) error {
 		case <-progress:
 			stalled.Reset(stall)
 		case <-stalled.C:
+			// A handler may have finished as the timer fired, and select
+			// picks among ready cases at random.
+			select {
+			case <-progress:
+				stalled.Reset(stall)
+				continue
+			default:
+			}
+			if remaining = g.remaining(); remaining == 0 {
+				return nil
+			}
 			return fmt.Errorf("%d handlers still emitting receipts after %s, none finished in the last %s: %w", remaining, time.Since(start).Round(time.Millisecond), stall, context.DeadlineExceeded)
 		case <-deadline.C:
+			if remaining = g.remaining(); remaining == 0 {
+				return nil
+			}
 			return fmt.Errorf("%d handlers still emitting receipts at the %s limit: %w", remaining, limit, context.DeadlineExceeded)
 		}
 	}
+}
+
+// remaining reports the counted work still running.
+func (g *Gate) remaining() int {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.handlers + g.children
+}
+
+// closeAfterJoin lets net/http finish responses whose handlers have already
+// returned, such as the final chunk of a chunked body, which it writes after
+// ServeHTTP and so after the gate stops counting the handler. The wait is
+// bounded by one grace period; anything left is then force-closed.
+func closeAfterJoin(srv *http.Server, grace time.Duration) {
+	if grace > 0 {
+		ctx, cancel := context.WithTimeout(context.Background(), grace)
+		_ = srv.Shutdown(ctx)
+		cancel()
+	}
+	_ = srv.Close()
 }
 
 // settle records a failed drain and keeps every later drain of the same server
@@ -468,19 +502,20 @@ func drainOnce(ctx context.Context, gs GatedServer) error {
 		}
 	}
 	if errors.Is(err, context.DeadlineExceeded) {
+		grace, _ := ctx.Value(drainGraceKey{}).(time.Duration)
 		remaining, onlyTail := gs.Gate.drainStatus()
 		if remaining == 0 {
-			_ = gs.Server.Close()
+			closeAfterJoin(gs.Server, grace)
 			return nil
 		}
-		if grace, _ := ctx.Value(drainGraceKey{}).(time.Duration); grace > 0 && onlyTail {
+		if grace > 0 && onlyTail {
 			// The grace period bounds work that waits on a peer. These handlers
 			// wait on nothing: their responses are delivered and each has only
 			// its receipts left, so cutting them off would drop receipts the run
 			// already owes. Keep their connections, join them, and fail closed
 			// only if they stop making progress or exceed the limit.
 			if err = gs.Gate.joinReceiptTail(grace, receiptTailLimitGraces*grace); err == nil {
-				_ = gs.Server.Close()
+				closeAfterJoin(gs.Server, grace)
 				return nil
 			}
 		}

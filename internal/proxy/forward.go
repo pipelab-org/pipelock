@@ -2797,11 +2797,12 @@ func (p *Proxy) handleForwardHTTP(w http.ResponseWriter, r *http.Request) {
 					outcomeReason = receiptReasonSSEStreamCancelled
 				}
 			}
+			// The response is flushed, so only receipt work is left.
+			httpstream.BeginReceiptTail(r.Context())
 		}
 		if errors.Is(context.Cause(r.Context()), errAgentLicenseRevoked) {
 			outcomeReason = "license_revoked"
 		}
-		httpstream.BeginReceiptTail(r.Context())
 		p.emitOutcomeReceiptWithPattern(cfg, outcomeReceipt, receiptOutcomePattern(outcomeStatus, outcomeBytes, outcomeReason))
 		if aborted != nil {
 			panic(aborted)

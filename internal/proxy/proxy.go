@@ -6778,6 +6778,8 @@ func (p *Proxy) handleFetch(w http.ResponseWriter, r *http.Request) {
 			if flushErr != nil && outcomeReasonClaimsDelivery(outcomeReason, verdict) {
 				delivery.err = flushErr
 			}
+			// The response is flushed, so only receipt work is left.
+			httpstream.BeginReceiptTail(r.Context())
 		}
 		if delivery.err != nil && outcomeReasonClaimsDelivery(outcomeReason, verdict) {
 			verdict = config.ActionWarn
@@ -6789,7 +6791,6 @@ func (p *Proxy) handleFetch(w http.ResponseWriter, r *http.Request) {
 		// written to the client is a separate key so receipt consumers that
 		// read bytes= see the same unit before and after this field existed.
 		pattern := receiptOutcomePattern(outcomeStatus, capturedBytes, outcomeReason) + " delivered_bytes=" + strconv.FormatInt(delivery.bytes, 10)
-		httpstream.BeginReceiptTail(r.Context())
 		p.emitOutcomeReceiptWithPattern(cfg, opts, pattern)
 		if aborted != nil {
 			panic(aborted)

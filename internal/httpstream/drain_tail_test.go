@@ -6,8 +6,11 @@ package httpstream
 import (
 	"context"
 	"errors"
+	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -222,4 +225,86 @@ func (g *Gate) tailCount() int {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	return g.tail
+}
+
+// A join timer that fires after the last handler already finished must not
+// report a timeout. White-box: the handler count is already zero and the
+// progress channel closed when the stall timer fires.
+func TestJoinReceiptTailRechecksWorkWhenTimerFires(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		gate := &Gate{handlers: 1, tail: 1}
+		ref := &handlerRef{gate: gate, inTail: true}
+		errc := make(chan error, 1)
+		go func() { errc <- gate.joinReceiptTail(time.Second, 10*time.Second) }()
+		synctest.Wait() // join is parked on progress, stall and deadline
+		// Hold the lock across the stall instant, then finish the handler
+		// under that same lock (leaveHandler's body). The join's stall timer
+		// has fired by then, so whichever case it picks, it can only learn the
+		// work is done by rechecking it.
+		gate.mu.Lock()
+		<-time.After(time.Second) // virtual time inside synctest
+		runtime.Gosched()
+		ref.left = true
+		gate.handlers--
+		ref.inTail = false
+		gate.tail--
+		gate.workFinishedLocked()
+		gate.mu.Unlock()
+		if err := <-errc; err != nil {
+			t.Fatalf("join = %v, want success once the last handler finished", err)
+		}
+	})
+}
+
+// net/http writes a chunked body's final chunk and trailers after ServeHTTP
+// returns, which is after the gate stops counting the handler. A drain that
+// joined that handler must let the response finish before it closes the
+// connection, or the client sees a truncated body while shutdown reports
+// success.
+func TestDrainServerJoinedTailFinishesChunkedResponse(t *testing.T) {
+	const grace = 100 * time.Millisecond
+	for range 10 {
+		gate := &Gate{}
+		ctx, cancel := DrainContext(grace, nil)
+		started := make(chan struct{})
+		handler := gate.Wrap(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Trailer", "X-Receipt")
+			_, _ = io.WriteString(w, "delivered")
+			w.(http.Flusher).Flush()
+			BeginReceiptTail(r.Context())
+			close(started)
+			<-ctx.Done() // outlast the grace period, as a queued receipt scan does
+			w.Header().Set("X-Receipt", "done")
+		}))
+		ln, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		srv := &http.Server{Handler: handler, ReadHeaderTimeout: time.Second}
+		go func() { _ = srv.Serve(ln) }()
+
+		req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, "http://"+ln.Addr().String()+"/", nil)
+		if err != nil {
+			cancel()
+			t.Fatal(err)
+		}
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			cancel()
+			t.Fatal(err)
+		}
+		<-started
+		drained := make(chan error, 1)
+		go func() { drained <- DrainServer(ctx, GatedServer{Server: srv, Gate: gate}) }()
+		body, readErr := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		drainErr := <-drained
+		cancel()
+		if drainErr != nil {
+			t.Fatalf("drain = %v, want success", drainErr)
+		}
+		if readErr != nil || string(body) != "delivered" || resp.Trailer.Get("X-Receipt") != "done" {
+			t.Fatalf("response body %q trailer %q err %v, want the complete response", body, resp.Trailer.Get("X-Receipt"), readErr)
+		}
+	}
 }
