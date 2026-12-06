@@ -246,7 +246,7 @@ spec:
               memory: 32Mi
             limits:
               cpu: 200m
-              memory: 128Mi
+              memory: 256Mi
 
         # Your agent
         - name: agent
