@@ -194,7 +194,7 @@ func TestCommandWriteTargetsBashOracle(t *testing.T) {
 	}
 	// Feature probes: a case that needs an option the installed tool lacks
 	// is skipped, not failed as a fixture error.
-	xxdSupportsR := exec.CommandContext(t.Context(), "xxd", "-R", "never", os.DevNull).Run() == nil
+	xxdSupportsR := exec.CommandContext(t.Context(), "xxd", "-R", "never", "/dev/null").Run() == nil
 	gawkSupportsE := exec.CommandContext(t.Context(), "awk", "-e", "BEGIN{exit 0}").Run() == nil
 	sedVersion, _ := exec.CommandContext(t.Context(), "sed", "--version").Output()
 	gnuSed := strings.Contains(string(sedVersion), "GNU sed")
