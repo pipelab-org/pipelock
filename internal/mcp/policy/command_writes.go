@@ -1571,17 +1571,31 @@ func printSyntaxNode(n syntax.Node) string {
 	return b.String()
 }
 
-// settlePending marks words whose letter sequence left a \ or ` before a
-// part this reader has already unquoted, or before an expansion: what bash
-// reads there is not shown, so the word stands for files the text does not
-// name.
-func settlePending(words []cwWordVal) {
+// settlePending reads words whose letter sequence left a \ or ` before a
+// part this reader has already unquoted, or before an expansion. Bash scans
+// the expanded text again, so the \ can expose a quote or expansion the
+// text quoted, and the ` opens a command substitution: commands may run
+// that the text does not show, wherever the word is used, and the word
+// stands for files the text does not name.
+func (w *cwWalker) settlePending(words []cwWordVal) {
 	for i := range words {
 		if words[i].escNext || words[i].tickNext {
+			w.unseen()
 			words[i].dynamic, words[i].glob = true, true
 			words[i].escNext, words[i].tickNext = false, false
 		}
 	}
+}
+
+// braceEscapeExact reports literal text a letter sequence's \ can quote
+// without exposing anything: its first character is plain, or the text's
+// own \ quotes a character that is not $, `, a quote, \ or a line break,
+// so the pair only keeps that \ in the word.
+func braceEscapeExact(raw string) bool {
+	if !strings.HasPrefix(raw, `\`) {
+		return true
+	}
+	return len(raw) >= 2 && !strings.ContainsRune("$`'\"\\\n", rune(raw[1]))
 }
 
 // resolveWord walks all nested substitutions in word at the current w.cwd and
@@ -1624,12 +1638,14 @@ func (w *cwWalker) resolveWordIn(word *syntax.Word, depth int, whole bool) []cwW
 
 	flushGroup := func() {
 		if hasCur {
+			if !whole {
+				// The end of a brace alternative is not the end of the
+				// word: what follows it is not seen here.
+				w.settlePending(cur)
+			}
 			for i := range cur {
 				// At the end of the word bash removes a lone \ and keeps a
 				// lone ` as text.
-				if !whole && (cur[i].escNext || cur[i].tickNext) {
-					cur[i].dynamic, cur[i].glob = true, true
-				}
 				cur[i].escNext, cur[i].tickNext = false, false
 			}
 			groups = append(groups, cur)
@@ -1640,7 +1656,7 @@ func (w *cwWalker) resolveWordIn(word *syntax.Word, depth int, whole bool) []cwW
 
 	for _, part := range word.Parts {
 		if _, isLit := part.(*syntax.Lit); !isLit {
-			settlePending(cur)
+			w.settlePending(cur)
 		}
 		switch p := part.(type) {
 		case *syntax.Lit:
@@ -1649,16 +1665,18 @@ func (w *cwWalker) resolveWordIn(word *syntax.Word, depth int, whole bool) []cwW
 			for i := range cur {
 				val, isGlob := plain, plainGlob
 				switch {
-				case cur[i].escNext:
+				case cur[i].escNext && braceEscapeExact(p.Value):
 					// The sequence's \ quotes the first character of this
-					// text, as bash's quote removal reads them together.
+					// text, as bash's quote removal reads them together; the
+					// rest of the text keeps its own escapes.
 					val, isGlob = unescapeUnquotedLit(`\` + p.Value)
-				case cur[i].tickNext:
-					// An unclosed command substitution: bash reports an
-					// error instead of running the command.
-					cur[i].dynamic, cur[i].glob = true, true
+					cur[i].escNext = false
+				case cur[i].escNext || cur[i].tickNext:
+					// A \ that escapes this text's own \, exposing the
+					// character that one quoted, or a ` that opens a command
+					// substitution in this text.
+					w.settlePending(cur[i : i+1])
 				}
-				cur[i].escNext, cur[i].tickNext = false, false
 				cur[i].val += w.restore(val)
 				if isGlob {
 					cur[i].dynamic, cur[i].glob = true, true
@@ -1848,11 +1866,6 @@ func (w *cwWalker) expandBracePart(cur []cwWordVal, be *syntax.BraceExp, depth i
 				procSubst: base.procSubst || alt.procSubst,
 				escNext:   alt.escNext,
 				tickNext:  alt.tickNext,
-			}
-			if base.escNext || base.tickNext {
-				// A pending \ or ` before an alternative this reader has
-				// already unquoted: what bash reads there is not shown.
-				combined.dynamic, combined.glob = true, true
 			}
 			if len(base.possibleVals) > 0 || len(alt.possibleVals) > 0 {
 				combined.possibleVals = append(append([]string(nil), base.possibleVals...), alt.possibleVals...)
@@ -3200,16 +3213,17 @@ func (w *cwWalker) scriptNoPipe(s string, depth int) {
 }
 
 // shellInfoOnly reports a shell invocation that prints information and runs
-// no script: --version or --help before any operand.
+// no script: --version or --help among the leading long options, which bash
+// reads before any single-character option. The word after --rcfile or
+// --init-file is that option's file, not an option.
 func shellInfoOnly(args []string) bool {
-	for _, a := range args {
-		switch a {
-		case "--version", "--help":
+	for i := 0; i < len(args); i++ {
+		switch a := args[i]; {
+		case a == "--version", a == "--help":
 			return true
-		case "--":
-			return false
-		}
-		if !strings.HasPrefix(a, "-") && !strings.HasPrefix(a, "+") {
+		case a == "--rcfile", a == "--init-file":
+			i++
+		case a == "--" || !strings.HasPrefix(a, "--"):
 			return false
 		}
 	}
@@ -3368,6 +3382,9 @@ func findPipeOperands(producer []string) ([]string, bool) {
 		return nil, false
 	}
 	args := producer[1:]
+	// The paths find prints lie in the trees under its starting points, which
+	// the command is handed; a test such as -regex or -name '*.txt' only
+	// narrows them, as -type does.
 	for _, a := range args {
 		switch a {
 		case "-printf", "-fprintf", "-ls", "-fls", "-fprint", "-fprint0",

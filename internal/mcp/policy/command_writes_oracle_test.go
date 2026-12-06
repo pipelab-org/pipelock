@@ -350,6 +350,11 @@ func TestCommandWriteTargetsBashOracle(t *testing.T) {
 		{name: "brace-step-zero", cmd: `touch out{a..c..0}`},
 		{name: "brace-backslash-quotes-next", cmd: `touch out{A..z..3}c`},
 		{name: "brace-backslash-before-escape", cmd: `touch out{A..z..3}\c`},
+		// A sequence's \ before a quote: bash reads the quoted text again
+		// and runs its command substitution.
+		{name: "brace-backslash-exposes-quoted-cmdsubst", cmd: `echo x{A..z..3}'$(touch${IFS}out.txt)' >/dev/null`},
+		// The word after --rcfile is its file: the shell reads the pipe.
+		{name: "pipe-bash-rcfile-version", cmd: `printf 'touch out.txt' | bash --rcfile --version`},
 		{name: "brace-zero-padding", cmd: `touch out{01..03}`},
 		{name: "brace-negative-padding", cmd: `touch out{-01..1}`},
 		// Controls: standard input closed or empty, and a quoted heredoc

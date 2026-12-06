@@ -244,3 +244,42 @@ func TestCommandWriteTargetsUnwalkedNodesUnseen(t *testing.T) {
 		t.Errorf("unwalked command node: %+v", w)
 	}
 }
+
+// TestCommandWriteTargetsExposedByReadingAgain checks forms where bash runs
+// what the text quoted: a letter sequence's \ before a quote or an escape
+// makes bash read the quoted text again, a ` it yields opens a command
+// substitution, a word after --rcfile is that option's file so the shell
+// still reads its script from standard input, and a find stage whose output
+// is not only paths supplies operands the text does not show.
+func TestCommandWriteTargetsExposedByReadingAgain(t *testing.T) {
+	pc := credentialRelocationConfig(t)
+	pc.IncompleteAction = config.ActionBlock
+	for _, cmd := range []string{
+		`echo x{A..z..3}'$(touch${IFS}.envrc)'`,
+		`echo x{A..z..3}"$(echo hi)"`,
+		`echo x{A..z..31}touch${IFS}.envrc{A..z..31}`,
+		"echo x{A..z..3}\\`touch${IFS}.envrc\\`",
+		`echo x{A..z..3}\$HOME`,
+		`echo {a,x{A..z..3}}'$(touch${IFS}.envrc)'`,
+		// A find whose output is not only paths, into a command that
+		// writes.
+		`find . -printf '.envrc\n' | xargs rm`,
+		`find . -ls | xargs rm`,
+	} {
+		t.Run(cmd, func(t *testing.T) { assertShellIncompleteCommandRule(t, pc, cmd) })
+	}
+	for _, cmd := range []string{
+		`printf 'echo x > .envrc' | bash --rcfile --version`,
+		`printf 'echo x > .envrc' | bash --init-file --help`,
+		`find .claude -name settings.json | xargs rm`,
+	} {
+		t.Run(cmd, func(t *testing.T) { assertShellBlockedCommandRule(t, pc, cmd) })
+	}
+	for _, cmd := range []string{
+		`bash --norc --version`,
+		`bash --rcfile x --version`,
+		`touch .envr{A..z..3}\c`,
+	} {
+		t.Run(cmd, func(t *testing.T) { assertShellUnmatched(t, pc, cmd) })
+	}
+}
