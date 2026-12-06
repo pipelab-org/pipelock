@@ -2130,7 +2130,7 @@ const (
 	// command_change_targets, where each candidate is an individual extracted
 	// path rather than multi-word command text (so ".envrc draft" does not
 	// match ".envrc").
-	agentControlWriteTargetPattern = `(?:^|/)(?:\.claude/(?:settings(?:\.local)?\.json|hooks(?:/.*)?)|\.mcp\.json|\.cursor/mcp\.json|\.gemini/settings\.json|\.codex/config\.toml|\.config/opencode(?:/.*)?|\.envrc|\.git/hooks(?:/.*)?)$`
+	agentControlWriteTargetPattern = `(?:^|/)(?:\.claude/(?:settings(?:\.local)?\.json|hooks(?:/(?s:.*))?)|\.mcp\.json|\.cursor/mcp\.json|\.gemini/settings\.json|\.codex/config\.toml|\.config/opencode(?:/(?s:.*))?|\.envrc|\.git/hooks(?:/(?s:.*))?)$`
 	// agentControlTreePattern is an agent configuration or repository control
 	// directory itself as a command write target: named as a copy, move or link
 	// destination, or replaced, moved, removed or linked as a whole (a target

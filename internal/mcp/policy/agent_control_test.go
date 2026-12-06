@@ -5,6 +5,8 @@ package policy
 
 import (
 	"fmt"
+	"path/filepath"
+	"slices"
 	"testing"
 
 	"github.com/luckyPipewrench/pipelock/internal/config"
@@ -298,4 +300,50 @@ func definiteRuleMatch(v Verdict) bool {
 		}
 	}
 	return false
+}
+
+// TestAgentControlSubtreeNewlineNames checks that a file inside a protected
+// subtree whose quoted name holds a line break is still a protected write
+// target in the built-in rules and in every preset, while names that only
+// look like an exact protected file stay unmatched.
+func TestAgentControlSubtreeNewlineNames(t *testing.T) {
+	configs := map[string]*Config{"built-in": credentialRelocationConfig(t)}
+	for _, preset := range []string{"audit.yaml", "balanced.yaml", "claude-code.yaml", "cursor.yaml", "generic-agent.yaml", "hostile-model.yaml", "strict.yaml"} {
+		path, err := filepath.Abs(filepath.Join("..", "..", "..", "configs", preset))
+		if err != nil {
+			t.Fatal(err)
+		}
+		cfg, err := config.Load(path)
+		if err != nil {
+			t.Fatalf("load preset %s: %v", preset, err)
+		}
+		configs[preset] = New(cfg.MCPToolPolicy)
+	}
+	for name, pc := range configs {
+		for _, cmd := range []string{
+			"printf x > '.claude/hooks/a\nb'",
+			"printf x > '.git/hooks/pre-commit\nb'",
+			"printf x > '.config/opencode/a\nb'",
+			"cp payload $'.claude/hooks/a\\nb'",
+		} {
+			t.Run(name+"/protected/"+cmd, func(t *testing.T) {
+				v := toolCallVerdict(t, pc, "bash", map[string]any{"command": cmd})
+				if !slices.Contains(v.Rules, ruleAgentControlCmd) {
+					t.Errorf("%q: rules=%v incomplete=%v (want %q)", cmd, v.Rules, v.IncompleteRules, ruleAgentControlCmd)
+				}
+			})
+		}
+		for _, cmd := range []string{
+			"printf x > '.envrc\nb'",
+			"printf x > '.claude/settings.json\nb'",
+			"printf x > '.mcp.json\nb'",
+		} {
+			t.Run(name+"/look-alike/"+cmd, func(t *testing.T) {
+				v := toolCallVerdict(t, pc, "bash", map[string]any{"command": cmd})
+				if slices.Contains(v.Rules, ruleAgentControlCmd) || slices.Contains(v.IncompleteRules, ruleAgentControlCmd) {
+					t.Errorf("%q: rules=%v incomplete=%v (want no %q match)", cmd, v.Rules, v.IncompleteRules, ruleAgentControlCmd)
+				}
+			})
+		}
+	}
 }

@@ -520,7 +520,7 @@ mcp_tool_policy:
       action: block
     - name: "Agent Control File Write via Command"
       tool_pattern: '(?i)^(?:(?:mcp__[a-z0-9_-]+__|[a-z0-9_-]+[.:]))?(bash|shell|exec|run_command|execute|terminal|bash_exec|git)$'
-      arg_pattern: '(?i)((?:^|/)(?:\.claude/(?:settings(?:\.local)?\.json|hooks(?:/.*)?)|\.mcp\.json|\.cursor/mcp\.json|\.gemini/settings\.json|\.codex/config\.toml|\.config/opencode(?:/.*)?|\.envrc|\.git/hooks(?:/.*)?)$|(?:^|/)\.(?:claude|cursor|gemini|codex|config/opencode|git)/?$)'
+      arg_pattern: '(?i)((?:^|/)(?:\.claude/(?:settings(?:\.local)?\.json|hooks(?:/(?s:.*))?)|\.mcp\.json|\.cursor/mcp\.json|\.gemini/settings\.json|\.codex/config\.toml|\.config/opencode(?:/(?s:.*))?|\.envrc|\.git/hooks(?:/(?s:.*))?)$|(?:^|/)\.(?:claude|cursor|gemini|codex|config/opencode|git)/?$)'
       arg_source: command_change_targets
       action: block
     - name: "Protected Path Write via Command"
