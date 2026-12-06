@@ -154,11 +154,6 @@ func deriveInjectionNestingForView(parent string, nesting injectionNesting, view
 	return n
 }
 
-func deriveInjectionNestingForViewExact(parent string, nesting injectionNesting, view injectionDecodeView) injectionNesting {
-	n, _ := deriveInjectionNestingForViewWithBudget(parent, nesting, view, false, nil)
-	return n
-}
-
 // deriveInjectionNestingForViewWithBudget assigns per-byte nesting levels to
 // view while charging multi-pass span decoding rounds against budget. It
 // returns ok=false only when budget is exhausted, signaling the caller to mark
