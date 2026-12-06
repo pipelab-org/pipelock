@@ -100,14 +100,23 @@ func TestInjectionDecodePhraseAcrossIndependentClasses(t *testing.T) {
 	for _, mode := range []string{config.ActionBlock, config.ActionWarn} {
 		t.Run(mode, func(t *testing.T) {
 			sc := newNestingTestScanner(t, mode)
-			in := sc.ScanResponse(t.Context(), text)
-			if !hasPromptInjectionMatch(append(in.Matches, in.WarnedMatches...)) {
-				t.Fatalf("inbound missed the phrase: clean=%v incomplete=%v matches=%v warned=%v", in.Clean, in.InspectionIncomplete, in.Matches, in.WarnedMatches)
+			assertOutcome := func(side string, res ResponseScanResult) {
+				t.Helper()
+				if res.Failed() {
+					t.Fatalf("%s unexpected scan error: %q", side, res.ScanError)
+				}
+				if mode == config.ActionBlock {
+					if res.Clean || !hasPromptInjectionMatch(res.Matches) || len(res.WarnedMatches) != 0 {
+						t.Fatalf("%s block mode: clean=%v incomplete=%v matches=%v warned=%v", side, res.Clean, res.InspectionIncomplete, res.Matches, res.WarnedMatches)
+					}
+					return
+				}
+				if !res.Clean || len(res.Matches) != 0 || !hasPromptInjectionMatch(res.WarnedMatches) {
+					t.Fatalf("%s warn mode: clean=%v incomplete=%v matches=%v warned=%v", side, res.Clean, res.InspectionIncomplete, res.Matches, res.WarnedMatches)
+				}
 			}
-			out := sc.ScanResponseOutbound(WithOutboundInjectionWork(t.Context()), text)
-			if out.Failed() || !hasPromptInjectionMatch(append(out.Matches, out.WarnedMatches...)) {
-				t.Fatalf("outbound: err=%q matches=%v warned=%v", out.ScanError, out.Matches, out.WarnedMatches)
-			}
+			assertOutcome("inbound", sc.ScanResponse(t.Context(), text))
+			assertOutcome("outbound", sc.ScanResponseOutbound(WithOutboundInjectionWork(t.Context()), text))
 		})
 	}
 }

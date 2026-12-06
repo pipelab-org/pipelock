@@ -372,18 +372,56 @@ func TestReassemblyDelta_VirtualSegmentsExactParity(t *testing.T) {
 
 func TestReassemblyDelta_CancellationDoesNotStorePartialBase(t *testing.T) {
 	p := reassemblyMarkerPlan(t)
-	ctx, cancel := context.WithCancel(t.Context())
-	cancel()
-	memo := &decodingMemo{reassemblyPlan: p, scanCtx: ctx, scanStop: true}
-	body := generateMarkedProse(responseBodyContextCheckBytes+4096, false)
-	budget := &assembledBudget{memo: memo}
-	r := assembledNestedHexAdmitted(p, body, budget)
-	if !r.stopped || r.incomplete {
-		t.Fatalf("canceled nested hex should report stopped without incomplete: %+v", r)
-	}
-	if budget.delta != nil && len(budget.delta.nestedBases[textDLPAllPatterns]) != 0 {
-		t.Fatalf("canceled scan must not retain a partial base")
-	}
+	t.Run("before_projection", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		cancel()
+		memo := &decodingMemo{reassemblyPlan: p, scanCtx: ctx, scanStop: true}
+		body := generateMarkedProse(responseBodyContextCheckBytes+4096, false)
+		budget := &assembledBudget{memo: memo}
+		r := assembledNestedHexAdmitted(p, body, budget)
+		if !r.stopped || r.incomplete {
+			t.Fatalf("canceled nested hex should report stopped without incomplete: %+v", r)
+		}
+		if budget.delta != nil && len(budget.delta.nestedBases[textDLPAllPatterns]) != 0 {
+			t.Fatalf("canceled scan must not retain a partial base")
+		}
+	})
+	t.Run("after_base_construction", func(t *testing.T) {
+		body := strings.Repeat("a1b2c3d4", responseBodyContextCheckBytes)
+		// Measure how many stride checks occur during projection and hex view
+		// construction so cancellation triggers deterministically inside
+		// assembledNestedHexFull after base is allocated.
+		probeCtx := newDoneCounter(t, 0)
+		probeBudget := &assembledBudget{memo: &decodingMemo{reassemblyPlan: p, scanCtx: probeCtx, scanStop: true}}
+		nibbles, ok := assembledExtractSymbols(body, 0, probeBudget)
+		if !ok {
+			t.Fatalf("uncanceled projection stopped")
+		}
+		_ = assembledHexViews(body, probeBudget)
+		preBaseHits := probeCtx.hits
+
+		totalCtx := newDoneCounter(t, 0)
+		totalBudget := &assembledBudget{memo: &decodingMemo{reassemblyPlan: p, scanCtx: totalCtx, scanStop: true}}
+		if full := assembledNestedHexAdmitted(p, body, totalBudget); full.stopped || full.incomplete {
+			t.Fatalf("uncanceled nested hex failed: %+v", full)
+		}
+		if totalCtx.hits <= preBaseHits {
+			t.Fatalf("expected stride checks after base construction (pre=%d total=%d)", preBaseHits, totalCtx.hits)
+		}
+		if len(nibbles) < 2 {
+			t.Fatalf("expected hex nibbles")
+		}
+
+		stopCtx := newDoneCounter(t, preBaseHits+1)
+		budget := &assembledBudget{memo: &decodingMemo{reassemblyPlan: p, scanCtx: stopCtx, scanStop: true}}
+		r := assembledNestedHexAdmitted(p, body, budget)
+		if !r.stopped || r.incomplete {
+			t.Fatalf("canceled nested hex after base construction should report stopped without incomplete: %+v", r)
+		}
+		if budget.delta != nil && len(budget.delta.nestedBases[textDLPAllPatterns]) != 0 {
+			t.Fatalf("canceled scan must not retain a partial base")
+		}
+	})
 }
 
 func TestReassemblyDelta_TopLevelLayerBenignCueDoesNotExhaustBudget(t *testing.T) {
