@@ -87,6 +87,19 @@ class PreflightPlanTest(unittest.TestCase):
         self.assertEqual(unstaged_dirty.returncode, 1)
         self.assertIn("uncommitted tracked changes", unstaged_dirty.stderr)
         self._git("checkout", "--", "README.md")
+        # Untracked Go/module files can supply missing symbols during local Go checks
+        # without being pushed, so push-ref checks must fail closed on them; non-Go
+        # untracked files are still permitted.
+        (self.repo / "internal" / "small" / "untracked.go").write_text("package small\n", encoding="utf-8")
+        untracked_go = self.preflight("--base", self.base, PRE_COMMIT_TO_REF=feature)
+        self.assertEqual(untracked_go.returncode, 1)
+        self.assertIn("untracked Go/module file(s)", untracked_go.stderr)
+        self.assertIn("untracked.go", untracked_go.stderr)
+        (self.repo / "internal" / "small" / "untracked.go").unlink()
+        (self.repo / "scratch.txt").write_text("notes\n", encoding="utf-8")
+        untracked_non_go = self.preflight("--base", self.base, PRE_COMMIT_TO_REF=feature)
+        self.assertEqual(untracked_non_go.returncode, 0, untracked_non_go.stderr)
+        (self.repo / "scratch.txt").unlink()
         contained = self.preflight("--base", self.base, PRE_COMMIT_TO_REF=self.base)
         self.assertEqual(contained.returncode, 0, contained.stderr)
         self.assertIn("already contained", contained.stdout)
@@ -119,6 +132,114 @@ class PreflightPlanTest(unittest.TestCase):
         self.assertEqual(overridden.returncode, 0, overridden.stderr)
         empty = self.preflight(PIPELOCK_PREFLIGHT_BASE="")
         self.assertIn("origin/main", empty.stderr)
+
+    def test_real_multi_ref_git_push_hook(self) -> None:
+        """Prove a real multi-ref git push cannot quietly pass with a relevant ref unchecked."""
+        scripts_dir = self.repo / "scripts"
+        scripts_dir.mkdir(exist_ok=True)
+        for name in ("ci_preflight.py", "ci_test_packages.py", "git-pre-push.sh"):
+            shutil.copy2(ROOT / "scripts" / name, scripts_dir / name)
+        (scripts_dir / "git-pre-push.sh").chmod(0o755)
+        self._git("add", "scripts")
+        self._git("commit", "-m", "add preflight scripts")
+
+        with tempfile.TemporaryDirectory() as remote_tmp:
+            remote = Path(remote_tmp) / "origin.git"
+            subprocess.run(["git", "init", "--bare", str(remote)], check=True, capture_output=True)
+            self._git("remote", "add", "origin", str(remote))
+            self._git("push", "-u", "origin", "main")
+
+            hook_path = self.repo / ".git" / "hooks" / "pre-push"
+            shutil.copy2(scripts_dir / "git-pre-push.sh", hook_path)
+            hook_path.chmod(0o755)
+
+            self._git("checkout", "-b", "branch-a", "main")
+            (self.repo / "notes-a.txt").write_text("a\n", encoding="utf-8")
+            self._git("add", "notes-a.txt")
+            self._git("commit", "-m", "commit a")
+            sha_a = self._git("rev-parse", "HEAD").strip()
+
+            self._git("checkout", "-b", "branch-b", "main")
+            (self.repo / "notes-b.txt").write_text("b\n", encoding="utf-8")
+            self._git("add", "notes-b.txt")
+            self._git("commit", "-m", "commit b")
+            sha_b = self._git("rev-parse", "HEAD").strip()
+
+            def git_push(*args: str, **extra_env: str) -> subprocess.CompletedProcess[str]:
+                return subprocess.run(
+                    ["git", "-C", str(self.repo), "push", "origin", *args],
+                    capture_output=True,
+                    text=True,
+                    env=self._clean_env(**extra_env),
+                )
+
+            def remote_refs() -> str:
+                return subprocess.run(
+                    ["git", "--git-dir", str(remote), "show-ref"],
+                    check=True,
+                    capture_output=True,
+                    text=True,
+                ).stdout
+
+            # 1. Checked out on branch-a, pushing both branch-a and branch-b must fail closed.
+            self._git("checkout", "branch-a")
+            multi = git_push("branch-a", "branch-b")
+            self.assertNotEqual(multi.returncode, 0, multi.stdout + multi.stderr)
+            self.assertIn("multi-ref push", multi.stderr)
+            self.assertIn(sha_a[:10], multi.stderr)
+            self.assertIn(sha_b[:10], multi.stderr)
+            self.assertNotIn("refs/heads/branch-a", remote_refs())
+            self.assertNotIn("refs/heads/branch-b", remote_refs())
+
+            # 2. Checked out on main, pushing main + branch-b (first ref matches HEAD/base,
+            # second ref has unverified commits) must fail closed.
+            self._git("checkout", "main")
+            first_ok_second_bad = git_push("main", "branch-b")
+            self.assertNotEqual(first_ok_second_bad.returncode, 0, first_ok_second_bad.stdout + first_ok_second_bad.stderr)
+            self.assertIn(sha_b[:10], first_ok_second_bad.stderr)
+            self.assertNotIn("refs/heads/branch-b", remote_refs())
+
+            # 3. Untracked .go file while pushing checked-out branch-a must fail closed.
+            self._git("checkout", "branch-a")
+            untracked = self.repo / "internal" / "small" / "extra.go"
+            untracked.write_text("package small\n", encoding="utf-8")
+            dirty_go_push = git_push("branch-a")
+            self.assertNotEqual(dirty_go_push.returncode, 0, dirty_go_push.stdout + dirty_go_push.stderr)
+            self.assertIn("untracked Go/module file(s)", dirty_go_push.stderr)
+            self.assertNotIn("refs/heads/branch-a", remote_refs())
+            untracked.unlink()
+
+            # 4. Pushing main (already contained in origin/main) + branch-a (HEAD) + a tag
+            # pointing to the same HEAD commit succeeds because only HEAD is ahead of base.
+            self._git("tag", "-a", "tag-a", "-m", "tag for branch-a")
+            allowed = git_push("main", "branch-a", "tag-a")
+            self.assertEqual(allowed.returncode, 0, allowed.stdout + allowed.stderr)
+            refs = remote_refs()
+            self.assertIn("refs/heads/branch-a", refs)
+            self.assertIn("refs/tags/tag-a", refs)
+
+            # 5. Legacy hook mode (PRE_COMMIT_RUNNING_LEGACY=1) still rejects multi-ref pushes
+            # and exits 0 (--refs-only) on a clean single-ref HEAD push without duplicating steps.
+            legacy_multi = subprocess.run(
+                ["bash", str(scripts_dir / "git-pre-push.sh"), "origin", str(remote)],
+                input=f"refs/heads/branch-a {sha_a} refs/heads/branch-a {sha_a}\nrefs/heads/branch-b {sha_b} refs/heads/branch-b {'0' * 40}\n",
+                cwd=self.repo,
+                capture_output=True,
+                text=True,
+                env=self._clean_env(PRE_COMMIT_RUNNING_LEGACY="1"),
+            )
+            self.assertNotEqual(legacy_multi.returncode, 0)
+            self.assertIn("multi-ref push", legacy_multi.stderr)
+            legacy_single = subprocess.run(
+                ["bash", str(scripts_dir / "git-pre-push.sh"), "origin", str(remote)],
+                input=f"refs/heads/branch-a {sha_a} refs/heads/branch-a {sha_a}\n",
+                cwd=self.repo,
+                capture_output=True,
+                text=True,
+                env=self._clean_env(PRE_COMMIT_RUNNING_LEGACY="1"),
+            )
+            self.assertEqual(legacy_single.returncode, 0, legacy_single.stdout + legacy_single.stderr)
+            self.assertNotIn("changed file(s)", legacy_single.stdout)
 
     def test_portable_shell_policies(self) -> None:
         script = (ROOT / "scripts/check-python-pins.sh").read_text()

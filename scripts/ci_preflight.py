@@ -47,45 +47,133 @@ def base_error(base_ref: str) -> str:
             "(or 'git fetch upstream main'), pass --base <ref>, or set PIPELOCK_PREFLIGHT_BASE=<ref>")
 
 
-def check_pushed_ref(repo: Path, base_ref: str, pushed_ref: str) -> bool:
-    """Return True if there is nothing to check; reject unsafe or unknown refs."""
-    if len(pushed_ref) in (40, 64) and set(pushed_ref) == {"0"}:
+def _is_zero_oid(ref: str) -> bool:
+    return len(ref) in (40, 64) and set(ref) == {"0"}
+
+
+def _verify_head_clean_for_push(repo: Path, head: str) -> None:
+    dirty = sorted(
+        {
+            p
+            for p in (
+                _git(repo, "diff", "--cached", "--name-only", "-z").split("\0")
+                + _git(repo, "diff", "--name-only", "-z", "HEAD").split("\0")
+            )
+            if p
+        }
+    )
+    if dirty:
+        sample = ", ".join(dirty[:5]) + (", ..." if len(dirty) > 5 else "")
+        raise ValueError(
+            f"uncommitted tracked changes ({sample}) differ from pushed HEAD ({head[:10]}); "
+            "commit or revert/unstage them so preflight validates the exact commit being pushed"
+        )
+    untracked_go: list[str] = []
+    entries = _git(repo, "status", "--porcelain", "-z", "--untracked-files=all").split("\0")
+    i = 0
+    while i < len(entries):
+        entry = entries[i]
+        i += 1
+        if not entry:
+            continue
+        code, path = entry[:2], entry[3:]
+        if code == "??" and (path.endswith(".go") or Path(path).name in MODULE_FILES):
+            untracked_go.append(path)
+        if any(c in code for c in "RC") and i < len(entries):
+            i += 1
+    if untracked_go:
+        untracked_go.sort()
+        sample = ", ".join(untracked_go[:5]) + (", ..." if len(untracked_go) > 5 else "")
+        raise ValueError(
+            f"untracked Go/module file(s) ({sample}) can affect local Go checks without being pushed; "
+            "commit, remove, or move them aside before pushing"
+        )
+
+
+def parse_pre_push_stdin(text: str) -> list[tuple[str, str]]:
+    """Parse Git pre-push hook stdin lines into (local_ref, local_sha) pairs."""
+    refs: list[tuple[str, str]] = []
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line:
+            continue
+        parts = line.split()
+        if len(parts) < 4:
+            raise ValueError(f"malformed pre-push stdin line: {raw!r}")
+        refs.append((parts[0], parts[1]))
+    return refs
+
+
+def check_pushed_refs(repo: Path, base_ref: str, pushed_entries: list[tuple[str, str]]) -> bool:
+    """Validate every ref being pushed.
+
+    Return True if there is nothing ahead of base_ref to check (all deletes or
+    already contained in base_ref); return False if exactly HEAD's commit is
+    being pushed and the checkout is clean for Go/tracked checks; raise
+    ValueError otherwise.
+    """
+    if not pushed_entries:
+        print("ci_preflight: no refs being pushed; nothing to check")
+        return True
+
+    non_deletes = [(label, ref) for label, ref in pushed_entries if not _is_zero_oid(ref)]
+    if not non_deletes:
         print("ci_preflight: remote delete push; nothing to check")
         return True
-    try:
-        pushed = _git(repo, "rev-parse", "--verify", f"{pushed_ref}^{{commit}}").strip()
-    except subprocess.CalledProcessError as exc:
-        raise ValueError(f"cannot resolve pushed ref {pushed_ref!r}") from exc
+
     head = _git(repo, "rev-parse", "--verify", "HEAD^{commit}").strip()
-    if pushed == head:
-        dirty = sorted(
-            {
-                p
-                for p in (
-                    _git(repo, "diff", "--cached", "--name-only", "-z").split("\0")
-                    + _git(repo, "diff", "--name-only", "-z", "HEAD").split("\0")
-                )
-                if p
-            }
+    base: str | None = None
+    relevant_by_sha: dict[str, list[str]] = {}
+    contained_labels: list[str] = []
+
+    for label, ref in non_deletes:
+        try:
+            pushed = _git(repo, "rev-parse", "--verify", f"{ref}^{{commit}}").strip()
+        except subprocess.CalledProcessError as exc:
+            raise ValueError(f"cannot resolve pushed ref {label!r}") from exc
+        if base is None:
+            try:
+                base = _git(repo, "rev-parse", "--verify", f"{base_ref}^{{commit}}").strip()
+            except subprocess.CalledProcessError as exc:
+                raise ValueError(base_error(base_ref)) from exc
+        result = subprocess.run(
+            ["git", "-C", str(repo), "merge-base", "--is-ancestor", pushed, base],
+            capture_output=True,
         )
-        if dirty:
-            sample = ", ".join(dirty[:5]) + (", ..." if len(dirty) > 5 else "")
-            raise ValueError(
-                f"uncommitted tracked changes ({sample}) differ from pushed HEAD ({head[:10]}); "
-                "commit or revert/unstage them so preflight validates the exact commit being pushed"
-            )
-        return False
-    try:
-        base = _git(repo, "rev-parse", "--verify", f"{base_ref}^{{commit}}").strip()
-    except subprocess.CalledProcessError as exc:
-        raise ValueError(base_error(base_ref)) from exc
-    result = subprocess.run(["git", "-C", str(repo), "merge-base", "--is-ancestor", pushed, base], capture_output=True)
-    if result.returncode == 0:
-        print(f"ci_preflight: pushed ref {pushed_ref} ({pushed[:10]}) is already contained in {base_ref}; nothing to check")
+        if result.returncode == 0:
+            contained_labels.append(f"{label} ({pushed[:10]})")
+            continue
+        if result.returncode != 1:
+            raise ValueError(f"cannot determine whether pushed ref {label!r} is contained in {base_ref!r}")
+        relevant_by_sha.setdefault(pushed, []).append(label)
+
+    if not relevant_by_sha:
+        summary = ", ".join(contained_labels)
+        print(f"ci_preflight: pushed ref(s) {summary} already contained in {base_ref}; nothing to check")
         return True
-    if result.returncode != 1:
-        raise ValueError(f"cannot determine whether pushed ref {pushed_ref!r} is contained in {base_ref!r}")
-    raise ValueError(f"pushed ref {pushed_ref} ({pushed[:10]}) does not match checked-out HEAD ({head[:10]}); check out the ref being pushed so preflight validates the pushed commits")
+
+    if len(relevant_by_sha) == 1 and head in relevant_by_sha:
+        _verify_head_clean_for_push(repo, head)
+        return False
+
+    if len(relevant_by_sha) > 1:
+        described = ", ".join(f"{'/'.join(labels)} ({sha[:10]})" for sha, labels in relevant_by_sha.items())
+        raise ValueError(
+            f"multi-ref push includes {len(relevant_by_sha)} commits ahead of {base_ref} ({described}); "
+            "check out and push one ref at a time so preflight validates every pushed commit"
+        )
+
+    (pushed_sha, labels), = relevant_by_sha.items()
+    ref_desc = "/".join(labels)
+    raise ValueError(
+        f"pushed ref {ref_desc} ({pushed_sha[:10]}) does not match checked-out HEAD ({head[:10]}); "
+        "check out the ref being pushed so preflight validates the pushed commits"
+    )
+
+
+def check_pushed_ref(repo: Path, base_ref: str, pushed_ref: str) -> bool:
+    """Single-ref wrapper for pre-commit PRE_COMMIT_TO_REF/PRE_COMMIT_LOCAL_BRANCH."""
+    return check_pushed_refs(repo, base_ref, [(pushed_ref, pushed_ref)])
 
 
 def changed_files(repo: Path, base_ref: str) -> tuple[str, list[str]]:
@@ -460,13 +548,22 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--repo", type=Path, default=ROOT, help="repository root")
     parser.add_argument("--dry-run", action="store_true", help="print planned checks without running them")
     parser.add_argument("--skip-race", action="store_true", help="skip targeted -race test runs")
+    parser.add_argument("--pre-push", action="store_true", help="read Git pre-push ref lines from stdin and validate every pushed ref")
+    parser.add_argument("--refs-only", action="store_true", help="with --pre-push, validate pushed refs and cleanliness without running checks")
     args = parser.parse_args(argv)
 
     repo = args.repo.resolve()
     try:
-        pushed_ref = os.environ.get("PRE_COMMIT_TO_REF") or os.environ.get("PRE_COMMIT_LOCAL_BRANCH")
-        if pushed_ref and check_pushed_ref(repo, args.base, pushed_ref):
-            return 0
+        if args.pre_push:
+            entries = parse_pre_push_stdin(sys.stdin.read())
+            if check_pushed_refs(repo, args.base, entries):
+                return 0
+            if args.refs_only:
+                return 0
+        else:
+            pushed_ref = os.environ.get("PRE_COMMIT_TO_REF") or os.environ.get("PRE_COMMIT_LOCAL_BRANCH")
+            if pushed_ref and check_pushed_ref(repo, args.base, pushed_ref):
+                return 0
         merge_base, paths = changed_files(repo, args.base)
     except (ValueError, OSError, subprocess.CalledProcessError) as exc:
         print(f"ci_preflight: {exc}", file=sys.stderr)

@@ -45,10 +45,10 @@ Optionally install the local hooks:
 
 ```bash
 pre-commit install
-pre-commit install --hook-type pre-push
+install -m 0755 scripts/git-pre-push.sh "$(git rev-parse --git-path hooks/pre-push)"
 ```
 
-The pre-push hook checks `HEAD` against `origin/main` by default and runs `go-mod-tidy` when `go.mod` or `go.sum` changes. Fork contributors can set `PIPELOCK_PREFLIGHT_BASE=upstream/main`. The hook rejects a pushed ref that differs from `HEAD` and has commits ahead of the base, as well as staged or uncommitted tracked edits that differ from `HEAD`, so preflight validates the exact commit being pushed; remote deletes and refs already contained in the base are allowed. Because `pre-commit` temporarily stashes unstaged tracked edits while running hooks, run `python3 scripts/ci_preflight.py` directly to check unstaged edits.
+`scripts/git-pre-push.sh` runs `python3 scripts/ci_preflight.py --pre-push`, which inspects every ref Git sends on a push against `origin/main` (or `PIPELOCK_PREFLIGHT_BASE=upstream/main` on a fork). It rejects multi-ref pushes with multiple commits ahead of the base, non-`HEAD` refs ahead of the base, uncommitted tracked edits, and untracked `.go` or Go module files so local Go checks cannot pass on uncommitted code; remote deletes and refs already contained in the base are allowed. Other untracked non-Go files are not pushed and remain your responsibility. If you also run `pre-commit install --hook-type pre-push` after installing `scripts/git-pre-push.sh`, `pre-commit` preserves the script as `pre-push.legacy` for full multi-ref checks and adds `go-mod-tidy` on `go.mod`/`go.sum` changes plus push-time secret checks. If you install only `pre-commit install --hook-type pre-push`, note that `pre-commit` v4.x forwards only the first ref of a multi-ref push, so push one ref at a time (and run `python3 scripts/ci_preflight.py` directly when you want to check unstaged tracked edits that `pre-commit` temporarily stashes).
 
 Before committing, run `make preflight` (or `python3 scripts/ci_preflight.py --dry-run` to inspect the planned checks) to run diff-aware OSS and enterprise `go vet`, cross-target `go vet`, scoped `golangci-lint`, targeted `-race` tests, and policy checks against `origin/main`. You can also run the individual commands directly in both build modes. How much to run depends on the package.
 
