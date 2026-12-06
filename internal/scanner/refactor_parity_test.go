@@ -10,6 +10,7 @@ import (
 	"math/rand/v2"
 	"net/url"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 
@@ -196,12 +197,20 @@ func TestCanonQueryValueShortSkipPreservesTextAncestryNearBudget(t *testing.T) {
 	memo.receiptCards = true
 
 	matches := sc.textURLCardMatches(t.Context(), rawURL, memo)
+	if HasInspectionLimit(matches) {
+		t.Fatalf("textURLCardMatches already reports an inspection limit, so finalization would prove nothing: %+v", matches)
+	}
 	res := finishAssembled(TextDLPResult{Clean: len(matches) == 0, Matches: matches}, memo)
 	if memo.urlCardDecodes == nil {
 		t.Fatal("expected urlCardDecodes to be initialized")
 	}
 	if kind, ok := memo.urlCardDecodes.viewKind(inner); !ok || kind != assembledTextView {
 		t.Fatalf("urlCardDecodes viewKind(%q) = (%d, %v), want (%d, true)", inner, kind, ok, assembledTextView)
+	}
+	// Clean is false for any enforcing finding, so it cannot show the limit was
+	// enforced: finalization must add the uninspectable-content refusal itself.
+	if !slices.ContainsFunc(res.Matches, func(m TextDLPMatch) bool { return m.PatternName == UninspectableEncodedContentPattern }) {
+		t.Fatalf("near-budget urlCardDecodes scan did not report %q: %+v", UninspectableEncodedContentPattern, res.Matches)
 	}
 	if res.Clean || allowance.used != maxDecodeTotalBytes {
 		t.Fatalf("near-budget urlCardDecodes scan returned clean=%v used=%d, want fail-closed at %d", res.Clean, allowance.used, maxDecodeTotalBytes)

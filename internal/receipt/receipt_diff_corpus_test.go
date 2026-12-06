@@ -435,8 +435,29 @@ const (
 	slotCount
 )
 
-// placeSplit puts pieces into distinct producer fields of o.
-func (g *diffGen) placeSplit(o *EmitOpts, pieces []string, hexHosts bool) {
+// diffScalarSlot reports whether a slot holds one value, so a second piece
+// placed there would replace the first. Source, match-reason and policy-source
+// slots allocate a new entry for every piece and stay reusable.
+func diffScalarSlot(s diffSlot) bool {
+	switch s {
+	case slotAgent, slotRequestID, slotTaskLabel, slotRuleID, slotPattern, slotSeverity:
+		return true
+	}
+	return false
+}
+
+// diffReusableSlots are the slots a piece falls back to when its first pick is
+// a scalar slot that already holds another piece.
+var diffReusableSlots = []diffSlot{slotSourceHost, slotSourcePath, slotSourceQuery, slotMatchReason, slotPolicySource}
+
+// placeSplit puts pieces into distinct producer fields of o. Scalar slots are
+// drawn without replacement, and the caller's reserved slots, which it fills
+// itself afterwards, are never drawn, so every piece reaches the emitter.
+func (g *diffGen) placeSplit(o *EmitOpts, pieces []string, hexHosts bool, reserved ...diffSlot) {
+	taken := make(map[diffSlot]bool, len(pieces)+len(reserved))
+	for _, s := range reserved {
+		taken[s] = true
+	}
 	wrap := func(p string) string {
 		switch g.r.IntN(12) {
 		case 0:
@@ -446,13 +467,20 @@ func (g *diffGen) placeSplit(o *EmitOpts, pieces []string, hexHosts bool) {
 		}
 		return p
 	}
-	usedSrc := 0
+	// nextSource hands each piece its own source entry: an existing one no
+	// earlier piece claimed, or a new one.
+	claimed := map[int]bool{}
 	nextSource := func() int {
-		if usedSrc < len(o.RecentTaintSources) && g.r.IntN(2) == 0 {
-			usedSrc++
-			return usedSrc - 1
+		if g.r.IntN(2) == 0 {
+			for i := range o.RecentTaintSources {
+				if !claimed[i] {
+					claimed[i] = true
+					return i
+				}
+			}
 		}
 		o.RecentTaintSources = append(o.RecentTaintSources, diffSrc("https://cdn.vendor.example/x", g.kind(), len(o.RecentTaintSources)))
+		claimed[len(o.RecentTaintSources)-1] = true
 		return len(o.RecentTaintSources) - 1
 	}
 	targetHost, targetPath, targetQuery := "api.vendor.example", "/v1/items", ""
@@ -469,6 +497,13 @@ func (g *diffGen) placeSplit(o *EmitOpts, pieces []string, hexHosts bool) {
 		}
 		if targetSet && slot <= slotTargetQuery {
 			slot = slotSourcePath
+		}
+		if diffScalarSlot(slot) {
+			if taken[slot] {
+				slot = diffReusableSlots[g.r.IntN(len(diffReusableSlots))]
+			} else {
+				taken[slot] = true
+			}
 		}
 		switch slot {
 		case slotTargetHost:
@@ -554,11 +589,21 @@ func (g *diffGen) splitCase(id string) diffCase {
 			pieces[i], pieces[j] = pieces[j], pieces[i]
 		}
 	}
-	g.placeSplit(&o, pieces, hexHosts)
+	// The bridge word and the keyword label are written into scalar fields
+	// after placement, so those fields are kept free of pieces.
+	keywordLabel := keyword && g.r.IntN(2) == 0
+	var reserved []diffSlot
+	if bridge == "anonymous" {
+		reserved = append(reserved, slotAgent)
+	}
+	if keywordLabel {
+		reserved = append(reserved, slotTaskLabel)
+	}
+	g.placeSplit(&o, pieces, hexHosts, reserved...)
 	if bridge != "" {
 		diffSetBridge(&o, bridge)
 	}
-	if keyword && g.r.IntN(2) == 0 {
+	if keywordLabel {
 		o.SessionTaskLabel = "vaultkey rotation"
 	}
 	c := diffCase{id: id, family: "split/" + family + "/" + enc + "/" + strconv.Itoa(len(pieces)), primary: o}
@@ -790,10 +835,13 @@ func diffNextK(k int64, linear bool) int64 {
 	return k*2 + 1
 }
 
+// diffCancelCases selects n split-value cases. The family prefix is the
+// selector: a paired benign case is named "benign/pair", so excluding the
+// exact family "benign" would let it take a slot.
 func diffCancelCases(cfgName string, n int) []diffCase {
 	var out []diffCase
 	for _, c := range diffCorpus(cfgName, n*4) {
-		if c.family == "benign" || strings.HasPrefix(c.family, "budget") {
+		if !strings.HasPrefix(c.family, "split/") {
 			continue
 		}
 		if len(out) == n {
@@ -850,6 +898,75 @@ func diffCancelURLCases() []diffCase {
 		out = append(out, diffCase{id: fmt.Sprintf("cancel-url-%02d", i), family: "cancel-url/" + enc, primary: o})
 	}
 	return out
+}
+
+// diffOptsText joins every producer field a split piece can land in.
+func diffOptsText(o *EmitOpts) string {
+	parts := []string{o.Target, o.Agent, o.RequestID, o.SessionTaskLabel, o.ContractRuleID, o.Pattern, o.Severity}
+	parts = append(parts, o.ContractPolicySources...)
+	for _, src := range o.RecentTaintSources {
+		parts = append(parts, src.URL, src.MatchReason)
+	}
+	return strings.Join(parts, "\n")
+}
+
+// TestDiffPlaceSplitKeepsEveryPiece checks that no split piece replaces
+// another and that a reserved slot is never drawn: a case that loses a piece
+// no longer carries the value it claims to hide.
+func TestDiffPlaceSplitKeepsEveryPiece(t *testing.T) {
+	t.Parallel()
+	for seed := range uint64(1500) {
+		for _, hexHosts := range []bool{false, true} {
+			g := &diffGen{r: rand.New(rand.NewPCG(seed, 0x5eed)), cfg: diffCfgDefault} // #nosec G404 -- reproducible synthetic corpus.
+			o := g.benignBase(g.r.IntN(11))
+			const reservedAgent, reservedLabel = "reserved-agent", "reserved-label"
+			o.Agent, o.SessionTaskLabel = reservedAgent, reservedLabel
+			pieces := make([]string, 2+g.r.IntN(4))
+			for i := range pieces {
+				pieces[i] = fmt.Sprintf("<<piece%d>>", i)
+			}
+			g.placeSplit(&o, pieces, hexHosts, slotAgent, slotTaskLabel)
+			text := diffOptsText(&o)
+			for _, p := range pieces {
+				if got := strings.Count(text, p); got != 1 {
+					t.Fatalf("seed %d hexHosts=%t: piece %s appears %d times, want 1\n%s", seed, hexHosts, p, got, text)
+				}
+			}
+			if o.Agent != reservedAgent || o.SessionTaskLabel != reservedLabel {
+				t.Fatalf("seed %d hexHosts=%t: reserved slot overwritten: agent=%q label=%q", seed, hexHosts, o.Agent, o.SessionTaskLabel)
+			}
+		}
+	}
+}
+
+// TestDiffCancelCasesAreSplitCases checks the selection: every chosen case is
+// a split-value case, including when the corpus holds paired benign cases.
+func TestDiffCancelCasesAreSplitCases(t *testing.T) {
+	t.Parallel()
+	for _, name := range []string{diffCfgDefault, diffCfgHealthcare, diffCfgCustomNoKeyword} {
+		const n = 40
+		var paired int
+		for _, c := range diffCorpus(name, n*4) {
+			if c.family == "benign/pair" {
+				paired++
+			}
+		}
+		if paired == 0 {
+			t.Fatalf("%s: corpus holds no paired benign case; the selection check would prove nothing", name)
+		}
+		got := diffCancelCases(name, n)
+		if len(got) != n {
+			t.Fatalf("%s: selected %d cases, want %d", name, len(got), n)
+		}
+		for _, c := range got {
+			if !strings.HasPrefix(c.family, "split/") {
+				t.Fatalf("%s: selected %s with family %q, want a split case", name, c.id, c.family)
+			}
+			if c.outcome != nil {
+				t.Fatalf("%s: selected %s keeps an outcome receipt", name, c.id)
+			}
+		}
+	}
 }
 
 func TestReceiptDiffCancellationInvariant(t *testing.T) {

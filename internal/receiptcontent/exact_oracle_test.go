@@ -251,6 +251,58 @@ func oracleEncodeJSONUnicode(s string) string {
 	return b.String()
 }
 
+// oracleCountdownContext reports cancellation from its n-th Err call onward,
+// so a scan can be canceled at each checkpoint it makes, deterministically.
+type oracleCountdownContext struct {
+	context.Context
+	left atomic.Int64
+	once sync.Once
+	done chan struct{}
+}
+
+func newOracleCountdownContext(n int64) *oracleCountdownContext {
+	c := &oracleCountdownContext{Context: context.Background(), done: make(chan struct{})}
+	c.left.Store(n)
+	return c
+}
+
+func (c *oracleCountdownContext) trip() { c.once.Do(func() { close(c.done) }) }
+
+func (c *oracleCountdownContext) Err() error {
+	if c.left.Add(-1) < 0 {
+		c.trip()
+		return context.Canceled
+	}
+	return nil
+}
+
+func (c *oracleCountdownContext) Done() <-chan struct{} {
+	if c.left.Load() < 0 {
+		c.trip()
+	}
+	return c.done
+}
+
+// oracleEncodePercent percent-encodes every byte of s, so a detector sees the
+// value only after URL decoding. url.QueryEscape alone leaves the letters,
+// digits and underscore of a synthetic credential unchanged.
+func oracleEncodePercent(t *testing.T, s string) string {
+	t.Helper()
+	var b strings.Builder
+	for i := range len(s) {
+		_, _ = fmt.Fprintf(&b, "%%%02X", s[i])
+	}
+	enc := b.String()
+	back, err := url.QueryUnescape(enc)
+	if err != nil || back != s {
+		t.Fatalf("percent encoding does not round-trip: %q -> %q (%v)", s, back, err)
+	}
+	if enc == s || strings.Contains(enc, s) {
+		t.Fatalf("percent-encoded fixture still carries the plain value %q", s)
+	}
+	return enc
+}
+
 func oracleEncodeHTML(s string) string {
 	var b strings.Builder
 	for i := range len(s) {
@@ -455,7 +507,7 @@ func TestExactOracleCorpusA_ExistingFixtures(t *testing.T) {
 					m["f_target"] = b32Std[len(b32Std)/2:]
 					return m
 				}())},
-				{name: "split-b32-hex", proj: mustUnproven(func() map[string]string {
+				{name: "split-b32-hex", expectHit: true, proj: mustUnproven(func() map[string]string {
 					m := baseMap(b32Hex[:len(b32Hex)/2])
 					m["f_target"] = b32Hex[len(b32Hex)/2:]
 					return m
@@ -471,7 +523,7 @@ func TestExactOracleCorpusA_ExistingFixtures(t *testing.T) {
 					return m
 				}())},
 				{name: "split-url-percent", expectHit: true, proj: mustUnproven(func() map[string]string {
-					enc := url.QueryEscape(ghp)
+					enc := oracleEncodePercent(t, ghp)
 					m := baseMap(enc[:len(enc)/2])
 					m["f_target"] = enc[len(enc)/2:]
 					return m
@@ -510,7 +562,8 @@ func TestExactOracleCorpusA_ExistingFixtures(t *testing.T) {
 					m["f_target"] = "867-5309 "
 					return m
 				}())},
-				{name: "healthcare-ssn-split", expectHit: tc.ruleSet != oracleRuleDefault, proj: mustUnproven(func() map[string]string {
+				// The SSN pattern ships in the default rules, so every rule set flags it.
+				{name: "healthcare-ssn-split", expectHit: true, proj: mustUnproven(func() map[string]string {
 					m := baseMap(" 123-45")
 					m["f_target"] = "-6789 "
 					return m
@@ -574,6 +627,9 @@ func TestExactOracleCorpusA_ExistingFixtures(t *testing.T) {
 					if fc.expectHit && res.report.Clean() {
 						t.Fatalf("expected finding, got clean report")
 					}
+					if !fc.expectHit && !res.report.Clean() {
+						t.Fatalf("expected clean report, got findings: %+v", res.report.Findings)
+					}
 					if fc.expectInfo && len(res.report.InformationalMatches) == 0 {
 						t.Fatalf("expected informational matches, got none")
 					}
@@ -600,28 +656,142 @@ func TestExactOracleCorpusA_ExistingFixtures(t *testing.T) {
 				}
 			})
 
-			t.Run("mid-scan-cancel-no-pollution", func(t *testing.T) {
-				ctx, cancel := context.WithCancel(t.Context())
-				defer cancel()
-				var calls int
-				localCached, err := NewCachedDetector(func(c context.Context, text string) scanner.TextDLPResult {
-					calls++
-					if calls == 8 {
-						cancel()
+			// A scan canceled partway through leaves no clean tuple behind and
+			// no decoded view in the shared scope it borrowed. The recorder
+			// scans inside scanner.WithSharedDecodes, so the cancel runs there
+			// too; the next scan, in a fresh scope, must equal an uncached
+			// reference. The encoded fixture makes the canceled scan decode,
+			// so a stale entry would change the later answer.
+			mid := []struct {
+				name      string
+				proj      *Projection
+				cancelAt  int
+				expectHit bool
+			}{
+				{name: "clean", proj: mustUnproven(baseMap("req-cancel-999")), cancelAt: 8},
+				{name: "split-b64-hit", proj: mustUnproven(func() map[string]string {
+					m := baseMap(b64Std[:len(b64Std)/2])
+					m["f_target"] = b64Std[len(b64Std)/2:]
+					return m
+				}()), cancelAt: 3, expectHit: true},
+				{name: "split-b64-hit-late", proj: mustUnproven(func() map[string]string {
+					m := baseMap(b64Std[:len(b64Std)/2])
+					m["f_target"] = b64Std[len(b64Std)/2:]
+					return m
+				}()), cancelAt: 12, expectHit: true},
+			}
+			for _, mc := range mid {
+				t.Run("mid-scan-cancel-no-pollution/"+mc.name, func(t *testing.T) {
+					ctx, cancel := context.WithCancel(t.Context())
+					defer cancel()
+					var calls int
+					localCached, err := NewCachedDetector(func(c context.Context, text string) scanner.TextDLPResult {
+						calls++
+						if calls == mc.cancelAt {
+							cancel()
+						}
+						return sc.ScanTextForReceiptDLP(c, text)
+					}, DefaultCleanCacheEntries)
+					if err != nil {
+						t.Fatal(err)
 					}
-					return sc.ScanTextForReceiptDLP(c, text)
-				}, DefaultCleanCacheEntries)
+					scanCtx, release := scanner.WithSharedDecodes(ctx)
+					_, scanErr := localCached.Scan(scanCtx, mc.proj)
+					release()
+					if calls < mc.cancelAt {
+						t.Fatalf("scan made %d detector calls, before the cancel point %d", calls, mc.cancelAt)
+					}
+					if !errors.Is(scanErr, scanner.ErrTextDLPIncomplete) {
+						t.Fatalf("mid-scan cancel err = %v, want ErrTextDLPIncomplete", scanErr)
+					}
+					if len(localCached.tuples) != 0 {
+						t.Fatalf("canceled scan polluted clean tuples: len=%d", len(localCached.tuples))
+					}
+
+					// Later scans through the same detector, each in a fresh
+					// shared scope, must agree with an uncached reference.
+					wantRep, wantErr := Scan(t.Context(), sc.ScanTextForReceiptDLP, mc.proj)
+					if wantErr != nil {
+						t.Fatalf("reference scan error: %v", wantErr)
+					}
+					if mc.expectHit == wantRep.Clean() {
+						t.Fatalf("reference report clean=%t, want clean=%t", wantRep.Clean(), !mc.expectHit)
+					}
+					for range 2 {
+						nextCtx, nextRelease := scanner.WithSharedDecodes(t.Context())
+						gotRep, gotErr := localCached.Scan(nextCtx, mc.proj)
+						nextRelease()
+						assertExactOracleParity(t, mc.name, wantRep, wantErr, gotRep, gotErr)
+					}
+				})
+			}
+
+			// Cancel at each checkpoint the scanner itself reaches, not only
+			// between detector calls, so a scan stops with decoded views
+			// partly recorded in the shared scope. One detector and the
+			// pooled scopes serve every scan, so stale state would carry into
+			// the next, uncanceled scan.
+			t.Run("mid-scan-cancel-shared-decodes-sweep", func(t *testing.T) {
+				sweepCached, err := NewCachedDetector(sc.ScanTextForReceiptDLP, DefaultCleanCacheEntries)
 				if err != nil {
 					t.Fatal(err)
 				}
-				proj := mustUnproven(baseMap("req-cancel-999"))
-				_, scanErr := localCached.Scan(ctx, proj)
-				if !errors.Is(scanErr, scanner.ErrTextDLPIncomplete) {
-					t.Fatalf("mid-scan cancel err = %v, want ErrTextDLPIncomplete", scanErr)
+				half := func(enc string) *Projection {
+					m := baseMap(enc[:len(enc)/2])
+					m["f_target"] = enc[len(enc)/2:]
+					return mustUnproven(m)
 				}
-				if len(localCached.tuples) != 0 {
-					t.Fatalf("canceled scan polluted clean tuples: len=%d", len(localCached.tuples))
+				sweep := []struct {
+					name string
+					proj *Projection
+				}{
+					{name: "split-b64", proj: half(b64Std)},
+					{name: "split-hex", proj: half(hexGHP)},
+					{name: "split-url-percent", proj: half(oracleEncodePercent(t, ghp))},
+					{name: "split-double-encoded", proj: half(doubleEnc)},
+					{name: "card-url-query-concat", proj: mustUnproven(baseMap("https://api.vendor.example/pay?a=" + card[:8] + "&b=" + card[8:]))},
+					{name: "clean", proj: mustUnproven(baseMap("req-sweep-1"))},
 				}
+				const maxK = int64(100000) // far above any fixture's checkpoint count
+				var canceled int
+				for _, sw := range sweep {
+					wantRep, wantErr := Scan(t.Context(), sc.ScanTextForReceiptDLP, sw.proj)
+					if wantErr != nil {
+						t.Fatalf("%s: reference scan error: %v", sw.name, wantErr)
+					}
+					finished := false
+					for k := int64(0); k <= maxK; k++ {
+						cd := newOracleCountdownContext(k)
+						scanCtx, release := scanner.WithSharedDecodes(cd)
+						gotRep, gotErr := sweepCached.Scan(scanCtx, sw.proj)
+						release()
+						if cd.left.Load() < 0 {
+							canceled++
+							if !errors.Is(gotErr, scanner.ErrTextDLPIncomplete) {
+								// Cancel arrived after the last decision: the answer must be the full one.
+								assertExactOracleParity(t, fmt.Sprintf("%s k=%d canceled", sw.name, k), wantRep, wantErr, gotRep, gotErr)
+							}
+						} else {
+							assertExactOracleParity(t, fmt.Sprintf("%s k=%d finished", sw.name, k), wantRep, wantErr, gotRep, gotErr)
+						}
+
+						nextCtx, nextRelease := scanner.WithSharedDecodes(t.Context())
+						nextRep, nextErr := sweepCached.Scan(nextCtx, sw.proj)
+						nextRelease()
+						assertExactOracleParity(t, fmt.Sprintf("%s after k=%d", sw.name, k), wantRep, wantErr, nextRep, nextErr)
+						if cd.left.Load() >= 0 {
+							finished = true
+							break // the scan finished before this checkpoint
+						}
+					}
+					if !finished {
+						t.Fatalf("%s: scan still canceled at %d checkpoints", sw.name, maxK)
+					}
+				}
+				if canceled == 0 {
+					t.Fatal("no scan was canceled mid-way; the sweep checked nothing")
+				}
+				t.Logf("%d mid-scan cancellations checked", canceled)
 			})
 		})
 	}
@@ -1288,7 +1458,7 @@ func TestExactOracleCorpusC_SeededRandom(t *testing.T) {
 				case 3:
 					payload = hex.EncodeToString([]byte(ghpBase))
 				case 4:
-					payload = url.QueryEscape(ghpBase)
+					payload = oracleEncodePercent(t, ghpBase)
 				case 5:
 					payload = oracleEncodeHTML(ghpBase[:20]) + ghpBase[20:]
 				default:
