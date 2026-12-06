@@ -6,13 +6,13 @@
 
 Package shards
 --------------
-Three heavy package trees run on their own shards and every other package is
+Five heavy package scopes run on their own shards and every other package is
 spread round-robin over the rest shards. The union of all package shards is
 exactly `go list ./...`.
 
 Test sub-shards
 ---------------
-The proxy and scanner trees are each too slow for one runner, so their tests
+The heavy scopes can be too slow for one runner, so their tests
 are divided by top-level test name across sub-shards (`proxy-0`, `proxy-1`,
 ...). Every sub-shard of a tree runs the same packages with a different
 selector:
@@ -62,14 +62,18 @@ HEAVY_TREES = {
     "proxy": "internal/proxy",
     "scanner": "internal/scanner",
     "mcp": "internal/mcp",
+    "mcpsub": "internal/mcp",
     "runtime": "internal/cli/runtime",
 }
+TREE_SCOPE: dict[str, str] = {"mcp": "root", "mcpsub": "descendants"}
+
 # Number of test-name sub-shards per heavy tree. A tree absent here runs as a
 # single shard named after the tree.
 TEST_SPLITS = {
     "proxy": 9,
     "scanner": 5,
-    "mcp": 8,
+    "mcp": 6,
+    "mcpsub": 2,
     "runtime": 2,
 }
 REST_SHARDS = ("rest-0", "rest-1", "rest-2", "rest-3", "rest-4", "rest-5", "rest-6", "rest-7")
@@ -79,7 +83,7 @@ REST_SHARDS = ("rest-0", "rest-1", "rest-2", "rest-3", "rest-4", "rest-5", "rest
 # relative test cost survives dropping the race detector well enough to pack.
 #
 # Measured without -race on four pinned cores: internal/mcp took 694s and
-# internal/proxy 552s alone, so each splits three ways; every rest package
+# internal/proxy 552s alone; both require splits. Every rest package
 # together came to about eight minutes of four-way work. Two rest shards left the
 # enterprise pair the slowest jobs in the lane at about six minutes, so three.
 # Proxy splits four ways: by 2026-11-05 the name-split enterprise proxy-1 shard
@@ -91,7 +95,8 @@ REST_SHARDS = ("rest-0", "rest-1", "rest-2", "rest-3", "rest-4", "rest-5", "rest
 UNIT_SPLITS = {
     "proxy": 4,
     "scanner": 2,
-    "mcp": 3,
+    "mcp": 2,
+    "mcpsub": 1,
     "runtime": 1,
 }
 UNIT_REST_SHARDS = ("rest-0", "rest-1", "rest-2")
@@ -517,6 +522,17 @@ def package_in_tree(package: str, root: str) -> bool:
     return suffix == root or suffix.startswith(root + "/")
 
 
+def package_in_heavy_tree(package: str, tree: str) -> bool:
+    root = HEAVY_TREES[tree]
+    scope = TREE_SCOPE.get(tree, "tree")
+    suffix = package_suffix(package)
+    if scope == "root":
+        return suffix == root
+    if scope == "descendants":
+        return suffix.startswith(root + "/")
+    return package_in_tree(package, root)
+
+
 def shard_tree(shard: str) -> tuple[str, int, int] | None:
     """Return (tree, sub-shard index, sub-shard count) for a heavy shard."""
     if shard in HEAVY_TREES and TEST_SPLITS.get(shard, 1) == 1:
@@ -546,10 +562,10 @@ def select_packages(
     seconds, packed longest first onto the least-loaded rest shard. Either way
     every rest package lands in exactly one rest shard.
     """
-    heavy_roots = tuple(HEAVY_TREES.values())
+    heavy_trees = tuple(HEAVY_TREES)
     if shard in REST_SHARDS:
         rest_packages = sorted(
-            pkg for pkg in packages if not any(package_in_tree(pkg, root) for root in heavy_roots)
+            pkg for pkg in packages if not any(package_in_heavy_tree(pkg, tree) for tree in heavy_trees)
         )
         shard_index = REST_SHARDS.index(shard)
         if package_weights:
@@ -560,19 +576,22 @@ def select_packages(
     located = shard_tree(shard)
     if located is None:
         raise ValueError(f"unknown shard {shard!r}")
-    wanted = HEAVY_TREES[located[0]]
-    selected = [pkg for pkg in packages if package_in_tree(pkg, wanted)]
+    selected = [pkg for pkg in packages if package_in_heavy_tree(pkg, located[0])]
     if not selected:
         raise ValueError(f"no packages matched shard {shard!r}")
     return selected
 
 
-def tree_test_names(root: Path) -> list[str]:
+def tree_test_names(root: Path, scope: str = "tree") -> list[str]:
     """Inventory top-level test, fuzz and example names under a package tree."""
     names: set[str] = set()
     for directory, subdirs, files in os.walk(root):
         # testdata holds fixtures the go tool never compiles as package tests.
         subdirs[:] = sorted(d for d in subdirs if d != "testdata")
+        if scope == "root":
+            subdirs[:] = []
+        if scope == "descendants" and Path(directory) == root:
+            continue
         for filename in files:
             if filename.endswith("_test.go"):
                 text = (Path(directory) / filename).read_text(encoding="utf-8", errors="replace")
@@ -708,7 +727,7 @@ def tree_selector(
 ) -> str:
     """Return sub-shard index's selector when tree's tests split count ways."""
     if names is None:
-        names = tree_test_names(ROOT / HEAVY_TREES[tree])
+        names = tree_test_names(ROOT / HEAVY_TREES[tree], TREE_SCOPE.get(tree, "tree"))
         if weights is None:
             weights = load_durations().get(tree)
     buckets = partition_names(names, count, weights)
@@ -763,14 +782,13 @@ def unit_shard_packages(packages: list[str], shard: str) -> list[str]:
     """Packages a no-race shard runs; rest packages pack into UNIT_REST_SHARDS."""
     located = unit_shard_tree(shard)
     if located is None:
-        heavy_roots = tuple(HEAVY_TREES.values())
+        heavy_trees = tuple(HEAVY_TREES)
         rest_packages = sorted(
-            pkg for pkg in packages if not any(package_in_tree(pkg, root) for root in heavy_roots)
+            pkg for pkg in packages if not any(package_in_heavy_tree(pkg, tree) for tree in heavy_trees)
         )
         buckets = partition_names(rest_packages, len(UNIT_REST_SHARDS), load_package_durations())
         return buckets[UNIT_REST_SHARDS.index(shard)]
-    wanted = HEAVY_TREES[located[0]]
-    selected = [pkg for pkg in packages if package_in_tree(pkg, wanted)]
+    selected = [pkg for pkg in packages if package_in_heavy_tree(pkg, located[0])]
     if not selected:
         raise ValueError(f"no packages matched no-race shard {shard!r}")
     return selected
@@ -883,7 +901,7 @@ def check_partition(tags: str, only_tree: str | None = None) -> int:
 def prediction_plan(tags: str) -> dict:
     """Freeze the inventory and packing weights used on both sides of a pair."""
     return {"trees": load_durations(), "packages": load_package_durations(),
-            "names": {tree: tree_test_names(ROOT / root) for tree, root in HEAVY_TREES.items()},
+            "names": {tree: tree_test_names(ROOT / root, TREE_SCOPE.get(tree, "tree")) for tree, root in HEAVY_TREES.items()},
             "inventory": list_packages(tags)}
 
 
