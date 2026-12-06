@@ -753,7 +753,7 @@ func TestExactOracleCorpusA_ExistingFixtures(t *testing.T) {
 				// counts those during which the countdown tripped, so the
 				// cancellation landed inside detector decode work rather than
 				// at a cache or projection check before it.
-				var detectorEntries, inDetector atomic.Int64
+				var detectorEntries, inDetector, incompleteResults atomic.Int64
 				var cur atomic.Pointer[oracleCountdownContext]
 				counting := func(c context.Context, text string) scanner.TextDLPResult {
 					detectorEntries.Add(1)
@@ -762,6 +762,9 @@ func TestExactOracleCorpusA_ExistingFixtures(t *testing.T) {
 					res := sc.ScanTextForReceiptDLP(c, text)
 					if live && cd.left.Load() < 0 {
 						inDetector.Add(1)
+					}
+					if res.Incomplete {
+						incompleteResults.Add(1)
 					}
 					return res
 				}
@@ -812,7 +815,7 @@ func TestExactOracleCorpusA_ExistingFixtures(t *testing.T) {
 							}
 							cd := newOracleCountdownContext(k)
 							cur.Store(cd)
-							entriesBefore, inBefore := detectorEntries.Load(), inDetector.Load()
+							entriesBefore, inBefore, incompleteBefore := detectorEntries.Load(), inDetector.Load(), incompleteResults.Load()
 							scanCtx, release := scanner.WithSharedDecodes(cd)
 							gotRep, gotErr := cached.Scan(scanCtx, sw.proj)
 							release()
@@ -827,6 +830,11 @@ func TestExactOracleCorpusA_ExistingFixtures(t *testing.T) {
 								if inDetector.Load() > inBefore {
 									modeInDetector++
 									fixtureInDetector++
+								}
+								if incompleteResults.Load() > incompleteBefore && !errors.Is(gotErr, scanner.ErrTextDLPIncomplete) {
+									// A detector call reported incomplete, so the scan must too;
+									// dropping that status would let a cut-short scan pass as clean.
+									t.Fatalf("%s %s k=%d: detector reported incomplete but scan err = %v, want ErrTextDLPIncomplete", mode, sw.name, k, gotErr)
 								}
 								if !errors.Is(gotErr, scanner.ErrTextDLPIncomplete) {
 									// Cancel arrived after the last decision: the answer must be the full one.
