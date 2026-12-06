@@ -39,8 +39,11 @@ func runVerdictRows(t *testing.T, rows []verdictRow) {
 							v.Action, v.Rules, v.IncompleteRules, incompletePairCheckRule, tt.inc, mode)
 					}
 				default:
-					if !v.Matched || !slices.Contains(v.Rules, tt.want) || slices.Contains(v.Rules, incompletePairCheckRule) {
-						t.Fatalf("verdict %v %q %v, want %q", v.Matched, v.Action, v.Rules, tt.want)
+					// inc names the rule a definite match may also leave
+					// incomplete; without it the match must be complete.
+					if !v.Matched || !slices.Contains(v.Rules, tt.want) || slices.Contains(v.Rules, incompletePairCheckRule) != (tt.inc != "") ||
+						tt.inc != "" && !slices.Contains(v.IncompleteRules, tt.inc) {
+						t.Fatalf("verdict %v %q %v %v, want %q (incomplete %q)", v.Matched, v.Action, v.Rules, v.IncompleteRules, tt.want, tt.inc)
 					}
 				}
 			})

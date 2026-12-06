@@ -327,6 +327,27 @@ func TestCommandWriteTargetsBashOracle(t *testing.T) {
 		{name: "dd-of", cmd: `dd if=payload of=out.txt 2>/dev/null`},
 		{name: "tee-pipe", cmd: `echo hi | tee out.txt >/dev/null`},
 		{name: "xxd-R-flag", cmd: `xxd -R never payload out.txt`, needXXD: true},
+		// A pipe into a compound command, a function call or a nested
+		// shell reaches the shell that reads it.
+		{name: "pipe-group-bash", cmd: `printf 'echo x > out.txt' | { bash; }`},
+		{name: "pipe-subshell-bash", cmd: `printf 'echo x > out.txt' | (bash)`},
+		{name: "pipe-if-bash", cmd: `printf 'echo x > out.txt' | if true; then bash; fi`},
+		{name: "pipe-while-bash", cmd: `printf 'echo x > out.txt' | while true; do bash; break; done`},
+		{name: "pipe-until-bash", cmd: `printf 'echo x > out.txt' | until false; do bash; break; done`},
+		{name: "pipe-func-bash", cmd: `f() { bash; }; printf 'echo x > out.txt' | f`},
+		{name: "pipe-bash-c-bash", cmd: `printf 'echo x > out.txt' | bash -c 'bash'`},
+		{name: "pipe-bash-c-exec-bash", cmd: `printf 'echo x > out.txt' | bash -c 'exec bash'`},
+		{name: "pipe-bash-c-command-bash", cmd: `printf 'echo x > out.txt' | bash -c 'command bash'`},
+		{name: "pipe-from-group", cmd: `{ printf 'echo x > out.txt'; } | bash`},
+		{name: "pipe-sed-f-stdin", cmd: `printf 'w out.txt' | sed -n -f - input`, needGNU: true},
+		// A here-string or unquoted heredoc expands before the shell reads it.
+		{name: "herestring-cmdsubst-to-bash", cmd: `bash <<< "$(printf 'echo x > out.txt')"`},
+		{name: "heredoc-unquoted-cmdsubst-to-bash", cmd: "bash <<EOF\n$(printf 'echo x > out.txt')\nEOF"},
+		// Controls: standard input closed or empty, and a quoted heredoc
+		// whose substitution runs as a command, not as a redirection.
+		{name: "pipe-bash-closed-stdin", cmd: `printf 'echo x > out.txt' | bash <&-`, expectNoWrite: true, watch: "out.txt"},
+		{name: "pipe-bash-dev-null", cmd: `printf 'echo x > out.txt' | bash < /dev/null`, expectNoWrite: true, watch: "out.txt"},
+		{name: "heredoc-quoted-cmdsubst-to-bash", cmd: "bash <<'EOF' >/dev/null\n$(printf 'echo x > out.txt')\nEOF", expectNoWrite: true, watch: "out.txt"},
 	}
 
 	// Build a tiny helper bin dir containing an uppercase CP symlink to real cp.

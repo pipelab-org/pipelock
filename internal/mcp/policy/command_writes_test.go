@@ -825,12 +825,18 @@ func TestCommandWriteTargetsSecurityAndReviewFixes(t *testing.T) {
 			// A script file runs; the here-string is that script's input.
 			`bash -- script.sh <<<'cp payload .envrc'`,
 			`bash -x script.sh <<<'cp payload .envrc'`,
-			// cat with a file operand passes the file, not the here-string.
-			"cat notes.txt <<<'cp payload .envrc' | bash",
 		} {
 			t.Run(cmd, func(t *testing.T) {
 				assertShellUnmatched(t, pcStrict, cmd)
 			})
+		}
+		// cat with a file operand passes the file, not the here-string: the
+		// here-string is no write, and the script the shell reads is a file
+		// the text does not show, as with bash < notes.txt.
+		cmd := "cat notes.txt <<<'cp payload .envrc' | bash"
+		assertShellIncompleteCommandRule(t, pcStrict, cmd)
+		if v := toolCallVerdict(t, pcStrict, "bash", map[string]any{"command": cmd}); slices.Contains(v.Rules, ruleAgentControlCmd) {
+			t.Errorf("%q: the here-string is not the script: rules=%v", cmd, v.Rules)
 		}
 	})
 
