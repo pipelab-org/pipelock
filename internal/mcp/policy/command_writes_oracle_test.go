@@ -243,6 +243,8 @@ func TestCommandWriteTargetsBashOracle(t *testing.T) {
 		{name: "pipe-over-group-herestring", cmd: "{ printf 'cp payload out.txt' | bash; } <<<true"},
 		{name: "pipe-to-bash-s-operand", cmd: "printf 'cp payload out.txt' | bash -s arg"},
 		{name: "herestring-to-xargs", cmd: "xargs rm <<<to-remove.txt"},
+		{name: "pipe-through-dev-stdin", cmd: "printf 'cp payload out.txt' | bash < /dev/stdin"},
+		{name: "pipe-through-fd0-dup", cmd: "printf 'cp payload out.txt' | bash 0<&0"},
 		// Positional parameters, a reassigned HOME, and a syntax error after a write.
 		{name: "set-positional-at", cmd: "set -- out.txt; cp payload \"$@\""},
 		{name: "set-positional-shift", cmd: "set -- a out.txt; shift; echo hi > \"$1\""},

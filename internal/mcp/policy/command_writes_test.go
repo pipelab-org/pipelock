@@ -1583,8 +1583,26 @@ func TestCommandWriteTargetsReceivingStdin(t *testing.T) {
 		`printf 'echo x > .envrc' | bash /dev/stdin`,
 		`xargs rm <<< .envrc`,
 		`printf x | xargs rm <<< .envrc`,
+		// A redirection from the command's own standard input keeps the pipe.
+		`printf 'echo x > .envrc' | bash < /dev/stdin`,
+		`printf 'echo x > .envrc' | bash < '/dev/fd/0'`,
+		`printf 'echo x > .envrc' | bash 0<&0`,
+		`printf .envrc | xargs rm < /dev/stdin`,
+		`bash 0<&0 <<< 'echo x > .envrc'`,
+		// A source the text cannot resolve may be the pipe: the pipe is
+		// still read, and the unknown input is reported too.
+		`printf 'echo x > .envrc' | bash < "$f"`,
+		`printf .envrc | xargs rm < "$f"`,
 	} {
 		t.Run("definite/"+cmd, func(t *testing.T) { assertShellBlockedCommandRule(t, pc, cmd) })
+	}
+	for _, cmd := range []string{
+		`printf 'echo x > .envrc' | bash < "$f"`,
+		`printf .envrc | xargs rm < "$f"`,
+	} {
+		if set := extractCommandWriteTargets([]string{cmd}, false); !set.opaqueTargets {
+			t.Errorf("%q: an unresolved stdin source must also report opaque targets: %+v", cmd, set)
+		}
 	}
 	// Standard input from a file or descriptor the text does not show.
 	for _, cmd := range []string{
@@ -1595,6 +1613,12 @@ func TestCommandWriteTargetsReceivingStdin(t *testing.T) {
 		`{ bash; } < script.sh`,
 		`printf .envrc | xargs rm < list`,
 		`xargs rm < list`,
+		// xargs input holding expansions: its words are not the text's words.
+		`echo "$x" | xargs rm`,
+		`echo * | xargs rm`,
+		`xargs rm <<< "$x"`,
+		"xargs rm <<EOF\n$(cat list)\nEOF",
+		"cat <<EOF | xargs rm\n$x\nEOF",
 	} {
 		t.Run("incomplete/"+cmd, func(t *testing.T) { assertShellIncompleteCommandRule(t, pc, cmd) })
 	}

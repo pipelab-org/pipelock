@@ -321,6 +321,9 @@ type cwWalker struct {
 	// redirected from a file or descriptor whose contents the text does
 	// not show.
 	stdinUnknown bool
+	// pipedDynamic reports that the words piped into the command being
+	// walked hold expansions, so the text it reads is not those words.
+	pipedDynamic bool
 	// homeOverflow reports a HOME assigned more values than the walker
 	// keeps, so home-relative targets cannot be resolved.
 	homeOverflow bool
@@ -329,6 +332,10 @@ type cwWalker struct {
 // cwStdin is the text a statement feeds a command's standard input.
 type cwStdin struct {
 	text string
+	// dynamic reports text holding expansions (parameters, command
+	// substitutions) that stay in their source form, so the words a
+	// reader takes from it as data are not the words the shell passes.
+	dynamic bool
 }
 
 func (w *cwWalker) restore(s string) string {
@@ -726,11 +733,15 @@ func (w *cwWalker) walkStmt(stmt *syntax.Stmt, pipedFrom []cwWordVal, depth int)
 		return
 	}
 	savedStdin, savedUnknown := w.stdin, w.stdinUnknown
-	if in, ok := w.stdinOf(stmt.Redirs); ok {
+	if in, ok, keepPipe := w.stdinOf(stmt.Redirs); ok {
 		// The statement's own redirection replaces a pipe into it: bash
-		// connects the pipeline first, then applies the redirections.
+		// connects the pipeline first, then applies the redirections. A
+		// source the text cannot resolve may be the pipe itself, so the
+		// pipe is still read along with the unknown input.
 		w.stdin, w.stdinUnknown = in, in == nil
-		pipedFrom = nil
+		if !keepPipe {
+			pipedFrom = nil
+		}
 	}
 	defer func() { w.stdin, w.stdinUnknown = savedStdin, savedUnknown }()
 	w.walkCommand(stmt.Cmd, pipedFrom, depth)
@@ -738,38 +749,98 @@ func (w *cwWalker) walkStmt(stmt *syntax.Stmt, pipedFrom []cwWordVal, depth int)
 
 // stdinOf reports the standard input redirs give a command: the text of a
 // heredoc or here-string, or nil for a file or descriptor the text does not
-// show. ok is false when redirs leave standard input unchanged.
-func (w *cwWalker) stdinOf(redirs []*syntax.Redirect) (in *cwStdin, ok bool) {
+// show. ok is false when redirs leave standard input unchanged. keepPipe
+// reports a file or descriptor that may be the standard input the command
+// already has (a word the text cannot resolve), so a pipe into the command
+// may still be what it reads.
+func (w *cwWalker) stdinOf(redirs []*syntax.Redirect) (in *cwStdin, ok, keepPipe bool) {
 	for _, r := range redirs {
 		if r.N != nil && r.N.Value != "0" {
 			continue
 		}
-		if r.N != nil {
-			switch r.Op {
-			case syntax.Hdoc, syntax.DashHdoc, syntax.WordHdoc, syntax.RdrIn, syntax.RdrInOut, syntax.DplIn:
-			default:
-				// 0>file, 0>>file, 0>&N and similar replace standard
-				// input with a file or descriptor the text does not show.
-				in, ok = nil, true
+		switch r.Op {
+		case syntax.Hdoc, syntax.DashHdoc, syntax.WordHdoc:
+		default:
+			if r.N == nil && r.Op != syntax.RdrIn && r.Op != syntax.RdrInOut && r.Op != syntax.DplIn {
+				// Output redirections without a descriptor leave
+				// standard input alone.
 				continue
 			}
+			// <file, <>file, <&N, and 0>file, 0>&N and the like.
+			switch source, static := redirWordStatic(r.Word); {
+			case !static:
+				in, ok, keepPipe = nil, true, true
+			case stdinSelfName(source, r.Op):
+				// The command's own standard input: no change.
+			default:
+				in, ok, keepPipe = nil, true, false
+			}
+			continue
 		}
+		keepPipe = false
 		switch r.Op {
 		case syntax.Hdoc, syntax.DashHdoc:
 			in, ok = nil, true
 			if r.Hdoc != nil {
-				in = &cwStdin{text: w.heredocText(r.Hdoc, heredocDelimQuoted(r.Word))}
+				text, dyn := w.heredocText(r.Hdoc, heredocDelimQuoted(r.Word))
+				in = &cwStdin{text: text, dynamic: dyn}
 			}
 		case syntax.WordHdoc:
 			in, ok = nil, true
 			if r.Word != nil {
-				in = &cwStdin{text: w.heredocText(r.Word, false) + "\n"}
+				text, dyn := w.heredocText(r.Word, false)
+				in = &cwStdin{text: text + "\n", dynamic: dyn}
 			}
-		case syntax.RdrIn, syntax.RdrInOut, syntax.DplIn:
-			in, ok = nil, true
 		}
 	}
-	return in, ok
+	return in, ok, keepPipe
+}
+
+// redirWordStatic returns the text of a redirection word made only of
+// literal and quoted text.
+func redirWordStatic(word *syntax.Word) (string, bool) {
+	if word == nil {
+		return "", false
+	}
+	var b strings.Builder
+	for _, part := range word.Parts {
+		switch p := part.(type) {
+		case *syntax.Lit:
+			if strings.ContainsAny(p.Value, "\\*?[") {
+				return "", false
+			}
+			b.WriteString(p.Value)
+		case *syntax.SglQuoted:
+			if p.Dollar {
+				return "", false
+			}
+			b.WriteString(p.Value)
+		case *syntax.DblQuoted:
+			for _, dp := range p.Parts {
+				lit, isLit := dp.(*syntax.Lit)
+				if !isLit || strings.Contains(lit.Value, "\\") {
+					return "", false
+				}
+				b.WriteString(lit.Value)
+			}
+		default:
+			return "", false
+		}
+	}
+	return b.String(), true
+}
+
+// stdinSelfName reports a redirection source that is the command's current
+// standard input: descriptor 0, or a file name for it.
+func stdinSelfName(source string, op syntax.RedirOperator) bool {
+	if op == syntax.DplIn || op == syntax.DplOut {
+		return source == "0"
+	}
+	switch path.Clean(source) {
+	case "/dev/stdin", "/dev/fd/0", "/proc/self/fd/0":
+		return true
+	}
+	return false
 }
 
 // heredocDelimQuoted reports a heredoc delimiter with any quoting, which
@@ -790,7 +861,10 @@ func heredocDelimQuoted(delim *syntax.Word) bool {
 // heredocText is the text a heredoc body or here-string word hands a
 // command's standard input. Expansions stay in their source form, so a shell
 // reading the text as a script sees them as the dynamic words they are.
-func (w *cwWalker) heredocText(word *syntax.Word, literal bool) string {
+//
+// dynamic reports a part kept in source form: an expansion the shell
+// performs before the command reads the text.
+func (w *cwWalker) heredocText(word *syntax.Word, literal bool) (text string, dynamic bool) {
 	var b strings.Builder
 	for _, part := range word.Parts {
 		switch p := part.(type) {
@@ -812,13 +886,15 @@ func (w *cwWalker) heredocText(word *syntax.Word, literal bool) string {
 					b.WriteString(unescapeDoubleQuotedLit(lit.Value))
 				} else {
 					b.WriteString(printSyntaxNode(dp))
+					dynamic = true
 				}
 			}
 		default:
 			b.WriteString(printSyntaxNode(part))
+			dynamic = true
 		}
 	}
-	return w.restore(b.String())
+	return w.restore(b.String()), dynamic
 }
 
 // unescapeHeredocLit applies the backslash removal bash performs in an
@@ -1045,15 +1121,17 @@ func (w *cwWalker) walkBinaryCmd(bc *syntax.BinaryCmd, pipedFrom []cwWordVal, de
 				}
 				savedStdin, savedUnknown := w.stdin, w.stdinUnknown
 				stagePiped := pipedFrom
-				if in, ok := w.stdinOf(bc.X.Redirs); ok {
+				if in, ok, keepPipe := w.stdinOf(bc.X.Redirs); ok {
 					w.stdin, w.stdinUnknown = in, in == nil
-					stagePiped = nil
+					if !keepPipe {
+						stagePiped = nil
+					}
 				}
 				w.commandWordsWithPipe(stageWords, stagePiped, depth)
 				if w.stdin != nil && catPassesStdin(stageWords) {
 					// cat with a heredoc or here-string passes its text on, so
 					// the next stage reads it like echo's words.
-					stageWords = []cwWordVal{{val: "echo"}, {val: w.stdin.text}}
+					stageWords = []cwWordVal{{val: "echo"}, {val: w.stdin.text, dynamic: w.stdin.dynamic}}
 				}
 				w.stdin, w.stdinUnknown = savedStdin, savedUnknown
 			} else {
@@ -2031,6 +2109,9 @@ func (w *cwWalker) commandWordsWithPipe(wordVals, pipedFrom []cwWordVal, depth i
 	}()
 
 	pipedStrs := cwWordStrings(pipedFrom)
+	savedPipedDynamic := w.pipedDynamic
+	w.pipedDynamic = cwAnyDynamic(pipedFrom)
+	defer func() { w.pipedDynamic = savedPipedDynamic }()
 	for len(wordVals) > 0 {
 		if isAssignment(wordVals[0].val) {
 			w.noteHomeAssignment(wordVals[0].val)
@@ -2711,12 +2792,12 @@ func (w *cwWalker) unwrapWords(wordVals []cwWordVal, pipedFrom []string, depth i
 	case "ip":
 		return w.unwrapIP(argVals, args)
 	case "xargs":
-		input := pipedFrom
+		input, inputDynamic := pipedFrom, w.pipedDynamic
 		if len(input) == 0 && w.stdin != nil {
 			// A heredoc or here-string supplies xargs its input.
-			input = []string{"printf", "%s", w.stdin.text}
+			input, inputDynamic = []string{"printf", "%s", w.stdin.text}, w.stdin.dynamic
 		}
-		rest, fin := w.xargs(args, input, depth)
+		rest, fin := w.xargs(args, input, inputDynamic, depth)
 		if fin {
 			w.markDynamicWriterArgs(argVals)
 			return nil, true
@@ -2788,7 +2869,12 @@ func (w *cwWalker) unwrapWords(wordVals []cwWordVal, pipedFrom []string, depth i
 		if len(pipedFrom) > 0 && shellReadsStdin(args) {
 			// Commands piped into a shell's standard input. A redirection
 			// on the shell itself replaces the pipe (see walkStmt), so
-			// pipedFrom is empty then.
+			// pipedFrom is empty then, unless its source is a word the text
+			// cannot resolve: the shell may read that instead.
+			if w.stdinUnknown {
+				w.partial = true
+				w.opaqueTargets = true
+			}
 			if literals, ok := pipedLiteralWords(pipedFrom); ok {
 				for _, lit := range literals {
 					w.script(lit, depth+1)
@@ -2855,7 +2941,10 @@ func (w *cwWalker) unwrapIP(argVals []cwWordVal, args []string) ([]cwWordVal, bo
 	return nil, false
 }
 
-func (w *cwWalker) xargs(args, pipedFrom []string, depth int) ([]string, bool) {
+// xargs reads the command xargs runs with the words of its input.
+// inputDynamic reports input holding expansions, whose words the text does
+// not show.
+func (w *cwWalker) xargs(args, pipedFrom []string, inputDynamic bool, depth int) ([]string, bool) {
 	opts, rest := readLeadingOptions(args, "ILnPsdEa", []string{"max-lines", "max-args", "max-procs", "max-chars", "delimiter", "arg-file", "process-slot-var"})
 	if len(rest) == 0 {
 		return rest, false
@@ -2878,6 +2967,13 @@ func (w *cwWalker) xargs(args, pipedFrom []string, depth int) ([]string, bool) {
 			w.opaqueTargets = true
 		}
 		return rest, false
+	}
+	if inputDynamic || w.stdinUnknown {
+		// Input words that are expansions, or a pipe that a redirection
+		// the text cannot resolve may replace: the operands are unknown.
+		// The literal words below are still read.
+		w.partial = true
+		w.opaqueTargets = true
 	}
 	repl := ""
 	for _, o := range opts {
