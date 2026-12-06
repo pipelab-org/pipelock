@@ -839,7 +839,7 @@ func (p *Proxy) handleConnect(w http.ResponseWriter, r *http.Request) {
 		if outcomeReason == nativeCapacityStopReason && !p.legacyReceiptsRequired(cfg) {
 			_ = p.emitReceipt(nativeStreamCloseReceipt(allowReceipt).NativeTerminal())
 		} else {
-			p.emitOutcomeReceipt(cfg, allowReceipt, outcomeStatus, outcomeBytes, outcomeReason)
+			p.emitOutcomeReceipt(r.Context(), cfg, allowReceipt, outcomeStatus, outcomeBytes, outcomeReason)
 		}
 		if aborted != nil {
 			panic(aborted)
@@ -2800,7 +2800,7 @@ func (p *Proxy) handleForwardHTTP(w http.ResponseWriter, r *http.Request) {
 		if errors.Is(context.Cause(r.Context()), errAgentLicenseRevoked) {
 			outcomeReason = "license_revoked"
 		}
-		p.emitOutcomeReceiptWithPattern(cfg, outcomeReceipt, receiptOutcomePattern(outcomeStatus, outcomeBytes, outcomeReason))
+		p.emitOutcomeReceiptInTail(r.Context(), cfg, outcomeReceipt, receiptOutcomePattern(outcomeStatus, outcomeBytes, outcomeReason))
 		if aborted != nil {
 			panic(aborted)
 		}

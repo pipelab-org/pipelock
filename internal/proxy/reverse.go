@@ -1839,7 +1839,10 @@ func (rp *ReverseProxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request)
 			if aborted != nil {
 				outcomeTracker.RecordFlushError()
 			}
-			outcomeTracker.EmitOnce(rp)
+			func() {
+				defer httpstream.BeginReceiptTail(r.Context())()
+				outcomeTracker.EmitOnce(rp)
+			}()
 			if aborted != nil {
 				panic(aborted)
 			}
