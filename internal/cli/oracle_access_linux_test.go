@@ -5,12 +5,36 @@ package cli_test
 
 import (
 	"io"
+	"os"
 	"testing"
 	"time"
 
 	"github.com/luckyPipewrench/pipelock/internal/cli"
 	"github.com/luckyPipewrench/pipelock/internal/testreceipt"
+	"golang.org/x/sys/unix"
 )
+
+func TestObservedAccessExclusionsForHost(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		err  error
+		want bool
+	}{{"writable", nil, true}, {"missing", os.ErrNotExist, false}, {"denied", os.ErrPermission, false}} {
+		t.Run(tc.name, func(t *testing.T) {
+			logged := false
+			got := observedAccessExclusionsForHost(func(path string) error {
+				if path != "/run/pipelock-contain-viewer/control.sock" {
+					t.Fatalf("unexpected path: %s", path)
+				}
+				return tc.err
+			}, func(string, ...any) { logged = true })
+			_, present := got["contain view"]
+			if present != tc.want || logged != tc.want {
+				t.Fatalf("present=%v logged=%v, want %v", present, logged, tc.want)
+			}
+		})
+	}
+}
 
 func TestObservedV3Access(t *testing.T) {
 	root := cli.ExportRootCmd()
@@ -30,7 +54,7 @@ func TestObservedV3Access(t *testing.T) {
 			"guard":          {"--dry-run", "--", "/bin/true"},
 			"sandbox":        {"--dry-run", "--", "/bin/true"},
 		},
-		Exclusions: observedAccessExclusions,
+		Exclusions: observedAccessExclusionsForHost(func(path string) error { return unix.Access(path, unix.W_OK) }, t.Logf),
 		Invoke: func(t *testing.T, args []string, out io.Writer, dir string, existingProbe bool) int {
 			t.Helper()
 			if len(args) >= 2 && args[0] == "learn" && args[1] == "observe" {
@@ -42,6 +66,18 @@ func TestObservedV3Access(t *testing.T) {
 			return testreceipt.ExecuteAccessBinary(t, binary, args, out, dir)
 		},
 	})
+}
+
+func observedAccessExclusionsForHost(access func(string) error, logf func(string, ...any)) map[string]testreceipt.AccessOracleExclusion {
+	exclusions := make(map[string]testreceipt.AccessOracleExclusion, len(observedAccessExclusions)+1)
+	for name, exclusion := range observedAccessExclusions {
+		exclusions[name] = exclusion
+	}
+	if access("/run/pipelock-contain-viewer/control.sock") == nil {
+		exclusions["contain view"] = testreceipt.AccessOracleExclusion{Reason: "relays a live containment viewer socket and blocks until cancelled", Package: "internal/cli/contain", Test: "TestViewCommandDependencies"}
+		logf("excluding contain view: viewer control socket is writable")
+	}
+	return exclusions
 }
 
 var observedAccessExclusions = map[string]testreceipt.AccessOracleExclusion{
