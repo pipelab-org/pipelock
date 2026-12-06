@@ -2576,9 +2576,14 @@ func isTextDLPEncodingDelimiter(r rune) bool {
 	}
 }
 
+var (
+	officialAWSExampleKey    = rot13ASCII("NXVNVBFSBQAA7RKNZCYR")
+	officialAWSExampleSecret = rot13ASCII("jWnyeKHgaSRZV/X7ZQRAT/oCkEsvPLRKNZCYRXRL")
+)
+
 func redactOfficialAWSExampleCredentialsForDocs(text string) string {
-	key := rot13ASCII("NXVNVBFSBQAA7RKNZCYR")
-	secret := rot13ASCII("jWnyeKHgaSRZV/X7ZQRAT/oCkEsvPLRKNZCYRXRL")
+	key := officialAWSExampleKey
+	secret := officialAWSExampleSecret
 	if !strings.Contains(text, key) && !strings.Contains(text, secret) {
 		return text
 	}

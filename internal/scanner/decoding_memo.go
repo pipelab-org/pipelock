@@ -504,7 +504,11 @@ func (s *sharedDecodes) matchDecoded(key decodedMatchKey, memo *decodingMemo) []
 		}
 		var lowered dlpLoweredBytes
 		if !key.cardOnly {
-			lowered = s.loweredFor(normalized)
+			if len(normalized) <= maxShortDecodedMatchBytes {
+				lowered.add(normalized)
+			} else {
+				lowered = s.loweredFor(normalized)
+			}
 		}
 		if s.work != nil {
 			s.work.matchBytes.Add(uint64(len(normalized)))

@@ -25,8 +25,8 @@ func TestActionReceiptContentWorkBudget(t *testing.T) {
 	// the higher Go 1.26/1.27 allocation count. Lower ceilings when cold scan
 	// work falls.
 	budget := receiptwork.ReceiptWorkBudget{
-		Default:    receiptwork.ReceiptWorkLimit{MaxCalls: 20_000, MaxAllocs: 15_000_000},
-		Healthcare: receiptwork.ReceiptWorkLimit{MaxCalls: 20_000, MaxAllocs: 16_200_000},
+		Default:    receiptwork.ReceiptWorkLimit{MaxCalls: 20_000, MaxAllocs: 13_250_000},
+		Healthcare: receiptwork.ReceiptWorkLimit{MaxCalls: 20_000, MaxAllocs: 13_450_000},
 	}
 	receiptwork.ReceiptWork(t, budget, prepareActionReceiptWork)
 }

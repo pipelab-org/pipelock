@@ -7,6 +7,7 @@ import (
 	"context"
 	"net/url"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/luckyPipewrench/pipelock/internal/carddlp"
 	"github.com/luckyPipewrench/pipelock/internal/normalize"
@@ -63,6 +64,7 @@ func (s *Scanner) textURLCardMatches(ctx context.Context, text string, decodes *
 			urlDecodes.reassemblyPatternSelected = true
 			urlDecodes.cardText = true
 			urlDecodes.receiptCards = decodes.receiptCards
+			urlDecodes.receiptDecodes = decodes.receiptDecodes
 			urlDecodes.minimumDecodedBytes = carddlp.MinDigits
 			decodes.urlCardDecodes = urlDecodes
 		}
@@ -90,6 +92,9 @@ func (s *Scanner) textURLCardMatches(ctx context.Context, text string, decodes *
 		}
 
 		for _, target := range targets {
+			if !mayHaveMinASCIIDigitsAfterForDLP(target.text, carddlp.MinDigits) {
+				continue
+			}
 			view := normalize.ForDLP(target.text)
 			// This partition contains only Luhn validators, all of which need
 			// MinDigits ASCII digits. Decoded and reconstructed targets above
@@ -114,6 +119,36 @@ func (s *Scanner) textURLCardMatches(ctx context.Context, text string, decodes *
 		}
 	}
 	return matches
+}
+
+// mayHaveMinASCIIDigitsAfterForDLP reports whether normalize.ForDLP(text) could
+// contain at least minimum ASCII digits. ASCII bytes never turn non-digits into
+// digits under ForDLP, and malformed UTF-8 bytes or U+FFFD normalize to U+FFFD.
+// Any other valid non-ASCII rune (such as fullwidth/Arabic digits) admits conservatively.
+func mayHaveMinASCIIDigitsAfterForDLP(text string, minimum int) bool {
+	if minimum <= 0 {
+		return true
+	}
+	digits := 0
+	for i := 0; i < len(text); {
+		b := text[i]
+		if b >= utf8.RuneSelf {
+			r, size := utf8.DecodeRuneInString(text[i:])
+			if r != utf8.RuneError {
+				return true
+			}
+			i += size
+			continue
+		}
+		if b >= '0' && b <= '9' {
+			digits++
+			if digits >= minimum {
+				return true
+			}
+		}
+		i++
+	}
+	return false
 }
 
 // textURLTokens is the sole embedded-URL tokenizer, shared by card, hostname,

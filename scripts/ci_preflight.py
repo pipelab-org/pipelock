@@ -1,0 +1,319 @@
+#!/usr/bin/env python3
+# Copyright 2026 Pipelock contributors
+# SPDX-License-Identifier: Apache-2.0
+"""Diff-aware local preflight matching Pipelock's PR CI checks."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from scripts.ci_test_packages import HEAVY_TREES
+
+# Must stay aligned with .github/workflows/ci.yaml's test-cross-target matrix.
+CROSS_TARGETS: tuple[tuple[str, str], ...] = (
+    ("linux", "arm64"),
+    ("darwin", "amd64"),
+    ("darwin", "arm64"),
+    ("windows", "amd64"),
+    ("windows", "arm64"),
+)
+
+SOURCE_EXTENSIONS = frozenset({".go", ".py", ".sh", ".rs", ".ts", ".js"})
+MODULE_FILES = frozenset({"go.mod", "go.sum", "go.work"})
+
+
+def _git(repo: Path, *args: str) -> str:
+    return subprocess.run(
+        ["git", "-C", str(repo), *args],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout
+
+
+def changed_files(repo: Path, base_ref: str) -> tuple[str, list[str]]:
+    """Return (merge_base_sha, sorted changed repo-relative paths)."""
+    merge_base = _git(repo, "merge-base", base_ref, "HEAD").strip()
+    if not merge_base:
+        raise ValueError(f"cannot resolve merge-base against {base_ref!r}")
+    committed = _git(repo, "diff", "--name-only", "--no-renames", "-z", f"{merge_base}..HEAD").split("\0")
+    status_lines = _git(repo, "status", "--porcelain", "-z", "--untracked-files=all").split("\0")
+    paths: set[str] = {p for p in committed if p}
+    i = 0
+    while i < len(status_lines):
+        entry = status_lines[i]
+        i += 1
+        if not entry:
+            continue
+        code = entry[:2]
+        path = entry[3:]
+        if path:
+            paths.add(path)
+        if code and code[0] in ("R", "C") and i < len(status_lines):
+            # In -z porcelain format, renames emit the source path as the next NUL entry.
+            source_path = status_lines[i]
+            if source_path:
+                paths.add(source_path)
+            i += 1
+    return merge_base, sorted(paths)
+
+
+def _is_heavy_package(pkg: str) -> bool:
+    rel = pkg.removeprefix("./")
+    for prefix in HEAVY_TREES.values():
+        if rel == prefix or rel.startswith(prefix + "/"):
+            return True
+    return False
+
+
+def _owning_dir(rel: str) -> Path | None:
+    """Directory of the Go package a changed path belongs to, if it names one.
+
+    A testdata file belongs to the package above its testdata directory, since
+    that package's tests read it; a .go file elsewhere belongs to its own dir.
+    """
+    path = Path(rel)
+    if "testdata" in path.parts:
+        return Path(*path.parts[: path.parts.index("testdata")])
+    return path.parent if rel.endswith(".go") else None
+
+
+def _existing_go_packages(repo: Path, paths: list[str]) -> list[str]:
+    dirs: set[str] = set()
+    for rel in paths:
+        parent = _owning_dir(rel)
+        if parent is None:
+            continue
+        abs_dir = repo / parent
+        if abs_dir.is_dir() and any(abs_dir.glob("*.go")):
+            pkg = "." if parent == Path() else f"./{parent.as_posix()}"
+            dirs.add(pkg)
+    return sorted(dirs)
+
+
+def _filter_packages_for_context(
+    repo: Path,
+    pkgs: list[str],
+    *,
+    tags: str | None = None,
+    extra_env: dict[str, str] | None = None,
+) -> list[str]:
+    """Omit only packages excluded by build constraints in this build context.
+
+    Keeps packages on any other go list error so real compile or syntax errors
+    fail loudly when go vet or go test runs.
+    """
+    if not pkgs or not (repo / "go.mod").is_file():
+        return list(pkgs)
+    cmd = ["go", "list", "-e", "-json"]
+    if tags:
+        cmd.extend(["-tags", tags])
+    cmd.extend(pkgs)
+    env = os.environ.copy()
+    if extra_env:
+        env.update(extra_env)
+    try:
+        proc = subprocess.run(cmd, cwd=repo, env=env, capture_output=True, text=True)
+    except OSError:
+        return list(pkgs)
+    if not proc.stdout.strip():
+        return list(pkgs)
+    decoder = json.JSONDecoder()
+    idx = 0
+    text = proc.stdout
+    excluded_dirs: set[Path] = set()
+    try:
+        while idx < len(text):
+            while idx < len(text) and text[idx].isspace():
+                idx += 1
+            if idx >= len(text):
+                break
+            obj, idx = decoder.raw_decode(text, idx)
+            err = obj.get("Error") or {}
+            err_msg = err.get("Err", "") if isinstance(err, dict) else ""
+            pkg_dir = obj.get("Dir")
+            if pkg_dir and "build constraints exclude all Go files" in err_msg:
+                excluded_dirs.add(Path(pkg_dir).resolve())
+    except json.JSONDecodeError:
+        return list(pkgs)
+    return [pkg for pkg in pkgs if (repo / pkg).resolve() not in excluded_dirs]
+
+
+def build_plan(
+    repo: Path,
+    merge_base: str,
+    paths: list[str],
+    *,
+    skip_race: bool = False,
+) -> tuple[list[tuple[str, list[str], dict[str, str]]], list[str]]:
+    """Return (steps, notes) for the given changed file list."""
+    steps: list[tuple[str, list[str], dict[str, str]]] = []
+    notes: list[str] = []
+
+    go_pkgs = _existing_go_packages(repo, paths)
+
+    if go_pkgs:
+        oss_pkgs = _filter_packages_for_context(repo, go_pkgs)
+        ent_pkgs = _filter_packages_for_context(repo, go_pkgs, tags="enterprise")
+        if oss_pkgs:
+            steps.append(("go vet (OSS)", ["go", "vet", *oss_pkgs], {}))
+        if ent_pkgs:
+            steps.append(("go vet (enterprise)", ["go", "vet", "-tags", "enterprise", *ent_pkgs], {}))
+        for goos, goarch in CROSS_TARGETS:
+            env = {"GOOS": goos, "GOARCH": goarch, "CGO_ENABLED": "0"}
+            target_oss = _filter_packages_for_context(repo, go_pkgs, extra_env=env)
+            target_ent = _filter_packages_for_context(repo, go_pkgs, tags="enterprise", extra_env=env)
+            if target_oss:
+                steps.append((f"go vet (OSS, {goos}/{goarch})", ["go", "vet", *target_oss], env))
+            if target_ent:
+                steps.append(
+                    (f"go vet (enterprise, {goos}/{goarch})", ["go", "vet", "-tags", "enterprise", *target_ent], env)
+                )
+        if oss_pkgs:
+            steps.append(
+                (
+                    "golangci-lint (OSS)",
+                    ["golangci-lint", "run", f"--new-from-rev={merge_base}", *oss_pkgs],
+                    {},
+                )
+            )
+        if ent_pkgs:
+            steps.append(
+                (
+                    "golangci-lint (enterprise)",
+                    ["golangci-lint", "run", "--build-tags", "enterprise", f"--new-from-rev={merge_base}", *ent_pkgs],
+                    {},
+                )
+            )
+        if not skip_race:
+            oss_small = [p for p in oss_pkgs if not _is_heavy_package(p)]
+            ent_small = [p for p in ent_pkgs if not _is_heavy_package(p)]
+            oss_heavy = [p for p in oss_pkgs if _is_heavy_package(p)]
+            ent_heavy = [p for p in ent_pkgs if _is_heavy_package(p)]
+            if oss_small:
+                steps.append(("go test -race (OSS)", ["go", "test", "-race", "-count=1", *oss_small], {}))
+            if ent_small:
+                steps.append(
+                    (
+                        "go test -race (enterprise)",
+                        ["go", "test", "-race", "-count=1", "-tags", "enterprise", *ent_small],
+                        {},
+                    )
+                )
+            if oss_heavy:
+                steps.append(("go test compile (OSS, heavy)", ["go", "test", "-run=^$", *oss_heavy], {}))
+            if ent_heavy:
+                steps.append(
+                    (
+                        "go test compile (enterprise, heavy)",
+                        ["go", "test", "-tags", "enterprise", "-run=^$", *ent_heavy],
+                        {},
+                    )
+                )
+            all_heavy = sorted(set(oss_heavy) | set(ent_heavy))
+            if all_heavy:
+                joined = " ".join(all_heavy)
+                notes.append(
+                    f"Heavy tree package(s) changed ({joined}): run targeted "
+                    f"`go test -race -count=1 -run '<TestPattern>' {joined}` (and with `-tags enterprise`) "
+                    "instead of racing the whole heavy tree."
+                )
+
+    module_files = sorted(p for p in paths if p in MODULE_FILES)
+    if module_files:
+        notes.append(
+            f"Module file(s) changed ({', '.join(module_files)}): no local check maps to them; "
+            "run the affected packages' tests and `go mod tidy` yourself, as CI builds every package."
+        )
+
+    shared_ci_changed = any(
+        p.startswith(".github/workflows/")
+        or p == "Makefile"
+        or (p.startswith("scripts/") and p.endswith(".py") and not (Path(p).name.startswith("test_") or Path(p).name.endswith("_test.py")))
+        for p in paths
+    )
+    script_tests = sorted(
+        p
+        for p in paths
+        if p.startswith("scripts/")
+        and p.endswith(".py")
+        and (Path(p).name.startswith("test_") or Path(p).name.endswith("_test.py"))
+        and (repo / p).is_file()
+    )
+    if shared_ci_changed:
+        steps.append(("script unit tests", [sys.executable, "scripts/run_script_tests.py"], {}))
+    elif script_tests:
+        scripts_path = str(repo / "scripts")
+        py_path = os.pathsep.join(filter(None, [scripts_path, os.environ.get("PYTHONPATH", "")]))
+        steps.append(
+            (
+                "changed script unit tests",
+                [sys.executable, "-m", "unittest", *script_tests],
+                {"PYTHONPATH": py_path},
+            )
+        )
+
+    if any(p.endswith(".md") for p in paths):
+        steps.append(("docs check", ["make", "docs-check"], {}))
+
+    if any(Path(p).suffix in SOURCE_EXTENSIONS for p in paths):
+        steps.append(("source header check", ["make", "source-header-check"], {}))
+
+    return steps, notes
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--base", default="origin/main", help="base ref for diff calculation (default: origin/main)")
+    parser.add_argument("--repo", type=Path, default=ROOT, help="repository root")
+    parser.add_argument("--dry-run", action="store_true", help="print planned checks without running them")
+    parser.add_argument("--skip-race", action="store_true", help="skip targeted -race test runs")
+    args = parser.parse_args(argv)
+
+    repo = args.repo.resolve()
+    try:
+        merge_base, paths = changed_files(repo, args.base)
+    except (ValueError, OSError, subprocess.CalledProcessError) as exc:
+        print(f"ci_preflight: {exc}", file=sys.stderr)
+        return 1
+
+    if not paths:
+        print(f"ci_preflight: no changes relative to {args.base} ({merge_base[:10]})")
+        return 0
+
+    steps, notes = build_plan(repo, merge_base, paths, skip_race=args.skip_race)
+    print(f"ci_preflight: {len(paths)} changed file(s) vs {args.base} ({merge_base[:10]}), {len(steps)} step(s)")
+    for label, cmd, extra_env in steps:
+        env_prefix = " ".join(f"{k}={v}" for k, v in sorted(extra_env.items()))
+        rendered = f"{env_prefix} {' '.join(cmd)}".strip()
+        print(f"  - {label}: {rendered}")
+    for note in notes:
+        print(f"note: {note}")
+
+    if args.dry_run:
+        return 0
+
+    for label, cmd, extra_env in steps:
+        print(f"\n==> {label}", flush=True)
+        env = os.environ.copy()
+        env.update(extra_env)
+        result = subprocess.run(cmd, cwd=repo, env=env)
+        if result.returncode != 0:
+            print(f"ci_preflight: FAILED at step {label!r} (exit {result.returncode})", file=sys.stderr)
+            return result.returncode
+
+    print("\nci_preflight: all planned checks passed")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
