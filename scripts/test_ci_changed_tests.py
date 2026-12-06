@@ -1457,6 +1457,8 @@ class ImpactedTestsTest(unittest.TestCase):
             git("add", ".")
             git("commit", "-m", "head")
 
+            # Round-robin total cap gives every admitted package a fair share before
+            # giving any package a second slot, and drops packages past maxPackages.
             selection = json.loads(self._select(
                 root,
                 "--max-impacted-per-package", "2",
@@ -1469,9 +1471,69 @@ class ImpactedTestsTest(unittest.TestCase):
                 [
                     {"package": "./p1", "reason": "per_package_cap", "total_candidates": 4, "selected": 2},
                     {"package": "./p2", "reason": "total_cap", "total_candidates": 4, "selected": 1},
-                    {"package": "./p3", "reason": "total_cap", "total_candidates": 4, "selected": 0},
+                    {"package": "./p3", "reason": "package_cap", "total_candidates": 4, "selected": 0},
                 ],
             )
+
+            # Across 3 admitted packages with total cap 3, each package receives 1 test.
+            fair = json.loads(self._select(
+                root,
+                "--max-impacted-per-package", "2",
+                "--max-impacted-packages", "3",
+                "--max-impacted-total", "3",
+            ).stdout)
+            self.assertEqual([x["package"] for x in fair["impacted"]], ["./p1", "./p2", "./p3"])
+            self.assertEqual(
+                fair["truncated"],
+                [
+                    {"package": "./p1", "reason": "total_cap", "total_candidates": 4, "selected": 1},
+                    {"package": "./p2", "reason": "total_cap", "total_candidates": 4, "selected": 1},
+                    {"package": "./p3", "reason": "total_cap", "total_candidates": 4, "selected": 1},
+                ],
+            )
+
+    def test_ranking_prefers_companion_file_and_direct_symbol_hits(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            git = self._init_repo(root, {
+                "go.mod": "module example.test/fixture\n\ngo 1.26\n",
+                "zeta.go": "package fixture\nfunc Target() int { return 1 }\n",
+                "alpha_test.go": (
+                    "package fixture\nimport \"testing\"\n"
+                    "func wrapHelper() int { return Target() }\n"
+                    "func TestAlphaIndirect(t *testing.T) { _ = wrapHelper() }\n"
+                    "func TestAlphaDirect(t *testing.T) { _ = Target() }\n"
+                ),
+                "zeta_test.go": (
+                    "package fixture\nimport \"testing\"\n"
+                    "func TestZetaCompanion(t *testing.T) { _ = Target() }\n"
+                ),
+            })
+            (root / "zeta.go").write_text("package fixture\nfunc Target() int { return 2 }\n")
+            git("add", ".")
+            git("commit", "-m", "head")
+
+            selection = json.loads(self._select(root, "--max-impacted-per-package", "2").stdout)
+            self.assertEqual(
+                [x["name"] for x in selection["impacted"]],
+                ["TestZetaCompanion", "TestAlphaDirect"],
+            )
+
+    def test_asymmetric_nested_module_is_skipped_symmetrically(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            git = self._init_repo(root, {
+                "go.mod": "module example.test/fixture\n\ngo 1.26\n",
+                "submod/sub.go": "package submod\nfunc Sub() int { return 1 }\n",
+                "submod/sub_test.go": "package submod\nimport \"testing\"\nfunc TestSub(t *testing.T) { _ = Sub() }\n",
+            })
+            (root / "submod/go.mod").write_text("module example.test/submod\n\ngo 1.26\n")
+            (root / "submod/sub.go").write_text("package submod\nfunc Sub() int { return 2 }\n")
+            git("add", ".")
+            git("commit", "-m", "add-nested-go-mod")
+            selection = json.loads(self._select(root).stdout)
+            self.assertEqual(selection["direct"], [])
+            self.assertEqual(selection["impacted"], [])
 
     def test_measure_changed_tests_runs_impacted_without_direct_and_handles_summary(self):
         impacted = [{"package": "./internal/foo", "file": "internal/foo/a_test.go", "name": "TestImpacted", "reason": "impl_impact"}]
@@ -1553,7 +1615,98 @@ class ImpactedTestsTest(unittest.TestCase):
                 )
             self.assertEqual(status, 1)
             self.assertIn("Impacted race pass incomplete", err.getvalue())
+            self.assertIn("Split the pull request", err.getvalue())
             self.assertIn("incomplete", summary_file.read_text(encoding="utf-8"))
+            self.assertGreater(planner.IMPACTED_RESERVE_SECONDS, planner.IMPACTED_PACKAGE_TIMEOUT_SECONDS)
+
+    def test_paired_base_respects_impacted_reserve_so_impacted_still_runs(self):
+        package = "example.test/internal/proxy"
+        direct = [{"package": "./internal/proxy", "file": "internal/proxy/a_test.go", "name": "TestNew", "new": True}]
+        impacted = [{"package": "./internal/proxy", "file": "internal/proxy/b_test.go", "name": "TestImpacted", "reason": "impl_impact"}]
+        plan = {
+            "trees": {"proxy": {"TestOld": 850.0}},
+            "names": {tree: ([] if tree != "proxy" else ["TestOld", "TestNew"]) for tree in planner.TEST_SPLITS},
+            "packages": {},
+            "inventory": [package],
+        }
+        now = [0.0]
+        deadline = planner.IMPACTED_RESERVE_SECONDS + 200.0
+        commands = []
+
+        def fake_run(command, stream, root, remaining):
+            commands.append((list(command), root, remaining))
+            if "-json" in command:
+                # Direct head run consumes 170s, leaving IMPACTED_RESERVE_SECONDS + 30s
+                # (< IMPACTED_RESERVE_SECONDS + MEASURE_MIN_START_SECONDS), so paired base
+                # must be skipped while impacted still gets the full reserve.
+                for event in (
+                    {"Action": "run", "Test": "TestNew"},
+                    {"Action": "pass", "Test": "TestNew", "Elapsed": 10.0},
+                    {"Action": "pass", "Elapsed": 10.0},
+                ):
+                    stream.write(json.dumps({"Package": package, **event}) + "\n")
+                now[0] += 170.0
+            else:
+                now[0] += 10.0
+            return 0
+
+        def fake_resolve(items, tags, import_paths=None):
+            if import_paths is not None:
+                for item in items:
+                    import_paths[item["package"]] = package
+            return {package: sorted({item["name"] for item in items})}
+
+        with tempfile.TemporaryDirectory() as directory:
+            summary_file = Path(directory) / "summary.md"
+            with patch.object(planner, "measurement_base", return_value=nullcontext(Path("base"))), \
+                 patch.object(planner, "runnable_changed_tests", side_effect=fake_resolve), \
+                 patch.object(planner, "prediction_plan", return_value=plan), \
+                 patch.object(planner, "list_packages", return_value=[package]), \
+                 patch.object(planner, "run_measurement", side_effect=fake_run), \
+                 patch.object(planner, "base_pair_needed", return_value=True), \
+                 patch.object(planner, "check_budget", return_value=0), \
+                 redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+                status = planner.measure_changed_tests(
+                    direct, "", Path(directory) / "changed.json", "base-sha",
+                    deadline_seconds=deadline, clock=lambda: now[0],
+                    impacted=impacted, truncated=[], summary_path=summary_file,
+                )
+            self.assertEqual(status, 0)
+            # Only direct head (-json) and impacted (no -json) ran; base checkout was skipped to keep the reserve.
+            self.assertEqual(len(commands), 2)
+            self.assertEqual(commands[0][1], planner.ROOT)
+            self.assertIn("-json", commands[0][0])
+            self.assertNotIn("-json", commands[1][0])
+            self.assertIn("-run=^(?:TestImpacted)$", commands[1][0])
+            self.assertGreaterEqual(commands[1][2], planner.IMPACTED_RESERVE_SECONDS)
+            summary_text = summary_file.read_text(encoding="utf-8")
+            self.assertIn("| Direct changed tests | 1 | 1 | passed |", summary_text)
+            self.assertIn("| Intra-package impacted race | 1 | 1 | passed |", summary_text)
+
+    def test_escaping_and_include_impacted_cli_guard(self):
+        with tempfile.TemporaryDirectory() as directory:
+            summary_file = Path(directory) / "esc.md"
+            with redirect_stdout(io.StringIO()) as out, redirect_stderr(io.StringIO()):
+                status = planner.run_impacted_race_tests(
+                    {},
+                    [{"package": "./pkg|bad\n%evil", "reason": "per_package_cap", "selected": 1, "total_candidates": 2}],
+                    "",
+                    lambda: 300.0,
+                    summary_path=summary_file,
+                )
+            self.assertEqual(status, 0)
+            self.assertIn("%0A%25evil", out.getvalue())
+            self.assertNotIn("\n%evil", out.getvalue())
+            summary_text = summary_file.read_text(encoding="utf-8")
+            self.assertIn("\\|bad", summary_text)
+            self.assertIn("| Direct changed tests | 0 | 0 | none |", summary_text)
+
+        with patch.object(planner.sys, "argv", ["ci_test_packages.py", "--include-impacted"]), \
+             redirect_stderr(io.StringIO()) as err:
+            with self.assertRaises(SystemExit) as ctx:
+                planner.main()
+            self.assertEqual(ctx.exception.code, 2)
+            self.assertIn("--include-impacted needs --changed-tests-base", err.getvalue())
 
     def test_workflow_wires_go_diff_and_include_impacted(self):
         workflow = (planner.ROOT / ".github/workflows/ci.yaml").read_text(encoding="utf-8")

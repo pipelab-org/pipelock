@@ -59,6 +59,8 @@ type impactedTest struct {
 	New      bool   `json:"new"`
 	Reason   string `json:"reason"`
 	priority int
+	hops     int
+	sameFile bool
 }
 
 type truncation struct {
@@ -493,6 +495,8 @@ type symbolSeed struct {
 	pkgName string
 	symbol  string
 	reason  string
+	file    string
+	hops    int
 }
 
 func symbolMatchesPackage(seed symbolSeed, targetPkg string) bool {
@@ -519,16 +523,16 @@ func selectWithImpacted(base, head string, includeImpacted bool, limits impactLi
 	if err != nil {
 		return nil, err
 	}
+	isNestedEither := func(file string) bool {
+		return inNestedModule(file, baseNested) || inNestedModule(file, headNested)
+	}
 	dirs := make(map[string]bool)
 	for _, file := range strings.Split(string(diff), "\x00") {
 		if file == "" {
 			continue
 		}
 		if includeImpacted {
-			if !goSource(file) {
-				continue
-			}
-			if inNestedModule(file, baseNested) && inNestedModule(file, headNested) {
+			if !goSource(file) || isNestedEither(file) {
 				continue
 			}
 		} else {
@@ -539,11 +543,11 @@ func selectWithImpacted(base, head string, includeImpacted bool, limits impactLi
 		dirs[path.Dir(file)] = true
 	}
 
-	filesByDir := func(tree []string, nested map[string]bool) map[string][]string {
+	filesByDir := func(tree []string) map[string][]string {
 		out := make(map[string][]string)
 		for _, file := range tree {
 			if includeImpacted {
-				if !goSource(file) || inNestedModule(file, nested) {
+				if !goSource(file) || isNestedEither(file) {
 					continue
 				}
 			} else {
@@ -559,8 +563,8 @@ func selectWithImpacted(base, head string, includeImpacted bool, limits impactLi
 		return out
 	}
 
-	baseFilesByDir := filesByDir(baseTree, baseNested)
-	headFilesByDir := filesByDir(headTree, headNested)
+	baseFilesByDir := filesByDir(baseTree)
+	headFilesByDir := filesByDir(headTree)
 
 	sortedDirs := make([]string, 0, len(dirs))
 	for d := range dirs {
@@ -608,21 +612,37 @@ func selectWithImpacted(base, head string, includeImpacted bool, limits impactLi
 
 		pkgPath := "./" + d
 		selected := make(map[string]impactedTest)
-		addImpacted := func(t test, reason string) {
+		betterCandidate := func(a, b impactedTest) bool {
+			if a.sameFile != b.sameFile {
+				return a.sameFile
+			}
+			if a.hops != b.hops {
+				return a.hops < b.hops
+			}
+			if a.priority != b.priority {
+				return a.priority < b.priority
+			}
+			if a.File != b.File {
+				return a.File < b.File
+			}
+			return a.Name < b.Name
+		}
+		addImpacted := func(t test, reason string, hops int, sameFile bool) {
 			if directNames[t.Name] {
 				return
 			}
-			prio := reasonPriority(reason)
 			cand := impactedTest{
 				File:     t.File,
 				Package:  t.Package,
 				Name:     t.Name,
 				New:      false,
 				Reason:   reason,
-				priority: prio,
+				priority: reasonPriority(reason),
+				hops:     hops,
+				sameFile: sameFile,
 			}
 			if prev, exists := selected[t.Name]; exists {
-				if cand.priority < prev.priority || (cand.priority == prev.priority && cand.File < prev.File) {
+				if betterCandidate(cand, prev) {
 					selected[t.Name] = cand
 				}
 				return
@@ -648,7 +668,7 @@ func selectWithImpacted(base, head string, includeImpacted bool, limits impactLi
 		}
 		if testMainChanged {
 			for _, t := range headSnap.allTests {
-				addImpacted(t, reasonTestMain)
+				addImpacted(t, reasonTestMain, 0, false)
 			}
 		}
 
@@ -670,7 +690,7 @@ func selectWithImpacted(base, head string, includeImpacted bool, limits impactLi
 		}
 		if initChanged {
 			for _, t := range headSnap.allTests {
-				addImpacted(t, reasonInit)
+				addImpacted(t, reasonInit, 0, false)
 			}
 		}
 
@@ -683,7 +703,7 @@ func selectWithImpacted(base, head string, includeImpacted bool, limits impactLi
 			if rec.isTestFile {
 				reason = reasonHelper
 			}
-			seed := symbolSeed{pkgName: rec.pkgName, symbol: rec.symbol, reason: reason}
+			seed := symbolSeed{pkgName: rec.pkgName, symbol: rec.symbol, reason: reason, file: rec.file, hops: 0}
 			seeds = append(seeds, seed)
 			if !rec.isTestFile && rec.isFuncOrMethod {
 				implFuncFiles[rec.file] = append(implFuncFiles[rec.file], seed)
@@ -701,14 +721,34 @@ func selectWithImpacted(base, head string, includeImpacted bool, limits impactLi
 			}
 		}
 
-		// Transitive propagation through test helpers.
-		propagate := func(initial []symbolSeed) map[string]string {
-			// Map symbolKey (pkgName|symbol) -> best reason.
+		type testMatch struct {
+			reason   string
+			hops     int
+			sameFile bool
+		}
+		seedCompanion := func(seed symbolSeed, testFile string) bool {
+			if seed.file == "" {
+				return false
+			}
+			if strings.HasSuffix(seed.file, "_test.go") {
+				return seed.file == testFile
+			}
+			return isCompanionTestFile(seed.file, testFile)
+		}
+
+		// Bounded transitive propagation: max 1 hop through impl wrappers and max
+		// 2 hops through test helpers so common package symbols cannot flood every
+		// unrelated test in a large package at equal priority.
+		const (
+			maxImplHops = 1
+			maxTestHops = 2
+		)
+		propagate := func(initial []symbolSeed) map[string]testMatch {
 			active := make(map[string]symbolSeed)
 			addSeed := func(s symbolSeed) bool {
 				k := s.pkgName + "|" + s.symbol
 				if prev, ok := active[k]; ok {
-					if reasonPriority(s.reason) < reasonPriority(prev.reason) {
+					if s.hops < prev.hops || (s.hops == prev.hops && reasonPriority(s.reason) < reasonPriority(prev.reason)) {
 						active[k] = s
 						return true
 					}
@@ -723,31 +763,51 @@ func selectWithImpacted(base, head string, includeImpacted bool, limits impactLi
 			changed := true
 			for changed {
 				changed = false
+				current := make([]symbolSeed, 0, len(active))
+				for _, seed := range active {
+					current = append(current, seed)
+				}
 				for _, id := range headSnap.implDecls {
-					for _, seed := range active {
-						if id.refs[seed.symbol] && symbolMatchesPackage(seed, id.pkgName) {
-							if addSeed(symbolSeed{pkgName: id.pkgName, symbol: id.symbol, reason: seed.reason}) {
+					for _, seed := range current {
+						if seed.hops >= maxImplHops {
+							continue
+						}
+						// Impl-to-impl propagation stays within the same implementation package.
+						if id.pkgName == seed.pkgName && id.refs[seed.symbol] {
+							if addSeed(symbolSeed{pkgName: id.pkgName, symbol: id.symbol, reason: seed.reason, file: seed.file, hops: seed.hops + 1}) {
 								changed = true
 							}
 						}
 					}
 				}
 				for _, td := range headSnap.testDecls {
-					for _, seed := range active {
+					for _, seed := range current {
+						if seed.hops >= maxTestHops {
+							continue
+						}
 						if td.refs[seed.symbol] && symbolMatchesPackage(seed, td.pkgName) {
-							if addSeed(symbolSeed{pkgName: td.pkgName, symbol: td.symbol, reason: seed.reason}) {
+							if addSeed(symbolSeed{pkgName: td.pkgName, symbol: td.symbol, reason: seed.reason, file: seed.file, hops: seed.hops + 1}) {
 								changed = true
 							}
 						}
 					}
 				}
 			}
-			matchedTests := make(map[string]string)
+			matchedTests := make(map[string]testMatch)
 			for _, t := range headSnap.allTests {
 				for _, seed := range active {
 					if t.refs[seed.symbol] && symbolMatchesPackage(seed, t.pkgName) {
-						if prev, ok := matchedTests[t.Name]; !ok || reasonPriority(seed.reason) < reasonPriority(prev) {
-							matchedTests[t.Name] = seed.reason
+						m := testMatch{
+							reason:   seed.reason,
+							hops:     seed.hops,
+							sameFile: seedCompanion(seed, t.File),
+						}
+						prev, ok := matchedTests[t.Name]
+						if !ok ||
+							(m.sameFile && !prev.sameFile) ||
+							(m.sameFile == prev.sameFile && m.hops < prev.hops) ||
+							(m.sameFile == prev.sameFile && m.hops == prev.hops && reasonPriority(m.reason) < reasonPriority(prev.reason)) {
+							matchedTests[t.Name] = m
 						}
 					}
 				}
@@ -758,8 +818,8 @@ func selectWithImpacted(base, head string, includeImpacted bool, limits impactLi
 		if len(seeds) > 0 {
 			matched := propagate(seeds)
 			for _, t := range headSnap.allTests {
-				if reason, ok := matched[t.Name]; ok {
-					addImpacted(t, reason)
+				if m, ok := matched[t.Name]; ok {
+					addImpacted(t, m.reason, m.hops, m.sameFile)
 				}
 			}
 		}
@@ -779,7 +839,7 @@ func selectWithImpacted(base, head string, includeImpacted bool, limits impactLi
 				}
 				for _, t := range headSnap.allTests {
 					if isCompanionTestFile(f, t.File) {
-						addImpacted(t, reasonCompanion)
+						addImpacted(t, reasonCompanion, 0, true)
 					}
 				}
 			}
@@ -791,13 +851,7 @@ func selectWithImpacted(base, head string, includeImpacted bool, limits impactLi
 				cands = append(cands, cand)
 			}
 			sort.Slice(cands, func(i, j int) bool {
-				if cands[i].priority != cands[j].priority {
-					return cands[i].priority < cands[j].priority
-				}
-				if cands[i].File != cands[j].File {
-					return cands[i].File < cands[j].File
-				}
-				return cands[i].Name < cands[j].Name
+				return betterCandidate(cands[i], cands[j])
 			})
 			candidatesByPkg[pkgPath] = cands
 		}
@@ -814,51 +868,52 @@ func selectWithImpacted(base, head string, includeImpacted bool, limits impactLi
 		return result, nil
 	}
 
-	// Enforce deterministic caps across packages and record every truncation.
+	// Enforce deterministic caps with round-robin total-cap allocation across
+	// admitted packages so alphabetically early packages cannot starve later ones.
 	pkgNames := make([]string, 0, len(candidatesByPkg))
 	for pkg := range candidatesByPkg {
 		pkgNames = append(pkgNames, pkg)
 	}
 	sort.Strings(pkgNames)
 
-	selectedPackages := 0
+	admitted := pkgNames
+	droppedForPkgCap := []string(nil)
+	if len(admitted) > limits.maxPackages {
+		droppedForPkgCap = admitted[limits.maxPackages:]
+		admitted = admitted[:limits.maxPackages]
+	}
+
+	perPkgSelected := make(map[string]int, len(admitted))
 	totalSelected := 0
-	for _, pkg := range pkgNames {
+	for totalSelected < limits.maxTotal {
+		progressed := false
+		for _, pkg := range admitted {
+			if totalSelected >= limits.maxTotal {
+				break
+			}
+			count := perPkgSelected[pkg]
+			if count < len(candidatesByPkg[pkg]) && count < limits.maxPerPackage {
+				perPkgSelected[pkg] = count + 1
+				totalSelected++
+				progressed = true
+			}
+		}
+		if !progressed {
+			break
+		}
+	}
+
+	for _, pkg := range admitted {
 		cands := candidatesByPkg[pkg]
-		if totalSelected >= limits.maxTotal {
-			result.Truncated = append(result.Truncated, truncation{
-				Package:         pkg,
-				Reason:          "total_cap",
-				TotalCandidates: len(cands),
-				Selected:        0,
-			})
-			continue
-		}
-		if selectedPackages >= limits.maxPackages {
-			result.Truncated = append(result.Truncated, truncation{
-				Package:         pkg,
-				Reason:          "package_cap",
-				TotalCandidates: len(cands),
-				Selected:        0,
-			})
-			continue
-		}
-		keep := len(cands)
-		truncReason := ""
-		if keep > limits.maxPerPackage {
-			keep = limits.maxPerPackage
-			truncReason = "per_package_cap"
-		}
-		if totalSelected+keep > limits.maxTotal {
-			keep = limits.maxTotal - totalSelected
-			truncReason = "total_cap"
-		}
+		keep := perPkgSelected[pkg]
 		if keep > 0 {
 			result.Impacted = append(result.Impacted, cands[:keep]...)
-			totalSelected += keep
-			selectedPackages++
 		}
 		if keep < len(cands) {
+			truncReason := "per_package_cap"
+			if keep < limits.maxPerPackage {
+				truncReason = "total_cap"
+			}
 			result.Truncated = append(result.Truncated, truncation{
 				Package:         pkg,
 				Reason:          truncReason,
@@ -866,6 +921,15 @@ func selectWithImpacted(base, head string, includeImpacted bool, limits impactLi
 				Selected:        keep,
 			})
 		}
+	}
+	for _, pkg := range droppedForPkgCap {
+		cands := candidatesByPkg[pkg]
+		result.Truncated = append(result.Truncated, truncation{
+			Package:         pkg,
+			Reason:          "package_cap",
+			TotalCandidates: len(cands),
+			Selected:        0,
+		})
 	}
 
 	return result, nil

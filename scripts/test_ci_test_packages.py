@@ -53,6 +53,7 @@ class SelectorHeadroomTests(unittest.TestCase):
              redirect_stdout(out):
             self.assertEqual(ci_test_packages.check_selectors(), 0)
         self.assertEqual(out.getvalue().count("::warning title="), 1)
+        self.assertIn("TEST_SPLITS/UNIT_SPLITS", out.getvalue())
         err = io.StringIO()
         with patch.object(ci_test_packages, "SHARDS", ("a",)), \
              patch.object(ci_test_packages, "shard_selector", side_effect=ValueError("final sub-shard remedy")), \

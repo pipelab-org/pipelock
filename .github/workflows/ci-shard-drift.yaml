@@ -58,6 +58,9 @@ jobs:
           set -uo pipefail
           python3 scripts/ci_test_durations.py --write --ci-artifacts "$RUNNER_TEMP/timing" || exit $?
           status=0
+          selector_out="$RUNNER_TEMP/selector-headroom.txt"
+          python3 scripts/ci_test_packages.py --check-selectors --verbose > "$selector_out" 2>&1 || status=1
+          grep -E '^::(warning|error) ' "$selector_out" || true
           {
             echo '## CI shard drift'
             echo
@@ -66,7 +69,7 @@ jobs:
             echo '```'
             python3 scripts/ci_test_packages.py --check-budget || status=1
             python3 scripts/ci_test_packages.py --tags enterprise --check-budget || status=1
-            python3 scripts/ci_test_packages.py --check-selectors --verbose || status=1
+            cat "$selector_out"
             echo '```'
             echo
             git diff --stat -- scripts/ci_test_durations.json

@@ -1197,10 +1197,10 @@ jobs:
 
   # Run on every event so documentation-only PRs report success too. Main's
   # complete race lane already measures all tests; only PR/queue candidates need
-  # this targeted pass. With --include-impacted this also race-checks bounded
-  # intra-package impacted tests for non-test .go and test-helper edits
-  # (cross-package consumer races remain proven by main's full race lane, and
-  # shared-helper slowdowns are measured by the weekly ci-shard-drift.yaml job).
+  # this targeted pass. With --include-impacted this also race-checks a bounded
+  # intra-package impacted test sample ranked by companion file and symbol
+  # reference distance (cross-package consumer races remain proven by main's
+  # full race lane, and shared-helper slowdowns use weekly ci-shard-drift.yaml).
   test-changed-race-go126:
     needs: [security-scan]
     runs-on: ubuntu-latest
