@@ -998,9 +998,12 @@ func TestInjectionDecodeLimitsCheckedBeforeNesting(t *testing.T) {
 		{
 			name: "outbound work limit",
 			setup: func(w *injectionWalk, _ *injectionDecodeView) {
+				// Keep workLimit above the fixture's nesting derivation cost
+				// so a reordered outbound guard derives parent nesting instead
+				// of failing the nesting budget first.
 				w.outbound = true
-				w.workLimit = 10
-				w.expanded = 10
+				w.workLimit = 4096
+				w.expanded = w.workLimit
 			},
 		},
 	}
@@ -1041,8 +1044,9 @@ func TestInjectionDecodeLimitsCheckedBeforeNesting(t *testing.T) {
 			if !w.incomplete {
 				t.Fatal("limit-exceeded view was not marked incomplete")
 			}
-			if parentNest.ready || q.views[head].nestReady {
-				t.Fatal("nesting was derived even though candidate/size/work limit already rejected the view")
+			if parentNest.ready || q.views[head].nestReady || parentNest.exhausted || w.nestingWork != 0 {
+				t.Fatalf("nesting ran despite preflight rejection (ready=%v storedReady=%v exhausted=%v work=%d)",
+					parentNest.ready, q.views[head].nestReady, parentNest.exhausted, w.nestingWork)
 			}
 		})
 	}
