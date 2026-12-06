@@ -259,6 +259,12 @@ type injectionWalk struct {
 	// early stop in phase 1 preserves incompleteness.
 	deferred []injectionDeferredHead
 	pending  int
+	// nestCached lists queue indices whose non-zero nesting maps are currently
+	// charged to extendedUsed (oldest first), and nestCacheBytes is their exact
+	// retained byte sum. Cached maps have strictly lower priority than view
+	// admission and are evicted on demand if a phase-2 view needs their space.
+	nestCached     []int
+	nestCacheBytes int
 }
 
 func (w *injectionWalk) nestingLimit() int {
@@ -302,11 +308,68 @@ func (w *injectionWalk) expand(ctx context.Context, start int, extended bool) (b
 
 type injectionParentNesting struct {
 	nesting        injectionNesting
+	pending        []derivedInjectionNesting
 	ready          bool
 	exhausted      bool
 	exact          injectionNesting
 	exactReady     bool
 	exactExhausted bool
+}
+
+// cacheNesting retains a compacted nesting map on q.views[index] only when it
+// fits within the remaining phase-2 allowance after view admission.
+func (w *injectionWalk) cacheNesting(index int, nesting injectionNesting) {
+	stored := &w.queue.views[index]
+	if stored.nestReady {
+		return
+	}
+	nesting.compact()
+	nestCost := nesting.retainedBytes()
+	if nestCost == 0 {
+		stored.nesting, stored.nestReady = nesting, true
+		return
+	}
+	if !w.extended || nestCost > maxDecodeTotalBytes-w.extendedUsed {
+		return
+	}
+	stored.nesting, stored.nestReady = nesting, true
+	w.extendedUsed += nestCost
+	w.nestCacheBytes += nestCost
+	w.nestCached = append(w.nestCached, index)
+}
+
+func (w *injectionWalk) cachePendingNesting(parentNest *injectionParentNesting) {
+	if len(parentNest.pending) == 0 {
+		return
+	}
+	// Cache deepest ancestors first (starting at the expanded parent head) so
+	// future lookups stop as close to the frontier as possible.
+	for i := len(parentNest.pending) - 1; i >= 0; i-- {
+		entry := parentNest.pending[i]
+		w.cacheNesting(entry.index, entry.nesting)
+	}
+	parentNest.pending = nil
+}
+
+// reclaimNestingCache evicts previously cached nesting maps (oldest first)
+// until needed bytes fit within the phase-2 retained allowance.
+func (w *injectionWalk) reclaimNestingCache(needed int) {
+	for w.extendedUsed+needed > maxDecodeTotalBytes && len(w.nestCached) > 0 {
+		idx := w.nestCached[0]
+		w.nestCached = w.nestCached[1:]
+		stored := &w.queue.views[idx]
+		if !stored.nestReady {
+			continue
+		}
+		freed := stored.nesting.retainedBytes()
+		stored.nesting = injectionNesting{}
+		stored.nestReady = false
+		w.extendedUsed -= freed
+		w.nestCacheBytes -= freed
+	}
+	if len(w.nestCached) == 0 {
+		w.nestCached = nil
+	}
 }
 
 // expandParent decodes one parent head once and admits each produced child.
@@ -400,13 +463,14 @@ func (w *injectionWalk) admit(head int, parent injectionDecodeView, nested bool,
 				w.drop(head, false, reported)
 				return true
 			}
-			derived, ok := queue.nesting(head, used, maxDecodeTotalBytes, &w.nestingWork, w.nestingLimit())
+			derived, pending, ok := queue.nesting(head, &w.nestingWork, w.nestingLimit())
 			if !ok {
 				parentNest.exhausted = true
 				w.drop(head, false, reported)
 				return true
 			}
 			parentNest.nesting = derived
+			parentNest.pending = pending
 			parentNest.ready = true
 		}
 		nesting = deriveInjectionNestingForView(parent.text, parentNest.nesting, view)
@@ -445,27 +509,34 @@ func (w *injectionWalk) admit(head int, parent injectionDecodeView, nested bool,
 	if charge {
 		remaining -= *used
 	}
-	lineCount, cost, useLines := queue.lineCost(view.text, remaining, !charge)
+	budget := remaining
+	if w.extended && charge {
+		budget += w.nestCacheBytes
+	}
+	lineCount, cost, useLines := queue.lineCost(view.text, budget, !charge)
 	sparse := charge && len(view.text) <= inboundSparseInjectionDecodeBytes-w.sparseExpanded
 	// In the second phase, a legacy transform of the whole view, such as
 	// quoted-printable decoding, aligns and packs like a labeled one. A
 	// decoded payload is new text, and its alignment fails on the length
 	// check.
-	aligned := (view.label != "" || w.extended) && len(view.text) >= responseMemoMinBytes && (cost <= remaining || sparse)
+	aligned := (view.label != "" || w.extended) && len(view.text) >= responseMemoMinBytes && (cost <= budget || sparse)
 	var alignment injectionDecodeAlignment
 	var stored storedInjectionView
 	useSparse := false
 	if aligned {
 		alignment = queue.align(head, parent, view)
 		if sparse {
-			if packed, sparseCost := alignment.prepare(view.text, remaining); sparseCost != 0 && sparseCost < cost {
+			if packed, sparseCost := alignment.prepare(view.text, budget); sparseCost != 0 && sparseCost < cost {
 				stored, cost, useLines, useSparse = packed, sparseCost, false, true
 			}
 		}
 	}
-	if cost > remaining {
+	if cost > budget {
 		w.drop(head, true, reported)
 		return true
+	}
+	if w.extended && charge && cost > remaining {
+		w.reclaimNestingCache(cost)
 	}
 	switch {
 	case useSparse:
@@ -499,18 +570,14 @@ func (w *injectionWalk) admit(head int, parent injectionDecodeView, nested bool,
 		view.label = spanViewLabel(view.label, parent.label)
 	}
 	stored.lineage = head
-	if nested {
-		nesting.compact()
-		nestCost := nesting.retainedBytes()
-		if nestCost == 0 || (charge && nestCost <= remaining-cost) {
-			stored.nesting, stored.nestReady = nesting, true
-			cost += nestCost
-		}
-	}
 	queue.add(stored, view, digest)
 	if charge {
 		*used += cost
 		w.expanded += len(view.text)
+	}
+	if nested {
+		w.cachePendingNesting(parentNest)
+		w.cacheNesting(len(queue.views)-1, nesting)
 	}
 	return w.deliver(head, parent, view, alignment, aligned, &queue.views[len(queue.views)-1].proof)
 }

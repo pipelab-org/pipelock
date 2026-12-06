@@ -330,15 +330,20 @@ func (q *injectionDecodeQueue) canDeriveNesting(index, work, workLimit int) bool
 	return true
 }
 
-// nesting returns the byte nesting levels of a view, derived on first use
-// from its lineage. Only views whose lineage reaches the depth cap need it.
-// Derived maps are cached in the queue only when their retained run slice fits
-// within the caller's remaining budget; otherwise they are recomputed on demand
-// within the caller's per-walk derivation work budget so exact admission is
-// preserved without exceeding retained memory or multiplying CPU.
-func (q *injectionDecodeQueue) nesting(index int, used *int, limit int, work *int, workLimit int) (injectionNesting, bool) {
+type derivedInjectionNesting struct {
+	index   int
+	nesting injectionNesting
+}
+
+// nesting derives the byte nesting levels of a view on first use from its
+// lineage without charging or mutating the caller's retained-byte budget.
+// Zero-cost maps are marked ready immediately; non-zero compacted maps are
+// returned in derived (shallowest ancestor first, ending at index) so the
+// caller can reserve view storage first and cache maps only from remaining
+// space, bounded by the caller's per-walk derivation work budget.
+func (q *injectionDecodeQueue) nesting(index int, work *int, workLimit int) (injectionNesting, []derivedInjectionNesting, bool) {
 	if q.views[index].nestReady {
-		return q.views[index].nesting, true
+		return q.views[index].nesting, nil, true
 	}
 	var chain []int
 	cur := index
@@ -347,7 +352,7 @@ func (q *injectionDecodeQueue) nesting(index int, used *int, limit int, work *in
 		parentIdx := q.views[cur].lineage
 		totalWork += q.nestingStepWorkBytes(parentIdx, cur)
 		if work != nil && totalWork > workLimit-*work {
-			return injectionNesting{}, false
+			return injectionNesting{}, nil, false
 		}
 		chain = append(chain, cur)
 		cur = parentIdx
@@ -355,6 +360,7 @@ func (q *injectionDecodeQueue) nesting(index int, used *int, limit int, work *in
 	nesting := q.views[cur].nesting
 	var prevText string
 	prevLoaded := false
+	derived := make([]derivedInjectionNesting, 0, len(chain))
 	for i := len(chain) - 1; i >= 0; i-- {
 		next := chain[i]
 		stepCost := q.nestingStepWorkBytes(cur, next)
@@ -378,17 +384,15 @@ func (q *injectionDecodeQueue) nesting(index int, used *int, limit int, work *in
 			prevLoaded = true
 		}
 		nesting.compact()
-		nestCost := nesting.retainedBytes()
-		stored := &q.views[next]
-		if nestCost == 0 || (used != nil && nestCost <= limit-*used) {
-			if used != nil {
-				*used += nestCost
-			}
+		if nesting.retainedBytes() == 0 {
+			stored := &q.views[next]
 			stored.nesting, stored.nestReady = nesting, true
+		} else {
+			derived = append(derived, derivedInjectionNesting{index: next, nesting: nesting})
 		}
 		cur = next
 	}
-	return nesting, true
+	return nesting, derived, true
 }
 
 // exactNesting derives uncompressed per-byte nesting for index from its

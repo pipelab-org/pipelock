@@ -1486,6 +1486,137 @@ func TestInjectionDecodeNestingCacheBudgetBounded(t *testing.T) {
 			t.Fatalf("charged retained storage (%d) exceeded 2*maxDecodeTotalBytes (%d)", charged, 2*maxDecodeTotalBytes)
 		}
 	})
+
+	t.Run("allowance_fits_child_or_map_not_both", func(t *testing.T) {
+		findStep := func(t *testing.T, q *injectionDecodeQueue, parentHead int, kind injectionDecodeStepKind) (injectionDecodeView, injectionDecodeView) {
+			t.Helper()
+			parent := q.decodeView(parentHead)
+			children, _ := expandResponseDecodeStep(t.Context(), parent.text, responseDecodeStepOptions{
+				applied: parent.applied, additionalInjection: true, recoverQP: true, withSpans: true,
+			})
+			for _, ch := range children {
+				if ch.stepKind == kind {
+					return parent, ch
+				}
+			}
+			t.Fatalf("parent head %d did not produce step kind %d (got %d children)", parentHead, kind, len(children))
+			return injectionDecodeView{}, injectionDecodeView{}
+		}
+
+		// Measure the exact child storage cost and ancestor map costs.
+		qChild, wChild, headChild := buildDepth5Queue(t)
+		parentChild, childMeasure := findStep(t, qChild, headChild, injectionStepQuotedPrintable)
+		var pnChild injectionParentNesting
+		wChild.extendedUsed = maxDecodeTotalBytes - 1024 // text only, no map caching
+		beforeMeasure := wChild.extendedUsed
+		if !wChild.admit(headChild, parentChild, true, &pnChild, childMeasure) {
+			t.Fatal("measurement admit stopped walk")
+		}
+		childCost := wChild.extendedUsed - beforeMeasure
+
+		qMap, wMap, headMap := buildDepth5Queue(t)
+		parentMap, mapChild := findStep(t, qMap, headMap, injectionStepQuotedPrintable)
+		var pnMap injectionParentNesting
+		if !wMap.admit(headMap, parentMap, true, &pnMap, mapChild) {
+			t.Fatal("map measurement admit stopped walk")
+		}
+		headMapCost := qMap.views[headMap].nesting.retainedBytes()
+		minAncestorMapCost := headMapCost
+		for i := 1; i <= headMap; i++ {
+			if c := qMap.views[i].nesting.retainedBytes(); c > 0 && c < minAncestorMapCost {
+				minAncestorMapCost = c
+			}
+		}
+		if childCost <= 0 || minAncestorMapCost <= childCost || headMapCost <= childCost {
+			t.Fatalf("unexpected costs: childCost=%d minAncestorMapCost=%d headMapCost=%d", childCost, minAncestorMapCost, headMapCost)
+		}
+
+		// Boundary 1: remaining allowance fits the smallest ancestor map alone
+		// and fits the shallow child alone, but cannot fit both together.
+		allowance := minAncestorMapCost + childCost/2
+		if allowance < minAncestorMapCost || allowance < childCost || allowance >= minAncestorMapCost+childCost {
+			t.Fatalf("invalid boundary allowance %d for childCost=%d minAncestorMapCost=%d", allowance, childCost, minAncestorMapCost)
+		}
+		q, w, head := buildDepth5Queue(t)
+		w.extendedUsed = maxDecodeTotalBytes - allowance
+		parent, shallow6 := findStep(t, q, head, injectionStepQuotedPrintable)
+		var pn injectionParentNesting
+		beforeViews := len(q.views)
+		if !w.admit(head, parent, true, &pn, shallow6) {
+			t.Fatal("boundary admission stopped walk")
+		}
+		if len(q.views) != beforeViews+1 || w.incomplete {
+			t.Fatalf("shallow child dropped when allowance (%d) fit child (%d) or map (%d) but not both (views %d->%d, incomplete=%v)",
+				allowance, childCost, minAncestorMapCost, beforeViews, len(q.views), w.incomplete)
+		}
+		if w.extendedUsed > maxDecodeTotalBytes {
+			t.Fatalf("w.extendedUsed (%d) exceeded maxDecodeTotalBytes (%d)", w.extendedUsed, maxDecodeTotalBytes)
+		}
+		charged, _ := queueRetainedStorageBytes(q)
+		if charged > w.used+w.extendedUsed || charged > 2*maxDecodeTotalBytes {
+			t.Fatalf("charged retained storage (%d) exceeded accounting (%d+%d) or 2*maxDecodeTotalBytes (%d)",
+				charged, w.used, w.extendedUsed, 2*maxDecodeTotalBytes)
+		}
+
+		// Verify a genuine level-6 child on the same lineage is still rejected.
+		depth6Head := len(q.views) - 1
+		parent6, step4 := findStep(t, q, depth6Head, injectionStepURLForm)
+		var pn6 injectionParentNesting
+		w.admit(depth6Head, parent6, true, &pn6, step4)
+		head4 := len(q.views) - 1
+		parent4, step5 := findStep(t, q, head4, injectionStepQuotedPrintable)
+		var pn4 injectionParentNesting
+		w.admit(head4, parent4, true, &pn4, step5)
+		head5 := len(q.views) - 1
+		parent5, step6 := findStep(t, q, head5, injectionStepQuotedPrintable)
+		var pn5 injectionParentNesting
+		before6 := len(q.views)
+		w.admit(head5, parent5, true, &pn5, step6)
+		if len(q.views) != before6 || !w.incomplete {
+			t.Fatalf("true level-6 child was not rejected at budget boundary (views %d->%d, incomplete=%v)", before6, len(q.views), w.incomplete)
+		}
+
+		// Boundary 2: remaining allowance fits child1 + head's cached map,
+		// leaving less than child2's cost free. Admitting child2 must reclaim
+		// the optional cached map rather than dropping child2.
+		q2, w2, head2 := buildDepth5Queue(t)
+		parent2, child1 := findStep(t, q2, head2, injectionStepQuotedPrintable)
+		_, child2 := findStep(t, q2, head2, injectionStepUnicodeTags)
+		allowance2 := childCost + headMapCost + childCost/2
+		w2.extendedUsed = maxDecodeTotalBytes - allowance2
+		var pn2 injectionParentNesting
+		before1 := len(q2.views)
+		if !w2.admit(head2, parent2, true, &pn2, child1) {
+			t.Fatal("child1 admission stopped walk")
+		}
+		if len(q2.views) != before1+1 || w2.incomplete {
+			t.Fatalf("child1 was dropped (views %d->%d, incomplete=%v)", before1, len(q2.views), w2.incomplete)
+		}
+		if !q2.views[head2].nestReady || q2.views[head2].nesting.retainedBytes() < headMapCost {
+			t.Fatalf("expected head2 nesting map to cache in remaining space (ready=%v retained=%d)", q2.views[head2].nestReady, q2.views[head2].nesting.retainedBytes())
+		}
+		if freeAfter1 := maxDecodeTotalBytes - w2.extendedUsed; freeAfter1 >= childCost {
+			t.Fatalf("test setup vacuous: free space after child1 (%d) already fits child2 (%d)", freeAfter1, childCost)
+		}
+		before2 := len(q2.views)
+		if !w2.admit(head2, parent2, true, &pn2, child2) {
+			t.Fatal("child2 admission stopped walk")
+		}
+		if len(q2.views) != before2+1 || w2.incomplete {
+			t.Fatalf("child2 dropped instead of reclaiming optional nesting cache (views %d->%d, incomplete=%v)", before2, len(q2.views), w2.incomplete)
+		}
+		if q2.views[head2].nestReady || q2.views[head2].nesting.retainedBytes() != 0 {
+			t.Fatalf("cached map was not reclaimed for child2 (ready=%v retained=%d)", q2.views[head2].nestReady, q2.views[head2].nesting.retainedBytes())
+		}
+		if w2.extendedUsed > maxDecodeTotalBytes {
+			t.Fatalf("w2.extendedUsed (%d) exceeded maxDecodeTotalBytes (%d)", w2.extendedUsed, maxDecodeTotalBytes)
+		}
+		charged2, _ := queueRetainedStorageBytes(q2)
+		if charged2 > w2.used+w2.extendedUsed || charged2 > 2*maxDecodeTotalBytes {
+			t.Fatalf("charged2 retained storage (%d) exceeded accounting (%d+%d) or 2*maxDecodeTotalBytes (%d)",
+				charged2, w2.used, w2.extendedUsed, 2*maxDecodeTotalBytes)
+		}
+	})
 }
 
 // On-demand nesting derivation (for uncached lineages when the retained budget
