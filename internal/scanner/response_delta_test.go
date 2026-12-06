@@ -550,11 +550,24 @@ func TestResponseDeltaCancellation(t *testing.T) {
 		t.Fatalf("expected 2 disjoint delta ranges, ok=%v ranges=%v", ok, ranges)
 	}
 
+	assertTwoFixtureMatches := func(t *testing.T, label string, got []ResponseMatch) {
+		t.Helper()
+		if len(got) != 2 {
+			t.Fatalf("%s: got %d matches, want 2 (%+v)", label, len(got), got)
+		}
+		if got[0].PatternName != p.name || got[1].PatternName != p.name ||
+			got[0].MatchText != "fixture" || got[1].MatchText != "fixture" ||
+			got[0].Position == got[1].Position {
+			t.Fatalf("%s: unexpected matches %+v", label, got)
+		}
+	}
+
 	t.Run("matchPlannedCancel_already_canceled", func(t *testing.T) {
 		uncanceled, handled := delta.matchPlannedCancel(p, child, plan, nil)
-		if !handled || len(uncanceled) != 2 {
-			t.Fatalf("uncanceled matchPlannedCancel: handled=%v matches=%d, want true, 2", handled, len(uncanceled))
+		if !handled {
+			t.Fatalf("uncanceled matchPlannedCancel: handled=false, want true")
 		}
+		assertTwoFixtureMatches(t, "uncanceled matchPlannedCancel", uncanceled)
 		canceledCtx, cancel := context.WithCancel(t.Context())
 		cancel()
 		got, handled := delta.matchPlannedCancel(p, child, plan, canceledCtx.Err)
@@ -573,9 +586,10 @@ func TestResponseDeltaCancellation(t *testing.T) {
 
 	t.Run("matchRangesCancel_between_windows_discards_partial", func(t *testing.T) {
 		uncanceled, handled := delta.matchRangesCancel(p, child, ranges, nil)
-		if !handled || len(uncanceled) != 2 {
-			t.Fatalf("uncanceled matchRangesCancel: handled=%v matches=%d, want true, 2", handled, len(uncanceled))
+		if !handled {
+			t.Fatalf("uncanceled matchRangesCancel: handled=false, want true")
 		}
+		assertTwoFixtureMatches(t, "uncanceled matchRangesCancel", uncanceled)
 		// Window 0 runs and matches "fixture"; window 1 sees cancellation and
 		// must discard the first-window match and return (nil, true).
 		checks := 0
@@ -644,9 +658,7 @@ func TestResponseDeltaCancellation(t *testing.T) {
 				// finds both matches (no negative proof poisoned the cache).
 				memo.outboundErr = nil
 				recovered := memo.matchPositioned(pf, patterns, child, positions, delta)
-				if len(recovered) != 2 {
-					t.Fatalf("subsequent uncanceled scan returned %d matches, want 2", len(recovered))
-				}
+				assertTwoFixtureMatches(t, "recovered uncanceled scan", recovered)
 			})
 		}
 	})

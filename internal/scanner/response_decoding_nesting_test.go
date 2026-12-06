@@ -6,6 +6,7 @@ package scanner
 import (
 	"context"
 	"encoding/base64"
+	"errors"
 	stdhtml "html"
 	"math/rand/v2"
 	"strings"
@@ -69,7 +70,11 @@ func TestInjectionNestingIndependentEscapesStayShallow(t *testing.T) {
 	}
 	levels := nestingLevels(n, len(text))
 	for _, decoded := range []string{"A", "B", "&"} {
-		at := strings.Index(text, " "+decoded+" ") + 1
+		idx := strings.Index(text, " "+decoded+" ")
+		if idx < 0 {
+			t.Fatalf("decoded %q missing from %q", decoded, text)
+		}
+		at := idx + 1
 		if levels[at] != 1 {
 			t.Fatalf("decoded %q is at level %d, want 1", decoded, levels[at])
 		}
@@ -81,26 +86,53 @@ func TestInjectionNestingIndependentEscapesStayShallow(t *testing.T) {
 
 func TestInjectionNestingCountsReplacedBytes(t *testing.T) {
 	// Percent decoding produces a JSON escape whose backslash came from the
-	// previous layer. The JSON layer consumes it, so the letter is two deep.
+	// previous layer. The JSON layer consumes it, so the letter is two deep
+	// while untouched padding remains at level 0.
 	root := strings.Repeat("padding words ", 6) + "%5Cu0041" + strings.Repeat(" padding words", 6)
 	percent, percentSpans := iterativeDecodeWithSpans(root, false)
 	json, jsonSpans := decodeJSONUnicodeEscapesWithSpans(percent)
 	n := deriveInjectionNestingForView(root, injectionNesting{}, injectionDecodeView{text: percent, stepKind: injectionStepPercent, spans: percentSpans, hasSpans: true})
+	checkNestingShape(t, n, len(percent))
+	if n.level != 1 {
+		t.Fatalf("step 1 level = %d, want 1", n.level)
+	}
+	pctLevels := nestingLevels(n, len(percent))
+	bsIdx := strings.Index(percent, `\u0041`)
+	if bsIdx < 0 {
+		t.Fatalf("step 1 did not produce JSON escape: %q", percent)
+	}
+	if pctLevels[0] != 0 || pctLevels[len(pctLevels)-1] != 0 || pctLevels[bsIdx] != 1 {
+		t.Fatalf("step 1 byte levels: start=%d backslash=%d end=%d, want 0, 1, 0", pctLevels[0], pctLevels[bsIdx], pctLevels[len(pctLevels)-1])
+	}
 	n = deriveInjectionNestingForView(percent, n, injectionDecodeView{text: json, stepKind: injectionStepJSONUnicode, spans: jsonSpans, hasSpans: true})
+	checkNestingShape(t, n, len(json))
 	if n.level != 2 {
 		t.Fatalf("nested escape level = %d, want 2", n.level)
+	}
+	jsonLevels := nestingLevels(n, len(json))
+	aIdx := strings.Index(json, " A ")
+	if aIdx < 0 {
+		t.Fatalf("step 2 did not produce decoded 'A': %q", json)
+	}
+	if jsonLevels[0] != 0 || jsonLevels[len(jsonLevels)-1] != 0 || jsonLevels[aIdx+1] != 2 {
+		t.Fatalf("step 2 byte levels: start=%d decoded=%d end=%d, want 0, 2, 0", jsonLevels[0], jsonLevels[aIdx+1], jsonLevels[len(jsonLevels)-1])
 	}
 }
 
 func TestInjectionNestingDeletionJoinsNeighbors(t *testing.T) {
 	// Removing markup joins "%2" and "6lt;" into a percent escape whose
-	// output is an entity. Each byte of the chain is one level deeper.
+	// output is an entity. Each byte of the chain is one level deeper while
+	// untouched padding remains at level 0.
 	root := strings.Repeat("padding words ", 6) + "%2<b></b>6lt;" + strings.Repeat(" padding words", 6)
 	htmlOut, htmlSpans, htmlOK := injectionHTMLTextWithSpans(root, true)
+	if !htmlOK {
+		t.Fatal("expected exact HTML spans for markup deletion fixture")
+	}
 	pctOut, pctSpans := iterativeDecodeWithSpans(htmlOut, false)
 	entOut, entSpans, _ := decodeHTMLEntitiesWithSpans(pctOut)
-	if !strings.Contains(entOut, " <") {
-		t.Fatalf("fixture did not decode: %q", entOut)
+	ltIdx := strings.Index(entOut, " < ")
+	if ltIdx < 0 {
+		t.Fatalf("fixture did not decode '<': %q", entOut)
 	}
 	steps := []injectionDecodeView{
 		{text: htmlOut, stepKind: injectionStepHTMLText, spans: htmlSpans, hasSpans: htmlOK},
@@ -109,23 +141,70 @@ func TestInjectionNestingDeletionJoinsNeighbors(t *testing.T) {
 	}
 	var n injectionNesting
 	text := root
-	for _, next := range steps {
+	for i, next := range steps {
 		n = deriveInjectionNestingForView(text, n, next)
+		checkNestingShape(t, n, len(next.text))
+		if n.level != i+1 {
+			t.Fatalf("step %d level = %d, want %d", i+1, n.level, i+1)
+		}
+		lv := nestingLevels(n, len(next.text))
+		if lv[0] != 0 || lv[len(lv)-1] != 0 {
+			t.Fatalf("step %d untouched padding left level 0 (start=%d end=%d)", i+1, lv[0], lv[len(lv)-1])
+		}
 		text = next.text
 	}
-	if n.level != 3 {
-		t.Fatalf("joined chain level = %d, want 3", n.level)
+	finalLevels := nestingLevels(n, len(text))
+	if finalLevels[ltIdx+1] != 3 {
+		t.Fatalf("decoded '<' byte level = %d, want 3", finalLevels[ltIdx+1])
 	}
 }
 
 func TestInjectionNestingInsertionConsumesNeighbors(t *testing.T) {
+	// Non-uniform parent: byte 9 is at level 2, bytes 31..35 are at level 4,
+	// and all other bytes are at level 0. Inserting at source offset 10
+	// touches neighbor 9 (level 2) and neighbor 10 (level 0), so the inserted
+	// bytes must sit at level 3 (not 1 and not global parent.level+1 == 5),
+	// while untouched regions retain their original levels.
 	parent := "abcdefghijklmnopqrstuvwxyz0123456789"
 	child := parent[:10] + "INSERTED" + parent[10:]
-	base := uniformInjectionNesting(len(parent), 1)
+	base := injectionNesting{
+		runs: []injectionNestRun{
+			{end: 9, level: 0},
+			{end: 10, level: 2},
+			{end: 31, level: 0},
+			{end: len(parent), level: 4},
+		},
+		level: 4,
+	}
 	spans := []injectionDecodeSpan{{sourceStart: 10, sourceEnd: 10, viewStart: 10, viewEnd: 18}}
 	n := deriveInjectionNestingFromSpans(len(parent), base, len(child), spans, true)
-	if n.level != 2 {
-		t.Fatalf("insertion level = %d, want one past its neighbors", n.level)
+	checkNestingShape(t, n, len(child))
+	if n.level != 4 {
+		t.Fatalf("overall max level = %d, want 4 (preserved far run)", n.level)
+	}
+	lv := nestingLevels(n, len(child))
+	for i := range 9 {
+		if lv[i] != 0 {
+			t.Fatalf("untouched prefix byte %d = %d, want 0", i, lv[i])
+		}
+	}
+	if lv[9] != 2 {
+		t.Fatalf("left neighbor byte 9 = %d, want 2", lv[9])
+	}
+	for i := 10; i < 18; i++ {
+		if lv[i] != 3 {
+			t.Fatalf("inserted byte %d = %d, want 3 (one past left neighbor level 2)", i, lv[i])
+		}
+	}
+	for i := 18; i < 39; i++ {
+		if lv[i] != 0 {
+			t.Fatalf("untouched middle byte %d = %d, want 0", i, lv[i])
+		}
+	}
+	for i := 39; i < len(child); i++ {
+		if lv[i] != 4 {
+			t.Fatalf("untouched far byte %d = %d, want 4", i, lv[i])
+		}
 	}
 }
 
@@ -134,17 +213,20 @@ func TestInjectionNestingWithoutSpansCountsLineage(t *testing.T) {
 	child := normalize.PercentUnescapePartial(parent)
 	base := uniformInjectionNesting(len(parent), 3)
 	n := deriveInjectionNestingForView(parent, base, injectionDecodeView{text: child, stepKind: injectionStepUnknown})
-	if n.level != 4 || len(n.runs) != 1 || n.runs[0].end != len(child) {
+	checkNestingShape(t, n, len(child))
+	if n.level != 4 || len(n.runs) != 1 || n.runs[0] != (injectionNestRun{end: len(child), level: 4}) {
 		t.Fatalf("fallback output = %+v, want one run at level 4", n)
 	}
 	invalid := deriveInjectionNestingFromSpans(len(parent), base, len(child), []injectionDecodeSpan{{sourceStart: 5, sourceEnd: 3, viewStart: 0, viewEnd: 1}}, true)
-	if invalid.level != 4 || len(invalid.runs) != 1 || invalid.runs[0].end != len(child) {
+	checkNestingShape(t, invalid, len(child))
+	if invalid.level != 4 || len(invalid.runs) != 1 || invalid.runs[0] != (injectionNestRun{end: len(child), level: 4}) {
 		t.Fatalf("invalid-span fallback = %+v, want one run at level 4", invalid)
 	}
 	// Reversed source bounds whose prefix/tail gaps match still fail validation
 	// and fall back conservatively to parent.level + 1.
 	reversed := deriveInjectionNestingFromSpans(8, uniformInjectionNesting(8, 3), 12, []injectionDecodeSpan{{sourceStart: 5, sourceEnd: 3, viewStart: 5, viewEnd: 7}}, true)
-	if reversed.level != 4 || len(reversed.runs) != 1 || reversed.runs[0].end != 12 {
+	checkNestingShape(t, reversed, 12)
+	if reversed.level != 4 || len(reversed.runs) != 1 || reversed.runs[0] != (injectionNestRun{end: 12, level: 4}) {
 		t.Fatalf("reversed-bounds fallback = %+v, want one run at level 4", reversed)
 	}
 }
@@ -382,8 +464,17 @@ func TestInjectionNestingLowerBoundForRealNestings(t *testing.T) {
 			if next.text == cur {
 				t.Fatalf("step %d (%d) did not change %q", i+1, st.kind, cur)
 			}
+			if st.kind != injectionStepExtract && !next.hasSpans {
+				t.Fatalf("step %d (%d) did not supply exact spans", i+1, st.kind)
+			}
 			n = deriveInjectionNestingForView(cur, n, next)
 			checkNestingShape(t, n, len(next.text))
+			if st.kind != injectionStepExtract {
+				lv := nestingLevels(n, len(next.text))
+				if lv[0] != 0 || lv[len(lv)-1] != 0 {
+					t.Fatalf("step %d (%d) fell back to uniform lineage instead of exact spans (start=%d end=%d)", i+1, st.kind, lv[0], lv[len(lv)-1])
+				}
+			}
 			cur = next.text
 		}
 		return n.level
@@ -576,18 +667,19 @@ func TestInjectionDecodeSpanAndNestingEdgeCases(t *testing.T) {
 				t.Fatalf("case %d unexpectedly valid: %+v", i, spans)
 			}
 			got := deriveInjectionNestingFromSpans(10, parent, 10, spans, true)
-			if got.level != 3 {
-				t.Fatalf("case %d fallback level = %d, want 3", i, got.level)
+			checkNestingShape(t, got, 10)
+			if got.level != 3 || len(got.runs) != 1 || got.runs[0] != (injectionNestRun{end: 10, level: 3}) {
+				t.Fatalf("case %d fallback = %+v, want uniform level 3", i, got)
 			}
 		}
-		if got := deriveInjectionNestingFromSpans(10, parent, 10, []injectionDecodeSpan{{sourceStart: 0, sourceEnd: 1, viewStart: 0, viewEnd: 1}}, false); got.level != 3 {
-			t.Fatalf("unavailable spans fallback level = %d, want 3", got.level)
+		if got := deriveInjectionNestingFromSpans(10, parent, 10, []injectionDecodeSpan{{sourceStart: 0, sourceEnd: 1, viewStart: 0, viewEnd: 1}}, false); got.level != 3 || len(got.runs) != 1 || got.runs[0] != (injectionNestRun{end: 10, level: 3}) {
+			t.Fatalf("unavailable spans fallback = %+v, want uniform level 3", got)
 		}
-		if got := deriveInjectionNestingFromExtract(10, parent, 4, -1, 5); got.level != 3 {
-			t.Fatalf("invalid extract range level = %d, want 3", got.level)
+		if got := deriveInjectionNestingFromExtract(10, parent, 4, -1, 5); got.level != 3 || len(got.runs) != 1 || got.runs[0] != (injectionNestRun{end: 4, level: 3}) {
+			t.Fatalf("invalid extract range = %+v, want uniform level 3", got)
 		}
-		if got := deriveInjectionNestingFromExtract(10, parent, 4, 5, 5); got.level != 3 {
-			t.Fatalf("empty extract range level = %d, want 3", got.level)
+		if got := deriveInjectionNestingFromExtract(10, parent, 4, 5, 5); got.level != 3 || len(got.runs) != 1 || got.runs[0] != (injectionNestRun{end: 4, level: 3}) {
+			t.Fatalf("empty extract range = %+v, want uniform level 3", got)
 		}
 	})
 
@@ -635,17 +727,22 @@ func TestInjectionDecodeSpanAndNestingEdgeCases(t *testing.T) {
 		// parent expands so the next iteration hits ctx.Err().
 		ctx, cancel := context.WithCancel(t.Context())
 		defer cancel()
+		canceled := false
 		text := mixedEscapeText(1)
 		w, err := runInjectionWalk(ctx, text, injectionWalkOptions{
 			outboundWorkLimit:    outboundInjectionDecodeWorkBytes,
 			includeLegacyCovered: true,
 		}, func(_ int, parent, _ injectionDecodeView, _ injectionDecodeAlignment, _ bool, _ *responseDeltaProof) bool {
 			if parent.depth >= responseDecodeMaxDepth {
+				canceled = true
 				cancel()
 			}
 			return true
 		})
-		if err == nil || !w.incomplete {
+		if !canceled {
+			t.Fatal("visitor never reached a depth >= responseDecodeMaxDepth deferred parent")
+		}
+		if !errors.Is(err, context.Canceled) || !w.incomplete {
 			t.Fatalf("expected canceled walk with incomplete=true, got err=%v incomplete=%v", err, w.incomplete)
 		}
 	})

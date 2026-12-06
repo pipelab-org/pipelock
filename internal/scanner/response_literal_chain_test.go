@@ -289,6 +289,18 @@ func TestResponseLiteralChainOutboundCompanionsRouteThroughOutboundMatcher(t *te
 
 	got := matchPatternsPreFilteredWithMemo(pf, patterns, text, view)
 	want := matchPatternsAgainst(patterns, text)
+	hasChain, hasCompanion := false, false
+	for _, m := range want {
+		if m.PatternName == chainPat.name {
+			hasChain = true
+		}
+		if m.PatternName == companionPat.name {
+			hasCompanion = true
+		}
+	}
+	if !hasChain || !hasCompanion {
+		t.Fatalf("fixture baseline did not match both chain (%v) and companion (%v) patterns: %+v", hasChain, hasCompanion, want)
+	}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("outbound matches differ from full matcher: got %+v, want %+v", got, want)
 	}
@@ -296,7 +308,11 @@ func TestResponseLiteralChainOutboundCompanionsRouteThroughOutboundMatcher(t *te
 		t.Fatalf("companion pattern outboundMatch calls = %d, want 1", companionOutboundCalls)
 	}
 
-	// Verify canceled outbound context stops companion arms inside outboundMatchWork.matcher.
+	// Confirm uncanceled companion matcher finds the match before verifying
+	// canceled outbound context stops companion arms inside outboundMatchWork.matcher.
+	if liveMatches := (&outboundMatchWork{}).matcher(t.Context())(companionPat, text); len(liveMatches) == 0 {
+		t.Fatal("uncanceled outbound companion matcher returned 0 matches")
+	}
 	canceledCtx, cancel := context.WithCancel(t.Context())
 	cancel()
 	canceledMatcher := (&outboundMatchWork{}).matcher(canceledCtx)
@@ -310,6 +326,9 @@ func TestResponseLiteralChainOutboundChecksCancellationBetweenWindowsAndRetry(t 
 		p := memoTestPattern("multi window", `alpha`)
 		text := "~~~alpha~~~alpha~~~alpha~~~"
 		windows := []regexpWindowRange{{2, 9}, {10, 17}, {18, 25}}
+		if live := matchResponseChainWindowsCancel(p.re, text, windows, nil, false, nil); len(live) != 3 {
+			t.Fatalf("uncanceled between-windows baseline returned %d matches, want 3", len(live))
+		}
 		checks := 0
 		outboundErr := func() error {
 			checks++
@@ -331,6 +350,9 @@ func TestResponseLiteralChainOutboundChecksCancellationBetweenWindowsAndRetry(t 
 		p := memoTestPattern("edge retry", `alpha\z|bravo`)
 		text := "~~~alpha~~~bravo~~~"
 		windows := []regexpWindowRange{{3, 8}}
+		if live := matchResponseChainWindowsCancel(p.re, text, windows, nil, false, nil); len(live) != 1 || text[live[0][0]:live[0][1]] != "bravo" {
+			t.Fatalf("uncanceled whole-expression retry baseline returned %v, want match for \"bravo\"", live)
+		}
 		checks := 0
 		outboundErr := func() error {
 			checks++
@@ -352,7 +374,18 @@ func TestResponseLiteralChainOutboundChecksCancellationBetweenWindowsAndRetry(t 
 		p := memoTestPattern("chain cancel", `alpha.{1,8}bravo`)
 		patterns := []*compiledPattern{p}
 		pf := newResponsePreFilter(patterns)
+		if pf.chains[p.re] == nil {
+			t.Fatal("fixture did not plan a literal chain")
+		}
 		text := strings.Repeat("~", responseMemoMinBytes) + "alpha---bravo" + strings.Repeat("~", responseMemoMinBytes)
+		liveView := &responsePreFilterView{
+			positions:     newMatchingView(text, responseMatchingProgram(pf)),
+			outboundMatch: (&outboundMatchWork{}).matcher(t.Context()),
+			outboundErr:   t.Context().Err,
+		}
+		if live := matchPatternsPreFilteredWithMemo(pf, patterns, text, liveView); len(live) != 1 || live[0].MatchText != "alpha---bravo" {
+			t.Fatalf("uncanceled planned chain baseline returned %+v, want 1 match for \"alpha---bravo\"", live)
+		}
 		canceledCtx, cancel := context.WithCancel(t.Context())
 		cancel()
 		view := &responsePreFilterView{

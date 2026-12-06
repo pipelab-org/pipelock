@@ -75,6 +75,9 @@ func TestScanRequestBody_LongMarkedContentClean(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if len(payload) < 300_000 {
+		t.Fatalf("marshaled payload length = %d, want >= 300000", len(payload))
+	}
 	req := BodyScanRequest{
 		AuditMode:        !cfg.EnforceEnabled(),
 		Scheme:           "https",
@@ -98,8 +101,8 @@ func TestScanRequestBody_LongMarkedContentClean(t *testing.T) {
 	applySigV4CredentialRouteConfig(&req, cfg)
 
 	_, res := scanRequestBody(t.Context(), req)
-	if !res.Clean || len(res.DLPMatches) != 0 || res.ScanError != "" || res.Reason != "" {
-		t.Fatalf("harmless 300 KB marked JSON request refused: clean=%v dlp=%v reason=%q scanErr=%q",
-			res.Clean, res.DLPMatches, res.Reason, res.ScanError)
+	if !res.Clean || len(res.DLPMatches) != 0 || len(res.InjectionMatches) != 0 || res.ScanError != "" || res.Reason != "" {
+		t.Fatalf("harmless 300 KB marked JSON request refused: clean=%v dlp=%v injection=%v reason=%q scanErr=%q",
+			res.Clean, res.DLPMatches, res.InjectionMatches, res.Reason, res.ScanError)
 	}
 }
