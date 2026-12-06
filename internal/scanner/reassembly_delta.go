@@ -437,6 +437,148 @@ func assembledSegsMaterialize(segs []assembledByteSeg) string {
 	return b.String()
 }
 
+type assembledSegPos struct{ seg, off int }
+
+func assembledSegPosLessOrEq(a, b assembledSegPos) bool {
+	return a.seg < b.seg || a.seg == b.seg && a.off <= b.off
+}
+
+// assembledProbeCodecWindows merges [margin symbols before, margin symbols after]
+// windows around each changed segment using monotonic cursors so each unchanged
+// byte is visited at most once per direction across all edits.
+func assembledProbeCodecWindows(
+	segs []assembledByteSeg,
+	changedIdx []int,
+	c *reassemblyCodec,
+	margin int,
+	checkCancel func() bool,
+	emit func(from, to assembledSegPos) (admitted, stopped bool),
+) (admitted, stopped bool) {
+	segSyms := make([]int, len(segs))
+
+	walkBackTo := func(segIdx, need int, hasFloor bool, floor assembledSegPos) (pos assembledSegPos, merged, canceled bool) {
+		if hasFloor && assembledSegPosLessOrEq(assembledSegPos{segIdx, 0}, floor) {
+			return floor, true, false
+		}
+		minSeg := 0
+		if hasFloor {
+			minSeg = floor.seg
+		}
+		for s := segIdx - 1; s >= minSeg; s-- {
+			data := segs[s].data
+			lo := 0
+			if hasFloor && s == floor.seg {
+				lo = floor.off + 1
+			}
+			for i := len(data) - 1; i >= lo; i-- {
+				if checkCancel() {
+					return assembledSegPos{}, false, true
+				}
+				if c.values[data[i]] >= 0 {
+					need--
+					if need == 0 {
+						return assembledSegPos{s, i}, false, false
+					}
+				}
+			}
+		}
+		if hasFloor {
+			return floor, true, false
+		}
+		return assembledSegPos{0, 0}, false, false
+	}
+
+	walkFwdFrom := func(start assembledSegPos, need int) (pos assembledSegPos, canceled bool) {
+		if need <= 0 || start.seg >= len(segs) {
+			return start, false
+		}
+		for s := start.seg; s < len(segs); s++ {
+			data := segs[s].data
+			lo := 0
+			if s == start.seg {
+				lo = start.off
+				if lo == 0 {
+					segSyms[s] = 0
+				}
+			} else {
+				segSyms[s] = 0
+			}
+			for i := lo; i < len(data); i++ {
+				if checkCancel() {
+					return assembledSegPos{}, true
+				}
+				if c.values[data[i]] >= 0 {
+					segSyms[s]++
+					need--
+					if need == 0 {
+						return assembledSegPos{s, i + 1}, false
+					}
+				}
+			}
+		}
+		return assembledSegPos{len(segs), 0}, false
+	}
+
+	var curFrom, curTo assembledSegPos
+	hasCur := false
+	prevCI := -1
+	for _, ci := range changedIdx {
+		from, merged, canceled := walkBackTo(ci, margin, hasCur, curTo)
+		if canceled {
+			return false, true
+		}
+		if !hasCur {
+			curFrom = from
+			to, canceled := walkFwdFrom(assembledSegPos{ci + 1, 0}, margin)
+			if canceled {
+				return false, true
+			}
+			curTo, hasCur, prevCI = to, true, ci
+			continue
+		}
+		if !merged {
+			if adm, st := emit(curFrom, curTo); adm || st {
+				return adm, st
+			}
+			curFrom = from
+			to, canceled := walkFwdFrom(assembledSegPos{ci + 1, 0}, margin)
+			if canceled {
+				return false, true
+			}
+			curTo, prevCI = to, ci
+			continue
+		}
+		afterCI := assembledSegPos{ci + 1, 0}
+		switch {
+		case assembledSegPosLessOrEq(curTo, afterCI):
+			to, canceled := walkFwdFrom(afterCI, margin)
+			if canceled {
+				return false, true
+			}
+			curTo = to
+		case curTo.seg < len(segs):
+			passed := 0
+			for s := prevCI + 1; s <= ci; s++ {
+				passed += segSyms[s]
+			}
+			if passed > 0 {
+				to, canceled := walkFwdFrom(curTo, passed)
+				if canceled {
+					return false, true
+				}
+				curTo = to
+			}
+		}
+		prevCI = ci
+	}
+	if hasCur {
+		if adm, st := emit(curFrom, curTo); adm || st {
+			return adm, st
+		}
+	}
+	return false, false
+}
+
 // assembledProbeSegsLayer tests whether any inner-codec cue fires within
 // p.assembled.cueMargin[codec] symbols of any changed segment (or seam) in segs.
 func assembledProbeSegsLayer(p *reassemblyPlan, segs []assembledByteSeg, budget *assembledBudget) (admitted, stopped bool) {
@@ -449,46 +591,24 @@ func assembledProbeSegsLayer(p *reassemblyPlan, segs []assembledByteSeg, budget 
 	if len(changedIdx) == 0 {
 		return false, false
 	}
+	rawChecked := 0
+	nextCancel := responseBodyContextCheckBytes
+	checkCancel := func() bool {
+		if rawChecked >= nextCancel {
+			nextCancel = rawChecked + responseBodyContextCheckBytes
+			if budget.strideCanceled() {
+				return true
+			}
+		}
+		rawChecked++
+		return false
+	}
 	for codec := range reassemblyCodecs {
 		c := &reassemblyCodecs[codec]
 		margin := p.assembled.cueMargin[codec]
 		codecSkip := uint8(31) &^ (1 << uint(codec))
 
-		// Collect merged byte ranges around changed segments where each range
-		// extends backward/forward by margin codec-symbols (skipping non-alphabet bytes).
-		type segPos struct{ seg, off int }
-		walkBack := func(segIdx, need int) segPos {
-			for s := segIdx - 1; s >= 0; s-- {
-				data := segs[s].data
-				for i := len(data) - 1; i >= 0; i-- {
-					if c.values[data[i]] >= 0 {
-						need--
-						if need == 0 {
-							return segPos{s, i}
-						}
-					}
-				}
-			}
-			return segPos{0, 0}
-		}
-		walkFwd := func(segIdx, need int) segPos {
-			for s := segIdx + 1; s < len(segs); s++ {
-				data := segs[s].data
-				for i := range len(data) {
-					if c.values[data[i]] >= 0 {
-						need--
-						if need == 0 {
-							return segPos{s, i + 1}
-						}
-					}
-				}
-			}
-			return segPos{len(segs), 0}
-		}
-		lessOrEq := func(a, b segPos) bool {
-			return a.seg < b.seg || a.seg == b.seg && a.off <= b.off
-		}
-		runRange := func(from, to segPos) (bool, bool) {
+		runRange := func(from, to assembledSegPos) (bool, bool) {
 			var syms []byte
 			for s := from.seg; s < len(segs) && s <= to.seg; s++ {
 				data := segs[s].data
@@ -504,6 +624,9 @@ func assembledProbeSegsLayer(p *reassemblyPlan, segs []assembledByteSeg, budget 
 					break
 				}
 				for i := lo; i < hi; i++ {
+					if checkCancel() {
+						return false, true
+					}
 					if v := c.values[data[i]]; v >= 0 {
 						syms = append(syms, c.alphabet[v])
 					}
@@ -525,30 +648,8 @@ func assembledProbeSegsLayer(p *reassemblyPlan, segs []assembledByteSeg, budget 
 			return probe.admitted, false
 		}
 
-		var curFrom, curTo segPos
-		hasCur := false
-		for _, ci := range changedIdx {
-			from := walkBack(ci, margin)
-			to := walkFwd(ci, margin)
-			if !hasCur {
-				curFrom, curTo, hasCur = from, to, true
-				continue
-			}
-			if lessOrEq(from, curTo) {
-				if lessOrEq(curTo, to) {
-					curTo = to
-				}
-				continue
-			}
-			if adm, st := runRange(curFrom, curTo); adm || st {
-				return adm, st
-			}
-			curFrom, curTo = from, to
-		}
-		if hasCur {
-			if adm, st := runRange(curFrom, curTo); adm || st {
-				return adm, st
-			}
+		if adm, st := assembledProbeCodecWindows(segs, changedIdx, c, margin, checkCancel, runRange); adm || st {
+			return adm, st
 		}
 	}
 	return false, false
@@ -620,11 +721,17 @@ func assembledNestedHexDelta(p *reassemblyPlan, text, nibbles string, base *asse
 			if fullReady {
 				return true
 			}
-			viewLen := assembledSegsLen(segs)
-			for j := range viewLen {
-				if !budget.charge(charges, 0, phase, j) {
-					result.incomplete = true
-					return false
+			// Changed segments were already charged above; debit only unchanged
+			// offsets so a nil charge registry never charges edited bytes twice.
+			for _, seg := range segs {
+				if seg.changed {
+					continue
+				}
+				for j := range len(seg.data) {
+					if !budget.charge(charges, 0, phase, seg.viewStart+j) {
+						result.incomplete = true
+						return false
+					}
 				}
 			}
 			fullView = truth[phase]

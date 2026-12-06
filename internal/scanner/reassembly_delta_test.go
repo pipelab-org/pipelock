@@ -606,3 +606,288 @@ func TestReassemblyDelta_ChargesOnlyChangedBytes(t *testing.T) {
 		t.Fatalf("localized variant charged %d bytes, want more than 0 and well under the %d-byte full view", charged, len(variant)/2)
 	}
 }
+
+func TestReassemblyDelta_ProbeCancelsDuringByteWalks(t *testing.T) {
+	p := reassemblyMarkerPlan(t)
+	// Decoded hex bytes are '!' (0x21), which is outside every RFC 4648 codec
+	// alphabet. The probe walks all raw bytes across walkBack, walkFwd and
+	// runRange without ever entering assembledLayer (len(syms) == 0).
+	plain := strings.Repeat("!", 6*responseBodyContextCheckBytes)
+	baseHex := hex.EncodeToString([]byte(plain))
+	edited := []byte(plain)
+	edited[len(edited)/2] = '?'
+	variantHex := hex.EncodeToString(edited)
+
+	t.Run("direct_probe_zero_symbol_view", func(t *testing.T) {
+		segs := []assembledByteSeg{
+			{data: strings.Repeat("!", 3*responseBodyContextCheckBytes), viewStart: 0, changed: false},
+			{data: "?", viewStart: 3 * responseBodyContextCheckBytes, changed: true},
+			{data: strings.Repeat("!", 3*responseBodyContextCheckBytes), viewStart: 3*responseBodyContextCheckBytes + 1, changed: false},
+		}
+		live := newDoneCounter(t, 0)
+		admitted, stopped := assembledProbeSegsLayer(p, segs, &assembledBudget{
+			memo: &decodingMemo{reassemblyPlan: p, scanCtx: live, scanStop: true},
+		})
+		if admitted || stopped {
+			t.Fatalf("uncanceled zero-symbol probe: admitted=%v stopped=%v", admitted, stopped)
+		}
+		if live.hits == 0 {
+			t.Fatalf("probe performed zero stride cancellation checks over %d bytes", assembledSegsLen(segs))
+		}
+		stopCtx := newDoneCounter(t, 1)
+		admitted, stopped = assembledProbeSegsLayer(p, segs, &assembledBudget{
+			memo: &decodingMemo{reassemblyPlan: p, scanCtx: stopCtx, scanStop: true},
+		})
+		if admitted || !stopped {
+			t.Fatalf("canceled zero-symbol probe: admitted=%v stopped=%v, want false, true", admitted, stopped)
+		}
+	})
+
+	t.Run("delta_path_after_projection", func(t *testing.T) {
+		shared := freshNestedBudget()
+		if r := assembledNestedHexAdmitted(p, baseHex, shared); r.stopped || r.incomplete {
+			t.Fatalf("base scan failed: %+v", r)
+		}
+		if nestedBaseCount(shared) != 1 {
+			t.Fatalf("expected stored base, got %d", nestedBaseCount(shared))
+		}
+
+		// Measure projection-only stride checks on variantHex.
+		projCtx := newDoneCounter(t, 0)
+		projBudget := &assembledBudget{memo: &decodingMemo{reassemblyPlan: p, scanCtx: projCtx, scanStop: true}}
+		if _, ok := assembledExtractSymbols(variantHex, 0, projBudget); !ok {
+			t.Fatalf("uncanceled projection stopped")
+		}
+		projHits := projCtx.hits
+
+		// Measure total stride checks during delta inspection (projection + probe).
+		totalCtx := newDoneCounter(t, 0)
+		totalBudget := &assembledBudget{
+			memo: &decodingMemo{reassemblyPlan: p, scanCtx: totalCtx, scanStop: true},
+		}
+		totalBudget.delta = shared.delta
+		if r := assembledNestedHexAdmitted(p, variantHex, totalBudget); r.stopped || r.incomplete {
+			t.Fatalf("uncanceled delta scan failed: %+v", r)
+		}
+		if totalCtx.hits <= projHits {
+			t.Fatalf("expected probe stride checks after projection (proj=%d total=%d)", projHits, totalCtx.hits)
+		}
+
+		// Cancel deterministically on the first stride check inside the probe.
+		stopCtx := newDoneCounter(t, projHits+1)
+		stopBudget := &assembledBudget{
+			memo: &decodingMemo{reassemblyPlan: p, scanCtx: stopCtx, scanStop: true},
+		}
+		stopBudget.delta = shared.delta
+		r := assembledNestedHexAdmitted(p, variantHex, stopBudget)
+		if !r.stopped || r.incomplete {
+			t.Fatalf("canceled probe should report stopped without incomplete: %+v", r)
+		}
+	})
+}
+
+func TestReassemblyDelta_ProbeWindowsMonotonicAndParity(t *testing.T) {
+	naiveWindows := func(segs []assembledByteSeg, changedIdx []int, c *reassemblyCodec, margin int) [][2]assembledSegPos {
+		walkBack := func(segIdx, need int) assembledSegPos {
+			for s := segIdx - 1; s >= 0; s-- {
+				data := segs[s].data
+				for i := len(data) - 1; i >= 0; i-- {
+					if c.values[data[i]] >= 0 {
+						need--
+						if need == 0 {
+							return assembledSegPos{s, i}
+						}
+					}
+				}
+			}
+			return assembledSegPos{0, 0}
+		}
+		walkFwd := func(segIdx, need int) assembledSegPos {
+			for s := segIdx + 1; s < len(segs); s++ {
+				data := segs[s].data
+				for i := range len(data) {
+					if c.values[data[i]] >= 0 {
+						need--
+						if need == 0 {
+							return assembledSegPos{s, i + 1}
+						}
+					}
+				}
+			}
+			return assembledSegPos{len(segs), 0}
+		}
+		var out [][2]assembledSegPos
+		var curFrom, curTo assembledSegPos
+		hasCur := false
+		for _, ci := range changedIdx {
+			from := walkBack(ci, margin)
+			to := walkFwd(ci, margin)
+			if !hasCur {
+				curFrom, curTo, hasCur = from, to, true
+				continue
+			}
+			if assembledSegPosLessOrEq(from, curTo) {
+				if assembledSegPosLessOrEq(curTo, to) {
+					curTo = to
+				}
+				continue
+			}
+			out = append(out, [2]assembledSegPos{curFrom, curTo})
+			curFrom, curTo = from, to
+		}
+		if hasCur {
+			out = append(out, [2]assembledSegPos{curFrom, curTo})
+		}
+		return out
+	}
+
+	t.Run("random_parity", func(t *testing.T) {
+		rng := rand.New(rand.NewPCG(42, 99)) // #nosec G404 -- deterministic test corpus.
+		const pool = "0123456789abcdef!!!!!!!!!!!!!!!"
+		c := &reassemblyCodecs[0]
+		for trial := range 250 {
+			nSegs := 1 + rng.IntN(25)
+			segs := make([]assembledByteSeg, nSegs)
+			var changedIdx []int
+			off := 0
+			for s := range nSegs {
+				changed := rng.IntN(3) == 0
+				n := rng.IntN(18)
+				if !changed && n == 0 {
+					n = 1 + rng.IntN(12)
+				}
+				buf := make([]byte, n)
+				for i := range n {
+					buf[i] = pool[rng.IntN(len(pool))]
+				}
+				segs[s] = assembledByteSeg{data: string(buf), viewStart: off, changed: changed}
+				off += n
+				if changed {
+					changedIdx = append(changedIdx, s)
+				}
+			}
+			if len(changedIdx) == 0 {
+				continue
+			}
+			margin := 1 + rng.IntN(12)
+			want := naiveWindows(segs, changedIdx, c, margin)
+			var got [][2]assembledSegPos
+			assembledProbeCodecWindows(segs, changedIdx, c, margin, func() bool { return false }, func(from, to assembledSegPos) (bool, bool) {
+				got = append(got, [2]assembledSegPos{from, to})
+				return false, false
+			})
+			if !slices.Equal(got, want) {
+				t.Fatalf("trial %d margin=%d: got windows %v, want %v", trial, margin, got, want)
+			}
+		}
+	})
+
+	t.Run("linear_work_across_many_edits_in_low_symbol_region", func(t *testing.T) {
+		const edits = 200
+		const gapLen = 512
+		segs := make([]assembledByteSeg, 0, 2*edits+1)
+		changedIdx := make([]int, 0, edits)
+		off := 0
+		for i := range edits {
+			gap := strings.Repeat("!", gapLen)
+			if i%20 == 0 {
+				gap = "a" + gap[1:]
+			}
+			segs = append(segs, assembledByteSeg{data: gap, viewStart: off, changed: false})
+			off += len(gap)
+			changedIdx = append(changedIdx, len(segs))
+			segs = append(segs, assembledByteSeg{data: "?", viewStart: off, changed: true})
+			off++
+		}
+		segs = append(segs, assembledByteSeg{data: strings.Repeat("!", gapLen), viewStart: off, changed: false})
+		totalBytes := assembledSegsLen(segs)
+
+		visits := 0
+		assembledProbeCodecWindows(segs, changedIdx, &reassemblyCodecs[0], 64, func() bool {
+			visits++
+			return false
+		}, func(_, _ assembledSegPos) (bool, bool) {
+			return false, false
+		})
+		if visits > 2*totalBytes {
+			t.Fatalf("probe window calculation visited %d bytes for %d-byte view across %d edits (want <= %d)", visits, totalBytes, edits, 2*totalBytes)
+		}
+	})
+}
+
+func TestReassemblyDelta_NilChargesDoesNotDoubleDebitFullMaterialization(t *testing.T) {
+	p := reassemblyTestPlan(t)
+	keyHex := hex.EncodeToString([]byte(inspectionLimitAWSKey()))
+	filler := strings.Repeat("ghijk lmnop qrstu vwxyz ", 200)
+	// Place both an even-aligned (phase 0) and odd-aligned (phase 1) revealed key
+	// inside one contiguous edit so delta alignment matches and both phases call
+	// materializeFull.
+	keyHexOuter := hex.EncodeToString([]byte(keyHex))
+	editTarget := keyHexOuter + "0" + keyHexOuter + "0"
+	baseHex := hex.EncodeToString([]byte(filler)) +
+		strings.Repeat("0", len(editTarget)) +
+		hex.EncodeToString([]byte(filler))
+	variantHex := hex.EncodeToString([]byte(filler)) +
+		editTarget +
+		hex.EncodeToString([]byte(filler))
+
+	// Measure the exact complete-inspection budget when chargesFor returns nil.
+	fillRegistry := func(b *assembledBudget) {
+		if b.charged == nil {
+			b.charged = make(map[string]*assembledCharges, maxDecodeCandidates)
+		}
+		for i := len(b.charged); i < maxDecodeCandidates; i++ {
+			b.charged[fmt.Sprintf("dummy-charge-entry-%d", i)] = new(assembledCharges)
+		}
+	}
+	fullBudget := freshNestedBudget()
+	fillRegistry(fullBudget)
+	if fullBudget.chargesFor(variantHex) != nil {
+		t.Fatalf("expected nil charges when registry is full")
+	}
+	fullRes := assembledNestedHexAdmitted(p, variantHex, fullBudget)
+	if fullRes.incomplete || reassemblyDecision(fullRes) != "DETECT" {
+		t.Fatalf("complete inspection baseline failed: incomplete=%v decision=%s", fullRes.incomplete, reassemblyDecision(fullRes))
+	}
+	completeCost := fullBudget.used
+
+	// Store base, then fill registry so variantHex gets nil charges and
+	// hits materializeFull on both phases with exact remaining allowance == completeCost.
+	shared := freshNestedBudget()
+	if r := assembledNestedHexAdmitted(p, baseHex, shared); r.incomplete || len(r.findings) != 0 {
+		t.Fatalf("base scan: %+v", r)
+	}
+	if nestedBaseCount(shared) != 1 {
+		t.Fatalf("expected stored base, got %d", nestedBaseCount(shared))
+	}
+	fillRegistry(shared)
+	if shared.chargesFor(variantHex) != nil {
+		t.Fatalf("expected nil charges when registry is full")
+	}
+	shared.used = maxDecodeTotalBytes - completeCost
+	shared.incomplete = false
+
+	r := assembledNestedHexAdmitted(p, variantHex, shared)
+	if r.incomplete {
+		t.Fatalf("full materialization with nil charges reported incomplete (used=%d max=%d); edited offsets were double-charged", shared.used, maxDecodeTotalBytes)
+	}
+	if reassemblyDecision(r) != "DETECT" {
+		t.Fatalf("expected DETECT on revealed key with exact complete-inspection budget, got %s", reassemblyDecision(r))
+	}
+	if shared.used != maxDecodeTotalBytes {
+		t.Fatalf("used=%d, want exact %d (completeCost=%d)", shared.used, maxDecodeTotalBytes, completeCost)
+	}
+
+	// Verify changed-only charging still holds when full materialization is not needed.
+	benignHex := []byte(baseHex)
+	benignHex[len(benignHex)/2] = '1'
+	shared.used = 0
+	shared.incomplete = false
+	r2 := assembledNestedHexAdmitted(p, string(benignHex), shared)
+	if r2.incomplete || len(r2.findings) != 0 {
+		t.Fatalf("benign variant with nil charges: %+v", r2)
+	}
+	if shared.used == 0 || shared.used >= completeCost/4 {
+		t.Fatalf("expected changed-only charge for benign variant with nil charges, got %d (full=%d)", shared.used, completeCost)
+	}
+}
