@@ -857,6 +857,120 @@ func TestInjectionDecodeDeferredMemoryBounded(t *testing.T) {
 	}
 }
 
+// A short quoted-printable run recovered from a large binary parent must not
+// keep the parent-sized decoder allocation alive when retained as a flat view
+// and dedup key in injectionDecodeQueue, while preserving exact source bounds.
+func TestInjectionDecodeQuotedPrintableRecoveredRunDetachesParentBuffer(t *testing.T) {
+	const (
+		halfPad    = 32 << 10 // 64 KiB binary parent per iteration
+		iterations = 256      // 256 * 64 KiB = 16 MiB if backing buffers stay pinned
+	)
+
+	makeParent := func(i int) (parent, wantText string, wantStart, wantEnd int) {
+		carrier := fmt.Sprintf("=41run-%04d-recovered-payload!", i)
+		wantText = fmt.Sprintf("Arun-%04d-recovered-payload!", i)
+		pad := strings.Repeat("\xff", halfPad)
+		parent = pad + carrier + pad
+		wantStart = len(pad)
+		wantEnd = len(pad) + len(carrier)
+		return parent, wantText, wantStart, wantEnd
+	}
+
+	// Verify exact source coordinates on recovered views first.
+	sampleParent, sampleWant, sampleStart, sampleEnd := makeParent(0)
+	sampleViews, sampleOutcome := expandResponseDecodeStep(t.Context(), sampleParent, responseDecodeStepOptions{recoverQP: true})
+	if sampleOutcome.Truncated || len(sampleViews) != 1 {
+		t.Fatalf("expandResponseDecodeStep recovered %d views (truncated=%v), want 1", len(sampleViews), sampleOutcome.Truncated)
+	}
+	if sampleViews[0].text != sampleWant || sampleViews[0].sourceStart != sampleStart || sampleViews[0].sourceEnd != sampleEnd {
+		t.Fatalf("recovered view = (%q, [%d,%d)), want (%q, [%d,%d))",
+			sampleViews[0].text, sampleViews[0].sourceStart, sampleViews[0].sourceEnd,
+			sampleWant, sampleStart, sampleEnd)
+	}
+
+	// Admit 256 short recovered flat views from 64 KiB binary parents into a
+	// phase-2 walk queue, dropping parent references each iteration. If the
+	// flat view and q.flat dedup key pin the 64 KiB decodeQuotedPrintable
+	// buffer, live heap retains ~16 MiB despite ~7 KiB of charged bytes.
+	runtime.GC()
+	runtime.GC()
+	var before runtime.MemStats
+	runtime.ReadMemStats(&before)
+
+	q := newInjectionDecodeQueue("root", false)
+	q.views = append(q.views, storedInjectionView{
+		injectionDecodeView: injectionDecodeView{
+			text:     "synthetic-parent",
+			depth:    responseDecodeMaxDepth,
+			stepKind: injectionStepExtract,
+		},
+		size:      len("synthetic-parent"),
+		lineage:   0,
+		nestReady: true,
+	})
+	w := injectionWalk{
+		queue:     &q,
+		workLimit: outboundInjectionDecodeWorkBytes,
+		extended:  true,
+		visit: func(_ int, _, _ injectionDecodeView, _ injectionDecodeAlignment, _ bool, _ *responseDeltaProof) bool {
+			return true
+		},
+	}
+
+	for i := range iterations {
+		parent, wantText, wantStart, wantEnd := makeParent(i)
+		views, outcome := expandResponseDecodeStep(t.Context(), parent, responseDecodeStepOptions{recoverQP: true})
+		if outcome.Truncated || len(views) != 1 {
+			t.Fatalf("iter %d: recovered %d views (truncated=%v), want 1", i, len(views), outcome.Truncated)
+		}
+		v := views[0]
+		if v.text != wantText || v.sourceStart != wantStart || v.sourceEnd != wantEnd {
+			t.Fatalf("iter %d: got (%q, [%d,%d)), want (%q, [%d,%d))", i, v.text, v.sourceStart, v.sourceEnd, wantText, wantStart, wantEnd)
+		}
+		parentView := injectionDecodeView{
+			text:     parent,
+			depth:    responseDecodeMaxDepth,
+			stepKind: injectionStepExtract,
+		}
+		parentNest := injectionParentNesting{
+			nesting: injectionNesting{level: 1},
+			ready:   true,
+		}
+		if !w.admit(1, parentView, true, &parentNest, v) {
+			t.Fatalf("iter %d: admit stopped early", i)
+		}
+	}
+
+	if gotViews := len(q.views) - 2; gotViews != iterations {
+		t.Fatalf("admitted recovered views = %d, want %d", gotViews, iterations)
+	}
+	for i := 2; i < len(q.views); i++ {
+		stored := q.views[i]
+		if stored.lines != nil || stored.edits != nil {
+			t.Fatalf("view %d did not take flat path", i)
+		}
+		if stored.size > 64 {
+			t.Fatalf("view %d size = %d, want <= 64", i, stored.size)
+		}
+	}
+
+	runtime.GC()
+	runtime.GC()
+	var after runtime.MemStats
+	runtime.ReadMemStats(&after)
+	runtime.KeepAlive(&q)
+
+	var retained uint64
+	if after.HeapAlloc > before.HeapAlloc {
+		retained = after.HeapAlloc - before.HeapAlloc
+	}
+	const maxRetained = 4 << 20 // 4 MiB ceiling; pinned 64 KiB buffers retain ~16 MiB.
+	if retained > maxRetained {
+		t.Fatalf("retained heap for %d short recovered QP views = %.2f MiB (charged=%d bytes), want <= %.2f MiB",
+			iterations, float64(retained)/(1024*1024), w.extendedUsed, float64(maxRetained)/(1024*1024))
+	}
+}
+
 // Candidate, view-size, and outbound work-limit checks must run before
 // computing parent nesting or deriveInjectionNestingForView.
 func TestInjectionDecodeLimitsCheckedBeforeNesting(t *testing.T) {
