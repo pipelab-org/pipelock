@@ -119,7 +119,7 @@ func TestShieldImageScanScope(t *testing.T) {
 					if err != nil {
 						t.Fatal(err)
 					}
-					if got := deriveFetchResponse(body, "text/html", parsed); got.html || got.title != "" {
+					if got := deriveFetchResponse(t.Context(), body, "text/html", parsed); got.html || got.title != "" {
 						t.Fatalf("image entered readability extraction: %+v", got)
 					}
 				})
@@ -524,7 +524,7 @@ func TestShieldFetchReadableScanScope(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			surface := deriveFetchResponse(body, "text/html", parsed)
+			surface := deriveFetchResponse(t.Context(), body, "text/html", parsed)
 			// This test isolates the readable representation; hidden scanning
 			// has separate positive controls.
 			surface.hidden = ""
@@ -1082,7 +1082,7 @@ func TestFetchResponseSurfaceMalformedEncoding(t *testing.T) {
 		t.Fatal(err)
 	}
 	body := append(encodeUTF16ForShieldTest("<html><body>"+shieldScanDirective+"</body></html>", shieldUTF16LE, true), 0)
-	got := deriveFetchResponse(body, "text/html; charset=utf-16le", target)
+	got := deriveFetchResponse(t.Context(), body, "text/html; charset=utf-16le", target)
 	if got.html || got.readabilityOK || got.content != string(body) || got.title != "" || got.hidden != "" {
 		t.Fatalf("malformed encoding did not preserve body-scanner fallback: %+v", got)
 	}
