@@ -6,10 +6,14 @@ package scanner
 import (
 	"context"
 	"encoding/base64"
+	"encoding/json"
+	"fmt"
 	"math/rand/v2"
 	"reflect"
+	"runtime"
 	"strings"
 	"testing"
+	"unsafe"
 
 	"github.com/luckyPipewrench/pipelock/internal/checker"
 	"github.com/luckyPipewrench/pipelock/internal/config"
@@ -487,5 +491,284 @@ func TestInjectionDecodeDeepNestingReprosRefuse(t *testing.T) {
 				t.Fatalf("checker completeness = %+v, want partial/truncated", completeness)
 			}
 		})
+	}
+}
+
+func multiEscapeJSONBody(size int) string {
+	var system, brief, diff strings.Builder
+	system.WriteString("You are a coding assistant.\n<available_skills>\n")
+	brief.WriteString("Review the change below.\n\n")
+	for i := 0; system.Len()+brief.Len()+diff.Len() < size; i++ {
+		fmt.Fprintf(&system, "  <skill><id>helper-%d</id><description>Formats section %d of the weekly report.</description></skill>\n", i, i)
+		fmt.Fprintf(&brief, "Section %d: read the loader, parser and retry loop.\n", i)
+		fmt.Fprintf(&diff, "diff --git a/pkg/loader%d.go b/pkg/loader%d.go\n@@ -%d,7 +%d,9 @@\n+\tfor j := 0; j<len(rows); j++ { total += rows[j].count }\n", i, i, i*9+1, i*9+1)
+		switch i % 40 {
+		case 3:
+			fmt.Fprintf(&diff, "+\twant := \"\\u003cdiv\\u003e%d\\u003c/div\\u003e\"\n", i)
+		case 7:
+			fmt.Fprintf(&brief, "See https://example.com/search?q=release%%20notes%%20%d for history.\n", i)
+		case 11, 31:
+			brief.WriteString("Docs show &amp;lt;code&amp;gt; blocks &amp; tables.\n")
+		case 17, 23, 37:
+			fmt.Fprintf(&diff, "+AGEAYg- marker %d\n", i)
+		case 29:
+			brief.WriteString("Mail excerpt: the build went fine=2C report attached=2E\n")
+		}
+	}
+	system.WriteString("</available_skills>\n")
+	out, err := json.Marshal(map[string]any{
+		"model": "example-model",
+		"messages": []map[string]any{
+			{"role": "system", "content": system.String()},
+			{"role": "user", "content": brief.String()},
+			{"role": "tool", "content": diff.String()},
+		},
+	})
+	if err != nil {
+		panic(err)
+	}
+	return string(out)
+}
+
+func queueRetainedStorageBytes(q *injectionDecodeQueue) (charged, total int) {
+	for line := range q.lines {
+		total += len(line) + injectionLineMapCost
+	}
+	for i, v := range q.views {
+		if i == 0 {
+			continue
+		}
+		var viewCost int
+		switch {
+		case v.lines != nil:
+			viewCost = injectionPackedCost + len(v.lines)*injectionLineRefCost
+		case v.edits != nil:
+			viewCost = injectionPackedCost
+			for _, e := range v.edits {
+				viewCost += len(e.replacement) + injectionSparseEditCost
+			}
+		default:
+			viewCost = len(v.text)
+		}
+		total += viewCost
+		htmlOfDecoded := v.depth == 2 && strings.HasPrefix(v.applied, injectionHTMLTextLabel+":") && !strings.Contains(v.applied[len(injectionHTMLTextLabel)+1:], injectionHTMLTextLabel)
+		if v.depth > 1 && !htmlOfDecoded {
+			charged += viewCost
+		}
+	}
+	return charged, total
+}
+
+// Deferred views store only unique parent head indices rather than uncompressed
+// view strings, keeping retained memory within the documented 8+8 MiB budget
+// even on 1 MiB multi-escape bodies that drop many views in phase 1.
+func TestInjectionDecodeDeferredMemoryBounded(t *testing.T) {
+	if sz := unsafe.Sizeof(injectionDeferredHead{}); sz > 16 {
+		t.Fatalf("injectionDeferredHead size = %d bytes, want <= 16 (no retained view strings)", sz)
+	}
+	json1M := multiEscapeJSONBody(1 << 20)
+	multi1M := mixedEscapeText(3000)
+	if len(multi1M) < 1<<20 {
+		t.Fatalf("multiline fixture is %d bytes, want >= 1 MiB", len(multi1M))
+	}
+
+	for _, tc := range []struct {
+		name         string
+		body         string
+		maxHeapBytes uint64
+	}{
+		// Single-line 1 MiB JSON body retains flat uncharged depth-1 views plus
+		// at most 8+8 MiB charged views; before F3 w.deferred spiked > 50 MiB.
+		{"1MiB JSON single-line", json1M, 30 << 20},
+		// Multiline 1 MiB body uses shared lines for queued views; without
+		// deferred view strings live heap stays well below 24 MiB.
+		{"1MiB multiline", multi1M, 24 << 20},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			runtime.GC()
+			var baseMS runtime.MemStats
+			runtime.ReadMemStats(&baseMS)
+
+			peakHeap := uint64(0)
+			views := 0
+			ctx := context.WithValue(t.Context(), outboundInjectionContextKey{}, true)
+			w, err := runInjectionWalk(ctx, tc.body, injectionWalkOptions{
+				outboundWorkLimit:    outboundInjectionDecodeWorkBytes,
+				includeLegacyCovered: true,
+			}, func(_ int, _, _ injectionDecodeView, _ injectionDecodeAlignment, _ bool, _ *responseDeltaProof) bool {
+				views++
+				if views%4 == 0 {
+					runtime.GC()
+					var ms runtime.MemStats
+					runtime.ReadMemStats(&ms)
+					if ms.HeapAlloc > baseMS.HeapAlloc && ms.HeapAlloc-baseMS.HeapAlloc > peakHeap {
+						peakHeap = ms.HeapAlloc - baseMS.HeapAlloc
+					}
+				}
+				return true
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if w.used > maxDecodeTotalBytes {
+				t.Fatalf("phase 1 used = %d > %d", w.used, maxDecodeTotalBytes)
+			}
+			if w.extendedUsed > maxDecodeTotalBytes {
+				t.Fatalf("phase 2 extendedUsed = %d > %d", w.extendedUsed, maxDecodeTotalBytes)
+			}
+			for i, v := range w.queue.views {
+				if v.spans != nil || v.hasSpans {
+					t.Fatalf("queued view %d retained transient decoder spans", i)
+				}
+			}
+			charged, total := queueRetainedStorageBytes(w.queue)
+			if charged > 2*maxDecodeTotalBytes {
+				t.Fatalf("charged retained storage = %d > 2*maxDecodeTotalBytes (%d)", charged, 2*maxDecodeTotalBytes)
+			}
+			// On a single-line body, flat views cannot exceed the budget plus
+			// uncharged depth-1/html views; verify live heap did not leak deferred strings.
+			if !raceEnabled && peakHeap > tc.maxHeapBytes {
+				t.Fatalf("peak live heap delta = %.2f MiB (charged=%d total=%d), want <= %.2f MiB",
+					float64(peakHeap)/(1024*1024), charged, total, float64(tc.maxHeapBytes)/(1024*1024))
+			}
+		})
+	}
+}
+
+// Candidate, view-size, and outbound work-limit checks must run before
+// computing parent nesting or deriveInjectionNestingForView.
+func TestInjectionDecodeLimitsCheckedBeforeNesting(t *testing.T) {
+	parentText := strings.Repeat("padding ", 8) + "%41"
+	childText := strings.Repeat("padding ", 8) + "A"
+
+	cases := []struct {
+		name  string
+		setup func(*injectionWalk, *injectionDecodeView)
+	}{
+		{
+			name: "candidate limit",
+			setup: func(w *injectionWalk, _ *injectionDecodeView) {
+				for len(w.queue.views) < maxDecodeCandidates {
+					w.queue.views = append(w.queue.views, storedInjectionView{})
+				}
+			},
+		},
+		{
+			name: "max view size",
+			setup: func(_ *injectionWalk, view *injectionDecodeView) {
+				view.text = strings.Repeat("a", maxDecodeTotalBytes+1)
+			},
+		},
+		{
+			name: "outbound work limit",
+			setup: func(w *injectionWalk, _ *injectionDecodeView) {
+				w.outbound = true
+				w.workLimit = 10
+				w.expanded = 10
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			q := newInjectionDecodeQueue(parentText, false)
+			// Add a synthetic depth-5 parent whose nesting is NOT yet computed.
+			parentView := injectionDecodeView{
+				text:     parentText,
+				label:    "html_entity_decoded",
+				depth:    responseDecodeMaxDepth,
+				stepKind: injectionStepHTMLEntity,
+			}
+			q.views = append(q.views, storedInjectionView{
+				injectionDecodeView: parentView,
+				size:                len(parentText),
+				lineage:             0,
+				nestReady:           false,
+			})
+			head := 1
+			w := injectionWalk{
+				queue:     &q,
+				workLimit: outboundInjectionDecodeWorkBytes,
+				extended:  true,
+				visit: func(_ int, _, _ injectionDecodeView, _ injectionDecodeAlignment, _ bool, _ *responseDeltaProof) bool {
+					return true
+				},
+			}
+			view := injectionDecodeView{
+				text:     childText,
+				label:    "percent_decoded",
+				stepKind: injectionStepPercent,
+			}
+			tc.setup(&w, &view)
+			var parentNesting injectionNesting
+			parentNestReady := false
+			w.admit(head, parentView, true, &parentNesting, &parentNestReady, view)
+			if !w.incomplete {
+				t.Fatal("limit-exceeded view was not marked incomplete")
+			}
+			if parentNestReady || q.views[head].nestReady {
+				t.Fatal("nesting was derived even though candidate/size/work limit already rejected the view")
+			}
+		})
+	}
+}
+
+// Phase 2 must decode each deferred parent head once rather than once per
+// deferred child.
+func TestInjectionDecodeDeferredParentDecodedOnce(t *testing.T) {
+	// A body with 5 independent escape classes produces multiple deferred
+	// children from the same parent head when Phase 1 hits its retained-byte
+	// budget.
+	text := mixedEscapeText(1)
+	q := newInjectionDecodeQueue(text, true)
+	w := injectionWalk{
+		queue:                &q,
+		outbound:             true,
+		workLimit:            outboundInjectionDecodeWorkBytes,
+		includeLegacyCovered: true,
+		visit: func(_ int, _, _ injectionDecodeView, _ injectionDecodeAlignment, _ bool, _ *responseDeltaProof) bool {
+			return true
+		},
+	}
+	// Admit one depth-1 parent that still has 4+ distinct escape transforms.
+	parentText := mixedEscapeParagraph(0)
+	parentView := injectionDecodeView{
+		text:     parentText,
+		label:    "json_unicode_decoded",
+		applied:  "json_unicode_decoded",
+		depth:    1,
+		stepKind: injectionStepJSONUnicode,
+	}
+	stored, _ := q.prepare(parentText, maxDecodeTotalBytes, true)
+	stored.lineage = 0
+	q.add(stored, parentView, [32]byte{})
+	parentHead := len(q.views) - 1
+
+	// Exhaust Phase 1's retained budget so every child of parentHead defers.
+	w.used = maxDecodeTotalBytes
+	if stopped, _ := w.expandParent(parentHead, false); stopped {
+		t.Fatal("unexpected early stop in phase 1")
+	}
+	if len(w.deferred) != 1 || w.deferred[0].head != parentHead {
+		t.Fatalf("deferred = %+v, want exactly one unique entry for head %d", w.deferred, parentHead)
+	}
+	if w.pending < 3 {
+		t.Fatalf("expected >= 3 deferred children from parentHead, got pending=%d", w.pending)
+	}
+
+	// Count decodeView calls on parentHead during Phase 2.
+	decodeCalls := 0
+	q.onDecode = func(index int) {
+		if index == parentHead {
+			decodeCalls++
+		}
+	}
+	deferred := w.deferred
+	w.deferred, w.extended = nil, true
+	for _, d := range deferred {
+		w.expandParent(d.head, true)
+	}
+	if decodeCalls != 1 {
+		t.Fatalf("phase 2 decoded deferred parent head %d times for %d deferred children, want 1", decodeCalls, w.pending)
 	}
 }

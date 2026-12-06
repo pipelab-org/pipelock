@@ -12,11 +12,12 @@ import (
 // instead of independent whole-text copies. Inbound scans can retain sparse
 // substitutions against an earlier view. Decoders still see the exact text.
 type injectionDecodeQueue struct {
-	views  []storedInjectionView
-	flat   map[string]struct{}
-	packed map[int]map[[32]byte][]int
-	lines  map[string]string
-	first  map[string]int
+	views    []storedInjectionView
+	flat     map[string]struct{}
+	packed   map[int]map[[32]byte][]int
+	lines    map[string]string
+	first    map[string]int
+	onDecode func(int)
 }
 
 type storedInjectionView struct {
@@ -38,6 +39,9 @@ type injectionDecodeEdit struct {
 }
 
 func (q *injectionDecodeQueue) decodeView(index int) injectionDecodeView {
+	if q.onDecode != nil {
+		q.onDecode(index)
+	}
 	stored := q.views[index]
 	view := stored.decodeView()
 	if stored.edits == nil {
