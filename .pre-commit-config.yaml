@@ -1,7 +1,9 @@
 # Fast hygiene and file-scoped formatters run at commit. Install pre-push
 # explicitly to run diff-aware CI preflight and module checks. Preflight checks
-# current HEAD and the working tree against origin/main (not the pushed ref) and
-# exits immediately when that diff is empty.
+# current HEAD against origin/main (not the pushed ref); pre-commit temporarily
+# stashes unstaged tracked edits during hooks, so run python3
+# scripts/ci_preflight.py directly to check unstaged edits. Exits immediately
+# when the diff is empty.
 default_stages: [pre-commit]
 
 repos:

@@ -210,6 +210,12 @@ class PreflightPlanTest(unittest.TestCase):
             ("docs check", ["make", "docs-check"], "rg"),
             ("config consumption policy", ["bash", "scripts/check-config-consumption.sh"], "grep"),
             ("test deadline scaling policy", ["bash", "scripts/check-test-deadline-scaling.sh"], "go"),
+            ("shard load budget (OSS)", [sys.executable, "scripts/ci_test_packages.py", "--check-budget"], "go"),
+            (
+                "shard load budget (enterprise)",
+                [sys.executable, "scripts/ci_test_packages.py", "--tags", "enterprise", "--check-budget"],
+                "go",
+            ),
             ("Go matrix policy", ["bash", "scripts/check-go-matrix.sh"], "python3"),
             ("golangci-lint (OSS)", ["golangci-lint", "run"], "golangci-lint"),
         ]:
@@ -423,6 +429,36 @@ class PreflightPlanTest(unittest.TestCase):
         committed_steps, _ = ci_preflight.build_plan(self.repo, merge_base, committed_paths)
         committed_vet = next(cmd for label, cmd, _ in committed_steps if label == "go vet (OSS)")
         self.assertEqual(committed_vet, ["go", "vet", "./internal/other", "./internal/small"])
+
+    def test_intent_to_add_rename_collects_both_sides_for_budget_check(self) -> None:
+        body = (
+            "package small\n\n"
+            "func movedHelper(a, b int) int {\n"
+            "\tsum := a + b\n"
+            "\treturn sum * 2\n"
+            "}\n"
+        )
+        (self.repo / "internal" / "small" / "a.go").write_text(body, encoding="utf-8")
+        self._git("add", ".")
+        self._git("commit", "-m", "add intent-to-add rename base")
+        base = self._git("rev-parse", "HEAD").strip()
+        dest_dir = self.repo / "internal" / "moved"
+        dest_dir.mkdir()
+        (self.repo / "internal" / "small" / "a.go").rename(dest_dir / "a.go")
+        self._git("add", "-N", "internal/moved/a.go")
+        status_raw = self._git("status", "--porcelain", "-z")
+        self.assertIn(" R internal/moved/a.go\0internal/small/a.go\0", status_raw)
+        merge_base, paths = ci_preflight.changed_files(self.repo, base)
+        added_deleted, untracked = ci_preflight.change_details(self.repo, merge_base)
+        self.assertIn("internal/moved/a.go", paths)
+        self.assertIn("internal/small/a.go", paths)
+        self.assertIn("internal/moved/a.go", added_deleted)
+        self.assertIn("internal/small/a.go", added_deleted)
+        steps, _ = ci_preflight.build_plan(
+            self.repo, merge_base, paths, added_or_deleted_paths=added_deleted, untracked_paths=untracked
+        )
+        labels = {label for label, _, _ in steps}
+        self.assertTrue({"shard load budget (OSS)", "shard load budget (enterprise)"} <= labels)
 
     def test_build_context_filters_enterprise_and_os_only_packages(self) -> None:
         (self.repo / "go.mod").write_text("module example.invalid/preflight\n\ngo 1.26.0\n", encoding="utf-8")

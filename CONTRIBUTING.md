@@ -38,7 +38,7 @@ Branch naming:
 
 ### Pre-Commit Checklist
 
-Installing the `pre-push` stage runs `python3 scripts/ci_preflight.py` against current `HEAD` and the working tree relative to `origin/main` (not the pushed ref), plus `go-mod-tidy` when `go.mod` or `go.sum` changes. The config consumption check is a Linux/CI-parity gate requiring GNU `grep -P`.
+Installing the `pre-push` stage runs `python3 scripts/ci_preflight.py` against current `HEAD` relative to `origin/main` (not the pushed ref), plus `go-mod-tidy` when `go.mod` or `go.sum` changes. Because `pre-commit` temporarily stashes unstaged tracked edits while running hooks, run `python3 scripts/ci_preflight.py` directly when you want to check unstaged working-tree edits. The config consumption check is a Linux/CI-parity gate requiring GNU `grep -P`.
 
 Before committing, run `make preflight` (or `python3 scripts/ci_preflight.py --dry-run` to inspect the planned checks) to run diff-aware OSS and enterprise `go vet`, cross-target `go vet`, scoped `golangci-lint`, targeted `-race` tests, and policy checks against `origin/main`. You can also run the individual commands directly in both build modes. How much to run depends on the package.
 

@@ -63,7 +63,7 @@ def changed_files(repo: Path, base_ref: str) -> tuple[str, list[str]]:
         path = entry[3:]
         if path:
             paths.add(path)
-        if code and code[0] in ("R", "C") and i < len(status_lines):
+        if any(c in code for c in "RC") and i < len(status_lines):
             # In -z porcelain format, renames emit the source path as the next NUL entry.
             source_path = status_lines[i]
             if source_path:
@@ -89,7 +89,7 @@ def change_details(repo: Path, merge_base: str) -> tuple[list[str], list[str]]:
             added_deleted.add(path)
         elif any(c in code for c in "AD"):
             added_deleted.add(path)
-        if code and code[0] in ("R", "C"):
+        if any(c in code for c in "RC"):
             added_deleted.add(path)
             if i < len(entries):
                 if entries[i]:
@@ -157,6 +157,8 @@ def check_required_tools(steps: list[tuple[str, list[str], dict[str, str]]]) -> 
         "config consumption policy": ("grep",),
         "test stability policy": ("go",),
         "test deadline scaling policy": ("go",),
+        "shard load budget (OSS)": ("go",),
+        "shard load budget (enterprise)": ("go",),
         "Go matrix policy": ("python3",),
         "codecov upload count policy": ("python3",),
     }
