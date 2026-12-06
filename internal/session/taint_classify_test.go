@@ -189,6 +189,80 @@ func TestClassifyPathSensitivity_DefaultPatternsMatchAtAnyDepth(t *testing.T) {
 	}
 }
 
+// TestClassifyPathSensitivity_LeadingGlobMatchesLexicalPath checks that a
+// leading "*/" glob classifies the file path.Clean would open. A dot segment,
+// a repeated separator, or ".." inside the matched span is the same write.
+func TestClassifyPathSensitivity_LeadingGlobMatchesLexicalPath(t *testing.T) {
+	t.Parallel()
+
+	defaults := config.Defaults().Taint
+	tests := []struct {
+		name string
+		path string
+		want session.ActionSensitivity
+	}{
+		{name: "dot segment inside auth", path: "/work/widgets/src/auth/./login.go", want: session.SensitivityProtected},
+		{name: "duplicate slash inside auth", path: "/work/widgets/src/auth//login.go", want: session.SensitivityProtected},
+		{name: "dotdot returns to auth file", path: "/work/widgets/src/auth/oauth/../login.go", want: session.SensitivityProtected},
+		{name: "relative dot segment", path: "src/auth/./login.go", want: session.SensitivityProtected},
+		{name: "dot segment before and inside auth", path: "public/../auth/./login.go", want: session.SensitivityProtected},
+		{name: "windows dot segment", path: `C:\work\widgets\src\auth\.\login.go`, want: session.SensitivityProtected},
+		{name: "windows dotdot returns to auth", path: `C:\work\widgets\src\auth\oauth\..\login.go`, want: session.SensitivityProtected},
+		{name: "drive relative dot segment", path: `C:src\auth\.\login.go`, want: session.SensitivityProtected},
+		{name: "unc dot segment", path: `\\server\share\repo\src\auth\.\login.go`, want: session.SensitivityProtected},
+		{name: "unc dotdot leaves auth", path: `\\server\share\repo\src\auth\..\app.go`, want: session.SensitivityNormal},
+		{name: "trailing slash on auth directory", path: "/work/widgets/src/auth/", want: session.SensitivityProtected},
+		{name: "workflow dot segment", path: "/work/repo/.github/workflows/./ci.yml", want: session.SensitivityProtected},
+		{name: "workflow duplicate slash", path: "/work/repo/.github/workflows//ci.yml", want: session.SensitivityProtected},
+		{name: "trailing slash on protected file", path: "/work/widgets/src/auth/login.go/", want: session.SensitivityProtected},
+		{name: "trailing dot segment on protected file", path: "/work/src/auth/login.go/.", want: session.SensitivityProtected},
+		{name: "elevated config dot segment", path: "/home/dev/repo/deploy/config/./app.yaml", want: session.SensitivityElevated},
+		{name: "dotdot leaves auth", path: "/work/widgets/src/auth/../app.go", want: session.SensitivityNormal},
+		{name: "dotdot leaves nested auth", path: "/work/src/auth/oauth/../../app.go", want: session.SensitivityNormal},
+		{name: "nested below auth stays normal", path: "/work/widgets/src/auth/oauth/token.go", want: session.SensitivityNormal},
+		{name: "ordinary cleaned path stays normal", path: "/work/src/./app.go", want: session.SensitivityNormal},
+		{name: "different case stays normal", path: "/work/src/Auth/login.go", want: session.SensitivityNormal},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			if got := session.ClassifyPathSensitivity(tt.path, defaults.ProtectedPaths, defaults.ElevatedPaths); got != tt.want {
+				t.Fatalf("ClassifyPathSensitivity(%q) = %v, want %v", tt.path, got, tt.want)
+			}
+		})
+	}
+}
+
+// TestClassifyPathSensitivity_NonLeadingPatternsStayExact locks globs that do
+// not start with "*/": any-depth matching and lexical cleaning must not apply.
+func TestClassifyPathSensitivity_NonLeadingPatternsStayExact(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name    string
+		path    string
+		pattern string
+		want    session.ActionSensitivity
+	}{
+		{name: "exact auth file", path: "auth/login.go", pattern: "auth/*", want: session.SensitivityProtected},
+		{name: "exact auth file with dot segment stays unmatched", path: "auth/./login.go", pattern: "auth/*", want: session.SensitivityNormal},
+		{name: "deeper than auth star", path: "/work/src/auth/login.go", pattern: "auth/*", want: session.SensitivityNormal},
+		{name: "anchored internal auth", path: "internal/auth/login.go", pattern: "internal/auth/*", want: session.SensitivityProtected},
+		{name: "internal auth not any depth", path: "pkg/internal/auth/login.go", pattern: "internal/auth/*", want: session.SensitivityNormal},
+		{name: "double star is not any depth", path: "a/b/.env", pattern: "**/.env", want: session.SensitivityNormal},
+		{name: "bracket class matches its range", path: "/x/auth/login.go", pattern: "*/auth/[a-z]*", want: session.SensitivityProtected},
+		{name: "bracket class rejects other case", path: "/x/auth/Login.go", pattern: "*/auth/[a-z]*", want: session.SensitivityNormal},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			if got := session.ClassifyPathSensitivity(tt.path, []string{tt.pattern}, nil); got != tt.want {
+				t.Fatalf("ClassifyPathSensitivity(%q, %q) = %v, want %v", tt.path, tt.pattern, got, tt.want)
+			}
+		})
+	}
+}
+
 func TestClassifyHTTPActionWithOptions_FailSafeReadNeedsConfidence(t *testing.T) {
 	t.Parallel()
 

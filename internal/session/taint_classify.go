@@ -1055,15 +1055,35 @@ func matchPathPattern(target, pattern string) bool {
 	// "/", so match the rest of the glob against the path from every directory
 	// boundary: "*/.github/workflows/*" covers "/work/repo/.github/workflows/ci.yml".
 	// The rest keeps ordinary per-segment glob semantics.
+	// Also try path.Clean of the target. A dot segment, a repeated separator,
+	// or ".." inside the matched span is the file the write opens. Globs that
+	// do not start with "*/" stay on the raw text above.
 	if rest, ok := strings.CutPrefix(pattern, "*/"); ok && rest != "" {
-		for _, candidate := range candidates {
-			for i := 0; i < len(candidate); i++ {
-				if candidate[i] != '/' {
-					continue
-				}
-				if matched, _ := path.Match(rest, candidate[i+1:]); matched {
-					return true
-				}
+		if matchGlobRest(candidates, rest) {
+			return true
+		}
+		if cleaned := path.Clean(target); cleaned != target && cleaned != "." {
+			if matchGlobRest([]string{cleaned}, rest) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// matchGlobRest reports whether rest matches candidate or the path from any
+// directory boundary. rest uses path.Match, so "*" still stops at "/".
+func matchGlobRest(candidates []string, rest string) bool {
+	for _, candidate := range candidates {
+		if matched, _ := path.Match(rest, candidate); matched {
+			return true
+		}
+		for i := 0; i < len(candidate); i++ {
+			if candidate[i] != '/' {
+				continue
+			}
+			if matched, _ := path.Match(rest, candidate[i+1:]); matched {
+				return true
 			}
 		}
 	}
