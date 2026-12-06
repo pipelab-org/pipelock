@@ -1200,7 +1200,8 @@ jobs:
   # this targeted pass. Non-test code and shared-helper slowdowns aren't detected
   # here; the weekly ci-shard-drift.yaml job still measures that class.
   test-changed-race-go126:
-    needs: [security-scan]
+    needs: [security-scan, changed-files]
+    if: ${{ !cancelled() && needs.security-scan.result == 'success' && (github.event_name == 'push' || (needs.changed-files.outputs.docs_only != 'true' && needs.changed-files.outputs.queue_tree_tested != 'true')) }}
     runs-on: ubuntu-latest
     name: changed-test race (1.26, ${{ matrix.variant }})
     # One 21-minute attempt and its retry; package runs keep -timeout=15m.
@@ -1221,6 +1222,7 @@ jobs:
           EVENT_NAME: ${{ github.event_name }}
           BASE_SHA: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || github.event.merge_group.base_sha }}
           HEAD_SHA: ${{ github.sha }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: |
           set -euo pipefail
           if [ "$EVENT_NAME" = push ]; then
@@ -1232,9 +1234,13 @@ jobs:
               *) echo "Unknown changed-test event: $EVENT_NAME" >&2; exit 1 ;;
             esac
             # Resolve before the no-change path; a failed diff is not an empty one.
-            base=$(git merge-base "$BASE_SHA" "$HEAD_SHA")
+            args=(--event "$EVENT_NAME" --base-sha "$BASE_SHA" --head-sha "$HEAD_SHA" --github-output "$GITHUB_OUTPUT")
+            if [ "$EVENT_NAME" = pull_request ]; then args+=(--pr-head-sha "$PR_HEAD_SHA"); fi
+            range=$(python3 scripts/ci_diff_range.py "${args[@]}")
+            base=$(printf "%s\n" "$range" | sed -n "s/^base=//p")
+            head=$(printf "%s\n" "$range" | sed -n "s/^head=//p")
             status=0
-            git diff --quiet "$base" "$HEAD_SHA" -- '*_test.go' || status=$?
+            git diff --quiet "$base" "$head" -- '*_test.go' || status=$?
             case "$status" in
               0) echo "No test source changes; race measurement is a no-op"
                  echo 'changed=false' >> "$GITHUB_OUTPUT" ;;
@@ -1259,12 +1265,12 @@ jobs:
           # Both revisions must use setup-go's toolchain, without auto-upgrades.
           GOTOOLCHAIN: local
           RECEIPT_LOAD_EVIDENCE_DIR: ${{ runner.temp }}/receipt-load-evidence
-          BASE_SHA: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || github.event.merge_group.base_sha }}
-          HEAD_SHA: ${{ github.sha }}
+          BASE_SHA: ${{ steps.sources.outputs.base }}
+          HEAD_SHA: ${{ steps.sources.outputs.head }}
           VARIANT: ${{ matrix.variant }}
         run: |
           set -euo pipefail
-          base=$(git merge-base "$BASE_SHA" "$HEAD_SHA")
+          base="$BASE_SHA"
           tags=()
           if [ "$VARIANT" = enterprise ]; then
             tags=(--tags enterprise)
@@ -1317,7 +1323,14 @@ jobs:
           if [ "$EVENT_NAME" != "push" ]; then
             test "${{ needs.changed-files.result }}" = "success"
           fi
-          test "${{ needs.test-changed-race-go126.result }}" = "success"
+          if ! test "${{ needs.test-changed-race-go126.result }}" = "success"; then
+            if [ "$EVENT_NAME" = "push" ] || [ "${{ needs.test-changed-race-go126.result }}" != "skipped" ]; then
+              exit 1
+            fi
+            if [ "$EVENT_NAME" != "merge_group" ] || [ "${{ needs.changed-files.outputs.queue_tree_tested }}" != "true" ]; then
+              test "${{ needs.changed-files.outputs.docs_only }}" = "true"
+            fi
+          fi
           echo "test-unit-go126 result: ${{ needs.test-unit-go126.result }}"
           if ! test "${{ needs.test-unit-go126.result }}" = "success"; then
             if [ "$EVENT_NAME" = "push" ] || [ "${{ needs.test-unit-go126.result }}" != "skipped" ]; then
@@ -1785,7 +1798,8 @@ jobs:
   # job. They need no lint result, so running them beside lint keeps both
   # jobs well inside the shard budget instead of one eleven-minute job.
   lint-policy:
-    needs: [security-scan]
+    needs: [security-scan, changed-files]
+    if: ${{ !cancelled() && needs.security-scan.result == 'success' && (github.event_name == 'push' || needs.changed-files.outputs.queue_tree_tested != 'true') }}
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -1813,7 +1827,7 @@ jobs:
       # Release-tooling tests had no PR-time runner, so breaks stayed invisible
       # until tag time. The pattern covers both test_*.py and *_test.py modules.
       - name: Release tooling unit tests
-        run: python3 -m unittest discover -s scripts -p '*test*.py'
+        run: python3 scripts/run_script_tests.py
 
       - name: Test stability policy
         run: bash scripts/check-test-stability.sh
@@ -1852,7 +1866,8 @@ jobs:
   # prove the OSS build is reproducible. All of it compiles; none of it needs
   # the lint-policy checks, so it runs beside them.
   config-examples:
-    needs: [security-scan]
+    needs: [security-scan, changed-files]
+    if: ${{ !cancelled() && needs.security-scan.result == 'success' && (github.event_name == 'push' || needs.changed-files.outputs.queue_tree_tested != 'true') }}
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -1877,6 +1892,7 @@ jobs:
           bash scripts/check-config-examples.sh "$RUNNER_TEMP/pipelock-enterprise"
 
       - name: Reproducible OSS build
+        if: ${{ github.event_name == 'push' || needs.changed-files.outputs.docs_only != 'true' }}
         run: make reproducible-build-check
 
   # Test files are compiled by `go test`, never by `go build`, so a test file
@@ -2045,11 +2061,15 @@ jobs:
       - name: Compare base and merged allocations
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          HEAD_SHA: ${{ github.sha }}
         run: |
           set -euo pipefail
           baseline="$RUNNER_TEMP/benchmark-base"
           output="$RUNNER_TEMP/benchmark-allocations"
-          git worktree add --detach "$baseline" "$BASE_SHA"
+          range=$(python3 scripts/ci_diff_range.py --event pull_request --base-sha "$BASE_SHA" --pr-head-sha "$PR_HEAD_SHA" --head-sha "$HEAD_SHA")
+          resolved_base=$(printf "%s\n" "$range" | sed -n "s/^base=//p")
+          git worktree add --detach "$baseline" "$resolved_base"
           mkdir -m 750 "$output"
           # A failed comparison still publishes the report it wrote, then keeps
           # the script's own exit status.
@@ -2086,11 +2106,15 @@ jobs:
       - name: Compare base and merged text DLP throughput
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          HEAD_SHA: ${{ github.sha }}
         run: |
           set -euo pipefail
           baseline="$RUNNER_TEMP/throughput-base"
           output="$RUNNER_TEMP/throughput-gate"
-          git worktree add --detach "$baseline" "$BASE_SHA"
+          range=$(python3 scripts/ci_diff_range.py --event pull_request --base-sha "$BASE_SHA" --pr-head-sha "$PR_HEAD_SHA" --head-sha "$HEAD_SHA")
+          resolved_base=$(printf "%s\n" "$range" | sed -n "s/^base=//p")
+          git worktree add --detach "$baseline" "$resolved_base"
           mkdir -m 750 "$output"
           status=0
           python3 scripts/bench_throughput_gate.py \
@@ -2359,9 +2383,16 @@ jobs:
             "$SECURITY_SCAN_RESULT" \
             "$TEST_GO126_RESULT" \
             "$TEST_GO127_RESULT" \
-            "$LINT_POLICY_RESULT" \
-            "$CONFIG_EXAMPLES_RESULT" \
             "$AGENT_REVIEW_CONTRACT_RESULT"; do
+            if [ "$result" != success ]; then
+              echo "required build evidence is incomplete or failed" >&2
+              exit 1
+            fi
+          done
+          for result in "$LINT_POLICY_RESULT" "$CONFIG_EXAMPLES_RESULT"; do
+            if [ "$result" = skipped ] && [ "$tree_skip_ok" = true ]; then
+              continue
+            fi
             if [ "$result" != success ]; then
               echo "required build evidence is incomplete or failed" >&2
               exit 1

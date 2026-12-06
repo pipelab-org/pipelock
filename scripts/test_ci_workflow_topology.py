@@ -86,7 +86,7 @@ UNIT_CACHE_SAVE_CONDITION = (
 # A documentation-only pull request skips these Go producers; test (1.26)
 # accepts the skip only with a successful classifier that said docs_only.
 DOCS_CARVEOUT_AGGREGATE = "test-go126"
-DOCS_CARVEOUT_PRODUCERS = {UNIT_PRODUCER, "test-subprocess-coverage", "guard-conformance"}
+DOCS_CARVEOUT_PRODUCERS = {UNIT_PRODUCER, "test-subprocess-coverage", "guard-conformance", "test-changed-race-go126"}
 DOCS_SKIP_CONDITION = (
     "${{ !cancelled() && needs.security-scan.result == 'success' "
     "&& needs.changed-files.outputs.docs_only != 'true' "
@@ -905,14 +905,14 @@ test "${{ needs.test-replay-go127.result }}" = "success"
 
     def test_changed_race_measurements_feed_required_check_on_every_event(self):
         job = self.jobs["test-changed-race-go126"]
-        self.assertNotIn("if", job, "non-Go PRs still need a successful check")
-        self.assertEqual(job["needs"], ["security-scan"])
+        self.assertIn("github.event_name == 'push'", job["if"])
+        self.assertEqual(job["needs"], ["security-scan", "changed-files"])
         self.assertEqual(job["strategy"]["matrix"], {"variant": ["oss", "enterprise"]})
         self.assertIn("test-changed-race-go126", self.jobs["test-go126"]["needs"])
         run = "\n".join(step.get("run", "") for step in job["steps"])
         self.assertIn("--measure-changed-tests", run)
         self.assertIn("--changed-tests-base", run)
-        self.assertIn("git merge-base", run)
+        self.assertIn("scripts/ci_diff_range.py", run)
         self.assertIn("--tags enterprise", run)
         self.assertIn("No test source changes", run)
         self.assertIn("weekly ci-shard-drift.yaml", WORKFLOW.read_text())
@@ -1055,6 +1055,30 @@ test "${{ needs.test-replay-go127.result }}" = "success"
             any("docs_only='false'" in error for error in errors),
             f"a skip without the docs-only proof went unreported: {errors}",
         )
+
+    def test_queue_reuse_policy_gates_and_wiring(self):
+        gate = next(step for step in self.jobs["build"]["steps"] if step.get("name") == "Report required build evidence")
+        base = {key: "success" for key in gate["env"]}
+        base.update(EVENT_NAME="merge_group", DOCS_ONLY="false", QUEUE_TREE_TESTED="true", BENCHMARK_SMOKE_REQUIRED="true")
+        for producer in ("LINT_POLICY_RESULT", "CONFIG_EXAMPLES_RESULT"):
+            for event, classifier, tree, docs, expected in (
+                ("merge_group", "success", "true", "false", 0),
+                ("merge_group", "success", "false", "false", 1),
+                ("merge_group", "failure", "true", "false", 1),
+                ("pull_request", "success", "false", "true", 1),
+                ("pull_request", "success", "true", "false", 1),
+                ("push", "success", "true", "false", 1),
+            ):
+                with self.subTest(producer=producer, event=event, classifier=classifier, tree=tree, docs=docs):
+                    env = base | {producer: "skipped", "EVENT_NAME": event, "CHANGED_FILES_RESULT": classifier,
+                                  "QUEUE_TREE_TESTED": tree, "DOCS_ONLY": docs}
+                    result = subprocess.run(["bash", "-e", "-c", gate["run"]], env=env, capture_output=True, text=True)
+                    self.assertEqual(result.returncode, expected, result.stdout + result.stderr)
+        for name in ("test-changed-race-go126", "benchmark-allocations", "benchmark-throughput"):
+            self.assertIn("scripts/ci_diff_range.py", "\n".join(step.get("run", "") for step in self.jobs[name]["steps"]))
+        self.assertIn("scripts/run_script_tests.py", "\n".join(step.get("run", "") for step in self.jobs["lint-policy"]["steps"]))
+        for name in ("security-scan", "govulncheck", "agent-review-contract", "test-replay-go126", "test-replay-go127"):
+            self.assertNotIn("queue_tree_tested", self.jobs[name].get("if", ""))
 
     def test_go127_failure_cannot_red_go126_aggregate(self):
         aggregate_needs = set(self.jobs["test-go126"]["needs"])

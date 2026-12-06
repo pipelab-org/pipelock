@@ -21,6 +21,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/gobwas/ws"
@@ -396,11 +397,25 @@ func drivePoisonedMCPTool(sc *scanner.Scanner, emitter *receipt.Emitter, policyH
 	return nil
 }
 
-func driveFragmentedWebSocket(ctx context.Context, h http.Handler) error {
+func driveFragmentedWebSocket(ctx context.Context, h http.Handler) (resultErr error) {
 	backend := newWebSocketEchoBackend()
 	defer backend.Close()
-	proxyServer := httptest.NewServer(h)
-	defer proxyServer.Close()
+	var handlers sync.WaitGroup
+	proxyServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		handlers.Add(1)
+		defer handlers.Done()
+		h.ServeHTTP(w, r)
+	}))
+	defer func() {
+		proxyServer.Close()
+		drained := make(chan struct{})
+		go func() { handlers.Wait(); close(drained) }()
+		select {
+		case <-drained:
+		case <-ctx.Done():
+			resultErr = errors.Join(resultErr, fmt.Errorf("wait for websocket handler drain: %w", ctx.Err()))
+		}
+	}()
 
 	target, err := labBackendURL(backend.URL, labWSHost, "/echo")
 	if err != nil {

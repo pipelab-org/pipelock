@@ -173,7 +173,7 @@ class TestPackageSharding(unittest.TestCase):
         root = Path(__file__).resolve().parents[1]
         workflow = (root / ".github/workflows/ci.yaml").read_text(encoding="utf-8")
 
-        command = "python3 -m unittest discover -s scripts -p '*test*.py'"
+        command = "python3 scripts/run_script_tests.py"
         self.assertIn(command, workflow)
 
         # Build the inventory of real test modules INDEPENDENTLY of the naming
@@ -184,16 +184,20 @@ class TestPackageSharding(unittest.TestCase):
         # the check can never fail. A module named `TestHelpers.py` or
         # `helpers_check.py` is the case that actually matters, and a
         # name-derived inventory cannot see it.
+        scripts_dir = root / "scripts"
         defines_tests = sorted(
-            path.name
-            for path in (root / "scripts").rglob("*.py")
+            path.relative_to(scripts_dir).with_suffix("").as_posix().replace("/", ".")
+            for path in scripts_dir.rglob("*.py")
             if _defines_unittest_testcase(path)
+            and all((parent / "__init__.py").is_file() for parent in path.parents if parent != scripts_dir and scripts_dir in parent.parents)
         )
         self.assertTrue(
             defines_tests,
             "found no unittest.TestCase modules under scripts/, so this guard is inert",
         )
-        missed = [name for name in defines_tests if not fnmatchcase(name, "*test*.py")]
+        from scripts import run_script_tests
+        discovered = set(run_script_tests.discover(root / "scripts", "*test*.py"))
+        missed = [name for name in defines_tests if name not in discovered]
         self.assertEqual(
             missed,
             [],
