@@ -49,7 +49,7 @@ def base_error(base_ref: str) -> str:
 
 def check_pushed_ref(repo: Path, base_ref: str, pushed_ref: str) -> bool:
     """Return True if there is nothing to check; reject unsafe or unknown refs."""
-    if pushed_ref and set(pushed_ref) == {"0"}:
+    if len(pushed_ref) in (40, 64) and set(pushed_ref) == {"0"}:
         print("ci_preflight: remote delete push; nothing to check")
         return True
     try:
@@ -448,7 +448,7 @@ def main(argv: list[str] | None = None) -> int:
 
     repo = args.repo.resolve()
     try:
-        pushed_ref = os.environ.get("PRE_COMMIT_TO_REF")
+        pushed_ref = os.environ.get("PRE_COMMIT_TO_REF") or os.environ.get("PRE_COMMIT_LOCAL_BRANCH")
         if pushed_ref and check_pushed_ref(repo, args.base, pushed_ref):
             return 0
         merge_base, paths = changed_files(repo, args.base)

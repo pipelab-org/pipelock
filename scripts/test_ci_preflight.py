@@ -51,6 +51,7 @@ class PreflightPlanTest(unittest.TestCase):
     def preflight(self, *args: str, **env: str) -> subprocess.CompletedProcess:
         environment = os.environ.copy()
         environment.pop("PRE_COMMIT_TO_REF", None)
+        environment.pop("PRE_COMMIT_LOCAL_BRANCH", None)
         environment.pop("PIPELOCK_PREFLIGHT_BASE", None)
         environment.update(env)
         return subprocess.run([sys.executable, str(ROOT / "scripts/ci_preflight.py"), "--repo", str(self.repo), "--dry-run", *args], capture_output=True, text=True, env=environment)
@@ -81,6 +82,12 @@ class PreflightPlanTest(unittest.TestCase):
             deleted = self.preflight(PRE_COMMIT_TO_REF=zeros)
             self.assertEqual(deleted.returncode, 0)
             self.assertIn("remote delete", deleted.stdout)
+        short_zero = self.preflight("--base", self.base, PRE_COMMIT_TO_REF="0")
+        self.assertEqual(short_zero.returncode, 1)
+        self.assertIn("cannot resolve pushed ref", short_zero.stderr)
+        branch_fallback = self.preflight("--base", self.base, PRE_COMMIT_LOCAL_BRANCH="refs/heads/feature")
+        self.assertEqual(branch_fallback.returncode, 1)
+        self.assertIn(feature[:10], branch_fallback.stderr)
         missing = self.preflight("--base", self.base, PRE_COMMIT_TO_REF="not-a-ref")
         self.assertEqual(missing.returncode, 1)
         self.assertIn("cannot resolve pushed ref", missing.stderr)
@@ -100,15 +107,28 @@ class PreflightPlanTest(unittest.TestCase):
         self.assertEqual(run().returncode, 0)
         (self.repo / "requirements.txt").write_text("example>=1.0\n")
         self.assertNotEqual(run().returncode, 0)
-        bindir = self.repo / "bin"
-        bindir.mkdir()
-        grep = bindir / "grep"
-        grep.write_text('#!/bin/sh\nfor arg do [ "$arg" = "-P" ] && exit 2; done\nexec /usr/bin/grep "$@"\n')
-        grep.chmod(0o755)
-        env = os.environ.copy()
-        env["PATH"] = str(bindir) + os.pathsep + env["PATH"]
-        result = subprocess.run(["bash", "scripts/check-config-consumption.sh"], cwd=ROOT, env=env, capture_output=True, text=True)
-        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        real_grep = shutil.which("grep")
+        self.assertIsNotNone(real_grep, "grep is required on PATH")
+        with tempfile.TemporaryDirectory() as bindir_str:
+            bindir = Path(bindir_str)
+            grep = bindir / "grep"
+            # Simulate macOS BSD grep: reject -P/--perl-regexp and GNU \b in patterns.
+            grep.write_text(
+                "#!/bin/sh\n"
+                'for arg do\n'
+                '  case "$arg" in\n'
+                '    --perl-regexp|-*P*) exit 2 ;;\n'
+                '    *\\\\b*) exit 2 ;;\n'
+                '  esac\n'
+                'done\n'
+                f'exec "{real_grep}" "$@"\n',
+                encoding="utf-8",
+            )
+            grep.chmod(0o755)
+            env = os.environ.copy()
+            env["PATH"] = str(bindir) + os.pathsep + env["PATH"]
+            result = subprocess.run(["bash", "scripts/check-config-consumption.sh"], cwd=ROOT, env=env, capture_output=True, text=True)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         schema = ROOT / "internal/config/schema.go"
         # The script's extraction must agree with independently parsed schema fields.
         import re
