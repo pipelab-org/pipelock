@@ -490,11 +490,11 @@ func (w *injectionWalk) admit(head int, parent injectionDecodeView, nested bool,
 		}
 		level = nesting.level
 		if level > responseDecodeMaxDepth && parentNest.nesting.compressed {
-			if parentNest.exactExhausted {
-				w.drop(head, false, reported)
-				return true
-			}
 			if !parentNest.exactReady {
+				if parentNest.exactExhausted {
+					w.drop(head, false, reported)
+					return true
+				}
 				exactParent, ok := queue.exactNesting(head, &w.nestingWork, w.nestingLimit())
 				if !ok {
 					parentNest.exactExhausted = true
@@ -506,7 +506,6 @@ func (w *injectionWalk) admit(head int, parent injectionDecodeView, nested bool,
 			}
 			exact, ok := w.deriveChildNesting(head, parent.text, parentNest.exact, &view, false)
 			if !ok {
-				parentNest.exactExhausted = true
 				w.drop(head, false, reported)
 				return true
 			}
