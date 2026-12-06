@@ -41,6 +41,10 @@ const inboundSparseInjectionDecodeBytes = 4 * maxDecodeTotalBytes
 // injectionHTMLTextLabel marks the one HTML extraction on a decode lineage.
 const injectionHTMLTextLabel = "html_text"
 
+// injectionDeepLegacyLabel marks an all-legacy decoded view admitted past
+// responseDecodeMaxDepth, which Engine 1's depth-capped pass did not inspect.
+const injectionDeepLegacyLabel = "decoded_view"
+
 type injectionDecodeView struct {
 	text, label string
 	// applied lists transforms already run on this lineage. HTML extraction
@@ -49,6 +53,13 @@ type injectionDecodeView struct {
 	applied string
 	depth   int
 	proof   responseDeltaProof
+}
+
+// coveredByLegacyPass reports whether the historical depth-first pass already
+// inspected this view directly. Only all-legacy lineages within its depth cap
+// are covered; deeper admitted views must be inspected by the visitor.
+func (v injectionDecodeView) coveredByLegacyPass() bool {
+	return v.label == "" && v.depth <= responseDecodeMaxDepth
 }
 
 // scanAdditionalInjectionViews runs after the historical passes so their
@@ -66,8 +77,9 @@ func (s *Scanner) scanAdditionalInjectionViewsWithProof(ctx context.Context, con
 }
 
 type injectionWalkOptions struct {
-	outboundWorkLimit int
-	rootProof         responseDeltaProof
+	outboundWorkLimit    int
+	rootProof            responseDeltaProof
+	includeLegacyCovered bool
 }
 
 func (s *Scanner) walkAdditionalInjectionViews(ctx context.Context, content, target string, suppress []config.SuppressEntry, result ResponseScanResult, options injectionWalkOptions) (out ResponseScanResult) {
@@ -107,9 +119,6 @@ func (s *Scanner) walkAdditionalInjectionViews(ctx context.Context, content, tar
 	}()
 	var err error
 	incomplete, err = visitAdditionalInjectionViews(ctx, content, options, func(head int, parent, view injectionDecodeView, alignment injectionDecodeAlignment, aligned bool, proof *responseDeltaProof) bool {
-		if view.label == "" {
-			return true
-		}
 		memo := newResponseMatchMemo(len(view.text))
 		if memo != nil {
 			memo.chainWindows = chainWindows
@@ -180,7 +189,13 @@ func visitAdditionalInjectionViews(ctx context.Context, content string, options 
 	outbound, _ := ctx.Value(outboundInjectionContextKey{}).(bool)
 	queue := newInjectionDecodeQueue(content, outbound)
 	queue.views[0].proof = options.rootProof
-	w := injectionWalk{queue: &queue, outbound: outbound, workLimit: options.outboundWorkLimit, visit: visit}
+	w := injectionWalk{
+		queue:                &queue,
+		outbound:             outbound,
+		workLimit:            options.outboundWorkLimit,
+		includeLegacyCovered: options.includeLegacyCovered,
+		visit:                visit,
+	}
 	if stop, err := w.expand(ctx, 0, false); stop || err != nil {
 		return w.incomplete || w.pending > 0, err
 	}
@@ -216,10 +231,11 @@ func visitAdditionalInjectionViews(ctx context.Context, content string, options 
 }
 
 type injectionWalk struct {
-	queue     *injectionDecodeQueue
-	outbound  bool
-	workLimit int
-	visit     func(int, injectionDecodeView, injectionDecodeView, injectionDecodeAlignment, bool, *responseDeltaProof) bool
+	queue                *injectionDecodeQueue
+	outbound             bool
+	workLimit            int
+	includeLegacyCovered bool
+	visit                func(int, injectionDecodeView, injectionDecodeView, injectionDecodeAlignment, bool, *responseDeltaProof) bool
 	// used is the lineage-capped phase's retained-byte charge. extendedUsed
 	// is the second phase's own allowance. Both phases share expanded,
 	// sparseExpanded and the candidate count.
@@ -367,6 +383,9 @@ func (w *injectionWalk) admit(head int, parent injectionDecodeView, nested bool,
 		// inherited label is provenance for the coordinates only.
 		view.applied = ""
 		view.label = parent.label
+		if view.label == "" && view.depth > responseDecodeMaxDepth {
+			view.label = injectionDeepLegacyLabel
+		}
 	} else {
 		view.applied = spanViewLabel(view.label, parent.applied)
 		view.label = spanViewLabel(view.label, parent.label)
@@ -377,7 +396,25 @@ func (w *injectionWalk) admit(head int, parent injectionDecodeView, nested bool,
 		*used += cost
 		w.expanded += len(view.text)
 	}
-	return w.visit(head, parent, view, alignment, aligned, &queue.views[len(queue.views)-1].proof)
+	return w.deliver(head, parent, view, alignment, aligned, &queue.views[len(queue.views)-1].proof)
+}
+
+// deliver passes an admitted view to the visitor. Views already covered by
+// Engine 1's depth-capped legacy pass are skipped unless the caller explicitly
+// asked to observe the full queue. Any other admitted view must carry a
+// non-empty provenance label; if not, mark the walk incomplete so no caller
+// can silently drop an uninspected view.
+func (w *injectionWalk) deliver(head int, parent, view injectionDecodeView, alignment injectionDecodeAlignment, aligned bool, proof *responseDeltaProof) bool {
+	if !w.includeLegacyCovered {
+		if view.coveredByLegacyPass() {
+			return true
+		}
+		if view.label == "" {
+			w.incomplete = true
+			return true
+		}
+	}
+	return w.visit(head, parent, view, alignment, aligned, proof)
 }
 
 func hasAdditionalInjectionEncoding(text string) bool {
