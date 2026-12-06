@@ -39,6 +39,7 @@ never pass -bench.
 from __future__ import annotations
 
 import argparse
+import ast
 import hashlib
 import json
 import math
@@ -193,7 +194,38 @@ def call_arguments(text: str, start: int) -> list[str]:
             continue
         current.append(c)
         i += 1
-    return args
+    return []
+
+
+def safe_go_env(args: list[str], index: int) -> bool:
+    """Allow only literal, flag-free go env queries."""
+    if len(args) < index + 2 or args[index:index + 2] != ['"go"', '"env"']:
+        return False
+    for arg in args[index + 2:]:
+        if re.fullmatch(r'`[^`]*`', arg):
+            value = arg[1:-1].replace("\r", "")
+        elif re.fullmatch(r'"(?:\\.|[^"\\])*"', arg):
+            try:
+                value = ast.literal_eval(arg)
+            except (ValueError, SyntaxError):
+                return False
+        else:
+            return False
+        if not isinstance(value, str) or value.startswith("-"):
+            return False
+    return True
+
+
+def runs_go_tool(text: str) -> bool:
+    if not GO_TOOL_EXEC_RE.search(text) or not GO_TOOL_NAME_RE.search(text):
+        return False
+    source, code = go_source_views(text)
+    for match in EXTERNAL_CALL_RE.finditer(code):
+        args = call_arguments(source, match.end())
+        index = 1 if match.group(1) == "CommandContext" else 0
+        if not args or not safe_go_env(args, index):
+            return True
+    return False
 
 
 def runs_external_program(text: str) -> bool:
@@ -207,6 +239,8 @@ def runs_external_program(text: str) -> bool:
     for match in EXTERNAL_CALL_RE.finditer(code):
         args = call_arguments(source, match.end())
         index = 1 if match.group(1) == "CommandContext" else 0
+        if safe_go_env(args, index):
+            continue
         if len(args) <= index:
             return True
         program = args[index]
@@ -394,7 +428,7 @@ def go_tool_dirs(root: Path = ROOT) -> tuple[set[str], set[str]]:
                 continue
             text = (dir_path / filename).read_text(encoding="utf-8", errors="replace")
             rel = dir_path.relative_to(root).as_posix()
-            if GO_TOOL_EXEC_RE.search(text) and GO_TOOL_NAME_RE.search(text):
+            if runs_go_tool(text):
                 (test if filename.endswith("_test.go") else library).add(rel)
             elif filename.endswith("_test.go") and runs_external_program(text):
                 test.add(rel)
@@ -632,12 +666,15 @@ def partition_names(
     known = sorted(weights[name] for name in unique if name in weights)
     default = max(known[len(known) // 2] if known else 1.0, MIN_UNMEASURED_SECONDS)
     loads = [0.0] * count
-    for name in sorted(unique, key=lambda n: (-weights.get(n, default), n)):
+    for name in sorted((n for n in unique if weights.get(n, default) > 0), key=lambda n: (-weights.get(n, default), n)):
         # Equal loads (including all-zero measurements) fall back to the
         # bucket with the fewest names, so no bucket is left empty.
         target = min(range(count), key=lambda i: (loads[i], len(buckets[i]), i))
         buckets[target].append(name)
         loads[target] += weights.get(name, default)
+    for name in (n for n in unique if weights.get(n, default) == 0):
+        target = min(range(count), key=lambda i: (len(buckets[i]), loads[i], i))
+        buckets[target].append(name)
     for bucket in buckets:
         bucket.sort()
     return buckets

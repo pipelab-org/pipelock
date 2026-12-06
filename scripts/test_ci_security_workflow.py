@@ -41,6 +41,12 @@ DOCS_SKIPPABLE_RESULTS = (
     # Skippable only because the classifier ruled out benchmark inputs.
     "BENCHMARK_SMOKE_RESULT",
 )
+# Additional tree-deterministic producers a verified identical-tree merge group
+# may skip; documentation-only pull requests still run them.
+QUEUE_SKIPPABLE_RESULTS = DOCS_SKIPPABLE_RESULTS + (
+    "LINT_POLICY_RESULT",
+    "CONFIG_EXAMPLES_RESULT",
+)
 
 
 def job_block(workflow: str, name: str) -> str:
@@ -78,25 +84,40 @@ class CISecurityWorkflowTest(unittest.TestCase):
     def test_changed_test_classifier_fails_closed(self) -> None:
         script = step_script(job_block(self.workflow, "test-changed-race-go126"), "Detect test source changes")
         for event, merge_status, diff_status, want, output in (
-            ("pull_request", 0, 0, 0, "changed=false"),
-            ("merge_group", 0, 1, 0, "changed=true"),
+            ("pull_request", 0, 0, 0, "base=base\nhead=head\nchanged=false"),
+            ("merge_group", 0, 1, 0, "base=base\nhead=head\nchanged=true"),
             ("pull_request", 1, 0, 1, ""),
-            ("pull_request", 0, 128, 128, ""),
+            ("pull_request", 0, 128, 128, "base=base\nhead=head"),
             ("unknown", 0, 0, 1, ""),
         ):
             with self.subTest(event=event, merge=merge_status, diff=diff_status), tempfile.TemporaryDirectory() as directory:
                 root = Path(directory)
                 git = root / "git"
-                git.write_text("#!/bin/bash\ncase \"$1\" in\n"
-                               "merge-base) echo base; exit \"$MERGE_STATUS\" ;;\n"
-                               "diff) exit \"$DIFF_STATUS\" ;;\nesac\n")
+                git.write_text(
+                    "#!/bin/bash\n"
+                    'if [ "$1" = "-C" ]; then shift 2; fi\n'
+                    'case "$1" in\n'
+                    "  rev-parse) rev=\"${3%'^{commit}'}\"; if [ \"$rev\" = \"HEAD\" ]; then echo head; else echo \"$rev\"; fi ;;\n"
+                    '  rev-list) echo "head parent" ;;\n'
+                    '  merge-base) if [ "$MERGE_STATUS" -eq 0 ]; then echo base; fi; exit "$MERGE_STATUS" ;;\n'
+                    '  diff) exit "$DIFF_STATUS" ;;\n'
+                    "esac\n"
+                )
                 git.chmod(0o700)
                 target = root / "output"
                 target.touch()
-                env = {**os.environ, "PATH": str(root) + os.pathsep + os.environ["PATH"],
-                       "EVENT_NAME": event, "BASE_SHA": "base", "HEAD_SHA": "head",
-                       "MERGE_STATUS": str(merge_status), "DIFF_STATUS": str(diff_status), "GITHUB_OUTPUT": str(target)}
-                result = subprocess.run(["bash", "-c", script], env=env, capture_output=True, text=True)
+                env = {
+                    **os.environ,
+                    "PATH": str(root) + os.pathsep + os.environ["PATH"],
+                    "EVENT_NAME": event,
+                    "BASE_SHA": "base",
+                    "HEAD_SHA": "head",
+                    "PR_HEAD_SHA": "head",
+                    "MERGE_STATUS": str(merge_status),
+                    "DIFF_STATUS": str(diff_status),
+                    "GITHUB_OUTPUT": str(target),
+                }
+                result = subprocess.run(["bash", "-c", script], cwd=ROOT, env=env, capture_output=True, text=True)
                 self.assertEqual(result.returncode, want, result.stderr)
                 self.assertEqual(target.read_text().strip(), output)
 
@@ -332,7 +353,7 @@ exit "$DEFAULT_STATUS"
         # benchmark smoke, but only on that event with an exact "true".
         script = step_script(self.build, "Report required build evidence")
         base_env = os.environ.copy() | {name: "success" for name in BUILD_GATE_RESULTS}
-        skipped = dict.fromkeys(DOCS_SKIPPABLE_RESULTS, "skipped")
+        skipped = dict.fromkeys(QUEUE_SKIPPABLE_RESULTS, "skipped")
 
         def run(event: str, classifier: str, tree: str, **results: str) -> int:
             env = base_env | {"EVENT_NAME": event, "CHANGED_FILES_RESULT": classifier, "DOCS_ONLY": "false",
@@ -352,12 +373,12 @@ exit "$DEFAULT_STATUS"
             with self.subTest(classifier=classifier):
                 self.assertNotEqual(0, run("merge_group", classifier, "true", **skipped))
         # The reuse covers only "skipped": it cannot hide a failure.
-        for name in DOCS_SKIPPABLE_RESULTS:
+        for name in QUEUE_SKIPPABLE_RESULTS:
             for evidence in ("failure", "cancelled", ""):
                 with self.subTest(failed=name, evidence=evidence):
                     self.assertNotEqual(0, run("merge_group", "success", "true", **(skipped | {name: evidence})))
         # Producers that still run on a reused queue run can never skip.
-        for name in sorted(set(BUILD_GATE_RESULTS) - set(DOCS_SKIPPABLE_RESULTS)):
+        for name in sorted(set(BUILD_GATE_RESULTS) - set(QUEUE_SKIPPABLE_RESULTS)):
             with self.subTest(always_required=name):
                 self.assertNotEqual(0, run("merge_group", "success", "true", **(skipped | {name: "skipped"})))
 
