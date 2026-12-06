@@ -355,10 +355,10 @@ type drainGraceKey struct{}
 
 // receiptTailLimitGraces caps a drain's wait on in-flight receipts at this many
 // grace periods after the initial one: 55 s in all with the 5 s default. A
-// joined drain that finishes seals inside the 60 s stop budget of the receipt
-// load harness. One that stalls or hits the cap is incomplete either way; the
-// scanner's own close wait can then add up to 30 s, still under systemd's 90 s
-// default stop timeout.
+// joined drain then gives connections at most one more grace period to finish
+// writing their responses, normally milliseconds. One that stalls or hits the
+// cap is incomplete either way; the scanner's own close wait can then add up
+// to 30 s, still under systemd's 90 s default stop timeout.
 const receiptTailLimitGraces = 10
 
 // The timeout is conditional, so Deadline cannot promise a time. Preserve
