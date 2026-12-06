@@ -27,13 +27,27 @@ func assertShellBlockedBy(t *testing.T, pc *Config, cmd, wantRule string) {
 	}
 }
 
+// assertShellBlockedCommandRule requires a definite command-target match: the
+// rule must be in Rules, so a block from another rule (such as the legacy
+// text-pattern rules) cannot stand in for it.
 func assertShellBlockedCommandRule(t *testing.T, pc *Config, cmd string) {
 	t.Helper()
 	v := toolCallVerdict(t, pc, "bash", map[string]any{"command": cmd})
-	hasCmdRule := slices.Contains(v.Rules, ruleAgentControlCmd) || slices.Contains(v.Rules, ruleProtectedPathCmd) ||
-		slices.Contains(v.IncompleteRules, ruleAgentControlCmd) || slices.Contains(v.IncompleteRules, ruleProtectedPathCmd)
+	hasCmdRule := slices.Contains(v.Rules, ruleAgentControlCmd) || slices.Contains(v.Rules, ruleProtectedPathCmd)
 	if v.Action != config.ActionBlock || !hasCmdRule {
 		t.Errorf("%q: action=%q rules=%v incomplete=%v (want block by command-target rule)", cmd, v.Action, v.Rules, v.IncompleteRules)
+	}
+}
+
+// assertShellIncompleteCommandRule requires the command-target check to report
+// an incomplete result for cmd, and requires that the configured incomplete
+// action is what blocks it (pc must set IncompleteAction to block).
+func assertShellIncompleteCommandRule(t *testing.T, pc *Config, cmd string) {
+	t.Helper()
+	v := toolCallVerdict(t, pc, "bash", map[string]any{"command": cmd})
+	hasIncomplete := slices.Contains(v.IncompleteRules, ruleAgentControlCmd) || slices.Contains(v.IncompleteRules, ruleProtectedPathCmd)
+	if v.Action != config.ActionBlock || !hasIncomplete || !slices.Contains(v.Rules, incompletePairCheckRule) {
+		t.Errorf("%q: action=%q rules=%v incomplete=%v (want incomplete command-target check)", cmd, v.Action, v.Rules, v.IncompleteRules)
 	}
 }
 
@@ -286,16 +300,23 @@ func TestCommandWriteTargetsReviewRoundForms(t *testing.T) {
 		`sed -n 'w .envrc' input`,
 		`sed 's/a/b/w .claude/settings.json' input`,
 		`sed -e '1W .mcp.json' input`,
-		`sed 'e cp payload .envrc' input`,
-		`awk -e '{print > ".envrc"}' input`,
 		`xxd -r dump .envrc`,
 		`iconv -f utf8 -t ascii -o .envrc input`,
 		`tree -o .envrc`,
 		`base64 -d -o .envrc input`,
 		`less -o .envrc input`,
-		`rg --pre ./x pattern .claude/settings.json`,
 	} {
 		t.Run(cmd, func(t *testing.T) { assertShellBlockedCommandRule(t, pc, cmd) })
+	}
+	// Program text the checker reads only approximately (a sed e command, an
+	// awk program, an rg preprocessor) names protected paths as possible
+	// targets: the check reports incomplete, and the incomplete action blocks.
+	for _, cmd := range []string{
+		`sed 'e cp payload .envrc' input`,
+		`awk -e '{print > ".envrc"}' input`,
+		`rg --pre ./x pattern .claude/settings.json`,
+	} {
+		t.Run("incomplete/"+cmd, func(t *testing.T) { assertShellIncompleteCommandRule(t, pc, cmd) })
 	}
 	big := "true"
 	for i := range maxCommandWriteTargets {
@@ -601,7 +622,8 @@ func TestCommandWriteTargetsQuotedRuntimeWords(t *testing.T) {
 		"\"r$\\\n@m\" .claude/settings.json",
 		// A line break inside a parent directory name still runs the basename utility.
 		"\"foo\\\r\n/rm\" .envrc",
-		"./d\ne/cp src .claude/settings.json",
+		// Quoted, so the line break is inside one executable word ("./d<LF>e/cp").
+		"\"./d\ne/cp\" src .claude/settings.json",
 	}
 	for _, cmd := range blocked {
 		t.Run("blocked", func(t *testing.T) {
@@ -640,15 +662,21 @@ func TestCommandWriteTargetsEnvAndReaderOptions(t *testing.T) {
 	pc := credentialRelocationConfig(t)
 	pc.IncompleteAction = config.ActionBlock
 	for _, cmd := range []string{
+		`xxd -cols 8 dump .envrc`,
+		`xxd -r -len 16 dump .envrc`,
+	} {
+		t.Run(cmd, func(t *testing.T) { assertShellBlockedCommandRule(t, pc, cmd) })
+	}
+	// Options carried in the environment or read by a program whose writes
+	// the text cannot show name protected paths as possible targets.
+	for _, cmd := range []string{
 		`LESS='-o .envrc' less input`,
 		`RIPGREP_CONFIG_PATH=.claude/settings.json rg x`,
 		`rg --pre=./x pattern .claude/settings.json`,
 		`file -bC -m .envrc`,
 		`bat cache --build .envrc`,
-		`xxd -cols 8 dump .envrc`,
-		`xxd -r -len 16 dump .envrc`,
 	} {
-		t.Run(cmd, func(t *testing.T) { assertShellBlockedCommandRule(t, pc, cmd) })
+		t.Run("incomplete/"+cmd, func(t *testing.T) { assertShellIncompleteCommandRule(t, pc, cmd) })
 	}
 	for _, args := range []map[string]any{{"args": "diff --output=/home/user/.bashrc"}, {"args": "mv x /etc/cron.d/job"}} {
 		t.Run(fmt.Sprint(args), func(t *testing.T) {
@@ -1358,7 +1386,6 @@ func TestCommandWriteTargetsCoverage(t *testing.T) {
 			`sed -e'w .envrc' input`,
 			`perl -i.bak -e 's/a/b/' .envrc`,
 			`perl -Ilib -i -e's/a/b/' .envrc`,
-			`perl -- -i .envrc`,
 			`yq -i -e '.a=1' .claude/settings.json`,
 			`patch -r .envrc target`,
 			`rsync --log-file=.envrc a b`,
@@ -1392,6 +1419,10 @@ func TestCommandWriteTargetsCoverage(t *testing.T) {
 				assertShellBlockedCommandRule(t, pcStrict, cmd)
 			})
 		}
+		// After --, -i is perl's script file, whose writes the text cannot show.
+		t.Run("incomplete/perl -- -i .envrc", func(t *testing.T) {
+			assertShellIncompleteCommandRule(t, pcStrict, `perl -- -i .envrc`)
+		})
 		for _, cmd := range []string{
 			`sed -f script.sed .envrc`,
 			`sed --file=script.sed .envrc`,
