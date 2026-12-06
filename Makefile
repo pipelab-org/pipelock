@@ -51,15 +51,15 @@ test-wasm-verifier:
 test-runtime-critical:
 	scripts/run-race-test.sh --packages "./internal/config ./internal/cli ./internal/mcp ./internal/proxy"
 
-# Test shards mirror CI (scripts/ci_test_packages.py): the four heavy package
-# trees (proxy, scanner, mcp and cli/runtime, each split by measured test time
+# Test shards mirror CI (scripts/ci_test_packages.py): the five heavy package
+# scopes (proxy, scanner, MCP root, MCP subpackages, and cli/runtime, split by measured test time
 # into sub-shards) plus eight balanced rest shards. Their union is the same test set as
 # `make test`. The proxy sub-shards run their two packages sequentially to match
 # CI's peak-memory cap. Use these to reproduce one CI shard locally, or
 # to run the full suite in scoped chunks instead of the single monolithic
 # `go test ./...` invocation that becomes a long pole if reused in one CI step.
 # `make test` stays the canonical full local run.
-TEST_SHARDS := proxy-0 proxy-1 proxy-2 proxy-3 proxy-4 proxy-5 proxy-6 proxy-7 proxy-8 scanner-0 scanner-1 scanner-2 scanner-3 scanner-4 mcp-0 mcp-1 mcp-2 mcp-3 mcp-4 mcp-5 mcp-6 mcp-7 runtime-0 runtime-1 rest-0 rest-1 rest-2 rest-3 rest-4 rest-5 rest-6 rest-7
+TEST_SHARDS := proxy-0 proxy-1 proxy-2 proxy-3 proxy-4 proxy-5 proxy-6 proxy-7 proxy-8 scanner-0 scanner-1 scanner-2 scanner-3 scanner-4 mcp-0 mcp-1 mcp-2 mcp-3 mcp-4 mcp-5 mcpsub-0 mcpsub-1 runtime-0 runtime-1 rest-0 rest-1 rest-2 rest-3 rest-4 rest-5 rest-6 rest-7
 .PHONY: FORCE
 FORCE:
 
