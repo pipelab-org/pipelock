@@ -1197,8 +1197,10 @@ jobs:
 
   # Run on every event so documentation-only PRs report success too. Main's
   # complete race lane already measures all tests; only PR/queue candidates need
-  # this targeted pass. Non-test code and shared-helper slowdowns aren't detected
-  # here; the weekly ci-shard-drift.yaml job still measures that class.
+  # this targeted pass. With --include-impacted this also race-checks a bounded
+  # intra-package impacted test sample ranked by companion file and symbol
+  # reference distance (cross-package consumer races remain proven by main's
+  # full race lane, and shared-helper slowdowns use weekly ci-shard-drift.yaml).
   test-changed-race-go126:
     needs: [security-scan, changed-files]
     if: ${{ !cancelled() && needs.security-scan.result == 'success' && (github.event_name == 'push' || (needs.changed-files.outputs.docs_only != 'true' && needs.changed-files.outputs.queue_tree_tested != 'true')) }}
@@ -1240,9 +1242,9 @@ jobs:
             base=$(printf "%s\n" "$range" | sed -n "s/^base=//p")
             head=$(printf "%s\n" "$range" | sed -n "s/^head=//p")
             status=0
-            git diff --quiet "$base" "$head" -- '*_test.go' || status=$?
+            git diff --quiet "$base" "$head" -- '*.go' || status=$?
             case "$status" in
-              0) echo "No test source changes; race measurement is a no-op"
+              0) echo "No test source changes (no Go files changed); race measurement is a no-op"
                  echo 'changed=false' >> "$GITHUB_OUTPUT" ;;
               1) echo 'changed=true' >> "$GITHUB_OUTPUT" ;;
               *) exit "$status" ;;
@@ -1277,7 +1279,7 @@ jobs:
           fi
           python3 scripts/ci_test_packages.py "${tags[@]}" \
             --changed-tests-base "$base" --changed-tests-head "$HEAD_SHA" \
-            --measure-changed-tests --json-out "changed-tests-${VARIANT}.json"
+            --include-impacted --measure-changed-tests --json-out "changed-tests-${VARIANT}.json"
 
       - name: Upload changed-test race timing
         continue-on-error: true
