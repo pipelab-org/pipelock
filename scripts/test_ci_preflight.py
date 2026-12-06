@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -46,6 +47,88 @@ class PreflightPlanTest(unittest.TestCase):
             capture_output=True,
             text=True,
         ).stdout
+
+    def test_policy_trigger_matrix(self) -> None:
+        cases = {
+            "README.md": set(),
+            "internal/small/a.go": {"config consumption policy", "clock literals policy"},
+            "internal/small/a_test.go": {"test stability policy", "clock literals policy", "test deadline scaling policy"},
+            "configs/default.yaml": {"clock literals policy"},
+            "examples/demo/config.yml": {"clock literals policy"},
+            "charts/pipelock/values.yaml": {"clock literals policy"},
+            "docs/sample.yaml": set(), "other/foo.yml": set(),
+            "requirements.txt": {"python pin policy"},
+            ".github/requirements-scripts-test.txt": {"python pin policy"},
+            "codecov.yml": {"codecov upload count policy"},
+            "scripts/check_codecov_upload_count.py": {"codecov upload count policy"},
+            ".github/workflows/release.yaml": {"Go matrix policy"},
+            "scripts/deadlinescaling/x.go": {"test deadline scaling policy", "config consumption policy", "clock literals policy"},
+            "internal/testwait/x.go": {"test deadline scaling policy", "config consumption policy", "clock literals policy"},
+            "scripts/teststability/x.go": {"test stability policy", "config consumption policy", "clock literals policy"},
+            "scripts/test-stability-allowlist.txt": {"test stability policy"},
+            "scripts/config-consumption-allowlist.txt": {"config consumption policy"},
+            "scripts/clock-literals-baseline.txt": {"clock literals policy"},
+        }
+        for path, expected in cases.items():
+            with self.subTest(path=path):
+                steps, _ = ci_preflight.policy_steps([path], [], [])
+                self.assertEqual({x[0] for x in steps}, expected)
+        for path in ("new_test.go", "deleted_test.go"):
+            steps, _ = ci_preflight.policy_steps([path], [path], [])
+            labels = {x[0] for x in steps}
+            self.assertTrue({"shard load budget (OSS)", "shard load budget (enterprise)"} <= labels)
+        for path in ("scripts/ci_test_packages.py", "scripts/ci_test_durations.json"):
+            self.assertEqual(len([s for s in ci_preflight.policy_steps([path], [], [])[0] if "shard load" in s[0]]), 2)
+
+    def test_ci_policy_and_precommit_contract(self) -> None:
+        workflow = yaml.safe_load(WORKFLOW.read_text(encoding="utf-8"))
+        commands = {line.strip().split()[1] for step in workflow["jobs"]["lint-policy"]["steps"] for line in step.get("run", "").splitlines() if line.strip().startswith("bash scripts/check-")}
+        exclusions = frozenset()
+        for command in commands - exclusions:
+            steps, _ = ci_preflight.policy_steps([command], [], [])
+            self.assertIn(["bash", command], [cmd for _, cmd, _ in steps])
+        config = yaml.safe_load((ROOT / ".pre-commit-config.yaml").read_text())
+        hooks = {h["id"]: h for repo in config["repos"] for h in repo["hooks"]}
+        hook = hooks["ci-preflight"]
+        self.assertEqual((hook["entry"], hook["stages"], hook["always_run"], hook["pass_filenames"]), ("python3 scripts/ci_preflight.py", ["pre-push"], True, False))
+        self.assertEqual(hooks["go-mod-tidy"]["files"], r"^(go\.mod|go\.sum)$")
+        self.assertFalse(hooks["go-mod-tidy"]["always_run"])
+
+    def test_untracked_warnings_and_index(self) -> None:
+        for path in ("fresh_test.go", "requirements.txt"):
+            (self.repo / path).write_text("example\n")
+        base, paths = ci_preflight.changed_files(self.repo, self.base)
+        added, untracked = ci_preflight.change_details(self.repo, base)
+        _, notes = ci_preflight.build_plan(self.repo, base, paths, added_or_deleted_paths=added, untracked_paths=untracked)
+        self.assertTrue(any("check-test-deadline-scaling.sh" in n and "fresh_test.go" in n and "tracked files only" in n for n in notes))
+        self.assertTrue(any("check-python-pins.sh" in n and "requirements.txt" in n for n in notes))
+        self.assertEqual(self._git("diff", "--cached", "--name-only"), "")
+
+    def test_required_tools(self) -> None:
+        for label, cmd, missing in [("docs check", ["make", "docs-check"], "rg"), ("config consumption policy", ["bash", "scripts/check-config-consumption.sh"], "grep"), ("golangci-lint (OSS)", ["golangci-lint", "run"], "golangci-lint")]:
+            with self.subTest(missing=missing), patch.object(ci_preflight.shutil, "which", side_effect=lambda name: None if name == missing else "/bin/true"):
+                errors = ci_preflight.check_required_tools([(label, cmd, {})])
+                self.assertTrue(any(missing in e and label in e for e in errors), errors)
+        with patch.object(ci_preflight.subprocess, "run") as run:
+            run.return_value.returncode = 2
+            errors = ci_preflight.check_required_tools([("config consumption policy", ["bash", "x"], {})])
+            self.assertTrue(any("grep -P" in e for e in errors))
+
+    @unittest.skipUnless(shutil.which("go"), "Go is required for the real deadline analyzer")
+    def test_real_deadline_violation_fails_preflight(self) -> None:
+        for name in ("scripts/deadlinescaling", "internal/testwait"):
+            shutil.copytree(ROOT / name, self.repo / name)
+        for name in ("check-test-deadline-scaling.sh", "check-test-stability.sh", "check-clock-literals.sh"):
+            shutil.copy2(ROOT / "scripts" / name, self.repo / "scripts" / name)
+        (self.repo / "go.mod").write_text("module github.com/luckyPipewrench/pipelock\n\ngo 1.26.0\n")
+        self._git("add", ".")
+        self._git("commit", "-m", "fixture")
+        base = self._git("rev-parse", "HEAD").strip()
+        (self.repo / "internal/small/a_test.go").write_text('package small\nimport ("testing"; "time")\nfunc TestWait(t *testing.T) { select { case <-time.After(10 * time.Second): t.Fatal("timeout") } }\n')
+        self._git("add", "internal/small/a_test.go")
+        result = subprocess.run([sys.executable, str(ROOT / "scripts/ci_preflight.py"), "--repo", str(self.repo), "--base", base, "--skip-race"], capture_output=True, text=True)
+        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("FAILED at step 'test deadline scaling policy'", result.stderr, result.stdout + result.stderr)
 
     def test_cross_targets_match_ci_workflow(self) -> None:
         workflow = yaml.safe_load(WORKFLOW.read_text(encoding="utf-8"))
@@ -122,7 +205,7 @@ class PreflightPlanTest(unittest.TestCase):
         merge_base, paths = ci_preflight.changed_files(self.repo, self.base)
         steps, _ = ci_preflight.build_plan(self.repo, merge_base, paths)
         labels = [label for label, _, _ in steps]
-        self.assertEqual(labels, ["script unit tests"])
+        self.assertIn("script unit tests", labels)
 
     def test_invalid_base_ref_fails_closed(self) -> None:
         result = subprocess.run(
@@ -131,7 +214,9 @@ class PreflightPlanTest(unittest.TestCase):
             text=True,
         )
         self.assertNotEqual(result.returncode, 0)
-        self.assertIn("ci_preflight:", result.stderr)
+        self.assertIn("cannot resolve base", result.stderr)
+        self.assertIn("git fetch origin main", result.stderr)
+        self.assertIn("--base", result.stderr)
 
     def test_cross_package_rename_plans_both_source_and_destination(self) -> None:
         body = (

@@ -8,6 +8,8 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import fnmatch
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -42,7 +44,10 @@ def _git(repo: Path, *args: str) -> str:
 
 def changed_files(repo: Path, base_ref: str) -> tuple[str, list[str]]:
     """Return (merge_base_sha, sorted changed repo-relative paths)."""
-    merge_base = _git(repo, "merge-base", base_ref, "HEAD").strip()
+    try:
+        merge_base = _git(repo, "merge-base", base_ref, "HEAD").strip()
+    except subprocess.CalledProcessError as exc:
+        raise ValueError(f"cannot resolve base {base_ref!r}; run 'git fetch origin main' or pass --base <ref>") from exc
     if not merge_base:
         raise ValueError(f"cannot resolve merge-base against {base_ref!r}")
     committed = _git(repo, "diff", "--name-only", "--no-renames", "-z", f"{merge_base}..HEAD").split("\0")
@@ -65,6 +70,94 @@ def changed_files(repo: Path, base_ref: str) -> tuple[str, list[str]]:
                 paths.add(source_path)
             i += 1
     return merge_base, sorted(paths)
+
+
+def change_details(repo: Path, merge_base: str) -> tuple[list[str], list[str]]:
+    """Return added/deleted and untracked paths without touching the index."""
+    added_deleted = set(filter(None, _git(repo, "diff", "--name-only", "--diff-filter=AD", "--no-renames", "-z", f"{merge_base}..HEAD").split("\0")))
+    entries = _git(repo, "status", "--porcelain", "-z", "--untracked-files=all").split("\0")
+    untracked = []
+    i = 0
+    while i < len(entries):
+        entry = entries[i]
+        i += 1
+        if not entry:
+            continue
+        code, path = entry[:2], entry[3:]
+        if code == "??":
+            untracked.append(path)
+            added_deleted.add(path)
+        elif any(c in code for c in "AD"):
+            added_deleted.add(path)
+        if code[0] in "RC":
+            added_deleted.add(path)
+            if i < len(entries) and entries[i]:
+                added_deleted.add(entries[i])
+                i += 1
+    return sorted(added_deleted), sorted(untracked)
+
+
+def _python_pin(p: str) -> bool:
+    return Path(p).name == "requirements.txt" or fnmatch.fnmatchcase(Path(p).name, "requirements-*.txt")
+
+
+def _clock_file(p: str) -> bool:
+    parts = Path(p).parts
+    return (p.endswith(".go") or
+            (len(parts) == 2 and parts[0] == "configs" and p.endswith(".yaml")) or
+            (len(parts) >= 2 and parts[0] == "examples" and p.endswith((".yaml", ".yml"))) or
+            (len(parts) >= 2 and parts[0] == "charts" and p.endswith(".yaml")))
+
+
+def policy_steps(paths: list[str], added_or_deleted_paths: list[str], untracked_paths: list[str]):
+    checks = [
+        ("test deadline scaling policy", "check-test-deadline-scaling.sh", lambda p: p.endswith("_test.go") or p.startswith(("scripts/deadlinescaling/", "internal/testwait/"))),
+        ("python pin policy", "check-python-pins.sh", lambda p: _python_pin(p)),
+        ("test stability policy", "check-test-stability.sh", lambda p: p.endswith("_test.go") or p.startswith("scripts/teststability/") or p == "scripts/test-stability-allowlist.txt"),
+        ("config consumption policy", "check-config-consumption.sh", lambda p: (p.endswith(".go") and not p.endswith("_test.go")) or (p.startswith("scripts/config-consumption-") and p.endswith(".txt"))),
+        ("codecov upload count policy", "check-codecov-upload-count.sh", lambda p: p in {".github/workflows/ci.yaml", "codecov.yml", "scripts/check_codecov_upload_count.py"}),
+        ("Go matrix policy", "check-go-matrix.sh", lambda p: p in {".github/workflows/ci.yaml", ".github/workflows/release.yaml"}),
+        ("clock literals policy", "check-clock-literals.sh", lambda p: _clock_file(p) or p == "scripts/clock-literals-baseline.txt"),
+    ]
+    steps = []
+    notes = []
+    tracked_only = {"check-python-pins.sh": _python_pin, "check-clock-literals.sh": _clock_file,
+                    "check-test-deadline-scaling.sh": lambda p: p.endswith("_test.go")}
+    for label, script, predicate in checks:
+        if any(predicate(p) or p == f"scripts/{script}" for p in paths):
+            steps.append((label, ["bash", f"scripts/{script}"], {}))
+            matching = [p for p in untracked_paths if script in tracked_only and tracked_only[script](p)]
+            if matching:
+                notes.append(f"{script} checks tracked files only (git ls-files); stage with git add before relying on a local pass: {', '.join(matching)}")
+    if any(p == "scripts/ci_test_packages.py" or p.startswith("scripts/ci_test_durations.") for p in paths) or any(p.endswith("_test.go") for p in added_or_deleted_paths):
+        steps.extend([
+            ("shard load budget (OSS)", [sys.executable, "scripts/ci_test_packages.py", "--check-budget"], {}),
+            ("shard load budget (enterprise)", [sys.executable, "scripts/ci_test_packages.py", "--tags", "enterprise", "--check-budget"], {}),
+        ])
+    return steps, notes
+
+
+def check_required_tools(steps: list[tuple[str, list[str], dict[str, str]]]) -> list[str]:
+    needed: dict[str, list[str]] = {}
+    for label, cmd, _ in steps:
+        needed.setdefault(cmd[0], []).append(label)
+        if label == "docs check":
+            needed.setdefault("rg", []).append(label)
+        if label == "config consumption policy":
+            needed.setdefault("grep", []).append(label)
+    errors = []
+    for tool, labels in needed.items():
+        if not shutil.which(tool):
+            requirement = "GNU grep -P (Linux / CI-parity gate)" if tool == "grep" else tool
+            errors.append(f"missing required tool {requirement} for {', '.join(labels)}")
+        elif tool == "grep":
+            try:
+                probe = subprocess.run([tool, "-P", ""], input="", text=True, capture_output=True)
+                if probe.returncode not in (0, 1):
+                    raise ValueError("grep -P unsupported")
+            except (OSError, ValueError):
+                errors.append("missing required tool GNU grep -P (Linux / CI-parity gate) for config consumption policy")
+    return errors
 
 
 def _is_heavy_package(pkg: str) -> bool:
@@ -154,10 +247,16 @@ def build_plan(
     paths: list[str],
     *,
     skip_race: bool = False,
+    added_or_deleted_paths: list[str] | None = None,
+    untracked_paths: list[str] | None = None,
 ) -> tuple[list[tuple[str, list[str], dict[str, str]]], list[str]]:
     """Return (steps, notes) for the given changed file list."""
     steps: list[tuple[str, list[str], dict[str, str]]] = []
     notes: list[str] = []
+
+    policy, policy_notes = policy_steps(paths, added_or_deleted_paths or [], untracked_paths or [])
+    steps.extend(policy)
+    notes.extend(policy_notes)
 
     go_pkgs = _existing_go_packages(repo, paths)
 
@@ -290,7 +389,12 @@ def main(argv: list[str] | None = None) -> int:
         print(f"ci_preflight: no changes relative to {args.base} ({merge_base[:10]})")
         return 0
 
-    steps, notes = build_plan(repo, merge_base, paths, skip_race=args.skip_race)
+    try:
+        added_deleted, untracked = change_details(repo, merge_base)
+    except (OSError, subprocess.CalledProcessError) as exc:
+        print(f"ci_preflight: {exc}", file=sys.stderr)
+        return 1
+    steps, notes = build_plan(repo, merge_base, paths, skip_race=args.skip_race, added_or_deleted_paths=added_deleted, untracked_paths=untracked)
     print(f"ci_preflight: {len(paths)} changed file(s) vs {args.base} ({merge_base[:10]}), {len(steps)} step(s)")
     for label, cmd, extra_env in steps:
         env_prefix = " ".join(f"{k}={v}" for k, v in sorted(extra_env.items()))
@@ -301,6 +405,12 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.dry_run:
         return 0
+
+    errors = check_required_tools(steps)
+    if errors:
+        for error in errors:
+            print(f"ci_preflight: {error}", file=sys.stderr)
+        return 1
 
     for label, cmd, extra_env in steps:
         print(f"\n==> {label}", flush=True)
