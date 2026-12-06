@@ -5,6 +5,7 @@ package cli_test
 
 import (
 	"io"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -13,7 +14,103 @@ import (
 
 	"github.com/luckyPipewrench/pipelock/internal/cli"
 	"github.com/luckyPipewrench/pipelock/internal/testreceipt"
+	"github.com/luckyPipewrench/pipelock/internal/testwait"
+	"golang.org/x/sys/unix"
 )
+
+func TestProbeUnixSocketLiveness(t *testing.T) {
+	dir, err := os.MkdirTemp("", "plock-sock-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+
+	// Missing path must fail.
+	if err := probeUnixSocketLiveness(filepath.Join(dir, "missing.sock")); err == nil {
+		t.Fatal("expected error for missing socket path")
+	}
+
+	// Live listener must succeed and close its connection promptly.
+	livePath := filepath.Join(dir, "live.sock")
+	ln, err := (&net.ListenConfig{}).Listen(t.Context(), "unix", livePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	closed := make(chan error, 1)
+	go func() {
+		conn, acceptErr := ln.Accept()
+		if acceptErr != nil {
+			closed <- acceptErr
+			return
+		}
+		_, readErr := io.Copy(io.Discard, conn)
+		_ = conn.Close()
+		closed <- readErr
+	}()
+	if err := probeUnixSocketLiveness(livePath); err != nil {
+		t.Fatalf("expected live socket probe to succeed, got: %v", err)
+	}
+	select {
+	case readErr := <-closed:
+		if readErr != nil {
+			t.Fatalf("listener read after probe close: %v", readErr)
+		}
+	case <-time.After(testwait.Deadline(time.Second)):
+		t.Fatal("probe did not close live socket connection before deadline")
+	}
+	_ = ln.Close()
+
+	// Stale socket file left on disk without a listener must fail.
+	stalePath := filepath.Join(dir, "stale.sock")
+	staleLn, err := (&net.ListenConfig{}).Listen(t.Context(), "unix", stalePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	unixLn, ok := staleLn.(*net.UnixListener)
+	if !ok {
+		t.Fatalf("expected *net.UnixListener, got %T", staleLn)
+	}
+	unixLn.SetUnlinkOnClose(false)
+	if err := staleLn.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := probeUnixSocketLiveness(stalePath); err == nil {
+		t.Fatal("expected error for stale socket without a live listener")
+	}
+}
+
+func TestObservedAccessExclusionsForHost(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		accessErr error
+		dialErr   error
+		want      bool
+	}{
+		{"live writable", nil, nil, true},
+		{"stale socket", nil, os.ErrNotExist, false},
+		{"missing", os.ErrNotExist, nil, false},
+		{"denied", os.ErrPermission, nil, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			logged := false
+			got := observedAccessExclusionsForHost(func(path string) error {
+				if path != "/run/pipelock-contain-viewer/control.sock" {
+					t.Fatalf("unexpected path: %s", path)
+				}
+				return tc.accessErr
+			}, func(path string) error {
+				if path != "/run/pipelock-contain-viewer/control.sock" {
+					t.Fatalf("unexpected dial path: %s", path)
+				}
+				return tc.dialErr
+			}, func(string, ...any) { logged = true })
+			_, present := got["contain view"]
+			if present != tc.want || logged != tc.want {
+				t.Fatalf("present=%v logged=%v, want %v", present, logged, tc.want)
+			}
+		})
+	}
+}
 
 func TestObservedV3Access(t *testing.T) {
 	root := cli.ExportRootCmd()
@@ -33,7 +130,11 @@ func TestObservedV3Access(t *testing.T) {
 			"guard":          {"--dry-run", "--", "/bin/true"},
 			"sandbox":        {"--dry-run", "--", "/bin/true"},
 		},
-		Exclusions: observedAccessExclusions,
+		Exclusions: observedAccessExclusionsForHost(
+			func(path string) error { return unix.Access(path, unix.W_OK) },
+			probeUnixSocketLiveness,
+			t.Logf,
+		),
 		Invoke: func(t *testing.T, args []string, out io.Writer, dir string, existingProbe bool) int {
 			t.Helper()
 			if len(args) >= 2 && args[0] == "learn" && args[1] == "observe" {
@@ -45,6 +146,29 @@ func TestObservedV3Access(t *testing.T) {
 			return testreceipt.ExecuteAccessBinary(t, binary, args, out, dir)
 		},
 	})
+}
+
+func probeUnixSocketLiveness(path string) error {
+	dialer := net.Dialer{Timeout: 100 * time.Millisecond}
+	conn, err := dialer.Dial("unix", path)
+	if err != nil {
+		return err
+	}
+	_ = conn.Close()
+	return nil
+}
+
+func observedAccessExclusionsForHost(access func(string) error, dial func(string) error, logf func(string, ...any)) map[string]testreceipt.AccessOracleExclusion {
+	exclusions := make(map[string]testreceipt.AccessOracleExclusion, len(observedAccessExclusions)+1)
+	for name, exclusion := range observedAccessExclusions {
+		exclusions[name] = exclusion
+	}
+	const viewerSocket = "/run/pipelock-contain-viewer/control.sock"
+	if access(viewerSocket) == nil && dial(viewerSocket) == nil {
+		exclusions["contain view"] = testreceipt.AccessOracleExclusion{Reason: "relays a live containment viewer socket and blocks until cancelled", Package: "internal/cli/contain", Test: "TestViewCommandDependencies"}
+		logf("excluding contain view: live viewer control socket is writable and accepting connections")
+	}
+	return exclusions
 }
 
 var observedAccessExclusions = map[string]testreceipt.AccessOracleExclusion{

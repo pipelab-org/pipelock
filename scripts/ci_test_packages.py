@@ -477,6 +477,7 @@ def module_path() -> str:
 # clear of that with room for the flag prefix; fail here instead of at exec if
 # even the compact selector outgrows the limit.
 MAX_SELECTOR_BYTES = 120_000
+SELECTOR_WARN_RATIO = 0.80
 
 # Top-level functions `go test` runs under -run/-skip. Matching is deliberately
 # loose (a helper such as `func TestHelper(x int)` is also listed): an extra
@@ -784,6 +785,38 @@ def unit_shard_selector(shard: str, names: list[str] | None = None) -> str:
     return tree_selector(tree, index, count, names, None, "UNIT_SPLITS")
 
 
+def check_selectors(warn_ratio=SELECTOR_WARN_RATIO, verbose=False, names_by_tree=None, weights_by_tree=None) -> int:
+    warnings = []
+    try:
+        for lane, shards, locate, selector_for in (
+            ("race", SHARDS, shard_tree, shard_selector),
+            ("unit", unit_shard_names(), unit_shard_tree, unit_shard_selector),
+        ):
+            for shard in shards:
+                location = locate(shard) if names_by_tree is not None or weights_by_tree is not None else None
+                names = names_by_tree.get(location[0]) if location and names_by_tree is not None else None
+                weights = weights_by_tree.get(location[0]) if location and weights_by_tree is not None else None
+                selector = selector_for(shard, names, weights) if lane == "race" else selector_for(shard, names)
+                if not selector:
+                    continue
+                size = len(selector.encode("utf-8"))
+                percent = size * 100 / MAX_SELECTOR_BYTES
+                if verbose:
+                    print(f"{lane} {shard}: {size} bytes ({percent:.1f}%)")
+                if size >= int(MAX_SELECTOR_BYTES * warn_ratio):
+                    warnings.append(f"{lane} {shard}: {size} bytes ({percent:.1f}%)")
+    except ValueError as err:
+        print(f"ci_test_packages.py: {err}", file=sys.stderr)
+        return 1
+    if warnings:
+        print(
+            "::warning title=CI selector nearing MAX_ARG_STRLEN::"
+            + "; ".join(warnings)
+            + ". Raise TEST_SPLITS/UNIT_SPLITS for non-final shards or split the tree's packages when a final -skip= shard nears the limit."
+        )
+    return 0
+
+
 def selector_selects(selector: str, name: str) -> bool:
     """Evaluate a selector against a top-level name the way go test does."""
     if not selector:
@@ -1002,6 +1035,26 @@ def changed_tests(base: str, head: str, tags: str = "") -> list[dict[str, str]]:
     return json.loads(result.stdout)
 
 
+def changed_tests_with_impacted(base: str, head: str, tags: str = "") -> dict:
+    """Return direct changed tests plus bounded intra-package impacted tests."""
+    result = subprocess.run(
+        [
+            "go", "run", str(ROOT / "scripts/ci_changed_tests.go"),
+            "--base", base, "--head", head, "--tags", tags, "--include-impacted",
+        ],
+        check=True, capture_output=True, text=True, cwd=ROOT,
+    )
+    payload = json.loads(result.stdout)
+    if (
+        not isinstance(payload, dict)
+        or not isinstance(payload.get("direct"), list)
+        or not isinstance(payload.get("impacted"), list)
+        or not isinstance(payload.get("truncated"), list)
+    ):
+        raise ValueError(f"unexpected --include-impacted payload shape: {type(payload).__name__}")
+    return payload
+
+
 def runnable_changed_tests(
     tests: list[dict[str, str]], tags: str, import_paths: dict[str, str] | None = None,
 ) -> dict[str, list[str]]:
@@ -1058,6 +1111,12 @@ MEASURE_DEADLINE_SECONDS = 40 * 60
 MEASURE_PACKAGE_TIMEOUT_SECONDS = 15 * 60
 # Don't start a package with less time than this left.
 MEASURE_MIN_START_SECONDS = 60
+# Reserve room out of the shared deadline before edited-only head or paired base
+# measurements start so they cannot starve the impacted race pass. Sized above
+# IMPACTED_PACKAGE_TIMEOUT_SECONDS so at least one impacted package can run.
+IMPACTED_RESERVE_SECONDS = 10 * 60
+# Per-package timeout for bounded intra-package impacted race checks.
+IMPACTED_PACKAGE_TIMEOUT_SECONDS = 8 * 60
 
 
 @contextmanager
@@ -1142,7 +1201,7 @@ def measured_selection(
         for package, names in selected.items():
             remaining = remaining_seconds()
             if remaining < MEASURE_MIN_START_SECONDS:
-                raise ValueError(f"measurement deadline reached before {package}: {names}")
+                raise MeasurementDeadline(f"measurement deadline reached before {package}: {names}")
             # Use one common test timeout on both sides. The outer deadline
             # bounds the pair, including compilation; exhaustion never passes.
             command = ["go", "test", "-race", "-p=1", "-parallel=2",
@@ -1229,9 +1288,202 @@ def base_pair_needed(tags: str, head: dict, plan: dict) -> bool:
     return any(load > SHARD_BUDGET_SECONDS for load in predicted_loads(tags, head, plan).values())
 
 
+def _escape_gh_command(text: str) -> str:
+    return text.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+
+
+def _escape_md_cell(text: str) -> str:
+    return text.replace("\r", " ").replace("\n", " ").replace("|", "\\|").replace("`", "'")
+
+
+def _resolve_summary_path(summary_path: Path | None) -> Path | None:
+    if summary_path is not None:
+        return summary_path
+    raw = os.environ.get("GITHUB_STEP_SUMMARY", "").strip()
+    return Path(raw) if raw else None
+
+
+def write_changed_race_summary(
+    summary_path: Path | None,
+    *,
+    tags: str,
+    direct_selected: dict[str, list[str]],
+    direct_status: str = "measured",
+    impacted_ran: list[tuple[str, int, float]],
+    impacted_failed: list[str],
+    impacted_incomplete: list[str],
+    truncated: list[dict],
+) -> None:
+    """Append a concise Markdown summary to GITHUB_STEP_SUMMARY when configured."""
+    target = _resolve_summary_path(summary_path)
+    if target is None:
+        return
+    variant = tags or "oss"
+    direct_count = sum(len(names) for names in direct_selected.values())
+    impacted_count = sum(count for _, count, _ in impacted_ran)
+    lines = [
+        f"### Changed-test race summary ({_escape_md_cell(variant)})",
+        "",
+        "| Category | Packages | Tests | Status |",
+        "| --- | ---: | ---: | --- |",
+        f"| Direct changed tests | {len(direct_selected)} | {direct_count} | {_escape_md_cell(direct_status)} |",
+        f"| Intra-package impacted race | {len(impacted_ran)} | {impacted_count} | "
+        f"{'incomplete' if impacted_incomplete else ('failed' if impacted_failed else ('capped (0 runnable)' if not impacted_ran and truncated else ('none' if not impacted_ran else 'passed')))} |",
+    ]
+    if truncated:
+        lines.extend([
+            "",
+            "#### Impacted selection cap truncations",
+            "",
+            "| Package | Reason | Selected | Candidates |",
+            "| --- | --- | ---: | ---: |",
+        ])
+        for item in truncated:
+            pkg = _escape_md_cell(str(item.get("package", "")))
+            reason = _escape_md_cell(str(item.get("reason", "")))
+            lines.append(
+                f"| `{pkg}` | `{reason}` | "
+                f"{item.get('selected', 0)} | {item.get('total_candidates', 0)} |"
+            )
+    if impacted_failed:
+        lines.extend(["", "**Impacted race failures:** " + ", ".join(f"`{_escape_md_cell(pkg)}`" for pkg in impacted_failed)])
+    if impacted_incomplete:
+        lines.extend([
+            "",
+            "**Impacted race pass incomplete (deadline exhausted):** "
+            + ", ".join(f"`{_escape_md_cell(pkg)}`" for pkg in impacted_incomplete),
+        ])
+    lines.append("")
+    target.parent.mkdir(parents=True, exist_ok=True)
+    with target.open("a", encoding="utf-8") as stream:
+        stream.write("\n".join(lines) + "\n")
+
+
+def run_impacted_race_tests(
+    impacted_selected: dict[str, list[str]],
+    truncated: list[dict],
+    tags: str,
+    remaining_seconds,
+    *,
+    clock=time.monotonic,
+    summary_path: Path | None = None,
+    direct_selected: dict[str, list[str]] | None = None,
+    direct_status: str = "none",
+) -> int:
+    """Run bounded intra-package impacted tests under -race without altering budget weights."""
+    if truncated:
+        parts = [
+            f"{item.get('package', '')} ({item.get('selected', 0)}/{item.get('total_candidates', 0)}, {item.get('reason', '')})"
+            for item in truncated
+        ]
+        print("::notice title=Impacted race selection capped::" + _escape_gh_command("; ".join(parts)))
+
+    ran: list[tuple[str, int, float]] = []
+    failed: list[str] = []
+    incomplete: list[str] = []
+    ordered_packages = sorted(impacted_selected)
+
+    for index, package in enumerate(ordered_packages):
+        names = impacted_selected[package]
+        remaining = remaining_seconds()
+        if remaining < MEASURE_MIN_START_SECONDS:
+            incomplete.extend(ordered_packages[index:])
+            msg = (
+                f"measurement deadline reached before {package}; remaining impacted packages were not "
+                f"race-checked: {', '.join(incomplete)}. Split the pull request, narrow touched packages, "
+                "or rerun if hosted runners were slow."
+            )
+            print("::error title=Impacted race pass incomplete::" + _escape_gh_command(msg), file=sys.stderr)
+            break
+        command = [
+            "go", "test", "-race", "-p=1", "-parallel=2",
+            f"-timeout={IMPACTED_PACKAGE_TIMEOUT_SECONDS}s", "-count=1", "-json",
+        ]
+        if tags:
+            command.extend(["-tags", tags])
+        command.append("-run=" + exact_names_regex(names))
+        command.append(package)
+        print(f"Race-checking impacted tests: {shlex.join(command)}", flush=True)
+        pkg_started = clock()
+        with tempfile.TemporaryFile(mode="w+", encoding="utf-8") as log_stream:
+            try:
+                exit_code = run_measurement(command, log_stream, ROOT, remaining)
+            except MeasurementDeadline:
+                log_stream.seek(0)
+                output = log_stream.read()
+                if output:
+                    sys.stdout.write(output)
+                    sys.stdout.flush()
+                incomplete.extend(ordered_packages[index:])
+                msg = (
+                    f"measurement deadline hit while race-checking {package}; remaining impacted packages: "
+                    f"{', '.join(incomplete)}. Split the pull request, narrow touched packages, "
+                    "or rerun if hosted runners were slow."
+                )
+                print("::error title=Impacted race pass incomplete::" + _escape_gh_command(msg), file=sys.stderr)
+                break
+            log_stream.seek(0)
+            output = log_stream.read()
+            if output:
+                sys.stdout.write(output)
+                sys.stdout.flush()
+        elapsed = clock() - pkg_started
+        if exit_code != 0:
+            failed.append(package)
+            msg = f"{package} failed under -race (exit {exit_code})"
+            print("::error title=Impacted race test failed::" + _escape_gh_command(msg), file=sys.stderr)
+            break
+        # Verify every selected top-level test produced a terminal go test -json
+        # event so a TestMain that exits 0 without calling m.Run() cannot pass.
+        completed: set[str] = set()
+        pkg_terminal = False
+        for raw_line in output.splitlines():
+            raw_line = raw_line.strip()
+            if not raw_line:
+                continue
+            try:
+                event = json.loads(raw_line)
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(event, dict) or event.get("Package") != package:
+                continue
+            action = event.get("Action")
+            test_name = event.get("Test")
+            if isinstance(test_name, str) and action in ("pass", "skip"):
+                completed.add(test_name)
+            elif test_name is None and action in ("pass", "skip"):
+                pkg_terminal = True
+        missing = sorted(set(names) - completed)
+        if missing or not pkg_terminal:
+            incomplete.append(package)
+            msg = (
+                f"{package} exited 0 without terminal test results for selected impacted tests: "
+                f"{', '.join(missing) if missing else 'package pass event missing'}"
+            )
+            print("::error title=Impacted race pass incomplete::" + _escape_gh_command(msg), file=sys.stderr)
+            break
+        ran.append((package, len(names), elapsed))
+
+    write_changed_race_summary(
+        summary_path,
+        tags=tags,
+        direct_selected=direct_selected or {},
+        direct_status=direct_status,
+        impacted_ran=ran,
+        impacted_failed=failed,
+        impacted_incomplete=incomplete,
+        truncated=truncated,
+    )
+    return 1 if (failed or incomplete) else 0
+
+
 def measure_changed_tests(
     tests: list[dict[str, str]], tags: str, json_out: Path, base: str,
     deadline_seconds: float = MEASURE_DEADLINE_SECONDS, clock=time.monotonic,
+    *,
+    impacted: list[dict[str, str]] | None = None,
+    truncated: list[dict] | None = None,
+    summary_path: Path | None = None,
 ) -> int:
     if __package__:
         from .ci_test_durations import selection_path, tree_for_package
@@ -1240,14 +1492,37 @@ def measure_changed_tests(
     # Resolve even an empty selection: an unknown base must never become a
     # successful "no changed tests" result.
     started = clock()
+    remaining_seconds = lambda: deadline_seconds - (clock() - started)  # noqa: E731
     with measurement_base(base) as base_root:
         for test in tests:
             if not isinstance(test, dict) or not all(isinstance(test.get(key), str) and test[key]
                                                     for key in ("package", "file", "name")) or type(test.get("new")) is not bool:
                 raise ValueError(f"unknown changed-test classification: {test}")
+        if impacted:
+            for item in impacted:
+                if not isinstance(item, dict) or not all(isinstance(item.get(key), str) and item[key]
+                                                         for key in ("package", "file", "name", "reason")):
+                    raise ValueError(f"unknown impacted-test classification: {item}")
         import_paths: dict[str, str] = {}
         selected = runnable_changed_tests(tests, tags, import_paths) if tests else {}
+        impacted_selected = runnable_changed_tests(impacted, tags) if impacted else {}
+        for pkg, names in list(impacted_selected.items()):
+            remaining_names = sorted(set(names) - set(selected.get(pkg, ())))
+            if remaining_names:
+                impacted_selected[pkg] = remaining_names
+            else:
+                del impacted_selected[pkg]
         if not selected:
+            if impacted_selected or truncated:
+                return run_impacted_race_tests(
+                    impacted_selected,
+                    truncated or [],
+                    tags,
+                    remaining_seconds,
+                    clock=clock,
+                    summary_path=summary_path,
+                    direct_selected={},
+                )
             print(f"No added or changed runnable tests (tags={tags or 'none'}); race measurement is a no-op")
             return 0
         plan = prediction_plan(tags)
@@ -1257,20 +1532,43 @@ def measure_changed_tests(
             if package and test["new"] and test["name"] in selected.get(package, []):
                 new.setdefault(package, set()).add(test["name"])
         whole = sorted(pkg for pkg in selected if tree_for_package(pkg) is None)
-        remaining_seconds = lambda: deadline_seconds - (clock() - started)  # noqa: E731
+        impacted_reserve = IMPACTED_RESERVE_SECONDS if impacted_selected else 0.0
+        reserved_remaining = lambda: remaining_seconds() - impacted_reserve  # noqa: E731
         # Base discovery can fetch modules the head doesn't share; keep it
-        # inside the pair's deadline instead of the job's.
-        if remaining_seconds() <= 0:
-            raise ValueError("measurement deadline reached before base package discovery")
-        base_packages = set(list_packages(",".join(filter(None, ["race", tags])), root=base_root,
-                                          tests_only=True, timeout=remaining_seconds()))
+        # inside the pair's deadline (and ahead of the impacted reserve when
+        # impacted tests are selected) instead of the job's.
+        unrecorded_new_rest = [pkg for pkg in whole if pkg in new and pkg not in plan.get("packages", {})]
+        discovery_remaining = reserved_remaining if impacted_selected else remaining_seconds
+        base_packages: set[str] = set()
+        base_discovery_ok = False
+        if discovery_remaining() <= 0:
+            if impacted_selected and not unrecorded_new_rest:
+                base_packages = set(plan.get("packages", {}))
+            else:
+                raise ValueError("measurement deadline reached before base package discovery")
+        else:
+            try:
+                base_packages = set(list_packages(",".join(filter(None, ["race", tags])), root=base_root,
+                                                  tests_only=True, timeout=discovery_remaining()))
+                base_discovery_ok = True
+            except ValueError as err:
+                if impacted_selected and not unrecorded_new_rest and "package discovery" in str(err):
+                    base_packages = set(plan.get("packages", {}))
+                else:
+                    raise
         base_selected: dict[str, list[str]] = {}
         for package, names in selected.items():
             existing = sorted(set(names) - new.get(package, set()))
-            if package not in base_packages:
-                if existing:
-                    raise ValueError(f"existing changed tests have no base package: {package}: {existing}")
+            if base_discovery_ok:
+                if package not in base_packages:
+                    if existing:
+                        raise ValueError(f"existing changed tests have no base package: {package}: {existing}")
+                elif package in whole or existing:
+                    base_selected[package] = existing
             elif package in whole or existing:
+                # Discovery fell back under the impacted reserve: retain
+                # base_selected entries so paired runs record them as
+                # base_skipped and charge new rest-package increases.
                 base_selected[package] = existing
         base_path = json_out.with_suffix(".base.json")
         # A new test has no recorded weight, so its head run is the one
@@ -1302,7 +1600,7 @@ def measure_changed_tests(
         base_seconds = head_seconds = 0.0
         streams = iter(range(len(selected) * 2))
 
-        def measure(package: str, base_side: bool) -> dict:
+        def measure(package: str, base_side: bool, budget_remaining=None) -> dict:
             nonlocal base_seconds, head_seconds
             index = next(streams)
             stream = json_out.with_suffix(f".{'base' if base_side else 'head'}.{index}.json")
@@ -1311,7 +1609,7 @@ def measure_changed_tests(
             try:
                 result = measured_selection(
                     {package: names}, [package] if package in whole else [], tags, stream,
-                    base_root if base_side else ROOT, remaining_seconds,
+                    base_root if base_side else ROOT, budget_remaining or remaining_seconds,
                 )
             except MeasurementDeadline:
                 # A fail event already flushed has no exit code after the kill.
@@ -1357,7 +1655,7 @@ def measure_changed_tests(
                     "pull request or record their weights from a full race run.")
             head_results[package] = measure(package, base_side=False)
         for package in edited_order:
-            if remaining_seconds() < MEASURE_MIN_START_SECONDS:
+            if reserved_remaining() < MEASURE_MIN_START_SECONDS:
                 skipped.append(package)
                 continue
             # A package can start with a minute left and still be running at
@@ -1365,7 +1663,7 @@ def measure_changed_tests(
             # start, so it keeps its recorded weight the same way. A failing
             # test is not a deadline and still fails the gate.
             try:
-                head_results[package] = measure(package, base_side=False)
+                head_results[package] = measure(package, base_side=False, budget_remaining=reserved_remaining)
             except MeasurementDeadline:
                 skipped.append(package)
         head_only: dict = {"trees": {}, "packages": {}}
@@ -1375,20 +1673,22 @@ def measure_changed_tests(
         keep_skipped_records((head_only,), skipped_heads)
         paired = base_pair_needed(tags, head_only, plan)
         if paired:
+            # Reserve time for impacted race checks when present so paired base
+            # runs cannot exhaust the shared deadline before impacted tests run.
             for package in new_order:
                 if package not in base_selected:
                     continue
-                if remaining_seconds() < MEASURE_MIN_START_SECONDS:
+                if not base_discovery_ok or reserved_remaining() < MEASURE_MIN_START_SECONDS:
                     base_skipped.append(package)
                     continue
                 try:
-                    merge_overrides(base_overrides, measure(package, base_side=True))
+                    merge_overrides(base_overrides, measure(package, base_side=True, budget_remaining=reserved_remaining))
                 except MeasurementDeadline:
                     base_skipped.append(package)
             for package in edited_order:
                 if package not in head_results or package not in base_selected:
                     continue
-                if remaining_seconds() < MEASURE_MIN_START_SECONDS:
+                if not base_discovery_ok or reserved_remaining() < MEASURE_MIN_START_SECONDS:
                     # The head already ran. Discarding it puts the recorded
                     # weight back on both sides, so a shard this measurement
                     # pushed over budget passes. Keep the head and leave the
@@ -1396,7 +1696,7 @@ def measure_changed_tests(
                     base_skipped.append(package)
                     continue
                 try:
-                    merge_overrides(base_overrides, measure(package, base_side=True))
+                    merge_overrides(base_overrides, measure(package, base_side=True, budget_remaining=reserved_remaining))
                 except MeasurementDeadline:
                     base_skipped.append(package)
         else:
@@ -1468,10 +1768,41 @@ def measure_changed_tests(
               f"(shared deadline {deadline_seconds:.0f}s; base={base_seconds:.3f}s/{len(base_selected)} packages, "
               f"head={head_seconds:.3f}s/{len(selected)} packages)")
         if not paired:
-            return check_budget(tags, SHARD_BUDGET_SECONDS, overrides, None, plan)
-        return check_budget(
-            tags, SHARD_BUDGET_SECONDS, overrides, base_overrides, plan, introduced=introduced,
-        )
+            budget_status = check_budget(tags, SHARD_BUDGET_SECONDS, overrides, None, plan)
+        else:
+            budget_status = check_budget(
+                tags, SHARD_BUDGET_SECONDS, overrides, base_overrides, plan, introduced=introduced,
+            )
+        if budget_status != 0:
+            direct_status = "over budget"
+        elif skipped:
+            direct_status = "partial (deadline)"
+        else:
+            direct_status = "passed"
+        if impacted_selected or truncated:
+            impacted_status = run_impacted_race_tests(
+                impacted_selected,
+                truncated or [],
+                tags,
+                remaining_seconds,
+                clock=clock,
+                summary_path=summary_path,
+                direct_selected=selected,
+                direct_status=direct_status,
+            )
+            return max(budget_status, impacted_status)
+        if impacted is not None or summary_path is not None:
+            write_changed_race_summary(
+                summary_path,
+                tags=tags,
+                direct_selected=selected,
+                direct_status=direct_status,
+                impacted_ran=[],
+                impacted_failed=[],
+                impacted_incomplete=[],
+                truncated=[],
+            )
+        return budget_status
 
 
 def main() -> int:
@@ -1508,6 +1839,8 @@ def main() -> int:
         action="store_true",
         help="fail when the checked-in measurements predict any shard over the budget",
     )
+    parser.add_argument("--check-selectors", action="store_true", help="check selector byte headroom")
+    parser.add_argument("--verbose", action="store_true", help="print selector sizes")
     parser.add_argument(
         "--budget-seconds",
         type=float,
@@ -1518,12 +1851,22 @@ def main() -> int:
                         help="override weights with partial changed-test race JSON streams")
     parser.add_argument("--changed-tests-base", help="base revision for AST test selection")
     parser.add_argument("--changed-tests-head", default="HEAD", help="head revision for AST test selection")
+    parser.add_argument("--include-impacted", action="store_true", help="also select and race-check bounded intra-package impacted tests")
     parser.add_argument("--measure-changed-tests", action="store_true", help="race-test the changed selection and check budget")
     parser.add_argument("--json-out", type=Path, default=Path("changed-tests.json"), help="changed-test race JSON output")
     args = parser.parse_args()
 
     try:
         if args.changed_tests_base:
+            if args.include_impacted:
+                payload = changed_tests_with_impacted(args.changed_tests_base, args.changed_tests_head, args.tags)
+                if args.measure_changed_tests:
+                    return measure_changed_tests(
+                        payload["direct"], args.tags, args.json_out, args.changed_tests_base,
+                        impacted=payload["impacted"], truncated=payload["truncated"],
+                    )
+                print(json.dumps(payload, indent=2))
+                return 0
             tests = changed_tests(args.changed_tests_base, args.changed_tests_head, args.tags)
             if args.measure_changed_tests:
                 return measure_changed_tests(tests, args.tags, args.json_out, args.changed_tests_base)
@@ -1531,6 +1874,8 @@ def main() -> int:
             return 0
         if args.measure_changed_tests:
             parser.error("--measure-changed-tests needs --changed-tests-base")
+        if args.include_impacted:
+            parser.error("--include-impacted needs --changed-tests-base")
         if args.list_unit_shards:
             print(json.dumps(list(unit_shard_names())))
             return 0
@@ -1552,7 +1897,10 @@ def main() -> int:
                 else:
                     from ci_test_durations import partial_overrides
                 overrides = partial_overrides(args.measurement_json)
-            return check_budget(args.tags, args.budget_seconds, overrides)
+            budget_status = check_budget(args.tags, args.budget_seconds, overrides)
+            return max(budget_status, check_selectors())
+        if args.check_selectors:
+            return check_selectors(verbose=args.verbose)
         if args.check_partition:
             tree = None
             if args.shard:
