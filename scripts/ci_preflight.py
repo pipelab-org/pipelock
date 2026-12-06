@@ -112,6 +112,13 @@ def _clock_file(p: str) -> bool:
     )
 
 
+def _is_heavy_path(p: str) -> bool:
+    for prefix in HEAVY_TREES.values():
+        if p == prefix or p.startswith(prefix + "/"):
+            return True
+    return False
+
+
 def policy_steps(paths: list[str], added_or_deleted_paths: list[str], untracked_paths: list[str]):
     checks = [
         ("test deadline scaling policy", "check-test-deadline-scaling.sh", lambda p: p.endswith("_test.go") or p.startswith(("scripts/deadlinescaling/", "internal/testwait/"))),
@@ -132,7 +139,11 @@ def policy_steps(paths: list[str], added_or_deleted_paths: list[str], untracked_
             matching = [p for p in untracked_paths if script in tracked_only and tracked_only[script](p)]
             if matching:
                 notes.append(f"{script} checks tracked files only (git ls-files); stage with git add before relying on a local pass: {', '.join(matching)}")
-    if any(p == "scripts/ci_test_packages.py" or p.startswith("scripts/ci_test_durations.") for p in paths) or any(p.endswith("_test.go") for p in added_or_deleted_paths):
+    if (
+        any(p == "scripts/ci_test_packages.py" or p.startswith("scripts/ci_test_durations.") for p in paths)
+        or any(p.endswith("_test.go") and _is_heavy_path(p) for p in paths)
+        or any(p.endswith("_test.go") for p in added_or_deleted_paths)
+    ):
         steps.extend([
             ("shard load budget (OSS)", [sys.executable, "scripts/ci_test_packages.py", "--check-budget"], {}),
             ("shard load budget (enterprise)", [sys.executable, "scripts/ci_test_packages.py", "--tags", "enterprise", "--check-budget"], {}),
@@ -149,16 +160,26 @@ def check_required_tools(steps: list[tuple[str, list[str], dict[str, str]]]) -> 
         "Go matrix policy": ("python3",),
         "codecov upload count policy": ("python3",),
     }
+    pyyaml_steps = {
+        "Go matrix policy",
+        "codecov upload count policy",
+        "script unit tests",
+        "changed script unit tests",
+    }
     needed: dict[str, list[str]] = {}
+    pyyaml_needed: list[str] = []
     for label, cmd, _ in steps:
         needed.setdefault(cmd[0], []).append(label)
         for extra in extra_tools.get(label, ()):
             needed.setdefault(extra, []).append(label)
+        if label in pyyaml_steps:
+            pyyaml_needed.append(label)
     errors = []
+    grep_requirement = "GNU grep -P (Linux / CI-parity gate; install GNU grep and place it first on PATH)"
     for tool, labels in needed.items():
         unique_labels = list(dict.fromkeys(labels))
         if not shutil.which(tool):
-            requirement = "GNU grep -P (Linux / CI-parity gate)" if tool == "grep" else tool
+            requirement = grep_requirement if tool == "grep" else tool
             errors.append(f"missing required tool {requirement} for {', '.join(unique_labels)}")
         elif tool == "grep":
             try:
@@ -166,8 +187,19 @@ def check_required_tools(steps: list[tuple[str, list[str], dict[str, str]]]) -> 
                 if probe.returncode not in (0, 1):
                     raise ValueError("grep -P unsupported")
             except (OSError, ValueError):
+                errors.append(f"missing required tool {grep_requirement} for {', '.join(unique_labels)}")
+    if pyyaml_needed:
+        py_cmd = "python3" if "python3" in needed else sys.executable
+        if shutil.which(py_cmd):
+            try:
+                probe = subprocess.run([py_cmd, "-c", "import yaml"], capture_output=True, text=True)
+                if probe.returncode != 0:
+                    raise ValueError("PyYAML missing")
+            except (OSError, ValueError):
+                unique_pyyaml = list(dict.fromkeys(pyyaml_needed))
                 errors.append(
-                    f"missing required tool GNU grep -P (Linux / CI-parity gate) for {', '.join(unique_labels)}"
+                    f"missing required Python module PyYAML (pip install -r .github/requirements-scripts-test.txt) "
+                    f"for {', '.join(unique_pyyaml)}"
                 )
     return errors
 

@@ -1,7 +1,7 @@
 # Fast hygiene and file-scoped formatters run at commit. Install pre-push
 # explicitly to run diff-aware CI preflight and module checks. Preflight checks
-# HEAD and the working tree against origin/main and exits immediately on an
-# empty diff, including tag and delete pushes.
+# current HEAD and the working tree against origin/main (not the pushed ref) and
+# exits immediately when that diff is empty.
 default_stages: [pre-commit]
 
 repos:

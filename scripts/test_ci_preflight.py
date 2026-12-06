@@ -53,6 +53,13 @@ class PreflightPlanTest(unittest.TestCase):
             "README.md": set(),
             "internal/small/a.go": {"config consumption policy", "clock literals policy"},
             "internal/small/a_test.go": {"test stability policy", "clock literals policy", "test deadline scaling policy"},
+            "internal/proxy/p_test.go": {
+                "test stability policy",
+                "clock literals policy",
+                "test deadline scaling policy",
+                "shard load budget (OSS)",
+                "shard load budget (enterprise)",
+            },
             "configs/default.yaml": {"clock literals policy"},
             "configs/nested/custom.yaml": {"clock literals policy"},
             "examples/demo/config.yml": {"clock literals policy"},
@@ -83,17 +90,42 @@ class PreflightPlanTest(unittest.TestCase):
 
     def test_ci_policy_and_precommit_contract(self) -> None:
         workflow = yaml.safe_load(WORKFLOW.read_text(encoding="utf-8"))
-        commands = {
-            line.strip().split()[1]
+        # Map every non-setup/non-install run command in lint-policy to a real
+        # non-script content trigger so CI drift fails this guard.
+        content_triggers: dict[str, list[str]] = {
+            "bash scripts/check-python-pins.sh": ["requirements.txt"],
+            "python3 scripts/run_script_tests.py": [".github/workflows/ci.yaml"],
+            "bash scripts/check-test-stability.sh": ["internal/small/a_test.go"],
+            "bash scripts/check-config-consumption.sh": ["internal/small/a.go"],
+            "bash scripts/check-codecov-upload-count.sh": ["codecov.yml"],
+            "bash scripts/check-go-matrix.sh": [".github/workflows/release.yaml"],
+            "bash scripts/check-clock-literals.sh": ["configs/default.yaml"],
+            "bash scripts/check-test-deadline-scaling.sh": ["internal/small/a_test.go"],
+            "make docs-check": ["README.md"],
+            "make source-header-check": ["internal/small/a.go"],
+            "python3 scripts/ci_test_packages.py --check-budget": ["internal/proxy/p_test.go"],
+            "python3 scripts/ci_test_packages.py --tags enterprise --check-budget": ["internal/proxy/p_test.go"],
+        }
+        ci_runs = [
+            line.strip()
             for step in workflow["jobs"]["lint-policy"]["steps"]
             for line in step.get("run", "").splitlines()
-            if line.strip().startswith("bash scripts/check-")
-        }
-        self.assertTrue(commands, "expected bash scripts/check-*.sh steps in lint-policy")
-        exclusions: frozenset[str] = frozenset()
-        for command in commands - exclusions:
-            steps, _ = ci_preflight.build_plan(self.repo, self.base, [command])
-            self.assertIn(["bash", command], [cmd for _, cmd, _ in steps])
+            if line.strip()
+            and not line.strip().startswith(("pip install", "bash scripts/ci-apt-install.sh"))
+        ]
+        self.assertEqual(set(ci_runs), set(content_triggers))
+        for ci_cmd, trigger_paths in content_triggers.items():
+            with self.subTest(ci_cmd=ci_cmd):
+                steps, _ = ci_preflight.build_plan(self.repo, self.base, trigger_paths)
+                rendered = [
+                    " ".join(["python3" if cmd[0] == sys.executable else cmd[0], *cmd[1:]])
+                    for _, cmd, _ in steps
+                ]
+                self.assertIn(ci_cmd, rendered)
+                if ci_cmd.startswith("bash scripts/check-"):
+                    script_path = ci_cmd.split()[1]
+                    self_steps, _ = ci_preflight.build_plan(self.repo, self.base, [script_path])
+                    self.assertIn(["bash", script_path], [cmd for _, cmd, _ in self_steps])
         config = yaml.safe_load((ROOT / ".pre-commit-config.yaml").read_text(encoding="utf-8"))
         hooks = {h["id"]: h for repo in config["repos"] for h in repo["hooks"]}
         hook = hooks["ci-preflight"]
@@ -109,11 +141,13 @@ class PreflightPlanTest(unittest.TestCase):
     def test_git_add_modify_delete_budget_and_consumption_triggers(self) -> None:
         test_file = self.repo / "internal" / "small" / "a_test.go"
         test_file.write_text("package small\n", encoding="utf-8")
+        heavy_test_file = self.repo / "internal" / "proxy" / "p_test.go"
+        heavy_test_file.write_text("package proxy\n", encoding="utf-8")
         self._git("add", ".")
-        self._git("commit", "-m", "add base test")
+        self._git("commit", "-m", "add base tests")
         base = self._git("rev-parse", "HEAD").strip()
 
-        # Modifying an existing *_test.go does NOT trigger shard load budget.
+        # Modifying an existing non-heavy *_test.go does NOT trigger shard load budget.
         test_file.write_text("package small\n// edit\n", encoding="utf-8")
         merge_base, paths = ci_preflight.changed_files(self.repo, base)
         added_deleted, untracked = ci_preflight.change_details(self.repo, merge_base)
@@ -124,6 +158,18 @@ class PreflightPlanTest(unittest.TestCase):
         self.assertIn("test deadline scaling policy", labels)
         self.assertNotIn("shard load budget (OSS)", labels)
         self.assertNotIn("config consumption policy", labels)
+
+        # Modifying an existing heavy-tree *_test.go DOES trigger shard load budget
+        # because tree_test_names() rescans heavy-tree test functions.
+        heavy_test_file.write_text("package proxy\n// new test func\n", encoding="utf-8")
+        merge_base, paths = ci_preflight.changed_files(self.repo, base)
+        added_deleted, untracked = ci_preflight.change_details(self.repo, merge_base)
+        steps, _ = ci_preflight.build_plan(
+            self.repo, merge_base, paths, added_or_deleted_paths=added_deleted, untracked_paths=untracked
+        )
+        labels = {label for label, _, _ in steps}
+        self.assertTrue({"shard load budget (OSS)", "shard load budget (enterprise)"} <= labels)
+        heavy_test_file.write_text("package proxy\n", encoding="utf-8")
 
         # Deleting a *_test.go triggers shard load budget (OSS + enterprise).
         test_file.unlink()
@@ -176,7 +222,10 @@ class PreflightPlanTest(unittest.TestCase):
         ):
             run.return_value.returncode = 2
             errors = ci_preflight.check_required_tools([("config consumption policy", ["bash", "x"], {})])
-            self.assertTrue(any("grep -P" in e and "config consumption policy" in e for e in errors))
+            self.assertTrue(any("grep -P" in e and "PATH" in e and "config consumption policy" in e for e in errors))
+            run.return_value.returncode = 1
+            errors = ci_preflight.check_required_tools([("Go matrix policy", ["bash", "x"], {})])
+            self.assertTrue(any("PyYAML" in e and "Go matrix policy" in e for e in errors), errors)
 
     @unittest.skipUnless(shutil.which("go"), "Go is required for the real deadline analyzer")
     def test_real_deadline_violation_fails_preflight(self) -> None:
@@ -188,7 +237,8 @@ class PreflightPlanTest(unittest.TestCase):
         self._git("add", ".")
         self._git("commit", "-m", "fixture")
         base = self._git("rev-parse", "HEAD").strip()
-        (self.repo / "internal/small/a_test.go").write_text(
+        test_path = self.repo / "internal/small/a_test.go"
+        test_path.write_text(
             'package small\nimport ("testing"; "time")\n'
             'func TestWait(t *testing.T) { select { case <-time.After(10 * time.Second): t.Fatal("timeout") } }\n',
             encoding="utf-8",
@@ -210,10 +260,27 @@ class PreflightPlanTest(unittest.TestCase):
                 text=True,
                 env=env,
             )
-        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertNotEqual(result.returncode, 99, "preflight should fail at deadline scaling before golangci-lint")
-        self.assertIn("FAILED at step 'test deadline scaling policy'", result.stderr, result.stdout + result.stderr)
-        self.assertIn("a_test.go", result.stdout + result.stderr)
+            self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertNotEqual(result.returncode, 99, "preflight should fail at deadline scaling before golangci-lint")
+            self.assertIn("FAILED at step 'test deadline scaling policy'", result.stderr, result.stdout + result.stderr)
+            self.assertIn("a_test.go", result.stdout + result.stderr)
+
+            # Passing control: scaling the wait with testwait.Deadline passes the
+            # deadline-scaling step (progressing past it to the next step).
+            test_path.write_text(
+                'package small\nimport ("testing"; "time"; "github.com/luckyPipewrench/pipelock/internal/testwait")\n'
+                'func TestWait(t *testing.T) { select { case <-time.After(testwait.Deadline(10 * time.Second)): t.Fatal("timeout") } }\n',
+                encoding="utf-8",
+            )
+            self._git("add", "internal/small/a_test.go")
+            control = subprocess.run(
+                [sys.executable, str(ROOT / "scripts/ci_preflight.py"), "--repo", str(self.repo), "--base", base, "--skip-race"],
+                capture_output=True,
+                text=True,
+                env=env,
+            )
+            self.assertIn("==> test deadline scaling policy", control.stdout)
+            self.assertNotIn("FAILED at step 'test deadline scaling policy'", control.stderr)
 
     def test_cross_targets_match_ci_workflow(self) -> None:
         workflow = yaml.safe_load(WORKFLOW.read_text(encoding="utf-8"))
