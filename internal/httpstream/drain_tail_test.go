@@ -17,6 +17,8 @@ import (
 	"testing"
 	"testing/synctest"
 	"time"
+
+	"github.com/luckyPipewrench/pipelock/internal/testwait"
 )
 
 // tailHandlerPlan is one handler a drain meets: whether it has reached its
@@ -263,48 +265,73 @@ func TestJoinReceiptTailRechecksWorkWhenTimerFires(t *testing.T) {
 // success.
 func TestDrainServerJoinedTailFinishesChunkedResponse(t *testing.T) {
 	const grace = 100 * time.Millisecond
-	for range 10 {
-		gate := &Gate{}
-		ctx, cancel := DrainContext(grace, nil)
-		started := make(chan struct{})
-		handler := gate.Wrap(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			w.Header().Set("Trailer", "X-Receipt")
-			_, _ = io.WriteString(w, "delivered")
-			w.(http.Flusher).Flush()
-			BeginReceiptTail(r.Context())
-			close(started)
-			<-ctx.Done() // outlast the grace period, as a queued receipt scan does
-			w.Header().Set("X-Receipt", "done")
-		}))
-		ln, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp", "127.0.0.1:0")
-		if err != nil {
-			t.Fatal(err)
+	// atDeadline releases the handler as the grace period ends, the moment
+	// a drain decides between closing and joining; that is where a missing
+	// finish wait truncates the response. Otherwise the handler is released
+	// only after the drain has entered the receipt-tail join.
+	for _, atDeadline := range []bool{true, false} {
+		for range 10 {
+			drainJoinedChunkedResponse(t, grace, atDeadline)
 		}
-		srv := &http.Server{Handler: handler, ReadHeaderTimeout: time.Second}
-		go func() { _ = srv.Serve(ln) }()
+	}
+}
 
-		req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, "http://"+ln.Addr().String()+"/", nil)
-		if err != nil {
-			cancel()
-			t.Fatal(err)
-		}
-		resp, err := http.DefaultClient.Do(req)
-		if err != nil {
-			cancel()
-			t.Fatal(err)
-		}
-		<-started
-		drained := make(chan error, 1)
-		go func() { drained <- DrainServer(ctx, GatedServer{Server: srv, Gate: gate}) }()
-		body, readErr := io.ReadAll(resp.Body)
-		_ = resp.Body.Close()
-		drainErr := <-drained
-		cancel()
-		if drainErr != nil {
-			t.Fatalf("drain = %v, want success", drainErr)
-		}
-		if readErr != nil || string(body) != "delivered" || resp.Trailer.Get("X-Receipt") != "done" {
-			t.Fatalf("response body %q trailer %q err %v, want the complete response", body, resp.Trailer.Get("X-Receipt"), readErr)
-		}
+func drainJoinedChunkedResponse(t *testing.T, grace time.Duration, atDeadline bool) {
+	t.Helper()
+	gate := &Gate{}
+	ctx, cancel := DrainContext(grace, nil)
+	defer cancel()
+	started := make(chan struct{})
+	release := make(chan struct{})
+	if atDeadline {
+		go func() {
+			<-ctx.Done()
+			close(release)
+		}()
+	}
+	handler := gate.Wrap(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Trailer", "X-Receipt")
+		_, _ = io.WriteString(w, "delivered")
+		w.(http.Flusher).Flush()
+		BeginReceiptTail(r.Context())
+		close(started)
+		<-release // outlast the grace period, as a queued receipt scan does
+		w.Header().Set("X-Receipt", "done")
+	}))
+	ln, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := &http.Server{Handler: handler, ReadHeaderTimeout: time.Second}
+	go func() { _ = srv.Serve(ln) }()
+
+	req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, "http://"+ln.Addr().String()+"/", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	<-started
+	drained := make(chan error, 1)
+	go func() { drained <- DrainServer(ctx, GatedServer{Server: srv, Gate: gate}) }()
+	if !atDeadline {
+		// The join creates its progress channel; release the handler only
+		// once the drain is waiting there, past the grace period.
+		testwait.For(t, 10*time.Second, func() bool {
+			gate.mu.Lock()
+			defer gate.mu.Unlock()
+			return gate.progress != nil
+		}, "drain to enter the receipt-tail join")
+		close(release)
+	}
+	body, readErr := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if drainErr := <-drained; drainErr != nil {
+		t.Fatalf("drain = %v, want success", drainErr)
+	}
+	if readErr != nil || string(body) != "delivered" || resp.Trailer.Get("X-Receipt") != "done" {
+		t.Fatalf("response body %q trailer %q err %v, want the complete response", body, resp.Trailer.Get("X-Receipt"), readErr)
 	}
 }
