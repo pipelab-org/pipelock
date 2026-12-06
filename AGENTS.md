@@ -57,6 +57,7 @@ make build          # Compile with version ldflags
 make test           # Run the OSS race suite as sequential CI-shaped shards
 make test-cover     # Write coverage.html
 make lint           # Check linter version, run vet, lint, and test-stability checks
+make preflight      # Diff-aware local vet, cross-target vet, lint, race, and policy checks
 make bench          # Scanner and MCP benchmarks
 make fmt            # gofumpt via the pinned golangci-lint formatter
 make vet            # Static analysis
@@ -143,7 +144,7 @@ Webhook, syslog, and OTLP sinks queue events for asynchronous delivery without b
 ## Testing
 
 - Local validation: follow the [pre-commit checklist](CONTRIBUTING.md#pre-commit-checklist).
-- Coverage target for new code: 95%, including error paths.
+- Coverage target for new code: 95%, including error paths, where it adds meaningful behavioral or security checks; Codecov is an optional diagnostic check, not a required merge gate.
 - Test-count command: `go test -v ./... 2>&1 | grep -c -- '--- PASS:'`
 - Synchronization uses channels or poll-with-deadline, not `time.Sleep`.
 - Network tests bind `:0` and read back the selected address; fixed ports are checked by `scripts/check-test-stability.sh`.

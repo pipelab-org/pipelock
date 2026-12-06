@@ -127,16 +127,95 @@ class GoToolchainTest(unittest.TestCase):
     def test_empty_change_is_not_a_toolchain_change(self) -> None:
         self.assert_unchanged("empty")
 
+    def test_dependency_only_change_is_not_a_toolchain_change(self) -> None:
+        self.write("go.mod", "module example.invalid/m\n\ngo 1.26.0\n\nrequire example.invalid/dep v1.0.0 // indirect\n")
+        self.assert_unchanged("dependency")
+
+    def test_module_directives_and_work_file(self) -> None:
+        initial = "module example.invalid/m\n\ngo 1.26.0\n"
+        harmless = [
+            "require (\n example.invalid/dep v1.0.0 // indirect\n)\n",
+            "replace example.invalid/dep => example.invalid/other v1.0.0\n",
+            "exclude example.invalid/dep v1.0.0\n",
+            "retract v1.0.0\n",
+            "retract [v1.0.0, v1.2.0]\n",
+            "// comment only\n",
+        ]
+        sensitive = [
+            "go 1.27.0\n",
+            "toolchain go1.26.1\n",
+            "godebug default=go1.26\n",
+            "tool example.invalid/tool\n",
+            "ignore ./x\n",
+            "unknown value\n",
+            "unknown (\n)\n",
+            "require (\n",
+            "require example.invalid/onlyone\n",
+            "require example.invalid/dep ,\n",
+            "exclude example.invalid/dep notaversion\n",
+            "replace example.invalid/noarrow v1.0.0\n",
+            'require "unterminated\n',
+        ]
+        for content in harmless + sensitive:
+            with self.subTest(content=content):
+                self.write("go.mod", initial + content)
+                self.commit("directive")
+                self.assertEqual(self.verdict(), "false" if content in harmless else "true")
+                self.write("go.mod", initial)
+                self.commit("restore")
+                self.base = self.rev()
+        self.write("go.work", "go 1.26.0\n")
+        self.assert_changed("go.work")
+
+    def test_module_changes_compare_both_sides(self) -> None:
+        base = "module example.invalid/m\n\ngo 1.26.0\n"
+        pairs = [
+            (base + "require example.invalid/dep v1.0.0 // indirect\n", base + "require example.invalid/dep v1.0.0\n", "false"),
+            (base + "toolchain go1.26.1\n", base, "true"),
+            (base + "godebug default=go1.25\n", base + "godebug default=go1.26\n", "true"),
+            (base, base.replace("example.invalid/m", "example.invalid/new"), "true"),
+            (base, base.replace("go 1.26.0", "go 1.26.1"), "true"),
+            (base, base.replace("go 1.26.0", "go 1.26.0 // comment"), "false"),
+        ]
+        for before, after, expected in pairs:
+            with self.subTest(after=after):
+                self.write("go.mod", before)
+                self.commit("before")
+                self.base = self.rev()
+                self.write("go.mod", after)
+                self.commit("after")
+                self.assertEqual(self.verdict(), expected)
+        self.base = self.rev()
+        (self.repo / "go.mod").unlink()
+        self.assert_changed("delete go.mod")
+        self.base = self.rev()
+        self.write("go.mod", base)
+        self.assert_changed("add go.mod")
+
+    def test_workspace_change_and_removal_always_run(self) -> None:
+        self.write("go.work", "go 1.26.0\n")
+        self.commit("add workspace")
+        self.base = self.rev()
+        self.write("go.work", "go 1.26.1\n")
+        self.assert_changed("change workspace")
+        self.base = self.rev()
+        (self.repo / "go.work").unlink()
+        self.assert_changed("delete workspace")
+
+    def test_go_sum_only_is_not_a_toolchain_change(self) -> None:
+        self.write("go.sum", "example.invalid/dep v1.0.0 h1:example\n")
+        self.assert_unchanged("checksum only")
+
     def test_toolchain_files_are_toolchain_changes(self) -> None:
-        for path in ("go.mod", "go.sum", "scripts/check-go-matrix.sh", "scripts/ci_go_toolchain.py"):
+        for path in ("go.mod", "scripts/check-go-matrix.sh", "scripts/ci_go_toolchain.py"):
             with self.subTest(path=path):
                 self.base = self.rev()
                 self.write(path, f"# changed {path}\n")
                 self.assert_changed(path)
 
-    def test_deleting_a_toolchain_file_is_a_toolchain_change(self) -> None:
+    def test_deleting_go_sum_is_not_a_toolchain_change(self) -> None:
         (self.repo / "go.sum").unlink()
-        self.assert_changed("drop go.sum")
+        self.assert_unchanged("drop go.sum")
 
     def test_ci_harness_files_are_not_toolchain_changes(self) -> None:
         for path in ("scripts/ci_test_packages.py", "scripts/ci_test_durations.py",

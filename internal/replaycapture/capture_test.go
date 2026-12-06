@@ -5,11 +5,19 @@ package replaycapture
 
 import (
 	"context"
+	"crypto/ed25519"
+	"crypto/rand"
+	"encoding/hex"
+	"errors"
+	"fmt"
 	"net/http"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/gobwas/ws"
+	"github.com/gobwas/ws/wsutil"
 
 	"github.com/luckyPipewrench/pipelock/internal/audit"
 	"github.com/luckyPipewrench/pipelock/internal/config"
@@ -394,4 +402,148 @@ func testProxyHandler(t *testing.T, s Scenario) (http.Handler, func()) {
 
 func patternText(parts ...string) string {
 	return strings.Join(parts, "")
+}
+
+func TestDriveFragmentedWebSocketHandlerDrain(t *testing.T) {
+	for _, cancelEarly := range []bool{false, true} {
+		t.Run(fmt.Sprint(cancelEarly), func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			disconnected := make(chan struct{})
+			release := make(chan struct{})
+			finished := make(chan struct{})
+			var emitter *receipt.Emitter
+			var rec *recorder.Recorder
+			var evidenceDir string
+			var pubKeyHex string
+			emitErrCh := make(chan error, 1)
+			if !cancelEarly {
+				evidenceDir = t.TempDir()
+				pubKey, privKey, err := ed25519.GenerateKey(rand.Reader)
+				if err != nil {
+					t.Fatalf("GenerateKey: %v", err)
+				}
+				pubKeyHex = hex.EncodeToString(pubKey)
+				rec, err = recorder.New(recorder.Config{
+					Enabled:            true,
+					Dir:                evidenceDir,
+					CheckpointInterval: 1000,
+					Redact:             false,
+				}, nil, privKey)
+				if err != nil {
+					t.Fatalf("recorder.New: %v", err)
+				}
+				t.Cleanup(func() { _ = rec.Close() })
+				runSession, err := recorder.AcquireRunSession(rec, recorder.DefaultSessionBase)
+				if err != nil {
+					t.Fatalf("AcquireRunSession: %v", err)
+				}
+				emitter = receipt.NewEmitter(receipt.EmitterConfig{
+					Recorder:   rec,
+					Session:    runSession,
+					PrivKey:    privKey,
+					ConfigHash: "sha256:test-policy-hash",
+					Principal:  labPrincipal,
+					Actor:      labActor,
+				})
+				if emitter == nil {
+					t.Fatal("NewEmitter returned nil")
+				}
+				if err := emitter.EmitSessionOpen(); err != nil {
+					t.Fatalf("EmitSessionOpen: %v", err)
+				}
+			}
+			handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				conn, _, _, err := ws.UpgradeHTTP(r, w)
+				if err != nil {
+					return
+				}
+				defer func() { _ = conn.Close(); close(finished) }()
+				_, _, _ = wsutil.ReadClientData(conn)
+				_ = wsutil.WriteServerMessage(conn, ws.OpClose, ws.NewCloseFrameBody(ws.StatusPolicyViolation, ""))
+				_, _, _ = wsutil.ReadClientData(conn)
+				close(disconnected)
+				<-release
+				if emitter != nil {
+					emitErrCh <- emitter.Emit(receipt.EmitOpts{
+						ActionID:  receipt.NewActionID(),
+						Verdict:   verdictBlock,
+						Layer:     "ws_close",
+						Transport: TransportWebSocket,
+						Method:    "WS",
+						Target:    "ws://lab.example/echo",
+						Agent:     labActor,
+					})
+				}
+			})
+			result := make(chan error, 1)
+			go func() { result <- driveFragmentedWebSocket(ctx, handler) }()
+			select {
+			case <-disconnected:
+			case <-time.After(testwait.Deadline(10 * time.Second)):
+				t.Fatal("client did not disconnect")
+			}
+			if cancelEarly {
+				cancel()
+				err := <-result
+				if !errors.Is(err, context.Canceled) || !strings.Contains(err.Error(), "wait for websocket handler drain") {
+					t.Errorf("unexpected error: %v", err)
+				}
+				close(release)
+				<-finished
+			} else {
+				// Confirm driveFragmentedWebSocket does not return while the hijacked
+				// handler is still emitting its trailing receipt before session_close.
+				select {
+				case err := <-result:
+					t.Fatalf("returned before handler finished emitting receipt: %v", err)
+				case <-time.After(50 * time.Millisecond):
+				}
+				close(release)
+				if err := <-result; err != nil {
+					t.Fatal(err)
+				}
+				<-finished
+				select {
+				case err := <-emitErrCh:
+					if err != nil {
+						t.Fatalf("trailing handler Emit: %v", err)
+					}
+				default:
+					t.Fatal("trailing handler Emit was not called")
+				}
+				if err := emitter.EmitSessionClose("graceful_shutdown"); err != nil {
+					t.Fatalf("EmitSessionClose: %v", err)
+				}
+				if err := rec.Close(); err != nil {
+					t.Fatalf("rec.Close: %v", err)
+				}
+				evidenceFile, err := singleEvidenceFile(evidenceDir)
+				if err != nil {
+					t.Fatalf("singleEvidenceFile: %v", err)
+				}
+				receipts, err := receipt.ExtractReceipts(evidenceFile)
+				if err != nil {
+					t.Fatalf("ExtractReceipts: %v", err)
+				}
+				chain := receipt.VerifyChain(receipts, pubKeyHex)
+				if !chain.Valid {
+					t.Fatalf("chain invalid after drain: %s", chain.Error)
+				}
+				closeIdx := -1
+				wsCloseIdx := -1
+				for i, r := range receipts {
+					if r.ActionRecord.Layer == "ws_close" && r.ActionRecord.Verdict == verdictBlock {
+						wsCloseIdx = i
+					}
+					if r.ActionRecord.SessionControl != nil && r.ActionRecord.SessionControl.Close != nil {
+						closeIdx = i
+					}
+				}
+				if wsCloseIdx == -1 || closeIdx == -1 || wsCloseIdx >= closeIdx {
+					t.Fatalf("expected ws_close block receipt before session_close (wsCloseIdx=%d, closeIdx=%d, total=%d)", wsCloseIdx, closeIdx, len(receipts))
+				}
+			}
+		})
+	}
 }
