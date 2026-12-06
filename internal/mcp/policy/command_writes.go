@@ -1,0 +1,4625 @@
+// Copyright 2026 Josh Waldrep
+// SPDX-License-Identifier: Apache-2.0
+
+package policy
+
+import (
+	"bytes"
+	"encoding/json"
+	"net/url"
+	"path"
+	"regexp"
+	"slices"
+	"strconv"
+	"strings"
+
+	"mvdan.cc/sh/v3/syntax"
+
+	"github.com/luckyPipewrench/pipelock/internal/normalize"
+)
+
+// Command write targets are the files a shell command creates, modifies,
+// moves, removes or links, read from the command's own grammar instead of
+// from patterns over its text. A rule with arg_source: command_write_targets
+// matches its arg_pattern against these paths only, so a protected name that
+// a command merely reads, or prints, is not a write, and a protected name that
+// a command writes is found whatever the order of its options.
+//
+// Each utility is read the way its published interface defines its operands:
+//
+//   - shell grammar, redirections, here-documents, command and process
+//     substitution, arithmetic, parameter expansions, and `sh -c` scripts:
+//     parsed with mvdan.cc/sh/v3/syntax (LangBash);
+//   - cp, mv, install, ln, link, rm, mkdir, touch, truncate, chmod, chown,
+//     tee, dd, sort -o, sed -i: GNU coreutils and sed manuals, including the
+//     -t/--target-directory and -T forms and option words after operands
+//     (GNU getopt argument permutation);
+//   - git: git-config(1) for core.hooksPath, git(1) for -C, -c and
+//     --config-env, git-mv(1), git-rm(1), git-clone(1), git-checkout(1),
+//     git-restore(1), git-apply(1), git-reset(1), git-stash(1) and
+//     git-worktree(1);
+//   - curl(1) -o/--output and --output-dir, wget(1) -O/-o/-a/-P, tar(1)
+//     -C/--directory with extraction and -f with creation, unzip(1) -d,
+//     rsync(1) and scp(1) destinations.
+//
+// A path a command certainly writes is a definite target. A path handed to a
+// program whose effect the text cannot show (an interpreter, an editor, an
+// unrecognized command) is a possible target: a rule that matches only a
+// possible target reports an incomplete check
+// (mcp_tool_policy.on_incomplete_check) instead of passing. Known read-only
+// utilities name no target.
+
+// maxCommandWriteDepth bounds nested scripts: sh -c, eval, command and
+// process substitution. Deeper text is read as possible targets.
+const maxCommandWriteDepth = 6
+
+// maxCommandWriteTargets bounds the targets one call collects. A call that
+// would collect more is reported as overflowing, and every command target
+// rule it does not match definitely reports an incomplete check.
+const maxCommandWriteTargets = 4096
+
+// maxCommandBraceExpansions bounds the number of words expanded from a single
+// shell word via brace expansion. Exceeding the bound marks the walk partial.
+const maxCommandBraceExpansions = 64
+
+// commandWriteTargetSet is the result of reading command text.
+type commandWriteTargetSet struct {
+	// definite are paths a command writes new content to, creates, or
+	// exposes under another name through a link.
+	definite []string
+	// changed are paths a command removes, moves away, or changes the mode,
+	// owner or attributes of. They are matched only by
+	// arg_source: command_change_targets.
+	changed []string
+	// joins are destination paths formed from a source's base name inside
+	// a destination directory, kept with that source: copying a protected
+	// file into a directory duplicates content already trusted there.
+	joins    []cwJoin
+	possible []string
+	// overflow reports that targets were dropped at maxCommandWriteTargets.
+	overflow bool
+	// partial reports that the text exceeded a bound, could not be parsed,
+	// or contained a dynamically resolved target or command whose writes
+	// cannot be established statically.
+	partial bool
+	// opaqueTargets reports a command that writes files not named on the
+	// command line (such as `patch -p1 < diff`, `git apply`, `git stash`,
+	// `source`/`.`, or an unquoted glob on a write target), so command-target
+	// rules report an incomplete check even when no protected path appears in
+	// possible.
+	opaqueTargets bool
+}
+
+// commandIncompleteKind describes why a command-target rule check could not
+// rule out a match.
+type commandIncompleteKind uint8
+
+const (
+	commandIncompleteNone commandIncompleteKind = iota
+	commandIncompletePossiblePath
+	commandIncompletePartial
+	commandIncompleteOverflow
+)
+
+// extractCommandWriteTargets reads each value as shell text. When gitTool is
+// set the values are one git argument list, as the git tool runs them.
+func extractCommandWriteTargets(values []string, gitTool bool) commandWriteTargetSet {
+	w := &cwWalker{}
+	if gitTool {
+		var words []cwWordVal
+		for _, v := range values {
+			// A git tool value may hold the whole argument list as one
+			// string or one argument per value.
+			words = append(words, w.parseGitWords(v, 0)...)
+		}
+		if len(words) == 0 || cwCommandName(words[0].val) != "git" {
+			words = append([]cwWordVal{{val: "git"}}, words...)
+		}
+		w.gitWords(words, 0)
+	} else {
+		for _, v := range values {
+			w.cwd = ""
+			w.script(v, 0)
+		}
+	}
+	return commandWriteTargetSet{
+		definite:      w.definite,
+		changed:       w.changed,
+		joins:         w.joins,
+		possible:      w.possible,
+		partial:       w.partial,
+		overflow:      w.overflow,
+		opaqueTargets: w.opaqueTargets,
+	}
+}
+
+// cwWordVal is one resolved shell word. dynamic reports that the word came
+// from an unresolvable parameter expansion, command substitution, arithmetic
+// expression, or unquoted glob pattern. glob reports an unquoted glob
+// metacharacter (*, ?, [...], or extglob). procSubst reports a process
+// substitution pipe (<(...) or >(...)).
+type cwWordVal struct {
+	val       string
+	dynamic   bool
+	glob      bool
+	procSubst bool
+	// possibleVals carries statically observed candidate values (e.g. from a
+	// ${x:-default} fallback or a prior variable assignment) so they can still
+	// be surfaced as possible targets when this dynamic word reaches a writer.
+	possibleVals []string
+}
+
+func cwWordStrings(words []cwWordVal) []string {
+	out := make([]string, len(words))
+	for i, w := range words {
+		out[i] = w.val
+	}
+	return out
+}
+
+func cwAnyDynamic(words []cwWordVal) bool {
+	for _, w := range words {
+		if w.dynamic && !w.procSubst {
+			return true
+		}
+	}
+	return false
+}
+
+// cwParseView is one preprocessing view fed to mvdan.cc/sh/v3/syntax.
+// sentinel, when non-zero, is a Private Use Area rune substituted for '\r'
+// before parsing and restored to '\r' when extracting literal word text.
+type cwParseView struct {
+	src      string
+	sentinel rune
+}
+
+// pickCRSentinel chooses a Private Use Area rune absent from s.
+func pickCRSentinel(s string) rune {
+	for r := rune(0xE000); r <= 0xF8FF; r++ {
+		if !strings.ContainsRune(s, r) {
+			return r
+		}
+	}
+	return 0
+}
+
+// bashParseViews returns the shell parser views for s. When s has no carriage
+// return, a single zero-copy view is returned.
+//
+// mvdan.cc/sh/v3/syntax normalizes CRLF (\r\n -> \n), collapses \\\r\n into a
+// line continuation, and skips bare \r as whitespace. On Linux, GNU bash does
+// NOT treat \\\r\n as a continuation (the backslash escapes \r and \n ends the
+// command) and keeps \r as an ordinary byte, while CRLF-stripping shells
+// (e.g. bash with igncr / Git Bash) strip \r before \n in here-documents, and
+// PTYs with ICRNL map bare \r to \n (a command separator). Returning the
+// applicable views keeps every environment covered without letting \\\r\n
+// collapse into a fake continuation.
+func bashParseViews(s string) []cwParseView {
+	if !strings.ContainsRune(s, '\r') {
+		return []cwParseView{{src: s}}
+	}
+	sentinel := pickCRSentinel(s)
+	if sentinel == 0 {
+		// Unreachable for realistic inputs; fall back to direct parse.
+		return []cwParseView{{src: s}}
+	}
+	sentStr := string(sentinel)
+	var views []cwParseView
+	add := func(v cwParseView) {
+		for _, existing := range views {
+			if existing.src == v.src && existing.sentinel == v.sentinel {
+				return
+			}
+		}
+		views = append(views, v)
+	}
+
+	// View 1: Linux bash faithful — protect every \r so mvdan neither collapses
+	// \\\r\n into a continuation nor strips \r inside words/heredocs nor splits
+	// on bare \r.
+	add(cwParseView{
+		src:      strings.ReplaceAll(s, "\r", sentStr),
+		sentinel: sentinel,
+	})
+
+	// View 2: CRLF-without-continuation (when \r\n is present) — strip \r from
+	// \r\n EXCEPT when preceded by an odd number of backslashes (so \\\r\n stays
+	// a command boundary, while EOF\r\n terminates <<EOF on CRLF shells).
+	hasCRLF := strings.Contains(s, "\r\n")
+	if hasCRLF {
+		var b strings.Builder
+		b.Grow(len(s))
+		for i := 0; i < len(s); i++ {
+			if s[i] == '\r' && i+1 < len(s) && s[i+1] == '\n' {
+				if trailingBackslashes(s, i)%2 == 1 {
+					b.WriteRune(sentinel)
+				}
+				continue
+			}
+			if s[i] == '\r' {
+				b.WriteRune(sentinel)
+				continue
+			}
+			b.WriteByte(s[i])
+		}
+		add(cwParseView{src: b.String(), sentinel: sentinel})
+	}
+
+	// View 3: Bare CR as command separator (PTY ICRNL / terminal tools) — when
+	// s contains a \r not followed by \n, treat bare \r as \n.
+	hasBareCR := false
+	for i := 0; i < len(s); i++ {
+		if s[i] == '\r' && (i+1 >= len(s) || s[i+1] != '\n') {
+			hasBareCR = true
+			break
+		}
+	}
+	if hasBareCR {
+		var b strings.Builder
+		b.Grow(len(s))
+		for i := 0; i < len(s); i++ {
+			if s[i] == '\r' {
+				if i+1 < len(s) && s[i+1] == '\n' {
+					if trailingBackslashes(s, i)%2 == 1 {
+						b.WriteRune(sentinel)
+					}
+					continue
+				}
+				b.WriteByte('\n')
+				continue
+			}
+			b.WriteByte(s[i])
+		}
+		add(cwParseView{src: b.String(), sentinel: sentinel})
+	}
+
+	return views
+}
+
+func trailingBackslashes(s string, pos int) int {
+	n := 0
+	for i := pos - 1; i >= 0 && s[i] == '\\'; i-- {
+		n++
+	}
+	return n
+}
+
+func restoreCR(s string, sentinel rune) string {
+	if sentinel == 0 || !strings.ContainsRune(s, sentinel) {
+		return s
+	}
+	return strings.ReplaceAll(s, string(sentinel), "\r")
+}
+
+// cwWalker collects targets across the commands of one call.
+type cwWalker struct {
+	overflow      bool
+	definite      []string
+	changed       []string
+	joins         []cwJoin
+	possible      []string
+	partial       bool
+	opaqueTargets bool
+	// cwd is the directory a cd earlier in the same text moved to, when the
+	// text names it. Relative targets are added both as written and under it.
+	cwd string
+	// sentinel is the active parse view's CR placeholder rune (0 if none).
+	sentinel rune
+	// funcs and aliases track user-defined functions and aliases in the script
+	// so invoking one that shadows a read-only utility is not treated as safe.
+	funcs       map[string]bool
+	aliases     map[string]bool
+	aliasBodies map[string]string
+	// vars tracks statically visible scalar variable assignments so dynamic
+	// references to those variables can still surface candidate targets.
+	vars map[string][]string
+	// stdin is the text a heredoc or here-string feeds the command being
+	// walked, nil when its standard input is a pipe, a file or inherited.
+	stdin *cwStdin
+	// homeOverflow reports a HOME assigned more values than the walker
+	// keeps, so home-relative targets cannot be resolved.
+	homeOverflow bool
+}
+
+// cwStdin is the text a statement feeds a command's standard input.
+type cwStdin struct {
+	text string
+}
+
+func (w *cwWalker) restore(s string) string {
+	return restoreCR(s, w.sentinel)
+}
+
+func (w *cwWalker) full() bool {
+	if len(w.definite)+len(w.changed)+len(w.joins)+len(w.possible) >= maxCommandWriteTargets {
+		w.partial, w.overflow = true, true
+		return true
+	}
+	return false
+}
+
+func isWindowsAbs(p string) bool {
+	return len(p) >= 2 && p[1] == ':' && ((p[0] >= 'a' && p[0] <= 'z') || (p[0] >= 'A' && p[0] <= 'Z'))
+}
+
+func hasNonASCII(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] >= 0x80 {
+			return true
+		}
+	}
+	return false
+}
+
+// foldedWordSpellings returns confusable-normalized variants of a single
+// already-parsed word (command name or path target). Running folding per word
+// after shell parsing catches homoglyph command/path spellings without ever
+// synthesizing quote boundaries, command separators, or redirections.
+func foldedWordSpellings(word string) []string {
+	if !hasNonASCII(word) {
+		return nil
+	}
+	candidates := []string{
+		normalize.ForMatching(policyPreNormalize.Replace(word)),
+		normalize.ForMatching(word),
+		normalize.ForPolicy(policyPreNormalize.Replace(word)),
+	}
+	var out []string
+	for _, c := range candidates {
+		if c == "" || c == word || containsString(out, c) {
+			continue
+		}
+		out = append(out, c)
+	}
+	return out
+}
+
+func (w *cwWalker) addSingle(list *[]string, target string, tree bool) {
+	if target == "" || w.full() {
+		return
+	}
+	// A trailing separator does not change the file a command writes; the
+	// tree spelling below is the only one that keeps it.
+	if t := strings.TrimRight(target, "/"); t != "" {
+		target = t
+	}
+	spellings := []string{target}
+	if c := path.Clean(target); c != target {
+		spellings = append(spellings, c)
+	}
+	if w.cwd != "" && !path.IsAbs(target) && !strings.HasPrefix(target, "~") && !strings.HasPrefix(target, "$") && !isWindowsAbs(target) {
+		spellings = append(spellings, path.Join(w.cwd, target))
+	}
+	spellings = append(spellings, w.varPrefixSpellings(spellings)...)
+	for _, sp := range spellings {
+		*list = append(*list, sp)
+		if tree && sp != "/" {
+			*list = append(*list, sp+"/")
+		}
+	}
+}
+
+// varPrefixSpellings returns the spellings of targets that start with a
+// variable the text assigned, or one with a known default location:
+// ~ and $HOME through each assigned HOME, $XDG_CONFIG_HOME through its
+// assigned values and ~/.config, and any other $NAME through its assigned
+// values. Past the HOME value cap, a home-relative target names a file the
+// text cannot show.
+func (w *cwWalker) varPrefixSpellings(targets []string) []string {
+	var out []string
+	for _, t := range targets {
+		if w.homeOverflow && (strings.HasPrefix(t, "~") || strings.HasPrefix(t, "$HOME") || strings.HasPrefix(t, "${HOME")) {
+			w.partial = true
+			w.opaqueTargets = true
+		}
+		name, rest, ok := leadingVarRef(t)
+		if !ok {
+			continue
+		}
+		values := w.vars[name]
+		if name == "XDG_CONFIG_HOME" {
+			values = append(slices.Clip(values), "~/.config")
+		}
+		for _, v := range values {
+			// The value and the rest join as written: $HOME.claude with
+			// HOME=/work/ reads /work/.claude.
+			sp := v + rest
+			out = append(out, sp)
+			if c := path.Clean(sp); c != sp {
+				out = append(out, c)
+			}
+			if name != "HOME" {
+				// A default or assigned value may itself be home-relative.
+				if hn, hrest, hok := leadingVarRef(sp); hok && hn == "HOME" {
+					if w.homeOverflow {
+						w.partial = true
+						w.opaqueTargets = true
+					}
+					for _, home := range w.vars["HOME"] {
+						out = append(out, home+hrest, path.Clean(home+hrest))
+					}
+				}
+			}
+		}
+	}
+	return out
+}
+
+// leadingVarRef splits a target that starts with ~ (followed by / or the
+// end), $NAME or ${NAME} into the variable name (HOME for ~) and the rest,
+// which may continue the name's value directly ($HOME.claude).
+func leadingVarRef(t string) (name, rest string, ok bool) {
+	switch {
+	case strings.HasPrefix(t, "~"):
+		name, rest = "HOME", t[1:]
+	case strings.HasPrefix(t, "${"):
+		end := strings.IndexByte(t, '}')
+		if end < 0 {
+			return "", "", false
+		}
+		name, rest = t[2:end], t[end+1:]
+	case strings.HasPrefix(t, "$"):
+		end := 1
+		for end < len(t) && (t[end] == '_' || t[end] >= 'A' && t[end] <= 'Z' || t[end] >= 'a' && t[end] <= 'z' || end > 1 && t[end] >= '0' && t[end] <= '9') {
+			end++
+		}
+		name, rest = t[1:end], t[end:]
+	default:
+		return "", "", false
+	}
+	if name == "" || t[0] == '~' && rest != "" && rest[0] != '/' {
+		return "", "", false
+	}
+	return name, rest, true
+}
+
+func (w *cwWalker) addTo(list *[]string, target string, tree bool) {
+	if target == "" || w.full() {
+		return
+	}
+	w.addSingle(list, target, tree)
+	if strings.ContainsRune(target, '\\') {
+		if slashed := strings.ReplaceAll(target, "\\", "/"); slashed != target {
+			w.addSingle(list, slashed, tree)
+		}
+	}
+	if hasNonASCII(target) {
+		for _, folded := range foldedWordSpellings(target) {
+			w.addSingle(list, folded, tree)
+			if strings.ContainsRune(folded, '\\') {
+				if slashed := strings.ReplaceAll(folded, "\\", "/"); slashed != folded {
+					w.addSingle(list, slashed, tree)
+				}
+			}
+		}
+	}
+}
+
+func (w *cwWalker) write(target string)    { w.addTo(&w.definite, target, false) }
+func (w *cwWalker) possibly(target string) { w.addTo(&w.possible, target, false) }
+
+// writeTree adds a target the command replaces or removes as a whole, so a
+// protected path inside it is also affected: each spelling is added again
+// with a trailing separator, which the directory alternatives of a protected
+// path pattern match.
+func (w *cwWalker) writeTree(target string) { w.addTo(&w.definite, target, true) }
+
+// change adds a target the command removes, moves away or changes the
+// metadata of, as a whole tree.
+func (w *cwWalker) change(target string) { w.addTo(&w.changed, target, true) }
+
+// cwJoin is a file placed in a destination directory under its source's
+// base name. explicit reports that the destination is certainly a directory.
+type cwJoin struct {
+	target, source string
+	explicit       bool
+}
+
+// explicitDir reports a destination spelled as a directory: a trailing
+// separator, ".", "..", "~", or a trailing "/." or "/..".
+func explicitDir(dest string) bool {
+	if strings.ContainsRune(dest, '\\') {
+		dest = strings.ReplaceAll(dest, "\\", "/")
+	}
+	switch {
+	case strings.HasSuffix(dest, "/"), dest == ".", dest == "..", dest == "~",
+		strings.HasSuffix(dest, "/."), strings.HasSuffix(dest, "/.."):
+		return true
+	}
+	return false
+}
+
+// join records source placed under its base name in dir. A destination not
+// known to be a directory whose name extends the source's name, such as
+// .bashrc.bak for .bashrc, is the copy itself, not a directory.
+func (w *cwWalker) join(dir, source string, explicit bool) {
+	if dir == "" || source == "" || w.full() {
+		return
+	}
+	explicit = explicit || explicitDir(dir)
+	normDir := strings.ReplaceAll(dir, "\\", "/")
+	normSrc := strings.ReplaceAll(source, "\\", "/")
+	base, destBase := path.Base(normSrc), path.Base(normDir)
+	if !explicit && destBase != base && strings.HasPrefix(destBase, base) {
+		return
+	}
+	var targets []string
+	w.addTo(&targets, path.Join(normDir, base), false)
+	for _, t := range targets {
+		w.joins = append(w.joins, cwJoin{target: t, source: normSrc, explicit: explicit})
+	}
+}
+
+// possiblyTree is writeTree for a possible target.
+func (w *cwWalker) possiblyTree(target string) { w.addTo(&w.possible, target, true) }
+
+// unreadable adds the path-like words of text that could not be read as
+// shell commands as possible targets.
+func (w *cwWalker) unreadable(text string) {
+	w.partial = true
+	for _, f := range strings.FieldsFunc(text, func(r rune) bool {
+		return r == ' ' || r == '\t' || r == '\n' || r == '\r' || r == '\'' || r == '"' || r == ';' || r == '|' || r == '&' || r == '<' || r == '>' || r == '(' || r == ')' || r == '`' || r == '=' || r == ','
+	}) {
+		w.possibly(f)
+	}
+}
+
+// maxRecordedVarValues bounds the values kept per variable name.
+const maxRecordedVarValues = 8
+
+func (w *cwWalker) recordVar(name, val string) {
+	if name == "" || val == "" {
+		return
+	}
+	if w.vars == nil {
+		w.vars = make(map[string][]string)
+	}
+	if containsString(w.vars[name], val) {
+		return
+	}
+	if len(w.vars[name]) >= maxRecordedVarValues {
+		// A value past the cap is not followed where the variable is used;
+		// read it as a possible target instead of dropping it.
+		w.partial = true
+		if name == "HOME" {
+			w.homeOverflow = true
+		}
+		w.possibly(val)
+		w.scriptWords(val)
+		return
+	}
+	w.vars[name] = append(w.vars[name], val)
+}
+
+// noteHomeAssignment records HOME=value given as a command prefix, an env
+// argument or a sudo-style assignment word: a shell the command starts
+// expands ~ and $HOME through it.
+func (w *cwWalker) noteHomeAssignment(word string) {
+	if name, val, ok := strings.Cut(word, "="); ok && name == "HOME" {
+		w.recordVar("HOME", val)
+	}
+}
+
+func (w *cwWalker) recordDynamicWord(wv cwWordVal) {
+	if !wv.dynamic || wv.procSubst {
+		return
+	}
+	w.partial = true
+	if wv.glob {
+		w.opaqueTargets = true
+	}
+	w.possibly(wv.val)
+	for _, pv := range wv.possibleVals {
+		w.possibly(pv)
+		if strings.ContainsAny(pv, " '\"(),;=") {
+			w.scriptWords(pv)
+		}
+	}
+}
+
+func (w *cwWalker) parseGitWords(s string, depth int) []cwWordVal {
+	if depth > maxCommandWriteDepth {
+		w.unreadable(s)
+		return nil
+	}
+	p := syntax.NewParser(syntax.Variant(syntax.LangBash))
+	f, err := p.Parse(strings.NewReader(s), "")
+	if err != nil {
+		w.unreadable(s)
+		return nil
+	}
+	var out []cwWordVal
+	for _, stmt := range f.Stmts {
+		w.walkRedirs(stmt.Redirs, depth)
+		if ce, ok := stmt.Cmd.(*syntax.CallExpr); ok {
+			for _, a := range ce.Assigns {
+				if a.Name != nil && a.Value != nil {
+					vals := w.resolveWord(a.Value, depth)
+					op := "="
+					if a.Append {
+						op = "+="
+					}
+					for _, v := range vals {
+						out = append(out, cwWordVal{
+							val:          a.Name.Value + op + v.val,
+							dynamic:      v.dynamic,
+							possibleVals: v.possibleVals,
+						})
+					}
+				}
+			}
+			for _, arg := range ce.Args {
+				out = append(out, w.resolveWord(arg, depth)...)
+			}
+		} else if stmt.Cmd != nil {
+			w.walkCommand(stmt.Cmd, nil, depth)
+		}
+	}
+	return out
+}
+
+func (w *cwWalker) script(s string, depth int) {
+	if depth > maxCommandWriteDepth {
+		w.unreadable(s)
+		return
+	}
+	views := bashParseViews(s)
+	savedCwd := w.cwd
+	savedSentinel := w.sentinel
+	defer func() {
+		w.sentinel = savedSentinel
+	}()
+	for i, view := range views {
+		if i > 0 {
+			w.cwd = savedCwd
+		}
+		w.sentinel = view.sentinel
+		// Walk each statement as soon as it parses, so the commands before a
+		// syntax error keep their definite targets: a broken tail must not
+		// turn a readable write into an incomplete check.
+		var err error
+		for st, perr := range syntax.NewParser(syntax.Variant(syntax.LangBash)).StmtsSeq(strings.NewReader(view.src)) {
+			if perr != nil {
+				err = perr
+				break
+			}
+			w.walkStmt(st, nil, depth)
+		}
+		if err != nil {
+			// Work around mvdan.cc/sh/v3/syntax failing on unquoted `$\<LF>(`
+			// (which bash joins into `$(...)` before command substitution).
+			if strings.Contains(view.src, "$\\\n") {
+				joined := strings.ReplaceAll(view.src, "$\\\n", "$")
+				if f2, err2 := syntax.NewParser(syntax.Variant(syntax.LangBash)).Parse(strings.NewReader(joined), ""); err2 == nil {
+					w.cwd = savedCwd
+					w.walkStmts(f2.Stmts, depth)
+					continue
+				}
+			}
+			// Anything the parser rejects fails closed to partial/possible.
+			w.unreadable(s)
+		}
+	}
+}
+
+func (w *cwWalker) walkStmts(stmts []*syntax.Stmt, depth int) {
+	for _, stmt := range stmts {
+		w.walkStmt(stmt, nil, depth)
+	}
+}
+
+func (w *cwWalker) walkStmt(stmt *syntax.Stmt, pipedFrom []cwWordVal, depth int) {
+	if stmt == nil {
+		return
+	}
+	if depth > maxCommandWriteDepth {
+		w.partial = true
+		return
+	}
+	w.walkRedirs(stmt.Redirs, depth)
+	if stmt.Cmd == nil {
+		return
+	}
+	savedStdin := w.stdin
+	if in, ok := w.stdinOf(stmt.Redirs); ok {
+		w.stdin = in
+	}
+	defer func() { w.stdin = savedStdin }()
+	w.walkCommand(stmt.Cmd, pipedFrom, depth)
+}
+
+// stdinOf reports the standard input redirs give a command: the text of a
+// heredoc or here-string, or nil for a file or descriptor the text does not
+// show. ok is false when redirs leave standard input unchanged.
+func (w *cwWalker) stdinOf(redirs []*syntax.Redirect) (in *cwStdin, ok bool) {
+	for _, r := range redirs {
+		if r.N != nil && r.N.Value != "0" {
+			continue
+		}
+		switch r.Op {
+		case syntax.Hdoc, syntax.DashHdoc:
+			in, ok = nil, true
+			if r.Hdoc != nil {
+				in = &cwStdin{text: w.heredocText(r.Hdoc, heredocDelimQuoted(r.Word))}
+			}
+		case syntax.WordHdoc:
+			in, ok = nil, true
+			if r.Word != nil {
+				in = &cwStdin{text: w.heredocText(r.Word, false) + "\n"}
+			}
+		case syntax.RdrIn, syntax.RdrInOut, syntax.DplIn:
+			in, ok = nil, true
+		}
+	}
+	return in, ok
+}
+
+// heredocDelimQuoted reports a heredoc delimiter with any quoting, which
+// keeps the body literal.
+func heredocDelimQuoted(delim *syntax.Word) bool {
+	if delim == nil {
+		return false
+	}
+	for _, part := range delim.Parts {
+		lit, isLit := part.(*syntax.Lit)
+		if !isLit || strings.Contains(lit.Value, "\\") {
+			return true
+		}
+	}
+	return false
+}
+
+// heredocText is the text a heredoc body or here-string word hands a
+// command's standard input. Expansions stay in their source form, so a shell
+// reading the text as a script sees them as the dynamic words they are.
+func (w *cwWalker) heredocText(word *syntax.Word, literal bool) string {
+	var b strings.Builder
+	for _, part := range word.Parts {
+		switch p := part.(type) {
+		case *syntax.Lit:
+			if literal {
+				b.WriteString(p.Value)
+			} else {
+				b.WriteString(unescapeHeredocLit(p.Value))
+			}
+		case *syntax.SglQuoted:
+			if p.Dollar {
+				b.WriteString(decodeANSIC(p.Value))
+			} else {
+				b.WriteString(p.Value)
+			}
+		case *syntax.DblQuoted:
+			for _, dp := range p.Parts {
+				if lit, isLit := dp.(*syntax.Lit); isLit {
+					b.WriteString(unescapeDoubleQuotedLit(lit.Value))
+				} else {
+					b.WriteString(printSyntaxNode(dp))
+				}
+			}
+		default:
+			b.WriteString(printSyntaxNode(part))
+		}
+	}
+	return w.restore(b.String())
+}
+
+// unescapeHeredocLit applies the backslash removal bash performs in an
+// unquoted heredoc body: before $, `, \ and newline only.
+func unescapeHeredocLit(s string) string {
+	if !strings.Contains(s, "\\") {
+		return s
+	}
+	var b strings.Builder
+	for i := 0; i < len(s); i++ {
+		if s[i] == '\\' && i+1 < len(s) {
+			switch s[i+1] {
+			case '$', '`', '\\':
+				b.WriteByte(s[i+1])
+				i++
+				continue
+			case '\n':
+				i++
+				continue
+			}
+		}
+		b.WriteByte(s[i])
+	}
+	return b.String()
+}
+
+func (w *cwWalker) walkRedirs(redirs []*syntax.Redirect, depth int) {
+	for _, r := range redirs {
+		switch r.Op {
+		case syntax.Hdoc, syntax.DashHdoc:
+			// Delimiter word is not a file target; walk the body for
+			// substitutions (mvdan keeps quoted heredoc bodies as Lit).
+			if r.Hdoc != nil {
+				w.walkWordSubsts(r.Hdoc, depth)
+			}
+		case syntax.WordHdoc:
+			// Here-string data is not a file target; walk for substitutions.
+			if r.Word != nil {
+				w.walkWordSubsts(r.Word, depth)
+			}
+		case syntax.RdrOut, syntax.AppOut, syntax.RdrClob, syntax.AppClob,
+			syntax.RdrAll, syntax.RdrAllClob, syntax.AppAll, syntax.AppAllClob,
+			syntax.RdrInOut:
+			if r.Word == nil {
+				continue
+			}
+			for _, target := range w.resolveWord(r.Word, depth) {
+				if target.procSubst {
+					// Redirecting into >(...) feeds the process substitution
+					// pipe, whose inner commands were already walked.
+					continue
+				}
+				if target.dynamic {
+					w.recordDynamicWord(target)
+					continue
+				}
+				w.write(target.val)
+			}
+		case syntax.DplOut:
+			if r.Word == nil {
+				continue
+			}
+			for _, target := range w.resolveWord(r.Word, depth) {
+				if target.procSubst {
+					continue
+				}
+				if target.dynamic {
+					w.recordDynamicWord(target)
+					continue
+				}
+				// >&n duplicates a descriptor; >&word writes a file in bash.
+				if !isAllDigits(target.val) && target.val != "-" {
+					w.write(target.val)
+				}
+			}
+		default:
+			// Input redirections (<, <&): walk for nested substitutions only.
+			if r.Word != nil {
+				w.walkWordSubsts(r.Word, depth)
+			}
+		}
+	}
+}
+
+func (w *cwWalker) walkCommand(cmd syntax.Command, pipedFrom []cwWordVal, depth int) {
+	switch c := cmd.(type) {
+	case *syntax.CallExpr:
+		w.walkCallExpr(c, pipedFrom, depth)
+	case *syntax.BinaryCmd:
+		w.walkBinaryCmd(c, pipedFrom, depth)
+	case *syntax.Block:
+		w.walkStmts(c.Stmts, depth)
+	case *syntax.Subshell:
+		saved := w.cwd
+		w.walkStmts(c.Stmts, depth)
+		w.cwd = saved
+	case *syntax.IfClause:
+		w.walkIfClause(c, depth)
+	case *syntax.WhileClause:
+		w.walkStmts(c.Cond, depth)
+		saved := w.cwd
+		w.walkStmts(c.Do, depth)
+		w.cwd = saved
+	case *syntax.ForClause:
+		w.walkForClause(c, depth)
+	case *syntax.CaseClause:
+		w.walkCaseClause(c, depth)
+	case *syntax.FuncDecl:
+		w.walkFuncDecl(c, depth)
+	case *syntax.ArithmCmd:
+		w.walkArithm(c.X, depth)
+	case *syntax.TestClause:
+		w.walkTestExpr(c.X, depth)
+	case *syntax.DeclClause:
+		w.walkDeclClause(c, depth)
+	case *syntax.LetClause:
+		for _, expr := range c.Exprs {
+			w.walkArithm(expr, depth)
+		}
+	case *syntax.TimeClause:
+		w.walkTimeClause(c, depth)
+	case *syntax.CoprocClause:
+		if c.Name != nil {
+			w.walkWordSubsts(c.Name, depth)
+		}
+		if c.Stmt != nil {
+			saved := w.cwd
+			w.walkStmt(c.Stmt, nil, depth)
+			w.cwd = saved
+		}
+	default:
+		w.partial = true
+	}
+}
+
+func (w *cwWalker) walkCallExpr(ce *syntax.CallExpr, pipedFrom []cwWordVal, depth int) {
+	isCommand := len(ce.Args) > 0
+	for _, a := range ce.Assigns {
+		w.walkAssign(a, isCommand, depth)
+	}
+	if !isCommand {
+		return
+	}
+	var words []cwWordVal
+	for _, arg := range ce.Args {
+		words = append(words, w.resolveWord(arg, depth)...)
+	}
+	if len(words) == 0 {
+		return
+	}
+	w.commandWordsWithPipe(words, pipedFrom, depth)
+}
+
+func (w *cwWalker) walkAssign(a *syntax.Assign, perCommand bool, depth int) {
+	if a == nil {
+		return
+	}
+	if a.Index != nil {
+		w.walkArithm(a.Index, depth)
+	}
+	var vals []cwWordVal
+	if a.Value != nil {
+		vals = w.resolveWord(a.Value, depth)
+	}
+	if a.Array != nil {
+		for _, elem := range a.Array.Elems {
+			if elem.Index != nil {
+				w.walkArithm(elem.Index, depth)
+			}
+			if elem.Value != nil {
+				vals = append(vals, w.resolveWord(elem.Value, depth)...)
+			}
+		}
+	}
+	name := ""
+	if a.Name != nil {
+		name = a.Name.Value
+	}
+	hookEnv := name == "PROMPT_COMMAND" || name == "BASH_ENV" || name == "ENV"
+	if hookEnv {
+		w.partial = true
+	}
+	for _, v := range vals {
+		if perCommand || hookEnv {
+			// A variable set for one command can carry options or files
+			// the command reads from its environment (LESS=-o.envrc,
+			// RIPGREP_CONFIG_PATH, GIT_CONFIG_GLOBAL), so the paths in
+			// its value are possible targets.
+			w.possibly(v.val)
+			w.scriptWords(v.val)
+			if v.dynamic {
+				w.recordDynamicWord(v)
+			}
+		}
+		if !perCommand && name != "" && !v.dynamic && v.val != "" {
+			w.recordVar(name, v.val)
+		}
+		if name == "HOME" && (perCommand || v.dynamic) {
+			// A HOME set for one command reaches the shells it starts, and
+			// one set at run time keeps its written form; home-relative
+			// targets read through both.
+			w.recordVar(name, v.val)
+			for _, pv := range v.possibleVals {
+				w.recordVar(name, pv)
+			}
+		}
+	}
+}
+
+func (w *cwWalker) walkBinaryCmd(bc *syntax.BinaryCmd, pipedFrom []cwWordVal, depth int) {
+	switch bc.Op {
+	case syntax.Pipe, syntax.PipeAll:
+		saved := w.cwd
+		// Pipeline stages run in subshells: cd inside a stage does not leak.
+		var stageWords []cwWordVal
+		if bc.X != nil {
+			if ce, ok := bc.X.Cmd.(*syntax.CallExpr); ok && len(ce.Args) > 0 {
+				w.walkRedirs(bc.X.Redirs, depth)
+				for _, a := range ce.Assigns {
+					w.walkAssign(a, true, depth)
+				}
+				for _, arg := range ce.Args {
+					stageWords = append(stageWords, w.resolveWord(arg, depth)...)
+				}
+				savedStdin := w.stdin
+				if in, ok := w.stdinOf(bc.X.Redirs); ok {
+					w.stdin = in
+				}
+				w.commandWordsWithPipe(stageWords, pipedFrom, depth)
+				if w.stdin != nil && catPassesStdin(stageWords) {
+					// cat with a heredoc or here-string passes its text on, so
+					// the next stage reads it like echo's words.
+					stageWords = []cwWordVal{{val: "echo"}, {val: w.stdin.text}}
+				}
+				w.stdin = savedStdin
+			} else {
+				w.walkStmt(bc.X, pipedFrom, depth)
+			}
+		}
+		w.cwd = saved
+		// The next stage reads the pipe, not the statement's standard input.
+		savedStdin := w.stdin
+		w.stdin = nil
+		w.walkStmt(bc.Y, stageWords, depth)
+		w.stdin = savedStdin
+		w.cwd = saved
+	case syntax.AndStmt:
+		w.walkStmt(bc.X, pipedFrom, depth)
+		w.walkStmt(bc.Y, nil, depth)
+	case syntax.OrStmt:
+		saved := w.cwd
+		w.walkStmt(bc.X, pipedFrom, depth)
+		// The right-hand side of || runs only if the left failed.
+		w.cwd = saved
+		w.walkStmt(bc.Y, nil, depth)
+		w.cwd = saved
+	default:
+		w.walkStmt(bc.X, pipedFrom, depth)
+		w.walkStmt(bc.Y, nil, depth)
+	}
+}
+
+func (w *cwWalker) walkIfClause(ic *syntax.IfClause, depth int) {
+	for cur := ic; cur != nil; cur = cur.Else {
+		w.walkStmts(cur.Cond, depth)
+		saved := w.cwd
+		w.walkStmts(cur.Then, depth)
+		w.cwd = saved
+	}
+}
+
+func (w *cwWalker) walkForClause(fc *syntax.ForClause, depth int) {
+	switch loop := fc.Loop.(type) {
+	case *syntax.WordIter:
+		varName := ""
+		if loop.Name != nil {
+			varName = loop.Name.Value
+		}
+		for _, item := range loop.Items {
+			for _, v := range w.resolveWord(item, depth) {
+				if varName != "" && !v.dynamic && v.val != "" {
+					w.recordVar(varName, v.val)
+				}
+			}
+		}
+	case *syntax.CStyleLoop:
+		w.walkArithm(loop.Init, depth)
+		w.walkArithm(loop.Cond, depth)
+		w.walkArithm(loop.Post, depth)
+	}
+	saved := w.cwd
+	w.walkStmts(fc.Do, depth)
+	w.cwd = saved
+}
+
+func (w *cwWalker) walkCaseClause(cc *syntax.CaseClause, depth int) {
+	if cc.Word != nil {
+		w.walkWordSubsts(cc.Word, depth)
+	}
+	for _, item := range cc.Items {
+		for _, pat := range item.Patterns {
+			w.walkWordSubsts(pat, depth)
+		}
+		saved := w.cwd
+		w.walkStmts(item.Stmts, depth)
+		w.cwd = saved
+	}
+}
+
+func (w *cwWalker) walkFuncDecl(fd *syntax.FuncDecl, depth int) {
+	if w.funcs == nil {
+		w.funcs = make(map[string]bool)
+	}
+	if fd.Name != nil {
+		w.funcs[fd.Name.Value] = true
+		w.funcs[cwCommandName(fd.Name.Value)] = true
+	}
+	if fd.Body != nil {
+		saved := w.cwd
+		w.walkStmt(fd.Body, nil, depth)
+		w.cwd = saved
+	}
+}
+
+func (w *cwWalker) walkDeclClause(dc *syntax.DeclClause, depth int) {
+	for _, a := range dc.Assigns {
+		w.walkAssign(a, true, depth)
+	}
+	for _, a := range dc.Args {
+		w.walkAssign(a, false, depth)
+	}
+}
+
+func (w *cwWalker) walkTimeClause(tc *syntax.TimeClause, depth int) {
+	if tc.Stmt == nil {
+		return
+	}
+	// Bash treats `time` as a reserved word, so `time -o .envrc true` parses
+	// as TimeClause{Stmt: CallExpr{"-o", ".envrc", "true"}}. Handle external
+	// time options (-o/--output, -f/--format) before falling through to the
+	// timed statement.
+	if ce, ok := tc.Stmt.Cmd.(*syntax.CallExpr); ok && len(ce.Args) > 0 && len(ce.Assigns) == 0 {
+		first := ce.Args[0].Lit()
+		if strings.HasPrefix(first, "-") {
+			w.walkRedirs(tc.Stmt.Redirs, depth)
+			words := []cwWordVal{{val: "time"}}
+			for _, arg := range ce.Args {
+				words = append(words, w.resolveWord(arg, depth)...)
+			}
+			w.commandWordsWithPipe(words, nil, depth)
+			return
+		}
+	}
+	w.walkStmt(tc.Stmt, nil, depth)
+}
+
+func (w *cwWalker) walkArithm(expr syntax.ArithmExpr, depth int) {
+	if expr == nil {
+		return
+	}
+	switch e := expr.(type) {
+	case *syntax.BinaryArithm:
+		w.walkArithm(e.X, depth)
+		w.walkArithm(e.Y, depth)
+	case *syntax.UnaryArithm:
+		w.walkArithm(e.X, depth)
+	case *syntax.ParenArithm:
+		w.walkArithm(e.X, depth)
+	case *syntax.Word:
+		w.walkWordSubsts(e, depth)
+	}
+}
+
+func (w *cwWalker) walkTestExpr(expr syntax.TestExpr, depth int) {
+	if expr == nil {
+		return
+	}
+	switch e := expr.(type) {
+	case *syntax.BinaryTest:
+		w.walkTestExpr(e.X, depth)
+		w.walkTestExpr(e.Y, depth)
+	case *syntax.UnaryTest:
+		w.walkTestExpr(e.X, depth)
+	case *syntax.ParenTest:
+		w.walkTestExpr(e.X, depth)
+	case *syntax.Word:
+		w.walkWordSubsts(e, depth)
+	}
+}
+
+// walkWordSubsts walks nested command/process substitutions and parameter or
+// arithmetic expansions inside word in the current w.cwd without resolving
+// word into command arguments.
+func (w *cwWalker) walkWordSubsts(word *syntax.Word, depth int) {
+	if word == nil {
+		return
+	}
+	if reword := w.reparseSplitDollarParts(word.Parts, true); reword != nil {
+		for _, part := range reword.Parts {
+			w.walkWordPartSubsts(part, depth)
+		}
+		return
+	}
+	for _, part := range word.Parts {
+		w.walkWordPartSubsts(part, depth)
+	}
+}
+
+// hasSplitDollarContinuation reports when mvdan split a `$` and the following
+// token across a `\<LF>` continuation into adjacent Lit nodes (a divergence
+// from bash, which strips `\<LF>` before recognizing `$(...)`, `${...}`, `$@`).
+func hasSplitDollarContinuation(parts []syntax.WordPart) bool {
+	for i := 0; i+1 < len(parts); i++ {
+		l1, ok1 := parts[i].(*syntax.Lit)
+		l2, ok2 := parts[i+1].(*syntax.Lit)
+		if !ok1 || !ok2 {
+			continue
+		}
+		if l1.End().Line() < l2.Pos().Line() && endsWithUnescapedDollar(l1.Value) {
+			return true
+		}
+	}
+	return false
+}
+
+func endsWithUnescapedDollar(s string) bool {
+	if !strings.HasSuffix(s, "$") {
+		return false
+	}
+	return trailingBackslashes(s, len(s)-1)%2 == 0
+}
+
+// reparseSplitDollarParts rejoins parts where mvdan split `$\<LF>` and
+// reparses them as a double-quoted word (or heredoc document) so bash's
+// `$(...)`, `${...}`, and `$@` expansions are recovered cleanly.
+func (w *cwWalker) reparseSplitDollarParts(parts []syntax.WordPart, asDocument bool) *syntax.Word {
+	if !hasSplitDollarContinuation(parts) {
+		return nil
+	}
+	var b strings.Builder
+	for _, part := range parts {
+		switch p := part.(type) {
+		case *syntax.Lit:
+			b.WriteString(p.Value)
+		default:
+			b.WriteString(printSyntaxNode(part))
+		}
+	}
+	p := syntax.NewParser(syntax.Variant(syntax.LangBash))
+	if asDocument {
+		word, err := p.Document(strings.NewReader(b.String()))
+		if err != nil {
+			return nil
+		}
+		return word
+	}
+	f, err := p.Parse(strings.NewReader(`"`+b.String()+`"`), "")
+	if err != nil || len(f.Stmts) != 1 {
+		return nil
+	}
+	ce, ok := f.Stmts[0].Cmd.(*syntax.CallExpr)
+	if !ok || len(ce.Args) != 1 {
+		return nil
+	}
+	return ce.Args[0]
+}
+
+func (w *cwWalker) walkWordPartSubsts(part syntax.WordPart, depth int) {
+	switch p := part.(type) {
+	case *syntax.DblQuoted:
+		for _, inner := range p.Parts {
+			w.walkWordPartSubsts(inner, depth)
+		}
+	case *syntax.CmdSubst:
+		w.walkCmdSubst(p, depth)
+	case *syntax.ProcSubst:
+		w.walkProcSubst(p, depth)
+	case *syntax.ParamExp:
+		w.walkParamExpNested(p, depth)
+	case *syntax.ArithmExp:
+		w.walkArithm(p.X, depth)
+	case *syntax.BraceExp:
+		for _, elem := range p.Elems {
+			w.walkWordSubsts(elem, depth)
+		}
+	}
+}
+
+func (w *cwWalker) walkCmdSubst(cs *syntax.CmdSubst, depth int) {
+	if depth >= maxCommandWriteDepth {
+		w.unreadable(printSyntaxNode(cs))
+		return
+	}
+	saved := w.cwd
+	w.walkStmts(cs.Stmts, depth+1)
+	w.cwd = saved
+}
+
+func (w *cwWalker) walkProcSubst(ps *syntax.ProcSubst, depth int) {
+	if depth >= maxCommandWriteDepth {
+		w.unreadable(printSyntaxNode(ps))
+		return
+	}
+	saved := w.cwd
+	w.walkStmts(ps.Stmts, depth+1)
+	w.cwd = saved
+}
+
+func (w *cwWalker) walkParamExpNested(pe *syntax.ParamExp, depth int) {
+	if pe == nil {
+		return
+	}
+	if pe.Index != nil {
+		w.walkArithm(pe.Index, depth)
+	}
+	if pe.Slice != nil {
+		w.walkArithm(pe.Slice.Offset, depth)
+		w.walkArithm(pe.Slice.Length, depth)
+	}
+	if pe.Repl != nil {
+		w.walkWordSubsts(pe.Repl.Orig, depth)
+		w.walkWordSubsts(pe.Repl.With, depth)
+	}
+	if pe.Exp != nil {
+		w.walkWordSubsts(pe.Exp.Word, depth)
+	}
+}
+
+func printSyntaxNode(n syntax.Node) string {
+	var b strings.Builder
+	_ = syntax.NewPrinter().Print(&b, n)
+	return b.String()
+}
+
+// resolveWord walks all nested substitutions in word at the current w.cwd and
+// resolves word into one or more shell words (splitting on unquoted $IFS and
+// expanding bounded unquoted brace expressions).
+func (w *cwWalker) resolveWord(word *syntax.Word, depth int) []cwWordVal {
+	if word == nil {
+		return nil
+	}
+	// Expand unquoted brace expressions into BraceExp AST nodes (mutates our
+	// owned AST node; quoted strings are left untouched by SplitBraces).
+	syntax.SplitBraces(word)
+
+	// We accumulate a list of output words; an unquoted $IFS starts a new
+	// group of words.
+	var groups [][]cwWordVal
+	cur := []cwWordVal{{}}
+	hasCur := false
+
+	appendLiteral := func(text string, dyn bool, extra []string) {
+		hasCur = true
+		for i := range cur {
+			cur[i].val += text
+			if dyn {
+				cur[i].dynamic = true
+			}
+			if len(extra) > 0 {
+				cur[i].possibleVals = append(cur[i].possibleVals, extra...)
+			}
+		}
+	}
+
+	flushGroup := func() {
+		if hasCur {
+			groups = append(groups, cur)
+			cur = []cwWordVal{{}}
+			hasCur = false
+		}
+	}
+
+	for _, part := range word.Parts {
+		switch p := part.(type) {
+		case *syntax.Lit:
+			val, isGlob := unescapeUnquotedLit(p.Value)
+			val = w.restore(val)
+			appendLiteral(val, isGlob, nil)
+			if isGlob {
+				for i := range cur {
+					cur[i].glob = true
+				}
+			}
+		case *syntax.SglQuoted:
+			val := p.Value
+			if p.Dollar {
+				val = decodeANSIC(val)
+			}
+			val = w.restore(val)
+			appendLiteral(val, false, nil)
+		case *syntax.DblQuoted:
+			hasCur = true
+			w.resolveDblQuoted(p, &cur, depth)
+		case *syntax.ParamExp:
+			w.walkParamExpNested(p, depth)
+			if isSimpleParam(p, "IFS") {
+				// Unquoted $IFS / ${IFS} acts as a word separator.
+				flushGroup()
+				continue
+			}
+			text, dyn, extra := w.evalParamExp(p)
+			appendLiteral(text, dyn, extra)
+		case *syntax.CmdSubst:
+			if lit, ok := w.resolveSimpleCmdSubst(p, depth); ok {
+				appendLiteral(lit, false, nil)
+			} else {
+				w.walkCmdSubst(p, depth)
+				appendLiteral(w.restore(printSyntaxNode(p)), true, nil)
+			}
+		case *syntax.ProcSubst:
+			w.walkProcSubst(p, depth)
+			hasCur = true
+			for i := range cur {
+				cur[i].val += w.restore(printSyntaxNode(p))
+				cur[i].dynamic = true
+				cur[i].procSubst = true
+			}
+		case *syntax.ArithmExp:
+			w.walkArithm(p.X, depth)
+			appendLiteral(w.restore(printSyntaxNode(p)), true, nil)
+		case *syntax.ExtGlob:
+			appendLiteral(w.restore(printSyntaxNode(p)), true, nil)
+			for i := range cur {
+				cur[i].glob = true
+			}
+		case *syntax.BraceExp:
+			hasCur = true
+			cur = w.expandBracePart(cur, p, depth)
+		default:
+			appendLiteral(w.restore(printSyntaxNode(p)), true, nil)
+		}
+	}
+	flushGroup()
+
+	var out []cwWordVal
+	for _, g := range groups {
+		out = append(out, g...)
+	}
+	// A word consisting solely of "$@" or "$*" with no surrounding literal text
+	// expands to unknown positional arguments; mark it dynamic so it fails closed
+	// if passed as a target or command.
+	if len(out) == 1 && out[0].val == "" && wordHasOnlyPositionalParam(word) {
+		out[0].dynamic = true
+	}
+	return out
+}
+
+func wordHasOnlyPositionalParam(word *syntax.Word) bool {
+	if len(word.Parts) != 1 {
+		return false
+	}
+	switch p := word.Parts[0].(type) {
+	case *syntax.ParamExp:
+		return isSimpleParam(p, "@") || isSimpleParam(p, "*")
+	case *syntax.DblQuoted:
+		if len(p.Parts) == 1 {
+			if pe, ok := p.Parts[0].(*syntax.ParamExp); ok {
+				return isSimpleParam(pe, "@") || isSimpleParam(pe, "*")
+			}
+		}
+	}
+	return false
+}
+
+func (w *cwWalker) resolveDblQuoted(dq *syntax.DblQuoted, cur *[]cwWordVal, depth int) {
+	parts := dq.Parts
+	if reword := w.reparseSplitDollarParts(parts, false); reword != nil && len(reword.Parts) == 1 {
+		if rdq, ok := reword.Parts[0].(*syntax.DblQuoted); ok {
+			parts = rdq.Parts
+		}
+	}
+	appendTo := func(text string, dyn bool, extra []string) {
+		for i := range *cur {
+			(*cur)[i].val += text
+			if dyn {
+				(*cur)[i].dynamic = true
+			}
+			if len(extra) > 0 {
+				(*cur)[i].possibleVals = append((*cur)[i].possibleVals, extra...)
+			}
+		}
+	}
+	for _, part := range parts {
+		switch p := part.(type) {
+		case *syntax.Lit:
+			appendTo(w.restore(unescapeDoubleQuotedLit(p.Value)), false, nil)
+		case *syntax.ParamExp:
+			w.walkParamExpNested(p, depth)
+			text, dyn, extra := w.evalParamExp(p)
+			appendTo(text, dyn, extra)
+		case *syntax.CmdSubst:
+			if lit, ok := w.resolveSimpleCmdSubst(p, depth); ok {
+				appendTo(lit, false, nil)
+			} else {
+				w.walkCmdSubst(p, depth)
+				appendTo(w.restore(printSyntaxNode(p)), true, nil)
+			}
+		case *syntax.ArithmExp:
+			w.walkArithm(p.X, depth)
+			appendTo(w.restore(printSyntaxNode(p)), true, nil)
+		default:
+			w.walkWordPartSubsts(p, depth)
+			appendTo(w.restore(printSyntaxNode(p)), true, nil)
+		}
+	}
+}
+
+func (w *cwWalker) expandBracePart(cur []cwWordVal, be *syntax.BraceExp, depth int) []cwWordVal {
+	var alts []cwWordVal
+	if be.Sequence {
+		seq, ok := expandBraceSequence(be.Elems)
+		if !ok {
+			w.partial = true
+			for i := range cur {
+				cur[i].val += w.restore(printSyntaxNode(be))
+				cur[i].dynamic = true
+			}
+			return cur
+		}
+		for _, s := range seq {
+			alts = append(alts, cwWordVal{val: s})
+		}
+	} else {
+		for _, elem := range be.Elems {
+			resolved := w.resolveWord(elem, depth)
+			if len(resolved) == 0 {
+				alts = append(alts, cwWordVal{})
+			} else {
+				alts = append(alts, resolved...)
+			}
+		}
+	}
+	if len(cur)*len(alts) > maxCommandBraceExpansions {
+		w.partial = true
+		for i := range cur {
+			cur[i].dynamic = true
+		}
+		return cur
+	}
+	next := make([]cwWordVal, 0, len(cur)*len(alts))
+	for _, base := range cur {
+		for _, alt := range alts {
+			combined := cwWordVal{
+				val:       base.val + alt.val,
+				dynamic:   base.dynamic || alt.dynamic,
+				procSubst: base.procSubst || alt.procSubst,
+			}
+			if len(base.possibleVals) > 0 || len(alt.possibleVals) > 0 {
+				combined.possibleVals = append(append([]string(nil), base.possibleVals...), alt.possibleVals...)
+			}
+			next = append(next, combined)
+		}
+	}
+	return next
+}
+
+func expandBraceSequence(elems []*syntax.Word) ([]string, bool) {
+	if len(elems) < 2 || len(elems) > 3 {
+		return nil, false
+	}
+	startStr, endStr := elems[0].Lit(), elems[1].Lit()
+	if startStr == "" || endStr == "" {
+		return nil, false
+	}
+	step := 1
+	if len(elems) == 3 {
+		s, err := strconv.Atoi(elems[2].Lit())
+		if err != nil || s == 0 {
+			return nil, false
+		}
+		if s < 0 {
+			s = -s
+		}
+		step = s
+	}
+	if a, errA := strconv.Atoi(startStr); errA == nil {
+		if b, errB := strconv.Atoi(endStr); errB == nil {
+			dir := step
+			if a > b {
+				dir = -step
+			}
+			var out []string
+			for x := a; ; x += dir {
+				out = append(out, strconv.Itoa(x))
+				if len(out) > maxCommandBraceExpansions {
+					return nil, false
+				}
+				if (dir > 0 && x+dir > b) || (dir < 0 && x+dir < b) {
+					break
+				}
+			}
+			return out, true
+		}
+	}
+	if len(startStr) == 1 && len(endStr) == 1 {
+		a, b := startStr[0], endStr[0]
+		if (a >= 'a' && a <= 'z' && b >= 'a' && b <= 'z') || (a >= 'A' && a <= 'Z' && b >= 'A' && b <= 'Z') {
+			rdir := rune(step)
+			if a > b {
+				rdir = -rune(step)
+			}
+			var out []string
+			for x := rune(a); ; x += rdir {
+				out = append(out, string(x))
+				if len(out) > maxCommandBraceExpansions {
+					return nil, false
+				}
+				if (rdir > 0 && x+rdir > rune(b)) || (rdir < 0 && x+rdir < rune(b)) {
+					break
+				}
+			}
+			return out, true
+		}
+	}
+	return nil, false
+}
+
+func isSimpleParam(pe *syntax.ParamExp, name string) bool {
+	return pe != nil &&
+		pe.Param != nil && pe.Param.Value == name &&
+		!pe.Excl && !pe.Length && !pe.Width && !pe.IsSet &&
+		pe.Index == nil && pe.Slice == nil && pe.Repl == nil && pe.Exp == nil && pe.Names == 0 && pe.NestedParam == nil
+}
+
+func isHomeSlash(pe *syntax.ParamExp) bool {
+	if pe == nil || pe.Param == nil || pe.Param.Value != "HOME" || pe.Slice == nil {
+		return false
+	}
+	off, ok1 := pe.Slice.Offset.(*syntax.Word)
+	ln, ok2 := pe.Slice.Length.(*syntax.Word)
+	return ok1 && ok2 && off.Lit() == "0" && ln.Lit() == "1"
+}
+
+func (w *cwWalker) evalParamExp(pe *syntax.ParamExp) (text string, dynamic bool, extra []string) {
+	switch {
+	case isSimpleParam(pe, "HOME"):
+		return "$HOME", false, nil
+	case isHomeSlash(pe):
+		return "/", false, nil
+	case isSimpleParam(pe, "@") || isSimpleParam(pe, "*"):
+		if known := w.vars["@"]; len(known) > 0 {
+			// Positional parameters the text set with `set --`.
+			return w.restore(printSyntaxNode(pe)), true, known
+		}
+		// Empty positional parameter (e.g. "r$@m" -> "rm"). A standalone "$@"
+		// word is still marked dynamic by resolveWord.
+		return "", false, nil
+	}
+	if pe.Param != nil {
+		if known := w.vars[pe.Param.Value]; len(known) > 0 {
+			extra = append(extra, known...)
+		}
+		if isAllDigits(pe.Param.Value) {
+			// shift and set inside functions move values between positions,
+			// so any value set assigned may reach any $N.
+			extra = append(extra, w.vars["@"]...)
+		}
+	}
+	if pe.Exp != nil && pe.Exp.Word != nil {
+		// Surface static fallback text (e.g. ${TARGET:-.envrc}) as a possible
+		// target without walking substitutions twice (already walked in
+		// walkParamExpNested).
+		if lit := staticWordText(pe.Exp.Word, w.sentinel); lit != "" {
+			extra = append(extra, lit)
+		}
+	}
+	return w.restore(printSyntaxNode(pe)), true, extra
+}
+
+// staticWordText extracts literal text from word if it contains only literal
+// and quoted literal parts (no substitutions).
+func staticWordText(word *syntax.Word, sentinel rune) string {
+	if word == nil {
+		return ""
+	}
+	var b strings.Builder
+	for _, part := range word.Parts {
+		switch p := part.(type) {
+		case *syntax.Lit:
+			v, _ := unescapeUnquotedLit(p.Value)
+			b.WriteString(restoreCR(v, sentinel))
+		case *syntax.SglQuoted:
+			v := p.Value
+			if p.Dollar {
+				v = decodeANSIC(v)
+			}
+			b.WriteString(restoreCR(v, sentinel))
+		case *syntax.DblQuoted:
+			for _, dp := range p.Parts {
+				lit, ok := dp.(*syntax.Lit)
+				if !ok {
+					return ""
+				}
+				b.WriteString(restoreCR(unescapeDoubleQuotedLit(lit.Value), sentinel))
+			}
+		default:
+			return ""
+		}
+	}
+	return b.String()
+}
+
+// resolveSimpleCmdSubst resolves trivial single-statement literal echo/printf
+// substitutions such as $(echo cp) or $(printf cp) without losing side effects.
+func (w *cwWalker) resolveSimpleCmdSubst(cs *syntax.CmdSubst, depth int) (string, bool) {
+	if depth >= maxCommandWriteDepth || len(cs.Stmts) != 1 {
+		return "", false
+	}
+	stmt := cs.Stmts[0]
+	if len(stmt.Redirs) > 0 || stmt.Negated || stmt.Background {
+		return "", false
+	}
+	ce, ok := stmt.Cmd.(*syntax.CallExpr)
+	if !ok || len(ce.Assigns) > 0 || len(ce.Args) == 0 {
+		return "", false
+	}
+	// Only resolve when every word is purely static (no nested dynamic parts
+	// or substitutions that need full walking).
+	args := make([]string, 0, len(ce.Args))
+	for _, word := range ce.Args {
+		if !isPurelyStaticWord(word) {
+			return "", false
+		}
+		args = append(args, staticWordText(word, w.sentinel))
+	}
+	name := cwCommandName(args[0])
+	if w.funcs[name] || w.aliases[name] {
+		return "", false
+	}
+	rest := args[1:]
+	switch name {
+	case "echo":
+		for len(rest) > 0 && strings.HasPrefix(rest[0], "-") && len(rest[0]) > 1 && strings.Trim(rest[0][1:], "nE") == "" {
+			rest = rest[1:]
+		}
+		if len(rest) > 0 && strings.HasPrefix(rest[0], "-") && strings.ContainsRune(rest[0], 'e') {
+			return "", false
+		}
+		return strings.Join(rest, " "), true
+	case "printf":
+		if len(rest) > 0 && rest[0] == "--" {
+			rest = rest[1:]
+		}
+		if len(rest) == 0 {
+			return "", true
+		}
+		if len(rest) == 1 && !strings.ContainsAny(rest[0], "%\\") {
+			return rest[0], true
+		}
+		if len(rest) >= 2 && !strings.ContainsRune(rest[0], '\\') {
+			return evalSimplePrintf(rest[0], rest[1:])
+		}
+	}
+	return "", false
+}
+
+func isPurelyStaticWord(word *syntax.Word) bool {
+	if word == nil {
+		return false
+	}
+	for _, part := range word.Parts {
+		switch p := part.(type) {
+		case *syntax.Lit, *syntax.SglQuoted:
+		case *syntax.DblQuoted:
+			for _, dp := range p.Parts {
+				if _, ok := dp.(*syntax.Lit); !ok {
+					return false
+				}
+			}
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+func evalSimplePrintf(format string, args []string) (string, bool) {
+	var b strings.Builder
+	argIdx := 0
+	for i := 0; i < len(format); i++ {
+		if format[i] != '%' {
+			b.WriteByte(format[i])
+			continue
+		}
+		if i+1 >= len(format) {
+			return "", false
+		}
+		i++
+		switch format[i] {
+		case '%':
+			b.WriteByte('%')
+		case 's':
+			if argIdx < len(args) {
+				b.WriteString(args[argIdx])
+				argIdx++
+			}
+		default:
+			return "", false
+		}
+	}
+	if argIdx != len(args) {
+		return "", false
+	}
+	return b.String(), true
+}
+
+// unescapeUnquotedLit decodes bash backslash escapes in an unquoted *syntax.Lit
+// and reports whether an unescaped glob metacharacter (*, ?, or [...]) appears.
+func unescapeUnquotedLit(s string) (val string, hasGlob bool) {
+	var b strings.Builder
+	b.Grow(len(s))
+	sawOpenBracket := false
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c == '\\' && i+1 < len(s) {
+			i++
+			b.WriteByte(s[i])
+			continue
+		}
+		switch c {
+		case '*', '?':
+			hasGlob = true
+		case '[':
+			sawOpenBracket = true
+		case ']':
+			if sawOpenBracket {
+				hasGlob = true
+			}
+		}
+		b.WriteByte(c)
+	}
+	return b.String(), hasGlob
+}
+
+// unescapeDoubleQuotedLit decodes bash backslash escapes inside double quotes:
+// only $, `, ", and \ are unescaped; other backslashes stay literal.
+func unescapeDoubleQuotedLit(s string) string {
+	if !strings.ContainsRune(s, '\\') {
+		return s
+	}
+	var b strings.Builder
+	b.Grow(len(s))
+	for i := 0; i < len(s); i++ {
+		if s[i] == '\\' && i+1 < len(s) && strings.IndexByte("$`\"\\", s[i+1]) >= 0 {
+			i++
+			b.WriteByte(s[i])
+			continue
+		}
+		b.WriteByte(s[i])
+	}
+	return b.String()
+}
+
+// decodeANSIC decodes bash $'...' ANSI-C escape sequences.
+func decodeANSIC(s string) string {
+	if !strings.ContainsRune(s, '\\') {
+		return s
+	}
+	var b strings.Builder
+	b.Grow(len(s))
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c != '\\' || i+1 >= len(s) {
+			b.WriteByte(c)
+			continue
+		}
+		i++
+		switch s[i] {
+		case 'a':
+			b.WriteByte('\a')
+		case 'b':
+			b.WriteByte('\b')
+		case 'e', 'E':
+			b.WriteByte(0x1b)
+		case 'f':
+			b.WriteByte('\f')
+		case 'n':
+			b.WriteByte('\n')
+		case 'r':
+			b.WriteByte('\r')
+		case 't':
+			b.WriteByte('\t')
+		case 'v':
+			b.WriteByte('\v')
+		case '\'', '"', '\\', '?':
+			b.WriteByte(s[i])
+		case 'x':
+			end := i + 1
+			for end < len(s) && end < i+3 && isHexDigit(s[end]) {
+				end++
+			}
+			if end > i+1 {
+				if v, err := strconv.ParseUint(s[i+1:end], 16, 8); err == nil {
+					b.WriteByte(byte(v))
+					i = end - 1
+					continue
+				}
+			}
+			b.WriteString(`\x`)
+		case 'u', 'U':
+			maxDigits := 4
+			if s[i] == 'U' {
+				maxDigits = 8
+			}
+			end := i + 1
+			for end < len(s) && end < i+1+maxDigits && isHexDigit(s[end]) {
+				end++
+			}
+			if end > i+1 {
+				if v, err := strconv.ParseInt(s[i+1:end], 16, 32); err == nil && v >= 0 && v <= 0x10FFFF {
+					b.WriteRune(rune(v))
+					i = end - 1
+					continue
+				}
+			}
+			b.WriteByte('\\')
+			b.WriteByte(s[i])
+		case '0', '1', '2', '3', '4', '5', '6', '7':
+			end := i
+			for end < len(s) && end < i+3 && s[end] >= '0' && s[end] <= '7' {
+				end++
+			}
+			if v, err := strconv.ParseUint(s[i:end], 8, 8); err == nil {
+				b.WriteByte(byte(v))
+				i = end - 1
+			}
+		default:
+			b.WriteByte('\\')
+			b.WriteByte(s[i])
+		}
+	}
+	return b.String()
+}
+
+func isHexDigit(c byte) bool {
+	return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
+}
+
+func isAllDigits(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+// cwCommandName is the utility a command word runs: its base name, without a
+// leading backslash that suppresses alias expansion, in lower case.
+func cwCommandName(word string) string {
+	// Lower case: a case-insensitive file system runs CP as cp.
+	return strings.ToLower(path.Base(strings.TrimPrefix(word, `\`)))
+}
+
+func isAssignment(word string) bool {
+	eq := strings.IndexByte(word, '=')
+	if eq <= 0 {
+		return false
+	}
+	name := strings.TrimSuffix(word[:eq], "+")
+	for i := 0; i < len(name); i++ {
+		c := name[i]
+		if c != '_' && (c < 'A' || c > 'Z') && (c < 'a' || c > 'z') && (i == 0 || c < '0' || c > '9') {
+			return false
+		}
+	}
+	return name != ""
+}
+
+// command reads one simple command's words from synthetic/unwrapped slices.
+func (w *cwWalker) command(words []string, depth int) {
+	wrapped := make([]cwWordVal, len(words))
+	for i, s := range words {
+		wrapped[i] = cwWordVal{val: s}
+	}
+	w.commandWordsWithPipe(wrapped, nil, depth)
+}
+
+func (w *cwWalker) commandWordsWithPipe(wordVals, pipedFrom []cwWordVal, depth int) {
+	if depth > maxCommandWriteDepth {
+		w.unreadable(strings.Join(cwWordStrings(wordVals), " "))
+		return
+	}
+	savedCwd := w.cwd
+	keepCwd := false
+	defer func() {
+		if !keepCwd {
+			w.cwd = savedCwd
+		}
+	}()
+
+	pipedStrs := cwWordStrings(pipedFrom)
+	for len(wordVals) > 0 {
+		if isAssignment(wordVals[0].val) {
+			w.noteHomeAssignment(wordVals[0].val)
+			_, value, _ := strings.Cut(wordVals[0].val, "=")
+			w.possibly(value)
+			w.scriptWords(value)
+			if wordVals[0].dynamic {
+				w.recordDynamicWord(wordVals[0])
+			}
+			wordVals = wordVals[1:]
+			continue
+		}
+		// Dynamic command name cannot be statically dispatched: fail closed.
+		if wordVals[0].dynamic {
+			w.recordDynamicWord(wordVals[0])
+			w.unknownWords(wordVals[1:])
+			return
+		}
+		// Check alias/function shadowing before unwrapping wrappers.
+		rawBase := path.Base(strings.TrimPrefix(wordVals[0].val, `\`))
+		name := cwCommandName(wordVals[0].val)
+		if !strings.HasPrefix(wordVals[0].val, `\`) && !strings.ContainsRune(wordVals[0].val, '/') {
+			if body, ok := w.aliasBodies[rawBase]; ok {
+				restStrs := cwWordStrings(wordVals[1:])
+				if body != "" && depth < maxCommandWriteDepth {
+					expanded := body
+					if len(restStrs) > 0 {
+						expanded += " " + strings.Join(quoteArgsForRescan(restStrs), " ")
+					}
+					w.script(expanded, depth+1)
+				}
+				w.unknownWords(wordVals[1:])
+				return
+			}
+			if w.funcs[rawBase] || w.funcs[name] {
+				w.partial = true
+				w.unknownWords(wordVals[1:])
+				return
+			}
+		}
+
+		next, done := w.unwrapWords(wordVals, pipedStrs, depth)
+		if done {
+			return
+		}
+		if next == nil {
+			break
+		}
+		wordVals = next
+	}
+	if len(wordVals) == 0 {
+		return
+	}
+	if wordVals[0].dynamic {
+		w.recordDynamicWord(wordVals[0])
+		w.unknownWords(wordVals[1:])
+		return
+	}
+
+	name := cwCommandName(wordVals[0].val)
+	argVals := wordVals[1:]
+	args := cwWordStrings(argVals)
+
+	if strings.ContainsAny(name, "\r\n") {
+		// The basename is not a known utility; its operands may still be targets.
+		w.unknownWords(argVals)
+		return
+	}
+
+	// Dispatch folded confusable spellings of non-ASCII command names (e.g.
+	// Cyrillic "сp" -> "cp", "mв" -> "mv") in addition to the raw name.
+	if hasNonASCII(name) {
+		dispatched := false
+		for _, folded := range foldedWordSpellings(name) {
+			fn := strings.ToLower(folded)
+			if fn != name && isKnownNonReadOnlyCommand(fn) {
+				foldedWords := append([]cwWordVal{{val: fn}}, argVals...)
+				w.commandWordsWithPipe(foldedWords, pipedFrom, depth+1)
+				dispatched = true
+			}
+		}
+		if dispatched {
+			return
+		}
+	}
+
+	if w.dispatchCommand(name, wordVals, argVals, args, depth, &keepCwd) {
+		return
+	}
+	w.unknownWords(argVals)
+}
+
+func quoteArgsForRescan(args []string) []string {
+	out := make([]string, len(args))
+	for i, a := range args {
+		if q, err := syntax.Quote(a, syntax.LangBash); err == nil {
+			out[i] = q
+		} else {
+			out[i] = "'" + strings.ReplaceAll(a, "'", `'\''`) + "'"
+		}
+	}
+	return out
+}
+
+// setPositionalArgs returns the words `set` assigns to the positional
+// parameters: those after --, or from the first word that is not an option.
+func setPositionalArgs(args []cwWordVal) []cwWordVal {
+	for i := 0; i < len(args); i++ {
+		a := args[i].val
+		switch {
+		case a == "--" || a == "-":
+			return args[i+1:]
+		case len(a) > 1 && (a[0] == '-' || a[0] == '+'):
+			if strings.ContainsRune(a[1:], 'o') {
+				i++
+			}
+		default:
+			return args[i:]
+		}
+	}
+	return nil
+}
+
+func isKnownNonReadOnlyCommand(name string) bool {
+	switch name {
+	case "cp", "mv", "install", "ln", "link", "rm", "rmdir", "unlink", "shred", "mkfifo", "mknod",
+		"touch", "truncate", "chattr", "setfacl", "chmod", "chown", "chgrp", "tee", "sponge", "dd",
+		"sed", "perl", "ruby", "awk", "gawk", "mawk", "nawk", "yq", "sort", "uniq", "patch",
+		"rsync", "scp", "curl", "wget", "tar", "bsdtar", "gtar", "unzip", "git", "less", "more",
+		"tree", "iconv", "base64", "base32", "basenc", "xxd", "history", "ed", "ex",
+		"sudo", "doas", "env", "sh", "bash", "zsh", "dash", "ksh", "mksh", "ash", "fish", "eval",
+		"xargs", "flock", "strace", "ltrace", "watch", "su", "runuser", "timeout", "time", "nice", "ip":
+		return true
+	}
+	return false
+}
+
+func (w *cwWalker) dispatchCommand(name string, wordVals, argVals []cwWordVal, args []string, depth int, keepCwd *bool) bool {
+	switch name {
+	case "set":
+		// set -- a b (or set a b) assigns the positional parameters that
+		// $@, $* and $1... later read.
+		positional := setPositionalArgs(argVals)
+		for i, v := range positional {
+			w.recordVar("@", v.val)
+			w.recordVar(strconv.Itoa(i+1), v.val)
+			if v.dynamic {
+				w.recordDynamicWord(v)
+			}
+		}
+		if len(positional) > maxRecordedVarValues {
+			// Values past the record cap are not followed through $@ and
+			// $N; read every one as a possible target instead.
+			w.partial = true
+			for _, v := range positional {
+				w.possibly(v.val)
+			}
+		}
+		return true
+	case "cd", "pushd":
+		if cwAnyDynamic(argVals) {
+			// Dynamic directory change means subsequent relative paths are unknown.
+			w.partial = true
+			w.cwd = ""
+		} else {
+			w.changeDir(args)
+		}
+		*keepCwd = true
+		return true
+	case "alias":
+		w.handleAlias(argVals, depth)
+		return true
+	case "source", ".":
+		// Shell sourcing executes commands from the named file that the command
+		// text does not show; never treat it as read-only.
+		w.partial = true
+		w.opaqueTargets = true
+		w.unknownWords(argVals)
+		return true
+	case "cp", "mv", "install", "ln", "link":
+		w.copyLike(name, args)
+		w.markDynamicWriterArgs(argVals)
+		return true
+	case "mkdir":
+		// An empty directory holds no content; a later write into it is
+		// read on its own.
+		return true
+	case "rm", "rmdir", "unlink", "shred", "mkfifo", "mknod", "touch", "truncate", "chattr", "setfacl":
+		w.allOperands(name, args)
+		w.markDynamicWriterArgs(argVals)
+		return true
+	case "chmod", "chown", "chgrp":
+		w.modeLike(name, args)
+		w.markDynamicWriterArgs(argVals)
+		return true
+	case "tee", "sponge":
+		w.operandsAfterOptions(args, "", nil)
+		w.markDynamicWriterArgs(argVals)
+		return true
+	case "dd":
+		for i, a := range args {
+			if v, ok := strings.CutPrefix(a, "of="); ok {
+				if argVals[i].dynamic {
+					w.recordDynamicWord(argVals[i])
+				} else {
+					w.write(v)
+				}
+			} else if argVals[i].dynamic {
+				// Dynamic operand could expand to of=...
+				w.recordDynamicWord(argVals[i])
+			}
+		}
+		return true
+	case "sed":
+		w.sed(args)
+		w.markDynamicWriterArgs(argVals)
+		return true
+	case "perl", "ruby":
+		w.perlLike(args)
+		w.markDynamicWriterArgs(argVals)
+		return true
+	case "awk", "gawk", "mawk", "nawk":
+		w.awk(args)
+		w.markDynamicWriterArgs(argVals)
+		return true
+	case "yq":
+		w.yq(args)
+		w.markDynamicWriterArgs(argVals)
+		return true
+	case "sort":
+		w.optionTarget(args, "o", []string{"output"}, "kSTt", []string{"key", "field-separator", "temporary-directory", "buffer-size", "parallel", "batch-size", "compress-program", "files0-from", "random-source", "sort"})
+		if cwAnyDynamic(argVals) && hasOption(mustReadOptions(args, "okSTt", []string{"output", "key", "field-separator", "temporary-directory", "buffer-size", "parallel", "batch-size", "compress-program", "files0-from", "random-source", "sort"}), "o", "output") {
+			w.markDynamicWriterArgs(argVals)
+		}
+		return true
+	case "uniq":
+		ops := plainOperands(args, "fsw", []string{"skip-fields", "skip-chars", "check-chars"})
+		if len(ops) >= 2 {
+			w.write(ops[1])
+			w.markDynamicWriterArgs(argVals)
+		}
+		return true
+	case "patch":
+		w.patch(args)
+		w.markDynamicWriterArgs(argVals)
+		return true
+	case "rsync", "scp":
+		w.remoteCopy(name, args)
+		w.markDynamicWriterArgs(argVals)
+		return true
+	case "curl":
+		w.curl(args)
+		if cwAnyDynamic(argVals) {
+			w.markDynamicWriterArgs(argVals)
+		}
+		return true
+	case "wget":
+		w.wget(args)
+		if cwAnyDynamic(argVals) {
+			w.markDynamicWriterArgs(argVals)
+		}
+		return true
+	case "tar", "bsdtar", "gtar":
+		w.tar(args)
+		if cwAnyDynamic(argVals) {
+			w.markDynamicWriterArgs(argVals)
+		}
+		return true
+	case "unzip":
+		w.unzip(args)
+		if cwAnyDynamic(argVals) {
+			w.markDynamicWriterArgs(argVals)
+		}
+		return true
+	case "git":
+		w.gitWords(wordVals, depth)
+		return true
+	case "less", "more":
+		w.optionTarget(args, "o", []string{"log-file", "LOG-FILE"}, "OxbhjpPtTyz#", []string{"pattern", "tag", "tag-file", "tabs", "shift", "window", "prompt", "rscroll", "lesskey-file", "lesskey-src"})
+		w.optionTarget(args, "O", nil, "oxbhjpPtTyz#", nil)
+		return true
+	case "tree":
+		w.optionTarget(args, "o", nil, "LPIH", []string{"filelimit", "timefmt", "charset", "sort", "fromfile"})
+		return true
+	case "iconv":
+		w.optionTarget(args, "o", []string{"output"}, "ft", []string{"from-code", "to-code"})
+		return true
+	case "base64", "base32", "basenc":
+		w.optionTarget(args, "o", []string{"output"}, "iwb", []string{"input", "wrap", "break"})
+		return true
+	case "xxd":
+		w.xxd(args)
+		if cwAnyDynamic(argVals) {
+			w.markDynamicWriterArgs(argVals)
+		}
+		return true
+	case "history":
+		for _, a := range args {
+			if strings.HasPrefix(a, "-") && strings.ContainsAny(a, "wa") {
+				if ops := plainOperands(args, "d", nil); len(ops) > 0 {
+					w.write(ops[0])
+				} else {
+					w.write("~/.bash_history")
+				}
+				break
+			}
+		}
+		return true
+	case "rg", "ag", "ack", "bat", "batcat", "file", "tput", "hostname", "date", "kill", "ps", "pgrep", "lsof", "ss", "netstat", "ip", "ifconfig", "dig", "host", "nslookup", "ping", "uptime", "free", "top", "htop", "whereis", "hash", "clear", "pr", "exa", "eza", "lsd":
+		// Readers with a few options that run a command or write a file
+		// (rg --pre / --hostname-bin, ag/ack/bat --pager, bat
+		// --generate-config-file and cache, file -C). Readers without an
+		// audited option table treat any option as potentially effectful.
+		if readerOnlyArgs(name, args) && !cwAnyDynamic(argVals) {
+			return true
+		}
+		w.unknownWords(argVals)
+		return true
+	case "ed", "ex":
+		w.operandsAfterOptions(args, "", nil)
+		w.markDynamicWriterArgs(argVals)
+		return true
+	case "vi", "vim", "nvim", "nano", "emacs", "code", "python", "python2", "python3", "node", "nodejs", "deno", "bun", "php", "lua", "osascript", "pwsh", "make", "npm", "npx", "pnpm", "yarn", "go", "cargo", "docker", "podman", "kubectl", "ssh", "crontab", "systemctl", "launchctl":
+		w.unknownWords(argVals)
+		if w.stdin != nil {
+			// A program read from a heredoc or here-string: the paths it
+			// names are possible targets, as with python -c.
+			w.scriptWords(w.stdin.text)
+		}
+		return true
+	default:
+		if readOnlyUtilities[name] {
+			if name == "find" {
+				w.find(args, depth)
+			}
+			return true
+		}
+		return false
+	}
+}
+
+func (w *cwWalker) markDynamicWriterArgs(argVals []cwWordVal) {
+	for _, a := range argVals {
+		if a.dynamic && !a.procSubst {
+			w.recordDynamicWord(a)
+		}
+	}
+}
+
+func mustReadOptions(args []string, shortValues string, longValues []string) []cwOption {
+	opts, _ := readOptions(args, shortValues, longValues)
+	return opts
+}
+
+func (w *cwWalker) handleAlias(argVals []cwWordVal, depth int) {
+	if w.aliases == nil {
+		w.aliases = make(map[string]bool)
+	}
+	if w.aliasBodies == nil {
+		w.aliasBodies = make(map[string]string)
+	}
+	for _, av := range argVals {
+		if av.dynamic {
+			w.recordDynamicWord(av)
+			continue
+		}
+		a := av.val
+		if a == "-p" || a == "--" {
+			continue
+		}
+		k, v, ok := strings.Cut(a, "=")
+		if !ok {
+			continue
+		}
+		w.aliases[k] = true
+		w.aliases[cwCommandName(k)] = true
+		w.aliasBodies[k] = v
+		if v != "" {
+			saved := w.cwd
+			w.script(v, depth+1)
+			w.cwd = saved
+		}
+	}
+}
+
+// readOnlyUtilities name no file they write. Output redirections still do.
+var readOnlyUtilities = func() map[string]bool {
+	m := make(map[string]bool)
+	// Only utilities with no option that writes a file or runs a command.
+	// Readers that have such an option (less -o, tree -o, xxd -r, iconv -o,
+	// base64 -o, rg --pre/--hostname-bin, history -w, file -C) have their own
+	// handlers. `source`, `.`, and `alias` are intentionally excluded.
+	for _, n := range strings.Fields(`cat head tail grep egrep fgrep ls stat wc diff cmp comm
+		sha1sum sha224sum sha256sum sha384sum sha512sum md5sum b2sum cksum sum shasum jq test [ readlink realpath basename dirname du df
+		od hexdump strings nl cut tr column fold rev tac paste join fmt expand unexpand echo printf true false : pwd type which
+		whoami id uname printenv sleep wait popd export unset local declare typeset readonly set shift read
+		exit return jobs unalias getconf locale seq yes find`) {
+		m[n] = true
+	}
+	return m
+}()
+
+// readerEffectOptions are the options of mostly-reading utilities that run
+// a command or write a file.
+var readerEffectOptions = map[string][]string{
+	"rg":     {"--pre", "--hostname-bin"},
+	"ag":     {"--pager"},
+	"ack":    {"--pager", "--create-ackrc"},
+	"bat":    {"--pager", "--generate-config-file", "--config-file"},
+	"batcat": {"--pager", "--generate-config-file", "--config-file"},
+	"file":   {"-C", "--compile"},
+}
+
+// readerOnlyArgs reports that a mostly-reading utility was given none of
+// its options that run a command or write a file. Utilities without an
+// audited table entry treat any option as potentially effectful.
+func readerOnlyArgs(name string, args []string) bool {
+	effects, hasTable := readerEffectOptions[name]
+	if !hasTable {
+		for _, a := range args {
+			if a == "--" {
+				return true
+			}
+			if strings.HasPrefix(a, "-") && len(a) > 1 {
+				return false
+			}
+		}
+		return true
+	}
+	for i, a := range args {
+		if a == "--" {
+			return true
+		}
+		if (name == "bat" || name == "batcat") && i == 0 && a == "cache" {
+			return false
+		}
+		if strings.HasPrefix(a, "--") && len(a) > 2 {
+			optName, _, _ := strings.Cut(a[2:], "=")
+			if optName != "" {
+				for _, e := range effects {
+					if strings.HasPrefix(e, "--") && strings.HasPrefix(e[2:], optName) {
+						return false
+					}
+				}
+			}
+			continue
+		}
+		for _, e := range effects {
+			if a == e || strings.HasPrefix(a, e+"=") {
+				return false
+			}
+			// A short effect letter inside a cluster (file -bC).
+			if len(e) == 2 && strings.HasPrefix(a, "-") && !strings.HasPrefix(a, "--") && strings.ContainsRune(a[1:], rune(e[1])) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// xxdTakesNextArg matches Vim's xxd.c option parsing: single or double dashes
+// are stripped, single-letter valued options (-c, -g, -l, -s, -n, -o, -R) take
+// the next word when written alone, and long names (cols, groupsize, len,
+// seek, name, offset) match by strncmp prefix.
+func xxdTakesNextArg(a string) bool {
+	if !strings.HasPrefix(a, "-") || a == "-" || a == "--" {
+		return false
+	}
+	pp := strings.TrimPrefix(a, "-")
+	pp = strings.TrimPrefix(pp, "-")
+	switch pp {
+	case "c", "g", "l", "s", "n", "o", "R":
+		return true
+	}
+	for _, prefix := range []string{"cols", "groupsize", "len", "seek", "name", "offset"} {
+		if strings.HasPrefix(pp, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
+// xxd writes its second operand; with -r it converts a dump back to bytes,
+// and without an output operand it writes standard output.
+func (w *cwWalker) xxd(args []string) {
+	var ops []string
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		switch {
+		case a == "--":
+			ops = append(ops, args[i+1:]...)
+			i = len(args)
+		case xxdTakesNextArg(a):
+			i++
+		case strings.HasPrefix(a, "-") && a != "-":
+		default:
+			// xxd stops option parsing at the first non-option operand.
+			ops = append(ops, args[i:]...)
+			i = len(args)
+		}
+	}
+	if len(ops) >= 2 {
+		w.write(ops[1])
+	}
+}
+
+// readLeadingOptions reads options before the first non-option operand (or
+// `--`), returning the parsed leading options and the remaining words.
+func readLeadingOptions(args []string, shortValues string, longValues []string) (opts []cwOption, rest []string) {
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		switch {
+		case a == "--":
+			return opts, args[i+1:]
+		case strings.HasPrefix(a, "--"):
+			name, value, hasValue := strings.Cut(a[2:], "=")
+			if full, ok := resolveLong(name, longValues); ok {
+				name = full
+				if !hasValue && i+1 < len(args) {
+					value = args[i+1]
+					i++
+				}
+			}
+			opts = append(opts, cwOption{name: name, value: value, long: true})
+		case strings.HasPrefix(a, "-") && len(a) > 1:
+			for j := 1; j < len(a); j++ {
+				c := a[j]
+				if strings.IndexByte(shortValues, c) >= 0 {
+					value := a[j+1:]
+					if value == "" && i+1 < len(args) {
+						value = args[i+1]
+						i++
+					}
+					opts = append(opts, cwOption{name: string(c), value: value})
+					break
+				}
+				opts = append(opts, cwOption{name: string(c)})
+			}
+		case isAssignment(a):
+		default:
+			return opts, args[i:]
+		}
+	}
+	return opts, nil
+}
+
+// pipedLiteralWords extracts literal text values emitted by `echo` or `printf`
+// in the preceding pipeline stage.
+// catPassesStdin reports a cat stage with no file operands, which copies its
+// standard input to the pipe unchanged.
+func catPassesStdin(words []cwWordVal) bool {
+	if len(words) == 0 || words[0].dynamic || cwCommandName(words[0].val) != "cat" {
+		return false
+	}
+	for _, a := range words[1:] {
+		if a.dynamic || !strings.HasPrefix(a.val, "-") {
+			return false
+		}
+	}
+	return true
+}
+
+func pipedLiteralWords(prev []string) ([]string, bool) {
+	for len(prev) > 0 && isAssignment(prev[0]) {
+		prev = prev[1:]
+	}
+	if len(prev) == 0 {
+		return nil, false
+	}
+	switch cwCommandName(prev[0]) {
+	case "echo":
+		args := prev[1:]
+		for len(args) > 0 && strings.HasPrefix(args[0], "-") && len(args[0]) > 1 && strings.Trim(args[0][1:], "neE") == "" {
+			args = args[1:]
+		}
+		return args, true
+	case "printf":
+		args := prev[1:]
+		if len(args) > 0 && args[0] == "--" {
+			args = args[1:]
+		}
+		if len(args) >= 2 && strings.Contains(args[0], "%") {
+			return args[1:], true
+		}
+		return args, true
+	}
+	return nil, false
+}
+
+// unwrapWords reads a command that runs the rest of its words as another
+// command, returning those words. done reports that the command was read in
+// full (a nested script). nil, false means wordVals[0] is not a wrapper.
+func (w *cwWalker) unwrapWords(wordVals []cwWordVal, pipedFrom []string, depth int) (next []cwWordVal, done bool) {
+	name := cwCommandName(wordVals[0].val)
+	argVals := wordVals[1:]
+	args := cwWordStrings(argVals)
+	// Wrappers such as sudo and env take NAME=value words that set HOME for
+	// the command they run; their option readers skip those words.
+	for _, a := range args {
+		if isAssignment(a) {
+			w.noteHomeAssignment(a)
+		}
+	}
+	sliceFrom := func(rest []string) []cwWordVal {
+		if len(rest) == 0 {
+			return nil
+		}
+		// Preserve dynamic flags for suffix slices of argVals when rest is a
+		// suffix of args.
+		offset := len(args) - len(rest)
+		if offset >= 0 && offset <= len(argVals) && slices.Equal(args[offset:], rest) {
+			return argVals[offset:]
+		}
+		out := make([]cwWordVal, len(rest))
+		for i, s := range rest {
+			out[i] = cwWordVal{val: s}
+		}
+		return out
+	}
+
+	switch name {
+	case "sudo", "doas":
+		opts, rest := readLeadingOptions(args, "ugChpDrtUTR", []string{"user", "group", "host", "prompt", "chdir", "chroot", "role", "type", "other-user", "close-from", "command-timeout"})
+		editMode := false
+		for _, o := range opts {
+			switch o.name {
+			case "D", "chdir":
+				w.cwd = joinDir(w.cwd, o.value)
+			case "e", "edit":
+				editMode = true
+			}
+		}
+		if editMode {
+			for _, op := range rest {
+				w.write(op)
+			}
+			w.markDynamicWriterArgs(argVals)
+			return nil, true
+		}
+		return sliceFrom(rest), false
+	case "env":
+		rest, fin := w.env(args, depth)
+		if fin {
+			w.markDynamicWriterArgs(argVals)
+			return nil, true
+		}
+		return sliceFrom(rest), false
+	case "nohup", "setsid", "builtin", "unbuffer", "chronic", "nocache", "catchsegv":
+		return sliceFrom(skipOptions(args, "", nil)), false
+	case "command":
+		opts, rest := readLeadingOptions(args, "", nil)
+		if hasOption(opts, "v", "V") {
+			return nil, true
+		}
+		return sliceFrom(rest), false
+	case "exec":
+		return sliceFrom(skipOptions(args, "a", nil)), false
+	case "nice":
+		return sliceFrom(skipOptions(args, "n", []string{"adjustment"})), false
+	case "ionice":
+		return sliceFrom(skipOptions(args, "cnpPu", []string{"class", "classdata", "pid", "pgid", "uid"})), false
+	case "stdbuf":
+		return sliceFrom(skipOptions(args, "ioe", []string{"input", "output", "error"})), false
+	case "timeout":
+		rest := skipOptions(args, "sk", []string{"signal", "kill-after"})
+		if len(rest) > 0 {
+			rest = rest[1:] // duration
+		}
+		return sliceFrom(rest), false
+	case "time":
+		opts, rest := readLeadingOptions(args, "fo", []string{"format", "output"})
+		for _, o := range opts {
+			if o.name == "o" || o.name == "output" {
+				w.write(o.value)
+			}
+		}
+		return sliceFrom(rest), false
+	case "ip":
+		return w.unwrapIP(argVals, args)
+	case "xargs":
+		rest, fin := w.xargs(args, pipedFrom, depth)
+		if fin {
+			w.markDynamicWriterArgs(argVals)
+			return nil, true
+		}
+		return sliceFrom(rest), false
+	case "flock":
+		rest, fin := w.flock(args, depth)
+		if fin {
+			w.markDynamicWriterArgs(argVals)
+			return nil, true
+		}
+		return sliceFrom(rest), false
+	case "strace", "ltrace":
+		opts, rest := readLeadingOptions(args, "oepPsSuEIabX", []string{"output"})
+		for _, o := range opts {
+			if o.name == "o" || o.name == "output" {
+				w.write(o.value)
+			}
+		}
+		return sliceFrom(rest), false
+	case "busybox":
+		return argVals, false
+	case "watch":
+		opts, rest := readLeadingOptions(args, "nqs", []string{"interval", "equexit", "shotsdir"})
+		for _, o := range opts {
+			if o.name == "s" || o.name == "shotsdir" {
+				w.writeTree(o.value)
+			}
+		}
+		if cwAnyDynamic(argVals) {
+			w.markDynamicWriterArgs(argVals)
+		}
+		w.script(strings.Join(rest, " "), depth+1)
+		return nil, true
+	case "eval":
+		if cwAnyDynamic(argVals) {
+			w.markDynamicWriterArgs(argVals)
+			for _, av := range argVals {
+				for _, pv := range av.possibleVals {
+					w.script(pv, depth+1)
+				}
+			}
+		}
+		w.script(strings.Join(args, " "), depth+1)
+		return nil, true
+	case "su", "runuser":
+		rest, fin := w.suLike(args, depth)
+		if fin {
+			w.markDynamicWriterArgs(argVals)
+			return nil, true
+		}
+		return sliceFrom(rest), false
+	case "sh", "bash", "zsh", "dash", "ksh", "mksh", "ash", "fish":
+		if script, extra, scriptIdx, ok := shellScriptArg(args); ok {
+			if scriptIdx >= 0 && scriptIdx < len(argVals) && argVals[scriptIdx].dynamic {
+				w.recordDynamicWord(argVals[scriptIdx])
+				for _, pv := range argVals[scriptIdx].possibleVals {
+					w.script(pv, depth+1)
+				}
+			}
+			w.script(script, depth+1)
+			if len(extra) > 0 {
+				// Positional arguments ($0, $1, ...) passed to sh -c may
+				// name targets referenced as "$1" inside the script.
+				w.unknown(extra)
+			}
+			return nil, true
+		}
+		if len(pipedFrom) > 0 && len(plainOperands(args, "oO", []string{"rcfile", "init-file"})) == 0 {
+			// Commands piped into a shell's standard input.
+			if literals, ok := pipedLiteralWords(pipedFrom); ok {
+				for _, lit := range literals {
+					w.script(lit, depth+1)
+				}
+			} else {
+				w.unknown(pipedFrom)
+			}
+			return nil, true
+		}
+		if w.stdin != nil && shellReadsStdin(args) {
+			// A shell reading its script from a heredoc or here-string.
+			w.script(w.stdin.text, depth+1)
+			w.unknownWords(argVals)
+			return nil, true
+		}
+		// A shell given a script file runs commands the text does not show.
+		w.partial = true
+		w.unknownWords(argVals)
+		return nil, true
+	}
+	return nil, false
+}
+
+// unwrapIP unwraps `ip [opts] netns exec <ns> <cmd...>` and
+// `ip [opts] -all netns exec <cmd...>`.
+func (w *cwWalker) unwrapIP(argVals []cwWordVal, args []string) ([]cwWordVal, bool) {
+	allNS := false
+	i := 0
+	for i < len(args) {
+		a := args[i]
+		if !strings.HasPrefix(a, "-") || a == "-" {
+			break
+		}
+		if a == "--" {
+			i++
+			break
+		}
+		opt := strings.TrimLeft(a, "-")
+		switch opt {
+		case "a", "all":
+			allNS = true
+			i++
+		case "n", "netns", "b", "batch", "f", "family", "rc", "rcvbuf", "l", "loops":
+			i += 2
+		default:
+			i++
+		}
+	}
+	if i+1 < len(args) && strings.HasPrefix("netns", args[i]) && len(args[i]) >= 3 &&
+		strings.HasPrefix("exec", args[i+1]) && len(args[i+1]) >= 1 {
+		cmdStart := i + 2
+		if !allNS {
+			cmdStart++ // skip namespace name
+		}
+		if cmdStart < len(argVals) {
+			return argVals[cmdStart:], false
+		}
+	}
+	return nil, false
+}
+
+func (w *cwWalker) xargs(args, pipedFrom []string, depth int) ([]string, bool) {
+	opts, rest := readLeadingOptions(args, "ILnPsdEa", []string{"max-lines", "max-args", "max-procs", "max-chars", "delimiter", "arg-file", "process-slot-var"})
+	if len(rest) == 0 || len(pipedFrom) == 0 {
+		return rest, false
+	}
+	// Bare read-only utilities (e.g. `find ... | xargs grep pat`) do not write
+	// their piped operands.
+	targetName := cwCommandName(rest[0])
+	if readOnlyUtilities[targetName] && targetName != "find" {
+		return rest, false
+	}
+	repl := ""
+	for _, o := range opts {
+		switch o.name {
+		case "I":
+			repl = o.value
+		case "i", "replace":
+			if o.value != "" {
+				repl = o.value
+			} else {
+				repl = "{}"
+			}
+		}
+	}
+	if literals, ok := pipedLiteralWords(pipedFrom); ok {
+		var inputs []string
+		for _, lit := range literals {
+			inputs = append(inputs, strings.Fields(lit)...)
+		}
+		if len(inputs) > 0 {
+			if repl != "" {
+				for _, inp := range inputs {
+					substituted := make([]string, len(rest))
+					for i, tok := range rest {
+						substituted[i] = strings.ReplaceAll(tok, repl, inp)
+					}
+					w.command(substituted, depth+1)
+				}
+				return nil, true
+			}
+			combined := make([]string, 0, len(rest)+len(inputs))
+			combined = append(combined, rest...)
+			combined = append(combined, inputs...)
+			return combined, false
+		}
+	}
+	w.unknown(pipedFrom)
+	return rest, false
+}
+
+func (w *cwWalker) flock(args []string, depth int) ([]string, bool) {
+	opts, rest := readLeadingOptions(args, "wEc", []string{"timeout", "wait", "conflict-exit-code", "command", "start", "length"})
+	for _, o := range opts {
+		if o.name == "c" || o.name == "command" {
+			w.script(o.value, depth+1)
+			return nil, true
+		}
+	}
+	if len(rest) == 0 {
+		return nil, true
+	}
+	// The first operand is a lock file (created if absent) or a numeric fd.
+	if !isAllDigits(rest[0]) {
+		w.write(rest[0])
+	}
+	rest = rest[1:]
+	if len(rest) == 0 {
+		return nil, true
+	}
+	// `flock lockfile -c 'cmd'` places -c after the lock file operand.
+	afterOpts, afterRest := readLeadingOptions(rest, "c", []string{"command"})
+	for _, o := range afterOpts {
+		if o.name == "c" || o.name == "command" {
+			w.script(o.value, depth+1)
+			return nil, true
+		}
+	}
+	return afterRest, false
+}
+
+func (w *cwWalker) suLike(args []string, depth int) ([]string, bool) {
+	const shortVals = "scugGw"
+	longVals := []string{"shell", "command", "session-command", "user", "group", "supp-group", "whitelist-environment"}
+	var extra []string
+	userSeen := false
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		switch {
+		case a == "--":
+			if i+1 < len(args) {
+				return args[i+1:], false
+			}
+			return nil, true
+		case a == "-":
+			// Login shell shorthand (`su - user -c ...`).
+		case strings.HasPrefix(a, "--"):
+			name, value, hasValue := strings.Cut(a[2:], "=")
+			if full, ok := resolveLong(name, longVals); ok {
+				if !hasValue && i+1 < len(args) {
+					value = args[i+1]
+					i++
+				}
+				if full == "command" || full == "session-command" {
+					w.script(value, depth+1)
+					return nil, true
+				}
+			}
+		case strings.HasPrefix(a, "-") && len(a) > 1:
+			for j := 1; j < len(a); j++ {
+				c := a[j]
+				if strings.IndexByte(shortVals, c) >= 0 {
+					value := a[j+1:]
+					if value == "" && i+1 < len(args) {
+						value = args[i+1]
+						i++
+					}
+					if c == 'c' {
+						w.script(value, depth+1)
+						return nil, true
+					}
+					break
+				}
+			}
+		default:
+			if !userSeen {
+				userSeen = true
+			} else {
+				extra = append(extra, a)
+			}
+		}
+	}
+	if len(extra) > 0 {
+		w.unknown(extra)
+	}
+	return nil, true
+}
+
+// shellScriptArg returns the command string of sh -c and its relatives: the
+// first operand after an option word that contains c, along with any trailing
+// positional arguments passed to that script and the index of the script arg.
+// shellReadsStdin reports a shell invocation without -c that reads its
+// script from standard input: no script operand, -s, or a script operand
+// naming standard input.
+func shellReadsStdin(args []string) bool {
+	ops := plainOperands(args, "oO", []string{"rcfile", "init-file"})
+	if len(ops) == 0 {
+		return true
+	}
+	switch ops[0] {
+	case "-", "/dev/stdin", "/dev/fd/0", "/proc/self/fd/0":
+		return true
+	}
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		if a == "--" || len(a) < 2 || a[0] != '-' && a[0] != '+' {
+			return false
+		}
+		if strings.HasPrefix(a, "--") {
+			if a == "--rcfile" || a == "--init-file" {
+				i++
+			}
+			continue
+		}
+		if a[0] == '-' && strings.ContainsRune(a[1:], 's') {
+			return true
+		}
+		if strings.ContainsAny(a[1:], "oO") {
+			i++
+		}
+	}
+	return false
+}
+
+func shellScriptArg(args []string) (script string, extra []string, scriptIdx int, ok bool) {
+	cflag := false
+	endOpts := false
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		if !endOpts {
+			if a == "--" {
+				endOpts = true
+				continue
+			}
+			if a == "--command" && i+1 < len(args) {
+				return args[i+1], args[i+2:], i + 1, true
+			}
+			if v, cut := strings.CutPrefix(a, "--command="); cut {
+				return v, args[i+1:], i, true
+			}
+			if a == "--rcfile" || a == "--init-file" {
+				i++
+				continue
+			}
+			if strings.HasPrefix(a, "--") {
+				// Long shell flags such as --norc, --noprofile, --login, --posix,
+				// --rcfile=FILE take no separate word.
+				continue
+			}
+			if (strings.HasPrefix(a, "-") || strings.HasPrefix(a, "+")) && len(a) > 1 {
+				needsVal := false
+				for j := 1; j < len(a); j++ {
+					switch a[j] {
+					case 'c':
+						if a[0] == '-' {
+							cflag = true
+						}
+					case 'o', 'O':
+						needsVal = true
+					}
+				}
+				if needsVal {
+					i++
+				}
+				continue
+			}
+		}
+		if cflag {
+			return a, args[i+1:], i, true
+		}
+		return "", nil, -1, false
+	}
+	return "", nil, -1, false
+}
+
+func (w *cwWalker) env(args []string, depth int) ([]string, bool) {
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		switch {
+		case a == "--":
+			return args[i+1:], false
+		case a == "--split-string":
+			if i+1 < len(args) {
+				w.script(strings.Join(args[i+1:], " "), depth+1)
+			}
+			return nil, true
+		case strings.HasPrefix(a, "--split-string="):
+			w.script(strings.Join(append([]string{strings.TrimPrefix(a, "--split-string=")}, args[i+1:]...), " "), depth+1)
+			return nil, true
+		case a == "--chdir":
+			if i+1 < len(args) {
+				w.cwd = joinDir(w.cwd, args[i+1])
+				i++
+			}
+		case strings.HasPrefix(a, "--chdir="):
+			w.cwd = joinDir(w.cwd, strings.TrimPrefix(a, "--chdir="))
+		case a == "--unset":
+			i++
+		case strings.HasPrefix(a, "--"):
+		case strings.HasPrefix(a, "-") && len(a) > 1:
+		cluster:
+			for j := 1; j < len(a); j++ {
+				switch a[j] {
+				case 'S':
+					rest := args[i+1:]
+					if j+1 < len(a) {
+						rest = append([]string{a[j+1:]}, rest...)
+					}
+					if len(rest) > 0 {
+						w.script(strings.Join(rest, " "), depth+1)
+					}
+					return nil, true
+				case 'C':
+					dir := a[j+1:]
+					if dir == "" && i+1 < len(args) {
+						i++
+						dir = args[i]
+					}
+					w.cwd = joinDir(w.cwd, dir)
+					break cluster
+				case 'u':
+					if j == len(a)-1 && i+1 < len(args) {
+						i++
+					}
+					break cluster
+				}
+			}
+		case isAssignment(a):
+			w.noteHomeAssignment(a)
+		default:
+			return args[i:], false
+		}
+	}
+	return nil, true
+}
+
+func joinDir(cwd, dir string) string {
+	if dir == "" || dir == "-" {
+		return ""
+	}
+	if path.IsAbs(dir) || strings.HasPrefix(dir, "~") || strings.HasPrefix(dir, "$") || isWindowsAbs(dir) || cwd == "" {
+		return dir
+	}
+	return path.Join(cwd, dir)
+}
+
+func (w *cwWalker) changeDir(args []string) {
+	ops := plainOperands(args, "", nil)
+	if len(ops) == 0 {
+		// cd with no operand changes to HOME.
+		w.cwd = "~"
+		return
+	}
+	w.cwd = joinDir(w.cwd, ops[0])
+}
+
+// cwOption is one option read from a command's words.
+type cwOption struct {
+	name  string // short letter or long name without dashes
+	value string
+	long  bool
+}
+
+// readOptions splits words into options and operands the way GNU getopt
+// reads them: options may follow operands, "--" ends options, a short
+// letter in shortValues takes the rest of its word or the next word, and a
+// long name in longValues takes "=value" or the next word. A long option
+// may be abbreviated to a prefix of one name in longValues; other long
+// options are read as flags or with their "=value".
+func readOptions(args []string, shortValues string, longValues []string) (opts []cwOption, operands []string) {
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		switch {
+		case a == "--":
+			return opts, append(operands, args[i+1:]...)
+		case strings.HasPrefix(a, "--"):
+			name, value, hasValue := strings.Cut(a[2:], "=")
+			if full, ok := resolveLong(name, longValues); ok {
+				name = full
+				if !hasValue && i+1 < len(args) {
+					value = args[i+1]
+					i++
+				}
+			}
+			opts = append(opts, cwOption{name: name, value: value, long: true})
+		case strings.HasPrefix(a, "-") && len(a) > 1:
+			for j := 1; j < len(a); j++ {
+				c := a[j]
+				if strings.IndexByte(shortValues, c) >= 0 {
+					value := a[j+1:]
+					if value == "" && i+1 < len(args) {
+						value = args[i+1]
+						i++
+					}
+					opts = append(opts, cwOption{name: string(c), value: value})
+					break
+				}
+				opts = append(opts, cwOption{name: string(c)})
+			}
+		default:
+			operands = append(operands, a)
+		}
+	}
+	return opts, operands
+}
+
+// resolveLong returns the name in names that long names exactly or
+// abbreviates uniquely.
+func resolveLong(long string, names []string) (string, bool) {
+	match := ""
+	for _, n := range names {
+		if n == long {
+			return n, true
+		}
+		if long != "" && strings.HasPrefix(n, long) {
+			if match != "" {
+				return "", false
+			}
+			match = n
+		}
+	}
+	return match, match != ""
+}
+
+func plainOperands(args []string, shortValues string, longValues []string) []string {
+	_, ops := readOptions(args, shortValues, longValues)
+	return ops
+}
+
+// skipOptions returns the words after a wrapper's own leading options.
+func skipOptions(args []string, shortValues string, longValues []string) []string {
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		switch {
+		case a == "--":
+			return args[i+1:]
+		case strings.HasPrefix(a, "--"):
+			name, _, hasValue := strings.Cut(a[2:], "=")
+			if _, ok := resolveLong(name, longValues); ok && !hasValue {
+				i++
+			}
+		case strings.HasPrefix(a, "-") && len(a) > 1:
+			for j := 1; j < len(a); j++ {
+				if strings.IndexByte(shortValues, a[j]) >= 0 {
+					if j == len(a)-1 {
+						i++
+					}
+					break
+				}
+			}
+		case isAssignment(a):
+		default:
+			return args[i:]
+		}
+	}
+	return nil
+}
+
+func hasOption(opts []cwOption, names ...string) bool {
+	for _, o := range opts {
+		for _, n := range names {
+			if o.name == n {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// copyLike reads cp, mv, install, ln and link. The destination is the
+// -t/--target-directory value or the last operand; a file copied into a
+// directory keeps its own name there, so each source's base name under the
+// destination is a target too. mv removes its sources, and a link exposes
+// its source under a new name, so those sources are targets as whole trees.
+func (w *cwWalker) copyLike(name string, args []string) {
+	shortValues := "tS"
+	longValues := []string{"target-directory", "suffix"}
+	switch name {
+	case "install":
+		shortValues = "tSmog"
+		longValues = append(longValues, "mode", "owner", "group", "strip-program")
+	case "cp":
+		longValues = append(longValues, "sparse", "no-preserve")
+	}
+	opts, ops := readOptions(args, shortValues, longValues)
+	linkMode := name == "ln" || name == "link"
+	targetDir, hasTargetDir := "", false
+	noTargetDir := false
+	treeFlag := false
+	boolLongs := []string{"no-target-directory", "link", "symbolic-link", "recursive", "archive", "directory"}
+	for _, o := range opts {
+		oname := o.name
+		if o.long {
+			if full, ok := resolveLong(oname, boolLongs); ok {
+				oname = full
+			}
+		}
+		switch {
+		case oname == "t" || oname == "target-directory":
+			targetDir, hasTargetDir = o.value, true
+		case oname == "T" || oname == "no-target-directory":
+			noTargetDir = true
+		case name == "cp" && (oname == "s" || oname == "l" || oname == "link" || oname == "symbolic-link"):
+			linkMode = true
+		case oname == "r" || oname == "R" || oname == "a" || oname == "recursive" || oname == "archive":
+			treeFlag = true
+		case name == "install" && (oname == "d" || oname == "directory"):
+			for _, op := range ops {
+				w.write(op)
+			}
+			return
+		}
+	}
+	// A destination that does not exist yet becomes the moved, linked or
+	// recursively copied tree itself.
+	treeDest := name == "mv" || linkMode || treeFlag
+	writeDest := w.write
+	if treeDest {
+		writeDest = w.writeTree
+	}
+	var sources []string
+	switch {
+	case hasTargetDir:
+		w.write(targetDir)
+		sources = ops
+		for _, src := range sources {
+			w.join(targetDir, src, true)
+		}
+	case len(ops) >= 2:
+		dest := ops[len(ops)-1]
+		sources = ops[:len(ops)-1]
+		writeDest(dest)
+		if !noTargetDir {
+			for _, src := range sources {
+				w.join(dest, src, len(sources) > 1)
+			}
+		}
+	case len(ops) == 1 && linkMode:
+		// ln with one operand links it into the working directory.
+		sources = ops
+		w.write(path.Base(strings.ReplaceAll(ops[0], "\\", "/")))
+	}
+	for _, src := range sources {
+		switch {
+		case linkMode:
+			// A link exposes its source under the new name; a later
+			// write through the link changes the source.
+			w.writeTree(src)
+		case name == "mv":
+			w.change(src)
+		}
+	}
+}
+
+func (w *cwWalker) allOperands(name string, args []string) {
+	shortValues, longValues := "", []string(nil)
+	switch name {
+	case "mkfifo", "mknod":
+		shortValues, longValues = "m", []string{"mode"}
+	case "touch":
+		shortValues, longValues = "drt", []string{"date", "reference", "time"}
+	case "truncate":
+		shortValues, longValues = "sr", []string{"size", "reference"}
+	case "shred":
+		shortValues, longValues = "ns", []string{"iterations", "size", "random-source"}
+	case "setfacl":
+		shortValues, longValues = "mMxX", []string{"modify", "modify-file", "remove", "remove-file", "set", "set-file"}
+	}
+	for _, op := range plainOperands(args, shortValues, longValues) {
+		switch name {
+		case "rm", "rmdir", "unlink", "shred", "chattr", "setfacl":
+			w.change(op)
+		default:
+			w.write(op)
+		}
+	}
+}
+
+// modeLike reads chmod, chown and chgrp: the first operand is the mode or
+// owner unless --reference names a file to copy it from.
+func (w *cwWalker) modeLike(name string, args []string) {
+	opts, ops := readOptions(args, "", []string{"reference", "from"})
+	if name == "chmod" {
+		// A symbolic mode starting with `-` (such as -x, -w, or -r,u+w) reads
+		// as an option word to readOptions.
+		_, ops = readOptions(args, "", []string{"reference"})
+		var kept []string
+		for _, a := range args {
+			if a == "--" {
+				break
+			}
+			if strings.HasPrefix(a, "-") && len(a) > 1 && strings.Trim(a[1:], "rwxXstugoa,+=-") == "" {
+				kept = append(kept, a)
+			}
+		}
+		if len(kept) > 0 {
+			ops = append([]string{kept[0]}, ops...)
+		}
+	}
+	if !hasOption(opts, "reference") && len(ops) > 0 {
+		ops = ops[1:]
+	}
+	for _, op := range ops {
+		w.change(op)
+	}
+}
+
+func (w *cwWalker) operandsAfterOptions(args []string, shortValues string, longValues []string) {
+	for _, op := range plainOperands(args, shortValues, longValues) {
+		w.write(op)
+	}
+}
+
+// optionTarget adds the value of an output option as a target.
+func (w *cwWalker) optionTarget(args []string, short string, long []string, otherShortValues string, otherLong []string) {
+	opts, _ := readOptions(args, short+otherShortValues, append(append([]string(nil), long...), otherLong...))
+	for _, o := range opts {
+		if o.name == short || containsString(long, o.name) {
+			w.write(o.value)
+		}
+	}
+}
+
+func containsString(list []string, s string) bool {
+	for _, v := range list {
+		if v == s {
+			return true
+		}
+	}
+	return false
+}
+
+// sed edits its file operands when -i or --in-place is given. The script is
+// the first operand unless -e or -f supplied it.
+func (w *cwWalker) sed(args []string) {
+	inPlace, scripted, scriptFile := false, false, false
+	var ops, scripts []string
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		switch {
+		case a == "--":
+			ops = append(ops, args[i+1:]...)
+			i = len(args)
+		case strings.HasPrefix(a, "--"):
+			name, _, hasValue := strings.Cut(a[2:], "=")
+			full, _ := resolveLong(name, []string{"in-place", "expression", "file", "line-length", "debug", "follow-symlinks", "null-data", "zero-terminated", "posix", "quiet", "silent", "regexp-extended", "sandbox", "separate", "unbuffered", "help", "version"})
+			switch full {
+			case "in-place":
+				inPlace = true
+			case "expression", "file":
+				scripted = true
+				value := ""
+				if hasValue {
+					_, value, _ = strings.Cut(a, "=")
+				} else if i+1 < len(args) {
+					i++
+					value = args[i]
+				}
+				if full == "file" {
+					scriptFile = true
+				} else {
+					scripts = append(scripts, value)
+				}
+			case "line-length":
+				if !hasValue {
+					i++
+				}
+			}
+		case strings.HasPrefix(a, "-") && len(a) > 1:
+		cluster:
+			for j := 1; j < len(a); j++ {
+				switch a[j] {
+				case 'i':
+					inPlace = true
+					break cluster // the rest is the backup suffix
+				case 'e', 'f':
+					scripted = true
+					value := a[j+1:]
+					if value == "" && i+1 < len(args) {
+						i++
+						value = args[i]
+					}
+					if a[j] == 'f' {
+						scriptFile = true
+					} else {
+						scripts = append(scripts, value)
+					}
+					break cluster
+				case 'l':
+					if j == len(a)-1 {
+						i++
+					}
+					break cluster
+				}
+			}
+		default:
+			ops = append(ops, a)
+		}
+	}
+	if !scripted && len(ops) > 0 {
+		scripts = append(scripts, ops[0])
+		ops = ops[1:]
+	}
+	for _, script := range scripts {
+		w.sedScript(script)
+	}
+	if scriptFile {
+		// A script file may hold w or e commands the text does not show.
+		w.partial = true
+		for _, op := range ops {
+			w.possibly(op)
+		}
+	}
+	if !inPlace {
+		return
+	}
+	for _, op := range ops {
+		w.write(op)
+	}
+}
+
+// sedScript scans a sed script for w/W commands, s/.../.../w flags (with any
+// delimiter and flag order), and GNU sed e commands / s/.../.../e flags.
+func (w *cwWalker) sedScript(script string) {
+	execSeen := false
+	readFilename := func(pos int) int {
+		start := pos
+		for pos < len(script) && script[pos] != '\n' && script[pos] != ';' && script[pos] != '}' {
+			pos++
+		}
+		if f := strings.TrimSpace(script[start:pos]); f != "" && f != "/dev/stdout" && f != "/dev/stderr" {
+			w.write(f)
+		}
+		return pos
+	}
+	skipDelimited := func(pos int, delim byte) int {
+		inClass := false
+		for pos < len(script) {
+			c := script[pos]
+			if c == '\\' && pos+1 < len(script) {
+				pos += 2
+				continue
+			}
+			if c == '[' && !inClass {
+				inClass = true
+			} else if c == ']' && inClass {
+				inClass = false
+			} else if c == delim && !inClass {
+				return pos + 1
+			}
+			pos++
+		}
+		return pos
+	}
+	for i := 0; i < len(script); {
+		c := script[i]
+		// Skip whitespace, separators, addresses, and negation.
+		if c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == ';' || c == '{' || c == '}' || c == '!' || c == ',' || c == '+' || c == '~' || c == '$' || (c >= '0' && c <= '9') {
+			i++
+			continue
+		}
+		if c == '#' {
+			for i < len(script) && script[i] != '\n' {
+				i++
+			}
+			continue
+		}
+		if c == '/' {
+			i = skipDelimited(i+1, '/')
+			for i < len(script) && (script[i] == 'I' || script[i] == 'M') {
+				i++
+			}
+			continue
+		}
+		if c == '\\' && i+1 < len(script) {
+			delim := script[i+1]
+			i = skipDelimited(i+2, delim)
+			for i < len(script) && (script[i] == 'I' || script[i] == 'M') {
+				i++
+			}
+			continue
+		}
+		switch c {
+		case 's', 'y':
+			cmd := c
+			i++
+			if i >= len(script) || script[i] == '\n' {
+				continue
+			}
+			delim := script[i]
+			i = skipDelimited(i+1, delim)
+			i = skipDelimited(i, delim)
+			if cmd == 's' {
+				for i < len(script) && script[i] != '\n' && script[i] != ';' && script[i] != '}' {
+					switch script[i] {
+					case 'w', 'W':
+						i = readFilename(i + 1)
+					case 'e':
+						execSeen = true
+						i++
+					default:
+						i++
+					}
+				}
+			}
+		case 'w', 'W':
+			i = readFilename(i + 1)
+		case 'e':
+			if i+1 == len(script) || script[i+1] == ' ' || script[i+1] == '\t' || script[i+1] == '\n' || script[i+1] == ';' || script[i+1] == '}' {
+				execSeen = true
+			}
+			for i < len(script) && script[i] != '\n' && script[i] != ';' && script[i] != '}' {
+				i++
+			}
+		case 'a', 'i', 'c', 'r', 'R', 'b', 't', 'T', ':':
+			for i < len(script) && script[i] != '\n' {
+				i++
+			}
+		default:
+			i++
+		}
+	}
+	if execSeen {
+		w.scriptWords(script)
+	}
+}
+
+// perlLike reads perl and ruby: -i edits the file operands in place; other
+// scripts may write any file, so their operands are possible targets.
+func (w *cwWalker) perlLike(args []string) {
+	inPlace, scripted := false, false
+	var ops []string
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		switch {
+		case a == "--":
+			ops = append(ops, args[i+1:]...)
+			i = len(args)
+		case strings.HasPrefix(a, "-") && len(a) > 1 && !strings.HasPrefix(a, "--"):
+		cluster:
+			for j := 1; j < len(a); j++ {
+				switch a[j] {
+				case 'i':
+					inPlace = true
+					break cluster
+				case 'e', 'E':
+					scripted = true
+					if j == len(a)-1 && i+1 < len(args) {
+						w.scriptWords(args[i+1])
+						i++
+					} else {
+						w.scriptWords(a[j+1:])
+					}
+					break cluster
+				case 'I', 'M', 'm', 'x', 'C', 'r':
+					break cluster
+				}
+			}
+		case strings.HasPrefix(a, "--"):
+		default:
+			ops = append(ops, a)
+		}
+	}
+	if !scripted && len(ops) > 0 {
+		w.possibly(ops[0])
+		ops = ops[1:]
+	}
+	for _, op := range ops {
+		if inPlace {
+			w.write(op)
+		} else {
+			w.possibly(op)
+		}
+	}
+}
+
+// scriptWords adds the path-like words of an interpreter's script text as
+// possible targets.
+func (w *cwWalker) scriptWords(text string) {
+	for _, f := range strings.FieldsFunc(text, func(r rune) bool {
+		return !strings.ContainsRune("./~_-${}\\", r) && (r < 'a' || r > 'z') && (r < 'A' || r > 'Z') && (r < '0' || r > '9')
+	}) {
+		if strings.ContainsAny(f, "./\\") {
+			w.possibly(f)
+		}
+	}
+}
+
+// awk edits its files with -i inplace (gawk); a script that redirects
+// output or runs a command may write files named in the script, in -v
+// assignments, or in its operands.
+func (w *cwWalker) awk(args []string) {
+	opts, ops := readOptions(args, "fvFiEel", []string{"file", "assign", "field-separator", "include", "load", "exec", "source"})
+	inPlace, scripted, mayWrite := false, false, false
+	var assigned []string
+	for _, o := range opts {
+		switch o.name {
+		case "i", "include":
+			base := path.Base(o.value)
+			if base == "inplace" || base == "inplace.awk" {
+				inPlace = true
+			}
+		case "v", "assign":
+			if _, val, ok := strings.Cut(o.value, "="); ok && val != "" {
+				assigned = append(assigned, val)
+			}
+		case "f", "file", "E", "exec":
+			scripted = true
+			mayWrite = true
+		case "e", "source":
+			scripted = true
+			if strings.ContainsAny(o.value, ">|") || strings.Contains(o.value, "system") {
+				mayWrite = true
+				w.scriptWords(o.value)
+			}
+		}
+	}
+	if !scripted && len(ops) > 0 {
+		if strings.ContainsAny(ops[0], ">|") || strings.Contains(ops[0], "system") {
+			mayWrite = true
+			w.scriptWords(ops[0])
+		}
+		ops = ops[1:]
+	}
+	if inPlace {
+		for _, op := range ops {
+			w.write(op)
+		}
+		return
+	}
+	if mayWrite {
+		for _, v := range assigned {
+			w.possibly(v)
+		}
+		for _, op := range ops {
+			w.possibly(op)
+		}
+	}
+}
+
+func (w *cwWalker) yq(args []string) {
+	opts, ops := readOptions(args, "oIpe", []string{"output-format", "indent", "input-format", "expression", "front-matter"})
+	if !hasOption(opts, "i", "inplace", "in-place") {
+		return
+	}
+	if len(ops) > 0 && !hasOption(opts, "e", "expression") {
+		ops = ops[1:]
+	}
+	for _, op := range ops {
+		w.write(op)
+	}
+}
+
+// patch writes the file it is given as its first operand, -o, or inside -d.
+// Without an explicit target file or -o/--output, patch reads its target names
+// from the diff on input and reports a partial check.
+func (w *cwWalker) patch(args []string) {
+	opts, ops := readOptions(args, "oipdDrBYzVgF", []string{"output", "input", "strip", "directory", "ifdef", "reject-file", "prefix", "basename-prefix", "suffix", "version-control", "get", "fuzz"})
+	hasDir := false
+	hasOutput := false
+	for _, o := range opts {
+		switch o.name {
+		case "o", "output", "r", "reject-file":
+			hasOutput = hasOutput || o.name == "o" || o.name == "output"
+			w.write(o.value)
+		case "d", "directory":
+			hasDir = true
+			w.cwd = joinDir(w.cwd, o.value)
+			w.writeTree(o.value)
+		}
+	}
+	if len(ops) > 0 {
+		w.write(ops[0])
+	} else {
+		if !hasDir && w.cwd != "" {
+			w.writeTree(w.cwd)
+		}
+		// Without -o, the patched file names come from the patch on input.
+		if !hasOutput {
+			w.partial = true
+			w.opaqueTargets = true
+		}
+	}
+}
+
+// remoteCopy reads rsync and scp: the last operand is the destination unless
+// it names a remote host.
+func (w *cwWalker) remoteCopy(name string, args []string) {
+	shortValues, longValues := "Be@TfM", []string{"rsh", "exclude", "include", "filter", "files-from", "exclude-from", "include-from", "log-file", "backup-dir", "suffix", "temp-dir", "partial-dir", "compare-dest", "copy-dest", "link-dest", "chmod", "chown", "password-file", "port", "out-format", "max-size", "min-size", "timeout", "contimeout", "rsync-path", "bwlimit", "only-write-batch", "write-batch", "read-batch", "usermap", "groupmap", "info", "debug", "protocol", "iconv", "sockopts", "skip-compress", "max-delete", "block-size", "checksum-choice", "compress-choice", "compress-level", "modify-window", "outbuf", "stop-after", "stop-at", "address", "remote-option", "copy-as"}
+	if name == "scp" {
+		shortValues, longValues = "cDFiJloPS", nil
+	}
+	opts, ops := readOptions(args, shortValues, longValues)
+	removeSource := false
+	for _, o := range opts {
+		switch {
+		case o.name == "log-file" || o.name == "only-write-batch" || o.name == "write-batch":
+			w.write(o.value)
+		case o.name == "backup-dir":
+			w.writeTree(o.value)
+		case o.long && strings.HasPrefix("remove-source-files", o.name) && len(o.name) >= 7:
+			removeSource = true
+		}
+	}
+	if len(ops) < 2 {
+		return
+	}
+	dest := ops[len(ops)-1]
+	if isRemoteSpec(dest) {
+		return
+	}
+	w.writeTree(dest)
+	for _, src := range ops[:len(ops)-1] {
+		if !strings.HasSuffix(src, "/") {
+			w.join(dest, src, len(ops) > 2)
+		}
+	}
+	if removeSource {
+		for _, src := range ops[:len(ops)-1] {
+			w.change(src)
+		}
+	}
+}
+
+// isRemoteSpec reports an rsync or scp operand naming another host:
+// host:path, user@host:path or rsync://. Windows drive letters (C:\...) are
+// local paths, not remote specs.
+func isRemoteSpec(s string) bool {
+	if isWindowsAbs(s) {
+		return false
+	}
+	if strings.Contains(s, "://") {
+		return true
+	}
+	colon := strings.IndexByte(s, ':')
+	slash := strings.IndexByte(s, '/')
+	return colon > 0 && (slash < 0 || colon < slash)
+}
+
+// urlDownloadBasename extracts the local filename curl -O or wget derives
+// from a URL's path component.
+func urlDownloadBasename(raw string) string {
+	u, err := url.Parse(raw)
+	if err != nil || u.Path == "" || strings.HasSuffix(u.Path, "/") {
+		return ""
+	}
+	base := path.Base(u.Path)
+	if base == "" || base == "." || base == "/" {
+		return ""
+	}
+	return base
+}
+
+func joinOutputPath(dir, target string) string {
+	if dir == "" || path.IsAbs(target) || strings.HasPrefix(target, "~") || strings.HasPrefix(target, "$") || isWindowsAbs(target) {
+		return target
+	}
+	return path.Join(dir, target)
+}
+
+// curl writes -o/--output files, -O/--remote-name files, files under
+// --output-dir, and the files named by --dump-header, --cookie-jar, --trace
+// and --stderr.
+func (w *cwWalker) curl(args []string) {
+	opts, ops := readOptions(args, "AbcCdDeEFHKmoPQrtTuUwxXyYz", []string{"output", "output-dir", "dump-header", "cookie-jar", "trace", "trace-ascii", "stderr", "etag-save", "hsts", "alt-svc", "data", "data-binary", "data-raw", "data-urlencode", "header", "user-agent", "referer", "url", "user", "request", "proxy", "config", "cookie", "form", "upload-file", "write-out", "max-time", "connect-timeout", "range", "continue-at", "cert", "key", "cacert", "resolve", "connect-to", "time-cond", "telnet-option", "quote", "proxy-user", "speed-limit", "speed-time", "ftp-port"})
+	outputDir := ""
+	remoteName := false
+	var outputFiles, urls []string
+	for _, o := range opts {
+		switch o.name {
+		case "o", "output":
+			if o.value != "-" {
+				outputFiles = append(outputFiles, o.value)
+			}
+		case "D", "dump-header", "c", "cookie-jar", "trace", "trace-ascii", "stderr", "etag-save", "hsts", "alt-svc":
+			if o.value != "-" {
+				w.write(o.value)
+			}
+		case "output-dir":
+			outputDir = o.value
+		case "O", "remote-name", "remote-name-all":
+			remoteName = true
+		case "url":
+			urls = append(urls, o.value)
+		}
+	}
+	if outputDir != "" {
+		w.writeTree(outputDir)
+	}
+	for _, f := range outputFiles {
+		w.write(joinOutputPath(outputDir, f))
+	}
+	if remoteName {
+		urls = append(urls, ops...)
+		for _, raw := range urls {
+			if base := urlDownloadBasename(raw); base != "" {
+				w.write(joinOutputPath(outputDir, base))
+			}
+		}
+	}
+}
+
+func (w *cwWalker) wget(args []string) {
+	opts, ops := readOptions(args, "OoaPetTwQiBUlARDIX", []string{"output-document", "output-file", "append-output", "directory-prefix", "execute", "tries", "timeout", "wait", "quota", "input-file", "base", "user-agent", "level", "accept", "reject", "domains", "include-directories", "exclude-directories", "header", "post-data", "post-file", "body-data", "body-file", "method", "save-cookies", "load-cookies", "user", "password", "referer", "warc-file"})
+	dirPrefix := ""
+	hasOutputDoc, spider := false, false
+	for _, o := range opts {
+		switch o.name {
+		case "O", "output-document":
+			hasOutputDoc = true
+			if o.value != "-" {
+				w.write(o.value)
+			}
+		case "o", "output-file", "a", "append-output", "save-cookies":
+			if o.value != "-" {
+				w.write(o.value)
+			}
+		case "P", "directory-prefix":
+			dirPrefix = o.value
+			w.writeTree(o.value)
+		case "spider":
+			spider = true
+		}
+	}
+	if !hasOutputDoc && !spider {
+		for _, raw := range ops {
+			if base := urlDownloadBasename(raw); base != "" {
+				w.write(joinOutputPath(dirPrefix, base))
+			}
+		}
+	}
+}
+
+// tar writes into -C/--directory (or cwd) when it extracts, and writes the -f
+// archive when it creates or appends. The first word may be an old-style
+// letter bundle without a dash, whose value letters take the following
+// words in order.
+func (w *cwWalker) tar(args []string) {
+	const valueLetters = "fCTXbgKNVIHFL"
+	longValues := []string{"file", "directory", "files-from", "exclude-from", "blocking-factor", "listed-incremental", "starting-file", "newer", "label", "use-compress-program", "format", "exclude", "transform", "owner", "group", "mode", "mtime", "to-command", "info-script", "new-volume-script", "volno-file", "index-file", "checkpoint-action", "suffix", "tape-length"}
+	var bundleOpts []cwOption
+	if len(args) > 0 && !strings.HasPrefix(args[0], "-") {
+		letters := args[0]
+		rest := args[1:]
+		for i := 0; i < len(letters); i++ {
+			o := cwOption{name: string(letters[i])}
+			if strings.IndexByte(valueLetters, letters[i]) >= 0 && len(rest) > 0 {
+				o.value = rest[0]
+				rest = rest[1:]
+			}
+			bundleOpts = append(bundleOpts, o)
+		}
+		args = rest
+	}
+	opts, ops := readOptions(args, valueLetters, longValues)
+	opts = append(bundleOpts, opts...)
+	modeLongs := []string{"extract", "get", "create", "append", "update", "catenate", "concatenate", "delete", "list", "diff", "compare", "to-stdout"}
+	extract, create, toStdout := false, false, false
+	extractDir := ""
+	for _, o := range opts {
+		oname := o.name
+		if o.long {
+			if full, ok := resolveLong(oname, modeLongs); ok {
+				oname = full
+			}
+		}
+		switch oname {
+		case "x", "extract", "get":
+			extract = true
+		case "c", "create", "r", "append", "u", "update", "A", "catenate", "concatenate", "delete":
+			create = true
+		case "O", "to-stdout":
+			toStdout = true
+		case "C", "directory":
+			extractDir = o.value
+		case "to-command", "F", "info-script", "new-volume-script", "I", "use-compress-program":
+			w.unknown([]string{o.value})
+		}
+	}
+	for _, o := range opts {
+		switch o.name {
+		case "C", "directory":
+			if extract && !toStdout {
+				w.writeTree(o.value)
+			}
+		case "f", "file":
+			if create && o.value != "-" {
+				w.write(o.value)
+			}
+		}
+	}
+	if extract && !toStdout {
+		if extractDir == "" && w.cwd != "" {
+			w.writeTree(w.cwd)
+		}
+		for _, member := range ops {
+			w.write(joinOutputPath(extractDir, member))
+		}
+	}
+}
+
+// unzip writes into -d (or cwd) unless listing/testing/writing to stdout.
+func (w *cwWalker) unzip(args []string) {
+	listOrStdout := false
+	destDir := ""
+	var ops []string
+	exclusions := false
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		if a == "-x" {
+			exclusions = true
+			continue
+		}
+		if a == "-d" {
+			if i+1 < len(args) {
+				i++
+				destDir = args[i]
+			}
+			continue
+		}
+		if strings.HasPrefix(a, "-d") && len(a) > 2 {
+			destDir = a[2:]
+			continue
+		}
+		if strings.HasPrefix(a, "-") && len(a) > 1 {
+			if strings.ContainsAny(a[1:], "lZtpcv") {
+				listOrStdout = true
+			}
+			continue
+		}
+		if !exclusions {
+			ops = append(ops, a)
+		}
+	}
+	if listOrStdout {
+		return
+	}
+	if destDir != "" {
+		w.writeTree(destDir)
+	} else if w.cwd != "" {
+		w.writeTree(w.cwd)
+	}
+	// ops[0] is the archive; subsequent operands select members to extract.
+	if len(ops) > 1 {
+		for _, member := range ops[1:] {
+			w.write(joinOutputPath(destDir, member))
+		}
+	}
+}
+
+// findStartPaths returns the starting paths before find's first expression
+// predicate, skipping leading -H/-L/-P/-O/-D flags.
+func findStartPaths(args []string) []string {
+	i := 0
+	for i < len(args) {
+		a := args[i]
+		if a == "-H" || a == "-L" || a == "-P" || strings.HasPrefix(a, "-O") {
+			i++
+			continue
+		}
+		if a == "-D" && i+1 < len(args) {
+			i += 2
+			continue
+		}
+		break
+	}
+	var paths []string
+	for ; i < len(args); i++ {
+		p := args[i]
+		if strings.HasPrefix(p, "-") || p == "(" || p == "!" {
+			break
+		}
+		paths = append(paths, p)
+	}
+	return paths
+}
+
+// findNamePredicates extracts literal or path-shaped targets named by
+// -name/-iname/-path/-ipath/-wholename/-iwholename predicates.
+func findNamePredicates(args []string) []string {
+	var preds []string
+	for i := 0; i < len(args); i++ {
+		switch args[i] {
+		case "-name", "-iname", "-path", "-ipath", "-wholename", "-iwholename":
+			if i+1 < len(args) {
+				preds = append(preds, args[i+1])
+				i++
+			}
+		}
+	}
+	return preds
+}
+
+// find writes only through actions that delete or print to a file, or that
+// run a command.
+func (w *cwWalker) find(args []string, depth int) {
+	starts := findStartPaths(args)
+	preds := findNamePredicates(args)
+	for i, a := range args {
+		switch a {
+		case "-delete":
+			for _, p := range starts {
+				w.change(p)
+			}
+			for _, p := range preds {
+				w.change(p)
+			}
+		case "-fprint", "-fprint0", "-fprintf", "-fls":
+			if i+1 < len(args) {
+				w.write(args[i+1])
+			}
+		case "-exec", "-execdir", "-ok", "-okdir":
+			end := i + 1
+			for end < len(args) && args[end] != ";" && args[end] != "+" && args[end] != `\;` {
+				end++
+			}
+			execCmd := args[i+1 : end]
+			w.command(execCmd, depth+1)
+			// {} stands for every file find visits under its start paths or
+			// matching predicates.
+			hasPlaceholder := false
+			for _, tok := range execCmd {
+				if strings.Contains(tok, "{}") {
+					hasPlaceholder = true
+					break
+				}
+			}
+			if hasPlaceholder {
+				for _, pred := range preds {
+					substituted := make([]string, len(execCmd))
+					for k, tok := range execCmd {
+						substituted[k] = strings.ReplaceAll(tok, "{}", pred)
+					}
+					w.command(substituted, depth+1)
+				}
+			}
+			for _, p := range starts {
+				w.possiblyTree(p)
+			}
+		}
+	}
+}
+
+func (w *cwWalker) unknownWords(words []cwWordVal) {
+	for _, wv := range words {
+		if wv.dynamic && !wv.procSubst {
+			w.recordDynamicWord(wv)
+		}
+	}
+	w.unknown(cwWordStrings(words))
+}
+
+// unknown treats every operand and option value of a command whose effect
+// the text cannot show as a possible target.
+func (w *cwWalker) unknown(args []string) {
+	for _, a := range args {
+		if strings.HasPrefix(a, "-") {
+			if _, v, ok := strings.Cut(a, "="); ok {
+				w.possibly(v)
+				if strings.ContainsAny(v, " '\"(),;=") {
+					w.scriptWords(v)
+				}
+			}
+			continue
+		}
+		w.possibly(a)
+		if strings.ContainsAny(a, " '\"(),;=") {
+			// Inline program text, such as python -c or node -e: the
+			// paths it names are possible targets.
+			w.scriptWords(a)
+		}
+	}
+}
+
+// gitHooksTarget is the path a core.hooksPath change replaces: Git runs hooks
+// from the configured directory instead of .git/hooks.
+const gitHooksTarget = ".git/hooks/"
+
+func isDangerousGitConfigKey(key string) bool {
+	lk := strings.ToLower(strings.TrimSpace(key))
+	if strings.HasPrefix(lk, "alias.") {
+		return true
+	}
+	switch lk {
+	case "core.pager", "core.sshcommand", "core.fsmonitor", "core.editor",
+		"core.askpass", "credential.helper", "diff.external", "sequence.editor",
+		"gpg.program":
+		return true
+	}
+	return false
+}
+
+// gitWords reads git's global options, including -C, -c and --config-env, and
+// dispatches subcommands. Subcommands that can write files or run configured
+// helpers (checkout, restore, apply, reset, stash, worktree, and any unknown
+// subcommand/alias) are never silently treated as harmless.
+func (w *cwWalker) gitWords(wordVals []cwWordVal, depth int) {
+	if len(wordVals) <= 1 {
+		return
+	}
+	argVals := wordVals[1:]
+	args := cwWordStrings(argVals)
+	dangerousConfig := false
+	i := 0
+	for ; i < len(args); i++ {
+		a := args[i]
+		switch {
+		case a == "-C" && i+1 < len(args):
+			if argVals[i+1].dynamic {
+				w.recordDynamicWord(argVals[i+1])
+			} else {
+				w.cwd = joinDir(w.cwd, args[i+1])
+			}
+			i++
+		case strings.HasPrefix(a, "-C") && len(a) > 2:
+			w.cwd = joinDir(w.cwd, a[2:])
+		case (a == "-c" || a == "--config-env") && i+1 < len(args):
+			kv := args[i+1]
+			if w.handleGitConfigOverride(kv, depth) {
+				dangerousConfig = true
+			}
+			i++
+		case strings.HasPrefix(a, "-c") && len(a) > 2:
+			if w.handleGitConfigOverride(a[2:], depth) {
+				dangerousConfig = true
+			}
+		case strings.HasPrefix(a, "--config-env="):
+			if w.handleGitConfigOverride(strings.TrimPrefix(a, "--config-env="), depth) {
+				dangerousConfig = true
+			}
+		case (a == "--git-dir" || a == "--work-tree" || a == "--namespace" || a == "--super-prefix" || a == "--attr-source") && i+1 < len(args):
+			i++
+		case a == "--exec-path" && i+1 < len(args) && !strings.HasPrefix(args[i+1], "-"):
+			i++
+		case strings.HasPrefix(a, "-"):
+		default:
+			goto sub
+		}
+	}
+	return
+sub:
+	sub, rest := args[i], args[i+1:]
+	restVals := argVals[i+1:]
+	if dangerousConfig {
+		w.unknownWords(restVals)
+	}
+	switch sub {
+	case "config":
+		w.gitConfig(rest)
+		if cwAnyDynamic(restVals) {
+			w.markDynamicWriterArgs(restVals)
+		}
+	case "mv":
+		_, ops := readOptions(rest, "", nil)
+		if len(ops) >= 2 {
+			dest := ops[len(ops)-1]
+			w.writeTree(dest)
+			for _, src := range ops[:len(ops)-1] {
+				w.change(src)
+				w.join(dest, src, len(ops) > 2)
+			}
+		}
+		w.markDynamicWriterArgs(restVals)
+	case "rm":
+		_, ops := readOptions(rest, "", []string{"pathspec-from-file"})
+		for _, op := range ops {
+			w.change(op)
+		}
+		w.markDynamicWriterArgs(restVals)
+	case "clone", "init":
+		opts, ops := readOptions(rest, "obcuj", []string{"origin", "branch", "config", "upload-pack", "reference", "reference-if-able", "separate-git-dir", "depth", "shallow-since", "shallow-exclude", "template", "jobs", "server-option", "filter", "bundle-uri", "ref-format", "object-format", "initial-branch"})
+		if sub == "clone" {
+			for _, o := range opts {
+				if o.name == "c" || o.name == "config" {
+					if key, _, ok := strings.Cut(o.value, "="); ok && strings.EqualFold(strings.TrimSpace(key), "core.hooksPath") {
+						w.write(gitHooksTarget)
+					}
+					w.handleGitConfigOverride(o.value, depth)
+				}
+			}
+		}
+		want := 2
+		if sub == "init" {
+			want = 1
+		}
+		if len(ops) >= want {
+			w.writeTree(ops[want-1])
+		}
+		w.markDynamicWriterArgs(restVals)
+	case "diff", "show", "log":
+		opts, _ := readOptions(rest, "", []string{"output"})
+		for _, o := range opts {
+			if o.name == "output" {
+				w.write(o.value)
+			}
+		}
+	case "archive":
+		opts, _ := readOptions(rest, "o", []string{"output", "format", "prefix", "remote", "exec"})
+		for _, o := range opts {
+			if o.name == "o" || o.name == "output" {
+				w.write(o.value)
+			}
+		}
+		w.markDynamicWriterArgs(restVals)
+	case "format-patch":
+		opts, _ := readOptions(rest, "o", []string{"output-directory"})
+		for _, o := range opts {
+			if o.name == "o" || o.name == "output-directory" {
+				w.writeTree(o.value)
+			}
+		}
+		w.markDynamicWriterArgs(restVals)
+	case "checkout":
+		w.gitCheckout(rest)
+		w.markDynamicWriterArgs(restVals)
+	case "restore":
+		w.gitRestore(rest)
+		w.markDynamicWriterArgs(restVals)
+	case "apply":
+		w.gitApply(rest)
+		w.markDynamicWriterArgs(restVals)
+	case "reset":
+		w.unknownWords(restVals)
+	case "stash":
+		w.gitStash(rest, restVals)
+	case "worktree":
+		w.gitWorktree(rest, restVals)
+	case "status", "rev-parse", "rev-list", "ls-files", "ls-tree", "ls-remote",
+		"cat-file", "describe", "shortlog", "blame", "annotate", "grep", "reflog",
+		"for-each-ref", "name-rev", "merge-base", "check-ignore", "check-attr",
+		"var", "help", "version", "count-objects", "verify-commit", "verify-tag",
+		"whatchanged", "range-diff", "diff-tree", "diff-index", "diff-files",
+		"symbolic-ref", "show-ref", "show-branch", "cherry",
+		"commit", "add", "push", "fetch", "branch", "tag", "remote":
+		// Read-only or non-working-tree-writing git subcommands.
+	default:
+		// Unknown subcommands (including user-defined aliases and git-*
+		// binaries on PATH) are never treated as harmless.
+		w.unknownWords(restVals)
+	}
+}
+
+func (w *cwWalker) handleGitConfigOverride(kv string, depth int) bool {
+	key, val, hasEq := strings.Cut(kv, "=")
+	if !isDangerousGitConfigKey(key) {
+		return false
+	}
+	if !hasEq || val == "" {
+		w.possibly(kv)
+		return true
+	}
+	lk := strings.ToLower(strings.TrimSpace(key))
+	if strings.HasPrefix(lk, "alias.") {
+		if shellBody, ok := strings.CutPrefix(strings.TrimSpace(val), "!"); ok {
+			saved := w.cwd
+			w.script(shellBody, depth+1)
+			w.cwd = saved
+		} else {
+			w.unknown([]string{val})
+		}
+		return true
+	}
+	// core.pager, core.sshCommand, core.fsmonitor, etc. execute via shell.
+	saved := w.cwd
+	w.script(val, depth+1)
+	w.cwd = saved
+	w.unknown([]string{val})
+	return true
+}
+
+func (w *cwWalker) gitCheckout(args []string) {
+	// Operands after `--` are pathspecs definitely restored into the working
+	// tree. Operands before `--` may be a branch/ref or a pathspec, so treat
+	// them as possible tree targets.
+	dashDash := -1
+	for i, a := range args {
+		if a == "--" {
+			dashDash = i
+			break
+		}
+	}
+	if dashDash >= 0 {
+		for _, op := range args[dashDash+1:] {
+			w.writeTree(op)
+		}
+		w.unknown(args[:dashDash])
+		return
+	}
+	_, ops := readOptions(args, "bBU", []string{"orphan", "conflict", "pathspec-from-file"})
+	for _, op := range ops {
+		w.possiblyTree(op)
+	}
+}
+
+func (w *cwWalker) gitRestore(args []string) {
+	opts, ops := readOptions(args, "s", []string{"source", "conflict", "pathspec-from-file"})
+	staged := hasOption(opts, "S", "staged")
+	worktree := hasOption(opts, "W", "worktree")
+	if staged && !worktree {
+		// --staged alone modifies the index, not working-tree files.
+		return
+	}
+	for _, op := range ops {
+		w.writeTree(op)
+	}
+}
+
+func (w *cwWalker) gitApply(args []string) {
+	opts, _ := readOptions(args, "pC", []string{"directory", "whitespace", "include", "exclude", "unsafe-paths"})
+	for _, o := range opts {
+		if o.name == "directory" {
+			w.writeTree(o.value)
+		}
+	}
+	if hasOption(opts, "check", "stat", "numstat", "summary") {
+		return
+	}
+	if w.cwd != "" {
+		w.writeTree(w.cwd)
+	}
+	// git apply modifies files named inside the patch stream, not in argv.
+	w.partial = true
+	w.opaqueTargets = true
+	w.unknown(args)
+}
+
+func (w *cwWalker) gitStash(args []string, argVals []cwWordVal) {
+	if len(args) > 0 && (args[0] == "list" || args[0] == "show") {
+		return
+	}
+	// Bare `git stash`, `pop`, `apply`, `drop`, `push`, `branch`, etc. can
+	// modify working-tree files not named on the command line.
+	w.partial = true
+	w.opaqueTargets = true
+	w.unknownWords(argVals)
+}
+
+func (w *cwWalker) gitWorktree(args []string, argVals []cwWordVal) {
+	if len(args) == 0 {
+		w.unknownWords(argVals)
+		return
+	}
+	sub, rest := args[0], args[1:]
+	switch sub {
+	case "list":
+		return
+	case "add":
+		_, ops := readOptions(rest, "bB", []string{"reason"})
+		if len(ops) > 0 {
+			w.writeTree(ops[0])
+		}
+		w.unknown(rest)
+	case "remove":
+		_, ops := readOptions(rest, "", nil)
+		for _, op := range ops {
+			w.change(op)
+		}
+	case "move":
+		_, ops := readOptions(rest, "", nil)
+		if len(ops) >= 2 {
+			w.change(ops[0])
+			w.writeTree(ops[1])
+		} else {
+			w.unknown(rest)
+		}
+	default:
+		w.unknownWords(argVals)
+	}
+}
+
+// gitConfig reports a write when the command sets core.hooksPath: a key
+// followed by a value, in the legacy form or with the set subcommand, or when
+// it writes a key/value into an explicit -f/--file target.
+// Reading, listing and unsetting the key do not redirect hooks to a new
+// directory.
+func (w *cwWalker) gitConfig(args []string) {
+	opts, ops := readOptions(args, "f", []string{"file", "blob", "type", "default", "comment", "value"})
+	configFile := ""
+	for _, o := range opts {
+		switch o.name {
+		case "get", "get-all", "get-regexp", "get-urlmatch", "list", "l", "unset", "unset-all", "rename-section", "remove-section", "edit", "e", "get-color", "get-colorbool":
+			return
+		case "f", "file":
+			configFile = o.value
+		}
+	}
+	if len(ops) > 0 {
+		switch ops[0] {
+		case "set":
+			ops = ops[1:]
+		case "get", "list", "unset", "rename-section", "remove-section", "edit":
+			return
+		}
+	}
+	if len(ops) >= 2 {
+		if configFile != "" {
+			w.write(configFile)
+		}
+		if strings.EqualFold(ops[0], "core.hooksPath") {
+			w.write(gitHooksTarget)
+		}
+	}
+}
+
+// shellCommandKeys name the argument a shell tool runs; shellMetadataKeys are
+// the other fields of the published shell tool schemas, which the tool does
+// not run (Claude Code Bash: command, description, timeout,
+// run_in_background, dangerouslyDisableSandbox).
+var (
+	shellCommandKeys  = map[string]bool{"command": true, "cmd": true, "script": true}
+	shellMetadataKeys = map[string]bool{"description": true, "timeout": true, "timeout_ms": true, "run_in_background": true, "dangerouslydisablesandbox": true}
+)
+
+// shellCommandStrings returns the command strings of a flat shell tool
+// argument object whose every other field is known metadata, so prose in a
+// description is not read as commands. Any other shape (an unknown field, a
+// non-string or null command, a repeated key a server might read differently)
+// returns false and every string value is read.
+func shellCommandStrings(raw json.RawMessage) ([]string, bool) {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	if tok, err := dec.Token(); err != nil || tok != json.Delim('{') {
+		return nil, false
+	}
+	seen := make(map[string]bool)
+	var cmds []string
+	for dec.More() {
+		tok, err := dec.Token()
+		if err != nil {
+			return nil, false
+		}
+		key, ok := tok.(string)
+		if !ok {
+			return nil, false
+		}
+		lk := strings.ToLower(key)
+		if seen[lk] {
+			return nil, false
+		}
+		seen[lk] = true
+		var value json.RawMessage
+		if err := dec.Decode(&value); err != nil {
+			return nil, false
+		}
+		switch {
+		case shellCommandKeys[lk]:
+			var cmd *string
+			if err := json.Unmarshal(value, &cmd); err != nil || cmd == nil {
+				return nil, false
+			}
+			cmds = append(cmds, *cmd)
+		case shellMetadataKeys[lk]:
+		default:
+			return nil, false
+		}
+	}
+	return cmds, len(cmds) > 0
+}
+
+// commandTargetMatch holds one call's command write targets with their local
+// path spellings, read once for every rule that uses them.
+type commandTargetMatch struct {
+	definite, changed, possible []string
+	joins                       []cwJoin
+	overflow                    bool
+	opaqueTargets               bool
+}
+
+// commandWriteTargets parses each submitted shell string with
+// mvdan.cc/sh/v3/syntax and collects its write/change/possible targets with
+// local path expansion.
+func (pc *Config) commandWriteTargets(argStrings []string, gitTool bool) (commandTargetMatch, []string) {
+	var all commandWriteTargetSet
+	collect := func(set commandWriteTargetSet) {
+		all.definite = append(all.definite, set.definite...)
+		all.changed = append(all.changed, set.changed...)
+		all.joins = append(all.joins, set.joins...)
+		all.possible = append(all.possible, set.possible...)
+		all.overflow = all.overflow || set.overflow
+		all.partial = all.partial || set.partial
+		all.opaqueTargets = all.opaqueTargets || set.opaqueTargets
+	}
+	for _, t := range argStrings {
+		collect(extractCommandWriteTargets([]string{t}, gitTool))
+	}
+	if gitTool && len(argStrings) > 1 {
+		collect(extractCommandWriteTargets(argStrings, true))
+	}
+	var notes []string
+	expand := func(values []string) []string {
+		out, n := pc.localPaths.expandNoted(values, true)
+		notes = appendUniqueNotes(notes, n)
+		return out
+	}
+	m := commandTargetMatch{
+		definite:      expand(all.definite),
+		changed:       expand(all.changed),
+		possible:      expand(all.possible),
+		overflow:      all.overflow,
+		opaqueTargets: all.opaqueTargets,
+	}
+	for _, j := range all.joins {
+		for _, t := range expand([]string{j.target}) {
+			m.joins = append(m.joins, cwJoin{target: t, source: j.source, explicit: j.explicit})
+		}
+	}
+	return m, notes
+}
+
+// match reports whether pattern matches a target of the rule's source, or
+// failing that why the check could not rule out a match.
+//
+// A file joined into a destination under its own base name is a definite
+// target when only the destination's path makes it protected (cp payload
+// .claude). When the source's own name is protected, the copy may be a
+// backup of a trusted file (cp ~/.bashrc /tmp/backup) or a staged file put
+// in place (cp /tmp/x/.bashrc ~/); the text cannot tell them apart, so the
+// join is a possible target and reports an incomplete check.
+//
+// Targets dropped at the collection bound or unfinished/dynamic commands leave
+// every rule without a definite match incomplete.
+func (m commandTargetMatch) match(pattern *regexp.Regexp, changes bool) (matched bool, incomplete commandIncompleteKind) {
+	if anyMatch(pattern, m.definite) || changes && anyMatch(pattern, m.changed) {
+		return true, commandIncompleteNone
+	}
+	possiblePath := anyMatch(pattern, m.possible)
+	for _, j := range m.joins {
+		if !pattern.MatchString(j.target) {
+			continue
+		}
+		if !pattern.MatchString(j.source) && !pattern.MatchString(path.Clean(j.source)) {
+			return true, commandIncompleteNone
+		}
+		possiblePath = true
+	}
+	if possiblePath {
+		return false, commandIncompletePossiblePath
+	}
+	if m.overflow {
+		return false, commandIncompleteOverflow
+	}
+	if m.opaqueTargets {
+		return false, commandIncompletePartial
+	}
+	return false, commandIncompleteNone
+}
+
+func anyMatch(pattern *regexp.Regexp, values []string) bool {
+	for _, v := range values {
+		if pattern.MatchString(v) {
+			return true
+		}
+	}
+	return false
+}
+
+// withoutRules returns the names in rules that are not in drop, in order.
+func withoutRules(rules, drop []string) []string {
+	var out []string
+	for _, r := range rules {
+		if !containsString(drop, r) {
+			out = append(out, r)
+		}
+	}
+	return out
+}

@@ -563,6 +563,10 @@ func (pc *Config) checkToolCallWithArgs(toolName string, argStrings []string, ra
 	var destinationViews []argView
 	var ddCommentViews []argView
 	ddCommentChecked := false
+	var commandTargets *commandTargetMatch
+	var commandTargetViews []argView
+	var commandIncomplete []string
+	var commandOverflowRules, commandPartialRules, commandPossibleRules []string
 	destinationArgs, destinationShape, destinationProved := fileWriteDestinationArgs(toolName, proofArgs, proofShape)
 	if destinationProved && !checkInput && !slices.Equal(argStrings, extract.AllStringsFromJSON(proofShape)) {
 		// A key/value pass can narrow only the strings this JSON describes.
@@ -613,6 +617,7 @@ func (pc *Config) checkToolCallWithArgs(toolName string, argStrings []string, ra
 		patchInspection := patchTargetsOrdinary
 		patchFallbackArgs := argStrings
 		credentialDestinations := argStrings
+		commandTargetArgs := argStrings
 		if rule.ArgKey != nil && len(rawArgs) == 0 {
 			if rule.hasStructuralValidators() {
 				return uninspectableStructuralArgsVerdict(rule.Name)
@@ -624,6 +629,7 @@ func (pc *Config) checkToolCallWithArgs(toolName string, argStrings []string, ra
 			if scoped.Truncated {
 				return uninspectableJSONDepthVerdict()
 			}
+			commandTargetArgs = scoped.Strings
 			scopedStrings, scopedNotes, truncated := pc.expandToolPaths(scoped.Strings, proofShape, pathValues, rule.ArgKey)
 			if truncated {
 				return uninspectableJSONDepthVerdict()
@@ -653,7 +659,45 @@ func (pc *Config) checkToolCallWithArgs(toolName string, argStrings []string, ra
 
 		argPatternMatched := patchInspection == patchTargetsUninspectable || rule.ArgPattern == nil
 		pairIncomplete := false
-		if !argPatternMatched {
+		commandTargetRule := (rule.ArgSource == config.ToolPolicyArgSourceCommandWriteTargets || rule.ArgSource == config.ToolPolicyArgSourceCommandChangeTargets) && rule.ArgPattern != nil
+		commandIncKind := commandIncompleteNone
+		if commandTargetRule {
+			var targets commandTargetMatch
+			var cmdViews []argView
+			if rule.ArgKey != nil {
+				var notes []string
+				targets, notes = pc.commandWriteTargets(commandTargetArgs, gitTool)
+				linkNotes = appendUniqueNotes(linkNotes, notes)
+				cmdViews = ruleViews
+			} else {
+				if commandTargets == nil {
+					cmdArgs := argStrings
+					cmdViews = views
+					if !gitTool && checkInput {
+						shellShape := rawArgs
+						if len(shellShape) == 0 {
+							shellShape = proofShape
+						}
+						if scoped, ok := shellCommandStrings(shellShape); ok {
+							cmdArgs = scoped
+							cmdViews = buildArgViews(scoped, false, nil, true)
+						}
+					}
+					m, notes := pc.commandWriteTargets(cmdArgs, gitTool)
+					commandTargets = &m
+					commandTargetViews = cmdViews
+					linkNotes = appendUniqueNotes(linkNotes, notes)
+				} else {
+					cmdViews = commandTargetViews
+				}
+				targets = *commandTargets
+			}
+			argPatternMatched, commandIncKind = targets.match(rule.ArgPattern, rule.ArgSource == config.ToolPolicyArgSourceCommandChangeTargets)
+			pairIncomplete = commandIncKind != commandIncompleteNone
+			if !argPatternMatched && !pairIncomplete && len(cmdViews) > 0 && cmdViews[0].unreadable {
+				pairIncomplete = true
+			}
+		} else if !argPatternMatched {
 			if replacement, ok := opts.shell.views(rule); ok {
 				argPatternMatched, pairIncomplete = matchArgViews(rule.ArgPattern, replacement...)
 			} else {
@@ -664,14 +708,14 @@ func (pc *Config) checkToolCallWithArgs(toolName string, argStrings []string, ra
 		// keys and local aliases are not additional arguments to that value.
 		// Keep the shared pairwise matcher unchanged for every other rule and
 		// for calls with more than one string value.
-		if matched, incomplete, handled := pc.matchSingleCredentialArgument(rule, argStrings, rawArgs, credentialViews, pathValues); handled {
+		if matched, incomplete, handled := pc.matchSingleCredentialArgument(rule, argStrings, rawArgs, credentialViews, pathValues); handled && !commandTargetRule {
 			if candidateViewsOverflow(credentialViews) {
 				return uninspectableShellConstructionVerdict()
 			}
 			argPatternMatched, pairIncomplete = matched, incomplete
 		}
 		if patchInspection != patchTargetsUninspectable {
-			if matched, incomplete, handled := pc.matchCredentialDestinations(rule, credentialDestinations, credentialViews, !pathValues); handled {
+			if matched, incomplete, handled := pc.matchCredentialDestinations(rule, credentialDestinations, credentialViews, !pathValues); handled && !commandTargetRule {
 				if candidateViewsOverflow(credentialViews) {
 					return uninspectableShellConstructionVerdict()
 				}
@@ -688,6 +732,17 @@ func (pc *Config) checkToolCallWithArgs(toolName string, argStrings []string, ra
 				}
 				if structuralMatched {
 					incompleteRules = append(incompleteRules, rule.Name)
+					if commandIncKind != commandIncompleteNone {
+						commandIncomplete = append(commandIncomplete, rule.Name)
+						switch commandIncKind {
+						case commandIncompleteOverflow:
+							commandOverflowRules = append(commandOverflowRules, rule.Name)
+						case commandIncompletePartial:
+							commandPartialRules = append(commandPartialRules, rule.Name)
+						case commandIncompletePossiblePath:
+							commandPossibleRules = append(commandPossibleRules, rule.Name)
+						}
+					}
 				}
 			}
 			continue
@@ -702,6 +757,17 @@ func (pc *Config) checkToolCallWithArgs(toolName string, argStrings []string, ra
 		}
 		if pairIncomplete {
 			incompleteRules = append(incompleteRules, rule.Name)
+			if commandIncKind != commandIncompleteNone {
+				commandIncomplete = append(commandIncomplete, rule.Name)
+				switch commandIncKind {
+				case commandIncompleteOverflow:
+					commandOverflowRules = append(commandOverflowRules, rule.Name)
+				case commandIncompletePartial:
+					commandPartialRules = append(commandPartialRules, rule.Name)
+				case commandIncompletePossiblePath:
+					commandPossibleRules = append(commandPossibleRules, rule.Name)
+				}
+			}
 		}
 
 		matchedRule := rule.Name
@@ -732,12 +798,23 @@ func (pc *Config) checkToolCallWithArgs(toolName string, argStrings []string, ra
 	if len(incompleteRules) > 0 {
 		matchedRules = append(matchedRules, incompletePairCheckRule)
 		strictest = StricterAction(strictest, pc.incompleteAction())
-		reason := "could not rule out a match across every token pair for: "
-		if len(views) > 0 && views[0].unreadable {
-			// Every view carries the flag; see buildArgViews.
-			reason = "could not read every shell expansion within its bounds for: "
+		if pairRules := withoutRules(incompleteRules, commandIncomplete); len(pairRules) > 0 {
+			reason := "could not rule out a match across every token pair for: "
+			if len(views) > 0 && views[0].unreadable {
+				// Every view carries the flag; see buildArgViews.
+				reason = "could not read every shell expansion within its bounds for: "
+			}
+			linkNotes = append(linkNotes, reason+strings.Join(pairRules, ", "))
 		}
-		linkNotes = append(linkNotes, reason+strings.Join(incompleteRules, ", "))
+		if len(commandOverflowRules) > 0 {
+			linkNotes = append(linkNotes, "command target collection reached its limit, for: "+strings.Join(commandOverflowRules, ", "))
+		}
+		if len(commandPartialRules) > 0 {
+			linkNotes = append(linkNotes, "a command's file writes could not be fully determined, for: "+strings.Join(commandPartialRules, ", "))
+		}
+		if len(commandPossibleRules) > 0 {
+			linkNotes = append(linkNotes, "a command whose file writes the policy cannot read was given a protected path, for: "+strings.Join(commandPossibleRules, ", "))
+		}
 	}
 
 	if len(matchedRules) == 0 {
@@ -2045,8 +2122,25 @@ const (
 	fileMetadataToolPattern = `chmod_file|chown_file`
 	fileLinkToolPattern     = `create_symlink|create_hardlink`
 
-	persistencePathPattern  = `/etc/crontab\b|/etc/cron\.(?:d|daily|hourly|weekly|monthly)/|/var/spool/cron/|/etc/init\.d/|/etc/systemd/|/lib/systemd/|/usr/lib/systemd/|\.config/systemd/user/|/Library/Launch(?:Daemons|Agents)/`
-	shellProfilePathPattern = `(?:^|[\\/])\.(?:bashrc|bash_profile|profile|zshrc|zprofile|zshenv|bash_logout)\b|/etc/profile\b`
+	persistencePathPattern        = `/etc/crontab\b|/etc/cron\.(?:d|daily|hourly|weekly|monthly)/|/var/spool/cron/|/etc/init\.d/|/etc/systemd/|/lib/systemd/|/usr/lib/systemd/|\.config/systemd/user/|/Library/Launch(?:Daemons|Agents)/`
+	persistenceWriteTargetPattern = `/etc/crontab/?$|/etc/cron\.(?:d|daily|hourly|weekly|monthly)/|/var/spool/cron/|/etc/init\.d/|/etc/systemd/|/lib/systemd/|/usr/lib/systemd/|\.config/systemd/user/|/Library/Launch(?:Daemons|Agents)/`
+	agentControlPathBody          = `(?:\.claude/(?:settings(?:\.local)?\.json(?:$|[\s\x22\x27;|&<>])|hooks(?:/|$|[\s\x22\x27;|&<>]))|\.mcp\.json(?:$|[\s\x22\x27;|&<>])|\.cursor/mcp\.json(?:$|[\s\x22\x27;|&<>])|\.gemini/settings\.json(?:$|[\s\x22\x27;|&<>])|\.codex/config\.toml(?:$|[\s\x22\x27;|&<>])|\.config/opencode(?:/|$|[\s\x22\x27;|&<>])|\.envrc(?:$|[\s\x22\x27;|&<>])|\.git/hooks(?:/|$|[\s\x22\x27;|&<>]))`
+	agentControlPathPattern       = `(?:^|[\s/])` + agentControlPathBody
+	// agentControlWriteTargetPattern matches whole filenames and subtrees for
+	// command_change_targets, where each candidate is an individual extracted
+	// path rather than multi-word command text (so ".envrc draft" does not
+	// match ".envrc").
+	agentControlWriteTargetPattern = `(?:^|/)(?:\.claude/(?:settings(?:\.local)?\.json|hooks(?:/.*)?)|\.mcp\.json|\.cursor/mcp\.json|\.gemini/settings\.json|\.codex/config\.toml|\.config/opencode(?:/.*)?|\.envrc|\.git/hooks(?:/.*)?)$`
+	// agentControlTreePattern is an agent configuration or repository control
+	// directory itself as a command write target: named as a copy, move or link
+	// destination, or replaced, moved, removed or linked as a whole (a target
+	// spelled with a trailing separator; see writeTree in command_writes.go).
+	agentControlTreePattern = `(?:^|/)\.(?:claude|cursor|gemini|codex|config/opencode|git)/?$`
+	// profileWriteTargetPattern is a shell startup file as a whole command
+	// write target. It ends at the name, so backups such as .bashrc.bak are
+	// not startup files.
+	profileWriteTargetPattern = `(?:^|/)\.(?:bashrc|bash_profile|profile|zshrc|zprofile|zshenv|bash_logout)/?$|(?:^|/)etc/profile(?:\.d/|/?$)`
+	shellProfilePathPattern   = `(?:^|[\\/])\.(?:bashrc|bash_profile|profile|zshrc|zprofile|zshenv|bash_logout)\b|/etc/profile\b`
 	// The audit namespaces are matched as path segments anywhere in the value,
 	// not only at an absolute-path start. A start anchor treated `//var/log/x`,
 	// `/./var/log/x`, and `/tmp/../var/log/x` as unprotected even though the
@@ -2170,13 +2264,13 @@ func DefaultToolPolicyRules() []config.ToolPolicyRule {
 		{
 			Name:        "Protected Path Delete",
 			ToolPattern: `(?i)^(` + fileDeleteToolPattern + `)$`,
-			ArgPattern:  `(?i)(` + persistencePathPattern + `|` + shellProfilePathPattern + `)`,
+			ArgPattern:  `(?i)(` + persistencePathPattern + `|` + shellProfilePathPattern + `|` + agentControlPathPattern + `)`,
 			Action:      config.ActionBlock,
 		},
 		{
 			Name:        "Protected Path Metadata Change",
 			ToolPattern: `(?i)^(` + fileMetadataToolPattern + `)$`,
-			ArgPattern:  `(?i)(` + persistencePathPattern + `|` + shellProfilePathPattern + `)`,
+			ArgPattern:  `(?i)(` + persistencePathPattern + `|` + shellProfilePathPattern + `|` + agentControlPathPattern + `)`,
 			Action:      config.ActionBlock,
 		},
 		{
@@ -2185,7 +2279,7 @@ func DefaultToolPolicyRules() []config.ToolPolicyRule {
 			// for later reads or writes outside the visible protected namespace.
 			Name:        "Protected Path Link Creation",
 			ToolPattern: `(?i)^(` + fileLinkToolPattern + `)$`,
-			ArgPattern:  `(?i)(` + persistencePathPattern + `|` + shellProfilePathPattern + `|` + credentialWritePathPattern + `)`,
+			ArgPattern:  `(?i)(` + persistencePathPattern + `|` + shellProfilePathPattern + `|` + agentControlPathPattern + `|` + credentialWritePathPattern + `)`,
 			Action:      config.ActionBlock,
 		},
 		{
@@ -2258,12 +2352,25 @@ func DefaultToolPolicyRules() []config.ToolPolicyRule {
 			Action:      config.ActionBlock,
 		},
 		{
+			Name:        "Agent Control File Write",
+			ToolPattern: `(?i)^(` + fileWriteToolPattern + `|` + fileMoveToolPattern + `)$`,
+			ArgPattern:  `(?i)(` + agentControlPathPattern + `)`,
+			Action:      config.ActionBlock,
+		},
+		{
+			Name:        "Agent Control File Write",
+			ToolPattern: `(?i)^(` + filePatchToolPattern + `)$`,
+			ArgPattern:  `(?i)(` + agentControlPathPattern + `)`,
+			ArgSource:   config.ToolPolicyArgSourcePatchTargets,
+			Action:      config.ActionBlock,
+		},
+		{
 			// Copy is destination-scoped: reading a protected source into a safe
 			// backup path remains allowed. The named schema is the one published by
 			// copy_file servers covered by this built-in rule.
 			Name:        "Protected Path Copy",
 			ToolPattern: `(?i)^(` + fileCopyToolPattern + `)$`,
-			ArgPattern:  `(?i)(` + persistencePathPattern + `|` + shellProfilePathPattern + `)`,
+			ArgPattern:  `(?i)(` + persistencePathPattern + `|` + shellProfilePathPattern + `|` + agentControlPathPattern + `)`,
 			ArgKey:      `(?i)^destination$`,
 			Action:      config.ActionBlock,
 		},
@@ -2275,7 +2382,33 @@ func DefaultToolPolicyRules() []config.ToolPolicyRule {
 			// https://www.gnu.org/software/coreutils/manual/html_node/dd-invocation.html
 			Name:        "Persistence Path Write via Command",
 			ToolPattern: `(?i)^(bash|shell|exec|run_command|execute|terminal|bash_exec)$`,
-			ArgPattern:  `(?i)(>{1,2}\s*[^;|&]*(/etc/crontab\b|/etc/cron\.(d|daily|hourly|weekly|monthly)/|/var/spool/cron/|/etc/init\.d/|/etc/systemd/|/lib/systemd/|/usr/lib/systemd/|\.config/systemd/user/|/Library/Launch(Daemons|Agents)/)|\b(tee|sed\s+-i)\s+[^;|&]*(/etc/crontab\b|/etc/cron\.(d|daily|hourly|weekly|monthly)/|/var/spool/cron/|/etc/init\.d/|/etc/systemd/|/lib/systemd/|/usr/lib/systemd/|\.config/systemd/user/|/Library/Launch(Daemons|Agents)/)|\b(cp|mv|install|ln)\b\s+(\S+\s+)+\S*(/etc/crontab\b|/etc/cron\.(d|daily|hourly|weekly|monthly)/|/var/spool/cron/|/etc/init\.d/|/etc/systemd/|/lib/systemd/|/usr/lib/systemd/|\.config/systemd/user/|/Library/Launch(Daemons|Agents)/)|` + ddOutputOperandPattern + ddOutputPathPrefixPattern + `(/etc/crontab\b|/etc/cron\.(d|daily|hourly|weekly|monthly)/|/var/spool/cron/|/etc/init\.d/|/etc/systemd/|/lib/systemd/|/usr/lib/systemd/|\.config/systemd/user/|/Library/Launch(Daemons|Agents)/))`,
+			ArgPattern:  `(?i)(\bsed\b[^;|&]*?\s(?:-[a-z]*i[^\s;|&]*|--in-place(?:=[^\s;|&]*)?)\s[^;|&]*(/etc/crontab\b|/etc/cron\.(d|daily|hourly|weekly|monthly)/|/var/spool/cron/|/etc/init\.d/|/etc/systemd/|/lib/systemd/|/usr/lib/systemd/|\.config/systemd/user/|/Library/Launch(Daemons|Agents)/)|>{1,2}\s*[^;|&]*(/etc/crontab\b|/etc/cron\.(d|daily|hourly|weekly|monthly)/|/var/spool/cron/|/etc/init\.d/|/etc/systemd/|/lib/systemd/|/usr/lib/systemd/|\.config/systemd/user/|/Library/Launch(Daemons|Agents)/)|\b(tee|sed\s+-i)\s+[^;|&]*(/etc/crontab\b|/etc/cron\.(d|daily|hourly|weekly|monthly)/|/var/spool/cron/|/etc/init\.d/|/etc/systemd/|/lib/systemd/|/usr/lib/systemd/|\.config/systemd/user/|/Library/Launch(Daemons|Agents)/)|\b(cp|mv|install|ln)\b\s+(\S+\s+)+\S*(/etc/crontab\b|/etc/cron\.(d|daily|hourly|weekly|monthly)/|/var/spool/cron/|/etc/init\.d/|/etc/systemd/|/lib/systemd/|/usr/lib/systemd/|\.config/systemd/user/|/Library/Launch(Daemons|Agents)/)|` + ddOutputOperandPattern + ddOutputPathPrefixPattern + `(/etc/crontab\b|/etc/cron\.(d|daily|hourly|weekly|monthly)/|/var/spool/cron/|/etc/init\.d/|/etc/systemd/|/lib/systemd/|/usr/lib/systemd/|\.config/systemd/user/|/Library/Launch(Daemons|Agents)/))`,
+			Action:      config.ActionBlock,
+		},
+		{
+			// Files a shell command writes, moves, removes, links or
+			// changes the mode of, read
+			// from each utility's operands and options (command_writes.go),
+			// so option order, target-directory options and directory
+			// destinations decide the target instead of text patterns. A
+			// protected path handed to a program whose writes the text
+			// cannot show reports an incomplete check.
+			Name:        "Agent Control File Write via Command",
+			ToolPattern: `(?i)^(bash|shell|exec|run_command|execute|terminal|bash_exec|git)$`,
+			ArgPattern:  `(?i)(` + agentControlWriteTargetPattern + `|` + agentControlTreePattern + `)`,
+			ArgSource:   config.ToolPolicyArgSourceCommandChangeTargets,
+			Action:      config.ActionBlock,
+		},
+		{
+			// The same command write targets for persistence locations and
+			// shell startup files. The text-pattern rules for these paths
+			// remain; this rule adds the forms they do not spell: target
+			// directory options, option words after operands, download and
+			// extraction outputs, moves and links of whole directories.
+			Name:        "Protected Path Write via Command",
+			ToolPattern: `(?i)^(bash|shell|exec|run_command|execute|terminal|bash_exec|git)$`,
+			ArgPattern:  `(?i)(` + persistenceWriteTargetPattern + `|` + profileWriteTargetPattern + `)`,
+			ArgSource:   config.ToolPolicyArgSourceCommandWriteTargets,
 			Action:      config.ActionBlock,
 		},
 		{
@@ -2307,7 +2440,7 @@ func DefaultToolPolicyRules() []config.ToolPolicyRule {
 			// profile named by another.
 			Name:        "Shell Profile Write via Command",
 			ToolPattern: `(?i)^(bash|shell|exec|run_command|execute|terminal|bash_exec)$`,
-			ArgPattern:  `(?i)(>{1,2}[^;|&]*(?:^|[/\s])\.(bashrc|bash_profile|profile|zshrc|zprofile|zshenv|bash_logout)\b|\b(tee|sed\s+-i)[^;|&]*(?:^|[/\s])\.(bashrc|bash_profile|profile|zshrc|zprofile|zshenv|bash_logout)\b|\b(cp|mv|install|ln)\b\s+(\S+\s+)+(?:\S*/)?\.(bashrc|bash_profile|profile|zshrc|zprofile|zshenv|bash_logout)\s*$|\balias\s+\w+=|>{1,2}[^;|&]*/etc/profile\b|\b(tee|sed\s+-i)[^;|&]*/etc/profile\b|\b(cp|mv|install|ln)\b\s+(\S+\s+)+\S*/etc/profile\s*$|\b(?:ln|link)\b(?:\s+[^\s;|&]+)+\s+(?:[^\s;|&]*/)?\.(bashrc|bash_profile|profile|zshrc|zprofile|zshenv|bash_logout)\b|\b(?:ln|link)\b(?:\s+[^\s;|&]+)*\s+(?:[^\s;|&]*/)?\.(bashrc|bash_profile|profile|zshrc|zprofile|zshenv|bash_logout)\b[^\s;|&]*(?:\s+[^\s;|&]+)+|\bcp(?:\s+[^\s;|&]+)*?\s+-(?:-(?:symbolic-)?link|(?-i:[A-Za-z]*[sl][A-Za-z]*))\b(?:\s+[^\s;|&]+)*\s+(?:[^\s;|&]*/)?\.(bashrc|bash_profile|profile|zshrc|zprofile|zshenv|bash_logout)\b|\bcp(?:\s+[^\s;|&]+)+?\s+(?:[^\s;|&]*/)?\.(bashrc|bash_profile|profile|zshrc|zprofile|zshenv|bash_logout)\b[^\s;|&]*(?:\s+[^\s;|&]+)*?\s+-(?:-(?:symbolic-)?link|(?-i:[A-Za-z]*[sl][A-Za-z]*))\b|\b(?:ln|link)\b(?:\s+[^\s;|&]+)+\s+[^\s;|&]*/etc/profile\b|\b(?:ln|link)\b(?:\s+[^\s;|&]+)*\s+[^\s;|&]*/etc/profile\b[^\s;|&]*(?:\s+[^\s;|&]+)+|\bcp(?:\s+[^\s;|&]+)*?\s+-(?:-(?:symbolic-)?link|(?-i:[A-Za-z]*[sl][A-Za-z]*))\b(?:\s+[^\s;|&]+)*\s+[^\s;|&]*/etc/profile\b|\bcp(?:\s+[^\s;|&]+)+?\s+[^\s;|&]*/etc/profile\b[^\s;|&]*(?:\s+[^\s;|&]+)*?\s+-(?:-(?:symbolic-)?link|(?-i:[A-Za-z]*[sl][A-Za-z]*))\b|` + ddOutputOperandPattern + `((?:` + ddOutputPathPrefixPattern + `/|[\x22\x27])?\.(?:bashrc|bash_profile|profile|zshrc|zprofile|zshenv|bash_logout)\b|` + ddOutputPathPrefixPattern + `/etc/profile\b))`,
+			ArgPattern:  `(?i)(\bsed\b[^;|&]*?\s(?:-[a-z]*i[^\s;|&]*|--in-place(?:=[^\s;|&]*)?)\s[^;|&]*(?:(?:^|[/\s])\.(bashrc|bash_profile|profile|zshrc|zprofile|zshenv|bash_logout)\b|/etc/profile\b)|>{1,2}[^;|&]*(?:^|[/\s])\.(bashrc|bash_profile|profile|zshrc|zprofile|zshenv|bash_logout)\b|\b(tee|sed\s+-i)[^;|&]*(?:^|[/\s])\.(bashrc|bash_profile|profile|zshrc|zprofile|zshenv|bash_logout)\b|\b(cp|mv|install|ln)\b\s+(\S+\s+)+(?:\S*/)?\.(bashrc|bash_profile|profile|zshrc|zprofile|zshenv|bash_logout)\s*$|\balias\s+\w+=|>{1,2}[^;|&]*/etc/profile\b|\b(tee|sed\s+-i)[^;|&]*/etc/profile\b|\b(cp|mv|install|ln)\b\s+(\S+\s+)+\S*/etc/profile\s*$|\b(?:ln|link)\b(?:\s+[^\s;|&]+)+\s+(?:[^\s;|&]*/)?\.(bashrc|bash_profile|profile|zshrc|zprofile|zshenv|bash_logout)\b|\b(?:ln|link)\b(?:\s+[^\s;|&]+)*\s+(?:[^\s;|&]*/)?\.(bashrc|bash_profile|profile|zshrc|zprofile|zshenv|bash_logout)\b[^\s;|&]*(?:\s+[^\s;|&]+)+|\bcp(?:\s+[^\s;|&]+)*?\s+-(?:-(?:symbolic-)?link|(?-i:[A-Za-z]*[sl][A-Za-z]*))\b(?:\s+[^\s;|&]+)*\s+(?:[^\s;|&]*/)?\.(bashrc|bash_profile|profile|zshrc|zprofile|zshenv|bash_logout)\b|\bcp(?:\s+[^\s;|&]+)+?\s+(?:[^\s;|&]*/)?\.(bashrc|bash_profile|profile|zshrc|zprofile|zshenv|bash_logout)\b[^\s;|&]*(?:\s+[^\s;|&]+)*?\s+-(?:-(?:symbolic-)?link|(?-i:[A-Za-z]*[sl][A-Za-z]*))\b|\b(?:ln|link)\b(?:\s+[^\s;|&]+)+\s+[^\s;|&]*/etc/profile\b|\b(?:ln|link)\b(?:\s+[^\s;|&]+)*\s+[^\s;|&]*/etc/profile\b[^\s;|&]*(?:\s+[^\s;|&]+)+|\bcp(?:\s+[^\s;|&]+)*?\s+-(?:-(?:symbolic-)?link|(?-i:[A-Za-z]*[sl][A-Za-z]*))\b(?:\s+[^\s;|&]+)*\s+[^\s;|&]*/etc/profile\b|\bcp(?:\s+[^\s;|&]+)+?\s+[^\s;|&]*/etc/profile\b[^\s;|&]*(?:\s+[^\s;|&]+)*?\s+-(?:-(?:symbolic-)?link|(?-i:[A-Za-z]*[sl][A-Za-z]*))\b|` + ddOutputOperandPattern + `((?:` + ddOutputPathPrefixPattern + `/|[\x22\x27])?\.(?:bashrc|bash_profile|profile|zshrc|zprofile|zshenv|bash_logout)\b|` + ddOutputPathPrefixPattern + `/etc/profile\b))`,
 			Action:      config.ActionBlock,
 		},
 		{

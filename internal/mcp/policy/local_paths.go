@@ -70,12 +70,13 @@ const (
 // reaches one of them, or lies under one of the directories, is also matched
 // under the protected spelling. Keep this list in step with
 // shellProfilePathPattern, sensitiveFilePathPattern, persistencePathPattern and
-// auditLogPathPattern and credentialWritePathPattern.
+// auditLogPathPattern, credentialWritePathPattern and agentControlPathPattern.
 var (
 	localProtectedHomePaths = []string{
 		".bashrc", ".bash_profile", ".profile", ".zshrc", ".zprofile", ".zshenv", ".bash_logout",
 		".ssh", ".ssh/authorized_keys", ".ssh/config", ".ssh/rc", ".aws/credentials", ".aws/config", ".netrc", ".env", ".kube/config", ".docker/config.json",
 		".config/systemd/user", "Library/LaunchAgents",
+		".claude/settings.json", ".claude/settings.local.json", ".claude/hooks", ".mcp.json", ".cursor/mcp.json", ".gemini/settings.json", ".codex/config.toml", ".config/opencode", ".envrc", ".git/hooks",
 	}
 	// localProtectedZshFiles are the zsh startup files shellProfilePathPattern
 	// names, looked up under ZDOTDIR when it relocates them.

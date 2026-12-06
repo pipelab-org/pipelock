@@ -6141,6 +6141,19 @@ func TestValidate_MCPToolPolicyArgSource(t *testing.T) {
 			rule: ToolPolicyRule{Name: "patch", ToolPattern: "^apply_patch$", ArgPattern: "profile", ArgSource: ToolPolicyArgSourcePatchTargets},
 		},
 		{
+			name: "command write targets is valid",
+			rule: ToolPolicyRule{Name: "cmd", ToolPattern: "^bash$", ArgPattern: "profile", ArgSource: ToolPolicyArgSourceCommandWriteTargets},
+		},
+		{
+			name: "command change targets is valid",
+			rule: ToolPolicyRule{Name: "cmd", ToolPattern: "^bash$", ArgPattern: "profile", ArgSource: ToolPolicyArgSourceCommandChangeTargets},
+		},
+		{
+			name:    "command source without pattern",
+			rule:    ToolPolicyRule{Name: "cmd", ToolPattern: "^bash$", ArgSource: ToolPolicyArgSourceCommandWriteTargets},
+			wantErr: "arg_source without arg_pattern",
+		},
+		{
 			name:    "unknown source",
 			rule:    ToolPolicyRule{Name: "patch", ToolPattern: "^apply_patch$", ArgPattern: "profile", ArgSource: "body_lines"},
 			wantErr: "invalid arg_source",
