@@ -662,6 +662,9 @@ func TestFooterExtractionPageHeaderControls(t *testing.T) {
 		}
 		var joined strings.Builder
 		for _, part := range items[0].Parts {
+			if strings.Contains(part.Text, footerExtractionFooterMark) && strings.Contains(part.Text, footerExtractionHeaderMark) {
+				t.Fatal("checker combined header and footer into one part")
+			}
 			joined.WriteString(part.Text)
 			joined.WriteByte('\n')
 		}
@@ -998,7 +1001,7 @@ func TestFooterExtractionShortMixedNotice(t *testing.T) {
 	article := strings.Repeat("Library patrons can reserve books for collection. ", 15)
 	raw := "<main><p>" + article + "</p></main><footer><nav>Catalog menu</nav><label>Collection hours changed.</label></footer>"
 	s := deriveFetchResponse(t.Context(), []byte(raw), "text/html", target)
-	if !strings.Contains(strings.Join(s.retained, "\n"), "Collection hours changed.") || strings.Contains(s.content, "Catalog menu") {
+	if !strings.Contains(strings.Join(s.retained, "\n"), "Collection hours changed.") || strings.Contains(s.content, "Collection hours changed.") || strings.Contains(s.content, "Catalog menu") {
 		t.Fatalf("unexpected article scan text: %q", s.articleScanText())
 	}
 }

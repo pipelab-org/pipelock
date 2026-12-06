@@ -168,8 +168,12 @@ func deriveFetchResponse(ctx context.Context, body []byte, contentType string, t
 			surface.content += "\n" + strings.Join(missing, "\n")
 		}
 	}
+	if len(scanNotices) == 0 {
+		return surface
+	}
+	delivered := surface.articleScanText()
 	for _, notice := range scanNotices {
-		if !strings.Contains(surface.articleScanText(), notice) && !slices.ContainsFunc(surface.retained, func(view string) bool { return strings.Contains(view, notice) }) {
+		if !strings.Contains(delivered, notice) && !slices.ContainsFunc(surface.retained, func(view string) bool { return strings.Contains(view, notice) }) {
 			surface.retained = append(surface.retained, notice)
 		}
 	}
