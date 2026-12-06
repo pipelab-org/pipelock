@@ -1240,6 +1240,44 @@ func TestReassemblyDelta_RegistryEvictionAndEdgePaths(t *testing.T) {
 	})
 }
 
+// runAssembledNestedHexDelta runs the base nested-hex scan, verifies that
+// exactly one base was stored, requires a nonempty delta alignment and exact
+// two-phase segment reconstruction, and invokes assembledNestedHexDelta
+// directly so alignment or reconstruction fallbacks cannot silently pass a
+// delta regression test.
+func runAssembledNestedHexDelta(t *testing.T, p *reassemblyPlan, patSet textDLPPatternSet, baseOuter, varOuter string) (baseRes, deltaRes reassemblyResult) {
+	t.Helper()
+	shared := &assembledBudget{patterns: patSet, produced: map[assembledIdentity]struct{}{}}
+	baseRes = assembledNestedHexAdmitted(p, baseOuter, shared)
+	if baseRes.incomplete || baseRes.stopped {
+		t.Fatalf("base scan did not complete cleanly: incomplete=%v stopped=%v findings=%v", baseRes.incomplete, baseRes.stopped, matchNames(baseRes.findings))
+	}
+	if shared.delta == nil || len(shared.delta.nestedBases[patSet]) != 1 {
+		bases := 0
+		if shared.delta != nil {
+			bases = len(shared.delta.nestedBases[patSet])
+		}
+		t.Fatalf("expected 1 stored base for pattern set %d, got %d", patSet, bases)
+	}
+	base := shared.delta.nestedBases[patSet][0]
+	nibbles, ok := assembledExtractHexSymbols(varOuter, shared)
+	if !ok {
+		t.Fatal("variant hex projection failed")
+	}
+	edits, _, matched := responseDeltaEditsWithin(base.nibbles, nibbles, assembledDeltaMaxEdits)
+	if !matched || len(edits) == 0 {
+		t.Fatalf("variant did not align with stored base (matched=%v edits=%d)", matched, len(edits))
+	}
+	for phase := range 2 {
+		segs := buildAssembledHexSegs(base, nibbles, edits, phase)
+		if assembledSegsMaterialize(segs) != assembledNibbleView(nibbles, phase) {
+			t.Fatalf("phase %d delta segments did not reconstruct exact view", phase)
+		}
+	}
+	deltaRes = assembledNestedHexDelta(p, varOuter, nibbles, base, edits, shared)
+	return baseRes, deltaRes
+}
+
 // cardPrefixRetry runs carddlp.Visit over the full decoded lane and can match a
 // card whose digit groups span an unbounded run of spaces or dashes. Even when
 // the shipped card regex has a finite patternMaxBytes bound, a base that entered
@@ -1311,18 +1349,9 @@ func TestReassemblyDelta_CardAcrossLongSeparatorRunAfterEdit(t *testing.T) {
 						t.Fatalf("fresh full inspection missed enforcing card: decision=%s findings=%v", reassemblyDecision(want), matchNames(want.findings))
 					}
 
-					shared := &assembledBudget{patterns: patSet.set, produced: map[assembledIdentity]struct{}{}}
-					baseRes := assembledNestedHexAdmitted(p, baseOuter, shared)
+					baseRes, got := runAssembledNestedHexDelta(t, p, patSet.set, baseOuter, varOuter)
 					if hasEnforcingCard(baseRes.findings) {
 						t.Fatalf("base unexpectedly matched enforcing card: %v", matchNames(baseRes.findings))
-					}
-					if shared.delta == nil || len(shared.delta.nestedBases[patSet.set]) != 1 {
-						t.Fatalf("base was not stored for %s", patSet.name)
-					}
-
-					got := assembledNestedHexAdmitted(p, varOuter, shared)
-					if len(shared.delta.nestedBases[patSet.set]) != 1 {
-						t.Fatalf("variant did not reuse stored base (bases=%d)", len(shared.delta.nestedBases[patSet.set]))
 					}
 					if !hasEnforcingCard(got.findings) {
 						t.Fatalf("delta reuse missed enforcing card across long separator run: decision=%s findings=%v", reassemblyDecision(got), matchNames(got.findings))
@@ -1344,7 +1373,8 @@ func TestReassemblyDelta_CardAcrossLongSeparatorRunAfterEdit(t *testing.T) {
 		// sees the entity's decimal digits as wrong hex nibbles, while the
 		// HTML-decoded variant restores the exact valid nibble.
 		plainPos := len(filler) + 1 + len(innerHex) - 1
-		outerCut := 2*plainPos + 1
+		outerHi := 2 * plainPos
+		outerCut := outerHi + 1
 		body := reassemblyBang(outer[:outerCut]) + fmt.Sprintf("&#%d;", outer[outerCut]) + reassemblyBang(outer[outerCut+1:])
 
 		res := sc.ScanTextForDLP(t.Context(), body)
@@ -1352,9 +1382,41 @@ func TestReassemblyDelta_CardAcrossLongSeparatorRunAfterEdit(t *testing.T) {
 			t.Fatalf("ScanTextForDLP missed nested-hex card across long separator run: clean=%v incomplete=%v matches=%v", res.Clean, res.Incomplete, matchNames(res.Matches))
 		}
 
-		// Paired card-view path (ScanTextForDLPWithCardView).
-		paired := sc.ScanTextForDLPWithCardView(t.Context(), body, body+" 0.5")
-		if paired.Clean || !hasEnforcingCard(paired.Matches) {
+		// Paired card-view path (ScanTextForDLPWithCardView): place the high
+		// outer-hex nibble ('3') in a fractional JSON number (3.77) between
+		// non-hex keys so the standalone text view injects extra nibbles ('77')
+		// that turn the trailing card digit into invalid Luhn '7', while the
+		// extractor-produced card view strips the fractional digits and
+		// recovers the valid nested-hex card after HTML-entity decoding.
+		carrierBytes, err := json.Marshal(struct {
+			P string      `json:"p"`
+			Q json.Number `json:"q"`
+			R string      `json:"r"`
+		}{
+			P: reassemblyBang(outer[:outerHi]),
+			Q: json.Number(fmt.Sprintf("%c.77", outer[outerHi])),
+			R: fmt.Sprintf("&#%d;", outer[outerCut]) + reassemblyBang(outer[outerCut+1:]),
+		})
+		if err != nil {
+			t.Fatalf("marshal JSON carrier: %v", err)
+		}
+		extracted := extract.AllStringsFromJSONResult(json.RawMessage(carrierBytes))
+		if extracted.Truncated || len(extracted.Strings) != len(extracted.CardStrings) {
+			t.Fatalf("extract JSON carrier: truncated=%v strings=%d cards=%d", extracted.Truncated, len(extracted.Strings), len(extracted.CardStrings))
+		}
+		joinedText := strings.Join(extracted.Strings, extract.BodyDLPJoinSeparator)
+		joinedCard := strings.Join(extracted.CardStrings, extract.BodyDLPJoinSeparator)
+		if joinedText == joinedCard {
+			t.Fatal("extractor views unexpectedly identical")
+		}
+
+		standalone := sc.ScanTextForDLP(t.Context(), joinedText)
+		if standalone.Incomplete || hasEnforcingCard(standalone.Matches) {
+			t.Fatalf("standalone text view unexpectedly matched enforcing card: clean=%v incomplete=%v matches=%v", standalone.Clean, standalone.Incomplete, matchNames(standalone.Matches))
+		}
+
+		paired := sc.ScanTextForDLPWithCardView(t.Context(), joinedText, joinedCard)
+		if paired.Clean || paired.Incomplete || !hasEnforcingCard(paired.Matches) {
 			t.Fatalf("ScanTextForDLPWithCardView missed nested-hex card across long separator run: clean=%v incomplete=%v matches=%v", paired.Clean, paired.Incomplete, matchNames(paired.Matches))
 		}
 	})
@@ -1407,14 +1469,11 @@ func TestReassemblyDelta_ValidateAtUnboundedContextAfterEdit(t *testing.T) {
 	if got := reassemblyDecision(assembledNestedHexAdmitted(sc.reassemblyPlan, varOuter, freshNestedBudget())); got != "DETECT" {
 		t.Fatalf("fresh inspection of validateAt variant = %s, want DETECT", got)
 	}
-	shared := freshNestedBudget()
-	if got := reassemblyDecision(assembledNestedHexAdmitted(sc.reassemblyPlan, baseOuter, shared)); got == "DETECT" {
+	baseRes, deltaRes := runAssembledNestedHexDelta(t, sc.reassemblyPlan, textDLPAllPatterns, baseOuter, varOuter)
+	if got := reassemblyDecision(baseRes); got == "DETECT" {
 		t.Fatalf("base ending in ';' must not match")
 	}
-	if nestedBaseCount(shared) != 1 {
-		t.Fatalf("base was not stored (bases=%d)", nestedBaseCount(shared))
-	}
-	if got := reassemblyDecision(assembledNestedHexAdmitted(sc.reassemblyPlan, varOuter, shared)); got != "DETECT" {
+	if got := reassemblyDecision(deltaRes); got != "DETECT" {
 		t.Fatalf("delta reuse missed finite validateAt match changed after long space run: %s", got)
 	}
 }
@@ -1490,12 +1549,10 @@ func TestReassemblyDelta_CardAndBuiltinParity(t *testing.T) {
 						patterns: tc.patSet,
 						produced: map[assembledIdentity]struct{}{},
 					}, false)
-					shared := &assembledBudget{
-						patterns: tc.patSet,
-						produced: map[assembledIdentity]struct{}{},
+					baseRes, got := runAssembledNestedHexDelta(t, p, tc.patSet, baseOuter, varOuter)
+					if HasEnforcingMatch(baseRes.findings) {
+						t.Fatalf("base unexpectedly produced enforcing match: %v", matchNames(baseRes.findings))
 					}
-					_ = assembledNestedHexAdmitted(p, baseOuter, shared)
-					got := assembledNestedHexAdmitted(p, varOuter, shared)
 					if HasEnforcingMatch(want.findings) != HasEnforcingMatch(got.findings) {
 						t.Fatalf("parity mismatch: full=%v (%v), delta=%v (%v)",
 							HasEnforcingMatch(want.findings), matchNames(want.findings),
