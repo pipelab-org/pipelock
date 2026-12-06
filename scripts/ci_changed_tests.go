@@ -495,8 +495,25 @@ type symbolSeed struct {
 	pkgName string
 	symbol  string
 	reason  string
-	file    string
+	files   map[string]bool
 	hops    int
+}
+
+func cloneFiles(files map[string]bool) map[string]bool {
+	out := make(map[string]bool, len(files))
+	for f := range files {
+		out[f] = true
+	}
+	return out
+}
+
+func sortedMapKeys[V any](m map[string]V) []string {
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	return keys
 }
 
 func symbolMatchesPackage(seed symbolSeed, targetPkg string) bool {
@@ -703,19 +720,27 @@ func selectWithImpacted(base, head string, includeImpacted bool, limits impactLi
 			if rec.isTestFile {
 				reason = reasonHelper
 			}
-			seed := symbolSeed{pkgName: rec.pkgName, symbol: rec.symbol, reason: reason, file: rec.file, hops: 0}
+			seed := symbolSeed{
+				pkgName: rec.pkgName,
+				symbol:  rec.symbol,
+				reason:  reason,
+				files:   map[string]bool{rec.file: true},
+				hops:    0,
+			}
 			seeds = append(seeds, seed)
 			if !rec.isTestFile && rec.isFuncOrMethod {
 				implFuncFiles[rec.file] = append(implFuncFiles[rec.file], seed)
 			}
 		}
 
-		for key, headRec := range headSnap.decls {
+		for _, key := range sortedMapKeys(headSnap.decls) {
+			headRec := headSnap.decls[key]
 			if baseRec, ok := baseSnap.decls[key]; !ok || baseRec.source != headRec.source {
 				recordChangedDecl(headRec)
 			}
 		}
-		for key, baseRec := range baseSnap.decls {
+		for _, key := range sortedMapKeys(baseSnap.decls) {
+			baseRec := baseSnap.decls[key]
 			if _, ok := headSnap.decls[key]; !ok {
 				recordChangedDecl(baseRec)
 			}
@@ -727,13 +752,21 @@ func selectWithImpacted(base, head string, includeImpacted bool, limits impactLi
 			sameFile bool
 		}
 		seedCompanion := func(seed symbolSeed, testFile string) bool {
-			if seed.file == "" {
-				return false
+			for f := range seed.files {
+				if f == "" {
+					continue
+				}
+				if strings.HasSuffix(f, "_test.go") {
+					if f == testFile {
+						return true
+					}
+					continue
+				}
+				if isCompanionTestFile(f, testFile) {
+					return true
+				}
 			}
-			if strings.HasSuffix(seed.file, "_test.go") {
-				return seed.file == testFile
-			}
-			return isCompanionTestFile(seed.file, testFile)
+			return false
 		}
 
 		// Bounded transitive propagation: max 1 hop through impl wrappers and max
@@ -749,11 +782,26 @@ func selectWithImpacted(base, head string, includeImpacted bool, limits impactLi
 				k := s.pkgName + "|" + s.symbol
 				if prev, ok := active[k]; ok {
 					if s.hops < prev.hops || (s.hops == prev.hops && reasonPriority(s.reason) < reasonPriority(prev.reason)) {
+						s.files = cloneFiles(s.files)
 						active[k] = s
 						return true
 					}
+					if s.hops == prev.hops && reasonPriority(s.reason) == reasonPriority(prev.reason) {
+						added := false
+						for f := range s.files {
+							if !prev.files[f] {
+								prev.files[f] = true
+								added = true
+							}
+						}
+						if added {
+							active[k] = prev
+						}
+						return added
+					}
 					return false
 				}
+				s.files = cloneFiles(s.files)
 				active[k] = s
 				return true
 			}
@@ -763,9 +811,10 @@ func selectWithImpacted(base, head string, includeImpacted bool, limits impactLi
 			changed := true
 			for changed {
 				changed = false
-				current := make([]symbolSeed, 0, len(active))
-				for _, seed := range active {
-					current = append(current, seed)
+				activeKeys := sortedMapKeys(active)
+				current := make([]symbolSeed, 0, len(activeKeys))
+				for _, k := range activeKeys {
+					current = append(current, active[k])
 				}
 				for _, id := range headSnap.implDecls {
 					for _, seed := range current {
@@ -774,7 +823,7 @@ func selectWithImpacted(base, head string, includeImpacted bool, limits impactLi
 						}
 						// Impl-to-impl propagation stays within the same implementation package.
 						if id.pkgName == seed.pkgName && id.refs[seed.symbol] {
-							if addSeed(symbolSeed{pkgName: id.pkgName, symbol: id.symbol, reason: seed.reason, file: seed.file, hops: seed.hops + 1}) {
+							if addSeed(symbolSeed{pkgName: id.pkgName, symbol: id.symbol, reason: seed.reason, files: seed.files, hops: seed.hops + 1}) {
 								changed = true
 							}
 						}
@@ -786,7 +835,7 @@ func selectWithImpacted(base, head string, includeImpacted bool, limits impactLi
 							continue
 						}
 						if td.refs[seed.symbol] && symbolMatchesPackage(seed, td.pkgName) {
-							if addSeed(symbolSeed{pkgName: td.pkgName, symbol: td.symbol, reason: seed.reason, file: seed.file, hops: seed.hops + 1}) {
+							if addSeed(symbolSeed{pkgName: td.pkgName, symbol: td.symbol, reason: seed.reason, files: seed.files, hops: seed.hops + 1}) {
 								changed = true
 							}
 						}
@@ -794,8 +843,10 @@ func selectWithImpacted(base, head string, includeImpacted bool, limits impactLi
 				}
 			}
 			matchedTests := make(map[string]testMatch)
+			activeKeys := sortedMapKeys(active)
 			for _, t := range headSnap.allTests {
-				for _, seed := range active {
+				for _, k := range activeKeys {
+					seed := active[k]
 					if t.refs[seed.symbol] && symbolMatchesPackage(seed, t.pkgName) {
 						m := testMatch{
 							reason:   seed.reason,
@@ -824,17 +875,19 @@ func selectWithImpacted(base, head string, includeImpacted bool, limits impactLi
 			}
 		}
 
-		// 4. Companion-file fallback for impl files with changed func/method decls
-		// whose symbols matched zero tests (e.g., unexported internal helpers or
-		// interface/promoted methods).
+		// 4. Companion-file fallback for impl files with any changed func/method
+		// decl that individually matched zero tests (e.g., unexported internal
+		// helpers or embedded/interface methods edited alongside another func).
 		if len(implFuncFiles) > 0 {
-			implFiles := make([]string, 0, len(implFuncFiles))
-			for f := range implFuncFiles {
-				implFiles = append(implFiles, f)
-			}
-			sort.Strings(implFiles)
-			for _, f := range implFiles {
-				if len(propagate(implFuncFiles[f])) > 0 {
+			for _, f := range sortedMapKeys(implFuncFiles) {
+				unmatched := false
+				for _, seed := range implFuncFiles[f] {
+					if len(propagate([]symbolSeed{seed})) == 0 {
+						unmatched = true
+						break
+					}
+				}
+				if !unmatched {
 					continue
 				}
 				for _, t := range headSnap.allTests {

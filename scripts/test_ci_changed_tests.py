@@ -1297,6 +1297,88 @@ class ImpactedTestsTest(unittest.TestCase):
                 [("TestServerBehavior", "companion_impact")],
             )
 
+    def test_mixed_matched_and_unmatched_funcs_in_same_file_keep_companion(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            git = self._init_repo(root, {
+                "go.mod": "module example.test/fixture\n\ngo 1.26\n",
+                "server.go": (
+                    "package fixture\n"
+                    "func Value() int { return 1 }\n"
+                    "type base struct{}\n"
+                    "func (base) Serve() int { return 1 }\n"
+                ),
+                "value_test.go": (
+                    "package fixture_test\nimport (\"testing\"; fixture \"example.test/fixture\")\n"
+                    "func TestValue(t *testing.T) { _ = fixture.Value() }\n"
+                ),
+                "server_test.go": (
+                    "package fixture_test\nimport \"testing\"\n"
+                    "func TestServerBehavior(t *testing.T) {}\n"
+                ),
+            })
+            (root / "server.go").write_text(
+                "package fixture\n"
+                "func Value() int { return 2 }\n"
+                "type base struct{}\n"
+                "func (base) Serve() int { return 2 }\n"
+            )
+            git("add", ".")
+            git("commit", "-m", "head")
+            selection = json.loads(self._select(root).stdout)
+            self.assertEqual(
+                sorted((x["name"], x["reason"]) for x in selection["impacted"]),
+                [("TestServerBehavior", "companion_impact"), ("TestValue", "impl_impact")],
+            )
+
+    def test_equal_hop_shared_helper_selection_is_deterministic_across_runs(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            git = self._init_repo(root, {
+                "go.mod": "module example.test/fixture\n\ngo 1.26\n",
+                "a.go": "package fixture\nfunc A() int { return 1 }\n",
+                "b.go": "package fixture\nfunc B() int { return 1 }\n",
+                "shared_test.go": "package fixture\nfunc sharedHelper() int { return A() + B() }\n",
+                "a_test.go": "package fixture\nimport \"testing\"\nfunc TestA(t *testing.T) { _ = sharedHelper() }\n",
+                "b_test.go": "package fixture\nimport \"testing\"\nfunc TestB(t *testing.T) { _ = sharedHelper() }\n",
+            })
+            (root / "a.go").write_text("package fixture\nfunc A() int { return 2 }\n")
+            (root / "b.go").write_text("package fixture\nfunc B() int { return 2 }\n")
+            git("add", ".")
+            git("commit", "-m", "head")
+
+            winners = set()
+            for _ in range(15):
+                selection = json.loads(self._select(
+                    root, "--max-impacted-per-package", "1", "--max-impacted-total", "1",
+                ).stdout)
+                winners.add(tuple(x["name"] for x in selection["impacted"]))
+            self.assertEqual(winners, {("TestA",)})
+
+    def test_hop_ceiling_stops_deep_helper_chain(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            git = self._init_repo(root, {
+                "go.mod": "module example.test/fixture\n\ngo 1.26\n",
+                "lib.go": "package fixture\nfunc Root() int { return 1 }\n",
+                "helpers_test.go": (
+                    "package fixture\n"
+                    "func h1() int { return Root() }\n"
+                    "func h2() int { return h1() }\n"
+                    "func h3() int { return h2() }\n"
+                ),
+                "other_test.go": (
+                    "package fixture\nimport \"testing\"\n"
+                    "func TestAtHop2(t *testing.T) { _ = h2() }\n"
+                    "func TestAtHop3(t *testing.T) { _ = h3() }\n"
+                ),
+            })
+            (root / "lib.go").write_text("package fixture\nfunc Root() int { return 2 }\n")
+            git("add", ".")
+            git("commit", "-m", "head")
+            selection = json.loads(self._select(root).stdout)
+            self.assertEqual([x["name"] for x in selection["impacted"]], ["TestAtHop2"])
+
     def test_deleted_helper_and_transitive_helper_impact(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -1700,6 +1782,53 @@ class ImpactedTestsTest(unittest.TestCase):
             summary_text = summary_file.read_text(encoding="utf-8")
             self.assertIn("\\|bad", summary_text)
             self.assertIn("| Direct changed tests | 0 | 0 | none |", summary_text)
+            self.assertIn("| Intra-package impacted race | 0 | 0 | capped (0 runnable) |", summary_text)
+
+    def test_edited_only_head_respects_impacted_reserve(self):
+        package = "example.test/internal/proxy"
+        direct = [{"package": "./internal/proxy", "file": "internal/proxy/a_test.go", "name": "TestEdited", "new": False}]
+        impacted = [{"package": "./internal/proxy", "file": "internal/proxy/b_test.go", "name": "TestImpacted", "reason": "impl_impact"}]
+        plan = {
+            "trees": {"proxy": {"TestEdited": 10.0}},
+            "names": {tree: ([] if tree != "proxy" else ["TestEdited"]) for tree in planner.TEST_SPLITS},
+            "packages": {},
+            "inventory": [package],
+        }
+        commands = []
+
+        def fake_run(command, stream, root, remaining):
+            commands.append(list(command))
+            return 0
+
+        def fake_resolve(items, tags, import_paths=None):
+            if import_paths is not None:
+                for item in items:
+                    import_paths[item["package"]] = package
+            return {package: sorted({item["name"] for item in items})}
+
+        with tempfile.TemporaryDirectory() as directory:
+            summary_file = Path(directory) / "edited-reserve.md"
+            with patch.object(planner, "measurement_base", return_value=nullcontext(Path("base"))), \
+                 patch.object(planner, "runnable_changed_tests", side_effect=fake_resolve), \
+                 patch.object(planner, "prediction_plan", return_value=plan), \
+                 patch.object(planner, "list_packages", return_value=[package]), \
+                 patch.object(planner, "run_measurement", side_effect=fake_run), \
+                 patch.object(planner, "base_pair_needed", return_value=False), \
+                 patch.object(planner, "check_budget", return_value=0), \
+                 redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+                # Remaining time equals IMPACTED_RESERVE_SECONDS + 10s, so edited-only
+                # direct head skips cleanly while impacted still runs with full reserve.
+                status = planner.measure_changed_tests(
+                    direct, "", Path(directory) / "changed.json", "base-sha",
+                    deadline_seconds=planner.IMPACTED_RESERVE_SECONDS + 10.0,
+                    clock=lambda: 0.0,
+                    impacted=impacted, truncated=[], summary_path=summary_file,
+                )
+            self.assertEqual(status, 0)
+            self.assertEqual(len(commands), 1)
+            self.assertNotIn("-json", commands[0])
+            self.assertIn("-run=^(?:TestImpacted)$", commands[0])
+            self.assertIn("| Direct changed tests | 1 | 1 | partial (deadline) |", summary_file.read_text(encoding="utf-8"))
 
         with patch.object(planner.sys, "argv", ["ci_test_packages.py", "--include-impacted"]), \
              redirect_stderr(io.StringIO()) as err:

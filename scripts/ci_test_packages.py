@@ -1291,7 +1291,7 @@ def write_changed_race_summary(
         "| --- | ---: | ---: | --- |",
         f"| Direct changed tests | {len(direct_selected)} | {direct_count} | {_escape_md_cell(direct_status)} |",
         f"| Intra-package impacted race | {len(impacted_ran)} | {impacted_count} | "
-        f"{'incomplete' if impacted_incomplete else ('failed' if impacted_failed else ('none' if not impacted_ran and not truncated else 'passed'))} |",
+        f"{'incomplete' if impacted_incomplete else ('failed' if impacted_failed else ('capped (0 runnable)' if not impacted_ran and truncated else ('none' if not impacted_ran else 'passed')))} |",
     ]
     if truncated:
         lines.extend([
