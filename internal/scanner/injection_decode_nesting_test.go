@@ -2053,6 +2053,185 @@ func TestInjectionDecodeNestingRecomputationWorkBounded(t *testing.T) {
 		}
 	})
 
+	t.Run("multi_pass_span_decoders_charged_per_round", func(t *testing.T) {
+		pad := strings.Repeat("ordinary context text 0123456789 ", 512) // ~16 KiB
+		cases := []struct {
+			name        string
+			root        string
+			stepLabel   string
+			stepKind    injectionDecodeStepKind
+			minRounds   int
+			tightRounds int
+		}{
+			{
+				name:        "percent_multi_round",
+				root:        pad + "%" + strings.Repeat("25", 40) + "41 a+b " + `\u0042` + " +AGc- &amp; <b>x</b> =3D",
+				stepLabel:   "percent_decoded",
+				stepKind:    injectionStepPercent,
+				minRounds:   30,
+				tightRounds: 4,
+			},
+			{
+				name:        "url_form_multi_round",
+				root:        pad + "%" + strings.Repeat("25", 40) + "41+z " + `\u0042` + " &amp; <b>x</b> " + string(rune(0xE0061)) + " =3D",
+				stepLabel:   "url_decoded",
+				stepKind:    injectionStepURLForm,
+				minRounds:   30,
+				tightRounds: 4,
+			},
+			{
+				name:        "html_entity_multi_pass",
+				root:        pad + "&" + strings.Repeat("amp;", 12) + "lt; " + `\u0042` + " +AGc- %41 a+b <b>x</b> =3D",
+				stepLabel:   "html_entity_decoded",
+				stepKind:    injectionStepHTMLEntity,
+				minRounds:   10,
+				tightRounds: 3,
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				buildLineage := func(t *testing.T, workLimit int) (*injectionDecodeQueue, *injectionWalk, int, *int) {
+					t.Helper()
+					q := newInjectionDecodeQueue(tc.root, false)
+					hookBytes := 0
+					q.onNestingDerive = func(_, n int) {
+						hookBytes += n
+					}
+					w := &injectionWalk{
+						queue:                &q,
+						workLimit:            outboundInjectionDecodeWorkBytes,
+						nestingWorkLimit:     workLimit,
+						includeLegacyCovered: true,
+						visit: func(_ int, _, _ injectionDecodeView, _ injectionDecodeAlignment, _ bool, _ *responseDeltaProof) bool {
+							return true
+						},
+					}
+					// Build a depth-5 phase-1 lineage whose first step is the
+					// multi-pass decoder under test, followed by 4 independent
+					// single-pass steps so nesting stays at level 1 while
+					// phase 2 must replay the multi-pass ancestor step.
+					var steps []injectionDecodeStepKind
+					steps = append(steps, tc.stepKind)
+					for _, kind := range []injectionDecodeStepKind{
+						injectionStepJSONUnicode,
+						injectionStepUTF7,
+						injectionStepHTMLEntity,
+						injectionStepPercent,
+						injectionStepHTMLText,
+						injectionStepUnicodeTags,
+					} {
+						if kind == tc.stepKind || (tc.stepKind == injectionStepURLForm && (kind == injectionStepPercent || kind == injectionStepUTF7)) {
+							continue
+						}
+						steps = append(steps, kind)
+						if len(steps) == responseDecodeMaxDepth {
+							break
+						}
+					}
+					head := 0
+					for _, wantKind := range steps {
+						parent := q.decodeView(head)
+						children, _ := expandResponseDecodeStep(t.Context(), parent.text, responseDecodeStepOptions{
+							applied: parent.applied, additionalInjection: true, recoverQP: true,
+						})
+						var matched *injectionDecodeView
+						for i := range children {
+							if children[i].stepKind == wantKind {
+								matched = &children[i]
+								break
+							}
+						}
+						if matched == nil {
+							t.Fatalf("step kind %d not produced at depth %d", wantKind, parent.depth)
+						}
+						var pn injectionParentNesting
+						if !w.admit(head, parent, false, &pn, *matched) {
+							t.Fatalf("phase-1 admit kind %d stopped walk", wantKind)
+						}
+						head = len(q.views) - 1
+					}
+					w.extended = true
+					return &q, w, head, &hookBytes
+				}
+
+				findQPChild := func(t *testing.T, q *injectionDecodeQueue, head int) (injectionDecodeView, injectionDecodeView) {
+					t.Helper()
+					parent := q.decodeView(head)
+					children, _ := expandResponseDecodeStep(t.Context(), parent.text, responseDecodeStepOptions{
+						applied: parent.applied, additionalInjection: true, recoverQP: true, withSpans: true,
+					})
+					for _, ch := range children {
+						if ch.stepKind == injectionStepQuotedPrintable {
+							return parent, ch
+						}
+					}
+					t.Fatalf("no quoted-printable child at head %d", head)
+					return injectionDecodeView{}, injectionDecodeView{}
+				}
+
+				// First measure unbounded derivation cost: must reflect the
+				// multiple rounds of the multi-pass ancestor, not one parent length.
+				qFull, wFull, headFull, fullHook := buildLineage(t, 1<<30)
+				parentFull, childFull := findQPChild(t, qFull, headFull)
+				var pnFull injectionParentNesting
+				beforeFull := len(qFull.views)
+				if !wFull.admit(headFull, parentFull, true, &pnFull, childFull) {
+					t.Fatal("unbounded admit stopped walk")
+				}
+				if len(qFull.views) != beforeFull+1 || wFull.incomplete {
+					t.Fatalf("unbounded shallow child not admitted cleanly (views %d->%d, incomplete=%v)", beforeFull, len(qFull.views), wFull.incomplete)
+				}
+				if *fullHook != wFull.nestingWork {
+					t.Fatalf("full hookBytes (%d) != w.nestingWork (%d)", *fullHook, wFull.nestingWork)
+				}
+				minExpectedWork := tc.minRounds * len(tc.root)
+				if wFull.nestingWork < minExpectedWork {
+					t.Fatalf("multi-pass derivation charged only %d bytes (< %d for >=%d rounds of %d-byte parent)",
+						wFull.nestingWork, minExpectedWork, tc.minRounds, len(tc.root))
+				}
+
+				// Now set a tight budget above the single-pass 5-step minimum
+				// (so pre-check cannot reject it up front) but well below the
+				// real multi-round cost: the decoder must stop when the budget
+				// is spent, mark incomplete, and NEVER admit the child with an
+				// estimated depth.
+				tightLimit := (responseDecodeMaxDepth + tc.tightRounds) * len(tc.root)
+				if tightLimit >= wFull.nestingWork {
+					t.Fatalf("test setup invalid: tightLimit (%d) >= fullWork (%d)", tightLimit, wFull.nestingWork)
+				}
+				qTight, wTight, headTight, tightHook := buildLineage(t, tightLimit)
+				parentTight, childTight := findQPChild(t, qTight, headTight)
+				var pnTight injectionParentNesting
+				beforeTight := len(qTight.views)
+				if !wTight.admit(headTight, parentTight, true, &pnTight, childTight) {
+					t.Fatal("tight admit stopped walk")
+				}
+				if len(qTight.views) != beforeTight {
+					t.Fatalf("child was admitted despite exhausting multi-pass nesting budget (views %d->%d, work=%d, limit=%d)",
+						beforeTight, len(qTight.views), wTight.nestingWork, tightLimit)
+				}
+				if !wTight.incomplete || !pnTight.exhausted {
+					t.Fatalf("exhausted multi-pass nesting derivation did not fail closed (incomplete=%v exhausted=%v work=%d limit=%d)",
+						wTight.incomplete, pnTight.exhausted, wTight.nestingWork, tightLimit)
+				}
+				if *tightHook != wTight.nestingWork || wTight.nestingWork > tightLimit {
+					t.Fatalf("nestingWork (%d, hook=%d) exceeded tightLimit (%d)", wTight.nestingWork, *tightHook, tightLimit)
+				}
+
+				// Verify exactNesting also enforces per-round limits on multi-pass ancestors.
+				qExact, _, headExact, exactHook := buildLineage(t, tightLimit)
+				exactWork := 0
+				if _, ok := qExact.exactNesting(headExact, &exactWork, tightLimit); ok {
+					t.Fatalf("exactNesting succeeded despite exhausting multi-pass budget (work=%d, limit=%d)", exactWork, tightLimit)
+				}
+				if *exactHook != exactWork || exactWork > tightLimit || exactWork == 0 {
+					t.Fatalf("exactNesting work (%d, hook=%d) invalid for tightLimit (%d)", exactWork, *exactHook, tightLimit)
+				}
+			})
+		}
+	})
+
 	t.Run("within_budget_verdicts_and_differential_parity", func(t *testing.T) {
 		pad := strings.Repeat("ordinary context line for padding\n", 8)
 		cases := []struct {

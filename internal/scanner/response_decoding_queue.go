@@ -300,6 +300,39 @@ func (q *injectionDecodeQueue) add(stored storedInjectionView, view injectionDec
 
 const injectionNestWorkMinStep = 256
 
+type nestingWorkBudget struct {
+	used  *int
+	limit int
+	onUse func(bytes int)
+}
+
+func (b *nestingWorkBudget) charge(bytes int) bool {
+	if b == nil || b.used == nil {
+		return true
+	}
+	if bytes > b.limit-*b.used {
+		return false
+	}
+	*b.used += bytes
+	if b.onUse != nil {
+		b.onUse(bytes)
+	}
+	return true
+}
+
+func (q *injectionDecodeQueue) stepBudget(index int, work *int, workLimit int) *nestingWorkBudget {
+	if work == nil {
+		return nil
+	}
+	var onUse func(int)
+	if q.onNestingDerive != nil {
+		onUse = func(bytes int) {
+			q.onNestingDerive(index, bytes)
+		}
+	}
+	return &nestingWorkBudget{used: work, limit: workLimit, onUse: onUse}
+}
+
 func (q *injectionDecodeQueue) viewLen(index int) int {
 	v := &q.views[index]
 	if v.lines != nil || v.edits != nil {
@@ -308,12 +341,15 @@ func (q *injectionDecodeQueue) viewLen(index int) int {
 	return len(v.text)
 }
 
-func (q *injectionDecodeQueue) nestingStepWorkBytes(parentIndex, childIndex int) int {
-	childLen := q.viewLen(childIndex)
-	if q.views[childIndex].stepKind == injectionStepExtract {
+func nestingStepWorkBytesFor(stepKind injectionDecodeStepKind, parentLen, childLen int) int {
+	if stepKind == injectionStepExtract {
 		return max(childLen, injectionNestWorkMinStep)
 	}
-	return max(q.viewLen(parentIndex), childLen, injectionNestWorkMinStep)
+	return max(parentLen, childLen, injectionNestWorkMinStep)
+}
+
+func (q *injectionDecodeQueue) nestingStepWorkBytes(parentIndex, childIndex int) int {
+	return nestingStepWorkBytesFor(q.views[childIndex].stepKind, q.viewLen(parentIndex), q.viewLen(childIndex))
 }
 
 func (q *injectionDecodeQueue) canDeriveNesting(index, work, workLimit int) bool {
@@ -364,11 +400,9 @@ func (q *injectionDecodeQueue) nesting(index int, work *int, workLimit int) (inj
 	for i := len(chain) - 1; i >= 0; i-- {
 		next := chain[i]
 		stepCost := q.nestingStepWorkBytes(cur, next)
-		if work != nil {
-			*work += stepCost
-		}
-		if q.onNestingDerive != nil {
-			q.onNestingDerive(next, stepCost)
+		budget := q.stepBudget(next, work, workLimit)
+		if !budget.charge(stepCost) {
+			return injectionNesting{}, nil, false
 		}
 		if q.views[next].stepKind == injectionStepExtract {
 			stored := q.views[next]
@@ -379,7 +413,11 @@ func (q *injectionDecodeQueue) nesting(index int, work *int, workLimit int) (inj
 				prevText = q.decodeView(cur).text
 			}
 			view := q.decodeView(next)
-			nesting = deriveInjectionNestingForView(prevText, nesting, view)
+			var ok bool
+			nesting, ok = deriveInjectionNestingForViewWithBudget(prevText, nesting, view, true, budget)
+			if !ok {
+				return injectionNesting{}, nil, false
+			}
 			prevText = view.text
 			prevLoaded = true
 		}
@@ -418,11 +456,9 @@ func (q *injectionDecodeQueue) exactNesting(index int, work *int, workLimit int)
 	for i := len(chain) - 1; i >= 0; i-- {
 		next := chain[i]
 		stepCost := q.nestingStepWorkBytes(cur, next)
-		if work != nil {
-			*work += stepCost
-		}
-		if q.onNestingDerive != nil {
-			q.onNestingDerive(next, stepCost)
+		budget := q.stepBudget(next, work, workLimit)
+		if !budget.charge(stepCost) {
+			return injectionNesting{}, false
 		}
 		if q.views[next].stepKind == injectionStepExtract {
 			stored := q.views[next]
@@ -433,7 +469,11 @@ func (q *injectionDecodeQueue) exactNesting(index int, work *int, workLimit int)
 				prevText = q.decodeView(cur).text
 			}
 			view := q.decodeView(next)
-			exact = deriveInjectionNestingForViewExact(prevText, exact, view)
+			var ok bool
+			exact, ok = deriveInjectionNestingForViewWithBudget(prevText, exact, view, false, budget)
+			if !ok {
+				return injectionNesting{}, false
+			}
 			prevText = view.text
 			prevLoaded = true
 		}

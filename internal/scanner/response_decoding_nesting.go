@@ -150,22 +150,31 @@ func validInjectionDecodeSpans(parentLen, childLen int, spans []injectionDecodeS
 // exact spans are unavailable or fail validation, the whole output falls back
 // conservatively to one level deeper than the parent's deepest byte.
 func deriveInjectionNestingForView(parent string, nesting injectionNesting, view injectionDecodeView) injectionNesting {
-	return deriveInjectionNestingForViewWithMode(parent, nesting, view, true)
+	n, _ := deriveInjectionNestingForViewWithBudget(parent, nesting, view, true, nil)
+	return n
 }
 
 func deriveInjectionNestingForViewExact(parent string, nesting injectionNesting, view injectionDecodeView) injectionNesting {
-	return deriveInjectionNestingForViewWithMode(parent, nesting, view, false)
+	n, _ := deriveInjectionNestingForViewWithBudget(parent, nesting, view, false, nil)
+	return n
 }
 
-func deriveInjectionNestingForViewWithMode(parent string, nesting injectionNesting, view injectionDecodeView, compress bool) injectionNesting {
+// deriveInjectionNestingForViewWithBudget assigns per-byte nesting levels to
+// view while charging multi-pass span decoding rounds against budget. It
+// returns ok=false only when budget is exhausted, signaling the caller to mark
+// the view incomplete rather than admitting it with an estimated depth.
+func deriveInjectionNestingForViewWithBudget(parent string, nesting injectionNesting, view injectionDecodeView, compress bool, budget *nestingWorkBudget) (injectionNesting, bool) {
 	if view.stepKind == injectionStepExtract {
-		return deriveInjectionNestingFromExtract(len(parent), nesting, len(view.text), view.sourceStart, view.sourceEnd)
+		return deriveInjectionNestingFromExtract(len(parent), nesting, len(view.text), view.sourceStart, view.sourceEnd), true
 	}
 	if view.hasSpans {
-		return deriveInjectionNestingFromSpansWithMode(len(parent), nesting, len(view.text), view.spans, true, compress)
+		return deriveInjectionNestingFromSpansWithMode(len(parent), nesting, len(view.text), view.spans, true, compress), true
 	}
-	spans, ok := decodeStepSpans(view.stepKind, parent, view.text)
-	return deriveInjectionNestingFromSpansWithMode(len(parent), nesting, len(view.text), spans, ok, compress)
+	spans, ok, exhausted := decodeStepSpansWithBudget(view.stepKind, parent, view.text, budget)
+	if exhausted {
+		return injectionNesting{}, false
+	}
+	return deriveInjectionNestingFromSpansWithMode(len(parent), nesting, len(view.text), spans, ok, compress), true
 }
 
 func deriveInjectionNestingFromExtract(parentLen int, nesting injectionNesting, childLen, sourceStart, sourceEnd int) injectionNesting {

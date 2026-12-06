@@ -130,9 +130,20 @@ func composeInjectionDecodeSpans(ab, bc []injectionDecodeSpan) []injectionDecode
 // decodeStepSpans re-runs the single decoder identified by kind on parent and
 // returns its exact replacement spans when the output matches child.
 func decodeStepSpans(kind injectionDecodeStepKind, parent, child string) ([]injectionDecodeSpan, bool) {
+	spans, ok, _ := decodeStepSpansWithBudget(kind, parent, child, nil)
+	return spans, ok
+}
+
+// decodeStepSpansWithBudget re-runs the single decoder identified by kind on
+// parent while charging each additional pass of multi-pass decoders (HTML
+// entity, URL-form, and percent decoding) against budget. Round 0 is charged by
+// the caller's base step work charge. When budget is spent, exhausted is true
+// and the caller must fail closed without falling back to an estimated depth.
+func decodeStepSpansWithBudget(kind injectionDecodeStepKind, parent, child string, budget *nestingWorkBudget) ([]injectionDecodeSpan, bool, bool) {
 	var decoded string
 	var spans []injectionDecodeSpan
 	var ok bool
+	var exhausted bool
 	switch kind {
 	case injectionStepJSONUnicode:
 		decoded, spans = decodeJSONUnicodeEscapesWithSpans(parent)
@@ -141,13 +152,13 @@ func decodeStepSpans(kind injectionDecodeStepKind, parent, child string) ([]inje
 		decoded, spans = injectionUTF7ViewWithSpans(parent, true)
 		ok = len(spans) > 0
 	case injectionStepHTMLEntity:
-		decoded, spans, _ = decodeHTMLEntitiesWithSpans(parent)
+		decoded, spans, _, exhausted = decodeHTMLEntitiesWithSpansBudget(parent, budget)
 		ok = len(spans) > 0
 	case injectionStepURLForm:
-		decoded, spans = iterativeDecodeWithSpans(parent, true)
+		decoded, spans, exhausted = iterativeDecodeWithSpansBudget(parent, true, budget)
 		ok = len(spans) > 0
 	case injectionStepPercent:
-		decoded, spans = iterativeDecodeWithSpans(parent, false)
+		decoded, spans, exhausted = iterativeDecodeWithSpansBudget(parent, false, budget)
 		ok = len(spans) > 0
 	case injectionStepHTMLText:
 		decoded, spans, ok = injectionHTMLTextWithSpans(parent, true)
@@ -159,12 +170,15 @@ func decodeStepSpans(kind injectionDecodeStepKind, parent, child string) ([]inje
 		decoded, spans = decodeTagsWithSpans(parent)
 		ok = len(spans) > 0
 	default:
-		return nil, false
+		return nil, false, false
+	}
+	if exhausted {
+		return nil, false, true
 	}
 	if !ok || decoded != child {
-		return nil, false
+		return nil, false, false
 	}
-	return spans, true
+	return spans, true, false
 }
 
 func decodeJSONUnicodeEscapesWithSpans(s string) (string, []injectionDecodeSpan) {
@@ -288,23 +302,36 @@ func injectionUTF7ViewWithSpans(text string, withSpans bool) (string, []injectio
 }
 
 func decodeHTMLEntitiesWithSpans(text string) (string, []injectionDecodeSpan, bool) {
+	decoded, spans, converged, _ := decodeHTMLEntitiesWithSpansBudget(text, nil)
+	return decoded, spans, converged
+}
+
+func decodeHTMLEntitiesWithSpansBudget(text string, budget *nestingWorkBudget) (string, []injectionDecodeSpan, bool, bool) {
 	if !strings.Contains(text, "&") || !htmlEntityChanges(text) {
-		return text, nil, true
+		return text, nil, true, false
 	}
 	cur := text
 	var spans []injectionDecodeSpan
 	for passes := range maxHTMLEntityDecodePasses {
-		if passes > 0 && !htmlEntityChanges(cur) {
-			return cur, spans, true
+		if passes > 0 {
+			if !budget.charge(max(len(cur), injectionNestWorkMinStep)) {
+				return "", nil, false, true
+			}
+			if !htmlEntityChanges(cur) {
+				return cur, spans, true, false
+			}
 		}
 		next, passSpans := htmlEntityDecodePassWithSpans(cur)
 		if len(passSpans) == 0 {
-			return cur, spans, true
+			return cur, spans, true, false
 		}
 		spans = composeInjectionDecodeSpans(spans, passSpans)
 		cur = next
 	}
-	return cur, spans, !htmlEntityChanges(cur)
+	if budget != nil {
+		return cur, spans, false, false
+	}
+	return cur, spans, !htmlEntityChanges(cur), false
 }
 
 func htmlEntityDecodePassWithSpans(text string) (string, []injectionDecodeSpan) {
@@ -373,9 +400,19 @@ func htmlEntityDecodePassWithSpans(text string) (string, []injectionDecodeSpan) 
 }
 
 func iterativeDecodeWithSpans(s string, plusAsSpace bool) (string, []injectionDecodeSpan) {
+	decoded, spans, _ := iterativeDecodeWithSpansBudget(s, plusAsSpace, nil)
+	return decoded, spans
+}
+
+func iterativeDecodeWithSpansBudget(s string, plusAsSpace bool, budget *nestingWorkBudget) (string, []injectionDecodeSpan, bool) {
 	cur := s
 	var spans []injectionDecodeSpan
-	for range maxDecodeRounds {
+	for round := range maxDecodeRounds {
+		if round > 0 {
+			if !budget.charge(max(len(cur), injectionNestWorkMinStep)) {
+				return "", nil, true
+			}
+		}
 		next, passSpans := unescapePartialWithSpans(cur, plusAsSpace)
 		if len(passSpans) == 0 {
 			break
@@ -383,7 +420,7 @@ func iterativeDecodeWithSpans(s string, plusAsSpace bool) (string, []injectionDe
 		spans = composeInjectionDecodeSpans(spans, passSpans)
 		cur = next
 	}
-	return cur, spans
+	return cur, spans, false
 }
 
 func unescapePartialWithSpans(value string, plusAsSpace bool) (string, []injectionDecodeSpan) {
