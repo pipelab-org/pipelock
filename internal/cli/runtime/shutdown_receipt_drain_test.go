@@ -38,16 +38,20 @@ const (
 	// shutdownDrainFirstRelease is when the first parked scan runs after
 	// shutdown starts: after the grace period, before a stall could be declared.
 	shutdownDrainFirstRelease = shutdownDrainGrace + shutdownDrainGrace/4
-	// shutdownDrainTick spaces the releases that follow, well inside one grace
-	// period so the tail keeps making progress.
-	shutdownDrainTick = shutdownDrainGrace / 16
+	// shutdownDrainTick spaces the releases that follow, short enough that even
+	// a single inspection slot (GOMAXPROCS=1) finishes its first handler well
+	// inside one stall period.
+	shutdownDrainTick = shutdownDrainGrace / 80
 )
 
 // parkedOutcomeScans holds every armed receipt content scan while it owns its
 // inspection slot, the way a saturated production scanner leaves scans
-// unfinished. A released token lets exactly one parked scan proceed.
+// unfinished. A released token lets exactly one parked scan proceed. When
+// GOMAXPROCS is smaller than shutdownDrainInflight, excess scans queue on the
+// slot pool via waitHook before acquiring a slot.
 type parkedOutcomeScans struct {
 	armed   atomic.Bool
+	waiting atomic.Int32
 	parked  chan struct{}
 	release chan struct{}
 	done    chan struct{}
@@ -60,6 +64,17 @@ func newParkedOutcomeScans() *parkedOutcomeScans {
 		release: make(chan struct{}, shutdownDrainScanCapacity),
 		done:    make(chan struct{}),
 	}
+}
+
+func (p *parkedOutcomeScans) waitHook() {
+	if !p.armed.Load() {
+		return
+	}
+	p.waiting.Add(1)
+}
+
+func (p *parkedOutcomeScans) entered() int {
+	return len(p.parked) + int(p.waiting.Load())
 }
 
 func (p *parkedOutcomeScans) hook() {
@@ -130,7 +145,7 @@ func startShutdownDrainHarness(t *testing.T, chains int, grace time.Duration) *s
 		o.listenerShutdownTimeout = grace
 	})
 	scans := newParkedOutcomeScans()
-	t.Cleanup(scans.releaseAll)
+	s.recorder.SetContentScanWaitForTest(scans.waitHook)
 	s.recorder.SetContentScanHoldForTest(scans.hook)
 
 	// Every upstream handler waits for the others, so every intent receipt is
@@ -155,6 +170,9 @@ func startShutdownDrainHarness(t *testing.T, chains int, grace time.Duration) *s
 	ctx, cancel := context.WithTimeout(t.Context(), testwait.Deadline(60*time.Second))
 	t.Cleanup(cancel)
 	run := runJoined(t, ctx, s.Start, nil)
+	// Release parked scans before runJoined's LIFO cleanup cancels and waits
+	// for s.Start to return, so a failing test never hangs waiting on scans.
+	t.Cleanup(scans.releaseAll)
 	address := drainListenerAddress(t, logs, "  Listen: ")
 	proxyURL, err := url.Parse("http://" + address)
 	if err != nil {
@@ -183,8 +201,10 @@ func startShutdownDrainHarness(t *testing.T, chains int, grace time.Duration) *s
 		})
 	}
 	delivered.Wait()
-	testwait.For(t, 10*time.Second, func() bool { return len(scans.parked) >= shutdownDrainInflight },
-		"every outcome scan to start and park (parked %s)", stringerFunc(func() string { return fmt.Sprint(len(scans.parked)) }))
+	testwait.For(t, 10*time.Second, func() bool { return scans.entered() >= shutdownDrainInflight },
+		"every outcome scan to enter the slot pool (parked %s, waiting %s)",
+		stringerFunc(func() string { return fmt.Sprint(len(scans.parked)) }),
+		stringerFunc(func() string { return fmt.Sprint(scans.waiting.Load()) }))
 	return &shutdownDrainHarness{dir: dir, configPath: configPath, upstream: upstream.URL, server: s, scans: scans, run: run, stop: cancel, started: time.Now()}
 }
 
