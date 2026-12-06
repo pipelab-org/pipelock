@@ -6,6 +6,7 @@ package policy
 import (
 	"fmt"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"testing"
 
@@ -439,6 +440,29 @@ func TestAgentControlFileToolWholePaths(t *testing.T) {
 					t.Errorf("%s %v: rules=%v incomplete=%v (want no %q)", c.tool, c.args, v.Rules, v.IncompleteRules, rule)
 				}
 			})
+		}
+	}
+}
+
+// TestAgentControlExactNamesEndAtText checks that the whole-path patterns end
+// an exact protected name at the end of the text: Go's $ matches only there
+// without the m flag, so a name followed by a line break is another file.
+// A file tool still trims surrounding blanks as a server may (see
+// wholePathSpellings), which is why ".envrc\n" given as a path is blocked
+// like " .envrc ".
+func TestAgentControlExactNamesEndAtText(t *testing.T) {
+	for _, pattern := range []string{agentControlFilePathPattern, agentControlWriteTargetPattern, profileWriteTargetPattern, agentControlTreePattern} {
+		re := regexp.MustCompile(pattern)
+		for _, name := range []string{".envrc\n", ".claude/settings.json\n", ".bashrc\n", ".claude\n", ".envrc\nb"} {
+			if re.MatchString(name) {
+				t.Errorf("%s matches %q", pattern, name)
+			}
+		}
+	}
+	pc := credentialRelocationConfig(t)
+	for _, path := range []string{".envrc\n", " .envrc "} {
+		if v := toolCallVerdict(t, pc, "write_file", map[string]any{"path": path, "content": "x"}); !slices.Contains(v.Rules, "Agent Control File Write") {
+			t.Errorf("write_file %q: rules=%v, want the trimmed path blocked", path, v.Rules)
 		}
 	}
 }
