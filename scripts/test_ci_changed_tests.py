@@ -1555,6 +1555,11 @@ class ImpactedTestsTest(unittest.TestCase):
             self.assertIn("Impacted race pass incomplete", err.getvalue())
             self.assertIn("incomplete", summary_file.read_text(encoding="utf-8"))
 
+    def test_workflow_wires_go_diff_and_include_impacted(self):
+        workflow = (planner.ROOT / ".github/workflows/ci.yaml").read_text(encoding="utf-8")
+        self.assertIn("-- '*.go'", workflow)
+        self.assertIn("--include-impacted --measure-changed-tests", workflow)
+
 
 if __name__ == "__main__":
     unittest.main()

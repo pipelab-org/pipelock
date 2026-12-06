@@ -1197,8 +1197,10 @@ jobs:
 
   # Run on every event so documentation-only PRs report success too. Main's
   # complete race lane already measures all tests; only PR/queue candidates need
-  # this targeted pass. Non-test code and shared-helper slowdowns aren't detected
-  # here; the weekly ci-shard-drift.yaml job still measures that class.
+  # this targeted pass. With --include-impacted this also race-checks bounded
+  # intra-package impacted tests for non-test .go and test-helper edits
+  # (cross-package consumer races remain proven by main's full race lane, and
+  # shared-helper slowdowns are measured by the weekly ci-shard-drift.yaml job).
   test-changed-race-go126:
     needs: [security-scan]
     runs-on: ubuntu-latest
@@ -1234,9 +1236,9 @@ jobs:
             # Resolve before the no-change path; a failed diff is not an empty one.
             base=$(git merge-base "$BASE_SHA" "$HEAD_SHA")
             status=0
-            git diff --quiet "$base" "$HEAD_SHA" -- '*_test.go' || status=$?
+            git diff --quiet "$base" "$HEAD_SHA" -- '*.go' || status=$?
             case "$status" in
-              0) echo "No test source changes; race measurement is a no-op"
+              0) echo "No test source changes (no Go files changed); race measurement is a no-op"
                  echo 'changed=false' >> "$GITHUB_OUTPUT" ;;
               1) echo 'changed=true' >> "$GITHUB_OUTPUT" ;;
               *) exit "$status" ;;
@@ -1271,7 +1273,7 @@ jobs:
           fi
           python3 scripts/ci_test_packages.py "${tags[@]}" \
             --changed-tests-base "$base" --changed-tests-head "$HEAD_SHA" \
-            --measure-changed-tests --json-out "changed-tests-${VARIANT}.json"
+            --include-impacted --measure-changed-tests --json-out "changed-tests-${VARIANT}.json"
 
       - name: Upload changed-test race timing
         continue-on-error: true
