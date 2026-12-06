@@ -11,7 +11,8 @@ import (
 	"testing"
 )
 
-// archiveReplayEnv points the publisher at a sealed run and a root key file, and
+// archiveReplayEnv reads PIPELOCK_ARCHIVE_REPLAY_RUN_DIR and
+// PIPELOCK_ARCHIVE_REPLAY_KEY_FILE for a sealed run and a root key file, and
 // skips when they are absent. That skip is deliberate and cannot be engineered
 // away: resolveOrchestratorRoot refuses any key that does not derive the
 // PUBLISHED identity, because a broker signing under another root would produce
@@ -26,15 +27,64 @@ import (
 // runs everywhere including a clean CI checkout.
 func archiveReplayEnv(t *testing.T) (runDir, keyFile string) {
 	t.Helper()
-	runDir = "/tmp/kit-verify/pipelock-live-verify-windows/app/run"
-	if _, err := os.Stat(filepath.Join(runDir, "launch-manifest.json")); err != nil {
-		t.Skipf("sealed run directory not present: %v", err)
-	}
-	keyFile = "/home/josh/.config/pipelock/playground-demo-signing-v2.key"
-	if _, err := os.Stat(keyFile); err != nil {
-		t.Skipf("published root key not present: %v", err)
+	runDir, keyFile, reason := resolveArchiveReplayEnv()
+	if reason != "" {
+		t.Skip(reason)
 	}
 	return runDir, keyFile
+}
+
+func resolveArchiveReplayEnv() (runDir, keyFile, skipReason string) {
+	runDir = strings.TrimSpace(os.Getenv("PIPELOCK_ARCHIVE_REPLAY_RUN_DIR"))
+	keyFile = strings.TrimSpace(os.Getenv("PIPELOCK_ARCHIVE_REPLAY_KEY_FILE"))
+	if runDir == "" || keyFile == "" {
+		return "", "", "set PIPELOCK_ARCHIVE_REPLAY_RUN_DIR and PIPELOCK_ARCHIVE_REPLAY_KEY_FILE to run optional archive replay tests"
+	}
+	if _, err := os.Stat(filepath.Join(runDir, "launch-manifest.json")); err != nil {
+		return "", "", "sealed run manifest not present: " + err.Error()
+	}
+	if _, err := os.Stat(keyFile); err != nil {
+		return "", "", "published root key not present: " + err.Error()
+	}
+	return runDir, keyFile, ""
+}
+
+func TestResolveArchiveReplayEnv(t *testing.T) {
+	dir := t.TempDir()
+	manifest := filepath.Join(dir, "launch-manifest.json")
+	key := filepath.Join(dir, "key")
+	for _, path := range []string{manifest, key} {
+		if err := os.WriteFile(path, []byte("fixture"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	tests := []struct {
+		name, run, key, reason string
+		valid                  bool
+	}{
+		{name: "unset", reason: "set PIPELOCK_ARCHIVE_REPLAY_RUN_DIR and PIPELOCK_ARCHIVE_REPLAY_KEY_FILE"},
+		{name: "run only", run: dir, reason: "set PIPELOCK_ARCHIVE_REPLAY_RUN_DIR and PIPELOCK_ARCHIVE_REPLAY_KEY_FILE"},
+		{name: "key only", key: key, reason: "set PIPELOCK_ARCHIVE_REPLAY_RUN_DIR and PIPELOCK_ARCHIVE_REPLAY_KEY_FILE"},
+		{name: "missing manifest", run: filepath.Join(dir, "missing"), key: key, reason: "sealed run"},
+		{name: "missing key", run: dir, key: filepath.Join(dir, "missing"), reason: "root key"},
+		{name: "valid", run: "  " + dir + "  ", key: "  " + key + "  ", valid: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Setenv("PIPELOCK_ARCHIVE_REPLAY_RUN_DIR", tt.run)
+			t.Setenv("PIPELOCK_ARCHIVE_REPLAY_KEY_FILE", tt.key)
+			gotRun, gotKey, reason := resolveArchiveReplayEnv()
+			if tt.valid {
+				if gotRun != dir || gotKey != key || reason != "" {
+					t.Fatalf("got %q, %q, %q", gotRun, gotKey, reason)
+				}
+				return
+			}
+			if !strings.Contains(reason, tt.reason) {
+				t.Fatalf("skip reason = %q, want %q", reason, tt.reason)
+			}
+		})
+	}
 }
 
 func runArchiveCmd(t *testing.T, args ...string) (string, error) {
