@@ -1,12 +1,11 @@
-# Fast hygiene and file-scoped formatters run at commit. For full multi-ref
-# pre-push enforcement, install scripts/git-pre-push.sh as your Git pre-push
-# hook before running `pre-commit install --hook-type pre-push` (pre-commit's
-# own pre-push stage forwards only one ref on multi-ref pushes, so push one ref
-# at a time if using pre-commit alone). Push-time preflight checks HEAD against
+# Fast hygiene and file-scoped formatters run at commit. For local pre-push
+# preflight checks, run `make install-hooks` (scripts/install-git-hooks.sh),
+# which installs scripts/git-pre-push.sh without overwriting an existing
+# pre-push hook. Preflight validates every distinct pushed commit tip ahead of
 # PIPELOCK_PREFLIGHT_BASE (default origin/main) in a clean temporary worktree
-# snapshot of the pushed commit, rejects non-HEAD or multi-commit pushes ahead
-# of base, and allows remote deletes and refs already contained in the base.
-# Run python3 scripts/ci_preflight.py directly to check uncommitted edits.
+# snapshot, skips remote deletes and refs already contained in the base, and
+# chains to any preserved pre-push.user hook. Pre-commit's own pre-push stage
+# is used only for go-mod-tidy and secret/large-file checks.
 default_stages: [pre-commit]
 
 repos:
@@ -55,17 +54,10 @@ repos:
         # Secret gate also runs at the push boundary as a backstop.
         stages: [pre-commit, pre-push]
 
-  # Preflight checks changed files; go mod tidy runs when module files change.
+  # go mod tidy runs at push when module files change; preflight is installed
+  # separately via `make install-hooks` so every ref in a multi-ref push is checked.
   - repo: local
     hooks:
-      - id: ci-preflight
-        name: ci preflight
-        entry: python3 scripts/ci_preflight.py
-        language: system
-        always_run: true
-        pass_filenames: false
-        stages: [pre-push]
-
       - id: go-mod-tidy
         name: go mod tidy
         entry: bash -c 'go mod tidy && git diff --exit-code go.mod go.sum'
