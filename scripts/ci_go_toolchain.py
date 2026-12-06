@@ -278,26 +278,43 @@ def changed_paths(merge_base: str, head: str, paths: list[str], run_git: Git) ->
     return [path for path in output.split("\0") if path]
 
 
+_SEMVER_RE = re.compile(r"^v\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$")
+_KNOWN_MOD_DIRECTIVES = frozenset(
+    {"module", "go", "toolchain", "godebug", "tool", "ignore", "require", "replace", "exclude", "retract"}
+)
+
+
+def _is_go_version(tok: str) -> bool:
+    unquoted = tok[1:-1] if len(tok) >= 2 and tok[0] in ('"', "`") and tok[-1] == tok[0] else tok
+    return bool(_SEMVER_RE.fullmatch(unquoted))
+
+
 def _valid_ordinary_args(directive: str, args: list[str]) -> bool:
     """Validate operand structure for ordinary go.mod directives.
 
     Grammar: https://go.dev/ref/mod#go-mod-file
     """
     if directive in ("require", "exclude"):
-        return len(args) == 2
+        return len(args) == 2 and args[0] != "," and _is_go_version(args[1])
     if directive == "replace":
         if "=>" not in args or args.count("=>") != 1:
             return False
         arrow = args.index("=>")
         lhs, rhs = args[:arrow], args[arrow + 1:]
-        return 1 <= len(lhs) <= 2 and 1 <= len(rhs) <= 2
+        if not (1 <= len(lhs) <= 2 and 1 <= len(rhs) <= 2):
+            return False
+        if len(lhs) == 2 and not _is_go_version(lhs[1]):
+            return False
+        if len(rhs) == 2 and not _is_go_version(rhs[1]):
+            return False
+        return "," not in lhs and "," not in rhs
     if directive == "retract":
         if len(args) == 1:
-            return not (args[0].startswith("[") or args[0].endswith("]"))
+            return _is_go_version(args[0])
         joined = " ".join(args)
         if joined.startswith("[") and joined.endswith("]"):
             bounds = [part.strip() for part in joined[1:-1].split(",")]
-            return len(bounds) == 2 and all(bounds) and all(len(part.split()) == 1 for part in bounds)
+            return len(bounds) == 2 and all(_is_go_version(part) for part in bounds)
         return False
     return False
 
@@ -348,6 +365,8 @@ def module_directives(content: str) -> list[tuple[str, ...]]:
             continue
         if not ident.match(parts[0]):
             raise ValueError("invalid directive name")
+        if parts[0] not in _KNOWN_MOD_DIRECTIVES:
+            raise ValueError(f"unknown directive: {parts[0]}")
         if len(parts) == 2 and parts[1] == "(":
             block = parts[0]
             continue

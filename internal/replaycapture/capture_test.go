@@ -416,6 +416,7 @@ func TestDriveFragmentedWebSocketHandlerDrain(t *testing.T) {
 			var rec *recorder.Recorder
 			var evidenceDir string
 			var pubKeyHex string
+			emitErrCh := make(chan error, 1)
 			if !cancelEarly {
 				evidenceDir = t.TempDir()
 				pubKey, privKey, err := ed25519.GenerateKey(rand.Reader)
@@ -464,7 +465,8 @@ func TestDriveFragmentedWebSocketHandlerDrain(t *testing.T) {
 				close(disconnected)
 				<-release
 				if emitter != nil {
-					_ = emitter.Emit(receipt.EmitOpts{
+					emitErrCh <- emitter.Emit(receipt.EmitOpts{
+						ActionID:  receipt.NewActionID(),
 						Verdict:   verdictBlock,
 						Layer:     "ws_close",
 						Transport: TransportWebSocket,
@@ -502,6 +504,14 @@ func TestDriveFragmentedWebSocketHandlerDrain(t *testing.T) {
 					t.Fatal(err)
 				}
 				<-finished
+				select {
+				case err := <-emitErrCh:
+					if err != nil {
+						t.Fatalf("trailing handler Emit: %v", err)
+					}
+				default:
+					t.Fatal("trailing handler Emit was not called")
+				}
 				if err := emitter.EmitSessionClose("graceful_shutdown"); err != nil {
 					t.Fatalf("EmitSessionClose: %v", err)
 				}
@@ -519,6 +529,19 @@ func TestDriveFragmentedWebSocketHandlerDrain(t *testing.T) {
 				chain := receipt.VerifyChain(receipts, pubKeyHex)
 				if !chain.Valid {
 					t.Fatalf("chain invalid after drain: %s", chain.Error)
+				}
+				closeIdx := -1
+				wsCloseIdx := -1
+				for i, r := range receipts {
+					if r.ActionRecord.Layer == "ws_close" && r.ActionRecord.Verdict == verdictBlock {
+						wsCloseIdx = i
+					}
+					if r.ActionRecord.SessionControl != nil && r.ActionRecord.SessionControl.Close != nil {
+						closeIdx = i
+					}
+				}
+				if wsCloseIdx == -1 || closeIdx == -1 || wsCloseIdx >= closeIdx {
+					t.Fatalf("expected ws_close block receipt before session_close (wsCloseIdx=%d, closeIdx=%d, total=%d)", wsCloseIdx, closeIdx, len(receipts))
 				}
 			}
 		})

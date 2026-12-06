@@ -148,8 +148,11 @@ class GoToolchainTest(unittest.TestCase):
             "tool example.invalid/tool\n",
             "ignore ./x\n",
             "unknown value\n",
+            "unknown (\n)\n",
             "require (\n",
             "require example.invalid/onlyone\n",
+            "require example.invalid/dep ,\n",
+            "exclude example.invalid/dep notaversion\n",
             "replace example.invalid/noarrow v1.0.0\n",
             'require "unterminated\n',
         ]

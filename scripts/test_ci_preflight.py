@@ -131,6 +131,84 @@ class PreflightPlanTest(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("ci_preflight:", result.stderr)
 
+    def test_cross_package_rename_plans_both_source_and_destination(self) -> None:
+        (self.repo / "internal" / "small" / "b.go").write_text("package small\nfunc keep() {}\n", encoding="utf-8")
+        self._git("add", ".")
+        self._git("commit", "-m", "add b")
+        self.base = self._git("rev-parse", "HEAD").strip()
+        dest_dir = self.repo / "internal" / "other"
+        dest_dir.mkdir()
+        (self.repo / "internal" / "small" / "a.go").rename(dest_dir / "a.go")
+        (dest_dir / "a.go").write_text("package other\n", encoding="utf-8")
+        self._git("add", "-A")
+        # Staged rename includes both source and destination packages.
+        merge_base, staged_paths = ci_preflight.changed_files(self.repo, self.base)
+        staged_steps, _ = ci_preflight.build_plan(self.repo, merge_base, staged_paths)
+        staged_vet = next(cmd for label, cmd, _ in staged_steps if label == "go vet (OSS)")
+        self.assertEqual(staged_vet, ["go", "vet", "./internal/other", "./internal/small"])
+        # Committed rename also includes both via --no-renames.
+        self._git("commit", "-m", "move a")
+        merge_base, committed_paths = ci_preflight.changed_files(self.repo, self.base)
+        committed_steps, _ = ci_preflight.build_plan(self.repo, merge_base, committed_paths)
+        committed_vet = next(cmd for label, cmd, _ in committed_steps if label == "go vet (OSS)")
+        self.assertEqual(committed_vet, ["go", "vet", "./internal/other", "./internal/small"])
+
+    def test_build_context_filters_enterprise_and_os_only_packages(self) -> None:
+        (self.repo / "go.mod").write_text("module example.invalid/preflight\n\ngo 1.26.0\n", encoding="utf-8")
+        ent_dir = self.repo / "enterprise" / "only"
+        ent_dir.mkdir(parents=True)
+        (ent_dir / "only.go").write_text("//go:build enterprise\n\npackage only\n", encoding="utf-8")
+        lin_dir = self.repo / "internal" / "linonly"
+        lin_dir.mkdir(parents=True)
+        (lin_dir / "lin.go").write_text("//go:build linux\n\npackage linonly\n", encoding="utf-8")
+        self._git("add", ".")
+        self._git("commit", "-m", "add tagged packages")
+        self.base = self._git("rev-parse", "HEAD").strip()
+        (ent_dir / "only.go").write_text("//go:build enterprise\n\npackage only\n// edit\n", encoding="utf-8")
+        (lin_dir / "lin.go").write_text("//go:build linux\n\npackage linonly\n// edit\n", encoding="utf-8")
+        merge_base, paths = ci_preflight.changed_files(self.repo, self.base)
+        steps, _ = ci_preflight.build_plan(self.repo, merge_base, paths, skip_race=True)
+        by_label = {label: cmd for label, cmd, _ in steps}
+        self.assertEqual(by_label["go vet (OSS)"], ["go", "vet", "./internal/linonly"])
+        self.assertEqual(
+            by_label["go vet (enterprise)"],
+            ["go", "vet", "-tags", "enterprise", "./enterprise/only", "./internal/linonly"],
+        )
+        self.assertNotIn("go vet (OSS, darwin/arm64)", by_label)
+        self.assertEqual(
+            by_label["go vet (enterprise, darwin/arm64)"],
+            ["go", "vet", "-tags", "enterprise", "./enterprise/only"],
+        )
+        self.assertEqual(
+            by_label["go vet (OSS, linux/arm64)"],
+            ["go", "vet", "./internal/linonly"],
+        )
+
+    def test_changed_script_tests_set_scripts_pythonpath(self) -> None:
+        scripts_dir = self.repo / "scripts"
+        scripts_dir.mkdir()
+        (scripts_dir / "helper_mod.py").write_text("VALUE = 42\n", encoding="utf-8")
+        (scripts_dir / "test_sibling.py").write_text(
+            "import unittest\nimport helper_mod\n"
+            "class T(unittest.TestCase):\n    def test_v(self): self.assertEqual(helper_mod.VALUE, 42)\n",
+            encoding="utf-8",
+        )
+        self._git("add", ".")
+        self._git("commit", "-m", "add sibling test")
+        self.base = self._git("rev-parse", "HEAD").strip()
+        (scripts_dir / "test_sibling.py").write_text(
+            "import unittest\nimport helper_mod\n"
+            "class T(unittest.TestCase):\n    def test_v(self): self.assertEqual(helper_mod.VALUE, 42)\n# edit\n",
+            encoding="utf-8",
+        )
+        merge_base, paths = ci_preflight.changed_files(self.repo, self.base)
+        steps, _ = ci_preflight.build_plan(self.repo, merge_base, paths)
+        label, cmd, extra_env = next(s for s in steps if s[0] == "changed script unit tests")
+        self.assertEqual(label, "changed script unit tests")
+        self.assertIn(str(scripts_dir), extra_env.get("PYTHONPATH", "").split(":"))
+        proc = subprocess.run(cmd, cwd=self.repo, env={**subprocess.os.environ, **extra_env}, capture_output=True, text=True)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+
     def test_dry_run_exits_zero(self) -> None:
         (self.repo / "README.md").write_text("# changed\n", encoding="utf-8")
         result = subprocess.run(

@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import subprocess
 import sys
@@ -44,7 +45,7 @@ def changed_files(repo: Path, base_ref: str) -> tuple[str, list[str]]:
     merge_base = _git(repo, "merge-base", base_ref, "HEAD").strip()
     if not merge_base:
         raise ValueError(f"cannot resolve merge-base against {base_ref!r}")
-    committed = _git(repo, "diff", "--name-only", "-z", f"{merge_base}..HEAD").split("\0")
+    committed = _git(repo, "diff", "--name-only", "--no-renames", "-z", f"{merge_base}..HEAD").split("\0")
     status_lines = _git(repo, "status", "--porcelain", "-z", "--untracked-files=all").split("\0")
     paths: set[str] = {p for p in committed if p}
     i = 0
@@ -59,6 +60,9 @@ def changed_files(repo: Path, base_ref: str) -> tuple[str, list[str]]:
             paths.add(path)
         if code and code[0] in ("R", "C") and i < len(status_lines):
             # In -z porcelain format, renames emit the source path as the next NUL entry.
+            source_path = status_lines[i]
+            if source_path:
+                paths.add(source_path)
             i += 1
     return merge_base, sorted(paths)
 
@@ -96,6 +100,54 @@ def _existing_go_packages(repo: Path, paths: list[str]) -> list[str]:
     return sorted(dirs)
 
 
+def _filter_packages_for_context(
+    repo: Path,
+    pkgs: list[str],
+    *,
+    tags: str | None = None,
+    extra_env: dict[str, str] | None = None,
+) -> list[str]:
+    """Omit only packages excluded by build constraints in this build context.
+
+    Keeps packages on any other go list error so real compile or syntax errors
+    fail loudly when go vet or go test runs.
+    """
+    if not pkgs or not (repo / "go.mod").is_file():
+        return list(pkgs)
+    cmd = ["go", "list", "-e", "-json"]
+    if tags:
+        cmd.extend(["-tags", tags])
+    cmd.extend(pkgs)
+    env = os.environ.copy()
+    if extra_env:
+        env.update(extra_env)
+    try:
+        proc = subprocess.run(cmd, cwd=repo, env=env, capture_output=True, text=True)
+    except OSError:
+        return list(pkgs)
+    if not proc.stdout.strip():
+        return list(pkgs)
+    decoder = json.JSONDecoder()
+    idx = 0
+    text = proc.stdout
+    excluded_dirs: set[Path] = set()
+    try:
+        while idx < len(text):
+            while idx < len(text) and text[idx].isspace():
+                idx += 1
+            if idx >= len(text):
+                break
+            obj, idx = decoder.raw_decode(text, idx)
+            err = obj.get("Error") or {}
+            err_msg = err.get("Err", "") if isinstance(err, dict) else ""
+            pkg_dir = obj.get("Dir")
+            if pkg_dir and "build constraints exclude all Go files" in err_msg:
+                excluded_dirs.add(Path(pkg_dir).resolve())
+    except json.JSONDecodeError:
+        return list(pkgs)
+    return [pkg for pkg in pkgs if (repo / pkg).resolve() not in excluded_dirs]
+
+
 def build_plan(
     repo: Path,
     merge_base: str,
@@ -108,52 +160,68 @@ def build_plan(
     notes: list[str] = []
 
     go_pkgs = _existing_go_packages(repo, paths)
-    heavy_pkgs = [p for p in go_pkgs if _is_heavy_package(p)]
-    small_pkgs = [p for p in go_pkgs if not _is_heavy_package(p)]
 
     if go_pkgs:
-        steps.append(("go vet (OSS)", ["go", "vet", *go_pkgs], {}))
-        steps.append(("go vet (enterprise)", ["go", "vet", "-tags", "enterprise", *go_pkgs], {}))
+        oss_pkgs = _filter_packages_for_context(repo, go_pkgs)
+        ent_pkgs = _filter_packages_for_context(repo, go_pkgs, tags="enterprise")
+        if oss_pkgs:
+            steps.append(("go vet (OSS)", ["go", "vet", *oss_pkgs], {}))
+        if ent_pkgs:
+            steps.append(("go vet (enterprise)", ["go", "vet", "-tags", "enterprise", *ent_pkgs], {}))
         for goos, goarch in CROSS_TARGETS:
             env = {"GOOS": goos, "GOARCH": goarch, "CGO_ENABLED": "0"}
-            steps.append((f"go vet (OSS, {goos}/{goarch})", ["go", "vet", *go_pkgs], env))
+            target_oss = _filter_packages_for_context(repo, go_pkgs, extra_env=env)
+            target_ent = _filter_packages_for_context(repo, go_pkgs, tags="enterprise", extra_env=env)
+            if target_oss:
+                steps.append((f"go vet (OSS, {goos}/{goarch})", ["go", "vet", *target_oss], env))
+            if target_ent:
+                steps.append(
+                    (f"go vet (enterprise, {goos}/{goarch})", ["go", "vet", "-tags", "enterprise", *target_ent], env)
+                )
+        if oss_pkgs:
             steps.append(
-                (f"go vet (enterprise, {goos}/{goarch})", ["go", "vet", "-tags", "enterprise", *go_pkgs], env)
+                (
+                    "golangci-lint (OSS)",
+                    ["golangci-lint", "run", f"--new-from-rev={merge_base}", *oss_pkgs],
+                    {},
+                )
             )
-        steps.append(
-            (
-                "golangci-lint (OSS)",
-                ["golangci-lint", "run", f"--new-from-rev={merge_base}", *go_pkgs],
-                {},
+        if ent_pkgs:
+            steps.append(
+                (
+                    "golangci-lint (enterprise)",
+                    ["golangci-lint", "run", "--build-tags", "enterprise", f"--new-from-rev={merge_base}", *ent_pkgs],
+                    {},
+                )
             )
-        )
-        steps.append(
-            (
-                "golangci-lint (enterprise)",
-                ["golangci-lint", "run", "--build-tags", "enterprise", f"--new-from-rev={merge_base}", *go_pkgs],
-                {},
-            )
-        )
         if not skip_race:
-            if small_pkgs:
-                steps.append(("go test -race (OSS)", ["go", "test", "-race", "-count=1", *small_pkgs], {}))
+            oss_small = [p for p in oss_pkgs if not _is_heavy_package(p)]
+            ent_small = [p for p in ent_pkgs if not _is_heavy_package(p)]
+            oss_heavy = [p for p in oss_pkgs if _is_heavy_package(p)]
+            ent_heavy = [p for p in ent_pkgs if _is_heavy_package(p)]
+            if oss_small:
+                steps.append(("go test -race (OSS)", ["go", "test", "-race", "-count=1", *oss_small], {}))
+            if ent_small:
                 steps.append(
                     (
                         "go test -race (enterprise)",
-                        ["go", "test", "-race", "-count=1", "-tags", "enterprise", *small_pkgs],
+                        ["go", "test", "-race", "-count=1", "-tags", "enterprise", *ent_small],
                         {},
                     )
                 )
-            if heavy_pkgs:
-                steps.append(("go test compile (OSS, heavy)", ["go", "test", "-run=^$", *heavy_pkgs], {}))
+            if oss_heavy:
+                steps.append(("go test compile (OSS, heavy)", ["go", "test", "-run=^$", *oss_heavy], {}))
+            if ent_heavy:
                 steps.append(
                     (
                         "go test compile (enterprise, heavy)",
-                        ["go", "test", "-tags", "enterprise", "-run=^$", *heavy_pkgs],
+                        ["go", "test", "-tags", "enterprise", "-run=^$", *ent_heavy],
                         {},
                     )
                 )
-                joined = " ".join(heavy_pkgs)
+            all_heavy = sorted(set(oss_heavy) | set(ent_heavy))
+            if all_heavy:
+                joined = " ".join(all_heavy)
                 notes.append(
                     f"Heavy tree package(s) changed ({joined}): run targeted "
                     f"`go test -race -count=1 -run '<TestPattern>' {joined}` (and with `-tags enterprise`) "
@@ -184,7 +252,15 @@ def build_plan(
     if shared_ci_changed:
         steps.append(("script unit tests", [sys.executable, "scripts/run_script_tests.py"], {}))
     elif script_tests:
-        steps.append(("changed script unit tests", [sys.executable, "-m", "unittest", *script_tests], {}))
+        scripts_path = str(repo / "scripts")
+        py_path = os.pathsep.join(filter(None, [scripts_path, os.environ.get("PYTHONPATH", "")]))
+        steps.append(
+            (
+                "changed script unit tests",
+                [sys.executable, "-m", "unittest", *script_tests],
+                {"PYTHONPATH": py_path},
+            )
+        )
 
     if any(p.endswith(".md") for p in paths):
         steps.append(("docs check", ["make", "docs-check"], {}))
