@@ -431,6 +431,15 @@ func (w *injectionWalk) drop(head int, deferrable, reported bool) {
 	w.incomplete = w.incomplete || reported
 }
 
+func (w *injectionWalk) deriveChildNesting(head int, parentText string, parentNesting injectionNesting, view injectionDecodeView, compress bool) (injectionNesting, bool) {
+	stepCost := nestingStepWorkBytesFor(view.stepKind, len(parentText), len(view.text))
+	budget := w.queue.stepBudget(head, &w.nestingWork, w.nestingLimit())
+	if !budget.charge(stepCost) {
+		return injectionNesting{}, false
+	}
+	return deriveInjectionNestingForViewWithBudget(parentText, parentNesting, view, compress, budget)
+}
+
 // admit adds one decoded view and visits it. It reports false when the
 // visitor ended the walk.
 func (w *injectionWalk) admit(head int, parent injectionDecodeView, nested bool, parentNest *injectionParentNesting, view injectionDecodeView) bool {
@@ -473,14 +482,19 @@ func (w *injectionWalk) admit(head int, parent injectionDecodeView, nested bool,
 			parentNest.pending = pending
 			parentNest.ready = true
 		}
-		nesting = deriveInjectionNestingForView(parent.text, parentNest.nesting, view)
+		var ok bool
+		nesting, ok = w.deriveChildNesting(head, parent.text, parentNest.nesting, view, true)
+		if !ok {
+			w.drop(head, false, reported)
+			return true
+		}
 		level = nesting.level
 		if level > responseDecodeMaxDepth && parentNest.nesting.compressed {
+			if parentNest.exactExhausted {
+				w.drop(head, false, reported)
+				return true
+			}
 			if !parentNest.exactReady {
-				if parentNest.exactExhausted {
-					w.drop(head, false, reported)
-					return true
-				}
 				exactParent, ok := queue.exactNesting(head, &w.nestingWork, w.nestingLimit())
 				if !ok {
 					parentNest.exactExhausted = true
@@ -490,7 +504,12 @@ func (w *injectionWalk) admit(head int, parent injectionDecodeView, nested bool,
 				parentNest.exact = exactParent
 				parentNest.exactReady = true
 			}
-			exact := deriveInjectionNestingForViewExact(parent.text, parentNest.exact, view)
+			exact, ok := w.deriveChildNesting(head, parent.text, parentNest.exact, view, false)
+			if !ok {
+				parentNest.exactExhausted = true
+				w.drop(head, false, reported)
+				return true
+			}
 			level = exact.level
 			if level <= responseDecodeMaxDepth {
 				if len(exact.runs) == 0 {

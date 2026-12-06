@@ -354,7 +354,10 @@ func (q *injectionDecodeQueue) nestingStepWorkBytes(parentIndex, childIndex int)
 
 func (q *injectionDecodeQueue) canDeriveNesting(index, work, workLimit int) bool {
 	cur := index
-	total := 0
+	total := injectionNestWorkMinStep
+	if total > workLimit-work {
+		return false
+	}
 	for cur != 0 && !q.views[cur].nestReady {
 		parentIdx := q.views[cur].lineage
 		total += q.nestingStepWorkBytes(parentIdx, cur)

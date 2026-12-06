@@ -2034,22 +2034,47 @@ func TestInjectionDecodeNestingRecomputationWorkBounded(t *testing.T) {
 		if !ok || exact.level != 1 || work != injectionNestWorkMinStep {
 			t.Fatalf("exactNesting(extract) = (level=%d, ok=%v, work=%d), want (1, true, %d)", exact.level, ok, work, injectionNestWorkMinStep)
 		}
-		// Exhausted budget rejects two sibling children via exactExhausted with zero extra work.
+		// Budget fits compact child attribution for two siblings (256 each) but
+		// not exactNesting of the 2-step compressed lineage (512): sibling 1
+		// sets exactExhausted with zero exact work, and sibling 2 short-circuits
+		// via exactExhausted without attempting exactNesting.
+		q.add(storedInjectionView{
+			lineage: 1,
+			size:    len(extractedPayload),
+			nesting: injectionNesting{
+				runs:       []injectionNestRun{{end: len(extractedPayload), level: responseDecodeMaxDepth}},
+				level:      responseDecodeMaxDepth,
+				compressed: true,
+			},
+			nestReady: true,
+		}, injectionDecodeView{
+			text:        extractedPayload,
+			label:       "decoded_view",
+			depth:       responseDecodeMaxDepth,
+			stepKind:    injectionStepExtract,
+			sourceStart: 0,
+			sourceEnd:   len(extractedPayload),
+		}, [32]byte{})
+		pctText, pctSpans := iterativeDecodeWithSpans(extractedPayload, false)
+		qpText, qpSpans := decodeQuotedPrintableWithSpans(extractedPayload)
 		w := injectionWalk{
 			queue:                &q,
 			extended:             true,
-			nestingWorkLimit:     1,
+			nestingWorkLimit:     2 * injectionNestWorkMinStep,
 			includeLegacyCovered: true,
 			visit: func(_ int, _, _ injectionDecodeView, _ injectionDecodeAlignment, _ bool, _ *responseDeltaProof) bool {
 				return true
 			},
 		}
-		parent := q.decodeView(1)
-		pn := injectionParentNesting{nesting: q.views[1].nesting, ready: true}
-		w.admit(1, parent, true, &pn, injectionDecodeView{text: "plain A =2C", label: "percent_decoded", stepKind: injectionStepPercent})
-		w.admit(1, parent, true, &pn, injectionDecodeView{text: "plain %41 ,", label: "qp_decoded", stepKind: injectionStepQuotedPrintable})
-		if !pn.exactExhausted || !w.incomplete || w.nestingWork != 0 || len(q.views) != 2 {
-			t.Fatalf("exactExhausted check: exhausted=%v inc=%v work=%d views=%d", pn.exactExhausted, w.incomplete, w.nestingWork, len(q.views))
+		parent := q.decodeView(2)
+		pn := injectionParentNesting{nesting: q.views[2].nesting, ready: true}
+		w.admit(2, parent, true, &pn, injectionDecodeView{text: pctText, label: "percent_decoded", stepKind: injectionStepPercent, spans: pctSpans, hasSpans: true})
+		if !pn.exactExhausted || !w.incomplete || w.nestingWork != injectionNestWorkMinStep || len(q.views) != 3 {
+			t.Fatalf("sibling1 exactExhausted check: exhausted=%v inc=%v work=%d views=%d", pn.exactExhausted, w.incomplete, w.nestingWork, len(q.views))
+		}
+		w.admit(2, parent, true, &pn, injectionDecodeView{text: qpText, label: "qp_decoded", stepKind: injectionStepQuotedPrintable, spans: qpSpans, hasSpans: true})
+		if !pn.exactExhausted || !w.incomplete || w.nestingWork != 2*injectionNestWorkMinStep || len(q.views) != 3 {
+			t.Fatalf("sibling2 exactExhausted check: exhausted=%v inc=%v work=%d views=%d", pn.exactExhausted, w.incomplete, w.nestingWork, len(q.views))
 		}
 	})
 
@@ -2229,6 +2254,166 @@ func TestInjectionDecodeNestingRecomputationWorkBounded(t *testing.T) {
 					t.Fatalf("exactNesting work (%d, hook=%d) invalid for tightLimit (%d)", exactWork, *exactHook, tightLimit)
 				}
 			})
+		}
+	})
+
+	t.Run("cached_exact_sibling_derivation_capped", func(t *testing.T) {
+		extractedPayload := "plain %41 =2C <b>x</b>"
+		rootWithB64 := "prefix " + base64.StdEncoding.EncodeToString([]byte(extractedPayload)) + " suffix"
+		makeQueue := func() (*injectionDecodeQueue, injectionDecodeView, *int) {
+			q := newInjectionDecodeQueue(rootWithB64, false)
+			hookBytes := 0
+			q.onNestingDerive = func(_, n int) {
+				hookBytes += n
+			}
+			q.add(storedInjectionView{
+				lineage: 0,
+				size:    len(extractedPayload),
+				nesting: injectionNesting{
+					runs:       []injectionNestRun{{end: len(extractedPayload), level: responseDecodeMaxDepth}},
+					level:      responseDecodeMaxDepth,
+					compressed: true,
+				},
+				nestReady: true,
+			}, injectionDecodeView{
+				text:        extractedPayload,
+				label:       "decoded_view",
+				depth:       responseDecodeMaxDepth,
+				stepKind:    injectionStepExtract,
+				sourceStart: len("prefix "),
+				sourceEnd:   len(rootWithB64) - len(" suffix"),
+			}, [32]byte{})
+			return &q, q.decodeView(1), &hookBytes
+		}
+		pctText, pctSpans := iterativeDecodeWithSpans(extractedPayload, false)
+		qpText, qpSpans := decodeQuotedPrintableWithSpans(extractedPayload)
+		htmlText, htmlSpans, htmlOK := injectionHTMLTextWithSpans(extractedPayload, true)
+		if !htmlOK {
+			t.Fatal("html span decode failed on fixture")
+		}
+		sibling1 := injectionDecodeView{text: pctText, label: "percent_decoded", stepKind: injectionStepPercent, spans: pctSpans, hasSpans: true}
+		sibling2 := injectionDecodeView{text: qpText, label: "qp_decoded", stepKind: injectionStepQuotedPrintable, spans: qpSpans, hasSpans: true}
+		sibling3 := injectionDecodeView{text: htmlText, label: injectionHTMLTextLabel, stepKind: injectionStepHTMLText, spans: htmlSpans, hasSpans: true}
+
+		// Subcase A: sibling 1 consumes compact child (256) + exact parent (256)
+		// + exact child (256) = 768 and caches pn.exactReady. With limit=1024,
+		// sibling 2 pays compact child (256 -> 1024) leaving 0, so the cached
+		// exact child derivation must fail closed instead of running uncharged.
+		q, parent, hookBytes := makeQueue()
+		limit := 4 * injectionNestWorkMinStep
+		w := injectionWalk{
+			queue:                q,
+			extended:             true,
+			nestingWorkLimit:     limit,
+			includeLegacyCovered: true,
+			visit: func(_ int, _, _ injectionDecodeView, _ injectionDecodeAlignment, _ bool, _ *responseDeltaProof) bool {
+				return true
+			},
+		}
+		pn := injectionParentNesting{nesting: q.views[1].nesting, ready: true}
+		if !w.admit(1, parent, true, &pn, sibling1) {
+			t.Fatal("sibling1 stopped walk")
+		}
+		if !pn.exactReady || pn.exactExhausted || w.incomplete || len(q.views) != 3 {
+			t.Fatalf("sibling1 did not admit and cache exact parent: exactReady=%v exactExhausted=%v inc=%v views=%d",
+				pn.exactReady, pn.exactExhausted, w.incomplete, len(q.views))
+		}
+		if want := 3 * injectionNestWorkMinStep; w.nestingWork != want || *hookBytes != want {
+			t.Fatalf("sibling1 work=%d hook=%d, want %d", w.nestingWork, *hookBytes, want)
+		}
+
+		// Sibling 2 hits cached exact parent with remaining budget 0 after compact child.
+		if !w.admit(1, parent, true, &pn, sibling2) {
+			t.Fatal("sibling2 stopped walk")
+		}
+		if len(q.views) != 3 {
+			t.Fatalf("sibling2 was admitted via cached exact parent past nesting work cap (views=%d, work=%d, limit=%d)",
+				len(q.views), w.nestingWork, limit)
+		}
+		if !w.incomplete || !pn.exactExhausted {
+			t.Fatalf("sibling2 did not fail closed on cached exact path (incomplete=%v exactExhausted=%v work=%d)",
+				w.incomplete, pn.exactExhausted, w.nestingWork)
+		}
+		if w.nestingWork != limit || *hookBytes != limit {
+			t.Fatalf("sibling2 work=%d hook=%d, want %d", w.nestingWork, *hookBytes, limit)
+		}
+
+		// Sibling 3 must also be dropped with zero extra work.
+		if !w.admit(1, parent, true, &pn, sibling3) {
+			t.Fatal("sibling3 stopped walk")
+		}
+		if len(q.views) != 3 || w.nestingWork != limit || *hookBytes != limit {
+			t.Fatalf("sibling3 ran past cap: views=%d work=%d hook=%d limit=%d", len(q.views), w.nestingWork, *hookBytes, limit)
+		}
+
+		// Subcase B: when exactExhausted is already set alongside exactReady,
+		// the cached exact path must short-circuit without charging or admitting.
+		q2, parent2, hook2 := makeQueue()
+		exactParent, ok := q2.exactNesting(1, nil, 0)
+		if !ok {
+			t.Fatal("unbudgeted exactNesting failed")
+		}
+		w2 := injectionWalk{
+			queue:                q2,
+			extended:             true,
+			nestingWorkLimit:     10 * injectionNestWorkMinStep,
+			includeLegacyCovered: true,
+			visit: func(_ int, _, _ injectionDecodeView, _ injectionDecodeAlignment, _ bool, _ *responseDeltaProof) bool {
+				return true
+			},
+		}
+		pn2 := injectionParentNesting{
+			nesting:        q2.views[1].nesting,
+			ready:          true,
+			exact:          exactParent,
+			exactReady:     true,
+			exactExhausted: true,
+		}
+		if !w2.admit(1, parent2, true, &pn2, sibling2) {
+			t.Fatal("subcase B stopped walk")
+		}
+		if len(q2.views) != 2 || !w2.incomplete {
+			t.Fatalf("cached exact path ignored exactExhausted: views=%d inc=%v", len(q2.views), w2.incomplete)
+		}
+		if w2.nestingWork != injectionNestWorkMinStep || *hook2 != injectionNestWorkMinStep {
+			t.Fatalf("subcase B work=%d hook=%d, want %d (compact child only)", w2.nestingWork, *hook2, injectionNestWorkMinStep)
+		}
+
+		// Subcase C: multi-pass unspanned child derivation on a cached parent
+		// must also respect the per-walk nesting work budget.
+		pad := strings.Repeat("ordinary context text 0123456789 ", 512) // ~16 KiB
+		deepPctParent := pad + "%" + strings.Repeat("25", 40) + "41"
+		deepPctChild, _ := iterativeDecodeWithSpans(deepPctParent, false)
+		q3 := newInjectionDecodeQueue(deepPctParent, false)
+		hook3 := 0
+		q3.onNestingDerive = func(_, n int) {
+			hook3 += n
+		}
+		q3.views[0].depth = responseDecodeMaxDepth
+		tightChildLimit := 4 * len(deepPctParent)
+		w3 := injectionWalk{
+			queue:                &q3,
+			extended:             true,
+			nestingWorkLimit:     tightChildLimit,
+			includeLegacyCovered: true,
+			visit: func(_ int, _, _ injectionDecodeView, _ injectionDecodeAlignment, _ bool, _ *responseDeltaProof) bool {
+				return true
+			},
+		}
+		pn3 := injectionParentNesting{ready: true}
+		if !w3.admit(0, q3.decodeView(0), true, &pn3, injectionDecodeView{
+			text:     deepPctChild,
+			label:    "percent_decoded",
+			stepKind: injectionStepPercent,
+		}) {
+			t.Fatal("subcase C stopped walk")
+		}
+		if len(q3.views) != 1 || !w3.incomplete {
+			t.Fatalf("unspanned multi-pass child admitted past cap: views=%d inc=%v work=%d limit=%d",
+				len(q3.views), w3.incomplete, w3.nestingWork, tightChildLimit)
+		}
+		if w3.nestingWork == 0 || w3.nestingWork > tightChildLimit || hook3 != w3.nestingWork {
+			t.Fatalf("subcase C work=%d hook=%d invalid for limit=%d", w3.nestingWork, hook3, tightChildLimit)
 		}
 	})
 
