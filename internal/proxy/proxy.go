@@ -1878,7 +1878,7 @@ func (p *Proxy) emitOutcomeReceipt(ctx context.Context, cfg *config.Config, opts
 // the handler does, after its response is flushed. Shutdown joins a handler in
 // that state rather than abandoning the receipt when its grace period ends.
 func (p *Proxy) emitOutcomeReceiptInTail(ctx context.Context, cfg *config.Config, opts receipt.EmitOpts, pattern string) {
-	defer httpstream.BeginReceiptTail(ctx)()
+	httpstream.BeginReceiptTail(ctx)
 	p.emitOutcomeReceiptWithPattern(cfg, opts, pattern)
 }
 

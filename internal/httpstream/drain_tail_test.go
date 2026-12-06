@@ -17,9 +17,11 @@ import (
 )
 
 // tailHandlerPlan is one handler a drain meets: whether it has reached its
-// receipt tail, and when it returns (zero means it never does).
+// receipt tail, whether it also has active child work, and when it returns
+// (zero means it never does).
 type tailHandlerPlan struct {
 	tail     bool
+	child    bool
 	finishAt time.Duration
 }
 
@@ -63,6 +65,11 @@ func TestDrainServerJoinsReceiptTail(t *testing.T) {
 			graceOnCtx: true, wantErr: context.DeadlineExceeded.Error(), wantElapsed: grace,
 		},
 		{
+			name:       "active child work keeps the whole drain strict even when handlers are in tail",
+			plans:      []tailHandlerPlan{{tail: true, child: true, finishAt: 1500 * time.Millisecond}},
+			graceOnCtx: true, wantErr: context.DeadlineExceeded.Error(), wantElapsed: grace,
+		},
+		{
 			name:       "a drain context without a grace period keeps the strict deadline",
 			plans:      []tailHandlerPlan{{tail: true, finishAt: 1500 * time.Millisecond}},
 			graceOnCtx: false, wantErr: context.DeadlineExceeded.Error(), wantElapsed: grace,
@@ -82,8 +89,16 @@ func TestDrainServerJoinsReceiptTail(t *testing.T) {
 						t.Error(err)
 						return
 					}
+					if tt.plans[index].child {
+						finishChild, ok := Begin(r.Context())
+						if !ok {
+							t.Error("child refused before close")
+							return
+						}
+						defer finishChild()
+					}
 					if tt.plans[index].tail {
-						defer BeginReceiptTail(r.Context())()
+						BeginReceiptTail(r.Context())
 					}
 					<-releases[index]
 				}))
@@ -140,26 +155,67 @@ func TestDrainServerJoinsReceiptTail(t *testing.T) {
 
 func TestBeginReceiptTailOutsideGateAndNested(t *testing.T) {
 	// No gate: the mark is a harmless no-op.
-	BeginReceiptTail(t.Context())()
+	BeginReceiptTail(t.Context())
 
 	gate := &Gate{}
+	var staleCtx context.Context
 	handler := gate.Wrap(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
-		end := BeginReceiptTail(r.Context())
-		inner := BeginReceiptTail(r.Context())
+		staleCtx = r.Context()
+		BeginReceiptTail(r.Context())
+		BeginReceiptTail(r.Context())
 		if got := gate.tailCount(); got != 1 {
-			t.Errorf("nested marks counted %d tails, want 1", got)
+			t.Errorf("repeated marks counted %d tails, want 1", got)
 		}
-		inner() // a no-op: only the outer mark ends the tail
-		if got := gate.tailCount(); got != 1 {
-			t.Errorf("inner end left %d tails, want 1", got)
-		}
-		end()
-		end() // ending twice is harmless
-		if got := gate.tailCount(); got != 0 {
-			t.Errorf("tails after end = %d, want 0", got)
-		}
+		// Trailing work in the same handler (for example warning summaries or
+		// WebSocket close receipts) stays marked until ServeHTTP returns.
+		defer func() {
+			if got := gate.tailCount(); got != 1 {
+				t.Errorf("tails during trailing defer = %d, want 1", got)
+			}
+		}()
 	}))
 	handler.ServeHTTP(httptest.NewRecorder(), httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/", nil))
+	if got := gate.tailCount(); got != 0 {
+		t.Errorf("tails after handler return = %d, want 0", got)
+	}
+	// A stale context cannot re-mark or leak g.tail after the handler has left.
+	BeginReceiptTail(staleCtx)
+	if got := gate.tailCount(); got != 0 {
+		t.Errorf("tails after stale mark = %d, want 0", got)
+	}
+}
+
+func TestDrainServerReceiptTailRetryAfterFailureStaysIncomplete(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const grace = time.Second
+		gate := &Gate{}
+		release := make(chan struct{})
+		handler := gate.Wrap(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+			BeginReceiptTail(r.Context())
+			<-release
+		}))
+		var running sync.WaitGroup
+		running.Go(func() {
+			handler.ServeHTTP(httptest.NewRecorder(), httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/", nil))
+		})
+		synctest.Wait()
+
+		gs := GatedServer{Server: &http.Server{Handler: handler, ReadHeaderTimeout: time.Second}, Gate: gate}
+		first, cancelFirst := DrainContext(grace, nil)
+		defer cancelFirst()
+		if err := DrainServer(first, gs); !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("stalled tail drain = %v, want deadline", err)
+		}
+
+		// Even after the stalled handler finishes, a retry must stay incomplete.
+		close(release)
+		running.Wait()
+		retry, cancelRetry := DrainContext(grace, nil)
+		defer cancelRetry()
+		if err := DrainServer(retry, gs); !errors.Is(err, ErrEarlierDrainIncomplete) {
+			t.Fatalf("retry after stalled tail drain = %v, want %v", err, ErrEarlierDrainIncomplete)
+		}
+	})
 }
 
 func (g *Gate) tailCount() int {

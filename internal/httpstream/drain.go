@@ -40,11 +40,12 @@ type gateContextKey struct{}
 
 type handlerContextKey struct{}
 
-// handlerRef is one counted handler's place in its gate. inTail is guarded by
-// the gate's lock.
+// handlerRef is one counted handler's place in its gate. inTail and left are
+// guarded by the gate's lock.
 type handlerRef struct {
 	gate   *Gate
 	inTail bool
+	left   bool
 }
 
 // Wrap fences the outermost handler and makes its gate available to child work.
@@ -56,13 +57,14 @@ func (g *Gate) Wrap(next http.Handler) http.Handler {
 			http.Error(w, "proxy shutting down", http.StatusServiceUnavailable)
 			return
 		}
-		defer g.leaveHandler()
+		ref := &handlerRef{gate: g}
+		defer g.leaveHandler(ref)
 		handler := next
 		if handler == nil {
 			handler = http.DefaultServeMux
 		}
 		ctx := context.WithValue(r.Context(), gateContextKey{}, g)
-		ctx = context.WithValue(ctx, handlerContextKey{}, &handlerRef{gate: g})
+		ctx = context.WithValue(ctx, handlerContextKey{}, ref)
 		if hijacker := findHijacker(w); hijacker != nil {
 			var cancel context.CancelFunc
 			ctx, cancel = context.WithCancel(ctx)
@@ -161,33 +163,26 @@ func Begin(ctx context.Context) (finish func(), admitted bool) {
 }
 
 // BeginReceiptTail marks the calling handler as done with network I/O: from
-// here it only scans, signs and appends receipts, local work that each receipt
-// bounds on its own. A drain that outlasts its grace period joins handlers that
-// are all in this state instead of abandoning their receipts. The returned
-// function ends the mark and must run when the emission returns. Outside a
-// gated handler, and for a handler already marked, it is a no-op.
-func BeginReceiptTail(ctx context.Context) (end func()) {
+// here it only scans, signs and appends local receipts until ServeHTTP returns.
+// A drain that outlasts its grace period joins handlers that are all in this
+// state instead of abandoning their receipts. The mark lasts until the handler
+// leaves the gate, so trailing receipts and cleanup defers stay covered and
+// cannot flicker out of tail state or reset the stall timer before the handler
+// finishes. Outside a gated handler, after the handler has returned, and for a
+// handler already marked, it is a no-op.
+func BeginReceiptTail(ctx context.Context) {
 	h, _ := ctx.Value(handlerContextKey{}).(*handlerRef)
 	if h == nil {
-		return func() {}
+		return
 	}
 	g := h.gate
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	if h.inTail {
-		return func() {}
+	if h.left || h.inTail {
+		return
 	}
 	h.inTail = true
 	g.tail++
-	return func() {
-		g.mu.Lock()
-		defer g.mu.Unlock()
-		if h.inTail {
-			h.inTail = false
-			g.tail--
-			g.workFinishedLocked()
-		}
-	}
 }
 
 func (g *Gate) enterHandler() bool {
@@ -200,10 +195,15 @@ func (g *Gate) enterHandler() bool {
 	return true
 }
 
-func (g *Gate) leaveHandler() {
+func (g *Gate) leaveHandler(h *handlerRef) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
+	h.left = true
 	g.handlers--
+	if h.inTail {
+		h.inTail = false
+		g.tail--
+	}
 	g.workFinishedLocked()
 }
 
@@ -398,12 +398,12 @@ func DrainServers(ctx context.Context, servers []GatedServer) []error {
 // a later Shutdown can succeed while that work still owes receipts.
 var ErrEarlierDrainIncomplete = errors.New("an earlier drain of this listener did not complete")
 
-// onlyReceiptTail reports whether every remaining handler has only receipt
-// emission left and no other counted work is running.
-func (g *Gate) onlyReceiptTail() bool {
+// drainStatus reports the counted work still running and whether every
+// remaining handler has only receipt emission left with no child work running.
+func (g *Gate) drainStatus() (remaining int, onlyTail bool) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	return g.handlers > 0 && g.handlers == g.tail && g.children == 0
+	return g.handlers + g.children, g.handlers > 0 && g.handlers == g.tail && g.children == 0
 }
 
 // joinReceiptTail waits for all counted work. Each finished handler restarts
@@ -465,22 +465,26 @@ func drainOnce(ctx context.Context, gs GatedServer) error {
 			err = ctx.Err()
 		}
 	}
-	if grace, _ := ctx.Value(drainGraceKey{}).(time.Duration); grace > 0 && errors.Is(err, context.DeadlineExceeded) && gs.Gate.onlyReceiptTail() {
-		// The grace period bounds work that waits on a peer. These handlers
-		// wait on nothing: their responses are delivered and each has only
-		// its receipts left, so cutting them off would drop receipts the run
-		// already owes. Keep their connections, join them, and fail closed
-		// only if they stop making progress or exceed the limit.
-		if err = gs.Gate.joinReceiptTail(grace, receiptTailLimitGraces*grace); err == nil {
+	if errors.Is(err, context.DeadlineExceeded) {
+		remaining, onlyTail := gs.Gate.drainStatus()
+		if remaining == 0 {
 			_ = gs.Server.Close()
 			return nil
+		}
+		if grace, _ := ctx.Value(drainGraceKey{}).(time.Duration); grace > 0 && onlyTail {
+			// The grace period bounds work that waits on a peer. These handlers
+			// wait on nothing: their responses are delivered and each has only
+			// its receipts left, so cutting them off would drop receipts the run
+			// already owes. Keep their connections, join them, and fail closed
+			// only if they stop making progress or exceed the limit.
+			if err = gs.Gate.joinReceiptTail(grace, receiptTailLimitGraces*grace); err == nil {
+				_ = gs.Server.Close()
+				return nil
+			}
 		}
 	}
 	if err != nil {
 		_ = gs.Server.Close()
-		if handlers == 0 && children == 0 && errors.Is(err, context.DeadlineExceeded) {
-			return nil
-		}
 	}
 	return err
 }
