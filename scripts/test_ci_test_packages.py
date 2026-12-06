@@ -44,6 +44,38 @@ from scripts.ci_test_packages import (
 )
 
 
+class SelectorHeadroomTests(unittest.TestCase):
+    def test_grouped_warning_and_overflow(self):
+        out = io.StringIO()
+        with patch.object(ci_test_packages, "SHARDS", ("a", "b")), \
+             patch.object(ci_test_packages, "unit_shard_names", return_value=()), \
+             patch.object(ci_test_packages, "shard_selector", return_value="x" * 96000), \
+             redirect_stdout(out):
+            self.assertEqual(ci_test_packages.check_selectors(), 0)
+        self.assertEqual(out.getvalue().count("::warning title="), 1)
+        err = io.StringIO()
+        with patch.object(ci_test_packages, "SHARDS", ("a",)), \
+             patch.object(ci_test_packages, "shard_selector", side_effect=ValueError("final sub-shard remedy")), \
+             redirect_stderr(err):
+            self.assertEqual(ci_test_packages.check_selectors(), 1)
+        self.assertIn("final sub-shard remedy", err.getvalue())
+
+    def test_byte_boundary_and_last_shard_remedy(self):
+        names = ["Test" + "A" * 40, "TestB"]
+        selector = ci_test_packages.tree_selector("example", 1, 2, names)
+        with patch.object(ci_test_packages, "MAX_SELECTOR_BYTES", len(selector.encode())):
+            self.assertEqual(ci_test_packages.tree_selector("example", 1, 2, names), selector)
+        with patch.object(ci_test_packages, "MAX_SELECTOR_BYTES", len(selector.encode()) - 1):
+            with self.assertRaisesRegex(ValueError, "final sub-shard skips every earlier bucket"):
+                ci_test_packages.tree_selector("example", 1, 2, names)
+
+    def test_budget_cli_checks_selectors(self):
+        with patch.object(sys, "argv", ["ci_test_packages.py", "--check-budget"]), \
+             patch.object(ci_test_packages, "check_budget", return_value=0), \
+             patch.object(ci_test_packages, "check_selectors", return_value=1):
+            self.assertEqual(ci_test_packages.main(), 1)
+
+
 def _defines_unittest_testcase(path: Path) -> bool:
     """Report whether a module defines a unittest.TestCase subclass.
 

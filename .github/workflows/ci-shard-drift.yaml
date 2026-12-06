@@ -66,6 +66,7 @@ jobs:
             echo '```'
             python3 scripts/ci_test_packages.py --check-budget || status=1
             python3 scripts/ci_test_packages.py --tags enterprise --check-budget || status=1
+            python3 scripts/ci_test_packages.py --check-selectors --verbose || status=1
             echo '```'
             echo
             git diff --stat -- scripts/ci_test_durations.json

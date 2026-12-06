@@ -443,6 +443,7 @@ def module_path() -> str:
 # clear of that with room for the flag prefix; fail here instead of at exec if
 # even the compact selector outgrows the limit.
 MAX_SELECTOR_BYTES = 120_000
+SELECTOR_WARN_RATIO = 0.80
 
 # Top-level functions `go test` runs under -run/-skip. Matching is deliberately
 # loose (a helper such as `func TestHelper(x int)` is also listed): an extra
@@ -745,6 +746,34 @@ def unit_shard_selector(shard: str, names: list[str] | None = None) -> str:
         return ""
     tree, index, count = located
     return tree_selector(tree, index, count, names, None, "UNIT_SPLITS")
+
+
+def check_selectors(warn_ratio=SELECTOR_WARN_RATIO, verbose=False, names_by_tree=None, weights_by_tree=None) -> int:
+    warnings = []
+    try:
+        for lane, shards, locate, selector_for in (
+            ("race", SHARDS, shard_tree, shard_selector),
+            ("unit", unit_shard_names(), unit_shard_tree, unit_shard_selector),
+        ):
+            for shard in shards:
+                location = locate(shard) if names_by_tree is not None or weights_by_tree is not None else None
+                names = names_by_tree.get(location[0]) if location and names_by_tree is not None else None
+                weights = weights_by_tree.get(location[0]) if location and weights_by_tree is not None else None
+                selector = selector_for(shard, names, weights) if lane == "race" else selector_for(shard, names)
+                if not selector:
+                    continue
+                size = len(selector.encode("utf-8"))
+                percent = size * 100 / MAX_SELECTOR_BYTES
+                if verbose:
+                    print(f"{lane} {shard}: {size} bytes ({percent:.1f}%)")
+                if size >= int(MAX_SELECTOR_BYTES * warn_ratio):
+                    warnings.append(f"{lane} {shard}: {size} bytes ({percent:.1f}%)")
+    except ValueError as err:
+        print(f"ci_test_packages.py: {err}", file=sys.stderr)
+        return 1
+    if warnings:
+        print("::warning title=CI selector nearing MAX_ARG_STRLEN::" + "; ".join(warnings))
+    return 0
 
 
 def selector_selects(selector: str, name: str) -> bool:
@@ -1471,6 +1500,8 @@ def main() -> int:
         action="store_true",
         help="fail when the checked-in measurements predict any shard over the budget",
     )
+    parser.add_argument("--check-selectors", action="store_true", help="check selector byte headroom")
+    parser.add_argument("--verbose", action="store_true", help="print selector sizes")
     parser.add_argument(
         "--budget-seconds",
         type=float,
@@ -1515,7 +1546,10 @@ def main() -> int:
                 else:
                     from ci_test_durations import partial_overrides
                 overrides = partial_overrides(args.measurement_json)
-            return check_budget(args.tags, args.budget_seconds, overrides)
+            budget_status = check_budget(args.tags, args.budget_seconds, overrides)
+            return max(budget_status, check_selectors())
+        if args.check_selectors:
+            return check_selectors(verbose=args.verbose)
         if args.check_partition:
             tree = None
             if args.shard:
