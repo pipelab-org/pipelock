@@ -30,25 +30,48 @@ type outboundMatchWork struct {
 	programs map[*regexp.Regexp]*outboundRegexp
 	lines    map[string]string
 	used     int
+	onMatch  func(pattern *compiledPattern, text string, matches []ResponseMatch)
 }
 
 func (w *outboundMatchWork) matcher(ctx context.Context) func(*compiledPattern, string) []ResponseMatch {
 	return func(pattern *compiledPattern, text string) []ResponseMatch {
-		if ctx.Err() != nil {
+		matches := w.match(ctx, pattern, text)
+		if w.onMatch != nil {
+			w.onMatch(pattern, text, matches)
+		}
+		return matches
+	}
+}
+
+func (w *outboundMatchWork) match(ctx context.Context, pattern *compiledPattern, text string) []ResponseMatch {
+	if ctx.Err() != nil {
+		return nil
+	}
+	if hasExternalTransferCompanions(pattern) {
+		if !responsePatternCanMatch(pattern, text) {
 			return nil
 		}
-		if len(text) >= outboundMatchMinView && strings.Contains(text, "\n") &&
-			pattern.responseMemoRegexp != nil && pattern.responseMemoRegexp == pattern.re &&
-			!hasExternalTransferCompanions(pattern) {
-			if proof := w.regex(pattern.re); proof != nil && proof.provesEmpty(ctx, text) {
-				return nil
-			}
+		locations := responsePatternMatchLocationsWith(pattern, text, func(re *regexp.Regexp, captures bool) [][]int {
 			if ctx.Err() != nil {
 				return nil
 			}
+			return responseRegexpLocations(re, text, captures)
+		})
+		if ctx.Err() != nil {
+			return nil
 		}
-		return matchResponsePattern(pattern, text)
+		return responseMatchesAt(pattern, text, locations)
 	}
+	if len(text) >= outboundMatchMinView && strings.Contains(text, "\n") &&
+		pattern.responseMemoRegexp != nil && pattern.responseMemoRegexp == pattern.re {
+		if proof := w.regex(pattern.re); proof != nil && proof.provesEmpty(ctx, text) {
+			return nil
+		}
+		if ctx.Err() != nil {
+			return nil
+		}
+	}
+	return matchResponsePattern(pattern, text)
 }
 
 const (

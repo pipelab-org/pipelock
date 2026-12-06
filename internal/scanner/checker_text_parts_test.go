@@ -55,7 +55,10 @@ func TestCheckerTextPartViewStrings(t *testing.T) {
 			}
 			incomplete, err := visitAdditionalInjectionViews(t.Context(), source, injectionWalkOptions{},
 				func(_ int, _ injectionDecodeView, decoded injectionDecodeView, _ injectionDecodeAlignment, _ bool, _ *responseDeltaProof) bool {
-					if decoded.label != "" && isPrintableText([]byte(decoded.text)) && !hasCheckerView(parts, decoded.text) {
+					if decoded.label == "" {
+						t.Errorf("delivered unlabeled view %q", decoded.text)
+					}
+					if isPrintableText([]byte(decoded.text)) && !hasCheckerView(parts, decoded.text) {
 						t.Errorf("missing scanner view %q (%s)", decoded.text, decoded.label)
 					}
 					return true

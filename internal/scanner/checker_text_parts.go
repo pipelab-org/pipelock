@@ -288,11 +288,6 @@ func (b *checkerTextBuilder) add(view bodyInjectionView) bool {
 	}
 	incomplete, err := visitAdditionalInjectionViews(b.ctx, root, injectionWalkOptions{outboundWorkLimit: outboundInjectionDecodeWorkBytes},
 		func(_ int, _ injectionDecodeView, decoded injectionDecodeView, _ injectionDecodeAlignment, _ bool, _ *responseDeltaProof) bool {
-			// Unlabeled values only extend the queue; Engine 1 owns their
-			// direct match views.
-			if decoded.label == "" {
-				return true
-			}
 			return addDecoded(decoded.text)
 		})
 	if b.reason == checker.ReasonOverBudget || b.reason == checker.ReasonCanceled {

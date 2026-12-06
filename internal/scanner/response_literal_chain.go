@@ -825,8 +825,15 @@ func responseGuardedRange(text string, window regexpWindowRange) (regexpWindowRa
 // If a slice boundary generated a match, retry the whole expression. Such
 // a match could hide a real overlapping result even if we discarded it.
 func matchResponseChainWindows(re *regexp.Regexp, text string, windows []regexpWindowRange, view *matchingView, captures bool) [][]int {
+	return matchResponseChainWindowsCancel(re, text, windows, view, captures, nil)
+}
+
+func matchResponseChainWindowsCancel(re *regexp.Regexp, text string, windows []regexpWindowRange, view *matchingView, captures bool, outboundErr func() error) [][]int {
 	var results [][]int
 	for _, window := range windows {
+		if outboundErr != nil && outboundErr() != nil {
+			return nil
+		}
 		if view != nil && view.responseChainWindows.contains(re, text[window.start:window.end]) {
 			continue
 		}
@@ -845,6 +852,9 @@ func matchResponseChainWindows(re *regexp.Regexp, text string, windows []regexpW
 		}
 		for _, loc := range found {
 			if responseMatchTouchesWindowEdge(loc, window, len(text)) {
+				if outboundErr != nil && outboundErr() != nil {
+					return nil
+				}
 				return responseRegexpLocations(re, text, captures)
 			}
 		}
@@ -954,7 +964,7 @@ type responseChainRanges map[responseChainKey][]regexpWindowRange
 // index and planning full chains belongs after candidate selection.
 func (pf *responsePreFilter) sparseDeltaRanges(content string, view *responsePreFilterView, patterns []*compiledPattern) responseChainRanges {
 	delta := view.delta
-	if view.positions == nil || view.outboundMatch != nil || delta == nil || len(delta.edits) == 0 ||
+	if view.positions == nil || delta == nil || len(delta.edits) == 0 ||
 		len(delta.edits) > matchingMaxEdits || len(pf.deltaWidths) == 0 {
 		return nil
 	}
@@ -992,7 +1002,7 @@ func (pf *responsePreFilter) deltaChainWindows(re *regexp.Regexp, content string
 }
 
 func (pf *responsePreFilter) chainRanges(content string, view *responsePreFilterView, patterns []*compiledPattern, indices []int, ranges responseChainRanges) responseChainRanges {
-	if view.positions == nil || view.outboundMatch != nil || len(pf.chains) == 0 && view.delta == nil {
+	if view.positions == nil || len(pf.chains) == 0 && view.delta == nil {
 		return nil
 	}
 	var localScratch responseChainScratch
@@ -1011,6 +1021,9 @@ func (pf *responsePreFilter) chainRanges(content string, view *responsePreFilter
 		expressions := []*regexp.Regexp{pattern.re}
 		companions := hasExternalTransferCompanions(pattern)
 		if companions {
+			if view.outboundMatch != nil {
+				continue
+			}
 			expressions = externalTransferExpressions(pattern.re)
 		}
 		delta := view.delta

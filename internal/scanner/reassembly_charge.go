@@ -16,6 +16,7 @@ type assembledAllowance struct {
 	used     int
 	charged  map[string]*assembledCharges
 	registry *assembledChargeRegistry
+	delta    *assembledDeltaRegistry
 }
 
 type (
