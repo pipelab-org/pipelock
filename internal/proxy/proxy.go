@@ -1869,17 +1869,9 @@ func flushOutcomeResponse(w http.ResponseWriter, r *http.Request, cfg *config.Co
 	return err
 }
 
-func (p *Proxy) emitOutcomeReceipt(ctx context.Context, cfg *config.Config, opts receipt.EmitOpts, status string, bytesTransferred int64, reason string) {
+func (p *Proxy) emitOutcomeReceipt(cfg *config.Config, opts receipt.EmitOpts, status string, bytesTransferred int64, reason string) {
 	opts.Verdict = config.ActionAllow
-	p.emitOutcomeReceiptInTail(ctx, cfg, opts, receiptOutcomePattern(status, bytesTransferred, reason))
-}
-
-// emitOutcomeReceiptInTail emits a handler's outcome receipt as the last thing
-// the handler does, after its response is flushed. Shutdown joins a handler in
-// that state rather than abandoning the receipt when its grace period ends.
-func (p *Proxy) emitOutcomeReceiptInTail(ctx context.Context, cfg *config.Config, opts receipt.EmitOpts, pattern string) {
-	httpstream.BeginReceiptTail(ctx)
-	p.emitOutcomeReceiptWithPattern(cfg, opts, pattern)
+	p.emitOutcomeReceiptWithPattern(cfg, opts, receiptOutcomePattern(status, bytesTransferred, reason))
 }
 
 func (p *Proxy) emitOutcomeReceiptWithPattern(cfg *config.Config, opts receipt.EmitOpts, pattern string) {
@@ -6797,7 +6789,8 @@ func (p *Proxy) handleFetch(w http.ResponseWriter, r *http.Request) {
 		// written to the client is a separate key so receipt consumers that
 		// read bytes= see the same unit before and after this field existed.
 		pattern := receiptOutcomePattern(outcomeStatus, capturedBytes, outcomeReason) + " delivered_bytes=" + strconv.FormatInt(delivery.bytes, 10)
-		p.emitOutcomeReceiptInTail(r.Context(), cfg, opts, pattern)
+		httpstream.BeginReceiptTail(r.Context())
+		p.emitOutcomeReceiptWithPattern(cfg, opts, pattern)
 		if aborted != nil {
 			panic(aborted)
 		}

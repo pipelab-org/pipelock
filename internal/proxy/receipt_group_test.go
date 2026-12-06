@@ -127,7 +127,7 @@ func TestReceiptGroupOutcomePreAdvanceRejectPreservesHealth(t *testing.T) {
 			}
 			emit := func(reason string) {
 				if direction == "forward" {
-					p.emitOutcomeReceipt(t.Context(), cfg, opts, "ok", 0, reason)
+					p.emitOutcomeReceipt(cfg, opts, "ok", 0, reason)
 				} else {
 					rp.emitOutcomeReceipt(cfg, opts, "ok", 0, reason)
 				}
@@ -361,7 +361,7 @@ func TestRequiredReceiptGroupOutcomeFailureCancelsAfterResponse(t *testing.T) {
 	cfg.FlightRecorder.RequireReceipts = true
 	p.cfgPtr.Store(cfg)
 	shards.Emitters()[1].MarkUnhealthy(errors.New("writer failed"))
-	p.emitOutcomeReceipt(t.Context(), cfg, receipt.EmitOpts{
+	p.emitOutcomeReceipt(cfg, receipt.EmitOpts{
 		ActionID: receipt.NewActionID(), ShardSelected: true, ShardIndex: 1,
 		Transport: "forward", Method: "GET", Target: "https://api.vendor.example/data",
 	}, "200", 4, "complete")

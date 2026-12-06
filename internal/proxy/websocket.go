@@ -1244,7 +1244,8 @@ func (p *Proxy) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 						outcomeReason, outcomeBytes = flushFailureReason(outcomeReason), -1
 					}
 				}
-				p.emitOutcomeReceipt(r.Context(), cfg, admissionReceipt, outcomeStatus, outcomeBytes, outcomeReason)
+				httpstream.BeginReceiptTail(r.Context())
+				p.emitOutcomeReceipt(cfg, admissionReceipt, outcomeStatus, outcomeBytes, outcomeReason)
 			}
 			if aborted != nil {
 				panic(aborted)
@@ -1424,7 +1425,8 @@ func (p *Proxy) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 	if licenseRevoked && !stats.panicked {
 		outcomeReason = "license_revoked"
 	}
-	p.emitOutcomeReceipt(r.Context(), cfg, admissionReceipt, strconv.Itoa(int(outcomeCloseCode)), stats.clientToServer+stats.serverToClient, outcomeReason)
+	httpstream.BeginReceiptTail(r.Context())
+	p.emitOutcomeReceipt(cfg, admissionReceipt, strconv.Itoa(int(outcomeCloseCode)), stats.clientToServer+stats.serverToClient, outcomeReason)
 	outcomeEmitted = true
 
 	closeVerdict := config.ActionAllow
