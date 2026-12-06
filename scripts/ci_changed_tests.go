@@ -265,7 +265,9 @@ func snapshotDir(ref string, files []string) (*dirSnapshot, error) {
 		initSrcs: make(map[string][]string),
 		testMain: make(map[string]string),
 	}
-	for _, file := range files {
+	sortedFiles := append([]string(nil), files...)
+	sort.Strings(sortedFiles)
+	for _, file := range sortedFiles {
 		source, err := git("show", ref+":"+file)
 		if err != nil {
 			return nil, err
@@ -353,6 +355,10 @@ func snapshotDir(ref string, files []string) (*dirSnapshot, error) {
 						return nil, err
 					}
 				}
+				var (
+					lastConstType   ast.Expr
+					lastConstValues []ast.Expr
+				)
 				for _, spec := range d.Specs {
 					switch s := spec.(type) {
 					case *ast.TypeSpec:
@@ -379,15 +385,30 @@ func snapshotDir(ref string, files []string) (*dirSnapshot, error) {
 						}
 						snap.decls[sideTag+"|"+pkgName+"|type|"+s.Name.Name] = rec
 					case *ast.ValueSpec:
+						effectiveSpec := s
+						if d.Tok == token.CONST {
+							if len(s.Values) > 0 {
+								lastConstType = s.Type
+								lastConstValues = s.Values
+							} else if len(lastConstValues) > 0 {
+								// In Go const blocks, an omitted expression inherits
+								// the preceding spec's type and expression list.
+								effectiveSpec = &ast.ValueSpec{
+									Names:  s.Names,
+									Type:   lastConstType,
+									Values: lastConstValues,
+								}
+							}
+						}
 						formatted := genFormatted
 						if !usesIota {
 							var err error
-							formatted, err = formatAST(fset, s)
+							formatted, err = formatAST(fset, effectiveSpec)
 							if err != nil {
 								return nil, err
 							}
 						}
-						refs := collectRefs(s)
+						refs := collectRefs(effectiveSpec)
 						kind := "var"
 						if d.Tok == token.CONST {
 							kind = "const"
@@ -416,9 +437,6 @@ func snapshotDir(ref string, files []string) (*dirSnapshot, error) {
 				}
 			}
 		}
-	}
-	for k := range snap.initSrcs {
-		sort.Strings(snap.initSrcs[k])
 	}
 	return snap, nil
 }
@@ -492,19 +510,11 @@ func isCompanionTestFile(implFile, testFile string) bool {
 }
 
 type symbolSeed struct {
-	pkgName string
-	symbol  string
-	reason  string
-	files   map[string]bool
-	hops    int
-}
-
-func cloneFiles(files map[string]bool) map[string]bool {
-	out := make(map[string]bool, len(files))
-	for f := range files {
-		out[f] = true
-	}
-	return out
+	pkgName    string
+	symbol     string
+	reason     string
+	originFile string
+	hops       int
 }
 
 func sortedMapKeys[V any](m map[string]V) []string {
@@ -721,11 +731,11 @@ func selectWithImpacted(base, head string, includeImpacted bool, limits impactLi
 				reason = reasonHelper
 			}
 			seed := symbolSeed{
-				pkgName: rec.pkgName,
-				symbol:  rec.symbol,
-				reason:  reason,
-				files:   map[string]bool{rec.file: true},
-				hops:    0,
+				pkgName:    rec.pkgName,
+				symbol:     rec.symbol,
+				reason:     reason,
+				originFile: rec.file,
+				hops:       0,
 			}
 			seeds = append(seeds, seed)
 			if !rec.isTestFile && rec.isFuncOrMethod {
@@ -752,26 +762,20 @@ func selectWithImpacted(base, head string, includeImpacted bool, limits impactLi
 			sameFile bool
 		}
 		seedCompanion := func(seed symbolSeed, testFile string) bool {
-			for f := range seed.files {
-				if f == "" {
-					continue
-				}
-				if strings.HasSuffix(f, "_test.go") {
-					if f == testFile {
-						return true
-					}
-					continue
-				}
-				if isCompanionTestFile(f, testFile) {
-					return true
-				}
+			if seed.originFile == "" {
+				return false
 			}
-			return false
+			if strings.HasSuffix(seed.originFile, "_test.go") {
+				return seed.originFile == testFile
+			}
+			return isCompanionTestFile(seed.originFile, testFile)
 		}
 
 		// Bounded transitive propagation: max 1 hop through impl wrappers and max
 		// 2 hops through test helpers so common package symbols cannot flood every
-		// unrelated test in a large package at equal priority.
+		// unrelated test in a large package at equal priority. Keying by
+		// (pkg, symbol, originFile) preserves companion affinity even when a
+		// shorter path from another edited file reaches the same symbol.
 		const (
 			maxImplHops = 1
 			maxTestHops = 2
@@ -779,29 +783,14 @@ func selectWithImpacted(base, head string, includeImpacted bool, limits impactLi
 		propagate := func(initial []symbolSeed) map[string]testMatch {
 			active := make(map[string]symbolSeed)
 			addSeed := func(s symbolSeed) bool {
-				k := s.pkgName + "|" + s.symbol
+				k := s.pkgName + "|" + s.symbol + "|" + s.originFile
 				if prev, ok := active[k]; ok {
 					if s.hops < prev.hops || (s.hops == prev.hops && reasonPriority(s.reason) < reasonPriority(prev.reason)) {
-						s.files = cloneFiles(s.files)
 						active[k] = s
 						return true
 					}
-					if s.hops == prev.hops && reasonPriority(s.reason) == reasonPriority(prev.reason) {
-						added := false
-						for f := range s.files {
-							if !prev.files[f] {
-								prev.files[f] = true
-								added = true
-							}
-						}
-						if added {
-							active[k] = prev
-						}
-						return added
-					}
 					return false
 				}
-				s.files = cloneFiles(s.files)
 				active[k] = s
 				return true
 			}
@@ -823,7 +812,7 @@ func selectWithImpacted(base, head string, includeImpacted bool, limits impactLi
 						}
 						// Impl-to-impl propagation stays within the same implementation package.
 						if id.pkgName == seed.pkgName && id.refs[seed.symbol] {
-							if addSeed(symbolSeed{pkgName: id.pkgName, symbol: id.symbol, reason: seed.reason, files: seed.files, hops: seed.hops + 1}) {
+							if addSeed(symbolSeed{pkgName: id.pkgName, symbol: id.symbol, reason: seed.reason, originFile: seed.originFile, hops: seed.hops + 1}) {
 								changed = true
 							}
 						}
@@ -835,7 +824,7 @@ func selectWithImpacted(base, head string, includeImpacted bool, limits impactLi
 							continue
 						}
 						if td.refs[seed.symbol] && symbolMatchesPackage(seed, td.pkgName) {
-							if addSeed(symbolSeed{pkgName: td.pkgName, symbol: td.symbol, reason: seed.reason, files: seed.files, hops: seed.hops + 1}) {
+							if addSeed(symbolSeed{pkgName: td.pkgName, symbol: td.symbol, reason: seed.reason, originFile: seed.originFile, hops: seed.hops + 1}) {
 								changed = true
 							}
 						}

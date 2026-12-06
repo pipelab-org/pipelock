@@ -1617,17 +1617,77 @@ class ImpactedTestsTest(unittest.TestCase):
             self.assertEqual(selection["direct"], [])
             self.assertEqual(selection["impacted"], [])
 
+    def test_inherited_const_expression_and_reordered_init_and_competing_origin(self):
+        # 1. Inherited constant expression: changing A changes B even though B has no explicit value.
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            git = self._init_repo(root, {
+                "go.mod": "module example.test/fixture\n\ngo 1.26\n",
+                "consts.go": "package fixture\nconst (\n\tA = 1\n\tB\n\tExplicit = 9\n)\n",
+                "consts_test.go": (
+                    "package fixture\nimport \"testing\"\n"
+                    "func TestB(t *testing.T) { _ = B }\n"
+                    "func TestExplicit(t *testing.T) { _ = Explicit }\n"
+                ),
+            })
+            (root / "consts.go").write_text("package fixture\nconst (\n\tA = 2\n\tB\n\tExplicit = 9\n)\n")
+            git("add", ".")
+            git("commit", "-m", "change-inherited-const")
+            sel = json.loads(self._select(root).stdout)
+            self.assertEqual([x["name"] for x in sel["impacted"]], ["TestB"])
+
+        # 2. Reordered init functions change execution order and must trigger init_impact.
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            git = self._init_repo(root, {
+                "go.mod": "module example.test/fixture\n\ngo 1.26\n",
+                "init.go": "package fixture\nvar mode int\nfunc init() { mode = 1 }\nfunc init() { mode = 2 }\n",
+                "init_test.go": "package fixture\nimport \"testing\"\nfunc TestMode(t *testing.T) { _ = mode }\n",
+            })
+            (root / "init.go").write_text("package fixture\nvar mode int\nfunc init() { mode = 2 }\nfunc init() { mode = 1 }\n")
+            git("add", ".")
+            git("commit", "-m", "reorder-init")
+            sel = json.loads(self._select(root).stdout)
+            self.assertEqual([(x["name"], x["reason"]) for x in sel["impacted"]], [("TestMode", "init_impact")])
+
+        # 3. Competing reference paths: zero-hop helper edit must not erase companion credit from zeta.go.
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            git = self._init_repo(root, {
+                "go.mod": "module example.test/fixture\n\ngo 1.26\n",
+                "zeta.go": "package fixture\nfunc Value() int { return 1 }\n",
+                "shared_test.go": "package fixture\nfunc shared() int { return Value() }\n",
+                "alpha_test.go": "package fixture\nimport \"testing\"\nfunc TestAlpha(t *testing.T) { _ = shared() }\n",
+                "zeta_test.go": "package fixture\nimport \"testing\"\nfunc TestZeta(t *testing.T) { _ = shared() }\n",
+            })
+            (root / "zeta.go").write_text("package fixture\nfunc Value() int { return 2 }\n")
+            (root / "shared_test.go").write_text("package fixture\nfunc shared() int { return Value() + 1 }\n")
+            git("add", ".")
+            git("commit", "-m", "competing-paths")
+            sel = json.loads(self._select(root, "--max-impacted-per-package", "1", "--max-impacted-total", "1").stdout)
+            self.assertEqual([x["name"] for x in sel["impacted"]], ["TestZeta"])
+
     def test_measure_changed_tests_runs_impacted_without_direct_and_handles_summary(self):
         impacted = [{"package": "./internal/foo", "file": "internal/foo/a_test.go", "name": "TestImpacted", "reason": "impl_impact"}]
         truncated = [{"package": "./internal/foo", "reason": "per_package_cap", "total_candidates": 25, "selected": 20}]
         resolved = {"example.test/internal/foo": ["TestImpacted"]}
+
+        def write_pass_events(command, stream, root, remaining):
+            pkg = command[-1]
+            for event in (
+                {"Action": "run", "Test": "TestImpacted"},
+                {"Action": "pass", "Test": "TestImpacted", "Elapsed": 0.1},
+                {"Action": "pass", "Elapsed": 0.1},
+            ):
+                stream.write(json.dumps({"Package": pkg, **event}) + "\n")
+            return 0
 
         with tempfile.TemporaryDirectory() as directory:
             summary_file = Path(directory) / "summary.md"
             calls = []
             def fake_run(command, stream, root, remaining):
                 calls.append(command)
-                return 0
+                return write_pass_events(command, stream, root, remaining)
             with patch.object(planner, "measurement_base", return_value=nullcontext(Path("base"))), \
                  patch.object(planner, "runnable_changed_tests", return_value=resolved), \
                  patch.object(planner, "run_measurement", side_effect=fake_run), \
@@ -1641,6 +1701,7 @@ class ImpactedTestsTest(unittest.TestCase):
             budget.assert_not_called()
             self.assertEqual(len(calls), 1)
             self.assertIn("-race", calls[0])
+            self.assertIn("-json", calls[0])
             self.assertIn("-run=^(?:TestImpacted)$", calls[0])
             self.assertIn("::notice title=Impacted race selection capped::", out.getvalue())
             summary_text = summary_file.read_text(encoding="utf-8")
@@ -1652,13 +1713,25 @@ class ImpactedTestsTest(unittest.TestCase):
             with patch.dict(planner.os.environ, {"GITHUB_STEP_SUMMARY": ""}, clear=False), \
                  patch.object(planner, "measurement_base", return_value=nullcontext(Path("base"))), \
                  patch.object(planner, "runnable_changed_tests", return_value=resolved), \
-                 patch.object(planner, "run_measurement", return_value=0), \
+                 patch.object(planner, "run_measurement", side_effect=write_pass_events), \
                  redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
                 status = planner.measure_changed_tests(
                     [], "", Path(directory) / "changed.json", "base-sha",
                     impacted=impacted, truncated=[],
                 )
             self.assertEqual(status, 0)
+
+        # Exit 0 without terminal test events (e.g. TestMain skipping m.Run) fails closed as incomplete.
+        with tempfile.TemporaryDirectory() as directory:
+            summary_file = Path(directory) / "unexecuted-summary.md"
+            with patch.object(planner, "run_measurement", return_value=0), \
+                 redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()) as err:
+                status = planner.run_impacted_race_tests(
+                    resolved, [], "", lambda: 300.0, summary_path=summary_file,
+                )
+            self.assertEqual(status, 1)
+            self.assertIn("without terminal test results", err.getvalue())
+            self.assertIn("incomplete", summary_file.read_text(encoding="utf-8"))
 
     def test_impacted_race_failure_and_deadline_fail_closed(self):
         resolved = {"example.test/internal/foo": ["TestImpacted"]}
@@ -1717,7 +1790,7 @@ class ImpactedTestsTest(unittest.TestCase):
 
         def fake_run(command, stream, root, remaining):
             commands.append((list(command), root, remaining))
-            if "-json" in command:
+            if any("TestNew" in arg for arg in command):
                 # Direct head run consumes 170s, leaving IMPACTED_RESERVE_SECONDS + 30s
                 # (< IMPACTED_RESERVE_SECONDS + MEASURE_MIN_START_SECONDS), so paired base
                 # must be skipped while impacted still gets the full reserve.
@@ -1729,6 +1802,12 @@ class ImpactedTestsTest(unittest.TestCase):
                     stream.write(json.dumps({"Package": package, **event}) + "\n")
                 now[0] += 170.0
             else:
+                for event in (
+                    {"Action": "run", "Test": "TestImpacted"},
+                    {"Action": "pass", "Test": "TestImpacted", "Elapsed": 1.0},
+                    {"Action": "pass", "Elapsed": 1.0},
+                ):
+                    stream.write(json.dumps({"Package": package, **event}) + "\n")
                 now[0] += 10.0
             return 0
 
@@ -1754,11 +1833,10 @@ class ImpactedTestsTest(unittest.TestCase):
                     impacted=impacted, truncated=[], summary_path=summary_file,
                 )
             self.assertEqual(status, 0)
-            # Only direct head (-json) and impacted (no -json) ran; base checkout was skipped to keep the reserve.
+            # Only direct head and impacted ran; base checkout was skipped to keep the reserve.
             self.assertEqual(len(commands), 2)
             self.assertEqual(commands[0][1], planner.ROOT)
-            self.assertIn("-json", commands[0][0])
-            self.assertNotIn("-json", commands[1][0])
+            self.assertIn("-run=^(?:TestNew)$", commands[0][0])
             self.assertIn("-run=^(?:TestImpacted)$", commands[1][0])
             self.assertGreaterEqual(commands[1][2], planner.IMPACTED_RESERVE_SECONDS)
             summary_text = summary_file.read_text(encoding="utf-8")
@@ -1798,6 +1876,12 @@ class ImpactedTestsTest(unittest.TestCase):
 
         def fake_run(command, stream, root, remaining):
             commands.append(list(command))
+            for event in (
+                {"Action": "run", "Test": "TestImpacted"},
+                {"Action": "pass", "Test": "TestImpacted", "Elapsed": 1.0},
+                {"Action": "pass", "Elapsed": 1.0},
+            ):
+                stream.write(json.dumps({"Package": package, **event}) + "\n")
             return 0
 
         def fake_resolve(items, tags, import_paths=None):
@@ -1811,7 +1895,7 @@ class ImpactedTestsTest(unittest.TestCase):
             with patch.object(planner, "measurement_base", return_value=nullcontext(Path("base"))), \
                  patch.object(planner, "runnable_changed_tests", side_effect=fake_resolve), \
                  patch.object(planner, "prediction_plan", return_value=plan), \
-                 patch.object(planner, "list_packages", return_value=[package]), \
+                 patch.object(planner, "list_packages", return_value=[package]) as list_pkgs, \
                  patch.object(planner, "run_measurement", side_effect=fake_run), \
                  patch.object(planner, "base_pair_needed", return_value=False), \
                  patch.object(planner, "check_budget", return_value=0), \
@@ -1826,9 +1910,56 @@ class ImpactedTestsTest(unittest.TestCase):
                 )
             self.assertEqual(status, 0)
             self.assertEqual(len(commands), 1)
-            self.assertNotIn("-json", commands[0])
             self.assertIn("-run=^(?:TestImpacted)$", commands[0])
+            self.assertLessEqual(list_pkgs.call_args.kwargs["timeout"], 10.0)
             self.assertIn("| Direct changed tests | 1 | 1 | partial (deadline) |", summary_file.read_text(encoding="utf-8"))
+
+        # Base discovery timeout with impacted tests falls back to recorded weights
+        # and still runs impacted tests cleanly.
+        commands.clear()
+        with tempfile.TemporaryDirectory() as directory:
+            summary_file = Path(directory) / "discovery-timeout.md"
+            with patch.object(planner, "measurement_base", return_value=nullcontext(Path("base"))), \
+                 patch.object(planner, "runnable_changed_tests", side_effect=fake_resolve), \
+                 patch.object(planner, "prediction_plan", return_value=plan), \
+                 patch.object(planner, "list_packages", side_effect=ValueError("changed-test measurement timeout: package discovery")), \
+                 patch.object(planner, "run_measurement", side_effect=fake_run), \
+                 patch.object(planner, "base_pair_needed", return_value=False), \
+                 patch.object(planner, "check_budget", return_value=0), \
+                 redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+                status = planner.measure_changed_tests(
+                    direct, "", Path(directory) / "changed.json", "base-sha",
+                    deadline_seconds=planner.IMPACTED_RESERVE_SECONDS + 10.0,
+                    clock=lambda: 0.0,
+                    impacted=impacted, truncated=[], summary_path=summary_file,
+                )
+            self.assertEqual(status, 0)
+            self.assertEqual(len(commands), 1)
+            self.assertIn("-run=^(?:TestImpacted)$", commands[0])
+
+        # Crossing the start floor between the outer check and measured_selection skips
+        # optional edited-only measurements rather than failing the job.
+        commands.clear()
+        ticks = iter([0.0, 0.0, 0.0, 5.0, 15.0, 15.0, 15.0, 15.0, 15.0])
+        with tempfile.TemporaryDirectory() as directory:
+            summary_file = Path(directory) / "clock-cross.md"
+            with patch.object(planner, "measurement_base", return_value=nullcontext(Path("base"))), \
+                 patch.object(planner, "runnable_changed_tests", side_effect=fake_resolve), \
+                 patch.object(planner, "prediction_plan", return_value=plan), \
+                 patch.object(planner, "list_packages", return_value=[package]), \
+                 patch.object(planner, "run_measurement", side_effect=fake_run), \
+                 patch.object(planner, "base_pair_needed", return_value=False), \
+                 patch.object(planner, "check_budget", return_value=0), \
+                 redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+                status = planner.measure_changed_tests(
+                    direct, "", Path(directory) / "changed.json", "base-sha",
+                    deadline_seconds=planner.IMPACTED_RESERVE_SECONDS + planner.MEASURE_MIN_START_SECONDS + 10.0,
+                    clock=lambda: next(ticks, 15.0),
+                    impacted=impacted, truncated=[], summary_path=summary_file,
+                )
+            self.assertEqual(status, 0)
+            self.assertEqual(len(commands), 1)
+            self.assertIn("-run=^(?:TestImpacted)$", commands[0])
 
         with patch.object(planner.sys, "argv", ["ci_test_packages.py", "--include-impacted"]), \
              redirect_stderr(io.StringIO()) as err:

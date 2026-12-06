@@ -5,6 +5,7 @@ package cli_test
 
 import (
 	"io"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -18,17 +19,28 @@ import (
 
 func TestObservedAccessExclusionsForHost(t *testing.T) {
 	for _, tc := range []struct {
-		name string
-		err  error
-		want bool
-	}{{"writable", nil, true}, {"missing", os.ErrNotExist, false}, {"denied", os.ErrPermission, false}} {
+		name      string
+		accessErr error
+		dialErr   error
+		want      bool
+	}{
+		{"live writable", nil, nil, true},
+		{"stale socket", nil, os.ErrNotExist, false},
+		{"missing", os.ErrNotExist, nil, false},
+		{"denied", os.ErrPermission, nil, false},
+	} {
 		t.Run(tc.name, func(t *testing.T) {
 			logged := false
 			got := observedAccessExclusionsForHost(func(path string) error {
 				if path != "/run/pipelock-contain-viewer/control.sock" {
 					t.Fatalf("unexpected path: %s", path)
 				}
-				return tc.err
+				return tc.accessErr
+			}, func(path string) error {
+				if path != "/run/pipelock-contain-viewer/control.sock" {
+					t.Fatalf("unexpected dial path: %s", path)
+				}
+				return tc.dialErr
 			}, func(string, ...any) { logged = true })
 			_, present := got["contain view"]
 			if present != tc.want || logged != tc.want {
@@ -56,7 +68,11 @@ func TestObservedV3Access(t *testing.T) {
 			"guard":          {"--dry-run", "--", "/bin/true"},
 			"sandbox":        {"--dry-run", "--", "/bin/true"},
 		},
-		Exclusions: observedAccessExclusionsForHost(func(path string) error { return unix.Access(path, unix.W_OK) }, t.Logf),
+		Exclusions: observedAccessExclusionsForHost(
+			func(path string) error { return unix.Access(path, unix.W_OK) },
+			probeUnixSocketLiveness,
+			t.Logf,
+		),
 		Invoke: func(t *testing.T, args []string, out io.Writer, dir string, existingProbe bool) int {
 			t.Helper()
 			if len(args) >= 2 && args[0] == "learn" && args[1] == "observe" {
@@ -70,14 +86,25 @@ func TestObservedV3Access(t *testing.T) {
 	})
 }
 
-func observedAccessExclusionsForHost(access func(string) error, logf func(string, ...any)) map[string]testreceipt.AccessOracleExclusion {
+func probeUnixSocketLiveness(path string) error {
+	dialer := net.Dialer{Timeout: 100 * time.Millisecond}
+	conn, err := dialer.Dial("unix", path)
+	if err != nil {
+		return err
+	}
+	_ = conn.Close()
+	return nil
+}
+
+func observedAccessExclusionsForHost(access func(string) error, dial func(string) error, logf func(string, ...any)) map[string]testreceipt.AccessOracleExclusion {
 	exclusions := make(map[string]testreceipt.AccessOracleExclusion, len(observedAccessExclusions)+1)
 	for name, exclusion := range observedAccessExclusions {
 		exclusions[name] = exclusion
 	}
-	if access("/run/pipelock-contain-viewer/control.sock") == nil {
+	const viewerSocket = "/run/pipelock-contain-viewer/control.sock"
+	if access(viewerSocket) == nil && dial(viewerSocket) == nil {
 		exclusions["contain view"] = testreceipt.AccessOracleExclusion{Reason: "relays a live containment viewer socket and blocks until cancelled", Package: "internal/cli/contain", Test: "TestViewCommandDependencies"}
-		logf("excluding contain view: viewer control socket is writable")
+		logf("excluding contain view: live viewer control socket is writable and accepting connections")
 	}
 	return exclusions
 }

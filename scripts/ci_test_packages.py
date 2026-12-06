@@ -1201,7 +1201,7 @@ def measured_selection(
         for package, names in selected.items():
             remaining = remaining_seconds()
             if remaining < MEASURE_MIN_START_SECONDS:
-                raise ValueError(f"measurement deadline reached before {package}: {names}")
+                raise MeasurementDeadline(f"measurement deadline reached before {package}: {names}")
             # Use one common test timeout on both sides. The outer deadline
             # bounds the pair, including compilation; exhaustion never passes.
             command = ["go", "test", "-race", "-p=1", "-parallel=2",
@@ -1397,7 +1397,7 @@ def run_impacted_race_tests(
             break
         command = [
             "go", "test", "-race", "-p=1", "-parallel=2",
-            f"-timeout={IMPACTED_PACKAGE_TIMEOUT_SECONDS}s", "-count=1",
+            f"-timeout={IMPACTED_PACKAGE_TIMEOUT_SECONDS}s", "-count=1", "-json",
         ]
         if tags:
             command.extend(["-tags", tags])
@@ -1432,6 +1432,35 @@ def run_impacted_race_tests(
             failed.append(package)
             msg = f"{package} failed under -race (exit {exit_code})"
             print("::error title=Impacted race test failed::" + _escape_gh_command(msg), file=sys.stderr)
+            break
+        # Verify every selected top-level test produced a terminal go test -json
+        # event so a TestMain that exits 0 without calling m.Run() cannot pass.
+        completed: set[str] = set()
+        pkg_terminal = False
+        for raw_line in output.splitlines():
+            raw_line = raw_line.strip()
+            if not raw_line:
+                continue
+            try:
+                event = json.loads(raw_line)
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(event, dict) or event.get("Package") != package:
+                continue
+            action = event.get("Action")
+            test_name = event.get("Test")
+            if isinstance(test_name, str) and action in ("pass", "skip"):
+                completed.add(test_name)
+            elif test_name is None and action in ("pass", "skip"):
+                pkg_terminal = True
+        missing = sorted(set(names) - completed)
+        if missing or not pkg_terminal:
+            incomplete.append(package)
+            msg = (
+                f"{package} exited 0 without terminal test results for selected impacted tests: "
+                f"{', '.join(missing) if missing else 'package pass event missing'}"
+            )
+            print("::error title=Impacted race pass incomplete::" + _escape_gh_command(msg), file=sys.stderr)
             break
         ran.append((package, len(names), elapsed))
 
@@ -1503,20 +1532,39 @@ def measure_changed_tests(
             if package and test["new"] and test["name"] in selected.get(package, []):
                 new.setdefault(package, set()).add(test["name"])
         whole = sorted(pkg for pkg in selected if tree_for_package(pkg) is None)
+        impacted_reserve = IMPACTED_RESERVE_SECONDS if impacted_selected else 0.0
+        reserved_remaining = lambda: remaining_seconds() - impacted_reserve  # noqa: E731
         # Base discovery can fetch modules the head doesn't share; keep it
-        # inside the pair's deadline instead of the job's.
-        if remaining_seconds() <= 0:
-            raise ValueError("measurement deadline reached before base package discovery")
-        base_packages = set(list_packages(",".join(filter(None, ["race", tags])), root=base_root,
-                                          tests_only=True, timeout=remaining_seconds()))
+        # inside the pair's deadline (and ahead of the impacted reserve when
+        # impacted tests are selected) instead of the job's.
+        unrecorded_new_rest = [pkg for pkg in whole if pkg in new and pkg not in plan.get("packages", {})]
+        discovery_remaining = reserved_remaining if impacted_selected else remaining_seconds
+        base_packages: set[str] = set()
+        base_discovery_ok = False
+        if discovery_remaining() <= 0:
+            if impacted_selected and not unrecorded_new_rest:
+                base_packages = set(plan.get("packages", {}))
+            else:
+                raise ValueError("measurement deadline reached before base package discovery")
+        else:
+            try:
+                base_packages = set(list_packages(",".join(filter(None, ["race", tags])), root=base_root,
+                                                  tests_only=True, timeout=discovery_remaining()))
+                base_discovery_ok = True
+            except ValueError as err:
+                if impacted_selected and not unrecorded_new_rest and "package discovery" in str(err):
+                    base_packages = set(plan.get("packages", {}))
+                else:
+                    raise
         base_selected: dict[str, list[str]] = {}
-        for package, names in selected.items():
-            existing = sorted(set(names) - new.get(package, set()))
-            if package not in base_packages:
-                if existing:
-                    raise ValueError(f"existing changed tests have no base package: {package}: {existing}")
-            elif package in whole or existing:
-                base_selected[package] = existing
+        if base_discovery_ok:
+            for package, names in selected.items():
+                existing = sorted(set(names) - new.get(package, set()))
+                if package not in base_packages:
+                    if existing:
+                        raise ValueError(f"existing changed tests have no base package: {package}: {existing}")
+                elif package in whole or existing:
+                    base_selected[package] = existing
         base_path = json_out.with_suffix(".base.json")
         # A new test has no recorded weight, so its head run is the one
         # measurement the gate can't do without. Measure every head first,
@@ -1594,8 +1642,6 @@ def measure_changed_tests(
                             # explicit override keeps its recorded load counted.
                             side["trees"].setdefault(tree, {})[name] = float(recorded[name])
 
-        impacted_reserve = IMPACTED_RESERVE_SECONDS if impacted_selected else 0.0
-        reserved_remaining = lambda: remaining_seconds() - impacted_reserve  # noqa: E731
         for package in new_order:
             if remaining_seconds() < MEASURE_MIN_START_SECONDS:
                 raise ValueError(
