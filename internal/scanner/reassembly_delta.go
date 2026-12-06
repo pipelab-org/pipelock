@@ -155,11 +155,11 @@ func (b *assembledBudget) ensureDelta() *assembledDeltaRegistry {
 	return b.delta
 }
 
-// assembledExtractSymbols projects text onto codec's canonical alphabet bytes.
-// Case-folded symbols (hex, base32, base32hex) normalize to identical bytes,
-// and every emitted byte maps back to its exact value through c.values.
-func assembledExtractSymbols(text string, codec int, budget *assembledBudget) (string, bool) {
-	c := &reassemblyCodecs[codec]
+// assembledExtractHexSymbols projects text onto canonical lowercase hex nibbles.
+// Case-folded hex digits normalize to identical bytes, and every emitted byte
+// maps back to its exact value through reassemblyCodecs[0].values.
+func assembledExtractHexSymbols(text string, budget *assembledBudget) (string, bool) {
+	c := &reassemblyCodecs[0]
 	out := make([]byte, 0, len(text)/2)
 	nextCancel := responseBodyContextCheckBytes
 	for i := range len(text) {
@@ -185,7 +185,7 @@ type assembledByteSeg struct {
 // assembledNestedHexIncremental inspects nested-hex views incrementally against
 // previously inspected base hex projections in the current scan's allowance.
 func assembledNestedHexIncremental(p *reassemblyPlan, text string, budget *assembledBudget) reassemblyResult {
-	nibbles, ok := assembledExtractSymbols(text, 0, budget)
+	nibbles, ok := assembledExtractHexSymbols(text, budget)
 	if !ok {
 		return reassemblyResult{stopped: true}
 	}

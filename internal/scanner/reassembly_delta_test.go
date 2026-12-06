@@ -393,7 +393,7 @@ func TestReassemblyDelta_CancellationDoesNotStorePartialBase(t *testing.T) {
 		// assembledNestedHexFull after base is allocated.
 		probeCtx := newDoneCounter(t, 0)
 		probeBudget := &assembledBudget{memo: &decodingMemo{reassemblyPlan: p, scanCtx: probeCtx, scanStop: true}}
-		nibbles, ok := assembledExtractSymbols(body, 0, probeBudget)
+		nibbles, ok := assembledExtractHexSymbols(body, probeBudget)
 		if !ok {
 			t.Fatalf("uncanceled projection stopped")
 		}
@@ -609,41 +609,92 @@ func TestReassemblyDelta_ChargesOnlyChangedBytes(t *testing.T) {
 
 func TestReassemblyDelta_ProbeCancelsDuringByteWalks(t *testing.T) {
 	p := reassemblyMarkerPlan(t)
-	// Decoded hex bytes are '!' (0x21), which is outside every RFC 4648 codec
-	// alphabet. The probe walks all raw bytes across walkBack, walkFwd and
-	// runRange without ever entering assembledLayer (len(syms) == 0).
-	plain := strings.Repeat("!", 6*responseBodyContextCheckBytes)
-	baseHex := hex.EncodeToString([]byte(plain))
-	edited := []byte(plain)
-	edited[len(edited)/2] = '?'
-	variantHex := hex.EncodeToString(edited)
+	// Decoded hex bytes are '!' (0x21) and '?' (0x3f), which are outside every
+	// RFC 4648 codec alphabet. The probe walks all raw bytes across walkBackTo,
+	// walkFwdFrom and runRange without ever entering assembledLayer.
+	stride := responseBodyContextCheckBytes
 
 	t.Run("direct_probe_zero_symbol_view", func(t *testing.T) {
-		segs := []assembledByteSeg{
-			{data: strings.Repeat("!", 3*responseBodyContextCheckBytes), viewStart: 0, changed: false},
-			{data: "?", viewStart: 3 * responseBodyContextCheckBytes, changed: true},
-			{data: strings.Repeat("!", 3*responseBodyContextCheckBytes), viewStart: 3*responseBodyContextCheckBytes + 1, changed: false},
+		cases := []struct {
+			name             string
+			segs             []assembledByteSeg
+			cancelBeforeEmit bool
+		}{
+			{
+				name: "backward_walk",
+				segs: []assembledByteSeg{
+					{data: strings.Repeat("!", 3*stride), viewStart: 0, changed: false},
+					{data: "?", viewStart: 3 * stride, changed: true},
+					{data: "!", viewStart: 3*stride + 1, changed: false},
+				},
+				cancelBeforeEmit: true,
+			},
+			{
+				name: "forward_walk",
+				segs: []assembledByteSeg{
+					{data: "!", viewStart: 0, changed: false},
+					{data: "?", viewStart: 1, changed: true},
+					{data: strings.Repeat("!", 3*stride), viewStart: 2, changed: false},
+				},
+				cancelBeforeEmit: true,
+			},
+			{
+				name: "range_projection",
+				segs: []assembledByteSeg{
+					{data: "!", viewStart: 0, changed: false},
+					{data: strings.Repeat("?", 3*stride), viewStart: 1, changed: true},
+					{data: "!", viewStart: 1 + 3*stride, changed: false},
+				},
+				cancelBeforeEmit: false,
+			},
 		}
-		live := newDoneCounter(t, 0)
-		admitted, stopped := assembledProbeSegsLayer(p, segs, &assembledBudget{
-			memo: &decodingMemo{reassemblyPlan: p, scanCtx: live, scanStop: true},
-		})
-		if admitted || stopped {
-			t.Fatalf("uncanceled zero-symbol probe: admitted=%v stopped=%v", admitted, stopped)
-		}
-		if live.hits == 0 {
-			t.Fatalf("probe performed zero stride cancellation checks over %d bytes", assembledSegsLen(segs))
-		}
-		stopCtx := newDoneCounter(t, 1)
-		admitted, stopped = assembledProbeSegsLayer(p, segs, &assembledBudget{
-			memo: &decodingMemo{reassemblyPlan: p, scanCtx: stopCtx, scanStop: true},
-		})
-		if admitted || !stopped {
-			t.Fatalf("canceled zero-symbol probe: admitted=%v stopped=%v, want false, true", admitted, stopped)
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				if tc.cancelBeforeEmit {
+					raw := 0
+					next := stride
+					check := func() bool {
+						if raw >= next {
+							return true
+						}
+						raw++
+						return false
+					}
+					admitted, stopped := assembledProbeCodecWindows(tc.segs, []int{1}, &reassemblyCodecs[0], p.assembled.cueMargin[0], check, func(_, _ assembledSegPos) (bool, bool) {
+						t.Fatalf("%s reached emit instead of canceling inside the walk", tc.name)
+						return false, false
+					})
+					if admitted || !stopped {
+						t.Fatalf("%s walk-only probe: admitted=%v stopped=%v, want false, true", tc.name, admitted, stopped)
+					}
+				}
+				live := newDoneCounter(t, 0)
+				liveBudget := &assembledBudget{
+					memo: &decodingMemo{reassemblyPlan: p, scanCtx: live, scanStop: true},
+				}
+				admitted, stopped := assembledProbeSegsLayer(p, tc.segs, liveBudget)
+				if admitted || stopped || liveBudget.incomplete {
+					t.Fatalf("uncanceled zero-symbol probe: admitted=%v stopped=%v incomplete=%v", admitted, stopped, liveBudget.incomplete)
+				}
+				if live.hits == 0 {
+					t.Fatalf("probe performed zero stride cancellation checks over %d bytes", assembledSegsLen(tc.segs))
+				}
+				stopCtx := newDoneCounter(t, 1)
+				stopBudget := &assembledBudget{
+					memo: &decodingMemo{reassemblyPlan: p, scanCtx: stopCtx, scanStop: true},
+				}
+				admitted, stopped = assembledProbeSegsLayer(p, tc.segs, stopBudget)
+				if admitted || !stopped || stopBudget.incomplete {
+					t.Fatalf("canceled zero-symbol probe: admitted=%v stopped=%v incomplete=%v, want false, true, false", admitted, stopped, stopBudget.incomplete)
+				}
+			})
 		}
 	})
 
 	t.Run("delta_path_after_projection", func(t *testing.T) {
+		plain := strings.Repeat("!", 6*stride)
+		baseHex := hex.EncodeToString([]byte(plain))
+
 		shared := freshNestedBudget()
 		if r := assembledNestedHexAdmitted(p, baseHex, shared); r.stopped || r.incomplete {
 			t.Fatalf("base scan failed: %+v", r)
@@ -652,37 +703,102 @@ func TestReassemblyDelta_ProbeCancelsDuringByteWalks(t *testing.T) {
 			t.Fatalf("expected stored base, got %d", nestedBaseCount(shared))
 		}
 
-		// Measure projection-only stride checks on variantHex.
-		projCtx := newDoneCounter(t, 0)
-		projBudget := &assembledBudget{memo: &decodingMemo{reassemblyPlan: p, scanCtx: projCtx, scanStop: true}}
-		if _, ok := assembledExtractSymbols(variantHex, 0, projBudget); !ok {
-			t.Fatalf("uncanceled projection stopped")
+		// Backward walk: long left flank, edit at midpoint.
+		// Forward walk: short left flank (1 byte), long right flank.
+		walkCases := []struct {
+			name    string
+			editIdx int
+		}{
+			{name: "backward_walk", editIdx: len(plain) / 2},
+			{name: "forward_walk", editIdx: 1},
 		}
-		projHits := projCtx.hits
+		for _, tc := range walkCases {
+			t.Run(tc.name, func(t *testing.T) {
+				edited := []byte(plain)
+				edited[tc.editIdx] = '?'
+				variantHex := hex.EncodeToString(edited)
 
-		// Measure total stride checks during delta inspection (projection + probe).
-		totalCtx := newDoneCounter(t, 0)
-		totalBudget := &assembledBudget{
-			memo: &decodingMemo{reassemblyPlan: p, scanCtx: totalCtx, scanStop: true},
-		}
-		totalBudget.delta = shared.delta
-		if r := assembledNestedHexAdmitted(p, variantHex, totalBudget); r.stopped || r.incomplete {
-			t.Fatalf("uncanceled delta scan failed: %+v", r)
-		}
-		if totalCtx.hits <= projHits {
-			t.Fatalf("expected probe stride checks after projection (proj=%d total=%d)", projHits, totalCtx.hits)
+				projCtx := newDoneCounter(t, 0)
+				projBudget := &assembledBudget{memo: &decodingMemo{reassemblyPlan: p, scanCtx: projCtx, scanStop: true}}
+				if _, ok := assembledExtractHexSymbols(variantHex, projBudget); !ok {
+					t.Fatalf("uncanceled projection stopped")
+				}
+				projHits := projCtx.hits
+
+				totalCtx := newDoneCounter(t, 0)
+				totalBudget := &assembledBudget{
+					memo: &decodingMemo{reassemblyPlan: p, scanCtx: totalCtx, scanStop: true},
+				}
+				totalBudget.delta = shared.delta
+				if r := assembledNestedHexAdmitted(p, variantHex, totalBudget); r.stopped || r.incomplete || HasInspectionLimit(r.findings) {
+					t.Fatalf("uncanceled delta scan failed: %+v", r)
+				}
+				if totalCtx.hits <= projHits {
+					t.Fatalf("expected probe stride checks after projection (proj=%d total=%d)", projHits, totalCtx.hits)
+				}
+
+				stopCtx := newDoneCounter(t, projHits+1)
+				stopBudget := &assembledBudget{
+					memo: &decodingMemo{reassemblyPlan: p, scanCtx: stopCtx, scanStop: true},
+				}
+				stopBudget.delta = shared.delta
+				r := assembledNestedHexAdmitted(p, variantHex, stopBudget)
+				if !r.stopped || r.incomplete || HasInspectionLimit(r.findings) {
+					t.Fatalf("canceled probe should report stopped without inspection-limit result: %+v", r)
+				}
+			})
 		}
 
-		// Cancel deterministically on the first stride check inside the probe.
-		stopCtx := newDoneCounter(t, projHits+1)
-		stopBudget := &assembledBudget{
-			memo: &decodingMemo{reassemblyPlan: p, scanCtx: stopCtx, scanStop: true},
-		}
-		stopBudget.delta = shared.delta
-		r := assembledNestedHexAdmitted(p, variantHex, stopBudget)
-		if !r.stopped || r.incomplete {
-			t.Fatalf("canceled probe should report stopped without incomplete: %+v", r)
-		}
+		// Range projection: short flanks (1 byte each) around a long changed
+		// segment (> 1 stride) so walkBackTo and walkFwdFrom finish before the
+		// first stride check and cancellation happens inside runRange.
+		t.Run("range_projection", func(t *testing.T) {
+			rangeBasePlain := "!" + strings.Repeat("!", 3*stride) + "!"
+			rangeBaseHex := hex.EncodeToString([]byte(rangeBasePlain))
+			rangeVarPlain := "!" + strings.Repeat("?", 3*stride) + "!"
+			rangeVarHex := hex.EncodeToString([]byte(rangeVarPlain))
+
+			rangeShared := freshNestedBudget()
+			if r := assembledNestedHexAdmitted(p, rangeBaseHex, rangeShared); r.stopped || r.incomplete {
+				t.Fatalf("range base scan failed: %+v", r)
+			}
+			base := rangeShared.delta.nestedBases[textDLPAllPatterns][0]
+			nibbles, ok := assembledExtractHexSymbols(rangeVarHex, freshNestedBudget())
+			if !ok {
+				t.Fatal("range projection failed")
+			}
+			edits := []matchingEdit{{sourceStart: 2, sourceEnd: 2 + 6*stride, viewStart: 2, viewEnd: 2 + 6*stride}}
+			for phase := range 2 {
+				segs := buildAssembledHexSegs(base, nibbles, edits, phase)
+				if assembledSegsMaterialize(segs) != assembledNibbleView(nibbles, phase) {
+					t.Fatalf("phase %d range segments did not reconstruct exact view", phase)
+				}
+			}
+
+			liveCtx := newDoneCounter(t, 0)
+			liveBudget := &assembledBudget{
+				patterns: textDLPAllPatterns,
+				produced: map[assembledIdentity]struct{}{},
+				memo:     &decodingMemo{reassemblyPlan: p, scanCtx: liveCtx, scanStop: true},
+			}
+			if r := assembledNestedHexDelta(p, rangeVarHex, nibbles, base, edits, liveBudget); r.stopped || r.incomplete || HasInspectionLimit(r.findings) {
+				t.Fatalf("uncanceled range delta failed: %+v", r)
+			}
+			if liveCtx.hits == 0 {
+				t.Fatal("expected range projection stride checks during delta scan")
+			}
+
+			stopCtx := newDoneCounter(t, 1)
+			stopBudget := &assembledBudget{
+				patterns: textDLPAllPatterns,
+				produced: map[assembledIdentity]struct{}{},
+				memo:     &decodingMemo{reassemblyPlan: p, scanCtx: stopCtx, scanStop: true},
+			}
+			r := assembledNestedHexDelta(p, rangeVarHex, nibbles, base, edits, stopBudget)
+			if !r.stopped || r.incomplete || HasInspectionLimit(r.findings) {
+				t.Fatalf("canceled range projection should report stopped without inspection-limit result: %+v", r)
+			}
+		})
 	})
 }
 
@@ -860,6 +976,36 @@ func TestReassemblyDelta_NilChargesDoesNotDoubleDebitFullMaterialization(t *test
 	if nestedBaseCount(shared) != 1 {
 		t.Fatalf("expected stored base, got %d", nestedBaseCount(shared))
 	}
+	base := shared.delta.nestedBases[textDLPAllPatterns][0]
+	nibbles, ok := assembledExtractHexSymbols(variantHex, shared)
+	if !ok {
+		t.Fatal("variant projection failed")
+	}
+	edits, _, matched := responseDeltaEditsWithin(base.nibbles, nibbles, assembledDeltaMaxEdits)
+	if !matched || len(edits) == 0 {
+		t.Fatalf("variant did not align with stored base (matched=%v edits=%d)", matched, len(edits))
+	}
+	for phase := range 2 {
+		segs := buildAssembledHexSegs(base, nibbles, edits, phase)
+		truth := assembledNibbleView(nibbles, phase)
+		if assembledSegsMaterialize(segs) != truth {
+			t.Fatalf("phase %d delta segments did not reconstruct exact view", phase)
+		}
+		hasChanged, hasUnchanged := false, false
+		for _, seg := range segs {
+			if len(seg.data) == 0 {
+				continue
+			}
+			if seg.changed {
+				hasChanged = true
+			} else {
+				hasUnchanged = true
+			}
+		}
+		if !hasChanged || !hasUnchanged {
+			t.Fatalf("phase %d expected both changed and unchanged segments (changed=%v unchanged=%v)", phase, hasChanged, hasUnchanged)
+		}
+	}
 	fillRegistry(shared)
 	if shared.chargesFor(variantHex) != nil {
 		t.Fatalf("expected nil charges when registry is full")
@@ -867,7 +1013,7 @@ func TestReassemblyDelta_NilChargesDoesNotDoubleDebitFullMaterialization(t *test
 	shared.used = maxDecodeTotalBytes - completeCost
 	shared.incomplete = false
 
-	r := assembledNestedHexAdmitted(p, variantHex, shared)
+	r := assembledNestedHexDelta(p, variantHex, nibbles, base, edits, shared)
 	if r.incomplete {
 		t.Fatalf("full materialization with nil charges reported incomplete (used=%d max=%d); edited offsets were double-charged", shared.used, maxDecodeTotalBytes)
 	}
