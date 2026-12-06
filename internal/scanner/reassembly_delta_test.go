@@ -8,6 +8,7 @@ import (
 	"encoding/base32"
 	"encoding/base64"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"math/rand/v2"
 	"slices"
@@ -15,6 +16,8 @@ import (
 	"testing"
 
 	"github.com/luckyPipewrench/pipelock/internal/config"
+	"github.com/luckyPipewrench/pipelock/internal/extract"
+	"github.com/luckyPipewrench/pipelock/internal/jsonnumber"
 )
 
 // generateMarkedProse builds a deterministic harmless body matching the real
@@ -72,16 +75,50 @@ func TestScanTextDLP_LongMarkedContentDoesNotHitInspectionLimit(t *testing.T) {
 	t.Cleanup(sc.Close)
 
 	body := generateMarkedProse(300_000, true)
-	// Exercise both single-view ScanTextForDLP and paired ScanTextForDLPWithCardView
+	// Exercise single-view ScanTextForDLP and paired ScanTextForDLPWithCardView
 	// (the path scanRequestBody uses for JSON bodies, where both memos share
-	// one assembledAllowance).
+	// one assembledAllowance). Marshal a valid JSON carrier so markers like
+	// `\101\102` are properly escaped, and include a fractional numeric field
+	// so the extractor-produced views differ only in numeric syntax while
+	// keeping the 300 KB string unchanged in both views.
 	res := sc.ScanTextForDLP(t.Context(), body)
 	if !res.Clean || res.Incomplete || HasInspectionLimit(res.Matches) || len(res.Matches) != 0 {
 		t.Fatalf("harmless 300 KB marked prose refused by ScanTextForDLP: clean=%v incomplete=%v matches=%v", res.Clean, res.Incomplete, matchNames(res.Matches))
 	}
-	paired := sc.ScanTextForDLPWithCardView(t.Context(), body, `{"content":"`+body+`"}`)
+	carrierBytes, err := json.Marshal(struct {
+		Content string  `json:"content"`
+		Ratio   float64 `json:"ratio"`
+	}{
+		Content: body,
+		Ratio:   0.1234567890123456,
+	})
+	if err != nil {
+		t.Fatalf("marshal JSON carrier: %v", err)
+	}
+	if !json.Valid(carrierBytes) {
+		t.Fatal("marshaled carrier is not valid JSON")
+	}
+	extracted := extract.AllStringsFromJSONResult(json.RawMessage(carrierBytes))
+	if extracted.Truncated || len(extracted.Strings) != len(extracted.CardStrings) {
+		t.Fatalf("extract JSON carrier: truncated=%v strings=%d cards=%d", extracted.Truncated, len(extracted.Strings), len(extracted.CardStrings))
+	}
+	joinedText := strings.Join(extracted.Strings, extract.BodyDLPJoinSeparator)
+	joinedCard := strings.Join(extracted.CardStrings, extract.BodyDLPJoinSeparator)
+	if joinedText == joinedCard || !strings.Contains(joinedText, body) || !strings.Contains(joinedCard, body) {
+		t.Fatalf("extractor views must keep 300 KB body unchanged and differ only in numeric syntax (equal=%v)", joinedText == joinedCard)
+	}
+	paired := sc.ScanTextForDLPWithCardView(t.Context(), joinedText, joinedCard)
 	if !paired.Clean || paired.Incomplete || HasInspectionLimit(paired.Matches) || len(paired.Matches) != 0 {
-		t.Fatalf("harmless 300 KB marked prose refused by ScanTextForDLPWithCardView: clean=%v incomplete=%v matches=%v", paired.Clean, paired.Incomplete, matchNames(paired.Matches))
+		t.Fatalf("harmless 300 KB marked prose refused by ScanTextForDLPWithCardView (extractor pair): clean=%v incomplete=%v matches=%v", paired.Clean, paired.Incomplete, matchNames(paired.Matches))
+	}
+	rawJSON := string(carrierBytes)
+	rawCard := jsonnumber.CardView(rawJSON, extract.MaxExtractDepth)
+	if rawJSON == rawCard {
+		t.Fatal("jsonnumber.CardView did not rewrite fractional field in JSON carrier")
+	}
+	pairedJSON := sc.ScanTextForDLPWithCardView(t.Context(), rawJSON, rawCard)
+	if !pairedJSON.Clean || pairedJSON.Incomplete || HasInspectionLimit(pairedJSON.Matches) || len(pairedJSON.Matches) != 0 {
+		t.Fatalf("harmless 300 KB JSON carrier refused by ScanTextForDLPWithCardView: clean=%v incomplete=%v matches=%v", pairedJSON.Clean, pairedJSON.Incomplete, matchNames(pairedJSON.Matches))
 	}
 
 	outInj := sc.ScanResponseOutbound(WithOutboundInjectionWork(t.Context()), body)
@@ -321,6 +358,64 @@ func TestReassemblyDelta_VirtualSegmentsExactParity(t *testing.T) {
 		views:   baseViews,
 	}
 
+	checkParity := func(label, vStr string, mustAlign bool) bool {
+		t.Helper()
+		edits, _, ok := responseDeltaEditsWithin(base.nibbles, vStr, assembledDeltaMaxEdits)
+		if !ok || len(edits) == 0 {
+			if mustAlign {
+				t.Fatalf("%s: responseDeltaEditsWithin failed to align (ok=%v edits=%d)", label, ok, len(edits))
+			}
+			return false
+		}
+		wantViews := assembledHexViews(vStr, &assembledBudget{})
+		for ph := range 2 {
+			segs := buildAssembledHexSegs(base, vStr, edits, ph)
+			gotView := assembledSegsMaterialize(segs)
+			if gotView != wantViews[ph] {
+				t.Fatalf("%s phase %d: hex seg mismatch (got len %d, want len %d)", label, ph, len(gotView), len(wantViews[ph]))
+			}
+		}
+		return true
+	}
+
+	// Deterministic cases that must align and exercise both phases.
+	mid := len(baseNibbles) / 2
+	subOne := []byte(baseNibbles)
+	if subOne[mid] == '0' {
+		subOne[mid] = 'f'
+	} else {
+		subOne[mid] = '0'
+	}
+	subMulti := []byte(baseNibbles)
+	for i := mid; i < mid+4; i++ {
+		if subMulti[i] == 'a' {
+			subMulti[i] = '5'
+		} else {
+			subMulti[i] = 'a'
+		}
+	}
+	deterministic := []struct {
+		name    string
+		variant string
+	}{
+		{"bof_delete_even", baseNibbles[2:]},
+		{"bof_delete_odd_parity_flip", baseNibbles[3:]},
+		{"eof_delete_even", baseNibbles[:len(baseNibbles)-2]},
+		{"eof_delete_odd", baseNibbles[:len(baseNibbles)-3]},
+		{"interior_insert_even", baseNibbles[:mid] + "dead" + baseNibbles[mid:]},
+		{"interior_insert_odd_parity_flip", baseNibbles[:mid] + "bee" + baseNibbles[mid:]},
+		{"interior_delete_even", baseNibbles[:mid] + baseNibbles[mid+4:]},
+		{"interior_delete_odd_parity_flip", baseNibbles[:mid] + baseNibbles[mid+3:]},
+		{"substitution_single", string(subOne)},
+		{"substitution_multi", string(subMulti)},
+		{"combined_ins_del_sub", baseNibbles[1:mid-10] + "cafe1" + baseNibbles[mid-10:mid+20] + baseNibbles[mid+23:len(baseNibbles)-2]},
+	}
+	for _, tc := range deterministic {
+		checkParity(tc.name, tc.variant, true)
+	}
+
+	// Randomized supplementary coverage.
+	compared := 0
 	for trial := range 100 {
 		variant := []byte(baseNibbles)
 		numEdits := 1 + rng.IntN(6)
@@ -354,19 +449,12 @@ func TestReassemblyDelta_VirtualSegmentsExactParity(t *testing.T) {
 				variant[pos] = hexAlpha[rng.IntN(16)]
 			}
 		}
-		vStr := string(variant)
-		edits, _, ok := responseDeltaEditsWithin(base.nibbles, vStr, assembledDeltaMaxEdits)
-		if !ok || len(edits) == 0 {
-			continue
+		if checkParity(fmt.Sprintf("trial %d", trial), string(variant), false) {
+			compared++
 		}
-		wantViews := assembledHexViews(vStr, &assembledBudget{})
-		for ph := range 2 {
-			segs := buildAssembledHexSegs(base, vStr, edits, ph)
-			gotView := assembledSegsMaterialize(segs)
-			if gotView != wantViews[ph] {
-				t.Fatalf("trial %d phase %d: hex seg mismatch (got len %d, want len %d)", trial, ph, len(gotView), len(wantViews[ph]))
-			}
-		}
+	}
+	if compared == 0 {
+		t.Fatal("randomized parity trials skipped every comparison")
 	}
 }
 
@@ -595,15 +683,15 @@ func TestReassemblyDelta_ChargesOnlyChangedBytes(t *testing.T) {
 	shared := freshNestedBudget()
 	assembledNestedHexAdmitted(p, base, shared)
 	before := shared.used
-	if r := assembledNestedHexAdmitted(p, variant, shared); r.incomplete || len(r.findings) != 0 {
+	if r := assembledNestedHexAdmitted(p, variant, shared); r.stopped || r.incomplete || len(r.findings) != 0 {
 		t.Fatalf("benign variant: %+v", r)
 	}
 	if nestedBaseCount(shared) != 1 {
 		t.Fatalf("variant did not reuse the stored base (bases=%d)", nestedBaseCount(shared))
 	}
 	charged := shared.used - before
-	if charged <= 0 || charged >= len(variant)/4 {
-		t.Fatalf("localized variant charged %d bytes, want more than 0 and well under the %d-byte full view", charged, len(variant)/2)
+	if charged != 3 {
+		t.Fatalf("localized variant charged %d bytes, want 3 (1 in phase 0 + 2 in phase 1)", charged)
 	}
 }
 
