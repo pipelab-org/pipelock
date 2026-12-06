@@ -323,6 +323,9 @@ func drainJoinedChunkedResponse(t *testing.T, grace time.Duration, atDeadline bo
 	<-started
 	// Start the grace period only once the handler is parked, so setup time
 	// cannot use it up and let the handler finish before the drain begins.
+	// Take the start time first so a stall here cannot shorten the
+	// measured drain below the grace period.
+	drainStart := time.Now()
 	ctx, cancel := DrainContext(grace, nil)
 	defer cancel()
 	if atDeadline {
@@ -332,7 +335,6 @@ func drainJoinedChunkedResponse(t *testing.T, grace time.Duration, atDeadline bo
 		}()
 	}
 	drained := make(chan error, 1)
-	drainStart := time.Now()
 	go func() { drained <- DrainServer(ctx, GatedServer{Server: srv, Gate: gate}) }()
 	if !atDeadline {
 		// The join creates its progress channel; release the handler only
