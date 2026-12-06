@@ -27,12 +27,14 @@ type injectionNestRun struct {
 // injectionNesting maps each view byte to its nesting level. Empty runs
 // mean the whole view is at level zero.
 type injectionNesting struct {
-	runs  []injectionNestRun
-	level int // deepest run
+	runs       []injectionNestRun
+	level      int  // deepest run
+	compressed bool // true if run merging occurred here or in an ancestor
 }
 
-// Runs merge into their deeper neighbor past this count. Merging can only
-// raise levels, so it costs precision, never inspection or the cap.
+// Runs merge into their deeper neighbor past this count to bound retained
+// memory. Merging sets compressed so any refusal against responseDecodeMaxDepth
+// rechecks exact uncompressed levels before dropping a view.
 const (
 	injectionNestMinRuns    = 64
 	injectionNestBytesToRun = 128
@@ -126,21 +128,33 @@ func validInjectionDecodeSpans(parentLen, childLen int, spans []injectionDecodeS
 // exact spans are unavailable or fail validation, the whole output falls back
 // conservatively to one level deeper than the parent's deepest byte.
 func deriveInjectionNestingForView(parent string, nesting injectionNesting, view injectionDecodeView) injectionNesting {
+	return deriveInjectionNestingForViewWithMode(parent, nesting, view, true)
+}
+
+func deriveInjectionNestingForViewExact(parent string, nesting injectionNesting, view injectionDecodeView) injectionNesting {
+	return deriveInjectionNestingForViewWithMode(parent, nesting, view, false)
+}
+
+func deriveInjectionNestingForViewWithMode(parent string, nesting injectionNesting, view injectionDecodeView, compress bool) injectionNesting {
 	if view.stepKind == injectionStepExtract {
 		return deriveInjectionNestingFromExtract(len(parent), nesting, len(view.text), view.sourceStart, view.sourceEnd)
 	}
 	if view.hasSpans {
-		return deriveInjectionNestingFromSpans(len(parent), nesting, len(view.text), view.spans, true)
+		return deriveInjectionNestingFromSpansWithMode(len(parent), nesting, len(view.text), view.spans, true, compress)
 	}
 	spans, ok := decodeStepSpans(view.stepKind, parent, view.text)
-	return deriveInjectionNestingFromSpans(len(parent), nesting, len(view.text), spans, ok)
+	return deriveInjectionNestingFromSpansWithMode(len(parent), nesting, len(view.text), spans, ok, compress)
 }
 
 func deriveInjectionNestingFromExtract(parentLen int, nesting injectionNesting, childLen, sourceStart, sourceEnd int) injectionNesting {
 	if sourceStart < 0 || sourceEnd <= sourceStart || sourceEnd > parentLen {
-		return uniformInjectionNesting(childLen, nesting.level+1)
+		out := uniformInjectionNesting(childLen, nesting.level+1)
+		out.compressed = nesting.compressed
+		return out
 	}
-	return uniformInjectionNesting(childLen, nesting.deepest(sourceStart, sourceEnd)+1)
+	out := uniformInjectionNesting(childLen, nesting.deepest(sourceStart, sourceEnd)+1)
+	out.compressed = nesting.compressed
+	return out
 }
 
 // deriveInjectionNestingFromSpans assigns levels from exact decoder spans. A
@@ -151,8 +165,14 @@ func deriveInjectionNestingFromExtract(parentLen int, nesting injectionNesting, 
 // exact spans are unavailable or invalid, the whole output is one level deeper
 // than the parent's deepest byte, matching the lineage cap.
 func deriveInjectionNestingFromSpans(parentLen int, nesting injectionNesting, childLen int, spans []injectionDecodeSpan, ok bool) injectionNesting {
+	return deriveInjectionNestingFromSpansWithMode(parentLen, nesting, childLen, spans, ok, true)
+}
+
+func deriveInjectionNestingFromSpansWithMode(parentLen int, nesting injectionNesting, childLen int, spans []injectionDecodeSpan, ok, compress bool) injectionNesting {
 	if !ok || len(spans) == 0 || !validInjectionDecodeSpans(parentLen, childLen, spans) {
-		return uniformInjectionNesting(childLen, nesting.level+1)
+		out := uniformInjectionNesting(childLen, nesting.level+1)
+		out.compressed = nesting.compressed
+		return out
 	}
 	var b injectionNestBuilder
 	var seams []injectionNestRange
@@ -178,7 +198,23 @@ func deriveInjectionNestingFromSpans(parentLen int, nesting injectionNesting, ch
 		source = span.sourceEnd
 	}
 	b.copyFrom(nesting, source, parentLen)
-	return finishInjectionNesting(raiseInjectionNesting(b.runs, seams), childLen)
+	runs := raiseInjectionNesting(b.runs, seams)
+	if !compress {
+		n := injectionNesting{runs: runs, compressed: nesting.compressed}
+		for _, run := range runs {
+			n.level = max(n.level, run.level)
+		}
+		if n.level == 0 {
+			n.runs = nil
+			n.compressed = false
+		}
+		return n
+	}
+	n := finishInjectionNesting(runs, childLen)
+	if n.level > 0 {
+		n.compressed = n.compressed || nesting.compressed
+	}
+	return n
 }
 
 // raiseInjectionNesting lifts sorted, disjoint ranges to at least their level.
@@ -212,7 +248,9 @@ func raiseInjectionNesting(runs []injectionNestRun, ranges []injectionNestRange)
 // deeper level and drops an all-zero map.
 func finishInjectionNesting(runs []injectionNestRun, size int) injectionNesting {
 	limit := max(injectionNestMinRuns, size/injectionNestBytesToRun)
+	compressed := false
 	for len(runs) > limit {
+		compressed = true
 		var b injectionNestBuilder
 		for i := 0; i < len(runs); i += 2 {
 			if i+1 == len(runs) {
@@ -223,12 +261,13 @@ func finishInjectionNesting(runs []injectionNestRun, size int) injectionNesting 
 		}
 		runs = b.runs
 	}
-	n := injectionNesting{runs: runs}
+	n := injectionNesting{runs: runs, compressed: compressed}
 	for _, run := range runs {
 		n.level = max(n.level, run.level)
 	}
 	if n.level == 0 {
 		n.runs = nil
+		n.compressed = false
 	}
 	return n
 }

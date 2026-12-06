@@ -160,16 +160,15 @@ const (
 	injectionPackedCost  = 128
 )
 
-func (q *injectionDecodeQueue) prepare(text string, remaining int, seed bool) (storedInjectionView, int) {
-	flat := storedInjectionView{size: len(text)}
+func (q *injectionDecodeQueue) lineCost(text string, remaining int, seed bool) (count, cost int, ok bool) {
 	if q.lines == nil || len(text) < injectionLineMinView {
-		return flat, len(text)
+		return 0, len(text), false
 	}
-	count := strings.Count(text, "\n")
+	count = strings.Count(text, "\n")
 	if text[len(text)-1] != '\n' {
 		count++
 	}
-	cost := injectionPackedCost + count*injectionLineRefCost
+	cost = injectionPackedCost + count*injectionLineRefCost
 	limit := min(remaining, len(text)-1)
 	if seed {
 		// Allow a shallow view to seed the table with modest metadata overhead
@@ -177,7 +176,7 @@ func (q *injectionDecodeQueue) prepare(text string, remaining int, seed bool) (s
 		limit = min(remaining, len(text)+len(text)/4)
 	}
 	if count < 2 || cost > limit {
-		return flat, len(text)
+		return 0, len(text), false
 	}
 	fresh := make(map[string]struct{})
 	for line := range strings.SplitAfterSeq(text, "\n") {
@@ -187,11 +186,15 @@ func (q *injectionDecodeQueue) prepare(text string, remaining int, seed bool) (s
 		if _, exists := fresh[line]; !exists {
 			cost += len(line) + injectionLineMapCost
 			if cost > limit {
-				return flat, len(text)
+				return 0, len(text), false
 			}
 			fresh[line] = struct{}{}
 		}
 	}
+	return count, cost, true
+}
+
+func (q *injectionDecodeQueue) storeLines(text string, count int) storedInjectionView {
 	lines := make([]string, 0, count)
 	for line := range strings.SplitAfterSeq(text, "\n") {
 		if line == "" {
@@ -204,7 +207,15 @@ func (q *injectionDecodeQueue) prepare(text string, remaining int, seed bool) (s
 		}
 		lines = append(lines, saved)
 	}
-	return storedInjectionView{lines: lines, size: len(text)}, cost
+	return storedInjectionView{lines: lines, size: len(text)}
+}
+
+func (q *injectionDecodeQueue) prepare(text string, remaining int, seed bool) (storedInjectionView, int) {
+	count, cost, ok := q.lineCost(text, remaining, seed)
+	if !ok {
+		return storedInjectionView{size: len(text)}, cost
+	}
+	return q.storeLines(text, count), cost
 }
 
 type injectionDecodeAlignment struct {
@@ -298,4 +309,25 @@ func (q *injectionDecodeQueue) nesting(index int) injectionNesting {
 		stored.nesting, stored.nestReady = nesting, true
 	}
 	return stored.nesting
+}
+
+// exactNesting derives uncompressed per-byte nesting for index from its
+// nearest uncompressed ancestor so admission against responseDecodeMaxDepth
+// never refuses a view due to run compression.
+func (q *injectionDecodeQueue) exactNesting(index int) injectionNesting {
+	var chain []int
+	cur := index
+	for cur != 0 && (!q.views[cur].nestReady || q.views[cur].nesting.compressed) {
+		chain = append(chain, cur)
+		cur = q.views[cur].lineage
+	}
+	exact := q.views[cur].nesting
+	prevText := q.decodeView(cur).text
+	for i := len(chain) - 1; i >= 0; i-- {
+		next := chain[i]
+		view := q.decodeView(next)
+		exact = deriveInjectionNestingForViewExact(prevText, exact, view)
+		prevText = view.text
+	}
+	return exact
 }

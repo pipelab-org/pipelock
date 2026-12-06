@@ -267,11 +267,21 @@ func (w *injectionWalk) expand(ctx context.Context, start int, extended bool) (b
 		if err := ctx.Err(); err != nil {
 			return false, err
 		}
-		if stopped, _ := w.expandParent(head, extended); stopped {
+		if stopped, remainingPending := w.expandParent(head, extended); stopped {
+			if extended {
+				w.incomplete = w.incomplete || remainingPending
+			}
 			return true, nil
 		}
 	}
 	return false, nil
+}
+
+type injectionParentNesting struct {
+	nesting    injectionNesting
+	ready      bool
+	exact      injectionNesting
+	exactReady bool
 }
 
 // expandParent decodes one parent head once and admits each produced child.
@@ -296,10 +306,9 @@ func (w *injectionWalk) expandParent(head int, extended bool) (stopped, remainin
 		applied: parent.applied, additionalInjection: true, recoverQP: true, withSpans: withSpans,
 	})
 	w.incomplete = w.incomplete || outcome.Truncated
-	var parentNesting injectionNesting
-	parentNestReady := false
+	var parentNest injectionParentNesting
 	for i, view := range views {
-		if !w.admit(head, parent, nested, &parentNesting, &parentNestReady, view) {
+		if !w.admit(head, parent, nested, &parentNest, view) {
 			for _, rest := range views[i+1:] {
 				if !viewReported(rest) {
 					continue
@@ -334,7 +343,7 @@ func (w *injectionWalk) drop(head int, deferrable, reported bool) {
 
 // admit adds one decoded view and visits it. It reports false when the
 // visitor ended the walk.
-func (w *injectionWalk) admit(head int, parent injectionDecodeView, nested bool, parentNesting *injectionNesting, parentNestReady *bool, view injectionDecodeView) bool {
+func (w *injectionWalk) admit(head int, parent injectionDecodeView, nested bool, parentNest *injectionParentNesting, view injectionDecodeView) bool {
 	queue := w.queue
 	digest, duplicate := queue.lookup(view.text)
 	if duplicate {
@@ -355,12 +364,27 @@ func (w *injectionWalk) admit(head int, parent injectionDecodeView, nested bool,
 	level := parent.depth + 1
 	var nesting injectionNesting
 	if nested {
-		if !*parentNestReady {
-			*parentNesting = queue.nesting(head)
-			*parentNestReady = true
+		if !parentNest.ready {
+			parentNest.nesting = queue.nesting(head)
+			parentNest.ready = true
 		}
-		nesting = deriveInjectionNestingForView(parent.text, *parentNesting, view)
+		nesting = deriveInjectionNestingForView(parent.text, parentNest.nesting, view)
 		level = nesting.level
+		if level > responseDecodeMaxDepth && parentNest.nesting.compressed {
+			if !parentNest.exactReady {
+				parentNest.exact = queue.exactNesting(head)
+				parentNest.exactReady = true
+			}
+			exact := deriveInjectionNestingForViewExact(parent.text, parentNest.exact, view)
+			level = exact.level
+			if level <= responseDecodeMaxDepth {
+				if len(exact.runs) == 0 {
+					nesting = exact
+				} else {
+					nesting = finishInjectionNesting(exact.runs, len(view.text))
+				}
+			}
+		}
 	}
 	if level > responseDecodeMaxDepth {
 		w.drop(head, true, reported)
@@ -374,7 +398,7 @@ func (w *injectionWalk) admit(head int, parent injectionDecodeView, nested bool,
 	if charge {
 		remaining -= *used
 	}
-	stored, cost := queue.prepare(view.text, remaining, !charge)
+	lineCount, cost, useLines := queue.lineCost(view.text, remaining, !charge)
 	sparse := charge && len(view.text) <= inboundSparseInjectionDecodeBytes-w.sparseExpanded
 	// In the second phase, a legacy transform of the whole view, such as
 	// quoted-printable decoding, aligns and packs like a labeled one. A
@@ -382,18 +406,27 @@ func (w *injectionWalk) admit(head int, parent injectionDecodeView, nested bool,
 	// check.
 	aligned := (view.label != "" || w.extended) && len(view.text) >= responseMemoMinBytes && (cost <= remaining || sparse)
 	var alignment injectionDecodeAlignment
+	var stored storedInjectionView
+	useSparse := false
 	if aligned {
 		alignment = queue.align(head, parent, view)
 		if sparse {
 			if packed, sparseCost := alignment.prepare(view.text, remaining); sparseCost != 0 && sparseCost < cost {
-				stored, cost = packed, sparseCost
-				w.sparseExpanded += len(view.text)
+				stored, cost, useLines, useSparse = packed, sparseCost, false, true
 			}
 		}
 	}
 	if cost > remaining {
 		w.drop(head, true, reported)
 		return true
+	}
+	switch {
+	case useSparse:
+		w.sparseExpanded += len(view.text)
+	case useLines:
+		stored = queue.storeLines(view.text, lineCount)
+	default:
+		stored = storedInjectionView{size: len(view.text)}
 	}
 	if aligned && view.label != "" {
 		if _, exists := queue.first[view.label]; !exists {
