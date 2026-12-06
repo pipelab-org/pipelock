@@ -5,6 +5,9 @@ package cli_test
 
 import (
 	"io"
+	"os"
+	"os/exec"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -15,7 +18,7 @@ import (
 func TestObservedV3Access(t *testing.T) {
 	root := cli.ExportRootCmd()
 	_, _, enterpriseErr := root.Find([]string{"dashboard", "serve"})
-	binary := testreceipt.BuildAccessBinary(t, "pipelock", enterpriseErr == nil)
+	binary := buildAccessBinary(t, "pipelock", enterpriseErr == nil)
 	testreceipt.RunObservedAccessOracle(t, testreceipt.AccessOracle{
 		Root:     root,
 		MustOpen: []string{"posture emit", "verify-receipt", "mcp proxy", "run", "learn observe"},
@@ -57,4 +60,40 @@ var observedAccessExclusions = map[string]testreceipt.AccessOracleExclusion{
 	"contain upgrade":          {Reason: "replaces the installed binary and restarts host services", Package: "internal/cli/contain", Test: "TestUpgrade_UnsafeManagedConfigRefusesBeforeMutation"},
 	"update":                   {Reason: "downloads a release and replaces the CLI", Package: "internal/cli/selfupdate", Test: "TestRunCommand_YesUpdateJSON"},
 	"verify-install":           {Reason: "performs live installation network checks", Package: "internal/cli/diag", Test: "TestVerifyInstallCmd_AllPass"},
+}
+
+// buildAccessBinary builds the actual CLI for probes that cannot share Go
+// process state with other tests.
+func buildAccessBinary(t *testing.T, name string, enterprise bool) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), name)
+	args := []string{"build", "-o", path}
+	if enterprise {
+		args = append(args, "-tags", "enterprise")
+	}
+	args = append(args, "./cmd/"+name)
+	cmd := exec.CommandContext(t.Context(), "go", args...) // #nosec G204 -- Go build of a known repository command.
+	cmd.Dir = accessBinaryRepoRoot(t)
+	if output, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("build %s: %v\n%s", name, err, output)
+	}
+	return path
+}
+
+func accessBinaryRepoRoot(t *testing.T) string {
+	t.Helper()
+	dir, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for {
+		if _, err := os.Stat(filepath.Join(dir, "go.mod")); err == nil {
+			return dir
+		}
+		parent := filepath.Dir(dir)
+		if parent == dir {
+			t.Fatal("cannot locate repository root for access oracle")
+		}
+		dir = parent
+	}
 }

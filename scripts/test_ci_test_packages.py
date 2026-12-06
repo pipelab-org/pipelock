@@ -707,6 +707,28 @@ class TestTestNameSplit(unittest.TestCase):
                 path.write_text(text, encoding="utf-8")
             self.assertEqual(ci_test_packages.go_tool_dirs(root), ({"lib"}, {"own"}))
 
+    def test_go_env_only_allows_literal_read_queries(self) -> None:
+        safe = 'exec.CommandContext(b.Context(), "go", "env", "GOROOT")'
+        self.assertFalse(ci_test_packages.runs_go_tool(safe))
+        self.assertFalse(ci_test_packages.runs_external_program(safe))
+        self.assertFalse(ci_test_packages.runs_go_tool('exec.Command("go", "env", `SOME-VAR`)'))
+        self.assertFalse(ci_test_packages.runs_go_tool('// exec.Command("go", "build", "./...")\n'))
+        self.assertTrue(ci_test_packages.runs_go_tool('exec.Command("go", "env", "GOROOT"'))
+        self.assertTrue(ci_test_packages.runs_go_tool(safe + '\nexec.Command("go", "build", "./...")\n'))
+        for args in ('"env", "-w", "X=1"', '"env", "-C", dir, "GOROOT"',
+                     '"env", "\\x2dw"', '"env", varName', '"build", "./..."'):
+            with self.subTest(args=args):
+                call = f'exec.Command("go", {args})'
+                self.assertTrue(ci_test_packages.runs_go_tool(call))
+                self.assertTrue(ci_test_packages.runs_external_program(call))
+
+    def test_real_repo_go_tool_exclusions_keep_cli_self_fresh(self) -> None:
+        lib, test = ci_test_packages.go_tool_dirs()
+        self.assertNotIn("internal/testreceipt", lib)
+        self.assertNotIn("internal/scanner", lib)
+        self.assertNotIn("internal/scanner", test)
+        self.assertIn("internal/cli", test)
+
     def test_missing_env_dir_preserves_other_directory_checks(self) -> None:
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
@@ -1113,6 +1135,16 @@ class TestTestNameSplit(unittest.TestCase):
         buckets = partition_names(names, 4, dict.fromkeys(names, 0.0))
         self.assertTrue(all(buckets), buckets)
         self.assertEqual(sorted(len(bucket) for bucket in buckets), [3, 3, 3, 3])
+
+    def test_zero_weights_spread_despite_unequal_loads(self) -> None:
+        names = [f"TestZero{index:05d}_" + "x" * 40 for index in range(4000)]
+        weights = {name: 0.0 for name in names}
+        weights.update({"TestSlow": 10.0, "TestFast": 1.0})
+        names += ["TestSlow", "TestFast"]
+        buckets = partition_names(names, 4, weights)
+        self.assertEqual(buckets, partition_names(list(reversed(names)), 4, weights))
+        self.assertLessEqual(max(map(len, buckets)) - min(map(len, buckets)), 1)
+        self.assertLess(max(len('|'.join(bucket).encode()) for bucket in buckets), 60000)
 
     def test_final_shard_oversize_names_a_remedy_that_shrinks_it(self) -> None:
         huge = _incompressible_names(2000)

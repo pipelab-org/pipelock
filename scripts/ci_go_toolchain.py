@@ -12,8 +12,7 @@ Go selects its toolchain from the ``go`` and ``toolchain`` lines of go.mod and
 the ``GOTOOLCHAIN`` environment variable (https://go.dev/doc/toolchain), and
 CI installs it with actions/setup-go. A change is a toolchain change when it:
 
-* touches go.mod or go.sum (the module's Go line, toolchain line, and the
-  dependency set both versions compile);
+* changes a non-dependency directive in root go.mod, or touches root go.work;
 * touches scripts/check-go-matrix.sh, which keeps the CI and release Go
   versions in step, or this script, which decides when they are proven;
 * changes a setup-go step in a workflow or local composite action: its
@@ -52,7 +51,7 @@ from typing import Callable
 
 import yaml
 
-TOOLCHAIN_PATHS = ("go.mod", "go.sum", "scripts/check-go-matrix.sh", "scripts/ci_go_toolchain.py")
+TOOLCHAIN_PATHS = ("go.mod", "go.sum", "go.work", "scripts/check-go-matrix.sh", "scripts/ci_go_toolchain.py")
 STEP_FILES_RE = re.compile(r"^\.github/(?:workflows/[^/]+|actions/.+/action)\.ya?ml$")
 SETUP_GO = "actions/setup-go"
 TOOLCHAIN_ENV = "GOTOOLCHAIN"
@@ -279,11 +278,107 @@ def changed_paths(merge_base: str, head: str, paths: list[str], run_git: Git) ->
     return [path for path in output.split("\0") if path]
 
 
+def _valid_ordinary_args(directive: str, args: list[str]) -> bool:
+    """Validate operand structure for ordinary go.mod directives.
+
+    Grammar: https://go.dev/ref/mod#go-mod-file
+    """
+    if directive in ("require", "exclude"):
+        return len(args) == 2
+    if directive == "replace":
+        if "=>" not in args or args.count("=>") != 1:
+            return False
+        arrow = args.index("=>")
+        lhs, rhs = args[:arrow], args[arrow + 1:]
+        return 1 <= len(lhs) <= 2 and 1 <= len(rhs) <= 2
+    if directive == "retract":
+        if len(args) == 1:
+            return not (args[0].startswith("[") or args[0].endswith("]"))
+        joined = " ".join(args)
+        if joined.startswith("[") and joined.endswith("]"):
+            bounds = [part.strip() for part in joined[1:-1].split(",")]
+            return len(bounds) == 2 and all(bounds) and all(len(part.split()) == 1 for part in bounds)
+        return False
+    return False
+
+
+def module_directives(content: str) -> list[tuple[str, ...]]:
+    """Parse go.mod directives in pure Python, preserving all non-dependency edits.
+
+    Grammar: https://go.dev/ref/mod#go-mod-file
+    """
+    token = re.compile(r'"(?:\\.|[^"\\])*"|`[^`]*`|(?:/(?!/)|[^/\s()"`,])+|[,()]')
+    ident = re.compile(r"^[A-Za-z][A-Za-z0-9_.-]*$")
+    ordinary = {"require", "replace", "exclude", "retract"}
+    result = []
+    block = None
+    for raw in content.splitlines():
+        # Comments start outside quoted strings.
+        parts = []
+        pos = 0
+        while pos < len(raw):
+            if raw[pos:].startswith("//"):
+                break
+            if raw[pos].isspace():
+                pos += 1
+                continue
+            m = token.match(raw, pos)
+            if not m:
+                raise ValueError("invalid token")
+            tok = m.group()
+            if tok[0] in ('"', '`') and (len(tok) < 2 or not tok.endswith(tok[0])):
+                raise ValueError("unterminated string")
+            if tok[0] not in ('"', '`') and ('"' in tok or '`' in tok):
+                raise ValueError("unexpected quote")
+            parts.append(tok)
+            pos = m.end()
+        if not parts:
+            continue
+        if block:
+            if parts == [")"]:
+                block = None
+                continue
+            if any(p in ("(", ")") for p in parts):
+                raise ValueError("malformed block")
+            if block in ordinary:
+                if not _valid_ordinary_args(block, parts):
+                    raise ValueError(f"malformed {block} entry")
+            else:
+                result.append((block, *parts))
+            continue
+        if not ident.match(parts[0]):
+            raise ValueError("invalid directive name")
+        if len(parts) == 2 and parts[1] == "(":
+            block = parts[0]
+            continue
+        if len(parts) < 2 or any(p in ("(", ")") for p in parts):
+            raise ValueError("malformed directive")
+        if parts[0] in ordinary:
+            if not _valid_ordinary_args(parts[0], parts[1:]):
+                raise ValueError(f"malformed {parts[0]} directive")
+        else:
+            result.append(tuple(parts))
+    if block:
+        raise ValueError("unterminated block")
+    if not any(entry[0] == "module" for entry in result):
+        raise ValueError("missing module directive")
+    return result
+
+
 def toolchain_changed(base: str, head: str, run_git: Git = git) -> tuple[bool, list[str]]:
     merge_base = run_git(["merge-base", base, head]).strip()
     touched = changed_paths(merge_base, head, list(TOOLCHAIN_PATHS), run_git)
-    if touched:
-        return True, [f"toolchain file changed: {path}" for path in touched]
+    direct = [path for path in touched if path not in ("go.mod", "go.sum")]
+    if direct:
+        return True, [f"toolchain file changed: {path}" for path in direct]
+    if "go.mod" in touched:
+        try:
+            old = module_directives(run_git(["show", f"{merge_base}:go.mod"]))
+            new = module_directives(run_git(["show", f"{head}:go.mod"]))
+        except (ValueError, OSError, subprocess.CalledProcessError, UnicodeError) as exc:
+            return True, [f"go.mod cannot be parsed: {exc}"]
+        if old != new:
+            return True, ["non-dependency directive changed in go.mod"]
     try:
         before, before_files = revision_records(merge_base, run_git)
         after, after_files = revision_records(head, run_git)
@@ -293,7 +388,7 @@ def toolchain_changed(base: str, head: str, run_git: Git = git) -> tuple[bool, l
     version_files = before_files | after_files
     unresolved = sorted(path for path in version_files if EXPRESSION_RE.search(path))
     reasons += [f"go-version-file is an expression, so its file cannot be tracked: {path}" for path in unresolved]
-    literal = sorted(path.removeprefix("./") for path in version_files - set(unresolved))
+    literal = sorted(path.removeprefix("./") for path in version_files - set(unresolved) if path.removeprefix("./") != "go.mod")
     if literal:
         reasons += [f"go-version-file changed: {path}" for path in changed_paths(merge_base, head, literal, run_git)]
     reasons += compare(before, after)
