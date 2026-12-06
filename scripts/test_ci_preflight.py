@@ -81,7 +81,7 @@ class PreflightPlanTest(unittest.TestCase):
             with self.subTest(path=path):
                 steps, _ = ci_preflight.policy_steps([path], [], [])
                 self.assertEqual({x[0] for x in steps}, expected)
-        for path in ("new_test.go", "deleted_test.go"):
+        for path in ("new_test.go", "deleted_test.go", "internal/newpkg/a.go"):
             steps, _ = ci_preflight.policy_steps([path], [path], [])
             labels = {x[0] for x in steps}
             self.assertTrue({"shard load budget (OSS)", "shard load budget (enterprise)"} <= labels)
@@ -181,7 +181,8 @@ class PreflightPlanTest(unittest.TestCase):
         labels = {label for label, _, _ in steps}
         self.assertTrue({"shard load budget (OSS)", "shard load budget (enterprise)"} <= labels)
 
-        # Deleting a non-test .go file still triggers config consumption policy.
+        # Deleting a non-test .go file triggers config consumption and shard load budget
+        # (since package inventory can change).
         (self.repo / "internal" / "small" / "a.go").unlink()
         merge_base, paths = ci_preflight.changed_files(self.repo, base)
         added_deleted, untracked = ci_preflight.change_details(self.repo, merge_base)
@@ -190,6 +191,7 @@ class PreflightPlanTest(unittest.TestCase):
         )
         labels = {label for label, _, _ in steps}
         self.assertIn("config consumption policy", labels)
+        self.assertTrue({"shard load budget (OSS)", "shard load budget (enterprise)"} <= labels)
 
     def test_untracked_warnings_and_index(self) -> None:
         (self.repo / "configs").mkdir()
@@ -226,6 +228,25 @@ class PreflightPlanTest(unittest.TestCase):
             run.return_value.returncode = 1
             errors = ci_preflight.check_required_tools([("Go matrix policy", ["bash", "x"], {})])
             self.assertTrue(any("PyYAML" in e and "Go matrix policy" in e for e in errors), errors)
+
+            # Distinct interpreters (e.g. a venv sys.executable vs PATH python3) are each probed.
+            probed: list[str] = []
+
+            def fake_run(cmd: list[str], **_kwargs: object) -> object:
+                probed.append(cmd[0])
+                proc = type("P", (), {"returncode": 1 if cmd[0] == "/venv/bin/python" else 0})()
+                return proc
+
+            run.side_effect = fake_run
+            errors = ci_preflight.check_required_tools(
+                [
+                    ("Go matrix policy", ["bash", "scripts/check-go-matrix.sh"], {}),
+                    ("script unit tests", ["/venv/bin/python", "scripts/run_script_tests.py"], {}),
+                ]
+            )
+            self.assertEqual(probed, ["python3", "/venv/bin/python"])
+            self.assertTrue(any("/venv/bin/python" in e and "script unit tests" in e for e in errors), errors)
+            self.assertFalse(any("Go matrix policy" in e for e in errors), errors)
 
     @unittest.skipUnless(shutil.which("go"), "Go is required for the real deadline analyzer")
     def test_real_deadline_violation_fails_preflight(self) -> None:

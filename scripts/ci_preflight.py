@@ -142,7 +142,7 @@ def policy_steps(paths: list[str], added_or_deleted_paths: list[str], untracked_
     if (
         any(p == "scripts/ci_test_packages.py" or p.startswith("scripts/ci_test_durations.") for p in paths)
         or any(p.endswith("_test.go") and _is_heavy_path(p) for p in paths)
-        or any(p.endswith("_test.go") for p in added_or_deleted_paths)
+        or any(p.endswith(".go") for p in added_or_deleted_paths)
     ):
         steps.extend([
             ("shard load budget (OSS)", [sys.executable, "scripts/ci_test_packages.py", "--check-budget"], {}),
@@ -160,20 +160,21 @@ def check_required_tools(steps: list[tuple[str, list[str], dict[str, str]]]) -> 
         "Go matrix policy": ("python3",),
         "codecov upload count policy": ("python3",),
     }
-    pyyaml_steps = {
-        "Go matrix policy",
-        "codecov upload count policy",
-        "script unit tests",
-        "changed script unit tests",
+    pyyaml_interpreter: dict[str, str] = {
+        "Go matrix policy": "python3",
+        "codecov upload count policy": "python3",
+        "script unit tests": sys.executable,
+        "changed script unit tests": sys.executable,
     }
     needed: dict[str, list[str]] = {}
-    pyyaml_needed: list[str] = []
+    pyyaml_by_interp: dict[str, list[str]] = {}
     for label, cmd, _ in steps:
         needed.setdefault(cmd[0], []).append(label)
         for extra in extra_tools.get(label, ()):
             needed.setdefault(extra, []).append(label)
-        if label in pyyaml_steps:
-            pyyaml_needed.append(label)
+        if label in pyyaml_interpreter:
+            interp = cmd[0] if label in ("script unit tests", "changed script unit tests") else pyyaml_interpreter[label]
+            pyyaml_by_interp.setdefault(interp, []).append(label)
     errors = []
     grep_requirement = "GNU grep -P (Linux / CI-parity gate; install GNU grep and place it first on PATH)"
     for tool, labels in needed.items():
@@ -183,24 +184,24 @@ def check_required_tools(steps: list[tuple[str, list[str], dict[str, str]]]) -> 
             errors.append(f"missing required tool {requirement} for {', '.join(unique_labels)}")
         elif tool == "grep":
             try:
-                probe = subprocess.run([tool, "-P", ""], input="", text=True, capture_output=True)
+                probe = subprocess.run([tool, "-P", ""], input="", text=True, capture_output=True, timeout=10)
                 if probe.returncode not in (0, 1):
                     raise ValueError("grep -P unsupported")
-            except (OSError, ValueError):
+            except (OSError, subprocess.TimeoutExpired, ValueError):
                 errors.append(f"missing required tool {grep_requirement} for {', '.join(unique_labels)}")
-    if pyyaml_needed:
-        py_cmd = "python3" if "python3" in needed else sys.executable
-        if shutil.which(py_cmd):
-            try:
-                probe = subprocess.run([py_cmd, "-c", "import yaml"], capture_output=True, text=True)
-                if probe.returncode != 0:
-                    raise ValueError("PyYAML missing")
-            except (OSError, ValueError):
-                unique_pyyaml = list(dict.fromkeys(pyyaml_needed))
-                errors.append(
-                    f"missing required Python module PyYAML (pip install -r .github/requirements-scripts-test.txt) "
-                    f"for {', '.join(unique_pyyaml)}"
-                )
+    for py_cmd, labels in pyyaml_by_interp.items():
+        if not shutil.which(py_cmd):
+            continue
+        try:
+            probe = subprocess.run([py_cmd, "-c", "import yaml"], capture_output=True, text=True, timeout=10)
+            if probe.returncode != 0:
+                raise ValueError("PyYAML missing")
+        except (OSError, subprocess.TimeoutExpired, ValueError):
+            unique_pyyaml = list(dict.fromkeys(labels))
+            errors.append(
+                f"missing required Python module PyYAML in {py_cmd} "
+                f"(pip install -r .github/requirements-scripts-test.txt) for {', '.join(unique_pyyaml)}"
+            )
     return errors
 
 
