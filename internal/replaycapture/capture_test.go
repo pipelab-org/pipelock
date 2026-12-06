@@ -478,7 +478,7 @@ func TestDriveFragmentedWebSocketHandlerDrain(t *testing.T) {
 			go func() { result <- driveFragmentedWebSocket(ctx, handler) }()
 			select {
 			case <-disconnected:
-			case <-time.After(10 * time.Second):
+			case <-time.After(testwait.Deadline(10 * time.Second)):
 				t.Fatal("client did not disconnect")
 			}
 			if cancelEarly {
