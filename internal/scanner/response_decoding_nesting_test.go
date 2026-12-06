@@ -4,6 +4,7 @@
 package scanner
 
 import (
+	"context"
 	"encoding/base64"
 	stdhtml "html"
 	"math/rand/v2"
@@ -496,4 +497,153 @@ func TestInjectionNestingLowerBoundForRealNestings(t *testing.T) {
 			}
 		})
 	}
+}
+
+// Fixed expected outputs guard against regressions that change both the
+// non-span and span-emitting HTML/UTF-7 decoders together.
+func TestInjectionDecodeSpanDecodersFixedOutputs(t *testing.T) {
+	htmlCases := []struct {
+		name string
+		in   string
+		want string
+	}{
+		{"script_concealed", "before<script>alert(1)</script>after", "beforeafter"},
+		{"style_concealed", "a<style>.x{color:red}</style>b", "ab"},
+		{"self_closing_script_stays_concealed", "a<script/>hidden</script>b", "ab"},
+		{"comment_and_doctype_removed", "<!DOCTYPE html><!-- hidden --><p>hi&amp;bye</p>", "hi&bye"},
+		{"textarea_nul_replaced", "<textarea>a\x00b&amp;c</textarea>", "a\ufffdb&c"},
+	}
+	for _, tc := range htmlCases {
+		t.Run("html/"+tc.name, func(t *testing.T) {
+			gotPlain := injectionHTMLText(tc.in)
+			gotSpans, spans, ok := injectionHTMLTextWithSpans(tc.in, true)
+			if gotPlain != tc.want || gotSpans != tc.want {
+				t.Fatalf("input %q: plain=%q spans=%q want=%q", tc.in, gotPlain, gotSpans, tc.want)
+			}
+			if !ok {
+				t.Fatalf("input %q: expected valid HTML spans", tc.in)
+			}
+			verifyUnchangedSpanBytes(t, tc.in, gotSpans, spans)
+		})
+	}
+
+	utf7Cases := []struct {
+		name string
+		in   string
+		want string
+	}{
+		{"valid_shift", "x+AGE-y", "xay"},
+		{"literal_plus_minus", "a+-b", "a+-b"},
+		{"dangling_plus", "a+b", "a+b"},
+		{"malformed_shift_non_b64", "a+invalid!b", "a+invalid!b"},
+		{"eof_terminated_shift", "a+AGE", "aa"},
+		{"truncated_malformed_shift", "a+AG", "a+AG"},
+		{"surrogate_or_unterminated_mixed", "+ACs- and +ZZ!", "+ and +ZZ!"},
+	}
+	for _, tc := range utf7Cases {
+		t.Run("utf7/"+tc.name, func(t *testing.T) {
+			gotPlain := injectionUTF7View(tc.in)
+			gotSpans, spans := injectionUTF7ViewWithSpans(tc.in, true)
+			if gotPlain != tc.want || gotSpans != tc.want {
+				t.Fatalf("input %q: plain=%q spans=%q want=%q", tc.in, gotPlain, gotSpans, tc.want)
+			}
+			if gotSpans != tc.in {
+				verifyUnchangedSpanBytes(t, tc.in, gotSpans, spans)
+			}
+		})
+	}
+}
+
+func TestInjectionDecodeSpanAndNestingEdgeCases(t *testing.T) {
+	t.Run("uniform_and_zero_nesting", func(t *testing.T) {
+		if n := uniformInjectionNesting(0, 0); n.level != 0 || len(n.runs) != 0 {
+			t.Fatalf("uniform(0,0) = %+v", n)
+		}
+		if n := finishInjectionNesting([]injectionNestRun{{end: 5, level: 0}}, 5); n.level != 0 || len(n.runs) != 0 {
+			t.Fatalf("finish all-zero = %+v", n)
+		}
+	})
+
+	t.Run("invalid_spans_and_extract_fallback", func(t *testing.T) {
+		parent := uniformInjectionNesting(10, 2)
+		badCases := [][]injectionDecodeSpan{
+			{{sourceStart: 0, sourceEnd: 4, viewStart: 5, viewEnd: 3}},  // reversed view bounds
+			{{sourceStart: 0, sourceEnd: 4, viewStart: 0, viewEnd: 20}}, // viewEnd > childLen
+			{{sourceStart: 2, sourceEnd: 4, viewStart: 1, viewEnd: 2}},  // unchanged gap mismatch
+		}
+		for i, spans := range badCases {
+			if validInjectionDecodeSpans(10, 10, spans) {
+				t.Fatalf("case %d unexpectedly valid: %+v", i, spans)
+			}
+			got := deriveInjectionNestingFromSpans(10, parent, 10, spans, true)
+			if got.level != 3 {
+				t.Fatalf("case %d fallback level = %d, want 3", i, got.level)
+			}
+		}
+		if got := deriveInjectionNestingFromExtract(10, parent, 4, -1, 5); got.level != 3 {
+			t.Fatalf("invalid extract range level = %d, want 3", got.level)
+		}
+		if got := deriveInjectionNestingFromExtract(10, parent, 4, 5, 5); got.level != 3 {
+			t.Fatalf("empty extract range level = %d, want 3", got.level)
+		}
+	})
+
+	t.Run("compose_spans_multi_overlap", func(t *testing.T) {
+		// Two consecutive AB spans bridged by one wider BC span exercises the
+		// inner AB-overlap merge loop in composeInjectionDecodeSpans.
+		ab := []injectionDecodeSpan{
+			{sourceStart: 0, sourceEnd: 3, viewStart: 0, viewEnd: 1},
+			{sourceStart: 4, sourceEnd: 7, viewStart: 2, viewEnd: 3},
+		}
+		bc := []injectionDecodeSpan{
+			{sourceStart: 0, sourceEnd: 4, viewStart: 0, viewEnd: 2},
+		}
+		got := composeInjectionDecodeSpans(ab, bc)
+		if !validInjectionDecodeSpans(8, 2, got) || len(got) != 1 || got[0] != (injectionDecodeSpan{0, 8, 0, 2}) {
+			t.Fatalf("composed spans = %+v, want [{0 8 0 2}]", got)
+		}
+	})
+
+	t.Run("decode_step_spans_and_edge_decoders", func(t *testing.T) {
+		if _, ok := decodeStepSpans(injectionStepUnknown, "a", "b"); ok {
+			t.Fatal("unknown step kind unexpectedly succeeded")
+		}
+		if _, ok := decodeStepSpans(injectionStepPercent, "%41", "B"); ok {
+			t.Fatal("mismatched child unexpectedly succeeded")
+		}
+		if _, ok := parseJSONHex4("12"); ok {
+			t.Fatal("short hex4 unexpectedly succeeded")
+		}
+		// Exceed maxHTMLEntityDecodePasses to cover non-convergent return.
+		deepEnt := "&" + strings.Repeat("amp;", maxHTMLEntityDecodePasses+2) + "lt;"
+		if _, _, conv := decodeHTMLEntitiesWithSpans(deepEnt); conv {
+			t.Fatal("over-pass entity chain unexpectedly reported converged")
+		}
+		if got, spans := decodeQuotedPrintableWithSpans("abc="); got != "abc=" || len(spans) != 0 {
+			t.Fatalf("trailing = qp: got %q spans=%v", got, spans)
+		}
+		if got, spans := decodeTagsWithSpans("plain"); got != "plain" || len(spans) != 0 {
+			t.Fatalf("plain tags: got %q spans=%v", got, spans)
+		}
+	})
+
+	t.Run("deferred_loop_cancellation", func(t *testing.T) {
+		// Cancel during phase 2's deferred-head loop after the first deferred
+		// parent expands so the next iteration hits ctx.Err().
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		text := mixedEscapeText(1)
+		w, err := runInjectionWalk(ctx, text, injectionWalkOptions{
+			outboundWorkLimit:    outboundInjectionDecodeWorkBytes,
+			includeLegacyCovered: true,
+		}, func(_ int, parent, _ injectionDecodeView, _ injectionDecodeAlignment, _ bool, _ *responseDeltaProof) bool {
+			if parent.depth >= responseDecodeMaxDepth {
+				cancel()
+			}
+			return true
+		})
+		if err == nil || !w.incomplete {
+			t.Fatalf("expected canceled walk with incomplete=true, got err=%v incomplete=%v", err, w.incomplete)
+		}
+	})
 }

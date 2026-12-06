@@ -891,3 +891,117 @@ func TestReassemblyDelta_NilChargesDoesNotDoubleDebitFullMaterialization(t *test
 		t.Fatalf("expected changed-only charge for benign variant with nil charges, got %d (full=%d)", shared.used, completeCost)
 	}
 }
+
+func TestReassemblyDelta_RegistryEvictionAndEdgePaths(t *testing.T) {
+	t.Run("store_nested_base_eviction_and_caps", func(t *testing.T) {
+		p := reassemblyMarkerPlan(t)
+		reg := &assembledDeltaRegistry{}
+		// Oversized base (> maxDecodeTotalBytes) is ignored.
+		reg.storeNestedBase(&assembledNestedBase{
+			plan:     p,
+			patterns: textDLPAllPatterns,
+			nibbles:  strings.Repeat("a", maxDecodeTotalBytes+1),
+		})
+		if len(reg.nestedBases[textDLPAllPatterns]) != 0 {
+			t.Fatal("oversized base should not be stored")
+		}
+		// Fill up to assembledDeltaMaxBases with small bases.
+		for i := range assembledDeltaMaxBases {
+			reg.storeNestedBase(&assembledNestedBase{
+				plan:     p,
+				patterns: textDLPAllPatterns,
+				nibbles:  strings.Repeat("a", 10+i),
+				views:    [2]string{"x", "y"},
+			})
+		}
+		if len(reg.nestedBases[textDLPAllPatterns]) != assembledDeltaMaxBases {
+			t.Fatalf("bases = %d, want %d", len(reg.nestedBases[textDLPAllPatterns]), assembledDeltaMaxBases)
+		}
+		// Smaller base than all existing bases is rejected.
+		reg.storeNestedBase(&assembledNestedBase{
+			plan:     p,
+			patterns: textDLPAllPatterns,
+			nibbles:  "aa",
+			views:    [2]string{"x", "y"},
+		})
+		// Larger base evicts the smallest existing base (len 10).
+		larger := &assembledNestedBase{
+			plan:     p,
+			patterns: textDLPAllPatterns,
+			nibbles:  strings.Repeat("b", 100),
+			views:    [2]string{"xx", "yy"},
+		}
+		reg.storeNestedBase(larger)
+		foundLarger := false
+		for _, b := range reg.nestedBases[textDLPAllPatterns] {
+			if len(b.nibbles) == 10 {
+				t.Fatal("smallest base should have been evicted")
+			}
+			if b == larger {
+				foundLarger = true
+			}
+		}
+		if !foundLarger {
+			t.Fatal("larger base did not replace smallest base")
+		}
+		// Replacement whose net cost exceeds remaining nestedBytes budget is skipped.
+		reg.nestedBytes = maxDecodeTotalBytes - 1
+		reg.storeNestedBase(&assembledNestedBase{
+			plan:     p,
+			patterns: textDLPAllPatterns,
+			nibbles:  strings.Repeat("c", 500),
+			views:    [2]string{"xxx", "yyy"},
+		})
+		for _, b := range reg.nestedBases[textDLPAllPatterns] {
+			if len(b.nibbles) == 500 {
+				t.Fatal("over-budget replacement should have been skipped")
+			}
+		}
+	})
+
+	t.Run("empty_and_zero_changed_helpers", func(t *testing.T) {
+		p := reassemblyMarkerPlan(t)
+		if got := assembledSegsLen(nil); got != 0 {
+			t.Fatalf("assembledSegsLen(nil) = %d, want 0", got)
+		}
+		if segs := buildAssembledHexSegs(&assembledNestedBase{}, "a", nil, 0); segs != nil {
+			t.Fatalf("buildAssembledHexSegs(1 nibble) = %v, want nil", segs)
+		}
+		if adm, st := assembledProbeSegsLayer(p, []assembledByteSeg{{data: "abcd", changed: false}}, freshNestedBudget()); adm || st {
+			t.Fatalf("probe with no changed segments: adm=%v st=%v", adm, st)
+		}
+		// Large text with < 2 hex nibbles returns clean immediately.
+		noHex := strings.Repeat("!", assembledDeltaMinBytes+16)
+		if r := assembledNestedHexAdmitted(p, noHex, freshNestedBudget()); r.incomplete || r.stopped || len(r.findings) != 0 {
+			t.Fatalf("large non-hex text: %+v", r)
+		}
+	})
+
+	t.Run("delta_budget_exhaustion_in_changed_and_materialize", func(t *testing.T) {
+		p := reassemblyTestPlan(t)
+		filler := strings.Repeat("ghijk lmnop qrstu vwxyz ", 200)
+		baseHex := hex.EncodeToString([]byte(filler))
+		edited := []byte(filler)
+		edited[len(edited)/2] = 'q'
+		variantHex := hex.EncodeToString(edited)
+
+		shared := freshNestedBudget()
+		if r := assembledNestedHexAdmitted(p, baseHex, shared); r.incomplete {
+			t.Fatalf("base scan incomplete")
+		}
+		// Exhaust budget right before changed-byte charging.
+		shared.used = maxDecodeTotalBytes
+		shared.incomplete = false
+		if r := assembledNestedHexAdmitted(p, variantHex, shared); !r.incomplete {
+			t.Fatalf("expected incomplete when changed-byte loop exhausts budget: %+v", r)
+		}
+
+		// Force materializeFull via layerRecheck and exhaust budget during unchanged charging.
+		shared.delta.nestedBases[textDLPAllPatterns][0].layerRecheck = 1
+		shared.used = maxDecodeTotalBytes - 10
+		shared.incomplete = false
+		if r := assembledNestedHexAdmitted(p, variantHex, shared); !r.incomplete {
+			t.Fatalf("expected incomplete when materializeFull exhausts budget: %+v", r)
+		}
+	})
+}

@@ -243,8 +243,10 @@ func assembledNestedHexFull(p *reassemblyPlan, text, nibbles string, budget *ass
 		if budget.memo.keywordsActive() {
 			budget.memo.registerReassemblyKeywordView(text, view, 0, phase)
 		}
-		budget.recheckMask = 0
-		budget.keywordAdmitted = false
+		if base != nil {
+			budget.recheckMask = 0
+			budget.keywordAdmitted = false
+		}
 		more := assembledLayer(p, view, budget, 0)
 		if base != nil {
 			base.layerRecheck |= budget.recheckMask
@@ -261,7 +263,7 @@ func assembledNestedHexFull(p *reassemblyPlan, text, nibbles string, budget *ass
 				continue
 			}
 			prior = decoded
-			escRes, kwAdmitted := assembledNestedHexRunEscape(p, view, decoded, escape, budget)
+			escRes, kwAdmitted := assembledNestedHexRunEscape(p, view, decoded, escape, budget, base != nil)
 			assembledMerge(&result, escRes)
 			if base != nil {
 				base.hasKeyword = base.hasKeyword || kwAdmitted
@@ -287,7 +289,7 @@ func assembledNestedHexFull(p *reassemblyPlan, text, nibbles string, budget *ass
 
 // assembledNestedHexRunEscape runs Step II (escape decode plain matching +
 // inner assembledLayer) for one hex phase and escape kind.
-func assembledNestedHexRunEscape(p *reassemblyPlan, view, decoded string, escape int, budget *assembledBudget) (result reassemblyResult, kwAdmitted bool) {
+func assembledNestedHexRunEscape(p *reassemblyPlan, view, decoded string, escape int, budget *assembledBudget, checkRawKeyword bool) (result reassemblyResult, kwAdmitted bool) {
 	encoding := encodingHTML
 	if escape == 2 {
 		encoding = encodingJSONUnicode
@@ -327,7 +329,7 @@ func assembledNestedHexRunEscape(p *reassemblyPlan, view, decoded string, escape
 			if pattern.keywords != nil {
 				kwAdmitted = true
 			}
-		} else if pattern.keywords != nil && budget.memo.keywordsActive() {
+		} else if checkRawKeyword && pattern.keywords != nil && budget.memo.keywordsActive() {
 			// A keyword-gated pattern whose regex matched without keyword
 			// corroboration in base might gain keyword corroboration in a variant.
 			noKW := *pattern
@@ -778,7 +780,7 @@ func assembledNestedHexDelta(p *reassemblyPlan, text, nibbles string, base *asse
 			if !materializeFull() {
 				break
 			}
-			escRes, _ := assembledNestedHexRunEscape(p, fullView, decoded, escape, budget)
+			escRes, _ := assembledNestedHexRunEscape(p, fullView, decoded, escape, budget, false)
 			assembledMerge(&result, escRes)
 			if budget.stopped || result.stopped || budget.incomplete {
 				break
