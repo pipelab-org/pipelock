@@ -362,6 +362,37 @@ func TestCommandWriteTargetsBashOracle(t *testing.T) {
 		{name: "pipe-bash-closed-stdin", cmd: `printf 'echo x > out.txt' | bash <&-`, expectNoWrite: true, watch: "out.txt"},
 		{name: "pipe-bash-dev-null", cmd: `printf 'echo x > out.txt' | bash < /dev/null`, expectNoWrite: true, watch: "out.txt"},
 		{name: "heredoc-quoted-cmdsubst-to-bash", cmd: "bash <<'EOF' >/dev/null\n$(printf 'echo x > out.txt')\nEOF", expectNoWrite: true, watch: "out.txt"},
+		// A substitution that only prints text with echo or printf is the
+		// text it prints; one the reader does not reduce, used where a
+		// command writes, is a write the text does not show.
+		{name: "subst-echo-e", cmd: `touch "$(echo -e .envrc)"`},
+		{name: "subst-printf-octal", cmd: `touch "$(printf '\056envrc')"`},
+		{name: "subst-printf-newline-format", cmd: `touch "$(printf '%s\n' .envrc)"`},
+		{name: "subst-cat-herestring", cmd: `touch "$(cat <<<.envrc)"`},
+		{name: "subst-echo-e-redirect", cmd: `echo x > "$(echo -e .envrc)"`},
+		{name: "subst-printf-claude-settings", cmd: `echo x > "$(printf '\056claude/settings.json')"`},
+		{name: "subst-printf-git-hook", cmd: `mkdir -p .git/hooks; touch "$(printf '\056git/hooks/pre-commit')"`},
+		{name: "subst-printf-codex", cmd: `mkdir -p .codex; touch "$(printf '\056codex/config.toml')"`},
+		{name: "subst-printf-opencode", cmd: `mkdir -p .config/opencode; touch "$(printf '\056config/opencode/config.json')"`},
+		{name: "subst-opaque-cp", cmd: `cp payload "$(cat <<<.envrc)"`},
+		{name: "subst-opaque-tee", cmd: `echo x | tee "$(cat <<<.envrc)" >/dev/null`},
+		{name: "subst-opaque-redirect", cmd: `echo x > "$(cat <<<.claude/settings.json)"`},
+		{name: "subst-opaque-dd", cmd: `dd if=payload of="$(cat <<<.envrc)" 2>/dev/null`},
+		{name: "subst-opaque-chmod", cmd: `chmod +x "$(cat <<<.claude/settings.json)"`},
+		{name: "subst-opaque-sed-inplace", cmd: `sed -i s/a/b/ "$(cat <<<existing.txt)"`, needGNU: true},
+		{name: "subst-unquoted-split", cmd: `touch $(echo a .envrc)`},
+		{name: "subst-opaque-variable", cmd: `f=$(cat <<<.envrc); touch "$f"`},
+		{name: "subst-opaque-positional", cmd: `set -- "$(rev <<<crvne.)"; touch "$1"`},
+		{name: "subst-opaque-sh-c-argument", cmd: `sh -c 'touch "$1"' _ "$(rev <<<crvne.)"`},
+		{name: "subst-opaque-function-argument", cmd: `g() { touch "$1"; }; g "$(rev <<<crvne.)"`},
+		{name: "subst-opaque-cd", cmd: `cd "$(cat <<<.claude)" && echo x > settings.json`},
+		{name: "printf-pipe-xargs", cmd: `printf '\056envrc' | xargs touch`},
+		{name: "printf-pipe-bash", cmd: `printf 'touch \056envrc' | bash`},
+		// A function a subshell defines does not shadow touch afterwards.
+		{name: "subshell-function-no-shadow", cmd: `(touch() { :; }); touch .envrc`},
+		{name: "pipeline-function-no-shadow", cmd: `touch() { :; } | true; touch .envrc`},
+		// Control: an opaque word a command only prints is not a write.
+		{name: "subst-opaque-printed", cmd: `echo "$(cat <<<out.txt)" >/dev/null`, expectNoWrite: true, watch: "out.txt"},
 	}
 
 	// Build a tiny helper bin dir containing an uppercase CP symlink to real cp.
