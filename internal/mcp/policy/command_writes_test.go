@@ -1196,6 +1196,70 @@ func TestCommandWriteTargetsSecurityAndReviewFixes(t *testing.T) {
 
 // TestCommandWriteTargetsCoverage exercises the AST walker, word resolution,
 // wrappers, and utility handlers across all supported shell and option forms.
+// TestCommandWriteTargetsBraceBound checks the brace expansion bound. A word
+// within maxCommandBraceExpansions expands to its exact paths. Past the bound
+// its alternatives are not read, so a write to it must report an incomplete
+// check rather than match only its prefix or pass clean.
+func TestCommandWriteTargetsBraceBound(t *testing.T) {
+	t.Run("in bound expands to exact paths", func(t *testing.T) {
+		for _, tc := range []struct {
+			cmd  string
+			want []string
+		}{
+			{`touch {a,b}{c,d}`, []string{"ac", "ad", "bc", "bd"}},
+			{`touch .claude/{x,settings.json}`, []string{".claude/x", ".claude/settings.json"}},
+		} {
+			set := extractCommandWriteTargets([]string{tc.cmd}, false)
+			if !slices.Equal(set.definite, tc.want) || set.opaqueTargets || set.partial {
+				t.Errorf("%q: definite=%v opaque=%v partial=%v, want definite=%v and a complete reading",
+					tc.cmd, set.definite, set.opaqueTargets, set.partial, tc.want)
+			}
+		}
+		set := extractCommandWriteTargets([]string{fmt.Sprintf("touch {1..%d}", maxCommandBraceExpansions)}, false)
+		if len(set.definite) != maxCommandBraceExpansions || set.opaqueTargets {
+			t.Errorf("a sequence at the bound must expand fully: %d definite, opaque=%v", len(set.definite), set.opaqueTargets)
+		}
+	})
+
+	pc := credentialRelocationConfig(t)
+	pc.IncompleteAction = config.ActionBlock
+	var alts []string
+	for i := range maxCommandBraceExpansions {
+		alts = append(alts, fmt.Sprintf("x%d", i))
+	}
+	many := strings.Join(alts, ",")
+	for _, cmd := range []string{
+		fmt.Sprintf("touch {1..%d}", maxCommandBraceExpansions+1),
+		`touch {1..200}`,
+		`touch {a,b}{c,d}{e,f}{g,h}{i,j}{k,l}{m,n}`,
+		"echo x | tee {.envrc," + many + "}",
+		"echo x | tee .claude/settings.js{on," + many + "}",
+		"rm .git/hook{s/pre-commit," + many + "}",
+	} {
+		t.Run("past bound/"+cmd[:min(len(cmd), 48)], func(t *testing.T) {
+			if set := extractCommandWriteTargets([]string{cmd}, false); !set.opaqueTargets {
+				t.Errorf("%q: a write to a word past the brace bound must be opaque: %+v", cmd, set)
+			}
+			assertShellIncompleteCommandRule(t, pc, cmd)
+		})
+	}
+	// A glob inside a brace alternative is still a glob on the combined word.
+	for _, cmd := range []string{
+		`rm .claude/{x,*}`,
+		`rm .claude/{x,s*}`,
+		`echo x | tee .claude/{a,settings.*}`,
+	} {
+		t.Run("glob alternative/"+cmd, func(t *testing.T) { assertShellIncompleteCommandRule(t, pc, cmd) })
+	}
+	// Brace words that are not write targets do not make a call incomplete.
+	for _, cmd := range []string{
+		`for i in {1..200}; do echo "$i"; done`,
+		`echo {1..200}`,
+	} {
+		t.Run("not a target/"+cmd, func(t *testing.T) { assertShellUnmatched(t, pc, cmd) })
+	}
+}
+
 func TestCommandWriteTargetsCoverage(t *testing.T) {
 	pcWarn := credentialRelocationConfig(t)
 	pcStrict := credentialRelocationConfig(t)
@@ -1257,10 +1321,7 @@ func TestCommandWriteTargetsCoverage(t *testing.T) {
 			})
 		}
 
-		// Over-large brace sequence and over-large Cartesian brace expansion fail closed.
 		for _, cmd := range []string{
-			`touch {1..200}`,
-			`touch {a,b}{c,d}{e,f}{g,h}{i,j}{k,l}{m,n}`,
 			`rm @(a|.envrc)`,
 			`echo x > $OUT`,
 			`echo x >&$FD`,

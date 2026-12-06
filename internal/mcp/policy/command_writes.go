@@ -1514,10 +1514,13 @@ func (w *cwWalker) expandBracePart(cur []cwWordVal, be *syntax.BraceExp, depth i
 	if be.Sequence {
 		seq, ok := expandBraceSequence(be.Elems)
 		if !ok {
+			// A sequence past maxCommandBraceExpansions (or one this
+			// reader does not expand) names files the text does not show.
 			w.partial = true
 			for i := range cur {
 				cur[i].val += w.restore(printSyntaxNode(be))
 				cur[i].dynamic = true
+				cur[i].glob = true
 			}
 			return cur
 		}
@@ -1535,9 +1538,13 @@ func (w *cwWalker) expandBracePart(cur []cwWordVal, be *syntax.BraceExp, depth i
 		}
 	}
 	if len(cur)*len(alts) > maxCommandBraceExpansions {
+		// Past the bound the alternatives are not read, so the word stands
+		// for files the text does not show, as an unquoted glob does: a
+		// write to it reports an incomplete check instead of only its prefix.
 		w.partial = true
 		for i := range cur {
 			cur[i].dynamic = true
+			cur[i].glob = true
 		}
 		return cur
 	}
@@ -1547,6 +1554,7 @@ func (w *cwWalker) expandBracePart(cur []cwWordVal, be *syntax.BraceExp, depth i
 			combined := cwWordVal{
 				val:       base.val + alt.val,
 				dynamic:   base.dynamic || alt.dynamic,
+				glob:      base.glob || alt.glob,
 				procSubst: base.procSubst || alt.procSubst,
 			}
 			if len(base.possibleVals) > 0 || len(alt.possibleVals) > 0 {
