@@ -354,9 +354,11 @@ func DrainContext(timeout time.Duration, capacityStopped <-chan struct{}) (conte
 type drainGraceKey struct{}
 
 // receiptTailLimitGraces caps a drain's wait on in-flight receipts at this many
-// grace periods. It stays under the 60 s stop budget of the receipt load
-// harness and systemd's 90 s default, so a drain that cannot finish reports
-// itself before the supervisor kills the process.
+// grace periods after the initial one: 55 s in all with the 5 s default. A
+// joined drain that finishes seals inside the 60 s stop budget of the receipt
+// load harness. One that stalls or hits the cap is incomplete either way; the
+// scanner's own close wait can then add up to 30 s, still under systemd's 90 s
+// default stop timeout.
 const receiptTailLimitGraces = 10
 
 // The timeout is conditional, so Deadline cannot promise a time. Preserve
