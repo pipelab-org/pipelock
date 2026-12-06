@@ -149,10 +149,17 @@ func ApplyReceiptCardPolicy(text string, result TextDLPResult) TextDLPResult {
 func mayContainStrictReceiptCardASCII(text string) bool {
 	digits := 0
 	hasBackslash := false
-	for i := range len(text) {
+	for i := 0; i < len(text); {
 		b := text[i]
 		if b >= utf8.RuneSelf {
-			return true
+			// Malformed UTF-8 bytes and literal U+FFFD normalize to U+FFFD under
+			// ForCardText, which never contributes digits or JSON escape syntax.
+			r, size := utf8.DecodeRuneInString(text[i:])
+			if r != utf8.RuneError {
+				return true
+			}
+			i += size
+			continue
 		}
 		if b >= '0' && b <= '9' {
 			digits++
@@ -162,6 +169,7 @@ func mayContainStrictReceiptCardASCII(text string) bool {
 		} else if b == '\\' {
 			hasBackslash = true
 		}
+		i++
 	}
 	return hasBackslash && strings.Contains(text, `\u`) && receiptCardJSONCandidate(text)
 }

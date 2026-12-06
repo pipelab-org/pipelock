@@ -151,8 +151,8 @@ type assembledPredecodedLane struct {
 	ready       bool
 	data        []byte
 	digitPrefix []uint16
-	dataBuf     [64]byte
-	prefixBuf   [65]uint16
+	dataBuf     [256]byte
+	prefixBuf   [257]uint16
 }
 
 func (l *assembledPredecodedLane) init(text string, codec, phase int) {
@@ -202,16 +202,16 @@ func (l *assembledPredecodedLane) init(text string, codec, phase int) {
 	l.digitPrefix = prefix
 }
 
-func (s *assembledShape) runPredecoded(lane *assembledPredecodedLane, position assembledPosition, cache *assembledGrammarCache) bool {
+func (s *assembledShape) runPredecoded(lane *assembledPredecodedLane, position assembledPosition, cache *assembledGrammarCache) (matched, laneDead bool) {
 	// Fast exact digit floor over the entire decoded lane: if the whole lane has
 	// fewer ASCII digits than s.minDigits, no sub-window can satisfy local.Match.
 	if s.local != nil && s.validate == nil && s.glued == nil && int(lane.digitPrefix[len(lane.data)]) < int(s.minDigits) {
-		return false
+		return false, true
 	}
 	c := &reassemblyCodecs[position.codec]
 	count := (position.symbols - position.phase) * c.width / 8
 	if count <= 0 || count > len(lane.data) {
-		return false
+		return false, false
 	}
 	// Exact classRun over predecoded bytes.
 	required := min(s.minimum, maxReassembledTokenLen)
@@ -224,25 +224,25 @@ func (s *assembledShape) runPredecoded(lane *assembledPredecodedLane, position a
 		consecutive++
 	}
 	if consecutive == 0 {
-		return false
+		return false, false
 	}
 	for p := count; consecutive < required; p++ {
 		if p >= len(lane.data) || !s.members[lane.data[p]] {
-			return false
+			return false, false
 		}
 		consecutive++
 	}
 	// Exact grammarNear over predecoded bytes.
 	if s.local == nil {
-		return true
+		return true, false
 	}
 	window := s.window + utf8.UTFMax
 	lo := max(0, count-window)
 	hi := min(len(lane.data), lo+2*window)
 	if s.validate == nil && s.glued == nil && int(lane.digitPrefix[hi]-lane.digitPrefix[lo]) < int(s.minDigits) {
-		return false
+		return false, false
 	}
-	return cache.receipt.receiptGrammarMatch(s, lane.data[lo:hi])
+	return cache.receipt.receiptGrammarMatch(s, lane.data[lo:hi]), false
 }
 
 // The symbol screen is a conservative bit projection. Confirm a complete

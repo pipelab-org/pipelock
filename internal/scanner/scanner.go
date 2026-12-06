@@ -3404,30 +3404,38 @@ func appendBase32AlphabetDecodes(out []decodedResult, value string, minPrefix in
 		}
 		// Both decoders stop at the first plain invalid byte, with the same
 		// count and error offset, before reading anything after it.
-		value := value[:base32DecodeEnd(value, alphabet.hex, false)]
+		sub := value[:base32DecodeEnd(value, alphabet.hex, false)]
+		hasPad := strings.IndexByte(sub, '=') >= 0
+		hasFF := strings.IndexByte(sub, 0xff) >= 0
 		paddedText := ""
-		decoded, err := alphabet.padded.DecodeString(value)
-		paddedComplete := err == nil
-		switch {
-		case err == nil:
-			if len(decoded) >= max(minPrefix, 1) {
-				paddedText = string(decoded)
+		paddedComplete := false
+		if minPrefix > 0 || hasPad || len(sub)%8 == 0 || strings.IndexByte(sub, '\r') >= 0 || strings.IndexByte(sub, '\n') >= 0 {
+			decoded, err := alphabet.padded.DecodeString(sub)
+			paddedComplete = err == nil
+			switch {
+			case err == nil:
+				if len(decoded) >= max(minPrefix, 1) {
+					paddedText = string(decoded)
+				}
+			case minPrefix > 0:
+				paddedText = recoverKnownValuePrefix(sub, decoded, minPrefix, 8, 5, err, alphabet.padded.DecodeString)
 			}
-		case minPrefix > 0:
-			paddedText = recoverKnownValuePrefix(value, decoded, minPrefix, 8, 5, err, alphabet.padded.DecodeString)
 		}
 		if paddedText != "" {
 			out = append(out, decodedResult{text: paddedText, encoding: encodingBase32})
 		}
-		if paddedComplete && paddedText != "" && strings.IndexByte(value, '=') < 0 && strings.IndexByte(value, 0xff) < 0 {
+		if paddedComplete && paddedText != "" && !hasPad && !hasFF {
 			out = append(out, decodedResult{text: paddedText, encoding: encodingBase32})
 			continue
 		}
+		if minPrefix == 0 && hasPad && !hasFF {
+			continue
+		}
 		rawText := ""
-		decoded, err = alphabet.raw.DecodeString(value)
+		decoded, err := alphabet.raw.DecodeString(sub)
 		switch {
-		case minPrefix > 0 && (err != nil || len(decoded) < alphabet.raw.DecodedLen(len(value))):
-			rawText = recoverKnownValuePrefix(value, decoded, minPrefix, 8, 5, err, alphabet.raw.DecodeString)
+		case minPrefix > 0 && (err != nil || len(decoded) < alphabet.raw.DecodedLen(len(sub))):
+			rawText = recoverKnownValuePrefix(sub, decoded, minPrefix, 8, 5, err, alphabet.raw.DecodeString)
 		case err == nil && len(decoded) >= max(minPrefix, 1):
 			rawText = string(decoded)
 		}
@@ -7224,6 +7232,12 @@ func queryValueDecodedTargets(decoded string) []dlpTarget {
 }
 
 func queryValueDecodedTargetsWithDecodes(decoded string, decodes *decodingMemo) []dlpTarget {
+	if decodes != nil && decodes.minimumDecodedBytes > 0 && !cardDecodeMayFit(decoded, decodes.minimumDecodedBytes) {
+		// decodeHTML below would still record text-view ancestry for decoded on
+		// kind-sensitive plans even when no decode or HTML unescape can fire.
+		decodes.reassemblyDerive(decoded, decoded)
+		return nil
+	}
 	var targets []dlpTarget
 	addDecoded := func(text string) {
 		for _, d := range decodes.decode(text, true) {
@@ -7504,11 +7518,13 @@ func urlDLPTargets(parsed *url.URL, decodes *decodingMemo) []dlpTarget {
 		onceKey := normalize.QueryUnescapePartial(key)
 		targets = append(targets, dlpTarget{onceKey, dlpViewLabel("url_query_key"), ""})
 		targets = append(targets, queryValueDecodedTargetsWithDecodes(onceKey, decodes)...)
-		if decodedKey != key {
+		if decodedKey != key && key != onceKey {
 			targets = append(targets, queryValueDecodedTargetsWithDecodes(key, decodes)...)
 		}
-		targets = append(targets, dlpTarget{decodedKey, dlpViewLabel("url_query_key"), ""})
-		targets = append(targets, queryValueDecodedTargetsWithDecodes(decodedKey, decodes)...)
+		if decodedKey != onceKey {
+			targets = append(targets, dlpTarget{decodedKey, dlpViewLabel("url_query_key"), ""})
+			targets = append(targets, queryValueDecodedTargetsWithDecodes(decodedKey, decodes)...)
+		}
 		if stripped := stripURLNoise(decodedKey); stripped != decodedKey {
 			targets = append(targets, dlpTarget{stripped, dlpViewLabel("url_noise_stripped"), decodedKey})
 		}
@@ -7518,11 +7534,13 @@ func urlDLPTargets(parsed *url.URL, decodes *decodingMemo) []dlpTarget {
 			targets = append(targets, dlpTarget{once, dlpViewLabel("url_query_value"), ""})
 			targets = append(targets, queryValueDecodedTargetsWithDecodes(once, decodes)...)
 			decoded := IterativeDecode(v)
-			if decoded != v {
+			if decoded != v && v != once {
 				targets = append(targets, queryValueDecodedTargetsWithDecodes(v, decodes)...)
 			}
-			targets = append(targets, dlpTarget{decoded, dlpViewLabel("url_query_value"), ""})
-			targets = append(targets, queryValueDecodedTargetsWithDecodes(decoded, decodes)...)
+			if decoded != once {
+				targets = append(targets, dlpTarget{decoded, dlpViewLabel("url_query_value"), ""})
+				targets = append(targets, queryValueDecodedTargetsWithDecodes(decoded, decodes)...)
+			}
 			if stripped := stripURLNoise(decoded); stripped != decoded {
 				targets = append(targets, dlpTarget{stripped, dlpViewLabel("url_noise_stripped"), decoded})
 			}
