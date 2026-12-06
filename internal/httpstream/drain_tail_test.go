@@ -109,7 +109,7 @@ func TestDrainServerJoinsReceiptTail(t *testing.T) {
 					})
 					if plan.finishAt > 0 {
 						running.Go(func() {
-							time.Sleep(plan.finishAt)
+							<-time.After(plan.finishAt) // virtual time inside synctest
 							close(releases[i])
 						})
 					}
