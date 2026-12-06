@@ -220,17 +220,11 @@ def runs_go_tool(text: str) -> bool:
     if not GO_TOOL_EXEC_RE.search(text) or not GO_TOOL_NAME_RE.search(text):
         return False
     source, code = go_source_views(text)
-    matched_any = False
     for match in EXTERNAL_CALL_RE.finditer(code):
-        matched_any = True
         args = call_arguments(source, match.end())
         index = 1 if match.group(1) == "CommandContext" else 0
-        if not args:
+        if not args or not safe_go_env(args, index):
             return True
-        if not safe_go_env(args, index):
-            return True
-    if not matched_any:
-        return bool(GO_TOOL_EXEC_RE.search(code))
     return False
 
 

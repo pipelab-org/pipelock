@@ -27,6 +27,7 @@ CROSS_TARGETS: tuple[tuple[str, str], ...] = (
 )
 
 SOURCE_EXTENSIONS = frozenset({".go", ".py", ".sh", ".rs", ".ts", ".js"})
+MODULE_FILES = frozenset({"go.mod", "go.sum", "go.work"})
 
 
 def _git(repo: Path, *args: str) -> str:
@@ -70,18 +71,27 @@ def _is_heavy_package(pkg: str) -> bool:
     return False
 
 
+def _owning_dir(rel: str) -> Path | None:
+    """Directory of the Go package a changed path belongs to, if it names one.
+
+    A testdata file belongs to the package above its testdata directory, since
+    that package's tests read it; a .go file elsewhere belongs to its own dir.
+    """
+    path = Path(rel)
+    if "testdata" in path.parts:
+        return Path(*path.parts[: path.parts.index("testdata")])
+    return path.parent if rel.endswith(".go") else None
+
+
 def _existing_go_packages(repo: Path, paths: list[str]) -> list[str]:
     dirs: set[str] = set()
     for rel in paths:
-        if not rel.endswith(".go"):
+        parent = _owning_dir(rel)
+        if parent is None:
             continue
-        parts = Path(rel).parts
-        if "testdata" in parts:
-            continue
-        parent = Path(rel).parent
         abs_dir = repo / parent
         if abs_dir.is_dir() and any(abs_dir.glob("*.go")):
-            pkg = "." if str(parent) == "." else f"./{parent.as_posix()}"
+            pkg = "." if parent == Path() else f"./{parent.as_posix()}"
             dirs.add(pkg)
     return sorted(dirs)
 
@@ -149,6 +159,13 @@ def build_plan(
                     f"`go test -race -count=1 -run '<TestPattern>' {joined}` (and with `-tags enterprise`) "
                     "instead of racing the whole heavy tree."
                 )
+
+    module_files = sorted(p for p in paths if p in MODULE_FILES)
+    if module_files:
+        notes.append(
+            f"Module file(s) changed ({', '.join(module_files)}): no local check maps to them; "
+            "run the affected packages' tests and `go mod tidy` yourself, as CI builds every package."
+        )
 
     shared_ci_changed = any(
         p.startswith(".github/workflows/")

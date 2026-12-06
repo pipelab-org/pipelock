@@ -87,6 +87,32 @@ class PreflightPlanTest(unittest.TestCase):
         self.assertIn("go test compile (enterprise, heavy)", labels)
         self.assertTrue(any("internal/proxy" in note for note in notes))
 
+    def test_untracked_new_package_is_planned(self) -> None:
+        new_dir = self.repo / "internal" / "fresh"
+        new_dir.mkdir()
+        (new_dir / "f.go").write_text("package fresh\n", encoding="utf-8")
+        merge_base, paths = ci_preflight.changed_files(self.repo, self.base)
+        self.assertIn("internal/fresh/f.go", paths)
+        steps, _ = ci_preflight.build_plan(self.repo, merge_base, paths)
+        vet = next(cmd for label, cmd, _ in steps if label == "go vet (OSS)")
+        self.assertEqual(vet, ["go", "vet", "./internal/fresh"])
+
+    def test_testdata_change_plans_owning_package(self) -> None:
+        data = self.repo / "internal" / "small" / "testdata"
+        data.mkdir()
+        (data / "case.json").write_text("{}\n", encoding="utf-8")
+        merge_base, paths = ci_preflight.changed_files(self.repo, self.base)
+        steps, _ = ci_preflight.build_plan(self.repo, merge_base, paths)
+        race = next(cmd for label, cmd, _ in steps if label == "go test -race (OSS)")
+        self.assertEqual(race, ["go", "test", "-race", "-count=1", "./internal/small"])
+
+    def test_module_file_change_is_not_reported_as_fully_checked(self) -> None:
+        (self.repo / "go.sum").write_text("example.invalid/x v1.0.0 h1:abc=\n", encoding="utf-8")
+        merge_base, paths = ci_preflight.changed_files(self.repo, self.base)
+        steps, notes = ci_preflight.build_plan(self.repo, merge_base, paths)
+        self.assertEqual(steps, [])
+        self.assertTrue(any("go.sum" in note and "no local check" in note for note in notes), notes)
+
     def test_workflow_change_plans_script_runner(self) -> None:
         wf_dir = self.repo / ".github" / "workflows"
         wf_dir.mkdir(parents=True)

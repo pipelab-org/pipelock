@@ -1080,6 +1080,46 @@ test "${{ needs.test-replay-go127.result }}" = "success"
         for name in ("security-scan", "govulncheck", "agent-review-contract", "test-replay-go126", "test-replay-go127"):
             self.assertNotIn("queue_tree_tested", self.jobs[name].get("if", ""))
 
+    def test_resolved_range_and_skip_conditions_are_pinned(self):
+        def squash(text):
+            return " ".join(text.split())
+
+        def run_text(name):
+            return "\n".join(step.get("run", "") for step in self.jobs[name]["steps"])
+
+        # lint-policy and config-examples read docs, so only a verified identical
+        # queue tree may skip them; never a documentation-only change.
+        tree_only = (
+            "${{ !cancelled() && needs.security-scan.result == 'success' "
+            "&& (github.event_name == 'push' || needs.changed-files.outputs.queue_tree_tested != 'true') }}"
+        )
+        for name in ("lint-policy", "config-examples"):
+            self.assertEqual(squash(self.jobs[name]["if"]), tree_only, name)
+        self.assertEqual(
+            squash(self.jobs["test-changed-race-go126"]["if"]),
+            "${{ !cancelled() && needs.security-scan.result == 'success' "
+            "&& (github.event_name == 'push' || (needs.changed-files.outputs.docs_only != 'true' "
+            "&& needs.changed-files.outputs.queue_tree_tested != 'true')) }}",
+        )
+        reproducible = next(step for step in self.jobs["config-examples"]["steps"] if step.get("name") == "Reproducible OSS build")
+        self.assertEqual(
+            reproducible["if"],
+            "${{ github.event_name == 'push' || needs.changed-files.outputs.docs_only != 'true' }}",
+        )
+        # Every comparison base comes from the resolved range, never from the
+        # event payload's base or a fresh merge-base against it.
+        for name in ("benchmark-allocations", "benchmark-throughput"):
+            text = run_text(name)
+            adds = [line for line in text.splitlines() if "worktree add" in line]
+            self.assertEqual(len(adds), 1, name)
+            self.assertIn('"$resolved_base"', adds[0], name)
+            self.assertNotIn("BASE_SHA", adds[0], name)
+        changed_race = self.jobs["test-changed-race-go126"]["steps"]
+        self.assertNotIn("git merge-base", run_text("test-changed-race-go126"))
+        measure = next(step for step in changed_race if step.get("name") == "Measure changed tests and check shard budget")
+        self.assertEqual(measure["env"]["BASE_SHA"], "${{ steps.sources.outputs.base }}")
+        self.assertEqual(measure["env"]["HEAD_SHA"], "${{ steps.sources.outputs.head }}")
+
     def test_go127_failure_cannot_red_go126_aggregate(self):
         aggregate_needs = set(self.jobs["test-go126"]["needs"])
         self.assertFalse(
