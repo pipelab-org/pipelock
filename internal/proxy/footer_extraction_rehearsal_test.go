@@ -1002,3 +1002,18 @@ func TestFooterExtractionShortMixedNotice(t *testing.T) {
 		t.Fatalf("unexpected article scan text: %q", s.articleScanText())
 	}
 }
+
+func TestFooterExtractionMixedThenPlainNotice(t *testing.T) {
+	const prose = "<dl><dt>Entrance</dt><dd>West</dd></dl><table><tr><th>Open</th><td>Today</td></tr></table>"
+	const want = "Entrance West Open Today"
+	doc, err := html.Parse(strings.NewReader("<footer><nav>Menu</nav>" + prose + "</footer><footer>" + prose + "</footer><footer>" + prose + "</footer>"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	removed := stripVisibleHTMLPageChrome(doc, false)
+	for _, notices := range [][]string{removed.notices, removed.scanNotices} {
+		if len(notices) != 1 || notices[0] != want {
+			t.Fatalf("got notices %q, want exactly %q", notices, want)
+		}
+	}
+}

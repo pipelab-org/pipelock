@@ -181,7 +181,7 @@ type removedPageChrome struct {
 	headerNavigation []string
 	notices          []string
 	scanNotices      []string
-	seenNotices      map[string]bool
+	seenNotices      map[string]bool // value records whether a plain footer supplied the notice
 }
 
 func stripVisibleHTMLPageChrome(n *html.Node, navigation bool) (removed removedPageChrome) {
@@ -212,15 +212,19 @@ func stripPageLandmarks(n *html.Node, concealed, navigation, inContent bool, rem
 							removed.headerNavigation = append(removed.headerNavigation, strings.Join(strings.Fields(dom.TextContent(child)), " "))
 						}
 						if !navigation {
-							if notice := plainFooterText(child); notice != "" && !removed.seenNotices[notice] {
+							if notice := plainFooterText(child); notice != "" {
 								if removed.seenNotices == nil {
 									removed.seenNotices = make(map[string]bool)
 								}
-								removed.seenNotices[notice] = true
-								removed.scanNotices = append(removed.scanNotices, notice)
-								if !hasVisibleNavigation(child) {
-									removed.notices = append(removed.notices, notice)
+								delivered, scanned := removed.seenNotices[notice]
+								if !scanned {
+									removed.scanNotices = append(removed.scanNotices, notice)
 								}
+								if !delivered && !hasVisibleNavigation(child) {
+									removed.notices = append(removed.notices, notice)
+									delivered = true
+								}
+								removed.seenNotices[notice] = delivered
 							}
 						}
 					}
@@ -263,7 +267,10 @@ func writeFooterProse(text *strings.Builder, n *html.Node) {
 	}
 	block := false
 	switch n.DataAtom {
-	case atom.Footer, atom.Div, atom.P, atom.Section, atom.Article, atom.Address, atom.Br, atom.Blockquote, atom.Li, atom.Ul, atom.Ol, atom.H1, atom.H2, atom.H3, atom.H4, atom.H5, atom.H6:
+	case atom.Footer, atom.Div, atom.P, atom.Section, atom.Article, atom.Address, atom.Br, atom.Blockquote, atom.Li, atom.Ul, atom.Ol, atom.H1, atom.H2, atom.H3, atom.H4, atom.H5, atom.H6,
+		atom.Dl, atom.Dt, atom.Dd, atom.Table, atom.Caption, atom.Thead, atom.Tbody, atom.Tfoot, atom.Tr, atom.Th, atom.Td,
+		atom.Main, atom.Header, atom.Aside, atom.Figure, atom.Figcaption, atom.Pre, atom.Hr, atom.Form, atom.Fieldset, atom.Legend,
+		atom.Details, atom.Summary, atom.Menu:
 		text.WriteByte(' ')
 		block = true
 	case atom.Template, atom.Head:
