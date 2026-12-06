@@ -42,12 +42,42 @@ def _git(repo: Path, *args: str) -> str:
     ).stdout
 
 
+def base_error(base_ref: str) -> str:
+    return (f"cannot resolve base {base_ref!r}; run 'git fetch origin main' "
+            "(or 'git fetch upstream main'), pass --base <ref>, or set PIPELOCK_PREFLIGHT_BASE=<ref>")
+
+
+def check_pushed_ref(repo: Path, base_ref: str, pushed_ref: str) -> bool:
+    """Return True if there is nothing to check; reject unsafe or unknown refs."""
+    if pushed_ref and set(pushed_ref) == {"0"}:
+        print("ci_preflight: remote delete push; nothing to check")
+        return True
+    try:
+        pushed = _git(repo, "rev-parse", "--verify", f"{pushed_ref}^{{commit}}").strip()
+    except subprocess.CalledProcessError as exc:
+        raise ValueError(f"cannot resolve pushed ref {pushed_ref!r}") from exc
+    head = _git(repo, "rev-parse", "--verify", "HEAD^{commit}").strip()
+    if pushed == head:
+        return False
+    try:
+        base = _git(repo, "rev-parse", "--verify", f"{base_ref}^{{commit}}").strip()
+    except subprocess.CalledProcessError as exc:
+        raise ValueError(base_error(base_ref)) from exc
+    result = subprocess.run(["git", "-C", str(repo), "merge-base", "--is-ancestor", pushed, base], capture_output=True)
+    if result.returncode == 0:
+        print(f"ci_preflight: pushed ref {pushed_ref} ({pushed[:10]}) is already contained in {base_ref}; nothing to check")
+        return True
+    if result.returncode != 1:
+        raise ValueError(f"cannot determine whether pushed ref {pushed_ref!r} is contained in {base_ref!r}")
+    raise ValueError(f"pushed ref {pushed_ref} ({pushed[:10]}) does not match checked-out HEAD ({head[:10]}); check out the ref being pushed so preflight validates the pushed commits")
+
+
 def changed_files(repo: Path, base_ref: str) -> tuple[str, list[str]]:
     """Return (merge_base_sha, sorted changed repo-relative paths)."""
     try:
         merge_base = _git(repo, "merge-base", base_ref, "HEAD").strip()
     except subprocess.CalledProcessError as exc:
-        raise ValueError(f"cannot resolve base {base_ref!r}; run 'git fetch origin main' or pass --base <ref>") from exc
+        raise ValueError(base_error(base_ref)) from exc
     if not merge_base:
         raise ValueError(f"cannot resolve merge-base against {base_ref!r}")
     committed = _git(repo, "diff", "--name-only", "--no-renames", "-z", f"{merge_base}..HEAD").split("\0")
@@ -154,7 +184,7 @@ def policy_steps(paths: list[str], added_or_deleted_paths: list[str], untracked_
 def check_required_tools(steps: list[tuple[str, list[str], dict[str, str]]]) -> list[str]:
     extra_tools: dict[str, tuple[str, ...]] = {
         "docs check": ("rg",),
-        "config consumption policy": ("grep",),
+        "config consumption policy": ("grep", "awk"),
         "test stability policy": ("go",),
         "test deadline scaling policy": ("go",),
         "shard load budget (OSS)": ("go",),
@@ -178,19 +208,10 @@ def check_required_tools(steps: list[tuple[str, list[str], dict[str, str]]]) -> 
             interp = cmd[0] if label in ("script unit tests", "changed script unit tests") else pyyaml_interpreter[label]
             pyyaml_by_interp.setdefault(interp, []).append(label)
     errors = []
-    grep_requirement = "GNU grep -P (Linux / CI-parity gate; install GNU grep and place it first on PATH)"
     for tool, labels in needed.items():
         unique_labels = list(dict.fromkeys(labels))
         if not shutil.which(tool):
-            requirement = grep_requirement if tool == "grep" else tool
-            errors.append(f"missing required tool {requirement} for {', '.join(unique_labels)}")
-        elif tool == "grep":
-            try:
-                probe = subprocess.run([tool, "-P", ""], input="", text=True, capture_output=True, timeout=10)
-                if probe.returncode not in (0, 1):
-                    raise ValueError("grep -P unsupported")
-            except (OSError, subprocess.TimeoutExpired, ValueError):
-                errors.append(f"missing required tool {grep_requirement} for {', '.join(unique_labels)}")
+            errors.append(f"missing required tool {tool} for {', '.join(unique_labels)}")
     for py_cmd, labels in pyyaml_by_interp.items():
         if not shutil.which(py_cmd):
             continue
@@ -419,7 +440,7 @@ def build_plan(
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--base", default="origin/main", help="base ref for diff calculation (default: origin/main)")
+    parser.add_argument("--base", default=os.environ.get("PIPELOCK_PREFLIGHT_BASE") or "origin/main", help="base ref for diff calculation (default: PIPELOCK_PREFLIGHT_BASE or origin/main)")
     parser.add_argument("--repo", type=Path, default=ROOT, help="repository root")
     parser.add_argument("--dry-run", action="store_true", help="print planned checks without running them")
     parser.add_argument("--skip-race", action="store_true", help="skip targeted -race test runs")
@@ -427,6 +448,9 @@ def main(argv: list[str] | None = None) -> int:
 
     repo = args.repo.resolve()
     try:
+        pushed_ref = os.environ.get("PRE_COMMIT_TO_REF")
+        if pushed_ref and check_pushed_ref(repo, args.base, pushed_ref):
+            return 0
         merge_base, paths = changed_files(repo, args.base)
     except (ValueError, OSError, subprocess.CalledProcessError) as exc:
         print(f"ci_preflight: {exc}", file=sys.stderr)

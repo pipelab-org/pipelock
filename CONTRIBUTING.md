@@ -8,6 +8,9 @@ Thanks for your interest in making AI agents more secure.
 - [golangci-lint](https://golangci-lint.run/welcome/install/) at the exact version pinned in [CI](.github/workflows/ci.yaml); run `make check-lint-version` to check your installation
 - Python 3 with the hash-pinned dependencies in [`.github/requirements-scripts-test.txt`](.github/requirements-scripts-test.txt), installed with `python3 -m pip install --require-hashes -r .github/requirements-scripts-test.txt` in a virtual environment
 
+- Optional: [ripgrep](https://github.com/BurntSushi/ripgrep) (`rg`) for `make docs-check`
+- Optional: [pre-commit](https://pre-commit.com/) for local Git hooks
+
 `make fmt` uses golangci-lint's bundled gofumpt formatter. You don't need a separate gofumpt installation. The linter version check uses the Python dependencies above.
 
 ## Quick Start
@@ -25,7 +28,7 @@ make build
 ## Development Workflow
 
 1. Fork the repository on GitHub
-2. Clone your fork and create a feature branch
+2. Clone your fork and create a feature branch. Add the upstream remote with `git remote add upstream https://github.com/pipelab-org/pipelock.git && git fetch upstream main`; compare against it with `--base upstream/main` or `PIPELOCK_PREFLIGHT_BASE=upstream/main`.
 3. Make changes with tests
 4. Run the pre-commit checklist (below)
 5. Open a PR against `main`
@@ -38,7 +41,14 @@ Branch naming:
 
 ### Pre-Commit Checklist
 
-Installing the `pre-push` stage runs `python3 scripts/ci_preflight.py` against current `HEAD` relative to `origin/main` (not the pushed ref), plus `go-mod-tidy` when `go.mod` or `go.sum` changes. Because `pre-commit` temporarily stashes unstaged tracked edits while running hooks, run `python3 scripts/ci_preflight.py` directly when you want to check unstaged working-tree edits. The config consumption check is a Linux/CI-parity gate requiring GNU `grep -P`.
+Optionally install the local hooks:
+
+```bash
+pre-commit install
+pre-commit install --hook-type pre-push
+```
+
+The pre-push hook checks `HEAD` against `origin/main` by default and runs `go-mod-tidy` when `go.mod` or `go.sum` changes. Fork contributors can set `PIPELOCK_PREFLIGHT_BASE=upstream/main`. The hook rejects a pushed ref that differs from `HEAD` and has commits ahead of the base; remote deletes and refs already contained in the base are allowed. Because `pre-commit` temporarily stashes unstaged tracked edits while running hooks, run `python3 scripts/ci_preflight.py` directly to check unstaged edits.
 
 Before committing, run `make preflight` (or `python3 scripts/ci_preflight.py --dry-run` to inspect the planned checks) to run diff-aware OSS and enterprise `go vet`, cross-target `go vet`, scoped `golangci-lint`, targeted `-race` tests, and policy checks against `origin/main`. You can also run the individual commands directly in both build modes. How much to run depends on the package.
 

@@ -48,6 +48,74 @@ class PreflightPlanTest(unittest.TestCase):
             text=True,
         ).stdout
 
+    def preflight(self, *args: str, **env: str) -> subprocess.CompletedProcess:
+        environment = os.environ.copy()
+        environment.pop("PRE_COMMIT_TO_REF", None)
+        environment.pop("PIPELOCK_PREFLIGHT_BASE", None)
+        environment.update(env)
+        return subprocess.run([sys.executable, str(ROOT / "scripts/ci_preflight.py"), "--repo", str(self.repo), "--dry-run", *args], capture_output=True, text=True, env=environment)
+
+    def test_pushed_ref_and_base(self) -> None:
+        self._git("checkout", "-b", "feature")
+        (self.repo / "README.md").write_text("changed\n")
+        self._git("commit", "-am", "feature")
+        feature = self._git("rev-parse", "HEAD").strip()
+        self._git("tag", "-a", "matching", "-m", "tag")
+        matching = self.preflight("--base", self.base, PRE_COMMIT_TO_REF="matching")
+        self.assertEqual(matching.returncode, 0, matching.stderr)
+        self.assertIn("changed file(s)", matching.stdout)
+        contained = self.preflight("--base", self.base, PRE_COMMIT_TO_REF=self.base)
+        self.assertEqual(contained.returncode, 0, contained.stderr)
+        self.assertIn("already contained", contained.stdout)
+        self._git("checkout", "main")
+        denied = self.preflight("--base", self.base, PRE_COMMIT_TO_REF="feature")
+        self.assertEqual(denied.returncode, 1)
+        self.assertIn(feature[:10], denied.stderr)
+        self.assertIn(self.base[:10], denied.stderr)
+        self.assertIn("feature", denied.stderr)
+        invalid = self.preflight("--base", "missing", PRE_COMMIT_TO_REF="feature")
+        self.assertEqual(invalid.returncode, 1)
+        self.assertIn("cannot resolve base", invalid.stderr)
+        self.assertIn("PIPELOCK_PREFLIGHT_BASE", invalid.stderr)
+        for zeros in ("0" * 40, "0" * 64):
+            deleted = self.preflight(PRE_COMMIT_TO_REF=zeros)
+            self.assertEqual(deleted.returncode, 0)
+            self.assertIn("remote delete", deleted.stdout)
+        missing = self.preflight("--base", self.base, PRE_COMMIT_TO_REF="not-a-ref")
+        self.assertEqual(missing.returncode, 1)
+        self.assertIn("cannot resolve pushed ref", missing.stderr)
+        env_base = self.preflight(PIPELOCK_PREFLIGHT_BASE=self.base)
+        self.assertEqual(env_base.returncode, 0, env_base.stderr)
+        overridden = self.preflight("--base", self.base, PIPELOCK_PREFLIGHT_BASE="missing")
+        self.assertEqual(overridden.returncode, 0, overridden.stderr)
+        empty = self.preflight(PIPELOCK_PREFLIGHT_BASE="")
+        self.assertIn("origin/main", empty.stderr)
+
+    def test_portable_shell_policies(self) -> None:
+        script = (ROOT / "scripts/check-python-pins.sh").read_text()
+        self.assertNotRegex(script, r"\b(mapfile|readarray)\b")
+        (self.repo / "requirements.txt").write_text("example==1.0 \\\n    --hash=sha256:abc\n")
+        self._git("add", "requirements.txt")
+        run = lambda: subprocess.run(["bash", str(ROOT / "scripts/check-python-pins.sh")], cwd=self.repo, capture_output=True, text=True)
+        self.assertEqual(run().returncode, 0)
+        (self.repo / "requirements.txt").write_text("example>=1.0\n")
+        self.assertNotEqual(run().returncode, 0)
+        bindir = self.repo / "bin"
+        bindir.mkdir()
+        grep = bindir / "grep"
+        grep.write_text('#!/bin/sh\nfor arg do [ "$arg" = "-P" ] && exit 2; done\nexec /usr/bin/grep "$@"\n')
+        grep.chmod(0o755)
+        env = os.environ.copy()
+        env["PATH"] = str(bindir) + os.pathsep + env["PATH"]
+        result = subprocess.run(["bash", "scripts/check-config-consumption.sh"], cwd=ROOT, env=env, capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        schema = ROOT / "internal/config/schema.go"
+        # The script's extraction must agree with independently parsed schema fields.
+        import re
+        expected = sorted(set(re.findall(r'^\t([A-Z][A-Za-z0-9]*)\s+\S+.*yaml:"', schema.read_text(), re.M)))
+        actual = subprocess.check_output(["awk", r'/^\t[A-Z][A-Za-z0-9]*[[:space:]]+[^[:space:]]+.*yaml:"/ { print $1 }', str(schema)], text=True).splitlines()
+        self.assertEqual(expected, sorted(set(actual)))
+
     def test_policy_trigger_matrix(self) -> None:
         cases = {
             "README.md": set(),
@@ -209,6 +277,7 @@ class PreflightPlanTest(unittest.TestCase):
         for label, cmd, missing in [
             ("docs check", ["make", "docs-check"], "rg"),
             ("config consumption policy", ["bash", "scripts/check-config-consumption.sh"], "grep"),
+            ("config consumption policy", ["bash", "scripts/check-config-consumption.sh"], "awk"),
             ("test deadline scaling policy", ["bash", "scripts/check-test-deadline-scaling.sh"], "go"),
             ("shard load budget (OSS)", [sys.executable, "scripts/ci_test_packages.py", "--check-budget"], "go"),
             (
@@ -228,9 +297,9 @@ class PreflightPlanTest(unittest.TestCase):
             patch.object(ci_preflight.shutil, "which", return_value="/bin/true"),
             patch.object(ci_preflight.subprocess, "run") as run,
         ):
-            run.return_value.returncode = 2
             errors = ci_preflight.check_required_tools([("config consumption policy", ["bash", "x"], {})])
-            self.assertTrue(any("grep -P" in e and "PATH" in e and "config consumption policy" in e for e in errors))
+            self.assertEqual(errors, [])
+            run.assert_not_called()
             run.return_value.returncode = 1
             errors = ci_preflight.check_required_tools([("Go matrix policy", ["bash", "x"], {})])
             self.assertTrue(any("PyYAML" in e and "Go matrix policy" in e for e in errors), errors)

@@ -1,9 +1,9 @@
 # Fast hygiene and file-scoped formatters run at commit. Install pre-push
 # explicitly to run diff-aware CI preflight and module checks. Preflight checks
-# current HEAD against origin/main (not the pushed ref); pre-commit temporarily
-# stashes unstaged tracked edits during hooks, so run python3
-# scripts/ci_preflight.py directly to check unstaged edits. Exits immediately
-# when the diff is empty.
+# HEAD against PIPELOCK_PREFLIGHT_BASE (default origin/main). It rejects other
+# pushed refs with changes ahead of the base, but allows remote deletes and refs
+# already contained in the base. Pre-commit temporarily stashes unstaged tracked
+# edits; run python3 scripts/ci_preflight.py directly to check those edits.
 default_stages: [pre-commit]
 
 repos:
