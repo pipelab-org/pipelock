@@ -165,6 +165,7 @@ type responseDecodeStepOptions struct {
 	additionalInjection    bool
 	includeMatchingUnicode bool
 	recoverQP              bool
+	withSpans              bool
 }
 
 type responseDecodeStepOutcome struct {
@@ -186,35 +187,61 @@ func expandResponseDecodeStep(ctx context.Context, text string, options response
 	var outcome responseDecodeStepOutcome
 	if options.additionalInjection {
 		var complete bool
-		views, complete = additionalInjectionViews(text, options.applied)
+		views, complete = additionalInjectionViewsWithSpans(text, options.applied, options.withSpans)
 		outcome.Truncated = !complete
 	}
 	firstLegacy := len(views)
 	legacyTruncated := false
 	used := 0
 	seen := map[string]struct{}{text: {}}
-	add := func(decoded string) {
-		if _, exists := seen[decoded]; decoded == "" || exists {
+	add := func(view injectionDecodeView) {
+		if _, exists := seen[view.text]; view.text == "" || exists {
 			return
 		}
-		if len(views)-firstLegacy >= maxDecodeCandidates || len(decoded) > maxDecodeTotalBytes-used {
+		if len(views)-firstLegacy >= maxDecodeCandidates || len(view.text) > maxDecodeTotalBytes-used {
 			legacyTruncated = true
 			return
 		}
-		seen[decoded] = struct{}{}
-		used += len(decoded)
-		views = append(views, injectionDecodeView{text: decoded})
+		seen[view.text] = struct{}{}
+		used += len(view.text)
+		views = append(views, view)
 	}
 	var decoder responseCarrierDecoder
 	outcome.Malformed = decoder.visitBase64HexCarriers(text, printableResponseCarrierText, func() bool { return !legacyTruncated }, func(carrier responseDecodedCarrier) bool {
-		add(carrier.text)
+		add(injectionDecodeView{
+			text:        carrier.text,
+			stepKind:    injectionStepExtract,
+			sourceStart: carrier.source.start,
+			sourceEnd:   carrier.source.end,
+		})
 		return true
 	})
 	for _, view := range textEncodingViewsMode(text, options.recoverQP) {
-		add(view.text)
+		stepKind := injectionStepExtract
+		if view.encoding == encodingQuotedPrintable && view.sourceRange.start == 0 && view.sourceRange.end == len(text) {
+			stepKind = injectionStepQuotedPrintable
+		}
+		add(injectionDecodeView{
+			text:        view.text,
+			stepKind:    stepKind,
+			sourceStart: view.sourceRange.start,
+			sourceEnd:   view.sourceRange.end,
+		})
 	}
-	if decoded, ok := responseDecodeTagView(text); ok {
-		add(decoded)
+	if options.withSpans {
+		if decoded, spans := decodeTagsWithSpans(text); decoded != text {
+			add(injectionDecodeView{
+				text:     decoded,
+				stepKind: injectionStepUnicodeTags,
+				spans:    spans,
+				hasSpans: true,
+			})
+		}
+	} else if decoded, ok := responseDecodeTagView(text); ok {
+		add(injectionDecodeView{
+			text:     decoded,
+			stepKind: injectionStepUnicodeTags,
+		})
 	}
 	if options.includeMatchingUnicode {
 		normalized := normalize.ForMatching(text)

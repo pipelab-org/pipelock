@@ -102,32 +102,72 @@ func (b *injectionNestBuilder) copyFrom(parent injectionNesting, start, end int)
 	}
 }
 
-// deriveInjectionNesting assigns levels to a transform's output. The
-// alignment checks every retained byte for equality with the parent. A
-// replacement is one level deeper than the parent bytes it replaced. A
-// deletion can join bytes on either side into a new escape, so both
-// neighbors are raised one level past the deleted bytes, and an insertion
-// consumes its neighbors. Without an alignment the whole output is one level
-// deeper than the parent's deepest byte, as the lineage cap would count it.
-func deriveInjectionNesting(parent string, nesting injectionNesting, child string) injectionNesting {
-	edits, _, ok := responseDeltaEditsWithin(parent, child, len(parent)+len(child)+1)
-	if !ok {
-		return uniformInjectionNesting(len(child), nesting.level+1)
+// validInjectionDecodeSpans verifies that spans are sorted, non-overlapping,
+// in bounds, and preserve 1-to-1 unchanged byte gaps between parent and child.
+func validInjectionDecodeSpans(parentLen, childLen int, spans []injectionDecodeSpan) bool {
+	prevSrc, prevView := 0, 0
+	for _, span := range spans {
+		if span.sourceStart < prevSrc || span.sourceEnd < span.sourceStart || span.sourceEnd > parentLen {
+			return false
+		}
+		if span.viewStart < prevView || span.viewEnd < span.viewStart || span.viewEnd > childLen {
+			return false
+		}
+		if span.sourceStart-prevSrc != span.viewStart-prevView {
+			return false
+		}
+		prevSrc, prevView = span.sourceEnd, span.viewEnd
+	}
+	return parentLen-prevSrc == childLen-prevView
+}
+
+// deriveInjectionNestingForView assigns per-byte nesting levels to view from
+// its parent using exact decoder spans or extracted source ranges. Whenever
+// exact spans are unavailable or fail validation, the whole output falls back
+// conservatively to one level deeper than the parent's deepest byte.
+func deriveInjectionNestingForView(parent string, nesting injectionNesting, view injectionDecodeView) injectionNesting {
+	if view.stepKind == injectionStepExtract {
+		return deriveInjectionNestingFromExtract(len(parent), nesting, len(view.text), view.sourceStart, view.sourceEnd)
+	}
+	if view.hasSpans {
+		return deriveInjectionNestingFromSpans(len(parent), nesting, len(view.text), view.spans, true)
+	}
+	spans, ok := decodeStepSpans(view.stepKind, parent, view.text)
+	return deriveInjectionNestingFromSpans(len(parent), nesting, len(view.text), spans, ok)
+}
+
+func deriveInjectionNestingFromExtract(parentLen int, nesting injectionNesting, childLen, sourceStart, sourceEnd int) injectionNesting {
+	if sourceStart < 0 || sourceEnd <= sourceStart || sourceEnd > parentLen {
+		return uniformInjectionNesting(childLen, nesting.level+1)
+	}
+	return uniformInjectionNesting(childLen, nesting.deepest(sourceStart, sourceEnd)+1)
+}
+
+// deriveInjectionNestingFromSpans assigns levels from exact decoder spans. A
+// replacement is one level deeper than the deepest parent byte it consumed. A
+// pure deletion can join bytes on either side into a new escape, so its level
+// accounts for both deleted and neighboring parent bytes and raises both
+// neighboring view bytes. An insertion likewise consumes its neighbors. If
+// exact spans are unavailable or invalid, the whole output is one level deeper
+// than the parent's deepest byte, matching the lineage cap.
+func deriveInjectionNestingFromSpans(parentLen int, nesting injectionNesting, childLen int, spans []injectionDecodeSpan, ok bool) injectionNesting {
+	if !ok || len(spans) == 0 || !validInjectionDecodeSpans(parentLen, childLen, spans) {
+		return uniformInjectionNesting(childLen, nesting.level+1)
 	}
 	var b injectionNestBuilder
 	var seams []injectionNestRange
 	source := 0
-	for _, edit := range edits {
-		b.copyFrom(nesting, source, edit.sourceStart)
-		start, end := edit.sourceStart, edit.sourceEnd
-		if start == end {
-			start, end = max(0, start-1), min(len(parent), end+1)
+	for _, span := range spans {
+		b.copyFrom(nesting, source, span.sourceStart)
+		start, end := span.sourceStart, span.sourceEnd
+		if start == end || span.viewStart == span.viewEnd {
+			start, end = max(0, start-1), min(parentLen, end+1)
 		}
 		level := nesting.deepest(start, end) + 1
-		if edit.viewEnd > edit.viewStart {
-			b.add(edit.viewEnd, level)
+		if span.viewEnd > span.viewStart {
+			b.add(span.viewEnd, level)
 		} else {
-			seam := injectionNestRange{start: max(0, edit.viewStart-1), end: min(len(child), edit.viewStart+1), level: level}
+			seam := injectionNestRange{start: max(0, span.viewStart-1), end: min(childLen, span.viewStart+1), level: level}
 			if last := len(seams) - 1; last >= 0 && seam.start < seams[last].end {
 				seams[last].end = max(seams[last].end, seam.end)
 				seams[last].level = max(seams[last].level, seam.level)
@@ -135,10 +175,10 @@ func deriveInjectionNesting(parent string, nesting injectionNesting, child strin
 				seams = append(seams, seam)
 			}
 		}
-		source = edit.sourceEnd
+		source = span.sourceEnd
 	}
-	b.copyFrom(nesting, source, len(parent))
-	return finishInjectionNesting(raiseInjectionNesting(b.runs, seams), len(child))
+	b.copyFrom(nesting, source, parentLen)
+	return finishInjectionNesting(raiseInjectionNesting(b.runs, seams), childLen)
 }
 
 // raiseInjectionNesting lifts sorted, disjoint ranges to at least their level.

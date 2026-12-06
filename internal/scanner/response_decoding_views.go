@@ -6,11 +6,7 @@ package scanner
 import (
 	"context"
 	"encoding/base64"
-	"errors"
-	"io"
 	"strings"
-
-	"golang.org/x/net/html"
 
 	"github.com/luckyPipewrench/pipelock/internal/config"
 	"github.com/luckyPipewrench/pipelock/internal/normalize"
@@ -50,9 +46,14 @@ type injectionDecodeView struct {
 	// applied lists transforms already run on this lineage. HTML extraction
 	// is one tokenizer pass over a payload: running it again treats the
 	// extracted text as markup and never reaches a fixed point.
-	applied string
-	depth   int
-	proof   responseDeltaProof
+	applied     string
+	depth       int
+	stepKind    injectionDecodeStepKind
+	sourceStart int
+	sourceEnd   int
+	spans       []injectionDecodeSpan
+	hasSpans    bool
+	proof       responseDeltaProof
 }
 
 // coveredByLegacyPass reports whether the historical depth-first pass already
@@ -271,14 +272,14 @@ func (w *injectionWalk) expand(ctx context.Context, start int, extended bool) (b
 			}
 			continue
 		}
-		// The walk owns cancellation checks at its existing queue boundaries.
-		views, outcome := expandResponseDecodeStep(context.Background(), parent.text, responseDecodeStepOptions{
-			applied: parent.applied, additionalInjection: true, recoverQP: true,
-		})
-		w.incomplete = w.incomplete || outcome.Truncated
 		// A lineage within the cap needs no byte levels: no byte can be
 		// deeper than its lineage.
 		nested := extended && parent.depth >= responseDecodeMaxDepth
+		// The walk owns cancellation checks at its existing queue boundaries.
+		views, outcome := expandResponseDecodeStep(context.Background(), parent.text, responseDecodeStepOptions{
+			applied: parent.applied, additionalInjection: true, recoverQP: true, withSpans: nested,
+		})
+		w.incomplete = w.incomplete || outcome.Truncated
 		var parentNesting injectionNesting
 		if nested && len(views) != 0 {
 			parentNesting = w.queue.nesting(head)
@@ -317,7 +318,7 @@ func (w *injectionWalk) admit(head int, parent injectionDecodeView, nested bool,
 	level := parent.depth + 1
 	var nesting injectionNesting
 	if nested {
-		nesting = deriveInjectionNesting(parent.text, parentNesting, view.text)
+		nesting = deriveInjectionNestingForView(parent.text, parentNesting, view)
 		level = nesting.level
 	}
 	// A leftover shorter than an encoded segment cannot hold a phrase.
@@ -544,41 +545,96 @@ func asciiLetter(c byte) bool {
 }
 
 func additionalInjectionViews(text, applied string) ([]injectionDecodeView, bool) {
+	return additionalInjectionViewsWithSpans(text, applied, false)
+}
+
+func additionalInjectionViewsWithSpans(text, applied string, withSpans bool) ([]injectionDecodeView, bool) {
 	var views []injectionDecodeView
 	complete := true
 	if !hasAdditionalInjectionEncoding(text) && !strings.Contains(text, "<") {
 		return nil, true
 	}
-	if decoded := normalize.DecodeJSONUnicodeEscapes(text); decoded != text {
-		views = append(views, injectionDecodeView{text: decoded, label: "json_unicode_decoded"})
+	if withSpans {
+		if decoded, spans := decodeJSONUnicodeEscapesWithSpans(text); decoded != text {
+			views = append(views, injectionDecodeView{
+				text: decoded, label: "json_unicode_decoded",
+				stepKind: injectionStepJSONUnicode, spans: spans, hasSpans: true,
+			})
+		}
+	} else if decoded := normalize.DecodeJSONUnicodeEscapes(text); decoded != text {
+		views = append(views, injectionDecodeView{
+			text: decoded, label: "json_unicode_decoded",
+			stepKind: injectionStepJSONUnicode,
+		})
 	}
-	if decoded := injectionUTF7View(text); decoded != text {
-		views = append(views, injectionDecodeView{text: decoded, label: "utf7_shifted_decoded"})
+	if decoded, spans := injectionUTF7ViewWithSpans(text, withSpans); decoded != text {
+		views = append(views, injectionDecodeView{
+			text: decoded, label: "utf7_shifted_decoded",
+			stepKind: injectionStepUTF7, spans: spans, hasSpans: withSpans,
+		})
 	}
 	if strings.Contains(text, "&") {
-		decoded, converged := decodeHTMLEntitiesChecked(text)
+		var decoded string
+		var spans []injectionDecodeSpan
+		var converged bool
+		if withSpans {
+			decoded, spans, converged = decodeHTMLEntitiesWithSpans(text)
+		} else {
+			decoded, converged = decodeHTMLEntitiesChecked(text)
+		}
 		complete = complete && converged
 		if decoded != text {
-			views = append(views, injectionDecodeView{text: decoded, label: "html_entity_decoded"})
+			views = append(views, injectionDecodeView{
+				text: decoded, label: "html_entity_decoded",
+				stepKind: injectionStepHTMLEntity, spans: spans, hasSpans: withSpans,
+			})
 		}
 	}
 	if strings.Contains(text, "%") {
-		form, percent := urlComponentDecodes(text)
-		if form != "" {
-			views = append(views, injectionDecodeView{text: form, label: "url_decoded"})
-			complete = complete && normalize.QueryUnescapePartial(form) == form
-		}
-		if percent != "" {
-			views = append(views, injectionDecodeView{text: percent, label: "percent_decoded"})
-			complete = complete && normalize.PercentUnescapePartial(percent) == percent
+		if withSpans {
+			form, formSpans := iterativeDecodeWithSpans(text, true)
+			if form != text {
+				views = append(views, injectionDecodeView{
+					text: form, label: "url_decoded",
+					stepKind: injectionStepURLForm, spans: formSpans, hasSpans: true,
+				})
+				complete = complete && normalize.QueryUnescapePartial(form) == form
+			}
+			percent, percentSpans := iterativeDecodeWithSpans(text, false)
+			if percent != text && percent != form {
+				views = append(views, injectionDecodeView{
+					text: percent, label: "percent_decoded",
+					stepKind: injectionStepPercent, spans: percentSpans, hasSpans: true,
+				})
+				complete = complete && normalize.PercentUnescapePartial(percent) == percent
+			}
+		} else {
+			form, percent := urlComponentDecodes(text)
+			if form != "" {
+				views = append(views, injectionDecodeView{
+					text: form, label: "url_decoded",
+					stepKind: injectionStepURLForm,
+				})
+				complete = complete && normalize.QueryUnescapePartial(form) == form
+			}
+			if percent != "" {
+				views = append(views, injectionDecodeView{
+					text: percent, label: "percent_decoded",
+					stepKind: injectionStepPercent,
+				})
+				complete = complete && normalize.PercentUnescapePartial(percent) == percent
+			}
 		}
 	}
 	// One extraction per lineage. A second pass parses the extracted text as
 	// markup, so ordinary "<" and "+" keep producing new views until the depth cap.
 	if strings.Contains(text, "<") && !strings.Contains(applied, injectionHTMLTextLabel) {
-		decoded := injectionHTMLText(text)
+		decoded, spans, spansOK := injectionHTMLTextWithSpans(text, withSpans)
 		if decoded != text {
-			views = append(views, injectionDecodeView{text: decoded, label: injectionHTMLTextLabel})
+			views = append(views, injectionDecodeView{
+				text: decoded, label: injectionHTMLTextLabel,
+				stepKind: injectionStepHTMLText, spans: spans, hasSpans: withSpans && spansOK,
+			})
 		}
 	}
 	return views, complete
@@ -590,40 +646,8 @@ func additionalInjectionViews(text, applied string) ([]injectionDecodeView, bool
 // matching the element names fetch conceals. template and textarea stay.
 // The raw view is always scanned first.
 func injectionHTMLText(text string) string {
-	z := html.NewTokenizer(strings.NewReader(text))
-	var out strings.Builder
-	raw := ""
-	for {
-		switch z.Next() {
-		case html.TextToken:
-			if raw == "" {
-				out.Write(z.Text())
-			}
-		case html.StartTagToken, html.SelfClosingTagToken:
-			if raw != "" {
-				continue
-			}
-			name, _ := z.TagName()
-			if injectionHTMLConcealedElement(name) {
-				// The tokenizer keeps a raw element open until its end tag,
-				// including when the start tag was marked self-closing.
-				raw = string(name)
-			}
-		case html.EndTagToken:
-			if raw == "" {
-				continue
-			}
-			name, _ := z.TagName()
-			if string(name) == raw {
-				raw = ""
-			}
-		case html.ErrorToken:
-			if !errors.Is(z.Err(), io.EOF) {
-				return text
-			}
-			return out.String()
-		}
-	}
+	decoded, _, _ := injectionHTMLTextWithSpans(text, false)
+	return decoded
 }
 
 func injectionHTMLConcealedElement(name []byte) bool {
@@ -639,34 +663,8 @@ func injectionHTMLConcealedElement(name []byte) bool {
 // sequence. The existing UTF-16 body decoder receives an explicit big-endian BOM so it
 // cannot infer little-endian ASCII from non-ASCII UTF-7 code units.
 func injectionUTF7View(text string) string {
-	if !strings.Contains(text, "+") {
-		return text
-	}
-	var out strings.Builder
-	changed := false
-	for i := 0; i < len(text); {
-		if text[i] != '+' {
-			next := strings.IndexByte(text[i:], '+')
-			if next < 0 {
-				out.WriteString(text[i:])
-				break
-			}
-			out.WriteString(text[i : i+next])
-			i += next
-		}
-		decoded, consumed, ok := utf7ShiftAt(text[i:])
-		if ok {
-			out.WriteString(decoded)
-			changed = true
-		} else {
-			out.WriteString(text[i : i+consumed])
-		}
-		i += consumed
-	}
-	if !changed {
-		return text
-	}
-	return out.String()
+	decoded, _ := injectionUTF7ViewWithSpans(text, false)
+	return decoded
 }
 
 // utf7ShiftAt parses one RFC 2152 shifted sequence at the start of rest.

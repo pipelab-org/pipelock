@@ -276,6 +276,8 @@ func (q *injectionDecodeQueue) add(stored storedInjectionView, view injectionDec
 		packed[digest] = append(packed[digest], len(q.views))
 		view.text = ""
 	}
+	view.spans = nil
+	view.hasSpans = false
 	stored.injectionDecodeView = view
 	q.views = append(q.views, stored)
 }
@@ -287,7 +289,7 @@ func (q *injectionDecodeQueue) nesting(index int) injectionNesting {
 	if !stored.nestReady {
 		lineage := stored.lineage
 		parent := q.nesting(lineage)
-		nesting := deriveInjectionNesting(q.decodeView(lineage).text, parent, q.decodeView(index).text)
+		nesting := deriveInjectionNestingForView(q.decodeView(lineage).text, parent, q.decodeView(index))
 		stored = &q.views[index]
 		stored.nesting, stored.nestReady = nesting, true
 	}
