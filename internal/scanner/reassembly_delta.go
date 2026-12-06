@@ -88,7 +88,9 @@ func (a *assembledPlan) computeCueMargins() {
 			maxShapeReach = max(maxShapeReach, reachSyms)
 		}
 		shapeMargin := 2 * maxShapeReach
-		finiteMargin := assembledBytesToSymbols(maxFiniteBytes+2*utf8.UTFMax, c.width) + maxNeedle
+		// Cover two leading runes for relaxSingleGluedBoundary plus one
+		// trailing rune for a right word boundary.
+		finiteMargin := assembledBytesToSymbols(maxFiniteBytes+3*utf8.UTFMax, c.width) + maxNeedle
 		a.cueMargin[codec] = max(litMargin, shapeMargin, finiteMargin) + 2*c.quantum
 	}
 }

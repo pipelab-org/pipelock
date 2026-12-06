@@ -498,11 +498,10 @@ func (s *assembledScan) searchLane(codec, phase, id int) {
 		s.lanes[codec][phase] = lane
 	}
 	pattern := s.p.assembled.terminalPattern(id, s.p.patterns[id])
-	if maxB := s.p.assembled.patternMaxBytes[id]; maxB < 0 || maxB > maxReassembledTokenLen {
+	if s.p.assembled.patternHasUnboundedSpan(id, pattern) {
 		s.budget.recheckMask |= 1 << uint(codec)
 	}
 	if pattern.keywords != nil {
-		s.budget.recheckMask |= 1 << uint(codec)
 		s.budget.keywordAdmitted = true
 	}
 	if !pattern.admitsView(lane.view) {
@@ -788,4 +787,15 @@ func (a *assembledPlan) terminalPattern(id int, original *compiledPattern) *comp
 		return &copyPattern
 	}
 	return original
+}
+
+// patternHasUnboundedSpan reports whether searchLane can match or reject a
+// candidate based on bytes beyond patternMaxBytes[id]: unbounded or over-cap
+// regexes, cardPrefixRetry (carddlp.Visit spans unbounded separator runs and
+// punctuation probes), validateAt (inspects the full lane view), and keywords
+// (inspect surrounding and ancestor context windows).
+func (a *assembledPlan) patternHasUnboundedSpan(id int, pattern *compiledPattern) bool {
+	maxB := a.patternMaxBytes[id]
+	return maxB < 0 || maxB > maxReassembledTokenLen ||
+		pattern.cardPrefixRetry || pattern.validateAt != nil || pattern.keywords != nil
 }

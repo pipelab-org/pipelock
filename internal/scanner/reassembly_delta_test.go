@@ -1239,3 +1239,273 @@ func TestReassemblyDelta_RegistryEvictionAndEdgePaths(t *testing.T) {
 		}
 	})
 }
+
+// cardPrefixRetry runs carddlp.Visit over the full decoded lane and can match a
+// card whose digit groups span an unbounded run of spaces or dashes. Even when
+// the shipped card regex has a finite patternMaxBytes bound, a base that entered
+// searchLane for cardPrefixRetry must mark recheckMask so a later nested-hex
+// variant differing only after a long separator run still runs the full layer.
+func TestReassemblyDelta_CardAcrossLongSeparatorRunAfterEdit(t *testing.T) {
+	cfg := config.Defaults()
+	cfg.Internal = nil
+	cfg.DLP.ScanEnv = false
+	sc := MustNew(cfg)
+	t.Cleanup(sc.Close)
+	p := sc.reassemblyPlan
+
+	publicPAN := "4242" + " 4242" + " 4242" + " 4242"
+	leadPAN := "4532" + " 0151" + " 1283" + " 036"
+	gap := strings.Repeat(" ", 1500)
+	filler := strings.Repeat("ghij klmn opqr ", 150)
+
+	encoders := map[string]func([]byte) string{
+		"base64": base64.StdEncoding.EncodeToString,
+		"base32": base32.StdEncoding.EncodeToString,
+		"hex":    hex.EncodeToString,
+	}
+
+	hasEnforcingCard := func(findings []TextDLPMatch) bool {
+		for _, f := range findings {
+			if f.PatternName == "Credit Card Number" && !f.IsInformational() {
+				return true
+			}
+		}
+		return false
+	}
+
+	for _, patSet := range []struct {
+		name string
+		set  textDLPPatternSet
+	}{
+		{"all_patterns", textDLPAllPatterns},
+		{"card_only", textDLPCardPatterns},
+	} {
+		for encName, encode := range encoders {
+			for _, shape := range []struct {
+				name      string
+				baseInner string
+				varInner  string
+			}{
+				{
+					name:      "separate_cue_and_spaced_card",
+					baseInner: publicPAN + " " + leadPAN + gap + "7",
+					varInner:  publicPAN + " " + leadPAN + gap + "6",
+				},
+				{
+					name:      "public_prefix_extended_to_19_digit_card",
+					baseInner: publicPAN + gap + "007",
+					varInner:  publicPAN + gap + "006",
+				},
+			} {
+				t.Run(patSet.name+"/"+encName+"/"+shape.name, func(t *testing.T) {
+					wrap := func(inner string) string {
+						plain := filler + " " + encode([]byte(inner)) + " " + filler
+						return hex.EncodeToString([]byte(plain))
+					}
+					baseOuter := wrap(shape.baseInner)
+					varOuter := wrap(shape.varInner)
+
+					fresh := &assembledBudget{patterns: patSet.set, produced: map[assembledIdentity]struct{}{}}
+					want := assembledNestedHexAdmitted(p, varOuter, fresh)
+					if !hasEnforcingCard(want.findings) {
+						t.Fatalf("fresh full inspection missed enforcing card: decision=%s findings=%v", reassemblyDecision(want), matchNames(want.findings))
+					}
+
+					shared := &assembledBudget{patterns: patSet.set, produced: map[assembledIdentity]struct{}{}}
+					baseRes := assembledNestedHexAdmitted(p, baseOuter, shared)
+					if hasEnforcingCard(baseRes.findings) {
+						t.Fatalf("base unexpectedly matched enforcing card: %v", matchNames(baseRes.findings))
+					}
+					if shared.delta == nil || len(shared.delta.nestedBases[patSet.set]) != 1 {
+						t.Fatalf("base was not stored for %s", patSet.name)
+					}
+
+					got := assembledNestedHexAdmitted(p, varOuter, shared)
+					if len(shared.delta.nestedBases[patSet.set]) != 1 {
+						t.Fatalf("variant did not reuse stored base (bases=%d)", len(shared.delta.nestedBases[patSet.set]))
+					}
+					if !hasEnforcingCard(got.findings) {
+						t.Fatalf("delta reuse missed enforcing card across long separator run: decision=%s findings=%v", reassemblyDecision(got), matchNames(got.findings))
+					}
+				})
+			}
+		}
+	}
+
+	// End-to-end nested-hex body: two nearly identical copies where the raw
+	// copy carries a broken trailing digit after a long space run and the
+	// HTML-entity-decoded copy restores the valid Luhn trailing digit.
+	t.Run("end_to_end_nested_hex_body_and_card_view_pair", func(t *testing.T) {
+		innerHex := hex.EncodeToString([]byte(publicPAN + " " + leadPAN + gap + "6"))
+		plain := filler + " " + innerHex + " " + filler
+		outer := hex.EncodeToString([]byte(plain))
+		// Locate the last byte of innerHex ('6' = 0x36) inside plain, then
+		// replace its low outer-hex nibble with a numeric HTML entity: raw text
+		// sees the entity's decimal digits as wrong hex nibbles, while the
+		// HTML-decoded variant restores the exact valid nibble.
+		plainPos := len(filler) + 1 + len(innerHex) - 1
+		outerCut := 2*plainPos + 1
+		body := reassemblyBang(outer[:outerCut]) + fmt.Sprintf("&#%d;", outer[outerCut]) + reassemblyBang(outer[outerCut+1:])
+
+		res := sc.ScanTextForDLP(t.Context(), body)
+		if res.Clean || !hasEnforcingCard(res.Matches) {
+			t.Fatalf("ScanTextForDLP missed nested-hex card across long separator run: clean=%v incomplete=%v matches=%v", res.Clean, res.Incomplete, matchNames(res.Matches))
+		}
+
+		// Paired card-view path (ScanTextForDLPWithCardView).
+		paired := sc.ScanTextForDLPWithCardView(t.Context(), body, body+" 0.5")
+		if paired.Clean || !hasEnforcingCard(paired.Matches) {
+			t.Fatalf("ScanTextForDLPWithCardView missed nested-hex card across long separator run: clean=%v incomplete=%v matches=%v", paired.Clean, paired.Incomplete, matchNames(paired.Matches))
+		}
+	})
+}
+
+// A pattern with validateAt can inspect arbitrary bytes of the decoded lane
+// outside the regex match span (e.g. toolCommandCredentialInURLCandidate's
+// endsStatement/semicolonInURL scans). Even when patternMaxBytes is finite,
+// entering searchLane for such a pattern must set recheckMask.
+func TestReassemblyDelta_ValidateAtUnboundedContextAfterEdit(t *testing.T) {
+	cfg := config.Defaults()
+	cfg.Internal = nil
+	cfg.DLP.ScanEnv = false
+	cfg.DLP.Patterns = []config.DLPPattern{
+		{Name: "Finite ValidateAt Token", Regex: `VATOK[0-9]{8}`, Severity: config.SeverityHigh},
+	}
+	sc := MustNew(cfg)
+	t.Cleanup(sc.Close)
+
+	// Attach a validateAt predicate that walks an unbounded run of spaces after
+	// the finite regex match (mirroring endsStatement in tool_text_env_lookup.go):
+	// it rejects when only spaces precede ';' and accepts otherwise.
+	attached := false
+	for _, pat := range sc.reassemblyPlan.patterns {
+		if pat.name == "Finite ValidateAt Token" {
+			pat.validateAt = func(view string, _, end int) bool {
+				pos := end
+				for pos < len(view) && view[pos] == ' ' {
+					pos++
+				}
+				return pos < len(view) && view[pos] != ';'
+			}
+			attached = true
+		}
+	}
+	if !attached {
+		t.Fatal("failed to locate Finite ValidateAt Token in reassembly plan")
+	}
+
+	gap := strings.Repeat(" ", 1500)
+	filler := strings.Repeat("ghij klmn opqr ", 150)
+	wrap := func(tail string) string {
+		inner := hex.EncodeToString([]byte("VATOK12345678" + gap + tail))
+		plain := filler + " " + inner + " " + filler
+		return hex.EncodeToString([]byte(plain))
+	}
+	baseOuter := wrap(";")
+	varOuter := wrap("X")
+
+	if got := reassemblyDecision(assembledNestedHexAdmitted(sc.reassemblyPlan, varOuter, freshNestedBudget())); got != "DETECT" {
+		t.Fatalf("fresh inspection of validateAt variant = %s, want DETECT", got)
+	}
+	shared := freshNestedBudget()
+	if got := reassemblyDecision(assembledNestedHexAdmitted(sc.reassemblyPlan, baseOuter, shared)); got == "DETECT" {
+		t.Fatalf("base ending in ';' must not match")
+	}
+	if nestedBaseCount(shared) != 1 {
+		t.Fatalf("base was not stored (bases=%d)", nestedBaseCount(shared))
+	}
+	if got := reassemblyDecision(assembledNestedHexAdmitted(sc.reassemblyPlan, varOuter, shared)); got != "DETECT" {
+		t.Fatalf("delta reuse missed finite validateAt match changed after long space run: %s", got)
+	}
+}
+
+// Differential check: nested-hex delta reuse must agree with fresh complete
+// inspection across card patterns (including spaced and public-example PANs),
+// WIF, IBAN, SSN, and standard credential patterns in both all-pattern and
+// card-only pattern sets.
+func TestReassemblyDelta_CardAndBuiltinParity(t *testing.T) {
+	cfg := config.Defaults()
+	cfg.Internal = nil
+	cfg.DLP.ScanEnv = false
+	sc := MustNew(cfg)
+	t.Cleanup(sc.Close)
+	p := sc.reassemblyPlan
+
+	filler := strings.Repeat("ghij klmn opqr ", 160)
+	publicPAN := "4242" + " 4242" + " 4242" + " 4242"
+	validCardPrefix := "4532" + " 0151" + " 1283" + " 036"
+	validSSN := "123" + "-45-" + "6789"
+	validKey := inspectionLimitAWSKey()
+
+	cases := []struct {
+		name      string
+		patSet    textDLPPatternSet
+		baseInner string
+		varInner  string
+	}{
+		{
+			name:      "card_spaced_after_public_cue_all",
+			patSet:    textDLPAllPatterns,
+			baseInner: publicPAN + " " + validCardPrefix + strings.Repeat(" ", 1200) + "7",
+			varInner:  publicPAN + " " + validCardPrefix + strings.Repeat(" ", 1200) + "6",
+		},
+		{
+			name:      "card_spaced_after_public_cue_card_only",
+			patSet:    textDLPCardPatterns,
+			baseInner: publicPAN + " " + validCardPrefix + strings.Repeat("-", 1200) + "7",
+			varInner:  publicPAN + " " + validCardPrefix + strings.Repeat("-", 1200) + "6",
+		},
+		{
+			name:      "card_dash_tail_public_prefix_19",
+			patSet:    textDLPCardPatterns,
+			baseInner: publicPAN + strings.Repeat(" ", 1200) + "007",
+			varInner:  publicPAN + strings.Repeat(" ", 1200) + "006",
+		},
+		{
+			name:      "ssn_revealed_at_edit",
+			patSet:    textDLPAllPatterns,
+			baseInner: "id " + validSSN[:len(validSSN)-1] + "X",
+			varInner:  "id " + validSSN,
+		},
+		{
+			name:      "aws_key_revealed_at_edit",
+			patSet:    textDLPAllPatterns,
+			baseInner: validKey[:len(validKey)-1] + "!",
+			varInner:  validKey,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			for encName, encode := range map[string]func([]byte) string{
+				"hex":    hex.EncodeToString,
+				"base64": base64.StdEncoding.EncodeToString,
+				"base32": base32.StdEncoding.EncodeToString,
+			} {
+				t.Run(encName, func(t *testing.T) {
+					baseOuter := hex.EncodeToString([]byte(filler + " " + encode([]byte(tc.baseInner)) + " " + filler))
+					varOuter := hex.EncodeToString([]byte(filler + " " + encode([]byte(tc.varInner)) + " " + filler))
+
+					want := assembledNestedHexFull(p, varOuter, "", &assembledBudget{
+						patterns: tc.patSet,
+						produced: map[assembledIdentity]struct{}{},
+					}, false)
+					shared := &assembledBudget{
+						patterns: tc.patSet,
+						produced: map[assembledIdentity]struct{}{},
+					}
+					_ = assembledNestedHexAdmitted(p, baseOuter, shared)
+					got := assembledNestedHexAdmitted(p, varOuter, shared)
+					if HasEnforcingMatch(want.findings) != HasEnforcingMatch(got.findings) {
+						t.Fatalf("parity mismatch: full=%v (%v), delta=%v (%v)",
+							HasEnforcingMatch(want.findings), matchNames(want.findings),
+							HasEnforcingMatch(got.findings), matchNames(got.findings))
+					}
+					if !HasEnforcingMatch(got.findings) {
+						t.Fatalf("expected enforcing detection, got %v", matchNames(got.findings))
+					}
+				})
+			}
+		})
+	}
+}
