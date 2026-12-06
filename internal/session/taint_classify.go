@@ -1051,6 +1051,22 @@ func matchPathPattern(target, pattern string) bool {
 			return true
 		}
 	}
+	// A leading "*/" means "at any directory depth". path.Match's "*" stops at
+	// "/", so match the rest of the glob against the path from every directory
+	// boundary: "*/.github/workflows/*" covers "/work/repo/.github/workflows/ci.yml".
+	// The rest keeps ordinary per-segment glob semantics.
+	if rest, ok := strings.CutPrefix(pattern, "*/"); ok && rest != "" {
+		for _, candidate := range candidates {
+			for i := 0; i < len(candidate); i++ {
+				if candidate[i] != '/' {
+					continue
+				}
+				if matched, _ := path.Match(rest, candidate[i+1:]); matched {
+					return true
+				}
+			}
+		}
+	}
 	return false
 }
 

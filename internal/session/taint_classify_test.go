@@ -8,6 +8,7 @@ import (
 	"reflect"
 	"testing"
 
+	"github.com/luckyPipewrench/pipelock/internal/config"
 	"github.com/luckyPipewrench/pipelock/internal/session"
 )
 
@@ -145,6 +146,46 @@ func TestClassifyPathSensitivity_RootRelativePatterns(t *testing.T) {
 	}
 	if got := session.ClassifyPathSensitivity("auth/middleware.go", protected, nil); got != session.SensitivityProtected {
 		t.Fatalf("sensitivity = %v, want protected", got)
+	}
+}
+
+// TestClassifyPathSensitivity_DefaultPatternsMatchAtAnyDepth checks that the
+// shipped "*/..." protected and elevated globs apply wherever the directory or
+// file appears in the path, as agents usually send absolute paths.
+func TestClassifyPathSensitivity_DefaultPatternsMatchAtAnyDepth(t *testing.T) {
+	t.Parallel()
+
+	defaults := config.Defaults().Taint
+	tests := []struct {
+		name string
+		path string
+		want session.ActionSensitivity
+	}{
+		{name: "workflow absolute", path: "/work/widgets/.github/workflows/release.yml", want: session.SensitivityProtected},
+		{name: "workflow relative nested", path: "services/api/.github/workflows/ci.yml", want: session.SensitivityProtected},
+		{name: "workflow windows", path: `C:\work\widgets\.github\workflows\release.yml`, want: session.SensitivityProtected},
+		{name: "auth dir absolute", path: "/work/widgets/src/auth/login.go", want: session.SensitivityProtected},
+		{name: "security dir absolute", path: "/home/dev/repo/internal/security/rules.go", want: session.SensitivityProtected},
+		{name: "env file absolute", path: "/home/dev/repo/.env.production", want: session.SensitivityProtected},
+		{name: "secrets file absolute", path: "/home/dev/repo/deploy/secrets.yaml", want: session.SensitivityProtected},
+		{name: "policy file absolute", path: "/home/dev/repo/pkg/policy.rego", want: session.SensitivityProtected},
+		{name: "sandbox file absolute", path: "/home/dev/repo/pkg/sandbox_linux.go", want: session.SensitivityProtected},
+		{name: "config dir absolute elevated", path: "/home/dev/repo/deploy/config/app.yaml", want: session.SensitivityElevated},
+		{name: "middleware file absolute elevated", path: "/home/dev/repo/src/middleware.ts", want: session.SensitivityElevated},
+		{name: "depth one still protected", path: "repo/auth/login.go", want: session.SensitivityProtected},
+		{name: "ordinary source stays normal", path: "/work/widgets/src/app.go", want: session.SensitivityNormal},
+		{name: "workflows outside .github stays normal", path: "/work/widgets/docs/workflows/guide.md", want: session.SensitivityNormal},
+		{name: "authors file stays normal", path: "/work/widgets/src/authors/list.go", want: session.SensitivityNormal},
+		{name: "file merely containing env stays normal", path: "/work/widgets/src/environment.go", want: session.SensitivityNormal},
+		{name: "nested below auth subdirectory keeps glob segments", path: "/work/widgets/src/auth/oauth/token.go", want: session.SensitivityNormal},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			if got := session.ClassifyPathSensitivity(tt.path, defaults.ProtectedPaths, defaults.ElevatedPaths); got != tt.want {
+				t.Fatalf("ClassifyPathSensitivity(%q) = %v, want %v", tt.path, got, tt.want)
+			}
+		})
 	}
 }
 
