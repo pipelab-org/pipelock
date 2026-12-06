@@ -6,6 +6,7 @@ package policy
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"math"
 	"net/url"
 	"path"
@@ -152,6 +153,12 @@ type cwWordVal struct {
 	// ${x:-default} fallback or a prior variable assignment) so they can still
 	// be surfaced as possible targets when this dynamic word reaches a writer.
 	possibleVals []string
+	// escNext and tickNext mark a word whose last character came from a
+	// letter brace sequence as \ or `, which bash reads again after brace
+	// expansion: \ quotes the character after it (and is removed at the end
+	// of the word), and ` opens a command substitution. The next part of the
+	// word resolves them (see resolvePending).
+	escNext, tickNext bool
 }
 
 func cwWordStrings(words []cwWordVal) []string {
@@ -1564,10 +1571,31 @@ func printSyntaxNode(n syntax.Node) string {
 	return b.String()
 }
 
+// settlePending marks words whose letter sequence left a \ or ` before a
+// part this reader has already unquoted, or before an expansion: what bash
+// reads there is not shown, so the word stands for files the text does not
+// name.
+func settlePending(words []cwWordVal) {
+	for i := range words {
+		if words[i].escNext || words[i].tickNext {
+			words[i].dynamic, words[i].glob = true, true
+			words[i].escNext, words[i].tickNext = false, false
+		}
+	}
+}
+
 // resolveWord walks all nested substitutions in word at the current w.cwd and
 // resolves word into one or more shell words (splitting on unquoted $IFS and
 // expanding bounded unquoted brace expressions).
 func (w *cwWalker) resolveWord(word *syntax.Word, depth int) []cwWordVal {
+	return w.resolveWordIn(word, depth, true)
+}
+
+// resolveWordIn resolves word. whole reports a complete shell word; a brace
+// alternative is not, so a \ or ` a letter sequence leaves at its end is
+// resolved by what follows in the enclosing word, which this call does not
+// see: the word is then marked as one the text does not show.
+func (w *cwWalker) resolveWordIn(word *syntax.Word, depth int, whole bool) []cwWordVal {
 	if word == nil {
 		return nil
 	}
@@ -1596,6 +1624,14 @@ func (w *cwWalker) resolveWord(word *syntax.Word, depth int) []cwWordVal {
 
 	flushGroup := func() {
 		if hasCur {
+			for i := range cur {
+				// At the end of the word bash removes a lone \ and keeps a
+				// lone ` as text.
+				if !whole && (cur[i].escNext || cur[i].tickNext) {
+					cur[i].dynamic, cur[i].glob = true, true
+				}
+				cur[i].escNext, cur[i].tickNext = false, false
+			}
 			groups = append(groups, cur)
 			cur = []cwWordVal{{}}
 			hasCur = false
@@ -1603,14 +1639,29 @@ func (w *cwWalker) resolveWord(word *syntax.Word, depth int) []cwWordVal {
 	}
 
 	for _, part := range word.Parts {
+		if _, isLit := part.(*syntax.Lit); !isLit {
+			settlePending(cur)
+		}
 		switch p := part.(type) {
 		case *syntax.Lit:
-			val, isGlob := unescapeUnquotedLit(p.Value)
-			val = w.restore(val)
-			appendLiteral(val, isGlob, nil)
-			if isGlob {
-				for i := range cur {
-					cur[i].glob = true
+			hasCur = true
+			plain, plainGlob := unescapeUnquotedLit(p.Value)
+			for i := range cur {
+				val, isGlob := plain, plainGlob
+				switch {
+				case cur[i].escNext:
+					// The sequence's \ quotes the first character of this
+					// text, as bash's quote removal reads them together.
+					val, isGlob = unescapeUnquotedLit(`\` + p.Value)
+				case cur[i].tickNext:
+					// An unclosed command substitution: bash reports an
+					// error instead of running the command.
+					cur[i].dynamic, cur[i].glob = true, true
+				}
+				cur[i].escNext, cur[i].tickNext = false, false
+				cur[i].val += w.restore(val)
+				if isGlob {
+					cur[i].dynamic, cur[i].glob = true, true
 				}
 			}
 		case *syntax.SglQuoted:
@@ -1753,11 +1804,22 @@ func (w *cwWalker) expandBracePart(cur []cwWordVal, be *syntax.BraceExp, depth i
 			return cur
 		}
 		for _, s := range seq {
-			alts = append(alts, cwWordVal{val: s})
+			switch s {
+			case `\`:
+				// Removed by quote removal, quoting what follows it.
+				alts = append(alts, cwWordVal{escNext: true})
+			case "`":
+				alts = append(alts, cwWordVal{val: s, tickNext: true})
+			case "[", "]":
+				// Read again as a pattern bracket: the word may glob.
+				alts = append(alts, cwWordVal{val: s, dynamic: true, glob: true})
+			default:
+				alts = append(alts, cwWordVal{val: s})
+			}
 		}
 	} else {
 		for _, elem := range be.Elems {
-			resolved := w.resolveWord(elem, depth)
+			resolved := w.resolveWordIn(elem, depth, false)
 			if len(resolved) == 0 {
 				alts = append(alts, cwWordVal{})
 			} else {
@@ -1784,6 +1846,13 @@ func (w *cwWalker) expandBracePart(cur []cwWordVal, be *syntax.BraceExp, depth i
 				dynamic:   base.dynamic || alt.dynamic,
 				glob:      base.glob || alt.glob,
 				procSubst: base.procSubst || alt.procSubst,
+				escNext:   alt.escNext,
+				tickNext:  alt.tickNext,
+			}
+			if base.escNext || base.tickNext {
+				// A pending \ or ` before an alternative this reader has
+				// already unquoted: what bash reads there is not shown.
+				combined.dynamic, combined.glob = true, true
 			}
 			if len(base.possibleVals) > 0 || len(alt.possibleVals) > 0 {
 				combined.possibleVals = append(append([]string(nil), base.possibleVals...), alt.possibleVals...)
@@ -1794,6 +1863,13 @@ func (w *cwWalker) expandBracePart(cur []cwWordVal, be *syntax.BraceExp, depth i
 	return next
 }
 
+// expandBraceSequence expands a {x..y[..incr]} sequence the way bash does
+// (bash(1), Brace Expansion; braces.c): integers count by the step's
+// magnitude, a step of 0 counts by 1, and when either end is written with
+// a leading zero (0N or -0N) every term is zero-padded to the longer end's
+// width, a minus sign counting toward it. Two single ASCII letters count
+// through the ASCII table, so {A..z} also yields [ \ ] ^ _ and `. ok is false
+// for any other form, or one past maxCommandBraceExpansions terms.
 func expandBraceSequence(elems []*syntax.Word) ([]string, bool) {
 	if len(elems) < 2 || len(elems) > 3 {
 		return nil, false
@@ -1805,27 +1881,32 @@ func expandBraceSequence(elems []*syntax.Word) ([]string, bool) {
 	step := 1
 	if len(elems) == 3 {
 		s, err := strconv.Atoi(elems[2].Lit())
-		if err != nil || s == 0 {
-			return nil, false
-		}
-		// math.MinInt negates to itself, so its magnitude cannot be taken.
-		if s == math.MinInt {
+		// math.MinInt negates to itself, so its magnitude cannot be taken;
+		// bash leaves that sequence unexpanded.
+		if err != nil || s == math.MinInt {
 			return nil, false
 		}
 		if s < 0 {
 			s = -s
 		}
-		step = s
+		if s > 0 {
+			step = s
+		}
 	}
 	if a, errA := strconv.Atoi(startStr); errA == nil {
 		if b, errB := strconv.Atoi(endStr); errB == nil {
+			width := braceZeroWidth(startStr, endStr)
 			dir := step
 			if a > b {
 				dir = -step
 			}
 			var out []string
 			for x := a; ; x += dir {
-				out = append(out, strconv.Itoa(x))
+				if width > 0 {
+					out = append(out, fmt.Sprintf("%0*d", width, x))
+				} else {
+					out = append(out, strconv.Itoa(x))
+				}
 				if len(out) > maxCommandBraceExpansions {
 					return nil, false
 				}
@@ -1838,31 +1919,45 @@ func expandBraceSequence(elems []*syntax.Word) ([]string, bool) {
 			return out, true
 		}
 	}
-	if len(startStr) == 1 && len(endStr) == 1 {
+	if len(startStr) == 1 && len(endStr) == 1 && isASCIILetter(startStr[0]) && isASCIILetter(endStr[0]) {
 		a, b := startStr[0], endStr[0]
-		if (a >= 'a' && a <= 'z' && b >= 'a' && b <= 'z') || (a >= 'A' && a <= 'Z' && b >= 'A' && b <= 'Z') {
-			// A letter range spans at most 'z'-'A', and bash yields only the
-			// start value once the step exceeds the range, so clamping the step
-			// before narrowing it to a rune keeps the expansion exact.
-			lstep := min(step, int('z'-'A')+1)
-			rdir := rune(lstep)
-			if a > b {
-				rdir = -rdir
-			}
-			var out []string
-			for x := rune(a); ; x += rdir {
-				out = append(out, string(x))
-				if len(out) > maxCommandBraceExpansions {
-					return nil, false
-				}
-				if (rdir > 0 && x+rdir > rune(b)) || (rdir < 0 && x+rdir < rune(b)) {
-					break
-				}
-			}
-			return out, true
+		// A letter range spans at most 'z'-'A', and bash yields only the
+		// start value once the step exceeds the range, so clamping the step
+		// before narrowing it to a rune keeps the expansion exact.
+		lstep := min(step, int('z'-'A')+1)
+		rdir := rune(lstep)
+		if a > b {
+			rdir = -rdir
 		}
+		var out []string
+		for x := rune(a); ; x += rdir {
+			out = append(out, string(x))
+			if len(out) > maxCommandBraceExpansions {
+				return nil, false
+			}
+			if (rdir > 0 && x+rdir > rune(b)) || (rdir < 0 && x+rdir < rune(b)) {
+				break
+			}
+		}
+		return out, true
 	}
 	return nil, false
+}
+
+// braceZeroWidth is the width bash pads an integer sequence's terms to: the
+// longer end's length when either end is written 0N or -0N, else 0.
+func braceZeroWidth(start, end string) int {
+	padded := func(s string) bool {
+		return len(s) > 1 && s[0] == '0' || len(s) > 2 && s[0] == '-' && s[1] == '0'
+	}
+	if !padded(start) && !padded(end) {
+		return 0
+	}
+	return max(len(start), len(end))
+}
+
+func isASCIILetter(c byte) bool {
+	return c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z'
 }
 
 func isSimpleParam(pe *syntax.ParamExp, name string) bool {

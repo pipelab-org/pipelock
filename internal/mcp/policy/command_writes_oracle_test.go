@@ -343,6 +343,15 @@ func TestCommandWriteTargetsBashOracle(t *testing.T) {
 		// A here-string or unquoted heredoc expands before the shell reads it.
 		{name: "herestring-cmdsubst-to-bash", cmd: `bash <<< "$(printf 'echo x > out.txt')"`},
 		{name: "heredoc-unquoted-cmdsubst-to-bash", cmd: "bash <<EOF\n$(printf 'echo x > out.txt')\nEOF"},
+		// Brace sequences bash expands in full: mixed-case letters through
+		// the ASCII table, step 0, a \ quoting the next character, zero
+		// padding.
+		{name: "brace-mixed-case-letters", cmd: `touch out{A..z}`},
+		{name: "brace-step-zero", cmd: `touch out{a..c..0}`},
+		{name: "brace-backslash-quotes-next", cmd: `touch out{A..z..3}c`},
+		{name: "brace-backslash-before-escape", cmd: `touch out{A..z..3}\c`},
+		{name: "brace-zero-padding", cmd: `touch out{01..03}`},
+		{name: "brace-negative-padding", cmd: `touch out{-01..1}`},
 		// Controls: standard input closed or empty, and a quoted heredoc
 		// whose substitution runs as a command, not as a redirection.
 		{name: "pipe-bash-closed-stdin", cmd: `printf 'echo x > out.txt' | bash <&-`, expectNoWrite: true, watch: "out.txt"},
