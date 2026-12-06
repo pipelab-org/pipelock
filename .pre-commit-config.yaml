@@ -1,12 +1,12 @@
 # Fast hygiene and file-scoped formatters run at commit. For full multi-ref
 # pre-push enforcement, install scripts/git-pre-push.sh as your Git pre-push
-# hook (pre-commit's own pre-push stage forwards only one ref on multi-ref
-# pushes, so push one ref at a time if using pre-commit alone). Preflight checks
-# HEAD against PIPELOCK_PREFLIGHT_BASE (default origin/main), rejects non-HEAD
-# refs ahead of base plus dirty tracked or untracked Go/module files, and allows
-# remote deletes and refs already contained in the base. Pre-commit temporarily
-# stashes unstaged tracked edits; run python3 scripts/ci_preflight.py directly
-# to check those edits.
+# hook before running `pre-commit install --hook-type pre-push` (pre-commit's
+# own pre-push stage forwards only one ref on multi-ref pushes, so push one ref
+# at a time if using pre-commit alone). Push-time preflight checks HEAD against
+# PIPELOCK_PREFLIGHT_BASE (default origin/main) in a clean temporary worktree
+# snapshot of the pushed commit, rejects non-HEAD or multi-commit pushes ahead
+# of base, and allows remote deletes and refs already contained in the base.
+# Run python3 scripts/ci_preflight.py directly to check uncommitted edits.
 default_stages: [pre-commit]
 
 repos:

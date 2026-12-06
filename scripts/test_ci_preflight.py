@@ -52,6 +52,7 @@ class PreflightPlanTest(unittest.TestCase):
         environment = os.environ.copy()
         environment.pop("PRE_COMMIT_TO_REF", None)
         environment.pop("PRE_COMMIT_LOCAL_BRANCH", None)
+        environment.pop("PRE_COMMIT_RUNNING_LEGACY", None)
         environment.pop("PIPELOCK_PREFLIGHT_BASE", None)
         environment.update(env)
         return environment
@@ -73,32 +74,19 @@ class PreflightPlanTest(unittest.TestCase):
         matching = self.preflight("--base", self.base, PRE_COMMIT_TO_REF="matching")
         self.assertEqual(matching.returncode, 0, matching.stderr)
         self.assertIn("changed file(s)", matching.stdout)
-        # Staged or unstaged tracked edits differing from pushed HEAD must fail closed
-        # so uncommitted repairs cannot mask a broken commit being pushed.
-        (self.repo / "README.md").write_text("staged repair\n", encoding="utf-8")
-        self._git("add", "README.md")
-        staged_dirty = self.preflight("--base", self.base, PRE_COMMIT_TO_REF=feature)
-        self.assertEqual(staged_dirty.returncode, 1)
-        self.assertIn("uncommitted tracked changes", staged_dirty.stderr)
-        self.assertIn("README.md", staged_dirty.stderr)
-        self._git("reset", "--hard", "HEAD")
-        (self.repo / "README.md").write_text("unstaged edit\n", encoding="utf-8")
-        unstaged_dirty = self.preflight("--base", self.base, PRE_COMMIT_TO_REF=feature)
-        self.assertEqual(unstaged_dirty.returncode, 1)
-        self.assertIn("uncommitted tracked changes", unstaged_dirty.stderr)
-        self._git("checkout", "--", "README.md")
-        # Untracked Go/module files can supply missing symbols during local Go checks
-        # without being pushed, so push-ref checks must fail closed on them; non-Go
-        # untracked files are still permitted.
+        # Push-time preflight inspects a clean snapshot of HEAD, so staged, unstaged,
+        # and untracked working-tree files cannot alter the planned checks or block
+        # pushes with unrelated scratch files.
+        (self.repo / "internal" / "small" / "a.go").write_text("package small\n// staged\n", encoding="utf-8")
+        self._git("add", "internal/small/a.go")
         (self.repo / "internal" / "small" / "untracked.go").write_text("package small\n", encoding="utf-8")
-        untracked_go = self.preflight("--base", self.base, PRE_COMMIT_TO_REF=feature)
-        self.assertEqual(untracked_go.returncode, 1)
-        self.assertIn("untracked Go/module file(s)", untracked_go.stderr)
-        self.assertIn("untracked.go", untracked_go.stderr)
-        (self.repo / "internal" / "small" / "untracked.go").unlink()
         (self.repo / "scratch.txt").write_text("notes\n", encoding="utf-8")
-        untracked_non_go = self.preflight("--base", self.base, PRE_COMMIT_TO_REF=feature)
-        self.assertEqual(untracked_non_go.returncode, 0, untracked_non_go.stderr)
+        snap_plan = self.preflight("--base", self.base, PRE_COMMIT_TO_REF=feature)
+        self.assertEqual(snap_plan.returncode, 0, snap_plan.stderr)
+        self.assertIn("1 changed file(s)", snap_plan.stdout)
+        self.assertNotIn("go vet", snap_plan.stdout)
+        self._git("reset", "--hard", "HEAD")
+        (self.repo / "internal" / "small" / "untracked.go").unlink()
         (self.repo / "scratch.txt").unlink()
         contained = self.preflight("--base", self.base, PRE_COMMIT_TO_REF=self.base)
         self.assertEqual(contained.returncode, 0, contained.stderr)
@@ -147,6 +135,7 @@ class PreflightPlanTest(unittest.TestCase):
             remote = Path(remote_tmp) / "origin.git"
             subprocess.run(["git", "init", "--bare", str(remote)], check=True, capture_output=True)
             self._git("remote", "add", "origin", str(remote))
+            self._git("config", "core.hooksPath", str(self.repo / ".git" / "hooks"))
             self._git("push", "-u", "origin", "main")
 
             hook_path = self.repo / ".git" / "hooks" / "pre-push"
@@ -199,47 +188,181 @@ class PreflightPlanTest(unittest.TestCase):
             self.assertIn(sha_b[:10], first_ok_second_bad.stderr)
             self.assertNotIn("refs/heads/branch-b", remote_refs())
 
-            # 3. Untracked .go file while pushing checked-out branch-a must fail closed.
+            # 3. Pushing main (already contained in origin/main) + branch-a (HEAD) + a tag
+            # pointing to the same HEAD commit succeeds because only HEAD is ahead of base,
+            # even when unrelated scratch files sit in the working tree.
             self._git("checkout", "branch-a")
-            untracked = self.repo / "internal" / "small" / "extra.go"
-            untracked.write_text("package small\n", encoding="utf-8")
-            dirty_go_push = git_push("branch-a")
-            self.assertNotEqual(dirty_go_push.returncode, 0, dirty_go_push.stdout + dirty_go_push.stderr)
-            self.assertIn("untracked Go/module file(s)", dirty_go_push.stderr)
-            self.assertNotIn("refs/heads/branch-a", remote_refs())
-            untracked.unlink()
-
-            # 4. Pushing main (already contained in origin/main) + branch-a (HEAD) + a tag
-            # pointing to the same HEAD commit succeeds because only HEAD is ahead of base.
+            scratch = self.repo / "scratch.txt"
+            scratch.write_text("local notes\n", encoding="utf-8")
             self._git("tag", "-a", "tag-a", "-m", "tag for branch-a")
             allowed = git_push("main", "branch-a", "tag-a")
             self.assertEqual(allowed.returncode, 0, allowed.stdout + allowed.stderr)
             refs = remote_refs()
             self.assertIn("refs/heads/branch-a", refs)
             self.assertIn("refs/tags/tag-a", refs)
+            scratch.unlink()
 
-            # 5. Legacy hook mode (PRE_COMMIT_RUNNING_LEGACY=1) still rejects multi-ref pushes
-            # and exits 0 (--refs-only) on a clean single-ref HEAD push without duplicating steps.
-            legacy_multi = subprocess.run(
-                ["bash", str(scripts_dir / "git-pre-push.sh"), "origin", str(remote)],
-                input=f"refs/heads/branch-a {sha_a} refs/heads/branch-a {sha_a}\nrefs/heads/branch-b {sha_b} refs/heads/branch-b {'0' * 40}\n",
-                cwd=self.repo,
-                capture_output=True,
-                text=True,
-                env=self._clean_env(PRE_COMMIT_RUNNING_LEGACY="1"),
+            # 4. Combined pre-push.legacy + pre-commit hook runs planned checks on HEAD
+            # regardless of ref order and does not duplicate checks in pre-commit's hook.
+            counter_file = Path(remote_tmp) / "pin-check-runs.txt"
+            (scripts_dir / "check-python-pins.sh").write_text(
+                f"#!/usr/bin/env bash\nset -euo pipefail\necho run >> '{counter_file}'\n"
+                "grep -q '==' requirements.txt\n",
+                encoding="utf-8",
             )
-            self.assertNotEqual(legacy_multi.returncode, 0)
-            self.assertIn("multi-ref push", legacy_multi.stderr)
-            legacy_single = subprocess.run(
-                ["bash", str(scripts_dir / "git-pre-push.sh"), "origin", str(remote)],
-                input=f"refs/heads/branch-a {sha_a} refs/heads/branch-a {sha_a}\n",
-                cwd=self.repo,
-                capture_output=True,
-                text=True,
-                env=self._clean_env(PRE_COMMIT_RUNNING_LEGACY="1"),
+            (scripts_dir / "check-python-pins.sh").chmod(0o755)
+            self._git("checkout", "main")
+            self._git("add", "scripts/check-python-pins.sh")
+            self._git("commit", "-m", "add sentinel pin check")
+            main_sha = self._git("rev-parse", "HEAD").strip()
+            self._git("push", "--no-verify", "origin", "main")
+
+            self._git("checkout", "-b", "branch-bad", "main")
+            (self.repo / "requirements.txt").write_text("example>=1.0\n", encoding="utf-8")
+            self._git("add", "requirements.txt")
+            self._git("commit", "-m", "unpinned requirements")
+            bad_sha = self._git("rev-parse", "HEAD").strip()
+
+            self._git("checkout", "-b", "branch-good", "main")
+            (self.repo / "requirements.txt").write_text("example==1.0\n", encoding="utf-8")
+            self._git("add", "requirements.txt")
+            self._git("commit", "-m", "pinned requirements")
+            good_sha = self._git("rev-parse", "HEAD").strip()
+
+            driver_code = (
+                "import json, os, subprocess, sys\n"
+                "repo, legacy_stdin, first_ref = sys.argv[1], sys.argv[2], sys.argv[3]\n"
+                "env1 = os.environ.copy()\n"
+                "env1['PRE_COMMIT_RUNNING_LEGACY'] = '1'\n"
+                "r1 = subprocess.run(['bash', os.path.join(repo, 'scripts', 'git-pre-push.sh'), 'origin', 'rem'], "
+                "input=legacy_stdin, cwd=repo, capture_output=True, text=True, env=env1)\n"
+                "env2 = os.environ.copy()\n"
+                "env2['PRE_COMMIT_TO_REF'] = first_ref\n"
+                "r2 = subprocess.run([sys.executable, os.path.join(repo, 'scripts', 'ci_preflight.py')], "
+                "cwd=repo, capture_output=True, text=True, env=env2)\n"
+                "print(json.dumps({'r1': r1.returncode, 'r2': r2.returncode, "
+                "'r1_out': r1.stdout, 'r1_err': r1.stderr, 'r2_out': r2.stdout, 'r2_err': r2.stderr}))\n"
             )
-            self.assertEqual(legacy_single.returncode, 0, legacy_single.stdout + legacy_single.stderr)
-            self.assertNotIn("changed file(s)", legacy_single.stdout)
+            import json as _json
+
+            # 4a. Base-contained main listed BEFORE broken HEAD branch-bad: combined path MUST fail.
+            self._git("checkout", "branch-bad")
+            counter_file.unlink(missing_ok=True)
+            stdin_main_then_bad = (
+                f"refs/heads/main {main_sha} refs/heads/main {main_sha}\n"
+                f"refs/heads/branch-bad {bad_sha} refs/heads/branch-bad {'0' * 40}\n"
+            )
+            res_bad = subprocess.run(
+                [sys.executable, "-c", driver_code, str(self.repo), stdin_main_then_bad, main_sha],
+                capture_output=True, text=True, check=True, env=self._clean_env(),
+            )
+            out_bad = _json.loads(res_bad.stdout)
+            self.assertNotEqual(out_bad["r1"], 0, out_bad)
+            self.assertNotEqual(out_bad["r2"], 0, out_bad)
+            self.assertEqual(len(counter_file.read_text(encoding="utf-8").splitlines()), 1, out_bad)
+
+            # 4b. Base-contained main listed BEFORE valid HEAD branch-good: runs planned check ONCE.
+            self._git("checkout", "branch-good")
+            counter_file.unlink(missing_ok=True)
+            stdin_main_then_good = (
+                f"refs/heads/main {main_sha} refs/heads/main {main_sha}\n"
+                f"refs/heads/branch-good {good_sha} refs/heads/branch-good {'0' * 40}\n"
+            )
+            res_good_order = subprocess.run(
+                [sys.executable, "-c", driver_code, str(self.repo), stdin_main_then_good, main_sha],
+                capture_output=True, text=True, check=True, env=self._clean_env(),
+            )
+            out_good_order = _json.loads(res_good_order.stdout)
+            self.assertEqual(out_good_order["r1"], 0, out_good_order)
+            self.assertEqual(out_good_order["r2"], 0, out_good_order)
+            self.assertIn("skipping duplicate run", out_good_order["r2_out"])
+            self.assertEqual(len(counter_file.read_text(encoding="utf-8").splitlines()), 1, out_good_order)
+
+            # 4c. Single-ref HEAD push in combined mode: runs planned check ONCE, not twice.
+            counter_file.unlink(missing_ok=True)
+            stdin_single = f"refs/heads/branch-good {good_sha} refs/heads/branch-good {'0' * 40}\n"
+            res_single = subprocess.run(
+                [sys.executable, "-c", driver_code, str(self.repo), stdin_single, good_sha],
+                capture_output=True, text=True, check=True, env=self._clean_env(),
+            )
+            out_single = _json.loads(res_single.stdout)
+            self.assertEqual(out_single["r1"], 0, out_single)
+            self.assertEqual(out_single["r2"], 0, out_single)
+            self.assertIn("skipping duplicate run", out_single["r2_out"])
+            self.assertEqual(len(counter_file.read_text(encoding="utf-8").splitlines()), 1, out_single)
+
+            # 4d. Standalone pre-commit (without pre-push.legacy): still runs planned check once.
+            counter_file.unlink(missing_ok=True)
+            res_standalone_pc = subprocess.run(
+                [sys.executable, str(scripts_dir / "ci_preflight.py")],
+                cwd=self.repo, capture_output=True, text=True,
+                env=self._clean_env(PRE_COMMIT_TO_REF=good_sha),
+            )
+            self.assertEqual(res_standalone_pc.returncode, 0, res_standalone_pc.stdout + res_standalone_pc.stderr)
+            self.assertEqual(len(counter_file.read_text(encoding="utf-8").splitlines()), 1)
+
+    def test_push_snapshot_validates_committed_go_inputs(self) -> None:
+        """Prove push-time Go checks run against a clean commit snapshot (no untracked embed/Go or staged fixes)."""
+        if not shutil.which("go"):
+            self.skipTest("go toolchain required")
+        (self.repo / "go.mod").write_text("module example.invalid/preflighttest\n\ngo 1.24\n", encoding="utf-8")
+        self._git("add", "go.mod")
+        self._git("commit", "-m", "add go.mod")
+        base_sha = self._git("rev-parse", "HEAD").strip()
+
+        def run_push_vet() -> int:
+            head_sha = self._git("rev-parse", "HEAD").strip()
+            stdin_text = f"refs/heads/feat {head_sha} refs/heads/feat {'0' * 40}\n"
+            import io
+            with (
+                patch.object(ci_preflight, "build_plan", return_value=([("go vet (OSS)", ["go", "vet", "./internal/small"], {})], [])),
+                patch.object(sys, "stdin", io.StringIO(stdin_text)),
+            ):
+                return ci_preflight.main(["--repo", str(self.repo), "--base", base_sha, "--pre-push"])
+
+        # 1. Tracked Go file with //go:embed defaults.json where defaults.json is ONLY untracked.
+        self._git("checkout", "-b", "feat")
+        (self.repo / "internal" / "small" / "embed.go").write_text(
+            'package small\n\nimport _ "embed"\n\n//go:embed defaults.json\nvar rawDefaults []byte\n',
+            encoding="utf-8",
+        )
+        self._git("add", "internal/small/embed.go")
+        self._git("commit", "-m", "add embed without asset")
+        (self.repo / "internal" / "small" / "defaults.json").write_text('{"ok": true}\n', encoding="utf-8")
+        # Dirty working tree passes `go vet`, proving the bug would hide without a snapshot.
+        dirty_vet = subprocess.run(["go", "vet", "./internal/small"], cwd=self.repo, capture_output=True, text=True)
+        self.assertEqual(dirty_vet.returncode, 0, dirty_vet.stderr)
+        # Push-time snapshot MUST fail because defaults.json is not committed.
+        self.assertNotEqual(run_push_vet(), 0)
+
+        # 2. Commit defaults.json, commit broken a.go, then stage a repair without committing.
+        self._git("add", "internal/small/defaults.json")
+        (self.repo / "internal" / "small" / "a.go").write_text("package small\n\nvar _ = missingSymbol\n", encoding="utf-8")
+        self._git("add", "internal/small/a.go")
+        self._git("commit", "-m", "commit defaults and broken a.go")
+        (self.repo / "internal" / "small" / "a.go").write_text("package small\n\nvar _ = 1\n", encoding="utf-8")
+        self._git("add", "internal/small/a.go")
+        self.assertEqual(subprocess.run(["go", "vet", "./internal/small"], cwd=self.repo, capture_output=True).returncode, 0)
+        self.assertNotEqual(run_push_vet(), 0)
+
+        # 3. Revert staged fix, supply missingSymbol via untracked helper.go: snapshot MUST still fail.
+        self._git("reset", "--hard", "HEAD")
+        helper = self.repo / "internal" / "small" / "helper.go"
+        helper.write_text("package small\n\nconst missingSymbol = 1\n", encoding="utf-8")
+        self.assertEqual(subprocess.run(["go", "vet", "./internal/small"], cwd=self.repo, capture_output=True).returncode, 0)
+        self.assertNotEqual(run_push_vet(), 0)
+        helper.unlink()
+
+        # 4. Commit the real fix and keep unrelated scratch file: push-time snapshot MUST pass.
+        (self.repo / "internal" / "small" / "a.go").write_text("package small\n\nvar _ = 1\n", encoding="utf-8")
+        self._git("add", "internal/small/a.go")
+        self._git("commit", "-m", "fix a.go")
+        (self.repo / "scratch.txt").write_text("unrelated scratch\n", encoding="utf-8")
+        self.assertEqual(run_push_vet(), 0)
+
+        # No temporary worktree leaked.
+        worktrees = [line for line in self._git("worktree", "list", "--porcelain").splitlines() if line.startswith("worktree ")]
+        self.assertEqual(len(worktrees), 1, worktrees)
 
     def test_portable_shell_policies(self) -> None:
         script = (ROOT / "scripts/check-python-pins.sh").read_text()

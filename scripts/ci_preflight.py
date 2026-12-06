@@ -6,12 +6,15 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import fnmatch
 import json
 import os
 import shutil
 import subprocess
 import sys
+import tempfile
+import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -51,43 +54,81 @@ def _is_zero_oid(ref: str) -> bool:
     return len(ref) in (40, 64) and set(ref) == {"0"}
 
 
-def _verify_head_clean_for_push(repo: Path, head: str) -> None:
-    dirty = sorted(
-        {
-            p
-            for p in (
-                _git(repo, "diff", "--cached", "--name-only", "-z").split("\0")
-                + _git(repo, "diff", "--name-only", "-z", "HEAD").split("\0")
+def _git_path(repo: Path, rel: str) -> Path:
+    raw = _git(repo, "rev-parse", "--git-path", rel).strip()
+    path = Path(raw)
+    return path if path.is_absolute() else (repo / path)
+
+
+def _legacy_handoff_path(repo: Path, ppid: int) -> Path:
+    return _git_path(repo, f"ci-preflight-legacy-{ppid}.json")
+
+
+def _write_legacy_handoff(repo: Path, rc: int) -> None:
+    """Record pre-push.legacy's result for the current pre-commit parent PID."""
+    try:
+        target = _legacy_handoff_path(repo, os.getppid())
+        now = time.time()
+        for stale in target.parent.glob("ci-preflight-legacy-*.json"):
+            try:
+                if now - stale.stat().st_mtime > 3600:
+                    stale.unlink(missing_ok=True)
+            except OSError:
+                pass
+        payload = json.dumps({"ppid": os.getppid(), "rc": rc})
+        fd, tmp_name = tempfile.mkstemp(prefix=".ci-preflight-legacy-", dir=target.parent)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                handle.write(payload)
+            os.chmod(tmp_name, 0o600)
+            os.replace(tmp_name, target)
+        except OSError:
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
+    except (OSError, subprocess.CalledProcessError):
+        pass
+
+
+def _consume_legacy_handoff(repo: Path) -> int | None:
+    """Return and remove pre-push.legacy's exit code if it already ran under this parent PID."""
+    try:
+        target = _legacy_handoff_path(repo, os.getppid())
+        if not target.is_file():
+            return None
+        raw = target.read_text(encoding="utf-8")
+        target.unlink(missing_ok=True)
+        data = json.loads(raw)
+    except (OSError, ValueError, subprocess.CalledProcessError):
+        return None
+    rc = data.get("rc") if isinstance(data, dict) else None
+    if data.get("ppid") == os.getppid() and isinstance(rc, int) and not isinstance(rc, bool):
+        return rc
+    return None
+
+
+@contextlib.contextmanager
+def commit_snapshot(repo: Path, commit_sha: str):
+    """Check out commit_sha in a clean temporary detached worktree and remove it on exit."""
+    with tempfile.TemporaryDirectory(prefix="pipelock-preflight-") as tmpdir:
+        snap = Path(tmpdir) / "worktree"
+        _git(repo, "worktree", "add", "--detach", "--quiet", str(snap), commit_sha)
+        try:
+            yield snap
+        finally:
+            remove = subprocess.run(
+                ["git", "-C", str(repo), "worktree", "remove", "--force", str(snap)],
+                capture_output=True,
+                text=True,
             )
-            if p
-        }
-    )
-    if dirty:
-        sample = ", ".join(dirty[:5]) + (", ..." if len(dirty) > 5 else "")
-        raise ValueError(
-            f"uncommitted tracked changes ({sample}) differ from pushed HEAD ({head[:10]}); "
-            "commit or revert/unstage them so preflight validates the exact commit being pushed"
-        )
-    untracked_go: list[str] = []
-    entries = _git(repo, "status", "--porcelain", "-z", "--untracked-files=all").split("\0")
-    i = 0
-    while i < len(entries):
-        entry = entries[i]
-        i += 1
-        if not entry:
-            continue
-        code, path = entry[:2], entry[3:]
-        if code == "??" and (path.endswith(".go") or Path(path).name in MODULE_FILES):
-            untracked_go.append(path)
-        if any(c in code for c in "RC") and i < len(entries):
-            i += 1
-    if untracked_go:
-        untracked_go.sort()
-        sample = ", ".join(untracked_go[:5]) + (", ..." if len(untracked_go) > 5 else "")
-        raise ValueError(
-            f"untracked Go/module file(s) ({sample}) can affect local Go checks without being pushed; "
-            "commit, remove, or move them aside before pushing"
-        )
+            if remove.returncode != 0:
+                shutil.rmtree(snap, ignore_errors=True)
+                subprocess.run(
+                    ["git", "-C", str(repo), "worktree", "prune"],
+                    capture_output=True,
+                    text=True,
+                )
 
 
 def parse_pre_push_stdin(text: str) -> list[tuple[str, str]]:
@@ -104,22 +145,21 @@ def parse_pre_push_stdin(text: str) -> list[tuple[str, str]]:
     return refs
 
 
-def check_pushed_refs(repo: Path, base_ref: str, pushed_entries: list[tuple[str, str]]) -> bool:
+def check_pushed_refs(repo: Path, base_ref: str, pushed_entries: list[tuple[str, str]]) -> str | None:
     """Validate every ref being pushed.
 
-    Return True if there is nothing ahead of base_ref to check (all deletes or
-    already contained in base_ref); return False if exactly HEAD's commit is
-    being pushed and the checkout is clean for Go/tracked checks; raise
-    ValueError otherwise.
+    Return None if there is nothing ahead of base_ref to check (all deletes or
+    already contained in base_ref); return HEAD's commit SHA if exactly HEAD's
+    commit is being pushed; raise ValueError otherwise.
     """
     if not pushed_entries:
         print("ci_preflight: no refs being pushed; nothing to check")
-        return True
+        return None
 
     non_deletes = [(label, ref) for label, ref in pushed_entries if not _is_zero_oid(ref)]
     if not non_deletes:
         print("ci_preflight: remote delete push; nothing to check")
-        return True
+        return None
 
     head = _git(repo, "rev-parse", "--verify", "HEAD^{commit}").strip()
     base: str | None = None
@@ -150,11 +190,10 @@ def check_pushed_refs(repo: Path, base_ref: str, pushed_entries: list[tuple[str,
     if not relevant_by_sha:
         summary = ", ".join(contained_labels)
         print(f"ci_preflight: pushed ref(s) {summary} already contained in {base_ref}; nothing to check")
-        return True
+        return None
 
     if len(relevant_by_sha) == 1 and head in relevant_by_sha:
-        _verify_head_clean_for_push(repo, head)
-        return False
+        return head
 
     if len(relevant_by_sha) > 1:
         described = ", ".join(f"{'/'.join(labels)} ({sha[:10]})" for sha, labels in relevant_by_sha.items())
@@ -171,7 +210,7 @@ def check_pushed_refs(repo: Path, base_ref: str, pushed_entries: list[tuple[str,
     )
 
 
-def check_pushed_ref(repo: Path, base_ref: str, pushed_ref: str) -> bool:
+def check_pushed_ref(repo: Path, base_ref: str, pushed_ref: str) -> str | None:
     """Single-ref wrapper for pre-commit PRE_COMMIT_TO_REF/PRE_COMMIT_LOCAL_BRANCH."""
     return check_pushed_refs(repo, base_ref, [(pushed_ref, pushed_ref)])
 
@@ -542,35 +581,15 @@ def build_plan(
     return steps, notes
 
 
-def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--base", default=os.environ.get("PIPELOCK_PREFLIGHT_BASE") or "origin/main", help="base ref for diff calculation (default: PIPELOCK_PREFLIGHT_BASE or origin/main)")
-    parser.add_argument("--repo", type=Path, default=ROOT, help="repository root")
-    parser.add_argument("--dry-run", action="store_true", help="print planned checks without running them")
-    parser.add_argument("--skip-race", action="store_true", help="skip targeted -race test runs")
-    parser.add_argument("--pre-push", action="store_true", help="read Git pre-push ref lines from stdin and validate every pushed ref")
-    parser.add_argument("--refs-only", action="store_true", help="with --pre-push, validate pushed refs and cleanliness without running checks")
-    args = parser.parse_args(argv)
-
-    repo = args.repo.resolve()
+def _run_preflight_in(repo: Path, base_ref: str, *, dry_run: bool, skip_race: bool) -> int:
     try:
-        if args.pre_push:
-            entries = parse_pre_push_stdin(sys.stdin.read())
-            if check_pushed_refs(repo, args.base, entries):
-                return 0
-            if args.refs_only:
-                return 0
-        else:
-            pushed_ref = os.environ.get("PRE_COMMIT_TO_REF") or os.environ.get("PRE_COMMIT_LOCAL_BRANCH")
-            if pushed_ref and check_pushed_ref(repo, args.base, pushed_ref):
-                return 0
-        merge_base, paths = changed_files(repo, args.base)
+        merge_base, paths = changed_files(repo, base_ref)
     except (ValueError, OSError, subprocess.CalledProcessError) as exc:
         print(f"ci_preflight: {exc}", file=sys.stderr)
         return 1
 
     if not paths:
-        print(f"ci_preflight: no changes relative to {args.base} ({merge_base[:10]})")
+        print(f"ci_preflight: no changes relative to {base_ref} ({merge_base[:10]})")
         return 0
 
     try:
@@ -578,8 +597,15 @@ def main(argv: list[str] | None = None) -> int:
     except (OSError, subprocess.CalledProcessError) as exc:
         print(f"ci_preflight: {exc}", file=sys.stderr)
         return 1
-    steps, notes = build_plan(repo, merge_base, paths, skip_race=args.skip_race, added_or_deleted_paths=added_deleted, untracked_paths=untracked)
-    print(f"ci_preflight: {len(paths)} changed file(s) vs {args.base} ({merge_base[:10]}), {len(steps)} step(s)")
+    steps, notes = build_plan(
+        repo,
+        merge_base,
+        paths,
+        skip_race=skip_race,
+        added_or_deleted_paths=added_deleted,
+        untracked_paths=untracked,
+    )
+    print(f"ci_preflight: {len(paths)} changed file(s) vs {base_ref} ({merge_base[:10]}), {len(steps)} step(s)")
     for label, cmd, extra_env in steps:
         env_prefix = " ".join(f"{k}={v}" for k, v in sorted(extra_env.items()))
         rendered = f"{env_prefix} {' '.join(cmd)}".strip()
@@ -587,7 +613,7 @@ def main(argv: list[str] | None = None) -> int:
     for note in notes:
         print(f"note: {note}")
 
-    if args.dry_run:
+    if dry_run:
         return 0
 
     errors = check_required_tools(steps)
@@ -601,6 +627,7 @@ def main(argv: list[str] | None = None) -> int:
         env = os.environ.copy()
         env.pop("PRE_COMMIT_TO_REF", None)
         env.pop("PRE_COMMIT_LOCAL_BRANCH", None)
+        env.pop("PRE_COMMIT_RUNNING_LEGACY", None)
         env.update(extra_env)
         result = subprocess.run(cmd, cwd=repo, env=env)
         if result.returncode != 0:
@@ -609,6 +636,58 @@ def main(argv: list[str] | None = None) -> int:
 
     print("\nci_preflight: all planned checks passed")
     return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--base", default=os.environ.get("PIPELOCK_PREFLIGHT_BASE") or "origin/main", help="base ref for diff calculation (default: PIPELOCK_PREFLIGHT_BASE or origin/main)")
+    parser.add_argument("--repo", type=Path, default=ROOT, help="repository root")
+    parser.add_argument("--dry-run", action="store_true", help="print planned checks without running them")
+    parser.add_argument("--skip-race", action="store_true", help="skip targeted -race test runs")
+    parser.add_argument("--pre-push", action="store_true", help="read Git pre-push ref lines from stdin and validate every pushed ref")
+    args = parser.parse_args(argv)
+
+    repo = args.repo.resolve()
+    legacy_mode = args.pre_push and os.environ.get("PRE_COMMIT_RUNNING_LEGACY") == "1"
+
+    def finish(rc: int) -> int:
+        if legacy_mode:
+            _write_legacy_handoff(repo, rc)
+        return rc
+
+    snapshot_commit: str | None = None
+    try:
+        if args.pre_push:
+            entries = parse_pre_push_stdin(sys.stdin.read())
+            snapshot_commit = check_pushed_refs(repo, args.base, entries)
+            if snapshot_commit is None:
+                return finish(0)
+        else:
+            pushed_ref = os.environ.get("PRE_COMMIT_TO_REF") or os.environ.get("PRE_COMMIT_LOCAL_BRANCH")
+            if pushed_ref:
+                legacy_rc = _consume_legacy_handoff(repo)
+                if legacy_rc is not None:
+                    if legacy_rc == 0:
+                        print("ci_preflight: already verified by pre-push.legacy; skipping duplicate run")
+                    else:
+                        print("ci_preflight: pre-push.legacy already failed; skipping duplicate run", file=sys.stderr)
+                    return legacy_rc
+                snapshot_commit = check_pushed_ref(repo, args.base, pushed_ref)
+                if snapshot_commit is None:
+                    return 0
+    except (ValueError, OSError, subprocess.CalledProcessError) as exc:
+        print(f"ci_preflight: {exc}", file=sys.stderr)
+        return finish(1)
+
+    if snapshot_commit is not None:
+        try:
+            with commit_snapshot(repo, snapshot_commit) as snap:
+                return finish(_run_preflight_in(snap, args.base, dry_run=args.dry_run, skip_race=args.skip_race))
+        except (OSError, subprocess.CalledProcessError) as exc:
+            print(f"ci_preflight: failed to create snapshot for {snapshot_commit[:10]}: {exc}", file=sys.stderr)
+            return finish(1)
+
+    return _run_preflight_in(repo, args.base, dry_run=args.dry_run, skip_race=args.skip_race)
 
 
 if __name__ == "__main__":
