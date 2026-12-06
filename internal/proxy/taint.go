@@ -640,7 +640,9 @@ func (p *Proxy) resolveForwardTaskApproval(rec session.Recorder, task forwardTas
 	}
 	if outcome != hitl.OutcomeAllow {
 		reason, detail := session.TaskApprovalRefusal(outcome)
-		if task.subject != "" && p.sessionAPI != nil && p.sessionAPI.currentAPIToken() != "" {
+		// Name the task POST only when that route can actually install a grant.
+		// A token alone still returns 503 while session profiling is off.
+		if p.taintRefusalRemedy(task) == session.TaintRemedyOperatorGrant {
 			detail += "; an operator can grant this action using POST /api/v1/sessions/{key}/task; digest " + task.action.Digest
 		}
 		return reason, detail
@@ -1099,15 +1101,48 @@ func taskTaintRecheckReason(admitted, after taintDecision, reauthorized bool) st
 	return ""
 }
 
-func taintUnavailableHint(reason string, class session.ActionClass) string {
+func (p *Proxy) sessionAPIReady() bool {
+	if p == nil || p.sessionAPI == nil || p.sessionAPI.currentAPIToken() == "" || p.sessionMgrPtr.Load() == nil {
+		return false
+	}
+	cfg := p.cfgPtr.Load()
+	return cfg != nil && cfg.SessionProfiling.Enabled
+}
+
+func (p *Proxy) taintRefusalRemedy(task forwardTaskAction) session.TaintRefusalRemedy {
+	if task.subject == "" {
+		return session.TaintRemedyUnsupportedSurface
+	}
+	if p.sessionAPIReady() {
+		return session.TaintRemedyOperatorGrant
+	}
+	return session.TaintRemedyConfigScope
+}
+
+// nonTaskTaintRefusalRemedy classifies non-hostile untrusted asks, which
+// consult runtime /api/v1/sessions/{key}/trust overrides on any HTTP identity
+// session when the operator session API is ready, and otherwise rely on static
+// taint.trust_overrides config scope.
+func (p *Proxy) nonTaskTaintRefusalRemedy() session.TaintRefusalRemedy {
+	if p.sessionAPIReady() {
+		return session.TaintRemedyOperatorGrant
+	}
+	return session.TaintRemedyConfigScope
+}
+
+func taintUnavailableHintFor(reason string, class session.ActionClass, remedy session.TaintRefusalRemedy) string {
 	if strings.HasSuffix(reason, " (no HITL approver)") || strings.HasSuffix(reason, " (HITL stdin is not a terminal)") || reason == "task_approval_unavailable" {
-		return session.TaintApprovalUnavailableHint(class)
+		return session.TaintApprovalUnavailableHintFor(class, remedy)
 	}
 	return ""
 }
 
 func setTaintUnavailableHint(w http.ResponseWriter, reason string, class session.ActionClass) string {
-	hint := taintUnavailableHint(reason, class)
+	return setTaintUnavailableHintFor(w, reason, class, session.TaintRemedyConfigScope)
+}
+
+func setTaintUnavailableHintFor(w http.ResponseWriter, reason string, class session.ActionClass, remedy session.TaintRefusalRemedy) string {
+	hint := taintUnavailableHintFor(reason, class, remedy)
 	if hint != "" {
 		w.Header().Set("X-Pipelock-Hint", hint)
 	}

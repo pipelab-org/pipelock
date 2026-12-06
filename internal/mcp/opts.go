@@ -432,6 +432,10 @@ type MCPProxyOpts struct {
 	taskSubject string
 	// TaskOperatorAPI indicates that an authenticated task grant route is available.
 	TaskOperatorAPI bool
+	// TaskOperatorAPIFn returns whether an authenticated task grant route is
+	// currently available for hot-reload-aware proxy surfaces. Nil falls back
+	// to TaskOperatorAPI.
+	TaskOperatorAPIFn func() bool
 	// ServerIdentityFn re-resolves the server identity for each request of a
 	// long-lived listener, so a hot reload that changes or removes the
 	// registration is seen. Its result replaces the five static identity fields
@@ -564,6 +568,15 @@ type MCPProxyOpts struct {
 	// File sentry (stdio proxy only)
 	Lineage      filesentry.Lineage
 	OnChildReady func() // called after child process starts
+}
+
+// taskOperatorAPI reports whether an authenticated task grant route is
+// currently available for this proxy surface.
+func (o MCPProxyOpts) taskOperatorAPI() bool {
+	if o.TaskOperatorAPIFn != nil {
+		return o.TaskOperatorAPIFn()
+	}
+	return o.TaskOperatorAPI
 }
 
 // responseTarget returns the suppress-rule target for this server's MCP
@@ -853,6 +866,16 @@ func (o MCPProxyOpts) taintCfg() *config.TaintConfig {
 		return o.TaintCfgFn()
 	}
 	return o.TaintCfg
+}
+
+// Remote transport writes cross a service boundary even when its responses are trusted.
+func (o MCPProxyOpts) mcpActionExternal() bool {
+	switch o.Transport {
+	case transportMCPHTTP, "mcp_http_upstream", "mcp_http_listener", "mcp_ws":
+		return true
+	default:
+		return o.mcpResponseTaintExternal()
+	}
 }
 
 func (o MCPProxyOpts) mcpResponseTaintExternal() bool {

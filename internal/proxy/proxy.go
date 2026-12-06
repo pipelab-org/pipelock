@@ -283,7 +283,7 @@ func newRedirectBlockedRequest(originLayer, reason string) *blockedRequestError 
 func newRedirectTaintBlockedRequest(decision taintDecision, reason string) *blockedRequestError {
 	blockedErr := newRedirectBlockedRequest("taint_policy", reason)
 	blockedErr.taint = &decision
-	blockedErr.hint = taintUnavailableHint(reason, decision.ActionClass)
+	blockedErr.hint = taintUnavailableHintFor(reason, decision.ActionClass, session.TaintRemedyUnsupportedSurface)
 	return blockedErr
 }
 
@@ -7147,7 +7147,7 @@ func (p *Proxy) handleFetch(w http.ResponseWriter, r *http.Request) {
 	if mediaVerdict.StripResult != nil && mediaVerdict.StripResult.Changed() {
 		body = mediaVerdict.Body
 	}
-	surface := deriveFetchResponse(body, contentType, resp.Request.URL)
+	surface := deriveFetchResponse(r.Context(), body, contentType, resp.Request.URL)
 	content, title := surface.content, surface.title
 	if surface.extractionErr != nil {
 		log.LogAnomaly(actx, "", fmt.Sprintf("readability extraction failed: %v", surface.extractionErr), 0.3)

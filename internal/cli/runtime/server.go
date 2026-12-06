@@ -141,6 +141,7 @@ type Server struct {
 	hasMCPListen       bool
 	apiOnSeparatePort  bool
 	hasApprover        bool
+	approverIsTerminal bool
 	containmentManaged bool
 	metricsDisabled    bool
 	// containmentMetricsDenied is set when a containment reload presents an
@@ -559,6 +560,7 @@ func NewServer(opts ServerOpts) (*Server, error) {
 	if s.hasApprover {
 		approver := newRuntimeApprover(cfg)
 		s.approver = approver
+		s.approverIsTerminal = approverIsTerminal(approver)
 		proxyOpts = append(proxyOpts, proxy.WithApprover(approver))
 	}
 	proxyOpts = append(proxyOpts, proxy.WithKillSwitch(ks))

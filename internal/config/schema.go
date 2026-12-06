@@ -2293,6 +2293,7 @@ type TaintConfig struct {
 	ExternalMCPServers     []string             `yaml:"external_mcp_servers,omitempty" json:"external_mcp_servers,omitempty"`
 	TrustedMCPServers      []string             `yaml:"trusted_mcp_servers" json:"trusted_mcp_servers,omitempty"`
 	MCPHTTPEndpoints       []string             `yaml:"mcp_http_endpoints,omitempty" json:"mcp_http_endpoints,omitempty"`
+	MCPToolClasses         map[string]string    `yaml:"mcp_tool_classes,omitempty" json:"mcp_tool_classes,omitempty"`
 	ProtectedPaths         []string             `yaml:"protected_paths"`
 	ElevatedPaths          []string             `yaml:"elevated_paths"`
 	TrustOverrides         []TaintTrustOverride `yaml:"trust_overrides"`

@@ -110,13 +110,19 @@ single file named on the command line is read as given; its entries must all
 belong to the session its file name claims, and its recorder entry hash chain
 must hold from genesis.
 
-Exit 0 requires a proven endpoint for the declared scope. A valid prefix
+For v1/v2 chains, exit 0 requires a proven endpoint for the declared scope. A valid prefix
 prints VALID PREFIX, END UNPROVEN and exits 3. --allow-prefix returns 0
 while keeping that label. A terminal signed session_close in a per-run
 session, a group close, or an independently supplied
 --expect-head/--expect-seq proves its endpoint. Restart links, recovery
 seals, and closes in a legacy shared session such as "proxy" do not. JSON separates integrity,
-end_proof, scope, and signer trust.`,
+end_proof, scope, and signer trust. Without a pinned --key, these chains exit 1
+unless --allow-unpinned is set, even with --allow-prefix.
+
+For v3, INCOMPLETE or UNSUPPORTED evidence exits 3, as does a valid prefix
+with an unproven end by default. --allow-prefix accepts only the prefix.
+Otherwise, without a pinned --key it exits 1 unless --allow-unpinned is set.
+Results with accepted gaps may also exit 0. Invalid evidence exits 1.`,
 		Args: func(cmd *cobra.Command, args []string) error {
 			if len(args) == 0 || opts.asDir {
 				return exactOneArg(cmd, args)

@@ -584,6 +584,9 @@ func ForDLP(s string) string {
 	// byte is unchanged by the subsequent Unicode stages.
 	for i := range len(s) {
 		if s[i] >= utf8.RuneSelf {
+			if fast, ok := forDLPASCIIOrInvalidUTF8(s, i); ok {
+				return fast
+			}
 			return normalizeSegmented(s, &segmentTablesOnce().dlp, forDLPFull)
 		}
 		if s[i] < ' ' || s[i] == 0x7f {
@@ -593,11 +596,56 @@ func ForDLP(s string) string {
 	return s
 }
 
+// forDLPASCIIOrInvalidUTF8 handles inputs consisting solely of ASCII bytes,
+// malformed UTF-8 bytes, and literal U+FFFD replacement runes. In dlpNormalizeFull,
+// C0/DEL bytes are stripped, printable ASCII survives unchanged, and both malformed
+// bytes and literal U+FFFD become U+FFFD, which NFKC, ConfusableToASCII, and
+// StripCombiningMarks leave untouched. Any other valid non-ASCII rune falls back
+// to the full Unicode normalizer.
+func forDLPASCIIOrInvalidUTF8(s string, first int) (string, bool) {
+	extra := 0
+	for i := first; i < len(s); {
+		b := s[i]
+		if b < utf8.RuneSelf {
+			i++
+			continue
+		}
+		r, size := utf8.DecodeRuneInString(s[i:])
+		if r != utf8.RuneError {
+			return "", false
+		}
+		if size == 1 {
+			extra += 2 // 1 invalid byte -> 3-byte U+FFFD
+		}
+		i += size
+	}
+	var out strings.Builder
+	out.Grow(len(s) + extra)
+	out.WriteString(s[:first])
+	for i := first; i < len(s); {
+		b := s[i]
+		if b < utf8.RuneSelf {
+			if b >= ' ' && b != 0x7f {
+				out.WriteByte(b)
+			}
+			i++
+			continue
+		}
+		_, size := utf8.DecodeRuneInString(s[i:])
+		out.WriteString("\uFFFD")
+		i += size
+	}
+	return out.String(), true
+}
+
 func forDLPASCIIControls(s string, first int) string {
 	// Check the entire input before stripping: deletion could otherwise join
 	// Unicode neighbours whose normalization depends on their adjacency.
 	for i := first + 1; i < len(s); i++ {
 		if s[i] >= utf8.RuneSelf {
+			if fast, ok := forDLPASCIIOrInvalidUTF8(s, first); ok {
+				return fast
+			}
 			return normalizeSegmented(s, &segmentTablesOnce().dlp, forDLPFull)
 		}
 	}

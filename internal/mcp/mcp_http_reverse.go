@@ -267,6 +267,7 @@ func RunHTTPListenerProxy(
 	baseOpts := MCPProxyOpts{
 		receiptEffects:            opts.receiptEffects,
 		TaskOperatorAPI:           opts.TaskOperatorAPI,
+		TaskOperatorAPIFn:         opts.TaskOperatorAPIFn,
 		Scanner:                   opts.scanner(),
 		ScannerFn:                 opts.ScannerFn,
 		AuditMode:                 opts.AuditMode,

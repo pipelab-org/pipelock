@@ -275,6 +275,9 @@ func appendCardWindows(runs []CardRun, pieces []cardPiece) []CardRun {
 // BoundaryCardRuns returns runs made by joining typed scalar atoms. A run
 // needs a typed boundary, so ordinary comma-separated prose is not promoted.
 func BoundaryCardRuns(view string) []CardRun {
+	if strings.IndexByte(view, '\x1f') < 0 {
+		return nil
+	}
 	boundaries := boundarySeparator.FindAllStringSubmatch(view, -1)
 	if len(boundaries) == 0 {
 		return nil
@@ -348,11 +351,28 @@ const (
 	CardRunNumberLimit
 )
 
+// mayBeJSONStart reports whether text can begin a valid JSON document: only
+// JSON whitespace, then a byte that opens an object, array, string, number or
+// literal. It lets callers skip json.Valid for plain prose.
+func mayBeJSONStart(text string) bool {
+	for i := 0; i < len(text); i++ {
+		switch text[i] {
+		case ' ', '\t', '\r', '\n':
+			continue
+		case '{', '[', '"', '-', '0', '1', '2', '3', '4', '5', '6', '7', '8', '9', 't', 'f', 'n':
+			return true
+		default:
+			return false
+		}
+	}
+	return false
+}
+
 // CardRunsWithLimit also reports a valid document whose number or nesting
 // exceeds the typed inspection budget. Callers must refuse that document.
 // Invalid JSON is left to the transport parser or the ordinary text scan.
 func CardRunsWithLimit(text string, maxDepth int) ([]CardRun, CardRunLimit) {
-	if !json.Valid([]byte(text)) {
+	if !mayBeJSONStart(text) || !json.Valid([]byte(text)) {
 		return nil, CardRunWithinBudget
 	}
 	dec := json.NewDecoder(strings.NewReader(text))

@@ -691,12 +691,116 @@ class TestTestNameSplit(unittest.TestCase):
                 "other/o.go": 'package other\nimport "os/exec"\nfunc O() { _ = exec.Command("git", "status") }\n',
                 # The go tool never compiles testdata.
                 "own/testdata/f.go": 'package f\nfunc F() { exec.Command("go") }\n',
+                # Non-project Go toolchains, nested modules, vendor, and _ dirs are skipped.
+                "go/VERSION": "go1.27.3\n",
+                "go/pkg/tool/linux_amd64/compile": "",
+                "go/src/go.mod": "module std\n",
+                "go/src/cmd/go/run.go": 'package main\nimport "os/exec"\nfunc B() { _ = exec.Command("go", "build") }\n',
+                "tools/demo/go.mod": "module example.com/other/demo\n",
+                "tools/demo/run.go": 'package demo\nimport "os/exec"\nfunc B() { _ = exec.Command("go", "build") }\n',
+                "vendor/v/v.go": 'package v\nimport "os/exec"\nfunc B() { _ = exec.Command("go", "build") }\n',
+                "_scratch/s.go": 'package s\nimport "os/exec"\nfunc B() { _ = exec.Command("go", "build") }\n',
             }
             for name, text in files.items():
                 path = root / name
                 path.parent.mkdir(parents=True, exist_ok=True)
                 path.write_text(text, encoding="utf-8")
             self.assertEqual(ci_test_packages.go_tool_dirs(root), ({"lib"}, {"own"}))
+
+    def test_missing_env_dir_preserves_other_directory_checks(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            missing = root / "removed-cache"
+            cache = root / "cache"
+            project = root / "project"
+            cache.mkdir()
+            project.mkdir()
+            skips = [missing, cache]
+            self.assertFalse(ci_test_packages.should_skip_repo_dir(project, skips))
+            self.assertTrue(ci_test_packages.should_skip_repo_dir(cache, skips))
+
+    def test_unreadable_toolchain_module_is_not_scanned(self) -> None:
+        if os.name == "nt" or (hasattr(os, "geteuid") and os.geteuid() == 0):
+            self.skipTest("chmod 0 does not deny file reads on Windows or as root")
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            src = root / "go/src/go.mod"
+            src.parent.mkdir(parents=True)
+            src.write_text("module std\n", encoding="utf-8")
+            tool = root / "go/src/cmd/go/run.go"
+            tool.parent.mkdir(parents=True)
+            tool.write_text(
+                'package main\nimport "os/exec"\nfunc B() { _ = exec.Command("go", "build") }\n',
+                encoding="utf-8",
+            )
+            os.chmod(src, 0)
+            try:
+                with self.assertRaises(OSError):
+                    ci_test_packages.go_tool_dirs(root)
+            finally:
+                os.chmod(src, 0o600)
+            (root / "go/pkg/tool").mkdir(parents=True)
+            (root / "go/bin").mkdir(parents=True)
+            (root / "go/bin/go").write_text("#!/bin/sh\n", encoding="utf-8")
+            os.chmod(src, 0)
+            try:
+                self.assertEqual(ci_test_packages.go_tool_dirs(root), (set(), set()))
+            finally:
+                os.chmod(src, 0o600)
+
+    def test_unsearchable_toolchain_src_requires_another_marker(self) -> None:
+        if os.name == "nt" or os.geteuid() == 0:
+            self.skipTest("requires Unix directory search permissions")
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            candidate = root / "candidate"
+            src = candidate / "src"
+            src.mkdir(parents=True)
+            (src / "go.mod").write_text("module std\n", encoding="utf-8")
+            src.chmod(0)
+            try:
+                with self.assertRaisesRegex(OSError, "src/go.mod"):
+                    ci_test_packages.go_tool_dirs(root)
+                (candidate / "pkg/tool").mkdir(parents=True)
+                (candidate / "go.env").touch()
+                self.assertTrue(ci_test_packages.should_skip_repo_dir(candidate, []))
+            finally:
+                src.chmod(0o700)
+
+    def test_unsearchable_subdirectory_does_not_crash_go_tool_dirs(self) -> None:
+        if os.name == "nt" or (hasattr(os, "geteuid") and os.geteuid() == 0):
+            self.skipTest("chmod 0 does not deny directory traversal on Windows or as root")
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            lib = root / "lib/run.go"
+            lib.parent.mkdir(parents=True)
+            lib.write_text('package lib\nimport "os/exec"\nfunc B() { _ = exec.Command("go", "build") }\n', encoding="utf-8")
+            locked = root / "locked"
+            locked.mkdir()
+            (locked / "secret.go").write_text("package secret\n", encoding="utf-8")
+            os.chmod(locked, 0)
+            try:
+                self.assertEqual(ci_test_packages.go_tool_dirs(root), ({"lib"}, set()))
+            finally:
+                os.chmod(locked, 0o700)
+
+    def test_symlinked_subdirectory_is_not_probed(self) -> None:
+        if os.name == "nt" or (hasattr(os, "geteuid") and os.geteuid() == 0):
+            self.skipTest("chmod 0 does not deny file reads on Windows or as root")
+        with tempfile.TemporaryDirectory() as outer, tempfile.TemporaryDirectory() as temp:
+            outside_mod = Path(outer) / "src" / "go.mod"
+            outside_mod.parent.mkdir(parents=True)
+            outside_mod.write_text("module std\n", encoding="utf-8")
+            os.chmod(outside_mod, 0)
+            root = Path(temp)
+            lib = root / "lib/run.go"
+            lib.parent.mkdir(parents=True)
+            lib.write_text('package lib\nimport "os/exec"\nfunc B() { _ = exec.Command("go", "build") }\n', encoding="utf-8")
+            os.symlink(outer, root / "linked")
+            try:
+                self.assertEqual(ci_test_packages.go_tool_dirs(root), ({"lib"}, set()))
+            finally:
+                os.chmod(outside_mod, 0o600)
 
     def test_test_files_that_start_other_programs_run_fresh(self) -> None:
         reads = ci_test_packages.runs_external_program
