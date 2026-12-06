@@ -1677,16 +1677,30 @@ func TestInjectionDecodeNestingCacheBudgetBounded(t *testing.T) {
 		depth6Head := len(q.views) - 1
 		parent6, step4 := findStep(t, q, depth6Head, injectionStepURLForm)
 		var pn6 injectionParentNesting
-		w.admit(depth6Head, parent6, true, &pn6, step4)
+		before4 := len(q.views)
+		if !w.admit(depth6Head, parent6, true, &pn6, step4) {
+			t.Fatal("level-4 admission stopped walk")
+		}
+		if len(q.views) != before4+1 || w.incomplete {
+			t.Fatalf("level-4 child was not admitted cleanly (views %d->%d, incomplete=%v)", before4, len(q.views), w.incomplete)
+		}
 		head4 := len(q.views) - 1
 		parent4, step5 := findStep(t, q, head4, injectionStepQuotedPrintable)
 		var pn4 injectionParentNesting
-		w.admit(head4, parent4, true, &pn4, step5)
+		before5 := len(q.views)
+		if !w.admit(head4, parent4, true, &pn4, step5) {
+			t.Fatal("level-5 admission stopped walk")
+		}
+		if len(q.views) != before5+1 || w.incomplete {
+			t.Fatalf("level-5 child was not admitted cleanly (views %d->%d, incomplete=%v)", before5, len(q.views), w.incomplete)
+		}
 		head5 := len(q.views) - 1
 		parent5, step6 := findStep(t, q, head5, injectionStepQuotedPrintable)
 		var pn5 injectionParentNesting
 		before6 := len(q.views)
-		w.admit(head5, parent5, true, &pn5, step6)
+		if !w.admit(head5, parent5, true, &pn5, step6) {
+			t.Fatal("level-6 admission stopped walk")
+		}
 		if len(q.views) != before6 || !w.incomplete {
 			t.Fatalf("true level-6 child was not rejected at budget boundary (views %d->%d, incomplete=%v)", before6, len(q.views), w.incomplete)
 		}
@@ -1963,9 +1977,144 @@ func TestInjectionDecodeNestingRecomputationWorkBounded(t *testing.T) {
 		}
 		shallowInMerged := b.String() + mid + tail.String()
 
+		// Build the 5-step compressed lineage directly to measure compact vs
+		// exact replay costs at the compressed parent, then verify that a cap
+		// between them allows compact replay to finish and reaches the exact
+		// replay failure (not compact replay exhaustion).
+		buildCompressedLineage := func(t *testing.T, outbound bool, workLimit int) (*injectionDecodeQueue, *injectionWalk, int, *int) {
+			t.Helper()
+			q := newInjectionDecodeQueue(shallowInMerged, outbound)
+			hookBytes := 0
+			q.onNestingDerive = func(_, n int) {
+				hookBytes += n
+			}
+			w := &injectionWalk{
+				queue:                &q,
+				outbound:             outbound,
+				workLimit:            outboundInjectionDecodeWorkBytes,
+				nestingWorkLimit:     workLimit,
+				includeLegacyCovered: true,
+				visit: func(_ int, _, _ injectionDecodeView, _ injectionDecodeAlignment, _ bool, _ *responseDeltaProof) bool {
+					return true
+				},
+			}
+			steps := []injectionDecodeStepKind{
+				injectionStepJSONUnicode,
+				injectionStepUTF7,
+				injectionStepHTMLEntity,
+				injectionStepURLForm,
+				injectionStepQuotedPrintable,
+			}
+			head := 0
+			for _, wantKind := range steps {
+				parent := q.decodeView(head)
+				children, _ := expandResponseDecodeStep(t.Context(), parent.text, responseDecodeStepOptions{
+					applied: parent.applied, additionalInjection: true, recoverQP: true,
+				})
+				var matched *injectionDecodeView
+				for i := range children {
+					if children[i].stepKind == wantKind {
+						matched = &children[i]
+						break
+					}
+				}
+				if matched == nil {
+					t.Fatalf("step kind %d not produced at depth %d", wantKind, parent.depth)
+				}
+				var pn injectionParentNesting
+				if !w.admit(head, parent, false, &pn, *matched) {
+					t.Fatalf("phase-1 admit kind %d stopped walk", wantKind)
+				}
+				head = len(q.views) - 1
+			}
+			w.extended = true
+			return &q, w, head, &hookBytes
+		}
+		findHTMLChild := func(t *testing.T, q *injectionDecodeQueue, head int) (injectionDecodeView, injectionDecodeView) {
+			t.Helper()
+			parent := q.decodeView(head)
+			children, _ := expandResponseDecodeStep(t.Context(), parent.text, responseDecodeStepOptions{
+				applied: parent.applied, additionalInjection: true, recoverQP: true, withSpans: true,
+			})
+			for _, ch := range children {
+				if ch.stepKind == injectionStepHTMLText {
+					return parent, ch
+				}
+			}
+			t.Fatalf("no html_text child produced at compressed head %d", head)
+			return injectionDecodeView{}, injectionDecodeView{}
+		}
+
+		// Measure compact parent + child derivation cost and exact parent replay cost.
+		qMeasure, wMeasure, headMeasure, _ := buildCompressedLineage(t, false, 1<<30)
+		parentMeasure, htmlChildMeasure := findHTMLChild(t, qMeasure, headMeasure)
+		compactParent, _, ok := qMeasure.nesting(headMeasure, &wMeasure.nestingWork, 1<<30)
+		if !ok || !compactParent.compressed {
+			t.Fatalf("expected compressed compact parent (ok=%v compressed=%v)", ok, compactParent.compressed)
+		}
+		compactChild, ok := wMeasure.deriveChildNesting(headMeasure, parentMeasure.text, compactParent, htmlChildMeasure, true)
+		if !ok || compactChild.level <= responseDecodeMaxDepth {
+			t.Fatalf("expected compact child to exceed depth cap (ok=%v level=%d)", ok, compactChild.level)
+		}
+		compactCost := wMeasure.nestingWork
+		exactParent, ok := qMeasure.exactNesting(headMeasure, &wMeasure.nestingWork, 1<<30)
+		if !ok {
+			t.Fatal("exactNesting measurement failed")
+		}
+		exactParentCost := wMeasure.nestingWork - compactCost
+		exactChild, ok := wMeasure.deriveChildNesting(headMeasure, parentMeasure.text, exactParent, htmlChildMeasure, false)
+		if !ok || exactChild.level > responseDecodeMaxDepth {
+			t.Fatalf("expected exact child within depth cap (ok=%v level=%d)", ok, exactChild.level)
+		}
+		exactChildCost := wMeasure.nestingWork - compactCost - exactParentCost
+		if compactCost <= 0 || exactParentCost <= 0 || exactChildCost <= 0 {
+			t.Fatalf("invalid measured costs: compact=%d exactParent=%d exactChild=%d", compactCost, exactParentCost, exactChildCost)
+		}
+
+		// Limit strictly between compactCost and compactCost+exactParentCost:
+		// compact replay completes, then exact replay hits the cap and fails closed.
+		exactCapLimit := compactCost + exactParentCost/2
+		for _, outbound := range []bool{false, true} {
+			qLim, wLim, headLim, hookLim := buildCompressedLineage(t, outbound, exactCapLimit)
+			parentLim, htmlChildLim := findHTMLChild(t, qLim, headLim)
+			var pnLim injectionParentNesting
+			beforeViews := len(qLim.views)
+			if !wLim.admit(headLim, parentLim, true, &pnLim, htmlChildLim) {
+				t.Fatalf("outbound=%v admit stopped walk", outbound)
+			}
+			if !pnLim.ready || !pnLim.nesting.compressed {
+				t.Fatalf("outbound=%v compact replay did not complete before exact failure (ready=%v compressed=%v)",
+					outbound, pnLim.ready, pnLim.nesting.compressed)
+			}
+			if pnLim.exactReady || !pnLim.exactExhausted {
+				t.Fatalf("outbound=%v did not reach exact replay failure (exactReady=%v exactExhausted=%v)",
+					outbound, pnLim.exactReady, pnLim.exactExhausted)
+			}
+			if !wLim.incomplete || len(qLim.views) != beforeViews {
+				t.Fatalf("outbound=%v failed exact replay was not rejected (incomplete=%v views %d->%d)",
+					outbound, wLim.incomplete, beforeViews, len(qLim.views))
+			}
+			if wLim.nestingWork != compactCost || *hookLim != compactCost || wLim.nestingWork > exactCapLimit {
+				t.Fatalf("outbound=%v work=%d hook=%d, want compactCost=%d (<= %d)",
+					outbound, wLim.nestingWork, *hookLim, compactCost, exactCapLimit)
+			}
+		}
+
+		// Also verify end-to-end runInjectionWalk by measuring the exact
+		// cumulative work right before the first exact replay in fullWalk, then
+		// capping between that work and exactParentCost so compact replay runs
+		// and exact replay fails closed.
+		type deriveEvent struct {
+			index int
+			bytes int
+		}
+		var fullEvents []deriveEvent
 		fullWalk, err := runInjectionWalk(t.Context(), shallowInMerged, injectionWalkOptions{
 			outboundWorkLimit:    outboundInjectionDecodeWorkBytes,
 			includeLegacyCovered: true,
+			onNestingDerive: func(index, n int) {
+				fullEvents = append(fullEvents, deriveEvent{index: index, bytes: n})
+			},
 		}, func(_ int, _, _ injectionDecodeView, _ injectionDecodeAlignment, _ bool, _ *responseDeltaProof) bool {
 			return true
 		})
@@ -1975,10 +2124,32 @@ func TestInjectionDecodeNestingRecomputationWorkBounded(t *testing.T) {
 		if fullWalk.incomplete || fullWalk.nestingWork == 0 {
 			t.Fatalf("expected complete compressed walk with positive nestingWork, got incomplete=%v work=%d", fullWalk.incomplete, fullWalk.nestingWork)
 		}
-
-		// Cap nestingWorkLimit to half the required work so exactNesting
-		// cannot complete and must fail closed without exceeding the cap.
-		tightLimit := fullWalk.nestingWork / 2
+		// In this ~2 KiB walk every ancestor map fits in cache after its first
+		// compact derivation, so the first time a depth-1 view is entered again
+		// after another index is the start of the first exactNesting replay.
+		seenDepth1 := make(map[int]bool)
+		workBeforeFirstExact := 0
+		foundFirstExact := false
+		prevIndex := -1
+		for _, ev := range fullEvents {
+			if ev.index != prevIndex && fullWalk.queue.views[ev.index].depth == 1 {
+				if seenDepth1[ev.index] {
+					foundFirstExact = true
+					break
+				}
+				seenDepth1[ev.index] = true
+			}
+			prevIndex = ev.index
+			workBeforeFirstExact += ev.bytes
+		}
+		if !foundFirstExact || workBeforeFirstExact < compactCost {
+			t.Fatalf("failed to locate first exact replay in fullWalk (found=%v workBeforeFirstExact=%d compactCost=%d)",
+				foundFirstExact, workBeforeFirstExact, compactCost)
+		}
+		tightLimit := workBeforeFirstExact + exactParentCost/2
+		if tightLimit >= fullWalk.nestingWork {
+			t.Fatalf("invalid tightLimit=%d >= fullWalk.nestingWork=%d", tightLimit, fullWalk.nestingWork)
+		}
 		for _, outbound := range []bool{false, true} {
 			ctx := t.Context()
 			if outbound {
@@ -1998,11 +2169,15 @@ func TestInjectionDecodeNestingRecomputationWorkBounded(t *testing.T) {
 			if err != nil {
 				t.Fatalf("outbound=%v limited walk failed: %v", outbound, err)
 			}
+			if limited.nestingWork < workBeforeFirstExact {
+				t.Fatalf("outbound=%v stopped before compact replay completed: nestingWork=%d < workBeforeFirstExact=%d",
+					outbound, limited.nestingWork, workBeforeFirstExact)
+			}
 			if hookBytes != limited.nestingWork || limited.nestingWork > tightLimit {
 				t.Fatalf("outbound=%v nestingWork=%d (hook=%d) exceeded tightLimit=%d", outbound, limited.nestingWork, hookBytes, tightLimit)
 			}
 			if !limited.incomplete {
-				t.Fatalf("outbound=%v compressed walk with exhausted nesting budget was not marked incomplete", outbound)
+				t.Fatalf("outbound=%v compressed walk with exhausted exact-replay budget was not marked incomplete", outbound)
 			}
 		}
 
@@ -2449,15 +2624,19 @@ func TestInjectionDecodeNestingRecomputationWorkBounded(t *testing.T) {
 		for _, tc := range cases {
 			t.Run(tc.name, func(t *testing.T) {
 				// Differential check: bounded walk matches effectively unbounded walk.
+				// Use the same higher outboundWorkLimit for both comparison walks so
+				// nestingLimit() does not clamp the 1 GiB reference down to 32 MiB on
+				// outbound walks; keep the production-limit verdict checks below.
+				const compareOutboundWorkLimit = 1 << 30
 				for _, outbound := range []bool{false, true} {
 					ctx := t.Context()
 					if outbound {
 						ctx = context.WithValue(ctx, outboundInjectionContextKey{}, true)
 					}
-					collect := func(limit int) ([]string, bool, int) {
+					collect := func(limit int) ([]string, bool, int, int) {
 						var visited []string
 						w, err := runInjectionWalk(ctx, tc.text, injectionWalkOptions{
-							outboundWorkLimit:    outboundInjectionDecodeWorkBytes,
+							outboundWorkLimit:    compareOutboundWorkLimit,
 							nestingWorkLimit:     limit,
 							includeLegacyCovered: true,
 						}, func(_ int, _, view injectionDecodeView, _ injectionDecodeAlignment, _ bool, _ *responseDeltaProof) bool {
@@ -2467,10 +2646,13 @@ func TestInjectionDecodeNestingRecomputationWorkBounded(t *testing.T) {
 						if err != nil {
 							t.Fatalf("walk failed: %v", err)
 						}
-						return visited, w.incomplete, w.nestingWork
+						return visited, w.incomplete, w.nestingWork, w.nestingLimit()
 					}
-					gotViews, gotInc, gotWork := collect(injectionNestingWorkBytes)
-					wantViews, wantInc, wantWork := collect(1 << 30)
+					gotViews, gotInc, gotWork, gotLimit := collect(injectionNestingWorkBytes)
+					wantViews, wantInc, wantWork, wantLimit := collect(1 << 30)
+					if gotLimit != injectionNestingWorkBytes || wantLimit != 1<<30 || gotLimit == wantLimit {
+						t.Fatalf("outbound=%v effective nesting limits not distinct: got=%d want=%d", outbound, gotLimit, wantLimit)
+					}
 					if gotInc != wantInc || gotWork != wantWork || !reflect.DeepEqual(gotViews, wantViews) {
 						t.Fatalf("outbound=%v parity mismatch: inc %v!=%v work %d!=%d views %d!=%d",
 							outbound, gotInc, wantInc, gotWork, wantWork, len(gotViews), len(wantViews))
