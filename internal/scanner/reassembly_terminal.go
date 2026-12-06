@@ -7,10 +7,12 @@ import (
 	"crypto/sha256"
 	"fmt"
 	"math"
+	"math/bits"
 	"regexp"
 	"regexp/syntax"
 	"slices"
 	"strings"
+	"sync"
 	"unicode/utf8"
 
 	"github.com/luckyPipewrench/pipelock/internal/carddlp"
@@ -574,6 +576,34 @@ func (p *reassemblyPlan) admitsAssembledView(text string) bool {
 	return probe.admitted || p.assembled.nestedHex && assembledOuterAdmits(p, text, 0)
 }
 
+type assembledScratch struct {
+	predecoded  [5][8]assembledPredecodedLane
+	readyMask   uint64
+	shapeStates []uint64
+}
+
+var assembledScratchPool = sync.Pool{New: func() any { return &assembledScratch{} }}
+
+func getAssembledScratch() *assembledScratch {
+	sc, _ := assembledScratchPool.Get().(*assembledScratch)
+	if sc == nil {
+		return &assembledScratch{}
+	}
+	return sc
+}
+
+func putAssembledScratch(sc *assembledScratch) {
+	for mask := sc.readyMask; mask != 0; mask &= mask - 1 {
+		bit := bits.TrailingZeros64(mask)
+		l := &sc.predecoded[bit/8][bit%8]
+		l.ready = false
+		l.data = nil
+		l.digitPrefix = nil
+	}
+	sc.readyMask = 0
+	assembledScratchPool.Put(sc)
+}
+
 func assembledLayer(p *reassemblyPlan, text string, budget *assembledBudget, skip uint8) reassemblyResult {
 	patternSet := budget.patterns
 	if patternSet != textDLPAllPatterns && patternSet != textDLPCardPatterns {
@@ -584,7 +614,8 @@ func assembledLayer(p *reassemblyPlan, text string, budget *assembledBudget, ski
 	if budget.memo != nil {
 		grammarCache.receipt = budget.memo.receiptDecodes
 	}
-	var predecoded [5][8]assembledPredecodedLane
+	scratch := getAssembledScratch()
+	defer putAssembledScratch(scratch)
 	usePredecode := len(text) <= maxAssembledPredecodeBytes && !disableAssembledPredecodeForTest
 	for codec := range reassemblyCodecs {
 		if budget.stopped {
@@ -600,11 +631,13 @@ func assembledLayer(p *reassemblyPlan, text string, budget *assembledBudget, ski
 		symbols, rawEnd := 0, 0
 		previous := int16(0)
 		groups := p.assembled.shapeGroups[patternSet][codec]
-		var scratch [7]uint64 // Canonical shape groups fit on the stack; configured groups may allocate.
-		shapeStates := scratch[:]
-		if len(groups) > len(shapeStates) {
-			shapeStates = make([]uint64, len(groups))
+		// A lane whose whole decoded text lacks the pattern's minimum digit
+		// count cannot match at any later position, so stop testing it.
+		var deadLanes [32]uint8
+		if cap(scratch.shapeStates) < len(groups) {
+			scratch.shapeStates = make([]uint64, len(groups))
 		}
+		shapeStates := scratch.shapeStates[:len(groups)]
 		for i := range groups {
 			shapeStates[i] = groups[i].bias
 		}
@@ -646,6 +679,9 @@ func assembledLayer(p *reassemblyPlan, text string, budget *assembledBudget, ski
 				for hits != 0 {
 					lane := shapePhase(hits)
 					hits &^= uint64(128) << uint(lane*8)
+					if j < len(deadLanes) && deadLanes[j]&(uint8(1)<<uint(lane)) != 0 {
+						continue
+					}
 					entry := group.lanes[lane]
 					shape, phase := entry.shape, entry.phase
 					if budget.decoderOnly && !p.assembled.decoderAllowed[shape.id] || scan.checked[codec] != nil && scan.checked[codec][shape.id]&(uint8(1)<<uint(phase)) != 0 {
@@ -654,9 +690,16 @@ func assembledLayer(p *reassemblyPlan, text string, budget *assembledBudget, ski
 					if (symbols-phase)*c.width >= 8 && shape.pair(codec, phase, symbols, previous, v) {
 						var matched bool
 						if usePredecode {
-							pl := &predecoded[codec][phase]
-							pl.init(text, codec, phase)
-							matched = shape.runPredecoded(pl, assembledPosition{codec, phase, symbols, rawEnd}, &grammarCache)
+							pl := &scratch.predecoded[codec][phase]
+							if !pl.ready {
+								scratch.readyMask |= uint64(1) << uint(codec*8+phase)
+								pl.init(text, codec, phase)
+							}
+							var laneDead bool
+							matched, laneDead = shape.runPredecoded(pl, assembledPosition{codec, phase, symbols, rawEnd}, &grammarCache)
+							if laneDead && j < len(deadLanes) {
+								deadLanes[j] |= uint8(1) << uint(lane)
+							}
 						} else {
 							matched = shape.run(text, codec, phase, symbols, rawEnd, &grammarCache)
 						}
