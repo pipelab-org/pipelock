@@ -219,7 +219,7 @@ func runInjectionWalk(ctx context.Context, content string, options injectionWalk
 			for _, rest := range deferred[i+1:] {
 				w.incomplete = w.incomplete || rest.pending
 			}
-			return w, nil
+			return w, ctx.Err()
 		}
 	}
 	if stop, err := w.expand(ctx, extended, true); stop || err != nil {
@@ -271,7 +271,7 @@ func (w *injectionWalk) expand(ctx context.Context, start int, extended bool) (b
 			if extended {
 				w.incomplete = w.incomplete || remainingPending
 			}
-			return true, nil
+			return true, ctx.Err()
 		}
 	}
 	return false, nil
