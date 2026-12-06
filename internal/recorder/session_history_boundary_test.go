@@ -7,13 +7,15 @@ import (
 	"go/ast"
 	"go/parser"
 	"go/token"
-	"io/fs"
 	"os"
+	"path"
 	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
 	"testing"
+
+	"github.com/luckyPipewrench/pipelock/internal/testwalk"
 )
 
 // Boundary between authoritative history and bounded display reads.
@@ -289,30 +291,17 @@ func findDisplayBudgetCallers(t *testing.T, root string) map[displayBudgetCaller
 	t.Helper()
 	found := make(map[displayBudgetCaller]bool)
 	fset := token.NewFileSet()
-	err := filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
-		if err != nil {
-			return err
-		}
-		if d.IsDir() {
-			switch d.Name() {
-			case ".git", "vendor", "testdata", "node_modules", ".design-inputs":
-				return filepath.SkipDir
-			}
-			return nil
-		}
-		if !strings.HasSuffix(path, ".go") || strings.HasSuffix(path, "_test.go") {
-			return nil
-		}
-		rel, err := filepath.Rel(root, path)
-		if err != nil {
-			return err
-		}
-		rel = filepath.ToSlash(rel)
-		pkgDir := filepath.ToSlash(filepath.Dir(rel))
+	err := testwalk.WalkGoFiles(root, testwalk.Options{}, func(goFile testwalk.GoFile) error {
+		rel := goFile.Rel
+		pkgDir := path.Dir(rel)
 		if pkgDir == recorderPkgDir {
 			return nil // the recorder's own call graph is checked above
 		}
-		file, err := parser.ParseFile(fset, path, nil, parser.SkipObjectResolution)
+		src, err := goFile.Read()
+		if err != nil {
+			return err
+		}
+		file, err := parser.ParseFile(fset, goFile.Path, src, parser.SkipObjectResolution)
 		if err != nil {
 			return err
 		}

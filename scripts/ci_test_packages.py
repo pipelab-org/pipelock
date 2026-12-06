@@ -44,6 +44,7 @@ import json
 import math
 import os
 import re
+import stat
 import shlex
 import signal
 import subprocess
@@ -217,6 +218,160 @@ def runs_external_program(text: str) -> bool:
     return False
 
 
+def _safe_is_file(path: Path) -> bool:
+    try:
+        return path.is_file()
+    except PermissionError:
+        return False
+
+
+def _safe_is_dir(path: Path) -> bool:
+    try:
+        return path.is_dir()
+    except PermissionError:
+        return False
+
+
+def _unquote_go_mod_token(token: str) -> str:
+    if len(token) >= 2 and token[0] == token[-1] and token[0] in {'"', "`"}:
+        return token[1:-1]
+    return token
+
+
+def _read_module_path(go_mod: Path) -> str:
+    try:
+        mode = go_mod.stat().st_mode
+    except (FileNotFoundError, NotADirectoryError):
+        return ""
+    if not stat.S_ISREG(mode):
+        return ""
+    # Permission and I/O failures stay errors. An unreadable module path is
+    # not an empty path, or a toolchain tree would be scanned as project source.
+    text = go_mod.read_text(encoding="utf-8", errors="replace")
+    in_module_block = False
+    in_other_block = False
+    for raw_line in text.splitlines():
+        line = raw_line.split("//", 1)[0].strip()
+        if not line:
+            continue
+        if in_other_block:
+            if ")" in line:
+                in_other_block = False
+            continue
+        if in_module_block:
+            if line == ")":
+                in_module_block = False
+                continue
+            token = line.removesuffix(")").strip()
+            fields = token.split()
+            if len(fields) == 1:
+                return _unquote_go_mod_token(fields[0])
+            if ")" in line:
+                in_module_block = False
+            continue
+        fields = line.split()
+        if fields[0] != "module":
+            if "(" in line and ")" not in line:
+                in_other_block = True
+            continue
+        rest = line[len("module"):].strip()
+        if rest.startswith("("):
+            after = rest[1:].strip()
+            if after.endswith(")"):
+                inner = after[:-1].strip().split()
+                if len(inner) == 1:
+                    return _unquote_go_mod_token(inner[0])
+                continue
+            in_module_block = True
+            inner = after.split()
+            if len(inner) == 1:
+                return _unquote_go_mod_token(inner[0])
+            continue
+        if len(fields) == 2:
+            return _unquote_go_mod_token(fields[1])
+    return ""
+
+
+def _toolchain_file_markers(path: Path) -> bool:
+    """True when pkg/tool is paired with a readable toolchain marker.
+
+    An unreadable VERSION is ignored when go.env or bin/go already identifies
+    the tree. It is an error when it is the only marker.
+    """
+    if not _safe_is_dir(path / "pkg" / "tool"):
+        return False
+    version = path / "VERSION"
+    version_error = None
+    if _safe_is_file(version):
+        try:
+            lines = version.read_text(encoding="utf-8", errors="replace").splitlines()
+            first = lines[0].strip() if lines else ""
+            if first.startswith(("go1.", "devel ")):
+                return True
+        except OSError as err:
+            version_error = err
+    if (
+        _safe_is_file(path / "go.env")
+        or _safe_is_file(path / "bin" / "go")
+        or _safe_is_file(path / "bin" / "go.exe")
+    ):
+        return True
+    if version_error is not None:
+        raise version_error
+    return False
+
+
+def _is_go_toolchain_root(path: Path) -> bool:
+    if not os.access(path, os.X_OK):
+        return False
+    go_mod = path / "src" / "go.mod"
+    try:
+        module = _read_module_path(go_mod)
+    except OSError:
+        module = None
+    else:
+        if module == "std":
+            return True
+    if _toolchain_file_markers(path):
+        return True
+    if module is None:
+        raise OSError(f"cannot read {go_mod}")
+    return False
+
+
+def go_env_skip_dirs() -> list[Path]:
+    raw: list[str] = []
+    for key in ("GOROOT", "GOMODCACHE", "GOCACHE", "GOTOOLDIR"):
+        value = os.environ.get(key, "").strip()
+        if value:
+            raw.append(value)
+    for entry in os.environ.get("GOPATH", "").split(os.pathsep):
+        entry = entry.strip()
+        if entry:
+            raw.append(entry)
+            raw.append(os.path.join(entry, "pkg", "mod"))
+    return [Path(item) for item in raw if _safe_is_dir(Path(item))]
+
+
+def should_skip_repo_dir(path: Path, env_skip_dirs: list[Path]) -> bool:
+    name = path.name
+    if name.startswith((".", "_")) or name in {"testdata", "vendor", "node_modules"}:
+        return True
+    # os.walk(..., followlinks=False) never descends into symlinked directories;
+    # prune them before probing metadata so an external symlink cannot abort scans.
+    if path.is_symlink():
+        return True
+    for skip in env_skip_dirs:
+        try:
+            if os.path.samefile(path, skip):
+                return True
+        except FileNotFoundError:
+            continue
+    if _safe_is_file(path / "go.mod"):
+        return True
+    return _is_go_toolchain_root(path)
+
+
 def go_tool_dirs(root: Path = ROOT) -> tuple[set[str], set[str]]:
     """Repository-relative directories whose tests run fresh.
 
@@ -228,13 +383,17 @@ def go_tool_dirs(root: Path = ROOT) -> tuple[set[str], set[str]]:
     """
     library: set[str] = set()
     test: set[str] = set()
+    env_skip_dirs = go_env_skip_dirs()
     for directory, subdirs, files in os.walk(root):
-        subdirs[:] = sorted(d for d in subdirs if not d.startswith(".") and d not in {"testdata", "node_modules"})
+        dir_path = Path(directory)
+        subdirs[:] = sorted(
+            d for d in subdirs if not should_skip_repo_dir(dir_path / d, env_skip_dirs)
+        )
         for filename in files:
             if not filename.endswith(".go"):
                 continue
-            text = (Path(directory) / filename).read_text(encoding="utf-8", errors="replace")
-            rel = Path(directory).relative_to(root).as_posix()
+            text = (dir_path / filename).read_text(encoding="utf-8", errors="replace")
+            rel = dir_path.relative_to(root).as_posix()
             if GO_TOOL_EXEC_RE.search(text) and GO_TOOL_NAME_RE.search(text):
                 (test if filename.endswith("_test.go") else library).add(rel)
             elif filename.endswith("_test.go") and runs_external_program(text):
