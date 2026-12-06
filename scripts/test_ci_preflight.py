@@ -4,11 +4,13 @@
 
 from __future__ import annotations
 
+import os
 import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 import yaml
 
@@ -132,15 +134,26 @@ class PreflightPlanTest(unittest.TestCase):
         self.assertIn("ci_preflight:", result.stderr)
 
     def test_cross_package_rename_plans_both_source_and_destination(self) -> None:
+        body = (
+            "package small\n\n"
+            "func movedHelper(a, b int) int {\n"
+            "\tsum := a + b\n"
+            "\treturn sum * 2\n"
+            "}\n"
+        )
+        (self.repo / "internal" / "small" / "a.go").write_text(body, encoding="utf-8")
         (self.repo / "internal" / "small" / "b.go").write_text("package small\nfunc keep() {}\n", encoding="utf-8")
         self._git("add", ".")
-        self._git("commit", "-m", "add b")
+        self._git("commit", "-m", "add moveable file")
         self.base = self._git("rev-parse", "HEAD").strip()
         dest_dir = self.repo / "internal" / "other"
         dest_dir.mkdir()
         (self.repo / "internal" / "small" / "a.go").rename(dest_dir / "a.go")
-        (dest_dir / "a.go").write_text("package other\n", encoding="utf-8")
+        (dest_dir / "a.go").write_text(body.replace("package small", "package other", 1), encoding="utf-8")
         self._git("add", "-A")
+        # Confirm Git detects an actual staged rename (R) rather than delete+add.
+        staged_status = self._git("status", "--porcelain", "-z")
+        self.assertTrue(staged_status.startswith("R  "), repr(staged_status))
         # Staged rename includes both source and destination packages.
         merge_base, staged_paths = ci_preflight.changed_files(self.repo, self.base)
         staged_steps, _ = ci_preflight.build_plan(self.repo, merge_base, staged_paths)
@@ -167,7 +180,8 @@ class PreflightPlanTest(unittest.TestCase):
         (ent_dir / "only.go").write_text("//go:build enterprise\n\npackage only\n// edit\n", encoding="utf-8")
         (lin_dir / "lin.go").write_text("//go:build linux\n\npackage linonly\n// edit\n", encoding="utf-8")
         merge_base, paths = ci_preflight.changed_files(self.repo, self.base)
-        steps, _ = ci_preflight.build_plan(self.repo, merge_base, paths, skip_race=True)
+        with patch.dict(os.environ, {"GOOS": "linux"}):
+            steps, _ = ci_preflight.build_plan(self.repo, merge_base, paths, skip_race=True)
         by_label = {label: cmd for label, cmd, _ in steps}
         self.assertEqual(by_label["go vet (OSS)"], ["go", "vet", "./internal/linonly"])
         self.assertEqual(
