@@ -352,8 +352,9 @@ func assembledNestedHexRunEscape(p *reassemblyPlan, view, decoded string, escape
 
 // buildAssembledHexSegs partitions textViews[phase] into unchanged slices of
 // base.views[0..1] (parity-adjusted) and newly decoded changed spans, inserting
-// zero-width changed markers at deletion seams so adjacent unchanged runs are
-// still inspected across the seam.
+// zero-width changed markers at deletion seams (including truncated base-view
+// start and end boundaries) so adjacent unchanged runs and newly exposed view
+// edges are still inspected.
 func buildAssembledHexSegs(base *assembledNestedBase, nibbles string, edits []matchingEdit, phase int) []assembledByteSeg {
 	viewLen := max(0, (len(nibbles)-phase)/2)
 	if viewLen == 0 {
@@ -379,6 +380,7 @@ func buildAssembledHexSegs(base *assembledNestedBase, nibbles string, edits []ma
 
 	prevJHi := 0
 	bCur, uCur := 0, 0
+	lastBaseTruncated := false
 	addUnchanged := func(uEnd int) {
 		if uEnd <= uCur {
 			return
@@ -395,22 +397,24 @@ func buildAssembledHexSegs(base *assembledNestedBase, nibbles string, edits []ma
 		if jHi <= jLo {
 			return
 		}
-		if jLo > prevJHi || len(segs) > 0 || (len(edits) > 0 && edits[0].viewStart == 0) {
-			// Emit changed span [prevJHi, jLo) or a zero-width seam marker when
-			// two unchanged runs meet across a deletion (including at BOF).
-			emitChanged(prevJHi, jLo)
-		}
 		nText := 2*jLo + phase
 		nBase := bCur + (nText - uCur)
 		basePhase := nBase & 1
 		baseByteLo := (nBase - basePhase) / 2
 		baseByteHi := baseByteLo + (jHi - jLo)
+		if jLo > prevJHi || len(segs) > 0 || baseByteLo > 0 {
+			// Emit changed span [prevJHi, jLo), or a zero-width seam marker when
+			// two unchanged runs meet across a deletion or when the first
+			// unchanged slice starts after byte 0 of its base view (BOF deletion).
+			emitChanged(prevJHi, jLo)
+		}
 		segs = append(segs, assembledByteSeg{
 			data:      base.views[basePhase][baseByteLo:baseByteHi],
 			viewStart: jLo,
 			changed:   false,
 		})
 		prevJHi = jHi
+		lastBaseTruncated = baseByteHi < len(base.views[basePhase])
 	}
 
 	for _, edit := range edits {
@@ -418,7 +422,7 @@ func buildAssembledHexSegs(base *assembledNestedBase, nibbles string, edits []ma
 		bCur, uCur = edit.sourceEnd, edit.viewEnd
 	}
 	addUnchanged(len(nibbles))
-	if prevJHi < viewLen || (len(edits) > 0 && edits[len(edits)-1].viewEnd == len(nibbles)) {
+	if prevJHi < viewLen || lastBaseTruncated {
 		emitChanged(prevJHi, viewLen)
 	}
 	return segs

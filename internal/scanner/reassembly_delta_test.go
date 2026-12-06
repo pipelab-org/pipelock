@@ -500,13 +500,40 @@ func TestReassemblyDelta_VirtualSegmentsExactParity(t *testing.T) {
 		views:   baseViews,
 	}
 
+	// mapVariantByteToBase maps decoded byte index byteIdx of wantViews[ph] back
+	// to its (basePhase, baseByte) inside base.views if both of its nibbles lie
+	// in an unchanged run of edits.
+	mapVariantByteToBase := func(edits []matchingEdit, varLen, ph, byteIdx int) (basePhase, baseByte int, ok bool) {
+		n0 := 2*byteIdx + ph
+		bCur, uCur := 0, 0
+		checkRun := func(uEnd int) bool {
+			if uCur <= n0 && n0+2 <= uEnd {
+				nBase := bCur + (n0 - uCur)
+				basePhase = nBase & 1
+				baseByte = (nBase - basePhase) / 2
+				ok = true
+				return true
+			}
+			return false
+		}
+		for _, e := range edits {
+			if checkRun(e.viewStart) {
+				return basePhase, baseByte, true
+			}
+			bCur, uCur = e.sourceEnd, e.viewEnd
+		}
+		checkRun(varLen)
+		return basePhase, baseByte, ok
+	}
+
 	// requireSeams makes every even-length pure deletion prove it left a
-	// zero-width changed marker in the phase where it is byte-aligned: the
-	// probe uses those markers to pick the joins it inspects, and the byte
-	// parity checks below cannot see a dropped marker.
-	checkParity := func(label, vStr string, mustAlign, requireSeams bool) bool {
+	// zero-width changed marker in the phase where it is byte-aligned (including
+	// at view start at==0 and view end at==len(wantViews[ph])): the probe uses
+	// those markers to pick the joins and edges it inspects, and the byte parity
+	// checks below cannot see a dropped marker.
+	checkParityFor := func(curBase *assembledNestedBase, label, vStr string, mustAlign, requireSeams bool) bool {
 		t.Helper()
-		edits, _, ok := responseDeltaEditsWithin(base.nibbles, vStr, assembledDeltaMaxEdits)
+		edits, _, ok := responseDeltaEditsWithin(curBase.nibbles, vStr, assembledDeltaMaxEdits)
 		if !ok || len(edits) == 0 {
 			if mustAlign {
 				t.Fatalf("%s: responseDeltaEditsWithin failed to align (ok=%v edits=%d)", label, ok, len(edits))
@@ -516,20 +543,34 @@ func TestReassemblyDelta_VirtualSegmentsExactParity(t *testing.T) {
 		wantViews := assembledHexViews(vStr, &assembledBudget{})
 		anyPhaseChanged := false
 		for ph := range 2 {
-			segs := buildAssembledHexSegs(base, vStr, edits, ph)
+			segs := buildAssembledHexSegs(curBase, vStr, edits, ph)
 			gotView := assembledSegsMaterialize(segs)
 			if gotView != wantViews[ph] {
 				t.Fatalf("%s phase %d: hex seg mismatch (got len %d, want len %d)", label, ph, len(gotView), len(wantViews[ph]))
+			}
+			for i := 1; i < len(segs); i++ {
+				if !segs[i-1].changed && !segs[i].changed {
+					t.Fatalf("%s phase %d: adjacent unchanged segments at index %d without intervening changed/seam marker", label, ph, i)
+				}
+			}
+			if len(segs) > 0 && !segs[0].changed {
+				basePhase, baseByte, mapped := mapVariantByteToBase(edits, len(vStr), ph, 0)
+				if !mapped || baseByte != 0 {
+					t.Fatalf("%s phase %d: missing BOF marker when first unchanged slice starts at base.views[%d][%d] (mapped=%v edits=%+v)", label, ph, basePhase, baseByte, mapped, edits)
+				}
+			}
+			if len(segs) > 0 && !segs[len(segs)-1].changed {
+				lastByte := len(wantViews[ph]) - 1
+				basePhase, baseByte, mapped := mapVariantByteToBase(edits, len(vStr), ph, lastByte)
+				if !mapped || baseByte != len(curBase.views[basePhase])-1 {
+					t.Fatalf("%s phase %d: missing EOF marker when last unchanged slice ends at base.views[%d][%d] of len %d (mapped=%v edits=%+v)", label, ph, basePhase, baseByte, len(curBase.views[basePhase]), mapped, edits)
+				}
 			}
 			for _, e := range edits {
 				if !requireSeams || e.viewStart != e.viewEnd || (e.sourceEnd-e.sourceStart)%2 != 0 || e.viewStart%2 != ph {
 					continue
 				}
 				at := (e.viewStart - ph) / 2
-				if at == 0 || at >= len(wantViews[ph]) {
-					// Seams at the start or end of a view are covered separately.
-					continue
-				}
 				found, off := false, 0
 				for _, seg := range segs {
 					if seg.changed && seg.data == "" && off == at {
@@ -568,15 +609,27 @@ func TestReassemblyDelta_VirtualSegmentsExactParity(t *testing.T) {
 		}
 		return true
 	}
+	checkParity := func(label, vStr string, mustAlign, requireSeams bool) bool {
+		t.Helper()
+		return checkParityFor(base, label, vStr, mustAlign, requireSeams)
+	}
 
 	// Deterministic cases that must align and exercise both phases.
 	mid := len(baseNibbles) / 2
-	subOne := []byte(baseNibbles)
-	if subOne[mid] == '0' {
-		subOne[mid] = 'f'
-	} else {
-		subOne[mid] = '0'
+	flipNib := func(b byte) byte {
+		if b == '0' {
+			return 'f'
+		}
+		return '0'
 	}
+	subAt := func(src string, positions ...int) string {
+		out := []byte(src)
+		for _, pos := range positions {
+			out[pos] = flipNib(out[pos])
+		}
+		return string(out)
+	}
+	subOne := subAt(baseNibbles, mid)
 	subMulti := []byte(baseNibbles)
 	for i := mid; i < mid+4; i++ {
 		if subMulti[i] == 'a' {
@@ -585,25 +638,81 @@ func TestReassemblyDelta_VirtualSegmentsExactParity(t *testing.T) {
 			subMulti[i] = 'a'
 		}
 	}
+	n := len(baseNibbles)
 	deterministic := []struct {
 		name    string
 		variant string
 		seams   bool
 	}{
 		{"bof_delete_even", baseNibbles[2:], true},
+		{"bof_delete_odd_1", baseNibbles[1:], false},
 		{"bof_delete_odd_parity_flip", baseNibbles[3:], false},
-		{"eof_delete_even", baseNibbles[:len(baseNibbles)-2], false},
-		{"eof_delete_odd", baseNibbles[:len(baseNibbles)-3], false},
+		{"bof_insert_odd", "f" + baseNibbles, false},
+		{"bof_insert_even", "fe" + baseNibbles, false},
+		{"bof_sub_single", subAt(baseNibbles, 0), false},
+		{"bof_sub_even", subAt(baseNibbles, 0, 1), false},
+		{"bof_shrink_sub_3_to_1", string(flipNib(baseNibbles[0])) + baseNibbles[3:], false},
+		{"eof_delete_even", baseNibbles[:n-2], true},
+		{"eof_delete_even_before_last_nibble", baseNibbles[:n-3] + baseNibbles[n-1:], true},
+		{"eof_delete_odd_1", baseNibbles[:n-1], false},
+		{"eof_delete_odd", baseNibbles[:n-3], false},
+		{"eof_delete_odd_before_last_nibble", baseNibbles[:n-4] + baseNibbles[n-1:], false},
+		{"eof_insert_odd", baseNibbles + "f", false},
+		{"eof_insert_even", baseNibbles + "fe", false},
+		{"eof_sub_single", subAt(baseNibbles, n-1), false},
+		{"eof_sub_even", subAt(baseNibbles, n-2, n-1), false},
+		{"eof_shrink_sub_3_to_1", baseNibbles[:n-3] + string(flipNib(baseNibbles[n-1])), false},
 		{"interior_insert_even", baseNibbles[:mid] + "dead" + baseNibbles[mid:], false},
 		{"interior_insert_odd_parity_flip", baseNibbles[:mid] + "bee" + baseNibbles[mid:], false},
 		{"interior_delete_even", baseNibbles[:mid] + baseNibbles[mid+4:], true},
 		{"interior_delete_odd_parity_flip", baseNibbles[:mid] + baseNibbles[mid+3:], false},
-		{"substitution_single", string(subOne), false},
+		{"substitution_single", subOne, false},
 		{"substitution_multi", string(subMulti), false},
-		{"combined_ins_del_sub", baseNibbles[1:mid-10] + "cafe1" + baseNibbles[mid-10:mid+20] + baseNibbles[mid+23:len(baseNibbles)-2], false},
+		{"combined_ins_del_sub", baseNibbles[1:mid-10] + "cafe1" + baseNibbles[mid-10:mid+20] + baseNibbles[mid+23:n-2], false},
 	}
 	for _, tc := range deterministic {
 		checkParity(tc.name, tc.variant, true, tc.seams)
+	}
+
+	// Synthetic base where nibble 0 != nibble 2 so BOF even deletion lands at
+	// edit {0,2,0,0}, and a matching-prefix base where nibble 0 == nibble 1 so
+	// 1-nibble BOF deletion lands at {1,2,1,1}.
+	distinctBaseNibbles := string(flipNib(baseNibbles[2])) + baseNibbles[1:]
+	distinctBase := &assembledNestedBase{
+		nibbles: distinctBaseNibbles,
+		views:   assembledHexViews(distinctBaseNibbles, &assembledBudget{}),
+	}
+	checkParityFor(distinctBase, "bof_delete_even_exact_zero", distinctBaseNibbles[2:], true, true)
+	sameFirstTwoNibbles := string(baseNibbles[1]) + baseNibbles[1:]
+	sameFirstTwoBase := &assembledNestedBase{
+		nibbles: sameFirstTwoNibbles,
+		views:   assembledHexViews(sameFirstTwoNibbles, &assembledBudget{}),
+	}
+	checkParityFor(sameFirstTwoBase, "bof_delete_odd_1_aligned", sameFirstTwoNibbles[1:], true, false)
+
+	// Odd-length base to cover opposite EOF parity for all edge edit classes.
+	oddBaseNibbles := baseNibbles[:n-1]
+	oddBase := &assembledNestedBase{
+		nibbles: oddBaseNibbles,
+		views:   assembledHexViews(oddBaseNibbles, &assembledBudget{}),
+	}
+	m := len(oddBaseNibbles)
+	for _, tc := range []struct {
+		name    string
+		variant string
+		seams   bool
+	}{
+		{"odd_base_eof_delete_even", oddBaseNibbles[:m-2], true},
+		{"odd_base_eof_delete_even_before_last_nibble", oddBaseNibbles[:m-3] + oddBaseNibbles[m-1:], true},
+		{"odd_base_eof_delete_odd_1", oddBaseNibbles[:m-1], false},
+		{"odd_base_eof_delete_odd_3", oddBaseNibbles[:m-3], false},
+		{"odd_base_eof_delete_odd_before_last_nibble", oddBaseNibbles[:m-4] + oddBaseNibbles[m-1:], false},
+		{"odd_base_eof_insert_odd", oddBaseNibbles + "f", false},
+		{"odd_base_eof_insert_even", oddBaseNibbles + "fe", false},
+		{"odd_base_eof_sub_single", subAt(oddBaseNibbles, m-1), false},
+		{"odd_base_eof_sub_even", subAt(oddBaseNibbles, m-2, m-1), false},
+	} {
+		checkParityFor(oddBase, tc.name, tc.variant, true, tc.seams)
 	}
 
 	// Randomized supplementary coverage.
@@ -1981,6 +2090,138 @@ func TestReassemblyDelta_CardAndBuiltinParity(t *testing.T) {
 					requireEnforcingMatchValue(t, "delta", got.findings, tc.wantPattern, tc.wantValue)
 				})
 			}
+		})
+	}
+}
+
+func TestReassemblyDelta_ViewBoundaryDeletionRevealsWordBoundarySecret(t *testing.T) {
+	cfg := config.Defaults()
+	cfg.Internal = nil
+	cfg.DLP.ScanEnv = false
+	sc := MustNew(cfg)
+	t.Cleanup(sc.Close)
+	p := sc.reassemblyPlan
+
+	// Existing shipped \b-anchored pattern ("Mailgun API Key": \bkey-[a-zA-Z0-9]{32}\b),
+	// 36 bytes (exact multiple of 3 for padding-free Base64). Built from split
+	// strings to satisfy gosec G101.
+	secret := "key-" + strings.Repeat("a1b2c3d4", 4)
+	const wantPattern = "Mailgun API Key"
+
+	// "000" is 3 word characters -> 4 exact Base64 chars ("MDAw") -> 8 outer
+	// hex nibbles ("4d444177"). Three leading word chars defeat both \b and
+	// relaxSingleGluedBoundary in base; three trailing word chars defeat \b.
+	// In JSON-unescaped text, `\u4d44\u4177` decodes to two non-hex CJK runes,
+	// purely deleting those 8 outer hex nibbles.
+	secretB64 := base64.StdEncoding.EncodeToString([]byte(secret))
+	outerSecret := hex.EncodeToString([]byte(secretB64))
+	glueB64 := base64.StdEncoding.EncodeToString([]byte("000"))
+	outerGlue := hex.EncodeToString([]byte(glueB64))
+	if outerGlue != "4d444177" || outerSecret[0] == outerGlue[0] {
+		t.Fatalf("unexpected fixture encoding: outerGlue=%q outerSecretPrefix=%q", outerGlue, outerSecret[:2])
+	}
+	// Non-Base64, non-escape filler large enough to exceed assembledDeltaMinBytes.
+	filler := strings.Repeat(" -:;.,!? ", 300)
+	outerFiller := hex.EncodeToString([]byte(filler))
+
+	cases := []struct {
+		name             string
+		baseOuter        string
+		varOuter         string
+		rawWithEscape    string
+		wantEditViewAt   int
+		wantMarkerPhase  int
+		wantMarkerOffset int
+	}{
+		{
+			// Leading nibble "a" matches in base and variant while outerGlue[0]
+			// != outerSecret[0], so responseDeltaEditsWithin aligns the deletion
+			// at viewStart=1 (not 0). Phase 1 loses 4 bytes ("MDAw") at BOF.
+			name:             "bof_deletion_aligned_at_nibble_1",
+			baseOuter:        "a" + outerGlue + outerSecret + outerFiller,
+			varOuter:         "a" + outerSecret + outerFiller,
+			rawWithEscape:    `a\u4d44\u4177` + outerSecret + outerFiller,
+			wantEditViewAt:   1,
+			wantMarkerPhase:  1,
+			wantMarkerOffset: 0,
+		},
+		{
+			// Leading nibble "a" aligns outerSecret in phase 1; trailing nibble
+			// "f" matches in base and variant so responseDeltaEditsWithin aligns
+			// the deletion 1 nibble before EOF (viewEnd = len(nibbles)-1).
+			// Phase 1 loses 4 bytes ("MDAw") at EOF.
+			name:             "eof_deletion_aligned_before_last_nibble",
+			baseOuter:        "a" + outerFiller + outerSecret + outerGlue + "f",
+			varOuter:         "a" + outerFiller + outerSecret + "f",
+			rawWithEscape:    "a" + outerFiller + outerSecret + `\u4d44\u4177` + "f",
+			wantEditViewAt:   1 + len(outerFiller) + len(outerSecret),
+			wantMarkerPhase:  1,
+			wantMarkerOffset: len(filler) + len(secretB64),
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			// Verify full nested-hex inspection detects the secret in variant
+			// and does not match in base.
+			wantFull := assembledNestedHexFull(p, tc.varOuter, "", &assembledBudget{
+				patterns: textDLPAllPatterns,
+				produced: map[assembledIdentity]struct{}{},
+			}, false)
+			if wantFull.incomplete || wantFull.stopped {
+				t.Fatalf("full inspection incomplete=%v stopped=%v", wantFull.incomplete, wantFull.stopped)
+			}
+			requireEnforcingMatchValue(t, "full", wantFull.findings, wantPattern, secret)
+
+			t.Run("delta", func(t *testing.T) {
+				baseRes, deltaRes, storedBase := runAssembledNestedHexDeltaWithBase(t, p, textDLPAllPatterns, tc.baseOuter, tc.varOuter)
+				if HasEnforcingMatch(baseRes.findings) {
+					t.Fatalf("base unexpectedly matched: %v", matchNames(baseRes.findings))
+				}
+				if storedBase.layerRecheck != 0 {
+					t.Fatalf("expected base layerRecheck == 0 so delta must rely on probe, got %d", storedBase.layerRecheck)
+				}
+				nibbles, ok := assembledExtractHexSymbols(tc.varOuter, &assembledBudget{})
+				if !ok {
+					t.Fatal("variant hex projection failed")
+				}
+				edits, _, matched := responseDeltaEditsWithin(storedBase.nibbles, nibbles, assembledDeltaMaxEdits)
+				if !matched || len(edits) != 1 || edits[0].viewStart != tc.wantEditViewAt || edits[0].viewEnd != tc.wantEditViewAt {
+					t.Fatalf("unexpected alignment: matched=%v edits=%+v wantViewAt=%d", matched, edits, tc.wantEditViewAt)
+				}
+				segs := buildAssembledHexSegs(storedBase, nibbles, edits, tc.wantMarkerPhase)
+				foundMarker, off := false, 0
+				for _, seg := range segs {
+					if seg.changed && seg.data == "" && off == tc.wantMarkerOffset {
+						foundMarker = true
+					}
+					off += len(seg.data)
+				}
+				if !foundMarker {
+					t.Fatalf("phase %d missing zero-width boundary marker at byte %d", tc.wantMarkerPhase, tc.wantMarkerOffset)
+				}
+				if deltaRes.incomplete || deltaRes.stopped {
+					t.Fatalf("delta incomplete=%v stopped=%v", deltaRes.incomplete, deltaRes.stopped)
+				}
+				requireEnforcingMatchValue(t, "delta", deltaRes.findings, wantPattern, secret)
+			})
+
+			// End-to-end check through ScanTextForDLP where raw text populates
+			// the nested-hex base and JSON-unicode unescaping produces the
+			// boundary-deleted variant.
+			t.Run("scan_text_dlp", func(t *testing.T) {
+				fullVarRes := sc.ScanTextForDLP(t.Context(), tc.varOuter)
+				if fullVarRes.Incomplete || HasInspectionLimit(fullVarRes.Matches) {
+					t.Fatalf("ScanTextForDLP(variant) incomplete=%v matches=%v", fullVarRes.Incomplete, matchNames(fullVarRes.Matches))
+				}
+				requireEnforcingMatchValue(t, "ScanTextForDLP(variant)", fullVarRes.Matches, wantPattern, secret)
+
+				e2eRes := sc.ScanTextForDLP(t.Context(), tc.rawWithEscape)
+				if e2eRes.Incomplete || HasInspectionLimit(e2eRes.Matches) {
+					t.Fatalf("ScanTextForDLP(rawWithEscape) incomplete=%v matches=%v", e2eRes.Incomplete, matchNames(e2eRes.Matches))
+				}
+				requireEnforcingMatchValue(t, "ScanTextForDLP(rawWithEscape)", e2eRes.Matches, wantPattern, secret)
+			})
 		})
 	}
 }
