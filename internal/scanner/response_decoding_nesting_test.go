@@ -140,6 +140,12 @@ func TestInjectionNestingWithoutSpansCountsLineage(t *testing.T) {
 	if invalid.level != 4 || len(invalid.runs) != 1 || invalid.runs[0].end != len(child) {
 		t.Fatalf("invalid-span fallback = %+v, want one run at level 4", invalid)
 	}
+	// Reversed source bounds whose prefix/tail gaps match still fail validation
+	// and fall back conservatively to parent.level + 1.
+	reversed := deriveInjectionNestingFromSpans(8, uniformInjectionNesting(8, 3), 12, []injectionDecodeSpan{{sourceStart: 5, sourceEnd: 3, viewStart: 5, viewEnd: 7}}, true)
+	if reversed.level != 4 || len(reversed.runs) != 1 || reversed.runs[0].end != 12 {
+		t.Fatalf("reversed-bounds fallback = %+v, want one run at level 4", reversed)
+	}
 }
 
 func TestInjectionNestingMergingNeverLowersLevels(t *testing.T) {
