@@ -6,9 +6,9 @@
 from __future__ import annotations
 
 import argparse
+import fnmatch
 import json
 import os
-import fnmatch
 import shutil
 import subprocess
 import sys
@@ -89,10 +89,11 @@ def change_details(repo: Path, merge_base: str) -> tuple[list[str], list[str]]:
             added_deleted.add(path)
         elif any(c in code for c in "AD"):
             added_deleted.add(path)
-        if code[0] in "RC":
+        if code and code[0] in ("R", "C"):
             added_deleted.add(path)
-            if i < len(entries) and entries[i]:
-                added_deleted.add(entries[i])
+            if i < len(entries):
+                if entries[i]:
+                    added_deleted.add(entries[i])
                 i += 1
     return sorted(added_deleted), sorted(untracked)
 
@@ -103,10 +104,12 @@ def _python_pin(p: str) -> bool:
 
 def _clock_file(p: str) -> bool:
     parts = Path(p).parts
-    return (p.endswith(".go") or
-            (len(parts) == 2 and parts[0] == "configs" and p.endswith(".yaml")) or
-            (len(parts) >= 2 and parts[0] == "examples" and p.endswith((".yaml", ".yml"))) or
-            (len(parts) >= 2 and parts[0] == "charts" and p.endswith(".yaml")))
+    return (
+        p.endswith(".go")
+        or (len(parts) >= 2 and parts[0] == "configs" and p.endswith(".yaml"))
+        or (len(parts) >= 2 and parts[0] == "examples" and p.endswith((".yaml", ".yml")))
+        or (len(parts) >= 2 and parts[0] == "charts" and p.endswith(".yaml"))
+    )
 
 
 def policy_steps(paths: list[str], added_or_deleted_paths: list[str], untracked_paths: list[str]):
@@ -138,25 +141,34 @@ def policy_steps(paths: list[str], added_or_deleted_paths: list[str], untracked_
 
 
 def check_required_tools(steps: list[tuple[str, list[str], dict[str, str]]]) -> list[str]:
+    extra_tools: dict[str, tuple[str, ...]] = {
+        "docs check": ("rg",),
+        "config consumption policy": ("grep",),
+        "test stability policy": ("go",),
+        "test deadline scaling policy": ("go",),
+        "Go matrix policy": ("python3",),
+        "codecov upload count policy": ("python3",),
+    }
     needed: dict[str, list[str]] = {}
     for label, cmd, _ in steps:
         needed.setdefault(cmd[0], []).append(label)
-        if label == "docs check":
-            needed.setdefault("rg", []).append(label)
-        if label == "config consumption policy":
-            needed.setdefault("grep", []).append(label)
+        for extra in extra_tools.get(label, ()):
+            needed.setdefault(extra, []).append(label)
     errors = []
     for tool, labels in needed.items():
+        unique_labels = list(dict.fromkeys(labels))
         if not shutil.which(tool):
             requirement = "GNU grep -P (Linux / CI-parity gate)" if tool == "grep" else tool
-            errors.append(f"missing required tool {requirement} for {', '.join(labels)}")
+            errors.append(f"missing required tool {requirement} for {', '.join(unique_labels)}")
         elif tool == "grep":
             try:
                 probe = subprocess.run([tool, "-P", ""], input="", text=True, capture_output=True)
                 if probe.returncode not in (0, 1):
                     raise ValueError("grep -P unsupported")
             except (OSError, ValueError):
-                errors.append("missing required tool GNU grep -P (Linux / CI-parity gate) for config consumption policy")
+                errors.append(
+                    f"missing required tool GNU grep -P (Linux / CI-parity gate) for {', '.join(unique_labels)}"
+                )
     return errors
 
 
