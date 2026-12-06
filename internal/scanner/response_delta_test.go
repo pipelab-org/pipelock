@@ -521,3 +521,133 @@ func TestResponseDeltaRequiresPatternProof(t *testing.T) {
 		})
 	}
 }
+
+func TestResponseDeltaCancellation(t *testing.T) {
+	p := memoTestPattern("Delta Cancel Fixture", `fixture`)
+	tree, err := syntax.Parse(p.re.String(), syntax.Perl)
+	if err != nil {
+		t.Fatal(err)
+	}
+	plan, bounded := newResponseDeltaWidth(tree)
+	if !bounded {
+		t.Fatal("fixture pattern has unbounded delta width")
+	}
+	key, eligible := responseNegativePatternKey(p)
+	if !eligible {
+		t.Fatal("fixture pattern is not negative-proof eligible")
+	}
+	known := map[responseNegativeKey]struct{}{key: {}}
+	pad := strings.Repeat("quiet;", 900)
+	parent := pad + "f!xture" + pad + "f!xture" + pad
+	child := pad + "fixture" + pad + "fixture" + pad
+	edits, _, ok := responseDeltaEdits(parent, child)
+	if !ok || len(edits) != 2 {
+		t.Fatalf("expected 2 edits for two-window fixture, ok=%v edits=%d", ok, len(edits))
+	}
+	delta := newResponseDeltaView(known, parent, edits)
+	ranges, ok := delta.plannedRanges(child, plan)
+	if !ok || len(ranges) != 2 {
+		t.Fatalf("expected 2 disjoint delta ranges, ok=%v ranges=%v", ok, ranges)
+	}
+
+	t.Run("matchPlannedCancel_already_canceled", func(t *testing.T) {
+		uncanceled, handled := delta.matchPlannedCancel(p, child, plan, nil)
+		if !handled || len(uncanceled) != 2 {
+			t.Fatalf("uncanceled matchPlannedCancel: handled=%v matches=%d, want true, 2", handled, len(uncanceled))
+		}
+		canceledCtx, cancel := context.WithCancel(t.Context())
+		cancel()
+		got, handled := delta.matchPlannedCancel(p, child, plan, canceledCtx.Err)
+		if !handled || got != nil {
+			t.Fatalf("canceled matchPlannedCancel = (%v, %v), want (nil, true)", got, handled)
+		}
+		// Even when the pattern is unproven on the delta view (which would
+		// otherwise return handled=false before reaching matchRangesCancel),
+		// matchPlannedCancel's entry check must short-circuit with (nil, true).
+		unprovenDelta := newResponseDeltaView(nil, parent, edits)
+		got, handled = unprovenDelta.matchPlannedCancel(p, child, plan, canceledCtx.Err)
+		if !handled || got != nil {
+			t.Fatalf("canceled unproven matchPlannedCancel = (%v, %v), want (nil, true)", got, handled)
+		}
+	})
+
+	t.Run("matchRangesCancel_between_windows_discards_partial", func(t *testing.T) {
+		uncanceled, handled := delta.matchRangesCancel(p, child, ranges, nil)
+		if !handled || len(uncanceled) != 2 {
+			t.Fatalf("uncanceled matchRangesCancel: handled=%v matches=%d, want true, 2", handled, len(uncanceled))
+		}
+		// Window 0 runs and matches "fixture"; window 1 sees cancellation and
+		// must discard the first-window match and return (nil, true).
+		checks := 0
+		outboundErr := func() error {
+			checks++
+			if checks >= 2 {
+				return context.Canceled
+			}
+			return nil
+		}
+		got, handled := delta.matchRangesCancel(p, child, ranges, outboundErr)
+		if !handled || got != nil {
+			t.Fatalf("canceled matchRangesCancel = (%v, %v), want (nil, true)", got, handled)
+		}
+		if checks != 2 {
+			t.Fatalf("expected cancellation check at window 2, got checks=%d", checks)
+		}
+	})
+
+	t.Run("memo_does_not_record_negative_proof_on_delta_cancellation", func(t *testing.T) {
+		patterns := []*compiledPattern{p}
+		pf := newResponsePreFilter(patterns)
+		if pf.chains[p.re] != nil {
+			t.Fatal("single-literal fixture unexpectedly planned a chain")
+		}
+		if _, ok := pf.deltaWidths[p.re]; !ok {
+			t.Fatal("fixture pattern missing from pf.deltaWidths")
+		}
+		program := responseMatchingProgram(pf)
+
+		// Case 1: cancel at matchPlannedCancel entry (call #2: after matchPositioned entry #1).
+		// Case 2: cancel between window 0 (matched) and window 1 in matchRangesCancel (call #4).
+		for _, tc := range []struct {
+			name     string
+			cancelAt int
+		}{
+			{name: "at_matchPlannedCancel_entry", cancelAt: 2},
+			{name: "between_windows_after_first_match", cancelAt: 4},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				memo := newResponseMatchMemo(len(child))
+				if memo == nil {
+					t.Fatal("expected non-nil memo for child length >= responseMemoMinBytes")
+				}
+				checks := 0
+				memo.outboundErr = func() error {
+					checks++
+					if checks >= tc.cancelAt {
+						return context.Canceled
+					}
+					return nil
+				}
+				positions := newMatchingView(child, program)
+				got := memo.matchPositioned(pf, patterns, child, positions, delta)
+				if got != nil {
+					t.Fatalf("canceled delta scan returned %v, want nil", got)
+				}
+				if checks < tc.cancelAt {
+					t.Fatalf("cancellation did not reach target check %d (checks=%d)", tc.cancelAt, checks)
+				}
+				if _, recorded := memo.views[child]; recorded {
+					t.Fatalf("memo recorded a negative proof for canceled delta scan: %+v", memo.views[child])
+				}
+
+				// Confirm a subsequent uncanceled call on the same memo still
+				// finds both matches (no negative proof poisoned the cache).
+				memo.outboundErr = nil
+				recovered := memo.matchPositioned(pf, patterns, child, positions, delta)
+				if len(recovered) != 2 {
+					t.Fatalf("subsequent uncanceled scan returned %d matches, want 2", len(recovered))
+				}
+			})
+		}
+	})
+}

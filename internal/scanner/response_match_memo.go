@@ -248,10 +248,13 @@ func (m *responseMatchMemo) matchPositioned(pf *responsePreFilter, patterns []*c
 		}
 		view = &responsePreFilterView{literals: literals, outboundMatch: m.outboundMatch}
 	}
+	view.outboundMatch = m.outboundMatch
+	view.outboundErr = m.outboundErr
 	view.positions = positions
 	view.delta = delta
 	view.buffers = m.buffers
 	result := matchPatternsPreFilteredWithMemo(remainingFilter, remaining, content, view)
+	view.outboundErr = nil
 	view.positions = nil
 	view.delta = nil
 	view.buffers = nil
