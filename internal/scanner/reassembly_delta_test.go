@@ -5,11 +5,13 @@ package scanner
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/base32"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"math/rand/v2"
 	"slices"
 	"strings"
@@ -19,6 +21,60 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/extract"
 	"github.com/luckyPipewrench/pipelock/internal/jsonnumber"
 )
+
+type enforcingMatchIdentity struct {
+	pattern string
+	value   [32]byte
+}
+
+func enforcingMatchIdentities(t *testing.T, findings []TextDLPMatch) map[enforcingMatchIdentity]struct{} {
+	t.Helper()
+	out := make(map[enforcingMatchIdentity]struct{})
+	for _, f := range findings {
+		if f.IsInformational() {
+			continue
+		}
+		id, ok := f.ValueIdentity()
+		if !ok {
+			t.Fatalf("enforcing finding %q missing ValueIdentity", f.PatternName)
+		}
+		out[enforcingMatchIdentity{pattern: f.PatternName, value: id}] = struct{}{}
+	}
+	return out
+}
+
+func hasEnforcingMatchValue(findings []TextDLPMatch, pattern, value string) bool {
+	wantID := sha256.Sum256([]byte(value))
+	for _, f := range findings {
+		if f.PatternName != pattern || f.IsInformational() {
+			continue
+		}
+		if id, ok := f.ValueIdentity(); ok && id == wantID {
+			return true
+		}
+	}
+	return false
+}
+
+func requireEnforcingMatchValue(t *testing.T, label string, findings []TextDLPMatch, pattern, value string) {
+	t.Helper()
+	if !hasEnforcingMatchValue(findings, pattern, value) {
+		t.Fatalf("%s: missing enforcing %q for expected value (findings=%v)", label, pattern, matchNames(findings))
+	}
+}
+
+func sumNestedRegistryBytes(reg *assembledDeltaRegistry) int {
+	if reg == nil {
+		return 0
+	}
+	total := 0
+	for _, slot := range reg.nestedBases {
+		for _, base := range slot {
+			total += assembledNestedBaseCost(base)
+		}
+	}
+	return total
+}
 
 // generateMarkedProse builds a deterministic harmless body matching the real
 // failure shape: ordinary words interspersed with 40-hex commit-hash-like
@@ -122,8 +178,9 @@ func TestScanTextDLP_LongMarkedContentDoesNotHitInspectionLimit(t *testing.T) {
 	}
 
 	outInj := sc.ScanResponseOutbound(WithOutboundInjectionWork(t.Context()), body)
-	if !outInj.Clean || outInj.Failed() || outInj.InspectionIncomplete {
-		t.Fatalf("harmless 300 KB marked prose failed outbound injection scan: clean=%v incomplete=%v err=%q matches=%d", outInj.Clean, outInj.InspectionIncomplete, outInj.ScanError, len(outInj.Matches))
+	if !outInj.Clean || outInj.Failed() || outInj.InspectionIncomplete || len(outInj.Matches) != 0 || len(outInj.WarnedMatches) != 0 {
+		t.Fatalf("harmless 300 KB marked prose failed outbound injection scan: clean=%v incomplete=%v err=%q matches=%d warned=%d",
+			outInj.Clean, outInj.InspectionIncomplete, outInj.ScanError, len(outInj.Matches), len(outInj.WarnedMatches))
 	}
 }
 
@@ -149,9 +206,10 @@ func TestReassemblyDelta_MustDetectTransformedSplitSecrets(t *testing.T) {
 		splitOuter := reassemblyBang(outerHex[:4]) + fmt.Sprintf("&#%d;", outerHex[4]) + reassemblyBang(outerHex[5:])
 		body := filler[:6000] + " " + splitOuter + " " + filler[6000:]
 		res := sc.ScanTextForDLP(t.Context(), body)
-		if res.Clean || !slices.Contains(matchNames(res.Matches), "AWS Access ID") {
-			t.Fatalf("missed transformed split secret near edit: clean=%v matches=%v", res.Clean, matchNames(res.Matches))
+		if res.Clean || res.Incomplete || HasInspectionLimit(res.Matches) {
+			t.Fatalf("transformed split secret near edit unexpected state: clean=%v incomplete=%v matches=%v", res.Clean, res.Incomplete, matchNames(res.Matches))
 		}
+		requireEnforcingMatchValue(t, "transformed split secret near edit", res.Matches, "AWS Access ID", key)
 	})
 
 	t.Run("transformed_secret_far_from_edit", func(t *testing.T) {
@@ -163,12 +221,14 @@ func TestReassemblyDelta_MustDetectTransformedSplitSecrets(t *testing.T) {
 		// 5000 bytes of hex-encoded spaces (0x20 is not in hex alphabet).
 		hexSpaces := strings.Repeat("20", 5000)
 		part2Raw := hex.EncodeToString([]byte(innerHex[mid:]))
-		part2Escaped := fmt.Sprintf("&#%d;", part2Raw[0]) + reassemblyBang(part2Raw[1:])
-		body := filler[:2000] + " " + reassemblyBang(part1) + strings.Repeat("!", 6000) + hexSpaces + part2Escaped + " " + filler[2000:]
+		part2Escaped := fmt.Sprintf("&#%d;!&#%d;", part2Raw[0], part2Raw[1]) + reassemblyBang(part2Raw[2:])
+		innerSpaceOuter := hex.EncodeToString([]byte("20"))
+		body := filler[:2000] + " " + reassemblyBang(part1) + strings.Repeat("!", 6000) + hexSpaces + part2Escaped + reassemblyBang(innerSpaceOuter) + " " + filler[2000:]
 		res := sc.ScanTextForDLP(t.Context(), body)
-		if res.Clean || !slices.Contains(matchNames(res.Matches), "AWS Access ID") {
-			t.Fatalf("missed transformed split secret far from edit: clean=%v matches=%v", res.Clean, matchNames(res.Matches))
+		if res.Clean || res.Incomplete || HasInspectionLimit(res.Matches) {
+			t.Fatalf("transformed split secret far from edit unexpected state: clean=%v incomplete=%v matches=%v", res.Clean, res.Incomplete, matchNames(res.Matches))
 		}
+		requireEnforcingMatchValue(t, "transformed split secret far from edit", res.Matches, "AWS Access ID", key)
 	})
 
 	t.Run("secret_in_unchanged_region_of_variant", func(t *testing.T) {
@@ -176,9 +236,10 @@ func TestReassemblyDelta_MustDetectTransformedSplitSecrets(t *testing.T) {
 		// earlier edit flips hex parity in a variant.
 		body := filler + " " + reassemblyBang(outerHex)
 		res := sc.ScanTextForDLP(t.Context(), body)
-		if res.Clean || !slices.Contains(matchNames(res.Matches), "AWS Access ID") {
-			t.Fatalf("missed secret in unchanged region: clean=%v matches=%v", res.Clean, matchNames(res.Matches))
+		if res.Clean || res.Incomplete || HasInspectionLimit(res.Matches) {
+			t.Fatalf("secret in unchanged region unexpected state: clean=%v incomplete=%v matches=%v", res.Clean, res.Incomplete, matchNames(res.Matches))
 		}
+		requireEnforcingMatchValue(t, "secret in unchanged region", res.Matches, "AWS Access ID", key)
 	})
 
 	t.Run("parity_flip_stitches_secret_across_edit", func(t *testing.T) {
@@ -193,9 +254,10 @@ func TestReassemblyDelta_MustDetectTransformedSplitSecrets(t *testing.T) {
 		stitched := reassemblyBang(outerHex[:mid]) + "&amp;" + reassemblyBang(outerHex[mid:])
 		body := filler[:4000] + " " + stitched + " " + filler[4000:]
 		res := sc.ScanTextForDLP(t.Context(), body)
-		if res.Clean || !slices.Contains(matchNames(res.Matches), "AWS Access ID") {
-			t.Fatalf("missed parity-flip stitched secret: clean=%v matches=%v", res.Clean, matchNames(res.Matches))
+		if res.Clean || res.Incomplete || HasInspectionLimit(res.Matches) {
+			t.Fatalf("parity-flip stitched secret unexpected state: clean=%v incomplete=%v matches=%v", res.Clean, res.Incomplete, matchNames(res.Matches))
 		}
+		requireEnforcingMatchValue(t, "parity-flip stitched secret", res.Matches, "AWS Access ID", key)
 	})
 
 	t.Run("even_nibble_deletion_seam_stitches_secret", func(t *testing.T) {
@@ -208,9 +270,10 @@ func TestReassemblyDelta_MustDetectTransformedSplitSecrets(t *testing.T) {
 		seamed := reassemblyBang(outerHex[:mid]) + "=3D" + reassemblyBang(outerHex[mid:])
 		body := filler[:4000] + " " + seamed + " " + filler[4000:]
 		res := sc.ScanTextForDLP(t.Context(), body)
-		if res.Clean || !slices.Contains(matchNames(res.Matches), "AWS Access ID") {
-			t.Fatalf("missed even-nibble deletion seam secret: clean=%v matches=%v", res.Clean, matchNames(res.Matches))
+		if res.Clean || res.Incomplete || HasInspectionLimit(res.Matches) {
+			t.Fatalf("even-nibble deletion seam secret unexpected state: clean=%v incomplete=%v matches=%v", res.Clean, res.Incomplete, matchNames(res.Matches))
 		}
+		requireEnforcingMatchValue(t, "even-nibble deletion seam secret", res.Matches, "AWS Access ID", key)
 	})
 
 	t.Run("nested_hex_escape_in_variant_with_base_escape", func(t *testing.T) {
@@ -225,9 +288,10 @@ func TestReassemblyDelta_MustDetectTransformedSplitSecrets(t *testing.T) {
 		variantCarrier := reassemblyBang(keyHexHTML[:4]) + fmt.Sprintf("&#%d;", keyHexHTML[4]) + reassemblyBang(keyHexHTML[5:])
 		body := filler[:2000] + " " + benignHexHTML + " " + filler[2000:8000] + " " + variantCarrier + " " + filler[8000:]
 		res := sc.ScanTextForDLP(t.Context(), body)
-		if res.Clean || !slices.Contains(matchNames(res.Matches), "AWS Access ID") {
-			t.Fatalf("missed nested hex+HTML secret when base had escape: clean=%v matches=%v", res.Clean, matchNames(res.Matches))
+		if res.Clean || res.Incomplete || HasInspectionLimit(res.Matches) {
+			t.Fatalf("nested hex+HTML secret unexpected state: clean=%v incomplete=%v matches=%v", res.Clean, res.Incomplete, matchNames(res.Matches))
 		}
+		requireEnforcingMatchValue(t, "nested hex+HTML secret", res.Matches, "AWS Access ID", key)
 	})
 
 	t.Run("unbounded_pattern_completed_by_far_edit", func(t *testing.T) {
@@ -249,9 +313,10 @@ func TestReassemblyDelta_MustDetectTransformedSplitSecrets(t *testing.T) {
 		// Break the final hex bytes in the raw view; HTML entity decode restores them.
 		body := strings.Repeat("z! ", 3000) + reassemblyBang(outer[:cut]) + fmt.Sprintf("&#%d;", outer[cut]) + reassemblyBang(outer[cut+1:]) + strings.Repeat(" z!", 1000)
 		res := customSC.ScanTextForDLP(t.Context(), body)
-		if res.Clean || !slices.Contains(matchNames(res.Matches), "Unbounded Span Secret") {
-			t.Fatalf("missed unbounded pattern completed by far edit: clean=%v matches=%v", res.Clean, matchNames(res.Matches))
+		if res.Clean || res.Incomplete || HasInspectionLimit(res.Matches) {
+			t.Fatalf("unbounded pattern unexpected state: clean=%v incomplete=%v matches=%v", res.Clean, res.Incomplete, matchNames(res.Matches))
 		}
+		requireEnforcingMatchValue(t, "unbounded pattern completed by far edit", res.Matches, "Unbounded Span Secret", secretPayload)
 	})
 
 	t.Run("keyword_gated_pattern_revealed_by_variant_edit", func(t *testing.T) {
@@ -269,9 +334,10 @@ func TestReassemblyDelta_MustDetectTransformedSplitSecrets(t *testing.T) {
 		// variant supplies the corroborating keyword next to the token.
 		body := strings.Repeat("neutral text ", 600) + "&#118;aultkey " + tokHex + strings.Repeat(" neutral text", 400)
 		res := kwSC.ScanTextForDLP(t.Context(), body)
-		if res.Clean || !slices.Contains(matchNames(res.Matches), "Keyword Token") {
-			t.Fatalf("missed keyword-gated secret revealed in variant: clean=%v matches=%v", res.Clean, matchNames(res.Matches))
+		if res.Clean || res.Incomplete || HasInspectionLimit(res.Matches) {
+			t.Fatalf("keyword-gated secret unexpected state: clean=%v incomplete=%v matches=%v", res.Clean, res.Incomplete, matchNames(res.Matches))
 		}
+		requireEnforcingMatchValue(t, "keyword-gated secret revealed in variant", res.Matches, "Keyword Token", "KWTX12345678")
 	})
 }
 
@@ -286,8 +352,8 @@ func TestReassemblyDelta_MustStillRefuseDeepStackedEncodings(t *testing.T) {
 	// closed even inside a large marked body.
 	deep := generateMarkedProse(16_000, true) + " &" + strings.Repeat("amp;", maxHTMLEntityDecodePasses+2) + "#105;"
 	res := sc.ScanTextForDLP(t.Context(), deep)
-	if res.Clean || !HasInspectionLimit(res.Matches) {
-		t.Fatalf("deep stacked HTML entities must still fail closed: clean=%v matches=%v", res.Clean, matchNames(res.Matches))
+	if res.Clean || !HasInspectionLimit(res.Matches) || !HasEnforcingMatch(res.Matches) {
+		t.Fatalf("deep stacked HTML entities must still fail closed: clean=%v incomplete=%v matches=%v", res.Clean, res.Incomplete, matchNames(res.Matches))
 	}
 
 	// Deeply stacked base64 must still fail closed for outbound injection.
@@ -296,7 +362,7 @@ func TestReassemblyDelta_MustStillRefuseDeepStackedEncodings(t *testing.T) {
 		b64 = base64.StdEncoding.EncodeToString([]byte(b64))
 	}
 	outInj := sc.ScanResponseOutbound(WithOutboundInjectionWork(t.Context()), b64)
-	if outInj.Clean || !outInj.Failed() || !strings.Contains(outInj.ScanError, "injection inspection incomplete") {
+	if outInj.Clean || !outInj.Failed() || !outInj.InspectionIncomplete || outInj.ScanError != injectionDecodeLimitReason {
 		t.Fatalf("deep stacked base64 must still fail closed outbound: %+v", outInj)
 	}
 }
@@ -304,27 +370,103 @@ func TestReassemblyDelta_MustStillRefuseDeepStackedEncodings(t *testing.T) {
 func TestReassemblyDelta_AdversarialDenseEditsFailClosed(t *testing.T) {
 	p := reassemblyMarkerPlan(t)
 	// Build a base view and many adversarial variants whose edits exceed
-	// assembledDeltaMaxEdits (spread uniformly across the body) so delta
-	// alignment refuses them and every variant pays its full decoded-byte cost,
-	// hitting maxDecodeTotalBytes and failing closed.
-	const unit = "zz0123456789abcdefzz"
+	// assembledDeltaMaxEdits (spread uniformly across the body, with >=
+	// responseDeltaAnchor unchanged nibbles per unit so the aligner resyncs
+	// cleanly and rejects strictly on assembledDeltaMaxEdits rather than the
+	// 25% changed-byte cap) so delta alignment refuses them and every variant
+	// pays its full decoded-byte cost, hitting maxDecodeTotalBytes.
+	const unit = "zz0123456789abcdef012345zz"
 	const count = assembledDeltaMaxEdits + 40
 	base := strings.Repeat(unit, count)
 
-	budget := &assembledBudget{used: maxDecodeTotalBytes - len(base)*3}
-	first := assembledNestedHexAdmitted(p, base, budget)
-	if first.incomplete {
-		t.Fatalf("base view unexpectedly incomplete: used=%d", budget.used)
+	// Store the base view first and verify localized-edit alignment succeeds
+	// while dense edits (> assembledDeltaMaxEdits) are rejected separately from
+	// budget exhaustion.
+	probeBudget := freshNestedBudget()
+	if first := assembledNestedHexAdmitted(p, base, probeBudget); first.incomplete || first.stopped || len(first.findings) != 0 {
+		t.Fatalf("base view probe failed: %+v", first)
 	}
-	hitIncomplete := false
-	for v := range 16 {
+	if nestedBaseCount(probeBudget) != 1 {
+		t.Fatalf("expected 1 stored base, got %d", nestedBaseCount(probeBudget))
+	}
+	storedBase := probeBudget.delta.nestedBases[textDLPAllPatterns][0]
+	fullViewCost := len(storedBase.nibbles) - 1
+
+	// Control: a single localized edit aligns within assembledDeltaMaxEdits,
+	// reuses the stored base without adding a second base, and charges only
+	// the localized changed bytes.
+	localized := "zz0223456789abcdef012345zz" + strings.Repeat(unit, count-1)
+	locNibbles, ok := assembledExtractHexSymbols(localized, freshNestedBudget())
+	if !ok {
+		t.Fatal("localized variant projection failed")
+	}
+	locEdits, _, locMatched := responseDeltaEditsWithin(storedBase.nibbles, locNibbles, assembledDeltaMaxEdits)
+	if !locMatched || len(locEdits) == 0 {
+		t.Fatalf("localized-edit control failed to align (matched=%v edits=%d)", locMatched, len(locEdits))
+	}
+	beforeLoc := probeBudget.used
+	if r := assembledNestedHexAdmitted(p, localized, probeBudget); r.incomplete || r.stopped || len(r.findings) != 0 {
+		t.Fatalf("localized-edit control failed: %+v", r)
+	}
+	if nestedBaseCount(probeBudget) != 1 {
+		t.Fatalf("localized-edit control did not reuse stored base (bases=%d)", nestedBaseCount(probeBudget))
+	}
+	if locCharged := probeBudget.used - beforeLoc; locCharged == 0 || locCharged >= fullViewCost/4 {
+		t.Fatalf("localized-edit control charged %d bytes, want small changed-only charge (full=%d)", locCharged, fullViewCost)
+	}
+
+	makeDenseVariant := func(v int) string {
 		var b strings.Builder
 		b.Grow(len(base))
-		alt := fmt.Sprintf("zz%02x23456789abcdefzz", (v+1)&0xff)
+		alt := fmt.Sprintf("zz%02x23456789abcdef012345zz", (v+2)&0xff)
 		for range count {
 			b.WriteString(alt)
 		}
-		r := assembledNestedHexAdmitted(p, b.String(), budget)
+		return b.String()
+	}
+
+	// Dense variant: verify the aligner CAN align all count edits when given a
+	// higher edit cap (proving rejection is specifically due to
+	// assembledDeltaMaxEdits, not anchor/changed-ratio limits), then assert
+	// rejection at assembledDeltaMaxEdits and full-inspection fallback on
+	// assembledNestedHexAdmitted (charging full two-phase cost and storing a
+	// new base).
+	dense0 := makeDenseVariant(0)
+	denseNibbles, ok := assembledExtractHexSymbols(dense0, freshNestedBudget())
+	if !ok {
+		t.Fatal("dense variant projection failed")
+	}
+	uncappedEdits, _, uncappedMatched := responseDeltaEditsWithin(storedBase.nibbles, denseNibbles, count)
+	if !uncappedMatched || len(uncappedEdits) != count {
+		t.Fatalf("dense fixture did not align under cap=%d (matched=%v edits=%d); rejection would not test assembledDeltaMaxEdits", count, uncappedMatched, len(uncappedEdits))
+	}
+	if denseEdits, _, denseMatched := responseDeltaEditsWithin(storedBase.nibbles, denseNibbles, assembledDeltaMaxEdits); denseMatched {
+		t.Fatalf("aligner unexpectedly admitted dense fixture with %d edits (cap=%d)", len(denseEdits), assembledDeltaMaxEdits)
+	}
+	beforeDense := probeBudget.used
+	if r := assembledNestedHexAdmitted(p, dense0, probeBudget); r.incomplete || r.stopped || len(r.findings) != 0 {
+		t.Fatalf("dense variant with ample budget failed: %+v", r)
+	}
+	if nestedBaseCount(probeBudget) != 2 {
+		t.Fatalf("dense variant reused base instead of taking full-inspection fallback (bases=%d, want 2)", nestedBaseCount(probeBudget))
+	}
+	if denseCharged := probeBudget.used - beforeDense; denseCharged != fullViewCost {
+		t.Fatalf("dense variant charged %d bytes, want full two-phase cost %d", denseCharged, fullViewCost)
+	}
+
+	// With tight remaining budget, repeated dense variants each pay full cost
+	// and exhaust maxDecodeTotalBytes, failing closed.
+	budget := &assembledBudget{used: maxDecodeTotalBytes - len(base)*3}
+	first := assembledNestedHexAdmitted(p, base, budget)
+	if first.incomplete || first.stopped {
+		t.Fatalf("base view unexpectedly incomplete: used=%d %+v", budget.used, first)
+	}
+	if nestedBaseCount(budget) != 1 {
+		t.Fatalf("expected 1 stored base before exhaustion loop, got %d", nestedBaseCount(budget))
+	}
+	hitIncomplete := false
+	for v := range 16 {
+		r := assembledNestedHexAdmitted(p, makeDenseVariant(v), budget)
 		if r.incomplete {
 			hitIncomplete = true
 			break
@@ -368,12 +510,29 @@ func TestReassemblyDelta_VirtualSegmentsExactParity(t *testing.T) {
 			return false
 		}
 		wantViews := assembledHexViews(vStr, &assembledBudget{})
+		anyPhaseChanged := false
 		for ph := range 2 {
 			segs := buildAssembledHexSegs(base, vStr, edits, ph)
 			gotView := assembledSegsMaterialize(segs)
 			if gotView != wantViews[ph] {
 				t.Fatalf("%s phase %d: hex seg mismatch (got len %d, want len %d)", label, ph, len(gotView), len(wantViews[ph]))
 			}
+			if mustAlign {
+				unchangedBytes := 0
+				for _, seg := range segs {
+					if seg.changed {
+						anyPhaseChanged = true
+					} else {
+						unchangedBytes += len(seg.data)
+					}
+				}
+				if minReuse := len(wantViews[ph]) * 9 / 10; unchangedBytes < minReuse {
+					t.Fatalf("%s phase %d: reused only %d/%d unchanged bytes from base (want >= %d)", label, ph, unchangedBytes, len(wantViews[ph]), minReuse)
+				}
+			}
+		}
+		if mustAlign && !anyPhaseChanged {
+			t.Fatalf("%s: expected at least one changed segment/seam across phases", label)
 		}
 		return true
 	}
@@ -470,8 +629,9 @@ func TestReassemblyDelta_CancellationDoesNotStorePartialBase(t *testing.T) {
 		if !r.stopped || r.incomplete {
 			t.Fatalf("canceled nested hex should report stopped without incomplete: %+v", r)
 		}
-		if budget.delta != nil && len(budget.delta.nestedBases[textDLPAllPatterns]) != 0 {
-			t.Fatalf("canceled scan must not retain a partial base")
+		if budget.delta != nil && (len(budget.delta.nestedBases[textDLPAllPatterns]) != 0 || budget.delta.nestedBytes != 0) {
+			t.Fatalf("canceled scan must not retain a partial base (bases=%d bytes=%d)",
+				len(budget.delta.nestedBases[textDLPAllPatterns]), budget.delta.nestedBytes)
 		}
 	})
 	t.Run("after_base_construction", func(t *testing.T) {
@@ -493,6 +653,9 @@ func TestReassemblyDelta_CancellationDoesNotStorePartialBase(t *testing.T) {
 		if full := assembledNestedHexAdmitted(p, body, totalBudget); full.stopped || full.incomplete {
 			t.Fatalf("uncanceled nested hex failed: %+v", full)
 		}
+		if nestedBaseCount(totalBudget) != 1 || totalBudget.delta.nestedBytes != sumNestedRegistryBytes(totalBudget.delta) || totalBudget.delta.nestedBytes == 0 {
+			t.Fatalf("uncanceled nested hex did not store base (bases=%d bytes=%d)", nestedBaseCount(totalBudget), totalBudget.delta.nestedBytes)
+		}
 		if totalCtx.hits <= preBaseHits {
 			t.Fatalf("expected stride checks after base construction (pre=%d total=%d)", preBaseHits, totalCtx.hits)
 		}
@@ -506,8 +669,9 @@ func TestReassemblyDelta_CancellationDoesNotStorePartialBase(t *testing.T) {
 		if !r.stopped || r.incomplete {
 			t.Fatalf("canceled nested hex after base construction should report stopped without incomplete: %+v", r)
 		}
-		if budget.delta != nil && len(budget.delta.nestedBases[textDLPAllPatterns]) != 0 {
-			t.Fatalf("canceled scan must not retain a partial base")
+		if budget.delta != nil && (len(budget.delta.nestedBases[textDLPAllPatterns]) != 0 || budget.delta.nestedBytes != 0) {
+			t.Fatalf("canceled scan must not retain a partial base (bases=%d bytes=%d)",
+				len(budget.delta.nestedBases[textDLPAllPatterns]), budget.delta.nestedBytes)
 		}
 	})
 }
@@ -532,13 +696,15 @@ func TestReassemblyDelta_TopLevelLayerBenignCueDoesNotExhaustBudget(t *testing.T
 
 	// Now also inject a real test key revealed only after HTML entity decoding;
 	// delta reuse on the benign base must still detect the real key.
-	realKeyHex := hex.EncodeToString([]byte(inspectionLimitAWSKey()))
+	realKey := inspectionLimitAWSKey()
+	realKeyHex := hex.EncodeToString([]byte(realKey))
 	realCarrier := reassemblyBang(realKeyHex[:4]) + fmt.Sprintf("&#%d;", realKeyHex[4]) + reassemblyBang(realKeyHex[5:])
 	withReal := body[:6000] + " " + realCarrier + " " + body[6000:]
 	res2 := sc.ScanTextForDLP(t.Context(), withReal)
-	if res2.Clean || !slices.Contains(matchNames(res2.Matches), "AWS Access ID") {
-		t.Fatalf("real key missed when benign cue existed in base: clean=%v matches=%v", res2.Clean, matchNames(res2.Matches))
+	if res2.Clean || res2.Incomplete || HasInspectionLimit(res2.Matches) {
+		t.Fatalf("real key scan unexpected state when benign cue existed in base: clean=%v incomplete=%v matches=%v", res2.Clean, res2.Incomplete, matchNames(res2.Matches))
 	}
+	requireEnforcingMatchValue(t, "real key with benign cue in base", res2.Matches, "AWS Access ID", realKey)
 }
 
 // "&amp;" and "\u005c" decode to their own first byte, so a byte diff from a
@@ -555,7 +721,8 @@ func TestReassemblyDelta_SelfPrefixEntityGapDoesNotHideNestedKey(t *testing.T) {
 	t.Cleanup(sc.Close)
 	p := sc.reassemblyPlan
 
-	keyHex := hex.EncodeToString([]byte(inspectionLimitAWSKey()))
+	key := inspectionLimitAWSKey()
+	keyHex := hex.EncodeToString([]byte(key))
 	filler := strings.Repeat("ghijk lmnop qrstu vwxyz ", 120)
 	for split := 1; split <= 5; split++ {
 		for offset := 36; offset <= 42; offset++ {
@@ -571,23 +738,31 @@ func TestReassemblyDelta_SelfPrefixEntityGapDoesNotHideNestedKey(t *testing.T) {
 
 			// Direct terminal parity: a base inspected first must not hide the
 			// key a fresh inspection of the variant finds.
+			baseOuter := hex.EncodeToString(broken)
 			variant := hex.EncodeToString([]byte(view))
-			shared := &assembledBudget{patterns: textDLPAllPatterns, produced: map[assembledIdentity]struct{}{}}
-			assembledNestedHexAdmitted(p, hex.EncodeToString(broken), shared)
-			got := assembledNestedHexAdmitted(p, variant, shared)
-			want := assembledNestedHexAdmitted(p, variant, &assembledBudget{patterns: textDLPAllPatterns, produced: map[assembledIdentity]struct{}{}})
-			if reassemblyDecision(want) != "DETECT" || reassemblyDecision(got) != "DETECT" {
-				t.Fatalf("split=%d offset=%d: fresh=%s after-base=%s", split, offset, reassemblyDecision(want), reassemblyDecision(got))
+			baseRes, got := runAssembledNestedHexDelta(t, p, textDLPAllPatterns, baseOuter, variant)
+			if HasEnforcingMatch(baseRes.findings) {
+				t.Fatalf("split=%d offset=%d: broken base unexpectedly produced enforcing match: %v", split, offset, matchNames(baseRes.findings))
 			}
+			want := assembledNestedHexAdmitted(p, variant, freshNestedBudget())
+			if want.incomplete || want.stopped || got.incomplete || got.stopped {
+				t.Fatalf("split=%d offset=%d: incomplete/stopped fresh=(%v,%v) delta=(%v,%v)",
+					split, offset, want.incomplete, want.stopped, got.incomplete, got.stopped)
+			}
+			requireEnforcingMatchValue(t, fmt.Sprintf("split=%d offset=%d fresh", split, offset), want.findings, "AWS Access ID", key)
+			requireEnforcingMatchValue(t, fmt.Sprintf("split=%d offset=%d delta", split, offset), got.findings, "AWS Access ID", key)
 
 			// End to end: only the HTML-decoded whole-body variant restores the
-			// outer nibble that completes the key.
-			cut := 2*changed + 1
-			body := reassemblyBang(variant[:cut]) + fmt.Sprintf("&#%d;", variant[cut]) + reassemblyBang(variant[cut+1:])
+			// outer hex byte that completes the key (encoding both nibbles keeps
+			// the raw text from accidentally decoding a spurious AWS key).
+			hi := 2 * changed
+			body := reassemblyBang(variant[:hi]) + fmt.Sprintf("&#%d;!&#%d;", variant[hi], variant[hi+1]) + reassemblyBang(variant[hi+2:])
 			res := sc.ScanTextForDLP(t.Context(), body)
-			if !slices.Contains(matchNames(res.Matches), "AWS Access ID") {
-				t.Fatalf("split=%d offset=%d: key missed: clean=%v incomplete=%v matches=%v", split, offset, res.Clean, res.Incomplete, matchNames(res.Matches))
+			if res.Clean || res.Incomplete || HasInspectionLimit(res.Matches) {
+				t.Fatalf("split=%d offset=%d: unexpected ScanTextForDLP state: clean=%v incomplete=%v matches=%v",
+					split, offset, res.Clean, res.Incomplete, matchNames(res.Matches))
 			}
+			requireEnforcingMatchValue(t, fmt.Sprintf("split=%d offset=%d end-to-end", split, offset), res.Matches, "AWS Access ID", key)
 		}
 	}
 }
@@ -620,27 +795,32 @@ func TestReassemblyDelta_FarEditCompletesUnboundedPattern(t *testing.T) {
 		"base32": base32.StdEncoding.EncodeToString,
 		"hex":    hex.EncodeToString,
 	}
+	wantValue := "postgres://u:" + pw.String() + "@"
 	for name, encode := range encoders {
 		build := func(sep string) string {
 			inner := encode([]byte("postgres://u:" + pw.String() + sep + "db/x"))
 			plain := strings.Repeat("ghij klmn opqr ", 150) + " " + inner + " " + strings.Repeat("stuv wxyz ", 150)
 			return hex.EncodeToString([]byte(plain))
 		}
+		baseOuter := build("#")
 		variant := build("@")
-		if got := reassemblyDecision(assembledNestedHexAdmitted(p, variant, freshNestedBudget())); got != "DETECT" {
-			t.Fatalf("%s: fresh inspection of the variant = %s, want DETECT", name, got)
+		fresh := assembledNestedHexAdmitted(p, variant, freshNestedBudget())
+		if fresh.incomplete || fresh.stopped {
+			t.Fatalf("%s: fresh inspection failed: %+v", name, fresh)
 		}
-		shared := freshNestedBudget()
-		if got := reassemblyDecision(assembledNestedHexAdmitted(p, build("#"), shared)); got == "DETECT" {
-			t.Fatalf("%s: base without the closing '@' must not match", name)
+		requireEnforcingMatchValue(t, name+" fresh", fresh.findings, "PostgreSQL Connection String", wantValue)
+
+		baseRes, got, storedBase := runAssembledNestedHexDeltaWithBase(t, p, textDLPAllPatterns, baseOuter, variant)
+		if HasEnforcingMatch(baseRes.findings) || hasEnforcingMatchValue(baseRes.findings, "PostgreSQL Connection String", wantValue) {
+			t.Fatalf("%s: base without the closing '@' must not match: %v", name, matchNames(baseRes.findings))
 		}
-		got := assembledNestedHexAdmitted(p, variant, shared)
-		if nestedBaseCount(shared) != 1 {
-			t.Fatalf("%s: variant did not reuse the stored base (bases=%d)", name, nestedBaseCount(shared))
+		if storedBase.layerRecheck == 0 {
+			t.Fatalf("%s: base meeting unbounded pattern did not set layerRecheck", name)
 		}
-		if reassemblyDecision(got) != "DETECT" {
-			t.Fatalf("%s: far edit completing an unbounded pattern was missed after base reuse: %s", name, reassemblyDecision(got))
+		if got.incomplete || got.stopped {
+			t.Fatalf("%s: delta inspection failed: %+v", name, got)
 		}
+		requireEnforcingMatchValue(t, name+" delta", got.findings, "PostgreSQL Connection String", wantValue)
 	}
 }
 
@@ -649,7 +829,8 @@ func TestReassemblyDelta_FarEditCompletesUnboundedPattern(t *testing.T) {
 // the complete path rather than probe windows built from the wrong bytes.
 func TestReassemblyDelta_StoredViewMismatchFallsBackToFullInspection(t *testing.T) {
 	p := reassemblyTestPlan(t)
-	keyHex := hex.EncodeToString([]byte(inspectionLimitAWSKey()))
+	key := inspectionLimitAWSKey()
+	keyHex := hex.EncodeToString([]byte(key))
 	filler := strings.Repeat("ghijk lmnop qrstu vwxyz ", 120)
 	view := filler + " " + keyHex + " " + filler
 	broken := []byte(view)
@@ -657,7 +838,11 @@ func TestReassemblyDelta_StoredViewMismatchFallsBackToFullInspection(t *testing.
 	variant := hex.EncodeToString([]byte(view))
 
 	shared := freshNestedBudget()
-	assembledNestedHexAdmitted(p, hex.EncodeToString(broken), shared)
+	baseRes := assembledNestedHexAdmitted(p, hex.EncodeToString(broken), shared)
+	if baseRes.incomplete || baseRes.stopped || HasEnforcingMatch(baseRes.findings) {
+		t.Fatalf("broken base unexpectedly failed or matched: incomplete=%v stopped=%v findings=%v",
+			baseRes.incomplete, baseRes.stopped, matchNames(baseRes.findings))
+	}
 	if nestedBaseCount(shared) != 1 {
 		t.Fatalf("base not stored (bases=%d)", nestedBaseCount(shared))
 	}
@@ -665,9 +850,30 @@ func TestReassemblyDelta_StoredViewMismatchFallsBackToFullInspection(t *testing.
 	for phase := range base.views {
 		base.views[phase] = strings.Repeat("!", len(base.views[phase]))
 	}
-	if got := reassemblyDecision(assembledNestedHexAdmitted(p, variant, shared)); got != "DETECT" {
-		t.Fatalf("variant aligned to a mismatched stored view = %s, want DETECT", got)
+	nibbles, ok := assembledExtractHexSymbols(variant, shared)
+	if !ok {
+		t.Fatal("variant hex projection failed")
 	}
+	edits, _, matched := responseDeltaEditsWithin(base.nibbles, nibbles, assembledDeltaMaxEdits)
+	if !matched || len(edits) == 0 {
+		t.Fatalf("variant did not align with stored base before mismatch check (matched=%v edits=%d)", matched, len(edits))
+	}
+	mismatchedPhases := 0
+	for phase := range 2 {
+		segs := buildAssembledHexSegs(base, nibbles, edits, phase)
+		if assembledSegsMaterialize(segs) != assembledNibbleView(nibbles, phase) {
+			mismatchedPhases++
+		}
+	}
+	if mismatchedPhases == 0 {
+		t.Fatal("corrupted stored base still reconstructed exact view; test did not reach mismatch check")
+	}
+	got := assembledNestedHexDelta(p, variant, nibbles, base, edits, shared)
+	if got.incomplete || got.stopped || reassemblyDecision(got) != "DETECT" {
+		t.Fatalf("variant aligned to a mismatched stored view = %s (incomplete=%v stopped=%v), want DETECT",
+			reassemblyDecision(got), got.incomplete, got.stopped)
+	}
+	requireEnforcingMatchValue(t, "mismatched stored view fallback", got.findings, "AWS Access ID", key)
 }
 
 // A localized variant pays for the bytes it decodes anew, and only for those:
@@ -681,8 +887,16 @@ func TestReassemblyDelta_ChargesOnlyChangedBytes(t *testing.T) {
 	variant := hex.EncodeToString(edited)
 
 	shared := freshNestedBudget()
-	assembledNestedHexAdmitted(p, base, shared)
+	if baseRes := assembledNestedHexAdmitted(p, base, shared); baseRes.stopped || baseRes.incomplete || len(baseRes.findings) != 0 {
+		t.Fatalf("base scan failed: %+v", baseRes)
+	}
+	if nestedBaseCount(shared) != 1 {
+		t.Fatalf("base was not stored (bases=%d)", nestedBaseCount(shared))
+	}
 	before := shared.used
+	if wantBaseCost := len(base) - 1; before != wantBaseCost {
+		t.Fatalf("base charged %d bytes, want full two-phase cost %d", before, wantBaseCost)
+	}
 	if r := assembledNestedHexAdmitted(p, variant, shared); r.stopped || r.incomplete || len(r.findings) != 0 {
 		t.Fatalf("benign variant: %+v", r)
 	}
@@ -791,13 +1005,13 @@ func TestReassemblyDelta_ProbeCancelsDuringByteWalks(t *testing.T) {
 			t.Fatalf("expected stored base, got %d", nestedBaseCount(shared))
 		}
 
-		// Backward walk: long left flank, edit at midpoint.
+		// Backward walk: long left flank, short right flank (1 byte).
 		// Forward walk: short left flank (1 byte), long right flank.
 		walkCases := []struct {
 			name    string
 			editIdx int
 		}{
-			{name: "backward_walk", editIdx: len(plain) / 2},
+			{name: "backward_walk", editIdx: len(plain) - 2},
 			{name: "forward_walk", editIdx: 1},
 		}
 		for _, tc := range walkCases {
@@ -821,6 +1035,9 @@ func TestReassemblyDelta_ProbeCancelsDuringByteWalks(t *testing.T) {
 				if r := assembledNestedHexAdmitted(p, variantHex, totalBudget); r.stopped || r.incomplete || HasInspectionLimit(r.findings) {
 					t.Fatalf("uncanceled delta scan failed: %+v", r)
 				}
+				if nestedBaseCount(totalBudget) != 1 || totalBudget.used > 3 {
+					t.Fatalf("uncanceled delta scan did not stay on changed-only probe path (bases=%d used=%d)", nestedBaseCount(totalBudget), totalBudget.used)
+				}
 				if totalCtx.hits <= projHits {
 					t.Fatalf("expected probe stride checks after projection (proj=%d total=%d)", projHits, totalCtx.hits)
 				}
@@ -833,6 +1050,9 @@ func TestReassemblyDelta_ProbeCancelsDuringByteWalks(t *testing.T) {
 				r := assembledNestedHexAdmitted(p, variantHex, stopBudget)
 				if !r.stopped || r.incomplete || HasInspectionLimit(r.findings) {
 					t.Fatalf("canceled probe should report stopped without inspection-limit result: %+v", r)
+				}
+				if nestedBaseCount(stopBudget) != 1 || stopBudget.used > 3 {
+					t.Fatalf("canceled probe left changed-only delta path (bases=%d used=%d)", nestedBaseCount(stopBudget), stopBudget.used)
 				}
 			})
 		}
@@ -871,6 +1091,9 @@ func TestReassemblyDelta_ProbeCancelsDuringByteWalks(t *testing.T) {
 			}
 			if r := assembledNestedHexDelta(p, rangeVarHex, nibbles, base, edits, liveBudget); r.stopped || r.incomplete || HasInspectionLimit(r.findings) {
 				t.Fatalf("uncanceled range delta failed: %+v", r)
+			}
+			if fullCost := len(nibbles) - 1; liveBudget.used >= fullCost {
+				t.Fatalf("range delta unexpectedly charged full view (%d >= %d)", liveBudget.used, fullCost)
 			}
 			if liveCtx.hits == 0 {
 				t.Fatal("expected range projection stride checks during delta scan")
@@ -949,6 +1172,7 @@ func TestReassemblyDelta_ProbeWindowsMonotonicAndParity(t *testing.T) {
 		rng := rand.New(rand.NewPCG(42, 99)) // #nosec G404 -- deterministic test corpus.
 		const pool = "0123456789abcdef!!!!!!!!!!!!!!!"
 		c := &reassemblyCodecs[0]
+		compared := 0
 		for trial := range 250 {
 			nSegs := 1 + rng.IntN(25)
 			segs := make([]assembledByteSeg, nSegs)
@@ -983,6 +1207,10 @@ func TestReassemblyDelta_ProbeWindowsMonotonicAndParity(t *testing.T) {
 			if !slices.Equal(got, want) {
 				t.Fatalf("trial %d margin=%d: got windows %v, want %v", trial, margin, got, want)
 			}
+			compared++
+		}
+		if compared < 200 {
+			t.Fatalf("random parity compared only %d trials, want >= 200", compared)
 		}
 	})
 
@@ -1007,21 +1235,27 @@ func TestReassemblyDelta_ProbeWindowsMonotonicAndParity(t *testing.T) {
 		totalBytes := assembledSegsLen(segs)
 
 		visits := 0
+		emitted := 0
 		assembledProbeCodecWindows(segs, changedIdx, &reassemblyCodecs[0], 64, func() bool {
 			visits++
 			return false
 		}, func(_, _ assembledSegPos) (bool, bool) {
+			emitted++
 			return false, false
 		})
-		if visits > 2*totalBytes {
-			t.Fatalf("probe window calculation visited %d bytes for %d-byte view across %d edits (want <= %d)", visits, totalBytes, edits, 2*totalBytes)
+		if emitted == 0 {
+			t.Fatal("probe window calculation emitted zero windows")
+		}
+		if visits < totalBytes/2 || visits > 2*totalBytes {
+			t.Fatalf("probe window calculation visited %d bytes for %d-byte view across %d edits (want in [%d, %d])", visits, totalBytes, edits, totalBytes/2, 2*totalBytes)
 		}
 	})
 }
 
 func TestReassemblyDelta_NilChargesDoesNotDoubleDebitFullMaterialization(t *testing.T) {
 	p := reassemblyTestPlan(t)
-	keyHex := hex.EncodeToString([]byte(inspectionLimitAWSKey()))
+	key := inspectionLimitAWSKey()
+	keyHex := hex.EncodeToString([]byte(key))
 	filler := strings.Repeat("ghijk lmnop qrstu vwxyz ", 200)
 	// Place both an even-aligned (phase 0) and odd-aligned (phase 1) revealed key
 	// inside one contiguous edit so delta alignment matches and both phases call
@@ -1050,9 +1284,10 @@ func TestReassemblyDelta_NilChargesDoesNotDoubleDebitFullMaterialization(t *test
 		t.Fatalf("expected nil charges when registry is full")
 	}
 	fullRes := assembledNestedHexAdmitted(p, variantHex, fullBudget)
-	if fullRes.incomplete || reassemblyDecision(fullRes) != "DETECT" {
-		t.Fatalf("complete inspection baseline failed: incomplete=%v decision=%s", fullRes.incomplete, reassemblyDecision(fullRes))
+	if fullRes.incomplete || fullRes.stopped || reassemblyDecision(fullRes) != "DETECT" {
+		t.Fatalf("complete inspection baseline failed: incomplete=%v stopped=%v decision=%s", fullRes.incomplete, fullRes.stopped, reassemblyDecision(fullRes))
 	}
+	requireEnforcingMatchValue(t, "complete inspection baseline", fullRes.findings, "AWS Access ID", key)
 	completeCost := fullBudget.used
 
 	// Store base, then fill registry so variantHex gets nil charges and
@@ -1102,12 +1337,14 @@ func TestReassemblyDelta_NilChargesDoesNotDoubleDebitFullMaterialization(t *test
 	shared.incomplete = false
 
 	r := assembledNestedHexDelta(p, variantHex, nibbles, base, edits, shared)
-	if r.incomplete {
-		t.Fatalf("full materialization with nil charges reported incomplete (used=%d max=%d); edited offsets were double-charged", shared.used, maxDecodeTotalBytes)
+	if r.incomplete || r.stopped {
+		t.Fatalf("full materialization with nil charges failed (incomplete=%v stopped=%v used=%d max=%d); edited offsets were double-charged",
+			r.incomplete, r.stopped, shared.used, maxDecodeTotalBytes)
 	}
 	if reassemblyDecision(r) != "DETECT" {
 		t.Fatalf("expected DETECT on revealed key with exact complete-inspection budget, got %s", reassemblyDecision(r))
 	}
+	requireEnforcingMatchValue(t, "nil-charges full materialization", r.findings, "AWS Access ID", key)
 	if shared.used != maxDecodeTotalBytes {
 		t.Fatalf("used=%d, want exact %d (completeCost=%d)", shared.used, maxDecodeTotalBytes, completeCost)
 	}
@@ -1118,8 +1355,11 @@ func TestReassemblyDelta_NilChargesDoesNotDoubleDebitFullMaterialization(t *test
 	shared.used = 0
 	shared.incomplete = false
 	r2 := assembledNestedHexAdmitted(p, string(benignHex), shared)
-	if r2.incomplete || len(r2.findings) != 0 {
+	if r2.incomplete || r2.stopped || len(r2.findings) != 0 {
 		t.Fatalf("benign variant with nil charges: %+v", r2)
+	}
+	if nestedBaseCount(shared) != 1 {
+		t.Fatalf("benign variant with nil charges did not reuse stored base (bases=%d)", nestedBaseCount(shared))
 	}
 	if shared.used == 0 || shared.used >= completeCost/4 {
 		t.Fatalf("expected changed-only charge for benign variant with nil charges, got %d (full=%d)", shared.used, completeCost)
@@ -1129,8 +1369,16 @@ func TestReassemblyDelta_NilChargesDoesNotDoubleDebitFullMaterialization(t *test
 func TestReassemblyDelta_RegistryEvictionAndEdgePaths(t *testing.T) {
 	t.Run("store_nested_base_eviction_and_caps", func(t *testing.T) {
 		p := reassemblyMarkerPlan(t)
+		checkCounter := func(step string, reg *assembledDeltaRegistry, want int) {
+			t.Helper()
+			sum := sumNestedRegistryBytes(reg)
+			if reg.nestedBytes != sum || reg.nestedBytes != want {
+				t.Fatalf("%s: nestedBytes=%d, sum(retained)=%d, want %d", step, reg.nestedBytes, sum, want)
+			}
+		}
+
 		reg := &assembledDeltaRegistry{}
-		// Oversized base (> maxDecodeTotalBytes) is ignored.
+		// Oversized base (> maxDecodeTotalBytes) is ignored and charges nothing.
 		reg.storeNestedBase(&assembledNestedBase{
 			plan:     p,
 			patterns: textDLPAllPatterns,
@@ -1139,26 +1387,43 @@ func TestReassemblyDelta_RegistryEvictionAndEdgePaths(t *testing.T) {
 		if len(reg.nestedBases[textDLPAllPatterns]) != 0 {
 			t.Fatal("oversized base should not be stored")
 		}
-		// Fill up to assembledDeltaMaxBases with small bases.
+		checkCounter("oversized ignore", reg, 0)
+
+		// Fill up to assembledDeltaMaxBases with small bases, verifying nestedBytes
+		// advances on every append.
+		wantBytes := 0
 		for i := range assembledDeltaMaxBases {
-			reg.storeNestedBase(&assembledNestedBase{
+			b := &assembledNestedBase{
 				plan:     p,
 				patterns: textDLPAllPatterns,
 				nibbles:  strings.Repeat("a", 10+i),
 				views:    [2]string{"x", "y"},
-			})
+			}
+			reg.storeNestedBase(b)
+			wantBytes += assembledNestedBaseCost(b)
+			checkCounter(fmt.Sprintf("append %d", i), reg, wantBytes)
 		}
 		if len(reg.nestedBases[textDLPAllPatterns]) != assembledDeltaMaxBases {
 			t.Fatalf("bases = %d, want %d", len(reg.nestedBases[textDLPAllPatterns]), assembledDeltaMaxBases)
 		}
-		// Smaller base than all existing bases is rejected.
+
+		// Smaller base than all existing bases is rejected without altering
+		// entries or nestedBytes.
+		beforeSmall := slices.Clone(reg.nestedBases[textDLPAllPatterns])
 		reg.storeNestedBase(&assembledNestedBase{
 			plan:     p,
 			patterns: textDLPAllPatterns,
 			nibbles:  "aa",
 			views:    [2]string{"x", "y"},
 		})
-		// Larger base evicts the smallest existing base (len 10).
+		if !slices.Equal(reg.nestedBases[textDLPAllPatterns], beforeSmall) {
+			t.Fatal("smaller base unexpectedly modified retained entries")
+		}
+		checkCounter("smaller reject", reg, wantBytes)
+
+		// Larger base evicts the smallest existing base (len 10, cost 12) and
+		// updates nestedBytes by cost - oldCost.
+		smallestCost := 10 + 2
 		larger := &assembledNestedBase{
 			plan:     p,
 			patterns: textDLPAllPatterns,
@@ -1166,6 +1431,7 @@ func TestReassemblyDelta_RegistryEvictionAndEdgePaths(t *testing.T) {
 			views:    [2]string{"xx", "yy"},
 		}
 		reg.storeNestedBase(larger)
+		wantBytes += assembledNestedBaseCost(larger) - smallestCost
 		foundLarger := false
 		for _, b := range reg.nestedBases[textDLPAllPatterns] {
 			if len(b.nibbles) == 10 {
@@ -1178,19 +1444,59 @@ func TestReassemblyDelta_RegistryEvictionAndEdgePaths(t *testing.T) {
 		if !foundLarger {
 			t.Fatal("larger base did not replace smallest base")
 		}
-		// Replacement whose net cost exceeds remaining nestedBytes budget is skipped.
-		reg.nestedBytes = maxDecodeTotalBytes - 1
-		reg.storeNestedBase(&assembledNestedBase{
+		checkCounter("larger replacement", reg, wantBytes)
+
+		// Build an internally consistent near-cap registry through storeNestedBase
+		// (leaving exactly 10 bytes of headroom below maxDecodeTotalBytes) so the
+		// rejection check does not mask accounting bugs by overwriting nestedBytes.
+		nearCap := &assembledDeltaRegistry{}
+		unit := maxDecodeTotalBytes / assembledDeltaMaxBases
+		backing := strings.Repeat("a", unit+64)
+		nearWant := 0
+		for i := range assembledDeltaMaxBases {
+			n := unit
+			if i == 0 {
+				n = unit - 10 // smallest entry, leaves exact 10-byte headroom
+			}
+			b := &assembledNestedBase{
+				plan:     p,
+				patterns: textDLPAllPatterns,
+				nibbles:  backing[:n],
+			}
+			nearCap.storeNestedBase(b)
+			nearWant += assembledNestedBaseCost(b)
+		}
+		if wantHeadroom := maxDecodeTotalBytes - 10; nearWant != wantHeadroom {
+			t.Fatalf("near-cap fixture sum = %d, want %d", nearWant, wantHeadroom)
+		}
+		checkCounter("near-cap setup", nearCap, nearWant)
+
+		// Replacement whose net cost (11) exceeds remaining headroom (10) is
+		// skipped, changing neither the retained entries nor nestedBytes.
+		beforeReject := slices.Clone(nearCap.nestedBases[textDLPAllPatterns])
+		overBudget := &assembledNestedBase{
 			plan:     p,
 			patterns: textDLPAllPatterns,
-			nibbles:  strings.Repeat("c", 500),
-			views:    [2]string{"xxx", "yyy"},
-		})
-		for _, b := range reg.nestedBases[textDLPAllPatterns] {
-			if len(b.nibbles) == 500 {
-				t.Fatal("over-budget replacement should have been skipped")
-			}
+			nibbles:  backing[:unit+1],
 		}
+		nearCap.storeNestedBase(overBudget)
+		if !slices.Equal(nearCap.nestedBases[textDLPAllPatterns], beforeReject) {
+			t.Fatal("over-budget replacement modified retained entries")
+		}
+		checkCounter("over-budget reject", nearCap, nearWant)
+
+		// Control: a replacement whose net cost (10) fits the exact remaining
+		// headroom evicts the smallest entry and brings nestedBytes to the cap.
+		exactFit := &assembledNestedBase{
+			plan:     p,
+			patterns: textDLPAllPatterns,
+			nibbles:  backing[:unit],
+		}
+		nearCap.storeNestedBase(exactFit)
+		if !slices.Contains(nearCap.nestedBases[textDLPAllPatterns], exactFit) {
+			t.Fatal("exact-fit replacement did not evict smallest entry")
+		}
+		checkCounter("exact-fit replacement", nearCap, maxDecodeTotalBytes)
 	})
 
 	t.Run("empty_and_zero_changed_helpers", func(t *testing.T) {
@@ -1220,32 +1526,70 @@ func TestReassemblyDelta_RegistryEvictionAndEdgePaths(t *testing.T) {
 		variantHex := hex.EncodeToString(edited)
 
 		shared := freshNestedBudget()
-		if r := assembledNestedHexAdmitted(p, baseHex, shared); r.incomplete {
-			t.Fatalf("base scan incomplete")
+		if r := assembledNestedHexAdmitted(p, baseHex, shared); r.incomplete || r.stopped {
+			t.Fatalf("base scan failed: %+v", r)
 		}
+		if nestedBaseCount(shared) != 1 {
+			t.Fatalf("expected 1 stored base, got %d", nestedBaseCount(shared))
+		}
+		base := shared.delta.nestedBases[textDLPAllPatterns][0]
+		nibbles, ok := assembledExtractHexSymbols(variantHex, shared)
+		if !ok {
+			t.Fatal("variant hex projection failed")
+		}
+		edits, _, matched := responseDeltaEditsWithin(base.nibbles, nibbles, assembledDeltaMaxEdits)
+		if !matched || len(edits) == 0 {
+			t.Fatalf("variant did not align with stored base (matched=%v edits=%d)", matched, len(edits))
+		}
+		for phase := range 2 {
+			segs := buildAssembledHexSegs(base, nibbles, edits, phase)
+			if assembledSegsMaterialize(segs) != assembledNibbleView(nibbles, phase) {
+				t.Fatalf("phase %d segments did not reconstruct exact view", phase)
+			}
+		}
+
 		// Exhaust budget right before changed-byte charging.
 		shared.used = maxDecodeTotalBytes
 		shared.incomplete = false
-		if r := assembledNestedHexAdmitted(p, variantHex, shared); !r.incomplete {
+		if r := assembledNestedHexDelta(p, variantHex, nibbles, base, edits, shared); !r.incomplete {
 			t.Fatalf("expected incomplete when changed-byte loop exhausts budget: %+v", r)
+		}
+		if shared.used != maxDecodeTotalBytes {
+			t.Fatalf("used=%d after changed-byte exhaustion, want %d", shared.used, maxDecodeTotalBytes)
+		}
+
+		// Control: with layerRecheck == 0 and 10 bytes of headroom, changed-byte
+		// charging (3 bytes) succeeds without full materialization.
+		shared.charged = nil
+		shared.used = maxDecodeTotalBytes - 10
+		shared.incomplete = false
+		if r := assembledNestedHexDelta(p, variantHex, nibbles, base, edits, shared); r.incomplete || r.stopped {
+			t.Fatalf("control delta with 10-byte headroom unexpectedly failed: %+v", r)
+		}
+		if shared.used != maxDecodeTotalBytes-7 {
+			t.Fatalf("control delta used=%d, want %d (3 changed bytes)", shared.used, maxDecodeTotalBytes-7)
 		}
 
 		// Force materializeFull via layerRecheck and exhaust budget during unchanged charging.
-		shared.delta.nestedBases[textDLPAllPatterns][0].layerRecheck = 1
+		base.layerRecheck = 1
+		shared.charged = nil
 		shared.used = maxDecodeTotalBytes - 10
 		shared.incomplete = false
-		if r := assembledNestedHexAdmitted(p, variantHex, shared); !r.incomplete {
+		if r := assembledNestedHexDelta(p, variantHex, nibbles, base, edits, shared); !r.incomplete {
 			t.Fatalf("expected incomplete when materializeFull exhausts budget: %+v", r)
+		}
+		if shared.used != maxDecodeTotalBytes {
+			t.Fatalf("used=%d after materializeFull exhaustion, want %d", shared.used, maxDecodeTotalBytes)
 		}
 	})
 }
 
-// runAssembledNestedHexDelta runs the base nested-hex scan, verifies that
-// exactly one base was stored, requires a nonempty delta alignment and exact
-// two-phase segment reconstruction, and invokes assembledNestedHexDelta
+// runAssembledNestedHexDeltaWithBase runs the base nested-hex scan, verifies
+// that exactly one base was stored, requires a nonempty delta alignment and
+// exact two-phase segment reconstruction, and invokes assembledNestedHexDelta
 // directly so alignment or reconstruction fallbacks cannot silently pass a
 // delta regression test.
-func runAssembledNestedHexDelta(t *testing.T, p *reassemblyPlan, patSet textDLPPatternSet, baseOuter, varOuter string) (baseRes, deltaRes reassemblyResult) {
+func runAssembledNestedHexDeltaWithBase(t *testing.T, p *reassemblyPlan, patSet textDLPPatternSet, baseOuter, varOuter string) (baseRes, deltaRes reassemblyResult, storedBase *assembledNestedBase) {
 	t.Helper()
 	shared := &assembledBudget{patterns: patSet, produced: map[assembledIdentity]struct{}{}}
 	baseRes = assembledNestedHexAdmitted(p, baseOuter, shared)
@@ -1259,22 +1603,28 @@ func runAssembledNestedHexDelta(t *testing.T, p *reassemblyPlan, patSet textDLPP
 		}
 		t.Fatalf("expected 1 stored base for pattern set %d, got %d", patSet, bases)
 	}
-	base := shared.delta.nestedBases[patSet][0]
+	storedBase = shared.delta.nestedBases[patSet][0]
 	nibbles, ok := assembledExtractHexSymbols(varOuter, shared)
 	if !ok {
 		t.Fatal("variant hex projection failed")
 	}
-	edits, _, matched := responseDeltaEditsWithin(base.nibbles, nibbles, assembledDeltaMaxEdits)
+	edits, _, matched := responseDeltaEditsWithin(storedBase.nibbles, nibbles, assembledDeltaMaxEdits)
 	if !matched || len(edits) == 0 {
 		t.Fatalf("variant did not align with stored base (matched=%v edits=%d)", matched, len(edits))
 	}
 	for phase := range 2 {
-		segs := buildAssembledHexSegs(base, nibbles, edits, phase)
+		segs := buildAssembledHexSegs(storedBase, nibbles, edits, phase)
 		if assembledSegsMaterialize(segs) != assembledNibbleView(nibbles, phase) {
 			t.Fatalf("phase %d delta segments did not reconstruct exact view", phase)
 		}
 	}
-	deltaRes = assembledNestedHexDelta(p, varOuter, nibbles, base, edits, shared)
+	deltaRes = assembledNestedHexDelta(p, varOuter, nibbles, storedBase, edits, shared)
+	return baseRes, deltaRes, storedBase
+}
+
+func runAssembledNestedHexDelta(t *testing.T, p *reassemblyPlan, patSet textDLPPatternSet, baseOuter, varOuter string) (baseRes, deltaRes reassemblyResult) {
+	t.Helper()
+	baseRes, deltaRes, _ = runAssembledNestedHexDeltaWithBase(t, p, patSet, baseOuter, varOuter)
 	return baseRes, deltaRes
 }
 
@@ -1323,16 +1673,19 @@ func TestReassemblyDelta_CardAcrossLongSeparatorRunAfterEdit(t *testing.T) {
 				name      string
 				baseInner string
 				varInner  string
+				wantCard  string
 			}{
 				{
 					name:      "separate_cue_and_spaced_card",
 					baseInner: publicPAN + " " + leadPAN + gap + "7",
 					varInner:  publicPAN + " " + leadPAN + gap + "6",
+					wantCard:  leadPAN + gap + "6",
 				},
 				{
 					name:      "public_prefix_extended_to_19_digit_card",
 					baseInner: publicPAN + gap + "007",
 					varInner:  publicPAN + gap + "006",
+					wantCard:  publicPAN + gap + "006",
 				},
 			} {
 				t.Run(patSet.name+"/"+encName+"/"+shape.name, func(t *testing.T) {
@@ -1345,17 +1698,24 @@ func TestReassemblyDelta_CardAcrossLongSeparatorRunAfterEdit(t *testing.T) {
 
 					fresh := &assembledBudget{patterns: patSet.set, produced: map[assembledIdentity]struct{}{}}
 					want := assembledNestedHexAdmitted(p, varOuter, fresh)
-					if !hasEnforcingCard(want.findings) {
-						t.Fatalf("fresh full inspection missed enforcing card: decision=%s findings=%v", reassemblyDecision(want), matchNames(want.findings))
+					if want.incomplete || want.stopped {
+						t.Fatalf("fresh full inspection failed: %+v", want)
 					}
+					wantIDs := enforcingMatchIdentities(t, want.findings)
+					requireEnforcingMatchValue(t, "fresh full inspection", want.findings, "Credit Card Number", shape.wantCard)
 
 					baseRes, got := runAssembledNestedHexDelta(t, p, patSet.set, baseOuter, varOuter)
-					if hasEnforcingCard(baseRes.findings) {
+					if hasEnforcingCard(baseRes.findings) || HasEnforcingMatch(baseRes.findings) {
 						t.Fatalf("base unexpectedly matched enforcing card: %v", matchNames(baseRes.findings))
 					}
-					if !hasEnforcingCard(got.findings) {
-						t.Fatalf("delta reuse missed enforcing card across long separator run: decision=%s findings=%v", reassemblyDecision(got), matchNames(got.findings))
+					if got.incomplete || got.stopped {
+						t.Fatalf("delta inspection failed: %+v", got)
 					}
+					gotIDs := enforcingMatchIdentities(t, got.findings)
+					if !maps.Equal(gotIDs, wantIDs) {
+						t.Fatalf("enforcing identity mismatch between full (%v) and delta (%v)", matchNames(want.findings), matchNames(got.findings))
+					}
+					requireEnforcingMatchValue(t, "delta reuse", got.findings, "Credit Card Number", shape.wantCard)
 				})
 			}
 		}
@@ -1365,7 +1725,8 @@ func TestReassemblyDelta_CardAcrossLongSeparatorRunAfterEdit(t *testing.T) {
 	// copy carries a broken trailing digit after a long space run and the
 	// HTML-entity-decoded copy restores the valid Luhn trailing digit.
 	t.Run("end_to_end_nested_hex_body_and_card_view_pair", func(t *testing.T) {
-		innerHex := hex.EncodeToString([]byte(publicPAN + " " + leadPAN + gap + "6"))
+		wantCard := leadPAN + gap + "6"
+		innerHex := hex.EncodeToString([]byte(publicPAN + " " + wantCard))
 		plain := filler + " " + innerHex + " " + filler
 		outer := hex.EncodeToString([]byte(plain))
 		// Locate the last byte of innerHex ('6' = 0x36) inside plain, then
@@ -1378,9 +1739,10 @@ func TestReassemblyDelta_CardAcrossLongSeparatorRunAfterEdit(t *testing.T) {
 		body := reassemblyBang(outer[:outerCut]) + fmt.Sprintf("&#%d;", outer[outerCut]) + reassemblyBang(outer[outerCut+1:])
 
 		res := sc.ScanTextForDLP(t.Context(), body)
-		if res.Clean || !hasEnforcingCard(res.Matches) {
-			t.Fatalf("ScanTextForDLP missed nested-hex card across long separator run: clean=%v incomplete=%v matches=%v", res.Clean, res.Incomplete, matchNames(res.Matches))
+		if res.Clean || res.Incomplete || HasInspectionLimit(res.Matches) {
+			t.Fatalf("ScanTextForDLP unexpected state: clean=%v incomplete=%v matches=%v", res.Clean, res.Incomplete, matchNames(res.Matches))
 		}
+		requireEnforcingMatchValue(t, "ScanTextForDLP nested-hex card", res.Matches, "Credit Card Number", wantCard)
 
 		// Paired card-view path (ScanTextForDLPWithCardView): place the high
 		// outer-hex nibble ('3') in a fractional JSON number (3.77) between
@@ -1411,14 +1773,15 @@ func TestReassemblyDelta_CardAcrossLongSeparatorRunAfterEdit(t *testing.T) {
 		}
 
 		standalone := sc.ScanTextForDLP(t.Context(), joinedText)
-		if standalone.Incomplete || hasEnforcingCard(standalone.Matches) {
+		if standalone.Incomplete || hasEnforcingCard(standalone.Matches) || HasEnforcingMatch(standalone.Matches) {
 			t.Fatalf("standalone text view unexpectedly matched enforcing card: clean=%v incomplete=%v matches=%v", standalone.Clean, standalone.Incomplete, matchNames(standalone.Matches))
 		}
 
 		paired := sc.ScanTextForDLPWithCardView(t.Context(), joinedText, joinedCard)
-		if paired.Clean || paired.Incomplete || !hasEnforcingCard(paired.Matches) {
-			t.Fatalf("ScanTextForDLPWithCardView missed nested-hex card across long separator run: clean=%v incomplete=%v matches=%v", paired.Clean, paired.Incomplete, matchNames(paired.Matches))
+		if paired.Clean || paired.Incomplete || HasInspectionLimit(paired.Matches) {
+			t.Fatalf("ScanTextForDLPWithCardView unexpected state: clean=%v incomplete=%v matches=%v", paired.Clean, paired.Incomplete, matchNames(paired.Matches))
 		}
+		requireEnforcingMatchValue(t, "ScanTextForDLPWithCardView nested-hex card", paired.Matches, "Credit Card Number", wantCard)
 	})
 }
 
@@ -1427,11 +1790,14 @@ func TestReassemblyDelta_CardAcrossLongSeparatorRunAfterEdit(t *testing.T) {
 // endsStatement/semicolonInURL scans). Even when patternMaxBytes is finite,
 // entering searchLane for such a pattern must set recheckMask.
 func TestReassemblyDelta_ValidateAtUnboundedContextAfterEdit(t *testing.T) {
+	const validateAtPatternName = "Finite ValidateAt Token"
+	const validateAtValue = "VATOK12345678"
+
 	cfg := config.Defaults()
 	cfg.Internal = nil
 	cfg.DLP.ScanEnv = false
 	cfg.DLP.Patterns = []config.DLPPattern{
-		{Name: "Finite ValidateAt Token", Regex: `VATOK[0-9]{8}`, Severity: config.SeverityHigh},
+		{Name: validateAtPatternName, Regex: `VATOK[0-9]{8}`, Severity: config.SeverityHigh},
 	}
 	sc := MustNew(cfg)
 	t.Cleanup(sc.Close)
@@ -1441,7 +1807,7 @@ func TestReassemblyDelta_ValidateAtUnboundedContextAfterEdit(t *testing.T) {
 	// it rejects when only spaces precede ';' and accepts otherwise.
 	attached := false
 	for _, pat := range sc.reassemblyPlan.patterns {
-		if pat.name == "Finite ValidateAt Token" {
+		if pat.name == validateAtPatternName {
 			pat.validateAt = func(view string, _, end int) bool {
 				pos := end
 				for pos < len(view) && view[pos] == ' ' {
@@ -1459,23 +1825,27 @@ func TestReassemblyDelta_ValidateAtUnboundedContextAfterEdit(t *testing.T) {
 	gap := strings.Repeat(" ", 1500)
 	filler := strings.Repeat("ghij klmn opqr ", 150)
 	wrap := func(tail string) string {
-		inner := hex.EncodeToString([]byte("VATOK12345678" + gap + tail))
+		inner := hex.EncodeToString([]byte(validateAtValue + gap + tail))
 		plain := filler + " " + inner + " " + filler
 		return hex.EncodeToString([]byte(plain))
 	}
 	baseOuter := wrap(";")
 	varOuter := wrap("X")
 
-	if got := reassemblyDecision(assembledNestedHexAdmitted(sc.reassemblyPlan, varOuter, freshNestedBudget())); got != "DETECT" {
-		t.Fatalf("fresh inspection of validateAt variant = %s, want DETECT", got)
+	freshRes := assembledNestedHexAdmitted(sc.reassemblyPlan, varOuter, freshNestedBudget())
+	if freshRes.incomplete || freshRes.stopped {
+		t.Fatalf("fresh inspection of validateAt variant failed: %+v", freshRes)
 	}
+	requireEnforcingMatchValue(t, "fresh validateAt", freshRes.findings, validateAtPatternName, validateAtValue)
+
 	baseRes, deltaRes := runAssembledNestedHexDelta(t, sc.reassemblyPlan, textDLPAllPatterns, baseOuter, varOuter)
-	if got := reassemblyDecision(baseRes); got == "DETECT" {
-		t.Fatalf("base ending in ';' must not match")
+	if hasEnforcingMatchValue(baseRes.findings, validateAtPatternName, validateAtValue) || slices.Contains(matchNames(baseRes.findings), validateAtPatternName) {
+		t.Fatalf("base ending in ';' must not match %q (findings=%v)", validateAtPatternName, matchNames(baseRes.findings))
 	}
-	if got := reassemblyDecision(deltaRes); got != "DETECT" {
-		t.Fatalf("delta reuse missed finite validateAt match changed after long space run: %s", got)
+	if deltaRes.incomplete || deltaRes.stopped {
+		t.Fatalf("delta inspection of validateAt variant failed: %+v", deltaRes)
 	}
+	requireEnforcingMatchValue(t, "delta validateAt", deltaRes.findings, validateAtPatternName, validateAtValue)
 }
 
 // Differential check: nested-hex delta reuse must agree with fresh complete
@@ -1497,40 +1867,52 @@ func TestReassemblyDelta_CardAndBuiltinParity(t *testing.T) {
 	validKey := inspectionLimitAWSKey()
 
 	cases := []struct {
-		name      string
-		patSet    textDLPPatternSet
-		baseInner string
-		varInner  string
+		name        string
+		patSet      textDLPPatternSet
+		baseInner   string
+		varInner    string
+		wantPattern string
+		wantValue   string
 	}{
 		{
-			name:      "card_spaced_after_public_cue_all",
-			patSet:    textDLPAllPatterns,
-			baseInner: publicPAN + " " + validCardPrefix + strings.Repeat(" ", 1200) + "7",
-			varInner:  publicPAN + " " + validCardPrefix + strings.Repeat(" ", 1200) + "6",
+			name:        "card_spaced_after_public_cue_all",
+			patSet:      textDLPAllPatterns,
+			baseInner:   publicPAN + " " + validCardPrefix + strings.Repeat(" ", 1200) + "7",
+			varInner:    publicPAN + " " + validCardPrefix + strings.Repeat(" ", 1200) + "6",
+			wantPattern: "Credit Card Number",
+			wantValue:   validCardPrefix + strings.Repeat(" ", 1200) + "6",
 		},
 		{
-			name:      "card_spaced_after_public_cue_card_only",
-			patSet:    textDLPCardPatterns,
-			baseInner: publicPAN + " " + validCardPrefix + strings.Repeat("-", 1200) + "7",
-			varInner:  publicPAN + " " + validCardPrefix + strings.Repeat("-", 1200) + "6",
+			name:        "card_spaced_after_public_cue_card_only",
+			patSet:      textDLPCardPatterns,
+			baseInner:   publicPAN + " " + validCardPrefix + strings.Repeat("-", 1200) + "7",
+			varInner:    publicPAN + " " + validCardPrefix + strings.Repeat("-", 1200) + "6",
+			wantPattern: "Credit Card Number",
+			wantValue:   validCardPrefix + strings.Repeat("-", 1200) + "6",
 		},
 		{
-			name:      "card_dash_tail_public_prefix_19",
-			patSet:    textDLPCardPatterns,
-			baseInner: publicPAN + strings.Repeat(" ", 1200) + "007",
-			varInner:  publicPAN + strings.Repeat(" ", 1200) + "006",
+			name:        "card_dash_tail_public_prefix_19",
+			patSet:      textDLPCardPatterns,
+			baseInner:   publicPAN + strings.Repeat(" ", 1200) + "007",
+			varInner:    publicPAN + strings.Repeat(" ", 1200) + "006",
+			wantPattern: "Credit Card Number",
+			wantValue:   publicPAN + strings.Repeat(" ", 1200) + "006",
 		},
 		{
-			name:      "ssn_revealed_at_edit",
-			patSet:    textDLPAllPatterns,
-			baseInner: "id " + validSSN[:len(validSSN)-1] + "X",
-			varInner:  "id " + validSSN,
+			name:        "ssn_revealed_at_edit",
+			patSet:      textDLPAllPatterns,
+			baseInner:   "id " + validSSN[:len(validSSN)-1] + "X",
+			varInner:    "id " + validSSN,
+			wantPattern: "Social Security Number",
+			wantValue:   validSSN,
 		},
 		{
-			name:      "aws_key_revealed_at_edit",
-			patSet:    textDLPAllPatterns,
-			baseInner: validKey[:len(validKey)-1] + "!",
-			varInner:  validKey,
+			name:        "aws_key_revealed_at_edit",
+			patSet:      textDLPAllPatterns,
+			baseInner:   " " + validKey[:len(validKey)-1] + "! ",
+			varInner:    " " + validKey + " ",
+			wantPattern: "AWS Access ID",
+			wantValue:   validKey,
 		},
 	}
 
@@ -1553,14 +1935,17 @@ func TestReassemblyDelta_CardAndBuiltinParity(t *testing.T) {
 					if HasEnforcingMatch(baseRes.findings) {
 						t.Fatalf("base unexpectedly produced enforcing match: %v", matchNames(baseRes.findings))
 					}
-					if HasEnforcingMatch(want.findings) != HasEnforcingMatch(got.findings) {
-						t.Fatalf("parity mismatch: full=%v (%v), delta=%v (%v)",
-							HasEnforcingMatch(want.findings), matchNames(want.findings),
-							HasEnforcingMatch(got.findings), matchNames(got.findings))
+					if want.incomplete || want.stopped || got.incomplete || got.stopped {
+						t.Fatalf("incomplete/stopped: full=(%v,%v) delta=(%v,%v)", want.incomplete, want.stopped, got.incomplete, got.stopped)
 					}
-					if !HasEnforcingMatch(got.findings) {
-						t.Fatalf("expected enforcing detection, got %v", matchNames(got.findings))
+					wantIDs := enforcingMatchIdentities(t, want.findings)
+					gotIDs := enforcingMatchIdentities(t, got.findings)
+					if !maps.Equal(gotIDs, wantIDs) {
+						t.Fatalf("enforcing identity parity mismatch: full=%v (%d ids), delta=%v (%d ids)",
+							matchNames(want.findings), len(wantIDs), matchNames(got.findings), len(gotIDs))
 					}
+					requireEnforcingMatchValue(t, "full", want.findings, tc.wantPattern, tc.wantValue)
+					requireEnforcingMatchValue(t, "delta", got.findings, tc.wantPattern, tc.wantValue)
 				})
 			}
 		})
