@@ -114,6 +114,8 @@ These examples target v3.8.0. Use them after the release is published. For an ex
 
 **Source builds:** The commands below build the Community edition. By default, `make build` and `make install` don't embed the release-verification keyring, so `pipelock update` can't install updates from these builds. To upgrade, rebuild from source or install a verified prebuilt release.
 
+`make install` runs `go install`, placing `pipelock` in `GOBIN` when set or in the `bin` directory under the first `GOPATH` entry (`go env GOPATH`); add that directory to your `PATH` before running `pipelock`.
+
 ```bash
 # Build the current release from source (Community edition, Go 1.26+)
 git clone --branch v3.8.0 --depth 1 https://github.com/pipelab-org/pipelock.git

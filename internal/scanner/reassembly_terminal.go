@@ -24,21 +24,30 @@ import (
 // Inputs are raw bytes; non-alphabet bytes do not advance the symbol index.
 // This terminal handles one RFC layer, with no sparse or escape transducer.
 type assembledPlan struct {
-	nestedHex      bool
-	nestedMinimum  int
-	shapeGroups    [textDLPCardPatterns + 1][5][]assembledShapeGroup
-	shapes         []*assembledShape
-	unscreened     []int // Named residuals; these retain only historical scanner coverage.
-	admitted       []*regexp.Regexp
-	active         []bool
-	decoderAllowed []bool
-	raw            [5]literalAutomaton[reassemblyNeedle]
-	verify         []*regexp.Regexp
-	literalBytes   []int
+	nestedHex       bool
+	nestedMinimum   int
+	shapeGroups     [textDLPCardPatterns + 1][5][]assembledShapeGroup
+	shapes          []*assembledShape
+	unscreened      []int // Named residuals; these retain only historical scanner coverage.
+	admitted        []*regexp.Regexp
+	active          []bool
+	decoderAllowed  []bool
+	raw             [5]literalAutomaton[reassemblyNeedle]
+	verify          []*regexp.Regexp
+	literalBytes    []int
+	patternMaxBytes []int
+	cueMargin       [5]int
 }
 
 func compileAssembledPlan(p *reassemblyPlan) (*assembledPlan, error) {
-	a := &assembledPlan{verify: make([]*regexp.Regexp, len(p.patterns)), literalBytes: make([]int, len(p.patterns))}
+	a := &assembledPlan{
+		verify:          make([]*regexp.Regexp, len(p.patterns)),
+		literalBytes:    make([]int, len(p.patterns)),
+		patternMaxBytes: make([]int, len(p.patterns)),
+	}
+	for i := range a.patternMaxBytes {
+		a.patternMaxBytes[i] = -1
+	}
 	a.active = make([]bool, len(p.patterns))
 	a.decoderAllowed = make([]bool, len(p.patterns))
 	a.admitted = make([]*regexp.Regexp, len(p.patterns))
@@ -99,6 +108,7 @@ func compileAssembledPlan(p *reassemblyPlan) (*assembledPlan, error) {
 		}
 		a.active[id] = true
 		a.decoderAllowed[id] = canonical[pattern.name] == pattern.re.String() || assembledRawAdmits(tree)
+		a.patternMaxBytes[id] = reassemblyMaxBytes(tree)
 		kind := 0
 		if canonical[pattern.name] == pattern.re.String() {
 			switch pattern.name {
@@ -175,7 +185,8 @@ func compileAssembledPlan(p *reassemblyPlan) (*assembledPlan, error) {
 		}
 		if len(quoted) > 0 {
 			a.verify[id] = mustCompileScannerRegexp("^(?:" + strings.Join(quoted, "|") + ")")
-			if prefix, size := assembledCueVerifier(tree, anchors, literals); prefix != nil {
+			prefix, size := assembledCueVerifier(tree, anchors, literals)
+			if prefix != nil {
 				a.verify[id] = prefix
 				a.literalBytes[id] = max(a.literalBytes[id], size)
 			}
@@ -184,6 +195,7 @@ func compileAssembledPlan(p *reassemblyPlan) (*assembledPlan, error) {
 	for codec := range a.raw {
 		a.raw[codec].build()
 	}
+	a.computeCueMargins()
 	return a, nil
 }
 
@@ -260,16 +272,19 @@ type assembledIdentity struct {
 
 type (
 	assembledBudget struct {
-		memo          *decodingMemo
-		patterns      textDLPPatternSet
-		decoderOnly   bool
-		charged       map[string]*assembledCharges
-		registry      *assembledChargeRegistry
-		used          int
-		incomplete    bool
-		produced      map[assembledIdentity]struct{}
-		admitted      bool
-		admissionOnly bool
+		memo            *decodingMemo
+		patterns        textDLPPatternSet
+		decoderOnly     bool
+		charged         map[string]*assembledCharges
+		registry        *assembledChargeRegistry
+		delta           *assembledDeltaRegistry
+		used            int
+		incomplete      bool
+		produced        map[assembledIdentity]struct{}
+		admitted        bool
+		admissionOnly   bool
+		recheckMask     uint8
+		keywordAdmitted bool
 		// stopped ends later terminal work because the caller context ended.
 		// It does not mean the decoded-byte allowance was exhausted.
 		stopped bool
@@ -483,6 +498,12 @@ func (s *assembledScan) searchLane(codec, phase, id int) {
 		s.lanes[codec][phase] = lane
 	}
 	pattern := s.p.assembled.terminalPattern(id, s.p.patterns[id])
+	if s.p.assembled.patternHasUnboundedSpan(id, pattern) {
+		s.budget.recheckMask |= 1 << uint(codec)
+	}
+	if pattern.keywords != nil {
+		s.budget.keywordAdmitted = true
+	}
 	if !pattern.admitsView(lane.view) {
 		return
 	}
@@ -527,6 +548,9 @@ func (s *assembledScan) searchLane(codec, phase, id int) {
 		s.encoding = reassemblyCodecs[codec].name
 		s.viewLabel = fmt.Sprintf("reassembly:%s:phase_%d", s.encoding, phase)
 		accepted = s.produce(id, lane.view, begin, finish)
+		if accepted {
+			s.budget.recheckMask |= 1 << uint(codec)
+		}
 		return accepted && pattern.keywords == nil
 	}
 	if pattern.cardPrefixRetry {
@@ -763,4 +787,15 @@ func (a *assembledPlan) terminalPattern(id int, original *compiledPattern) *comp
 		return &copyPattern
 	}
 	return original
+}
+
+// patternHasUnboundedSpan reports whether searchLane can match or reject a
+// candidate based on bytes beyond patternMaxBytes[id]: unbounded or over-cap
+// regexes, cardPrefixRetry (carddlp.Visit spans unbounded separator runs and
+// punctuation probes), validateAt (inspects the full lane view), and keywords
+// (inspect surrounding and ancestor context windows).
+func (a *assembledPlan) patternHasUnboundedSpan(id int, pattern *compiledPattern) bool {
+	maxB := a.patternMaxBytes[id]
+	return maxB < 0 || maxB > maxReassembledTokenLen ||
+		pattern.cardPrefixRetry || pattern.validateAt != nil || pattern.keywords != nil
 }

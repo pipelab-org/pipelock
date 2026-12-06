@@ -39,6 +39,7 @@ type responsePreFilter struct {
 // bytes in its memo. It shares the gate's derived text across pattern groups.
 type responsePreFilterView struct {
 	outboundMatch  func(*compiledPattern, string) []ResponseMatch
+	outboundErr    func() error
 	delta          *responseDeltaView
 	folded         string
 	literals       responseLiteralMemo
@@ -134,7 +135,7 @@ func (pf *responsePreFilter) patternsToCheckWithMemo(content string, cached *res
 	}
 	var pairs responseGatePairs
 	gateReady := false
-	identical := cached.outboundMatch == nil && cached.delta != nil && len(cached.delta.edits) == 0
+	identical := cached.delta != nil && len(cached.delta.edits) == 0
 	var view *responseFoldView
 	var forward *responseFoldView
 	hits := make([]int, 0, len(pf.gates))

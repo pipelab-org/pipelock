@@ -3,13 +3,6 @@
 
 package scanner
 
-import (
-	"html"
-	"strings"
-
-	"github.com/luckyPipewrench/pipelock/internal/normalize"
-)
-
 func assembledMerge(result *reassemblyResult, more reassemblyResult) {
 	result.findings = append(result.findings, more.findings...)
 	result.incomplete = result.incomplete || more.incomplete
@@ -65,100 +58,10 @@ func assembledNestedHexAdmitted(p *reassemblyPlan, text string, budget *assemble
 	previousPolicy := budget.decoderOnly
 	budget.decoderOnly = true
 	defer func() { budget.decoderOnly = previousPolicy }()
-	views := assembledHexViews(text, budget)
-	if budget.incomplete {
-		result.incomplete = true
-		return result
+	if len(text) >= assembledDeltaMinBytes {
+		return assembledNestedHexIncremental(p, text, budget)
 	}
-	if budget.stopped {
-		result.stopped = true
-		return result
-	}
-	for phase, view := range views {
-		if view == "" {
-			continue
-		}
-		if budget.memo.keywordsActive() {
-			budget.memo.registerReassemblyKeywordView(text, view, 0, phase)
-		}
-		more := assembledLayer(p, view, budget, 0)
-		assembledMerge(&result, more)
-		if budget.stopped || result.stopped {
-			break
-		}
-		if budget.incomplete {
-			break
-		}
-		var prior string
-		for escape := 1; escape <= 2; escape++ {
-			decoded := view
-			if escape == 1 && strings.Contains(view, "&") {
-				decoded = html.UnescapeString(view)
-			}
-			if escape == 2 && strings.Contains(view, `\u`) {
-				decoded = normalize.DecodeJSONUnicodeEscapes(view)
-			}
-			if decoded == view || decoded == prior {
-				continue
-			}
-			prior = decoded
-			if budget.memo.keywordsActive() {
-				encoding := encodingHTML
-				if escape == 2 {
-					encoding = encodingJSONUnicode
-				}
-				budget.memo.registerKeywordTransform(view, decoded, encoding)
-			}
-			remaining := maxDecodeTotalBytes - budget.used
-			if len(decoded) > remaining {
-				budget.used = maxDecodeTotalBytes
-				budget.incomplete = true
-				break
-			}
-			budget.used += len(decoded)
-			encoding := encodingHTML
-			if escape == 2 {
-				encoding = encodingJSONUnicode
-			}
-			plain := assembledScan{p: p, text: decoded, budget: budget, encoding: encoding, viewLabel: spanViewLabel("reassembly", encodingHex, encoding)}
-			for id, pattern := range p.patterns {
-				pattern = p.assembled.terminalPattern(id, pattern)
-				if pattern == nil {
-					continue
-				}
-				if !p.assembled.decoderAllowed[id] || !budget.patterns.includes(pattern.genericCard) {
-					continue
-				}
-				if pattern.keywords != nil && budget.memo != nil {
-					copyPattern := *pattern
-					copyPattern.keywordContext = &keywordCandidateContext{exactDecoded: true, sourceUnavailable: len(budget.memo.keywordSources[decoded]) == 0 && budget.memo.keywordBudget != nil && budget.memo.keywordBudget.incomplete, memo: budget.memo, source: budget.memo.keywordUnit, alternatives: budget.memo.keywordSources[decoded]}
-					pattern = &copyPattern
-				}
-				start, end, ok := pattern.matchSpanInView(decoded, decoded)
-				if !ok && pattern.keywords != nil && budget.memo != nil && (budget.memo.inspectionIncomplete() || budget.memo.keywordBudget != nil && budget.memo.keywordBudget.incomplete) {
-					plain.keywordIncomplete()
-				}
-				if ok {
-					plain.produce(id, decoded, start, end)
-				}
-			}
-			assembledMerge(&result, plain.result)
-			more = assembledLayer(p, decoded, budget, 0)
-			assembledMerge(&result, more)
-			if budget.stopped || result.stopped || budget.incomplete {
-				break
-			}
-		}
-		if budget.stopped || result.stopped || budget.incomplete {
-			break
-		}
-	}
-	if budget.stopped {
-		result.stopped = true
-		return result
-	}
-	result.incomplete = budget.incomplete
-	return result
+	return assembledNestedHexFull(p, text, "", budget, false)
 }
 
 // RFC 4648 packs symbols most-significant-bit first. These overlapping raw

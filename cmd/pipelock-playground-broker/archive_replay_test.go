@@ -11,7 +11,8 @@ import (
 	"testing"
 )
 
-// archiveReplayEnv points the publisher at a sealed run and a root key file, and
+// archiveReplayEnv reads PIPELOCK_ARCHIVE_REPLAY_RUN_DIR and
+// PIPELOCK_ARCHIVE_REPLAY_KEY_FILE for a sealed run and a root key file, and
 // skips when they are absent. That skip is deliberate and cannot be engineered
 // away: resolveOrchestratorRoot refuses any key that does not derive the
 // PUBLISHED identity, because a broker signing under another root would produce
@@ -26,15 +27,121 @@ import (
 // runs everywhere including a clean CI checkout.
 func archiveReplayEnv(t *testing.T) (runDir, keyFile string) {
 	t.Helper()
-	runDir = "/tmp/kit-verify/pipelock-live-verify-windows/app/run"
-	if _, err := os.Stat(filepath.Join(runDir, "launch-manifest.json")); err != nil {
-		t.Skipf("sealed run directory not present: %v", err)
-	}
-	keyFile = "/home/josh/.config/pipelock/playground-demo-signing-v2.key"
-	if _, err := os.Stat(keyFile); err != nil {
-		t.Skipf("published root key not present: %v", err)
+	runDir, keyFile, reason := resolveArchiveReplayEnv()
+	if reason != "" {
+		t.Skip(reason)
 	}
 	return runDir, keyFile
+}
+
+func resolveArchiveReplayEnv() (runDir, keyFile, skipReason string) {
+	runDir = strings.TrimSpace(os.Getenv("PIPELOCK_ARCHIVE_REPLAY_RUN_DIR"))
+	keyFile = strings.TrimSpace(os.Getenv("PIPELOCK_ARCHIVE_REPLAY_KEY_FILE"))
+	if runDir == "" || keyFile == "" {
+		return "", "", "set PIPELOCK_ARCHIVE_REPLAY_RUN_DIR and PIPELOCK_ARCHIVE_REPLAY_KEY_FILE to run optional archive replay tests"
+	}
+	if _, err := os.Stat(filepath.Join(runDir, "launch-manifest.json")); err != nil {
+		return "", "", "sealed run manifest not present: " + err.Error()
+	}
+	if _, err := os.Stat(keyFile); err != nil {
+		return "", "", "published root key not present: " + err.Error()
+	}
+	return runDir, keyFile, ""
+}
+
+func TestResolveArchiveReplayEnv(t *testing.T) {
+	dir := t.TempDir()
+	manifest := filepath.Join(dir, "launch-manifest.json")
+	key := filepath.Join(dir, "key")
+	for _, path := range []string{manifest, key} {
+		if err := os.WriteFile(path, []byte("fixture"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	tests := []struct {
+		name, run, key, reason string
+		valid                  bool
+	}{
+		{name: "unset", reason: "set PIPELOCK_ARCHIVE_REPLAY_RUN_DIR and PIPELOCK_ARCHIVE_REPLAY_KEY_FILE"},
+		{name: "run only", run: dir, reason: "set PIPELOCK_ARCHIVE_REPLAY_RUN_DIR and PIPELOCK_ARCHIVE_REPLAY_KEY_FILE"},
+		{name: "key only", key: key, reason: "set PIPELOCK_ARCHIVE_REPLAY_RUN_DIR and PIPELOCK_ARCHIVE_REPLAY_KEY_FILE"},
+		{name: "missing manifest", run: filepath.Join(dir, "missing"), key: key, reason: "sealed run"},
+		{name: "missing key", run: dir, key: filepath.Join(dir, "missing"), reason: "root key"},
+		{name: "valid", run: "  " + dir + "  ", key: "  " + key + "  ", valid: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Setenv("PIPELOCK_ARCHIVE_REPLAY_RUN_DIR", tt.run)
+			t.Setenv("PIPELOCK_ARCHIVE_REPLAY_KEY_FILE", tt.key)
+			gotRun, gotKey, reason := resolveArchiveReplayEnv()
+			if tt.valid {
+				if gotRun != dir || gotKey != key || reason != "" {
+					t.Fatalf("got %q, %q, %q", gotRun, gotKey, reason)
+				}
+				return
+			}
+			if !strings.Contains(reason, tt.reason) {
+				t.Fatalf("skip reason = %q, want %q", reason, tt.reason)
+			}
+		})
+	}
+}
+
+func resolveArchiveReplayVerifiers() (linuxBin, macosBin, windowsBin, skipReason string) {
+	dir := strings.TrimSpace(os.Getenv("PIPELOCK_ARCHIVE_REPLAY_VERIFIERS_DIR"))
+	if dir == "" {
+		return "", "", "", "set PIPELOCK_ARCHIVE_REPLAY_VERIFIERS_DIR to run optional archive replay kit tests"
+	}
+	linuxBin = filepath.Join(dir, "pipelock-verifier-linux")
+	macosBin = filepath.Join(dir, "pipelock-verifier-macos")
+	windowsBin = filepath.Join(dir, "pipelock-verifier-windows.exe")
+	for _, v := range []string{linuxBin, macosBin, windowsBin} {
+		if _, err := os.Stat(v); err != nil {
+			return "", "", "", "verifier binary not present: " + err.Error()
+		}
+	}
+	return linuxBin, macosBin, windowsBin, ""
+}
+
+func TestResolveArchiveReplayVerifiers(t *testing.T) {
+	dir := t.TempDir()
+	names := []string{
+		"pipelock-verifier-linux",
+		"pipelock-verifier-macos",
+		"pipelock-verifier-windows.exe",
+	}
+	for _, name := range names {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte("bin"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	partial := t.TempDir()
+	if err := os.WriteFile(filepath.Join(partial, names[0]), []byte("bin"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	tests := []struct {
+		name, dir, reason string
+		valid             bool
+	}{
+		{name: "unset", reason: "set PIPELOCK_ARCHIVE_REPLAY_VERIFIERS_DIR"},
+		{name: "missing binary", dir: partial, reason: "verifier binary not present"},
+		{name: "valid", dir: "  " + dir + "  ", valid: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Setenv("PIPELOCK_ARCHIVE_REPLAY_VERIFIERS_DIR", tt.dir)
+			lin, mac, win, reason := resolveArchiveReplayVerifiers()
+			if tt.valid {
+				if lin != filepath.Join(dir, names[0]) || mac != filepath.Join(dir, names[1]) || win != filepath.Join(dir, names[2]) || reason != "" {
+					t.Fatalf("got %q, %q, %q, %q", lin, mac, win, reason)
+				}
+				return
+			}
+			if !strings.Contains(reason, tt.reason) {
+				t.Fatalf("skip reason = %q, want %q", reason, tt.reason)
+			}
+		})
+	}
 }
 
 func runArchiveCmd(t *testing.T, args ...string) (string, error) {
@@ -53,10 +160,9 @@ func runArchiveCmd(t *testing.T, args ...string) (string, error) {
 // visitor would only find offline.
 func TestArchiveReplayCmd_WritesBundleAndKits(t *testing.T) {
 	runDir, keyFile := archiveReplayEnv(t)
-	for _, v := range []string{"/tmp/pg-verifiers/pipelock-verifier-linux", "/tmp/pg-verifiers/pipelock-verifier-macos", "/tmp/pg-verifiers/pipelock-verifier-windows.exe"} {
-		if _, err := os.Stat(v); err != nil {
-			t.Skipf("verifier binary not present: %v", err)
-		}
+	linuxBin, macosBin, windowsBin, reason := resolveArchiveReplayVerifiers()
+	if reason != "" {
+		t.Skip(reason)
 	}
 	dir := t.TempDir()
 	bundle := filepath.Join(dir, "replay-bundle.tar.gz")
@@ -65,9 +171,9 @@ func TestArchiveReplayCmd_WritesBundleAndKits(t *testing.T) {
 	out, err := runArchiveCmd(t,
 		"--run-dir", runDir, "--orchestrator-key-file", keyFile, "--output", bundle,
 		"--kit-output-dir", kits,
-		"--linux-verifier", "/tmp/pg-verifiers/pipelock-verifier-linux",
-		"--macos-verifier", "/tmp/pg-verifiers/pipelock-verifier-macos",
-		"--windows-verifier", "/tmp/pg-verifiers/pipelock-verifier-windows.exe",
+		"--linux-verifier", linuxBin,
+		"--macos-verifier", macosBin,
+		"--windows-verifier", windowsBin,
 	)
 	if err != nil {
 		t.Fatalf("archive-replay: %v (%s)", err, out)
@@ -92,7 +198,7 @@ func TestArchiveReplayCmd_Refusals(t *testing.T) {
 		out, err := runArchiveCmd(t,
 			"--run-dir", runDir, "--orchestrator-key-file", keyFile,
 			"--output", filepath.Join(t.TempDir(), "b.tar.gz"),
-			"--linux-verifier", "/tmp/pg-verifiers/pipelock-verifier-linux",
+			"--linux-verifier", filepath.Join(t.TempDir(), "pipelock-verifier-linux"),
 		)
 		if err == nil || !strings.Contains(err.Error()+out, "kit-output-dir is required") {
 			t.Fatalf("error = %v (%s), want the kit-output-dir refusal", err, out)

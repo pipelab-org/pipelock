@@ -115,7 +115,10 @@ if [[ ! -x "$PIPELOCK_BIN" ]]; then
   exit 1
 fi
 
-mapfile -t example_scripts < <(find "$ROOT_DIR/examples" -mindepth 2 -maxdepth 2 -type f -name verify.sh | sort)
+example_scripts=()
+while IFS= read -r script; do
+  [ -n "$script" ] && example_scripts+=("$script")
+done < <(find "$ROOT_DIR/examples" -mindepth 2 -maxdepth 2 -type f -name verify.sh | sort)
 if [[ "${#example_scripts[@]}" -eq 0 ]]; then
   printf 'ERROR: no example verify.sh files found\n' >&2
   exit 1
