@@ -40,16 +40,17 @@ from ci_test_packages import (  # noqa: E402
     ROOT,
     SHARDS,
     TEST_SPLITS,
+    TREE_SCOPE,
     load_durations,
     load_package_durations,
-    package_in_tree,
+    package_in_heavy_tree,
     tree_test_names,
 )
 
 
 def tree_for_package(package: str) -> str | None:
     for tree in TEST_SPLITS:
-        if package_in_tree(package, HEAVY_TREES[tree]):
+        if package_in_heavy_tree(package, tree):
             return tree
     return None
 
@@ -426,7 +427,7 @@ def main() -> int:
     if not measured and not packages:
         print("ci_test_durations.py: no test results in the inputs", file=sys.stderr)
         return 1
-    inventory = {tree: set(tree_test_names(ROOT / HEAVY_TREES[tree])) for tree in TEST_SPLITS}
+    inventory = {tree: set(tree_test_names(ROOT / HEAVY_TREES[tree], TREE_SCOPE.get(tree, "tree"))) for tree in TEST_SPLITS}
     merged_packages = dict(load_package_durations())
     if recovery:
         for tree, tests in measured.items():

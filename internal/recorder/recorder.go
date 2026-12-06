@@ -169,6 +169,9 @@ type Recorder struct {
 	// contentScanWait, when set by a test, runs when a receipt content scan
 	// finds every slot taken and is about to wait for one.
 	contentScanWait atomic.Pointer[func()]
+	// contentScanHold, when set by a test, runs while a receipt content scan
+	// holds its inspection slot, so a test can make scans slow.
+	contentScanHold atomic.Pointer[func()]
 	privKey         ed25519.PrivateKey
 	escrowPub       *[x25519KeySize]byte
 	observer        EntryObserver
@@ -424,6 +427,22 @@ func (r *Recorder) SetContentScanWaitForTest(fn func()) {
 		return
 	}
 	r.contentScanWait.Store(&fn)
+}
+
+// SetContentScanHoldForTest installs fn to run while a receipt content scan
+// holds its inspection slot, before it inspects anything. A blocking fn makes
+// the scan arbitrarily slow without touching the detector. Passing nil removes
+// it. It is exported for tests in other packages and is not wired to config
+// or agent input.
+func (r *Recorder) SetContentScanHoldForTest(fn func()) {
+	if r == nil {
+		return
+	}
+	if fn == nil {
+		r.contentScanHold.Store(nil)
+		return
+	}
+	r.contentScanHold.Store(&fn)
 }
 
 // SetSyncForTest replaces the File.Sync implementation used by RecordDurable.
