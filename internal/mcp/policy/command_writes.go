@@ -6,6 +6,7 @@ package policy
 import (
 	"bytes"
 	"encoding/json"
+	"math"
 	"net/url"
 	"path"
 	"regexp"
@@ -1677,12 +1678,9 @@ func expandBraceSequence(elems []*syntax.Word) ([]string, bool) {
 		if err != nil || s == 0 {
 			return nil, false
 		}
-		// Bash yields only the start value once the step exceeds the range, so
-		// clamping the magnitude keeps the expansion exact and keeps rune and
-		// integer arithmetic below from wrapping (math.MinInt negates to itself).
-		const maxBraceStep = 1 << 30
-		if s < -maxBraceStep || s > maxBraceStep {
-			s = maxBraceStep
+		// math.MinInt negates to itself, so its magnitude cannot be taken.
+		if s == math.MinInt {
+			return nil, false
 		}
 		if s < 0 {
 			s = -s
@@ -1701,7 +1699,9 @@ func expandBraceSequence(elems []*syntax.Word) ([]string, bool) {
 				if len(out) > maxCommandBraceExpansions {
 					return nil, false
 				}
-				if (dir > 0 && x+dir > b) || (dir < 0 && x+dir < b) {
+				// A next value past the integer range is also past b.
+				next := x + dir
+				if (dir > 0 && (next < x || next > b)) || (dir < 0 && (next > x || next < b)) {
 					break
 				}
 			}
@@ -1711,9 +1711,13 @@ func expandBraceSequence(elems []*syntax.Word) ([]string, bool) {
 	if len(startStr) == 1 && len(endStr) == 1 {
 		a, b := startStr[0], endStr[0]
 		if (a >= 'a' && a <= 'z' && b >= 'a' && b <= 'z') || (a >= 'A' && a <= 'Z' && b >= 'A' && b <= 'Z') {
-			rdir := rune(step)
+			// A letter range spans at most 'z'-'A', and bash yields only the
+			// start value once the step exceeds the range, so clamping the step
+			// before narrowing it to a rune keeps the expansion exact.
+			lstep := min(step, int('z'-'A')+1)
+			rdir := rune(lstep)
 			if a > b {
-				rdir = -rune(step)
+				rdir = -rdir
 			}
 			var out []string
 			for x := rune(a); ; x += rdir {

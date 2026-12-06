@@ -1677,3 +1677,29 @@ func TestCommandWriteTargetsKeyPassScope(t *testing.T) {
 		}
 	})
 }
+
+// TestCommandWriteTargetsBraceStepExact pins brace sequence steps to bash's
+// own expansion: numeric steps keep their real value (a clamp would change
+// which names are written), steps near the integer limit stop at the end of
+// the range, and letter steps larger than any letter range yield the start.
+func TestCommandWriteTargetsBraceStepExact(t *testing.T) {
+	for _, tc := range []struct {
+		cmd  string
+		want []string
+	}{
+		{`touch x{0..3000000000..2000000000}`, []string{"x0", "x2000000000"}},
+		{`touch x{1..10..99999999999}`, []string{"x1"}},
+		{`touch x{9223372036854775800..9223372036854775807..5}`, []string{"x9223372036854775800", "x9223372036854775805"}},
+		{`touch x{9223372036854775806..9223372036854775807..99999999999}`, []string{"x9223372036854775806"}},
+		{`touch x{a..z..4294967296}`, []string{"xa"}},
+		{`touch x{a..z..9}`, []string{"xa", "xj", "xs"}},
+	} {
+		t.Run(tc.cmd, func(t *testing.T) {
+			set := extractCommandWriteTargets([]string{tc.cmd}, false)
+			if !slices.Equal(set.definite, tc.want) || set.opaqueTargets || set.partial {
+				t.Errorf("definite=%v opaque=%v partial=%v, want definite=%v and a complete reading",
+					set.definite, set.opaqueTargets, set.partial, tc.want)
+			}
+		})
+	}
+}
