@@ -673,7 +673,10 @@ func (pc *Config) checkToolCallWithArgs(toolName string, argStrings []string, ra
 				if commandTargets == nil {
 					cmdArgs := argStrings
 					cmdViews = views
-					if !gitTool && checkInput {
+					// Both passes read the same command strings: the key
+					// pass must not read metadata prose as commands. An
+					// unknown argument shape keeps every string.
+					if !gitTool {
 						shellShape := rawArgs
 						if len(shellShape) == 0 {
 							shellShape = proofShape

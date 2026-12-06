@@ -1607,3 +1607,45 @@ func TestCommandWriteTargetsReceivingStdin(t *testing.T) {
 		t.Run("allowed/"+cmd, func(t *testing.T) { assertShellUnmatched(t, pc, cmd) })
 	}
 }
+
+// TestCommandWriteTargetsKeyPassScope checks that the key pass of
+// CheckToolCallJSON reads the same command strings as the value pass: prose
+// in a known metadata field is not a command, while an unknown argument shape
+// still reads every string.
+func TestCommandWriteTargetsKeyPassScope(t *testing.T) {
+	pc := credentialRelocationConfig(t)
+	check := func(t *testing.T, args map[string]any) Verdict {
+		t.Helper()
+		raw, err := json.Marshal(args)
+		if err != nil {
+			t.Fatal(err)
+		}
+		values, truncated := ArgValues(raw)
+		if truncated {
+			t.Fatal("values truncated")
+		}
+		withKeys := extract.AllStringsFromJSON(raw)
+		for k := range args {
+			withKeys = append(withKeys, k)
+		}
+		return pc.CheckToolCallJSON("bash", values, withKeys, raw)
+	}
+	t.Run("description prose is not a command", func(t *testing.T) {
+		v := check(t, map[string]any{"command": "git status", "description": "Check if echo x > .envrc is needed"})
+		if v.Action == config.ActionBlock || slices.Contains(v.Rules, ruleAgentControlCmd) || slices.Contains(v.IncompleteRules, ruleAgentControlCmd) {
+			t.Errorf("description text was read as a command: action=%q rules=%v incomplete=%v", v.Action, v.Rules, v.IncompleteRules)
+		}
+	})
+	t.Run("command redirect still blocks", func(t *testing.T) {
+		v := check(t, map[string]any{"command": "echo x > .envrc", "description": "set up the environment"})
+		if v.Action != config.ActionBlock || !slices.Contains(v.Rules, ruleAgentControlCmd) {
+			t.Errorf("action=%q rules=%v incomplete=%v (want block by %q)", v.Action, v.Rules, v.IncompleteRules, ruleAgentControlCmd)
+		}
+	})
+	t.Run("unknown shape reads every string", func(t *testing.T) {
+		v := check(t, map[string]any{"command": "git status", "note": "echo x > .envrc"})
+		if v.Action != config.ActionBlock || !slices.Contains(v.Rules, ruleAgentControlCmd) {
+			t.Errorf("action=%q rules=%v incomplete=%v (want block by %q)", v.Action, v.Rules, v.IncompleteRules, ruleAgentControlCmd)
+		}
+	})
+}
