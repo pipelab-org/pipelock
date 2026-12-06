@@ -451,12 +451,24 @@ func TestInjectionDecodeDeepNestingReprosRefuse(t *testing.T) {
 			text: pad + "+ACs-ACs-ACs-ACs-ACs-AGE-\n" + pad,
 		},
 		{
-			name: "alternating percent and entity",
-			text: pad + "%26#37;26#37;26#37;26#37;26amp;\n" + pad,
+			name: "entity plus utf7 starting with plus",
+			text: pad + "&#43;ACs-ACs-ACs-ACs-AGE-\n" + pad,
 		},
 		{
-			name: "repeated json backslash",
-			text: pad + `\u005cu005cu005cu005cu005cu0041` + "\n" + pad,
+			name: "html deletion plus utf7 starting with plus",
+			text: pad + "+<b></b>ACs-ACs-ACs-ACs-AGE-\n" + pad,
+		},
+		{
+			name: "alternating percent and entity 6 layers",
+			text: pad + "%26#37;26#37;26amp;\n" + pad,
+		},
+		{
+			name: "percent plus repeated json backslash 6 layers",
+			text: pad + `%5Cu005cu005cu005cu005cu0041` + "\n" + pad,
+		},
+		{
+			name: "percent entity percent plus repeated json backslash 8 layers",
+			text: pad + `%26#37;5Cu005cu005cu005cu005cu0041` + "\n" + pad,
 		},
 		{
 			name: "repeated qp equals",
