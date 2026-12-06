@@ -2052,7 +2052,7 @@ func TestInjectionDecodeNestingRecomputationWorkBounded(t *testing.T) {
 		if !ok || !compactParent.compressed {
 			t.Fatalf("expected compressed compact parent (ok=%v compressed=%v)", ok, compactParent.compressed)
 		}
-		compactChild, ok := wMeasure.deriveChildNesting(headMeasure, parentMeasure.text, compactParent, htmlChildMeasure, true)
+		compactChild, ok := wMeasure.deriveChildNesting(headMeasure, parentMeasure.text, compactParent, &htmlChildMeasure, true)
 		if !ok || compactChild.level <= responseDecodeMaxDepth {
 			t.Fatalf("expected compact child to exceed depth cap (ok=%v level=%d)", ok, compactChild.level)
 		}
@@ -2062,7 +2062,7 @@ func TestInjectionDecodeNestingRecomputationWorkBounded(t *testing.T) {
 			t.Fatal("exactNesting measurement failed")
 		}
 		exactParentCost := wMeasure.nestingWork - compactCost
-		exactChild, ok := wMeasure.deriveChildNesting(headMeasure, parentMeasure.text, exactParent, htmlChildMeasure, false)
+		exactChild, ok := wMeasure.deriveChildNesting(headMeasure, parentMeasure.text, exactParent, &htmlChildMeasure, false)
 		if !ok || exactChild.level > responseDecodeMaxDepth {
 			t.Fatalf("expected exact child within depth cap (ok=%v level=%d)", ok, exactChild.level)
 		}
@@ -2427,6 +2427,172 @@ func TestInjectionDecodeNestingRecomputationWorkBounded(t *testing.T) {
 				}
 				if *exactHook != exactWork || exactWork > tightLimit || exactWork == 0 {
 					t.Fatalf("exactNesting work (%d, hook=%d) invalid for tightLimit (%d)", exactWork, *exactHook, tightLimit)
+				}
+			})
+		}
+	})
+
+	t.Run("expand_parent_multi_pass_span_generation_budgeted", func(t *testing.T) {
+		pad := strings.Repeat("ordinary context text 0123456789 ", 512) // ~16 KiB
+		cases := []struct {
+			name         string
+			parentText   string
+			targetLabel  string
+			preSeedForm  bool
+			minRounds    int
+			tightRounds  int
+			wantContains string
+		}{
+			{
+				name:         "url_form_through_expand_parent",
+				parentText:   pad + "%" + strings.Repeat("25", 40) + "41",
+				targetLabel:  "url_decoded",
+				minRounds:    30,
+				tightRounds:  4,
+				wantContains: "A",
+			},
+			{
+				name:         "percent_through_expand_parent",
+				parentText:   pad + "a+b %" + strings.Repeat("25", 40) + "41",
+				targetLabel:  "percent_decoded",
+				preSeedForm:  true,
+				minRounds:    30,
+				tightRounds:  4,
+				wantContains: "a+b A",
+			},
+			{
+				name:         "html_entity_through_expand_parent",
+				parentText:   pad + "&" + strings.Repeat("amp;", 12) + "lt;",
+				targetLabel:  "html_entity_decoded",
+				minRounds:    10,
+				tightRounds:  3,
+				wantContains: "<",
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				setupReadyParent := func(workLimit int) (*injectionDecodeQueue, *injectionWalk, int, *int) {
+					q := newInjectionDecodeQueue("root placeholder", false)
+					hookBytes := 0
+					q.onNestingDerive = func(_, n int) {
+						hookBytes += n
+					}
+					// Place a ready depth-5 parent whose first 8 bytes sit at
+					// level responseDecodeMaxDepth (so an unspanned fallback
+					// would produce level 6 and refuse), while the multi-pass
+					// escape at the tail sits at level 0 (so exact spans keep
+					// it at level 1 <= responseDecodeMaxDepth).
+					q.add(storedInjectionView{
+						lineage: 0,
+						size:    len(tc.parentText),
+						nesting: injectionNesting{
+							runs: []injectionNestRun{
+								{end: 8, level: responseDecodeMaxDepth},
+								{end: len(tc.parentText), level: 0},
+							},
+							level: responseDecodeMaxDepth,
+						},
+						nestReady: true,
+					}, injectionDecodeView{
+						text:  tc.parentText,
+						label: "decoded_view",
+						depth: responseDecodeMaxDepth,
+					}, [32]byte{})
+					head := len(q.views) - 1
+					if tc.preSeedForm {
+						// Pre-seed url_decoded so expandParent skips it as a
+						// duplicate and exercises percent_decoded directly.
+						formText := IterativeDecode(tc.parentText)
+						q.add(storedInjectionView{
+							lineage:   head,
+							size:      len(formText),
+							nestReady: true,
+						}, injectionDecodeView{
+							text:  formText,
+							label: "url_decoded",
+							depth: responseDecodeMaxDepth + 1,
+						}, [32]byte{})
+					}
+					w := &injectionWalk{
+						queue:                &q,
+						extended:             true,
+						workLimit:            outboundInjectionDecodeWorkBytes,
+						nestingWorkLimit:     workLimit,
+						includeLegacyCovered: true,
+						visit: func(_ int, _, _ injectionDecodeView, _ injectionDecodeAlignment, _ bool, _ *responseDeltaProof) bool {
+							return true
+						},
+					}
+					return &q, w, head, &hookBytes
+				}
+
+				hasTarget := func(q *injectionDecodeQueue, start int) bool {
+					for i := start; i < len(q.views); i++ {
+						v := q.decodeView(i)
+						if strings.Contains(v.label, tc.targetLabel) && strings.Contains(v.text, tc.wantContains) {
+							return true
+						}
+					}
+					return false
+				}
+
+				// Within budget: expandParent must admit the shallow child using
+				// exact spans and charge all multi-pass rounds to nestingWork.
+				qFull, wFull, headFull, fullHook := setupReadyParent(1 << 30)
+				beforeFull := len(qFull.views)
+				if stopped, _ := wFull.expandParent(headFull, true); stopped {
+					t.Fatal("within-budget expandParent stopped walk")
+				}
+				if !hasTarget(qFull, beforeFull) || wFull.incomplete {
+					t.Fatalf("within-budget expandParent did not admit %s cleanly (views %d->%d, incomplete=%v)",
+						tc.targetLabel, beforeFull, len(qFull.views), wFull.incomplete)
+				}
+				if *fullHook != wFull.nestingWork {
+					t.Fatalf("full hookBytes (%d) != wFull.nestingWork (%d)", *fullHook, wFull.nestingWork)
+				}
+				minExpected := tc.minRounds * len(tc.parentText)
+				if wFull.nestingWork < minExpected {
+					t.Fatalf("expandParent charged only %d bytes (< %d for >=%d rounds of %d-byte parent)",
+						wFull.nestingWork, minExpected, tc.minRounds, len(tc.parentText))
+				}
+
+				// Tight budget above 1-round step cost but below multi-round
+				// cost: expandParent must NOT admit the child, must mark
+				// incomplete, and must keep nestingWork within tightLimit.
+				tightLimit := tc.tightRounds * len(tc.parentText)
+				if tightLimit >= wFull.nestingWork {
+					t.Fatalf("invalid test setup: tightLimit (%d) >= fullWork (%d)", tightLimit, wFull.nestingWork)
+				}
+				qTight, wTight, headTight, tightHook := setupReadyParent(tightLimit)
+				beforeTight := len(qTight.views)
+				if stopped, _ := wTight.expandParent(headTight, true); stopped {
+					t.Fatal("tight-budget expandParent stopped walk")
+				}
+				if hasTarget(qTight, beforeTight) {
+					t.Fatalf("expandParent admitted %s past multi-round nesting cap (views %d->%d, work=%d, limit=%d)",
+						tc.targetLabel, beforeTight, len(qTight.views), wTight.nestingWork, tightLimit)
+				}
+				if !wTight.incomplete {
+					t.Fatalf("expandParent did not mark incomplete when %s exhausted nesting budget (work=%d, limit=%d)",
+						tc.targetLabel, wTight.nestingWork, tightLimit)
+				}
+				if wTight.nestingWork == 0 || wTight.nestingWork > tightLimit || *tightHook != wTight.nestingWork {
+					t.Fatalf("tight nestingWork=%d hook=%d invalid for limit=%d", wTight.nestingWork, *tightHook, tightLimit)
+				}
+
+				// Minimum-step budget (256 B < len(parent)): previously passed
+				// canDeriveNesting and ran uncharged eager span generation; must
+				// now reject the multi-pass child before any span work and stay
+				// within the 256 B cap.
+				qMin, wMin, headMin, minHook := setupReadyParent(injectionNestWorkMinStep)
+				beforeMin := len(qMin.views)
+				if stopped, _ := wMin.expandParent(headMin, true); stopped {
+					t.Fatal("min-budget expandParent stopped walk")
+				}
+				if hasTarget(qMin, beforeMin) || !wMin.incomplete || wMin.nestingWork > injectionNestWorkMinStep || *minHook != wMin.nestingWork {
+					t.Fatalf("min-budget expandParent: targetAdmitted=%v views %d->%d incomplete=%v work=%d hook=%d",
+						hasTarget(qMin, beforeMin), beforeMin, len(qMin.views), wMin.incomplete, wMin.nestingWork, *minHook)
 				}
 			})
 		}

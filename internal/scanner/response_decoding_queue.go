@@ -352,23 +352,6 @@ func (q *injectionDecodeQueue) nestingStepWorkBytes(parentIndex, childIndex int)
 	return nestingStepWorkBytesFor(q.views[childIndex].stepKind, q.viewLen(parentIndex), q.viewLen(childIndex))
 }
 
-func (q *injectionDecodeQueue) canDeriveNesting(index, work, workLimit int) bool {
-	cur := index
-	total := injectionNestWorkMinStep
-	if total > workLimit-work {
-		return false
-	}
-	for cur != 0 && !q.views[cur].nestReady {
-		parentIdx := q.views[cur].lineage
-		total += q.nestingStepWorkBytes(parentIdx, cur)
-		if total > workLimit-work {
-			return false
-		}
-		cur = parentIdx
-	}
-	return true
-}
-
 type derivedInjectionNesting struct {
 	index   int
 	nesting injectionNesting
@@ -417,7 +400,7 @@ func (q *injectionDecodeQueue) nesting(index int, work *int, workLimit int) (inj
 			}
 			view := q.decodeView(next)
 			var ok bool
-			nesting, ok = deriveInjectionNestingForViewWithBudget(prevText, nesting, view, true, budget)
+			nesting, ok = deriveInjectionNestingForViewWithBudget(prevText, nesting, &view, true, budget)
 			if !ok {
 				return injectionNesting{}, nil, false
 			}
@@ -473,7 +456,7 @@ func (q *injectionDecodeQueue) exactNesting(index int, work *int, workLimit int)
 			}
 			view := q.decodeView(next)
 			var ok bool
-			exact, ok = deriveInjectionNestingForViewWithBudget(prevText, exact, view, false, budget)
+			exact, ok = deriveInjectionNestingForViewWithBudget(prevText, exact, &view, false, budget)
 			if !ok {
 				return injectionNesting{}, false
 			}

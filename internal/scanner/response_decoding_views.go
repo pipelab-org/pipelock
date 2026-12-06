@@ -388,12 +388,12 @@ func (w *injectionWalk) expandParent(head int, extended bool) (stopped, remainin
 	// A lineage within the cap needs no byte levels: no byte can be
 	// deeper than its lineage.
 	nested := extended && parent.depth >= responseDecodeMaxDepth
-	withSpans := nested && len(w.queue.views) < maxDecodeCandidates &&
-		(!w.outbound || w.expanded < w.workLimit) &&
-		w.queue.canDeriveNesting(head, w.nestingWork, w.nestingLimit())
+	// Defer span generation to budgeted child nesting derivation so duplicate
+	// or over-budget children do no uncharged span work and multi-pass decoders
+	// charge every round against the walk's nesting-work cap.
 	// The walk owns cancellation checks at its existing queue boundaries.
 	views, outcome := expandResponseDecodeStep(context.Background(), parent.text, responseDecodeStepOptions{
-		applied: parent.applied, additionalInjection: true, recoverQP: true, withSpans: withSpans,
+		applied: parent.applied, additionalInjection: true, recoverQP: true,
 	})
 	w.incomplete = w.incomplete || outcome.Truncated
 	var parentNest injectionParentNesting
@@ -431,7 +431,7 @@ func (w *injectionWalk) drop(head int, deferrable, reported bool) {
 	w.incomplete = w.incomplete || reported
 }
 
-func (w *injectionWalk) deriveChildNesting(head int, parentText string, parentNesting injectionNesting, view injectionDecodeView, compress bool) (injectionNesting, bool) {
+func (w *injectionWalk) deriveChildNesting(head int, parentText string, parentNesting injectionNesting, view *injectionDecodeView, compress bool) (injectionNesting, bool) {
 	stepCost := nestingStepWorkBytesFor(view.stepKind, len(parentText), len(view.text))
 	budget := w.queue.stepBudget(head, &w.nestingWork, w.nestingLimit())
 	if !budget.charge(stepCost) {
@@ -483,7 +483,7 @@ func (w *injectionWalk) admit(head int, parent injectionDecodeView, nested bool,
 			parentNest.ready = true
 		}
 		var ok bool
-		nesting, ok = w.deriveChildNesting(head, parent.text, parentNest.nesting, view, true)
+		nesting, ok = w.deriveChildNesting(head, parent.text, parentNest.nesting, &view, true)
 		if !ok {
 			w.drop(head, false, reported)
 			return true
@@ -504,7 +504,7 @@ func (w *injectionWalk) admit(head int, parent injectionDecodeView, nested bool,
 				parentNest.exact = exactParent
 				parentNest.exactReady = true
 			}
-			exact, ok := w.deriveChildNesting(head, parent.text, parentNest.exact, view, false)
+			exact, ok := w.deriveChildNesting(head, parent.text, parentNest.exact, &view, false)
 			if !ok {
 				parentNest.exactExhausted = true
 				w.drop(head, false, reported)
