@@ -399,6 +399,16 @@ func TestAgentControlFileToolWholePaths(t *testing.T) {
 		{"apply_patch", patch("Update File", ".claude/hooks/x")},
 		{"apply_patch", patch("Add File", "/home/u/.claude/settings.json")},
 		{"apply_patch", map[string]any{"patch": "*** Begin Patch\n*** Update File: a\n*** Move to: .envrc\n@@\n-a\n+b\n*** End Patch"}},
+		// Spellings filepath.Clean reads as the protected path: a trailing
+		// separator or . element.
+		{"write_file", map[string]any{"path": ".envrc/", "content": "x"}},
+		{"write_file", map[string]any{"path": ".envrc/.", "content": "x"}},
+		{"write_file", map[string]any{"path": ".envrc//", "content": "x"}},
+		{"write_file", map[string]any{"path": ".claude/settings.json/", "content": "x"}},
+		{"write_file", map[string]any{"path": `C:\u\.envrc\`, "content": "x"}},
+		{"move_file", map[string]any{"source": "x", "destination": ".envrc/"}},
+		{"apply_patch", patch("Add File", ".envrc/")},
+		{"apply_patch", patch("Add File", ".claude/settings.json/.")},
 	}
 	unmatched := []call{
 		{"write_file", map[string]any{"path": ".envrc draft", "content": "x"}},
@@ -409,6 +419,9 @@ func TestAgentControlFileToolWholePaths(t *testing.T) {
 		{"move_file", map[string]any{"source": "x", "destination": ".envrc draft"}},
 		{"apply_patch", patch("Add File", ".envrc draft")},
 		{"apply_patch", patch("Add File", "notes/.mcp.json backup")},
+		{"write_file", map[string]any{"path": "x/.envrcfoo", "content": "x"}},
+		{"write_file", map[string]any{"path": ".envrc/../notes", "content": "x"}},
+		{"write_file", map[string]any{"path": ".envrc.bak/", "content": "x"}},
 	}
 	for name, pc := range configs {
 		for _, c := range matched {

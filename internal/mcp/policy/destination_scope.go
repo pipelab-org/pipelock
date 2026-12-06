@@ -5,6 +5,7 @@ package policy
 
 import (
 	"encoding/json"
+	"path"
 	"regexp"
 	"slices"
 	"strings"
@@ -122,15 +123,21 @@ func movePathValues(tool string, values []string, raw json.RawMessage) ([]string
 
 // wholePathSpellings returns each path with the spellings a filesystem or a
 // server may also read it as: separators as slashes, surrounding blanks
-// trimmed, and each normalized reading of the whole value (see
-// normalizeArgTokensRead), which collapses repeated separators and blanks
-// without splitting the value into words. overflow reports a value whose
-// reading passed its bound.
+// trimmed, the lexically cleaned path (filepath.Clean drops a trailing
+// separator and . elements, so .envrc/ and .envrc/. name .envrc), and each
+// normalized reading of the whole value (see normalizeArgTokensRead), which
+// collapses repeated separators and blanks without splitting the value into
+// words. overflow reports a value whose reading passed its bound.
 func wholePathSpellings(paths []string) (out []string, overflow bool) {
 	for _, p := range paths {
-		out = append(out, p, strings.TrimSpace(p))
+		trimmed := strings.TrimSpace(p)
+		slashed := strings.ReplaceAll(trimmed, `\`, "/")
+		out = append(out, p, trimmed, slashed)
 		if strings.Contains(p, `\`) {
 			out = append(out, strings.ReplaceAll(p, `\`, "/"))
+		}
+		if trimmed != "" {
+			out = append(out, path.Clean(slashed))
 		}
 		for _, n := range argViewNorms {
 			_, joined, _, o := normalizeArgTokensRead([]string{p}, n.fn, n.pre, n.words)
