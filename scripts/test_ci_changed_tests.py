@@ -28,6 +28,28 @@ class ChangedTestsTest(unittest.TestCase):
     def tearDownClass(cls):
         cls.capture.cleanup()
 
+    def test_implementation_change_selects_external_test(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            def git(*args):
+                return subprocess.run(["git", "-c", "user.email=ci@example.invalid", "-c", "user.name=ci", *args],
+                                      cwd=root, check=True, capture_output=True, text=True).stdout.strip()
+            git("init", "-q")
+            (root / "go.mod").write_text("module example.test/fixture\n\ngo 1.26\n")
+            (root / "lib.go").write_text("package fixture\nfunc Value() int { return 1 }\n")
+            (root / "lib_test.go").write_text('package fixture_test\nimport ("testing"; fixture "example.test/fixture")\nfunc TestValue(t *testing.T) { _ = fixture.Value() }\n')
+            git("add", ".")
+            git("commit", "-m", "base")
+            (root / "lib.go").write_text("package fixture\nfunc Value() int { return 2 }\n")
+            git("add", ".")
+            git("commit", "-m", "head")
+            result = subprocess.run([str(self.binary), "--base", "HEAD~1", "--include-impacted"],
+                                    cwd=root, check=True, capture_output=True, text=True)
+            selection = json.loads(result.stdout)
+            self.assertEqual(selection["direct"], [])
+            self.assertEqual([(x["name"], x["reason"]) for x in selection["impacted"]],
+                             [("TestValue", "impl_impact")])
+
     def test_git_selection_and_build_constraints(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -1148,6 +1170,390 @@ func TestParent(t *testing.T) {
             with self.assertRaisesRegex(ValueError, "measurement timeout"):
                 planner.run_measurement(["go", "test"], io.StringIO(), planner.ROOT, 1)
             kill.assert_called_once_with(process.pid, planner.signal.SIGKILL)
+
+
+class ImpactedTestsTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.capture = tempfile.TemporaryDirectory()
+        cls.binary = Path(cls.capture.name) / "select-tests"
+        subprocess.run(
+            ["go", "build", "-o", str(cls.binary), str(planner.ROOT / "scripts/ci_changed_tests.go")],
+            check=True,
+        )
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.capture.cleanup()
+
+    def _init_repo(self, root: Path, files: dict[str, str]):
+        def git(*args):
+            return subprocess.run(
+                ["git", "-c", "user.email=ci@example.invalid", "-c", "user.name=ci", *args],
+                cwd=root, check=True, capture_output=True, text=True,
+            ).stdout.strip()
+
+        git("init", "-q")
+        for rel, content in files.items():
+            path = root / rel
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(content, encoding="utf-8")
+        git("add", ".")
+        git("commit", "-m", "base")
+        return git
+
+    def _select(self, root: Path, *extra_args: str, check: bool = True):
+        return subprocess.run(
+            [str(self.binary), "--base", "HEAD~1", "--include-impacted", *extra_args],
+            cwd=root, check=check, capture_output=True, text=True,
+        )
+
+    def test_direct_test_excluded_from_impacted_and_legacy_preserved(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            git = self._init_repo(root, {
+                "go.mod": "module example.test/fixture\n\ngo 1.26\n",
+                "lib.go": "package fixture\nfunc Value() int { return 1 }\n",
+                "lib_test.go": (
+                    "package fixture\nimport \"testing\"\n"
+                    "func TestDirect(t *testing.T) { _ = Value() }\n"
+                    "func TestImpacted(t *testing.T) { _ = Value() }\n"
+                ),
+            })
+            (root / "lib.go").write_text("package fixture\nfunc Value() int { return 2 }\n")
+            (root / "lib_test.go").write_text(
+                "package fixture\nimport \"testing\"\n"
+                "func TestDirect(t *testing.T) { if Value() != 2 { t.Fail() } }\n"
+                "func TestImpacted(t *testing.T) { _ = Value() }\n"
+            )
+            git("add", ".")
+            git("commit", "-m", "head")
+
+            legacy = json.loads(subprocess.run(
+                [str(self.binary), "--base", "HEAD~1"], cwd=root, check=True, capture_output=True, text=True
+            ).stdout)
+            self.assertEqual([x["name"] for x in legacy], ["TestDirect"])
+
+            selection = json.loads(self._select(root).stdout)
+            self.assertEqual([x["name"] for x in selection["direct"]], ["TestDirect"])
+            self.assertEqual([(x["name"], x["reason"]) for x in selection["impacted"]], [("TestImpacted", "impl_impact")])
+
+    def test_build_tags_enterprise_and_norace(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            git = self._init_repo(root, {
+                "go.mod": "module example.test/fixture\n\ngo 1.26\n",
+                "ent.go": "//go:build enterprise\n\npackage fixture\nfunc EntValue() int { return 1 }\n",
+                "ent_test.go": "//go:build enterprise\n\npackage fixture\nimport \"testing\"\nfunc TestEnt(t *testing.T) { _ = EntValue() }\n",
+                "norace.go": "//go:build !race\n\npackage fixture\nfunc NoRaceValue() int { return 1 }\n",
+                "norace_test.go": "//go:build !race\n\npackage fixture\nimport \"testing\"\nfunc TestNoRace(t *testing.T) { _ = NoRaceValue() }\n",
+            })
+            (root / "ent.go").write_text("//go:build enterprise\n\npackage fixture\nfunc EntValue() int { return 2 }\n")
+            (root / "norace.go").write_text("//go:build !race\n\npackage fixture\nfunc NoRaceValue() int { return 2 }\n")
+            git("add", ".")
+            git("commit", "-m", "head")
+
+            oss = json.loads(self._select(root).stdout)
+            self.assertEqual(oss["impacted"], [])
+
+            ent = json.loads(self._select(root, "--tags", "enterprise").stdout)
+            self.assertEqual([(x["name"], x["reason"]) for x in ent["impacted"]], [("TestEnt", "impl_impact")])
+
+            norace = json.loads(self._select(root, "--no-race").stdout)
+            self.assertEqual([(x["name"], x["reason"]) for x in norace["impacted"]], [("TestNoRace", "impl_impact")])
+
+    def test_companion_fallback_for_embedded_method_and_unexported_helper(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            git = self._init_repo(root, {
+                "go.mod": "module example.test/fixture\n\ngo 1.26\n",
+                "server.go": (
+                    "package fixture\n"
+                    "type base struct{}\n"
+                    "func (base) Serve() int { return 1 }\n"
+                    "type Server struct{ base }\n"
+                ),
+                "server_test.go": (
+                    "package fixture_test\nimport \"testing\"\n"
+                    "func TestServerBehavior(t *testing.T) {}\n"
+                ),
+                "other_test.go": (
+                    "package fixture_test\nimport \"testing\"\n"
+                    "func TestUnrelated(t *testing.T) {}\n"
+                ),
+            })
+            (root / "server.go").write_text(
+                "package fixture\n"
+                "type base struct{}\n"
+                "func (base) Serve() int { return 2 }\n"
+                "type Server struct{ base }\n"
+            )
+            git("add", ".")
+            git("commit", "-m", "head")
+
+            selection = json.loads(self._select(root).stdout)
+            self.assertEqual(
+                [(x["name"], x["reason"]) for x in selection["impacted"]],
+                [("TestServerBehavior", "companion_impact")],
+            )
+
+    def test_deleted_helper_and_transitive_helper_impact(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            git = self._init_repo(root, {
+                "go.mod": "module example.test/fixture\n\ngo 1.26\n",
+                "lib.go": "package fixture\nfunc Work() int { return 1 }\n",
+                "helpers_test.go": (
+                    "package fixture\n"
+                    "func deletedHelper() int { return 1 }\n"
+                    "func leafHelper() int { return Work() }\n"
+                    "func midHelper() int { return leafHelper() }\n"
+                ),
+                "lib_test.go": (
+                    "package fixture\nimport \"testing\"\n"
+                    "func TestUsesMid(t *testing.T) { _ = midHelper() }\n"
+                    "func TestOther(t *testing.T) {}\n"
+                ),
+            })
+            (root / "helpers_test.go").write_text(
+                "package fixture\n"
+                "func leafHelper() int { return Work() + 1 }\n"
+                "func midHelper() int { return leafHelper() }\n"
+            )
+            git("add", ".")
+            git("commit", "-m", "head")
+
+            selection = json.loads(self._select(root).stdout)
+            self.assertEqual(selection["direct"], [])
+            self.assertEqual(
+                [(x["name"], x["reason"]) for x in selection["impacted"]],
+                [("TestUsesMid", "helper_impact")],
+            )
+
+            # Now delete leafHelper while midHelper still references a shared name in another file.
+            (root / "helpers_test.go").write_text("package fixture\n")
+            (root / "helpers2_test.go").write_text(
+                "package fixture\nfunc midHelper() int { return 0 }\n"
+            )
+            git("add", ".")
+            git("commit", "-m", "delete-helper")
+            selection2 = json.loads(self._select(root).stdout)
+            self.assertEqual(
+                [(x["name"], x["reason"]) for x in selection2["impacted"]],
+                [("TestUsesMid", "helper_impact")],
+            )
+
+    def test_testmain_and_init_changes_select_package_tests(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            git = self._init_repo(root, {
+                "go.mod": "module example.test/fixture\n\ngo 1.26\n",
+                "lib.go": "package fixture\nvar v = 1\nfunc init() { v = 2 }\n",
+                "main_test.go": (
+                    "package fixture\nimport \"testing\"\n"
+                    "func TestMain(m *testing.M) { m.Run() }\n"
+                    "func TestOne(t *testing.T) {}\n"
+                ),
+                "ext_test.go": "package fixture_test\nimport \"testing\"\nfunc TestExt(t *testing.T) {}\n",
+            })
+            (root / "main_test.go").write_text(
+                "package fixture\nimport \"testing\"\n"
+                "func TestMain(m *testing.M) { _ = v; m.Run() }\n"
+                "func TestOne(t *testing.T) {}\n"
+            )
+            git("add", ".")
+            git("commit", "-m", "edit-testmain")
+            tm = json.loads(self._select(root).stdout)
+            self.assertEqual(
+                [(x["name"], x["reason"]) for x in tm["impacted"]],
+                [("TestExt", "testmain_impact"), ("TestOne", "testmain_impact")],
+            )
+
+            (root / "lib.go").write_text("package fixture\nvar v = 1\nfunc init() { v = 3 }\n")
+            git("add", ".")
+            git("commit", "-m", "edit-init")
+            ini = json.loads(self._select(root).stdout)
+            self.assertEqual(
+                [(x["name"], x["reason"]) for x in ini["impacted"]],
+                [("TestExt", "init_impact"), ("TestOne", "init_impact")],
+            )
+
+    def test_comment_only_and_unused_const_select_nothing(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            git = self._init_repo(root, {
+                "go.mod": "module example.test/fixture\n\ngo 1.26\n",
+                "lib.go": "package fixture\nconst (\n\tUsed = 1\n)\nfunc F() int { return Used }\n",
+                "lib_test.go": "package fixture\nimport \"testing\"\nfunc TestF(t *testing.T) { _ = F() }\n",
+            })
+            (root / "lib.go").write_text(
+                "package fixture\n// comment-only addition\nconst (\n\tUsed = 1\n\tUnused = 2\n)\n"
+                "func F() int { return Used }\n"
+            )
+            git("add", ".")
+            git("commit", "-m", "head")
+            selection = json.loads(self._select(root).stdout)
+            self.assertEqual(selection["direct"], [])
+            self.assertEqual(selection["impacted"], [])
+
+    def test_file_rename_ignored_paths_and_nested_module(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            git = self._init_repo(root, {
+                "go.mod": "module example.test/fixture\n\ngo 1.26\n",
+                "a.go": "package fixture\nfunc Renamed() int { return 1 }\n",
+                "a_test.go": "package fixture\nimport \"testing\"\nfunc TestRenamed(t *testing.T) { _ = Renamed() }\n",
+                "scripts/tool.go": "//go:build ignore\n\npackage main\nfunc main() {}\n",
+                "testdata/fixture.go": "package testdata\nfunc Fixture() {}\n",
+                "submod/go.mod": "module example.test/submod\n\ngo 1.26\n",
+                "submod/sub.go": "package submod\nfunc Sub() int { return 1 }\n",
+                "submod/sub_test.go": "package submod\nimport \"testing\"\nfunc TestSub(t *testing.T) { _ = Sub() }\n",
+            })
+            git("mv", "a.go", "b.go")
+            (root / "scripts/tool.go").write_text("//go:build ignore\n\npackage main\nfunc main() { _ = 1 }\n")
+            (root / "testdata/fixture.go").write_text("package testdata\nfunc Fixture() { _ = 1 }\n")
+            (root / "submod/sub.go").write_text("package submod\nfunc Sub() int { return 2 }\n")
+            git("add", ".")
+            git("commit", "-m", "pure-rename-and-ignored")
+            pure = json.loads(self._select(root).stdout)
+            self.assertEqual(pure["direct"], [])
+            self.assertEqual(pure["impacted"], [])
+
+            (root / "b.go").write_text("package fixture\nfunc Renamed() int { return 2 }\n")
+            git("add", ".")
+            git("commit", "-m", "edit-renamed")
+            edited = json.loads(self._select(root).stdout)
+            self.assertEqual(
+                [(x["name"], x["reason"]) for x in edited["impacted"]],
+                [("TestRenamed", "impl_impact")],
+            )
+
+    def test_parse_error_fails_closed(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            git = self._init_repo(root, {
+                "go.mod": "module example.test/fixture\n\ngo 1.26\n",
+                "lib.go": "package fixture\nfunc Value() int { return 1 }\n",
+                "lib_test.go": "package fixture\nimport \"testing\"\nfunc TestValue(t *testing.T) { _ = Value() }\n",
+            })
+            (root / "lib.go").write_text("package fixture\nfunc Value( { broken\n")
+            git("add", ".")
+            git("commit", "-m", "broken")
+            proc = self._select(root, check=False)
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertIn("parse", proc.stderr)
+
+    def test_cap_truncations_are_deterministic_and_reported(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            files = {"go.mod": "module example.test/fixture\n\ngo 1.26\n"}
+            for pkg in ("p1", "p2", "p3"):
+                files[f"{pkg}/lib.go"] = f"package {pkg}\nfunc V() int {{ return 1 }}\n"
+                tests = "\n".join(f"func Test{i}(t *testing.T) {{ _ = V() }}" for i in range(4))
+                files[f"{pkg}/lib_test.go"] = f"package {pkg}\nimport \"testing\"\n{tests}\n"
+            git = self._init_repo(root, files)
+            for pkg in ("p1", "p2", "p3"):
+                (root / f"{pkg}/lib.go").write_text(f"package {pkg}\nfunc V() int {{ return 2 }}\n")
+            git("add", ".")
+            git("commit", "-m", "head")
+
+            selection = json.loads(self._select(
+                root,
+                "--max-impacted-per-package", "2",
+                "--max-impacted-packages", "2",
+                "--max-impacted-total", "3",
+            ).stdout)
+            self.assertEqual(len(selection["impacted"]), 3)
+            self.assertEqual(
+                selection["truncated"],
+                [
+                    {"package": "./p1", "reason": "per_package_cap", "total_candidates": 4, "selected": 2},
+                    {"package": "./p2", "reason": "total_cap", "total_candidates": 4, "selected": 1},
+                    {"package": "./p3", "reason": "total_cap", "total_candidates": 4, "selected": 0},
+                ],
+            )
+
+    def test_measure_changed_tests_runs_impacted_without_direct_and_handles_summary(self):
+        impacted = [{"package": "./internal/foo", "file": "internal/foo/a_test.go", "name": "TestImpacted", "reason": "impl_impact"}]
+        truncated = [{"package": "./internal/foo", "reason": "per_package_cap", "total_candidates": 25, "selected": 20}]
+        resolved = {"example.test/internal/foo": ["TestImpacted"]}
+
+        with tempfile.TemporaryDirectory() as directory:
+            summary_file = Path(directory) / "summary.md"
+            calls = []
+            def fake_run(command, stream, root, remaining):
+                calls.append(command)
+                return 0
+            with patch.object(planner, "measurement_base", return_value=nullcontext(Path("base"))), \
+                 patch.object(planner, "runnable_changed_tests", return_value=resolved), \
+                 patch.object(planner, "run_measurement", side_effect=fake_run), \
+                 patch.object(planner, "check_budget") as budget, \
+                 redirect_stdout(io.StringIO()) as out, redirect_stderr(io.StringIO()):
+                status = planner.measure_changed_tests(
+                    [], "", Path(directory) / "changed.json", "base-sha",
+                    impacted=impacted, truncated=truncated, summary_path=summary_file,
+                )
+            self.assertEqual(status, 0)
+            budget.assert_not_called()
+            self.assertEqual(len(calls), 1)
+            self.assertIn("-race", calls[0])
+            self.assertIn("-run=^(?:TestImpacted)$", calls[0])
+            self.assertIn("::notice title=Impacted race selection capped::", out.getvalue())
+            summary_text = summary_file.read_text(encoding="utf-8")
+            self.assertIn("Intra-package impacted race", summary_text)
+            self.assertIn("per_package_cap", summary_text)
+
+        # Unset GITHUB_STEP_SUMMARY skips writing cleanly.
+        with tempfile.TemporaryDirectory() as directory:
+            with patch.dict(planner.os.environ, {"GITHUB_STEP_SUMMARY": ""}, clear=False), \
+                 patch.object(planner, "measurement_base", return_value=nullcontext(Path("base"))), \
+                 patch.object(planner, "runnable_changed_tests", return_value=resolved), \
+                 patch.object(planner, "run_measurement", return_value=0), \
+                 redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+                status = planner.measure_changed_tests(
+                    [], "", Path(directory) / "changed.json", "base-sha",
+                    impacted=impacted, truncated=[],
+                )
+            self.assertEqual(status, 0)
+
+    def test_impacted_race_failure_and_deadline_fail_closed(self):
+        resolved = {"example.test/internal/foo": ["TestImpacted"]}
+        # Non-zero exit code fails closed.
+        with tempfile.TemporaryDirectory() as directory:
+            summary_file = Path(directory) / "fail-summary.md"
+            with patch.object(planner, "run_measurement", return_value=1), \
+                 redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()) as err:
+                status = planner.run_impacted_race_tests(
+                    resolved, [], "", lambda: 300.0, summary_path=summary_file,
+                )
+            self.assertEqual(status, 1)
+            self.assertIn("Impacted race test failed", err.getvalue())
+            self.assertIn("failed", summary_file.read_text(encoding="utf-8"))
+
+        # Insufficient remaining deadline fails closed.
+        with tempfile.TemporaryDirectory() as directory:
+            summary_file = Path(directory) / "deadline-summary.md"
+            with patch.object(planner, "run_measurement") as run, \
+                 redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()) as err:
+                status = planner.run_impacted_race_tests(
+                    resolved, [], "", lambda: 10.0, summary_path=summary_file,
+                )
+            self.assertEqual(status, 1)
+            run.assert_not_called()
+            self.assertIn("Impacted race pass incomplete", err.getvalue())
+            self.assertIn("incomplete", summary_file.read_text(encoding="utf-8"))
+
+        # MeasurementDeadline mid-run fails closed.
+        with tempfile.TemporaryDirectory() as directory:
+            summary_file = Path(directory) / "midrun-summary.md"
+            with patch.object(planner, "run_measurement", side_effect=planner.MeasurementDeadline("timeout")), \
+                 redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()) as err:
+                status = planner.run_impacted_race_tests(
+                    resolved, [], "", lambda: 300.0, summary_path=summary_file,
+                )
+            self.assertEqual(status, 1)
+            self.assertIn("Impacted race pass incomplete", err.getvalue())
+            self.assertIn("incomplete", summary_file.read_text(encoding="utf-8"))
 
 
 if __name__ == "__main__":
