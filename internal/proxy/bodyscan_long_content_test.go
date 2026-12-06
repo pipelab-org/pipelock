@@ -4,6 +4,7 @@
 package proxy
 
 import (
+	"bytes"
 	"encoding/json"
 	"math/rand/v2"
 	"strings"
@@ -100,9 +101,14 @@ func TestScanRequestBody_LongMarkedContentClean(t *testing.T) {
 	applyContentEntropyConfig(&req, cfg)
 	applySigV4CredentialRouteConfig(&req, cfg)
 
-	_, res := scanRequestBody(t.Context(), req)
+	body, res := scanRequestBody(t.Context(), req)
 	if !res.Clean || len(res.DLPMatches) != 0 || len(res.InjectionMatches) != 0 || res.ScanError != "" || res.Reason != "" {
 		t.Fatalf("harmless 300 KB marked JSON request refused: clean=%v dlp=%v injection=%v reason=%q scanErr=%q",
 			res.Clean, res.DLPMatches, res.InjectionMatches, res.Reason, res.ScanError)
+	}
+	// The forward proxy sends these bytes as the request body, so a clean
+	// verdict over an empty or truncated buffer would still break delivery.
+	if !bytes.Equal(body, payload) {
+		t.Fatalf("accepted body differs from the payload: got %d bytes, want %d", len(body), len(payload))
 	}
 }

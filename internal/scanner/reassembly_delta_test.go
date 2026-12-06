@@ -500,7 +500,11 @@ func TestReassemblyDelta_VirtualSegmentsExactParity(t *testing.T) {
 		views:   baseViews,
 	}
 
-	checkParity := func(label, vStr string, mustAlign bool) bool {
+	// requireSeams makes every even-length pure deletion prove it left a
+	// zero-width changed marker in the phase where it is byte-aligned: the
+	// probe uses those markers to pick the joins it inspects, and the byte
+	// parity checks below cannot see a dropped marker.
+	checkParity := func(label, vStr string, mustAlign, requireSeams bool) bool {
 		t.Helper()
 		edits, _, ok := responseDeltaEditsWithin(base.nibbles, vStr, assembledDeltaMaxEdits)
 		if !ok || len(edits) == 0 {
@@ -516,6 +520,34 @@ func TestReassemblyDelta_VirtualSegmentsExactParity(t *testing.T) {
 			gotView := assembledSegsMaterialize(segs)
 			if gotView != wantViews[ph] {
 				t.Fatalf("%s phase %d: hex seg mismatch (got len %d, want len %d)", label, ph, len(gotView), len(wantViews[ph]))
+			}
+			for _, e := range edits {
+				if !requireSeams || e.viewStart != e.viewEnd || (e.sourceEnd-e.sourceStart)%2 != 0 || e.viewStart%2 != ph {
+					continue
+				}
+				at := (e.viewStart - ph) / 2
+				if at == 0 || at >= len(wantViews[ph]) {
+					// Seams at the start or end of a view are covered separately.
+					continue
+				}
+				found, off := false, 0
+				for _, seg := range segs {
+					if seg.changed && seg.data == "" && off == at {
+						found = true
+					}
+					off += len(seg.data)
+				}
+				if !found {
+					var changed []string
+					o := 0
+					for _, seg := range segs {
+						if seg.changed {
+							changed = append(changed, fmt.Sprintf("%d+%d", o, len(seg.data)))
+						}
+						o += len(seg.data)
+					}
+					t.Fatalf("%s phase %d: no zero-width deletion seam at byte %d (edits=%+v changed=%v)", label, ph, at, edits, changed)
+				}
 			}
 			if mustAlign {
 				unchangedBytes := 0
@@ -556,21 +588,22 @@ func TestReassemblyDelta_VirtualSegmentsExactParity(t *testing.T) {
 	deterministic := []struct {
 		name    string
 		variant string
+		seams   bool
 	}{
-		{"bof_delete_even", baseNibbles[2:]},
-		{"bof_delete_odd_parity_flip", baseNibbles[3:]},
-		{"eof_delete_even", baseNibbles[:len(baseNibbles)-2]},
-		{"eof_delete_odd", baseNibbles[:len(baseNibbles)-3]},
-		{"interior_insert_even", baseNibbles[:mid] + "dead" + baseNibbles[mid:]},
-		{"interior_insert_odd_parity_flip", baseNibbles[:mid] + "bee" + baseNibbles[mid:]},
-		{"interior_delete_even", baseNibbles[:mid] + baseNibbles[mid+4:]},
-		{"interior_delete_odd_parity_flip", baseNibbles[:mid] + baseNibbles[mid+3:]},
-		{"substitution_single", string(subOne)},
-		{"substitution_multi", string(subMulti)},
-		{"combined_ins_del_sub", baseNibbles[1:mid-10] + "cafe1" + baseNibbles[mid-10:mid+20] + baseNibbles[mid+23:len(baseNibbles)-2]},
+		{"bof_delete_even", baseNibbles[2:], true},
+		{"bof_delete_odd_parity_flip", baseNibbles[3:], false},
+		{"eof_delete_even", baseNibbles[:len(baseNibbles)-2], false},
+		{"eof_delete_odd", baseNibbles[:len(baseNibbles)-3], false},
+		{"interior_insert_even", baseNibbles[:mid] + "dead" + baseNibbles[mid:], false},
+		{"interior_insert_odd_parity_flip", baseNibbles[:mid] + "bee" + baseNibbles[mid:], false},
+		{"interior_delete_even", baseNibbles[:mid] + baseNibbles[mid+4:], true},
+		{"interior_delete_odd_parity_flip", baseNibbles[:mid] + baseNibbles[mid+3:], false},
+		{"substitution_single", string(subOne), false},
+		{"substitution_multi", string(subMulti), false},
+		{"combined_ins_del_sub", baseNibbles[1:mid-10] + "cafe1" + baseNibbles[mid-10:mid+20] + baseNibbles[mid+23:len(baseNibbles)-2], false},
 	}
 	for _, tc := range deterministic {
-		checkParity(tc.name, tc.variant, true)
+		checkParity(tc.name, tc.variant, true, tc.seams)
 	}
 
 	// Randomized supplementary coverage.
@@ -608,7 +641,7 @@ func TestReassemblyDelta_VirtualSegmentsExactParity(t *testing.T) {
 				variant[pos] = hexAlpha[rng.IntN(16)]
 			}
 		}
-		if checkParity(fmt.Sprintf("trial %d", trial), string(variant), false) {
+		if checkParity(fmt.Sprintf("trial %d", trial), string(variant), false, false) {
 			compared++
 		}
 	}
