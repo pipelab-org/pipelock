@@ -650,3 +650,174 @@ func TestInjectionDecodeSpanAndNestingEdgeCases(t *testing.T) {
 		}
 	})
 }
+
+func TestInjectionNestingOverlappingDeletionSeamsKeepPerByteMax(t *testing.T) {
+	t.Run("high_then_low_overlapping_seams", func(t *testing.T) {
+		// Parent (5 bytes): byte 0 at level 4, bytes 1..4 at level 0.
+		// Deletion 1 removes [1,2) -> viewStart=1, seam [0,2) at level 5.
+		// Deletion 2 removes [3,4) -> viewStart=2, seam [1,3) at level 1.
+		// Child byte 2 is covered only by seam 2 and must stay at level 1.
+		parent := injectionNesting{
+			runs:  []injectionNestRun{{end: 1, level: 4}, {end: 5, level: 0}},
+			level: 4,
+		}
+		spans := []injectionDecodeSpan{
+			{sourceStart: 1, sourceEnd: 2, viewStart: 1, viewEnd: 1},
+			{sourceStart: 3, sourceEnd: 4, viewStart: 2, viewEnd: 2},
+		}
+		want := []int{5, 5, 1}
+		for _, compress := range []bool{false, true} {
+			got := deriveInjectionNestingFromSpansWithMode(5, parent, 3, spans, true, compress)
+			checkNestingShape(t, got, 3)
+			levels := nestingLevels(got, 3)
+			if len(levels) != len(want) || levels[0] != want[0] || levels[1] != want[1] || levels[2] != want[2] {
+				t.Fatalf("compress=%v: levels = %v, want %v (runs=%+v)", compress, levels, want, got.runs)
+			}
+			// A later transform confined to byte 2 has real depth 2, so the
+			// view stays within responseDecodeMaxDepth (5) instead of hitting 6.
+			next := deriveInjectionNestingFromSpansWithMode(3, got, 3, []injectionDecodeSpan{
+				{sourceStart: 2, sourceEnd: 3, viewStart: 2, viewEnd: 3},
+			}, true, compress)
+			checkNestingShape(t, next, 3)
+			if next.level > responseDecodeMaxDepth {
+				t.Fatalf("compress=%v: transform on byte 2 reached level %d > %d (runs=%+v)", compress, next.level, responseDecodeMaxDepth, next.runs)
+			}
+			nextLevels := nestingLevels(next, 3)
+			if nextLevels[0] != 5 || nextLevels[1] != 5 || nextLevels[2] != 2 {
+				t.Fatalf("compress=%v: follow-up levels = %v, want [5 5 2]", compress, nextLevels)
+			}
+		}
+	})
+
+	t.Run("low_then_high_and_same_view_start_seams", func(t *testing.T) {
+		// Parent (5 bytes): bytes 0..3 at level 0, byte 4 at level 4.
+		// Deletion 1 removes [1,2) -> seam [0,2) at level 1.
+		// Deletion 2 removes [3,4) -> seam [1,3) at level 5.
+		parentRev := injectionNesting{
+			runs:  []injectionNestRun{{end: 4, level: 0}, {end: 5, level: 4}},
+			level: 4,
+		}
+		spansRev := []injectionDecodeSpan{
+			{sourceStart: 1, sourceEnd: 2, viewStart: 1, viewEnd: 1},
+			{sourceStart: 3, sourceEnd: 4, viewStart: 2, viewEnd: 2},
+		}
+		gotRev := deriveInjectionNestingFromSpansWithMode(5, parentRev, 3, spansRev, true, false)
+		checkNestingShape(t, gotRev, 3)
+		if lv := nestingLevels(gotRev, 3); lv[0] != 1 || lv[1] != 5 || lv[2] != 5 {
+			t.Fatalf("reverse overlapping seams levels = %v, want [1 5 5]", lv)
+		}
+
+		// Two adjacent deletions sharing viewStart=2 after an overlapping seam:
+		// Parent (7 bytes): [0:4, 1:0, 2:0, 3:0, 4:0, 5:3, 6:0].
+		// Span 1 deletes [1,2) -> viewStart=1, source [0,3) -> level 5, seam [0,2).
+		// Span 2 deletes [3,4) -> viewStart=2, source [2,5) -> level 1, seam [1,3).
+		// Span 3 deletes [4,6) -> viewStart=2, source [3,7) -> level 4, seam [1,3).
+		// Child (3 bytes from parent 0,2,6): levels must be [5, 5, 4].
+		parentDup := injectionNesting{
+			runs: []injectionNestRun{
+				{end: 1, level: 4},
+				{end: 5, level: 0},
+				{end: 6, level: 3},
+				{end: 7, level: 0},
+			},
+			level: 4,
+		}
+		spansDup := []injectionDecodeSpan{
+			{sourceStart: 1, sourceEnd: 2, viewStart: 1, viewEnd: 1},
+			{sourceStart: 3, sourceEnd: 4, viewStart: 2, viewEnd: 2},
+			{sourceStart: 4, sourceEnd: 6, viewStart: 2, viewEnd: 2},
+		}
+		gotDup := deriveInjectionNestingFromSpansWithMode(7, parentDup, 3, spansDup, true, false)
+		checkNestingShape(t, gotDup, 3)
+		if lv := nestingLevels(gotDup, 3); lv[0] != 5 || lv[1] != 5 || lv[2] != 4 {
+			t.Fatalf("same-viewStart overlapping seams levels = %v, want [5 5 4]", lv)
+		}
+	})
+
+	t.Run("random_overlapping_seams_exact_per_byte_max", func(t *testing.T) {
+		rng := rand.New(rand.NewPCG(2381, 4)) // #nosec G404 -- deterministic test corpus.
+		for trial := range 200 {
+			parentLen := 1 + rng.IntN(40)
+			parentLevels := make([]int, parentLen)
+			var pb injectionNestBuilder
+			parentMax := 0
+			for i := range parentLen {
+				lv := rng.IntN(6)
+				parentLevels[i] = lv
+				parentMax = max(parentMax, lv)
+				pb.add(i+1, lv)
+			}
+			parent := injectionNesting{runs: pb.runs, level: parentMax}
+
+			// Build a valid sequence of deletion and replacement spans.
+			var spans []injectionDecodeSpan
+			src, dst := 0, 0
+			var brute []int
+			var bruteSeams [][3]int // [start, end, level]
+			for src < parentLen {
+				switch rng.IntN(4) {
+				case 0: // unchanged 1 byte
+					brute = append(brute, parentLevels[src])
+					src++
+					dst++
+				case 1: // deletion of 1..3 bytes
+					del := min(1+rng.IntN(3), parentLen-src)
+					spans = append(spans, injectionDecodeSpan{
+						sourceStart: src, sourceEnd: src + del,
+						viewStart: dst, viewEnd: dst,
+					})
+					lo, hi := max(0, src-1), min(parentLen, src+del+1)
+					mx := 0
+					for k := lo; k < hi; k++ {
+						mx = max(mx, parentLevels[k])
+					}
+					bruteSeams = append(bruteSeams, [3]int{dst - 1, dst + 1, mx + 1})
+					src += del
+				default: // replacement of 1..2 bytes with 1..2 bytes
+					sLen := min(1+rng.IntN(2), parentLen-src)
+					vLen := 1 + rng.IntN(2)
+					spans = append(spans, injectionDecodeSpan{
+						sourceStart: src, sourceEnd: src + sLen,
+						viewStart: dst, viewEnd: dst + vLen,
+					})
+					mx := 0
+					for k := src; k < src+sLen; k++ {
+						mx = max(mx, parentLevels[k])
+					}
+					for range vLen {
+						brute = append(brute, mx+1)
+					}
+					src += sLen
+					dst += vLen
+				}
+			}
+			if len(spans) == 0 {
+				continue
+			}
+			childLen := dst
+			for _, seam := range bruteSeams {
+				lo, hi := max(0, seam[0]), min(childLen, seam[1])
+				for k := lo; k < hi; k++ {
+					brute[k] = max(brute[k], seam[2])
+				}
+			}
+
+			exact := deriveInjectionNestingFromSpansWithMode(parentLen, parent, childLen, spans, true, false)
+			checkNestingShape(t, exact, childLen)
+			gotExact := nestingLevels(exact, childLen)
+			for i := range childLen {
+				if gotExact[i] != brute[i] {
+					t.Fatalf("trial %d exact byte %d = %d, want %d (got=%v want=%v)", trial, i, gotExact[i], brute[i], gotExact, brute)
+				}
+			}
+			comp := deriveInjectionNestingFromSpansWithMode(parentLen, parent, childLen, spans, true, true)
+			checkNestingShape(t, comp, childLen)
+			gotComp := nestingLevels(comp, childLen)
+			for i := range childLen {
+				if gotComp[i] < brute[i] {
+					t.Fatalf("trial %d compressed byte %d lowered to %d < %d (fail-open)", trial, i, gotComp[i], brute[i])
+				}
+			}
+		}
+	})
+}

@@ -188,12 +188,7 @@ func deriveInjectionNestingFromSpansWithMode(parentLen int, nesting injectionNes
 			b.add(span.viewEnd, level)
 		} else {
 			seam := injectionNestRange{start: max(0, span.viewStart-1), end: min(childLen, span.viewStart+1), level: level}
-			if last := len(seams) - 1; last >= 0 && seam.start < seams[last].end {
-				seams[last].end = max(seams[last].end, seam.end)
-				seams[last].level = max(seams[last].level, seam.level)
-			} else if seam.start < seam.end {
-				seams = append(seams, seam)
-			}
+			seams = addInjectionNestSeam(seams, seam)
 		}
 		source = span.sourceEnd
 	}
@@ -215,6 +210,61 @@ func deriveInjectionNestingFromSpansWithMode(parentLen int, nesting injectionNes
 		n.compressed = n.compressed || nesting.compressed
 	}
 	return n
+}
+
+// addInjectionNestSeam merges seam into sorted, disjoint seams so every byte
+// keeps the exact maximum level of the seams that cover it.
+func addInjectionNestSeam(seams []injectionNestRange, seam injectionNestRange) []injectionNestRange {
+	if seam.start >= seam.end {
+		return seams
+	}
+	cut := len(seams)
+	for cut > 0 && seams[cut-1].end > seam.start {
+		cut--
+	}
+	var stackBuf [4]injectionNestRange
+	var tail []injectionNestRange
+	if n := len(seams) - cut; n <= len(stackBuf) {
+		tail = stackBuf[:n]
+		copy(tail, seams[cut:])
+	} else {
+		tail = append([]injectionNestRange(nil), seams[cut:]...)
+	}
+	seams = seams[:cut]
+	emit := func(r injectionNestRange) {
+		if r.start >= r.end {
+			return
+		}
+		if last := len(seams) - 1; last >= 0 && seams[last].end == r.start && seams[last].level == r.level {
+			seams[last].end = r.end
+			return
+		}
+		seams = append(seams, r)
+	}
+	pos := seam.start
+	for _, old := range tail {
+		if old.start < pos {
+			emit(injectionNestRange{start: old.start, end: min(old.end, pos), level: old.level})
+		}
+		if pos < old.start {
+			gapEnd := min(seam.end, old.start)
+			emit(injectionNestRange{start: pos, end: gapEnd, level: seam.level})
+			pos = gapEnd
+		}
+		ovStart := max(old.start, pos)
+		ovEnd := min(old.end, seam.end)
+		if ovStart < ovEnd {
+			emit(injectionNestRange{start: ovStart, end: ovEnd, level: max(old.level, seam.level)})
+			pos = ovEnd
+		}
+		if old.end > seam.end {
+			emit(injectionNestRange{start: max(old.start, seam.end), end: old.end, level: old.level})
+		}
+	}
+	if pos < seam.end {
+		emit(injectionNestRange{start: pos, end: seam.end, level: seam.level})
+	}
+	return seams
 }
 
 // raiseInjectionNesting lifts sorted, disjoint ranges to at least their level.
