@@ -14,8 +14,70 @@ import (
 
 	"github.com/luckyPipewrench/pipelock/internal/cli"
 	"github.com/luckyPipewrench/pipelock/internal/testreceipt"
+	"github.com/luckyPipewrench/pipelock/internal/testwait"
 	"golang.org/x/sys/unix"
 )
+
+func TestProbeUnixSocketLiveness(t *testing.T) {
+	dir, err := os.MkdirTemp("", "plock-sock-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+
+	// Missing path must fail.
+	if err := probeUnixSocketLiveness(filepath.Join(dir, "missing.sock")); err == nil {
+		t.Fatal("expected error for missing socket path")
+	}
+
+	// Live listener must succeed and close its connection promptly.
+	livePath := filepath.Join(dir, "live.sock")
+	ln, err := (&net.ListenConfig{}).Listen(t.Context(), "unix", livePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	closed := make(chan error, 1)
+	go func() {
+		conn, acceptErr := ln.Accept()
+		if acceptErr != nil {
+			closed <- acceptErr
+			return
+		}
+		_, readErr := io.Copy(io.Discard, conn)
+		_ = conn.Close()
+		closed <- readErr
+	}()
+	if err := probeUnixSocketLiveness(livePath); err != nil {
+		t.Fatalf("expected live socket probe to succeed, got: %v", err)
+	}
+	select {
+	case readErr := <-closed:
+		if readErr != nil {
+			t.Fatalf("listener read after probe close: %v", readErr)
+		}
+	case <-time.After(testwait.Deadline(time.Second)):
+		t.Fatal("probe did not close live socket connection before deadline")
+	}
+	_ = ln.Close()
+
+	// Stale socket file left on disk without a listener must fail.
+	stalePath := filepath.Join(dir, "stale.sock")
+	staleLn, err := (&net.ListenConfig{}).Listen(t.Context(), "unix", stalePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	unixLn, ok := staleLn.(*net.UnixListener)
+	if !ok {
+		t.Fatalf("expected *net.UnixListener, got %T", staleLn)
+	}
+	unixLn.SetUnlinkOnClose(false)
+	if err := staleLn.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := probeUnixSocketLiveness(stalePath); err == nil {
+		t.Fatal("expected error for stale socket without a live listener")
+	}
+}
 
 func TestObservedAccessExclusionsForHost(t *testing.T) {
 	for _, tc := range []struct {

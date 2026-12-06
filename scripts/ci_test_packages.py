@@ -1557,14 +1557,19 @@ def measure_changed_tests(
                 else:
                     raise
         base_selected: dict[str, list[str]] = {}
-        if base_discovery_ok:
-            for package, names in selected.items():
-                existing = sorted(set(names) - new.get(package, set()))
+        for package, names in selected.items():
+            existing = sorted(set(names) - new.get(package, set()))
+            if base_discovery_ok:
                 if package not in base_packages:
                     if existing:
                         raise ValueError(f"existing changed tests have no base package: {package}: {existing}")
                 elif package in whole or existing:
                     base_selected[package] = existing
+            elif package in whole or existing:
+                # Discovery fell back under the impacted reserve: retain
+                # base_selected entries so paired runs record them as
+                # base_skipped and charge new rest-package increases.
+                base_selected[package] = existing
         base_path = json_out.with_suffix(".base.json")
         # A new test has no recorded weight, so its head run is the one
         # measurement the gate can't do without. Measure every head first,
@@ -1673,7 +1678,7 @@ def measure_changed_tests(
             for package in new_order:
                 if package not in base_selected:
                     continue
-                if reserved_remaining() < MEASURE_MIN_START_SECONDS:
+                if not base_discovery_ok or reserved_remaining() < MEASURE_MIN_START_SECONDS:
                     base_skipped.append(package)
                     continue
                 try:
@@ -1683,7 +1688,7 @@ def measure_changed_tests(
             for package in edited_order:
                 if package not in head_results or package not in base_selected:
                     continue
-                if reserved_remaining() < MEASURE_MIN_START_SECONDS:
+                if not base_discovery_ok or reserved_remaining() < MEASURE_MIN_START_SECONDS:
                     # The head already ran. Discarding it puts the recorded
                     # weight back on both sides, so a shard this measurement
                     # pushed over budget passes. Keep the head and leave the

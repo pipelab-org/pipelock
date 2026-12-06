@@ -1144,6 +1144,54 @@ func TestParent(t *testing.T) {
                                      {"trees": {}, "packages": {}})
                     self.assertEqual(status, expected, output.getvalue())
 
+    def test_discovery_timeout_fallback_still_charges_new_rest_work(self):
+        package = "example.test/internal/rest"
+        tests = [{"package": "./internal/rest", "file": "internal/rest/lib_test.go",
+                  "name": "TestChanged", "new": True}]
+        impacted = [{"package": "./internal/rest", "file": "internal/rest/other_test.go",
+                     "name": "TestImpacted", "reason": "impl_impact"}]
+        for recorded, head, expected in ((900.0, 1000.0, 1), (1000.0, 900.0, 0)):
+            with self.subTest(recorded=recorded, head=head), tempfile.TemporaryDirectory() as directory:
+                plan = {"trees": {}, "names": {tree: [] for tree in planner.TEST_SPLITS},
+                        "packages": {package: recorded}, "inventory": [package]}
+
+                def resolve(items, tags, import_paths=None):
+                    if import_paths is not None:
+                        for item in items:
+                            import_paths[item["package"]] = package
+                    return {package: sorted({item["name"] for item in items})}
+
+                def run(command, stream, root, remaining):
+                    if any("TestImpacted" in arg for arg in command):
+                        events = (
+                            {"Action": "run", "Test": "TestImpacted"},
+                            {"Action": "pass", "Test": "TestImpacted", "Elapsed": 1.0},
+                            {"Action": "pass", "Elapsed": 1.0},
+                        )
+                    else:
+                        events = (
+                            {"Action": "run", "Test": "TestChanged"},
+                            {"Action": "pass", "Test": "TestChanged", "Elapsed": 100.0},
+                            {"Action": "pass", "Elapsed": head},
+                        )
+                    for event in events:
+                        stream.write(json.dumps({"Package": package, **event}) + "\n")
+                    return 0
+
+                with patch.object(planner, "measurement_base", return_value=nullcontext(Path("base"))), \
+                     patch.object(planner, "runnable_changed_tests", side_effect=resolve), \
+                     patch.object(planner, "prediction_plan", return_value=plan), \
+                     patch.object(planner, "list_packages", side_effect=ValueError("changed-test measurement timeout: package discovery")), \
+                     patch.object(planner, "run_measurement", side_effect=run), \
+                     redirect_stdout(io.StringIO()) as output, redirect_stderr(io.StringIO()):
+                    status = planner.measure_changed_tests(
+                        tests, "", Path(directory) / "changed.json", "base-sha",
+                        deadline_seconds=planner.IMPACTED_RESERVE_SECONDS + 100.0,
+                        clock=lambda: 0.0,
+                        impacted=impacted, truncated=[],
+                    )
+                self.assertEqual(status, expected, output.getvalue())
+
     def test_deadline_refuses_edited_and_new_tests(self):
         for new in (False, True):
             with self.subTest(new=new), tempfile.TemporaryDirectory() as directory, \
