@@ -226,3 +226,19 @@ func TestSetContentScanWaitForTestNilRecorder(t *testing.T) {
 	rec.SetContentScanWaitForTest(func() {})
 	rec.SetContentScanWaitForTest(nil)
 }
+
+func TestSetContentScanHoldForTestInstallsAndRemoves(t *testing.T) {
+	var nilRec *Recorder
+	nilRec.SetContentScanHoldForTest(func() {})
+	nilRec.SetContentScanHoldForTest(nil)
+
+	rec := &Recorder{}
+	rec.SetContentScanHoldForTest(func() {})
+	if rec.contentScanHold.Load() == nil {
+		t.Fatal("hold hook not installed")
+	}
+	rec.SetContentScanHoldForTest(nil)
+	if rec.contentScanHold.Load() != nil {
+		t.Fatal("hold hook not removed")
+	}
+}

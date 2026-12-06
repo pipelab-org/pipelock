@@ -233,29 +233,44 @@ func (g *Gate) tailCount() int {
 // report a timeout. White-box: the handler count is already zero and the
 // progress channel closed when the stall timer fires.
 func TestJoinReceiptTailRechecksWorkWhenTimerFires(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		gate := &Gate{handlers: 1, tail: 1}
-		ref := &handlerRef{gate: gate, inTail: true}
-		errc := make(chan error, 1)
-		go func() { errc <- gate.joinReceiptTail(time.Second, 10*time.Second) }()
-		synctest.Wait() // join is parked on progress, stall and deadline
-		// Hold the lock across the stall instant, then finish the handler
-		// under that same lock (leaveHandler's body). The join's stall timer
-		// has fired by then, so whichever case it picks, it can only learn the
-		// work is done by rechecking it.
-		gate.mu.Lock()
-		<-time.After(time.Second) // virtual time inside synctest
-		runtime.Gosched()
-		ref.left = true
-		gate.handlers--
-		ref.inTail = false
-		gate.tail--
-		gate.workFinishedLocked()
-		gate.mu.Unlock()
-		if err := <-errc; err != nil {
-			t.Fatalf("join = %v, want success once the last handler finished", err)
-		}
-	})
+	cases := []struct {
+		name         string
+		stall, limit time.Duration
+	}{
+		{name: "stall timer", stall: time.Second, limit: 10 * time.Second},
+		{name: "cap timer", stall: 10 * time.Second, limit: time.Second},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			// The scheduler decides whether the join reaches its timer case
+			// before the handler's exit is visible, so repeat to exercise both.
+			for range 50 {
+				synctest.Test(t, func(t *testing.T) {
+					gate := &Gate{handlers: 1, tail: 1}
+					ref := &handlerRef{gate: gate, inTail: true}
+					errc := make(chan error, 1)
+					go func() { errc <- gate.joinReceiptTail(tc.stall, tc.limit) }()
+					synctest.Wait() // join is parked on progress, stall and cap
+					// Hold the lock across the timer instant, then finish the
+					// handler under that same lock (leaveHandler's body). The
+					// timer has fired by then, so whichever case the join
+					// picks, it can only learn the work is done by rechecking.
+					gate.mu.Lock()
+					<-time.After(time.Second) // virtual time inside synctest
+					runtime.Gosched()
+					ref.left = true
+					gate.handlers--
+					ref.inTail = false
+					gate.tail--
+					gate.workFinishedLocked()
+					gate.mu.Unlock()
+					if err := <-errc; err != nil {
+						t.Fatalf("join = %v, want success once the last handler finished", err)
+					}
+				})
+			}
+		})
+	}
 }
 
 // net/http writes a chunked body's final chunk and trailers after ServeHTTP
@@ -279,16 +294,8 @@ func TestDrainServerJoinedTailFinishesChunkedResponse(t *testing.T) {
 func drainJoinedChunkedResponse(t *testing.T, grace time.Duration, atDeadline bool) {
 	t.Helper()
 	gate := &Gate{}
-	ctx, cancel := DrainContext(grace, nil)
-	defer cancel()
 	started := make(chan struct{})
 	release := make(chan struct{})
-	if atDeadline {
-		go func() {
-			<-ctx.Done()
-			close(release)
-		}()
-	}
 	handler := gate.Wrap(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Trailer", "X-Receipt")
 		_, _ = io.WriteString(w, "delivered")
@@ -314,7 +321,18 @@ func drainJoinedChunkedResponse(t *testing.T, grace time.Duration, atDeadline bo
 		t.Fatal(err)
 	}
 	<-started
+	// Start the grace period only once the handler is parked, so setup time
+	// cannot use it up and let the handler finish before the drain begins.
+	ctx, cancel := DrainContext(grace, nil)
+	defer cancel()
+	if atDeadline {
+		go func() {
+			<-ctx.Done()
+			close(release)
+		}()
+	}
 	drained := make(chan error, 1)
+	drainStart := time.Now()
 	go func() { drained <- DrainServer(ctx, GatedServer{Server: srv, Gate: gate}) }()
 	if !atDeadline {
 		// The join creates its progress channel; release the handler only
@@ -330,6 +348,11 @@ func drainJoinedChunkedResponse(t *testing.T, grace time.Duration, atDeadline bo
 	_ = resp.Body.Close()
 	if drainErr := <-drained; drainErr != nil {
 		t.Fatalf("drain = %v, want success", drainErr)
+	}
+	// The handler was still counted when the grace period ended, so the
+	// drain had to outlast it; a drain that met no handler returns at once.
+	if took := time.Since(drainStart); took < grace {
+		t.Fatalf("drain took %s, want at least the %s grace period", took, grace)
 	}
 	if readErr != nil || string(body) != "delivered" || resp.Trailer.Get("X-Receipt") != "done" {
 		t.Fatalf("response body %q trailer %q err %v, want the complete response", body, resp.Trailer.Get("X-Receipt"), readErr)
