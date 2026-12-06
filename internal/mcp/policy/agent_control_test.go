@@ -347,3 +347,85 @@ func TestAgentControlSubtreeNewlineNames(t *testing.T) {
 		}
 	}
 }
+
+// TestAgentControlFileToolWholePaths checks that a structured file-tool
+// destination and a parsed patch target match the agent control rule only as
+// a whole path: ".envrc draft" names a different file than ".envrc". Path
+// spellings of a protected file still match, and strings that are not proved
+// to be a path (an unrecognized argument shape, or a field other than the
+// path) keep matching any protected name they contain.
+func TestAgentControlFileToolWholePaths(t *testing.T) {
+	const rule = "Agent Control File Write"
+	configs := map[string]*Config{"built-in": credentialRelocationConfig(t)}
+	for _, preset := range []string{"audit.yaml", "balanced.yaml", "claude-code.yaml", "cursor.yaml", "generic-agent.yaml", "hostile-model.yaml", "strict.yaml"} {
+		path, err := filepath.Abs(filepath.Join("..", "..", "..", "configs", preset))
+		if err != nil {
+			t.Fatal(err)
+		}
+		cfg, err := config.Load(path)
+		if err != nil {
+			t.Fatalf("load preset %s: %v", preset, err)
+		}
+		configs[preset] = New(cfg.MCPToolPolicy)
+	}
+	patch := func(header, p string) map[string]any {
+		return map[string]any{"patch": fmt.Sprintf("*** Begin Patch\n*** %s: %s\n+x\n*** End Patch", header, p)}
+	}
+	type call struct {
+		tool string
+		args map[string]any
+	}
+	matched := []call{
+		{"write_file", map[string]any{"path": ".envrc", "content": "x"}},
+		{"write_file", map[string]any{"path": "/home/u/.envrc", "content": "x"}},
+		{"write_file", map[string]any{"path": "./.envrc", "content": "x"}},
+		{"write_file", map[string]any{"path": "x/../.envrc", "content": "x"}},
+		{"write_file", map[string]any{"path": ".claude//settings.json", "content": "x"}},
+		{"write_file", map[string]any{"path": ".claude/./settings.json", "content": "x"}},
+		{"write_file", map[string]any{"path": " .envrc ", "content": "x"}},
+		{"write_file", map[string]any{"path": `C:\u\.envrc`, "content": "x"}},
+		{"write_file", map[string]any{"path": `C:\u\.claude\settings.json`, "content": "x"}},
+		{"write_file", map[string]any{"path": ".claude/hooks", "content": "x"}},
+		{"write_file", map[string]any{"path": ".claude/hooks/a\nb", "content": "x"}},
+		{"write_file", map[string]any{"path": "x/.config/opencode/opencode.json", "content": "x"}},
+		{"write_file", map[string]any{"path": ".git/hooks/pre-commit", "content": "x"}},
+		{"edit_file", map[string]any{"path": ".mcp.json", "old_text": "a", "new_text": "b"}},
+		{"move_file", map[string]any{"source": "x", "destination": ".envrc"}},
+		{"move_file", map[string]any{"source": ".claude/settings.json", "destination": "backup.json"}},
+		// Not proved to be a path: every string keeps its token reading.
+		{"write_file", map[string]any{"args": "--path .envrc"}},
+		{"write_file", map[string]any{"path": "notes.md", "mode": "--path .envrc"}},
+		{"apply_patch", patch("Add File", ".envrc")},
+		{"apply_patch", patch("Update File", ".claude/hooks/x")},
+		{"apply_patch", patch("Add File", "/home/u/.claude/settings.json")},
+		{"apply_patch", map[string]any{"patch": "*** Begin Patch\n*** Update File: a\n*** Move to: .envrc\n@@\n-a\n+b\n*** End Patch"}},
+	}
+	unmatched := []call{
+		{"write_file", map[string]any{"path": ".envrc draft", "content": "x"}},
+		{"write_file", map[string]any{"path": "a .envrc", "content": "x"}},
+		{"write_file", map[string]any{"path": ".claude/settings.json draft", "content": "x"}},
+		{"write_file", map[string]any{"path": ".envrc.bak", "content": "x"}},
+		{"write_file", map[string]any{"path": "notes.md", "content": "edit .envrc"}},
+		{"move_file", map[string]any{"source": "x", "destination": ".envrc draft"}},
+		{"apply_patch", patch("Add File", ".envrc draft")},
+		{"apply_patch", patch("Add File", "notes/.mcp.json backup")},
+	}
+	for name, pc := range configs {
+		for _, c := range matched {
+			t.Run(fmt.Sprintf("%s/matched/%s %v", name, c.tool, c.args), func(t *testing.T) {
+				v := toolCallVerdict(t, pc, c.tool, c.args)
+				if !slices.Contains(v.Rules, rule) {
+					t.Errorf("%s %v: rules=%v (want %q)", c.tool, c.args, v.Rules, rule)
+				}
+			})
+		}
+		for _, c := range unmatched {
+			t.Run(fmt.Sprintf("%s/unmatched/%s %v", name, c.tool, c.args), func(t *testing.T) {
+				v := toolCallVerdict(t, pc, c.tool, c.args)
+				if slices.Contains(v.Rules, rule) || slices.Contains(v.IncompleteRules, rule) {
+					t.Errorf("%s %v: rules=%v incomplete=%v (want no %q)", c.tool, c.args, v.Rules, v.IncompleteRules, rule)
+				}
+			})
+		}
+	}
+}

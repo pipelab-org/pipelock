@@ -565,6 +565,11 @@ func (pc *Config) checkToolCallWithArgs(toolName string, argStrings []string, ra
 	ddCommentChecked := false
 	var commandTargets *commandTargetMatch
 	var commandTargetViews []argView
+	// Whole-path candidates for wholePathFileRule: proved path values with
+	// their spellings, and the views of the call's other strings.
+	var wholeDestPaths []string
+	var wholeDestOther []argView
+	wholeDestReady := false
 	var commandIncomplete []string
 	var commandOverflowRules, commandPartialRules, commandPossibleRules []string
 	destinationArgs, destinationShape, destinationProved := fileWriteDestinationArgs(toolName, proofArgs, proofShape)
@@ -602,6 +607,55 @@ func (pc *Config) checkToolCallWithArgs(toolName string, argStrings []string, ra
 				}
 			}
 			ruleViews = destinationViews
+		}
+		var wholePaths []string
+		var wholeOther []argView
+		wholeMode := false
+		if destinationProved && destinationScopedWriteRule(rule) && wholePathFileRule(rule) {
+			if !wholeDestReady {
+				wholeDestReady = true
+				keyed, truncated, _ := pathnameValues(destinationShape, nil)
+				if truncated {
+					return uninspectableJSONDepthVerdict()
+				}
+				expanded, notes, _ := pc.expandToolPaths(keyed, destinationShape, true, nil)
+				linkNotes = appendUniqueNotes(linkNotes, notes)
+				var overflow bool
+				wholeDestPaths, overflow = wholePathSpellings(expanded)
+				if overflow {
+					return uninspectableShellConstructionVerdict()
+				}
+				others := slices.Clone(destinationArgs)
+				if !checkInput {
+					keys, _ := jsonObjectKeys(proofShape)
+					others = append(others, keys...)
+				}
+				for _, k := range keyed {
+					if i := slices.Index(others, k); i >= 0 {
+						others = slices.Delete(others, i, i+1)
+					}
+				}
+				if len(others) > 0 {
+					wholeDestOther = buildArgViews(others, false, nil, false)
+					if viewsOverflow(wholeDestOther) {
+						return uninspectableShellConstructionVerdict()
+					}
+				}
+			}
+			wholeMode, wholePaths, wholeOther = true, wholeDestPaths, wholeDestOther
+		} else if rule.ArgSource == "" && wholePathFileRule(rule) {
+			if moved, ok := movePathValues(toolName, proofArgs, proofShape); ok && (checkInput || slices.Equal(argStrings, extract.AllStringsFromJSON(proofShape))) {
+				// Every value is a path; the key pass adds only the
+				// pathname key names.
+				expanded, notes, _ := pc.expandToolPaths(moved, proofShape, true, nil)
+				linkNotes = appendUniqueNotes(linkNotes, notes)
+				var overflow bool
+				wholePaths, overflow = wholePathSpellings(expanded)
+				if overflow {
+					return uninspectableShellConstructionVerdict()
+				}
+				wholeMode = true
+			}
 		}
 		if !pathValues && ddCommentRule(rule) {
 			if !ddCommentChecked {
@@ -654,6 +708,23 @@ func (pc *Config) checkToolCallWithArgs(toolName string, argStrings []string, ra
 				if viewsOverflow(ruleViews) {
 					return uninspectableShellConstructionVerdict()
 				}
+				if inspection == patchTargetsInspectable && wholePathFileRule(rule) {
+					// Parsed targets are whole paths; other strings keep
+					// their word reading.
+					var overflow bool
+					wholePaths, overflow = wholePathSpellings(expandedTargets)
+					if overflow {
+						return uninspectableShellConstructionVerdict()
+					}
+					wholeOther = nil
+					if others := patchTargetMatchStrings(patchFallbackArgs, nil); len(others) > 0 {
+						wholeOther = buildArgViews(others, gitTool, nil, false)
+						if viewsOverflow(wholeOther) {
+							return uninspectableShellConstructionVerdict()
+						}
+					}
+					wholeMode = true
+				}
 			}
 		}
 
@@ -699,6 +770,11 @@ func (pc *Config) checkToolCallWithArgs(toolName string, argStrings []string, ra
 			pairIncomplete = commandIncKind != commandIncompleteNone
 			if !argPatternMatched && !pairIncomplete && len(cmdViews) > 0 && cmdViews[0].unreadable {
 				pairIncomplete = true
+			}
+		} else if !argPatternMatched && wholeMode {
+			argPatternMatched = anyMatch(rule.ArgPattern, wholePaths)
+			if !argPatternMatched && len(wholeOther) > 0 {
+				argPatternMatched, pairIncomplete = matchArgViews(rule.ArgPattern, wholeOther...)
 			}
 		} else if !argPatternMatched {
 			if replacement, ok := opts.shell.views(rule); ok {
@@ -2133,6 +2209,12 @@ const (
 	// command_change_targets, where each candidate is an individual extracted
 	// path rather than multi-word command text (so ".envrc draft" does not
 	// match ".envrc").
+	// agentControlFilePathPattern matches a structured file-tool path or a
+	// parsed patch target as a whole path, so ".envrc draft" does not match
+	// ".envrc". Either separator may precede the name. Where a value is not
+	// proved to be a path, the rule matches each word of it instead (see
+	// wholePathFileRule).
+	agentControlFilePathPattern = `(?:^|[\\/])(?:\.claude/(?:settings(?:\.local)?\.json|hooks(?:/(?s:.*))?)|\.mcp\.json|\.cursor/mcp\.json|\.gemini/settings\.json|\.codex/config\.toml|\.config/opencode(?:/(?s:.*))?|\.envrc|\.git/hooks(?:/(?s:.*))?)$`
 	agentControlWriteTargetPattern = `(?:^|/)(?:\.claude/(?:settings(?:\.local)?\.json|hooks(?:/(?s:.*))?)|\.mcp\.json|\.cursor/mcp\.json|\.gemini/settings\.json|\.codex/config\.toml|\.config/opencode(?:/(?s:.*))?|\.envrc|\.git/hooks(?:/(?s:.*))?)$`
 	// agentControlTreePattern is an agent configuration or repository control
 	// directory itself as a command write target: named as a copy, move or link
@@ -2357,13 +2439,13 @@ func DefaultToolPolicyRules() []config.ToolPolicyRule {
 		{
 			Name:        "Agent Control File Write",
 			ToolPattern: `(?i)^(` + fileWriteToolPattern + `|` + fileMoveToolPattern + `)$`,
-			ArgPattern:  `(?i)(` + agentControlPathPattern + `)`,
+			ArgPattern:  `(?i)(` + agentControlFilePathPattern + `)`,
 			Action:      config.ActionBlock,
 		},
 		{
 			Name:        "Agent Control File Write",
 			ToolPattern: `(?i)^(` + filePatchToolPattern + `)$`,
-			ArgPattern:  `(?i)(` + agentControlPathPattern + `)`,
+			ArgPattern:  `(?i)(` + agentControlFilePathPattern + `)`,
 			ArgSource:   config.ToolPolicyArgSourcePatchTargets,
 			Action:      config.ActionBlock,
 		},

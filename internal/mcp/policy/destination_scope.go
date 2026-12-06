@@ -82,6 +82,65 @@ func destinationScopedWriteRule(rule *CompiledRule) bool {
 	return false
 }
 
+// wholePathFileRule reports the shipped agent control file-write rule, whose
+// pattern matches a proved path value or a parsed patch target as a whole
+// path. Strings that are not proved paths are matched word by word as
+// before, so an unrecognized argument shape keeps every protected name it
+// contains.
+func wholePathFileRule(rule *CompiledRule) bool {
+	if rule.Name != "Agent Control File Write" || rule.ArgPattern == nil || rule.ArgKey != nil {
+		return false
+	}
+	return strings.ReplaceAll(rule.ArgPattern.String(), "(?:", "(") == strings.ReplaceAll(`(?i)(`+agentControlFilePathPattern+`)`, "(?:", "(")
+}
+
+var fileMoveValueToolName = regexp.MustCompile(`(?i)^(?:` + builtinToolNameAliasPrefix + `)?(?:` + fileMoveToolPattern + `)$`)
+
+// movePathValues returns the values of a move call whose arguments are a flat
+// object of pathname keys only (source, destination and the like), each a
+// nonempty string: every value is a path. Any other shape is not proved.
+func movePathValues(tool string, values []string, raw json.RawMessage) ([]string, bool) {
+	if !fileMoveValueToolName.MatchString(tool) {
+		return nil, false
+	}
+	extracted, truncated := ArgValues(raw)
+	if truncated || !slices.Equal(values, extracted) {
+		return nil, false
+	}
+	var object map[string]any
+	if extract.DecodeJSON(raw, &object) != nil || len(object) == 0 {
+		return nil, false
+	}
+	for key, value := range object {
+		path, ok := value.(string)
+		if !ok || path == "" || !filePathArgumentKey.MatchString(key) {
+			return nil, false
+		}
+	}
+	return extracted, true
+}
+
+// wholePathSpellings returns each path with the spellings a filesystem or a
+// server may also read it as: separators as slashes, surrounding blanks
+// trimmed, and each normalized reading of the whole value (see
+// normalizeArgTokensRead), which collapses repeated separators and blanks
+// without splitting the value into words. overflow reports a value whose
+// reading passed its bound.
+func wholePathSpellings(paths []string) (out []string, overflow bool) {
+	for _, p := range paths {
+		out = append(out, p, strings.TrimSpace(p))
+		if strings.Contains(p, `\`) {
+			out = append(out, strings.ReplaceAll(p, `\`, "/"))
+		}
+		for _, n := range argViewNorms {
+			_, joined, _, o := normalizeArgTokensRead([]string{p}, n.fn, n.pre, n.words)
+			overflow = overflow || o
+			out = append(out, joined)
+		}
+	}
+	return out, overflow
+}
+
 var shippedDestinationWriteRules = func() []config.ToolPolicyRule {
 	var rules []config.ToolPolicyRule
 	for _, rule := range DefaultToolPolicyRules() {
