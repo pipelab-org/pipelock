@@ -1572,6 +1572,13 @@ func expandBraceSequence(elems []*syntax.Word) ([]string, bool) {
 		if err != nil || s == 0 {
 			return nil, false
 		}
+		// Bash yields only the start value once the step exceeds the range, so
+		// clamping the magnitude keeps the expansion exact and keeps rune and
+		// integer arithmetic below from wrapping (math.MinInt negates to itself).
+		const maxBraceStep = 1 << 30
+		if s < -maxBraceStep || s > maxBraceStep {
+			s = maxBraceStep
+		}
 		if s < 0 {
 			s = -s
 		}

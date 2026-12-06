@@ -16,6 +16,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/luckyPipewrench/pipelock/internal/testwait"
 )
 
 type oracleFileState struct {
@@ -347,7 +349,7 @@ func TestCommandWriteTargetsBashOracle(t *testing.T) {
 			beforeWork := snapshotSandboxTree(t, workDir)
 			beforeHome := snapshotSandboxTree(t, homeDir)
 
-			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			ctx, cancel := context.WithTimeout(t.Context(), testwait.Deadline(5*time.Second))
 			defer cancel()
 			cmd := exec.CommandContext(ctx, bashPath, "--noprofile", "--norc")
 			cmd.Dir = workDir

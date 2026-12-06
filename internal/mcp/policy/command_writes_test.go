@@ -1459,3 +1459,18 @@ func TestCommandWriteTargetsCoverage(t *testing.T) {
 		}
 	})
 }
+
+// TestCommandWriteTargetsBraceStepClamp covers brace sequences whose step is
+// larger than the range. Bash yields only the start value, so each of these
+// writes .envrc; a step that wrapped when narrowed to a rune once made the
+// sequence unreadable instead of a definite protected target.
+func TestCommandWriteTargetsBraceStepClamp(t *testing.T) {
+	pc := credentialRelocationConfig(t)
+	for _, cmd := range []string{
+		`cp payload .{e..z..99999999999}nvrc`,
+		`cp payload .{e..z..4294967296}nvrc`,
+		`cp payload .{e..a..4294967296}nvrc`,
+	} {
+		t.Run(cmd, func(t *testing.T) { assertShellBlockedBy(t, pc, cmd, ruleAgentControlCmd) })
+	}
+}
