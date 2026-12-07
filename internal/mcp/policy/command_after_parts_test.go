@@ -45,23 +45,14 @@ func TestDefaultRules_CommandAfterItsArguments(t *testing.T) {
 		for _, tt := range tests {
 			t.Run(mode+"/"+tt.name, func(t *testing.T) {
 				v := pc.CheckToolCall("bash", []string{tt.cmd})
-				if tt.want != incompletePairCheckRule {
-					v = withoutCommandIncomplete(v)
-				}
 				switch tt.want {
 				case "":
 					if v.Matched || len(v.IncompleteRules) > 0 {
 						t.Fatalf("verdict %q %v %v, want none", v.Action, v.Rules, v.IncompleteRules)
 					}
 				case incompletePairCheckRule:
-					// xargs reading operands from a file the text does not
-					// show also leaves the command write target rules
-					// incomplete: the operands may name protected files.
-					others := slices.DeleteFunc(slices.Clone(v.IncompleteRules), func(r string) bool {
-						return r == rulePermissions || r == ruleAgentControlCmd || r == ruleProtectedPathCmd
-					})
 					if !slices.Equal(v.Rules, []string{incompletePairCheckRule}) || v.Action != mode ||
-						!slices.Contains(v.IncompleteRules, rulePermissions) || len(others) > 0 {
+						!slices.Equal(v.IncompleteRules, []string{rulePermissions}) {
 						t.Fatalf("verdict %q %v %v, want %s for %s with action %s",
 							v.Action, v.Rules, v.IncompleteRules, incompletePairCheckRule, rulePermissions, mode)
 					}

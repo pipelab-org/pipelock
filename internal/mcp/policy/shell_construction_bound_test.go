@@ -377,7 +377,7 @@ func assertFileDelete(t *testing.T, pc *Config, cmd string) {
 func TestShellConstructionPositionalFillers(t *testing.T) {
 	pc := defaultBlockPolicy("")
 	benign := positionalFillers(t, false)
-	if v := withoutCommandIncomplete(pc.CheckToolCall("bash", []string{benign})); v.Matched {
+	if v := pc.CheckToolCall("bash", []string{benign}); v.Matched {
 		t.Fatalf("positional fillers blocked a plain echo: %q %v", v.Action, v.Rules)
 	}
 	hidden := positionalFillers(t, true)
@@ -427,7 +427,7 @@ func TestShellConstructionManyNamesExpand(t *testing.T) {
 	if _, _, fits := resolveShellConstruction(benign); !fits {
 		t.Fatal("one-level script with many names was left unfinished")
 	}
-	if v := withoutCommandIncomplete(pc.CheckToolCall("bash", []string{benign})); v.Matched {
+	if v := pc.CheckToolCall("bash", []string{benign}); v.Matched {
 		t.Fatalf("one-level script matched: %q %v", v.Action, v.Rules)
 	}
 	assertFileDelete(t, pc, manyNames(2000, true))
@@ -758,7 +758,7 @@ func TestShellConstructionOrdinaryFlowAllowed(t *testing.T) {
 		if _, _, fits := resolveShellConstruction(cmd); !fits {
 			t.Errorf("%q did not finish", cmd)
 		}
-		if v := withoutCommandIncomplete(pc.CheckToolCall("bash", []string{cmd})); v.Matched {
+		if v := pc.CheckToolCall("bash", []string{cmd}); v.Matched {
 			t.Errorf("%q blocked: %v", cmd, v.Rules)
 		}
 	}
@@ -1430,7 +1430,7 @@ func TestShellConstructionUnassignedNames(t *testing.T) {
 		"$Qrm -rf /tmp/target", "A=r; $Qrm -rf /tmp/target", "r$Qm -rf /tmp/target",
 	} {
 		t.Run(cmd, func(t *testing.T) {
-			if v := withoutCommandIncomplete(defaultBlockPolicy("").CheckToolCall("bash", []string{cmd})); v.Matched {
+			if v := defaultBlockPolicy("").CheckToolCall("bash", []string{cmd}); v.Matched {
 				t.Fatalf("%q matched %v", cmd, v.Rules)
 			}
 		})

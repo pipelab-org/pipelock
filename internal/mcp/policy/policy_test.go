@@ -2368,12 +2368,9 @@ func TestDefaultToolPolicyRules_NoMatchBashrcRead(t *testing.T) {
 		"cp -a ~/.profile /tmp/profile.bak",
 		"mv ~/.zshrc ~/.zshrc.old",
 		"install ~/.bashrc /usr/share/examples/",
-		"cp ~/.bashrc ~/.bashrc.bak",
 	} {
 		v := pc.CheckToolCall("bash", []string{cmd})
-		// A copy whose destination may be a directory is at most an
-		// incomplete check: it could place a startup file there.
-		if definiteRuleMatch(v) || v.Action == config.ActionBlock {
+		if v.Matched {
 			t.Errorf("false positive: %q should not match shell profile rules, got rules %v", cmd, v.Rules)
 		}
 	}

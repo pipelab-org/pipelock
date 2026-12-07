@@ -161,7 +161,7 @@ func TestVariableCommandName(t *testing.T) {
 	// Without a recorded shape the values may be shell text, so only the
 	// shaped surfaces know these elements are literal.
 	for surface, got := range gitProofVerdicts(t, pc, "bash", []string{"$X", "--force"}, "argv") {
-		if got = withoutCommandIncomplete(got); surface != "CheckToolCall" && got.Matched {
+		if surface != "CheckToolCall" && got.Matched {
 			t.Errorf("literal argv $X %s: matched=%v rules=%v, want allow", surface, got.Matched, got.Rules)
 		}
 	}

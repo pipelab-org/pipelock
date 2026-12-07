@@ -143,8 +143,7 @@ func TestPresets_OverBoundIsIncomplete(t *testing.T) {
 func TestShippedPatterns_WithinLeadBound(t *testing.T) {
 	check := func(where string, rules []config.ToolPolicyRule) {
 		for _, r := range rules {
-			if r.ArgPattern == "" || r.ArgSource == config.ToolPolicyArgSourceCommandWriteTargets || r.ArgSource == config.ToolPolicyArgSourceCommandChangeTargets {
-				// Command target rules match paths, not command words.
+			if r.ArgPattern == "" {
 				continue
 			}
 			if _, over := leadingWordsBounded(regexp.MustCompile(r.ArgPattern)); over {

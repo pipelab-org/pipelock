@@ -118,7 +118,7 @@ func TestWordReading_DefaultRules(t *testing.T) {
 	}
 	for _, cmd := range wordReadingBenign {
 		t.Run("benign/"+cmd, func(t *testing.T) {
-			if v := withoutCommandIncomplete(pc.CheckToolCall("bash", []string{cmd})); v.Matched {
+			if v := pc.CheckToolCall("bash", []string{cmd}); v.Matched {
 				t.Fatalf("%q matched %v (%s)", cmd, v.Rules, v.Action)
 			}
 		})

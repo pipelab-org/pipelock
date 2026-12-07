@@ -109,12 +109,9 @@ func TestGitUnknownSubcommandPolicy(t *testing.T) {
 		// Benign builtins.
 		{"git fetch --force", ""},
 		{"git add --force notes", ""},
-		// Unquoted parentheses are a syntax error bash does not run: no
-		// rule matches, and the unreadable text leaves the command write
-		// rules incomplete.
-		{"git ls-files --for=%(path)", incompletePairCheckRule},
-		{"git -c alias.a=push ls-files --for=%(path)", incompletePairCheckRule},
-		{"sudo git -c alias.a=push ls-files --for=%(path)", incompletePairCheckRule},
+		{"git ls-files --for=%(path)", ""},
+		{"git -c alias.a=push ls-files --for=%(path)", ""},
+		{"sudo git -c alias.a=push ls-files --for=%(path)", ""},
 		{"git reset --soft HEAD", ""},
 		{"git reset --sof HEAD", ""},
 		{"git clean -n", ""},
@@ -149,12 +146,6 @@ func TestGitUnknownSubcommandPolicy(t *testing.T) {
 			if tc.rule == "" {
 				if v.Matched {
 					t.Errorf("benign command matched %v", v.Rules)
-				}
-				return
-			}
-			if tc.rule == incompletePairCheckRule {
-				if !slices.Equal(v.Rules, []string{incompletePairCheckRule}) {
-					t.Errorf("got %v, want only %s", v.Rules, incompletePairCheckRule)
 				}
 				return
 			}

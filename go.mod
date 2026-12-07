@@ -33,8 +33,6 @@ require (
 	modernc.org/sqlite v1.60.1
 )
 
-require mvdan.cc/sh/v3 v3.15.0
-
 require (
 	filippo.io/edwards25519 v1.2.0
 	github.com/andybalholm/cascadia v1.3.3 // indirect
@@ -45,6 +43,7 @@ require (
 	github.com/gobwas/httphead v0.1.0 // indirect
 	github.com/gogs/chardet v0.0.0-20211120154057-b7413eaefb8f // indirect
 	github.com/inconshreveable/mousetrap v1.1.0 // indirect
+	github.com/kr/text v0.2.0 // indirect
 	github.com/kylelemons/godebug v1.1.0 // indirect
 	github.com/mattn/go-colorable v0.1.14 // indirect
 	github.com/mattn/go-isatty v0.0.24 // indirect

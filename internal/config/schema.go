@@ -907,16 +907,6 @@ type ToolPolicyRule struct {
 
 const ToolPolicyArgSourcePatchTargets = "patch_targets"
 
-// ToolPolicyArgSourceCommandWriteTargets makes arg_pattern match the files a
-// shell command writes, creates or links, read from each utility's operands
-// and options instead of from the command text.
-const ToolPolicyArgSourceCommandWriteTargets = "command_write_targets"
-
-// ToolPolicyArgSourceCommandChangeTargets adds the files a shell command
-// removes, moves away, or changes the mode, owner or attributes of to the
-// command write targets.
-const ToolPolicyArgSourceCommandChangeTargets = "command_change_targets"
-
 // ResponseScanning configures scanning of fetched page content for prompt injection.
 type ResponseScanning struct {
 	Enabled                        bool                          `yaml:"enabled"`

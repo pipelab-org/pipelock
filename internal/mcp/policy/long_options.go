@@ -103,8 +103,6 @@ var commandLongOptions = map[string]longOptionSpec{
 	"chown":  optionSpec("changes silent quiet verbose dereference no-dereference from no-preserve-root preserve-root reference recursive help version", "from reference", "", false),
 	"cp":     optionSpec("archive attributes-only backup copy-contents debug dereference force interactive keep-directory-symlink link no-clobber no-dereference no-preserve no-target-directory one-file-system parents preserve recursive reflink remove-destination sparse strip-trailing-slashes suffix symbolic-link target-directory update verbose context help version", "no-preserve sparse suffix target-directory", "St", false),
 	"base64": optionSpec("decode ignore-garbage wrap help version", "wrap", "w", false),
-	// GNU sed 4.9 long options; a unique prefix such as --in spells --in-place.
-	"sed":    optionSpec("debug expression file follow-symlinks help in-place line-length null-data posix quiet regexp-extended sandbox separate silent unbuffered version zero-terminated", "expression file line-length", "efl", false),
 	"wipefs": optionSpec("all backup force noheadings json no-act offset output parsable quiet types lock help version", "offset output types", "oOt", false),
 	"ncat":   ncatOptions,
 	"nc":     ncatOptions,
