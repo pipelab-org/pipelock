@@ -44,24 +44,23 @@ find internal/config -name '*.go' ! -name '*_test.go' -exec cat {} + > "$CONFIG_
 [ -s "$CONFIG_CORPUS" ] || { echo "ERROR: empty internal/config scan corpus" >&2; exit 2; }
 
 # Field names: tab-indented exported identifiers carrying a yaml tag in schema.go.
-FIELDS="$(grep -P '^\t[A-Z][A-Za-z0-9]*\s+\S+.*yaml:"' "$SCHEMA" \
-  | grep -oP '^\t[A-Z][A-Za-z0-9]*' | tr -d '\t' | sort -u)"
+FIELDS="$(awk '/^\t[A-Z][A-Za-z0-9]*[[:space:]]+[^[:space:]]+.*yaml:"/ { print $1 }' "$SCHEMA" | sort -u)"
 [ -n "$FIELDS" ] || { echo "ERROR: no schema fields extracted" >&2; exit 2; }
 
 fail=0
 while IFS= read -r field; do
-  if ! grep -qE "\.${field}\b" "$CORPUS" && ! grep -qE "\.${field}Enabled\(" "$CORPUS"; then
+  if ! grep -qE "\.${field}([^A-Za-z0-9_]|$)" "$CORPUS" && ! grep -qE "\.${field}Enabled\(" "$CORPUS"; then
     derived=""
     if [ -f "$DERIVED_FIELDS" ]; then
       derived="$(awk -v source="$field" '$1 == source { print $2; exit }' "$DERIVED_FIELDS")"
     fi
     if [ -n "$derived" ]; then
-      if ! grep -qE "\.${field}\b" "$CONFIG_CORPUS"; then
+      if ! grep -qE "\.${field}([^A-Za-z0-9_]|$)" "$CONFIG_CORPUS"; then
         echo "INVALID derived config mapping: ${field} -> ${derived} (source is not read inside internal/config)"
         fail=1
         continue
       fi
-      if ! grep -qE "\.${derived}\b" "$CORPUS"; then
+      if ! grep -qE "\.${derived}([^A-Za-z0-9_]|$)" "$CORPUS"; then
         echo "UNCONSUMED derived config field: ${field} -> ${derived} (no non-test runtime reference outside internal/config)"
         fail=1
         continue

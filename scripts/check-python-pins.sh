@@ -25,7 +25,10 @@
 
 set -euo pipefail
 
-mapfile -t files < <(
+files=()
+while IFS= read -r file; do
+  [ -n "$file" ] && files+=("$file")
+done < <(
   git ls-files \
     'requirements.txt' \
     '*/requirements.txt' \

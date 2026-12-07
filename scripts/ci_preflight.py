@@ -6,10 +6,16 @@
 from __future__ import annotations
 
 import argparse
+import ast
+import contextlib
+import fnmatch
 import json
 import os
+import re
+import shutil
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -29,6 +35,26 @@ CROSS_TARGETS: tuple[tuple[str, str], ...] = (
 
 SOURCE_EXTENSIONS = frozenset({".go", ".py", ".sh", ".rs", ".ts", ".js"})
 MODULE_FILES = frozenset({"go.mod", "go.sum", "go.work"})
+GO_BUILD_LINE_RE = re.compile(r"^\s*//go:build(?:\s|$)")
+PLUS_BUILD_LINE_RE = re.compile(r"^\s*//\s*\+build(?:\s|$)")
+GIT_REPO_ENV_VARS = (
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_INDEX_FILE",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_COMMON_DIR",
+    "GIT_PREFIX",
+)
+
+
+def _clean_git_env(extra_env: dict[str, str] | None = None) -> dict[str, str]:
+    env = os.environ.copy()
+    for var in GIT_REPO_ENV_VARS:
+        env.pop(var, None)
+    if extra_env:
+        env.update(extra_env)
+    return env
 
 
 def _git(repo: Path, *args: str) -> str:
@@ -37,12 +63,134 @@ def _git(repo: Path, *args: str) -> str:
         check=True,
         capture_output=True,
         text=True,
+        env=_clean_git_env(),
     ).stdout
+
+
+def base_error(base_ref: str) -> str:
+    return (f"cannot resolve base {base_ref!r}; run 'git fetch origin main' "
+            "(or 'git fetch upstream main'), pass --base <ref>, or set PIPELOCK_PREFLIGHT_BASE=<ref>")
+
+
+def _is_zero_oid(ref: str) -> bool:
+    return len(ref) in (40, 64) and set(ref) == {"0"}
+
+
+def resolve_base_commit(repo: Path, base_ref: str) -> str:
+    """Resolve base_ref to an immutable commit SHA before entering detached snapshots."""
+    try:
+        return _git(repo, "rev-parse", "--verify", f"{base_ref}^{{commit}}").strip()
+    except subprocess.CalledProcessError as exc:
+        raise ValueError(base_error(base_ref)) from exc
+
+
+@contextlib.contextmanager
+def commit_snapshot(repo: Path, commit_sha: str):
+    """Check out commit_sha in a clean temporary detached worktree and remove it on exit."""
+    with tempfile.TemporaryDirectory(prefix="pipelock-preflight-") as tmpdir:
+        snap = Path(tmpdir) / "worktree"
+        no_hooks = Path(tmpdir) / "no-hooks"
+        no_hooks.mkdir()
+        try:
+            _git(
+                repo,
+                "-c",
+                f"core.hooksPath={no_hooks}",
+                "-c",
+                "core.sparseCheckout=false",
+                "worktree",
+                "add",
+                "--detach",
+                "--quiet",
+                str(snap),
+                commit_sha,
+            )
+            yield snap
+        finally:
+            remove = subprocess.run(
+                ["git", "-C", str(repo), "worktree", "remove", "--force", str(snap)],
+                capture_output=True,
+                text=True,
+                env=_clean_git_env(),
+            )
+            if remove.returncode != 0:
+                shutil.rmtree(snap, ignore_errors=True)
+                subprocess.run(
+                    ["git", "-C", str(repo), "worktree", "prune"],
+                    capture_output=True,
+                    text=True,
+                    env=_clean_git_env(),
+                )
+
+
+def parse_pre_push_stdin(text: str) -> list[tuple[str, str]]:
+    """Parse Git pre-push hook stdin lines into (local_ref, local_sha) pairs."""
+    refs: list[tuple[str, str]] = []
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line:
+            continue
+        parts = line.split()
+        if len(parts) < 4:
+            raise ValueError(f"malformed pre-push stdin line: {raw!r}")
+        refs.append((parts[0], parts[1]))
+    return refs
+
+
+def check_pushed_refs(
+    repo: Path, base_ref: str, pushed_entries: list[tuple[str, str]]
+) -> tuple[str | None, list[tuple[str, list[str]]]]:
+    """Resolve every pushed ref and return (base_sha, [(commit_sha, [labels]), ...]).
+
+    Skips remote deletes (40/64-zero OIDs) and refs already contained in base_ref.
+    Deduplicates identical ahead-of-base commit SHAs while preserving push order.
+    """
+    if not pushed_entries:
+        print("ci_preflight: no refs being pushed; nothing to check")
+        return None, []
+
+    non_deletes = [(label, ref) for label, ref in pushed_entries if not _is_zero_oid(ref)]
+    if not non_deletes:
+        print("ci_preflight: remote delete push; nothing to check")
+        return None, []
+
+    base_sha: str | None = None
+    relevant_by_sha: dict[str, list[str]] = {}
+    contained_labels: list[str] = []
+
+    for label, ref in non_deletes:
+        try:
+            pushed = _git(repo, "rev-parse", "--verify", f"{ref}^{{commit}}").strip()
+        except subprocess.CalledProcessError as exc:
+            raise ValueError(f"cannot resolve pushed ref {label!r}") from exc
+        if base_sha is None:
+            base_sha = resolve_base_commit(repo, base_ref)
+        result = subprocess.run(
+            ["git", "-C", str(repo), "merge-base", "--is-ancestor", pushed, base_sha],
+            capture_output=True,
+            env=_clean_git_env(),
+        )
+        if result.returncode == 0:
+            contained_labels.append(f"{label} ({pushed[:10]})")
+            continue
+        if result.returncode != 1:
+            raise ValueError(f"cannot determine whether pushed ref {label!r} is contained in {base_ref!r}")
+        relevant_by_sha.setdefault(pushed, []).append(label)
+
+    if not relevant_by_sha:
+        summary = ", ".join(contained_labels)
+        print(f"ci_preflight: pushed ref(s) {summary} already contained in {base_ref}; nothing to check")
+        return base_sha, []
+
+    return base_sha, list(relevant_by_sha.items())
 
 
 def changed_files(repo: Path, base_ref: str) -> tuple[str, list[str]]:
     """Return (merge_base_sha, sorted changed repo-relative paths)."""
-    merge_base = _git(repo, "merge-base", base_ref, "HEAD").strip()
+    try:
+        merge_base = _git(repo, "merge-base", base_ref, "HEAD").strip()
+    except subprocess.CalledProcessError as exc:
+        raise ValueError(base_error(base_ref)) from exc
     if not merge_base:
         raise ValueError(f"cannot resolve merge-base against {base_ref!r}")
     committed = _git(repo, "diff", "--name-only", "--no-renames", "-z", f"{merge_base}..HEAD").split("\0")
@@ -58,13 +206,278 @@ def changed_files(repo: Path, base_ref: str) -> tuple[str, list[str]]:
         path = entry[3:]
         if path:
             paths.add(path)
-        if code and code[0] in ("R", "C") and i < len(status_lines):
+        if any(c in code for c in "RC") and i < len(status_lines):
             # In -z porcelain format, renames emit the source path as the next NUL entry.
             source_path = status_lines[i]
             if source_path:
                 paths.add(source_path)
             i += 1
     return merge_base, sorted(paths)
+
+
+def change_details(repo: Path, merge_base: str) -> tuple[list[str], list[str]]:
+    """Return added/deleted and untracked paths without touching the index."""
+    added_deleted = set(filter(None, _git(repo, "diff", "--name-only", "--diff-filter=AD", "--no-renames", "-z", f"{merge_base}..HEAD").split("\0")))
+    entries = _git(repo, "status", "--porcelain", "-z", "--untracked-files=all").split("\0")
+    untracked = []
+    i = 0
+    while i < len(entries):
+        entry = entries[i]
+        i += 1
+        if not entry:
+            continue
+        code, path = entry[:2], entry[3:]
+        if code == "??":
+            untracked.append(path)
+            added_deleted.add(path)
+        elif any(c in code for c in "AD"):
+            added_deleted.add(path)
+        if any(c in code for c in "RC"):
+            added_deleted.add(path)
+            if i < len(entries):
+                if entries[i]:
+                    added_deleted.add(entries[i])
+                i += 1
+    return sorted(added_deleted), sorted(untracked)
+
+
+def _python_pin(p: str) -> bool:
+    return Path(p).name == "requirements.txt" or fnmatch.fnmatchcase(Path(p).name, "requirements-*.txt")
+
+
+def _clock_file(p: str) -> bool:
+    parts = Path(p).parts
+    return (
+        p.endswith(".go")
+        or (len(parts) >= 2 and parts[0] == "configs" and p.endswith(".yaml"))
+        or (len(parts) >= 2 and parts[0] == "examples" and p.endswith((".yaml", ".yml")))
+        or (len(parts) >= 2 and parts[0] == "charts" and p.endswith(".yaml"))
+    )
+
+
+def _is_heavy_path(p: str) -> bool:
+    for prefix in HEAVY_TREES.values():
+        if p == prefix or p.startswith(prefix + "/"):
+            return True
+    return False
+
+
+def _go_build_header(text: str) -> tuple[str, ...]:
+    """Extract effective active Go build constraint directives before the package clause.
+
+    Follows Go's go/build rules: //go:build applies anywhere before `package`, while
+    legacy // +build directives only apply before the first /* ... */ block comment
+    and only when separated from that block comment or `package` by at least one
+    blank line.
+    """
+    active: list[str] = []
+    pending_plus: list[str] = []
+    in_plus_build_region = True
+    in_block_comment = False
+    for raw in text.lstrip("\ufeff").split("\n"):
+        line = raw.rstrip("\r")
+        if in_block_comment:
+            end = line.find("*/")
+            if end == -1:
+                continue
+            line = line[end + 2 :]
+            in_block_comment = False
+        while True:
+            stripped = line.lstrip()
+            if not stripped:
+                if pending_plus:
+                    active.extend(pending_plus)
+                    pending_plus.clear()
+                break
+            if stripped.startswith("/*"):
+                # In Go's go/build, any /* ... */ block comment ends the legacy
+                # // +build header region and discards unflushed // +build lines.
+                pending_plus.clear()
+                in_plus_build_region = False
+                end = stripped.find("*/", 2)
+                if end == -1:
+                    in_block_comment = True
+                    break
+                line = stripped[end + 2 :]
+                continue
+            if stripped.startswith("//"):
+                if GO_BUILD_LINE_RE.match(stripped):
+                    active.append(stripped.rstrip())
+                elif in_plus_build_region and PLUS_BUILD_LINE_RE.match(stripped):
+                    pending_plus.append(stripped.rstrip())
+                break
+            # Reached the package clause or other non-comment code; any pending // +build
+            # comment without an intervening blank line is not an active build constraint.
+            return tuple(active)
+    return tuple(active)
+
+
+def _git_show_optional(repo: Path, spec: str) -> str:
+    proc = subprocess.run(
+        ["git", "-C", str(repo), "show", spec],
+        capture_output=True,
+        text=True,
+        errors="replace",
+        env=_clean_git_env(),
+    )
+    return proc.stdout if proc.returncode == 0 else ""
+
+
+def build_constraint_changed(repo: Path, merge_base: str, paths: list[str] | None = None) -> bool:
+    """Return True if any changed Go file alters its active build-constraint header."""
+    if paths is None:
+        go_paths = [p for p in _git(repo, "diff", "--name-only", "-z", merge_base, "--", "*.go").split("\0") if p]
+    else:
+        go_paths = [p for p in paths if p.endswith(".go")]
+    for rel in go_paths:
+        old_text = _git_show_optional(repo, f"{merge_base}:{rel}")
+        current = repo / rel
+        new_text = current.read_text(encoding="utf-8", errors="replace") if current.is_file() else ""
+        if _go_build_header(old_text) != _go_build_header(new_text):
+            return True
+    return False
+
+
+def policy_steps(
+    paths: list[str],
+    added_or_deleted_paths: list[str],
+    untracked_paths: list[str],
+    *,
+    build_tag_changed: bool = False,
+):
+    checks = [
+        ("test deadline scaling policy", "check-test-deadline-scaling.sh", lambda p: p.endswith("_test.go") or p.startswith(("scripts/deadlinescaling/", "internal/testwait/"))),
+        ("python pin policy", "check-python-pins.sh", lambda p: _python_pin(p)),
+        ("test stability policy", "check-test-stability.sh", lambda p: p.endswith("_test.go") or p.startswith("scripts/teststability/") or p == "scripts/test-stability-allowlist.txt"),
+        ("config consumption policy", "check-config-consumption.sh", lambda p: (p.endswith(".go") and not p.endswith("_test.go")) or (p.startswith("scripts/config-consumption-") and p.endswith(".txt"))),
+        ("codecov upload count policy", "check-codecov-upload-count.sh", lambda p: p in {".github/workflows/ci.yaml", "codecov.yml", "scripts/check_codecov_upload_count.py"}),
+        ("Go matrix policy", "check-go-matrix.sh", lambda p: p in {".github/workflows/ci.yaml", ".github/workflows/release.yaml"}),
+        ("clock literals policy", "check-clock-literals.sh", lambda p: _clock_file(p) or p == "scripts/clock-literals-baseline.txt"),
+    ]
+    steps = []
+    notes = []
+    tracked_only = {"check-python-pins.sh": _python_pin, "check-clock-literals.sh": _clock_file,
+                    "check-test-deadline-scaling.sh": lambda p: p.endswith("_test.go")}
+    for label, script, predicate in checks:
+        if any(predicate(p) or p == f"scripts/{script}" for p in paths):
+            steps.append((label, ["bash", f"scripts/{script}"], {}))
+            matching = [p for p in untracked_paths if script in tracked_only and tracked_only[script](p)]
+            if matching:
+                notes.append(f"{script} checks tracked files only (git ls-files); stage with git add before relying on a local pass: {', '.join(matching)}")
+    if (
+        any(p == "scripts/ci_test_packages.py" or p.startswith("scripts/ci_test_durations.") for p in paths)
+        or any(p.endswith("_test.go") and _is_heavy_path(p) for p in paths)
+        or any(p.endswith(".go") or Path(p).name == "go.mod" for p in added_or_deleted_paths)
+        or build_tag_changed
+    ):
+        steps.extend([
+            ("shard load budget (OSS)", [sys.executable, "scripts/ci_test_packages.py", "--check-budget"], {}),
+            ("shard load budget (enterprise)", [sys.executable, "scripts/ci_test_packages.py", "--tags", "enterprise", "--check-budget"], {}),
+        ])
+    return steps, notes
+
+
+def _python_files_import_yaml(file_paths: list[Path], scripts_root: Path | None) -> bool:
+    """Return True if any given Python file (or local scripts/ module it imports) imports yaml."""
+    visited: set[Path] = set()
+    queue = list(file_paths)
+    while queue:
+        path = queue.pop()
+        try:
+            resolved = path.resolve()
+        except OSError:
+            continue
+        if resolved in visited or not resolved.is_file():
+            continue
+        visited.add(resolved)
+        try:
+            tree = ast.parse(resolved.read_text(encoding="utf-8", errors="replace"), filename=str(resolved))
+        except (OSError, SyntaxError):
+            continue
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    top = alias.name.split(".", 1)[0]
+                    if top == "yaml":
+                        return True
+                    if scripts_root is not None:
+                        mod_name = alias.name.removeprefix("scripts.").split(".", 1)[0]
+                        cand = scripts_root / f"{mod_name}.py"
+                        if cand.is_file():
+                            queue.append(cand)
+            elif isinstance(node, ast.ImportFrom):
+                mod = node.module or ""
+                top = mod.split(".", 1)[0]
+                if top == "yaml":
+                    return True
+                if scripts_root is not None:
+                    if mod == "scripts":
+                        for alias in node.names:
+                            cand = scripts_root / f"{alias.name.split('.', 1)[0]}.py"
+                            if cand.is_file():
+                                queue.append(cand)
+                    elif mod:
+                        mod_name = mod.removeprefix("scripts.").split(".", 1)[0]
+                        cand = scripts_root / f"{mod_name}.py"
+                        if cand.is_file():
+                            queue.append(cand)
+    return False
+
+
+def check_required_tools(
+    steps: list[tuple[str, list[str], dict[str, str]]],
+    *,
+    repo: Path | None = None,
+) -> list[str]:
+    extra_tools: dict[str, tuple[str, ...]] = {
+        "docs check": ("rg",),
+        "config consumption policy": ("grep", "awk"),
+        "test stability policy": ("go",),
+        "test deadline scaling policy": ("go",),
+        "shard load budget (OSS)": ("go",),
+        "shard load budget (enterprise)": ("go",),
+        "Go matrix policy": ("python3",),
+        "codecov upload count policy": ("python3",),
+    }
+    pyyaml_interpreter: dict[str, str] = {
+        "Go matrix policy": "python3",
+        "codecov upload count policy": "python3",
+        "script unit tests": sys.executable,
+    }
+    needed: dict[str, list[str]] = {}
+    pyyaml_by_interp: dict[str, list[str]] = {}
+    for label, cmd, _ in steps:
+        needed.setdefault(cmd[0], []).append(label)
+        for extra in extra_tools.get(label, ()):
+            needed.setdefault(extra, []).append(label)
+        if label in pyyaml_interpreter:
+            interp = cmd[0] if label == "script unit tests" else pyyaml_interpreter[label]
+            pyyaml_by_interp.setdefault(interp, []).append(label)
+        elif label == "changed script unit tests":
+            base_dir = repo if repo is not None else Path.cwd()
+            targets = [base_dir / arg for arg in cmd[3:] if arg.endswith(".py")]
+            scripts_root = base_dir / "scripts"
+            if _python_files_import_yaml(targets, scripts_root if scripts_root.is_dir() else None):
+                pyyaml_by_interp.setdefault(cmd[0], []).append(label)
+    errors = []
+    for tool, labels in needed.items():
+        unique_labels = list(dict.fromkeys(labels))
+        if not shutil.which(tool):
+            errors.append(f"missing required tool {tool} for {', '.join(unique_labels)}")
+    for py_cmd, labels in pyyaml_by_interp.items():
+        if not shutil.which(py_cmd):
+            continue
+        try:
+            probe = subprocess.run([py_cmd, "-c", "import yaml"], capture_output=True, text=True, timeout=10)
+            if probe.returncode != 0:
+                raise ValueError("PyYAML missing")
+        except (OSError, subprocess.TimeoutExpired, ValueError):
+            unique_pyyaml = list(dict.fromkeys(labels))
+            errors.append(
+                f"missing required Python module PyYAML in {py_cmd} "
+                f"(pip install -r .github/requirements-scripts-test.txt) for {', '.join(unique_pyyaml)}"
+            )
+    return errors
 
 
 def _is_heavy_package(pkg: str) -> bool:
@@ -118,9 +531,7 @@ def _filter_packages_for_context(
     if tags:
         cmd.extend(["-tags", tags])
     cmd.extend(pkgs)
-    env = os.environ.copy()
-    if extra_env:
-        env.update(extra_env)
+    env = _clean_git_env(extra_env)
     try:
         proc = subprocess.run(cmd, cwd=repo, env=env, capture_output=True, text=True)
     except OSError:
@@ -154,10 +565,25 @@ def build_plan(
     paths: list[str],
     *,
     skip_race: bool = False,
+    added_or_deleted_paths: list[str] | None = None,
+    untracked_paths: list[str] | None = None,
+    build_tag_changed: bool | None = None,
 ) -> tuple[list[tuple[str, list[str], dict[str, str]]], list[str]]:
     """Return (steps, notes) for the given changed file list."""
     steps: list[tuple[str, list[str], dict[str, str]]] = []
     notes: list[str] = []
+
+    if build_tag_changed is None:
+        build_tag_changed = any(p.endswith(".go") for p in paths) and build_constraint_changed(repo, merge_base, paths)
+
+    policy, policy_notes = policy_steps(
+        paths,
+        added_or_deleted_paths or [],
+        untracked_paths or [],
+        build_tag_changed=build_tag_changed,
+    )
+    steps.extend(policy)
+    notes.extend(policy_notes)
 
     go_pkgs = _existing_go_packages(repo, paths)
 
@@ -271,27 +697,40 @@ def build_plan(
     return steps, notes
 
 
-def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--base", default="origin/main", help="base ref for diff calculation (default: origin/main)")
-    parser.add_argument("--repo", type=Path, default=ROOT, help="repository root")
-    parser.add_argument("--dry-run", action="store_true", help="print planned checks without running them")
-    parser.add_argument("--skip-race", action="store_true", help="skip targeted -race test runs")
-    args = parser.parse_args(argv)
-
-    repo = args.repo.resolve()
+def _run_preflight_in(
+    repo: Path,
+    base_sha: str,
+    *,
+    base_label: str,
+    dry_run: bool,
+    skip_race: bool,
+) -> int:
     try:
-        merge_base, paths = changed_files(repo, args.base)
+        merge_base, paths = changed_files(repo, base_sha)
     except (ValueError, OSError, subprocess.CalledProcessError) as exc:
         print(f"ci_preflight: {exc}", file=sys.stderr)
         return 1
 
     if not paths:
-        print(f"ci_preflight: no changes relative to {args.base} ({merge_base[:10]})")
+        print(f"ci_preflight: no changes relative to {base_label} ({merge_base[:10]})")
         return 0
 
-    steps, notes = build_plan(repo, merge_base, paths, skip_race=args.skip_race)
-    print(f"ci_preflight: {len(paths)} changed file(s) vs {args.base} ({merge_base[:10]}), {len(steps)} step(s)")
+    try:
+        added_deleted, untracked = change_details(repo, merge_base)
+        build_tag_changed = any(p.endswith(".go") for p in paths) and build_constraint_changed(repo, merge_base, paths)
+    except (OSError, subprocess.CalledProcessError) as exc:
+        print(f"ci_preflight: {exc}", file=sys.stderr)
+        return 1
+    steps, notes = build_plan(
+        repo,
+        merge_base,
+        paths,
+        skip_race=skip_race,
+        added_or_deleted_paths=added_deleted,
+        untracked_paths=untracked,
+        build_tag_changed=build_tag_changed,
+    )
+    print(f"ci_preflight: {len(paths)} changed file(s) vs {base_label} ({merge_base[:10]}), {len(steps)} step(s)")
     for label, cmd, extra_env in steps:
         env_prefix = " ".join(f"{k}={v}" for k, v in sorted(extra_env.items()))
         rendered = f"{env_prefix} {' '.join(cmd)}".strip()
@@ -299,13 +738,18 @@ def main(argv: list[str] | None = None) -> int:
     for note in notes:
         print(f"note: {note}")
 
-    if args.dry_run:
+    if dry_run:
         return 0
+
+    errors = check_required_tools(steps, repo=repo)
+    if errors:
+        for error in errors:
+            print(f"ci_preflight: {error}", file=sys.stderr)
+        return 1
 
     for label, cmd, extra_env in steps:
         print(f"\n==> {label}", flush=True)
-        env = os.environ.copy()
-        env.update(extra_env)
+        env = _clean_git_env(extra_env)
         result = subprocess.run(cmd, cwd=repo, env=env)
         if result.returncode != 0:
             print(f"ci_preflight: FAILED at step {label!r} (exit {result.returncode})", file=sys.stderr)
@@ -313,6 +757,52 @@ def main(argv: list[str] | None = None) -> int:
 
     print("\nci_preflight: all planned checks passed")
     return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--base", default=os.environ.get("PIPELOCK_PREFLIGHT_BASE") or "origin/main", help="base ref for diff calculation (default: PIPELOCK_PREFLIGHT_BASE or origin/main)")
+    parser.add_argument("--repo", type=Path, default=ROOT, help="repository root")
+    parser.add_argument("--dry-run", action="store_true", help="print planned checks without running them")
+    parser.add_argument("--skip-race", action="store_true", help="skip targeted -race test runs")
+    parser.add_argument("--pre-push", action="store_true", help="read Git pre-push ref lines from stdin and validate every distinct pushed commit tip")
+    args = parser.parse_args(argv)
+
+    repo = args.repo.resolve()
+    if args.pre_push:
+        try:
+            entries = parse_pre_push_stdin(sys.stdin.read())
+            base_sha, tips = check_pushed_refs(repo, args.base, entries)
+        except (ValueError, OSError, subprocess.CalledProcessError) as exc:
+            print(f"ci_preflight: {exc}", file=sys.stderr)
+            return 1
+        if not tips:
+            return 0
+        assert base_sha is not None
+        for tip_sha, labels in tips:
+            print(f"ci_preflight: validating pushed commit {'/'.join(labels)} ({tip_sha[:10]})")
+            try:
+                with commit_snapshot(repo, tip_sha) as snap:
+                    rc = _run_preflight_in(
+                        snap,
+                        base_sha,
+                        base_label=args.base,
+                        dry_run=args.dry_run,
+                        skip_race=args.skip_race,
+                    )
+            except (OSError, subprocess.CalledProcessError) as exc:
+                print(f"ci_preflight: failed to create snapshot for {tip_sha[:10]}: {exc}", file=sys.stderr)
+                return 1
+            if rc != 0:
+                return rc
+        return 0
+
+    try:
+        base_sha = resolve_base_commit(repo, args.base)
+    except (ValueError, OSError, subprocess.CalledProcessError) as exc:
+        print(f"ci_preflight: {exc}", file=sys.stderr)
+        return 1
+    return _run_preflight_in(repo, base_sha, base_label=args.base, dry_run=args.dry_run, skip_race=args.skip_race)
 
 
 if __name__ == "__main__":

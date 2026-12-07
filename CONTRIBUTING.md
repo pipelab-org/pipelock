@@ -8,6 +8,9 @@ Thanks for your interest in making AI agents more secure.
 - [golangci-lint](https://golangci-lint.run/welcome/install/) at the exact version pinned in [CI](.github/workflows/ci.yaml); run `make check-lint-version` to check your installation
 - Python 3 with the hash-pinned dependencies in [`.github/requirements-scripts-test.txt`](.github/requirements-scripts-test.txt), installed with `python3 -m pip install --require-hashes -r .github/requirements-scripts-test.txt` in a virtual environment
 
+- Optional: [ripgrep](https://github.com/BurntSushi/ripgrep) (`rg`) for `make docs-check`
+- Optional: [pre-commit](https://pre-commit.com/) for local Git hooks
+
 `make fmt` uses golangci-lint's bundled gofumpt formatter. You don't need a separate gofumpt installation. The linter version check uses the Python dependencies above.
 
 ## Quick Start
@@ -25,7 +28,7 @@ make build
 ## Development Workflow
 
 1. Fork the repository on GitHub
-2. Clone your fork and create a feature branch
+2. Clone your fork and create a feature branch. Add the upstream remote with `git remote add upstream https://github.com/pipelab-org/pipelock.git && git fetch upstream main`; compare against it with `--base upstream/main` or `PIPELOCK_PREFLIGHT_BASE=upstream/main`.
 3. Make changes with tests
 4. Run the pre-commit checklist (below)
 5. Open a PR against `main`
@@ -37,6 +40,15 @@ Branch naming:
 - `docs/` for documentation
 
 ### Pre-Commit Checklist
+
+Optionally install the local hooks:
+
+```bash
+pre-commit install
+make install-hooks
+```
+
+`make install-hooks` runs `scripts/install-git-hooks.sh` to install `scripts/git-pre-push.sh` (plus a fallback preflight driver in `.git/hooks/pipelock-preflight/` for pushes made from older checkouts) without overwriting an existing `pre-push` hook: if a custom or `pre-commit` hook is already present, it moves that hook to `pre-push.user` and chains stdin and arguments to it after preflight succeeds (if `pre-commit install --hook-type pre-push` was run afterward, re-running `make install-hooks` updates `pre-push.legacy` in place when `pre-push` is a delegating `pre-commit` wrapper and removes any duplicate `pre-commit` copy at `pre-push.user`; if `core.hooksPath` is set, the installer refuses to edit that directory and prints a stdin-replaying wrapper snippet to add manually). `scripts/git-pre-push.sh` runs `python3 scripts/ci_preflight.py --repo "$ROOT" --pre-push` (falling back to the installed driver if the checked-out commit predates `--pre-push`), which inspects every ref Git sends on a push against `origin/main` (or `PIPELOCK_PREFLIGHT_BASE=upstream/main` on a fork), skips remote deletes and refs already contained in the base, and validates each distinct pushed commit tip ahead of the base inside a clean temporary Git worktree snapshot (with checkout hooks disabled) so staged repairs, uncommitted edits, untracked `.go` files, and untracked `//go:embed` inputs cannot mask a broken commit (while unrelated scratch files do not block the push). `pre-commit`'s own `pre-push` stage (`pre-commit install --hook-type pre-push`) is not used for preflight; it optionally adds `go-mod-tidy` on `go.mod`/`go.sum`/`.go` changes plus push-time secret and large-file checks and works in either install order with `make install-hooks`. To reinstall `pre-commit`'s `pre-push` hook after `make install-hooks` wrapped an older `pre-commit` hook into `pre-push.user`, remove the duplicate copy (`rm -f "$(git rev-parse --git-path hooks/pre-push.user)"`) before reinstalling or re-run `make install-hooks` afterward.
 
 Before committing, run `make preflight` (or `python3 scripts/ci_preflight.py --dry-run` to inspect the planned checks) to run diff-aware OSS and enterprise `go vet`, cross-target `go vet`, scoped `golangci-lint`, targeted `-race` tests, and policy checks against `origin/main`. You can also run the individual commands directly in both build modes. How much to run depends on the package.
 

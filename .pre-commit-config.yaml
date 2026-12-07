@@ -1,7 +1,11 @@
-# Fast hygiene and file-scoped formatters run at commit. Go validation hooks
-# use the pre-push stage. Install the desired pre-commit stages explicitly;
-# project configuration alone doesn't install Git hooks. Secret and large-file
-# checks are configured for both stages.
+# Fast hygiene and file-scoped formatters run at commit. For local pre-push
+# preflight checks, run `make install-hooks` (scripts/install-git-hooks.sh),
+# which installs scripts/git-pre-push.sh without overwriting an existing
+# pre-push hook. Preflight validates every distinct pushed commit tip ahead of
+# PIPELOCK_PREFLIGHT_BASE (default origin/main) in a clean temporary worktree
+# snapshot, skips remote deletes and refs already contained in the base, and
+# chains to any preserved pre-push.user hook. Pre-commit's own pre-push stage
+# is used only for go-mod-tidy and secret/large-file checks.
 default_stages: [pre-commit]
 
 repos:
@@ -50,48 +54,18 @@ repos:
         # Secret gate also runs at the push boundary as a backstop.
         stages: [pre-commit, pre-push]
 
-  # Go: vet, build, test. Heavy checks, scoped to the pre-push gate so commits
-  # stay fast; install this stage with pre-commit to enable these checks.
+  # go mod tidy runs at push when module files or Go sources change; preflight
+  # is installed separately via `make install-hooks` so every ref in a multi-ref
+  # push is checked.
   - repo: local
     hooks:
-      - id: go-vet
-        name: go vet
-        entry: go vet ./...
-        language: system
-        pass_filenames: false
-        types: [go]
-        stages: [pre-push]
-
-      - id: go-build
-        name: go build
-        entry: go build ./...
-        language: system
-        pass_filenames: false
-        types: [go]
-        stages: [pre-push]
-
-      - id: golangci-lint
-        name: golangci-lint
-        entry: golangci-lint run --new-from-rev=HEAD~1
-        language: system
-        pass_filenames: false
-        types: [go]
-        stages: [pre-push]
-
-      - id: go-test
-        name: go test
-        entry: go test -race -count=1 ./...
-        language: system
-        pass_filenames: false
-        types: [go]
-        stages: [pre-push]
-
       - id: go-mod-tidy
         name: go mod tidy
         entry: bash -c 'go mod tidy && git diff --exit-code go.mod go.sum'
         language: system
+        files: '(^(go\.mod|go\.sum)$|\.go$)'
+        always_run: false
         pass_filenames: false
-        types: [go]
         stages: [pre-push]
 
   # Rust verifier: cargo fmt --check on sdk/verifiers/rust/.

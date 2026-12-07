@@ -157,6 +157,10 @@ vet:
 preflight:
 	python3 scripts/ci_preflight.py
 
+.PHONY: install-hooks
+install-hooks:
+	sh scripts/install-git-hooks.sh
+
 lint: check-lint-version vet
 	golangci-lint run ./...
 	./scripts/check-test-stability.sh
