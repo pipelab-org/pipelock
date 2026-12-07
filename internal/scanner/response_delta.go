@@ -386,6 +386,13 @@ func (v *responseDeltaView) longestAnchoredRun(text string, anchor responseDelta
 }
 
 func (v *responseDeltaView) matchPlanned(p *compiledPattern, text string, plan responseDeltaWidth) ([]ResponseMatch, bool) {
+	return v.matchPlannedCancel(p, text, plan, nil)
+}
+
+func (v *responseDeltaView) matchPlannedCancel(p *compiledPattern, text string, plan responseDeltaWidth, outboundErr func() error) ([]ResponseMatch, bool) {
+	if outboundErr != nil && outboundErr() != nil {
+		return nil, true
+	}
 	if len(p.requiredLiteralsAny) != 0 {
 		if !responsePatternCanMatch(p, text) {
 			return nil, true
@@ -405,7 +412,7 @@ func (v *responseDeltaView) matchPlanned(p *compiledPattern, text string, plan r
 	if !ok {
 		return nil, false
 	}
-	return v.matchRanges(p, text, ranges)
+	return v.matchRangesCancel(p, text, ranges, outboundErr)
 }
 
 func (v *responseDeltaView) plannedRanges(text string, plan responseDeltaWidth) ([]regexpWindowRange, bool) {
@@ -550,9 +557,16 @@ func (v *responseDeltaView) ranges(text string, width responseWindowWidth) ([]re
 	return responseDeltaRanges(text, v.edits, consumed+utf8.UTFMax)
 }
 
-func (*responseDeltaView) matchRanges(p *compiledPattern, text string, ranges []regexpWindowRange) ([]ResponseMatch, bool) {
+func (v *responseDeltaView) matchRanges(p *compiledPattern, text string, ranges []regexpWindowRange) ([]ResponseMatch, bool) {
+	return v.matchRangesCancel(p, text, ranges, nil)
+}
+
+func (*responseDeltaView) matchRangesCancel(p *compiledPattern, text string, ranges []regexpWindowRange, outboundErr func() error) ([]ResponseMatch, bool) {
 	var locations [][]int
 	for _, window := range ranges {
+		if outboundErr != nil && outboundErr() != nil {
+			return nil, true
+		}
 		found := p.re.FindAllStringIndex(text[window.start:window.end], -1)
 		for _, loc := range found {
 			// The only assertions whose answers could change on slicing

@@ -839,6 +839,7 @@ func (p *Proxy) handleConnect(w http.ResponseWriter, r *http.Request) {
 		if outcomeReason == nativeCapacityStopReason && !p.legacyReceiptsRequired(cfg) {
 			_ = p.emitReceipt(nativeStreamCloseReceipt(allowReceipt).NativeTerminal())
 		} else {
+			httpstream.BeginReceiptTail(r.Context())
 			p.emitOutcomeReceipt(cfg, allowReceipt, outcomeStatus, outcomeBytes, outcomeReason)
 		}
 		if aborted != nil {
@@ -2796,6 +2797,8 @@ func (p *Proxy) handleForwardHTTP(w http.ResponseWriter, r *http.Request) {
 					outcomeReason = receiptReasonSSEStreamCancelled
 				}
 			}
+			// The response is flushed, so only receipt work is left.
+			httpstream.BeginReceiptTail(r.Context())
 		}
 		if errors.Is(context.Cause(r.Context()), errAgentLicenseRevoked) {
 			outcomeReason = "license_revoked"

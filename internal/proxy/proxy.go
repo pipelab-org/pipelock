@@ -6778,6 +6778,8 @@ func (p *Proxy) handleFetch(w http.ResponseWriter, r *http.Request) {
 			if flushErr != nil && outcomeReasonClaimsDelivery(outcomeReason, verdict) {
 				delivery.err = flushErr
 			}
+			// The response is flushed, so only receipt work is left.
+			httpstream.BeginReceiptTail(r.Context())
 		}
 		if delivery.err != nil && outcomeReasonClaimsDelivery(outcomeReason, verdict) {
 			verdict = config.ActionWarn

@@ -245,6 +245,7 @@ class TestPackageSharding(unittest.TestCase):
             "example.test/pipelock/internal/proxy",
             "example.test/pipelock/internal/proxy/cache",
             "example.test/pipelock/internal/scanner",
+            "example.test/pipelock/internal/mcp",
             "example.test/pipelock/internal/mcp/http",
             "example.test/pipelock/internal/cli/runtime",
             "example.test/pipelock/internal/config",
@@ -323,8 +324,8 @@ class TestPackageSharding(unittest.TestCase):
         with patch.object(ci_test_packages, "list_packages", return_value=packages), \
              patch.object(ci_test_packages, "load_durations", return_value=trees), \
              patch.object(ci_test_packages, "load_package_durations", return_value={pkg: 100.0 for pkg in packages}), \
-             patch.object(ci_test_packages, "tree_test_names", side_effect=lambda root: list(next(
-                 tests for tree, tests in trees.items() if str(root).endswith(HEAVY_TREES[tree])))):
+             patch.object(ci_test_packages, "tree_test_names", side_effect=lambda root, scope="tree": list(next(
+                 tests for tree, tests in trees.items() if str(root).endswith(HEAVY_TREES[tree]) and scope == ci_test_packages.TREE_SCOPE.get(tree, "tree")))):
             loads = predicted_loads("")
             self.assertEqual(set(loads), set(SHARDS))
             # 20 tests of 10s: every second is charged once and buckets differ by
@@ -379,7 +380,7 @@ class TestPackageSharding(unittest.TestCase):
         package_weights = {package: budget + 100 for package in packages if package != "example.test/new"}
         package_weights["example.test/new"] = 0.0
 
-        def names_for(path: object) -> list[str]:
+        def names_for(path: object, scope: str = "tree") -> list[str]:
             return names if str(path).endswith(HEAVY_TREES[tree]) else ["TestA"]
 
         def budget_for(head: dict, base: dict, introduced: dict) -> tuple[int, str, str]:
@@ -441,7 +442,7 @@ class TestPackageSharding(unittest.TestCase):
         with patch.object(ci_test_packages, "list_packages", return_value=[]), \
              patch.object(ci_test_packages, "load_durations", return_value={tree: {"TestExisting": 10}}), \
              patch.object(ci_test_packages, "load_package_durations", return_value={}), \
-             patch.object(ci_test_packages, "tree_test_names", side_effect=lambda path:
+             patch.object(ci_test_packages, "tree_test_names", side_effect=lambda path, scope="tree":
                           names if str(path).endswith(HEAVY_TREES[tree]) else []):
             base = predicted_loads("", {"trees": {tree: {"TestNew": 0}}})
             head = predicted_loads("", {"trees": {tree: {"TestNew": SHARD_BUDGET_SECONDS + 1}}})
@@ -490,8 +491,8 @@ class TestPackageSharding(unittest.TestCase):
         with patch.object(ci_test_packages, "list_packages", return_value=[]), \
              patch.object(ci_test_packages, "load_durations", return_value=trees), \
              patch.object(ci_test_packages, "load_package_durations", return_value={}), \
-             patch.object(ci_test_packages, "tree_test_names", side_effect=lambda root: next(
-                 names for tree, names in unmeasured.items() if str(root).endswith(HEAVY_TREES[tree]))):
+             patch.object(ci_test_packages, "tree_test_names", side_effect=lambda root, scope="tree": next(
+                 names for tree, names in unmeasured.items() if str(root).endswith(HEAVY_TREES[tree]) and scope == ci_test_packages.TREE_SCOPE.get(tree, "tree"))):
             loads = predicted_loads("")
             for tree, count in TEST_SPLITS.items():
                 total = sum(loads[f"{tree}-{index}"] for index in range(count))
@@ -540,7 +541,7 @@ class TestPackageSharding(unittest.TestCase):
         durations = load_durations()
         for tree in TEST_SPLITS:
             with self.subTest(tree=tree):
-                names = set(tree_test_names(ci_test_packages.ROOT / HEAVY_TREES[tree]))
+                names = set(tree_test_names(ci_test_packages.ROOT / HEAVY_TREES[tree], ci_test_packages.TREE_SCOPE.get(tree, "tree")))
                 measured = names & set(durations.get(tree, {}))
                 # An unmeasured name is charged the median, so a stale file
                 # still balances; most names must be measured for the budget
@@ -666,7 +667,7 @@ class TestTestNameSplit(unittest.TestCase):
             "example.test/pipelock/internal/cli/runtime",
         ]
         for tree in TEST_SPLITS:
-            expected = [pkg for pkg in packages if package_in_tree(pkg, HEAVY_TREES[tree])]
+            expected = [pkg for pkg in packages if ci_test_packages.package_in_heavy_tree(pkg, tree)]
             for index in range(TEST_SPLITS[tree]):
                 with self.subTest(shard=f"{tree}-{index}"):
                     self.assertEqual(select_packages(packages, f"{tree}-{index}"), expected)
@@ -1055,7 +1056,7 @@ class TestTestNameSplit(unittest.TestCase):
         ):
             heavy_shards: set[str] = set()
             for tree, root in HEAVY_TREES.items():
-                names = tree_test_names(ci_test_packages.ROOT / root)
+                names = tree_test_names(ci_test_packages.ROOT / root, ci_test_packages.TREE_SCOPE.get(tree, "tree"))
                 self.assertTrue(names, tree)
                 count = splits.get(tree, 1)
                 shards = [tree] if count == 1 else [f"{tree}-{i}" for i in range(count)]
@@ -1265,10 +1266,51 @@ class TestTestNameSplit(unittest.TestCase):
             )
         for tree in TEST_SPLITS:
             with self.subTest(tree=tree):
-                names = tree_test_names(ci_test_packages.ROOT / HEAVY_TREES[tree])
+                names = tree_test_names(ci_test_packages.ROOT / HEAVY_TREES[tree], ci_test_packages.TREE_SCOPE.get(tree, "tree"))
                 self.assertGreater(len(names), 100)
                 selectors = self.selectors(tree, names)
                 self.assertEqual(partition_errors(names, selectors), [])
+
+class McpScopeRegressionTests(unittest.TestCase):
+    def test_package_scope_separates_root_and_descendants(self):
+        self.assertTrue(ci_test_packages.package_in_heavy_tree('github.com/x/internal/mcp', 'mcp'))
+        self.assertFalse(ci_test_packages.package_in_heavy_tree('github.com/x/internal/mcp/policy', 'mcp'))
+        self.assertTrue(ci_test_packages.package_in_heavy_tree('github.com/x/internal/mcp/policy', 'mcpsub'))
+        self.assertFalse(ci_test_packages.package_in_heavy_tree('github.com/x/internal/mcp', 'mcpsub'))
+
+    def test_scope_inventories_and_durations(self):
+        from scripts import ci_test_durations
+        root = ci_test_packages.ROOT / "internal/mcp"
+        a = set(tree_test_names(root, "root"))
+        b = set(tree_test_names(root, "descendants"))
+        self.assertEqual(a & b, {"TestExtractText_SingleTextBlock"})
+        self.assertEqual(a | b, set(tree_test_names(root)))
+        durations = load_durations()
+        for tree, names in (("mcp", a), ("mcpsub", b)):
+            self.assertLessEqual(set(durations[tree]), names)
+            self.assertIn("TestExtractText_SingleTextBlock", durations[tree])
+            for lane, count, selector in (("race", TEST_SPLITS[tree], shard_selector),
+                                           ("unit", ci_test_packages.UNIT_SPLITS[tree], ci_test_packages.unit_shard_selector)):
+                shards = [tree] if count == 1 else [f"{tree}-{i}" for i in range(count)]
+                selectors = {shard: selector(shard) for shard in shards}
+                self.assertEqual(partition_errors(list(names), selectors), [], (tree, lane))
+                self.assertTrue(all(len(value.encode()) < ci_test_packages.MAX_SELECTOR_BYTES * 0.8 for value in selectors.values()))
+        self.assertEqual(ci_test_durations.tree_for_package("example/internal/mcp"), "mcp")
+        self.assertEqual(ci_test_durations.tree_for_package("example/internal/mcp/policy"), "mcpsub")
+
+    def test_real_package_partitions(self):
+        for tags in ("", "enterprise"):
+            packages = ci_test_packages.list_packages(tags)
+            for lane in ("race", "unit"):
+                if lane == "race":
+                    shards = PACKAGE_SHARDS
+                    select = select_packages
+                else:
+                    shards = [s for s in ci_test_packages.unit_shard_names() if s in ci_test_packages.UNIT_REST_SHARDS or ci_test_packages.unit_shard_tree(s)[1] == 0]
+                    select = ci_test_packages.unit_shard_packages
+                selected = [pkg for shard in shards for pkg in select(packages, shard)]
+                self.assertCountEqual(selected, packages, (tags, lane))
+                self.assertEqual(len(selected), len(set(selected)))
 
 
 if __name__ == "__main__":

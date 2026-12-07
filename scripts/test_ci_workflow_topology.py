@@ -27,7 +27,7 @@ WORKFLOW = ROOT / ".github" / "workflows" / "ci.yaml"
 SHARDS = {
     "proxy-0", "proxy-1", "proxy-2", "proxy-3", "proxy-4", "proxy-5", "proxy-6", "proxy-7", "proxy-8",
     "scanner-0", "scanner-1", "scanner-2", "scanner-3", "scanner-4",
-    "mcp-0", "mcp-1", "mcp-2", "mcp-3", "mcp-4", "mcp-5", "mcp-6", "mcp-7",
+    "mcp-0", "mcp-1", "mcp-2", "mcp-3", "mcp-4", "mcp-5", "mcpsub-0", "mcpsub-1",
     "runtime-0", "runtime-1",
     "rest-0", "rest-1", "rest-2", "rest-3", "rest-4", "rest-5", "rest-6", "rest-7",
 }
@@ -1272,6 +1272,17 @@ test "${{ needs.test-replay-go127.result }}" = "success"
             "summary reporting step can skip and green after failed evidence",
             topology_errors(broken),
         )
+
+
+class ShardCountAndReleasePartitionTests(unittest.TestCase):
+    def test_counts_and_release_partition_trees(self):
+        from scripts.ci_test_packages import HEAVY_TREES
+        self.assertEqual(len(SHARDS), 32)
+        self.assertEqual(len(UNIT_SHARDS), 13)
+        release = (ROOT / ".github/workflows/release.yaml").read_text()
+        loop = re.search(r"for shard in ([^;]+); do", release)
+        self.assertIsNotNone(loop)
+        self.assertTrue({f"{tree}-0" for tree in HEAVY_TREES}.issubset(set(loop.group(1).split())))
 
 
 if __name__ == "__main__":

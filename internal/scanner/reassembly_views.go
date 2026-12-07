@@ -278,7 +278,7 @@ func (m *decodingMemo) reassemblyInspect(view int) bool {
 		return false
 	}
 	budget := &m.reassemblyBudget
-	*budget = assembledBudget{memo: m, used: m.assembledBytes, produced: m.reassemblyProduced, patterns: m.reassemblyPatterns, decoderOnly: !m.textualView(text), charged: m.assembledCharged, registry: m.assembledChargeRegistry}
+	*budget = assembledBudget{memo: m, used: m.assembledBytes, produced: m.reassemblyProduced, patterns: m.reassemblyPatterns, decoderOnly: !m.textualView(text), charged: m.assembledCharged, registry: m.assembledChargeRegistry, delta: m.assembledDelta}
 	skip := m.assembledSkip(view)
 	r := assembledLayer(m.reassemblyPlan, text, budget, skip)
 	// A walk stopped by cancellation has not proved this view empty, and it
@@ -300,6 +300,7 @@ func (m *decodingMemo) reassemblyInspect(view int) bool {
 	m.assembledBytes = budget.used
 	m.assembledCharged = budget.charged
 	m.assembledChargeRegistry = budget.registry
+	m.assembledDelta = budget.delta
 	if !stopped && r.incomplete {
 		m.reassemblyIncomplete = true
 		if !m.inbound {
@@ -384,6 +385,7 @@ func finishAssembled(result TextDLPResult, memos ...*decodingMemo) TextDLPResult
 		m.assembledBytes = max(m.assembledBytes, allowance.used)
 		m.assembledCharged = allowance.charged
 		m.assembledChargeRegistry = allowance.registry
+		m.assembledDelta = allowance.delta
 		m.reassemblyProduced = make(map[assembledIdentity]struct{})
 		for id, p := range m.reassemblyPlan.patterns {
 			for _, matches := range [][]TextDLPMatch{result.Matches, result.InformationalMatches} {
@@ -410,12 +412,13 @@ func finishAssembled(result TextDLPResult, memos ...*decodingMemo) TextDLPResult
 			}
 			release := m.borrowPending(view, text)
 			budget := &m.reassemblyBudget
-			*budget = assembledBudget{memo: m, used: m.assembledBytes, produced: m.reassemblyProduced, patterns: m.reassemblyPatterns, decoderOnly: !m.textualView(text), charged: m.assembledCharged, registry: m.assembledChargeRegistry}
+			*budget = assembledBudget{memo: m, used: m.assembledBytes, produced: m.reassemblyProduced, patterns: m.reassemblyPatterns, decoderOnly: !m.textualView(text), charged: m.assembledCharged, registry: m.assembledChargeRegistry, delta: m.assembledDelta}
 			more := assembledNestedHexAdmitted(m.reassemblyPlan, text, budget)
 			release()
 			m.assembledBytes = budget.used
 			m.assembledCharged = budget.charged
 			m.assembledChargeRegistry = budget.registry
+			m.assembledDelta = budget.delta
 			m.reassemblyFindings = append(m.reassemblyFindings, more.findings...)
 			if more.stopped {
 				break
@@ -439,6 +442,7 @@ func finishAssembled(result TextDLPResult, memos ...*decodingMemo) TextDLPResult
 		allowance.used = m.assembledBytes
 		allowance.charged = m.assembledCharged
 		allowance.registry = m.assembledChargeRegistry
+		allowance.delta = m.assembledDelta
 		// An inbound scan that stopped at any decoder bound (percent round,
 		// entity pass, work or candidate limit) reports the same non-enforcing
 		// partial-inspection evidence as the reassembly allowance. Outbound

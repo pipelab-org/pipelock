@@ -414,7 +414,9 @@ func visitQuotedPrintableTextRuns(source, decoded string, yield func(string, enc
 		if trimmed == source[bounds.start:bounds.end] {
 			return true
 		}
-		return yield(trimmed, bounds)
+		// Detach the recovered run from decoded's parent-sized buffer so
+		// retaining a short run as a flat view or dedup key cannot pin it.
+		return yield(strings.Clone(trimmed), bounds)
 	}
 	start, offset, nextRune, sourceStart := 0, 0, 0, 0
 	transformed := false
@@ -807,7 +809,11 @@ func decodeQuotedPrintable(s string, withRanges bool) (string, []encodingSourceR
 		}
 		i = end
 	}
-	return out.String(), ranges
+	result := out.String()
+	if out.Len()*2 < out.Cap() {
+		result = strings.Clone(result)
+	}
+	return result, ranges
 }
 
 func mapTextEncodingViewSources(set responseMatchSet, source string, view textEncodingView) responseMatchSet {
