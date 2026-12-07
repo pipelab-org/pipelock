@@ -96,6 +96,8 @@ def commit_snapshot(repo: Path, commit_sha: str):
                 repo,
                 "-c",
                 f"core.hooksPath={no_hooks}",
+                "-c",
+                "core.sparseCheckout=false",
                 "worktree",
                 "add",
                 "--detach",
