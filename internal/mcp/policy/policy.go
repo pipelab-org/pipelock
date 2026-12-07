@@ -2048,13 +2048,21 @@ const (
 	persistencePathPattern  = `/etc/crontab\b|/etc/cron\.(?:d|daily|hourly|weekly|monthly)/|/var/spool/cron/|/etc/init\.d/|/etc/systemd/|/lib/systemd/|/usr/lib/systemd/|\.config/systemd/user/|/Library/Launch(?:Daemons|Agents)/`
 	shellProfilePathPattern = `(?:^|[\\/])\.(?:bashrc|bash_profile|profile|zshrc|zprofile|zshenv|bash_logout)\b|/etc/profile\b`
 
+	// agentControlCleanSuffix is a trailing separator or dot segment that
+	// path.Clean and filepath.Clean drop, so ".envrc/" and ".envrc/." name
+	// ".envrc". Profile rules already treat that slash as a boundary. A longer
+	// suffix (".bak", "/notes") is a different file and must not match.
+	agentControlCleanSuffix = `/(?:\.?/)*\.?`
+	// agentControlFileEnd closes a control file name: end of the value, a
+	// shell separator, or agentControlCleanSuffix at the end of the value.
+	agentControlFileEnd = `(?:$|[\s\x22\x27;|&<>]|` + agentControlCleanSuffix + `$)`
 	// agentControlPathBody and agentControlPathPattern name agent control files
 	// and directories inside file-tool arguments (copy, delete, metadata and link
 	// rules). agentControlFilePathPattern matches one whole path for the file
 	// write rule.
-	agentControlPathBody        = `(?:\.claude/(?:settings(?:\.local)?\.json(?:$|[\s\x22\x27;|&<>])|hooks(?:/|$|[\s\x22\x27;|&<>]))|\.mcp\.json(?:$|[\s\x22\x27;|&<>])|\.cursor/mcp\.json(?:$|[\s\x22\x27;|&<>])|\.gemini/settings\.json(?:$|[\s\x22\x27;|&<>])|\.codex/config\.toml(?:$|[\s\x22\x27;|&<>])|\.config/opencode(?:/|$|[\s\x22\x27;|&<>])|\.envrc(?:$|[\s\x22\x27;|&<>])|\.git/hooks(?:/|$|[\s\x22\x27;|&<>]))`
+	agentControlPathBody        = `(?:\.claude/(?:settings(?:\.local)?\.json(?:` + agentControlFileEnd + `)|hooks(?:/|$|[\s\x22\x27;|&<>]))|\.mcp\.json(?:` + agentControlFileEnd + `)|\.cursor/mcp\.json(?:` + agentControlFileEnd + `)|\.gemini/settings\.json(?:` + agentControlFileEnd + `)|\.codex/config\.toml(?:` + agentControlFileEnd + `)|\.config/opencode(?:/|$|[\s\x22\x27;|&<>])|\.envrc(?:` + agentControlFileEnd + `)|\.git/hooks(?:/|$|[\s\x22\x27;|&<>]))`
 	agentControlPathPattern     = `(?:^|[\s/])` + agentControlPathBody
-	agentControlFilePathPattern = `(?:^|[\\/])(?:\.claude/(?:settings(?:\.local)?\.json|hooks(?:/(?s:.*))?)|\.mcp\.json|\.cursor/mcp\.json|\.gemini/settings\.json|\.codex/config\.toml|\.config/opencode(?:/(?s:.*))?|\.envrc|\.git/hooks(?:/(?s:.*))?)$`
+	agentControlFilePathPattern = `(?:^|[\\/])(?:\.claude/(?:settings(?:\.local)?\.json|hooks(?:/(?s:.*))?)|\.mcp\.json|\.cursor/mcp\.json|\.gemini/settings\.json|\.codex/config\.toml|\.config/opencode(?:/(?s:.*))?|\.envrc|\.git/hooks(?:/(?s:.*))?)(?:` + agentControlCleanSuffix + `)?$`
 
 	// The audit namespaces are matched as path segments anywhere in the value,
 	// not only at an absolute-path start. A start anchor treated `//var/log/x`,

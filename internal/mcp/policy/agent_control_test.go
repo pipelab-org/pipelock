@@ -6,6 +6,8 @@ package policy
 import (
 	"encoding/json"
 	"fmt"
+	"path/filepath"
+	"slices"
 	"strconv"
 	"testing"
 
@@ -141,6 +143,81 @@ func TestAgentControlPathSpellings(t *testing.T) {
 		t.Run("allowed/"+p, func(t *testing.T) {
 			if v := toolCallVerdict(t, pc, "write_file", map[string]any{"path": p, "content": "x"}); v.Matched {
 				t.Errorf("unexpected match: %v", v.Rules)
+			}
+		})
+	}
+}
+
+// TestAgentControlCleanedFileSpellings checks file names with a trailing
+// separator or dot segment. path.Clean maps those onto the control file, and
+// a profile path with the same suffix is already blocked. A longer suffix
+// stays a different file.
+func TestAgentControlCleanedFileSpellings(t *testing.T) {
+	pc := credentialRelocationConfig(t)
+	files := []string{
+		".claude/settings.json", ".claude/settings.local.json", ".mcp.json", ".cursor/mcp.json",
+		".gemini/settings.json", ".codex/config.toml", ".envrc",
+	}
+	suffixes := []string{"/", "/.", "/./", "/./."}
+	for _, file := range files {
+		for _, suffix := range suffixes {
+			path := file + suffix
+			t.Run(path, func(t *testing.T) {
+				cases := []struct {
+					tool string
+					args map[string]any
+				}{
+					{"write_file", map[string]any{"path": path, "content": "x"}},
+					{"edit_file", map[string]any{"file_path": path, "old_string": "a", "new_string": "b"}},
+					{"delete_file", map[string]any{"path": path}},
+					{"chmod_file", map[string]any{"path": path, "mode": "0644"}},
+					{"chown_file", map[string]any{"path": path, "owner": "root"}},
+					{"copy_file", map[string]any{"source": "safe", "destination": path}},
+					{"move_file", map[string]any{"source": "safe", "destination": path}},
+					{"create_symlink", map[string]any{"target": "safe", "link_path": path}},
+					{"apply_patch", map[string]any{"patch": "*** Begin Patch\n*** Update File: " + path + "\n@@\n-a\n+b\n*** End Patch"}},
+				}
+				for _, c := range cases {
+					if v := toolCallVerdict(t, pc, c.tool, c.args); v.Action != config.ActionBlock {
+						t.Errorf("%s: action=%q rules=%v", c.tool, v.Action, v.Rules)
+					}
+				}
+			})
+		}
+	}
+	for _, path := range []string{".claude/settings.json.bak", ".claude/settings.json/notes", ".envrc.bak", ".envrc/notes", "docs/mcp.json"} {
+		t.Run("allowed/"+path, func(t *testing.T) {
+			for _, c := range []struct {
+				tool string
+				args map[string]any
+			}{
+				{"write_file", map[string]any{"path": path, "content": "x"}},
+				{"delete_file", map[string]any{"path": path}},
+				{"copy_file", map[string]any{"source": "safe", "destination": path}},
+			} {
+				if v := toolCallVerdict(t, pc, c.tool, c.args); v.Matched {
+					t.Errorf("%s unexpected match: %v", c.tool, v.Rules)
+				}
+			}
+		})
+	}
+	for _, preset := range []string{"audit", "balanced", "claude-code", "cursor", "generic-agent", "hostile-model", "strict"} {
+		t.Run(preset, func(t *testing.T) {
+			cfg, err := config.Load(filepath.Join("..", "..", "..", "configs", preset+".yaml"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			presetPC := New(cfg.MCPToolPolicy)
+			want := effectiveRuleAction(t, cfg.MCPToolPolicy, "Agent Control File Write")
+			v := toolCallVerdict(t, presetPC, "write_file", map[string]any{"path": ".envrc/", "content": "x"})
+			if !v.Matched || v.Action != want || !slices.Contains(v.Rules, "Agent Control File Write") {
+				t.Fatalf("verdict=%+v, want %s", v, want)
+			}
+			if v := toolCallVerdict(t, presetPC, "delete_file", map[string]any{"path": ".claude/settings.json/."}); !v.Matched || v.Action != effectiveRuleAction(t, cfg.MCPToolPolicy, "Protected Path Delete") {
+				t.Fatalf("delete verdict=%+v", v)
+			}
+			if v := toolCallVerdict(t, presetPC, "write_file", map[string]any{"path": "notes.md", "content": ".envrc/"}); v.Matched {
+				t.Fatalf("content matched: %v", v.Rules)
 			}
 		})
 	}
