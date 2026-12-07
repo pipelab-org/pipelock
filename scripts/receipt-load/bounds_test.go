@@ -388,9 +388,8 @@ func TestBundleActivitySurvivesMalformedRecord(t *testing.T) {
 	}
 }
 
+// Serial: sets restartAfter > 0 and rebinds its proxyAddr without concurrent freePort calls.
 func TestRealAuditGapPathDoesNotFailIntegrity(t *testing.T) {
-	t.Parallel()
-	limitRealProxy(t)
 	bin := realPipelock(t)
 	for _, mode := range []string{modeOff, modeBest, modeRequired} {
 		t.Run(mode, func(t *testing.T) {
