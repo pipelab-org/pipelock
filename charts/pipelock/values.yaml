@@ -53,10 +53,11 @@ service:
 # Minimum memory limit for a proxy writing required receipts. At 128 MiB it was
 # OOM-killed within its first requests, losing receipts. In enforced-limit load
 # tests at 200m CPU, small-body traffic peaked at 135-161 MiB (1-16 clients,
-# one chain) and 180-194 MiB (64 clients or 8 chains). 256Mi is a baseline, not
-# a proven bound; raise it for heavier concurrency, multiple receipt chains,
-# large request or response bodies, TLS interception, MCP, or extra rule
-# bundles.
+# one chain) and 180-194 MiB (64 clients or 8 chains). Large bodies cost far
+# more: one 9 MiB fetch peaked at 219 MiB and each further concurrent one added
+# about 130-150 MiB. 256Mi is a baseline, not a proven bound; raise it for
+# concurrent large bodies, heavier concurrency, multiple receipt chains, TLS
+# interception, MCP, or extra rule bundles.
 resources:
   requests:
     cpu: 25m
