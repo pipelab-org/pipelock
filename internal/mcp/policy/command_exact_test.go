@@ -410,3 +410,48 @@ func TestCommandWriteTargetsLazyDirectoryChange(t *testing.T) {
 	// even after a further cd to a relative name.
 	assertShellIncompleteCommandRule(t, pc, `cd "$(pwd)" && cd .claude && echo x > settings.json`)
 }
+
+// TestCommandWriteTargetsUnprovenWriteOptions checks a word that is not exact
+// and can be the option under which a utility writes. Bash expands the
+// default or the assigned value into that option; the source spelling is not
+// the file written, so a clean reading would miss it.
+func TestCommandWriteTargetsUnprovenWriteOptions(t *testing.T) {
+	pc := credentialRelocationConfig(t)
+	pc.IncompleteAction = config.ActionBlock
+	for _, cmd := range []string{
+		`git diff --output=$OUT`,
+		`git diff --output="$OUT"`,
+		`git diff --output "dir/$OUT"`,
+		`git diff --output=${OUT:-.envrc}`,
+		`OUT=$(printf %s .envrc); git diff --output="$OUT"`,
+		`git diff ${O:---output=.envrc}`,
+		`git diff "${O:---output=.envrc}"`,
+		`find . ${A:--delete}`,
+		`find . "${A:--delete}"`,
+		`sort ${O:--o.envrc} payload`,
+		`sort "${O:--o.envrc}" payload`,
+		`tar ${O:-xf} a.tar`,
+		`tar "${O:-xf}" a.tar`,
+		`curl ${O:--o.envrc} https://example.com/x`,
+		`curl "${O:--o}" .envrc https://example.com/x`,
+		`less ${O:--o.envrc} payload`,
+		`history ${H:--w}`,
+		`git -c ${K:-core.hooksPath=/tmp/h} status`,
+		`git -c ${K}`,
+	} {
+		t.Run("incomplete/"+cmd, func(t *testing.T) { assertShellIncompleteCommandRule(t, pc, cmd) })
+	}
+	for _, cmd := range []string{
+		`git diff "$FILE"`,
+		`git -c user.name="$NAME" status`,
+		`git -c core.pager=cat status`,
+		`git -c alias.a=push ls-files`,
+		`find . -name "$PAT"`,
+		`sort "$FILE" payload`,
+		`curl -H "Authorization: Bearer $(gh auth token)" https://api.github.com/user`,
+		`find . -name "$(cat pattern)"`,
+		`git log "origin/main..$(git rev-parse HEAD)"`,
+	} {
+		t.Run("clean/"+cmd, func(t *testing.T) { assertShellUnmatched(t, pc, cmd) })
+	}
+}

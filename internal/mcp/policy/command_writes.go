@@ -187,12 +187,20 @@ func cwAnyInexact(words []cwWordVal) bool {
 	return false
 }
 
-// cwMayBeOption reports an opaque word bash may expand into an option, or
-// into several words: one it splits, or one whose first character comes
-// from the expansion or is a dash. A word that starts with literal text
-// other than a dash and is not split is one word that is not an option.
+// cwMayBeOption reports a word bash may expand into an option, or into
+// several words: one it splits, or one whose first character comes from
+// the expansion or is a dash. A word that starts with literal text other
+// than a dash and is not split is one word that is not an option.
 func cwMayBeOption(wv cwWordVal) bool {
 	return wv.split || wv.val == "" || wv.val[0] == '-' || strings.IndexByte("$`<>", wv.val[0]) >= 0
+}
+
+// cwUnprovenWriterWord reports a word that is not exact and may be the
+// option under which a utility writes (sort -o, find -delete, tar xf,
+// curl -o, git diff --output). A quoted word that starts with literal
+// text other than a dash cannot be that option.
+func cwUnprovenWriterWord(wv cwWordVal) bool {
+	return wv.inexact && cwMayBeOption(wv)
 }
 
 // cwDynamicValue reports that value, read from the words' text, comes from a
@@ -654,16 +662,17 @@ func (w *cwWalker) recordDynamicWrite(wv cwWordVal) {
 }
 
 // markWriterArgs reads the dynamic words of a command that writes only
-// through an option (sort -o, less -o, perl -i). When it does write (strict),
-// every word that is not exact may be a destination. Otherwise a computed word
-// may still be that option or its value; other words keep their reading as
-// possible targets.
+// through an option (sort -o, less -o, perl -i, tar extraction). When it
+// does write (strict), every word that is not exact may be a destination.
+// Otherwise a word that is not exact and may itself be that option is an
+// incomplete check; a computed word is too. Other words keep their reading
+// as possible targets.
 func (w *cwWalker) markWriterArgs(argVals []cwWordVal, strict bool) {
 	for _, a := range argVals {
 		if !a.dynamic || a.procSubst {
 			continue
 		}
-		if strict || a.opaque {
+		if strict || a.opaque || cwUnprovenWriterWord(a) {
 			w.recordDynamicWrite(a)
 		} else {
 			w.recordDynamicWord(a)
@@ -671,11 +680,11 @@ func (w *cwWalker) markWriterArgs(argVals []cwWordVal, strict bool) {
 	}
 }
 
-// markOpaqueOptionWords is markOpaqueArgs for words that may be an option
-// (see cwMayBeOption): a command whose operands it only reads.
+// markOpaqueOptionWords reads words that may be an option (see cwMayBeOption)
+// on a command whose operands it only reads, such as git diff --output.
 func (w *cwWalker) markOpaqueOptionWords(argVals []cwWordVal) {
 	for _, a := range argVals {
-		if a.opaque && cwMayBeOption(a) {
+		if (a.opaque || cwUnprovenWriterWord(a)) && cwMayBeOption(a) {
 			w.recordDynamicWrite(a)
 		}
 	}
@@ -2115,7 +2124,7 @@ var findValuePredicates = map[string]bool{
 // files find visits.
 func (w *cwWalker) findOpaqueArgs(argVals []cwWordVal) {
 	for i, a := range argVals {
-		if !a.opaque {
+		if !a.opaque && !cwUnprovenWriterWord(a) {
 			continue
 		}
 		if i > 0 && !a.split && findValuePredicates[argVals[i-1].val] && !argVals[i-1].dynamic {
@@ -4005,6 +4014,10 @@ func (w *cwWalker) markDynamicDownloadArgs(argVals []cwWordVal, t cwOptionTable)
 			w.unseen()
 		case av.opaque && (av.split || role[i] == roleOperand && cwMayBeOption(av)):
 			w.unseen()
+		case cwUnprovenWriterWord(av) && (role[i] != roleSafe || av.split):
+			// A word that is not exact may be -o/--output, unless it is the
+			// single quoted value of an option that does not write.
+			w.unseen()
 		}
 	}
 }
@@ -4354,29 +4367,17 @@ func (w *cwWalker) gitWords(wordVals []cwWordVal, depth int) {
 				w.cwd = joinDir(w.cwd, a[2:])
 			}
 		case (a == "-c" || a == "--config-env") && i+1 < len(args):
-			kv := args[i+1]
-			if w.handleGitConfigOverride(kv, depth) || argVals[i+1].opaque {
-				// An opaque setting may run a command (core.pager,
-				// alias.*) the text does not show.
+			if w.noteGitConfigAssignment(args[i+1], argVals[i+1], depth) {
 				dangerousConfig = true
-			}
-			if argVals[i+1].opaque {
-				w.unseen()
 			}
 			i++
 		case strings.HasPrefix(a, "-c") && len(a) > 2:
-			if w.handleGitConfigOverride(a[2:], depth) || argVals[i].opaque {
+			if w.noteGitConfigAssignment(a[2:], argVals[i], depth) {
 				dangerousConfig = true
-			}
-			if argVals[i].opaque {
-				w.unseen()
 			}
 		case strings.HasPrefix(a, "--config-env="):
-			if w.handleGitConfigOverride(strings.TrimPrefix(a, "--config-env="), depth) || argVals[i].opaque {
+			if w.noteGitConfigAssignment(strings.TrimPrefix(a, "--config-env="), argVals[i], depth) {
 				dangerousConfig = true
-			}
-			if argVals[i].opaque {
-				w.unseen()
 			}
 		case (a == "--git-dir" || a == "--work-tree" || a == "--namespace" || a == "--super-prefix" || a == "--attr-source") && i+1 < len(args):
 			i++
@@ -4447,9 +4448,12 @@ sub:
 		for _, o := range opts {
 			if o.name == "output" {
 				w.write(o.value)
+				if cwInexactValue(restVals, o.value) {
+					w.unseen()
+				}
 			}
 		}
-		// An opaque word may be --output or its value.
+		// A word that is not exact may be --output or its value.
 		w.markOpaqueOptionWords(restVals)
 	case "archive":
 		opts, _ := readOptions(rest, "o", []string{"output", "format", "prefix", "remote", "exec"})
@@ -4494,6 +4498,22 @@ sub:
 		// binaries on PATH) are never treated as harmless.
 		w.unknownWords(restVals)
 	}
+}
+
+// noteGitConfigAssignment reads one git -c or --config-env setting. A key
+// the text does not show may be core.hooksPath or a key Git runs as a
+// command, so that setting is incomplete. A literal key keeps its existing
+// reading: Git Hook Bypass matches a literal core.hooksPath, and a literal
+// command key is walked from its value.
+func (w *cwWalker) noteGitConfigAssignment(kv string, word cwWordVal, depth int) (dangerous bool) {
+	if word.opaque {
+		w.unseen()
+	}
+	key, _, hasEq := strings.Cut(kv, "=")
+	if (!hasEq || key == "" || strings.ContainsAny(key, "$`([{*")) && word.inexact {
+		w.unseen()
+	}
+	return w.handleGitConfigOverride(kv, depth) || word.opaque
 }
 
 func (w *cwWalker) handleGitConfigOverride(kv string, depth int) bool {
