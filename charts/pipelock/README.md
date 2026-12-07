@@ -185,6 +185,19 @@ Enterprise modes require `networkPolicy.enabled=true`. Use `networkPolicy.ingres
 
 `podMonitor.enabled` is supported for proxy and Conductor modes. The standalone fleet-sink server exposes `/health` but not a Prometheus metrics endpoint, so the chart rejects `podMonitor.enabled=true` in `mode: fleetSink`.
 
+### Resources and memory
+
+| Key | Default | Description |
+|---|---|---|
+| `resources.requests.cpu` | `25m` | CPU the scheduler reserves per replica |
+| `resources.requests.memory` | `160Mi` | Memory the scheduler reserves per replica |
+| `resources.limits.cpu` | `200m` | CPU cap per replica |
+| `resources.limits.memory` | `256Mi` | Memory cap per replica; the container is OOM-killed above it |
+
+These defaults come from enforced-limit load tests with receipts required and small requests. Working memory was a median 133-147 MiB at 1-4 clients, so each replica reserves 160Mi; three replicas reserve 480Mi of node memory. Peaks reached 194 MiB at 64 clients. At a 128 MiB limit the proxy was OOM-killed within its first requests and lost receipts.
+
+**256Mi does not cover concurrent large bodies.** One 9 MiB response peaked at 219 MiB, and each further concurrent one added about 130-150 MiB, so two near-cap responses in flight (the default `fetch_proxy.max_response_mb` is 10) can pass 256Mi and get the pod OOM-killed, losing receipts. If agents fetch large responses in parallel, raise `resources.limits.memory` to roughly 100 MiB plus 150 MiB per concurrent large response, or lower `pipelock.fetch_proxy.max_response_mb`. See [Deployment sizing](../../docs/performance.md#deployment-sizing).
+
 ### High availability
 
 | Key | Default | Description |

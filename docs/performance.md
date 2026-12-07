@@ -214,16 +214,34 @@ Response scanning is the most CPU-intensive path. At high throughput with large 
 
 ## Deployment Sizing
 
-The recommendations below are older rules of thumb. The v3.6.0 scanner/MCP benchmark run didn't measure deployment-level request mixes or memory use.
+### Memory with receipts on
+
+These figures come from enforced-limit load tests with required receipts, default detection, and one receipt chain: a proxy limited by its container cgroup (swap off) on a Ryzen 7 5800 host, driven with small forward HTTP requests. Memory includes the Go runtime, receipt content scanning, and page cache charged to the container.
+
+| Situation | Measured memory |
+|---|---|
+| Startup, before traffic | 60-100 MiB |
+| 1 client, working memory | median 133 MiB, p90 139 MiB |
+| 4 clients, working memory | median 147 MiB, p90 154 MiB |
+| Peak, 1-16 clients | 135-177 MiB |
+| Peak, 64 clients or 8 chains | 180-196 MiB |
+| One 9 MiB response in flight | peak 219 MiB |
+| Each further concurrent 9 MiB response | about +130-150 MiB |
+
+- Use at least a 256Mi limit and a 160Mi request for a receipt-writing proxy. At 128 MiB it was OOM-killed within its first requests and lost receipts.
+- 256Mi does not cover concurrent large bodies. Size the limit at roughly 100 MiB plus 150 MiB per large response you expect in flight at once, or lower `fetch_proxy.max_response_mb`. An OOM kill drops in-flight requests and leaves the receipt group unsealed.
+- With receipts off, the same 16-client load peaked at 116 MiB.
+
+### CPU
+
+The rows below are older rules of thumb for CPU only; they predate receipt content scanning, which is now most of the per-request cost when receipts are required. With required receipts on two CPUs, the measured load above sustained about 3.5-5 requests per second, with 0.3 seconds median added latency for a single client.
 
 | Deployment | Expected load | CPU recommendation |
 |------------|--------------|-------------------|
 | Single developer (local proxy) | 1-10 req/sec | Any (negligible overhead) |
-| Team sidecar (per-agent) | 10-100 req/sec | 0.1 CPU, 64MB RAM |
-| Shared proxy (small org) | 100-1,000 req/sec | 0.5 CPU, 128MB RAM |
-| Platform deployment | 10,000+ req/sec | 2+ CPU, 256MB RAM |
-
-Memory usage is dominated by the DLP regex compilation (~40MB RSS at idle with default patterns) and scales linearly with concurrent connections, not pattern count.
+| Team sidecar (per-agent) | 10-100 req/sec | 0.1 CPU |
+| Shared proxy (small org) | 100-1,000 req/sec | 0.5 CPU |
+| Platform deployment | 10,000+ req/sec | 2+ CPU |
 
 ### Binary size
 
