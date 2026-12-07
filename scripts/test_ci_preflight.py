@@ -269,9 +269,15 @@ class PreflightPlanTest(unittest.TestCase):
             scratch.unlink()
 
             # 4. Deleting a remote branch and pushing against a fork base (PIPELOCK_PREFLIGHT_BASE=upstream/main)
-            # both work cleanly.
+            # both work cleanly. Remove the local origin/main tracking ref first so the fork push genuinely
+            # depends on PIPELOCK_PREFLIGHT_BASE rather than falling back to origin/main.
             delete_ok = git_push(":branch-good-2")
             self.assertEqual(delete_ok.returncode, 0, delete_ok.stdout + delete_ok.stderr)
+            self.assertNotIn("refs/heads/branch-good-2", remote_refs())
+            self._git("update-ref", "-d", "refs/remotes/origin/main")
+            fork_without_override = git_push("branch-good-2")
+            self.assertNotEqual(fork_without_override.returncode, 0, fork_without_override.stdout + fork_without_override.stderr)
+            self.assertIn("cannot resolve base 'origin/main'", fork_without_override.stderr)
             self.assertNotIn("refs/heads/branch-good-2", remote_refs())
             fork_ok = git_push("branch-good-2", PIPELOCK_PREFLIGHT_BASE="upstream/main")
             self.assertEqual(fork_ok.returncode, 0, fork_ok.stdout + fork_ok.stderr)
@@ -980,6 +986,39 @@ class PreflightPlanTest(unittest.TestCase):
         self.assertEqual(ci_preflight._go_build_header("// +build enterprise\n/* license */\n\npackage small\n"), ())
         self.assertEqual(ci_preflight._go_build_header("/* license */\n\n// +build enterprise\n\npackage small\n"), ())
         self.assertEqual(ci_preflight._go_build_header("//go:build enterprise\n/* license */\npackage small\n"), ("//go:build enterprise",))
+
+        # Go's go/build treats Unicode whitespace (including NBSP U+00A0) as valid
+        # build-directive whitespace. Verify both real `go list` inventory and preflight planning.
+        (self.repo / "go.mod").write_text("module example.invalid/ws\n\ngo 1.26.0\n", encoding="utf-8")
+        go_file.write_text("package small\n", encoding="utf-8")
+        self._git("add", "go.mod", "internal/small/a.go")
+        self._git("commit", "-m", "plain small package for unicode build-tag check")
+        nbsp_base = self._git("rev-parse", "HEAD").strip()
+        go_file.write_text("//go:build\u00a0enterprise\n\npackage small\n", encoding="utf-8")
+        if shutil.which("go"):
+            oss_list = subprocess.run(
+                ["go", "list", "./internal/small"],
+                cwd=self.repo,
+                capture_output=True,
+                text=True,
+                env=self._clean_env(),
+            )
+            self.assertNotEqual(oss_list.returncode, 0)
+            self.assertIn("build constraints exclude", oss_list.stderr)
+            ent_list = subprocess.run(
+                ["go", "list", "-tags", "enterprise", "./internal/small"],
+                cwd=self.repo,
+                capture_output=True,
+                text=True,
+                env=self._clean_env(),
+            )
+            self.assertEqual(ent_list.returncode, 0, ent_list.stderr)
+        merge_base, paths = ci_preflight.changed_files(self.repo, nbsp_base)
+        steps, _ = ci_preflight.build_plan(self.repo, merge_base, paths)
+        labels = {label for label, _, _ in steps}
+        self.assertTrue({"shard load budget (OSS)", "shard load budget (enterprise)"} <= labels)
+        self.assertEqual(ci_preflight._go_build_header("//go:build\u00a0enterprise\n\npackage small\n"), ("//go:build\u00a0enterprise",))
+        self.assertEqual(ci_preflight._go_build_header("//\u00a0+build\u00a0enterprise\n\u00a0\npackage small\n"), ("//\u00a0+build\u00a0enterprise",))
 
     def test_untracked_warnings_and_index(self) -> None:
         (self.repo / "configs").mkdir()

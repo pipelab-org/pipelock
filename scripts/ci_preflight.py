@@ -35,8 +35,8 @@ CROSS_TARGETS: tuple[tuple[str, str], ...] = (
 
 SOURCE_EXTENSIONS = frozenset({".go", ".py", ".sh", ".rs", ".ts", ".js"})
 MODULE_FILES = frozenset({"go.mod", "go.sum", "go.work"})
-GO_BUILD_LINE_RE = re.compile(r"^[ \t]*//go:build(?:[ \t]|$)")
-PLUS_BUILD_LINE_RE = re.compile(r"^[ \t]*//[ \t]*\+build(?:[ \t]|$)")
+GO_BUILD_LINE_RE = re.compile(r"^\s*//go:build(?:\s|$)")
+PLUS_BUILD_LINE_RE = re.compile(r"^\s*//\s*\+build(?:\s|$)")
 GIT_REPO_ENV_VARS = (
     "GIT_DIR",
     "GIT_WORK_TREE",
@@ -272,8 +272,8 @@ def _go_build_header(text: str) -> tuple[str, ...]:
     pending_plus: list[str] = []
     in_plus_build_region = True
     in_block_comment = False
-    for raw in text.lstrip("\ufeff").splitlines():
-        line = raw
+    for raw in text.lstrip("\ufeff").split("\n"):
+        line = raw.rstrip("\r")
         if in_block_comment:
             end = line.find("*/")
             if end == -1:
@@ -281,7 +281,7 @@ def _go_build_header(text: str) -> tuple[str, ...]:
             line = line[end + 2 :]
             in_block_comment = False
         while True:
-            stripped = line.lstrip(" \t")
+            stripped = line.lstrip()
             if not stripped:
                 if pending_plus:
                     active.extend(pending_plus)
