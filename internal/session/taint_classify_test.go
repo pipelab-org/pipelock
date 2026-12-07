@@ -233,9 +233,10 @@ func TestClassifyPathSensitivity_LeadingGlobMatchesLexicalPath(t *testing.T) {
 	}
 }
 
-// TestClassifyPathSensitivity_NonLeadingPatternsStayExact locks globs that do
-// not start with "*/": any-depth matching and lexical cleaning must not apply.
-func TestClassifyPathSensitivity_NonLeadingPatternsStayExact(t *testing.T) {
+// TestClassifyPathSensitivity_NonLeadingPatternsStayAnchored locks globs that
+// do not start with "*/": any-depth matching must not apply, while lexical
+// spellings of the same file still match.
+func TestClassifyPathSensitivity_NonLeadingPatternsStayAnchored(t *testing.T) {
 	t.Parallel()
 
 	tests := []struct {
@@ -245,7 +246,11 @@ func TestClassifyPathSensitivity_NonLeadingPatternsStayExact(t *testing.T) {
 		want    session.ActionSensitivity
 	}{
 		{name: "exact auth file", path: "auth/login.go", pattern: "auth/*", want: session.SensitivityProtected},
-		{name: "exact auth file with dot segment stays unmatched", path: "auth/./login.go", pattern: "auth/*", want: session.SensitivityNormal},
+		{name: "exact auth file with dot segment", path: "auth/./login.go", pattern: "auth/*", want: session.SensitivityProtected},
+		{name: "anchored duplicate slash", path: "internal//auth/login.go", pattern: "internal/auth/*", want: session.SensitivityProtected},
+		{name: "anchored dotdot returns to auth", path: "internal/x/../auth/login.go", pattern: "internal/auth/*", want: session.SensitivityProtected},
+		{name: "anchored dotdot leaves auth", path: "internal/auth/../app.go", pattern: "internal/auth/*", want: session.SensitivityNormal},
+		{name: "absolute anchored dot segment", path: "/etc/./shadow", pattern: "/etc/*", want: session.SensitivityProtected},
 		{name: "deeper than auth star", path: "/work/src/auth/login.go", pattern: "auth/*", want: session.SensitivityNormal},
 		{name: "anchored internal auth", path: "internal/auth/login.go", pattern: "internal/auth/*", want: session.SensitivityProtected},
 		{name: "internal auth not any depth", path: "pkg/internal/auth/login.go", pattern: "internal/auth/*", want: session.SensitivityNormal},
@@ -260,6 +265,35 @@ func TestClassifyPathSensitivity_NonLeadingPatternsStayExact(t *testing.T) {
 				t.Fatalf("ClassifyPathSensitivity(%q, %q) = %v, want %v", tt.path, tt.pattern, got, tt.want)
 			}
 		})
+	}
+}
+
+// TestClassifyHTTPAction_ProtectedURLPathKeepsWriteDecision pins how the
+// default globs apply to HTTP request paths: a write to a protected-looking path
+// gets the same balanced decision as any other write, and a bodyless read stays
+// a read.
+func TestClassifyHTTPAction_ProtectedURLPathKeepsWriteDecision(t *testing.T) {
+	t.Parallel()
+
+	defaults := config.Defaults().Taint
+	pm := session.PolicyMatrix{Profile: config.ModeBalanced}
+	decide := func(method, urlPath string, body bool, level session.TaintLevel) (session.ActionClassification, session.PolicyDecisionResult) {
+		c := session.ClassifyHTTPActionWithOptions(method, urlPath, defaults.ProtectedPaths, defaults.ElevatedPaths, session.ClassificationOptions{RequestBody: body})
+		return c, pm.EvaluateWithOptions(level, c.Class, c.Sensitivity, session.AuthorityUserBroad, session.PolicyEvaluateOptions{ClassificationConfident: c.Confident})
+	}
+	for _, level := range []session.TaintLevel{session.TaintExternalUntrusted, session.TaintExternalHostile} {
+		protC, prot := decide("POST", "/v2/auth/token", true, level)
+		_, plain := decide("POST", "/v2/items", true, level)
+		if protC.Class != session.ActionClassPublish || protC.Sensitivity != session.SensitivityProtected {
+			t.Fatalf("POST /v2/auth/token = %v/%v, want publish/protected", protC.Class, protC.Sensitivity)
+		}
+		if prot.Decision != plain.Decision || prot.Reason != plain.Reason {
+			t.Fatalf("taint %v: protected path decision %v/%s, ordinary path %v/%s", level, prot.Decision, prot.Reason, plain.Decision, plain.Reason)
+		}
+	}
+	readC, read := decide("GET", "/v2/auth/token", false, session.TaintExternalHostile)
+	if readC.Class != session.ActionClassRead || read.Decision != session.PolicyAllow {
+		t.Fatalf("GET /v2/auth/token = %v, decision %v, want read allow", readC.Class, read.Decision)
 	}
 }
 

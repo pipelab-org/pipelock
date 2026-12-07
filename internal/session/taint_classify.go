@@ -1019,14 +1019,23 @@ func matchPathPattern(target, pattern string) bool {
 	}
 	target = toSlash(target)
 	pattern = toSlash(pattern)
-	candidates := []string{target}
-	for _, trimmed := range []string{
-		strings.TrimPrefix(target, "/"),
-		strings.TrimPrefix(target, "./"),
-		strings.TrimPrefix(strings.TrimPrefix(target, "/"), "./"),
-	} {
-		if trimmed != "" && trimmed != target {
-			candidates = append(candidates, trimmed)
+	// Match the raw spelling and path.Clean of it. A dot segment, a repeated
+	// separator, or ".." is the same file the write opens, whatever the glob.
+	targets := []string{target}
+	if cleaned := path.Clean(target); cleaned != target && cleaned != "." {
+		targets = append(targets, cleaned)
+	}
+	var candidates []string
+	for _, t := range targets {
+		candidates = append(candidates, t)
+		for _, trimmed := range []string{
+			strings.TrimPrefix(t, "/"),
+			strings.TrimPrefix(t, "./"),
+			strings.TrimPrefix(strings.TrimPrefix(t, "/"), "./"),
+		} {
+			if trimmed != "" && trimmed != t {
+				candidates = append(candidates, trimmed)
+			}
 		}
 	}
 	patterns := []string{pattern}
@@ -1055,17 +1064,9 @@ func matchPathPattern(target, pattern string) bool {
 	// "/", so match the rest of the glob against the path from every directory
 	// boundary: "*/.github/workflows/*" covers "/work/repo/.github/workflows/ci.yml".
 	// The rest keeps ordinary per-segment glob semantics.
-	// Also try path.Clean of the target. A dot segment, a repeated separator,
-	// or ".." inside the matched span is the file the write opens. Globs that
-	// do not start with "*/" stay on the raw text above.
 	if rest, ok := strings.CutPrefix(pattern, "*/"); ok && rest != "" {
 		if matchGlobRest(candidates, rest) {
 			return true
-		}
-		if cleaned := path.Clean(target); cleaned != target && cleaned != "." {
-			if matchGlobRest([]string{cleaned}, rest) {
-				return true
-			}
 		}
 	}
 	return false
