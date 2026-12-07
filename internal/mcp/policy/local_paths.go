@@ -779,6 +779,11 @@ func withPathSpellings(values []string, pathValues bool) []string {
 	addPath := func(p string) {
 		add(p)
 		addCleaned(p, add)
+		if windowsLooking(p) {
+			if w, ok := windowsNameForm(p); ok {
+				add(w)
+			}
+		}
 		if d, ok := decodeOnce(p); ok {
 			add(d)
 			addCleaned(d, add)
@@ -823,6 +828,11 @@ func withPathSpellings(values []string, pathValues bool) []string {
 		if hasParentSegment(v) || strings.Contains(v, `\`) {
 			addCleaned(v, add)
 		}
+		if windowsLooking(v) {
+			if w, ok := windowsNameForm(v); ok {
+				add(w)
+			}
+		}
 	}
 	if len(extra) == 0 {
 		return values
@@ -839,6 +849,53 @@ func addCleaned(p string, add func(string)) {
 	if strings.Contains(p, `\`) {
 		add(path.Clean(strings.ReplaceAll(p, `\`, "/")))
 	}
+}
+
+// windowsLooking reports a value spelled like a Windows path: it holds a
+// backslash, starts with a drive ("C:"), or has a ":" after a name, as a
+// stream suffix does. Other values keep their own spellings only, so command
+// text and ordinary words are not read as Windows names.
+func windowsLooking(v string) bool {
+	if strings.Contains(v, `\`) {
+		return true
+	}
+	if len(v) >= 2 && v[1] == ':' && (v[0]|0x20 >= 'a' && v[0]|0x20 <= 'z') {
+		return true
+	}
+	j := strings.IndexByte(v, ':')
+	return j > 0 && v[j-1] != '/'
+}
+
+// windowsNameForm returns p as Windows resolves its names: each part loses a
+// ":stream" suffix and trailing dots and spaces, so ".envrc.", ".envrc::$DATA"
+// and ".claude. \settings.json" name ".envrc" and ".claude/settings.json".
+// A drive part such as "C:" and the "." and ".." parts are kept. ok is false
+// when no part changes.
+func windowsNameForm(p string) (string, bool) {
+	parts := strings.Split(strings.ReplaceAll(p, `\`, "/"), "/")
+	changed := false
+	for i, part := range parts {
+		if part == "" || part == "." || part == ".." {
+			continue
+		}
+		if i == 0 && len(part) == 2 && part[1] == ':' && (part[0]|0x20 >= 'a' && part[0]|0x20 <= 'z') {
+			continue
+		}
+		name := part
+		if j := strings.IndexByte(name, ':'); j > 0 {
+			name = name[:j]
+		}
+		name = strings.TrimRight(name, ". ")
+		if name == "" || name == part {
+			continue
+		}
+		parts[i] = name
+		changed = true
+	}
+	if !changed {
+		return "", false
+	}
+	return path.Clean(strings.Join(parts, "/")), true
 }
 
 // decodeOnce returns one further percent-decode of p, but only when p still

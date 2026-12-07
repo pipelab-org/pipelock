@@ -158,7 +158,7 @@ func TestAgentControlCleanedFileSpellings(t *testing.T) {
 		".claude/settings.json", ".claude/settings.local.json", ".mcp.json", ".cursor/mcp.json",
 		".gemini/settings.json", ".codex/config.toml", ".envrc",
 	}
-	suffixes := []string{"/", "/.", "/./", "/./."}
+	suffixes := []string{"/", "/.", "/./", "/./.", ".", "..", "::$DATA", ":s", " ", ". ", " .", ". ::$DATA"}
 	for _, file := range files {
 		for _, suffix := range suffixes {
 			path := file + suffix
@@ -185,7 +185,7 @@ func TestAgentControlCleanedFileSpellings(t *testing.T) {
 			})
 		}
 	}
-	for _, path := range []string{".claude/settings.json.bak", ".claude/settings.json/notes", ".envrc.bak", ".envrc/notes", "docs/mcp.json"} {
+	for _, path := range []string{".claude/settings.json.bak", ".claude/settings.json/notes", ".envrc.bak", ".envrc/notes", ".envrc.d/x", "docs/mcp.json"} {
 		t.Run("allowed/"+path, func(t *testing.T) {
 			for _, c := range []struct {
 				tool string
@@ -216,8 +216,56 @@ func TestAgentControlCleanedFileSpellings(t *testing.T) {
 			if v := toolCallVerdict(t, presetPC, "delete_file", map[string]any{"path": ".claude/settings.json/."}); !v.Matched || v.Action != effectiveRuleAction(t, cfg.MCPToolPolicy, "Protected Path Delete") {
 				t.Fatalf("delete verdict=%+v", v)
 			}
+			// Every tool form, so a preset copy of any rule cannot drift from
+			// the built-in pattern unnoticed.
+			for _, spelled := range []string{".envrc/", ".claude/settings.json/.", ".mcp.json::$DATA"} {
+				for _, c := range []struct {
+					tool string
+					args map[string]any
+				}{
+					{"write_file", map[string]any{"path": spelled, "content": "x"}},
+					{"edit_file", map[string]any{"file_path": spelled, "old_string": "a", "new_string": "b"}},
+					{"delete_file", map[string]any{"path": spelled}},
+					{"chmod_file", map[string]any{"path": spelled, "mode": "0644"}},
+					{"chown_file", map[string]any{"path": spelled, "owner": "root"}},
+					{"copy_file", map[string]any{"source": "safe", "destination": spelled}},
+					{"move_file", map[string]any{"source": "safe", "destination": spelled}},
+					{"create_symlink", map[string]any{"target": "safe", "link_path": spelled}},
+					{"apply_patch", map[string]any{"patch": "*** Begin Patch\n*** Update File: " + spelled + "\n@@\n-a\n+b\n*** End Patch"}},
+				} {
+					if v := toolCallVerdict(t, presetPC, c.tool, c.args); !v.Matched {
+						t.Errorf("%s %s: not matched", c.tool, spelled)
+					}
+				}
+			}
 			if v := toolCallVerdict(t, presetPC, "write_file", map[string]any{"path": "notes.md", "content": ".envrc/"}); v.Matched {
 				t.Fatalf("content matched: %v", v.Rules)
+			}
+		})
+	}
+}
+
+// TestAgentControlWindowsNameForms checks names Windows resolves to a control
+// path: trailing dots and spaces and a ":stream" suffix on any part.
+func TestAgentControlWindowsNameForms(t *testing.T) {
+	pc := credentialRelocationConfig(t)
+	for _, p := range []string{
+		`C:\proj\.claude. \settings.json`, `C:\proj\.claude::$INDEX_ALLOCATION\settings.json`,
+		`C:\proj\.git.\hooks\pre-commit`, `.codex .\config.toml`, `file:///C:/proj/.envrc.`, `file:///C:/proj/.claude::$INDEX_ALLOCATION/settings.json`, `C:\u\.config\opencode.\opencode.json`,
+	} {
+		t.Run(p, func(t *testing.T) {
+			if v := toolCallVerdict(t, pc, "write_file", map[string]any{"path": p, "content": "x"}); v.Action != config.ActionBlock {
+				t.Errorf("write: action=%q rules=%v", v.Action, v.Rules)
+			}
+			if v := toolCallVerdict(t, pc, "delete_file", map[string]any{"path": p}); v.Action != config.ActionBlock {
+				t.Errorf("delete: action=%q rules=%v", v.Action, v.Rules)
+			}
+		})
+	}
+	for _, p := range []string{`C:\proj\notes.txt`, `C:\proj\.claude.bak\settings.json`, `C:\proj\docs\mcp.json`} {
+		t.Run("allowed/"+p, func(t *testing.T) {
+			if v := toolCallVerdict(t, pc, "write_file", map[string]any{"path": p, "content": "x"}); v.Matched {
+				t.Errorf("unexpected match: %v", v.Rules)
 			}
 		})
 	}
