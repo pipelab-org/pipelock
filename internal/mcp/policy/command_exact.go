@@ -121,6 +121,10 @@ func (vi *cwVarInfo) literalValue(name string, off uint) (string, bool) {
 	if !ok || lv.off >= off {
 		return "", false
 	}
+	if strings.HasPrefix(lv.val, "~") && vi.assigned("HOME") > 0 {
+		// The shell expanded ~ with whatever HOME held at the assignment.
+		return "", false
+	}
 	return lv.val, true
 }
 
@@ -647,7 +651,10 @@ func (w *cwWalker) exactWord(word *syntax.Word) (vals []string, dynamic, ok bool
 	// the word; quoted that it sits in double quotes.
 	param := func(pe *syntax.ParamExp, first, quoted bool) bool {
 		name, simple := simpleParamName(pe)
-		if !simple || cwShellValueVars[name] {
+		if !simple || cwShellValueVars[name] || vi.off3b {
+			// With eval, source, a nameref or an assignment to a name the
+			// text does not show, any variable may hold a value the text
+			// sets out of sight, HOME among them.
 			return false
 		}
 		switch n := vi.assigned(name); {
@@ -687,7 +694,7 @@ func (w *cwWalker) exactWord(word *syntax.Word) (vals []string, dynamic, ok bool
 			if i == 0 && strings.HasPrefix(p.Value, "~") {
 				// Only ~ and ~/...: another user's home, ~+ and ~- are not
 				// known. An assigned HOME changes what ~ is.
-				if tilde, _, _ := strings.Cut(p.Value, "/"); tilde != "~" || vi.assigned("HOME") > 0 {
+				if tilde, _, _ := strings.Cut(p.Value, "/"); tilde != "~" || vi.assigned("HOME") > 0 || vi.off3b {
 					return nil, false, false
 				}
 			}
@@ -722,6 +729,15 @@ func (w *cwWalker) exactWord(word *syntax.Word) (vals []string, dynamic, ok bool
 			alts, lit := literalBrace(p)
 			if !lit || len(vals)*len(alts) > maxCommandBraceExpansions {
 				return nil, false, false
+			}
+			if i == 0 {
+				// Bash expands a tilde that starts a word after brace
+				// expansion, so {~,x} is ~ and x.
+				for _, alt := range alts {
+					if tilde, _, _ := strings.Cut(alt, "/"); strings.HasPrefix(alt, "~") && (tilde != "~" || vi.assigned("HOME") > 0 || vi.off3b) {
+						return nil, false, false
+					}
+				}
 			}
 			next := make([]string, 0, len(vals)*len(alts))
 			for _, base := range vals {

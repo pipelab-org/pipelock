@@ -302,6 +302,17 @@ func TestCommandWriteTargetsSingleLiteralAssignment(t *testing.T) {
 		// A wrapper's NAME= word sets the variable for the script it runs.
 		`env F=x sh -c 'cp a "$F"'`,
 		`sudo F=x sh -c 'cp a "$F/b"'`,
+		// Mechanisms that may set any variable out of sight.
+		`declare -n R=F; R=x; cp a "$F"`,
+		`eval true; cp a "$F/b"`,
+		`export "$N"=x; cp a "$F/b"`,
+		`declare -n R=HOME; R=/x; cp a ~/b`,
+		// ~ in a value or a leading brace alternative after HOME changes.
+		`HOME=/x; D=~/a; cp a "$D/b"`,
+		`HOME=/x; cp a {~,y}/b`,
+		`cp a {~root,y}/b`,
+		// A trap action runs in the directory the shell ends in.
+		`trap 'cp a b' EXIT; cd sub`,
 	} {
 		t.Run("incomplete/"+cmd, func(t *testing.T) { assertShellIncompleteCommandRule(t, pc, cmd) })
 	}

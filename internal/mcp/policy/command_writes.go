@@ -3069,6 +3069,16 @@ func (w *cwWalker) trap(argVals []cwWordVal, depth int) {
 		return
 	}
 	if ops[0].val != "" && ops[0].val != "-" {
+		// The action runs when the signal arrives, usually at exit, in the
+		// directory the shell is in then. When the text changes directory
+		// anywhere, that directory is not known here.
+		if w.vi != nil && w.vi.assigned("PWD") > 0 {
+			saved := w.cwd
+			w.cwd = cwOpaqueDir
+			w.sharedScript(ops[0].val, depth+1)
+			w.cwd = saved
+			return
+		}
 		w.sharedScript(ops[0].val, depth+1)
 	}
 }
