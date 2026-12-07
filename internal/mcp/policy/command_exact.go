@@ -276,7 +276,9 @@ func (vi *cwVarInfo) declClause(dc *syntax.DeclClause) {
 		switch {
 		case !ok:
 			vi.off3b = true
-		case len(text) > 1 && (text[0] == '-' || text[0] == '+') && strings.ContainsRune(text[1:], 'n'):
+		case len(text) > 1 && (text[0] == '-' || text[0] == '+') && strings.ContainsRune(text[1:], 'n') &&
+			(dc.Variant == nil || dc.Variant.Value != "export"):
+			// -n makes a nameref, except for export, where it un-exports.
 			vi.off3b = true
 		case !strings.HasPrefix(text, "-") && !strings.HasPrefix(text, "+"):
 			vi.add(text)
@@ -338,10 +340,20 @@ func (vi *cwVarInfo) callExpr(ce *syntax.CallExpr) {
 		// starts, sees a value the text sets. Counting every NAME= word is
 		// stricter than needed for arguments that only look like one
 		// (make CC=gcc), never looser.
-		if len(a.Parts) > 0 {
-			if l, ok := a.Parts[0].(*syntax.Lit); ok {
-				if name, _, found := strings.Cut(l.Value, "="); found && isShellIdentifier(name) {
-					vi.add(name)
+		if name, ok := assignmentWordName(a); ok {
+			vi.add(name)
+		}
+	}
+	if len(ce.Args) > 0 {
+		// A wrapper that sets the environment for the command it runs reads
+		// any word as NAME=value after quote removal; a word whose text is
+		// not shown may set any name.
+		if w0, ok := literalText(ce.Args[0]); ok && cwEnvSettingWrappers[w0] {
+			for _, a := range ce.Args[1:] {
+				if _, lit := literalText(a); !lit {
+					if _, named := assignmentWordName(a); !named {
+						vi.off3b = true
+					}
 				}
 			}
 		}
@@ -402,7 +414,7 @@ func (vi *cwVarInfo) callExpr(ce *syntax.CallExpr) {
 			case !ok:
 				vi.off3b = true
 			case strings.HasPrefix(text, "-") || strings.HasPrefix(text, "+"):
-				if strings.ContainsRune(text[1:], 'n') {
+				if strings.ContainsRune(text[1:], 'n') && name != "export" {
 					vi.off3b = true
 				}
 			default:
@@ -698,6 +710,11 @@ func (w *cwWalker) exactWord(word *syntax.Word) (vals []string, dynamic, ok bool
 					return nil, false, false
 				}
 			}
+			if i == 0 && assignmentTildeUnknown(p.Value, vi) {
+				// Bash also expands a tilde after = and : in a word shaped
+				// like an assignment (dd of=~/x, PATH=a:~/b).
+				return nil, false, false
+			}
 			appendAll(s)
 		case *syntax.SglQuoted:
 			if p.Dollar {
@@ -896,4 +913,53 @@ func isShellIdentifier(s string) bool {
 		}
 	}
 	return true
+}
+
+// cwEnvSettingWrappers run a command with NAME=value words added to its
+// environment.
+var cwEnvSettingWrappers = map[string]bool{"env": true, "sudo": true, "doas": true, "run0": true}
+
+// assignmentWordName returns NAME for a word that reads as NAME=value after
+// quote removal, when the text up to = is shown.
+func assignmentWordName(word *syntax.Word) (string, bool) {
+	var b strings.Builder
+	for _, part := range word.Parts {
+		text, ok := literalText(&syntax.Word{Parts: []syntax.WordPart{part}})
+		if !ok {
+			break
+		}
+		b.WriteString(text)
+		if strings.Contains(text, "=") {
+			break
+		}
+	}
+	name, _, found := strings.Cut(b.String(), "=")
+	if !found || !isShellIdentifier(name) {
+		return "", false
+	}
+	return name, true
+}
+
+// assignmentTildeUnknown reports a word shaped like an assignment (NAME=...)
+// whose unquoted text has a tilde after = or : that is not exactly ~ or ~/,
+// or any such tilde once HOME may have changed.
+func assignmentTildeUnknown(lit string, vi *cwVarInfo) bool {
+	name, rest, found := strings.Cut(lit, "=")
+	if !found || !isShellIdentifier(name) {
+		return false
+	}
+	for i := 0; i < len(rest); i++ {
+		if rest[i] != '~' || (i > 0 && rest[i-1] != ':') {
+			continue
+		}
+		end := strings.IndexAny(rest[i:], "/:")
+		tilde := rest[i:]
+		if end >= 0 {
+			tilde = rest[i : i+end]
+		}
+		if tilde != "~" || vi.assigned("HOME") > 0 || vi.off3b {
+			return true
+		}
+	}
+	return false
 }

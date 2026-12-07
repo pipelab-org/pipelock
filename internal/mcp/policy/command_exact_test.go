@@ -302,6 +302,15 @@ func TestCommandWriteTargetsSingleLiteralAssignment(t *testing.T) {
 		// A wrapper's NAME= word sets the variable for the script it runs.
 		`env F=x sh -c 'cp a "$F"'`,
 		`sudo F=x sh -c 'cp a "$F/b"'`,
+		// Quoted or escaped NAME= words on a wrapper, and words it cannot read.
+		`env 'F=x' sh -c 'cp a "$F"'`,
+		`env "F"=x sh -c 'cp a "$F"'`,
+		`env F\=x sh -c 'cp a "$F"'`,
+		`env "$V" sh -c 'cp a "$F"'`,
+		// A tilde after = or : in an assignment-shaped word.
+		`dd if=a of=~+/b`,
+		`dd if=a of=~root/b`,
+		`HOME=/x; dd if=a of=~/b`,
 		// Mechanisms that may set any variable out of sight.
 		`declare -n R=F; R=x; cp a "$F"`,
 		`eval true; cp a "$F/b"`,
@@ -321,6 +330,9 @@ func TestCommandWriteTargetsSingleLiteralAssignment(t *testing.T) {
 	for _, cmd := range []string{`echo x{A..z}`, `echo x{y,{A..z}}`, `echo x{{A..z},y}z`} {
 		t.Run("incomplete/"+cmd, func(t *testing.T) { assertShellIncompleteCommandRule(t, pc, cmd) })
 	}
+	// export -n un-exports; it is not a nameref.
+	assertShellUnmatched(t, pc, `export -n X; D=/tmp/x; cp a "$D/b"`)
+	assertShellUnmatched(t, pc, `dd if=a of=~/b`)
 	// Without a builtin that changes it, $PWD is an environment value like
 	// any other.
 	assertShellUnmatched(t, pc, `cp x "$PWD/b"`)
