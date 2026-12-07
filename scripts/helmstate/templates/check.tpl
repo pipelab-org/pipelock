@@ -111,6 +111,8 @@ Decode with Helm itself so chart policy checks require no Go or YAML package.
 {{- if eq $case "default" -}}
 {{- $memLimit := dig "resources" "limits" "memory" "" $container -}}
 {{- if ne $memLimit "256Mi" }}{{ fail (printf "%s: default proxy resources.limits.memory must be 256Mi, got %q" $case $memLimit) }}{{ end -}}
+{{- $memRequest := dig "resources" "requests" "memory" "" $container -}}
+{{- if ne $memRequest "160Mi" }}{{ fail (printf "%s: default proxy resources.requests.memory must be 160Mi, got %q" $case $memRequest) }}{{ end -}}
 {{- end -}}
 {{- if eq $case "memory-override" -}}
 {{- $memLimit := dig "resources" "limits" "memory" "" $container -}}

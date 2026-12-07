@@ -243,7 +243,7 @@ spec:
           resources:
             requests:
               cpu: 25m
-              memory: 32Mi
+              memory: 160Mi
             limits:
               cpu: 200m
               memory: 256Mi
@@ -273,6 +273,15 @@ spec:
         - name: shared-bin
           emptyDir: {}
 ```
+
+> **Memory with receipts on.** The 160Mi request and 256Mi limit cover ordinary
+> traffic with small requests and at most one near-cap response (about 10 MB)
+> in flight at a time. They don't cover concurrent large bodies: each concurrent
+> 9 MiB response adds about 130-150 MiB, so two in flight can pass 256 MiB and
+> get the container OOM-killed, which loses receipts. If agents fetch large
+> responses in parallel, raise the limit to roughly 100 MiB plus 150 MiB per
+> concurrent large response, or lower `fetch_proxy.max_response_mb`. See
+> [Deployment sizing](../performance.md#deployment-sizing).
 
 If you enable learn-and-lock capture in Kubernetes, mount the capture directory
 on durable storage. `emptyDir` is acceptable for a smoke test, but it is

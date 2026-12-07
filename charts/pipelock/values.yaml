@@ -50,18 +50,21 @@ service:
   # Admin API port. Only exposed on the Service when adminApi.enabled is true.
   adminPort: 9090
 
-# Minimum memory limit for a proxy writing required receipts. At 128 MiB it was
-# OOM-killed within its first requests, losing receipts. In enforced-limit load
-# tests at 200m CPU, small-body traffic peaked at 135-161 MiB (1-16 clients,
-# one chain) and 180-194 MiB (64 clients or 8 chains). Large bodies cost far
-# more: one 9 MiB fetch peaked at 219 MiB and each further concurrent one added
-# about 130-150 MiB. 256Mi is a baseline, not a proven bound; raise it for
-# concurrent large bodies, heavier concurrency, multiple receipt chains, TLS
-# interception, MCP, or extra rule bundles.
+# Memory sizing for a proxy writing required receipts, from enforced-limit load
+# tests at 200m CPU with small requests. Working memory was a median 133 MiB
+# with one client and 147 MiB with four (p90 139 and 154 MiB), so the request
+# reserves 160Mi per replica for ordinary use. Peaks reached 135-161 MiB at
+# 1-16 clients and 180-194 MiB at 64 clients or 8 receipt chains. At 128 MiB
+# the proxy was OOM-killed within its first requests, losing receipts.
+# Large bodies cost far more: one 9 MiB fetch peaked at 219 MiB and each
+# further concurrent one added about 130-150 MiB, so 256Mi covers ordinary
+# traffic and at most one near-cap response at a time, not concurrent large
+# bodies. Raise the limit for concurrent large bodies, heavier concurrency,
+# multiple receipt chains, TLS interception, MCP, or extra rule bundles.
 resources:
   requests:
     cpu: 25m
-    memory: 32Mi
+    memory: 160Mi
   limits:
     cpu: 200m
     memory: 256Mi

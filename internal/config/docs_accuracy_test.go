@@ -457,6 +457,9 @@ func checkChartAndSidecarMemoryParity(t *testing.T, root string) {
 
 	var chartValues struct {
 		Resources struct {
+			Requests struct {
+				Memory string `yaml:"memory"`
+			} `yaml:"requests"`
 			Limits struct {
 				Memory string `yaml:"memory"`
 			} `yaml:"limits"`
@@ -469,6 +472,23 @@ func checkChartAndSidecarMemoryParity(t *testing.T, root string) {
 	if chartLimit == "" {
 		t.Fatal("charts/pipelock/values.yaml missing resources.limits.memory")
 	}
+	chartRequest := strings.TrimSpace(chartValues.Resources.Requests.Memory)
+	if chartRequest == "" {
+		t.Fatal("charts/pipelock/values.yaml missing resources.requests.memory")
+	}
+	// The chart README table and the receipts sizing guidance state both
+	// defaults; they must name the same values the chart ships.
+	readme := readDocAccuracyFile(t, root, "charts/pipelock/README.md")
+	for key, want := range map[string]string{"resources.requests.memory": chartRequest, "resources.limits.memory": chartLimit} {
+		row := "| `" + key + "` | `" + want + "` |"
+		if !strings.Contains(readme, row) {
+			t.Fatalf("charts/pipelock/README.md missing %q to match charts/pipelock/values.yaml", row)
+		}
+	}
+	perf := readDocAccuracyFile(t, root, "docs/performance.md")
+	if want := "at least a " + chartLimit + " limit and a " + chartRequest + " request"; !strings.Contains(perf, want) {
+		t.Fatalf("docs/performance.md missing %q to match charts/pipelock/values.yaml", want)
+	}
 
 	recipeDoc := readDocAccuracyFile(t, root, "docs/guides/deployment-recipes.md")
 	sidecarYAML := extractFirstYAMLBlockAfterHeading(t, recipeDoc, "### Sidecar Deployment")
@@ -480,6 +500,9 @@ func checkChartAndSidecarMemoryParity(t *testing.T, root string) {
 					Containers []struct {
 						Name      string `yaml:"name"`
 						Resources struct {
+							Requests struct {
+								Memory string `yaml:"memory"`
+							} `yaml:"requests"`
 							Limits struct {
 								Memory string `yaml:"memory"`
 							} `yaml:"limits"`
@@ -500,6 +523,9 @@ func checkChartAndSidecarMemoryParity(t *testing.T, root string) {
 		recipeLimit := strings.TrimSpace(c.Resources.Limits.Memory)
 		if recipeLimit != chartLimit {
 			t.Fatalf("docs/guides/deployment-recipes.md sidecar pipelock resources.limits.memory = %q, want %q to match charts/pipelock/values.yaml", recipeLimit, chartLimit)
+		}
+		if recipeRequest := strings.TrimSpace(c.Resources.Requests.Memory); recipeRequest != chartRequest {
+			t.Fatalf("docs/guides/deployment-recipes.md sidecar pipelock resources.requests.memory = %q, want %q to match charts/pipelock/values.yaml", recipeRequest, chartRequest)
 		}
 		return
 	}
