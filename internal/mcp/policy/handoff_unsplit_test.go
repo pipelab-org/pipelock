@@ -18,6 +18,35 @@ type verdictRow struct {
 	name, cmd, want, inc string
 }
 
+// commandTargetRuleNames are the rules that read a command's write targets.
+func commandTargetRuleNames() []string {
+	var names []string
+	for _, r := range DefaultToolPolicyRules() {
+		if r.ArgSource == config.ToolPolicyArgSourceCommandWriteTargets || r.ArgSource == config.ToolPolicyArgSourceCommandChangeTargets {
+			names = append(names, r.Name)
+		}
+	}
+	return names
+}
+
+// withoutCommandIncomplete drops the incomplete checks of the command-target
+// rules from a verdict. Tests of the other rules use it: a pipe into xargs, a
+// find -exec or an unquoted variable is an incomplete check for the
+// command-target rules, which their own tests cover.
+func withoutCommandIncomplete(v Verdict) Verdict {
+	cmdRules := commandTargetRuleNames()
+	inc := slices.DeleteFunc(slices.Clone(v.IncompleteRules), func(r string) bool { return slices.Contains(cmdRules, r) })
+	if len(inc) == len(v.IncompleteRules) {
+		return v
+	}
+	v.IncompleteRules = inc
+	if len(inc) == 0 {
+		v.Rules = slices.DeleteFunc(slices.Clone(v.Rules), func(r string) bool { return r == incompletePairCheckRule })
+	}
+	v.Matched = len(v.Rules) > 0
+	return v
+}
+
 // runVerdictRows checks each row with on_incomplete_check set to warn and to
 // block.
 func runVerdictRows(t *testing.T, rows []verdictRow) {
@@ -27,6 +56,9 @@ func runVerdictRows(t *testing.T, rows []verdictRow) {
 		for _, tt := range rows {
 			t.Run(mode+"/"+tt.name, func(t *testing.T) {
 				v := pc.CheckToolCall("bash", []string{tt.cmd})
+				if tt.want == "" || tt.want != incompletePairCheckRule && tt.inc == "" {
+					v = withoutCommandIncomplete(v)
+				}
 				switch tt.want {
 				case "":
 					if v.Matched || len(v.IncompleteRules) > 0 {

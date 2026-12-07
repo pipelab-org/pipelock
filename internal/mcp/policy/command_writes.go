@@ -6,9 +6,7 @@ package policy
 import (
 	"bytes"
 	"encoding/json"
-	"fmt"
 	"maps"
-	"math"
 	"net/url"
 	"path"
 	"regexp"
@@ -51,6 +49,13 @@ import (
 // possible target reports an incomplete check
 // (mcp_tool_policy.on_incomplete_check) instead of passing. Known read-only
 // utilities name no target.
+//
+// The reader does not emulate the shell. A write is reported clean only when
+// every write destination, and any directory change a later relative write
+// depends on, is exact text (see exactWord); a destination that is not exact,
+// and every writer whose files the text does not list, sets opaqueTargets
+// (see cwWalker.unseen), which makes every command-target rule without a
+// definite match report an incomplete check.
 
 // maxCommandWriteDepth bounds nested scripts: sh -c, eval, command and
 // process substitution. Deeper text is read as possible targets.
@@ -60,10 +65,6 @@ const maxCommandWriteDepth = 6
 // would collect more is reported as overflowing, and every command target
 // rule it does not match definitely reports an incomplete check.
 const maxCommandWriteTargets = 4096
-
-// maxCommandBraceExpansions bounds the number of words expanded from a single
-// shell word via brace expansion. Exceeding the bound marks the walk partial.
-const maxCommandBraceExpansions = 64
 
 // commandWriteTargetSet is the result of reading command text.
 type commandWriteTargetSet struct {
@@ -81,19 +82,14 @@ type commandWriteTargetSet struct {
 	possible []string
 	// overflow reports that targets were dropped at maxCommandWriteTargets.
 	overflow bool
-	// partial reports that some reading was approximate: a dynamically
-	// resolved target or command, or a value past a bound that is still
-	// listed as a possible target. It never decides a verdict on its own; a
-	// command whose script or written files the text does not show sets
-	// opaqueTargets as well (see cwWalker.unseen).
-	partial bool
-	// opaqueTargets reports a command that writes files not named on the
+	// opaqueTargets reports an incomplete check: a write destination (or a
+	// directory change a later relative write depends on) that is not exact
+	// text (see exactWord), a command that writes files not named on the
 	// command line (such as `patch -p1 < diff`, `git apply`, `git stash`,
-	// `source`/`.`, or an unquoted glob on a write target), or runs a script
-	// the text does not show (a shell reading standard input the text does
-	// not supply, text the parser cannot read), so command-target rules
-	// report an incomplete check even when no protected path appears in
-	// possible.
+	// `source`/`.`, archive extraction), or a script the text does not show
+	// (a shell reading standard input the text does not supply, text the
+	// parser cannot read). Command-target rules then report an incomplete
+	// check even when no protected path appears in possible.
 	opaqueTargets bool
 }
 
@@ -134,44 +130,35 @@ func extractCommandWriteTargets(values []string, gitTool bool) commandWriteTarge
 		changed:       w.changed,
 		joins:         w.joins,
 		possible:      w.possible,
-		partial:       w.partial,
 		overflow:      w.overflow,
 		opaqueTargets: w.opaqueTargets,
 	}
 }
 
-// cwWordVal is one resolved shell word. dynamic reports that the word came
-// from an unresolvable parameter expansion, command substitution, arithmetic
-// expression, or unquoted glob pattern. glob reports an unquoted glob
-// metacharacter (*, ?, [...], or extglob). procSubst reports a process
-// substitution pipe (<(...) or >(...)).
+// cwWordVal is one resolved shell word (see exactWord). dynamic reports a
+// word that is not plain text: an environment variable the text does not
+// assign, whose value is unknown, or a word that is not exact. glob reports an
+// unquoted glob metacharacter (*, ?, [...], or extglob). procSubst reports a
+// process substitution pipe (<(...) or >(...)).
 type cwWordVal struct {
 	val       string
 	dynamic   bool
 	glob      bool
 	procSubst bool
-	// possibleVals carries statically observed candidate values (e.g. from a
-	// ${x:-default} fallback or a prior variable assignment) so they can still
-	// be surfaced as possible targets when this dynamic word reaches a writer.
-	possibleVals []string
-	// opaque marks a word holding text the shell computes from a source
-	// this reader does not reduce to literal text: a command substitution
-	// it does not reduce exactly (see echoPrintfOutput), an arithmetic
-	// expansion, a process substitution joined to other text, or a variable
-	// the text assigned such a value. A variable only the environment holds
-	// is dynamic but not opaque. A command that writes an opaque word writes
-	// a file the text does not show.
+	// inexact marks a word that is not exact (see exactWord): a command that
+	// writes it writes a file the text does not show. An environment
+	// variable the text does not assign, written as the rules allow, is
+	// dynamic but exact.
+	inexact bool
+	// opaque marks an inexact word the shell computes: it holds a command
+	// substitution, an arithmetic expansion or a process substitution. Such
+	// a word may be an option or several words wherever a command reads
+	// options, not only where it writes.
 	opaque bool
-	// split marks an opaque word whose opaque text is outside quotes: bash
-	// splits its result into words and expands patterns in it, so the word
-	// may stand for several words, options among them.
+	// split marks an opaque word with an expansion or pattern outside
+	// quotes: bash splits its result into words and expands patterns in it,
+	// so the word may stand for several words, options among them.
 	split bool
-	// escNext and tickNext mark a word whose last character came from a
-	// letter brace sequence as \ or `, which bash reads again after brace
-	// expansion: \ quotes the character after it (and is removed at the end
-	// of the word), and ` opens a command substitution. The next part of the
-	// word resolves them (see resolvePending).
-	escNext, tickNext bool
 }
 
 func cwWordStrings(words []cwWordVal) []string {
@@ -191,9 +178,9 @@ func cwAnyDynamic(words []cwWordVal) bool {
 	return false
 }
 
-func cwAnyOpaque(words []cwWordVal) bool {
+func cwAnyInexact(words []cwWordVal) bool {
 	for _, w := range words {
-		if w.opaque {
+		if w.inexact {
 			return true
 		}
 	}
@@ -208,15 +195,30 @@ func cwMayBeOption(wv cwWordVal) bool {
 	return wv.split || wv.val == "" || wv.val[0] == '-' || strings.IndexByte("$`<>", wv.val[0]) >= 0
 }
 
-// cwOpaqueValue reports that value, an option value read from the words'
-// text, comes from an opaque word: the word itself, or its end after an
-// attached option name (-D$(...), --chdir=$(...)).
-func cwOpaqueValue(words []cwWordVal, value string) bool {
+// cwDynamicValue reports that value, read from the words' text, comes from a
+// word that is not plain text: an environment variable or a word that is not
+// exact.
+func cwDynamicValue(words []cwWordVal, value string) bool {
 	if value == "" {
 		return false
 	}
 	for _, w := range words {
-		if w.opaque && strings.HasSuffix(w.val, value) {
+		if w.dynamic && !w.procSubst && strings.HasSuffix(w.val, value) {
+			return true
+		}
+	}
+	return false
+}
+
+// cwInexactValue reports that value, an option value read from the words'
+// text, comes from an inexact word: the word itself, or its end after an
+// attached option name (-D$(...), --chdir=$X).
+func cwInexactValue(words []cwWordVal, value string) bool {
+	if value == "" {
+		return false
+	}
+	for _, w := range words {
+		if w.inexact && strings.HasSuffix(w.val, value) {
 			return true
 		}
 	}
@@ -361,7 +363,6 @@ type cwWalker struct {
 	changed       []string
 	joins         []cwJoin
 	possible      []string
-	partial       bool
 	opaqueTargets bool
 	// cwd is the directory a cd earlier in the same text moved to, when the
 	// text names it. Relative targets are added both as written and under it.
@@ -373,9 +374,8 @@ type cwWalker struct {
 	funcs       map[string]bool
 	aliases     map[string]bool
 	aliasBodies map[string]string
-	// vars tracks statically visible scalar variable assignments so dynamic
-	// references to those variables can still surface candidate targets.
-	vars map[string][]string
+	// vi is how the script being walked assigns variables (see cwVarInfo).
+	vi *cwVarInfo
 	// stdin is the text a heredoc or here-string feeds the command being
 	// walked, nil when its standard input is a pipe, a file or inherited.
 	stdin *cwStdin
@@ -386,9 +386,6 @@ type cwWalker struct {
 	// pipedDynamic reports that the words piped into the command being
 	// walked hold expansions, so the text it reads is not those words.
 	pipedDynamic bool
-	// homeOverflow reports a HOME assigned more values than the walker
-	// keeps, so home-relative targets cannot be resolved.
-	homeOverflow bool
 	// curPipe is the previous pipeline stage's words piping into the
 	// command being walked. A script that command runs (sh -c, eval, an
 	// alias or function body) inherits it as its standard input.
@@ -399,36 +396,6 @@ type cwWalker struct {
 	// funcCalls counts function bodies read at their calls, bounded by
 	// maxCommandFuncCalls.
 	funcCalls int
-	// opaqueVars names variables the text assigns an opaque value (see
-	// cwWordVal.opaque); "@" stands for the positional parameters. A use of
-	// one is opaque wherever it appears.
-	opaqueVars map[string]bool
-	// ifsSet reports text that assigns IFS: the words an unquoted expansion
-	// splits into are then not the ones this reader would split.
-	ifsSet bool
-}
-
-// taint records name as holding an opaque value.
-func (w *cwWalker) taint(name string) {
-	if name == "" {
-		return
-	}
-	if w.opaqueVars == nil {
-		w.opaqueVars = make(map[string]bool)
-	}
-	w.opaqueVars[name] = true
-}
-
-// withPositionalTaint runs fn with the positional parameters read as opaque
-// when tainted is set: a script or function body given opaque arguments.
-func (w *cwWalker) withPositionalTaint(tainted bool, fn func()) {
-	if !tainted || w.opaqueVars["@"] {
-		fn()
-		return
-	}
-	w.taint("@")
-	defer delete(w.opaqueVars, "@")
-	fn()
 }
 
 // cwScope is the shell state a subshell copies and does not hand back: the
@@ -468,7 +435,6 @@ const maxCommandFuncCalls = 64
 // source the text does not show: every command-target rule without a
 // definite match reports an incomplete check.
 func (w *cwWalker) unseen() {
-	w.partial = true
 	w.opaqueTargets = true
 }
 
@@ -487,7 +453,7 @@ func (w *cwWalker) restore(s string) string {
 
 func (w *cwWalker) full() bool {
 	if len(w.definite)+len(w.changed)+len(w.joins)+len(w.possible) >= maxCommandWriteTargets {
-		w.partial, w.overflow = true, true
+		w.overflow = true
 		return true
 	}
 	return false
@@ -560,85 +526,12 @@ func (w *cwWalker) addSingle(list *[]string, target string, tree bool) {
 			spellings = append(spellings, path.Join(w.cwd, target))
 		}
 	}
-	spellings = append(spellings, w.varPrefixSpellings(spellings)...)
 	for _, sp := range spellings {
 		*list = append(*list, sp)
 		if tree && sp != "/" {
 			*list = append(*list, sp+"/")
 		}
 	}
-}
-
-// varPrefixSpellings returns the spellings of targets that start with a
-// variable the text assigned, or one with a known default location:
-// ~ and $HOME through each assigned HOME, $XDG_CONFIG_HOME through its
-// assigned values and ~/.config, and any other $NAME through its assigned
-// values. Past the HOME value cap, a home-relative target names a file the
-// text cannot show.
-func (w *cwWalker) varPrefixSpellings(targets []string) []string {
-	var out []string
-	for _, t := range targets {
-		if w.homeOverflow && (strings.HasPrefix(t, "~") || strings.HasPrefix(t, "$HOME") || strings.HasPrefix(t, "${HOME")) {
-			w.unseen()
-		}
-		name, rest, ok := leadingVarRef(t)
-		if !ok {
-			continue
-		}
-		values := w.vars[name]
-		if name == "XDG_CONFIG_HOME" {
-			values = append(slices.Clip(values), "~/.config")
-		}
-		for _, v := range values {
-			// The value and the rest join as written: $HOME.claude with
-			// HOME=/work/ reads /work/.claude.
-			sp := v + rest
-			out = append(out, sp)
-			if c := path.Clean(sp); c != sp {
-				out = append(out, c)
-			}
-			if name != "HOME" {
-				// A default or assigned value may itself be home-relative.
-				if hn, hrest, hok := leadingVarRef(sp); hok && hn == "HOME" {
-					if w.homeOverflow {
-						w.unseen()
-					}
-					for _, home := range w.vars["HOME"] {
-						out = append(out, home+hrest, path.Clean(home+hrest))
-					}
-				}
-			}
-		}
-	}
-	return out
-}
-
-// leadingVarRef splits a target that starts with ~ (followed by / or the
-// end), $NAME or ${NAME} into the variable name (HOME for ~) and the rest,
-// which may continue the name's value directly ($HOME.claude).
-func leadingVarRef(t string) (name, rest string, ok bool) {
-	switch {
-	case strings.HasPrefix(t, "~"):
-		name, rest = "HOME", t[1:]
-	case strings.HasPrefix(t, "${"):
-		end := strings.IndexByte(t, '}')
-		if end < 0 {
-			return "", "", false
-		}
-		name, rest = t[2:end], t[end+1:]
-	case strings.HasPrefix(t, "$"):
-		end := 1
-		for end < len(t) && (t[end] == '_' || t[end] >= 'A' && t[end] <= 'Z' || t[end] >= 'a' && t[end] <= 'z' || end > 1 && t[end] >= '0' && t[end] <= '9') {
-			end++
-		}
-		name, rest = t[1:end], t[end:]
-	default:
-		return "", "", false
-	}
-	if name == "" || t[0] == '~' && rest != "" && rest[0] != '/' {
-		return "", "", false
-	}
-	return name, rest, true
 }
 
 func (w *cwWalker) addTo(list *[]string, target string, tree bool) {
@@ -733,64 +626,20 @@ func (w *cwWalker) unreadable(text string) {
 	}
 }
 
-// maxRecordedVarValues bounds the values kept per variable name.
-const maxRecordedVarValues = 8
-
-func (w *cwWalker) recordVar(name, val string) {
-	if name == "" || val == "" {
-		return
-	}
-	if w.vars == nil {
-		w.vars = make(map[string][]string)
-	}
-	if containsString(w.vars[name], val) {
-		return
-	}
-	if len(w.vars[name]) >= maxRecordedVarValues {
-		// A value past the cap is not followed where the variable is used;
-		// read it as a possible target instead of dropping it.
-		w.partial = true
-		if name == "HOME" {
-			w.homeOverflow = true
-		}
-		w.possibly(val)
-		w.scriptWords(val)
-		return
-	}
-	w.vars[name] = append(w.vars[name], val)
-}
-
-// noteHomeAssignment records HOME=value given as a command prefix, an env
-// argument or a sudo-style assignment word: a shell the command starts
-// expands ~ and $HOME through it.
-func (w *cwWalker) noteHomeAssignment(word string) {
-	if name, val, ok := strings.Cut(word, "="); ok && name == "HOME" {
-		w.recordVar("HOME", val)
-	}
-}
-
-// recordDynamicWord reads a word holding an expansion where a command writes
-// or runs it. The word is a possible target as written, with each value the
-// text assigned it, so a protected value the text shows reports an
-// incomplete check. A value only the environment holds is not the text's to
-// show, as with the directory a command inherits. A glob, or a brace
-// expansion this reader does not expand, stands for files the text does not
-// name: those are not seen.
+// recordDynamicWord reads a word that is not plain text where a command
+// writes or runs it. The word is a possible target as written, so a protected
+// spelling the text shows reports an incomplete check. A value only the
+// environment holds is not the text's to show, as with the directory a
+// command inherits. A glob stands for files the text does not name: those are
+// not seen.
 func (w *cwWalker) recordDynamicWord(wv cwWordVal) {
 	if !wv.dynamic || wv.procSubst {
 		return
 	}
-	w.partial = true
 	if wv.glob {
 		w.unseen()
 	}
 	w.possibly(wv.val)
-	for _, pv := range wv.possibleVals {
-		w.possibly(pv)
-		if strings.ContainsAny(pv, " '\"(),;=") {
-			w.scriptWords(pv)
-		}
-	}
 }
 
 // recordDynamicWrite reads a dynamic word a command writes, or one that may
@@ -798,19 +647,26 @@ func (w *cwWalker) recordDynamicWord(wv cwWordVal) {
 // An opaque word is a file the text does not show: no spelling of it can
 // match a rule, so every rule without a definite match is incomplete.
 func (w *cwWalker) recordDynamicWrite(wv cwWordVal) {
-	if wv.opaque {
+	if wv.inexact {
 		w.unseen()
 	}
 	w.recordDynamicWord(wv)
 }
 
-// markOpaqueArgs reads the opaque words of a command that writes only
-// through an option (sort -o, less -o, find -fprint): an opaque word may be
-// that option or its value. Other dynamic words keep their reading.
-func (w *cwWalker) markOpaqueArgs(argVals []cwWordVal) {
+// markWriterArgs reads the dynamic words of a command that writes only
+// through an option (sort -o, less -o, perl -i). When it does write (strict),
+// every word that is not exact may be a destination. Otherwise a computed word
+// may still be that option or its value; other words keep their reading as
+// possible targets.
+func (w *cwWalker) markWriterArgs(argVals []cwWordVal, strict bool) {
 	for _, a := range argVals {
-		if a.opaque {
+		if !a.dynamic || a.procSubst {
+			continue
+		}
+		if strict || a.opaque {
 			w.recordDynamicWrite(a)
+		} else {
+			w.recordDynamicWord(a)
 		}
 	}
 }
@@ -836,6 +692,7 @@ func (w *cwWalker) parseGitWords(s string, depth int) []cwWordVal {
 		w.unreadable(s)
 		return nil
 	}
+	w.vi = analyzeVars(f.Stmts, nil)
 	var out []cwWordVal
 	for _, stmt := range f.Stmts {
 		w.walkRedirs(stmt.Redirs, depth)
@@ -849,11 +706,11 @@ func (w *cwWalker) parseGitWords(s string, depth int) []cwWordVal {
 					}
 					for _, v := range vals {
 						out = append(out, cwWordVal{
-							val:          a.Name.Value + op + v.val,
-							dynamic:      v.dynamic,
-							opaque:       v.opaque,
-							split:        v.split,
-							possibleVals: v.possibleVals,
+							val:     a.Name.Value + op + v.val,
+							dynamic: v.dynamic,
+							inexact: v.inexact,
+							opaque:  v.opaque,
+							split:   v.split,
 						})
 					}
 				}
@@ -868,7 +725,14 @@ func (w *cwWalker) parseGitWords(s string, depth int) []cwWordVal {
 	return out
 }
 
-func (w *cwWalker) script(s string, depth int) {
+func (w *cwWalker) script(s string, depth int) { w.scriptIn(s, depth, false) }
+
+// sharedScript reads text that runs in the variable context of the text that
+// holds it, such as the body of a trap: the assignments of the enclosing text
+// decide which variables are exact there.
+func (w *cwWalker) sharedScript(s string, depth int) { w.scriptIn(s, depth, true) }
+
+func (w *cwWalker) scriptIn(s string, depth int, shared bool) {
 	if depth > maxCommandWriteDepth {
 		w.unreadable(s)
 		return
@@ -887,17 +751,18 @@ func (w *cwWalker) script(s string, depth int) {
 			w.cwd = savedCwd
 		}
 		w.sentinel = view.sentinel
-		// Walk each statement as soon as it parses, so the commands before a
-		// syntax error keep their definite targets: a broken tail must not
-		// turn a readable write into an incomplete check.
+		// Keep the statements before a syntax error, so a broken tail does
+		// not turn a readable write into an incomplete check.
+		var stmts []*syntax.Stmt
 		var err error
 		for st, perr := range syntax.NewParser(syntax.Variant(syntax.LangBash)).StmtsSeq(strings.NewReader(view.src)) {
 			if perr != nil {
 				err = perr
 				break
 			}
-			w.walkStmt(st, pipe, depth)
+			stmts = append(stmts, st)
 		}
+		w.walkScriptStmts(stmts, pipe, depth, shared)
 		if err != nil {
 			// Work around mvdan.cc/sh/v3/syntax failing on unquoted `$\<LF>(`
 			// (which bash joins into `$(...)` before command substitution).
@@ -905,20 +770,33 @@ func (w *cwWalker) script(s string, depth int) {
 				joined := strings.ReplaceAll(view.src, "$\\\n", "$")
 				if f2, err2 := syntax.NewParser(syntax.Variant(syntax.LangBash)).Parse(strings.NewReader(joined), ""); err2 == nil {
 					w.cwd = savedCwd
-					w.walkStmts(f2.Stmts, pipe, depth)
+					w.walkScriptStmts(f2.Stmts, pipe, depth, shared)
 					continue
 				}
 			}
 			// Anything the parser rejects fails closed: its commands are
 			// not seen. A lone word cannot run a command that writes.
 			if loneWord(s) {
-				w.partial = true
 				w.possibly(s)
 				continue
 			}
 			w.unreadable(s)
 		}
 	}
+}
+
+// walkScriptStmts walks the statements of one parsed script in the variable
+// context its assignments define, or in the enclosing one when shared.
+func (w *cwWalker) walkScriptStmts(stmts []*syntax.Stmt, pipe []cwWordVal, depth int, shared bool) {
+	parent := w.vi
+	if shared && parent != nil {
+		parent.frozen++
+		defer func() { parent.frozen-- }()
+	} else {
+		w.vi = analyzeVars(stmts, parent)
+		defer func() { w.vi = parent }()
+	}
+	w.walkStmts(stmts, pipe, depth)
 }
 
 // loneWord reports text that every reading takes as one word: no blank,
@@ -945,6 +823,13 @@ func (w *cwWalker) walkStmt(stmt *syntax.Stmt, pipedFrom []cwWordVal, depth int)
 		w.unreadable(printSyntaxNode(stmt))
 		return
 	}
+	if vi := w.vi; vi != nil && vi.frozen == 0 && stmt.Pos().IsValid() {
+		// The statement's place in the text decides which variables its
+		// words may read as set before them.
+		saved := vi.cur
+		vi.cur = stmt.Pos().Offset()
+		defer func() { vi.cur = saved }()
+	}
 	if stmt.Background || stmt.Coprocess {
 		// An asynchronous command runs in a subshell environment.
 		scope := w.enterSubshell()
@@ -955,7 +840,7 @@ func (w *cwWalker) walkStmt(stmt *syntax.Stmt, pipedFrom []cwWordVal, depth int)
 		return
 	}
 	savedStdin, savedUnknown := w.stdin, w.stdinUnknown
-	if in, ok, keepPipe := w.stdinOf(stmt.Redirs, depth); ok {
+	if in, ok, keepPipe := w.stdinOf(stmt.Redirs); ok {
 		// The statement's own redirection replaces a pipe into it: bash
 		// connects the pipeline first, then applies the redirections. A
 		// source the text cannot resolve may be the pipe itself, so the
@@ -975,7 +860,7 @@ func (w *cwWalker) walkStmt(stmt *syntax.Stmt, pipedFrom []cwWordVal, depth int)
 // reports a file or descriptor that may be the standard input the command
 // already has (a word the text cannot resolve), so a pipe into the command
 // may still be what it reads.
-func (w *cwWalker) stdinOf(redirs []*syntax.Redirect, depth int) (in *cwStdin, ok, keepPipe bool) {
+func (w *cwWalker) stdinOf(redirs []*syntax.Redirect) (in *cwStdin, ok, keepPipe bool) {
 	for _, r := range redirs {
 		if r.N != nil && r.N.Value != "0" {
 			continue
@@ -989,7 +874,7 @@ func (w *cwWalker) stdinOf(redirs []*syntax.Redirect, depth int) (in *cwStdin, o
 				continue
 			}
 			// <file, <>file, <&N, and 0>file, 0>&N and the like.
-			switch source, static := redirWordStatic(r.Word); {
+			switch source, static := literalText(r.Word); {
 			case !static:
 				in, ok, keepPipe = nil, true, true
 			case stdinSelfName(source, r.Op):
@@ -1007,52 +892,18 @@ func (w *cwWalker) stdinOf(redirs []*syntax.Redirect, depth int) (in *cwStdin, o
 		case syntax.Hdoc, syntax.DashHdoc:
 			in, ok = nil, true
 			if r.Hdoc != nil {
-				text, dyn := w.heredocText(r.Hdoc, heredocDelimQuoted(r.Word), depth)
+				text, dyn := w.heredocText(r.Hdoc, heredocDelimQuoted(r.Word))
 				in = &cwStdin{text: text, dynamic: dyn}
 			}
 		case syntax.WordHdoc:
 			in, ok = nil, true
 			if r.Word != nil {
-				text, dyn := w.heredocText(r.Word, false, depth)
+				text, dyn := w.heredocText(r.Word, false)
 				in = &cwStdin{text: text + "\n", dynamic: dyn}
 			}
 		}
 	}
 	return in, ok, keepPipe
-}
-
-// redirWordStatic returns the text of a redirection word made only of
-// literal and quoted text.
-func redirWordStatic(word *syntax.Word) (string, bool) {
-	if word == nil {
-		return "", false
-	}
-	var b strings.Builder
-	for _, part := range word.Parts {
-		switch p := part.(type) {
-		case *syntax.Lit:
-			if strings.ContainsAny(p.Value, "\\*?[") {
-				return "", false
-			}
-			b.WriteString(p.Value)
-		case *syntax.SglQuoted:
-			if p.Dollar {
-				return "", false
-			}
-			b.WriteString(p.Value)
-		case *syntax.DblQuoted:
-			for _, dp := range p.Parts {
-				lit, isLit := dp.(*syntax.Lit)
-				if !isLit || strings.Contains(lit.Value, "\\") {
-					return "", false
-				}
-				b.WriteString(lit.Value)
-			}
-		default:
-			return "", false
-		}
-	}
-	return b.String(), true
 }
 
 // stdinSelfName reports a redirection source that is the command's current
@@ -1093,28 +944,28 @@ func heredocDelimQuoted(delim *syntax.Word) bool {
 }
 
 // heredocText is the text a heredoc body or here-string word hands a
-// command's standard input. A command substitution that only prints literal
-// text (echo, printf) is replaced by that text, as the shell expands it, and
-// $HOME stays as written: a shell reading the text expands it to the same
-// value. Other expansions stay in their source form, so a shell reading the
-// text as a script sees them as the dynamic words they are.
+// command's standard input. $HOME stays as written (a shell reading the text
+// expands it to the same value) and a variable the text sets once to literal
+// text is replaced by that value. Other expansions stay in their source form,
+// so a shell reading the text as a script sees them as the dynamic words they
+// are.
 //
 // dynamic reports a part kept in source form: an expansion the shell
 // performs before the command reads the text, whose result the text does not
 // show.
-func (w *cwWalker) heredocText(word *syntax.Word, literal bool, depth int) (text string, dynamic bool) {
+func (w *cwWalker) heredocText(word *syntax.Word, literal bool) (text string, dynamic bool) {
 	var b strings.Builder
 	expansion := func(part syntax.WordPart) {
-		switch p := part.(type) {
-		case *syntax.CmdSubst:
-			if lit, ok := w.resolveSimpleCmdSubst(p, depth); ok {
-				b.WriteString(lit)
-				return
-			}
-		case *syntax.ParamExp:
-			if isSimpleParam(p, "HOME") {
-				b.WriteString(printSyntaxNode(p))
-				return
+		if p, ok := part.(*syntax.ParamExp); ok {
+			if name, simple := simpleParamName(p); simple {
+				if name == "HOME" && w.vi.assigned("HOME") == 0 {
+					b.WriteString(printSyntaxNode(p))
+					return
+				}
+				if val, lit := w.literalVar(name); lit {
+					b.WriteString(val)
+					return
+				}
 			}
 		}
 		b.WriteString(printSyntaxNode(part))
@@ -1171,6 +1022,15 @@ func unescapeHeredocLit(s string) string {
 		b.WriteByte(s[i])
 	}
 	return b.String()
+}
+
+// literalVar returns the literal value of a variable the text sets once
+// before the statement being walked (see cwVarInfo.literalValue).
+func (w *cwWalker) literalVar(name string) (string, bool) {
+	if w.vi == nil {
+		return "", false
+	}
+	return w.vi.literalValue(name, w.vi.cur)
 }
 
 func (w *cwWalker) walkRedirs(redirs []*syntax.Redirect, depth int) {
@@ -1328,9 +1188,6 @@ func (w *cwWalker) walkAssign(a *syntax.Assign, perCommand bool, depth int) {
 	if a.Name != nil {
 		name = a.Name.Value
 	}
-	if name == "IFS" {
-		w.ifsSet = true
-	}
 	hookEnv := name == "PROMPT_COMMAND" || name == "BASH_ENV" || name == "ENV"
 	if hookEnv {
 		// A shell runs this command, or sources this file, at a time the
@@ -1347,23 +1204,6 @@ func (w *cwWalker) walkAssign(a *syntax.Assign, perCommand bool, depth int) {
 			w.scriptWords(v.val)
 			if v.dynamic {
 				w.recordDynamicWord(v)
-			}
-		}
-		if !perCommand && name != "" && !v.dynamic && v.val != "" {
-			w.recordVar(name, v.val)
-		}
-		if v.opaque {
-			// The variable holds text the text does not show, here and,
-			// set for one command, in the shells that command starts.
-			w.taint(name)
-		}
-		if name == "HOME" && (perCommand || v.dynamic) {
-			// A HOME set for one command reaches the shells it starts, and
-			// one set at run time keeps its written form; home-relative
-			// targets read through both.
-			w.recordVar(name, v.val)
-			for _, pv := range v.possibleVals {
-				w.recordVar(name, pv)
 			}
 		}
 	}
@@ -1387,7 +1227,7 @@ func (w *cwWalker) walkBinaryCmd(bc *syntax.BinaryCmd, pipedFrom []cwWordVal, de
 				}
 				savedStdin, savedUnknown := w.stdin, w.stdinUnknown
 				stagePiped := pipedFrom
-				if in, ok, keepPipe := w.stdinOf(bc.X.Redirs, depth); ok {
+				if in, ok, keepPipe := w.stdinOf(bc.X.Redirs); ok {
 					w.stdin, w.stdinUnknown = in, in == nil
 					if !keepPipe {
 						stagePiped = nil
@@ -1402,7 +1242,6 @@ func (w *cwWalker) walkBinaryCmd(bc *syntax.BinaryCmd, pipedFrom []cwWordVal, de
 				w.stdin, w.stdinUnknown = savedStdin, savedUnknown
 			} else {
 				w.walkStmt(bc.X, pipedFrom, depth)
-				stageWords = w.stageOutput(bc.X)
 			}
 		}
 		w.leaveSubshell(scope)
@@ -1427,46 +1266,6 @@ func (w *cwWalker) walkBinaryCmd(bc *syntax.BinaryCmd, pipedFrom []cwWordVal, de
 	}
 }
 
-// stageOutput is what a pipeline stage that is not a simple command writes
-// to the pipe: the words of the one simple command a group or subshell
-// holds, read like a simple stage's words. Any other output is not shown by
-// the text: nil, so a command that reads the pipe as a script or as
-// operands reports what it reads as unseen.
-func (w *cwWalker) stageOutput(stmt *syntax.Stmt) []cwWordVal {
-	for stmt != nil && len(stmt.Redirs) == 0 {
-		var inner []*syntax.Stmt
-		switch c := stmt.Cmd.(type) {
-		case *syntax.Block:
-			inner = c.Stmts
-		case *syntax.Subshell:
-			inner = c.Stmts
-		case *syntax.CallExpr:
-			if len(c.Assigns) > 0 || len(c.Args) == 0 {
-				break
-			}
-			var words []cwWordVal
-			for _, arg := range c.Args {
-				words = append(words, w.resolveWordQuiet(arg)...)
-			}
-			if len(words) > 0 {
-				return words
-			}
-		}
-		if len(inner) != 1 {
-			break
-		}
-		stmt = inner[0]
-	}
-	return nil
-}
-
-// resolveWordQuiet resolves a word whose substitutions were already walked,
-// without recording their targets a second time.
-func (w *cwWalker) resolveWordQuiet(word *syntax.Word) []cwWordVal {
-	probe := &cwWalker{sentinel: w.sentinel, vars: w.vars, funcs: w.funcs, aliases: w.aliases, opaqueVars: w.opaqueVars, ifsSet: w.ifsSet}
-	return probe.resolveWord(word, maxCommandWriteDepth)
-}
-
 func (w *cwWalker) walkIfClause(ic *syntax.IfClause, pipedFrom []cwWordVal, depth int) {
 	for cur := ic; cur != nil; cur = cur.Else {
 		w.walkStmts(cur.Cond, pipedFrom, depth)
@@ -1479,23 +1278,8 @@ func (w *cwWalker) walkIfClause(ic *syntax.IfClause, pipedFrom []cwWordVal, dept
 func (w *cwWalker) walkForClause(fc *syntax.ForClause, pipedFrom []cwWordVal, depth int) {
 	switch loop := fc.Loop.(type) {
 	case *syntax.WordIter:
-		varName := ""
-		if loop.Name != nil {
-			varName = loop.Name.Value
-		}
 		for _, item := range loop.Items {
-			for _, v := range w.resolveWord(item, depth) {
-				if varName != "" && !v.dynamic && v.val != "" {
-					w.recordVar(varName, v.val)
-				}
-				if v.opaque {
-					w.taint(varName)
-				}
-			}
-		}
-		if loop.Items == nil && !loop.InPos.IsValid() && w.opaqueVars["@"] {
-			// for name; do ... reads the positional parameters.
-			w.taint(varName)
+			w.resolveWord(item, depth)
 		}
 	case *syntax.CStyleLoop:
 		w.walkArithm(loop.Init, depth)
@@ -1719,7 +1503,13 @@ func (w *cwWalker) reparseSplitDollarParts(parts []syntax.WordPart, asDocument b
 func (w *cwWalker) walkWordPartSubsts(part syntax.WordPart, depth int) {
 	switch p := part.(type) {
 	case *syntax.DblQuoted:
-		for _, inner := range p.Parts {
+		parts := p.Parts
+		if reword := w.reparseSplitDollarParts(parts, false); reword != nil && len(reword.Parts) == 1 {
+			if rdq, ok := reword.Parts[0].(*syntax.DblQuoted); ok {
+				parts = rdq.Parts
+			}
+		}
+		for _, inner := range parts {
 			w.walkWordPartSubsts(inner, depth)
 		}
 	case *syntax.CmdSubst:
@@ -1781,679 +1571,6 @@ func printSyntaxNode(n syntax.Node) string {
 	var b strings.Builder
 	_ = syntax.NewPrinter().Print(&b, n)
 	return b.String()
-}
-
-// settlePending reads words whose letter sequence left a \ or ` before a
-// part this reader has already unquoted, or before an expansion. Bash scans
-// the expanded text again, so the \ can expose a quote or expansion the
-// text quoted, and the ` opens a command substitution: commands may run
-// that the text does not show, wherever the word is used, and the word
-// stands for files the text does not name.
-func (w *cwWalker) settlePending(words []cwWordVal) {
-	for i := range words {
-		if words[i].escNext || words[i].tickNext {
-			w.unseen()
-			words[i].dynamic, words[i].glob = true, true
-			words[i].escNext, words[i].tickNext = false, false
-		}
-	}
-}
-
-// braceEscapeExact reports literal text a letter sequence's \ can quote
-// without exposing anything: its first character is plain, or the text's
-// own \ quotes a character that is not $, `, a quote, \ or a line break,
-// so the pair only keeps that \ in the word.
-func braceEscapeExact(raw string) bool {
-	if !strings.HasPrefix(raw, `\`) {
-		return true
-	}
-	return len(raw) >= 2 && !strings.ContainsRune("$`'\"\\\n", rune(raw[1]))
-}
-
-// resolveWord walks all nested substitutions in word at the current w.cwd and
-// resolves word into one or more shell words (splitting on unquoted $IFS and
-// expanding bounded unquoted brace expressions).
-func (w *cwWalker) resolveWord(word *syntax.Word, depth int) []cwWordVal {
-	return w.resolveWordIn(word, depth, true)
-}
-
-// resolveWordIn resolves word. whole reports a complete shell word; a brace
-// alternative is not, so a \ or ` a letter sequence leaves at its end is
-// resolved by what follows in the enclosing word, which this call does not
-// see: the word is then marked as one the text does not show.
-func (w *cwWalker) resolveWordIn(word *syntax.Word, depth int, whole bool) []cwWordVal {
-	if word == nil {
-		return nil
-	}
-	// Expand unquoted brace expressions into BraceExp AST nodes (mutates our
-	// owned AST node; quoted strings are left untouched by SplitBraces).
-	syntax.SplitBraces(word)
-
-	// We accumulate a list of output words; an unquoted $IFS starts a new
-	// group of words.
-	var groups [][]cwWordVal
-	cur := []cwWordVal{{}}
-	hasCur := false
-
-	appendLiteral := func(text string, dyn bool, extra []string) {
-		hasCur = true
-		for i := range cur {
-			cur[i].val += text
-			if dyn {
-				cur[i].dynamic = true
-			}
-			if len(extra) > 0 {
-				cur[i].possibleVals = append(cur[i].possibleVals, extra...)
-			}
-		}
-	}
-
-	flushGroup := func() {
-		if hasCur {
-			if !whole {
-				// The end of a brace alternative is not the end of the
-				// word: what follows it is not seen here.
-				w.settlePending(cur)
-			}
-			for i := range cur {
-				// At the end of the word bash removes a lone \ and keeps a
-				// lone ` as text.
-				cur[i].escNext, cur[i].tickNext = false, false
-			}
-			groups = append(groups, cur)
-			cur = []cwWordVal{{}}
-			hasCur = false
-		}
-	}
-
-	// markOpaque marks the current words as holding opaque text outside
-	// quotes.
-	markOpaque := func() {
-		for i := range cur {
-			cur[i].dynamic, cur[i].opaque, cur[i].split = true, true, true
-		}
-	}
-
-	// appendExpanded appends the result of an unquoted expansion whose text
-	// is known: bash splits it on blanks (IFS unset or default) and expands
-	// each field as a pattern.
-	appendExpanded := func(text string) {
-		if text != "" && isIFSBlank(text[0]) {
-			flushGroup()
-		}
-		fields := strings.FieldsFunc(text, func(r rune) bool { return r == ' ' || r == '\t' || r == '\n' })
-		for k, f := range fields {
-			if k > 0 {
-				flushGroup()
-			}
-			appendLiteral(f, false, nil)
-			if strings.ContainsAny(f, "*?[") {
-				for i := range cur {
-					cur[i].dynamic, cur[i].glob = true, true
-				}
-			}
-		}
-		if len(fields) > 0 && isIFSBlank(text[len(text)-1]) {
-			flushGroup()
-		}
-	}
-
-	for _, part := range word.Parts {
-		if _, isLit := part.(*syntax.Lit); !isLit {
-			w.settlePending(cur)
-		}
-		switch p := part.(type) {
-		case *syntax.Lit:
-			hasCur = true
-			plain, plainGlob := unescapeUnquotedLit(p.Value)
-			for i := range cur {
-				val, isGlob := plain, plainGlob
-				switch {
-				case cur[i].escNext && braceEscapeExact(p.Value):
-					// The sequence's \ quotes the first character of this
-					// text, as bash's quote removal reads them together; the
-					// rest of the text keeps its own escapes.
-					val, isGlob = unescapeUnquotedLit(`\` + p.Value)
-					cur[i].escNext = false
-				case cur[i].escNext || cur[i].tickNext:
-					// A \ that escapes this text's own \, exposing the
-					// character that one quoted, or a ` that opens a command
-					// substitution in this text.
-					w.settlePending(cur[i : i+1])
-				}
-				cur[i].val += w.restore(val)
-				if isGlob {
-					cur[i].dynamic, cur[i].glob = true, true
-				}
-			}
-		case *syntax.SglQuoted:
-			val := p.Value
-			if p.Dollar {
-				val = decodeANSIC(val)
-			}
-			val = w.restore(val)
-			appendLiteral(val, false, nil)
-		case *syntax.DblQuoted:
-			hasCur = true
-			w.resolveDblQuoted(p, &cur, depth)
-		case *syntax.ParamExp:
-			w.walkParamExpNested(p, depth)
-			if isSimpleParam(p, "IFS") {
-				// Unquoted $IFS / ${IFS} acts as a word separator.
-				flushGroup()
-				continue
-			}
-			text, dyn, extra, opaque := w.evalParamExp(p)
-			appendLiteral(text, dyn, extra)
-			if opaque {
-				markOpaque()
-			}
-		case *syntax.CmdSubst:
-			if lit, ok := w.resolveSimpleCmdSubst(p, depth); ok && !w.ifsSet {
-				appendExpanded(lit)
-			} else {
-				w.walkCmdSubst(p, depth)
-				appendLiteral(w.restore(printSyntaxNode(p)), true, nil)
-				markOpaque()
-			}
-		case *syntax.ProcSubst:
-			w.walkProcSubst(p, depth)
-			hasCur = true
-			for i := range cur {
-				cur[i].val += w.restore(printSyntaxNode(p))
-				cur[i].dynamic = true
-				if len(word.Parts) == 1 {
-					// The word is the pipe itself; its commands were read.
-					cur[i].procSubst = true
-				} else {
-					// A pipe's /dev/fd name joined to other text names a
-					// path the text does not show.
-					cur[i].opaque = true
-				}
-			}
-		case *syntax.ArithmExp:
-			w.walkArithm(p.X, depth)
-			appendLiteral(w.restore(printSyntaxNode(p)), true, nil)
-			markOpaque()
-		case *syntax.ExtGlob:
-			appendLiteral(w.restore(printSyntaxNode(p)), true, nil)
-			for i := range cur {
-				cur[i].glob = true
-			}
-		case *syntax.BraceExp:
-			hasCur = true
-			cur = w.expandBracePart(cur, p, depth)
-		default:
-			appendLiteral(w.restore(printSyntaxNode(p)), true, nil)
-			markOpaque()
-		}
-	}
-	flushGroup()
-
-	var out []cwWordVal
-	for _, g := range groups {
-		out = append(out, g...)
-	}
-	// A word consisting solely of "$@" or "$*" with no surrounding literal text
-	// expands to unknown positional arguments; mark it dynamic so it fails closed
-	// if passed as a target or command.
-	if len(out) == 1 && out[0].val == "" && wordHasOnlyPositionalParam(word) {
-		out[0].dynamic = true
-	}
-	return out
-}
-
-func wordHasOnlyPositionalParam(word *syntax.Word) bool {
-	if len(word.Parts) != 1 {
-		return false
-	}
-	switch p := word.Parts[0].(type) {
-	case *syntax.ParamExp:
-		return isSimpleParam(p, "@") || isSimpleParam(p, "*")
-	case *syntax.DblQuoted:
-		if len(p.Parts) == 1 {
-			if pe, ok := p.Parts[0].(*syntax.ParamExp); ok {
-				return isSimpleParam(pe, "@") || isSimpleParam(pe, "*")
-			}
-		}
-	}
-	return false
-}
-
-func (w *cwWalker) resolveDblQuoted(dq *syntax.DblQuoted, cur *[]cwWordVal, depth int) {
-	parts := dq.Parts
-	if reword := w.reparseSplitDollarParts(parts, false); reword != nil && len(reword.Parts) == 1 {
-		if rdq, ok := reword.Parts[0].(*syntax.DblQuoted); ok {
-			parts = rdq.Parts
-		}
-	}
-	appendTo := func(text string, dyn bool, extra []string) {
-		for i := range *cur {
-			(*cur)[i].val += text
-			if dyn {
-				(*cur)[i].dynamic = true
-			}
-			if len(extra) > 0 {
-				(*cur)[i].possibleVals = append((*cur)[i].possibleVals, extra...)
-			}
-		}
-	}
-	// markOpaque marks the words as holding opaque text inside quotes: one
-	// word, not split.
-	markOpaque := func() {
-		for i := range *cur {
-			(*cur)[i].dynamic, (*cur)[i].opaque = true, true
-		}
-	}
-	for _, part := range parts {
-		switch p := part.(type) {
-		case *syntax.Lit:
-			appendTo(w.restore(unescapeDoubleQuotedLit(p.Value)), false, nil)
-		case *syntax.ParamExp:
-			w.walkParamExpNested(p, depth)
-			text, dyn, extra, opaque := w.evalParamExp(p)
-			appendTo(text, dyn, extra)
-			if opaque {
-				markOpaque()
-			}
-		case *syntax.CmdSubst:
-			if lit, ok := w.resolveSimpleCmdSubst(p, depth); ok {
-				appendTo(lit, false, nil)
-			} else {
-				w.walkCmdSubst(p, depth)
-				appendTo(w.restore(printSyntaxNode(p)), true, nil)
-				markOpaque()
-			}
-		case *syntax.ArithmExp:
-			w.walkArithm(p.X, depth)
-			appendTo(w.restore(printSyntaxNode(p)), true, nil)
-			markOpaque()
-		default:
-			w.walkWordPartSubsts(p, depth)
-			appendTo(w.restore(printSyntaxNode(p)), true, nil)
-			markOpaque()
-		}
-	}
-}
-
-func (w *cwWalker) expandBracePart(cur []cwWordVal, be *syntax.BraceExp, depth int) []cwWordVal {
-	var alts []cwWordVal
-	if be.Sequence {
-		seq, ok := expandBraceSequence(be.Elems)
-		if !ok {
-			// A sequence past maxCommandBraceExpansions (or one this
-			// reader does not expand) names files the text does not show.
-			w.partial = true
-			for i := range cur {
-				cur[i].val += w.restore(printSyntaxNode(be))
-				cur[i].dynamic = true
-				cur[i].glob = true
-			}
-			return cur
-		}
-		for _, s := range seq {
-			switch s {
-			case `\`:
-				// Removed by quote removal, quoting what follows it.
-				alts = append(alts, cwWordVal{escNext: true})
-			case "`":
-				alts = append(alts, cwWordVal{val: s, tickNext: true})
-			case "[", "]":
-				// Read again as a pattern bracket: the word may glob.
-				alts = append(alts, cwWordVal{val: s, dynamic: true, glob: true})
-			default:
-				alts = append(alts, cwWordVal{val: s})
-			}
-		}
-	} else {
-		for _, elem := range be.Elems {
-			resolved := w.resolveWordIn(elem, depth, false)
-			if len(resolved) == 0 {
-				alts = append(alts, cwWordVal{})
-			} else {
-				alts = append(alts, resolved...)
-			}
-		}
-	}
-	if len(cur)*len(alts) > maxCommandBraceExpansions {
-		// Past the bound the alternatives are not read, so the word stands
-		// for files the text does not show, as an unquoted glob does: a
-		// write to it reports an incomplete check instead of only its prefix.
-		w.partial = true
-		for i := range cur {
-			cur[i].dynamic = true
-			cur[i].glob = true
-		}
-		return cur
-	}
-	next := make([]cwWordVal, 0, len(cur)*len(alts))
-	for _, base := range cur {
-		for _, alt := range alts {
-			combined := cwWordVal{
-				val:       base.val + alt.val,
-				dynamic:   base.dynamic || alt.dynamic,
-				glob:      base.glob || alt.glob,
-				procSubst: base.procSubst || alt.procSubst,
-				opaque:    base.opaque || alt.opaque,
-				split:     base.split || alt.split,
-				escNext:   alt.escNext,
-				tickNext:  alt.tickNext,
-			}
-			if len(base.possibleVals) > 0 || len(alt.possibleVals) > 0 {
-				combined.possibleVals = append(append([]string(nil), base.possibleVals...), alt.possibleVals...)
-			}
-			next = append(next, combined)
-		}
-	}
-	return next
-}
-
-// expandBraceSequence expands a {x..y[..incr]} sequence the way bash does
-// (bash(1), Brace Expansion; braces.c): integers count by the step's
-// magnitude, a step of 0 counts by 1, and when either end is written with
-// a leading zero (0N or -0N) every term is zero-padded to the longer end's
-// width, a minus sign counting toward it. Two single ASCII letters count
-// through the ASCII table, so {A..z} also yields [ \ ] ^ _ and `. ok is false
-// for any other form, or one past maxCommandBraceExpansions terms.
-func expandBraceSequence(elems []*syntax.Word) ([]string, bool) {
-	if len(elems) < 2 || len(elems) > 3 {
-		return nil, false
-	}
-	startStr, endStr := elems[0].Lit(), elems[1].Lit()
-	if startStr == "" || endStr == "" {
-		return nil, false
-	}
-	step := 1
-	if len(elems) == 3 {
-		s, err := strconv.Atoi(elems[2].Lit())
-		// math.MinInt negates to itself, so its magnitude cannot be taken;
-		// bash leaves that sequence unexpanded.
-		if err != nil || s == math.MinInt {
-			return nil, false
-		}
-		if s < 0 {
-			s = -s
-		}
-		if s > 0 {
-			step = s
-		}
-	}
-	if a, errA := strconv.Atoi(startStr); errA == nil {
-		if b, errB := strconv.Atoi(endStr); errB == nil {
-			width := braceZeroWidth(startStr, endStr)
-			dir := step
-			if a > b {
-				dir = -step
-			}
-			var out []string
-			for x := a; ; x += dir {
-				if width > 0 {
-					out = append(out, fmt.Sprintf("%0*d", width, x))
-				} else {
-					out = append(out, strconv.Itoa(x))
-				}
-				if len(out) > maxCommandBraceExpansions {
-					return nil, false
-				}
-				// A next value past the integer range is also past b.
-				next := x + dir
-				if (dir > 0 && (next < x || next > b)) || (dir < 0 && (next > x || next < b)) {
-					break
-				}
-			}
-			return out, true
-		}
-	}
-	if len(startStr) == 1 && len(endStr) == 1 && isASCIILetter(startStr[0]) && isASCIILetter(endStr[0]) {
-		a, b := startStr[0], endStr[0]
-		// A letter range spans at most 'z'-'A', and bash yields only the
-		// start value once the step exceeds the range, so clamping the step
-		// before narrowing it to a rune keeps the expansion exact.
-		lstep := min(step, int('z'-'A')+1)
-		rdir := rune(lstep)
-		if a > b {
-			rdir = -rdir
-		}
-		var out []string
-		for x := rune(a); ; x += rdir {
-			out = append(out, string(x))
-			if len(out) > maxCommandBraceExpansions {
-				return nil, false
-			}
-			if (rdir > 0 && x+rdir > rune(b)) || (rdir < 0 && x+rdir < rune(b)) {
-				break
-			}
-		}
-		return out, true
-	}
-	return nil, false
-}
-
-// braceZeroWidth is the width bash pads an integer sequence's terms to: the
-// longer end's length when either end is written 0N or -0N, else 0.
-func braceZeroWidth(start, end string) int {
-	padded := func(s string) bool {
-		return len(s) > 1 && s[0] == '0' || len(s) > 2 && s[0] == '-' && s[1] == '0'
-	}
-	if !padded(start) && !padded(end) {
-		return 0
-	}
-	return max(len(start), len(end))
-}
-
-func isASCIILetter(c byte) bool {
-	return c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z'
-}
-
-func isSimpleParam(pe *syntax.ParamExp, name string) bool {
-	return pe != nil &&
-		pe.Param != nil && pe.Param.Value == name &&
-		!pe.Excl && !pe.Length && !pe.Width && !pe.IsSet &&
-		pe.Index == nil && pe.Slice == nil && pe.Repl == nil && pe.Exp == nil && pe.Names == 0 && pe.NestedParam == nil
-}
-
-func isHomeSlash(pe *syntax.ParamExp) bool {
-	if pe == nil || pe.Param == nil || pe.Param.Value != "HOME" || pe.Slice == nil {
-		return false
-	}
-	off, ok1 := pe.Slice.Offset.(*syntax.Word)
-	ln, ok2 := pe.Slice.Length.(*syntax.Word)
-	return ok1 && ok2 && off.Lit() == "0" && ln.Lit() == "1"
-}
-
-// evalParamExp reads a parameter expansion. opaque reports a value the text
-// assigned from an opaque source, or an opaque word inside the expansion
-// (${x:-$(cmd)}): see cwWordVal.opaque.
-func (w *cwWalker) evalParamExp(pe *syntax.ParamExp) (text string, dynamic bool, extra []string, opaque bool) {
-	switch {
-	case isSimpleParam(pe, "HOME"):
-		return "$HOME", false, nil, w.opaqueVars["HOME"]
-	case isHomeSlash(pe):
-		return "/", false, nil, false
-	case isSimpleParam(pe, "@") || isSimpleParam(pe, "*"):
-		if known := w.vars["@"]; len(known) > 0 || w.opaqueVars["@"] {
-			// Positional parameters the text set with `set --`, or that
-			// a script or function was given.
-			return w.restore(printSyntaxNode(pe)), true, known, w.opaqueVars["@"]
-		}
-		// Empty positional parameter (e.g. "r$@m" -> "rm"). A standalone "$@"
-		// word is still marked dynamic by resolveWord.
-		return "", false, nil, false
-	}
-	if pe.Param != nil {
-		name := pe.Param.Value
-		opaque = w.opaqueVars[name] || (isAllDigits(name) || name == "@" || name == "*") && w.opaqueVars["@"]
-	}
-	if pe.Exp != nil && w.wordOpaque(pe.Exp.Word) {
-		opaque = true
-		if pe.Param != nil && (pe.Exp.Op == syntax.AssignUnset || pe.Exp.Op == syntax.AssignUnsetOrNull) {
-			// ${x:=$(cmd)} assigns x the opaque text.
-			w.taint(pe.Param.Value)
-		}
-	}
-	if pe.Repl != nil && (w.wordOpaque(pe.Repl.Orig) || w.wordOpaque(pe.Repl.With)) {
-		opaque = true
-	}
-	if pe.Param != nil {
-		if known := w.vars[pe.Param.Value]; len(known) > 0 {
-			extra = append(extra, known...)
-		}
-		if isAllDigits(pe.Param.Value) {
-			// shift and set inside functions move values between positions,
-			// so any value set assigned may reach any $N.
-			extra = append(extra, w.vars["@"]...)
-		}
-	}
-	if pe.Exp != nil && pe.Exp.Word != nil {
-		// Surface static fallback text (e.g. ${TARGET:-.envrc}) as a possible
-		// target without walking substitutions twice (already walked in
-		// walkParamExpNested).
-		if lit := staticWordText(pe.Exp.Word, w.sentinel); lit != "" {
-			extra = append(extra, lit)
-		}
-	}
-	return w.restore(printSyntaxNode(pe)), true, extra, opaque
-}
-
-// wordOpaque reports a word holding an opaque part (see cwWordVal.opaque):
-// a command substitution not reduced exactly, an arithmetic expansion, a
-// process substitution, or a parameter expansion that is opaque.
-func (w *cwWalker) wordOpaque(word *syntax.Word) bool {
-	if word == nil {
-		return false
-	}
-	var visit func(parts []syntax.WordPart) bool
-	visit = func(parts []syntax.WordPart) bool {
-		for _, part := range parts {
-			switch p := part.(type) {
-			case *syntax.CmdSubst:
-				if _, ok := w.resolveSimpleCmdSubst(p, 0); !ok {
-					return true
-				}
-			case *syntax.ArithmExp, *syntax.ProcSubst:
-				return true
-			case *syntax.ParamExp:
-				if _, _, _, opaque := w.evalParamExp(p); opaque {
-					return true
-				}
-			case *syntax.DblQuoted:
-				if visit(p.Parts) {
-					return true
-				}
-			}
-		}
-		return false
-	}
-	return visit(word.Parts)
-}
-
-// isIFSBlank reports a character the default IFS splits words on.
-func isIFSBlank(c byte) bool {
-	return c == ' ' || c == '\t' || c == '\n'
-}
-
-// staticWordText extracts literal text from word if it contains only literal
-// and quoted literal parts (no substitutions).
-func staticWordText(word *syntax.Word, sentinel rune) string {
-	if word == nil {
-		return ""
-	}
-	var b strings.Builder
-	for _, part := range word.Parts {
-		switch p := part.(type) {
-		case *syntax.Lit:
-			v, _ := unescapeUnquotedLit(p.Value)
-			b.WriteString(restoreCR(v, sentinel))
-		case *syntax.SglQuoted:
-			v := p.Value
-			if p.Dollar {
-				v = decodeANSIC(v)
-			}
-			b.WriteString(restoreCR(v, sentinel))
-		case *syntax.DblQuoted:
-			for _, dp := range p.Parts {
-				lit, ok := dp.(*syntax.Lit)
-				if !ok {
-					return ""
-				}
-				b.WriteString(restoreCR(unescapeDoubleQuotedLit(lit.Value), sentinel))
-			}
-		default:
-			return ""
-		}
-	}
-	return b.String()
-}
-
-// resolveSimpleCmdSubst resolves a substitution that runs only bash's echo
-// or printf builtin with static words, such as $(echo cp) or
-// $(printf '\056envrc'), to the text the shell substitutes: the command's
-// exact output (see echoPrintfOutput) without its trailing newlines. ok is
-// false for every other substitution: its text is not shown.
-func (w *cwWalker) resolveSimpleCmdSubst(cs *syntax.CmdSubst, depth int) (string, bool) {
-	if depth >= maxCommandWriteDepth || len(cs.Stmts) != 1 {
-		return "", false
-	}
-	stmt := cs.Stmts[0]
-	if len(stmt.Redirs) > 0 || stmt.Negated || stmt.Background {
-		return "", false
-	}
-	ce, ok := stmt.Cmd.(*syntax.CallExpr)
-	if !ok || len(ce.Assigns) > 0 || len(ce.Args) == 0 {
-		return "", false
-	}
-	// Only resolve when every word is purely static (no nested dynamic parts
-	// or substitutions that need full walking).
-	args := make([]string, 0, len(ce.Args))
-	for _, word := range ce.Args {
-		if !isPurelyStaticWord(word) || unquotedExpands(word) {
-			return "", false
-		}
-		args = append(args, staticWordText(word, w.sentinel))
-	}
-	// A function or alias of the same name runs instead of the builtin.
-	name := strings.TrimPrefix(args[0], `\`)
-	if w.funcs[name] || w.aliases[name] {
-		return "", false
-	}
-	out, ok := echoPrintfOutput(args)
-	if !ok {
-		return "", false
-	}
-	return strings.TrimRight(out, "\n"), true
-}
-
-// unquotedExpands reports unquoted literal text bash expands further: a
-// pattern character (*, ?, [) or a brace, which may name other words.
-func unquotedExpands(word *syntax.Word) bool {
-	for _, part := range word.Parts {
-		if lit, ok := part.(*syntax.Lit); ok {
-			if _, glob := unescapeUnquotedLit(lit.Value); glob || strings.ContainsAny(lit.Value, "{[") {
-				return true
-			}
-		}
-	}
-	return false
-}
-
-func isPurelyStaticWord(word *syntax.Word) bool {
-	if word == nil {
-		return false
-	}
-	for _, part := range word.Parts {
-		switch p := part.(type) {
-		case *syntax.Lit, *syntax.SglQuoted:
-		case *syntax.DblQuoted:
-			for _, dp := range p.Parts {
-				if _, ok := dp.(*syntax.Lit); !ok {
-					return false
-				}
-			}
-		default:
-			return false
-		}
-	}
-	return true
 }
 
 // unescapeUnquotedLit decodes bash backslash escapes in an unquoted *syntax.Lit
@@ -2650,15 +1767,11 @@ func (w *cwWalker) commandWordsWithPipe(wordVals, pipedFrom []cwWordVal, depth i
 	defer func() { w.pipedDynamic, w.curPipe = savedPipedDynamic, savedPipe }()
 	for len(wordVals) > 0 {
 		if isAssignment(wordVals[0].val) {
-			w.noteHomeAssignment(wordVals[0].val)
-			varName, value, _ := strings.Cut(wordVals[0].val, "=")
+			_, value, _ := strings.Cut(wordVals[0].val, "=")
 			w.possibly(value)
 			w.scriptWords(value)
 			if wordVals[0].dynamic {
 				w.recordDynamicWord(wordVals[0])
-			}
-			if wordVals[0].opaque {
-				w.taint(strings.TrimSuffix(varName, "+"))
 			}
 			wordVals = wordVals[1:]
 			continue
@@ -2673,7 +1786,7 @@ func (w *cwWalker) commandWordsWithPipe(wordVals, pipedFrom []cwWordVal, depth i
 		name := cwCommandName(wordVals[0].val)
 		if !strings.HasPrefix(wordVals[0].val, `\`) && !strings.ContainsRune(wordVals[0].val, '/') {
 			if body, ok := w.aliasBodies[rawBase]; ok {
-				if cwAnyOpaque(wordVals[1:]) {
+				if cwAnyInexact(wordVals[1:]) {
 					// The alias text is read again with the arguments as
 					// literal words, so an opaque argument would read as
 					// its own spelling: the command it reaches may write it.
@@ -2691,10 +1804,7 @@ func (w *cwWalker) commandWordsWithPipe(wordVals, pipedFrom []cwWordVal, depth i
 				return
 			}
 			if w.funcs[rawBase] || w.funcs[name] {
-				// The body reads the call's arguments as $1, $@ and the like.
-				w.withPositionalTaint(cwAnyOpaque(wordVals[1:]), func() {
-					w.callFunc(rawBase, name, pipedFrom, depth)
-				})
+				w.callFunc(rawBase, name, pipedFrom, depth)
 				w.unknownWords(wordVals[1:])
 				return
 			}
@@ -2752,12 +1862,10 @@ func (w *cwWalker) commandWordsWithPipe(wordVals, pipedFrom []cwWordVal, depth i
 
 // dynamicCommand reads a command whose name is dynamic. A name only the
 // environment holds runs a program the text does not show, as an unknown
-// command does: its words are possible targets. An opaque name may be any
-// command, a writer among them: split into words it is a whole command the
-// text does not show, and given an opaque argument it may write that
-// argument.
+// command does: its words are possible targets. A name that is not exact may
+// be any command, a writer among them, so the check is incomplete.
 func (w *cwWalker) dynamicCommand(wordVals []cwWordVal) {
-	if wordVals[0].opaque && (wordVals[0].split || cwAnyOpaque(wordVals[1:])) {
+	if wordVals[0].inexact {
 		w.unseen()
 	}
 	w.recordDynamicWord(wordVals[0])
@@ -2796,25 +1904,6 @@ func quoteArgsForRescan(args []string) []string {
 	return out
 }
 
-// setPositionalArgs returns the words `set` assigns to the positional
-// parameters: those after --, or from the first word that is not an option.
-func setPositionalArgs(args []cwWordVal) []cwWordVal {
-	for i := 0; i < len(args); i++ {
-		a := args[i].val
-		switch {
-		case a == "--" || a == "-":
-			return args[i+1:]
-		case len(a) > 1 && (a[0] == '-' || a[0] == '+'):
-			if strings.ContainsRune(a[1:], 'o') {
-				i++
-			}
-		default:
-			return args[i:]
-		}
-	}
-	return nil
-}
-
 func isKnownNonReadOnlyCommand(name string) bool {
 	switch name {
 	case "cp", "mv", "install", "ln", "link", "rm", "rmdir", "unlink", "shred", "mkfifo", "mknod",
@@ -2831,46 +1920,17 @@ func isKnownNonReadOnlyCommand(name string) bool {
 
 func (w *cwWalker) dispatchCommand(name string, wordVals, argVals []cwWordVal, args []string, depth int, keepCwd *bool) bool {
 	switch name {
-	case "set":
-		// set -- a b (or set a b) assigns the positional parameters that
-		// $@, $* and $1... later read.
-		positional := setPositionalArgs(argVals)
-		for i, v := range positional {
-			w.recordVar("@", v.val)
-			w.recordVar(strconv.Itoa(i+1), v.val)
-			if v.dynamic {
-				w.recordDynamicWord(v)
-			}
-			if v.opaque {
-				w.taint("@")
-			}
-		}
-		if len(positional) > maxRecordedVarValues {
-			// Values past the record cap are not followed through $@ and
-			// $N; read every one as a possible target instead.
-			w.partial = true
-			for _, v := range positional {
-				w.possibly(v.val)
-			}
-		}
-		return true
 	case "cd", "pushd":
-		if cwAnyOpaque(argVals) {
-			// A directory the text computes and does not show: a relative
-			// path written under it is a file the text does not show.
-			w.partial = true
-			w.cwd = cwOpaqueDir
-		} else if cwAnyDynamic(argVals) {
-			// Dynamic directory change means subsequent relative paths are
-			// relative to a directory the text does not show, as they are
-			// to the directory the call inherits. The written names are
-			// still read as targets.
-			w.partial = true
-			w.cwd = ""
-		} else {
-			w.changeDir(args)
-		}
+		w.changeDirWords(name, args, argVals)
 		*keepCwd = true
+		return true
+	case "popd":
+		// The directory popd returns to is not one this reader follows.
+		w.cwd = cwOpaqueDir
+		*keepCwd = true
+		return true
+	case "trap":
+		w.trap(argVals, depth)
 		return true
 	case "alias":
 		w.handleAlias(argVals, depth)
@@ -2916,36 +1976,30 @@ func (w *cwWalker) dispatchCommand(name string, wordVals, argVals []cwWordVal, a
 		}
 		return true
 	case "sed":
-		w.sed(args)
+		w.sed(args, argVals)
 		w.markDynamicWriterArgs(argVals)
 		return true
 	case "perl", "ruby":
-		w.perlLike(args)
-		w.markDynamicWriterArgs(argVals)
+		// An interpreter: its operands are files it may write only with -i.
+		w.markWriterArgs(argVals, w.perlLike(args))
 		return true
 	case "awk", "gawk", "mawk", "nawk":
-		w.awk(args)
-		w.markDynamicWriterArgs(argVals)
+		w.markWriterArgs(argVals, w.awk(args))
 		return true
 	case "yq":
-		w.yq(args)
-		w.markDynamicWriterArgs(argVals)
+		w.markWriterArgs(argVals, w.yq(args))
 		return true
 	case "sort":
-		w.optionTarget(args, "o", []string{"output"}, "kSTt", []string{"key", "field-separator", "temporary-directory", "buffer-size", "parallel", "batch-size", "compress-program", "files0-from", "random-source", "sort"})
-		if cwAnyDynamic(argVals) && hasOption(mustReadOptions(args, "okSTt", []string{"output", "key", "field-separator", "temporary-directory", "buffer-size", "parallel", "batch-size", "compress-program", "files0-from", "random-source", "sort"}), "o", "output") {
-			w.markDynamicWriterArgs(argVals)
-		}
-		w.markOpaqueArgs(argVals)
+		wrote := w.optionTarget(args, "o", []string{"output"}, "kSTt", []string{"key", "field-separator", "temporary-directory", "buffer-size", "parallel", "batch-size", "compress-program", "files0-from", "random-source", "sort"})
+		w.markWriterArgs(argVals, wrote)
 		return true
 	case "uniq":
 		ops := plainOperands(args, "fsw", []string{"skip-fields", "skip-chars", "check-chars"})
 		if len(ops) >= 2 {
 			w.write(ops[1])
-			w.markDynamicWriterArgs(argVals)
 		}
-		// An opaque word may be or split into the output operand.
-		w.markOpaqueArgs(argVals)
+		// A computed word may be or split into the output operand.
+		w.markWriterArgs(argVals, len(ops) >= 2)
 		return true
 	case "patch":
 		w.patch(args)
@@ -2968,45 +2022,33 @@ func (w *cwWalker) dispatchCommand(name string, wordVals, argVals []cwWordVal, a
 		}
 		return true
 	case "tar", "bsdtar", "gtar":
-		w.tar(args)
-		if cwAnyDynamic(argVals) {
-			w.markDynamicWriterArgs(argVals)
-		}
+		w.markWriterArgs(argVals, w.tar(args, argVals))
 		return true
 	case "unzip":
-		w.unzip(args)
-		if cwAnyDynamic(argVals) {
-			w.markDynamicWriterArgs(argVals)
-		}
+		w.markWriterArgs(argVals, w.unzip(args))
 		return true
 	case "git":
 		w.gitWords(wordVals, depth)
 		return true
 	case "less", "more":
-		w.optionTarget(args, "o", []string{"log-file", "LOG-FILE"}, "OxbhjpPtTyz#", []string{"pattern", "tag", "tag-file", "tabs", "shift", "window", "prompt", "rscroll", "lesskey-file", "lesskey-src"})
-		w.optionTarget(args, "O", nil, "oxbhjpPtTyz#", nil)
-		w.markOpaqueArgs(argVals)
+		wrote := w.optionTarget(args, "o", []string{"log-file", "LOG-FILE"}, "OxbhjpPtTyz#", []string{"pattern", "tag", "tag-file", "tabs", "shift", "window", "prompt", "rscroll", "lesskey-file", "lesskey-src"})
+		wrote = w.optionTarget(args, "O", nil, "oxbhjpPtTyz#", nil) || wrote
+		w.markWriterArgs(argVals, wrote)
 		return true
 	case "tree":
-		w.optionTarget(args, "o", nil, "LPIH", []string{"filelimit", "timefmt", "charset", "sort", "fromfile"})
-		w.markOpaqueArgs(argVals)
+		w.markWriterArgs(argVals, w.optionTarget(args, "o", nil, "LPIH", []string{"filelimit", "timefmt", "charset", "sort", "fromfile"}))
 		return true
 	case "iconv":
-		w.optionTarget(args, "o", []string{"output"}, "ft", []string{"from-code", "to-code"})
-		w.markOpaqueArgs(argVals)
+		w.markWriterArgs(argVals, w.optionTarget(args, "o", []string{"output"}, "ft", []string{"from-code", "to-code"}))
 		return true
 	case "base64", "base32", "basenc":
-		w.optionTarget(args, "o", []string{"output"}, "iwb", []string{"input", "wrap", "break"})
-		w.markOpaqueArgs(argVals)
+		w.markWriterArgs(argVals, w.optionTarget(args, "o", []string{"output"}, "iwb", []string{"input", "wrap", "break"}))
 		return true
 	case "xxd":
-		w.xxd(args)
-		if cwAnyDynamic(argVals) {
-			w.markDynamicWriterArgs(argVals)
-		}
+		w.markWriterArgs(argVals, w.xxd(args))
 		return true
 	case "history":
-		w.markOpaqueArgs(argVals)
+		w.markWriterArgs(argVals, false)
 		for _, a := range args {
 			if strings.HasPrefix(a, "-") && strings.ContainsAny(a, "wa") {
 				if ops := plainOperands(args, "d", nil); len(ops) > 0 {
@@ -3035,8 +2077,8 @@ func (w *cwWalker) dispatchCommand(name string, wordVals, argVals []cwWordVal, a
 	case "vi", "vim", "nvim", "nano", "emacs", "code", "python", "python2", "python3", "node", "nodejs", "deno", "bun", "php", "lua", "osascript", "pwsh", "make", "npm", "npx", "pnpm", "yarn", "go", "cargo", "docker", "podman", "kubectl", "ssh", "crontab", "systemctl", "launchctl":
 		w.unknownWords(argVals)
 		if literals, ok := pipedLiteralWords(cwWordStrings(w.curPipe)); ok {
-			// A program piped in by echo or printf: the paths it names are
-			// possible targets, as with python -c.
+			// A program piped in from a heredoc through cat: the paths it
+			// names are possible targets, as with python -c.
 			for _, lit := range literals {
 				w.scriptWords(lit)
 			}
@@ -3044,9 +2086,6 @@ func (w *cwWalker) dispatchCommand(name string, wordVals, argVals []cwWordVal, a
 			// A program read from a heredoc or here-string.
 			w.scriptWords(w.stdin.text)
 		}
-		return true
-	case "printf":
-		w.printfAssign(argVals)
 		return true
 	default:
 		if readOnlyUtilities[name] {
@@ -3058,35 +2097,6 @@ func (w *cwWalker) dispatchCommand(name string, wordVals, argVals []cwWordVal, a
 		}
 		return false
 	}
-}
-
-// printfAssign reads printf -v NAME, which assigns its output to NAME
-// instead of printing it: NAME holds the exact output (see
-// echoPrintfOutput), or is opaque.
-func (w *cwWalker) printfAssign(argVals []cwWordVal) {
-	if len(argVals) == 0 || argVals[0].dynamic {
-		if len(argVals) > 0 && argVals[0].opaque {
-			// The option word itself is not shown: it may be -v.
-			w.unseen()
-		}
-		return
-	}
-	var name string
-	rest := argVals[1:]
-	switch a := argVals[0].val; {
-	case a == "-v" && len(argVals) > 1:
-		name, rest = argVals[1].val, argVals[2:]
-	case strings.HasPrefix(a, "-v") && len(a) > 2:
-		name = a[2:]
-	default:
-		return
-	}
-	words := append([]string{"printf"}, cwWordStrings(rest)...)
-	if out, ok := echoPrintfOutput(words); ok && !cwAnyDynamic(rest) {
-		w.recordVar(name, out)
-		return
-	}
-	w.taint(name)
 }
 
 // findValuePredicates are find tests whose value is a name, pattern, type,
@@ -3260,7 +2270,7 @@ func xxdTakesNextArg(a string) bool {
 
 // xxd writes its second operand; with -r it converts a dump back to bytes,
 // and without an output operand it writes standard output.
-func (w *cwWalker) xxd(args []string) {
+func (w *cwWalker) xxd(args []string) (wrote bool) {
 	var ops []string
 	for i := 0; i < len(args); i++ {
 		a := args[i]
@@ -3279,7 +2289,9 @@ func (w *cwWalker) xxd(args []string) {
 	}
 	if len(ops) >= 2 {
 		w.write(ops[1])
+		return true
 	}
+	return false
 }
 
 // readLeadingOptions reads options before the first non-option operand (or
@@ -3322,8 +2334,6 @@ func readLeadingOptions(args []string, shortValues string, longValues []string) 
 	return opts, nil
 }
 
-// pipedLiteralWords extracts literal text values emitted by `echo` or `printf`
-// in the preceding pipeline stage.
 // catPassesStdin reports a cat stage with no file operands, which copies its
 // standard input to the pipe unchanged.
 func catPassesStdin(words []cwWordVal) bool {
@@ -3342,25 +2352,18 @@ func catPassesStdin(words []cwWordVal) bool {
 // reading a heredoc or here-string): its one word is that text.
 const cwRawTextStage = "\x00text"
 
-// pipedLiteralWords returns the text a pipeline stage writes to the pipe:
-// the exact output of echo or printf (see echoPrintfOutput), or the text a
-// cat stage passes on. ok is false for any other stage, and for output this
-// reader does not reproduce exactly.
+// pipedLiteralWords returns the text a pipeline stage writes to the pipe when
+// the command shows it: the text a cat stage with no file operands passes on
+// from a heredoc or here-string. ok is false for any other stage, whose
+// output the text does not show.
 func pipedLiteralWords(prev []string) ([]string, bool) {
 	for len(prev) > 0 && isAssignment(prev[0]) {
 		prev = prev[1:]
 	}
-	if len(prev) == 0 {
+	if len(prev) == 0 || prev[0] != cwRawTextStage {
 		return nil, false
 	}
-	if prev[0] == cwRawTextStage {
-		return prev[1:], true
-	}
-	out, ok := echoPrintfOutput(prev)
-	if !ok {
-		return nil, false
-	}
-	return []string{out}, true
+	return prev[1:], true
 }
 
 // unwrapWords reads a command that runs the rest of its words as another
@@ -3370,13 +2373,6 @@ func (w *cwWalker) unwrapWords(wordVals, pipedFrom []cwWordVal, depth int) (next
 	name := cwCommandName(wordVals[0].val)
 	argVals := wordVals[1:]
 	args := cwWordStrings(argVals)
-	// Wrappers such as sudo and env take NAME=value words that set HOME for
-	// the command they run; their option readers skip those words.
-	for _, a := range args {
-		if isAssignment(a) {
-			w.noteHomeAssignment(a)
-		}
-	}
 	sliceFrom := func(rest []string) []cwWordVal {
 		if len(rest) == 0 {
 			return nil
@@ -3401,7 +2397,7 @@ func (w *cwWalker) unwrapWords(wordVals, pipedFrom []cwWordVal, depth int) (next
 		for _, o := range opts {
 			switch o.name {
 			case "D", "chdir":
-				if cwOpaqueValue(argVals, o.value) {
+				if cwInexactValue(argVals, o.value) {
 					w.cwd = cwOpaqueDir
 				} else {
 					w.cwd = joinDir(w.cwd, o.value)
@@ -3452,7 +2448,7 @@ func (w *cwWalker) unwrapWords(wordVals, pipedFrom []cwWordVal, depth int) (next
 		for _, o := range opts {
 			if o.name == "o" || o.name == "output" {
 				w.write(o.value)
-				if cwOpaqueValue(argVals, o.value) {
+				if cwInexactValue(argVals, o.value) {
 					w.unseen()
 				}
 			}
@@ -3464,7 +2460,7 @@ func (w *cwWalker) unwrapWords(wordVals, pipedFrom []cwWordVal, depth int) (next
 		input, inputDynamic := cwWordStrings(pipedFrom), w.pipedDynamic
 		if len(input) == 0 && w.stdin != nil {
 			// A heredoc or here-string supplies xargs its input.
-			input, inputDynamic = []string{"printf", "%s", w.stdin.text}, w.stdin.dynamic
+			input, inputDynamic = []string{cwRawTextStage, w.stdin.text}, w.stdin.dynamic
 		}
 		rest, fin := w.xargs(args, input, inputDynamic, depth)
 		if fin {
@@ -3484,7 +2480,7 @@ func (w *cwWalker) unwrapWords(wordVals, pipedFrom []cwWordVal, depth int) (next
 		for _, o := range opts {
 			if o.name == "o" || o.name == "output" {
 				w.write(o.value)
-				if cwOpaqueValue(argVals, o.value) {
+				if cwInexactValue(argVals, o.value) {
 					w.unseen()
 				}
 			}
@@ -3505,17 +2501,11 @@ func (w *cwWalker) unwrapWords(wordVals, pipedFrom []cwWordVal, depth int) (next
 		w.script(strings.Join(rest, " "), depth+1)
 		return nil, true
 	case "eval":
-		if cwAnyDynamic(argVals) {
-			// The script eval runs holds expansions: its commands are not
-			// the text's words. Values the text assigned are still read.
-			w.unseen()
-			w.markDynamicWriterArgs(argVals)
-			for _, av := range argVals {
-				for _, pv := range av.possibleVals {
-					w.script(pv, depth+1)
-				}
-			}
-		}
+		// The script eval runs is built by the shell at run time and can
+		// assign variables the text reads: the check is incomplete. The
+		// words as written are still read for the writes they show.
+		w.unseen()
+		w.markDynamicWriterArgs(argVals)
 		w.script(strings.Join(args, " "), depth+1)
 		return nil, true
 	case "su", "runuser":
@@ -3529,17 +2519,11 @@ func (w *cwWalker) unwrapWords(wordVals, pipedFrom []cwWordVal, depth int) (next
 		if script, extra, scriptIdx, ok := shellScriptArg(args); ok {
 			if scriptIdx >= 0 && scriptIdx < len(argVals) && argVals[scriptIdx].dynamic {
 				// The script holds expansions: its commands are not the
-				// text's words. Values the text assigned are still read.
+				// text's words.
 				w.unseen()
 				w.recordDynamicWord(argVals[scriptIdx])
-				for _, pv := range argVals[scriptIdx].possibleVals {
-					w.script(pv, depth+1)
-				}
 			}
-			// The script reads the words after it as $0, $1 and $@.
-			w.withPositionalTaint(scriptIdx >= 0 && scriptIdx < len(argVals) && cwAnyOpaque(argVals[scriptIdx+1:]), func() {
-				w.script(script, depth+1)
-			})
+			w.script(script, depth+1)
 			if len(extra) > 0 {
 				// Positional arguments ($0, $1, ...) passed to sh -c may
 				// name targets referenced as "$1" inside the script.
@@ -3562,7 +2546,6 @@ func (w *cwWalker) unwrapWords(wordVals, pipedFrom []cwWordVal, depth int) (next
 		}
 		// A shell given a script file runs a program, as ./script does: the
 		// paths it is handed are possible targets.
-		w.partial = true
 		w.unknownWords(argVals)
 		return nil, true
 	}
@@ -3584,8 +2567,8 @@ func (w *cwWalker) shellStdinScript(pipedFrom []cwWordVal, depth int) {
 		}
 		literals, ok := pipedLiteralWords(cwWordStrings(pipedFrom))
 		if !ok || w.pipedDynamic {
-			// A stage whose output the text does not show, or echo and
-			// printf words holding expansions.
+			// A stage whose output the text does not show, or a here-document
+			// holding expansions.
 			w.unseen()
 		}
 		if !ok {
@@ -3734,84 +2717,46 @@ func (w *cwWalker) xargs(args, pipedFrom []string, inputDynamic bool, depth int)
 			}
 		}
 	}
-	if literals, ok := pipedLiteralWords(pipedFrom); ok {
-		delimited := false
-		for _, o := range opts {
-			delimited = delimited || o.name == "0" || o.name == "null" || o.name == "d" || o.name == "delimiter"
+	literals, ok := pipedLiteralWords(pipedFrom)
+	if !ok {
+		// A stage whose output the text does not show supplies the operands.
+		w.unseen()
+		w.unknown(pipedFrom)
+		return rest, false
+	}
+	for _, o := range opts {
+		if o.name == "0" || o.name == "null" || o.name == "d" || o.name == "delimiter" {
+			// The words are split on a delimiter this reader does not apply.
+			w.unseen()
 		}
-		var inputs []string
-		for _, lit := range literals {
-			if !delimited && strings.ContainsAny(lit, `'"\`) {
-				// xargs removes quotes and backslashes from its input
-				// words, so the words it passes are not these.
-				w.unseen()
-			}
-			inputs = append(inputs, strings.Fields(lit)...)
+	}
+	var inputs []string
+	for _, lit := range literals {
+		if strings.ContainsAny(lit, `'"\`) {
+			// xargs removes quotes and backslashes from its input words, so
+			// the words it passes are not these.
+			w.unseen()
 		}
-		if len(inputs) > 0 {
-			if repl != "" {
-				for _, inp := range inputs {
-					substituted := make([]string, len(rest))
-					for i, tok := range rest {
-						substituted[i] = strings.ReplaceAll(tok, repl, inp)
-					}
-					w.command(substituted, depth+1)
-				}
-				return nil, true
-			}
-			combined := make([]string, 0, len(rest)+len(inputs))
-			combined = append(combined, rest...)
-			combined = append(combined, inputs...)
-			return combined, false
-		}
+		inputs = append(inputs, strings.Fields(lit)...)
+	}
+	if len(inputs) == 0 {
 		// Empty input: the command runs without operands.
 		return rest, false
 	}
-	if inputs, ok := findPipeOperands(pipedFrom); ok {
-		// find prints the paths it visits: they are read the way find
-		// -exec reads {}, as its starting points and name predicates.
-		if repl != "" {
-			for _, inp := range inputs {
-				substituted := make([]string, len(rest))
-				for i, tok := range rest {
-					substituted[i] = strings.ReplaceAll(tok, repl, inp)
-				}
-				w.command(substituted, depth+1)
+	if repl != "" {
+		for _, inp := range inputs {
+			substituted := make([]string, len(rest))
+			for i, tok := range rest {
+				substituted[i] = strings.ReplaceAll(tok, repl, inp)
 			}
-			return nil, true
+			w.command(substituted, depth+1)
 		}
-		return append(slices.Clip(rest), inputs...), false
+		return nil, true
 	}
-	// A stage whose output the text does not show supplies the operands.
-	w.unseen()
-	w.unknown(pipedFrom)
-	return rest, false
-}
-
-// findPipeOperands returns the paths a find stage piped into xargs prints,
-// read as find -exec reads {}: its starting points (. when it names none)
-// and name predicates. ok is false for a find whose output is not only the
-// paths it visits (-printf, -ls, -exec and the like).
-func findPipeOperands(producer []string) ([]string, bool) {
-	if len(producer) == 0 || cwCommandName(producer[0]) != "find" {
-		return nil, false
-	}
-	args := producer[1:]
-	// The paths find prints lie in the trees under its starting points, which
-	// the command is handed; a test such as -regex or -name '*.txt' only
-	// narrows them, as -type does.
-	for _, a := range args {
-		switch a {
-		case "-printf", "-fprintf", "-ls", "-fls", "-fprint", "-fprint0",
-			"-exec", "-execdir", "-ok", "-okdir":
-			return nil, false
-		}
-	}
-	operands := findStartPaths(args)
-	if len(operands) == 0 {
-		operands = []string{"."}
-	}
-	return append(operands, findNamePredicates(args)...), true
+	combined := make([]string, 0, len(rest)+len(inputs))
+	combined = append(combined, rest...)
+	combined = append(combined, inputs...)
+	return combined, false
 }
 
 func (w *cwWalker) flock(args []string, depth int) ([]string, bool) {
@@ -3990,7 +2935,7 @@ func shellScriptArg(args []string) (script string, extra []string, scriptIdx int
 
 func (w *cwWalker) env(args []string, argVals []cwWordVal, depth int) ([]string, bool) {
 	chdir := func(dir string) {
-		if cwOpaqueValue(argVals, dir) {
+		if cwInexactValue(argVals, dir) {
 			w.cwd = cwOpaqueDir
 		} else {
 			w.cwd = joinDir(w.cwd, dir)
@@ -4048,7 +2993,6 @@ func (w *cwWalker) env(args []string, argVals []cwWordVal, depth int) ([]string,
 				}
 			}
 		case isAssignment(a):
-			w.noteHomeAssignment(a)
 		default:
 			return args[i:], false
 		}
@@ -4064,6 +3008,69 @@ func joinDir(cwd, dir string) string {
 		return dir
 	}
 	return path.Join(cwd, dir)
+}
+
+// changeDirWords reads cd and pushd. A directory that is not exact text, a
+// stack move, `cd -` and a relative name searched through an assigned CDPATH
+// leave the working directory unknown: only a later relative write reports an
+// incomplete check, so a cd whose target is computed does not by itself.
+func (w *cwWalker) changeDirWords(name string, args []string, argVals []cwWordVal) {
+	if cwAnyInexact(argVals) {
+		w.cwd = cwOpaqueDir
+		return
+	}
+	if cwAnyDynamic(argVals) {
+		// An environment variable names a directory the text does not show,
+		// as the directory the call inherits; the written names are still
+		// read as targets.
+		w.cwd = ""
+		return
+	}
+	ops := plainOperands(args, "", nil)
+	if len(ops) == 0 {
+		if name == "pushd" || w.vi.assigned("HOME") > 0 {
+			// cd with no operand goes to HOME, which the text changed.
+			w.cwd = cwOpaqueDir
+			return
+		}
+		w.changeDir(args)
+		return
+	}
+	dir := ops[0]
+	switch {
+	case dir == "-", name == "pushd" && (strings.HasPrefix(dir, "+") || strings.HasPrefix(dir, "-")):
+		w.cwd = cwOpaqueDir
+	case w.vi.assigned("CDPATH") > 0 && !path.IsAbs(dir) && !strings.HasPrefix(dir, "~") &&
+		dir != "." && dir != ".." && !strings.HasPrefix(dir, "./") && !strings.HasPrefix(dir, "../"):
+		w.cwd = cwOpaqueDir
+	default:
+		w.changeDir(args)
+	}
+}
+
+// trap reads trap ACTION SIGNAL...: a literal action is a script that runs in
+// the shell's own variable context, read like an sh -c script; an action that
+// is not literal text runs a command the text does not show.
+func (w *cwWalker) trap(argVals []cwWordVal, depth int) {
+	var ops []cwWordVal
+	for _, a := range argVals {
+		if len(ops) == 0 && !a.dynamic && strings.HasPrefix(a.val, "-") && a.val != "-" {
+			continue
+		}
+		ops = append(ops, a)
+	}
+	if len(ops) < 2 {
+		// Listing or resetting traps.
+		return
+	}
+	if ops[0].dynamic || ops[0].opaque {
+		w.unseen()
+		w.recordDynamicWord(ops[0])
+		return
+	}
+	if ops[0].val != "" && ops[0].val != "-" {
+		w.sharedScript(ops[0].val, depth+1)
+	}
 }
 
 func (w *cwWalker) changeDir(args []string) {
@@ -4334,13 +3341,15 @@ func (w *cwWalker) operandsAfterOptions(args []string, shortValues string, longV
 }
 
 // optionTarget adds the value of an output option as a target.
-func (w *cwWalker) optionTarget(args []string, short string, long []string, otherShortValues string, otherLong []string) {
+func (w *cwWalker) optionTarget(args []string, short string, long []string, otherShortValues string, otherLong []string) (wrote bool) {
 	opts, _ := readOptions(args, short+otherShortValues, append(append([]string(nil), long...), otherLong...))
 	for _, o := range opts {
 		if o.name == short || containsString(long, o.name) {
 			w.write(o.value)
+			wrote = true
 		}
 	}
+	return wrote
 }
 
 func containsString(list []string, s string) bool {
@@ -4354,7 +3363,7 @@ func containsString(list []string, s string) bool {
 
 // sed edits its file operands when -i or --in-place is given. The script is
 // the first operand unless -e or -f supplied it.
-func (w *cwWalker) sed(args []string) {
+func (w *cwWalker) sed(args []string, argVals []cwWordVal) {
 	inPlace, scripted := false, false
 	var ops, scripts, scriptFiles []string
 	for i := 0; i < len(args); i++ {
@@ -4425,6 +3434,10 @@ func (w *cwWalker) sed(args []string) {
 	}
 	for _, script := range scripts {
 		w.sedScript(script)
+		if cwDynamicValue(argVals, script) {
+			// A script the text does not show may hold w and e commands.
+			w.unseen()
+		}
 	}
 	for _, f := range scriptFiles {
 		texts, ok := w.programFrom(f)
@@ -4435,7 +3448,7 @@ func (w *cwWalker) sed(args []string) {
 			// A script file may hold w or e commands the text does not
 			// show; like any program file, the paths it is handed are
 			// possible targets.
-			w.partial = true
+			w.unseen()
 			for _, op := range ops {
 				w.possibly(op)
 			}
@@ -4551,14 +3564,16 @@ func (w *cwWalker) sedScript(script string) {
 		}
 	}
 	if execSeen {
+		// An e command runs a command the script does not read as a file.
+		w.unseen()
 		w.scriptWords(script)
 	}
 }
 
 // perlLike reads perl and ruby: -i edits the file operands in place; other
 // scripts may write any file, so their operands are possible targets.
-func (w *cwWalker) perlLike(args []string) {
-	inPlace, scripted := false, false
+func (w *cwWalker) perlLike(args []string) (inPlace bool) {
+	scripted := false
 	var ops []string
 	for i := 0; i < len(args); i++ {
 		a := args[i]
@@ -4602,11 +3617,13 @@ func (w *cwWalker) perlLike(args []string) {
 			w.possibly(op)
 		}
 	}
+	return inPlace
 }
 
 // programFrom reads the program a command takes from the file named f. A
-// program read from standard input is the echo or printf text piped in, or
-// the heredoc text; ok is true when that text is all of it. A program read
+// program read from standard input is the heredoc text a cat stage passes
+// on, or the heredoc or here-string text; ok is true when that text is all of
+// it. A program read
 // from standard input the text does not supply, or from a process
 // substitution or other descriptor, is not seen. A program in a named file
 // is a program file, as ./script is: ok is false and nothing is reported
@@ -4652,9 +3669,9 @@ func (w *cwWalker) scriptWords(text string) {
 // awk edits its files with -i inplace (gawk); a script that redirects
 // output or runs a command may write files named in the script, in -v
 // assignments, or in its operands.
-func (w *cwWalker) awk(args []string) {
+func (w *cwWalker) awk(args []string) (inPlace bool) {
 	opts, ops := readOptions(args, "fvFiEel", []string{"file", "assign", "field-separator", "include", "load", "exec", "source"})
-	inPlace, scripted, mayWrite := false, false, false
+	scripted, mayWrite := false, false
 	var assigned []string
 	for _, o := range opts {
 		switch o.name {
@@ -4693,7 +3710,7 @@ func (w *cwWalker) awk(args []string) {
 		for _, op := range ops {
 			w.write(op)
 		}
-		return
+		return true
 	}
 	if mayWrite {
 		for _, v := range assigned {
@@ -4703,12 +3720,13 @@ func (w *cwWalker) awk(args []string) {
 			w.possibly(op)
 		}
 	}
+	return false
 }
 
-func (w *cwWalker) yq(args []string) {
+func (w *cwWalker) yq(args []string) (inPlace bool) {
 	opts, ops := readOptions(args, "oIpe", []string{"output-format", "indent", "input-format", "expression", "front-matter"})
 	if !hasOption(opts, "i", "inplace", "in-place") {
-		return
+		return false
 	}
 	if len(ops) > 0 && !hasOption(opts, "e", "expression") {
 		ops = ops[1:]
@@ -4716,6 +3734,7 @@ func (w *cwWalker) yq(args []string) {
 	for _, op := range ops {
 		w.write(op)
 	}
+	return true
 }
 
 // patch writes the file it is given as its first operand, -o, or inside -d.
@@ -4968,13 +3987,13 @@ func (w *cwWalker) markDynamicDownloadArgs(argVals []cwWordVal, t cwOptionTable)
 			continue
 		}
 		w.recordDynamicWord(av)
-		if !av.opaque {
+		if !av.inexact {
 			continue
 		}
 		switch {
-		case av.split, role[i] == roleUnsafe:
+		case role[i] == roleUnsafe, role[i] == roleOperand && written:
 			w.unseen()
-		case role[i] == roleOperand && (written || cwMayBeOption(av)):
+		case av.opaque && (av.split || role[i] == roleOperand && cwMayBeOption(av)):
 			w.unseen()
 		}
 	}
@@ -5019,7 +4038,7 @@ func (w *cwWalker) wget(args []string) {
 // archive when it creates or appends. The first word may be an old-style
 // letter bundle without a dash, whose value letters take the following
 // words in order.
-func (w *cwWalker) tar(args []string) {
+func (w *cwWalker) tar(args []string, argVals []cwWordVal) (extracts bool) {
 	const valueLetters = "fCTXbgKNVIHFL"
 	longValues := []string{"file", "directory", "files-from", "exclude-from", "blocking-factor", "listed-incremental", "starting-file", "newer", "label", "use-compress-program", "format", "exclude", "transform", "owner", "group", "mode", "mtime", "to-command", "info-script", "new-volume-script", "volno-file", "index-file", "checkpoint-action", "suffix", "tape-length"}
 	var bundleOpts []cwOption
@@ -5070,21 +4089,28 @@ func (w *cwWalker) tar(args []string) {
 		case "f", "file":
 			if create && o.value != "-" {
 				w.write(o.value)
+				if cwInexactValue(argVals, o.value) {
+					w.unseen()
+				}
 			}
 		}
 	}
 	if extract && !toStdout {
+		// The members an archive holds name the files it writes.
+		w.unseen()
 		if extractDir == "" && w.cwd != "" {
 			w.writeTree(w.cwd)
 		}
 		for _, member := range ops {
 			w.write(joinOutputPath(extractDir, member))
 		}
+		return true
 	}
+	return false
 }
 
 // unzip writes into -d (or cwd) unless listing/testing/writing to stdout.
-func (w *cwWalker) unzip(args []string) {
+func (w *cwWalker) unzip(args []string) (extracts bool) {
 	listOrStdout := false
 	destDir := ""
 	var ops []string
@@ -5117,8 +4143,10 @@ func (w *cwWalker) unzip(args []string) {
 		}
 	}
 	if listOrStdout {
-		return
+		return false
 	}
+	// The members an archive holds name the files it writes.
+	w.unseen()
 	if destDir != "" {
 		w.writeTree(destDir)
 	} else if w.cwd != "" {
@@ -5130,6 +4158,7 @@ func (w *cwWalker) unzip(args []string) {
 			w.write(joinOutputPath(destDir, member))
 		}
 	}
+	return true
 }
 
 // findStartPaths returns the starting paths before find's first expression
@@ -5181,6 +4210,12 @@ func (w *cwWalker) find(args []string, depth int) {
 	starts := findStartPaths(args)
 	preds := findNamePredicates(args)
 	for i, a := range args {
+		switch a {
+		case "-delete", "-fprint", "-fprint0", "-fprintf", "-fls", "-exec", "-execdir", "-ok", "-okdir":
+			// These actions delete, print to a file or run a command on
+			// files the text does not list.
+			w.unseen()
+		}
 		switch a {
 		case "-delete":
 			for _, p := range starts {
@@ -5260,15 +4295,18 @@ func (w *cwWalker) unknown(args []string) {
 // from the configured directory instead of .git/hooks.
 const gitHooksTarget = ".git/hooks/"
 
+// isDangerousGitConfigKey reports a git configuration key whose value Git runs
+// as a command: setting it reports an incomplete check.
 func isDangerousGitConfigKey(key string) bool {
 	lk := strings.ToLower(strings.TrimSpace(key))
-	if strings.HasPrefix(lk, "alias.") {
+	if strings.HasPrefix(lk, "alias.") || strings.HasPrefix(lk, "filter.") ||
+		strings.HasSuffix(lk, ".textconv") || strings.HasSuffix(lk, ".command") || strings.HasSuffix(lk, ".cmd") {
 		return true
 	}
 	switch lk {
 	case "core.pager", "core.sshcommand", "core.fsmonitor", "core.editor",
-		"core.askpass", "credential.helper", "diff.external", "sequence.editor",
-		"gpg.program":
+		"core.askpass", "core.gitproxy", "credential.helper", "diff.external",
+		"sequence.editor", "gpg.program":
 		return true
 	}
 	return false
@@ -5291,7 +4329,7 @@ func (w *cwWalker) gitWords(wordVals []cwWordVal, depth int) {
 		switch {
 		case a == "-C" && i+1 < len(args):
 			switch {
-			case argVals[i+1].opaque:
+			case argVals[i+1].inexact:
 				w.cwd = cwOpaqueDir
 			case argVals[i+1].dynamic:
 				w.recordDynamicWord(argVals[i+1])
@@ -5300,7 +4338,7 @@ func (w *cwWalker) gitWords(wordVals []cwWordVal, depth int) {
 			}
 			i++
 		case strings.HasPrefix(a, "-C") && len(a) > 2:
-			if argVals[i].opaque {
+			if argVals[i].inexact {
 				w.cwd = cwOpaqueDir
 			} else {
 				w.cwd = joinDir(w.cwd, a[2:])
@@ -5346,13 +4384,13 @@ sub:
 	if dangerousConfig {
 		w.unknownWords(restVals)
 	}
-	if argVals[i].opaque {
+	if argVals[i].inexact {
 		// A subcommand or global option the text does not show.
 		w.unseen()
 	}
 	switch sub {
 	case "config":
-		w.gitConfig(rest)
+		w.gitConfig(rest, depth)
 		if cwAnyDynamic(restVals) {
 			w.markDynamicWriterArgs(restVals)
 		}
@@ -5576,10 +4614,11 @@ func (w *cwWalker) gitWorktree(args []string, argVals []cwWordVal) {
 
 // gitConfig reports a write when the command sets core.hooksPath: a key
 // followed by a value, in the legacy form or with the set subcommand, or when
-// it writes a key/value into an explicit -f/--file target.
-// Reading, listing and unsetting the key do not redirect hooks to a new
-// directory.
-func (w *cwWalker) gitConfig(args []string) {
+// it writes a key/value into an explicit -f/--file target. Setting a key whose
+// value Git runs as a command (core.pager, alias.*, ...) reports an
+// incomplete check. Reading, listing and unsetting the key do not redirect
+// hooks to a new directory.
+func (w *cwWalker) gitConfig(args []string, depth int) {
 	opts, ops := readOptions(args, "f", []string{"file", "blob", "type", "default", "comment", "value"})
 	configFile := ""
 	for _, o := range opts {
@@ -5604,6 +4643,12 @@ func (w *cwWalker) gitConfig(args []string) {
 		}
 		if strings.EqualFold(ops[0], "core.hooksPath") {
 			w.write(gitHooksTarget)
+		}
+		if isDangerousGitConfigKey(ops[0]) {
+			// Git runs the value as a command at a time the text does not
+			// show.
+			w.unseen()
+			w.handleGitConfigOverride(ops[0]+"="+ops[1], depth)
 		}
 	}
 }
@@ -5682,7 +4727,6 @@ func (pc *Config) commandWriteTargets(argStrings []string, gitTool bool) (comman
 		all.joins = append(all.joins, set.joins...)
 		all.possible = append(all.possible, set.possible...)
 		all.overflow = all.overflow || set.overflow
-		all.partial = all.partial || set.partial
 		all.opaqueTargets = all.opaqueTargets || set.opaqueTargets
 	}
 	for _, t := range argStrings {

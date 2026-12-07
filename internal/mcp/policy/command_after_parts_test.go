@@ -45,6 +45,9 @@ func TestDefaultRules_CommandAfterItsArguments(t *testing.T) {
 		for _, tt := range tests {
 			t.Run(mode+"/"+tt.name, func(t *testing.T) {
 				v := pc.CheckToolCall("bash", []string{tt.cmd})
+				if tt.want != incompletePairCheckRule {
+					v = withoutCommandIncomplete(v)
+				}
 				switch tt.want {
 				case "":
 					if v.Matched || len(v.IncompleteRules) > 0 {

@@ -4,21 +4,11 @@
 package policy
 
 import (
-	"bytes"
-	"context"
-	"os"
-	"os/exec"
 	"path/filepath"
-	"runtime"
 	"slices"
-	"strings"
 	"testing"
-	"time"
-
-	"mvdan.cc/sh/v3/syntax"
 
 	"github.com/luckyPipewrench/pipelock/internal/config"
-	"github.com/luckyPipewrench/pipelock/internal/testwait"
 )
 
 // agentControlConfigs returns the built-in rules and every shipped preset.
@@ -69,12 +59,13 @@ func checkAgentControlShell(t *testing.T, want string, cmds []string) {
 	}
 }
 
-// TestCommandWriteTargetsReducedSubstitutions checks substitutions and pipe
-// stages that only print text with bash's echo or printf: the text they
-// print exactly, escapes and format reuse included, is the target, so the
-// protected file is a definite target.
-func TestCommandWriteTargetsReducedSubstitutions(t *testing.T) {
-	checkAgentControlShell(t, "rule", []string{
+// TestCommandWriteTargetsPrintedSubstitutionsIncomplete checks substitutions
+// and pipe stages that only print text with echo or printf. The reader does not
+// reproduce what they print, so a destination, command or script built from
+// them is a computed destination: the check is incomplete whatever the text
+// prints.
+func TestCommandWriteTargetsPrintedSubstitutionsIncomplete(t *testing.T) {
+	checkAgentControlShell(t, "incomplete", []string{
 		`touch "$(echo -e .envrc)"`,
 		`touch "$(printf '\056envrc')"`,
 		`touch "$(printf '%s\n' .envrc)"`,
@@ -84,20 +75,18 @@ func TestCommandWriteTargetsReducedSubstitutions(t *testing.T) {
 		`touch "$(printf '\056codex/config.toml')"`,
 		`touch "$(printf '\056config/opencode/config.json')"`,
 		`touch "$(printf '%s' .env rc)"`,
-		`touch "$(printf '%b' '\0056envrc')"`,
 		`touch "$(echo -e '\x2eenvrc')"`,
 		// Unquoted output is split into words.
 		`touch $(echo a .envrc)`,
 		// The command itself comes from the substitution.
 		`$(printf 'touch\x20.envrc')`,
 		`"$(printf '\x74ouch')" .envrc`,
-		// Text piped to xargs or a shell is the exact output.
+		// Text piped to xargs or a shell is not shown by the command.
 		`printf '\056envrc' | xargs touch`,
-		`echo -e '\056envrc' | xargs touch`,
+		`echo .envrc | xargs touch`,
 		`printf 'touch \056envrc' | bash`,
+		`echo 'touch .envrc' | sh`,
 		`printf -v f '%s' .envrc; touch "$f"`,
-		// Controls the reducer already read.
-		`touch "$(printf '%s%s' .env rc)"`,
 		`touch "$(echo .envrc)"`,
 		`touch "$(printf '%s' .envrc)"`,
 	})
@@ -229,118 +218,4 @@ func TestCommandWriteTargetsSubshellDefinitions(t *testing.T) {
 		"shopt -s expand_aliases\n(alias touch=:)\ntouch .envrc",
 		"shopt -s expand_aliases\nalias touch=: | true\ntouch .envrc",
 	})
-}
-
-// TestEchoPrintfOutputMatchesBash runs each argument list under the bash
-// builtins and checks that echoPrintfOutput returns bash's exact output, or
-// refuses the forms it does not reproduce.
-func TestEchoPrintfOutputMatchesBash(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("skipping bash differential on Windows")
-	}
-	if _, err := exec.LookPath("bash"); err != nil {
-		t.Skip("bash not found on PATH")
-	}
-	exact := [][]string{
-		{"echo", ".envrc"},
-		{"echo", "-n", "a", "b"},
-		{"echo", "-e", ".envrc"},
-		{"echo", "-e", `\056envrc`},
-		{"echo", "-e", `\0056`},
-		{"echo", "-e", `\56`},
-		{"echo", "-e", `\01234`},
-		{"echo", "-e", `\x2eenvrc`},
-		{"echo", "-e", `\x412`},
-		{"echo", "-e", `a\cb`, "c"},
-		{"echo", "-e", `\q\8\x\'\"\?\\`},
-		{"echo", "-e", `x\`},
-		{"echo", "-eE", `x`},
-		{"echo", "-En", "-e"},
-		{"echo", "-", "x"},
-		{"echo", "--", "x"},
-		{"echo", "-nx", "a"},
-		{"echo"},
-		{"printf", `\056envrc`},
-		{"printf", `\56envrc`},
-		{"printf", `\0101`},
-		{"printf", `\1012`},
-		{"printf", `\x2E\x2e\x41g`},
-		{"printf", `\x412`},
-		{"printf", `\q\8\x`},
-		{"printf", `\"\'\?\\`},
-		{"printf", `a\cb`},
-		{"printf", `a\`},
-		{"printf", `\a\b\e\E\f\n\r\t\v`},
-		{"printf", "%s", "a", "b"},
-		{"printf", "%s%s", "a", "b", "c"},
-		{"printf", "%s %s", "a"},
-		{"printf", `%s\n`, "a", "b"},
-		{"printf", "x", "a", "b"},
-		{"printf", "%%s", "a"},
-		{"printf", "%b", `\056envrc`},
-		{"printf", "%b", `\56envrc`},
-		{"printf", "%b", `\0056envrc`},
-		{"printf", "%b", `\0101`},
-		{"printf", "%b", `\101`},
-		{"printf", "%b", `\01234`},
-		{"printf", "%b", `\x2`},
-		{"printf", "%b", `a\cb`, "x"},
-		{"printf", "%b", `\q\8\x\'\"\?\\`},
-		{"printf", "%b%b", `\n`},
-		{"printf", "%c", "abc"},
-		{"printf", "--", "%s", "-x"},
-		{"printf", ""},
-	}
-	refused := [][]string{
-		{"echo", `\056envrc`},
-		{"echo", "-E", `\056envrc`},
-		{"echo", "-e", `\u002e`},
-		{"echo", "-e", `\0`},
-		{"printf", `\u002e`},
-		{"printf", `\U0000002e`},
-		{"printf", `\777`},
-		{"printf", `\0`},
-		{"printf", "%d", "1"},
-		{"printf", "%5s", "a"},
-		{"printf", "%"},
-		{"printf", "-v", "x", ".envrc"},
-		{"printf", "-x"},
-		{"printf", "%c", "\xc3\xa9"},
-		{"printf", "%c"},
-		{"printf", "%c", ""},
-		{"/usr/bin/printf", `\056`},
-		{"env", "printf", "x"},
-	}
-	for _, args := range exact {
-		got, ok := echoPrintfOutput(args)
-		if !ok {
-			t.Errorf("%q: refused, want bash's output", args)
-			continue
-		}
-		line := make([]string, len(args))
-		for i, a := range args {
-			q, err := syntax.Quote(a, syntax.LangBash)
-			if err != nil {
-				t.Fatalf("%q: quote: %v", args, err)
-			}
-			line[i] = q
-		}
-		ctx, cancel := context.WithTimeout(t.Context(), testwait.Deadline(5*time.Second))
-		cmd := exec.CommandContext(ctx, "bash", "--noprofile", "--norc")
-		cmd.Stdin = strings.NewReader(strings.Join(line, " ") + "\n")
-		cmd.Env = []string{"LC_ALL=C", "PATH=" + os.Getenv("PATH")}
-		want, err := cmd.Output()
-		cancel()
-		if err != nil && len(want) == 0 && args[0] != "printf" {
-			t.Fatalf("%q: bash: %v", args, err)
-		}
-		if !bytes.Equal([]byte(got), want) {
-			t.Errorf("%q: got %q, bash prints %q", args, got, want)
-		}
-	}
-	for _, args := range refused {
-		if got, ok := echoPrintfOutput(args); ok {
-			t.Errorf("%q: reduced to %q, want refused", args, got)
-		}
-	}
 }

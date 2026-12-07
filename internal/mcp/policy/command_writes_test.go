@@ -262,11 +262,11 @@ func TestExtractCommandWriteTargetsBounds(t *testing.T) {
 		nested = fmt.Sprintf("sh -c %q", nested)
 	}
 	set := extractCommandWriteTargets([]string{nested}, false)
-	if !set.partial || !slices.Contains(set.possible, ".envrc") {
+	if !set.opaqueTargets || !slices.Contains(set.possible, ".envrc") {
 		t.Fatalf("over-deep nesting must leave its words as possible targets: %+v", set)
 	}
 	set = extractCommandWriteTargets([]string{`cp payload ".envrc`}, false)
-	if !set.partial || !slices.Contains(set.possible, ".envrc") {
+	if !set.opaqueTargets || !slices.Contains(set.possible, ".envrc") {
 		t.Fatalf("an open quote must leave its words as possible targets: %+v", set)
 	}
 }
@@ -369,9 +369,6 @@ func TestCommandWriteTargetsAdversarialBypasses(t *testing.T) {
 		`strace --output=.envrc true`,
 		`strace -fo .envrc true`,
 		`watch -d cp payload .envrc`,
-		`echo .envrc | xargs rm`,
-		`echo .envrc | xargs tee`,
-		`echo .claude/settings.json | xargs cp payload`,
 		`xargs -i cp {} .envrc`,
 		`su root -c 'cp payload .envrc'`,
 		`su -s /bin/sh -c 'cp payload .envrc'`,
@@ -379,8 +376,6 @@ func TestCommandWriteTargetsAdversarialBypasses(t *testing.T) {
 		`bash --norc -c 'git config core.hooksPath hooks'`,
 		`bash --norc -c 'cp payload .envrc'`,
 		`bash -eo pipefail -c 'git config core.hooksPath hooks'`,
-		`echo 'cp payload .envrc' | sh`,
-		`printf '%s\n' 'rm .claude/settings.json' | bash`,
 		`function f { cp payload .envrc; }; f`,
 		`cp --preserve payload .envrc`,
 		`cp --reflink payload .claude/settings.json`,
@@ -441,6 +436,13 @@ func TestCommandWriteTargetsAdversarialBypasses(t *testing.T) {
 		`awk -v f=.envrc 'BEGIN{print "x" > f}'`,
 		`awk 'BEGIN{print "x" > ARGV[1]}' .envrc`,
 		`awk -f script.awk .envrc`,
+		// The text a pipe or xargs hands on is not reproduced.
+		`echo .envrc | xargs rm`,
+		`echo .envrc | xargs tee`,
+		`echo .claude/settings.json | xargs cp payload`,
+		`echo 'cp payload .envrc' | sh`,
+		`printf '%s\n' 'rm .claude/settings.json' | bash`,
+		`find . -name .envrc -exec cat {} +`,
 	} {
 		t.Run("incomplete/"+cmd, func(t *testing.T) {
 			v := toolCallVerdict(t, pcStrict, "bash", map[string]any{"command": cmd})
@@ -453,7 +455,6 @@ func TestCommandWriteTargetsAdversarialBypasses(t *testing.T) {
 	for _, cmd := range []string{
 		`command -v .envrc`,
 		`echo .envrc | xargs cat`,
-		`find . -name .envrc -exec cat {} +`,
 		`curl https://e.test/.envrc`,
 		`wget --spider https://e.test/.envrc`,
 		`wget -O - https://e.test/.envrc`,
@@ -568,8 +569,10 @@ func TestCommandWriteTargetsQuotedDataAndMetadata(t *testing.T) {
 	} {
 		t.Run("allowed/"+cmd, func(t *testing.T) { assertShellUnmatched(t, pc, cmd) })
 	}
+	// An unquoted variable is not exact text: the command word and its
+	// operands are computed.
+	assertShellIncompleteCommandRule(t, pc, `cp${IFS}payload${IFS}.envrc`)
 	for _, cmd := range []string{
-		`cp${IFS}payload${IFS}.envrc`,
 		`cp a ${HOME}/.claude/settings.json`,
 		`echo x > .envrc`,
 		`echo x > $'.envrc'`,
@@ -612,18 +615,10 @@ func TestCommandWriteTargetsQuotedRuntimeWords(t *testing.T) {
 		t.Fatal("incomplete action must stay a warning, or a possible-only target would pass as a block")
 	}
 	blocked := []string{
-		"cp${IF\\\nS}payload .envrc",
 		"true\\\r\ncp payload .envrc",
 		"echo hi\\\r\ncp payload .envrc",
 		"cp\\\n payload .envrc",
-		`"$(printf cp)" payload .envrc`,
-		`"$(echo cp)" payload .envrc`,
-		"\"`echo cp`\" payload .envrc",
-		`cp a "${HOME:0:1}.claude/settings.json"`,
-		`"r$@m" .claude/settings.json`,
 		"\"r\\\nm\" .envrc",
-		"cp a \"${HO\\\nME:0:1}.claude/settings.json\"",
-		"\"r$\\\n@m\" .claude/settings.json",
 		// A line break inside a parent directory name still runs the basename utility.
 		"\"foo\\\r\n/rm\" .envrc",
 		// Quoted, so the line break is inside one executable word ("./d<LF>e/cp").
@@ -634,6 +629,25 @@ func TestCommandWriteTargetsQuotedRuntimeWords(t *testing.T) {
 			v := toolCallVerdict(t, pc, "bash", map[string]any{"command": cmd})
 			if v.Action != config.ActionBlock || !slices.Contains(v.Rules, "Agent Control File Write via Command") {
 				t.Errorf("%q: action=%q rules=%v incomplete=%v", cmd, v.Action, v.Rules, v.IncompleteRules)
+			}
+		})
+	}
+	// A command word or destination the shell computes is not exact text: the
+	// check is incomplete, not a block, whatever it computes.
+	for _, cmd := range []string{
+		"cp${IF\\\nS}payload .envrc",
+		`"$(printf cp)" payload .envrc`,
+		`"$(echo cp)" payload .envrc`,
+		"\"`echo cp`\" payload .envrc",
+		`cp a "${HOME:0:1}.claude/settings.json"`,
+		`"r$@m" .claude/settings.json`,
+		"cp a \"${HO\\\nME:0:1}.claude/settings.json\"",
+		"\"r$\\\n@m\" .claude/settings.json",
+	} {
+		t.Run("computed", func(t *testing.T) {
+			v := toolCallVerdict(t, pc, "bash", map[string]any{"command": cmd})
+			if v.Action == config.ActionBlock || !slices.Contains(v.IncompleteRules, "Agent Control File Write via Command") {
+				t.Errorf("%q: want an incomplete warning, action=%q rules=%v incomplete=%v", cmd, v.Action, v.Rules, v.IncompleteRules)
 			}
 		})
 	}
@@ -716,10 +730,14 @@ func TestCommandWriteTargetsSecurityAndReviewFixes(t *testing.T) {
 			})
 		}
 		assertShellUnmatched(t, pcStrict, `set -o pipefail; cp payload /tmp/out`)
-		assertShellUnmatched(t, pcStrict, `set -- notes.txt; cp payload "$@"`)
+		// The positional parameters are not followed, whatever they hold.
+		assertShellIncompleteCommandRule(t, pcStrict, `set -- notes.txt; cp payload "$@"`)
 	})
 
-	t.Run("home-relative targets follow a reassigned HOME", func(t *testing.T) {
+	t.Run("a HOME the text assigns is not followed", func(t *testing.T) {
+		// ~ and $HOME are exact only while the text leaves HOME alone: once
+		// it is assigned, by any mechanism, the home-relative destination is
+		// computed and the check is incomplete.
 		for _, cmd := range []string{
 			`HOME=.claude; echo x > "$HOME/settings.json"`,
 			`HOME=.claude; echo x > ~/settings.json`,
@@ -730,42 +748,26 @@ func TestCommandWriteTargetsSecurityAndReviewFixes(t *testing.T) {
 			`env HOME=.claude/subdir bash -c 'cp payload ~/../settings.json'`,
 			`HOME=.claude/subdir bash <<<'cp payload ~/../settings.json'`,
 			`sudo HOME=.claude bash -c 'cp payload ~/settings.json'`,
+			`HOME=/tmp/h; echo x > ~/notes.txt`,
+			`HOME=/work/; cp payload "$HOME.claude/settings.json"`,
+			`HOME=a; HOME=b; HOME=/w/; cp payload "$HOME.claude/settings.json"`,
+			// cd with no operand goes to the assigned HOME.
+			`HOME=.claude; cd; cp payload settings.json`,
+			`mkdir -p sub; HOME=sub; cd; cp ../payload out.txt`,
 		} {
 			t.Run(cmd, func(t *testing.T) {
-				assertShellBlockedBy(t, pcWarn, cmd, ruleAgentControlCmd)
+				assertShellBlockedBy(t, pcStrict, cmd, incompletePairCheckRule)
 			})
 		}
-		assertShellUnmatched(t, pcStrict, `HOME=/tmp/h; echo x > ~/notes.txt`)
-		// cd with no operand goes to the assigned HOME.
-		assertShellBlockedBy(t, pcWarn, `HOME=.claude; cd; cp payload settings.json`, ruleAgentControlCmd)
 		assertShellBlockedBy(t, pcWarn, `cd; cd .claude && cp payload settings.json`, ruleAgentControlCmd)
-		// XDG_CONFIG_HOME defaults to ~/.config and follows an assignment.
-		for _, cmd := range []string{
-			`echo x > "$XDG_CONFIG_HOME/opencode/opencode.json"`,
-			`echo x > "${XDG_CONFIG_HOME}/opencode/opencode.json"`,
-			`XDG_CONFIG_HOME=/work/.config; echo x > "$XDG_CONFIG_HOME/opencode/opencode.json"`,
-		} {
-			assertShellBlockedBy(t, pcStrict, cmd, incompletePairCheckRule)
-		}
+		// An environment variable is not resolved (the documented limit), so
+		// XDG_CONFIG_HOME names no protected path until the text sets it.
+		assertShellUnmatched(t, pcStrict, `echo x > "$XDG_CONFIG_HOME/opencode/opencode.json"`)
+		assertShellUnmatched(t, pcStrict, `echo x > "${XDG_CONFIG_HOME}/opencode/opencode.json"`)
 		assertShellUnmatched(t, pcStrict, `echo x > "$XDG_CONFIG_HOME/other/app.json"`)
-		// A value joins the rest of the word as written.
-		assertShellBlockedBy(t, pcWarn, `HOME=/work/; cp payload "$HOME.claude/settings.json"`, ruleAgentControlCmd)
+		assertShellBlockedBy(t, pcWarn, `XDG_CONFIG_HOME=/work/.config; echo x > "$XDG_CONFIG_HOME/opencode/opencode.json"`, ruleAgentControlCmd)
+		// A value the text sets once joins the rest of the word as written.
 		assertShellBlockedBy(t, pcWarn, `d=/work/.cl; cp payload "${d}aude/settings.json"`, ruleAgentControlCmd)
-		// Past the HOME cap, any home-relative spelling is incomplete.
-		assertShellBlockedBy(t, pcStrict,
-			`HOME=a; HOME=b; HOME=c; HOME=d; HOME=e; HOME=f; HOME=g; HOME=h; HOME=/w/; cp payload "$HOME.claude/settings.json"`,
-			incompletePairCheckRule)
-		// A value that is itself home-relative reads through the overflow too.
-		assertShellBlockedBy(t, pcStrict,
-			`HOME=a; HOME=b; HOME=c; HOME=d; HOME=e; HOME=f; HOME=g; HOME=h; HOME=/w; echo x > "$XDG_CONFIG_HOME/app/x.json"`,
-			incompletePairCheckRule)
-		assertShellBlockedBy(t, pcStrict,
-			`HOME=a; HOME=b; HOME=c; HOME=d; HOME=e; HOME=f; HOME=g; HOME=h; HOME=/w; d=$HOME/x; echo x > "$d/y"`,
-			incompletePairCheckRule)
-		// A value past the per-variable cap is read as a possible target.
-		assertShellBlockedBy(t, pcStrict,
-			`HOME=a; HOME=b; HOME=c; HOME=d; HOME=e; HOME=f; HOME=g; HOME=h; HOME=.claude/subdir; cp payload ~/../settings.json`,
-			incompletePairCheckRule)
 		assertShellBlockedBy(t, pcStrict,
 			`set -- a b c; set -- d e f; set -- g h i; set -- .envrc; cp payload "$@"`,
 			incompletePairCheckRule)
@@ -820,8 +822,6 @@ func TestCommandWriteTargetsSecurityAndReviewFixes(t *testing.T) {
 			// Data, not a script: the reader does not run it.
 			"cat <<'EOF' > notes.txt\ncp payload .envrc\nEOF",
 			`grep foo <<<'.envrc'`,
-			// The pipe, not the heredoc, is the shell's standard input.
-			"echo hi <<<'cp payload .envrc' | bash",
 			// A script file runs; the here-string is that script's input.
 			`bash -- script.sh <<<'cp payload .envrc'`,
 			`bash -x script.sh <<<'cp payload .envrc'`,
@@ -830,6 +830,9 @@ func TestCommandWriteTargetsSecurityAndReviewFixes(t *testing.T) {
 				assertShellUnmatched(t, pcStrict, cmd)
 			})
 		}
+		// The pipe, not the here-string, is the shell's standard input, and
+		// echo's output is not reproduced.
+		assertShellIncompleteCommandRule(t, pcStrict, "echo hi <<<'cp payload .envrc' | bash")
 		// cat with a file operand passes the file, not the here-string: the
 		// here-string is no write, and the script the shell reads is a file
 		// the text does not show, as with bash < notes.txt.
@@ -1217,17 +1220,14 @@ func TestCommandWriteTargetsBraceBound(t *testing.T) {
 			want []string
 		}{
 			{`touch {a,b}{c,d}`, []string{"ac", "ad", "bc", "bd"}},
+			{`touch {a,b,c,d,e,f,g,h,i,j,k,l,m,n,o,p}`, []string{"a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l", "m", "n", "o", "p"}},
 			{`touch .claude/{x,settings.json}`, []string{".claude/x", ".claude/settings.json"}},
 		} {
 			set := extractCommandWriteTargets([]string{tc.cmd}, false)
-			if !slices.Equal(set.definite, tc.want) || set.opaqueTargets || set.partial {
-				t.Errorf("%q: definite=%v opaque=%v partial=%v, want definite=%v and a complete reading",
-					tc.cmd, set.definite, set.opaqueTargets, set.partial, tc.want)
+			if !slices.Equal(set.definite, tc.want) || set.opaqueTargets {
+				t.Errorf("%q: definite=%v opaque=%v, want definite=%v and a complete reading",
+					tc.cmd, set.definite, set.opaqueTargets, tc.want)
 			}
-		}
-		set := extractCommandWriteTargets([]string{fmt.Sprintf("touch {1..%d}", maxCommandBraceExpansions)}, false)
-		if len(set.definite) != maxCommandBraceExpansions || set.opaqueTargets {
-			t.Errorf("a sequence at the bound must expand fully: %d definite, opaque=%v", len(set.definite), set.opaqueTargets)
 		}
 	})
 
@@ -1239,8 +1239,12 @@ func TestCommandWriteTargetsBraceBound(t *testing.T) {
 	}
 	many := strings.Join(alts, ",")
 	for _, cmd := range []string{
-		fmt.Sprintf("touch {1..%d}", maxCommandBraceExpansions+1),
+		// A brace sequence is not exact text, at any length.
+		`touch {1..3}`,
+		`touch {a..c}`,
 		`touch {1..200}`,
+		// More than 16 alternatives in one brace.
+		"touch {a,b,c,d,e,f,g,h,i,j,k,l,m,n,o,p,q}",
 		`touch {a,b}{c,d}{e,f}{g,h}{i,j}{k,l}{m,n}`,
 		"echo x | tee {.envrc," + many + "}",
 		"echo x | tee .claude/settings.js{on," + many + "}",
@@ -1302,9 +1306,6 @@ func TestCommandWriteTargetsCoverage(t *testing.T) {
 			`touch {1..5..2} .envrc`,
 			`touch {5..1..-2} .envrc`,
 			`touch {,.envrc}`,
-			`"$(printf '%s%s' c p)" payload .envrc`,
-			`"$(printf -- cp)" payload .envrc`,
-			`"$(echo -n cp)" payload .envrc`,
 			"echo x > $'\\a\\b\\e\\f\\n\\r\\t\\v\\'\\\"\\\\\\?\\x2e\\u0065\\U0000006e\\166rc' && cp payload .envrc",
 			"echo x > $'\\x2e\\u0065\\U0000006e\\166rc'",
 			`echo x > $'\xZ\uZ\q' .envrc && cp payload .envrc`,
@@ -1315,9 +1316,6 @@ func TestCommandWriteTargetsCoverage(t *testing.T) {
 			`{ cp payload .envrc; } | cat`,
 			"cat <<EOF\n\"$(cp payload .envrc)\"\n$(( $(cp payload .envrc) ))\nEOF",
 			`echo <<< <(cp payload .envrc)`,
-			`X=1 echo -n .envrc | xargs rm`,
-			`printf -- .envrc | xargs rm`,
-			`printf .envrc | xargs rm`,
 			`nice --adjustment 5 cp payload .envrc`,
 			`nice --adjustment=5 cp payload .envrc`,
 			`nice -n5 cp payload .envrc`,
@@ -1331,6 +1329,21 @@ func TestCommandWriteTargetsCoverage(t *testing.T) {
 			})
 		}
 
+		// What echo and printf print is not reproduced: a command word or a
+		// pipe built from it is computed.
+		for _, cmd := range []string{
+			`"$(printf '%s%s' c p)" payload .envrc`,
+			`"$(printf -- cp)" payload .envrc`,
+			`"$(echo -n cp)" payload .envrc`,
+			`X=1 echo -n .envrc | xargs rm`,
+			`printf -- .envrc | xargs rm`,
+			`printf .envrc | xargs rm`,
+			`printf '%s' .envrc | xargs rm`,
+			`echo .envrc | xargs -I{} cp payload {}`,
+			`echo .envrc | xargs -i cp payload {}`,
+		} {
+			t.Run("computed/"+cmd, func(t *testing.T) { assertShellIncompleteCommandRule(t, pcStrict, cmd) })
+		}
 		for _, cmd := range []string{
 			`rm @(a|.envrc)`,
 			`echo x > $OUT`,
@@ -1359,8 +1372,8 @@ func TestCommandWriteTargetsCoverage(t *testing.T) {
 		} {
 			t.Run("partial-or-blocked/"+cmd, func(t *testing.T) {
 				set := extractCommandWriteTargets([]string{cmd}, false)
-				if len(set.definite) == 0 && len(set.changed) == 0 && len(set.possible) == 0 && !set.partial {
-					t.Errorf("%q: expected targets or partial, got %+v", cmd, set)
+				if len(set.definite) == 0 && len(set.changed) == 0 && len(set.possible) == 0 && !set.opaqueTargets {
+					t.Errorf("%q: expected targets or an incomplete check, got %+v", cmd, set)
 				}
 			})
 		}
@@ -1369,15 +1382,15 @@ func TestCommandWriteTargetsCoverage(t *testing.T) {
 		for range maxCommandWriteDepth + 2 {
 			deepProc = fmt.Sprintf("cat <(%s)", deepProc)
 		}
-		if set := extractCommandWriteTargets([]string{deepProc}, false); !set.partial {
-			t.Errorf("deep process substitution must mark partial: %+v", set)
+		if set := extractCommandWriteTargets([]string{deepProc}, false); !set.opaqueTargets {
+			t.Errorf("deep process substitution must report an incomplete check: %+v", set)
 		}
 		deepCmd := "cp payload .envrc"
 		for range maxCommandWriteDepth + 2 {
 			deepCmd = fmt.Sprintf("echo $(%s)", deepCmd)
 		}
-		if set := extractCommandWriteTargets([]string{deepCmd}, false); !set.partial {
-			t.Errorf("deep command substitution must mark partial: %+v", set)
+		if set := extractCommandWriteTargets([]string{deepCmd}, false); !set.opaqueTargets {
+			t.Errorf("deep command substitution must report an incomplete check: %+v", set)
 		}
 	})
 
@@ -1404,9 +1417,9 @@ func TestCommandWriteTargetsCoverage(t *testing.T) {
 			`flock -c 'cp payload .envrc'`,
 			`flock 9 cp payload .envrc`,
 			`flock .envrc`,
-			`printf '%s' .envrc | xargs rm`,
-			`echo .envrc | xargs -I{} cp payload {}`,
-			`echo .envrc | xargs -i cp payload {}`,
+			"cat <<'EOF' | xargs rm\n.envrc\nEOF",
+			"cat <<'EOF' | xargs -I{} cp payload {}\n.envrc\nEOF",
+			"cat <<'EOF' | xargs -i cp payload {}\n.envrc\nEOF",
 			`bash --command 'cp payload .envrc'`,
 			`bash --command='cp payload .envrc'`,
 			`bash --rcfile /dev/null -c 'cp payload .envrc'`,
@@ -1536,8 +1549,8 @@ func TestCommandWriteTargetsCoverage(t *testing.T) {
 
 	t.Run("gitTool edge cases and shellCommandStrings edge cases", func(t *testing.T) {
 		// gitTool with parse error, compound stmt, and Assign word.
-		if set := extractCommandWriteTargets([]string{`config "unclosed`}, true); !set.partial {
-			t.Errorf("unclosed gitTool arg must mark partial: %+v", set)
+		if set := extractCommandWriteTargets([]string{`config "unclosed`}, true); !set.opaqueTargets {
+			t.Errorf("unclosed gitTool arg must report an incomplete check: %+v", set)
 		}
 		set := extractCommandWriteTargets([]string{`-c`, `foo=bar`, `config`, `core.hooksPath`, `hooks`}, true)
 		if !slices.Contains(set.definite, ".git/hooks") {
@@ -1562,21 +1575,6 @@ func TestCommandWriteTargetsCoverage(t *testing.T) {
 	})
 }
 
-// TestCommandWriteTargetsBraceStepClamp covers brace sequences whose step is
-// larger than the range. Bash yields only the start value, so each of these
-// writes .envrc; a step that wrapped when narrowed to a rune once made the
-// sequence unreadable instead of a definite protected target.
-func TestCommandWriteTargetsBraceStepClamp(t *testing.T) {
-	pc := credentialRelocationConfig(t)
-	for _, cmd := range []string{
-		`cp payload .{e..z..99999999999}nvrc`,
-		`cp payload .{e..z..4294967296}nvrc`,
-		`cp payload .{e..a..4294967296}nvrc`,
-	} {
-		t.Run(cmd, func(t *testing.T) { assertShellBlockedBy(t, pc, cmd, ruleAgentControlCmd) })
-	}
-}
-
 // TestCommandWriteTargetsReceivingStdin checks which input a command reads
 // when it is both piped into and redirected: bash connects the pipe first and
 // then applies the command's own redirections, so a here-string, heredoc,
@@ -1588,27 +1586,27 @@ func TestCommandWriteTargetsReceivingStdin(t *testing.T) {
 	for _, cmd := range []string{
 		`printf 'true' | bash <<< 'echo x > .envrc'`,
 		"printf 'true' | bash 0<<'EOF'\necho x > .envrc\nEOF",
-		`{ printf 'echo x > .envrc' | bash; } <<< true`,
-		`printf 'echo x > .envrc' | bash -s arg`,
-		`printf 'echo x > .envrc' | bash /dev/stdin`,
+		"{ cat <<'EOF' | bash; } <<< true\necho x > .envrc\nEOF",
+		"cat <<'EOF' | bash -s arg\necho x > .envrc\nEOF",
+		"cat <<'EOF' | bash /dev/stdin\necho x > .envrc\nEOF",
 		`xargs rm <<< .envrc`,
 		`printf x | xargs rm <<< .envrc`,
 		// A redirection from the command's own standard input keeps the pipe.
-		`printf 'echo x > .envrc' | bash < /dev/stdin`,
-		`printf 'echo x > .envrc' | bash < '/dev/fd/0'`,
-		`printf 'echo x > .envrc' | bash 0<&0`,
-		`printf .envrc | xargs rm < /dev/stdin`,
+		"cat <<'EOF' | bash < /dev/stdin\necho x > .envrc\nEOF",
+		"cat <<'EOF' | bash < '/dev/fd/0'\necho x > .envrc\nEOF",
+		"cat <<'EOF' | bash 0<&0\necho x > .envrc\nEOF",
+		"cat <<'EOF' | xargs rm < /dev/stdin\n.envrc\nEOF",
 		`bash 0<&0 <<< 'echo x > .envrc'`,
 		// A source the text cannot resolve may be the pipe: the pipe is
 		// still read, and the unknown input is reported too.
-		`printf 'echo x > .envrc' | bash < "$f"`,
-		`printf .envrc | xargs rm < "$f"`,
+		"cat <<'EOF' | bash < \"$f\"\necho x > .envrc\nEOF",
+		"cat <<'EOF' | xargs rm < \"$f\"\n.envrc\nEOF",
 	} {
 		t.Run("definite/"+cmd, func(t *testing.T) { assertShellBlockedCommandRule(t, pc, cmd) })
 	}
 	for _, cmd := range []string{
-		`printf 'echo x > .envrc' | bash < "$f"`,
-		`printf .envrc | xargs rm < "$f"`,
+		"cat <<'EOF' | bash < \"$f\"\necho x > .envrc\nEOF",
+		"cat <<'EOF' | xargs rm < \"$f\"\n.envrc\nEOF",
 	} {
 		if set := extractCommandWriteTargets([]string{cmd}, false); !set.opaqueTargets {
 			t.Errorf("%q: an unresolved stdin source must also report opaque targets: %+v", cmd, set)
@@ -1682,30 +1680,4 @@ func TestCommandWriteTargetsKeyPassScope(t *testing.T) {
 			t.Errorf("action=%q rules=%v incomplete=%v (want block by %q)", v.Action, v.Rules, v.IncompleteRules, ruleAgentControlCmd)
 		}
 	})
-}
-
-// TestCommandWriteTargetsBraceStepExact pins brace sequence steps to bash's
-// own expansion: numeric steps keep their real value (a clamp would change
-// which names are written), steps near the integer limit stop at the end of
-// the range, and letter steps larger than any letter range yield the start.
-func TestCommandWriteTargetsBraceStepExact(t *testing.T) {
-	for _, tc := range []struct {
-		cmd  string
-		want []string
-	}{
-		{`touch x{0..3000000000..2000000000}`, []string{"x0", "x2000000000"}},
-		{`touch x{1..10..99999999999}`, []string{"x1"}},
-		{`touch x{9223372036854775800..9223372036854775807..5}`, []string{"x9223372036854775800", "x9223372036854775805"}},
-		{`touch x{9223372036854775806..9223372036854775807..99999999999}`, []string{"x9223372036854775806"}},
-		{`touch x{a..z..4294967296}`, []string{"xa"}},
-		{`touch x{a..z..9}`, []string{"xa", "xj", "xs"}},
-	} {
-		t.Run(tc.cmd, func(t *testing.T) {
-			set := extractCommandWriteTargets([]string{tc.cmd}, false)
-			if !slices.Equal(set.definite, tc.want) || set.opaqueTargets || set.partial {
-				t.Errorf("definite=%v opaque=%v partial=%v, want definite=%v and a complete reading",
-					set.definite, set.opaqueTargets, set.partial, tc.want)
-			}
-		})
-	}
 }

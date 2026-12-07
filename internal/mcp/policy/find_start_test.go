@@ -127,7 +127,7 @@ func runPresetFindRows(t *testing.T, preset string) {
 			}
 			v := pc.CheckRequest(line)
 			if tt.want == "" {
-				if v.Matched || len(v.IncompleteRules) > 0 {
+				if v = withoutCommandIncomplete(v); v.Matched || len(v.IncompleteRules) > 0 {
 					t.Fatalf("verdict %q %v %v, want none", v.Action, v.Rules, v.IncompleteRules)
 				}
 				return

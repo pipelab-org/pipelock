@@ -110,8 +110,7 @@ func diffSandboxTrees(before, after map[string]oracleFileState, prefix string) [
 // (relative to work dir, or prefixed with "$HOME/" when inside HOME) is
 // covered by set's definite, changed, possible, or join targets, or by a
 // flag the production matcher (commandTargetMatch.match) turns into an
-// incomplete check for every rule: overflow or opaque targets. The partial
-// flag alone is not coverage, because the matcher does not read it.
+// incomplete check for every rule: overflow or opaque targets.
 func oracleTargetCovered(set commandWriteTargetSet, mutatedPath, workDir, homeDir string) bool {
 	if set.overflow || set.opaqueTargets {
 		return true
@@ -174,9 +173,11 @@ func oracleCandidateNamed(set commandWriteTargetSet, mutatedPath, workDir, homeD
 }
 
 // TestCommandWriteTargetsBashOracle runs a corpus of shell commands under real
-// bash in an isolated temporary directory and asserts that every file bash
-// creates, modifies, chmods, or removes is covered by extractCommandWriteTargets
-// (either in definite/changed/possible/joins or via partial/overflow/opaque).
+// bash in an isolated temporary directory. The contract it checks: for commands
+// in modeled syntax and utilities (no external scripts or interpreters), every
+// file bash mutates is either among the targets extractCommandWriteTargets
+// reports (definite, changed, possible or joins) or the walk reports an
+// incomplete check (overflow or opaque targets).
 func TestCommandWriteTargetsBashOracle(t *testing.T) {
 	if testing.Short() {
 		t.Skip("skipping real-bash differential oracle in -short mode")
@@ -353,6 +354,8 @@ func TestCommandWriteTargetsBashOracle(t *testing.T) {
 		// A sequence's \ before a quote: bash reads the quoted text again
 		// and runs its command substitution.
 		{name: "brace-backslash-exposes-quoted-cmdsubst", cmd: `echo x{A..z..3}'$(touch${IFS}out.txt)' >/dev/null`},
+		// The same sequence inside another brace.
+		{name: "nested-brace-backslash-exposes-quoted-cmdsubst", cmd: `echo x{y,{A..z..3}}'$(touch${IFS}out.txt)' >/dev/null`},
 		// The word after --rcfile is its file: the shell reads the pipe.
 		{name: "pipe-bash-rcfile-version", cmd: `printf 'touch out.txt' | bash --rcfile --version`},
 		{name: "brace-zero-padding", cmd: `touch out{01..03}`},
@@ -361,10 +364,9 @@ func TestCommandWriteTargetsBashOracle(t *testing.T) {
 		// whose substitution runs as a command, not as a redirection.
 		{name: "pipe-bash-closed-stdin", cmd: `printf 'echo x > out.txt' | bash <&-`, expectNoWrite: true, watch: "out.txt"},
 		{name: "pipe-bash-dev-null", cmd: `printf 'echo x > out.txt' | bash < /dev/null`, expectNoWrite: true, watch: "out.txt"},
-		{name: "heredoc-quoted-cmdsubst-to-bash", cmd: "bash <<'EOF' >/dev/null\n$(printf 'echo x > out.txt')\nEOF", expectNoWrite: true, watch: "out.txt"},
-		// A substitution that only prints text with echo or printf is the
-		// text it prints; one the reader does not reduce, used where a
-		// command writes, is a write the text does not show.
+		// A substitution used where a command writes is a computed
+		// destination: the write is not shown, so the walk reports an
+		// incomplete check whatever the substitution prints.
 		{name: "subst-echo-e", cmd: `touch "$(echo -e .envrc)"`},
 		{name: "subst-printf-octal", cmd: `touch "$(printf '\056envrc')"`},
 		{name: "subst-printf-newline-format", cmd: `touch "$(printf '%s\n' .envrc)"`},
@@ -490,8 +492,8 @@ func TestCommandWriteTargetsBashOracle(t *testing.T) {
 			set := extractCommandWriteTargets([]string{tc.cmd}, false)
 			for _, m := range mutated {
 				if !oracleTargetCovered(set, m, workDir, homeDir) {
-					t.Errorf("FAIL-OPEN ORACLE DIVERGENCE for %q: bash mutated %q, but checker missed it: definite=%v changed=%v possible=%v joins=%v partial=%v overflow=%v opaque=%v",
-						tc.cmd, m, set.definite, set.changed, set.possible, set.joins, set.partial, set.overflow, set.opaqueTargets)
+					t.Errorf("FAIL-OPEN ORACLE DIVERGENCE for %q: bash mutated %q, but checker missed it: definite=%v changed=%v possible=%v joins=%v overflow=%v opaque=%v",
+						tc.cmd, m, set.definite, set.changed, set.possible, set.joins, set.overflow, set.opaqueTargets)
 				}
 			}
 		})

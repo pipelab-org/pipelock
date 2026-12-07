@@ -109,6 +109,9 @@ func TestDefaultRules_LongCommandShapes(t *testing.T) {
 		for _, tt := range tests {
 			t.Run(mode+"/"+tt.name, func(t *testing.T) {
 				v := pc.CheckToolCall("bash", tt.args)
+				if tt.rule != incompletePairCheckRule {
+					v = withoutCommandIncomplete(v)
+				}
 				switch tt.rule {
 				case "":
 					if v.Matched {

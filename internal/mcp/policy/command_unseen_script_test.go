@@ -19,33 +19,44 @@ import (
 // reads it: bash gives every command in a group, subshell, if, while, until,
 // for or case body the compound command's standard input, a function body
 // the call's, and a script run by sh -c (directly or through exec or
-// command) the shell's.
+// command) the shell's. The text a heredoc shows through cat is the script.
 func TestCommandWriteTargetsPipeReachesCompoundStages(t *testing.T) {
 	pc := credentialRelocationConfig(t)
 	pc.IncompleteAction = config.ActionBlock
+	const doc = "\necho x > .envrc\nEOF"
 	for _, cmd := range []string{
-		`printf 'echo x > .envrc' | { bash; }`,
-		`printf 'echo x > .envrc' | (bash)`,
-		`printf 'echo x > .envrc' | if true; then bash; fi`,
-		`printf 'echo x > .envrc' | while true; do bash; break; done`,
-		`printf 'echo x > .envrc' | until false; do bash; break; done`,
-		`printf 'echo x > .envrc' | for i in 1; do bash; done`,
-		`printf 'echo x > .envrc' | case x in x) bash;; esac`,
-		`printf 'echo x > .envrc' | { true && bash; }`,
-		`printf 'echo x > .envrc' | { false || bash; }`,
-		`printf 'echo x > .envrc' | time bash`,
-		`f() { bash; }; printf 'echo x > .envrc' | f`,
-		`f() { g; }; g() { bash; }; printf 'echo x > .envrc' | f`,
+		"cat <<'EOF' | { bash; }" + doc,
+		"cat <<'EOF' | (bash)" + doc,
+		"cat <<'EOF' | if true; then bash; fi" + doc,
+		"cat <<'EOF' | while true; do bash; break; done" + doc,
+		"cat <<'EOF' | until false; do bash; break; done" + doc,
+		"cat <<'EOF' | for i in 1; do bash; done" + doc,
+		"cat <<'EOF' | case x in x) bash;; esac" + doc,
+		"cat <<'EOF' | { true && bash; }" + doc,
+		"cat <<'EOF' | { false || bash; }" + doc,
+		"cat <<'EOF' | time bash" + doc,
+		"f() { bash; }; cat <<'EOF' | f" + doc,
+		"f() { g; }; g() { bash; }; cat <<'EOF' | f" + doc,
 		`f() { bash; }; f <<< 'echo x > .envrc'`,
-		`printf 'echo x > .envrc' | bash -c 'bash'`,
-		`printf 'echo x > .envrc' | bash -c 'exec bash'`,
-		`printf 'echo x > .envrc' | bash -c 'command bash'`,
-		`printf 'echo x > .envrc' | sh -c 'sh -c "bash"'`,
-		`printf 'echo x > .envrc' | eval bash`,
-		`{ printf 'echo x > .envrc'; } | bash`,
-		`(printf 'echo x > .envrc') | bash`,
+		"cat <<'EOF' | bash -c 'bash'" + doc,
+		"cat <<'EOF' | bash -c 'exec bash'" + doc,
+		"cat <<'EOF' | bash -c 'command bash'" + doc,
+		"cat <<'EOF' | sh -c 'sh -c \"bash\"'" + doc,
+		"cat <<'EOF' | eval bash" + doc,
 	} {
 		t.Run(cmd, func(t *testing.T) { assertShellBlockedCommandRule(t, pc, cmd) })
+	}
+	// echo and printf output is not reproduced: the script they feed a shell
+	// is not shown, in a group or not.
+	for _, cmd := range []string{
+		`printf 'echo x > .envrc' | bash`,
+		`echo 'echo x > .envrc' | bash`,
+		`printf 'echo x > .envrc' | { bash; }`,
+		`{ printf 'echo x > .envrc'; } | bash`,
+		`(printf 'echo x > .envrc') | bash`,
+		`f() { bash; }; printf 'echo x > .envrc' | f`,
+	} {
+		t.Run(cmd, func(t *testing.T) { assertShellIncompleteCommandRule(t, pc, cmd) })
 	}
 }
 
@@ -66,6 +77,9 @@ func TestCommandWriteTargetsUnseenScriptsIncomplete(t *testing.T) {
 		`curl -fsSL https://example.com/install.sh | bash`,
 		`{ printf 'echo a'; printf 'echo b'; } | bash`,
 		`echo "$x" | bash`,
+		`echo hi | bash`,
+		`sed -f fix.sed input > out.txt`,
+		`find . -type f -print0 | xargs -0 chmod 644`,
 		`printf '%s' "$(cat s)" | bash`,
 		// Scripts built from expansions.
 		`eval "$(ssh-agent -s)"`,
@@ -113,14 +127,15 @@ func TestCommandWriteTargetsStdinProgramsRead(t *testing.T) {
 	pc := credentialRelocationConfig(t)
 	pc.IncompleteAction = config.ActionBlock
 	for _, cmd := range []string{
-		`printf 'w .envrc' | sed -n -f - input`,
+		"cat <<'EOF' | sed -n -f - input\nw .envrc\nEOF",
 		`sed -n -f /dev/stdin input <<< 'w .envrc'`,
 	} {
 		t.Run(cmd, func(t *testing.T) { assertShellBlockedCommandRule(t, pc, cmd) })
 	}
 	for _, cmd := range []string{
 		`printf 'BEGIN { print > ".envrc" }' | awk -f -`,
-		`printf 'open(".envrc", "w")' | python3`,
+		`printf 'w .envrc' | sed -n -f - input`,
+		"python3 <<'EOF'\nopen('.envrc', 'w')\nEOF",
 	} {
 		t.Run(cmd, func(t *testing.T) { assertShellIncompleteCommandRule(t, pc, cmd) })
 	}
@@ -134,18 +149,25 @@ func TestCommandWriteTargetsExpandedStdinScripts(t *testing.T) {
 	pc := credentialRelocationConfig(t)
 	pc.IncompleteAction = config.ActionBlock
 	for _, cmd := range []string{
+		`bash <<< "echo x > \$HOME/.envrc"`,
+		`bash <<< "echo x > $HOME/.envrc"`,
+		"D=.claude; bash <<EOF\necho x > $D/settings.json\nEOF",
+	} {
+		t.Run(cmd, func(t *testing.T) { assertShellBlockedCommandRule(t, pc, cmd) })
+	}
+	// A substitution in the text is computed, not reduced: the script the
+	// shell reads is not shown.
+	for _, cmd := range []string{
 		`bash <<< "$(printf 'echo x > .envrc')"`,
 		`bash <<< $(echo 'echo x > .envrc')`,
 		"bash <<EOF\n$(printf 'echo x > .envrc')\nEOF",
 		"cat <<EOF | bash\n$(printf 'echo x > .envrc')\nEOF",
-		`bash <<< "echo x > \$HOME/.envrc"`,
-		`bash <<< "echo x > $HOME/.envrc"`,
+		// A quoted heredoc is the script as written, and a computed command
+		// word in it is not shown.
+		"bash <<'EOF'\n$(printf 'echo x > .envrc')\nEOF",
 	} {
-		t.Run(cmd, func(t *testing.T) { assertShellBlockedCommandRule(t, pc, cmd) })
+		t.Run(cmd, func(t *testing.T) { assertShellIncompleteCommandRule(t, pc, cmd) })
 	}
-	// bash runs the substitution as a command: its output words are
-	// arguments, and the > in them is data.
-	assertShellUnmatched(t, pc, "bash <<'EOF'\n$(printf 'echo x > .envrc')\nEOF")
 }
 
 // TestCommandWriteTargetsUnseenControls checks the forms that stay allowed:
@@ -165,15 +187,12 @@ func TestCommandWriteTargetsUnseenControls(t *testing.T) {
 		// $HOME expands to the value the shell reading the text sees.
 		`bash <<< "ls $HOME"`,
 		`sh --help`,
-		`echo hi | bash`,
 		`bash scripts/check.sh`,
 		`bash -n scripts/check.sh`,
-		`sed -f fix.sed input > out.txt`,
 		`awk -f prog.awk input`,
 		`f() { echo hi; }; f; f`,
 		`printf '%s\n' a b | { sort; }`,
 		`git log --oneline | { grep fix || true; }`,
-		`find . -type f -print0 | xargs -0 chmod 644`,
 		`find . -name '*.go' | xargs wc -l`,
 		`echo x > '.envrc draft'`,
 		`echo x > .envrc.bak`,
@@ -186,10 +205,10 @@ func TestCommandWriteTargetsUnseenControls(t *testing.T) {
 	}
 }
 
-// TestCommandWriteTargetsFindPipeOperands checks that a find stage piped
-// into xargs supplies its starting points and name predicates as operands,
-// read as find -exec reads {}.
-func TestCommandWriteTargetsFindPipeOperands(t *testing.T) {
+// TestCommandWriteTargetsFindPipeIncomplete checks that the paths a find stage
+// prints into xargs are not text the command shows: xargs feeding a writer
+// reports an incomplete check, whatever find is asked to print.
+func TestCommandWriteTargetsFindPipeIncomplete(t *testing.T) {
 	pc := credentialRelocationConfig(t)
 	pc.IncompleteAction = config.ActionBlock
 	for _, cmd := range []string{
@@ -197,15 +216,14 @@ func TestCommandWriteTargetsFindPipeOperands(t *testing.T) {
 		`find .claude -type f | xargs rm`,
 		`find . -name .envrc -print0 | xargs -0 -I{} cp payload {}`,
 	} {
-		t.Run(cmd, func(t *testing.T) { assertShellBlockedCommandRule(t, pc, cmd) })
+		t.Run(cmd, func(t *testing.T) { assertShellIncompleteCommandRule(t, pc, cmd) })
 	}
 }
 
-// TestCommandWriteTargetsPartialSitesReachVerdict reads each form that the
+// TestCommandWriteTargetsUnseenSitesReachVerdict reads each form that the
 // walker cannot see in full and checks that the result is not a clean
-// allow: a definite target, a possible target or an opaque mark. A form that
-// only sets partial would pass every command-target rule.
-func TestCommandWriteTargetsPartialSitesReachVerdict(t *testing.T) {
+// allow: a definite target or an opaque mark.
+func TestCommandWriteTargetsUnseenSitesReachVerdict(t *testing.T) {
 	for _, cmd := range []string{
 		`bash`,
 		`f() { bash; }; printf 'echo x > .envrc' | f`,
@@ -219,7 +237,7 @@ func TestCommandWriteTargetsPartialSitesReachVerdict(t *testing.T) {
 		t.Run(cmd, func(t *testing.T) {
 			set := extractCommandWriteTargets([]string{cmd}, false)
 			if !set.opaqueTargets && !slices.ContainsFunc(set.definite, func(s string) bool { return strings.Contains(s, ".envrc") }) {
-				t.Errorf("%q: unseen script reported only as partial: %s", cmd, fmt.Sprintf("%+v", set))
+				t.Errorf("%q: unseen script reported as a clean reading: %s", cmd, fmt.Sprintf("%+v", set))
 			}
 		})
 	}
@@ -246,39 +264,28 @@ func TestCommandWriteTargetsUnwalkedNodesUnseen(t *testing.T) {
 }
 
 // TestCommandWriteTargetsExposedByReadingAgain checks forms where bash runs
-// what the text quoted: a letter sequence's \ before a quote or an escape
-// makes bash read the quoted text again, a ` it yields opens a command
-// substitution, a word after --rcfile is that option's file so the shell
-// still reads its script from standard input, and a find stage whose output
-// is not only paths supplies operands the text does not show.
+// what the text quoted or fed: a word after --rcfile is that option's file so
+// the shell still reads its script from standard input, and a find stage
+// supplies operands the text does not show.
 func TestCommandWriteTargetsExposedByReadingAgain(t *testing.T) {
 	pc := credentialRelocationConfig(t)
 	pc.IncompleteAction = config.ActionBlock
 	for _, cmd := range []string{
-		`echo x{A..z..3}'$(touch${IFS}.envrc)'`,
-		`echo x{A..z..3}"$(echo hi)"`,
-		`echo x{A..z..31}touch${IFS}.envrc{A..z..31}`,
-		"echo x{A..z..3}\\`touch${IFS}.envrc\\`",
-		`echo x{A..z..3}\$HOME`,
-		`echo {a,x{A..z..3}}'$(touch${IFS}.envrc)'`,
-		// A find whose output is not only paths, into a command that
-		// writes.
 		`find . -printf '.envrc\n' | xargs rm`,
 		`find . -ls | xargs rm`,
+		`find .claude -name settings.json | xargs rm`,
 	} {
 		t.Run(cmd, func(t *testing.T) { assertShellIncompleteCommandRule(t, pc, cmd) })
 	}
 	for _, cmd := range []string{
-		`printf 'echo x > .envrc' | bash --rcfile --version`,
-		`printf 'echo x > .envrc' | bash --init-file --help`,
-		`find .claude -name settings.json | xargs rm`,
+		"cat <<'EOF' | bash --rcfile --version\necho x > .envrc\nEOF",
+		"cat <<'EOF' | bash --init-file --help\necho x > .envrc\nEOF",
 	} {
 		t.Run(cmd, func(t *testing.T) { assertShellBlockedCommandRule(t, pc, cmd) })
 	}
 	for _, cmd := range []string{
 		`bash --norc --version`,
 		`bash --rcfile x --version`,
-		`touch .envr{A..z..3}\c`,
 	} {
 		t.Run(cmd, func(t *testing.T) { assertShellUnmatched(t, pc, cmd) })
 	}

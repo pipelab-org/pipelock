@@ -144,7 +144,7 @@ func TestDefaultRules_FillersDoNotHideCommandWord(t *testing.T) {
 		pc := defaultConfigWithIncomplete(t, mode)
 		for _, tt := range tests {
 			t.Run(mode+"/"+tt.name, func(t *testing.T) {
-				v := pc.CheckToolCall("bash", tt.args)
+				v := withoutCommandIncomplete(pc.CheckToolCall("bash", tt.args))
 				if !slices.Contains(v.Rules, ruleFileDelete) || slices.Contains(v.Rules, incompletePairCheckRule) || v.Action != config.ActionBlock {
 					t.Fatalf("verdict %q %v, want %q blocked", v.Action, v.Rules, ruleFileDelete)
 				}
