@@ -16,6 +16,7 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -48,6 +49,7 @@ func TestMain(m *testing.M) {
 			os.Exit(2)
 		}
 	}
+	wrapUniqueTestPorts()
 	code := m.Run()
 	release()
 	os.Exit(code)
@@ -223,6 +225,80 @@ var (
 	realPath     string
 	errRealBuild error
 )
+
+var realProxySlots = make(chan struct{}, max(1, min(runtime.GOMAXPROCS(0), 4)))
+
+func limitRealProxy(t *testing.T) {
+	t.Helper()
+	realProxySlots <- struct{}{}
+	t.Cleanup(func() { <-realProxySlots })
+}
+
+// wrapUniqueTestPorts ensures parallel tests within this test binary never
+// receive the same ephemeral loopback port (including across proxy restarts).
+func wrapUniqueTestPorts() {
+	baseListen := listenTCP
+	var mu sync.Mutex
+	used := make(map[int]struct{})
+	listenTCP = func(ctx context.Context) (net.Listener, error) {
+		var held []net.Listener
+		defer func() {
+			for _, l := range held {
+				_ = l.Close()
+			}
+		}()
+		for range 64 {
+			l, err := baseListen(ctx)
+			if err != nil {
+				return nil, err
+			}
+			tcp, ok := l.Addr().(*net.TCPAddr)
+			if !ok {
+				return l, nil
+			}
+			mu.Lock()
+			_, seen := used[tcp.Port]
+			if !seen {
+				used[tcp.Port] = struct{}{}
+				mu.Unlock()
+				return l, nil
+			}
+			mu.Unlock()
+			held = append(held, l)
+		}
+		return nil, fmt.Errorf("could not allocate a unique test port after 64 attempts")
+	}
+}
+
+func TestConcurrentFreePortsAreUnique(t *testing.T) {
+	const count = 128
+	ports := make(chan int, count)
+	errs := make(chan error, count)
+	var wg sync.WaitGroup
+	for range count {
+		wg.Go(func() {
+			port, err := freePort(context.Background())
+			if err != nil {
+				errs <- err
+				return
+			}
+			ports <- port
+		})
+	}
+	wg.Wait()
+	close(ports)
+	close(errs)
+	for err := range errs {
+		t.Error(err)
+	}
+	seen := make(map[int]bool)
+	for port := range ports {
+		if seen[port] {
+			t.Errorf("duplicate port %d", port)
+		}
+		seen[port] = true
+	}
+}
 
 // realPipelock builds the production binary once per test run. Tests that need
 // it are skipped under -short.

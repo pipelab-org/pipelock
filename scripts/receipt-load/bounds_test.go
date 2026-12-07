@@ -259,6 +259,8 @@ func TestBundleLogReportsUndecodableRecord(t *testing.T) {
 }
 
 func TestRealBundlePathDoesNotFailIntegrity(t *testing.T) {
+	t.Parallel()
+	limitRealProxy(t)
 	bin := realPipelock(t)
 	opt := smallOptions(t, bin)
 	opt.out = filepath.Join(opt.out, "rule_bundle_review")
@@ -387,6 +389,8 @@ func TestBundleActivitySurvivesMalformedRecord(t *testing.T) {
 }
 
 func TestRealAuditGapPathDoesNotFailIntegrity(t *testing.T) {
+	t.Parallel()
+	limitRealProxy(t)
 	bin := realPipelock(t)
 	for _, mode := range []string{modeOff, modeBest, modeRequired} {
 		t.Run(mode, func(t *testing.T) {

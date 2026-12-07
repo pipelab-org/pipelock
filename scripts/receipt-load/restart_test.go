@@ -151,9 +151,12 @@ func TestDefaultOmitsRestartEvidence(t *testing.T) {
 }
 
 func TestRealRestartContinuity(t *testing.T) {
+	t.Parallel()
 	bin := realPipelock(t)
 	for _, chains := range []int{1, 2} {
 		t.Run(strconv.Itoa(chains), func(t *testing.T) {
+			t.Parallel()
+			limitRealProxy(t)
 			opt := smallOptions(t, bin)
 			// Small enough to stay near the other real-proxy runs under CI's per-test
 			// ceiling. It covers the two-generation topology but never reaches a

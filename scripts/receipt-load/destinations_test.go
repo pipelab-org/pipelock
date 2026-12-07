@@ -53,10 +53,13 @@ func TestDestinationPlan(t *testing.T) {
 }
 
 func TestPerRequestRealProducer(t *testing.T) {
+	t.Parallel()
 	binary := realPipelock(t)
 	for _, chains := range []int{1, 2} {
 		for _, mode := range []string{modeOff, modeBest, modeRequired} {
 			t.Run(fmt.Sprintf("%s/%d", mode, chains), func(t *testing.T) {
+				t.Parallel()
+				limitRealProxy(t)
 				opt := smallOptions(t, binary)
 				opt.chains, opt.destinations = chains, destinationsPerRequest
 				res, err := runMode(context.Background(), opt, mode)
@@ -102,6 +105,8 @@ func TestPerRequestRealProducer(t *testing.T) {
 // to another in the same shard. These are accounting mutations, not a claim
 // that edited signatures verify; the unmodified producer is verified first.
 func TestPerRequestCompensatedLoss(t *testing.T) {
+	t.Parallel()
+	limitRealProxy(t)
 	for _, mode := range []string{modeRequired, modeBest} {
 		t.Run(mode, func(t *testing.T) {
 			opt := smallOptions(t, realPipelock(t))
