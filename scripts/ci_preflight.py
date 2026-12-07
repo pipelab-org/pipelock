@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import argparse
+import ast
 import contextlib
 import fnmatch
 import json
@@ -34,7 +35,26 @@ CROSS_TARGETS: tuple[tuple[str, str], ...] = (
 
 SOURCE_EXTENSIONS = frozenset({".go", ".py", ".sh", ".rs", ".ts", ".js"})
 MODULE_FILES = frozenset({"go.mod", "go.sum", "go.work"})
-BUILD_CONSTRAINT_RE = re.compile(r"^[+-](?!\+\+|--)[ \t]*//(?:go:build|[ \t]*\+build)(?:[ \t]|$)")
+GO_BUILD_LINE_RE = re.compile(r"^[ \t]*//go:build(?:[ \t]|$)")
+PLUS_BUILD_LINE_RE = re.compile(r"^[ \t]*//[ \t]*\+build(?:[ \t]|$)")
+GIT_REPO_ENV_VARS = (
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_INDEX_FILE",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_COMMON_DIR",
+    "GIT_PREFIX",
+)
+
+
+def _clean_git_env(extra_env: dict[str, str] | None = None) -> dict[str, str]:
+    env = os.environ.copy()
+    for var in GIT_REPO_ENV_VARS:
+        env.pop(var, None)
+    if extra_env:
+        env.update(extra_env)
+    return env
 
 
 def _git(repo: Path, *args: str) -> str:
@@ -43,6 +63,7 @@ def _git(repo: Path, *args: str) -> str:
         check=True,
         capture_output=True,
         text=True,
+        env=_clean_git_env(),
     ).stdout
 
 
@@ -68,14 +89,27 @@ def commit_snapshot(repo: Path, commit_sha: str):
     """Check out commit_sha in a clean temporary detached worktree and remove it on exit."""
     with tempfile.TemporaryDirectory(prefix="pipelock-preflight-") as tmpdir:
         snap = Path(tmpdir) / "worktree"
-        _git(repo, "worktree", "add", "--detach", "--quiet", str(snap), commit_sha)
+        no_hooks = Path(tmpdir) / "no-hooks"
+        no_hooks.mkdir()
         try:
+            _git(
+                repo,
+                "-c",
+                f"core.hooksPath={no_hooks}",
+                "worktree",
+                "add",
+                "--detach",
+                "--quiet",
+                str(snap),
+                commit_sha,
+            )
             yield snap
         finally:
             remove = subprocess.run(
                 ["git", "-C", str(repo), "worktree", "remove", "--force", str(snap)],
                 capture_output=True,
                 text=True,
+                env=_clean_git_env(),
             )
             if remove.returncode != 0:
                 shutil.rmtree(snap, ignore_errors=True)
@@ -83,6 +117,7 @@ def commit_snapshot(repo: Path, commit_sha: str):
                     ["git", "-C", str(repo), "worktree", "prune"],
                     capture_output=True,
                     text=True,
+                    env=_clean_git_env(),
                 )
 
 
@@ -131,6 +166,7 @@ def check_pushed_refs(
         result = subprocess.run(
             ["git", "-C", str(repo), "merge-base", "--is-ancestor", pushed, base_sha],
             capture_output=True,
+            env=_clean_git_env(),
         )
         if result.returncode == 0:
             contained_labels.append(f"{label} ({pushed[:10]})")
@@ -224,10 +260,74 @@ def _is_heavy_path(p: str) -> bool:
     return False
 
 
-def build_constraint_changed(repo: Path, merge_base: str) -> bool:
-    """Return True if any Go file adds, removes, or changes a //go:build or // +build line."""
-    diff = _git(repo, "diff", "-U0", merge_base, "--", "*.go")
-    return any(BUILD_CONSTRAINT_RE.match(line) for line in diff.splitlines())
+def _go_build_header(text: str) -> tuple[str, ...]:
+    """Extract effective active Go build constraint directives before the package clause.
+
+    Follows Go's go/build rules: //go:build applies anywhere before `package`, while
+    legacy // +build directives only apply when separated from `package` by at least
+    one blank line. Comments inside /* ... */ blocks are ignored.
+    """
+    active: list[str] = []
+    pending_plus: list[str] = []
+    in_block_comment = False
+    for raw in text.lstrip("\ufeff").splitlines():
+        line = raw
+        if in_block_comment:
+            end = line.find("*/")
+            if end == -1:
+                continue
+            line = line[end + 2 :]
+            in_block_comment = False
+        while True:
+            stripped = line.lstrip(" \t")
+            if not stripped:
+                if pending_plus:
+                    active.extend(pending_plus)
+                    pending_plus.clear()
+                break
+            if stripped.startswith("/*"):
+                end = stripped.find("*/", 2)
+                if end == -1:
+                    in_block_comment = True
+                    break
+                line = stripped[end + 2 :]
+                continue
+            if stripped.startswith("//"):
+                if GO_BUILD_LINE_RE.match(stripped):
+                    active.append(stripped.rstrip())
+                elif PLUS_BUILD_LINE_RE.match(stripped):
+                    pending_plus.append(stripped.rstrip())
+                break
+            # Reached the package clause or other non-comment code; any pending // +build
+            # comment without an intervening blank line is not an active build constraint.
+            return tuple(active)
+    return tuple(active)
+
+
+def _git_show_optional(repo: Path, spec: str) -> str:
+    proc = subprocess.run(
+        ["git", "-C", str(repo), "show", spec],
+        capture_output=True,
+        text=True,
+        errors="replace",
+        env=_clean_git_env(),
+    )
+    return proc.stdout if proc.returncode == 0 else ""
+
+
+def build_constraint_changed(repo: Path, merge_base: str, paths: list[str] | None = None) -> bool:
+    """Return True if any changed Go file alters its active build-constraint header."""
+    if paths is None:
+        go_paths = [p for p in _git(repo, "diff", "--name-only", "-z", merge_base, "--", "*.go").split("\0") if p]
+    else:
+        go_paths = [p for p in paths if p.endswith(".go")]
+    for rel in go_paths:
+        old_text = _git_show_optional(repo, f"{merge_base}:{rel}")
+        current = repo / rel
+        new_text = current.read_text(encoding="utf-8", errors="replace") if current.is_file() else ""
+        if _go_build_header(old_text) != _go_build_header(new_text):
+            return True
+    return False
 
 
 def policy_steps(
@@ -259,7 +359,7 @@ def policy_steps(
     if (
         any(p == "scripts/ci_test_packages.py" or p.startswith("scripts/ci_test_durations.") for p in paths)
         or any(p.endswith("_test.go") and _is_heavy_path(p) for p in paths)
-        or any(p.endswith(".go") for p in added_or_deleted_paths)
+        or any(p.endswith(".go") or Path(p).name == "go.mod" for p in added_or_deleted_paths)
         or build_tag_changed
     ):
         steps.extend([
@@ -269,7 +369,58 @@ def policy_steps(
     return steps, notes
 
 
-def check_required_tools(steps: list[tuple[str, list[str], dict[str, str]]]) -> list[str]:
+def _python_files_import_yaml(file_paths: list[Path], scripts_root: Path | None) -> bool:
+    """Return True if any given Python file (or local scripts/ module it imports) imports yaml."""
+    visited: set[Path] = set()
+    queue = list(file_paths)
+    while queue:
+        path = queue.pop()
+        try:
+            resolved = path.resolve()
+        except OSError:
+            continue
+        if resolved in visited or not resolved.is_file():
+            continue
+        visited.add(resolved)
+        try:
+            tree = ast.parse(resolved.read_text(encoding="utf-8", errors="replace"), filename=str(resolved))
+        except (OSError, SyntaxError):
+            continue
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    top = alias.name.split(".", 1)[0]
+                    if top == "yaml":
+                        return True
+                    if scripts_root is not None:
+                        mod_name = alias.name.removeprefix("scripts.").split(".", 1)[0]
+                        cand = scripts_root / f"{mod_name}.py"
+                        if cand.is_file():
+                            queue.append(cand)
+            elif isinstance(node, ast.ImportFrom):
+                mod = node.module or ""
+                top = mod.split(".", 1)[0]
+                if top == "yaml":
+                    return True
+                if scripts_root is not None:
+                    if mod == "scripts":
+                        for alias in node.names:
+                            cand = scripts_root / f"{alias.name.split('.', 1)[0]}.py"
+                            if cand.is_file():
+                                queue.append(cand)
+                    elif mod:
+                        mod_name = mod.removeprefix("scripts.").split(".", 1)[0]
+                        cand = scripts_root / f"{mod_name}.py"
+                        if cand.is_file():
+                            queue.append(cand)
+    return False
+
+
+def check_required_tools(
+    steps: list[tuple[str, list[str], dict[str, str]]],
+    *,
+    repo: Path | None = None,
+) -> list[str]:
     extra_tools: dict[str, tuple[str, ...]] = {
         "docs check": ("rg",),
         "config consumption policy": ("grep", "awk"),
@@ -284,7 +435,6 @@ def check_required_tools(steps: list[tuple[str, list[str], dict[str, str]]]) -> 
         "Go matrix policy": "python3",
         "codecov upload count policy": "python3",
         "script unit tests": sys.executable,
-        "changed script unit tests": sys.executable,
     }
     needed: dict[str, list[str]] = {}
     pyyaml_by_interp: dict[str, list[str]] = {}
@@ -293,8 +443,14 @@ def check_required_tools(steps: list[tuple[str, list[str], dict[str, str]]]) -> 
         for extra in extra_tools.get(label, ()):
             needed.setdefault(extra, []).append(label)
         if label in pyyaml_interpreter:
-            interp = cmd[0] if label in ("script unit tests", "changed script unit tests") else pyyaml_interpreter[label]
+            interp = cmd[0] if label == "script unit tests" else pyyaml_interpreter[label]
             pyyaml_by_interp.setdefault(interp, []).append(label)
+        elif label == "changed script unit tests":
+            base_dir = repo if repo is not None else Path.cwd()
+            targets = [base_dir / arg for arg in cmd[3:] if arg.endswith(".py")]
+            scripts_root = base_dir / "scripts"
+            if _python_files_import_yaml(targets, scripts_root if scripts_root.is_dir() else None):
+                pyyaml_by_interp.setdefault(cmd[0], []).append(label)
     errors = []
     for tool, labels in needed.items():
         unique_labels = list(dict.fromkeys(labels))
@@ -367,9 +523,7 @@ def _filter_packages_for_context(
     if tags:
         cmd.extend(["-tags", tags])
     cmd.extend(pkgs)
-    env = os.environ.copy()
-    if extra_env:
-        env.update(extra_env)
+    env = _clean_git_env(extra_env)
     try:
         proc = subprocess.run(cmd, cwd=repo, env=env, capture_output=True, text=True)
     except OSError:
@@ -412,7 +566,7 @@ def build_plan(
     notes: list[str] = []
 
     if build_tag_changed is None:
-        build_tag_changed = any(p.endswith(".go") for p in paths) and build_constraint_changed(repo, merge_base)
+        build_tag_changed = any(p.endswith(".go") for p in paths) and build_constraint_changed(repo, merge_base, paths)
 
     policy, policy_notes = policy_steps(
         paths,
@@ -555,7 +709,7 @@ def _run_preflight_in(
 
     try:
         added_deleted, untracked = change_details(repo, merge_base)
-        build_tag_changed = any(p.endswith(".go") for p in paths) and build_constraint_changed(repo, merge_base)
+        build_tag_changed = any(p.endswith(".go") for p in paths) and build_constraint_changed(repo, merge_base, paths)
     except (OSError, subprocess.CalledProcessError) as exc:
         print(f"ci_preflight: {exc}", file=sys.stderr)
         return 1
@@ -579,7 +733,7 @@ def _run_preflight_in(
     if dry_run:
         return 0
 
-    errors = check_required_tools(steps)
+    errors = check_required_tools(steps, repo=repo)
     if errors:
         for error in errors:
             print(f"ci_preflight: {error}", file=sys.stderr)
@@ -587,8 +741,7 @@ def _run_preflight_in(
 
     for label, cmd, extra_env in steps:
         print(f"\n==> {label}", flush=True)
-        env = os.environ.copy()
-        env.update(extra_env)
+        env = _clean_git_env(extra_env)
         result = subprocess.run(cmd, cwd=repo, env=env)
         if result.returncode != 0:
             print(f"ci_preflight: FAILED at step {label!r} (exit {result.returncode})", file=sys.stderr)

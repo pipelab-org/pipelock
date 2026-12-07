@@ -46,10 +46,13 @@ class PreflightPlanTest(unittest.TestCase):
             check=True,
             capture_output=True,
             text=True,
+            env=self._clean_env(),
         ).stdout
 
     def _clean_env(self, **env: str) -> dict[str, str]:
         environment = os.environ.copy()
+        for var in ci_preflight.GIT_REPO_ENV_VARS:
+            environment.pop(var, None)
         environment.pop("PRE_COMMIT_TO_REF", None)
         environment.pop("PRE_COMMIT_LOCAL_BRANCH", None)
         environment.pop("PRE_COMMIT_RUNNING_LEGACY", None)
@@ -179,8 +182,8 @@ class PreflightPlanTest(unittest.TestCase):
 
             remote = Path(remote_tmp) / "origin.git"
             upstream = Path(remote_tmp) / "upstream.git"
-            subprocess.run(["git", "init", "--bare", str(remote)], check=True, capture_output=True)
-            subprocess.run(["git", "init", "--bare", str(upstream)], check=True, capture_output=True)
+            subprocess.run(["git", "init", "--bare", str(remote)], check=True, capture_output=True, env=self._clean_env())
+            subprocess.run(["git", "init", "--bare", str(upstream)], check=True, capture_output=True, env=self._clean_env())
             self._git("remote", "add", "origin", str(remote))
             self._git("remote", "add", "upstream", str(upstream))
             self._git("push", "-u", "origin", "main")
@@ -225,6 +228,7 @@ class PreflightPlanTest(unittest.TestCase):
                     check=True,
                     capture_output=True,
                     text=True,
+                    env=self._clean_env(),
                 ).stdout
 
             # 1. Mixed push with a changed, base-contained first ref (main:refs/heads/base-copy)
@@ -294,7 +298,7 @@ class PreflightPlanTest(unittest.TestCase):
             self._git("commit", "-m", "add hook scripts")
 
             remote = Path(remote_tmp) / "origin.git"
-            subprocess.run(["git", "init", "--bare", str(remote)], check=True, capture_output=True)
+            subprocess.run(["git", "init", "--bare", str(remote)], check=True, capture_output=True, env=self._clean_env())
             self._git("remote", "add", "origin", str(remote))
             self._git("push", "-u", "origin", "main")
 
@@ -303,11 +307,13 @@ class PreflightPlanTest(unittest.TestCase):
             user_hook = hooks_dir / "pre-push.user"
             legacy_hook = hooks_dir / "pre-push.legacy"
 
-            # 1. Existing custom hook is preserved at pre-push.user and receives args + full stdin.
+            # 1. Existing custom hook (even one mentioning the marker string in a comment) is
+            # preserved at pre-push.user and receives args + full stdin.
             user_log = Path(remote_tmp) / "user-hook.log"
             fail_flag = Path(remote_tmp) / "fail-user-hook"
             hook_path.write_text(
                 "#!/bin/sh\n"
+                "# note: mentions pipelock-managed-pre-push-hook but is a user hook\n"
                 f"printf 'ARGS:%s\\n' \"$*\" > '{user_log}'\n"
                 f"cat >> '{user_log}'\n"
                 f"if [ -f '{fail_flag}' ]; then exit 7; fi\n",
@@ -315,13 +321,24 @@ class PreflightPlanTest(unittest.TestCase):
             )
             hook_path.chmod(0o755)
 
-            inst1 = subprocess.run(
+            # Concurrent install-git-hooks.sh runs serialize cleanly without losing pre-push.user.
+            p1 = subprocess.Popen(
                 ["sh", str(scripts_dir / "install-git-hooks.sh")],
-                cwd=self.repo, capture_output=True, text=True, env=self._clean_env(),
+                cwd=self.repo, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=self._clean_env(),
             )
-            self.assertEqual(inst1.returncode, 0, inst1.stdout + inst1.stderr)
+            p2 = subprocess.Popen(
+                ["sh", str(scripts_dir / "install-git-hooks.sh")],
+                cwd=self.repo, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=self._clean_env(),
+            )
+            out1, err1 = p1.communicate(timeout=30)
+            out2, err2 = p2.communicate(timeout=30)
+            self.assertEqual(p1.returncode, 0, out1 + err1)
+            self.assertEqual(p2.returncode, 0, out2 + err2)
             self.assertTrue(user_hook.is_file())
-            self.assertIn("pipelock-managed-pre-push-hook", hook_path.read_text(encoding="utf-8"))
+            self.assertIn("ARGS:", user_hook.read_text(encoding="utf-8"))
+            self.assertIn("\n# pipelock-managed-pre-push-hook\n", hook_path.read_text(encoding="utf-8"))
+            self.assertTrue((hooks_dir / "pipelock-preflight" / "scripts" / "ci_preflight.py").is_file())
+            self.assertTrue((hooks_dir / "pipelock-preflight" / "scripts" / "ci_test_packages.py").is_file())
 
             # Re-running installer is idempotent and does not overwrite pre-push.user.
             inst2 = subprocess.run(
@@ -359,18 +376,56 @@ class PreflightPlanTest(unittest.TestCase):
             self.assertEqual(len(pin_runs.read_text(encoding="utf-8").splitlines()), 1)
 
             # 2. Reverse order: if pre-commit moved our hook to pre-push.legacy and owns pre-push,
-            # re-running install-git-hooks.sh updates pre-push.legacy in place without overwriting pre-push.
-            user_hook.unlink()
+            # a non-delegating pre-push is rejected so we never report success for an inactive hook,
+            # whereas a recognized delegating pre-commit wrapper updates pre-push.legacy in place
+            # and cleans up any duplicate pre-commit hook left at pre-push.user.
             hook_path.rename(legacy_hook)
-            hook_path.write_text("#!/bin/sh\n# simulated pre-commit wrapper\nexit 0\n", encoding="utf-8")
+            hook_path.write_text("#!/bin/sh\n# non-delegating script\nexit 0\n", encoding="utf-8")
             hook_path.chmod(0o755)
+            inactive_legacy = subprocess.run(
+                ["sh", str(scripts_dir / "install-git-hooks.sh")],
+                cwd=self.repo, capture_output=True, text=True, env=self._clean_env(),
+            )
+            self.assertNotEqual(inactive_legacy.returncode, 0, inactive_legacy.stdout + inactive_legacy.stderr)
+            self.assertIn("not a recognized delegating pre-commit wrapper", inactive_legacy.stderr)
+
+            # Simulate pre-commit reinstall after make install-hooks had wrapped an earlier pre-commit:
+            # pre-push is a delegating pre-commit wrapper, pre-push.legacy is Pipelock, and pre-push.user
+            # is the older pre-commit wrapper.
+            pre_commit_wrapper = (
+                "#!/bin/sh\n"
+                "# File generated by pre-commit: https://pre-commit.com\n"
+                "# simulated hook-impl delegation\n"
+                "exit 99\n"
+            )
+            hook_path.write_text(
+                "#!/bin/sh\n"
+                "# File generated by pre-commit: https://pre-commit.com\n"
+                "# hook-impl delegates to pre-push.legacy\n"
+                'PRE_COMMIT_RUNNING_LEGACY=1 exec "$(dirname "$0")/pre-push.legacy" "$@"\n',
+                encoding="utf-8",
+            )
+            hook_path.chmod(0o755)
+            user_hook.write_text(pre_commit_wrapper, encoding="utf-8")
+            user_hook.chmod(0o755)
+
+            # Even before re-running install-git-hooks.sh, runtime push skips the duplicate pre-commit
+            # at pre-push.user (which would exit 99) instead of triggering nested pre-commit migration.
+            nested_ok = subprocess.run(
+                ["git", "-C", str(self.repo), "push", "origin", "feat-chain:refs/heads/nested-ok"],
+                capture_output=True, text=True, env=self._clean_env(),
+            )
+            self.assertEqual(nested_ok.returncode, 0, nested_ok.stdout + nested_ok.stderr)
+            self.assertIn("skipping duplicate pre-commit hook", nested_ok.stderr)
+
+            # Re-running install-git-hooks.sh updates pre-push.legacy in place and removes duplicate pre-push.user.
             inst_legacy = subprocess.run(
                 ["sh", str(scripts_dir / "install-git-hooks.sh")],
                 cwd=self.repo, capture_output=True, text=True, env=self._clean_env(),
             )
             self.assertEqual(inst_legacy.returncode, 0, inst_legacy.stdout + inst_legacy.stderr)
-            self.assertIn("simulated pre-commit wrapper", hook_path.read_text(encoding="utf-8"))
-            self.assertIn("pipelock-managed-pre-push-hook", legacy_hook.read_text(encoding="utf-8"))
+            self.assertIn("File generated by pre-commit", hook_path.read_text(encoding="utf-8"))
+            self.assertIn("# pipelock-managed-pre-push-hook", legacy_hook.read_text(encoding="utf-8"))
             self.assertFalse(user_hook.exists())
 
             # 3. Conflict guard: if both an unmanaged pre-push and pre-push.user exist, refuse without clobbering.
@@ -383,7 +438,7 @@ class PreflightPlanTest(unittest.TestCase):
             self.assertNotEqual(conflict.returncode, 0)
             self.assertIn("existing user hook", user_hook.read_text(encoding="utf-8"))
 
-            # 4. core.hooksPath set: installer refuses and prints snippet without writing.
+            # 4. core.hooksPath set: installer refuses and prints stdin-replaying snippet without writing.
             custom_dir = Path(remote_tmp) / "custom-hooks"
             custom_dir.mkdir()
             self._git("config", "core.hooksPath", str(custom_dir))
@@ -394,7 +449,74 @@ class PreflightPlanTest(unittest.TestCase):
             self.assertNotEqual(refused.returncode, 0)
             self.assertIn("core.hooksPath", refused.stderr)
             self.assertIn("git-pre-push.sh", refused.stderr)
+            self.assertIn("tmp_stdin", refused.stderr)
             self.assertEqual(list(custom_dir.iterdir()), [])
+
+    def test_installed_hook_works_from_older_checkout_without_pre_push_flag(self) -> None:
+        """Prove installed pre-push hook falls back to its bundled driver on older checkouts."""
+        scripts_dir = self.repo / "scripts"
+        scripts_dir.mkdir(exist_ok=True)
+        # Base commit simulates an older checkout whose ci_preflight.py has no --pre-push flag (exits 2).
+        (scripts_dir / "ci_preflight.py").write_text(
+            "#!/usr/bin/env python3\nimport argparse\np = argparse.ArgumentParser()\np.add_argument('--base')\np.parse_args()\n",
+            encoding="utf-8",
+        )
+        (scripts_dir / "check-python-pins.sh").write_text(
+            "#!/usr/bin/env bash\nset -euo pipefail\ngrep -q '==' requirements.txt\n",
+            encoding="utf-8",
+        )
+        (scripts_dir / "check-python-pins.sh").chmod(0o755)
+        self._git("add", "scripts")
+        self._git("commit", "-m", "older checkout without --pre-push")
+
+        with tempfile.TemporaryDirectory() as remote_tmp:
+            remote = Path(remote_tmp) / "origin.git"
+            subprocess.run(["git", "init", "--bare", str(remote)], check=True, capture_output=True, env=self._clean_env())
+            self._git("remote", "add", "origin", str(remote))
+            self._git("push", "-u", "origin", "main")
+
+            # Install the current hook from a branch that has the new hook scripts.
+            self._git("checkout", "-b", "branch-with-new-hooks", "main")
+            for name in ("ci_preflight.py", "ci_test_packages.py", "git-pre-push.sh", "install-git-hooks.sh"):
+                shutil.copy2(ROOT / "scripts" / name, scripts_dir / name)
+            (scripts_dir / "git-pre-push.sh").chmod(0o755)
+            (scripts_dir / "install-git-hooks.sh").chmod(0o755)
+            self._git("add", "scripts")
+            self._git("commit", "-m", "add current preflight scripts")
+
+            inst = subprocess.run(
+                ["sh", str(scripts_dir / "install-git-hooks.sh")],
+                cwd=self.repo, capture_output=True, text=True, env=self._clean_env(),
+            )
+            self.assertEqual(inst.returncode, 0, inst.stdout + inst.stderr)
+
+            # Create valid and broken feature branches off the older main commit.
+            self._git("checkout", "-b", "feat-valid", "main")
+            (self.repo / "requirements.txt").write_text("example==1.0\n", encoding="utf-8")
+            self._git("add", "requirements.txt")
+            self._git("commit", "-m", "valid pinned requirement")
+
+            self._git("checkout", "-b", "feat-broken", "main")
+            (self.repo / "requirements.txt").write_text("example>=1.0\n", encoding="utf-8")
+            self._git("add", "requirements.txt")
+            self._git("commit", "-m", "unpinned requirement")
+
+            # Check out the older main commit (predating --pre-push) and push feature branches from it.
+            self._git("checkout", "main")
+            self.assertNotIn("--pre-push", (scripts_dir / "ci_preflight.py").read_text(encoding="utf-8"))
+
+            ok_push = subprocess.run(
+                ["git", "-C", str(self.repo), "push", "origin", "feat-valid"],
+                capture_output=True, text=True, env=self._clean_env(),
+            )
+            self.assertEqual(ok_push.returncode, 0, ok_push.stdout + ok_push.stderr)
+
+            bad_push = subprocess.run(
+                ["git", "-C", str(self.repo), "push", "origin", "feat-broken"],
+                capture_output=True, text=True, env=self._clean_env(),
+            )
+            self.assertNotEqual(bad_push.returncode, 0, bad_push.stdout + bad_push.stderr)
+            self.assertIn("python pin policy", bad_push.stdout + bad_push.stderr)
 
     def test_push_snapshot_validates_committed_go_inputs(self) -> None:
         """Prove push-time Go checks run against a clean commit snapshot (no untracked embed/Go or staged fixes)."""
@@ -415,7 +537,15 @@ class PreflightPlanTest(unittest.TestCase):
             ):
                 return ci_preflight.main(["--repo", str(self.repo), "--base", base_sha, "--pre-push"])
 
-        # 1. Tracked Go file with //go:embed defaults.json where defaults.json is ONLY untracked.
+        # 1. Tracked Go file with //go:embed defaults.json where defaults.json is ONLY untracked,
+        # and a repository post-checkout hook attempts to generate defaults.json on checkout.
+        post_checkout = self.repo / ".git" / "hooks" / "post-checkout"
+        post_checkout.write_text(
+            "#!/bin/sh\n"
+            'printf \'{"generated": true}\\n\' > internal/small/defaults.json\n',
+            encoding="utf-8",
+        )
+        post_checkout.chmod(0o755)
         self._git("checkout", "-b", "feat")
         (self.repo / "internal" / "small" / "embed.go").write_text(
             'package small\n\nimport _ "embed"\n\n//go:embed defaults.json\nvar rawDefaults []byte\n',
@@ -427,8 +557,9 @@ class PreflightPlanTest(unittest.TestCase):
         # Dirty working tree passes `go vet`, proving the bug would hide without a snapshot.
         dirty_vet = subprocess.run(["go", "vet", "./internal/small"], cwd=self.repo, capture_output=True, text=True)
         self.assertEqual(dirty_vet.returncode, 0, dirty_vet.stderr)
-        # Push-time snapshot MUST fail because defaults.json is not committed.
+        # Push-time snapshot MUST fail because defaults.json is not committed and post-checkout is disabled.
         self.assertNotEqual(run_push_vet(), 0)
+        post_checkout.unlink()
 
         # 2. Commit defaults.json, commit broken a.go, then stage a repair without committing.
         self._git("add", "internal/small/defaults.json")
@@ -464,7 +595,13 @@ class PreflightPlanTest(unittest.TestCase):
         self.assertNotRegex(script, r"\b(mapfile|readarray)\b")
         (self.repo / "requirements.txt").write_text("example==1.0 \\\n    --hash=sha256:abc\n")
         self._git("add", "requirements.txt")
-        run = lambda: subprocess.run(["bash", str(ROOT / "scripts/check-python-pins.sh")], cwd=self.repo, capture_output=True, text=True)
+        run = lambda: subprocess.run(
+            ["bash", str(ROOT / "scripts/check-python-pins.sh")],
+            cwd=self.repo,
+            capture_output=True,
+            text=True,
+            env=self._clean_env(),
+        )
         self.assertEqual(run().returncode, 0)
         (self.repo / "requirements.txt").write_text("example>=1.0\n")
         self.assertNotEqual(run().returncode, 0)
@@ -486,7 +623,7 @@ class PreflightPlanTest(unittest.TestCase):
                 encoding="utf-8",
             )
             grep.chmod(0o755)
-            env = os.environ.copy()
+            env = self._clean_env()
             env["PATH"] = str(bindir) + os.pathsep + env["PATH"]
             result = subprocess.run(["bash", "scripts/check-config-consumption.sh"], cwd=ROOT, env=env, capture_output=True, text=True)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
@@ -577,7 +714,7 @@ class PreflightPlanTest(unittest.TestCase):
                     self.assertIn(["bash", script_path], [cmd for _, cmd, _ in self_steps])
         config = yaml.safe_load((ROOT / ".pre-commit-config.yaml").read_text(encoding="utf-8"))
         hooks = {h["id"]: h for repo in config["repos"] for h in repo["hooks"]}
-        self.assertEqual(hooks["go-mod-tidy"]["files"], r"^(go\.mod|go\.sum)$")
+        self.assertEqual(hooks["go-mod-tidy"]["files"], r"(^(go\.mod|go\.sum)$|\.go$)")
         self.assertFalse(hooks["go-mod-tidy"]["always_run"])
         for removed in ("ci-preflight", "go-vet", "go-build", "golangci-lint", "go-test"):
             self.assertNotIn(removed, hooks)
@@ -641,6 +778,25 @@ class PreflightPlanTest(unittest.TestCase):
         self.assertIn("config consumption policy", labels)
         self.assertTrue({"shard load budget (OSS)", "shard load budget (enterprise)"} <= labels)
 
+        # Removing only a nested go.mod changes parent module `go list ./...` inventory and
+        # must trigger shard load budgets without touching any .go file.
+        self._git("checkout", "--", "internal/small/a.go")
+        submod = self.repo / "submod"
+        submod.mkdir()
+        (submod / "go.mod").write_text("module example.invalid/submod\n\ngo 1.26.0\n", encoding="utf-8")
+        (submod / "s.go").write_text("package submod\n", encoding="utf-8")
+        self._git("add", "submod")
+        self._git("commit", "-m", "add nested module")
+        submod_base = self._git("rev-parse", "HEAD").strip()
+        (submod / "go.mod").unlink()
+        merge_base, paths = ci_preflight.changed_files(self.repo, submod_base)
+        added_deleted, untracked = ci_preflight.change_details(self.repo, merge_base)
+        steps, _ = ci_preflight.build_plan(
+            self.repo, merge_base, paths, added_or_deleted_paths=added_deleted, untracked_paths=untracked
+        )
+        labels = {label for label, _, _ in steps}
+        self.assertTrue({"shard load budget (OSS)", "shard load budget (enterprise)"} <= labels)
+
     def test_build_constraint_edit_schedules_budget_checks(self) -> None:
         go_file = self.repo / "internal" / "small" / "a.go"
         # Ordinary edit without build-constraint change does not schedule budgets.
@@ -670,6 +826,26 @@ class PreflightPlanTest(unittest.TestCase):
         # Legacy // +build constraint edit also schedules both budgets.
         go_file.write_text("// +build linux\n\npackage small\n", encoding="utf-8")
         merge_base, paths = ci_preflight.changed_files(self.repo, self.base)
+        steps, _ = ci_preflight.build_plan(self.repo, merge_base, paths)
+        labels = {label for label, _, _ in steps}
+        self.assertTrue({"shard load budget (OSS)", "shard load budget (enterprise)"} <= labels)
+
+        # Inserting a blank line below an existing // +build comment directly above `package`
+        # activates that legacy constraint without changing the directive line itself.
+        go_file.write_text("// +build enterprise\npackage small\n", encoding="utf-8")
+        self._git("commit", "-am", "inactive plus-build comment")
+        inactive_base = self._git("rev-parse", "HEAD").strip()
+        go_file.write_text("// +build enterprise\n\npackage small\n", encoding="utf-8")
+        merge_base, paths = ci_preflight.changed_files(self.repo, inactive_base)
+        steps, _ = ci_preflight.build_plan(self.repo, merge_base, paths)
+        labels = {label for label, _, _ in steps}
+        self.assertTrue({"shard load budget (OSS)", "shard load budget (enterprise)"} <= labels)
+
+        # Deactivating it by removing the blank line also schedules both budgets.
+        self._git("commit", "-am", "activate plus-build comment")
+        active_base = self._git("rev-parse", "HEAD").strip()
+        go_file.write_text("// +build enterprise\npackage small\n", encoding="utf-8")
+        merge_base, paths = ci_preflight.changed_files(self.repo, active_base)
         steps, _ = ci_preflight.build_plan(self.repo, merge_base, paths)
         labels = {label for label, _, _ in steps}
         self.assertTrue({"shard load budget (OSS)", "shard load budget (enterprise)"} <= labels)
@@ -735,6 +911,27 @@ class PreflightPlanTest(unittest.TestCase):
             self.assertEqual(probed, ["python3", "/venv/bin/python"])
             self.assertTrue(any("/venv/bin/python" in e and "script unit tests" in e for e in errors), errors)
             self.assertFalse(any("Go matrix policy" in e for e in errors), errors)
+
+            # Changed script unit tests skip PyYAML probe when no targeted test imports yaml,
+            # and still probe when a targeted test (or its local scripts helper) imports yaml.
+            scripts_dir = self.repo / "scripts"
+            scripts_dir.mkdir(exist_ok=True)
+            (scripts_dir / "test_plain.py").write_text("import unittest\n", encoding="utf-8")
+            (scripts_dir / "yaml_helper.py").write_text("import yaml\n", encoding="utf-8")
+            (scripts_dir / "test_uses_yaml.py").write_text("import unittest\nimport yaml_helper\n", encoding="utf-8")
+            probed.clear()
+            plain_errors = ci_preflight.check_required_tools(
+                [("changed script unit tests", ["/venv/bin/python", "-m", "unittest", "scripts/test_plain.py"], {})],
+                repo=self.repo,
+            )
+            self.assertEqual(plain_errors, [])
+            self.assertEqual(probed, [])
+            yaml_errors = ci_preflight.check_required_tools(
+                [("changed script unit tests", ["/venv/bin/python", "-m", "unittest", "scripts/test_uses_yaml.py"], {})],
+                repo=self.repo,
+            )
+            self.assertEqual(probed, ["/venv/bin/python"])
+            self.assertTrue(any("PyYAML" in e and "changed script unit tests" in e for e in yaml_errors), yaml_errors)
 
     @unittest.skipUnless(shutil.which("go"), "Go is required for the real deadline analyzer")
     def test_real_deadline_violation_fails_preflight(self) -> None:
@@ -997,7 +1194,7 @@ class PreflightPlanTest(unittest.TestCase):
         label, cmd, extra_env = next(s for s in steps if s[0] == "changed script unit tests")
         self.assertEqual(label, "changed script unit tests")
         self.assertIn(str(scripts_dir), extra_env.get("PYTHONPATH", "").split(":"))
-        proc = subprocess.run(cmd, cwd=self.repo, env={**subprocess.os.environ, **extra_env}, capture_output=True, text=True)
+        proc = subprocess.run(cmd, cwd=self.repo, env=self._clean_env(**extra_env), capture_output=True, text=True)
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
 
     def test_dry_run_exits_zero(self) -> None:

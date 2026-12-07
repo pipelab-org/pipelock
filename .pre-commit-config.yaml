@@ -54,15 +54,16 @@ repos:
         # Secret gate also runs at the push boundary as a backstop.
         stages: [pre-commit, pre-push]
 
-  # go mod tidy runs at push when module files change; preflight is installed
-  # separately via `make install-hooks` so every ref in a multi-ref push is checked.
+  # go mod tidy runs at push when module files or Go sources change; preflight
+  # is installed separately via `make install-hooks` so every ref in a multi-ref
+  # push is checked.
   - repo: local
     hooks:
       - id: go-mod-tidy
         name: go mod tidy
         entry: bash -c 'go mod tidy && git diff --exit-code go.mod go.sum'
         language: system
-        files: ^(go\.mod|go\.sum)$
+        files: '(^(go\.mod|go\.sum)$|\.go$)'
         always_run: false
         pass_filenames: false
         stages: [pre-push]
