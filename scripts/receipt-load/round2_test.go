@@ -175,6 +175,8 @@ func TestReviewR2SinkTargetShape(t *testing.T) {
 }
 
 func TestReviewR2NativeProducerSidecar(t *testing.T) {
+	t.Parallel()
+	limitRealProxy(t)
 	opt := smallOptions(t, realPipelock(t))
 	opt.requests, opt.warmup = 1, 0
 	res, err := runMode(context.Background(), opt, modeRequired)

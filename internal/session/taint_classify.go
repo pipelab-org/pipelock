@@ -1019,14 +1019,23 @@ func matchPathPattern(target, pattern string) bool {
 	}
 	target = toSlash(target)
 	pattern = toSlash(pattern)
-	candidates := []string{target}
-	for _, trimmed := range []string{
-		strings.TrimPrefix(target, "/"),
-		strings.TrimPrefix(target, "./"),
-		strings.TrimPrefix(strings.TrimPrefix(target, "/"), "./"),
-	} {
-		if trimmed != "" && trimmed != target {
-			candidates = append(candidates, trimmed)
+	// Match the raw spelling and path.Clean of it. A dot segment, a repeated
+	// separator, or ".." is the same file the write opens, whatever the glob.
+	targets := []string{target}
+	if cleaned := path.Clean(target); cleaned != target {
+		targets = append(targets, cleaned)
+	}
+	var candidates []string
+	for _, t := range targets {
+		candidates = append(candidates, t)
+		for _, trimmed := range []string{
+			strings.TrimPrefix(t, "/"),
+			strings.TrimPrefix(t, "./"),
+			strings.TrimPrefix(strings.TrimPrefix(t, "/"), "./"),
+		} {
+			if trimmed != "" && trimmed != t {
+				candidates = append(candidates, trimmed)
+			}
 		}
 	}
 	patterns := []string{pattern}
@@ -1049,6 +1058,34 @@ func matchPathPattern(target, pattern string) bool {
 	for _, candidate := range candidates {
 		if strings.HasSuffix(candidate, "/"+suffix) || candidate == suffix {
 			return true
+		}
+	}
+	// A leading "*/" means "at any directory depth". path.Match's "*" stops at
+	// "/", so match the rest of the glob against the path from every directory
+	// boundary: "*/.github/workflows/*" covers "/work/repo/.github/workflows/ci.yml".
+	// The rest keeps ordinary per-segment glob semantics.
+	if rest, ok := strings.CutPrefix(pattern, "*/"); ok && rest != "" {
+		if matchGlobRest(candidates, rest) {
+			return true
+		}
+	}
+	return false
+}
+
+// matchGlobRest reports whether rest matches candidate or the path from any
+// directory boundary. rest uses path.Match, so "*" still stops at "/".
+func matchGlobRest(candidates []string, rest string) bool {
+	for _, candidate := range candidates {
+		if matched, _ := path.Match(rest, candidate); matched {
+			return true
+		}
+		for i := 0; i < len(candidate); i++ {
+			if candidate[i] != '/' {
+				continue
+			}
+			if matched, _ := path.Match(rest, candidate[i+1:]); matched {
+				return true
+			}
 		}
 	}
 	return false
