@@ -339,7 +339,7 @@ func (pc *Config) CheckToolCallWithArgs(toolName string, argStrings []string, ra
 // alternate pathname contract, including filenames containing whitespace.
 var fileDestinationArgumentKey = regexp.MustCompile(fileWriteDestinationKeyPattern)
 
-var filePathArgumentKey = regexp.MustCompile(fileDestinationArgumentKey.String() + `|(?i)^(source|source_?path|paths)$`)
+var filePathArgumentKey = regexp.MustCompile(fileDestinationArgumentKey.String() + `|(?i)^(source|source_?path|paths|link_?path|linkPath)$`)
 
 // pathnameValues returns the string values under pathname keys. A scoped rule
 // uses its operator-supplied arg_key to select top-level pathname candidates,
@@ -2047,6 +2047,26 @@ const (
 
 	persistencePathPattern  = `/etc/crontab\b|/etc/cron\.(?:d|daily|hourly|weekly|monthly)/|/var/spool/cron/|/etc/init\.d/|/etc/systemd/|/lib/systemd/|/usr/lib/systemd/|\.config/systemd/user/|/Library/Launch(?:Daemons|Agents)/`
 	shellProfilePathPattern = `(?:^|[\\/])\.(?:bashrc|bash_profile|profile|zshrc|zprofile|zshenv|bash_logout)\b|/etc/profile\b`
+
+	// agentControlCleanSuffix is a trailing separator or dot segment that
+	// path.Clean and filepath.Clean drop, so ".envrc/" and ".envrc/." name
+	// ".envrc". Profile rules already treat that slash as a boundary. A longer
+	// suffix (".bak", "/notes") is a different file and must not match.
+	agentControlCleanSuffix = `/(?:\.?/)*\.?`
+	// agentControlFileEnd closes a control file name: end of the value, a
+	// shell separator, a Windows stream separator (":"), agentControlCleanSuffix
+	// or trailing dots at the end of the value. Windows drops trailing dots and
+	// spaces and names the file's own data with "::$DATA", so ".envrc." and ".envrc::$DATA"
+	// are ".envrc" there.
+	agentControlFileEnd = `(?:$|[\s\x22\x27;|&<>:]|` + agentControlCleanSuffix + `$|[. ]+$)`
+	// agentControlPathBody and agentControlPathPattern name agent control files
+	// and directories inside file-tool arguments (copy, delete, metadata and link
+	// rules). agentControlFilePathPattern matches one whole path for the file
+	// write rule.
+	agentControlPathBody        = `(?:\.claude/(?:settings(?:\.local)?\.json(?:` + agentControlFileEnd + `)|hooks(?:/|$|[\s\x22\x27;|&<>]))|\.mcp\.json(?:` + agentControlFileEnd + `)|\.cursor/mcp\.json(?:` + agentControlFileEnd + `)|\.gemini/settings\.json(?:` + agentControlFileEnd + `)|\.codex/config\.toml(?:` + agentControlFileEnd + `)|\.config/opencode(?:/|$|[\s\x22\x27;|&<>])|\.envrc(?:` + agentControlFileEnd + `)|\.git/hooks(?:/|$|[\s\x22\x27;|&<>]))`
+	agentControlPathPattern     = `(?:^|[\s/])` + agentControlPathBody
+	agentControlFilePathPattern = `(?:^|[\\/])(?:\.claude/(?:settings(?:\.local)?\.json|hooks(?:/(?s:.*))?)|\.mcp\.json|\.cursor/mcp\.json|\.gemini/settings\.json|\.codex/config\.toml|\.config/opencode(?:/(?s:.*))?|\.envrc|\.git/hooks(?:/(?s:.*))?)(?:` + agentControlCleanSuffix + `|[. ]+|[. ]*:[^\\/]*)?$`
+
 	// The audit namespaces are matched as path segments anywhere in the value,
 	// not only at an absolute-path start. A start anchor treated `//var/log/x`,
 	// `/./var/log/x`, and `/tmp/../var/log/x` as unprotected even though the
@@ -2170,13 +2190,13 @@ func DefaultToolPolicyRules() []config.ToolPolicyRule {
 		{
 			Name:        "Protected Path Delete",
 			ToolPattern: `(?i)^(` + fileDeleteToolPattern + `)$`,
-			ArgPattern:  `(?i)(` + persistencePathPattern + `|` + shellProfilePathPattern + `)`,
+			ArgPattern:  `(?i)(` + persistencePathPattern + `|` + shellProfilePathPattern + `|` + agentControlPathPattern + `)`,
 			Action:      config.ActionBlock,
 		},
 		{
 			Name:        "Protected Path Metadata Change",
 			ToolPattern: `(?i)^(` + fileMetadataToolPattern + `)$`,
-			ArgPattern:  `(?i)(` + persistencePathPattern + `|` + shellProfilePathPattern + `)`,
+			ArgPattern:  `(?i)(` + persistencePathPattern + `|` + shellProfilePathPattern + `|` + agentControlPathPattern + `)`,
 			Action:      config.ActionBlock,
 		},
 		{
@@ -2185,7 +2205,7 @@ func DefaultToolPolicyRules() []config.ToolPolicyRule {
 			// for later reads or writes outside the visible protected namespace.
 			Name:        "Protected Path Link Creation",
 			ToolPattern: `(?i)^(` + fileLinkToolPattern + `)$`,
-			ArgPattern:  `(?i)(` + persistencePathPattern + `|` + shellProfilePathPattern + `|` + credentialWritePathPattern + `)`,
+			ArgPattern:  `(?i)(` + persistencePathPattern + `|` + shellProfilePathPattern + `|` + agentControlPathPattern + `|` + credentialWritePathPattern + `)`,
 			Action:      config.ActionBlock,
 		},
 		{
@@ -2258,12 +2278,28 @@ func DefaultToolPolicyRules() []config.ToolPolicyRule {
 			Action:      config.ActionBlock,
 		},
 		{
+			// File tools that write or move an agent control file: Claude,
+			// Cursor, Gemini, Codex and OpenCode settings, MCP configuration,
+			// hooks, .envrc and Git hooks.
+			Name:        "Agent Control File Write",
+			ToolPattern: `(?i)^(` + fileWriteToolPattern + `|` + fileMoveToolPattern + `)$`,
+			ArgPattern:  `(?i)(` + agentControlFilePathPattern + `)`,
+			Action:      config.ActionBlock,
+		},
+		{
+			Name:        "Agent Control File Write",
+			ToolPattern: `(?i)^(` + filePatchToolPattern + `)$`,
+			ArgPattern:  `(?i)(` + agentControlFilePathPattern + `)`,
+			ArgSource:   config.ToolPolicyArgSourcePatchTargets,
+			Action:      config.ActionBlock,
+		},
+		{
 			// Copy is destination-scoped: reading a protected source into a safe
 			// backup path remains allowed. The named schema is the one published by
 			// copy_file servers covered by this built-in rule.
 			Name:        "Protected Path Copy",
 			ToolPattern: `(?i)^(` + fileCopyToolPattern + `)$`,
-			ArgPattern:  `(?i)(` + persistencePathPattern + `|` + shellProfilePathPattern + `)`,
+			ArgPattern:  `(?i)(` + persistencePathPattern + `|` + shellProfilePathPattern + `|` + agentControlPathPattern + `)`,
 			ArgKey:      `(?i)^destination$`,
 			Action:      config.ActionBlock,
 		},
@@ -2275,7 +2311,7 @@ func DefaultToolPolicyRules() []config.ToolPolicyRule {
 			// https://www.gnu.org/software/coreutils/manual/html_node/dd-invocation.html
 			Name:        "Persistence Path Write via Command",
 			ToolPattern: `(?i)^(bash|shell|exec|run_command|execute|terminal|bash_exec)$`,
-			ArgPattern:  `(?i)(>{1,2}\s*[^;|&]*(/etc/crontab\b|/etc/cron\.(d|daily|hourly|weekly|monthly)/|/var/spool/cron/|/etc/init\.d/|/etc/systemd/|/lib/systemd/|/usr/lib/systemd/|\.config/systemd/user/|/Library/Launch(Daemons|Agents)/)|\b(tee|sed\s+-i)\s+[^;|&]*(/etc/crontab\b|/etc/cron\.(d|daily|hourly|weekly|monthly)/|/var/spool/cron/|/etc/init\.d/|/etc/systemd/|/lib/systemd/|/usr/lib/systemd/|\.config/systemd/user/|/Library/Launch(Daemons|Agents)/)|\b(cp|mv|install|ln)\b\s+(\S+\s+)+\S*(/etc/crontab\b|/etc/cron\.(d|daily|hourly|weekly|monthly)/|/var/spool/cron/|/etc/init\.d/|/etc/systemd/|/lib/systemd/|/usr/lib/systemd/|\.config/systemd/user/|/Library/Launch(Daemons|Agents)/)|` + ddOutputOperandPattern + ddOutputPathPrefixPattern + `(/etc/crontab\b|/etc/cron\.(d|daily|hourly|weekly|monthly)/|/var/spool/cron/|/etc/init\.d/|/etc/systemd/|/lib/systemd/|/usr/lib/systemd/|\.config/systemd/user/|/Library/Launch(Daemons|Agents)/))`,
+			ArgPattern:  `(?i)(\bsed\b[^;|&]*?\s(?:-[a-z]*i[^\s;|&]*|--in-place(?:=[^\s;|&]*)?)\s[^;|&]*(/etc/crontab\b|/etc/cron\.(d|daily|hourly|weekly|monthly)/|/var/spool/cron/|/etc/init\.d/|/etc/systemd/|/lib/systemd/|/usr/lib/systemd/|\.config/systemd/user/|/Library/Launch(Daemons|Agents)/)|>{1,2}\s*[^;|&]*(/etc/crontab\b|/etc/cron\.(d|daily|hourly|weekly|monthly)/|/var/spool/cron/|/etc/init\.d/|/etc/systemd/|/lib/systemd/|/usr/lib/systemd/|\.config/systemd/user/|/Library/Launch(Daemons|Agents)/)|\b(tee|sed\s+-i)\s+[^;|&]*(/etc/crontab\b|/etc/cron\.(d|daily|hourly|weekly|monthly)/|/var/spool/cron/|/etc/init\.d/|/etc/systemd/|/lib/systemd/|/usr/lib/systemd/|\.config/systemd/user/|/Library/Launch(Daemons|Agents)/)|\b(cp|mv|install|ln)\b\s+(\S+\s+)+\S*(/etc/crontab\b|/etc/cron\.(d|daily|hourly|weekly|monthly)/|/var/spool/cron/|/etc/init\.d/|/etc/systemd/|/lib/systemd/|/usr/lib/systemd/|\.config/systemd/user/|/Library/Launch(Daemons|Agents)/)|` + ddOutputOperandPattern + ddOutputPathPrefixPattern + `(/etc/crontab\b|/etc/cron\.(d|daily|hourly|weekly|monthly)/|/var/spool/cron/|/etc/init\.d/|/etc/systemd/|/lib/systemd/|/usr/lib/systemd/|\.config/systemd/user/|/Library/Launch(Daemons|Agents)/))`,
 			Action:      config.ActionBlock,
 		},
 		{

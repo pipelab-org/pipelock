@@ -70,12 +70,13 @@ const (
 // reaches one of them, or lies under one of the directories, is also matched
 // under the protected spelling. Keep this list in step with
 // shellProfilePathPattern, sensitiveFilePathPattern, persistencePathPattern and
-// auditLogPathPattern and credentialWritePathPattern.
+// auditLogPathPattern, credentialWritePathPattern and agentControlPathPattern.
 var (
 	localProtectedHomePaths = []string{
 		".bashrc", ".bash_profile", ".profile", ".zshrc", ".zprofile", ".zshenv", ".bash_logout",
 		".ssh", ".ssh/authorized_keys", ".ssh/config", ".ssh/rc", ".aws/credentials", ".aws/config", ".netrc", ".env", ".kube/config", ".docker/config.json",
 		".config/systemd/user", "Library/LaunchAgents",
+		".claude/settings.json", ".claude/settings.local.json", ".claude/hooks", ".mcp.json", ".cursor/mcp.json", ".gemini/settings.json", ".codex/config.toml", ".config/opencode", ".envrc", ".git/hooks",
 	}
 	// localProtectedZshFiles are the zsh startup files shellProfilePathPattern
 	// names, looked up under ZDOTDIR when it relocates them.
@@ -778,6 +779,11 @@ func withPathSpellings(values []string, pathValues bool) []string {
 	addPath := func(p string) {
 		add(p)
 		addCleaned(p, add)
+		if windowsLooking(p) || !interiorBlank(p) {
+			if w, ok := windowsNameForm(p); ok {
+				add(w)
+			}
+		}
 		if d, ok := decodeOnce(p); ok {
 			add(d)
 			addCleaned(d, add)
@@ -822,6 +828,11 @@ func withPathSpellings(values []string, pathValues bool) []string {
 		if hasParentSegment(v) || strings.Contains(v, `\`) {
 			addCleaned(v, add)
 		}
+		if windowsLooking(v) || pathValues && !interiorBlank(v) {
+			if w, ok := windowsNameForm(v); ok {
+				add(w)
+			}
+		}
 	}
 	if len(extra) == 0 {
 		return values
@@ -838,6 +849,81 @@ func addCleaned(p string, add func(string)) {
 	if strings.Contains(p, `\`) {
 		add(path.Clean(strings.ReplaceAll(p, `\`, "/")))
 	}
+}
+
+// windowsLooking reports a value spelled like a Windows path: it holds a
+// backslash, starts with a drive ("C:"), or has a ":" after a name, as a
+// stream suffix does. Other values keep their own spellings only, so command
+// text and ordinary words are not read as Windows names.
+func windowsLooking(v string) bool {
+	if strings.Contains(v, `\`) {
+		return true
+	}
+	if len(v) >= 2 && v[1] == ':' && (v[0]|0x20 >= 'a' && v[0]|0x20 <= 'z') {
+		return true
+	}
+	j := strings.IndexByte(v, ':')
+	return j > 0 && v[j-1] != '/'
+}
+
+// interiorBlank reports a value with a blank inside a path part, before
+// other text, as command text has ("rm -rf /tmp/x"). Such a value is not read
+// as a Windows name; a blank only at the end of a part (".git /hooks") is.
+func interiorBlank(v string) bool {
+	for _, part := range strings.Split(strings.ReplaceAll(v, `\`, "/"), "/") {
+		if strings.ContainsAny(strings.TrimRight(part, ". "), " \t") {
+			return true
+		}
+	}
+	return false
+}
+
+// windowsNameForm returns p as Windows resolves its names: each part loses a
+// ":stream" suffix and trailing dots and spaces, so ".envrc.", ".envrc::$DATA"
+// and ".claude. \settings.json" name ".envrc" and ".claude/settings.json".
+// A drive part such as "C:" and the "." and ".." parts are kept. ok is false
+// when no part changes.
+func windowsNameForm(p string) (string, bool) {
+	parts := strings.Split(strings.ReplaceAll(p, `\`, "/"), "/")
+	changed := false
+	for i, part := range parts {
+		if part == "" || part == "." || part == ".." {
+			continue
+		}
+		drive := ""
+		if i == 0 && len(part) >= 2 && part[1] == ':' && (part[0]|0x20 >= 'a' && part[0]|0x20 <= 'z') {
+			// A drive, absolute ("C:") or drive-relative ("C:.claude"): only
+			// the name after it is resolved.
+			drive, part = part[:2], part[2:]
+			if part == "" {
+				continue
+			}
+		}
+		name := part
+		if j := strings.IndexByte(name, ':'); j > 0 {
+			name = name[:j]
+		}
+		name = strings.TrimRight(name, ". ")
+		if name == "" {
+			continue
+		}
+		if drive != "" {
+			// A drive-relative name ("C:.claude") is relative to that
+			// drive's current directory: read it without the drive.
+			parts[i] = name
+			changed = true
+			continue
+		}
+		if name == part {
+			continue
+		}
+		parts[i] = name
+		changed = true
+	}
+	if !changed {
+		return "", false
+	}
+	return path.Clean(strings.Join(parts, "/")), true
 }
 
 // decodeOnce returns one further percent-decode of p, but only when p still

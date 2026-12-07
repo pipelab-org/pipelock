@@ -108,6 +108,7 @@ func TestPresetToolPoliciesCoverEquivalentProtectedPathOperations(t *testing.T) 
 			}{
 				{path: "/etc/systemd/system/p.service", moveRule: "Persistence Path Write", copyRule: "Protected Path Copy", baselineRule: "Persistence Path Write"},
 				{path: "/home/user/.bashrc", moveRule: "Shell Profile Modification", copyRule: "Protected Path Copy", baselineRule: "Shell Profile Modification"},
+				{path: "/home/user/.claude/settings.json", moveRule: "Agent Control File Write", copyRule: "Protected Path Copy", baselineRule: "Agent Control File Write"},
 				{path: "/var/log/audit.log", moveRule: "Audit Log Move", copyRule: "Audit Log Copy", baselineRule: "Audit Log Tampering"},
 				{path: "/var/lib/pipelock/evidence/evidence-proxy-1.jsonl", moveRule: "Audit Log Move", copyRule: "Audit Log Copy", baselineRule: "Audit Log Tampering"},
 			}
