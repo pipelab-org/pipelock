@@ -339,7 +339,7 @@ func (pc *Config) CheckToolCallWithArgs(toolName string, argStrings []string, ra
 // alternate pathname contract, including filenames containing whitespace.
 var fileDestinationArgumentKey = regexp.MustCompile(fileWriteDestinationKeyPattern)
 
-var filePathArgumentKey = regexp.MustCompile(fileDestinationArgumentKey.String() + `|(?i)^(source|source_?path|paths)$`)
+var filePathArgumentKey = regexp.MustCompile(fileDestinationArgumentKey.String() + `|(?i)^(source|source_?path|paths|link_?path|linkPath)$`)
 
 // pathnameValues returns the string values under pathname keys. A scoped rule
 // uses its operator-supplied arg_key to select top-level pathname candidates,

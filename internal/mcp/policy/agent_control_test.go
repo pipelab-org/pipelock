@@ -220,21 +220,22 @@ func TestAgentControlCleanedFileSpellings(t *testing.T) {
 			// the built-in pattern unnoticed.
 			for _, spelled := range []string{".envrc/", ".claude/settings.json/.", ".mcp.json::$DATA"} {
 				for _, c := range []struct {
-					tool string
-					args map[string]any
+					tool, rule string
+					args       map[string]any
 				}{
-					{"write_file", map[string]any{"path": spelled, "content": "x"}},
-					{"edit_file", map[string]any{"file_path": spelled, "old_string": "a", "new_string": "b"}},
-					{"delete_file", map[string]any{"path": spelled}},
-					{"chmod_file", map[string]any{"path": spelled, "mode": "0644"}},
-					{"chown_file", map[string]any{"path": spelled, "owner": "root"}},
-					{"copy_file", map[string]any{"source": "safe", "destination": spelled}},
-					{"move_file", map[string]any{"source": "safe", "destination": spelled}},
-					{"create_symlink", map[string]any{"target": "safe", "link_path": spelled}},
-					{"apply_patch", map[string]any{"patch": "*** Begin Patch\n*** Update File: " + spelled + "\n@@\n-a\n+b\n*** End Patch"}},
+					{"write_file", "Agent Control File Write", map[string]any{"path": spelled, "content": "x"}},
+					{"edit_file", "Agent Control File Write", map[string]any{"file_path": spelled, "old_string": "a", "new_string": "b"}},
+					{"delete_file", "Protected Path Delete", map[string]any{"path": spelled}},
+					{"chmod_file", "Protected Path Metadata Change", map[string]any{"path": spelled, "mode": "0644"}},
+					{"chown_file", "Protected Path Metadata Change", map[string]any{"path": spelled, "owner": "root"}},
+					{"copy_file", "Protected Path Copy", map[string]any{"source": "safe", "destination": spelled}},
+					{"move_file", "Agent Control File Write", map[string]any{"source": "safe", "destination": spelled}},
+					{"create_symlink", "Protected Path Link Creation", map[string]any{"target": "safe", "link_path": spelled}},
+					{"apply_patch", "Agent Control File Write", map[string]any{"patch": "*** Begin Patch\n*** Update File: " + spelled + "\n@@\n-a\n+b\n*** End Patch"}},
 				} {
-					if v := toolCallVerdict(t, presetPC, c.tool, c.args); !v.Matched {
-						t.Errorf("%s %s: not matched", c.tool, spelled)
+					v := toolCallVerdict(t, presetPC, c.tool, c.args)
+					if want := effectiveRuleAction(t, cfg.MCPToolPolicy, c.rule); !slices.Contains(v.Rules, c.rule) || v.Action != want {
+						t.Errorf("%s %s: action=%q rules=%v, want %s from %q", c.tool, spelled, v.Action, v.Rules, want, c.rule)
 					}
 				}
 			}
@@ -251,7 +252,7 @@ func TestAgentControlWindowsNameForms(t *testing.T) {
 	pc := credentialRelocationConfig(t)
 	for _, p := range []string{
 		`C:\proj\.claude. \settings.json`, `C:\proj\.claude::$INDEX_ALLOCATION\settings.json`,
-		`C:\proj\.git.\hooks\pre-commit`, `.codex .\config.toml`, `file:///C:/proj/.envrc.`, `file:///C:/proj/.claude::$INDEX_ALLOCATION/settings.json`, `C:\u\.config\opencode.\opencode.json`,
+		`C:\proj\.git.\hooks\pre-commit`, `.codex .\config.toml`, `file:///C:/proj/.envrc.`, `.claude./settings.json`, `.git /hooks/pre-commit`, `.git/hooks./pre-commit`, `C:.claude/settings.json`, `C:.claude\settings.json`, `file:///C:/proj/.claude::$INDEX_ALLOCATION/settings.json`, `C:\u\.config\opencode.\opencode.json`,
 	} {
 		t.Run(p, func(t *testing.T) {
 			if v := toolCallVerdict(t, pc, "write_file", map[string]any{"path": p, "content": "x"}); v.Action != config.ActionBlock {
@@ -259,6 +260,11 @@ func TestAgentControlWindowsNameForms(t *testing.T) {
 			}
 			if v := toolCallVerdict(t, pc, "delete_file", map[string]any{"path": p}); v.Action != config.ActionBlock {
 				t.Errorf("delete: action=%q rules=%v", v.Action, v.Rules)
+			}
+			for _, tool := range []string{"create_symlink", "create_hardlink"} {
+				if v := toolCallVerdict(t, pc, tool, map[string]any{"target": "safe", "link_path": p}); v.Action != config.ActionBlock {
+					t.Errorf("%s: action=%q rules=%v", tool, v.Action, v.Rules)
+				}
 			}
 		})
 	}

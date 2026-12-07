@@ -779,7 +779,7 @@ func withPathSpellings(values []string, pathValues bool) []string {
 	addPath := func(p string) {
 		add(p)
 		addCleaned(p, add)
-		if windowsLooking(p) {
+		if windowsLooking(p) || !interiorBlank(p) {
 			if w, ok := windowsNameForm(p); ok {
 				add(w)
 			}
@@ -828,7 +828,7 @@ func withPathSpellings(values []string, pathValues bool) []string {
 		if hasParentSegment(v) || strings.Contains(v, `\`) {
 			addCleaned(v, add)
 		}
-		if windowsLooking(v) {
+		if windowsLooking(v) || pathValues && !interiorBlank(v) {
 			if w, ok := windowsNameForm(v); ok {
 				add(w)
 			}
@@ -866,6 +866,18 @@ func windowsLooking(v string) bool {
 	return j > 0 && v[j-1] != '/'
 }
 
+// interiorBlank reports a value with a blank inside a path part, before
+// other text, as command text has ("rm -rf /tmp/x"). Such a value is not read
+// as a Windows name; a blank only at the end of a part (".git /hooks") is.
+func interiorBlank(v string) bool {
+	for _, part := range strings.Split(strings.ReplaceAll(v, `\`, "/"), "/") {
+		if strings.ContainsAny(strings.TrimRight(part, ". "), " \t") {
+			return true
+		}
+	}
+	return false
+}
+
 // windowsNameForm returns p as Windows resolves its names: each part loses a
 // ":stream" suffix and trailing dots and spaces, so ".envrc.", ".envrc::$DATA"
 // and ".claude. \settings.json" name ".envrc" and ".claude/settings.json".
@@ -878,15 +890,31 @@ func windowsNameForm(p string) (string, bool) {
 		if part == "" || part == "." || part == ".." {
 			continue
 		}
-		if i == 0 && len(part) == 2 && part[1] == ':' && (part[0]|0x20 >= 'a' && part[0]|0x20 <= 'z') {
-			continue
+		drive := ""
+		if i == 0 && len(part) >= 2 && part[1] == ':' && (part[0]|0x20 >= 'a' && part[0]|0x20 <= 'z') {
+			// A drive, absolute ("C:") or drive-relative ("C:.claude"): only
+			// the name after it is resolved.
+			drive, part = part[:2], part[2:]
+			if part == "" {
+				continue
+			}
 		}
 		name := part
 		if j := strings.IndexByte(name, ':'); j > 0 {
 			name = name[:j]
 		}
 		name = strings.TrimRight(name, ". ")
-		if name == "" || name == part {
+		if name == "" {
+			continue
+		}
+		if drive != "" {
+			// A drive-relative name ("C:.claude") is relative to that
+			// drive's current directory: read it without the drive.
+			parts[i] = name
+			changed = true
+			continue
+		}
+		if name == part {
 			continue
 		}
 		parts[i] = name
