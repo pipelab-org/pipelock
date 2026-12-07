@@ -19,6 +19,8 @@ import (
 )
 
 func TestRealReloadBundleWarningIsDetected(t *testing.T) {
+	t.Parallel()
+	limitRealProxy(t)
 	bin := realPipelock(t)
 	root := filepath.Join(t.TempDir(), "run")
 	dirs := newRunDirs(root)

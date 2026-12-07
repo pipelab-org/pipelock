@@ -150,6 +150,7 @@ func TestDefaultOmitsRestartEvidence(t *testing.T) {
 	}
 }
 
+// Serial: sets restartAfter > 0 and rebinds its proxyAddr without concurrent freePort calls.
 func TestRealRestartContinuity(t *testing.T) {
 	bin := realPipelock(t)
 	for _, chains := range []int{1, 2} {

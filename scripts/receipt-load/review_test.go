@@ -58,6 +58,8 @@ func TestReviewForeignTargetsAreNotControl(t *testing.T) {
 }
 
 func TestReviewNativeAELSignature(t *testing.T) {
+	t.Parallel()
+	limitRealProxy(t)
 	bin := realPipelock(t)
 	opt := smallOptions(t, bin)
 	opt.requests, opt.warmup = 10, 2
@@ -146,6 +148,8 @@ func TestReviewShardCorrelation(t *testing.T) {
 }
 
 func TestReviewRunIdentityIsFresh(t *testing.T) {
+	t.Parallel()
+	limitRealProxy(t)
 	bin := realPipelock(t)
 	var tags []string
 	for range 2 {
