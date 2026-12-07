@@ -7,6 +7,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -16,6 +17,7 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -48,6 +50,7 @@ func TestMain(m *testing.M) {
 			os.Exit(2)
 		}
 	}
+	wrapUniqueTestPorts()
 	code := m.Run()
 	release()
 	os.Exit(code)
@@ -223,6 +226,184 @@ var (
 	realPath     string
 	errRealBuild error
 )
+
+var realProxySlots = make(chan struct{}, max(1, min(runtime.GOMAXPROCS(0), 4)))
+
+func limitRealProxy(t *testing.T) {
+	t.Helper()
+	realProxySlots <- struct{}{}
+	t.Cleanup(func() { <-realProxySlots })
+}
+
+// wrapUniqueTestPorts ensures parallel tests within this test binary never
+// receive the same ephemeral loopback port. Tests that restart a proxy and
+// rebind proxyAddr remain serial so no concurrent freePort call can briefly
+// occupy a restarting proxy's port.
+func wrapUniqueTestPorts() {
+	listenTCP = uniquePortListener(listenTCP)
+}
+
+func uniquePortListener(baseListen func(context.Context) (net.Listener, error)) func(context.Context) (net.Listener, error) {
+	var mu sync.Mutex
+	used := make(map[int]struct{})
+	return func(ctx context.Context) (net.Listener, error) {
+		var held []net.Listener
+		defer func() {
+			for _, l := range held {
+				_ = l.Close()
+			}
+		}()
+		for range 64 {
+			l, err := baseListen(ctx)
+			if err != nil {
+				return nil, err
+			}
+			tcp, ok := l.Addr().(*net.TCPAddr)
+			if !ok {
+				return l, nil
+			}
+			mu.Lock()
+			_, seen := used[tcp.Port]
+			if !seen {
+				used[tcp.Port] = struct{}{}
+				mu.Unlock()
+				return l, nil
+			}
+			mu.Unlock()
+			held = append(held, l)
+		}
+		return nil, fmt.Errorf("could not allocate a unique test port after 64 attempts")
+	}
+}
+
+type fakeTCPListener struct {
+	port   int
+	closed bool
+}
+
+func (f *fakeTCPListener) Accept() (net.Conn, error) { return nil, errors.New("unused") }
+func (f *fakeTCPListener) Close() error              { f.closed = true; return nil }
+func (f *fakeTCPListener) Addr() net.Addr {
+	return &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: f.port}
+}
+
+func TestUniquePortListenerRetryAndExhaustion(t *testing.T) {
+	t.Run("retries duplicate and closes rejected listener", func(t *testing.T) {
+		l1 := &fakeTCPListener{port: 10001}
+		lDup := &fakeTCPListener{port: 10001}
+		l2 := &fakeTCPListener{port: 10002}
+		seq := []*fakeTCPListener{l1, lDup, l2}
+		i := 0
+		alloc := uniquePortListener(func(context.Context) (net.Listener, error) {
+			l := seq[i]
+			i++
+			return l, nil
+		})
+
+		got1, err := alloc(context.Background())
+		if err != nil || got1 != l1 {
+			t.Fatalf("first alloc = (%v, %v), want l1", got1, err)
+		}
+		got2, err := alloc(context.Background())
+		if err != nil || got2 != l2 {
+			t.Fatalf("second alloc = (%v, %v), want l2", got2, err)
+		}
+		if !lDup.closed {
+			t.Fatal("duplicate listener was not closed")
+		}
+		if l1.closed || l2.closed {
+			t.Fatal("accepted listener was closed")
+		}
+	})
+
+	t.Run("closes rejected listener when baseListen errors", func(t *testing.T) {
+		l1 := &fakeTCPListener{port: 10001}
+		lDup := &fakeTCPListener{port: 10001}
+		wantErr := errors.New("listen failed")
+		step := 0
+		alloc := uniquePortListener(func(context.Context) (net.Listener, error) {
+			step++
+			switch step {
+			case 1:
+				return l1, nil
+			case 2:
+				return lDup, nil
+			default:
+				return nil, wantErr
+			}
+		})
+
+		if _, err := alloc(context.Background()); err != nil {
+			t.Fatalf("first alloc: %v", err)
+		}
+		if _, err := alloc(context.Background()); !errors.Is(err, wantErr) {
+			t.Fatalf("second alloc err = %v, want %v", err, wantErr)
+		}
+		if !lDup.closed {
+			t.Fatal("rejected listener was not closed on base error")
+		}
+	})
+
+	t.Run("exhausts after 64 duplicates and closes all rejected listeners", func(t *testing.T) {
+		first := &fakeTCPListener{port: 10001}
+		var rejected []*fakeTCPListener
+		calls := 0
+		alloc := uniquePortListener(func(context.Context) (net.Listener, error) {
+			calls++
+			if calls == 1 {
+				return first, nil
+			}
+			l := &fakeTCPListener{port: 10001}
+			rejected = append(rejected, l)
+			return l, nil
+		})
+
+		if _, err := alloc(context.Background()); err != nil {
+			t.Fatalf("first alloc: %v", err)
+		}
+		if _, err := alloc(context.Background()); err == nil {
+			t.Fatal("expected exhaustion error")
+		}
+		if len(rejected) != 64 {
+			t.Fatalf("rejected count = %d, want 64", len(rejected))
+		}
+		for idx, l := range rejected {
+			if !l.closed {
+				t.Fatalf("rejected listener %d was not closed on exhaustion", idx)
+			}
+		}
+	})
+}
+
+func TestConcurrentFreePortsAreUnique(t *testing.T) {
+	const count = 128
+	ports := make(chan int, count)
+	errs := make(chan error, count)
+	var wg sync.WaitGroup
+	for range count {
+		wg.Go(func() {
+			port, err := freePort(context.Background())
+			if err != nil {
+				errs <- err
+				return
+			}
+			ports <- port
+		})
+	}
+	wg.Wait()
+	close(ports)
+	close(errs)
+	for err := range errs {
+		t.Error(err)
+	}
+	seen := make(map[int]bool)
+	for port := range ports {
+		if seen[port] {
+			t.Errorf("duplicate port %d", port)
+		}
+		seen[port] = true
+	}
+}
 
 // realPipelock builds the production binary once per test run. Tests that need
 // it are skipped under -short.

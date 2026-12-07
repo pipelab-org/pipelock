@@ -29,6 +29,8 @@ func TestAggregateDestinationShape(t *testing.T) {
 // Use sealed production output, then change only the receipt stream. Neither
 // a sound response nor a preserved destination may conceal evidence damage.
 func TestDestinationReceiptsRejectMissingAndTampered(t *testing.T) {
+	t.Parallel()
+	limitRealProxy(t)
 	opt := smallOptions(t, realPipelock(t))
 	opt.requests, opt.warmup = 4, 0
 	res, err := runMode(context.Background(), opt, modeRequired)

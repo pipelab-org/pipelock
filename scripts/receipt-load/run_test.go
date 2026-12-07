@@ -189,10 +189,13 @@ func TestInterruptedRunFailsClosed(t *testing.T) {
 // real proxy ----------------------------------------------------------------
 
 func TestRealRunHoldsIntegrity(t *testing.T) {
+	t.Parallel()
 	bin := realPipelock(t)
 	for _, chains := range []int{1, 2} {
 		for _, mode := range []string{modeOff, modeBest, modeRequired} {
 			t.Run(mode+"-chains-"+strconv.Itoa(chains), func(t *testing.T) {
+				t.Parallel()
+				limitRealProxy(t)
 				opt := smallOptions(t, bin)
 				opt.requests, opt.warmup, opt.concurrency, opt.chains = 100, 20, 8, chains
 				res, err := runMode(context.Background(), opt, mode)
@@ -256,6 +259,8 @@ func warmupBlocked(r *result) int {
 // The default workload signs only the destination. Request query content,
 // including the workload key and synthetic credential, must not survive.
 func TestDestinationOnlyReceiptsUseAggregateAccounting(t *testing.T) {
+	t.Parallel()
+	limitRealProxy(t)
 	bin := realPipelock(t)
 	opt := smallOptions(t, bin)
 	opt.requests, opt.warmup = 60, 10
@@ -404,6 +409,8 @@ func TestHostileHomeBundlesDoNotLoad(t *testing.T) {
 
 // A --rules directory is loaded, is recorded file by file, and is not touched.
 func TestRulesDirectoryModeRecordsBundleHashes(t *testing.T) {
+	t.Parallel()
+	limitRealProxy(t)
 	bin := realPipelock(t)
 	src := filepath.Join(t.TempDir(), "rules")
 	bundle := filepath.Join(src, "stub-bundle")
