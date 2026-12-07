@@ -57,6 +57,8 @@ class PreflightPlanTest(unittest.TestCase):
         environment.pop("PRE_COMMIT_LOCAL_BRANCH", None)
         environment.pop("PRE_COMMIT_RUNNING_LEGACY", None)
         environment.pop("PIPELOCK_PREFLIGHT_BASE", None)
+        for name in [key for key in environment if key.startswith("GIT_CONFIG_")]:
+            environment.pop(name, None)
         environment["GIT_CONFIG_GLOBAL"] = "/dev/null"
         environment["GIT_CONFIG_SYSTEM"] = "/dev/null"
         environment.update(env)
@@ -189,11 +191,21 @@ class PreflightPlanTest(unittest.TestCase):
             self._git("push", "-u", "origin", "main")
             self._git("push", "upstream", "main")
 
-            # Clean install via scripts/install-git-hooks.sh.
-            inst = subprocess.run(
-                ["sh", str(scripts_dir / "install-git-hooks.sh")],
-                cwd=self.repo, capture_output=True, text=True, env=self._clean_env(),
-            )
+            # Clean install via scripts/install-git-hooks.sh, even when command-scope
+            # GIT_CONFIG_* overrides (e.g. `git -c core.hooksPath=... push`) exist in os.environ.
+            with patch.dict(
+                os.environ,
+                {
+                    "GIT_CONFIG_PARAMETERS": "'core.hooksPath=/nonexistent/custom-hooks'",
+                    "GIT_CONFIG_COUNT": "1",
+                    "GIT_CONFIG_KEY_0": "core.hooksPath",
+                    "GIT_CONFIG_VALUE_0": "/nonexistent/custom-hooks",
+                },
+            ):
+                inst = subprocess.run(
+                    ["sh", str(scripts_dir / "install-git-hooks.sh")],
+                    cwd=self.repo, capture_output=True, text=True, env=self._clean_env(),
+                )
             self.assertEqual(inst.returncode, 0, inst.stdout + inst.stderr)
             self.assertTrue((self.repo / ".git" / "hooks" / "pre-push").is_file())
 
