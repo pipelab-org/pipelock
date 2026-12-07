@@ -51,7 +51,9 @@ cleanup() {
     rmdir "$lock_dir" 2>/dev/null || true
   fi
 }
-trap cleanup EXIT INT TERM
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 attempts=0
 while ! mkdir "$lock_dir" 2>/dev/null; do
@@ -121,8 +123,12 @@ if has_marker "$legacy"; then
     mv "$staged_hook" "$legacy"
     staged_hook=""
     if is_pre_commit_hook "$user_hook"; then
-      rm -f "$user_hook"
-      echo "Removed duplicate pre-commit hook at $user_hook (already running via $target)"
+      if cmp -s "$user_hook" "$target"; then
+        rm -f "$user_hook"
+        echo "Removed duplicate pre-commit hook at $user_hook (identical to $target)"
+      else
+        echo "install-git-hooks: keeping customized hook at $user_hook (differs from $target); inspect it manually to avoid nested pre-commit invocation" >&2
+      fi
     fi
     echo "Updated Pipelock pre-push hook at $legacy (keeping delegating pre-commit hook at $target)"
     exit 0

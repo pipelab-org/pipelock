@@ -264,11 +264,13 @@ def _go_build_header(text: str) -> tuple[str, ...]:
     """Extract effective active Go build constraint directives before the package clause.
 
     Follows Go's go/build rules: //go:build applies anywhere before `package`, while
-    legacy // +build directives only apply when separated from `package` by at least
-    one blank line. Comments inside /* ... */ blocks are ignored.
+    legacy // +build directives only apply before the first /* ... */ block comment
+    and only when separated from that block comment or `package` by at least one
+    blank line.
     """
     active: list[str] = []
     pending_plus: list[str] = []
+    in_plus_build_region = True
     in_block_comment = False
     for raw in text.lstrip("\ufeff").splitlines():
         line = raw
@@ -286,6 +288,10 @@ def _go_build_header(text: str) -> tuple[str, ...]:
                     pending_plus.clear()
                 break
             if stripped.startswith("/*"):
+                # In Go's go/build, any /* ... */ block comment ends the legacy
+                # // +build header region and discards unflushed // +build lines.
+                pending_plus.clear()
+                in_plus_build_region = False
                 end = stripped.find("*/", 2)
                 if end == -1:
                     in_block_comment = True
@@ -295,7 +301,7 @@ def _go_build_header(text: str) -> tuple[str, ...]:
             if stripped.startswith("//"):
                 if GO_BUILD_LINE_RE.match(stripped):
                     active.append(stripped.rstrip())
-                elif PLUS_BUILD_LINE_RE.match(stripped):
+                elif in_plus_build_region and PLUS_BUILD_LINE_RE.match(stripped):
                     pending_plus.append(stripped.rstrip())
                 break
             # Reached the package clause or other non-comment code; any pending // +build
