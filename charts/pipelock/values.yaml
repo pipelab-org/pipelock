@@ -50,9 +50,13 @@ service:
   # Admin API port. Only exposed on the Service when adminApi.enabled is true.
   adminPort: 9090
 
-# The memory limit covers a proxy writing required receipts: in load tests at
-# 200m CPU it peaked at 135-161 MiB, and at 128 MiB it was OOM-killed within
-# its first requests, losing receipts. Raise it for heavy concurrent load.
+# Minimum memory limit for a proxy writing required receipts. At 128 MiB it was
+# OOM-killed within its first requests, losing receipts. In enforced-limit load
+# tests at 200m CPU, small-body traffic peaked at 135-161 MiB (1-16 clients,
+# one chain) and 180-194 MiB (64 clients or 8 chains). 256Mi is a baseline, not
+# a proven bound; raise it for heavier concurrency, multiple receipt chains,
+# large request or response bodies, TLS interception, MCP, or extra rule
+# bundles.
 resources:
   requests:
     cpu: 25m

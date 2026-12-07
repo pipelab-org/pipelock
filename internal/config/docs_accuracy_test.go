@@ -12,6 +12,8 @@ import (
 	"slices"
 	"strings"
 	"testing"
+
+	"gopkg.in/yaml.v3"
 )
 
 var markdownLinkPattern = regexp.MustCompile(`!?\[[^\]]*\]\(([^)\s]+)(?:\s+"[^"]*")?\)`)
@@ -96,6 +98,10 @@ func TestDocsDeclareLiveStatsAndDefaults(t *testing.T) {
 		mustContain(t, guide, "`USE_HOST_VERIFIER`")
 		mustContain(t, guide, "[reader inventory](../security/receipt-readers.json)")
 		mustContain(t, guide, "the published `pipelock-verify` package do not read v3")
+	})
+
+	t.Run("chart and sidecar recipe memory limit parity", func(t *testing.T) {
+		checkChartAndSidecarMemoryParity(t, root)
 	})
 }
 
@@ -444,4 +450,89 @@ func mustNotContain(t *testing.T, doc, stale string) {
 	if strings.Contains(doc, stale) {
 		t.Fatalf("doc contains stale text %q", stale)
 	}
+}
+
+func checkChartAndSidecarMemoryParity(t *testing.T, root string) {
+	t.Helper()
+
+	var chartValues struct {
+		Resources struct {
+			Limits struct {
+				Memory string `yaml:"memory"`
+			} `yaml:"limits"`
+		} `yaml:"resources"`
+	}
+	if err := yaml.Unmarshal([]byte(readDocAccuracyFile(t, root, "charts/pipelock/values.yaml")), &chartValues); err != nil {
+		t.Fatalf("parse charts/pipelock/values.yaml: %v", err)
+	}
+	chartLimit := strings.TrimSpace(chartValues.Resources.Limits.Memory)
+	if chartLimit == "" {
+		t.Fatal("charts/pipelock/values.yaml missing resources.limits.memory")
+	}
+
+	recipeDoc := readDocAccuracyFile(t, root, "docs/guides/deployment-recipes.md")
+	sidecarYAML := extractFirstYAMLBlockAfterHeading(t, recipeDoc, "### Sidecar Deployment")
+
+	var deployment struct {
+		Spec struct {
+			Template struct {
+				Spec struct {
+					Containers []struct {
+						Name      string `yaml:"name"`
+						Resources struct {
+							Limits struct {
+								Memory string `yaml:"memory"`
+							} `yaml:"limits"`
+						} `yaml:"resources"`
+					} `yaml:"containers"`
+				} `yaml:"spec"`
+			} `yaml:"template"`
+		} `yaml:"spec"`
+	}
+	if err := yaml.Unmarshal([]byte(sidecarYAML), &deployment); err != nil {
+		t.Fatalf("parse Sidecar Deployment YAML in docs/guides/deployment-recipes.md: %v", err)
+	}
+
+	for _, c := range deployment.Spec.Template.Spec.Containers {
+		if c.Name != "pipelock" {
+			continue
+		}
+		recipeLimit := strings.TrimSpace(c.Resources.Limits.Memory)
+		if recipeLimit != chartLimit {
+			t.Fatalf("docs/guides/deployment-recipes.md sidecar pipelock resources.limits.memory = %q, want %q to match charts/pipelock/values.yaml", recipeLimit, chartLimit)
+		}
+		return
+	}
+	t.Fatal("docs/guides/deployment-recipes.md Sidecar Deployment missing pipelock container")
+}
+
+func extractFirstYAMLBlockAfterHeading(t *testing.T, doc, heading string) string {
+	t.Helper()
+	foundHeading := false
+	inBlock := false
+	var lines []string
+	for _, line := range strings.Split(doc, "\n") {
+		trimmed := strings.TrimSpace(line)
+		if !foundHeading {
+			if trimmed == heading {
+				foundHeading = true
+			}
+			continue
+		}
+		if !inBlock {
+			if strings.HasPrefix(trimmed, "#") {
+				t.Fatalf("heading %q ended before a yaml code block", heading)
+			}
+			if trimmed == "```yaml" {
+				inBlock = true
+			}
+			continue
+		}
+		if trimmed == "```" {
+			return strings.Join(lines, "\n")
+		}
+		lines = append(lines, line)
+	}
+	t.Fatalf("did not find closed yaml block after heading %q", heading)
+	return ""
 }
