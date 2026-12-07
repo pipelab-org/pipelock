@@ -1022,7 +1022,7 @@ func matchPathPattern(target, pattern string) bool {
 	// Match the raw spelling and path.Clean of it. A dot segment, a repeated
 	// separator, or ".." is the same file the write opens, whatever the glob.
 	targets := []string{target}
-	if cleaned := path.Clean(target); cleaned != target && cleaned != "." {
+	if cleaned := path.Clean(target); cleaned != target {
 		targets = append(targets, cleaned)
 	}
 	var candidates []string

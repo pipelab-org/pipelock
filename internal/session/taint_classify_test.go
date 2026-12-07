@@ -251,6 +251,7 @@ func TestClassifyPathSensitivity_NonLeadingPatternsStayAnchored(t *testing.T) {
 		{name: "anchored dotdot returns to auth", path: "internal/x/../auth/login.go", pattern: "internal/auth/*", want: session.SensitivityProtected},
 		{name: "anchored dotdot leaves auth", path: "internal/auth/../app.go", pattern: "internal/auth/*", want: session.SensitivityNormal},
 		{name: "absolute anchored dot segment", path: "/etc/./shadow", pattern: "/etc/*", want: session.SensitivityProtected},
+		{name: "dotdot cleaning to current directory", path: "sub/..", pattern: ".", want: session.SensitivityProtected},
 		{name: "deeper than auth star", path: "/work/src/auth/login.go", pattern: "auth/*", want: session.SensitivityNormal},
 		{name: "anchored internal auth", path: "internal/auth/login.go", pattern: "internal/auth/*", want: session.SensitivityProtected},
 		{name: "internal auth not any depth", path: "pkg/internal/auth/login.go", pattern: "internal/auth/*", want: session.SensitivityNormal},
