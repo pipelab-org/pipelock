@@ -83,10 +83,13 @@ helm template pipelock "$chart" \
   --set conductorFollower.trustRosterSecretRef.name=roster \
   --set conductorFollower.auditQueueKeyringSecretRef.name=keyring \
   >"$render_dir/follower-nopersist.yaml"
+helm template pipelock "$chart" \
+  --set resources.limits.memory=512Mi \
+  >"$render_dir/memory-override.yaml"
 # Helm's own YAML decoder checks actual producer output. The Helm-only CI job
 # needs neither a Go toolchain nor an additional YAML package.
 state_args=()
-for manifest in "$render_dir/default.yaml" "$render_dir"/values-*.yaml \
+for manifest in "$render_dir/default.yaml" "$render_dir/memory-override.yaml" "$render_dir"/values-*.yaml \
   "$render_dir/custom-state.yaml" "$render_dir/custom-state-valuefrom.yaml" \
   "$render_dir/custom-state-home.yaml" "$render_dir/custom-state-home-valuefrom.yaml" \
   "$render_dir/custom-state-secret-valuefrom.yaml" "$render_dir/custom-state-home-secret-valuefrom.yaml" \

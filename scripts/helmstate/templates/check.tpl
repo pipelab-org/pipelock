@@ -108,6 +108,16 @@ Decode with Helm itself so chart policy checks require no Go or YAML package.
 {{- end -}}
 {{- $security := $container.securityContext -}}
 {{- if or (ne (toJson $pod.securityContext.fsGroup) "65534") (ne (toJson $security.readOnlyRootFilesystem) "true") (ne (toJson $security.runAsNonRoot) "true") (ne (toJson $security.runAsUser) "65534") (and (hasKey $security "allowPrivilegeEscalation") (ne (toJson $security.allowPrivilegeEscalation) "false")) (ne (toJson $security.capabilities.drop) "[\"ALL\"]") }}{{ fail (printf "%s: proxy security settings changed" $case) }}{{ end -}}
+{{- if eq $case "default" -}}
+{{- $memLimit := dig "resources" "limits" "memory" "" $container -}}
+{{- if ne $memLimit "256Mi" }}{{ fail (printf "%s: default proxy resources.limits.memory must be 256Mi, got %q" $case $memLimit) }}{{ end -}}
+{{- $memRequest := dig "resources" "requests" "memory" "" $container -}}
+{{- if ne $memRequest "160Mi" }}{{ fail (printf "%s: default proxy resources.requests.memory must be 160Mi, got %q" $case $memRequest) }}{{ end -}}
+{{- end -}}
+{{- if eq $case "memory-override" -}}
+{{- $memLimit := dig "resources" "limits" "memory" "" $container -}}
+{{- if ne $memLimit "512Mi" }}{{ fail (printf "%s: overridden proxy resources.limits.memory must be 512Mi, got %q" $case $memLimit) }}{{ end -}}
+{{- end -}}
 {{- end -}}
 {{- end -}}
 # decoded Helm proxy state checks passed
