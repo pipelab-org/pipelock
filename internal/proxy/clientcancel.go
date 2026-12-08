@@ -91,7 +91,9 @@ func logRequestFailure(ctx context.Context, logger *audit.Logger, actx audit.Log
 		return
 	}
 	if requestClientCanceled(ctx) {
-		logRequestCanceled(logger, actx, err.Error())
+		// The reason is a free string, not an error field, so apply the
+		// URL-error redaction LogError would have applied.
+		logRequestCanceled(logger, actx, audit.RedactedErrorText(err))
 		return
 	}
 	logger.LogError(actx, err)

@@ -5055,6 +5055,14 @@ func setupForwardProxyWithTLS(t *testing.T, cfgMod func(*config.Config), upstrea
 // A nil logger keeps the no-op default.
 func setupForwardProxyWithTLSLogger(t *testing.T, logger *audit.Logger, cfgMod func(*config.Config), upstreamRootCAs *x509.CertPool) (string, *x509.CertPool, func()) {
 	t.Helper()
+	return setupForwardProxyWithTLSLoggerWrapped(t, logger, cfgMod, upstreamRootCAs, nil)
+}
+
+// setupForwardProxyWithTLSLoggerWrapped is setupForwardProxyWithTLSLogger with
+// an optional wrapper around the proxy handler, for tests that must observe
+// when a hijacked CONNECT handler returns.
+func setupForwardProxyWithTLSLoggerWrapped(t *testing.T, logger *audit.Logger, cfgMod func(*config.Config), upstreamRootCAs *x509.CertPool, wrap func(http.Handler) http.Handler) (string, *x509.CertPool, func()) {
+	t.Helper()
 
 	// Generate a CA for TLS interception.
 	tmpDir := t.TempDir()
@@ -5117,7 +5125,11 @@ func setupForwardProxyWithTLSLogger(t *testing.T, logger *audit.Logger, cfgMod f
 	mux := http.NewServeMux()
 	mux.HandleFunc("/fetch", p.handleFetch)
 	mux.HandleFunc("/health", p.handleHealth)
-	stop := startTestProxyServer(t, ln, p.buildHandler(mux))
+	handler := p.buildHandler(mux)
+	if wrap != nil {
+		handler = wrap(handler)
+	}
+	stop := startTestProxyServer(t, ln, handler)
 
 	proxyAddr := ln.Addr().String()
 	return proxyAddr, pool, func() {

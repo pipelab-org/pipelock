@@ -422,6 +422,23 @@ func TestLogRequestFailure(t *testing.T) {
 			}
 		})
 	}
+	t.Run("cancellation reason keeps URL-error redaction", func(t *testing.T) {
+		t.Parallel()
+		logger, path := newFileAuditLogger(t)
+		ue := &url.Error{Op: "Get", URL: "https://api.vendor.example/path?note=private-note", Err: context.Canceled}
+		logRequestFailure(canceledCtx(), logger, audit.NewRequestLogContext("req-x"), ue)
+		events := auditEventsNamed(t, path, auditEventRequestCanceled)
+		if len(events) != 1 {
+			t.Fatalf("request_canceled events = %d, want 1", len(events))
+		}
+		raw, err := os.ReadFile(filepath.Clean(path))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if strings.Contains(string(raw), "private-note") || strings.Contains(string(raw), "note=") {
+			t.Fatalf("cancellation event leaked URL content: %s", raw)
+		}
+	})
 	logRequestFailure(context.Background(), nil, audit.NewRequestLogContext("req-x"), closedConn)
 	logger, path := newFileAuditLogger(t)
 	logRequestFailure(context.Background(), logger, audit.NewRequestLogContext("req-x"), nil)
@@ -614,7 +631,19 @@ func TestNormalInterceptedTrafficLogsNoErrors(t *testing.T) {
 	backendPool.AddCert(backend.Certificate())
 
 	logger, path := newFileAuditLogger(t)
-	proxyAddr, pool, cleanup := setupForwardProxyWithTLSLogger(t, logger, nil, backendPool)
+	// connectDone receives once per CONNECT handler return. Hijacked tunnels
+	// outlive their intercept_http record, and server shutdown does not wait
+	// for them, so the log is read only after every tunnel handler returned.
+	connectDone := make(chan struct{}, 8)
+	trackConnect := func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method == http.MethodConnect {
+				defer func() { connectDone <- struct{}{} }()
+			}
+			next.ServeHTTP(w, r)
+		})
+	}
+	proxyAddr, pool, cleanup := setupForwardProxyWithTLSLoggerWrapped(t, logger, nil, backendPool, trackConnect)
 	defer cleanup()
 
 	target := backend.Listener.Addr().String()
@@ -650,14 +679,16 @@ func TestNormalInterceptedTrafficLogsNoErrors(t *testing.T) {
 	for _, closeTunnel := range closers {
 		closeTunnel(openTunnel())
 	}
-	// One more tunnel, left open, gives the closes above time to finish before
-	// the log is read. If a close path were to log late the worst outcome is a
-	// missed failure, never a false one.
-	sentinelTLS, sentinelConn := openTunnel()
-	defer func() { _ = sentinelTLS.Close(); _ = sentinelConn.Close() }()
-	testwait.For(t, 5*time.Second, func() bool {
-		return len(auditEventsNamed(t, path, "intercept_http")) >= len(closers)+1
-	}, "every intercepted request audited")
+	for range closers {
+		select {
+		case <-connectDone:
+		case <-time.After(testwait.Deadline(10 * time.Second)):
+			t.Fatal("a closed tunnel's CONNECT handler never returned")
+		}
+	}
+	if got := len(auditEventsNamed(t, path, "intercept_http")); got < len(closers) {
+		t.Fatalf("intercept_http events = %d, want at least %d: the test did not drive the proxy", got, len(closers))
+	}
 
 	if errs := auditEventsNamed(t, path, auditEventError); len(errs) != 0 {
 		t.Fatalf("normal intercepted traffic logged %d event:error lines, first: %v", len(errs), errs[0])
@@ -691,8 +722,10 @@ func TestNormalProxiedRequestWithLatchedV2EmitterLogsBoundedErrors(t *testing.T)
 	const requests = 12
 	for i := 0; i < requests; i++ {
 		resp := doGet(t, client, backend.URL+"/ok")
+		_, _ = io.Copy(io.Discard, resp.Body)
 		_ = resp.Body.Close()
 	}
+	client.CloseIdleConnections()
 	cleanup()
 
 	errs := auditEventsNamed(t, path, auditEventError)
