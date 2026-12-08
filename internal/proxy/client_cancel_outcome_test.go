@@ -966,7 +966,7 @@ func TestV3CanceledNoLegacyReceipt(t *testing.T) {
 	for _, surface := range []string{"intercept", "forward", "fetch"} {
 		for _, phase := range []string{"roundtrip", "read"} {
 			t.Run(surface+"/"+phase, func(t *testing.T) {
-				p, _, _, _ := newTestV3HTTPProxy(t, surface, false, nil, func(cfg *config.Config) {
+				p, writer, dir, _ := newTestV3HTTPProxy(t, surface, false, nil, func(cfg *config.Config) {
 					cfg.ResponseScanning.Enabled = true
 					cfg.DLP.ScanEnv = false
 					cfg.TLSInterception.MaxResponseBytes = 1024
@@ -985,7 +985,7 @@ func TestV3CanceledNoLegacyReceipt(t *testing.T) {
 					}
 					return &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": {"text/plain"}}, Body: &cancelReadBody{ctx: r.Context(), started: started}, Request: r}, nil
 				})
-				p.client = &http.Client{Transport: rt}
+				p.client = &http.Client{Transport: fetchReceiptTransport{base: rt}}
 				target := "http://api.vendor.example/test"
 				if surface == "fetch" {
 					target = "/fetch?url=" + target
@@ -1016,6 +1016,15 @@ func TestV3CanceledNoLegacyReceipt(t *testing.T) {
 				case <-time.After(testwait.Deadline(5 * time.Second)):
 					t.Fatal("handler did not finish")
 				}
+				if err := writer.Close(t.Context(), nil); err != nil {
+					t.Fatal(err)
+				}
+				// Receiving response headers completes the upstream send even if the body read is canceled.
+				outcome := "attempt_unknown"
+				if phase == "read" {
+					outcome = "completed"
+				}
+				assertV3BoundaryPair(t, readV3TransportActions(t, dir), boundaryUpstreamSend, "", outcome)
 				if records := rph.findReceipts(t); len(records) != 0 {
 					t.Errorf("unexpected legacy receipts: %+v", records)
 				}
