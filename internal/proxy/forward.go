@@ -3456,6 +3456,12 @@ func (p *Proxy) handleForwardHTTP(w http.ResponseWriter, r *http.Request) {
 		bufferedBudgetTruncated := false
 		if readErr != nil {
 			logRequestFailure(r.Context(), p.logger, actx, readErr)
+			if requestClientCanceled(r.Context()) {
+				writeClientCanceled(w)
+				outcomeStatus = strconv.Itoa(resp.StatusCode)
+				outcomeReason = httpstream.Cancelled
+				return
+			}
 			writeBlockedError(w,
 				blockInfoFor(blockreason.ParseError, responseScanLayer).WithRequestID(requestID),
 				"blocked: response read error", http.StatusForbidden)
@@ -3466,6 +3472,14 @@ func (p *Proxy) handleForwardHTTP(w http.ResponseWriter, r *http.Request) {
 		var structured *structuredResponseInspection
 		if int64(len(respBody)) > maxBytes && !budgetLimited && !structuredEncodingBlocked && !fwdRespSizeExempt {
 			full, inspection, release := p.sizeExemptScanBudget.readStructuredResponse(r.Context(), respBody, resp.Body, cfg, maxBytes)
+			if inspection == nil && requestClientCanceled(r.Context()) {
+				logRequestFailure(r.Context(), p.logger, actx, r.Context().Err())
+				writeClientCanceled(w)
+				outcomeStatus = strconv.Itoa(resp.StatusCode)
+				outcomeBytes = -1
+				outcomeReason = httpstream.Cancelled
+				return
+			}
 			if inspection != nil && (budgetRemaining < 0 || int64(len(full)) <= budgetRemaining) {
 				respBody, structured = full, inspection
 				defer release()
@@ -3579,6 +3593,14 @@ func (p *Proxy) handleForwardHTTP(w http.ResponseWriter, r *http.Request) {
 					var releaseSizeExemptScan sizeExemptScanRelease
 					respBody, releaseSizeExemptScan, scanFailure = p.sizeExemptScanBudget.readBoundedSizeExemptResponse(fwdRespHost, respBody, resp.Body, admittedScanLimit, cfg.ResponseScanning.SizeExemptScanMaxInflightBytes, responseStreamingSizeRemedies(cfg, resp.Header, false))
 					if scanFailure != nil {
+						if scanFailure.Err != nil && requestClientCanceled(r.Context()) {
+							logRequestFailure(r.Context(), p.logger, actx, scanFailure.Err)
+							writeClientCanceled(w)
+							outcomeStatus = strconv.Itoa(resp.StatusCode)
+							outcomeBytes = -1
+							outcomeReason = httpstream.Cancelled
+							return
+						}
 						if scanFailure.Err != nil {
 							p.logger.LogError(actx, scanFailure.Err)
 						}

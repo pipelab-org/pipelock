@@ -6779,7 +6779,7 @@ func (p *Proxy) handleFetch(w http.ResponseWriter, r *http.Request) {
 		verdict := config.ActionAllow
 		if delivery.Header().Get(blockreason.HeaderReason) != "" {
 			verdict = config.ActionBlock
-		} else if outcomeReason != "complete" {
+		} else if outcomeReason != "complete" && outcomeReason != httpstream.Cancelled {
 			verdict = config.ActionWarn
 		}
 		var flushErr error
@@ -6978,7 +6978,14 @@ func (p *Proxy) handleFetch(w http.ResponseWriter, r *http.Request) {
 	body, err := io.ReadAll(io.LimitReader(resp.Body, maxBytes+1)) // +1 to detect truncation
 	capturedBytes = int64(len(body))
 	if err != nil {
-		log.LogError(actx, err)
+		logRequestFailure(r.Context(), log, actx, err)
+		if requestClientCanceled(r.Context()) {
+			writeClientCanceledFetch(w, displayURL, agent)
+			outcomeStatus = strconv.Itoa(resp.StatusCode)
+			capturedBytes = -1
+			outcomeReason = httpstream.Cancelled
+			return
+		}
 		if fetchReceipt != nil && fetchReceipt.admissionID != "" {
 			blockreason.SetRecordedReceipt(w.Header(), fetchReceipt.admissionID)
 		}

@@ -5062,6 +5062,10 @@ func setupForwardProxyWithTLSLogger(t *testing.T, logger *audit.Logger, cfgMod f
 // an optional wrapper around the proxy handler, for tests that must observe
 // when a hijacked CONNECT handler returns.
 func setupForwardProxyWithTLSLoggerWrapped(t *testing.T, logger *audit.Logger, cfgMod func(*config.Config), upstreamRootCAs *x509.CertPool, wrap func(http.Handler) http.Handler) (string, *x509.CertPool, func()) {
+	return setupForwardProxyWithTLSLoggerInstance(t, logger, cfgMod, upstreamRootCAs, wrap, nil)
+}
+
+func setupForwardProxyWithTLSLoggerInstance(t *testing.T, logger *audit.Logger, cfgMod func(*config.Config), upstreamRootCAs *x509.CertPool, wrap func(http.Handler) http.Handler, configure func(*Proxy)) (string, *x509.CertPool, func()) {
 	t.Helper()
 
 	// Generate a CA for TLS interception.
@@ -5106,6 +5110,9 @@ func setupForwardProxyWithTLSLoggerWrapped(t *testing.T, logger *audit.Logger, c
 	p, pErr := New(cfg, logger, sc, m)
 	if pErr != nil {
 		t.Fatalf("proxy.New: %v", pErr)
+	}
+	if configure != nil {
+		configure(p)
 	}
 	if err := p.LoadCertCache(cfg); err != nil {
 		t.Fatalf("LoadCertCache: %v", err)

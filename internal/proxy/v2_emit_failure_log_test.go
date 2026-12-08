@@ -519,7 +519,24 @@ func TestUpstreamClientAbortIsCancellationNotError(t *testing.T) {
 			backendPool := x509.NewCertPool()
 			backendPool.AddCert(backend.Certificate())
 			logger, path := newFileAuditLogger(t)
-			proxyAddr, pool, cleanup := setupForwardProxyWithTLSLogger(t, logger, nil, backendPool)
+			connectDone := make(chan struct{}, 1)
+			wrap := func(next http.Handler) http.Handler {
+				return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					if r.Method == http.MethodConnect {
+						defer close(connectDone)
+					}
+					next.ServeHTTP(w, r)
+				})
+			}
+			var p *Proxy
+			var rph *receiptProxyHelper
+			proxyAddr, pool, cleanup := setupForwardProxyWithTLSLoggerInstance(t, logger, func(cfg *config.Config) {
+				cfg.FlightRecorder.RequireReceipts = true
+			}, backendPool, wrap, func(proxy *Proxy) {
+				p = proxy
+				rph = newReceiptProxyHelperWithMetrics(t, p.metrics)
+				p.receiptEmitterPtr.Store(rph.emitter)
+			})
 			defer cleanup()
 
 			conn := dialProxy(t, proxyAddr)
@@ -541,7 +558,44 @@ func TestUpstreamClientAbortIsCancellationNotError(t *testing.T) {
 			<-up.started
 			_ = conn.Close()
 
+			select {
+			case <-connectDone:
+			case <-time.After(5 * time.Second):
+				t.Fatal("CONNECT handler did not finish")
+			}
 			assertAbortRecordedAsCancellation(t, path)
+			families, err := p.metrics.Registry().Gather()
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, family := range families {
+				if family.GetName() == "pipelock_tls_response_blocked_total" {
+					for _, metric := range family.Metric {
+						if metric.GetCounter().GetValue() != 0 {
+							t.Fatalf("unexpected blocked response metric: %v", metric)
+						}
+					}
+				}
+			}
+			var outcomes int
+			for _, recorded := range rph.findReceipts(t) {
+				action := recorded.ActionRecord
+				if action.Transport != "intercept" {
+					continue
+				}
+				if action.Verdict == config.ActionBlock {
+					t.Fatalf("unexpected block receipt: %+v", action)
+				}
+				if action.DecisionPhase == receipt.DecisionPhaseOutcome {
+					outcomes++
+					if !strings.Contains(action.Pattern, "stream_cancelled") {
+						t.Fatalf("unexpected outcome: %+v", action)
+					}
+				}
+			}
+			if outcomes != 1 {
+				t.Fatalf("intercept outcome count = %d, want 1", outcomes)
+			}
 		})
 	}
 }

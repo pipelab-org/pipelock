@@ -2608,6 +2608,13 @@ func newInterceptHandler(
 				return
 			}
 			logRequestFailure(r.Context(), ic.Logger, actx, err)
+			if requestClientCanceled(r.Context()) {
+				writeClientCanceled(w)
+				if requiredIntentEmitted {
+					emitOutcome(allowReceipt, config.ActionAllow, http.StatusServiceUnavailable, -1, httpstream.Cancelled)
+				}
+				return
+			}
 			writeHTTPError(w, "upstream error", http.StatusBadGateway)
 			emitBlockedPostRoundTripOutcome(http.StatusBadGateway, "upstream_error")
 			return
@@ -3016,6 +3023,13 @@ func newInterceptHandler(
 		respBody, readErr := io.ReadAll(io.LimitReader(resp.Body, maxResp+1))
 		if readErr != nil {
 			logRequestFailure(r.Context(), ic.Logger, actx, readErr)
+			if requestClientCanceled(r.Context()) {
+				writeClientCanceled(w)
+				if requiredIntentEmitted {
+					emitOutcome(allowReceipt, config.ActionAllow, resp.StatusCode, -1, httpstream.Cancelled)
+				}
+				return
+			}
 			ic.Metrics.RecordTLSResponseBlocked("read_error")
 			_ = interceptEmitResponseReceipt(ic, withInterceptRedaction(receipt.EmitOpts{
 				ActionID:  actionID,
@@ -3037,6 +3051,14 @@ func newInterceptHandler(
 		var structured *structuredResponseInspection
 		if int64(len(respBody)) > maxResp && !structuredEncodingBlocked && !isResponseSizeExempt(ic.TargetHost, ic.Config.ResponseScanning.SizeExemptDomains) {
 			full, inspection, release := interceptSizeExemptScanBudget(ic).readStructuredResponse(r.Context(), respBody, resp.Body, ic.Config, maxResp)
+			if inspection == nil && requestClientCanceled(r.Context()) {
+				logRequestFailure(r.Context(), ic.Logger, actx, r.Context().Err())
+				writeClientCanceled(w)
+				if requiredIntentEmitted {
+					emitOutcome(allowReceipt, config.ActionAllow, resp.StatusCode, -1, httpstream.Cancelled)
+				}
+				return
+			}
 			if inspection != nil {
 				respBody, structured = full, inspection
 				defer release()
@@ -3122,6 +3144,14 @@ func newInterceptHandler(
 				var releaseSizeExemptScan sizeExemptScanRelease
 				respBody, releaseSizeExemptScan, scanFailure = interceptSizeExemptScanBudget(ic).readBoundedSizeExemptResponse(ic.TargetHost, respBody, resp.Body, admittedScanLimit, ic.Config.ResponseScanning.SizeExemptScanMaxInflightBytes, responseStreamingSizeRemedies(ic.Config, resp.Header, true))
 				if scanFailure != nil {
+					if scanFailure.Err != nil && requestClientCanceled(r.Context()) {
+						logRequestFailure(r.Context(), ic.Logger, actx, scanFailure.Err)
+						writeClientCanceled(w)
+						if requiredIntentEmitted {
+							emitOutcome(allowReceipt, config.ActionAllow, resp.StatusCode, -1, httpstream.Cancelled)
+						}
+						return
+					}
 					if scanFailure.Err != nil {
 						ic.Logger.LogError(actx, scanFailure.Err)
 					}
