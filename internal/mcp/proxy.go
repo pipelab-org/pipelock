@@ -17,6 +17,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/luckyPipewrench/pipelock/internal/ael"
@@ -58,7 +59,15 @@ type syncWriter struct {
 	mu                 sync.Mutex
 	w                  io.Writer
 	requireFullMessage bool
+	// retired is set once the owning proxy call has returned. It is read under
+	// mu, so a goroutine that outlives the call cannot start a write to the
+	// caller's writer afterwards.
+	retired atomic.Bool
 }
+
+// errMCPWriterRetired is returned for a write attempted after the proxy call
+// that owns the writer has returned.
+var errMCPWriterRetired = errors.New("MCP output closed: proxy call returned")
 
 // Compile-time assertion: syncWriter implements transport.MessageWriter.
 var _ transport.MessageWriter = (*syncWriter)(nil)
@@ -66,6 +75,9 @@ var _ transport.MessageWriter = (*syncWriter)(nil)
 func (sw *syncWriter) Write(p []byte) (int, error) {
 	sw.mu.Lock()
 	defer sw.mu.Unlock()
+	if sw.retired.Load() {
+		return 0, errMCPWriterRetired
+	}
 	return sw.w.Write(p)
 }
 
@@ -75,6 +87,9 @@ func (sw *syncWriter) Write(p []byte) (int, error) {
 func (sw *syncWriter) WriteMessage(msg []byte) error {
 	sw.mu.Lock()
 	defer sw.mu.Unlock()
+	if sw.retired.Load() {
+		return errMCPWriterRetired
+	}
 	if len(msg) > transport.MaxLineSize {
 		return fmt.Errorf("message too large: %d bytes", len(msg))
 	}
@@ -90,6 +105,54 @@ func (sw *syncWriter) WriteMessage(msg []byte) error {
 		return fmt.Errorf("%w: %w", errMCPDownstreamFrameWrite, io.ErrShortWrite)
 	}
 	return nil
+}
+
+// retireMCPWriters stops the writers from starting any further write to the
+// caller's writers, then waits for a write that already passed the check so
+// none begins after this returns. A write blocked inside the caller's writer
+// holds the lock indefinitely, so the wait is bounded; that write began before
+// the call returned and cannot be recalled.
+func retireMCPWriters(writers ...*syncWriter) {
+	barriers := make([]chan struct{}, len(writers))
+	for i, sw := range writers {
+		sw.retired.Store(true)
+		barriers[i] = make(chan struct{})
+		go func() {
+			sw.mu.Lock()
+			sw.mu.Unlock() //nolint:staticcheck // empty critical section is the barrier: it returns once the in-flight write releases the lock
+			close(barriers[i])
+		}()
+	}
+	timeout := time.After(logFlushGrace)
+	for _, barrier := range barriers {
+		select {
+		case <-barrier:
+		case <-timeout:
+			return
+		}
+	}
+}
+
+// retirableReader hides client input from the input goroutine once the proxy
+// call that owns it has returned. RunProxy cannot stop a goroutine blocked in
+// an arbitrary io.Reader that is not an io.Closer, so that goroutine can
+// outlive the call. When its Read finally returns, the data is discarded and
+// the goroutine sees EOF, so it cannot track requests, emit receipts or hand a
+// refusal to the output drainer for state the caller has already released.
+type retirableReader struct {
+	r       io.Reader
+	retired atomic.Bool
+}
+
+func (g *retirableReader) Read(p []byte) (int, error) {
+	if g.retired.Load() {
+		return 0, io.EOF
+	}
+	n, err := g.r.Read(p)
+	if g.retired.Load() {
+		return 0, io.EOF
+	}
+	return n, err
 }
 
 // drainStderr waits for the wrapped process's stderr copier without allowing
@@ -158,6 +221,24 @@ func waitMCPInputDrain(ctx context.Context, inputDone, blockedDone <-chan struct
 		}
 	}
 	return true
+}
+
+// emitPendingTimeoutResponsesReleasing writes the pending timeout replies after
+// an input drain that gave up, then releases the client output.
+//
+// Interrupting the output first would cut those replies off, because the
+// interrupt closes the output or expires its write deadline. A write still
+// blocked on the client holds the writer lock, though, so the replies would
+// wait on it forever. The interrupt is therefore armed to fire only if the
+// replies have not been written within the drain grace, and fires
+// unconditionally once they have.
+func emitPendingTimeoutResponsesReleasing(clientOut io.Writer, writer transport.MessageWriter, logW io.Writer, tracker *RequestTracker, opts MCPProxyOpts) {
+	guard, cancel := context.WithTimeout(context.Background(), opts.inputDrainGrace())
+	defer cancel()
+	stop := context.AfterFunc(guard, func() { interruptNativeOutput(clientOut) })
+	emitPendingTimeoutResponses(writer, logW, tracker, opts)
+	stop()
+	interruptNativeOutput(clientOut)
 }
 
 func emitPendingTimeoutResponses(writer transport.MessageWriter, logW io.Writer, tracker *RequestTracker, opts MCPProxyOpts) {
@@ -2135,6 +2216,10 @@ func RunProxy(ctx context.Context, clientIn io.Reader, clientOut io.Writer, logW
 	// (input scanner + response scanner + child stderr).
 	safeClientOut := newMCPClientWriter(clientOut, opts)
 	safeLogW := &syncWriter{w: logW}
+	// Runs after every other deferred step. A client-input goroutine blocked in
+	// a reader RunProxy cannot interrupt may outlive this call, and the output
+	// and log writers belong to the caller.
+	defer retireMCPWriters(safeClientOut, safeLogW)
 
 	// Restrict child process environment to safe variables only.
 	// Prevents leaking secrets from the proxy's environment to the MCP server.
@@ -2446,20 +2531,30 @@ func RunProxy(ctx context.Context, clientIn io.Reader, clientOut io.Writer, logW
 	inputOpts.onLocalV3ReplyFailure = reportReplyFailure
 
 	// Forward client input to server stdin (with optional input scanning).
+	//
+	// A goroutine blocked reading clientIn cannot be stopped from here unless
+	// clientIn is an io.Closer. When RunProxy gives up on the drain (below) a
+	// non-closable reader leaves it running after return; it is not killed, but
+	// the gate makes it harmless: once RunProxy returns, whatever its pending
+	// Read delivers is dropped as EOF, so it neither scans nor tracks nor
+	// answers another request, and the retired writers reject anything it
+	// already had in flight.
+	inputGate := &retirableReader{r: clientIn}
+	defer func() { inputGate.retired.Store(true) }()
 	inputDone := make(chan struct{})
 	go func() {
 		defer close(inputDone)
 		defer inputOpts.closeStdioInput()
 		inputCfg := opts.inputCfg()
 		if inputCfg != nil && inputCfg.Enabled {
-			clientReader := transport.NewStdioReader(clientIn)
+			clientReader := transport.NewStdioReader(inputGate)
 			serverWriter := transport.NewStdioWriter(serverIn)
 			ForwardScannedInput(clientReader, serverWriter, safeLogW, inputCfg.Action, inputCfg.OnParseError, blockedCh, bindingCfg, tracker, inputOpts)
 		} else if opts.policyCfg() != nil || bindingCfg != nil || opts.chainMatcher() != nil {
 			// Policy checking, session binding, or chain detection enabled but content scanning disabled.
 			// Route through ForwardScannedInput with pass-through content scanning.
 			// Use onParseError="block" (fail-closed) so malformed JSON can't bypass policy.
-			clientReader := transport.NewStdioReader(clientIn)
+			clientReader := transport.NewStdioReader(inputGate)
 			serverWriter := transport.NewStdioWriter(serverIn)
 			disabledInputOpts := inputOpts
 			disabledInputOpts.stdioInputScanDisabled = true
@@ -2468,7 +2563,7 @@ func RunProxy(ctx context.Context, clientIn io.Reader, clientOut io.Writer, logW
 			// No content scanning, but still route through ForwardScannedInput
 			// so request IDs are tracked for confused deputy protection.
 			// ActionWarn = pass-through, ActionBlock on parse error = fail-closed.
-			clientReader := transport.NewStdioReader(clientIn)
+			clientReader := transport.NewStdioReader(inputGate)
 			serverWriter := transport.NewStdioWriter(serverIn)
 			noScanOpts := inputOpts
 			noScanOpts.PolicyCfg = nil
@@ -2486,6 +2581,11 @@ func RunProxy(ctx context.Context, clientIn io.Reader, clientOut io.Writer, logW
 	go func() {
 		defer close(blockedDone)
 		for blocked := range blockedCh {
+			if inputGate.retired.Load() {
+				// RunProxy has returned; keep draining so the input goroutine
+				// is never blocked on the channel, but answer nothing.
+				continue
+			}
 			if blocked.IsNotification {
 				// Notifications have no ID - silently drop (no error response per JSON-RPC spec).
 				// Log the block for audit trail - silent drops with zero logging aid attacker reconnaissance.
@@ -2596,15 +2696,20 @@ func RunProxy(ctx context.Context, clientIn io.Reader, clientOut io.Writer, logW
 	}
 
 	reason := "upstream_closed"
+	// timeoutDrainFailed marks a response timeout whose input drain gave up.
+	// The pending timeout replies are written after the drain, so the client
+	// output cannot be interrupted until they are out.
+	timeoutDrainFailed := false
 	switch {
 	case timedOut:
 		reason = "response_timeout"
-		// Closing a closable clientIn above wakes the usual CLI/pipe readers.
-		// If a custom Reader cannot be interrupted, do not let a request that
-		// already failed closed wedge shutdown forever.
-		drainCtx, drainCancel := context.WithTimeout(ctx, 5*time.Second)
+		// A closable clientIn was closed above, which wakes the usual CLI and
+		// pipe readers. If a custom Reader cannot be interrupted, do not let a
+		// request that already failed closed wedge shutdown forever.
+		drainCtx, drainCancel := context.WithTimeout(ctx, opts.inputDrainGrace())
 		defer drainCancel()
 		if !waitMCPInputDrain(drainCtx, inputDone, blockedDone) {
+			timeoutDrainFailed = true
 			_, _ = fmt.Fprintf(safeLogW, "pipelock: timed out waiting for MCP input drain after upstream response timeout\n")
 		}
 	case sessionExit.inProgress() || replyAdmissionFailed || downstreamWriteFailed:
@@ -2627,7 +2732,7 @@ func RunProxy(ctx context.Context, clientIn io.Reader, clientOut io.Writer, logW
 		// waiting for a reply keeps that open, so an unbounded wait here never
 		// returns. Bound the drain exactly as the sandboxed path does, then
 		// return so the client sees stdout close instead of hanging.
-		drainParent, drainGrace := ctx, 5*time.Second
+		drainParent, drainGrace := ctx, opts.inputDrainGrace()
 		if opts.receiptEffects.enabled {
 			drainParent, drainGrace = context.WithoutCancel(ctx), sessionGrace
 		}
@@ -2644,10 +2749,18 @@ func RunProxy(ctx context.Context, clientIn io.Reader, clientOut io.Writer, logW
 		}
 	}
 	scanErr = stdioReplyFailure(scanErr, replyFailed)
-	if errors.Is(scanErr, transport.ErrResponseTimeout) {
+	switch {
+	case errors.Is(scanErr, transport.ErrResponseTimeout) && timeoutDrainFailed:
+		emitPendingTimeoutResponsesReleasing(clientOut, safeClientOut, safeLogW, tracker, fwdOpts)
+	case errors.Is(scanErr, transport.ErrResponseTimeout):
 		emitPendingTimeoutResponses(safeClientOut, safeLogW, tracker, fwdOpts)
-	} else {
+	default:
 		emitPendingIncompleteOutcomes(safeLogW, tracker, fwdOpts, stdioIncompleteReason(scanErr, reason))
+		if timeoutDrainFailed {
+			// No timeout reply is owed (a local reply failure replaced the
+			// timeout), so release the client output now.
+			interruptNativeOutput(clientOut)
+		}
 	}
 
 	if err := opts.nativeCapacityStopError(); err != nil {
