@@ -128,7 +128,7 @@ func explainEventCmd() *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "event <id>",
 		Short: "Explain a past audit-log event by id",
-		Long: `Look up a past decision event in a Pipelock JSON audit log and explain
+		Long: fmt.Sprintf(`Look up a past decision event in a Pipelock JSON audit log and explain
 the operator-facing reason. The lookup matches request_id first, then event_id
 and id for adjacent JSONL event streams. For blocks, the report uses the
 audit event's remediation_hint when present and falls back to the same scanner
@@ -136,8 +136,8 @@ remediation table used by pipelock explain.
 
 When several events share one request_id, the report describes the first
 blocking event (or the first event when none blocked) and lists the
-correlated events. Blocking events stay listed past the display bound so a
-later block is never hidden.`,
+correlated events. The list keeps that first blocking event and at most %d
+blocking events in total, and states how many later blocking events were left off.`, explainEventMaxCorrelatedBlocks),
 		SilenceUsage:  true,
 		SilenceErrors: true,
 		Args:          cobra.ExactArgs(1),
@@ -301,8 +301,9 @@ func scanExplainEventWithSanitizer(r io.Reader, id string, sanitizer explainEven
 // The primary event is the first blocking event in log order, or the first
 // event when none blocked. Log order is the only ordering the audit log
 // guarantees (timestamps can tie or be absent), and the first block is the
-// decision that ended the request; any later block is surfaced through
-// MultipleBlocks and the correlated list rather than replacing it.
+// decision that ended the request. Later blocks within the listing cap are
+// summarized with their own remediation. Blocks past that cap stay in the
+// counts and in an omission note.
 type explainEventCorrelation struct {
 	total   int
 	blocked int
@@ -326,8 +327,9 @@ func (c *explainEventCorrelation) add(raw map[string]any, id string, sanitizer e
 		c.blocked++
 		firstBlock = c.blocked == 1
 	}
-	// Non-blocking lines past the bound are omitted. Blocking lines are kept:
-	// dropping one hides a conflicting outcome and its remediation.
+	// Non-blocking lines past the display bound are omitted. Blocking lines
+	// stay until explainEventMaxCorrelatedBlocks, and the first block is
+	// always kept. Past that cap a later block is counted and left off.
 	if len(c.events) >= explainEventMaxCorrelated {
 		if !isBlock {
 			c.truncated = true
@@ -418,9 +420,19 @@ func (c *explainEventCorrelation) notes(primarySeq int) []string {
 	case 0:
 		notes = append(notes, fmt.Sprintf("%d events share this request id and none were blocked; reporting the first by log order", c.total))
 	case 1:
-		notes = append(notes, fmt.Sprintf("%d events share this request id; reporting the blocking event (sequence %d); the others are listed as related events", c.total, primarySeq))
+		one := fmt.Sprintf("%d events share this request id; reporting the blocking event (sequence %d)", c.total, primarySeq)
+		if !c.truncated {
+			one += "; the others are listed as related events"
+		}
+		notes = append(notes, one)
 	default:
-		notes = append(notes, fmt.Sprintf("%d of %d events sharing this request id were blocked; reporting the first blocking event by log order (sequence %d); the other blocks are listed as related events and may differ in cause and remediation", c.blocked, c.total, primarySeq))
+		many := fmt.Sprintf("%d of %d events sharing this request id were blocked; reporting the first blocking event by log order (sequence %d)", c.blocked, c.total, primarySeq)
+		if c.omittedBlocks > 0 {
+			many += "; listed blocks may differ in cause and remediation"
+		} else {
+			many += "; the other blocks are listed as related events and may differ in cause and remediation"
+		}
+		notes = append(notes, many)
 	}
 	if c.truncated {
 		notes = append(notes, fmt.Sprintf("only the first %d events are listed, plus later blocking events up to %d blocks in total; counts cover every event", explainEventMaxCorrelated, explainEventMaxCorrelatedBlocks))

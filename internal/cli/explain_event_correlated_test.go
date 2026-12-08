@@ -92,7 +92,7 @@ func TestScanExplainEvent_CorrelatedEvents(t *testing.T) {
 			wantBlocked:   2,
 			wantMultiple:  true,
 			wantPrimary:   2,
-			wantNoteParts: []string{"2 of 4 events", "first blocking event by log order (sequence 2)"},
+			wantNoteParts: []string{"2 of 4 events", "first blocking event by log order (sequence 2)", "the other blocks are listed"},
 		},
 		{
 			name:          "two blocks in reverse order reports the other block",
@@ -546,8 +546,46 @@ func TestScanExplainEvent_BlockListingBound(t *testing.T) {
 	if report.Event != "airlock_deny" || report.Outcome != explainEventOutcomeBlocked {
 		t.Fatalf("primary = %q/%q, want the first airlock denial", report.Event, report.Outcome)
 	}
+	joined := strings.Join(report.Notes, "\n")
 	want := fmt.Sprintf("%d later blocking events are not listed", blocks-explainEventMaxCorrelatedBlocks)
-	if !strings.Contains(strings.Join(report.Notes, "\n"), want) {
+	if !strings.Contains(joined, want) {
 		t.Fatalf("notes %v do not state %q", report.Notes, want)
+	}
+	// The count above is the disclosure. A note that says the other blocks are
+	// listed denies it, and an operator can stop at that sentence.
+	if strings.Contains(joined, "the other blocks are listed") {
+		t.Fatalf("notes claim omitted blocks are listed:\n%s", joined)
+	}
+}
+
+// One block followed by more non-blocking lines than the display bound must
+// not say every other event is listed. The cap note is the disclosure.
+func TestScanExplainEvent_SingleBlockTruncationDoesNotClaimFullList(t *testing.T) {
+	lines := make([]string, 0, explainEventMaxCorrelated+5)
+	lines = append(lines, corrResponseBlock)
+	for i := 0; i < explainEventMaxCorrelated+4; i++ {
+		lines = append(lines, fmt.Sprintf(`{"event":"anomaly","request_id":"req-multi","scanner":"tls_intercept","reason":"certificate pinned upstream","n":%d}`, i))
+	}
+	report := corrScan(t, lines...).report
+	if report.CorrelatedBlocked != 1 || !report.CorrelatedTruncated {
+		t.Fatalf("blocked=%d truncated=%t, want one block and a capped list", report.CorrelatedBlocked, report.CorrelatedTruncated)
+	}
+	joined := strings.Join(report.Notes, "\n")
+	if strings.Contains(joined, "the others are listed") {
+		t.Fatalf("notes claim a complete related list:\n%s", joined)
+	}
+	if report.Scanner != "response_scan" || report.CorrelatedEvents[0].Sequence != 1 || !report.CorrelatedEvents[0].Primary {
+		t.Fatalf("primary block was not kept: scanner %q first %+v", report.Scanner, report.CorrelatedEvents[0])
+	}
+}
+
+func TestExplainEventCmd_HelpStatesBlockListingCap(t *testing.T) {
+	long := explainEventCmd().Long
+	if strings.Contains(long, "never hidden") {
+		t.Fatalf("help still claims a later block is never hidden:\n%s", long)
+	}
+	want := fmt.Sprintf("at most %d", explainEventMaxCorrelatedBlocks)
+	if !strings.Contains(long, want) {
+		t.Fatalf("help missing %q:\n%s", want, long)
 	}
 }
