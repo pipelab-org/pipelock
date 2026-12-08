@@ -74,14 +74,27 @@ var _ transport.MessageWriter = (*syncWriter)(nil)
 
 // beginWrite reports whether this write may touch the caller's writer.
 // On success the caller holds mu and must unlock it.
+//
+// admit is never held while waiting for mu: a write blocked inside the
+// caller's writer can hold mu indefinitely, and retirement must still be able
+// to take admit to publish the flag. The flag is therefore checked again under
+// admit once mu is held, so a write queued behind a blocked one is refused.
 func (sw *syncWriter) beginWrite() bool {
-	sw.admit.Lock()
-	defer sw.admit.Unlock()
-	if sw.retired {
+	if sw.isRetired() {
 		return false
 	}
 	sw.mu.Lock()
+	if sw.isRetired() {
+		sw.mu.Unlock()
+		return false
+	}
 	return true
+}
+
+func (sw *syncWriter) isRetired() bool {
+	sw.admit.Lock()
+	defer sw.admit.Unlock()
+	return sw.retired
 }
 
 func (sw *syncWriter) Write(p []byte) (int, error) {
