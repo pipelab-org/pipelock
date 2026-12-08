@@ -80,12 +80,12 @@ does not contact the proxy and does not mutate the log.
 
 One request often writes several audit events under the same `request_id`, such as an anomaly, a block, and a transport record. The command reads every line with that id and does not stop at the first.
 
-- **Reported event.** The report describes the first blocking event in log order. When no event blocked, it describes the first event in log order, as before. Log order is the only ordering the audit log guarantees, because timestamps can tie or be missing.
+- **Reported event.** The report describes the first blocking event in log order. A line is blocking when its event is `blocked`, its `action` or `verdict` is `block`, or it is a `kill_switch_deny`, `airlock_deny`, `ws_blocked`, or `sni_mismatch` line with no other verdict. An explicit allow, warn, strip, or partial verdict is not treated as a block. When no event blocked, the report describes the first event in log order, as before. Log order is the only ordering the audit log guarantees, because timestamps can tie or be missing.
 - **More than one block.** The first block is reported, and the report says how many events were blocked (`multiple_blocks`, `correlated_blocked`). The other blocks are listed with their own reason and remediation, since each can have a different cause.
 - **Related events.** When more than one event matches, the text report adds a "Related events" section listing each event's sequence, outcome, event type, scanner, and reason. The reported event is marked with `*`.
-- **Listing bound.** At most 50 events are listed, plus the reported event if it falls later. `correlated_total` and `correlated_blocked` still count every match, and `correlated_truncated` is set when the list is cut short.
+- **Listing bound.** At most 50 events are listed. A blocking event later than that is still listed, with its own reason and remediation, so the bound cannot hide a second block. `correlated_total` and `correlated_blocked` still count every match. `correlated_truncated` is set when a non-blocking event was left off the list.
 
-A request with a single matching event prints the same report as before. In `--json`, these fields are added only when more than one event matches:
+A request with a single matching event prints the same report as before. In `--json`, these fields are added only when more than one event matches. `correlated_blocked` is left out when the count is zero, and `correlated_truncated` and `multiple_blocks` are left out when false:
 
 | Field | Meaning |
 |---|---|

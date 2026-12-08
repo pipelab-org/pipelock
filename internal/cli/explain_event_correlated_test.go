@@ -13,6 +13,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/luckyPipewrench/pipelock/internal/audit"
 	"github.com/luckyPipewrench/pipelock/internal/cliutil"
 )
 
@@ -359,7 +360,7 @@ func TestScanExplainEvent_CorrelationCap(t *testing.T) {
 		if report.CorrelatedTotal != len(lines) || !report.CorrelatedTruncated || len(report.CorrelatedEvents) != explainEventMaxCorrelated {
 			t.Fatalf("total=%d truncated=%t listed=%d", report.CorrelatedTotal, report.CorrelatedTruncated, len(report.CorrelatedEvents))
 		}
-		if !strings.Contains(strings.Join(report.Notes, "\n"), fmt.Sprintf("only the first %d of %d events are listed", explainEventMaxCorrelated, len(lines))) {
+		if !strings.Contains(strings.Join(report.Notes, "\n"), fmt.Sprintf("only the first %d events are listed, plus any later blocking event", explainEventMaxCorrelated)) {
 			t.Fatalf("truncation not stated in notes: %v", report.Notes)
 		}
 		var buf bytes.Buffer
@@ -369,7 +370,7 @@ func TestScanExplainEvent_CorrelationCap(t *testing.T) {
 		}
 	})
 
-	t.Run("blocks past the bound are counted and the first stays listed", func(t *testing.T) {
+	t.Run("blocks past the bound stay listed with their own remediation", func(t *testing.T) {
 		all := append(append([]string(nil), lines...), corrResponseBlock, corrSecondBlock)
 		report := corrScan(t, all...).report
 		if report.Outcome != explainEventOutcomeBlocked || report.Scanner != "response_scan" {
@@ -378,18 +379,115 @@ func TestScanExplainEvent_CorrelationCap(t *testing.T) {
 		if report.CorrelatedBlocked != 2 || !report.MultipleBlocks || !report.CorrelatedTruncated {
 			t.Fatalf("blocked=%d multiple=%t truncated=%t", report.CorrelatedBlocked, report.MultipleBlocks, report.CorrelatedTruncated)
 		}
-		if len(report.CorrelatedEvents) != explainEventMaxCorrelated+1 {
-			t.Fatalf("listed %d events, want bound plus the primary", len(report.CorrelatedEvents))
+		if len(report.CorrelatedEvents) != explainEventMaxCorrelated+2 {
+			t.Fatalf("listed %d events, want the bound plus both blocks", len(report.CorrelatedEvents))
 		}
-		last := report.CorrelatedEvents[len(report.CorrelatedEvents)-1]
-		if !last.Primary || last.Sequence != len(lines)+1 || last.Outcome != explainEventOutcomeBlocked {
-			t.Fatalf("last listed = %+v, want the primary block at sequence %d", last, len(lines)+1)
+		primary := report.CorrelatedEvents[len(report.CorrelatedEvents)-2]
+		second := report.CorrelatedEvents[len(report.CorrelatedEvents)-1]
+		if !primary.Primary || primary.Sequence != len(lines)+1 || primary.RemediationHint == "" {
+			t.Fatalf("primary block = %+v, want sequence %d", primary, len(lines)+1)
+		}
+		if second.Primary || second.Sequence != len(lines)+2 || second.Outcome != explainEventOutcomeBlocked || second.RemediationHint != "Add a narrow DLP exemption." {
+			t.Fatalf("later block = %+v, want its own remediation kept", second)
 		}
 		seqs := corrSequences(report.CorrelatedEvents)
 		if !sort.IntsAreSorted(seqs) {
 			t.Fatalf("sequences not in log order: %v", seqs)
 		}
 	})
+
+	t.Run("a block on the bound is not reported as truncated", func(t *testing.T) {
+		exact := make([]string, 0, explainEventMaxCorrelated+1)
+		for i := 0; i < explainEventMaxCorrelated; i++ {
+			exact = append(exact, anomaly(i))
+		}
+		exact = append(exact, corrResponseBlock)
+		report := corrScan(t, exact...).report
+		if report.CorrelatedTruncated || report.CorrelatedTotal != len(exact) || len(report.CorrelatedEvents) != len(exact) {
+			t.Fatalf("total=%d listed=%d truncated=%t, want every event and no truncation", report.CorrelatedTotal, len(report.CorrelatedEvents), report.CorrelatedTruncated)
+		}
+		if report.Scanner != "response_scan" || report.Outcome != explainEventOutcomeBlocked {
+			t.Fatalf("primary = %q/%q, want the block", report.Scanner, report.Outcome)
+		}
+	})
+}
+
+// Deny records that the audit logger writes without action=block or event=blocked.
+// An earlier anomaly must not keep the headline remediation.
+func TestScanExplainEvent_DenyByNameBeatsEarlierAnomaly(t *testing.T) {
+	tests := []struct {
+		name  string
+		event string
+		line  string
+	}{
+		{
+			name:  "kill switch",
+			event: string(audit.EventKillSwitchDeny),
+			line:  `{"time":"2026-07-06T03:00:02Z","event":"kill_switch_deny","request_id":"req-multi","transport":"http","endpoint":"https://api.vendor.example","source":"global","deny_message":"all traffic halted","remediation_hint":"Turn the kill switch off."}`,
+		},
+		{
+			name:  "airlock",
+			event: string(audit.EventAirlockDeny),
+			line:  `{"time":"2026-07-06T03:00:02Z","event":"airlock_deny","request_id":"req-multi","method":"GET","session":"sess-1","tier":"hard","transport":"fetch","reason":"quarantine","remediation_hint":"Release the airlock tier."}`,
+		},
+		{
+			name:  "websocket",
+			event: string(audit.EventWSBlocked),
+			line:  `{"time":"2026-07-06T03:00:02Z","event":"ws_blocked","request_id":"req-multi","scanner":"dlp","reason":"credential pattern","remediation_hint":"Narrow the WebSocket DLP rule."}`,
+		},
+		{
+			name:  "sni mismatch",
+			event: string(audit.EventSNIMismatch),
+			line:  `{"time":"2026-07-06T03:00:02Z","event":"sni_mismatch","request_id":"req-multi","connect_host":"api.vendor.example","category":"mismatch","remediation_hint":"Send a ClientHello whose SNI matches the CONNECT target."}`,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			report := corrScan(t, corrEntropyAnomaly, tt.line).report
+			if report.Event != tt.event || report.Outcome != explainEventOutcomeBlocked {
+				t.Fatalf("primary = event %q outcome %q, want %q blocked", report.Event, report.Outcome, tt.event)
+			}
+			if report.RemediationHint == "" || strings.Contains(report.RemediationHint, "entropy") {
+				t.Fatalf("remediation = %q, want the deny event's hint", report.RemediationHint)
+			}
+			if report.CorrelatedBlocked != 1 || report.MultipleBlocks {
+				t.Fatalf("blocked=%d multiple=%t", report.CorrelatedBlocked, report.MultipleBlocks)
+			}
+			joined := strings.Join(report.Notes, "\n")
+			if strings.Contains(joined, "recorded outcome is unknown") || strings.Contains(joined, "none were blocked") {
+				t.Fatalf("blocking deny still described as unknown:\n%s", joined)
+			}
+		})
+	}
+}
+
+// A lone deny-by-name event keeps the pre-correlation verdict. Selection must
+// not relabel a single-event report.
+func TestScanExplainEvent_ExplicitVerdictBeatsDenyEventName(t *testing.T) {
+	// A recorded non-block verdict must not be promoted because of the event name.
+	allowedSNI := `{"event":"sni_mismatch","request_id":"req-multi","action":"allow","remediation_hint":"ignored"}`
+	report := corrScan(t, allowedSNI, corrResponseBlock).report
+	if report.Event != "response_scan" || report.Outcome != explainEventOutcomeBlocked || report.Scanner != "response_scan" {
+		t.Fatalf("primary = event %q outcome %q scanner %q, want the later response_scan block", report.Event, report.Outcome, report.Scanner)
+	}
+	if report.CorrelatedBlocked != 1 {
+		t.Fatalf("blocked=%d, want only the response_scan line", report.CorrelatedBlocked)
+	}
+}
+
+func TestScanExplainEvent_SingleDenyByNameUnchanged(t *testing.T) {
+	line := `{"event":"kill_switch_deny","request_id":"req-multi","deny_message":"all traffic halted","remediation_hint":"Turn the kill switch off."}` + "\n"
+	lookup, err := scanExplainEvent(strings.NewReader(line), corrReqID)
+	if err != nil || !lookup.found {
+		t.Fatalf("found=%t err=%v", lookup.found, err)
+	}
+	report := lookup.report
+	if report.Event != string(audit.EventKillSwitchDeny) || report.Outcome != "" || len(report.CorrelatedEvents) != 0 || report.CorrelatedTotal != 0 {
+		t.Fatalf("single deny report changed: %+v", report)
+	}
+	if !strings.Contains(strings.Join(report.Notes, "\n"), "recorded outcome is unknown") {
+		t.Fatalf("notes = %v, want the unknown-outcome note", report.Notes)
+	}
 }
 
 // Lookups by non-request ids keep reporting one event and ignore correlation.
