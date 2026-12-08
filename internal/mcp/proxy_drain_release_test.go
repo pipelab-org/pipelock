@@ -501,23 +501,20 @@ func TestRetireMCPWritersBoundedWithWriteQueuedBehindBlockedWrite(t *testing.T) 
 		t.Fatal("write never reached the underlying writer")
 	}
 
+	// The queued write signals once it has passed the first retirement check
+	// and is about to wait for mu, which the blocked write holds. Retirement
+	// happens only after that, so only the check taken under mu can refuse it.
+	passedFirstCheck := make(chan struct{})
+	var once sync.Once
+	sw.admit.Lock()
+	sw.beforeWriteLockForTest = func() { once.Do(func() { close(passedFirstCheck) }) }
+	sw.admit.Unlock()
 	queued := make(chan error, 1)
-	queuedStarted := make(chan struct{})
-	go func() {
-		close(queuedStarted)
-		queued <- sw.WriteMessage([]byte(`{"b":2}`))
-	}()
-	<-queuedStarted
-	// Give the queued write time to reach the writer's locks. A broken
-	// implementation holds the admission lock while it waits, which shows as
-	// a failed TryLock; a correct one never does, so stop after a bounded spin.
-	deadline := time.Now().Add(testwait.Deadline(2 * time.Second))
-	for time.Now().Before(deadline) {
-		if !sw.admit.TryLock() {
-			break
-		}
-		sw.admit.Unlock()
-		runtime.Gosched()
+	go func() { queued <- sw.WriteMessage([]byte(`{"b":2}`)) }()
+	select {
+	case <-passedFirstCheck:
+	case <-time.After(testwait.Deadline(10 * time.Second)):
+		t.Fatal("queued write never passed the first retirement check")
 	}
 
 	retired := make(chan struct{})

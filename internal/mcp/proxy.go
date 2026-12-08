@@ -63,6 +63,9 @@ type syncWriter struct {
 	w                  io.Writer
 	requireFullMessage bool
 	retired            bool
+	// beforeWriteLockForTest, when set, runs after a write passes the first
+	// retirement check and before it waits for mu. Production leaves it nil.
+	beforeWriteLockForTest func()
 }
 
 // errMCPWriterRetired is returned for a write attempted after the proxy call
@@ -82,6 +85,9 @@ var _ transport.MessageWriter = (*syncWriter)(nil)
 func (sw *syncWriter) beginWrite() bool {
 	if sw.isRetired() {
 		return false
+	}
+	if sw.beforeWriteLockForTest != nil {
+		sw.beforeWriteLockForTest()
 	}
 	sw.mu.Lock()
 	if sw.isRetired() {
