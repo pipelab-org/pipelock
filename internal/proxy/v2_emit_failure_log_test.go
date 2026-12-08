@@ -560,7 +560,7 @@ func TestUpstreamClientAbortIsCancellationNotError(t *testing.T) {
 
 			select {
 			case <-connectDone:
-			case <-time.After(5 * time.Second):
+			case <-time.After(testwait.Deadline(5 * time.Second)):
 				t.Fatal("CONNECT handler did not finish")
 			}
 			assertAbortRecordedAsCancellation(t, path)

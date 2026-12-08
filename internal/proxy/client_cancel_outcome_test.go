@@ -18,6 +18,7 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/receipt"
 	"github.com/luckyPipewrench/pipelock/internal/scanner"
 	"github.com/luckyPipewrench/pipelock/internal/shield"
+	"github.com/luckyPipewrench/pipelock/internal/testwait"
 )
 
 type prefixCancelBody struct {
@@ -97,7 +98,7 @@ func TestInterceptCanceledUpstreamOutcome(t *testing.T) {
 				go func() { defer close(done); h.ServeHTTP(w, req) }()
 				select {
 				case <-started:
-				case <-time.After(5 * time.Second):
+				case <-time.After(testwait.Deadline(5 * time.Second)):
 					t.Fatal("upstream did not start")
 				}
 				if clientCancel {
@@ -107,7 +108,7 @@ func TestInterceptCanceledUpstreamOutcome(t *testing.T) {
 				}
 				select {
 				case <-done:
-				case <-time.After(5 * time.Second):
+				case <-time.After(testwait.Deadline(5 * time.Second)):
 					t.Fatal("handler did not finish")
 				}
 				if clientCancel {
@@ -214,7 +215,7 @@ func TestBufferedResponseClientCancelOutcome(t *testing.T) {
 				}()
 				select {
 				case <-started:
-				case <-time.After(5 * time.Second):
+				case <-time.After(testwait.Deadline(5 * time.Second)):
 					t.Fatal("upstream read did not start")
 				}
 				if clientCancel {
@@ -224,7 +225,7 @@ func TestBufferedResponseClientCancelOutcome(t *testing.T) {
 				}
 				select {
 				case <-done:
-				case <-time.After(5 * time.Second):
+				case <-time.After(testwait.Deadline(5 * time.Second)):
 					t.Fatal("handler did not finish")
 				}
 				if clientCancel {
@@ -343,7 +344,7 @@ func TestReverseCanceledResponseOutcome(t *testing.T) {
 				}()
 				select {
 				case <-started:
-				case <-time.After(5 * time.Second):
+				case <-time.After(testwait.Deadline(5 * time.Second)):
 					t.Fatal("upstream did not start")
 				}
 				if clientCancel {
@@ -353,7 +354,7 @@ func TestReverseCanceledResponseOutcome(t *testing.T) {
 				}
 				select {
 				case <-done:
-				case <-time.After(5 * time.Second):
+				case <-time.After(testwait.Deadline(5 * time.Second)):
 					t.Fatal("handler did not finish")
 				}
 				tracker.EmitOnce(rp)
