@@ -360,7 +360,7 @@ func TestScanExplainEvent_CorrelationCap(t *testing.T) {
 		if report.CorrelatedTotal != len(lines) || !report.CorrelatedTruncated || len(report.CorrelatedEvents) != explainEventMaxCorrelated {
 			t.Fatalf("total=%d truncated=%t listed=%d", report.CorrelatedTotal, report.CorrelatedTruncated, len(report.CorrelatedEvents))
 		}
-		if !strings.Contains(strings.Join(report.Notes, "\n"), fmt.Sprintf("only the first %d events are listed, plus any later blocking event", explainEventMaxCorrelated)) {
+		if !strings.Contains(strings.Join(report.Notes, "\n"), fmt.Sprintf("only the first %d events are listed, plus later blocking events up to %d blocks in total", explainEventMaxCorrelated, explainEventMaxCorrelatedBlocks)) {
 			t.Fatalf("truncation not stated in notes: %v", report.Notes)
 		}
 		var buf bytes.Buffer
@@ -515,5 +515,39 @@ func TestScanExplainEvent_OversizedLineAfterMatchStillRefused(t *testing.T) {
 	lookup, err := scanExplainEvent(strings.NewReader(body), corrReqID)
 	if err == nil || lookup.found {
 		t.Fatalf("found=%t err=%v, want oversized-line refusal", lookup.found, err)
+	}
+}
+
+// TestScanExplainEvent_BlockListingBound covers one intercepted tunnel whose
+// inner requests share a request id and are all denied: the listing stays
+// bounded, the first block stays the reported one, and the omission is stated.
+func TestScanExplainEvent_BlockListingBound(t *testing.T) {
+	const blocks = explainEventMaxCorrelatedBlocks + 25
+	lines := make([]string, 0, explainEventMaxCorrelated+blocks)
+	for i := 0; i < explainEventMaxCorrelated; i++ {
+		lines = append(lines, fmt.Sprintf(`{"event":"anomaly","request_id":"req-multi","scanner":"cross_request_entropy","reason":"entropy budget exceeded","n":%d}`, i))
+	}
+	for i := 0; i < blocks; i++ {
+		lines = append(lines, fmt.Sprintf(`{"event":"airlock_deny","request_id":"req-multi","tier":"hard","n":%d}`, i))
+	}
+	report := corrScan(t, lines...).report
+	if report.CorrelatedBlocked != blocks || report.CorrelatedTotal != len(lines) {
+		t.Fatalf("blocked=%d total=%d, want every match counted", report.CorrelatedBlocked, report.CorrelatedTotal)
+	}
+	listedBlocks := 0
+	for _, ev := range report.CorrelatedEvents {
+		if ev.Outcome == explainEventOutcomeBlocked {
+			listedBlocks++
+		}
+	}
+	if listedBlocks != explainEventMaxCorrelatedBlocks || !report.CorrelatedTruncated {
+		t.Fatalf("listed %d blocks truncated=%t, want %d and truncated", listedBlocks, report.CorrelatedTruncated, explainEventMaxCorrelatedBlocks)
+	}
+	if report.Event != "airlock_deny" || report.Outcome != explainEventOutcomeBlocked {
+		t.Fatalf("primary = %q/%q, want the first airlock denial", report.Event, report.Outcome)
+	}
+	want := fmt.Sprintf("%d later blocking events are not listed", blocks-explainEventMaxCorrelatedBlocks)
+	if !strings.Contains(strings.Join(report.Notes, "\n"), want) {
+		t.Fatalf("notes %v do not state %q", report.Notes, want)
 	}
 }

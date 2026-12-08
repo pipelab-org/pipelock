@@ -56,6 +56,12 @@ const (
 	// lists before non-blocking lines are omitted. Counts cover every match.
 	// A blocking event past the bound is still listed.
 	explainEventMaxCorrelated = 50
+
+	// explainEventMaxCorrelatedBlocks bounds how many blocking events are
+	// listed in total. Every inner request of one intercepted tunnel shares the
+	// tunnel's request id, so a long tunnel under a standing denial can log
+	// thousands of blocks under one id. The first block is always listed.
+	explainEventMaxCorrelatedBlocks = 200
 )
 
 var (
@@ -305,8 +311,9 @@ type explainEventCorrelation struct {
 	block        explainEventReport
 	blockSummary explainEventCorrelatedEvent
 
-	events    []explainEventCorrelatedEvent
-	truncated bool
+	events        []explainEventCorrelatedEvent
+	truncated     bool
+	omittedBlocks int
 }
 
 func (c *explainEventCorrelation) add(raw map[string]any, id string, sanitizer explainEventSanitizer) {
@@ -321,9 +328,16 @@ func (c *explainEventCorrelation) add(raw map[string]any, id string, sanitizer e
 	}
 	// Non-blocking lines past the bound are omitted. Blocking lines are kept:
 	// dropping one hides a conflicting outcome and its remediation.
-	if len(c.events) >= explainEventMaxCorrelated && !isBlock {
-		c.truncated = true
-		return
+	if len(c.events) >= explainEventMaxCorrelated {
+		if !isBlock {
+			c.truncated = true
+			return
+		}
+		if c.blocked > explainEventMaxCorrelatedBlocks {
+			c.truncated = true
+			c.omittedBlocks++
+			return
+		}
 	}
 
 	report := buildExplainEventReport(raw, id, explainEventIDRequest, sanitizer)
@@ -409,7 +423,10 @@ func (c *explainEventCorrelation) notes(primarySeq int) []string {
 		notes = append(notes, fmt.Sprintf("%d of %d events sharing this request id were blocked; reporting the first blocking event by log order (sequence %d); the other blocks are listed as related events and may differ in cause and remediation", c.blocked, c.total, primarySeq))
 	}
 	if c.truncated {
-		notes = append(notes, fmt.Sprintf("only the first %d events are listed, plus any later blocking event; counts cover every event", explainEventMaxCorrelated))
+		notes = append(notes, fmt.Sprintf("only the first %d events are listed, plus later blocking events up to %d blocks in total; counts cover every event", explainEventMaxCorrelated, explainEventMaxCorrelatedBlocks))
+	}
+	if c.omittedBlocks > 0 {
+		notes = append(notes, fmt.Sprintf("%d later blocking events are not listed", c.omittedBlocks))
 	}
 	return notes
 }
@@ -930,7 +947,7 @@ func printExplainEventCorrelated(w io.Writer, report explainEventReport) {
 		}
 	}
 	if report.CorrelatedTruncated {
-		_, _ = fmt.Fprintf(w, "   ... listing capped at %d events plus any later blocking event; %d events match in total\n", explainEventMaxCorrelated, report.CorrelatedTotal)
+		_, _ = fmt.Fprintf(w, "   ... listing capped at %d events plus later blocking events up to %d blocks; %d events match in total\n", explainEventMaxCorrelated, explainEventMaxCorrelatedBlocks, report.CorrelatedTotal)
 	}
 }
 
