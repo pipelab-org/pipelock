@@ -692,6 +692,7 @@ type Proxy struct {
 	reloadTailCheck      receipt.TailCheckCache                // evidence shards reload already validated; each reload re-checks only changed bytes
 	receiptEmitterPtr    atomic.Pointer[receipt.Emitter]       // v1 action receipt emitter (nil = disabled)
 	v2EmitterPtr         atomic.Pointer[proxydecision.Emitter] // v2 proxy_decision emitter, dual-emitted with v1 (nil = disabled)
+	v2EmitFailLog        v2EmitFailureLog                      // rate-limits the repeated error line from a latched v2 emitter; reset on reload
 	receiptGroupPtr      atomic.Pointer[receiptGroupRuntime]   // paired per-shard emitters; nil uses the legacy single chain
 	receiptKeyPath       string                                // active signing key path, for reload comparison
 	receiptKeysMu        sync.Mutex                            // guards receiptKeysHeld
@@ -2034,6 +2035,10 @@ const (
 	receiptFailureContentRejected   = "content_rejected"
 	receiptFailureContentChanged    = "content_changed"
 	receiptFailureScanIncomplete    = "scan_incomplete"
+	// receiptFailureEmitterUnhealthy is a v2 refusal because an earlier failure
+	// latched the emitter. The latched cause is classified when it has its own
+	// label, so this one names only a latch whose cause has no other label.
+	receiptFailureEmitterUnhealthy = "emitter_unhealthy"
 )
 
 // receiptFailureClass reduces a receipt emission failure to a fixed label.
@@ -2068,6 +2073,8 @@ func receiptFailureClass(err error) string {
 		return receiptFailureContentChanged
 	case errors.Is(err, scanner.ErrTextDLPIncomplete):
 		return receiptFailureScanIncomplete
+	case errors.Is(err, proxydecision.ErrEmitterUnhealthy):
+		return receiptFailureEmitterUnhealthy
 	case errors.Is(err, errV2ReceiptEmit):
 		return "v2_emit"
 	default:
@@ -2827,6 +2834,9 @@ func (p *Proxy) Reload(cfg *config.Config, sc *scanner.Scanner) bool {
 		p.receiptKeyPath = receiptStage.keyPath
 		receiptStagePublished = true
 	}
+	// The emitter may be a different one now: its first failure must be logged
+	// with its cause, not counted against the previous emitter's latch.
+	p.v2EmitFailLog.reset()
 
 	// Apply enabled CEE components before publishing their config. A stricter
 	// budget therefore cannot briefly run with the old, more permissive limit.

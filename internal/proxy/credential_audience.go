@@ -279,7 +279,7 @@ func (rp *ReverseProxyHandler) emitAllowPathReceipt(cfg *config.Config, opts rec
 			}
 			logFailure := func(err error) {
 				recordV2ReceiptEmitFailure(rp.metrics)
-				logV2EmitFailure(rp.logger, v2Opts, err)
+				logV2EmitFailure(rp.logger, rp.v2EmitFailLog(), v2Opts, err)
 			}
 			if required {
 				return emitRequiredV2(rp.v2EmitterPtr, v2Opts, logFailure)

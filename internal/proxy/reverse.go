@@ -107,6 +107,15 @@ type ReverseProxyHandler struct {
 	responseBodyLimit int
 }
 
+// v2EmitFailLog returns the owning Proxy's v2 emit-failure limiter. Without an
+// owner it is nil, which logs every failure.
+func (rp *ReverseProxyHandler) v2EmitFailLog() *v2EmitFailureLog {
+	if rp == nil || rp.owner == nil {
+		return nil
+	}
+	return &rp.owner.v2EmitFailLog
+}
+
 func (rp *ReverseProxyHandler) responseScanBodyLimit() int {
 	if rp != nil && rp.responseBodyLimit > 0 {
 		return rp.responseBodyLimit
@@ -451,7 +460,7 @@ func (rp *ReverseProxyHandler) emitRequiredReceiptWithEmitter(opts receipt.EmitO
 	} else {
 		v2Err = emitRequiredV2(rp.v2EmitterPtr, opts, func(err error) {
 			recordV2ReceiptEmitFailure(rp.metrics)
-			logV2EmitFailure(rp.logger, opts, err)
+			logV2EmitFailure(rp.logger, rp.v2EmitFailLog(), opts, err)
 		})
 	}
 	if v2Err != nil {
@@ -511,7 +520,7 @@ func (rp *ReverseProxyHandler) emitOutcomeReceiptWithPattern(cfg *config.Config,
 	} else {
 		v2Err = emitV2(rp.v2EmitterPtr, opts, func(err error) {
 			recordV2ReceiptEmitFailure(rp.metrics)
-			logV2EmitFailure(rp.logger, opts, err)
+			logV2EmitFailure(rp.logger, rp.v2EmitFailLog(), opts, err)
 		})
 	}
 	if v2Err != nil {
@@ -546,7 +555,7 @@ func (rp *ReverseProxyHandler) emitReceiptWithEmitter(opts receipt.EmitOpts, e *
 	}
 	_ = emitV2(rp.v2EmitterPtr, opts, func(err error) {
 		recordV2ReceiptEmitFailure(rp.metrics)
-		logV2EmitFailure(rp.logger, opts, err)
+		logV2EmitFailure(rp.logger, rp.v2EmitFailLog(), opts, err)
 	})
 	return nil
 }
@@ -4110,7 +4119,7 @@ func (rp *ReverseProxyHandler) errorHandler(w http.ResponseWriter, r *http.Reque
 	}
 
 	rp.metrics.RecordReverseProxyRequest(r.Method, "502")
-	rp.logger.LogError(actx, err)
+	logRequestFailure(r.Context(), rp.logger, actx, err)
 	w.Header().Set("Content-Type", "application/json")
 	resp := ReverseProxyBlockResponse{
 		Error:   "upstream unavailable",

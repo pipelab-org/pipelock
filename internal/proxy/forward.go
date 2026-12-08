@@ -2996,7 +2996,7 @@ func (p *Proxy) handleForwardHTTP(w http.ResponseWriter, r *http.Request) {
 			outcomeReason = blockedErr.layer
 			return
 		}
-		p.logger.LogError(actx, err)
+		logRequestFailure(r.Context(), p.logger, actx, err)
 		writeHTTPError(w, "forward proxy fetch failed", http.StatusBadGateway)
 		outcomeStatus = strconv.Itoa(http.StatusBadGateway)
 		outcomeReason = "fetch_failed"
@@ -3455,7 +3455,7 @@ func (p *Proxy) handleForwardHTTP(w http.ResponseWriter, r *http.Request) {
 		respBody, readErr := io.ReadAll(io.LimitReader(resp.Body, maxBytes+1))
 		bufferedBudgetTruncated := false
 		if readErr != nil {
-			p.logger.LogError(actx, readErr)
+			logRequestFailure(r.Context(), p.logger, actx, readErr)
 			writeBlockedError(w,
 				blockInfoFor(blockreason.ParseError, responseScanLayer).WithRequestID(requestID),
 				"blocked: response read error", http.StatusForbidden)

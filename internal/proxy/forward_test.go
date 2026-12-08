@@ -5047,6 +5047,15 @@ func TestConnectCEEEntropyNotFed(t *testing.T) {
 func setupForwardProxyWithTLS(t *testing.T, cfgMod func(*config.Config), upstreamRootCAs *x509.CertPool) (string, *x509.CertPool, func()) {
 	t.Helper()
 
+	return setupForwardProxyWithTLSLogger(t, nil, cfgMod, upstreamRootCAs)
+}
+
+// setupForwardProxyWithTLSLogger is setupForwardProxyWithTLS with a caller
+// supplied audit logger, so a test can assert what the intercept path audited.
+// A nil logger keeps the no-op default.
+func setupForwardProxyWithTLSLogger(t *testing.T, logger *audit.Logger, cfgMod func(*config.Config), upstreamRootCAs *x509.CertPool) (string, *x509.CertPool, func()) {
+	t.Helper()
+
 	// Generate a CA for TLS interception.
 	tmpDir := t.TempDir()
 	certPath := filepath.Join(tmpDir, "ca.pem")
@@ -5081,7 +5090,9 @@ func setupForwardProxyWithTLS(t *testing.T, cfgMod func(*config.Config), upstrea
 	cfg.ApplyDefaults()
 	cfg.Internal = savedInternal
 
-	logger := audit.NewNop()
+	if logger == nil {
+		logger = audit.NewNop()
+	}
 	sc := scanner.MustNew(cfg)
 	m := metrics.New()
 	p, pErr := New(cfg, logger, sc, m)

@@ -249,6 +249,11 @@ func (e *Emitter) HealthError() error {
 // ErrEmitterRetired marks an emitter whose chain head was handed to a successor.
 var ErrEmitterRetired = errors.New("proxydecision: emitter retired")
 
+// ErrEmitterUnhealthy marks a refusal because an earlier failure latched the
+// emitter. The latched cause is wrapped alongside it, so callers can tell a
+// repeat of that failure apart from a fresh one.
+var ErrEmitterUnhealthy = errors.New("proxy_decision emitter unhealthy")
+
 // evidenceStamper is this package's capability to record the v2 receipts it
 // builds and signs. It never leaves the package.
 var evidenceStamper = contractreceipt.NewStamper("contract.proxydecision")
@@ -379,7 +384,7 @@ func (e *Emitter) emit(d Decision, durable bool) error {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	if e.healthErr != nil {
-		return fmt.Errorf("proxy_decision emitter unhealthy: %w", e.healthErr)
+		return fmt.Errorf("%w: %w", ErrEmitterUnhealthy, e.healthErr)
 	}
 	if prescanErr != nil {
 		// A content rejection is deterministic for its input and consumes no
