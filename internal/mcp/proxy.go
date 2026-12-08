@@ -143,9 +143,10 @@ func retireMCPWriters(writers ...*syncWriter) {
 		sw.admit.Unlock()
 		barriers[i] = make(chan struct{})
 		go func() {
+			// Taking mu waits for a write already past the retirement check.
 			sw.mu.Lock()
-			sw.mu.Unlock() //nolint:staticcheck // empty critical section is the barrier: it returns once the in-flight write releases the lock
 			close(barriers[i])
+			sw.mu.Unlock()
 		}()
 	}
 	timeout := time.After(logFlushGrace)
