@@ -76,6 +76,27 @@ When `--log` is omitted, the command uses `logging.file` from the config when
 that config writes JSONL audit events to a file. The command is read-only: it
 does not contact the proxy and does not mutate the log.
 
+### Requests with several events
+
+One request often writes several audit events under the same `request_id`, such as an anomaly, a block, and a transport record. The command reads every line with that id and does not stop at the first.
+
+- **Reported event.** The report describes the first blocking event in log order. When no event blocked, it describes the first event in log order, as before. Log order is the only ordering the audit log guarantees, because timestamps can tie or be missing.
+- **More than one block.** The first block is reported, and the report says how many events were blocked (`multiple_blocks`, `correlated_blocked`). The other blocks are listed with their own reason and remediation, since each can have a different cause.
+- **Related events.** When more than one event matches, the text report adds a "Related events" section listing each event's sequence, outcome, event type, scanner, and reason. The reported event is marked with `*`.
+- **Listing bound.** At most 50 events are listed, plus the reported event if it falls later. `correlated_total` and `correlated_blocked` still count every match, and `correlated_truncated` is set when the list is cut short.
+
+A request with a single matching event prints the same report as before. In `--json`, these fields are added only when more than one event matches:
+
+| Field | Meaning |
+|---|---|
+| `correlated_events` | One entry per listed event: `sequence`, `time`, `event`, `outcome` (`unknown` when none was recorded), `scanner`, `reason`, `remediation_hint` (blocked events only), and `primary` on the reported event. |
+| `correlated_total` | Number of events with this `request_id`. |
+| `correlated_blocked` | Number of those events that were blocked. |
+| `correlated_truncated` | `true` when `correlated_events` omits some matching events. |
+| `multiple_blocks` | `true` when more than one matching event was blocked. |
+
+Lookups by `event_id`, `id`, `action_id`, or `defer_id` are unchanged and report a single event. A `request_id` match takes precedence over those fields.
+
 ## `pipelock explain mcp-response`
 
 `pipelock explain mcp-response` reads a JSON-RPC response from standard input and runs the configured response checks without contacting the upstream server. Supply the matching request's A2A method and URL to evaluate A2A response policy, including Agent Card signatures:

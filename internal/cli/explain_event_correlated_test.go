@@ -1,0 +1,421 @@
+// Copyright 2026 Josh Waldrep
+// SPDX-License-Identifier: Apache-2.0
+
+package cli
+
+import (
+	"bytes"
+	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+	"testing"
+
+	"github.com/luckyPipewrench/pipelock/internal/cliutil"
+)
+
+const (
+	corrReqID = "req-multi"
+
+	corrEntropyAnomaly = `{"time":"2026-07-06T01:00:01Z","event":"anomaly","method":"CONNECT","url":"https://api.vendor.example","request_id":"req-multi","scanner":"cross_request_entropy","reason":"entropy budget exceeded","remediation_hint":"Raise the cross-request entropy budget."}`
+	corrTLSAnomaly     = `{"time":"2026-07-06T01:00:02Z","event":"anomaly","method":"CONNECT","url":"https://api.vendor.example","request_id":"req-multi","scanner":"tls_intercept","reason":"certificate pinned upstream"}`
+	corrResponseBlock  = `{"time":"2026-07-06T01:00:03Z","event":"response_scan","method":"GET","url":"https://api.vendor.example","request_id":"req-multi","scanner":"response_scan","action":"block","patterns":["prompt_override"],"remediation_hint":"Review the response_scanning pattern set."}`
+	corrSecondBlock    = `{"time":"2026-07-06T01:00:04Z","event":"blocked","method":"GET","url":"https://api.vendor.example","request_id":"req-multi","scanner":"dlp","reason":"credential pattern","remediation_hint":"Add a narrow DLP exemption."}`
+	corrInterceptHTTP  = `{"time":"2026-07-06T01:00:05Z","event":"intercept_http","method":"GET","url":"https://api.vendor.example","request_id":"req-multi","status_code":403}`
+)
+
+func corrScan(t *testing.T, lines ...string) explainEventLookup {
+	t.Helper()
+	lookup, err := scanExplainEvent(strings.NewReader(strings.Join(lines, "\n")+"\n"), corrReqID)
+	if err != nil {
+		t.Fatalf("scanExplainEvent: %v", err)
+	}
+	if !lookup.found {
+		t.Fatal("expected a match")
+	}
+	return lookup
+}
+
+func corrSequences(events []explainEventCorrelatedEvent) []int {
+	seqs := make([]int, 0, len(events))
+	for _, ev := range events {
+		seqs = append(seqs, ev.Sequence)
+	}
+	return seqs
+}
+
+func TestScanExplainEvent_CorrelatedEvents(t *testing.T) {
+	tests := []struct {
+		name          string
+		lines         []string
+		wantScanner   string
+		wantOutcome   string
+		wantHint      string
+		wantTotal     int
+		wantBlocked   int
+		wantMultiple  bool
+		wantPrimary   int
+		wantNoteParts []string
+	}{
+		{
+			name:          "anomaly then block",
+			lines:         []string{corrEntropyAnomaly, corrTLSAnomaly, corrResponseBlock, corrInterceptHTTP},
+			wantScanner:   "response_scan",
+			wantOutcome:   explainEventOutcomeBlocked,
+			wantHint:      "Review the response_scanning pattern set.",
+			wantTotal:     4,
+			wantBlocked:   1,
+			wantPrimary:   3,
+			wantNoteParts: []string{"reporting the blocking event (sequence 3)"},
+		},
+		{
+			name:          "block then anomaly",
+			lines:         []string{corrResponseBlock, corrEntropyAnomaly, corrTLSAnomaly},
+			wantScanner:   "response_scan",
+			wantOutcome:   explainEventOutcomeBlocked,
+			wantHint:      "Review the response_scanning pattern set.",
+			wantTotal:     3,
+			wantBlocked:   1,
+			wantPrimary:   1,
+			wantNoteParts: []string{"reporting the blocking event (sequence 1)"},
+		},
+		{
+			name:          "two blocks reports the first by log order",
+			lines:         []string{corrEntropyAnomaly, corrResponseBlock, corrSecondBlock, corrInterceptHTTP},
+			wantScanner:   "response_scan",
+			wantOutcome:   explainEventOutcomeBlocked,
+			wantHint:      "Review the response_scanning pattern set.",
+			wantTotal:     4,
+			wantBlocked:   2,
+			wantMultiple:  true,
+			wantPrimary:   2,
+			wantNoteParts: []string{"2 of 4 events", "first blocking event by log order (sequence 2)"},
+		},
+		{
+			name:          "two blocks in reverse order reports the other block",
+			lines:         []string{corrSecondBlock, corrResponseBlock},
+			wantScanner:   "dlp",
+			wantOutcome:   explainEventOutcomeBlocked,
+			wantHint:      "Add a narrow DLP exemption.",
+			wantTotal:     2,
+			wantBlocked:   2,
+			wantMultiple:  true,
+			wantPrimary:   1,
+			wantNoteParts: []string{"first blocking event by log order (sequence 1)"},
+		},
+		{
+			name:          "no block keeps the first event",
+			lines:         []string{corrEntropyAnomaly, corrTLSAnomaly, corrInterceptHTTP},
+			wantScanner:   "cross_request_entropy",
+			wantOutcome:   "",
+			wantHint:      "Raise the cross-request entropy budget.",
+			wantTotal:     3,
+			wantBlocked:   0,
+			wantPrimary:   1,
+			wantNoteParts: []string{"none were blocked; reporting the first by log order"},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			report := corrScan(t, tt.lines...).report
+			if report.Scanner != tt.wantScanner || report.Outcome != tt.wantOutcome || report.RemediationHint != tt.wantHint {
+				t.Fatalf("primary = scanner %q outcome %q hint %q, want %q %q %q",
+					report.Scanner, report.Outcome, report.RemediationHint, tt.wantScanner, tt.wantOutcome, tt.wantHint)
+			}
+			if report.CorrelatedTotal != tt.wantTotal || report.CorrelatedBlocked != tt.wantBlocked || report.MultipleBlocks != tt.wantMultiple {
+				t.Fatalf("total/blocked/multiple = %d/%d/%t, want %d/%d/%t",
+					report.CorrelatedTotal, report.CorrelatedBlocked, report.MultipleBlocks, tt.wantTotal, tt.wantBlocked, tt.wantMultiple)
+			}
+			if report.CorrelatedTruncated {
+				t.Fatal("correlated_truncated set for a short list")
+			}
+			if len(report.CorrelatedEvents) != tt.wantTotal {
+				t.Fatalf("listed %d events, want %d", len(report.CorrelatedEvents), tt.wantTotal)
+			}
+			for i, ev := range report.CorrelatedEvents {
+				if ev.Sequence != i+1 {
+					t.Fatalf("event %d has sequence %d; list must stay in log order", i, ev.Sequence)
+				}
+				if ev.Primary != (ev.Sequence == tt.wantPrimary) {
+					t.Fatalf("event %d primary = %t, want primary sequence %d", ev.Sequence, ev.Primary, tt.wantPrimary)
+				}
+				if ev.Outcome == "" {
+					t.Fatalf("event %d has empty outcome; unknown must be explicit", ev.Sequence)
+				}
+			}
+			joined := strings.Join(report.Notes, "\n")
+			for _, part := range tt.wantNoteParts {
+				if !strings.Contains(joined, part) {
+					t.Fatalf("notes missing %q:\n%s", part, joined)
+				}
+			}
+		})
+	}
+}
+
+// The case that motivated the report: the entropy anomaly came first and used
+// to be reported with an unknown outcome, hiding the later block.
+func TestExplainEventCmd_CorrelatedBlockIsNamedWithRemediation(t *testing.T) {
+	logPath := filepath.Join(t.TempDir(), "audit.log")
+	body := strings.Join([]string{corrEntropyAnomaly, corrTLSAnomaly, corrResponseBlock, corrInterceptHTTP}, "\n") + "\n"
+	if err := os.WriteFile(logPath, []byte(body), 0o600); err != nil {
+		t.Fatalf("write audit log: %v", err)
+	}
+
+	out, err := runExplainCmd(t, "event", corrReqID, "--log", logPath)
+	if err != nil {
+		t.Fatalf("explain event: %v\n%s", err, out)
+	}
+	head, related, ok := strings.Cut(out, "Related events")
+	if !ok {
+		t.Fatalf("output has no Related events section:\n%s", out)
+	}
+	for _, want := range []string{"Event:   response_scan", "Verdict: BLOCKED", "Scanner: response_scan", "Review the response_scanning pattern set."} {
+		if !strings.Contains(head, want) {
+			t.Fatalf("reported event missing %q:\n%s", want, out)
+		}
+	}
+	if strings.Contains(head, "entropy budget") || strings.Contains(head, "Verdict: UNKNOWN") {
+		t.Fatalf("reported event still describes the anomaly:\n%s", out)
+	}
+	for _, want := range []string{
+		"(4 with this id, 1 blocked",
+		"   1. UNKNOWN anomaly scanner=cross_request_entropy why=entropy budget exceeded",
+		"   2. UNKNOWN anomaly scanner=tls_intercept",
+		" * 3. BLOCKED response_scan scanner=response_scan",
+		"   4. UNKNOWN intercept_http",
+	} {
+		if !strings.Contains(related, want) {
+			t.Fatalf("related events missing %q:\n%s", want, related)
+		}
+	}
+
+	jsonOut, err := runExplainCmd(t, "event", corrReqID, "--log", logPath, "--json")
+	if err != nil {
+		t.Fatalf("explain event --json: %v\n%s", err, jsonOut)
+	}
+	var generic map[string]any
+	if err := json.Unmarshal([]byte(jsonOut), &generic); err != nil {
+		t.Fatalf("decode JSON: %v\n%s", err, jsonOut)
+	}
+	for _, key := range []string{"correlated_events", "correlated_total", "correlated_blocked"} {
+		if _, ok := generic[key]; !ok {
+			t.Fatalf("JSON missing %q:\n%s", key, jsonOut)
+		}
+	}
+	for _, key := range []string{"correlated_truncated", "multiple_blocks"} {
+		if _, ok := generic[key]; ok {
+			t.Fatalf("JSON has %q set for one block in four events:\n%s", key, jsonOut)
+		}
+	}
+	if generic["outcome"] != explainEventOutcomeBlocked || generic["scanner"] != "response_scan" {
+		t.Fatalf("JSON primary = outcome %v scanner %v", generic["outcome"], generic["scanner"])
+	}
+}
+
+func TestExplainEventCmd_MultipleBlocksSurfaced(t *testing.T) {
+	logPath := filepath.Join(t.TempDir(), "audit.log")
+	body := strings.Join([]string{corrResponseBlock, corrSecondBlock}, "\n") + "\n"
+	if err := os.WriteFile(logPath, []byte(body), 0o600); err != nil {
+		t.Fatalf("write audit log: %v", err)
+	}
+
+	out, err := runExplainCmd(t, "event", corrReqID, "--log", logPath)
+	if err != nil {
+		t.Fatalf("explain event: %v\n%s", err, out)
+	}
+	for _, want := range []string{
+		"(2 with this id, 2 blocked",
+		" * 1. BLOCKED response_scan",
+		"   2. BLOCKED blocked scanner=dlp why=credential pattern",
+		"remediation: Add a narrow DLP exemption.",
+		"note: 2 of 2 events sharing this request id were blocked",
+	} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("output missing %q:\n%s", want, out)
+		}
+	}
+
+	jsonOut, err := runExplainCmd(t, "event", corrReqID, "--log", logPath, "--json")
+	if err != nil {
+		t.Fatalf("explain event --json: %v", err)
+	}
+	var report explainEventReport
+	if err := json.Unmarshal([]byte(jsonOut), &report); err != nil {
+		t.Fatalf("decode JSON: %v", err)
+	}
+	if !report.MultipleBlocks || report.CorrelatedBlocked != 2 {
+		t.Fatalf("multiple_blocks=%t correlated_blocked=%d, want true/2", report.MultipleBlocks, report.CorrelatedBlocked)
+	}
+	if got := report.CorrelatedEvents[1].RemediationHint; got != "Add a narrow DLP exemption." {
+		t.Fatalf("second block remediation = %q", got)
+	}
+}
+
+// A lone event must print exactly what it printed before correlation existed.
+func TestExplainEventCmd_SingleEventUnchanged(t *testing.T) {
+	dir := t.TempDir()
+	logPath := filepath.Join(dir, "audit.log")
+	line := `{"time":"2026-07-06T01:02:03Z","event":"blocked","method":"GET","url":"https://api.vendor.example/path","request_id":"req-single","scanner":"entropy","reason":"high entropy query param","remediation_hint":"Add a narrow query entropy exemption."}`
+	// Malformed and unrelated lines after the match used to go uncounted.
+	body := line + "\n{not json\n" + `{"event":"allowed","request_id":"other"}` + "\n"
+	if err := os.WriteFile(logPath, []byte(body), 0o600); err != nil {
+		t.Fatalf("write audit log: %v", err)
+	}
+
+	out, err := runExplainCmd(t, "event", "req-single", "--log", logPath)
+	if err != nil {
+		t.Fatalf("explain event: %v\n%s", err, out)
+	}
+	want := strings.Join([]string{
+		"Pipelock Explain Event",
+		"======================",
+		"ID:      req-single (request_id)",
+		"Config:  (built-in defaults)",
+		"Log:     " + logPath,
+		"Time:    2026-07-06T01:02:03Z",
+		"Event:   blocked",
+		"Verdict: BLOCKED",
+		"Method:  GET",
+		"Target:  https://api.vendor.example",
+		"View:    path",
+		"Scanner: entropy",
+		"Layer:   entropy",
+		"Why:     high entropy query param",
+		"",
+		"Remediation:",
+		"  Add a narrow query entropy exemption.",
+		"",
+	}, "\n")
+	if out != want {
+		t.Fatalf("single-event text changed.\n got:\n%s\nwant:\n%s", out, want)
+	}
+
+	jsonOut, err := runExplainCmd(t, "event", "req-single", "--log", logPath, "--json")
+	if err != nil {
+		t.Fatalf("explain event --json: %v", err)
+	}
+	// Captured from the report before correlation existed.
+	wantJSON := fmt.Sprintf(`{
+  "id": "req-single",
+  "matched_field": "request_id",
+  "config_file": "(built-in defaults)",
+  "audit_log": %q,
+  "version": %q,
+  "time": "2026-07-06T01:02:03Z",
+  "event": "blocked",
+  "outcome": "blocked",
+  "method": "GET",
+  "target": "https://api.vendor.example",
+  "target_view": "path",
+  "scanner": "entropy",
+  "layer": "entropy",
+  "reason": "high entropy query param",
+  "remediation_hint": "Add a narrow query entropy exemption."
+}
+`, logPath, cliutil.Version)
+	if jsonOut != wantJSON {
+		t.Fatalf("single-event JSON changed.\n got:\n%s\nwant:\n%s", jsonOut, wantJSON)
+	}
+}
+
+func TestScanExplainEvent_MalformedLineCountThroughLastMatch(t *testing.T) {
+	tests := []struct {
+		name        string
+		body        string
+		wantSkipped int
+	}{
+		{"single match ignores later malformed lines", corrResponseBlock + "\n{bad\n", 0},
+		{"malformed before match is counted", "{bad\n" + corrResponseBlock + "\n{bad\n", 1},
+		{"malformed between matches is counted", corrEntropyAnomaly + "\n{bad\n" + corrResponseBlock + "\n{bad\n", 1},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			lookup, err := scanExplainEvent(strings.NewReader(tt.body), corrReqID)
+			if err != nil || !lookup.found {
+				t.Fatalf("found=%t err=%v", lookup.found, err)
+			}
+			if lookup.skippedLines != tt.wantSkipped {
+				t.Fatalf("skippedLines = %d, want %d", lookup.skippedLines, tt.wantSkipped)
+			}
+		})
+	}
+}
+
+func TestScanExplainEvent_CorrelationCap(t *testing.T) {
+	anomaly := func(i int) string {
+		return fmt.Sprintf(`{"time":"2026-07-06T02:00:%02dZ","event":"anomaly","request_id":"req-multi","scanner":"cross_request_entropy","reason":"entropy budget exceeded"}`, i%60)
+	}
+	extra := 10
+	lines := make([]string, 0, explainEventMaxCorrelated+extra+2)
+	for i := 0; i < explainEventMaxCorrelated+extra; i++ {
+		lines = append(lines, anomaly(i))
+	}
+
+	t.Run("no block truncates the listing and keeps counts", func(t *testing.T) {
+		report := corrScan(t, lines...).report
+		if report.CorrelatedTotal != len(lines) || !report.CorrelatedTruncated || len(report.CorrelatedEvents) != explainEventMaxCorrelated {
+			t.Fatalf("total=%d truncated=%t listed=%d", report.CorrelatedTotal, report.CorrelatedTruncated, len(report.CorrelatedEvents))
+		}
+		if !strings.Contains(strings.Join(report.Notes, "\n"), fmt.Sprintf("only the first %d of %d events are listed", explainEventMaxCorrelated, len(lines))) {
+			t.Fatalf("truncation not stated in notes: %v", report.Notes)
+		}
+		var buf bytes.Buffer
+		printExplainEventReport(&buf, report)
+		if !strings.Contains(buf.String(), "listing capped at") {
+			t.Fatalf("text output does not say the list was capped:\n%s", buf.String())
+		}
+	})
+
+	t.Run("blocks past the bound are counted and the first stays listed", func(t *testing.T) {
+		all := append(append([]string(nil), lines...), corrResponseBlock, corrSecondBlock)
+		report := corrScan(t, all...).report
+		if report.Outcome != explainEventOutcomeBlocked || report.Scanner != "response_scan" {
+			t.Fatalf("primary = %q/%q, want the first block", report.Outcome, report.Scanner)
+		}
+		if report.CorrelatedBlocked != 2 || !report.MultipleBlocks || !report.CorrelatedTruncated {
+			t.Fatalf("blocked=%d multiple=%t truncated=%t", report.CorrelatedBlocked, report.MultipleBlocks, report.CorrelatedTruncated)
+		}
+		if len(report.CorrelatedEvents) != explainEventMaxCorrelated+1 {
+			t.Fatalf("listed %d events, want bound plus the primary", len(report.CorrelatedEvents))
+		}
+		last := report.CorrelatedEvents[len(report.CorrelatedEvents)-1]
+		if !last.Primary || last.Sequence != len(lines)+1 || last.Outcome != explainEventOutcomeBlocked {
+			t.Fatalf("last listed = %+v, want the primary block at sequence %d", last, len(lines)+1)
+		}
+		seqs := corrSequences(report.CorrelatedEvents)
+		if !sort.IntsAreSorted(seqs) {
+			t.Fatalf("sequences not in log order: %v", seqs)
+		}
+	})
+}
+
+// Lookups by non-request ids keep reporting one event and ignore correlation.
+func TestScanExplainEvent_FallbackIDsUnchanged(t *testing.T) {
+	body := strings.Join([]string{
+		`{"event":"blocked","event_id":"evt-1","scanner":"dlp","reason":"first"}`,
+		`{"event":"blocked","event_id":"evt-1","scanner":"dlp","reason":"second"}`,
+		"",
+	}, "\n")
+	lookup, err := scanExplainEvent(strings.NewReader(body), "evt-1")
+	if err != nil || !lookup.found {
+		t.Fatalf("found=%t err=%v", lookup.found, err)
+	}
+	r := lookup.report
+	if r.MatchedField != explainEventIDEvent || r.Reason != "first" {
+		t.Fatalf("report = %+v, want the first event_id match", r)
+	}
+	if len(r.CorrelatedEvents) != 0 || r.CorrelatedTotal != 0 || r.MultipleBlocks {
+		t.Fatalf("fallback lookup gained correlation fields: %+v", r)
+	}
+}
+
+func TestScanExplainEvent_OversizedLineAfterMatchStillRefused(t *testing.T) {
+	body := corrResponseBlock + "\n" + strings.Repeat("x", 1<<20+1) + "\n"
+	lookup, err := scanExplainEvent(strings.NewReader(body), corrReqID)
+	if err == nil || lookup.found {
+		t.Fatalf("found=%t err=%v, want oversized-line refusal", lookup.found, err)
+	}
+}
