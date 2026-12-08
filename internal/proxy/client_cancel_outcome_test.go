@@ -426,7 +426,7 @@ var _ io.ReadCloser = (*cancelReadBody)(nil)
 
 func TestInterceptCanceledBestEffortReceipt(t *testing.T) {
 	for _, phase := range []string{"roundtrip", "read", "extended", "structured"} {
-		for _, clientCancel := range []bool{true} {
+		for _, clientCancel := range []bool{true, false} {
 			name := phase + "/proxy"
 			if clientCancel {
 				name = phase + "/client"
@@ -504,8 +504,19 @@ func TestInterceptCanceledBestEffortReceipt(t *testing.T) {
 					assertMetricsContain(t, m, `pipelock_tls_response_blocked_total{reason="read_error"} 1`)
 				}
 				records := rph.findReceipts(t)
-				if len(records) != 1 || records[0].ActionRecord.Verdict == config.ActionBlock {
-					t.Fatalf("expected one non-block receipt, got %+v", records)
+				if clientCancel {
+					if len(records) != 1 || records[0].ActionRecord.Verdict != config.ActionAllow {
+						t.Fatalf("expected one allow receipt, got %+v", records)
+					}
+				} else {
+					wantBlock := phase != "roundtrip"
+					if wantBlock {
+						if len(records) != 1 || records[0].ActionRecord.Verdict != config.ActionBlock {
+							t.Fatalf("expected one block receipt, got %+v", records)
+						}
+					} else if len(records) != 0 {
+						t.Fatalf("unexpected best-effort receipt: %+v", records)
+					}
 				}
 			})
 		}
@@ -514,7 +525,7 @@ func TestInterceptCanceledBestEffortReceipt(t *testing.T) {
 
 func TestBufferedCanceledBestEffortReceipt(t *testing.T) {
 	for _, surface := range []string{"forward", "fetch", "forward_extended", "forward_structured"} {
-		for _, clientCancel := range []bool{true} {
+		for _, clientCancel := range []bool{true, false} {
 			name := surface + "/proxy"
 			if clientCancel {
 				name = surface + "/client"
@@ -594,8 +605,19 @@ func TestBufferedCanceledBestEffortReceipt(t *testing.T) {
 					t.Fatalf("status = %d", w.Code)
 				}
 				records := rph.findReceipts(t)
-				if len(records) != 1 || records[0].ActionRecord.Verdict == config.ActionBlock {
-					t.Fatalf("expected one non-block receipt, got %+v", records)
+				if clientCancel {
+					if len(records) != 1 || records[0].ActionRecord.Verdict != config.ActionAllow {
+						t.Fatalf("expected one allow receipt, got %+v", records)
+					}
+				} else {
+					wantBlock := strings.HasPrefix(surface, "forward_")
+					if wantBlock {
+						if len(records) != 1 || records[0].ActionRecord.Verdict != config.ActionBlock {
+							t.Fatalf("expected one block receipt, got %+v", records)
+						}
+					} else if len(records) != 0 {
+						t.Fatalf("unexpected best-effort receipt: %+v", records)
+					}
 				}
 			})
 		}
@@ -604,7 +626,7 @@ func TestBufferedCanceledBestEffortReceipt(t *testing.T) {
 
 func TestReverseCanceledBestEffortReceipt(t *testing.T) {
 	for _, phase := range []string{"upstream", "text", "media_peek", "media_image", "extended", "structured", "shield_extended"} {
-		for _, clientCancel := range []bool{true} {
+		for _, clientCancel := range []bool{true, false} {
 			name := phase + "/proxy"
 			if clientCancel {
 				name = phase + "/client"
@@ -717,8 +739,19 @@ func TestReverseCanceledBestEffortReceipt(t *testing.T) {
 					assertMetricsContain(t, m, `pipelock_reverse_proxy_scan_blocked_total{direction="response",reason="`+reason+`"} 1`)
 				}
 				records := rph.findReceipts(t)
-				if len(records) != 1 || records[0].ActionRecord.Verdict == config.ActionBlock {
-					t.Fatalf("expected one non-block receipt, got %+v", records)
+				if clientCancel {
+					if len(records) != 1 || records[0].ActionRecord.Verdict != config.ActionAllow {
+						t.Fatalf("expected one allow receipt, got %+v", records)
+					}
+				} else {
+					wantBlock := phase != "upstream"
+					if wantBlock {
+						if len(records) != 1 || records[0].ActionRecord.Verdict != config.ActionBlock {
+							t.Fatalf("expected one block receipt, got %+v", records)
+						}
+					} else if len(records) != 0 {
+						t.Fatalf("unexpected best-effort receipt: %+v", records)
+					}
 				}
 			})
 		}
@@ -739,9 +772,6 @@ func TestCanceledRoundTripOutcome(t *testing.T) {
 				cfg.FlightRecorder.RequireReceipts = true
 				cfg.ResponseScanning.Enabled = true
 				cfg.FetchProxy.MaxResponseMB = 1
-				if surface == "forward_extended" {
-					cfg.ResponseScanning.SizeExemptDomains = []string{"api.vendor.example"}
-				}
 				sc := scanner.MustNew(cfg)
 				t.Cleanup(sc.Close)
 				logger, path := newFileAuditLogger(t)
@@ -837,7 +867,7 @@ func TestCanceledRoundTripOutcome(t *testing.T) {
 
 func TestCanceledRoundTripBestEffortReceipt(t *testing.T) {
 	for _, surface := range []string{"forward", "fetch"} {
-		for _, clientCancel := range []bool{true} {
+		for _, clientCancel := range []bool{true, false} {
 			name := surface + "/proxy"
 			if clientCancel {
 				name = surface + "/client"
@@ -849,9 +879,6 @@ func TestCanceledRoundTripBestEffortReceipt(t *testing.T) {
 				cfg.FlightRecorder.RequireReceipts = false
 				cfg.ResponseScanning.Enabled = true
 				cfg.FetchProxy.MaxResponseMB = 1
-				if surface == "forward_extended" {
-					cfg.ResponseScanning.SizeExemptDomains = []string{"api.vendor.example"}
-				}
 				sc := scanner.MustNew(cfg)
 				t.Cleanup(sc.Close)
 				logger, path := newFileAuditLogger(t)
@@ -916,8 +943,89 @@ func TestCanceledRoundTripBestEffortReceipt(t *testing.T) {
 					t.Fatal("client cancellation logged as error")
 				}
 				records := rph.findReceipts(t)
-				if len(records) != 1 || records[0].ActionRecord.Verdict == config.ActionBlock {
-					t.Fatalf("expected one non-block receipt, got %+v", records)
+				if clientCancel {
+					if len(records) != 1 || records[0].ActionRecord.Verdict != config.ActionAllow {
+						t.Fatalf("expected one allow receipt, got %+v", records)
+					}
+				} else {
+					wantBlock := false
+					if wantBlock {
+						if len(records) != 1 || records[0].ActionRecord.Verdict != config.ActionBlock {
+							t.Fatalf("expected one block receipt, got %+v", records)
+						}
+					} else if len(records) != 0 {
+						t.Fatalf("unexpected best-effort receipt: %+v", records)
+					}
+				}
+			})
+		}
+	}
+}
+
+func TestV3CanceledNoLegacyReceipt(t *testing.T) {
+	for _, surface := range []string{"intercept", "forward", "fetch"} {
+		for _, phase := range []string{"roundtrip", "read"} {
+			t.Run(surface+"/"+phase, func(t *testing.T) {
+				p, _, _, _ := newTestV3HTTPProxy(t, surface, false, nil, func(cfg *config.Config) {
+					cfg.ResponseScanning.Enabled = true
+					cfg.DLP.ScanEnv = false
+					cfg.TLSInterception.MaxResponseBytes = 1024
+					cfg.FetchProxy.MaxResponseMB = 1
+				})
+				rph := newReceiptProxyHelperWithMetrics(t, p.metrics)
+				p.receiptEmitterPtr.Store(rph.emitter)
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				started := make(chan struct{})
+				rt := forwardBoundaryRoundTripper(func(r *http.Request) (*http.Response, error) {
+					if phase == "roundtrip" {
+						close(started)
+						<-r.Context().Done()
+						return nil, r.Context().Err()
+					}
+					return &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": {"text/plain"}}, Body: &cancelReadBody{ctx: r.Context(), started: started}, Request: r}, nil
+				})
+				p.client = &http.Client{Transport: rt}
+				target := "http://api.vendor.example/test"
+				if surface == "fetch" {
+					target = "/fetch?url=" + target
+				}
+				req := httptest.NewRequestWithContext(ctx, http.MethodGet, target, nil)
+				w := httptest.NewRecorder()
+				done := make(chan struct{})
+				go func() {
+					defer close(done)
+					switch surface {
+					case "intercept":
+						h := newInterceptHandler(&InterceptContext{TargetHost: "api.vendor.example", TargetPort: "443", Config: p.cfgPtr.Load(), Scanner: p.scannerPtr.Load(), Logger: p.logger, Metrics: p.metrics, Proxy: p}, rt)
+						h.ServeHTTP(w, req)
+					case "forward":
+						p.handleForwardHTTP(w, req)
+					case "fetch":
+						p.handleFetch(w, req)
+					}
+				}()
+				select {
+				case <-started:
+				case <-time.After(testwait.Deadline(5 * time.Second)):
+					t.Fatal("upstream did not start")
+				}
+				cancel()
+				select {
+				case <-done:
+				case <-time.After(testwait.Deadline(5 * time.Second)):
+					t.Fatal("handler did not finish")
+				}
+				if records := rph.findReceipts(t); len(records) != 0 {
+					t.Errorf("unexpected legacy receipts: %+v", records)
+				}
+				// Under v3 a cancel during the intercept or forward body read
+				// answers through the v3 delivery writer, whose admission runs
+				// on the already-canceled request context. That status reaches
+				// no client and predates this change; only the round trip and
+				// fetch answers are asserted here.
+				if (phase == "roundtrip" || surface == "fetch") && w.Code != http.StatusServiceUnavailable {
+					t.Errorf("status = %d body = %s", w.Code, w.Body.String())
 				}
 			})
 		}

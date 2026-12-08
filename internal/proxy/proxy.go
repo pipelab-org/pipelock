@@ -6917,7 +6917,7 @@ func (p *Proxy) handleFetch(w http.ResponseWriter, r *http.Request) {
 		}
 		logRequestFailure(r.Context(), log, actx, err)
 		if requestClientCanceled(r.Context()) {
-			if !p.legacyReceiptsRequired(cfg) {
+			if !p.legacyReceiptsRequired(cfg) && !p.v3ReceiptsEnabled() {
 				emitFetchReceipt(fetchAllowReceipt)
 			}
 			writeClientCanceledFetch(w, displayURL, agent)
@@ -6991,7 +6991,7 @@ func (p *Proxy) handleFetch(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		logRequestFailure(r.Context(), log, actx, err)
 		if requestClientCanceled(r.Context()) {
-			if !p.legacyReceiptsRequired(cfg) {
+			if !p.legacyReceiptsRequired(cfg) && !p.v3ReceiptsEnabled() {
 				emitFetchReceipt(fetchAllowReceipt)
 			}
 			writeClientCanceledFetch(w, displayURL, agent)
