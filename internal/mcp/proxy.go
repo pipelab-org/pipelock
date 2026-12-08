@@ -17,7 +17,6 @@ import (
 	"sort"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/luckyPipewrench/pipelock/internal/ael"
@@ -56,13 +55,14 @@ func newMCPClientWriter(out io.Writer, opts MCPProxyOpts) *syncWriter {
 // syncWriter wraps an io.Writer with a mutex to make concurrent writes safe.
 // Used in RunProxy where multiple goroutines write to clientOut and logW.
 type syncWriter struct {
+	// admit guards retired. mu is held only across the caller write, which may
+	// block. The two locks stay split so retirement can publish the flag
+	// while a write is blocked inside the caller's writer.
+	admit              sync.Mutex
 	mu                 sync.Mutex
 	w                  io.Writer
 	requireFullMessage bool
-	// retired is set once the owning proxy call has returned. It is read under
-	// mu, so a goroutine that outlives the call cannot start a write to the
-	// caller's writer afterwards.
-	retired atomic.Bool
+	retired            bool
 }
 
 // errMCPWriterRetired is returned for a write attempted after the proxy call
@@ -72,12 +72,23 @@ var errMCPWriterRetired = errors.New("MCP output closed: proxy call returned")
 // Compile-time assertion: syncWriter implements transport.MessageWriter.
 var _ transport.MessageWriter = (*syncWriter)(nil)
 
-func (sw *syncWriter) Write(p []byte) (int, error) {
+// beginWrite reports whether this write may touch the caller's writer.
+// On success the caller holds mu and must unlock it.
+func (sw *syncWriter) beginWrite() bool {
+	sw.admit.Lock()
+	defer sw.admit.Unlock()
+	if sw.retired {
+		return false
+	}
 	sw.mu.Lock()
-	defer sw.mu.Unlock()
-	if sw.retired.Load() {
+	return true
+}
+
+func (sw *syncWriter) Write(p []byte) (int, error) {
+	if !sw.beginWrite() {
 		return 0, errMCPWriterRetired
 	}
+	defer sw.mu.Unlock()
 	return sw.w.Write(p)
 }
 
@@ -85,11 +96,10 @@ func (sw *syncWriter) Write(p []byte) (int, error) {
 // Write call under the mutex, preventing interleaving between concurrent
 // goroutines (e.g., the blocked request drainer and ForwardScanned).
 func (sw *syncWriter) WriteMessage(msg []byte) error {
-	sw.mu.Lock()
-	defer sw.mu.Unlock()
-	if sw.retired.Load() {
+	if !sw.beginWrite() {
 		return errMCPWriterRetired
 	}
+	defer sw.mu.Unlock()
 	if len(msg) > transport.MaxLineSize {
 		return fmt.Errorf("message too large: %d bytes", len(msg))
 	}
@@ -115,7 +125,9 @@ func (sw *syncWriter) WriteMessage(msg []byte) error {
 func retireMCPWriters(writers ...*syncWriter) {
 	barriers := make([]chan struct{}, len(writers))
 	for i, sw := range writers {
-		sw.retired.Store(true)
+		sw.admit.Lock()
+		sw.retired = true
+		sw.admit.Unlock()
 		barriers[i] = make(chan struct{})
 		go func() {
 			sw.mu.Lock()
@@ -134,25 +146,68 @@ func retireMCPWriters(writers ...*syncWriter) {
 }
 
 // retirableReader hides client input from the input goroutine once the proxy
-// call that owns it has returned. RunProxy cannot stop a goroutine blocked in
+// call that owns it is leaving. RunProxy cannot stop a goroutine blocked in
 // an arbitrary io.Reader that is not an io.Closer, so that goroutine can
 // outlive the call. When its Read finally returns, the data is discarded and
-// the goroutine sees EOF, so it cannot track requests, emit receipts or hand a
-// refusal to the output drainer for state the caller has already released.
+// the goroutine sees EOF.
+//
+// That is not enough on its own. The stdio framer buffers a whole Read, then
+// yields one line at a time. retirableStdioReader is the check the framer
+// actually passes through, so a line already sitting in that buffer is not
+// scanned, tracked, forwarded, or answered after the gate closes.
 type retirableReader struct {
+	mu      sync.Mutex
 	r       io.Reader
-	retired atomic.Bool
+	retired bool
+}
+
+func (g *retirableReader) retire() {
+	g.mu.Lock()
+	g.retired = true
+	g.mu.Unlock()
+}
+
+func (g *retirableReader) closed() bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.retired
 }
 
 func (g *retirableReader) Read(p []byte) (int, error) {
-	if g.retired.Load() {
+	if g.closed() {
 		return 0, io.EOF
 	}
 	n, err := g.r.Read(p)
-	if g.retired.Load() {
+	if g.closed() {
 		return 0, io.EOF
 	}
 	return n, err
+}
+
+// retirableStdioReader is the message view of a retirableReader. Closing the
+// gate discards every line not yet returned, including lines the framer
+// already pulled into its buffer.
+type retirableStdioReader struct {
+	gate  *retirableReader
+	inner *transport.StdioReader
+}
+
+func newRetirableStdioReader(gate *retirableReader) *retirableStdioReader {
+	return &retirableStdioReader{gate: gate, inner: transport.NewStdioReader(gate)}
+}
+
+func (s *retirableStdioReader) ReadMessage() ([]byte, error) {
+	if s.gate.closed() {
+		return nil, io.EOF
+	}
+	msg, err := s.inner.ReadMessage()
+	if err != nil {
+		return nil, err
+	}
+	if s.gate.closed() {
+		return nil, io.EOF
+	}
+	return msg, nil
 }
 
 // drainStderr waits for the wrapped process's stderr copier without allowing
@@ -2216,10 +2271,13 @@ func RunProxy(ctx context.Context, clientIn io.Reader, clientOut io.Writer, logW
 	// (input scanner + response scanner + child stderr).
 	safeClientOut := newMCPClientWriter(clientOut, opts)
 	safeLogW := &syncWriter{w: logW}
-	// Runs after every other deferred step. A client-input goroutine blocked in
-	// a reader RunProxy cannot interrupt may outlive this call, and the output
-	// and log writers belong to the caller.
+	// The intake gate is armed after session settlement and the other
+	// shutdown defers, immediately before the writers are retired. Arming it
+	// earlier drops refusals and receipt settlement for requests that were
+	// already blocked while this call is still on the stack.
+	inputGate := &retirableReader{r: clientIn}
 	defer retireMCPWriters(safeClientOut, safeLogW)
+	defer func() { inputGate.retire() }()
 
 	// Restrict child process environment to safe variables only.
 	// Prevents leaking secrets from the proxy's environment to the MCP server.
@@ -2533,28 +2591,26 @@ func RunProxy(ctx context.Context, clientIn io.Reader, clientOut io.Writer, logW
 	// Forward client input to server stdin (with optional input scanning).
 	//
 	// A goroutine blocked reading clientIn cannot be stopped from here unless
-	// clientIn is an io.Closer. When RunProxy gives up on the drain (below) a
-	// non-closable reader leaves it running after return; it is not killed, but
-	// the gate makes it harmless: once RunProxy returns, whatever its pending
-	// Read delivers is dropped as EOF, so it neither scans nor tracks nor
-	// answers another request, and the retired writers reject anything it
-	// already had in flight.
-	inputGate := &retirableReader{r: clientIn}
-	defer func() { inputGate.retired.Store(true) }()
+	// clientIn is an io.Closer. When the drain gives up, that goroutine can
+	// outlive this call. The gate closes as this call leaves: a Read still
+	// blocked underneath the framer comes back as EOF, and any line the framer
+	// already buffered is dropped before it is scanned or answered. Writers
+	// are retired immediately after that, so an in-flight write that already
+	// passed the retirement check is the last one that can reach the caller.
 	inputDone := make(chan struct{})
 	go func() {
 		defer close(inputDone)
 		defer inputOpts.closeStdioInput()
 		inputCfg := opts.inputCfg()
 		if inputCfg != nil && inputCfg.Enabled {
-			clientReader := transport.NewStdioReader(inputGate)
+			clientReader := newRetirableStdioReader(inputGate)
 			serverWriter := transport.NewStdioWriter(serverIn)
 			ForwardScannedInput(clientReader, serverWriter, safeLogW, inputCfg.Action, inputCfg.OnParseError, blockedCh, bindingCfg, tracker, inputOpts)
 		} else if opts.policyCfg() != nil || bindingCfg != nil || opts.chainMatcher() != nil {
 			// Policy checking, session binding, or chain detection enabled but content scanning disabled.
 			// Route through ForwardScannedInput with pass-through content scanning.
 			// Use onParseError="block" (fail-closed) so malformed JSON can't bypass policy.
-			clientReader := transport.NewStdioReader(inputGate)
+			clientReader := newRetirableStdioReader(inputGate)
 			serverWriter := transport.NewStdioWriter(serverIn)
 			disabledInputOpts := inputOpts
 			disabledInputOpts.stdioInputScanDisabled = true
@@ -2563,7 +2619,7 @@ func RunProxy(ctx context.Context, clientIn io.Reader, clientOut io.Writer, logW
 			// No content scanning, but still route through ForwardScannedInput
 			// so request IDs are tracked for confused deputy protection.
 			// ActionWarn = pass-through, ActionBlock on parse error = fail-closed.
-			clientReader := transport.NewStdioReader(inputGate)
+			clientReader := newRetirableStdioReader(inputGate)
 			serverWriter := transport.NewStdioWriter(serverIn)
 			noScanOpts := inputOpts
 			noScanOpts.PolicyCfg = nil
@@ -2581,9 +2637,10 @@ func RunProxy(ctx context.Context, clientIn io.Reader, clientOut io.Writer, logW
 	go func() {
 		defer close(blockedDone)
 		for blocked := range blockedCh {
-			if inputGate.retired.Load() {
-				// RunProxy has returned; keep draining so the input goroutine
-				// is never blocked on the channel, but answer nothing.
+			if inputGate.closed() {
+				// The call is leaving. Keep pulling so the input goroutine
+				// cannot block on this channel, and do not answer: settlement
+				// has already run.
 				continue
 			}
 			if blocked.IsNotification {

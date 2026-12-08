@@ -354,6 +354,39 @@ func TestRunProxyWithSandbox_DrainTimeoutReleasesBlockedWriteWithoutReceipts(t *
 	}
 }
 
+// TestRetirableStdioReaderDropsBufferedLinesAfterRetire is the bufio hole the
+// byte-level gate does not close. One Read fills the framer with two lines.
+// After the gate shuts, the second line must not be returned.
+func TestRetirableStdioReaderDropsBufferedLinesAfterRetire(t *testing.T) {
+	body := "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}\n{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"pong\"}\n"
+	gate := &retirableReader{r: strings.NewReader(body)}
+	reader := newRetirableStdioReader(gate)
+
+	first, err := reader.ReadMessage()
+	if err != nil {
+		t.Fatalf("first message: %v", err)
+	}
+	if !bytes.Contains(first, []byte("ping")) {
+		t.Fatalf("first message = %q", first)
+	}
+	// The framer has already buffered the second line. Prove that, then shut
+	// the gate: a raw stdio reader would still yield it.
+	raw := transport.NewStdioReader(strings.NewReader(body))
+	if _, err := raw.ReadMessage(); err != nil {
+		t.Fatalf("raw first message: %v", err)
+	}
+	secondRaw, err := raw.ReadMessage()
+	if err != nil || !bytes.Contains(secondRaw, []byte("pong")) {
+		t.Fatalf("raw reader did not buffer the second line (%q, %v); the regression would not be tested", secondRaw, err)
+	}
+
+	gate.retire()
+	second, err := reader.ReadMessage()
+	if len(second) != 0 || !errors.Is(err, io.EOF) {
+		t.Fatalf("buffered message after retire = (%q, %v), want EOF", second, err)
+	}
+}
+
 func TestRetirableReaderDropsDataAfterRetire(t *testing.T) {
 	in := newStuckInputReader("")
 	t.Cleanup(func() { close(in.feed) })
@@ -374,7 +407,7 @@ func TestRetirableReaderDropsDataAfterRetire(t *testing.T) {
 	case <-time.After(testwait.Deadline(10 * time.Second)):
 		t.Fatal("read never reached the underlying reader")
 	}
-	gate.retired.Store(true)
+	gate.retire()
 	in.feed <- []byte("late request\n")
 	select {
 	case r := <-got:

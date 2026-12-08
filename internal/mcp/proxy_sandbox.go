@@ -134,10 +134,11 @@ func runProxyWithSandbox(ctx context.Context, sandboxCmd *exec.Cmd, start func()
 
 	safeClientOut := newMCPClientWriter(clientOut, opts)
 	safeLogW := &syncWriter{w: logW}
-	// Runs after every other deferred step: a client-input goroutine blocked in
-	// a reader this call cannot interrupt may outlive it, and both writers
-	// belong to the caller.
+	// Same arming order as RunProxy: settlement and the other shutdown defers
+	// still see live intake, then the gate closes, then the writers retire.
+	inputGate := &retirableReader{r: clientIn}
 	defer retireMCPWriters(safeClientOut, safeLogW)
+	defer func() { inputGate.retire() }()
 
 	serverIn, err := sandboxCmd.StdinPipe()
 	if err != nil {
@@ -310,15 +311,14 @@ func runProxyWithSandbox(ctx context.Context, sandboxCmd *exec.Cmd, start func()
 	inputOpts.onLocalV3ReplyFailure = reportReplyFailure
 	inputOpts.stdioInputScanDisabled = inputCfg == nil || !inputCfg.Enabled
 
-	// See RunProxy: a goroutine blocked reading a non-closable clientIn cannot
-	// be stopped, so once this call returns its Read result is dropped as EOF.
-	inputGate := &retirableReader{r: clientIn}
-	defer func() { inputGate.retired.Store(true) }()
+	// See RunProxy: a blocked non-closable clientIn can outlive this call.
+	// The message gate drops lines already buffered by the framer once the
+	// call is leaving, instead of only the next Read.
 	inputDone := make(chan struct{})
 	go func() {
 		defer close(inputDone)
 		defer inputOpts.closeStdioInput()
-		clientReader := transport.NewStdioReader(inputGate)
+		clientReader := newRetirableStdioReader(inputGate)
 		serverWriter := transport.NewStdioWriter(serverIn)
 		ForwardScannedInput(clientReader, serverWriter, safeLogW,
 			inputAction, inputOnParseError, blockedCh,
@@ -329,7 +329,8 @@ func runProxyWithSandbox(ctx context.Context, sandboxCmd *exec.Cmd, start func()
 	go func() {
 		defer close(blockedDone)
 		for blocked := range blockedCh {
-			if inputGate.retired.Load() {
+			if inputGate.closed() {
+				// The call is leaving and settlement has already run.
 				continue
 			}
 			if wErr := deliverMCPInputResult(inputOpts, blocked, inputOpts.v3SendDenialWriter(safeClientOut, safeLogW, blocked)); wErr != nil {
