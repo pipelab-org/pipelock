@@ -541,3 +541,107 @@ func TestRetireMCPWritersBoundedWithWriteQueuedBehindBlockedWrite(t *testing.T) 
 		t.Fatal("queued write never returned")
 	}
 }
+
+// TestRunProxy_TimeoutReplyWithOpaqueBlockedOutput exercises an output that
+// deliberately hides Close and SetWriteDeadline from the proxy.
+func TestRunProxy_TimeoutReplyWithOpaqueBlockedOutput(t *testing.T) {
+	skipWithoutUnixShell(t)
+	for _, tc := range drainTimeoutRunners() {
+		t.Run(tc.name, func(t *testing.T) {
+			secret := "sk-ant-" + strings.Repeat("z", 25)
+			in := newStuckInputReader(mcpToolCall(mcpAllowedTool, "") + "\n" +
+				makeRequest(99, "tools/call", map[string]string{"key": secret}) + "\n")
+			out := newBlockingRefusalWriter()
+			t.Cleanup(func() { close(in.feed); _ = out.Close() })
+			ctx, cancel := context.WithCancel(context.Background())
+			t.Cleanup(cancel)
+			logBuf := &syncBuffer{}
+			done := make(chan error, 1)
+			opts := drainTimeoutOpts(t)
+			go func() { done <- tc.run(ctx, in, struct{ io.Writer }{out}, logBuf, opts) }()
+			select {
+			case <-out.entered:
+			case <-time.After(testwait.Deadline(10 * time.Second)):
+				t.Fatal("refusal write never reached output")
+			}
+			select {
+			case err := <-done:
+				if !errors.Is(err, transport.ErrResponseTimeout) {
+					t.Fatalf("runner error = %v, want response timeout", err)
+				}
+			case <-time.After(testwait.Deadline(5 * time.Second)):
+				t.Fatalf("runner did not return with opaque blocked output: %s", logBuf.String())
+			}
+		})
+	}
+}
+
+type releaseRecordingWriter struct {
+	entered chan struct{}
+	release chan struct{}
+	once    sync.Once
+	buf     syncBuffer
+}
+
+func (w *releaseRecordingWriter) Write(p []byte) (int, error) {
+	w.once.Do(func() { close(w.entered); <-w.release })
+	return w.buf.Write(p)
+}
+
+type drainSignalLog struct {
+	buf     syncBuffer
+	drained chan struct{}
+	once    sync.Once
+}
+
+func (w *drainSignalLog) Write(p []byte) (int, error) {
+	n, err := w.buf.Write(p)
+	if bytes.Contains(p, []byte("timed out waiting for")) {
+		w.once.Do(func() { close(w.drained) })
+	}
+	return n, err
+}
+
+func TestRunProxy_TimeoutReplyDeliveredWhenOpaqueOutputUnblocks(t *testing.T) {
+	skipWithoutUnixShell(t)
+	for _, tc := range drainTimeoutRunners() {
+		t.Run(tc.name, func(t *testing.T) {
+			secret := "sk-ant-" + strings.Repeat("z", 25)
+			in := newStuckInputReader(mcpToolCall(mcpAllowedTool, "") + "\n" +
+				makeRequest(99, "tools/call", map[string]string{"key": secret}) + "\n")
+			out := &releaseRecordingWriter{entered: make(chan struct{}), release: make(chan struct{})}
+			logW := &drainSignalLog{drained: make(chan struct{})}
+			ctx, cancel := context.WithCancel(context.Background())
+			t.Cleanup(cancel)
+			t.Cleanup(func() { close(in.feed) })
+			opts := drainTimeoutOpts(t)
+			opts.inputDrainGraceForTest = time.Second
+			done := make(chan error, 1)
+			go func() { done <- tc.run(ctx, in, struct{ io.Writer }{out}, logW, opts) }()
+			select {
+			case <-out.entered:
+			case <-time.After(testwait.Deadline(10 * time.Second)):
+				close(out.release)
+				t.Fatal("refusal write never reached output")
+			}
+			select {
+			case <-logW.drained:
+			case <-time.After(testwait.Deadline(10 * time.Second)):
+				close(out.release)
+				t.Fatal("input drain did not expire")
+			}
+			close(out.release)
+			select {
+			case err := <-done:
+				if !errors.Is(err, transport.ErrResponseTimeout) {
+					t.Fatalf("runner error = %v", err)
+				}
+			case <-time.After(testwait.Deadline(10 * time.Second)):
+				t.Fatal("runner did not return")
+			}
+			if !strings.Contains(out.buf.String(), `"code":-32000`) {
+				t.Fatalf("timeout reply missing: %q", out.buf.String())
+			}
+		})
+	}
+}

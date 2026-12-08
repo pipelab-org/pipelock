@@ -311,7 +311,21 @@ func emitPendingTimeoutResponsesReleasing(clientOut io.Writer, writer transport.
 	guard, cancel := context.WithTimeout(context.Background(), opts.inputDrainGrace())
 	defer cancel()
 	stop := context.AfterFunc(guard, func() { interruptNativeOutput(clientOut) })
-	emitPendingTimeoutResponses(writer, logW, tracker, opts)
+	if opts.receiptEffects.enabled || opts.ReceiptEmitter != nil || opts.ReceiptEmitterFn != nil ||
+		opts.V2ReceiptEmitter != nil || opts.V2ReceiptEmitterFn != nil || opts.ReceiptGroup != nil {
+		// Receipt settlement follows delivery and must finish before teardown.
+		emitPendingTimeoutResponses(writer, logW, tracker, opts)
+	} else {
+		done := make(chan struct{})
+		go func() {
+			emitPendingTimeoutResponses(writer, logW, tracker, opts)
+			close(done)
+		}()
+		select {
+		case <-done:
+		case <-guard.Done():
+		}
+	}
 	stop()
 	interruptNativeOutput(clientOut)
 }
