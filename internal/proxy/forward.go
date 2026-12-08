@@ -2997,6 +2997,13 @@ func (p *Proxy) handleForwardHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		logRequestFailure(r.Context(), p.logger, actx, err)
+		if requestClientCanceled(r.Context()) {
+			emitForwardAllowReceipt()
+			writeClientCanceled(w)
+			outcomeStatus = strconv.Itoa(http.StatusServiceUnavailable)
+			outcomeReason = httpstream.Cancelled
+			return
+		}
 		writeHTTPError(w, "forward proxy fetch failed", http.StatusBadGateway)
 		outcomeStatus = strconv.Itoa(http.StatusBadGateway)
 		outcomeReason = "fetch_failed"
@@ -3457,6 +3464,7 @@ func (p *Proxy) handleForwardHTTP(w http.ResponseWriter, r *http.Request) {
 		if readErr != nil {
 			logRequestFailure(r.Context(), p.logger, actx, readErr)
 			if requestClientCanceled(r.Context()) {
+				emitForwardAllowReceipt()
 				writeClientCanceled(w)
 				outcomeStatus = strconv.Itoa(resp.StatusCode)
 				outcomeReason = httpstream.Cancelled
@@ -3474,6 +3482,7 @@ func (p *Proxy) handleForwardHTTP(w http.ResponseWriter, r *http.Request) {
 			full, inspection, release := p.sizeExemptScanBudget.readStructuredResponse(r.Context(), respBody, resp.Body, cfg, maxBytes)
 			if inspection == nil && requestClientCanceled(r.Context()) {
 				logRequestFailure(r.Context(), p.logger, actx, r.Context().Err())
+				emitForwardAllowReceipt()
 				writeClientCanceled(w)
 				outcomeStatus = strconv.Itoa(resp.StatusCode)
 				outcomeBytes = -1
@@ -3595,6 +3604,7 @@ func (p *Proxy) handleForwardHTTP(w http.ResponseWriter, r *http.Request) {
 					if scanFailure != nil {
 						if scanFailure.Err != nil && requestClientCanceled(r.Context()) {
 							logRequestFailure(r.Context(), p.logger, actx, scanFailure.Err)
+							emitForwardAllowReceipt()
 							writeClientCanceled(w)
 							outcomeStatus = strconv.Itoa(resp.StatusCode)
 							outcomeBytes = -1

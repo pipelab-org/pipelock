@@ -115,6 +115,8 @@ const (
 	// into ModifyResponse so required response passthrough allow receipts can
 	// reuse the same action identity before client egress.
 	ctxKeyReverseActionID
+	// ctxKeyReverseCancelReceipt carries the best-effort admission for cancellation.
+	ctxKeyReverseCancelReceipt
 	// ctxKeyReverseOutcome carries the per-request reverse-proxy outcome
 	// tracker. httputil.ReverseProxy completes through callbacks, so ServeHTTP
 	// owns final emission while callbacks only record status/bytes/reason.
@@ -6913,7 +6915,16 @@ func (p *Proxy) handleFetch(w http.ResponseWriter, r *http.Request) {
 			outcomeReason = blockedErr.layer
 			return
 		}
-		log.LogError(actx, err)
+		logRequestFailure(r.Context(), log, actx, err)
+		if requestClientCanceled(r.Context()) {
+			if !p.legacyReceiptsRequired(cfg) {
+				emitFetchReceipt(fetchAllowReceipt)
+			}
+			writeClientCanceledFetch(w, displayURL, agent)
+			outcomeStatus = strconv.Itoa(http.StatusServiceUnavailable)
+			outcomeReason = httpstream.Cancelled
+			return
+		}
 		if fetchReceipt != nil && fetchReceipt.admissionID != "" {
 			blockreason.SetRecordedReceipt(w.Header(), fetchReceipt.admissionID)
 		}
@@ -6980,6 +6991,9 @@ func (p *Proxy) handleFetch(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		logRequestFailure(r.Context(), log, actx, err)
 		if requestClientCanceled(r.Context()) {
+			if !p.legacyReceiptsRequired(cfg) {
+				emitFetchReceipt(fetchAllowReceipt)
+			}
 			writeClientCanceledFetch(w, displayURL, agent)
 			outcomeStatus = strconv.Itoa(resp.StatusCode)
 			capturedBytes = -1

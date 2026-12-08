@@ -2612,6 +2612,8 @@ func newInterceptHandler(
 				writeClientCanceled(w)
 				if requiredIntentEmitted {
 					emitOutcome(allowReceipt, config.ActionAllow, http.StatusServiceUnavailable, -1, httpstream.Cancelled)
+				} else {
+					_ = interceptEmitReceipt(ic, allowReceipt)
 				}
 				return
 			}
@@ -3027,6 +3029,8 @@ func newInterceptHandler(
 				writeClientCanceled(w)
 				if requiredIntentEmitted {
 					emitOutcome(allowReceipt, config.ActionAllow, resp.StatusCode, -1, httpstream.Cancelled)
+				} else {
+					_ = interceptEmitReceipt(ic, allowReceipt)
 				}
 				return
 			}
@@ -3056,6 +3060,8 @@ func newInterceptHandler(
 				writeClientCanceled(w)
 				if requiredIntentEmitted {
 					emitOutcome(allowReceipt, config.ActionAllow, resp.StatusCode, -1, httpstream.Cancelled)
+				} else {
+					_ = interceptEmitReceipt(ic, allowReceipt)
 				}
 				return
 			}
@@ -3149,6 +3155,8 @@ func newInterceptHandler(
 						writeClientCanceled(w)
 						if requiredIntentEmitted {
 							emitOutcome(allowReceipt, config.ActionAllow, resp.StatusCode, -1, httpstream.Cancelled)
+						} else {
+							_ = interceptEmitReceipt(ic, allowReceipt)
 						}
 						return
 					}

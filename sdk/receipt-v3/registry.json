@@ -1639,7 +1639,14 @@
     "internal/proxy/forward.go/(*Proxy).handleForwardHTTP/emitForwardReceipt/f3a404095cd1e234": "Writes legacy Agent Card evidence. V3 uses the Agent Card delivery admission batch.",
     "internal/proxy/intercept.go/newInterceptHandler/interceptConfirmResponseOrBlock/42878ea8ed935ca4": "Writes legacy Agent Card evidence. V3 uses the Agent Card delivery admission batch.",
     "internal/proxy/intercept.go/newInterceptHandler/interceptConfirmResponseOrBlock/e0da7c8f0ad2828c": "Writes legacy Agent Card evidence. V3 uses the Agent Card delivery admission batch.",
-    "internal/proxy/intercept.go/newInterceptHandler/interceptEmitResponseReceipt/b592cb884d298b03": "Writes legacy Agent Card evidence. V3 uses the Agent Card delivery admission batch."
+    "internal/proxy/intercept.go/newInterceptHandler/interceptEmitResponseReceipt/b592cb884d298b03": "Writes legacy Agent Card evidence. V3 uses the Agent Card delivery admission batch.",
+    "internal/proxy/intercept.go/newInterceptHandler/interceptEmitReceipt/8520baf345e02a0d": "Writes a legacy best-effort cancellation receipt; v3 records its upstream effect through the effect gate.",
+    "internal/proxy/intercept.go/newInterceptHandler/interceptEmitReceipt/c528460af5fcc361": "Writes a legacy best-effort cancellation receipt; v3 records its upstream effect through the effect gate.",
+    "internal/proxy/intercept.go/newInterceptHandler/interceptEmitReceipt/d44a5b11ad4a8d46": "Writes a legacy best-effort cancellation receipt; v3 records its upstream effect through the effect gate.",
+    "internal/proxy/intercept.go/newInterceptHandler/interceptEmitReceipt/f499d5ce0f6eca8b": "Writes a legacy best-effort cancellation receipt; v3 records its upstream effect through the effect gate.",
+    "internal/proxy/proxy.go/(*Proxy).handleFetch/emitFetchReceipt/7c1227c041950a5c": "Writes a legacy best-effort cancellation receipt; v3 records its upstream effect through the effect gate.",
+    "internal/proxy/proxy.go/(*Proxy).handleFetch/emitFetchReceipt/7c1227c041950a5c-2": "Writes a legacy best-effort cancellation receipt; v3 records its upstream effect through the effect gate.",
+    "internal/proxy/reverse.go/(*ReverseProxyHandler).errorHandler/emitReceipt/2b009837206889c7": "Writes a legacy best-effort cancellation receipt; v3 records its upstream effect through the effect gate."
   },
   "emit_forwarders": {
     "internal/mcp/receipt_v3.go/(MCPProxyOpts).admitV3Effect/Admit/08f2bf06b46e00c1": "The shared receipt adapter forwards the boundary and decision attribution supplied by the producer to the v3 effect gate.",

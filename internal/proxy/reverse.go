@@ -1857,6 +1857,9 @@ func (rp *ReverseProxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request)
 		}()
 	}
 	ctx = context.WithValue(r.Context(), ctxKeyReverseActionID, reverseActionID)
+	if !rp.legacyReceiptsRequired(cfg) && !rp.owner.v3ReceiptsEnabled() {
+		ctx = context.WithValue(ctx, ctxKeyReverseCancelReceipt, withReceiptConfig(reverseAllowReceipt, cfg))
+	}
 	if outcomeTracker != nil {
 		ctx = context.WithValue(ctx, ctxKeyReverseOutcome, outcomeTracker)
 	}
@@ -4148,6 +4151,9 @@ func (rp *ReverseProxyHandler) errorHandler(w http.ResponseWriter, r *http.Reque
 
 	logRequestFailure(r.Context(), rp.logger, actx, err)
 	if requestClientCanceled(r.Context()) {
+		if opts, ok := r.Context().Value(ctxKeyReverseCancelReceipt).(receipt.EmitOpts); ok {
+			_ = rp.emitReceipt(opts)
+		}
 		rp.metrics.RecordReverseProxyRequest(r.Method, "503")
 		writeClientCanceled(w)
 		if outcomeTracker != nil {
