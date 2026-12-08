@@ -216,8 +216,10 @@ func TestForwardSecurityBoundary_CancellationReachesOutboundTransport(t *testing
 	case <-time.After(testwait.Deadline(2 * time.Second)):
 		t.Fatal("forward handler did not return after request cancellation")
 	}
-	if rec.Code != http.StatusBadGateway {
-		t.Fatalf("status = %d, want 502 after canceled outbound request; body=%q", rec.Code, rec.Body.String())
+	// A plain client cancellation is reported as a cancellation, not an
+	// upstream failure.
+	if rec.Code != http.StatusServiceUnavailable || strings.TrimSpace(rec.Body.String()) != clientCanceledStatusText {
+		t.Fatalf("status = %d body=%q, want 503 %q after canceled outbound request", rec.Code, rec.Body.String(), clientCanceledStatusText)
 	}
 }
 

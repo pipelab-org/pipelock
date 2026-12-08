@@ -107,6 +107,15 @@ type ReverseProxyHandler struct {
 	responseBodyLimit int
 }
 
+// v2EmitFailLog returns the owning Proxy's v2 emit-failure limiter. Without an
+// owner it is nil, which logs every failure.
+func (rp *ReverseProxyHandler) v2EmitFailLog() *v2EmitFailureLog {
+	if rp == nil || rp.owner == nil {
+		return nil
+	}
+	return &rp.owner.v2EmitFailLog
+}
+
 func (rp *ReverseProxyHandler) responseScanBodyLimit() int {
 	if rp != nil && rp.responseBodyLimit > 0 {
 		return rp.responseBodyLimit
@@ -451,7 +460,7 @@ func (rp *ReverseProxyHandler) emitRequiredReceiptWithEmitter(opts receipt.EmitO
 	} else {
 		v2Err = emitRequiredV2(rp.v2EmitterPtr, opts, func(err error) {
 			recordV2ReceiptEmitFailure(rp.metrics)
-			logV2EmitFailure(rp.logger, opts, err)
+			logV2EmitFailure(rp.logger, rp.v2EmitFailLog(), opts, err)
 		})
 	}
 	if v2Err != nil {
@@ -511,7 +520,7 @@ func (rp *ReverseProxyHandler) emitOutcomeReceiptWithPattern(cfg *config.Config,
 	} else {
 		v2Err = emitV2(rp.v2EmitterPtr, opts, func(err error) {
 			recordV2ReceiptEmitFailure(rp.metrics)
-			logV2EmitFailure(rp.logger, opts, err)
+			logV2EmitFailure(rp.logger, rp.v2EmitFailLog(), opts, err)
 		})
 	}
 	if v2Err != nil {
@@ -546,7 +555,7 @@ func (rp *ReverseProxyHandler) emitReceiptWithEmitter(opts receipt.EmitOpts, e *
 	}
 	_ = emitV2(rp.v2EmitterPtr, opts, func(err error) {
 		recordV2ReceiptEmitFailure(rp.metrics)
-		logV2EmitFailure(rp.logger, opts, err)
+		logV2EmitFailure(rp.logger, rp.v2EmitFailLog(), opts, err)
 	})
 	return nil
 }
@@ -1848,6 +1857,9 @@ func (rp *ReverseProxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request)
 		}()
 	}
 	ctx = context.WithValue(r.Context(), ctxKeyReverseActionID, reverseActionID)
+	if !rp.legacyReceiptsRequired(cfg) && !rp.owner.v3ReceiptsEnabled() {
+		ctx = context.WithValue(ctx, ctxKeyReverseCancelReceipt, withReceiptConfig(reverseAllowReceipt, cfg))
+	}
 	if outcomeTracker != nil {
 		ctx = context.WithValue(ctx, ctxKeyReverseOutcome, outcomeTracker)
 	}
@@ -2963,6 +2975,10 @@ func (rp *ReverseProxyHandler) modifyResponse(resp *http.Response) error {
 		}
 		return nil
 	}
+	clientCanceledResponseRead := func() error {
+		recordReverseOutcome(resp.StatusCode, -1, httpstream.Cancelled)
+		return resp.Request.Context().Err()
+	}
 
 	// Media policy runs regardless of response-scanning state so an
 	// operator who disables response scanning for performance cannot
@@ -2988,6 +3004,9 @@ func (rp *ReverseProxyHandler) modifyResponse(resp *http.Response) error {
 		if err != nil && !errors.Is(err, io.EOF) {
 			if err := closeResponseAfterReadError(); err != nil {
 				return err
+			}
+			if requestClientCanceled(resp.Request.Context()) {
+				return clientCanceledResponseRead()
 			}
 			actx := newHTTPAuditContext(reverseRequestContext(resp), rp.logger, httpAuditEvent{Method: resp.Request.Method, TargetURL: resp.Request.URL.String(), ClientIP: clientIP, RequestID: requestID, Agent: ""})
 			rp.logger.LogBlocked(actx, "media_policy", "media response read error")
@@ -3067,6 +3086,9 @@ func (rp *ReverseProxyHandler) modifyResponse(resp *http.Response) error {
 			if err != nil {
 				if err := closeResponseAfterReadError(); err != nil {
 					return err
+				}
+				if requestClientCanceled(resp.Request.Context()) {
+					return clientCanceledResponseRead()
 				}
 				// Mirror the block-event surface of every other
 				// media-policy deny path: structured audit log,
@@ -3234,6 +3256,9 @@ responseScanning:
 			if err != nil {
 				if err := closeResponseAfterReadError(); err != nil {
 					return err
+				}
+				if requestClientCanceled(resp.Request.Context()) {
+					return clientCanceledResponseRead()
 				}
 				rp.metrics.RecordReverseProxyRequest(resp.Request.Method, "403")
 				rp.metrics.RecordReverseProxyScanBlocked(scanDirectionResponse, "read_error")
@@ -3500,6 +3525,9 @@ responseScanning:
 		if err := closeResponseAfterReadError(); err != nil {
 			return err
 		}
+		if requestClientCanceled(resp.Request.Context()) {
+			return clientCanceledResponseRead()
+		}
 		// Fail-closed: can't read body, can't scan it.
 		reason := "response scan failed: response read error"
 		rp.metrics.RecordReverseProxyRequest(resp.Request.Method, "403")
@@ -3529,6 +3557,12 @@ responseScanning:
 	var structured *structuredResponseInspection
 	if len(body) > maxBytes && !shieldOnly && !structuredEncodingBlocked && !revRespSizeExempt {
 		full, inspection, release := rp.sizeExemptScanBudget.readStructuredResponse(resp.Request.Context(), body, resp.Body, cfg, int64(maxBytes))
+		if inspection == nil && requestClientCanceled(resp.Request.Context()) {
+			if err := closeResponseAfterReadError(); err != nil {
+				return err
+			}
+			return clientCanceledResponseRead()
+		}
 		if inspection != nil {
 			body, structured = full, inspection
 			// The buffered body outlives ModifyResponse until delivery ends.
@@ -3542,6 +3576,9 @@ responseScanning:
 		if scanFailure != nil {
 			if err := closeResponseAfterReadError(); err != nil {
 				return err
+			}
+			if scanFailure.Err != nil && requestClientCanceled(resp.Request.Context()) {
+				return clientCanceledResponseRead()
 			}
 			rp.metrics.RecordReverseProxyRequest(resp.Request.Method, "403")
 			rp.metrics.RecordReverseProxyScanBlocked(scanDirectionResponse, string(scanFailure.Kind))
@@ -3658,6 +3695,9 @@ responseScanning:
 			if scanFailure != nil {
 				if err := closeResponseAfterReadError(); err != nil {
 					return err
+				}
+				if scanFailure.Err != nil && requestClientCanceled(resp.Request.Context()) {
+					return clientCanceledResponseRead()
 				}
 				rp.metrics.RecordReverseProxyRequest(resp.Request.Method, "403")
 				rp.metrics.RecordReverseProxyScanBlocked(scanDirectionResponse, string(scanFailure.Kind))
@@ -4109,8 +4149,24 @@ func (rp *ReverseProxyHandler) errorHandler(w http.ResponseWriter, r *http.Reque
 		return
 	}
 
+	logRequestFailure(r.Context(), rp.logger, actx, err)
+	if requestClientCanceled(r.Context()) {
+		if opts, ok := r.Context().Value(ctxKeyReverseCancelReceipt).(receipt.EmitOpts); ok {
+			_ = rp.emitReceipt(opts)
+		}
+		rp.metrics.RecordReverseProxyRequest(r.Method, "503")
+		writeClientCanceled(w)
+		if outcomeTracker != nil {
+			outcomeTracker.mu.Lock()
+			alreadyRecorded := outcomeTracker.reason == httpstream.Cancelled
+			outcomeTracker.mu.Unlock()
+			if !alreadyRecorded {
+				recordErrorOutcome(http.StatusServiceUnavailable, -1, httpstream.Cancelled)
+			}
+		}
+		return
+	}
 	rp.metrics.RecordReverseProxyRequest(r.Method, "502")
-	rp.logger.LogError(actx, err)
 	w.Header().Set("Content-Type", "application/json")
 	resp := ReverseProxyBlockResponse{
 		Error:   "upstream unavailable",

@@ -79,6 +79,26 @@ func logRequestCanceled(logger *audit.Logger, actx audit.LogContext, reason stri
 	logger.LogRequestCanceled(actx, reason)
 }
 
+// logRequestFailure logs err, an upstream round-trip or response-read failure
+// that the caller answers with its own error response. When the client has
+// already gone away the failure is the teardown of that request, whatever
+// shape it took (context canceled, or a connection the transport closed on
+// the way out), so it is recorded as a cancellation like the other client
+// disconnects and not as an error. Every other failure, including a closed
+// connection while the client is still connected, stays an error.
+func logRequestFailure(ctx context.Context, logger *audit.Logger, actx audit.LogContext, err error) {
+	if logger == nil || err == nil {
+		return
+	}
+	if requestClientCanceled(ctx) {
+		// The reason is a free string, not an error field, so apply the
+		// URL-error redaction LogError would have applied.
+		logRequestCanceled(logger, actx, audit.RedactedErrorText(err))
+		return
+	}
+	logger.LogError(actx, err)
+}
+
 func writeClientCanceled(w http.ResponseWriter) {
 	http.Error(w, clientCanceledStatusText, http.StatusServiceUnavailable)
 }

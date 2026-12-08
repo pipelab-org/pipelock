@@ -137,6 +137,16 @@ func (e *logEntry) errField(err error) *logEntry {
 	return e
 }
 
+// RedactedErrorText returns err's text with the same URL redaction LogError
+// applies, for callers that record an error as a reason string instead of an
+// error field. It returns "" for a nil error.
+func RedactedErrorText(err error) string {
+	if err == nil {
+		return ""
+	}
+	return redactURLErrors(err).Error()
+}
+
 // redactURLErrors summarizes URL-bearing trees from typed fields only. Neither
 // a wrapper nor a cause's free-form text is safe: either can echo request data.
 // Non-URL errors retain their existing diagnostic text.
