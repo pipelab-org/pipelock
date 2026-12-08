@@ -193,6 +193,15 @@ func watchCapacityDeferrals(ctx context.Context, o MCPProxyOpts) {
 	}
 }
 
+// inputDrainGrace is how long a stdio proxy waits for its client-input
+// goroutine once the server side is finished and receipts are off.
+func (o MCPProxyOpts) inputDrainGrace() time.Duration {
+	if o.inputDrainGraceForTest > 0 {
+		return o.inputDrainGraceForTest
+	}
+	return 5 * time.Second
+}
+
 // interruptNativeOutput wakes stream writes on a deadline-aware output or pipe.
 func interruptNativeOutput(out io.Writer) {
 	if deadline, ok := out.(interface{ SetWriteDeadline(time.Time) error }); ok {

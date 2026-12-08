@@ -11,7 +11,6 @@ import (
 	"os"
 	"os/exec"
 	"sync"
-	"time"
 
 	"github.com/luckyPipewrench/pipelock/internal/config"
 	"github.com/luckyPipewrench/pipelock/internal/mcp/tools"
@@ -135,6 +134,11 @@ func runProxyWithSandbox(ctx context.Context, sandboxCmd *exec.Cmd, start func()
 
 	safeClientOut := newMCPClientWriter(clientOut, opts)
 	safeLogW := &syncWriter{w: logW}
+	// Same arming order as RunProxy: settlement and the other shutdown defers
+	// still see live intake, then the gate closes, then the writers retire.
+	inputGate := &retirableReader{r: clientIn}
+	defer retireMCPWriters(safeClientOut, safeLogW)
+	defer func() { inputGate.retire() }()
 
 	serverIn, err := sandboxCmd.StdinPipe()
 	if err != nil {
@@ -307,11 +311,14 @@ func runProxyWithSandbox(ctx context.Context, sandboxCmd *exec.Cmd, start func()
 	inputOpts.onLocalV3ReplyFailure = reportReplyFailure
 	inputOpts.stdioInputScanDisabled = inputCfg == nil || !inputCfg.Enabled
 
+	// See RunProxy: a blocked non-closable clientIn can outlive this call.
+	// The message gate drops lines already buffered by the framer once the
+	// call is leaving, instead of only the next Read.
 	inputDone := make(chan struct{})
 	go func() {
 		defer close(inputDone)
 		defer inputOpts.closeStdioInput()
-		clientReader := transport.NewStdioReader(clientIn)
+		clientReader := newRetirableStdioReader(inputGate)
 		serverWriter := transport.NewStdioWriter(serverIn)
 		ForwardScannedInput(clientReader, serverWriter, safeLogW,
 			inputAction, inputOnParseError, blockedCh,
@@ -322,6 +329,10 @@ func runProxyWithSandbox(ctx context.Context, sandboxCmd *exec.Cmd, start func()
 	go func() {
 		defer close(blockedDone)
 		for blocked := range blockedCh {
+			if inputGate.closed() {
+				// The call is leaving and settlement has already run.
+				continue
+			}
 			if wErr := deliverMCPInputResult(inputOpts, blocked, inputOpts.v3SendDenialWriter(safeClientOut, safeLogW, blocked)); wErr != nil {
 				_, _ = fmt.Fprintf(safeLogW, "pipelock: failed to send block response: %v\n", wErr)
 			}
@@ -392,7 +403,7 @@ func runProxyWithSandbox(ctx context.Context, sandboxCmd *exec.Cmd, start func()
 	}
 
 	// A cancelled transport can still have signed refusals to finish.
-	drainParent, drainGrace := ctx, 5*time.Second
+	drainParent, drainGrace := ctx, opts.inputDrainGrace()
 	if opts.receiptEffects.enabled {
 		drainParent, drainGrace = context.WithoutCancel(ctx), sessionGrace
 		if ctx.Err() != nil {
@@ -409,8 +420,22 @@ func runProxyWithSandbox(ctx context.Context, sandboxCmd *exec.Cmd, start func()
 		logAsync(safeLogW, "pipelock: timed out waiting for sandboxed MCP input drain\n")
 	}
 	scanErr = stdioReplyFailure(scanErr, replyFailed)
+	// With receipts off nothing above released a client write still blocked
+	// after the drain gave up. The pending timeout replies below go to the same
+	// output, so it cannot be interrupted before they are written; the
+	// timeout case releases it afterwards, and every other case has no reply
+	// to protect and releases it here.
+	releaseOutput := !drained && !opts.receiptEffects.enabled
+	if releaseOutput {
+		logAsync(safeLogW, "pipelock: timed out waiting for sandboxed MCP input drain\n")
+		if !errors.Is(scanErr, transport.ErrResponseTimeout) {
+			interruptNativeOutput(clientOut)
+		}
+	}
 	if errors.Is(scanErr, transport.ErrResponseTimeout) {
 		switch {
+		case releaseOutput:
+			emitPendingTimeoutResponsesReleasing(clientOut, safeClientOut, safeLogW, tracker, fwdOpts)
 		case !opts.receiptEffects.enabled:
 			emitPendingTimeoutResponses(safeClientOut, safeLogW, tracker, fwdOpts)
 		case drained && drainCtx.Err() == nil:
