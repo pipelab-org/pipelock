@@ -71,15 +71,15 @@ func TestAdaptiveUpgradedWarningsDoNotScore(t *testing.T) {
 					t.Fatal("finding was not recorded")
 				}
 				// Tool definitions and response bodies are upstream content.
-				// An explicit block still refuses them, and it records the same
-				// zero-point observation as a warning. Agent input still scores.
+				// A refusal still interrupts recovery. Explicit agent-input
+				// findings also score.
 				serverContent := stage == "tool" || stage == "response"
 				if serverContent || action == config.ActionWarn {
 					if rec.ThreatScore() != before {
 						t.Fatalf("observation changed score: before=%.1f after=%.1f signals=%v", before, rec.ThreatScore(), rec.signals)
 					}
 					for _, sig := range rec.signals {
-						if sig != session.SignalWarning {
+						if sig != session.SignalZeroPointEnforcement {
 							t.Fatalf("observation recorded %v", sig)
 						}
 					}

@@ -206,6 +206,16 @@ type MCPInputEvaluation struct {
 	CrossAgentObservation decide.CrossAgentResult
 }
 
+// plainToolPolicyRefusal recognizes a completed rule block with no other
+// findings. Use the final content verdict so redacted DLP evidence still counts.
+func (e MCPInputEvaluation) plainToolPolicyRefusal(content InputVerdict, scoringAction, baselineAction string) bool {
+	return e.PolicyVerdict.RuleDecision && e.PolicyVerdict.Action == config.ActionBlock &&
+		scoringAction == config.ActionBlock && content.Clean &&
+		e.BlockingGate == "" && e.BindingAction == "" && e.ChainAction == "" &&
+		baselineAction == "" && e.A2AEffectiveAction == "" && (e.DoWAllowed || e.DoWAction == "") &&
+		!e.TaintAuditDecisionSet && !e.CrossAgentEscalate
+}
+
 func applyMCPAirlockGate(opts MCPProxyOpts, eval *MCPInputEvaluation, method string) bool {
 	if method != methodToolsCall {
 		return false

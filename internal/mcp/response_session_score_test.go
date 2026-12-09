@@ -70,7 +70,7 @@ func assertRecorderUnchanged(t *testing.T, rec *mockRecorder) {
 		t.Fatalf("upstream content changed score=%g level=%d signals=%v", rec.ThreatScore(), rec.EscalationLevel(), rec.signals)
 	}
 	for _, sig := range rec.signals {
-		if sig != session.SignalWarning {
+		if sig != session.SignalZeroPointEnforcement {
 			t.Fatalf("upstream content recorded %v", rec.signals)
 		}
 	}
@@ -190,6 +190,24 @@ func TestUpstreamMCPContentDoesNotEscalateSession(t *testing.T) {
 		}
 		assertRecorderUnchanged(t, rec)
 	})
+	t.Run("delivered warning", func(t *testing.T) {
+		sc := testScannerWithAction(t, config.ActionWarn)
+		adaptiveCfg := adaptiveCfgEnabled()
+		rec := &mockRecorder{}
+		var out, logs bytes.Buffer
+		line := toolResultLine(7, upstreamPhrases[0])
+		_, err := ForwardScanned(transport.NewStdioReader(strings.NewReader(line+"\n")),
+			transport.NewStdioWriter(&out), &logs, nil, MCPProxyOpts{
+				Scanner: sc, Rec: rec, AdaptiveCfg: adaptiveCfg, ResponseTrustClass: config.ResponseTrustReasoning,
+			})
+		if err != nil || strings.TrimSpace(out.String()) != line || !strings.Contains(logs.String(), "action=warn") {
+			t.Fatalf("upstream warning not delivered: err=%v out=%s log=%s", err, &out, &logs)
+		}
+		if len(rec.signals) != 1 || rec.signals[0] != session.SignalWarning {
+			t.Fatalf("delivered warning recorded %v", rec.signals)
+		}
+	})
+
 	t.Run("stripped response", func(t *testing.T) {
 		cfg := config.Defaults()
 		cfg.Internal = nil

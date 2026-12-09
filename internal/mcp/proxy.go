@@ -869,10 +869,9 @@ func ForwardScanned(reader transport.MessageReader, writer transport.MessageWrit
 					logReceiptEmitFailure(logW, emitErr, opts.legacyReceiptsRequired(), config.ActionBlock)
 				}
 			}
-			// The refused media is content the server sent. Keep the block
-			// and record only the zero-point observation.
+			// Refused server media interrupts recovery without adding points.
 			if adaptiveCfg != nil && adaptiveCfg.Enabled {
-				recordMCPAdaptiveSignal(opts, rec, upstreamContentSignal(), decide.EscalationParams{
+				recordMCPAdaptiveSignal(opts, rec, session.SignalZeroPointEnforcement, decide.EscalationParams{
 					Threshold:     adaptiveCfg.EscalationThreshold,
 					Logger:        opts.AuditLogger,
 					Metrics:       m,
@@ -1008,6 +1007,9 @@ func ForwardScanned(reader transport.MessageReader, writer transport.MessageWrit
 					resolveToolInventory(config.ActionBlock)
 					_, _ = fmt.Fprintf(logW, "pipelock: line %d: tools/list provenance verification failed: %s\n", lineNum, pv.Error)
 					denialAudit = mcpProvenanceDenialAudit()
+					if adaptiveCfg != nil && adaptiveCfg.Enabled {
+						recordMCPAdaptiveSignal(opts, rec, session.SignalZeroPointEnforcement, decide.EscalationParams{})
+					}
 					if m != nil {
 						m.RecordBlocked("mcp", "provenance", 0, "")
 					}
@@ -1131,10 +1133,9 @@ func ForwardScanned(reader transport.MessageReader, writer transport.MessageWrit
 					// wording can replace the reply's explanation.
 					denialAudit = mcpToolResultDenialAudit(toolResult.ResourceLimit, blockReason)
 
-					// A blocked tool definition is content the server sent. Keep the
-					// block and record only the zero-point observation.
+					// Refused tool definitions interrupt recovery without adding points.
 					if adaptiveCfg != nil && adaptiveCfg.Enabled {
-						recordMCPAdaptiveSignal(opts, rec, upstreamContentSignal(), decide.EscalationParams{
+						recordMCPAdaptiveSignal(opts, rec, session.SignalZeroPointEnforcement, decide.EscalationParams{
 							Threshold:     adaptiveCfg.EscalationThreshold,
 							Logger:        opts.AuditLogger,
 							Metrics:       m,
@@ -1577,10 +1578,9 @@ func ForwardScanned(reader transport.MessageReader, writer transport.MessageWrit
 		}
 		emitTrackedOutcome(mcpResponseStatus(outbound), "mcp_response_scan", outbound)
 
-		// Signal recording: informational card warnings do not affect the score.
-		// Injection, inbound DLP, and strip findings in this response are
-		// upstream content. They keep the verdict above and record only the
-		// zero-point observation, on every transport that shares this scorer.
+		// Upstream findings add no points. Use the final delivery verdict to
+		// distinguish a warning from a refusal or mitigation. Informational
+		// card warnings need no signal.
 		if adaptiveCfg != nil && adaptiveCfg.Enabled && !numberOnlyDecision {
 			ep := decide.EscalationParams{
 				Threshold:     adaptiveCfg.EscalationThreshold,
@@ -1592,7 +1592,11 @@ func ForwardScanned(reader transport.MessageReader, writer transport.MessageWrit
 				DenialReason:  firstNonEmpty(pattern, "mcp_response_scan"),
 				PolicyHash:    opts.receiptPolicyHash(),
 			}
-			recordMCPAdaptiveSignal(opts, rec, upstreamContentSignal(), ep)
+			sig := session.SignalZeroPointEnforcement
+			if effectiveAction == config.ActionWarn {
+				sig = session.SignalWarning
+			}
+			recordMCPAdaptiveSignal(opts, rec, sig, ep)
 		}
 
 		// Capture: record response injection verdict.
