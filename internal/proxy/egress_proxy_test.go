@@ -18,9 +18,11 @@ import (
 	"testing"
 	"time"
 
+	"github.com/luckyPipewrench/pipelock/internal/audit"
 	"github.com/luckyPipewrench/pipelock/internal/config"
 	"github.com/luckyPipewrench/pipelock/internal/edition"
 	"github.com/luckyPipewrench/pipelock/internal/envelope"
+	"github.com/luckyPipewrench/pipelock/internal/metrics"
 	"github.com/luckyPipewrench/pipelock/internal/scanner"
 )
 
@@ -72,6 +74,34 @@ func TestEgressProxyRechecksParentDNS(t *testing.T) {
 	}
 	if _, err := p.egressProxyAddresses(t.Context()); err == nil || !strings.Contains(err.Error(), "prohibited address") {
 		t.Fatalf("second lookup = %v, want a prohibited-address refusal", err)
+	}
+}
+
+func TestEgressProxyRefusesLiteralFloorParentAtStartup(t *testing.T) {
+	t.Parallel()
+	for _, host := range []string{"169.254.169.254", "0.0.0.0", "[fe80::1]", "[::ffff:169.254.169.254]"} {
+		cfg := config.Defaults()
+		cfg.Internal = nil
+		cfg.EgressProxy.URL = "http://" + host + ":3128"
+		sc, err := scanner.New(cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		p, err := New(cfg, audit.NewNop(), sc, metrics.New())
+		sc.Close()
+		if err == nil {
+			p.Close()
+			t.Fatalf("parent %s accepted at startup", host)
+		}
+		if !strings.Contains(err.Error(), "metadata") {
+			t.Fatalf("parent %s: unexpected error %v", host, err)
+		}
+	}
+	// Private and loopback parents remain valid, as are hostnames (checked per dial).
+	for _, host := range []string{"10.0.0.5", "127.0.0.1", "parent.vendor.example"} {
+		if err := refuseLiteralEgressProxyTarget(net.JoinHostPort(host, "3128")); err != nil {
+			t.Fatalf("parent %s refused: %v", host, err)
+		}
 	}
 }
 

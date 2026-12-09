@@ -120,6 +120,32 @@ func Merge(inherited []string, vars []Variable) []string {
 	return append(result, Entries(vars)...)
 }
 
+// Overlay strips every inherited *_PROXY key and any inherited key that vars
+// sets (both case-insensitive), then appends vars. Unlike Merge it keeps other
+// managed CA settings: an MCP child's environment is already reduced to safe
+// keys and explicit operator --env entries, so an operator's own CA file must
+// survive when Pipelock supplies no bundle of its own.
+func Overlay(inherited []string, vars []Variable) []string {
+	result := make([]string, 0, len(inherited)+len(vars))
+	for _, entry := range inherited {
+		key, _, ok := strings.Cut(entry, "=")
+		if !ok || strings.HasSuffix(strings.ToUpper(key), "_PROXY") || setsKey(vars, key) {
+			continue
+		}
+		result = append(result, entry)
+	}
+	return append(result, Entries(vars)...)
+}
+
+func setsKey(vars []Variable, key string) bool {
+	for _, v := range vars {
+		if strings.EqualFold(v.Name, key) {
+			return true
+		}
+	}
+	return false
+}
+
 func managedKey(key string) bool {
 	for _, v := range variables {
 		if strings.EqualFold(v.name, key) {

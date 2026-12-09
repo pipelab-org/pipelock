@@ -906,6 +906,9 @@ func New(cfg *config.Config, logger *audit.Logger, sc *scanner.Scanner, m *metri
 	if parentErr != nil {
 		return nil, parentErr
 	}
+	if err := refuseLiteralEgressProxyTarget(parentAddr); err != nil {
+		return nil, err
+	}
 	p := &Proxy{
 		logger:          logger,
 		metrics:         m,

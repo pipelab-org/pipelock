@@ -2311,10 +2311,7 @@ func RunProxy(ctx context.Context, clientIn io.Reader, clientOut io.Writer, logW
 	// Restrict child process environment to safe variables only.
 	// Prevents leaking secrets from the proxy's environment to the MCP server.
 	// Extra env vars from --env flags are appended (user explicitly opted in).
-	cmd.Env = mergeChildEnv(safeEnv(), extraEnv)
-	if len(opts.LaunchEnvironment) != 0 {
-		cmd.Env = launchcontract.Merge(cmd.Env, opts.LaunchEnvironment)
-	}
+	cmd.Env = buildChildEnv(safeEnv(), extraEnv, opts.LaunchEnvironment)
 
 	serverIn, err := cmd.StdinPipe()
 	if err != nil {
@@ -2967,6 +2964,18 @@ func safeEnv() []string {
 		if val, ok := os.LookupEnv(key); ok {
 			env = append(env, key+"="+val)
 		}
+	}
+	return env
+}
+
+// buildChildEnv applies operator --env entries to the safe base, then the
+// Pipelock-owned launch contract. The contract replaces only the keys it sets
+// (and every *_PROXY), so an operator's own CA file survives when Pipelock
+// supplies no interception bundle.
+func buildChildEnv(base, extraEnv []string, launch []launchcontract.Variable) []string {
+	env := mergeChildEnv(base, extraEnv)
+	if len(launch) != 0 {
+		env = launchcontract.Overlay(env, launch)
 	}
 	return env
 }

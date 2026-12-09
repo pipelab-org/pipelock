@@ -77,6 +77,28 @@ func (r *egressProxyRoute) checkListener(ip netip.Addr, port uint16) error {
 	return nil
 }
 
+// refuseLiteralEgressProxyTarget rejects a numeric parent on the
+// non-overridable floor at startup, so the operator sees the mistake before any
+// request instead of a failing tunnel on every one. Hostnames are still
+// checked at each dial, where their current resolution is known.
+func refuseLiteralEgressProxyTarget(addr string) error {
+	if addr == "" {
+		return nil
+	}
+	host, _, err := net.SplitHostPort(addr)
+	if err != nil {
+		return fmt.Errorf("egress_proxy.url: %w", err)
+	}
+	ip, err := netip.ParseAddr(host)
+	if err != nil {
+		return nil
+	}
+	if scanner.IsNonOverridableSSRFTarget(ip.Unmap().AsSlice()) {
+		return errors.New("egress_proxy.url must not point at a cloud metadata, link-local, multicast, or unspecified address")
+	}
+	return nil
+}
+
 func (p *Proxy) dialEgressProxy(ctx context.Context, network, target string) (net.Conn, error) {
 	origin, err := netip.ParseAddrPort(target)
 	if err != nil || origin.Port() == 0 {
