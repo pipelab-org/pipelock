@@ -5047,6 +5047,27 @@ func TestConnectCEEEntropyNotFed(t *testing.T) {
 func setupForwardProxyWithTLS(t *testing.T, cfgMod func(*config.Config), upstreamRootCAs *x509.CertPool) (string, *x509.CertPool, func()) {
 	t.Helper()
 
+	return setupForwardProxyWithTLSLogger(t, nil, cfgMod, upstreamRootCAs)
+}
+
+// setupForwardProxyWithTLSLogger is setupForwardProxyWithTLS with a caller
+// supplied audit logger, so a test can assert what the intercept path audited.
+// A nil logger keeps the no-op default.
+func setupForwardProxyWithTLSLogger(t *testing.T, logger *audit.Logger, cfgMod func(*config.Config), upstreamRootCAs *x509.CertPool) (string, *x509.CertPool, func()) {
+	t.Helper()
+	return setupForwardProxyWithTLSLoggerWrapped(t, logger, cfgMod, upstreamRootCAs, nil)
+}
+
+// setupForwardProxyWithTLSLoggerWrapped is setupForwardProxyWithTLSLogger with
+// an optional wrapper around the proxy handler, for tests that must observe
+// when a hijacked CONNECT handler returns.
+func setupForwardProxyWithTLSLoggerWrapped(t *testing.T, logger *audit.Logger, cfgMod func(*config.Config), upstreamRootCAs *x509.CertPool, wrap func(http.Handler) http.Handler) (string, *x509.CertPool, func()) {
+	return setupForwardProxyWithTLSLoggerInstance(t, logger, cfgMod, upstreamRootCAs, wrap, nil)
+}
+
+func setupForwardProxyWithTLSLoggerInstance(t *testing.T, logger *audit.Logger, cfgMod func(*config.Config), upstreamRootCAs *x509.CertPool, wrap func(http.Handler) http.Handler, configure func(*Proxy)) (string, *x509.CertPool, func()) {
+	t.Helper()
+
 	// Generate a CA for TLS interception.
 	tmpDir := t.TempDir()
 	certPath := filepath.Join(tmpDir, "ca.pem")
@@ -5081,12 +5102,17 @@ func setupForwardProxyWithTLS(t *testing.T, cfgMod func(*config.Config), upstrea
 	cfg.ApplyDefaults()
 	cfg.Internal = savedInternal
 
-	logger := audit.NewNop()
+	if logger == nil {
+		logger = audit.NewNop()
+	}
 	sc := scanner.MustNew(cfg)
 	m := metrics.New()
 	p, pErr := New(cfg, logger, sc, m)
 	if pErr != nil {
 		t.Fatalf("proxy.New: %v", pErr)
+	}
+	if configure != nil {
+		configure(p)
 	}
 	if err := p.LoadCertCache(cfg); err != nil {
 		t.Fatalf("LoadCertCache: %v", err)
@@ -5106,7 +5132,11 @@ func setupForwardProxyWithTLS(t *testing.T, cfgMod func(*config.Config), upstrea
 	mux := http.NewServeMux()
 	mux.HandleFunc("/fetch", p.handleFetch)
 	mux.HandleFunc("/health", p.handleHealth)
-	stop := startTestProxyServer(t, ln, p.buildHandler(mux))
+	handler := p.buildHandler(mux)
+	if wrap != nil {
+		handler = wrap(handler)
+	}
+	stop := startTestProxyServer(t, ln, handler)
 
 	proxyAddr := ln.Addr().String()
 	return proxyAddr, pool, func() {

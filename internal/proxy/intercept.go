@@ -277,7 +277,7 @@ func interceptEmitBoundaryReceipt(ic *InterceptContext, opts receipt.EmitOpts, b
 	// current at call time so long-lived tunnels pick up the post-reload emitter.
 	_ = emitV2(&ic.Proxy.v2EmitterPtr, opts, func(err error) {
 		recordV2ReceiptEmitFailure(ic.Proxy.metrics)
-		logV2EmitFailure(ic.Logger, opts, err)
+		logV2EmitFailure(ic.Logger, &ic.Proxy.v2EmitFailLog, opts, err)
 	})
 	return nil
 }
@@ -361,7 +361,7 @@ func interceptEmitRequiredReceipt(ic *InterceptContext, opts receipt.EmitOpts) e
 	}
 	if err := emitRequiredV2(&ic.Proxy.v2EmitterPtr, opts, func(err error) {
 		recordV2ReceiptEmitFailure(ic.Proxy.metrics)
-		logV2EmitFailure(ic.Logger, opts, err)
+		logV2EmitFailure(ic.Logger, &ic.Proxy.v2EmitFailLog, opts, err)
 	}); err != nil {
 		if markerErr := ic.Proxy.emitReceiptFailureMarker(e, opts, "proxydecision receipt emission failed", config.ActionBlock); markerErr != nil {
 			return errors.Join(err, markerErr)
@@ -414,7 +414,7 @@ func interceptEmitOutcomeReceipt(ic *InterceptContext, opts receipt.EmitOpts, ve
 	}
 	if err := emitV2(&ic.Proxy.v2EmitterPtr, opts, func(err error) {
 		recordV2ReceiptEmitFailure(ic.Proxy.metrics)
-		logV2EmitFailure(ic.Logger, opts, err)
+		logV2EmitFailure(ic.Logger, &ic.Proxy.v2EmitFailLog, opts, err)
 	}); err != nil {
 		_ = ic.Proxy.emitReceiptFailureMarker(e, opts, "outcome receipt emission failed", config.ActionAllow)
 	}
@@ -2607,7 +2607,16 @@ func newInterceptHandler(
 				emitBlockedPostRoundTripOutcome(http.StatusForbidden, string(ssrfErr.reason))
 				return
 			}
-			ic.Logger.LogError(actx, err)
+			logRequestFailure(r.Context(), ic.Logger, actx, err)
+			if requestClientCanceled(r.Context()) {
+				writeClientCanceled(w)
+				if requiredIntentEmitted {
+					emitOutcome(allowReceipt, config.ActionAllow, http.StatusServiceUnavailable, -1, httpstream.Cancelled)
+				} else if !ic.Proxy.v3ReceiptsEnabled() {
+					_ = interceptEmitReceipt(ic, allowReceipt)
+				}
+				return
+			}
 			writeHTTPError(w, "upstream error", http.StatusBadGateway)
 			emitBlockedPostRoundTripOutcome(http.StatusBadGateway, "upstream_error")
 			return
@@ -3015,7 +3024,16 @@ func newInterceptHandler(
 		// Buffer response for scanning (scan-then-send, fail-closed).
 		respBody, readErr := io.ReadAll(io.LimitReader(resp.Body, maxResp+1))
 		if readErr != nil {
-			ic.Logger.LogError(actx, readErr)
+			logRequestFailure(r.Context(), ic.Logger, actx, readErr)
+			if requestClientCanceled(r.Context()) {
+				writeClientCanceled(w)
+				if requiredIntentEmitted {
+					emitOutcome(allowReceipt, config.ActionAllow, resp.StatusCode, -1, httpstream.Cancelled)
+				} else if !ic.Proxy.v3ReceiptsEnabled() {
+					_ = interceptEmitReceipt(ic, allowReceipt)
+				}
+				return
+			}
 			ic.Metrics.RecordTLSResponseBlocked("read_error")
 			_ = interceptEmitResponseReceipt(ic, withInterceptRedaction(receipt.EmitOpts{
 				ActionID:  actionID,
@@ -3037,6 +3055,16 @@ func newInterceptHandler(
 		var structured *structuredResponseInspection
 		if int64(len(respBody)) > maxResp && !structuredEncodingBlocked && !isResponseSizeExempt(ic.TargetHost, ic.Config.ResponseScanning.SizeExemptDomains) {
 			full, inspection, release := interceptSizeExemptScanBudget(ic).readStructuredResponse(r.Context(), respBody, resp.Body, ic.Config, maxResp)
+			if inspection == nil && requestClientCanceled(r.Context()) {
+				logRequestFailure(r.Context(), ic.Logger, actx, r.Context().Err())
+				writeClientCanceled(w)
+				if requiredIntentEmitted {
+					emitOutcome(allowReceipt, config.ActionAllow, resp.StatusCode, -1, httpstream.Cancelled)
+				} else if !ic.Proxy.v3ReceiptsEnabled() {
+					_ = interceptEmitReceipt(ic, allowReceipt)
+				}
+				return
+			}
 			if inspection != nil {
 				respBody, structured = full, inspection
 				defer release()
@@ -3122,6 +3150,16 @@ func newInterceptHandler(
 				var releaseSizeExemptScan sizeExemptScanRelease
 				respBody, releaseSizeExemptScan, scanFailure = interceptSizeExemptScanBudget(ic).readBoundedSizeExemptResponse(ic.TargetHost, respBody, resp.Body, admittedScanLimit, ic.Config.ResponseScanning.SizeExemptScanMaxInflightBytes, responseStreamingSizeRemedies(ic.Config, resp.Header, true))
 				if scanFailure != nil {
+					if scanFailure.Err != nil && requestClientCanceled(r.Context()) {
+						logRequestFailure(r.Context(), ic.Logger, actx, scanFailure.Err)
+						writeClientCanceled(w)
+						if requiredIntentEmitted {
+							emitOutcome(allowReceipt, config.ActionAllow, resp.StatusCode, -1, httpstream.Cancelled)
+						} else if !ic.Proxy.v3ReceiptsEnabled() {
+							_ = interceptEmitReceipt(ic, allowReceipt)
+						}
+						return
+					}
 					if scanFailure.Err != nil {
 						ic.Logger.LogError(actx, scanFailure.Err)
 					}

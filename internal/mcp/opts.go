@@ -539,6 +539,9 @@ type MCPProxyOpts struct {
 	// die, so the in-process teardown path is otherwise reachable only
 	// from a helper subprocess; production wiring leaves it nil.
 	sessionExitForTest *sessionExitTestHooks
+	// inputDrainGraceForTest shortens the input-drain window used when
+	// receipts are off. Production wiring leaves it zero.
+	inputDrainGraceForTest time.Duration
 	// outputForwardStartedForTest signals that RunProxy has entered its
 	// server-output forwarding loop. Production wiring leaves it nil.
 	outputForwardStartedForTest func()

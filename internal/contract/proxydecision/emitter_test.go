@@ -753,6 +753,42 @@ func TestEmitDurableSyncFailureStopsRetryAtSameChainPosition(t *testing.T) {
 	}
 }
 
+// TestLatchedEmitterRefusalWrapsUnhealthySentinelAndCause pins the error
+// contract callers classify on: a decision refused because an earlier failure
+// latched the emitter matches ErrEmitterUnhealthy and still wraps the cause,
+// while the failure that latched it matches neither.
+func TestLatchedEmitterRefusalWrapsUnhealthySentinelAndCause(t *testing.T) {
+	dir := t.TempDir()
+	_, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec, err := recorder.New(recorder.Config{Enabled: true, Dir: dir, CheckpointInterval: 1000}, nil, priv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = rec.Close() })
+	em, _, _ := newTestEmitter(t, rec, nil)
+	rec.SetSyncForTest(func(*os.File) error { return errors.New("injected sync failure") })
+
+	first := em.EmitDurable(validDecision())
+	if !errors.Is(first, recorder.ErrDurability) {
+		t.Fatalf("first emit = %v, want durability error", first)
+	}
+	if errors.Is(first, ErrEmitterUnhealthy) {
+		t.Fatalf("the failure that latched the emitter must not match ErrEmitterUnhealthy: %v", first)
+	}
+	for _, emit := range []func(Decision) error{em.Emit, em.EmitDurable} {
+		refused := emit(validDecision())
+		if !errors.Is(refused, ErrEmitterUnhealthy) || !errors.Is(refused, recorder.ErrDurability) {
+			t.Fatalf("refusal = %v, want ErrEmitterUnhealthy wrapping the durability cause", refused)
+		}
+		if !strings.Contains(refused.Error(), "proxy_decision emitter unhealthy") {
+			t.Fatalf("refusal text = %q, want the established message", refused)
+		}
+	}
+}
+
 type durableCaptureRecorder struct {
 	captureRecorder
 	durableCalls int
