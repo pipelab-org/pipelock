@@ -2617,7 +2617,7 @@ func newInterceptHandler(
 				}
 				return
 			}
-			writeHTTPError(w, "upstream error", http.StatusBadGateway)
+			writeHTTPError(w, egressDialErrorMessage(err, "upstream error"), http.StatusBadGateway)
 			emitBlockedPostRoundTripOutcome(http.StatusBadGateway, "upstream_error")
 			return
 		}

@@ -448,6 +448,7 @@ type Config struct {
 	Suppress                 []SuppressEntry         `yaml:"suppress"`
 	FetchProxy               FetchProxy              `yaml:"fetch_proxy"`
 	ForwardProxy             ForwardProxy            `yaml:"forward_proxy"`
+	EgressProxy              EgressProxy             `yaml:"egress_proxy,omitempty" json:"EgressProxy,omitzero"`
 	WebSocketProxy           WebSocketProxy          `yaml:"websocket_proxy"`
 	DLP                      DLP                     `yaml:"dlp"`
 	CanaryTokens             CanaryTokens            `yaml:"canary_tokens"`

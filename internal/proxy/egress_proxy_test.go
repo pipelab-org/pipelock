@@ -1,0 +1,381 @@
+// Copyright 2026 Josh Waldrep
+// SPDX-License-Identifier: Apache-2.0
+
+package proxy
+
+import (
+	"bufio"
+	"context"
+	"io"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/luckyPipewrench/pipelock/internal/config"
+	"github.com/luckyPipewrench/pipelock/internal/scanner"
+)
+
+type changingParentResolver struct{ calls atomic.Int32 }
+
+func (r *changingParentResolver) LookupHost(_ context.Context, _ string) ([]string, error) {
+	if r.calls.Add(1) == 1 {
+		return []string{"127.0.0.1"}, nil
+	}
+	return []string{"169.254.169.254"}, nil
+}
+
+func TestEgressProxyRechecksParentDNS(t *testing.T) {
+	cfg := config.Defaults()
+	cfg.EgressProxy.URL = "http://parent.vendor.example:8080"
+	resolver := &changingParentResolver{}
+	sc, err := scanner.NewWithOptions(cfg, scanner.Options{UpstreamResolver: resolver})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(sc.Close)
+	p := &Proxy{egressProxy: egressProxyRoute{addr: "parent.vendor.example:8080"}}
+	p.cfgPtr.Store(cfg)
+	p.scannerPtr.Store(sc)
+	// Resolve without dialing so even a failing metadata guard cannot send
+	// traffic to the substituted address.
+	addrs, err := p.egressProxyAddresses(t.Context())
+	if err != nil || len(addrs) != 1 || addrs[0] != "127.0.0.1:8080" {
+		t.Fatalf("first lookup = %v, %v", addrs, err)
+	}
+	if _, err := p.egressProxyAddresses(t.Context()); err == nil || !strings.Contains(err.Error(), "prohibited address") {
+		t.Fatalf("second lookup = %v, want a prohibited-address refusal", err)
+	}
+}
+
+func TestEgressProxyParentAddressGuards(t *testing.T) {
+	const parentHost = "parent.vendor.example"
+	for _, kind := range []string{"metadata", "metrics", "listener"} {
+		t.Run(kind, func(t *testing.T) {
+			ln, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp", "127.0.0.1:0")
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = ln.Close() })
+			host, port, err := net.SplitHostPort(ln.Addr().String())
+			if err != nil {
+				t.Fatal(err)
+			}
+			want := "Pipelock " + kind + " listener"
+			switch kind {
+			case "metadata":
+				host = "169.254.169.254"
+				want = "prohibited address"
+			case "listener":
+				want = "Pipelock listener"
+			}
+			_, p, closeProxy := setupForwardProxyWithInstance(t, func(cfg *config.Config) {
+				cfg.EgressProxy.URL = "http://" + net.JoinHostPort(parentHost, port)
+				cfg.DNS.HostOverrides = map[string][]string{parentHost: {host}}
+				if kind == "metrics" {
+					cfg.MetricsListen = ln.Addr().String()
+				}
+			})
+			t.Cleanup(closeProxy)
+			if kind == "listener" {
+				p.RegisterEgressProxyListener(ln)
+			}
+			// No socket is opened even if an address validation step regresses.
+			_, err = p.egressProxyAddresses(t.Context())
+			if err == nil || !strings.Contains(err.Error(), want) {
+				t.Fatalf("parent address verdict = %v, want %q", err, want)
+			}
+		})
+	}
+}
+
+func TestEgressProxyCONNECT(t *testing.T) {
+	const originHost = "origin.vendor.example"
+	const response = "tunneled"
+	var originRequests atomic.Int32
+	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		originRequests.Add(1)
+		_, _ = io.WriteString(w, "direct")
+	}))
+	t.Cleanup(origin.Close)
+	originAddr := origin.Listener.Addr().String()
+	host, port, err := net.SplitHostPort(originAddr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	parent := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodConnect || r.RequestURI != originAddr || r.Host != originAddr || len(r.Header) != 0 {
+			t.Errorf("parent got %s %s with host %s and %d headers", r.Method, r.RequestURI, r.Host, len(r.Header))
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		conn, rw, hijackErr := http.NewResponseController(w).Hijack()
+		if hijackErr != nil {
+			t.Errorf("parent hijack: %v", hijackErr)
+			return
+		}
+		defer func() { _ = conn.Close() }()
+		_, _ = rw.WriteString("HTTP/1.1 200 Connection established\r\n\r\n" + response)
+		_ = rw.Flush()
+	}))
+	t.Cleanup(parent.Close)
+	_, p, closeProxy := setupForwardProxyWithInstance(t, func(cfg *config.Config) {
+		cfg.EgressProxy.URL = parent.URL
+		cfg.DNS.HostOverrides = map[string][]string{originHost: {host}}
+	})
+	t.Cleanup(closeProxy)
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancel()
+	conn, err := p.SafeDialer()(ctx, "tcp", net.JoinHostPort(originHost, port))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = conn.Close() }()
+	if err := conn.SetReadDeadline(time.Now().Add(time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	got := make([]byte, len(response))
+	if _, err := io.ReadFull(conn, got); err != nil || string(got) != response || originRequests.Load() != 0 {
+		t.Fatalf("parent tunnel delivered %q, err %v, direct origin requests %d", got, err, originRequests.Load())
+	}
+}
+
+func TestEgressProxyParentRefusals(t *testing.T) {
+	for _, status := range []int{http.StatusFound, http.StatusForbidden, http.StatusProxyAuthRequired} {
+		t.Run(http.StatusText(status), func(t *testing.T) {
+			parent := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Proxy-Authenticate", "test-only-challenge")
+				w.WriteHeader(status)
+			}))
+			t.Cleanup(parent.Close)
+			origin := httptest.NewServer(http.NotFoundHandler())
+			t.Cleanup(origin.Close)
+			_, p, closeProxy := setupForwardProxyWithInstance(t, func(cfg *config.Config) {
+				cfg.EgressProxy.URL = parent.URL
+			})
+			t.Cleanup(closeProxy)
+			conn, err := p.SafeDialer()(t.Context(), "tcp", origin.Listener.Addr().String())
+			if conn != nil {
+				_ = conn.Close()
+				t.Fatal("a refused parent connection fell through to a tunnel")
+			}
+			if err == nil || !strings.Contains(err.Error(), "egress proxy") || strings.Contains(err.Error(), "test-only-challenge") {
+				t.Fatalf("unexpected parent refusal: %v", err)
+			}
+		})
+	}
+}
+
+func TestEgressProxyHandshakeBounds(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		reply string
+		want  string
+	}{
+		{name: "malformed", reply: "invalid HTTP reply\r\n\r\n", want: "incomplete or malformed"},
+		{name: "oversize", reply: "HTTP/1.1 200 OK\r\nX-Test: " + strings.Repeat("x", 16*1024) + "\r\n\r\n", want: "headers exceed"},
+		{name: "unsupported version", reply: "HTTP/2.0 200 OK\r\n\r\n", want: "CONNECT refused"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+			defer cancel()
+			conn, peer := net.Pipe()
+			defer func() { _ = conn.Close() }()
+			done := make(chan struct{})
+			defer func() { _ = peer.Close(); <-done }()
+			go func() {
+				defer close(done)
+				defer func() { _ = peer.Close() }()
+				if _, err := http.ReadRequest(bufio.NewReader(peer)); err == nil {
+					_, _ = io.WriteString(peer, tc.reply)
+				}
+			}()
+			tunnel, err := openEgressProxyTunnel(ctx, conn, "192.0.2.1:443")
+			if tunnel != nil || err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("handshake got %v, want refusal containing %q", err, tc.want)
+			}
+		})
+	}
+}
+
+func TestEgressProxyHandshakeCancellation(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	conn, peer := net.Pipe()
+	defer func() { _ = conn.Close() }()
+	defer func() { _ = peer.Close() }()
+	reply := make(chan error, 1)
+	go func() {
+		_, err := openEgressProxyTunnel(ctx, conn, "192.0.2.1:443")
+		reply <- err
+	}()
+	if err := peer.SetReadDeadline(time.Now().Add(2 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := http.ReadRequest(bufio.NewReader(peer)); err != nil {
+		t.Fatal(err)
+	}
+	cancel()
+	select {
+	case err := <-reply:
+		if err == nil {
+			t.Fatal("handshake succeeded after cancellation")
+		}
+	case <-time.After(time.Second):
+		t.Fatal("handshake did not stop after context cancellation")
+	}
+}
+
+func TestEgressProxyOriginRefusalsPrecedeParent(t *testing.T) {
+	var calls atomic.Int32
+	parent := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		calls.Add(1)
+		w.WriteHeader(http.StatusBadGateway)
+	}))
+	t.Cleanup(parent.Close)
+	const allowedHost = "origin.vendor.example"
+	const deniedHost = "denied.vendor.example"
+	const blockedHost = "blocked.vendor.example"
+	proxyAddr, p, closeProxy := setupForwardProxyWithInstance(t, func(cfg *config.Config) {
+		cfg.EgressProxy.URL = parent.URL
+		cfg.Mode = config.ModeStrict
+		cfg.APIAllowlist = []string{allowedHost, blockedHost, "169.254.169.254"}
+		cfg.FetchProxy.Monitoring.Blocklist = []string{blockedHost}
+		cfg.DNS.HostOverrides = map[string][]string{allowedHost: {"192.0.2.1"}, deniedHost: {"192.0.2.2"}, blockedHost: {"192.0.2.3"}}
+		cfg.DLP.Patterns = []config.DLPPattern{{Name: "fixture", Regex: "fixture-sensitive-value"}}
+	})
+	t.Cleanup(closeProxy)
+	proxyURL, err := url.Parse("http://" + proxyAddr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tr := &http.Transport{Proxy: http.ProxyURL(proxyURL)}
+	t.Cleanup(tr.CloseIdleConnections)
+	cl := &http.Client{Transport: tr, Timeout: 3 * time.Second}
+	for _, tc := range []struct{ name, target string }{
+		{"allowlist", "http://" + deniedHost + "/"},
+		{"blocklist", "http://" + blockedHost + "/"},
+		{"URL DLP", "http://" + allowedHost + "/fixture-sensitive-value"},
+		{"metadata", "http://169.254.169.254/"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, tc.target, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			resp, err := cl.Do(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			_ = resp.Body.Close()
+			if resp.StatusCode != http.StatusForbidden || calls.Load() != 0 {
+				t.Fatalf("origin refusal status = %d, parent requests = %d", resp.StatusCode, calls.Load())
+			}
+		})
+	}
+	// Check dial-time origin validation independently of URL admission.
+	if conn, err := p.SafeDialer()(t.Context(), "tcp", "169.254.169.254:443"); err == nil {
+		_ = conn.Close()
+		t.Fatal("dial-time metadata floor did not refuse the destination")
+	}
+	if calls.Load() != 0 {
+		t.Fatal("dial-time origin refusal reached the parent")
+	}
+}
+
+func TestEgressProxyForwardTransports(t *testing.T) {
+	const host = "origin.vendor.example"
+	for _, surface := range []string{"fetch", "forward", "connect", "reverse submit", "websocket"} {
+		t.Run(surface, func(t *testing.T) {
+			origin := httptest.NewServer(http.NotFoundHandler())
+			t.Cleanup(origin.Close)
+			ip, _, err := net.SplitHostPort(origin.Listener.Addr().String())
+			if err != nil {
+				t.Fatal(err)
+			}
+			contacted := make(chan struct{}, 1)
+			parent := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method != http.MethodConnect || !strings.HasPrefix(r.RequestURI, ip+":") {
+					t.Errorf("parent received %s %s", r.Method, r.RequestURI)
+				}
+				select {
+				case contacted <- struct{}{}:
+				default:
+				}
+				w.WriteHeader(http.StatusProxyAuthRequired)
+			}))
+			t.Cleanup(parent.Close)
+			cfgMod := func(cfg *config.Config) {
+				cfg.EgressProxy.URL = parent.URL
+				cfg.DNS.HostOverrides = map[string][]string{host: {ip}}
+				cfg.WebSocketProxy.Enabled = true
+			}
+			_, p, closeProxy := setupForwardProxyWithInstance(t, cfgMod)
+			t.Cleanup(closeProxy)
+			var req *http.Request
+			w := httptest.NewRecorder()
+			switch surface {
+			case "fetch":
+				req = httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/fetch?url="+url.QueryEscape("http://"+host+"/"), nil)
+				p.Handler().ServeHTTP(w, req)
+			case "forward":
+				req = httptest.NewRequestWithContext(t.Context(), http.MethodGet, "http://"+host+"/", nil)
+				p.Handler().ServeHTTP(w, req)
+			case "connect":
+				req = httptest.NewRequestWithContext(t.Context(), http.MethodConnect, host+":443", nil)
+				p.Handler().ServeHTTP(w, req)
+			case "reverse submit":
+				cfg, upstream := submitProfileTestConfig("http://" + host)
+				cfgMod(cfg)
+				rp := submitProfileReverseProxyWithDialer(t, cfg, upstream, p.SafeDialer())
+				req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, rp.URL+"/v1/batch", strings.NewReader(`{"clean":true}`))
+				if err != nil {
+					t.Fatal(err)
+				}
+				req.Header.Set("Content-Type", "application/json")
+				resp, err := (&http.Client{Timeout: 3 * time.Second}).Do(req)
+				if err != nil {
+					t.Fatal(err)
+				}
+				_ = resp.Body.Close()
+				w.Code = resp.StatusCode
+			case "websocket":
+				srv := httptest.NewServer(p.Handler())
+				t.Cleanup(srv.Close)
+				reqURL := srv.URL + "/ws?url=" + url.QueryEscape("ws://"+host+"/")
+				req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, reqURL, nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				for key, value := range map[string]string{
+					"Connection": "Upgrade", "Upgrade": "websocket", "Sec-WebSocket-Version": "13",
+					"Sec-WebSocket-Key": "dGhlIHNhbXBsZSBub25jZQ==",
+				} {
+					req.Header.Set(key, value)
+				}
+				resp, err := (&http.Client{Timeout: 3 * time.Second}).Do(req)
+				if err != nil {
+					t.Fatal(err)
+				}
+				_ = resp.Body.Close()
+				w.Code = resp.StatusCode
+			}
+			select {
+			case <-contacted:
+			case <-time.After(2 * time.Second):
+				t.Fatalf("parent was not contacted, status=%d, body=%s", w.Code, w.Body)
+			}
+			want := http.StatusBadGateway
+			if surface == "websocket" {
+				want = http.StatusSwitchingProtocols
+			}
+			if w.Code != want {
+				t.Fatalf("status=%d, want %d, body=%s", w.Code, want, w.Body)
+			}
+		})
+	}
+}

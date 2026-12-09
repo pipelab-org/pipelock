@@ -672,6 +672,7 @@ type Proxy struct {
 	ksAPI                *killswitch.APIHandler
 	sessionAPI           *SessionAPIHandler
 	dialer               contextDialer
+	egressProxy          egressProxyRoute
 	wsTLSConfig          *tls.Config
 	client               *http.Client
 	tlsTransport         *http.Transport // shared Transport for TLS interception upstream connections
@@ -899,12 +900,17 @@ func New(cfg *config.Config, logger *audit.Logger, sc *scanner.Scanner, m *metri
 	}
 	p.cfgPtr.Store(cfg)
 	issuerStore := newIssuerBoundCookieStore()
+	parentAddr, parentErr := cfg.EgressProxy.DialAddress()
+	if parentErr != nil {
+		return nil, parentErr
+	}
 	if issuerCookieEnabled(cfg) {
 		issuerStore = newPersistentIssuerCookieStore(logger)
 	} else if path, pathErr := issuerCookieStatePath(); pathErr == nil {
 		// Do not leave evidence available to a later enabled startup.
 		if removeErr := os.Remove(path); removeErr != nil && !errors.Is(removeErr, os.ErrNotExist) && logger != nil {
 			logger.LogError(audit.NewMethodLogContext("ISSUER_COOKIE"), fmt.Errorf("issuer cookie state reset failed: %w", removeErr))
+	p.egressProxy.addr = parentAddr
 		}
 	}
 	p.issuerCookieRuntime.Store(&issuerCookieRuntime{
@@ -2591,6 +2597,11 @@ func (p *Proxy) Reload(cfg *config.Config, sc *scanner.Scanner) bool {
 	newEd, edErr := oldSnap.Reload(cfg, sc)
 	if edErr != nil {
 		p.logger.LogError(audit.NewMethodLogContext("RELOAD"), fmt.Errorf("edition rebuild failed, keeping old config: %w", edErr))
+	if oldCfg.EgressProxy != cfg.EgressProxy {
+		p.logger.LogError(audit.NewMethodLogContext("RELOAD"), fmt.Errorf("egress_proxy changes require restart, keeping old config"))
+		sc.Close()
+		return false
+	}
 		sc.Close() // caller-allocated scanner must be closed since we're not using it
 		return false
 	}
@@ -5367,6 +5378,13 @@ func (p *Proxy) ssrfSafeDialContext(ctx context.Context, network, addr string) (
 // buildHandler wraps a ServeMux to intercept CONNECT and absolute-URI forward
 // proxy requests before falling through to the mux. Used by Start() and tests.
 func (p *Proxy) buildHandler(mux *http.ServeMux) http.Handler {
+	if p.egressProxy.addr != "" {
+		conn, err := p.dialEgressProxy(ctx, network, target.addrs[0])
+		if err != nil {
+			return nil, &egressProxyError{err}
+		}
+		return conn, nil
+	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		// Kill switch: deny all requests when active (except exempt endpoints/IPs).
 		if p.ks != nil {
@@ -5595,6 +5613,7 @@ func (p *Proxy) start(ctx context.Context, ln net.Listener) error {
 	// pre-binds ports for fail-fast error reporting. proxy.Start()
 	// only manages the main server lifecycle.
 
+	p.RegisterEgressProxyListener(ln)
 	p.logger.LogStartup(listenAddr, cfg.Mode, Version, cfg.Hash())
 
 	err := serveUntilShutdown(ctx, func() error {
@@ -6931,7 +6950,7 @@ func (p *Proxy) handleFetch(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadGateway, FetchResponse{
 			URL:   displayURL,
 			Agent: agent,
-			Error: fmt.Sprintf("fetch failed: %v", err),
+			Error: egressDialErrorMessage(err, fmt.Sprintf("fetch failed: %v", err)),
 		})
 		outcomeStatus = strconv.Itoa(http.StatusBadGateway)
 		outcomeReason = "fetch_failed"

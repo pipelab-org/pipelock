@@ -19,6 +19,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -3729,6 +3730,28 @@ func TestServer_Reload_IgnoresFlightRecorderHeartbeatIntervalChange(t *testing.T
 	}
 	if !buf.contains("flight_recorder settings changed") {
 		t.Fatalf("stderr missing flight_recorder restart-only warning:\n%s", buf.String())
+	}
+}
+
+func TestServer_Reload_EgressProxyRequiresRestart(t *testing.T) {
+	s, buf := newTestServer(t, nil)
+	original := s.proxy.CurrentConfig().EgressProxy
+	updated := s.proxy.CurrentConfig().Clone()
+	updated.EgressProxy.URL = "http://parent.vendor.example:8080"
+	if err := s.Reload(updated); err != nil {
+		t.Fatal(err)
+	}
+	if live := s.proxy.CurrentConfig().EgressProxy; live != original {
+		t.Fatal("reload changed the live parent route")
+	}
+	if !buf.contains("egress_proxy changed") || !slices.Contains(s.reloadOutcome.RestartRequiredFields, "egress_proxy") {
+		t.Fatalf("restart-required egress proxy not reported: %s", buf.String())
+	}
+	if err := s.Reload(s.proxy.CurrentConfig().Clone()); err != nil {
+		t.Fatal(err)
+	}
+	if slices.Contains(s.reloadOutcome.RestartRequiredFields, "egress_proxy") {
+		t.Fatal("unchanged parent route requires a restart")
 	}
 }
 

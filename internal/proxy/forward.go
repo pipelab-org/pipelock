@@ -900,7 +900,7 @@ func (p *Proxy) handleConnect(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		p.logger.LogError(targetCtx, err)
-		writeHTTPError(w, "tunnel dial failed", http.StatusBadGateway)
+		writeHTTPError(w, egressDialErrorMessage(err, "tunnel dial failed"), http.StatusBadGateway)
 		outcomeStatus = strconv.Itoa(http.StatusBadGateway)
 		outcomeReason = "dial_failed"
 		return
@@ -3006,7 +3006,7 @@ func (p *Proxy) handleForwardHTTP(w http.ResponseWriter, r *http.Request) {
 			outcomeReason = httpstream.Cancelled
 			return
 		}
-		writeHTTPError(w, "forward proxy fetch failed", http.StatusBadGateway)
+		writeHTTPError(w, egressDialErrorMessage(err, "forward proxy fetch failed"), http.StatusBadGateway)
 		outcomeStatus = strconv.Itoa(http.StatusBadGateway)
 		outcomeReason = "fetch_failed"
 		return

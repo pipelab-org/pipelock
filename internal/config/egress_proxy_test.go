@@ -1,0 +1,70 @@
+// Copyright 2026 Josh Waldrep
+// SPDX-License-Identifier: Apache-2.0
+
+package config
+
+import (
+	"encoding/json"
+	"slices"
+	"testing"
+)
+
+func TestEgressProxyConfig(t *testing.T) {
+	direct, err := LoadBytes(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	view, err := json.Marshal(direct.policySemanticView())
+	if err != nil {
+		t.Fatal(err)
+	}
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(view, &fields); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := fields["EgressProxy"]; ok {
+		t.Fatal("a disabled parent route changed the pre-existing hash input")
+	}
+	for name, value := range map[string]string{
+		"null": "null", "blank": "", "false": "false", "empty mapping": "{}",
+	} {
+		t.Run(name, func(t *testing.T) {
+			cfg, err := LoadBytes([]byte("egress_proxy: " + value + "\n"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if cfg.CanonicalPolicyHash() != direct.CanonicalPolicyHash() {
+				t.Fatal("disabled parent changed the policy hash")
+			}
+		})
+	}
+	for _, value := range []string{
+		"true", "{unknown: false}", "{url: 80}",
+		"{url: 'https://proxy.example:8080'}", "{url: 'http://proxy.example'}",
+		"{url: 'http://user@proxy.example:8080'}", "{url: 'http://proxy.example:8080/'}",
+		"{url: 'http://proxy.example:8080/path'}", "{url: 'http://proxy.example:8080?'}",
+		"{url: 'http://proxy.example:8080#'}", "{url: 'http:proxy.example:8080'}",
+		"{url: 'http://proxy.example:0'}", "{url: 'http://proxy.example:65536'}",
+	} {
+		t.Run(value, func(t *testing.T) {
+			if _, err := LoadBytes([]byte("egress_proxy: " + value + "\n")); err == nil {
+				t.Fatal("invalid egress proxy accepted")
+			}
+		})
+	}
+	enabled, err := LoadBytes([]byte("egress_proxy: {url: 'http://proxy.example:8080'}\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if enabled.CanonicalPolicyHash() == direct.CanonicalPolicyHash() {
+		t.Fatal("enabled parent did not change the policy hash")
+	}
+	hasWarning := func(w ReloadWarning) bool { return w.Field == "egress_proxy" }
+	if !slices.ContainsFunc(ValidateReload(direct, enabled), hasWarning) ||
+		!slices.ContainsFunc(ValidateReload(enabled, direct), hasWarning) {
+		t.Fatal("changing parent routes must warn that a restart is required")
+	}
+	if slices.ContainsFunc(ValidateReload(enabled, enabled.Clone()), hasWarning) {
+		t.Fatal("unchanged egress proxy produced a reload warning")
+	}
+}

@@ -4169,7 +4169,7 @@ func (rp *ReverseProxyHandler) errorHandler(w http.ResponseWriter, r *http.Reque
 	rp.metrics.RecordReverseProxyRequest(r.Method, "502")
 	w.Header().Set("Content-Type", "application/json")
 	resp := ReverseProxyBlockResponse{
-		Error:   "upstream unavailable",
+		Error:   egressDialErrorMessage(err, "upstream unavailable"),
 		Blocked: false,
 	}
 	body, _ := json.Marshal(resp)

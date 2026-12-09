@@ -1318,7 +1318,7 @@ func (p *Proxy) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 		}
 		log.LogError(actx, fmt.Errorf("upstream dial: %w", dialErr))
 		if clientConn == nil {
-			writeHTTPError(w, "WebSocket upstream handshake failed", http.StatusBadGateway)
+			writeHTTPError(w, egressDialErrorMessage(dialErr, "WebSocket upstream handshake failed"), http.StatusBadGateway)
 			outcomeStatus = strconv.Itoa(http.StatusBadGateway)
 		} else {
 			plwsutil.WriteCloseFrame(clientConn, ws.StatusInternalServerError, "upstream dial failed")

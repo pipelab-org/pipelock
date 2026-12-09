@@ -6,6 +6,9 @@
 # Blocks naive attacks, detects sophisticated ones, logs everything.
 
 version: 1
+
+# Optional operator-approved HTTP parent proxy (direct dialing by default).
+# egress_proxy: {url: "http://proxy.vendor.example:8080"}
 mode: balanced
 
 api_allowlist:

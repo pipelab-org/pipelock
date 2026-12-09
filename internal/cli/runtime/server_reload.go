@@ -179,6 +179,11 @@ func (s *Server) executeReloadLocked(newCfg *config.Config, restoringPriorPolicy
 	agentEntitlementLost := false
 	flightRecorderAnchorChanged := oldCfg != nil && !reflect.DeepEqual(oldCfg.FlightRecorder.Anchor, newCfg.FlightRecorder.Anchor)
 	if oldCfg != nil {
+		if oldCfg.EgressProxy != newCfg.EgressProxy {
+			_, _ = fmt.Fprintln(s.opts.Stderr, "WARNING: config reload: egress_proxy changed — requires restart, ignoring")
+			attempt.restart = append(attempt.restart, "egress_proxy")
+			newCfg.EgressProxy = oldCfg.EgressProxy
+		}
 		// Block fetch_proxy.listen changes via reload. The listener binds at
 		// startup and cannot rebind at runtime; preserve the live address so the
 		// config object does not drift from the actual socket.

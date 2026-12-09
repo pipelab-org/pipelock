@@ -9,6 +9,9 @@
 #   pipelock mcp proxy --config configs/cursor.yaml -- npx @mcp/server
 
 version: 1
+
+# Optional operator-approved HTTP parent proxy (direct dialing by default).
+# egress_proxy: {url: "http://proxy.vendor.example:8080"}
 mode: balanced
 
 api_allowlist:
