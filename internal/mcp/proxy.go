@@ -28,6 +28,7 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/hitl"
 	"github.com/luckyPipewrench/pipelock/internal/jsonscan"
 	"github.com/luckyPipewrench/pipelock/internal/killswitch"
+	"github.com/luckyPipewrench/pipelock/internal/launchcontract"
 	"github.com/luckyPipewrench/pipelock/internal/mcp/integrity"
 	"github.com/luckyPipewrench/pipelock/internal/mcp/jsonrpc"
 	"github.com/luckyPipewrench/pipelock/internal/mcp/provenance"
@@ -2286,18 +2287,12 @@ func RunProxy(ctx context.Context, clientIn io.Reader, clientOut io.Writer, logW
 
 	// Per-invocation adaptive enforcement recorder. Nil when Store is nil
 	// (adaptive enforcement disabled), so all downstream callers are nil-safe.
-	var rec session.Recorder
-	if opts.Store != nil {
-		invocationKey := session.NextInvocationKey("mcp-stdio")
-		rec = opts.Store.GetOrCreate(invocationKey)
-		if rec == nil {
-			dropMCPDenial(opts, mcpStartupDenialAudit(mcpListenerCapacityDenialAudit()), "startup")
-			return session.ErrCapacity
-		}
-		defer opts.Store.Delete(invocationKey)
-		opts.taskSubject = invocationKey
-		session.BindTaskSubject(rec, opts.taskSubject)
+	opts, releaseRecorder, acquireErr := AcquireSandboxRecorder(opts)
+	if acquireErr != nil {
+		return acquireErr
 	}
+	defer releaseRecorder()
+	rec := opts.Rec
 	defer recordMCPBaselineSample(opts, rec)
 
 	// Wrap shared writers in mutex adapters. Multiple goroutines write to
@@ -2317,6 +2312,9 @@ func RunProxy(ctx context.Context, clientIn io.Reader, clientOut io.Writer, logW
 	// Prevents leaking secrets from the proxy's environment to the MCP server.
 	// Extra env vars from --env flags are appended (user explicitly opted in).
 	cmd.Env = mergeChildEnv(safeEnv(), extraEnv)
+	if len(opts.LaunchEnvironment) != 0 {
+		cmd.Env = launchcontract.Merge(cmd.Env, opts.LaunchEnvironment)
+	}
 
 	serverIn, err := cmd.StdinPipe()
 	if err != nil {

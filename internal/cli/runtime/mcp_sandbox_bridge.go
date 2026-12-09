@@ -7,11 +7,14 @@ package runtime
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"reflect"
 	"sync"
@@ -20,9 +23,11 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/audit"
 	"github.com/luckyPipewrench/pipelock/internal/config"
 	"github.com/luckyPipewrench/pipelock/internal/contract/proxydecision"
+	"github.com/luckyPipewrench/pipelock/internal/edition"
 	"github.com/luckyPipewrench/pipelock/internal/envelope"
 	"github.com/luckyPipewrench/pipelock/internal/httpstream"
 	"github.com/luckyPipewrench/pipelock/internal/killswitch"
+	"github.com/luckyPipewrench/pipelock/internal/launchcontract"
 	"github.com/luckyPipewrench/pipelock/internal/mcp"
 	"github.com/luckyPipewrench/pipelock/internal/metrics"
 	"github.com/luckyPipewrench/pipelock/internal/proxy"
@@ -47,6 +52,9 @@ type mcpSandboxBridgeStartOptions struct {
 	V2ReceiptEmitter *proxydecision.Emitter
 	ReceiptGroup     *mcp.MCPReceiptGroup
 	EnvelopeEmitter  *envelope.Emitter
+	ChildIdentity    *edition.AgentIdentity // nil selects the Unix sandbox bridge
+	ChildAgent       *edition.ResolvedAgent
+	OperatorListener net.Listener
 }
 
 type startMCPSandboxBridgeFunc func(mcpSandboxBridgeStartOptions) (*mcpSandboxBridge, error)
@@ -66,6 +74,7 @@ type mcpSandboxBridgeSetupOptions struct {
 	V2ReceiptEmitter *proxydecision.Emitter
 	ReceiptGroup     *mcp.MCPReceiptGroup
 	EnvelopeEmitter  *envelope.Emitter
+	OperatorListener net.Listener
 	Stderr           io.Writer
 	LaunchConfig     *sandbox.LaunchConfig
 	StartBridge      startMCPSandboxBridgeFunc
@@ -81,13 +90,13 @@ type mcpSandboxBridge struct {
 	serveDone  chan struct{}
 	closeOnce  sync.Once
 	closeErr   error
+	childEnv   []launchcontract.Variable
 }
 
 func setupMCPSandboxBridge(opts mcpSandboxBridgeSetupOptions) (func() error, error) {
 	if opts.GOOS != "linux" {
 		_, _ = fmt.Fprintf(opts.Stderr,
-			"pipelock: WARNING: MCP sandbox egress bridge is Linux-only; bridge-style MCP servers on %s may need separate egress controls to ensure upstream HTTP(S) traverses pipelock. "+
-				"Configure the MCP server to use pipelock's forward proxy listener via HTTPS_PROXY and disable any built-in proxy bypass.\n",
+			"pipelock: WARNING: MCP sandbox egress bridge is Linux-only. On %s, use --child-proxy instead of sandbox options for cooperative HTTP(S) proxying.\n",
 			opts.GOOS)
 		return func() error { return nil }, nil
 	}
@@ -106,6 +115,7 @@ func setupMCPSandboxBridge(opts mcpSandboxBridgeSetupOptions) (func() error, err
 		V2ReceiptEmitter: opts.V2ReceiptEmitter,
 		ReceiptGroup:     opts.ReceiptGroup,
 		EnvelopeEmitter:  opts.EnvelopeEmitter,
+		OperatorListener: opts.OperatorListener,
 	})
 	if err != nil {
 		return nil, err
@@ -147,18 +157,23 @@ func startMCPSandboxBridge(opts mcpSandboxBridgeStartOptions) (*mcpSandboxBridge
 	}
 
 	bridge := &mcpSandboxBridge{dir: dir}
-	bridge.socketPath = sandbox.ProxySocketPath(dir)
-
-	ln, err := (&net.ListenConfig{}).Listen(opts.Context, "unix", bridge.socketPath)
+	network, addr := "tcp4", "127.0.0.1:0"
+	if opts.ChildIdentity == nil {
+		bridge.socketPath = sandbox.ProxySocketPath(dir)
+		network, addr = "unix", bridge.socketPath
+	}
+	ln, err := (&net.ListenConfig{}).Listen(opts.Context, network, addr)
 	if err != nil {
 		_ = bridge.Close()
 		return nil, fmt.Errorf("MCP sandbox bridge listen: %w", err)
 	}
 	bridge.listener = ln
 
-	if err := os.Chmod(bridge.socketPath, 0o600); err != nil {
-		_ = bridge.Close()
-		return nil, fmt.Errorf("MCP sandbox bridge socket permissions: %w", err)
+	if bridge.socketPath != "" {
+		if err := os.Chmod(bridge.socketPath, 0o600); err != nil {
+			_ = bridge.Close()
+			return nil, fmt.Errorf("MCP sandbox bridge socket permissions: %w", err)
+		}
 	}
 
 	egressCfg := opts.Config.Clone()
@@ -184,6 +199,9 @@ func startMCPSandboxBridge(opts mcpSandboxBridgeStartOptions) (*mcpSandboxBridge
 		proxy.WithV2ReceiptEmitter(opts.V2ReceiptEmitter),
 		proxy.WithEnvelopeEmitter(opts.EnvelopeEmitter),
 	}
+	if opts.ChildIdentity != nil {
+		proxyOptions = append(proxyOptions, proxy.WithChildForwardIdentity(*opts.ChildIdentity, opts.ChildAgent))
+	}
 	if opts.ReceiptGroup != nil {
 		groupOption, groupErr := proxy.WithReceiptShardSet(opts.ReceiptGroup.Shards, opts.ReceiptGroup.V2, onRequiredFailure)
 		if groupErr != nil {
@@ -205,7 +223,21 @@ func startMCPSandboxBridge(opts mcpSandboxBridgeStartOptions) (*mcpSandboxBridge
 	if opts.MetricsBoundAddr != "" {
 		p.UpdateMetricsDialTargetFromBoundAddr(opts.MetricsBoundAddr)
 	}
-	bridge.serve(p.Handler())
+	if opts.OperatorListener != nil {
+		p.RegisterEgressProxyListener(opts.OperatorListener)
+	}
+	var handler http.Handler
+	if opts.ChildIdentity != nil {
+		p.RegisterEgressProxyListener(ln)
+		handler, err = bridge.prepareChildForward()
+		if err != nil {
+			_ = bridge.Close()
+			return nil, err
+		}
+	} else {
+		handler = p.Handler()
+	}
+	bridge.serve(handler)
 	go func() {
 		select {
 		case <-opts.Context.Done():
@@ -215,6 +247,30 @@ func startMCPSandboxBridge(opts mcpSandboxBridgeStartOptions) (*mcpSandboxBridge
 	}()
 
 	return bridge, nil
+}
+
+func (b *mcpSandboxBridge) prepareChildForward() (http.Handler, error) {
+	bundlePath := ""
+	if ca := b.proxy.InterceptionCAPEM(); len(ca) != 0 {
+		roots, err := launchcontract.SystemRoots()
+		if err != nil {
+			return nil, fmt.Errorf("MCP child proxy system roots: %w", err)
+		}
+		bundle, err := launchcontract.CombinedBundle(roots, ca)
+		if err != nil {
+			return nil, fmt.Errorf("MCP child proxy CA bundle: %w", err)
+		}
+		bundlePath, err = launchcontract.WriteBundle(b.dir, bundle)
+		if err != nil {
+			return nil, fmt.Errorf("MCP child proxy CA bundle: %w", err)
+		}
+	}
+	const user = "pipelock"
+	token := rand.Text()
+	u := &url.URL{Scheme: "http", Host: b.listener.Addr().String(), User: url.UserPassword(user, token)}
+	auth := "Basic " + base64.StdEncoding.EncodeToString([]byte(user+":"+token))
+	b.childEnv = launchcontract.Vars(launchcontract.MCPChild, u.String(), "", bundlePath, "")
+	return b.proxy.ChildForwardHandler(auth), nil
 }
 
 func bridgeRequiredReceiptFailure(group *mcp.MCPReceiptGroup, required bool, cancel context.CancelFunc) (func(error), error) {

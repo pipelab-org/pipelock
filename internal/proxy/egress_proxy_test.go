@@ -6,19 +6,42 @@ package proxy
 import (
 	"bufio"
 	"context"
+	"errors"
 	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/luckyPipewrench/pipelock/internal/config"
+	"github.com/luckyPipewrench/pipelock/internal/edition"
+	"github.com/luckyPipewrench/pipelock/internal/envelope"
 	"github.com/luckyPipewrench/pipelock/internal/scanner"
 )
+
+func TestEgressProxyChildRetainsEntitlement(t *testing.T) {
+	revoked := make(chan struct{})
+	p := &Proxy{}
+	WithChildForwardIdentity(edition.AgentIdentity{Name: "fixture", Profile: "fixture", Auth: envelope.ActorAuthBound},
+		&edition.ResolvedAgent{Budget: edition.NoopBudget, LicenseRevoked: revoked})(p)
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "http://origin.vendor.example/", nil)
+	req.Header.Set(edition.AgentHeader, "other")
+	resolved, id := p.resolveAgentFromRequest(req)
+	if id.Profile != "fixture" || id.Auth != envelope.ActorAuthBound {
+		t.Fatal("child helper changed the launcher-bound identity")
+	}
+	close(revoked)
+	ctx, cancel := agentLicenseContext(t.Context(), resolved)
+	defer cancel()
+	if !errors.Is(context.Cause(ctx), errAgentLicenseRevoked) {
+		t.Fatal("child helper lost the launcher's entitlement revocation signal")
+	}
+}
 
 type changingParentResolver struct{ calls atomic.Int32 }
 
@@ -145,26 +168,51 @@ func TestEgressProxyCONNECT(t *testing.T) {
 }
 
 func TestEgressProxyParentRefusals(t *testing.T) {
-	for _, status := range []int{http.StatusFound, http.StatusForbidden, http.StatusProxyAuthRequired} {
-		t.Run(http.StatusText(status), func(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		status int
+	}{
+		{"unreachable", 0},
+		{"redirect", http.StatusFound},
+		{"forbidden", http.StatusForbidden},
+		{"proxy auth required", http.StatusProxyAuthRequired},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
 			parent := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 				w.Header().Set("Proxy-Authenticate", "test-only-challenge")
-				w.WriteHeader(status)
+				w.WriteHeader(tc.status)
 			}))
 			t.Cleanup(parent.Close)
-			origin := httptest.NewServer(http.NotFoundHandler())
-			t.Cleanup(origin.Close)
+			if tc.status == 0 {
+				parent.Close()
+			}
+			origin, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp4", "127.0.0.1:0")
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = origin.Close() })
 			_, p, closeProxy := setupForwardProxyWithInstance(t, func(cfg *config.Config) {
 				cfg.EgressProxy.URL = parent.URL
 			})
 			t.Cleanup(closeProxy)
-			conn, err := p.SafeDialer()(t.Context(), "tcp", origin.Listener.Addr().String())
+			conn, err := p.SafeDialer()(t.Context(), "tcp", origin.Addr().String())
 			if conn != nil {
 				_ = conn.Close()
 				t.Fatal("a refused parent connection fell through to a tunnel")
 			}
 			if err == nil || !strings.Contains(err.Error(), "egress proxy") || strings.Contains(err.Error(), "test-only-challenge") {
 				t.Fatalf("unexpected parent refusal: %v", err)
+			}
+			// A fallback would leave a connection queued at the origin, even
+			// if the caller discarded it before returning the parent failure.
+			if err := origin.(*net.TCPListener).SetDeadline(time.Now().Add(50 * time.Millisecond)); err != nil {
+				t.Fatal(err)
+			}
+			if direct, err := origin.Accept(); err == nil {
+				_ = direct.Close()
+				t.Fatal("parent failure contacted the direct origin")
+			} else if !errors.Is(err, os.ErrDeadlineExceeded) {
+				t.Fatal(err)
 			}
 		})
 	}

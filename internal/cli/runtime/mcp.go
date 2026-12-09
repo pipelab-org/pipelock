@@ -378,14 +378,26 @@ func startMCPOperatorAPI(
 	stderr io.Writer,
 	sessions *atomic.Pointer[proxy.SessionManager],
 ) (func(), error) {
+	stop, _, err := startMCPOperatorAPIWithListener(ctx, cfg, deferManager, logger, stderr, sessions)
+	return stop, err
+}
+
+func startMCPOperatorAPIWithListener(
+	ctx context.Context,
+	cfg *config.Config,
+	deferManager *deferred.Manager,
+	logger *audit.Logger,
+	stderr io.Writer,
+	sessions *atomic.Pointer[proxy.SessionManager],
+) (func(), net.Listener, error) {
 	deferredAvailable := deferManager != nil && deferManager.Enabled()
 	taskAvailable := sessions != nil && sessions.Load() != nil
 	if cfg == nil || cfg.KillSwitch.APIListen == "" || (!deferredAvailable && !taskAvailable) {
-		return func() {}, nil
+		return func() {}, nil, nil
 	}
 	apiToken := cfg.EffectiveKillSwitchAPIToken()
 	if apiToken == "" {
-		return func() {}, fmt.Errorf("kill_switch.api_listen requires kill_switch.api_token, api_token_file or %s to be set", killswitch.EnvAPIToken)
+		return func() {}, nil, fmt.Errorf("kill_switch.api_listen requires kill_switch.api_token, api_token_file or %s to be set", killswitch.EnvAPIToken)
 	}
 	sessionAPI := proxy.NewSessionAPIHandler(proxy.SessionAPIOptions{
 		Logger:        logger,
@@ -405,7 +417,7 @@ func startMCPOperatorAPI(
 
 	ln, lnErr := (&net.ListenConfig{}).Listen(ctx, "tcp", cfg.KillSwitch.APIListen)
 	if lnErr != nil {
-		return func() {}, wrapBindError("kill_switch.api_listen", cfg.KillSwitch.APIListen, lnErr)
+		return func() {}, nil, wrapBindError("kill_switch.api_listen", cfg.KillSwitch.APIListen, lnErr)
 	}
 	srv := newHTTPServer(mux)
 	go func() {
@@ -419,7 +431,7 @@ func startMCPOperatorAPI(
 		defer cancel()
 		_ = srv.Shutdown(shutdownCtx)
 	}
-	return stop, nil
+	return stop, ln, nil
 }
 
 func startDeferredOperatorAPI(
@@ -772,6 +784,7 @@ func mcpProxyCmdWithReceiptWriter(newAuditLogger mcpAuditLoggerFactory, listener
 	var adaptiveResetAuthorityPublicKeyFile string
 	var adaptiveResetTarget string
 	var sandboxEnabled bool
+	var childProxy bool
 	var sandboxStrict bool
 	var sandboxBestEffort bool
 	var sandboxBestEffortReason string
@@ -853,6 +866,9 @@ Key-free evidence capture:
 			hasSubprocess := dashIdx >= 0 && dashIdx < len(args)
 			hasUpstream := upstreamURL != ""
 			hasListen := listenAddr != ""
+			if childProxy && (!hasSubprocess || hasUpstream || hasListen) {
+				return errors.New("--child-proxy requires a local subprocess command after --")
+			}
 			if serverName != "" {
 				if err := config.ValidateMCPServerName(serverName, "--server-name"); err != nil {
 					return err
@@ -919,6 +935,9 @@ Key-free evidence capture:
 			// --listen is refused instead of silently ignored.
 			sandboxIntent := sandboxEnabled || sandboxStrict || sandboxBestEffort ||
 				cmd.Flags().Changed("sandbox-best-effort-reason") || cmd.Flags().Changed("sandbox-best-effort-expiry")
+			if childProxy && (sandboxIntent || cmd.Flags().Changed("workspace")) {
+				return errors.New("--child-proxy cannot be combined with sandbox options")
+			}
 			if sandboxIntent && hasListen {
 				return errors.New("--sandbox cannot be used with --listen (cannot sandbox a remote server)")
 			}
@@ -969,6 +988,16 @@ Key-free evidence capture:
 			cfg, err := cliutil.LoadConfigOrDefault(configFile)
 			if err != nil {
 				return err
+			}
+			if childProxy {
+				profileName := agentName
+				if profileName == "" {
+					profileName = edition.ProfileDefault
+				}
+				override := cfg.Agents[profileName].Sandbox
+				if cfg.Sandbox.Enabled || (override != nil && override.Enabled != nil && *override.Enabled) {
+					return errors.New("--child-proxy cannot be combined with a configured sandbox")
+				}
 			}
 			if cfg.MCPDoor.Enabled {
 				if !hasListen {
@@ -1021,6 +1050,9 @@ Key-free evidence capture:
 			dowAgentName := resolvedMCPDoWAgentName(agentName, resolved.Name, found)
 			cfg = resolved.Config
 			bootSC.Close() // done with bootstrap scanner
+			if childProxy && cfg.Sandbox.Enabled {
+				return errors.New("--child-proxy cannot be combined with a configured sandbox")
+			}
 			if err := ackKeyWithheldFromChild(cfg.MCPToolScanning.AcknowledgmentKey, extraEnv); err != nil {
 				return err
 			}
@@ -1399,7 +1431,7 @@ Key-free evidence capture:
 						surface = deferred.SurfaceMCPHTTPUpstream
 					}
 					surfaces := []string{surface}
-					if runtime.GOOS == "linux" && surface == deferred.SurfaceMCPStdio && (sandboxIntent || cfg.Sandbox.Enabled) {
+					if surface == deferred.SurfaceMCPStdio && (childProxy || (runtime.GOOS == "linux" && (sandboxIntent || cfg.Sandbox.Enabled))) {
 						surfaces = append(surfaces, "connect", "forward")
 						if cfg.TLSInterception.Enabled {
 							surfaces = append(surfaces, "intercept")
@@ -1641,7 +1673,7 @@ Key-free evidence capture:
 					return err
 				}
 			}
-			stopOperatorAPI, err := startMCPOperatorAPI(heartbeatCtx, cfg, deferManager, auditLogger, cmd.ErrOrStderr(), &operatorSessions)
+			stopOperatorAPI, operatorLn, err := startMCPOperatorAPIWithListener(heartbeatCtx, cfg, deferManager, auditLogger, cmd.ErrOrStderr(), &operatorSessions)
 			if err != nil {
 				if sentryClient != nil {
 					sentryClient.CaptureError(err)
@@ -2046,6 +2078,7 @@ Key-free evidence capture:
 					AuditLogger:      auditLogger,
 					Metrics:          mcpMetrics,
 					MetricsBoundAddr: metricsBoundAddr,
+					OperatorListener: operatorLn,
 					ReceiptWriter:    receiptWriter,
 					ReceiptEmitter:   receiptEmitter,
 					V2ReceiptEmitter: v2ReceiptEmitter,
@@ -2231,6 +2264,37 @@ Key-free evidence capture:
 			if err := mcp.HardenProxyProcess(); err != nil {
 				return fmt.Errorf("harden MCP proxy process: %w", err)
 			}
+			if childProxy {
+				var releaseRecorder func()
+				proxyOpts, releaseRecorder, err = mcp.AcquireSandboxRecorder(proxyOpts)
+				if err != nil {
+					return err
+				}
+				defer releaseRecorder()
+				bridge, bridgeErr := startMCPSandboxBridge(mcpSandboxBridgeStartOptions{
+					Rec:              proxyOpts.Rec,
+					Context:          ctx,
+					Cancel:           cancel,
+					Config:           cfg,
+					KillSwitch:       ks,
+					AuditLogger:      auditLogger,
+					Metrics:          mcpMetrics,
+					MetricsBoundAddr: metricsBoundAddr,
+					ReceiptWriter:    receiptWriter,
+					ReceiptEmitter:   receiptEmitter,
+					V2ReceiptEmitter: v2ReceiptEmitter,
+					ReceiptGroup:     receiptGroup,
+					EnvelopeEmitter:  envEmitter,
+					ChildIdentity:    &edition.AgentIdentity{Name: captureProfile, Profile: captureProfile, Auth: envelope.ActorAuthBound},
+					ChildAgent:       resolved,
+					OperatorListener: operatorLn,
+				})
+				if bridgeErr != nil {
+					return bridgeErr
+				}
+				defer func() { runErr = errors.Join(runErr, bridge.Close()) }()
+				proxyOpts.LaunchEnvironment = bridge.childEnv
+			}
 			respAction, respTrust, respServer := mcpResponseLogFields(proxyOpts)
 			_, _ = fmt.Fprintf(cmd.ErrOrStderr(), "pipelock: proxying MCP server %v (response=%s, trust=%s, server=%s, input=%s, tools=%s, policy=%s)\n",
 				serverCmd, respAction, respTrust, respServer, inputAction, toolAction, policyAction)
@@ -2292,6 +2356,7 @@ Key-free evidence capture:
 	cmd.Flags().StringVar(&captureOutput, "capture-output", "", "directory for key-free evidence capture (evidence-*.jsonl); mirrors 'pipelock run --capture-output'")
 	cmd.Flags().StringVar(&captureEscrowKey, "capture-escrow-public-key", "", "X25519 public key (64 hex chars) to encrypt captured payload sidecars; requires --capture-output")
 	cmd.Flags().BoolVar(&sandboxEnabled, "sandbox", false, "run child in sandbox (Landlock + network namespace on Linux, plus seccomp on linux/amd64)")
+	cmd.Flags().BoolVar(&childProxy, "child-proxy", false, "give a local unsandboxed child an authenticated Pipelock HTTP(S) proxy")
 	cmd.Flags().BoolVar(&sandboxStrict, "sandbox-strict", false, "strict sandbox: error on missing layers, private /dev/shm, block clone3 (implies --sandbox)")
 	cmd.Flags().BoolVar(&sandboxBestEffort, "sandbox-best-effort", false, "degrade gracefully when namespace isolation is unavailable (implies --sandbox)")
 	cmd.Flags().StringVar(&sandboxBestEffortReason, "sandbox-best-effort-reason", "", "reason for a command-line best-effort override (must be supplied with --sandbox-best-effort)")

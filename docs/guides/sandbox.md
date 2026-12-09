@@ -20,6 +20,14 @@ For a [verified local MCP service](../configuration.md#registered-local-mcp-serv
 
 These are MCP and sandbox launch checks. `pipelock exec` steers cooperative clients through proxy environment settings, and `pipelock contain` uses a separate host containment boundary; neither command inherits this child-environment contract. The checks don't establish complete runtime or direct-egress coverage.
 
+## Cooperative MCP child proxy
+
+On Windows, macOS, or Linux, `pipelock mcp proxy --child-proxy -- <command>` starts an authenticated loopback HTTP proxy for a local unsandboxed MCP server. Pipelock supplies `HTTP_PROXY` and `HTTPS_PROXY` in both cases, clears `NO_PROXY`, enables Node's environment proxy support, and supplies a CA bundle when TLS interception is enabled. User-provided proxy overrides through `--env` or environment carriers are still refused.
+
+The helper handles CONNECT and absolute-URI HTTP requests. It shares the MCP invocation's taint state, receipts, audit log, and kill switch. [`egress_proxy`](../configuration.md#egress-proxy) can route the helper's outbound traffic through an HTTP parent.
+
+This is cooperative routing. A child can ignore the environment or use its own proxy settings, including WinINET or WPAD on Windows. Use the Linux sandbox bridge if you need network enforcement. `--child-proxy` and sandbox options are mutually exclusive.
+
 ## Outcomes
 
 | Outcome | Meaning |

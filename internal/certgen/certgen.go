@@ -435,6 +435,11 @@ func (c *CertCache) Matches(ca *x509.Certificate, ttl time.Duration, maxSize int
 	return bytes.Equal(c.ca.Raw, ca.Raw) && c.ttl == ttl && c.maxSize == maxSize
 }
 
+// CAPEM returns the public issuer certificate used to sign intercepted leaves.
+func (c *CertCache) CAPEM() []byte {
+	return pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: c.ca.Raw})
+}
+
 // CanSignCRL reports whether the issuer permits certificate revocation lists
 // and carries the subject key identifier x509.CreateRevocationList requires.
 func (c *CertCache) CanSignCRL() bool {

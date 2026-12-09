@@ -160,7 +160,7 @@ func TestSetupMCPSandboxBridge_NonLinuxWarns(t *testing.T) {
 		t.Fatalf("BridgeSocketPath = %q, want empty", launchCfg.BridgeSocketPath)
 	}
 	got := stderr.String()
-	if !strings.Contains(got, "Linux-only") || !strings.Contains(got, "HTTPS_PROXY") {
+	if !strings.Contains(got, "Linux-only") || !strings.Contains(got, "--child-proxy") {
 		t.Fatalf("stderr = %q, want actionable non-Linux warning", got)
 	}
 	_ = closeBridge()
@@ -261,6 +261,8 @@ func TestStartMCPSandboxBridge_CONNECTThroughScanner(t *testing.T) {
 	cfg.Internal = nil
 	cfg.SSRF.IPAllowlist = []string{"127.0.0.0/8"}
 	cfg.ForwardProxy.Enabled = false
+	parent, calls := newMCPTestParent(t, targetLn.Addr().String())
+	cfg.EgressProxy.URL = parent.URL
 
 	bridge, err := startMCPSandboxBridge(mcpSandboxBridgeStartOptions{
 		Rec:         &proxy.SessionState{},
@@ -303,6 +305,9 @@ func TestStartMCPSandboxBridge_CONNECTThroughScanner(t *testing.T) {
 	}
 	if string(got) != "pong" {
 		t.Fatalf("tunnel echo = %q, want pong", string(got))
+	}
+	if calls.Load() != 1 {
+		t.Fatalf("sandbox tunnel reached parent %d times", calls.Load())
 	}
 }
 

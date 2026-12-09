@@ -525,6 +525,21 @@ forward_proxy:
 | `connect_ports` | `[]` (any port) | **To widen in strict mode or under a required contract** | TCP ports a CONNECT tunnel may open. A tunnel to any other port is refused with HTTP 403 and `connect_port_not_allowed` before DNS, scanning or dial, so the upstream never sees the connection attempt. Applies in audit mode too, like `sni_require_tls`. Entries are 1 to 65535 with no duplicates; order doesn't matter. Removing ports hot-reloads for new tunnels; tunnels already open keep relaying until they close. Adding a port or clearing the list warns and applies in `balanced` and `audit`, and is rejected in `strict` mode or while a required contract such as `flight_recorder.require_receipts` is on (restart to apply). This limits which ports a tunnel can reach; it doesn't make the tunnel's contents visible. A TLS tunnel to an allowed port is still relayed unscanned when `tls_interception` is off or the host is a passthrough domain. |
 | `redirect_websocket_hosts` | `[]` | No | Redirect matching hosts to /ws. Same entry shape as `tls_interception.passthrough_domains`: exact hosts or `*.example.com`, no surrounding whitespace, at most one trailing DNS dot. |
 
+## Egress Proxy
+
+Set `egress_proxy` when Pipelock must reach the network through an operator-approved HTTP proxy.
+
+```yaml
+egress_proxy:
+  url: "http://proxy.vendor.example:8080"
+```
+
+The URL requires an HTTP host and port. Credentials, paths, queries, and fragments are refused. Unset, null, blank, or `false` keeps direct dialing. Pipelock ignores ambient proxy settings for this route. Changing the setting requires a restart.
+
+Pipelock resolves and checks the destination locally, then asks the parent for an HTTP CONNECT tunnel to the checked numeric IP and port. The parent must accept that form of CONNECT, including port 80 if you proxy HTTP sites. A refused or unavailable parent fails the request. Each new connection rechecks the parent's address against the metadata floor and Pipelock's listener addresses. The parent receives no request headers on the CONNECT handshake.
+
+This route covers fetch, absolute-URI HTTP forwarding, raw CONNECT, intercepted HTTPS, `/ws`, and the `reverse_proxy` submit profile. The Linux MCP sandbox bridge and the `mcp proxy --child-proxy` helper use the same route for their outbound HTTP(S). Configured `mcp proxy --upstream` connections, the generic reverse proxy's metadata-safe dialer, webhook and OTLP exporters, and Conductor clients continue to dial directly.
+
 ## TLS Interception
 
 Enables TLS MITM on CONNECT tunnels, allowing pipelock to decrypt, scan, and re-encrypt HTTPS traffic. When enabled, request bodies and headers are scanned for secret exfiltration, and responses are scanned for prompt injection, closing the CONNECT tunnel body-blindness gap.

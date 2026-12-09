@@ -17,6 +17,12 @@ Pipelock supports multiple proxy modes, each with different scanning capabilitie
 
 ## Detailed Breakdown
 
+### Routing through an HTTP parent proxy
+
+Configure [`egress_proxy`](../configuration.md#egress-proxy) when Pipelock has to reach origins through a corporate proxy. Fetch, absolute-URI forwarding, CONNECT, intercepted HTTPS, WebSocket proxying, and reverse submit use this route. Pipelock checks the requested destination and asks the parent to tunnel to the validated numeric IP and port. Origin TLS still uses the requested hostname.
+
+Configured MCP upstreams, generic reverse-proxy upstreams, webhook and OTLP exporters, and Conductor clients dial separately. For a local MCP subprocess, use the [cooperative child proxy](sandbox.md#cooperative-mcp-child-proxy) or the Linux sandbox bridge to bring the child's own web traffic through Pipelock.
+
 ### Fetch Proxy (`/fetch?url=...`)
 
 The highest-protection mode. Designed for AI agents that need web content.

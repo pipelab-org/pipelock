@@ -81,7 +81,7 @@
       },
       "availability": {
         "scope": "mediated_traffic",
-        "qualifier": "Applies only to traffic routed through Pipelock; direct agent egress needs containment or network policy."
+        "qualifier": "Applies only to traffic routed through Pipelock. The MCP child proxy uses cooperative environment settings. Direct agent egress needs containment or network policy."
       },
       "surface_coverage": [
         {

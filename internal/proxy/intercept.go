@@ -139,6 +139,7 @@ type InterceptContext struct {
 	taintRequiresReauth  bool
 	slackStartup         slackIdentityStartup
 	KillSwitch           *killswitch.Controller
+	strictKillSwitch     bool
 	sizeExemptScanBudget *sizeExemptScanBudget
 }
 
@@ -932,7 +933,7 @@ func newInterceptHandler(
 		// IsActiveHTTP) because inner request paths belong to the upstream
 		// origin - /health and /metrics exemptions must not apply here.
 		if ic.KillSwitch != nil {
-			d := ic.KillSwitch.IsActiveForIP(ic.ClientIP)
+			d := egressKillSwitchDecision(ic.KillSwitch, ic.ClientIP, ic.strictKillSwitch)
 			if d.Active {
 				// Keep the taint evidence on the denial without reading the body.
 				initInterceptTaint(ic, r)

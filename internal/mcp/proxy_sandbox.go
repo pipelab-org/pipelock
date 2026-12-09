@@ -19,8 +19,8 @@ import (
 	session "github.com/luckyPipewrench/pipelock/internal/session"
 )
 
-// AcquireSandboxRecorder retains one invocation recorder for the sandbox and
-// its egress bridge, including the task subject. The caller must call release
+// AcquireSandboxRecorder retains one stdio invocation recorder for the child
+// and its egress bridge or helper, including the task subject. The caller must call release
 // after both transports stop. Capacity refusal emits the normal startup denial.
 func AcquireSandboxRecorder(opts MCPProxyOpts) (MCPProxyOpts, func(), error) {
 	release := func() {}
