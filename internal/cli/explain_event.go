@@ -319,12 +319,12 @@ func (c *explainEventCorrelation) add(raw map[string]any, id string, sanitizer e
 	c.total++
 	seq := c.total
 	eventName := eventFieldString(raw, "event")
-	isBlock := explainEventIsBlocking(eventName, firstEventField(raw, "action", "verdict"), raw)
+	isBlock := explainEventIsBlocking(eventName, explainEventVerdict(raw), raw)
 	firstBlock := false
 	if isBlock {
 		c.blocked++
 		firstBlock = c.blocked == 1
-	} else if explainEventOutcome(eventName, firstEventField(raw, "action", "verdict"), raw) == "" {
+	} else if explainEventOutcome(eventName, explainEventVerdict(raw), raw) == "" {
 		c.unknown++
 	}
 	// Non-blocking lines past the display bound are omitted. Blocking lines
@@ -494,7 +494,7 @@ func buildExplainEventReport(raw map[string]any, id, matchedField string, saniti
 		MatchedField:    matchedField,
 		Time:            sanitizer.field(eventFieldString(raw, "time")),
 		Event:           sanitizer.field(eventName),
-		Outcome:         explainEventOutcome(eventName, firstEventField(raw, "action", "verdict"), raw),
+		Outcome:         explainEventOutcome(eventName, explainEventVerdict(raw), raw),
 		Method:          sanitizer.field(eventFieldString(raw, "method")),
 		Target:          sanitizer.eventTarget(target, scannerName),
 		TargetView:      explainEventTargetView(scannerName, reason, target, raw),
@@ -517,7 +517,8 @@ func buildExplainEventReport(raw map[string]any, id, matchedField string, saniti
 }
 
 // explainEventIsBlocking reports whether this audit line is a denial.
-// explainEventOutcome covers event=blocked and action/verdict=block. The
+// explainEventOutcome covers event=blocked and an action, verdict or decision
+// (taint_decision) of block. The
 // audit logger also writes denials that carry neither: kill_switch_deny,
 // airlock_deny, ws_blocked, and sni_mismatch (logged only when the tunnel
 // is refused). Those names are the denial record.
@@ -537,6 +538,12 @@ func explainEventIsBlocking(eventName, action string, raw map[string]any) bool {
 	default:
 		return false
 	}
+}
+
+// explainEventVerdict reads the recorded verdict. Most lines write it as
+// action or verdict; a taint_decision line writes it only as decision.
+func explainEventVerdict(raw map[string]any) string {
+	return firstEventField(raw, "action", "verdict", "decision")
 }
 
 func explainEventOutcome(eventName, action string, raw map[string]any) string {
@@ -632,7 +639,7 @@ func withoutExplainEventUnknownOutcome(notes []string) []string {
 func explainEventOutcomeNotes(raw map[string]any, outcome string) []string {
 	switch outcome {
 	case explainEventOutcomeAllowed:
-		if firstEventField(raw, "action", "verdict") == "ask:allow" {
+		if explainEventVerdict(raw) == "ask:allow" {
 			return []string{"an operator allowed the response after a finding; this is not a clean scan verdict"}
 		}
 		return nil
