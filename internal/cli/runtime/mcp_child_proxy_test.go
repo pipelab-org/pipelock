@@ -140,7 +140,7 @@ func mcpChildTestNode(t *testing.T) string {
 	}
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
-	version := exec.CommandContext(ctx, node, "-e", `const [a,b]=process.versions.node.split(".").map(Number); if(a<24||a===24&&b<5) process.exit(42);`) //nolint:gosec // G204: Node is resolved from the test runner's PATH.
+	version := exec.CommandContext(ctx, node, "-e", `const [a,b]=process.versions.node.split(".").map(Number); if(a<24||a===24&&b<5) process.exit(42);`)
 	var exit *exec.ExitError
 	if err := version.Run(); errors.As(err, &exit) && exit.ExitCode() == 42 {
 		t.Skip("Node 24.5+ is required")
@@ -224,7 +224,7 @@ tls.setDefaultCACertificates([...tls.getCACertificates("default"), fs.readFileSy
 })().catch(err => { console.error(err.cause?.code || err.message); process.exit(3); });`
 			ctx, cancel := context.WithTimeout(t.Context(), 12*time.Second)
 			defer cancel()
-			cmd := exec.CommandContext(ctx, exe, "-test.run=^TestMCPChildProxyCommandProcess$", "--", //nolint:gosec // G204: re-executes the test binary with local test fixtures.
+			cmd := exec.CommandContext(ctx, exe, "-test.run=^TestMCPChildProxyCommandProcess$", "--",
 				"proxy", "--child-proxy", "--config", path, "--", node, "-e", script, "--", rootPath,
 				"https://"+net.JoinHostPort(helperTestHost, port)+"/allowed",
 				"https://"+net.JoinHostPort("denied.vendor.example", port)+"/denied")
@@ -303,7 +303,7 @@ api_allowlist: [%q]
 		"http://"+net.JoinHostPort("denied.vendor.example", originPort)+"/denied")
 	var runErr error
 	if binary := os.Getenv("PIPELOCK_TEST_BINARY"); binary != "" {
-		pipelock := exec.CommandContext(ctx, binary, append([]string{"mcp"}, args...)...) //nolint:gosec // G204: local smoke harness provides the built Pipelock executable.
+		pipelock := exec.CommandContext(ctx, binary, append([]string{"mcp"}, args...)...)
 		pipelock.Stdout, pipelock.Stderr = &stdout, &stderr
 		runErr = pipelock.Run()
 	} else {
