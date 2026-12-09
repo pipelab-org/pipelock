@@ -86,13 +86,6 @@ linters:
       - path: internal/cli/runtime/server_ack_listener_test\.go
         linters: [gosec]
         text: "G302"
-      # The MCP child-proxy tests start the Node runtime found on the test
-      # runner's PATH, re-execute the test binary as the MCP child, and run a
-      # locally built Pipelock binary for the smoke harness. Every command is
-      # a fixed local fixture; no test input selects it.
-      - path: ^internal/cli/runtime/mcp_child_proxy_test\.go$
-        linters: [gosec]
-        text: "G204|G702"
       # The MCP stdio proxy launches the server command the operator names
       # after `pipelock mcp proxy --` (args[ArgsLenAtDash():] in
       # internal/cli/runtime/mcp.go), directly or through the descriptor

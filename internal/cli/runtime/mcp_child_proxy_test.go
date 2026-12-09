@@ -115,22 +115,32 @@ func TestMCPChildProxyTraffic(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Run("go", func(t *testing.T) {
+	t.Run("go-child", func(t *testing.T) {
 		testMCPChildProxyTraffic(t, []string{"--env", helperChildEnv + "=1"}, []string{exe, "-test.run=^TestMCPChildProxyGoProcess$", "--"})
 	})
 	t.Run("node", func(t *testing.T) {
 		node := mcpChildTestNode(t)
-		const script = `
+		const script = nodeVersionGuard + `
 (async () => {
   const [allowed, blocked] = process.argv.slice(1);
   const response = await fetch(allowed);
   if (response.status !== 200 || (await response.text()) !== "local origin reached") process.exit(1);
-  if ((await fetch(blocked)).status !== 403) process.exit(2);
+  // An absolute-URI request gets Pipelock's 403; a refused CONNECT rejects.
+  // The harness separately requires the block log and zero parent or origin traffic.
+  const denied = await fetch(blocked).then(r => r.status, () => "refused");
+  if (denied !== 403 && denied !== "refused") process.exit(2);
   console.log(JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" }));
 })().catch(() => process.exit(3));`
 		testMCPChildProxyTraffic(t, nil, []string{node, "-e", script, "--"})
 	})
 }
+
+// nodeVersionGuard exits 42 on a Node without built-in environment proxy
+// support for fetch (before 24.5). Checking inside the MCP child keeps the
+// test from starting Node directly.
+const nodeVersionGuard = `const [nodeMajor, nodeMinor] = process.versions.node.split(".").map(Number);
+if (nodeMajor < 24 || (nodeMajor === 24 && nodeMinor < 5)) process.exit(42);
+`
 
 func mcpChildTestNode(t *testing.T) string {
 	t.Helper()
@@ -138,16 +148,14 @@ func mcpChildTestNode(t *testing.T) string {
 	if err != nil {
 		t.Skip("Node is unavailable")
 	}
-	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
-	defer cancel()
-	version := exec.CommandContext(ctx, node, "-e", `const [a,b]=process.versions.node.split(".").map(Number); if(a<24||a===24&&b<5) process.exit(42);`)
-	var exit *exec.ExitError
-	if err := version.Run(); errors.As(err, &exit) && exit.ExitCode() == 42 {
-		t.Skip("Node 24.5+ is required")
-	} else if err != nil {
-		t.Fatal(err)
-	}
 	return node
+}
+
+func skipOldNode(t *testing.T, output string) {
+	t.Helper()
+	if strings.Contains(output, "exit status 42") {
+		t.Skip("Node 24.5+ is required")
+	}
 }
 
 func TestMCPChildProxyHTTPS(t *testing.T) {
@@ -208,7 +216,7 @@ func TestMCPChildProxyHTTPS(t *testing.T) {
 			if err := os.WriteFile(path, []byte(yaml), 0o600); err != nil {
 				t.Fatal(err)
 			}
-			const script = `
+			const script = nodeVersionGuard + `
 const [originCA, allowed, blocked] = process.argv.slice(1);
 const fs = require("node:fs");
 const tls = require("node:tls");
@@ -224,12 +232,16 @@ tls.setDefaultCACertificates([...tls.getCACertificates("default"), fs.readFileSy
 })().catch(err => { console.error(err.cause?.code || err.message); process.exit(3); });`
 			ctx, cancel := context.WithTimeout(t.Context(), 12*time.Second)
 			defer cancel()
-			cmd := exec.CommandContext(ctx, exe, "-test.run=^TestMCPChildProxyCommandProcess$", "--",
+			cmd := exec.CommandContext(ctx, exe, "-test.run=^TestMCPChildProxyCommandProcess$", "--", // #nosec G204 G702 -- test re-execs its own binary with fixed arguments
 				"proxy", "--child-proxy", "--config", path, "--", node, "-e", script, "--", rootPath,
 				"https://"+net.JoinHostPort(helperTestHost, port)+"/allowed",
 				"https://"+net.JoinHostPort("denied.vendor.example", port)+"/denied")
 			cmd.Env = append(os.Environ(), "PIPELOCK_TEST_MCP_COMMAND=1", "SSL_CERT_FILE="+rootPath)
-			if out, err := cmd.CombinedOutput(); err != nil || delivered.Load() != 1 || parentCalls.Load() != 1 ||
+			out, err := cmd.CombinedOutput()
+			if err != nil {
+				skipOldNode(t, string(out))
+			}
+			if err != nil || delivered.Load() != 1 || parentCalls.Load() != 1 ||
 				!bytes.Contains(out, []byte("domain not in allowlist: denied.vendor.example")) {
 				t.Fatalf("MCP HTTPS: err=%v, origin=%d, parent=%d\n%s", err, delivered.Load(), parentCalls.Load(), out)
 			}
@@ -301,19 +313,14 @@ api_allowlist: [%q]
 	args = append(args, childArgs...)
 	args = append(args, "http://"+net.JoinHostPort(helperTestHost, originPort)+"/allowed",
 		"http://"+net.JoinHostPort("denied.vendor.example", originPort)+"/denied")
-	var runErr error
-	if binary := os.Getenv("PIPELOCK_TEST_BINARY"); binary != "" {
-		pipelock := exec.CommandContext(ctx, binary, append([]string{"mcp"}, args...)...)
-		pipelock.Stdout, pipelock.Stderr = &stdout, &stderr
-		runErr = pipelock.Run()
-	} else {
-		cmd.SetArgs(args)
-		runErr = cmd.Execute()
-	}
+	cmd.SetArgs(args)
+	runErr := cmd.Execute()
 	if runErr != nil {
+		skipOldNode(t, runErr.Error()+"\n"+stderr.String())
 		t.Fatalf("MCP child proxy: %v\n%s", runErr, stderr.String())
 	}
-	if ctx.Err() != nil || delivered.Load() != 1 || parentCalls.Load() != 1 {
+	if ctx.Err() != nil || delivered.Load() != 1 || parentCalls.Load() != 1 ||
+		!strings.Contains(stderr.String(), "domain not in allowlist: denied.vendor.example") {
 		t.Fatalf("context=%v, parent calls=%d, origin deliveries=%d\n%s", ctx.Err(), parentCalls.Load(), delivered.Load(), stderr.String())
 	}
 }
