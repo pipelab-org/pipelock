@@ -373,22 +373,28 @@ func (c *explainEventCorrelation) add(raw map[string]any, id string, sanitizer e
 
 // finish returns the primary event's report with the correlation fields added.
 // A lone event comes back exactly as it was built, with no correlation fields.
+// explainEventPromoteDeny labels a blocking deny event that recorded no
+// verdict (kill_switch_deny and the other deny names) as blocked.
+func explainEventPromoteDeny(report explainEventReport, blocking bool) explainEventReport {
+	if blocking && report.Outcome == "" {
+		report.Outcome = explainEventOutcomeBlocked
+		report.Notes = withoutExplainEventUnknownOutcome(report.Notes)
+	}
+	return report
+}
+
 func (c *explainEventCorrelation) finish() explainEventReport {
 	if c.total == 1 {
-		return c.first
+		// A lone deny event such as kill_switch_deny carries no action
+		// field. It is the same denial as when it shares a request id, so
+		// it gets the same verdict.
+		return explainEventPromoteDeny(c.first, c.blocked > 0)
 	}
 	report := c.first
 	primarySeq := 1
 	if c.blocked > 0 {
-		report = c.block
+		report = explainEventPromoteDeny(c.block, true)
 		primarySeq = c.blockSummary.Sequence
-		// Deny events such as kill_switch_deny carry no action field, so the
-		// single-event verdict stays unknown. Once one is chosen as the
-		// blocking event among several, the headline has to say so.
-		if report.Outcome == "" {
-			report.Outcome = explainEventOutcomeBlocked
-			report.Notes = withoutExplainEventUnknownOutcome(report.Notes)
-		}
 	}
 	events := append([]explainEventCorrelatedEvent(nil), c.events...)
 	marked := false

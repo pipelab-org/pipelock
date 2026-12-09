@@ -524,18 +524,29 @@ func TestScanExplainEvent_ExplicitVerdictBeatsDenyEventName(t *testing.T) {
 	}
 }
 
-func TestScanExplainEvent_SingleDenyByNameUnchanged(t *testing.T) {
-	line := `{"event":"kill_switch_deny","request_id":"req-multi","deny_message":"all traffic halted","remediation_hint":"Turn the kill switch off."}` + "\n"
+// A lone deny event gets the same blocked verdict it gets beside other events.
+func TestScanExplainEvent_SingleDenyByNameIsBlocked(t *testing.T) {
+	for _, name := range []audit.EventType{audit.EventKillSwitchDeny, audit.EventAirlockDeny, audit.EventWSBlocked, audit.EventSNIMismatch} {
+		t.Run(string(name), func(t *testing.T) {
+			line := `{"event":"` + string(name) + `","request_id":"req-multi","remediation_hint":"Clear the denial."}` + "\n"
+			lookup, err := scanExplainEvent(strings.NewReader(line), corrReqID)
+			if err != nil || !lookup.found {
+				t.Fatalf("found=%t err=%v", lookup.found, err)
+			}
+			report := lookup.report
+			if report.Event != string(name) || report.Outcome != explainEventOutcomeBlocked || len(report.CorrelatedEvents) != 0 || report.CorrelatedTotal != 0 {
+				t.Fatalf("lone deny report = %+v, want outcome blocked and no correlation", report)
+			}
+			if strings.Contains(strings.Join(report.Notes, "\n"), "recorded outcome is unknown") {
+				t.Fatalf("notes = %v, want no unknown-outcome note", report.Notes)
+			}
+		})
+	}
+	// An explicit non-block verdict on a deny-named line still wins.
+	line := `{"event":"kill_switch_deny","request_id":"req-multi","action":"allow"}` + "\n"
 	lookup, err := scanExplainEvent(strings.NewReader(line), corrReqID)
-	if err != nil || !lookup.found {
-		t.Fatalf("found=%t err=%v", lookup.found, err)
-	}
-	report := lookup.report
-	if report.Event != string(audit.EventKillSwitchDeny) || report.Outcome != "" || len(report.CorrelatedEvents) != 0 || report.CorrelatedTotal != 0 {
-		t.Fatalf("single deny report changed: %+v", report)
-	}
-	if !strings.Contains(strings.Join(report.Notes, "\n"), "recorded outcome is unknown") {
-		t.Fatalf("notes = %v, want the unknown-outcome note", report.Notes)
+	if err != nil || !lookup.found || lookup.report.Outcome != explainEventOutcomeAllowed {
+		t.Fatalf("explicit allow on a deny-named line = %+v err=%v, want allowed", lookup.report, err)
 	}
 }
 
