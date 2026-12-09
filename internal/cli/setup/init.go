@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"net"
 	"net/url"
 	"os"
@@ -626,6 +627,34 @@ func writeConfig(cfg *config.Config, configPath, preset string) error {
 		return fmt.Errorf("writing %s: %w", configPath, err)
 	}
 
+	return prepareInitAuditFile(cfg, dir)
+}
+
+// prepareInitAuditFile makes sure the audit log init points at is a private
+// regular file before the proxy appends to it. The audit logger appends to an
+// existing file as-is, so init refuses a path that is not a regular file or
+// that other users can read, rather than silently changing the operator's
+// permissions.
+func prepareInitAuditFile(cfg *config.Config, configDir string) error {
+	if cfg.Logging.File != initAuditLogFile {
+		return nil
+	}
+	path := filepath.Join(configDir, initAuditLogFile)
+	info, err := os.Lstat(path)
+	switch {
+	case errors.Is(err, fs.ErrNotExist):
+		f, createErr := os.OpenFile(filepath.Clean(path), os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+		if createErr != nil {
+			return fmt.Errorf("creating audit log %s: %w", path, createErr)
+		}
+		return f.Close()
+	case err != nil:
+		return fmt.Errorf("checking audit log %s: %w", path, err)
+	case !info.Mode().IsRegular():
+		return fmt.Errorf("audit log path %s exists and is not a regular file; move it aside and rerun init", path)
+	case info.Mode().Perm()&0o077 != 0:
+		return fmt.Errorf("existing audit log %s is readable by other users (mode %#o); run chmod 600 %s or remove it, then rerun init", path, info.Mode().Perm(), path)
+	}
 	return nil
 }
 
