@@ -3338,8 +3338,8 @@ logging:
 | Field | Default | Description |
 |-------|---------|-------------|
 | `format` | `"json"` | json or text |
-| `output` | `"stdout"` | stdout, file, or both |
-| `file` | `""` | Log file path |
+| `output` | `"stdout"` | stdout, file, or both. `pipelock init` writes `both` so a fresh config keeps stdout and a local audit file. |
+| `file` | `""` | Log file path. `pipelock init` sets this to `audit.jsonl` next to the config when the preset doesn't already name a file. |
 | `include_allowed` | `true` | Log allowed requests |
 | `include_blocked` | `true` | Log blocked requests |
 
@@ -4301,7 +4301,7 @@ dashboard_snapshot:
 | Field | Default | Description |
 |-------|---------|-------------|
 | `enabled` | `true` | Enable evidence recording. **On by default**, but recording requires `dir` and a signing key — `enabled: true` with no `dir` is inert (nothing written), not an error. `pipelock init` provisions both. Set `enabled: false` to opt out. |
-| `dir` | (empty) | Directory for evidence files. Recorder is inert until set; `pipelock init` generates one. |
+| `dir` | (empty) | Directory for evidence files. Recorder is inert until set; `pipelock init` generates one. A fresh init file omits the default evidence-health block, the default dashboard snapshot block, and an anchor block that has no anchor point, so you can set `receipt_format: v3` without deleting those sections. Evidence health and the dashboard snapshot stay at their defaults. Add `anchor.rekor_url` or `anchor.local_log` when you want auto-anchoring. |
 | `checkpoint_interval` | `1000` | Entries between signed checkpoints |
 | `retention_days` | `0` | Auto-expire raw-escrow sidecars after N days. JSONL receipt-chain shards are preserved for offline verification. 0 = keep forever. |
 | `redact` | `true` | DLP-redact evidence content before writing. Signed receipts are scanned on their content fields only; Pipelock's own hashes, signatures, keys, nonces, generated IDs, run-session suffixes and computed policy hashes are never scanned. A matching content field is redacted before signing; a matching identity field (action, request, session or defer ID) or a match that spans fields refuses that one receipt with `receipt content rejected` and leaves the chain healthy. Session roots and signed decision records are never redacted: a match refuses them. A principal, actor, supplied policy hash or session base that matches is refused at startup, reload, or receipt group and Guard activation (`configuration content trips the receipt detector`, naming the field and pattern); Guard refuses the run even without `require_receipts`. The receipt content check and capture redaction retain startup DLP patterns, environment and file secrets and their minimum length, canary tokens, and seed-phrase detection until restart. They are built from the local config, so DLP and canary inputs from a Conductor policy bundle never reach them, even after a restart. See [Receipt content boundary](guides/receipt-verification.md#receipt-content-boundary). |
