@@ -541,6 +541,7 @@ func TestEgressProxyCONNECTResponse(t *testing.T) {
 	}{
 		{"informational", hints + "Link: </asset>\r\n\r\nHTTP/1.1 100 Continue\r\n\r\n" + success + "\r\n" + tunnelBytes, ""},
 		{"switching protocols", "HTTP/1.1 101 Switching Protocols\r\n\r\n" + success + "\r\n", "HTTP 101"},
+		{"bare status code", "HTTP/1.1 200\r\n\r\n" + tunnelBytes, ""},
 		{"framing ignored", success + "Content-Length: invalid\r\nContent-Length: 17\r\nTransfer-Encoding: gzip\r\n\r\n" + tunnelBytes, ""},
 		{"malformed status", "HTTP/1.1 +20 Invalid\r\n\r\n", "malformed"},
 		{"malformed headers", success + "Bad Header: " + challenge + "\r\n\r\n", "malformed"},

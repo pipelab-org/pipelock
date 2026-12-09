@@ -301,8 +301,10 @@ func readEgressProxyResponse(br *bufio.Reader) (int, error) {
 	}
 	version, statusLine, _ := strings.Cut(strings.TrimSuffix(line, "\r\n"), " ")
 	major, _, versionOK := http.ParseHTTPVersion(version)
-	code, reason, hasReasonSeparator := strings.Cut(statusLine, " ")
-	if !versionOK || len(code) != 3 || !hasReasonSeparator || !httpguts.ValidHeaderFieldValue(reason) {
+	// RFC 9112 makes the reason phrase optional; accept a bare status code
+	// as net/http does, so a terse parent is not refused for style.
+	code, reason, _ := strings.Cut(statusLine, " ")
+	if !versionOK || len(code) != 3 || !httpguts.ValidHeaderFieldValue(reason) {
 		return 0, invalid
 	}
 	status, err := strconv.Atoi(code)
