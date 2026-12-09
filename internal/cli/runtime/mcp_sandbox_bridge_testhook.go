@@ -9,13 +9,16 @@ import (
 	"context"
 	"errors"
 	"io"
+	"net"
 	"os"
 
 	"github.com/luckyPipewrench/pipelock/internal/audit"
 	"github.com/luckyPipewrench/pipelock/internal/config"
 	"github.com/luckyPipewrench/pipelock/internal/contract/proxydecision"
+	"github.com/luckyPipewrench/pipelock/internal/edition"
 	"github.com/luckyPipewrench/pipelock/internal/envelope"
 	"github.com/luckyPipewrench/pipelock/internal/killswitch"
+	"github.com/luckyPipewrench/pipelock/internal/launchcontract"
 	"github.com/luckyPipewrench/pipelock/internal/mcp"
 	"github.com/luckyPipewrench/pipelock/internal/metrics"
 	"github.com/luckyPipewrench/pipelock/internal/receipt"
@@ -38,6 +41,9 @@ type mcpSandboxBridgeStartOptions struct {
 	V2ReceiptEmitter *proxydecision.Emitter
 	ReceiptGroup     *mcp.MCPReceiptGroup
 	EnvelopeEmitter  *envelope.Emitter
+	ChildIdentity    *edition.AgentIdentity
+	ChildAgent       *edition.ResolvedAgent
+	OperatorListener net.Listener
 }
 
 type startMCPSandboxBridgeFunc func(mcpSandboxBridgeStartOptions) (*mcpSandboxBridge, error)
@@ -57,12 +63,15 @@ type mcpSandboxBridgeSetupOptions struct {
 	V2ReceiptEmitter *proxydecision.Emitter
 	ReceiptGroup     *mcp.MCPReceiptGroup
 	EnvelopeEmitter  *envelope.Emitter
+	OperatorListener net.Listener
 	Stderr           io.Writer
 	LaunchConfig     *sandbox.LaunchConfig
 	StartBridge      startMCPSandboxBridgeFunc
 }
 
-type mcpSandboxBridge struct{}
+type mcpSandboxBridge struct{ childEnv []launchcontract.Variable }
+
+func (*mcpSandboxBridge) Close() error { return nil }
 
 // setupMCPSandboxBridge deliberately leaves BridgeSocketPath empty in the
 // hardening proof build. sandbox-init then direct-execs the fixture, making

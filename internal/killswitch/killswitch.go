@@ -127,9 +127,14 @@ func buildRuntime(cfg *config.Config) *runtime {
 // exemptions. Use this for non-HTTP callers (e.g. the Scan API handler) that
 // perform their own exemption logic.
 func (c *Controller) IsActive() bool {
+	return c.EnforcementDecision().Active
+}
+
+// EnforcementDecision applies the kill switch without HTTP or IP exemptions.
+func (c *Controller) EnforcementDecision() Decision {
 	c.deferredMu.RLock()
 	defer c.deferredMu.RUnlock()
-	return c.computeDecision(c.cfg.Load()).Active
+	return c.computeDecision(c.cfg.Load())
 }
 
 // IsActiveForIP checks whether the kill switch should deny a request from

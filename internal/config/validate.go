@@ -672,6 +672,9 @@ func (c *Config) ValidateWithWarnings() ([]Warning, error) {
 	if err := c.validateFetchProxy(); err != nil {
 		return warnings, err
 	}
+	if _, err := c.EgressProxy.DialAddress(); err != nil {
+		return warnings, err
+	}
 	if err := c.validateResponseScanning(&warnings); err != nil {
 		return warnings, err
 	}

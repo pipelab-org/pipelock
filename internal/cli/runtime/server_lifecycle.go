@@ -539,6 +539,7 @@ func (s *Server) Start(ctx context.Context) (startErr error) {
 	}
 	defer func() { _ = fetchLn.Close() }()
 	boundFetchAddr := fetchLn.Addr().String()
+	fetchLn = s.proxy.RegisterEgressProxyListener(fetchLn)
 	readyNotified := false
 	defer func() {
 		if readyNotified {
@@ -796,6 +797,7 @@ func (s *Server) Start(ctx context.Context) (startErr error) {
 			return err
 		}
 
+		apiLn = s.proxy.RegisterEgressProxyListener(apiLn)
 		apiSrv := newHTTPServer(apiMux)
 		lifecycleWG.Add(1)
 		go func() { //nolint:gosec // G118: graceful shutdown after <-ctx.Done(); using ctx as parent would skip the grace period
@@ -892,6 +894,7 @@ func (s *Server) Start(ctx context.Context) (startErr error) {
 			}
 			return err
 		}
+		scanAPILn = s.proxy.RegisterEgressProxyListener(scanAPILn)
 		if cfg.ScanAPI.ConnectionLimit > 0 {
 			scanAPILn = netutil.LimitListener(scanAPILn, cfg.ScanAPI.ConnectionLimit)
 		}
@@ -1044,6 +1047,7 @@ func (s *Server) Start(ctx context.Context) (startErr error) {
 			return err
 		}
 
+		mcpLn = s.proxy.RegisterEgressProxyListener(mcpLn)
 		// The listener follows the proxy's live session store and shares its capacity.
 		mcpStore := s.proxy.SessionStore()
 		mcpDoWWiring := s.currentMCPDoWRuntime().Wiring()
@@ -1194,7 +1198,9 @@ func (s *Server) Start(ctx context.Context) (startErr error) {
 			}
 			listenerOpts.ListenerShutdownTimeout = listenerShutdownTimeout
 			warnMCPRequestAuditMode(s.opts.Stderr, s.proxy.CurrentConfig())
-			mcpErr <- mcp.RunHTTPListenerProxy(ctx, mcpLn, s.opts.MCPUpstream, s.opts.Stderr, listenerOpts)
+			mcpErr <- runAndReleaseListener(mcpLn, func() error {
+				return mcp.RunHTTPListenerProxy(ctx, mcpLn, s.opts.MCPUpstream, s.opts.Stderr, listenerOpts)
+			})
 		}()
 	}
 
@@ -1242,6 +1248,7 @@ func (s *Server) Start(ctx context.Context) (startErr error) {
 			return err
 		}
 
+		rpLn = s.proxy.RegisterEgressProxyListener(rpLn)
 		rpGate := &httpstream.Gate{}
 		rpSrv := newReverseProxyServer(rpGate.Wrap(rpHandler))
 		rpLn = newLimitListener(rpLn, reverseProxyMaxConns)
@@ -1292,6 +1299,7 @@ func (s *Server) Start(ctx context.Context) (startErr error) {
 				}
 				return err
 			}
+			ln = s.proxy.RegisterEgressProxyListener(ln)
 			srv := newHTTPServer(AgentHandler(name, handler))
 			srv.WriteTimeout = agentWriteTimeout
 			// Register with proxy so its shutdown goroutine gracefully
@@ -1597,4 +1605,15 @@ func (s *Server) shutdownAgentServers() {
 			_, _ = fmt.Fprintf(s.opts.Stderr, "pipelock: agent listener drain incomplete; receipts for this run will not be sealed as complete: %v\n", err)
 		}
 	}
+}
+
+// runAndReleaseListener runs a listener server and then closes the listener.
+// A server can return before Serve, for example when an upstream preflight is
+// refused, which would otherwise leave the port bound and any egress
+// self-loop registration in place. A second close after a served shutdown is
+// harmless.
+func runAndReleaseListener(ln net.Listener, run func() error) error {
+	err := run()
+	_ = ln.Close()
+	return err
 }

@@ -942,7 +942,7 @@
       "fields": "`phase` and `effect_relation` from the decision that gates client delivery or stops the response, `policy.source` is `request_snapshot` with the digest of the config revision that decided this action, retained from that revision; otherwise `unavailable` and `hash` is omitted. A hash read at emit from the live resolver is not that revision, `caller.authn` is `none`, `shield` is included when the response summary is in scope, and omitted otherwise.",
       "when": "`summary != nil`"
     },
-    "internal/proxy/proxy.go/(*Proxy).buildHandler/emitRecordedReceipt/d1019563dc5a0f98": {
+    "internal/proxy/proxy.go/(*Proxy).buildHandler/emitRecordedReceipt/6439aba30d7f001d": {
       "fields": "`phase` and `effect_relation` from the decision that gates the request or frame send, `policy.source` is `request_snapshot` with the digest of the config revision that decided this action, retained from that revision; otherwise `unavailable` and `hash` is omitted. A hash read at emit from the live resolver is not that revision, `caller.authn` is `none`.",
       "when": "`d.Active` and `r.URL.IsAbs() && r.URL.Host != \"\"`"
     },
@@ -2033,7 +2033,7 @@
     "internal/proxy/proxy.go/(*Proxy).applyShieldResponse/confirmResponseDecision/0fa39a1ebafe7a47": "downstream_delivery",
     "internal/proxy/proxy.go/(*Proxy).applyShieldResponse/confirmShieldIntervention/925dfe4dc7b3c96f": "downstream_delivery",
     "internal/proxy/proxy.go/(*Proxy).applyShieldResponse/confirmShieldIntervention/483043502a063c8a": "downstream_delivery",
-    "internal/proxy/proxy.go/(*Proxy).buildHandler/emitRecordedReceipt/d1019563dc5a0f98": "upstream_send",
+    "internal/proxy/proxy.go/(*Proxy).buildHandler/emitRecordedReceipt/6439aba30d7f001d": "upstream_send",
     "internal/proxy/proxy.go/(*Proxy).emitOutcomeReceiptWithPattern/emitReceiptFailureMarker/4a6b7eaa7b40d096": "none",
     "internal/proxy/proxy.go/(*Proxy).emitReceiptFailureMarker/EmitDurable/b0eba2e694c5618c": "none",
     "internal/proxy/proxy.go/emitReceiptFailureMarkerWithLogger/EmitDurable/a6c1bc49eec9d7d0": "none",

@@ -681,7 +681,7 @@ func (p *Proxy) handleConnect(w http.ResponseWriter, r *http.Request) {
 
 	killSwitchActive := false
 	if p.ks != nil {
-		killSwitchActive = p.ks.IsActiveHTTP(r).Active
+		killSwitchActive = p.forwardKillSwitchDecision(r).Active
 	}
 	gate, gateErr := EvaluateGate(ContractGateInput{
 		Loader:           snapshotContractLoader,
@@ -900,7 +900,7 @@ func (p *Proxy) handleConnect(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		p.logger.LogError(targetCtx, err)
-		writeHTTPError(w, "tunnel dial failed", http.StatusBadGateway)
+		writeHTTPError(w, egressDialErrorMessage(err, "tunnel dial failed"), http.StatusBadGateway)
 		outcomeStatus = strconv.Itoa(http.StatusBadGateway)
 		outcomeReason = "dial_failed"
 		return
@@ -954,6 +954,22 @@ func (p *Proxy) handleConnect(w http.ResponseWriter, r *http.Request) {
 	})
 	defer stopLicenseClose()
 
+	tunnelCtx := r.Context()
+	stopKillWatch := func() {}
+	if p.ks != nil && (p.childForwardIdentity != nil || p.egressProxy.addr != "") {
+		watchedCtx, cancelTunnel := context.WithCancelCause(tunnelCtx)
+		tunnelCtx = watchedCtx
+		defer cancelTunnel(nil)
+		stopKillWatch = watchEgressKillSwitch(tunnelCtx, p.ks, clientIP, !shouldIntercept || p.childForwardIdentity != nil, func() {
+			cancelTunnel(errConnectKillSwitch)
+			_ = clientConn.Close()
+			if revocationTarget != nil {
+				_ = revocationTarget.Close()
+			}
+		})
+		defer stopKillWatch()
+	}
+
 	// Send 200 Connection Established. A hijacked connection bypasses net/http's
 	// normal header serialization, so carry the already-validated recorded
 	// receipt explicitly when required-receipt admission completed.
@@ -973,6 +989,13 @@ func (p *Proxy) handleConnect(w http.ResponseWriter, r *http.Request) {
 	if shouldIntercept {
 		p.confirmObservedEffect(r.Context(), allowReceipt, tunnelEffect, handshakeErr == nil)
 	}
+	if handshakeErr != nil && errors.Is(context.Cause(tunnelCtx), errConnectKillSwitch) {
+		// The watcher closed the client before the 200 reached it, so the
+		// status stays unknown; only the kill-switch reason is established.
+		outcomeBytes = 0
+		outcomeReason = killSwitchActiveReason
+		return
+	}
 
 	// SNI verification: read ClientHello via Peek, check SNI matches CONNECT
 	// target. Peek() leaves bytes in the buffer for the relay to forward.
@@ -983,6 +1006,12 @@ func (p *Proxy) handleConnect(w http.ResponseWriter, r *http.Request) {
 	if cfg.ForwardProxy.SNIVerificationEnabled() {
 		resized, sniHost, category, sniErr := verifySNI(clientReader, clientConn, host, sniReadTimeoutDefault)
 		clientReader = resized
+		if errors.Is(context.Cause(tunnelCtx), errConnectKillSwitch) {
+			outcomeStatus = strconv.Itoa(http.StatusOK)
+			outcomeBytes = 0
+			outcomeReason = killSwitchActiveReason
+			return
+		}
 		if sniErr == nil && cfg.ForwardProxy.SNIRequireTLSEnabled() &&
 			(category == sniCategoryNotTLS || category == sniCategoryNoExtension) {
 			// sni_require_tls: refuse to splice an opaque, unscanned tunnel. A
@@ -1029,7 +1058,7 @@ func (p *Proxy) handleConnect(w http.ResponseWriter, r *http.Request) {
 		// Wrap clientConn with buffered reader so any bytes peeked during
 		// SNI verification (ClientHello) are available to the TLS server.
 		interceptConn := wrapBufferedReaders(clientConn, clientReader, sniBaseReader)
-		interceptCtx, interceptCancelCause := context.WithCancelCause(r.Context())
+		interceptCtx, interceptCancelCause := context.WithCancelCause(tunnelCtx)
 		defer interceptCancelCause(nil)
 		// An airlock cancellation carries its own cause so a request it
 		// interrupts is not recorded as a client disconnect.
@@ -1055,7 +1084,7 @@ func (p *Proxy) handleConnect(w http.ResponseWriter, r *http.Request) {
 			interceptRec = sess
 		}
 		issuerRuntime, _ := r.Context().Value(ctxKeyIssuerRuntime).(*issuerCookieRuntime)
-		if err := interceptTunnel(interceptCtx, interceptConn, &InterceptContext{
+		interceptErr := interceptTunnel(interceptCtx, interceptConn, &InterceptContext{
 			TargetHost:         host,
 			TargetPort:         port,
 			Config:             cfg,
@@ -1082,11 +1111,16 @@ func (p *Proxy) handleConnect(w http.ResponseWriter, r *http.Request) {
 			EnvelopeEmitterSet: true,
 			Recorder:           interceptRec,
 			KillSwitch:         p.ks,
+			strictKillSwitch:   p.childForwardIdentity != nil,
 			tunnelAdmission:    selectedReceiptShard,
-		}); err != nil {
-			p.logger.LogError(targetCtx, err)
+		})
+		switch {
+		case errors.Is(context.Cause(tunnelCtx), errConnectKillSwitch):
+			outcomeReason = killSwitchActiveReason
+		case interceptErr != nil:
+			p.logger.LogError(targetCtx, interceptErr)
 			outcomeReason = "intercept_error"
-		} else {
+		default:
 			outcomeReason = "intercept_complete"
 		}
 		outcomeStatus = strconv.Itoa(http.StatusOK)
@@ -1117,10 +1151,23 @@ func (p *Proxy) handleConnect(w http.ResponseWriter, r *http.Request) {
 		outcomeReason = "airlock"
 		return
 	}
+	if errors.Is(context.Cause(tunnelCtx), errConnectKillSwitch) ||
+		((p.egressProxy.addr != "" || p.childForwardIdentity != nil) && p.ks != nil && p.ks.IsActive()) {
+		outcomeStatus = strconv.Itoa(http.StatusOK)
+		outcomeBytes = 0
+		outcomeReason = killSwitchActiveReason
+		return
+	}
 	if clientReader.Buffered() > 0 {
 		buffered := make([]byte, clientReader.Buffered())
 		_, _ = clientReader.Read(buffered)
 		_, _ = targetConn.Write(buffered)
+	}
+	if errors.Is(context.Cause(tunnelCtx), errConnectKillSwitch) {
+		outcomeStatus = strconv.Itoa(http.StatusOK)
+		outcomeBytes = 0
+		outcomeReason = killSwitchActiveReason
+		return
 	}
 	clientRelayConn := wrapBufferedReaders(clientConn, clientReader, sniBaseReader)
 
@@ -1129,6 +1176,7 @@ func (p *Proxy) handleConnect(w http.ResponseWriter, r *http.Request) {
 
 	// Bidirectional relay with idle timeout
 	idleTimeout := time.Duration(cfg.ForwardProxy.IdleTimeoutSeconds) * time.Second
+	stopKillWatch() // the relay below checks the same switch
 	totalBytes, relayErr := bidirectionalCopyWithError(clientRelayConn, targetConn, idleTimeout, time.Time{}, p.ks)
 	outcomeStatus = strconv.Itoa(http.StatusOK)
 	outcomeBytes = totalBytes
@@ -2384,7 +2432,7 @@ func (p *Proxy) handleForwardHTTP(w http.ResponseWriter, r *http.Request) {
 
 	killSwitchActive := false
 	if p.ks != nil {
-		killSwitchActive = p.ks.IsActiveHTTP(r).Active
+		killSwitchActive = p.forwardKillSwitchDecision(r).Active
 	}
 	gate, gateErr := EvaluateGate(ContractGateInput{
 		Loader:           snapshotContractLoader,
@@ -3006,7 +3054,7 @@ func (p *Proxy) handleForwardHTTP(w http.ResponseWriter, r *http.Request) {
 			outcomeReason = httpstream.Cancelled
 			return
 		}
-		writeHTTPError(w, "forward proxy fetch failed", http.StatusBadGateway)
+		writeHTTPError(w, egressDialErrorMessage(err, "forward proxy fetch failed"), http.StatusBadGateway)
 		outcomeStatus = strconv.Itoa(http.StatusBadGateway)
 		outcomeReason = "fetch_failed"
 		return

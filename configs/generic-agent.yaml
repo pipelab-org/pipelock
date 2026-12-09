@@ -8,6 +8,9 @@
 # Tip: once you've tuned false positives, switch action to "block" or "strip".
 
 version: 1
+
+# Optional operator-approved HTTP parent proxy (direct dialing by default).
+# egress_proxy: {url: "http://proxy.vendor.example:8080"}
 mode: balanced
 
 api_allowlist:

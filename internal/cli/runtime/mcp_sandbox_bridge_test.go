@@ -9,19 +9,25 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"encoding/pem"
 	"errors"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	goruntime "runtime"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/luckyPipewrench/pipelock/internal/audit"
+	"github.com/luckyPipewrench/pipelock/internal/certgen"
 	"github.com/luckyPipewrench/pipelock/internal/config"
+	"github.com/luckyPipewrench/pipelock/internal/edition"
+	"github.com/luckyPipewrench/pipelock/internal/envelope"
 	"github.com/luckyPipewrench/pipelock/internal/httpstream"
 	"github.com/luckyPipewrench/pipelock/internal/killswitch"
 	"github.com/luckyPipewrench/pipelock/internal/mcp"
@@ -97,7 +103,12 @@ func TestSetupMCPSandboxBridge_LinuxStartsBridge(t *testing.T) {
 
 func TestSetupMCPSandboxBridge_StartError(t *testing.T) {
 	t.Parallel()
+	t.Run("sandbox setup", testSetupMCPSandboxBridgeStartError)
+	t.Run("child preparation", testMCPChildProxyPreparationCleanup)
+}
 
+func testSetupMCPSandboxBridgeStartError(t *testing.T) {
+	t.Helper()
 	cfg := config.Defaults()
 	wantErr := errors.New("bridge unavailable")
 	launchCfg := sandbox.LaunchConfig{}
@@ -124,6 +135,86 @@ func TestSetupMCPSandboxBridge_StartError(t *testing.T) {
 	}
 	if launchCfg.BridgeSocketPath != "" {
 		t.Fatalf("BridgeSocketPath = %q, want empty", launchCfg.BridgeSocketPath)
+	}
+}
+
+func testMCPChildProxyPreparationCleanup(t *testing.T) {
+	t.Helper()
+	cfg := config.Defaults()
+	cfg.TLSInterception.Enabled = true
+	certDir := t.TempDir()
+	cfg.TLSInterception.CACertPath = filepath.Join(certDir, "ca.pem")
+	cfg.TLSInterception.CAKeyPath = filepath.Join(certDir, "ca-key.pem")
+	cert, key, _, err := certgen.GenerateCA("Child proxy startup test", time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := certgen.SaveCA(cfg.TLSInterception.CACertPath, cfg.TLSInterception.CAKeyPath, cert, key); err != nil {
+		t.Fatal(err)
+	}
+	roots := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: cert.Raw})
+	rootFailure := errors.New("system root fixture unavailable")
+	for _, tc := range []struct{ name, want string }{
+		{"system roots", "MCP child proxy system roots"},
+		{"bundle write", "create CA cache directory"},
+		{"success", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var addr, dir string
+			dialer := net.Dialer{Timeout: time.Second}
+			bridge, err := startMCPSandboxBridge(mcpSandboxBridgeStartOptions{
+				Context: t.Context(), Config: cfg, AuditLogger: audit.NewNop(), Rec: &proxy.SessionState{},
+				ChildIdentity: &edition.AgentIdentity{Name: "fixture", Auth: envelope.ActorAuthBound},
+				childSystemRoots: func(b *mcpSandboxBridge) ([]byte, error) {
+					t.Cleanup(func() { _ = b.Close() })
+					addr, dir = b.listener.Addr().String(), b.dir
+					conn, err := dialer.DialContext(t.Context(), "tcp4", addr)
+					if err != nil {
+						t.Fatalf("TCP listener was not bound during preparation: %v", err)
+					}
+					_ = conn.Close()
+					if _, err := os.Stat(dir); err != nil {
+						t.Fatalf("bundle directory unavailable during preparation: %v", err)
+					}
+					switch tc.name {
+					case "system roots":
+						return nil, rootFailure
+					case "bundle write":
+						// A file at the cache directory path prevents bundle creation,
+						// including when the test runs with elevated privileges.
+						if err := os.WriteFile(filepath.Join(dir, "pipelock"), nil, 0o600); err != nil {
+							t.Fatal(err)
+						}
+					}
+					return roots, nil
+				},
+			})
+			if tc.want == "" {
+				if err != nil {
+					t.Fatal(err)
+				}
+				if closeErr := bridge.Close(); closeErr != nil {
+					t.Fatal(closeErr)
+				}
+			} else {
+				if bridge != nil || err == nil || !strings.Contains(err.Error(), tc.want) {
+					t.Fatalf("startup error = %v, want %s", err, tc.want)
+				}
+				if tc.name == "system roots" && !errors.Is(err, rootFailure) {
+					t.Fatalf("startup error = %v, want wrapped root failure", err)
+				}
+			}
+			if addr == "" || dir == "" {
+				t.Fatal("startup did not reach child proxy preparation")
+			}
+			if conn, err := dialer.DialContext(t.Context(), "tcp4", addr); err == nil {
+				_ = conn.Close()
+				t.Errorf("TCP listener at %s is still accepting connections", addr)
+			}
+			if _, err := os.Stat(dir); !errors.Is(err, os.ErrNotExist) {
+				t.Errorf("bundle directory stat after cleanup = %v, want not exist", err)
+			}
+		})
 	}
 }
 
@@ -160,7 +251,7 @@ func TestSetupMCPSandboxBridge_NonLinuxWarns(t *testing.T) {
 		t.Fatalf("BridgeSocketPath = %q, want empty", launchCfg.BridgeSocketPath)
 	}
 	got := stderr.String()
-	if !strings.Contains(got, "Linux-only") || !strings.Contains(got, "HTTPS_PROXY") {
+	if !strings.Contains(got, "Linux-only") || !strings.Contains(got, "--child-proxy") {
 		t.Fatalf("stderr = %q, want actionable non-Linux warning", got)
 	}
 	_ = closeBridge()
@@ -261,6 +352,8 @@ func TestStartMCPSandboxBridge_CONNECTThroughScanner(t *testing.T) {
 	cfg.Internal = nil
 	cfg.SSRF.IPAllowlist = []string{"127.0.0.0/8"}
 	cfg.ForwardProxy.Enabled = false
+	parent, calls := newMCPTestParent(t, targetLn.Addr().String())
+	cfg.EgressProxy.URL = parent.URL
 
 	bridge, err := startMCPSandboxBridge(mcpSandboxBridgeStartOptions{
 		Rec:         &proxy.SessionState{},
@@ -303,6 +396,9 @@ func TestStartMCPSandboxBridge_CONNECTThroughScanner(t *testing.T) {
 	}
 	if string(got) != "pong" {
 		t.Fatalf("tunnel echo = %q, want pong", string(got))
+	}
+	if calls.Load() != 1 {
+		t.Fatalf("sandbox tunnel reached parent %d times", calls.Load())
 	}
 }
 

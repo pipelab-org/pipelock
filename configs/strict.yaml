@@ -5,6 +5,9 @@
 # or any scenario where exfiltration prevention is non-negotiable.
 
 version: 1
+
+# Optional operator-approved HTTP parent proxy (direct dialing by default).
+# egress_proxy: {url: "http://proxy.vendor.example:8080"}
 mode: strict
 
 api_allowlist:

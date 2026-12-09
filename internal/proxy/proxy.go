@@ -672,6 +672,9 @@ type Proxy struct {
 	ksAPI                *killswitch.APIHandler
 	sessionAPI           *SessionAPIHandler
 	dialer               contextDialer
+	egressProxy          egressProxyRoute
+	childForwardIdentity *edition.AgentIdentity // set only on an invocation-owned child helper
+	childForwardAgent    edition.ResolvedAgent
 	wsTLSConfig          *tls.Config
 	client               *http.Client
 	tlsTransport         *http.Transport // shared Transport for TLS interception upstream connections
@@ -731,6 +734,20 @@ func WithApprover(a *hitl.Approver) Option {
 // WithKillSwitch sets the emergency deny-all kill switch controller.
 func WithKillSwitch(ks *killswitch.Controller) Option {
 	return func(p *Proxy) { p.ks = ks }
+}
+
+// WithChildForwardIdentity binds the helper to an already resolved MCP policy.
+// Requests to this dedicated Proxy must be served by ChildForwardHandler.
+func WithChildForwardIdentity(identity edition.AgentIdentity, agent *edition.ResolvedAgent) Option {
+	return func(p *Proxy) {
+		p.childForwardIdentity = &identity
+		p.childForwardAgent = edition.ResolvedAgent{Name: identity.Profile, Budget: edition.NoopBudget}
+		if agent != nil {
+			p.childForwardAgent.Budget = agent.Budget
+			p.childForwardAgent.LicenseRevoked = agent.LicenseRevoked
+			p.childForwardAgent.LicenseExpiresAt = agent.LicenseExpiresAt
+		}
+	}
 }
 
 // WithKillSwitchAPI sets the kill switch API handler for registering routes.
@@ -885,12 +902,20 @@ const (
 
 // New creates a new fetch proxy from config.
 func New(cfg *config.Config, logger *audit.Logger, sc *scanner.Scanner, m *metrics.Metrics, opts ...Option) (*Proxy, error) {
+	parentAddr, parentErr := cfg.EgressProxy.DialAddress()
+	if parentErr != nil {
+		return nil, parentErr
+	}
+	if err := refuseLiteralEgressProxyTarget(parentAddr); err != nil {
+		return nil, err
+	}
 	p := &Proxy{
 		logger:          logger,
 		metrics:         m,
 		startTime:       time.Now(),
 		a2aCardBaseline: mcp.NewCardBaseline(1000), // 1000-entry LRU for Agent Card drift detection
 	}
+	p.egressProxy.addr = parentAddr
 	for _, opt := range opts {
 		opt(p)
 	}
@@ -1058,7 +1083,7 @@ func New(cfg *config.Config, logger *audit.Logger, sc *scanner.Scanner, m *metri
 	}
 
 	p.client = &http.Client{
-		Transport: killSwitchEgressTransport{next: transport, ks: p.ks, onDeny: p.recordEgressKillSwitchDeny},
+		Transport: killSwitchEgressTransport{next: transport, ks: p.ks, strict: p.childForwardIdentity != nil, onDeny: p.recordEgressKillSwitchDeny},
 		Timeout:   time.Duration(cfg.FetchProxy.TimeoutSeconds) * time.Second,
 		CheckRedirect: func(req *http.Request, via []*http.Request) (retErr error) {
 			if len(via) >= 5 {
@@ -2577,6 +2602,11 @@ func (p *Proxy) Reload(cfg *config.Config, sc *scanner.Scanner) bool {
 	defer p.reloadSerialMu.Unlock()
 
 	oldCfg := p.cfgPtr.Load()
+	if oldCfg.EgressProxy != cfg.EgressProxy {
+		p.logger.LogError(audit.NewMethodLogContext("RELOAD"), fmt.Errorf("egress_proxy changes require restart, keeping old config"))
+		sc.Close()
+		return false
+	}
 	// A disabled door block is inert here, so edits to it must not hold back
 	// unrelated reloads; enabling, disabling or changing a live door needs a restart.
 	if (oldCfg.MCPDoor.Enabled || cfg.MCPDoor.Enabled) && !oldCfg.MCPDoor.Equal(cfg.MCPDoor) {
@@ -3500,6 +3530,12 @@ func (p *Proxy) knownProfiles() map[string]bool {
 // resolveAgentFromRequest delegates to the Edition's ResolveAgent.
 // The Edition handles context override, CIDR, header/query, and fallback.
 func (p *Proxy) resolveAgentFromRequest(r *http.Request) (*edition.ResolvedAgent, edition.AgentIdentity) {
+	if p.childForwardIdentity != nil {
+		resolved := p.childForwardAgent
+		resolved.Config = p.cfgPtr.Load()
+		resolved.Scanner = p.scannerPtr.Load()
+		return &resolved, *p.childForwardIdentity
+	}
 	return p.editionPtr.Load().ResolveAgent(r.Context(), r)
 }
 
@@ -5348,6 +5384,13 @@ func (p *Proxy) ssrfSafeDialContext(ctx context.Context, network, addr string) (
 	if err != nil {
 		return nil, err
 	}
+	if p.egressProxy.addr != "" {
+		conn, err := p.dialEgressProxy(ctx, network, target.addrs)
+		if err != nil {
+			return nil, &egressProxyError{err}
+		}
+		return conn, nil
+	}
 	ctx = withSSRFDialPort(ctx, target.port)
 	if net.ParseIP(target.host) != nil {
 		return p.dialer.DialContext(ctx, network, addr)
@@ -5366,11 +5409,11 @@ func (p *Proxy) ssrfSafeDialContext(ctx context.Context, network, addr string) (
 
 // buildHandler wraps a ServeMux to intercept CONNECT and absolute-URI forward
 // proxy requests before falling through to the mux. Used by Start() and tests.
-func (p *Proxy) buildHandler(mux *http.ServeMux) http.Handler {
+func (p *Proxy) buildHandler(mux http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		// Kill switch: deny all requests when active (except exempt endpoints/IPs).
 		if p.ks != nil {
-			if d := p.ks.IsActiveHTTP(r); d.Active {
+			if d := p.forwardKillSwitchDecision(r); d.Active {
 				clientIP, requestID := requestMeta(r)
 				p.logger.LogKillSwitchDeny(schemeHTTP, r.URL.Path, d.Source, d.Message, clientIP, requestID)
 				p.metrics.RecordKillSwitchDenial(schemeHTTP, r.URL.Path)
@@ -5413,7 +5456,7 @@ func (p *Proxy) buildHandler(mux *http.ServeMux) http.Handler {
 			return
 		}
 		if r.URL.IsAbs() && r.URL.Host != "" {
-			if p.isSelfCRLRequest(r) {
+			if p.childForwardIdentity == nil && p.isSelfCRLRequest(r) {
 				p.handleTLSCRL(w, r)
 				return
 			}
@@ -5576,6 +5619,7 @@ func (p *Proxy) start(ctx context.Context, ln net.Listener) error {
 	}
 	defer func() { _ = ln.Close() }()
 	listenAddr := ln.Addr().String()
+	ln = p.RegisterEgressProxyListener(ln)
 	p.SetTLSCRLBoundAddress(listenAddr)
 
 	mainGate := &httpstream.Gate{}
@@ -6931,7 +6975,7 @@ func (p *Proxy) handleFetch(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadGateway, FetchResponse{
 			URL:   displayURL,
 			Agent: agent,
-			Error: fmt.Sprintf("fetch failed: %v", err),
+			Error: egressDialErrorMessage(err, fmt.Sprintf("fetch failed: %v", err)),
 		})
 		outcomeStatus = strconv.Itoa(http.StatusBadGateway)
 		outcomeReason = "fetch_failed"

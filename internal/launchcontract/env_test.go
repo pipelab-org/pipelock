@@ -65,6 +65,25 @@ func TestMerge(t *testing.T) {
 	}
 }
 
+func TestOverlay(t *testing.T) {
+	t.Parallel()
+	input := []string{"KEEP=1", "Http_proxy=old", "CUSTOM_PROXY=old", "ssl_cert_file=operator", "NODE_EXTRA_CA_CERTS=operator", "invalid"}
+
+	// No Pipelock bundle: the operator's own CA settings survive.
+	plain := Vars(MCPChild, "proxy", "", "", "")
+	want := append([]string{"KEEP=1", "ssl_cert_file=operator", "NODE_EXTRA_CA_CERTS=operator"}, Entries(plain)...)
+	if got := Overlay(input, plain); !reflect.DeepEqual(got, want) {
+		t.Fatalf("got %v want %v", got, want)
+	}
+
+	// With a bundle, every key Pipelock sets replaces the operator's, in any case.
+	bundled := Vars(MCPChild, "proxy", "", "bundle", "")
+	want = append([]string{"KEEP=1"}, Entries(bundled)...)
+	if got := Overlay(input, bundled); !reflect.DeepEqual(got, want) {
+		t.Fatalf("got %v want %v", got, want)
+	}
+}
+
 func TestDocumentationParity(t *testing.T) {
 	t.Parallel()
 	for _, tt := range []struct {

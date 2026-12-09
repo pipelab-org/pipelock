@@ -24,6 +24,7 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/filesentry"
 	"github.com/luckyPipewrench/pipelock/internal/hitl"
 	"github.com/luckyPipewrench/pipelock/internal/killswitch"
+	"github.com/luckyPipewrench/pipelock/internal/launchcontract"
 	"github.com/luckyPipewrench/pipelock/internal/mcp/chains"
 	"github.com/luckyPipewrench/pipelock/internal/mcp/door"
 	"github.com/luckyPipewrench/pipelock/internal/mcp/policy"
@@ -247,17 +248,20 @@ type MCPProxyOpts struct {
 	stdioInputScanDisabled bool
 
 	// Session and adaptive enforcement
-	Store         session.Store
-	Rec           session.Recorder // invocation state; may be supplied by the sandbox runtime
-	BaselineRec   session.ToolCallBaselineRecorder
-	Baseline      session.BaselineChecker
-	BaselineFn    func() session.BaselineChecker
-	AdaptiveCfg   *config.AdaptiveEnforcement
-	AdaptiveCfgFn AdaptiveConfigFunc // hot-reload aware; used by listener proxy. Nil = use static AdaptiveCfg.
-	AirlockCfg    *config.Airlock
-	AirlockCfgFn  func() *config.Airlock
-	TaintCfg      *config.TaintConfig
-	TaintCfgFn    func() *config.TaintConfig
+	Store session.Store
+	Rec   session.Recorder // invocation state shared with a child egress proxy when configured
+	// LaunchEnvironment is Pipelock-owned child proxy and CA configuration.
+	// User environment overrides are checked independently and cannot set it.
+	LaunchEnvironment []launchcontract.Variable
+	BaselineRec       session.ToolCallBaselineRecorder
+	Baseline          session.BaselineChecker
+	BaselineFn        func() session.BaselineChecker
+	AdaptiveCfg       *config.AdaptiveEnforcement
+	AdaptiveCfgFn     AdaptiveConfigFunc // hot-reload aware; used by listener proxy. Nil = use static AdaptiveCfg.
+	AirlockCfg        *config.Airlock
+	AirlockCfgFn      func() *config.Airlock
+	TaintCfg          *config.TaintConfig
+	TaintCfgFn        func() *config.TaintConfig
 	// TaintExternalSource marks responses from this MCP transport as external
 	// content by default (HTTP/SSE and WebSocket upstreams).
 	TaintExternalSource bool

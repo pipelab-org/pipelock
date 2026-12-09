@@ -4,7 +4,10 @@
 package proxy
 
 import (
+	"context"
+	"errors"
 	"net/http"
+	"time"
 
 	"github.com/luckyPipewrench/pipelock/internal/killswitch"
 )
@@ -13,6 +16,15 @@ import (
 // event and the denial counter. It is fixed rather than the destination path so
 // the counter's label set stays bounded.
 const killSwitchEgressEndpoint = "egress"
+
+var errConnectKillSwitch = errors.New("kill switch closed CONNECT tunnel")
+
+func (p *Proxy) forwardKillSwitchDecision(r *http.Request) killswitch.Decision {
+	if p.childForwardIdentity != nil {
+		return p.ks.EnforcementDecision()
+	}
+	return p.ks.IsActiveHTTP(r)
+}
 
 // killSwitchEgressTransport repeats the kill-switch check at every outbound
 // request made through the shared fetch and forward client. The handlers check
@@ -24,8 +36,9 @@ const killSwitchEgressEndpoint = "egress"
 // reuses a kept-alive connection and never dials, so a dial-time check would
 // miss exactly the hop this exists to stop.
 type killSwitchEgressTransport struct {
-	next http.RoundTripper
-	ks   *killswitch.Controller
+	next   http.RoundTripper
+	ks     *killswitch.Controller
+	strict bool
 	// onDeny records the denial the same way arrival-time denials are
 	// recorded (kill-switch audit event and denial counter). Optional.
 	onDeny func(*http.Request, killswitch.Decision)
@@ -38,7 +51,7 @@ func (t killSwitchEgressTransport) RoundTrip(req *http.Request) (*http.Response,
 		// rule intercepted CONNECT tunnels use. A missing client IP matches no
 		// exemption and fails closed.
 		clientIP, _ := req.Context().Value(ctxKeyClientIP).(string)
-		if d := t.ks.IsActiveForIP(clientIP); d.Active {
+		if d := egressKillSwitchDecision(t.ks, clientIP, t.strict); d.Active {
 			// RoundTripper must close the request body, including on error.
 			if req.Body != nil {
 				_ = req.Body.Close()
@@ -55,6 +68,40 @@ func (t killSwitchEgressTransport) RoundTrip(req *http.Request) (*http.Response,
 		}
 	}
 	return t.next.RoundTrip(req)
+}
+
+func egressKillSwitchDecision(ks *killswitch.Controller, clientIP string, strict bool) killswitch.Decision {
+	if strict {
+		return ks.EnforcementDecision()
+	}
+	return ks.IsActiveForIP(clientIP)
+}
+
+// watchEgressKillSwitch uses the raw relay's polling interval while a tunnel
+// is waiting for its first bytes or remains open for TLS interception.
+func watchEgressKillSwitch(ctx context.Context, ks *killswitch.Controller, clientIP string, strict bool, closeTunnel func()) func() {
+	watchCtx, stop := context.WithCancel(ctx)
+	if egressKillSwitchDecision(ks, clientIP, strict).Active {
+		closeTunnel()
+		stop()
+		return stop
+	}
+	go func() {
+		ticker := time.NewTicker(watchdogPollInterval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-watchCtx.Done():
+				return
+			case <-ticker.C:
+				if egressKillSwitchDecision(ks, clientIP, strict).Active {
+					closeTunnel()
+					return
+				}
+			}
+		}
+	}()
+	return stop
 }
 
 // recordEgressKillSwitchDeny emits the kill-switch audit event and counter for

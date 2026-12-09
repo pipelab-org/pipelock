@@ -14,6 +14,7 @@ const (
 	Contain Profile = 1 << iota
 	Sandbox
 	Exec
+	MCPChild
 )
 
 // Variable is an ordered environment assignment.
@@ -39,31 +40,31 @@ var variables = []struct {
 	kind     valueKind
 	profiles Profile
 }{
-	{"HTTP_PROXY", proxyValue, Contain | Sandbox | Exec},
-	{"http_proxy", proxyValue, Contain | Sandbox | Exec},
-	{"HTTPS_PROXY", proxyValue, Contain | Sandbox | Exec},
-	{"https_proxy", proxyValue, Contain | Sandbox | Exec},
+	{"HTTP_PROXY", proxyValue, Contain | Sandbox | Exec | MCPChild},
+	{"http_proxy", proxyValue, Contain | Sandbox | Exec | MCPChild},
+	{"HTTPS_PROXY", proxyValue, Contain | Sandbox | Exec | MCPChild},
+	{"https_proxy", proxyValue, Contain | Sandbox | Exec | MCPChild},
 	{"ALL_PROXY", proxyValue, Contain | Exec},
 	{"all_proxy", proxyValue, Contain | Exec},
-	{"NO_PROXY", noProxyValue, Contain | Sandbox | Exec},
-	{"no_proxy", noProxyValue, Contain | Sandbox | Exec},
+	{"NO_PROXY", noProxyValue, Contain | Sandbox | Exec | MCPChild},
+	{"no_proxy", noProxyValue, Contain | Sandbox | Exec | MCPChild},
 	// npm and pnpm let a project config widen the bypass list unless the
 	// environment sets this. Contain keeps its own npm policy.
 	{"npm_config_noproxy", noProxyValue, Exec},
-	{"SSL_CERT_FILE", caValue, Contain | Exec},
-	{"REQUESTS_CA_BUNDLE", caValue, Contain | Exec},
-	{"CURL_CA_BUNDLE", caValue, Contain | Exec},
-	{"GIT_SSL_CAINFO", caValue, Contain | Exec},
-	{"CARGO_HTTP_CAINFO", caValue, Contain | Exec},
-	{"PIP_CERT", caValue, Contain | Exec},
-	{"NODE_EXTRA_CA_CERTS", caValue, Contain | Exec},
-	{"npm_config_cafile", caValue, Exec},
+	{"SSL_CERT_FILE", caValue, Contain | Exec | MCPChild},
+	{"REQUESTS_CA_BUNDLE", caValue, Contain | Exec | MCPChild},
+	{"CURL_CA_BUNDLE", caValue, Contain | Exec | MCPChild},
+	{"GIT_SSL_CAINFO", caValue, Contain | Exec | MCPChild},
+	{"CARGO_HTTP_CAINFO", caValue, Contain | Exec | MCPChild},
+	{"PIP_CERT", caValue, Contain | Exec | MCPChild},
+	{"NODE_EXTRA_CA_CERTS", caValue, Contain | Exec | MCPChild},
+	{"npm_config_cafile", caValue, Exec | MCPChild},
 	// Codex adds this file to its existing roots and refuses to build its HTTP
 	// client if any certificate in the file fails to load. A combined system
 	// bundle is the wrong file: one unusable system certificate stops Codex.
 	{"CODEX_CA_CERTIFICATE", additiveCAValue, Exec},
-	{"DENO_CERT", caValue, Exec},
-	{"NODE_USE_ENV_PROXY", nodeProxyValue, Contain | Exec},
+	{"DENO_CERT", caValue, Exec | MCPChild},
+	{"NODE_USE_ENV_PROXY", nodeProxyValue, Contain | Exec | MCPChild},
 }
 
 // Vars returns a fresh list. Without a CA, certificate overrides are omitted.
@@ -72,7 +73,7 @@ var variables = []struct {
 func Vars(profile Profile, proxyURL, noProxy, caBundle, additiveCA string) []Variable {
 	result := make([]Variable, 0, len(variables))
 	for _, v := range variables {
-		if v.profiles&profile == 0 || (profile == Exec && v.kind == caValue && caBundle == "") || (profile == Exec && v.kind == additiveCAValue && additiveCA == "") {
+		if v.profiles&profile == 0 || (profile != Contain && v.kind == caValue && caBundle == "") || (profile == Exec && v.kind == additiveCAValue && additiveCA == "") {
 			continue
 		}
 		value := proxyURL
@@ -117,6 +118,32 @@ func Merge(inherited []string, vars []Variable) []string {
 		result = append(result, entry)
 	}
 	return append(result, Entries(vars)...)
+}
+
+// Overlay strips every inherited *_PROXY key and any inherited key that vars
+// sets (both case-insensitive), then appends vars. Unlike Merge it keeps other
+// managed CA settings: an MCP child's environment is already reduced to safe
+// keys and explicit operator --env entries, so an operator's own CA file must
+// survive when Pipelock supplies no bundle of its own.
+func Overlay(inherited []string, vars []Variable) []string {
+	result := make([]string, 0, len(inherited)+len(vars))
+	for _, entry := range inherited {
+		key, _, ok := strings.Cut(entry, "=")
+		if !ok || strings.HasSuffix(strings.ToUpper(key), "_PROXY") || setsKey(vars, key) {
+			continue
+		}
+		result = append(result, entry)
+	}
+	return append(result, Entries(vars)...)
+}
+
+func setsKey(vars []Variable, key string) bool {
+	for _, v := range vars {
+		if strings.EqualFold(v.Name, key) {
+			return true
+		}
+	}
+	return false
 }
 
 func managedKey(key string) bool {

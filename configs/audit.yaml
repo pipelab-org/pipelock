@@ -7,6 +7,9 @@
 # restrictions. See what domains it contacts, what URLs it fetches.
 
 version: 1
+
+# Optional operator-approved HTTP parent proxy (direct dialing by default).
+# egress_proxy: {url: "http://proxy.vendor.example:8080"}
 mode: audit
 enforce: false
 
