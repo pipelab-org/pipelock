@@ -26,6 +26,7 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/envelope"
 	"github.com/luckyPipewrench/pipelock/internal/metrics"
 	"github.com/luckyPipewrench/pipelock/internal/scanner"
+	"github.com/luckyPipewrench/pipelock/internal/testwait"
 )
 
 func TestEgressProxyChildRetainsEntitlement(t *testing.T) {
@@ -305,7 +306,7 @@ func TestEgressProxyHandshakeCancellation(t *testing.T) {
 		if err == nil {
 			t.Fatal("handshake succeeded after cancellation")
 		}
-	case <-time.After(time.Second):
+	case <-time.After(testwait.Deadline(time.Second)):
 		t.Fatal("handshake did not stop after context cancellation")
 	}
 }
@@ -446,7 +447,7 @@ func TestEgressProxyForwardTransports(t *testing.T) {
 			}
 			select {
 			case <-contacted:
-			case <-time.After(2 * time.Second):
+			case <-time.After(testwait.Deadline(2 * time.Second)):
 				t.Fatalf("parent was not contacted, status=%d, body=%s", w.Code, w.Body)
 			}
 			want := http.StatusBadGateway

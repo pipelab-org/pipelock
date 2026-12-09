@@ -43,6 +43,7 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/scanner"
 	"github.com/luckyPipewrench/pipelock/internal/session"
 	"github.com/luckyPipewrench/pipelock/internal/signing"
+	"github.com/luckyPipewrench/pipelock/internal/testwait"
 )
 
 const (
@@ -230,7 +231,7 @@ tls.setDefaultCACertificates([...tls.getCACertificates("default"), fs.readFileSy
     // Node can wrap a refused CONNECT as a generic fetch error.
   }
 })().catch(err => { console.error(err.cause?.code || err.message); process.exit(3); });`
-			ctx, cancel := context.WithTimeout(t.Context(), 12*time.Second)
+			ctx, cancel := context.WithTimeout(t.Context(), testwait.Deadline(12*time.Second))
 			defer cancel()
 			cmd := exec.CommandContext(ctx, exe, "-test.run=^TestMCPChildProxyCommandProcess$", "--", // #nosec G204 G702 -- test re-execs its own binary with fixed arguments
 				"proxy", "--child-proxy", "--config", path, "--", node, "-e", script, "--", rootPath,
@@ -300,7 +301,7 @@ api_allowlist: [%q]
 	if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	ctx, cancel := context.WithTimeout(t.Context(), 12*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), testwait.Deadline(12*time.Second))
 	defer cancel()
 	cmd := McpCmd()
 	var stderr, stdout bytes.Buffer
