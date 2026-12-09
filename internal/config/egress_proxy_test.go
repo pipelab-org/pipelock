@@ -85,3 +85,28 @@ func TestEgressProxyConfig(t *testing.T) {
 		t.Fatal("unchanged egress proxy produced a reload warning")
 	}
 }
+
+// TestEgressProxyPreservedAcrossConductorBundle keeps a follower's parent
+// proxy when a Conductor bundle omits or sets egress_proxy, so a bundle apply
+// cannot clear the route or report a false restart-required change.
+func TestEgressProxyPreservedAcrossConductorBundle(t *testing.T) {
+	t.Parallel()
+	for _, bundle := range []EgressProxy{{}, {URL: "http://bundle.vendor.example:3128"}} {
+		old, next := Defaults(), Defaults()
+		old.EgressProxy = EgressProxy{URL: "http://parent.vendor.example:8080"}
+		next.EgressProxy = bundle
+		if err := PreserveConductorBundleLocalRuntimeState(next, old, "version: 1\n"); err != nil {
+			t.Fatal(err)
+		}
+		if next.EgressProxy != old.EgressProxy {
+			t.Fatalf("bundle egress_proxy %+v replaced follower-local %+v", next.EgressProxy, old.EgressProxy)
+		}
+		if warnings := ValidateReload(old, next); len(warnings) != 0 {
+			for _, w := range warnings {
+				if w.Field == "egress_proxy" {
+					t.Fatalf("bundle apply reported egress_proxy drift: %+v", w)
+				}
+			}
+		}
+	}
+}

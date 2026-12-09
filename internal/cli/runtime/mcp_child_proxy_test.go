@@ -62,7 +62,6 @@ func TestMCPChildProxyRefusesConflictingLaunchOptions(t *testing.T) {
 		{name: "remote", args: []string{"--upstream", "http://upstream.vendor.example"}, want: "requires a local subprocess"},
 		{name: "CLI sandbox", args: []string{"--sandbox", "--", "unreachable"}, want: "sandbox options"},
 		{name: "configured sandbox", yaml: "sandbox: {enabled: true}", args: []string{"--", "unreachable"}, want: "configured sandbox"},
-		{name: "profile sandbox", yaml: "agents: {fixture: {sandbox: {enabled: true}}}", args: []string{"--agent", "fixture", "--", "unreachable"}, want: "configured sandbox"},
 		{name: "operator proxy env", args: []string{"--env", "https_proxy=http://upstream.vendor.example", "--", "unreachable"}, want: "--env https_proxy is blocked"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

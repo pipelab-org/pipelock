@@ -6,6 +6,9 @@ package proxy
 import (
 	"bufio"
 	"bytes"
+	"context"
+	"crypto/ed25519"
+	"crypto/sha256"
 	"crypto/tls"
 	"errors"
 	"fmt"
@@ -24,6 +27,7 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/killswitch"
 	"github.com/luckyPipewrench/pipelock/internal/metrics"
 	"github.com/luckyPipewrench/pipelock/internal/receipt"
+	"github.com/luckyPipewrench/pipelock/internal/receipt/v3"
 	"github.com/luckyPipewrench/pipelock/internal/scanner"
 	"github.com/luckyPipewrench/pipelock/internal/testwait"
 )
@@ -225,66 +229,118 @@ func readEgressTestConnect(t *testing.T, conn net.Conn, target string) {
 // the client before the CONNECT 200 is written: the outcome keeps the
 // kill-switch reason and must not claim a 200 that never reached the client.
 func TestEgressProxyKillSwitchFailedHandshakeStatus(t *testing.T) {
-	parent := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		w.WriteHeader(http.StatusOK)
-	}))
-	t.Cleanup(parent.Close)
-	cfg := config.Defaults()
-	cfg.Internal = nil
-	cfg.EgressProxy.URL = parent.URL
-	cfg.ForwardProxy.Enabled = true
-	verify := false
-	cfg.ForwardProxy.SNIVerification = &verify
-	cfg.FlightRecorder.RequireReceipts = true
-	ks := killswitch.New(cfg)
-	logger, err := audit.NewWithStream("json", "stdout", "", true, true, io.Discard)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(logger.Close)
-	sc := scanner.MustNew(cfg)
-	t.Cleanup(sc.Close)
-	p, err := New(cfg, logger, sc, metrics.New(), WithKillSwitch(ks))
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(p.Close)
-	rph := newReceiptProxyHelperWithMetrics(t, p.metrics)
-	p.receiptEmitterPtr.Store(rph.emitter)
+	// Legacy receipts and v3 receipt effects take different early returns
+	// after a failed CONNECT 200 write; both must keep the kill-switch reason.
+	for _, effects := range []bool{false, true} {
+		name := "legacy"
+		if effects {
+			name = "effects"
+		}
+		t.Run(name, func(t *testing.T) {
+			parent := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.WriteHeader(http.StatusOK)
+			}))
+			t.Cleanup(parent.Close)
+			cfg := config.Defaults()
+			cfg.Internal = nil
+			cfg.EgressProxy.URL = parent.URL
+			cfg.ForwardProxy.Enabled = true
+			verify := false
+			cfg.ForwardProxy.SNIVerification = &verify
+			cfg.FlightRecorder.RequireReceipts = true
+			ks := killswitch.New(cfg)
+			logger, err := audit.NewWithStream("json", "stdout", "", true, true, io.Discard)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(logger.Close)
+			sc := scanner.MustNew(cfg)
+			t.Cleanup(sc.Close)
+			opts := []Option{WithKillSwitch(ks)}
+			v3Dir := t.TempDir()
+			if effects {
+				opts = append(opts, WithV3ReceiptWriter(newKillSwitchV3Writer(t, v3Dir)))
+			}
+			p, err := New(cfg, logger, sc, metrics.New(), opts...)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(p.Close)
+			rph := newReceiptProxyHelperWithMetrics(t, p.metrics)
+			p.receiptEmitterPtr.Store(rph.emitter)
 
-	closed, done := make(chan struct{}), make(chan struct{})
-	beforeWrite := sync.OnceFunc(func() {
-		ks.SetAPI(true)
-		select {
-		case <-closed:
-		case <-time.After(testwait.Deadline(3 * time.Second)):
-			t.Error("watcher did not close CONNECT before the handshake write")
-		}
+			closed, done := make(chan struct{}), make(chan struct{})
+			beforeWrite := sync.OnceFunc(func() {
+				ks.SetAPI(true)
+				select {
+				case <-closed:
+				case <-time.After(testwait.Deadline(3 * time.Second)):
+					t.Error("watcher did not close CONNECT before the handshake write")
+				}
+			})
+			afterClose := sync.OnceFunc(func() { close(closed) })
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				defer close(done)
+				p.Handler().ServeHTTP(connectHandshakeObserver{ResponseWriter: w, afterWrite: func() {}, afterClose: afterClose, beforeWrite: beforeWrite}, r)
+			}))
+			t.Cleanup(server.Close)
+			conn := dialProxy(t, strings.TrimPrefix(server.URL, "http://"))
+			t.Cleanup(func() { _ = conn.Close() })
+			_, _ = fmt.Fprintf(conn, "CONNECT 192.0.2.1:443 HTTP/1.1\r\nHost: 192.0.2.1:443\r\n\r\n")
+			select {
+			case <-done:
+			case <-time.After(testwait.Deadline(5 * time.Second)):
+				t.Fatal("CONNECT handler did not finish")
+			}
+			if effects {
+				// v3 mode writes no legacy outcome; the signed stream must not
+				// claim the CONNECT 200 reached the client.
+				var delivery string
+				for _, a := range readV3TransportActions(t, v3Dir) {
+					if a.Phase == "outcome" && a.EffectBoundary == "downstream_delivery" {
+						delivery = a.OutcomeClass
+					}
+				}
+				if delivery != "attempt_unknown" {
+					t.Fatalf("v3 downstream_delivery outcome = %q, want attempt_unknown", delivery)
+				}
+				return
+			}
+			for _, got := range rph.findReceipts(t) {
+				if got.ActionRecord.DecisionPhase != receipt.DecisionPhaseOutcome {
+					continue
+				}
+				if !strings.Contains(got.ActionRecord.Pattern, "reason="+killSwitchActiveReason) || strings.Contains(got.ActionRecord.Pattern, "status=200") {
+					t.Fatalf("CONNECT outcome = %q, want kill-switch reason without status=200", got.ActionRecord.Pattern)
+				}
+				return
+			}
+			t.Fatal("CONNECT outcome receipt missing")
+		})
+	}
+}
+
+func newKillSwitchV3Writer(t *testing.T, dir string) *v3.StreamWriter {
+	t.Helper()
+	seed := sha256.Sum256([]byte("kill switch receipt fixture"))
+	key := ed25519.NewKeyFromSeed(seed[:])
+	writer, err := v3.OpenStreamWriter(t.Context(), v3.StreamWriterOptions{
+		Dir: dir, SigningKey: key, PolicyHash: v3.Digest(nil),
+		Identity: v3.Writer{Instance: "example", Product: "Pipelock", Version: "3"},
+		Coverage: v3.Coverage{
+			ReceiptsRequired: true, Surfaces: []string{TransportConnect},
+			RedactionRuleset: v3.Ruleset{ID: "example", Version: "1", Hash: v3.Digest(nil)},
+		},
 	})
-	afterClose := sync.OnceFunc(func() { close(closed) })
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		defer close(done)
-		p.Handler().ServeHTTP(connectHandshakeObserver{ResponseWriter: w, afterWrite: func() {}, afterClose: afterClose, beforeWrite: beforeWrite}, r)
-	}))
-	t.Cleanup(server.Close)
-	conn := dialProxy(t, strings.TrimPrefix(server.URL, "http://"))
-	t.Cleanup(func() { _ = conn.Close() })
-	_, _ = fmt.Fprintf(conn, "CONNECT 192.0.2.1:443 HTTP/1.1\r\nHost: 192.0.2.1:443\r\n\r\n")
-	select {
-	case <-done:
-	case <-time.After(testwait.Deadline(5 * time.Second)):
-		t.Fatal("CONNECT handler did not finish")
+	if err != nil {
+		t.Fatal(err)
 	}
-	for _, got := range rph.findReceipts(t) {
-		if got.ActionRecord.DecisionPhase != receipt.DecisionPhaseOutcome {
-			continue
-		}
-		if !strings.Contains(got.ActionRecord.Pattern, "reason="+killSwitchActiveReason) || strings.Contains(got.ActionRecord.Pattern, "status=200") {
-			t.Fatalf("CONNECT outcome = %q, want kill-switch reason without status=200", got.ActionRecord.Pattern)
-		}
-		return
-	}
-	t.Fatal("CONNECT outcome receipt missing")
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), testwait.Deadline(5*time.Second))
+		defer cancel()
+		_ = writer.Close(ctx, nil)
+	})
+	return writer
 }
 
 func requireEgressConnectOutcome(t *testing.T, receipts []receipt.Receipt, want string) {

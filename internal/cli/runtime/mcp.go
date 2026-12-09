@@ -992,20 +992,6 @@ Key-free evidence capture:
 			if err != nil {
 				return err
 			}
-			if childProxy {
-				profileName := agentName
-				if profileName == "" {
-					profileName = edition.ProfileDefault
-				}
-				override := cfg.Agents[profileName].Sandbox
-				sandboxEnabled := cfg.Sandbox.Enabled
-				if override != nil && override.Enabled != nil {
-					sandboxEnabled = *override.Enabled
-				}
-				if sandboxEnabled {
-					return errors.New("--child-proxy cannot be combined with a configured sandbox")
-				}
-			}
 			if cfg.MCPDoor.Enabled {
 				if !hasListen {
 					return errors.New("mcp_door requires mcp proxy --listen")
@@ -1057,6 +1043,9 @@ Key-free evidence capture:
 			dowAgentName := resolvedMCPDoWAgentName(agentName, resolved.Name, found)
 			cfg = resolved.Config
 			bootSC.Close() // done with bootstrap scanner
+			// Checked after resolution: only the resolved profile knows whether
+			// this launch is sandboxed (default_agent_identity, --agent, or a
+			// profile override of the global setting).
 			if childProxy && cfg.Sandbox.Enabled {
 				return errors.New("--child-proxy cannot be combined with a configured sandbox")
 			}

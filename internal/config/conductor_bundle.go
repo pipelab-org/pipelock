@@ -42,6 +42,9 @@ func PreserveConductorBundleLocalRuntimeState(newCfg, oldCfg *Config, bundleYAML
 	// overridden.
 	newCfg.FetchProxy = oldCfg.FetchProxy
 	newCfg.ForwardProxy = oldCfg.ForwardProxy
+	// The parent proxy is restart-only, network-local plumbing; a bundle must
+	// neither clear nor change it.
+	newCfg.EgressProxy = oldCfg.EgressProxy
 	newCfg.WebSocketProxy = oldCfg.WebSocketProxy
 	newCfg.TLSInterception = oldCfg.TLSInterception
 	newCfg.KillSwitch = oldCfg.KillSwitch

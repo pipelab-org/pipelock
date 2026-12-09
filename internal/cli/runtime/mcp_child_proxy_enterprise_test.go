@@ -22,22 +22,43 @@ func TestMCPChildProxyHonorsDisabledSandboxProfile(t *testing.T) {
 	edition.NewEditionFunc = enterprise.NewEdition
 	t.Cleanup(func() { edition.NewEditionFunc = oldFactory })
 	token, pub := realValidAgentsLicense(t)
-	path := writeServerTestConfig(t, fmt.Sprintf(`
+	// The resolved profile decides whether the launch is sandboxed; only an
+	// effectively sandboxed launch is refused.
+	for _, tc := range []struct {
+		name, global, profile string
+		args                  []string
+		refused               bool
+	}{
+		{name: "profile disables a global sandbox", global: "true", profile: "false", args: []string{"--agent", "fixture"}},
+		{name: "profile enables the sandbox", global: "false", profile: "true", args: []string{"--agent", "fixture"}, refused: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := writeServerTestConfig(t, fmt.Sprintf(`
 license_require_intermediate: false
 license_key: %q
 license_public_key: %q
-sandbox: {enabled: true}
+sandbox: {enabled: %s}
 agents:
   fixture:
-    sandbox: {enabled: false}
-`, token, pub))
-	child := filepath.Join(t.TempDir(), "missing-child")
-	cmd := McpCmd()
-	cmd.SetContext(t.Context())
-	cmd.SetOut(io.Discard)
-	cmd.SetErr(io.Discard)
-	cmd.SetArgs([]string{"proxy", "--child-proxy", "--config", path, "--agent", "fixture", "--", child})
-	if err := cmd.Execute(); err == nil || !strings.Contains(err.Error(), "missing-child") {
-		t.Fatalf("child launch returned %v, want the subprocess start error", err)
+    sandbox: {enabled: %s}
+`, token, pub, tc.global, tc.profile))
+			child := filepath.Join(t.TempDir(), "missing-child")
+			cmd := McpCmd()
+			cmd.SetContext(t.Context())
+			cmd.SetOut(io.Discard)
+			cmd.SetErr(io.Discard)
+			args := append([]string{"proxy", "--child-proxy", "--config", path}, tc.args...)
+			cmd.SetArgs(append(args, "--", child))
+			err := cmd.Execute()
+			if tc.refused {
+				if err == nil || !strings.Contains(err.Error(), "cannot be combined with a configured sandbox") {
+					t.Fatalf("sandboxed profile launch returned %v, want the sandbox refusal", err)
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), "missing-child") {
+				t.Fatalf("child launch returned %v, want the subprocess start error", err)
+			}
+		})
 	}
 }
