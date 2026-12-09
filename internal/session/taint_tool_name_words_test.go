@@ -30,7 +30,16 @@ func TestToolNameWordsNotSubstrings(t *testing.T) {
 		{tool: "exec_command", want: session.ActionClassExec},
 		{tool: "shell.run", want: session.ActionClassExec},
 		{tool: "runShell", want: session.ActionClassExec},
+		// Inflected, acronym and concatenated spellings keep exec evidence.
+		{tool: "executeCode", want: session.ActionClassExec},
+		{tool: "BASHCommand", want: session.ActionClassExec},
+		{tool: "runcommand", want: session.ActionClassExec},
+		{tool: "shellexec", want: session.ActionClassExec},
+		{tool: "my_bash", want: session.ActionClassExec},
+		{tool: "ExecuteTerminalCommand", want: session.ActionClassExec},
 		{tool: "run_shell", pin: "read", want: session.ActionClassExec},
+		{tool: "executeCode", pin: "read", want: session.ActionClassExec},
+		{tool: "BASHCommand", pin: "read", want: session.ActionClassExec},
 		{tool: "prune_cache", pin: "read", want: session.ActionClassRead},
 	}
 	for _, tc := range cases {

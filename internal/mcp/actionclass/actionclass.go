@@ -200,16 +200,53 @@ func SplitWords(key string) []string {
 	return words
 }
 
-// NameHasWord reports whether name contains want as a whole tool-name word.
-// Words split on punctuation and camelCase boundaries, matching SplitWords.
+// NameHasWord reports whether a tool-name token starts or ends with one of
+// words. Tokens split on punctuation, camelCase and acronym boundaries
+// ("BASHCommand" is "bash" + "command"). Matching at either end of a token
+// keeps conservative evidence for inflected or concatenated spellings
+// ("executeCode", "runcommand", "shellexec", "mybash") while dropping
+// interior coincidences ("run" inside "prune").
 func NameHasWord(name string, words ...string) bool {
-	got := SplitWords(name)
-	for _, word := range words {
-		if slices.Contains(got, word) {
-			return true
+	for _, token := range toolNameTokens(name) {
+		for _, word := range words {
+			if strings.HasPrefix(token, word) || strings.HasSuffix(token, word) {
+				return true
+			}
 		}
 	}
 	return false
+}
+
+// toolNameTokens lowercases name and splits it on non-alphanumerics, on a
+// lower-or-digit to upper transition, and before the last capital of an
+// acronym run that is followed by lowercase ("HTTPServer" is "http" +
+// "server").
+func toolNameTokens(name string) []string {
+	runes := []rune(name)
+	var tokens []string
+	var word []rune
+	flush := func() {
+		if len(word) > 0 {
+			tokens = append(tokens, strings.ToLower(string(word)))
+			word = word[:0]
+		}
+	}
+	for i, current := range runes {
+		if !unicode.IsLetter(current) && !unicode.IsDigit(current) {
+			flush()
+			continue
+		}
+		if len(word) > 0 && unicode.IsUpper(current) {
+			previous := word[len(word)-1]
+			nextIsLower := i+1 < len(runes) && unicode.IsLower(runes[i+1])
+			if unicode.IsLower(previous) || unicode.IsDigit(previous) || (unicode.IsUpper(previous) && nextIsLower) {
+				flush()
+			}
+		}
+		word = append(word, current)
+	}
+	flush()
+	return tokens
 }
 
 // PublishNeedleMatches reports whether needle is publish-name evidence in name.
