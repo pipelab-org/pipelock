@@ -75,7 +75,7 @@ func TestInjectionSurfaceMCPTransports(t *testing.T) {
 						var warnings atomic.Int32
 						sc.SetInjectionWarnHook(func(context.Context, []string) { warnings.Add(1) })
 						response, request := surfaceResultResponse, jsonToolsCallEcho
-						opts := MCPProxyOpts{Scanner: sc, ResponseActionOverride: config.ActionBlock, ServerName: "documents", Transport: transportMCPStdio}
+						opts := MCPProxyOpts{Scanner: sc, ResponseActionOverride: config.ActionBlock, Transport: transportMCPStdio}
 						if toolsList {
 							response, request = surfaceToolsResponse, `{"jsonrpc":"2.0","id":1,"method":"tools/list"}`
 							opts.ToolCfg = &tools.ToolScanConfig{Action: config.ActionBlock}

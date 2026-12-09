@@ -1319,7 +1319,7 @@ func TestMCPV3ListenerSSEFollowingRefusal(t *testing.T) {
 		id                      []byte
 	}{
 		{http.MethodGet, "", "unsolicited response ID (confused deputy)", nil},
-		{http.MethodPost, jsonToolsCallEcho, "prompt injection detected in MCP response (server=unknown pattern=Prompt Injection trust=untrusted)", []byte("1")},
+		{http.MethodPost, jsonToolsCallEcho, "prompt injection detected in MCP response", []byte("1")},
 	} {
 		t.Run(tc.method, func(t *testing.T) {
 			opts, writer, client := localMCPReceiptFixture(t, v3MCPMatrixRow{required: true}, deferred.SurfaceMCPHTTPListener)

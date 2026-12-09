@@ -764,7 +764,7 @@ func TestRunWSProxy_BlocksInboundDLPResponse(t *testing.T) {
 	_, _ = pw.Write([]byte(jsonToolsCallEcho + "\n"))
 	waitForResponse(t, responseSent)
 	testwait.For(t, time.Second, func() bool {
-		return stdout.contains("MCP response security finding") && stderr.contains("inbound DLP detected")
+		return stdout.contains("inbound DLP detected in MCP response") && stderr.contains("inbound DLP detected")
 	}, "inbound DLP WS response blocked and logged")
 	_ = pw.Close()
 

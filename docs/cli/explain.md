@@ -109,6 +109,8 @@ pipelock explain mcp-response \
   --json < response.json
 ```
 
+DLP findings can include a note with the scanner's view labels. For example, `whitespace` means the scanner found a match in the whitespace-joined view. The report lists pattern names and view labels without showing the matched bytes.
+
 Both A2A flags must be supplied together. Without them, the report covers generic MCP response scanning and explicitly says A2A policy was not evaluated. A one-shot explanation has no previous Agent Card baseline and cannot evaluate stateful card drift.
 
 ## `pipelock explain response`
