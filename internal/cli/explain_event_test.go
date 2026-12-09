@@ -840,3 +840,80 @@ func TestJSONInspectionExplainRequiresPatternIdentity(t *testing.T) {
 		}
 	}
 }
+
+func TestExplainEventCmd_UsesTaintDecisionAuditProducer(t *testing.T) {
+	logPath := filepath.Join(t.TempDir(), "audit.log")
+	logger, err := audit.New("json", "file", logPath, true, true)
+	if err != nil {
+		t.Fatalf("create audit logger: %v", err)
+	}
+	t.Cleanup(logger.Close)
+
+	write := func(requestID, decision string) {
+		t.Helper()
+		ctx, err := audit.NewHTTPLogContext("POST", "https://api.vendor.example/upload", "127.0.0.1", requestID, "agent")
+		if err != nil {
+			t.Fatalf("create audit context: %v", err)
+		}
+		logger.LogTaintDecision(ctx, audit.TaintDecision{
+			TaintLevel:  "untrusted",
+			ActionClass: "write",
+			Sensitivity: "high",
+			Authority:   "none",
+			Decision:    decision,
+			Reason:      "untrusted_external_exposure",
+		})
+	}
+	write("req-taint-corr", "allow")
+	write("req-taint-corr", "block")
+	write("req-taint-block", "block")
+	write("req-taint-ask", "ask")
+	logger.Close()
+
+	for _, tt := range []struct {
+		requestID    string
+		outcome      string
+		blocked      int
+		primary      int
+		wantHint     bool
+		wantNotePart string
+	}{
+		{requestID: "req-taint-corr", outcome: explainEventOutcomeBlocked, blocked: 1, primary: 2, wantHint: true, wantNotePart: "reporting the blocking event (sequence 2)"},
+		{requestID: "req-taint-block", outcome: explainEventOutcomeBlocked, wantHint: true},
+		{requestID: "req-taint-ask", outcome: ""},
+	} {
+		t.Run(tt.requestID, func(t *testing.T) {
+			out, err := runExplainCmd(t, "event", tt.requestID, "--log", logPath, "--json")
+			if err != nil {
+				t.Fatalf("explain event failed: %v\n%s", err, out)
+			}
+			var report explainEventReport
+			if err := json.Unmarshal([]byte(out), &report); err != nil {
+				t.Fatalf("decode JSON: %v\n%s", err, out)
+			}
+			if report.Event != string(audit.EventTaintDecision) || report.Outcome != tt.outcome {
+				t.Fatalf("report event %q outcome %q, want %q %q", report.Event, report.Outcome, audit.EventTaintDecision, tt.outcome)
+			}
+			if tt.wantHint && report.RemediationHint == "" {
+				t.Fatalf("blocked taint decision lost its recorded remediation: %+v", report)
+			}
+			if report.CorrelatedBlocked != tt.blocked {
+				t.Fatalf("correlated_blocked = %d, want %d", report.CorrelatedBlocked, tt.blocked)
+			}
+			if tt.primary != 0 {
+				primary := 0
+				for _, ev := range report.CorrelatedEvents {
+					if ev.Primary {
+						primary = ev.Sequence
+					}
+				}
+				if primary != tt.primary {
+					t.Fatalf("primary sequence = %d, want %d", primary, tt.primary)
+				}
+			}
+			if tt.wantNotePart != "" && !strings.Contains(strings.Join(report.Notes, "\n"), tt.wantNotePart) {
+				t.Fatalf("notes = %q, want %q", report.Notes, tt.wantNotePart)
+			}
+		})
+	}
+}

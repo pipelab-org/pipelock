@@ -43,6 +43,25 @@ const (
 	explainEventOutcomePartial  = "partial"
 	explainEventRedacted        = "[redacted]"
 	explainEventRedactedValue   = "[redacted-value]"
+
+	// explainEventOutcomeUnknown labels an event whose recorded outcome is
+	// empty in the correlated-event summary list.
+	explainEventOutcomeUnknown = "unknown"
+
+	// explainEventUnknownOutcomeNote is the single-event note for an empty
+	// verdict. Correlation drops it when that event is selected as the block.
+	explainEventUnknownOutcomeNote = "recorded outcome is unknown; fields shown are the available audit evidence"
+
+	// explainEventMaxCorrelated bounds how many correlated events a report
+	// lists before non-blocking lines are omitted. Counts cover every match.
+	// A blocking event past the bound is still listed.
+	explainEventMaxCorrelated = 50
+
+	// explainEventMaxCorrelatedBlocks bounds how many blocking events are
+	// listed in total. Every inner request of one intercepted tunnel shares the
+	// tunnel's request id, so a long tunnel under a standing denial can log
+	// thousands of blocks under one id. The first block is always listed.
+	explainEventMaxCorrelatedBlocks = 200
 )
 
 var (
@@ -71,6 +90,28 @@ type explainEventReport struct {
 	StatusCode      string   `json:"status_code,omitempty"`
 	RemediationHint string   `json:"remediation_hint,omitempty"`
 	Notes           []string `json:"notes,omitempty"`
+
+	// Correlation fields are set only when more than one audit event carries
+	// the requested request_id. A single-event report omits all of them.
+	CorrelatedEvents    []explainEventCorrelatedEvent `json:"correlated_events,omitempty"`
+	CorrelatedTotal     int                           `json:"correlated_total,omitempty"`
+	CorrelatedBlocked   int                           `json:"correlated_blocked,omitempty"`
+	CorrelatedTruncated bool                          `json:"correlated_truncated,omitempty"`
+	MultipleBlocks      bool                          `json:"multiple_blocks,omitempty"`
+}
+
+// explainEventCorrelatedEvent summarizes one audit event that shares the
+// requested request_id. Sequence is the 1-based position among those events in
+// log order. RemediationHint is carried for blocked events only.
+type explainEventCorrelatedEvent struct {
+	Sequence        int    `json:"sequence"`
+	Time            string `json:"time,omitempty"`
+	Event           string `json:"event,omitempty"`
+	Outcome         string `json:"outcome"`
+	Scanner         string `json:"scanner,omitempty"`
+	Reason          string `json:"reason,omitempty"`
+	RemediationHint string `json:"remediation_hint,omitempty"`
+	Primary         bool   `json:"primary,omitempty"`
 }
 
 type explainEventLookup struct {
@@ -87,11 +128,18 @@ func explainEventCmd() *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "event <id>",
 		Short: "Explain a past audit-log event by id",
-		Long: `Look up a past decision event in a Pipelock JSON audit log and explain
+		Long: fmt.Sprintf(`Look up a past decision event in a Pipelock JSON audit log and explain
 the operator-facing reason. The lookup matches request_id first, then event_id
 and id for adjacent JSONL event streams. For blocks, the report uses the
 audit event's remediation_hint when present and falls back to the same scanner
-remediation table used by pipelock explain.`,
+remediation table used by pipelock explain.
+
+When several events share one request_id, the report describes the first
+blocking event (or the first event when none blocked) and lists the
+correlated events. The list keeps that first blocking event and at most %d
+blocking events in total, and states how many later blocking events were left off.
+Malformed lines anywhere in the log are counted in the report; they may belong
+to the requested event.`, explainEventMaxCorrelatedBlocks),
 		SilenceUsage:  true,
 		SilenceErrors: true,
 		Args:          cobra.ExactArgs(1),
@@ -186,7 +234,12 @@ func scanExplainEventWithSanitizer(r io.Reader, id string, sanitizer explainEven
 
 	const maxAuditLineBytes = 1 << 20
 	br := bufio.NewReaderSize(r, 64*1024)
-	requestMatched := false
+	var (
+		corr          explainEventCorrelation
+		fallback      explainEventReport
+		fallbackFound bool
+		skipped       int
+	)
 	for {
 		lineBytes, tooLong, err := readExplainEventAuditLine(br, maxAuditLineBytes)
 		if tooLong && err == nil {
@@ -194,6 +247,18 @@ func scanExplainEventWithSanitizer(r io.Reader, id string, sanitizer explainEven
 		}
 		if err != nil {
 			if errors.Is(err, io.EOF) {
+				switch {
+				case corr.total > 0:
+					out.report = corr.finish()
+					out.found = true
+					out.skippedLines = skipped
+				case fallbackFound:
+					out.report = fallback
+					out.found = true
+					out.skippedLines = skipped
+				default:
+					out.skippedLines = skipped
+				}
 				return out, nil
 			}
 			return out, fmt.Errorf("scan audit log: %w", err)
@@ -201,34 +266,191 @@ func scanExplainEventWithSanitizer(r io.Reader, id string, sanitizer explainEven
 		if err := receiptinput.RefusePayload(lineBytes, "explain event", "the audit event reader"); err != nil {
 			return out, err
 		}
-		if requestMatched {
-			continue
-		}
 		line := strings.TrimSpace(string(lineBytes))
 		if line == "" {
 			continue
 		}
 		var raw map[string]any
 		if err := json.Unmarshal([]byte(line), &raw); err != nil {
-			out.skippedLines++
+			skipped++
 			continue
 		}
 		if eventFieldString(raw, explainEventIDRequest) == id {
-			out.report = buildExplainEventReport(raw, id, explainEventIDRequest, sanitizer)
-			out.found = true
-			requestMatched = true
+			corr.add(raw, id, sanitizer)
+			continue
+		}
+		if fallbackFound {
 			continue
 		}
 		matchedField := matchedExplainEventFallbackID(raw, id)
 		if matchedField == "" {
 			continue
 		}
-		if out.found {
-			continue
-		}
-		out.report = buildExplainEventReport(raw, id, matchedField, sanitizer)
-		out.found = true
+		fallback = buildExplainEventReport(raw, id, matchedField, sanitizer)
+		fallbackFound = true
 	}
+}
+
+// explainEventCorrelation accumulates every audit event that carries the
+// requested request_id. A request can produce several events (an anomaly, a
+// block, a transport record), so the report must not stop at the first one.
+//
+// The primary event is the first blocking event in log order, or the first
+// event when none blocked. Log order is the only ordering the audit log
+// guarantees (timestamps can tie or be absent), and the first block is the
+// decision that ended the request. Later blocks within the listing cap are
+// summarized with their own remediation. Blocks past that cap stay in the
+// counts and in an omission note.
+type explainEventCorrelation struct {
+	total   int
+	blocked int
+	unknown int
+
+	first        explainEventReport
+	block        explainEventReport
+	blockSummary explainEventCorrelatedEvent
+
+	events        []explainEventCorrelatedEvent
+	truncated     bool
+	omittedBlocks int
+}
+
+func (c *explainEventCorrelation) add(raw map[string]any, id string, sanitizer explainEventSanitizer) {
+	c.total++
+	seq := c.total
+	eventName := eventFieldString(raw, "event")
+	isBlock := explainEventIsBlocking(eventName, explainEventVerdict(raw), raw)
+	firstBlock := false
+	if isBlock {
+		c.blocked++
+		firstBlock = c.blocked == 1
+	} else if explainEventOutcome(eventName, explainEventVerdict(raw), raw) == "" {
+		c.unknown++
+	}
+	// Non-blocking lines past the display bound are omitted. Blocking lines
+	// stay until explainEventMaxCorrelatedBlocks, and the first block is
+	// always kept. Past that cap a later block is counted and left off.
+	if len(c.events) >= explainEventMaxCorrelated {
+		if !isBlock {
+			c.truncated = true
+			return
+		}
+		if c.blocked > explainEventMaxCorrelatedBlocks {
+			c.truncated = true
+			c.omittedBlocks++
+			return
+		}
+	}
+
+	report := buildExplainEventReport(raw, id, explainEventIDRequest, sanitizer)
+	summary := explainEventCorrelatedEvent{
+		Sequence: seq,
+		Time:     report.Time,
+		Event:    report.Event,
+		Outcome:  report.Outcome,
+		Scanner:  report.Scanner,
+		Reason:   report.Reason,
+	}
+	if summary.Outcome == "" {
+		if isBlock {
+			summary.Outcome = explainEventOutcomeBlocked
+		} else {
+			summary.Outcome = explainEventOutcomeUnknown
+		}
+	}
+	if isBlock {
+		summary.RemediationHint = report.RemediationHint
+	}
+	if seq == 1 {
+		c.first = report
+	}
+	if firstBlock {
+		c.block = report
+		c.blockSummary = summary
+	}
+	c.events = append(c.events, summary)
+}
+
+// finish returns the primary event's report with the correlation fields added.
+// A lone event comes back exactly as it was built, with no correlation fields.
+// explainEventPromoteDeny labels a blocking deny event that recorded no
+// verdict (kill_switch_deny and the other deny names) as blocked.
+func explainEventPromoteDeny(report explainEventReport, blocking bool) explainEventReport {
+	if blocking && report.Outcome == "" {
+		report.Outcome = explainEventOutcomeBlocked
+		report.Notes = withoutExplainEventUnknownOutcome(report.Notes)
+	}
+	return report
+}
+
+func (c *explainEventCorrelation) finish() explainEventReport {
+	if c.total == 1 {
+		// A lone deny event such as kill_switch_deny carries no action
+		// field. It is the same denial as when it shares a request id, so
+		// it gets the same verdict.
+		return explainEventPromoteDeny(c.first, c.blocked > 0)
+	}
+	report := c.first
+	primarySeq := 1
+	if c.blocked > 0 {
+		report = explainEventPromoteDeny(c.block, true)
+		primarySeq = c.blockSummary.Sequence
+	}
+	events := append([]explainEventCorrelatedEvent(nil), c.events...)
+	marked := false
+	for i := range events {
+		if events[i].Sequence == primarySeq {
+			events[i].Primary = true
+			marked = true
+		}
+	}
+	if !marked {
+		// The primary block fell past the listing bound. It stays listed so
+		// the reported event can always be found in the list.
+		primary := c.blockSummary
+		primary.Primary = true
+		events = append(events, primary)
+	}
+	report.CorrelatedEvents = events
+	report.CorrelatedTotal = c.total
+	report.CorrelatedBlocked = c.blocked
+	report.CorrelatedTruncated = c.truncated
+	report.MultipleBlocks = c.blocked > 1
+	report.Notes = append(report.Notes, c.notes(primarySeq)...)
+	return report
+}
+
+func (c *explainEventCorrelation) notes(primarySeq int) []string {
+	var notes []string
+	switch c.blocked {
+	case 0:
+		if c.unknown > 0 {
+			notes = append(notes, fmt.Sprintf("%d events share this request id; none recorded a block (%d with unknown outcome); reporting the first by log order", c.total, c.unknown))
+		} else {
+			notes = append(notes, fmt.Sprintf("%d events share this request id and none were blocked; reporting the first by log order", c.total))
+		}
+	case 1:
+		one := fmt.Sprintf("%d events share this request id; reporting the blocking event (sequence %d)", c.total, primarySeq)
+		if !c.truncated {
+			one += "; the others are listed as related events"
+		}
+		notes = append(notes, one)
+	default:
+		many := fmt.Sprintf("%d of %d events sharing this request id were blocked; reporting the first blocking event by log order (sequence %d)", c.blocked, c.total, primarySeq)
+		if c.omittedBlocks > 0 {
+			many += "; listed blocks may differ in cause and remediation"
+		} else {
+			many += "; the other blocks are listed as related events and may differ in cause and remediation"
+		}
+		notes = append(notes, many)
+	}
+	if c.truncated {
+		notes = append(notes, fmt.Sprintf("only the first %d events are listed, plus later blocking events up to %d blocks in total; counts cover every event", explainEventMaxCorrelated, explainEventMaxCorrelatedBlocks))
+	}
+	if c.omittedBlocks > 0 {
+		notes = append(notes, fmt.Sprintf("%d later blocking events are not listed", c.omittedBlocks))
+	}
+	return notes
 }
 
 func readExplainEventAuditLine(r *bufio.Reader, maxBytes int) ([]byte, bool, error) {
@@ -278,7 +500,7 @@ func buildExplainEventReport(raw map[string]any, id, matchedField string, saniti
 		MatchedField:    matchedField,
 		Time:            sanitizer.field(eventFieldString(raw, "time")),
 		Event:           sanitizer.field(eventName),
-		Outcome:         explainEventOutcome(eventName, firstEventField(raw, "action", "verdict"), raw),
+		Outcome:         explainEventOutcome(eventName, explainEventVerdict(raw), raw),
 		Method:          sanitizer.field(eventFieldString(raw, "method")),
 		Target:          sanitizer.eventTarget(target, scannerName),
 		TargetView:      explainEventTargetView(scannerName, reason, target, raw),
@@ -298,6 +520,36 @@ func buildExplainEventReport(raw map[string]any, id, matchedField string, saniti
 		report.Notes = append(report.Notes, sanitizer.field(note))
 	}
 	return report
+}
+
+// explainEventIsBlocking reports whether this audit line is a denial.
+// explainEventOutcome covers event=blocked and an action, verdict or decision
+// (taint_decision) of block. The
+// audit logger also writes denials that carry neither: kill_switch_deny,
+// airlock_deny, ws_blocked, and sni_mismatch (logged only when the tunnel
+// is refused). Those names are the denial record.
+func explainEventIsBlocking(eventName, action string, raw map[string]any) bool {
+	outcome := explainEventOutcome(eventName, action, raw)
+	if outcome == explainEventOutcomeBlocked {
+		return true
+	}
+	// An explicit allow, warn, strip, or partial verdict wins over the event
+	// name. The name is a denial only when the line recorded no verdict.
+	if outcome != "" {
+		return false
+	}
+	switch eventName {
+	case string(audit.EventKillSwitchDeny), string(audit.EventAirlockDeny), string(audit.EventWSBlocked), string(audit.EventSNIMismatch):
+		return true
+	default:
+		return false
+	}
+}
+
+// explainEventVerdict reads the recorded verdict. Most lines write it as
+// action or verdict; a taint_decision line writes it only as decision.
+func explainEventVerdict(raw map[string]any) string {
+	return firstEventField(raw, "action", "verdict", "decision")
 }
 
 func explainEventOutcome(eventName, action string, raw map[string]any) string {
@@ -379,10 +631,21 @@ func explainEventPartialResponse(raw map[string]any, eventName, action string) b
 		strings.EqualFold(eventFieldString(raw, "scanner"), "shield_oversize_scan_head")
 }
 
+func withoutExplainEventUnknownOutcome(notes []string) []string {
+	kept := make([]string, 0, len(notes))
+	for _, note := range notes {
+		if note == explainEventUnknownOutcomeNote {
+			continue
+		}
+		kept = append(kept, note)
+	}
+	return kept
+}
+
 func explainEventOutcomeNotes(raw map[string]any, outcome string) []string {
 	switch outcome {
 	case explainEventOutcomeAllowed:
-		if firstEventField(raw, "action", "verdict") == "ask:allow" {
+		if explainEventVerdict(raw) == "ask:allow" {
 			return []string{"an operator allowed the response after a finding; this is not a clean scan verdict"}
 		}
 		return nil
@@ -398,7 +661,7 @@ func explainEventOutcomeNotes(raw map[string]any, outcome string) []string {
 	case explainEventOutcomeModified:
 		return []string{"response content was modified before forwarding; this is not a clean full-response verdict"}
 	case "":
-		return []string{"recorded outcome is unknown; fields shown are the available audit evidence"}
+		return []string{explainEventUnknownOutcomeNote}
 	default:
 		return nil
 	}
@@ -674,8 +937,46 @@ func printExplainEventReport(w io.Writer, report explainEventReport) {
 		_, _ = fmt.Fprintln(w, "Remediation:")
 		_, _ = fmt.Fprintf(w, "  %s\n", terminalDisplay(report.RemediationHint))
 	}
+	printExplainEventCorrelated(w, report)
 	for _, note := range report.Notes {
 		_, _ = fmt.Fprintf(w, "note: %s\n", terminalDisplay(note))
+	}
+}
+
+// printExplainEventCorrelated lists every event that shares the request id. It
+// prints nothing for a single-event report.
+func printExplainEventCorrelated(w io.Writer, report explainEventReport) {
+	if len(report.CorrelatedEvents) == 0 {
+		return
+	}
+	_, _ = fmt.Fprintln(w)
+	_, _ = fmt.Fprintf(w, "Related events (%d with this id, %d blocked; * = reported above):\n", report.CorrelatedTotal, report.CorrelatedBlocked)
+	for _, ev := range report.CorrelatedEvents {
+		marker := " "
+		if ev.Primary {
+			marker = "*"
+		}
+		parts := []string{terminalDisplay(strings.ToUpper(ev.Outcome))}
+		if ev.Event != "" {
+			parts = append(parts, terminalDisplay(ev.Event))
+		}
+		if ev.Scanner != "" {
+			parts = append(parts, "scanner="+terminalDisplay(ev.Scanner))
+		}
+		if ev.Reason != "" {
+			parts = append(parts, "why="+terminalDisplay(ev.Reason))
+		}
+		_, _ = fmt.Fprintf(w, " %s %d. %s", marker, ev.Sequence, strings.Join(parts, " "))
+		if ev.Time != "" {
+			_, _ = fmt.Fprintf(w, " (%s)", terminalDisplay(ev.Time))
+		}
+		_, _ = fmt.Fprintln(w)
+		if !ev.Primary && ev.RemediationHint != "" {
+			_, _ = fmt.Fprintf(w, "      remediation: %s\n", terminalDisplay(ev.RemediationHint))
+		}
+	}
+	if report.CorrelatedTruncated {
+		_, _ = fmt.Fprintf(w, "   ... listing capped at %d events plus later blocking events up to %d blocks; %d events match in total\n", explainEventMaxCorrelated, explainEventMaxCorrelatedBlocks, report.CorrelatedTotal)
 	}
 }
 
