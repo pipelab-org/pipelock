@@ -6163,8 +6163,8 @@ func (c *Config) validateTaint() error {
 				return fmt.Errorf("taint.trust_overrides[%d].after_hostile does not allow wildcards in action_match", i)
 			case override.SourceMatch != "":
 				return fmt.Errorf("taint.trust_overrides[%d].after_hostile does not allow source_match", i)
-			case override.HasHTTPBodyConstraints():
-				return fmt.Errorf("taint.trust_overrides[%d].after_hostile cannot be combined with graphql, json_fields, or form_fields body constraints", i)
+			case override.GraphQL != nil || override.FormFields != nil:
+				return fmt.Errorf("taint.trust_overrides[%d].after_hostile cannot be combined with graphql or form_fields body constraints", i)
 			}
 		}
 		if override.Scope == "" {
@@ -6293,17 +6293,34 @@ func validateTaintOverrideFieldValues(index int, predicate string, fields map[st
 }
 
 // AllowsActionAfterHostile reports whether an exact, unexpired config override
-// covers the action. Match the action reference literally, including query and
-// case-sensitive operation or path components.
+// without HTTP body constraints covers the action. Match the action reference
+// literally, including query and case-sensitive operation or path components.
 func (c TaintConfig) AllowsActionAfterHostile(actionRef string, now time.Time) bool {
+	return c.AllowsActionAfterHostileWithBody(actionRef, now, nil)
+}
+
+// AllowsActionAfterHostileWithBody reports whether an exact, unexpired
+// after_hostile config override covers actionRef and satisfies any json_fields
+// body constraint via matchBody. Callers without a complete HTTP body context
+// pass nil and fail closed on json_fields overrides. GraphQL and form_fields
+// overrides remain ineligible after hostile exposure.
+func (c TaintConfig) AllowsActionAfterHostileWithBody(actionRef string, now time.Time, matchBody func(TaintTrustOverride) bool) bool {
 	if actionRef == "" {
 		return false
 	}
 	for _, override := range c.TrustOverrides {
-		if override.AfterHostile && !override.HasHTTPBodyConstraints() && override.Scope == "action" && override.SourceMatch == "" &&
-			override.ActionMatch == actionRef && !strings.Contains(override.ActionMatch, "*") && override.ExpiresAt.After(now) {
-			return true
+		if !override.AfterHostile || override.Scope != "action" || override.SourceMatch != "" ||
+			override.ActionMatch != actionRef || strings.Contains(override.ActionMatch, "*") ||
+			!override.ExpiresAt.After(now) {
+			continue
 		}
+		if override.GraphQL != nil || override.FormFields != nil {
+			continue
+		}
+		if override.JSONFields != nil && (matchBody == nil || !matchBody(override)) {
+			continue
+		}
+		return true
 	}
 	return false
 }

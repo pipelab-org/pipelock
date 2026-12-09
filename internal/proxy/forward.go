@@ -2843,17 +2843,19 @@ func (p *Proxy) handleForwardHTTP(w http.ResponseWriter, r *http.Request) {
 			recheckCfg = &config.Config{Taint: live.Taint, RequestBodyScanning: cfg.RequestBodyScanning}
 			recheckCfg.RequestBodyScanning.MaxBodyBytes = min(taintBodyLimit(cfg), taintBodyLimit(live))
 		}
-		after, reason := forwardPreSendTaintRecheck(recheckCfg, forwardRec, outReq, forwardBodyBytes, &forwardTask, taintAdmission{
+		recheckAdmission := taintAdmission{
 			decision:           forwardTaint,
 			reauthorized:       forwardRequiresReauth,
 			ingress:            taintIngress,
 			ingressHasTrailers: hasRequestTrailers(r),
-		})
+		}
+		after, reason := forwardPreSendTaintRecheck(recheckCfg, forwardRec, outReq, forwardBodyBytes, &forwardTask, recheckAdmission)
 		detail := "session exposure changed after the request was admitted"
 		if !admissionCurrent {
 			reason, detail = session.TaskApprovalStale, staleTaskDetail
 		}
-		if !p.afterHostileOverrideCurrent(after) {
+		recheckBodyCtx := buildForwardRecheckBodyContext(recheckCfg, outReq, forwardBodyBytes, recheckAdmission)
+		if !p.afterHostileOverrideCurrentForProfile(recheckProfile, after, recheckBodyCtx) {
 			reason, detail = session.TaskApprovalStale, "the after_hostile override expired or was removed before release"
 		}
 		if reason != "" {

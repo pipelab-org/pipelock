@@ -561,7 +561,7 @@ func classifyHTTPActionTaint(cfg *config.Config, rec session.Recorder, method st
 		if mcpClassified {
 			return afterHostileRef != "" && cfg.Taint.AllowsActionAfterHostile(afterHostileRef, now)
 		}
-		return matchAfterHostileHTTPAction(cfg, afterHostileRef, legacyRef, now)
+		return matchAfterHostileHTTPActionWithBody(cfg, afterHostileRef, legacyRef, now, opts.bodyCtx)
 	}
 	switch decision.Result.Reason {
 	case session.TaskPermissionRequired:
@@ -664,11 +664,17 @@ func forwardTaskAdmissionCurrent(rec session.Recorder, task forwardTaskAction, d
 	return current.CurrentTaskID == decision.Task.CurrentTaskID && (decision.Result.Reason != session.TaskPermissionGranted || matched)
 }
 
-func matchAfterHostileHTTPAction(cfg *config.Config, canonicalRef, rawRef string, now time.Time) bool {
-	if cfg.Taint.AllowsActionAfterHostile(canonicalRef, now) {
+func matchAfterHostileHTTPActionWithBody(cfg *config.Config, canonicalRef, rawRef string, now time.Time, bodyCtx *httpTaintBodyContext) bool {
+	if cfg == nil {
+		return false
+	}
+	matchBody := func(override config.TaintTrustOverride) bool {
+		return taintOverrideBodyMatches(override, bodyCtx)
+	}
+	if cfg.Taint.AllowsActionAfterHostileWithBody(canonicalRef, now, matchBody) {
 		return true
 	}
-	return rawRef != "" && rawRef != canonicalRef && cfg.Taint.AllowsActionAfterHostile(rawRef, now)
+	return rawRef != "" && rawRef != canonicalRef && cfg.Taint.AllowsActionAfterHostileWithBody(rawRef, now, matchBody)
 }
 
 func httpAfterHostileActionRef(action session.ActionClass, method string, parsedURL *url.URL) string {
@@ -879,10 +885,19 @@ func trustOverrideAppliesWithBody(overrides []config.TaintTrustOverride, risk se
 func hasCandidateBodyTrustOverride(overrides []config.TaintTrustOverride, risk session.SessionRisk, actionRef, legacyRef string) bool {
 	now := time.Now().UTC()
 	for _, override := range overrides {
-		if override.AfterHostile || !override.HasHTTPBodyConstraints() {
+		if !override.HasHTTPBodyConstraints() {
 			continue
 		}
 		if !override.ExpiresAt.IsZero() && override.ExpiresAt.Before(now) {
+			continue
+		}
+		if override.AfterHostile {
+			if override.JSONFields != nil && override.GraphQL == nil && override.FormFields == nil &&
+				override.Scope == taintScopeAction && override.SourceMatch == "" &&
+				!strings.Contains(override.ActionMatch, "*") && override.ExpiresAt.After(now) &&
+				(override.ActionMatch == actionRef || (legacyRef != "" && override.ActionMatch == legacyRef)) {
+				return true
+			}
 			continue
 		}
 		if overrideMatchesAnyRef(override, risk, actionRef, legacyRef) {
@@ -982,6 +997,14 @@ type taintAdmission struct {
 	ingressHasTrailers bool
 }
 
+func buildForwardRecheckBodyContext(cfg *config.Config, outReq *http.Request, body []byte, admission taintAdmission) *httpTaintBodyContext {
+	bodyCtx := buildHTTPTaintBodyContextWithIngress(cfg, outReq, admission.ingress, body)
+	if bodyCtx != nil && admission.ingressHasTrailers {
+		bodyCtx.hasTrailer = true
+	}
+	return bodyCtx
+}
+
 // forwardPreSendTaintRecheck re-evaluates taint for a forward request whose
 // admission was decided before a required receipt wait. It returns the live
 // decision and a refusal reason when that decision is stricter than the
@@ -990,10 +1013,7 @@ type taintAdmission struct {
 // approval of this exact action still covers it); or a task change for an
 // admission bound to its task. Approval cannot be requested at this point.
 func forwardPreSendTaintRecheck(cfg *config.Config, rec session.Recorder, outReq *http.Request, body []byte, task *forwardTaskAction, admission taintAdmission) (taintDecision, string) {
-	bodyCtx := buildHTTPTaintBodyContextWithIngress(cfg, outReq, admission.ingress, body)
-	if bodyCtx != nil && admission.ingressHasTrailers {
-		bodyCtx.hasTrailer = true
-	}
+	bodyCtx := buildForwardRecheckBodyContext(cfg, outReq, body, admission)
 	after := evaluateHTTPTaskTaintWithBody(cfg, rec, outReq.Method, outReq.URL, requestHasBody(outReq), task, bodyCtx)
 	if after.Result.Reason == session.TaskPermissionRequired && !task.action.Valid() {
 		// Exposure arrived after admission, so the exact action was never
@@ -1038,10 +1058,14 @@ func releaseTaintDecision(admitted, after taintDecision) taintDecision {
 }
 
 func (p *Proxy) afterHostileOverrideCurrent(d taintDecision) bool {
+	return p.afterHostileOverrideCurrentForProfile("", d, nil)
+}
+
+func (p *Proxy) afterHostileOverrideCurrentForProfile(profile string, d taintDecision, bodyCtx *httpTaintBodyContext) bool {
 	if (!d.AfterHostileOverride && d.Result.Reason != session.TaintTrustOverrideAfterHostile) || p == nil {
 		return true
 	}
-	cfg := p.CurrentConfig()
+	cfg := p.liveAgentConfig(profile)
 	if cfg == nil || !cfg.Taint.Enabled {
 		return false
 	}
@@ -1057,7 +1081,15 @@ func (p *Proxy) afterHostileOverrideCurrent(d taintDecision) bool {
 	if rawRef == "" {
 		rawRef = d.ActionRef
 	}
-	return matchAfterHostileHTTPAction(cfg, canonicalRef, rawRef, now)
+	liveBodyCtx := bodyCtx
+	if bodyCtx != nil {
+		copied := *bodyCtx
+		if liveLimit := taintBodyLimit(cfg); liveLimit > 0 && (copied.maxBytes <= 0 || liveLimit < copied.maxBytes) {
+			copied.maxBytes = liveLimit
+		}
+		liveBodyCtx = &copied
+	}
+	return matchAfterHostileHTTPActionWithBody(cfg, canonicalRef, rawRef, now, liveBodyCtx)
 }
 
 func (d taintDecision) auditDecision() audit.TaintDecision {

@@ -54,7 +54,7 @@ func TestTaintFormFieldsYAML(t *testing.T) {
 		{"duplicate value", action + ", form_fields: {key: [one, one]}", "duplicates an earlier value"},
 		{"graphql", action + ", form_fields: {key: [one]}, graphql: {operation_types: [query]}", "form_fields cannot be combined with graphql or json_fields"},
 		{"json fields", action + ", form_fields: {key: [one]}, json_fields: {key: [one]}", "form_fields cannot be combined with graphql or json_fields"},
-		{"after hostile", action + ", form_fields: {key: [one]}, after_hostile: true", "after_hostile cannot be combined with graphql, json_fields, or form_fields"},
+		{"after hostile", action + ", form_fields: {key: [one]}, after_hostile: true", "after_hostile cannot be combined with graphql or form_fields"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			cfg, err := LoadBytes([]byte("taint:\n  trust_overrides: [{" + tc.entry + expiry))

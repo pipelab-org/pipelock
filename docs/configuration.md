@@ -4760,7 +4760,7 @@ Configured overrides accept risk only within their matching scope and expiry (fo
 | `scope` | `action` (requires `action_match`, optional `source_match`) or `source` (requires `source_match`, optional `action_match`). |
 | `source_match` | Glob over the URL/domain that originated the taint. Required for `scope: source`; optional additional filter for `scope: action`. |
 | `action_match` | Glob over the path or tool-arg being attempted (for HTTP, `<class>:<method>:<scheme>://<host><path-and-query>`). Required for `scope: action`; optional additional filter for `scope: source`. |
-| `after_hostile` | Defaults to false. Set to true only with `scope: action`, a literal `action_match` without `*`, an empty `source_match`, no body constraints, and an expiry. |
+| `after_hostile` | Defaults to false. Set to true only with `scope: action`, a literal `action_match` without `*`, an empty `source_match`, an expiry, and optionally `json_fields` for visible HTTP requests (`graphql` and `form_fields` remain ineligible). |
 | `graphql` | Optional HTTP-only body predicate with `operation_types` (`query`, `mutation`, `subscription`). Matches only when the request has `Content-Type: application/json` (UTF-8), a complete decodable body within `request_body_scanning.max_body_bytes`, valid GraphQL-over-HTTP JSON (single or batch) with at least one extracted operation, no opaque/APQ entries, and every extracted operation's type is listed in `operation_types`. With a query-only allowlist, a mutation anywhere in a document or batch prevents a match. |
 | `json_fields` | Optional HTTP-only map of top-level JSON field names to exact allowed string values (for example, `channel: ["D0123456789"]`). Matches only when the body is a single valid UTF-8 JSON object without duplicate keys or case aliases of a configured field, without trailers or HTTP method-override headers, and every listed field is present as a string matching one of its allowed values. |
 | `form_fields` | Optional HTTP-only map of nonempty string field names to lists of nonempty, exact, case-sensitive string values. Configured fields must not alias each other or the reserved method-override field. Requires `scope: action` and `action_match`. Omit `graphql` and `json_fields` and leave `after_hostile` unset or false. |
@@ -4803,7 +4803,7 @@ taint:
 Overrides are additive and never *remove* taint. Config-file overrides change the taint decision result to `allow` for the matching source or action while the session remains tainted. Receipts reflect that through `taint_decision_reason: "taint_trust_override"`. `authority_kind` continues to report the authority tier that backed the action (`user_broad`, `user_exact`, `operator_override`, and so on), not a synthetic `trust-override` value.
 
 The hostile task check ignores ordinary config overrides and runtime `/trust` grants.
-Use `after_hostile: true` for an eligible direct MCP action or a visible forward HTTP request, including intercepted HTTPS. Use the full action reference. HTTP matching includes the method, scheme, host and non-default port, escaped path, and query string. Write an HTTP reference as `<class>:<method>:<scheme>://<host>[:<port>]<path>[?<query>]`, omitting default ports (`:443` for `https`, `:80` for `http`) and keeping non-default ports (such as `:8318`). The class, method, scheme, and host are lowercase, and the path and query keep their case. URLs carrying userinfo (`user:pass@`) are never eligible. A visible forward write that needs a task decision normally has class `publish`. For MCP, use the exact tool name with the `mcp:` prefix and append the single recognized target when present, for example `mcp:write_file:/repo/Config.yml`; unlike exact `POST /api/v1/sessions/{key}/task` grants, MCP `after_hostile` overrides match that classified reference and do not bind arbitrary argument payloads. Automatic HTTP redirects and MCP tool redirects cannot use the override. MCP calls classified as secret or exec cannot use it either.
+Use `after_hostile: true` for an eligible direct MCP action or a visible forward HTTP request, including intercepted HTTPS. Use the full action reference. HTTP matching includes the method, scheme, host and non-default port, escaped path, and query string. Write an HTTP reference as `<class>:<method>:<scheme>://<host>[:<port>]<path>[?<query>]`, omitting default ports (`:443` for `https`, `:80` for `http`) and keeping non-default ports (such as `:8318`). The class, method, scheme, and host are lowercase, and the path and query keep their case. URLs carrying userinfo (`user:pass@`) are never eligible. A visible forward write that needs a task decision normally has class `publish`. On forward HTTP and TLS-intercepted HTTPS, an `after_hostile: true` override may also carry `json_fields` to pin exact top-level JSON string fields (for example, one chat channel or thread); the complete body is re-matched against the live override before upstream release, and reverse-proxy or bodyless evaluations fail closed (`graphql` and `form_fields` cannot be combined with `after_hostile: true`). For MCP, use the exact tool name with the `mcp:` prefix and append the single recognized target when present, for example `mcp:write_file:/repo/Config.yml`; unlike exact `POST /api/v1/sessions/{key}/task` grants, MCP `after_hostile` overrides match that classified reference and do not bind arbitrary argument payloads. Automatic HTTP redirects and MCP tool redirects cannot use the override. MCP calls classified as secret or exec cannot use it either.
 
 ```yaml
 taint:
@@ -4811,6 +4811,12 @@ taint:
     - scope: action
       after_hostile: true
       action_match: "publish:post:https://api.vendor.example:8318/v1/responses"
+      expires_at: "2027-01-01T00:00:00Z"
+    - scope: action
+      after_hostile: true
+      action_match: "publish:post:https://chat.vendor.example/api/chat.postMessage"
+      json_fields:
+        channel: ["D0123456789"]
       expires_at: "2027-01-01T00:00:00Z"
 ```
 

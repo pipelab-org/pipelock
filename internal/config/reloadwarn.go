@@ -2017,28 +2017,29 @@ func removedPatterns(old, updated []string) []string {
 }
 
 func taintOverrideReloadKey(override TaintTrustOverride) string {
+	var base string
 	if override.AfterHostile {
 		// Exact matches distinguish case and whitespace in the action ref.
-		return fmt.Sprintf("scope=action action=%s after_hostile=true", override.ActionMatch)
-	}
-	scope := override.Scope
-	source := override.SourceMatch
-	action := override.ActionMatch
+		base = fmt.Sprintf("scope=action action=%s after_hostile=true", override.ActionMatch)
+	} else {
+		scope := override.Scope
+		source := override.SourceMatch
+		action := override.ActionMatch
 
-	var base string
-	switch scope {
-	case "source":
-		base = fmt.Sprintf("scope=%s source=%s", scope, source)
-		if action != "" {
-			base += " action=" + action
+		switch scope {
+		case "source":
+			base = fmt.Sprintf("scope=%s source=%s", scope, source)
+			if action != "" {
+				base += " action=" + action
+			}
+		case "action":
+			base = fmt.Sprintf("scope=%s action=%s", scope, action)
+			if source != "" {
+				base += " source=" + source
+			}
+		default:
+			base = fmt.Sprintf("scope=%s source=%s action=%s", scope, source, action)
 		}
-	case "action":
-		base = fmt.Sprintf("scope=%s action=%s", scope, action)
-		if source != "" {
-			base += " source=" + source
-		}
-	default:
-		base = fmt.Sprintf("scope=%s source=%s action=%s", scope, source, action)
 	}
 	if override.GraphQL != nil {
 		ops := make([]string, 0, len(override.GraphQL.OperationTypes))

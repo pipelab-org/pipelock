@@ -515,8 +515,11 @@ func TestTaintAfterHostileConfigLoadAndReload(t *testing.T) {
 		{"empty action", "scope: action, " + expiry + ", " + enabled, "action_match", false},
 		{"source", "scope: action, source_match: 'api.vendor.example', " + action + ", " + expiry + ", " + enabled, "source_match", false},
 		{"missing expiry", "scope: action, " + action + ", " + enabled, "expires_at", false},
-		{"graphql constraint", "scope: action, " + action + ", " + expiry + ", " + enabled + ", graphql: {operation_types: [query]}", "cannot be combined with graphql, json_fields, or form_fields body constraints", false},
-		{"json_fields constraint", "scope: action, " + action + ", " + expiry + ", " + enabled + ", json_fields: {channel: [D1]}", "cannot be combined with graphql, json_fields, or form_fields body constraints", false},
+		{"graphql constraint", "scope: action, " + action + ", " + expiry + ", " + enabled + ", graphql: {operation_types: [query]}", "cannot be combined with graphql or form_fields body constraints", false},
+		{"json_fields constraint", "scope: action, " + action + ", " + expiry + ", " + enabled + ", json_fields: {channel: [D1]}", "", true},
+		{"json_fields mcp rejected", "scope: action, action_match: 'mcp:post_message', " + expiry + ", " + enabled + ", json_fields: {channel: [D1]}", "cannot be used with MCP action_match", false},
+		{"json_fields empty rejected", "scope: action, " + action + ", " + expiry + ", " + enabled + ", json_fields: {}", "must not be empty", false},
+		{"json_fields with graphql rejected", "scope: action, " + action + ", " + expiry + ", " + enabled + ", graphql: {operation_types: [query]}, json_fields: {channel: [D1]}", "cannot be combined with graphql or form_fields body constraints", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			body := []byte("taint: {trust_overrides: [{" + tc.fields + "}]}")
@@ -578,6 +581,21 @@ func TestTaintAfterHostileConfigLoadAndReload(t *testing.T) {
 	}
 	if cfg.AllowsActionAfterHostile(actionRef, now) {
 		t.Fatal("AllowsActionAfterHostile() must fail closed when HTTP body constraints are present")
+	}
+	if cfg.AllowsActionAfterHostileWithBody(actionRef, now, nil) {
+		t.Fatal("AllowsActionAfterHostileWithBody(..., nil) must fail closed when json_fields is present")
+	}
+	if !cfg.AllowsActionAfterHostileWithBody(actionRef, now, func(o TaintTrustOverride) bool {
+		return len(o.JSONFields["channel"]) == 1 && o.JSONFields["channel"][0] == "D1"
+	}) {
+		t.Fatal("AllowsActionAfterHostileWithBody() should match when json_fields predicate succeeds")
+	}
+	if cfg.AllowsActionAfterHostileWithBody(actionRef, now, func(TaintTrustOverride) bool { return false }) {
+		t.Fatal("AllowsActionAfterHostileWithBody() must fail closed when json_fields predicate returns false")
+	}
+	gqlOnly := TaintConfig{TrustOverrides: []TaintTrustOverride{cfg.TrustOverrides[0]}}
+	if gqlOnly.AllowsActionAfterHostileWithBody(actionRef, now, func(TaintTrustOverride) bool { return true }) {
+		t.Fatal("AllowsActionAfterHostileWithBody() must never allow graphql overrides")
 	}
 }
 
@@ -655,8 +673,60 @@ func TestValidateReload_TaintTrustOverrideBodyConstraints(t *testing.T) {
 	if !hasWarn(oneChannel, twoChannels) {
 		t.Fatal("widening json_fields values must warn")
 	}
-	if !hasWarn(oneChannel, noChannelConstraint) {
-		t.Fatal("removing json_fields constraint must warn")
+	afterHostileOneChan := makeCfg(TaintTrustOverride{
+		Scope: "action", ActionMatch: "publish:post:https://chat.vendor.example/api/chat.postMessage",
+		AfterHostile: true, JSONFields: map[string][]string{"channel": {"D1"}}, ExpiresAt: future,
+	})
+	afterHostileTwoChan := makeCfg(TaintTrustOverride{
+		Scope: "action", ActionMatch: "publish:post:https://chat.vendor.example/api/chat.postMessage",
+		AfterHostile: true, JSONFields: map[string][]string{"channel": {"D1", "D2"}}, ExpiresAt: future,
+	})
+	afterHostileThreadPinned := makeCfg(TaintTrustOverride{
+		Scope: "action", ActionMatch: "publish:post:https://chat.vendor.example/api/chat.postMessage",
+		AfterHostile: true, JSONFields: map[string][]string{"channel": {"D1"}, "thread_ts": {"1796764534.550449"}}, ExpiresAt: future,
+	})
+	afterHostileUnconstrained := makeCfg(TaintTrustOverride{
+		Scope: "action", ActionMatch: "publish:post:https://chat.vendor.example/api/chat.postMessage",
+		AfterHostile: true, ExpiresAt: future,
+	})
+	afterHostileExtended := afterHostileOneChan.Clone()
+	afterHostileExtended.Taint.TrustOverrides[0].ExpiresAt = future.Add(time.Hour)
+
+	if afterHostileOneChan.CanonicalPolicyHash() == afterHostileUnconstrained.CanonicalPolicyHash() {
+		t.Fatal("policy hash must distinguish after_hostile with json_fields from unconstrained after_hostile")
+	}
+	if hasWarn(afterHostileOneChan, afterHostileOneChan.Clone()) {
+		t.Fatal("unchanged after_hostile json_fields override must not warn")
+	}
+	if hasWarn(afterHostileUnconstrained, afterHostileOneChan) {
+		t.Fatal("adding json_fields to after_hostile tightens override and must not warn")
+	}
+	if hasWarn(afterHostileTwoChan, afterHostileOneChan) {
+		t.Fatal("narrowing after_hostile json_fields values must not warn")
+	}
+	if hasWarn(afterHostileOneChan, afterHostileThreadPinned) {
+		t.Fatal("adding thread_ts to after_hostile json_fields tightens override and must not warn")
+	}
+	if !hasWarn(afterHostileThreadPinned, afterHostileOneChan) {
+		t.Fatal("removing thread_ts from after_hostile json_fields must warn")
+	}
+	if !hasWarn(afterHostileOneChan, afterHostileTwoChan) {
+		t.Fatal("widening after_hostile json_fields values must warn")
+	}
+	if !hasWarn(afterHostileOneChan, afterHostileUnconstrained) {
+		t.Fatal("removing json_fields from after_hostile must warn")
+	}
+	if !hasWarn(oneChannel, afterHostileOneChan) {
+		t.Fatal("enabling after_hostile on a json_fields override must warn")
+	}
+	var extendedMsg string
+	for _, w := range ValidateReload(afterHostileOneChan, afterHostileExtended) {
+		if w.Field == "taint.trust_overrides" {
+			extendedMsg = w.Message
+		}
+	}
+	if !strings.Contains(extendedMsg, "after_hostile=true") || !strings.Contains(extendedMsg, "json_fields=channel") || !strings.Contains(extendedMsg, "expires_at=") {
+		t.Fatalf("after_hostile json_fields expiry warning = %q, want after_hostile=true, json_fields=channel, expires_at=", extendedMsg)
 	}
 }
 

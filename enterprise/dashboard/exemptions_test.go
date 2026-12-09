@@ -816,21 +816,28 @@ func TestExemptions_TaintTrustOverrideShowsAfterHostile(t *testing.T) {
 			Scope:        "action",
 			ActionMatch:  "publish:post:https://api.vendor.example/v1/responses",
 			AfterHostile: afterHostile,
+			JSONFields:   map[string][]string{"channel": {"D0123456789"}},
 			ExpiresAt:    time.Now().Add(time.Hour),
 		}}}}
-		var shown bool
+		var shownAfterHostile, shownJSONFields bool
 		for _, entry := range NewReadModel(Options{Config: cfg}).Exemptions().Entries {
 			if entry.Knob != "taint.trust_overrides" {
 				continue
 			}
 			for _, attribute := range entry.Attributes {
 				if attribute.Name == "after_hostile" && attribute.Value == "true" {
-					shown = true
+					shownAfterHostile = true
+				}
+				if attribute.Name == "json_fields" && attribute.Value == "channel=[D0123456789]" {
+					shownJSONFields = true
 				}
 			}
 		}
-		if shown != afterHostile {
-			t.Fatalf("after_hostile=%t shown=%t", afterHostile, shown)
+		if shownAfterHostile != afterHostile {
+			t.Fatalf("after_hostile=%t shown=%t", afterHostile, shownAfterHostile)
+		}
+		if !shownJSONFields {
+			t.Fatalf("after_hostile=%t did not surface json_fields attribute", afterHostile)
 		}
 	}
 }
