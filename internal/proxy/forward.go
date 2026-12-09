@@ -999,6 +999,12 @@ func (p *Proxy) handleConnect(w http.ResponseWriter, r *http.Request) {
 	if cfg.ForwardProxy.SNIVerificationEnabled() {
 		resized, sniHost, category, sniErr := verifySNI(clientReader, clientConn, host, sniReadTimeoutDefault)
 		clientReader = resized
+		if errors.Is(context.Cause(tunnelCtx), errConnectKillSwitch) {
+			outcomeStatus = strconv.Itoa(http.StatusOK)
+			outcomeBytes = 0
+			outcomeReason = killSwitchActiveReason
+			return
+		}
 		if sniErr == nil && cfg.ForwardProxy.SNIRequireTLSEnabled() &&
 			(category == sniCategoryNotTLS || category == sniCategoryNoExtension) {
 			// sni_require_tls: refuse to splice an opaque, unscanned tunnel. A
@@ -1015,9 +1021,6 @@ func (p *Proxy) handleConnect(w http.ResponseWriter, r *http.Request) {
 			outcomeStatus = strconv.Itoa(http.StatusOK)
 			outcomeBytes = 0
 			outcomeReason = "sni_" + category
-			if errors.Is(context.Cause(tunnelCtx), errConnectKillSwitch) {
-				outcomeReason = killSwitchActiveReason
-			}
 			return // close both connections via deferred Close()
 		}
 	}
@@ -1074,7 +1077,7 @@ func (p *Proxy) handleConnect(w http.ResponseWriter, r *http.Request) {
 			interceptRec = sess
 		}
 		issuerRuntime, _ := r.Context().Value(ctxKeyIssuerRuntime).(*issuerCookieRuntime)
-		if err := interceptTunnel(interceptCtx, interceptConn, &InterceptContext{
+		interceptErr := interceptTunnel(interceptCtx, interceptConn, &InterceptContext{
 			TargetHost:         host,
 			TargetPort:         port,
 			Config:             cfg,
@@ -1103,10 +1106,14 @@ func (p *Proxy) handleConnect(w http.ResponseWriter, r *http.Request) {
 			KillSwitch:         p.ks,
 			strictKillSwitch:   p.childForwardIdentity != nil,
 			tunnelAdmission:    selectedReceiptShard,
-		}); err != nil {
-			p.logger.LogError(targetCtx, err)
+		})
+		switch {
+		case errors.Is(context.Cause(tunnelCtx), errConnectKillSwitch):
+			outcomeReason = killSwitchActiveReason
+		case interceptErr != nil:
+			p.logger.LogError(targetCtx, interceptErr)
 			outcomeReason = "intercept_error"
-		} else {
+		default:
 			outcomeReason = "intercept_complete"
 		}
 		outcomeStatus = strconv.Itoa(http.StatusOK)
@@ -1137,7 +1144,8 @@ func (p *Proxy) handleConnect(w http.ResponseWriter, r *http.Request) {
 		outcomeReason = "airlock"
 		return
 	}
-	if (p.egressProxy.addr != "" || p.childForwardIdentity != nil) && p.ks != nil && p.ks.IsActive() {
+	if errors.Is(context.Cause(tunnelCtx), errConnectKillSwitch) ||
+		((p.egressProxy.addr != "" || p.childForwardIdentity != nil) && p.ks != nil && p.ks.IsActive()) {
 		outcomeStatus = strconv.Itoa(http.StatusOK)
 		outcomeBytes = 0
 		outcomeReason = killSwitchActiveReason
@@ -1147,6 +1155,12 @@ func (p *Proxy) handleConnect(w http.ResponseWriter, r *http.Request) {
 		buffered := make([]byte, clientReader.Buffered())
 		_, _ = clientReader.Read(buffered)
 		_, _ = targetConn.Write(buffered)
+	}
+	if errors.Is(context.Cause(tunnelCtx), errConnectKillSwitch) {
+		outcomeStatus = strconv.Itoa(http.StatusOK)
+		outcomeBytes = 0
+		outcomeReason = killSwitchActiveReason
+		return
 	}
 	clientRelayConn := wrapBufferedReaders(clientConn, clientReader, sniBaseReader)
 
