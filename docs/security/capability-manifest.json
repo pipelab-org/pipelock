@@ -162,6 +162,10 @@
         },
         {
           "kind": "config_section",
+          "value": "egress_proxy"
+        },
+        {
+          "kind": "config_section",
           "value": "enforce"
         },
         {
