@@ -115,6 +115,14 @@ func TestScanExplainEvent_CorrelatedEvents(t *testing.T) {
 			wantTotal:     3,
 			wantBlocked:   0,
 			wantPrimary:   1,
+			wantNoteParts: []string{"none recorded a block (3 with unknown outcome); reporting the first by log order"},
+		},
+		{
+			name:          "known outcomes without a block",
+			lines:         []string{`{"event":"allowed","request_id":"req-multi"}`, `{"event":"response_scan","request_id":"req-multi","action":"warn"}`},
+			wantOutcome:   explainEventOutcomeAllowed,
+			wantTotal:     2,
+			wantPrimary:   1,
 			wantNoteParts: []string{"none were blocked; reporting the first by log order"},
 		},
 	}
@@ -255,8 +263,8 @@ func TestExplainEventCmd_MultipleBlocksSurfaced(t *testing.T) {
 	}
 }
 
-// A lone event must print exactly what it printed before correlation existed.
-func TestExplainEventCmd_SingleEventUnchanged(t *testing.T) {
+// A lone event keeps its report shape and includes the full malformed-line count.
+func TestExplainEventCmd_SingleEventReport(t *testing.T) {
 	dir := t.TempDir()
 	logPath := filepath.Join(dir, "audit.log")
 	line := `{"time":"2026-07-06T01:02:03Z","event":"blocked","method":"GET","url":"https://api.vendor.example/path","request_id":"req-single","scanner":"entropy","reason":"high entropy query param","remediation_hint":"Add a narrow query entropy exemption."}`
@@ -288,6 +296,7 @@ func TestExplainEventCmd_SingleEventUnchanged(t *testing.T) {
 		"",
 		"Remediation:",
 		"  Add a narrow query entropy exemption.",
+		"note: 1 malformed audit log line(s) skipped",
 		"",
 	}, "\n")
 	if out != want {
@@ -298,7 +307,7 @@ func TestExplainEventCmd_SingleEventUnchanged(t *testing.T) {
 	if err != nil {
 		t.Fatalf("explain event --json: %v", err)
 	}
-	// Captured from the report before correlation existed.
+	// A single event omits correlation fields.
 	wantJSON := fmt.Sprintf(`{
   "id": "req-single",
   "matched_field": "request_id",
@@ -314,7 +323,10 @@ func TestExplainEventCmd_SingleEventUnchanged(t *testing.T) {
   "scanner": "entropy",
   "layer": "entropy",
   "reason": "high entropy query param",
-  "remediation_hint": "Add a narrow query entropy exemption."
+  "remediation_hint": "Add a narrow query entropy exemption.",
+  "notes": [
+    "1 malformed audit log line(s) skipped"
+  ]
 }
 `, logPath, cliutil.Version)
 	if jsonOut != wantJSON {
@@ -322,15 +334,15 @@ func TestExplainEventCmd_SingleEventUnchanged(t *testing.T) {
 	}
 }
 
-func TestScanExplainEvent_MalformedLineCountThroughLastMatch(t *testing.T) {
+func TestScanExplainEvent_MalformedLineCount(t *testing.T) {
 	tests := []struct {
 		name        string
 		body        string
 		wantSkipped int
 	}{
-		{"single match ignores later malformed lines", corrResponseBlock + "\n{bad\n", 0},
-		{"malformed before match is counted", "{bad\n" + corrResponseBlock + "\n{bad\n", 1},
-		{"malformed between matches is counted", corrEntropyAnomaly + "\n{bad\n" + corrResponseBlock + "\n{bad\n", 1},
+		{"single match counts later malformed lines", corrResponseBlock + "\n{bad\n", 1},
+		{"malformed before match is counted", "{bad\n" + corrResponseBlock + "\n{bad\n", 2},
+		{"malformed between matches is counted", corrEntropyAnomaly + "\n{bad\n" + corrResponseBlock + "\n{bad\n", 2},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -340,6 +352,40 @@ func TestScanExplainEvent_MalformedLineCountThroughLastMatch(t *testing.T) {
 			}
 			if lookup.skippedLines != tt.wantSkipped {
 				t.Fatalf("skippedLines = %d, want %d", lookup.skippedLines, tt.wantSkipped)
+			}
+		})
+	}
+}
+
+func TestExplainEventCmd_UnreadableAndUnknownNotes(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		lines   []string
+		unknown bool
+	}{
+		{"single", []string{corrEntropyAnomaly, "{bad"}, false},
+		{"correlated", []string{corrEntropyAnomaly, corrTLSAnomaly, "{bad"}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "audit.log")
+			if err := os.WriteFile(path, []byte(strings.Join(tc.lines, "\n")+"\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			for _, jsonOutput := range []bool{false, true} {
+				args := []string{"event", corrReqID, "--log", path}
+				if jsonOutput {
+					args = append(args, "--json")
+				}
+				out, err := runExplainCmd(t, args...)
+				if err != nil {
+					t.Fatalf("output: %s, error: %v", out, err)
+				}
+				if !strings.Contains(out, "1 malformed audit log line(s) skipped") {
+					t.Fatalf("missing skipped note: %s", out)
+				}
+				if tc.unknown && !strings.Contains(out, "none recorded a block (2 with unknown outcome)") {
+					t.Fatalf("missing unknown note: %s", out)
+				}
 			}
 		})
 	}
@@ -359,6 +405,9 @@ func TestScanExplainEvent_CorrelationCap(t *testing.T) {
 		report := corrScan(t, lines...).report
 		if report.CorrelatedTotal != len(lines) || !report.CorrelatedTruncated || len(report.CorrelatedEvents) != explainEventMaxCorrelated {
 			t.Fatalf("total=%d truncated=%t listed=%d", report.CorrelatedTotal, report.CorrelatedTruncated, len(report.CorrelatedEvents))
+		}
+		if !strings.Contains(strings.Join(report.Notes, "\n"), fmt.Sprintf("%d with unknown outcome", len(lines))) {
+			t.Fatalf("unknown count excludes omitted events: %v", report.Notes)
 		}
 		if !strings.Contains(strings.Join(report.Notes, "\n"), fmt.Sprintf("only the first %d events are listed, plus later blocking events up to %d blocks in total", explainEventMaxCorrelated, explainEventMaxCorrelatedBlocks)) {
 			t.Fatalf("truncation not stated in notes: %v", report.Notes)

@@ -137,7 +137,9 @@ remediation table used by pipelock explain.
 When several events share one request_id, the report describes the first
 blocking event (or the first event when none blocked) and lists the
 correlated events. The list keeps that first blocking event and at most %d
-blocking events in total, and states how many later blocking events were left off.`, explainEventMaxCorrelatedBlocks),
+blocking events in total, and states how many later blocking events were left off.
+Malformed lines anywhere in the log are counted in the report; they may belong
+to the requested event.`, explainEventMaxCorrelatedBlocks),
 		SilenceUsage:  true,
 		SilenceErrors: true,
 		Args:          cobra.ExactArgs(1),
@@ -237,10 +239,6 @@ func scanExplainEventWithSanitizer(r io.Reader, id string, sanitizer explainEven
 		fallback      explainEventReport
 		fallbackFound bool
 		skipped       int
-		// skippedAtRequest is the malformed-line count when the last
-		// request_id match was read, so a lone match reports the same count
-		// it did before later lines were inspected.
-		skippedAtRequest int
 	)
 	for {
 		lineBytes, tooLong, err := readExplainEventAuditLine(br, maxAuditLineBytes)
@@ -253,7 +251,7 @@ func scanExplainEventWithSanitizer(r io.Reader, id string, sanitizer explainEven
 				case corr.total > 0:
 					out.report = corr.finish()
 					out.found = true
-					out.skippedLines = skippedAtRequest
+					out.skippedLines = skipped
 				case fallbackFound:
 					out.report = fallback
 					out.found = true
@@ -279,7 +277,6 @@ func scanExplainEventWithSanitizer(r io.Reader, id string, sanitizer explainEven
 		}
 		if eventFieldString(raw, explainEventIDRequest) == id {
 			corr.add(raw, id, sanitizer)
-			skippedAtRequest = skipped
 			continue
 		}
 		if fallbackFound {
@@ -307,6 +304,7 @@ func scanExplainEventWithSanitizer(r io.Reader, id string, sanitizer explainEven
 type explainEventCorrelation struct {
 	total   int
 	blocked int
+	unknown int
 
 	first        explainEventReport
 	block        explainEventReport
@@ -326,6 +324,8 @@ func (c *explainEventCorrelation) add(raw map[string]any, id string, sanitizer e
 	if isBlock {
 		c.blocked++
 		firstBlock = c.blocked == 1
+	} else if explainEventOutcome(eventName, firstEventField(raw, "action", "verdict"), raw) == "" {
+		c.unknown++
 	}
 	// Non-blocking lines past the display bound are omitted. Blocking lines
 	// stay until explainEventMaxCorrelatedBlocks, and the first block is
@@ -418,7 +418,11 @@ func (c *explainEventCorrelation) notes(primarySeq int) []string {
 	var notes []string
 	switch c.blocked {
 	case 0:
-		notes = append(notes, fmt.Sprintf("%d events share this request id and none were blocked; reporting the first by log order", c.total))
+		if c.unknown > 0 {
+			notes = append(notes, fmt.Sprintf("%d events share this request id; none recorded a block (%d with unknown outcome); reporting the first by log order", c.total, c.unknown))
+		} else {
+			notes = append(notes, fmt.Sprintf("%d events share this request id and none were blocked; reporting the first by log order", c.total))
+		}
 	case 1:
 		one := fmt.Sprintf("%d events share this request id; reporting the blocking event (sequence %d)", c.total, primarySeq)
 		if !c.truncated {
