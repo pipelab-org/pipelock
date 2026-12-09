@@ -55,6 +55,7 @@ type mcpSandboxBridgeStartOptions struct {
 	ChildIdentity    *edition.AgentIdentity // nil selects the Unix sandbox bridge
 	ChildAgent       *edition.ResolvedAgent
 	OperatorListener net.Listener
+	childSystemRoots func(*mcpSandboxBridge) ([]byte, error)
 }
 
 type startMCPSandboxBridgeFunc func(mcpSandboxBridgeStartOptions) (*mcpSandboxBridge, error)
@@ -228,8 +229,8 @@ func startMCPSandboxBridge(opts mcpSandboxBridgeStartOptions) (*mcpSandboxBridge
 	}
 	var handler http.Handler
 	if opts.ChildIdentity != nil {
-		p.RegisterEgressProxyListener(ln)
-		handler, err = bridge.prepareChildForward()
+		bridge.listener = p.RegisterEgressProxyListener(ln)
+		handler, err = bridge.prepareChildForward(opts.childSystemRoots)
 		if err != nil {
 			_ = bridge.Close()
 			return nil, err
@@ -249,10 +250,15 @@ func startMCPSandboxBridge(opts mcpSandboxBridgeStartOptions) (*mcpSandboxBridge
 	return bridge, nil
 }
 
-func (b *mcpSandboxBridge) prepareChildForward() (http.Handler, error) {
+func (b *mcpSandboxBridge) prepareChildForward(loadRoots func(*mcpSandboxBridge) ([]byte, error)) (http.Handler, error) {
 	bundlePath := ""
 	if ca := b.proxy.InterceptionCAPEM(); len(ca) != 0 {
-		roots, err := launchcontract.SystemRoots()
+		if loadRoots == nil {
+			loadRoots = func(*mcpSandboxBridge) ([]byte, error) {
+				return launchcontract.SystemRoots()
+			}
+		}
+		roots, err := loadRoots(b)
 		if err != nil {
 			return nil, fmt.Errorf("MCP child proxy system roots: %w", err)
 		}

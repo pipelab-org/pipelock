@@ -6,6 +6,7 @@ package proxy
 import (
 	"bufio"
 	"context"
+	"crypto/tls"
 	"errors"
 	"io"
 	"net"
@@ -13,6 +14,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"os"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -135,7 +137,7 @@ func TestEgressProxyParentAddressGuards(t *testing.T) {
 			})
 			t.Cleanup(closeProxy)
 			if kind == "listener" {
-				p.RegisterEgressProxyListener(ln)
+				ln = p.RegisterEgressProxyListener(ln)
 			}
 			// No socket is opened even if an address validation step regresses.
 			_, err = p.egressProxyAddresses(t.Context())
@@ -272,7 +274,7 @@ func TestEgressProxyHandshakeBounds(t *testing.T) {
 					_, _ = io.WriteString(peer, tc.reply)
 				}
 			}()
-			tunnel, err := openEgressProxyTunnel(ctx, conn, "192.0.2.1:443")
+			tunnel, _, err := openEgressProxyTunnel(ctx, conn, "192.0.2.1:443")
 			if tunnel != nil || err == nil || !strings.Contains(err.Error(), tc.want) {
 				t.Fatalf("handshake got %v, want refusal containing %q", err, tc.want)
 			}
@@ -288,7 +290,7 @@ func TestEgressProxyHandshakeCancellation(t *testing.T) {
 	defer func() { _ = peer.Close() }()
 	reply := make(chan error, 1)
 	go func() {
-		_, err := openEgressProxyTunnel(ctx, conn, "192.0.2.1:443")
+		_, _, err := openEgressProxyTunnel(ctx, conn, "192.0.2.1:443")
 		reply <- err
 	}()
 	if err := peer.SetReadDeadline(time.Now().Add(2 * time.Second)); err != nil {
@@ -455,5 +457,233 @@ func TestEgressProxyForwardTransports(t *testing.T) {
 				t.Fatalf("status=%d, want %d, body=%s", w.Code, want, w.Body)
 			}
 		})
+	}
+}
+
+func TestEgressProxyOriginFallback(t *testing.T) {
+	const host = "origin.vendor.example"
+	addresses := []string{"2001:db8::1", "192.0.2.1", "192.0.2.2", "192.0.2.3"}
+	for _, tc := range []struct {
+		name         string
+		statuses     []int
+		wantAttempts int
+		success      bool
+	}{
+		{"502", []int{502, 200}, 2, true},
+		{"503", []int{503, 200}, 2, true},
+		{"504", []int{504, 200}, 2, true},
+		{"handshake interrupted", []int{0, 200}, 2, true},
+		{"forbidden", []int{403, 200}, 1, false},
+		{"proxy authentication required", []int{407, 200}, 1, false},
+		{"other client error", []int{429, 200}, 1, false},
+		{"policy denial after origin failure", []int{502, 403, 200}, 2, false},
+		{"other server error", []int{500, 200}, 1, false},
+		{"attempt budget", []int{502, 502, 502, 200}, 3, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			targets := make(chan string, len(addresses))
+			var attempts atomic.Int32
+			parent := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				targets <- r.RequestURI
+				index := int(attempts.Add(1)) - 1
+				if index >= len(tc.statuses) {
+					t.Errorf("unexpected CONNECT to %s", r.RequestURI)
+					w.WriteHeader(http.StatusInternalServerError)
+					return
+				}
+				if status := tc.statuses[index]; status != 0 {
+					w.WriteHeader(status)
+					return
+				}
+				conn, _, err := http.NewResponseController(w).Hijack()
+				if err != nil {
+					t.Error(err)
+					return
+				}
+				_ = conn.Close()
+			}))
+			t.Cleanup(parent.Close)
+			_, p, closeProxy := setupForwardProxyWithInstance(t, func(cfg *config.Config) {
+				cfg.EgressProxy.URL = parent.URL
+				cfg.DNS.HostOverrides = map[string][]string{host: addresses}
+			})
+			t.Cleanup(closeProxy)
+			ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+			defer cancel()
+			conn, err := p.SafeDialer()(ctx, "tcp", host+":443")
+			if conn != nil {
+				_ = conn.Close()
+			}
+			var got, want []string
+			for range len(targets) {
+				got = append(got, <-targets)
+			}
+			for _, addr := range addresses[:tc.wantAttempts] {
+				want = append(want, net.JoinHostPort(addr, "443"))
+			}
+			if (err == nil) != tc.success || !slices.Equal(got, want) {
+				t.Fatalf("CONNECT targets = %v, want %v, error = %v, want success = %t", got, want, err, tc.success)
+			}
+		})
+	}
+}
+
+func TestEgressProxyCONNECTResponse(t *testing.T) {
+	const tunnelBytes = "tunnel bytes"
+	const success = "HTTP/1.1 200 Connection Established\r\n"
+	const hints = "HTTP/1.1 103 Early Hints\r\n"
+	const largeHeader = "X-Padding: "
+	const challenge = "fixture-challenge"
+	for _, tc := range []struct {
+		name      string
+		response  string
+		wantError string
+	}{
+		{"informational", hints + "Link: </asset>\r\n\r\nHTTP/1.1 100 Continue\r\n\r\n" + success + "\r\n" + tunnelBytes, ""},
+		{"switching protocols", "HTTP/1.1 101 Switching Protocols\r\n\r\n" + success + "\r\n", "HTTP 101"},
+		{"framing ignored", success + "Content-Length: invalid\r\nContent-Length: 17\r\nTransfer-Encoding: gzip\r\n\r\n" + tunnelBytes, ""},
+		{"malformed status", "HTTP/1.1 +20 Invalid\r\n\r\n", "malformed"},
+		{"malformed headers", success + "Bad Header: " + challenge + "\r\n\r\n", "malformed"},
+		{"truncated headers", success + "X-Header: value\r\n", "incomplete"},
+		{"denial after informational", hints + "\r\nHTTP/1.1 407 Refused\r\nProxy-Authenticate: " + challenge + "\r\n\r\n", "HTTP 407"},
+		{"cumulative header limit", hints + largeHeader + strings.Repeat("a", 9000) + "\r\n\r\n" + success + largeHeader + strings.Repeat("b", 9000) + "\r\n\r\n", "exceed 16 KiB"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			parent := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				conn, rw, err := http.NewResponseController(w).Hijack()
+				if err != nil {
+					t.Error(err)
+					return
+				}
+				defer func() { _ = conn.Close() }()
+				_, _ = rw.WriteString(tc.response)
+				_ = rw.Flush()
+			}))
+			t.Cleanup(parent.Close)
+			_, p, closeProxy := setupForwardProxyWithInstance(t, func(cfg *config.Config) {
+				cfg.EgressProxy.URL = parent.URL
+			})
+			t.Cleanup(closeProxy)
+			ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+			defer cancel()
+			conn, err := p.SafeDialer()(ctx, "tcp", "192.0.2.1:443")
+			if conn != nil {
+				defer func() { _ = conn.Close() }()
+			}
+			if tc.wantError != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.wantError) || strings.Contains(err.Error(), challenge) {
+					t.Fatalf("CONNECT error = %v, want %q without challenge data", err, tc.wantError)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := conn.SetReadDeadline(time.Now().Add(time.Second)); err != nil {
+				t.Fatal(err)
+			}
+			data := make([]byte, len(tunnelBytes))
+			if _, err := io.ReadFull(conn, data); err != nil || string(data) != tunnelBytes {
+				t.Fatalf("tunnel starts with %q, error %v", data, err)
+			}
+		})
+	}
+}
+
+func TestEgressProxyReload(t *testing.T) {
+	_, p, closeProxy := setupForwardProxyWithInstance(t, func(cfg *config.Config) {
+		cfg.EgressProxy.URL = "http://parent.vendor.example:3128"
+	})
+	t.Cleanup(closeProxy)
+	liveConfig, liveScanner := p.cfgPtr.Load(), p.scannerPtr.Load()
+	changed := liveConfig.Clone()
+	changed.EgressProxy.URL = "http://other.vendor.example:3128"
+	candidate, err := scanner.New(changed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p.Reload(changed, candidate) {
+		t.Fatal("changed parent route was reloaded")
+	}
+	if p.cfgPtr.Load() != liveConfig || p.scannerPtr.Load() != liveScanner || liveScanner.Closed() || !candidate.Closed() {
+		t.Fatal("reload did not preserve the live state and close the candidate scanner")
+	}
+
+	unchanged := liveConfig.Clone()
+	candidate, err = scanner.New(unchanged)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !p.Reload(unchanged, candidate) || p.cfgPtr.Load() != unchanged || p.scannerPtr.Load() != candidate || candidate.Closed() {
+		t.Fatal("reload did not install the candidate with an unchanged parent route")
+	}
+}
+
+func TestEgressProxyListenerLifetime(t *testing.T) {
+	lc := net.ListenConfig{}
+	ln, err := lc.Listen(t.Context(), "tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+	addr := ln.Addr().String()
+	_, p, closeProxy := setupForwardProxyWithInstance(t, func(cfg *config.Config) {
+		cfg.EgressProxy.URL = "http://" + addr
+	})
+	t.Cleanup(closeProxy)
+	ln = p.RegisterEgressProxyListener(ln)
+	if _, err := p.egressProxyAddresses(t.Context()); err == nil || !strings.Contains(err.Error(), "Pipelock listener") {
+		t.Fatalf("bound listener verdict = %v", err)
+	}
+	if err := ln.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	replacement, err := lc.Listen(t.Context(), "tcp4", addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = replacement.Close() })
+	if got, err := p.egressProxyAddresses(t.Context()); err != nil || !slices.Equal(got, []string{addr}) {
+		t.Fatalf("replacement listener verdict = %v, %v", got, err)
+	}
+}
+
+func TestEgressProxyInterceptParentRefusal(t *testing.T) {
+	const host = "origin.vendor.example"
+	var calls atomic.Int32
+	parent := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		if r.Method != http.MethodConnect || r.RequestURI != "192.0.2.1:443" {
+			t.Errorf("parent received %s %s", r.Method, r.RequestURI)
+		}
+		w.WriteHeader(http.StatusProxyAuthRequired)
+	}))
+	t.Cleanup(parent.Close)
+	addr, roots, closeProxy := setupForwardProxyWithTLSLogger(t, nil, func(cfg *config.Config) {
+		cfg.EgressProxy.URL = parent.URL
+		cfg.DNS.HostOverrides = map[string][]string{host: {"192.0.2.1"}}
+	}, nil)
+	t.Cleanup(closeProxy)
+	proxyURL := &url.URL{Scheme: "http", Host: addr}
+	tr := &http.Transport{
+		Proxy:           http.ProxyURL(proxyURL),
+		TLSClientConfig: &tls.Config{RootCAs: roots, MinVersion: tls.VersionTLS12},
+	}
+	t.Cleanup(tr.CloseIdleConnections)
+	client := &http.Client{Transport: tr, Timeout: 5 * time.Second}
+	req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, "https://"+host+"/inner", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	body, err := io.ReadAll(resp.Body)
+	if err != nil || resp.TLS == nil || !resp.TLS.HandshakeComplete ||
+		resp.StatusCode != http.StatusBadGateway || !strings.Contains(string(body), "egress proxy tunnel failed") || calls.Load() != 1 {
+		t.Fatalf("inner response = %d %q, TLS = %t, parent calls = %d, body read = %v", resp.StatusCode, body, resp.TLS != nil, calls.Load(), err)
 	}
 }

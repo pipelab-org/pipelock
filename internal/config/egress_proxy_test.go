@@ -9,6 +9,23 @@ import (
 	"testing"
 )
 
+func TestEgressProxyBracketedHosts(t *testing.T) {
+	for _, host := range []string{"[proxy.example]", "[127.0.0.1]", "[::1%25lo]"} {
+		t.Run(host, func(t *testing.T) {
+			if _, err := LoadBytes([]byte("egress_proxy: {url: 'http://" + host + ":8080'}\n")); err == nil {
+				t.Fatal("invalid bracketed egress proxy host accepted")
+			}
+		})
+	}
+	cfg, err := LoadBytes([]byte("egress_proxy: {url: 'http://[::1]:8080'}\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if address, err := cfg.EgressProxy.DialAddress(); err != nil || address != "[::1]:8080" {
+		t.Fatalf("IPv6 dial address = %q, %v", address, err)
+	}
+}
+
 func TestEgressProxyConfig(t *testing.T) {
 	direct, err := LoadBytes(nil)
 	if err != nil {

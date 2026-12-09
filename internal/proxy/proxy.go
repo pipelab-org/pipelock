@@ -5385,7 +5385,7 @@ func (p *Proxy) ssrfSafeDialContext(ctx context.Context, network, addr string) (
 		return nil, err
 	}
 	if p.egressProxy.addr != "" {
-		conn, err := p.dialEgressProxy(ctx, network, target.addrs[0])
+		conn, err := p.dialEgressProxy(ctx, network, target.addrs)
 		if err != nil {
 			return nil, &egressProxyError{err}
 		}
@@ -5619,7 +5619,7 @@ func (p *Proxy) start(ctx context.Context, ln net.Listener) error {
 	}
 	defer func() { _ = ln.Close() }()
 	listenAddr := ln.Addr().String()
-	p.RegisterEgressProxyListener(ln)
+	ln = p.RegisterEgressProxyListener(ln)
 	p.SetTLSCRLBoundAddress(listenAddr)
 
 	mainGate := &httpstream.Gate{}

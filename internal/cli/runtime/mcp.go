@@ -419,6 +419,9 @@ func startMCPOperatorAPIWithListener(
 	if lnErr != nil {
 		return func() {}, nil, wrapBindError("kill_switch.api_listen", cfg.KillSwitch.APIListen, lnErr)
 	}
+	if cfg.EgressProxy.URL != "" {
+		ln = proxy.TrackEgressProxyListener(ln)
+	}
 	srv := newHTTPServer(mux)
 	go func() {
 		if serveErr := srv.Serve(ln); serveErr != nil && !errors.Is(serveErr, http.ErrServerClosed) {
@@ -995,7 +998,11 @@ Key-free evidence capture:
 					profileName = edition.ProfileDefault
 				}
 				override := cfg.Agents[profileName].Sandbox
-				if cfg.Sandbox.Enabled || (override != nil && override.Enabled != nil && *override.Enabled) {
+				sandboxEnabled := cfg.Sandbox.Enabled
+				if override != nil && override.Enabled != nil {
+					sandboxEnabled = *override.Enabled
+				}
+				if sandboxEnabled {
 					return errors.New("--child-proxy cannot be combined with a configured sandbox")
 				}
 			}

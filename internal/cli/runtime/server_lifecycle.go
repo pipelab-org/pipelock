@@ -539,7 +539,7 @@ func (s *Server) Start(ctx context.Context) (startErr error) {
 	}
 	defer func() { _ = fetchLn.Close() }()
 	boundFetchAddr := fetchLn.Addr().String()
-	s.proxy.RegisterEgressProxyListener(fetchLn)
+	fetchLn = s.proxy.RegisterEgressProxyListener(fetchLn)
 	readyNotified := false
 	defer func() {
 		if readyNotified {
@@ -797,7 +797,7 @@ func (s *Server) Start(ctx context.Context) (startErr error) {
 			return err
 		}
 
-		s.proxy.RegisterEgressProxyListener(apiLn)
+		apiLn = s.proxy.RegisterEgressProxyListener(apiLn)
 		apiSrv := newHTTPServer(apiMux)
 		lifecycleWG.Add(1)
 		go func() { //nolint:gosec // G118: graceful shutdown after <-ctx.Done(); using ctx as parent would skip the grace period
@@ -894,7 +894,7 @@ func (s *Server) Start(ctx context.Context) (startErr error) {
 			}
 			return err
 		}
-		s.proxy.RegisterEgressProxyListener(scanAPILn)
+		scanAPILn = s.proxy.RegisterEgressProxyListener(scanAPILn)
 		if cfg.ScanAPI.ConnectionLimit > 0 {
 			scanAPILn = netutil.LimitListener(scanAPILn, cfg.ScanAPI.ConnectionLimit)
 		}
@@ -1047,7 +1047,7 @@ func (s *Server) Start(ctx context.Context) (startErr error) {
 			return err
 		}
 
-		s.proxy.RegisterEgressProxyListener(mcpLn)
+		mcpLn = s.proxy.RegisterEgressProxyListener(mcpLn)
 		// The listener follows the proxy's live session store and shares its capacity.
 		mcpStore := s.proxy.SessionStore()
 		mcpDoWWiring := s.currentMCPDoWRuntime().Wiring()
@@ -1246,7 +1246,7 @@ func (s *Server) Start(ctx context.Context) (startErr error) {
 			return err
 		}
 
-		s.proxy.RegisterEgressProxyListener(rpLn)
+		rpLn = s.proxy.RegisterEgressProxyListener(rpLn)
 		rpGate := &httpstream.Gate{}
 		rpSrv := newReverseProxyServer(rpGate.Wrap(rpHandler))
 		rpLn = newLimitListener(rpLn, reverseProxyMaxConns)
@@ -1297,7 +1297,7 @@ func (s *Server) Start(ctx context.Context) (startErr error) {
 				}
 				return err
 			}
-			s.proxy.RegisterEgressProxyListener(ln)
+			ln = s.proxy.RegisterEgressProxyListener(ln)
 			srv := newHTTPServer(AgentHandler(name, handler))
 			srv.WriteTimeout = agentWriteTimeout
 			// Register with proxy so its shutdown goroutine gracefully

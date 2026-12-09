@@ -13,8 +13,11 @@ import (
 	"net/http"
 	"net/netip"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
+
+	"golang.org/x/net/http/httpguts"
 
 	"github.com/luckyPipewrench/pipelock/internal/dialfallback"
 	"github.com/luckyPipewrench/pipelock/internal/scanner"
@@ -38,19 +41,72 @@ type egressProxyRoute struct {
 	addr string
 
 	mu        sync.RWMutex
-	listeners []netip.AddrPort
+	listeners map[*egressProxyListener]netip.AddrPort
+}
+
+type egressProxyListener struct {
+	net.Listener
+
+	mu     sync.Mutex
+	closed bool
+	routes []*egressProxyRoute
+}
+
+// TrackEgressProxyListener wraps a listener whose server starts before the
+// proxy that will use it for self-loop checks. Serve and close the returned
+// listener so registration can follow the socket's lifetime.
+func TrackEgressProxyListener(ln net.Listener) net.Listener {
+	if _, ok := ln.Addr().(*net.TCPAddr); !ok {
+		return ln
+	}
+	if _, ok := ln.(*egressProxyListener); ok {
+		return ln
+	}
+	return &egressProxyListener{Listener: ln}
 }
 
 // RegisterEgressProxyListener publishes a bound local listener for parent
-// self-loop prevention. Register before serving traffic, including on :0.
-func (p *Proxy) RegisterEgressProxyListener(ln net.Listener) {
-	addr, ok := ln.Addr().(*net.TCPAddr)
-	if !ok || p.egressProxy.addr == "" {
-		return
+// self-loop prevention. Serve and close the returned listener, even on :0.
+func (p *Proxy) RegisterEgressProxyListener(ln net.Listener) net.Listener {
+	if p.egressProxy.addr == "" {
+		return ln
 	}
-	p.egressProxy.mu.Lock()
-	defer p.egressProxy.mu.Unlock()
-	p.egressProxy.listeners = append(p.egressProxy.listeners, addr.AddrPort())
+	tracked, ok := TrackEgressProxyListener(ln).(*egressProxyListener)
+	if !ok {
+		return ln
+	}
+	tracked.mu.Lock()
+	defer tracked.mu.Unlock()
+	if !tracked.closed {
+		route := &p.egressProxy
+		route.mu.Lock()
+		if route.listeners == nil {
+			route.listeners = make(map[*egressProxyListener]netip.AddrPort)
+		}
+		if _, registered := route.listeners[tracked]; !registered {
+			route.listeners[tracked] = tracked.Addr().(*net.TCPAddr).AddrPort()
+			tracked.routes = append(tracked.routes, route)
+		}
+		route.mu.Unlock()
+	}
+	return tracked
+}
+
+func (ln *egressProxyListener) Close() error {
+	ln.mu.Lock()
+	defer ln.mu.Unlock()
+	if ln.closed {
+		return net.ErrClosed
+	}
+	err := ln.Listener.Close()
+	ln.closed = true
+	for _, route := range ln.routes {
+		route.mu.Lock()
+		delete(route.listeners, ln)
+		route.mu.Unlock()
+	}
+	ln.routes = nil
+	return err
 }
 
 func (r *egressProxyRoute) checkListener(ip netip.Addr, port uint16) error {
@@ -99,32 +155,54 @@ func refuseLiteralEgressProxyTarget(addr string) error {
 	return nil
 }
 
-func (p *Proxy) dialEgressProxy(ctx context.Context, network, target string) (net.Conn, error) {
-	origin, err := netip.ParseAddrPort(target)
-	if err != nil || origin.Port() == 0 {
-		return nil, errors.New("egress proxy requires a validated numeric destination")
-	}
-	target = netip.AddrPortFrom(origin.Addr().Unmap(), origin.Port()).String()
-	// Bound DNS, TCP setup and the CONNECT exchange even when the caller
-	// (notably http.Transport) supplies a context with no deadline.
+func (p *Proxy) dialEgressProxy(ctx context.Context, network string, targets []string) (net.Conn, error) {
+	// Bound parent DNS, TCP setup, and all CONNECT exchanges even when the
+	// caller (notably http.Transport) supplies a context with no deadline.
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 	addrs, err := p.egressProxyAddresses(ctx)
 	if err != nil {
 		return nil, err
 	}
-	conn, err := dialfallback.Dial(ctx, addrs, func(ctx context.Context, addr string) (net.Conn, error) {
-		return p.dialer.DialContext(ctx, network, addr)
-	})
-	if err != nil {
-		return nil, fmt.Errorf("egress proxy dial: %w", err)
-	}
-	tunnel, err := openEgressProxyTunnel(ctx, conn, target)
-	if err != nil {
+
+	remaining := dialfallback.MaxAttempts
+	var lastErr error
+	for _, target := range targets {
+		if remaining == 0 || ctx.Err() != nil {
+			break
+		}
+		origin, err := netip.ParseAddrPort(target)
+		if err != nil || origin.Port() == 0 {
+			return nil, errors.New("egress proxy requires a validated numeric destination")
+		}
+		target = netip.AddrPortFrom(origin.Addr().Unmap(), origin.Port()).String()
+
+		// Parent TCP failures may try another validated parent address, but
+		// consume the same attempt budget as CONNECT retries.
+		conn, err := dialfallback.Dial(ctx, addrs[:min(len(addrs), remaining)], func(ctx context.Context, addr string) (net.Conn, error) {
+			remaining--
+			return p.dialer.DialContext(ctx, network, addr)
+		})
+		if err != nil {
+			return nil, fmt.Errorf("egress proxy dial: %w", err)
+		}
+		tunnel, retry, err := openEgressProxyTunnel(ctx, conn, target)
+		if err == nil {
+			return tunnel, nil
+		}
 		_ = conn.Close()
+		if !retry {
+			return nil, err
+		}
+		lastErr = err
+	}
+	if lastErr != nil {
+		return nil, lastErr
+	}
+	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	return tunnel, nil
+	return nil, errors.New("egress proxy requires a validated numeric destination")
 }
 
 func (p *Proxy) egressProxyAddresses(ctx context.Context) ([]string, error) {
@@ -169,40 +247,82 @@ func (p *Proxy) egressProxyAddresses(ctx context.Context) ([]string, error) {
 	return addrs, nil
 }
 
-func openEgressProxyTunnel(ctx context.Context, conn net.Conn, target string) (net.Conn, error) {
+func openEgressProxyTunnel(ctx context.Context, conn net.Conn, target string) (net.Conn, bool, error) {
 	deadline, _ := ctx.Deadline() // dialEgressProxy supplies a bounded context.
 	if err := conn.SetDeadline(deadline); err != nil {
-		return nil, fmt.Errorf("egress proxy handshake deadline: %w", err)
+		return nil, true, fmt.Errorf("egress proxy handshake deadline: %w", err)
 	}
 	stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
 	defer stop()
 	if _, err := fmt.Fprintf(conn, "CONNECT %s HTTP/1.1\r\nHost: %s\r\n\r\n", target, target); err != nil {
-		return nil, fmt.Errorf("egress proxy CONNECT write: %w", err)
+		return nil, true, fmt.Errorf("egress proxy CONNECT write: %w", err)
 	}
+
 	limited := &io.LimitedReader{R: conn, N: egressProxyHeaderLimit + 1}
 	br := bufio.NewReader(limited)
-	// Parse headers only. A successful CONNECT switches to the byte stream
-	// immediately after the header, regardless of HTTP body framing fields.
-	resp, err := http.ReadResponse(br, &http.Request{Method: http.MethodHead})
-	if err == nil {
-		defer func() { _ = resp.Body.Close() }()
+	for {
+		status, err := readEgressProxyResponse(br)
+		informational := status >= 100 && status < 200 && status != http.StatusSwitchingProtocols
+		success := status >= 200 && status < 300
+		retry := status == 0 || informational || success ||
+			status == http.StatusBadGateway || status == http.StatusServiceUnavailable || status == http.StatusGatewayTimeout
+		if egressProxyHeaderLimit+1-limited.N-int64(br.Buffered()) > egressProxyHeaderLimit {
+			return nil, retry, errors.New("egress proxy CONNECT response headers exceed 16 KiB")
+		}
+		if err != nil {
+			return nil, retry, err
+		}
+		if informational {
+			continue
+		}
+		if !success {
+			return nil, retry, fmt.Errorf("egress proxy CONNECT refused (HTTP %d)", status)
+		}
+		break
 	}
-	if egressProxyHeaderLimit+1-limited.N-int64(br.Buffered()) > egressProxyHeaderLimit {
-		return nil, errors.New("egress proxy CONNECT response headers exceed 16 KiB")
-	}
-	if err != nil {
-		// A parent's reply, including parser errors quoting it, can carry
-		// Proxy-Authenticate or other upstream credentials.
-		return nil, errors.New("egress proxy CONNECT response incomplete or malformed")
-	}
-	if resp.ProtoMajor != 1 || resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return nil, fmt.Errorf("egress proxy CONNECT refused (HTTP %d)", resp.StatusCode)
-	}
+
 	if !stop() || ctx.Err() != nil {
-		return nil, fmt.Errorf("egress proxy CONNECT interrupted: %w", ctx.Err())
+		return nil, false, fmt.Errorf("egress proxy CONNECT interrupted: %w", ctx.Err())
 	}
 	if err := conn.SetDeadline(time.Time{}); err != nil {
-		return nil, fmt.Errorf("egress proxy clear handshake deadline: %w", err)
+		return nil, true, fmt.Errorf("egress proxy clear handshake deadline: %w", err)
 	}
-	return wrapBuffered(conn, br), nil
+	return wrapBuffered(conn, br), false, nil
+}
+
+// readEgressProxyResponse validates HTTP/1.x response syntax without applying
+// body framing. Successful CONNECT starts the tunnel at the header terminator.
+// Only the status code escapes the parser because headers can carry credentials.
+func readEgressProxyResponse(br *bufio.Reader) (int, error) {
+	invalid := errors.New("egress proxy CONNECT response incomplete or malformed")
+	line, err := br.ReadString('\n')
+	if err != nil || !strings.HasSuffix(line, "\r\n") {
+		return 0, invalid
+	}
+	version, statusLine, _ := strings.Cut(strings.TrimSuffix(line, "\r\n"), " ")
+	major, _, versionOK := http.ParseHTTPVersion(version)
+	code, reason, hasReasonSeparator := strings.Cut(statusLine, " ")
+	if !versionOK || len(code) != 3 || !hasReasonSeparator || !httpguts.ValidHeaderFieldValue(reason) {
+		return 0, invalid
+	}
+	status, err := strconv.Atoi(code)
+	if err != nil || status < 100 || status > 599 {
+		return 0, invalid
+	}
+	if major != 1 {
+		return status, fmt.Errorf("egress proxy CONNECT refused (HTTP %d)", status)
+	}
+	for {
+		line, err = br.ReadString('\n')
+		if err != nil || !strings.HasSuffix(line, "\r\n") {
+			return status, invalid
+		}
+		if line == "\r\n" {
+			return status, nil
+		}
+		key, value, ok := strings.Cut(strings.TrimSuffix(line, "\r\n"), ":")
+		if !ok || !httpguts.ValidHeaderFieldName(key) || !httpguts.ValidHeaderFieldValue(value) {
+			return status, invalid
+		}
+	}
 }

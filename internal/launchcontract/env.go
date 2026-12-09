@@ -58,7 +58,7 @@ var variables = []struct {
 	{"CARGO_HTTP_CAINFO", caValue, Contain | Exec | MCPChild},
 	{"PIP_CERT", caValue, Contain | Exec | MCPChild},
 	{"NODE_EXTRA_CA_CERTS", caValue, Contain | Exec | MCPChild},
-	{"npm_config_cafile", caValue, Exec},
+	{"npm_config_cafile", caValue, Exec | MCPChild},
 	// Codex adds this file to its existing roots and refuses to build its HTTP
 	// client if any certificate in the file fails to load. A combined system
 	// bundle is the wrong file: one unusable system certificate stops Codex.
