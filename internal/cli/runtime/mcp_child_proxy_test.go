@@ -304,7 +304,9 @@ api_allowlist: [%q]
 	ctx, cancel := context.WithTimeout(t.Context(), testwait.Deadline(12*time.Second))
 	defer cancel()
 	cmd := McpCmd()
-	var stderr, stdout bytes.Buffer
+	// The runtime's audit logger and its own startup messages write the
+	// command's stderr from different goroutines, so capture it with a lock.
+	var stderr, stdout syncBuffer
 	cmd.SetContext(ctx)
 	cmd.SetErr(&stderr)
 	cmd.SetOut(&stdout)
