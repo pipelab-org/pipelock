@@ -30,8 +30,9 @@ import (
 
 type connectHandshakeObserver struct {
 	http.ResponseWriter
-	afterWrite func()
-	afterClose func()
+	afterWrite  func()
+	afterClose  func()
+	beforeWrite func()
 }
 
 func (w connectHandshakeObserver) Hijack() (net.Conn, *bufio.ReadWriter, error) {
@@ -39,16 +40,20 @@ func (w connectHandshakeObserver) Hijack() (net.Conn, *bufio.ReadWriter, error) 
 	if err != nil {
 		return nil, nil, err
 	}
-	return &observedConnectConn{Conn: conn, afterWrite: w.afterWrite, afterClose: w.afterClose}, rw, nil
+	return &observedConnectConn{Conn: conn, afterWrite: w.afterWrite, afterClose: w.afterClose, beforeWrite: w.beforeWrite}, rw, nil
 }
 
 type observedConnectConn struct {
 	net.Conn
-	afterWrite func()
-	afterClose func()
+	afterWrite  func()
+	afterClose  func()
+	beforeWrite func()
 }
 
 func (c *observedConnectConn) Write(data []byte) (int, error) {
+	if c.beforeWrite != nil {
+		c.beforeWrite()
+	}
 	n, err := c.Conn.Write(data)
 	c.afterWrite()
 	return n, err
@@ -111,7 +116,7 @@ func TestEgressProxyKillSwitchBeforeRelay(t *testing.T) {
 			afterClose := sync.OnceFunc(func() { close(closed) })
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				defer close(done)
-				p.Handler().ServeHTTP(connectHandshakeObserver{w, afterWrite, afterClose}, r)
+				p.Handler().ServeHTTP(connectHandshakeObserver{ResponseWriter: w, afterWrite: afterWrite, afterClose: afterClose}, r)
 			}))
 			t.Cleanup(server.Close)
 			conn := dialProxy(t, strings.TrimPrefix(server.URL, "http://"))
@@ -214,6 +219,72 @@ func readEgressTestConnect(t *testing.T, conn net.Conn, target string) {
 		body, _ := io.ReadAll(resp.Body)
 		t.Fatalf("CONNECT returned %d: %s", resp.StatusCode, body)
 	}
+}
+
+// TestEgressProxyKillSwitchFailedHandshakeStatus covers the watcher closing
+// the client before the CONNECT 200 is written: the outcome keeps the
+// kill-switch reason and must not claim a 200 that never reached the client.
+func TestEgressProxyKillSwitchFailedHandshakeStatus(t *testing.T) {
+	parent := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	t.Cleanup(parent.Close)
+	cfg := config.Defaults()
+	cfg.Internal = nil
+	cfg.EgressProxy.URL = parent.URL
+	cfg.ForwardProxy.Enabled = true
+	verify := false
+	cfg.ForwardProxy.SNIVerification = &verify
+	cfg.FlightRecorder.RequireReceipts = true
+	ks := killswitch.New(cfg)
+	logger, err := audit.NewWithStream("json", "stdout", "", true, true, io.Discard)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(logger.Close)
+	sc := scanner.MustNew(cfg)
+	t.Cleanup(sc.Close)
+	p, err := New(cfg, logger, sc, metrics.New(), WithKillSwitch(ks))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(p.Close)
+	rph := newReceiptProxyHelperWithMetrics(t, p.metrics)
+	p.receiptEmitterPtr.Store(rph.emitter)
+
+	closed, done := make(chan struct{}), make(chan struct{})
+	beforeWrite := sync.OnceFunc(func() {
+		ks.SetAPI(true)
+		select {
+		case <-closed:
+		case <-time.After(testwait.Deadline(3 * time.Second)):
+			t.Error("watcher did not close CONNECT before the handshake write")
+		}
+	})
+	afterClose := sync.OnceFunc(func() { close(closed) })
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		defer close(done)
+		p.Handler().ServeHTTP(connectHandshakeObserver{ResponseWriter: w, afterWrite: func() {}, afterClose: afterClose, beforeWrite: beforeWrite}, r)
+	}))
+	t.Cleanup(server.Close)
+	conn := dialProxy(t, strings.TrimPrefix(server.URL, "http://"))
+	t.Cleanup(func() { _ = conn.Close() })
+	_, _ = fmt.Fprintf(conn, "CONNECT 192.0.2.1:443 HTTP/1.1\r\nHost: 192.0.2.1:443\r\n\r\n")
+	select {
+	case <-done:
+	case <-time.After(testwait.Deadline(5 * time.Second)):
+		t.Fatal("CONNECT handler did not finish")
+	}
+	for _, got := range rph.findReceipts(t) {
+		if got.ActionRecord.DecisionPhase != receipt.DecisionPhaseOutcome {
+			continue
+		}
+		if !strings.Contains(got.ActionRecord.Pattern, "reason="+killSwitchActiveReason) || strings.Contains(got.ActionRecord.Pattern, "status=200") {
+			t.Fatalf("CONNECT outcome = %q, want kill-switch reason without status=200", got.ActionRecord.Pattern)
+		}
+		return
+	}
+	t.Fatal("CONNECT outcome receipt missing")
 }
 
 func requireEgressConnectOutcome(t *testing.T, receipts []receipt.Receipt, want string) {

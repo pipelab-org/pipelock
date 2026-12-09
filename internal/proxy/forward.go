@@ -989,6 +989,13 @@ func (p *Proxy) handleConnect(w http.ResponseWriter, r *http.Request) {
 	if shouldIntercept {
 		p.confirmObservedEffect(r.Context(), allowReceipt, tunnelEffect, handshakeErr == nil)
 	}
+	if handshakeErr != nil && errors.Is(context.Cause(tunnelCtx), errConnectKillSwitch) {
+		// The watcher closed the client before the 200 reached it, so the
+		// status stays unknown; only the kill-switch reason is established.
+		outcomeBytes = 0
+		outcomeReason = killSwitchActiveReason
+		return
+	}
 
 	// SNI verification: read ClientHello via Peek, check SNI matches CONNECT
 	// target. Peek() leaves bytes in the buffer for the relay to forward.

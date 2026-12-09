@@ -1198,7 +1198,9 @@ func (s *Server) Start(ctx context.Context) (startErr error) {
 			}
 			listenerOpts.ListenerShutdownTimeout = listenerShutdownTimeout
 			warnMCPRequestAuditMode(s.opts.Stderr, s.proxy.CurrentConfig())
-			mcpErr <- mcp.RunHTTPListenerProxy(ctx, mcpLn, s.opts.MCPUpstream, s.opts.Stderr, listenerOpts)
+			mcpErr <- runAndReleaseListener(mcpLn, func() error {
+				return mcp.RunHTTPListenerProxy(ctx, mcpLn, s.opts.MCPUpstream, s.opts.Stderr, listenerOpts)
+			})
 		}()
 	}
 
@@ -1603,4 +1605,15 @@ func (s *Server) shutdownAgentServers() {
 			_, _ = fmt.Fprintf(s.opts.Stderr, "pipelock: agent listener drain incomplete; receipts for this run will not be sealed as complete: %v\n", err)
 		}
 	}
+}
+
+// runAndReleaseListener runs a listener server and then closes the listener.
+// A server can return before Serve, for example when an upstream preflight is
+// refused, which would otherwise leave the port bound and any egress
+// self-loop registration in place. A second close after a served shutdown is
+// harmless.
+func runAndReleaseListener(ln net.Listener, run func() error) error {
+	err := run()
+	_ = ln.Close()
+	return err
 }

@@ -14,8 +14,10 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"os"
+	"runtime"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -458,6 +460,55 @@ func TestEgressProxyForwardTransports(t *testing.T) {
 				t.Fatalf("status=%d, want %d, body=%s", w.Code, want, w.Body)
 			}
 		})
+	}
+}
+
+func TestEgressProxyRetriesOnReachedParent(t *testing.T) {
+	// The parent name resolves to a dead address first and a live one second.
+	// The first origin spends two attempts (dead TCP, live 502); the last
+	// attempt must go to the live parent for the second origin.
+	if runtime.GOOS != "linux" {
+		t.Skip("needs 127.0.0.2 routed to loopback")
+	}
+	const parentHost = "parent.vendor.example"
+	const originHost = "origin.vendor.example"
+	var connects []string
+	var mu sync.Mutex
+	parent := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		connects = append(connects, r.RequestURI)
+		first := len(connects) == 1
+		mu.Unlock()
+		if first {
+			w.WriteHeader(http.StatusBadGateway)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	t.Cleanup(parent.Close)
+	_, port, err := net.SplitHostPort(parent.Listener.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, p, closeProxy := setupForwardProxyWithInstance(t, func(cfg *config.Config) {
+		cfg.EgressProxy.URL = "http://" + net.JoinHostPort(parentHost, port)
+		cfg.DNS.HostOverrides = map[string][]string{
+			parentHost: {"127.0.0.2", "127.0.0.1"},
+			originHost: {"192.0.2.1", "192.0.2.2"},
+		}
+	})
+	t.Cleanup(closeProxy)
+	ctx, cancel := context.WithTimeout(t.Context(), testwait.Deadline(2*time.Second))
+	defer cancel()
+	conn, err := p.SafeDialer()(ctx, "tcp", originHost+":443")
+	if conn != nil {
+		_ = conn.Close()
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	want := []string{"192.0.2.1:443", "192.0.2.2:443"}
+	if err != nil || !slices.Equal(connects, want) {
+		t.Fatalf("dial err=%v, parent CONNECTs=%v, want success after %v", err, connects, want)
 	}
 }
 

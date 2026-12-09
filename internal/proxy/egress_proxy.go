@@ -12,6 +12,7 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -179,13 +180,21 @@ func (p *Proxy) dialEgressProxy(ctx context.Context, network string, targets []s
 
 		// Parent TCP failures may try another validated parent address, but
 		// consume the same attempt budget as CONNECT retries.
+		var reached string
 		conn, err := dialfallback.Dial(ctx, addrs[:min(len(addrs), remaining)], func(ctx context.Context, addr string) (net.Conn, error) {
 			remaining--
-			return p.dialer.DialContext(ctx, network, addr)
+			c, dialErr := p.dialer.DialContext(ctx, network, addr)
+			if dialErr == nil {
+				reached = addr
+			}
+			return c, dialErr
 		})
 		if err != nil {
 			return nil, fmt.Errorf("egress proxy dial: %w", err)
 		}
+		// Try the parent address that accepted TCP first for the next origin,
+		// so a dead earlier address cannot spend the remaining attempt.
+		addrs = preferEgressProxyAddress(addrs, reached)
 		tunnel, retry, err := openEgressProxyTunnel(ctx, conn, target)
 		if err == nil {
 			return tunnel, nil
@@ -203,6 +212,19 @@ func (p *Proxy) dialEgressProxy(ctx context.Context, network string, targets []s
 		return nil, err
 	}
 	return nil, errors.New("egress proxy requires a validated numeric destination")
+}
+
+// preferEgressProxyAddress returns addrs with first moved to the front,
+// preserving the order of the rest. An unknown or empty address is a no-op.
+func preferEgressProxyAddress(addrs []string, first string) []string {
+	i := slices.Index(addrs, first)
+	if i <= 0 {
+		return addrs
+	}
+	out := make([]string, 0, len(addrs))
+	out = append(out, addrs[i])
+	out = append(out, addrs[:i]...)
+	return append(out, addrs[i+1:]...)
 }
 
 func (p *Proxy) egressProxyAddresses(ctx context.Context) ([]string, error) {
