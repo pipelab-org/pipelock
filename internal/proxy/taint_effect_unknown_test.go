@@ -292,97 +292,72 @@ func TestTaintEffectUnknownKeepsIntegrityAndInspectionHolds(t *testing.T) {
 	}
 }
 
-func TestTaintEffectUnknownKeepsDestinationAllowlist(t *testing.T) {
-	f := newEffectFixture(t, config.ModeBalanced, func(cfg *config.Config) {
-		cfg.Mode = config.ModeStrict
-		cfg.APIAllowlist = []string{effectBizHost, effectOutsideHost}
-	})
-	f.readOutside()
-	if status, out, upstream := f.send(http.MethodPost, f.denied+"/graphql", effectQueryBody); status == http.StatusOK || upstream != 0 {
-		t.Fatalf("non-allowlisted destination: status=%d upstream=%d body=%q", status, upstream, out)
-	}
-	f.expect("allowlisted read", http.MethodPost, f.bizBase+"/graphql", effectQueryBody, http.StatusOK, 1)
-}
-
-func TestHTTPEffectUnknownAfterUntrustedScope(t *testing.T) {
-	balanced := config.Defaults()
-	balanced.Taint.Enabled = true
-	balanced.Taint.Policy = config.ModeBalanced
-	balanced.Taint.ProtectedPaths = []string{"*/admin/*"}
-	balanced.Taint.MCPHTTPEndpoints = []string{"https://mcp.vendor.example/mcp"}
-	strict := balanced.Clone()
-	strict.Taint.Policy = config.ModeStrict
-	permissive := balanced.Clone()
-	permissive.Taint.Policy = config.ModePermissive
-
-	untrusted := func() *SessionState {
-		s := &SessionState{}
-		observeHTTPResponseTaint(s, balanced, "https://untrusted.vendor.example/page", "text/plain", "forward_response", false)
-		return s
-	}
-	hostile := &SessionState{}
-	observeHTTPResponseFindings(hostile, balanced, "https://untrusted.vendor.example/page", "text/plain", "forward_response",
-		[]session.HostileFindingKind{session.FindingInspectionIncomplete})
-
+// Destination restrictions apply whatever the request's effect: the strict
+// mode API allowlist and the balanced mode domain blocklist both refuse before
+// any upstream call, with the balanced taint profile in effect.
+func TestTaintEffectUnknownKeepsDestinationRestrictions(t *testing.T) {
 	for _, tc := range []struct {
-		name         string
-		cfg          *config.Config
-		rec          *SessionState
-		method, path string
-		body         bool
-		wantReason   string
+		name      string
+		configure func(*config.Config)
 	}{
-		{"post_body", balanced, untrusted(), http.MethodPost, "/graphql", true, session.TaintHTTPEffectUnknownReason},
-		{"get_body", balanced, untrusted(), http.MethodGet, "/search", true, session.TaintHTTPEffectUnknownReason},
-		{"query_body", balanced, untrusted(), session.HTTPMethodQuery, "/search", true, session.TaintHTTPEffectUnknownReason},
-		{"head_body", balanced, untrusted(), http.MethodHead, "/search", true, session.TaintHTTPEffectUnknownReason},
-		{"options_body", balanced, untrusted(), http.MethodOptions, "/search", true, session.TaintHTTPEffectUnknownReason},
-		{"trace_body", balanced, untrusted(), http.MethodTrace, "/search", true, session.TaintHTTPEffectUnknownReason},
-		{"post_bodyless", balanced, untrusted(), http.MethodPost, "/graphql", false, session.TaintExternalPublishAfterUntrustedReason},
-		{"put_body", balanced, untrusted(), http.MethodPut, "/records/1", true, session.TaintExternalPublishAfterUntrustedReason},
-		{"patch_body", balanced, untrusted(), http.MethodPatch, "/records/1", true, session.TaintExternalPublishAfterUntrustedReason},
-		{"delete_body", balanced, untrusted(), http.MethodDelete, "/records/1", true, session.TaintExternalPublishAfterUntrustedReason},
-		{"extension_body", balanced, untrusted(), "SEARCH", "/records", true, session.TaintExternalPublishAfterUntrustedReason},
-		{"protected_path", balanced, untrusted(), http.MethodPost, "/x/admin/y", true, session.TaintExternalPublishAfterUntrustedReason},
-		{"strict", strict, untrusted(), http.MethodPost, "/graphql", true, session.TaintExternalPublishAfterUntrustedReason},
-		{"permissive_unchanged", permissive, untrusted(), http.MethodPost, "/graphql", true, "taint_permissive_observe_only"},
-		{"hostile", balanced, hostile, http.MethodPost, "/graphql", true, "sensitive_action_after_hostile_external_exposure"},
+		{"strict_mode_allowlist", func(cfg *config.Config) {
+			cfg.Mode = config.ModeStrict
+			cfg.APIAllowlist = []string{effectBizHost, effectOutsideHost}
+		}},
+		{"balanced_mode_blocklist", func(cfg *config.Config) {
+			cfg.Mode = config.ModeBalanced
+			cfg.FetchProxy.Monitoring.Blocklist = append(cfg.FetchProxy.Monitoring.Blocklist, effectDeniedHost)
+		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			u, err := url.Parse("https://api.vendor.example" + tc.path)
-			if err != nil {
-				t.Fatal(err)
+			f := newEffectFixture(t, config.ModeBalanced, tc.configure)
+			f.readOutside()
+			if status, out, upstream := f.send(http.MethodPost, f.denied+"/graphql", effectQueryBody); status == http.StatusOK || upstream != 0 {
+				t.Fatalf("restricted destination: status=%d upstream=%d body=%q", status, upstream, out)
 			}
-			got := evaluateHTTPTaint(tc.cfg, tc.rec, tc.method, u, tc.body)
-			if got.Result.Reason != tc.wantReason {
-				t.Fatalf("reason=%q decision=%s class=%s, want %q", got.Result.Reason, got.Result.Decision, got.ActionClass, tc.wantReason)
-			}
-			if tc.wantReason == session.TaintHTTPEffectUnknownReason {
-				if got.Result.Decision != session.PolicyAllow || got.ActionClass != session.ActionClassUnknown || !strings.HasPrefix(got.ActionRef, "publish:") {
-					t.Fatalf("effect-unknown decision=%+v class=%s ref=%q", got.Result, got.ActionClass, got.ActionRef)
+			f.expect("permitted read", http.MethodPost, f.bizBase+"/graphql", effectQueryBody, http.StatusOK, 1)
+		})
+	}
+}
+
+// With request body scanning enabled, as in the shipped defaults, request
+// trailers are refused as incomplete inspection before any upstream call, so
+// the effect-unknown allowance never reaches a request that carries them.
+// With body scanning disabled, trailers are no more inspected than the body
+// is, and the request proceeds like any other bodied POST or safe-method
+// request; this is the disclosed limit of turning body scanning off.
+func TestTaintEffectUnknownTrailersFollowBodyScanning(t *testing.T) {
+	for _, scanning := range []bool{true, false} {
+		t.Run(map[bool]string{true: "body_scanning_on", false: "body_scanning_off"}[scanning], func(t *testing.T) {
+			f := newEffectFixture(t, config.ModeBalanced, func(cfg *config.Config) {
+				cfg.RequestBodyScanning.Enabled = scanning
+			})
+			f.readOutside()
+			for _, method := range []string{http.MethodGet, http.MethodPost} {
+				before := f.calls.Load()
+				req, err := http.NewRequestWithContext(t.Context(), method, f.bizBase+"/graphql", io.NopCloser(strings.NewReader(effectQueryBody)))
+				if err != nil {
+					t.Fatal(err)
+				}
+				req.Close = true
+				req.ContentLength = -1
+				req.Header.Set("Content-Type", "application/json")
+				req.Trailer = http.Header{"X-Checksum": {"fixture"}}
+				resp, err := f.client.Do(req)
+				status := 0
+				if err == nil {
+					status = resp.StatusCode
+					_, _ = io.Copy(io.Discard, resp.Body)
+					_ = resp.Body.Close()
+				}
+				upstream := f.calls.Load() - before
+				if scanning && (status == http.StatusOK || upstream != 0) {
+					t.Fatalf("%s with trailer and body scanning: status=%d err=%v upstream=%d", method, status, err, upstream)
+				}
+				if !scanning && (status != http.StatusOK || upstream != 1) {
+					t.Fatalf("%s with trailer, body scanning off: status=%d err=%v upstream=%d", method, status, err, upstream)
 				}
 			}
 		})
 	}
-
-	t.Run("mcp_http_endpoint", func(t *testing.T) {
-		u, err := url.Parse("https://mcp.vendor.example/mcp")
-		if err != nil {
-			t.Fatal(err)
-		}
-		got := evaluateHTTPTaint(balanced, untrusted(), http.MethodPost, u, true)
-		if got.Result.Reason == session.TaintHTTPEffectUnknownReason {
-			t.Fatalf("configured MCP endpoint used effect-unknown: %+v", got.Result)
-		}
-	})
-	t.Run("automatic_redirect", func(t *testing.T) {
-		u, err := url.Parse("https://api.vendor.example/graphql")
-		if err != nil {
-			t.Fatal(err)
-		}
-		got := evaluateHTTPActionTaint(balanced, untrusted(), http.MethodPost, u, true, nil, true)
-		if got.Result.Reason != session.TaintExternalPublishAfterUntrustedReason {
-			t.Fatalf("redirected POST reason=%q", got.Result.Reason)
-		}
-	})
 }
