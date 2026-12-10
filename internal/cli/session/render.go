@@ -184,6 +184,18 @@ func taintCause(level string, kinds []risksession.HostileFindingKind) string {
 	} else if level != "" && risksession.OnlyContentFindings(kinds) {
 		// Content findings recorded without hostile taint are warnings.
 		return "warning: " + risksession.DescribeFindingKinds(kinds)
+	} else if level != "" {
+		// Separate warning observations can accumulate both wording and
+		// content kinds without either observation making the session hostile.
+		var content []risksession.HostileFindingKind
+		for _, kind := range kinds {
+			if kind != risksession.FindingWording {
+				content = append(content, kind)
+			}
+		}
+		if risksession.OnlyContentFindings(content) {
+			return "warning: " + risksession.DescribeFindingKinds(kinds)
+		}
 	}
 	return risk.HostileCause()
 }
