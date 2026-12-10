@@ -11,6 +11,7 @@ import (
 	"sync/atomic"
 	"testing"
 
+	"github.com/luckyPipewrench/pipelock/internal/audit"
 	"github.com/luckyPipewrench/pipelock/internal/blockreason"
 	"github.com/luckyPipewrench/pipelock/internal/config"
 	"github.com/luckyPipewrench/pipelock/internal/receiptcontent"
@@ -136,6 +137,29 @@ func TestHTTPListenerRefusalWithoutAuditLoggerOmitsLookupHandle(t *testing.T) {
 	}
 	if id, operator := requestCorrelation(header); id != "" || operator != "" {
 		t.Errorf("refusal without an audit logger points at a record that cannot exist: id=%q operator=%q", id, operator)
+	}
+}
+
+func TestHTTPListenerRefusalWithBlockedAuditDisabledOmitsLookupHandle(t *testing.T) {
+	var events strings.Builder
+	logger, err := audit.NewWithStream(config.DefaultLogFormat, config.DefaultLogOutput, "", false, false, &events)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(logger.Close)
+	upstream, capture := newWireContractUpstream(t)
+	policyCfg := buildPolicyConfig(config.ActionBlock, []config.ToolPolicyRule{{
+		Name: "deny-echo", ToolPattern: "^echo$", Action: config.ActionBlock,
+	}})
+	baseURL, _ := startListenerProxyWithOpts(t, upstream.URL, MCPProxyOpts{
+		Scanner: testScannerForHTTP(t), PolicyCfg: policyCfg, AuditLogger: logger,
+	})
+	_, headers, _ := postWireContractRequest(t, baseURL, currentWireBody(1, "tools/call", `"name":"echo","arguments":{}`), currentWireHeaders("tools/call", "echo"))
+	if capture.calls.Load() != 0 {
+		t.Fatal("request reached upstream")
+	}
+	if id, operator := requestCorrelation(headers); id != "" || operator != "" {
+		t.Error("refusal exposed a lookup handle with blocked audit disabled")
 	}
 }
 

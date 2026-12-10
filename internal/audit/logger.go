@@ -342,6 +342,11 @@ const (
 	BlockClassStructuralExemption = "structural_exemption"
 )
 
+// RecordsBlocked reports whether blocked events are enabled in the local audit stream.
+func (l *Logger) RecordsBlocked() bool {
+	return l != nil && l.includeBlocked
+}
+
 // LogBlocked logs a blocked request with the reason. Equivalent to
 // LogBlockedDetail with a zero BlockDetail (threat class, no DNS kind).
 func (l *Logger) LogBlocked(ctx LogContext, scanner, reason string) {

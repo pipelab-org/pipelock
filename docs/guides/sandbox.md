@@ -51,13 +51,13 @@ On `linux/arm64` below Landlock ABI 9, a strict launch reports the missing Unix 
 
 ## Refusals and audit lookup
 
-A mediated request the sandbox refuses returns a 403 with `X-Pipelock-Request-ID` and a block reason. When the config sends audit events to a file (`logging.output: file` or `both`, with `logging.file`), `pipelock sandbox` records the refusal there under that request ID, and the response also carries `X-Pipelock-Operator` with the command that looks it up:
+A refusal of a mediated HTTP request can carry `X-Pipelock-Request-ID` and a block reason. When `logging.output` is `file` or `both`, `logging.file` names a valid audit file, and `logging.include_blocked` is enabled, the refusal also carries `X-Pipelock-Operator` with the event lookup command. Run it with the sandbox config:
 
 ```bash
 pipelock explain event <request-id> --config pipelock.yaml
 ```
 
-Only the file is written; nothing is echoed to the sandboxed process's terminal. Without a file sink the sandbox records nothing, so it omits `X-Pipelock-Operator` and prints one startup line saying why. The request ID and the block reason are still in the response.
+Use a private regular file outside the workspace and other filesystem grants. Move a config-relative audit file out of a granted directory by setting an absolute `logging.file` path. The sandbox writes audit records only to the file, even when `logging.output` is `both`. If there is no file sink or blocked-event logging is disabled, the startup message explains why refusal responses omit `X-Pipelock-Operator`.
 
 ## Workspace renames and hard links
 

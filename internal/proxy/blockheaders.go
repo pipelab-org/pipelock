@@ -4,6 +4,8 @@
 package proxy
 
 import (
+	"bufio"
+	"net"
 	"net/http"
 	"strings"
 
@@ -191,3 +193,42 @@ func writeBlockedJSON(w http.ResponseWriter, info blockreason.Info, status int, 
 	info.SetHeaders(w.Header())
 	writeJSON(w, status, resp)
 }
+
+// eventLookupWriter applies to both top-level requests and requests parsed
+// inside an intercepted CONNECT tunnel.
+func (p *Proxy) eventLookupWriter(w http.ResponseWriter) http.ResponseWriter {
+	if p == nil || !p.omitEventLookupHints {
+		return w
+	}
+	return &lookupHintStripper{ResponseWriter: w}
+}
+
+// lookupHintStripper removes blockreason.HeaderOperator before headers go out.
+// It forwards hijack and flush, which the CONNECT and streaming paths require.
+type lookupHintStripper struct{ http.ResponseWriter }
+
+func (w *lookupHintStripper) strip() { w.Header().Del(blockreason.HeaderOperator) }
+
+func (w *lookupHintStripper) WriteHeader(status int) {
+	w.strip()
+	w.ResponseWriter.WriteHeader(status)
+}
+
+func (w *lookupHintStripper) Write(p []byte) (int, error) {
+	w.strip()
+	return w.ResponseWriter.Write(p)
+}
+
+func (w *lookupHintStripper) Flush() { _ = w.FlushError() }
+
+func (w *lookupHintStripper) FlushError() error {
+	w.strip()
+	return http.NewResponseController(w.ResponseWriter).Flush()
+}
+
+func (w *lookupHintStripper) Hijack() (net.Conn, *bufio.ReadWriter, error) {
+	w.strip()
+	return http.NewResponseController(w.ResponseWriter).Hijack()
+}
+
+func (w *lookupHintStripper) Unwrap() http.ResponseWriter { return w.ResponseWriter }

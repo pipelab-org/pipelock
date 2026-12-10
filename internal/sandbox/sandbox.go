@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"github.com/luckyPipewrench/pipelock/internal/guard"
@@ -336,6 +337,29 @@ func ResolvePolicyPaths(p Policy) (Policy, error) {
 	}
 	p.DenyReadDirs = resolveExistingPathsBestEffort(p.DenyReadDirs)
 	return p, nil
+}
+
+// ValidatePrivateAuditPath keeps the standalone proxy's audit file outside
+// the directories and exact files readable by the sandboxed process.
+func (p Policy) ValidatePrivateAuditPath(path string) error {
+	resolved, err := ResolvePolicyPaths(p)
+	if err != nil {
+		return err
+	}
+	// The log need not exist yet. Resolve its parent, and let the audit
+	// logger reject a symlink in the final component when opening the file.
+	parent, err := filepath.EvalSymlinks(filepath.Dir(path))
+	if err != nil {
+		return fmt.Errorf("resolve logging.file parent: %w", err)
+	}
+	path = filepath.Join(parent, filepath.Base(path))
+	if pathCovers(resolved.Workspace, path) ||
+		slices.ContainsFunc(resolved.AllowReadDirs, func(dir string) bool { return pathCovers(dir, path) }) ||
+		slices.ContainsFunc(resolved.AllowRWDirs, func(dir string) bool { return pathCovers(dir, path) }) ||
+		slices.Contains(resolved.AllowReadFiles, path) || slices.Contains(resolved.AllowRWFiles, path) {
+		return fmt.Errorf("set logging.file to a private regular file outside sandbox filesystem grants")
+	}
+	return nil
 }
 
 func resolveExistingPaths(paths []string, label string, wantDir bool) ([]string, error) {

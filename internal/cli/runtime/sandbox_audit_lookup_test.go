@@ -7,9 +7,9 @@ import (
 	"bufio"
 	"bytes"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
-	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -118,6 +118,41 @@ func TestSandboxRefusalWithoutAuditFileOmitsLookupCommand(t *testing.T) {
 	}
 }
 
+func TestSandboxRefusalWithBlockedAuditDisabledOmitsLookupCommand(t *testing.T) {
+	auditPath := filepath.Join(t.TempDir(), "audit.jsonl")
+	resp, stderr := sandboxRefusal(t, fmt.Sprintf("logging:\n  output: file\n  file: %q\n  include_blocked: false\n", auditPath))
+	if resp.StatusCode != http.StatusForbidden || !receiptcontent.ValidRequestID(resp.Header.Get(blockreason.HeaderRequestID)) {
+		t.Fatal("expected a refused request with its request ID")
+	}
+	if resp.Header.Get(blockreason.HeaderOperator) != "" {
+		t.Error("refusal offered an event lookup with blocked audit disabled")
+	}
+	if !strings.Contains(stderr, "logging.include_blocked") {
+		t.Error("startup did not explain why refused requests lack a lookup command")
+	}
+}
+
+func TestSandboxRequiresPrivateAuditFile(t *testing.T) {
+	workspace := t.TempDir()
+	auditPath := filepath.Join(workspace, "audit.jsonl")
+	cfg := fmt.Sprintf("logging:\n  output: file\n  file: %q\n", auditPath)
+	launched := false
+	cmd := sandboxCmd(func(sandbox.StandaloneLaunchConfig) error {
+		launched = true
+		return nil
+	})
+	cmd.SetOut(io.Discard)
+	cmd.SetErr(io.Discard)
+	cmd.SetArgs([]string{"--config", writeServerTestConfig(t, cfg), "--workspace", workspace, "--", "/usr/bin/true"})
+	err := cmd.ExecuteContext(t.Context())
+	if err == nil || !strings.Contains(err.Error(), "outside sandbox filesystem grants") || launched {
+		t.Errorf("sandbox did not reject a workspace audit path before launch: launched=%v err=%v", launched, err)
+	}
+	if _, err := os.Stat(auditPath); !os.IsNotExist(err) {
+		t.Errorf("audit path was opened before validation: %v", err)
+	}
+}
+
 func TestSandboxAuditFile(t *testing.T) {
 	tests := []struct {
 		name         string
@@ -135,72 +170,6 @@ func TestSandboxAuditFile(t *testing.T) {
 			cfg.Logging.Output, cfg.Logging.File = tc.output, tc.file
 			if got := sandboxAuditFile(cfg); got != tc.want {
 				t.Errorf("sandboxAuditFile = %q, want %q", got, tc.want)
-			}
-		})
-	}
-}
-
-// The stripper sits in front of the proxy handler, which hijacks CONNECT
-// tunnels and flushes streams through type assertions on the writer.
-func TestLookupHintStripperKeepsHijackAndFlush(t *testing.T) {
-	var (
-		_ http.Hijacker = (*lookupHintStripper)(nil)
-		_ http.Flusher  = (*lookupHintStripper)(nil)
-	)
-	srv := httptest.NewServer(withoutLookupHint(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		w.Header().Set(blockreason.HeaderOperator, "pipelock explain event req-1")
-		w.Header().Set(blockreason.HeaderRequestID, "req-1")
-		hijacker, ok := w.(http.Hijacker)
-		if !ok {
-			http.Error(w, "writer cannot hijack", http.StatusInternalServerError)
-			return
-		}
-		conn, buf, err := hijacker.Hijack()
-		if err != nil {
-			return
-		}
-		defer func() { _ = conn.Close() }()
-		_, _ = buf.WriteString("HTTP/1.1 200 OK\r\nX-Hijacked: yes\r\nContent-Length: 0\r\n\r\n")
-		_ = buf.Flush()
-	})))
-	t.Cleanup(srv.Close)
-
-	req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, srv.URL, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	resp, err := http.DefaultClient.Do(req)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = resp.Body.Close() }()
-	if resp.Header.Get("X-Hijacked") != "yes" {
-		t.Errorf("hijack did not pass through: status %d, headers %v", resp.StatusCode, resp.Header)
-	}
-}
-
-func TestLookupHintStripperRemovesOperatorOnEveryWritePath(t *testing.T) {
-	tests := []struct {
-		name  string
-		write func(http.ResponseWriter)
-	}{
-		{"write header", func(w http.ResponseWriter) { w.WriteHeader(http.StatusForbidden) }},
-		{"implicit header on write", func(w http.ResponseWriter) { _, _ = w.Write([]byte("blocked")) }},
-		{"flush", func(w http.ResponseWriter) { w.(http.Flusher).Flush() }},
-	}
-	for _, tc := range tests {
-		t.Run(tc.name, func(t *testing.T) {
-			rec := httptest.NewRecorder()
-			withoutLookupHint(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-				w.Header().Set(blockreason.HeaderOperator, "pipelock explain event req-1")
-				w.Header().Set(blockreason.HeaderRequestID, "req-1")
-				tc.write(w)
-			})).ServeHTTP(rec, httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/", nil))
-			if got := rec.Result().Header.Get(blockreason.HeaderOperator); got != "" {
-				t.Errorf("operator header survived: %q", got)
-			}
-			if rec.Result().Header.Get(blockreason.HeaderRequestID) != "req-1" {
-				t.Error("the request ID header must be kept")
 			}
 		})
 	}

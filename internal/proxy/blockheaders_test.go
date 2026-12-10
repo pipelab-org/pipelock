@@ -218,3 +218,73 @@ func TestWriteBlockedError_SetsHeadersBeforeStatus(t *testing.T) {
 		t.Errorf("body empty; expected human-readable block message")
 	}
 }
+
+// The stripper sits in front of the proxy handler, which hijacks CONNECT
+// tunnels and flushes streams through type assertions on the writer.
+func TestLookupHintStripperKeepsHijackAndFlush(t *testing.T) {
+	var (
+		_ http.Hijacker = (*lookupHintStripper)(nil)
+		_ http.Flusher  = (*lookupHintStripper)(nil)
+	)
+	p := &Proxy{omitEventLookupHints: true}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w = p.eventLookupWriter(w)
+		w.Header().Set(blockreason.HeaderOperator, "pipelock explain event req-1")
+		w.Header().Set(blockreason.HeaderRequestID, "req-1")
+		hijacker, ok := w.(http.Hijacker)
+		if !ok {
+			http.Error(w, "writer cannot hijack", http.StatusInternalServerError)
+			return
+		}
+		conn, buf, err := hijacker.Hijack()
+		if err != nil {
+			return
+		}
+		defer func() { _ = conn.Close() }()
+		_, _ = buf.WriteString("HTTP/1.1 200 OK\r\nX-Hijacked: yes\r\nContent-Length: 0\r\n\r\n")
+		_ = buf.Flush()
+	}))
+	t.Cleanup(srv.Close)
+
+	req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, srv.URL, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.Header.Get("X-Hijacked") != "yes" {
+		t.Errorf("hijack did not pass through: status %d, headers %v", resp.StatusCode, resp.Header)
+	}
+}
+
+func TestLookupHintStripperRemovesOperatorOnEveryWritePath(t *testing.T) {
+	tests := []struct {
+		name  string
+		write func(http.ResponseWriter)
+	}{
+		{"write header", func(w http.ResponseWriter) { w.WriteHeader(http.StatusForbidden) }},
+		{"implicit header on write", func(w http.ResponseWriter) { _, _ = w.Write([]byte("blocked")) }},
+		{"flush", func(w http.ResponseWriter) { w.(http.Flusher).Flush() }},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			rec := httptest.NewRecorder()
+			p := &Proxy{omitEventLookupHints: true}
+			http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w = p.eventLookupWriter(w)
+				w.Header().Set(blockreason.HeaderOperator, "pipelock explain event req-1")
+				w.Header().Set(blockreason.HeaderRequestID, "req-1")
+				tc.write(w)
+			}).ServeHTTP(rec, httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/", nil))
+			if got := rec.Result().Header.Get(blockreason.HeaderOperator); got != "" {
+				t.Errorf("operator header survived: %q", got)
+			}
+			if rec.Result().Header.Get(blockreason.HeaderRequestID) != "req-1" {
+				t.Error("the request ID header must be kept")
+			}
+		})
+	}
+}

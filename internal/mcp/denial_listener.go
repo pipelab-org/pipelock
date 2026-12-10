@@ -300,11 +300,10 @@ func (w *mcpListenerDenialWriter) writeHeader(status int, buffered []byte) {
 
 // setRequestCorrelation answers a refusal with the request ID its audit record
 // carries, and the explain command that finds it. The record is written under
-// that ID only when an audit logger is attached, so without one the headers
-// would point at nothing and are left off. A refusal made uniform to hide its
+// that ID only when blocked events are enabled in the local audit stream. A refusal made uniform to hide its
 // cause never reaches here.
 func (w *mcpListenerDenialWriter) setRequestCorrelation(d *mcpDenial) {
-	if w.opts.AuditLogger == nil {
+	if !d.decision.logger.RecordsBlocked() {
 		return
 	}
 	blockreason.SetRequestCorrelation(w.Header(), d.decision.scope.requestID)
