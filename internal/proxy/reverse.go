@@ -3397,7 +3397,7 @@ responseScanning:
 				OnFinding: func(err error) {
 					sseResponseFindingKinds = session.MergeFindingKinds(sseResponseFindingKinds, observedSSEFindingKinds(err))
 					observeSSEFindings(sseResponseFindingKinds)
-					rp.logger.LogResponseScan(actx, config.ActionWarn, 0, []string{sseLayer + ": " + err.Error()}, nil)
+					rp.logger.LogResponseScanFinding(actx, config.ActionWarn, 0, sseStreamFindingIsWording(err), []string{sseLayer + ": " + err.Error()}, nil)
 				},
 				OnDroppedDLP: func(match scanner.TextDLPMatch, reason string) {
 					if rp.logger != nil {
