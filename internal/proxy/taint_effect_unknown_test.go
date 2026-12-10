@@ -12,6 +12,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -130,6 +131,9 @@ func newEffectFixture(t *testing.T, profile string, configure func(*config.Confi
 		p.receiptEmitterPtr.Store(f.receipts.emitter)
 	})
 	f.stop = stop
+	// Cleanups run last-in first-out: stop the proxy, then close the recorder
+	// it wrote to. Close is idempotent, so verifiedReceipts may close it first.
+	t.Cleanup(func() { _ = f.receipts.rec.Close() })
 	t.Cleanup(stop)
 	if f.proxy.approver != nil {
 		t.Fatal("fixture must be headless")
@@ -488,5 +492,96 @@ func TestForwardTrailerOnEmptyBodyScanned(t *testing.T) {
 				t.Fatalf("trailer on empty body: status=%d forwarded=%d body=%s", w.Code, forwarded, w.Body)
 			}
 		})
+	}
+}
+
+type exposeOnFirstRead struct {
+	io.Reader
+	once   sync.Once
+	expose func()
+}
+
+func (e *exposeOnFirstRead) Read(b []byte) (int, error) {
+	e.once.Do(e.expose)
+	return e.Reader.Read(b)
+}
+
+func newForwardReceiptFixture(t *testing.T, configure func(*config.Config)) (*Proxy, *SessionState, *receiptProxyHelper, *atomic.Int32) {
+	t.Helper()
+	p, _, _, _, _ := newTaintInterceptFixture(t, func(cfg *config.Config) {
+		cfg.ForwardProxy.Enabled = true
+		cfg.Taint.Policy = config.ModeBalanced
+		cfg.DNS.HostOverrides = map[string][]string{"api.vendor.example": {"93.184.216.34"}}
+		configure(cfg)
+	})
+	rec := &SessionState{}
+	WithTaintRecorder(rec)(p)
+	receipts := newReceiptProxyHelperWithMetrics(t, p.metrics)
+	t.Cleanup(func() { _ = receipts.rec.Close() })
+	p.receiptEmitterPtr.Store(receipts.emitter)
+	var calls atomic.Int32
+	p.client = &http.Client{Transport: forwardBoundaryRoundTripper(func(r *http.Request) (*http.Response, error) {
+		calls.Add(1)
+		_, _ = io.Copy(io.Discard, r.Body)
+		return &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": {"text/plain"}}, Body: io.NopCloser(strings.NewReader("ok")), Request: r}, nil
+	})}
+	return p, rec, receipts, &calls
+}
+
+// A matching body-constrained trust override still decides a balanced request
+// whose body would otherwise be allowed as effect-unknown, so the receipt names
+// the operator override rather than the generic allowance.
+func TestForwardBalancedBodyOverrideStillRecorded(t *testing.T) {
+	p, rec, receipts, calls := newForwardReceiptFixture(t, func(cfg *config.Config) {
+		cfg.RequestBodyScanning.Enabled = false
+		cfg.Taint.TrustOverrides = []config.TaintTrustOverride{taintFormTestOverride("http")}
+	})
+	taintTransportExposure(t, rec, p.CurrentConfig(), session.TaintExternalUntrusted)
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "http://"+taintFormRoute, io.NopCloser(strings.NewReader(taintFormBody)))
+	req.ContentLength = int64(len(taintFormBody))
+	req.Header.Set("Content-Type", taintFormMediaType)
+	w := httptest.NewRecorder()
+	p.handleForwardHTTP(w, req)
+	if w.Code != http.StatusOK || calls.Load() != 1 {
+		t.Fatalf("status=%d calls=%d body=%s", w.Code, calls.Load(), w.Body)
+	}
+	var reasons []string
+	for _, rcpt := range receipts.findReceipts(t) {
+		if rcpt.ActionRecord.TaintDecisionReason != "" {
+			reasons = append(reasons, rcpt.ActionRecord.TaintDecisionReason)
+		}
+	}
+	if len(reasons) == 0 || reasons[len(reasons)-1] != "taint_trust_override" {
+		t.Fatalf("taint reasons=%v, want the operator override to decide", reasons)
+	}
+}
+
+// Exposure that arrives while the request body is being scanned must reach the
+// signed intent, not only the later outcome.
+func TestForwardIntentRecordsExposureDuringBodyScan(t *testing.T) {
+	p, rec, receipts, calls := newForwardReceiptFixture(t, func(cfg *config.Config) {
+		cfg.RequestBodyScanning.Enabled = true
+		cfg.FlightRecorder.RequireReceipts = true
+	})
+	body := &exposeOnFirstRead{Reader: strings.NewReader(`{"query":"query Summary { account { name } }"}`), expose: func() {
+		observeHTTPResponseTaint(rec, p.CurrentConfig(), "https://untrusted.vendor.example/page", "text/plain", "forward_response", false)
+	}}
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "http://api.vendor.example/graphql", body)
+	req.ContentLength = -1
+	req.Header.Set("Content-Type", "application/json")
+	w := httptest.NewRecorder()
+	p.handleForwardHTTP(w, req)
+	if w.Code != http.StatusOK || calls.Load() != 1 {
+		t.Fatalf("status=%d calls=%d body=%s", w.Code, calls.Load(), w.Body)
+	}
+	var intent *receipt.ActionRecord
+	for _, rcpt := range receipts.findReceipts(t) {
+		if rcpt.ActionRecord.DecisionPhase == receipt.DecisionPhaseIntent {
+			ar := rcpt.ActionRecord
+			intent = &ar
+		}
+	}
+	if intent == nil || intent.SessionTaintLevel != session.TaintExternalUntrusted.String() || intent.TaintDecisionReason != session.TaintHTTPEffectUnknownReason {
+		t.Fatalf("intent receipt does not record the live exposure: %+v", intent)
 	}
 }

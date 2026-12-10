@@ -646,6 +646,15 @@ func httpEffectUnknownAfterUntrusted(cfg *config.Config, method string, body, mc
 	}
 }
 
+// bodyOverrideMayDecide reports whether a body-constrained trust override
+// could still change this decision once the body is read: an ordinary ask, or
+// a balanced effect-unknown allow that a matching operator override should
+// decide and record instead.
+func bodyOverrideMayDecide(decision taintDecision) bool {
+	return (decision.Result.Decision == session.PolicyAsk && decision.Result.Reason != session.TaskPermissionRequired) ||
+		decision.Result.Reason == session.TaintHTTPEffectUnknownReason
+}
+
 // forwardRequestTaskAction binds the emitted URL, end-to-end headers, and
 // body. Unbuffered bodies and trailers cannot satisfy an exact permission.
 func forwardRequestTaskAction(req *http.Request, body []byte) session.TaskAction {

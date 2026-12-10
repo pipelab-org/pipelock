@@ -2606,7 +2606,7 @@ func (p *Proxy) handleForwardHTTP(w http.ResponseWriter, r *http.Request) {
 		writeTaskDenial(session.TaskApprovalStale, "the task changed before this action could be evaluated")
 		return
 	}
-	if taskTaint.Result.Decision == session.PolicyAsk && taskTaint.Result.Reason != session.TaskPermissionRequired &&
+	if bodyOverrideMayDecide(taskTaint) &&
 		(forwardTaintBodyCtx == nil || !forwardTaintBodyCtx.bodyPresent) &&
 		hasCandidateBodyTrustOverride(cfg.Taint.TrustOverrides, taskTaint.Risk, taskTaint.ActionRef, taskTaint.LegacyActionRef) {
 		bufferRequestBodyForTaint(outReq, &forwardBodyBytes, taintBodyLimit(cfg))
@@ -2646,7 +2646,8 @@ func (p *Proxy) handleForwardHTTP(w http.ResponseWriter, r *http.Request) {
 		// stricter pre-send result instead of keeping the earlier decision.
 		switch taskTaint.Result.Decision {
 		case session.PolicyAllow, session.PolicyWarn:
-			if forwardTaintDeferred || forwardDeferredBodyOverride || taskTaint.Result.Reason == "taint_trust_override" {
+			if forwardTaintDeferred || forwardDeferredBodyOverride || taskTaint.Result.Reason == "taint_trust_override" ||
+				taskTaint.Result.Reason == session.TaintHTTPEffectUnknownReason {
 				forwardTaint = taskTaint
 			}
 		case session.PolicyBlock:
