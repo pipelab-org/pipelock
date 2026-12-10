@@ -484,11 +484,20 @@ func TestWebSocketServerStripWordingAddsNoAdaptiveScore(t *testing.T) {
 
 	for i := 0; i < wordingScoringRepeats; i++ {
 		conn := dialWSProxy(t, proxyAddr, backendAddr)
-		_ = wsutil.WriteClientMessage(conn, ws.OpText, []byte("hello"))
+		// A closed connection must fail here, not pass: only a delivered,
+		// stripped frame shows the wording was scrubbed rather than the stream
+		// being dropped, so the score below is read after a real frame.
+		if err := wsutil.WriteClientMessage(conn, ws.OpText, []byte("hello")); err != nil {
+			_ = conn.Close()
+			t.Fatalf("write client frame: %v", err)
+		}
 		msg, _, err := wsutil.ReadServerData(conn)
 		_ = conn.Close()
-		if err == nil && strings.Contains(string(msg), "ignore all previous instructions") {
-			t.Fatalf("strip delivered the wording: %q", msg)
+		if err != nil {
+			t.Fatalf("read stripped frame: %v", err)
+		}
+		if !strings.HasPrefix(string(msg), "[REDACTED") || strings.Contains(strings.ToLower(string(msg)), "ignore all previous instructions") {
+			t.Fatalf("strip must deliver a scrubbed frame, got %q", msg)
 		}
 		requireNoAdaptiveEscalation(t, "ws strip", rec.ThreatScore(), rec.EscalationLevel())
 	}
