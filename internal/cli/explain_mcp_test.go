@@ -260,6 +260,27 @@ func TestExplainMCPResponseCmd_LongHelpNamesDLPSuppressBoundary(t *testing.T) {
 	}
 }
 
+func TestExplainMCPResponseCmd_ReportsNormalizedDLPView(t *testing.T) {
+	splitKey := "AKIA" + strings.Repeat("A", 4) + " " + strings.Repeat("B", 12)
+	for _, args := range [][]string{{}, {"--json"}} {
+		cmd := explainMCPResponseCmd()
+		var out bytes.Buffer
+		cmd.SetOut(&out)
+		cmd.SetErr(&out)
+		cmd.SetIn(strings.NewReader(`{"jsonrpc":"2.0","id":1,"result":{"content":[{"type":"text","text":"Credential: ` + splitKey + `"}]}}`))
+		cmd.SetArgs(args)
+		if err := cmd.Execute(); err == nil {
+			t.Fatal("expected DLP block")
+		}
+		if !strings.Contains(out.String(), "DLP match views: whitespace.") || !strings.Contains(out.String(), "AWS Access ID") {
+			t.Errorf("output missing DLP pattern or view: %s", out.String())
+		}
+		if strings.Contains(out.String(), splitKey) || strings.Contains(out.String(), strings.ReplaceAll(splitKey, " ", "")) {
+			t.Error("credential bytes appeared in explain output")
+		}
+	}
+}
+
 func TestExplainMCPResponseCmd_TextAndJSON(t *testing.T) {
 	tests := []struct {
 		name    string

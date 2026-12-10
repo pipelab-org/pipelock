@@ -396,6 +396,18 @@ func OnlyInformational(matches []TextDLPMatch) bool {
 	return true
 }
 
+// TextDLPMatchViews returns the distinct non-plaintext scanner view labels.
+func TextDLPMatchViews(matches []TextDLPMatch) []string {
+	var views []string
+	for _, match := range matches {
+		if match.Encoded != "" && !slices.Contains(views, match.Encoded) {
+			views = append(views, match.Encoded)
+		}
+	}
+	slices.Sort(views)
+	return views
+}
+
 // HasEnforcingMatch reports whether any retained finding can enforce.
 func HasEnforcingMatch(matches []TextDLPMatch) bool {
 	for _, m := range matches {

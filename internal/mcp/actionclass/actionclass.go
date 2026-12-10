@@ -199,6 +199,137 @@ func SplitWords(key string) []string {
 	return words
 }
 
+// NameHasWord reports whether a tool-name token starts or ends with one of
+// words. Check punctuation-delimited tokens before also splitting camelCase
+// and acronyms, since an acronym boundary can split a word such as "BASHscript".
+// Matching at token edges excludes interior coincidences such as "run" in "prune".
+func NameHasWord(name string, words ...string) bool {
+	matches := func(token string) bool {
+		for _, word := range words {
+			if strings.HasPrefix(token, word) || strings.HasSuffix(token, word) {
+				return true
+			}
+		}
+		return false
+	}
+	for token := range strings.FieldsFuncSeq(strings.ToLower(name), isToolNameSeparator) {
+		if matches(token) {
+			return true
+		}
+	}
+	for _, span := range toolNameWordSpans(name) {
+		if matches(span.word) {
+			return true
+		}
+	}
+	return false
+}
+
+func isToolNameSeparator(r rune) bool {
+	return !unicode.IsLetter(r) && !unicode.IsDigit(r)
+}
+
+// PublishNeedleMatches reports whether needle is publish-name evidence in name.
+// Every needle except "put" keeps a substring match so concatenated spellings
+// (postcomment, xpostx, getReQuest) stay publish evidence. "put" matches a
+// whole word, a prefix or suffix (putobject, input, output), a match that
+// crosses a camelCase split (getPuT), or an interior hit inside the documented
+// input/output carriers (getinputschema). An unrelated interior, such as
+// "put" inside "compute", is not evidence.
+func PublishNeedleMatches(name, needle string) bool {
+	if needle != "put" {
+		return strings.Contains(strings.ToLower(name), needle)
+	}
+	return putNeedleMatches(name)
+}
+
+func putNeedleMatches(name string) bool {
+	const needle = "put"
+	if !strings.Contains(strings.ToLower(name), needle) {
+		return false
+	}
+	spans := toolNameWordSpans(name)
+	first := 0
+	checkedInterior := false
+	for start := 0; start+len(needle) <= len(name); start++ {
+		end := start + len(needle)
+		if !strings.EqualFold(name[start:end], needle) {
+			continue
+		}
+		for first < len(spans) && spans[first].end < end {
+			first++
+			checkedInterior = false
+		}
+		// With no containing span, the occurrence crosses a word boundary.
+		// Occurrences at either edge of a span also count.
+		if first == len(spans) || start <= spans[first].start || end == spans[first].end {
+			return true
+		}
+		// Check for the input/output carriers once per span, even when
+		// the same span contains many interior occurrences.
+		if !checkedInterior {
+			word := spans[first].word
+			if strings.Contains(word, "input") || strings.Contains(word, "output") {
+				return true
+			}
+			checkedInterior = true
+		}
+	}
+	return false
+}
+
+type toolNameWordSpan struct {
+	start int
+	end   int
+	word  string
+}
+
+func toolNameWordSpans(key string) []toolNameWordSpan {
+	type runePos struct {
+		r     rune
+		start int
+	}
+	runes := make([]runePos, 0, len(key))
+	for i, r := range key {
+		runes = append(runes, runePos{r: r, start: i})
+	}
+	var spans []toolNameWordSpan
+	var word []rune
+	wordStart := 0
+	flush := func(end int) {
+		if len(word) == 0 {
+			return
+		}
+		spans = append(spans, toolNameWordSpan{
+			start: wordStart,
+			end:   end,
+			word:  strings.ToLower(string(word)),
+		})
+		word = word[:0]
+	}
+	for i, rp := range runes {
+		current := rp.r
+		if isToolNameSeparator(current) {
+			flush(rp.start)
+			continue
+		}
+		if len(word) > 0 && unicode.IsUpper(current) {
+			previous := word[len(word)-1]
+			nextIsLower := i+1 < len(runes) && unicode.IsLower(runes[i+1].r)
+			if unicode.IsLower(previous) || unicode.IsDigit(previous) || (unicode.IsUpper(previous) && nextIsLower) {
+				flush(rp.start)
+				wordStart = rp.start
+			}
+		}
+		if len(word) == 0 {
+			wordStart = rp.start
+		}
+		word = append(word, current)
+	}
+	flush(len(key))
+	return spans
+}
+
 // IsPinnedPublicationTool reports whether name matches a pinned upstream SaaS
 // MCP publication tool.
 func IsPinnedPublicationTool(name string) bool {
@@ -242,9 +373,8 @@ func HasPublishNameEvidence(name string) bool {
 	if IsPinnedPublicationTool(name) || len(PublishedMethods(name)) > 0 {
 		return true
 	}
-	lower := strings.ToLower(name)
 	for _, token := range []string{"http", "request", "post", "put", "patch", "publish", "send", "webhook"} {
-		if strings.Contains(lower, token) {
+		if PublishNeedleMatches(name, token) {
 			return true
 		}
 	}

@@ -393,6 +393,9 @@ func buildMCPExplainReportWithA2AContext(cfg *config.Config, cfgLabel, serverNam
 		}
 	}
 	report.Patterns = dedupeMCPResponsePatternNames(verdict.Matches, verdict.DLPMatches)
+	if views := scanner.TextDLPMatchViews(verdict.DLPMatches); len(views) > 0 {
+		report.Notes = append(report.Notes, "DLP match views: "+strings.Join(views, ", ")+".")
+	}
 	report.Allowed = report.Action == config.ActionWarn
 	if limit := firstInspectionLimitPattern(verdict.DLPMatches); limit != "" {
 		report.Notes = append(report.Notes, scanner.OperatorHintForPatterns(scanner.ScannerBodyDLP, []string{limit}))

@@ -129,6 +129,18 @@ If the `path` target does not match the name the running proxy uses (its
 `--server-name`, or its registered `mcp_identities` name), or the proxy runs
 unnamed because it has neither, the entry is inert - it suppresses nothing. Part 4's `explain` output tells you when that is the case.
 
+The startup line shows the response action and the built-in wording setting
+for tool results, for example `response=block (dlp/trust), wording=warn`.
+An unnamed server can forward wording warnings while its untrusted response
+action still blocks DLP findings. Set `action: warn` or `enabled: false` under
+[`prompt_injection_detection`](../configuration.md#prompt-injection-wording-detection)
+to warn on built-in wording matches or turn those checks off.
+
+MCP response block entries in the audit log list the matching pattern names
+and include `match_view` when DLP matched a normalized or decoded view. Inbound
+MCP DLP findings have no operator suppression. Use `pipelock explain mcp-response`
+to see the match details.
+
 ## 4. Get the exact entry: `pipelock explain mcp-response`
 
 ```sh
@@ -261,8 +273,9 @@ time-based path with `adaptive_enforcement.level_duration_seconds` and
 `adaptive_enforcement.deescalation_check_seconds`. For single interactive
 agents that are prone to benign false positives, `clean_requests_to_deescalate`
 can be set above zero to drop one level after that many consecutive clean
-requests; any adaptive signal resets that streak, so mixed clean/blocked traffic
-does not advance recovery.
+requests. Scored findings and blocked upstream content, including verified tool
+drift, reset the streak. A delivered warning or a refusal solely due to explicit
+tool policy leaves both escalation and recovery alone. Neither earns clean credit.
 
 Create an `mcp-reset-authority` key outside the proxy and wrapped server, then
 export only its public half into the proxy deployment:
