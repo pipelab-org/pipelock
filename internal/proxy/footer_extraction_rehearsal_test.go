@@ -20,7 +20,6 @@ import (
 	"golang.org/x/net/html"
 
 	"github.com/luckyPipewrench/pipelock/internal/audit"
-	"github.com/luckyPipewrench/pipelock/internal/checker/checkertest"
 	"github.com/luckyPipewrench/pipelock/internal/config"
 	"github.com/luckyPipewrench/pipelock/internal/metrics"
 	"github.com/luckyPipewrench/pipelock/internal/scanner"
@@ -519,63 +518,6 @@ func TestFooterExtractionActionsAndShieldParity(t *testing.T) {
 			t.Fatalf("cancelled scan must fail closed: clean=%v failed=%v err=%q", res.Clean, res.Failed(), res.ScanError)
 		}
 	})
-
-	t.Run("external_checker_receives_article_and_retained_footer", func(t *testing.T) {
-		srv := checkertest.New(t, "benign")
-		cfg := footerExtractionTestConfig(config.ActionBlock)
-		srv.Configure(cfg, config.InjectionSurfaceHTTPResponse, config.InjectionModeBlock)
-		status, body := requestShieldScan(t, cfg, TransportFetch, aBytes, "text/html")
-		if status != http.StatusOK || !strings.Contains(body, fact) {
-			t.Fatalf("external checker benign fetch failed: status=%d body=%q", status, body)
-		}
-		items := srv.Items()
-		if len(items) != 1 {
-			t.Fatalf("expected 1 checker item, got %d", len(items))
-		}
-		if items[0].OriginalBytes != int64(len(aBytes)) {
-			t.Fatalf("original bytes = %d, want %d", items[0].OriginalBytes, len(aBytes))
-		}
-		var joined strings.Builder
-		for _, part := range items[0].Parts {
-			joined.WriteString(part.Text)
-			joined.WriteByte('\n')
-		}
-		got := joined.String()
-		if !strings.Contains(got, fact) {
-			t.Fatalf("external checker missed recovered article fact: %q", got)
-		}
-		if !strings.Contains(got, "Don't trust it, verify it") {
-			t.Fatalf("external checker missed retained displaced footer: %q", got)
-		}
-		// Complete views are required in block mode, even when the additional
-		// representation narrowly exceeds the configured checker budget.
-		limited := cfg.PromptInjectionDetection.Checkers["fixture"]
-		limited.MaxRequestBytes = 4096
-		cfg.PromptInjectionDetection.Checkers["fixture"] = limited
-		target, err := url.Parse("https://example.org/checklist")
-		if err != nil {
-			t.Fatal(err)
-		}
-		// Lengthen only the footer so the serialized article fits comfortably.
-		raw := bytes.Replace(aBytes, []byte("Don't trust it, verify it"), bytes.Repeat([]byte("Routine library notice. "), 256), 1)
-		surface := deriveFetchResponse(t.Context(), raw, "text/html", target)
-		withRetained := surface
-		surface.retained = nil
-		p := newTestProxyWithConfig(t, cfg)
-		check := func(s fetchResponseSurface) scanner.ResponseScanResult {
-			return scanFetchResponse(t.Context(), p.scannerPtr.Load(), cfg, s, target.String()).result
-		}
-		if baseline := check(surface); !baseline.Clean || baseline.Failed() {
-			t.Fatalf("baseline failed: %+v", baseline)
-		}
-		if full := check(withRetained); !full.Failed() || !strings.Contains(full.ScanError, "over_budget") {
-			t.Fatalf("expected over_budget, got %+v", full)
-		}
-		status, _ = requestShieldScan(t, cfg, TransportFetch, raw, "text/html")
-		if status != http.StatusServiceUnavailable {
-			t.Fatalf("incomplete checker coverage returned %d", status)
-		}
-	})
 }
 
 func TestFooterExtractionRetainsTitleBoundary(t *testing.T) {
@@ -647,34 +589,6 @@ func TestFooterExtractionPageHeaderControls(t *testing.T) {
 			}
 		})
 	}
-
-	t.Run("external_checker_receives_article_footer_and_header", func(t *testing.T) {
-		srv := checkertest.New(t, "benign")
-		cfg := footerExtractionTestConfig(config.ActionBlock)
-		srv.Configure(cfg, config.InjectionSurfaceHTTPResponse, config.InjectionModeBlock)
-		status, delivered := requestShieldScan(t, cfg, TransportFetch, body, "text/html")
-		if status != http.StatusOK || !strings.Contains(delivered, footerExtractionFixtureFact) {
-			t.Fatalf("external checker benign fetch failed: status=%d body=%q", status, delivered)
-		}
-		items := srv.Items()
-		if len(items) != 1 {
-			t.Fatalf("expected 1 checker item, got %d", len(items))
-		}
-		var joined strings.Builder
-		for _, part := range items[0].Parts {
-			if strings.Contains(part.Text, footerExtractionFooterMark) && strings.Contains(part.Text, footerExtractionHeaderMark) {
-				t.Fatal("checker combined header and footer into one part")
-			}
-			joined.WriteString(part.Text)
-			joined.WriteByte('\n')
-		}
-		got := joined.String()
-		for _, want := range []string{footerExtractionFixtureFact, footerExtractionFooterMark, footerExtractionHeaderMark} {
-			if !strings.Contains(got, want) {
-				t.Fatalf("external checker missed %q in submitted parts: %q", want, got)
-			}
-		}
-	})
 
 	t.Run("strip_actions_and_title_fail_closed", func(t *testing.T) {
 		for _, tc := range []struct {
@@ -766,28 +680,6 @@ func TestFooterExtractionEmptyPrimaryRetainsRawScanCoverage(t *testing.T) {
 			stBlock, _ := requestShieldScan(t, footerExtractionTestConfig(config.ActionBlock, tc.marker), TransportFetch, body, "text/html")
 			if stBlock != http.StatusForbidden {
 				t.Fatalf("stripped chrome marker after empty primary extraction must block, got %d", stBlock)
-			}
-			// External buffered checker must also receive both the recovered fact and retained raw surface.
-			srv := checkertest.New(t, "benign")
-			cfgExt := footerExtractionTestConfig(config.ActionBlock)
-			srv.Configure(cfgExt, config.InjectionSurfaceHTTPResponse, config.InjectionModeBlock)
-			stExt, _ := requestShieldScan(t, cfgExt, TransportFetch, body, "text/html")
-			if stExt != http.StatusOK {
-				t.Fatalf("external checker fetch failed: status=%d", stExt)
-			}
-			items := srv.Items()
-			if len(items) != 1 {
-				t.Fatalf("expected 1 checker item, got %d", len(items))
-			}
-			rawFound := false
-			var joined strings.Builder
-			for _, part := range items[0].Parts {
-				rawFound = rawFound || part.Text == tc.doc
-				joined.WriteString(part.Text)
-				joined.WriteByte('\n')
-			}
-			if got := joined.String(); !strings.Contains(got, tc.fact) || !rawFound {
-				t.Fatalf("external checker missed fact or retained marker: %q", got)
 			}
 		})
 	}
@@ -963,33 +855,6 @@ func TestFooterExtractionLargeBodyKeepsPrimary(t *testing.T) {
 	s := deriveFetchResponse(t.Context(), body, "text/html", target)
 	if !s.readabilityOK || len(s.retained) != 0 || !strings.Contains(s.content, "Don't trust it, verify it") {
 		t.Fatalf("expected the primary extraction above the recovery budget")
-	}
-}
-
-func TestFooterExtractionCheckerNoticeParts(t *testing.T) {
-	const fact = "Collect the printed checklist upstairs."
-	notice := strings.Repeat("Please use the west entrance during repairs. ", 12)
-	body := []byte("<main><article><p>" + fact + "</p></article></main><footer><p>" + notice + "</p></footer>")
-	srv := checkertest.New(t, "benign")
-	cfg := footerExtractionTestConfig(config.ActionBlock)
-	srv.Configure(cfg, config.InjectionSurfaceHTTPResponse, config.InjectionModeBlock)
-	status, _ := requestShieldScan(t, cfg, TransportFetch, body, "text/html")
-	items := srv.Items()
-	if status != http.StatusOK || len(items) != 1 || items[0].OriginalBytes != int64(len(body)) {
-		t.Fatalf("status %d, checker items %d", status, len(items))
-	}
-	var combined, displaced bool
-	for _, part := range items[0].Parts {
-		hasFact := strings.Contains(part.Text, fact)
-		hasNotice := strings.Contains(part.Text, "west entrance")
-		if hasFact && !hasNotice {
-			t.Fatalf("redundant article in checker part %q", part.ID)
-		}
-		combined = combined || hasFact && hasNotice
-		displaced = displaced || !hasFact && hasNotice
-	}
-	if !combined || !displaced {
-		t.Fatalf("missing delivered or displaced checker view")
 	}
 }
 

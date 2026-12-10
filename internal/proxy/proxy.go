@@ -7349,7 +7349,7 @@ func (p *Proxy) handleFetch(w http.ResponseWriter, r *http.Request) {
 		}
 		if scanResult.Clean {
 			respAction = config.ActionAllow
-		} else if scanResult.CheckerBlocked() || scanResult.Failed() || (respAction == config.ActionStrip && scanResult.TransformedContent == "") {
+		} else if scanResult.Failed() || (respAction == config.ActionStrip && scanResult.TransformedContent == "") {
 			// An incomplete scan is a fail-closed runtime error, not a
 			// response-scanning match. Keep replay/capture from presenting it
 			// as a warn/allow verdict.
@@ -7642,8 +7642,6 @@ func (p *Proxy) filterAndActOnResponseScan(in responseScanContext) (blocked bool
 		}
 	}
 
-	action = result.EnforcementAction(action)
-
 	// recordResponseSignal records an adaptive enforcement signal for the
 	// response scan result. Exempt domains skip scoring - their findings
 	// are logged but don't contribute to session escalation.
@@ -7654,10 +7652,7 @@ func (p *Proxy) filterAndActOnResponseScan(in responseScanContext) (blocked bool
 	// Wording adds no points. If adaptive enforcement upgraded a warning
 	// to a refusal, preserve the zero-point signal that interrupts recovery.
 	recordResponseSignal := func(sig session.SignalType) {
-		switch {
-		case result.CheckerBlocked():
-			sig = session.SignalBlock
-		case sig != session.SignalZeroPointEnforcement:
+		if sig != session.SignalZeroPointEnforcement {
 			sig = upstreamWordingSignal()
 		}
 		if exempt {

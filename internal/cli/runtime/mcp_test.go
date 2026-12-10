@@ -1236,7 +1236,6 @@ func TestMcpProxyCmd_ReportsEffectiveWordingMode(t *testing.T) {
 	}{
 		{"global warn", "  action: warn\n", "warn"},
 		{"global off", "  enabled: false\n", "off"},
-		{"result surface warn", "  surfaces:\n    mcp_tool_result:\n      mode: warn\n", "warn"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			path := filepath.Join(t.TempDir(), "pipelock.yaml")
@@ -1259,30 +1258,27 @@ func TestMcpProxyCmd_ReportsEffectiveWordingMode(t *testing.T) {
 }
 
 func TestFormatMCPResponseLogFields_ReportsBuiltInWordingMode(t *testing.T) {
-	cfg, err := config.LoadBytes([]byte(`
-prompt_injection_detection:
-  checkers:
-    local:
-      type: protocol
-      endpoint: http://127.0.0.1:9000/check
-      allow_loopback_http: true
-      revision: {checker: c/v1, model: m/v1, adapter: a/v1}
-      timeout_ms: 1000
-      max_request_bytes: 65536
-      max_response_bytes: 4096
-  surfaces:
-    mcp_tool_result: {checker: local, mode: block}
-`))
-	if err != nil {
-		t.Fatal(err)
-	}
-	sc, err := scanner.New(cfg)
-	if err != nil {
-		t.Fatal(err)
-	}
-	want := "response=block (dlp/trust), wording=off, trust=untrusted, server=(unnamed)"
-	if got := formatMCPResponseLogFields(mcp.MCPProxyOpts{Scanner: sc}); got != want {
-		t.Errorf("startup fields = %q, want %q", got, want)
+	for _, tc := range []struct {
+		name, yaml, want string
+	}{
+		{"default", "", "block"},
+		{"global off", "prompt_injection_detection:\n  enabled: false\n", "off"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg, err := config.LoadBytes([]byte(tc.yaml))
+			if err != nil {
+				t.Fatal(err)
+			}
+			sc, err := scanner.New(cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(sc.Close)
+			want := "response=block (dlp/trust), wording=" + tc.want + ", trust=untrusted, server=(unnamed)"
+			if got := formatMCPResponseLogFields(mcp.MCPProxyOpts{Scanner: sc}); got != want {
+				t.Errorf("startup fields = %q, want %q", got, want)
+			}
+		})
 	}
 }
 

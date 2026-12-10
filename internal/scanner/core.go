@@ -329,7 +329,7 @@ func (s *Scanner) ScanCoreResponse(ctx context.Context, content string) []Respon
 		return nil
 	}
 	// The global wording policy caps every wording matcher, this one included.
-	mode := s.PromptInjectionModeFor(ctx)
+	mode := s.PromptInjectionMode()
 	if mode == config.ActionAllow {
 		return nil
 	}

@@ -219,7 +219,7 @@ func conductorBundleRawConfig(src string) (*Config, error) {
 		if errors.Is(err, io.EOF) {
 			return cfg, nil
 		}
-		return nil, fmt.Errorf("parse conductor policy bundle raw config: %w", err)
+		return nil, fmt.Errorf("parse conductor policy bundle raw config: %w", clarifyRemovedField(err))
 	}
 	var extra yaml.Node
 	err := dec.Decode(&extra)

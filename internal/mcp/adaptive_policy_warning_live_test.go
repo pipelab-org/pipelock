@@ -57,9 +57,8 @@ func newMCPRecoveryFixture(t *testing.T) (*config.AdaptiveEnforcement, mcp.MCPPr
 		t.Fatal(err)
 	}
 	cfg.Internal = nil
-	cfg.PromptInjectionDetection = &config.PromptInjectionDetection{Surfaces: map[string]config.InjectionSurfaceConfig{
-		config.InjectionSurfaceMCPToolResult: {Mode: config.InjectionModeOff},
-	}}
+	wordingOff := false
+	cfg.PromptInjectionDetection = &config.PromptInjectionDetection{Enabled: &wordingOff}
 	cfg.DLP.Patterns = append(cfg.DLP.Patterns, config.DLPPattern{
 		Name: "Observation marker", Regex: "observation-marker", Severity: config.SeverityLow,
 	})

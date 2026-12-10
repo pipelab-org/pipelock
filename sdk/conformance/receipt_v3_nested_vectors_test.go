@@ -113,8 +113,6 @@ func v3NestedBodyRecipes(t *testing.T) []v3Recipe {
 			delete(o, "issuer")
 			delete(o, "resource")
 		}},
-		{"fallback-checker-no-hash", "checker", func(o v3Common) { o["selection"] = "fallback"; delete(o, "config_hash") }},
-		{"unavailable-checker-with-hash", "checker", func(o v3Common) { o["selection"], o["disposition"] = "unavailable", "not_run" }},
 		{"approval-ask-unobserved", "ask", func(o v3Common) { o["channel"] = "approval_api" }},
 		{"hold-no-policy", "hold", func(o v3Common) { delete(o, "policy") }},
 		{"hold-with-correction", "hold", func(o v3Common) { o["correction"] = true }},
@@ -196,8 +194,6 @@ func v3NestedSample(s *v3Stream, kind, field string) nestedBody {
 			"authn": "mcp_door_verified", "client_id": "example", "issuer": "https://issuer.vendor.example",
 			"resource": "https://api.vendor.example", "subject": "example",
 		}
-	case "checker":
-		body[field] = v3Common{"surface": "scan_api", "mode": "block", "selection": "configured", "disposition": "passed", "config_hash": digest}
 	case "contract":
 		body[field] = v3Common{"rule_id": "example"}
 	case "hold":

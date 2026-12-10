@@ -26,7 +26,6 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/audit"
 	"github.com/luckyPipewrench/pipelock/internal/blockreason"
 	"github.com/luckyPipewrench/pipelock/internal/capture"
-	"github.com/luckyPipewrench/pipelock/internal/checker"
 	"github.com/luckyPipewrench/pipelock/internal/config"
 	"github.com/luckyPipewrench/pipelock/internal/contract/proxydecision"
 	contractruntime "github.com/luckyPipewrench/pipelock/internal/contract/runtime"
@@ -3885,7 +3884,7 @@ responseScanning:
 	}
 
 	// Scan the response text for injection patterns.
-	result := scanStructuredResponse(checker.WithItemContext(resp.Request.Context(), checker.ContentTypeField(resp.Header.Get("Content-Type"))), sc, cfg, body, resp.Request.URL.String(), structured)
+	result := scanStructuredResponse(resp.Request.Context(), sc, cfg, body, resp.Request.URL.String(), structured)
 	result = retainStructuredShieldScan(preShieldScan, result, body, structured)
 	if structured != nil {
 		actx := newHTTPAuditContext(reverseRequestContext(resp), rp.logger, httpAuditEvent{Method: resp.Request.Method, TargetURL: targetURL, ClientIP: clientIP, RequestID: requestID, Agent: agent})
@@ -3913,7 +3912,6 @@ responseScanning:
 		if revRespExempt {
 			revAction = config.ActionWarn
 		}
-		revAction = result.EnforcementAction(revAction)
 		if result.Clean {
 			revAction = config.ActionAllow
 		} else if result.Failed() || (revAction == config.ActionStrip && (result.TransformedContent == "" || resp.StatusCode == http.StatusPartialContent)) {
@@ -3965,7 +3963,6 @@ responseScanning:
 	if revRespExempt {
 		action = config.ActionWarn
 	}
-	action = result.EnforcementAction(action)
 
 	if action == config.ActionStrip && (result.TransformedContent == "" || resp.StatusCode == http.StatusPartialContent) {
 		action = config.ActionBlock
