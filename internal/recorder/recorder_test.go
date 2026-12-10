@@ -1071,6 +1071,34 @@ func TestRecorder_RawEscrowWrongKeyLength(t *testing.T) {
 	}
 }
 
+func TestRecorder_RawEscrowRejectsLowOrderKey(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		hexKey string
+	}{
+		{name: "all-zero", hexKey: strings.Repeat("0", 64)},
+		{name: "point-1", hexKey: "01" + strings.Repeat("0", 62)},
+		{name: "order-8", hexKey: "e0eb7a7c3b41b8ae1656e3faf19fc46ada098deb9c32b1fd866205165f49b800"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := recorder.Config{
+				Enabled:         true,
+				Dir:             t.TempDir(),
+				RawEscrow:       true,
+				EscrowPublicKey: tc.hexKey,
+			}
+
+			_, err := recorder.New(cfg, nil, nil)
+			if err == nil {
+				t.Fatalf("recorder.New accepted low-order escrow key %s", tc.name)
+			}
+			if !strings.Contains(err.Error(), "low-order X25519 public key") {
+				t.Fatalf("unexpected error: %v", err)
+			}
+		})
+	}
+}
+
 func TestRecorder_CloseIdempotent(t *testing.T) {
 	dir := t.TempDir()
 	cfg := recorder.Config{

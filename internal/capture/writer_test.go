@@ -9,6 +9,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -19,6 +20,7 @@ import (
 
 	"github.com/luckyPipewrench/pipelock/internal/capture"
 	"github.com/luckyPipewrench/pipelock/internal/recorder"
+	"github.com/luckyPipewrench/pipelock/internal/signing"
 )
 
 const (
@@ -369,6 +371,26 @@ func TestWriterRecordsURLVerdictWithEscrow(t *testing.T) {
 
 	if string(plaintext) != testURLVerdict {
 		t.Errorf("decrypted payload: got %q, want %q", string(plaintext), testURLVerdict)
+	}
+}
+
+func TestWriterRejectsLowOrderEscrowKey(t *testing.T) {
+	var zeroKey [32]byte
+	_, err := capture.NewWriter(capture.WriterConfig{
+		RecorderConfig: recorder.Config{
+			Enabled:            true,
+			Dir:                t.TempDir(),
+			CheckpointInterval: 1000,
+		},
+		EscrowPublicKey: &zeroKey,
+		BuildVersion:    testVersion,
+		BuildSHA:        testSHA,
+	})
+	if err == nil {
+		t.Fatal("expected NewWriter to reject all-zero low-order escrow key")
+	}
+	if !errors.Is(err, signing.ErrLowOrderX25519PublicKey) {
+		t.Fatalf("unexpected error: %v", err)
 	}
 }
 
