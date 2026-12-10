@@ -1707,7 +1707,7 @@ Observing is not exempting. The pattern still runs on every normalization pass a
 
 Two limits worth knowing before you reach for it. A page often trips more than one pattern, so a real document may need several entries or may also need `suppress` for a configured (non-core) pattern, and you will discover that one refusal at a time. And the expiry is re-checked when the response is scanned, not only when the config loads, so a long-running proxy stops observing at the end of the `expires` date (UTC); the entry covers that whole day.
 
-**MCP response trust classes:** MCP response scanning defaults to `untrusted`, which blocks response-injection findings even if the generic `response_scanning.action` is `warn`. This protects web-relay servers such as fetch/search/scraping tools. A trust class can tighten the enclosing `response_scanning.action`, but it cannot weaken it. To allow a reasoning-model MCP server to answer security-analysis questions that quote canonical jailbreak strings, set the enclosing action to `warn` and opt in by server name:
+**MCP response trust classes:** An unnamed MCP server uses the `untrusted` response action of `block` even when `response_scanning.action: warn` is set. This protects web-relay servers such as fetch/search/scraping tools. A trust class can tighten the enclosing `response_scanning.action`, but it cannot weaken it. To allow a reasoning-model MCP server to answer security-analysis questions that quote canonical jailbreak strings, set the enclosing action to `warn` and opt in by server name:
 
 ```yaml
 response_scanning:
@@ -1717,7 +1717,9 @@ response_scanning:
       trust: "reasoning"
 ```
 
-`reasoning` maps to `warn`; `untrusted` maps to `block`. Pipelock applies the stricter of that mapping and `response_scanning.action`, so `block`, `ask`, and `strip` still apply to a reasoning server. Unknown trust values fail config validation, duplicate server entries fail validation, and entries are surfaced as warnings when `response_scanning.enabled` is false. The trust decision applies to MCP stdio, stdio-to-HTTP, reverse Streamable HTTP/SSE, and WebSocket surfaces because they share the MCP response scan gate. Block logs and JSON-RPC errors name the server, matched pattern, and trust class so operators can see whether a server needs an explicit trust-class review.
+`reasoning` maps to `warn`; `untrusted` maps to `block`. Pipelock applies the stricter of that mapping and `response_scanning.action`, so `block`, `ask`, and `strip` still apply to a reasoning server. Unknown trust values fail config validation, duplicate server entries fail validation, and entries are surfaced as warnings when `response_scanning.enabled` is false. The trust decision applies to MCP stdio, stdio-to-HTTP, reverse Streamable HTTP/SSE, and WebSocket surfaces because they share the MCP response scan gate. Operator logs name the server, matched pattern, and trust class. JSON-RPC errors report the finding type.
+
+For built-in wording checks on tool results, set `action: warn` or `enabled: false` under [`prompt_injection_detection`](#prompt-injection-wording-detection). The MCP proxy startup line shows the effective settings, for example `response=block (dlp/trust), wording=warn`. An unnamed server still blocks inbound DLP findings when wording checks warn or are off.
 
 Response trust does not make a server trusted for taint propagation. If a reasoning server is also an operator-trusted source whose responses should not raise source-based taint, add the same `--server-name` value (or the registered `mcp_identities` name) under `taint.trusted_mcp_servers`. Independent findings such as DLP and tool poisoning can still raise hostile taint.
 

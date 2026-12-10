@@ -132,15 +132,14 @@ unnamed because it has neither, the entry is inert - it suppresses nothing. Part
 The startup line shows the response action and the built-in wording setting
 for tool results, for example `response=block (dlp/trust), wording=warn`.
 An unnamed server can forward wording warnings while its untrusted response
-action still blocks DLP findings. The same wording setting applies to named
-and unnamed servers. If the result surface selects an external checker, the
-startup line also shows that checker's mode.
+action still blocks DLP findings. Set `action: warn` or `enabled: false` under
+[`prompt_injection_detection`](../configuration.md#prompt-injection-wording-detection)
+to warn on built-in wording matches or turn those checks off.
 
 MCP response block entries in the audit log list the matching pattern names
-and include `match_view` when DLP matched a normalized or decoded view. Use
-`prompt_injection_detection.surfaces.mcp_tool_result.mode` to set tool-result
-wording detection to `warn` or `off`. Inbound MCP DLP findings have no operator
-suppression. Use `pipelock explain mcp-response` to see the match details.
+and include `match_view` when DLP matched a normalized or decoded view. Inbound
+MCP DLP findings have no operator suppression. Use `pipelock explain mcp-response`
+to see the match details.
 
 ## 4. Get the exact entry: `pipelock explain mcp-response`
 

@@ -31,6 +31,7 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/metrics"
 	"github.com/luckyPipewrench/pipelock/internal/receipt"
 	"github.com/luckyPipewrench/pipelock/internal/recorder"
+	"github.com/luckyPipewrench/pipelock/internal/scanner"
 	plsentry "github.com/luckyPipewrench/pipelock/internal/sentry"
 	"github.com/luckyPipewrench/pipelock/internal/signing"
 	"github.com/luckyPipewrench/pipelock/internal/testport"
@@ -1239,7 +1240,7 @@ func TestMcpProxyCmd_ReportsEffectiveWordingMode(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			path := filepath.Join(t.TempDir(), "pipelock.yaml")
-			if err := os.WriteFile(path, []byte("mode: balanced\nprompt_injection_detection:\n"+tc.settings), 0o600); err != nil {
+			if err := os.WriteFile(path, []byte("mode: balanced\nresponse_scanning: {action: warn}\nprompt_injection_detection:\n"+tc.settings), 0o600); err != nil {
 				t.Fatal(err)
 			}
 			out, stderr, err := runMCPProxyCommand(t, path)
@@ -1254,6 +1255,34 @@ func TestMcpProxyCmd_ReportsEffectiveWordingMode(t *testing.T) {
 				t.Errorf("startup output missing %q:\n%s", want, stderr)
 			}
 		})
+	}
+}
+
+func TestFormatMCPResponseLogFields_ReportsBuiltInWordingMode(t *testing.T) {
+	cfg, err := config.LoadBytes([]byte(`
+prompt_injection_detection:
+  checkers:
+    local:
+      type: protocol
+      endpoint: http://127.0.0.1:9000/check
+      allow_loopback_http: true
+      revision: {checker: c/v1, model: m/v1, adapter: a/v1}
+      timeout_ms: 1000
+      max_request_bytes: 65536
+      max_response_bytes: 4096
+  surfaces:
+    mcp_tool_result: {checker: local, mode: block}
+`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	sc, err := scanner.New(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := "response=block (dlp/trust), wording=off, trust=untrusted, server=(unnamed)"
+	if got := formatMCPResponseLogFields(mcp.MCPProxyOpts{Scanner: sc}); got != want {
+		t.Errorf("startup fields = %q, want %q", got, want)
 	}
 }
 

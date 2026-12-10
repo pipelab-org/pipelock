@@ -1961,7 +1961,7 @@ func responseFindingRemediation(verdict jsonrpc.ScanVerdict) string {
 	case len(verdict.TaintFindingKinds) > 0 && !session.OnlyWordingFindings(ResponseTaintFindingKinds(verdict)):
 		return "Use pipelock explain mcp-response with the matching request context to inspect this finding."
 	default:
-		return "For wording findings, use prompt_injection_detection.surfaces.mcp_tool_result.mode (warn or off). Run pipelock explain mcp-response for the matched patterns and any per-server controls."
+		return "For wording findings, use prompt_injection_detection (action: warn or enabled: false). Run pipelock explain mcp-response for the matched patterns and any per-server controls."
 	}
 }
 

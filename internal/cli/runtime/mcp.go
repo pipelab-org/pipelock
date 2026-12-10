@@ -325,12 +325,7 @@ func formatMCPResponseLogFields(opts mcp.MCPProxyOpts) string {
 	if wording == config.ActionAllow {
 		wording = config.InjectionModeOff
 	}
-	fields := fmt.Sprintf("response=%s (dlp/trust), wording=%s, trust=%s, server=%s", action, wording, trust, server)
-	resultPolicy := opts.Scanner.InjectionPolicy().For(config.InjectionSurfaceMCPToolResult)
-	if resultPolicy.Checker != config.InjectionCheckerBasic && resultPolicy.Mode != config.InjectionModeOff {
-		fields += fmt.Sprintf(", result_checker=%s (%s)", resultPolicy.Checker, resultPolicy.Mode)
-	}
-	return fields
+	return fmt.Sprintf("response=%s (dlp/trust), wording=%s, trust=%s, server=%s", action, wording, trust, server)
 }
 
 func mcpReceiptParityOpts(
