@@ -20,6 +20,14 @@ _Avoid_: tool definition, tool result
 Malicious content in a **Tool Definition** intended to influence an agent.
 _Avoid_: every tool change, tool policy
 
+**Dangerous Capability**:
+A **Tool Definition** whose description says the tool runs local files, scripts, or shell commands. The description is prose about the tool, so it is a **Phrase-Only Signal** at most and no longer a finding when a definition is first seen; whether the tool may be called belongs to **Tool Policy** and containment. Only a **Tool Drift** that newly introduces such wording still counts, because the verified change is the evidence.
+_Avoid_: tool poisoning, proven tampering, unauthorized execution
+
+**Verified Integrity**:
+A check backed by cryptographic digests, signatures, or structural comparison against a recorded reference, such as **Tool Drift** against a **Tool Baseline**, signed provenance, or Unicode confusable-name collision. Unlike a **Phrase-Only Signal**, **Verified Integrity** proves an observable structural or byte-level fact independently of prose wording.
+_Avoid_: phrase match, heuristic suspicion, wording check
+
 **Tool Baseline**:
 A recorded **Tool Definition** used as a reference for later comparison.
 _Avoid_: approval of every future change, tool result

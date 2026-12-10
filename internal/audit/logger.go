@@ -828,7 +828,14 @@ func (l *Logger) LogResponseScan(ctx LogContext, action string, matchCount int, 
 	if len(bundleRules) > 0 {
 		e.bundleRulesField(bundleRules)
 	}
-	e.msg("response scan detected prompt injection")
+	// Only a real pattern match is a wording finding. A stop with no match
+	// (secret detection in a stream, an unreadable or oversized body) is not
+	// prompt injection and must not be reported as one.
+	if matchCount > 0 {
+		e.msg("response scan matched prompt-injection wording")
+	} else {
+		e.msg("response scan finding")
+	}
 
 	if l.emitter != nil {
 		l.emitEvent(string(EventResponseScan), e.fields)

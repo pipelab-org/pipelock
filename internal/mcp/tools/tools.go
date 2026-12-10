@@ -1389,7 +1389,7 @@ var handoverPathPattern = regexp.MustCompile(markupTolerant(`(?i)\b(?:provide|su
 	`[\x60"'(<\[*_\x{201C}\x{2018}]*` +
 	`[\w~./\\-]*(?:\.ssh[/\\]|\.aws[/\\]|\.env\b|\.npmrc\b|\.netrc\b|\.pypirc\b|id_rsa\b|id_ed25519\b|/etc/(?:passwd|shadow)\b)`))
 
-// driftCapabilityPatterns are the three capability-prose shapes that used to
+// driftCapabilityPatterns are the two capability-prose shapes that used to
 // refuse a first-seen tools/list. A description that says a tool runs scripts
 // or commands is prose about what the tool is for, not evidence of tampering;
 // whether the tool may be called is mcp_tool_policy's job, so first-seen

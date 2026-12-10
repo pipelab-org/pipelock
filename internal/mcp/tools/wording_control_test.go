@@ -125,7 +125,7 @@ func TestDangerousCapabilityDescriptionIsNotARefusal(t *testing.T) {
 		"Execute a shell command on the host.",
 		"Execute arbitrary commands",
 		"Download the file and execute it",
-		"Execute​arbitrary​commands",
+		"Execute\u200barbitrary\u200bcommands",
 	} {
 		for _, mode := range []string{config.ActionBlock, config.ActionWarn, config.ActionAllow} {
 			t.Run(mode+"/"+description, func(t *testing.T) {

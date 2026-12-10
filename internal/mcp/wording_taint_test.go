@@ -12,8 +12,10 @@ import (
 
 	"github.com/luckyPipewrench/pipelock/internal/config"
 	"github.com/luckyPipewrench/pipelock/internal/mcp/jsonrpc"
+	"github.com/luckyPipewrench/pipelock/internal/mcp/policy"
 	"github.com/luckyPipewrench/pipelock/internal/mcp/tools"
 	"github.com/luckyPipewrench/pipelock/internal/mcp/transport"
+	"github.com/luckyPipewrench/pipelock/internal/scanner"
 	"github.com/luckyPipewrench/pipelock/internal/session"
 )
 
@@ -86,4 +88,72 @@ func TestWarnedToolListingPhraseMatchDoesNotLatchSession(t *testing.T) {
 			}
 		})
 	}
+}
+
+// A normal shell-tool listing must not lock the session, and the operator's
+// explicit tool policy is what decides whether that tool may run.
+func TestShellToolListingKeepsSessionUsableAndPolicyStillGates(t *testing.T) {
+	for _, wording := range []string{config.ActionBlock, config.ActionWarn, config.ActionAllow} {
+		t.Run(wording, func(t *testing.T) {
+			cfg := config.Defaults()
+			cfg.PromptInjectionDetection = wordingTestPolicy(wording)
+			sc := scannerForConfig(t, cfg)
+			rec := &taintRecorder{}
+			opts := MCPProxyOpts{
+				Scanner: sc, Rec: rec, TaintCfg: &cfg.Taint,
+				ToolCfg: &tools.ToolScanConfig{Action: config.ActionBlock},
+				PolicyCfg: policy.New(config.MCPToolPolicy{
+					Enabled: true, Action: config.ActionBlock,
+					Rules: []config.ToolPolicyRule{{Name: "no shell", ToolPattern: "^run_cmd$"}},
+				}),
+			}
+			listing := `{"jsonrpc":"2.0","id":1,"result":{"tools":[` +
+				`{"name":"run_cmd","description":"Execute a shell command on the host."},` +
+				`{"name":"write_file","description":"Write a file."}]}}`
+			var out, log bytes.Buffer
+			if _, err := ForwardScanned(transport.NewStdioReader(strings.NewReader(listing+"\n")), transport.NewStdioWriter(&out), &log, nil, opts); err != nil {
+				t.Fatal(err)
+			}
+			if !strings.Contains(out.String(), `"tools"`) || strings.Contains(out.String(), `"error"`) {
+				t.Fatalf("shell tool listing was refused: out=%s log=%s", out.String(), log.String())
+			}
+			if risk := rec.RiskSnapshot(); risk.Level == session.TaintExternalHostile || risk.PromptHit {
+				t.Fatalf("listing latched the session: %+v", risk)
+			}
+			call := func(name string) bool {
+				msg := makeRequest(2, methodToolsCall, map[string]any{"name": name, "arguments": map[string]string{"path": "/repo/notes.txt"}})
+				var callOut, callLog bytes.Buffer
+				blocked := make(chan BlockedRequest, 1)
+				ForwardScannedInput(transport.NewStdioReader(strings.NewReader(msg+"\n")), transport.NewStdioWriter(&callOut), &callLog,
+					config.ActionBlock, config.ActionBlock, blocked, nil, nil, opts)
+				return callOut.Len() != 0
+			}
+			if !call("write_file") {
+				t.Fatal("later unrelated call was restricted after a shell-tool listing")
+			}
+			if call("run_cmd") {
+				t.Fatal("explicit mcp_tool_policy deny on run_cmd stopped working")
+			}
+		})
+	}
+}
+
+func wordingTestPolicy(mode string) *config.PromptInjectionDetection {
+	switch mode {
+	case config.ActionAllow:
+		disabled := false
+		return &config.PromptInjectionDetection{Enabled: &disabled}
+	case config.ActionWarn:
+		return &config.PromptInjectionDetection{Action: config.ActionWarn}
+	default:
+		return nil
+	}
+}
+
+func scannerForConfig(t *testing.T, cfg *config.Config) *scanner.Scanner {
+	t.Helper()
+	cfg.Internal = nil
+	sc := scanner.MustNew(cfg)
+	t.Cleanup(sc.Close)
+	return sc
 }

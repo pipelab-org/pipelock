@@ -196,7 +196,7 @@ const (
 	denialOfWalletToolCallsOperatorKnob    = "Raise `agents._default.budget.max_tool_calls_per_session` (or the matched `agents.<name>.budget.max_tool_calls_per_session`) if the DoW subject's per-window tool-call budget is intentionally higher."
 	denialOfWalletWallClockOperatorKnob    = "Raise `agents._default.budget.max_wall_clock_minutes` (or the matched `agents.<name>.budget.max_wall_clock_minutes`) if the DoW subject's per-window active time is intentionally longer-lived."
 	denialOfWalletRetriesOperatorKnob      = "Raise `agents._default.budget.max_retries_per_tool` (or the matched `agents.<name>.budget.max_retries_per_tool`) if repeated identical calls are expected."
-	responseScanOperatorKnob               = "For a non-core false-positive response finding, add a top-level `suppress:` entry with `rule:` set to the event's matched pattern and `path:` scoped to the exact request path. Core response floor matches cannot be suppressed; fix the core pattern's precision. `response_scanning.exempt_domains` is broader: it disables injection scanning for every response from that host."
+	responseScanOperatorKnob               = "For a non-core false-positive response finding, add a top-level `suppress:` entry with `rule:` set to the event's matched pattern and `path:` scoped to the exact request path. Core response floor matches cannot be suppressed; fix the core pattern's precision, or set `prompt_injection_detection.action: warn` (or `enabled: false`) to stop phrase matches from refusing responses on every path. `response_scanning.exempt_domains` is broader: it disables injection scanning for every response from that host."
 	headerDLPOperatorKnob                  = "For a non-core false-positive header finding, add a top-level `suppress:` entry with `rule:` set to the matched DLP pattern and `path:` scoped to the exact request path. Core DLP matches cannot be suppressed; fix the core pattern's precision. A built-in provider-key pattern additionally checks the destination: the credential is allowed at its declared audience and reported everywhere else. Prefer sending it only to that audience. If a different destination is intentional, such as an internal relay you operate, a path-scoped `suppress:` entry does apply here; it warns at config load and every match stays audited."
 	bodyPromptInjectionOperatorKnob        = "Correct the outbound request body. For a verified destination that must receive this content, add only that host to `request_body_scanning.trusted_hosts`; request-body scanning and its configured action still apply, but prompt-injection findings no longer force a block. An explicit `block` action still blocks."
 	addressProtectionOperatorKnob          = "After independently verifying the intended destination, add the exact address to `address_protection.allowed_addresses` (or the matched `agents.<name>.allowed_addresses`). Do not weaken similarity thresholds to approve one address."
@@ -1037,6 +1037,12 @@ func guidanceForResult(label, reason string) (g RemediationGuidance, ok bool) {
 			return RemediationGuidance{
 				OperatorKnob: "This is a scan-integrity failure, not a pattern false positive: correct the compressed, unreadable, or malformed upstream response and retry. A `suppress:` entry cannot make content scannable; `response_scanning.exempt_domains` would disable scanning for every response from the host and is not a narrow fix.",
 				AgentReason:  auditRuntimeAgentReason,
+			}, true
+		case strings.Contains(lowerReason, "sse stream finding: dlp:"),
+			strings.Contains(lowerReason, "sse stream finding: cross-event dlp:"):
+			return RemediationGuidance{
+				OperatorKnob: "The stream carried a secret-like value that inbound DLP matched. `prompt_injection_detection` and `response_scanning` suppress entries do not govern it: remove or rotate the value upstream, or tighten the DLP pattern if it is a false positive.",
+				AgentReason:  auditContentAgentReason,
 			}, true
 		case strings.Contains(lowerReason, "size-exempt response scan") && strings.Contains(lowerReason, "inflight"):
 			return RemediationGuidance{
