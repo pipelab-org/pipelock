@@ -131,7 +131,7 @@ enabled and MCP input scanning. With --config, respects all settings from
 the provided file.
 
 By default, always exits 0 and writes structured JSON with permissionDecision.
-With --exit-code, exits 0 for allow and 2 for deny (reason on stderr).`,
+With --exit-code, exits 0 for allow and 2 for deny. Warnings and denial reasons go to stderr.`,
 		SilenceUsage:  true,
 		SilenceErrors: true,
 		Args:          cobra.NoArgs,
@@ -250,8 +250,9 @@ func runClaudeHook(cmd *cobra.Command, configFile string, exitCodeMode bool) (re
 	// scan every tool_input string gets on the generic path; they must not
 	// lose it. Deny from either wins.
 	if decision.Outcome != decide.Deny && claudePathRoutedTools[payload.ToolName] {
-		decision = decide.Decide(cmd.Context(), cfg, sc, pc, claudeGenericAction(payload))
-		logIncompleteCheck(cmd, decision)
+		generic := decide.Decide(cmd.Context(), cfg, sc, pc, claudeGenericAction(payload))
+		logIncompleteCheck(cmd, generic)
+		decision = mergeClaudeDecisions(decision, generic)
 	}
 
 	// Map outcome.
@@ -262,6 +263,25 @@ func runClaudeHook(cmd *cobra.Command, configFile string, exitCodeMode bool) (re
 	}
 
 	return claudeResult(cmd, exitCodeMode, payload.HookEventName, perm, reason)
+}
+
+// mergeClaudeDecisions combines the path decision with the generic content
+// scan for a path-routed tool. A deny from the generic scan wins. Otherwise the
+// call is allowed and keeps every warning either decision produced, so a
+// silent generic allow cannot erase a path warning.
+func mergeClaudeDecisions(path, generic decide.Decision) decide.Decision {
+	if generic.Outcome == decide.Deny {
+		return generic
+	}
+	switch {
+	case path.UserMessage == "" || path.UserMessage == generic.UserMessage:
+		return generic
+	case generic.UserMessage == "":
+		generic.UserMessage = path.UserMessage
+	default:
+		generic.UserMessage = path.UserMessage + "\n" + generic.UserMessage
+	}
+	return generic
 }
 
 // logIncompleteCheck writes the incomplete tool policy check line, if any,
@@ -275,10 +295,10 @@ func logIncompleteCheck(cmd *cobra.Command, d decide.Decision) {
 // claudeResult writes the response (JSON or exit code) based on mode.
 func claudeResult(cmd *cobra.Command, exitCodeMode bool, hookEventName, permission, reason string) error {
 	if exitCodeMode {
+		if reason != "" {
+			_, _ = fmt.Fprintln(cmd.ErrOrStderr(), reason)
+		}
 		if permission == decisionDeny {
-			if reason != "" {
-				_, _ = fmt.Fprintln(cmd.ErrOrStderr(), reason)
-			}
 			return cliutil.ExitCodeError(2, errors.New("action denied"))
 		}
 		return nil

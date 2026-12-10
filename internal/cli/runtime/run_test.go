@@ -1529,7 +1529,7 @@ logging:
 		if strings.Contains(string(body), "trust=untrusted") {
 			t.Fatalf("reasoning MCP listener response was blocked as untrusted\nbody=%s\nstderr=%s", body, stderr.String())
 		}
-		if !strings.Contains(stderr.String(), "server=codex trust=reasoning action=warn") {
+		if !strings.Contains(stderr.String(), "server=codex ") || !strings.Contains(stderr.String(), "trust=reasoning action=warn") {
 			t.Fatalf("expected reasoning warning log, got:\n%s", stderr.String())
 		}
 

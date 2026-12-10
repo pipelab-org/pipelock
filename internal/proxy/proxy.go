@@ -3961,7 +3961,14 @@ func (p *Proxy) recordSessionActivityWithUserAgent(opts sessionActivityOptions) 
 			// treating resolver instability as a threat cascade can push
 			// otherwise benign sessions into airlock lockdown.
 		} else if opts.ObserveOnly {
-			_ = recordScopedAdaptiveSignal(sess, scope, session.SignalWarning, ep)
+			// A warning the current level will upgrade to a block is a refusal:
+			// record the zero-point enforcement signal so it still resets the
+			// clean-request streak. A delivered warning stays neutral.
+			sig := session.SignalWarning
+			if !result.IsEntropyOnly() && decide.UpgradeAction(config.ActionWarn, sess.EffectiveEscalationLevel(scope), &adaptiveCfg) == config.ActionBlock {
+				sig = session.SignalZeroPointEnforcement
+			}
+			_ = recordScopedAdaptiveSignal(sess, scope, sig, ep)
 		} else if result.IsConfigMismatch() {
 			// Bounded signal: config-mismatch blocks (SSRF on an
 			// allowlisted domain) are not real attacks, but repeated

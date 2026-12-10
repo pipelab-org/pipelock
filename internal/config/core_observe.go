@@ -25,7 +25,7 @@ func MatchCoreObserveException(entries []CoreObserveException, host, patternName
 		return CoreObserveException{}, false
 	}
 	// Only a real core pattern can be observed. A configured (non-core)
-	// pattern already has response_scanning.suppress and action, so accepting
+	// pattern already has top-level suppress and action, so accepting
 	// one here would silently widen this valve beyond the floor it exists for.
 	if !IsCoreResponsePatternName(patternName) {
 		return CoreObserveException{}, false

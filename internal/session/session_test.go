@@ -11,9 +11,8 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/session"
 )
 
-// allSignals enumerates every SignalType so tests catch missing entries in
-// SignalPoints when new signals are added.
-var allSignals = []session.SignalType{
+// scoredSignals lists the signals that add points and participate in enforcement.
+var scoredSignals = []session.SignalType{
 	session.SignalBlock,
 	session.SignalNearMiss,
 	session.SignalBlockLowSeverity,
@@ -36,6 +35,8 @@ func TestClassifiedDenialSignal(t *testing.T) {
 		session.SignalBlockLowSeverity:           true,
 		session.SignalBlockMediumSeverity:        true,
 		session.SignalNearMiss:                   false,
+		session.SignalWarning:                    false,
+		session.SignalZeroPointEnforcement:       false,
 		session.SignalDomainAnomaly:              false,
 		session.SignalEntropyBudget:              false,
 		session.SignalFragmentDLP:                false,
@@ -46,16 +47,16 @@ func TestClassifiedDenialSignal(t *testing.T) {
 		session.SignalIPDomainAnomalyCooperative: false,
 		session.SignalCrossAgentContamination:    false,
 	}
-	for _, sig := range allSignals {
+	for sig, classified := range want {
 		got := session.ClassifiedDenialSignal(sig)
-		if got != want[sig] {
-			t.Errorf("ClassifiedDenialSignal(%v) = %v, want %v", sig, got, want[sig])
+		if got != classified {
+			t.Errorf("ClassifiedDenialSignal(%v) = %v, want %v", sig, got, classified)
 		}
 	}
 }
 
 func TestSignalPoints_AllSignalsPresent(t *testing.T) {
-	for _, sig := range allSignals {
+	for _, sig := range scoredSignals {
 		points, ok := session.SignalPoints[sig]
 		if !ok {
 			t.Errorf("SignalPoints missing entry for SignalType(%d)", int(sig))
@@ -73,6 +74,8 @@ func TestSignalPoints_Values(t *testing.T) {
 		want  float64
 		label string
 	}{
+		{session.SignalWarning, 0, "SignalWarning"},
+		{session.SignalZeroPointEnforcement, 0, "SignalZeroPointEnforcement"},
 		{session.SignalBlock, 3.0, "SignalBlock"},
 		{session.SignalNearMiss, 1.0, "SignalNearMiss"},
 		{session.SignalDomainAnomaly, 2.0, "SignalDomainAnomaly"},

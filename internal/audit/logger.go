@@ -328,6 +328,8 @@ type BlockDetail struct {
 	IssuerIDEvidence string
 	// MatchView names the scanner's inspected view without any matched bytes.
 	MatchView string
+	// RemediationHint overrides generic scanner guidance for a specific path.
+	RemediationHint string
 }
 
 // Class string constants kept in lockstep with internal/scanner ResultClass.
@@ -380,6 +382,10 @@ func (l *Logger) LogBlockedDetail(ctx LogContext, scanner, reason string, detail
 	// audit stream. See contentScanners for the eligible sources.
 	loggedURL, loggedTarget, loggedResource := redactedContentFields(ctx, scanner)
 
+	hint := detail.RemediationHint
+	if hint == "" {
+		hint = scannerpkg.OperatorHintForResult(scanner, reason)
+	}
 	e := newLogEntry(l.zl.Warn(), EventBlocked).
 		str("method", ctx.method).
 		optStr("url", loggedURL).
@@ -397,7 +403,7 @@ func (l *Logger) LogBlockedDetail(ctx LogContext, scanner, reason string, detail
 		optStr("subject_discriminator", l.subjectDiscriminator(ctx.dowSubjectKey)).
 		optStr("subject_trust", ctx.dowSubjectTrust).
 		optStr("display_label", displayLabel).
-		optStr("remediation_hint", scannerpkg.OperatorHintForResult(scanner, reason)).
+		optStr("remediation_hint", hint).
 		optStr("mitre_technique", technique)
 	if detail.Class != "" {
 		e.optStr("block_class", detail.Class)
@@ -817,7 +823,45 @@ func (l *Logger) LogResponseScan(ctx LogContext, action string, matchCount int, 
 // may be described as prompt injection: a response stopped by an inbound
 // credential finding, or an informational card note, is not.
 func (l *Logger) LogResponseScanFinding(ctx LogContext, action string, matchCount int, wording bool, patternNames []string, bundleRules []BundleRuleHit) {
+	l.logResponseScan(ctx, action, matchCount, responseScanLogDetail{patterns: patternNames, bundleRules: bundleRules, wording: wording})
+}
+
+// MCPResponseScanDetail describes a non-blocking finding on the MCP response path.
+type MCPResponseScanDetail struct {
+	MatchCount int
+	Wording    bool
+	Patterns   []string
+	Reason     string
+	MatchView  string
+}
+
+// LogMCPResponseScan records a non-blocking response finding on the MCP path.
+func (l *Logger) LogMCPResponseScan(ctx LogContext, action string, finding MCPResponseScanDetail) {
+	l.logResponseScan(ctx, action, finding.MatchCount, responseScanLogDetail{
+		patterns: finding.Patterns, reason: finding.Reason, matchView: finding.MatchView, wording: finding.Wording,
+	})
+}
+
+type responseScanLogDetail struct {
+	patterns    []string
+	bundleRules []BundleRuleHit
+	reason      string
+	matchView   string
+	wording     bool
+}
+
+func (l *Logger) logResponseScan(ctx LogContext, action string, matchCount int, detail responseScanLogDetail) {
 	const scanner = scannerpkg.AuditResponseScan
+	message := "response scan finding"
+	var hint string
+	if detail.reason == "" {
+		hint = scannerpkg.OperatorHintForPatterns(scanner, detail.patterns)
+	} else {
+		message = "MCP response scan found content"
+	}
+	if detail.wording {
+		message = "response scan matched prompt-injection wording"
+	}
 	technique := TechniqueForScanner(scanner)
 	loggedURL, loggedTarget, loggedResource := redactedContentFields(ctx, scanner)
 
@@ -834,22 +878,16 @@ func (l *Logger) LogResponseScanFinding(ctx LogContext, action string, matchCoun
 		str("scanner", scanner).
 		str("action", action).
 		intField("match_count", matchCount).
-		strs("patterns", patternNames).
+		strs("patterns", detail.patterns).
+		optStr("reason", detail.reason).
+		optStr("match_view", detail.matchView).
 		str("mitre_technique", technique).
-		optStr("remediation_hint", scannerpkg.OperatorHintForPatterns(scannerpkg.AuditResponseScan, patternNames)).
+		optStr("remediation_hint", hint).
 		agentField(ctx.agent, ctx.agentAuth)
-	if len(bundleRules) > 0 {
-		e.bundleRulesField(bundleRules)
+	if len(detail.bundleRules) > 0 {
+		e.bundleRulesField(detail.bundleRules)
 	}
-	// Only a wording match is a wording finding. A stop with no match (secret
-	// detection in a stream, an unreadable or oversized body) or with only
-	// non-wording matches (an inbound credential) is not prompt injection and
-	// must not be reported as one.
-	if wording {
-		e.msg("response scan matched prompt-injection wording")
-	} else {
-		e.msg("response scan finding")
-	}
+	e.msg(message)
 
 	if l.emitter != nil {
 		l.emitEvent(string(EventResponseScan), e.fields)

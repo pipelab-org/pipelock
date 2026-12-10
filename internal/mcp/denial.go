@@ -18,6 +18,7 @@ type mcpDenialAudit struct {
 	kind    mcpDenialKind
 	pattern string
 	context *audit.LogContext
+	detail  audit.BlockDetail
 }
 
 type mcpDenialScope struct {
@@ -95,7 +96,9 @@ func finishMCPDenial(d *mcpDenial, adapter mcpDenialAdapter) error {
 			ctx = *terminal.audit.context
 		}
 		ctx = ctx.WithMCPRoute(terminal.scope.transport, terminal.scope.direction)
-		terminal.logger.LogMCPBlocked(ctx, spec.label, reason, audit.BlockDetail{Class: spec.class})
+		detail := terminal.audit.detail
+		detail.Class = spec.class
+		terminal.logger.LogMCPBlocked(ctx, spec.label, reason, detail)
 	})
 	reply := d.reply
 	if !d.framed && d.decision.projectReply != nil {
