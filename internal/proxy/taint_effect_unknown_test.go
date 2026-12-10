@@ -105,9 +105,15 @@ func newEffectFixture(t *testing.T, profile string, configure func(*config.Confi
 		cfg.DNS.HostOverrides = map[string][]string{
 			effectBizHost: {"127.0.0.1"}, effectOutsideHost: {"127.0.0.1"}, effectDeniedHost: {"127.0.0.1"},
 		}
-		rule := attackGraphQL(effectBizHost, http.MethodPost, "/graphql")
-		rule.Name = "fixture-forbidden-send"
-		rule.GraphQL.RootFieldPatterns = []string{`^invoiceSend$`}
+		rule := config.RequestPolicyRule{
+			Name: "fixture-forbidden-send", Action: config.ActionBlock,
+			Route: config.RequestPolicyRoute{Hosts: []string{effectBizHost}, Methods: []string{http.MethodPost}, PathPrefixes: []string{"/graphql"}},
+			GraphQL: &config.RequestPolicyGraphQL{
+				OperationTypes:    []string{"mutation"},
+				RootFieldPatterns: []string{`^invoiceSend$`},
+			},
+			Reason: "fixture operation requires an operator",
+		}
 		cfg.RequestPolicy = config.RequestPolicy{
 			Enabled: true, OnParseError: config.ActionBlock, OnOpaqueOperation: config.ActionBlock,
 			Rules: []config.RequestPolicyRule{rule},
