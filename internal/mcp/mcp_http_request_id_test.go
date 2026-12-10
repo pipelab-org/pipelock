@@ -4,8 +4,11 @@
 package mcp
 
 import (
+	"io"
 	"net/http"
+	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/luckyPipewrench/pipelock/internal/blockreason"
@@ -147,5 +150,56 @@ func TestSetRequestCorrelation(t *testing.T) {
 	}
 	if h.Get(blockreason.HeaderRequestID) != id || h.Get(blockreason.HeaderOperator) != "pipelock explain event "+id {
 		t.Errorf("headers = %v", h)
+	}
+}
+
+// A refusal made uniform to hide its cause must stay uniform: it carries no
+// request ID, even with an audit logger attached, because a per-request value
+// would tell a probing client which refusals the proxy decided apart.
+func TestHTTPListenerUniformRefusalOmitsRequestID(t *testing.T) {
+	var calls atomic.Int32
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !isMCPUpstreamRequest(r) {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		calls.Add(1)
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = io.WriteString(w, "data: {\"jsonrpc\":\"2.0\",\"id\":9,\"result\":{}}\n\n")
+	}))
+	t.Cleanup(upstream.Close)
+
+	logger, events := newListenerEventLogger(t)
+	rec := &listenerDiagnosisRecorder{level: 1}
+	cfg := adaptiveCfgEnabled()
+	blockAll := true
+	cfg.Levels.Elevated.BlockAll = &blockAll
+	baseURL, _ := startListenerProxyWithOpts(t, upstream.URL, MCPProxyOpts{
+		Scanner: testScannerForHTTP(t), Store: &singleRecorderStore{rec: rec}, AdaptiveCfg: cfg,
+		InputCfg: newHTTPInputCfg(config.ActionBlock), AuditLogger: logger,
+	})
+
+	req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, baseURL+"/",
+		strings.NewReader(`{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"echo","arguments":{"text":"ordinary"}}}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "application/json, text/event-stream")
+	req.Header.Set("Mcp-Session-Id", "lockdown-session")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode != http.StatusForbidden || calls.Load() != 0 {
+		t.Fatalf("lockdown did not refuse locally: status=%d upstream calls=%d", resp.StatusCode, calls.Load())
+	}
+	if id, operator := requestCorrelation(resp.Header); id != "" || operator != "" {
+		t.Errorf("a uniform refusal carries a per-request handle: id=%q operator=%q", id, operator)
+	}
+	// The refusal is still recorded; only the response stays uniform.
+	if !strings.Contains(events.String(), `"event":"blocked"`) {
+		t.Errorf("the uniform refusal left no audit record: %s", events.String())
 	}
 }
