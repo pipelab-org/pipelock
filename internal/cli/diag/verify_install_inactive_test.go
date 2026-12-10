@@ -52,6 +52,13 @@ func TestCheckScanningInjection_ObservedNotBlockedIsInactive(t *testing.T) {
 			wantReason: "response_scanning.action is warn",
 		},
 		{
+			name: "global wording warn",
+			edit: func(c *config.Config) {
+				c.PromptInjectionDetection = &config.PromptInjectionDetection{Action: config.ActionWarn}
+			},
+			wantReason: "prompt_injection_detection.action is warn",
+		},
+		{
 			name: "enforce off",
 			edit: func(c *config.Config) {
 				off := false
@@ -73,6 +80,19 @@ func TestCheckScanningInjection_ObservedNotBlockedIsInactive(t *testing.T) {
 				t.Errorf("evidence reason = %q, want %q", r.Evidence["reason"], tc.wantReason)
 			}
 		})
+	}
+}
+
+func TestCheckScanningInjectionRequiresDetectorEvidence(t *testing.T) {
+	env := testScanEnvWith(t, func(c *config.Config) {
+		off := false
+		c.PromptInjectionDetection = &config.PromptInjectionDetection{Enabled: &off}
+		c.MCPToolPolicy.Rules = []config.ToolPolicyRule{{
+			Name: "block-shell-for-test", ToolPattern: "^bash$", Action: config.ActionBlock,
+		}}
+	})
+	if r := checkScanningInjection(env); r.Status != verifyStatusFail {
+		t.Errorf("policy-only denial reported injection status %s: %s", r.Status, r.Detail)
 	}
 }
 

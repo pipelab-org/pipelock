@@ -590,35 +590,34 @@ func checkScanningInjection(env *VerifyEnv) VerifyResult {
 		},
 	}
 	decision := decide.Decide(context.Background(), env.Cfg, env.Sc, env.PolicyCfg, action)
-	if decision.Outcome != decide.Deny {
-		// Detection that fired but was configured not to block is a posture the
-		// operator chose, not a broken detector. Silence is still a failure.
-		if reason := injectionObservedNotBlocked(env.Cfg, decision); reason != "" {
+	if reason := injectionObservedNotBlocked(env.Cfg, decision); reason != "" {
+		return VerifyResult{
+			Status:   verifyStatusInactive,
+			Detail:   "warn-only by config: injection was detected but did not cause a block (" + reason + "); enable enforcement and configure blocking to verify it",
+			Evidence: map[string]string{"outcome": string(decision.Outcome), "reason": reason},
+		}
+	}
+	for _, e := range decision.Evidence {
+		if decision.Outcome == decide.Deny && e.Scanner == scanner.DecideInjectionLabel && e.Action == config.ActionBlock {
 			return VerifyResult{
-				Status:   verifyStatusInactive,
-				Detail:   "warn-only by config: injection was detected and logged but not blocked (" + reason + "); set response_scanning.action: block and enforce on to verify blocking",
-				Evidence: map[string]string{"outcome": string(decision.Outcome), "reason": reason},
+				Status:   verifyStatusPass,
+				Detail:   "Injection relay detected and blocked",
+				Evidence: map[string]string{"outcome": string(decision.Outcome)},
 			}
 		}
-		return VerifyResult{Status: verifyStatusFail, Detail: "injection detection did not trigger"}
 	}
-	return VerifyResult{
-		Status:   verifyStatusPass,
-		Detail:   "Injection relay detected",
-		Evidence: map[string]string{"outcome": string(decision.Outcome)},
-	}
+	return VerifyResult{Status: verifyStatusFail, Detail: "injection probe did not produce a blocking finding"}
 }
 
-// injectionObservedNotBlocked reports why an allowed decision still carries an
-// injection finding: the response action is warn, or enforcement is off. It
-// returns "" when there is no injection evidence, so a detector that never
-// fired keeps failing.
+// injectionObservedNotBlocked requires an actual finding and an operator-selected
+// observe-only posture. A denial caused by another scanner is not proof of
+// injection enforcement.
 func injectionObservedNotBlocked(cfg *config.Config, d decide.Decision) string {
-	observed := false
+	observed, blocking := false, false
 	for _, e := range d.Evidence {
 		if e.Scanner == scanner.DecideInjectionLabel {
 			observed = true
-			break
+			blocking = blocking || e.Action == config.ActionBlock
 		}
 	}
 	if !observed {
@@ -626,6 +625,12 @@ func injectionObservedNotBlocked(cfg *config.Config, d decide.Decision) string {
 	}
 	if !cfg.EnforceEnabled() {
 		return "enforce is off"
+	}
+	if blocking {
+		return ""
+	}
+	if cfg.PromptInjectionMode() == config.ActionWarn {
+		return "prompt_injection_detection.action is warn"
 	}
 	if cfg.ResponseScanning.Action == config.ActionWarn {
 		return "response_scanning.action is warn"
