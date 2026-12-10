@@ -77,9 +77,7 @@ func ResponseTaintFindingKinds(verdict jsonrpc.ScanVerdict) []session.HostileFin
 		if len(finding.Matches) > 0 {
 			kinds = append(kinds, session.FindingWording)
 		}
-		if len(finding.ToolPoison) > 0 {
-			kinds = append(kinds, session.FindingToolPoisoning)
-		}
+		kinds = append(kinds, toolPoisonFindingKinds(finding.ToolPoison)...)
 		if len(finding.Matches) == 0 && len(finding.ToolPoison) == 0 && len(verdict.TaintFindingKinds) == 0 {
 			kinds = append(kinds, session.FindingUnattributed)
 		}
@@ -122,6 +120,23 @@ func taintFindingLabels(kinds []session.HostileFindingKind) []string {
 	return labels
 }
 
+// toolPoisonFindingKinds attributes tool-poison findings to their real cause.
+// A phrase match, whether in a description, a parameter name or a bundle rule,
+// is wording: suspicion that never proves the server tampered with anything,
+// so it cannot latch hostile taint. Only a structural fact, such as a
+// confusable name collision, keeps the tool-poisoning cause.
+func toolPoisonFindingKinds(names []string) []session.HostileFindingKind {
+	var kinds []session.HostileFindingKind
+	for _, name := range names {
+		if tools.IsPhraseOnlyToolFinding(name) {
+			kinds = append(kinds, session.FindingWording)
+		} else {
+			kinds = append(kinds, session.FindingToolPoisoning)
+		}
+	}
+	return kinds
+}
+
 func toolTaintFindingKinds(result tools.ToolScanResult, poisoned, acknowledged bool) []session.HostileFindingKind {
 	var kinds []session.HostileFindingKind
 	if poisoned {
@@ -129,9 +144,7 @@ func toolTaintFindingKinds(result tools.ToolScanResult, poisoned, acknowledged b
 			if len(finding.Injection) > 0 {
 				kinds = append(kinds, session.FindingWording)
 			}
-			if len(finding.ToolPoison) > 0 {
-				kinds = append(kinds, session.FindingToolPoisoning)
-			}
+			kinds = append(kinds, toolPoisonFindingKinds(finding.ToolPoison)...)
 			if finding.DriftDetected {
 				kinds = append(kinds, session.FindingToolDrift)
 			}

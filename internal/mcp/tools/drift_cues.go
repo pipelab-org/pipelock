@@ -348,5 +348,10 @@ func definitionCues(desc string) map[cueIdentity]bool {
 	for _, name := range append(found, checkSpacedToolPoison(desc, norm, found)...) {
 		cues[cueIdentity{class: DriftCuePoison, value: name}] = true
 	}
+	// Capability prose is no longer a first-seen refusal, but a verified change
+	// that introduces it is still a cue, exactly as before.
+	if hasDriftCapability(norm, normalize.ForToolTextSpaced(desc)) {
+		cues[cueIdentity{class: DriftCuePoison, value: dangerousCapabilityFinding}] = true
+	}
 	return cues
 }
