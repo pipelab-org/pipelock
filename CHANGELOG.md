@@ -30,8 +30,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- MCP tool names match shell words and the `put` verb as whole words, split on `_`, `-`, `.`, `/`, and camelCase. `prune_cache` is not exec, and `compute_metrics` is not publish. `bash`, `run_shell`, `exec_command`, and `shell.run` stay exec, including when `run_shell` is pinned `read`.
-- `pipelock init` writes `logging.output: both` and `logging.file: audit.jsonl` next to the config, so `pipelock explain event` can read a block from a fresh config. It omits an anchor block that has no anchor point, and it omits the default evidence-health and dashboard snapshot blocks, so `flight_recorder.receipt_format: v3` passes `pipelock check` without editing those sections. Evidence health and the dashboard snapshot stay at their defaults.
 - Document how SSH and other non-HTTP egress can be declined: the forward proxy refuses SSH sent directly only when the optional `forward_proxy.sni_require_tls` check is on, and `pipelock sandbox` leaves no direct route out. Includes the sandbox caveats and an opt-in tool-policy warning rule. See [current unsupported paths](docs/security/current-unsupported-paths.md#ssh-and-other-non-http-egress).
 - Verify each admitted replay descriptor once per text DLP scan so later trims skip already-checked views. Large encoded bodies finish sooner; drain still checks the digest of every matched view. ([#2173](https://github.com/pipelab-org/pipelock/pull/2173))
 - Pin the Compose and Kubernetes recipe images to the published v3.8.0 `ghcr.io/pipelab-org` digests, and note in the 3.8 upgrade guide that tool-policy rules also match a bounded reading of shell expansions, and that request scanning reads ZIP and ZIP-based Office text within limits, with TLS interception off in defaults and all 7 presets and PDF text still only raw-byte scanned.
@@ -42,10 +40,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Made the `receipt-load` client request timeout configurable ([#2264](https://github.com/pipelab-org/pipelock/pull/2264)) and classified unlaunchable builds as setup failures ([#2327](https://github.com/pipelab-org/pipelock/pull/2327)).
 
 ### Fixed
-
-- Plain MCP tool-policy refusals and delivered warnings leave the adaptive score and clean-request streak alone. Blocked upstream findings still interrupt recovery, and tool-chain rules and denial-of-wallet budgets still count refused attempts.
-- MCP proxy startup reports the response action and tool-result wording mode. Response blocks identify the finding without putting pattern details in the agent's error. Operator logs and `explain mcp-response` show DLP view labels, such as `whitespace`, without matched bytes. MCP block hints point to controls the proxy uses, and config validation points to top-level `suppress`.
-- `pipelock claude hook --exit-code` prints warnings to stderr while allowing the action.
 
 - Fixed false-positive path entropy blocks for ordinary URL addressing syntax, including Microsoft Graph uploads. ([#2340](https://github.com/pipelab-org/pipelock/pull/2340))
 - Google OAuth access tokens in Bearer Authorization headers no longer trigger DLP findings on the compiled Google coding-client API, telemetry, and user-info routes; other destinations and query/body copies remain scanned.
