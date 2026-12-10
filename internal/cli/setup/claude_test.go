@@ -17,6 +17,7 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/luckyPipewrench/pipelock/internal/cliutil"
+	"github.com/luckyPipewrench/pipelock/internal/decide"
 	"github.com/luckyPipewrench/pipelock/internal/mcp/policy"
 )
 
@@ -2143,5 +2144,24 @@ func TestClaudeHookCmd_RelativePathResolvesAgainstPayloadCwd(t *testing.T) {
 				t.Errorf("%s %s from %s: got %s, want %s", tc.tool, tc.path, tc.cwd, got, tc.want)
 			}
 		})
+	}
+}
+
+func TestMergeClaudeDecisionsKeepsPathWarning(t *testing.T) {
+	warn := decide.Decision{Outcome: decide.Allow, UserMessage: "path warning"}
+	silent := decide.Decision{Outcome: decide.Allow}
+	if got := mergeClaudeDecisions(warn, silent); got.Outcome != decide.Allow || got.UserMessage != "path warning" {
+		t.Fatalf("silent generic allow erased the path warning: %+v", got)
+	}
+	both := mergeClaudeDecisions(warn, decide.Decision{Outcome: decide.Allow, UserMessage: "content warning"})
+	if both.UserMessage != "path warning\ncontent warning" {
+		t.Fatalf("want both warnings, got %q", both.UserMessage)
+	}
+	deny := decide.Decision{Outcome: decide.Deny, UserMessage: "denied"}
+	if got := mergeClaudeDecisions(warn, deny); got.Outcome != decide.Deny || got.UserMessage != "denied" {
+		t.Fatalf("generic deny must win: %+v", got)
+	}
+	if got := mergeClaudeDecisions(silent, silent); got.Outcome != decide.Allow || got.UserMessage != "" {
+		t.Fatalf("two silent allows stay silent: %+v", got)
 	}
 }
