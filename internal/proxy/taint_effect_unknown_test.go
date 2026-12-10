@@ -6,6 +6,7 @@ package proxy
 import (
 	"crypto/tls"
 	"crypto/x509"
+	"errors"
 	"io"
 	"net"
 	"net/http"
@@ -583,5 +584,69 @@ func TestForwardIntentRecordsExposureDuringBodyScan(t *testing.T) {
 	}
 	if intent == nil || intent.SessionTaintLevel != session.TaintExternalUntrusted.String() || intent.TaintDecisionReason != session.TaintHTTPEffectUnknownReason {
 		t.Fatalf("intent receipt does not record the live exposure: %+v", intent)
+	}
+}
+
+// When a candidate body override cannot decide (the body doesn't match, is too
+// large to buffer, or fails mid-read), the balanced effect-unknown path must
+// still forward the original bytes unchanged, or surface the read error rather
+// than send a truncated body.
+func TestForwardBalancedBodyOverrideBufferingFallbacks(t *testing.T) {
+	const limit = 64
+	oversized := taintFormBody + "&note=" + strings.Repeat("x", 2*limit)
+	for _, tc := range []struct {
+		name      string
+		body      func() io.ReadCloser
+		length    int64
+		want      string
+		wantError bool
+	}{
+		{"nonmatching", func() io.ReadCloser { return io.NopCloser(strings.NewReader("grant_type=password&client_id=other")) }, -1, "grant_type=password&client_id=other", false},
+		{"oversized", func() io.ReadCloser { return io.NopCloser(strings.NewReader(oversized)) }, -1, oversized, false},
+		{"partial_read_error", func() io.ReadCloser {
+			return &partialFailReadCloser{prefix: []byte("grant_type=refresh"), err: errors.New("simulated stream reset")}
+		}, -1, "", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p, _, _, _, _ := newTaintInterceptFixture(t, func(cfg *config.Config) {
+				cfg.ForwardProxy.Enabled = true
+				cfg.Taint.Policy = config.ModeBalanced
+				cfg.RequestBodyScanning.Enabled = false
+				cfg.RequestBodyScanning.MaxBodyBytes = limit
+				cfg.Taint.TrustOverrides = []config.TaintTrustOverride{taintFormTestOverride("http")}
+				cfg.DNS.HostOverrides = map[string][]string{"api.vendor.example": {"93.184.216.34"}}
+			})
+			rec := &SessionState{}
+			WithTaintRecorder(rec)(p)
+			taintTransportExposure(t, rec, p.CurrentConfig(), session.TaintExternalUntrusted)
+			var calls int
+			var forwarded []byte
+			var readErr error
+			p.client = &http.Client{Transport: forwardBoundaryRoundTripper(func(r *http.Request) (*http.Response, error) {
+				calls++
+				forwarded, readErr = io.ReadAll(r.Body)
+				if readErr != nil {
+					return nil, readErr
+				}
+				return &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": {"text/plain"}}, Body: io.NopCloser(strings.NewReader("ok")), Request: r}, nil
+			})}
+			req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "http://"+taintFormRoute, tc.body())
+			req.ContentLength = tc.length
+			req.Header.Set("Content-Type", taintFormMediaType)
+			w := httptest.NewRecorder()
+			p.handleForwardHTTP(w, req)
+			if tc.wantError {
+				if w.Code == http.StatusOK {
+					t.Fatalf("partial read forwarded as success: status=%d forwarded=%q", w.Code, forwarded)
+				}
+				if calls > 0 && (readErr == nil || !strings.Contains(readErr.Error(), "simulated stream reset")) {
+					t.Fatalf("upstream read error not preserved: err=%v forwarded=%q", readErr, forwarded)
+				}
+				return
+			}
+			if w.Code != http.StatusOK || calls != 1 || string(forwarded) != tc.want {
+				t.Fatalf("status=%d calls=%d forwarded=%q, want 200 with original bytes", w.Code, calls, forwarded)
+			}
+		})
 	}
 }
