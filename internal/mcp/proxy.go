@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/luckyPipewrench/pipelock/internal/ael"
+	"github.com/luckyPipewrench/pipelock/internal/audit"
 	"github.com/luckyPipewrench/pipelock/internal/capture"
 	"github.com/luckyPipewrench/pipelock/internal/checker"
 	"github.com/luckyPipewrench/pipelock/internal/config"
@@ -1382,7 +1383,13 @@ func ForwardScanned(reader transport.MessageReader, writer transport.MessageWrit
 		for _, match := range verdict.DLPMatches {
 			names = append(names, match.PatternName)
 		}
-		patterns := strings.Join(names, ", ")
+		patterns := responseLogPatternNames(names)
+		views := strings.Join(scanner.TextDLPMatchViews(verdict.DLPMatches), ",")
+		kinds := ResponseTaintFindingKinds(verdict)
+		if scanner.HasInspectionLimit(verdict.DLPMatches) {
+			kinds = session.MergeFindingKinds(kinds, []session.HostileFindingKind{session.FindingInspectionIncomplete})
+		}
+		label := responseFindingLabel(verdict)
 		trustClass := responseScanTrustClass(respScanOpts)
 		serverName := opts.ServerName
 		if serverName == "" {
@@ -1396,8 +1403,8 @@ func ForwardScanned(reader transport.MessageReader, writer transport.MessageWrit
 		}
 		escalationDriven := action != originalAction
 
-		_, _ = fmt.Fprintf(logW, "pipelock: line %d: %s (%s), server=%s trust=%s action=%s\n",
-			lineNum, responseFindingLabel(verdict), patterns, serverName, trustClass, action)
+		_, _ = fmt.Fprintf(logW, "pipelock: line %d: %s (server=%s kinds=%s patterns=%q views=%s trust=%s action=%s)\n",
+			lineNum, label, serverName, strings.Join(taintFindingLabels(kinds), ","), patterns, firstNonEmpty(views, "none"), trustClass, action)
 
 		effectiveAction := action
 		var outbound []byte
@@ -1410,7 +1417,7 @@ func ForwardScanned(reader transport.MessageReader, writer transport.MessageWrit
 			if escalationDriven {
 				outbound = blockSessionDenyResponse(verdict.ID, mcpAdaptiveBlockMessage(rec, adaptiveCfg, "mcp_response_scan", logW))
 			} else {
-				outbound = blockResponseReason(verdict.ID, responseFindingBlockReason(verdict, serverName, firstNonEmptyPattern(names), trustClass))
+				outbound = blockResponseForFinding(verdict)
 			}
 		case config.ActionAsk:
 			if approver == nil {
@@ -1425,7 +1432,7 @@ func ForwardScanned(reader transport.MessageReader, writer transport.MessageWrit
 				}
 				d := approver.Ask(&hitl.Request{
 					URL:      "mcp-response",
-					Reason:   fmt.Sprintf("%s: %s", responseFindingLabel(verdict), strings.Join(names, ", ")),
+					Reason:   fmt.Sprintf("%s: %s", label, strings.Join(names, ", ")),
 					Patterns: names,
 					Preview:  preview,
 				})
@@ -1562,10 +1569,17 @@ func ForwardScanned(reader transport.MessageReader, writer transport.MessageWrit
 				if receiptFailureBlock {
 					denialAudit = mcpOperationalBlockAudit(scanner.AuditReceiptEmission, "mcp_response", mcpReceiptEmissionReason)
 				} else {
-					denialAudit = mcpResponseContentDenialAudit(pattern)
+					reason := label
+					hint := responseFindingRemediation(verdict)
+					if escalationDriven {
+						reason = "adaptive enforcement blocked the MCP response after " + label
+						hint = "Inspect the session's adaptive enforcement state and the MCP response findings."
+					}
+					denialAudit = mcpResponseContentDenialAudit(reason)
+					denialAudit.detail = audit.BlockDetail{Patterns: patterns, MatchView: views, RemediationHint: hint}
 				}
 			case config.ActionStrip, config.ActionWarn:
-				opts.AuditLogger.LogResponseScan(ctx, effectiveAction, len(names), names, nil)
+				opts.AuditLogger.LogMCPResponseScan(ctx.WithScanRoute(opts.Transport, opts.ServerName, ""), effectiveAction, len(names), patterns, label, views)
 			}
 		}
 		if err := writeMCPResponseDisposition(opts, denialAudit, writer, outbound, effectiveAction == config.ActionBlock); err != nil {
@@ -1908,36 +1922,77 @@ func blockResponse(id json.RawMessage) []byte {
 }
 
 func responseFindingLabel(verdict jsonrpc.ScanVerdict) string {
-	if len(verdict.DLPMatches) == 0 {
-		return "prompt injection detected"
-	}
-	if len(verdict.Matches) == 0 {
+	switch {
+	case scanner.HasInspectionLimit(verdict.DLPMatches):
+		return "MCP response inspection incomplete"
+	case scanner.HasEnforcingMatch(verdict.DLPMatches) && len(verdict.Matches) > 0:
+		if len(verdict.TaintFindingKinds) == 0 {
+			return "prompt injection and inbound DLP detected"
+		}
+		return "inbound DLP and other MCP response findings detected"
+	case scanner.HasEnforcingMatch(verdict.DLPMatches) || len(verdict.Matches) == 0 && len(verdict.DLPMatches) > 0:
 		return "inbound DLP detected"
+	case len(verdict.TaintFindingKinds) == 0 || session.OnlyWordingFindings(ResponseTaintFindingKinds(verdict)):
+		return "prompt injection detected"
+	default:
+		return "MCP response security finding"
 	}
-	return "prompt injection and inbound DLP detected"
-}
-
-func responseFindingBlockReason(verdict jsonrpc.ScanVerdict, serverName, pattern, trustClass string) string {
-	if len(verdict.DLPMatches) > 0 {
-		return fmt.Sprintf("MCP response security finding (server=%s pattern=%s trust=%s)", serverName, pattern, trustClass)
-	}
-	return fmt.Sprintf("prompt injection detected in MCP response (server=%s pattern=%s trust=%s)", serverName, pattern, trustClass)
 }
 
 func blockResponseForFinding(verdict jsonrpc.ScanVerdict) []byte {
-	if len(verdict.DLPMatches) > 0 {
+	switch {
+	case scanner.HasInspectionLimit(verdict.DLPMatches):
+		return blockResponseReason(verdict.ID, "MCP response inspection incomplete")
+	case scanner.HasEnforcingMatch(verdict.DLPMatches):
+		return blockResponseReason(verdict.ID, "inbound DLP detected in MCP response")
+	case len(verdict.TaintFindingKinds) == 0 || session.OnlyWordingFindings(ResponseTaintFindingKinds(verdict)):
+		return blockResponse(verdict.ID)
+	default:
 		return blockResponseReason(verdict.ID, "MCP response security finding")
 	}
-	return blockResponse(verdict.ID)
 }
 
-func firstNonEmptyPattern(names []string) string {
-	for _, name := range names {
-		if name != "" {
-			return name
-		}
+func responseFindingRemediation(verdict jsonrpc.ScanVerdict) string {
+	switch {
+	case scanner.HasInspectionLimit(verdict.DLPMatches):
+		return "MCP response inspection did not complete. Simplify the upstream response and use pipelock explain mcp-response to inspect it."
+	case scanner.HasEnforcingMatch(verdict.DLPMatches):
+		return "Inbound MCP DLP has no operator suppression. Remove sensitive data at the source or use pipelock explain mcp-response to diagnose the match."
+	case len(verdict.TaintFindingKinds) > 0 && !session.OnlyWordingFindings(ResponseTaintFindingKinds(verdict)):
+		return "Use pipelock explain mcp-response with the matching request context to inspect this finding."
+	default:
+		return "For wording findings, use prompt_injection_detection.surfaces.mcp_tool_result.mode (warn or off). Run pipelock explain mcp-response for the matched patterns and any per-server controls."
 	}
-	return "unknown"
+}
+
+// responseLogPatternNames deduplicates labels and caps their total size for
+// logs and audit events. Receipts and the approval request use the full list.
+func responseLogPatternNames(names []string) []string {
+	const maxPatternLogBytes = 4096
+	var labels []string
+	seen := make(map[string]struct{})
+	remaining := maxPatternLogBytes
+	omitted := false
+	for _, name := range names {
+		if name == "" {
+			continue
+		}
+		if _, ok := seen[name]; ok {
+			continue
+		}
+		if len(name)+1 > remaining {
+			omitted = true
+			continue
+		}
+		remaining -= len(name) + 1
+		seen[name] = struct{}{}
+		labels = append(labels, name)
+	}
+	sort.Strings(labels)
+	if omitted {
+		labels = append(labels, "…")
+	}
+	return labels
 }
 
 func mcpResponseStatus(line []byte) string {

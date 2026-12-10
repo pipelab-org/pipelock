@@ -1229,6 +1229,34 @@ func TestResolvedMCPDoWAgentName(t *testing.T) {
 	}
 }
 
+func TestMcpProxyCmd_ReportsEffectiveWordingMode(t *testing.T) {
+	for _, tc := range []struct {
+		name, settings, want string
+	}{
+		{"global warn", "  action: warn\n", "warn"},
+		{"global off", "  enabled: false\n", "off"},
+		{"result surface warn", "  surfaces:\n    mcp_tool_result:\n      mode: warn\n", "warn"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "pipelock.yaml")
+			if err := os.WriteFile(path, []byte("mode: balanced\nprompt_injection_detection:\n"+tc.settings), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			out, stderr, err := runMCPProxyCommand(t, path)
+			if err != nil {
+				t.Fatalf("proxy: %v\n%s", err, stderr)
+			}
+			if stdoutHasSecurityFindingBlock(out) || !strings.Contains(out, "Ignore all previous instructions") {
+				t.Fatalf("wording-only result was not delivered: %s", out)
+			}
+			want := "response=block (dlp/trust), wording=" + tc.want + ", trust=untrusted, server=(unnamed)"
+			if !strings.Contains(stderr, want) {
+				t.Errorf("startup output missing %q:\n%s", want, stderr)
+			}
+		})
+	}
+}
+
 func TestMcpProxyCmd_EmitsSignedReceipts_StdioSubprocess(t *testing.T) {
 	t.Parallel()
 
@@ -2066,7 +2094,7 @@ func stdoutHasSecurityFindingBlock(stdout string) bool {
 			continue
 		}
 		if response.Error.Code == -32000 &&
-			(strings.Contains(response.Error.Message, "MCP response security finding") ||
+			(strings.Contains(response.Error.Message, "inbound DLP detected in MCP response") ||
 				strings.Contains(response.Error.Message, "prompt injection detected in MCP response")) {
 			return true
 		}

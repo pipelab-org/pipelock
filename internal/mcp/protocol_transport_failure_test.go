@@ -742,9 +742,6 @@ func TestResponseHelpersHandleMissingState(t *testing.T) {
 	if _, ok := consumeTrackedRequestOutcome(nil, []byte(`1`), MCPProxyOpts{}); !ok {
 		t.Fatal("nil tracker did not preserve untracked response behavior")
 	}
-	if got := firstNonEmptyPattern([]string{"", ""}); got != "unknown" {
-		t.Fatalf("firstNonEmptyPattern = %q", got)
-	}
 	if got := mcpResponseStatus([]byte(`not-json`)); got != "response" {
 		t.Fatalf("mcpResponseStatus = %q", got)
 	}

@@ -131,7 +131,7 @@ enabled and MCP input scanning. With --config, respects all settings from
 the provided file.
 
 By default, always exits 0 and writes structured JSON with permissionDecision.
-With --exit-code, exits 0 for allow and 2 for deny (reason on stderr).`,
+With --exit-code, exits 0 for allow and 2 for deny. Warnings and denial reasons go to stderr.`,
 		SilenceUsage:  true,
 		SilenceErrors: true,
 		Args:          cobra.NoArgs,
@@ -275,10 +275,10 @@ func logIncompleteCheck(cmd *cobra.Command, d decide.Decision) {
 // claudeResult writes the response (JSON or exit code) based on mode.
 func claudeResult(cmd *cobra.Command, exitCodeMode bool, hookEventName, permission, reason string) error {
 	if exitCodeMode {
+		if reason != "" {
+			_, _ = fmt.Fprintln(cmd.ErrOrStderr(), reason)
+		}
 		if permission == decisionDeny {
-			if reason != "" {
-				_, _ = fmt.Fprintln(cmd.ErrOrStderr(), reason)
-			}
 			return cliutil.ExitCodeError(2, errors.New("action denied"))
 		}
 		return nil
