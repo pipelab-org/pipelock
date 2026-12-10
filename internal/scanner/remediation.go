@@ -1342,9 +1342,13 @@ func containsLowerASCII(text, phrase string) bool {
 // isSSEStreamDLPReason reports whether a lowercased SSE stream finding reason
 // came from inbound DLP rather than prompt-injection wording.
 func isSSEStreamDLPReason(lowerReason string) bool {
+	// A2A joins finding fields with "; ". DLP can follow URL and wording fields.
+	if _, bodyReason, ok := strings.Cut(lowerReason, "a2a stream finding: a2a: "); ok &&
+		(strings.HasPrefix(bodyReason, "dlp: ") || strings.Contains(bodyReason, "; dlp: ")) {
+		return true
+	}
 	return strings.Contains(lowerReason, "sse stream finding: dlp:") ||
 		strings.Contains(lowerReason, "sse stream finding: cross-event dlp:") ||
-		strings.Contains(lowerReason, "a2a stream finding: a2a: dlp:") ||
 		strings.Contains(lowerReason, "a2a stream finding: dlp (action=warn):") ||
 		strings.Contains(lowerReason, "a2a stream finding: dlp in sse metadata:") ||
 		strings.Contains(lowerReason, "a2a stream finding: informational json card run (action=warn)") ||

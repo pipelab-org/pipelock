@@ -1458,6 +1458,10 @@ setting is a cap: a surface may lower it but not raise it, so `enabled: false`
 with a surface in `warn` or `block` is rejected with a message naming the
 surface. Unknown surfaces, unknown checkers and unknown keys are rejected.
 
+With `mcp_tool_description.mode: off`, the credential acknowledgment still
+checks whether the bound credential request is present. This validation emits
+no wording finding. An invalid or stale acknowledgment can still refuse the tool.
+
 External selections on request bodies require `request_body_scanning.enabled: true`.
 External selections on MCP input require `mcp_input_scanning.enabled: true`.
 These checks also apply to watch selections, so a configured checker cannot

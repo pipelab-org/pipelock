@@ -567,14 +567,19 @@ func TestOperatorHintForResultResolvesAuditReasons(t *testing.T) {
 func TestA2ASSEStreamRemediationFollowsFinding(t *testing.T) {
 	for _, reason := range []string{
 		"a2a stream finding: a2a: DLP: test-pattern",
+		"a2a stream finding: a2a: 1 URL/SSRF finding(s); DLP: test-pattern",
+		"a2a stream finding: a2a: 1 URL/SSRF finding(s); injection: wording-rule; DLP: test-pattern",
+		"response stream stopped: a2a stream finding: a2a: DLP: test-pattern",
 		"a2a stream finding: dlp (action=warn): test-pattern",
 		"a2a stream finding: dlp in sse metadata: test-pattern",
 		"a2a stream finding: informational JSON card run (action=warn)",
 		"a2a stream finding: cross-event dlp detected: test-pattern",
 	} {
 		t.Run(reason, func(t *testing.T) {
-			if got := OperatorHintForResult(AuditSSEStream, reason); got != sseStreamDLPOperatorKnob {
-				t.Fatalf("want inbound DLP guidance, got %q", got)
+			for _, label := range []string{AuditSSEStream, AuditResponseScan} {
+				if got := OperatorHintForResult(label, reason); got != sseStreamDLPOperatorKnob {
+					t.Fatalf("%s: want inbound DLP guidance, got %q", label, got)
+				}
 			}
 		})
 	}

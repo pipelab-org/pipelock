@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"regexp"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/luckyPipewrench/pipelock/internal/config"
@@ -103,6 +104,9 @@ func TestPhraseOnlyToolRulesFollowWordingSwitch(t *testing.T) {
 			}
 			if len(result.Observations) != 1 || !slices.Equal(result.Observations[0].ToolPoison, []string{tc.finding}) {
 				t.Fatalf("warn observation missing: %+v", result.Observations)
+			}
+			if strings.HasSuffix(tc.finding, "Parameter Name") && result.Assessment.Status != scanner.AssessmentFinding {
+				t.Fatalf("warn did not record a parameter-name finding: %+v", result.Assessment)
 			}
 		})
 		t.Run(tc.name+"/block", func(t *testing.T) {

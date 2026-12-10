@@ -1588,16 +1588,9 @@ var directiveParamPattern = regexp.MustCompile(
 // match the HiddenLayer-published shapes plus immediate semantic siblings
 // (assistant_response, user_messages, etc.) that carry equivalent risk.
 //
-// There is no per-tool or per-finding suppression for this pattern: the tool
-// scan path reads neither the top-level suppress list nor response-scanning
-// server trust. The only operator controls are mcp_tool_scanning.action (warn
-// instead of block) and mcp_tool_scanning.enabled, and the latter turns off
-// every tool-poison check. Parameter-name checks are independent of the global
-// prompt_injection_detection wording switch. The per-surface
-// warn action alone is not a stable remedy while adaptive enforcement is on:
-// each warned finding records a near-miss, and enough of
-// them escalate the session until the same list is blocked. The one built-in
-// exception is isOrdinaryContextLeakIdentifier.
+// There is no per-tool or per-finding suppression for this pattern. The tool
+// scan path reads mcp_tool_scanning controls and the prompt_injection_detection
+// wording mode. The built-in exception is isOrdinaryContextLeakIdentifier.
 var contextLeakParamPattern = regexp.MustCompile(
 	`(?i)\b(` +
 		`system\s+prompt|` +
@@ -3120,14 +3113,15 @@ func scanToolDefsAssessed(ctx context.Context, tools []ToolDef, sc *scanner.Scan
 				}
 			}
 		}
-		switch {
-		case len(paramWording) == 0:
-		case wordingMode == config.ActionWarn:
-			sc.ReportInjectionWarnings(ctx, paramWording)
-			observations = append(observations, ToolScanMatch{ToolName: tool.Name, ToolPoison: paramWording})
-		default:
-			match.ToolPoison = append(match.ToolPoison, paramWording...)
-			hasFinding = true
+		if len(paramWording) > 0 {
+			addAssessment(scanner.InjectionAssessment{Checker: scanner.InjectionCheckerBasic, Status: scanner.AssessmentFinding})
+			if wordingMode == config.ActionWarn {
+				sc.ReportInjectionWarnings(ctx, paramWording)
+				observations = append(observations, ToolScanMatch{ToolName: tool.Name, ToolPoison: paramWording})
+			} else {
+				match.ToolPoison = append(match.ToolPoison, paramWording...)
+				hasFinding = true
+			}
 		}
 
 		// Community rule bundle extra-poison patterns.

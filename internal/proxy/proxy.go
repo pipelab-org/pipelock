@@ -7654,7 +7654,10 @@ func (p *Proxy) filterAndActOnResponseScan(in responseScanContext) (blocked bool
 	// Wording adds no points. If adaptive enforcement upgraded a warning
 	// to a refusal, preserve the zero-point signal that interrupts recovery.
 	recordResponseSignal := func(sig session.SignalType) {
-		if sig != session.SignalZeroPointEnforcement {
+		switch {
+		case result.CheckerBlocked():
+			sig = session.SignalBlock
+		case sig != session.SignalZeroPointEnforcement:
 			sig = upstreamWordingSignal()
 		}
 		if exempt {

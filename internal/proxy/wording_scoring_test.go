@@ -22,6 +22,7 @@ import (
 	"github.com/gobwas/ws/wsutil"
 
 	"github.com/luckyPipewrench/pipelock/internal/audit"
+	"github.com/luckyPipewrench/pipelock/internal/checker/checkertest"
 	"github.com/luckyPipewrench/pipelock/internal/config"
 	"github.com/luckyPipewrench/pipelock/internal/metrics"
 	"github.com/luckyPipewrench/pipelock/internal/scanner"
@@ -96,6 +97,38 @@ func TestFetchUpstreamWordingAddsNoAdaptiveScore(t *testing.T) {
 				requireNoAdaptiveEscalation(t, tc.action, rec.ThreatScore(), rec.EscalationLevel())
 			}
 		})
+	}
+}
+
+func TestFetchResponseCheckerBlockAddsAdaptiveScore(t *testing.T) {
+	backend := newIPv4Server(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/plain")
+		_, _ = fmt.Fprint(w, "ordinary upstream content")
+	}))
+	cfg := fetchWordingConfig(config.ActionWarn)
+	srv := checkertest.New(t, "finding")
+	srv.Configure(cfg, config.InjectionSurfaceHTTPResponse, config.InjectionModeBlock)
+	sc := scanner.MustNew(cfg)
+	t.Cleanup(sc.Close)
+	p, err := New(cfg, audit.NewNop(), sc, metrics.New())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(p.Close)
+
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/fetch?url="+backend.URL+"/page", nil)
+	w := httptest.NewRecorder()
+	p.handleFetch(w, req)
+	if w.Code != http.StatusForbidden {
+		t.Fatalf("checker refusal = %d, want 403, body=%s", w.Code, w.Body)
+	}
+	rec := p.sessionMgrPtr.Load().GetOrCreate(adaptiveSessionKeyHTTPTest)
+	target, err := url.Parse(backend.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := rec.ScopedThreatScore(adaptiveScopeForHost(target.Hostname())); got <= 0 {
+		t.Fatalf("checker refusal did not add adaptive score: %v", got)
 	}
 }
 
@@ -359,6 +392,39 @@ func TestInterceptWordingWarningRecovery(t *testing.T) {
 				t.Fatalf("recovered after one clean result = %t, want %t", recovered, want)
 			}
 		})
+	}
+}
+
+func TestInterceptResponseCheckerBlockAddsAdaptiveScore(t *testing.T) {
+	cache, pool, cfg, _, logger, m := testInterceptSetup(t)
+	cfg.ResponseScanning.Enabled = true
+	cfg.ResponseScanning.Action = config.ActionWarn
+	cfg.AdaptiveEnforcement = adaptiveConfig().AdaptiveEnforcement
+	srv := checkertest.New(t, "finding")
+	srv.Configure(cfg, config.InjectionSurfaceHTTPResponse, config.InjectionModeBlock)
+	sc := scanner.MustNew(cfg)
+	t.Cleanup(sc.Close)
+	sm := NewSessionManager(&config.SessionProfiling{MaxSessions: 100, SessionTTLMinutes: 30, CleanupIntervalSeconds: 60}, nil, m)
+	t.Cleanup(sm.Close)
+
+	rt := roundTripperFunc(func(_ *http.Request) (*http.Response, error) {
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{"Content-Type": []string{"text/plain"}},
+			Body:       io.NopCloser(strings.NewReader("ordinary upstream content")),
+		}, nil
+	})
+	ic := &InterceptContext{TargetHost: testLoopbackIP, TargetPort: "9999", ClientIP: testClientIP, SessionMgr: sm}
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "https://"+net.JoinHostPort(ic.TargetHost, ic.TargetPort)+"/page", nil)
+	resp := interceptWithRT(t, cache, pool, cfg, sc, logger, m, rt, ic, req)
+	body, err := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if err != nil || resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("checker refusal = %d, want 403, body=%q, read error=%v", resp.StatusCode, body, err)
+	}
+	rec := sm.GetOrCreate(CeeSessionKey("", ic.ClientIP))
+	if got := rec.ScopedThreatScore(interceptAdaptiveScope(ic)); got <= 0 {
+		t.Fatalf("checker refusal did not add adaptive score: %v", got)
 	}
 }
 

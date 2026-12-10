@@ -3593,6 +3593,9 @@ func newInterceptHandler(
 					// so fail-closed to block (consistent with HITL non-terminal default).
 					if !interceptRespExempt {
 						sig := decide.UpgradedWarningSignal(originalAction, upstreamWordingSignal())
+						if scanResult.CheckerBlocked() {
+							sig = session.SignalBlock
+						}
 						interceptRecordFinding(ic, sig, responseScanLayer, reason)
 					}
 					ic.Logger.LogBlocked(actx, responseScanLayer, reason)
