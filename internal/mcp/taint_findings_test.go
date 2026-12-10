@@ -377,12 +377,23 @@ func TestMCPResponseFindingKindFallbacks(t *testing.T) {
 		{"unknown metadata", jsonrpc.ScanVerdict{TaintFindingKinds: []string{"future"}}, []session.HostileFindingKind{session.FindingUnattributed}},
 		{"aggregate", jsonrpc.ScanVerdict{}, []session.HostileFindingKind{session.FindingUnattributed}},
 		{"clean", jsonrpc.ScanVerdict{Clean: true}, nil},
+		// An inspection limit is not a DLP-only warning; it keeps its own cause
+		// so the balanced profile still raises the session to hostile.
+		{"dlp inspection limit", jsonrpc.ScanVerdict{DLPMatches: []scanner.TextDLPMatch{{PatternName: scanner.UninspectableJSONNumberPattern}}}, session.MergeFindingKinds([]session.HostileFindingKind{session.FindingDLP, session.FindingInspectionIncomplete})},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			if got := ResponseTaintFindingKinds(tc.verdict); !slices.Equal(got, tc.want) {
 				t.Fatalf("got=%v want=%v", got, tc.want)
 			}
 		})
+	}
+	// Through the balanced adapter, the limit keeps the hostile hold.
+	cfg := config.Defaults()
+	rec := &taintRecorder{}
+	opts := MCPProxyOpts{Rec: rec, TaintCfg: &cfg.Taint, TaintExternalSource: true}
+	observeMCPResponseFindings(opts, ResponseTaintFindingKinds(jsonrpc.ScanVerdict{DLPMatches: []scanner.TextDLPMatch{{PatternName: scanner.UninspectableJSONNumberPattern}}}))
+	if got := rec.RiskSnapshot(); got.Level != session.TaintExternalHostile {
+		t.Fatalf("incomplete DLP inspection level=%s, want hostile", got.Level)
 	}
 }
 
