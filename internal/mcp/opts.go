@@ -142,6 +142,10 @@ type MCPProxyOpts struct {
 	nativeAdmission       receipt.EmitOpts
 	nativeSSE             bool
 	nativeStdio           bool
+	// requestID is the proxy-minted ID of the HTTP request this copy serves. It
+	// is set only by the listener, which answers with it, so a refusal's audit
+	// record and its response headers carry the same ID. Stdio leaves it empty.
+	requestID string
 	// ListenerShutdownTimeout bounds graceful HTTP listener shutdown. Zero uses
 	// the existing five-second grace period.
 	ListenerShutdownTimeout time.Duration
