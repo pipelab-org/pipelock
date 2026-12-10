@@ -1607,7 +1607,7 @@ func ForwardScanned(reader transport.MessageReader, writer transport.MessageWrit
 				PolicyHash:    opts.receiptPolicyHash(),
 			}
 			sig := session.SignalZeroPointEnforcement
-			if effectiveAction == config.ActionWarn {
+			if effectiveAction == config.ActionWarn || effectiveAction == config.ActionAllow {
 				sig = session.SignalWarning
 			}
 			recordMCPAdaptiveSignal(opts, rec, sig, ep)

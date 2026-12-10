@@ -1321,22 +1321,23 @@ func mcpToolOperationName(name string) string {
 func hasMCPNetworkNameEvidence(name, argsJSON string) bool {
 	// "upload" is publish evidence above, not browse evidence. A substring
 	// would also match the noun "uploads".
-	return containsAny(mcpOperationEvidenceName(name, argsJSON), "fetch", "curl", "wget", "http", "request", "post", "put", "send", "download", "api")
+	return containsAny(strings.ToLower(mcpOperationEvidenceName(name, argsJSON)), "fetch", "curl", "wget", "http", "request", "post", "put", "send", "download", "api")
 }
 
 // Only a complete, known read-object shape can remove noun evidence. Any
-// additional token retains the original conservative substring classification.
+// additional token retains the original conservative classification with
+// original casing intact so camelCase and acronym word boundaries stay visible.
 func mcpOperationEvidenceName(name, argsJSON string) string {
 	alias, ok := normalize.MCPToolNameAlias(name)
 	if !ok {
-		return strings.ToLower(name)
+		return name
 	}
 	operation := splitArgumentKey(alias)
 	if readOnlyOperationName(operation, argsJSON) {
-		return strings.ToLower(strings.TrimSuffix(name, alias)) + "read"
+		return strings.TrimSuffix(name, alias) + "read"
 	}
 	if len(operation) < 2 || !slices.Contains([]string{"read", "get", "list", "search", "find", "query", "fetch", "show", "describe", "check"}, operation[0]) {
-		return strings.ToLower(name)
+		return name
 	}
 	object := operation[1:]
 	knownObject := len(object) == 1 && (object[0] == "posts" || object[0] == "input")
@@ -1345,10 +1346,10 @@ func mcpOperationEvidenceName(name, argsJSON string) string {
 	}
 	knownObject = knownObject || (len(object) == 2 && object[0] == "pull" && (object[1] == "request" || object[1] == "requests"))
 	if !knownObject {
-		return strings.ToLower(name)
+		return name
 	}
 	// Keep namespace bytes unchanged, including any mutation-bearing nouns.
-	return strings.ToLower(strings.TrimSuffix(name, alias)) + operation[0]
+	return strings.TrimSuffix(name, alias) + operation[0]
 }
 
 func looksLikePath(value string) bool {

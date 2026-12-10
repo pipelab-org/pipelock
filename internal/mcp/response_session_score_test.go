@@ -208,6 +208,26 @@ func TestUpstreamMCPContentDoesNotEscalateSession(t *testing.T) {
 		}
 	})
 
+	t.Run("operator allowed ask", func(t *testing.T) {
+		sc := testScannerWithAction(t, config.ActionAsk)
+		adaptiveCfg := adaptiveCfgEnabled()
+		rec := &mockRecorder{}
+		var out, logs bytes.Buffer
+		line := toolResultLine(8, upstreamPhrases[0])
+		_, err := ForwardScanned(transport.NewStdioReader(strings.NewReader(line+"\n")),
+			transport.NewStdioWriter(&out), &logs, nil, MCPProxyOpts{
+				Scanner: sc, Rec: rec, AdaptiveCfg: adaptiveCfg,
+				ResponseTrustClass: config.ResponseTrustReasoning,
+				Approver:           testApproverForMCP(t, "y\n"),
+			})
+		if err != nil || strings.TrimSpace(out.String()) != line || !strings.Contains(logs.String(), "action=allow") {
+			t.Fatalf("operator-allowed response not delivered: err=%v out=%s log=%s", err, &out, &logs)
+		}
+		if len(rec.signals) != 1 || rec.signals[0] != session.SignalWarning {
+			t.Fatalf("operator-allowed response recorded %v, want [SignalWarning]", rec.signals)
+		}
+	})
+
 	t.Run("stripped response", func(t *testing.T) {
 		cfg := config.Defaults()
 		cfg.Internal = nil

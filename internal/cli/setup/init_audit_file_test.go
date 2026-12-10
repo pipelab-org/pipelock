@@ -78,4 +78,28 @@ func TestPrepareInitAuditFile(t *testing.T) {
 			t.Fatal(err)
 		}
 	})
+	t.Run("writeConfig refuses unsafe audit file before writing config", func(t *testing.T) {
+		t.Parallel()
+		dir := t.TempDir()
+		auditPath := filepath.Join(dir, initAuditLogFile)
+		if err := os.WriteFile(auditPath, []byte("{}\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(auditPath, 0o644); err != nil { // #nosec G302 -- fixture must be readable by others to exercise the refusal.
+			t.Fatal(err)
+		}
+		configPath := filepath.Join(dir, "pipelock.yaml")
+		if err := writeConfig(cfg, configPath, config.ModeBalanced); err == nil || !strings.Contains(err.Error(), "chmod 600") {
+			t.Fatalf("writeConfig err = %v, want chmod 600 refusal", err)
+		}
+		if _, err := os.Stat(configPath); !os.IsNotExist(err) {
+			t.Fatalf("config file was written before refusing unsafe audit log: stat err = %v", err)
+		}
+		if err := os.Chmod(auditPath, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := writeConfig(cfg, configPath, config.ModeBalanced); err != nil {
+			t.Fatalf("rerun writeConfig after chmod 600 failed: %v", err)
+		}
+	})
 }

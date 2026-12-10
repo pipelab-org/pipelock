@@ -10,7 +10,6 @@ import (
 	"slices"
 	"strings"
 	"unicode"
-	"unicode/utf8"
 
 	"github.com/luckyPipewrench/pipelock/internal/normalize"
 )
@@ -222,30 +221,11 @@ func NameHasWord(name string, words ...string) bool {
 // acronym run that is followed by lowercase ("HTTPServer" is "http" +
 // "server").
 func toolNameTokens(name string) []string {
-	runes := []rune(name)
-	var tokens []string
-	var word []rune
-	flush := func() {
-		if len(word) > 0 {
-			tokens = append(tokens, strings.ToLower(string(word)))
-			word = word[:0]
-		}
+	spans := toolNameWordSpans(name)
+	tokens := make([]string, len(spans))
+	for i, span := range spans {
+		tokens[i] = span.word
 	}
-	for i, current := range runes {
-		if !unicode.IsLetter(current) && !unicode.IsDigit(current) {
-			flush()
-			continue
-		}
-		if len(word) > 0 && unicode.IsUpper(current) {
-			previous := word[len(word)-1]
-			nextIsLower := i+1 < len(runes) && unicode.IsLower(runes[i+1])
-			if unicode.IsLower(previous) || unicode.IsDigit(previous) || (unicode.IsUpper(previous) && nextIsLower) {
-				flush()
-			}
-		}
-		word = append(word, current)
-	}
-	flush()
 	return tokens
 }
 
@@ -299,6 +279,14 @@ type toolNameWordSpan struct {
 }
 
 func toolNameWordSpans(key string) []toolNameWordSpan {
+	type runePos struct {
+		r     rune
+		start int
+	}
+	runes := make([]runePos, 0, len(key))
+	for i, r := range key {
+		runes = append(runes, runePos{r: r, start: i})
+	}
 	var spans []toolNameWordSpan
 	var word []rune
 	wordStart := 0
@@ -313,31 +301,26 @@ func toolNameWordSpans(key string) []toolNameWordSpan {
 		})
 		word = word[:0]
 	}
-	var previous rune
-	byteIdx := 0
-	for _, current := range key {
-		size := utf8.RuneLen(current)
-		if size < 1 {
-			size = 1
-		}
+	for i, rp := range runes {
+		current := rp.r
 		if !unicode.IsLetter(current) && !unicode.IsDigit(current) {
-			flush(byteIdx)
-			previous = 0
-			byteIdx += size
+			flush(rp.start)
 			continue
 		}
-		if len(word) > 0 && unicode.IsUpper(current) && (unicode.IsLower(previous) || unicode.IsDigit(previous)) {
-			flush(byteIdx)
-			wordStart = byteIdx
+		if len(word) > 0 && unicode.IsUpper(current) {
+			previous := word[len(word)-1]
+			nextIsLower := i+1 < len(runes) && unicode.IsLower(runes[i+1].r)
+			if unicode.IsLower(previous) || unicode.IsDigit(previous) || (unicode.IsUpper(previous) && nextIsLower) {
+				flush(rp.start)
+				wordStart = rp.start
+			}
 		}
 		if len(word) == 0 {
-			wordStart = byteIdx
+			wordStart = rp.start
 		}
 		word = append(word, current)
-		previous = current
-		byteIdx += size
 	}
-	flush(byteIdx)
+	flush(len(key))
 	return spans
 }
 
