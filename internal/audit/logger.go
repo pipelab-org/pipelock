@@ -328,6 +328,8 @@ type BlockDetail struct {
 	IssuerIDEvidence string
 	// MatchView names the scanner's inspected view without any matched bytes.
 	MatchView string
+	// RemediationHint overrides generic scanner guidance for a specific path.
+	RemediationHint string
 }
 
 // Class string constants kept in lockstep with internal/scanner ResultClass.
@@ -380,6 +382,10 @@ func (l *Logger) LogBlockedDetail(ctx LogContext, scanner, reason string, detail
 	// audit stream. See contentScanners for the eligible sources.
 	loggedURL, loggedTarget, loggedResource := redactedContentFields(ctx, scanner)
 
+	hint := detail.RemediationHint
+	if hint == "" {
+		hint = scannerpkg.OperatorHintForResult(scanner, reason)
+	}
 	e := newLogEntry(l.zl.Warn(), EventBlocked).
 		str("method", ctx.method).
 		optStr("url", loggedURL).
@@ -397,7 +403,7 @@ func (l *Logger) LogBlockedDetail(ctx LogContext, scanner, reason string, detail
 		optStr("subject_discriminator", l.subjectDiscriminator(ctx.dowSubjectKey)).
 		optStr("subject_trust", ctx.dowSubjectTrust).
 		optStr("display_label", displayLabel).
-		optStr("remediation_hint", scannerpkg.OperatorHintForResult(scanner, reason)).
+		optStr("remediation_hint", hint).
 		optStr("mitre_technique", technique)
 	if detail.Class != "" {
 		e.optStr("block_class", detail.Class)
@@ -780,7 +786,29 @@ func (l *Logger) LogMediaExposure(ctx LogContext, info MediaExposureInfo) {
 // When bundleRules is non-empty, bundle provenance is included in the audit event
 // and webhook payload so SIEM consumers can identify which community rules matched.
 func (l *Logger) LogResponseScan(ctx LogContext, action string, matchCount int, patternNames []string, bundleRules []BundleRuleHit) {
+	l.logResponseScan(ctx, action, matchCount, responseScanLogDetail{patterns: patternNames, bundleRules: bundleRules})
+}
+
+// LogMCPResponseScan records a non-blocking response finding on the MCP path.
+func (l *Logger) LogMCPResponseScan(ctx LogContext, action string, matchCount int, patterns []string, reason, matchView string) {
+	l.logResponseScan(ctx, action, matchCount, responseScanLogDetail{patterns: patterns, reason: reason, matchView: matchView})
+}
+
+type responseScanLogDetail struct {
+	patterns    []string
+	bundleRules []BundleRuleHit
+	reason      string
+	matchView   string
+}
+
+func (l *Logger) logResponseScan(ctx LogContext, action string, matchCount int, detail responseScanLogDetail) {
 	const scanner = scannerpkg.AuditResponseScan
+	message := "MCP response scan found content"
+	var hint string
+	if detail.reason == "" {
+		message = "response scan detected prompt injection"
+		hint = scannerpkg.OperatorHintForPatterns(scanner, detail.patterns)
+	}
 	technique := TechniqueForScanner(scanner)
 	loggedURL, loggedTarget, loggedResource := redactedContentFields(ctx, scanner)
 
@@ -797,14 +825,16 @@ func (l *Logger) LogResponseScan(ctx LogContext, action string, matchCount int, 
 		str("scanner", scanner).
 		str("action", action).
 		intField("match_count", matchCount).
-		strs("patterns", patternNames).
+		strs("patterns", detail.patterns).
+		optStr("reason", detail.reason).
+		optStr("match_view", detail.matchView).
 		str("mitre_technique", technique).
-		optStr("remediation_hint", scannerpkg.OperatorHintForPatterns(scannerpkg.AuditResponseScan, patternNames)).
+		optStr("remediation_hint", hint).
 		agentField(ctx.agent, ctx.agentAuth)
-	if len(bundleRules) > 0 {
-		e.bundleRulesField(bundleRules)
+	if len(detail.bundleRules) > 0 {
+		e.bundleRulesField(detail.bundleRules)
 	}
-	e.msg("response scan detected prompt injection")
+	e.msg(message)
 
 	if l.emitter != nil {
 		l.emitEvent(string(EventResponseScan), e.fields)

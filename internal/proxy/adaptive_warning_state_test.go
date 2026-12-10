@@ -17,30 +17,48 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/session"
 )
 
-func TestWarningObservationPreservesEnforcementAndInterruptsRecovery(t *testing.T) {
+func TestZeroPointSignalsAndRecovery(t *testing.T) {
 	for _, scope := range []string{"", "https://api.vendor.example"} {
-		t.Run(scope, func(t *testing.T) {
-			s := &SessionState{}
-			if edge, _, _ := s.RecordScopedSignal(scope, session.SignalWarning, 1); edge || s.ThreatScore() != 0 || s.EscalationLevel() != 0 {
-				t.Fatal("initial warning escalated")
-			}
-			s.RecordScopedSignal(scope, session.SignalBlock, 1)
-			s.RecordScopedCleanWithRecovery(scope, 0, 2, func(int) bool { return true })
-			before := s.ThreatScore()
-			lastEscalation := s.lastEscalation
-			if edge, _, _ := s.RecordScopedSignal(scope, session.SignalWarning, 1); edge || s.ThreatScore() != before {
-				t.Fatal("warning changed enforcement score or level")
-			}
-			if !s.lastEscalation.Equal(lastEscalation) {
-				t.Fatal("warning postponed time recovery")
-			}
-			if changed, _, _ := s.RecordScopedCleanWithRecovery(scope, 0, 2, func(int) bool { return true }); changed {
-				t.Fatal("warning counted as a clean request")
-			}
-			if changed, _, _ := s.RecordScopedCleanWithRecovery(scope, 0, 2, func(int) bool { return false }); !changed {
-				t.Fatal("two genuinely clean requests did not recover")
-			}
-		})
+		for _, tc := range []struct {
+			name  string
+			sig   session.SignalType
+			reset bool
+		}{
+			{name: "delivered warning", sig: session.SignalWarning},
+			{name: "enforced refusal", sig: session.SignalZeroPointEnforcement, reset: true},
+		} {
+			t.Run(scope+"/"+tc.name, func(t *testing.T) {
+				s := &SessionState{}
+				if edge, _, _ := s.RecordScopedSignal(scope, tc.sig, 1); edge || s.ThreatScore() != 0 || s.EscalationLevel() != 0 {
+					t.Fatal("zero-point signal escalated")
+				}
+				if len(s.scopes) != 0 || s.globalSignalsAuthoritative {
+					t.Fatal("zero-point signal allocated enforcement state")
+				}
+				s.RecordScopedSignal(scope, session.SignalBlock, 1)
+				countClean := func() bool {
+					changed, _, _ := s.RecordScopedCleanWithRecovery(scope, 0, 3, nil)
+					return changed
+				}
+				countClean()
+				before, lastEscalation := s.ThreatScore(), s.lastEscalation
+				if edge, _, _ := s.RecordScopedSignal(scope, tc.sig, 1); edge || s.ThreatScore() != before {
+					t.Fatal("zero-point signal changed enforcement score or level")
+				}
+				if !s.lastEscalation.Equal(lastEscalation) {
+					t.Fatal("zero-point signal postponed time recovery")
+				}
+				if countClean() {
+					t.Fatal("zero-point signal earned clean credit")
+				}
+				if recovered := countClean(); recovered == tc.reset {
+					t.Fatalf("recovered=%t, want %t", recovered, !tc.reset)
+				}
+				if tc.reset && !countClean() {
+					t.Fatal("three clean requests did not recover after a refusal")
+				}
+			})
+		}
 	}
 }
 

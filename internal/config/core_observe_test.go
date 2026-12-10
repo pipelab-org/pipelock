@@ -49,7 +49,7 @@ func TestValidateCoreObserveExceptions_RefusesEachMissingAuthorizationField(t *t
 		{"wildcard host", func(e *CoreObserveException) { e.Host = "*.vendor.example" }, "without wildcards"},
 		{"bare wildcard", func(e *CoreObserveException) { e.Host = "*" }, "wildcard"},
 		{"empty pattern", func(e *CoreObserveException) { e.Pattern = "" }, "pattern is required"},
-		{"non-core pattern", func(e *CoreObserveException) { e.Pattern = "Some Configured Pattern" }, "is not a core response pattern"},
+		{"non-core pattern", func(e *CoreObserveException) { e.Pattern = "Some Configured Pattern" }, "top-level suppress"},
 		{"empty reason", func(e *CoreObserveException) { e.Reason = "   " }, "reason is required"},
 		{"empty owner", func(e *CoreObserveException) { e.Owner = "" }, "owner is required"},
 		{"control chars in reason", func(e *CoreObserveException) { e.Reason = "bad\x00reason" }, "control characters"},

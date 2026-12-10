@@ -94,7 +94,7 @@ session, which is what Pipelock writes while it runs, rather than the demo
 receipts above:
 
 ```bash
-pipelock init --output ./pipelock.yaml        # names a recorder directory and generates its signing key
+pipelock init --output ./pipelock.yaml        # recorder directory, signing key, and audit.jsonl beside the config
 pipelock run --config ./pipelock.yaml         # record while your agent works
 pipelock evidence view --receipt-dir ./recorder --out report.html   # static offline report, no server
 pipelock evidence serve --receipt-dir ./recorder                    # same report, served read-only

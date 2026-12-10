@@ -589,6 +589,10 @@ func adaptiveBlockAllCheck(cfg *config.AdaptiveEnforcement) func(int) bool {
 // Time-based recovery is handled exclusively by TryAutoRecover, not here.
 // Caller must hold no locks on SessionState.
 func (s *SessionState) RecordSignal(sig session.SignalType, threshold float64) (bool, string, string) {
+	if sig == session.SignalWarning {
+		return false, "", ""
+	}
+
 	s.mu.Lock()
 	var expired []adaptiveResidualExpiry
 	defer func() {
@@ -600,7 +604,7 @@ func (s *SessionState) RecordSignal(sig session.SignalType, threshold float64) (
 		expired = s.expireResidualsBeforePointsLocked("", now)
 		s.lastSignal = now
 	}
-	if sig != session.SignalWarning {
+	if sig != session.SignalZeroPointEnforcement {
 		s.globalSignalsAuthoritative = true
 	}
 
@@ -622,6 +626,10 @@ func (s *SessionState) RecordSignal(sig session.SignalType, threshold float64) (
 // for quarantine decisions while the aggregate score remains visible to
 // operators and keeps cross-destination activity from disappearing.
 func (s *SessionState) RecordScopedSignal(scope string, sig session.SignalType, threshold float64) (bool, string, string) {
+	if sig == session.SignalWarning {
+		return false, "", ""
+	}
+
 	scope = normalizeAdaptiveScope(scope)
 	if scope == "" {
 		return s.RecordSignal(sig, threshold)
@@ -639,10 +647,9 @@ func (s *SessionState) RecordScopedSignal(scope string, sig session.SignalType, 
 		expired = s.expireResidualsBeforePointsLocked(scope, now)
 		s.lastSignal = now
 	}
-	// Observations must not allocate enforcement lanes: warning-only traffic
-	// cannot exhaust the scope cap and force later destinations into the
-	// shared overflow lane.
-	if sig == session.SignalWarning {
+	// Zero-point enforcement interrupts recovery in existing lanes. It
+	// doesn't allocate a lane or consume space in the scope cap.
+	if sig == session.SignalZeroPointEnforcement {
 		s.cleanRequests = 0
 		if st := s.scopeStateLocked(scope); st != nil {
 			st.cleanRequests = 0
@@ -684,7 +691,7 @@ func (s *SessionState) RecordScopedSignal(scope string, sig session.SignalType, 
 
 func recordAdaptiveSignalFields(score *float64, level *int, threshold *float64, lastEscalation *time.Time, cleanRequests *int, sig session.SignalType, initialThreshold float64) (bool, string, string) {
 	*cleanRequests = 0
-	if sig == session.SignalWarning {
+	if sig == session.SignalZeroPointEnforcement {
 		return false, "", ""
 	}
 	*score += session.SignalPoints[sig]
@@ -710,9 +717,9 @@ func (s *SessionState) RecordClean(decayRate float64) {
 }
 
 // RecordCleanWithRecovery decays the global threat score and, when configured,
-// de-escalates one level after a consecutive run of clean requests. A signal
-// always resets the clean counter through recordAdaptiveSignalFields, so this
-// path cannot be advanced by alternating clean and blocked requests.
+// de-escalates one level after a consecutive run of clean requests. Scored
+// signals and zero-point enforcement reset the counter. Delivered warnings
+// neither reset the counter nor earn credit.
 func (s *SessionState) RecordCleanWithRecovery(decayRate float64, cleanToDrop int, blockAllCheck func(int) bool) (bool, int, int) {
 	s.mu.Lock()
 	defer s.mu.Unlock()

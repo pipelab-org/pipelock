@@ -3,7 +3,92 @@
 
 package actionclass
 
-import "testing"
+import (
+	"strings"
+	"testing"
+	"time"
+)
+
+func TestPublishNeedleWholePutWord(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name string
+		put  bool
+		word bool
+	}{
+		{name: "compute_metrics", put: false},
+		{name: "computeMetrics", put: false},
+		{name: "COMPUTEMetrics", put: false},
+		{name: "MCPComputeItem", put: false},
+		{name: "dispute", put: false},
+		{name: "DISPUTEData", put: false},
+		{name: "put_file", put: true},
+		{name: "putobject", put: true},
+		{name: "s3PutObject", put: true},
+		{name: "getPutObject", put: true},
+		{name: "AWSPutitem", put: true},
+		{name: "APIPUTObject", put: true},
+		{name: "MCPPutfile", put: true},
+		{name: "getPUTObject", put: true},
+		{name: "get_input", put: true},
+		{name: "getinputschema", put: true},
+		{name: "readoutput", put: true},
+		{name: "getPuT", put: true},
+		{name: "prune_cache", put: false, word: false},
+		{name: "pruneCache", put: false, word: false},
+		{name: "BASHscript", word: true},
+		{name: "server.EXECscript", word: true},
+		{name: "RUNscript_tool", word: true},
+		{name: "run_shell", word: true},
+		{name: "runShell", word: true},
+		{name: "shell.run", word: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			if got := PublishNeedleMatches(tc.name, "put"); got != tc.put {
+				t.Fatalf("PublishNeedleMatches put = %v, want %v", got, tc.put)
+			}
+			if got := NameHasWord(tc.name, "bash", "shell", "exec", "command", "terminal", "run"); got != tc.word {
+				t.Fatalf("NameHasWord shell = %v, want %v", got, tc.word)
+			}
+		})
+	}
+	if !PublishNeedleMatches("postcomment", "post") {
+		t.Fatal("concatenated post lost substring evidence")
+	}
+	if HasPublishNameEvidence("compute_metrics") {
+		t.Fatal("compute_metrics has publish evidence from an interior put")
+	}
+}
+
+func TestPublishNeedleLongToolName(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name  string
+		token string
+		tail  string
+		want  bool
+	}{
+		{name: "interior occurrences", token: "compute_"},
+		{name: "trailing publish word", token: "compute_", tail: "put_file", want: true},
+		{name: "single long word", token: "compute"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			name := strings.Repeat(tc.token, 1<<17) + tc.tail
+			start := time.Now()
+			got := PublishNeedleMatches(name, "put")
+			if elapsed := time.Since(start); elapsed > time.Second {
+				t.Errorf("publish classification took %v, want at most 1s", elapsed)
+			}
+			if got != tc.want {
+				t.Errorf("PublishNeedleMatches = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
 
 func TestHasPublishNameEvidenceAndFallbackAtLeastWrite(t *testing.T) {
 	t.Parallel()

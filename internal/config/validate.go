@@ -205,7 +205,7 @@ func validateCoreObserveExceptions(entries []CoreObserveException) error {
 			return fmt.Errorf("%s.pattern is required; name exactly one core response pattern", field)
 		}
 		if !IsCoreResponsePatternName(entry.Pattern) {
-			return fmt.Errorf("%s.pattern %q is not a core response pattern; only the immutable floor needs this valve, and a configured pattern already has response_scanning.suppress. Valid names: %s", field, entry.Pattern, strings.Join(CoreResponsePatternNames(), ", "))
+			return fmt.Errorf("%s.pattern %q is not a core response pattern; only the immutable floor needs this valve, and configured patterns can use the top-level suppress list. Valid names: %s", field, entry.Pattern, strings.Join(CoreResponsePatternNames(), ", "))
 		}
 
 		for _, text := range []struct {

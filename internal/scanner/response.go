@@ -587,7 +587,7 @@ func (s *Scanner) scanResponseMatchesWithOptions(ctx context.Context, content, s
 		for _, match := range matches {
 			if config.IsCoreResponsePatternName(match.PatternName) {
 				// The immutable floor is never reachable by
-				// response_scanning.suppress. It yields only to a declared,
+				// top-level suppress. It yields only to a declared,
 				// unexpired, host-and-pattern-exact observe exception, and even
 				// then the finding is retained as evidence rather than dropped.
 				if canObserve {

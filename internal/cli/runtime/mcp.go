@@ -318,6 +318,17 @@ func mcpResponseLogFields(opts mcp.MCPProxyOpts) (action, trust, server string) 
 	return action, trust, server
 }
 
+func formatMCPResponseLogFields(opts mcp.MCPProxyOpts) string {
+	action, trust, server := mcpResponseLogFields(opts)
+	// One global wording control governs every phrase-only check, so the
+	// startup line reports that setting, with allow shown as off.
+	wording := opts.Scanner.PromptInjectionMode()
+	if wording == config.ActionAllow {
+		wording = "off"
+	}
+	return fmt.Sprintf("response=%s (dlp/trust), wording=%s, trust=%s, server=%s", action, wording, trust, server)
+}
+
 func mcpReceiptParityOpts(
 	opts mcp.MCPProxyOpts,
 	receiptEmitter *receipt.Emitter,
@@ -1765,9 +1776,8 @@ Key-free evidence capture:
 					listenerOpts = mcpReceiptParityOpts(listenerOpts, receiptEmitter, v2ReceiptEmitter, captureConfigHash, cfg.FlightRecorder.RequireReceipts)
 					listenerOpts = listenerOpts.WithV3ReceiptWriter(receiptWriter)
 					listenerOpts.ReceiptGroup = receiptGroup
-					respAction, respTrust, respServer := mcpResponseLogFields(listenerOpts)
-					_, _ = fmt.Fprintf(cmd.ErrOrStderr(), "pipelock: MCP reverse proxy %s -> %s (response=%s, trust=%s, server=%s, input=%s, tools=%s, policy=%s)\n",
-						listenAddr, RedactEndpoint(upstreamURL), respAction, respTrust, respServer, inputAction, toolAction, policyAction)
+					_, _ = fmt.Fprintf(cmd.ErrOrStderr(), "pipelock: MCP reverse proxy %s -> %s (%s, input=%s, tools=%s, policy=%s)\n",
+						listenAddr, RedactEndpoint(upstreamURL), formatMCPResponseLogFields(listenerOpts), inputAction, toolAction, policyAction)
 					listenerAuthConfigured := (doorVerifier != nil && len(cfg.MCPDoor.Enrollments) > 0) || listenerAuthToken != ""
 					emitApprovalReachabilityNotices(cmd.ErrOrStderr(), "pipelock: approvals: ", cfg, config.ApprovalReachabilityContext{
 						StdinIsTerminal:           approverIsTerminal(approver),
@@ -1829,9 +1839,8 @@ Key-free evidence capture:
 					wsOpts = mcpReceiptParityOpts(wsOpts, receiptEmitter, v2ReceiptEmitter, captureConfigHash, cfg.FlightRecorder.RequireReceipts)
 					wsOpts = wsOpts.WithV3ReceiptWriter(receiptWriter)
 					wsOpts.ReceiptGroup = receiptGroup
-					respAction, respTrust, respServer := mcpResponseLogFields(wsOpts)
-					_, _ = fmt.Fprintf(cmd.ErrOrStderr(), "pipelock: proxying WS upstream %s (response=%s, trust=%s, server=%s, input=%s, tools=%s, policy=%s)\n",
-						RedactEndpoint(upstreamURL), respAction, respTrust, respServer, inputAction, toolAction, policyAction)
+					_, _ = fmt.Fprintf(cmd.ErrOrStderr(), "pipelock: proxying WS upstream %s (%s, input=%s, tools=%s, policy=%s)\n",
+						RedactEndpoint(upstreamURL), formatMCPResponseLogFields(wsOpts), inputAction, toolAction, policyAction)
 					emitApprovalReachabilityNotices(cmd.ErrOrStderr(), "pipelock: approvals: ", cfg, config.ApprovalReachabilityContext{
 						StdinIsTerminal:       false,
 						RuntimeSurface:        "mcp_ws",
@@ -1889,9 +1898,8 @@ Key-free evidence capture:
 				httpOpts = mcpReceiptParityOpts(httpOpts, receiptEmitter, v2ReceiptEmitter, captureConfigHash, cfg.FlightRecorder.RequireReceipts)
 				httpOpts = httpOpts.WithV3ReceiptWriter(receiptWriter)
 				httpOpts.ReceiptGroup = receiptGroup
-				respAction, respTrust, respServer := mcpResponseLogFields(httpOpts)
-				_, _ = fmt.Fprintf(cmd.ErrOrStderr(), "pipelock: proxying upstream %s (response=%s, trust=%s, server=%s, input=%s, tools=%s, policy=%s)\n",
-					RedactEndpoint(upstreamURL), respAction, respTrust, respServer, inputAction, toolAction, policyAction)
+				_, _ = fmt.Fprintf(cmd.ErrOrStderr(), "pipelock: proxying upstream %s (%s, input=%s, tools=%s, policy=%s)\n",
+					RedactEndpoint(upstreamURL), formatMCPResponseLogFields(httpOpts), inputAction, toolAction, policyAction)
 				emitApprovalReachabilityNotices(cmd.ErrOrStderr(), "pipelock: approvals: ", cfg, config.ApprovalReachabilityContext{
 					StdinIsTerminal:       false,
 					RuntimeSurface:        "mcp_http_upstream",
@@ -2095,10 +2103,9 @@ Key-free evidence capture:
 				}
 				sandboxLaunch.Cmd.Stderr = cmd.ErrOrStderr()
 
-				respAction, respTrust, respServer := mcpResponseLogFields(proxyOpts)
 				_, _ = fmt.Fprintf(cmd.ErrOrStderr(),
-					"pipelock: proxying MCP server %v [SANDBOXED] (response=%s, trust=%s, server=%s, input=%s, tools=%s, policy=%s, workspace=%s)\n",
-					serverCmd, respAction, respTrust, respServer, inputAction, toolAction, policyAction, workspace)
+					"pipelock: proxying MCP server %v [SANDBOXED] (%s, input=%s, tools=%s, policy=%s, workspace=%s)\n",
+					serverCmd, formatMCPResponseLogFields(proxyOpts), inputAction, toolAction, policyAction, workspace)
 				emitApprovalReachabilityNotices(cmd.ErrOrStderr(), "pipelock: approvals: ", cfg, config.ApprovalReachabilityContext{
 					StdinIsTerminal:       false,
 					RuntimeSurface:        "mcp_stdio",
@@ -2291,9 +2298,8 @@ Key-free evidence capture:
 				defer func() { runErr = errors.Join(runErr, bridge.Close()) }()
 				proxyOpts.LaunchEnvironment = bridge.childEnv
 			}
-			respAction, respTrust, respServer := mcpResponseLogFields(proxyOpts)
-			_, _ = fmt.Fprintf(cmd.ErrOrStderr(), "pipelock: proxying MCP server %v (response=%s, trust=%s, server=%s, input=%s, tools=%s, policy=%s)\n",
-				serverCmd, respAction, respTrust, respServer, inputAction, toolAction, policyAction)
+			_, _ = fmt.Fprintf(cmd.ErrOrStderr(), "pipelock: proxying MCP server %v (%s, input=%s, tools=%s, policy=%s)\n",
+				serverCmd, formatMCPResponseLogFields(proxyOpts), inputAction, toolAction, policyAction)
 			emitApprovalReachabilityNotices(cmd.ErrOrStderr(), "pipelock: approvals: ", cfg, config.ApprovalReachabilityContext{
 				StdinIsTerminal:       false,
 				RuntimeSurface:        "mcp_stdio",

@@ -1351,7 +1351,7 @@ func newInterceptHandler(
 				}
 				recordAdaptiveUpgrade(ic.Logger, m, adaptiveUpgrade{SessionKey: sessionKey, Level: session.EscalationLabel(level), FromAction: baseAction, ToAction: effectiveAction, Scanner: urlResult.Scanner, ClientIP: ic.ClientIP, RequestID: ic.RequestID})
 				if !urlResult.IsAdaptiveNeutral() {
-					interceptRecordFinding(ic, session.SignalWarning, urlResult.Scanner, urlResult.Reason)
+					interceptRecordFinding(ic, session.SignalZeroPointEnforcement, urlResult.Scanner, urlResult.Reason)
 				}
 				ic.Logger.LogBlockedDetail(actx, urlResult.Scanner, urlResult.Reason+" (escalated)", auditDetailFromResult(urlResult))
 				ic.Metrics.RecordTLSRequestBlocked("url_scan")
