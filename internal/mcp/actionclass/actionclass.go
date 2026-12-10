@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strings"
 	"unicode"
+	"unicode/utf8"
 
 	"github.com/luckyPipewrench/pipelock/internal/normalize"
 )
@@ -199,6 +200,147 @@ func SplitWords(key string) []string {
 	return words
 }
 
+// NameHasWord reports whether a tool-name token starts or ends with one of
+// words. Tokens split on punctuation, camelCase and acronym boundaries
+// ("BASHCommand" is "bash" + "command"). Matching at either end of a token
+// keeps conservative evidence for inflected or concatenated spellings
+// ("executeCode", "runcommand", "shellexec", "mybash") while dropping
+// interior coincidences ("run" inside "prune").
+func NameHasWord(name string, words ...string) bool {
+	for _, token := range toolNameTokens(name) {
+		for _, word := range words {
+			if strings.HasPrefix(token, word) || strings.HasSuffix(token, word) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// toolNameTokens lowercases name and splits it on non-alphanumerics, on a
+// lower-or-digit to upper transition, and before the last capital of an
+// acronym run that is followed by lowercase ("HTTPServer" is "http" +
+// "server").
+func toolNameTokens(name string) []string {
+	runes := []rune(name)
+	var tokens []string
+	var word []rune
+	flush := func() {
+		if len(word) > 0 {
+			tokens = append(tokens, strings.ToLower(string(word)))
+			word = word[:0]
+		}
+	}
+	for i, current := range runes {
+		if !unicode.IsLetter(current) && !unicode.IsDigit(current) {
+			flush()
+			continue
+		}
+		if len(word) > 0 && unicode.IsUpper(current) {
+			previous := word[len(word)-1]
+			nextIsLower := i+1 < len(runes) && unicode.IsLower(runes[i+1])
+			if unicode.IsLower(previous) || unicode.IsDigit(previous) || (unicode.IsUpper(previous) && nextIsLower) {
+				flush()
+			}
+		}
+		word = append(word, current)
+	}
+	flush()
+	return tokens
+}
+
+// PublishNeedleMatches reports whether needle is publish-name evidence in name.
+// Every needle except "put" keeps a substring match so concatenated spellings
+// (postcomment, xpostx, getReQuest) stay publish evidence. "put" matches a
+// whole word, a prefix or suffix (putobject, input, output), a match that
+// crosses a camelCase split (getPuT), or an interior hit inside the documented
+// input/output carriers (getinputschema). An unrelated interior, such as
+// "put" inside "compute", is not evidence.
+func PublishNeedleMatches(name, needle string) bool {
+	if needle != "put" {
+		return strings.Contains(strings.ToLower(name), needle)
+	}
+	return putNeedleMatches(name)
+}
+
+func putNeedleMatches(name string) bool {
+	const needle = "put"
+	if !strings.Contains(strings.ToLower(name), needle) {
+		return false
+	}
+	spans := toolNameWordSpans(name)
+	for start := 0; start+len(needle) <= len(name); start++ {
+		if !strings.EqualFold(name[start:start+len(needle)], needle) {
+			continue
+		}
+		if putOccurrenceCounts(spans, start, start+len(needle)) {
+			return true
+		}
+	}
+	return false
+}
+
+func putOccurrenceCounts(spans []toolNameWordSpan, start, end int) bool {
+	for _, span := range spans {
+		if span.start <= start && end <= span.end {
+			if span.start < start && end < span.end {
+				return strings.Contains(span.word, "input") || strings.Contains(span.word, "output")
+			}
+			return true
+		}
+	}
+	return true
+}
+
+type toolNameWordSpan struct {
+	start int
+	end   int
+	word  string
+}
+
+func toolNameWordSpans(key string) []toolNameWordSpan {
+	var spans []toolNameWordSpan
+	var word []rune
+	wordStart := 0
+	flush := func(end int) {
+		if len(word) == 0 {
+			return
+		}
+		spans = append(spans, toolNameWordSpan{
+			start: wordStart,
+			end:   end,
+			word:  strings.ToLower(string(word)),
+		})
+		word = word[:0]
+	}
+	var previous rune
+	byteIdx := 0
+	for _, current := range key {
+		size := utf8.RuneLen(current)
+		if size < 1 {
+			size = 1
+		}
+		if !unicode.IsLetter(current) && !unicode.IsDigit(current) {
+			flush(byteIdx)
+			previous = 0
+			byteIdx += size
+			continue
+		}
+		if len(word) > 0 && unicode.IsUpper(current) && (unicode.IsLower(previous) || unicode.IsDigit(previous)) {
+			flush(byteIdx)
+			wordStart = byteIdx
+		}
+		if len(word) == 0 {
+			wordStart = byteIdx
+		}
+		word = append(word, current)
+		previous = current
+		byteIdx += size
+	}
+	flush(byteIdx)
+	return spans
+}
+
 // IsPinnedPublicationTool reports whether name matches a pinned upstream SaaS
 // MCP publication tool.
 func IsPinnedPublicationTool(name string) bool {
@@ -242,9 +384,8 @@ func HasPublishNameEvidence(name string) bool {
 	if IsPinnedPublicationTool(name) || len(PublishedMethods(name)) > 0 {
 		return true
 	}
-	lower := strings.ToLower(name)
 	for _, token := range []string{"http", "request", "post", "put", "patch", "publish", "send", "webhook"} {
-		if strings.Contains(lower, token) {
+		if PublishNeedleMatches(name, token) {
 			return true
 		}
 	}

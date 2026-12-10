@@ -10,12 +10,14 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"net"
 	"net/url"
 	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
+	"time"
 
 	"github.com/spf13/cobra"
 	"gopkg.in/yaml.v3"
@@ -37,6 +39,11 @@ const (
 )
 
 const flightRecorderPublicKeyMode os.FileMode = 0o640
+
+// initAuditLogFile is the audit log pipelock init writes beside the config.
+// A relative logging.file resolves from the config directory, so explain event
+// finds blocks from a fresh init without an extra path flag.
+const initAuditLogFile = "audit.jsonl"
 
 // defaultConfigSubdir is the subdirectory under os.UserConfigDir() for pipelock config.
 const defaultConfigSubdir = "pipelock"
@@ -272,6 +279,7 @@ func runInit(cmd *cobra.Command, opts initOptions) error {
 	recorderDir, signingKeyPath := flightRecorderInitPaths(configPath)
 	cfg.FlightRecorder.Dir = recorderDir
 	cfg.FlightRecorder.SigningKeyPath = signingKeyPath
+	applyInitAuditLog(cfg)
 
 	result.Setup = &initSetupResult{
 		ConfigPath: configPath,
@@ -606,7 +614,9 @@ func writeConfig(cfg *config.Config, configPath, preset string) error {
 		return fmt.Errorf("creating directory %s: %w", dir, err)
 	}
 
-	data, err := yaml.Marshal(cfg)
+	written := cfg.Clone()
+	omitInertInitEvidence(written)
+	data, err := yaml.Marshal(written)
 	if err != nil {
 		return fmt.Errorf("marshaling config: %w", err)
 	}
@@ -617,7 +627,103 @@ func writeConfig(cfg *config.Config, configPath, preset string) error {
 		return fmt.Errorf("writing %s: %w", configPath, err)
 	}
 
+	return prepareInitAuditFile(cfg, dir)
+}
+
+// prepareInitAuditFile makes sure the audit log init points at is a private
+// regular file before the proxy appends to it. The audit logger appends to an
+// existing file as-is, so init refuses a path that is not a regular file or
+// that other users can read, rather than silently changing the operator's
+// permissions.
+func prepareInitAuditFile(cfg *config.Config, configDir string) error {
+	if cfg.Logging.File != initAuditLogFile {
+		return nil
+	}
+	path := filepath.Join(configDir, initAuditLogFile)
+	info, err := os.Lstat(path)
+	switch {
+	case errors.Is(err, fs.ErrNotExist):
+		f, createErr := os.OpenFile(filepath.Clean(path), os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+		if createErr != nil {
+			return fmt.Errorf("creating audit log %s: %w", path, createErr)
+		}
+		return f.Close()
+	case err != nil:
+		return fmt.Errorf("checking audit log %s: %w", path, err)
+	case !info.Mode().IsRegular():
+		return fmt.Errorf("audit log path %s exists and is not a regular file; move it aside and rerun init", path)
+	case info.Mode().Perm()&0o077 != 0:
+		return fmt.Errorf("existing audit log %s is readable by other users (mode %#o); run chmod 600 %s or remove it, then rerun init", path, info.Mode().Perm(), path)
+	}
 	return nil
+}
+
+// applyInitAuditLog gives a fresh init config a local audit file while keeping
+// stdout. explain event reads that file. Presets that already name a file or
+// a non-stdout output are left alone.
+func applyInitAuditLog(cfg *config.Config) {
+	if cfg.Logging.File != "" {
+		return
+	}
+	if cfg.Logging.Output != "" && cfg.Logging.Output != config.DefaultLogOutput {
+		return
+	}
+	cfg.Logging.Output = config.OutputBoth
+	cfg.Logging.File = initAuditLogFile
+}
+
+// omitInertInitEvidence drops default-only blocks that v3 treats as explicit
+// legacy features when they appear in the file. Omitted evidence health stays
+// on, an omitted dashboard snapshot still follows the recorder directory, and
+// an omitted anchor keeps the default interval until an anchor point is set.
+func omitInertInitEvidence(cfg *config.Config) {
+	if !cfg.FlightRecorder.AnchorConfigured() && anchorSettingsAreDefault(cfg.FlightRecorder.Anchor) {
+		cfg.FlightRecorder.Anchor = config.FlightRecorderAnchor{}
+	}
+	if evidenceHealthIsImplicitDefault(cfg.FlightRecorder.EvidenceHealth) {
+		cfg.FlightRecorder.EvidenceHealth = config.FlightRecorderEvidenceHealth{}
+	}
+	if dashboardIsImplicitDefault(cfg.DashboardSnapshot) {
+		cfg.DashboardSnapshot = config.DashboardSnapshot{}
+	}
+}
+
+func anchorSettingsAreDefault(anchor config.FlightRecorderAnchor) bool {
+	if strings.TrimSpace(anchor.RekorURL) != "" || strings.TrimSpace(anchor.RekorKeyPath) != "" ||
+		strings.TrimSpace(anchor.LocalLog) != "" || strings.TrimSpace(anchor.LogID) != "" {
+		return false
+	}
+	if !durationIsDefaultOrEmpty(anchor.Interval, config.DefaultFlightRecorderAnchorInterval) {
+		return false
+	}
+	return anchor.ReceiptThreshold == nil || *anchor.ReceiptThreshold == config.DefaultFlightRecorderAnchorThreshold
+}
+
+func evidenceHealthIsImplicitDefault(health config.FlightRecorderEvidenceHealth) bool {
+	if health.Enabled != nil && !*health.Enabled {
+		return false
+	}
+	return durationIsDefaultOrEmpty(health.SelfAuditInterval, config.DefaultEvidenceHealthSelfAuditInterval) &&
+		durationIsDefaultOrEmpty(health.MaxAnchorLag, config.DefaultEvidenceHealthMaxAnchorLag)
+}
+
+func dashboardIsImplicitDefault(snapshot config.DashboardSnapshot) bool {
+	if snapshot.Enabled != nil && !*snapshot.Enabled {
+		return false
+	}
+	if strings.TrimSpace(snapshot.Path) != "" {
+		return false
+	}
+	return durationIsDefaultOrEmpty(snapshot.Interval, config.DefaultDashboardSnapshotInterval)
+}
+
+func durationIsDefaultOrEmpty(raw string, fallback time.Duration) bool {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return true
+	}
+	parsed, err := time.ParseDuration(raw)
+	return err == nil && parsed == fallback
 }
 
 // flightRecorderInitPaths returns the recorder directory and signing-key path

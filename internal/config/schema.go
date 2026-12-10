@@ -485,8 +485,8 @@ type Config struct {
 	FileSentry               FileSentry              `yaml:"file_sentry"`
 	Sandbox                  Sandbox                 `yaml:"sandbox"`
 	FlightRecorder           FlightRecorder          `yaml:"flight_recorder"`
-	EvidenceProvenance       EvidenceProvenance      `yaml:"evidence_provenance" json:"-"` // startup-only private commitment keyring; no producer consumes it yet
-	DashboardSnapshot        DashboardSnapshot       `yaml:"dashboard_snapshot" json:"-"`  // operational dashboard read-model snapshot, excluded from canonical policy hash
+	EvidenceProvenance       EvidenceProvenance      `yaml:"evidence_provenance" json:"-"`          // startup-only private commitment keyring; no producer consumes it yet
+	DashboardSnapshot        DashboardSnapshot       `yaml:"dashboard_snapshot,omitempty" json:"-"` // operational dashboard read-model snapshot, excluded from canonical policy hash
 	MCPBinaryIntegrity       MCPBinaryIntegrity      `yaml:"mcp_binary_integrity"`
 	MCPToolProvenance        MCPToolProvenance       `yaml:"mcp_tool_provenance"`
 	BehavioralBaseline       BehavioralBaseline      `yaml:"behavioral_baseline"`
@@ -1986,8 +1986,8 @@ type FlightRecorder struct {
 	PostureSignerKey            string                       `yaml:"posture_signer_key" json:"-"`              // pinned Ed25519 public key or public-key file for required containment evidence
 	PostureSignerPublicKey      ed25519.PublicKey            `yaml:"-" json:"-"`                               // parsed at validation; runtime must not reopen PostureSignerKey
 	Completeness                FlightRecorderCompleteness   `yaml:"completeness" json:"-"`                    // restart-only evidence completeness knobs
-	EvidenceHealth              FlightRecorderEvidenceHealth `yaml:"evidence_health" json:"-"`                 // process-local evidence health monitoring
-	Anchor                      FlightRecorderAnchor         `yaml:"anchor" json:"-"`                          // optional runtime receipt-chain anchoring
+	EvidenceHealth              FlightRecorderEvidenceHealth `yaml:"evidence_health,omitempty" json:"-"`       // process-local evidence health monitoring
+	Anchor                      FlightRecorderAnchor         `yaml:"anchor,omitempty" json:"-"`                // optional runtime receipt-chain anchoring
 }
 
 // EffectiveReceiptFormat returns the configured format with the legacy default.

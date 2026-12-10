@@ -334,7 +334,7 @@ func ClassifyMCPToolCallWithOptions(toolName, argsJSON string, protectedPatterns
 		return ActionClassification{Class: ActionClassSecret, Sensitivity: SensitivityProtected, ActionRef: secretPath, OverrideRefs: secretTargets, Confident: true}
 	}
 
-	if looksLikeShellTool(name) || category == "exec" {
+	if looksLikeShellTool(toolName) || category == "exec" {
 		if command := firstMutatingMCPCommand(argsJSON); command != "" {
 			return ActionClassification{Class: ActionClassExec, Sensitivity: classifyShellSensitivity(command, targetPath, protectedPatterns, elevatedPatterns), ActionRef: targetPath, OverrideRefs: targets.refs, Confident: true}
 		}
@@ -1160,7 +1160,9 @@ func firstSecretPath(values []string) string {
 }
 
 func looksLikeShellTool(name string) bool {
-	return containsAny(name, "bash", "shell", "exec", "command", "terminal", "run")
+	// Whole words only. "run" inside "prune" is not a shell tool, and a read
+	// pin still cannot hide a real shell word such as run_shell.
+	return actionclass.NameHasWord(name, "bash", "shell", "exec", "command", "terminal", "run")
 }
 
 func looksLikeWriteTool(name string) bool {
@@ -1288,11 +1290,17 @@ func looksLikeBrowseTool(name string) bool {
 }
 
 // Preserve conservative substring evidence, including concatenated verbs. Only
-// remove known object words behind an explicit read operation.
+// remove known object words behind an explicit read operation. "put" is the
+// exception: it has to be a whole word, a prefix or suffix, a camelCase split,
+// or an interior of the documented input/output carriers. "compute" is not put.
 func looksLikePublishTool(name, argsJSON string) bool {
-	return containsAny(mcpOperationEvidenceName(name, argsJSON), "http", "request", "post", "put", "patch", "publish", "send", "webhook") ||
-		hasMutatingNetworkMethod(argsJSON) ||
-		operationHasWord(name, "upload")
+	evidence := mcpOperationEvidenceName(name, argsJSON)
+	for _, needle := range []string{"http", "request", "post", "put", "patch", "publish", "send", "webhook"} {
+		if actionclass.PublishNeedleMatches(evidence, needle) {
+			return true
+		}
+	}
+	return hasMutatingNetworkMethod(argsJSON) || operationHasWord(name, "upload")
 }
 
 // operationHasWord matches one whole word of the tool component. The server id
