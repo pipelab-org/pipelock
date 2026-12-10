@@ -1463,9 +1463,10 @@ External selections on MCP input require `mcp_input_scanning.enabled: true`.
 These checks also apply to watch selections, so a configured checker cannot
 silently sit behind a disabled input scanner.
 
-Structural tool checks (name collisions, dangerous capabilities, parameter
-names, credential acknowledgments) and drift detection are outside this
-setting, as are DLP, destination controls and tool policy.
+Parameter-name rules and rule-bundle tool-poison rules follow the wording
+setting. Capability wording can inform verified tool drift. Confusable tool
+names, credential acknowledgment binding, drift detection, DLP, destination
+controls and tool policy are governed independently of the wording setting.
 
 A `tools/list` response never earns adaptive clean credit: the inventory
 envelope carries no assessment of its own. The description assessment is also

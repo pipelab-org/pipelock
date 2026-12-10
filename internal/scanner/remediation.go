@@ -1343,7 +1343,12 @@ func containsLowerASCII(text, phrase string) bool {
 // came from inbound DLP rather than prompt-injection wording.
 func isSSEStreamDLPReason(lowerReason string) bool {
 	return strings.Contains(lowerReason, "sse stream finding: dlp:") ||
-		strings.Contains(lowerReason, "sse stream finding: cross-event dlp:")
+		strings.Contains(lowerReason, "sse stream finding: cross-event dlp:") ||
+		strings.Contains(lowerReason, "a2a stream finding: a2a: dlp:") ||
+		strings.Contains(lowerReason, "a2a stream finding: dlp (action=warn):") ||
+		strings.Contains(lowerReason, "a2a stream finding: dlp in sse metadata:") ||
+		strings.Contains(lowerReason, "a2a stream finding: informational json card run (action=warn)") ||
+		strings.Contains(lowerReason, "a2a stream finding: cross-event dlp detected:")
 }
 
 // OperatorHintForResult is OperatorHintFor with Reason-based disambiguation. Use

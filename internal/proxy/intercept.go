@@ -3592,7 +3592,8 @@ func newInterceptHandler(
 					// ActionAsk: no HITL terminal available inside intercepted tunnels,
 					// so fail-closed to block (consistent with HITL non-terminal default).
 					if !interceptRespExempt {
-						interceptRecordFinding(ic, upstreamWordingSignal(), responseScanLayer, reason)
+						sig := decide.UpgradedWarningSignal(originalAction, upstreamWordingSignal())
+						interceptRecordFinding(ic, sig, responseScanLayer, reason)
 					}
 					ic.Logger.LogBlocked(actx, responseScanLayer, reason)
 					ic.Metrics.RecordTLSResponseBlocked("injection")

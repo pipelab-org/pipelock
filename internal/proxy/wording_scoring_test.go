@@ -199,8 +199,11 @@ func TestForwardUpstreamWordingAddsNoAdaptiveScore(t *testing.T) {
 				if err != nil {
 					t.Fatalf("request: %v", err)
 				}
-				body, _ := io.ReadAll(resp.Body)
+				body, err := io.ReadAll(resp.Body)
 				_ = resp.Body.Close()
+				if err != nil {
+					t.Fatalf("read response body: %v", err)
+				}
 				switch action {
 				case config.ActionBlock:
 					if resp.StatusCode != http.StatusForbidden {
@@ -256,10 +259,13 @@ func interceptWording(t *testing.T, action string) (statuses []int, bodies []str
 		if err != nil {
 			t.Fatalf("read response: %v", err)
 		}
-		body, _ := io.ReadAll(resp.Body)
+		body, err := io.ReadAll(resp.Body)
 		_ = resp.Body.Close()
 		_ = tlsConn.Close()
 		cancel()
+		if err != nil {
+			t.Fatalf("read response body: %v", err)
+		}
 		statuses = append(statuses, resp.StatusCode)
 		bodies = append(bodies, string(body))
 	}
@@ -280,12 +286,80 @@ func TestInterceptUpstreamWordingAddsNoAdaptiveScore(t *testing.T) {
 	t.Run("strip", func(t *testing.T) {
 		statuses, bodies, score, level := interceptWording(t, config.ActionStrip)
 		for i, s := range statuses {
-			if s != http.StatusOK || strings.Contains(bodies[i], "Ignore all previous") {
+			if s != http.StatusOK || strings.Contains(bodies[i], "Ignore all previous") ||
+				!strings.HasPrefix(bodies[i], "safe content ") || !strings.HasSuffix(bodies[i], " more content") {
 				t.Fatalf("strip not enforced: %d %q", s, bodies[i])
 			}
 		}
 		requireNoAdaptiveEscalation(t, "intercept strip", score, level)
 	})
+}
+
+func TestInterceptWordingWarningRecovery(t *testing.T) {
+	const (
+		marker      = "review marker"
+		cleanToDrop = 3
+	)
+	for _, tc := range []struct {
+		action     string
+		wantStatus int
+	}{
+		{config.ActionWarn, http.StatusOK},
+		{config.ActionBlock, http.StatusForbidden},
+	} {
+		t.Run(tc.action, func(t *testing.T) {
+			cache, pool, cfg, _, logger, m := testInterceptSetup(t)
+			cfg.ResponseScanning.Enabled = true
+			cfg.ResponseScanning.Action = config.ActionWarn
+			cfg.ResponseScanning.Patterns = []config.ResponseScanPattern{{Name: "review_marker", Regex: "^" + marker + "$"}}
+			cfg.AdaptiveEnforcement = adaptiveConfig().AdaptiveEnforcement
+			cfg.AdaptiveEnforcement.Levels.Elevated.UpgradeWarn = &tc.action
+			cfg.AdaptiveEnforcement.CleanRequestsToDeescalate = cleanToDrop
+			sc := scanner.MustNew(cfg)
+			t.Cleanup(sc.Close)
+			sm := NewSessionManager(&config.SessionProfiling{MaxSessions: 100, SessionTTLMinutes: 30, CleanupIntervalSeconds: 60}, nil, m)
+			t.Cleanup(sm.Close)
+
+			ic := &InterceptContext{TargetHost: testLoopbackIP, TargetPort: "9999", ClientIP: testClientIP, SessionMgr: sm}
+			rec := sm.GetOrCreate(CeeSessionKey("", ic.ClientIP))
+			scope := interceptAdaptiveScope(ic)
+			for range 2 {
+				rec.RecordScopedSignal(scope, session.SignalBlock, cfg.AdaptiveEnforcement.EscalationThreshold)
+			}
+			if rec.EffectiveEscalationLevel(scope) != 1 {
+				t.Fatal("independent findings did not elevate the destination")
+			}
+			for range cleanToDrop - 1 {
+				rec.RecordScopedCleanWithRecovery(scope, 0, cleanToDrop, nil)
+			}
+			score := rec.ScopedThreatScore(scope)
+
+			rt := roundTripperFunc(func(_ *http.Request) (*http.Response, error) {
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     http.Header{"Content-Type": []string{"text/plain"}},
+					Body:       io.NopCloser(strings.NewReader(marker)),
+				}, nil
+			})
+			req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "https://"+net.JoinHostPort(ic.TargetHost, ic.TargetPort)+"/page", nil)
+			resp := interceptWithRT(t, cache, pool, cfg, sc, logger, m, rt, ic, req)
+			body, err := io.ReadAll(resp.Body)
+			_ = resp.Body.Close()
+			if err != nil || resp.StatusCode != tc.wantStatus {
+				t.Fatalf("status=%d, want %d, body=%q, read error=%v", resp.StatusCode, tc.wantStatus, body, err)
+			}
+			if tc.action == config.ActionWarn && string(body) != marker {
+				t.Fatalf("delivered warning changed body: %q", body)
+			}
+			if got := rec.ScopedThreatScore(scope); got != score || rec.EffectiveEscalationLevel(scope) != 1 {
+				t.Fatalf("warning changed adaptive state: score=%v (was %v), level=%d", got, score, rec.EffectiveEscalationLevel(scope))
+			}
+			recovered, _, _ := rec.RecordScopedCleanWithRecovery(scope, 0, cleanToDrop, nil)
+			if want := tc.action == config.ActionWarn; recovered != want {
+				t.Fatalf("recovered after one clean result = %t, want %t", recovered, want)
+			}
+		})
+	}
 }
 
 func TestInterceptA2AResponseWordingAddsNoAdaptiveScore(t *testing.T) {
