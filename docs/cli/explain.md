@@ -128,7 +128,7 @@ Text output includes `Wording assessment: <status> (basic)`; JSON includes `asse
 |---|---|
 | `off` | Wording detection is disabled. |
 | `not_assessed` | No wording view was evaluated, including empty input. |
-| `benign` | The configured wording checker completed without findings. |
+| `benign` | The built-in wording check completed without findings. |
 | `partial` | Only the built-in core patterns ran; this does not qualify for recovery. |
 | `finding` | Enforcing, warned, observed or suppressed wording findings were recorded. |
 | `incomplete` | Inspection failed. |

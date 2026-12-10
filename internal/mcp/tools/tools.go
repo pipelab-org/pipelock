@@ -2526,14 +2526,7 @@ func scanToolsSingle(ctx context.Context, line []byte, sc *scanner.Scanner, cfg 
 		return ToolScanResult{IsToolsList: true, Clean: false, ResourceLimit: resourceLimit, RPCID: rpc.ID, ToolNames: names, ToolDefs: tools, Assessment: incompleteDescriptionAssessment}
 	}
 
-	matches, observations, capacityExceeded, epochChanged, assessment, checkerDiagnostic := scanToolDefsAssessed(ctx, tools, sc, cfg)
-	if descriptionsWithheld(sc, assessment) {
-		detail := "injection checker " + assessment.Checker + " did not assess the tool descriptions"
-		if checkerDiagnostic != "" {
-			detail += " (" + checkerDiagnostic + ")"
-		}
-		return ToolScanResult{IsToolsList: true, Clean: false, ResourceLimit: ResourceLimitInjectionChecker, ResourceDetail: detail, RPCID: rpc.ID, ToolNames: names, ToolDefs: tools, Observations: observations, Assessment: assessment}
-	}
+	matches, observations, capacityExceeded, epochChanged, assessment := scanToolDefsAssessed(ctx, tools, sc, cfg)
 	if epochChanged {
 		return ToolScanResult{IsToolsList: true, Clean: false, ResourceLimit: "tool_definition_baseline_reset", RPCID: rpc.ID, ToolNames: names, ToolDefs: tools, Observations: observations, Assessment: incompleteDescriptionAssessment}
 	}
@@ -2817,21 +2810,18 @@ func incompleteOr(a scanner.InjectionAssessment, stopped bool) scanner.Injection
 var incompleteDescriptionAssessment = scanner.InjectionAssessment{Checker: scanner.InjectionCheckerBasic, Status: scanner.AssessmentIncomplete}
 
 func scanToolDefsContext(ctx context.Context, tools []ToolDef, sc *scanner.Scanner, cfg *ToolScanConfig) (matches, observations []ToolScanMatch, capacityExceeded, epochChanged bool) {
-	matches, observations, capacityExceeded, epochChanged, _, _ = scanToolDefsAssessed(ctx, tools, sc, cfg)
+	matches, observations, capacityExceeded, epochChanged, _ = scanToolDefsAssessed(ctx, tools, sc, cfg)
 	return matches, observations, capacityExceeded, epochChanged
 }
 
 // scanToolDefsAssessed is scanToolDefsContext plus the aggregate wording
 // assessment of every tool's description text.
-func scanToolDefsAssessed(ctx context.Context, tools []ToolDef, sc *scanner.Scanner, cfg *ToolScanConfig) (matches, observations []ToolScanMatch, capacityExceeded, epochChanged bool, assessment scanner.InjectionAssessment, checkerDiagnostic string) {
+func scanToolDefsAssessed(ctx context.Context, tools []ToolDef, sc *scanner.Scanner, cfg *ToolScanConfig) (matches, observations []ToolScanMatch, capacityExceeded, epochChanged bool, assessment scanner.InjectionAssessment) {
 	assessment = scanner.InjectionAssessment{Checker: scanner.InjectionCheckerBasic, Status: scanner.AssessmentNotAssessed}
 	if cfg.HeaderContractsOnly {
-		return nil, nil, false, false, assessment, checkerDiagnostic
+		return nil, nil, false, false, assessment
 	}
-	// Tool descriptions are their own wording surface: the description
-	// selection can lower the built-in wording mode here, never raise it.
-	ctx = scanner.WithInjectionSurface(ctx, config.InjectionSurfaceMCPToolDescription)
-	wordingMode := sc.PromptInjectionModeFor(ctx)
+	wordingMode := sc.PromptInjectionMode()
 	if wordingMode == config.ActionAllow {
 		assessment.Status = scanner.AssessmentOff
 	}
@@ -2873,7 +2863,7 @@ func scanToolDefsAssessed(ctx context.Context, tools []ToolDef, sc *scanner.Scan
 	} else if cfg.DetectDrift {
 		resp, established, epochChanged := driftBaselineForResponse.BeginInventoryResponseAtEpoch(cfg.ExpectedDriftEpoch)
 		if epochChanged {
-			return nil, nil, false, true, incompleteOr(assessment, true), checkerDiagnostic
+			return nil, nil, false, true, incompleteOr(assessment, true)
 		}
 		establishedBeforeResponse = established
 		// Deferred so every exit, including a mid-loop epoch change or
@@ -2900,34 +2890,10 @@ func scanToolDefsAssessed(ctx context.Context, tools []ToolDef, sc *scanner.Scan
 		}
 	}
 
-	// An external checker that owns the description surface reads every
-	// description as one item; the built-in wording rules do not run here.
-	external, externalOK := assessToolDescriptions(ctx, sc, prescans)
-	if externalOK {
-		assessment, assessedAny = external.ext.Recovery(), true
-		if external.ext.Block() && !external.ext.Finding() {
-			checkerDiagnostic = external.ext.DiagnosticReason()
-		}
-	}
-	// A block-mode checker that found injection, or could not assess the
-	// list, refuses the whole response. Definitions the agent never receives
-	// must not become the drift baseline, whatever mcp_tool_scanning.action is.
-	checkerRefused := externalOK && external.ext.Block()
-
 	for toolIndex, tool := range tools {
 		var match ToolScanMatch
 		match.ToolName = tool.Name
 		hasFinding := false
-		if externalOK && external.flags(toolIndex) {
-			finding := CheckerPatternPrefix + external.ext.Checker
-			if external.ext.Block() {
-				match.Injection = append(match.Injection, scanner.ResponseMatch{PatternName: finding})
-				hasFinding = true
-			} else {
-				observations = append(observations, ToolScanMatch{ToolName: tool.Name, ToolPoison: []string{finding}})
-			}
-		}
-
 		if confusableNames[tool.Name] {
 			match.ToolPoison = append(match.ToolPoison, "Confusable Tool Name Collision")
 			hasFinding = true
@@ -3134,7 +3100,7 @@ func scanToolDefsAssessed(ctx context.Context, tools []ToolDef, sc *scanner.Scan
 			// in it reaches the agent. No definition in it may become a
 			// baseline, not even a scanner-clean new tool or a descriptive
 			// change that block mode would otherwise accept.
-			refused := responseAckRefused || checkerRefused
+			refused := responseAckRefused
 			promoteNew := !refused && (!blocking || !hasFinding)
 			promoteChanged := !refused && !blocking
 			promoteAccepted := !refused && (!blocking || !hasFinding)
@@ -3182,7 +3148,7 @@ func scanToolDefsAssessed(ctx context.Context, tools []ToolDef, sc *scanner.Scan
 				},
 			})
 			if eval.EpochChanged {
-				return matches, observations, false, true, incompleteOr(assessment, true), checkerDiagnostic
+				return matches, observations, false, true, incompleteOr(assessment, true)
 			}
 			if eval.CapacityExceeded {
 				capacityExceeded = true
@@ -3236,7 +3202,7 @@ func scanToolDefsAssessed(ctx context.Context, tools []ToolDef, sc *scanner.Scan
 		}
 	}
 
-	return matches, observations, capacityExceeded, false, incompleteOr(assessment, false), checkerDiagnostic
+	return matches, observations, capacityExceeded, false, incompleteOr(assessment, false)
 }
 
 func confusableToolNameCollisions(tools []ToolDef) map[string]bool {

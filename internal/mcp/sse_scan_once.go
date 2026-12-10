@@ -28,7 +28,7 @@ func withSSEViewStats(ctx context.Context, stats *sseViewStats) context.Context 
 // Variable-sized field-tail loops scan directly so their field count cannot
 // grow this cache. Every new event starts empty.
 // Findings, partial scans and warnings run again to preserve their hooks and
-// evidence. Other checkers never reuse an assessment here.
+// evidence.
 type sseScanOnce struct {
 	ctx   context.Context
 	sc    *scanner.Scanner

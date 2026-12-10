@@ -94,6 +94,29 @@ func TestCheckCmd_BadConfig(t *testing.T) {
 	}
 }
 
+func TestCheckCmdRejectsRetiredInjectionMaps(t *testing.T) {
+	for _, key := range []string{"checkers", "surfaces"} {
+		t.Run(key, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "pipelock.yaml")
+			yaml := "prompt_injection_detection: {" + key + ": {}}"
+			if err := os.WriteFile(path, []byte(yaml), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			cmd := CheckCmd()
+			cmd.SetArgs([]string{"--config", path})
+			err := cmd.Execute()
+			if err == nil {
+				t.Fatal("check accepted a retired config map")
+			}
+			for _, part := range []string{"prompt_injection_detection." + key, "prompt_injection_detection.enabled", "prompt_injection_detection.action"} {
+				if !strings.Contains(err.Error(), part) {
+					t.Errorf("diagnostic %q omits %q", err, part)
+				}
+			}
+		})
+	}
+}
+
 func TestCheckCmd_ScanURLAllowed(t *testing.T) {
 	// Start a mock server the scanner won't block.
 	var lc net.ListenConfig

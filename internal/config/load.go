@@ -326,12 +326,51 @@ func loadBytes(data []byte, sourceName, configDir string, opts loadOptions) (*Co
 	return cfg, nil
 }
 
+type retiredPromptInjectionError struct {
+	fields []string
+	cause  error
+}
+
+func (e *retiredPromptInjectionError) reason() string {
+	return "retired config keys (" + strings.Join(e.fields, ", ") +
+		"); use prompt_injection_detection.enabled and prompt_injection_detection.action for global wording settings"
+}
+
+func (e *retiredPromptInjectionError) Error() string { return e.reason() + ": " + e.cause.Error() }
+func (e *retiredPromptInjectionError) Unwrap() error { return e.cause }
+
+// RetiredPromptInjectionReason exposes the migration hint without including the
+// underlying YAML error, which may contain sensitive configuration values.
+func RetiredPromptInjectionReason(err error) (string, bool) {
+	var retired *retiredPromptInjectionError
+	if !errors.As(err, &retired) {
+		return "", false
+	}
+	return retired.reason(), true
+}
+
 // clarifyRemovedField turns yaml.v3's generic unknown-field error into an
 // actionable migration error for fields that were removed because the runtime
 // never enforced them. Each entry names the yaml key and the struct type the
 // strict decoder reports it against, so an operator carrying a stale key on
 // upgrade gets "remove it" guidance instead of a bare "field not found".
 func clarifyRemovedField(err error) error {
+	var yamlErr *yaml.TypeError
+	if errors.As(err, &yamlErr) {
+		var fields []string
+		for _, key := range []string{"checkers", "surfaces"} {
+			for _, detail := range yamlErr.Errors {
+				_, message, _ := strings.Cut(detail, ": ")
+				if message == "field "+key+" not found in type config.PromptInjectionDetection" {
+					fields = append(fields, "prompt_injection_detection."+key)
+					break
+				}
+			}
+		}
+		if len(fields) > 0 {
+			return &retiredPromptInjectionError{fields: fields, cause: err}
+		}
+	}
 	type removed struct {
 		key  string
 		typ  string

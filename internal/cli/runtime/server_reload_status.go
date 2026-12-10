@@ -166,6 +166,9 @@ func (s *Server) reloadEventLocked(event config.ReloadEvent, trigger string) pro
 		s.finishReloadLocked(&reloadAttempt{before: s.liveConfig(), sourceHash: event.SourceHash}, event.Err)
 		if s.reloadOutcome.Verdict == proxy.ReloadRejected {
 			s.reloadOutcome.Reason = "configuration loading or validation failed; inspect daemon logs for details"
+			if reason, ok := config.RetiredPromptInjectionReason(event.Err); ok {
+				s.reloadOutcome.Reason = reason
+			}
 		}
 		s.revokeUnavailableAckKey()
 	} else if err := s.reloadLocked(event.Config); err != nil {

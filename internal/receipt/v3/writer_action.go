@@ -429,7 +429,6 @@ func registerActionProjection() *receiptcontent.Producer {
 	schema.Fields["session.task_id"] = receiptcontent.ProvenTaskID
 	schema.Fields["policy.hash"] = receiptcontent.ComputedDigest
 	schema.Fields["normalization.digest"] = receiptcontent.ComputedDigest
-	schema.Fields["checker.config_hash"] = receiptcontent.ComputedDigest
 	const source = "session.taint_sources[]."
 	schema.Fields[source+"kind"] = receiptcontent.Enum
 	schema.Enums[source+"kind"] = receiptcontent.StandardTaintSourceKinds()

@@ -161,7 +161,6 @@ var wireFields = map[string]map[string]fieldSpec{
 		"ask":                 {"Ask", false},
 		"attempt":             {"positive", false},
 		"caller":              {"Caller", true},
-		"checker":             {"Checker", false},
 		"contestation_window": {"string", false},
 		"contract":            {"Contract", false},
 		"data":                {"Data", true},
@@ -208,13 +207,6 @@ var wireFields = map[string]map[string]fieldSpec{
 		"issuer":    {"string", false},
 		"resource":  {"string", false},
 		"subject":   {"string", false},
-	},
-	"Checker": {
-		"config_hash": {"digest", false},
-		"disposition": {"@checker_disposition", true},
-		"mode":        {"@checker_mode", true},
-		"selection":   {"@checker_selection", true},
-		"surface":     {"@checker_surface", true},
 	},
 	"Common": {
 		"body":   {"object", true},
@@ -392,10 +384,6 @@ var wireEnums = map[string][]string{
 	"ask_channel":          {"approval_api", "host_prompt"},
 	"authn":                {"mcp_door_verified", "none"},
 	"boundary":             {"approval_prompt", "downstream_delivery", "hook_execution", "none", "redirect_dispatch", "tunnel_open", "upstream_send"},
-	"checker_disposition":  {"error", "flagged", "not_run", "passed"},
-	"checker_mode":         {"block", "off", "warn"},
-	"checker_selection":    {"configured", "fallback", "unavailable"},
-	"checker_surface":      {"browser_shield", "hook_tool_input", "hook_tool_result", "http_request_body", "http_response", "mcp_tool_description", "mcp_tool_input", "mcp_tool_result", "scan_api"},
 	"close_reason":         {"rollover", "shutdown"},
 	"ended":                {"closed", "unsealed", "write_error"},
 	"outcome":              {"attempt_unknown", "completed", "failed_after_attempt", "failed_before_attempt", "not_released"},
@@ -424,11 +412,6 @@ var wireConditions = map[string][]conditionalSpec{
 		{"authn", "mcp_door_verified", []string{"client_id", "issuer", "resource", "subject"}, nil, nil},
 		{"authn", "none", nil, []string{"client_id", "issuer", "resource", "subject"}, nil},
 	},
-	"Checker": {
-		{"selection", "unavailable", nil, []string{"config_hash"}, map[string]any{"disposition": "not_run"}},
-		{"selection", "configured", []string{"config_hash"}, nil, nil},
-		{"selection", "fallback", []string{"config_hash"}, nil, nil},
-	},
 }
 
 var normalizationProfiles = map[string]string{}
@@ -453,7 +436,6 @@ type Action struct {
 	Ask                *Ask           `json:"ask,omitempty"`
 	Attempt            *int64         `json:"attempt,omitempty"`
 	Caller             Caller         `json:"caller"`
-	Checker            *Checker       `json:"checker,omitempty"`
 	ContestationWindow string         `json:"contestation_window,omitempty"`
 	Contract           *Contract      `json:"contract,omitempty"`
 	Data               Data           `json:"data"`
@@ -503,14 +485,6 @@ type Caller struct {
 	Issuer   string `json:"issuer,omitempty"`
 	Resource string `json:"resource,omitempty"`
 	Subject  string `json:"subject,omitempty"`
-}
-
-type Checker struct {
-	ConfigHash  string `json:"config_hash,omitempty"`
-	Disposition string `json:"disposition"`
-	Mode        string `json:"mode"`
-	Selection   string `json:"selection"`
-	Surface     string `json:"surface"`
 }
 
 type Common struct {

@@ -53,32 +53,6 @@
         ],
         "value": "none"
       }
-    ],
-    "Checker": [
-      {
-        "equals": {
-          "disposition": "not_run"
-        },
-        "field": "selection",
-        "forbid": [
-          "config_hash"
-        ],
-        "value": "unavailable"
-      },
-      {
-        "field": "selection",
-        "require": [
-          "config_hash"
-        ],
-        "value": "configured"
-      },
-      {
-        "field": "selection",
-        "require": [
-          "config_hash"
-        ],
-        "value": "fallback"
-      }
     ]
   },
   "enums": {
@@ -116,33 +90,6 @@
       "redirect_dispatch",
       "tunnel_open",
       "upstream_send"
-    ],
-    "checker_disposition": [
-      "error",
-      "flagged",
-      "not_run",
-      "passed"
-    ],
-    "checker_mode": [
-      "block",
-      "off",
-      "warn"
-    ],
-    "checker_selection": [
-      "configured",
-      "fallback",
-      "unavailable"
-    ],
-    "checker_surface": [
-      "browser_shield",
-      "hook_tool_input",
-      "hook_tool_result",
-      "http_request_body",
-      "http_response",
-      "mcp_tool_description",
-      "mcp_tool_input",
-      "mcp_tool_result",
-      "scan_api"
     ],
     "close_reason": [
       "rollover",
@@ -320,10 +267,6 @@
         "Caller",
         true
       ],
-      "checker": [
-        "Checker",
-        false
-      ],
       "contestation_window": [
         "string",
         false
@@ -489,28 +432,6 @@
       "subject": [
         "string",
         false
-      ]
-    },
-    "Checker": {
-      "config_hash": [
-        "digest",
-        false
-      ],
-      "disposition": [
-        "@checker_disposition",
-        true
-      ],
-      "mode": [
-        "@checker_mode",
-        true
-      ],
-      "selection": [
-        "@checker_selection",
-        true
-      ],
-      "surface": [
-        "@checker_surface",
-        true
       ]
     },
     "Common": {

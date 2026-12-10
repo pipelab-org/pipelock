@@ -737,7 +737,6 @@ internal/
     setup/             `pipelock init sidecar`: companion-proxy manifest generation (K8s)
   config/              YAML config, validation, defaults, hot-reload (fsnotify)
   scanner/             Ordered URL scanning pipeline + response injection detection
-  checker/             Versioned content-assessment protocol and HTTP client; no runtime integration
   audit/               Structured JSON logging (zerolog) + event emission dispatch
   proxy/               HTTP proxy: fetch, forward (CONNECT), WebSocket, DNS pinning, TLS
   mcp/                 MCP proxy + bidirectional scanning + tool poisoning + chains

@@ -21,7 +21,6 @@ import (
 
 	"github.com/luckyPipewrench/pipelock/internal/ael"
 	"github.com/luckyPipewrench/pipelock/internal/capture"
-	"github.com/luckyPipewrench/pipelock/internal/checker"
 	"github.com/luckyPipewrench/pipelock/internal/config"
 	decide "github.com/luckyPipewrench/pipelock/internal/decide"
 	"github.com/luckyPipewrench/pipelock/internal/envcontrol"
@@ -433,13 +432,6 @@ func ForwardScanned(reader transport.MessageReader, writer transport.MessageWrit
 	sc := opts.scanner()
 	approver := opts.Approver
 	toolCfg := opts.toolCfg()
-	// A scanner can be supplied independently of the proxy's tool config.
-	// Preserve description checking even for callers that omit the latter.
-	_, descriptionDecider := sc.InjectionCheckers().Decider(config.InjectionSurfaceMCPToolDescription)
-	if toolCfg == nil && (descriptionDecider || sc.InjectionCheckers().Watches(config.InjectionSurfaceMCPToolDescription)) {
-		// ack-exempt: the caller supplied no tool configuration to carry acknowledgments from.
-		toolCfg = &tools.ToolScanConfig{Action: config.ActionWarn}
-	}
 	if toolCfg != nil && (opts.validateToolHeaders || opts.toolContractDiscovery) {
 		copyCfg := *toolCfg
 		copyCfg.RequireHeaderContracts = true
@@ -782,9 +774,6 @@ func ForwardScanned(reader transport.MessageReader, writer transport.MessageWrit
 			}
 		}
 
-		// The matched request's method reaches checker items as a fixed category.
-		lineScanOpts := respScanOpts.withRequestMethod(trackedMethod)
-
 		switch stream := baseWriter.(type) {
 		case *mcpV3NetworkStreamWriter:
 			writer = stream.messageWriter(line, frame, correlated)
@@ -1053,7 +1042,7 @@ func ForwardScanned(reader transport.MessageReader, writer transport.MessageWrit
 			if toolResult.IsToolsList && (!toolAcknowledged || !toolResult.Clean) {
 				toolCaptureAction := config.ActionAllow
 				if !toolResult.Clean {
-					if toolResult.ResourceLimit != "" || toolResult.CredentialAckRefused() || toolResult.CheckerBlocked() {
+					if toolResult.ResourceLimit != "" || toolResult.CredentialAckRefused() {
 						// Both refuse under every action, so record the block.
 						toolCaptureAction = config.ActionBlock
 					} else if toolCfg.Action != "" {
@@ -1084,11 +1073,6 @@ func ForwardScanned(reader transport.MessageReader, writer transport.MessageWrit
 					// A capacity result means the response cannot become a complete
 					// security baseline. Policy warn/strip would forward an
 					// uninspectable definition, so this outcome is always a block.
-					toolAction = config.ActionBlock
-				}
-				if toolResult.CheckerBlocked() {
-					// The selected external checker found injection in block
-					// mode. Its mode, not mcp_tool_scanning.action, decides.
 					toolAction = config.ActionBlock
 				}
 				if toolResult.CredentialAckRefused() {
@@ -1122,8 +1106,6 @@ func ForwardScanned(reader transport.MessageReader, writer transport.MessageWrit
 						}
 					} else if toolResult.CredentialAckRefused() {
 						blockReason = "tools/list refused: a credential-request acknowledgment no longer matches its tool"
-					} else if toolResult.CheckerBlocked() {
-						blockReason = "tools/list refused: the selected injection checker found injection in a tool description"
 					} else if toolScanHasDrift(toolResult) && toolCfg.DriftRemediation != "" {
 						blockReason = "tool definition drift detected; " + toolCfg.DriftRemediation
 					}
@@ -1231,9 +1213,9 @@ func ForwardScanned(reader transport.MessageReader, writer transport.MessageWrit
 		// nil-tool-config full-response scanning contract (ScanResponseDispatch)
 		// rather than exempting tool descriptions that nobody has inspected.
 		if isToolsList && !toolCfg.HeaderContractsOnly {
-			verdict = scanToolsListNonToolFieldsContext(withRequestMethodContext(opts.warnContext(), trackedMethod), line, sc, lineScanOpts)
+			verdict = scanToolsListNonToolFieldsContext(opts.warnContext(), line, sc, respScanOpts)
 		} else {
-			a2aOpts := opts.a2aResponseOpts(lineScanOpts)
+			a2aOpts := opts.a2aResponseOpts(respScanOpts)
 			a2aOpts.Method = trackedMethod
 			if opts.requireReceipts() || opts.receiptEffects.enabled {
 				a2aOpts.ConfirmCardAcceptance = func(candidate AgentCardScanResult) error {
@@ -1444,7 +1426,7 @@ func ForwardScanned(reader transport.MessageReader, writer transport.MessageWrit
 						outbound = blockResponseReason(verdict.ID, "inbound DLP finding cannot be safely stripped")
 						writeContext = "writing block response"
 					} else {
-						actualAction, msg := stripOrBlockMessageWithOptions(line, sc, logW, verdict.ID, opts.warnContext(), lineScanOpts)
+						actualAction, msg := stripOrBlockMessageWithOptions(line, sc, logW, verdict.ID, opts.warnContext(), respScanOpts)
 						effectiveAction = actualAction
 						outbound = msg
 						writeContext = "writing strip/block response"
@@ -1467,7 +1449,7 @@ func ForwardScanned(reader transport.MessageReader, writer transport.MessageWrit
 				outbound = blockResponseReason(verdict.ID, "inbound DLP finding cannot be safely stripped")
 				writeContext = "writing block response"
 			} else {
-				actualAction, msg := stripOrBlockMessageWithOptions(line, sc, logW, verdict.ID, opts.warnContext(), lineScanOpts)
+				actualAction, msg := stripOrBlockMessageWithOptions(line, sc, logW, verdict.ID, opts.warnContext(), respScanOpts)
 				effectiveAction = actualAction
 				outbound = msg
 				writeContext = "writing strip/block response"
@@ -1633,11 +1615,8 @@ func writeUnparseableResponse(o unparseableResponseOptions) (bool, []byte, error
 	denialAudit := mcpResponseInspectionBlockAudit("MCP response is unparseable")
 	_, _ = fmt.Fprintf(logW, "pipelock: line %d: %s\n", lineNum, detail)
 	scanCtx := opts.warnContext()
-	rawResult := sc.ScanBufferedInjection(checker.WithItemContext(scanCtx, checker.AbsentField(checker.FieldMCPMessage, checker.AbsentUnparseable), checker.AbsentField(checker.FieldMCPMethod, checker.AbsentUnparseable)), scanner.BufferedInjectionScan{Surface: config.InjectionSurfaceMCPToolResult, Transport: mcpCheckerTransport(scanCtx), Content: string(frame.Raw)})
+	rawResult := sc.ScanResponse(scanCtx, string(frame.Raw))
 	foundInjection := !rawResult.Clean
-	if rawResult.Failed() && sc.ExternalInjectionSurface(config.InjectionSurfaceMCPToolResult) {
-		foundInjection = false
-	}
 	if foundInjection {
 		_, _ = fmt.Fprintf(logW, "pipelock: line %d: injection in non-JSON content (%s)\n", lineNum, strings.Join(matchNames(rawResult.Matches), ", "))
 	}
@@ -2042,7 +2021,7 @@ func stripResponse(line []byte, sc *scanner.Scanner) ([]byte, error) {
 
 func stripResponseWithOptions(line []byte, sc *scanner.Scanner, ctx context.Context, opts ResponseScanOptions) ([]byte, error) {
 	scan := stripResponseScanner(func(text string) scanner.ResponseScanResult {
-		return sc.ScanResponseWithSuppress(scanner.WithInjectionSurface(ctx, config.InjectionSurfaceMCPToolResult), text, opts.Target, opts.Suppress)
+		return sc.ScanResponseWithSuppress(ctx, text, opts.Target, opts.Suppress)
 	})
 	out, err := stripResponseDepth(line, scan, 0)
 	if err != nil {

@@ -53,32 +53,6 @@
         ],
         "value": "none"
       }
-    ],
-    "Checker": [
-      {
-        "equals": {
-          "disposition": "not_run"
-        },
-        "field": "selection",
-        "forbid": [
-          "config_hash"
-        ],
-        "value": "unavailable"
-      },
-      {
-        "field": "selection",
-        "require": [
-          "config_hash"
-        ],
-        "value": "configured"
-      },
-      {
-        "field": "selection",
-        "require": [
-          "config_hash"
-        ],
-        "value": "fallback"
-      }
     ]
   },
   "emit_attribution": {
@@ -99,11 +73,11 @@
       "when": "When `recoverDeferredActions` selects this receipt call"
     },
     "internal/mcp/defer_resolution.go/(*deferredReceiptSettlement).commitRelease/settleResult/fe65a6480ec69bdd": {
-      "fields": "Set `phase`, `effect_relation`, and `outcome_class` from the observed result. Use the original intent action ID. Set `policy.source` to `request_snapshot` with the digest of the deciding revision if retained. Otherwise use `unavailable` and omit `hash`. `caller.authn` is `none`. Copy `taint` and `session` when the decision set them. Omit `checker` and `normalization`.",
+      "fields": "Set `phase`, `effect_relation`, and `outcome_class` from the observed result. Use the original intent action ID. Set `policy.source` to `request_snapshot` with the digest of the deciding revision if retained. Otherwise use `unavailable` and omit `hash`. `caller.authn` is `none`. Copy `taint` and `session` when the decision set them. Omit `normalization`.",
       "when": "The release closes to a block after the release intent was recorded."
     },
     "internal/mcp/defer_resolution.go/(*deferredReceiptSettlement).commitRelease/emitMCPToolReceipt/9527a1f960a23f9e": {
-      "fields": "Set `phase` and `effect_relation` from the send decision. Use the new release intent action ID and carry the supplied parent action ID and authority session when present. Set `policy.source` to `request_snapshot` with the digest of the deciding revision if retained. Otherwise use `unavailable` and omit `hash`. `caller.authn` is `none`. Omit `checker` and `normalization`.",
+      "fields": "Set `phase` and `effect_relation` from the send decision. Use the new release intent action ID and carry the supplied parent action ID and authority session when present. Set `policy.source` to `request_snapshot` with the digest of the deciding revision if retained. Otherwise use `unavailable` and omit `hash`. `caller.authn` is `none`. Omit `normalization`.",
       "when": "The release journal is pending and the allow resolution receipt was written. Record the released request intent before sending."
     },
     "internal/mcp/input.go/ForwardScannedInput/emitHoldFailureResolution/c5e45125cddef802": {
@@ -119,27 +93,27 @@
       "when": "`redactErr != nil`. Records `ActionBlock`"
     },
     "internal/mcp/input.go/ForwardScannedInput/emitMCPToolReceipt/256763ef8d42b2fc": {
-      "fields": "Set `phase` and `effect_relation` from the send decision. Set `policy.source` to `request_snapshot` with the digest of the deciding revision if retained. Otherwise use `unavailable` and omit `hash`. `caller.authn` is `none`. Copy `taint` and `session` when the decision set them. Include `contract` when the decision sets the contract gate result. Include `redaction` when the applied rewrite carries a summary. Omit `checker` and `normalization`.",
+      "fields": "Set `phase` and `effect_relation` from the send decision. Set `policy.source` to `request_snapshot` with the digest of the deciding revision if retained. Otherwise use `unavailable` and omit `hash`. `caller.authn` is `none`. Copy `taint` and `session` when the decision set them. Include `contract` when the decision sets the contract gate result. Include `redaction` when the applied rewrite carries a summary. Omit `normalization`.",
       "when": "The stdio input decision emits a tool receipt. A block with a recorded outcome handle settles that handle instead."
     },
     "internal/mcp/input.go/ForwardScannedInput/settle/ebcc6adb666adb88": {
-      "fields": "Set `phase`, `effect_relation`, and `outcome_class` from the observed result. Use the original intent action ID. Set `policy.source` to `request_snapshot` with the digest of the deciding revision if retained. Otherwise use `unavailable` and omit `hash`. `caller.authn` is `none`. Copy `taint` and `session` when the decision set them. Include `redaction` when the applied rewrite carries a summary. Omit `checker` and `normalization`.",
+      "fields": "Set `phase`, `effect_relation`, and `outcome_class` from the observed result. Use the original intent action ID. Set `policy.source` to `request_snapshot` with the digest of the deciding revision if retained. Otherwise use `unavailable` and omit `hash`. `caller.authn` is `none`. Copy `taint` and `session` when the decision set them. Include `redaction` when the applied rewrite carries a summary. Omit `normalization`.",
       "when": "The stdio input decision blocks a request with a recorded outcome handle."
     },
     "internal/mcp/input.go/ForwardScannedInput/settle/f05c94d6f607fb47": {
-      "fields": "Set `phase`, `effect_relation`, and `outcome_class` from the observed result. Use the original intent action ID. Set `policy.source` to `request_snapshot` with the digest of the deciding revision if retained. Otherwise use `unavailable` and omit `hash`. `caller.authn` is `none`. Copy `taint` and `session` when the decision set them. Include `redaction` when the applied rewrite carries a summary. Omit `checker` and `normalization`.",
+      "fields": "Set `phase`, `effect_relation`, and `outcome_class` from the observed result. Use the original intent action ID. Set `policy.source` to `request_snapshot` with the digest of the deciding revision if retained. Otherwise use `unavailable` and omit `hash`. `caller.authn` is `none`. Copy `taint` and `session` when the decision set them. Include `redaction` when the applied rewrite carries a summary. Omit `normalization`.",
       "when": "The stdio send decision loses required receipt evidence before forwarding."
     },
     "internal/mcp/input.go/ForwardScannedInput/settle/15dc198ba27fed9b": {
-      "fields": "Set `phase`, `effect_relation`, and `outcome_class` from the observed result. Use the original intent action ID. Set `policy.source` to `request_snapshot` with the digest of the deciding revision if retained. Otherwise use `unavailable` and omit `hash`. `caller.authn` is `none`. Copy `taint` and `session` when the decision set them. Include `redaction` when the applied rewrite carries a summary. Omit `checker` and `normalization`.",
+      "fields": "Set `phase`, `effect_relation`, and `outcome_class` from the observed result. Use the original intent action ID. Set `policy.source` to `request_snapshot` with the digest of the deciding revision if retained. Otherwise use `unavailable` and omit `hash`. `caller.authn` is `none`. Copy `taint` and `session` when the decision set them. Include `redaction` when the applied rewrite carries a summary. Omit `normalization`.",
       "when": "The stdio send receipt gate refuses a request after its legacy allow intent was recorded."
     },
     "internal/mcp/input.go/ForwardScannedInput/settle/414f5151797c61d1": {
-      "fields": "Set `phase`, `effect_relation`, and `outcome_class` from the observed result. Use the original intent action ID. Set `policy.source` to `request_snapshot` with the digest of the deciding revision if retained. Otherwise use `unavailable` and omit `hash`. `caller.authn` is `none`. Copy `taint` and `session` when the decision set them. Include `redaction` when the applied rewrite carries a summary. Omit `checker` and `normalization`.",
+      "fields": "Set `phase`, `effect_relation`, and `outcome_class` from the observed result. Use the original intent action ID. Set `policy.source` to `request_snapshot` with the digest of the deciding revision if retained. Otherwise use `unavailable` and omit `hash`. `caller.authn` is `none`. Copy `taint` and `session` when the decision set them. Include `redaction` when the applied rewrite carries a summary. Omit `normalization`.",
       "when": "The upstream stdio write returns an error."
     },
     "internal/mcp/input.go/ForwardScannedInput/settle/f2fadad8e5d505e3": {
-      "fields": "Set `phase`, `effect_relation`, and `outcome_class` from the observed result. Use the original intent action ID. Set `policy.source` to `request_snapshot` with the digest of the deciding revision if retained. Otherwise use `unavailable` and omit `hash`. `caller.authn` is `none`. Copy `taint` and `session` when the decision set them. Include `redaction` when the applied rewrite carries a summary. Omit `checker` and `normalization`.",
+      "fields": "Set `phase`, `effect_relation`, and `outcome_class` from the observed result. Use the original intent action ID. Set `policy.source` to `request_snapshot` with the digest of the deciding revision if retained. Otherwise use `unavailable` and omit `hash`. `caller.authn` is `none`. Copy `taint` and `session` when the decision set them. Include `redaction` when the applied rewrite carries a summary. Omit `normalization`.",
       "when": "The upstream stdio write succeeds for a notification."
     },
     "internal/mcp/killswitch_deferred.go/emitKillSwitchBatchReceipts/emitKillSwitchDenialReceipt/01a6be367223b176": {
@@ -155,47 +129,47 @@
       "when": "`decision.Deferred != nil` and `holdErr != nil`"
     },
     "internal/mcp/mcp_http_forward.go/emitContractRefusedOutcome/settle/af4210660451f1b8": {
-      "fields": "Set `phase`, `effect_relation`, and `outcome_class` from the observed result. Use the original intent action ID. Set `policy.source` to `request_snapshot` with the digest of the deciding revision if retained. Otherwise use `unavailable` and omit `hash`. `caller.authn` is `none`. Copy `taint` and `session` when the decision set them. Include `contract` when the decision sets the contract gate result. Omit `checker` and `normalization`.",
+      "fields": "Set `phase`, `effect_relation`, and `outcome_class` from the observed result. Use the original intent action ID. Set `policy.source` to `request_snapshot` with the digest of the deciding revision if retained. Otherwise use `unavailable` and omit `hash`. `caller.authn` is `none`. Copy `taint` and `session` when the decision set them. Include `contract` when the decision sets the contract gate result. Omit `normalization`.",
       "when": "The upstream contract refuses a request with a tracked intent."
     },
     "internal/mcp/mcp_http_forward.go/emitTrackedIncompleteOutcome/settle/0116ba1dd28e2162": {
-      "fields": "Set `phase`, `effect_relation`, and `outcome_class` from the observed result. Use the original intent action ID. Set `policy.source` to `request_snapshot` with the digest of the deciding revision if retained. Otherwise use `unavailable` and omit `hash`. `caller.authn` is `none`. Copy `taint` and `session` when the decision set them. Include `redaction` when the applied rewrite carries a summary. Omit `checker` and `normalization`.",
+      "fields": "Set `phase`, `effect_relation`, and `outcome_class` from the observed result. Use the original intent action ID. Set `policy.source` to `request_snapshot` with the digest of the deciding revision if retained. Otherwise use `unavailable` and omit `hash`. `caller.authn` is `none`. Copy `taint` and `session` when the decision set them. Include `redaction` when the applied rewrite carries a summary. Omit `normalization`.",
       "when": "The HTTP bridge marks a tracked response incomplete."
     },
     "internal/mcp/mcp_http_forward.go/RunHTTPProxy/settle/6b1d024fc6436016": {
-      "fields": "Set `phase`, `effect_relation`, and `outcome_class` from the observed result. Use the original intent action ID. Set `policy.source` to `request_snapshot` with the digest of the deciding revision if retained. Otherwise use `unavailable` and omit `hash`. `caller.authn` is `none`. Copy `taint` and `session` when the decision set them. Include `redaction` when the applied rewrite carries a summary. Omit `checker` and `normalization`.",
+      "fields": "Set `phase`, `effect_relation`, and `outcome_class` from the observed result. Use the original intent action ID. Set `policy.source` to `request_snapshot` with the digest of the deciding revision if retained. Otherwise use `unavailable` and omit `hash`. `caller.authn` is `none`. Copy `taint` and `session` when the decision set them. Include `redaction` when the applied rewrite carries a summary. Omit `normalization`.",
       "when": "The HTTP bridge request ends while waiting to refresh its inventory."
     },
     "internal/mcp/mcp_http_forward.go/RunHTTPProxy/settle/45edfc3166c19e6d": {
-      "fields": "Set `phase`, `effect_relation`, and `outcome_class` from the observed result. Use the original intent action ID. Set `policy.source` to `request_snapshot` with the digest of the deciding revision if retained. Otherwise use `unavailable` and omit `hash`. `caller.authn` is `none`. Copy `taint` and `session` when the decision set them. Include `redaction` when the applied rewrite carries a summary. Omit `checker` and `normalization`.",
+      "fields": "Set `phase`, `effect_relation`, and `outcome_class` from the observed result. Use the original intent action ID. Set `policy.source` to `request_snapshot` with the digest of the deciding revision if retained. Otherwise use `unavailable` and omit `hash`. `caller.authn` is `none`. Copy `taint` and `session` when the decision set them. Include `redaction` when the applied rewrite carries a summary. Omit `normalization`.",
       "when": "The task authority recheck refuses the request at the HTTP send boundary."
     },
     "internal/mcp/mcp_http_forward.go/RunHTTPProxy/settle/099151b984f66fe3": {
-      "fields": "Set `phase`, `effect_relation`, and `outcome_class` from the observed result. Use the original intent action ID. Set `policy.source` to `request_snapshot` with the digest of the deciding revision if retained. Otherwise use `unavailable` and omit `hash`. `caller.authn` is `none`. Copy `taint` and `session` when the decision set them. Include `redaction` when the applied rewrite carries a summary. Omit `checker` and `normalization`.",
+      "fields": "Set `phase`, `effect_relation`, and `outcome_class` from the observed result. Use the original intent action ID. Set `policy.source` to `request_snapshot` with the digest of the deciding revision if retained. Otherwise use `unavailable` and omit `hash`. `caller.authn` is `none`. Copy `taint` and `session` when the decision set them. Include `redaction` when the applied rewrite carries a summary. Omit `normalization`.",
       "when": "Sending an HTTP notification fails with an intent present."
     },
     "internal/mcp/mcp_http_forward.go/RunHTTPProxy/settle/ecbedeb66dac528d": {
-      "fields": "Set `phase`, `effect_relation`, and `outcome_class` from the observed result. Use the original intent action ID. Set `policy.source` to `request_snapshot` with the digest of the deciding revision if retained. Otherwise use `unavailable` and omit `hash`. `caller.authn` is `none`. Copy `taint` and `session` when the decision set them. Include `redaction` when the applied rewrite carries a summary. Omit `checker` and `normalization`.",
+      "fields": "Set `phase`, `effect_relation`, and `outcome_class` from the observed result. Use the original intent action ID. Set `policy.source` to `request_snapshot` with the digest of the deciding revision if retained. Otherwise use `unavailable` and omit `hash`. `caller.authn` is `none`. Copy `taint` and `session` when the decision set them. Include `redaction` when the applied rewrite carries a summary. Omit `normalization`.",
       "when": "Reading an HTTP notification response times out."
     },
     "internal/mcp/mcp_http_forward.go/RunHTTPProxy/settle/c00acddd4ea8cea4": {
-      "fields": "Set `phase`, `effect_relation`, and `outcome_class` from the observed result. Use the original intent action ID. Set `policy.source` to `request_snapshot` with the digest of the deciding revision if retained. Otherwise use `unavailable` and omit `hash`. `caller.authn` is `none`. Copy `taint` and `session` when the decision set them. Include `redaction` when the applied rewrite carries a summary. Omit `checker` and `normalization`.",
+      "fields": "Set `phase`, `effect_relation`, and `outcome_class` from the observed result. Use the original intent action ID. Set `policy.source` to `request_snapshot` with the digest of the deciding revision if retained. Otherwise use `unavailable` and omit `hash`. `caller.authn` is `none`. Copy `taint` and `session` when the decision set them. Include `redaction` when the applied rewrite carries a summary. Omit `normalization`.",
       "when": "Reading a deferred HTTP notification response times out."
     },
     "internal/mcp/mcp_http_forward.go/settleBridgeNotificationScanError/settle/c273355d175e15c5": {
-      "fields": "Set `phase`, `effect_relation`, and `outcome_class` from the observed result. Use the original intent action ID. Set `policy.source` to `request_snapshot` with the digest of the deciding revision if retained. Otherwise use `unavailable` and omit `hash`. `caller.authn` is `none`. Copy `taint` and `session` when the decision set them. Include `redaction` when the applied rewrite carries a summary. Omit `checker` and `normalization`.",
+      "fields": "Set `phase`, `effect_relation`, and `outcome_class` from the observed result. Use the original intent action ID. Set `policy.source` to `request_snapshot` with the digest of the deciding revision if retained. Otherwise use `unavailable` and omit `hash`. `caller.authn` is `none`. Copy `taint` and `session` when the decision set them. Include `redaction` when the applied rewrite carries a summary. Omit `normalization`.",
       "when": "Reading or scanning an HTTP notification response fails."
     },
     "internal/mcp/mcp_http_forward.go/(MCPProxyOpts).finishV3HTTPAcknowledgement/settle/21d11bcd7173835b": {
-      "fields": "Set `phase`, `effect_relation`, and `outcome_class` from the observed result. Use the original intent action ID. Set `policy.source` to `request_snapshot` with the digest of the deciding revision if retained. Otherwise use `unavailable` and omit `hash`. `caller.authn` is `none`. Copy `taint` and `session` when the decision set them. Include `redaction` when the applied rewrite carries a summary. Omit `checker` and `normalization`.",
+      "fields": "Set `phase`, `effect_relation`, and `outcome_class` from the observed result. Use the original intent action ID. Set `policy.source` to `request_snapshot` with the digest of the deciding revision if retained. Otherwise use `unavailable` and omit `hash`. `caller.authn` is `none`. Copy `taint` and `session` when the decision set them. Include `redaction` when the applied rewrite carries a summary. Omit `normalization`.",
       "when": "The HTTP bridge observes a 202 acknowledgement for a tracked POST."
     },
     "internal/mcp/mcp_http_forward.go/RunHTTPProxy/settle/6101ac2c91281dff": {
-      "fields": "Set `phase`, `effect_relation`, and `outcome_class` from the observed result. Use the original intent action ID. Set `policy.source` to `request_snapshot` with the digest of the deciding revision if retained. Otherwise use `unavailable` and omit `hash`. `caller.authn` is `none`. Copy `taint` and `session` when the decision set them. Include `redaction` when the applied rewrite carries a summary. Omit `checker` and `normalization`.",
+      "fields": "Set `phase`, `effect_relation`, and `outcome_class` from the observed result. Use the original intent action ID. Set `policy.source` to `request_snapshot` with the digest of the deciding revision if retained. Otherwise use `unavailable` and omit `hash`. `caller.authn` is `none`. Copy `taint` and `session` when the decision set them. Include `redaction` when the applied rewrite carries a summary. Omit `normalization`.",
       "when": "The HTTP notification finishes without a scan error."
     },
     "internal/mcp/mcp_http_forward.go/emitBridgeHeaderContractRefusal/settle/9dd5b4a3b8cdfb73": {
-      "fields": "Set `phase`, `effect_relation`, and `outcome_class` from the observed result. Use the original intent action ID. Set `policy.source` to `request_snapshot` with the digest of the deciding revision if retained. Otherwise use `unavailable` and omit `hash`. `caller.authn` is `none`. Copy `taint` and `session` when the decision set them. Include `contract` when the decision sets the contract gate result. Omit `checker` and `normalization`.",
+      "fields": "Set `phase`, `effect_relation`, and `outcome_class` from the observed result. Use the original intent action ID. Set `policy.source` to `request_snapshot` with the digest of the deciding revision if retained. Otherwise use `unavailable` and omit `hash`. `caller.authn` is `none`. Copy `taint` and `session` when the decision set them. Include `contract` when the decision sets the contract gate result. Omit `normalization`.",
       "when": "The bridge header contract refuses a request with a tracked intent."
     },
     "internal/mcp/mcp_http_input.go/scanHTTPInputDecision/emitMCPToolReceipt/e439f7d1f5545aed": {
@@ -207,7 +181,7 @@
       "when": "`config.ActionRedirect` and `requireReceipts`. Records `ActionRedirect`"
     },
     "internal/mcp/mcp_http_input.go/scanHTTPInputDecision/settle/cdacee5d3858833f": {
-      "fields": "Set `phase`, `effect_relation`, and `outcome_class` from the observed result. Use the original intent action ID. Set `policy.source` to `request_snapshot` with the digest of the deciding revision if retained. Otherwise use `unavailable` and omit `hash`. `caller.authn` is `none`. Copy `taint` and `session` when the decision set them. Include `redaction` when the applied rewrite carries a summary. Omit `checker` and `normalization`.",
+      "fields": "Set `phase`, `effect_relation`, and `outcome_class` from the observed result. Use the original intent action ID. Set `policy.source` to `request_snapshot` with the digest of the deciding revision if retained. Otherwise use `unavailable` and omit `hash`. `caller.authn` is `none`. Copy `taint` and `session` when the decision set them. Include `redaction` when the applied rewrite carries a summary. Omit `normalization`.",
       "when": "Recording the HTTP input receipt fails before the admitted request can be sent."
     },
     "internal/mcp/mcp_http_reverse.go/RunHTTPListenerProxy/emitReceiptDecision/7c6b9d3db7fa199a": {
@@ -215,51 +189,51 @@
       "when": "`reqA2ACfg != nil && reqA2ACfg.Enabled` and `!headerResult.Clean`. Records `ActionBlock`"
     },
     "internal/mcp/mcp_http_reverse.go/RunHTTPListenerProxy/emitReceiptDecision/5baf0f37a2e44c75": {
-      "fields": "Use the intent action ID and its outcome fields when an intent exists. Otherwise set `phase` and `effect_relation` from the standalone refusal. Set `policy.source` to `request_snapshot` with the digest of the deciding revision if retained. Otherwise use `unavailable` and omit `hash`. `caller.authn` is `none`. Copy `taint` and `session` when the decision set them. Include `contract` when the decision sets the contract gate result. Include `redaction` when the applied rewrite carries a summary. Omit `checker` and `normalization`.",
+      "fields": "Use the intent action ID and its outcome fields when an intent exists. Otherwise set `phase` and `effect_relation` from the standalone refusal. Set `policy.source` to `request_snapshot` with the digest of the deciding revision if retained. Otherwise use `unavailable` and omit `hash`. `caller.authn` is `none`. Copy `taint` and `session` when the decision set them. Include `contract` when the decision sets the contract gate result. Include `redaction` when the applied rewrite carries a summary. Omit `normalization`.",
       "when": "The HTTP listener refuses a request without a tracked outcome handle. Close an existing intent or record a standalone refusal."
     },
     "internal/mcp/mcp_http_reverse.go/RunHTTPListenerProxy/settle/aacccbedc8926a3a": {
-      "fields": "Set `phase`, `effect_relation`, and `outcome_class` from the observed result. Use the original intent action ID. Set `policy.source` to `request_snapshot` with the digest of the deciding revision if retained. Otherwise use `unavailable` and omit `hash`. `caller.authn` is `none`. Copy `taint` and `session` when the decision set them. Include `redaction` when the applied rewrite carries a summary. Omit `checker` and `normalization`.",
+      "fields": "Set `phase`, `effect_relation`, and `outcome_class` from the observed result. Use the original intent action ID. Set `policy.source` to `request_snapshot` with the digest of the deciding revision if retained. Otherwise use `unavailable` and omit `hash`. `caller.authn` is `none`. Copy `taint` and `session` when the decision set them. Include `redaction` when the applied rewrite carries a summary. Omit `normalization`.",
       "when": "The HTTP listener handles an upstream client error with a tracked intent."
     },
     "internal/mcp/mcp_http_reverse.go/RunHTTPListenerProxy/settle/b66eccc27290a009": {
-      "fields": "Set `phase`, `effect_relation`, and `outcome_class` from the observed result. Use the original intent action ID. Set `policy.source` to `request_snapshot` with the digest of the deciding revision if retained. Otherwise use `unavailable` and omit `hash`. `caller.authn` is `none`. Copy `taint` and `session` when the decision set them. Include `redaction` when the applied rewrite carries a summary. Omit `checker` and `normalization`.",
+      "fields": "Set `phase`, `effect_relation`, and `outcome_class` from the observed result. Use the original intent action ID. Set `policy.source` to `request_snapshot` with the digest of the deciding revision if retained. Otherwise use `unavailable` and omit `hash`. `caller.authn` is `none`. Copy `taint` and `session` when the decision set them. Include `redaction` when the applied rewrite carries a summary. Omit `normalization`.",
       "when": "The HTTP listener request ends with its intent still pending."
     },
     "internal/mcp/mcp_http_reverse.go/RunHTTPListenerProxy/settle/0f47b009c2366607": {
-      "fields": "Set `phase`, `effect_relation`, and `outcome_class` from the observed result. Use the original intent action ID. Set `policy.source` to `request_snapshot` with the digest of the deciding revision if retained. Otherwise use `unavailable` and omit `hash`. `caller.authn` is `none`. Copy `taint` and `session` when the decision set them. Include `contract` when the decision sets the contract gate result. Omit `checker` and `normalization`.",
+      "fields": "Set `phase`, `effect_relation`, and `outcome_class` from the observed result. Use the original intent action ID. Set `policy.source` to `request_snapshot` with the digest of the deciding revision if retained. Otherwise use `unavailable` and omit `hash`. `caller.authn` is `none`. Copy `taint` and `session` when the decision set them. Include `contract` when the decision sets the contract gate result. Omit `normalization`.",
       "when": "The listener tool-header gate refuses a request with a tracked intent."
     },
     "internal/mcp/mcp_http_reverse.go/RunHTTPListenerProxy/settle/372a756eb6e09189": {
-      "fields": "Set `phase`, `effect_relation`, and `outcome_class` from the observed result. Use the original intent action ID. Set `policy.source` to `request_snapshot` with the digest of the deciding revision if retained. Otherwise use `unavailable` and omit `hash`. `caller.authn` is `none`. Copy `taint` and `session` when the decision set them. Include `redaction` when the applied rewrite carries a summary. Omit `checker` and `normalization`.",
+      "fields": "Set `phase`, `effect_relation`, and `outcome_class` from the observed result. Use the original intent action ID. Set `policy.source` to `request_snapshot` with the digest of the deciding revision if retained. Otherwise use `unavailable` and omit `hash`. `caller.authn` is `none`. Copy `taint` and `session` when the decision set them. Include `redaction` when the applied rewrite carries a summary. Omit `normalization`.",
       "when": "The listener task authority recheck refuses the request at the send boundary."
     },
     "internal/mcp/outcome.go/admitDurableTransport/emitReceiptDecision/d0795603b2d98f19": {
-      "fields": "Set `phase` and `effect_relation` from the single-phase transport admission. Set `policy.source` to `request_snapshot` with the digest of the deciding revision if retained. Otherwise use `unavailable` and omit `hash`. `caller.authn` is `none`. Omit `checker` and `normalization`.",
+      "fields": "Set `phase` and `effect_relation` from the single-phase transport admission. Set `policy.source` to `request_snapshot` with the digest of the deciding revision if retained. Otherwise use `unavailable` and omit `hash`. `caller.authn` is `none`. Omit `normalization`.",
       "when": "Required recording admits a stream open or a client-issued session DELETE before the upstream operation."
     },
     "internal/mcp/outcome.go/recordTransportAdmissionResult/emitReceiptDecision/d8703e9682a44e42": {
-      "fields": "Set `phase` and `effect_relation` from the single-phase result. Use the admission action ID. Set `policy.source` to `request_snapshot` with the digest of the deciding revision if retained. Otherwise use `unavailable` and omit `hash`. `caller.authn` is `none`. Omit `checker` and `normalization`.",
+      "fields": "Set `phase` and `effect_relation` from the single-phase result. Use the admission action ID. Set `policy.source` to `request_snapshot` with the digest of the deciding revision if retained. Otherwise use `unavailable` and omit `hash`. `caller.authn` is `none`. Omit `normalization`.",
       "when": "An admitted MCP transport reports completion, cancellation or failure."
     },
     "internal/mcp/outcome.go/trackMCPOutcome/settle/0c363f159765438e": {
-      "fields": "Set `phase`, `effect_relation`, and `outcome_class` from the observed result. Use the original intent action ID. Set `policy.source` to `request_snapshot` with the digest of the deciding revision if retained. Otherwise use `unavailable` and omit `hash`. `caller.authn` is `none`. Copy `taint` and `session` when the decision set them. Include `redaction` when the applied rewrite carries a summary. Omit `checker` and `normalization`.",
+      "fields": "Set `phase`, `effect_relation`, and `outcome_class` from the observed result. Use the original intent action ID. Set `policy.source` to `request_snapshot` with the digest of the deciding revision if retained. Otherwise use `unavailable` and omit `hash`. `caller.authn` is `none`. Copy `taint` and `session` when the decision set them. Include `redaction` when the applied rewrite carries a summary. Omit `normalization`.",
       "when": "Registering a request leaves a pending intent without a correlation owner."
     },
     "internal/mcp/proxy.go/ForwardScanned/confirmMCPResponseEffect/42a32a294c9efefb": {
-      "fields": "`phase` and `effect_relation` come from the response delivery decision. `policy.source` is `request_snapshot` with the digest of the config revision that decided this action, retained from that revision; otherwise `unavailable` and `hash` is omitted. A hash read at emit from the live resolver is not that revision. `caller.authn` is `none`. `taint`, `session`, `contract`, `redaction`, `shield`, `checker`, and `normalization` are omitted. The response shard and parent action id are copied from the tracked intent.",
+      "fields": "`phase` and `effect_relation` come from the response delivery decision. `policy.source` is `request_snapshot` with the digest of the config revision that decided this action, retained from that revision; otherwise `unavailable` and `hash` is omitted. A hash read at emit from the live resolver is not that revision. `caller.authn` is `none`. `taint`, `session`, `contract`, `redaction`, `shield`, and `normalization` is omitted. The response shard and parent action id are copied from the tracked intent.",
       "when": "`mediaResult.Changed`. Records `ActionStrip`"
     },
     "internal/mcp/proxy.go/ForwardScanned/emitMCPToolScanReceipt/63383da7c00a973a": {
-      "fields": "`phase` and `effect_relation` come from the tools/list delivery decision. `policy.source` is `request_snapshot` with the digest of the config revision that decided this action, retained from that revision; otherwise `unavailable` and `hash` is omitted. A hash read at emit from the live resolver is not that revision. `caller.authn` is `none`. `taint` and `session` are omitted. `checker.surface` is `mcp_tool_description`, `selection` is `configured`, and `mode` is that surface's decision-time mode. `config_hash` is `sha256:` plus the decision-time injection-policy digest. `disposition` is `passed` for `benign`, `flagged` for `finding`, `error` for `incomplete`, and `not_run` for `off` or `not_assessed`. Omit `checker` when the assessment status is `partial` or the policy digest was not retained. `normalization` is included only when that scan built a text-normalization view, and omitted otherwise.",
+      "fields": "`phase` and `effect_relation` come from the tools/list delivery decision. `policy.source` is `request_snapshot` with the digest of the config revision that decided this action, retained from that revision; otherwise `unavailable` and `hash` is omitted. A hash read at emit from the live resolver is not that revision. `caller.authn` is `none`. `taint` and `session` are omitted. `checker.surface` is `mcp_tool_description`, `selection` is `configured`, and `mode` is that surface's decision-time mode. `config_hash` is `sha256:` plus the decision-time injection-policy digest. `disposition` is `passed` for `benign`, `flagged` for `finding`, `error` for `incomplete`, and `not_run` for `off` or `not_assessed`. `normalization` is included only when that scan built a text-normalization view, and omitted otherwise.",
       "when": "`toolResult.IsToolsList && !toolResult.Clean` and `toolAction == config.ActionBlock`"
     },
     "internal/mcp/proxy.go/ForwardScanned/emitMCPToolScanReceipt/6a86b2a09d70c301": {
-      "fields": "`phase` and `effect_relation` come from the tools/list delivery decision. `policy.source` is `request_snapshot` with the digest of the config revision that decided this action, retained from that revision; otherwise `unavailable` and `hash` is omitted. A hash read at emit from the live resolver is not that revision. `caller.authn` is `none`. `taint` and `session` are omitted. `checker.surface` is `mcp_tool_description`, `selection` is `configured`, and `mode` is that surface's decision-time mode. `config_hash` is `sha256:` plus the decision-time injection-policy digest. `disposition` is `passed` for `benign`, `flagged` for `finding`, `error` for `incomplete`, and `not_run` for `off` or `not_assessed`. Omit `checker` when the assessment status is `partial` or the policy digest was not retained. `normalization` is included only when that scan built a text-normalization view, and omitted otherwise.",
+      "fields": "`phase` and `effect_relation` come from the tools/list delivery decision. `policy.source` is `request_snapshot` with the digest of the config revision that decided this action, retained from that revision; otherwise `unavailable` and `hash` is omitted. A hash read at emit from the live resolver is not that revision. `caller.authn` is `none`. `taint` and `session` are omitted. `checker.surface` is `mcp_tool_description`, `selection` is `configured`, and `mode` is that surface's decision-time mode. `config_hash` is `sha256:` plus the decision-time injection-policy digest. `disposition` is `passed` for `benign`, `flagged` for `finding`, `error` for `incomplete`, and `not_run` for `off` or `not_assessed`. `normalization` is included only when that scan built a text-normalization view, and omitted otherwise.",
       "when": "`toolCfg != nil` and `toolResult.IsToolsList && !toolResult.Clean`"
     },
     "internal/mcp/proxy.go/ForwardScanned/emitMCPToolScanReceipt/373b8a466ab26e16": {
-      "fields": "`phase` and `effect_relation` come from the tools/list delivery decision. `policy.source` is `request_snapshot` with the digest of the config revision that decided this action, retained from that revision; otherwise `unavailable` and `hash` is omitted. A hash read at emit from the live resolver is not that revision. `caller.authn` is `none`. `taint` and `session` are omitted. `checker.surface` is `mcp_tool_description`, `selection` is `configured`, and `mode` is that surface's decision-time mode. `config_hash` is `sha256:` plus the decision-time injection-policy digest. `disposition` is `passed` for `benign`, `flagged` for `finding`, `error` for `incomplete`, and `not_run` for `off` or `not_assessed`. Omit `checker` when the assessment status is `partial` or the policy digest was not retained. `normalization` is included only when that scan built a text-normalization view, and omitted otherwise.",
+      "fields": "`phase` and `effect_relation` come from the tools/list delivery decision. `policy.source` is `request_snapshot` with the digest of the config revision that decided this action, retained from that revision; otherwise `unavailable` and `hash` is omitted. A hash read at emit from the live resolver is not that revision. `caller.authn` is `none`. `taint` and `session` are omitted. `checker.surface` is `mcp_tool_description`, `selection` is `configured`, and `mode` is that surface's decision-time mode. `config_hash` is `sha256:` plus the decision-time injection-policy digest. `disposition` is `passed` for `benign`, `flagged` for `finding`, `error` for `incomplete`, and `not_run` for `off` or `not_assessed`. `normalization` is included only when that scan built a text-normalization view, and omitted otherwise.",
       "when": "`toolCfg != nil` and `toolAcknowledged && toolResult.Clean`"
     },
     "internal/mcp/proxy.go/ForwardScanned/emitReceiptDecision/d682a6909d8e4643": {
@@ -275,35 +249,35 @@
       "when": "`emitErr != nil` and `opts.requireReceipts()`"
     },
     "internal/mcp/proxy.go/emitMCPTimeoutReply/settle/b7f8a9dac4807988": {
-      "fields": "Set `phase`, `effect_relation`, and `outcome_class` from the observed result. Use the original intent action ID. Set `policy.source` to `request_snapshot` with the digest of the deciding revision if retained. Otherwise use `unavailable` and omit `hash`. `caller.authn` is `none`. Copy `taint` and `session` when the decision set them. Include `redaction` when the applied rewrite carries a summary. Omit `checker` and `normalization`.",
+      "fields": "Set `phase`, `effect_relation`, and `outcome_class` from the observed result. Use the original intent action ID. Set `policy.source` to `request_snapshot` with the digest of the deciding revision if retained. Otherwise use `unavailable` and omit `hash`. `caller.authn` is `none`. Copy `taint` and `session` when the decision set them. Include `redaction` when the applied rewrite carries a summary. Omit `normalization`.",
       "when": "A tracked MCP request times out and the proxy attempts a local timeout reply."
     },
     "internal/mcp/proxy.go/ForwardScanned/settle/5086740b7d6288bf": {
-      "fields": "Set `phase`, `effect_relation`, and `outcome_class` from the observed result. Use the original intent action ID. Set `policy.source` to `request_snapshot` with the digest of the deciding revision if retained. Otherwise use `unavailable` and omit `hash`. `caller.authn` is `none`. Copy `taint` and `session` when the decision set them. Include `redaction` when the applied rewrite carries a summary. Omit `checker` and `normalization`.",
+      "fields": "Set `phase`, `effect_relation`, and `outcome_class` from the observed result. Use the original intent action ID. Set `policy.source` to `request_snapshot` with the digest of the deciding revision if retained. Otherwise use `unavailable` and omit `hash`. `caller.authn` is `none`. Copy `taint` and `session` when the decision set them. Include `redaction` when the applied rewrite carries a summary. Omit `normalization`.",
       "when": "An early response denial consumes a correlated request but its reply delivery fails."
     },
     "internal/mcp/proxy.go/emitPendingIncompleteOutcomes/settle/2be7d15c848dc9b1": {
-      "fields": "Set `phase`, `effect_relation`, and `outcome_class` from the observed result. Use the original intent action ID. Set `policy.source` to `request_snapshot` with the digest of the deciding revision if retained. Otherwise use `unavailable` and omit `hash`. `caller.authn` is `none`. Copy `taint` and `session` when the decision set them. Include `redaction` when the applied rewrite carries a summary. Omit `checker` and `normalization`.",
+      "fields": "Set `phase`, `effect_relation`, and `outcome_class` from the observed result. Use the original intent action ID. Set `policy.source` to `request_snapshot` with the digest of the deciding revision if retained. Otherwise use `unavailable` and omit `hash`. `caller.authn` is `none`. Copy `taint` and `session` when the decision set them. Include `redaction` when the applied rewrite carries a summary. Omit `normalization`.",
       "when": "The MCP reader drains a pending intent whose response is incomplete."
     },
     "internal/mcp/proxy_ws.go/RunWSProxy/settle/1072ca5eb0af9429": {
-      "fields": "Set `phase`, `effect_relation`, and `outcome_class` from the observed result. Use the original intent action ID. Set `policy.source` to `request_snapshot` with the digest of the deciding revision if retained. Otherwise use `unavailable` and omit `hash`. `caller.authn` is `none`. Copy `taint` and `session` when the decision set them. Include `redaction` when the applied rewrite carries a summary. Omit `checker` and `normalization`.",
+      "fields": "Set `phase`, `effect_relation`, and `outcome_class` from the observed result. Use the original intent action ID. Set `policy.source` to `request_snapshot` with the digest of the deciding revision if retained. Otherwise use `unavailable` and omit `hash`. `caller.authn` is `none`. Copy `taint` and `session` when the decision set them. Include `redaction` when the applied rewrite carries a summary. Omit `normalization`.",
       "when": "WebSocket shutdown leaves a tracked request pending."
     },
     "internal/mcp/proxy_ws.go/RunWSProxy/settle/20526ab239090f0b": {
-      "fields": "Set `phase`, `effect_relation`, and `outcome_class` from the observed result. Use the original intent action ID. Set `policy.source` to `request_snapshot` with the digest of the deciding revision if retained. Otherwise use `unavailable` and omit `hash`. `caller.authn` is `none`. Copy `taint` and `session` when the decision set them. Include `redaction` when the applied rewrite carries a summary. Omit `checker` and `normalization`.",
+      "fields": "Set `phase`, `effect_relation`, and `outcome_class` from the observed result. Use the original intent action ID. Set `policy.source` to `request_snapshot` with the digest of the deciding revision if retained. Otherwise use `unavailable` and omit `hash`. `caller.authn` is `none`. Copy `taint` and `session` when the decision set them. Include `redaction` when the applied rewrite carries a summary. Omit `normalization`.",
       "when": "The upstream WebSocket handshake fails with an admitted request pending."
     },
     "internal/mcp/proxy_ws.go/RunWSProxy/settle/879584910ff6a2d6": {
-      "fields": "Set `phase`, `effect_relation`, and `outcome_class` from the observed result. Use the original intent action ID. Set `policy.source` to `request_snapshot` with the digest of the deciding revision if retained. Otherwise use `unavailable` and omit `hash`. `caller.authn` is `none`. Copy `taint` and `session` when the decision set them. Include `redaction` when the applied rewrite carries a summary. Omit `checker` and `normalization`.",
+      "fields": "Set `phase`, `effect_relation`, and `outcome_class` from the observed result. Use the original intent action ID. Set `policy.source` to `request_snapshot` with the digest of the deciding revision if retained. Otherwise use `unavailable` and omit `hash`. `caller.authn` is `none`. Copy `taint` and `session` when the decision set them. Include `redaction` when the applied rewrite carries a summary. Omit `normalization`.",
       "when": "A WebSocket task authority recheck refuses the request before or after request tracker registration."
     },
     "internal/mcp/proxy_ws.go/RunWSProxy/settle/af3c00839de40c1e": {
-      "fields": "Set `phase`, `effect_relation`, and `outcome_class` from the observed result. Use the original intent action ID. Set `policy.source` to `request_snapshot` with the digest of the deciding revision if retained. Otherwise use `unavailable` and omit `hash`. `caller.authn` is `none`. Copy `taint` and `session` when the decision set them. Include `redaction` when the applied rewrite carries a summary. Omit `checker` and `normalization`.",
+      "fields": "Set `phase`, `effect_relation`, and `outcome_class` from the observed result. Use the original intent action ID. Set `policy.source` to `request_snapshot` with the digest of the deciding revision if retained. Otherwise use `unavailable` and omit `hash`. `caller.authn` is `none`. Copy `taint` and `session` when the decision set them. Include `redaction` when the applied rewrite carries a summary. Omit `normalization`.",
       "when": "The upstream WebSocket frame write fails."
     },
     "internal/mcp/proxy_ws.go/RunWSProxy/settle/2d200dd7420bfdb6": {
-      "fields": "Set `phase`, `effect_relation`, and `outcome_class` from the observed result. Use the original intent action ID. Set `policy.source` to `request_snapshot` with the digest of the deciding revision if retained. Otherwise use `unavailable` and omit `hash`. `caller.authn` is `none`. Copy `taint` and `session` when the decision set them. Include `redaction` when the applied rewrite carries a summary. Omit `checker` and `normalization`.",
+      "fields": "Set `phase`, `effect_relation`, and `outcome_class` from the observed result. Use the original intent action ID. Set `policy.source` to `request_snapshot` with the digest of the deciding revision if retained. Otherwise use `unavailable` and omit `hash`. `caller.authn` is `none`. Copy `taint` and `session` when the decision set them. Include `redaction` when the applied rewrite carries a summary. Omit `normalization`.",
       "when": "The upstream WebSocket frame write succeeds for a notification."
     },
     "internal/mcp/stream.go/emitTrackedStreamError/emitMCPStandaloneStreamReceipt/e1cd46399f2c6ca5": {
@@ -311,15 +285,15 @@
       "when": "`standalone`"
     },
     "internal/mcp/stream.go/recordListenerStreamError/emitMCPStandaloneStreamReceipt/05856a303fae6b29": {
-      "fields": "Set `phase` and `effect_relation` from the standalone stream warning. Set `policy.source` to `request_snapshot` with the digest of the deciding revision if retained. Otherwise use `unavailable` and omit `hash`. `caller.authn` is `none`. Omit `checker` and `normalization`.",
+      "fields": "Set `phase` and `effect_relation` from the standalone stream warning. Set `policy.source` to `request_snapshot` with the digest of the deciding revision if retained. Otherwise use `unavailable` and omit `hash`. `caller.authn` is `none`. Omit `normalization`.",
       "when": "The HTTP listener observes a stream error on a standalone stream without a linked transport admission."
     },
     "internal/mcp/stream.go/recordListenerStreamError/settle/c273355d175e15c5": {
-      "fields": "Set `phase`, `effect_relation`, and `outcome_class` from the observed result. Use the original intent action ID. Set `policy.source` to `request_snapshot` with the digest of the deciding revision if retained. Otherwise use `unavailable` and omit `hash`. `caller.authn` is `none`. Copy `taint` and `session` when the decision set them. Include `redaction` when the applied rewrite carries a summary. Omit `checker` and `normalization`.",
+      "fields": "Set `phase`, `effect_relation`, and `outcome_class` from the observed result. Use the original intent action ID. Set `policy.source` to `request_snapshot` with the digest of the deciding revision if retained. Otherwise use `unavailable` and omit `hash`. `caller.authn` is `none`. Copy `taint` and `session` when the decision set them. Include `redaction` when the applied rewrite carries a summary. Omit `normalization`.",
       "when": "The HTTP listener observes a stream error for a tracked request."
     },
     "internal/mcp/stream.go/emitTrackedStreamError/settle/738a7d7a473c7a47": {
-      "fields": "Set `phase`, `effect_relation`, and `outcome_class` from the observed result. Use the original intent action ID. Set `policy.source` to `request_snapshot` with the digest of the deciding revision if retained. Otherwise use `unavailable` and omit `hash`. `caller.authn` is `none`. Copy `taint` and `session` when the decision set them. Include `redaction` when the applied rewrite carries a summary. Omit `checker` and `normalization`.",
+      "fields": "Set `phase`, `effect_relation`, and `outcome_class` from the observed result. Use the original intent action ID. Set `policy.source` to `request_snapshot` with the digest of the deciding revision if retained. Otherwise use `unavailable` and omit `hash`. `caller.authn` is `none`. Copy `taint` and `session` when the decision set them. Include `redaction` when the applied rewrite carries a summary. Omit `normalization`.",
       "when": "The HTTP bridge observes a stream error for a tracked request."
     },
     "internal/mcp/input.go/ForwardScannedInput/ensure/1761e6ad50cfe588": {
@@ -331,19 +305,19 @@
       "when": "`decision.Deferred != nil`"
     },
     "internal/mcp/input.go/ForwardScannedInput/commitRelease/ac5a92a77795e6c8": {
-      "fields": "Set `phase` to `resolution` and carry the original hold action ID and `hold.id`. Record `hold.resolution_policy` and `hold.resolution_source`. Set `hold.correction:true` when a block replaces an allow. Copy the authority `session` when present. Set `taint` to user-broad authority, allow, and `defer_resolution`. Omit `ask` for these allow and block resolutions. Set `policy.source` to `request_snapshot` with the digest of the deciding revision if retained. Otherwise use `unavailable` and omit `hash`. `caller.authn` is `none`. Omit `checker` and `normalization`.",
+      "fields": "Set `phase` to `resolution` and carry the original hold action ID and `hold.id`. Record `hold.resolution_policy` and `hold.resolution_source`. Set `hold.correction:true` when a block replaces an allow. Copy the authority `session` when present. Set `taint` to user-broad authority, allow, and `defer_resolution`. Omit `ask` for these allow and block resolutions. Set `policy.source` to `request_snapshot` with the digest of the deciding revision if retained. Otherwise use `unavailable` and omit `hash`. `caller.authn` is `none`. Omit `normalization`.",
       "when": "The stdio deferred release journal calls back with the allow or its corrective block."
     },
     "internal/mcp/input.go/ForwardScannedInput/ensure/5d5b495e74923e2c": {
-      "fields": "Set `phase` to `resolution` and carry the original hold action ID and `hold.id`. Record `hold.resolution_policy` and `hold.resolution_source`. Set `hold.correction:true` for the block replacing the release allow. Copy the authority `session` when present. Set `taint` to user-broad authority, allow, and `defer_resolution`. Omit `ask` for these allow and block resolutions. Set `policy.source` to `request_snapshot` with the digest of the deciding revision if retained. Otherwise use `unavailable` and omit `hash`. `caller.authn` is `none`. Omit `checker` and `normalization`.",
+      "fields": "Set `phase` to `resolution` and carry the original hold action ID and `hold.id`. Record `hold.resolution_policy` and `hold.resolution_source`. Set `hold.correction:true` for the block replacing the release allow. Copy the authority `session` when present. Set `taint` to user-broad authority, allow, and `defer_resolution`. Omit `ask` for these allow and block resolutions. Set `policy.source` to `request_snapshot` with the digest of the deciding revision if retained. Otherwise use `unavailable` and omit `hash`. `caller.authn` is `none`. Omit `normalization`.",
       "when": "Writing a released stdio request fails and the final resolution is corrected to a cancellation block."
     },
     "internal/mcp/input.go/ForwardScannedInput/settle/8f85b96720eff599": {
-      "fields": "Set `phase`, `effect_relation`, and `outcome_class` from the observed result. Use the original intent action ID. Set `policy.source` to `request_snapshot` with the digest of the deciding revision if retained. Otherwise use `unavailable` and omit `hash`. `caller.authn` is `none`. Copy `taint` and `session` when the decision set them. Omit `checker` and `normalization`.",
+      "fields": "Set `phase`, `effect_relation`, and `outcome_class` from the observed result. Use the original intent action ID. Set `policy.source` to `request_snapshot` with the digest of the deciding revision if retained. Otherwise use `unavailable` and omit `hash`. `caller.authn` is `none`. Copy `taint` and `session` when the decision set them. Omit `normalization`.",
       "when": "The upstream stdio write fails for a released request."
     },
     "internal/mcp/input.go/ForwardScannedInput/settle/a6db5cf144a74d21": {
-      "fields": "Set `phase`, `effect_relation`, and `outcome_class` from the observed result. Use the original intent action ID. Set `policy.source` to `request_snapshot` with the digest of the deciding revision if retained. Otherwise use `unavailable` and omit `hash`. `caller.authn` is `none`. Copy `taint` and `session` when the decision set them. Omit `checker` and `normalization`.",
+      "fields": "Set `phase`, `effect_relation`, and `outcome_class` from the observed result. Use the original intent action ID. Set `policy.source` to `request_snapshot` with the digest of the deciding revision if retained. Otherwise use `unavailable` and omit `hash`. `caller.authn` is `none`. Copy `taint` and `session` when the decision set them. Omit `normalization`.",
       "when": "The upstream stdio write succeeds for a released notification."
     },
     "internal/mcp/input.go/ForwardScannedInput/settle/db70b24ca0483e23": {
@@ -351,19 +325,19 @@
       "when": "The stdio bridge has an intent and refuses to track the reply before sending the call."
     },
     "internal/mcp/mcp_http_forward.go/RunHTTPProxy/commitRelease/92acbe1bf6202319": {
-      "fields": "Set `phase` to `resolution` and carry the original hold action ID and `hold.id`. Record `hold.resolution_policy` and `hold.resolution_source`. Set `hold.correction:true` when a block replaces an allow. Copy the authority `session` when present. Set `taint` to user-broad authority, allow, and `defer_resolution`. Omit `ask` for these allow and block resolutions. Set `policy.source` to `request_snapshot` with the digest of the deciding revision if retained. Otherwise use `unavailable` and omit `hash`. `caller.authn` is `none`. Omit `checker` and `normalization`.",
+      "fields": "Set `phase` to `resolution` and carry the original hold action ID and `hold.id`. Record `hold.resolution_policy` and `hold.resolution_source`. Set `hold.correction:true` when a block replaces an allow. Copy the authority `session` when present. Set `taint` to user-broad authority, allow, and `defer_resolution`. Omit `ask` for these allow and block resolutions. Set `policy.source` to `request_snapshot` with the digest of the deciding revision if retained. Otherwise use `unavailable` and omit `hash`. `caller.authn` is `none`. Omit `normalization`.",
       "when": "The HTTP bridge deferred release journal calls back with the allow or its corrective block."
     },
     "internal/mcp/mcp_http_forward.go/RunHTTPProxy/settle/2facc82527628101": {
-      "fields": "Set `phase`, `effect_relation`, and `outcome_class` from the observed result. Use the original intent action ID. Set `policy.source` to `request_snapshot` with the digest of the deciding revision if retained. Otherwise use `unavailable` and omit `hash`. `caller.authn` is `none`. Copy `taint` and `session` when the decision set them. Omit `checker` and `normalization`.",
+      "fields": "Set `phase`, `effect_relation`, and `outcome_class` from the observed result. Use the original intent action ID. Set `policy.source` to `request_snapshot` with the digest of the deciding revision if retained. Otherwise use `unavailable` and omit `hash`. `caller.authn` is `none`. Copy `taint` and `session` when the decision set them. Omit `normalization`.",
       "when": "Sending the released HTTP request fails."
     },
     "internal/mcp/mcp_http_forward.go/RunHTTPProxy/settle/a44ac7babd1ff703": {
-      "fields": "Set `phase`, `effect_relation`, and `outcome_class` from the observed result. Use the original intent action ID. Set `policy.source` to `request_snapshot` with the digest of the deciding revision if retained. Otherwise use `unavailable` and omit `hash`. `caller.authn` is `none`. Copy `taint` and `session` when the decision set them. Omit `checker` and `normalization`.",
+      "fields": "Set `phase`, `effect_relation`, and `outcome_class` from the observed result. Use the original intent action ID. Set `policy.source` to `request_snapshot` with the digest of the deciding revision if retained. Otherwise use `unavailable` and omit `hash`. `caller.authn` is `none`. Copy `taint` and `session` when the decision set them. Omit `normalization`.",
       "when": "Sending the released HTTP notification succeeds."
     },
     "internal/mcp/mcp_http_forward.go/RunHTTPProxy/settle/44ed8dd47b0b52d0": {
-      "fields": "Set `phase`, `effect_relation`, and `outcome_class` from the observed result. Use the original intent action ID. Set `policy.source` to `request_snapshot` with the digest of the deciding revision if retained. Otherwise use `unavailable` and omit `hash`. `caller.authn` is `none`. Copy `taint` and `session` when the decision set them. Omit `checker` and `normalization`.",
+      "fields": "Set `phase`, `effect_relation`, and `outcome_class` from the observed result. Use the original intent action ID. Set `policy.source` to `request_snapshot` with the digest of the deciding revision if retained. Otherwise use `unavailable` and omit `hash`. `caller.authn` is `none`. Copy `taint` and `session` when the decision set them. Omit `normalization`.",
       "when": "The released HTTP request has a tracked intent when its response scan fails."
     },
     "internal/mcp/mcp_http_forward.go/RunHTTPProxy/settle/85cff3f6757f6963": {
@@ -375,11 +349,11 @@
       "when": "The HTTP bridge has an intent and refuses to track the reply before sending the call."
     },
     "internal/mcp/mcp_http_forward.go/RunHTTPProxy/settle/1a95dceaac924201": {
-      "fields": "Set `phase`, `effect_relation`, and `outcome_class` from the observed result. Use the original intent action ID. Set `policy.source` to `request_snapshot` with the digest of the deciding revision if retained. Otherwise use `unavailable` and omit `hash`. `caller.authn` is `none`. Copy `taint` and `session` when the decision set them. Omit `checker` and `normalization`.",
+      "fields": "Set `phase`, `effect_relation`, and `outcome_class` from the observed result. Use the original intent action ID. Set `policy.source` to `request_snapshot` with the digest of the deciding revision if retained. Otherwise use `unavailable` and omit `hash`. `caller.authn` is `none`. Copy `taint` and `session` when the decision set them. Omit `normalization`.",
       "when": "A released call ends with its outcome still pending. Keep the registration when a bodyless acknowledgement can receive a later reply."
     },
     "internal/mcp/mcp_sse_bridge.go/scanGETStream/emitMCPStandaloneStreamReceipt/ead196751c76bb5e": {
-      "fields": "Set `phase` and `effect_relation` from the standalone stream warning. Set `policy.source` to `unavailable` and omit `hash`. `caller.authn` is `none`. Omit `checker` and `normalization`.",
+      "fields": "Set `phase` and `effect_relation` from the standalone stream warning. Set `policy.source` to `unavailable` and omit `hash`. `caller.authn` is `none`. Omit `normalization`.",
       "when": "The bridge GET stream ends incomplete without a recorded admission and the context is still active."
     },
     "internal/mcp/proxy_ws.go/RunWSProxy/emitMCPStandaloneStreamReceipt/82cc46bff8b16839": {
@@ -387,7 +361,7 @@
       "when": "The WebSocket closes at native capacity without a recorded transport admission."
     },
     "internal/mcp/proxy_ws.go/RunWSProxy/emitMCPStreamDiagnostic/873ad7b12fb44159": {
-      "fields": "Set `phase` and `effect_relation` from the standalone stream warning. Set `policy.source` to `unavailable` and omit `hash`. `caller.authn` is `none`. Omit `checker` and `normalization`.",
+      "fields": "Set `phase` and `effect_relation` from the standalone stream warning. Set `policy.source` to `unavailable` and omit `hash`. `caller.authn` is `none`. Omit `normalization`.",
       "when": "The upstream WebSocket ends incomplete or disconnects without a close frame while the client context is active, with no pending request outcomes or recorded transport admission."
     },
     "internal/mcp/proxy_ws.go/RunWSProxy/settle/fae9be32812c5069": {
@@ -447,23 +421,23 @@
       "when": "otherwise after `artifactErr != nil` and `artifact != nil`. Records `ActionAllow`"
     },
     "internal/proxy/forward.go/(*Proxy).handleForwardHTTP/confirmResponseDecision/e054483f17a07858": {
-      "fields": "`phase` and `effect_relation` come from the unscannable passthrough delivery. `policy.source` is `request_snapshot` with the digest of the config revision that decided this action, retained from that revision; otherwise `unavailable` and `hash` is omitted. A hash read at emit from the live resolver is not that revision. `caller.authn` is `none`. `taint` is the forward decision's taint result. `session` is that decision's task id and label, omitted when empty. `redaction` carries the forward profile, and the report when a rewrite produced one. `contract` is included when the forward gate has a contract result, and omitted otherwise. `shield`, `checker`, and `normalization` are omitted.",
+      "fields": "`phase` and `effect_relation` come from the unscannable passthrough delivery. `policy.source` is `request_snapshot` with the digest of the config revision that decided this action, retained from that revision; otherwise `unavailable` and `hash` is omitted. A hash read at emit from the live resolver is not that revision. `caller.authn` is `none`. `taint` is the forward decision's taint result. `session` is that decision's task id and label, omitted when empty. `redaction` carries the forward profile, and the report when a rewrite produced one. `contract` is included when the forward gate has a contract result, and omitted otherwise. `shield`, and `normalization` is omitted.",
       "when": "`fwdRespSizeExempt` and `ok`"
     },
     "internal/proxy/forward.go/(*Proxy).handleForwardHTTP/confirmResponseDecision/50e2d1900e73db36": {
-      "fields": "`phase` and `effect_relation` from the decision that gates client delivery or stops the response, `policy.source` is `request_snapshot` with the digest of the config revision that decided this action, retained from that revision; otherwise `unavailable` and `hash` is omitted. A hash read at emit from the live resolver is not that revision, `caller.authn` is `none`, `shield` is included when the response summary is in scope, and omitted otherwise, `checker` follows the checker mapping when this call's injection assessment and decision-time policy digest are both in scope, and is omitted otherwise, including a partial assessment. `normalization` is included only when that decision built a text-normalization view, and omitted otherwise.",
+      "fields": "`phase` and `effect_relation` from the decision that gates client delivery or stops the response, `policy.source` is `request_snapshot` with the digest of the config revision that decided this action, retained from that revision; otherwise `unavailable` and `hash` is omitted. A hash read at emit from the live resolver is not that revision, `caller.authn` is `none`, `shield` is included when the response summary is in scope, and omitted otherwise, `normalization` is included only when that decision built a text-normalization view, and omitted otherwise.",
       "when": "`cfg.FlightRecorder.RequireReceipts`"
     },
     "internal/proxy/forward.go/(*Proxy).handleForwardHTTP/confirmResponseDecision/d778615028204812": {
-      "fields": "`phase` and `effect_relation` from the decision that gates client delivery or stops the response, `policy.source` is `request_snapshot` with the digest of the config revision that decided this action, retained from that revision; otherwise `unavailable` and `hash` is omitted. A hash read at emit from the live resolver is not that revision, `caller.authn` is `none`, `shield` is included when the response summary is in scope, and omitted otherwise, `checker` follows the checker mapping when this call's injection assessment and decision-time policy digest are both in scope, and is omitted otherwise, including a partial assessment. `normalization` is included only when that decision built a text-normalization view, and omitted otherwise.",
+      "fields": "`phase` and `effect_relation` from the decision that gates client delivery or stops the response, `policy.source` is `request_snapshot` with the digest of the config revision that decided this action, retained from that revision; otherwise `unavailable` and `hash` is omitted. A hash read at emit from the live resolver is not that revision, `caller.authn` is `none`, `shield` is included when the response summary is in scope, and omitted otherwise, `normalization` is included only when that decision built a text-normalization view, and omitted otherwise.",
       "when": "`!a2aResult.Clean` and `cfg.FlightRecorder.RequireReceipts`"
     },
     "internal/proxy/forward.go/(*Proxy).handleForwardHTTP/confirmResponseDecision/facaba1a6ae8d77b": {
-      "fields": "`phase` and `effect_relation` from the decision that gates client delivery or stops the response, `policy.source` is `request_snapshot` with the digest of the config revision that decided this action, retained from that revision; otherwise `unavailable` and `hash` is omitted. A hash read at emit from the live resolver is not that revision, `caller.authn` is `none`, `shield` is included when the response summary is in scope, and omitted otherwise, `checker` follows the checker mapping when this call's injection assessment and decision-time policy digest are both in scope, and is omitted otherwise, including a partial assessment. `normalization` is included only when that decision built a text-normalization view, and omitted otherwise.",
+      "fields": "`phase` and `effect_relation` from the decision that gates client delivery or stops the response, `policy.source` is `request_snapshot` with the digest of the config revision that decided this action, retained from that revision; otherwise `unavailable` and `hash` is omitted. A hash read at emit from the live resolver is not that revision, `caller.authn` is `none`, `shield` is included when the response summary is in scope, and omitted otherwise, `normalization` is included only when that decision built a text-normalization view, and omitted otherwise.",
       "when": "`structured != nil`. Records `ActionWarn`"
     },
     "internal/proxy/forward.go/(*Proxy).handleForwardHTTP/confirmResponseDecision/f6d57b59ce717e92": {
-      "fields": "`phase` and `effect_relation` from the decision that gates client delivery or stops the response, `policy.source` is `request_snapshot` with the digest of the config revision that decided this action, retained from that revision; otherwise `unavailable` and `hash` is omitted. A hash read at emit from the live resolver is not that revision, `caller.authn` is `none`, `shield` is included when the response summary is in scope, and omitted otherwise, `checker` follows the checker mapping when this call's injection assessment and decision-time policy digest are both in scope, and is omitted otherwise, including a partial assessment. `normalization` is included only when that decision built a text-normalization view, and omitted otherwise.",
+      "fields": "`phase` and `effect_relation` from the decision that gates client delivery or stops the response, `policy.source` is `request_snapshot` with the digest of the config revision that decided this action, retained from that revision; otherwise `unavailable` and `hash` is omitted. A hash read at emit from the live resolver is not that revision, `caller.authn` is `none`, `shield` is included when the response summary is in scope, and omitted otherwise, `normalization` is included only when that decision built a text-normalization view, and omitted otherwise.",
       "when": "`!scanResult.Clean` and `cfg.FlightRecorder.RequireReceipts`"
     },
     "internal/proxy/forward.go/(*Proxy).handleForwardHTTP/emitForwardDenial/c7eb3a73538c8d5e": {
@@ -543,7 +517,7 @@
       "when": "`!applyFullResponsePolicy(nil, resp)`"
     },
     "internal/proxy/forward.go/(*Proxy).handleForwardHTTP/emitForwardReceipt/a5e69753ce224827": {
-      "fields": "`phase` and `effect_relation` record that no release is attempted, `policy.source` is `request_snapshot` with the digest of the config revision that decided this action, retained from that revision; otherwise `unavailable` and `hash` is omitted. A hash read at emit from the live resolver is not that revision, `caller.authn` is `none`, `redaction` is included when an applied rewrite carries its summary, and omitted otherwise, `checker` follows the checker mapping when this call's injection assessment and decision-time policy digest are both in scope, and is omitted otherwise, including a partial assessment. `normalization` is included only when that decision built a text-normalization view, and omitted otherwise.",
+      "fields": "`phase` and `effect_relation` record that no release is attempted, `policy.source` is `request_snapshot` with the digest of the config revision that decided this action, retained from that revision; otherwise `unavailable` and `hash` is omitted. A hash read at emit from the live resolver is not that revision, `caller.authn` is `none`, `redaction` is included when an applied rewrite carries its summary, and omitted otherwise, `normalization` is included only when that decision built a text-normalization view, and omitted otherwise.",
       "when": "`ambiguousForwardRedirectLocation(resp)`"
     },
     "internal/proxy/forward.go/(*Proxy).handleForwardHTTP/emitForwardReceipt/13740dc7031853a9": {
@@ -571,31 +545,31 @@
       "when": "otherwise after `IsSSEStreamScanError(err)` and otherwise after `IsSSEStreamFinding(err) && sseAction == config.ActionWarn`. Records `ActionBlock`"
     },
     "internal/proxy/forward.go/(*Proxy).handleForwardHTTP/emitForwardReceipt/bd79e323572f8489": {
-      "fields": "`phase` and `effect_relation` from the decision that gates client delivery or stops the response, `policy.source` is `request_snapshot` with the digest of the config revision that decided this action, retained from that revision; otherwise `unavailable` and `hash` is omitted. A hash read at emit from the live resolver is not that revision, `caller.authn` is `none`, `contract` is included when this call sets the contract gate result, and omitted otherwise, `redaction` is included when an applied rewrite carries its summary, and omitted otherwise, `checker` follows the checker mapping when this call's injection assessment and decision-time policy digest are both in scope, and is omitted otherwise, including a partial assessment. `normalization` is included only when that decision built a text-normalization view, and omitted otherwise.",
+      "fields": "`phase` and `effect_relation` from the decision that gates client delivery or stops the response, `policy.source` is `request_snapshot` with the digest of the config revision that decided this action, retained from that revision; otherwise `unavailable` and `hash` is omitted. A hash read at emit from the live resolver is not that revision, `caller.authn` is `none`, `contract` is included when this call sets the contract gate result, and omitted otherwise, `redaction` is included when an applied rewrite carries its summary, and omitted otherwise, `normalization` is included only when that decision built a text-normalization view, and omitted otherwise.",
       "when": "`fwdRespExempt && cfg.ResponseScanning.Enabled && !responseHeadersDeclareSVG(resp.Header)` and `!cfg.FlightRecorder.RequireReceipts`"
     },
     "internal/proxy/forward.go/(*Proxy).handleForwardHTTP/emitForwardReceipt/cc86f3e970e237ca": {
-      "fields": "`phase` and `effect_relation` record that no release is attempted, `policy.source` is `request_snapshot` with the digest of the config revision that decided this action, retained from that revision; otherwise `unavailable` and `hash` is omitted. A hash read at emit from the live resolver is not that revision, `caller.authn` is `none`, `shield` is included when the response summary is in scope, and omitted otherwise, `redaction` is included when an applied rewrite carries its summary, and omitted otherwise, `checker` follows the checker mapping when this call's injection assessment and decision-time policy digest are both in scope, and is omitted otherwise, including a partial assessment. `normalization` is included only when that decision built a text-normalization view, and omitted otherwise.",
+      "fields": "`phase` and `effect_relation` record that no release is attempted, `policy.source` is `request_snapshot` with the digest of the config revision that decided this action, retained from that revision; otherwise `unavailable` and `hash` is omitted. A hash read at emit from the live resolver is not that revision, `caller.authn` is `none`, `shield` is included when the response summary is in scope, and omitted otherwise, `redaction` is included when an applied rewrite carries its summary, and omitted otherwise, `normalization` is included only when that decision built a text-normalization view, and omitted otherwise.",
       "when": "`budgetLimited` and `resp.StatusCode == http.StatusPartialContent`"
     },
     "internal/proxy/forward.go/(*Proxy).handleForwardHTTP/emitForwardReceipt/dcce38fe8f413f7f": {
-      "fields": "`phase` and `effect_relation` record that no release is attempted, `policy.source` is `request_snapshot` with the digest of the config revision that decided this action, retained from that revision; otherwise `unavailable` and `hash` is omitted. A hash read at emit from the live resolver is not that revision, `caller.authn` is `none`, `shield` is included when the response summary is in scope, and omitted otherwise, `redaction` is included when an applied rewrite carries its summary, and omitted otherwise, `checker` follows the checker mapping when this call's injection assessment and decision-time policy digest are both in scope, and is omitted otherwise, including a partial assessment. `normalization` is included only when that decision built a text-normalization view, and omitted otherwise.",
+      "fields": "`phase` and `effect_relation` record that no release is attempted, `policy.source` is `request_snapshot` with the digest of the config revision that decided this action, retained from that revision; otherwise `unavailable` and `hash` is omitted. A hash read at emit from the live resolver is not that revision, `caller.authn` is `none`, `shield` is included when the response summary is in scope, and omitted otherwise, `redaction` is included when an applied rewrite carries its summary, and omitted otherwise, `normalization` is included only when that decision built a text-normalization view, and omitted otherwise.",
       "when": "`fwdRespSizeExempt` and `scanFailure != nil`"
     },
     "internal/proxy/forward.go/(*Proxy).handleForwardHTTP/emitForwardReceipt/de36e57bce734540": {
-      "fields": "`phase` and `effect_relation` record that no release is attempted, `policy.source` is `request_snapshot` with the digest of the config revision that decided this action, retained from that revision; otherwise `unavailable` and `hash` is omitted. A hash read at emit from the live resolver is not that revision, `caller.authn` is `none`, `shield` is included when the response summary is in scope, and omitted otherwise, `redaction` is included when an applied rewrite carries its summary, and omitted otherwise, `checker` follows the checker mapping when this call's injection assessment and decision-time policy digest are both in scope, and is omitted otherwise, including a partial assessment. `normalization` is included only when that decision built a text-normalization view, and omitted otherwise.",
+      "fields": "`phase` and `effect_relation` record that no release is attempted, `policy.source` is `request_snapshot` with the digest of the config revision that decided this action, retained from that revision; otherwise `unavailable` and `hash` is omitted. A hash read at emit from the live resolver is not that revision, `caller.authn` is `none`, `shield` is included when the response summary is in scope, and omitted otherwise, `redaction` is included when an applied rewrite carries its summary, and omitted otherwise, `normalization` is included only when that decision built a text-normalization view, and omitted otherwise.",
       "when": "otherwise after `budgetLimited` and otherwise after `fwdRespSizeExempt`"
     },
     "internal/proxy/forward.go/(*Proxy).handleForwardHTTP/emitForwardReceipt/d2cda25a45792e47": {
-      "fields": "`phase` and `effect_relation` record that no release is attempted, `policy.source` is `request_snapshot` with the digest of the config revision that decided this action, retained from that revision; otherwise `unavailable` and `hash` is omitted. A hash read at emit from the live resolver is not that revision, `caller.authn` is `none`, `shield` is included when the response summary is in scope, and omitted otherwise, `checker` follows the checker mapping when this call's injection assessment and decision-time policy digest are both in scope, and is omitted otherwise, including a partial assessment. `normalization` is included only when that decision built a text-normalization view, and omitted otherwise.",
+      "fields": "`phase` and `effect_relation` record that no release is attempted, `policy.source` is `request_snapshot` with the digest of the config revision that decided this action, retained from that revision; otherwise `unavailable` and `hash` is omitted. A hash read at emit from the live resolver is not that revision, `caller.authn` is `none`, `shield` is included when the response summary is in scope, and omitted otherwise, `normalization` is included only when that decision built a text-normalization view, and omitted otherwise.",
       "when": "`shieldBlocked != nil`. Records `ActionBlock`"
     },
     "internal/proxy/forward.go/(*Proxy).handleForwardHTTP/emitForwardReceipt/d799caff81fa35a6": {
-      "fields": "`phase` and `effect_relation` record that no release is attempted, `policy.source` is `request_snapshot` with the digest of the config revision that decided this action, retained from that revision; otherwise `unavailable` and `hash` is omitted. A hash read at emit from the live resolver is not that revision, `caller.authn` is `none`, `shield` is included when the response summary is in scope, and omitted otherwise, `redaction` is included when an applied rewrite carries its summary, and omitted otherwise, `checker` follows the checker mapping when this call's injection assessment and decision-time policy digest are both in scope, and is omitted otherwise, including a partial assessment. `normalization` is included only when that decision built a text-normalization view, and omitted otherwise.",
+      "fields": "`phase` and `effect_relation` record that no release is attempted, `policy.source` is `request_snapshot` with the digest of the config revision that decided this action, retained from that revision; otherwise `unavailable` and `hash` is omitted. A hash read at emit from the live resolver is not that revision, `caller.authn` is `none`, `shield` is included when the response summary is in scope, and omitted otherwise, `redaction` is included when an applied rewrite carries its summary, and omitted otherwise, `normalization` is included only when that decision built a text-normalization view, and omitted otherwise.",
       "when": "`isA2A && len(respBody) > 0` and `a2aResult.ScanError != \"\"`"
     },
     "internal/proxy/forward.go/(*Proxy).handleForwardHTTP/emitForwardReceipt/361f055a9f01623f": {
-      "fields": "`phase` and `effect_relation` record that no release is attempted, `policy.source` is `request_snapshot` with the digest of the config revision that decided this action, retained from that revision; otherwise `unavailable` and `hash` is omitted. A hash read at emit from the live resolver is not that revision, `caller.authn` is `none`, `shield` is included when the response summary is in scope, and omitted otherwise, `redaction` is included when an applied rewrite carries its summary, and omitted otherwise, `checker` follows the checker mapping when this call's injection assessment and decision-time policy digest are both in scope, and is omitted otherwise, including a partial assessment. `normalization` is included only when that decision built a text-normalization view, and omitted otherwise.",
+      "fields": "`phase` and `effect_relation` record that no release is attempted, `policy.source` is `request_snapshot` with the digest of the config revision that decided this action, retained from that revision; otherwise `unavailable` and `hash` is omitted. A hash read at emit from the live resolver is not that revision, `caller.authn` is `none`, `shield` is included when the response summary is in scope, and omitted otherwise, `redaction` is included when an applied rewrite carries its summary, and omitted otherwise, `normalization` is included only when that decision built a text-normalization view, and omitted otherwise.",
       "when": "`!a2aResult.Clean` and `a2aResultBlocks(cfg, a2aAction, a2aResult)`. Records `ActionBlock`"
     },
     "internal/proxy/forward.go/(*Proxy).handleForwardHTTP/emitForwardReceipt/ae4c982b32f21bae": {
@@ -603,11 +577,11 @@
       "when": "`!hdrResult.Clean` and `a2aResultBlocks(cfg, action, hdrResult)`. Records `ActionBlock`"
     },
     "internal/proxy/forward.go/(*Proxy).handleForwardHTTP/emitForwardReceipt/4fd03d57e18df401": {
-      "fields": "`phase` and `effect_relation` record that no release is attempted, `policy.source` is `request_snapshot` with the digest of the config revision that decided this action, retained from that revision; otherwise `unavailable` and `hash` is omitted. A hash read at emit from the live resolver is not that revision, `caller.authn` is `none`, `shield` is included when the response summary is in scope, and omitted otherwise, `redaction` is included when an applied rewrite carries its summary, and omitted otherwise, `checker` follows the checker mapping when this call's injection assessment and decision-time policy digest are both in scope, and is omitted otherwise, including a partial assessment. `normalization` is included only when that decision built a text-normalization view, and omitted otherwise.",
+      "fields": "`phase` and `effect_relation` record that no release is attempted, `policy.source` is `request_snapshot` with the digest of the config revision that decided this action, retained from that revision; otherwise `unavailable` and `hash` is omitted. A hash read at emit from the live resolver is not that revision, `caller.authn` is `none`, `shield` is included when the response summary is in scope, and omitted otherwise, `redaction` is included when an applied rewrite carries its summary, and omitted otherwise, `normalization` is included only when that decision built a text-normalization view, and omitted otherwise.",
       "when": "`scanResult.Failed()`"
     },
     "internal/proxy/forward.go/(*Proxy).handleForwardHTTP/emitForwardReceipt/b734a4ee4f8271a4": {
-      "fields": "`phase` and `effect_relation` record that no release is attempted, `policy.source` is `request_snapshot` with the digest of the config revision that decided this action, retained from that revision; otherwise `unavailable` and `hash` is omitted. A hash read at emit from the live resolver is not that revision, `caller.authn` is `none`, `shield` is included when the response summary is in scope, and omitted otherwise, `redaction` is included when an applied rewrite carries its summary, and omitted otherwise, `checker` follows the checker mapping when this call's injection assessment and decision-time policy digest are both in scope, and is omitted otherwise, including a partial assessment. `normalization` is included only when that decision built a text-normalization view, and omitted otherwise.",
+      "fields": "`phase` and `effect_relation` record that no release is attempted, `policy.source` is `request_snapshot` with the digest of the config revision that decided this action, retained from that revision; otherwise `unavailable` and `hash` is omitted. A hash read at emit from the live resolver is not that revision, `caller.authn` is `none`, `shield` is included when the response summary is in scope, and omitted otherwise, `redaction` is included when an applied rewrite carries its summary, and omitted otherwise, `normalization` is included only when that decision built a text-normalization view, and omitted otherwise.",
       "when": "`config.ActionBlock` and `config.ActionAsk`"
     },
     "internal/proxy/forward.go/(*Proxy).handleForwardHTTP/emitForwardReceipt/4d5fbace6fc3d3bb": {
@@ -631,7 +605,7 @@
       "when": "Records `ActionBlock`"
     },
     "internal/proxy/forward.go/(*Proxy).handleForwardHTTP/emitOutcomeReceiptWithPattern/6cc623550ad8bbeb": {
-      "fields": "`phase`, `effect_relation`, and `outcome_class` come from the observed completion, refusal, or transport error. The outcome retains the original action ID. `policy.source` is `request_snapshot` with the digest of the config revision that decided the action if retained. Otherwise `policy.source` is `unavailable` and `hash` is omitted. `caller.authn` is `none`. `taint` and `session` come from the request decision, with the stale-task block and reason recorded when the send-time check refuses. Include `contract` when the contract gate result is in scope and `redaction` when an applied rewrite carries its summary. Omit `checker` and `normalization` because this call records the outcome and carries no injection assessment or text-normalization view.",
+      "fields": "`phase`, `effect_relation`, and `outcome_class` come from the observed completion, refusal, or transport error. The outcome retains the original action ID. `policy.source` is `request_snapshot` with the digest of the config revision that decided the action if retained. Otherwise `policy.source` is `unavailable` and `hash` is omitted. `caller.authn` is `none`. `taint` and `session` come from the request decision, with the stale-task block and reason recorded when the send-time check refuses. Include `contract` when the contract gate result is in scope and `redaction` when an applied rewrite carries its summary. Omit `normalization` because this call records the outcome and carries no injection assessment or text-normalization view.",
       "when": "The deferred outcome after a required allow. A stale task permission records a refusal before the upstream send."
     },
     "internal/proxy/forward.go/(*Proxy).handleForwardHTTP/emitRequestPolicyReceipt/58c76ccbed0e20bf": {
@@ -675,7 +649,7 @@
       "when": "`ic.Proxy.receiptGroupPtr.Load() != nil` and `e == nil`"
     },
     "internal/proxy/intercept.go/newInterceptHandler/interceptConfirmResponseOrBlock/d7866b85df7732ca": {
-      "fields": "`phase` and `effect_relation` from the decision that gates client delivery or stops the response, `policy.source` is `request_snapshot` with the digest of the config revision that decided this action, retained from that revision; otherwise `unavailable` and `hash` is omitted. A hash read at emit from the live resolver is not that revision, `caller.authn` is `none`, `checker` follows the checker mapping when this call's injection assessment and decision-time policy digest are both in scope, and is omitted otherwise, including a partial assessment. `normalization` is included only when that decision built a text-normalization view, and omitted otherwise. Copy `taint` and `session` when the decision set them.",
+      "fields": "`phase` and `effect_relation` from the decision that gates client delivery or stops the response, `policy.source` is `request_snapshot` with the digest of the config revision that decided this action, retained from that revision; otherwise `unavailable` and `hash` is omitted. A hash read at emit from the live resolver is not that revision, `caller.authn` is `none`, `normalization` is included only when that decision built a text-normalization view, and omitted otherwise. Copy `taint` and `session` when the decision set them.",
       "when": "`ic.Config.FlightRecorder.RequireReceipts` with a non-nil proxy after a buffered response finding"
     },
     "internal/proxy/intercept.go/newInterceptHandler/emitRequestPolicyReceipt/bd3ea4be89564d84": {
@@ -687,7 +661,7 @@
       "when": "otherwise after `artifactErr != nil` and `artifact != nil`. Records `ActionAllow`"
     },
     "internal/proxy/intercept.go/newInterceptHandler/interceptConfirmResponseOrBlock/6a9f423602c275dc": {
-      "fields": "`phase` and `effect_relation` from the decision that gates client delivery or stops the response, `policy.source` is `request_snapshot` with the digest of the config revision that decided this action, retained from that revision; otherwise `unavailable` and `hash` is omitted. A hash read at emit from the live resolver is not that revision, `caller.authn` is `none`, `redaction` is included when an applied rewrite carries its summary, and omitted otherwise, `checker` follows the checker mapping when this call's injection assessment and decision-time policy digest are both in scope, and is omitted otherwise, including a partial assessment. `normalization` is included only when that decision built a text-normalization view, and omitted otherwise. Copy `taint` and `session` when the decision set them.",
+      "fields": "`phase` and `effect_relation` from the decision that gates client delivery or stops the response, `policy.source` is `request_snapshot` with the digest of the config revision that decided this action, retained from that revision; otherwise `unavailable` and `hash` is omitted. A hash read at emit from the live resolver is not that revision, `caller.authn` is `none`, `redaction` is included when an applied rewrite carries its summary, and omitted otherwise, `normalization` is included only when that decision built a text-normalization view, and omitted otherwise. Copy `taint` and `session` when the decision set them.",
       "when": "`isResponseSizeExempt(ic.TargetHost, ic.Config.ResponseScanning.SizeExemptDomains)` and `ok`. Records `ActionAllow`"
     },
     "internal/proxy/intercept.go/newInterceptHandler/interceptConfirmResponseOrBlock/0b5544cf1842136c": {
@@ -699,7 +673,7 @@
       "when": "`isA2A` and `!a2aRespResult.Clean`"
     },
     "internal/proxy/intercept.go/newInterceptHandler/interceptConfirmResponseOrBlock/3a6ebeba232c308d": {
-      "fields": "`phase` and `effect_relation` from the decision that gates client delivery or stops the response, `policy.source` is `request_snapshot` with the digest of the config revision that decided this action, retained from that revision; otherwise `unavailable` and `hash` is omitted. A hash read at emit from the live resolver is not that revision, `caller.authn` is `none`, `redaction` is included when an applied rewrite carries its summary, and omitted otherwise, `checker` follows the checker mapping when this call's injection assessment and decision-time policy digest are both in scope, and is omitted otherwise, including a partial assessment. `normalization` is included only when that decision built a text-normalization view, and omitted otherwise. Copy `taint` and `session` when the decision set them.",
+      "fields": "`phase` and `effect_relation` from the decision that gates client delivery or stops the response, `policy.source` is `request_snapshot` with the digest of the config revision that decided this action, retained from that revision; otherwise `unavailable` and `hash` is omitted. A hash read at emit from the live resolver is not that revision, `caller.authn` is `none`, `redaction` is included when an applied rewrite carries its summary, and omitted otherwise, `normalization` is included only when that decision built a text-normalization view, and omitted otherwise. Copy `taint` and `session` when the decision set them.",
       "when": "`structured != nil`. Records `ActionWarn`"
     },
     "internal/proxy/intercept.go/newInterceptHandler/interceptEmitOutcomeReceipt/cd9ec34fe74f06b7": {
@@ -807,15 +781,15 @@
       "when": "`readErr != nil`. Records `ActionBlock`"
     },
     "internal/proxy/intercept.go/newInterceptHandler/interceptEmitResponseReceipt/ad5bd69c6d3a8ec2": {
-      "fields": "`phase` and `effect_relation` from the decision that gates client delivery or stops the response, `policy.source` is `request_snapshot` with the digest of the config revision that decided this action, retained from that revision; otherwise `unavailable` and `hash` is omitted. A hash read at emit from the live resolver is not that revision, `caller.authn` is `none`, `redaction` is included when an applied rewrite carries its summary, and omitted otherwise, `checker` follows the checker mapping when this call's injection assessment and decision-time policy digest are both in scope, and is omitted otherwise, including a partial assessment. `normalization` is included only when that decision built a text-normalization view, and omitted otherwise. Copy `taint` and `session` when the decision set them.",
+      "fields": "`phase` and `effect_relation` from the decision that gates client delivery or stops the response, `policy.source` is `request_snapshot` with the digest of the config revision that decided this action, retained from that revision; otherwise `unavailable` and `hash` is omitted. A hash read at emit from the live resolver is not that revision, `caller.authn` is `none`, `redaction` is included when an applied rewrite carries its summary, and omitted otherwise, `normalization` is included only when that decision built a text-normalization view, and omitted otherwise. Copy `taint` and `session` when the decision set them.",
       "when": "`ok` and `!ic.Config.FlightRecorder.RequireReceipts`. Records `ActionAllow`"
     },
     "internal/proxy/intercept.go/newInterceptHandler/interceptEmitResponseReceipt/05d25558f479777c": {
-      "fields": "`phase` and `effect_relation` record that no release is attempted, `policy.source` is `request_snapshot` with the digest of the config revision that decided this action, retained from that revision; otherwise `unavailable` and `hash` is omitted. A hash read at emit from the live resolver is not that revision, `caller.authn` is `none`, `redaction` is included when an applied rewrite carries its summary, and omitted otherwise, `checker` follows the checker mapping when this call's injection assessment and decision-time policy digest are both in scope, and is omitted otherwise, including a partial assessment. `normalization` is included only when that decision built a text-normalization view, and omitted otherwise. Copy `taint` and `session` when the decision set them.",
+      "fields": "`phase` and `effect_relation` record that no release is attempted, `policy.source` is `request_snapshot` with the digest of the config revision that decided this action, retained from that revision; otherwise `unavailable` and `hash` is omitted. A hash read at emit from the live resolver is not that revision, `caller.authn` is `none`, `redaction` is included when an applied rewrite carries its summary, and omitted otherwise, `normalization` is included only when that decision built a text-normalization view, and omitted otherwise. Copy `taint` and `session` when the decision set them.",
       "when": "`isResponseSizeExempt(ic.TargetHost, ic.Config.ResponseScanning.SizeExemptDomains)` and `scanFailure != nil`. Records `ActionBlock`"
     },
     "internal/proxy/intercept.go/newInterceptHandler/interceptEmitResponseReceipt/d965d524db82e30e": {
-      "fields": "`phase` and `effect_relation` record that no release is attempted, `policy.source` is `request_snapshot` with the digest of the config revision that decided this action, retained from that revision; otherwise `unavailable` and `hash` is omitted. A hash read at emit from the live resolver is not that revision, `caller.authn` is `none`, `redaction` is included when an applied rewrite carries its summary, and omitted otherwise, `checker` follows the checker mapping when this call's injection assessment and decision-time policy digest are both in scope, and is omitted otherwise, including a partial assessment. `normalization` is included only when that decision built a text-normalization view, and omitted otherwise. Copy `taint` and `session` when the decision set them.",
+      "fields": "`phase` and `effect_relation` record that no release is attempted, `policy.source` is `request_snapshot` with the digest of the config revision that decided this action, retained from that revision; otherwise `unavailable` and `hash` is omitted. A hash read at emit from the live resolver is not that revision, `caller.authn` is `none`, `redaction` is included when an applied rewrite carries its summary, and omitted otherwise, `normalization` is included only when that decision built a text-normalization view, and omitted otherwise. Copy `taint` and `session` when the decision set them.",
       "when": "`int64(len(respBody)) > maxResp && structured == nil` and otherwise after `isResponseSizeExempt(ic.TargetHost, ic.Config.ResponseScanning.SizeExemptDomains)`. Records `ActionBlock`"
     },
     "internal/proxy/intercept.go/newInterceptHandler/interceptEmitResponseReceipt/338d405a8f4f278d": {
@@ -839,15 +813,15 @@
       "when": "Records `ActionBlock`"
     },
     "internal/proxy/intercept.go/newInterceptHandler/interceptEmitResponseReceipt/ac9e894f436ea11e": {
-      "fields": "`phase` and `effect_relation` from the decision that gates client delivery or stops the response, `policy.source` is `request_snapshot` with the digest of the config revision that decided this action, retained from that revision; otherwise `unavailable` and `hash` is omitted. A hash read at emit from the live resolver is not that revision, `caller.authn` is `none`, `redaction` is included when an applied rewrite carries its summary, and omitted otherwise, `checker` follows the checker mapping when this call's injection assessment and decision-time policy digest are both in scope, and is omitted otherwise, including a partial assessment. `normalization` is included only when that decision built a text-normalization view, and omitted otherwise. Copy `taint` and `session` when the decision set them.",
+      "fields": "`phase` and `effect_relation` from the decision that gates client delivery or stops the response, `policy.source` is `request_snapshot` with the digest of the config revision that decided this action, retained from that revision; otherwise `unavailable` and `hash` is omitted. A hash read at emit from the live resolver is not that revision, `caller.authn` is `none`, `redaction` is included when an applied rewrite carries its summary, and omitted otherwise, `normalization` is included only when that decision built a text-normalization view, and omitted otherwise. Copy `taint` and `session` when the decision set them.",
       "when": "`structured != nil` and `!ic.Config.FlightRecorder.RequireReceipts`. Records `ActionWarn`"
     },
     "internal/proxy/intercept.go/newInterceptHandler/interceptEmitResponseReceipt/222ec08399c80638": {
-      "fields": "`phase` and `effect_relation` record that no release is attempted, `policy.source` is `request_snapshot` with the digest of the config revision that decided this action, retained from that revision; otherwise `unavailable` and `hash` is omitted. A hash read at emit from the live resolver is not that revision, `caller.authn` is `none`, `redaction` is included when an applied rewrite carries its summary, and omitted otherwise, `checker` follows the checker mapping when this call's injection assessment and decision-time policy digest are both in scope, and is omitted otherwise, including a partial assessment. `normalization` is included only when that decision built a text-normalization view, and omitted otherwise. Copy `taint` and `session` when the decision set them.",
+      "fields": "`phase` and `effect_relation` record that no release is attempted, `policy.source` is `request_snapshot` with the digest of the config revision that decided this action, retained from that revision; otherwise `unavailable` and `hash` is omitted. A hash read at emit from the live resolver is not that revision, `caller.authn` is `none`, `redaction` is included when an applied rewrite carries its summary, and omitted otherwise, `normalization` is included only when that decision built a text-normalization view, and omitted otherwise. Copy `taint` and `session` when the decision set them.",
       "when": "`scanResult.Failed()`. Records `ActionBlock`"
     },
     "internal/proxy/intercept.go/newInterceptHandler/interceptEmitResponseReceipt/8e4a6370fd464923": {
-      "fields": "`phase` and `effect_relation` record that no release is attempted, `policy.source` is `request_snapshot` with the digest of the config revision that decided this action, retained from that revision; otherwise `unavailable` and `hash` is omitted. A hash read at emit from the live resolver is not that revision, `caller.authn` is `none`, `redaction` is included when an applied rewrite carries its summary, and omitted otherwise, `checker` follows the checker mapping when this call's injection assessment and decision-time policy digest are both in scope, and is omitted otherwise, including a partial assessment. `normalization` is included only when that decision built a text-normalization view, and omitted otherwise. Copy `taint` and `session` when the decision set them.",
+      "fields": "`phase` and `effect_relation` record that no release is attempted, `policy.source` is `request_snapshot` with the digest of the config revision that decided this action, retained from that revision; otherwise `unavailable` and `hash` is omitted. A hash read at emit from the live resolver is not that revision, `caller.authn` is `none`, `redaction` is included when an applied rewrite carries its summary, and omitted otherwise, `normalization` is included only when that decision built a text-normalization view, and omitted otherwise. Copy `taint` and `session` when the decision set them.",
       "when": "`config.ActionBlock` and `config.ActionAsk`. Records `ActionBlock`"
     },
     "internal/proxy/intercept.go/newInterceptHandler/interceptEmitReceipt/e3477b473391909d": {
@@ -879,7 +853,7 @@
       "when": "`HasSingleSSEContentType(resp.Header) && !interceptAuthenticatedArtifact`"
     },
     "internal/proxy/intercept.go/newInterceptHandler/interceptEmitReceiptOrBlock/421996d819e3653a": {
-      "fields": "`phase` and `effect_relation` from the decision that gates client delivery or stops the response, `policy.source` is `request_snapshot` with the digest of the config revision that decided this action, retained from that revision; otherwise `unavailable` and `hash` is omitted. A hash read at emit from the live resolver is not that revision, `caller.authn` is `none`, `redaction` is included when an applied rewrite carries its summary, and omitted otherwise, `checker` follows the checker mapping when this call's injection assessment and decision-time policy digest are both in scope, and is omitted otherwise, including a partial assessment. `normalization` is included only when that decision built a text-normalization view, and omitted otherwise. Copy `taint` and `session` when the decision set them.",
+      "fields": "`phase` and `effect_relation` from the decision that gates client delivery or stops the response, `policy.source` is `request_snapshot` with the digest of the config revision that decided this action, retained from that revision; otherwise `unavailable` and `hash` is omitted. A hash read at emit from the live resolver is not that revision, `caller.authn` is `none`, `redaction` is included when an applied rewrite carries its summary, and omitted otherwise, `normalization` is included only when that decision built a text-normalization view, and omitted otherwise. Copy `taint` and `session` when the decision set them.",
       "when": "`interceptRespExempt && ic.Config.ResponseScanning.Enabled && !responseHeadersDeclareSVG(resp.Header)`"
     },
     "internal/proxy/intercept.go/newInterceptHandler/interceptEmitReceiptOrBlock/fe83aa7e9eb1bdd3": {
@@ -959,7 +933,7 @@
       "when": "When `emitReceiptFailureMarkerWithLogger` selects this receipt call"
     },
     "internal/proxy/proxy.go/(*Proxy).filterAndActOnResponseScan/confirmResponseDecision/dc70b29075724ec5": {
-      "fields": "`phase` and `effect_relation` from the decision that gates client delivery or stops the response, `policy.source` is `request_snapshot` with the digest of the config revision that decided this action, retained from that revision; otherwise `unavailable` and `hash` is omitted. A hash read at emit from the live resolver is not that revision, `caller.authn` is `none`, `checker` follows the checker mapping when this call's injection assessment and decision-time policy digest are both in scope, and is omitted otherwise, including a partial assessment. `normalization` is included only when that decision built a text-normalization view, and omitted otherwise.",
+      "fields": "`phase` and `effect_relation` from the decision that gates client delivery or stops the response, `policy.source` is `request_snapshot` with the digest of the config revision that decided this action, retained from that revision; otherwise `unavailable` and `hash` is omitted. A hash read at emit from the live resolver is not that revision, `caller.authn` is `none`, `normalization` is included only when that decision built a text-normalization view, and omitted otherwise.",
       "when": "`cfg.FlightRecorder.RequireReceipts`"
     },
     "internal/proxy/proxy.go/(*Proxy).filterAndActOnResponseScan/emitReceiptWithEmitter/5da6faf4ee468b77": {
@@ -1019,7 +993,7 @@
       "when": "`!scOK`. Records `ActionBlock`"
     },
     "internal/proxy/proxy.go/(*Proxy).handleFetch/emitFetchReceipt/024461aad7118e3e": {
-      "fields": "`phase` and `effect_relation` record that no release is attempted, `policy.source` is `request_snapshot` with the digest of the config revision that decided this action, retained from that revision; otherwise `unavailable` and `hash` is omitted. A hash read at emit from the live resolver is not that revision, `caller.authn` is `none`, `checker` follows the checker mapping when this call's injection assessment and decision-time policy digest are both in scope, and is omitted otherwise, including a partial assessment. `normalization` is included only when that decision built a text-normalization view, and omitted otherwise.",
+      "fields": "`phase` and `effect_relation` record that no release is attempted, `policy.source` is `request_snapshot` with the digest of the config revision that decided this action, retained from that revision; otherwise `unavailable` and `hash` is omitted. A hash read at emit from the live resolver is not that revision, `caller.authn` is `none`, `normalization` is included only when that decision built a text-normalization view, and omitted otherwise.",
       "when": "`err != nil`. Records `ActionBlock`"
     },
     "internal/proxy/proxy.go/(*Proxy).handleFetch/emitFetchReceipt/af992804cb195234": {
@@ -1039,7 +1013,7 @@
       "when": "`mediaVerdict.Blocked`. Records `ActionBlock`"
     },
     "internal/proxy/proxy.go/(*Proxy).handleFetch/emitFetchReceipt/79ceed6c2b40e4f1": {
-      "fields": "`phase` and `effect_relation` record that no release is attempted, `policy.source` is `request_snapshot` with the digest of the config revision that decided this action, retained from that revision; otherwise `unavailable` and `hash` is omitted. A hash read at emit from the live resolver is not that revision, `caller.authn` is `none`, `checker` follows the checker mapping when this call's injection assessment and decision-time policy digest are both in scope, and is omitted otherwise, including a partial assessment. `normalization` is included only when that decision built a text-normalization view, and omitted otherwise.",
+      "fields": "`phase` and `effect_relation` record that no release is attempted, `policy.source` is `request_snapshot` with the digest of the config revision that decided this action, retained from that revision; otherwise `unavailable` and `hash` is omitted. A hash read at emit from the live resolver is not that revision, `caller.authn` is `none`, `normalization` is included only when that decision built a text-normalization view, and omitted otherwise.",
       "when": "`hiddenInjectionFound && !surface.readabilityOK`. Records `ActionBlock`"
     },
     "internal/proxy/proxy.go/(*Proxy).handleFetch/emitFetchReceipt/c9d8440988387516": {
@@ -1223,7 +1197,7 @@
       "when": "otherwise after `isDeclaredAudioVideo` and `cfg.FlightRecorder.RequireReceipts`"
     },
     "internal/proxy/reverse.go/(*ReverseProxyHandler).modifyResponse/confirmResponseDecision/d63161dcb4047678": {
-      "fields": "`phase` and `effect_relation` from the decision that gates client delivery or stops the response, `policy.source` is `request_snapshot` with the digest of the config revision that decided this action, retained from that revision; otherwise `unavailable` and `hash` is omitted. A hash read at emit from the live resolver is not that revision, `caller.authn` is `none`, `checker` follows the checker mapping when this call's injection assessment and decision-time policy digest are both in scope, and is omitted otherwise, including a partial assessment. `normalization` is included only when that decision built a text-normalization view, and omitted otherwise.",
+      "fields": "`phase` and `effect_relation` from the decision that gates client delivery or stops the response, `policy.source` is `request_snapshot` with the digest of the config revision that decided this action, retained from that revision; otherwise `unavailable` and `hash` is omitted. A hash read at emit from the live resolver is not that revision, `caller.authn` is `none`, `normalization` is included only when that decision built a text-normalization view, and omitted otherwise.",
       "when": "`cfg.FlightRecorder.RequireReceipts`"
     },
     "internal/proxy/reverse.go/(*ReverseProxyHandler).modifyResponse/emitReverseReceipt/09dbc503600e0767": {
@@ -1295,7 +1269,7 @@
       "when": "otherwise after `isDeclaredAudioVideo` and `err != nil`. Records `ActionBlock`"
     },
     "internal/proxy/reverse.go/(*ReverseProxyHandler).modifyResponse/emitReverseReceipt/cd1c8e7cc152dbf7": {
-      "fields": "`phase` and `effect_relation` from the decision that gates client delivery or stops the response, `policy.source` is `request_snapshot` with the digest of the config revision that decided this action, retained from that revision; otherwise `unavailable` and `hash` is omitted. A hash read at emit from the live resolver is not that revision, `caller.authn` is `none`, `checker` follows the checker mapping when this call's injection assessment and decision-time policy digest are both in scope, and is omitted otherwise, including a partial assessment. `normalization` is included only when that decision built a text-normalization view, and omitted otherwise.",
+      "fields": "`phase` and `effect_relation` from the decision that gates client delivery or stops the response, `policy.source` is `request_snapshot` with the digest of the config revision that decided this action, retained from that revision; otherwise `unavailable` and `hash` is omitted. A hash read at emit from the live resolver is not that revision, `caller.authn` is `none`, `normalization` is included only when that decision built a text-normalization view, and omitted otherwise.",
       "when": "`cfg.FlightRecorder.RequireReceipts && cfg.ResponseScanning.Enabled && revRespSizeExempt` and `err != nil`. Records `ActionBlock`"
     },
     "internal/proxy/reverse.go/(*ReverseProxyHandler).modifyResponse/legacySSEFindingConfirmer/cfcd9ac0a675b0e2": {
@@ -1371,23 +1345,23 @@
       "when": "`ceeBlockAll`. Records `ActionBlock`"
     },
     "internal/proxy/websocket.go/(*wsRelay).enforceUpstreamTextPayload/confirmResponseDecision/b4432c5cfb9d4710": {
-      "fields": "`phase` and `effect_relation` from the decision that gates client delivery or stops the response, `policy.source` is `request_snapshot` with the digest of the config revision that decided this action, retained from that revision; otherwise `unavailable` and `hash` is omitted. A hash read at emit from the live resolver is not that revision, `caller.authn` is `none`, `checker` follows the checker mapping when this call's injection assessment and decision-time policy digest are both in scope, and is omitted otherwise, including a partial assessment. `normalization` is included only when that decision built a text-normalization view, and omitted otherwise.",
+      "fields": "`phase` and `effect_relation` from the decision that gates client delivery or stops the response, `policy.source` is `request_snapshot` with the digest of the config revision that decided this action, retained from that revision; otherwise `unavailable` and `hash` is omitted. A hash read at emit from the live resolver is not that revision, `caller.authn` is `none`, `normalization` is included only when that decision built a text-normalization view, and omitted otherwise.",
       "when": "`r.cfg.FlightRecorder.RequireReceipts`"
     },
     "internal/proxy/websocket.go/(*wsRelay).enforceUpstreamTextPayload/emitFrameReceipt/6f7324c64d200874": {
-      "fields": "`phase` and `effect_relation` from the decision that gates client delivery or stops the response, `policy.source` is `request_snapshot` with the digest of the config revision that decided this action, retained from that revision; otherwise `unavailable` and `hash` is omitted. A hash read at emit from the live resolver is not that revision, `caller.authn` is `none`, `checker` follows the checker mapping when this call's injection assessment and decision-time policy digest are both in scope, and is omitted otherwise, including a partial assessment. `normalization` is included only when that decision built a text-normalization view, and omitted otherwise.",
+      "fields": "`phase` and `effect_relation` from the decision that gates client delivery or stops the response, `policy.source` is `request_snapshot` with the digest of the config revision that decided this action, retained from that revision; otherwise `unavailable` and `hash` is omitted. A hash read at emit from the live resolver is not that revision, `caller.authn` is `none`, `normalization` is included only when that decision built a text-normalization view, and omitted otherwise.",
       "when": "`scanResult.Failed()`. Records `ActionBlock`"
     },
     "internal/proxy/websocket.go/(*wsRelay).enforceUpstreamTextPayload/emitFrameReceipt/3bccee9e2e4d3374": {
-      "fields": "`phase` and `effect_relation` from the decision that gates client delivery or stops the response, `policy.source` is `request_snapshot` with the digest of the config revision that decided this action, retained from that revision; otherwise `unavailable` and `hash` is omitted. A hash read at emit from the live resolver is not that revision, `caller.authn` is `none`, `checker` follows the checker mapping when this call's injection assessment and decision-time policy digest are both in scope, and is omitted otherwise, including a partial assessment. `normalization` is included only when that decision built a text-normalization view, and omitted otherwise.",
+      "fields": "`phase` and `effect_relation` from the decision that gates client delivery or stops the response, `policy.source` is `request_snapshot` with the digest of the config revision that decided this action, retained from that revision; otherwise `unavailable` and `hash` is omitted. A hash read at emit from the live resolver is not that revision, `caller.authn` is `none`, `normalization` is included only when that decision built a text-normalization view, and omitted otherwise.",
       "when": "`config.ActionBlock`. Records `ActionBlock`"
     },
     "internal/proxy/websocket.go/(*wsRelay).enforceUpstreamTextPayload/emitFrameReceipt/2054729561dd14ab": {
-      "fields": "`phase` and `effect_relation` from the decision that gates client delivery or stops the response, `policy.source` is `request_snapshot` with the digest of the config revision that decided this action, retained from that revision; otherwise `unavailable` and `hash` is omitted. A hash read at emit from the live resolver is not that revision, `caller.authn` is `none`, `redaction` is included when an applied rewrite carries its summary, and omitted otherwise, `checker` follows the checker mapping when this call's injection assessment and decision-time policy digest are both in scope, and is omitted otherwise, including a partial assessment. `normalization` is included only when that decision built a text-normalization view, and omitted otherwise.",
+      "fields": "`phase` and `effect_relation` from the decision that gates client delivery or stops the response, `policy.source` is `request_snapshot` with the digest of the config revision that decided this action, retained from that revision; otherwise `unavailable` and `hash` is omitted. A hash read at emit from the live resolver is not that revision, `caller.authn` is `none`, `redaction` is included when an applied rewrite carries its summary, and omitted otherwise, `normalization` is included only when that decision built a text-normalization view, and omitted otherwise.",
       "when": "`config.ActionStrip`. Records `ActionBlock`"
     },
     "internal/proxy/websocket.go/(*wsRelay).enforceUpstreamTextPayload/emitFrameReceipt/3e26e5e9da7d4108": {
-      "fields": "`phase` and `effect_relation` from the decision that gates client delivery or stops the response, `policy.source` is `request_snapshot` with the digest of the config revision that decided this action, retained from that revision; otherwise `unavailable` and `hash` is omitted. A hash read at emit from the live resolver is not that revision, `caller.authn` is `none`, `checker` follows the checker mapping when this call's injection assessment and decision-time policy digest are both in scope, and is omitted otherwise, including a partial assessment. `normalization` is included only when that decision built a text-normalization view, and omitted otherwise.",
+      "fields": "`phase` and `effect_relation` from the decision that gates client delivery or stops the response, `policy.source` is `request_snapshot` with the digest of the config revision that decided this action, retained from that revision; otherwise `unavailable` and `hash` is omitted. A hash read at emit from the live resolver is not that revision, `caller.authn` is `none`, `normalization` is included only when that decision built a text-normalization view, and omitted otherwise.",
       "when": "`config.ActionAsk`. Records `ActionBlock`"
     },
     "internal/proxy/websocket.go/(*wsRelay).handleClientMessageBodyResult/emitFrameReceipt/ebd5d3270b1a890d": {
@@ -1475,31 +1449,31 @@
       "when": "`joined.Failed()`"
     },
     "internal/proxy/websocket_cross_message.go/(*wsRelay).enforceUpstreamCrossMessageViews/closeUpstreamCrossMessage/5f3bfe7ffa4d3491": {
-      "fields": "`phase` and `effect_relation` from the decision that gates client delivery or stops the response, `policy.source` is `request_snapshot` with the digest of the config revision that decided this action, retained from that revision; otherwise `unavailable` and `hash` is omitted. A hash read at emit from the live resolver is not that revision, `caller.authn` is `none`, `checker` and `normalization` are omitted.",
+      "fields": "`phase` and `effect_relation` from the decision that gates client delivery or stops the response, `policy.source` is `request_snapshot` with the digest of the config revision that decided this action, retained from that revision; otherwise `unavailable` and `hash` is omitted. A hash read at emit from the live resolver is not that revision, `caller.authn` is `none`, `normalization` is omitted.",
       "when": "When `enforceUpstreamCrossMessageViews` selects this receipt call"
     },
     "internal/mcp/mcp_http_forward.go/RunHTTPProxy/settle/ae5fd640eb141f4d": {
-      "fields": "Set `phase`, `effect_relation`, and `outcome_class` from the observed result. Use the original intent action ID. Set `policy.source` to `request_snapshot` with the digest of the deciding revision if retained. Otherwise use `unavailable` and omit `hash`. `caller.authn` is `none`. Copy `taint` and `session` when the decision set them. Include `redaction` when the applied rewrite carries a summary. Omit `checker` and `normalization`.",
+      "fields": "Set `phase`, `effect_relation`, and `outcome_class` from the observed result. Use the original intent action ID. Set `policy.source` to `request_snapshot` with the digest of the deciding revision if retained. Otherwise use `unavailable` and omit `hash`. `caller.authn` is `none`. Copy `taint` and `session` when the decision set them. Include `redaction` when the applied rewrite carries a summary. Omit `normalization`.",
       "when": "Sending an HTTP request with an ID fails. A pending registration supplies the original admission."
     },
     "internal/mcp/mcp_http_forward.go/RunHTTPProxy/settle/5d5ae7c43b3e1261": {
-      "fields": "Set `phase`, `effect_relation`, and `outcome_class` from the observed result. Use the original intent action ID. Set `policy.source` to `request_snapshot` with the digest of the deciding revision if retained. Otherwise use `unavailable` and omit `hash`. `caller.authn` is `none`. Copy `taint` and `session` when the decision set them. Include `redaction` when the applied rewrite carries a summary. Omit `checker` and `normalization`.",
+      "fields": "Set `phase`, `effect_relation`, and `outcome_class` from the observed result. Use the original intent action ID. Set `policy.source` to `request_snapshot` with the digest of the deciding revision if retained. Otherwise use `unavailable` and omit `hash`. `caller.authn` is `none`. Copy `taint` and `session` when the decision set them. Include `redaction` when the applied rewrite carries a summary. Omit `normalization`.",
       "when": "A response body ends without a correlated reply. A bodyless acknowledgement can still receive a later reply."
     },
     "internal/mcp/mcp_http_forward.go/settleBridgeCapacityOutcome/settle/5fbf87f5fad6dca4": {
-      "fields": "Set `phase`, `effect_relation`, and `outcome_class` from the observed result. Use the original intent action ID. Set `policy.source` to `request_snapshot` with the digest of the deciding revision if retained. Otherwise use `unavailable` and omit `hash`. `caller.authn` is `none`. Copy `taint` and `session` when the decision set them. Include `redaction` when the applied rewrite carries a summary. Omit `checker` and `normalization`.",
+      "fields": "Set `phase`, `effect_relation`, and `outcome_class` from the observed result. Use the original intent action ID. Set `policy.source` to `request_snapshot` with the digest of the deciding revision if retained. Otherwise use `unavailable` and omit `hash`. `caller.authn` is `none`. Copy `taint` and `session` when the decision set them. Include `redaction` when the applied rewrite carries a summary. Omit `normalization`.",
       "when": "Native capacity stops the HTTP bridge while an admitted notification is pending."
     },
     "internal/mcp/outcome.go/(TrackedRequestOutcome).recordResponseOutcome/settle/91dfa1ed8c8c7c4c": {
-      "fields": "Set `phase`, `effect_relation`, and `outcome_class` from the observed result. Use the original intent action ID. Set `policy.source` to `request_snapshot` with the digest of the deciding revision if retained. Otherwise use `unavailable` and omit `hash`. `caller.authn` is `none`. Copy `taint` and `session` when the decision set them. Include `redaction` when the applied rewrite carries a summary. Omit `checker` and `normalization`.",
+      "fields": "Set `phase`, `effect_relation`, and `outcome_class` from the observed result. Use the original intent action ID. Set `policy.source` to `request_snapshot` with the digest of the deciding revision if retained. Otherwise use `unavailable` and omit `hash`. `caller.authn` is `none`. Copy `taint` and `session` when the decision set them. Include `redaction` when the applied rewrite carries a summary. Omit `normalization`.",
       "when": "A response produces a delivery or denial outcome that is recorded immediately. A buffered listener result is recorded by the listener after delivery."
     },
     "internal/mcp/pipeline_decision.go/emitMCPDecision/EmitDurable/ffce9ae165a7527b": {
-      "fields": "Set `phase` and `effect_relation` from the single-phase result. Use the admission action ID. Set `policy.source` to `request_snapshot` with the digest of the deciding revision if retained. Otherwise use `unavailable` and omit `hash`. `caller.authn` is `none`. Omit `checker` and `normalization`.",
+      "fields": "Set `phase` and `effect_relation` from the single-phase result. Use the admission action ID. Set `policy.source` to `request_snapshot` with the digest of the deciding revision if retained. Otherwise use `unavailable` and omit `hash`. `caller.authn` is `none`. Omit `normalization`.",
       "when": "The v1 transport admission was recorded but required v2 confirmation failed. The same v1 writer records that the transport did not open."
     },
     "internal/mcp/proxy.go/ForwardScanned/settle/2999892428bde960": {
-      "fields": "Set `phase`, `effect_relation`, and `outcome_class` from the observed result. Use the original intent action ID. Set `policy.source` to `request_snapshot` with the digest of the deciding revision if retained. Otherwise use `unavailable` and omit `hash`. `caller.authn` is `none`. Copy `taint` and `session` when the decision set them. Include `redaction` when the applied rewrite carries a summary. Omit `checker` and `normalization`.",
+      "fields": "Set `phase`, `effect_relation`, and `outcome_class` from the observed result. Use the original intent action ID. Set `policy.source` to `request_snapshot` with the digest of the deciding revision if retained. Otherwise use `unavailable` and omit `hash`. `caller.authn` is `none`. Copy `taint` and `session` when the decision set them. Include `redaction` when the applied rewrite carries a summary. Omit `normalization`.",
       "when": "A claimed response settles after message processing, including an incomplete response that could not be delivered."
     },
     "internal/proxy/intercept_taint.go/refuseInterceptTaint/interceptEmitReceipt/3727ae1d7f179453": {
@@ -2231,33 +2205,6 @@
       "tunnel_open",
       "upstream_send"
     ],
-    "checker_disposition": [
-      "error",
-      "flagged",
-      "not_run",
-      "passed"
-    ],
-    "checker_mode": [
-      "block",
-      "off",
-      "warn"
-    ],
-    "checker_selection": [
-      "configured",
-      "fallback",
-      "unavailable"
-    ],
-    "checker_surface": [
-      "browser_shield",
-      "hook_tool_input",
-      "hook_tool_result",
-      "http_request_body",
-      "http_response",
-      "mcp_tool_description",
-      "mcp_tool_input",
-      "mcp_tool_result",
-      "scan_api"
-    ],
     "close_reason": [
       "rollover",
       "shutdown"
@@ -2437,10 +2384,6 @@
         "required": true,
         "type": "Caller"
       },
-      "checker": {
-        "required": false,
-        "type": "Checker"
-      },
       "contestation_window": {
         "required": false,
         "type": "string"
@@ -2606,28 +2549,6 @@
       "subject": {
         "required": false,
         "type": "string"
-      }
-    },
-    "Checker": {
-      "config_hash": {
-        "required": false,
-        "type": "digest"
-      },
-      "disposition": {
-        "required": true,
-        "type": "@checker_disposition"
-      },
-      "mode": {
-        "required": true,
-        "type": "@checker_mode"
-      },
-      "selection": {
-        "required": true,
-        "type": "@checker_selection"
-      },
-      "surface": {
-        "required": true,
-        "type": "@checker_surface"
       }
     },
     "Common": {

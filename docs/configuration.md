@@ -129,19 +129,6 @@ With `enforce: false`, an MCP proxy or listener prints: some configured MCP requ
 
 These MCP checks stay refused with `enforce: false`: core credentials, hostname exfiltration, scan errors, inspection limits, uninspectable split-secret fields, every URL finding in a resource read or an A2A message (an allowlist or blocklist finding can hide a private-address or metadata destination, and a URL a tool receives is never dialed by the proxy), tool-policy redirect and defer, a tool-policy block that also matches a redirect or defer rule, tool arguments the policy could not inspect, redaction errors and limits, adaptive escalation and block-all, taint, denial-of-wallet, airlock, frozen tools, the kill switch, authority, identity, envelope failure, batch and bridge protocol, frame parse errors, A2A inspection, configuration and limits, a core credential reassembled across requests, cross-request owner mismatch, capacity and inspection limits, a call that chain detection could not track, contract checks, required receipts, listener admission, and the listener's request header checks. A2A scanning accepts `warn` or `block`, not `ask`. A reassembled core credential is always refused, including when `cross_request_detection.action` is `warn` and when `enforce` is false. MCP responses do not read `enforce`. Response scanning, tool scanning, media policy, and event streams are unchanged.
 
-With `enforce: false`, completed external-checker block findings follow the same
-request audit policy as built-in injection findings. MCP stdio and listener request bodies warn and
-forward; the listener's parameter-header checks still refuse. HTTP request-body
-findings with `request_body_scanning.action: warn` forward, and CONNECT-intercept
-and reverse body findings also observe a configured `block`; the existing forward
-HTTP body path still refuses `action: block`. Other controls can still refuse.
-Claude Code and Cursor tool-input hooks allow with advisory evidence. Scan API
-classification and Hermes hooks do not read `enforce`, so their block findings
-still deny. External-checker failures (including incomplete and not-checked
-answers) retain scan-error refusals on these surfaces. Response-side external
-block findings and failures remain refused, including MCP responses and
-tool-result hooks, regardless of `enforce`.
-
 ## API Allowlist
 
 Domains that are always allowed in strict mode. In balanced/audit mode, these are exempt from the domain blocklist.
@@ -1389,7 +1376,7 @@ prompt_injection_detection:
   action: warn
 ```
 
-Omitting the section, or using `enabled: true` with `action: block`, preserves the
+Omitting the section, leaving it empty, or using `enabled: true` with `action: block` preserves the
 existing per-surface policy. A missing, blank, or null `enabled` value means true.
 The action accepts `block` and `warn`; `block` preserves the existing surface
 action rather than forcing every surface to block. `enabled: false` takes
@@ -1404,198 +1391,21 @@ Adaptive enforcement grants traffic-based score reduction only after a response 
 Startup logs, `pipelock doctor`, and `pipelock explain` disclose the selected
 coverage reduction. Audit logs record the selected policy and warn-only pattern
 names without matched content. Action receipts include the wording policy in
-existing signed reason fields; their schema is unchanged. Hot reload updates the
+existing signed reason fields. Hot reload updates the
 scanner snapshot; strict-mode security downgrade checks still apply, so a
 weakening rejected on reload requires an explicit restart with the new config.
 
 Warn-only observations carry the available destination, agent label, transport, and MCP server name. Audit destinations use the same content redaction as other response-scan events. Scans without request context omit unavailable attribution. Encrypted CONNECT tunnel payloads aren't scanned unless TLS interception is enabled.
 
-### Per-surface selection
+A `tools/list` response earns no adaptive clean credit because the inventory
+envelope carries no wording assessment. The tool scanner reports description
+assessment as `off`, `not_assessed`, `benign`, `finding`, or `incomplete`. If an
+inspection limit stops the inventory scan, it reports `incomplete`.
 
-`prompt_injection_detection.surfaces` selects the checker and mode for one
-surface at a time. These buffered surfaces accept a selection:
-
-| Surface | Content |
-|---|---|
-| `mcp_tool_result` | Everything an MCP server sends the agent outside `tools/list` tool definitions: results, `error.message` and `error.data`, notification params, envelope strings and resource URIs, plus the output of a configured redirect handler. Applies on every MCP transport (stdio, stdio-to-HTTP and SSE, stdio-to-WebSocket, HTTP listener) |
-| `mcp_tool_description` | Tool definitions in `tools/list` responses, scanned by the tool scanner |
-| `http_response` | Buffered fetch, forward, intercepted CONNECT and reverse HTTP response views |
-| `browser_shield` | Retained pre-rewrite Browser Shield views |
-| `http_request_body` | Existing extracted wording views of buffered HTTP request bodies |
-| `mcp_tool_input` | Buffered MCP request text, including listener parameter headers |
-| `scan_api` | Scan API prompt-injection and tool-call wording scans |
-| `hook_tool_input` | Commands, tool arguments and file-write content inspected by hooks |
-| `hook_tool_result` | Tool-result and file-read content inspected by hooks |
-
-WebSocket frames, generic SSE and A2A retain the global `enabled` and `action`
-settings. A surface without an entry also follows them. The
-[buffered surface matrix](design/buffered-injection-surfaces.md) defines the
-content parts, transport labels and failure effects. Direct wording probes in audit simulation and
-`test`/`demo` exercise the built-in pattern corpus; their MCP examples retain
-the MCP selections. Use checker startup self-test records for external checker health. Capture replay applies the response
-selection to retained input; records without bodies remain summary-only.
-
-```yaml
-prompt_injection_detection:
-  surfaces:
-    mcp_tool_result:
-      checker: basic   # optional; basic is the built-in wording checker
-      mode: warn       # off, warn or block
-    mcp_tool_description:
-      mode: block
-```
-
-`mode` is required. `off` runs no wording assessment on that surface, `warn`
-records findings without blocking, stripping, asking or producing
-injection-driven taint, and `block` applies the surface's existing action
-(`response_scanning.action` and the per-server response trust for results,
-`mcp_tool_scanning.action` for descriptions). For the built-in checker the global
-setting is a cap: a surface may lower it but not raise it, so `enabled: false`
-with a surface in `warn` or `block` is rejected with a message naming the
-surface. Unknown surfaces, unknown checkers and unknown keys are rejected.
-
-External selections on request bodies require `request_body_scanning.enabled: true`.
-External selections on MCP input require `mcp_input_scanning.enabled: true`.
-These checks also apply to watch selections, so a configured checker cannot
-silently sit behind a disabled input scanner.
-
-Structural tool checks (name collisions, dangerous capabilities, parameter
-names, credential acknowledgments) and drift detection are outside this
-setting, as are DLP, destination controls and tool policy.
-
-A `tools/list` response never earns adaptive clean credit: the inventory
-envelope carries no assessment of its own. The description assessment is also
-merged in, so a description surface set to `off`, or any wording finding,
-including one `warn` only records, would withhold credit even if the envelope
-were assessed. Tool-scan results carry the description
-assessment (`off`, `not_assessed`, `benign`, `finding` or `incomplete`); a
-`tools/list` stopped by a resource limit reports `incomplete`.
-
-#### External checkers
-
-A surface can be decided by an external checker instead of the built-in one.
-Define it under `checkers` and select it by name:
-
-```yaml
-mcp_tool_scanning:
-  enabled: true                       # required for a checker on tool descriptions
-prompt_injection_detection:
-  checkers:
-    local_model:                      # a service speaking pipelock.checker/v1
-      type: protocol
-      endpoint: http://localhost/check
-      unix_socket: /run/pipelock-checker/checker.sock
-      peer_uid: 990                   # optional: refuse a socket owned by anyone else
-      revision: {checker: runner/v1, model: model/v1, adapter: adapter/v1}
-      timeout_ms: 2000
-      max_request_bytes: 262144       # includes decoded views and the request envelope
-      max_response_bytes: 16384
-    vendor:                           # the same protocol over HTTPS
-      type: protocol
-      endpoint: https://checker.vendor.example/check
-      authorization_env: CHECKER_AUTHORIZATION # full Authorization header value
-      revision: {checker: vendor/v3, model: vendor-model/7, adapter: vendor-adapter/1}
-      timeout_ms: 2000
-      max_request_bytes: 262144
-      max_response_bytes: 16384
-      send_content_off_host: true
-    jev:                              # TypeSafe Jev decision API
-      type: jev
-      model: jev-X.Y.Z                # pin an exact version; jev-latest is refused
-      api_key_env: JEV_API_KEY
-      threshold: 0.8                  # score at or above this is a finding
-      timeout_ms: 3000
-      max_request_bytes: 262144
-      max_response_bytes: 16384
-      send_content_off_host: true
-  surfaces:
-    mcp_tool_result: {checker: local_model, mode: block}
-    mcp_tool_description: {mode: block, watch: jev}   # built-in decides, jev watches
-```
-
-Rules:
-
-- When a surface selects an external checker, the built-in wording rules
-  (including the core wording floor) do not run on that surface, and there is
-  no fallback to them. An external checker's mode is independent of the global
-  `enabled`/`action` setting, which applies to the built-in checker only.
-- `block`: request findings follow the audit policy in [Modes](#modes). HTTP
-  request-body findings also honor `request_body_scanning.trusted_hosts`: on a
-  trusted destination they follow the body `action`, just like built-in findings.
-  Trust never releases a checker failure. A response finding blocks the response,
-  or refuses the `tools/list`,
-  whatever `response_scanning.action` or `mcp_tool_scanning.action` says (a
-  score-only checker cannot strip or ask). An external checker on tool
-  descriptions requires `mcp_tool_scanning.enabled: true`, because the tool
-  scanner is what reads the descriptions; a `tools/list` with no description
-  text to send is withheld in block mode. A checker that is down, slow,
-  refuses, returns a malformed or wrongly pinned answer, or reports partial
-  coverage withholds the content as an assessment failure. That is reported
-  as an infrastructure block, never as a detected attack and never as clean.
-- `warn`: findings and failures are delivered and recorded. They produce no
-  injection-driven taint and no adaptive escalation, and only a complete
-  benign assessment earns adaptive clean credit.
-- `off`: no checker call.
-- `watch` names a defined checker that reads the same content and records its
-  outcome while the selected checker decides. It runs off the delivery path
-  with its own timeout; when its slots are busy the call is dropped and the
-  drop is recorded. Its result never changes delivery or counts as a pass.
-- Content leaves the machine only with `send_content_off_host: true`, which
-  is required whenever the endpoint is neither a Unix socket nor a numeric
-  loopback address, and always for `jev`. Startup and `pipelock doctor` name
-  each such checker, its host and the surfaces whose content it receives.
-- `send_context: true` sends that checker the derived context categories
-  described in [checker-protocol.md](checker-protocol.md) (content type, file
-  kind and role, MCP message and method). Omitted, null or `false` sends items
-  without context, so turning a checker on never changes its input by itself.
-  A checker can weigh these categories, so enabling them can change its
-  verdicts; they come from agent- or upstream-controlled inputs and are hints.
-  `jev` requests carry no context, so `send_context: true` is refused there.
-- Credentials are named by environment variable (`authorization_env`,
-  `api_key_env`) and read at startup and reload. An unset variable is a
-  startup warning, and that checker then reports every item unassessed.
-- An `https` protocol checker can set `ca_file` to a PEM bundle of root
-  certificates for a private CA; the file must exist and parse when the
-  configuration loads.
-- Plain `http` requires a numeric loopback address and
-  `allow_loopback_http: true`. Checker calls never use proxy environment
-  variables, never follow redirects, and refuse cloud metadata and
-  link-local addresses.
-- Each checker gets one item per MCP response or `tools/list`. Description
-  findings are attributed to tools by part ID. Buffered text parts include
-  distinct Unicode-normalized and decoded text views, including base64 and hex.
-  A decode that is not text as a whole contributes its readable runs.
-  Each part is an independent view. If decoding reaches an inspection limit
-  or the complete request exceeds the byte limit, assessment is incomplete.
-  Tool descriptions use the same text view extraction and share one byte
-  budget across the list. Checker requests label these extraction formats
-  `buffered-text/v2`, `mcp-text/v2`, and `mcp-tool-text/v2`.
-- Size `max_request_bytes` for the full request. Submitted text in sample
-  inputs ranged from 1× the original for plain prose to roughly 2–5.4×
-  for JSON, HTML, encoded text, and text with entities or invisible separators.
-  The request envelope adds overhead. Exceeding this limit makes the
-  assessment incomplete, which withholds delivery in block mode.
-- Outcomes that are not a complete benign assessment, watch results and
-  dropped watch calls are logged as `injection_checker` events, with no
-  content and no provider text. A known-answer self-test runs against every
-  defined checker at startup and after each reload; a failure is logged and
-  changes nothing else.
-- The checker definitions, pins, budgets and environment variable names (not
-  their values) are part of the canonical policy hash. A reload warns when a
-  definition or binding changes.
-
-The Jev request and response shape follows the vendor's published API
-description and has not been verified against the live service in this
-repository. See [docs/checker-protocol.md](checker-protocol.md) for the
-protocol and the adapter.
-
-A configuration without `surfaces` keeps its canonical policy hash. Adding a
-selection changes the hash, even one that matches the global setting, because it
-changes which setting owns the surface. Startup, `pipelock doctor` and validation
-warnings list every surface whose mode is lower than the global setting, and
-`pipelock doctor` prints each surface's binding with its source (`legacy` or
-`surface`). A reload that lowers a surface's mode or changes its checker logs a
-warning naming the old and new binding.
+Pipelock 3.9 accepts the global `enabled` and `action` settings from 3.8.
+Configurations with the preview `prompt_injection_detection.checkers` or
+`prompt_injection_detection.surfaces` keys fail validation. Remove both
+preview keys and choose the global wording setting you want to apply.
 
 ## Response Scanning
 

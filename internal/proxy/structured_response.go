@@ -15,11 +15,9 @@ import (
 	"net/http"
 	"reflect"
 	"slices"
-	"strconv"
 	"strings"
 	"sync"
 
-	"github.com/luckyPipewrench/pipelock/internal/checker"
 	"github.com/luckyPipewrench/pipelock/internal/config"
 	"github.com/luckyPipewrench/pipelock/internal/scanner"
 )
@@ -34,7 +32,6 @@ var (
 	structuredStringHeaderBytes = int64(reflect.TypeFor[string]().Size())
 	structuredIndexBytes        = int64(reflect.TypeFor[int]().Size())
 	structuredFlagBytes         = int64(reflect.TypeFor[bool]().Size())
-	structuredPartBytes         = int64(reflect.TypeFor[checker.Part]().Size())
 )
 
 var (
@@ -42,17 +39,11 @@ var (
 	errStructuredDepth      = errors.New("structured response exceeds maximum inspectable JSON depth")
 )
 
-// structuredResponseInspection retains the V3 representations in checker part
-// order. Completeness describes semantic coverage, not successful JSON parsing.
-// No checker is called. OriginalBytes counts source bytes; SubmittedBytes counts
-// every part, including overlapping synthetic views.
+// structuredResponseInspection retains the decoded and synthetic wording views.
 type structuredResponseInspection struct {
-	Parts          []checker.Part
-	OriginalBytes  int64
-	SubmittedBytes int64
-	Completeness   checker.Completeness
-	sourceHash     [sha256.Size]byte
-	account        *structuredResponseAccount
+	views      []string
+	sourceHash [sha256.Size]byte
+	account    *structuredResponseAccount
 	// ordinaryCap is the transport's ordinary scan cap. A body that fits it
 	// once insignificant JSON whitespace is removed also gets the raw
 	// whole-document scan, so whitespace padding alone can't select partial
@@ -134,38 +125,21 @@ func buildStructuredResponse(body []byte, texts []string, account *structuredRes
 		}
 	}
 
-	partCount := uniqueCount + 1 + pairCount
-	if err := account.charge(int64(partCount) * structuredPartBytes); err != nil {
+	viewCount := uniqueCount + 1 + pairCount
+	if err := account.charge(int64(viewCount) * structuredStringHeaderBytes); err != nil {
 		return nil, err
 	}
 	inspection := &structuredResponseInspection{
-		Parts:         make([]checker.Part, 0, partCount),
-		OriginalBytes: int64(len(body)),
-		Completeness:  checker.Completeness{Status: checker.Partial, Reason: checker.ReasonUnsupported},
-		sourceHash:    sha256.Sum256(body),
-		account:       account,
-	}
-	appendPart := func(role, representation, text string, allocated bool) error {
-		id := "part-" + strconv.Itoa(len(inspection.Parts))
-		size := int64(len(id))
-		if allocated {
-			size += int64(len(text))
-		}
-		if err := account.charge(size); err != nil {
-			return err
-		}
-		inspection.Parts = append(inspection.Parts, checker.Part{ID: id, Role: role, Representation: representation, Text: text})
-		inspection.SubmittedBytes += int64(len(text))
-		return nil
+		views:      make([]string, 0, viewCount),
+		sourceHash: sha256.Sum256(body),
+		account:    account,
 	}
 	joinBytes := int64(0)
 	for i, text := range texts {
 		if firstText[i] {
 			joinBytes += int64(len(text)) + 1
-			// Decoded strings were charged when extracted; this part shares them.
-			if err := appendPart("decoded_string", "json-string/v1", text, false); err != nil {
-				return nil, err
-			}
+			// Decoded strings were charged during extraction.
+			inspection.views = append(inspection.views, text)
 		}
 	}
 	if joinBytes > 0 {
@@ -184,14 +158,13 @@ func buildStructuredResponse(body []byte, texts []string, account *structuredRes
 			join.WriteString(text)
 		}
 	}
-	if err := appendPart("first_occurrence_join", "json-v3-newline/v1", join.String(), false); err != nil {
-		return nil, err
-	}
+	inspection.views = append(inspection.views, join.String())
 	for i := 1; i < n; i++ {
 		if firstPair[i] {
-			if err := appendPart("adjacent_pair", "json-v3-newline/v1", texts[i-1]+"\n"+texts[i], true); err != nil {
+			if err := account.charge(int64(len(texts[i-1]) + 1 + len(texts[i]))); err != nil {
 				return nil, err
 			}
+			inspection.views = append(inspection.views, texts[i-1]+"\n"+texts[i])
 		}
 	}
 	return inspection, nil
@@ -328,19 +301,8 @@ func (b *sizeExemptScanBudget) readStructuredResponse(ctx context.Context, prefi
 }
 
 func scanStructuredResponse(ctx context.Context, sc *scanner.Scanner, cfg *config.Config, body []byte, target string, inspection *structuredResponseInspection) scanner.ResponseScanResult {
-	transport := scanner.DLPWarnContextFromCtx(ctx).Transport
-	if transport == "intercept" {
-		transport = TransportConnect
-	}
-	if transport == "" {
-		transport = "http"
-	}
-	surface := config.InjectionSurfaceHTTPResponse
-	if scanner.InjectionSurfaceFromContext(ctx) == config.InjectionSurfaceBrowserShield {
-		surface = config.InjectionSurfaceBrowserShield
-	}
 	if inspection == nil {
-		return sc.ScanBufferedInjection(ctx, scanner.BufferedInjectionScan{Surface: surface, Transport: transport, UseBody: true, Body: body, Target: target, Suppress: cfg.Suppress})
+		return sc.ScanResponseBodyWithSuppress(ctx, body, target, cfg.Suppress)
 	}
 	// Existing response policies may rewrite buffered bytes after admission.
 	// Inspect the delivered representation too; stale extracted parts cannot
@@ -354,31 +316,21 @@ func scanStructuredResponse(ctx context.Context, sc *scanner.Scanner, cfg *confi
 		current.ordinaryCap = inspection.ordinaryCap
 		inspection = current
 	}
-	ctx = scanner.WithInjectionSurface(ctx, surface)
 	result := scanner.ResponseScanResult{Clean: true}
-	completeness := inspection.Completeness
-	var texts []string
 	if size := compactStructuredLen(body); inspection.ordinaryCap > 0 && size <= inspection.ordinaryCap {
 		compact, err := compactStructuredBody(body, size, inspection.account)
 		if err != nil {
 			return scanner.ResponseScanResult{ScanError: err.Error()}
 		}
-		if sc.ExternalInjectionSurface(surface) || sc.InjectionCheckers().Watches(surface) {
-			if err := inspection.account.charge(int64(len(compact))); err != nil {
-				return scanner.ResponseScanResult{ScanError: err.Error()}
-			}
-			texts = append(texts, string(compact))
-			completeness = checker.Completeness{Status: checker.Complete}
-		}
 		if mergeStructuredScan(&result, sc.ScanResponseBodyWithSuppress(ctx, compact, target, cfg.Suppress)) {
 			return result
 		}
 	}
-	for _, part := range inspection.Parts {
+	for _, text := range inspection.views {
 		if err := ctx.Err(); err != nil {
 			return scanner.ResponseScanResult{ScanError: err.Error()}
 		}
-		if mergeStructuredScan(&result, sc.ScanResponseWithSuppress(ctx, part.Text, target, cfg.Suppress)) {
+		if mergeStructuredScan(&result, sc.ScanResponseWithSuppress(ctx, text, target, cfg.Suppress)) {
 			return result
 		}
 	}
@@ -388,12 +340,7 @@ func scanStructuredResponse(ctx context.Context, sc *scanner.Scanner, cfg *confi
 	}
 	// Synthetic coordinates never authorize rewriting the original JSON. An
 	// empty transformation uses each transport's existing strip-to-block guard.
-	// Extracted-only views retain their partial representation contract; only
-	// submitting the full compact body can earn a complete benign assessment.
-	for _, part := range inspection.Parts {
-		texts = append(texts, part.Text)
-	}
-	return sc.ComposeBufferedInjection(ctx, scanner.BufferedInjectionScan{Surface: surface, Transport: transport, OriginalBytes: int64(len(body)), Texts: texts, Completeness: &completeness}, result)
+	return result
 }
 
 // mergeStructuredScan folds one scan into result and reports whether the scan

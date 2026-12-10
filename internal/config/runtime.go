@@ -284,8 +284,6 @@ func (c *Config) Clone() *Config {
 			enabled := *p.Enabled
 			p.Enabled = &enabled
 		}
-		p.Surfaces = cloneInjectionSurfaces(p.Surfaces)
-		p.Checkers = cloneInjectionCheckers(p.Checkers)
 		clone.PromptInjectionDetection = &p
 	}
 	clone.lapsedScannerExceptions = slices.Clone(c.lapsedScannerExceptions)

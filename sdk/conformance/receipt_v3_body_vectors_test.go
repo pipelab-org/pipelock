@@ -72,15 +72,13 @@ func v3BodyRecipes(t *testing.T) []v3Recipe {
 		{"action-writer-config", v3Common{"policy": v3Common{"source": "writer_config", "hash": v3.Digest(nil)}}},
 		{"unavailable-policy-with-hash", v3Common{"policy": v3Common{"source": "unavailable", "hash": v3.Digest(nil)}}},
 		{"snapshot-policy-without-hash", v3Common{"policy": v3Common{"source": "request_snapshot"}}},
-		{"unavailable-checker", v3Common{"checker": v3Common{"surface": "scan_api", "mode": "off", "selection": "unavailable", "disposition": "passed"}}},
-		{"configured-checker-no-hash", v3Common{"checker": v3Common{"surface": "scan_api", "mode": "block", "selection": "configured", "disposition": "passed"}}},
 		{"ask-observation", v3Common{
 			"verdict": "ask", "effect_boundary": "hook_execution", "effect_relation": "before",
 			"ask": v3Common{"channel": "host_prompt", "observed": true},
 		}},
-		{"verdict-payload-hash", v3Common{"checker": v3Common{
+		{"retired-action-checker", v3Common{"checker": v3Common{
 			"surface": "scan_api", "mode": "block", "selection": "configured", "disposition": "passed",
-			"config_hash": v3.Digest(nil), "verdict_payload_hash": v3.Digest(nil),
+			"config_hash": v3.Digest(nil),
 		}}},
 		{"data-derived-field", v3Common{"data": v3Common{"reversibility": "unknown", "side_effect_class": "unknown", "unknown_label": "value"}}},
 	} {
@@ -114,16 +112,10 @@ func v3BodyRecipes(t *testing.T) []v3Recipe {
 		s.add(t, "action", body, nil)
 		recipes = append(recipes, v3Recipe{group: 6, name: "unknown-" + row.field, code: "ACTION_UNINTERPRETED", verdict: "INCOMPLETE", files: []v3File{s.finish(t)}})
 	}
-	for _, field := range []string{"surface", "selection", "mode", "disposition"} {
-		s := v3New(t)
-		body := v3DefaultAction()
-		checker := v3Common{"surface": "scan_api", "mode": "block", "selection": "configured", "disposition": "passed", "config_hash": v3.Digest(nil)}
-		checker[field] = "future"
-		body["checker"] = checker
-		s.add(t, "action", body, nil)
-		recipes = append(recipes, v3Recipe{group: 6, name: "unknown-checker-" + field, code: "ACTION_UNINTERPRETED", verdict: "INCOMPLETE", files: []v3File{s.finish(t)}})
-	}
 	s := v3New(t)
+	s.add(t, "action", v3DefaultAction(), nil)
+	recipes = append(recipes, v3Recipe{group: 6, name: "action-without-retired-member", verdict: "VALID", files: []v3File{s.finish(t)}})
+	s = v3New(t)
 	s.add(t, "action", v3DefaultAction(), nil)
 	s.add(t, "heartbeat", v3Heartbeat(), nil)
 	recipes = append(recipes, v3Recipe{group: 6, name: "known-bodies", verdict: "VALID", files: []v3File{s.finish(t)}})
