@@ -1580,3 +1580,32 @@ func TestCursorHookCmd_BlockAgentMessageNamesRule(t *testing.T) {
 		t.Errorf("hook output leaks the matched value: %s", buf.String())
 	}
 }
+
+func TestCursorHookCmd_BlockMessagesOnlyNameDestinationControl(t *testing.T) {
+	cfgPath := filepath.Join(t.TempDir(), "pipelock.yaml")
+	cfg := "fetch_proxy:\n  monitoring:\n    blocklist: [fixture.blocked.example]\n"
+	if err := os.WriteFile(cfgPath, []byte(cfg), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	cmd := CursorCmd()
+	cmd.SetArgs([]string{"hook", "--config", cfgPath})
+	cmd.SetIn(strings.NewReader(`{"hook_event_name":"beforeShellExecution","command":"curl https://fixture.blocked.example/","cwd":"/tmp"}`))
+	var output bytes.Buffer
+	cmd.SetOut(&output)
+	if err := cmd.Execute(); err != nil {
+		t.Fatal(err)
+	}
+	var resp cursorResponse
+	if err := json.Unmarshal(output.Bytes(), &resp); err != nil {
+		t.Fatal(err)
+	}
+	if resp.Permission != decisionDeny {
+		t.Fatalf("permission = %q, want deny", resp.Permission)
+	}
+	for _, message := range []string{resp.UserMessage, resp.AgentMessage} {
+		if strings.Contains(message, "fixture.blocked.example") || !strings.Contains(message, "blocklist") {
+			t.Error("expected both messages to name the control and omit the destination")
+		}
+	}
+}

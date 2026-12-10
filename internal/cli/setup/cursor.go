@@ -265,7 +265,7 @@ func runCursorHook(cmd *cobra.Command, configFile string) error {
 	// Map to Cursor response.
 	resp := cursorResponse{
 		Permission:   string(decision.Outcome),
-		UserMessage:  decision.UserMessage,
+		UserMessage:  decision.SafeUserMessage(),
 		AgentMessage: decision.AgentMessage,
 	}
 
