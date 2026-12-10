@@ -369,6 +369,45 @@ func (p Policy) ValidatePrivateAuditPath(path string) error {
 	return nil
 }
 
+// EnsurePrivateAuditReach repeats the private-path check for the policy the
+// child is about to enforce and rejects a symlink or a second directory entry.
+// An empty auditFile means this launch is not recording one.
+func (p Policy) EnsurePrivateAuditReach(auditFile string) error {
+	if auditFile == "" {
+		return nil
+	}
+	if err := p.ValidatePrivateAuditPath(auditFile); err != nil {
+		return err
+	}
+	return auditReachLinks(auditFile)
+}
+
+// applyLateFilesystemGrants adds the directories the child grants after the
+// parent has already checked logging.file: the private temp directory and the
+// bridge socket directory. Both can be created, or replaced by a symlink,
+// after that earlier check.
+func applyLateFilesystemGrants(policy Policy, sandboxDir, socketPath, auditFile string) (Policy, error) {
+	if sandboxDir != "" {
+		policy.AllowRWDirs = append(policy.AllowRWDirs, sandboxDir)
+	}
+	if socketPath != "" {
+		if dir := filepath.Dir(socketPath); dir != "" && dir != "." {
+			policy.AllowRWDirs = append(policy.AllowRWDirs, dir)
+		}
+	}
+	resolved, err := ResolvePolicyPaths(policy)
+	if err != nil {
+		return Policy{}, fmt.Errorf("resolve policy: %w", err)
+	}
+	if err := ValidatePolicy(resolved); err != nil {
+		return Policy{}, fmt.Errorf("validate policy: %w", err)
+	}
+	if err := resolved.EnsurePrivateAuditReach(auditFile); err != nil {
+		return Policy{}, err
+	}
+	return resolved, nil
+}
+
 func resolveExistingPaths(paths []string, label string, wantDir bool) ([]string, error) {
 	out := make([]string, 0, len(paths))
 	for _, p := range paths {

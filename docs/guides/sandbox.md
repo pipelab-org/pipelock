@@ -57,7 +57,7 @@ A refusal of a mediated HTTP request can carry `X-Pipelock-Request-ID` and a blo
 pipelock explain event <request-id> --config pipelock.yaml
 ```
 
-Use a private regular file outside the workspace and other filesystem grants. The path must be canonical, with no symbolic links in the path or hard links to the file. Move a config-relative audit file out of a granted directory by setting an absolute `logging.file` path. The sandbox writes audit records only to the file, even when `logging.output` is `both`. If there is no file sink or blocked-event logging is disabled, the startup message explains why refusal responses omit `X-Pipelock-Operator`.
+Use a private regular file outside the workspace and other filesystem grants. The path must be canonical, with no symbolic links in the path or hard links to the file. The child checks that path again after it adds its private temp directory and the bridge socket directory, and refuses to start if either grant reaches the file. Move a config-relative audit file out of a granted directory by setting an absolute `logging.file` path. The sandbox writes audit records only to the file, even when `logging.output` is `both`. If there is no file sink or blocked-event logging is disabled, the startup message explains why refusal responses omit `X-Pipelock-Operator`.
 
 ## Workspace renames and hard links
 

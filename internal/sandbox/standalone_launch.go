@@ -469,6 +469,9 @@ func standaloneInitControlEnv(opts standaloneInitControlOptions) []string {
 		env = append(env, developerEnvironmentControlEnv+"="+strconv.Itoa(developerEnvironmentFD))
 	}
 	env = append(env, "__PIPELOCK_SANDBOX_POLICY="+opts.PolicyJSON)
+	if cfg.AuditFile != "" {
+		env = append(env, sandboxAuditFileEnv+"="+cfg.AuditFile)
+	}
 	if !opts.HasNamespaces {
 		env = append(env, noNetNSEnvKey+"=1")
 	}

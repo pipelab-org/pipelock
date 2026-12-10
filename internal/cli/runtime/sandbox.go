@@ -174,6 +174,7 @@ Examples:
 				if err := policy.ValidatePrivateAuditPath(auditFile); err != nil {
 					return err
 				}
+				launchCfg.AuditFile = auditFile
 			}
 
 			// Dry-run: preflight check without launching.
