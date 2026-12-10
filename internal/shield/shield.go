@@ -47,16 +47,35 @@ const (
 	PipelineXHTML
 )
 
+// TrapMode controls the phrase-driven hidden-trap pass, the one Browser Shield
+// rewrite that decides by matching instruction words rather than by markup
+// structure. Every other pass is structural and is unaffected by the mode.
+type TrapMode int
+
+const (
+	// TrapModeStrip removes hidden traps. It is the zero value, so an engine
+	// that was never given a mode behaves as it always has.
+	TrapModeStrip TrapMode = iota
+	// TrapModeObserve leaves the body untouched and only counts what the strip
+	// pass would have removed, in Result.TrapObservedHits.
+	TrapModeObserve
+	// TrapModeOff skips the phrase-driven pass entirely.
+	TrapModeOff
+)
+
 // Result holds the outcome of a shield rewrite.
 type Result struct {
-	Rewritten     bool         // true if any content was modified
-	Original      string       // original content preserved for dual-scan comparison
-	Content       string       // rewritten content (identical to Original when Rewritten is false)
-	ExtensionHits int          // chrome-extension:// / moz-extension:// patterns stripped
-	TrackingHits  int          // tracking pixels and prefetch links removed
-	TrapHits      int          // hidden DOM traps and comment traps removed
-	ShimInjected  bool         // true if the opt-in fingerprint shim was prepended
-	PipelineUsed  PipelineType // which pipeline was applied
+	Rewritten     bool   // true if any content was modified
+	Original      string // original content preserved for dual-scan comparison
+	Content       string // rewritten content (identical to Original when Rewritten is false)
+	ExtensionHits int    // chrome-extension:// / moz-extension:// patterns stripped
+	TrackingHits  int    // tracking pixels and prefetch links removed
+	TrapHits      int    // hidden DOM traps and comment traps removed
+	// TrapObservedHits counts hidden traps that were matched but left in place
+	// because the engine's TrapMode is observe. It never changes the content.
+	TrapObservedHits int
+	ShimInjected     bool         // true if the opt-in fingerprint shim was prepended
+	PipelineUsed     PipelineType // which pipeline was applied
 
 	// SVG active content strip counts. SVGForeignObjectHits counts elided
 	// <foreignObject> blocks (HTML-in-SVG embedding). SVGEventHandlerHits
@@ -102,6 +121,36 @@ type Engine struct {
 	svgHiddenTextStyle      *regexp.Regexp
 	svgHiddenTextAttrRe     *regexp.Regexp
 	svgAnimationInjectionRe *regexp.Regexp
+
+	// trapMode selects what the phrase-driven hidden-trap pass does. The zero
+	// value strips, preserving the engine's behavior before the mode existed.
+	trapMode TrapMode
+}
+
+// TrapModeForWording maps the global prompt-injection wording mode (the
+// config.Action* values from Config.PromptInjectionMode) to the trap mode: off
+// skips the pass, warn observes, anything else strips.
+func TrapModeForWording(mode string) TrapMode {
+	switch mode {
+	case config.ActionAllow:
+		return TrapModeOff
+	case config.ActionWarn:
+		return TrapModeObserve
+	default:
+		return TrapModeStrip
+	}
+}
+
+// WithTrapMode returns a copy of the engine that applies mode to the
+// phrase-driven hidden-trap pass. The compiled patterns are shared, so the copy
+// is cheap. A nil engine stays nil.
+func (e *Engine) WithTrapMode(mode TrapMode) *Engine {
+	if e == nil {
+		return nil
+	}
+	clone := *e
+	clone.trapMode = mode
+	return &clone
 }
 
 // NewEngine compiles all shield patterns and returns a ready-to-use engine.
@@ -254,7 +303,7 @@ func (e *Engine) rewriteHTML(res *Result, cfg *config.BrowserShield, headerNonce
 
 	// Hidden traps (elements + comments).
 	if cfg.StripHiddenTraps {
-		doc, res.TrapHits = e.stripTraps(doc, cfg.Strictness, allowSelfClosingScripts)
+		doc = e.applyTrapPass(res, doc, cfg.Strictness, allowSelfClosingScripts)
 	}
 
 	// Shim injection.
@@ -333,12 +382,27 @@ func (e *Engine) rewriteSVG(res *Result, cfg *config.BrowserShield) {
 
 	// Strip hidden traps in the SVG XML body outside scripts.
 	if cfg.StripHiddenTraps {
-		var trapHits int
-		doc, trapHits = e.stripTraps(doc, cfg.Strictness, true)
-		res.TrapHits += trapHits
+		doc = e.applyTrapPass(res, doc, cfg.Strictness, true)
 	}
 
 	res.Content = doc
+}
+
+// applyTrapPass runs the phrase-driven hidden-trap pass according to the
+// engine's trap mode and returns the document to carry forward.
+func (e *Engine) applyTrapPass(res *Result, doc, strictness string, xml bool) string {
+	switch e.trapMode {
+	case TrapModeOff:
+		return doc
+	case TrapModeObserve:
+		_, n := e.stripTraps(doc, strictness, xml)
+		res.TrapObservedHits += n
+		return doc
+	default:
+		out, n := e.stripTraps(doc, strictness, xml)
+		res.TrapHits += n
+		return out
+	}
 }
 
 // stripExtensions removes extension-probing URLs and function names.

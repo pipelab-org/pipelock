@@ -2847,7 +2847,8 @@ func (rp *ReverseProxyHandler) modifyResponse(resp *http.Response) error {
 			rp.logger.LogAnomaly(actx, "shield_oversize_scan_head", reason, 0)
 			scanned := body[:shieldMaxBytes]
 			originalHeaders := resp.Header.Clone()
-			head, summary := runShieldPipelineSharedResult(rp.shieldEngine, scanned, responseContentType(resp.Header), resp.Header, &cfg.BrowserShield, rp.metrics, TransportReverse)
+			head, summary, trapObserved := runShieldPipelineSharedResult(shieldEngineForWording(rp.shieldEngine, cfg), scanned, responseContentType(resp.Header), resp.Header, &cfg.BrowserShield, rp.metrics, TransportReverse)
+			reportShieldTrapObserved(resp.Request.Context(), sc, trapObserved)
 			if !bytes.Equal(scanned, head) {
 				preShieldScan = scanBeforeShield(resp.Request.Context(), sc, cfg, body, originalHeaders, resp.Request.URL.String(), TransportReverse)
 			}
@@ -3802,7 +3803,8 @@ responseScanning:
 		} else {
 			originalBodyBytes := len(body)
 			originalBody, originalHeaders := body, resp.Header.Clone()
-			shieldResult := runShieldPipelineWithEncoding(rp.shieldEngine, body, responseContentType(resp.Header), resp.Header, &cfg.BrowserShield, rp.metrics, TransportReverse)
+			shieldResult := runShieldPipelineWithEncoding(shieldEngineForWording(rp.shieldEngine, cfg), body, responseContentType(resp.Header), resp.Header, &cfg.BrowserShield, rp.metrics, TransportReverse)
+			reportShieldTrapObserved(resp.Request.Context(), sc, shieldResult.trapObserved)
 			if shieldResult.uninspectableReason != "" {
 				rp.logger.LogBlocked(newHTTPAuditContext(reverseRequestContext(resp), rp.logger, httpAuditEvent{Method: resp.Request.Method, TargetURL: resp.Request.URL.String(), ClientIP: clientIP, RequestID: requestID, Agent: ""}), shieldUninspectableLayer, shieldResult.uninspectableReason)
 				rp.metrics.RecordBlocked(revHost, shieldUninspectableLayer, 0, agent)

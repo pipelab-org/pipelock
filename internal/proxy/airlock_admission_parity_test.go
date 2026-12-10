@@ -140,7 +140,7 @@ func TestAirlockAdmissionAfterHeaderFinding(t *testing.T) {
 	}
 }
 
-func TestAirlockResponseSignalUsesFinalOrigin(t *testing.T) {
+func TestAirlockResponseWordingQuarantinesNeitherOrigin(t *testing.T) {
 	for _, transport := range []string{TransportForward, TransportFetch} {
 		t.Run(transport, func(t *testing.T) {
 			var calls atomic.Int32
@@ -193,8 +193,10 @@ func TestAirlockResponseSignalUsesFinalOrigin(t *testing.T) {
 				t.Fatalf("response control failed: status=%d calls=%d body=%s", w.Code, calls.Load(), w.Body.String())
 			}
 			sess := p.sessionMgrPtr.Load().GetOrCreate(airlockAdmissionClient)
-			if got := airlockTierForScope(sess, adaptiveScopeForHost("127.0.0.2")); got != config.AirlockTierDrain {
-				t.Fatalf("final response origin tier=%q, want drain", got)
+			// Wording in the final origin's response is stripped but never scored,
+			// so it quarantines neither origin.
+			if got := airlockTierForScope(sess, adaptiveScopeForHost("127.0.0.2")); got != config.AirlockTierNone {
+				t.Fatalf("final response origin tier=%q, want none", got)
 			}
 			if got := airlockTierForScope(sess, adaptiveScopeForHost(redirect.Hostname())); got != config.AirlockTierNone {
 				t.Fatalf("redirecting origin tier=%q, want none", got)

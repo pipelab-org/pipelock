@@ -4431,6 +4431,9 @@ func (p *Proxy) applyShieldResponse(body []byte, contentType string, respHeaders
 		p.metrics.RecordShieldSkipped("exempt_domain")
 		return body, nil, false, nil
 	}
+	// The hidden-trap pass matches instruction words, so it follows the one
+	// prompt-injection wording switch; structural passes do not.
+	engine := shieldEngineForWording(p.shieldEngine, cfg)
 
 	// Content-type gate: skip shield entirely for non-shieldable media
 	// (image/*, audio/*, video/*, application/pdf, arbitrary octet-stream
@@ -4475,7 +4478,8 @@ func (p *Proxy) applyShieldResponse(body []byte, contentType string, respHeaders
 			p.metrics.RecordShieldOversizeScanHead(transport)
 			// Rewrite only the head; append the unshielded tail so the full
 			// response body is returned intact.
-			head, summary := p.runShieldPipelineResult(body[:shieldMaxBytes], contentType, respHeaders, &cfg.BrowserShield, p.metrics, actx, clientIP, requestID, transport)
+			head, summary, trapObserved := p.runShieldPipelineResult(engine, body[:shieldMaxBytes], contentType, respHeaders, &cfg.BrowserShield, p.metrics, actx, clientIP, requestID, transport)
+			reportShieldTrapObserved(response.requestContext, p.scannerPtr.Load(), trapObserved)
 			if summary == nil {
 				summary = partialShieldSummary(nil, body[:shieldMaxBytes], contentType, len(body), shieldMaxBytes)
 			}
@@ -4508,8 +4512,9 @@ func (p *Proxy) applyShieldResponse(body []byte, contentType string, respHeaders
 	}
 
 	shieldStart := time.Now()
-	result := runShieldPipelineWithEncoding(p.shieldEngine, body, contentType, respHeaders, &cfg.BrowserShield, p.metrics, transport)
+	result := runShieldPipelineWithEncoding(engine, body, contentType, respHeaders, &cfg.BrowserShield, p.metrics, transport)
 	p.metrics.RecordShieldLatency(transport, time.Since(shieldStart))
+	reportShieldTrapObserved(response.requestContext, p.scannerPtr.Load(), result.trapObserved)
 	if result.uninspectableReason != "" {
 		p.logger.LogBlocked(actx, shieldUninspectableLayer, result.uninspectableReason)
 		return nil, nil, false, shieldUninspectableBlock(result.uninspectableReason)
@@ -4538,12 +4543,12 @@ func (p *Proxy) applyShieldResponse(body []byte, contentType string, respHeaders
 
 // runShieldPipelineResult applies Browser Shield and returns an optional
 // summary for receipts and adaptive scoring when the response changed.
-func (p *Proxy) runShieldPipelineResult(body []byte, contentType string, respHeaders http.Header, cfg *config.BrowserShield, m *metrics.Metrics, actx audit.LogContext, clientIP, requestID, transport string) ([]byte, *receipt.ShieldSummary) {
+func (p *Proxy) runShieldPipelineResult(engine *shield.Engine, body []byte, contentType string, respHeaders http.Header, cfg *config.BrowserShield, m *metrics.Metrics, actx audit.LogContext, clientIP, requestID, transport string) ([]byte, *receipt.ShieldSummary, int) {
 	shieldStart := time.Now()
-	result := runShieldPipelineWithEncoding(p.shieldEngine, body, contentType, respHeaders, cfg, m, transport)
+	result := runShieldPipelineWithEncoding(engine, body, contentType, respHeaders, cfg, m, transport)
 	p.logShieldRewriteSummary(result.summary, actx, clientIP, requestID, transport)
 	m.RecordShieldLatency(transport, time.Since(shieldStart))
-	return result.body, result.summary
+	return result.body, result.summary, result.trapObserved
 }
 
 func (p *Proxy) logShieldRewriteSummary(summary *receipt.ShieldSummary, actx audit.LogContext, clientIP, requestID, transport string) {
@@ -4561,9 +4566,9 @@ func (p *Proxy) logShieldRewriteSummary(summary *receipt.ShieldSummary, actx aud
 	}
 }
 
-func runShieldPipelineSharedResult(engine *shield.Engine, body []byte, contentType string, respHeaders http.Header, cfg *config.BrowserShield, m *metrics.Metrics, transport string) ([]byte, *receipt.ShieldSummary) {
+func runShieldPipelineSharedResult(engine *shield.Engine, body []byte, contentType string, respHeaders http.Header, cfg *config.BrowserShield, m *metrics.Metrics, transport string) ([]byte, *receipt.ShieldSummary, int) {
 	result := runShieldPipelineWithEncoding(engine, body, contentType, respHeaders, cfg, m, transport)
-	return result.body, result.summary
+	return result.body, result.summary, result.trapObserved
 }
 
 func shieldSummaryFromResult(result shield.Result) *receipt.ShieldSummary {
@@ -4583,8 +4588,10 @@ func shieldSummaryFromResult(result shield.Result) *receipt.ShieldSummary {
 		total++
 	}
 	return &receipt.ShieldSummary{
-		Pipeline:                shieldPipelineLabel(result.PipelineUsed),
-		TotalRewrites:           total,
+		Pipeline:      shieldPipelineLabel(result.PipelineUsed),
+		TotalRewrites: total,
+		// Hidden-trap rewrites match instruction words and add no score.
+		WordingRewrites:         result.TrapHits,
 		ExtensionProbes:         result.ExtensionHits,
 		TrackingBeacons:         result.TrackingHits,
 		AgentTraps:              result.TrapHits + result.SVGScriptHits,
@@ -4777,7 +4784,7 @@ func (p *Proxy) confirmShieldIntervention(summary *receipt.ShieldSummary, cfg *c
 	}
 	signals := 0
 	if cfg != nil && cfg.AdaptiveEnforcement.Enabled && !isAdaptiveExempt(hostname, cfg.AdaptiveEnforcement.ExemptDomains) {
-		signals = summary.TotalRewrites
+		signals = summary.TotalRewrites - summary.WordingRewrites
 		if signals > browserShieldAdaptiveSignalCap {
 			signals = browserShieldAdaptiveSignalCap
 		}
@@ -7637,7 +7644,10 @@ func (p *Proxy) filterAndActOnResponseScan(in responseScanContext) (blocked bool
 	if parsedResponseURL, err := url.Parse(firstNonEmptyString(in.responseURL, displayURL)); err == nil {
 		responseScope = adaptiveScopeForHost(parsedResponseURL.Hostname())
 	}
-	recordResponseSignal := func(sig session.SignalType) {
+	// Every finding this helper acts on is a wording match in upstream text,
+	// so whatever verdict the caller passes records the zero-point observation.
+	recordResponseSignal := func(_ session.SignalType) {
+		sig := upstreamWordingSignal()
 		if exempt {
 			return
 		}
@@ -7658,7 +7668,6 @@ func (p *Proxy) filterAndActOnResponseScan(in responseScanContext) (blocked bool
 		}
 	}
 	if in.refusing {
-		// SignalBlock is the hard-block signal in session.SignalPoints.
 		// Warn, strip, and an exempt warn pin describe deliveries this
 		// caller does not make, so none of those verdicts is signed.
 		recordResponseSignal(session.SignalBlock)

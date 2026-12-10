@@ -5470,9 +5470,10 @@ func TestInterceptTunnel_A2ASSEStreamWarnMode(t *testing.T) {
 	}
 }
 
-// TestInterceptTunnel_ResponseScanStripWithAdaptive exercises the strip action
-// with adaptive enforcement recording (SignalStrip). Exercises ~lines 942-964.
-func TestInterceptTunnel_ResponseScanStripWithAdaptive(t *testing.T) {
+// TestInterceptTunnel_ResponseScanStripAddsNoAdaptiveScore exercises the strip
+// action with adaptive enforcement on: the wording is stripped and the session
+// score does not change.
+func TestInterceptTunnel_ResponseScanStripAddsNoAdaptiveScore(t *testing.T) {
 	injection := testInjectionPayload
 	upstream := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		_, _ = fmt.Fprintf(w, "safe content %s more content", injection)
@@ -5483,7 +5484,7 @@ func TestInterceptTunnel_ResponseScanStripWithAdaptive(t *testing.T) {
 	cfg.ResponseScanning.Enabled = true
 	cfg.ResponseScanning.Action = config.ActionStrip
 
-	// Enable adaptive enforcement so the strip path records SignalStrip.
+	// Enable adaptive enforcement so the strip path would score if it did.
 	cfg.AdaptiveEnforcement.Enabled = true
 	cfg.AdaptiveEnforcement.EscalationThreshold = 100.0
 
@@ -5550,12 +5551,11 @@ func TestInterceptTunnel_ResponseScanStripWithAdaptive(t *testing.T) {
 		t.Error("expected injection content to be stripped from response body")
 	}
 
-	// Verify that the adaptive session recorded a SignalStrip signal.
+	// Upstream wording adds no adaptive score.
 	sessionKey := CeeSessionKey("", "10.0.0.1")
 	sess := sm.GetOrCreate(sessionKey)
-	score := sess.ThreatScore()
-	if score == 0 {
-		t.Error("expected non-zero threat score after strip action (SignalStrip should be recorded)")
+	if score := sess.ThreatScore(); score != 0 {
+		t.Errorf("threat score = %v after upstream wording strip, want 0", score)
 	}
 }
 

@@ -23,7 +23,6 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/metrics"
 	"github.com/luckyPipewrench/pipelock/internal/receipt"
 	"github.com/luckyPipewrench/pipelock/internal/scanner"
-	"github.com/luckyPipewrench/pipelock/internal/session"
 	"github.com/luckyPipewrench/pipelock/internal/shield"
 )
 
@@ -301,15 +300,10 @@ func TestShieldFetchHiddenFailureEvidence(t *testing.T) {
 						if !strings.Contains(w.Body.String(), "fail-closed") {
 							t.Fatalf("refusal reason did not name the representation failure: %s", w.Body.String())
 						}
-						// The caller always refuses this representation. A warn or
-						// strip signal would describe a delivery that did not happen.
-						wantScore := session.SignalPoints[session.SignalBlock]
-						if exempt {
-							wantScore = 0
-						}
-						if enabled {
-							wantScore += session.SignalPoints[session.SignalShieldRewrite]
-						}
+						// The caller always refuses this representation. The wording in
+						// upstream text and the hidden-trap rewrite that removed it are
+						// both phrase-only, so neither adds adaptive score.
+						wantScore := 0.0
 						if got := sess.ThreatScore(); got != wantScore {
 							t.Errorf("score=%v, want %v", got, wantScore)
 						}

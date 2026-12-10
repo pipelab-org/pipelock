@@ -1299,3 +1299,27 @@ func TestCheckScanningPolicy_VerifiedCallerScope(t *testing.T) {
 		})
 	}
 }
+
+// verify-install exercises the same Browser Shield the proxy runs, so the
+// hidden-trap word pass follows the wording switch while the structural passes
+// keep working.
+func TestCheckBrowserShield_TrapWordsFollowWordingSwitch(t *testing.T) {
+	for _, mode := range []string{config.ActionAllow, config.ActionWarn} {
+		t.Run(mode, func(t *testing.T) {
+			env := testScanEnv(t)
+			if mode == config.ActionAllow {
+				disabled := false
+				env.Cfg.PromptInjectionDetection = &config.PromptInjectionDetection{Enabled: &disabled}
+			} else {
+				env.Cfg.PromptInjectionDetection = &config.PromptInjectionDetection{Action: config.ActionWarn}
+			}
+			r := checkBrowserShield(env)
+			if r.Status != verifyStatusPass {
+				t.Fatalf("structural rewrites must still pass: %s: %s", r.Status, r.Detail)
+			}
+			if r.Evidence["trap_hits"] != "0" || r.Evidence["extension_hits"] == "0" || r.Evidence["tracking_hits"] == "0" {
+				t.Fatalf("evidence = %+v", r.Evidence)
+			}
+		})
+	}
+}

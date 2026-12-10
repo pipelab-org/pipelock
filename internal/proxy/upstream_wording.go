@@ -1,0 +1,61 @@
+// Copyright 2026 Pipelock contributors
+// SPDX-License-Identifier: Apache-2.0
+
+package proxy
+
+import (
+	"context"
+
+	"github.com/luckyPipewrench/pipelock/internal/config"
+	"github.com/luckyPipewrench/pipelock/internal/mcp"
+	"github.com/luckyPipewrench/pipelock/internal/scanner"
+	"github.com/luckyPipewrench/pipelock/internal/session"
+	"github.com/luckyPipewrench/pipelock/internal/shield"
+)
+
+// shieldHiddenTrapFinding names the warn-only Browser Shield finding. It carries no
+// matched text.
+const shieldHiddenTrapFinding = "Browser Shield Hidden Trap"
+
+// shieldEngineForWording applies the one prompt-injection wording switch to the
+// phrase-driven hidden-trap pass: off skips it, warn observes without
+// rewriting, and the default strips. Structural Browser Shield passes are not
+// affected.
+func shieldEngineForWording(engine *shield.Engine, cfg *config.Config) *shield.Engine {
+	return engine.WithTrapMode(shield.TrapModeForWording(cfg.PromptInjectionMode()))
+}
+
+// reportShieldTrapObserved reports one warn-only wording finding when the
+// observing engine matched hidden traps it left in place.
+func reportShieldTrapObserved(ctx context.Context, sc *scanner.Scanner, observed int) {
+	if observed > 0 && sc != nil {
+		if ctx == nil {
+			ctx = context.Background()
+		}
+		sc.ReportInjectionWarnings(ctx, []string{shieldHiddenTrapFinding})
+	}
+}
+
+// upstreamWordingSignal is the adaptive observation for a wording match in a
+// response the upstream server wrote. The caller still blocks, strips or warns
+// as configured. The signal adds no session points: a phrase match is
+// suspicion about text the agent did not author, so it must not tighten later
+// unrelated calls. Requests, DLP, destinations and other agent-originated
+// findings keep their own signals.
+func upstreamWordingSignal() session.SignalType {
+	return session.SignalWarning
+}
+
+// a2aResponseIsWordingOnly reports whether an A2A response finding is made up
+// of wording matches alone. A result that also carries DLP, URL, entropy,
+// budget or incomplete-inspection evidence is not phrase-only and keeps the
+// signal it already had.
+func a2aResponseIsWordingOnly(r mcp.A2AScanResult) bool {
+	return len(r.InjectFindings) > 0 &&
+		len(r.DLPFindings) == 0 &&
+		len(r.URLFindings) == 0 &&
+		r.EntropyFinding == nil &&
+		!r.BudgetExceeded &&
+		!r.InspectionIncomplete &&
+		r.ScanError == ""
+}

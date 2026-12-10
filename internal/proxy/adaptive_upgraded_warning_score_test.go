@@ -170,6 +170,11 @@ func testInterceptUpgradedWarningScore(t *testing.T) {
 					if action == config.ActionWarn && w.Header().Get(headerAdaptiveDetail) == "" {
 						t.Fatalf("refusal did not reach adaptive upgrade: %s", w.Body.String())
 					}
+					if stage == "response" {
+						// Upstream wording is blocked but never scored, in either action.
+						assertUpgradedWarningScore(t, rec, before, config.ActionWarn)
+						return
+					}
 					assertUpgradedWarningScore(t, rec, before, action)
 				})
 			}

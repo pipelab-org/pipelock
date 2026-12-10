@@ -3566,10 +3566,10 @@ func (r *wsRelay) enforceUpstreamTextPayload(ctx context.Context, log *audit.Log
 		r.writeUpstreamClose(ws.StatusPolicyViolation, "injection detected")
 		return nil, true
 	case config.ActionStrip:
-		// The strip attempt scores whether or not the rewrite succeeds; the
-		// refused path blocks and records no signal of its own.
+		// The strip attempt records the zero-point wording observation whether
+		// or not the rewrite succeeds; upstream wording adds no score.
 		if !wsRespExempt {
-			r.recordFinding(session.SignalStrip, log, responseScanLayer, fmt.Sprintf("injection detected: %s", strings.Join(patternNames, ", ")))
+			r.recordFinding(upstreamWordingSignal(), log, responseScanLayer, fmt.Sprintf("injection detected: %s", strings.Join(patternNames, ", ")))
 		}
 		if !allowTransform || scanResult.TransformedContent == "" {
 			reason := fmt.Sprintf("injection detected (strip failed): %s", strings.Join(patternNames, ", "))

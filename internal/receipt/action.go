@@ -269,6 +269,11 @@ type ShieldSummary struct {
 	Partial                  bool   `json:"partial,omitempty"`
 	AdaptiveSignalsRecorded  int    `json:"adaptive_signals_recorded,omitempty"`
 	AdaptiveSignalMaxPerBody int    `json:"adaptive_signal_max_per_body,omitempty"`
+	// WordingRewrites is runtime-only and never serialized. It counts the
+	// phrase-driven hidden-trap rewrites inside TotalRewrites, which add no
+	// adaptive score; the receipt wire format is unchanged. Zero means every
+	// rewrite is structural, so a summary built without it still scores.
+	WordingRewrites int `json:"-"`
 }
 
 // Validate checks that required fields are populated and the action type is valid.
