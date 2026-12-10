@@ -346,13 +346,20 @@ func (p Policy) ValidatePrivateAuditPath(path string) error {
 	if err != nil {
 		return err
 	}
-	// The log need not exist yet. Resolve its parent, and let the audit
-	// logger reject a symlink in the final component when opening the file.
-	parent, err := filepath.EvalSymlinks(filepath.Dir(path))
+	path, err = filepath.Abs(path)
+	if err != nil {
+		return fmt.Errorf("resolve logging.file: %w", err)
+	}
+	// The log need not exist yet. Require a canonical parent so both
+	// the opened sink and a subsequent event lookup use the same path.
+	parent := filepath.Dir(path)
+	canonicalParent, err := filepath.EvalSymlinks(parent)
 	if err != nil {
 		return fmt.Errorf("resolve logging.file parent: %w", err)
 	}
-	path = filepath.Join(parent, filepath.Base(path))
+	if parent != canonicalParent {
+		return fmt.Errorf("set logging.file to a canonical path outside sandbox filesystem grants")
+	}
 	if pathCovers(resolved.Workspace, path) ||
 		slices.ContainsFunc(resolved.AllowReadDirs, func(dir string) bool { return pathCovers(dir, path) }) ||
 		slices.ContainsFunc(resolved.AllowRWDirs, func(dir string) bool { return pathCovers(dir, path) }) ||

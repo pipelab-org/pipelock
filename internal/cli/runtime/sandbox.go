@@ -217,6 +217,10 @@ Examples:
 				if logErr != nil {
 					return fmt.Errorf("create sandbox audit logger: %w", logErr)
 				}
+				if err := fileLogger.RequireSingleFileLink(); err != nil {
+					fileLogger.Close()
+					return err
+				}
 				logger = fileLogger
 			}
 			defer logger.Close()

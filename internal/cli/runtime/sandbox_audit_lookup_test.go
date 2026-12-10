@@ -133,8 +133,46 @@ func TestSandboxRefusalWithBlockedAuditDisabledOmitsLookupCommand(t *testing.T) 
 }
 
 func TestSandboxRequiresPrivateAuditFile(t *testing.T) {
-	workspace := t.TempDir()
-	auditPath := filepath.Join(workspace, "audit.jsonl")
+	for _, directory := range []string{"workspace", "directory alias"} {
+		t.Run(directory, func(t *testing.T) {
+			workspace := t.TempDir()
+			logDir := workspace
+			if directory == "directory alias" {
+				logDir = filepath.Join(workspace, "logs")
+				if err := os.Symlink(t.TempDir(), logDir); err != nil {
+					t.Fatal(err)
+				}
+			}
+			auditPath := filepath.Join(logDir, "audit.jsonl")
+			cfg := fmt.Sprintf("logging:\n  output: file\n  file: %q\n", auditPath)
+			launched := false
+			cmd := sandboxCmd(func(sandbox.StandaloneLaunchConfig) error {
+				launched = true
+				return nil
+			})
+			cmd.SetOut(io.Discard)
+			cmd.SetErr(io.Discard)
+			cmd.SetArgs([]string{"--config", writeServerTestConfig(t, cfg), "--workspace", workspace, "--", "/usr/bin/true"})
+			err := cmd.ExecuteContext(t.Context())
+			if err == nil || !strings.Contains(err.Error(), "outside sandbox filesystem grants") || launched {
+				t.Errorf("sandbox did not reject the audit path before launch: launched=%v err=%v", launched, err)
+			}
+			if _, err := os.Stat(auditPath); !os.IsNotExist(err) {
+				t.Errorf("audit path was opened before validation: %v", err)
+			}
+		})
+	}
+}
+
+func TestSandboxRequiresSingleAuditFileLink(t *testing.T) {
+	paths := t.TempDir()
+	auditPath := filepath.Join(paths, "audit.jsonl")
+	if err := os.WriteFile(auditPath, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Link(auditPath, filepath.Join(paths, "audit-copy.jsonl")); err != nil {
+		t.Fatal(err)
+	}
 	cfg := fmt.Sprintf("logging:\n  output: file\n  file: %q\n", auditPath)
 	launched := false
 	cmd := sandboxCmd(func(sandbox.StandaloneLaunchConfig) error {
@@ -143,13 +181,10 @@ func TestSandboxRequiresPrivateAuditFile(t *testing.T) {
 	})
 	cmd.SetOut(io.Discard)
 	cmd.SetErr(io.Discard)
-	cmd.SetArgs([]string{"--config", writeServerTestConfig(t, cfg), "--workspace", workspace, "--", "/usr/bin/true"})
+	cmd.SetArgs([]string{"--config", writeServerTestConfig(t, cfg), "--workspace", t.TempDir(), "--", "/usr/bin/true"})
 	err := cmd.ExecuteContext(t.Context())
-	if err == nil || !strings.Contains(err.Error(), "outside sandbox filesystem grants") || launched {
-		t.Errorf("sandbox did not reject a workspace audit path before launch: launched=%v err=%v", launched, err)
-	}
-	if _, err := os.Stat(auditPath); !os.IsNotExist(err) {
-		t.Errorf("audit path was opened before validation: %v", err)
+	if err == nil || !strings.Contains(err.Error(), "without hard links") || launched {
+		t.Errorf("sandbox accepted an audit file with multiple names: launched=%v err=%v", launched, err)
 	}
 }
 

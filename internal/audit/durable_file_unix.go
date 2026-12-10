@@ -39,6 +39,23 @@ func openDurableAuditFile(path string) (*os.File, bool, error) {
 	return file, created, nil
 }
 
+// RequireSingleFileLink checks that the opened audit file has a single
+// directory entry. A filesystem policy may grant access through another name.
+func (l *Logger) RequireSingleFileLink() error {
+	if l.fileHandle == nil {
+		return errors.New("durable audit log file is not open")
+	}
+	info, err := l.fileHandle.Stat()
+	if err != nil {
+		return fmt.Errorf("stat open audit log file: %w", err)
+	}
+	stat, ok := info.Sys().(*syscall.Stat_t)
+	if !ok || stat.Nlink != 1 {
+		return errors.New("set logging.file to a private regular file without hard links")
+	}
+	return nil
+}
+
 // validateDurableAuditPath ensures that the opened sink and each containing
 // directory cannot be modified by a lower-privileged Unix identity. A trusted
 // sticky directory remains safe for a securely owned file, which permits
