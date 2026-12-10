@@ -3,7 +3,11 @@
 
 package actionclass
 
-import "testing"
+import (
+	"strings"
+	"testing"
+	"time"
+)
 
 func TestPublishNeedleWholePutWord(t *testing.T) {
 	t.Parallel()
@@ -32,6 +36,10 @@ func TestPublishNeedleWholePutWord(t *testing.T) {
 		{name: "readoutput", put: true},
 		{name: "getPuT", put: true},
 		{name: "prune_cache", put: false, word: false},
+		{name: "pruneCache", put: false, word: false},
+		{name: "BASHscript", word: true},
+		{name: "server.EXECscript", word: true},
+		{name: "RUNscript_tool", word: true},
 		{name: "run_shell", word: true},
 		{name: "runShell", word: true},
 		{name: "shell.run", word: true},
@@ -52,6 +60,33 @@ func TestPublishNeedleWholePutWord(t *testing.T) {
 	}
 	if HasPublishNameEvidence("compute_metrics") {
 		t.Fatal("compute_metrics has publish evidence from an interior put")
+	}
+}
+
+func TestPublishNeedleLongToolName(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name  string
+		token string
+		tail  string
+		want  bool
+	}{
+		{name: "interior occurrences", token: "compute_"},
+		{name: "trailing publish word", token: "compute_", tail: "put_file", want: true},
+		{name: "single long word", token: "compute"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			name := strings.Repeat(tc.token, 1<<17) + tc.tail
+			start := time.Now()
+			got := PublishNeedleMatches(name, "put")
+			if elapsed := time.Since(start); elapsed > time.Second {
+				t.Errorf("publish classification took %v, want at most 1s", elapsed)
+			}
+			if got != tc.want {
+				t.Errorf("PublishNeedleMatches = %v, want %v", got, tc.want)
+			}
+		})
 	}
 }
 

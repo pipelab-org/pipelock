@@ -51,6 +51,13 @@ func TestToolNameWordsNotSubstrings(t *testing.T) {
 		{tool: "executeCode", pin: "read", want: session.ActionClassExec},
 		{tool: "BASHCommand", pin: "read", want: session.ActionClassExec},
 		{tool: "prune_cache", pin: "read", want: session.ActionClassRead},
+		{tool: "pruneCache", pin: "read", want: session.ActionClassRead},
+		{tool: "BASHscript", want: session.ActionClassExec},
+		{tool: "EXECscript", want: session.ActionClassExec},
+		{tool: "RUNscript", want: session.ActionClassExec},
+		{tool: "BASHscript", pin: "read", want: session.ActionClassExec},
+		{tool: "EXECscript", pin: "read", want: session.ActionClassExec},
+		{tool: "RUNscript", pin: "read", want: session.ActionClassExec},
 	}
 	for _, tc := range cases {
 		t.Run(tc.tool+"/"+tc.pin, func(t *testing.T) {

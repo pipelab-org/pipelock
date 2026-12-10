@@ -200,33 +200,33 @@ func SplitWords(key string) []string {
 }
 
 // NameHasWord reports whether a tool-name token starts or ends with one of
-// words. Tokens split on punctuation, camelCase and acronym boundaries
-// ("BASHCommand" is "bash" + "command"). Matching at either end of a token
-// keeps conservative evidence for inflected or concatenated spellings
-// ("executeCode", "runcommand", "shellexec", "mybash") while dropping
-// interior coincidences ("run" inside "prune").
+// words. Check punctuation-delimited tokens before also splitting camelCase
+// and acronyms, since an acronym boundary can split a word such as "BASHscript".
+// Matching at token edges excludes interior coincidences such as "run" in "prune".
 func NameHasWord(name string, words ...string) bool {
-	for _, token := range toolNameTokens(name) {
+	matches := func(token string) bool {
 		for _, word := range words {
 			if strings.HasPrefix(token, word) || strings.HasSuffix(token, word) {
 				return true
 			}
 		}
+		return false
+	}
+	for token := range strings.FieldsFuncSeq(strings.ToLower(name), isToolNameSeparator) {
+		if matches(token) {
+			return true
+		}
+	}
+	for _, span := range toolNameWordSpans(name) {
+		if matches(span.word) {
+			return true
+		}
 	}
 	return false
 }
 
-// toolNameTokens lowercases name and splits it on non-alphanumerics, on a
-// lower-or-digit to upper transition, and before the last capital of an
-// acronym run that is followed by lowercase ("HTTPServer" is "http" +
-// "server").
-func toolNameTokens(name string) []string {
-	spans := toolNameWordSpans(name)
-	tokens := make([]string, len(spans))
-	for i, span := range spans {
-		tokens[i] = span.word
-	}
-	return tokens
+func isToolNameSeparator(r rune) bool {
+	return !unicode.IsLetter(r) && !unicode.IsDigit(r)
 }
 
 // PublishNeedleMatches reports whether needle is publish-name evidence in name.
@@ -249,27 +249,33 @@ func putNeedleMatches(name string) bool {
 		return false
 	}
 	spans := toolNameWordSpans(name)
+	first := 0
+	checkedInterior := false
 	for start := 0; start+len(needle) <= len(name); start++ {
-		if !strings.EqualFold(name[start:start+len(needle)], needle) {
+		end := start + len(needle)
+		if !strings.EqualFold(name[start:end], needle) {
 			continue
 		}
-		if putOccurrenceCounts(spans, start, start+len(needle)) {
+		for first < len(spans) && spans[first].end < end {
+			first++
+			checkedInterior = false
+		}
+		// With no containing span, the occurrence crosses a word boundary.
+		// Occurrences at either edge of a span also count.
+		if first == len(spans) || start <= spans[first].start || end == spans[first].end {
 			return true
+		}
+		// Check for the input/output carriers once per span, even when
+		// the same span contains many interior occurrences.
+		if !checkedInterior {
+			word := spans[first].word
+			if strings.Contains(word, "input") || strings.Contains(word, "output") {
+				return true
+			}
+			checkedInterior = true
 		}
 	}
 	return false
-}
-
-func putOccurrenceCounts(spans []toolNameWordSpan, start, end int) bool {
-	for _, span := range spans {
-		if span.start <= start && end <= span.end {
-			if span.start < start && end < span.end {
-				return strings.Contains(span.word, "input") || strings.Contains(span.word, "output")
-			}
-			return true
-		}
-	}
-	return true
 }
 
 type toolNameWordSpan struct {
@@ -303,7 +309,7 @@ func toolNameWordSpans(key string) []toolNameWordSpan {
 	}
 	for i, rp := range runes {
 		current := rp.r
-		if !unicode.IsLetter(current) && !unicode.IsDigit(current) {
+		if isToolNameSeparator(current) {
 			flush(rp.start)
 			continue
 		}
