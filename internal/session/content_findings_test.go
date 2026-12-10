@@ -13,7 +13,9 @@ func TestOnlyContentFindings(t *testing.T) {
 	}{
 		{"empty", nil, false},
 		{"dlp", []HostileFindingKind{FindingDLP}, true},
-		{"url_entropy_wording", []HostileFindingKind{FindingURL, FindingEntropy, FindingWording}, true},
+		{"url_entropy", []HostileFindingKind{FindingURL, FindingEntropy}, true},
+		{"wording_only", []HostileFindingKind{FindingWording}, false},
+		{"url_with_wording", []HostileFindingKind{FindingURL, FindingWording}, false},
 		{"dlp_with_drift", []HostileFindingKind{FindingDLP, FindingToolDrift}, false},
 		{"dlp_with_incomplete", []HostileFindingKind{FindingDLP, FindingInspectionIncomplete}, false},
 		{"unattributed", []HostileFindingKind{FindingUnattributed}, false},
@@ -35,7 +37,10 @@ func TestContentFindingsAsWarningsKeepEvidenceWithoutHostile(t *testing.T) {
 		wantHostile bool
 	}{
 		{"dlp", []HostileFindingKind{FindingDLP}, false, false},
-		{"url_and_wording", []HostileFindingKind{FindingURL, FindingWording}, false, false},
+		{"url_and_entropy", []HostileFindingKind{FindingURL, FindingEntropy}, false, false},
+		// Instructions next to a URL or secret are a mixed event and still latch.
+		{"url_and_wording", []HostileFindingKind{FindingURL, FindingWording}, false, true},
+		{"dlp_and_wording", []HostileFindingKind{FindingDLP, FindingWording}, false, true},
 		{"entropy_with_prompt_hit", []HostileFindingKind{FindingEntropy}, true, false},
 		{"tool_drift", []HostileFindingKind{FindingToolDrift}, false, true},
 		{"dlp_and_provenance", []HostileFindingKind{FindingDLP, FindingToolProvenance}, false, true},

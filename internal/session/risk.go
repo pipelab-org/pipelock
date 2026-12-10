@@ -356,14 +356,14 @@ type RiskObservation struct {
 	contentWarningsOnly bool
 }
 
-// WithContentFindingsAsWarnings records findings about what the content
-// contained (DLP, URL, entropy, prompt-injection wording) as evidence without
-// raising the session to hostile. Such a finding says what a response carried,
+// WithContentFindingsAsWarnings records DLP, URL and entropy findings about
+// what the content contained as evidence without raising the session to
+// hostile. Such a finding says what a response carried,
 // not that anything acting on it was compromised, so it cannot restrict later
 // permitted work on its own. The scan action on the response is unaffected.
 //
 // The observation is returned unchanged when any finding is outside that set,
-// including tool integrity, provenance, agent-card, incomplete-inspection,
+// including prompt-injection wording mixed with those findings, tool integrity, provenance, agent-card, incomplete-inspection,
 // stream-framing and unattributed findings, or when a PromptHit has no
 // attributed cause. Those keep raising the session to hostile.
 func (o RiskObservation) WithContentFindingsAsWarnings() RiskObservation {

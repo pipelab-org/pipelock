@@ -34,7 +34,7 @@ func (c *Config) MCPTaintDiagnostics() []Warning {
 // hostile under the configured taint policy.
 func (c *Config) mcpContentFindingTaintNote() string {
 	if c.Taint.BalancedTaintPolicy() {
-		return "Under the balanced policy, DLP, URL and entropy findings in content are recorded as warnings and do not make the session hostile; tool drift, tool provenance, confusable tool-name collisions, incomplete inspection and findings without a recorded cause still make the session hostile when recorded."
+		return "Under the balanced policy, DLP, URL and entropy findings in content are recorded as warnings and do not make the session hostile unless prompt-injection wording accompanies them; tool drift, tool provenance, confusable tool-name collisions, incomplete inspection and findings without a recorded cause still make the session hostile when recorded."
 	}
 	return "Independent findings such as DLP, tool drift and confusable tool-name collisions still make the session hostile when recorded."
 }

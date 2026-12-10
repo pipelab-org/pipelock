@@ -622,8 +622,9 @@ func classifyHTTPActionTaint(cfg *config.Config, rec session.Recorder, method st
 
 // httpEffectUnknownAfterUntrusted reports whether a balanced-profile publish
 // hold rests only on request shape. RFC 9110 leaves a POST's effect to the
-// target resource and defines GET, HEAD, OPTIONS, TRACE and QUERY as safe, so a
-// body on those methods does not establish a write. PUT, PATCH and DELETE keep
+// target resource and defines GET, HEAD, OPTIONS and TRACE as safe; the IETF
+// QUERY method draft (draft-ietf-httpbis-safe-method-w-body) defines QUERY as
+// safe. A body on those methods does not establish a write. PUT, PATCH and DELETE keep
 // their defined state-changing meaning and stay held, as do configured
 // protected or elevated paths, MCP endpoints and classified MCP calls,
 // automatic redirects, and every decision other than the ordinary

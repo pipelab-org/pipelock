@@ -175,7 +175,7 @@ func TestMCPResponseFindingKindsTransports(t *testing.T) {
 					if out.Len() == 0 || strings.Contains(out.String(), `"error"`) {
 						t.Fatalf("warn response not forwarded: %s log=%s", out.String(), log.String())
 					}
-					hostile := policy == config.ModeStrict && (tc.name == "dlp" || tc.name == "mixed")
+					hostile := tc.name == "mixed" || (policy == config.ModeStrict && tc.name == "dlp")
 					if got := rec.RiskSnapshot(); !slices.Equal(got.FindingKinds, tc.want) || got.PromptHit != hostile || (got.Level == session.TaintExternalHostile) != hostile {
 						t.Fatalf("kinds=%v prompt_hit=%t level=%s want=%v hostile=%t", got.FindingKinds, got.PromptHit, got.Level, tc.want, hostile)
 					}
