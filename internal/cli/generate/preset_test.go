@@ -7,6 +7,7 @@ import (
 	"bytes"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/luckyPipewrench/pipelock/internal/cli/presets"
@@ -150,5 +151,24 @@ func TestCmd_OutputToFile(t *testing.T) {
 	outPath := filepath.Join(dir, "test.yaml")
 	if _, err := os.Stat(outPath); err != nil {
 		t.Fatalf("output file not created: %v", err)
+	}
+}
+
+// The header generate writes is part of the file a new user keeps. Its docs
+// link must name the current organization.
+func TestCmd_HeaderLinksCurrentOrg(t *testing.T) {
+	cmd := Cmd()
+	var buf bytes.Buffer
+	cmd.SetOut(&buf)
+	cmd.SetArgs([]string{"config", "--preset", "balanced"})
+	if err := cmd.Execute(); err != nil {
+		t.Fatalf("Execute: %v", err)
+	}
+	header, _, _ := strings.Cut(buf.String(), "\n\n")
+	if !strings.Contains(header, "# Docs: https://github.com/pipelab-org/pipelock") {
+		t.Errorf("generate header lacks the current docs link:\n%s", header)
+	}
+	if strings.Contains(header, "luckyPipewrench") {
+		t.Errorf("generate header still names the retired organization:\n%s", header)
 	}
 }

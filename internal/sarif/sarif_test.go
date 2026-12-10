@@ -242,3 +242,18 @@ func TestWriteToTarget_BadPath(t *testing.T) {
 		t.Errorf("expected 'creating SARIF output' error, got: %v", err)
 	}
 }
+
+// TestProjectURLNamesCurrentOrg pins the project links a SARIF reader sees to
+// the current GitHub organization, not the retired one.
+func TestProjectURLNamesCurrentOrg(t *testing.T) {
+	const want = "https://github.com/pipelab-org/pipelock"
+	log := New(testToolName, testVersion)
+	idx := log.AddRule("rule-1", "a rule")
+
+	if got := log.Runs[0].Tool.Driver.InformationURI; got != want {
+		t.Errorf("InformationURI = %q, want %q", got, want)
+	}
+	if got := log.Runs[0].Tool.Driver.Rules[idx].HelpURI; got != want {
+		t.Errorf("HelpURI = %q, want %q", got, want)
+	}
+}
