@@ -129,7 +129,7 @@ With `enforce: false`, an MCP proxy or listener prints: some configured MCP requ
 
 These MCP checks stay refused with `enforce: false`: core credentials, hostname exfiltration, scan errors, inspection limits, uninspectable split-secret fields, every URL finding in a resource read or an A2A message (an allowlist or blocklist finding can hide a private-address or metadata destination, and a URL a tool receives is never dialed by the proxy), tool-policy redirect and defer, a tool-policy block that also matches a redirect or defer rule, tool arguments the policy could not inspect, redaction errors and limits, adaptive escalation and block-all, taint, denial-of-wallet, airlock, frozen tools, the kill switch, authority, identity, envelope failure, batch and bridge protocol, frame parse errors, A2A inspection, configuration and limits, a core credential reassembled across requests, cross-request owner mismatch, capacity and inspection limits, a call that chain detection could not track, contract checks, required receipts, listener admission, and the listener's request header checks. A2A scanning accepts `warn` or `block`, not `ask`. A reassembled core credential is always refused, including when `cross_request_detection.action` is `warn` and when `enforce` is false. MCP responses do not read `enforce`. Response scanning, tool scanning, media policy, and event streams are unchanged.
 
-With `enforce: false`, HTTP request-body findings with `request_body_scanning.action: warn` are logged and forwarded. CONNECT-intercept and reverse body findings also observe a configured `block`. The forward HTTP body path still refuses `action: block`. Other controls can still refuse. Claude Code and Cursor hooks allow a completed block finding with advisory evidence. A core credential and an incomplete inspection still deny on those hooks. The Scan API and Hermes hooks do not read `enforce`, so their block findings still deny, including a Hermes tool result or gateway message.
+With `enforce: false`, HTTP request-body findings with `request_body_scanning.action: warn` are logged and forwarded. CONNECT-intercept and reverse body findings also observe a configured `block`. The forward HTTP body path still refuses `action: block`. Other controls can still refuse. Claude Code and Cursor hooks allow a completed block finding with advisory evidence. A core credential, a DLP inspection limit, and shell-destination inspection limits or timeouts still deny on those hooks; oversized or deeply nested JSON tool input and failed response scans are allowed with advisory evidence when `enforce` is false. The Scan API and Hermes hooks do not read `enforce`, so their block findings still deny, including a Hermes tool result or gateway message.
 
 ## API Allowlist
 
@@ -1403,8 +1403,10 @@ weakening rejected on reload requires an explicit restart with the new config.
 
 Warn-only observations carry the available destination, agent label, transport, and MCP server name. Audit destinations use the same content redaction as other response-scan events. Scans without request context omit unavailable attribution. Encrypted CONNECT tunnel payloads aren't scanned unless TLS interception is enabled.
 
-A `tools/list` response earns no adaptive clean credit because the inventory
-envelope carries no wording assessment. The tool scanner reports description
+A `tools/list` response earns no adaptive clean credit: in default mode the
+inventory envelope is not wording-assessed, and in header-contract-only mode
+tool descriptions are not wording-assessed, so the combined assessment is never
+benign. The tool scanner reports description
 assessment as `off`, `not_assessed`, `benign`, `finding`, or `incomplete`. If an
 inspection limit stops the inventory scan, it reports `incomplete`.
 
