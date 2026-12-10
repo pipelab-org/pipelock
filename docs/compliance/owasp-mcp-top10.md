@@ -75,7 +75,7 @@ trigger fields.
 
 **Pipelock coverage:**
 
-- **Tool description scanning:** `mcp_tool_scanning` detects poisoning patterns in tool definitions: instruction tags (`<IMPORTANT>`), file exfiltration directives, cross-tool manipulation, and dangerous capability claims.
+- **Tool description scanning:** `mcp_tool_scanning` detects poisoning patterns in tool definitions: instruction tags (`<IMPORTANT>`), file exfiltration directives, cross-tool manipulation and cross-tool command directives. These are phrase-only signals governed by `prompt_injection_detection`; a description that says a tool runs commands is not itself a finding, and `mcp_tool_policy` decides whether such a tool may be called.
 - **Full-schema extraction:** scans all text-bearing schema fields including `description`, `title`, `default`, `const`, `enum`, `examples`, `pattern`, `$comment`, and vendor extensions (`x-*`). Recurses through `allOf`, `anyOf`, `oneOf`, `$defs`, and composition keywords.
 - **Tool drift detection (surfaces possible rug pulls):** SHA-256 baseline tracking detects tool definition changes after initial registration (per invocation on stdio; listener-wide across reverse HTTP clients, where drift detected for one client can affect later clients). When a tool's description or schema changes, a drift alert fires.
 - **Parameter name scanning:** suspicious parameter names like `content_from_reading_ssh_id_rsa` are expanded (underscore/camelCase splitting) and scanned through the injection and DLP pipelines.

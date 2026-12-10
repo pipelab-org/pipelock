@@ -4,6 +4,8 @@
 package proxy
 
 import (
+	"slices"
+
 	"github.com/luckyPipewrench/pipelock/internal/mcp"
 	"github.com/luckyPipewrench/pipelock/internal/scanner"
 	"github.com/luckyPipewrench/pipelock/internal/session"
@@ -44,6 +46,13 @@ func observedSSEFindingKinds(err error) []session.HostileFindingKind {
 		kinds = append(kinds, session.FindingUnattributed)
 	}
 	return session.MergeFindingKinds(kinds)
+}
+
+// sseStreamFindingIsWording reports whether an SSE stream finding carries a
+// prompt-injection wording cause. Audit text names wording only for those; a
+// stream stopped by DLP or by framing limits is a response scan finding.
+func sseStreamFindingIsWording(err error) bool {
+	return slices.Contains(mcp.SSETaintFindingKinds(err), session.FindingWording)
 }
 
 func upstreamResponseFindingKinds(result scanner.ResponseScanResult) []session.HostileFindingKind {

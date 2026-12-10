@@ -612,7 +612,7 @@ func checkBrowserShield(env *VerifyEnv) VerifyResult {
 		return VerifyResult{Status: verifyStatusFail, Detail: "browser_shield is disabled in config"}
 	}
 
-	e := shield.NewEngine(env.Cfg.BrowserShield.TrackingDomains)
+	e := shield.NewEngine(env.Cfg.BrowserShield.TrackingDomains).WithTrapMode(shield.TrapModeForWording(env.Cfg.PromptInjectionMode()))
 	// The extension probe sits in markup rather than inside a <script>. The
 	// shield no longer edits JavaScript, so a probe written in inline script is
 	// deliberately left alone; checking for it here would assert a capability

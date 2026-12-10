@@ -37,6 +37,9 @@ type shieldPipelineResult struct {
 	// svgRefusal names the construct that failed SVG validation. It is built
 	// from compiled validator strings, never from response content.
 	svgRefusal string
+	// trapObserved counts hidden traps the engine matched but left in place
+	// because the wording switch is warn-only.
+	trapObserved int
 }
 
 // A 206 range refers to bytes of the upstream representation. Shield cannot
@@ -90,7 +93,7 @@ func runShieldPipelineWithEncoding(engine *shield.Engine, body []byte, contentTy
 
 	headerNonce := shield.ExtractCSPNonce(headers)
 	shieldResult := engine.RewriteWithNonce(content, pipeline, cfg, headerNonce)
-	result := shieldPipelineResult{body: body, summary: shieldSummaryFromResult(shieldResult), utf16: utf16, pipeline: pipeline}
+	result := shieldPipelineResult{body: body, summary: shieldSummaryFromResult(shieldResult), utf16: utf16, pipeline: pipeline, trapObserved: shieldResult.TrapObservedHits}
 	if pipeline == shield.PipelineSVG {
 		// Validate the rewritten bytes too: rewriting must not make a
 		// previously safe SVG active before delivery.

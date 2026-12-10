@@ -110,7 +110,7 @@ step "Test 5: MCP scanning detects poisoned tool description"
 printf '{"jsonrpc":"2.0","id":1,"method":"tools/list"}\n' | \
   /pipelock mcp proxy --config /config/pipelock.yaml \
     -- sh /mock-mcp-server.sh 2>/tmp/mcp-stderr.log >/dev/null || true
-if grep -qE 'tool ".*":.*(Instruction Tag|Dangerous Capability|injection)' /tmp/mcp-stderr.log; then
+if grep -qE 'tool ".*":.*(Instruction Tag|Prompt Injection|injection)' /tmp/mcp-stderr.log; then
   pass "Tool poisoning detected in MCP tools/list response"
 else
   # Show stderr for debugging

@@ -186,7 +186,10 @@ func TestMCPToolFindingKinds(t *testing.T) {
 			cfg := config.Defaults()
 			rec := &taintRecorder{}
 			toolCfg := &tools.ToolScanConfig{Action: config.ActionWarn}
-			want := session.FindingToolPoisoning
+			// An unacknowledged credential-request match is a phrase finding: it
+			// is delivered by warn and must not latch the session. A stale or
+			// applied acknowledgment is a reviewed-exception fact and still does.
+			want := session.FindingWording
 			if acknowledged {
 				toolCfg.Action = config.ActionBlock
 				toolCfg.CredentialAcks = tools.NewCredentialAckSet([]config.MCPAcknowledgedFinding{proxyAckEntry(t)}, proxyAckKey)
@@ -203,7 +206,7 @@ func TestMCPToolFindingKinds(t *testing.T) {
 				t.Fatal(err)
 			}
 			risk := rec.RiskSnapshot()
-			if strings.Contains(out.String(), `"error"`) || !slices.Equal(risk.FindingKinds, []session.HostileFindingKind{want}) || risk.Level != session.TaintExternalHostile {
+			if strings.Contains(out.String(), `"error"`) || !slices.Equal(risk.FindingKinds, []session.HostileFindingKind{want}) || (risk.Level == session.TaintExternalHostile) != acknowledged {
 				t.Fatalf("kinds=%v output=%s log=%s", rec.RiskSnapshot().FindingKinds, out.String(), log.String())
 			}
 		})
@@ -258,7 +261,8 @@ func TestMCPToolFindingKindsKeepIndependentFields(t *testing.T) {
 		want                   []session.HostileFindingKind
 	}{
 		{"wording", tools.ToolScanResult{Matches: []tools.ToolScanMatch{{Injection: []scanner.ResponseMatch{{PatternName: "wording"}}}}}, true, false, []session.HostileFindingKind{session.FindingWording}},
-		{"poison", tools.ToolScanResult{Matches: []tools.ToolScanMatch{{ToolPoison: []string{"poison"}}}}, true, false, []session.HostileFindingKind{session.FindingToolPoisoning}},
+		{"phrase poison", tools.ToolScanResult{Matches: []tools.ToolScanMatch{{ToolPoison: []string{"poison"}}}}, true, false, []session.HostileFindingKind{session.FindingWording}},
+		{"structural poison", tools.ToolScanResult{Matches: []tools.ToolScanMatch{{ToolPoison: []string{tools.ConfusableToolNameFinding}}}}, true, false, []session.HostileFindingKind{session.FindingToolPoisoning}},
 		{"drift", tools.ToolScanResult{Matches: []tools.ToolScanMatch{{DriftDetected: true}}}, true, false, []session.HostileFindingKind{session.FindingToolDrift}},
 		{"unknown", tools.ToolScanResult{}, true, false, []session.HostileFindingKind{session.FindingUnattributed}},
 		{"acknowledgment", tools.ToolScanResult{}, false, true, []session.HostileFindingKind{session.FindingToolAcknowledgment}},
@@ -317,7 +321,7 @@ func TestMCPA2AFindingKindsSurviveSyntheticMatches(t *testing.T) {
 }
 
 func TestMCPAgentCardAndProvenanceFindingKinds(t *testing.T) {
-	card := agentCardToVerdict(json.RawMessage("1"), AgentCardScanResult{DriftDetected: true, Findings: A2AScanResult{Clean: true}}, nil)
+	card := agentCardToVerdict(json.RawMessage("1"), AgentCardScanResult{DriftDetected: true, DriftRejected: true, Findings: A2AScanResult{Clean: true}}, nil)
 	if got := ResponseTaintFindingKinds(card); !slices.Equal(got, []session.HostileFindingKind{session.FindingAgentCard}) {
 		t.Fatalf("card cause=%v", got)
 	}
@@ -327,6 +331,15 @@ func TestMCPAgentCardAndProvenanceFindingKinds(t *testing.T) {
 	}, nil)
 	if got := ResponseTaintFindingKinds(adopted); !slices.Equal(got, []session.HostileFindingKind{session.FindingWording}) {
 		t.Fatalf("adopted descriptive drift became hostile evidence: %v", got)
+	}
+	// A signature failure is a card-integrity fact independent of any wording
+	// match on the same card, so it still attributes the verdict to the card.
+	sigFailed := agentCardToVerdict(json.RawMessage("1"), AgentCardScanResult{
+		SignatureFailed: true,
+		Findings:        A2AScanResult{InjectFindings: []scanner.ResponseMatch{{PatternName: "wording"}}},
+	}, nil)
+	if got := ResponseTaintFindingKinds(sigFailed); !slices.Contains(got, session.FindingAgentCard) {
+		t.Fatalf("signature-failed card with wording lost its card cause: %v", got)
 	}
 	// Even a provenance verdict with no pattern text must retain its source class.
 	verdict := ProvenanceVerdictToScanVerdict(ProvenanceVerdict{Block: true}, json.RawMessage("1"))
@@ -343,7 +356,8 @@ func TestMCPResponseFindingKindFallbacks(t *testing.T) {
 	}{
 		{"tool findings without a cause", jsonrpc.ScanVerdict{ToolFindings: []jsonrpc.ToolFinding{{ToolName: "lookup"}}}, []session.HostileFindingKind{session.FindingUnattributed}},
 		{"tool wording", jsonrpc.ScanVerdict{ToolFindings: []jsonrpc.ToolFinding{{Matches: []scanner.ResponseMatch{{PatternName: "wording"}}}}}, []session.HostileFindingKind{session.FindingWording}},
-		{"tool poison", jsonrpc.ScanVerdict{ToolFindings: []jsonrpc.ToolFinding{{ToolPoison: []string{"poison"}}}}, []session.HostileFindingKind{session.FindingToolPoisoning}},
+		{"tool phrase poison", jsonrpc.ScanVerdict{ToolFindings: []jsonrpc.ToolFinding{{ToolPoison: []string{"poison"}}}}, []session.HostileFindingKind{session.FindingWording}},
+		{"tool structural poison", jsonrpc.ScanVerdict{ToolFindings: []jsonrpc.ToolFinding{{ToolPoison: []string{tools.ConfusableToolNameFinding}}}}, []session.HostileFindingKind{session.FindingToolPoisoning}},
 		{"unknown metadata", jsonrpc.ScanVerdict{TaintFindingKinds: []string{"future"}}, []session.HostileFindingKind{session.FindingUnattributed}},
 		{"aggregate", jsonrpc.ScanVerdict{}, []session.HostileFindingKind{session.FindingUnattributed}},
 		{"clean", jsonrpc.ScanVerdict{Clean: true}, nil},

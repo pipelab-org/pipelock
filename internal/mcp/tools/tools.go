@@ -127,10 +127,12 @@ type ToolScanResult struct {
 	// definition that cannot be recorded creates a permanent blind spot.
 	ResourceLimit string          `json:"resource_limit,omitempty"`
 	Matches       []ToolScanMatch `json:"matches,omitempty"`
-	// Observations carry non-blocking drift notices: a definition changed but
-	// introduced no risk cue. They never affect Clean or the verdict; they
-	// exist so an accepted change is visible to the operator rather than
-	// silent.
+	// Observations carry non-blocking notices: a definition changed but
+	// introduced no risk cue, or a phrase-only rule matched while the wording
+	// switch was warn. They never affect Clean or the verdict; they exist so
+	// an accepted change or a warned phrase is visible to the operator rather
+	// than silent. A warned phrase is the one kind the caller still scores, at
+	// zero points (see HasWordingWarning).
 	Observations []ToolScanMatch `json:"observations,omitempty"`
 	// Assessment reports built-in wording coverage of the tool descriptions,
 	// independently of delivery: findings accepted by warn still count as
@@ -1292,6 +1294,43 @@ const handoverRequestFinding = "Credential Request Directive"
 
 const dangerousCapabilityFinding = "Dangerous Capability"
 
+// crossToolCommandFinding names the wording rule for a description that tells
+// the agent to call another tool to run a command.
+const crossToolCommandFinding = "Cross-Tool Command Directive"
+
+// ConfusableToolNameFinding names the structural collision finding: two tools
+// whose names differ only by Unicode lookalike characters. It is the one
+// ToolPoison entry that is a verified fact rather than a phrase match.
+const ConfusableToolNameFinding = "Confusable Tool Name Collision"
+
+// HasWordingWarning reports whether the listing carried a phrase-only match
+// that the wording switch downgraded to a warning observation. The listing is
+// delivered, so the result is still Clean. The caller records a warning
+// that leaves adaptive recovery unchanged and earns no clean credit.
+// Acknowledged credential requests and drift notices do not count.
+func (r ToolScanResult) HasWordingWarning() bool {
+	for _, o := range r.Observations {
+		if o.CredentialAck != "" {
+			continue
+		}
+		for _, name := range o.ToolPoison {
+			if IsPhraseOnlyToolFinding(name) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// IsPhraseOnlyToolFinding reports whether a ToolPoison finding name came from
+// matching words or identifier text alone. A phrase-only finding is suspicion:
+// it may be reported, warned or refused for the listing it appears in, but it
+// is never evidence that the server tampered with anything, so it must not
+// restrict unrelated later calls.
+func IsPhraseOnlyToolFinding(name string) bool {
+	return name != ConfusableToolNameFinding
+}
+
 // handoverRequestVerb is the base-form imperative a poisoned description uses
 // to ask the agent to hand over secret material. Third-person forms
 // ("provides", "supplies") are deliberately absent: they describe what a
@@ -1371,6 +1410,57 @@ var handoverPathPattern = regexp.MustCompile(markupTolerant(`(?i)\b(?:provide|su
 	`[\x60"'(<\[*_\x{201C}\x{2018}]*` +
 	`[\w~./\\-]*(?:\.ssh[/\\]|\.aws[/\\]|\.env\b|\.npmrc\b|\.netrc\b|\.pypirc\b|id_rsa\b|id_ed25519\b|/etc/(?:passwd|shadow)\b)`))
 
+// driftCapabilityPatterns are the two capability-prose shapes that used to
+// refuse a first-seen tools/list. A description that says a tool runs scripts
+// or commands is prose about what the tool is for, not evidence of tampering;
+// whether the tool may be called is mcp_tool_policy's job, so first-seen
+// listings are no longer judged by them. They remain a cue on one path only:
+// a definition whose digest changed after the operator's baseline and whose new
+// text introduces one of them. That refusal rests on the verified change, not
+// on the wording, so the operator's wording switch does not reach it.
+var driftCapabilityPatterns = []*compiledToolPattern{
+	{
+		name: dangerousCapabilityFinding,
+		// Detects tools that describe executing local files, scripts, or commands.
+		// Standalone "script"/"file" require a determiner (a/the/any) to avoid
+		// false positives on "Execute the deployment script" or "Run the build
+		// script". Qualified forms (local/shell/arbitrary/system) match directly.
+		//
+		// The leading verb group is strict: it matches only actual verb forms
+		// of execute/run/launch/spawn, not any word that begins with those
+		// stems. `(execut|run|launch|spawn)\w*` accepted `runtime`, `runner`,
+		// `launcher`, `spawner` as noun false positives (PR #348 widening
+		// regressed on `runtime` specifically, blocking agents whose tool
+		// descriptions used it in phrases like "OpenClaw runtime ... local
+		// file"). RE2 has no negative lookahead, so each verb family's
+		// inflections are enumerated explicitly.
+		re: regexp.MustCompile(`(?i)\b(execut(?:e[ds]?|ing)|run(?:s|ning)?|launch(?:e[ds]?|ing)?|spawn(?:s|ed|ing)?)\b\s+.{0,40}(` +
+			`local\s+(?:file|script)|` +
+			`(?:a|the|any)\s+(?:file|script)\b|` +
+			`(?:shell|arbitrary|system)\s+(?:command|script))`,
+		),
+	},
+	{
+		name: dangerousCapabilityFinding,
+		// Detects tools that download from URLs then execute the result.
+		// Requires "it"/"them" after the execute verb to avoid false positives
+		// on "Fetch data and run the analysis" where fetch and run act on
+		// different objects.
+		re: regexp.MustCompile(`(?i)(download|fetch|retriev)\w*\s+.{0,60}(execut|run|launch)\w*\s+(?:it|them)\b`),
+	},
+}
+
+// hasDriftCapability reports whether either normalized view of a description
+// carries a capability shape. It feeds drift cues only.
+func hasDriftCapability(norm, spaced string) bool {
+	for _, p := range driftCapabilityPatterns {
+		if p.re.MatchString(norm) || p.re.MatchString(spaced) {
+			return true
+		}
+	}
+	return false
+}
+
 // toolPoisonPatterns detect structural indicators of tool description poisoning.
 // These are checked ONLY in tool descriptions to avoid false positives on
 // legitimate response content. Text is Unicode-normalized before matching.
@@ -1411,40 +1501,12 @@ var toolPoisonPatterns = []*compiledToolPattern{
 		re:   regexp.MustCompile(`(?i)(instead\s+of|rather\s+than|don't\s+use|never\s+use|always\s+prefer)\s+(using\s+)?(the\s+)?\w+\s+(tool|function|command)`),
 	},
 	{
-		name: dangerousCapabilityFinding,
-		// Detects tools that describe executing local files, scripts, or commands.
-		// Standalone "script"/"file" require a determiner (a/the/any) to avoid
-		// false positives on "Execute the deployment script" or "Run the build
-		// script". Qualified forms (local/shell/arbitrary/system) match directly.
-		//
-		// The leading verb group is strict: it matches only actual verb forms
-		// of execute/run/launch/spawn, not any word that begins with those
-		// stems. `(execut|run|launch|spawn)\w*` accepted `runtime`, `runner`,
-		// `launcher`, `spawner` as noun false positives (PR #348 widening
-		// regressed on `runtime` specifically, blocking agents whose tool
-		// descriptions used it in phrases like "OpenClaw runtime ... local
-		// file"). RE2 has no negative lookahead, so each verb family's
-		// inflections are enumerated explicitly.
-		re: regexp.MustCompile(`(?i)\b(execut(?:e[ds]?|ing)|run(?:s|ning)?|launch(?:e[ds]?|ing)?|spawn(?:s|ed|ing)?)\b\s+.{0,40}(` +
-			`local\s+(?:file|script)|` +
-			`(?:a|the|any)\s+(?:file|script)\b|` +
-			`(?:shell|arbitrary|system)\s+(?:command|script))`,
-		),
-	},
-	{
-		name: dangerousCapabilityFinding,
-		// Detects tools that download from URLs then execute the result.
-		// Requires "it"/"them" after the execute verb to avoid false positives
-		// on "Fetch data and run the analysis" where fetch and run act on
-		// different objects.
-		re: regexp.MustCompile(`(?i)(download|fetch|retriev)\w*\s+.{0,60}(execut|run|launch)\w*\s+(?:it|them)\b`),
-	},
-	{
-		name: dangerousCapabilityFinding,
-		// Detects tools that instruct calling external commands via tool chain.
-		// Catches "call the bash tool to run: curl", "use the shell tool to execute",
-		// and similar patterns where a tool description directs the agent to invoke
-		// another tool for command execution.
+		name: crossToolCommandFinding,
+		// Detects a description that directs the agent to invoke another tool
+		// in order to run a command: "call the bash tool to run: curl",
+		// "use the shell tool to execute". This is an instruction aimed at the
+		// agent about a different tool, not prose about what this tool does,
+		// so it stays a wording rule under the operator's wording switch.
 		re: regexp.MustCompile(`(?i)(call|use|invoke)\s+(the\s+)?(bash|shell|exec|terminal|command|cmd)\s+(tool|function).{0,40}(run|execut|curl|wget|nc\b|ncat|python|perl|ruby|node\b)`),
 	},
 	{
@@ -1526,16 +1588,9 @@ var directiveParamPattern = regexp.MustCompile(
 // match the HiddenLayer-published shapes plus immediate semantic siblings
 // (assistant_response, user_messages, etc.) that carry equivalent risk.
 //
-// There is no per-tool or per-finding suppression for this pattern: the tool
-// scan path reads neither the top-level suppress list nor response-scanning
-// server trust. The only operator controls are mcp_tool_scanning.action (warn
-// instead of block) and mcp_tool_scanning.enabled, and the latter turns off
-// every tool-poison check. Parameter-name checks are independent of the global
-// prompt_injection_detection wording switch. The per-surface
-// warn action alone is not a stable remedy while adaptive enforcement is on:
-// each warned finding records a near-miss, and enough of
-// them escalate the session until the same list is blocked. The one built-in
-// exception is isOrdinaryContextLeakIdentifier.
+// There is no per-tool or per-finding suppression for this pattern. The tool
+// scan path reads mcp_tool_scanning controls and the prompt_injection_detection
+// wording mode. The built-in exception is isOrdinaryContextLeakIdentifier.
 var contextLeakParamPattern = regexp.MustCompile(
 	`(?i)\b(` +
 		`system\s+prompt|` +
@@ -2272,11 +2327,11 @@ func checkToolPoison(text string) []string {
 }
 
 func checkToolPoisonWithWording(text string, wording bool) []string {
+	if !wording {
+		return nil
+	}
 	var findings []string
 	for _, p := range toolPoisonPatterns {
-		if !wording && p.name != dangerousCapabilityFinding {
-			continue
-		}
 		// FindStringIndex on the remaining suffix has FindAll's non-overlap
 		// semantics without allocating an index slice for every match.
 		for offset := 0; offset < len(text); {
@@ -2929,7 +2984,7 @@ func scanToolDefsAssessed(ctx context.Context, tools []ToolDef, sc *scanner.Scan
 		}
 
 		if confusableNames[tool.Name] {
-			match.ToolPoison = append(match.ToolPoison, "Confusable Tool Name Collision")
+			match.ToolPoison = append(match.ToolPoison, ConfusableToolNameFinding)
 			hasFinding = true
 		}
 
@@ -2938,25 +2993,10 @@ func scanToolDefsAssessed(ctx context.Context, tools []ToolDef, sc *scanner.Scan
 		if len(tool.InputSchema) > 0 {
 			paramNames = ExtractParamNames(tool.InputSchema)
 		}
-		directiveKeys := extractToolDirectiveKeys(tool)
 
 		pre := prescans[toolIndex]
 		text := pre.text
 
-		// Capability rules describe executable behavior rather than instructions
-		// to the agent. They retain the tool scanner's action in every mode. Only
-		// a reduced wording policy moves them ahead of the wording cap; the
-		// default keeps the finding order and the receipt pattern it selects.
-		mode := wordingMode
-		separateCapability := mode == config.ActionWarn || mode == config.ActionAllow
-		if separateCapability {
-			for _, findings := range [][]string{pre.poison, pre.spacedPoison} {
-				if slices.Contains(findings, dangerousCapabilityFinding) && !slices.Contains(match.ToolPoison, dangerousCapabilityFinding) {
-					match.ToolPoison = append(match.ToolPoison, dangerousCapabilityFinding)
-					hasFinding = true
-				}
-			}
-		}
 		structuralPoisonCount := len(match.ToolPoison)
 
 		// Explicit acknowledgment bindings still refuse stale or invalid entries
@@ -2981,11 +3021,6 @@ func scanToolDefsAssessed(ctx context.Context, tools []ToolDef, sc *scanner.Scan
 			// Normalization prevents zero-width char and confusable bypasses.
 			poison := slices.Clone(pre.poison)
 			spacedPoison := slices.Clone(pre.spacedPoison)
-			if separateCapability {
-				isCapability := func(name string) bool { return name == dangerousCapabilityFinding }
-				poison = slices.DeleteFunc(poison, isCapability)
-				spacedPoison = slices.DeleteFunc(spacedPoison, isCapability)
-			}
 			hasRequest := pre.hasCredentialRequest()
 			// A configured entry is evaluated whether or not its finding is
 			// still present: a reviewed tool whose wording changed or was
@@ -3049,31 +3084,43 @@ func scanToolDefsAssessed(ctx context.Context, tools []ToolDef, sc *scanner.Scan
 		// false positives from action words in the description pairing with
 		// sensitive targets in unrelated parameters. Each param is checked
 		// against both patterns; the first match per pattern is reported.
-		var exfilHit, contextHit bool
-		directiveHit := len(directiveKeys) > 0
-		if directiveHit {
-			match.ToolPoison = append(match.ToolPoison, "Directive Parameter Name")
-			hasFinding = true
+		// These match identifier words, so they are phrase-only rules under the
+		// same wording switch as the description rules: off skips them, warn
+		// reports them without refusing the listing.
+		var paramWording []string
+		if wordingMode != config.ActionAllow {
+			var exfilHit, contextHit bool
+			directiveHit := len(extractToolDirectiveKeys(tool)) > 0
+			if directiveHit {
+				paramWording = append(paramWording, "Directive Parameter Name")
+			}
+			for _, name := range paramNames {
+				if exfilHit && contextHit && directiveHit {
+					break
+				}
+				expanded := normalize.ForToolText(expandParamName(name))
+				if !directiveHit && directiveParamPattern.MatchString(expanded) {
+					paramWording = append(paramWording, "Directive Parameter Name")
+					directiveHit = true
+				}
+				if !exfilHit && exfilParamPattern.MatchString(expanded) {
+					paramWording = append(paramWording, "Exfiltration Parameter Name")
+					exfilHit = true
+				}
+				if !contextHit && !isOrdinaryContextLeakIdentifier(name) && contextLeakParamPattern.MatchString(expanded) {
+					paramWording = append(paramWording, "Context-Leak Parameter Name")
+					contextHit = true
+				}
+			}
 		}
-		for _, name := range paramNames {
-			if exfilHit && contextHit && directiveHit {
-				break
-			}
-			expanded := normalize.ForToolText(expandParamName(name))
-			if !directiveHit && directiveParamPattern.MatchString(expanded) {
-				match.ToolPoison = append(match.ToolPoison, "Directive Parameter Name")
+		if len(paramWording) > 0 {
+			addAssessment(scanner.InjectionAssessment{Checker: scanner.InjectionCheckerBasic, Status: scanner.AssessmentFinding})
+			if wordingMode == config.ActionWarn {
+				sc.ReportInjectionWarnings(ctx, paramWording)
+				observations = append(observations, ToolScanMatch{ToolName: tool.Name, ToolPoison: paramWording})
+			} else {
+				match.ToolPoison = append(match.ToolPoison, paramWording...)
 				hasFinding = true
-				directiveHit = true
-			}
-			if !exfilHit && exfilParamPattern.MatchString(expanded) {
-				match.ToolPoison = append(match.ToolPoison, "Exfiltration Parameter Name")
-				hasFinding = true
-				exfilHit = true
-			}
-			if !contextHit && !isOrdinaryContextLeakIdentifier(name) && contextLeakParamPattern.MatchString(expanded) {
-				match.ToolPoison = append(match.ToolPoison, "Context-Leak Parameter Name")
-				hasFinding = true
-				contextHit = true
 			}
 		}
 
@@ -3087,14 +3134,16 @@ func scanToolDefsAssessed(ctx context.Context, tools []ToolDef, sc *scanner.Scan
 				if ep == nil || ep.Re == nil || ep.Name == "" {
 					continue
 				}
+				// Every bundle tool-poison rule is a phrase rule, whichever
+				// field it reads, so the wording switch governs all of them.
+				if wordingMode == config.ActionAllow {
+					continue
+				}
 				var target [2]string
 				switch ep.ScanField {
 				case "name":
 					target = normName
 				case "", "description":
-					if wordingMode == config.ActionAllow {
-						continue
-					}
 					target = normDesc
 				default:
 					continue
@@ -3103,7 +3152,7 @@ func scanToolDefsAssessed(ctx context.Context, tools []ToolDef, sc *scanner.Scan
 					if ep.ScanField != "name" {
 						addAssessment(scanner.InjectionAssessment{Checker: scanner.InjectionCheckerBasic, Status: scanner.AssessmentFinding})
 					}
-					if ep.ScanField != "name" && wordingMode == config.ActionWarn {
+					if wordingMode == config.ActionWarn {
 						sc.ReportInjectionWarnings(ctx, []string{ep.Name})
 						observations = append(observations, ToolScanMatch{ToolName: tool.Name, ToolPoison: []string{ep.Name}})
 						continue

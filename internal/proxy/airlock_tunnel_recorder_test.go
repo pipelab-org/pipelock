@@ -158,7 +158,7 @@ func TestAirlockTunnelRetainsFindingRecorder(t *testing.T) {
 	}
 }
 
-func TestAirlockForwardStripRetainsAdmittedRecorder(t *testing.T) {
+func TestAirlockForwardWordingStripDoesNotQuarantine(t *testing.T) {
 	cfg := airlockAdmissionConfig(t, config.AirlockTierDrain)
 	cfg.ResponseScanning.Enabled = true
 	cfg.ResponseScanning.Action = config.ActionStrip
@@ -182,8 +182,9 @@ func TestAirlockForwardStripRetainsAdmittedRecorder(t *testing.T) {
 	if w.Code != http.StatusOK || strings.Contains(w.Body.String(), airlockResponseMarker) || !strings.Contains(w.Body.String(), "ordinary text") {
 		t.Fatalf("strip control: status=%d body=%s", w.Code, w.Body.String())
 	}
-	if got := airlockTierForScope(original, adaptiveScopeForHost(upstream.Hostname())); got != config.AirlockTierDrain {
-		t.Fatalf("admitted recorder lost response strip: tier=%q", got)
+	// The strip is enforced but wording in upstream text is never scored.
+	if got := airlockTierForScope(original, adaptiveScopeForHost(upstream.Hostname())); got != config.AirlockTierNone {
+		t.Fatalf("response wording strip quarantined the origin: tier=%q", got)
 	}
 }
 

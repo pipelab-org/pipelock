@@ -6,6 +6,7 @@ package config
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -109,5 +110,21 @@ func TestCardBareActionPresets(t *testing.T) {
 		if cfg.DLP.CardBareAction != ActionBlock {
 			t.Fatalf("%s changed card default", name)
 		}
+	}
+}
+
+// A bare digit run that passes the card checksum is a possible card number, not
+// a confirmed one. The reload warning says so instead of calling it a card.
+func TestCardBareActionReloadWarningSaysPossibleCardNumber(t *testing.T) {
+	oldCfg, newCfg := Defaults(), Defaults()
+	newCfg.DLP.CardBareAction = ActionWarn
+	var message string
+	for _, w := range ValidateReload(oldCfg, newCfg) {
+		if w.Field == "dlp.card_bare_action" {
+			message = w.Message
+		}
+	}
+	if !strings.Contains(message, "possible card numbers") || !strings.Contains(message, "block to warn") {
+		t.Fatalf("reload warning wording = %q", message)
 	}
 }

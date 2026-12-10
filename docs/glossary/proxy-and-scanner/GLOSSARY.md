@@ -37,12 +37,28 @@ An attempt to cause a service to request a destination the requester should not 
 _Avoid_: every private upstream, ordinary browsing
 
 **Prompt Injection**:
-Untrusted content that attempts to redirect an agent's instructions or behavior.
-_Avoid_: authorized user instruction, proof of agent compliance
+An attack in which untrusted content attempts to redirect an agent's instructions or behavior. It names the threat itself, not a pattern match or heuristic alert.
+_Avoid_: prompt-injection wording check, wording match, authorized user instruction, proof of agent compliance
+
+**Prompt-Injection Wording Check**:
+A heuristic text check that looks for phrasing associated with **Prompt Injection** in inspected content. A match proves only that the configured wording appeared in the text, not that the content is an attack or that the agent will obey it.
+_Avoid_: prompt injection (when referring to the check or its alert), guaranteed injection detection, proven attack
+
+**Phrase-Only Signal**:
+A finding produced solely by matching words or text patterns without independent structural, cryptographic, or policy proof. A **Phrase-Only Signal** is suspicion rather than a verified security fact and must not restrict unrelated later actions on its own.
+_Avoid_: confirmed attack, tampering proof, tool poisoning proof
 
 **Redaction**:
 The replacement of sensitive material in supported content with a placeholder.
 _Avoid_: blocking, detection alone
+
+**Possible Card Number**:
+A digit sequence that matches payment-card length and checksum rules without surrounding context proving it is a real payment card. It reports a plausible card-like pattern rather than a confirmed credential or cardholder record.
+_Avoid_: confirmed credit card, stolen card, verified PAN (for bare digit-only matches)
+
+**Looks-Random (Entropy) Suspicion**:
+A statistical heuristic flagging a high-entropy string whose character distribution resembles a generated secret or opaque payload. It proves only that the characters appear statistically random, not that the value is a credential or sensitive data.
+_Avoid_: confirmed secret, proven credential leak, high-entropy secret
 
 **Canary Token**:
 A deliberately placed value whose appearance in observed traffic signals possible exposure.

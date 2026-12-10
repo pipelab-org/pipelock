@@ -368,6 +368,9 @@ func buildMCPExplainReportWithA2AContext(cfg *config.Config, cfgLabel, serverNam
 		}
 	} else {
 		verdict = mcp.ScanResponseDispatch(line, sc, cfg.MCPToolScanning.Enabled, scanOpts)
+		if cfg.MCPToolScanning.Enabled && responseIsToolsList(line) {
+			report.Notes = append(report.Notes, "This is a tools/list response. The runtime tool scanner checks tool definitions (mcp_tool_scanning), which this one-shot explanation does not run, so a clean result covers only the other response fields. Tool description, parameter-name and tool-name wording rules follow prompt_injection_detection.")
+		}
 		report.Notes = append(report.Notes, "A2A request context was not supplied; generic MCP response scanning was used, so this result does not evaluate A2A-specific response or Agent Card signature policy.")
 	}
 
@@ -392,7 +395,7 @@ func buildMCPExplainReportWithA2AContext(cfg *config.Config, cfgLabel, serverNam
 			report.Notes = append(report.Notes, explainWordingTaintWarning)
 		}
 	}
-	report.Patterns = dedupeMCPResponsePatternNames(verdict.Matches, verdict.DLPMatches)
+	report.Patterns = dedupeMCPResponsePatternNames(verdict.Matches, verdict.DLPMatches, verdict.ToolFindings)
 	if views := scanner.TextDLPMatchViews(verdict.DLPMatches); len(views) > 0 {
 		report.Notes = append(report.Notes, "DLP match views: "+strings.Join(views, ", ")+".")
 	}
@@ -411,7 +414,7 @@ func buildMCPExplainReportWithA2AContext(cfg *config.Config, cfgLabel, serverNam
 		report.Remediation = mcpExplainRemediationFor(report.Patterns, serverName)
 		for _, pattern := range report.Patterns {
 			if config.IsCoreResponsePatternName(pattern) {
-				report.Notes = append(report.Notes, "core response floor finding "+pattern+" cannot be suppressed; fix the pattern precision in a release.")
+				report.Notes = append(report.Notes, "core response floor finding "+pattern+" cannot be suppressed through response_scanning. To stop phrase matches from refusing responses, set prompt_injection_detection.action: warn (or enabled: false); otherwise the pattern precision needs a fix in a release.")
 			}
 		}
 	}
@@ -445,8 +448,20 @@ func effectiveMCPExplainAction(verdict jsonrpc.ScanVerdict) string {
 
 // dedupeMCPResponsePatternNames returns the unique blocking response and DLP
 // pattern names in sorted order.
-func dedupeMCPResponsePatternNames(responseMatches []scanner.ResponseMatch, dlpMatches []scanner.TextDLPMatch) []string {
+func dedupeMCPResponsePatternNames(responseMatches []scanner.ResponseMatch, dlpMatches []scanner.TextDLPMatch, toolFindings []jsonrpc.ToolFinding) []string {
 	seen := make(map[string]struct{}, len(responseMatches)+len(dlpMatches))
+	for _, finding := range toolFindings {
+		for _, m := range finding.Matches {
+			if m.PatternName != "" {
+				seen[m.PatternName] = struct{}{}
+			}
+		}
+		for _, name := range finding.ToolPoison {
+			if name != "" {
+				seen[name] = struct{}{}
+			}
+		}
+	}
 	for _, m := range responseMatches {
 		if m.PatternName != "" {
 			seen[m.PatternName] = struct{}{}
@@ -580,4 +595,19 @@ func firstInspectionLimitPattern(matches []scanner.TextDLPMatch) string {
 		}
 	}
 	return ""
+}
+
+// responseIsToolsList reports whether a JSON-RPC response carries a result.tools
+// array, the shape the runtime hands to the dedicated tool scanner.
+func responseIsToolsList(line []byte) bool {
+	var response struct {
+		Result struct {
+			Tools json.RawMessage `json:"tools"`
+		} `json:"result"`
+	}
+	if err := json.Unmarshal(line, &response); err != nil {
+		return false
+	}
+	trimmed := bytes.TrimSpace(response.Result.Tools)
+	return len(trimmed) > 0 && trimmed[0] == '['
 }

@@ -564,6 +564,31 @@ func TestOperatorHintForResultResolvesAuditReasons(t *testing.T) {
 	}
 }
 
+func TestA2ASSEStreamRemediationFollowsFinding(t *testing.T) {
+	for _, reason := range []string{
+		"a2a stream finding: a2a: DLP: test-pattern",
+		"a2a stream finding: a2a: 1 URL/SSRF finding(s); DLP: test-pattern",
+		"a2a stream finding: a2a: 1 URL/SSRF finding(s); injection: wording-rule; DLP: test-pattern",
+		"response stream stopped: a2a stream finding: a2a: DLP: test-pattern",
+		"a2a stream finding: dlp (action=warn): test-pattern",
+		"a2a stream finding: dlp in sse metadata: test-pattern",
+		"a2a stream finding: informational JSON card run (action=warn)",
+		"a2a stream finding: cross-event dlp detected: test-pattern",
+	} {
+		t.Run(reason, func(t *testing.T) {
+			for _, label := range []string{AuditSSEStream, AuditResponseScan} {
+				if got := OperatorHintForResult(label, reason); got != sseStreamDLPOperatorKnob {
+					t.Fatalf("%s: want inbound DLP guidance, got %q", label, got)
+				}
+			}
+		})
+	}
+	wording := OperatorHintForResult(AuditSSEStream, "a2a stream finding: injection in sse metadata: test-pattern")
+	if wording == sseStreamDLPOperatorKnob || !strings.Contains(wording, "prompt_injection_detection") {
+		t.Fatalf("want wording guidance, got %q", wording)
+	}
+}
+
 func TestRemediationHintsDoNotRecommendInertKnobs(t *testing.T) {
 	t.Run("request body prompt injection omits response exemptions", func(t *testing.T) {
 		hint := OperatorHintForResult(AuditBodyPromptInjection, "request body contains prompt injection")

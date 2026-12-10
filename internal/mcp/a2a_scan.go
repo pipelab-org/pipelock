@@ -915,7 +915,14 @@ type AgentCardScanResult struct {
 	// changed, which observability records), but the change did not enforce.
 	// Distinguishes an adopted change from a blocked one for downstream audit.
 	DriftAdopted bool
-	FirstSeen    bool
+	// DriftRejected is true when the drift evaluation itself refused the change:
+	// an endpoint or structural change, or a descriptive change that introduced
+	// a cue class. It is NOT the negation of DriftAdopted: an acceptable
+	// descriptive change that field scanning or signature verification then
+	// rejected has DriftAdopted false (nothing was adopted) but DriftRejected
+	// false (the drift evaluation had no objection).
+	DriftRejected bool
+	FirstSeen     bool
 	// BaselineCapacityExceeded reports that this card could not be safely
 	// verified without replacing a different trusted baseline.
 	BaselineCapacityExceeded bool
@@ -923,10 +930,24 @@ type AgentCardScanResult struct {
 
 	// SignatureVerified is true when the card carried a signature that verified
 	// against a trusted key scoped to the card's origin. SignatureKeyID is the
-	// verifying key_id, for the positive attestation receipt. A signature that
-	// failed to verify is reported via Clean=false + Reason, not these fields.
+	// verifying key_id, for the positive attestation receipt. SignatureFailed is
+	// true when signature verification failed or an unsigned card was rejected
+	// under require_signed_agent_cards.
 	SignatureVerified bool
+	SignatureFailed   bool
 	SignatureKeyID    string
+}
+
+// HasCardIntegrityFinding reports whether the Agent Card failed a card-level
+// integrity check (verified drift, baseline capacity exhaustion, or signature
+// verification), independent of any field-level content matches. A descriptive
+// change the drift evaluation accepted is not an integrity failure even when a
+// field-level match rejected the card and so kept it from being adopted.
+func (r AgentCardScanResult) HasCardIntegrityFinding() bool {
+	return r.DriftRejected ||
+		r.BaselineCapacityExceeded ||
+		r.SignatureFailed ||
+		(!r.Clean && r.Findings.Clean)
 }
 
 // ScanAgentCard parses and scans an Agent Card response for skill poisoning
@@ -1077,6 +1098,7 @@ func scanAgentCard(ctx context.Context, body []byte, sc *scanner.Scanner, baseli
 			result.Reason = "a2a: Agent Card baseline capacity exhausted; card cannot be safely verified"
 		}
 		if outcome.block {
+			result.DriftRejected = true
 			result.Clean = false
 			if result.Action == "" {
 				result.Action = cfg.Action
@@ -1130,6 +1152,7 @@ func applyFreshDriftOutcome(result *AgentCardScanResult, fresh cardDriftOutcome,
 	result.DriftAdopted = fresh.adopted
 	result.FirstSeen = fresh.firstSeen
 	result.BaselineCapacityExceeded = fresh.capacityExceeded
+	result.DriftRejected = fresh.block
 	if !fresh.block && !fresh.capacityExceeded {
 		return
 	}
@@ -1170,6 +1193,7 @@ func applyCardSignatureVerification(result *AgentCardScanResult, sig CardSignatu
 		result.SignatureKeyID = sig.KeyID
 	case SigOutcomeFailed:
 		result.Clean = false
+		result.SignatureFailed = true
 		if result.Action == "" {
 			result.Action = cfg.Action
 		}
@@ -1179,6 +1203,7 @@ func applyCardSignatureVerification(result *AgentCardScanResult, sig CardSignatu
 	case SigOutcomeUnsigned:
 		if cfg.RequireSignedAgentCards {
 			result.Clean = false
+			result.SignatureFailed = true
 			if result.Action == "" {
 				result.Action = cfg.Action
 			}
