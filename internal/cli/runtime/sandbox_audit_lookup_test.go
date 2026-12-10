@@ -21,12 +21,20 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/sandbox"
 )
 
+// refusalResult is the part of a refused response the tests read. The body is
+// closed inside the launch stub, so nothing is left open here.
+type refusalResult struct {
+	StatusCode int
+	Header     http.Header
+}
+
 // sandboxRefusal runs the sandbox command against config, sends one request that
 // the proxy must refuse through the handler the sandbox would serve, and returns
 // that response and the command's stderr. The launch itself is stubbed.
-func sandboxRefusal(t *testing.T, configYAML string) (*http.Response, string) {
+func sandboxRefusal(t *testing.T, configYAML string) (refusalResult, string) {
 	t.Helper()
-	var resp *http.Response
+	var result refusalResult
+	launched := false
 	var stderr bytes.Buffer
 	cmd := sandboxCmd(func(launch sandbox.StandaloneLaunchConfig) error {
 		server, client := net.Pipe()
@@ -36,10 +44,15 @@ func sandboxRefusal(t *testing.T, configYAML string) (*http.Response, string) {
 		if _, err := fmt.Fprintf(client, "GET http://api.vendor.example/x?token=%s HTTP/1.1\r\nHost: api.vendor.example\r\nConnection: close\r\n\r\n", key); err != nil {
 			return err
 		}
-		var err error
-		resp, err = http.ReadResponse(bufio.NewReader(client), nil)
+		resp, err := http.ReadResponse(bufio.NewReader(client), nil)
 		_ = client.Close()
-		return err
+		if err != nil {
+			return err
+		}
+		_ = resp.Body.Close()
+		result = refusalResult{StatusCode: resp.StatusCode, Header: resp.Header}
+		launched = true
+		return nil
 	})
 	cmd.SetOut(&stderr)
 	cmd.SetErr(&stderr)
@@ -47,11 +60,10 @@ func sandboxRefusal(t *testing.T, configYAML string) (*http.Response, string) {
 	if err := cmd.ExecuteContext(t.Context()); err != nil {
 		t.Fatalf("sandbox: %v\n%s", err, stderr.String())
 	}
-	if resp == nil {
+	if !launched {
 		t.Fatal("the launch stub never ran")
 	}
-	t.Cleanup(func() { _ = resp.Body.Close() })
-	return resp, stderr.String()
+	return result, stderr.String()
 }
 
 // With an audit file configured the sandbox records the refusal under the
@@ -183,7 +195,7 @@ func TestLookupHintStripperRemovesOperatorOnEveryWritePath(t *testing.T) {
 				w.Header().Set(blockreason.HeaderOperator, "pipelock explain event req-1")
 				w.Header().Set(blockreason.HeaderRequestID, "req-1")
 				tc.write(w)
-			})).ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/", nil))
+			})).ServeHTTP(rec, httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/", nil))
 			if got := rec.Result().Header.Get(blockreason.HeaderOperator); got != "" {
 				t.Errorf("operator header survived: %q", got)
 			}
