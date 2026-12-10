@@ -189,9 +189,31 @@ func TestInterceptTaintBodiedExtensionMethodsAndTrailers(t *testing.T) {
 	})
 
 	t.Run("get_zero_length_with_trailer", func(t *testing.T) {
-		// Strict holds the trailer-carrying GET like a publish; balanced lets
+		// With body scanning on, a declared trailer on an empty body is refused
+		// as incomplete inspection under every profile. With scanning off,
+		// strict holds the trailer-carrying GET like a publish and balanced lets
 		// it through with an unknown effect.
 		for _, policy := range []string{config.ModeStrict, config.ModeBalanced} {
+			t.Run(policy+"/scanning_on", func(t *testing.T) {
+				p, _, rec, target, ic := newTaintInterceptFixture(t, func(cfg *config.Config) {
+					cfg.RequestBodyScanning.Enabled = true
+					cfg.RequestBodyScanning.Action = config.ActionBlock
+					cfg.Taint.Policy = policy
+				})
+				observeHTTPResponseTaint(rec, p.CurrentConfig(), target, "text/plain", "forward_response", false)
+				var upstreamCalls int
+				handler := newInterceptHandler(ic, roundTripperFunc(func(r *http.Request) (*http.Response, error) {
+					upstreamCalls++
+					return &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": {"text/plain"}}, Body: io.NopCloser(strings.NewReader("ok")), Request: r}, nil
+				}))
+				req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, target, http.NoBody)
+				req.Trailer = http.Header{"X-Exfil": {"secret"}}
+				w := httptest.NewRecorder()
+				handler.ServeHTTP(w, req)
+				if w.Code == http.StatusOK || upstreamCalls != 0 {
+					t.Fatalf("trailer GET with body scanning status=%d calls=%d body=%s, want refused without upstream", w.Code, upstreamCalls, w.Body)
+				}
+			})
 			t.Run(policy, func(t *testing.T) {
 				p, _, rec, target, ic := newTaintInterceptFixture(t, func(cfg *config.Config) {
 					cfg.RequestBodyScanning.Enabled = false

@@ -1852,7 +1852,9 @@ func (p *Proxy) handleForwardHTTP(w http.ResponseWriter, r *http.Request) {
 		forwardInspected = inspected
 		forwardDecoded = decoded
 	}
-	if cfg.RequestBodyScanning.Enabled && r.Body != nil && r.Body != http.NoBody {
+	// A declared trailer is request content even when the body is empty;
+	// scan it so the trailer refusal applies, as on the reverse path.
+	if cfg.RequestBodyScanning.Enabled && r.Body != nil && (r.Body != http.NoBody || len(r.Trailer) > 0) {
 		bodyReq := BodyScanRequest{
 			AuditMode:        !cfg.EnforceEnabled(),
 			Body:             r.Body,

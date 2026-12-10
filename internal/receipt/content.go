@@ -80,7 +80,7 @@ var actionReceiptEnums = map[string][]string{
 		"protected_write_after_untrusted_external_exposure", "elevated_write_after_untrusted_external_exposure",
 		"mutating_exec_after_untrusted_external_exposure", "secret_use_after_untrusted_external_exposure",
 		"external_publish_after_untrusted_external_exposure", "mutating_network_after_untrusted_external_exposure",
-		"no_taint_escalation_required",
+		"no_taint_escalation_required", "http_effect_unknown_after_untrusted_exposure",
 	},
 	// The request method comes from the client; only the standard methods
 	// are a known vocabulary.

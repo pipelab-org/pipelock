@@ -9,17 +9,21 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/luckyPipewrench/pipelock/internal/audit"
 	"github.com/luckyPipewrench/pipelock/internal/config"
 	"github.com/luckyPipewrench/pipelock/internal/envelope"
 	"github.com/luckyPipewrench/pipelock/internal/killswitch"
 	"github.com/luckyPipewrench/pipelock/internal/mcp/tools"
+	"github.com/luckyPipewrench/pipelock/internal/metrics"
 	"github.com/luckyPipewrench/pipelock/internal/receipt"
+	"github.com/luckyPipewrench/pipelock/internal/scanner"
 	"github.com/luckyPipewrench/pipelock/internal/session"
 )
 
@@ -361,6 +365,7 @@ func TestTaintEffectUnknownTrailersFollowBodyScanning(t *testing.T) {
 		})
 	}
 }
+
 func TestHTTPEffectUnknownAfterUntrustedScope(t *testing.T) {
 	balanced := config.Defaults()
 	balanced.Taint.Enabled = true
@@ -442,4 +447,40 @@ func TestHTTPEffectUnknownAfterUntrustedScope(t *testing.T) {
 			t.Fatalf("redirected POST reason=%q", got.Result.Reason)
 		}
 	})
+}
+
+// A declared trailer on an empty forward-proxy body is still request content.
+// With body scanning on it is refused before any upstream call, under every
+// taint profile, matching the intercept and reverse paths.
+func TestForwardTrailerOnEmptyBodyScanned(t *testing.T) {
+	for _, policy := range []string{config.ModeStrict, config.ModeBalanced} {
+		t.Run(policy, func(t *testing.T) {
+			cfg := config.Defaults()
+			cfg.Internal = nil
+			cfg.DLP.ScanEnv = false
+			cfg.Taint.Enabled = true
+			cfg.Taint.Policy = policy
+			cfg.RequestBodyScanning.Enabled = true
+			cfg.RequestBodyScanning.Action = config.ActionBlock
+			s := scanner.MustNew(cfg)
+			t.Cleanup(s.Close)
+			p, err := New(cfg, audit.NewNop(), s, metrics.New())
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(p.Close)
+			var forwarded int
+			p.client = &http.Client{Transport: forwardBoundaryRoundTripper(func(r *http.Request) (*http.Response, error) {
+				forwarded++
+				return &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": {"text/plain"}}, Body: io.NopCloser(strings.NewReader("ok")), Request: r}, nil
+			})}
+			r := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "http://api.vendor.example/search", http.NoBody)
+			r.Trailer = http.Header{"X-Checksum": {"fixture"}}
+			w := httptest.NewRecorder()
+			p.handleForwardHTTP(w, r)
+			if w.Code == http.StatusOK || forwarded != 0 {
+				t.Fatalf("trailer on empty body: status=%d forwarded=%d body=%s", w.Code, forwarded, w.Body)
+			}
+		})
+	}
 }
