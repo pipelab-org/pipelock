@@ -106,6 +106,9 @@ func observeMCPResponseFindings(opts MCPProxyOpts, kinds []session.HostileFindin
 		return
 	}
 	observation := session.ClassifyMCPResponseFindings(mcpTaintSourceKind, opts.mcpResponseTaintExternal(), kinds)
+	if taintCfg.BalancedTaintPolicy() {
+		observation = observation.WithContentFindingsAsWarnings()
+	}
 	observation.MaxSources = taintCfg.RecentSources
 	rs.ObserveRisk(observation)
 }

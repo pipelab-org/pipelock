@@ -542,7 +542,7 @@ func TestInterceptTaint_BodyConstrainedOverridesAndHostileImmunity(t *testing.T)
 								cfg.RequestBodyScanning.Enabled = bodyScanEnabled
 								cfg.RequestBodyScanning.MaxBodyBytes = 64 * 1024
 								cfg.Taint.Enabled = true
-								cfg.Taint.Policy = config.ModeBalanced
+								cfg.Taint.Policy = config.ModeStrict
 								cfg.Taint.TrustOverrides = overrides
 							})
 							receipts := newReceiptProxyHelperWithMetrics(t, p.metrics)
@@ -600,7 +600,7 @@ func TestInterceptTaint_BodyConstrainedOverride_OversizedAndDLPStillEnforce(t *t
 			cfg.RequestBodyScanning.Enabled = false
 			cfg.RequestBodyScanning.MaxBodyBytes = 64
 			cfg.Taint.Enabled = true
-			cfg.Taint.Policy = config.ModeBalanced
+			cfg.Taint.Policy = config.ModeStrict
 			cfg.Taint.TrustOverrides = []config.TaintTrustOverride{{
 				Scope:       "action",
 				ActionMatch: "publish:post:https://slack.com/api/chat.postMessage",
@@ -633,7 +633,7 @@ func TestInterceptTaint_BodyConstrainedOverride_OversizedAndDLPStillEnforce(t *t
 			cfg.RequestBodyScanning.Enabled = true
 			cfg.RequestBodyScanning.Action = config.ActionBlock
 			cfg.Taint.Enabled = true
-			cfg.Taint.Policy = config.ModeBalanced
+			cfg.Taint.Policy = config.ModeStrict
 			cfg.Taint.TrustOverrides = []config.TaintTrustOverride{{
 				Scope:       "action",
 				ActionMatch: "publish:post:https://slack.com/api/chat.postMessage",
@@ -679,7 +679,7 @@ func TestForwardTaint_BodyConstrainedOverridesParity(t *testing.T) {
 				cfg.RequestBodyScanning.Enabled = bodyScanEnabled
 				cfg.RequestBodyScanning.MaxBodyBytes = 64 * 1024
 				cfg.Taint.Enabled = true
-				cfg.Taint.Policy = config.ModeBalanced
+				cfg.Taint.Policy = config.ModeStrict
 				cfg.DNS.HostOverrides = map[string][]string{
 					"api.vendor.example":  {"127.0.0.1"},
 					"chat.vendor.example": {"127.0.0.1"},
@@ -798,7 +798,7 @@ func TestPreSendRecheck_BodyConstrainedOverrides(t *testing.T) {
 	future := time.Now().UTC().Add(time.Hour)
 	cfg := config.Defaults()
 	cfg.Taint.Enabled = true
-	cfg.Taint.Policy = config.ModeBalanced
+	cfg.Taint.Policy = config.ModeStrict
 	cfg.Taint.TrustOverrides = []config.TaintTrustOverride{
 		{
 			Scope:       "action",
@@ -855,7 +855,7 @@ func TestPreSendRecheck_BodyConstrainedOverrides(t *testing.T) {
 	}
 
 	// Hostile exposure after admission refuses even the read-only GraphQL query.
-	observeHTTPResponseFindings(sess, cfg, "https://untrusted.vendor.example/page", "text/html", "http_response", []session.HostileFindingKind{session.FindingDLP})
+	observeHTTPResponseFindings(sess, cfg, "https://untrusted.vendor.example/page", "text/html", "http_response", []session.HostileFindingKind{session.FindingInspectionIncomplete})
 	if _, reason := forwardPreSendTaintRecheck(cfg, sess, queryReq, queryBody, &forwardTaskAction{}, taintAdmission{decision: cleanAdmitted}); reason != session.TaskApprovalStale {
 		t.Fatalf("forward recheck hostile query: reason=%q, want %q", reason, session.TaskApprovalStale)
 	}
@@ -869,7 +869,7 @@ func TestTaintTrustOverride_BodyConstrainedExplicitDefaultPorts(t *testing.T) {
 	future := time.Now().UTC().Add(time.Hour)
 	cfg := config.Defaults()
 	cfg.Taint.Enabled = true
-	cfg.Taint.Policy = config.ModeBalanced
+	cfg.Taint.Policy = config.ModeStrict
 	cfg.Taint.TrustOverrides = []config.TaintTrustOverride{
 		{
 			Scope:       "action",
@@ -1099,7 +1099,7 @@ func TestTaintTrustOverride_BodyConstrainedExplicitDefaultPorts(t *testing.T) {
 		c.ForwardProxy.Enabled = true
 		c.RequestBodyScanning.Enabled = false
 		c.Taint.Enabled = true
-		c.Taint.Policy = config.ModeBalanced
+		c.Taint.Policy = config.ModeStrict
 		c.Taint.TrustOverrides = []config.TaintTrustOverride{
 			{
 				Scope:       "action",
@@ -1163,7 +1163,7 @@ func TestTaintTrustOverride_BufferBodyPartialReadFailure(t *testing.T) {
 	future := time.Now().UTC().Add(time.Hour)
 	cfg := config.Defaults()
 	cfg.Taint.Enabled = true
-	cfg.Taint.Policy = config.ModeBalanced
+	cfg.Taint.Policy = config.ModeStrict
 	cfg.Taint.TrustOverrides = []config.TaintTrustOverride{
 		{
 			Scope:       "action",
@@ -1278,7 +1278,7 @@ func TestTaintTrustOverride_NamedAgentReleaseRecheckIsolation(t *testing.T) {
 	globalCfg := config.Defaults()
 	globalCfg.ForwardProxy.Enabled = true
 	globalCfg.Taint.Enabled = true
-	globalCfg.Taint.Policy = config.ModeBalanced
+	globalCfg.Taint.Policy = config.ModeStrict
 	globalCfg.Taint.TrustOverrides = queryOverride
 	globalCfg.DNS.HostOverrides = map[string][]string{"api.vendor.example": {"127.0.0.1"}}
 	globalCfg.SSRF.IPAllowlist = []string{"127.0.0.0/8"}
@@ -1361,16 +1361,16 @@ func TestTaintTrustOverride_NamedAgentReleaseRecheckIsolation(t *testing.T) {
 	}
 
 	// Intercept recheck: named profile starts permissive with no body overrides
-	// (and global also has no body overrides), then reloads to balanced with its
+	// (and global also has no body overrides), then reloads to strict with its
 	// first profile-local body override for another endpoint. Release recheck
 	// must inspect the live named profile, refresh, and refuse the untrusted publish.
 	globalNoOverrides := globalCfg.Clone()
 	globalNoOverrides.Taint.TrustOverrides = nil
 	migratingPermissive := globalNoOverrides.Clone()
 	migratingPermissive.Taint.Policy = config.ModePermissive
-	migratingBalanced := globalNoOverrides.Clone()
-	migratingBalanced.Taint.Policy = config.ModeBalanced
-	migratingBalanced.Taint.TrustOverrides = []config.TaintTrustOverride{
+	migratingStrict := globalNoOverrides.Clone()
+	migratingStrict.Taint.Policy = config.ModeStrict
+	migratingStrict.Taint.TrustOverrides = []config.TaintTrustOverride{
 		{
 			Scope:       "action",
 			ActionMatch: "publish:post:https://other.vendor.example/api/graphql",
@@ -1404,7 +1404,7 @@ func TestTaintTrustOverride_NamedAgentReleaseRecheckIsolation(t *testing.T) {
 	pMig.editionPtr.Store(&editionSnapshot{Edition: &namedProfileTestEdition{
 		fallback: &edition.ResolvedAgent{Name: edition.ProfileDefault, Config: globalNoOverrides, Budget: edition.NoopBudget},
 		profiles: map[string]*edition.ResolvedAgent{
-			"migrating": {Name: "migrating", Config: migratingBalanced, Budget: edition.NoopBudget},
+			"migrating": {Name: "migrating", Config: migratingStrict, Budget: edition.NoopBudget},
 		},
 	}})
 	if reason := recheckInterceptTaint(icMig, makeQueryReq(), queryPayload); reason != "external_publish_after_untrusted_external_exposure" {
@@ -1462,7 +1462,7 @@ func TestTaintTrustOverride_NamedAgentReleaseRecheckIsolation(t *testing.T) {
 				cfg.RequestBodyScanning.Enabled = true
 				cfg.RequestBodyScanning.MaxBodyBytes = 64 * 1024
 				cfg.Taint.Enabled = true
-				cfg.Taint.Policy = config.ModeBalanced
+				cfg.Taint.Policy = config.ModeStrict
 				cfg.Taint.TrustOverrides = queryOverride
 				cfg.DNS.HostOverrides = map[string][]string{"api.vendor.example": {"127.0.0.1"}}
 				cfg.SSRF.IPAllowlist = []string{"127.0.0.0/8"}
@@ -1569,7 +1569,7 @@ func TestForwardTaint_EOFTrailerAndLateOverrideEvidence(t *testing.T) {
 					cfg.ForwardProxy.Enabled = true
 					cfg.RequestBodyScanning.Enabled = false
 					cfg.Taint.Enabled = true
-					cfg.Taint.Policy = config.ModeBalanced
+					cfg.Taint.Policy = config.ModeStrict
 					cfg.Taint.TrustOverrides = []config.TaintTrustOverride{
 						{
 							Scope:       "action",
@@ -1623,7 +1623,7 @@ func TestForwardTaint_EOFTrailerAndLateOverrideEvidence(t *testing.T) {
 			cfg.RequestBodyScanning.Enabled = true
 			cfg.RequestBodyScanning.MaxBodyBytes = 64 * 1024
 			cfg.Taint.Enabled = true
-			cfg.Taint.Policy = config.ModeBalanced
+			cfg.Taint.Policy = config.ModeStrict
 			cfg.Taint.TrustOverrides = []config.TaintTrustOverride{
 				{
 					Scope:       "action",

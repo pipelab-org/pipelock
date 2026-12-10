@@ -138,7 +138,11 @@ func (sr *SessionRisk) Observe(observation RiskObservation) {
 	if observation.PromptHit && len(kinds) == 0 {
 		kinds = []HostileFindingKind{FindingUnattributed}
 	}
-	observation.PromptHit = observation.PromptHit || (len(kinds) > 0 && !OnlyWordingFindings(kinds))
+	if observation.contentWarningsOnly && OnlyContentFindings(kinds) {
+		observation.PromptHit = false
+	} else {
+		observation.PromptHit = observation.PromptHit || (len(kinds) > 0 && !OnlyWordingFindings(kinds))
+	}
 	// Source metadata can be inherited across an agent boundary. Only new
 	// observation evidence reasserts PromptHit; propagation keeps its old trigger.
 	sr.FindingKinds = MergeFindingKinds(sr.HostileFindingKinds(), kinds, observation.Source.FindingKinds)
@@ -345,6 +349,29 @@ type RiskObservation struct {
 	PromptHit     bool
 	MaxSources    int
 	ApprovedUntil time.Time
+
+	// contentWarningsOnly keeps attributed content findings as evidence
+	// without raising the session to hostile. Set only through
+	// WithContentFindingsAsWarnings.
+	contentWarningsOnly bool
+}
+
+// WithContentFindingsAsWarnings records findings about what the content
+// contained (DLP, URL, entropy, prompt-injection wording) as evidence without
+// raising the session to hostile. Such a finding says what a response carried,
+// not that anything acting on it was compromised, so it cannot restrict later
+// permitted work on its own. The scan action on the response is unaffected.
+//
+// The observation is returned unchanged when any finding is outside that set,
+// including tool integrity, provenance, agent-card, incomplete-inspection,
+// stream-framing and unattributed findings, or when a PromptHit has no
+// attributed cause. Those keep raising the session to hostile.
+func (o RiskObservation) WithContentFindingsAsWarnings() RiskObservation {
+	if !OnlyContentFindings(o.FindingKinds) {
+		return o
+	}
+	o.contentWarningsOnly = true
+	return o
 }
 
 // TrustOverride grants a narrow, expiring trust exemption.
@@ -479,6 +506,15 @@ func (d PolicyDecision) String() string {
 	}
 }
 
+// TaintExternalPublishAfterUntrustedReason is the ask a publish-class action
+// receives after untrusted exposure without exact user authority.
+const TaintExternalPublishAfterUntrustedReason = "external_publish_after_untrusted_external_exposure"
+
+// TaintHTTPEffectUnknownReason records a balanced-profile HTTP request whose
+// publish classification came only from its method and body. Its provider
+// effect is unknown, so ordinary untrusted exposure does not hold it.
+const TaintHTTPEffectUnknownReason = "http_effect_unknown_after_untrusted_exposure"
+
 // Evaluate applies the taint policy matrix for the configured profile.
 func (pm PolicyMatrix) Evaluate(
 	taint TaintLevel,
@@ -554,7 +590,7 @@ func (pm PolicyMatrix) EvaluateWithOptions(
 		}
 	case ActionClassPublish:
 		if authority < AuthorityUserExact {
-			return PolicyDecisionResult{Decision: PolicyAsk, Reason: "external_publish_after_untrusted_external_exposure"}
+			return PolicyDecisionResult{Decision: PolicyAsk, Reason: TaintExternalPublishAfterUntrustedReason}
 		}
 	case ActionClassNetwork:
 		if pm.profileMode() == taintProfileStrict && sensitivity >= SensitivityElevated && authority < AuthorityUserExact {

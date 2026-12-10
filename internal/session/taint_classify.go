@@ -248,7 +248,10 @@ func failSafeSensitivity(opts ClassificationOptions, confident bool) ActionSensi
 
 // methodQuery is the HTTP QUERY method (draft-ietf-httpbis-safe-method-w-body),
 // a safe method that carries a request body. Go's net/http has no constant.
-const methodQuery = "QUERY"
+const methodQuery = HTTPMethodQuery
+
+// HTTPMethodQuery is the HTTP QUERY method name.
+const HTTPMethodQuery = "QUERY"
 
 // ClassifyHTTPAction returns the taint policy action class for an HTTP request.
 func ClassifyHTTPAction(method, targetPath string, protectedPatterns, elevatedPatterns []string) (ActionClass, ActionSensitivity) {

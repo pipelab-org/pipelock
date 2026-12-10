@@ -636,6 +636,8 @@ func TestGitPushAuditModeHiddenFloors(t *testing.T) {
 		t.Parallel()
 		cfg := gitPushAuditConfig(false)
 		cfg.SessionProfiling.Enabled = true
+		// Strict keeps the untrusted-exposure publish hold this test exercises.
+		cfg.Taint.Policy = config.ModeStrict
 		var hits atomic.Int32
 		backend := newIPv4Server(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 			hits.Add(1)

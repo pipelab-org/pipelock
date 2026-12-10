@@ -38,7 +38,8 @@ func TestApprovalBaseline_FreshInstallHTTP(t *testing.T) {
 
 		_, p, stop := setupForwardProxyWithInstance(t, func(cfg *config.Config) {
 			cfg.Taint.Enabled = true
-			cfg.Taint.Policy = config.ModeBalanced
+			// Strict keeps the untrusted-exposure publish hold this test exercises.
+			cfg.Taint.Policy = config.ModeStrict
 			cfg.ResponseScanning.Enabled = true
 			cfg.ResponseScanning.Action = config.ActionWarn
 			cfg.RequestBodyScanning.Enabled = false
@@ -103,7 +104,8 @@ func TestApprovalBaseline_FreshInstallHTTP(t *testing.T) {
 			cfg.SessionProfiling.Enabled = true
 			cfg.KillSwitch.APIToken = "synthetic-operator-token"
 			cfg.Taint.Enabled = true
-			cfg.Taint.Policy = config.ModeBalanced
+			// Strict keeps the untrusted-exposure publish hold this test exercises.
+			cfg.Taint.Policy = config.ModeStrict
 			cfg.ResponseScanning.Enabled = true
 			cfg.ResponseScanning.Action = config.ActionWarn
 			cfg.RequestBodyScanning.Enabled = false
@@ -161,7 +163,8 @@ func TestApprovalBaseline_FreshInstallHTTP(t *testing.T) {
 				_, p, stop := setupForwardProxyWithInstance(t, func(cfg *config.Config) {
 					cfg.SessionProfiling.Enabled = true
 					cfg.Taint.Enabled = true
-					cfg.Taint.Policy = config.ModeBalanced
+					// Strict keeps the untrusted-exposure publish hold this test exercises.
+					cfg.Taint.Policy = config.ModeStrict
 					cfg.ResponseScanning.Enabled = true
 					cfg.ResponseScanning.Action = config.ActionWarn
 					cfg.RequestBodyScanning.Enabled = false
@@ -209,6 +212,8 @@ func TestApprovalBaseline_FreshInstallHTTP(t *testing.T) {
 		cfg := reverseParityBaseConfig(t)
 		cfg.CrossRequestDetection.Enabled = false
 		cfg.AdaptiveEnforcement.Enabled = false
+		// Strict keeps the untrusted-exposure publish hold this test exercises.
+		cfg.Taint.Policy = config.ModeStrict
 		cfg.SessionProfiling.Enabled = true
 		cfg.SessionProfiling.MaxSessions = 1000
 		cfg.SessionProfiling.DomainBurst = 100
@@ -323,7 +328,8 @@ func TestApprovalBaseline_FreshInstallHTTP(t *testing.T) {
 				if auditMode {
 					cfg.Taint.Policy = config.ModePermissive
 				} else {
-					cfg.Taint.Policy = config.ModeBalanced
+					// Strict keeps the untrusted-exposure publish hold the audit pair compares against.
+					cfg.Taint.Policy = config.ModeStrict
 				}
 				cfg.ResponseScanning.Enabled = true
 				cfg.ResponseScanning.Action = config.ActionWarn
@@ -403,7 +409,7 @@ func TestTaintRefusalHintOmitsTaskPostWhenProfilingDisabled(t *testing.T) {
 		t.Fatal("taint-enabled proxy has no session manager")
 	}
 	rec := mgr.GetOrCreate(responseTaintSessionKey(cfg, id.Name, clientIP, id.Auth))
-	observeHTTPResponseFindings(rec, cfg, "https://docs.vendor.example/page", "text/plain", "forward_response", []session.HostileFindingKind{session.FindingDLP})
+	observeHTTPResponseFindings(rec, cfg, "https://docs.vendor.example/page", "text/plain", "forward_response", []session.HostileFindingKind{session.FindingInspectionIncomplete})
 
 	before := upstreamHits.Load()
 	postW := httptest.NewRecorder()
@@ -460,7 +466,7 @@ func TestTaintRefusalHintNamesTaskPostWhenProfilingEnabled(t *testing.T) {
 		t.Fatal("profiling-enabled proxy has no session manager")
 	}
 	rec := mgr.GetOrCreate(responseTaintSessionKey(cfg, id.Name, clientIP, id.Auth))
-	observeHTTPResponseFindings(rec, cfg, "https://docs.vendor.example/page", "text/plain", "forward_response", []session.HostileFindingKind{session.FindingDLP})
+	observeHTTPResponseFindings(rec, cfg, "https://docs.vendor.example/page", "text/plain", "forward_response", []session.HostileFindingKind{session.FindingInspectionIncomplete})
 
 	postW := httptest.NewRecorder()
 	proxy.handleForwardHTTP(postW, postReq)
@@ -547,7 +553,7 @@ func TestApprovalReachabilityMatchesRuntimeForIdentityGrades(t *testing.T) {
 			_, id := proxy.resolveAgentFromRequest(req)
 			clientIP, _ := requestMeta(req)
 			rec := proxy.sessionMgrPtr.Load().GetOrCreate(responseTaintSessionKey(cfg, id.Name, clientIP, id.Auth))
-			observeHTTPResponseFindings(rec, cfg, "https://docs.vendor.example/page", "text/plain", "forward_response", []session.HostileFindingKind{session.FindingDLP})
+			observeHTTPResponseFindings(rec, cfg, "https://docs.vendor.example/page", "text/plain", "forward_response", []session.HostileFindingKind{session.FindingInspectionIncomplete})
 
 			w := httptest.NewRecorder()
 			proxy.handleForwardHTTP(w, req)

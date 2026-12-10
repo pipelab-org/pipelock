@@ -1043,6 +1043,8 @@ func TestProxy_TaintStoreSkipsProfilingFeatures(t *testing.T) {
 
 func TestProxy_Reload_TaintSessionStore(t *testing.T) {
 	cfg := config.Defaults()
+	// Strict keeps the untrusted-exposure publish hold this test exercises.
+	cfg.Taint.Policy = config.ModeStrict
 	p := newTestProxyWithConfig(t, cfg)
 	sm := p.sessionMgrPtr.Load()
 	if sm == nil {

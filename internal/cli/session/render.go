@@ -181,6 +181,9 @@ func taintCause(level string, kinds []risksession.HostileFindingKind) string {
 		risk.Level = risksession.TaintExternalHostile
 	} else if level != "" && risksession.OnlyWordingFindings(kinds) {
 		return "warning: prompt-injection wording only"
+	} else if level != "" && risksession.OnlyContentFindings(kinds) {
+		// Content findings recorded without hostile taint are warnings.
+		return "warning: " + risksession.DescribeFindingKinds(kinds)
 	}
 	return risk.HostileCause()
 }

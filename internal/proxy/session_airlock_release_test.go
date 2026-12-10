@@ -45,6 +45,8 @@ func TestProxy_ReloadReleasesAirlockWithoutConsumer(t *testing.T) {
 		next.AdaptiveEnforcement.Enabled = false
 		next.Airlock.Enabled = false
 		next.Taint.Enabled = true
+		// Strict keeps the untrusted-exposure publish hold this test exercises.
+		next.Taint.Policy = config.ModeStrict
 		if !p.Reload(next, mustScanner(t, next)) {
 			t.Fatal("reload rejected")
 		}

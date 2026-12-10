@@ -124,6 +124,9 @@ func httpResponseObservation(rec session.Recorder, cfg *config.Config, rawURL, c
 		return session.RiskObservation{}, false
 	}
 	observation := session.ClassifyHTTPResponseFindings(rawURL, contentType, cfg.Taint.AllowlistedDomains, kinds)
+	if cfg.Taint.BalancedTaintPolicy() {
+		observation = observation.WithContentFindingsAsWarnings()
+	}
 	observation.Source.Kind = kind
 	observation.MaxSources = cfg.Taint.RecentSources
 	return observation, true
@@ -606,7 +609,40 @@ func classifyHTTPActionTaint(cfg *config.Config, rec session.Recorder, method st
 		decision.AfterHostileOverride = true
 		decision.AfterHostileRef = afterHostileRef
 	}
+	if httpEffectUnknownAfterUntrusted(cfg, method, body, mcpClassified, parsedURL, opts, decision) {
+		// The request carries bytes to the provider; what the provider does with
+		// them is not something Pipelock can see. Keep the publish-derived
+		// references so explicit overrides and the hostile task check match as
+		// before, and report the effect as unknown.
+		decision.ActionClass = session.ActionClassUnknown
+		decision.Result = session.PolicyDecisionResult{Decision: session.PolicyAllow, Reason: session.TaintHTTPEffectUnknownReason}
+	}
 	return decision
+}
+
+// httpEffectUnknownAfterUntrusted reports whether a balanced-profile publish
+// hold rests only on request shape. RFC 9110 leaves a POST's effect to the
+// target resource and defines GET, HEAD, OPTIONS, TRACE and QUERY as safe, so a
+// body on those methods does not establish a write. PUT, PATCH and DELETE keep
+// their defined state-changing meaning and stay held, as do configured
+// protected or elevated paths, MCP endpoints and classified MCP calls,
+// automatic redirects, and every decision other than the ordinary
+// untrusted-exposure publish hold. Hostile exposure is governed separately.
+func httpEffectUnknownAfterUntrusted(cfg *config.Config, method string, body, mcpClassified bool, parsedURL *url.URL, opts httpTaintEvalOptions, decision taintDecision) bool {
+	if !body || mcpClassified || opts.automaticRedirect || !cfg.Taint.BalancedTaintPolicy() ||
+		cfg.Taint.MatchesMCPHTTPEndpoint(parsedURL) ||
+		decision.ActionClass != session.ActionClassPublish ||
+		decision.Sensitivity != session.SensitivityNormal ||
+		decision.Risk.Level != session.TaintExternalUntrusted ||
+		decision.Result.Reason != session.TaintExternalPublishAfterUntrustedReason {
+		return false
+	}
+	switch strings.ToUpper(method) {
+	case http.MethodPost, http.MethodGet, http.MethodHead, http.MethodOptions, http.MethodTrace, session.HTTPMethodQuery:
+		return true
+	default:
+		return false
+	}
 }
 
 // forwardRequestTaskAction binds the emitted URL, end-to-end headers, and

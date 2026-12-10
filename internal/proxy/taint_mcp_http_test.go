@@ -84,7 +84,8 @@ func TestEvaluateHTTPRequestTaintMCPHTTPEndpoints(t *testing.T) {
 	const endpoint = "https://mcp.vendor.example/mcp"
 	cfg := config.Defaults()
 	cfg.Taint.Enabled = true
-	cfg.Taint.Policy = config.ModeBalanced
+	// Strict keeps the untrusted-exposure publish hold this test exercises.
+	cfg.Taint.Policy = config.ModeStrict
 	cfg.Taint.MCPHTTPEndpoints = []string{endpoint}
 
 	taintSession := func(level session.TaintLevel) *SessionState {
@@ -498,7 +499,8 @@ func TestForwardProxyMCPHTTPEndpointsTaint(t *testing.T) {
 	cfg.RequestBodyScanning.Enabled = false // Exercise body buffering even when body scanning is off.
 	cfg.RequestBodyScanning.MaxBodyBytes = 1024 * 1024
 	cfg.Taint.Enabled = true
-	cfg.Taint.Policy = config.ModeBalanced
+	// Strict keeps the untrusted-exposure publish hold this test exercises.
+	cfg.Taint.Policy = config.ModeStrict
 	cfg.Taint.MCPHTTPEndpoints = []string{upstream.URL + "/mcp"}
 
 	rec := &SessionState{}
@@ -613,7 +615,8 @@ func TestMCPHTTPEndpointRemovalRecheckedBeforeSend(t *testing.T) {
 					cfg.ForwardProxy.Enabled = true
 					cfg.RequestBodyScanning.Enabled = false
 					cfg.Taint.Enabled = true
-					cfg.Taint.Policy = config.ModeBalanced
+					// Strict keeps the untrusted-exposure publish hold this test exercises.
+					cfg.Taint.Policy = config.ModeStrict
 					cfg.DNS.HostOverrides = map[string][]string{interceptTaintHost: {"93.184.216.34"}}
 				})
 				rec := &SessionState{}

@@ -1993,7 +1993,7 @@ func TestV3OptionalForwardWithholdsAfterReceiptWriteStarts(t *testing.T) {
 			clientIP, _ := requestMeta(req)
 			cfg := p.CurrentConfig()
 			rec := p.sessionMgrPtr.Load().GetOrCreate(responseTaintSessionKey(cfg, id.Name, clientIP, id.Auth))
-			observeHTTPResponseFindings(rec, cfg, "http://status.vendor.example/source", "text/plain", "forward_response", []session.HostileFindingKind{session.FindingDLP})
+			observeHTTPResponseFindings(rec, cfg, "http://status.vendor.example/source", "text/plain", "forward_response", []session.HostileFindingKind{session.FindingInspectionIncomplete})
 			subject := "forward:" + actor
 			rec.BindTaskSubject(subject)
 			responseencoding.RequestIdentity(req.Header)
@@ -2070,7 +2070,7 @@ func TestV3OptionalInterceptWithholdsAfterReceiptWriteStarts(t *testing.T) {
 	shared.BeginNewTask("invocation")
 	shared.BindTaskSubject("invocation")
 	WithTaintRecorder(shared)(p)
-	observeHTTPResponseFindings(shared, ic.Config, target, "text/plain", "forward_response", []session.HostileFindingKind{session.FindingDLP})
+	observeHTTPResponseFindings(shared, ic.Config, target, "text/plain", "forward_response", []session.HostileFindingKind{session.FindingInspectionIncomplete})
 	req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, target, nil)
 	responseencoding.RequestIdentity(req.Header)
 	applyFullResponsePolicy(req.Header, nil)

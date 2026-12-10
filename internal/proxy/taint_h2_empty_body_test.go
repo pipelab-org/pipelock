@@ -183,72 +183,93 @@ func shapeRecorder(next http.Handler, sawShape *atomic.Int32) http.Handler {
 
 // After untrusted exposure, an HTTP/2 GET that ends its stream with an empty
 // DATA frame is a bodyless read, and proceeds on the TLS-intercepted and reverse
-// paths. A GET that sends data the same way stays refused like POST.
+// paths under every profile. A GET that sends data the same way stays refused
+// like POST under strict, and reaches upstream with an unknown effect under
+// balanced.
 func TestTaintEmptyUnknownLengthHTTP2Body(t *testing.T) {
 	t.Run("intercept", func(t *testing.T) {
-		// With request body scanning on, the drained zero-length body is
-		// re-evaluated and admitted; the early classification decides alone
-		// only with it off.
-		p, _, rec, target, ic := newTaintInterceptFixture(t, func(cfg *config.Config) {
-			cfg.RequestBodyScanning.Enabled = false
-		})
-		observeHTTPResponseTaint(rec, p.CurrentConfig(), target, "text/plain", "forward_response", false)
-		var upstreamCalls atomic.Int32
-		handler := newInterceptHandler(ic, roundTripperFunc(func(r *http.Request) (*http.Response, error) {
-			upstreamCalls.Add(1)
-			return &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": {"text/plain"}}, Body: io.NopCloser(strings.NewReader("ok")), Request: r}, nil
-		}))
-		var sawShape atomic.Int32
-		parsed, err := url.Parse(target)
-		if err != nil {
-			t.Fatal(err)
-		}
-		host := parsed.Host
-		srv := httptest.NewUnstartedServer(shapeRecorder(handler, &sawShape))
-		srv.EnableHTTP2 = true
-		srv.StartTLS()
-		t.Cleanup(srv.Close)
+		for _, policy := range []string{config.ModeStrict, config.ModeBalanced} {
+			t.Run(policy, func(t *testing.T) {
+				// With request body scanning on, the drained zero-length body is
+				// re-evaluated and admitted; the early classification decides alone
+				// only with it off.
+				p, _, rec, target, ic := newTaintInterceptFixture(t, func(cfg *config.Config) {
+					cfg.RequestBodyScanning.Enabled = false
+					cfg.Taint.Policy = policy
+				})
+				observeHTTPResponseTaint(rec, p.CurrentConfig(), target, "text/plain", "forward_response", false)
+				var upstreamCalls atomic.Int32
+				handler := newInterceptHandler(ic, roundTripperFunc(func(r *http.Request) (*http.Response, error) {
+					upstreamCalls.Add(1)
+					return &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": {"text/plain"}}, Body: io.NopCloser(strings.NewReader("ok")), Request: r}, nil
+				}))
+				var sawShape atomic.Int32
+				parsed, err := url.Parse(target)
+				if err != nil {
+					t.Fatal(err)
+				}
+				host := parsed.Host
+				srv := httptest.NewUnstartedServer(shapeRecorder(handler, &sawShape))
+				srv.EnableHTTP2 = true
+				srv.StartTLS()
+				t.Cleanup(srv.Close)
 
-		if proto, status := h2EmptyBodyGET(t, srv, host, ""); proto != 2 || status != http.StatusOK || upstreamCalls.Load() != 1 {
-			t.Fatalf("empty h2 GET proto=%d status=%d calls=%d, want 2/200/1", proto, status, upstreamCalls.Load())
-		}
-		if _, status := h2EmptyBodyGET(t, srv, host, "notes from the session"); status != http.StatusForbidden || upstreamCalls.Load() != 1 {
-			t.Fatalf("bodied h2 GET status=%d calls=%d, want 403 with no upstream call", status, upstreamCalls.Load())
-		}
-		if got := sawShape.Load(); got != 2 {
-			t.Fatalf("requests with unknown-length HTTP/2 shape=%d, want 2", got)
+				if proto, status := h2EmptyBodyGET(t, srv, host, ""); proto != 2 || status != http.StatusOK || upstreamCalls.Load() != 1 {
+					t.Fatalf("empty h2 GET proto=%d status=%d calls=%d, want 2/200/1", proto, status, upstreamCalls.Load())
+				}
+				_, status := h2EmptyBodyGET(t, srv, host, "notes from the session")
+				if policy == config.ModeBalanced {
+					if status != http.StatusOK || upstreamCalls.Load() != 2 {
+						t.Fatalf("bodied h2 GET status=%d calls=%d, want 200 with effect unknown", status, upstreamCalls.Load())
+					}
+				} else if status != http.StatusForbidden || upstreamCalls.Load() != 1 {
+					t.Fatalf("bodied h2 GET status=%d calls=%d, want 403 with no upstream call", status, upstreamCalls.Load())
+				}
+				if got := sawShape.Load(); got != 2 {
+					t.Fatalf("requests with unknown-length HTTP/2 shape=%d, want 2", got)
+				}
+			})
 		}
 	})
 
 	t.Run("reverse", func(t *testing.T) {
-		cfg := reverseParityBaseConfig(t)
-		cfg.CrossRequestDetection.Enabled = false
-		cfg.SessionProfiling.Enabled = true
-		cfg.Taint.Enabled = true
-		cfg.Taint.Policy = config.ModeBalanced
-		cfg.RequestBodyScanning.Enabled = false
-		var upstreamHits atomic.Int32
-		rp, p, _ := newReverseParityHarness(t, cfg, func(w http.ResponseWriter, _ *http.Request) {
-			upstreamHits.Add(1)
-			w.WriteHeader(http.StatusOK)
-		})
-		rec := p.SessionMgrPtr().Load().GetOrCreate(responseTaintSessionKey(cfg, "", "127.0.0.1", envelope.ActorAuthSelfDeclared))
-		observeHTTPResponseTaint(rec, cfg, "https://untrusted.vendor.example/page", "text/html", "forward_response", false)
-		var sawShape atomic.Int32
-		host := ""
-		srv := httptest.NewUnstartedServer(shapeRecorder(rp, &sawShape))
-		srv.EnableHTTP2 = true
-		srv.StartTLS()
-		t.Cleanup(srv.Close)
+		for _, policy := range []string{config.ModeStrict, config.ModeBalanced} {
+			t.Run(policy, func(t *testing.T) {
+				cfg := reverseParityBaseConfig(t)
+				cfg.CrossRequestDetection.Enabled = false
+				cfg.SessionProfiling.Enabled = true
+				cfg.Taint.Enabled = true
+				cfg.Taint.Policy = policy
+				cfg.RequestBodyScanning.Enabled = false
+				var upstreamHits atomic.Int32
+				rp, p, _ := newReverseParityHarness(t, cfg, func(w http.ResponseWriter, _ *http.Request) {
+					upstreamHits.Add(1)
+					w.WriteHeader(http.StatusOK)
+				})
+				rec := p.SessionMgrPtr().Load().GetOrCreate(responseTaintSessionKey(cfg, "", "127.0.0.1", envelope.ActorAuthSelfDeclared))
+				observeHTTPResponseTaint(rec, cfg, "https://untrusted.vendor.example/page", "text/html", "forward_response", false)
+				var sawShape atomic.Int32
+				host := ""
+				srv := httptest.NewUnstartedServer(shapeRecorder(rp, &sawShape))
+				srv.EnableHTTP2 = true
+				srv.StartTLS()
+				t.Cleanup(srv.Close)
 
-		if proto, status := h2EmptyBodyGET(t, srv, host, ""); proto != 2 || status != http.StatusOK || upstreamHits.Load() != 1 {
-			t.Fatalf("empty h2 reverse GET proto=%d status=%d hits=%d, want 2/200/1", proto, status, upstreamHits.Load())
-		}
-		if _, status := h2EmptyBodyGET(t, srv, host, "payload"); status != http.StatusForbidden || upstreamHits.Load() != 1 {
-			t.Fatalf("bodied h2 reverse GET status=%d hits=%d, want 403 with no upstream hit", status, upstreamHits.Load())
-		}
-		if got := sawShape.Load(); got != 2 {
-			t.Fatalf("requests with unknown-length HTTP/2 shape=%d, want 2", got)
+				if proto, status := h2EmptyBodyGET(t, srv, host, ""); proto != 2 || status != http.StatusOK || upstreamHits.Load() != 1 {
+					t.Fatalf("empty h2 reverse GET proto=%d status=%d hits=%d, want 2/200/1", proto, status, upstreamHits.Load())
+				}
+				_, status := h2EmptyBodyGET(t, srv, host, "payload")
+				if policy == config.ModeBalanced {
+					if status != http.StatusOK || upstreamHits.Load() != 2 {
+						t.Fatalf("bodied h2 reverse GET status=%d hits=%d, want 200 with effect unknown", status, upstreamHits.Load())
+					}
+				} else if status != http.StatusForbidden || upstreamHits.Load() != 1 {
+					t.Fatalf("bodied h2 reverse GET status=%d hits=%d, want 403 with no upstream hit", status, upstreamHits.Load())
+				}
+				if got := sawShape.Load(); got != 2 {
+					t.Fatalf("requests with unknown-length HTTP/2 shape=%d, want 2", got)
+				}
+			})
 		}
 	})
 }

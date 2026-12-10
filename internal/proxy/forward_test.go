@@ -1338,6 +1338,8 @@ func forwardTaintAskPost(t *testing.T, approver *hitl.Approver) (int, string, in
 	proxyAddr, p, cleanup := setupForwardProxyWithInstance(t, func(cfg *config.Config) {
 		cfg.ResponseScanning.Enabled = false
 		cfg.SessionProfiling.Enabled = true
+		// Strict keeps the untrusted-exposure publish hold this test exercises.
+		cfg.Taint.Policy = config.ModeStrict
 	})
 	defer cleanup()
 	if approver != nil {

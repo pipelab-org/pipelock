@@ -83,6 +83,24 @@ func OnlyWordingFindings(kinds []HostileFindingKind) bool {
 	return true
 }
 
+// OnlyContentFindings reports whether every finding describes what content
+// contained (DLP, URL, entropy or prompt-injection wording) rather than an
+// integrity, provenance, inspection or unknown cause. Empty input and unknown
+// kinds return false.
+func OnlyContentFindings(kinds []HostileFindingKind) bool {
+	if len(kinds) == 0 {
+		return false
+	}
+	for _, kind := range kinds {
+		switch kind {
+		case FindingWording, FindingDLP, FindingURL, FindingEntropy:
+		default:
+			return false
+		}
+	}
+	return true
+}
+
 // HostileFindingKinds returns recorded findings, including conservative recovery
 // for in-memory states that predate cause attribution.
 func (sr SessionRisk) HostileFindingKinds() []HostileFindingKind {
