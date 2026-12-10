@@ -1178,6 +1178,25 @@ func ForwardScanned(reader transport.MessageReader, writer transport.MessageWrit
 					})
 				}
 			}
+			// A delivered tools/list whose phrase-only match the wording switch
+			// downgraded to a warning is a zero-point observation, not clean
+			// behavior: it interrupts the clean-request streak. It adds no
+			// points and no taint, and delivery is unchanged. (A tools/list
+			// never earns clean credit itself, so there is none to withhold.)
+			if toolResult.IsToolsList && toolResult.Clean && toolResult.HasWordingWarning() {
+				if adaptiveCfg != nil && adaptiveCfg.Enabled {
+					recordMCPAdaptiveSignal(opts, rec, session.SignalWarning, decide.EscalationParams{
+						Threshold:     adaptiveCfg.EscalationThreshold,
+						Logger:        opts.AuditLogger,
+						Metrics:       m,
+						ConsoleWriter: logW,
+						Session:       opts.adaptiveSessionKey(),
+						DenialScanner: "tool_scanning",
+						DenialReason:  "tool wording warned in tools/list",
+						PolicyHash:    opts.receiptPolicyHash(),
+					})
+				}
+			}
 			if toolAcknowledged && toolResult.Clean {
 				// The tool scanner allowed this list under a reviewed
 				// acknowledgment. The receipt and capture record that scanner

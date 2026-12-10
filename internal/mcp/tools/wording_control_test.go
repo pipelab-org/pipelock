@@ -189,3 +189,24 @@ func TestIsPhraseOnlyToolFinding(t *testing.T) {
 		}
 	}
 }
+
+func TestToolScanResultHasWordingWarning(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		obs  []ToolScanMatch
+		want bool
+	}{
+		{"none", nil, false},
+		{"phrase observation", []ToolScanMatch{{ToolName: "t", ToolPoison: []string{"Exfiltration Parameter Name"}}}, true},
+		{"drift notice carries no phrase", []ToolScanMatch{{ToolName: "t", DriftAccepted: true}}, false},
+		{"acknowledged credential request is a reviewed exception", []ToolScanMatch{{ToolName: "t", ToolPoison: []string{handoverRequestFinding}, CredentialAck: CredentialAckAcknowledged}}, false},
+		{"structural collision is not phrase-only", []ToolScanMatch{{ToolName: "t", ToolPoison: []string{ConfusableToolNameFinding}}}, false},
+		{"phrase among other notices", []ToolScanMatch{{ToolName: "a", DriftAccepted: true}, {ToolName: "b", ToolPoison: []string{"Instruction Tag"}}}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := (ToolScanResult{Clean: true, Observations: tc.obs}).HasWordingWarning(); got != tc.want {
+				t.Fatalf("HasWordingWarning = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}

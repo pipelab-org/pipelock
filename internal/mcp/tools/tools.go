@@ -127,10 +127,12 @@ type ToolScanResult struct {
 	// definition that cannot be recorded creates a permanent blind spot.
 	ResourceLimit string          `json:"resource_limit,omitempty"`
 	Matches       []ToolScanMatch `json:"matches,omitempty"`
-	// Observations carry non-blocking drift notices: a definition changed but
-	// introduced no risk cue. They never affect Clean or the verdict; they
-	// exist so an accepted change is visible to the operator rather than
-	// silent.
+	// Observations carry non-blocking notices: a definition changed but
+	// introduced no risk cue, or a phrase-only rule matched while the wording
+	// switch was warn. They never affect Clean or the verdict; they exist so
+	// an accepted change or a warned phrase is visible to the operator rather
+	// than silent. A warned phrase is the one kind the caller still scores, at
+	// zero points (see HasWordingWarning).
 	Observations []ToolScanMatch `json:"observations,omitempty"`
 	// Assessment reports built-in wording coverage of the tool descriptions,
 	// independently of delivery: findings accepted by warn still count as
@@ -1300,6 +1302,27 @@ const crossToolCommandFinding = "Cross-Tool Command Directive"
 // whose names differ only by Unicode lookalike characters. It is the one
 // ToolPoison entry that is a verified fact rather than a phrase match.
 const ConfusableToolNameFinding = "Confusable Tool Name Collision"
+
+// HasWordingWarning reports whether the listing carried a phrase-only match
+// that the wording switch downgraded to a warning observation. The listing is
+// delivered, so the result is still Clean, but the match is a warning rather
+// than evidence of clean behavior: the caller records a zero-point warning so
+// the adaptive clean-request streak is interrupted. An acknowledged credential
+// request is a reviewed exception and drift notices carry no phrase, so
+// neither counts.
+func (r ToolScanResult) HasWordingWarning() bool {
+	for _, o := range r.Observations {
+		if o.CredentialAck != "" {
+			continue
+		}
+		for _, name := range o.ToolPoison {
+			if IsPhraseOnlyToolFinding(name) {
+				return true
+			}
+		}
+	}
+	return false
+}
 
 // IsPhraseOnlyToolFinding reports whether a ToolPoison finding name came from
 // matching words or identifier text alone. A phrase-only finding is suspicion:
