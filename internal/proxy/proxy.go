@@ -7651,10 +7651,12 @@ func (p *Proxy) filterAndActOnResponseScan(in responseScanContext) (blocked bool
 	if parsedResponseURL, err := url.Parse(firstNonEmptyString(in.responseURL, displayURL)); err == nil {
 		responseScope = adaptiveScopeForHost(parsedResponseURL.Hostname())
 	}
-	// Every finding this helper acts on is a wording match in upstream text,
-	// so whatever verdict the caller passes records the zero-point observation.
-	recordResponseSignal := func(_ session.SignalType) {
-		sig := upstreamWordingSignal()
+	// Wording adds no points. If adaptive enforcement upgraded a warning
+	// to a refusal, preserve the zero-point signal that interrupts recovery.
+	recordResponseSignal := func(sig session.SignalType) {
+		if sig != session.SignalZeroPointEnforcement {
+			sig = upstreamWordingSignal()
+		}
 		if exempt {
 			return
 		}

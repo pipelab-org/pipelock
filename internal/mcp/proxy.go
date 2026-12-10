@@ -1182,10 +1182,8 @@ func ForwardScanned(reader transport.MessageReader, writer transport.MessageWrit
 				}
 			}
 			// A delivered tools/list whose phrase-only match the wording switch
-			// downgraded to a warning is a zero-point observation, not clean
-			// behavior: it interrupts the clean-request streak. It adds no
-			// points and no taint, and delivery is unchanged. (A tools/list
-			// never earns clean credit itself, so there is none to withhold.)
+			// downgraded to a warning preserves the clean-request streak and
+			// earns no clean credit. It adds no points or taint.
 			if toolResult.IsToolsList && toolResult.Clean && toolResult.HasWordingWarning() {
 				if adaptiveCfg != nil && adaptiveCfg.Enabled {
 					recordMCPAdaptiveSignal(opts, rec, session.SignalWarning, decide.EscalationParams{

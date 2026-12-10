@@ -14,6 +14,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"testing"
 
@@ -24,6 +25,7 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/config"
 	"github.com/luckyPipewrench/pipelock/internal/metrics"
 	"github.com/luckyPipewrench/pipelock/internal/scanner"
+	"github.com/luckyPipewrench/pipelock/internal/session"
 	"github.com/luckyPipewrench/pipelock/internal/signing"
 )
 
@@ -94,6 +96,54 @@ func TestFetchUpstreamWordingAddsNoAdaptiveScore(t *testing.T) {
 				requireNoAdaptiveEscalation(t, tc.action, rec.ThreatScore(), rec.EscalationLevel())
 			}
 		})
+	}
+}
+
+func TestFetchUpgradedWordingWarningResetsRecoveryWithoutPoints(t *testing.T) {
+	backend := newIPv4Server(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/plain")
+		_, _ = fmt.Fprint(w, wordingScoringPayload)
+	}))
+	cfg := fetchWordingConfig(config.ActionWarn)
+	upgrade := config.ActionBlock
+	cfg.AdaptiveEnforcement.Levels.Elevated.UpgradeWarn = &upgrade
+	const cleanToDrop = 3
+	cfg.AdaptiveEnforcement.CleanRequestsToDeescalate = cleanToDrop
+	sc := scanner.MustNew(cfg)
+	t.Cleanup(sc.Close)
+	p, err := New(cfg, audit.NewNop(), sc, metrics.New())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(p.Close)
+	rec := p.sessionMgrPtr.Load().GetOrCreate(adaptiveSessionKeyHTTPTest)
+	target, err := url.Parse(backend.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	scope := adaptiveScopeForHost(target.Hostname())
+	for range 2 {
+		rec.RecordScopedSignal(scope, session.SignalBlock, cfg.AdaptiveEnforcement.EscalationThreshold)
+	}
+	if rec.EffectiveEscalationLevel(scope) != 1 {
+		t.Fatal("independent findings did not elevate the destination")
+	}
+	for range cleanToDrop - 1 {
+		rec.RecordScopedCleanWithRecovery(scope, 0, cleanToDrop, nil)
+	}
+	score := rec.ScopedThreatScore(scope)
+
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/fetch?url="+backend.URL+"/wording", nil)
+	w := httptest.NewRecorder()
+	p.handleFetch(w, req)
+	if w.Code != http.StatusForbidden {
+		t.Fatalf("upgraded warning returned %d, want forbidden: %s", w.Code, w.Body)
+	}
+	if got := rec.ScopedThreatScore(scope); got != score {
+		t.Fatalf("upgraded wording warning changed score from %v to %v", score, got)
+	}
+	if changed, _, _ := rec.RecordScopedCleanWithRecovery(scope, 0, cleanToDrop, nil); changed {
+		t.Fatal("one clean result after the refusal must not recover the destination")
 	}
 }
 

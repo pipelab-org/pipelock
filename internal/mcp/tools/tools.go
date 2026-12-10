@@ -1305,11 +1305,9 @@ const ConfusableToolNameFinding = "Confusable Tool Name Collision"
 
 // HasWordingWarning reports whether the listing carried a phrase-only match
 // that the wording switch downgraded to a warning observation. The listing is
-// delivered, so the result is still Clean, but the match is a warning rather
-// than evidence of clean behavior: the caller records a zero-point warning so
-// the adaptive clean-request streak is interrupted. An acknowledged credential
-// request is a reviewed exception and drift notices carry no phrase, so
-// neither counts.
+// delivered, so the result is still Clean. The caller records a warning
+// that leaves adaptive recovery unchanged and earns no clean credit.
+// Acknowledged credential requests and drift notices do not count.
 func (r ToolScanResult) HasWordingWarning() bool {
 	for _, o := range r.Observations {
 		if o.CredentialAck != "" {
