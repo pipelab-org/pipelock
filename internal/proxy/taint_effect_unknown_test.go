@@ -361,3 +361,85 @@ func TestTaintEffectUnknownTrailersFollowBodyScanning(t *testing.T) {
 		})
 	}
 }
+func TestHTTPEffectUnknownAfterUntrustedScope(t *testing.T) {
+	balanced := config.Defaults()
+	balanced.Taint.Enabled = true
+	balanced.Taint.Policy = config.ModeBalanced
+	balanced.Taint.ProtectedPaths = []string{"*/admin/*"}
+	balanced.Taint.MCPHTTPEndpoints = []string{"https://mcp.vendor.example/mcp"}
+	strict := balanced.Clone()
+	strict.Taint.Policy = config.ModeStrict
+	permissive := balanced.Clone()
+	permissive.Taint.Policy = config.ModePermissive
+
+	untrusted := func() *SessionState {
+		s := &SessionState{}
+		observeHTTPResponseTaint(s, balanced, "https://untrusted.vendor.example/page", "text/plain", "forward_response", false)
+		return s
+	}
+	hostile := &SessionState{}
+	observeHTTPResponseFindings(hostile, balanced, "https://untrusted.vendor.example/page", "text/plain", "forward_response",
+		[]session.HostileFindingKind{session.FindingInspectionIncomplete})
+
+	for _, tc := range []struct {
+		name         string
+		cfg          *config.Config
+		rec          *SessionState
+		method, path string
+		body         bool
+		wantReason   string
+	}{
+		{"post_body", balanced, untrusted(), http.MethodPost, "/graphql", true, session.TaintHTTPEffectUnknownReason},
+		{"get_body", balanced, untrusted(), http.MethodGet, "/search", true, session.TaintHTTPEffectUnknownReason},
+		{"query_body", balanced, untrusted(), session.HTTPMethodQuery, "/search", true, session.TaintHTTPEffectUnknownReason},
+		{"head_body", balanced, untrusted(), http.MethodHead, "/search", true, session.TaintHTTPEffectUnknownReason},
+		{"options_body", balanced, untrusted(), http.MethodOptions, "/search", true, session.TaintHTTPEffectUnknownReason},
+		{"trace_body", balanced, untrusted(), http.MethodTrace, "/search", true, session.TaintHTTPEffectUnknownReason},
+		{"post_bodyless", balanced, untrusted(), http.MethodPost, "/graphql", false, session.TaintExternalPublishAfterUntrustedReason},
+		{"put_body", balanced, untrusted(), http.MethodPut, "/records/1", true, session.TaintExternalPublishAfterUntrustedReason},
+		{"patch_body", balanced, untrusted(), http.MethodPatch, "/records/1", true, session.TaintExternalPublishAfterUntrustedReason},
+		{"delete_body", balanced, untrusted(), http.MethodDelete, "/records/1", true, session.TaintExternalPublishAfterUntrustedReason},
+		{"extension_body", balanced, untrusted(), "SEARCH", "/records", true, session.TaintExternalPublishAfterUntrustedReason},
+		{"protected_path", balanced, untrusted(), http.MethodPost, "/x/admin/y", true, session.TaintExternalPublishAfterUntrustedReason},
+		{"strict", strict, untrusted(), http.MethodPost, "/graphql", true, session.TaintExternalPublishAfterUntrustedReason},
+		{"permissive_unchanged", permissive, untrusted(), http.MethodPost, "/graphql", true, "taint_permissive_observe_only"},
+		{"hostile", balanced, hostile, http.MethodPost, "/graphql", true, "sensitive_action_after_hostile_external_exposure"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			u, err := url.Parse("https://api.vendor.example" + tc.path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			got := evaluateHTTPTaint(tc.cfg, tc.rec, tc.method, u, tc.body)
+			if got.Result.Reason != tc.wantReason {
+				t.Fatalf("reason=%q decision=%s class=%s, want %q", got.Result.Reason, got.Result.Decision, got.ActionClass, tc.wantReason)
+			}
+			if tc.wantReason == session.TaintHTTPEffectUnknownReason {
+				if got.Result.Decision != session.PolicyAllow || got.ActionClass != session.ActionClassUnknown || !strings.HasPrefix(got.ActionRef, "publish:") {
+					t.Fatalf("effect-unknown decision=%+v class=%s ref=%q", got.Result, got.ActionClass, got.ActionRef)
+				}
+			}
+		})
+	}
+
+	t.Run("mcp_http_endpoint", func(t *testing.T) {
+		u, err := url.Parse("https://mcp.vendor.example/mcp")
+		if err != nil {
+			t.Fatal(err)
+		}
+		got := evaluateHTTPTaint(balanced, untrusted(), http.MethodPost, u, true)
+		if got.Result.Reason == session.TaintHTTPEffectUnknownReason {
+			t.Fatalf("configured MCP endpoint used effect-unknown: %+v", got.Result)
+		}
+	})
+	t.Run("automatic_redirect", func(t *testing.T) {
+		u, err := url.Parse("https://api.vendor.example/graphql")
+		if err != nil {
+			t.Fatal(err)
+		}
+		got := evaluateHTTPActionTaint(balanced, untrusted(), http.MethodPost, u, true, nil, true)
+		if got.Result.Reason != session.TaintExternalPublishAfterUntrustedReason {
+			t.Fatalf("redirected POST reason=%q", got.Result.Reason)
+		}
+	})
+}
