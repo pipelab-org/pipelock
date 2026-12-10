@@ -915,7 +915,14 @@ type AgentCardScanResult struct {
 	// changed, which observability records), but the change did not enforce.
 	// Distinguishes an adopted change from a blocked one for downstream audit.
 	DriftAdopted bool
-	FirstSeen    bool
+	// DriftRejected is true when the drift evaluation itself refused the change:
+	// an endpoint or structural change, or a descriptive change that introduced
+	// a cue class. It is NOT the negation of DriftAdopted: an acceptable
+	// descriptive change that field scanning or signature verification then
+	// rejected has DriftAdopted false (nothing was adopted) but DriftRejected
+	// false (the drift evaluation had no objection).
+	DriftRejected bool
+	FirstSeen     bool
 	// BaselineCapacityExceeded reports that this card could not be safely
 	// verified without replacing a different trusted baseline.
 	BaselineCapacityExceeded bool
@@ -933,9 +940,11 @@ type AgentCardScanResult struct {
 
 // HasCardIntegrityFinding reports whether the Agent Card failed a card-level
 // integrity check (verified drift, baseline capacity exhaustion, or signature
-// verification), independent of any field-level content matches.
+// verification), independent of any field-level content matches. A descriptive
+// change the drift evaluation accepted is not an integrity failure even when a
+// field-level match rejected the card and so kept it from being adopted.
 func (r AgentCardScanResult) HasCardIntegrityFinding() bool {
-	return (r.DriftDetected && !r.DriftAdopted) ||
+	return r.DriftRejected ||
 		r.BaselineCapacityExceeded ||
 		r.SignatureFailed ||
 		(!r.Clean && r.Findings.Clean)
@@ -1089,6 +1098,7 @@ func scanAgentCard(ctx context.Context, body []byte, sc *scanner.Scanner, baseli
 			result.Reason = "a2a: Agent Card baseline capacity exhausted; card cannot be safely verified"
 		}
 		if outcome.block {
+			result.DriftRejected = true
 			result.Clean = false
 			if result.Action == "" {
 				result.Action = cfg.Action
@@ -1142,6 +1152,7 @@ func applyFreshDriftOutcome(result *AgentCardScanResult, fresh cardDriftOutcome,
 	result.DriftAdopted = fresh.adopted
 	result.FirstSeen = fresh.firstSeen
 	result.BaselineCapacityExceeded = fresh.capacityExceeded
+	result.DriftRejected = fresh.block
 	if !fresh.block && !fresh.capacityExceeded {
 		return
 	}

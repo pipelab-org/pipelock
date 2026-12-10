@@ -204,12 +204,22 @@ func TestApplyFreshDriftOutcome_CapacityForcesBlock(t *testing.T) {
 	if structural.Action != config.ActionWarn {
 		t.Fatalf("structural drift action = %q, want the configured %q", structural.Action, config.ActionWarn)
 	}
+	if !structural.DriftRejected {
+		t.Fatal("a refused re-evaluated drift must be marked DriftRejected so it stays an integrity finding")
+	}
 
 	// A clean re-evaluation must not invent a block.
 	ok := AgentCardScanResult{Clean: true}
 	applyFreshDriftOutcome(&ok, cardDriftOutcome{}, cfg)
 	if !ok.Clean || ok.Action != "" {
 		t.Fatalf("a clean re-evaluation produced %+v, want clean with no action", ok)
+	}
+
+	// A re-evaluation that now accepts the change clears an earlier refusal.
+	refused := AgentCardScanResult{Clean: false, DriftRejected: true}
+	applyFreshDriftOutcome(&refused, cardDriftOutcome{changed: true, adopted: true}, cfg)
+	if refused.DriftRejected {
+		t.Fatal("an accepted re-evaluation left DriftRejected set")
 	}
 }
 

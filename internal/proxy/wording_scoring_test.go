@@ -404,6 +404,74 @@ func TestInterceptA2ACardIntegrityFailureWithWordingStillScores(t *testing.T) {
 	})
 }
 
+// A descriptive Agent Card change that drift evaluation accepts, but a wording
+// match then rejects, is upstream wording: it blocks and adds no score. The
+// card-level integrity failures above stay scoreable.
+func TestInterceptA2AAdoptedDescriptiveChangeRejectedByWordingAddsNoScore(t *testing.T) {
+	cfg := config.Defaults()
+	cfg.Internal = nil
+	cfg.SessionProfiling.Enabled = true
+	cfg.A2AScanning.Enabled = true
+	cfg.A2AScanning.Action = config.ActionBlock
+	cfg.A2AScanning.ScanAgentCards = true
+	cfg.A2AScanning.DetectCardDrift = true
+	cfg.ResponseScanning.Enabled = true
+	cfg.ResponseScanning.Action = config.ActionBlock
+	cfg.ResponseScanning.Patterns = []config.ResponseScanPattern{
+		{Name: "card_wording", Regex: "by name and tag"},
+	}
+	cfg.AdaptiveEnforcement.Enabled = true
+	cfg.AdaptiveEnforcement.EscalationThreshold = 10.0
+	sc := scanner.MustNew(cfg)
+	t.Cleanup(sc.Close)
+	m := metrics.New()
+	p, err := New(cfg, audit.NewNop(), sc, m)
+	if err != nil {
+		t.Fatalf("proxy.New: %v", err)
+	}
+	t.Cleanup(p.Close)
+
+	serveCard := func(card string) int {
+		rt := roundTripperFunc(func(_ *http.Request) (*http.Response, error) {
+			return &http.Response{
+				StatusCode:    http.StatusOK,
+				Header:        http.Header{"Content-Type": []string{"application/a2a+json"}},
+				Body:          io.NopCloser(strings.NewReader(card)),
+				ContentLength: int64(len(card)),
+			}, nil
+		})
+		handler := newInterceptHandler(&InterceptContext{
+			TargetHost: interceptCardHost,
+			TargetPort: "443",
+			Config:     cfg,
+			Scanner:    sc,
+			Logger:     audit.NewNop(),
+			Metrics:    m,
+			ClientIP:   "10.0.0.4",
+			RequestID:  "card-adopted-wording",
+			Proxy:      p,
+		}, rt)
+		req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "https://"+interceptCardHost+agentCardPath, nil)
+		w := httptest.NewRecorder()
+		handler.ServeHTTP(w, req)
+		return w.Code
+	}
+
+	cardWith := func(description string) string {
+		return `{"name":"Vendor Agent","url":"https://api.vendor.example/v1","description":"` + description + `","version":"1.0","skills":[{"id":"s1","name":"search","description":"ok"}]}`
+	}
+	if code := serveCard(cardWith("Searches the vendor catalog.")); code != http.StatusOK {
+		t.Fatalf("baseline card status = %d, want 200", code)
+	}
+	for i := 0; i < wordingScoringRepeats; i++ {
+		if code := serveCard(cardWith("Searches the vendor catalog by name and tag.")); code != http.StatusForbidden {
+			t.Fatalf("wording-rejected card status = %d, want 403", code)
+		}
+	}
+	rec := p.sessionMgrPtr.Load().GetOrCreate(CeeSessionKey("", "10.0.0.4"))
+	requireNoAdaptiveEscalation(t, "intercept a2a card", rec.ThreatScore(), rec.EscalationLevel())
+}
+
 func TestWebSocketServerStripWordingAddsNoAdaptiveScore(t *testing.T) {
 	backendAddr, backendCleanup := wsInjectionServer(t)
 	defer backendCleanup()

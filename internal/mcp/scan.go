@@ -1633,7 +1633,7 @@ func agentCardToVerdict(rpcID json.RawMessage, result AgentCardScanResult, cfg *
 	}
 
 	kinds := ResponseTaintFindingKinds(verdict)
-	if result.BaselineCapacityExceeded || (result.DriftDetected && !result.DriftAdopted) {
+	if result.BaselineCapacityExceeded || result.DriftRejected {
 		kinds = session.MergeFindingKinds(kinds, []session.HostileFindingKind{session.FindingAgentCard})
 	}
 	if len(kinds) == 0 {

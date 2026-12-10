@@ -321,7 +321,7 @@ func TestMCPA2AFindingKindsSurviveSyntheticMatches(t *testing.T) {
 }
 
 func TestMCPAgentCardAndProvenanceFindingKinds(t *testing.T) {
-	card := agentCardToVerdict(json.RawMessage("1"), AgentCardScanResult{DriftDetected: true, Findings: A2AScanResult{Clean: true}}, nil)
+	card := agentCardToVerdict(json.RawMessage("1"), AgentCardScanResult{DriftDetected: true, DriftRejected: true, Findings: A2AScanResult{Clean: true}}, nil)
 	if got := ResponseTaintFindingKinds(card); !slices.Equal(got, []session.HostileFindingKind{session.FindingAgentCard}) {
 		t.Fatalf("card cause=%v", got)
 	}
