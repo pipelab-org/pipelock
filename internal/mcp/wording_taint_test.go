@@ -47,6 +47,20 @@ func TestPhraseOnlyToolPoisonIsWordingNotTamperingProof(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("refused credential acknowledgment with phrase finding keeps acknowledgment cause", func(t *testing.T) {
+		result := tools.ToolScanResult{
+			Matches: []tools.ToolScanMatch{{
+				ToolPoison:    []string{"Credential Request Directive"},
+				CredentialAck: tools.CredentialAckToolChanged,
+			}},
+		}
+		got := toolTaintFindingKinds(result, true, false)
+		want := session.MergeFindingKinds(wording, []session.HostileFindingKind{session.FindingToolAcknowledgment})
+		if !slices.Equal(got, want) {
+			t.Fatalf("stale credential ack kinds = %v, want %v", got, want)
+		}
+	})
 }
 
 // Delivered by mcp_tool_scanning.action: warn, a phrase-only listing match

@@ -923,10 +923,22 @@ type AgentCardScanResult struct {
 
 	// SignatureVerified is true when the card carried a signature that verified
 	// against a trusted key scoped to the card's origin. SignatureKeyID is the
-	// verifying key_id, for the positive attestation receipt. A signature that
-	// failed to verify is reported via Clean=false + Reason, not these fields.
+	// verifying key_id, for the positive attestation receipt. SignatureFailed is
+	// true when signature verification failed or an unsigned card was rejected
+	// under require_signed_agent_cards.
 	SignatureVerified bool
+	SignatureFailed   bool
 	SignatureKeyID    string
+}
+
+// HasCardIntegrityFinding reports whether the Agent Card failed a card-level
+// integrity check (verified drift, baseline capacity exhaustion, or signature
+// verification), independent of any field-level content matches.
+func (r AgentCardScanResult) HasCardIntegrityFinding() bool {
+	return (r.DriftDetected && !r.DriftAdopted) ||
+		r.BaselineCapacityExceeded ||
+		r.SignatureFailed ||
+		(!r.Clean && r.Findings.Clean)
 }
 
 // ScanAgentCard parses and scans an Agent Card response for skill poisoning
@@ -1170,6 +1182,7 @@ func applyCardSignatureVerification(result *AgentCardScanResult, sig CardSignatu
 		result.SignatureKeyID = sig.KeyID
 	case SigOutcomeFailed:
 		result.Clean = false
+		result.SignatureFailed = true
 		if result.Action == "" {
 			result.Action = cfg.Action
 		}
@@ -1179,6 +1192,7 @@ func applyCardSignatureVerification(result *AgentCardScanResult, sig CardSignatu
 	case SigOutcomeUnsigned:
 		if cfg.RequireSignedAgentCards {
 			result.Clean = false
+			result.SignatureFailed = true
 			if result.Action == "" {
 				result.Action = cfg.Action
 			}

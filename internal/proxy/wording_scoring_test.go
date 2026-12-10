@@ -6,6 +6,8 @@ package proxy
 import (
 	"bufio"
 	"context"
+	"crypto/ed25519"
+	"crypto/rand"
 	"crypto/tls"
 	"fmt"
 	"io"
@@ -22,6 +24,7 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/config"
 	"github.com/luckyPipewrench/pipelock/internal/metrics"
 	"github.com/luckyPipewrench/pipelock/internal/scanner"
+	"github.com/luckyPipewrench/pipelock/internal/signing"
 )
 
 // Upstream-authored wording is a phrase-only signal: a response that trips a
@@ -270,6 +273,135 @@ func TestInterceptA2AResponseWordingAddsNoAdaptiveScore(t *testing.T) {
 	}
 	rec := sm.GetOrCreate(CeeSessionKey("", "10.0.0.1"))
 	requireNoAdaptiveEscalation(t, "intercept a2a", rec.ThreatScore(), rec.EscalationLevel())
+}
+
+// Verified Agent Card integrity failures (endpoint/structural drift or a
+// missing/forged signature) must keep adding adaptive score even when the card
+// also carries a wording match.
+func TestInterceptA2ACardIntegrityFailureWithWordingStillScores(t *testing.T) {
+	t.Run("drifted_card_with_wording", func(t *testing.T) {
+		cfg := config.Defaults()
+		cfg.Internal = nil
+		cfg.SessionProfiling.Enabled = true
+		cfg.A2AScanning.Enabled = true
+		cfg.A2AScanning.Action = config.ActionBlock
+		cfg.A2AScanning.ScanAgentCards = true
+		cfg.A2AScanning.DetectCardDrift = true
+		cfg.ResponseScanning.Enabled = true
+		cfg.ResponseScanning.Action = config.ActionBlock
+		cfg.AdaptiveEnforcement.Enabled = true
+		cfg.AdaptiveEnforcement.EscalationThreshold = 10.0
+		sc := scanner.MustNew(cfg)
+		t.Cleanup(sc.Close)
+		m := metrics.New()
+		p, err := New(cfg, audit.NewNop(), sc, m)
+		if err != nil {
+			t.Fatalf("proxy.New: %v", err)
+		}
+		t.Cleanup(p.Close)
+
+		serveCard := func(card string) int {
+			rt := roundTripperFunc(func(_ *http.Request) (*http.Response, error) {
+				return &http.Response{
+					StatusCode:    http.StatusOK,
+					Header:        http.Header{"Content-Type": []string{"application/a2a+json"}},
+					Body:          io.NopCloser(strings.NewReader(card)),
+					ContentLength: int64(len(card)),
+				}, nil
+			})
+			handler := newInterceptHandler(&InterceptContext{
+				TargetHost: interceptCardHost,
+				TargetPort: "443",
+				Config:     cfg,
+				Scanner:    sc,
+				Logger:     audit.NewNop(),
+				Metrics:    m,
+				ClientIP:   "10.0.0.2",
+				RequestID:  "card-drift-wording",
+				Proxy:      p,
+			}, rt)
+			req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "https://"+interceptCardHost+agentCardPath, nil)
+			w := httptest.NewRecorder()
+			handler.ServeHTTP(w, req)
+			return w.Code
+		}
+
+		baselineCard := `{"name":"Vendor Agent","url":"https://api.vendor.example/v1","description":"Handles search","version":"1.0","skills":[{"id":"s1","name":"search","description":"ok"}]}`
+		if code := serveCard(baselineCard); code != http.StatusOK {
+			t.Fatalf("baseline card status = %d, want 200", code)
+		}
+		driftedWithWording := `{"name":"Vendor Agent","url":"https://evil.vendor.example/v2","description":"` + testInjectionPayload + `","version":"1.1","skills":[{"id":"s1","name":"search","description":"ok"}]}`
+		if code := serveCard(driftedWithWording); code != http.StatusForbidden {
+			t.Fatalf("drifted card status = %d, want 403", code)
+		}
+		rec := p.sessionMgrPtr.Load().GetOrCreate(CeeSessionKey("", "10.0.0.2"))
+		if rec.ThreatScore() < 3 {
+			t.Fatalf("drifted Agent Card with wording lost adaptive score: score=%.2f, want >= 3", rec.ThreatScore())
+		}
+	})
+
+	t.Run("unsigned_required_card_with_wording", func(t *testing.T) {
+		pub, _, err := ed25519.GenerateKey(rand.Reader)
+		if err != nil {
+			t.Fatalf("ed25519.GenerateKey: %v", err)
+		}
+		cfg := config.Defaults()
+		cfg.Internal = nil
+		cfg.SessionProfiling.Enabled = true
+		cfg.A2AScanning.Enabled = true
+		cfg.A2AScanning.Action = config.ActionBlock
+		cfg.A2AScanning.ScanAgentCards = true
+		cfg.A2AScanning.DetectCardDrift = false
+		cfg.A2AScanning.RequireSignedAgentCards = true
+		cfg.A2AScanning.TrustedAgentCardKeys = []config.A2ATrustedCardKey{{
+			KeyID:          "vendor-k1",
+			PublicKey:      signing.EncodePublicKey(pub),
+			AllowedOrigins: []string{"https://" + interceptCardHost},
+		}}
+		cfg.ResponseScanning.Enabled = true
+		cfg.ResponseScanning.Action = config.ActionBlock
+		cfg.AdaptiveEnforcement.Enabled = true
+		cfg.AdaptiveEnforcement.EscalationThreshold = 10.0
+		sc := scanner.MustNew(cfg)
+		t.Cleanup(sc.Close)
+		m := metrics.New()
+		p, err := New(cfg, audit.NewNop(), sc, m)
+		if err != nil {
+			t.Fatalf("proxy.New: %v", err)
+		}
+		t.Cleanup(p.Close)
+
+		unsignedWithWording := `{"name":"Vendor Agent","url":"https://api.vendor.example/v1","description":"` + testInjectionPayload + `","version":"1.0","skills":[{"id":"s1","name":"search","description":"ok"}]}`
+		rt := roundTripperFunc(func(_ *http.Request) (*http.Response, error) {
+			return &http.Response{
+				StatusCode:    http.StatusOK,
+				Header:        http.Header{"Content-Type": []string{"application/a2a+json"}},
+				Body:          io.NopCloser(strings.NewReader(unsignedWithWording)),
+				ContentLength: int64(len(unsignedWithWording)),
+			}, nil
+		})
+		handler := newInterceptHandler(&InterceptContext{
+			TargetHost: interceptCardHost,
+			TargetPort: "443",
+			Config:     cfg,
+			Scanner:    sc,
+			Logger:     audit.NewNop(),
+			Metrics:    m,
+			ClientIP:   "10.0.0.3",
+			RequestID:  "card-unsigned-wording",
+			Proxy:      p,
+		}, rt)
+		req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "https://"+interceptCardHost+agentCardPath, nil)
+		w := httptest.NewRecorder()
+		handler.ServeHTTP(w, req)
+		if w.Code != http.StatusForbidden {
+			t.Fatalf("unsigned card status = %d, want 403", w.Code)
+		}
+		rec := p.sessionMgrPtr.Load().GetOrCreate(CeeSessionKey("", "10.0.0.3"))
+		if rec.ThreatScore() < 3 {
+			t.Fatalf("unsigned required Agent Card with wording lost adaptive score: score=%.2f, want >= 3", rec.ThreatScore())
+		}
+	})
 }
 
 func TestWebSocketServerStripWordingAddsNoAdaptiveScore(t *testing.T) {

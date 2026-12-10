@@ -3313,6 +3313,7 @@ func newInterceptHandler(
 		// through drift detection; all other A2A responses use the walker.
 		if isA2A {
 			var a2aRespResult mcp.A2AScanResult
+			var a2aCardIntegrityFinding bool
 			if mcp.IsAgentCardPath(r.URL.Path) {
 				cardKey := mcp.CardCacheKeyFromRequest(r.URL.String(), r.Header.Get("Authorization"))
 				var baseline *mcp.CardBaseline
@@ -3353,6 +3354,7 @@ func newInterceptHandler(
 				}
 				a2aRespResult = cardResult.Findings
 				a2aRespResult.Clean = cardResult.Clean
+				a2aCardIntegrityFinding = cardResult.HasCardIntegrityFinding()
 				// Promote card-level findings to the result.
 				if !cardResult.Clean {
 					if a2aRespResult.Action == "" {
@@ -3435,7 +3437,7 @@ func newInterceptHandler(
 						// Score-neutral: see header-scan path above.
 					case a2aRespResult.IsConfigMismatch():
 						interceptRecordFinding(ic, session.SignalNearMiss, scannerLabelA2A, a2aRespResult.Reason)
-					case a2aResponseIsWordingOnly(a2aRespResult):
+					case !a2aCardIntegrityFinding && a2aResponseIsWordingOnly(a2aRespResult):
 						// Upstream wording only: block, but add no score.
 						interceptRecordFinding(ic, upstreamWordingSignal(), scannerLabelA2A, a2aRespResult.Reason)
 					default:

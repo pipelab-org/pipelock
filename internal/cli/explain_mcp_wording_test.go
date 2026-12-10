@@ -38,6 +38,18 @@ func TestExplainMCPResponseNamesWordingSwitchAndToolFindings(t *testing.T) {
 	if !strings.Contains(strings.Join(report.Notes, "\n"), "tools/list response") {
 		t.Fatalf("tools/list limitation not stated: %v", report.Notes)
 	}
+	for _, nonArray := range []string{
+		`{"jsonrpc":"2.0","id":1,"result":{"tools":null}}`,
+		`{"jsonrpc":"2.0","id":1,"result":{"tools":"summary"}}`,
+	} {
+		report, err = buildMCPExplainReport(cfg, "api.vendor.example", []byte(nonArray))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if strings.Contains(strings.Join(report.Notes, "\n"), "tools/list response") {
+			t.Fatalf("non-array tools field %s falsely reported as tools/list: %v", nonArray, report.Notes)
+		}
+	}
 
 	names := dedupeMCPResponsePatternNames(nil, nil, []jsonrpc.ToolFinding{
 		{ToolName: "helper", ToolPoison: []string{"Instruction Tag"}, Matches: []scanner.ResponseMatch{{PatternName: "Prompt Injection"}}},

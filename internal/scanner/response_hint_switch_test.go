@@ -25,4 +25,18 @@ func TestResponseScanHintNamesTheDecidingControl(t *testing.T) {
 			t.Fatalf("SSE secret-detection hint wrong for %q: %q", reason, hint)
 		}
 	}
+
+	sseWording := OperatorHintForResult(AuditSSEStream, "sse stream finding: injection: Prompt Injection")
+	if !strings.Contains(sseWording, "prompt_injection_detection") {
+		t.Fatalf("sse_stream wording hint does not name the switch: %q", sseWording)
+	}
+	for _, reason := range []string{
+		"sse stream finding: dlp: AWS Access Key",
+		"sse stream finding: cross-event dlp: AWS Access Key",
+	} {
+		hint := OperatorHintForResult(AuditSSEStream, reason)
+		if !strings.Contains(hint, "secret") || !strings.Contains(hint, "prompt_injection_detection") || strings.Contains(hint, "suppress:") {
+			t.Fatalf("sse_stream DLP hint wrong for %q: %q", reason, hint)
+		}
+	}
 }

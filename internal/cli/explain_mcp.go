@@ -605,5 +605,6 @@ func responseIsToolsList(line []byte) bool {
 	if err := json.Unmarshal(line, &response); err != nil {
 		return false
 	}
-	return len(response.Result.Tools) > 0
+	trimmed := bytes.TrimSpace(response.Result.Tools)
+	return len(trimmed) > 0 && trimmed[0] == '['
 }

@@ -148,6 +148,9 @@ func toolTaintFindingKinds(result tools.ToolScanResult, poisoned, acknowledged b
 			if finding.DriftDetected {
 				kinds = append(kinds, session.FindingToolDrift)
 			}
+			if finding.CredentialAck != "" && finding.CredentialAck != tools.CredentialAckAcknowledged {
+				kinds = append(kinds, session.FindingToolAcknowledgment)
+			}
 		}
 		if len(kinds) == 0 {
 			kinds = append(kinds, session.FindingUnattributed)
