@@ -332,6 +332,15 @@ func TestMCPAgentCardAndProvenanceFindingKinds(t *testing.T) {
 	if got := ResponseTaintFindingKinds(adopted); !slices.Equal(got, []session.HostileFindingKind{session.FindingWording}) {
 		t.Fatalf("adopted descriptive drift became hostile evidence: %v", got)
 	}
+	// A signature failure is a card-integrity fact independent of any wording
+	// match on the same card, so it still attributes the verdict to the card.
+	sigFailed := agentCardToVerdict(json.RawMessage("1"), AgentCardScanResult{
+		SignatureFailed: true,
+		Findings:        A2AScanResult{InjectFindings: []scanner.ResponseMatch{{PatternName: "wording"}}},
+	}, nil)
+	if got := ResponseTaintFindingKinds(sigFailed); !slices.Contains(got, session.FindingAgentCard) {
+		t.Fatalf("signature-failed card with wording lost its card cause: %v", got)
+	}
 	// Even a provenance verdict with no pattern text must retain its source class.
 	verdict := ProvenanceVerdictToScanVerdict(ProvenanceVerdict{Block: true}, json.RawMessage("1"))
 	if got := ResponseTaintFindingKinds(verdict); !slices.Equal(got, []session.HostileFindingKind{session.FindingToolProvenance}) {
