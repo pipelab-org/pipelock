@@ -4,14 +4,12 @@
 package decide
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"slices"
 	"strconv"
 	"strings"
 
-	"github.com/luckyPipewrench/pipelock/internal/checker"
 	"github.com/luckyPipewrench/pipelock/internal/config"
 	"github.com/luckyPipewrench/pipelock/internal/extract"
 	"github.com/luckyPipewrench/pipelock/internal/mcp/policy"
@@ -101,13 +99,11 @@ const (
 
 // Evidence records why a decision was made.
 type Evidence struct {
-	// checkerBlock retains external scan failures and response refusals through audit mode.
-	checkerBlock bool
-	Scanner      string `json:"scanner"`            // which scanner triggered (dlp, injection, policy)
-	Pattern      string `json:"pattern"`            // pattern name or rule name
-	Severity     string `json:"severity,omitempty"` // critical, high, medium, low
-	Detail       string `json:"detail,omitempty"`   // human-readable detail
-	Action       string `json:"action"`             // block, warn (determines outcome)
+	Scanner  string `json:"scanner"`            // which scanner triggered (dlp, injection, policy)
+	Pattern  string `json:"pattern"`            // pattern name or rule name
+	Severity string `json:"severity,omitempty"` // critical, high, medium, low
+	Detail   string `json:"detail,omitempty"`   // human-readable detail
+	Action   string `json:"action"`             // block, warn (determines outcome)
 	// core marks a finding from the built-in core credential floor, which
 	// blocks even when enforce is off.
 	core bool
@@ -166,8 +162,8 @@ func decideShell(ctx context.Context, cfg *config.Config, sc *scanner.Scanner, p
 	// operator turns the optional layer off, and the action resolves to block
 	// when only the floor is live.
 	if sc.ResponseScanningEnabled() {
-		injResult := sc.ScanHookInjection(checker.WithItemContext(context.Background(), checker.FileFields("")...), p.Command, "decide", false)
-		evidence = append(evidence, evidenceFromHookInjection(injResult, sc.ResponseAction(), false)...)
+		injResult := sc.ScanResponse(context.Background(), p.Command)
+		evidence = append(evidence, evidenceFromInjection(injResult, sc.ResponseAction())...)
 	}
 
 	// Policy: map shell execution to tool name "bash" to reuse existing rules.
@@ -238,19 +234,10 @@ func decideMCP(cfg *config.Config, sc *scanner.Scanner, policyCfg *policy.Config
 		}
 	}
 
-	// DLP retains the MCP input toggle. An explicit hook selection owns
-	// injection independently; absent a selection, preserve the legacy gate.
 	if p.ToolInput != "" && cfg.MCPInputScanning.Enabled {
 		evidence = append(evidence, evidenceFromJSONDLP(sc, scanText, p.ToolInput, argStrings)...)
-	}
-	selection := sc.InjectionPolicy().For(config.InjectionSurfaceHookToolInput)
-	if p.ToolInput != "" && (cfg.MCPInputScanning.Enabled || selection.Source == config.InjectionPolicySourceSurface) {
-		action := cfg.MCPInputScanning.Action
-		if selection.Source == config.InjectionPolicySourceSurface {
-			action = selection.Mode
-		}
-		injResult := sc.ScanHookInjection(hookToolInputContext(p.ToolInput), scanText, "decide", false)
-		evidence = append(evidence, evidenceFromHookInjection(injResult, action, false)...)
+		injResult := sc.ScanResponse(context.Background(), scanText)
+		evidence = append(evidence, evidenceFromInjection(injResult, cfg.MCPInputScanning.Action)...)
 	}
 
 	// Policy: check tool name + args. Pass raw JSON so arg_key rules can
@@ -422,8 +409,8 @@ func decideToolUse(cfg *config.Config, sc *scanner.Scanner, policyCfg *policy.Co
 		evidence = append(evidence, evidenceFromJSONDLP(sc, scanText, p.ToolInput, argStrings)...)
 
 		if sc.ResponseScanningEnabled() {
-			injResult := sc.ScanHookInjection(hookToolInputContext(p.ToolInput), scanText, "decide", false)
-			evidence = append(evidence, evidenceFromHookInjection(injResult, sc.ResponseAction(), false)...)
+			injResult := sc.ScanResponse(context.Background(), scanText)
+			evidence = append(evidence, evidenceFromInjection(injResult, sc.ResponseAction())...)
 		}
 	}
 
@@ -453,8 +440,8 @@ func decideFileContent(cfg *config.Config, sc *scanner.Scanner, policyCfg *polic
 		evidence = append(evidence, evidenceFromDLP(dlpResult)...)
 
 		if sc.ResponseScanningEnabled() {
-			injResult := sc.ScanHookInjection(checker.WithItemContext(context.Background(), checker.FileFields(filePath)...), content, "decide", toolName == "read_file")
-			evidence = append(evidence, evidenceFromHookInjection(injResult, sc.ResponseAction(), toolName == "read_file")...)
+			injResult := sc.ScanResponse(context.Background(), content)
+			evidence = append(evidence, evidenceFromInjection(injResult, sc.ResponseAction())...)
 		}
 	}
 
@@ -491,7 +478,7 @@ func buildDecision(cfg *config.Config, evidence []Evidence) Decision {
 	// Warn-only findings or enforce=false: allow with advisory message. Audit
 	// mode never releases incomplete typed inspection or the core credential
 	// floor, matching the proxy transports.
-	mustBlock := slices.ContainsFunc(evidence, func(e Evidence) bool { return e.core || e.inspectionIncomplete || e.checkerBlock })
+	mustBlock := slices.ContainsFunc(evidence, func(e Evidence) bool { return e.core || e.inspectionIncomplete })
 	if !mustBlock && (strictest == config.ActionWarn || !cfg.EnforceEnabled()) {
 		verb := "warning"
 		if !cfg.EnforceEnabled() {
@@ -549,22 +536,9 @@ func evidenceFromDLP(result scanner.TextDLPResult) []Evidence {
 	return ev
 }
 
-// evidenceFromHookInjection preserves the side's existing audit policy. Completed
-// request findings are observed with enforce=false; external response refusals
-// and checker failures keep their unconditional refusal.
-func evidenceFromHookInjection(result scanner.ResponseScanResult, cfgAction string, inbound bool) []Evidence {
-	evidence := evidenceFromInjection(result, cfgAction)
-	if !inbound && !result.Failed() {
-		for i := range evidence {
-			evidence[i].checkerBlock = false
-		}
-	}
-	return evidence
-}
-
 func evidenceFromInjection(result scanner.ResponseScanResult, cfgAction string) []Evidence {
 	if result.Failed() {
-		return []Evidence{{Scanner: scanner.DecideStructuralLabel, Detail: "response scan failed: " + result.ScanError, Action: config.ActionBlock, checkerBlock: result.Assessment.Checker != "" && result.Assessment.Checker != scanner.InjectionCheckerBasic}}
+		return []Evidence{{Scanner: scanner.DecideStructuralLabel, Detail: "response scan failed: " + result.ScanError, Action: config.ActionBlock}}
 	}
 	// Global warn-only wording findings are advisory evidence: they surface to
 	// the user without enforcing, and never carry the matched text.
@@ -580,17 +554,16 @@ func evidenceFromInjection(result scanner.ResponseScanResult, cfgAction string) 
 	if result.Clean {
 		return ev
 	}
-	action := result.EnforcementAction(cfgAction)
+	action := cfgAction
 	if action == "" {
 		action = config.ActionBlock // fail-closed default
 	}
 	for _, m := range result.Matches {
 		ev = append(ev, Evidence{
-			Scanner:      scanner.DecideInjectionLabel,
-			Pattern:      m.PatternName,
-			Detail:       m.MatchText,
-			Action:       action,
-			checkerBlock: result.CheckerBlocked(),
+			Scanner: scanner.DecideInjectionLabel,
+			Pattern: m.PatternName,
+			Detail:  m.MatchText,
+			Action:  action,
 		})
 	}
 	return ev
@@ -645,36 +618,4 @@ func IncompleteCheckLine(d Decision) string {
 		}
 	}
 	return ""
-}
-
-// hookFilePathKeys are the tool-input keys hook clients use to name a file.
-var hookFilePathKeys = []string{"file_path", "path", "notebook_path"}
-
-// hookToolInputContext derives checker file categories from a hook's tool
-// input. Only the categories leave this function, never the path itself.
-func hookToolInputContext(toolInput string) context.Context {
-	unparseable := []checker.ContextValue{
-		checker.AbsentField(checker.FieldFileKind, checker.AbsentUnparseable),
-		checker.AbsentField(checker.FieldPathRole, checker.AbsentUnparseable),
-	}
-	var fields map[string]json.RawMessage
-	if json.Unmarshal([]byte(toolInput), &fields) != nil || fields == nil {
-		// fields stays nil for a top-level JSON null.
-		return checker.WithItemContext(context.Background(), unparseable...)
-	}
-	for _, key := range hookFilePathKeys {
-		raw, present := fields[key]
-		if !present {
-			continue
-		}
-		var path string
-		if bytes.Equal(bytes.TrimSpace(raw), []byte("null")) || json.Unmarshal(raw, &path) != nil {
-			// A path key whose value isn't a string (null included) can't be classified.
-			return checker.WithItemContext(context.Background(), unparseable...)
-		}
-		if path != "" {
-			return checker.WithItemContext(context.Background(), checker.FileFields(path)...)
-		}
-	}
-	return checker.WithItemContext(context.Background(), checker.FileFields("")...)
 }

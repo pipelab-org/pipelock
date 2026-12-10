@@ -320,10 +320,11 @@ func mcpResponseLogFields(opts mcp.MCPProxyOpts) (action, trust, server string) 
 
 func formatMCPResponseLogFields(opts mcp.MCPProxyOpts) string {
 	action, trust, server := mcpResponseLogFields(opts)
-	ctx := scanner.WithInjectionSurface(context.Background(), config.InjectionSurfaceMCPToolResult)
-	wording := opts.Scanner.PromptInjectionModeFor(ctx)
+	// One global wording control governs every phrase-only check, so the
+	// startup line reports that setting, with allow shown as off.
+	wording := opts.Scanner.PromptInjectionMode()
 	if wording == config.ActionAllow {
-		wording = config.InjectionModeOff
+		wording = "off"
 	}
 	return fmt.Sprintf("response=%s (dlp/trust), wording=%s, trust=%s, server=%s", action, wording, trust, server)
 }

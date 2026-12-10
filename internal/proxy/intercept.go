@@ -26,7 +26,6 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/blockreason"
 	"github.com/luckyPipewrench/pipelock/internal/capture"
 	"github.com/luckyPipewrench/pipelock/internal/certgen"
-	"github.com/luckyPipewrench/pipelock/internal/checker"
 	"github.com/luckyPipewrench/pipelock/internal/config"
 	contractruntime "github.com/luckyPipewrench/pipelock/internal/contract/runtime"
 	"github.com/luckyPipewrench/pipelock/internal/decide"
@@ -3480,7 +3479,7 @@ func newInterceptHandler(
 		var responseWarned bool
 		var recoveryAssessment scanner.InjectionAssessment
 		if ic.Scanner.ResponseScanningEnabled() && (!interceptAuthenticatedArtifact || structured != nil) {
-			scanResult := scanStructuredResponse(checker.WithItemContext(r.Context(), checker.ContentTypeField(resp.Header.Get("Content-Type"))), ic.Scanner, ic.Config, respBody, r.URL.String(), structured)
+			scanResult := scanStructuredResponse(r.Context(), ic.Scanner, ic.Config, respBody, r.URL.String(), structured)
 			scanResult = retainStructuredShieldScan(preShieldScan, scanResult, respBody, structured)
 			responseFindingKinds = session.MergeFindingKinds(responseFindingKinds, responseScanFindingKinds(scanResult))
 			observeResponseFindings(responseFindingKinds)
@@ -3509,7 +3508,6 @@ func newInterceptHandler(
 				if interceptRespExempt {
 					iRespAction = config.ActionWarn
 				}
-				iRespAction = scanResult.EnforcementAction(iRespAction)
 				if scanResult.Clean {
 					iRespAction = config.ActionAllow
 				} else if scanResult.Failed() || (iRespAction == config.ActionStrip && (scanResult.TransformedContent == "" || resp.StatusCode == http.StatusPartialContent)) {
@@ -3555,7 +3553,6 @@ func newInterceptHandler(
 				if interceptRespExempt {
 					action = config.ActionWarn
 				}
-				action = scanResult.EnforcementAction(action)
 				// Adaptive enforcement: upgrade the response action before the switch.
 				// Exempt domains skip upgrade - operator's trust decision overrides escalation.
 				originalAction := action
@@ -3593,9 +3590,6 @@ func newInterceptHandler(
 					// so fail-closed to block (consistent with HITL non-terminal default).
 					if !interceptRespExempt {
 						sig := decide.UpgradedWarningSignal(originalAction, upstreamWordingSignal())
-						if scanResult.CheckerBlocked() {
-							sig = session.SignalBlock
-						}
 						interceptRecordFinding(ic, sig, responseScanLayer, reason)
 					}
 					ic.Logger.LogBlocked(actx, responseScanLayer, reason)

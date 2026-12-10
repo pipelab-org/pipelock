@@ -16,7 +16,6 @@ import (
 	"golang.org/x/net/html"
 	"golang.org/x/net/html/atom"
 
-	"github.com/luckyPipewrench/pipelock/internal/checker"
 	"github.com/luckyPipewrench/pipelock/internal/config"
 	"github.com/luckyPipewrench/pipelock/internal/scanner"
 	"github.com/luckyPipewrench/pipelock/internal/shield"
@@ -30,8 +29,6 @@ import (
 // classification-only scan surface without being delivered.
 type fetchResponseSurface struct {
 	content, title, hidden string
-	originalBytes          int64
-	contentType            string // header value; only its category reaches a checker
 	html, readabilityOK    bool
 	extractionErr          error
 	retained               []string
@@ -45,7 +42,7 @@ func (s fetchResponseSurface) articleScanText() string {
 }
 
 func deriveFetchResponse(ctx context.Context, body []byte, contentType string, target *url.URL) fetchResponseSurface {
-	surface := fetchResponseSurface{content: string(body), contentType: contentType, originalBytes: int64(len(body))}
+	surface := fetchResponseSurface{content: string(body)}
 	mediaType, valid := shieldMediaTypeEssence(contentType)
 	surface.html = valid && (mediaType == "text/html" || mediaType == "application/xhtml+xml") && !scanner.IsVerifiedImageResponseBody(body)
 	if !surface.html {
@@ -373,28 +370,6 @@ type fetchResponseScan struct {
 }
 
 func scanFetchResponse(ctx context.Context, sc *scanner.Scanner, cfg *config.Config, surface fetchResponseSurface, target string) (scanned fetchResponseScan) {
-	key := config.InjectionSurfaceHTTPResponse
-	if scanner.InjectionSurfaceFromContext(ctx) == config.InjectionSurfaceBrowserShield {
-		key = config.InjectionSurfaceBrowserShield
-	}
-	ctx = checker.WithItemContext(scanner.WithInjectionSurface(ctx, key), checker.ContentTypeField(surface.contentType))
-	defer func() {
-		text := surface.articleScanText()
-		texts := make([]string, 0, 2+len(surface.retained))
-		texts = append(texts, text, surface.hidden)
-		for _, prior := range surface.retained {
-			if !slices.Contains(texts, prior) {
-				texts = append(texts, prior)
-			}
-		}
-		opts := scanner.BufferedInjectionScan{Surface: key, Transport: TransportFetch, Content: text, Texts: texts, OriginalBytes: surface.originalBytes}
-		if !surface.html {
-			opts.UseBody = true
-			opts.Body = []byte(surface.content)
-			opts.Texts = nil
-		}
-		scanned.result = sc.ComposeBufferedInjection(ctx, opts, scanned.result)
-	}()
 	if surface.html {
 		// Fetch delivers title and content separately. Scan them together once,
 		// preserving cross-field matches; only content is a supported strip target.
@@ -453,7 +428,6 @@ func scanBeforeShield(ctx context.Context, sc *scanner.Scanner, cfg *config.Conf
 		return nil
 	}
 	contentType := responseContentType(headers)
-	ctx = checker.WithItemContext(ctx, checker.ContentTypeField(contentType))
 	if shieldLeavesBodyUnchanged(detectShieldPipelineForResponse(contentType, body, headers)) {
 		return nil
 	}
@@ -465,7 +439,7 @@ func scanBeforeShield(ctx context.Context, sc *scanner.Scanner, cfg *config.Conf
 		scanned := scanFetchBeforeShield(ctx, sc, cfg, body, headers, parsed)
 		return &scanned.result
 	}
-	result := sc.ScanBufferedInjection(ctx, scanner.BufferedInjectionScan{Surface: config.InjectionSurfaceBrowserShield, Transport: transport, UseBody: true, Body: shieldScanSurface(cfg, contentType, body, headers, target), Target: target, Suppress: cfg.Suppress})
+	result := sc.ScanResponseBodyWithSuppress(ctx, shieldScanSurface(cfg, contentType, body, headers, target), target, cfg.Suppress)
 	result.TransformedContent = "" // Original bytes are classification-only.
 	return &result
 }
@@ -476,7 +450,7 @@ func scanBeforeShield(ctx context.Context, sc *scanner.Scanner, cfg *config.Conf
 func scanFetchBeforeShield(ctx context.Context, sc *scanner.Scanner, cfg *config.Config, original []byte, headers http.Header, target *url.URL) fetchResponseScan {
 	contentType := responseContentType(headers)
 	surface := shieldScanSurface(cfg, contentType, original, headers, target.String())
-	scanned := scanFetchResponse(scanner.WithInjectionSurface(ctx, config.InjectionSurfaceBrowserShield), sc, cfg, deriveFetchResponse(ctx, surface, contentType, target), target.String())
+	scanned := scanFetchResponse(ctx, sc, cfg, deriveFetchResponse(ctx, surface, contentType, target), target.String())
 	scanned.result.TransformedContent = "" // Original bytes are classification-only.
 	return scanned
 }

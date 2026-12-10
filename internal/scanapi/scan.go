@@ -308,7 +308,7 @@ func (h *Handler) scanPromptInjection(ctx context.Context, cfg *config.Config, s
 		return h.contextErrorResponse(req.Kind, err), h.contextErrorStatus(err)
 	}
 
-	result := sc.ScanBufferedInjection(ctx, scanner.BufferedInjectionScan{Surface: config.InjectionSurfaceScanAPI, Transport: "scan_api", Direction: "request", Content: req.Input.Content})
+	result := sc.ScanResponse(ctx, req.Input.Content)
 
 	if err := ctx.Err(); err != nil {
 		return h.contextErrorResponse(req.Kind, err), h.contextErrorStatus(err)
@@ -436,7 +436,7 @@ func (h *Handler) scanToolCall(
 			dlpMatches = dlpResult.Findings()
 		}
 
-		injResult = sc.ScanBufferedInjection(ctx, scanner.BufferedInjectionScan{Surface: config.InjectionSurfaceScanAPI, Transport: "scan_api", Direction: "request", Content: scanText})
+		injResult = sc.ScanResponse(ctx, scanText)
 		if err := ctx.Err(); err != nil {
 			return h.contextErrorResponse(req.Kind, err), h.contextErrorStatus(err)
 		}

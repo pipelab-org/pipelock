@@ -138,13 +138,7 @@ func TestStructuredResponseLeadingEmptyJoin(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, part := range view.Parts {
-		if part.Role == "first_occurrence_join" {
-			if want := "\ngarden\norchard"; part.Text != want {
-				t.Fatalf("first-occurrence join = %q, want %q", part.Text, want)
-			}
-			return
-		}
+	if len(view.views) < 4 || view.views[3] != "\ngarden\norchard" {
+		t.Fatalf("unexpected first-occurrence join in %q", view.views)
 	}
-	t.Fatal("missing first-occurrence join")
 }

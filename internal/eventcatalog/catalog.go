@@ -40,7 +40,6 @@ const (
 	EventIssuerQueryAllow              = "entropy_issuer_query_allow"
 	EventIssuerQueryReplayAllow        = "entropy_issuer_query_replay_allow"
 	EventKillSwitchDeny                = "kill_switch_deny"
-	EventInjectionChecker              = "injection_checker"
 	EventLicenseExpiry                 = "license_expiry"
 	EventMCPUnknownTool                = "mcp_unknown_tool"
 	EventMediaExposure                 = "media_exposure"
@@ -114,7 +113,6 @@ func Builtins() []Descriptor {
 		{EventIssuerQueryAllow, "", ""},
 		{EventIssuerQueryReplayAllow, "", ""},
 		{EventKillSwitchDeny, "critical", "block"},
-		{EventInjectionChecker, "warn", ""},
 		{EventLicenseExpiry, "warn", "warn"},
 		{EventMCPUnknownTool, "warn", "warn"},
 		{EventMediaExposure, "warn", "allow"},

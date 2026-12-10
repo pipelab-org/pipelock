@@ -24,7 +24,6 @@ import (
 	"time"
 
 	"github.com/luckyPipewrench/pipelock/internal/audit"
-	"github.com/luckyPipewrench/pipelock/internal/checker"
 	"github.com/luckyPipewrench/pipelock/internal/config"
 	"github.com/luckyPipewrench/pipelock/internal/metrics"
 	"github.com/luckyPipewrench/pipelock/internal/receipt"
@@ -257,18 +256,9 @@ func TestStructuredResponseViewsAndFailure(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	var texts []string
-	var size int64
-	for _, p := range view.Parts {
-		texts = append(texts, p.Text)
-		size += int64(len(p.Text))
-		if p.ID == "" || p.Role == "" || p.Representation == "" {
-			t.Fatal("missing checker part labels")
-		}
-	}
 	want := []string{"a", "b", "c", "null", "true", "a\nb\nc\nnull\ntrue", "a\nb", "b\na", "a\nc", "c\nnull", "null\ntrue"}
-	if !reflect.DeepEqual(texts, want) || view.OriginalBytes != int64(len(body)) || view.SubmittedBytes != size || view.Completeness.Status != checker.Partial || view.Completeness.Reason != checker.ReasonUnsupported {
-		t.Fatalf("views=%q metadata=%+v", texts, view)
+	if !reflect.DeepEqual(view.views, want) {
+		t.Fatalf("views=%q, want %q", view.views, want)
 	}
 	cfg := config.Defaults()
 	sc := scanner.MustNew(cfg)

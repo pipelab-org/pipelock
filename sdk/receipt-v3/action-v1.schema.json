@@ -218,127 +218,6 @@
       ],
       "type": "object"
     },
-    "Checker": {
-      "additionalProperties": false,
-      "allOf": [
-        {
-          "if": {
-            "properties": {
-              "selection": {
-                "const": "unavailable"
-              }
-            },
-            "required": [
-              "selection"
-            ]
-          },
-          "then": {
-            "not": {
-              "anyOf": [
-                {
-                  "required": [
-                    "config_hash"
-                  ]
-                }
-              ]
-            },
-            "properties": {
-              "disposition": {
-                "const": "not_run"
-              }
-            }
-          }
-        },
-        {
-          "if": {
-            "properties": {
-              "selection": {
-                "const": "configured"
-              }
-            },
-            "required": [
-              "selection"
-            ]
-          },
-          "then": {
-            "required": [
-              "config_hash"
-            ]
-          }
-        },
-        {
-          "if": {
-            "properties": {
-              "selection": {
-                "const": "fallback"
-              }
-            },
-            "required": [
-              "selection"
-            ]
-          },
-          "then": {
-            "required": [
-              "config_hash"
-            ]
-          }
-        }
-      ],
-      "minProperties": 1,
-      "properties": {
-        "config_hash": {
-          "minLength": 1,
-          "pattern": "^sha256:[0-9a-f]{64}$",
-          "type": "string"
-        },
-        "disposition": {
-          "enum": [
-            "error",
-            "flagged",
-            "not_run",
-            "passed"
-          ],
-          "type": "string"
-        },
-        "mode": {
-          "enum": [
-            "block",
-            "off",
-            "warn"
-          ],
-          "type": "string"
-        },
-        "selection": {
-          "enum": [
-            "configured",
-            "fallback",
-            "unavailable"
-          ],
-          "type": "string"
-        },
-        "surface": {
-          "enum": [
-            "browser_shield",
-            "hook_tool_input",
-            "hook_tool_result",
-            "http_request_body",
-            "http_response",
-            "mcp_tool_description",
-            "mcp_tool_input",
-            "mcp_tool_result",
-            "scan_api"
-          ],
-          "type": "string"
-        }
-      },
-      "required": [
-        "disposition",
-        "mode",
-        "selection",
-        "surface"
-      ],
-      "type": "object"
-    },
     "Contract": {
       "additionalProperties": false,
       "minProperties": 1,
@@ -742,9 +621,6 @@
     },
     "caller": {
       "$ref": "#/$defs/Caller"
-    },
-    "checker": {
-      "$ref": "#/$defs/Checker"
     },
     "contestation_window": {
       "minLength": 1,
