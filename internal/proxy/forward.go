@@ -4065,13 +4065,12 @@ func (p *Proxy) handleForwardHTTP(w http.ResponseWriter, r *http.Request) {
 				}
 
 				if action == config.ActionStrip {
-					// Record SignalStrip for adaptive enforcement scoring whether or
-					// not the rewrite succeeds: a refused strip still blocks, and
-					// the block path records no signal of its own.
-					// Exempt domains skip scoring - findings are logged but don't escalate.
+					// Record the zero-point wording observation whether or not the
+					// rewrite succeeds: wording in upstream text adds no score.
+					// Exempt domains skip it - findings are logged but don't escalate.
 					if !fwdRespExempt && forwardRec != nil && cfg.AdaptiveEnforcement.Enabled {
 						sessionKey := sessionKeyFor(cfg, agent, clientIP, id.Auth)
-						recordAdaptiveSignalForScope(forwardRec, adaptiveScopeForHost(fwdRespHost), session.SignalStrip, &cfg.AdaptiveEnforcement, &cfg.Airlock, decide.EscalationParams{
+						recordAdaptiveSignalForScope(forwardRec, adaptiveScopeForHost(fwdRespHost), upstreamWordingSignal(), &cfg.AdaptiveEnforcement, &cfg.Airlock, decide.EscalationParams{
 							Threshold: cfg.AdaptiveEnforcement.EscalationThreshold,
 							Logger:    p.logger,
 							Metrics:   p.metrics,

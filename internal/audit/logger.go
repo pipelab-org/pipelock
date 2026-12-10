@@ -785,13 +785,37 @@ func (l *Logger) LogMediaExposure(ctx LogContext, info MediaExposureInfo) {
 // LogResponseScan logs a response content scan that found prompt injection patterns.
 // When bundleRules is non-empty, bundle provenance is included in the audit event
 // and webhook payload so SIEM consumers can identify which community rules matched.
+// matchCount counts wording matches, so a positive count labels the event as
+// prompt-injection wording. A caller whose pattern list also carries credential
+// or other non-wording names states the kind explicitly through
+// LogResponseScanFinding.
 func (l *Logger) LogResponseScan(ctx LogContext, action string, matchCount int, patternNames []string, bundleRules []BundleRuleHit) {
-	l.logResponseScan(ctx, action, matchCount, responseScanLogDetail{patterns: patternNames, bundleRules: bundleRules})
+	l.LogResponseScanFinding(ctx, action, matchCount, matchCount > 0, patternNames, bundleRules)
+}
+
+// LogResponseScanFinding is LogResponseScan with the finding kind stated by the
+// caller. matchCount is the number of patterns reported (wording or not) and
+// wording says whether any of them is prompt-injection wording. Only wording
+// may be described as prompt injection: a response stopped by an inbound
+// credential finding, or an informational card note, is not.
+func (l *Logger) LogResponseScanFinding(ctx LogContext, action string, matchCount int, wording bool, patternNames []string, bundleRules []BundleRuleHit) {
+	l.logResponseScan(ctx, action, matchCount, responseScanLogDetail{patterns: patternNames, bundleRules: bundleRules, wording: wording})
+}
+
+// MCPResponseScanDetail describes a non-blocking finding on the MCP response path.
+type MCPResponseScanDetail struct {
+	MatchCount int
+	Wording    bool
+	Patterns   []string
+	Reason     string
+	MatchView  string
 }
 
 // LogMCPResponseScan records a non-blocking response finding on the MCP path.
-func (l *Logger) LogMCPResponseScan(ctx LogContext, action string, matchCount int, patterns []string, reason, matchView string) {
-	l.logResponseScan(ctx, action, matchCount, responseScanLogDetail{patterns: patterns, reason: reason, matchView: matchView})
+func (l *Logger) LogMCPResponseScan(ctx LogContext, action string, finding MCPResponseScanDetail) {
+	l.logResponseScan(ctx, action, finding.MatchCount, responseScanLogDetail{
+		patterns: finding.Patterns, reason: finding.Reason, matchView: finding.MatchView, wording: finding.Wording,
+	})
 }
 
 type responseScanLogDetail struct {
@@ -799,15 +823,20 @@ type responseScanLogDetail struct {
 	bundleRules []BundleRuleHit
 	reason      string
 	matchView   string
+	wording     bool
 }
 
 func (l *Logger) logResponseScan(ctx LogContext, action string, matchCount int, detail responseScanLogDetail) {
 	const scanner = scannerpkg.AuditResponseScan
-	message := "MCP response scan found content"
+	message := "response scan finding"
 	var hint string
 	if detail.reason == "" {
-		message = "response scan detected prompt injection"
 		hint = scannerpkg.OperatorHintForPatterns(scanner, detail.patterns)
+	} else {
+		message = "MCP response scan found content"
+	}
+	if detail.wording {
+		message = "response scan matched prompt-injection wording"
 	}
 	technique := TechniqueForScanner(scanner)
 	loggedURL, loggedTarget, loggedResource := redactedContentFields(ctx, scanner)

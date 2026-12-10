@@ -361,9 +361,17 @@ func TestForwardScanned_CleanResponse(t *testing.T) {
 
 func TestForwardScanned_WarnAction(t *testing.T) {
 	sc := testScannerWithAction(t, "warn")
-	var out, log bytes.Buffer
+	var out, log, events bytes.Buffer
+	logger, err := audit.NewWithStream("json", "stdout", "", false, true, &events)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(logger.Close)
 
-	found, err := fwdScanned(strings.NewReader(injectionResponse+"\n"), &out, &log, sc, nil, nil)
+	found, err := ForwardScanned(
+		transport.NewStdioReader(strings.NewReader(injectionResponse+"\n")), transport.NewStdioWriter(&out), &log,
+		nil, MCPProxyOpts{Scanner: sc, AuditLogger: logger, Transport: transportMCPStdio},
+	)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -380,6 +388,11 @@ func TestForwardScanned_WarnAction(t *testing.T) {
 	// Verdict logged.
 	if !strings.Contains(log.String(), "injection detected") {
 		t.Errorf("expected injection log, got: %s", log.String())
+	}
+	for _, want := range []string{`"message":"response scan matched prompt-injection wording"`, `"reason":"prompt injection detected"`} {
+		if !strings.Contains(events.String(), want) {
+			t.Errorf("audit missing %s: %s", want, events.String())
+		}
 	}
 }
 
@@ -521,7 +534,7 @@ func TestForwardScanned_NormalizedDLPWarningAudit(t *testing.T) {
 	if err != nil || !found || out.String() != response {
 		t.Fatalf("warning should forward the original response: found=%v err=%v", found, err)
 	}
-	for _, want := range []string{`"event":"response_scan"`, `"match_view":"whitespace"`, `"reason":"inbound DLP detected"`} {
+	for _, want := range []string{`"event":"response_scan"`, `"match_view":"whitespace"`, `"reason":"inbound DLP detected"`, `"message":"MCP response scan found content"`} {
 		if !strings.Contains(events.String(), want) {
 			t.Errorf("audit missing %s: %s", want, events.String())
 		}

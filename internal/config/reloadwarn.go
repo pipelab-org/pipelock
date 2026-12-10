@@ -60,7 +60,7 @@ func ValidateReload(old, updated *Config) []ReloadWarning {
 		warnings = append(warnings, advisoryReloadWarning("egress_proxy", "egress_proxy changes require restart"))
 	}
 	if old.DLP.CardBareAction != ActionWarn && updated.DLP.CardBareAction == ActionWarn {
-		warnings = append(warnings, ReloadWarning{Field: "dlp.card_bare_action", Message: "uncorroborated bare card numbers in non-URL text changed from block to warn"})
+		warnings = append(warnings, ReloadWarning{Field: "dlp.card_bare_action", Message: "possible card numbers (uncorroborated bare digit runs that pass the card checksum) in non-URL text changed from block to warn"})
 	}
 	if (old.PromptInjectionMode() == ActionBlock && updated.PromptInjectionMode() != ActionBlock) || (old.PromptInjectionMode() == ActionWarn && updated.PromptInjectionMode() == ActionAllow) {
 		warnings = append(warnings, ReloadWarning{Field: "prompt_injection_detection", Message: updated.PromptInjectionNotice()})

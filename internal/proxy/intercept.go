@@ -3312,6 +3312,7 @@ func newInterceptHandler(
 		// through drift detection; all other A2A responses use the walker.
 		if isA2A {
 			var a2aRespResult mcp.A2AScanResult
+			var a2aCardIntegrityFinding bool
 			if mcp.IsAgentCardPath(r.URL.Path) {
 				cardKey := mcp.CardCacheKeyFromRequest(r.URL.String(), r.Header.Get("Authorization"))
 				var baseline *mcp.CardBaseline
@@ -3352,6 +3353,7 @@ func newInterceptHandler(
 				}
 				a2aRespResult = cardResult.Findings
 				a2aRespResult.Clean = cardResult.Clean
+				a2aCardIntegrityFinding = cardResult.HasCardIntegrityFinding()
 				// Promote card-level findings to the result.
 				if !cardResult.Clean {
 					if a2aRespResult.Action == "" {
@@ -3434,6 +3436,9 @@ func newInterceptHandler(
 						// Score-neutral: see header-scan path above.
 					case a2aRespResult.IsConfigMismatch():
 						interceptRecordFinding(ic, session.SignalNearMiss, scannerLabelA2A, a2aRespResult.Reason)
+					case !a2aCardIntegrityFinding && a2aResponseIsWordingOnly(a2aRespResult):
+						// Upstream wording only: block, but add no score.
+						interceptRecordFinding(ic, upstreamWordingSignal(), scannerLabelA2A, a2aRespResult.Reason)
 					default:
 						interceptRecordFinding(ic, session.SignalBlock, scannerLabelA2A, a2aRespResult.Reason)
 					}
@@ -3584,7 +3589,8 @@ func newInterceptHandler(
 					// ActionAsk: no HITL terminal available inside intercepted tunnels,
 					// so fail-closed to block (consistent with HITL non-terminal default).
 					if !interceptRespExempt {
-						interceptRecordFinding(ic, decide.UpgradedWarningSignal(originalAction, session.SignalBlock), responseScanLayer, reason)
+						sig := decide.UpgradedWarningSignal(originalAction, upstreamWordingSignal())
+						interceptRecordFinding(ic, sig, responseScanLayer, reason)
 					}
 					ic.Logger.LogBlocked(actx, responseScanLayer, reason)
 					ic.Metrics.RecordTLSResponseBlocked("injection")
@@ -3605,10 +3611,10 @@ func newInterceptHandler(
 					emitBlockedPostRoundTripOutcome(http.StatusForbidden, responseScanLayer)
 					return
 				case config.ActionStrip:
-					// Record SignalStrip for adaptive enforcement scoring.
-					// Exempt domains skip scoring - findings are logged but don't escalate.
+					// Wording in upstream text records the zero-point observation.
+					// Exempt domains skip it - findings are logged but don't escalate.
 					if !interceptRespExempt {
-						interceptRecordFinding(ic, session.SignalStrip, responseScanLayer, reason)
+						interceptRecordFinding(ic, upstreamWordingSignal(), responseScanLayer, reason)
 					}
 					respBody = []byte(scanResult.TransformedContent)
 					// Update Content-Length to match stripped body; prevents HTTP/1.1

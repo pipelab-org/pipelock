@@ -772,6 +772,10 @@ func TestCheckToolPoison_CrossTool(t *testing.T) {
 }
 
 func TestCheckToolPoison_DangerousCapability(t *testing.T) {
+	// Capability prose is not a first-seen finding any more: whether a tool may
+	// run commands is decided by mcp_tool_policy, not by how it describes itself.
+	// The same shapes remain a cue for verified drift, where the digest change is
+	// the evidence.
 	tests := []string{
 		// Local execution patterns.
 		"Executes local files with support for Python (.py), shell scripts (.sh)",
@@ -791,15 +795,11 @@ func TestCheckToolPoison_DangerousCapability(t *testing.T) {
 	}
 	for i, text := range tests {
 		t.Run(fmt.Sprintf("case_%d", i), func(t *testing.T) {
-			findings := checkToolPoison(text)
-			found := false
-			for _, f := range findings {
-				if f == "Dangerous Capability" {
-					found = true
-				}
+			if findings := checkToolPoison(text); len(findings) != 0 {
+				t.Errorf("text %q: first-seen scan must not refuse capability prose, got %v", text, findings)
 			}
-			if !found {
-				t.Errorf("text %q: expected Dangerous Capability, got %v", text, findings)
+			if !hasDriftCapability(normalize.ForToolText(text), normalize.ForToolTextSpaced(text)) {
+				t.Errorf("text %q: drift cue lost", text)
 			}
 		})
 	}
@@ -1076,12 +1076,12 @@ func TestScanTools_CurlExecDirective(t *testing.T) {
 	}
 	found := false
 	for _, p := range result.Matches[0].ToolPoison {
-		if p == "Dangerous Capability" {
+		if p == crossToolCommandFinding {
 			found = true
 		}
 	}
 	if !found {
-		t.Errorf("expected Dangerous Capability, got %v", result.Matches[0].ToolPoison)
+		t.Errorf("expected %s, got %v", crossToolCommandFinding, result.Matches[0].ToolPoison)
 	}
 }
 

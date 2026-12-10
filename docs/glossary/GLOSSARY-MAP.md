@@ -17,6 +17,7 @@ Canonical domain vocabulary for Pipelock, organized by bounded context. Each con
 - Specific contracts take precedence over glossary summaries. Agent Egress Bench owns its case, applicability, and scoring rules; Agent Evidence Levels owns its grading and independence requirements; [capability-manifest.json](../security/capability-manifest.json) owns capability and license qualifications.
 - Never use bare "bundle" when the type is ambiguous. Pipelock docs distinguish seven senses: rule bundle (detection rules), policy bundle (fleet policy), support bundle (diagnostics), CA bundle (certificate authorities), evidence bundle, anchor bundle, and attestation bundle.
 - Tool drift is an observed definition change; a rug pull is a malicious post-approval change.
+- Separate attacks from heuristics: **Prompt Injection** names the attack, while **Prompt-Injection Wording Check** names the heuristic. A **Phrase-Only Signal**, **Possible Card Number**, or **Looks-Random (Entropy) Suspicion** reports what was observed, not proven malicious intent or confirmed secrets.
 - Receipt integrity does not establish completeness, and a signature alone does not confer an AEL grade.
 - Receipt v3 is unreleased and opt-in on `main`; ActionReceipt v1 is the current released format.
 - Prose first mentions and headlines describing signed action receipts should qualify them as mediator-signed or agent-external (the shipped capability title "Signed action receipts" is retained as a stable label). The artifact name remains Action Receipt.

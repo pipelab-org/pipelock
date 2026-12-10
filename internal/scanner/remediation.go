@@ -196,7 +196,7 @@ const (
 	denialOfWalletToolCallsOperatorKnob    = "Raise `agents._default.budget.max_tool_calls_per_session` (or the matched `agents.<name>.budget.max_tool_calls_per_session`) if the DoW subject's per-window tool-call budget is intentionally higher."
 	denialOfWalletWallClockOperatorKnob    = "Raise `agents._default.budget.max_wall_clock_minutes` (or the matched `agents.<name>.budget.max_wall_clock_minutes`) if the DoW subject's per-window active time is intentionally longer-lived."
 	denialOfWalletRetriesOperatorKnob      = "Raise `agents._default.budget.max_retries_per_tool` (or the matched `agents.<name>.budget.max_retries_per_tool`) if repeated identical calls are expected."
-	responseScanOperatorKnob               = "For a non-core false-positive response finding, add a top-level `suppress:` entry with `rule:` set to the event's matched pattern and `path:` scoped to the exact request path. Core response floor matches cannot be suppressed; fix the core pattern's precision. `response_scanning.exempt_domains` is broader: it disables injection scanning for every response from that host."
+	responseScanOperatorKnob               = "For a non-core false-positive response finding, add a top-level `suppress:` entry with `rule:` set to the event's matched pattern and `path:` scoped to the exact request path. Core response floor matches cannot be suppressed; fix the core pattern's precision, or set `prompt_injection_detection.action: warn` (or `enabled: false`) to stop phrase matches from refusing responses on every path. `response_scanning.exempt_domains` is broader: it disables injection scanning for every response from that host."
 	headerDLPOperatorKnob                  = "For a non-core false-positive header finding, add a top-level `suppress:` entry with `rule:` set to the matched DLP pattern and `path:` scoped to the exact request path. Core DLP matches cannot be suppressed; fix the core pattern's precision. A built-in provider-key pattern additionally checks the destination: the credential is allowed at its declared audience and reported everywhere else. Prefer sending it only to that audience. If a different destination is intentional, such as an internal relay you operate, a path-scoped `suppress:` entry does apply here; it warns at config load and every match stays audited."
 	bodyPromptInjectionOperatorKnob        = "Correct the outbound request body. For a verified destination that must receive this content, add only that host to `request_body_scanning.trusted_hosts`; request-body scanning and its configured action still apply, but prompt-injection findings no longer force a block. An explicit `block` action still blocks."
 	addressProtectionOperatorKnob          = "After independently verifying the intended destination, add the exact address to `address_protection.allowed_addresses` (or the matched `agents.<name>.allowed_addresses`). Do not weaken similarity thresholds to approve one address."
@@ -233,7 +233,8 @@ const (
 	responseSizeOperatorKnob               = "Raise only the exact transport response ceiling named in the reason. A `response_scanning.size_exempt_domains` entry is not a universal override: fetch-handler response-size blocks do not consult it."
 	shieldOversizeOperatorKnob             = "Raise `browser_shield.max_shield_bytes` for the expected response size, or add only the trusted host to `browser_shield.exempt_domains`. Changing `browser_shield.oversize_action` to `warn` or `scan_head` permits incompletely shielded content and is broader."
 	contractOperatorKnob                   = "Correct the action to match the active contract, or inspect and ratify a narrowly updated contract through the contract operator workflow. Disabling contract enforcement or broadening the manifest without review is not a safe remediation."
-	sseStreamOperatorKnob                  = "For a non-core false-positive SSE finding, add a top-level `suppress:` entry for the matched response rule and exact path. Core response floor matches cannot be suppressed; fix the core pattern's precision. For event-size failures, raise `response_scanning.sse_streaming.max_event_bytes`; changing its action to `warn` affects every SSE finding."
+	sseStreamOperatorKnob                  = "For a non-core false-positive SSE finding, add a top-level `suppress:` entry for the matched response rule and exact path. Core response floor matches cannot be suppressed; fix the core pattern's precision, or set `prompt_injection_detection.action: warn` (or `enabled: false`) to stop phrase matches from refusing responses on every path. For event-size failures, raise `response_scanning.sse_streaming.max_event_bytes`; changing its action to `warn` affects every SSE finding."
+	sseStreamDLPOperatorKnob               = "The stream carried a secret-like value that inbound DLP matched. `prompt_injection_detection` and `response_scanning` suppress entries do not govern it: remove or rotate the value upstream, or tighten the DLP pattern if it is a false positive."
 	unscannableOperatorKnob                = "Remove or narrow the matching `response_scanning.unscannable_passthrough` entry to restore fail-closed scanning, or make the upstream response scannable. This event records an explicit full-content visibility gap; do not broaden the entry."
 	a2aScanOperatorKnob                    = "Correct the flagged A2A content. There is no per-finding suppression, and `a2a_scanning.action` is not a universal override: malformed/uninspectable payloads and hostname-exfiltration findings hard-block without consulting it."
 	a2aCardSignatureOperatorKnob           = "Sign the Agent Card with a key whose exact origin is authorized by `a2a_scanning.trusted_agent_card_keys`, or add the verified signer/origin pair there. Disabling signed-card requirements trusts every unsigned card and is broader."
@@ -987,6 +988,7 @@ func guidanceForResult(label, reason string) (g RemediationGuidance, ok bool) {
 		return GuidanceFor(label)
 	case AuditCrossRequestEntropy,
 		AuditResponseScan,
+		AuditSSEStream,
 		AuditMediaPolicy,
 		AuditRequestPolicy,
 		AuditReverseSubmit,
@@ -1038,6 +1040,11 @@ func guidanceForResult(label, reason string) (g RemediationGuidance, ok bool) {
 				OperatorKnob: "This is a scan-integrity failure, not a pattern false positive: correct the compressed, unreadable, or malformed upstream response and retry. A `suppress:` entry cannot make content scannable; `response_scanning.exempt_domains` would disable scanning for every response from the host and is not a narrow fix.",
 				AgentReason:  auditRuntimeAgentReason,
 			}, true
+		case isSSEStreamDLPReason(lowerReason):
+			return RemediationGuidance{
+				OperatorKnob: sseStreamDLPOperatorKnob,
+				AgentReason:  auditContentAgentReason,
+			}, true
 		case strings.Contains(lowerReason, "size-exempt response scan") && strings.Contains(lowerReason, "inflight"):
 			return RemediationGuidance{
 				OperatorKnob: "Raise `response_scanning.size_exempt_scan_max_inflight_bytes` only if this proxy instance has enough memory for the larger aggregate reservation. The in-flight admission gate reads that field directly.",
@@ -1056,6 +1063,12 @@ func guidanceForResult(label, reason string) (g RemediationGuidance, ok bool) {
 				AgentReason:  protectiveCeilingAgentReason,
 			}, true
 		}
+	}
+	if label == AuditSSEStream && isSSEStreamDLPReason(lowerReason) {
+		return RemediationGuidance{
+			OperatorKnob: sseStreamDLPOperatorKnob,
+			AgentReason:  auditContentAgentReason,
+		}, true
 	}
 	if label == AuditMediaPolicy {
 		operatorKnob := ""
@@ -1324,6 +1337,22 @@ func containsLowerASCII(text, phrase string) bool {
 		}
 	}
 	return false
+}
+
+// isSSEStreamDLPReason reports whether a lowercased SSE stream finding reason
+// came from inbound DLP rather than prompt-injection wording.
+func isSSEStreamDLPReason(lowerReason string) bool {
+	// A2A joins finding fields with "; ". DLP can follow URL and wording fields.
+	if _, bodyReason, ok := strings.Cut(lowerReason, "a2a stream finding: a2a: "); ok &&
+		(strings.HasPrefix(bodyReason, "dlp: ") || strings.Contains(bodyReason, "; dlp: ")) {
+		return true
+	}
+	return strings.Contains(lowerReason, "sse stream finding: dlp:") ||
+		strings.Contains(lowerReason, "sse stream finding: cross-event dlp:") ||
+		strings.Contains(lowerReason, "a2a stream finding: dlp (action=warn):") ||
+		strings.Contains(lowerReason, "a2a stream finding: dlp in sse metadata:") ||
+		strings.Contains(lowerReason, "a2a stream finding: informational json card run (action=warn)") ||
+		strings.Contains(lowerReason, "a2a stream finding: cross-event dlp detected:")
 }
 
 // OperatorHintForResult is OperatorHintFor with Reason-based disambiguation. Use

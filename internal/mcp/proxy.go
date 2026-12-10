@@ -14,6 +14,7 @@ import (
 	"os"
 	"os/exec"
 	"runtime"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -1162,6 +1163,23 @@ func ForwardScanned(reader transport.MessageReader, writer transport.MessageWrit
 					})
 				}
 			}
+			// A delivered tools/list whose phrase-only match the wording switch
+			// downgraded to a warning preserves the clean-request streak and
+			// earns no clean credit. It adds no points or taint.
+			if toolResult.IsToolsList && toolResult.Clean && toolResult.HasWordingWarning() {
+				if adaptiveCfg != nil && adaptiveCfg.Enabled {
+					recordMCPAdaptiveSignal(opts, rec, session.SignalWarning, decide.EscalationParams{
+						Threshold:     adaptiveCfg.EscalationThreshold,
+						Logger:        opts.AuditLogger,
+						Metrics:       m,
+						ConsoleWriter: logW,
+						Session:       opts.adaptiveSessionKey(),
+						DenialScanner: "tool_scanning",
+						DenialReason:  "tool wording warned in tools/list",
+						PolicyHash:    opts.receiptPolicyHash(),
+					})
+				}
+			}
 			if toolAcknowledged && toolResult.Clean {
 				// The tool scanner allowed this list under a reviewed
 				// acknowledgment. The receipt and capture record that scanner
@@ -1561,7 +1579,15 @@ func ForwardScanned(reader transport.MessageReader, writer transport.MessageWrit
 					denialAudit.detail = audit.BlockDetail{Patterns: patterns, MatchView: views, RemediationHint: hint}
 				}
 			case config.ActionStrip, config.ActionWarn:
-				opts.AuditLogger.LogMCPResponseScan(ctx.WithScanRoute(opts.Transport, opts.ServerName, ""), effectiveAction, len(names), patterns, label, views)
+				opts.AuditLogger.LogMCPResponseScan(
+					ctx.WithScanRoute(opts.Transport, opts.ServerName, ""), effectiveAction, audit.MCPResponseScanDetail{
+						MatchCount: len(names),
+						Wording:    slices.Contains(ResponseTaintFindingKinds(verdict), session.FindingWording),
+						Patterns:   patterns,
+						Reason:     label,
+						MatchView:  views,
+					},
+				)
 			}
 		}
 		if err := writeMCPResponseDisposition(opts, denialAudit, writer, outbound, effectiveAction == config.ActionBlock); err != nil {

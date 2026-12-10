@@ -18,7 +18,9 @@ const (
 	FindingWording HostileFindingKind = "prompt_injection_wording"
 	// FindingDLP comes from jsonrpc.ScanVerdict.DLPMatches or A2A DLPFindings.
 	FindingDLP HostileFindingKind = "dlp"
-	// FindingToolPoisoning comes from the MCP tools/list poisoning scanner.
+	// FindingToolPoisoning comes from the MCP tools/list scanner for a structural
+	// fact, such as a confusable name collision. Phrase matches in a listing are
+	// FindingWording.
 	FindingToolPoisoning HostileFindingKind = "tool_poisoning"
 	// FindingToolDrift comes from tools.ToolScanMatch.DriftDetected.
 	FindingToolDrift HostileFindingKind = "tool_definition_drift"
