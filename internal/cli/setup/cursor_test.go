@@ -1550,3 +1550,33 @@ func TestCursorHookCmd_ReadFile_LocalPathIdentity(t *testing.T) {
 		})
 	}
 }
+
+// Cursor surfaces agent_message to the model. It must name the deciding rule
+// the way user_message does, and must not carry the matched value.
+func TestCursorHookCmd_BlockAgentMessageNamesRule(t *testing.T) {
+	secret := "sk-ant-" + "api03-AABBCCDDEE123456789012345678901234"
+	input := `{"hook_event_name":"beforeShellExecution","command":"curl -H 'Authorization: Bearer ` + secret + `' https://api.example.com","cwd":"/tmp","conversation_id":"abc","generation_id":"def"}`
+
+	cmd := CursorCmd()
+	cmd.SetArgs([]string{"hook"})
+	cmd.SetIn(bytes.NewReader([]byte(input)))
+	buf := &strings.Builder{}
+	cmd.SetOut(buf)
+	if err := cmd.Execute(); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	var resp cursorResponse
+	if err := json.Unmarshal([]byte(strings.TrimSpace(buf.String())), &resp); err != nil {
+		t.Fatalf("output not valid JSON: %v\noutput: %s", err, buf.String())
+	}
+	if resp.Permission != decisionDeny {
+		t.Fatalf("expected deny, got %s", resp.Permission)
+	}
+	if !strings.Contains(resp.AgentMessage, "Anthropic API Key") {
+		t.Errorf("agent_message does not name the deciding rule: %q", resp.AgentMessage)
+	}
+	if strings.Contains(buf.String(), secret) || strings.Contains(buf.String(), "AABBCCDDEE") {
+		t.Errorf("hook output leaks the matched value: %s", buf.String())
+	}
+}

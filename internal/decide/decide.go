@@ -138,9 +138,10 @@ func Decide(ctx context.Context, cfg *config.Config, sc *scanner.Scanner, policy
 		return decideToolUse(cfg, sc, policyCfg, action.ToolUse)
 	default:
 		return Decision{
-			Outcome:     Deny,
-			UserMessage: "pipelock: unknown event type",
-			Evidence:    []Evidence{{Scanner: scanner.DecideStructuralLabel, Detail: "unrecognized event kind: " + string(action.Kind), Action: config.ActionBlock}},
+			Outcome:      Deny,
+			UserMessage:  "pipelock: unknown event type",
+			AgentMessage: "pipelock: unknown event type",
+			Evidence:     []Evidence{{Scanner: scanner.DecideStructuralLabel, Detail: "unrecognized event kind: " + string(action.Kind), Action: config.ActionBlock}},
 		}
 	}
 }
@@ -448,10 +449,14 @@ func decideFileContent(cfg *config.Config, sc *scanner.Scanner, policyCfg *polic
 	return buildDecision(cfg, evidence)
 }
 
+// deny refuses an action for a fixed protocol reason. The agent is told the
+// same reason the user sees, so a host that surfaces only the agent message
+// still explains the refusal.
 func deny(msg string) Decision {
 	return Decision{
-		Outcome:     Deny,
-		UserMessage: msg,
+		Outcome:      Deny,
+		UserMessage:  msg,
+		AgentMessage: msg,
 	}
 }
 
@@ -496,8 +501,45 @@ func buildDecision(cfg *config.Config, evidence []Evidence) Decision {
 		Outcome:      Deny,
 		Evidence:     evidence,
 		UserMessage:  "pipelock: blocked (" + summary + ")",
-		AgentMessage: "This action was blocked by pipelock security scanning.",
+		AgentMessage: blockedAgentMessage(agentRuleNames(evidence)),
 	}
+}
+
+// agentRuleNames lists the rules that decided a block, for the agent only.
+// DLP, policy, injection and structural evidence carries a fixed pattern or
+// rule name. Every other scanner puts its reason text in Pattern, and that text
+// quotes hostnames, subdomain labels and resolved addresses; the matched value
+// can ride inside it. Those scanners are reported by their fixed label alone,
+// so the agent learns which control refused it, never what it matched.
+func agentRuleNames(evidence []Evidence) []string {
+	var names []string
+	seen := make(map[string]struct{}, len(evidence))
+	for _, e := range evidence {
+		name := e.Scanner
+		switch e.Scanner {
+		case scanner.ScannerDLP, scanner.ScannerCoreDLP, scanner.DecidePolicyLabel,
+			scanner.DecideInjectionLabel, scanner.DecideStructuralLabel:
+			name = e.Pattern
+		}
+		if name == "" {
+			continue
+		}
+		if _, dup := seen[name]; dup {
+			continue
+		}
+		seen[name] = struct{}{}
+		names = append(names, name)
+	}
+	return names
+}
+
+// blockedAgentMessage tells the agent which controls decided the block.
+func blockedAgentMessage(rules []string) string {
+	const base = "This action was blocked by pipelock security scanning"
+	if len(rules) == 0 {
+		return base + "."
+	}
+	return base + " (" + strings.Join(rules, ", ") + ")."
 }
 
 // evidenceFromJSONDLP preserves scalar boundaries in synthetic argument joins.
