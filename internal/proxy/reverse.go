@@ -3475,7 +3475,7 @@ responseScanning:
 			// across transports - one decision receipt per finding,
 			// reusing the actionID generated at modifyResponse entry so
 			// downstream chain analysis sees a coherent decision graph.
-			rp.logger.LogResponseScan(actx, config.ActionBlock, 0, []string{sseLayer + ": " + err.Error()}, nil)
+			rp.logger.LogResponseScanFinding(actx, config.ActionBlock, 0, sseStreamFindingIsWording(err), []string{sseLayer + ": " + err.Error()}, nil)
 			rp.metrics.RecordReverseProxyScanBlocked(scanDirectionResponse, sseLayer)
 			emitReverseStreamReceipt(receipt.EmitOpts{
 				ActionID:  actionID,
