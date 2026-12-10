@@ -4,6 +4,7 @@
 package runtime
 
 import (
+	"bufio"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -20,6 +21,7 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/luckyPipewrench/pipelock/internal/audit"
+	"github.com/luckyPipewrench/pipelock/internal/blockreason"
 	"github.com/luckyPipewrench/pipelock/internal/cliutil"
 	"github.com/luckyPipewrench/pipelock/internal/config"
 	"github.com/luckyPipewrench/pipelock/internal/metrics"
@@ -194,11 +196,33 @@ Examples:
 			defer sc.Close()
 
 			m := metrics.New()
-			logger := audit.NewNop() // standalone sandbox uses stderr, not structured audit
-			// No structured audit sink here: disclose the policy and report
-			// warn-only wording observations on stderr instead.
-			announcePromptInjectionPolicy(cfg, nil, cmd.ErrOrStderr())
-			wirePromptInjectionStderr(sc, cmd.ErrOrStderr())
+			// Record decisions to the configured audit file, so a refusal's request
+			// ID can be looked up with pipelock explain event. Only the file is
+			// written: stdout and stderr are the sandboxed process's terminal, so
+			// a "both" config does not echo audit lines there. Without a file sink
+			// nothing is recorded, and the refusal must not offer a lookup.
+			auditFile := sandboxAuditFile(cfg)
+			logger := audit.NewNop()
+			if auditFile != "" {
+				fileLogger, logErr := audit.NewWithStream(cfg.Logging.Format, config.OutputFile, auditFile,
+					cfg.Logging.IncludeAllowed, cfg.Logging.IncludeBlocked, io.Discard)
+				if logErr != nil {
+					return fmt.Errorf("create sandbox audit logger: %w", logErr)
+				}
+				logger = fileLogger
+			}
+			defer logger.Close()
+			if auditFile != "" {
+				wirePromptInjectionAudit(sc, logger)
+				announcePromptInjectionPolicy(cfg, logger, cmd.ErrOrStderr())
+			} else {
+				// No structured audit sink: disclose the policy and report
+				// warn-only wording observations on stderr instead.
+				announcePromptInjectionPolicy(cfg, nil, cmd.ErrOrStderr())
+				wirePromptInjectionStderr(sc, cmd.ErrOrStderr())
+				_, _ = fmt.Fprintln(cmd.ErrOrStderr(),
+					"pipelock: no audit file configured (set logging.output to file or both with logging.file); refusals are not recorded, so they carry no explain event lookup")
+			}
 
 			// Build the proxy once, share across connections.
 			p, pErr := proxy.New(cfg, logger, sc, m)
@@ -216,6 +240,9 @@ Examples:
 			defer stopMetrics()
 			p.UpdateMetricsDialTargetFromBoundAddr(metricsBoundAddr)
 			handler := p.Handler()
+			if auditFile == "" {
+				handler = withoutLookupHint(handler)
+			}
 
 			_, _ = fmt.Fprintf(cmd.ErrOrStderr(),
 				"pipelock: launching sandboxed process %v (workspace=%s, mode=%s)\n",
@@ -257,6 +284,55 @@ Examples:
 	cmd.Flags().BoolVar(&jsonOutput, "json", false, "output dry-run result as JSON")
 	return cmd
 }
+
+// sandboxAuditFile returns the audit file the sandbox should record to, or ""
+// when the config has no file sink. It applies the rule pipelock explain event
+// uses to find the log, so a request ID the sandbox hands out resolves there.
+func sandboxAuditFile(cfg *config.Config) string {
+	if cfg.Logging.File != "" && (cfg.Logging.Output == config.OutputFile || cfg.Logging.Output == config.OutputBoth) {
+		return filepath.Clean(cfg.Logging.File)
+	}
+	return ""
+}
+
+// withoutLookupHint drops the explain event command from every response. With
+// no audit file the sandbox records nothing, so the command could never find
+// the event it names. The request ID header stays; it is correct either way.
+func withoutLookupHint(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		next.ServeHTTP(&lookupHintStripper{ResponseWriter: w}, r)
+	})
+}
+
+// lookupHintStripper removes blockreason.HeaderOperator before headers go out.
+// It forwards hijack and flush, which the CONNECT and streaming paths require.
+type lookupHintStripper struct{ http.ResponseWriter }
+
+func (w *lookupHintStripper) strip() { w.Header().Del(blockreason.HeaderOperator) }
+
+func (w *lookupHintStripper) WriteHeader(status int) {
+	w.strip()
+	w.ResponseWriter.WriteHeader(status)
+}
+
+func (w *lookupHintStripper) Write(p []byte) (int, error) {
+	w.strip()
+	return w.ResponseWriter.Write(p)
+}
+
+func (w *lookupHintStripper) Flush() { _ = w.FlushError() }
+
+func (w *lookupHintStripper) FlushError() error {
+	w.strip()
+	return http.NewResponseController(w.ResponseWriter).Flush()
+}
+
+func (w *lookupHintStripper) Hijack() (net.Conn, *bufio.ReadWriter, error) {
+	w.strip()
+	return http.NewResponseController(w.ResponseWriter).Hijack()
+}
+
+func (w *lookupHintStripper) Unwrap() http.ResponseWriter { return w.ResponseWriter }
 
 // singleConnListener wraps a net.Conn as a net.Listener that returns
 // exactly one connection then ErrClosed on subsequent calls.

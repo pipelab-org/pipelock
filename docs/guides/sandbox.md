@@ -49,6 +49,16 @@ On `linux/arm64` below Landlock ABI 9, a strict launch reports the missing Unix 
 
 `--strict` requires seccomp and descendant cleanup (the Linux child subreaper) as well as the network namespace; it refuses to start without either. A non-strict launch prints one startup warning when descendant cleanup is degraded: a detached descendant can then outlive the session and hold proxy shutdown open. On `linux/arm64`, the normal non-strict launch can be `partial` because the seccomp filter is not built for that architecture. Do not describe that launch as fully contained.
 
+## Refusals and audit lookup
+
+A mediated request the sandbox refuses returns a 403 with `X-Pipelock-Request-ID` and a block reason. When the config sends audit events to a file (`logging.output: file` or `both`, with `logging.file`), `pipelock sandbox` records the refusal there under that request ID, and the response also carries `X-Pipelock-Operator` with the command that looks it up:
+
+```bash
+pipelock explain event <request-id> --config pipelock.yaml
+```
+
+Only the file is written; nothing is echoed to the sandboxed process's terminal. Without a file sink the sandbox records nothing, so it omits `X-Pipelock-Operator` and prints one startup line saying why. The request ID and the block reason are still in the response.
+
 ## Workspace renames and hard links
 
 On Landlock ABI 2 or newer, when the kernel reports Landlock erratum 3 (disconnected directory handling) as fixed, the sandbox permits renames and hard links between directories within the writable workspace and explicitly writable directory grants. Landlock rights apply to everything beneath a granted directory, so a read-only grant nested inside a writable directory is already writable and can be reparented like the rest of that directory. Other read-only directories and ungranted directories don't get this permission: renaming or linking into them, or from them into the workspace, stays denied. Writable individual-file grants don't authorize reparenting their containing directory's entries.
