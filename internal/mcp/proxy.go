@@ -14,6 +14,7 @@ import (
 	"os"
 	"os/exec"
 	"runtime"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -1583,7 +1584,11 @@ func ForwardScanned(reader transport.MessageReader, writer transport.MessageWrit
 					denialAudit = mcpResponseContentDenialAudit(pattern)
 				}
 			case config.ActionStrip, config.ActionWarn:
-				opts.AuditLogger.LogResponseScan(ctx, effectiveAction, len(names), names, nil)
+				// names also carries inbound credential patterns, and an
+				// informational card note selects warn with no wording match at
+				// all, so the label follows the verdict's recorded causes.
+				wording := slices.Contains(ResponseTaintFindingKinds(verdict), session.FindingWording)
+				opts.AuditLogger.LogResponseScanFinding(ctx, effectiveAction, len(names), wording, names, nil)
 			}
 		}
 		if err := writeMCPResponseDisposition(opts, denialAudit, writer, outbound, effectiveAction == config.ActionBlock); err != nil {

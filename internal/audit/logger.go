@@ -803,7 +803,20 @@ func (l *Logger) LogInjectionChecker(ctx LogContext, checkerName, surface, mode,
 // LogResponseScan logs a response content scan that found prompt injection patterns.
 // When bundleRules is non-empty, bundle provenance is included in the audit event
 // and webhook payload so SIEM consumers can identify which community rules matched.
+// matchCount counts wording matches, so a positive count labels the event as
+// prompt-injection wording. A caller whose pattern list also carries credential
+// or other non-wording names states the kind explicitly through
+// LogResponseScanFinding.
 func (l *Logger) LogResponseScan(ctx LogContext, action string, matchCount int, patternNames []string, bundleRules []BundleRuleHit) {
+	l.LogResponseScanFinding(ctx, action, matchCount, matchCount > 0, patternNames, bundleRules)
+}
+
+// LogResponseScanFinding is LogResponseScan with the finding kind stated by the
+// caller. matchCount is the number of patterns reported (wording or not) and
+// wording says whether any of them is prompt-injection wording. Only wording
+// may be described as prompt injection: a response stopped by an inbound
+// credential finding, or an informational card note, is not.
+func (l *Logger) LogResponseScanFinding(ctx LogContext, action string, matchCount int, wording bool, patternNames []string, bundleRules []BundleRuleHit) {
 	const scanner = scannerpkg.AuditResponseScan
 	technique := TechniqueForScanner(scanner)
 	loggedURL, loggedTarget, loggedResource := redactedContentFields(ctx, scanner)
@@ -828,10 +841,11 @@ func (l *Logger) LogResponseScan(ctx LogContext, action string, matchCount int, 
 	if len(bundleRules) > 0 {
 		e.bundleRulesField(bundleRules)
 	}
-	// Only a real pattern match is a wording finding. A stop with no match
-	// (secret detection in a stream, an unreadable or oversized body) is not
-	// prompt injection and must not be reported as one.
-	if matchCount > 0 {
+	// Only a wording match is a wording finding. A stop with no match (secret
+	// detection in a stream, an unreadable or oversized body) or with only
+	// non-wording matches (an inbound credential) is not prompt injection and
+	// must not be reported as one.
+	if wording {
 		e.msg("response scan matched prompt-injection wording")
 	} else {
 		e.msg("response scan finding")
