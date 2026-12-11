@@ -223,7 +223,7 @@ change. If the settings file is not usable, inspect the `.bak` alongside that
 same settings file before restoring it; it contains only the version that
 immediately preceded the last real setup or removal.
 
-Hooks decide each tool call before it runs. They don't route Claude Code's network traffic through Pipelock, so an installed hook isn't proof that traffic passes through Pipelock. For that, use [HTTP Fetch Proxy Mode](#http-fetch-proxy-mode) or `pipelock contain`.
+Hooks decide each tool call before it runs. They don't route Claude Code's network traffic through Pipelock, so an installed hook isn't proof that traffic passes through Pipelock. To route it, start `pipelock run` and launch Claude Code with `HTTPS_PROXY` pointing at it, as described in [CONNECT tunnels](transport-modes.md#connect-tunnel-via-https_proxy). That covers Claude Code and the tools it starts that honor the proxy variables; HTTPS content is scanned only with TLS interception, and a program that ignores the variables isn't covered. To route every process the agent starts, use [`pipelock contain`](../contain-cli.md).
 
 This registers pipelock as a `PreToolUse` hook for security-relevant tools:
 
