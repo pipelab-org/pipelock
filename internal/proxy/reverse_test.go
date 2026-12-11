@@ -15,6 +15,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -29,6 +30,7 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/killswitch"
 	"github.com/luckyPipewrench/pipelock/internal/metrics"
 	"github.com/luckyPipewrench/pipelock/internal/receipt"
+	"github.com/luckyPipewrench/pipelock/internal/receiptcontent"
 	"github.com/luckyPipewrench/pipelock/internal/redact"
 	"github.com/luckyPipewrench/pipelock/internal/scanner"
 	"github.com/luckyPipewrench/pipelock/internal/shield"
@@ -623,6 +625,59 @@ func TestReverseProxy_ServeHTTPSnapshotsUnderReloadLock(t *testing.T) {
 
 	if rec.Code != http.StatusServiceUnavailable {
 		t.Fatalf("status = %d, want %d", rec.Code, http.StatusServiceUnavailable)
+	}
+}
+
+func TestReverseLookupHintFollowsAuditFile(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		output string
+		want   bool
+	}{
+		{name: "json stdout", output: "stdout"},
+		{name: "json file", output: "file", want: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := reverseTestConfig()
+			cfg.KillSwitch.Enabled = true
+			upstreamURL, err := url.Parse("http://127.0.0.1:1")
+			if err != nil {
+				t.Fatal(err)
+			}
+			sc := scanner.MustNew(cfg)
+			t.Cleanup(sc.Close)
+			var cfgPtr atomic.Pointer[config.Config]
+			var scPtr atomic.Pointer[scanner.Scanner]
+			cfgPtr.Store(cfg)
+			scPtr.Store(sc)
+			filePath := ""
+			if tc.output == "file" {
+				filePath = filepath.Join(t.TempDir(), "audit.jsonl")
+			}
+			logger, err := audit.New("json", tc.output, filePath, false, true)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(logger.Close)
+			handler := NewReverseProxy(upstreamURL, &cfgPtr, &scPtr, logger, metrics.New(), killswitch.New(cfg), nil, nil)
+			rec := httptest.NewRecorder()
+			handler.ServeHTTP(rec, httptest.NewRequestWithContext(t.Context(), http.MethodGet, "http://pipelock.local/test", nil))
+			if rec.Code != http.StatusServiceUnavailable {
+				t.Fatalf("status = %d, want 503", rec.Code)
+			}
+			id := rec.Header().Get(blockreason.HeaderRequestID)
+			if !receiptcontent.ValidRequestID(id) {
+				t.Fatalf("request ID = %q", id)
+			}
+			got := rec.Header().Get(blockreason.HeaderOperator)
+			want := ""
+			if tc.want {
+				want = "pipelock explain event " + id
+			}
+			if got != want {
+				t.Fatalf("lookup command = %q, want %q", got, want)
+			}
+		})
 	}
 }
 

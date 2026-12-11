@@ -11,6 +11,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -76,7 +77,7 @@ func TestKillSwitchBlockReasonRequestIDMatchesAuditAndReceipt(t *testing.T) {
 		t.Run(target, func(t *testing.T) {
 			p, dir, closeRec := scannerUnavailableProxy(t)
 			var logs bytes.Buffer
-			logger, err := audit.NewWithStream("json", "stdout", "", true, true, &logs)
+			logger, err := audit.NewWithStream("json", "both", filepath.Join(t.TempDir(), "audit.jsonl"), true, true, &logs)
 			if err != nil {
 				t.Fatal(err)
 			}

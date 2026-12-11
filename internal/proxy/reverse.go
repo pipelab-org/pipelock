@@ -275,6 +275,18 @@ func (rp *ReverseProxyHandler) SetEnvelopeVerifier(ptr *atomic.Pointer[envelope.
 	rp.envelopeVerifierPtr = ptr
 }
 
+// lookupResponseWriter drops the explain command unless blocked events are
+// appended to a JSON file. An owner proxy applies its explicit hint override.
+func (rp *ReverseProxyHandler) lookupResponseWriter(w http.ResponseWriter) http.ResponseWriter {
+	if rp != nil && rp.owner != nil {
+		return rp.owner.eventLookupWriter(w)
+	}
+	if rp == nil || rp.logger.RecordsBlockedJSON() {
+		return w
+	}
+	return &lookupHintStripper{ResponseWriter: w}
+}
+
 // SetOwnerProxy wires the parent Proxy so the reverse path can invoke the same
 // per-session control helpers (session profiling, cross-request entropy, taint)
 // the fetch, forward, and WebSocket transports use, keyed on the same
@@ -811,6 +823,7 @@ func (rp *ReverseProxyHandler) recordRequestWarningSignal(agent, clientIP, reque
 // ServeHTTP handles incoming requests: scan the request body for DLP,
 // then forward to upstream via the reverse proxy.
 func (rp *ReverseProxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	w = rp.lookupResponseWriter(w)
 	r = rp.owner.withReceiptEvidence(r)
 	// Registered first so it runs last: the exposure holds armed for this
 	// response end after the outcome flush and receipt delivery confirmation.

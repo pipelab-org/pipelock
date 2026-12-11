@@ -299,8 +299,8 @@ func (w *mcpListenerDenialWriter) writeHeader(status int, buffered []byte) {
 }
 
 // setRequestCorrelation answers a refusal with the request ID its audit record
-// carries. It also provides the lookup command when the local audit stream
-// records JSON. Uniform refusals never reach here.
+// carries. It also provides the lookup command when that record is appended
+// to a JSON file explain event can open. Uniform refusals never reach here.
 func (w *mcpListenerDenialWriter) setRequestCorrelation(d *mcpDenial) {
 	if !d.decision.logger.RecordsBlocked() {
 		return

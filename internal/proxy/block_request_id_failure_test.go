@@ -89,6 +89,7 @@ func TestBlockReasonRequestIDRequiredReceiptFailures(t *testing.T) {
 						t.Fatal(err)
 					}
 					rp := NewReverseProxy(upstream, p.ConfigPtr(), p.ScannerPtr(), p.logger, p.metrics, p.ks, nil, nil)
+					rp.SetOwnerProxy(p)
 					rp.SetReceiptEmitter(&p.receiptEmitterPtr)
 					rp.proxy.Transport = noEgress
 					rp.ServeHTTP(w, req)

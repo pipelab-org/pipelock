@@ -670,7 +670,7 @@ type Proxy struct {
 	omitEventLookupHints bool
 	// eventLookupHintsSet records an explicit WithEventLookupHints choice.
 	// Without one, refusals offer the explain command only when the audit
-	// logger records blocked events as JSON that explain event can read.
+	// logger appends blocked events to a JSON file explain event can open.
 	eventLookupHintsSet  bool
 	metrics              *metrics.Metrics
 	ks                   *killswitch.Controller
@@ -732,7 +732,7 @@ func (p *Proxy) responseScanBodyLimit(cfg *config.Config) int64 {
 type Option func(*Proxy)
 
 // WithEventLookupHints overrides whether refusals offer the explain command.
-// By default New offers it only when the logger records blocked events as JSON.
+// By default New offers it only when the logger appends blocked events to a JSON file.
 func WithEventLookupHints(enabled bool) Option {
 	return func(p *Proxy) {
 		p.omitEventLookupHints = !enabled

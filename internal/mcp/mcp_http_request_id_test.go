@@ -179,11 +179,21 @@ func TestSetRequestCorrelation(t *testing.T) {
 }
 
 func TestHTTPListenerTextAuditDoesNotOfferJSONLookup(t *testing.T) {
-	for _, output := range []string{config.DefaultLogOutput, config.OutputBoth} {
-		t.Run(output, func(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		format string
+		output string
+		want   bool
+	}{
+		{name: "text stdout", format: "text", output: config.DefaultLogOutput},
+		{name: "json stdout", format: "json", output: config.DefaultLogOutput},
+		{name: "text both", format: "text", output: config.OutputBoth, want: true},
+		{name: "json file", format: "json", output: config.OutputFile, want: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
 			var stream strings.Builder
 			logPath := filepath.Join(t.TempDir(), "audit.jsonl")
-			logger, err := audit.NewWithStream("text", output, logPath, false, true, &stream)
+			logger, err := audit.NewWithStream(tc.format, tc.output, logPath, false, true, &stream)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -201,11 +211,11 @@ func TestHTTPListenerTextAuditDoesNotOfferJSONLookup(t *testing.T) {
 				t.Fatalf("refusal missing request ID: %q", id)
 			}
 			want := ""
-			if output == config.OutputBoth {
+			if tc.want {
 				want = "pipelock explain event " + id
 			}
 			if operator != want {
-				t.Errorf("lookup command for %s = %q, want %q", output, operator, want)
+				t.Errorf("lookup command for %s = %q, want %q", tc.name, operator, want)
 			}
 		})
 	}

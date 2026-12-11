@@ -243,7 +243,7 @@ Examples:
 			}
 
 			// Build the proxy once, share across connections.
-			p, pErr := proxy.New(cfg, logger, sc, m, proxy.WithEventLookupHints(logger.RecordsBlocked()))
+			p, pErr := proxy.New(cfg, logger, sc, m, proxy.WithEventLookupHints(logger.RecordsBlockedJSON()))
 			if pErr != nil {
 				return fmt.Errorf("proxy init: %w", pErr)
 			}

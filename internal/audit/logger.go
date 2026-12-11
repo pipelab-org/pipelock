@@ -54,7 +54,7 @@ type Logger struct {
 	zl                 zerolog.Logger
 	includeAllowed     bool
 	includeBlocked     bool
-	textOnly           bool          // blocked events can be read by explain only from JSON output
+	explainFile        bool          // blocked events are appended as JSON to a file explain event can open
 	fileHandle         *os.File      // non-nil if logging to file
 	filePath           string        // non-empty if logging to file
 	fileCreated        bool          // true when this logger created filePath
@@ -240,7 +240,7 @@ func newLogger(opts loggerOpts) (*Logger, error) {
 		zl:                 zl,
 		includeAllowed:     opts.IncludeAllowed,
 		includeBlocked:     opts.IncludeBlocked,
-		textOnly:           opts.Format == "text" && opts.Output == "stdout",
+		explainFile:        fileHandle != nil,
 		fileHandle:         fileHandle,
 		filePath:           filePath,
 		fileCreated:        fileCreated,
@@ -349,10 +349,12 @@ func (l *Logger) RecordsBlocked() bool {
 	return l != nil && l.includeBlocked
 }
 
-// RecordsBlockedJSON reports whether the logger writes blocked events in a
-// format that explain event can read. File output is always JSON.
+// RecordsBlockedJSON reports whether blocked events are appended to a JSON
+// file that explain event can open. A file sink is always JSON, including
+// when the console format is text. Console output alone is not that file,
+// even when the console format is JSON.
 func (l *Logger) RecordsBlockedJSON() bool {
-	return l.RecordsBlocked() && !l.textOnly
+	return l.RecordsBlocked() && l.explainFile
 }
 
 // LogBlocked logs a blocked request with the reason. Equivalent to
@@ -1478,7 +1480,7 @@ func (l *Logger) With(key, value string) *Logger {
 		zl:                 l.zl.With().Str(key, value).Logger(),
 		includeAllowed:     l.includeAllowed,
 		includeBlocked:     l.includeBlocked,
-		textOnly:           l.textOnly,
+		explainFile:        l.explainFile,
 		emitter:            l.emitter,
 		identifierRedactor: l.identifierRedactor,
 		correlation:        l.correlation,

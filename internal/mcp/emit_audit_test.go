@@ -9,6 +9,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -166,7 +167,7 @@ func TestMCPResponseWarnAuditEvent(t *testing.T) {
 func newListenerEventLogger(t *testing.T, onBlocked ...func()) (*audit.Logger, *lockedHTTPBuffer) {
 	t.Helper()
 	events := &lockedHTTPBuffer{}
-	logger, err := audit.NewWithStream("json", "stdout", "", true, true, events)
+	logger, err := audit.NewWithStream("json", "both", filepath.Join(t.TempDir(), "audit.jsonl"), true, true, events)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -6,6 +6,7 @@ package proxy
 import (
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -290,14 +291,18 @@ func TestLookupHintStripperRemovesOperatorOnEveryWritePath(t *testing.T) {
 	}
 }
 
-// TestEventLookupHintFollowsAuditLogger pins the default for every embedder,
-// including pipelock run: a refusal offers the explain command only when the
-// audit logger records blocked events as JSON that explain event can read.
+// TestEventLookupHintFollowsAuditLogger pins the default for the main
+// proxy listener: a refusal offers the explain command only when blocked
+// events are appended to a JSON file. JSON on stdout is not that file.
 func TestEventLookupHintFollowsAuditLogger(t *testing.T) {
-	newLogger := func(t *testing.T, format string, includeBlocked bool) *audit.Logger {
+	newLogger := func(t *testing.T, format, output string, includeBlocked bool) *audit.Logger {
 		t.Helper()
 		var stream strings.Builder
-		logger, err := audit.NewWithStream(format, "stdout", "", false, includeBlocked, &stream)
+		filePath := ""
+		if output == "file" || output == "both" {
+			filePath = filepath.Join(t.TempDir(), "audit.jsonl")
+		}
+		logger, err := audit.NewWithStream(format, output, filePath, false, includeBlocked, &stream)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -311,11 +316,14 @@ func TestEventLookupHintFollowsAuditLogger(t *testing.T) {
 		want     bool
 	}{
 		{name: "no-op logger", logger: func(*testing.T) *audit.Logger { return audit.NewNop() }},
-		{name: "text console", logger: func(t *testing.T) *audit.Logger { return newLogger(t, "text", true) }},
-		{name: "blocked events off", logger: func(t *testing.T) *audit.Logger { return newLogger(t, "json", false) }},
-		{name: "json records blocks", logger: func(t *testing.T) *audit.Logger { return newLogger(t, "json", true) }, want: true},
+		{name: "text console", logger: func(t *testing.T) *audit.Logger { return newLogger(t, "text", "stdout", true) }},
+		{name: "json console", logger: func(t *testing.T) *audit.Logger { return newLogger(t, "json", "stdout", true) }},
+		{name: "blocked events off", logger: func(t *testing.T) *audit.Logger { return newLogger(t, "json", "file", false) }},
+		{name: "json file", logger: func(t *testing.T) *audit.Logger { return newLogger(t, "json", "file", true) }, want: true},
+		{name: "text file", logger: func(t *testing.T) *audit.Logger { return newLogger(t, "text", "file", true) }, want: true},
+		{name: "text both", logger: func(t *testing.T) *audit.Logger { return newLogger(t, "text", "both", true) }, want: true},
 		{name: "explicit on", logger: func(*testing.T) *audit.Logger { return audit.NewNop() }, override: ptrBool(true), want: true},
-		{name: "explicit off", logger: func(t *testing.T) *audit.Logger { return newLogger(t, "json", true) }, override: ptrBool(false)},
+		{name: "explicit off", logger: func(t *testing.T) *audit.Logger { return newLogger(t, "json", "file", true) }, override: ptrBool(false)},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			p := &Proxy{logger: tc.logger(t)}
