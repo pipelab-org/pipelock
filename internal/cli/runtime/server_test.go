@@ -4689,3 +4689,26 @@ func TestServer_StartJoinsLicenseExpiryWatcher(t *testing.T) {
 		t.Fatalf("Start did not return within 5s of Shutdown")
 	}
 }
+
+func TestStartupLookupLine(t *testing.T) {
+	t.Parallel()
+	cfg := config.Defaults()
+	cfg.Logging.Output = config.OutputBoth
+	cfg.Logging.File = "audit.jsonl"
+	abs, err := filepath.Abs("pipelock.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, want := startupLookupLine(cfg, "pipelock.yaml"), "  Lookup: pipelock explain event <request-id> --config "+abs; got != want {
+		t.Fatalf("lookup line = %q, want %q", got, want)
+	}
+	cfg.Logging.Output = config.DefaultLogOutput
+	if got := startupLookupLine(cfg, "pipelock.yaml"); got != "" {
+		t.Fatalf("stdout-only logging printed a lookup line: %q", got)
+	}
+	cfg.Logging.Output = config.OutputFile
+	cfg.Logging.File = ""
+	if got := startupLookupLine(cfg, "pipelock.yaml"); got != "" {
+		t.Fatalf("no audit file printed a lookup line: %q", got)
+	}
+}

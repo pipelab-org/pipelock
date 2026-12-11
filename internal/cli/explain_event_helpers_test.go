@@ -18,12 +18,19 @@ func TestResolveExplainEventLogPathRejectsMissingFile(t *testing.T) {
 	cfg.Internal = nil
 	cfg.Logging.Output = config.DefaultLogOutput
 	cfg.Logging.File = ""
-	_, err := resolveExplainEventLogPath(cfg, "")
-	if err == nil || !strings.Contains(err.Error(), "audit log path required") {
+	_, err := resolveExplainEventLogPath(cfg, "", true)
+	if err == nil || !strings.Contains(err.Error(), "audit log path required") || !strings.Contains(err.Error(), "logging.file") {
 		t.Fatalf("missing log path err = %v", err)
 	}
+	// Without --config the defaults never name an audit file, so the error
+	// must point at --config rather than at a logging setting the user's
+	// real config already has.
+	_, err = resolveExplainEventLogPath(cfg, "", false)
+	if err == nil || !strings.Contains(err.Error(), "pass --config") {
+		t.Fatalf("missing config err = %v", err)
+	}
 
-	got, err := resolveExplainEventLogPath(cfg, "/tmp/audit.log")
+	got, err := resolveExplainEventLogPath(cfg, "/tmp/audit.log", false)
 	if err != nil {
 		t.Fatalf("explicit log path: %v", err)
 	}
@@ -33,7 +40,7 @@ func TestResolveExplainEventLogPathRejectsMissingFile(t *testing.T) {
 
 	cfg.Logging.Output = config.OutputFile
 	cfg.Logging.File = "/var/log/pipelock/audit.log"
-	got, err = resolveExplainEventLogPath(cfg, "")
+	got, err = resolveExplainEventLogPath(cfg, "", true)
 	if err != nil {
 		t.Fatalf("configured file output: %v", err)
 	}

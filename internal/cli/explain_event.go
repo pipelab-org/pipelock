@@ -148,7 +148,7 @@ to the requested event.`, explainEventMaxCorrelatedBlocks),
 			if err != nil {
 				return cliutil.ExitCodeError(cliutil.ExitConfig, err)
 			}
-			logPath, err := resolveExplainEventLogPath(cfg, auditLog)
+			logPath, err := resolveExplainEventLogPath(cfg, auditLog, configFile != "")
 			if err != nil {
 				return cliutil.ExitCodeError(cliutil.ExitConfig, err)
 			}
@@ -190,12 +190,17 @@ to the requested event.`, explainEventMaxCorrelatedBlocks),
 	return cmd
 }
 
-func resolveExplainEventLogPath(cfg *config.Config, auditLog string) (string, error) {
+func resolveExplainEventLogPath(cfg *config.Config, auditLog string, configGiven bool) (string, error) {
 	if strings.TrimSpace(auditLog) != "" {
 		return filepath.Clean(auditLog), nil
 	}
 	if cfg.Logging.File != "" && (cfg.Logging.Output == config.OutputFile || cfg.Logging.Output == config.OutputBoth) {
 		return filepath.Clean(cfg.Logging.File), nil
+	}
+	if !configGiven {
+		// Built-in defaults never name an audit file, so the lookup needs the
+		// config the proxy runs with. The proxy startup banner prints it.
+		return "", errors.New("audit log path required: pass --config with the config file the proxy runs with, or --log with its audit log")
 	}
 	return "", errors.New("audit log path required: pass --log or set logging.output to file/both with logging.file")
 }
