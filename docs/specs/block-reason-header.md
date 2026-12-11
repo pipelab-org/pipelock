@@ -219,7 +219,7 @@ A WebSocket handshake refused before the client is upgraded gets an ordinary HTT
 
 Adaptive closes use the same block category and request ID fields. Scores, thresholds, and timer settings remain in operator diagnostics, which the request ID locates.
 
-Per RFC 6455 the close-frame reason payload is limited to 123 bytes. A block payload also carries `request_id` when its recorded ID matches the shared shape and fits alongside `block_reason`. If the JSON exceeds the limit, fields drop in this order: `receipt`, `layer`, `retry`, `severity`, `version`, `request_id`. The reason is never dropped to make room for optional metadata. The request ID locates the full explanation in the audit log. After upgrade there are no HTTP headers; the operator can run `pipelock explain event <request_id>` using the surviving ID.
+Per RFC 6455 the close-frame reason payload is limited to 123 bytes. A block payload also carries `request_id` when its recorded ID matches the shared shape and fits alongside `block_reason`. If the JSON exceeds the limit, fields drop in this order: `receipt`, `layer`, `retry`, `severity`, `version`, `request_id`. The reason is never dropped to make room for optional metadata. The request ID locates the full explanation in the audit log. After upgrade there are no HTTP headers; when blocked events are appended to a JSON audit file, the operator can run `pipelock explain event <request_id>` with that file using the surviving ID.
 
 MCP stdio is not covered. There is no HTTP layer to attach headers to; MCP-stdio errors flow through the JSON-RPC error envelope. Block-reason taxonomy in JSON-RPC errors is tracked separately.
 
