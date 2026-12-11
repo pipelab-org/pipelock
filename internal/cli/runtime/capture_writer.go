@@ -12,6 +12,7 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/cliutil"
 	"github.com/luckyPipewrench/pipelock/internal/metrics"
 	"github.com/luckyPipewrench/pipelock/internal/recorder"
+	"github.com/luckyPipewrench/pipelock/internal/signing"
 )
 
 const (
@@ -34,6 +35,9 @@ func parseCaptureEscrowKey(escrowHex string) (*[escrowPublicKeyBytes]byte, error
 	keyBytes, err := hex.DecodeString(escrowHex)
 	if err != nil || len(keyBytes) != escrowPublicKeyBytes {
 		return nil, fmt.Errorf("invalid --capture-escrow-public-key: must be 64 hex chars (32 bytes)")
+	}
+	if err := signing.ValidateX25519PublicKey(keyBytes); err != nil {
+		return nil, fmt.Errorf("invalid --capture-escrow-public-key: %w", err)
 	}
 	return (*[escrowPublicKeyBytes]byte)(keyBytes), nil
 }

@@ -399,6 +399,8 @@ func TestParseCaptureEscrowKey(t *testing.T) {
 		{name: "non-hex rejected", input: strings.Repeat("zz", escrowPublicKeyBytes), wantErr: true},
 		{name: "too short rejected", input: strings.Repeat("ab", 16), wantErr: true},
 		{name: "too long rejected", input: strings.Repeat("ab", 33), wantErr: true},
+		{name: "all-zero low-order rejected", input: strings.Repeat("00", escrowPublicKeyBytes), wantErr: true},
+		{name: "point-1 low-order rejected", input: "01" + strings.Repeat("00", escrowPublicKeyBytes-1), wantErr: true},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

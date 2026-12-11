@@ -16258,6 +16258,30 @@ func TestValidate_FlightRecorder(t *testing.T) {
 			wantErr: "escrow_public_key must be hex",
 		},
 		{
+			name: "raw_escrow_key_all_zero_low_order",
+			cfg: func() *Config {
+				c := Defaults()
+				c.FlightRecorder.Enabled = true
+				c.FlightRecorder.Dir = testRecorderDir
+				c.FlightRecorder.RawEscrow = true
+				c.FlightRecorder.EscrowPublicKey = strings.Repeat("0", 64)
+				return c
+			},
+			wantErr: "low-order X25519 public key",
+		},
+		{
+			name: "raw_escrow_key_nonzero_low_order",
+			cfg: func() *Config {
+				c := Defaults()
+				c.FlightRecorder.Enabled = true
+				c.FlightRecorder.Dir = testRecorderDir
+				c.FlightRecorder.RawEscrow = true
+				c.FlightRecorder.EscrowPublicKey = "01" + strings.Repeat("0", 62)
+				return c
+			},
+			wantErr: "low-order X25519 public key",
+		},
+		{
 			name: "unsafe_file_mode",
 			cfg: func() *Config {
 				c := Defaults()

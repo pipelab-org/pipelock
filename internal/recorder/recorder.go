@@ -33,6 +33,7 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/jsonscan"
 	"github.com/luckyPipewrench/pipelock/internal/receiptcontent"
 	"github.com/luckyPipewrench/pipelock/internal/scanner"
+	"github.com/luckyPipewrench/pipelock/internal/signing"
 )
 
 var recorderCreateWritabilityProbe = os.CreateTemp
@@ -394,6 +395,9 @@ func New(cfg Config, redactFn RedactFunc, privKey ed25519.PrivateKey) (*Recorder
 		}
 		if len(keyBytes) != x25519KeySize {
 			return nil, fmt.Errorf("escrow public key must be %d bytes, got %d", x25519KeySize, len(keyBytes))
+		}
+		if err := signing.ValidateX25519PublicKey(keyBytes); err != nil {
+			return nil, fmt.Errorf("invalid escrow public key: %w", err)
 		}
 		var pub [x25519KeySize]byte
 		copy(pub[:], keyBytes)
@@ -1325,6 +1329,13 @@ func (r *Recorder) redactDetail(detail any) any {
 
 // writeEscrow encrypts raw detail JSON with X25519 NaCl box and writes to sidecar.
 func (r *Recorder) writeEscrow(rawJSON []byte) (string, error) {
+	if r.escrowPub == nil {
+		return "", fmt.Errorf("escrow public key is not configured")
+	}
+	if err := signing.ValidateX25519PublicKey(r.escrowPub[:]); err != nil {
+		return "", fmt.Errorf("invalid escrow public key: %w", err)
+	}
+
 	ephPub, ephPriv, err := box.GenerateKey(rand.Reader)
 	if err != nil {
 		return "", fmt.Errorf("generating ephemeral key: %w", err)
