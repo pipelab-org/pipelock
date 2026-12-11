@@ -355,9 +355,12 @@ pipelock mcp proxy --sandbox --config pipelock.yaml -- npx server
 Host containment goes further on Linux:
 
 ```bash
-pipelock contain install
-pipelock contain verify
-pipelock contain run -- claude-code
+# Needs root, certutil (libnss3-tools on Debian/Ubuntu), and an agent CLI
+# such as claude or codex already installed in /usr/local/bin.
+pipelock init --output "$PWD/pipelock.yaml"
+sudo pipelock contain install --config "$PWD/pipelock.yaml"
+sudo pipelock contain verify
+sudo pipelock contain run -- claude
 ```
 
 `pipelock contain` (`install`, `run`, `verify`, `doctor`, `rollback`, `add-tool`, workspace grants, `ca-refresh`, `reload-nft-rules`, and more) manages a 3-UID operator / proxy / agent model: the agent runs in a private network namespace with no route off-host, reaching only the Pipelock proxy through a doorway socket, with nftables owner-match rules as the fallback backstop, plus systemd service setup, wrapper commands, workspace ACLs, CA refresh, and posture evidence. See [`docs/contain-cli.md`](docs/contain-cli.md).

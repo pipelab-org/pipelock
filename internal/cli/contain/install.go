@@ -11,6 +11,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
 	"net"
 	"os"
 	"os/user"
@@ -212,6 +213,9 @@ func runInstall(ctx context.Context, env *installEnv, opts installOpts) error {
 	}
 
 	if opts.dryRun {
+		if err := dryRunHostPreflight(ctx, env, opts); err != nil {
+			return cliutil.ExitCodeError(cliutil.ExitConfig, err)
+		}
 		if err := preflightPipelockConfig(ctx, env, opts, true); err != nil {
 			return cliutil.ExitCodeError(cliutil.ExitConfig, err)
 		}
@@ -227,6 +231,23 @@ func runInstall(ctx context.Context, env *installEnv, opts installOpts) error {
 	_, _ = fmt.Fprintln(env.out, "install complete — run `pipelock contain verify` to confirm.")
 	printPostInstallNextActions(env)
 	return nil
+}
+
+// dryRunHostPreflight runs the read-only step 1 preflight, so a dry run refuses
+// the same missing prerequisites (certutil, an agent tool, required binaries)
+// that the real install refuses before it changes the host. A check an
+// unprivileged dry run cannot read is reported as deferred, matching the other
+// dry-run checks; the privileged install repeats it.
+func dryRunHostPreflight(ctx context.Context, env *installEnv, opts installOpts) error {
+	_, err := stepPreflight(opts).apply(ctx, env)
+	if err == nil {
+		return nil
+	}
+	if errors.Is(err, fs.ErrPermission) {
+		_, _ = fmt.Fprintf(env.out, "[DEFERRED] host preflight: %v; the privileged install checks it before changing the host\n", err)
+		return nil
+	}
+	return fmt.Errorf("preflight: %w", err)
 }
 
 // runInstallSteps holds the existing reconcile lock across config promotion,

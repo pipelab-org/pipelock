@@ -11,8 +11,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"net"
 	"os"
+	"os/exec"
 	"os/user"
 	"path/filepath"
 	"slices"
@@ -523,6 +525,7 @@ func TestRunInstall_SelfPathFallback(t *testing.T) {
 func TestRunInstall_DryRunSucceedsWithoutMutation(t *testing.T) {
 	env, runner, buf := newFakeEnv(t)
 	trustInstallNFTForTest(env)
+	makePreflightReady(t, env)
 	src := filepath.Join(t.TempDir(), "pipelock.yaml")
 	if err := os.WriteFile(src, []byte("mode: balanced\nforward_proxy:\n  enabled: true\n"), 0o600); err != nil {
 		t.Fatalf("write config: %v", err)
@@ -943,6 +946,15 @@ func TestStepPreflightChecksRequiredBinaries(t *testing.T) {
 func preflightReadyEnv(t *testing.T) *installEnv {
 	t.Helper()
 	env, _, _ := newFakeEnv(t)
+	makePreflightReady(t, env)
+	return env
+}
+
+// makePreflightReady gives a fake env the binaries, privileged nft and runnable
+// agent tool that step 1 requires, independent of the test host's PATH. Dry
+// runs execute step 1 too, so dry-run tests need it as well.
+func makePreflightReady(t *testing.T, env *installEnv) {
+	t.Helper()
 	binDir := installContainCommandFixtures(t)
 	env.nftPath = filepath.Join(binDir, "nft")
 	realStat := env.stat
@@ -955,7 +967,6 @@ func preflightReadyEnv(t *testing.T) *installEnv {
 	writeRunnableToolsList(t, env)
 	hideDefaultTools(env)
 	agentIsCurrentUser(t, env)
-	return env
 }
 
 // agentIsCurrentUser maps pipelock-agent to the test process's uid and gid, so
@@ -2795,6 +2806,7 @@ func TestInstallCmdDryRunSkipsHostPreflightAndPrintsPlan(t *testing.T) {
 	}
 	env, _, out := newFakeEnv(t)
 	trustInstallNFTForTest(env)
+	makePreflightReady(t, env)
 	newContainInstallEnv = func(io.Writer) *installEnv { return env }
 	src := filepath.Join(t.TempDir(), "pipelock.yaml")
 	if err := os.WriteFile(src, []byte("mode: balanced\nforward_proxy:\n  enabled: true\n"), 0o600); err != nil {
@@ -3634,4 +3646,55 @@ func TestStepInstallNFTRules_ReloadRemovesOldBlockAfterUIDChange(t *testing.T) {
 			t.Fatalf("old-UID rule %q (handle %d) survived the reload:\n%s", rule.line, rule.handle, script)
 		}
 	}
+}
+
+// TestRunInstall_DryRunRefusesMissingPrerequisite reproduces the first-run
+// gap: a dry run used to print the plan and exit 0 on a host without
+// certutil, and the real install then refused at step 1. The dry run now runs
+// the same read-only preflight, and defers a check it cannot read.
+func TestRunInstall_DryRunRefusesMissingPrerequisite(t *testing.T) {
+	src := filepath.Join(t.TempDir(), "pipelock.yaml")
+	if err := os.WriteFile(src, []byte("mode: balanced\nforward_proxy:\n  enabled: true\n"), 0o600); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+
+	t.Run("missing certutil refused", func(t *testing.T) {
+		env, runner, buf := newFakeEnv(t)
+		trustInstallNFTForTest(env)
+		makePreflightReady(t, env)
+		env.platformFamily = platformFamilyDebian
+		env.lookPath = func(name string) (string, error) {
+			if name == "certutil" {
+				return "", exec.ErrNotFound
+			}
+			return exec.LookPath(name)
+		}
+		err := runInstall(context.Background(), env, installOpts{dryRun: true, configSource: src})
+		if err == nil || !strings.Contains(err.Error(), "certutil") {
+			t.Fatalf("dry-run err = %v, want certutil refusal", err)
+		}
+		assertNoServiceOrNFTMutationAfterPreflightFailure(t, runner)
+		if strings.Contains(buf.String(), "planned steps") {
+			t.Fatalf("dry-run printed a plan for a host install would refuse: %q", buf.String())
+		}
+	})
+
+	t.Run("unreadable check deferred", func(t *testing.T) {
+		env, _, buf := newFakeEnv(t)
+		trustInstallNFTForTest(env)
+		makePreflightReady(t, env)
+		realRead := env.readFile
+		env.readFile = func(path string) ([]byte, error) {
+			if path == env.toolsListPath {
+				return nil, &fs.PathError{Op: "open", Path: path, Err: fs.ErrPermission}
+			}
+			return realRead(path)
+		}
+		if err := runInstall(context.Background(), env, installOpts{dryRun: true, configSource: src}); err != nil {
+			t.Fatalf("dry-run err = %v, want deferred permission check", err)
+		}
+		if !strings.Contains(buf.String(), "[DEFERRED] host preflight") || !strings.Contains(buf.String(), "planned steps") {
+			t.Fatalf("dry-run output = %q, want deferred preflight and plan", buf.String())
+		}
+	})
 }

@@ -237,6 +237,8 @@ account can alter them and is outside this check's threat model.
 
 ## `pipelock contain install`
 
+Before installing, the host needs `certutil` (`libnss3-tools` on Debian/Ubuntu; see step 6 for other distributions) and at least one agent tool that `pipelock-agent` can run: `claude`, `codex`, `gemini`, or `playwright` in `/usr/local/bin`, or a runnable entry in an existing `/etc/pipelock/contain/tools.list`. Install checks both before changing the host, and `--dry-run` reports the same refusals. Register other tools with [`add-tool`](#pipelock-contain-add-tool) after install.
+
 Run as root (typically via `sudo`):
 
 ```bash
