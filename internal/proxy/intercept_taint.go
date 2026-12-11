@@ -135,7 +135,7 @@ func admitInterceptTaint(ic *InterceptContext, w http.ResponseWriter, body *[]by
 	if ic.taint.Result.Reason == session.TaskPermissionRequired && ic.taint.Task.CurrentTaskID != decision.Task.CurrentTaskID {
 		decision.Result = session.PolicyDecisionResult{Decision: session.PolicyBlock, Reason: session.TaskApprovalStale}
 	}
-	if decision.Result.Decision == session.PolicyAsk && decision.Result.Reason != session.TaskPermissionRequired &&
+	if bodyOverrideMayDecide(decision) &&
 		ic.taintConfig != nil && (bodyCtx == nil || !bodyCtx.bodyPresent) &&
 		hasCandidateBodyTrustOverride(ic.taintConfig.Taint.TrustOverrides, decision.Risk, decision.ActionRef, decision.LegacyActionRef) {
 		bodyBytes = bufferRequestBodyForTaint(r, body, taintBodyLimit(ic.taintConfig))

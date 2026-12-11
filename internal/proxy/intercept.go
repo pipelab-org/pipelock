@@ -1548,7 +1548,9 @@ func newInterceptHandler(
 			interceptInspected = inspected
 			interceptDecoded = decoded
 		}
-		if ic.Config.RequestBodyScanning.Enabled && r.Body != nil && r.Body != http.NoBody {
+		// A declared trailer is request content even when the body is empty;
+		// scan it so the trailer refusal applies, as on the reverse path.
+		if ic.Config.RequestBodyScanning.Enabled && r.Body != nil && (r.Body != http.NoBody || len(r.Trailer) > 0) {
 			redaction := ic.Redaction
 			if redaction == nil {
 				if ic.Proxy != nil {

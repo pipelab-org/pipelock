@@ -429,7 +429,7 @@ func TestResponseExposureHeldAcrossTaskRotation(t *testing.T) {
 	rec := &SessionState{}
 	observe, release := httpResponseFindingObserver(rec, cfg, "https://"+interceptTaintHost+"/stream", "text/event-stream", "forward_response")
 	observe(nil)
-	observe([]session.HostileFindingKind{session.FindingDLP})
+	observe([]session.HostileFindingKind{session.FindingInspectionIncomplete})
 
 	rec.BeginNewTask("rotated while delivering")
 	if risk := rec.RiskSnapshot(); risk.Level != session.TaintExternalHostile || len(risk.Sources) != 1 {
@@ -454,7 +454,7 @@ func TestResponseExposureHeldAcrossTaskRotation(t *testing.T) {
 		t.Fatalf("risk after rotation past delivery=%+v, want cleared", risk)
 	}
 	// A late observation after release records without holding again.
-	observe([]session.HostileFindingKind{session.FindingDLP})
+	observe([]session.HostileFindingKind{session.FindingInspectionIncomplete})
 	rec.mu.Lock()
 	held = len(rec.heldExposure)
 	rec.mu.Unlock()

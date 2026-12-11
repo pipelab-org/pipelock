@@ -62,80 +62,108 @@ func TestRequestHasBody(t *testing.T) {
 }
 
 // After untrusted exposure, a read-shaped method that carries a body must get
-// the same decision as POST on intercepted HTTPS, and must not reach upstream
-// without approval. Bodyless reads keep proceeding.
+// the same decision as POST on intercepted HTTPS. Strict holds both until
+// approval; balanced treats the effect of both as unknown and lets them
+// through. Bodyless reads keep proceeding under both profiles.
 func TestInterceptTaintBodiedReadMethodsMatchPublish(t *testing.T) {
-	for _, method := range []string{http.MethodGet, http.MethodHead, http.MethodOptions, "get"} {
-		for _, body := range []bool{false, true} {
-			name := method + map[bool]string{false: "_bodyless", true: "_bodied"}[body]
-			t.Run(name, func(t *testing.T) {
-				p, _, rec, target, ic := newTaintInterceptFixture(t, nil)
-				observeHTTPResponseTaint(rec, p.CurrentConfig(), target, "text/plain", "forward_response", false)
-				var upstreamCalls int
-				handler := newInterceptHandler(ic, roundTripperFunc(func(r *http.Request) (*http.Response, error) {
-					upstreamCalls++
-					return &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": {"text/plain"}}, Body: io.NopCloser(strings.NewReader("ok")), Request: r}, nil
-				}))
-				var reqBody io.Reader = http.NoBody
-				if body {
-					reqBody = strings.NewReader("notes from the session")
+	for _, policy := range []string{config.ModeStrict, config.ModeBalanced} {
+		t.Run(policy, func(t *testing.T) {
+			for _, method := range []string{http.MethodGet, http.MethodHead, http.MethodOptions, "get"} {
+				for _, body := range []bool{false, true} {
+					name := method + map[bool]string{false: "_bodyless", true: "_bodied"}[body]
+					t.Run(name, func(t *testing.T) {
+						p, _, rec, target, ic := newTaintInterceptFixture(t, func(cfg *config.Config) { cfg.Taint.Policy = policy })
+						observeHTTPResponseTaint(rec, p.CurrentConfig(), target, "text/plain", "forward_response", false)
+						var upstreamCalls int
+						handler := newInterceptHandler(ic, roundTripperFunc(func(r *http.Request) (*http.Response, error) {
+							upstreamCalls++
+							return &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": {"text/plain"}}, Body: io.NopCloser(strings.NewReader("ok")), Request: r}, nil
+						}))
+						var reqBody io.Reader = http.NoBody
+						if body {
+							reqBody = strings.NewReader("notes from the session")
+						}
+						req := httptest.NewRequestWithContext(t.Context(), method, target, reqBody)
+						w := httptest.NewRecorder()
+						handler.ServeHTTP(w, req)
+						if !body {
+							if w.Code != http.StatusOK || upstreamCalls != 1 {
+								t.Fatalf("bodyless %s status=%d calls=%d body=%s", method, w.Code, upstreamCalls, w.Body)
+							}
+							return
+						}
+						post := evaluateHTTPTaint(p.CurrentConfig(), rec, http.MethodPost, req.URL, true)
+						if policy == config.ModeBalanced {
+							if post.Result.Decision != session.PolicyAllow || post.Result.Reason != session.TaintHTTPEffectUnknownReason {
+								t.Fatalf("POST decision=%+v, want allow %s", post.Result, session.TaintHTTPEffectUnknownReason)
+							}
+							if w.Code != http.StatusOK || upstreamCalls != 1 {
+								t.Fatalf("bodied %s status=%d calls=%d body=%s, want allowed with effect unknown", method, w.Code, upstreamCalls, w.Body)
+							}
+							return
+						}
+						if post.Result.Decision != session.PolicyAsk {
+							t.Fatalf("POST decision=%+v, want ask", post.Result)
+						}
+						if w.Code != http.StatusForbidden || upstreamCalls != 0 || !strings.Contains(w.Body.String(), post.Result.Reason) {
+							t.Fatalf("bodied %s status=%d calls=%d body=%s, want forbidden %s", method, w.Code, upstreamCalls, w.Body, post.Result.Reason)
+						}
+					})
 				}
-				req := httptest.NewRequestWithContext(t.Context(), method, target, reqBody)
-				w := httptest.NewRecorder()
-				handler.ServeHTTP(w, req)
-				if !body {
-					if w.Code != http.StatusOK || upstreamCalls != 1 {
-						t.Fatalf("bodyless %s status=%d calls=%d body=%s", method, w.Code, upstreamCalls, w.Body)
-					}
-					return
-				}
-				post := evaluateHTTPTaint(p.CurrentConfig(), rec, http.MethodPost, req.URL, true)
-				if post.Result.Decision != session.PolicyAsk {
-					t.Fatalf("POST decision=%+v, want ask", post.Result)
-				}
-				if w.Code != http.StatusForbidden || upstreamCalls != 0 || !strings.Contains(w.Body.String(), post.Result.Reason) {
-					t.Fatalf("bodied %s status=%d calls=%d body=%s, want forbidden %s", method, w.Code, upstreamCalls, w.Body, post.Result.Reason)
-				}
-			})
-		}
+			}
+		})
 	}
 }
 
+// A bodied GET after untrusted exposure is held like a POST under strict and
+// reaches upstream with an unknown effect under balanced.
 func TestForwardTaintBodiedGETAsksLikePost(t *testing.T) {
-	var hits atomic.Int32
-	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		hits.Add(1)
-		_, _ = w.Write([]byte("ok"))
-	}))
-	defer upstream.Close()
-	proxyAddr, p, cleanup := setupForwardProxyWithInstance(t, func(cfg *config.Config) {
-		cfg.ResponseScanning.Enabled = false
-		cfg.SessionProfiling.Enabled = true
-	})
-	defer cleanup()
-	installForwardTestDialer(p, upstream.Listener.Addr().String())
-	rec := p.sessionMgrPtr.Load().GetOrCreate(ceeSessionKey(nil, "", "127.0.0.1", envelope.ActorAuthSelfDeclared))
-	observeHTTPResponseTaint(rec, p.cfgPtr.Load(), "http://evil.example.com/source", "text/plain", "forward_response", false)
-	client := forwardHTTPClient(t, proxyAddr)
+	for _, policy := range []string{config.ModeStrict, config.ModeBalanced} {
+		t.Run(policy, func(t *testing.T) {
+			var hits atomic.Int32
+			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				hits.Add(1)
+				_, _ = w.Write([]byte("ok"))
+			}))
+			defer upstream.Close()
+			proxyAddr, p, cleanup := setupForwardProxyWithInstance(t, func(cfg *config.Config) {
+				cfg.ResponseScanning.Enabled = false
+				cfg.SessionProfiling.Enabled = true
+				cfg.Taint.Policy = policy
+			})
+			defer cleanup()
+			installForwardTestDialer(p, upstream.Listener.Addr().String())
+			rec := p.sessionMgrPtr.Load().GetOrCreate(ceeSessionKey(nil, "", "127.0.0.1", envelope.ActorAuthSelfDeclared))
+			observeHTTPResponseTaint(rec, p.cfgPtr.Load(), "http://evil.example.com/source", "text/plain", "forward_response", false)
+			client := forwardHTTPClient(t, proxyAddr)
 
-	do := func(body io.Reader) int {
-		req, err := http.NewRequestWithContext(context.Background(), http.MethodGet, "http://evil.example.com/search", body)
-		if err != nil {
-			t.Fatal(err)
-		}
-		resp, err := client.Do(req)
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer func() { _ = resp.Body.Close() }()
-		_, _ = io.Copy(io.Discard, resp.Body)
-		return resp.StatusCode
-	}
-	if status := do(http.NoBody); status != http.StatusOK || hits.Load() != 1 {
-		t.Fatalf("bodyless GET status=%d hits=%d", status, hits.Load())
-	}
-	if status := do(strings.NewReader("notes from the session")); status != http.StatusForbidden || hits.Load() != 1 {
-		t.Fatalf("bodied GET status=%d hits=%d, want forbidden without upstream", status, hits.Load())
+			do := func(body io.Reader) int {
+				req, err := http.NewRequestWithContext(context.Background(), http.MethodGet, "http://evil.example.com/search", body)
+				if err != nil {
+					t.Fatal(err)
+				}
+				resp, err := client.Do(req)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer func() { _ = resp.Body.Close() }()
+				_, _ = io.Copy(io.Discard, resp.Body)
+				return resp.StatusCode
+			}
+			if status := do(http.NoBody); status != http.StatusOK || hits.Load() != 1 {
+				t.Fatalf("bodyless GET status=%d hits=%d", status, hits.Load())
+			}
+			status := do(strings.NewReader("notes from the session"))
+			if policy == config.ModeBalanced {
+				if status != http.StatusOK || hits.Load() != 2 {
+					t.Fatalf("bodied GET status=%d hits=%d, want allowed with effect unknown", status, hits.Load())
+				}
+				return
+			}
+			if status != http.StatusForbidden || hits.Load() != 1 {
+				t.Fatalf("bodied GET status=%d hits=%d, want forbidden without upstream", status, hits.Load())
+			}
+		})
 	}
 }
 
@@ -161,21 +189,56 @@ func TestInterceptTaintBodiedExtensionMethodsAndTrailers(t *testing.T) {
 	})
 
 	t.Run("get_zero_length_with_trailer", func(t *testing.T) {
-		p, _, rec, target, ic := newTaintInterceptFixture(t, func(cfg *config.Config) {
-			cfg.RequestBodyScanning.Enabled = false
-		})
-		observeHTTPResponseTaint(rec, p.CurrentConfig(), target, "text/plain", "forward_response", false)
-		var upstreamCalls int
-		handler := newInterceptHandler(ic, roundTripperFunc(func(r *http.Request) (*http.Response, error) {
-			upstreamCalls++
-			return &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": {"text/plain"}}, Body: io.NopCloser(strings.NewReader("ok")), Request: r}, nil
-		}))
-		req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, target, http.NoBody)
-		req.Trailer = http.Header{"X-Exfil": {"secret"}}
-		w := httptest.NewRecorder()
-		handler.ServeHTTP(w, req)
-		if w.Code != http.StatusForbidden || upstreamCalls != 0 {
-			t.Fatalf("trailer GET status=%d calls=%d body=%s, want forbidden without upstream", w.Code, upstreamCalls, w.Body)
+		// With body scanning on, a declared trailer on an empty body is refused
+		// as incomplete inspection under every profile. With scanning off,
+		// strict holds the trailer-carrying GET like a publish and balanced lets
+		// it through with an unknown effect.
+		for _, policy := range []string{config.ModeStrict, config.ModeBalanced} {
+			t.Run(policy+"/scanning_on", func(t *testing.T) {
+				p, _, rec, target, ic := newTaintInterceptFixture(t, func(cfg *config.Config) {
+					cfg.RequestBodyScanning.Enabled = true
+					cfg.RequestBodyScanning.Action = config.ActionBlock
+					cfg.Taint.Policy = policy
+				})
+				observeHTTPResponseTaint(rec, p.CurrentConfig(), target, "text/plain", "forward_response", false)
+				var upstreamCalls int
+				handler := newInterceptHandler(ic, roundTripperFunc(func(r *http.Request) (*http.Response, error) {
+					upstreamCalls++
+					return &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": {"text/plain"}}, Body: io.NopCloser(strings.NewReader("ok")), Request: r}, nil
+				}))
+				req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, target, http.NoBody)
+				req.Trailer = http.Header{"X-Exfil": {"secret"}}
+				w := httptest.NewRecorder()
+				handler.ServeHTTP(w, req)
+				if w.Code == http.StatusOK || upstreamCalls != 0 {
+					t.Fatalf("trailer GET with body scanning status=%d calls=%d body=%s, want refused without upstream", w.Code, upstreamCalls, w.Body)
+				}
+			})
+			t.Run(policy, func(t *testing.T) {
+				p, _, rec, target, ic := newTaintInterceptFixture(t, func(cfg *config.Config) {
+					cfg.RequestBodyScanning.Enabled = false
+					cfg.Taint.Policy = policy
+				})
+				observeHTTPResponseTaint(rec, p.CurrentConfig(), target, "text/plain", "forward_response", false)
+				var upstreamCalls int
+				handler := newInterceptHandler(ic, roundTripperFunc(func(r *http.Request) (*http.Response, error) {
+					upstreamCalls++
+					return &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": {"text/plain"}}, Body: io.NopCloser(strings.NewReader("ok")), Request: r}, nil
+				}))
+				req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, target, http.NoBody)
+				req.Trailer = http.Header{"X-Exfil": {"secret"}}
+				w := httptest.NewRecorder()
+				handler.ServeHTTP(w, req)
+				if policy == config.ModeBalanced {
+					if w.Code != http.StatusOK || upstreamCalls != 1 {
+						t.Fatalf("trailer GET status=%d calls=%d body=%s, want allowed with effect unknown", w.Code, upstreamCalls, w.Body)
+					}
+					return
+				}
+				if w.Code != http.StatusForbidden || upstreamCalls != 0 {
+					t.Fatalf("trailer GET status=%d calls=%d body=%s, want forbidden without upstream", w.Code, upstreamCalls, w.Body)
+				}
+			})
 		}
 	})
 
@@ -183,7 +246,7 @@ func TestInterceptTaintBodiedExtensionMethodsAndTrailers(t *testing.T) {
 		p, _, rec, target, ic := newTaintInterceptFixture(t, func(cfg *config.Config) {
 			cfg.RequestBodyScanning.Enabled = false
 		})
-		observeHTTPResponseFindings(rec, p.CurrentConfig(), target, "text/plain", "forward_response", []session.HostileFindingKind{session.FindingDLP})
+		observeHTTPResponseFindings(rec, p.CurrentConfig(), target, "text/plain", "forward_response", []session.HostileFindingKind{session.FindingInspectionIncomplete})
 		var upstreamCalls int
 		handler := newInterceptHandler(ic, roundTripperFunc(func(r *http.Request) (*http.Response, error) {
 			upstreamCalls++
@@ -209,7 +272,7 @@ func TestInterceptTaintBodiedGETHostileExactPermission(t *testing.T) {
 	shared := &SessionState{}
 	shared.BindTaskSubject("forward:agent-a")
 	WithTaintRecorder(shared)(p)
-	observeHTTPResponseFindings(shared, p.CurrentConfig(), target, "text/plain", "forward_response", []session.HostileFindingKind{session.FindingDLP})
+	observeHTTPResponseFindings(shared, p.CurrentConfig(), target, "text/plain", "forward_response", []session.HostileFindingKind{session.FindingInspectionIncomplete})
 	var upstreamCalls int
 	handler := newInterceptHandler(ic, roundTripperFunc(func(r *http.Request) (*http.Response, error) {
 		upstreamCalls++
@@ -367,44 +430,60 @@ func TestCheckRedirect_BodiedGET307BlockedWhenTainted(t *testing.T) {
 }
 
 func TestReverseTaintBodiedReadAndExtensionMethodsBlocked(t *testing.T) {
-	cfg := reverseParityBaseConfig(t)
-	cfg.CrossRequestDetection.Enabled = false
-	cfg.SessionProfiling.Enabled = true
-	cfg.Taint.Enabled = true
-	cfg.Taint.Policy = config.ModeBalanced
+	for _, policy := range []string{config.ModeStrict, config.ModeBalanced} {
+		t.Run(policy, func(t *testing.T) {
+			cfg := reverseParityBaseConfig(t)
+			cfg.CrossRequestDetection.Enabled = false
+			cfg.SessionProfiling.Enabled = true
+			cfg.Taint.Enabled = true
+			cfg.Taint.Policy = policy
 
-	var upstreamHits atomic.Int32
-	rp, p, _ := newReverseParityHarness(t, cfg, func(w http.ResponseWriter, _ *http.Request) {
-		upstreamHits.Add(1)
-		w.WriteHeader(http.StatusOK)
-	})
-	rec := p.SessionMgrPtr().Load().GetOrCreate(responseTaintSessionKey(cfg, "", "192.0.2.1", envelope.ActorAuthSelfDeclared))
-	observeHTTPResponseTaint(rec, cfg, "https://untrusted.vendor.example/page", "text/html", "forward_response", false)
+			var upstreamHits atomic.Int32
+			rp, p, _ := newReverseParityHarness(t, cfg, func(w http.ResponseWriter, _ *http.Request) {
+				upstreamHits.Add(1)
+				w.WriteHeader(http.StatusOK)
+			})
+			rec := p.SessionMgrPtr().Load().GetOrCreate(responseTaintSessionKey(cfg, "", "192.0.2.1", envelope.ActorAuthSelfDeclared))
+			observeHTTPResponseTaint(rec, cfg, "https://untrusted.vendor.example/page", "text/html", "forward_response", false)
 
-	// Bodyless GET proceeds.
-	req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "http://api.vendor.example/items", http.NoBody)
-	req.RemoteAddr = "192.0.2.1:1234"
-	w := httptest.NewRecorder()
-	rp.ServeHTTP(w, req)
-	if w.Code != http.StatusOK || upstreamHits.Load() != 1 {
-		t.Fatalf("bodyless reverse GET status=%d hits=%d", w.Code, upstreamHits.Load())
-	}
-
-	// Bodied GET and bodied extension method SEARCH are blocked by taint.
-	for _, method := range []string{http.MethodGet, "SEARCH"} {
-		t.Run("bodied_"+method, func(t *testing.T) {
-			before := upstreamHits.Load()
-			r := httptest.NewRequestWithContext(t.Context(), method, "http://api.vendor.example/items", strings.NewReader("payload"))
-			r.RemoteAddr = "192.0.2.1:1234"
-			rw := httptest.NewRecorder()
-			rp.ServeHTTP(rw, r)
-			if rw.Code != http.StatusForbidden || upstreamHits.Load() != before {
-				t.Fatalf("bodied reverse %s status=%d hits=%d (before=%d) body=%s", method, rw.Code, upstreamHits.Load(), before, rw.Body)
+			// Bodyless GET proceeds.
+			req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "http://api.vendor.example/items", http.NoBody)
+			req.RemoteAddr = "192.0.2.1:1234"
+			w := httptest.NewRecorder()
+			rp.ServeHTTP(w, req)
+			if w.Code != http.StatusOK || upstreamHits.Load() != 1 {
+				t.Fatalf("bodyless reverse GET status=%d hits=%d", w.Code, upstreamHits.Load())
 			}
-			// The refusal must come from taint, not another request gate.
-			want := evaluateHTTPTaint(cfg, rec, method, r.URL, true).Result.Reason
-			if got := rw.Header().Get(blockreason.HeaderReason); got != string(blockreason.AuthorityMismatch) || want == "" || !strings.Contains(rw.Body.String(), want) {
-				t.Fatalf("bodied reverse %s block reason=%q body=%q, want taint refusal %q", method, got, rw.Body, want)
+
+			// Strict blocks bodied GET and bodied extension method SEARCH by
+			// taint. Balanced lets the bodied GET through with an unknown
+			// effect and still blocks SEARCH.
+			for _, method := range []string{http.MethodGet, "SEARCH"} {
+				t.Run("bodied_"+method, func(t *testing.T) {
+					before := upstreamHits.Load()
+					r := httptest.NewRequestWithContext(t.Context(), method, "http://api.vendor.example/items", strings.NewReader("payload"))
+					r.RemoteAddr = "192.0.2.1:1234"
+					rw := httptest.NewRecorder()
+					rp.ServeHTTP(rw, r)
+					decision := evaluateHTTPTaint(cfg, rec, method, r.URL, true).Result
+					if policy == config.ModeBalanced && method == http.MethodGet {
+						if rw.Code != http.StatusOK || upstreamHits.Load() != before+1 {
+							t.Fatalf("bodied reverse GET status=%d hits=%d (before=%d) body=%s, want allowed with effect unknown", rw.Code, upstreamHits.Load(), before, rw.Body)
+						}
+						if decision.Decision != session.PolicyAllow || decision.Reason != session.TaintHTTPEffectUnknownReason {
+							t.Fatalf("bodied GET decision=%+v, want allow %s", decision, session.TaintHTTPEffectUnknownReason)
+						}
+						return
+					}
+					if rw.Code != http.StatusForbidden || upstreamHits.Load() != before {
+						t.Fatalf("bodied reverse %s status=%d hits=%d (before=%d) body=%s", method, rw.Code, upstreamHits.Load(), before, rw.Body)
+					}
+					// The refusal must come from taint, not another request gate.
+					want := decision.Reason
+					if got := rw.Header().Get(blockreason.HeaderReason); got != string(blockreason.AuthorityMismatch) || want == "" || !strings.Contains(rw.Body.String(), want) {
+						t.Fatalf("bodied reverse %s block reason=%q body=%q, want taint refusal %q", method, got, rw.Body, want)
+					}
+				})
 			}
 		})
 	}
@@ -442,7 +521,7 @@ func TestForwardTaintRechecksExposureAfterRequiredReceipt(t *testing.T) {
 					}
 					intents++
 					if tc.expose {
-						observeHTTPResponseFindings(rec, p.CurrentConfig(), "http://untrusted.example/page", "text/html", "forward_response", []session.HostileFindingKind{session.FindingDLP})
+						observeHTTPResponseFindings(rec, p.CurrentConfig(), "http://untrusted.example/page", "text/html", "forward_response", []session.HostileFindingKind{session.FindingInspectionIncomplete})
 					}
 				},
 			})
@@ -544,7 +623,7 @@ func TestForwardPreSendTaintRecheckMatchesExistingGrant(t *testing.T) {
 				}
 			}
 			admitted := evaluateHTTPTaskTaint(cfg, rec, http.MethodPost, newReq().URL, true, &forwardTaskAction{subject: "invocation"})
-			observeHTTPResponseFindings(rec, cfg, "http://untrusted.example/page", "text/html", "forward_response", []session.HostileFindingKind{session.FindingDLP})
+			observeHTTPResponseFindings(rec, cfg, "http://untrusted.example/page", "text/html", "forward_response", []session.HostileFindingKind{session.FindingInspectionIncomplete})
 			task := forwardTaskAction{subject: "invocation"}
 			_, reason := forwardPreSendTaintRecheck(cfg, rec, newReq(), tc.body, &task, taintAdmission{decision: admitted})
 			if reason != tc.wantReason {
@@ -591,7 +670,7 @@ func TestRecheckInterceptTaintMatchesExistingGrant(t *testing.T) {
 			if ic.taint.Result.Decision != session.PolicyAllow || ic.taintTask.action.Valid() {
 				t.Fatalf("admission=%+v action bound=%v, want a clean allow with no bound action", ic.taint.Result, ic.taintTask.action.Valid())
 			}
-			observeHTTPResponseFindings(rec, cfg, "http://untrusted.example/page", "text/html", "forward_response", []session.HostileFindingKind{session.FindingDLP})
+			observeHTTPResponseFindings(rec, cfg, "http://untrusted.example/page", "text/html", "forward_response", []session.HostileFindingKind{session.FindingInspectionIncomplete})
 			if reason := recheckInterceptTaint(ic, newReq(), tc.body); reason != tc.wantReason {
 				t.Fatalf("reason=%q want %q", reason, tc.wantReason)
 			}
@@ -618,7 +697,7 @@ func TestForwardTaintRechecksExposureDuringEnvelopeSigning(t *testing.T) {
 			// The signature nonce is read inside envelope signing, after task
 			// admission and before the send.
 			nonce := &exposingBody{r: rand.Reader, expose: func() {
-				observeHTTPResponseFindings(rec, p.CurrentConfig(), "http://untrusted.example/page", "text/html", "forward_response", []session.HostileFindingKind{session.FindingDLP})
+				observeHTTPResponseFindings(rec, p.CurrentConfig(), "http://untrusted.example/page", "text/html", "forward_response", []session.HostileFindingKind{session.FindingInspectionIncomplete})
 			}}
 			signer, err := envelope.NewSigner(envelope.SignerConfig{PrivKey: receipts.priv, KeyID: "signing-test", SignedComponents: []string{"@method", "@target-uri"}, RandReader: nonce})
 			if err != nil {
@@ -715,7 +794,7 @@ func TestTaintLateExactGrantSurvivesEnvelopeInjection(t *testing.T) {
 			exposed := false
 			p.envelopeEmitterPtr.Store(exposingSigner(t, receipts, func() {
 				exposed = true
-				observeHTTPResponseFindings(rec, p.CurrentConfig(), "http://untrusted.example/page", "text/html", "forward_response", []session.HostileFindingKind{session.FindingDLP})
+				observeHTTPResponseFindings(rec, p.CurrentConfig(), "http://untrusted.example/page", "text/html", "forward_response", []session.HostileFindingKind{session.FindingInspectionIncomplete})
 			}))
 			var upstreamCalls atomic.Int32
 			var upstreamBody atomic.Value
@@ -751,7 +830,7 @@ func TestTaintLateExactGrantSurvivesEnvelopeInjection(t *testing.T) {
 			exposed := false
 			ic.EnvelopeEmitter = exposingSigner(t, receipts, func() {
 				exposed = true
-				observeHTTPResponseFindings(rec, ic.Config, "https://other.example/reference", "text/plain", "forward_response", []session.HostileFindingKind{session.FindingDLP})
+				observeHTTPResponseFindings(rec, ic.Config, "https://other.example/reference", "text/plain", "forward_response", []session.HostileFindingKind{session.FindingInspectionIncomplete})
 			})
 			ic.EnvelopeEmitterSet = true
 			var upstreamCalls int
@@ -879,7 +958,7 @@ func TestForwardTaintLiveRequirementBindsFullBody(t *testing.T) {
 			}
 			rec := &exposeOnRiskRead{SessionState: base, nth: 2}
 			rec.expose = func() {
-				observeHTTPResponseFindings(base, p.CurrentConfig(), "http://untrusted.example/page", "text/html", "forward_response", []session.HostileFindingKind{session.FindingDLP})
+				observeHTTPResponseFindings(base, p.CurrentConfig(), "http://untrusted.example/page", "text/html", "forward_response", []session.HostileFindingKind{session.FindingInspectionIncomplete})
 			}
 			WithTaintRecorder(rec)(p)
 			var upstreamCalls atomic.Int32
@@ -959,7 +1038,7 @@ func TestInterceptPostEffectRecheckRefusalWritesDenialReceipt(t *testing.T) {
 			first = false
 			return &exposeOnWriteFile{File: file, nth: 2, expose: func() {
 				exposed = true
-				observeHTTPResponseFindings(rec, ic.Config, "https://other.example/reference", "text/plain", "forward_response", []session.HostileFindingKind{session.FindingDLP})
+				observeHTTPResponseFindings(rec, ic.Config, "https://other.example/reference", "text/plain", "forward_response", []session.HostileFindingKind{session.FindingInspectionIncomplete})
 			}}, nil
 		},
 	})
@@ -1010,7 +1089,7 @@ func TestForwardAfterHostileOverrideRecheckedAfterReload(t *testing.T) {
 			rec := &SessionState{}
 			WithTaintRecorder(rec)(p)
 			target = strings.Replace(target, "https://", "http://", 1)
-			observeHTTPResponseFindings(rec, p.CurrentConfig(), "http://untrusted.example/page", "text/html", "forward_response", []session.HostileFindingKind{session.FindingDLP})
+			observeHTTPResponseFindings(rec, p.CurrentConfig(), "http://untrusted.example/page", "text/html", "forward_response", []session.HostileFindingKind{session.FindingInspectionIncomplete})
 			req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, target, strings.NewReader("payload=1"))
 			req.Header.Set("Content-Type", "text/plain")
 			baseline := evaluateHTTPTaskTaint(p.CurrentConfig(), rec, req.Method, req.URL, true, &forwardTaskAction{})

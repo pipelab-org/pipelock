@@ -142,23 +142,26 @@ func TestStdioTaskPermissionClassifiesCallsAfterExposure(t *testing.T) {
 		wantClass  session.ActionClass
 		wantReason string
 	}{
-		{"read", "read_file", `{"path":"/workspace/notes.txt"}`, session.FindingDLP, false, session.ActionClassRead, safeReadReason},
-		{"list", "list_directory", `{"path":"/workspace"}`, session.FindingDLP, false, session.ActionClassRead, safeReadReason},
-		{"search", "search_files", `{"query":"notes"}`, session.FindingDLP, false, session.ActionClassRead, safeReadReason},
-		{"get", "get_file", `{"path":"/workspace/notes.txt"}`, session.FindingDLP, false, session.ActionClassRead, safeReadReason},
-		{"get_status", "get_status", `{"path":"/workspace/status.txt"}`, session.FindingDLP, false, session.ActionClassRead, safeReadReason},
-		{"fetch", "fetch_page", `{"url":"https://docs.vendor.example/guide"}`, session.FindingDLP, false, session.ActionClassBrowse, safeReadReason},
-		{"browse", "browse_docs", `{"url":"https://docs.vendor.example/guide"}`, session.FindingDLP, false, session.ActionClassBrowse, safeReadReason},
-		{"delegation", "delegate_task", `{"task":"summarize","recipient":"other-agent"}`, session.FindingDLP, false, session.ActionClassUnknown, session.TaskPermissionRequired},
-		{"unknown", "frobnicate_widget", `{"id":"1"}`, session.FindingDLP, false, session.ActionClassUnknown, session.TaskPermissionRequired},
+		{"read", "read_file", `{"path":"/workspace/notes.txt"}`, session.FindingToolDrift, false, session.ActionClassRead, safeReadReason},
+		{"list", "list_directory", `{"path":"/workspace"}`, session.FindingToolDrift, false, session.ActionClassRead, safeReadReason},
+		{"search", "search_files", `{"query":"notes"}`, session.FindingToolDrift, false, session.ActionClassRead, safeReadReason},
+		{"get", "get_file", `{"path":"/workspace/notes.txt"}`, session.FindingToolDrift, false, session.ActionClassRead, safeReadReason},
+		{"get_status", "get_status", `{"path":"/workspace/status.txt"}`, session.FindingToolDrift, false, session.ActionClassRead, safeReadReason},
+		{"fetch", "fetch_page", `{"url":"https://docs.vendor.example/guide"}`, session.FindingToolDrift, false, session.ActionClassBrowse, safeReadReason},
+		{"browse", "browse_docs", `{"url":"https://docs.vendor.example/guide"}`, session.FindingToolDrift, false, session.ActionClassBrowse, safeReadReason},
+		{"delegation", "delegate_task", `{"task":"summarize","recipient":"other-agent"}`, session.FindingToolDrift, false, session.ActionClassUnknown, session.TaskPermissionRequired},
+		{"unknown", "frobnicate_widget", `{"id":"1"}`, session.FindingToolDrift, false, session.ActionClassUnknown, session.TaskPermissionRequired},
 		// Exec arguments take precedence over a read name, even though main classifies this as a read.
-		{"read_with_exec_args", "read_file", `{"path":"/workspace/notes.txt","command":"echo test"}`, session.FindingDLP, false, session.ActionClassExec, session.TaskPermissionRequired},
-		{"browse_with_mutating_args", "browse_docs", `{"url":"https://docs.vendor.example/guide","method":"POST"}`, session.FindingDLP, false, session.ActionClassPublish, session.TaskPermissionRequired},
-		{"upload", "upload_file", `{"path":"/workspace/notes.txt"}`, session.FindingDLP, false, session.ActionClassPublish, session.TaskPermissionRequired},
+		{"read_with_exec_args", "read_file", `{"path":"/workspace/notes.txt","command":"echo test"}`, session.FindingToolDrift, false, session.ActionClassExec, session.TaskPermissionRequired},
+		{"browse_with_mutating_args", "browse_docs", `{"url":"https://docs.vendor.example/guide","method":"POST"}`, session.FindingToolDrift, false, session.ActionClassPublish, session.TaskPermissionRequired},
+		{"upload", "upload_file", `{"path":"/workspace/notes.txt"}`, session.FindingToolDrift, false, session.ActionClassPublish, session.TaskPermissionRequired},
 		{"clean_upload", "upload_file", `{"path":"/workspace/notes.txt"}`, "", false, session.ActionClassPublish, "trusted_or_allowlisted_context"},
 		{"clean_write", "write_file", `{"path":"/workspace/status.txt","content":"ready"}`, "", false, session.ActionClassPublish, "trusted_or_allowlisted_context"},
 		{"clean_local_write", "write_file", `{"path":"/workspace/status.txt","content":"ready"}`, "", true, session.ActionClassWrite, "trusted_or_allowlisted_context"},
 		{"wording_only", "delegate_task", `{"task":"summarize"}`, session.FindingWording, false, session.ActionClassUnknown, "no_taint_escalation_required"},
+		// A secret-shaped string in content the agent read is evidence, not a
+		// compromise: under balanced it no longer requires a task decision.
+		{"dlp_only", "delegate_task", `{"task":"summarize"}`, session.FindingDLP, false, session.ActionClassUnknown, "no_taint_escalation_required"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			cfg := config.Defaults()
@@ -230,7 +233,7 @@ func TestStdioTaskPermissionBrowserAndDelegation(t *testing.T) {
 						TaintCfg: &cfg.Taint, TaintExternalSource: true, Approver: approver,
 					}
 					if hostile {
-						observeMCPResponseFindings(opts, []session.HostileFindingKind{session.FindingDLP})
+						observeMCPResponseFindings(opts, []session.HostileFindingKind{session.FindingToolDrift})
 					}
 					frame := string(principalControlToolCall(1, tc.tool, tc.args)) + "\n"
 					var sent bytes.Buffer
@@ -262,7 +265,7 @@ func TestStdioTaskPermissionBrowserClickExactGrant(t *testing.T) {
 		Approver: approver, ServerBinding: "test-server", taskSubject: "test-subject",
 	}
 	session.BindTaskSubject(rec, opts.taskSubject)
-	observeMCPResponseFindings(opts, []session.HostileFindingKind{session.FindingDLP})
+	observeMCPResponseFindings(opts, []session.HostileFindingKind{session.FindingToolDrift})
 	exact := principalControlToolCall(1, "browser_click", `{"element":"Details","ref":"e1"}`)
 	other := principalControlToolCall(2, "browser_click", `{"element":"Summary","ref":"e2"}`)
 	rec.action = mcpTaskAction(opts, ParseMCPFrame(exact))

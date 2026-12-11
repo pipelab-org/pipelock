@@ -183,11 +183,11 @@ func TestWebSocketWordingFindingDedupPreservesIndependentEvidence(t *testing.T) 
 		before.PromptHit || before.Level != session.TaintExternalUntrusted {
 		t.Fatalf("expected one clean observation and one wording observation at the original source level: %+v", before)
 	}
-	if !relay.observeUpstreamResponseFindings([]session.HostileFindingKind{session.FindingDLP}) {
+	if !relay.observeUpstreamResponseFindings([]session.HostileFindingKind{session.FindingInspectionIncomplete}) {
 		t.Fatal("independent observation denied")
 	}
 	after := rec.RiskSnapshot()
-	want := []session.HostileFindingKind{session.FindingDLP, session.FindingWording}
+	want := []session.HostileFindingKind{session.FindingInspectionIncomplete, session.FindingWording}
 	if len(after.Sources) != 3 || !slices.Equal(after.FindingKinds, want) ||
 		!after.PromptHit || after.Level != session.TaintExternalHostile {
 		t.Fatalf("independent evidence should still make the session hostile: %+v", after)

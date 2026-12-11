@@ -26,8 +26,17 @@ func (c *Config) MCPTaintDiagnostics() []Warning {
 		{Field: "taint.mcp_listener", Message: listener + "; anonymous 2026-07-28 stateless calls are request-local only: cross-request taint protection is NOT active; use verified caller identity and an admitted cross-request recorder, not a session header on the current protocol; a shared listener bearer shares one principal"},
 		{Field: "taint.mcp_origin", Message: "stdio subprocess content origin is undeclared: responses default to internal_generated, which is not verified provenance; taint.external_mcp_servers declares external content for subprocess servers by their operator-assigned server label (read at startup); HTTP/WS upstreams declare external content unless taint.trusted_mcp_servers trusts the resolved server; source classification applies to wording-only findings too. Also, " + c.mcpPromptHitTaintNote()},
 		{Field: "taint.mcp_recovery", Message: MCPTaintRecoveryGuidance},
-		{Field: "taint.mcp_finding_kinds", Message: "Session history records finding_kinds independently of source trust. Wording alone is a warning and does not make the session hostile. Independent findings such as DLP, tool drift and confusable tool-name collisions still make the session hostile when recorded; a phrase match in a tool listing is wording. Legacy or aggregate evidence reports cause not recorded (older state or aggregate finding). This config-only check has no live session history."},
+		{Field: "taint.mcp_finding_kinds", Message: "Session history records finding_kinds independently of source trust. Wording alone is a warning and does not make the session hostile. " + c.mcpContentFindingTaintNote() + " A phrase match in a tool listing is wording. Legacy or aggregate evidence reports cause not recorded (older state or aggregate finding). This config-only check has no live session history."},
 	}
+}
+
+// mcpContentFindingTaintNote describes which recorded findings make the session
+// hostile under the configured taint policy.
+func (c *Config) mcpContentFindingTaintNote() string {
+	if c.Taint.BalancedTaintPolicy() {
+		return "Under the balanced policy, DLP, URL and entropy findings in content are recorded as warnings and do not make the session hostile unless prompt-injection wording accompanies them; tool drift, tool provenance, confusable tool-name collisions, incomplete inspection and findings without a recorded cause still make the session hostile when recorded."
+	}
+	return "Independent findings such as DLP, tool drift and confusable tool-name collisions still make the session hostile when recorded."
 }
 
 // mcpPromptHitTaintNote describes wording detection under the configured mode.

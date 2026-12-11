@@ -225,7 +225,9 @@ func taintTransportExposure(t *testing.T, rec session.Recorder, cfg *config.Conf
 	case session.TaintExternalUntrusted:
 		observeHTTPResponseTaint(rec, cfg, "https://untrusted.vendor.example/page", "text/plain", "forward_response", false)
 	case session.TaintExternalHostile:
-		observeHTTPResponseFindings(rec, cfg, "https://untrusted.vendor.example/page", "text/plain", "forward_response", []session.HostileFindingKind{session.FindingDLP})
+		// Incomplete inspection still raises the session to hostile; a content
+		// finding such as DLP alone does not under the balanced profile.
+		observeHTTPResponseFindings(rec, cfg, "https://untrusted.vendor.example/page", "text/plain", "forward_response", []session.HostileFindingKind{session.FindingInspectionIncomplete})
 	default:
 		t.Fatalf("unexpected taint level %s", level)
 	}
@@ -371,7 +373,8 @@ func TestForwardTaintTransportHandshake(t *testing.T) {
 			p, _, rec, _, _ := newTaintInterceptFixture(t, func(cfg *config.Config) {
 				cfg.ForwardProxy.Enabled = true
 				cfg.Taint.Enabled = true
-				cfg.Taint.Policy = config.ModeBalanced
+				// Strict keeps the untrusted-exposure publish hold this test exercises.
+				cfg.Taint.Policy = config.ModeStrict
 				cfg.DNS.HostOverrides = map[string][]string{
 					"slack.com":          {"127.0.0.1"},
 					"api.vendor.example": {"127.0.0.1"},

@@ -562,6 +562,8 @@ func TestReverseTaintAskRefusedWithoutApproverBlocks(t *testing.T) {
 	if !cfg.Taint.Enabled {
 		t.Fatal("precondition: taint must be enabled by default")
 	}
+	// Strict keeps the untrusted-exposure publish hold this test exercises.
+	cfg.Taint.Policy = config.ModeStrict
 	// Taint risk state lives in the session store, so session profiling must be
 	// on (anomaly action stays warn so only the taint control produces a block).
 	cfg.SessionProfiling.Enabled = true

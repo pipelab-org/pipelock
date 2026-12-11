@@ -60,7 +60,9 @@ func testTaintFormFieldsHTTPTransport(t *testing.T, scheme string, bodyScan bool
 		cfg.DefaultAgentIdentity = "reader"
 		cfg.BindDefaultAgentIdentity = true
 		cfg.Taint.Enabled = true
-		cfg.Taint.Policy = config.ModeBalanced
+		// Strict keeps the untrusted-exposure publish hold these overrides lift;
+		// balanced no longer holds a bodied POST on its shape alone.
+		cfg.Taint.Policy = config.ModeStrict
 		cfg.Taint.TrustOverrides = []config.TaintTrustOverride{taintFormTestOverride(scheme)}
 		cfg.RequestBodyScanning.Enabled = bodyScan
 		cfg.RequestBodyScanning.Action = config.ActionBlock
@@ -236,6 +238,8 @@ func testTaintFormFieldsHTTPTransport(t *testing.T, scheme string, bodyScan bool
 
 func TestTaintFormFieldsPreSendRecheck(t *testing.T) {
 	cfg := config.Defaults()
+	// Strict keeps the publish hold the override lifts (see above).
+	cfg.Taint.Policy = config.ModeStrict
 	cfg.Taint.TrustOverrides = []config.TaintTrustOverride{taintFormTestOverride("https")}
 	const target = "https://" + taintFormRoute
 	makeReq := func(t *testing.T, body, query string) *http.Request {

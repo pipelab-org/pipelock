@@ -97,11 +97,11 @@ func TestInterceptTaintSharedRecorder(t *testing.T) {
 func TestInterceptTaintTaskRotation(t *testing.T) {
 	p, _, rec, target, ic := newTaintInterceptFixture(t, nil)
 	ic.Recorder = rec
-	observeHTTPResponseFindings(rec, p.CurrentConfig(), target, "text/plain", "forward_response", []session.HostileFindingKind{session.FindingDLP})
+	observeHTTPResponseFindings(rec, p.CurrentConfig(), target, "text/plain", "forward_response", []session.HostileFindingKind{session.FindingInspectionIncomplete})
 	r := httptest.NewRequestWithContext(t.Context(), http.MethodPost, target, nil)
 	initInterceptTaint(ic, r)
 	rec.BeginNewTask("rotated task")
-	observeHTTPResponseFindings(rec, p.CurrentConfig(), target, "text/plain", "forward_response", []session.HostileFindingKind{session.FindingDLP})
+	observeHTTPResponseFindings(rec, p.CurrentConfig(), target, "text/plain", "forward_response", []session.HostileFindingKind{session.FindingInspectionIncomplete})
 	w := httptest.NewRecorder()
 	if admitInterceptTaint(ic, w, nil, interceptTaintAdmissionOptions{request: r, logContext: audit.NewRequestLogContext("test"), actionID: "test-action"}) || w.Code != http.StatusForbidden || !strings.Contains(w.Body.String(), session.TaskApprovalStale) {
 		t.Fatalf("rotated admission status=%d body=%s", w.Code, w.Body)
@@ -198,7 +198,7 @@ func TestInterceptTaintGETThenPublish(t *testing.T) {
 
 func TestInterceptTaintReloadPreservesExposure(t *testing.T) {
 	p, handler, rec, target, ic := newTaintInterceptFixture(t, nil)
-	observeHTTPResponseFindings(rec, p.CurrentConfig(), target, "text/plain", "forward_response", []session.HostileFindingKind{session.FindingDLP})
+	observeHTTPResponseFindings(rec, p.CurrentConfig(), target, "text/plain", "forward_response", []session.HostileFindingKind{session.FindingInspectionIncomplete})
 	for _, policy := range []string{config.ModePermissive, config.ModeBalanced} {
 		t.Run(policy, func(t *testing.T) {
 			cfg := p.CurrentConfig().Clone()
@@ -262,22 +262,39 @@ func TestInterceptTaintScanFailureIsNotExposure(t *testing.T) {
 }
 
 func TestInterceptTaintHostileResponseFindings(t *testing.T) {
-	p, handler, rec, target, _ := newTaintInterceptFixture(t, func(cfg *config.Config) {
-		cfg.ResponseScanning.Action = config.ActionWarn
-		cfg.A2AScanning.Enabled = true
-		cfg.A2AScanning.Action = config.ActionBlock
-	})
-	if w := interceptTaintRequest(t, handler, http.MethodGet, target+"/message:send"); w.Code != http.StatusForbidden {
-		t.Fatalf("hostile GET status=%d body=%s", w.Code, w.Body)
-	}
-	if got := rec.RiskSnapshot(); got.Level != session.TaintExternalHostile || len(got.FindingKinds) == 0 {
-		t.Fatalf("intercept response findings=%+v", got)
-	}
-	p.approver = nil
-	w := interceptTaintRequest(t, handler, http.MethodPost, target)
-	hint := session.TaintApprovalUnavailableHintFor(session.ActionClassPublish, session.TaintRemedyUnsupportedSurface)
-	if w.Code != http.StatusForbidden || !strings.Contains(w.Body.String(), "task_approval_unavailable") || w.Header().Get("X-Pipelock-Hint") != hint || !strings.Contains(w.Body.String(), hint) {
-		t.Fatalf("POST after hostile response status=%d hint=%q body=%s", w.Code, w.Header().Get("X-Pipelock-Hint"), w.Body)
+	for _, policy := range []string{config.ModeStrict, config.ModeBalanced} {
+		t.Run(policy, func(t *testing.T) {
+			p, handler, rec, target, _ := newTaintInterceptFixture(t, func(cfg *config.Config) {
+				cfg.Taint.Policy = policy
+				cfg.ResponseScanning.Action = config.ActionWarn
+				cfg.A2AScanning.Enabled = true
+				cfg.A2AScanning.Action = config.ActionBlock
+			})
+			if w := interceptTaintRequest(t, handler, http.MethodGet, target+"/message:send"); w.Code != http.StatusForbidden {
+				t.Fatalf("hostile GET status=%d body=%s", w.Code, w.Body)
+			}
+			got := rec.RiskSnapshot()
+			if len(got.FindingKinds) == 0 {
+				t.Fatalf("intercept response findings not recorded: %+v", got)
+			}
+			if policy == config.ModeBalanced {
+				// Balanced records DLP-only findings without raising the session
+				// to hostile.
+				if got.Level >= session.TaintExternalHostile || got.PromptHit {
+					t.Fatalf("balanced content findings latched hostile: %+v", got)
+				}
+				return
+			}
+			if got.Level != session.TaintExternalHostile {
+				t.Fatalf("intercept response findings=%+v", got)
+			}
+			p.approver = nil
+			w := interceptTaintRequest(t, handler, http.MethodPost, target)
+			hint := session.TaintApprovalUnavailableHintFor(session.ActionClassPublish, session.TaintRemedyUnsupportedSurface)
+			if w.Code != http.StatusForbidden || !strings.Contains(w.Body.String(), "task_approval_unavailable") || w.Header().Get("X-Pipelock-Hint") != hint || !strings.Contains(w.Body.String(), hint) {
+				t.Fatalf("POST after hostile response status=%d hint=%q body=%s", w.Code, w.Header().Get("X-Pipelock-Hint"), w.Body)
+			}
+		})
 	}
 }
 
@@ -302,7 +319,7 @@ func TestInterceptTaintTaskPermissionAndReceipts(t *testing.T) {
 			p, handler, _, target, ic := newTaintInterceptFixture(t, nil)
 			ic.Agent, ic.ActorAuth = "bound-worker", envelope.ActorAuthBound
 			rec := p.sessionMgrPtr.Load().GetOrCreate(responseTaintSessionKey(ic.Config, ic.Agent, ic.ClientIP, ic.ActorAuth))
-			observeHTTPResponseFindings(rec, ic.Config, target, "text/plain", "forward_response", []session.HostileFindingKind{session.FindingDLP})
+			observeHTTPResponseFindings(rec, ic.Config, target, "text/plain", "forward_response", []session.HostileFindingKind{session.FindingInspectionIncomplete})
 			rec.BindTaskSubject("forward:" + ic.Agent)
 			req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, target, nil)
 			responseencoding.RequestIdentity(req.Header)
@@ -347,7 +364,7 @@ func TestInterceptTaintTerminalApproval(t *testing.T) {
 			p, handler, rec, target, _ := newTaintInterceptFixture(t, nil)
 			var kinds []session.HostileFindingKind
 			if hostile {
-				kinds = []session.HostileFindingKind{session.FindingDLP}
+				kinds = []session.HostileFindingKind{session.FindingInspectionIncomplete}
 			}
 			observeHTTPResponseFindings(rec, p.CurrentConfig(), target, "text/plain", "forward_response", kinds)
 			r, w := io.Pipe()
@@ -394,7 +411,7 @@ func TestInterceptTaintBodyBufferingWhenBodyScanningDisabled(t *testing.T) {
 			})
 			ic.Agent, ic.ActorAuth = "bound-worker", envelope.ActorAuthBound
 			rec := p.sessionMgrPtr.Load().GetOrCreate(responseTaintSessionKey(ic.Config, ic.Agent, ic.ClientIP, ic.ActorAuth))
-			observeHTTPResponseFindings(rec, ic.Config, target, "text/plain", "forward_response", []session.HostileFindingKind{session.FindingDLP})
+			observeHTTPResponseFindings(rec, ic.Config, target, "text/plain", "forward_response", []session.HostileFindingKind{session.FindingInspectionIncomplete})
 			rec.BindTaskSubject("forward:" + ic.Agent)
 
 			req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, target, bytes.NewReader([]byte(tc.body)))
@@ -537,7 +554,7 @@ func TestWebSocketRelayUsesSharedTaintRecorder(t *testing.T) {
 	shared := &SessionState{}
 	WithTaintRecorder(shared)(p)
 	relay := &wsRelay{proxy: p, cfg: cfg, targetURL: "ws://" + interceptTaintHost + "/events"}
-	if !relay.observeUpstreamResponseFindings([]session.HostileFindingKind{session.FindingDLP}) {
+	if !relay.observeUpstreamResponseFindings([]session.HostileFindingKind{session.FindingInspectionIncomplete}) {
 		t.Fatal("observeUpstreamResponseFindings unexpectedly refused")
 	}
 	if got := shared.RiskSnapshot(); got.Level != session.TaintExternalHostile || !got.Contaminated {
@@ -552,7 +569,7 @@ func TestInterceptTaintSharedRecorderDoesNotHijackTaskSubject(t *testing.T) {
 	shared := &SessionState{}
 	WithTaintRecorder(shared)(p)
 	ic.Agent, ic.ActorAuth = "bound-worker", envelope.ActorAuthBound
-	observeHTTPResponseFindings(shared, p.CurrentConfig(), target, "text/plain", "forward_response", []session.HostileFindingKind{session.FindingDLP})
+	observeHTTPResponseFindings(shared, p.CurrentConfig(), target, "text/plain", "forward_response", []session.HostileFindingKind{session.FindingInspectionIncomplete})
 
 	w := interceptTaintRequest(t, handler, http.MethodPost, target)
 	if w.Code != http.StatusForbidden || !strings.Contains(w.Body.String(), "task_approval_unavailable") {
@@ -581,7 +598,7 @@ func TestInterceptTaintTaskBodyReadError(t *testing.T) {
 				cfg.RequestBodyScanning.Enabled = false
 				cfg.RequestBodyScanning.MaxBodyBytes = 1024
 			})
-			observeHTTPResponseFindings(rec, p.CurrentConfig(), target, "text/plain", "forward_response", []session.HostileFindingKind{session.FindingDLP})
+			observeHTTPResponseFindings(rec, p.CurrentConfig(), target, "text/plain", "forward_response", []session.HostileFindingKind{session.FindingInspectionIncomplete})
 			var prompted bool
 			if terminal {
 				p.approver = hitl.New(1, hitl.WithTerminal(true), hitl.WithInput(strings.NewReader("y\n")), hitl.WithOutput(taskPromptWriter(func(prompt []byte) (int, error) {
@@ -668,7 +685,7 @@ func TestInterceptTaintSharedRecorderUsesInvocationSubject(t *testing.T) {
 	const mcpSubject = "mcp-stdio-shared-grant"
 	shared.BindTaskSubject(mcpSubject)
 	WithTaintRecorder(shared)(p)
-	observeHTTPResponseFindings(shared, p.CurrentConfig(), target, "text/plain", "forward_response", []session.HostileFindingKind{session.FindingDLP})
+	observeHTTPResponseFindings(shared, p.CurrentConfig(), target, "text/plain", "forward_response", []session.HostileFindingKind{session.FindingInspectionIncomplete})
 
 	if w := interceptTaintRequest(t, handler, http.MethodPost, target); w.Code != http.StatusForbidden {
 		t.Fatalf("POST without grant status=%d body=%s, want forbidden", w.Code, w.Body.String())
@@ -704,7 +721,7 @@ func TestInterceptTaintApprovalWaitRechecksExposure(t *testing.T) {
 				}
 				if escalate {
 					once.Do(func() {
-						observeHTTPResponseFindings(rec, p.CurrentConfig(), "https://other.example/x", "text/plain", "forward_response", []session.HostileFindingKind{session.FindingDLP})
+						observeHTTPResponseFindings(rec, p.CurrentConfig(), "https://other.example/x", "text/plain", "forward_response", []session.HostileFindingKind{session.FindingInspectionIncomplete})
 					})
 				}
 				_, err := io.WriteString(w, "y\n")
@@ -759,7 +776,7 @@ func TestInterceptTaintPreSendRechecksRequiredIntent(t *testing.T) {
 			if tc.approved || tc.granted {
 				var kinds []session.HostileFindingKind
 				if tc.granted {
-					kinds = []session.HostileFindingKind{session.FindingDLP}
+					kinds = []session.HostileFindingKind{session.FindingInspectionIncomplete}
 				}
 				observeHTTPResponseFindings(shared, ic.Config, target, "text/plain", "forward_response", kinds)
 			}
@@ -786,7 +803,7 @@ func TestInterceptTaintPreSendRechecksRequiredIntent(t *testing.T) {
 					if tc.expose {
 						var kinds []session.HostileFindingKind
 						if tc.hostile {
-							kinds = []session.HostileFindingKind{session.FindingDLP}
+							kinds = []session.HostileFindingKind{session.FindingInspectionIncomplete}
 						}
 						observeHTTPResponseFindings(shared, ic.Config, "https://other.example/reference", "text/plain", "forward_response", kinds)
 					}
@@ -858,7 +875,7 @@ func TestInterceptTaintPreSendRechecksEnvelopeSigning(t *testing.T) {
 					t.Error("nonce read before envelope injection")
 				}
 				if expose {
-					observeHTTPResponseFindings(shared, ic.Config, "https://other.example/reference", "text/plain", "forward_response", []session.HostileFindingKind{session.FindingDLP})
+					observeHTTPResponseFindings(shared, ic.Config, "https://other.example/reference", "text/plain", "forward_response", []session.HostileFindingKind{session.FindingInspectionIncomplete})
 				}
 			}}
 			signer, err := envelope.NewSigner(envelope.SignerConfig{PrivKey: receipts.priv, KeyID: "signing-test", SignedComponents: []string{"@method", "@target-uri"}, RandReader: nonceSource})
@@ -918,7 +935,7 @@ func TestAfterHostileIntercept(t *testing.T) {
 			}}
 			p.cfgPtr.Store(cfg)
 			p.approver = nil
-			observeHTTPResponseFindings(rec, cfg, "https://docs.vendor.example/page", "text/plain", "forward_response", []session.HostileFindingKind{session.FindingDLP})
+			observeHTTPResponseFindings(rec, cfg, "https://docs.vendor.example/page", "text/plain", "forward_response", []session.HostileFindingKind{session.FindingInspectionIncomplete})
 			req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, target, nil)
 			d := evaluateHTTPTaskTaint(cfg, rec, req.Method, req.URL, false, &forwardTaskAction{})
 			if tc.afterHostile && d.Result.Reason != session.TaintTrustOverrideAfterHostile {
@@ -963,7 +980,7 @@ func TestAfterHostileInterceptRechecksExpiryAndReload(t *testing.T) {
 			}}
 			p.cfgPtr.Store(cfg)
 			ic.Recorder = rec
-			observeHTTPResponseFindings(rec, cfg, "https://docs.vendor.example/page", "text/plain", "forward_response", []session.HostileFindingKind{session.FindingDLP})
+			observeHTTPResponseFindings(rec, cfg, "https://docs.vendor.example/page", "text/plain", "forward_response", []session.HostileFindingKind{session.FindingInspectionIncomplete})
 			req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, target, nil)
 			initInterceptTaint(ic, req)
 			if ic.taint.Result.Reason != session.TaintTrustOverrideAfterHostile {
@@ -995,7 +1012,7 @@ func TestAfterHostileInterceptExpiresBeforeRelease(t *testing.T) {
 		}}
 		rec := &SessionState{}
 		ic := &InterceptContext{Config: cfg, Recorder: rec}
-		observeHTTPResponseFindings(rec, cfg, "https://docs.vendor.example/page", "text/plain", "forward_response", []session.HostileFindingKind{session.FindingDLP})
+		observeHTTPResponseFindings(rec, cfg, "https://docs.vendor.example/page", "text/plain", "forward_response", []session.HostileFindingKind{session.FindingInspectionIncomplete})
 		req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, target, nil)
 		initInterceptTaint(ic, req)
 		if ic.taint.Result.Reason != session.TaintTrustOverrideAfterHostile {

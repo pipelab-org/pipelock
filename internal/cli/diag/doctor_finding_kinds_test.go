@@ -11,7 +11,25 @@ import (
 )
 
 func TestDoctorMCPFindingKinds(t *testing.T) {
-	report := buildDoctorReport(config.Defaults(), "test")
+	for _, tc := range []struct {
+		policy string
+		want   string
+	}{
+		{config.ModeBalanced, "DLP, URL and entropy findings in content are recorded as warnings and do not make the session hostile"},
+		{config.ModeBalanced, "tool drift, tool provenance, confusable tool-name collisions, incomplete inspection and findings without a recorded cause still make the session hostile"},
+		{config.ModeStrict, "DLP, tool drift and confusable tool-name collisions still make the session hostile"},
+		{config.ModePermissive, "DLP, tool drift and confusable tool-name collisions still make the session hostile"},
+	} {
+		t.Run(tc.policy+"/"+tc.want, func(t *testing.T) {
+			testDoctorMCPFindingKinds(t, tc.policy, tc.want)
+		})
+	}
+}
+
+func testDoctorMCPFindingKinds(t *testing.T, policy, policyWant string) {
+	cfg := config.Defaults()
+	cfg.Taint.Policy = policy
+	report := buildDoctorReport(cfg, "test")
 	var detail string
 	for _, check := range report.Checks {
 		if check.Name == "taint.mcp_finding_kinds" {
@@ -21,7 +39,7 @@ func TestDoctorMCPFindingKinds(t *testing.T) {
 			}
 		}
 	}
-	for _, want := range []string{"Wording alone is a warning and does not make the session hostile", "DLP, tool drift and confusable tool-name collisions still make the session hostile", "cause not recorded (older state or aggregate finding)", "no live session history"} {
+	for _, want := range []string{"Wording alone is a warning and does not make the session hostile", policyWant, "cause not recorded (older state or aggregate finding)", "no live session history"} {
 		t.Run(want, func(t *testing.T) {
 			if !strings.Contains(detail, want) {
 				t.Fatalf("doctor omitted %q: %s", want, detail)

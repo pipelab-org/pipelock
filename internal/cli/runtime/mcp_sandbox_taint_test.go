@@ -105,7 +105,8 @@ func TestMCPStandaloneTaintWithoutProfiling(t *testing.T) {
 			}))
 			t.Cleanup(upstream.Close)
 			path := filepath.Join(t.TempDir(), "config.yaml")
-			body := fmt.Sprintf("session_profiling: {enabled: false}\ntaint: {enabled: %t}\nresponse_scanning: {action: warn, mcp_servers: [{server: fixture, trust: reasoning}]}\n", enabled)
+			// strict: a DLP-only response latches hostile only under the strict profile.
+			body := fmt.Sprintf("session_profiling: {enabled: false}\ntaint: {enabled: %t, policy: strict}\nresponse_scanning: {action: warn, mcp_servers: [{server: fixture, trust: reasoning}]}\n", enabled)
 			if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
 				t.Fatal(err)
 			}
@@ -277,6 +278,8 @@ func TestMCPSandboxBridgeTaintMCPToEgress(t *testing.T) {
 			}
 			t.Cleanup(upstream.Close)
 			cfg := config.Defaults()
+			// A DLP-only response latches hostile only under strict; balanced records it as a warning.
+			cfg.Taint.Policy = config.ModeStrict
 			cfg.ResponseScanning.Action = config.ActionWarn
 			rec := &proxy.SessionState{}
 			client := sandboxTaintBridge(t, cfg, rec)
@@ -338,6 +341,8 @@ func TestMCPSandboxBridgeTaintEgressToMCP(t *testing.T) {
 
 func TestMCPSandboxBridgeTaintConcurrentResponseAndPublish(t *testing.T) {
 	cfg := config.Defaults()
+	// A DLP-only response latches hostile only under strict; balanced records it as a warning.
+	cfg.Taint.Policy = config.ModeStrict
 	cfg.ResponseScanning.Action = config.ActionWarn
 	rec := &proxy.SessionState{}
 	client := sandboxTaintBridge(t, cfg, rec)
@@ -387,6 +392,8 @@ func TestMCPSandboxBridgeTaintBoundIdentityPreservesMCPTaskSubject(t *testing.T)
 	t.Cleanup(upstream.Close)
 
 	cfg := config.Defaults()
+	// A DLP-only response latches hostile only under strict; balanced records it as a warning.
+	cfg.Taint.Policy = config.ModeStrict
 	cfg.Internal = nil // local fixtures only; host overrides prevent external DNS
 	cfg.SSRF.IPAllowlist = []string{"127.0.0.0/8"}
 	cfg.TrustedDomains = []string{sandboxTaintHost}

@@ -82,7 +82,7 @@ func TestForwardTaskPermissionChecksEffectiveRequestAfterHostileExposure(t *test
 	if rec == nil {
 		t.Fatal("missing live actor recorder")
 	}
-	observeHTTPResponseFindings(rec, p.cfgPtr.Load(), "http://status.vendor.example/source", "text/plain", "forward_response", []session.HostileFindingKind{session.FindingDLP})
+	observeHTTPResponseFindings(rec, p.cfgPtr.Load(), "http://status.vendor.example/source", "text/plain", "forward_response", []session.HostileFindingKind{session.FindingInspectionIncomplete})
 	deniedW := forward(http.MethodPost, target, "ready")
 	hint := session.TaintApprovalUnavailableHintFor(session.ActionClassPublish, session.TaintRemedyOperatorGrant)
 	if deniedW.Code != http.StatusForbidden || upstreamCalls.Load() != 1 || !strings.Contains(deniedW.Body.String(), "task_approval_unavailable") || deniedW.Header().Get("X-Pipelock-Hint") != hint || !strings.Contains(deniedW.Body.String(), hint) {
@@ -144,7 +144,7 @@ func TestGETRemainsAllowedAfterHostileExposureLowEntropyQueryCanLeaveProxy(t *te
 			ip, _ := requestMeta(req)
 			key := responseTaintSessionKey(p.cfgPtr.Load(), firstNonEmptyString(id.Name, agentAnonymous), ip, id.Auth)
 			rec := p.sessionMgrPtr.Load().GetOrCreate(key)
-			observeHTTPResponseFindings(rec, p.cfgPtr.Load(), "http://status.vendor.example/source", "text/plain", "forward_response", []session.HostileFindingKind{session.FindingDLP})
+			observeHTTPResponseFindings(rec, p.cfgPtr.Load(), "http://status.vendor.example/source", "text/plain", "forward_response", []session.HostileFindingKind{session.FindingInspectionIncomplete})
 			before := hits.Load()
 			w := httptest.NewRecorder()
 			if mode == "fetch" {
@@ -450,7 +450,7 @@ func TestForwardTaskPermissionApprovalOutcomes(t *testing.T) {
 			clientIP, _ := requestMeta(req)
 			cfg := p.cfgPtr.Load()
 			rec := p.sessionMgrPtr.Load().GetOrCreate(responseTaintSessionKey(cfg, id.Name, clientIP, id.Auth))
-			observeHTTPResponseFindings(rec, cfg, "http://status.vendor.example/source", "text/plain", "forward_response", []session.HostileFindingKind{session.FindingDLP})
+			observeHTTPResponseFindings(rec, cfg, "http://status.vendor.example/source", "text/plain", "forward_response", []session.HostileFindingKind{session.FindingInspectionIncomplete})
 			if tc.badBody {
 				req.Body = io.NopCloser(taskRequestReader(func([]byte) (int, error) { return 0, io.ErrUnexpectedEOF }))
 			}
@@ -532,7 +532,7 @@ func TestForwardTaskPermissionRefusesRotationDuringRequestBinding(t *testing.T) 
 	clientIP, _ := requestMeta(req)
 	cfg := p.cfgPtr.Load()
 	rec := p.sessionMgrPtr.Load().GetOrCreate(responseTaintSessionKey(cfg, firstNonEmptyString(id.Name, agentAnonymous), clientIP, id.Auth))
-	observeHTTPResponseFindings(rec, cfg, "http://status.vendor.example/source", "text/plain", "forward_response", []session.HostileFindingKind{session.FindingDLP})
+	observeHTTPResponseFindings(rec, cfg, "http://status.vendor.example/source", "text/plain", "forward_response", []session.HostileFindingKind{session.FindingInspectionIncomplete})
 	req.Body = io.NopCloser(taskRequestReader(func([]byte) (int, error) {
 		rec.BeginNewTask("rotated while reading")
 		return 0, io.EOF
@@ -588,7 +588,7 @@ func TestForwardTaskPermissionAtReceiptConfirmation(t *testing.T) {
 			clientIP, _ := requestMeta(req)
 			cfg := p.cfgPtr.Load()
 			rec := p.sessionMgrPtr.Load().GetOrCreate(responseTaintSessionKey(cfg, id.Name, clientIP, id.Auth))
-			observeHTTPResponseFindings(rec, cfg, "http://status.vendor.example/source", "text/plain", "forward_response", []session.HostileFindingKind{session.FindingDLP})
+			observeHTTPResponseFindings(rec, cfg, "http://status.vendor.example/source", "text/plain", "forward_response", []session.HostileFindingKind{session.FindingInspectionIncomplete})
 			rec.BindTaskSubject("forward:" + actor)
 			responseencoding.RequestIdentity(req.Header)
 			if err := rec.installTaskPermission(rec.TaskSnapshot().CurrentTaskID, session.TaskPermission{
@@ -941,7 +941,7 @@ func TestAfterHostileForward(t *testing.T) {
 			if tc.name == "untrusted" {
 				observeHTTPResponseTaint(rec, cfg, "https://docs.vendor.example/page", "text/plain", "forward_response", false)
 			} else {
-				observeHTTPResponseFindings(rec, cfg, "https://docs.vendor.example/page", "text/plain", "forward_response", []session.HostileFindingKind{session.FindingDLP})
+				observeHTTPResponseFindings(rec, cfg, "https://docs.vendor.example/page", "text/plain", "forward_response", []session.HostileFindingKind{session.FindingInspectionIncomplete})
 			}
 			switch tc.name {
 			case "runtime":
@@ -1051,7 +1051,7 @@ func TestAfterHostileForwardRedirects(t *testing.T) {
 			clientIP, _ := requestMeta(req)
 			_, id := p.resolveAgentFromRequest(req)
 			rec := p.sessionMgrPtr.Load().GetOrCreate(responseTaintSessionKey(cfg, id.Name, clientIP, id.Auth))
-			observeHTTPResponseFindings(rec, cfg, "https://docs.vendor.example/page", "text/plain", "forward_response", []session.HostileFindingKind{session.FindingDLP})
+			observeHTTPResponseFindings(rec, cfg, "https://docs.vendor.example/page", "text/plain", "forward_response", []session.HostileFindingKind{session.FindingInspectionIncomplete})
 			w := httptest.NewRecorder()
 			p.handleForwardHTTP(w, req)
 			if w.Code != http.StatusForbidden || starts.Load() != 1 || hops.Load() != 0 || !strings.Contains(w.Body.String(), session.TaskPermissionRequired) {
@@ -1066,6 +1066,8 @@ func TestAfterHostileForwardRedirects(t *testing.T) {
 func TestAfterHostileOverrideMatchesLiterallyBelowHostile(t *testing.T) {
 	cfg := config.Defaults()
 	cfg.Taint.Enabled = true
+	// Strict keeps the untrusted-exposure publish hold this test exercises.
+	cfg.Taint.Policy = config.ModeStrict
 	rec := &SessionState{}
 	observeHTTPResponseTaint(rec, cfg, "https://docs.vendor.example/page", "text/plain", "forward_response", false)
 	exact, err := url.Parse("http://peer.vendor.example/v1/a?b=1")
@@ -1094,6 +1096,8 @@ func TestAfterHostileOverrideMatchesLiterallyBelowHostile(t *testing.T) {
 func TestAfterHostileOverrideDefaultPortUserinfoAndBelowHostileReload(t *testing.T) {
 	_, p, stop := setupForwardProxyWithInstance(t, func(cfg *config.Config) {
 		cfg.Taint.Enabled = true
+		// Strict keeps the untrusted-exposure publish hold this test exercises.
+		cfg.Taint.Policy = config.ModeStrict
 		cfg.Taint.TrustOverrides = []config.TaintTrustOverride{{
 			Scope:        "action",
 			AfterHostile: true,
@@ -1105,7 +1109,7 @@ func TestAfterHostileOverrideDefaultPortUserinfoAndBelowHostileReload(t *testing
 	cfg := p.CurrentConfig()
 
 	hostileRec := &SessionState{}
-	observeHTTPResponseFindings(hostileRec, cfg, "https://docs.vendor.example/page", "text/plain", "forward_response", []session.HostileFindingKind{session.FindingDLP})
+	observeHTTPResponseFindings(hostileRec, cfg, "https://docs.vendor.example/page", "text/plain", "forward_response", []session.HostileFindingKind{session.FindingInspectionIncomplete})
 	task := &forwardTaskAction{subject: "test", action: session.TaskAction{Method: http.MethodPost, Destination: "https://api.vendor.example:443/v1/responses", Digest: "abc"}}
 
 	defaultPortURL, err := url.Parse("https://api.vendor.example:443/v1/responses")

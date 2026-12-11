@@ -8,6 +8,7 @@ import (
 
 	"github.com/luckyPipewrench/pipelock/internal/mcp/jsonrpc"
 	"github.com/luckyPipewrench/pipelock/internal/mcp/tools"
+	"github.com/luckyPipewrench/pipelock/internal/scanner"
 	"github.com/luckyPipewrench/pipelock/internal/session"
 )
 
@@ -72,6 +73,12 @@ func ResponseTaintFindingKinds(verdict jsonrpc.ScanVerdict) []session.HostileFin
 	}
 	if len(verdict.DLPMatches) > 0 {
 		kinds = append(kinds, session.FindingDLP)
+	}
+	// A DLP pass that hit an inspection limit did not read all of the
+	// content. Carry that as its own cause so a DLP-only warning never
+	// stands in for an incomplete inspection.
+	if scanner.HasInspectionLimit(verdict.DLPMatches) {
+		kinds = append(kinds, session.FindingInspectionIncomplete)
 	}
 	for _, finding := range verdict.ToolFindings {
 		if len(finding.Matches) > 0 {
