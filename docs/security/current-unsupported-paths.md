@@ -64,10 +64,10 @@ The port list doesn't inspect what a tunnel carries. Any protocol can run on an 
 
 By default, `pipelock sandbox` starts the command in its own network namespace and refuses to launch if it cannot create one. Inside that namespace, the only route out is a loopback bridge at `127.0.0.1:8888`. It relays each connection over a Unix socket to the Pipelock proxy running outside the sandbox, and `HTTP_PROXY` and `HTTPS_PROXY` point at it.
 
-A process in the sandbox that tries to open its own TCP connection, such as an SSH client dialing port 22 directly, has nowhere to go. Connections to non-loopback addresses fail with "Network is unreachable", and the host's loopback services are not reachable from the sandbox's separate loopback. The bridge is the only way out, and a CONNECT through it is handled by the forward proxy as described above. Pass your Pipelock config with `--config`:
+A process in the sandbox that tries to open its own TCP connection, such as an SSH client dialing port 22 directly, has nowhere to go. Connections to non-loopback addresses fail with "Network is unreachable", and the host's loopback services are not reachable from the sandbox's separate loopback. The bridge is the only way out, and a CONNECT through it is handled by the forward proxy as described above. Pass your Pipelock config with `--config` and keep its audit file outside the workspace and other filesystem grants.
 
 ```bash
-pipelock sandbox --config pipelock.yaml -- COMMAND [ARGS...]
+pipelock sandbox --config ../pipelock.yaml -- COMMAND [ARGS...]
 ```
 
 Check the launch status line. `network: ACTIVE (isolated namespace)` means the namespace is in place. An authorized best-effort launch (the `--best-effort` flag or `sandbox.best_effort: true` in the config) can fall back to running without a network namespace when namespaces are unavailable. That fallback is reported as `advisory-override`; direct egress, SSH included, can then bypass Pipelock (see [Advisory network override](../guides/sandbox.md#advisory-network-override)).

@@ -345,7 +345,8 @@ pipelock run --config pipelock.yaml --mcp-listen 127.0.0.1:8889 --mcp-upstream h
 Unprivileged process containment uses OS-native primitives. Linux uses Landlock and network namespaces; `linux/amd64` also applies seccomp. Other Linux builds label the launch partial while the network namespace is active, and `--strict` refuses them. macOS uses `sandbox-exec` profiles. In containers, `--best-effort` keeps Landlock and, on `linux/amd64`, seccomp when namespace creation is restricted. Its expiry bounds admission only: it never stops a child already running, and each later launch must be re-authorized. A launch without the namespace is labelled advisory-override regardless of architecture, because the missing namespace is the more serious gap: network scanning then uses proxy-based routing and may be bypassed by direct egress.
 
 ```bash
-pipelock sandbox --config pipelock.yaml -- python agent.py
+# Keep the config and its default audit log outside the sandbox workspace.
+pipelock sandbox --config ../pipelock.yaml -- python agent.py
 pipelock sandbox --best-effort \
   --best-effort-reason "container user namespaces disabled" \
   --best-effort-expiry 30m -- python agent.py

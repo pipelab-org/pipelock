@@ -65,7 +65,8 @@ Examples:
   pipelock sandbox -- python agent.py
   pipelock sandbox --workspace /home/user/project -- node server.js
   pipelock sandbox --best-effort --best-effort-reason "container user namespaces disabled" --best-effort-expiry 30m -- python agent.py
-  pipelock sandbox --config pipelock.yaml -- bash -c "curl https://example.com"`,
+  # Keep the config and its default audit log outside the workspace.
+  pipelock sandbox --config ../pipelock.yaml -- bash -c "curl https://example.com"`,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			dashIdx := cmd.ArgsLenAtDash()
 			if dashIdx < 0 || dashIdx >= len(args) {
