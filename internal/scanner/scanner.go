@@ -3094,12 +3094,7 @@ func decodeEncodings(s string) []decodedResult {
 // error. Known-value matching can verify those bytes without trusting the rest
 // of the carrier; ordinary pattern decoding keeps its existing semantics.
 func decodeEncodingsMode(s string, minPrefix int) []decodedResult {
-	return decodeEncodingsModeInto(nil, s, minPrefix)
-}
-
-// decodeEncodingsModeInto appends decodeEncodingsMode's views to out.
-func decodeEncodingsModeInto(out []decodedResult, s string, minPrefix int) []decodedResult {
-	return decodeEncodingsByClass(out, s, minPrefix, decoderClasses(s))
+	return decodeEncodingsByClass(nil, s, minPrefix, decoderClasses(s))
 }
 
 func decodeEncodingsByClass(out []decodedResult, s string, minPrefix int, classes decoderClass) []decodedResult {
@@ -3782,16 +3777,6 @@ func runDecodeWalk(mode decodeBudgetMode, queue []string, start []decodedResult,
 		return decodeEncodingsInboundWalkTracked(out, queue, start, seen, inboundDecodeWalkOptions{includeURL: includeURL, minPrefix: minPrefix, withHTML: withHTML, sources: sources, reportWorkLimits: mode.reportWorkLimits})
 	}
 	return decodeOutboundWalk(out, queue, start, seen, outboundDecodeOptions{includeURL: includeURL, minPrefix: minPrefix, withHTML: withHTML, sources: sources, probe: mode.knownProbe})
-}
-
-// decodeEncodingsWalkTracked expands queue breadth first. Each non-root expansion
-// that produces a new view charges its input bytes. Terminal/duplicate-only
-// expansions cost no additional recursive budget. The initial input has
-// already been bounded by the caller's transport limit. HTML roots use the
-// same admission rule and their own recursive budget. Admitted views are
-// appended to out; existing entries retain their candidate admission slots.
-func decodeEncodingsWalkTracked(out []decodedResult, queue []string, start []decodedResult, seen *decodeSeen, includeURL bool, minPrefix int, withHTML bool, sources *keywordDecodeSources) ([]decodedResult, bool) {
-	return decodeOutboundWalk(out, queue, start, seen, outboundDecodeOptions{includeURL: includeURL, minPrefix: minPrefix, withHTML: withHTML, sources: sources})
 }
 
 // decodeEncodingsOnceInto appends one decode step's views of s to out. A walk

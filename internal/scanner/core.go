@@ -659,13 +659,6 @@ func (s *Scanner) matchCoreDLPPositionedJoin(compacted, source string, offsets [
 	return matches
 }
 
-// decodeAndMatchCoreWithDecodes runs core DLP patterns over every bounded
-// fixpoint decode candidate, reusing views within the calling scan.
-func (s *Scanner) decodeAndMatchCoreWithDecodes(text string, decodes *decodingMemo) []TextDLPMatch {
-	matches, _ := s.decodeAndMatchCoreRun(text, decodes)
-	return matches
-}
-
 // decodeAndMatchCoreRun also returns the decode run, so a caller that walks
 // the same views next replays the decode instead of recomputing it.
 func (s *Scanner) decodeAndMatchCoreRun(text string, decodes *decodingMemo) ([]TextDLPMatch, decodedRun) {

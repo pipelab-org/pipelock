@@ -288,7 +288,7 @@ func TestRawCodecAttemptsDoNotAllocateForRejectedSuffix(t *testing.T) {
 				var before, after runtime.MemStats
 				runtime.GC()
 				runtime.ReadMemStats(&before)
-				_ = decodeEncodingsModeInto(nil, tc.text, minKnownSecretSubstringLen)
+				_ = decodeEncodingsMode(tc.text, minKnownSecretSubstringLen)
 				runtime.ReadMemStats(&after)
 				best = min(best, after.TotalAlloc-before.TotalAlloc)
 			}
@@ -312,7 +312,7 @@ func TestRawCodecBoundsKeepValidCarriers(t *testing.T) {
 	} {
 		for _, minimum := range []int{0, minKnownSecretSubstringLen} {
 			found := false
-			for _, view := range decodeEncodingsModeInto(nil, tc.text, minimum) {
+			for _, view := range decodeEncodingsMode(tc.text, minimum) {
 				found = found || view.text == tc.want
 			}
 			if !found {
@@ -323,7 +323,7 @@ func TestRawCodecBoundsKeepValidCarriers(t *testing.T) {
 	// A long carrier cut by one invalid byte still yields its prefix.
 	cut := hex.EncodeToString(secret) + "!" + strings.Repeat("0", 64)
 	var recovered bool
-	for _, view := range decodeEncodingsModeInto(nil, cut, minKnownSecretSubstringLen) {
+	for _, view := range decodeEncodingsMode(cut, minKnownSecretSubstringLen) {
 		recovered = recovered || (view.encoding == encodingHex && view.text == string(secret))
 	}
 	if !recovered {
