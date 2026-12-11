@@ -42,6 +42,14 @@ func TestValidateX25519PublicKey(t *testing.T) {
 			hexKey: "e0eb7a7c3b41b8ae1656e3faf19fc46ada098deb9c32b1fd866205165f49b800",
 		},
 		{
+			name:   "order-8-point-2",
+			hexKey: "5f9c95bca3508c24b1d0b1559c83ef5b04445cc4581c8e86d8224eddd09f1157",
+		},
+		{
+			name:   "all-zero-bit255-alias",
+			hexKey: "0000000000000000000000000000000000000000000000000000000000000080",
+		},
+		{
 			name:   "p-minus-1",
 			hexKey: "ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
 		},

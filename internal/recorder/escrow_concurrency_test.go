@@ -18,6 +18,8 @@ import (
 	"testing"
 
 	"golang.org/x/crypto/nacl/box"
+
+	"github.com/luckyPipewrench/pipelock/internal/signing"
 )
 
 func TestWriteEscrow_ConcurrentRecordersKeepEveryPayload(t *testing.T) {
@@ -282,4 +284,52 @@ func TestWriteEscrowFile_ReportsWriteFailure(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "writing escrow file") {
 		t.Fatalf("writeEscrowFile error = %v, want write failure", err)
 	}
+}
+
+func TestWriteEscrow_RejectsNilAndLowOrderKey(t *testing.T) {
+	t.Run("nil escrow public key", func(t *testing.T) {
+		dir := t.TempDir()
+		rec := &Recorder{
+			cfg:       Config{Dir: dir, FileMode: filePermissions},
+			sessionID: "proxy",
+		}
+		path, err := rec.writeEscrow([]byte("payload"))
+		if path != "" {
+			t.Fatalf("writeEscrow path = %q, want empty", path)
+		}
+		if err == nil || !strings.Contains(err.Error(), "escrow public key is not configured") {
+			t.Fatalf("writeEscrow error = %v, want missing key error", err)
+		}
+		entries, readErr := os.ReadDir(dir)
+		if readErr != nil {
+			t.Fatalf("ReadDir: %v", readErr)
+		}
+		if len(entries) != 0 {
+			t.Fatalf("expected no sidecar files created, got %d", len(entries))
+		}
+	})
+
+	t.Run("all-zero low-order escrow public key", func(t *testing.T) {
+		dir := t.TempDir()
+		var zeroKey [x25519KeySize]byte
+		rec := &Recorder{
+			cfg:       Config{Dir: dir, FileMode: filePermissions},
+			escrowPub: &zeroKey,
+			sessionID: "proxy",
+		}
+		path, err := rec.writeEscrow([]byte("payload"))
+		if path != "" {
+			t.Fatalf("writeEscrow path = %q, want empty", path)
+		}
+		if !errors.Is(err, signing.ErrLowOrderX25519PublicKey) {
+			t.Fatalf("writeEscrow error = %v, want ErrLowOrderX25519PublicKey", err)
+		}
+		entries, readErr := os.ReadDir(dir)
+		if readErr != nil {
+			t.Fatalf("ReadDir: %v", readErr)
+		}
+		if len(entries) != 0 {
+			t.Fatalf("expected no sidecar files created, got %d", len(entries))
+		}
+	})
 }
