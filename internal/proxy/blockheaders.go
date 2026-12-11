@@ -197,7 +197,14 @@ func writeBlockedJSON(w http.ResponseWriter, info blockreason.Info, status int, 
 // eventLookupWriter applies to both top-level requests and requests parsed
 // inside an intercepted CONNECT tunnel.
 func (p *Proxy) eventLookupWriter(w http.ResponseWriter) http.ResponseWriter {
-	if p == nil || !p.omitEventLookupHints {
+	if p == nil {
+		return w
+	}
+	omit := p.omitEventLookupHints
+	if !p.eventLookupHintsSet {
+		omit = !p.logger.RecordsBlockedJSON()
+	}
+	if !omit {
 		return w
 	}
 	return &lookupHintStripper{ResponseWriter: w}

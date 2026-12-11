@@ -314,6 +314,8 @@ func TestInterceptFullResponseRequestID(t *testing.T) {
 			t.Run(http.StatusText(status)+"/"+id, func(t *testing.T) {
 				cfg := testScannerConfig()
 				p := newTestProxyWithConfig(t, cfg)
+				// The test logger records nothing; opt in so the header shape is checked.
+				WithEventLookupHints(true)(p)
 				rt := forwardBoundaryRoundTripper(func(r *http.Request) (*http.Response, error) {
 					return &http.Response{StatusCode: status, Header: http.Header{
 						blockreason.HeaderRequestID: {"req-999"}, blockreason.HeaderOperator: {"client command"},

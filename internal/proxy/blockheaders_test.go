@@ -9,6 +9,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/luckyPipewrench/pipelock/internal/audit"
 	"github.com/luckyPipewrench/pipelock/internal/blockreason"
 	"github.com/luckyPipewrench/pipelock/internal/scanner"
 )
@@ -284,6 +285,53 @@ func TestLookupHintStripperRemovesOperatorOnEveryWritePath(t *testing.T) {
 			}
 			if rec.Result().Header.Get(blockreason.HeaderRequestID) != "req-1" {
 				t.Error("the request ID header must be kept")
+			}
+		})
+	}
+}
+
+// TestEventLookupHintFollowsAuditLogger pins the default for every embedder,
+// including pipelock run: a refusal offers the explain command only when the
+// audit logger records blocked events as JSON that explain event can read.
+func TestEventLookupHintFollowsAuditLogger(t *testing.T) {
+	newLogger := func(t *testing.T, format string, includeBlocked bool) *audit.Logger {
+		t.Helper()
+		var stream strings.Builder
+		logger, err := audit.NewWithStream(format, "stdout", "", false, includeBlocked, &stream)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(logger.Close)
+		return logger
+	}
+	for _, tc := range []struct {
+		name     string
+		logger   func(t *testing.T) *audit.Logger
+		override *bool
+		want     bool
+	}{
+		{name: "no-op logger", logger: func(*testing.T) *audit.Logger { return audit.NewNop() }},
+		{name: "text console", logger: func(t *testing.T) *audit.Logger { return newLogger(t, "text", true) }},
+		{name: "blocked events off", logger: func(t *testing.T) *audit.Logger { return newLogger(t, "json", false) }},
+		{name: "json records blocks", logger: func(t *testing.T) *audit.Logger { return newLogger(t, "json", true) }, want: true},
+		{name: "explicit on", logger: func(*testing.T) *audit.Logger { return audit.NewNop() }, override: ptrBool(true), want: true},
+		{name: "explicit off", logger: func(t *testing.T) *audit.Logger { return newLogger(t, "json", true) }, override: ptrBool(false)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := &Proxy{logger: tc.logger(t)}
+			if tc.override != nil {
+				WithEventLookupHints(*tc.override)(p)
+			}
+			rec := httptest.NewRecorder()
+			w := p.eventLookupWriter(rec)
+			w.Header().Set(blockreason.HeaderOperator, "pipelock explain event req-1")
+			w.Header().Set(blockreason.HeaderRequestID, "req-1")
+			w.WriteHeader(http.StatusForbidden)
+			if got := rec.Header().Get(blockreason.HeaderOperator) != ""; got != tc.want {
+				t.Fatalf("lookup command offered = %v, want %v", got, tc.want)
+			}
+			if rec.Header().Get(blockreason.HeaderRequestID) != "req-1" {
+				t.Fatal("request ID must survive regardless of the lookup command")
 			}
 		})
 	}

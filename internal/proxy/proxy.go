@@ -668,6 +668,10 @@ type Proxy struct {
 	authorityVerifier    authority.Verifier                     // nil preserves pre-authority forwarding behavior
 	logger               *audit.Logger
 	omitEventLookupHints bool
+	// eventLookupHintsSet records an explicit WithEventLookupHints choice.
+	// Without one, refusals offer the explain command only when the audit
+	// logger records blocked events as JSON that explain event can read.
+	eventLookupHintsSet  bool
 	metrics              *metrics.Metrics
 	ks                   *killswitch.Controller
 	ksAPI                *killswitch.APIHandler
@@ -727,10 +731,13 @@ func (p *Proxy) responseScanBodyLimit(cfg *config.Config) int64 {
 // Option configures optional Proxy behavior.
 type Option func(*Proxy)
 
-// WithEventLookupHints controls the refusal command for an embedded proxy
-// whose audit configuration may not record blocked requests.
+// WithEventLookupHints overrides whether refusals offer the explain command.
+// By default New offers it only when the logger records blocked events as JSON.
 func WithEventLookupHints(enabled bool) Option {
-	return func(p *Proxy) { p.omitEventLookupHints = !enabled }
+	return func(p *Proxy) {
+		p.omitEventLookupHints = !enabled
+		p.eventLookupHintsSet = true
+	}
 }
 
 // WithApprover sets a HITL approver for response-scan and taint "ask" decisions.
