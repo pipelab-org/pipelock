@@ -14,6 +14,7 @@ import (
 	"io/fs"
 	"net"
 	"os"
+	"os/exec"
 	"os/user"
 	"path/filepath"
 	"regexp"
@@ -247,7 +248,18 @@ func dryRunHostPreflight(ctx context.Context, env *installEnv, opts installOpts)
 		_, _ = fmt.Fprintf(env.out, "[DEFERRED] host preflight: %v; the privileged install checks it before changing the host\n", err)
 		return nil
 	}
+	if errors.Is(err, exec.ErrNotFound) && !installEnvIsRoot(env) {
+		_, _ = fmt.Fprintf(env.out, "[DEFERRED] host preflight: %v; this dry run is not root and its PATH can omit /usr/sbin, so the privileged install looks it up again before changing the host\n", err)
+		return nil
+	}
 	return fmt.Errorf("preflight: %w", err)
+}
+
+func installEnvIsRoot(env *installEnv) bool {
+	if env.euid != nil {
+		return env.euid() == 0
+	}
+	return os.Geteuid() == 0
 }
 
 // runInstallSteps holds the existing reconcile lock across config promotion,

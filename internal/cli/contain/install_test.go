@@ -3773,3 +3773,43 @@ func TestRunInstall_DryRunDefersUnreadableAgentToolPaths(t *testing.T) {
 		})
 	}
 }
+
+// A dry run that is not root looks commands up with the caller's PATH, which
+// can omit /usr/sbin where useradd and visudo live. It must defer that lookup
+// to the privileged install; a root dry run keeps refusing a missing command.
+func TestRunInstall_DryRunDefersCommandLookupWhenNotRoot(t *testing.T) {
+	src := filepath.Join(t.TempDir(), "pipelock.yaml")
+	if err := os.WriteFile(src, []byte("mode: balanced\nforward_proxy:\n  enabled: true\n"), 0o600); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+	for _, tc := range []struct {
+		name      string
+		euid      int
+		wantDefer bool
+	}{
+		{name: "not root", euid: 1000, wantDefer: true},
+		{name: "root", euid: 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			env, _, buf := newFakeEnv(t)
+			trustInstallNFTForTest(env)
+			writePreflightToolsList(t, env)
+			t.Setenv("PATH", t.TempDir()) // no useradd, visudo or setfacl
+			euid := tc.euid
+			env.euid = func() int { return euid }
+			err := runInstall(context.Background(), env, installOpts{dryRun: true, configSource: src})
+			if tc.wantDefer {
+				if err != nil {
+					t.Fatalf("dry-run err = %v, want the command lookup deferred", err)
+				}
+				if !strings.Contains(buf.String(), "[DEFERRED] host preflight") || !strings.Contains(buf.String(), "planned steps") {
+					t.Fatalf("dry-run output = %q, want a deferred preflight and the plan", buf.String())
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), "not found") {
+				t.Fatalf("root dry-run err = %v, want a missing-command refusal", err)
+			}
+		})
+	}
+}

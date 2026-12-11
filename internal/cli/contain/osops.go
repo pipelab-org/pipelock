@@ -191,7 +191,11 @@ type installEnv struct {
 	// error, so an unprivileged dry run can defer it instead of reporting
 	// that no tool exists.
 	toolCheckDenied bool
-	platformFamily  string
+	// euid reports the effective user ID; nil means os.Geteuid. A dry run
+	// that is not root resolves commands with the caller's PATH, which can
+	// omit /usr/sbin where the privileged install finds them.
+	euid           func() int
+	platformFamily string
 
 	prevNFTTableDump string
 	// nftTableMutatedByInstall records that this install attempt successfully
