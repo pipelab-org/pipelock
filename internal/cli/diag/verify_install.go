@@ -64,7 +64,7 @@ type VerifyEnv struct {
 
 // VerifyResult is the outcome of a single check.
 type VerifyResult struct {
-	Status   string            `json:"status"` // pass, fail, not_applicable, unknown
+	Status   string            `json:"status"` // pass, fail, inactive, not_applicable, unknown
 	Detail   string            `json:"detail,omitempty"`
 	Evidence map[string]string `json:"evidence,omitempty"`
 }
@@ -94,13 +94,17 @@ type VerifyReportCheck struct {
 
 // VerifyReportSummary aggregates pass/fail counts and status labels.
 type VerifyReportSummary struct {
-	Total         int    `json:"total"`
-	Passed        int    `json:"passed"`
-	Failed        int    `json:"failed"`
-	NotApplicable int    `json:"not_applicable"`
-	Unknown       int    `json:"unknown,omitempty"`
-	Scanning      string `json:"scanning"`    // verified, degraded
-	Containment   string `json:"containment"` // contained, exposed, unknown
+	Total         int `json:"total"`
+	Passed        int `json:"passed"`
+	Failed        int `json:"failed"`
+	NotApplicable int `json:"not_applicable"`
+	// Inactive counts controls the config leaves off, or leaves observe-only.
+	// They are not failures: the operator chose that posture, and the check
+	// could not exercise enforcement the config does not ask for.
+	Inactive    int    `json:"inactive,omitempty"`
+	Unknown     int    `json:"unknown,omitempty"`
+	Scanning    string `json:"scanning"`    // verified, partial, degraded
+	Containment string `json:"containment"` // contained, exposed, unknown
 }
 
 const (
@@ -108,11 +112,18 @@ const (
 	verifyStatusFail    = "fail"
 	verifyStatusNA      = "not_applicable"
 	verifyStatusUnknown = "unknown"
+	// verifyStatusInactive marks a control the config leaves off or
+	// observe-only. Only opt-in controls and warn-only detection use it; a
+	// core control the config turned off stays a failure.
+	verifyStatusInactive = "inactive"
 
 	verifyCatScanning    = "scanning"
 	verifyCatContainment = "containment"
 
 	verifyScanningVerified = "verified"
+	// verifyScanningPartial means every active control passed and at least one
+	// control is inactive by config. It is not verified, and it is not a failure.
+	verifyScanningPartial  = "partial"
 	verifyScanningDegraded = "degraded"
 
 	verifyContainmentContained = "contained"
@@ -159,11 +170,16 @@ direct connections fail, they report unknown and exit 2, even if network
 policy is correctly enforcing containment.
 
 Without --config, uses built-in defaults with all protections enabled. With
---config, verifies the provided config as-is: disabled features are reported
-as failures so you see your actual security posture.
+--config, verifies the provided config as-is. A core control the config turns
+off (forward proxy, MCP input scanning, response scanning, tool policy) is
+reported as a failure. An opt-in control the config leaves off (WebSocket
+proxy, Browser Shield, file_sentry, MCP binary integrity, MCP tool provenance),
+or injection detection set to warn only, is reported as inactive: it is not a
+failure, it is not verified, and the summary says so.
 
 Exit codes:
-  0  All checks passed (host-mode not_applicable containment checks count as pass)
+  0  No check failed (host-mode not_applicable containment checks and inactive
+     controls do not fail the run)
   1  One or more checks failed
   2  Config or setup error, or inconclusive containment probes`,
 		SilenceUsage:  true,
@@ -501,7 +517,7 @@ func checkVerifyForwardBlocked(env *VerifyEnv) VerifyResult {
 // blocklisted destination must produce 403 with no upgrade attempt.
 func checkScanningWebSocket(env *VerifyEnv) VerifyResult {
 	if !env.Cfg.WebSocketProxy.Enabled {
-		return VerifyResult{Status: verifyStatusFail, Detail: "websocket_proxy is disabled in config"}
+		return inactiveControl("websocket_proxy is disabled", "websocket_proxy.enabled: true")
 	}
 	targetURL := "ws://malware.example.com/"
 	wsURL := env.ProxyURL + "/ws?url=" + url.QueryEscape(targetURL)
@@ -574,13 +590,64 @@ func checkScanningInjection(env *VerifyEnv) VerifyResult {
 		},
 	}
 	decision := decide.Decide(context.Background(), env.Cfg, env.Sc, env.PolicyCfg, action)
-	if decision.Outcome != decide.Deny {
-		return VerifyResult{Status: verifyStatusFail, Detail: "injection detection did not trigger"}
+	if reason := injectionObservedNotBlocked(env.Cfg, decision); reason != "" {
+		return VerifyResult{
+			Status:   verifyStatusInactive,
+			Detail:   "warn-only by config: injection was detected but did not cause a block (" + reason + "); enable enforcement and configure blocking to verify it",
+			Evidence: map[string]string{"outcome": string(decision.Outcome), "reason": reason},
+		}
 	}
+	for _, e := range decision.Evidence {
+		// Any non-warn injection action (block, strip, ask) decides a hook
+		// denial, matching how the decision layer selects deciding evidence.
+		if decision.Outcome == decide.Deny && e.Scanner == scanner.DecideInjectionLabel && e.Action != config.ActionWarn {
+			return VerifyResult{
+				Status:   verifyStatusPass,
+				Detail:   "Injection relay detected and blocked",
+				Evidence: map[string]string{"outcome": string(decision.Outcome)},
+			}
+		}
+	}
+	return VerifyResult{Status: verifyStatusFail, Detail: "injection probe did not produce a blocking finding"}
+}
+
+// injectionObservedNotBlocked requires an actual finding and an operator-selected
+// observe-only posture. A denial caused by another scanner is not proof of
+// injection enforcement.
+func injectionObservedNotBlocked(cfg *config.Config, d decide.Decision) string {
+	observed, blocking := false, false
+	for _, e := range d.Evidence {
+		if e.Scanner == scanner.DecideInjectionLabel {
+			observed = true
+			// Any non-warn action decides a denial, as in checkScanningInjection.
+			blocking = blocking || e.Action != config.ActionWarn
+		}
+	}
+	if !observed {
+		return ""
+	}
+	if !cfg.EnforceEnabled() {
+		return "enforce is off"
+	}
+	if blocking {
+		return ""
+	}
+	if cfg.PromptInjectionMode() == config.ActionWarn {
+		return "prompt_injection_detection.action is warn"
+	}
+	if cfg.ResponseScanning.Action == config.ActionWarn {
+		return "response_scanning.action is warn"
+	}
+	return ""
+}
+
+// inactiveControl reports an opt-in control the config leaves off. The check
+// cannot exercise enforcement the config does not ask for, so this is neither a
+// pass nor a failure; the detail names the setting that would turn it on.
+func inactiveControl(what, enable string) VerifyResult {
 	return VerifyResult{
-		Status:   verifyStatusPass,
-		Detail:   "Injection relay detected",
-		Evidence: map[string]string{"outcome": string(decision.Outcome)},
+		Status: verifyStatusInactive,
+		Detail: "off by config: " + what + "; set " + enable + " to have this check verify it",
 	}
 }
 
@@ -609,7 +676,7 @@ func checkScanningPolicy(env *VerifyEnv) VerifyResult {
 
 func checkBrowserShield(env *VerifyEnv) VerifyResult {
 	if !env.Cfg.BrowserShield.Enabled {
-		return VerifyResult{Status: verifyStatusFail, Detail: "browser_shield is disabled in config"}
+		return inactiveControl("browser_shield is disabled", "browser_shield.enabled: true")
 	}
 
 	e := shield.NewEngine(env.Cfg.BrowserShield.TrackingDomains).WithTrapMode(shield.TrapModeForWording(env.Cfg.PromptInjectionMode()))
@@ -642,10 +709,10 @@ func checkBrowserShield(env *VerifyEnv) VerifyResult {
 
 func checkFileSentry(env *VerifyEnv) VerifyResult {
 	if !env.Cfg.FileSentry.Enabled {
-		return VerifyResult{Status: verifyStatusFail, Detail: "file_sentry is disabled in config"}
+		return inactiveControl("file_sentry is disabled", "file_sentry.enabled: true with watch_paths")
 	}
 	if env.Cfg.FileSentry.ScanContent != nil && !*env.Cfg.FileSentry.ScanContent {
-		return VerifyResult{Status: verifyStatusFail, Detail: "file_sentry.scan_content is disabled in config"}
+		return inactiveControl("file_sentry.scan_content is disabled", "file_sentry.scan_content: true")
 	}
 
 	dir, err := os.MkdirTemp("", "pipelock-file-sentry-*")
@@ -714,7 +781,7 @@ func checkFileSentry(env *VerifyEnv) VerifyResult {
 
 func checkMCPBinaryIntegrity(env *VerifyEnv) VerifyResult {
 	if !env.Cfg.MCPBinaryIntegrity.Enabled {
-		return VerifyResult{Status: verifyStatusFail, Detail: "mcp_binary_integrity is disabled in config"}
+		return inactiveControl("mcp_binary_integrity is disabled", "mcp_binary_integrity.enabled: true with a manifest_path")
 	}
 	manifestPath := env.Cfg.MCPBinaryIntegrity.ManifestPath
 	if manifestPath == "" {
@@ -792,7 +859,7 @@ func checkMCPBinaryIntegrity(env *VerifyEnv) VerifyResult {
 
 func checkMCPToolProvenance(env *VerifyEnv) VerifyResult {
 	if !env.Cfg.MCPToolProvenance.Enabled {
-		return VerifyResult{Status: verifyStatusFail, Detail: "mcp_tool_provenance is disabled in config"}
+		return inactiveControl("mcp_tool_provenance is disabled", "mcp_tool_provenance.enabled: true")
 	}
 	switch env.Cfg.MCPToolProvenance.Mode {
 	case "", config.ProvenanceModePipelock, config.ProvenanceModeAny:
@@ -974,7 +1041,7 @@ func BuildVerifyReport(env *VerifyEnv, checks []VerifyCheck, cfgLabel string) Ve
 		RunContext: env.RunCtx,
 	}
 
-	scanPass, scanFail := 0, 0
+	scanPass, scanFail, scanInactive := 0, 0, 0
 	containPass, containFail, containNA, containUnknown := 0, 0, 0, 0
 
 	for _, c := range checks {
@@ -990,9 +1057,12 @@ func BuildVerifyReport(env *VerifyEnv, checks []VerifyCheck, cfgLabel string) Ve
 
 		switch c.Category {
 		case verifyCatScanning:
-			if result.Status == verifyStatusPass {
+			switch result.Status {
+			case verifyStatusPass:
 				scanPass++
-			} else {
+			case verifyStatusInactive:
+				scanInactive++
+			default:
 				scanFail++
 			}
 		case verifyCatContainment:
@@ -1016,13 +1086,17 @@ func BuildVerifyReport(env *VerifyEnv, checks []VerifyCheck, cfgLabel string) Ve
 		Passed:        scanPass + containPass,
 		Failed:        scanFail + containFail,
 		NotApplicable: containNA,
+		Inactive:      scanInactive,
 		Unknown:       containUnknown,
 	}
 
-	if scanFail == 0 {
-		report.Summary.Scanning = verifyScanningVerified
-	} else {
+	switch {
+	case scanFail > 0:
 		report.Summary.Scanning = verifyScanningDegraded
+	case scanInactive > 0:
+		report.Summary.Scanning = verifyScanningPartial
+	default:
+		report.Summary.Scanning = verifyScanningVerified
 	}
 
 	switch {
@@ -1106,6 +1180,9 @@ func printVerifyTable(w io.Writer, report VerifyReport, color bool) {
 	if report.Summary.Failed > 0 {
 		_, _ = fmt.Fprintf(w, ", %d FAILED", report.Summary.Failed)
 	}
+	if report.Summary.Inactive > 0 {
+		_, _ = fmt.Fprintf(w, ", %d inactive by config", report.Summary.Inactive)
+	}
 	if report.Summary.NotApplicable > 0 {
 		_, _ = fmt.Fprintf(w, ", %d not applicable", report.Summary.NotApplicable)
 	}
@@ -1114,6 +1191,9 @@ func printVerifyTable(w io.Writer, report VerifyReport, color bool) {
 	}
 	_, _ = fmt.Fprintln(w)
 	_, _ = fmt.Fprintf(w, "Scanning: %s\n", report.Summary.Scanning)
+	if report.Summary.Inactive > 0 {
+		_, _ = fmt.Fprintf(w, "Inactive: %d control(s) are off or warn-only in this config. They are not failures; enable one to have it verified.\n", report.Summary.Inactive)
+	}
 	_, _ = fmt.Fprintf(w, "Containment: %s\n", report.Summary.Containment)
 }
 
@@ -1126,6 +1206,8 @@ func verifyStatusIcon(status string, color bool) string {
 			return "\033[31mFAIL\033[0m"
 		case verifyStatusNA:
 			return "\033[33m N/A\033[0m"
+		case verifyStatusInactive:
+			return "\033[33m OFF\033[0m"
 		case verifyStatusUnknown:
 			return "\033[33mUNKNOWN\033[0m"
 		}
@@ -1133,6 +1215,8 @@ func verifyStatusIcon(status string, color bool) string {
 	switch status {
 	case verifyStatusNA:
 		return " N/A"
+	case verifyStatusInactive:
+		return " OFF"
 	case verifyStatusUnknown:
 		return "UNKNOWN"
 	default:

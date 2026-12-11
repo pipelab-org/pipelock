@@ -379,7 +379,7 @@ func RunHTTPListenerProxy(
 
 	mux.HandleFunc("/health", func(rawWriter http.ResponseWriter, r *http.Request) {
 		var denialAudit mcpDenialAudit
-		w := &mcpListenerDenialWriter{ResponseWriter: rawWriter, opts: opts, descriptor: &denialAudit}
+		w := newListenerDenialWriter(rawWriter, opts, &denialAudit)
 		if loopbackListener && opts.ListenerBearerToken == "" && opts.ListenerBearerTokenFn == nil &&
 			!listenerLoopbackHostAllowed(r.Host, ln.Addr()) {
 			denialAudit = mcpListenerAdmissionDenialAudit()
@@ -392,7 +392,7 @@ func RunHTTPListenerProxy(
 
 	mux.HandleFunc("/", func(rawWriter http.ResponseWriter, r *http.Request) {
 		var denialAudit mcpDenialAudit
-		w := &mcpListenerDenialWriter{ResponseWriter: rawWriter, opts: opts, descriptor: &denialAudit}
+		w := newListenerDenialWriter(rawWriter, opts, &denialAudit)
 		// MCP responses are never storable by an intermediary. Protocol revision
 		// 2026-07-28 lets a server mark list and read results cacheScope "public",
 		// and a retained tools/list is the tool-poisoning surface: a poisoned or
@@ -583,6 +583,7 @@ func RunHTTPListenerProxy(
 		// without restarting the long-lived listener.
 		adaptiveCfg := opts.adaptiveCfg()
 		requestBaseOpts := baseOpts.snapshotScanPolicy()
+		requestBaseOpts.requestID = w.opts.requestID
 		if listenerPrincipal.doorIdentity != nil {
 			requestBaseOpts.v3DoorIdentity = listenerPrincipal.doorIdentity
 			requestBaseOpts.AuthorityActor = listenerPrincipal.actor
@@ -3136,7 +3137,7 @@ func setListenerCORSHeaders(headers http.Header, origin string) {
 	headers.Set("Access-Control-Allow-Origin", origin)
 	headers.Set("Access-Control-Allow-Methods", strings.Join([]string{http.MethodPost, http.MethodGet, http.MethodDelete}, ", "))
 	headers.Set("Access-Control-Allow-Headers", listenerCORSAllowedHeaders)
-	headers.Set("Access-Control-Expose-Headers", strings.Join([]string{"Mcp-Session-Id", "Pipelock-Session-Token", blockreason.HeaderRecordedReceipt, "WWW-Authenticate", blockreason.HeaderReason, blockreason.HeaderVersion, blockreason.HeaderSeverity, blockreason.HeaderRetry, blockreason.HeaderLayer}, ", "))
+	headers.Set("Access-Control-Expose-Headers", strings.Join([]string{"Mcp-Session-Id", "Pipelock-Session-Token", blockreason.HeaderRecordedReceipt, blockreason.HeaderRequestID, blockreason.HeaderOperator, "WWW-Authenticate", blockreason.HeaderReason, blockreason.HeaderVersion, blockreason.HeaderSeverity, blockreason.HeaderRetry, blockreason.HeaderLayer}, ", "))
 	headers.Add("Vary", "Origin")
 	headers.Add("Vary", "Access-Control-Request-Method")
 	headers.Add("Vary", "Access-Control-Request-Headers")

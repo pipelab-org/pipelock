@@ -221,6 +221,17 @@ func (c LogContext) WithMCPRoute(transport, direction string) LogContext {
 	return c
 }
 
+// WithRequestID attaches the proxy-minted request ID to an MCP context, so a
+// refusal the operator was handed an ID for can be found in the audit log. An
+// empty ID leaves the context unchanged, and it never replaces an ID the
+// context already carries. HTTP contexts take their ID at construction.
+func (c LogContext) WithRequestID(requestID string) LogContext {
+	if c.mcp && c.requestID == "" {
+		c.requestID = requestID
+	}
+	return c
+}
+
 // WithScanRoute adds transport and configured MCP server attribution to scanner
 // observations without changing the context's content-redaction policy.
 func (c LogContext) WithScanRoute(transport, server, agent string) LogContext {

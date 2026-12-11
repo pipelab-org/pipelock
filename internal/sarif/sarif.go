@@ -16,6 +16,9 @@ import (
 
 const sarifVersion = "2.1.0"
 
+// projectURL is the project home shown to people reading a SARIF report.
+const projectURL = "https://github.com/pipelab-org/pipelock"
+
 // SARIF result level constants.
 const (
 	LevelError   = "error"
@@ -121,7 +124,7 @@ func New(toolName, version string) *Log {
 				Driver: ToolComponent{
 					Name:           toolName,
 					Version:        version,
-					InformationURI: "https://github.com/luckyPipewrench/pipelock",
+					InformationURI: projectURL,
 				},
 			},
 		}},
@@ -141,7 +144,7 @@ func (l *Log) AddRule(id, description string) int {
 	l.Runs[0].Tool.Driver.Rules = append(l.Runs[0].Tool.Driver.Rules, ReportingDescriptor{
 		ID:               id,
 		ShortDescription: Message{Text: description},
-		HelpURI:          "https://github.com/luckyPipewrench/pipelock",
+		HelpURI:          projectURL,
 	})
 	return idx
 }

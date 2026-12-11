@@ -23,6 +23,10 @@ const (
 // bridge mode. The child-side loopback proxy forwards connections there.
 const sandboxSocketEnv = "__PIPELOCK_SANDBOX_SOCKET"
 
+// sandboxAuditFileEnv is the audit file the parent already opened. The child
+// checks it against the filesystem grants it adds and does not pass it on.
+const sandboxAuditFileEnv = "__PIPELOCK_SANDBOX_AUDIT_FILE"
+
 // IsStandaloneInitMode returns true if the current process is a re-exec'd
 // standalone sandbox child.
 func IsStandaloneInitMode() bool {

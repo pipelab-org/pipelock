@@ -11,8 +11,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
 	"net"
 	"os"
+	"os/exec"
 	"os/user"
 	"path/filepath"
 	"regexp"
@@ -212,6 +214,9 @@ func runInstall(ctx context.Context, env *installEnv, opts installOpts) error {
 	}
 
 	if opts.dryRun {
+		if err := dryRunHostPreflight(ctx, env, opts); err != nil {
+			return cliutil.ExitCodeError(cliutil.ExitConfig, err)
+		}
 		if err := preflightPipelockConfig(ctx, env, opts, true); err != nil {
 			return cliutil.ExitCodeError(cliutil.ExitConfig, err)
 		}
@@ -227,6 +232,103 @@ func runInstall(ctx context.Context, env *installEnv, opts installOpts) error {
 	_, _ = fmt.Fprintln(env.out, "install complete — run `pipelock contain verify` to confirm.")
 	printPostInstallNextActions(env)
 	return nil
+}
+
+// dryRunHostPreflight runs every read-only step 1 check, so a dry run refuses
+// the same missing prerequisites (certutil, an agent tool, required binaries)
+// that the real install refuses before it changes the host. A dry run that is
+// not root defers a check it cannot read. A command its PATH cannot find is
+// deferred only when a sudo secure_path directory cannot be searched; a
+// command absent from both is refused. The privileged install repeats a
+// deferred check. A root dry run refuses every failure.
+func dryRunHostPreflight(_ context.Context, env *installEnv, opts installOpts) error {
+	root := installEnvIsRoot(env)
+	for _, check := range hostPreflightChecks(env, opts) {
+		err := check()
+		if err == nil {
+			continue
+		}
+		// A root dry run sees what the install sees, so every failure refuses.
+		if !root && errors.Is(err, fs.ErrPermission) {
+			_, _ = fmt.Fprintf(env.out, "[DEFERRED] host preflight: %v; the privileged install checks it before changing the host\n", err)
+			continue
+		}
+		if !root && errors.Is(err, exec.ErrNotFound) {
+			found, lookErr := privilegedInstallCommand(env, err)
+			if found {
+				continue
+			}
+			if errors.Is(lookErr, fs.ErrPermission) {
+				_, _ = fmt.Fprintf(env.out, "[DEFERRED] host preflight: %v; a secure_path directory could not be searched, so the privileged install looks it up again before changing the host\n", err)
+				continue
+			}
+		}
+		return fmt.Errorf("preflight: %w", err)
+	}
+	return nil
+}
+
+// installCommandSearchDirs is the default secure_path from sudoers(5). sudo
+// resets PATH to it for the privileged install. A non-root dry run has to
+// look here itself: its own PATH often omits the sbin directories, and a miss
+// on that PATH is not proof the command is absent.
+var installCommandSearchDirs = []string{
+	"/usr/local/sbin",
+	"/usr/local/bin",
+	"/usr/sbin",
+	"/usr/bin",
+	"/sbin",
+	"/bin",
+}
+
+// privilegedInstallCommand reports whether the command named by a LookPath
+// failure exists and is executable somewhere on installCommandSearchDirs.
+// A permission error is returned only when no candidate was usable and at
+// least one directory could not be searched.
+func privilegedInstallCommand(env *installEnv, lookErr error) (bool, error) {
+	var execErr *exec.Error
+	if !errors.As(lookErr, &execErr) || execErr.Name == "" || strings.ContainsAny(execErr.Name, `/\`) {
+		return false, lookErr
+	}
+	stat := os.Stat
+	if env != nil && env.stat != nil {
+		stat = env.stat
+	}
+	var denied error
+	for _, dir := range installCommandSearchDirs {
+		info, statErr := stat(filepath.Join(dir, execErr.Name))
+		if statErr != nil {
+			if errors.Is(statErr, fs.ErrPermission) && denied == nil {
+				denied = statErr
+			}
+			continue
+		}
+		if info.Mode().IsRegular() && info.Mode().Perm()&0o111 != 0 {
+			return true, nil
+		}
+	}
+	if denied != nil {
+		return false, denied
+	}
+	return false, nil
+}
+
+// lookupCauseError keeps a package-specific message while carrying the
+// original lookup failure, so a dry run can still resolve the command on
+// sudo's secure_path. The message is unchanged from the display error.
+type lookupCauseError struct {
+	display error
+	cause   error
+}
+
+func (e lookupCauseError) Error() string   { return e.display.Error() }
+func (e lookupCauseError) Unwrap() []error { return []error{e.display, e.cause} }
+
+func installEnvIsRoot(env *installEnv) bool {
+	if env.euid != nil {
+		return env.euid() == 0
+	}
+	return os.Geteuid() == 0
 }
 
 // runInstallSteps holds the existing reconcile lock across config promotion,
@@ -917,6 +1019,7 @@ type toolsListPlan struct {
 // is runnable. Preflight and the write step share it, so a host the write step
 // would refuse is refused before any step mutates it.
 func plannedToolsList(env *installEnv) (toolsListPlan, error) {
+	env.toolCheckDenied = false
 	defaults := resolvableDefaultToolEntries(env)
 	existing, err := readToolsList(env)
 	existed := true
@@ -1044,7 +1147,17 @@ func agentCanExecute(env *installEnv, path string) bool {
 		return false
 	}
 	info, err := env.stat(final)
+	noteToolCheckDenied(env, err)
 	return err == nil && info.Mode().IsRegular() && id.permits(info, 0o1)
+}
+
+// noteToolCheckDenied records a permission error met while checking whether
+// pipelock-agent can run a tool. An unprivileged caller cannot tell a missing
+// tool from one behind a directory it may not search.
+func noteToolCheckDenied(env *installEnv, err error) {
+	if errors.Is(err, fs.ErrPermission) {
+		env.toolCheckDenied = true
+	}
 }
 
 // maxSymlinkHops matches Linux's MAXSYMLINKS for one path resolution.
@@ -1066,6 +1179,7 @@ func agentWalkPath(env *installEnv, id agentIdentity, p string) (string, bool) {
 		// a trailing or doubled slash; the kernel refuses "file/", "file/." and
 		// "file/.." with ENOTDIR, and so must this walk.
 		dirInfo, err := env.stat(cur)
+		noteToolCheckDenied(env, err)
 		if err != nil || !dirInfo.IsDir() || !id.permits(dirInfo, 0o1) {
 			return "", false
 		}
@@ -1079,9 +1193,11 @@ func agentWalkPath(env *installEnv, id agentIdentity, p string) (string, bool) {
 		next := filepath.Join(cur, name)
 		linkInfo, err := env.lstat(next)
 		if err != nil {
+			noteToolCheckDenied(env, err)
 			// No lstat answer: accept only a path stat also finds, as a plain
 			// entry. On a real filesystem both fail together.
 			if _, statErr := env.stat(next); statErr != nil {
+				noteToolCheckDenied(env, statErr)
 				return "", false
 			}
 			cur = next
@@ -1108,8 +1224,13 @@ func agentWalkPath(env *installEnv, id agentIdentity, p string) (string, bool) {
 }
 
 func noAgentToolsError(env *installEnv) error {
-	return fmt.Errorf("no agent tools found: none of %s is executable in pipelock-agent PATH (%s) and %s lists no runnable tool; install one into /usr/local/bin and rerun pipelock contain install",
+	err := fmt.Errorf("no agent tools found: none of %s is executable in pipelock-agent PATH (%s) and %s lists no runnable tool; install one into /usr/local/bin and rerun pipelock contain install",
 		strings.Join(defaultToolNames(), ", "), agentExecPath(env.agentUserName), env.toolsListPath)
+	if env.toolCheckDenied {
+		// Wrapped so an unprivileged dry run defers rather than refuses.
+		return fmt.Errorf("%w (some tool paths could not be read: %w)", err, fs.ErrPermission)
+	}
+	return err
 }
 
 // renderDefaultToolsList emits the v0.2 default allow-list. Format is
@@ -1159,6 +1280,7 @@ func resolveToolInAgentPath(env *installEnv, name string) (string, bool) {
 		}
 		candidate := filepath.Join(dir, name)
 		info, err := env.stat(candidate)
+		noteToolCheckDenied(env, err)
 		if err == nil && !info.IsDir() && info.Mode().Perm()&0o111 != 0 {
 			return candidate, true
 		}
@@ -1303,36 +1425,55 @@ func stepPreflight(opts installOpts) step {
 		name: "preflight",
 		desc: "preflight: required binaries present (useradd / systemctl / visudo / sudo / setfacl / certutil) and an agent tool to allow-list",
 		apply: func(_ context.Context, env *installEnv) (bool, error) {
-			for _, b := range []string{"useradd", "userdel", "systemctl", "visudo", "sudo", "setfacl", "find", "chmod"} {
-				if err := expectExec(b); err != nil {
-					if b == "setfacl" {
-						return false, fmt.Errorf("setfacl missing; install acl: %w", err)
-					}
+			for _, check := range hostPreflightChecks(env, opts) {
+				if err := check(); err != nil {
 					return false, err
 				}
 			}
-			for label, path := range map[string]string{
-				"bash":    env.bashPath,
-				"nologin": env.nologinPath,
-				// The namespace doorway probe runs curl. Refusing here
-				// avoids writing units and then rolling them back.
-				"curl": env.curlPath,
-			} {
-				if err := expectExecutablePath(env.stat, label, path); err != nil {
-					return false, err
+			return true, nil
+		},
+		// Preflight is read-only. Nothing to undo.
+		undo: nil,
+	}
+}
+
+// hostPreflightChecks lists the step-1 checks in order. Each is independent,
+// so a dry run can defer one it cannot resolve and still run the rest; the
+// install itself stops at the first failure.
+func hostPreflightChecks(env *installEnv, opts installOpts) []func() error {
+	var checks []func() error
+	for _, b := range []string{"useradd", "userdel", "systemctl", "visudo", "sudo", "setfacl", "find", "chmod"} {
+		checks = append(checks, func() error {
+			if err := expectExec(b); err != nil {
+				if b == "setfacl" {
+					return fmt.Errorf("setfacl missing; install acl: %w", err)
 				}
+				return err
 			}
-			if err := expectPrivilegedExecutablePath(env.stat, "nft", env.nftPath); err != nil {
-				return false, err
-			}
-			// Later steps need these unconditionally. Checking here refuses the
-			// host before any mutation instead of rolling back a partial install.
+			return nil
+		})
+	}
+	for _, item := range []struct{ label, path string }{
+		{"bash", env.bashPath},
+		{"nologin", env.nologinPath},
+		// The namespace doorway probe runs curl. Refusing here
+		// avoids writing units and then rolling them back.
+		{"curl", env.curlPath},
+	} {
+		checks = append(checks, func() error { return expectExecutablePath(env.stat, item.label, item.path) })
+	}
+	checks = append(checks,
+		func() error { return expectPrivilegedExecutablePath(env.stat, "nft", env.nftPath) },
+		// Later steps need these unconditionally. Checking here refuses the
+		// host before any mutation instead of rolling back a partial install.
+		func() error {
 			if err := resolveCertutil(env.lookPath); err != nil {
-				return false, missingCertutilError(env.platformFamily)
+				return lookupCauseError{display: missingCertutilError(env.platformFamily), cause: err}
 			}
-			if err := agentToolsPrereq(env); err != nil {
-				return false, err
-			}
+			return nil
+		},
+		func() error { return agentToolsPrereq(env) },
+		func() error {
 			configPath := managedPipelockConfigPath(env)
 			if opts.configSource != "" {
 				configPath = opts.configSource
@@ -1341,15 +1482,14 @@ func stepPreflight(opts installOpts) step {
 				display := cfg.Containment.Display
 				if display.IsEnabled(xvfbInstalled(env)) && display.EffectiveBackend() == "xvnc" {
 					if _, err := findXvnc(env); err != nil {
-						return false, err
+						return err
 					}
 				}
 			}
-			return true, nil
+			return nil
 		},
-		// Preflight is read-only. Nothing to undo.
-		undo: nil,
-	}
+	)
+	return checks
 }
 
 // ---------------------------------------------------------------------------

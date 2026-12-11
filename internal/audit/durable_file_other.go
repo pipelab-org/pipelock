@@ -23,3 +23,8 @@ func openDurableAuditFile(string) (*os.File, bool, error) {
 }
 
 func validateDurableAuditPath(fs.FileInfo, string) error { return nil }
+
+// RequireSingleFileLink is unavailable without a supported durable audit file.
+func (*Logger) RequireSingleFileLink() error {
+	return errors.New("verifying the audit file link count is unsupported on this platform")
+}

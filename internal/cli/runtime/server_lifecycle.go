@@ -12,6 +12,8 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"time"
@@ -207,6 +209,23 @@ func (s *Server) startupSummaryLine(cfg *config.Config, fetchAddr string) string
 		startupEnabledCheckCount(cfg),
 		startupEntropyState(cfg),
 	)
+}
+
+// startupLookupLine gives the operator the full refusal lookup command. The
+// refusal header the agent sees names only the request ID, because a config
+// path is host detail. explain event reads the audit file named by this
+// config, so the line is printed only when the config records blocks to a file.
+func startupLookupLine(cfg *config.Config, configFile string) string {
+	// "-" reads the config from stdin; there is no file to name in a command.
+	if configFile == "-" || !cfg.Logging.IncludeBlocked || cfg.Logging.File == "" ||
+		(cfg.Logging.Output != config.OutputFile && cfg.Logging.Output != config.OutputBoth) {
+		return ""
+	}
+	path, err := filepath.Abs(configFile)
+	if err != nil {
+		return ""
+	}
+	return "  Lookup: pipelock explain event <request-id> --config " + cliutil.QuoteCommandArg(path, runtime.GOOS)
 }
 
 func (s *Server) startupListeners(cfg *config.Config, fetchAddr string) []string {
@@ -581,6 +600,9 @@ func (s *Server) Start(ctx context.Context) (startErr error) {
 	}
 	if s.opts.ConfigFile != "" {
 		_, _ = fmt.Fprintf(s.opts.Stderr, "  Config: %s (hot-reload enabled%s; rejected security downgrades require restart)\n", s.opts.ConfigFile, ReloadSignalHint())
+		if line := startupLookupLine(cfg, s.opts.ConfigFile); line != "" {
+			_, _ = fmt.Fprintln(s.opts.Stderr, line)
+		}
 	}
 	if s.hasMCPListen {
 		_, _ = fmt.Fprintf(s.opts.Stderr, "  MCP:    http://%s -> %s\n", s.opts.MCPListen, RedactEndpoint(s.opts.MCPUpstream))

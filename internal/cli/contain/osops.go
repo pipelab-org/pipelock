@@ -187,6 +187,14 @@ type installEnv struct {
 	// toolCanExecute overrides agent-context tool eligibility in isolated tests.
 	// Nil uses the full filesystem and identity check in agentCanExecute.
 	toolCanExecute func(string) bool
+	// toolCheckDenied records that the agent-tool check hit a permission
+	// error, so an unprivileged dry run can defer it instead of reporting
+	// that no tool exists.
+	toolCheckDenied bool
+	// euid reports the effective user ID; nil means os.Geteuid. A dry run
+	// that is not root resolves commands with the caller's PATH, which can
+	// omit /usr/sbin where the privileged install finds them.
+	euid           func() int
 	platformFamily string
 
 	prevNFTTableDump string

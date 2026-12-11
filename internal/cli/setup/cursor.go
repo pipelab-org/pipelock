@@ -10,7 +10,6 @@ import (
 	"io"
 	"os"
 	"path/filepath"
-	"strings"
 
 	"github.com/luckyPipewrench/pipelock/internal/cliutil"
 	"github.com/luckyPipewrench/pipelock/internal/config"
@@ -265,7 +264,7 @@ func runCursorHook(cmd *cobra.Command, configFile string) error {
 	// Map to Cursor response.
 	resp := cursorResponse{
 		Permission:   string(decision.Outcome),
-		UserMessage:  decision.UserMessage,
+		UserMessage:  decision.SafeUserMessage(),
 		AgentMessage: decision.AgentMessage,
 	}
 
@@ -469,6 +468,7 @@ func runCursorInstall(cmd *cobra.Command, global, project, dryRun bool, configFi
 	}
 
 	_, _ = fmt.Fprintf(cmd.OutOrStdout(), "Installed pipelock hooks to %s\n", targetPath)
+	_, _ = fmt.Fprint(cmd.OutOrStdout(), hookRoutingNote)
 	return nil
 }
 
@@ -589,27 +589,9 @@ func buildHookEntries(exe, configFile string) map[string][]hookEntry {
 	return result
 }
 
-// shellQuote wraps a string in single quotes if it contains characters
-// that would be split or interpreted by a POSIX shell. Embedded single
-// quotes are escaped with the '\" idiom.
+// shellQuote renders one argument for the shell that runs a hook command.
 func shellQuote(s string) string {
-	safe := true
-	for _, c := range s {
-		if !isShellSafe(c) {
-			safe = false
-			break
-		}
-	}
-	if safe {
-		return s
-	}
-	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
-}
-
-func isShellSafe(c rune) bool {
-	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
-		(c >= '0' && c <= '9') || c == '/' || c == '.' ||
-		c == '_' || c == '-' || c == '+'
+	return cliutil.QuoteCommandArg(s, "linux")
 }
 
 // mergeHooks adds new pipelock entries to existing hooks. If a pipelock

@@ -15,6 +15,8 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -29,6 +31,7 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/killswitch"
 	"github.com/luckyPipewrench/pipelock/internal/metrics"
 	"github.com/luckyPipewrench/pipelock/internal/receipt"
+	"github.com/luckyPipewrench/pipelock/internal/receiptcontent"
 	"github.com/luckyPipewrench/pipelock/internal/redact"
 	"github.com/luckyPipewrench/pipelock/internal/scanner"
 	"github.com/luckyPipewrench/pipelock/internal/shield"
@@ -623,6 +626,121 @@ func TestReverseProxy_ServeHTTPSnapshotsUnderReloadLock(t *testing.T) {
 
 	if rec.Code != http.StatusServiceUnavailable {
 		t.Fatalf("status = %d, want %d", rec.Code, http.StatusServiceUnavailable)
+	}
+}
+
+func TestReverseLookupHintFollowsAuditFile(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		output string
+		want   bool
+	}{
+		{name: "json stdout", output: "stdout"},
+		{name: "json file", output: "file", want: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := reverseTestConfig()
+			cfg.KillSwitch.Enabled = true
+			upstreamURL, err := url.Parse("http://127.0.0.1:1")
+			if err != nil {
+				t.Fatal(err)
+			}
+			sc := scanner.MustNew(cfg)
+			t.Cleanup(sc.Close)
+			var cfgPtr atomic.Pointer[config.Config]
+			var scPtr atomic.Pointer[scanner.Scanner]
+			cfgPtr.Store(cfg)
+			scPtr.Store(sc)
+			filePath := ""
+			if tc.output == "file" {
+				filePath = filepath.Join(t.TempDir(), "audit.jsonl")
+			}
+			logger, err := audit.New("json", tc.output, filePath, false, true)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(logger.Close)
+			handler := NewReverseProxy(upstreamURL, &cfgPtr, &scPtr, logger, metrics.New(), killswitch.New(cfg), nil, nil)
+			rec := httptest.NewRecorder()
+			handler.ServeHTTP(rec, httptest.NewRequestWithContext(t.Context(), http.MethodGet, "http://pipelock.local/test", nil))
+			if rec.Code != http.StatusServiceUnavailable {
+				t.Fatalf("status = %d, want 503", rec.Code)
+			}
+			id := rec.Header().Get(blockreason.HeaderRequestID)
+			if !receiptcontent.ValidRequestID(id) {
+				t.Fatalf("request ID = %q", id)
+			}
+			got := rec.Header().Get(blockreason.HeaderOperator)
+			want := ""
+			if tc.want {
+				want = "pipelock explain event " + id
+			}
+			if got != want {
+				t.Fatalf("lookup command = %q, want %q", got, want)
+			}
+			if tc.want {
+				// The advertised lookup must find a recorded event.
+				data, err := os.ReadFile(filepath.Clean(filePath))
+				if err != nil {
+					t.Fatal(err)
+				}
+				if !strings.Contains(string(data), `"request_id":"`+id+`"`) || !strings.Contains(string(data), `"event":"blocked"`) {
+					t.Fatalf("lookup advertised for request %s with no blocked audit event:\n%s", id, data)
+				}
+			}
+		})
+	}
+}
+
+// A live contract turns the kill switch into a 403 that already writes one
+// blocked event. A second kill_switch event for the same request ID makes
+// the lookup describe two refusals.
+func TestReverseKillSwitchWithContractLogsOneBlock(t *testing.T) {
+	cfg := reverseTestConfig()
+	ks := killswitch.New(cfg)
+	ks.SetAPI(true)
+	rule := contractruntimetest.HTTPEnforceRule("r-chat", "api.example.com", "/v1/chat", http.MethodPost)
+	loader := testContractLoader(t, contractruntime.ModeLive, rule)
+
+	upstreamURL, err := url.Parse("http://127.0.0.1:1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	sc := scanner.MustNew(cfg)
+	t.Cleanup(sc.Close)
+	var cfgPtr atomic.Pointer[config.Config]
+	var scPtr atomic.Pointer[scanner.Scanner]
+	cfgPtr.Store(cfg)
+	scPtr.Store(sc)
+	filePath := filepath.Join(t.TempDir(), "audit.jsonl")
+	logger, err := audit.New("json", "file", filePath, false, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(logger.Close)
+	handler := NewReverseProxy(upstreamURL, &cfgPtr, &scPtr, logger, metrics.New(), ks, nil, nil)
+	var loaderPtr atomic.Pointer[contractruntime.Loader]
+	loaderPtr.Store(loader)
+	handler.SetContractLoader(&loaderPtr)
+
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "http://pipelock.local/v1/chat", strings.NewReader(`{}`))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set(AgentHeader, "agent-a")
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("status = %d, want 403", rec.Code)
+	}
+	data, err := os.ReadFile(filepath.Clean(filePath))
+	if err != nil {
+		t.Fatal(err)
+	}
+	id := rec.Header().Get(blockreason.HeaderRequestID)
+	events := strings.Count(string(data), `"event":"blocked"`)
+	// The 403 keeps the single contract event main records, naming the rule
+	// that decided it; the kill switch adds no second event for the request.
+	if events != 1 || !strings.Contains(string(data), `"request_id":"`+id+`"`) || !strings.Contains(string(data), `"scanner":"contract"`) {
+		t.Fatalf("blocked events = %d, want 1 contract event for %s:\n%s", events, id, data)
 	}
 }
 

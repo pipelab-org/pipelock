@@ -117,6 +117,16 @@ type Decision struct {
 	Evidence     []Evidence `json:"evidence,omitempty"`
 	UserMessage  string     `json:"user_message,omitempty"`  // shown to the user
 	AgentMessage string     `json:"agent_message,omitempty"` // shown to the agent
+
+	safeUserMessage string
+}
+
+// SafeUserMessage returns the operator-facing message without matched values.
+func (d Decision) SafeUserMessage() string {
+	if d.safeUserMessage != "" {
+		return d.safeUserMessage
+	}
+	return d.UserMessage
 }
 
 // Decide evaluates an agent action against pipelock's scanning pipeline.
@@ -138,9 +148,10 @@ func Decide(ctx context.Context, cfg *config.Config, sc *scanner.Scanner, policy
 		return decideToolUse(cfg, sc, policyCfg, action.ToolUse)
 	default:
 		return Decision{
-			Outcome:     Deny,
-			UserMessage: "pipelock: unknown event type",
-			Evidence:    []Evidence{{Scanner: scanner.DecideStructuralLabel, Detail: "unrecognized event kind: " + string(action.Kind), Action: config.ActionBlock}},
+			Outcome:      Deny,
+			UserMessage:  "pipelock: unknown event type",
+			AgentMessage: "pipelock: unknown event type",
+			Evidence:     []Evidence{{Scanner: scanner.DecideStructuralLabel, Detail: "unrecognized event kind: " + string(action.Kind), Action: config.ActionBlock}},
 		}
 	}
 }
@@ -448,10 +459,14 @@ func decideFileContent(cfg *config.Config, sc *scanner.Scanner, policyCfg *polic
 	return buildDecision(cfg, evidence)
 }
 
+// deny refuses an action for a fixed protocol reason. The agent is told the
+// same reason the user sees, so a host that surfaces only the agent message
+// still explains the refusal.
 func deny(msg string) Decision {
 	return Decision{
-		Outcome:     Deny,
-		UserMessage: msg,
+		Outcome:      Deny,
+		UserMessage:  msg,
+		AgentMessage: msg,
 	}
 }
 
@@ -468,36 +483,96 @@ func buildDecision(cfg *config.Config, evidence []Evidence) Decision {
 		strictest = policy.StricterAction(strictest, e.Action)
 	}
 
-	// Build a human-readable message from evidence.
+	// Build a human-readable message from evidence. Several views of one
+	// argument can report the same finding; name each finding once.
 	var parts []string
 	for _, e := range evidence {
-		parts = append(parts, e.Pattern)
+		if !slices.Contains(parts, e.Pattern) {
+			parts = append(parts, e.Pattern)
+		}
 	}
 	summary := strings.Join(parts, ", ")
 
 	// Warn-only findings or enforce=false: allow with advisory message. Audit
 	// mode never releases incomplete typed inspection or the core credential
 	// floor, matching the proxy transports.
-	mustBlock := slices.ContainsFunc(evidence, func(e Evidence) bool { return e.core || e.inspectionIncomplete })
+	mustBlock := slices.ContainsFunc(evidence, evidenceRequiresBlock)
 	if !mustBlock && (strictest == config.ActionWarn || !cfg.EnforceEnabled()) {
 		verb := "warning"
 		if !cfg.EnforceEnabled() {
 			verb = "detected (enforce off)"
 		}
 		return Decision{
-			Outcome:      Allow,
-			Evidence:     evidence,
-			UserMessage:  "pipelock: " + verb + " (" + summary + ")",
-			AgentMessage: "Pipelock detected a potential issue but allowed the action.",
+			Outcome:         Allow,
+			Evidence:        evidence,
+			UserMessage:     "pipelock: " + verb + " (" + summary + ")",
+			AgentMessage:    "Pipelock detected a potential issue but allowed the action.",
+			safeUserMessage: safeDecisionMessage(verb, messageRuleNames(evidence)),
 		}
 	}
 
-	return Decision{
-		Outcome:      Deny,
-		Evidence:     evidence,
-		UserMessage:  "pipelock: blocked (" + summary + ")",
-		AgentMessage: "This action was blocked by pipelock security scanning.",
+	var deciding []Evidence
+	for _, e := range evidence {
+		if evidenceRequiresBlock(e) || (cfg.EnforceEnabled() && e.Action != config.ActionWarn) {
+			deciding = append(deciding, e)
+		}
 	}
+	names := messageRuleNames(deciding)
+	return Decision{
+		Outcome:         Deny,
+		Evidence:        evidence,
+		UserMessage:     "pipelock: blocked (" + summary + ")",
+		AgentMessage:    blockedAgentMessage(names),
+		safeUserMessage: safeDecisionMessage("blocked", names),
+	}
+}
+
+func evidenceRequiresBlock(e Evidence) bool {
+	return e.core || e.inspectionIncomplete
+}
+
+func safeDecisionMessage(verb string, names []string) string {
+	message := "pipelock: " + verb
+	if len(names) > 0 {
+		message += " (" + strings.Join(names, ", ") + ")"
+	}
+	return message
+}
+
+// messageRuleNames projects evidence to safe rule names or scanner labels.
+// DLP, policy, injection and structural evidence carries a fixed pattern or
+// rule name. Every other scanner puts its reason text in Pattern, and that text
+// quotes hostnames, subdomain labels and resolved addresses; the matched value
+// can ride inside it. Those scanners are reported by their fixed label alone,
+// so the agent learns which control refused it, never what it matched.
+func messageRuleNames(evidence []Evidence) []string {
+	var names []string
+	seen := make(map[string]struct{}, len(evidence))
+	for _, e := range evidence {
+		name := e.Scanner
+		switch e.Scanner {
+		case scanner.ScannerDLP, scanner.ScannerCoreDLP, scanner.DecidePolicyLabel,
+			scanner.DecideInjectionLabel, scanner.DecideStructuralLabel:
+			if e.Pattern != "" {
+				name = e.Pattern
+			}
+		}
+		if _, dup := seen[name]; name == "" || dup {
+			continue
+		}
+		seen[name] = struct{}{}
+		names = append(names, name)
+	}
+	return names
+}
+
+// blockedAgentMessage tells the agent which controls decided the block.
+func blockedAgentMessage(rules []string) string {
+	const base = "This action was blocked by pipelock security scanning"
+	if len(rules) == 0 {
+		return base + "."
+	}
+	return base + " (" + strings.Join(rules, ", ") + ")."
 }
 
 // evidenceFromJSONDLP preserves scalar boundaries in synthetic argument joins.

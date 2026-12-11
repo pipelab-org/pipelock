@@ -49,6 +49,16 @@ On `linux/arm64` below Landlock ABI 9, a strict launch reports the missing Unix 
 
 `--strict` requires seccomp and descendant cleanup (the Linux child subreaper) as well as the network namespace; it refuses to start without either. A non-strict launch prints one startup warning when descendant cleanup is degraded: a detached descendant can then outlive the session and hold proxy shutdown open. On `linux/arm64`, the normal non-strict launch can be `partial` because the seccomp filter is not built for that architecture. Do not describe that launch as fully contained.
 
+## Refusals and audit lookup
+
+A refusal of a mediated HTTP request can carry `X-Pipelock-Request-ID` and a block reason. When `logging.output` is `file` or `both`, `logging.file` names a valid audit file, and `logging.include_blocked` is enabled, the refusal also carries `X-Pipelock-Operator` with the event lookup command. Run it with the sandbox config:
+
+```bash
+pipelock explain event <request-id> --config pipelock.yaml
+```
+
+Use a private regular file outside the workspace and other filesystem grants. The path must be canonical, with no symbolic links in the path or hard links to the file. The child checks that path again after it adds its private temp directory and the bridge socket directory, and refuses to start if either grant reaches the file. Move a config-relative audit file out of a granted directory by setting an absolute `logging.file` path. The sandbox writes audit records only to the file, even when `logging.output` is `both`. If there is no file sink or blocked-event logging is disabled, the startup message explains why refusal responses omit `X-Pipelock-Operator`.
+
 ## Workspace renames and hard links
 
 On Landlock ABI 2 or newer, when the kernel reports Landlock erratum 3 (disconnected directory handling) as fixed, the sandbox permits renames and hard links between directories within the writable workspace and explicitly writable directory grants. Landlock rights apply to everything beneath a granted directory, so a read-only grant nested inside a writable directory is already writable and can be reparented like the rest of that directory. Other read-only directories and ungranted directories don't get this permission: renaming or linking into them, or from them into the workspace, stays denied. Writable individual-file grants don't authorize reparenting their containing directory's entries.

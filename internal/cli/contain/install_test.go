@@ -11,8 +11,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"net"
 	"os"
+	"os/exec"
 	"os/user"
 	"path/filepath"
 	"slices"
@@ -523,6 +525,7 @@ func TestRunInstall_SelfPathFallback(t *testing.T) {
 func TestRunInstall_DryRunSucceedsWithoutMutation(t *testing.T) {
 	env, runner, buf := newFakeEnv(t)
 	trustInstallNFTForTest(env)
+	makePreflightReady(t, env)
 	src := filepath.Join(t.TempDir(), "pipelock.yaml")
 	if err := os.WriteFile(src, []byte("mode: balanced\nforward_proxy:\n  enabled: true\n"), 0o600); err != nil {
 		t.Fatalf("write config: %v", err)
@@ -943,6 +946,15 @@ func TestStepPreflightChecksRequiredBinaries(t *testing.T) {
 func preflightReadyEnv(t *testing.T) *installEnv {
 	t.Helper()
 	env, _, _ := newFakeEnv(t)
+	makePreflightReady(t, env)
+	return env
+}
+
+// makePreflightReady gives a fake env the binaries, privileged nft and runnable
+// agent tool that step 1 requires, independent of the test host's PATH. Dry
+// runs execute step 1 too, so dry-run tests need it as well.
+func makePreflightReady(t *testing.T, env *installEnv) {
+	t.Helper()
 	binDir := installContainCommandFixtures(t)
 	env.nftPath = filepath.Join(binDir, "nft")
 	realStat := env.stat
@@ -955,7 +967,6 @@ func preflightReadyEnv(t *testing.T) *installEnv {
 	writeRunnableToolsList(t, env)
 	hideDefaultTools(env)
 	agentIsCurrentUser(t, env)
-	return env
 }
 
 // agentIsCurrentUser maps pipelock-agent to the test process's uid and gid, so
@@ -1015,6 +1026,24 @@ func writeRunnableToolsList(t *testing.T, env *installEnv) string {
 		t.Fatalf("write tools.list: %v", err)
 	}
 	return target
+}
+
+// writePreflightToolsList gives tests that do not exercise tool permissions
+// a runnable entry and stub required commands, without depending on the host
+// PATH or changing the agent identity.
+func writePreflightToolsList(t *testing.T, env *installEnv) {
+	t.Helper()
+	target := env.pipelockBinary
+	env.toolCanExecute = func(path string) bool { return path == target }
+	if err := os.MkdirAll(filepath.Dir(env.toolsListPath), 0o750); err != nil {
+		t.Fatalf("mkdir tools.list parent: %v", err)
+	}
+	if err := os.WriteFile(env.toolsListPath, []byte("custom\t"+target+"\n"), 0o600); err != nil {
+		t.Fatalf("write tools.list: %v", err)
+	}
+	// Stub the required commands (useradd, visudo, setfacl, ...) so the
+	// preflight does not depend on the host PATH either.
+	installContainCommandFixtures(t)
 }
 
 // hideDefaultTools makes every default tool name unresolvable through env.stat,
@@ -2795,6 +2824,7 @@ func TestInstallCmdDryRunSkipsHostPreflightAndPrintsPlan(t *testing.T) {
 	}
 	env, _, out := newFakeEnv(t)
 	trustInstallNFTForTest(env)
+	makePreflightReady(t, env)
 	newContainInstallEnv = func(io.Writer) *installEnv { return env }
 	src := filepath.Join(t.TempDir(), "pipelock.yaml")
 	if err := os.WriteFile(src, []byte("mode: balanced\nforward_proxy:\n  enabled: true\n"), 0o600); err != nil {
@@ -3633,5 +3663,380 @@ func TestStepInstallNFTRules_ReloadRemovesOldBlockAfterUIDChange(t *testing.T) {
 		if !strings.Contains(script, fmt.Sprintf("delete rule inet %s %s handle %d\n", defaultNFTTable, defaultNFTChain, rule.handle)) {
 			t.Fatalf("old-UID rule %q (handle %d) survived the reload:\n%s", rule.line, rule.handle, script)
 		}
+	}
+}
+
+// TestRunInstall_DryRunRefusesMissingPrerequisite reproduces the first-run
+// gap: a dry run used to print the plan and exit 0 on a host without
+// certutil, and the real install then refused at step 1. The dry run now runs
+// the same read-only preflight, and defers a check it cannot read.
+func TestRunInstall_DryRunRefusesMissingPrerequisite(t *testing.T) {
+	src := filepath.Join(t.TempDir(), "pipelock.yaml")
+	if err := os.WriteFile(src, []byte("mode: balanced\nforward_proxy:\n  enabled: true\n"), 0o600); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+
+	t.Run("missing certutil refused", func(t *testing.T) {
+		env, runner, buf := newFakeEnv(t)
+		trustInstallNFTForTest(env)
+		makePreflightReady(t, env)
+		env.platformFamily = platformFamilyDebian
+		env.lookPath = func(name string) (string, error) {
+			if name == "certutil" {
+				return "", exec.ErrNotFound
+			}
+			return exec.LookPath(name)
+		}
+		err := runInstall(context.Background(), env, installOpts{dryRun: true, configSource: src})
+		if err == nil || !strings.Contains(err.Error(), "certutil") {
+			t.Fatalf("dry-run err = %v, want certutil refusal", err)
+		}
+		assertNoServiceOrNFTMutationAfterPreflightFailure(t, runner)
+		if strings.Contains(buf.String(), "planned steps") {
+			t.Fatalf("dry-run printed a plan for a host install would refuse: %q", buf.String())
+		}
+	})
+
+	t.Run("unreadable check deferred", func(t *testing.T) {
+		env, _, buf := newFakeEnv(t)
+		trustInstallNFTForTest(env)
+		makePreflightReady(t, env)
+		env.euid = func() int { return 1000 }
+		realRead := env.readFile
+		env.readFile = func(path string) ([]byte, error) {
+			if path == env.toolsListPath {
+				return nil, &fs.PathError{Op: "open", Path: path, Err: fs.ErrPermission}
+			}
+			return realRead(path)
+		}
+		if err := runInstall(context.Background(), env, installOpts{dryRun: true, configSource: src}); err != nil {
+			t.Fatalf("dry-run err = %v, want deferred permission check", err)
+		}
+		if !strings.Contains(buf.String(), "[DEFERRED] host preflight") || !strings.Contains(buf.String(), "planned steps") {
+			t.Fatalf("dry-run output = %q, want deferred preflight and plan", buf.String())
+		}
+	})
+}
+
+// An unprivileged dry run cannot search pipelock-agent's private home, so it
+// cannot tell a missing tool from one it may not see. It must defer that check
+// to the privileged install, and still refuse when every path was readable.
+func TestRunInstall_DryRunDefersUnreadableAgentToolPaths(t *testing.T) {
+	src := filepath.Join(t.TempDir(), "pipelock.yaml")
+	if err := os.WriteFile(src, []byte("mode: balanced\nforward_proxy:\n  enabled: true\n"), 0o600); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+	// Each case isolates one place the tool check records a permission
+	// error: default-tool discovery (agent home), the pinned target's walk
+	// (a directory outside the agent PATH), and the final stat of the target.
+	// The pinned paths are faked so the cases do not depend on what the host
+	// has under /opt or how /usr/bin/true resolves.
+	type entry struct {
+		info     os.FileInfo
+		statErr  error
+		lstatErr error
+	}
+	denied := func(op, path string) error { return &fs.PathError{Op: op, Path: path, Err: fs.ErrPermission} }
+	dir := fakeFileInfo{mode: os.ModeDir | 0o755}
+	tool := fakeFileInfo{mode: 0o755}
+	type denial struct {
+		prefix string           // stat and lstat refused at or below this path
+		files  map[string]entry // exact faked paths
+	}
+	for _, tc := range []struct {
+		name      string
+		pin       string
+		deny      denial
+		euid      int
+		wantDefer bool
+	}{
+		{name: "agent home unreadable", deny: denial{prefix: "/home/pipelock-agent"}, euid: 1000, wantDefer: true},
+		{name: "pinned tool behind unreadable home", pin: "/home/pipelock-agent/.local/bin/agent-tool", deny: denial{prefix: "/home/pipelock-agent"}, euid: 1000, wantDefer: true},
+		{name: "pinned tool walk denied outside agent PATH", pin: "/fixture-locked/bin/tool", deny: denial{files: map[string]entry{
+			"/fixture-locked": {statErr: denied("stat", "/fixture-locked"), lstatErr: denied("lstat", "/fixture-locked")},
+		}}, euid: 1000, wantDefer: true},
+		{name: "pinned tool final stat denied", pin: "/fixture-tools/tool", deny: denial{files: map[string]entry{
+			"/fixture-tools":      {info: dir},
+			"/fixture-tools/tool": {info: tool, statErr: denied("stat", "/fixture-tools/tool")},
+		}}, euid: 1000, wantDefer: true},
+		{name: "root sees the same denial as the install", deny: denial{prefix: "/home/pipelock-agent"}, euid: 0},
+		{name: "no tool anywhere", euid: 1000},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			env, _, buf := newFakeEnv(t)
+			trustInstallNFTForTest(env)
+			installContainCommandFixtures(t)
+			hideDefaultTools(env)
+			euid := tc.euid
+			env.euid = func() int { return euid }
+			if tc.pin != "" {
+				if err := os.MkdirAll(filepath.Dir(env.toolsListPath), 0o750); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(env.toolsListPath, []byte("custom\t"+tc.pin+"\n"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			under := func(path string) bool {
+				return tc.deny.prefix != "" && (path == tc.deny.prefix || strings.HasPrefix(path, tc.deny.prefix+string(filepath.Separator)))
+			}
+			realStat, realLstat := env.stat, env.lstat
+			env.stat = func(path string) (os.FileInfo, error) {
+				if under(path) {
+					return nil, denied("stat", path)
+				}
+				if e, ok := tc.deny.files[path]; ok {
+					if e.statErr != nil {
+						return nil, e.statErr
+					}
+					return e.info, nil
+				}
+				return realStat(path)
+			}
+			env.lstat = func(path string) (os.FileInfo, error) {
+				if under(path) {
+					return nil, denied("lstat", path)
+				}
+				if e, ok := tc.deny.files[path]; ok {
+					if e.lstatErr != nil {
+						return nil, e.lstatErr
+					}
+					return e.info, nil
+				}
+				return realLstat(path)
+			}
+			err := runInstall(context.Background(), env, installOpts{dryRun: true, configSource: src})
+			if tc.wantDefer {
+				if err != nil {
+					t.Fatalf("dry-run err = %v, want the tool check deferred", err)
+				}
+				if !strings.Contains(buf.String(), "[DEFERRED] host preflight") {
+					t.Fatalf("dry-run output = %q, want a deferred host preflight", buf.String())
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), "no agent tools found") {
+				t.Fatalf("dry-run err = %v, want no agent tools refusal", err)
+			}
+			if strings.Contains(buf.String(), "[DEFERRED] host preflight") {
+				t.Fatalf("refused dry run also printed a deferral: %q", buf.String())
+			}
+		})
+	}
+}
+
+// A non-root caller whose PATH omits /usr/bin cannot find an installed
+// certutil, but sudo's secure_path can. The dry run must accept it there and
+// still refuse a certutil that is missing from both, with the package hint.
+func TestRunInstall_DryRunResolvesCertutilOnPrivilegedPath(t *testing.T) {
+	src := filepath.Join(t.TempDir(), "pipelock.yaml")
+	if err := os.WriteFile(src, []byte("mode: balanced\nforward_proxy:\n  enabled: true\n"), 0o600); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+	for _, tc := range []struct {
+		name      string
+		installed bool
+	}{
+		{name: "installed in /usr/bin", installed: true},
+		{name: "missing everywhere"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			env, _, buf := newFakeEnv(t)
+			trustInstallNFTForTest(env)
+			writePreflightToolsList(t, env)
+			env.euid = func() int { return 1000 }
+			env.platformFamily = platformFamilyDebian
+			env.lookPath = func(name string) (string, error) {
+				if name == "certutil" {
+					return "", &exec.Error{Name: "certutil", Err: exec.ErrNotFound}
+				}
+				return exec.LookPath(name)
+			}
+			installed := tc.installed
+			stubInstallCommandSearch(env, func(name string) (os.FileInfo, error) {
+				if name == "certutil" && !installed {
+					return nil, os.ErrNotExist
+				}
+				return fakeFileInfo{mode: 0o755}, nil
+			})
+			err := runInstall(context.Background(), env, installOpts{dryRun: true, configSource: src})
+			if tc.installed {
+				if err != nil {
+					t.Fatalf("dry-run err = %v, want certutil found on secure_path", err)
+				}
+				if !strings.Contains(buf.String(), "planned steps") {
+					t.Fatalf("dry-run output = %q, want the plan", buf.String())
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), "certutil not found") || !strings.Contains(err.Error(), "libnss3-tools") {
+				t.Fatalf("dry-run err = %v, want the certutil refusal with its package hint", err)
+			}
+		})
+	}
+}
+
+// Deferring one unreadable command must not skip the independent checks
+// after it: a non-root dry run that cannot search useradd still refuses a
+// missing certutil it can check.
+func TestRunInstall_DryRunKeepsCheckingAfterDeferral(t *testing.T) {
+	src := filepath.Join(t.TempDir(), "pipelock.yaml")
+	if err := os.WriteFile(src, []byte("mode: balanced\nforward_proxy:\n  enabled: true\n"), 0o600); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+	env, _, buf := newFakeEnv(t)
+	trustInstallNFTForTest(env)
+	writePreflightToolsList(t, env)
+	t.Setenv("PATH", t.TempDir()) // no useradd
+	env.euid = func() int { return 1000 }
+	env.platformFamily = platformFamilyDebian
+	stubInstallCommandSearch(env, func(name string) (os.FileInfo, error) {
+		if name == "useradd" {
+			return nil, &fs.PathError{Op: "stat", Path: name, Err: fs.ErrPermission}
+		}
+		return fakeFileInfo{mode: 0o755}, nil
+	})
+	env.lookPath = func(name string) (string, error) {
+		if name == "certutil" {
+			return "", exec.ErrNotFound
+		}
+		return exec.LookPath(name)
+	}
+	err := runInstall(context.Background(), env, installOpts{dryRun: true, configSource: src})
+	if err == nil || !strings.Contains(err.Error(), "certutil") {
+		t.Fatalf("dry-run err = %v, want the certutil refusal after deferring useradd", err)
+	}
+	if !strings.Contains(buf.String(), "[DEFERRED] host preflight") || !strings.Contains(buf.String(), "useradd") {
+		t.Fatalf("dry-run output = %q, want useradd deferred first", buf.String())
+	}
+}
+
+// A non-root dry run's PATH can omit sudo's secure_path. A command that is
+// executable on that path is accepted. A command absent from it is refused,
+// which is what the privileged install will do. An unreadable directory stays
+// deferred. A root dry run uses its own PATH and does not accept a command
+// that path cannot see.
+func TestRunInstall_DryRunResolvesCommandsOnPrivilegedPath(t *testing.T) {
+	src := filepath.Join(t.TempDir(), "pipelock.yaml")
+	if err := os.WriteFile(src, []byte("mode: balanced\nforward_proxy:\n  enabled: true\n"), 0o600); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+	for _, tc := range []struct {
+		name      string
+		euid      int
+		stat      func(string) (os.FileInfo, error)
+		wantErr   string
+		wantDefer bool
+	}{
+		{
+			name:    "missing from secure_path",
+			euid:    1000,
+			stat:    func(string) (os.FileInfo, error) { return nil, os.ErrNotExist },
+			wantErr: "not found",
+		},
+		{
+			name: "present on secure_path",
+			euid: 1000,
+			stat: func(string) (os.FileInfo, error) { return fakeFileInfo{mode: 0o755}, nil },
+		},
+		{
+			name: "secure_path unreadable",
+			euid: 1000,
+			stat: func(name string) (os.FileInfo, error) {
+				return nil, &fs.PathError{Op: "stat", Path: name, Err: fs.ErrPermission}
+			},
+			wantDefer: true,
+		},
+		{
+			name:    "root uses its own PATH",
+			euid:    0,
+			stat:    func(string) (os.FileInfo, error) { return fakeFileInfo{mode: 0o755}, nil },
+			wantErr: "not found",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			env, _, buf := newFakeEnv(t)
+			trustInstallNFTForTest(env)
+			writePreflightToolsList(t, env)
+			t.Setenv("PATH", t.TempDir())
+			euid := tc.euid
+			env.euid = func() int { return euid }
+			stubInstallCommandSearch(env, tc.stat)
+			err := runInstall(context.Background(), env, installOpts{dryRun: true, configSource: src})
+			if tc.wantDefer {
+				if err != nil {
+					t.Fatalf("dry-run err = %v, want the unreadable lookup deferred", err)
+				}
+				if !strings.Contains(buf.String(), "[DEFERRED] host preflight") || !strings.Contains(buf.String(), "planned steps") {
+					t.Fatalf("dry-run output = %q, want a deferred preflight and the plan", buf.String())
+				}
+				return
+			}
+			if tc.wantErr == "" {
+				if err != nil {
+					t.Fatalf("dry-run err = %v, want the secure_path command accepted", err)
+				}
+				if strings.Contains(buf.String(), "[DEFERRED] host preflight") {
+					t.Fatalf("accepted command was deferred: %q", buf.String())
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("dry-run err = %v, want %q", err, tc.wantErr)
+			}
+			if strings.Contains(buf.String(), "[DEFERRED] host preflight") || strings.Contains(buf.String(), "planned steps") {
+				t.Fatalf("refused dry run printed a plan: %q", buf.String())
+			}
+		})
+	}
+}
+
+// stubInstallCommandSearch answers stat for the required install commands in
+// sudo's default secure_path and leaves every other path on the previous stat.
+func stubInstallCommandSearch(env *installEnv, fn func(string) (os.FileInfo, error)) {
+	prevStat := env.stat
+	dirs := make(map[string]struct{}, len(installCommandSearchDirs))
+	for _, dir := range installCommandSearchDirs {
+		dirs[dir] = struct{}{}
+	}
+	names := map[string]struct{}{
+		"useradd": {}, "userdel": {}, "systemctl": {}, "visudo": {},
+		"sudo": {}, "setfacl": {}, "find": {}, "chmod": {}, "certutil": {},
+	}
+	env.stat = func(path string) (os.FileInfo, error) {
+		if _, dirOK := dirs[filepath.Dir(path)]; dirOK {
+			if _, nameOK := names[filepath.Base(path)]; nameOK {
+				return fn(filepath.Base(path))
+			}
+		}
+		return prevStat(path)
+	}
+}
+
+// The permission flag belongs to one tool check. After a denied attempt, a
+// readable attempt on the same environment that still finds no tool must
+// report a missing tool, not a permission error.
+func TestPlannedToolsListResetsPermissionDenialBetweenAttempts(t *testing.T) {
+	env, _, _ := newFakeEnv(t)
+	hideDefaultTools(env)
+	home := filepath.Join(string(filepath.Separator), "home", env.agentUserName)
+	deny := true
+	realStat := env.stat
+	env.stat = func(path string) (os.FileInfo, error) {
+		if deny && (path == home || strings.HasPrefix(path, home+string(filepath.Separator))) {
+			return nil, &fs.PathError{Op: "stat", Path: path, Err: fs.ErrPermission}
+		}
+		return realStat(path)
+	}
+	if _, err := plannedToolsList(env); !errors.Is(err, fs.ErrPermission) {
+		t.Fatalf("denied attempt err = %v, want a permission error", err)
+	}
+	deny = false
+	_, err := plannedToolsList(env)
+	if err == nil || !strings.Contains(err.Error(), "no agent tools found") {
+		t.Fatalf("readable attempt err = %v, want no agent tools found", err)
+	}
+	if errors.Is(err, fs.ErrPermission) {
+		t.Fatalf("readable attempt kept the earlier permission classification: %v", err)
 	}
 }

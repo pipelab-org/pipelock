@@ -959,3 +959,36 @@ func TestScoreMCPProtection_RedactedParseErrorsAreNotClean(t *testing.T) {
 		t.Fatalf("unreadable config scored as clean: score=%d grade=%s detail=%q", section.Score, section.Grade, section.Detail)
 	}
 }
+
+// verify-install now labels a control the config leaves off as inactive instead
+// of failed. The assessment must not read better for that relabel: the control
+// still scores as unverified and still produces a finding.
+func TestVerifyInstallInactiveStillScoredAndReported(t *testing.T) {
+	report := &diag.VerifyReport{
+		Checks: []diag.VerifyReportCheck{
+			{Name: "config_valid", Category: verifyCatScanning, Status: verifyStatusPass},
+			{Name: "browser_shield", Category: verifyCatScanning, Status: verifyStatusInactive, Detail: "off by config: browser_shield is disabled"},
+			{Name: "no_direct_http", Category: verifyCatContainment, Status: verifyStatusNA},
+		},
+	}
+
+	s := scoreDeploymentVerification(report)
+	if s.Applicable != 2 || s.Score != 50 {
+		t.Errorf("inactive control must stay applicable and unpassed: Applicable=%d Score=%d, want 2 and 50", s.Applicable, s.Score)
+	}
+
+	findings := generateFindings(AssessSources{VerifyInstall: report})
+	if len(findings) != 1 {
+		t.Fatalf("findings = %d, want 1 for the inactive control", len(findings))
+	}
+	f := findings[0]
+	if f.ID != "find-verify-browser_shield" || f.Severity != assessSevHigh {
+		t.Errorf("finding = %q severity %q, want find-verify-browser_shield high", f.ID, f.Severity)
+	}
+	if !strings.Contains(f.Title, "inactive") || strings.Contains(f.Title, "failed") {
+		t.Errorf("title %q should say inactive, not failed", f.Title)
+	}
+	if !strings.Contains(string(f.Evidence), `"status":"inactive"`) {
+		t.Errorf("evidence %s should carry the real status", f.Evidence)
+	}
+}

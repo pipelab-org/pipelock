@@ -15,6 +15,7 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/decide"
 	"github.com/luckyPipewrench/pipelock/internal/httpstream"
 	"github.com/luckyPipewrench/pipelock/internal/receipt"
+	"github.com/luckyPipewrench/pipelock/internal/receiptcontent"
 )
 
 // mcpListenerDenialWriter is the listener admission adapter. The handler selects
@@ -37,6 +38,16 @@ type mcpListenerDenialWriter struct {
 	// notification marks a parsed POST notification. A clean one is refused
 	// with 202 and no body, so block_all gives a caught one the same answer.
 	notification bool
+}
+
+// newListenerDenialWriter builds the writer for one listener request. It mints
+// the request's ID here, before any admission check can refuse, so every
+// refusal of this request is answered with, and audited under, the same ID.
+// If the ID cannot be minted the request goes uncorrelated; the refusal is
+// unchanged. A caller-supplied value is never used.
+func newListenerDenialWriter(w http.ResponseWriter, opts MCPProxyOpts, descriptor *mcpDenialAudit) *mcpListenerDenialWriter {
+	opts.requestID = receiptcontent.NewRequestID()
+	return &mcpListenerDenialWriter{ResponseWriter: w, opts: opts, descriptor: descriptor}
 }
 
 type listenerReplyOwner uint8
@@ -281,7 +292,23 @@ func (w *mcpListenerDenialWriter) writeHeader(status int, buffered []byte) {
 			}
 		}
 	}
+	if !w.uniform {
+		w.setRequestCorrelation(d)
+	}
 	_ = finishMCPDenial(d, mcpDeniedDelivery(func([]byte) error { w.wireHeader(status); return nil }))
+}
+
+// setRequestCorrelation answers a refusal with the request ID its audit record
+// carries. It also provides the lookup command when that record is appended
+// to a JSON file explain event can open. Uniform refusals never reach here.
+func (w *mcpListenerDenialWriter) setRequestCorrelation(d *mcpDenial) {
+	if !d.decision.logger.RecordsBlocked() {
+		return
+	}
+	blockreason.SetRequestCorrelation(w.Header(), d.decision.scope.requestID)
+	if !d.decision.logger.RecordsBlockedJSON() {
+		w.Header().Del(blockreason.HeaderOperator)
+	}
 }
 
 func (w *mcpListenerDenialWriter) Write(p []byte) (int, error) {

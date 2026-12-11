@@ -345,7 +345,8 @@ pipelock run --config pipelock.yaml --mcp-listen 127.0.0.1:8889 --mcp-upstream h
 Unprivileged process containment uses OS-native primitives. Linux uses Landlock and network namespaces; `linux/amd64` also applies seccomp. Other Linux builds label the launch partial while the network namespace is active, and `--strict` refuses them. macOS uses `sandbox-exec` profiles. In containers, `--best-effort` keeps Landlock and, on `linux/amd64`, seccomp when namespace creation is restricted. Its expiry bounds admission only: it never stops a child already running, and each later launch must be re-authorized. A launch without the namespace is labelled advisory-override regardless of architecture, because the missing namespace is the more serious gap: network scanning then uses proxy-based routing and may be bypassed by direct egress.
 
 ```bash
-pipelock sandbox --config pipelock.yaml -- python agent.py
+# Keep the config and its default audit log outside the sandbox workspace.
+pipelock sandbox --config ../pipelock.yaml -- python agent.py
 pipelock sandbox --best-effort \
   --best-effort-reason "container user namespaces disabled" \
   --best-effort-expiry 30m -- python agent.py
@@ -355,9 +356,14 @@ pipelock mcp proxy --sandbox --config pipelock.yaml -- npx server
 Host containment goes further on Linux:
 
 ```bash
-pipelock contain install
-pipelock contain verify
-pipelock contain run -- claude-code
+# Needs root, certutil (libnss3-tools on Debian/Ubuntu), and an agent CLI
+# such as claude already installed in /usr/local/bin.
+# Use a config under your home so install can migrate its audit and receipt paths.
+config_file="$HOME/.config/pipelock/pipelock.yaml"
+pipelock init --output "$config_file"
+sudo "$(command -v pipelock)" contain install --config "$config_file"
+sudo /usr/local/bin/pipelock contain verify
+sudo /usr/local/bin/pipelock contain run -- claude
 ```
 
 `pipelock contain` (`install`, `run`, `verify`, `doctor`, `rollback`, `add-tool`, workspace grants, `ca-refresh`, `reload-nft-rules`, and more) manages a 3-UID operator / proxy / agent model: the agent runs in a private network namespace with no route off-host, reaching only the Pipelock proxy through a doorway socket, with nftables owner-match rules as the fallback backstop, plus systemd service setup, wrapper commands, workspace ACLs, CA refresh, and posture evidence. See [`docs/contain-cli.md`](docs/contain-cli.md).

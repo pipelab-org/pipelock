@@ -1199,6 +1199,31 @@ func TestInterceptTunnel_AuthorityMismatch(t *testing.T) {
 	}
 }
 
+func TestInterceptRefusalRespectsEventLookupSetting(t *testing.T) {
+	_, _, cfg, sc, logger, m := testInterceptSetup(t)
+	for _, enabled := range []bool{false, true} {
+		t.Run(strconv.FormatBool(enabled), func(t *testing.T) {
+			p, err := New(cfg, logger, sc, m, WithEventLookupHints(enabled))
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(p.Close)
+			rec := httptest.NewRecorder()
+			req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "https://other.fixture.example/", nil)
+			newInterceptHandler(&InterceptContext{
+				TargetHost: "fixture.example", TargetPort: "443",
+				Config: p.cfgPtr.Load(), Proxy: p, Logger: logger, Scanner: sc, Metrics: m, RequestID: "req-1",
+			}, nil).ServeHTTP(rec, req)
+			if rec.Code != http.StatusForbidden || rec.Header().Get(blockreason.HeaderRequestID) != "req-1" {
+				t.Fatalf("expected a refusal with a request ID, got status %d", rec.Code)
+			}
+			if got := rec.Header().Get(blockreason.HeaderOperator) != ""; got != enabled {
+				t.Errorf("lookup header present = %v, want %v", got, enabled)
+			}
+		})
+	}
+}
+
 // TestInterceptTunnel_MediaPolicyStripsJPEGMetadata proves the TLS
 // intercept path runs media policy on forwarded responses: a JPEG with
 // an APP1 payload comes back with the EXIF segment elided byte-level.

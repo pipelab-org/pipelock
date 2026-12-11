@@ -12,6 +12,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
@@ -269,7 +270,7 @@ type capacitySink struct {
 func attachCapacityEvidence(t *testing.T, proxy *Proxy) capacitySink {
 	t.Helper()
 	logs := &bytes.Buffer{}
-	logger, err := audit.NewWithStream("json", "stdout", "", true, true, logs)
+	logger, err := audit.NewWithStream("json", "both", filepath.Join(t.TempDir(), "audit.jsonl"), true, true, logs)
 	if err != nil {
 		t.Fatal(err)
 	}

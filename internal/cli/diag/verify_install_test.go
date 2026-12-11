@@ -204,21 +204,31 @@ mcp_input_scanning:
 		t.Error("weak config should not report scanning=verified")
 	}
 
-	// Verify specific disabled checks failed.
+	// A core control the config turned off is a failure. An opt-in control the
+	// config leaves off is inactive, not failed.
 	failedNames := make(map[string]bool)
+	inactiveNames := make(map[string]bool)
 	for _, c := range report.Checks {
-		if c.Status == verifyStatusFail {
+		switch c.Status {
+		case verifyStatusFail:
 			failedNames[c.Name] = true
+		case verifyStatusInactive:
+			inactiveNames[c.Name] = true
 		}
 	}
 	for _, name := range []string{
-		"forward_blocked", "scanning_websocket",
-		"scanning_dlp", "scanning_injection",
-		"scanning_policy", "browser_shield", "file_sentry",
-		"mcp_binary_integrity_smoke", "mcp_tool_provenance_smoke",
+		"forward_blocked", "scanning_dlp", "scanning_injection", "scanning_policy",
 	} {
 		if !failedNames[name] {
 			t.Errorf("expected %q to fail with weak config", name)
+		}
+	}
+	for _, name := range []string{
+		"scanning_websocket", "browser_shield", "file_sentry",
+		"mcp_binary_integrity_smoke", "mcp_tool_provenance_smoke",
+	} {
+		if failedNames[name] || !inactiveNames[name] {
+			t.Errorf("expected %q to be inactive, not failed, with weak config", name)
 		}
 	}
 }
@@ -633,11 +643,11 @@ func TestCheckScanningWebSocket_Disabled(t *testing.T) {
 	env := testScanEnv(t)
 	env.Cfg.WebSocketProxy.Enabled = false
 	r := checkScanningWebSocket(env)
-	if r.Status != verifyStatusFail {
-		t.Errorf("expected fail for disabled websocket proxy, got %s: %s", r.Status, r.Detail)
+	if r.Status != verifyStatusInactive {
+		t.Errorf("expected inactive for disabled websocket proxy, got %s: %s", r.Status, r.Detail)
 	}
-	if !strings.Contains(r.Detail, "disabled") {
-		t.Errorf("expected 'disabled' in detail, got: %s", r.Detail)
+	if !strings.Contains(r.Detail, "off by config") || !strings.Contains(r.Detail, "websocket_proxy.enabled") {
+		t.Errorf("expected the detail to say it is off by config and how to enable it, got: %s", r.Detail)
 	}
 }
 
@@ -702,8 +712,8 @@ func TestCheckBrowserShield_Disabled(t *testing.T) {
 	env := testScanEnv(t)
 	env.Cfg.BrowserShield.Enabled = false
 	r := checkBrowserShield(env)
-	if r.Status != verifyStatusFail {
-		t.Errorf("expected fail for disabled Browser Shield, got %s: %s", r.Status, r.Detail)
+	if r.Status != verifyStatusInactive {
+		t.Errorf("expected inactive for disabled Browser Shield, got %s: %s", r.Status, r.Detail)
 	}
 }
 
@@ -722,8 +732,8 @@ func TestCheckFileSentry_Disabled(t *testing.T) {
 	env := testScanEnv(t)
 	env.Cfg.FileSentry.Enabled = false
 	r := checkFileSentry(env)
-	if r.Status != verifyStatusFail {
-		t.Errorf("expected fail for disabled file_sentry, got %s: %s", r.Status, r.Detail)
+	if r.Status != verifyStatusInactive {
+		t.Errorf("expected inactive for disabled file_sentry, got %s: %s", r.Status, r.Detail)
 	}
 }
 
@@ -732,8 +742,8 @@ func TestCheckFileSentry_ScanContentDisabled(t *testing.T) {
 	disabled := false
 	env.Cfg.FileSentry.ScanContent = &disabled
 	r := checkFileSentry(env)
-	if r.Status != verifyStatusFail {
-		t.Errorf("expected fail for disabled file_sentry.scan_content, got %s: %s", r.Status, r.Detail)
+	if r.Status != verifyStatusInactive {
+		t.Errorf("expected inactive for disabled file_sentry.scan_content, got %s: %s", r.Status, r.Detail)
 	}
 }
 
@@ -752,8 +762,8 @@ func TestCheckMCPBinaryIntegrity_Disabled(t *testing.T) {
 	env := testScanEnv(t)
 	env.Cfg.MCPBinaryIntegrity.Enabled = false
 	r := checkMCPBinaryIntegrity(env)
-	if r.Status != verifyStatusFail {
-		t.Errorf("expected fail for disabled MCP binary integrity, got %s: %s", r.Status, r.Detail)
+	if r.Status != verifyStatusInactive {
+		t.Errorf("expected inactive for disabled MCP binary integrity, got %s: %s", r.Status, r.Detail)
 	}
 }
 
@@ -858,8 +868,8 @@ func TestCheckMCPToolProvenance_Disabled(t *testing.T) {
 	env := testScanEnv(t)
 	env.Cfg.MCPToolProvenance.Enabled = false
 	r := checkMCPToolProvenance(env)
-	if r.Status != verifyStatusFail {
-		t.Errorf("expected fail for disabled MCP tool provenance, got %s: %s", r.Status, r.Detail)
+	if r.Status != verifyStatusInactive {
+		t.Errorf("expected inactive for disabled MCP tool provenance, got %s: %s", r.Status, r.Detail)
 	}
 }
 

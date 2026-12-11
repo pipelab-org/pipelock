@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/luckyPipewrench/pipelock/internal/cli/audit"
+	"github.com/luckyPipewrench/pipelock/internal/cli/diag"
 	"github.com/luckyPipewrench/pipelock/internal/discover"
 	"github.com/luckyPipewrench/pipelock/internal/report/compliance"
 )
@@ -146,6 +147,27 @@ func TestRenderAssessmentHTML(t *testing.T) {
 	// Must NOT contain "Informational only" (that's summary-only).
 	if strings.Contains(html, "Informational only") {
 		t.Error("full assessment should not contain 'Informational only'")
+	}
+}
+
+func TestRenderAssessmentHTMLLabelsUnverifiedChecks(t *testing.T) {
+	a := minimalAssessment(assessGradeC, 75)
+	a.Sources.VerifyInstall = &diag.VerifyReport{
+		Summary: diag.VerifyReportSummary{Inactive: 1, Unknown: 1, NotApplicable: 1},
+		Checks: []diag.VerifyReportCheck{
+			{Name: "optional control", Status: verifyStatusInactive},
+			{Name: "inconclusive probe", Status: "unknown"},
+			{Name: "inapplicable probe", Status: verifyStatusNA},
+		},
+	}
+	var buf bytes.Buffer
+	if err := renderAssessmentHTML(&buf, a); err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"1 inactive", "1 unknown", ">INACTIVE</span>", ">UNKNOWN</span>", ">N/A</span>"} {
+		if !strings.Contains(buf.String(), want) {
+			t.Errorf("deployment verification HTML missing %q", want)
+		}
 	}
 }
 

@@ -43,7 +43,7 @@ func TestBlockReasonRequestIDRequiredReceiptFailures(t *testing.T) {
 				sc := scanner.MustNew(cfg)
 				t.Cleanup(sc.Close)
 				rph := newReceiptProxyHelper(t)
-				p, err := New(cfg, audit.NewNop(), sc, metrics.New(), WithReceiptEmitter(rph.emitter))
+				p, err := New(cfg, audit.NewNop(), sc, metrics.New(), WithReceiptEmitter(rph.emitter), WithEventLookupHints(true))
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -89,6 +89,7 @@ func TestBlockReasonRequestIDRequiredReceiptFailures(t *testing.T) {
 						t.Fatal(err)
 					}
 					rp := NewReverseProxy(upstream, p.ConfigPtr(), p.ScannerPtr(), p.logger, p.metrics, p.ks, nil, nil)
+					rp.SetOwnerProxy(p)
 					rp.SetReceiptEmitter(&p.receiptEmitterPtr)
 					rp.proxy.Transport = noEgress
 					rp.ServeHTTP(w, req)

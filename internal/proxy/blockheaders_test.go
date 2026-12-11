@@ -6,9 +6,11 @@ package proxy
 import (
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"strings"
 	"testing"
 
+	"github.com/luckyPipewrench/pipelock/internal/audit"
 	"github.com/luckyPipewrench/pipelock/internal/blockreason"
 	"github.com/luckyPipewrench/pipelock/internal/scanner"
 )
@@ -216,5 +218,169 @@ func TestWriteBlockedError_SetsHeadersBeforeStatus(t *testing.T) {
 	// Body still carries the human-readable message; headers are additive.
 	if w.Body.String() == "" {
 		t.Errorf("body empty; expected human-readable block message")
+	}
+}
+
+// The stripper sits in front of the proxy handler, which hijacks CONNECT
+// tunnels and flushes streams through type assertions on the writer.
+func TestLookupHintStripperKeepsHijackAndFlush(t *testing.T) {
+	var (
+		_ http.Hijacker = (*lookupHintFlushHijacker)(nil)
+		_ http.Flusher  = (*lookupHintFlushHijacker)(nil)
+	)
+	p := &Proxy{omitEventLookupHints: true}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w = p.eventLookupWriter(w)
+		w.Header().Set(blockreason.HeaderOperator, "pipelock explain event req-1")
+		w.Header().Set(blockreason.HeaderRequestID, "req-1")
+		hijacker, ok := w.(http.Hijacker)
+		if !ok {
+			http.Error(w, "writer cannot hijack", http.StatusInternalServerError)
+			return
+		}
+		conn, buf, err := hijacker.Hijack()
+		if err != nil {
+			return
+		}
+		defer func() { _ = conn.Close() }()
+		_, _ = buf.WriteString("HTTP/1.1 200 OK\r\nX-Hijacked: yes\r\nContent-Length: 0\r\n\r\n")
+		_ = buf.Flush()
+	}))
+	t.Cleanup(srv.Close)
+
+	req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, srv.URL, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.Header.Get("X-Hijacked") != "yes" {
+		t.Errorf("hijack did not pass through: status %d, headers %v", resp.StatusCode, resp.Header)
+	}
+}
+
+func TestLookupHintStripperRemovesOperatorOnEveryWritePath(t *testing.T) {
+	tests := []struct {
+		name  string
+		write func(http.ResponseWriter)
+	}{
+		{"write header", func(w http.ResponseWriter) { w.WriteHeader(http.StatusForbidden) }},
+		{"implicit header on write", func(w http.ResponseWriter) { _, _ = w.Write([]byte("blocked")) }},
+		{"flush", func(w http.ResponseWriter) { w.(http.Flusher).Flush() }},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			rec := httptest.NewRecorder()
+			p := &Proxy{omitEventLookupHints: true}
+			http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w = p.eventLookupWriter(w)
+				w.Header().Set(blockreason.HeaderOperator, "pipelock explain event req-1")
+				w.Header().Set(blockreason.HeaderRequestID, "req-1")
+				tc.write(w)
+			}).ServeHTTP(rec, httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/", nil))
+			if got := rec.Result().Header.Get(blockreason.HeaderOperator); got != "" {
+				t.Errorf("operator header survived: %q", got)
+			}
+			if rec.Result().Header.Get(blockreason.HeaderRequestID) != "req-1" {
+				t.Error("the request ID header must be kept")
+			}
+		})
+	}
+}
+
+// TestEventLookupHintFollowsAuditLogger pins the default for the main
+// proxy listener: a refusal offers the explain command only when blocked
+// events are appended to a JSON file. JSON on stdout is not that file.
+func TestEventLookupHintFollowsAuditLogger(t *testing.T) {
+	newLogger := func(t *testing.T, format, output string, includeBlocked bool) *audit.Logger {
+		t.Helper()
+		var stream strings.Builder
+		filePath := ""
+		if output == "file" || output == "both" {
+			filePath = filepath.Join(t.TempDir(), "audit.jsonl")
+		}
+		logger, err := audit.NewWithStream(format, output, filePath, false, includeBlocked, &stream)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(logger.Close)
+		return logger
+	}
+	for _, tc := range []struct {
+		name     string
+		logger   func(t *testing.T) *audit.Logger
+		override *bool
+		want     bool
+	}{
+		{name: "no-op logger", logger: func(*testing.T) *audit.Logger { return audit.NewNop() }},
+		{name: "text console", logger: func(t *testing.T) *audit.Logger { return newLogger(t, "text", "stdout", true) }},
+		{name: "json console", logger: func(t *testing.T) *audit.Logger { return newLogger(t, "json", "stdout", true) }},
+		{name: "blocked events off", logger: func(t *testing.T) *audit.Logger { return newLogger(t, "json", "file", false) }},
+		{name: "json file", logger: func(t *testing.T) *audit.Logger { return newLogger(t, "json", "file", true) }, want: true},
+		{name: "text file", logger: func(t *testing.T) *audit.Logger { return newLogger(t, "text", "file", true) }, want: true},
+		{name: "text both", logger: func(t *testing.T) *audit.Logger { return newLogger(t, "text", "both", true) }, want: true},
+		{name: "explicit on", logger: func(*testing.T) *audit.Logger { return audit.NewNop() }, override: ptrBool(true), want: true},
+		{name: "explicit off", logger: func(t *testing.T) *audit.Logger { return newLogger(t, "json", "file", true) }, override: ptrBool(false)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := &Proxy{logger: tc.logger(t)}
+			if tc.override != nil {
+				WithEventLookupHints(*tc.override)(p)
+			}
+			rec := httptest.NewRecorder()
+			w := p.eventLookupWriter(rec)
+			w.Header().Set(blockreason.HeaderOperator, "pipelock explain event req-1")
+			w.Header().Set(blockreason.HeaderRequestID, "req-1")
+			w.WriteHeader(http.StatusForbidden)
+			if got := rec.Header().Get(blockreason.HeaderOperator) != ""; got != tc.want {
+				t.Fatalf("lookup command offered = %v, want %v", got, tc.want)
+			}
+			if rec.Header().Get(blockreason.HeaderRequestID) != "req-1" {
+				t.Fatal("request ID must survive regardless of the lookup command")
+			}
+		})
+	}
+}
+
+// TestLookupHintStripperMirrorsWriterCapabilities pins that the stripper never
+// claims a capability the wrapped writer lacks. CONNECT and WebSocket code
+// type-assert http.Hijacker and answer 500 when it is missing; a wrapper that
+// always claimed it would send them down the hijack-failed path instead.
+func TestLookupHintStripperMirrorsWriterCapabilities(t *testing.T) {
+	recorder := httptest.NewRecorder() // flushes, cannot hijack
+	for _, tc := range []struct {
+		name                string
+		writer              http.ResponseWriter
+		wantFlush, wantJack bool
+	}{
+		{name: "plain", writer: struct{ http.ResponseWriter }{recorder}},
+		{name: "flusher", writer: recorder, wantFlush: true},
+		{name: "hijacker", writer: struct {
+			http.ResponseWriter
+			http.Hijacker
+		}{recorder, nil}, wantJack: true},
+		{name: "both", writer: struct {
+			http.ResponseWriter
+			http.Flusher
+			http.Hijacker
+		}{recorder, recorder, nil}, wantFlush: true, wantJack: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			w := newLookupHintStripper(tc.writer)
+			if _, ok := w.(http.Flusher); ok != tc.wantFlush {
+				t.Errorf("Flusher = %v, want %v", ok, tc.wantFlush)
+			}
+			if _, ok := w.(http.Hijacker); ok != tc.wantJack {
+				t.Errorf("Hijacker = %v, want %v", ok, tc.wantJack)
+			}
+			w.Header().Set(blockreason.HeaderOperator, "pipelock explain event req-1")
+			w.WriteHeader(http.StatusForbidden)
+			if w.Header().Get(blockreason.HeaderOperator) != "" {
+				t.Error("operator command was not stripped")
+			}
+		})
 	}
 }

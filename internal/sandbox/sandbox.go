@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"github.com/luckyPipewrench/pipelock/internal/guard"
@@ -336,6 +337,94 @@ func ResolvePolicyPaths(p Policy) (Policy, error) {
 	}
 	p.DenyReadDirs = resolveExistingPathsBestEffort(p.DenyReadDirs)
 	return p, nil
+}
+
+// ValidatePrivateAuditPath keeps the standalone proxy's audit file outside
+// the directories and exact files readable by the sandboxed process.
+func (p Policy) ValidatePrivateAuditPath(path string) error {
+	resolved, err := ResolvePolicyPaths(p)
+	if err != nil {
+		return err
+	}
+	path, err = filepath.Abs(path)
+	if err != nil {
+		return fmt.Errorf("resolve logging.file: %w", err)
+	}
+	// The log need not exist yet. Require a canonical parent so both
+	// the opened sink and a subsequent event lookup use the same path.
+	parent := filepath.Dir(path)
+	canonicalParent, err := filepath.EvalSymlinks(parent)
+	if err != nil {
+		return fmt.Errorf("resolve logging.file parent: %w", err)
+	}
+	if parent != canonicalParent {
+		return fmt.Errorf("set logging.file to a canonical path outside sandbox filesystem grants")
+	}
+	// Grants may stay relative after resolution; the kernel resolves them
+	// against the working directory, so compare them the same way.
+	covers := func(grant string) bool {
+		if grant == "" {
+			return false
+		}
+		abs, absErr := filepath.Abs(grant)
+		if absErr != nil {
+			return true // cannot place the grant: refuse rather than guess
+		}
+		return pathCovers(abs, path)
+	}
+	sameFile := func(grant string) bool {
+		if grant == "" {
+			return false
+		}
+		abs, absErr := filepath.Abs(grant)
+		return absErr != nil || filepath.Clean(abs) == path
+	}
+	if covers(resolved.Workspace) ||
+		slices.ContainsFunc(resolved.AllowReadDirs, covers) ||
+		slices.ContainsFunc(resolved.AllowRWDirs, covers) ||
+		slices.ContainsFunc(resolved.AllowReadFiles, sameFile) || slices.ContainsFunc(resolved.AllowRWFiles, sameFile) {
+		return fmt.Errorf("set logging.file to a private regular file outside sandbox filesystem grants")
+	}
+	return nil
+}
+
+// EnsurePrivateAuditReach repeats the private-path check for the policy the
+// child is about to enforce and rejects a symlink or a second directory entry.
+// An empty auditFile means this launch is not recording one.
+func (p Policy) EnsurePrivateAuditReach(auditFile string) error {
+	if auditFile == "" {
+		return nil
+	}
+	if err := p.ValidatePrivateAuditPath(auditFile); err != nil {
+		return err
+	}
+	return auditReachLinks(auditFile)
+}
+
+// applyLateFilesystemGrants adds the directories the child grants after the
+// parent has already checked logging.file: the private temp directory and the
+// bridge socket directory. Both can be created, or replaced by a symlink,
+// after that earlier check.
+func applyLateFilesystemGrants(policy Policy, sandboxDir, socketPath, auditFile string) (Policy, error) {
+	if sandboxDir != "" {
+		policy.AllowRWDirs = append(policy.AllowRWDirs, sandboxDir)
+	}
+	if socketPath != "" {
+		if dir := filepath.Dir(socketPath); dir != "" && dir != "." {
+			policy.AllowRWDirs = append(policy.AllowRWDirs, dir)
+		}
+	}
+	resolved, err := ResolvePolicyPaths(policy)
+	if err != nil {
+		return Policy{}, fmt.Errorf("resolve policy: %w", err)
+	}
+	if err := ValidatePolicy(resolved); err != nil {
+		return Policy{}, fmt.Errorf("validate policy: %w", err)
+	}
+	if err := resolved.EnsurePrivateAuditReach(auditFile); err != nil {
+		return Policy{}, err
+	}
+	return resolved, nil
 }
 
 func resolveExistingPaths(paths []string, label string, wantDir bool) ([]string, error) {

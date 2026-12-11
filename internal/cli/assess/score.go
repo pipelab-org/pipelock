@@ -28,9 +28,10 @@ const (
 // Verify status/category constants mirrored from verify_install.go to avoid
 // circular imports with the parent cli package.
 const (
-	verifyStatusPass = "pass"
-	verifyStatusFail = "fail"
-	verifyStatusNA   = "not_applicable"
+	verifyStatusPass     = "pass"
+	verifyStatusFail     = "fail"
+	verifyStatusInactive = "inactive"
+	verifyStatusNA       = "not_applicable"
 
 	verifyCatScanning    = "scanning"
 	verifyCatContainment = "containment"
@@ -622,10 +623,13 @@ func generateFindings(sources AssessSources) []Finding {
 		}
 	}
 
-	// From verify-install: each check with Status=="fail".
+	// From verify-install: each check with Status=="fail", and each control the
+	// config leaves inactive. An inactive control is not a failed check, but the
+	// assessment still scores it as unverified and keeps reporting it, so a
+	// deployment does not look better because verify-install now says so plainly.
 	if sources.VerifyInstall != nil {
 		for _, c := range sources.VerifyInstall.Checks {
-			if c.Status != verifyStatusFail {
+			if c.Status != verifyStatusFail && c.Status != verifyStatusInactive {
 				continue
 			}
 			sev := assessSevHigh
@@ -634,17 +638,23 @@ func generateFindings(sources AssessSources) []Finding {
 			}
 			evidence, _ := json.Marshal(map[string]string{
 				"check":  c.Name,
-				"status": verifyStatusFail,
+				"status": c.Status,
 				"detail": c.Detail,
 			})
+			title := fmt.Sprintf("Verification check %q failed: %s", c.Name, c.Detail)
+			remediation := fmt.Sprintf("Investigate why the %s check failed. Run `pipelock diagnose` for detailed diagnostics.", c.Name)
+			if c.Status == verifyStatusInactive {
+				title = fmt.Sprintf("Verification check %q is inactive in this config: %s", c.Name, c.Detail)
+				remediation = fmt.Sprintf("Enable the control behind the %s check if the deployment needs it; otherwise record that it is intentionally off.", c.Name)
+			}
 			findings = append(findings, Finding{
 				SchemaVersion: assessSchemaVersion,
 				ID:            "find-verify-" + c.Name,
 				Severity:      sev,
 				Category:      c.Category,
 				Source:        sourceVerifyInstall,
-				Title:         fmt.Sprintf("Verification check %q failed: %s", c.Name, c.Detail),
-				Remediation:   fmt.Sprintf("Investigate why the %s check failed. Run `pipelock diagnose` for detailed diagnostics.", c.Name),
+				Title:         title,
+				Remediation:   remediation,
 				Evidence:      evidence,
 			})
 		}
