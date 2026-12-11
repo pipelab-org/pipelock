@@ -36,6 +36,7 @@ const (
 
 	oracleEnvSecretName  = "PIPELOCK_ORACLE_SYNTH_SECRET"
 	oracleCanaryFragment = "CNRY-98765432-ORACLE"
+	oracleForceScanEnv   = "PIPELOCK_RECEIPT_ORACLE_FORCE_SCAN_ENV"
 )
 
 // oracleExhaustive reports whether the full multi-minute oracle sweeps should
@@ -43,6 +44,10 @@ const (
 // default PR suite.
 func oracleExhaustive() bool {
 	return os.Getenv("PIPELOCK_RECEIPT_EXHAUSTIVE") != ""
+}
+
+func oracleScanEnv(scanEnv bool) bool {
+	return scanEnv || os.Getenv(oracleForceScanEnv) != ""
 }
 
 type oracleRunner struct {
@@ -56,7 +61,7 @@ func newOracleScanner(t *testing.T, ruleSet string, scanEnv bool) *scanner.Scann
 	t.Helper()
 	cfg := config.Defaults()
 	cfg.Internal = nil
-	cfg.DLP.ScanEnv = scanEnv
+	cfg.DLP.ScanEnv = oracleScanEnv(scanEnv)
 	switch ruleSet {
 	case oracleRuleDefault:
 	case oracleRuleHealthcare:
@@ -614,7 +619,7 @@ func TestExactOracleCorpusA_ExistingFixtures(t *testing.T) {
 			cases = append(cases, fixtureCase{
 				name:      "bridged-env-secret-around-local",
 				proj:      bridgeProj,
-				expectHit: tc.scanEnv,
+				expectHit: oracleScanEnv(tc.scanEnv),
 			})
 
 			var warmRefTotal, warmCandTotal uint64
@@ -1001,7 +1006,7 @@ func TestExactOracleCorpusB_CapturedHealthcareListenerDenial(t *testing.T) {
 				{name: "warm-rotate-reqid", reqID: "2", target: "read_sample", warm: true},
 				{name: "warm-rotate-target", reqID: "2", target: "read_sample_v2", warm: true},
 				{name: "dirty-split-client", reqID: ghp[:19], target: ghp[19:], expectHit: true},
-				{name: "dirty-split-around-fixed-transport", reqID: envLeft, target: envRight, expectHit: tc.scanEnv},
+				{name: "dirty-split-around-fixed-transport", reqID: envLeft, target: envRight, expectHit: oracleScanEnv(tc.scanEnv)},
 				{name: "clean-after-dirty", reqID: "3", target: "read_sample", warm: true},
 			}
 
@@ -1040,6 +1045,7 @@ func TestExactOracleCorpusD_TenSourceBridgeLeaks(t *testing.T) {
 	if raceEnabled {
 		t.Skip("the exactness oracle runs in the plain test job; the race detector slows it past the shard deadline")
 	}
+	t.Setenv(oracleEnvSecretName, "Dz9qW5rK"+"local"+"T3nP8vH6mQ4s")
 	prod := oracleInitProducer(*oracleNewBridgeProducer().schema)
 	ghp := oracleSynthGHP('D')
 

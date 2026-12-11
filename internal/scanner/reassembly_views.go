@@ -328,8 +328,8 @@ func (s *reassemblyPlan) emptyTerminal(key assembledEmptyKey, remember bool) boo
 	}
 	_, previous := s.emptyTerminalPrev[key]
 	s.emptyMu.RUnlock()
-	if !previous && !remember {
-		return false
+	if !remember {
+		return previous
 	}
 	if len(key.text) > maxDecodeTotalBytes {
 		return false
@@ -341,20 +341,18 @@ func (s *reassemblyPlan) emptyTerminal(key assembledEmptyKey, remember bool) boo
 		return true
 	}
 	_, previous = s.emptyTerminalPrev[key]
-	if previous || remember {
-		if s.emptyTerminals == nil || len(s.emptyTerminals) >= maxDecodeCandidates || len(key.text) > maxDecodeTotalBytes-s.emptyTerminalBytes {
-			s.emptyTerminalPrev, s.emptyTerminals = s.emptyTerminals, s.emptyTerminalPrev
-			clear(s.emptyTerminals)
-			s.emptyTerminalBytes = 0
-		}
-		if s.emptyTerminals == nil {
-			s.emptyTerminals = make(map[assembledEmptyKey]struct{})
-		}
-		// A segment must not retain the larger response it was sliced from.
-		key.text = strings.Clone(key.text)
-		s.emptyTerminals[key] = struct{}{}
-		s.emptyTerminalBytes += len(key.text)
+	if s.emptyTerminals == nil || len(s.emptyTerminals) >= maxDecodeCandidates || len(key.text) > maxDecodeTotalBytes-s.emptyTerminalBytes {
+		s.emptyTerminalPrev, s.emptyTerminals = s.emptyTerminals, s.emptyTerminalPrev
+		clear(s.emptyTerminals)
+		s.emptyTerminalBytes = 0
 	}
+	if s.emptyTerminals == nil {
+		s.emptyTerminals = make(map[assembledEmptyKey]struct{})
+	}
+	// A segment must not retain the larger response it was sliced from.
+	key.text = strings.Clone(key.text)
+	s.emptyTerminals[key] = struct{}{}
+	s.emptyTerminalBytes += len(key.text)
 	return previous
 }
 

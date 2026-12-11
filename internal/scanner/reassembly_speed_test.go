@@ -125,6 +125,9 @@ func TestReassemblyEmptyRetentionBounds(t *testing.T) {
 	if len(p.emptyTerminals) != 1 || len(p.emptyTerminalPrev) != maxDecodeCandidates || !p.emptyTerminal(key, false) || !p.emptyTerminal(existing, false) {
 		t.Fatal("entry limit did not roll over to a new generation")
 	}
+	if len(p.emptyTerminals) != 1 || p.emptyTerminalBytes != len(key.text) {
+		t.Fatal("reading the previous generation changed current retention")
+	}
 	large := assembledEmptyKey{p, strings.Repeat("b", maxDecodeTotalBytes), textDLPAllPatterns, false}
 	p.emptyTerminal(large, true)
 	evicted := assembledEmptyKey{p, string(rune(2)), textDLPAllPatterns, false}

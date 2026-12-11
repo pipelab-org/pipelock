@@ -6,14 +6,40 @@ package scanner
 import (
 	"slices"
 	"strings"
+	"unsafe"
 )
 
 // knownPrefixProbe records where the normal walk cannot prove that the
 // known-prefix walk stays within its completed graph. Each decoder supplies
 // evidence from its own error, truncation or normalization branch.
 type knownPrefixProbe struct {
-	minimum  int
-	possible bool
+	minimum     int
+	possible    bool         // current codec may recover a prefix
+	recovery    decoderClass // codecs that may recover on this step
+	extraHex    bool
+	branched    bool // any step may differ from the ordinary walk
+	unsupported bool // other phases or a filtered parent can change the graph
+	steps       []knownPrefixStep
+}
+
+// Each first-phase parent admits an ordered, contiguous range in the base
+// result. The end offset and recovery flags suffice to replay that range.
+type knownPrefixStep struct {
+	end      uint16
+	recovery decoderClass
+	extraHex bool
+}
+
+const (
+	_                   uint16 = maxDecodeCandidates
+	knownPrefixStepSize        = int(unsafe.Sizeof(knownPrefixStep{}))
+)
+
+func (p *knownPrefixProbe) finishCodec(class decoderClass) {
+	if p != nil && p.possible {
+		p.recovery |= class
+		p.possible = false
+	}
 }
 
 // noteRecovery bounds prefix output by the leading data symbols. Go's
@@ -164,7 +190,7 @@ func decodeOutboundWalk(out []decodedResult, queue []string, start []decodedResu
 			if shortParent && len(d.text) >= opts.probe.minimum {
 				// Removing the short parent could move the child's first
 				// admission to a different path and alter recursive charges.
-				opts.probe.possible = true
+				opts.probe.unsupported = true
 			}
 			if opts.sources != nil {
 				d.source = opts.sources.add(queue[head], d.text, d.encoding)
@@ -196,6 +222,11 @@ func decodeOutboundWalk(out []decodedResult, queue []string, start []decodedResu
 				}
 				return out, false
 			}
+		}
+		if end := len(out); opts.probe != nil && !opts.withHTML && end <= maxDecodeCandidates {
+			opts.probe.steps = append(opts.probe.steps, knownPrefixStep{uint16(end), opts.probe.recovery, opts.probe.extraHex})
+			opts.probe.branched = opts.probe.branched || opts.probe.recovery != 0 || opts.probe.extraHex
+			opts.probe.recovery, opts.probe.extraHex = 0, false
 		}
 	}
 	return out, complete

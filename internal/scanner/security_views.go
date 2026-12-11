@@ -100,7 +100,7 @@ func (s *Scanner) decodedKnownSecretViewsAfter(text string, decodes *decodingMem
 			!decodes.inspectionIncomplete() && !baseRun.knownOnlyBranch {
 			return
 		}
-		for _, decoded := range decodes.decodeKnownSecretRun(value, minimum, base, &knownRun) {
+		for _, decoded := range decodes.decodeKnownSecretRunAfterBase(value, minimum, base, &knownRun, &baseRun) {
 			if decodes.stopRequested() {
 				return
 			}

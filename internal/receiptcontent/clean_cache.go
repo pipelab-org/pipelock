@@ -257,7 +257,7 @@ func lcsDigestMask(a, b []cleanTuplePart) ([]bool, int) {
 	}
 	// Both dimensions are bounded by maxCleanTupleParts.
 	cols := m + 1
-	var dp [(maxCleanTupleParts + 1) * (maxCleanTupleParts + 1)]uint8
+	var dp [(maxCleanTupleParts + 1) * (maxCleanTupleParts + 1)]uint16
 	for i := n - 1; i >= 0; i-- {
 		row := i * cols
 		nextRow := (i + 1) * cols

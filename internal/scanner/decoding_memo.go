@@ -415,13 +415,13 @@ func sharedDecodesFrom(ctx context.Context) *sharedDecodes {
 }
 
 func (s *sharedDecodes) decode(key decodingMemoKey) ([]decodedResult, bool, bool) {
-	result, retained := s.decodeDetailedAfter(key, nil)
+	result, retained := s.decodeDetailedAfter(key, nil, nil)
 	return result.views, result.complete, retained
 }
 
 // decodeDetailedAfter uses a caller's earlier result for the same key in place
 // of recomputing it. Cached result slices remain immutable after publication.
-func (s *sharedDecodes) decodeDetailedAfter(key decodingMemoKey, prior *decodedRun) (memoDecode, bool) {
+func (s *sharedDecodes) decodeDetailedAfter(key decodingMemoKey, prior, base *decodedRun) (memoDecode, bool) {
 	s.mu.Lock()
 	cached, ok := s.store.views[key]
 	s.mu.Unlock()
@@ -432,7 +432,7 @@ func (s *sharedDecodes) decodeDetailedAfter(key decodingMemoKey, prior *decodedR
 	if prior.matches(key) {
 		result = prior.memoDecode
 	} else {
-		result = evaluateDecode(key)
+		result = evaluateDecodeAfterBase(key, base)
 		if s.work != nil {
 			s.work.decodeBytes.Add(uint64(len(key.text)))
 			s.work.decodedViews.Add(uint64(len(result.views)))
@@ -449,17 +449,40 @@ func (s *sharedDecodes) decodeDetailedAfter(key decodingMemoKey, prior *decodedR
 }
 
 func evaluateDecode(key decodingMemoKey) memoDecode {
-	var result memoDecode
-	mode := decodeBudgetMode{inbound: key.inbound, reportWorkLimits: key.reportWorkLimits, knownCredit: key.knownCredit, knownResumed: &result.resumed}
-	probe := knownPrefixProbe{minimum: int(key.knownMinimum)}
+	var resumed bool
+	mode := decodeBudgetMode{inbound: key.inbound, reportWorkLimits: key.reportWorkLimits, knownCredit: key.knownCredit, knownResumed: &resumed}
 	if key.knownMinimum != 0 {
-		mode.knownProbe = &probe
+		result := evaluateProbedDecode(key, mode)
+		result.resumed = resumed
+		return result
 	}
-	result.views, result.complete = decodeEncodingsForScan(key.text, key.includeURL, key.minPrefix, mode, nil)
-	result.knownOnlyBranch = probe.possible || !result.complete || len(result.views) >= maxDecodeCandidates
-	// Borrowers can append without writing into the decoder's backing array.
-	result.views = slices.Clip(result.views)
+	views, complete := decodeEncodingsForScan(key.text, key.includeURL, key.minPrefix, mode, nil)
+	return memoDecode{views: slices.Clip(views), complete: complete, resumed: resumed, knownOnlyBranch: !complete || len(views) >= maxDecodeCandidates}
+}
+
+func evaluateProbedDecode(key decodingMemoKey, mode decodeBudgetMode) memoDecode {
+	var steps [16]knownPrefixStep
+	probe := knownPrefixProbe{minimum: int(key.knownMinimum), steps: steps[:0]}
+	mode.knownProbe = &probe
+	views, complete := decodeEncodingsForScan(key.text, key.includeURL, key.minPrefix, mode, nil)
+	result := memoDecode{
+		views:           slices.Clip(views),
+		complete:        complete,
+		knownOnlyBranch: probe.branched || probe.unsupported || !complete || len(views) >= maxDecodeCandidates,
+	}
+	if probe.branched && !probe.unsupported && complete && len(views) < maxDecodeCandidates {
+		result.knownSteps = slices.Clip(slices.Clone(probe.steps))
+	}
 	return result
+}
+
+func evaluateDecodeAfterBase(key decodingMemoKey, base *decodedRun) memoDecode {
+	if base != nil && base.set && base.key == (decodingMemoKey{text: key.text, includeURL: key.includeURL, knownMinimum: base.key.knownMinimum}) {
+		if result, ok := decodeKnownPrefixDelta(key, *base); ok {
+			return result
+		}
+	}
+	return evaluateDecode(key)
 }
 
 func (s *sharedDecodes) matchDecoded(key decodedMatchKey, memo *decodingMemo) []TextDLPMatch {
@@ -762,6 +785,7 @@ func (s *sharedDecodes) normalize(text string) string {
 type memoDecode struct {
 	views           []decodedResult
 	sources         *keywordDecodeSources
+	knownSteps      []knownPrefixStep
 	complete        bool
 	resumed         bool
 	knownOnlyBranch bool
@@ -828,6 +852,10 @@ func (m *decodingMemo) decodeKnownSecretWithBase(text string, minimum int, base 
 // decodeKnownSecretRun is decodeKnownSecretWithBase that can replay an
 // earlier run of the same key; see decodedRun.
 func (m *decodingMemo) decodeKnownSecretRun(text string, minimum int, base []decodedResult, run *decodedRun) []decodedResult {
+	return m.decodeKnownSecretRunAfterBase(text, minimum, base, run, nil)
+}
+
+func (m *decodingMemo) decodeKnownSecretRunAfterBase(text string, minimum int, base []decodedResult, run, baseRun *decodedRun) []decodedResult {
 	credit := 0
 	// Keyword provenance has its own maxDecodeCandidates node budget. The
 	// prefix continuation does not carry that source graph, so transferring
@@ -835,7 +863,7 @@ func (m *decodingMemo) decodeKnownSecretRun(text string, minimum int, base []dec
 	if m != nil && !m.inbound && !m.incomplete && !m.keywordMode {
 		credit = max(0, maxDecodeCandidates-len(base))
 	}
-	return m.decodeRun(text, true, minimum, credit, run)
+	return m.decodeRunAfterBase(text, true, minimum, credit, run, baseRun)
 }
 
 func (m *decodingMemo) decodeMode(text string, includeURL bool, minPrefix int) []decodedResult {
@@ -882,6 +910,10 @@ func (m *decodingMemo) decodeAgain(text string, run decodedRun) []decodedResult 
 }
 
 func (m *decodingMemo) decodeRun(text string, includeURL bool, minPrefix, credit int, run *decodedRun) []decodedResult {
+	return m.decodeRunAfterBase(text, includeURL, minPrefix, credit, run, nil)
+}
+
+func (m *decodingMemo) decodeRunAfterBase(text string, includeURL bool, minPrefix, credit int, run, base *decodedRun) []decodedResult {
 	// A prior run is consumed once; record replaces it with this call's run.
 	prior := decodedRun{}
 	if run != nil {
@@ -950,7 +982,7 @@ func (m *decodingMemo) decodeRun(text string, includeURL bool, minPrefix, credit
 		key.knownMinimum = m.knownPrefixMinimum
 	}
 	if m.shared != nil {
-		result, retained := m.shared.decodeDetailedAfter(key, &prior)
+		result, retained := m.shared.decodeDetailedAfter(key, &prior, base)
 		run.record(key, result)
 		if !result.complete {
 			m.incomplete = true
@@ -987,9 +1019,9 @@ func (m *decodingMemo) decodeRun(text string, includeURL bool, minPrefix, credit
 	if prior.matches(key) {
 		result = prior.memoDecode
 	} else if m.receiptDecodes != nil {
-		result, _ = m.receiptDecodes.decodeDetailedAfter(key, nil)
+		result, _ = m.receiptDecodes.decodeDetailedAfter(key, nil, base)
 	} else {
-		result = evaluateDecode(key)
+		result = evaluateDecodeAfterBase(key, base)
 	}
 	run.record(key, result)
 	if !result.complete {
@@ -1007,7 +1039,7 @@ func (m *decodingMemo) decodeRun(text string, includeURL bool, minPrefix, credit
 }
 
 func (m *decodingMemo) retainDecode(key decodingMemoKey, decoded []decodedResult, complete bool) {
-	m.retainDecodeResult(key, memoDecode{views: slices.Clip(decoded), complete: complete})
+	m.retainDecodeResult(key, memoDecode{views: slices.Clip(decoded), complete: complete, knownOnlyBranch: key.knownMinimum != 0})
 }
 
 func (m *decodingMemo) retainDecodeResult(key decodingMemoKey, result memoDecode) {
@@ -1020,7 +1052,7 @@ func (m *decodingMemo) retainDecodeResult(key decodingMemoKey, result memoDecode
 		return
 	}
 	remaining := m.generalRetentionRemaining()
-	cost := len(key.text)
+	cost := len(key.text) + len(result.knownSteps)*knownPrefixStepSize
 	if cost > remaining {
 		return
 	}

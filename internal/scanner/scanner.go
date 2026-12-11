@@ -3112,7 +3112,7 @@ func decodeEncodingsByClassProbed(out []decodedResult, s string, minPrefix int, 
 		if probe != nil {
 			// The known-value pass compares tag views before and after DLP
 			// normalization, and tag segments have their own extra roots.
-			probe.possible = true
+			probe.unsupported = true
 		}
 	}
 	out = appendTextEncodingViews(out, s)
@@ -3122,9 +3122,11 @@ func decodeEncodingsByClassProbed(out []decodedResult, s string, minPrefix int, 
 	}
 	if classes&decoderHex != 0 {
 		out = appendHexDecodes(out, s, minPrefix, probe)
+		probe.finishCodec(decoderHex)
 	}
 	if classes&decoderBase64 != 0 {
 		out = appendBase64Decodes(out, s, minPrefix, probe)
+		probe.finishCodec(decoderBase64)
 	}
 	// Preserve the base32 modes and variant order. The class screen only
 	// proves when neither alphabet has enough input for one decoded byte.
@@ -3133,6 +3135,10 @@ func decodeEncodingsByClassProbed(out []decodedResult, s string, minPrefix int, 
 			out = appendKnownBase32Views(out, s, minPrefix)
 		} else {
 			out = appendBase32Views(out, s, probe)
+			probe.finishCodec(decoderBase32)
+			if probe != nil {
+				probe.extraHex = strippedBase32HexMayFit(s, probe.minimum)
+			}
 		}
 	}
 	if decoded := normalize.DecodeJSONUnicodeEscapes(s); decoded != s && decoded != "" {
@@ -3238,14 +3244,24 @@ func appendBase32Views(out []decodedResult, s string, probe *knownPrefixProbe) [
 	if normalized != "" {
 		out = appendBase32AlphabetDecodes(out, normalized, 0, base32Alphabets, probe)
 	}
-	if probe != nil && !probe.possible && len(s)*5/8 >= probe.minimum {
-		// The stripped hex alphabet is the only additional normalization
-		// in the known walk. Its exact input may already have been tried.
-		if hexToken := normalizeFoldedToken(s, encodedTokenBase32Hex); hexToken != normalized && len(hexToken)*5/8 >= probe.minimum {
-			probe.possible = true
+	return out
+}
+
+func strippedBase32HexMayFit(s string, minimum int) bool {
+	if len(s) < rawBase32Hex.EncodedLen(minimum) {
+		return false
+	}
+	table := &foldedEncodedTokenBytes[encodedTokenBase32Hex]
+	kept, data := 0, 0
+	for i := range len(s) {
+		if table[s[i]] {
+			kept++
+			if s[i] != '=' {
+				data++
+			}
 		}
 	}
-	return out
+	return kept != len(s) && kept >= 4 && kept <= maxReassembledTokenLen && data >= rawBase32Hex.EncodedLen(minimum)
 }
 
 // appendKnownBase32Views is the known-prefix base32 pass of
@@ -3691,7 +3707,7 @@ func finishDecodePhases(s string, collected []decodedResult, seen *decodeSeen, o
 	if len(roots) > 0 {
 		if opts.mode.knownProbe != nil {
 			// Entity decoding has separate roots and can expand short views.
-			opts.mode.knownProbe.possible = true
+			opts.mode.knownProbe.unsupported = true
 		}
 		htmlViews, htmlComplete := runDecodeWalk(opts.mode, nil, roots, seen, opts.includeURL, opts.minPrefix, true, nil, opts.sources)
 		collected = append(collected, htmlViews...)
@@ -3785,9 +3801,6 @@ func decodeEncodingsOnceInto(out []decodedResult, s string, includeURL bool, min
 }
 
 func decodeEncodingsOnceProbed(out []decodedResult, s string, includeURL bool, minPrefix int, withHTML bool, probe *knownPrefixProbe) ([]decodedResult, bool) {
-	if probe != nil && probe.possible {
-		probe = nil
-	}
 	out = decodeEncodingsByClassProbed(out, s, minPrefix, decoderClasses(s), probe)
 	complete := true
 	if withHTML && strings.IndexByte(s, '&') >= 0 {
