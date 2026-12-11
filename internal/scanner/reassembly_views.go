@@ -318,41 +318,61 @@ type assembledEmptyKey struct {
 	decoderOnly bool
 }
 
+func emptyTerminalShardIndex(key assembledEmptyKey) uint32 {
+	const (
+		offset32 = 2166136261
+		prime32  = 16777619
+	)
+	h := uint32(offset32)
+	h ^= uint32(key.patterns)
+	h *= prime32
+	if key.decoderOnly {
+		h ^= 1
+		h *= prime32
+	}
+	for i := range len(key.text) {
+		h ^= uint32(key.text[i])
+		h *= prime32
+	}
+	return h & (emptyTerminalShards - 1)
+}
+
 // Only complete inspections that admitted no lane and no nested terminal are
 // reusable without replaying candidates, keyword context or allowance charges.
 func (s *reassemblyPlan) emptyTerminal(key assembledEmptyKey, remember bool) bool {
-	s.emptyMu.RLock()
-	if _, current := s.emptyTerminals[key]; current {
-		s.emptyMu.RUnlock()
+	sh := &s.emptyShards[emptyTerminalShardIndex(key)]
+	sh.mu.RLock()
+	if _, current := sh.cur[key]; current {
+		sh.mu.RUnlock()
 		return true
 	}
-	_, previous := s.emptyTerminalPrev[key]
-	s.emptyMu.RUnlock()
+	_, previous := sh.prev[key]
+	sh.mu.RUnlock()
 	if !remember {
 		return previous
 	}
-	if len(key.text) > maxDecodeTotalBytes {
+	if len(key.text) > emptyTerminalShardBytes {
 		return false
 	}
 
-	s.emptyMu.Lock()
-	defer s.emptyMu.Unlock()
-	if _, found := s.emptyTerminals[key]; found {
+	sh.mu.Lock()
+	defer sh.mu.Unlock()
+	if _, found := sh.cur[key]; found {
 		return true
 	}
-	_, previous = s.emptyTerminalPrev[key]
-	if s.emptyTerminals == nil || len(s.emptyTerminals) >= maxDecodeCandidates || len(key.text) > maxDecodeTotalBytes-s.emptyTerminalBytes {
-		s.emptyTerminalPrev, s.emptyTerminals = s.emptyTerminals, s.emptyTerminalPrev
-		clear(s.emptyTerminals)
-		s.emptyTerminalBytes = 0
+	_, previous = sh.prev[key]
+	if sh.cur == nil || len(sh.cur) >= emptyTerminalShardCap || len(key.text) > emptyTerminalShardBytes-sh.bytes {
+		sh.prev, sh.cur = sh.cur, sh.prev
+		clear(sh.cur)
+		sh.bytes = 0
 	}
-	if s.emptyTerminals == nil {
-		s.emptyTerminals = make(map[assembledEmptyKey]struct{})
+	if sh.cur == nil {
+		sh.cur = make(map[assembledEmptyKey]struct{})
 	}
 	// A segment must not retain the larger response it was sliced from.
 	key.text = strings.Clone(key.text)
-	s.emptyTerminals[key] = struct{}{}
-	s.emptyTerminalBytes += len(key.text)
+	sh.cur[key] = struct{}{}
+	sh.bytes += len(key.text)
 	return previous
 }
 
