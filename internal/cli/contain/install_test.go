@@ -3716,3 +3716,60 @@ func TestRunInstall_DryRunRefusesMissingPrerequisite(t *testing.T) {
 		}
 	})
 }
+
+// An unprivileged dry run cannot search pipelock-agent's private home, so it
+// cannot tell a missing tool from one it may not see. It must defer that check
+// to the privileged install, and still refuse when every path was readable.
+func TestRunInstall_DryRunDefersUnreadableAgentToolPaths(t *testing.T) {
+	src := filepath.Join(t.TempDir(), "pipelock.yaml")
+	if err := os.WriteFile(src, []byte("mode: balanced\nforward_proxy:\n  enabled: true\n"), 0o600); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+	for _, tc := range []struct {
+		name      string
+		denyHome  bool
+		wantDefer bool
+	}{
+		{name: "agent home unreadable", denyHome: true, wantDefer: true},
+		{name: "no tool anywhere", denyHome: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			env, _, buf := newFakeEnv(t)
+			trustInstallNFTForTest(env)
+			installContainCommandFixtures(t)
+			hideDefaultTools(env)
+			if tc.denyHome {
+				home := filepath.Join(string(filepath.Separator), "home", env.agentUserName)
+				deny := func(path string) bool {
+					return path == home || strings.HasPrefix(path, home+string(filepath.Separator))
+				}
+				realStat, realLstat := env.stat, env.lstat
+				env.stat = func(path string) (os.FileInfo, error) {
+					if deny(path) {
+						return nil, &fs.PathError{Op: "stat", Path: path, Err: fs.ErrPermission}
+					}
+					return realStat(path)
+				}
+				env.lstat = func(path string) (os.FileInfo, error) {
+					if deny(path) {
+						return nil, &fs.PathError{Op: "lstat", Path: path, Err: fs.ErrPermission}
+					}
+					return realLstat(path)
+				}
+			}
+			err := runInstall(context.Background(), env, installOpts{dryRun: true, configSource: src})
+			if tc.wantDefer {
+				if err != nil {
+					t.Fatalf("dry-run err = %v, want the tool check deferred", err)
+				}
+				if !strings.Contains(buf.String(), "[DEFERRED] host preflight") {
+					t.Fatalf("dry-run output = %q, want a deferred host preflight", buf.String())
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), "no agent tools found") {
+				t.Fatalf("dry-run err = %v, want no agent tools refusal", err)
+			}
+		})
+	}
+}

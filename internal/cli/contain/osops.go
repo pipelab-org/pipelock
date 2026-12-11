@@ -187,7 +187,11 @@ type installEnv struct {
 	// toolCanExecute overrides agent-context tool eligibility in isolated tests.
 	// Nil uses the full filesystem and identity check in agentCanExecute.
 	toolCanExecute func(string) bool
-	platformFamily string
+	// toolCheckDenied records that the agent-tool check hit a permission
+	// error, so an unprivileged dry run can defer it instead of reporting
+	// that no tool exists.
+	toolCheckDenied bool
+	platformFamily  string
 
 	prevNFTTableDump string
 	// nftTableMutatedByInstall records that this install attempt successfully

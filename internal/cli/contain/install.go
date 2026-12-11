@@ -938,6 +938,7 @@ type toolsListPlan struct {
 // is runnable. Preflight and the write step share it, so a host the write step
 // would refuse is refused before any step mutates it.
 func plannedToolsList(env *installEnv) (toolsListPlan, error) {
+	env.toolCheckDenied = false
 	defaults := resolvableDefaultToolEntries(env)
 	existing, err := readToolsList(env)
 	existed := true
@@ -1065,7 +1066,17 @@ func agentCanExecute(env *installEnv, path string) bool {
 		return false
 	}
 	info, err := env.stat(final)
+	noteToolCheckDenied(env, err)
 	return err == nil && info.Mode().IsRegular() && id.permits(info, 0o1)
+}
+
+// noteToolCheckDenied records a permission error met while checking whether
+// pipelock-agent can run a tool. An unprivileged caller cannot tell a missing
+// tool from one behind a directory it may not search.
+func noteToolCheckDenied(env *installEnv, err error) {
+	if errors.Is(err, fs.ErrPermission) {
+		env.toolCheckDenied = true
+	}
 }
 
 // maxSymlinkHops matches Linux's MAXSYMLINKS for one path resolution.
@@ -1087,6 +1098,7 @@ func agentWalkPath(env *installEnv, id agentIdentity, p string) (string, bool) {
 		// a trailing or doubled slash; the kernel refuses "file/", "file/." and
 		// "file/.." with ENOTDIR, and so must this walk.
 		dirInfo, err := env.stat(cur)
+		noteToolCheckDenied(env, err)
 		if err != nil || !dirInfo.IsDir() || !id.permits(dirInfo, 0o1) {
 			return "", false
 		}
@@ -1100,9 +1112,11 @@ func agentWalkPath(env *installEnv, id agentIdentity, p string) (string, bool) {
 		next := filepath.Join(cur, name)
 		linkInfo, err := env.lstat(next)
 		if err != nil {
+			noteToolCheckDenied(env, err)
 			// No lstat answer: accept only a path stat also finds, as a plain
 			// entry. On a real filesystem both fail together.
 			if _, statErr := env.stat(next); statErr != nil {
+				noteToolCheckDenied(env, statErr)
 				return "", false
 			}
 			cur = next
@@ -1129,8 +1143,13 @@ func agentWalkPath(env *installEnv, id agentIdentity, p string) (string, bool) {
 }
 
 func noAgentToolsError(env *installEnv) error {
-	return fmt.Errorf("no agent tools found: none of %s is executable in pipelock-agent PATH (%s) and %s lists no runnable tool; install one into /usr/local/bin and rerun pipelock contain install",
+	err := fmt.Errorf("no agent tools found: none of %s is executable in pipelock-agent PATH (%s) and %s lists no runnable tool; install one into /usr/local/bin and rerun pipelock contain install",
 		strings.Join(defaultToolNames(), ", "), agentExecPath(env.agentUserName), env.toolsListPath)
+	if env.toolCheckDenied {
+		// Wrapped so an unprivileged dry run defers rather than refuses.
+		return fmt.Errorf("%w (some tool paths could not be read: %w)", err, fs.ErrPermission)
+	}
+	return err
 }
 
 // renderDefaultToolsList emits the v0.2 default allow-list. Format is
@@ -1180,6 +1199,7 @@ func resolveToolInAgentPath(env *installEnv, name string) (string, bool) {
 		}
 		candidate := filepath.Join(dir, name)
 		info, err := env.stat(candidate)
+		noteToolCheckDenied(env, err)
 		if err == nil && !info.IsDir() && info.Mode().Perm()&0o111 != 0 {
 			return candidate, true
 		}
