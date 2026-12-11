@@ -201,3 +201,18 @@ func TestPrintVerifyTable_InactiveIsLabeledNotFailed(t *testing.T) {
 		t.Errorf("colored inactive icon = %q", got)
 	}
 }
+
+// strip and ask also make the decision layer deny on injection evidence, so
+// the probe counts as enforced, not as a failure.
+func TestCheckScanningInjectionAcceptsEnforcingActions(t *testing.T) {
+	for _, action := range []string{config.ActionBlock, config.ActionStrip, config.ActionAsk} {
+		t.Run(action, func(t *testing.T) {
+			r := checkScanningInjection(testScanEnvWith(t, func(c *config.Config) {
+				c.ResponseScanning.Action = action
+			}))
+			if r.Status != verifyStatusPass {
+				t.Fatalf("response_scanning.action %s: status = %s (%s), want pass", action, r.Status, r.Detail)
+			}
+		})
+	}
+}

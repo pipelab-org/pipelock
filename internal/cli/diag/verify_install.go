@@ -598,7 +598,9 @@ func checkScanningInjection(env *VerifyEnv) VerifyResult {
 		}
 	}
 	for _, e := range decision.Evidence {
-		if decision.Outcome == decide.Deny && e.Scanner == scanner.DecideInjectionLabel && e.Action == config.ActionBlock {
+		// Any non-warn injection action (block, strip, ask) decides a hook
+		// denial, matching how the decision layer selects deciding evidence.
+		if decision.Outcome == decide.Deny && e.Scanner == scanner.DecideInjectionLabel && e.Action != config.ActionWarn {
 			return VerifyResult{
 				Status:   verifyStatusPass,
 				Detail:   "Injection relay detected and blocked",
