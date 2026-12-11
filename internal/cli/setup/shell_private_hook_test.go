@@ -38,6 +38,10 @@ func TestHookShellPrivateLiterals(t *testing.T) {
 		// reasonAbsent must not appear. A private literal that carries a
 		// credential must be refused by DLP, not by the core SSRF floor.
 		reasonAbsent string
+		// cursorLabel replaces reasonContains for Cursor. Cursor messages
+		// name the deciding control and omit the destination, so the
+		// destination in reasonContains must be absent there.
+		cursorLabel string
 	}{
 		{name: "loopback", command: "curl http://127.0.0.1:8080/health"},
 		{name: "localhost", command: "curl http://localhost:3000/"},
@@ -52,12 +56,12 @@ func TestHookShellPrivateLiterals(t *testing.T) {
 		{name: "local proxy", command: "curl -x http://127.0.0.1:3128 https://api.vendor.example/"},
 		{name: "resolve to loopback", command: "curl --resolve api.vendor.example:443:127.0.0.1 https://api.vendor.example/"},
 		{name: "corporate proxy host", command: "curl -x proxy.corp.example:3128 https://api.vendor.example/"},
-		{name: "metadata as proxy", command: "curl -x 169.254.169.254:3128 https://api.vendor.example/", deny: true, reasonContains: "169.254.169.254"},
-		{name: "resolve to metadata", command: "curl --resolve api.vendor.example:80:169.254.169.254 http://api.vendor.example/latest/", deny: true, reasonContains: "169.254.169.254"},
-		{name: "metadata", command: "curl http://169.254.169.254/latest/meta-data/", deny: true, reasonContains: "169.254.169.254"},
-		{name: "alibaba metadata", command: "curl http://100.100.100.200/latest/meta-data/", deny: true, reasonContains: "100.100.100.200"},
-		{name: "metadata ipv6", command: "curl http://[fd00:ec2::254]/", deny: true, reasonContains: "fd00:ec2::254"},
-		{name: "link local", command: "curl http://169.254.10.10/", deny: true, reasonContains: "169.254.10.10"},
+		{name: "metadata as proxy", command: "curl -x 169.254.169.254:3128 https://api.vendor.example/", deny: true, reasonContains: "169.254.169.254", cursorLabel: "ssrf_metadata"},
+		{name: "resolve to metadata", command: "curl --resolve api.vendor.example:80:169.254.169.254 http://api.vendor.example/latest/", deny: true, reasonContains: "169.254.169.254", cursorLabel: "ssrf_metadata"},
+		{name: "metadata", command: "curl http://169.254.169.254/latest/meta-data/", deny: true, reasonContains: "169.254.169.254", cursorLabel: "ssrf_metadata"},
+		{name: "alibaba metadata", command: "curl http://100.100.100.200/latest/meta-data/", deny: true, reasonContains: "100.100.100.200", cursorLabel: "ssrf_metadata"},
+		{name: "metadata ipv6", command: "curl http://[fd00:ec2::254]/", deny: true, reasonContains: "fd00:ec2::254", cursorLabel: "ssrf_metadata"},
+		{name: "link local", command: "curl http://169.254.10.10/", deny: true, reasonContains: "169.254.10.10", cursorLabel: "ssrf"},
 		{
 			name:           "loopback credential query",
 			command:        "curl http://127.0.0.1:8080/health?x=" + key,
@@ -93,8 +97,15 @@ func TestHookShellPrivateLiterals(t *testing.T) {
 					if denied := perm == decisionDeny; denied != row.deny {
 						t.Fatalf("permission %q reason %q, deny=%v", perm, reason, row.deny)
 					}
-					if row.reasonContains != "" && !strings.Contains(reason, row.reasonContains) {
-						t.Fatalf("reason %q, want substring %q", reason, row.reasonContains)
+					want := row.reasonContains
+					if h.name == "cursor" && row.cursorLabel != "" {
+						want = row.cursorLabel
+						if strings.Contains(reason, row.reasonContains) {
+							t.Fatalf("cursor reason %q names the destination %q", reason, row.reasonContains)
+						}
+					}
+					if want != "" && !strings.Contains(reason, want) {
+						t.Fatalf("reason %q, want substring %q", reason, want)
 					}
 					if row.reasonAbsent != "" && strings.Contains(reason, row.reasonAbsent) {
 						t.Fatalf("reason %q contains %q", reason, row.reasonAbsent)
