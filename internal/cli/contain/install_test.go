@@ -1028,6 +1028,26 @@ func writeRunnableToolsList(t *testing.T, env *installEnv) string {
 	return target
 }
 
+// writeSystemToolsList lists a world-executable system binary as the agent
+// tool, so install and dry-run preflight find a runnable tool on hosts with no
+// agent CLI installed, without remapping the agent identity a test configures.
+func writeSystemToolsList(t *testing.T, env *installEnv) {
+	t.Helper()
+	target, err := exec.LookPath("true")
+	if err != nil {
+		t.Skipf("no true binary on PATH: %v", err)
+	}
+	if target, err = filepath.EvalSymlinks(target); err != nil {
+		t.Fatalf("resolve true: %v", err)
+	}
+	if err := os.MkdirAll(filepath.Dir(env.toolsListPath), 0o750); err != nil {
+		t.Fatalf("mkdir tools.list parent: %v", err)
+	}
+	if err := os.WriteFile(env.toolsListPath, []byte("custom\t"+target+"\n"), 0o600); err != nil {
+		t.Fatalf("write tools.list: %v", err)
+	}
+}
+
 // hideDefaultTools makes every default tool name unresolvable through env.stat,
 // so a test does not depend on which agent tools the test host has installed.
 func hideDefaultTools(env *installEnv) {
