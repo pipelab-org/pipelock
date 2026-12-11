@@ -1028,18 +1028,12 @@ func writeRunnableToolsList(t *testing.T, env *installEnv) string {
 	return target
 }
 
-// writeSystemToolsList lists a world-executable system binary as the agent
-// tool, so install and dry-run preflight find a runnable tool on hosts with no
-// agent CLI installed, without remapping the agent identity a test configures.
-func writeSystemToolsList(t *testing.T, env *installEnv) {
+// writePreflightToolsList gives tests that do not exercise tool permissions
+// a runnable entry without depending on the host PATH or changing the agent identity.
+func writePreflightToolsList(t *testing.T, env *installEnv) {
 	t.Helper()
-	target, err := exec.LookPath("true")
-	if err != nil {
-		t.Skipf("no true binary on PATH: %v", err)
-	}
-	if target, err = filepath.EvalSymlinks(target); err != nil {
-		t.Fatalf("resolve true: %v", err)
-	}
+	target := env.pipelockBinary
+	env.toolCanExecute = func(path string) bool { return path == target }
 	if err := os.MkdirAll(filepath.Dir(env.toolsListPath), 0o750); err != nil {
 		t.Fatalf("mkdir tools.list parent: %v", err)
 	}

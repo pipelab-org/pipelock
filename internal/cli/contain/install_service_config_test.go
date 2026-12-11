@@ -296,7 +296,7 @@ func TestInstallServiceConfigResolvesSymlinkedValidator(t *testing.T) {
 
 func TestInstallDryRunDefersUnavailableServiceEnvironment(t *testing.T) {
 	env, runner, out := newPreflightInstallEnv(t)
-	writeSystemToolsList(t, env)
+	writePreflightToolsList(t, env)
 	src := writePreflightConfig(t, "candidate.yaml", "forward_proxy:\n  enabled: true\n")
 	env.checkServiceConfig = func(context.Context, serviceenv.CheckOptions) error { return serviceenv.ErrUnavailable }
 	if err := runInstall(t.Context(), env, installOpts{dryRun: true, configSource: src}); err != nil {

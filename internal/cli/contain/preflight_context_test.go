@@ -207,7 +207,7 @@ func TestInstallNFTPreflightSupportedStates(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			env, runner, out := newFakeEnv(t)
-			writeSystemToolsList(t, env)
+			writePreflightToolsList(t, env)
 			trustInstallNFTForTest(env)
 			src := filepath.Join(t.TempDir(), "pipelock.yaml")
 			if err := os.WriteFile(src, []byte("mode: balanced\nforward_proxy:\n  enabled: true\n"), 0o600); err != nil {
