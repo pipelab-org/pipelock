@@ -628,11 +628,11 @@
         {{if .Sources.VerifyInstall}}
         <!-- Deployment Verification -->
         <section class="evidence-section">
-            <h2>Deployment Verification ({{.Sources.VerifyInstall.Summary.Passed}} passed, {{.Sources.VerifyInstall.Summary.Failed}} failed, {{.Sources.VerifyInstall.Summary.NotApplicable}} N/A)</h2>
+            <h2>Deployment Verification ({{.Sources.VerifyInstall.Summary.Passed}} passed, {{.Sources.VerifyInstall.Summary.Failed}} failed{{with .Sources.VerifyInstall.Summary.Inactive}}, {{.}} inactive{{end}}{{with .Sources.VerifyInstall.Summary.Unknown}}, {{.}} unknown{{end}}, {{.Sources.VerifyInstall.Summary.NotApplicable}} N/A)</h2>
             <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 0.5rem;">
                 {{range .Sources.VerifyInstall.Checks}}
                 <div style="display: flex; align-items: center; gap: 0.5rem; background: var(--bg-card); border: 1px solid var(--border); border-radius: 0.5rem; padding: 0.5rem 0.75rem;">
-                    <span class="severity-badge" style="background: {{checkColor .Status}}; min-width: 4rem; text-align: center;">{{if eq .Status "pass"}}PASS{{else if eq .Status "fail"}}FAIL{{else}}N/A{{end}}</span>
+                    <span class="severity-badge" style="background: {{checkColor .Status}}; min-width: 4rem; text-align: center;">{{if eq .Status "pass"}}PASS{{else if eq .Status "fail"}}FAIL{{else if eq .Status "inactive"}}INACTIVE{{else if eq .Status "not_applicable"}}N/A{{else}}UNKNOWN{{end}}</span>
                     <div>
                         <div style="font-size: 0.8125rem; font-weight: 500;">{{.Name}}</div>
                         <div style="font-size: 0.6875rem; color: var(--text-dim);">{{.Detail}}</div>
