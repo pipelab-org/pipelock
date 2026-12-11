@@ -469,6 +469,7 @@ func runCursorInstall(cmd *cobra.Command, global, project, dryRun bool, configFi
 	}
 
 	_, _ = fmt.Fprintf(cmd.OutOrStdout(), "Installed pipelock hooks to %s\n", targetPath)
+	_, _ = fmt.Fprint(cmd.OutOrStdout(), hookRoutingNote)
 	return nil
 }
 

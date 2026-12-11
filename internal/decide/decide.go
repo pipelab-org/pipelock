@@ -483,10 +483,13 @@ func buildDecision(cfg *config.Config, evidence []Evidence) Decision {
 		strictest = policy.StricterAction(strictest, e.Action)
 	}
 
-	// Build a human-readable message from evidence.
+	// Build a human-readable message from evidence. Several views of one
+	// argument can report the same finding; name each finding once.
 	var parts []string
 	for _, e := range evidence {
-		parts = append(parts, e.Pattern)
+		if !slices.Contains(parts, e.Pattern) {
+			parts = append(parts, e.Pattern)
+		}
 	}
 	summary := strings.Join(parts, ", ")
 

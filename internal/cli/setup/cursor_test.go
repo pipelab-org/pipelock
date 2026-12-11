@@ -646,6 +646,9 @@ func TestCursorInstallCmd_GlobalActual(t *testing.T) {
 	if !strings.Contains(buf.String(), "Installed pipelock hooks") {
 		t.Error("expected installation confirmation message")
 	}
+	if !strings.Contains(buf.String(), "do not route the agent's network traffic through Pipelock") {
+		t.Errorf("install output does not separate hooks from traffic routing:\n%s", buf.String())
+	}
 }
 
 func TestCursorInstallCmd_EmbedsExplicitConfig(t *testing.T) {
