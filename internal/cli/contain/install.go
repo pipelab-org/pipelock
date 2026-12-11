@@ -313,6 +313,17 @@ func privilegedInstallCommand(env *installEnv, lookErr error) (bool, error) {
 	return false, nil
 }
 
+// lookupCauseError keeps a package-specific message while carrying the
+// original lookup failure, so a dry run can still resolve the command on
+// sudo's secure_path. The message is unchanged from the display error.
+type lookupCauseError struct {
+	display error
+	cause   error
+}
+
+func (e lookupCauseError) Error() string   { return e.display.Error() }
+func (e lookupCauseError) Unwrap() []error { return []error{e.display, e.cause} }
+
 func installEnvIsRoot(env *installEnv) bool {
 	if env.euid != nil {
 		return env.euid() == 0
@@ -1457,7 +1468,7 @@ func hostPreflightChecks(env *installEnv, opts installOpts) []func() error {
 		// host before any mutation instead of rolling back a partial install.
 		func() error {
 			if err := resolveCertutil(env.lookPath); err != nil {
-				return missingCertutilError(env.platformFamily)
+				return lookupCauseError{display: missingCertutilError(env.platformFamily), cause: err}
 			}
 			return nil
 		},

@@ -3726,17 +3726,26 @@ func TestRunInstall_DryRunDefersUnreadableAgentToolPaths(t *testing.T) {
 	if err := os.WriteFile(src, []byte("mode: balanced\nforward_proxy:\n  enabled: true\n"), 0o600); err != nil {
 		t.Fatalf("write config: %v", err)
 	}
+	// Each case isolates one place the tool check records a permission
+	// error: default-tool discovery (agent home), the pinned target's walk
+	// (a directory outside the agent PATH), and the final stat of the target.
+	type denial struct {
+		prefix   string // stat and lstat refused at or below this path
+		statOnly string // only stat of this exact path refused
+	}
 	for _, tc := range []struct {
 		name      string
-		denyHome  bool
-		pinned    bool
+		pin       string
+		deny      denial
 		euid      int
 		wantDefer bool
 	}{
-		{name: "agent home unreadable", denyHome: true, euid: 1000, wantDefer: true},
-		{name: "pinned tool behind unreadable home", denyHome: true, pinned: true, euid: 1000, wantDefer: true},
-		{name: "root sees the same denial as the install", denyHome: true, euid: 0},
-		{name: "no tool anywhere", denyHome: false, euid: 1000},
+		{name: "agent home unreadable", deny: denial{prefix: "/home/pipelock-agent"}, euid: 1000, wantDefer: true},
+		{name: "pinned tool behind unreadable home", pin: "/home/pipelock-agent/.local/bin/agent-tool", deny: denial{prefix: "/home/pipelock-agent"}, euid: 1000, wantDefer: true},
+		{name: "pinned tool walk denied outside agent PATH", pin: "/opt/agent-tools/bin/tool", deny: denial{prefix: "/opt/agent-tools"}, euid: 1000, wantDefer: true},
+		{name: "pinned tool final stat denied", pin: "/usr/bin/true", deny: denial{statOnly: "/usr/bin/true"}, euid: 1000, wantDefer: true},
+		{name: "root sees the same denial as the install", deny: denial{prefix: "/home/pipelock-agent"}, euid: 0},
+		{name: "no tool anywhere", euid: 1000},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			env, _, buf := newFakeEnv(t)
@@ -3745,33 +3754,29 @@ func TestRunInstall_DryRunDefersUnreadableAgentToolPaths(t *testing.T) {
 			hideDefaultTools(env)
 			euid := tc.euid
 			env.euid = func() int { return euid }
-			if tc.pinned {
-				target := filepath.Join(string(filepath.Separator), "home", env.agentUserName, ".local", "bin", "agent-tool")
+			if tc.pin != "" {
 				if err := os.MkdirAll(filepath.Dir(env.toolsListPath), 0o750); err != nil {
 					t.Fatal(err)
 				}
-				if err := os.WriteFile(env.toolsListPath, []byte("custom\t"+target+"\n"), 0o600); err != nil {
+				if err := os.WriteFile(env.toolsListPath, []byte("custom\t"+tc.pin+"\n"), 0o600); err != nil {
 					t.Fatal(err)
 				}
 			}
-			if tc.denyHome {
-				home := filepath.Join(string(filepath.Separator), "home", env.agentUserName)
-				deny := func(path string) bool {
-					return path == home || strings.HasPrefix(path, home+string(filepath.Separator))
+			under := func(path string) bool {
+				return tc.deny.prefix != "" && (path == tc.deny.prefix || strings.HasPrefix(path, tc.deny.prefix+string(filepath.Separator)))
+			}
+			realStat, realLstat := env.stat, env.lstat
+			env.stat = func(path string) (os.FileInfo, error) {
+				if under(path) || (tc.deny.statOnly != "" && path == tc.deny.statOnly) {
+					return nil, &fs.PathError{Op: "stat", Path: path, Err: fs.ErrPermission}
 				}
-				realStat, realLstat := env.stat, env.lstat
-				env.stat = func(path string) (os.FileInfo, error) {
-					if deny(path) {
-						return nil, &fs.PathError{Op: "stat", Path: path, Err: fs.ErrPermission}
-					}
-					return realStat(path)
+				return realStat(path)
+			}
+			env.lstat = func(path string) (os.FileInfo, error) {
+				if under(path) {
+					return nil, &fs.PathError{Op: "lstat", Path: path, Err: fs.ErrPermission}
 				}
-				env.lstat = func(path string) (os.FileInfo, error) {
-					if deny(path) {
-						return nil, &fs.PathError{Op: "lstat", Path: path, Err: fs.ErrPermission}
-					}
-					return realLstat(path)
-				}
+				return realLstat(path)
 			}
 			err := runInstall(context.Background(), env, installOpts{dryRun: true, configSource: src})
 			if tc.wantDefer {
@@ -3788,6 +3793,57 @@ func TestRunInstall_DryRunDefersUnreadableAgentToolPaths(t *testing.T) {
 			}
 			if strings.Contains(buf.String(), "[DEFERRED] host preflight") {
 				t.Fatalf("refused dry run also printed a deferral: %q", buf.String())
+			}
+		})
+	}
+}
+
+// A non-root caller whose PATH omits /usr/bin cannot find an installed
+// certutil, but sudo's secure_path can. The dry run must accept it there and
+// still refuse a certutil that is missing from both, with the package hint.
+func TestRunInstall_DryRunResolvesCertutilOnPrivilegedPath(t *testing.T) {
+	src := filepath.Join(t.TempDir(), "pipelock.yaml")
+	if err := os.WriteFile(src, []byte("mode: balanced\nforward_proxy:\n  enabled: true\n"), 0o600); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+	for _, tc := range []struct {
+		name      string
+		installed bool
+	}{
+		{name: "installed in /usr/bin", installed: true},
+		{name: "missing everywhere"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			env, _, buf := newFakeEnv(t)
+			trustInstallNFTForTest(env)
+			writePreflightToolsList(t, env)
+			env.euid = func() int { return 1000 }
+			env.platformFamily = platformFamilyDebian
+			env.lookPath = func(name string) (string, error) {
+				if name == "certutil" {
+					return "", &exec.Error{Name: "certutil", Err: exec.ErrNotFound}
+				}
+				return exec.LookPath(name)
+			}
+			installed := tc.installed
+			stubInstallCommandSearch(env, func(name string) (os.FileInfo, error) {
+				if name == "certutil" && !installed {
+					return nil, os.ErrNotExist
+				}
+				return fakeFileInfo{mode: 0o755}, nil
+			})
+			err := runInstall(context.Background(), env, installOpts{dryRun: true, configSource: src})
+			if tc.installed {
+				if err != nil {
+					t.Fatalf("dry-run err = %v, want certutil found on secure_path", err)
+				}
+				if !strings.Contains(buf.String(), "planned steps") {
+					t.Fatalf("dry-run output = %q, want the plan", buf.String())
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), "certutil not found") || !strings.Contains(err.Error(), "libnss3-tools") {
+				t.Fatalf("dry-run err = %v, want the certutil refusal with its package hint", err)
 			}
 		})
 	}
@@ -3918,7 +3974,7 @@ func stubInstallCommandSearch(env *installEnv, fn func(string) (os.FileInfo, err
 	}
 	names := map[string]struct{}{
 		"useradd": {}, "userdel": {}, "systemctl": {}, "visudo": {},
-		"sudo": {}, "setfacl": {}, "find": {}, "chmod": {},
+		"sudo": {}, "setfacl": {}, "find": {}, "chmod": {}, "certutil": {},
 	}
 	env.stat = func(path string) (os.FileInfo, error) {
 		if _, dirOK := dirs[filepath.Dir(path)]; dirOK {
