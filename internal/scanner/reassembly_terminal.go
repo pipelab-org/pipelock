@@ -26,7 +26,7 @@ import (
 type assembledPlan struct {
 	nestedHex       bool
 	nestedMinimum   int
-	shapeGroups     [textDLPCardPatterns + 1][5][]assembledShapeGroup
+	shapeGroups     [textDLPCardPatterns + 1][2][5][]assembledShapeGroup
 	shapes          []*assembledShape
 	unscreened      []int // Named residuals; these retain only historical scanner coverage.
 	admitted        []*regexp.Regexp
@@ -633,6 +633,10 @@ func assembledLayer(p *reassemblyPlan, text string, budget *assembledBudget, ski
 	if patternSet != textDLPAllPatterns && patternSet != textDLPCardPatterns {
 		patternSet = textDLPNonCardPatterns
 	}
+	decoderOnly := 0
+	if budget.decoderOnly {
+		decoderOnly = 1
+	}
 	scan := assembledScan{p: p, text: text, budget: budget}
 	var grammarCache assembledGrammarCache
 	if budget.memo != nil {
@@ -654,7 +658,7 @@ func assembledLayer(p *reassemblyPlan, text string, budget *assembledBudget, ski
 		state := uint32(0)
 		symbols, rawEnd := 0, 0
 		previous := int16(0)
-		groups := p.assembled.shapeGroups[patternSet][codec]
+		groups := p.assembled.shapeGroups[patternSet][decoderOnly][codec]
 		// A lane whose whole decoded text lacks the pattern's minimum digit
 		// count cannot match at any later position, so stop testing it.
 		var deadLanes [32]uint8
@@ -708,7 +712,7 @@ func assembledLayer(p *reassemblyPlan, text string, budget *assembledBudget, ski
 					}
 					entry := group.lanes[lane]
 					shape, phase := entry.shape, entry.phase
-					if budget.decoderOnly && !p.assembled.decoderAllowed[shape.id] || scan.checked[codec] != nil && scan.checked[codec][shape.id]&(uint8(1)<<uint(phase)) != 0 {
+					if scan.checked[codec] != nil && scan.checked[codec][shape.id]&(uint8(1)<<uint(phase)) != 0 {
 						continue
 					}
 					if (symbols-phase)*c.width >= 8 && shape.pair(codec, phase, symbols, previous, v) {

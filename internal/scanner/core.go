@@ -493,15 +493,18 @@ func (s *Scanner) scanCoreDLP(text string) []TextDLPMatch {
 }
 
 func (s *Scanner) scanCoreDLPWithDecodes(text string, decodes *decodingMemo) []TextDLPMatch {
-	return s.scanCoreDLPWithPositions(text, decodes, nil)
+	if s.core == nil || len(s.core.dlpPatterns) == 0 || decodes.stopRequested() {
+		return nil
+	}
+	return s.scanCoreDLPWithPositions(text, decodes.normalizeUntracked(text), decodes, nil, nil)
 }
 
-func (s *Scanner) scanCoreDLPWithPositions(text string, decodes *decodingMemo, positions *matchingView) []TextDLPMatch {
+func (s *Scanner) scanCoreDLPWithPositions(text, cleaned string, decodes *decodingMemo, positions *matchingView, cleanedRun *decodedRun) []TextDLPMatch {
 	if s.core == nil || len(s.core.dlpPatterns) == 0 || decodes.stopRequested() {
 		return nil
 	}
 
-	cleaned := decodes.normalize(text)
+	decodes.observeNormalization(text, cleaned)
 	var matches []TextDLPMatch
 
 	for _, idx := range s.core.dlpPreFilter.patternsToCheckInView(cleaned, positions) {
@@ -557,7 +560,11 @@ func (s *Scanner) scanCoreDLPWithPositions(text string, decodes *decodingMemo, p
 	// until no new bounded candidates appear. Catches stacked encodings while
 	// bounding candidate count and candidate size.
 	if !decodes.stopRequested() {
-		matches = append(matches, s.decodeAndMatchCoreWithDecodes(cleaned, decodes)...)
+		decodedMatches, run := s.decodeAndMatchCoreRun(cleaned, decodes)
+		if cleanedRun != nil {
+			*cleanedRun = run
+		}
+		matches = append(matches, decodedMatches...)
 	}
 	if !decodes.stopRequested() && (normalize.ContainsTags(text) || (hasTextEncoding(text) && text != cleaned)) {
 		textMatches, run := s.decodeAndMatchCoreRun(text, decodes)

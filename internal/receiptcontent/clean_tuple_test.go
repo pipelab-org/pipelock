@@ -37,6 +37,7 @@ func TestCleanTupleConcurrent(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	p.atoms[0].Fixed = true
 	var wg sync.WaitGroup
 	for range 8 {
 		wg.Go(func() {
@@ -66,11 +67,12 @@ func TestCleanTupleRejectsEarlierInformationalMatches(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	p.atoms[0].Fixed = true
 	report, err := cached.Scan(t.Context(), p)
 	if err != nil || len(report.InformationalMatches) == 0 {
 		t.Fatalf("scan: report=%+v err=%v", report, err)
 	}
-	if len(cached.tuples) != 0 {
+	if len(cached.tuples.entries) != 0 || len(cached.bridgeTuples.entries) != 0 {
 		t.Fatal("recorded a clean tuple despite an informational match")
 	}
 }
@@ -86,7 +88,7 @@ func TestCleanTupleScannerGenerationIsolation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if report, scanErr := old.Scan(t.Context(), p); scanErr != nil || !report.Clean() || len(old.tuples) == 0 {
+	if report, scanErr := old.Scan(t.Context(), p); scanErr != nil || !report.Clean() || len(old.tuples.entries) == 0 {
 		t.Fatalf("warm old generation: report=%+v err=%v", report, scanErr)
 	}
 	fresh, err := NewCachedDetector(func(_ context.Context, text string) scanner.TextDLPResult {
@@ -405,5 +407,85 @@ func TestCleanTuplePublicExampleInformationalParity(t *testing.T) {
 	}
 	if len(want.InformationalMatches) == 0 {
 		t.Fatal("reference did not report the public example as informational")
+	}
+}
+
+func TestCleanBridgeTupleWideReuse(t *testing.T) {
+	const bridge = "fixed-bridge"
+	const source = "unchanged-source"
+	const target = "new-target"
+	var scans int
+	det := func(_ context.Context, text string) scanner.TextDLPResult {
+		scans++
+		if text == source+bridge+target {
+			return scanner.TextDLPResult{Matches: []scanner.TextDLPMatch{{PatternName: "fixture"}}}
+		}
+		return scanner.TextDLPResult{Clean: true}
+	}
+	cached, err := NewCachedDetector(det, DefaultCleanCacheEntries)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := &Projection{atoms: []Atom{
+		{Text: source, Path: "/source"},
+		{Text: bridge, Path: "/bridge", Fixed: true, BridgeOnly: true},
+		{Text: "initial-target", Path: "/target"},
+	}}
+	for i := range 10 {
+		p.atoms = append(p.atoms,
+			Atom{Text: fmt.Sprintf("source-uri-%d", i)},
+			Atom{Text: fmt.Sprintf("source-label-%d", i)},
+		)
+	}
+	warm, err := scanWithCleanCache(t.Context(), det, p, cached)
+	if err != nil || !warm.Clean() {
+		t.Fatalf("warm: report=%+v err=%v", warm, err)
+	}
+	p.atoms[2].Text = "another-clean-target"
+	scans = 0
+	got, gotErr := scanWithCleanCache(t.Context(), det, p, cached)
+	warmCalls := scans
+	scans = 0
+	want, wantErr := Scan(t.Context(), det, p)
+	assertExactOracleParity(t, "wide-reuse", want, wantErr, got, gotErr)
+	if warmCalls >= scans/2 {
+		t.Fatalf("warm enumeration used %d detector calls; cold used %d", warmCalls, scans)
+	}
+	p.atoms[2].Text = target
+	got, gotErr = scanWithCleanCache(t.Context(), det, p, cached)
+	want, wantErr = Scan(t.Context(), det, p)
+	assertExactOracleParity(t, "wide-novel-target", want, wantErr, got, gotErr)
+	if gotErr != nil || got.Clean() || !reflect.DeepEqual(got.Findings[0].Paths, []string{"/source", "/bridge", "/target"}) {
+		t.Fatalf("split source, bridge and target: report=%+v err=%v", got, gotErr)
+	}
+}
+
+func TestCleanBridgeTupleProjectionOrder(t *testing.T) {
+	det := func(_ context.Context, text string) scanner.TextDLPResult {
+		if text == "left-fixed-middle-right" {
+			return scanner.TextDLPResult{Matches: []scanner.TextDLPMatch{{PatternName: "fixture"}}}
+		}
+		return scanner.TextDLPResult{Clean: true}
+	}
+	cached, err := NewCachedDetector(det, DefaultCleanCacheEntries)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := &Projection{atoms: []Atom{
+		{Text: "left-", Path: "/left"},
+		{Text: "middle-", Path: "/middle"},
+		{Text: "fixed-", Path: "/fixed", Fixed: true, BridgeOnly: true},
+		{Text: "right", Path: "/right"},
+	}}
+	warm, err := cached.Scan(t.Context(), p)
+	if err != nil || !warm.Clean() {
+		t.Fatalf("warm: report=%+v err=%v", warm, err)
+	}
+	p.atoms[1], p.atoms[2] = p.atoms[2], p.atoms[1]
+	got, gotErr := cached.Scan(t.Context(), p)
+	want, wantErr := Scan(t.Context(), det, p)
+	assertExactOracleParity(t, "bridge-order", want, wantErr, got, gotErr)
+	if gotErr != nil || got.Clean() || !reflect.DeepEqual(got.Findings[0].Paths, []string{"/left", "/fixed", "/middle", "/right"}) {
+		t.Fatalf("reordered bridge: report=%+v err=%v", got, gotErr)
 	}
 }

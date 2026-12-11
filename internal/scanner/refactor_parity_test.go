@@ -77,7 +77,7 @@ func TestCanonBase32DecodeMatchesOrigin(t *testing.T) {
 			for range parityIterations(200_000) {
 				v := gen()
 				for _, minPrefix := range []int{0, 1, 5, 12, 20} {
-					got := appendBase32AlphabetDecodes(nil, v, minPrefix, a.set)
+					got := appendBase32AlphabetDecodes(nil, v, minPrefix, a.set, nil)
 					want := oldAppendBase32AlphabetDecodes(nil, v, minPrefix, a.set)
 					if !reflect.DeepEqual(got, want) {
 						t.Fatalf("value %q minPrefix %d: got %#v want %#v", v, minPrefix, got, want)

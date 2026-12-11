@@ -248,7 +248,7 @@ func TestMixedBase64ViewsMatchUnboundedDecoders(t *testing.T) {
 	for _, c := range cases {
 		scratch := make([]byte, base64.RawStdEncoding.DecodedLen(len(c.text)))
 		for _, minimum := range rawCropMinPrefixes {
-			sameViews(t, c.name, appendMixedBase64Views(nil, c.text, scratch, minimum), referenceMixedBase64Views(nil, c.text, scratch, minimum))
+			sameViews(t, c.name, appendMixedBase64Views(nil, c.text, scratch, minimum, nil), referenceMixedBase64Views(nil, c.text, scratch, minimum))
 		}
 	}
 	// Mapping a prefix is the prefix of mapping the text.

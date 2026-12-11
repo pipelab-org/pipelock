@@ -322,19 +322,31 @@ type assembledEmptyKey struct {
 // reusable without replaying candidates, keyword context or allowance charges.
 func (s *reassemblyPlan) emptyTerminal(key assembledEmptyKey, remember bool) bool {
 	s.emptyMu.RLock()
-	_, ok := s.emptyTerminals[key]
-	// Entries are never evicted, so a full cache cannot accept this key later.
-	full := len(s.emptyTerminals) >= maxDecodeCandidates || len(key.text) > maxDecodeTotalBytes-s.emptyTerminalBytes
-	s.emptyMu.RUnlock()
-	if ok || !remember || full {
-		return ok
-	}
-	s.emptyMu.Lock()
-	defer s.emptyMu.Unlock()
-	if _, ok := s.emptyTerminals[key]; ok {
+	if _, current := s.emptyTerminals[key]; current {
+		s.emptyMu.RUnlock()
 		return true
 	}
-	if len(s.emptyTerminals) < maxDecodeCandidates && len(key.text) <= maxDecodeTotalBytes-s.emptyTerminalBytes {
+	_, previous := s.emptyTerminalPrev[key]
+	s.emptyMu.RUnlock()
+	if !previous && !remember {
+		return false
+	}
+	if len(key.text) > maxDecodeTotalBytes {
+		return false
+	}
+
+	s.emptyMu.Lock()
+	defer s.emptyMu.Unlock()
+	if _, found := s.emptyTerminals[key]; found {
+		return true
+	}
+	_, previous = s.emptyTerminalPrev[key]
+	if previous || remember {
+		if s.emptyTerminals == nil || len(s.emptyTerminals) >= maxDecodeCandidates || len(key.text) > maxDecodeTotalBytes-s.emptyTerminalBytes {
+			s.emptyTerminalPrev, s.emptyTerminals = s.emptyTerminals, s.emptyTerminalPrev
+			clear(s.emptyTerminals)
+			s.emptyTerminalBytes = 0
+		}
 		if s.emptyTerminals == nil {
 			s.emptyTerminals = make(map[assembledEmptyKey]struct{})
 		}
@@ -343,7 +355,7 @@ func (s *reassemblyPlan) emptyTerminal(key assembledEmptyKey, remember bool) boo
 		s.emptyTerminals[key] = struct{}{}
 		s.emptyTerminalBytes += len(key.text)
 	}
-	return false
+	return previous
 }
 
 // finishAssembled gives the complete text scan sole ownership of terminal

@@ -3103,8 +3103,17 @@ func decodeEncodingsModeInto(out []decodedResult, s string, minPrefix int) []dec
 }
 
 func decodeEncodingsByClass(out []decodedResult, s string, minPrefix int, classes decoderClass) []decodedResult {
+	return decodeEncodingsByClassProbed(out, s, minPrefix, classes, nil)
+}
+
+func decodeEncodingsByClassProbed(out []decodedResult, s string, minPrefix int, classes decoderClass, probe *knownPrefixProbe) []decodedResult {
 	if decoded := normalize.DecodeTags(s); decoded != s && decoded != "" {
 		out = append(out, decodedResult{text: decoded, encoding: encodingUnicodeTags})
+		if probe != nil {
+			// The known-value pass compares tag views before and after DLP
+			// normalization, and tag segments have their own extra roots.
+			probe.possible = true
+		}
 	}
 	out = appendTextEncodingViews(out, s)
 	if normalize.ContainsTags(s) {
@@ -3112,10 +3121,10 @@ func decodeEncodingsByClass(out []decodedResult, s string, minPrefix int, classe
 		out = appendTextEncodingViews(out, normalize.StripZeroWidth(s))
 	}
 	if classes&decoderHex != 0 {
-		out = appendHexDecodes(out, s, minPrefix)
+		out = appendHexDecodes(out, s, minPrefix, probe)
 	}
 	if classes&decoderBase64 != 0 {
-		out = appendBase64Decodes(out, s, minPrefix)
+		out = appendBase64Decodes(out, s, minPrefix, probe)
 	}
 	// Preserve the base32 modes and variant order. The class screen only
 	// proves when neither alphabet has enough input for one decoded byte.
@@ -3123,12 +3132,7 @@ func decodeEncodingsByClass(out []decodedResult, s string, minPrefix int, classe
 		if minPrefix != 0 {
 			out = appendKnownBase32Views(out, s, minPrefix)
 		} else {
-			if base32FoldedDecodePossible(s) {
-				out = appendBase32DecodesMode(out, normalize.ASCIIUpper(s), 0)
-			}
-			if normalized := normalizeFoldedBase32Token(s); normalized != "" {
-				out = appendBase32DecodesMode(out, normalized, 0)
-			}
+			out = appendBase32Views(out, s, probe)
 		}
 	}
 	if decoded := normalize.DecodeJSONUnicodeEscapes(s); decoded != s && decoded != "" {
@@ -3137,13 +3141,17 @@ func decodeEncodingsByClass(out []decodedResult, s string, minPrefix int, classe
 	return out
 }
 
-func appendHexDecodes(out []decodedResult, s string, minPrefix int) []decodedResult {
+func appendHexDecodes(out []decodedResult, s string, minPrefix int, probe *knownPrefixProbe) []decodedResult {
 	var decodedHex []byte
 	var hexErr error
 	if minPrefix == 0 && !hexDecodes(s) {
 		// Without prefix recovery only a complete decode is used, and this
 		// input cannot be one. Skip the decoder's allocation.
 		hexErr = hex.ErrLength
+		if probe != nil && !probe.possible && len(s) >= 2*probe.minimum {
+			// Count complete leading pairs, excluding the invalid byte.
+			probe.possible = hexDecodes(s[:2*probe.minimum])
+		}
 	} else {
 		// A decode stops at the first non-hex byte, so bytes after it never
 		// reach the output. Hand the decoder only what it can consume.
@@ -3155,7 +3163,11 @@ func appendHexDecodes(out []decodedResult, s string, minPrefix int) []decodedRes
 	if hexErr != nil || len(decodedHex) == 0 {
 		// Retain the normalized view even when a raw prefix was recovered.
 		if normalized := normalizeHex(s); normalized != "" {
-			if decoded, err := hex.DecodeString(normalized); (err == nil || minPrefix > 0) && len(decoded) >= max(minPrefix, 1) {
+			decoded, err := hex.DecodeString(normalized)
+			if err != nil && probe != nil && len(decoded) >= probe.minimum {
+				probe.possible = true
+			}
+			if (err == nil || minPrefix > 0) && len(decoded) >= max(minPrefix, 1) {
 				out = append(out, decodedResult{text: string(decoded), encoding: encodingHex})
 			}
 		}
@@ -3163,7 +3175,7 @@ func appendHexDecodes(out []decodedResult, s string, minPrefix int) []decodedRes
 	return out
 }
 
-func appendBase64Decodes(out []decodedResult, s string, minPrefix int) []decodedResult {
+func appendBase64Decodes(out []decodedResult, s string, minPrefix int, probe *knownPrefixProbe) []decodedResult {
 	// Raw variants stop at the first byte outside both RFC 4648 alphabets;
 	// separator-stripped variants already have a bounded carrier length.
 	// Size scratch for those outputs rather than an unrelated suffix of s.
@@ -3175,11 +3187,11 @@ func appendBase64Decodes(out []decodedResult, s string, minPrefix int) []decoded
 	} else {
 		base64Buffer = base64Buffer[:decodedSize]
 	}
-	standard := decodeBase64PaddingVariants(s, base64.StdEncoding, base64.RawStdEncoding, base64Buffer, minPrefix)
+	standard := decodeBase64PaddingVariantsProbed(s, base64.StdEncoding, base64.RawStdEncoding, base64Buffer, minPrefix, probe)
 	urlSafe := standard
 	sharedBase64Alphabet := !strings.ContainsAny(s, "+/-_")
 	if !sharedBase64Alphabet {
-		urlSafe = decodeBase64PaddingVariants(s, base64.URLEncoding, base64.RawURLEncoding, base64Buffer, minPrefix)
+		urlSafe = decodeBase64PaddingVariantsProbed(s, base64.URLEncoding, base64.RawURLEncoding, base64Buffer, minPrefix, probe)
 	}
 	// Preserve every view and its position, including duplicate decodings.
 	for i := range standard {
@@ -3193,14 +3205,14 @@ func appendBase64Decodes(out []decodedResult, s string, minPrefix int) []decoded
 	}
 	var normalizedViews [2]string
 	if normalizedStandard != "" {
-		normalizedViews = decodeBase64PaddingVariants(normalizedStandard, base64.StdEncoding, base64.RawStdEncoding, base64Buffer, minPrefix)
+		normalizedViews = decodeBase64PaddingVariantsProbed(normalizedStandard, base64.StdEncoding, base64.RawStdEncoding, base64Buffer, minPrefix, probe)
 		for _, decoded := range normalizedViews {
 			out = appendBase64View(out, decoded)
 		}
 	}
 	if normalizedURL != "" {
 		if normalizedURL != normalizedStandard {
-			normalizedViews = decodeBase64PaddingVariants(normalizedURL, base64.URLEncoding, base64.RawURLEncoding, base64Buffer, minPrefix)
+			normalizedViews = decodeBase64PaddingVariantsProbed(normalizedURL, base64.URLEncoding, base64.RawURLEncoding, base64Buffer, minPrefix, probe)
 		}
 		for _, decoded := range normalizedViews {
 			out = appendBase64View(out, decoded)
@@ -3208,7 +3220,31 @@ func appendBase64Decodes(out []decodedResult, s string, minPrefix int) []decoded
 	}
 	// Keep the existing standard/URL-safe views and append the mixed view;
 	// a new carrier must not replace an older liberal normalization result.
-	out = appendMixedBase64Views(out, s, base64Buffer, minPrefix)
+	out = appendMixedBase64Views(out, s, base64Buffer, minPrefix, probe)
+	return out
+}
+
+func appendBase32Views(out []decodedResult, s string, probe *knownPrefixProbe) []decodedResult {
+	if base32FoldedDecodePossible(s) {
+		out = appendBase32AlphabetDecodes(out, normalize.ASCIIUpper(s), 0, base32Alphabets, probe)
+	} else if probe != nil && !probe.possible && len(s)*5/8 >= probe.minimum {
+		// The base walk skipped these failed raw variants. The known walk
+		// can still recover their leading groups from the folded prefix.
+		for _, alphabet := range base32Alphabets {
+			probe.noteRecovery(foldedBase32DecodeInput(s, alphabet.hex), alphabet.kind(), 5)
+		}
+	}
+	normalized := normalizeFoldedBase32Token(s)
+	if normalized != "" {
+		out = appendBase32AlphabetDecodes(out, normalized, 0, base32Alphabets, probe)
+	}
+	if probe != nil && !probe.possible && len(s)*5/8 >= probe.minimum {
+		// The stripped hex alphabet is the only additional normalization
+		// in the known walk. Its exact input may already have been tried.
+		if hexToken := normalizeFoldedToken(s, encodedTokenBase32Hex); hexToken != normalized && len(hexToken)*5/8 >= probe.minimum {
+			probe.possible = true
+		}
+	}
 	return out
 }
 
@@ -3219,7 +3255,7 @@ func appendBase64Decodes(out []decodedResult, s string, minPrefix int) []decoded
 // full. The stripped views read s directly for the same reason.
 func appendKnownBase32Views(out []decodedResult, s string, minPrefix int) []decodedResult {
 	for i, alphabet := range base32Alphabets {
-		out = appendBase32AlphabetDecodes(out, foldedBase32DecodeInput(s, alphabet.hex), minPrefix, base32Alphabets[i:i+1])
+		out = appendBase32AlphabetDecodes(out, foldedBase32DecodeInput(s, alphabet.hex), minPrefix, base32Alphabets[i:i+1], nil)
 	}
 	if normalized := normalizeFoldedToken(s, encodedTokenBase32); normalized != "" {
 		out = appendBase32DecodesMode(out, normalized, minPrefix)
@@ -3229,7 +3265,7 @@ func appendKnownBase32Views(out []decodedResult, s string, minPrefix int) []deco
 	// exact bytes, so this extra view cannot widen patterns. The standard
 	// alphabet already has its own stripped view.
 	if normalized := normalizeFoldedToken(s, encodedTokenBase32Hex); normalized != "" {
-		out = appendBase32AlphabetDecodes(out, normalized, minPrefix, base32HexAlphabet)
+		out = appendBase32AlphabetDecodes(out, normalized, minPrefix, base32HexAlphabet, nil)
 	}
 	return out
 }
@@ -3240,7 +3276,15 @@ func appendKnownBase32Views(out []decodedResult, s string, minPrefix int) []deco
 // buffer must hold the raw decoded length of value; callers size it from the
 // original input, which is at least as long as every normalized variant.
 func decodeBase64PaddingVariants(value string, padded, raw *base64.Encoding, buffer []byte, minPrefix int) [2]string {
+	return decodeBase64PaddingVariantsProbed(value, padded, raw, buffer, minPrefix, nil)
+}
+
+func decodeBase64PaddingVariantsProbed(value string, padded, raw *base64.Encoding, buffer []byte, minPrefix int, probe *knownPrefixProbe) [2]string {
 	var out [2]string
+	kind := encodedTokenBase64Std
+	if raw == base64.RawURLEncoding {
+		kind = encodedTokenBase64URL
+	}
 	if minPrefix > 0 {
 		// Decode skips these bytes but reports error offsets that count
 		// them. Prefix recovery needs one coordinate space, as for base32.
@@ -3259,6 +3303,8 @@ func decodeBase64PaddingVariants(value string, padded, raw *base64.Encoding, buf
 		}
 	case minPrefix > 0:
 		out[0] = recoverKnownValuePrefix(value, buffer[:n], minPrefix, 4, 3, err, padded.DecodeString)
+	default:
+		probe.noteRecovery(value, kind, 6)
 	}
 	n, err = raw.Decode(buffer, []byte(value))
 	switch {
@@ -3268,6 +3314,8 @@ func decodeBase64PaddingVariants(value string, padded, raw *base64.Encoding, buf
 		}
 	case minPrefix > 0:
 		out[1] = recoverKnownValuePrefix(value, buffer[:n], minPrefix, 4, 3, err, raw.DecodeString)
+	default:
+		probe.noteRecovery(value, kind, 6)
 	}
 	return out
 }
@@ -3371,10 +3419,17 @@ var (
 )
 
 func appendBase32DecodesMode(out []decodedResult, value string, minPrefix int) []decodedResult {
-	return appendBase32AlphabetDecodes(out, value, minPrefix, base32Alphabets)
+	return appendBase32AlphabetDecodes(out, value, minPrefix, base32Alphabets, nil)
 }
 
-func appendBase32AlphabetDecodes(out []decodedResult, value string, minPrefix int, alphabets []base32Alphabet) []decodedResult {
+func (a base32Alphabet) kind() encodedTokenKind {
+	if a.hex {
+		return encodedTokenBase32Hex
+	}
+	return encodedTokenBase32
+}
+
+func appendBase32AlphabetDecodes(out []decodedResult, value string, minPrefix int, alphabets []base32Alphabet, probe *knownPrefixProbe) []decodedResult {
 	if minPrefix > 0 {
 		// DecodeString ignores these bytes before reporting an error offset.
 		// Keep prefix recovery in that same input coordinate space.
@@ -3388,6 +3443,7 @@ func appendBase32AlphabetDecodes(out []decodedResult, value string, minPrefix in
 			prefix = value[:min(len(value), alphabet.raw.EncodedLen(minPrefix))]
 		}
 		if !base32PrefixPossible(prefix, alphabet.hex) {
+			probe.noteRecovery(value, alphabet.kind(), 5)
 			continue
 		}
 		// Both decoders stop at the first plain invalid byte, with the same
@@ -3407,7 +3463,11 @@ func appendBase32AlphabetDecodes(out []decodedResult, value string, minPrefix in
 				}
 			case minPrefix > 0:
 				paddedText = recoverKnownValuePrefix(sub, decoded, minPrefix, 8, 5, err, alphabet.padded.DecodeString)
+			default:
+				probe.noteRecovery(sub, alphabet.kind(), 5)
 			}
+		} else {
+			probe.noteRecovery(sub, alphabet.kind(), 5)
 		}
 		if paddedText != "" {
 			out = append(out, decodedResult{text: paddedText, encoding: encodingBase32})
@@ -3417,10 +3477,14 @@ func appendBase32AlphabetDecodes(out []decodedResult, value string, minPrefix in
 			continue
 		}
 		if minPrefix == 0 && hasPad && !hasFF {
+			probe.noteRecovery(sub, alphabet.kind(), 5)
 			continue
 		}
 		rawText := ""
 		decoded, err := alphabet.raw.DecodeString(sub)
+		if probe != nil && (err != nil || len(decoded) < alphabet.raw.DecodedLen(len(sub))) {
+			probe.noteRecovery(sub, alphabet.kind(), 5)
+		}
 		switch {
 		case minPrefix > 0 && (err != nil || len(decoded) < alphabet.raw.DecodedLen(len(sub))):
 			rawText = recoverKnownValuePrefix(sub, decoded, minPrefix, 8, 5, err, alphabet.raw.DecodeString)
@@ -3560,6 +3624,7 @@ func decodeEncodingsBudgetMode(s string, includeURL bool, minPrefix int, inbound
 type decodeBudgetMode struct {
 	knownCredit      int
 	knownResumed     *bool
+	knownProbe       *knownPrefixProbe
 	inbound          bool
 	reportWorkLimits bool
 }
@@ -3585,6 +3650,8 @@ func decodeEncodingsForScan(s string, includeURL bool, minPrefix int, mode decod
 	if len(collected) == 0 {
 		return nil, complete && phasesComplete
 	}
+	// This is the ownership copy from scratch storage, made only on a
+	// fresh walk. The memo publishes the result as an immutable slice.
 	return slices.Clone(collected), complete && phasesComplete
 }
 
@@ -3622,6 +3689,10 @@ func finishDecodePhases(s string, collected []decodedResult, seen *decodeSeen, o
 		}
 	}
 	if len(roots) > 0 {
+		if opts.mode.knownProbe != nil {
+			// Entity decoding has separate roots and can expand short views.
+			opts.mode.knownProbe.possible = true
+		}
 		htmlViews, htmlComplete := runDecodeWalk(opts.mode, nil, roots, seen, opts.includeURL, opts.minPrefix, true, nil, opts.sources)
 		collected = append(collected, htmlViews...)
 		phasesComplete = phasesComplete && htmlComplete
@@ -3694,7 +3765,7 @@ func runDecodeWalk(mode decodeBudgetMode, queue []string, start []decodedResult,
 	if mode.inbound {
 		return decodeEncodingsInboundWalkTracked(out, queue, start, seen, inboundDecodeWalkOptions{includeURL: includeURL, minPrefix: minPrefix, withHTML: withHTML, sources: sources, reportWorkLimits: mode.reportWorkLimits})
 	}
-	return decodeEncodingsWalkTracked(out, queue, start, seen, includeURL, minPrefix, withHTML, sources)
+	return decodeOutboundWalk(out, queue, start, seen, outboundDecodeOptions{includeURL: includeURL, minPrefix: minPrefix, withHTML: withHTML, sources: sources, probe: mode.knownProbe})
 }
 
 // decodeEncodingsWalkTracked expands queue breadth first. Each non-root expansion
@@ -3710,7 +3781,14 @@ func decodeEncodingsWalkTracked(out []decodedResult, queue []string, start []dec
 // decodeEncodingsOnceInto appends one decode step's views of s to out. A walk
 // copies each view it admits, so it reuses one scratch slice for every step.
 func decodeEncodingsOnceInto(out []decodedResult, s string, includeURL bool, minPrefix int, withHTML bool) ([]decodedResult, bool) {
-	out = decodeEncodingsModeInto(out, s, minPrefix)
+	return decodeEncodingsOnceProbed(out, s, includeURL, minPrefix, withHTML, nil)
+}
+
+func decodeEncodingsOnceProbed(out []decodedResult, s string, includeURL bool, minPrefix int, withHTML bool, probe *knownPrefixProbe) ([]decodedResult, bool) {
+	if probe != nil && probe.possible {
+		probe = nil
+	}
+	out = decodeEncodingsByClassProbed(out, s, minPrefix, decoderClasses(s), probe)
 	complete := true
 	if withHTML && strings.IndexByte(s, '&') >= 0 {
 		decoded, converged := decodeHTMLEntitiesChecked(s)

@@ -704,8 +704,8 @@ func TestExactOracleCorpusA_ExistingFixtures(t *testing.T) {
 					if !errors.Is(scanErr, scanner.ErrTextDLPIncomplete) {
 						t.Fatalf("mid-scan cancel err = %v, want ErrTextDLPIncomplete", scanErr)
 					}
-					if len(localCached.tuples) != 0 {
-						t.Fatalf("canceled scan polluted clean tuples: len=%d", len(localCached.tuples))
+					if len(localCached.tuples.entries) != 0 {
+						t.Fatalf("canceled scan polluted clean tuples: len=%d", len(localCached.tuples.entries))
 					}
 
 					// Later scans through the same detector, each in a fresh

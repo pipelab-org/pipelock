@@ -109,23 +109,27 @@ func TestReassemblyEmptyTerminalReuse(t *testing.T) {
 func TestReassemblyEmptyRetentionBounds(t *testing.T) {
 	p := reassemblyMarkerPlan(t)
 	key := assembledEmptyKey{p, "record", textDLPAllPatterns, false}
-	p.emptyTerminalBytes = maxDecodeTotalBytes
-	p.emptyTerminal(key, true)
+	oversize := assembledEmptyKey{p, strings.Repeat("a", maxDecodeTotalBytes+1), textDLPAllPatterns, false}
+	p.emptyTerminal(oversize, true)
 	if len(p.emptyTerminals) != 0 {
 		t.Fatal("byte retention limit ignored")
 	}
-	p.emptyTerminalBytes = 0
-	p.emptyTerminals = make(map[assembledEmptyKey]struct{}, maxDecodeCandidates)
 	for index := range maxDecodeCandidates {
-		p.emptyTerminals[assembledEmptyKey{p, string(rune(index)), textDLPAllPatterns, false}] = struct{}{}
+		p.emptyTerminal(assembledEmptyKey{p, string(rune(index)), textDLPAllPatterns, false}, true)
 	}
 	existing := assembledEmptyKey{p, string(rune(1)), textDLPAllPatterns, false}
-	if !p.emptyTerminal(existing, true) {
+	if !p.emptyTerminal(existing, false) {
 		t.Fatal("full cache lost existing proof")
 	}
 	p.emptyTerminal(key, true)
-	if len(p.emptyTerminals) != maxDecodeCandidates || p.emptyTerminal(key, false) {
-		t.Fatal("entry retention limit ignored")
+	if len(p.emptyTerminals) != 1 || len(p.emptyTerminalPrev) != maxDecodeCandidates || !p.emptyTerminal(key, false) || !p.emptyTerminal(existing, false) {
+		t.Fatal("entry limit did not roll over to a new generation")
+	}
+	large := assembledEmptyKey{p, strings.Repeat("b", maxDecodeTotalBytes), textDLPAllPatterns, false}
+	p.emptyTerminal(large, true)
+	evicted := assembledEmptyKey{p, string(rune(2)), textDLPAllPatterns, false}
+	if !p.emptyTerminal(large, false) || p.emptyTerminal(evicted, false) {
+		t.Fatal("byte limit did not evict the oldest generation")
 	}
 	body := reassemblyBang(base64.RawStdEncoding.EncodeToString([]byte("MARK1234")))
 	memo := &decodingMemo{reassemblyPlan: p, reassemblyDeferred: true}

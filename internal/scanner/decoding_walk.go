@@ -8,6 +8,37 @@ import (
 	"strings"
 )
 
+// knownPrefixProbe records where the normal walk cannot prove that the
+// known-prefix walk stays within its completed graph. Each decoder supplies
+// evidence from its own error, truncation or normalization branch.
+type knownPrefixProbe struct {
+	minimum  int
+	possible bool
+}
+
+// noteRecovery bounds prefix output by the leading data symbols. Go's
+// codecs ignore CR/LF; padding can end a group but cannot contribute bits.
+func (p *knownPrefixProbe) noteRecovery(value string, kind encodedTokenKind, width int) {
+	if p == nil || p.possible || len(value)*width/8 < p.minimum {
+		return
+	}
+	need := (p.minimum*8 + width - 1) / width
+	for i := range len(value) {
+		c := value[i]
+		if c == '\r' || c == '\n' {
+			continue
+		}
+		if c == '=' || !encodedTokenBytes[kind][c] {
+			return
+		}
+		need--
+		if need == 0 {
+			p.possible = true
+			return
+		}
+	}
+}
+
 type outboundDecodePause struct{ state *outboundDecodeState }
 
 type outboundDecodeOptions struct {
@@ -16,6 +47,7 @@ type outboundDecodeOptions struct {
 	withHTML   bool
 	sources    *keywordDecodeSources
 	pause      *outboundDecodePause
+	probe      *knownPrefixProbe
 }
 
 type outboundDecodeState struct {
@@ -124,10 +156,16 @@ func decodeOutboundWalk(out []decodedResult, queue []string, start []decodedResu
 	views := scratch[:0]
 	for head := 0; head < len(queue); head++ {
 		var stepComplete bool
-		views, stepComplete = decodeEncodingsOnceInto(views[:0], queue[head], opts.includeURL, opts.minPrefix, opts.withHTML)
+		views, stepComplete = decodeEncodingsOnceProbed(views[:0], queue[head], opts.includeURL, opts.minPrefix, opts.withHTML, opts.probe)
 		complete = complete && stepComplete
 		charged := head < freeRoots
+		shortParent := opts.probe != nil && len(queue[head]) < opts.probe.minimum
 		for next, d := range views {
+			if shortParent && len(d.text) >= opts.probe.minimum {
+				// Removing the short parent could move the child's first
+				// admission to a different path and alter recursive charges.
+				opts.probe.possible = true
+			}
 			if opts.sources != nil {
 				d.source = opts.sources.add(queue[head], d.text, d.encoding)
 			}
@@ -205,5 +243,7 @@ func decodeKnownEncodingsForScan(text string, includeURL bool, minPrefix int, mo
 	if len(collected) == 0 {
 		return nil, complete
 	}
+	// This is the ownership copy from scratch storage, made only on a
+	// fresh walk. The memo publishes the result as an immutable slice.
 	return slices.Clone(collected), complete
 }

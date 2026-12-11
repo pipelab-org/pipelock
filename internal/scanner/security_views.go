@@ -75,11 +75,11 @@ func (s *Scanner) decodedKnownSecretViewsAfter(text string, decodes *decodingMem
 		// Complete decodes come from the graph pattern DLP shares, under its
 		// own byte budget. Recovered prefixes walk a separate graph and may
 		// use the completed base walk's unused candidate slots.
-		var baseRun *decodedRun
+		var baseRun decodedRun
+		base := decodes.decodeRun(value, true, 0, 0, &baseRun)
 		if root {
-			baseRun = &rootRun
+			rootRun = baseRun
 		}
-		base := decodes.decodeRun(value, true, 0, 0, baseRun)
 		for _, decoded := range base {
 			if decoded.encoding == encodingUnicodeTags {
 				decoded.text = decodes.normalize(decoded.text)
@@ -91,6 +91,13 @@ func (s *Scanner) decodedKnownSecretViewsAfter(text string, decodes *decodingMem
 		}
 		var knownRun decodedRun
 		if decodes.stopRequested() {
+			return
+		}
+		// A complete ordinary walk with no known-only branch already contains
+		// the known walk's eligible views in the same order. The known walk
+		// only filters short views on this path and cannot spend more budget.
+		if baseRun.key.knownMinimum != 0 && int(baseRun.key.knownMinimum) <= minimum &&
+			!decodes.inspectionIncomplete() && !baseRun.knownOnlyBranch {
 			return
 		}
 		for _, decoded := range decodes.decodeKnownSecretRun(value, minimum, base, &knownRun) {

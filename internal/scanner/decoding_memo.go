@@ -24,6 +24,7 @@ type decodingMemoKey struct {
 	inbound          bool
 	keyword          bool
 	reportWorkLimits bool
+	knownMinimum     uint8
 }
 
 // decodingMemo shares immutable decoded and normalized views within one scan.
@@ -37,6 +38,8 @@ type decodingMemoKey struct {
 // stopped at a depth or work bound with decodable work left. It is a property of the
 // scan, not of one view, so it survives cache hits and unretained decodes.
 type decodingMemo struct {
+	recentLowered       *recentDecodedLowered
+	knownPrefixMinimum  uint8          // zero leaves the ordinary decoder unprobed
 	receiptCards        bool           // strict policy follows the existing decode pipeline
 	receiptDecodes      *sharedDecodes // immutable decode outputs only, with local replay accounting
 	cardPolicyStrict    bool           // reconstructed card runs never use bare-text warn policy
@@ -178,6 +181,10 @@ func (m *decodingMemo) releaseTextDecodingMemo() {
 			clear(m.normalized)
 			receiptNormalizedPool.Put(m.normalized)
 		}
+	}
+	if m.recentLowered != nil {
+		*m.recentLowered = recentDecodedLowered{}
+		recentDecodedLoweredPool.Put(m.recentLowered)
 	}
 	*m = decodingMemo{}
 	textDecodingMemoPool.Put(m)
@@ -408,48 +415,51 @@ func sharedDecodesFrom(ctx context.Context) *sharedDecodes {
 }
 
 func (s *sharedDecodes) decode(key decodingMemoKey) ([]decodedResult, bool, bool) {
-	views, complete, retained, _ := s.decodeDetailed(key)
-	return views, complete, retained
-}
-
-func (s *sharedDecodes) decodeDetailed(key decodingMemoKey) ([]decodedResult, bool, bool, bool) {
-	return s.decodeDetailedAfter(key, nil)
+	result, retained := s.decodeDetailedAfter(key, nil)
+	return result.views, result.complete, retained
 }
 
 // decodeDetailedAfter uses a caller's earlier result for the same key in place
-// of recomputing it. The decode is a pure function of its key, so every later
-// step, including the retention attempt, sees the value a fresh call computes.
-func (s *sharedDecodes) decodeDetailedAfter(key decodingMemoKey, prior *decodedRun) ([]decodedResult, bool, bool, bool) {
+// of recomputing it. Cached result slices remain immutable after publication.
+func (s *sharedDecodes) decodeDetailedAfter(key decodingMemoKey, prior *decodedRun) (memoDecode, bool) {
 	s.mu.Lock()
 	cached, ok := s.store.views[key]
 	s.mu.Unlock()
 	if ok {
-		return cached.views, cached.complete, true, cached.resumed
+		return cached, true
 	}
-	var resumed bool
-	var decoded []decodedResult
-	var complete bool
+	var result memoDecode
 	if prior.matches(key) {
-		decoded, complete, resumed = prior.views, prior.complete, prior.resumed
+		result = prior.memoDecode
 	} else {
-		decoded, complete = decodeEncodingsForScan(key.text, key.includeURL, key.minPrefix, decodeBudgetMode{inbound: key.inbound, reportWorkLimits: key.reportWorkLimits, knownCredit: key.knownCredit, knownResumed: &resumed}, nil)
+		result = evaluateDecode(key)
 		if s.work != nil {
 			s.work.decodeBytes.Add(uint64(len(key.text)))
-			s.work.decodedViews.Add(uint64(len(decoded)))
+			s.work.decodedViews.Add(uint64(len(result.views)))
 		}
 	}
 	s.mu.Lock()
-	s.store.retainDecode(key, decoded, complete)
+	s.store.retainDecodeResult(key, result)
 	cached, retained := s.store.views[key]
-	if retained {
-		cached.resumed = resumed
-		s.store.views[key] = cached
-	}
 	s.mu.Unlock()
 	if retained {
-		return cached.views, cached.complete, true, cached.resumed
+		return cached, true
 	}
-	return decoded, complete, false, resumed
+	return result, false
+}
+
+func evaluateDecode(key decodingMemoKey) memoDecode {
+	var result memoDecode
+	mode := decodeBudgetMode{inbound: key.inbound, reportWorkLimits: key.reportWorkLimits, knownCredit: key.knownCredit, knownResumed: &result.resumed}
+	probe := knownPrefixProbe{minimum: int(key.knownMinimum)}
+	if key.knownMinimum != 0 {
+		mode.knownProbe = &probe
+	}
+	result.views, result.complete = decodeEncodingsForScan(key.text, key.includeURL, key.minPrefix, mode, nil)
+	result.knownOnlyBranch = probe.possible || !result.complete || len(result.views) >= maxDecodeCandidates
+	// Borrowers can append without writing into the decoder's backing array.
+	result.views = slices.Clip(result.views)
+	return result
 }
 
 func (s *sharedDecodes) matchDecoded(key decodedMatchKey, memo *decodingMemo) []TextDLPMatch {
@@ -505,7 +515,7 @@ func (s *sharedDecodes) matchDecoded(key decodedMatchKey, memo *decodingMemo) []
 		var lowered dlpLoweredBytes
 		if !key.cardOnly {
 			if len(normalized) <= maxShortDecodedMatchBytes {
-				lowered.add(normalized)
+				lowered = memo.loweredForShortDecode(normalized)
 			} else {
 				lowered = s.loweredFor(normalized)
 			}
@@ -650,6 +660,40 @@ func (s *sharedDecodes) addSeedCleanSeg(seg string, minWords int, verifyChecksum
 	s.seedCleanBytes += cost
 }
 
+// Short receipt views fall below the shared lowering cache's hot path. Keep
+// their summaries on the scan memo so core and configured patterns can reuse
+// them without retaining a shared summary for every short candidate.
+const recentDecodedLoweredSize = 4
+
+type recentDecodedLowered struct {
+	text   [recentDecodedLoweredSize]string
+	values [recentDecodedLoweredSize]dlpLoweredBytes
+	next   int
+}
+
+var recentDecodedLoweredPool sync.Pool
+
+func (m *decodingMemo) loweredForShortDecode(text string) dlpLoweredBytes {
+	if m.recentLowered == nil {
+		m.recentLowered, _ = recentDecodedLoweredPool.Get().(*recentDecodedLowered)
+		if m.recentLowered == nil {
+			m.recentLowered = new(recentDecodedLowered)
+		}
+	}
+	recent := m.recentLowered
+	for i, source := range recent.text {
+		if source == text {
+			return recent.values[i]
+		}
+	}
+	var lowered dlpLoweredBytes
+	lowered.add(text)
+	recent.text[recent.next] = text
+	recent.values[recent.next] = lowered
+	recent.next = (recent.next + 1) % len(recent.text)
+	return lowered
+}
+
 var loweredViewSize = int(reflect.TypeFor[dlpLoweredBytes]().Size())
 
 // Return a value copy so releasing/recycling a message's store cannot mutate
@@ -716,10 +760,11 @@ func (s *sharedDecodes) normalize(text string) string {
 }
 
 type memoDecode struct {
-	resumed  bool
-	views    []decodedResult
-	complete bool
-	sources  *keywordDecodeSources
+	views           []decodedResult
+	sources         *keywordDecodeSources
+	complete        bool
+	resumed         bool
+	knownOnlyBranch bool
 }
 
 // markIncomplete records a bound reached outside the fixpoint decoder. A nil
@@ -758,10 +803,14 @@ func (m *decodingMemo) decodeHTML(text string) string {
 }
 
 func (m *decodingMemo) decode(text string, includeURL bool) []decodedResult {
+	return m.decodeWithRun(text, includeURL, nil)
+}
+
+func (m *decodingMemo) decodeWithRun(text string, includeURL bool, run *decodedRun) []decodedResult {
 	if m != nil && m.minimumDecodedBytes > 0 && !cardDecodeMayFit(text, m.minimumDecodedBytes) {
 		return nil
 	}
-	return m.decodeMode(text, includeURL, 0)
+	return m.decodeRun(text, includeURL, 0, 0, run)
 }
 
 func (m *decodingMemo) decodeKnownSecret(text string, minimum int) []decodedResult {
@@ -804,20 +853,18 @@ func (m *decodingMemo) decodeModeWithCredit(text string, includeURL bool, minPre
 // reassembly observation) and skips only the recomputation. A run whose key
 // no longer matches the memo's current direction or accounting is ignored.
 type decodedRun struct {
-	key      decodingMemoKey
-	views    []decodedResult
-	complete bool
-	resumed  bool
-	set      bool
+	key decodingMemoKey
+	memoDecode
+	set bool
 }
 
 func (r *decodedRun) matches(key decodingMemoKey) bool {
 	return r != nil && r.set && r.key == key
 }
 
-func (r *decodedRun) record(key decodingMemoKey, views []decodedResult, complete, resumed bool) {
+func (r *decodedRun) record(key decodingMemoKey, result memoDecode) {
 	if r != nil {
-		*r = decodedRun{key: key, views: views, complete: complete, resumed: resumed, set: true}
+		*r = decodedRun{key: key, memoDecode: result, set: true}
 	}
 }
 
@@ -899,17 +946,20 @@ func (m *decodingMemo) decodeRun(text string, includeURL bool, minPrefix, credit
 		return decoded
 	}
 	key := decodingMemoKey{text: text, includeURL: includeURL, minPrefix: minPrefix, knownCredit: mode.knownCredit, inbound: m.inbound, reportWorkLimits: mode.reportWorkLimits}
+	if minPrefix == 0 && !m.inbound {
+		key.knownMinimum = m.knownPrefixMinimum
+	}
 	if m.shared != nil {
-		decoded, complete, retained, resumed := m.shared.decodeDetailedAfter(key, &prior)
-		run.record(key, decoded, complete, resumed)
-		if !complete {
+		result, retained := m.shared.decodeDetailedAfter(key, &prior)
+		run.record(key, result)
+		if !result.complete {
 			m.incomplete = true
 		}
-		if decodeRunFeedsReassembly(complete, m.inbound, resumed) {
+		if decodeRunFeedsReassembly(result.complete, m.inbound, result.resumed) {
 			kind, _ := m.viewKind(text)
 			previous, observed := m.reassemblyDecoded[key]
 			if !observed || !previous.textual() && kind.textual() {
-				m.observeDecodedRecipe(key, decoded, retained)
+				m.observeDecodedRecipe(key, result.views, retained)
 				if m.replayPayload(text) == nil && (observed || len(m.reassemblyDecoded) < maxDecodeCandidates && len(text) <= maxDecodeTotalBytes-m.reassemblyDecodedBytes) {
 					if m.reassemblyDecoded == nil {
 						m.reassemblyDecoded = make(map[decodingMemoKey]assembledViewKind)
@@ -921,10 +971,10 @@ func (m *decodingMemo) decodeRun(text string, includeURL bool, minPrefix, credit
 				}
 			}
 		}
-		return decoded
+		return result.views
 	}
 	if cached, ok := m.views[key]; ok {
-		run.record(key, cached.views, cached.complete, cached.resumed)
+		run.record(key, cached)
 		if !cached.complete {
 			m.incomplete = true
 		}
@@ -933,37 +983,34 @@ func (m *decodingMemo) decodeRun(text string, includeURL bool, minPrefix, credit
 		}
 		return cached.views
 	}
-	var resumed bool
-	var decoded []decodedResult
-	var complete bool
+	var result memoDecode
 	if prior.matches(key) {
-		decoded, complete, resumed = prior.views, prior.complete, prior.resumed
+		result = prior.memoDecode
 	} else if m.receiptDecodes != nil {
-		decoded, complete, _, resumed = m.receiptDecodes.decodeDetailed(key)
+		result, _ = m.receiptDecodes.decodeDetailedAfter(key, nil)
 	} else {
-		mode.knownResumed = &resumed
-		decoded, complete = decodeEncodingsForScan(text, includeURL, minPrefix, mode, nil)
+		result = evaluateDecode(key)
 	}
-	run.record(key, decoded, complete, resumed)
-	if !complete {
+	run.record(key, result)
+	if !result.complete {
 		m.incomplete = true
 	}
-	m.retainDecode(key, decoded, complete)
-	if cached, ok := m.views[key]; ok {
-		cached.resumed = resumed
-		m.views[key] = cached
-	}
+	m.retainDecodeResult(key, result)
 	_, retained := m.views[key]
 	// An unfinished resume keeps the candidate-cap refusal, which already
 	// decides this scan. A resume that finishes has cleared that refusal, so
 	// its views join reassembly. Inbound keeps its partial-view contract.
-	if decodeRunFeedsReassembly(complete, m.inbound, resumed) {
-		m.observeDecodedRecipe(key, decoded, retained)
+	if decodeRunFeedsReassembly(result.complete, m.inbound, result.resumed) {
+		m.observeDecodedRecipe(key, result.views, retained)
 	}
-	return decoded
+	return result.views
 }
 
 func (m *decodingMemo) retainDecode(key decodingMemoKey, decoded []decodedResult, complete bool) {
+	m.retainDecodeResult(key, memoDecode{views: slices.Clip(decoded), complete: complete})
+}
+
+func (m *decodingMemo) retainDecodeResult(key decodingMemoKey, result memoDecode) {
 	// Two scans sharing a store can both miss a key and both retain it. The
 	// map keeps one entry, so only the first may charge the budget.
 	if _, ok := m.views[key]; ok {
@@ -977,7 +1024,7 @@ func (m *decodingMemo) retainDecode(key decodingMemoKey, decoded []decodedResult
 	if cost > remaining {
 		return
 	}
-	for _, view := range decoded {
+	for _, view := range result.views {
 		if len(view.text) > remaining-cost {
 			return
 		}
@@ -986,7 +1033,7 @@ func (m *decodingMemo) retainDecode(key decodingMemoKey, decoded []decodedResult
 	if m.views == nil {
 		m.views = make(map[decodingMemoKey]memoDecode)
 	}
-	m.views[key] = memoDecode{views: decoded, complete: complete}
+	m.views[key] = result
 	m.retainedBytes += cost
 }
 
@@ -1020,17 +1067,24 @@ func (m *decodingMemo) normalizeWithRun(text string, run *normalizationRun) stri
 			*run = normalizationRun{source: text, normalized: normalized, set: true}
 		}
 	}
-	if m != nil {
-		if m.cardText || !m.normalizedRetained(text) {
-			operation := assembledPayloadNormalize
-			if m.cardText {
-				operation = assembledPayloadCardNormalize
-			}
-			m.replayTransformUnretained(text, normalized, operation)
-		}
-		m.reassemblyDerive(text, normalized)
-	}
+	m.observeNormalization(text, normalized)
 	return normalized
+}
+
+// observeNormalization applies ancestry bookkeeping when another matcher
+// already has the normalized bytes.
+func (m *decodingMemo) observeNormalization(text, normalized string) {
+	if m == nil {
+		return
+	}
+	if m.cardText || !m.normalizedRetained(text) {
+		operation := assembledPayloadNormalize
+		if m.cardText {
+			operation = assembledPayloadCardNormalize
+		}
+		m.replayTransformUnretained(text, normalized, operation)
+	}
+	m.reassemblyDerive(text, normalized)
 }
 
 // normalizeUntracked records no terminal ancestry. A decoded view's kind is
@@ -1185,6 +1239,8 @@ func (m *decodingMemo) matchDecodedKeyWithNormalization(key decodedMatchKey, run
 			run.loweredReady = true
 		}
 		lowered = run.lowered
+	} else if m.receiptCards && len(normalized) <= maxShortDecodedMatchBytes {
+		lowered = m.loweredForShortDecode(normalized)
 	} else {
 		lowered.add(normalized)
 	}

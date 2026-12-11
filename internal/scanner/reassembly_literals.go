@@ -125,6 +125,7 @@ type reassemblyRef struct {
 type reassemblyPlan struct {
 	emptyMu            sync.RWMutex
 	emptyTerminals     map[assembledEmptyKey]struct{}
+	emptyTerminalPrev  map[assembledEmptyKey]struct{}
 	emptyTerminalBytes int
 	keywords           bool
 	kindInsensitive    bool

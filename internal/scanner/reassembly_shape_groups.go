@@ -17,30 +17,32 @@ type assembledShapeGroup struct {
 
 func (a *assembledPlan) buildShapeGroups(p *reassemblyPlan) {
 	for set := textDLPAllPatterns; set <= textDLPCardPatterns; set++ {
-		for codec, c := range reassemblyCodecs {
-			var groups []assembledShapeGroup
-			count := 0
-			for _, shape := range a.shapes {
-				if !set.includes(p.patterns[shape.id].genericCard) {
-					continue
-				}
-				for phase := range c.quantum {
-					index, lane := count/8, count%8
-					if index == len(groups) {
-						groups = append(groups, assembledShapeGroup{})
+		for decoderOnly := range a.shapeGroups[set] {
+			for codec, c := range reassemblyCodecs {
+				var groups []assembledShapeGroup
+				count := 0
+				for _, shape := range a.shapes {
+					if !set.includes(p.patterns[shape.id].genericCard) || decoderOnly != 0 && !a.decoderAllowed[shape.id] {
+						continue
 					}
-					g := &groups[index]
-					g.lanes[lane] = assembledShapeLane{shape: shape, phase: phase}
-					g.bias |= (shape.bias[codec] >> uint(phase*8) & 255) << uint(lane*8)
-					for position := range c.quantum {
-						for value := range 1 << c.width {
-							g.masks[position][value] |= (shape.masks[codec][position][value] >> uint(phase*8) & 255) << uint(lane*8)
+					for phase := range c.quantum {
+						index, lane := count/8, count%8
+						if index == len(groups) {
+							groups = append(groups, assembledShapeGroup{})
 						}
+						g := &groups[index]
+						g.lanes[lane] = assembledShapeLane{shape: shape, phase: phase}
+						g.bias |= (shape.bias[codec] >> uint(phase*8) & 255) << uint(lane*8)
+						for position := range c.quantum {
+							for value := range 1 << c.width {
+								g.masks[position][value] |= (shape.masks[codec][position][value] >> uint(phase*8) & 255) << uint(lane*8)
+							}
+						}
+						count++
 					}
-					count++
 				}
+				a.shapeGroups[set][decoderOnly][codec] = groups
 			}
-			a.shapeGroups[set][codec] = groups
 		}
 	}
 }

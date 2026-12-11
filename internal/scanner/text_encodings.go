@@ -91,7 +91,7 @@ var mixedBase64Symbols = strings.NewReplacer("-", "+", "_", "/")
 // appendMixedBase64Views keeps the raw view before the separator-stripped
 // view, as for the other alphabets. Failed complete decodes need no copy of
 // their whole input. Prefix recovery still uses the original full carrier.
-func appendMixedBase64Views(out []decodedResult, text string, scratch []byte, minimum int) []decodedResult {
+func appendMixedBase64Views(out []decodedResult, text string, scratch []byte, minimum int, probe *knownPrefixProbe) []decodedResult {
 	if !strings.ContainsAny(text, "+/") || !strings.ContainsAny(text, "-_") {
 		return out
 	}
@@ -105,12 +105,14 @@ func appendMixedBase64Views(out []decodedResult, text string, scratch []byte, mi
 			raw = text[:mixedBase64DecodeEnd(text)]
 		}
 		mixed := mixedBase64Symbols.Replace(raw)
-		for _, decoded := range decodeBase64PaddingVariants(mixed, base64.StdEncoding, base64.RawStdEncoding, scratch, minimum) {
+		for _, decoded := range decodeBase64PaddingVariantsProbed(mixed, base64.StdEncoding, base64.RawStdEncoding, scratch, minimum, probe) {
 			out = appendBase64View(out, decoded)
 		}
+	} else if probe != nil && !probe.possible && len(text)*6/8 >= probe.minimum {
+		probe.noteRecovery(mixedBase64Symbols.Replace(text[:mixedBase64DecodeEnd(text)]), encodedTokenBase64Std, 6)
 	}
 	if normalized := normalizeMixedBase64Token(text); normalized != "" {
-		for _, decoded := range decodeBase64PaddingVariants(normalized, base64.StdEncoding, base64.RawStdEncoding, scratch, minimum) {
+		for _, decoded := range decodeBase64PaddingVariantsProbed(normalized, base64.StdEncoding, base64.RawStdEncoding, scratch, minimum, probe) {
 			out = appendBase64View(out, decoded)
 		}
 	}

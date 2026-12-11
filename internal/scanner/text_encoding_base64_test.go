@@ -49,7 +49,7 @@ func TestMixedBase64ViewsPreserveFullTransform(t *testing.T) {
 					}
 				}
 			}
-			if got := appendMixedBase64Views(nil, input, scratch, minimum); !reflect.DeepEqual(got, want) {
+			if got := appendMixedBase64Views(nil, input, scratch, minimum, nil); !reflect.DeepEqual(got, want) {
 				t.Fatalf("ordered views differ in case %d, minimum %d", i, minimum)
 			}
 		}
@@ -60,7 +60,7 @@ func TestMixedBase64OversizedRejectionDoesNotCopy(t *testing.T) {
 	input := "!" + strings.Repeat("ordinary prose +_- ", 8192)
 	scratch := make([]byte, base64DecodeScratchLen(input))
 	if allocations := testing.AllocsPerRun(1, func() {
-		if views := appendMixedBase64Views(nil, input, scratch, 0); len(views) != 0 {
+		if views := appendMixedBase64Views(nil, input, scratch, 0, nil); len(views) != 0 {
 			t.Fatal("oversized invalid carrier produced a view")
 		}
 	}); allocations != 0 {

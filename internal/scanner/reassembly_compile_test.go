@@ -44,7 +44,7 @@ func TestAssembledSyntaxReuseKeepsScannerPolicy(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(rebound.shapeGroups[textDLPCardPatterns][0]) == 0 || len(first.assembled.shapeGroups[textDLPCardPatterns][0]) != 0 {
+	if len(rebound.shapeGroups[textDLPCardPatterns][0][0]) == 0 || len(first.assembled.shapeGroups[textDLPCardPatterns][0][0]) != 0 {
 		t.Fatal("card partition crossed scanner instances")
 	}
 }

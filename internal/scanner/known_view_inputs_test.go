@@ -4,6 +4,7 @@
 package scanner
 
 import (
+	"encoding/base32"
 	"encoding/base64"
 	"encoding/hex"
 	"math/rand/v2"
@@ -196,5 +197,113 @@ func TestKnownViewInputsWalkOnceUnlessStateChanges(t *testing.T) {
 	}
 	if fresh := sc.decodedKnownSecretViews(text, &decodingMemo{}); len(fresh) != len(first) {
 		t.Fatalf("unshared walk produced %d views, shared first walk %d", len(fresh), len(first))
+	}
+}
+
+func TestKnownSecretBaseWalkReuseParity(t *testing.T) {
+	secret := []byte("test-only-value-" + "7zB3cGh5vKn8mQ")
+	t.Setenv("TEST_RECEIPT_PREFIX_SECRET", string(secret))
+	cfg := config.Defaults()
+	cfg.DLP.ScanEnv = true
+	sc := MustNew(cfg)
+	t.Cleanup(sc.Close)
+	const suffix = "!?"
+	for _, tc := range []struct {
+		name, input string
+		wantValue   bool
+		wantReuse   bool
+	}{
+		{name: "ordinary text", input: "prefix text %68ello", wantReuse: true},
+		{name: "base64", input: base64.StdEncoding.EncodeToString(secret), wantValue: true},
+		{name: "hex", input: hex.EncodeToString(secret), wantValue: true},
+		{name: "base32", input: base32.StdEncoding.EncodeToString(secret), wantValue: true},
+		{name: "base32hex", input: base32.HexEncoding.EncodeToString(secret), wantValue: true},
+		{name: "base64 damaged", input: base64.RawStdEncoding.EncodeToString(secret) + suffix, wantValue: true},
+		{name: "hex damaged", input: hex.EncodeToString(secret) + suffix + "0000", wantValue: true},
+		{name: "base32 damaged", input: base32.StdEncoding.WithPadding(base32.NoPadding).EncodeToString(secret) + suffix, wantValue: true},
+		{name: "base32hex damaged", input: base32.HexEncoding.WithPadding(base32.NoPadding).EncodeToString(secret) + suffix, wantValue: true},
+		{name: "base32hex stripped", input: "." + base32.HexEncoding.EncodeToString(secret), wantValue: true},
+		{name: "entity roots", input: "prefix: &amp;#65; and aGVsbG8="},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			withProbe := &decodingMemo{knownPrefixMinimum: minKnownSecretSubstringLen}
+			reference := new(decodingMemo)
+			want := sc.decodedKnownSecretViews(tc.input, reference)
+			got := sc.decodedKnownSecretViews(tc.input, withProbe)
+			if !slices.Equal(got, want) || withProbe.inspectionIncomplete() != reference.inspectionIncomplete() {
+				t.Fatalf("known-value views differ: got %q, want %q", got, want)
+			}
+			if tc.wantValue && !slices.ContainsFunc(got, func(view spanTextView) bool {
+				return strings.Contains(view.text, string(secret))
+			}) {
+				t.Fatal("known value is absent from the decoded views")
+			}
+			if tc.wantValue {
+				result := sc.ScanTextForReceiptDLP(t.Context(), tc.input)
+				if !slices.ContainsFunc(result.Matches, func(match TextDLPMatch) bool {
+					return match.PatternName == "Environment Variable Leak"
+				}) {
+					t.Fatalf("receipt scan missed the environment finding: %+v", result)
+				}
+			}
+			if tc.wantReuse {
+				if len(got) == 0 {
+					t.Fatal("fixture needs a nonempty base graph")
+				}
+				for key := range withProbe.views {
+					if key.minPrefix != 0 {
+						t.Fatal("the completed base walk was repeated")
+					}
+				}
+			}
+		})
+	}
+}
+
+func TestKnownSecretBaseWalkProbesEachBase32Alphabet(t *testing.T) {
+	// The full groups decode under standard base32, while W ends the
+	// base32hex prefix.
+	carrier := strings.Repeat("A", 32) + "WWWWWWWW"
+	probe := knownPrefixProbe{minimum: minKnownSecretSubstringLen}
+	appendBase32AlphabetDecodes(nil, carrier, 0, base32Alphabets, &probe)
+	if !probe.possible {
+		t.Fatal("a complete standard-alphabet view hid possible recovery in the hex alphabet")
+	}
+}
+
+func TestKnownSecretBaseWalkProbesGrowingShortView(t *testing.T) {
+	// Each three-byte exponent decodes to a four-byte Unicode scalar.
+	carrier := strings.TrimSuffix(strings.Repeat("1e5,", minDecimalCodeRun), ",")
+	result := evaluateDecode(decodingMemoKey{text: carrier, includeURL: true, knownMinimum: 4 * minDecimalCodeRun})
+	if !result.complete || !result.knownOnlyBranch {
+		t.Fatal("the walk did not account for expansion from an otherwise filtered parent")
+	}
+}
+
+func TestKnownSecretBaseWalkReuseSeeded(t *testing.T) {
+	cfg := config.Defaults()
+	cfg.DLP.ScanEnv = false
+	sc := MustNew(cfg)
+	t.Cleanup(sc.Close)
+	rng := rand.New(rand.NewPCG(1821, 2999)) // #nosec G404 -- deterministic parity fixtures.
+	const alphabet = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz+-/_=!?&%\r\n"
+	for i := range 600 {
+		raw := make([]byte, 4+rng.IntN(120))
+		for j := range raw {
+			raw[j] = alphabet[rng.IntN(len(alphabet))]
+		}
+		text := string(raw)
+		if i%3 == 0 {
+			text = base64.RawStdEncoding.EncodeToString(raw)
+		}
+		minimum := uint8(1 + i%minKnownSecretSubstringLen)
+		sc.minEnvSecretLen = int(minimum)
+		ref := new(decodingMemo)
+		candidate := &decodingMemo{knownPrefixMinimum: minimum}
+		want := sc.decodedKnownSecretViews(text, ref)
+		got := sc.decodedKnownSecretViews(text, candidate)
+		if !slices.Equal(got, want) || ref.inspectionIncomplete() != candidate.inspectionIncomplete() {
+			t.Fatalf("case %d min %d: known-value views differ for %q", i, minimum, text)
+		}
 	}
 }

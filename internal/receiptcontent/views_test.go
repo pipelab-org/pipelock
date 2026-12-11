@@ -582,7 +582,7 @@ func TestIncompleteDetectorReturnsScanError(t *testing.T) {
 		}
 	}
 	det := func(context.Context, string) scanner.TextDLPResult { return scanner.TextDLPResult{Incomplete: true} }
-	f, err := bridgeFragments(t.Context(), det, []fragmentPiece{{text: "first", pos: 0}}, []fragmentPiece{{text: "second", pos: 1}}, 2)
+	f, err := bridgeFragmentsWithSkip(t.Context(), det, []fragmentPiece{{text: "first", pos: 0}}, []fragmentPiece{{text: "second", pos: 1}}, 2, bridgeCoverage{})
 	if f != nil || !errors.Is(err, scanner.ErrTextDLPIncomplete) {
 		t.Fatalf("bridged fragments: finding=%+v error=%v", f, err)
 	}

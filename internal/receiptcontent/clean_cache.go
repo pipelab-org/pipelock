@@ -9,6 +9,7 @@ import (
 	"crypto/sha256"
 	"fmt"
 	"io"
+	"slices"
 	"sync"
 
 	"github.com/luckyPipewrench/pipelock/internal/scanner"
@@ -28,14 +29,27 @@ const (
 
 	// cleanTupleRingSize bounds how many recent clean fragment-part tuples
 	// are remembered for exact order-preserving subsequence skipping.
-	cleanTupleRingSize = 16
+	cleanTupleRingSize = 64
+	// Wider admitted projections still run the full search without tuple reuse.
+	maxCleanTupleParts = 64
 )
 
 type cleanDigest [16]byte
 
+type cleanTuplePart struct {
+	digest cleanDigest
+	bridge bool
+}
+
 type cleanTupleEntry struct {
 	maxSize int
-	digests []cleanDigest
+	parts   []cleanTuplePart
+}
+
+type cleanTupleRing struct {
+	mu      sync.RWMutex
+	entries []cleanTupleEntry
+	next    int
 }
 
 type cleanShard struct {
@@ -61,11 +75,10 @@ type cleanCache struct {
 // to 128 bits; the key is random per cache, so text is never retained and no
 // one outside the process can choose a colliding pair.
 type CachedDetector struct {
-	det       Detector
-	cache     cleanCache
-	tuplesMu  sync.Mutex
-	tuples    []cleanTupleEntry
-	tupleNext int
+	det          Detector
+	cache        cleanCache
+	tuples       cleanTupleRing
+	bridgeTuples cleanTupleRing
 }
 
 // NewCachedDetector wraps det with a clean-result cache of about entries
@@ -115,29 +128,86 @@ func (d *CachedDetector) Scan(ctx context.Context, p *Projection) (Report, error
 // combination whose parts are all marked true is guaranteed clean under this
 // immutable scanner generation.
 func (d *CachedDetector) matchCleanSubsequence(parts []string, maxSize int) []bool {
-	if d == nil || len(parts) < 2 {
+	if len(parts) < 2 || len(parts) > maxCleanTupleParts {
 		return nil
 	}
-	digests := make([]cleanDigest, len(parts))
+	return d.tuples.match(d.tupleParts(parts), maxSize)
+}
+
+func (d *CachedDetector) recordCleanTuple(parts []string, maxSize int) {
+	if len(parts) >= 2 && len(parts) <= maxCleanTupleParts {
+		d.tuples.record(d.tupleParts(parts), maxSize)
+	}
+}
+
+func (d *CachedDetector) tupleParts(parts []string) []cleanTuplePart {
+	keys := make([]cleanTuplePart, len(parts))
 	for i, part := range parts {
-		digests[i] = d.cache.digest(part)
+		keys[i].digest = d.cache.digest(part)
 	}
-	d.tuplesMu.Lock()
-	defer d.tuplesMu.Unlock()
-	if len(d.tuples) == 0 {
-		return nil
+	return keys
+}
+
+func (d *CachedDetector) matchCleanBridgeSubsequence(cands, bridges []fragmentPiece, bridgeSize int) bridgeCoverage {
+	if len(cands)+len(bridges) > maxCleanTupleParts {
+		return bridgeCoverage{}
 	}
+	parts := d.bridgeTupleParts(cands, bridges)
+	covered := d.bridgeTuples.match(parts, bridgeSize)
+	if covered == nil {
+		return bridgeCoverage{}
+	}
+	mask := bridgeCoverage{cands: make([]bool, 0, len(cands)), bridges: make([]bool, 0, len(bridges))}
+	for i, part := range parts {
+		if part.bridge {
+			mask.bridges = append(mask.bridges, covered[i])
+		} else {
+			mask.cands = append(mask.cands, covered[i])
+		}
+	}
+	return mask
+}
+
+func (d *CachedDetector) recordCleanBridgeTuple(cands, bridges []fragmentPiece, bridgeSize int) {
+	if len(cands)+len(bridges) <= maxCleanTupleParts {
+		d.bridgeTuples.record(d.bridgeTupleParts(cands, bridges), bridgeSize)
+	}
+}
+
+// The relative position of a bridge and its candidates determines the two
+// four-piece orders. Match the interleaved projection, including each role,
+// so all subsets of a matched subsequence retain those same orders.
+func (d *CachedDetector) bridgeTupleParts(cands, bridges []fragmentPiece) []cleanTuplePart {
+	parts := make([]cleanTuplePart, 0, len(cands)+len(bridges))
+	for _, candidate := range cands {
+		for len(bridges) > 0 && bridges[0].pos < candidate.pos {
+			parts = append(parts, cleanTuplePart{digest: d.cache.digest(bridges[0].text), bridge: true})
+			bridges = bridges[1:]
+		}
+		parts = append(parts, cleanTuplePart{digest: d.cache.digest(candidate.text)})
+	}
+	for _, bridge := range bridges {
+		parts = append(parts, cleanTuplePart{digest: d.cache.digest(bridge.text), bridge: true})
+	}
+	return parts
+}
+
+func (r *cleanTupleRing) match(parts []cleanTuplePart, maxSize int) []bool {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
 	var bestMask []bool
-	bestLen := 1 // need at least 2 matched parts to skip any pair
-	for _, entry := range d.tuples {
-		if entry.maxSize < maxSize || len(entry.digests) <= bestLen {
+	bestLen := 1 // need at least two matched parts to skip any pair
+	for i := range r.entries {
+		// New projections usually change only the most recent tuple's target.
+		entry := r.entries[(r.next+len(r.entries)-1-i)%len(r.entries)]
+		if entry.maxSize < maxSize || len(entry.parts) <= bestLen {
 			continue
 		}
-		mask, matched := lcsDigestMask(digests, entry.digests)
+		mask, matched := lcsDigestMask(parts, entry.parts)
 		if matched > bestLen {
 			bestLen = matched
 			bestMask = mask
-			if bestLen == len(parts) {
+			if bestLen >= len(parts)-1 {
 				break
 			}
 		}
@@ -145,43 +215,26 @@ func (d *CachedDetector) matchCleanSubsequence(parts []string, maxSize int) []bo
 	return bestMask
 }
 
-func (d *CachedDetector) recordCleanTuple(parts []string, maxSize int) {
-	if d == nil || len(parts) < 2 {
-		return
-	}
-	digests := make([]cleanDigest, len(parts))
-	for i, part := range parts {
-		digests[i] = d.cache.digest(part)
-	}
-	entry := cleanTupleEntry{maxSize: maxSize, digests: digests}
-	d.tuplesMu.Lock()
-	defer d.tuplesMu.Unlock()
-	// Avoid duplicating an identical entry already in the ring.
-	for i := range d.tuples {
-		if len(d.tuples[i].digests) == len(digests) && d.tuples[i].maxSize >= maxSize {
-			same := true
-			for j := range digests {
-				if d.tuples[i].digests[j] != digests[j] {
-					same = false
-					break
-				}
-			}
-			if same {
-				return
-			}
+func (r *cleanTupleRing) record(parts []cleanTuplePart, maxSize int) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for _, entry := range r.entries {
+		if entry.maxSize >= maxSize && slices.Equal(entry.parts, parts) {
+			return
 		}
 	}
-	if len(d.tuples) < cleanTupleRingSize {
-		d.tuples = append(d.tuples, entry)
-		return
+	entry := cleanTupleEntry{maxSize: maxSize, parts: parts}
+	if len(r.entries) < cleanTupleRingSize {
+		r.entries = append(r.entries, entry)
+	} else {
+		r.entries[r.next] = entry
 	}
-	d.tuples[d.tupleNext] = entry
-	d.tupleNext = (d.tupleNext + 1) % cleanTupleRingSize
+	r.next = (r.next + 1) % cleanTupleRingSize
 }
 
 // lcsDigestMask finds a longest common order-preserving subsequence between a
 // and b, returning a mask over a and its length.
-func lcsDigestMask(a, b []cleanDigest) ([]bool, int) {
+func lcsDigestMask(a, b []cleanTuplePart) ([]bool, int) {
 	n, m := len(a), len(b)
 	// Fast path: equal-length tuples differing in one or few positions.
 	if n == m {
@@ -202,9 +255,9 @@ func lcsDigestMask(a, b []cleanDigest) ([]bool, int) {
 			return mask, matched
 		}
 	}
-	// General exact LCS over small slices (n, m <= SubsequenceMaxParts).
+	// Both dimensions are bounded by maxCleanTupleParts.
 	cols := m + 1
-	dp := make([]uint16, (n+1)*cols)
+	var dp [(maxCleanTupleParts + 1) * (maxCleanTupleParts + 1)]uint8
 	for i := n - 1; i >= 0; i-- {
 		row := i * cols
 		nextRow := (i + 1) * cols
