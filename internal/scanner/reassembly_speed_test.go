@@ -6,6 +6,7 @@ package scanner
 import (
 	"context"
 	"encoding/base64"
+	"fmt"
 	"reflect"
 	"regexp"
 	"strings"
@@ -109,23 +110,51 @@ func TestReassemblyEmptyTerminalReuse(t *testing.T) {
 func TestReassemblyEmptyRetentionBounds(t *testing.T) {
 	p := reassemblyMarkerPlan(t)
 	key := assembledEmptyKey{p, "record", textDLPAllPatterns, false}
-	p.emptyTerminalBytes = maxDecodeTotalBytes
+	targetShard := emptyTerminalShardIndex(key)
+	sh := &p.emptyShards[targetShard]
+
+	oversize := assembledEmptyKey{p, strings.Repeat("a", emptyTerminalShardBytes+1), textDLPAllPatterns, false}
+	p.emptyTerminal(oversize, true)
+	for i := range p.emptyShards {
+		if len(p.emptyShards[i].cur) != 0 {
+			t.Fatal("byte retention limit ignored")
+		}
+	}
+
+	var firstInShard, secondInShard assembledEmptyKey
+	filled := 0
+	for index := 1; filled < emptyTerminalShardCap; index++ {
+		cand := assembledEmptyKey{p, fmt.Sprintf("entry-%d", index), textDLPAllPatterns, false}
+		if emptyTerminalShardIndex(cand) != targetShard {
+			continue
+		}
+		p.emptyTerminal(cand, true)
+		switch filled {
+		case 0:
+			firstInShard = cand
+		case 1:
+			secondInShard = cand
+		}
+		filled++
+	}
+	if !p.emptyTerminal(firstInShard, false) {
+		t.Fatal("full shard lost existing proof")
+	}
 	p.emptyTerminal(key, true)
-	if len(p.emptyTerminals) != 0 {
-		t.Fatal("byte retention limit ignored")
+	if len(sh.cur) != 1 || len(sh.prev) != emptyTerminalShardCap || !p.emptyTerminal(key, false) || !p.emptyTerminal(firstInShard, false) {
+		t.Fatal("entry limit did not roll over to a new generation")
 	}
-	p.emptyTerminalBytes = 0
-	p.emptyTerminals = make(map[assembledEmptyKey]struct{}, maxDecodeCandidates)
-	for index := range maxDecodeCandidates {
-		p.emptyTerminals[assembledEmptyKey{p, string(rune(index)), textDLPAllPatterns, false}] = struct{}{}
+	if len(sh.cur) != 1 || sh.bytes != len(key.text) {
+		t.Fatal("reading the previous generation changed current retention")
 	}
-	existing := assembledEmptyKey{p, string(rune(1)), textDLPAllPatterns, false}
-	if !p.emptyTerminal(existing, true) {
-		t.Fatal("full cache lost existing proof")
+	largeText := strings.Repeat("b", emptyTerminalShardBytes)
+	large := assembledEmptyKey{p, largeText, textDLPAllPatterns, false}
+	for suffix := 0; emptyTerminalShardIndex(large) != targetShard; suffix++ {
+		large.text = fmt.Sprintf("%x", suffix) + largeText[len(fmt.Sprintf("%x", suffix)):]
 	}
-	p.emptyTerminal(key, true)
-	if len(p.emptyTerminals) != maxDecodeCandidates || p.emptyTerminal(key, false) {
-		t.Fatal("entry retention limit ignored")
+	p.emptyTerminal(large, true)
+	if !p.emptyTerminal(large, false) || p.emptyTerminal(secondInShard, false) {
+		t.Fatal("byte limit did not evict the oldest generation")
 	}
 	body := reassemblyBang(base64.RawStdEncoding.EncodeToString([]byte("MARK1234")))
 	memo := &decodingMemo{reassemblyPlan: p, reassemblyDeferred: true}

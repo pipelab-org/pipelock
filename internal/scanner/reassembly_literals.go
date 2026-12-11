@@ -122,15 +122,26 @@ type reassemblyRef struct {
 	skip uint8
 }
 
+const (
+	emptyTerminalShards     = 16
+	emptyTerminalShardCap   = maxDecodeCandidates / emptyTerminalShards
+	emptyTerminalShardBytes = maxDecodeTotalBytes / emptyTerminalShards
+)
+
+type emptyTerminalShard struct {
+	mu    sync.RWMutex
+	cur   map[assembledEmptyKey]struct{}
+	prev  map[assembledEmptyKey]struct{}
+	bytes int
+}
+
 type reassemblyPlan struct {
-	emptyMu            sync.RWMutex
-	emptyTerminals     map[assembledEmptyKey]struct{}
-	emptyTerminalBytes int
-	keywords           bool
-	kindInsensitive    bool
-	patterns           []*compiledPattern
-	required           [][]string
-	assembled          *assembledPlan
+	emptyShards     [emptyTerminalShards]emptyTerminalShard
+	keywords        bool
+	kindInsensitive bool
+	patterns        []*compiledPattern
+	required        [][]string
+	assembled       *assembledPlan
 }
 
 func newReassemblyPlan(patterns []*compiledPattern) (*reassemblyPlan, error) {

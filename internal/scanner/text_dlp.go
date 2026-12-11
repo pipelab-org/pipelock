@@ -1035,6 +1035,12 @@ func (s *Scanner) scanTextForDLPDetectors(ctx context.Context, text string, opts
 		decodes.inbound = !opts.receiptCards && (!opts.scanSecretLeak || inboundDirection(ctx))
 	}
 	if decodes != nil {
+		if opts.receiptCards && opts.scanSecretLeak && (len(s.envSecrets) > 0 || len(s.fileSecrets) > 0) {
+			minimum := min(minKnownSecretSubstringLen, s.minEnvSecretLen)
+			if minimum > 0 && minimum <= minKnownSecretSubstringLen {
+				decodes.knownPrefixMinimum = uint8(minimum)
+			}
+		}
 		decodes.reassemblyPlan = s.reassemblyPlan
 		if !decodes.reassemblyPatternSelected {
 			decodes.reassemblyPatterns = opts.patterns
@@ -1143,8 +1149,9 @@ func (s *Scanner) scanTextForDLPDetectorsInner(ctx context.Context, text string,
 	// prepended to results; main scanner also runs to capture additional
 	// findings (env leaks, seed phrases, non-core patterns).
 	var coreMatches []TextDLPMatch
+	var cleanedRun decodedRun
 	if opts.patterns != textDLPCardPatterns {
-		coreMatches = s.scanCoreDLPWithPositions(text, decodes, positions)
+		coreMatches = s.scanCoreDLPWithPositions(text, cleaned, decodes, positions, &cleanedRun)
 	}
 
 	var userinfoMatches []TextDLPMatch
@@ -1370,7 +1377,7 @@ func (s *Scanner) scanTextForDLPDetectorsInner(ctx context.Context, text string,
 	if !decodes.stopRequested() && htmlDecoded != cleaned {
 		decodes.registerKeywordTransform(cleaned, htmlDecoded, encodingHTML)
 		matches = append(matches, opts.patterns.selectMatches(s.matchDLPPatternsWithDecodes(htmlDecoded, encodingHTML, htmlDecoded, decodes, positions, matchingHTML))...)
-		matches = append(matches, s.decodeAndMatchWithDecodes(htmlDecoded, decodes, opts.patterns)...)
+		matches = append(matches, s.decodeAndMatchWithDecodes(htmlDecoded, decodes, opts.patterns, decodedRun{})...)
 	}
 
 	// Junk percent escapes inside a credential ("AKIA%zz%49OSF...") make
@@ -1436,11 +1443,11 @@ func (s *Scanner) scanTextForDLPDetectorsInner(ctx context.Context, text string,
 	wholeCleanedClean := false
 	if !decodes.stopRequested() {
 		before := len(matches)
-		matches = append(matches, s.decodeAndMatchWithDecodes(cleaned, decodes, opts.patterns)...)
+		matches = append(matches, s.decodeAndMatchWithDecodes(cleaned, decodes, opts.patterns, cleanedRun)...)
 		wholeCleanedClean = len(matches) == before && !decodes.stopRequested()
 	}
 	if !decodes.stopRequested() && (normalize.ContainsTags(text) || (hasTextEncoding(text) && text != cleaned)) {
-		matches = append(matches, s.decodeAndMatchWithDecodes(text, decodes, opts.patterns)...)
+		matches = append(matches, s.decodeAndMatchWithDecodes(text, decodes, opts.patterns, decodedRun{})...)
 	}
 
 	// Segment-level encoding detection: split text on URL/path delimiters and
@@ -1523,12 +1530,12 @@ func (s *Scanner) scanTextForDLPDetectorsInner(ctx context.Context, text string,
 
 // decodeAndMatchWithDecodes runs DLP patterns over every bounded fixpoint
 // decode candidate, reusing views within the calling scan.
-func (s *Scanner) decodeAndMatchWithDecodes(text string, decodes *decodingMemo, patterns textDLPPatternSet) []TextDLPMatch {
+func (s *Scanner) decodeAndMatchWithDecodes(text string, decodes *decodingMemo, patterns textDLPPatternSet, run decodedRun) []TextDLPMatch {
 	if decodes.stopRequested() {
 		return nil
 	}
 	var matches []TextDLPMatch
-	for _, d := range decodes.decode(text, true) {
+	for _, d := range decodes.decodeWithRun(text, true, &run) {
 		if decodes.stopRequested() {
 			return matches
 		}

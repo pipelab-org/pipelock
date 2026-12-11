@@ -4,8 +4,10 @@
 package scanner
 
 import (
+	"encoding/base64"
 	"encoding/hex"
 	"fmt"
+	"reflect"
 	"slices"
 	"strings"
 	"sync"
@@ -49,4 +51,38 @@ func TestReassemblyConcurrentSharedViews(t *testing.T) {
 	for err := range failures {
 		t.Error(err)
 	}
+}
+
+func TestReassemblyConcurrentReceiptViews(t *testing.T) {
+	cfg := config.Defaults()
+	cfg.DLP.ScanEnv = false
+	cfg.DLP.Patterns = append(cfg.DLP.Patterns, config.DLPPattern{
+		Name: "Receipt fixture", Regex: `RECEIPT-CHECK-[0-9]{6}`, Severity: config.SeverityHigh,
+	})
+	sc := MustNew(cfg)
+	t.Cleanup(sc.Close)
+	clean := base64.StdEncoding.EncodeToString([]byte("ordinary receipt text"))
+	matched := base64.StdEncoding.EncodeToString([]byte("RECEIPT-CHECK-" + "123456"))
+	texts := []string{clean, matched, clean + " | " + matched}
+	reference := make([]TextDLPResult, len(texts))
+	for i, value := range texts {
+		reference[i] = sc.ScanTextForReceiptDLP(t.Context(), value)
+	}
+	if !reference[0].Clean || reference[1].Clean {
+		t.Fatal("fixture needs both a clean view and a detected value")
+	}
+	ctx, release := WithSharedDecodes(t.Context())
+	defer release()
+	var group sync.WaitGroup
+	for range 4 {
+		group.Go(func() {
+			for i, value := range texts {
+				got := sc.ScanTextForReceiptDLP(ctx, value)
+				if !reflect.DeepEqual(got, reference[i]) {
+					t.Errorf("shared receipt view %d: got %+v, want %+v", i, got, reference[i])
+				}
+			}
+		})
+	}
+	group.Wait()
 }

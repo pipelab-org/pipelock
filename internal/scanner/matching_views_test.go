@@ -323,7 +323,7 @@ func TestMatchingViewDecoderClassParity(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			for _, prefix := range []int{0, 1, 4} {
-				got := decodeEncodingsModeInto(nil, tc.text, prefix)
+				got := decodeEncodingsMode(tc.text, prefix)
 				want := decodeEncodingsByClass(nil, tc.text, prefix, decoderAll)
 				if !reflect.DeepEqual(got, want) {
 					t.Fatalf("prefix=%d: got %v, want %v", prefix, got, want)

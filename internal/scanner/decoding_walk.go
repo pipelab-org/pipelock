@@ -6,7 +6,64 @@ package scanner
 import (
 	"slices"
 	"strings"
+	"unsafe"
 )
+
+// knownPrefixProbe records where the normal walk cannot prove that the
+// known-prefix walk stays within its completed graph. Each decoder supplies
+// evidence from its own error, truncation or normalization branch.
+type knownPrefixProbe struct {
+	minimum     int
+	possible    bool         // current codec may recover a prefix
+	recovery    decoderClass // codecs that may recover on this step
+	extraHex    bool
+	branched    bool // any step may differ from the ordinary walk
+	unsupported bool // other phases or a filtered parent can change the graph
+	steps       []knownPrefixStep
+}
+
+// Each first-phase parent admits an ordered, contiguous range in the base
+// result. The end offset and recovery flags suffice to replay that range.
+type knownPrefixStep struct {
+	end      uint16
+	recovery decoderClass
+	extraHex bool
+}
+
+const (
+	_                   uint16 = maxDecodeCandidates
+	knownPrefixStepSize        = int(unsafe.Sizeof(knownPrefixStep{}))
+)
+
+func (p *knownPrefixProbe) finishCodec(class decoderClass) {
+	if p != nil && p.possible {
+		p.recovery |= class
+		p.possible = false
+	}
+}
+
+// noteRecovery bounds prefix output by the leading data symbols. Go's
+// codecs ignore CR/LF; padding can end a group but cannot contribute bits.
+func (p *knownPrefixProbe) noteRecovery(value string, kind encodedTokenKind, width int) {
+	if p == nil || p.possible || len(value)*width/8 < p.minimum {
+		return
+	}
+	need := (p.minimum*8 + width - 1) / width
+	for i := range len(value) {
+		c := value[i]
+		if c == '\r' || c == '\n' {
+			continue
+		}
+		if c == '=' || !encodedTokenBytes[kind][c] {
+			return
+		}
+		need--
+		if need == 0 {
+			p.possible = true
+			return
+		}
+	}
+}
 
 type outboundDecodePause struct{ state *outboundDecodeState }
 
@@ -16,6 +73,7 @@ type outboundDecodeOptions struct {
 	withHTML   bool
 	sources    *keywordDecodeSources
 	pause      *outboundDecodePause
+	probe      *knownPrefixProbe
 }
 
 type outboundDecodeState struct {
@@ -124,10 +182,16 @@ func decodeOutboundWalk(out []decodedResult, queue []string, start []decodedResu
 	views := scratch[:0]
 	for head := 0; head < len(queue); head++ {
 		var stepComplete bool
-		views, stepComplete = decodeEncodingsOnceInto(views[:0], queue[head], opts.includeURL, opts.minPrefix, opts.withHTML)
+		views, stepComplete = decodeEncodingsOnceProbed(views[:0], queue[head], opts.includeURL, opts.minPrefix, opts.withHTML, opts.probe)
 		complete = complete && stepComplete
 		charged := head < freeRoots
+		shortParent := opts.probe != nil && len(queue[head]) < opts.probe.minimum
 		for next, d := range views {
+			if shortParent && len(d.text) >= opts.probe.minimum {
+				// Removing the short parent could move the child's first
+				// admission to a different path and alter recursive charges.
+				opts.probe.unsupported = true
+			}
 			if opts.sources != nil {
 				d.source = opts.sources.add(queue[head], d.text, d.encoding)
 			}
@@ -158,6 +222,11 @@ func decodeOutboundWalk(out []decodedResult, queue []string, start []decodedResu
 				}
 				return out, false
 			}
+		}
+		if end := len(out); opts.probe != nil && !opts.withHTML && end <= maxDecodeCandidates {
+			opts.probe.steps = append(opts.probe.steps, knownPrefixStep{uint16(end), opts.probe.recovery, opts.probe.extraHex})
+			opts.probe.branched = opts.probe.branched || opts.probe.recovery != 0 || opts.probe.extraHex
+			opts.probe.recovery, opts.probe.extraHex = 0, false
 		}
 	}
 	return out, complete
@@ -205,5 +274,7 @@ func decodeKnownEncodingsForScan(text string, includeURL bool, minPrefix int, mo
 	if len(collected) == 0 {
 		return nil, complete
 	}
+	// This is the ownership copy from scratch storage, made only on a
+	// fresh walk. The memo publishes the result as an immutable slice.
 	return slices.Clone(collected), complete
 }

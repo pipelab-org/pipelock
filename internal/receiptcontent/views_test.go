@@ -582,7 +582,7 @@ func TestIncompleteDetectorReturnsScanError(t *testing.T) {
 		}
 	}
 	det := func(context.Context, string) scanner.TextDLPResult { return scanner.TextDLPResult{Incomplete: true} }
-	f, err := bridgeFragments(t.Context(), det, []fragmentPiece{{text: "first", pos: 0}}, []fragmentPiece{{text: "second", pos: 1}}, 2)
+	f, err := bridgeFragmentsWithSkip(t.Context(), det, []fragmentPiece{{text: "first", pos: 0}}, []fragmentPiece{{text: "second", pos: 1}}, 2, bridgeCoverage{})
 	if f != nil || !errors.Is(err, scanner.ErrTextDLPIncomplete) {
 		t.Fatalf("bridged fragments: finding=%+v error=%v", f, err)
 	}
@@ -605,4 +605,55 @@ func TestBridgeBudgetRefusesBeforeFragmentCalls(t *testing.T) {
 	if !errors.As(err, &rejected) || rejected.View != ViewBudget {
 		t.Fatalf("scan error = %v, want a bridge budget refusal", err)
 	}
+}
+
+type cancelOnNthErrCtx struct {
+	context.Context
+	failOn int
+	calls  int
+}
+
+func (c *cancelOnNthErrCtx) Err() error {
+	c.calls++
+	if c.calls >= c.failOn {
+		return context.Canceled
+	}
+	return c.Context.Err()
+}
+
+func TestBridgeCoverageSkipCancellation(t *testing.T) {
+	cands := []fragmentPiece{{text: "first", pos: 0}}
+	bridges := []fragmentPiece{{text: "second", pos: 1}}
+	covered := bridgeCoverage{cands: []bool{true}, bridges: []bool{true}}
+	det := func(context.Context, string) scanner.TextDLPResult {
+		t.Fatal("detector called despite full bridge coverage")
+		return scanner.TextDLPResult{Clean: true}
+	}
+
+	t.Run("canceled at entry", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		cancel()
+		f, err := bridgeFragmentsWithSkip(ctx, det, cands, bridges, 2, covered)
+		if f != nil || !errors.Is(err, scanner.ErrTextDLPIncomplete) {
+			t.Fatalf("entry cancel: finding=%+v error=%v, want nil, ErrTextDLPIncomplete", f, err)
+		}
+	})
+
+	t.Run("canceled at exit", func(t *testing.T) {
+		ctx := &cancelOnNthErrCtx{Context: t.Context(), failOn: 2}
+		f, err := bridgeFragmentsWithSkip(ctx, det, cands, bridges, 2, covered)
+		if f != nil || !errors.Is(err, scanner.ErrTextDLPIncomplete) {
+			t.Fatalf("exit cancel: finding=%+v error=%v, want nil, ErrTextDLPIncomplete", f, err)
+		}
+		if ctx.calls != 2 {
+			t.Fatalf("exit cancel checked ctx.Err() %d times, want 2", ctx.calls)
+		}
+	})
+
+	t.Run("uncanceled control", func(t *testing.T) {
+		f, err := bridgeFragmentsWithSkip(t.Context(), det, cands, bridges, 2, covered)
+		if f != nil || err != nil {
+			t.Fatalf("uncanceled control: finding=%+v error=%v, want nil, nil", f, err)
+		}
+	})
 }
