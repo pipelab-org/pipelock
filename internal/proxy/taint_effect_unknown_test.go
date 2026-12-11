@@ -590,8 +590,15 @@ func TestForwardIntentRecordsExposureDuringBodyScan(t *testing.T) {
 // When a candidate body override cannot decide (the body doesn't match, is too
 // large to buffer, or fails mid-read), the balanced effect-unknown path must
 // still forward the original bytes unchanged, or surface the read error rather
-// than send a truncated body.
-func TestForwardBalancedBodyOverrideBufferingFallbacks(t *testing.T) {
+// than send a truncated body. Forward and intercept buffer separately.
+func TestBalancedBodyOverrideBufferingFallbacks(t *testing.T) {
+	for _, scheme := range []string{"http", "https"} {
+		t.Run(scheme, func(t *testing.T) { testBalancedBodyOverrideBufferingFallbacks(t, scheme) })
+	}
+}
+
+func testBalancedBodyOverrideBufferingFallbacks(t *testing.T, scheme string) {
+	t.Helper()
 	const limit = 64
 	oversized := taintFormBody + "&note=" + strings.Repeat("x", 2*limit)
 	for _, tc := range []struct {
@@ -608,12 +615,12 @@ func TestForwardBalancedBodyOverrideBufferingFallbacks(t *testing.T) {
 		}, -1, "", true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			p, _, _, _, _ := newTaintInterceptFixture(t, func(cfg *config.Config) {
+			p, _, _, _, ic := newTaintInterceptFixture(t, func(cfg *config.Config) {
 				cfg.ForwardProxy.Enabled = true
 				cfg.Taint.Policy = config.ModeBalanced
 				cfg.RequestBodyScanning.Enabled = false
 				cfg.RequestBodyScanning.MaxBodyBytes = limit
-				cfg.Taint.TrustOverrides = []config.TaintTrustOverride{taintFormTestOverride("http")}
+				cfg.Taint.TrustOverrides = []config.TaintTrustOverride{taintFormTestOverride(scheme)}
 				cfg.DNS.HostOverrides = map[string][]string{"api.vendor.example": {"93.184.216.34"}}
 			})
 			rec := &SessionState{}
@@ -622,19 +629,27 @@ func TestForwardBalancedBodyOverrideBufferingFallbacks(t *testing.T) {
 			var calls int
 			var forwarded []byte
 			var readErr error
-			p.client = &http.Client{Transport: forwardBoundaryRoundTripper(func(r *http.Request) (*http.Response, error) {
+			upstream := forwardBoundaryRoundTripper(func(r *http.Request) (*http.Response, error) {
 				calls++
 				forwarded, readErr = io.ReadAll(r.Body)
 				if readErr != nil {
 					return nil, readErr
 				}
 				return &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": {"text/plain"}}, Body: io.NopCloser(strings.NewReader("ok")), Request: r}, nil
-			})}
-			req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "http://"+taintFormRoute, tc.body())
+			})
+			p.client = &http.Client{Transport: upstream}
+			handler := http.Handler(http.HandlerFunc(p.handleForwardHTTP))
+			if scheme == "https" {
+				ic.Recorder = rec
+				ic.TargetHost, ic.TargetPort = "api.vendor.example", "443"
+				handler = newInterceptHandler(ic, upstream)
+			}
+			req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, scheme+"://"+taintFormRoute, tc.body())
+			req.RemoteAddr = net.JoinHostPort(testLoopbackIP, "43211")
 			req.ContentLength = tc.length
 			req.Header.Set("Content-Type", taintFormMediaType)
 			w := httptest.NewRecorder()
-			p.handleForwardHTTP(w, req)
+			handler.ServeHTTP(w, req)
 			if tc.wantError {
 				if w.Code == http.StatusOK {
 					t.Fatalf("partial read forwarded as success: status=%d forwarded=%q", w.Code, forwarded)
