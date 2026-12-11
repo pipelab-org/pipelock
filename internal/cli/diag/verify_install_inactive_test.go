@@ -216,3 +216,20 @@ func TestCheckScanningInjectionAcceptsEnforcingActions(t *testing.T) {
 		})
 	}
 }
+
+// A strip or ask injection finding decides a denial, so it must not be
+// reported as observed-but-not-blocked even when another wording setting is warn.
+func TestInjectionObservedNotBlockedCountsEnforcingActions(t *testing.T) {
+	cfg := config.Defaults()
+	cfg.PromptInjectionDetection = &config.PromptInjectionDetection{Action: config.ActionWarn}
+	for _, action := range []string{config.ActionBlock, config.ActionStrip, config.ActionAsk} {
+		d := decide.Decision{Outcome: decide.Deny, Evidence: []decide.Evidence{{Scanner: scanner.DecideInjectionLabel, Action: action}}}
+		if got := injectionObservedNotBlocked(cfg, d); got != "" {
+			t.Errorf("action %s reported %q, want enforced", action, got)
+		}
+	}
+	d := decide.Decision{Outcome: decide.Allow, Evidence: []decide.Evidence{{Scanner: scanner.DecideInjectionLabel, Action: config.ActionWarn}}}
+	if got := injectionObservedNotBlocked(cfg, d); got == "" {
+		t.Error("warn-only finding was not reported as observed but not blocked")
+	}
+}

@@ -619,7 +619,8 @@ func injectionObservedNotBlocked(cfg *config.Config, d decide.Decision) string {
 	for _, e := range d.Evidence {
 		if e.Scanner == scanner.DecideInjectionLabel {
 			observed = true
-			blocking = blocking || e.Action == config.ActionBlock
+			// Any non-warn action decides a denial, as in checkScanningInjection.
+			blocking = blocking || e.Action != config.ActionWarn
 		}
 	}
 	if !observed {
