@@ -360,10 +360,29 @@ func (p Policy) ValidatePrivateAuditPath(path string) error {
 	if parent != canonicalParent {
 		return fmt.Errorf("set logging.file to a canonical path outside sandbox filesystem grants")
 	}
-	if pathCovers(resolved.Workspace, path) ||
-		slices.ContainsFunc(resolved.AllowReadDirs, func(dir string) bool { return pathCovers(dir, path) }) ||
-		slices.ContainsFunc(resolved.AllowRWDirs, func(dir string) bool { return pathCovers(dir, path) }) ||
-		slices.Contains(resolved.AllowReadFiles, path) || slices.Contains(resolved.AllowRWFiles, path) {
+	// Grants may stay relative after resolution; the kernel resolves them
+	// against the working directory, so compare them the same way.
+	covers := func(grant string) bool {
+		if grant == "" {
+			return false
+		}
+		abs, absErr := filepath.Abs(grant)
+		if absErr != nil {
+			return true // cannot place the grant: refuse rather than guess
+		}
+		return pathCovers(abs, path)
+	}
+	sameFile := func(grant string) bool {
+		if grant == "" {
+			return false
+		}
+		abs, absErr := filepath.Abs(grant)
+		return absErr != nil || filepath.Clean(abs) == path
+	}
+	if covers(resolved.Workspace) ||
+		slices.ContainsFunc(resolved.AllowReadDirs, covers) ||
+		slices.ContainsFunc(resolved.AllowRWDirs, covers) ||
+		slices.ContainsFunc(resolved.AllowReadFiles, sameFile) || slices.ContainsFunc(resolved.AllowRWFiles, sameFile) {
 		return fmt.Errorf("set logging.file to a private regular file outside sandbox filesystem grants")
 	}
 	return nil
