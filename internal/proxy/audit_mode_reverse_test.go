@@ -74,7 +74,7 @@ func TestAuditModeReverseRefusals(t *testing.T) {
 		},
 		{
 			name: "kill switch", method: http.MethodGet, target: "/x", kill: true,
-			want: auditModeObservation{status: http.StatusServiceUnavailable, blockMetrics: "pipelock_kill_switch_denials_total"},
+			want: auditModeObservation{status: http.StatusServiceUnavailable, events: "blocked", blockMetrics: "pipelock_kill_switch_denials_total"},
 		},
 	}
 	for _, tc := range cases {

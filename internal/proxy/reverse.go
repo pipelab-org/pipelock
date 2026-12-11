@@ -1033,9 +1033,9 @@ func (rp *ReverseProxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request)
 			KillSwitchActive: true,
 			Transport:        TransportReverse,
 		})
-		if gateErr != nil {
-			rp.logger.LogBlocked(newHTTPAuditContext(r.Context(), rp.logger, httpAuditEvent{Method: r.Method, TargetURL: targetURL, ClientIP: clientIP, RequestID: requestID, Agent: agent}), "kill_switch", killSwitchActiveReason)
-		}
+		// Record every kill-switch refusal so the request ID the response
+		// carries resolves to an audit event.
+		rp.logger.LogBlocked(newHTTPAuditContext(r.Context(), rp.logger, httpAuditEvent{Method: r.Method, TargetURL: targetURL, ClientIP: clientIP, RequestID: requestID, Agent: agent}), "kill_switch", killSwitchActiveReason)
 		if gateErr == nil && gate.Verdict == config.ActionBlock {
 			reverseGate = gate
 			reason := gate.Reason

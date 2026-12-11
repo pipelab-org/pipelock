@@ -15,6 +15,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -676,6 +677,16 @@ func TestReverseLookupHintFollowsAuditFile(t *testing.T) {
 			}
 			if got != want {
 				t.Fatalf("lookup command = %q, want %q", got, want)
+			}
+			if tc.want {
+				// The advertised lookup must find a recorded event.
+				data, err := os.ReadFile(filepath.Clean(filePath))
+				if err != nil {
+					t.Fatal(err)
+				}
+				if !strings.Contains(string(data), `"request_id":"`+id+`"`) || !strings.Contains(string(data), `"event":"blocked"`) {
+					t.Fatalf("lookup advertised for request %s with no blocked audit event:\n%s", id, data)
+				}
 			}
 		})
 	}
