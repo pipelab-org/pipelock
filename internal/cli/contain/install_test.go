@@ -4012,3 +4012,31 @@ func stubInstallCommandSearch(env *installEnv, fn func(string) (os.FileInfo, err
 		return prevStat(path)
 	}
 }
+
+// The permission flag belongs to one tool check. After a denied attempt, a
+// readable attempt on the same environment that still finds no tool must
+// report a missing tool, not a permission error.
+func TestPlannedToolsListResetsPermissionDenialBetweenAttempts(t *testing.T) {
+	env, _, _ := newFakeEnv(t)
+	hideDefaultTools(env)
+	home := filepath.Join(string(filepath.Separator), "home", env.agentUserName)
+	deny := true
+	realStat := env.stat
+	env.stat = func(path string) (os.FileInfo, error) {
+		if deny && (path == home || strings.HasPrefix(path, home+string(filepath.Separator))) {
+			return nil, &fs.PathError{Op: "stat", Path: path, Err: fs.ErrPermission}
+		}
+		return realStat(path)
+	}
+	if _, err := plannedToolsList(env); !errors.Is(err, fs.ErrPermission) {
+		t.Fatalf("denied attempt err = %v, want a permission error", err)
+	}
+	deny = false
+	_, err := plannedToolsList(env)
+	if err == nil || !strings.Contains(err.Error(), "no agent tools found") {
+		t.Fatalf("readable attempt err = %v, want no agent tools found", err)
+	}
+	if errors.Is(err, fs.ErrPermission) {
+		t.Fatalf("readable attempt kept the earlier permission classification: %v", err)
+	}
+}
