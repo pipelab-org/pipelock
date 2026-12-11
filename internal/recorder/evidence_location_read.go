@@ -48,23 +48,13 @@ func validateEvidenceLocation(location EvidenceLocation) error {
 // OpenEvidenceDirectory opens an evidence directory through the platform's
 // secure traversal, including its unsupported-platform access check.
 func OpenEvidenceDirectory(dir string) (*os.File, error) {
-	abs, err := filepath.Abs(dir)
-	if err != nil {
-		return nil, fmt.Errorf("resolve evidence directory: %w", err)
-	}
-	return openEvidenceLocationDirectory(EvidenceLocation{Root: abs, Dir: abs})
+	return openEvidenceLocationDirectory(EvidenceLocation{Root: dir, Dir: dir})
 }
 
 // OpenEvidenceFile opens an evidence artifact through the same directory
 // traversal and regular-file checks as the session evidence reader.
-// A relative path resolves against the working directory, so a bare file name
-// such as audit.jsonl opens from the current directory instead of being
-// refused for a missing root.
 func OpenEvidenceFile(path string) (*os.File, os.FileInfo, error) {
-	clean, err := filepath.Abs(path)
-	if err != nil {
-		return nil, nil, fmt.Errorf("resolve evidence path: %w", err)
-	}
+	clean := filepath.Clean(path)
 	dir := filepath.Dir(clean)
 	return openEvidenceLocationFile(EvidenceLocation{Root: dir, Dir: dir}, filepath.Base(clean))
 }

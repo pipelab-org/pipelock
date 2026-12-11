@@ -13,6 +13,17 @@ import (
 	"golang.org/x/sys/unix"
 )
 
+func TestOpenEvidenceDirectoryRequiresRoot(t *testing.T) {
+	t.Chdir(t.TempDir())
+	for _, path := range []string{"", ".", "evidence/.."} {
+		file, err := OpenEvidenceDirectory(path)
+		if err == nil {
+			_ = file.Close()
+			t.Errorf("OpenEvidenceDirectory(%q) opened the working directory without an evidence root", path)
+		}
+	}
+}
+
 func TestEvidenceLocationReadsThroughSearchOnlyAncestor(t *testing.T) {
 	if os.Geteuid() == 0 {
 		t.Skip("root bypasses directory permissions")

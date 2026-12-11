@@ -206,16 +206,21 @@ func resolveExplainEventLogPath(cfg *config.Config, auditLog string, configGiven
 }
 
 func lookupExplainEvent(path, id string, sanitizer explainEventSanitizer) (explainEventLookup, error) {
-	if err := receiptinput.Refuse(path, "explain event", "the audit event reader"); err != nil {
+	// Audit paths may be bare names relative to the working directory. The
+	// receipt input guard still requires an explicit evidence directory.
+	resolvedPath, err := filepath.Abs(path)
+	if err != nil {
+		return explainEventLookup{}, fmt.Errorf("resolve audit log path: %w", err)
+	}
+	if err := receiptinput.Refuse(resolvedPath, "explain event", "the audit event reader"); err != nil {
 		if errors.Is(err, receiptinput.ErrUnsupported) {
 			return explainEventLookup{}, err
 		}
 		return explainEventLookup{}, fmt.Errorf("open audit log: %w", err)
 	}
-	cleanPath := filepath.Clean(path)
-	f, err := os.Open(cleanPath)
+	f, err := os.Open(filepath.Clean(resolvedPath))
 	if err != nil {
-		return explainEventLookup{}, fmt.Errorf("open audit log %s: %w", cleanPath, err)
+		return explainEventLookup{}, fmt.Errorf("open audit log %s: %w", resolvedPath, err)
 	}
 	defer func() {
 		_ = f.Close()
