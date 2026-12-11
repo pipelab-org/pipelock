@@ -234,25 +234,30 @@ func runInstall(ctx context.Context, env *installEnv, opts installOpts) error {
 	return nil
 }
 
-// dryRunHostPreflight runs the read-only step 1 preflight, so a dry run refuses
+// dryRunHostPreflight runs every read-only step 1 check, so a dry run refuses
 // the same missing prerequisites (certutil, an agent tool, required binaries)
-// that the real install refuses before it changes the host. A check an
-// unprivileged dry run cannot read is reported as deferred, matching the other
-// dry-run checks; the privileged install repeats it.
-func dryRunHostPreflight(ctx context.Context, env *installEnv, opts installOpts) error {
-	_, err := stepPreflight(opts).apply(ctx, env)
-	if err == nil {
-		return nil
+// that the real install refuses before it changes the host. A dry run that is
+// not root defers a check it cannot read or a command its PATH cannot find,
+// and keeps checking the rest; the privileged install repeats the deferred ones.
+func dryRunHostPreflight(_ context.Context, env *installEnv, opts installOpts) error {
+	root := installEnvIsRoot(env)
+	for _, check := range hostPreflightChecks(env, opts) {
+		err := check()
+		if err == nil {
+			continue
+		}
+		// A root dry run sees what the install sees, so every failure refuses.
+		if !root && errors.Is(err, fs.ErrPermission) {
+			_, _ = fmt.Fprintf(env.out, "[DEFERRED] host preflight: %v; the privileged install checks it before changing the host\n", err)
+			continue
+		}
+		if !root && errors.Is(err, exec.ErrNotFound) {
+			_, _ = fmt.Fprintf(env.out, "[DEFERRED] host preflight: %v; this dry run is not root and its PATH can omit /usr/sbin, so the privileged install looks it up again before changing the host\n", err)
+			continue
+		}
+		return fmt.Errorf("preflight: %w", err)
 	}
-	if errors.Is(err, fs.ErrPermission) {
-		_, _ = fmt.Fprintf(env.out, "[DEFERRED] host preflight: %v; the privileged install checks it before changing the host\n", err)
-		return nil
-	}
-	if errors.Is(err, exec.ErrNotFound) && !installEnvIsRoot(env) {
-		_, _ = fmt.Fprintf(env.out, "[DEFERRED] host preflight: %v; this dry run is not root and its PATH can omit /usr/sbin, so the privileged install looks it up again before changing the host\n", err)
-		return nil
-	}
-	return fmt.Errorf("preflight: %w", err)
+	return nil
 }
 
 func installEnvIsRoot(env *installEnv) bool {
@@ -1356,36 +1361,55 @@ func stepPreflight(opts installOpts) step {
 		name: "preflight",
 		desc: "preflight: required binaries present (useradd / systemctl / visudo / sudo / setfacl / certutil) and an agent tool to allow-list",
 		apply: func(_ context.Context, env *installEnv) (bool, error) {
-			for _, b := range []string{"useradd", "userdel", "systemctl", "visudo", "sudo", "setfacl", "find", "chmod"} {
-				if err := expectExec(b); err != nil {
-					if b == "setfacl" {
-						return false, fmt.Errorf("setfacl missing; install acl: %w", err)
-					}
+			for _, check := range hostPreflightChecks(env, opts) {
+				if err := check(); err != nil {
 					return false, err
 				}
 			}
-			for label, path := range map[string]string{
-				"bash":    env.bashPath,
-				"nologin": env.nologinPath,
-				// The namespace doorway probe runs curl. Refusing here
-				// avoids writing units and then rolling them back.
-				"curl": env.curlPath,
-			} {
-				if err := expectExecutablePath(env.stat, label, path); err != nil {
-					return false, err
+			return true, nil
+		},
+		// Preflight is read-only. Nothing to undo.
+		undo: nil,
+	}
+}
+
+// hostPreflightChecks lists the step-1 checks in order. Each is independent,
+// so a dry run can defer one it cannot resolve and still run the rest; the
+// install itself stops at the first failure.
+func hostPreflightChecks(env *installEnv, opts installOpts) []func() error {
+	var checks []func() error
+	for _, b := range []string{"useradd", "userdel", "systemctl", "visudo", "sudo", "setfacl", "find", "chmod"} {
+		checks = append(checks, func() error {
+			if err := expectExec(b); err != nil {
+				if b == "setfacl" {
+					return fmt.Errorf("setfacl missing; install acl: %w", err)
 				}
+				return err
 			}
-			if err := expectPrivilegedExecutablePath(env.stat, "nft", env.nftPath); err != nil {
-				return false, err
-			}
-			// Later steps need these unconditionally. Checking here refuses the
-			// host before any mutation instead of rolling back a partial install.
+			return nil
+		})
+	}
+	for _, item := range []struct{ label, path string }{
+		{"bash", env.bashPath},
+		{"nologin", env.nologinPath},
+		// The namespace doorway probe runs curl. Refusing here
+		// avoids writing units and then rolling them back.
+		{"curl", env.curlPath},
+	} {
+		checks = append(checks, func() error { return expectExecutablePath(env.stat, item.label, item.path) })
+	}
+	checks = append(checks,
+		func() error { return expectPrivilegedExecutablePath(env.stat, "nft", env.nftPath) },
+		// Later steps need these unconditionally. Checking here refuses the
+		// host before any mutation instead of rolling back a partial install.
+		func() error {
 			if err := resolveCertutil(env.lookPath); err != nil {
-				return false, missingCertutilError(env.platformFamily)
+				return missingCertutilError(env.platformFamily)
 			}
-			if err := agentToolsPrereq(env); err != nil {
-				return false, err
-			}
+			return nil
+		},
+		func() error { return agentToolsPrereq(env) },
+		func() error {
 			configPath := managedPipelockConfigPath(env)
 			if opts.configSource != "" {
 				configPath = opts.configSource
@@ -1394,15 +1418,14 @@ func stepPreflight(opts installOpts) step {
 				display := cfg.Containment.Display
 				if display.IsEnabled(xvfbInstalled(env)) && display.EffectiveBackend() == "xvnc" {
 					if _, err := findXvnc(env); err != nil {
-						return false, err
+						return err
 					}
 				}
 			}
-			return true, nil
+			return nil
 		},
-		// Preflight is read-only. Nothing to undo.
-		undo: nil,
-	}
+	)
+	return checks
 }
 
 // ---------------------------------------------------------------------------
