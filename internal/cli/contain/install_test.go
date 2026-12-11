@@ -3729,9 +3729,19 @@ func TestRunInstall_DryRunDefersUnreadableAgentToolPaths(t *testing.T) {
 	// Each case isolates one place the tool check records a permission
 	// error: default-tool discovery (agent home), the pinned target's walk
 	// (a directory outside the agent PATH), and the final stat of the target.
+	// The pinned paths are faked so the cases do not depend on what the host
+	// has under /opt or how /usr/bin/true resolves.
+	type entry struct {
+		info     os.FileInfo
+		statErr  error
+		lstatErr error
+	}
+	denied := func(op, path string) error { return &fs.PathError{Op: op, Path: path, Err: fs.ErrPermission} }
+	dir := fakeFileInfo{mode: os.ModeDir | 0o755}
+	tool := fakeFileInfo{mode: 0o755}
 	type denial struct {
-		prefix   string // stat and lstat refused at or below this path
-		statOnly string // only stat of this exact path refused
+		prefix string           // stat and lstat refused at or below this path
+		files  map[string]entry // exact faked paths
 	}
 	for _, tc := range []struct {
 		name      string
@@ -3742,8 +3752,13 @@ func TestRunInstall_DryRunDefersUnreadableAgentToolPaths(t *testing.T) {
 	}{
 		{name: "agent home unreadable", deny: denial{prefix: "/home/pipelock-agent"}, euid: 1000, wantDefer: true},
 		{name: "pinned tool behind unreadable home", pin: "/home/pipelock-agent/.local/bin/agent-tool", deny: denial{prefix: "/home/pipelock-agent"}, euid: 1000, wantDefer: true},
-		{name: "pinned tool walk denied outside agent PATH", pin: "/opt/agent-tools/bin/tool", deny: denial{prefix: "/opt/agent-tools"}, euid: 1000, wantDefer: true},
-		{name: "pinned tool final stat denied", pin: "/usr/bin/true", deny: denial{statOnly: "/usr/bin/true"}, euid: 1000, wantDefer: true},
+		{name: "pinned tool walk denied outside agent PATH", pin: "/fixture-locked/bin/tool", deny: denial{files: map[string]entry{
+			"/fixture-locked": {statErr: denied("stat", "/fixture-locked"), lstatErr: denied("lstat", "/fixture-locked")},
+		}}, euid: 1000, wantDefer: true},
+		{name: "pinned tool final stat denied", pin: "/fixture-tools/tool", deny: denial{files: map[string]entry{
+			"/fixture-tools":      {info: dir},
+			"/fixture-tools/tool": {info: tool, statErr: denied("stat", "/fixture-tools/tool")},
+		}}, euid: 1000, wantDefer: true},
 		{name: "root sees the same denial as the install", deny: denial{prefix: "/home/pipelock-agent"}, euid: 0},
 		{name: "no tool anywhere", euid: 1000},
 	} {
@@ -3767,14 +3782,26 @@ func TestRunInstall_DryRunDefersUnreadableAgentToolPaths(t *testing.T) {
 			}
 			realStat, realLstat := env.stat, env.lstat
 			env.stat = func(path string) (os.FileInfo, error) {
-				if under(path) || (tc.deny.statOnly != "" && path == tc.deny.statOnly) {
-					return nil, &fs.PathError{Op: "stat", Path: path, Err: fs.ErrPermission}
+				if under(path) {
+					return nil, denied("stat", path)
+				}
+				if e, ok := tc.deny.files[path]; ok {
+					if e.statErr != nil {
+						return nil, e.statErr
+					}
+					return e.info, nil
 				}
 				return realStat(path)
 			}
 			env.lstat = func(path string) (os.FileInfo, error) {
 				if under(path) {
-					return nil, &fs.PathError{Op: "lstat", Path: path, Err: fs.ErrPermission}
+					return nil, denied("lstat", path)
+				}
+				if e, ok := tc.deny.files[path]; ok {
+					if e.lstatErr != nil {
+						return nil, e.lstatErr
+					}
+					return e.info, nil
 				}
 				return realLstat(path)
 			}
