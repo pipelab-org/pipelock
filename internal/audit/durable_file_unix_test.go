@@ -8,7 +8,9 @@ package audit
 import (
 	"errors"
 	"io/fs"
+	"os"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"testing"
 	"time"
@@ -77,5 +79,24 @@ func TestNewDurableFileRejectsFIFOWithoutBlocking(t *testing.T) {
 		}
 	case <-time.After(testwait.Deadline(time.Second)):
 		t.Fatal("NewDurableFile blocked on FIFO without a reader")
+	}
+}
+
+// RequireSingleFileLink must fail, not panic, when there is no open handle or
+// the handle can no longer be inspected.
+func TestRequireSingleFileLinkHandleErrors(t *testing.T) {
+	if err := NewNop().RequireSingleFileLink(); err == nil || !strings.Contains(err.Error(), "not open") {
+		t.Fatalf("logger without a file: err = %v", err)
+	}
+	f, err := os.CreateTemp(t.TempDir(), "audit-*.jsonl")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+	closed := &Logger{fileHandle: f}
+	if err := closed.RequireSingleFileLink(); err == nil || !strings.Contains(err.Error(), "stat open audit log file") {
+		t.Fatalf("closed handle: err = %v", err)
 	}
 }

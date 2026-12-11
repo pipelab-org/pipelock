@@ -99,7 +99,8 @@ func TestHookShellPrivateLiterals(t *testing.T) {
 					}
 					want := row.reasonContains
 					if h.name == "cursor" && row.cursorLabel != "" {
-						want = row.cursorLabel
+						// The full label in parentheses, so "ssrf" cannot match "ssrf_metadata".
+						want = "(" + row.cursorLabel + ")"
 						if strings.Contains(reason, row.reasonContains) {
 							t.Fatalf("cursor reason %q names the destination %q", reason, row.reasonContains)
 						}

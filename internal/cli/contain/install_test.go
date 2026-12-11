@@ -1029,7 +1029,8 @@ func writeRunnableToolsList(t *testing.T, env *installEnv) string {
 }
 
 // writePreflightToolsList gives tests that do not exercise tool permissions
-// a runnable entry without depending on the host PATH or changing the agent identity.
+// a runnable entry and stub required commands, without depending on the host
+// PATH or changing the agent identity.
 func writePreflightToolsList(t *testing.T, env *installEnv) {
 	t.Helper()
 	target := env.pipelockBinary
@@ -1040,6 +1041,9 @@ func writePreflightToolsList(t *testing.T, env *installEnv) {
 	if err := os.WriteFile(env.toolsListPath, []byte("custom\t"+target+"\n"), 0o600); err != nil {
 		t.Fatalf("write tools.list: %v", err)
 	}
+	// Stub the required commands (useradd, visudo, setfacl, ...) so the
+	// preflight does not depend on the host PATH either.
+	installContainCommandFixtures(t)
 }
 
 // hideDefaultTools makes every default tool name unresolvable through env.stat,
