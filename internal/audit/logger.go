@@ -54,6 +54,7 @@ type Logger struct {
 	zl                 zerolog.Logger
 	includeAllowed     bool
 	includeBlocked     bool
+	explainFile        bool          // blocked events are appended as JSON to a file explain event can open
 	fileHandle         *os.File      // non-nil if logging to file
 	filePath           string        // non-empty if logging to file
 	fileCreated        bool          // true when this logger created filePath
@@ -239,6 +240,7 @@ func newLogger(opts loggerOpts) (*Logger, error) {
 		zl:                 zl,
 		includeAllowed:     opts.IncludeAllowed,
 		includeBlocked:     opts.IncludeBlocked,
+		explainFile:        fileHandle != nil,
 		fileHandle:         fileHandle,
 		filePath:           filePath,
 		fileCreated:        fileCreated,
@@ -341,6 +343,19 @@ const (
 	BlockClassInfrastructureError = "infrastructure_error"
 	BlockClassStructuralExemption = "structural_exemption"
 )
+
+// RecordsBlocked reports whether blocked events are enabled in the local audit stream.
+func (l *Logger) RecordsBlocked() bool {
+	return l != nil && l.includeBlocked
+}
+
+// RecordsBlockedJSON reports whether blocked events are appended to a JSON
+// file that explain event can open. A file sink is always JSON, including
+// when the console format is text. Console output alone is not that file,
+// even when the console format is JSON.
+func (l *Logger) RecordsBlockedJSON() bool {
+	return l.RecordsBlocked() && l.explainFile
+}
 
 // LogBlocked logs a blocked request with the reason. Equivalent to
 // LogBlockedDetail with a zero BlockDetail (threat class, no DNS kind).
@@ -1465,6 +1480,7 @@ func (l *Logger) With(key, value string) *Logger {
 		zl:                 l.zl.With().Str(key, value).Logger(),
 		includeAllowed:     l.includeAllowed,
 		includeBlocked:     l.includeBlocked,
+		explainFile:        l.explainFile,
 		emitter:            l.emitter,
 		identifierRedactor: l.identifierRedactor,
 		correlation:        l.correlation,

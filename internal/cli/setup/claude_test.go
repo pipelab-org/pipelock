@@ -874,6 +874,10 @@ func TestClaudeSetupCmd_Global(t *testing.T) {
 	if _, ok := raw["hooks"]; !ok {
 		t.Error("settings.json missing hooks section")
 	}
+	// An installed hook is not traffic mediation; the output must say so.
+	if !strings.Contains(buf.String(), "do not route the agent's network traffic through Pipelock") {
+		t.Errorf("setup output does not separate hooks from traffic routing:\n%s", buf.String())
+	}
 }
 
 func TestClaudeSetupCmd_MergeExisting(t *testing.T) {
@@ -1065,6 +1069,9 @@ func TestClaudeRemoveCmd_RemovesHooks(t *testing.T) {
 
 	if strings.Contains(string(data), "claude hook") {
 		t.Error("pipelock hooks not removed")
+	}
+	if strings.Contains(buf.String(), "do not route the agent's network traffic") {
+		t.Errorf("remove printed install guidance:\n%s", buf.String())
 	}
 }
 

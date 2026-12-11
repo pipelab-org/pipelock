@@ -731,7 +731,11 @@ func runClaudeSetup(cmd *cobra.Command, global, project, dryRun bool, configFile
 		return nil
 	}
 
-	return writeClaudeSettingsFile(cmd, targetPath, targetDir, existingData, readErr, output)
+	if err := writeClaudeSettingsFile(cmd, targetPath, targetDir, existingData, readErr, output); err != nil {
+		return err
+	}
+	_, _ = fmt.Fprint(cmd.OutOrStdout(), hookRoutingNote)
+	return nil
 }
 
 // ---------------------------------------------------------------------------
@@ -913,6 +917,11 @@ func writeClaudeSettingsFile(cmd *cobra.Command, targetPath, targetDir string, e
 	_, _ = fmt.Fprintf(cmd.OutOrStdout(), "Wrote pipelock hooks to %s\n", targetPath)
 	return nil
 }
+
+// hookRoutingNote separates an installed hook from traffic mediation. Hooks
+// decide each tool call before it runs; the agent's network traffic does not
+// pass through Pipelock unless a proxy route or containment is set up too.
+const hookRoutingNote = "These hooks check each tool call before it runs. They do not route the agent's network traffic through Pipelock; for that, run pipelock run and point the agent at it, or use pipelock contain.\n"
 
 // claudeGrepCredentialDirs are locations the shipped Credential File Access
 // rule protects, each with one file the rule denies, so a parity test fails

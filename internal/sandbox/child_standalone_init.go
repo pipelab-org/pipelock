@@ -16,7 +16,6 @@ import (
 	"os"
 	"os/exec"
 	"os/signal"
-	"path/filepath"
 	"strconv"
 	"strings"
 	"syscall"
@@ -147,28 +146,22 @@ func RunStandaloneInit() {
 	// Apply Landlock.
 	// Add per-sandbox temp dir and the parent's socket dir to the policy.
 	// Host /tmp is NOT in the default policy to prevent cross-sandbox leakage.
-	policy := resolvePolicy(workspace)
-	policy.AllowRWDirs = append(policy.AllowRWDirs, sandboxDir)
-	// The socket's parent dir must be accessible for the bridge proxy.
-	if socketPath != "" {
-		// Bridge mode grants RW to a fresh 0o700 per-invocation dir so the
-		// child can connect to proxy.sock. The parent owns the bound socket
-		// inode for this session and removes the whole dir on teardown.
-		// A malicious child can create files in the dir, but the parent never
-		// reopens proxy.sock after binding it, so replacement affects no future
-		// parent listener and dies with the per-invocation directory.
-		policy.AllowRWDirs = append(policy.AllowRWDirs, filepath.Dir(socketPath))
-	}
-	resolvedPolicy, err := ResolvePolicyPaths(policy)
+	// The socket directory is a fresh 0o700 per-invocation dir so the child
+	// can connect to proxy.sock. The parent owns the bound socket inode for
+	// this session and removes the whole dir on teardown. A malicious child
+	// can create files in the dir, but the parent never reopens proxy.sock
+	// after binding it, so replacement affects no future parent listener and
+	// dies with the per-invocation directory.
+	//
+	// The audit file was checked before these grants existed. Check it again
+	// once they are part of the policy, and before Landlock is applied.
+	policy, err := applyLateFilesystemGrants(
+		resolvePolicy(workspace), sandboxDir, socketPath, os.Getenv(sandboxAuditFileEnv),
+	)
 	if err != nil {
-		_, _ = fmt.Fprintf(os.Stderr, "[sandbox] FATAL: resolve policy: %v\n", err)
+		_, _ = fmt.Fprintf(os.Stderr, "[sandbox] FATAL: %v\n", err)
 		exitSandboxProcess(1)
 	}
-	if err := ValidatePolicy(resolvedPolicy); err != nil {
-		_, _ = fmt.Fprintf(os.Stderr, "[sandbox] FATAL: validate policy: %v\n", err)
-		exitSandboxProcess(1)
-	}
-	policy = resolvedPolicy
 	llStatus, llErr := ApplyLandlock(policy, socketPath)
 	reportLayer(os.Stderr, llStatus, llErr)
 
@@ -266,7 +259,7 @@ func RunStandaloneInit() {
 		"__PIPELOCK_SANDBOX_WORKSPACE", "__PIPELOCK_SANDBOX_COMMAND",
 		standaloneCommandJSONEnv,
 		sandboxSocketEnv, "__PIPELOCK_SANDBOX_EXTRA_ENV",
-		"__PIPELOCK_SANDBOX_POLICY", noNetNSEnvKey, bridgeIdleTimeoutEnv,
+		"__PIPELOCK_SANDBOX_POLICY", sandboxAuditFileEnv, noNetNSEnvKey, bridgeIdleTimeoutEnv,
 		developerEnvironmentControlEnv,
 		standaloneGuardDeclarationEnv, standaloneGuardProfileEnv, standaloneGuardPolicyHashEnv,
 		guardStatusControlEnv,

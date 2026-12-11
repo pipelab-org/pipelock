@@ -917,3 +917,43 @@ func TestExplainEventCmd_UsesTaintDecisionAuditProducer(t *testing.T) {
 		})
 	}
 }
+
+// TestExplainEventCmd_RelativeInitAuditLog reproduces the first-run path:
+// pipelock init writes logging.file: audit.jsonl next to ./pipelock.yaml, the
+// proxy runs from that directory, and the operator looks up a refusal with
+// the same relative --config. A bare relative audit path must open from the
+// working directory, both through the config and through --log.
+func TestExplainEventCmd_RelativeInitAuditLog(t *testing.T) {
+	dir := t.TempDir()
+	t.Chdir(dir)
+	cfg := "logging:\n  format: json\n  output: both\n  file: audit.jsonl\n"
+	if err := os.WriteFile(filepath.Join(dir, "pipelock.yaml"), []byte(cfg), 0o600); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+	line := `{"level":"warn","time":"2026-07-06T01:02:03Z","event":"blocked","method":"GET","url":"http://api.vendor.example/","request_id":"req-rel-1","scanner":"blocklist","reason":"domain blocked"}` + "\n"
+	if err := os.WriteFile(filepath.Join(dir, "audit.jsonl"), []byte(line), 0o600); err != nil {
+		t.Fatalf("write audit log: %v", err)
+	}
+
+	for _, args := range [][]string{
+		{"event", "req-rel-1", "--config", "./pipelock.yaml"},
+		{"event", "req-rel-1", "--log", "audit.jsonl"},
+	} {
+		out, err := runExplainCmd(t, args...)
+		if err != nil {
+			t.Fatalf("explain %v failed: %v\n%s", args, err, out)
+		}
+		if !strings.Contains(out, "Verdict: BLOCKED") {
+			t.Fatalf("explain %v output missing verdict:\n%s", args, out)
+		}
+	}
+}
+
+// TestExplainEventCmd_NoConfigNamesConfigFlag pins the guidance for the
+// command exactly as a refusal header prints it, with no --config.
+func TestExplainEventCmd_NoConfigNamesConfigFlag(t *testing.T) {
+	out, err := runExplainCmd(t, "event", "req-none")
+	if err == nil || !strings.Contains(err.Error(), "pass --config") {
+		t.Fatalf("explain event without config: err = %v\n%s", err, out)
+	}
+}

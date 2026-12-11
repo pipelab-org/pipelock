@@ -25,6 +25,7 @@ type mcpDenialScope struct {
 	transport string
 	direction string
 	method    string
+	requestID string
 }
 
 type mcpTerminalDecision struct {
@@ -61,7 +62,7 @@ func newMCPDenial(opts MCPProxyOpts, descriptor mcpDenialAudit, direction string
 	create := func() *mcpTerminalDecision {
 		terminal := &mcpTerminalDecision{
 			audit: descriptor, logger: opts.AuditLogger,
-			scope: mcpDenialScope{transport: firstNonEmpty(opts.Transport, transportMCPStdio), direction: direction, method: method},
+			scope: mcpDenialScope{transport: firstNonEmpty(opts.Transport, transportMCPStdio), direction: direction, method: method, requestID: opts.requestID},
 		}
 		if !descriptor.keepsOwnRefusal() {
 			terminal.projectReply = func(reply []byte) []byte { return adaptiveDeniedReply(opts, reply) }
@@ -95,7 +96,7 @@ func finishMCPDenial(d *mcpDenial, adapter mcpDenialAdapter) error {
 		if terminal.audit.context != nil {
 			ctx = *terminal.audit.context
 		}
-		ctx = ctx.WithMCPRoute(terminal.scope.transport, terminal.scope.direction)
+		ctx = ctx.WithMCPRoute(terminal.scope.transport, terminal.scope.direction).WithRequestID(terminal.scope.requestID)
 		detail := terminal.audit.detail
 		detail.Class = spec.class
 		terminal.logger.LogMCPBlocked(ctx, spec.label, reason, detail)

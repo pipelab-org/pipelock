@@ -8,6 +8,7 @@ package contain
 import (
 	"bytes"
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -61,11 +62,11 @@ func probeDoctorRuntimeSockets(ctx context.Context, env *doctorEnv) doctorResult
 		if loadErr != nil && !os.IsNotExist(loadErr) {
 			return unknown("managed display runtime mounts cannot be determined from the configuration", "repair the managed configuration and "+installRemedyForPort(env.port))
 		}
-		if loadErr == nil && cfg.Containment.Display.IsEnabled(true) {
-			displayUnit := env.displayUnitPath
-			if displayUnit == "" {
-				displayUnit = defaultDisplayUnitPath
-			}
+		displayUnit := env.displayUnitPath
+		if displayUnit == "" {
+			displayUnit = defaultDisplayUnitPath
+		}
+		if loadErr == nil && doctorDisplayUnitExpected(env, cfg.Containment.Display, displayUnit) {
 			units = append(units, filepath.Base(displayUnit))
 		}
 	}
@@ -89,6 +90,22 @@ func probeDoctorRuntimeSockets(ctx context.Context, env *doctorEnv) doctorResult
 		}
 	}
 	return pass("managed contained-launch wrapper and configured namespace/display units specify runtime socket masks; live mounts are checked against the host mount table at launch")
+}
+
+// doctorDisplayUnitExpected decides whether the display unit must carry
+// runtime socket masks, the same way install and verify decide it: an omitted
+// display.enabled turns the display on only when Xvfb is installed, and a
+// display unit that is installed, or cannot be checked, is always inspected.
+// Without a stat hook the display is assumed present, failing toward the check.
+func doctorDisplayUnitExpected(env *doctorEnv, display config.ContainmentDisplay, unitPath string) bool {
+	if env.stat == nil {
+		return display.IsEnabled(true)
+	}
+	if _, err := env.stat(unitPath); !errors.Is(err, os.ErrNotExist) {
+		return true
+	}
+	_, xvfbErr := env.stat(defaultXvfbPath)
+	return display.IsEnabled(xvfbErr == nil)
 }
 
 func doctorContainedLaunchWrapperMatches(body []byte, wrapperDir string, env *doctorEnv) bool {

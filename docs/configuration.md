@@ -3979,8 +3979,8 @@ pipelock mcp proxy --sandbox --config pipelock.yaml -- npx server
 # Sandbox a bridge-style MCP server; its outbound HTTP(S) goes through Pipelock
 pipelock mcp proxy --sandbox --config pipelock.yaml -- npx -y @upstash/context7-mcp
 
-# Sandbox a standalone command
-pipelock sandbox --config pipelock.yaml -- python agent.py
+# Sandbox a standalone command with the config and its default audit log outside the workspace
+pipelock sandbox --config ../pipelock.yaml -- python agent.py
 
 # Pass environment variables to sandboxed process
 pipelock sandbox --env API_KEY --env HOME=/app -- node server.js

@@ -11,6 +11,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -32,6 +33,24 @@ func assertBlockRequestID(t *testing.T, h http.Header) string {
 	}
 	if got := h.Get(blockreason.HeaderOperator); got != "pipelock explain event "+id {
 		t.Fatalf("operator command = %q for ID %q", got, id)
+	}
+	if h.Get(blockreason.HeaderVersion) != "1" {
+		t.Fatalf("schema changed: %v", h)
+	}
+	return id
+}
+
+// assertBlockRequestIDWithoutLookup checks a block from a proxy whose audit
+// logger appends to no JSON file: the request ID is still sent, but the
+// explain command is not, because explain event would have nothing to open.
+func assertBlockRequestIDWithoutLookup(t *testing.T, h http.Header) string {
+	t.Helper()
+	id := h.Get(blockreason.HeaderRequestID)
+	if !receiptcontent.ValidRequestID(id) || id == "req-999" {
+		t.Fatalf("block did not use its own request ID: %q", id)
+	}
+	if got := h.Get(blockreason.HeaderOperator); got != "" {
+		t.Fatalf("operator command %q offered without a JSON audit file", got)
 	}
 	if h.Get(blockreason.HeaderVersion) != "1" {
 		t.Fatalf("schema changed: %v", h)
@@ -76,7 +95,7 @@ func TestKillSwitchBlockReasonRequestIDMatchesAuditAndReceipt(t *testing.T) {
 		t.Run(target, func(t *testing.T) {
 			p, dir, closeRec := scannerUnavailableProxy(t)
 			var logs bytes.Buffer
-			logger, err := audit.NewWithStream("json", "stdout", "", true, true, &logs)
+			logger, err := audit.NewWithStream("json", "both", filepath.Join(t.TempDir(), "audit.jsonl"), true, true, &logs)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -314,6 +333,8 @@ func TestInterceptFullResponseRequestID(t *testing.T) {
 			t.Run(http.StatusText(status)+"/"+id, func(t *testing.T) {
 				cfg := testScannerConfig()
 				p := newTestProxyWithConfig(t, cfg)
+				// The test logger records nothing; opt in so the header shape is checked.
+				WithEventLookupHints(true)(p)
 				rt := forwardBoundaryRoundTripper(func(r *http.Request) (*http.Response, error) {
 					return &http.Response{StatusCode: status, Header: http.Header{
 						blockreason.HeaderRequestID: {"req-999"}, blockreason.HeaderOperator: {"client command"},

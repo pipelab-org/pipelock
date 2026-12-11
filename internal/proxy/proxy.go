@@ -667,6 +667,11 @@ type Proxy struct {
 	contractWatch        contractWatchState                     // active-manifest watcher for the published loader
 	authorityVerifier    authority.Verifier                     // nil preserves pre-authority forwarding behavior
 	logger               *audit.Logger
+	omitEventLookupHints bool
+	// eventLookupHintsSet records an explicit WithEventLookupHints choice.
+	// Without one, refusals offer the explain command only when the audit
+	// logger appends blocked events to a JSON file explain event can open.
+	eventLookupHintsSet  bool
 	metrics              *metrics.Metrics
 	ks                   *killswitch.Controller
 	ksAPI                *killswitch.APIHandler
@@ -725,6 +730,15 @@ func (p *Proxy) responseScanBodyLimit(cfg *config.Config) int64 {
 
 // Option configures optional Proxy behavior.
 type Option func(*Proxy)
+
+// WithEventLookupHints overrides whether refusals offer the explain command.
+// By default New offers it only when the logger appends blocked events to a JSON file.
+func WithEventLookupHints(enabled bool) Option {
+	return func(p *Proxy) {
+		p.omitEventLookupHints = !enabled
+		p.eventLookupHintsSet = true
+	}
+}
 
 // WithApprover sets a HITL approver for response-scan and taint "ask" decisions.
 func WithApprover(a *hitl.Approver) Option {
@@ -5425,6 +5439,7 @@ func (p *Proxy) ssrfSafeDialContext(ctx context.Context, network, addr string) (
 // proxy requests before falling through to the mux. Used by Start() and tests.
 func (p *Proxy) buildHandler(mux http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w = p.eventLookupWriter(w)
 		// Kill switch: deny all requests when active (except exempt endpoints/IPs).
 		if p.ks != nil {
 			if d := p.forwardKillSwitchDecision(r); d.Active {

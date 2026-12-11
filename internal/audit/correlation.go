@@ -115,6 +115,7 @@ func (l *Logger) WithCorrelation(id CorrelationID) *Logger {
 		zl:                 l.zl,
 		includeAllowed:     l.includeAllowed,
 		includeBlocked:     l.includeBlocked,
+		explainFile:        l.explainFile,
 		emitter:            l.emitter,
 		identifierRedactor: l.identifierRedactor,
 		correlation:        id,

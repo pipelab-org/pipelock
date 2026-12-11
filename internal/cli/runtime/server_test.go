@@ -19,6 +19,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -4687,5 +4688,48 @@ func TestServer_StartJoinsLicenseExpiryWatcher(t *testing.T) {
 		}
 	case <-time.After(testwait.Deadline(5 * time.Second)):
 		t.Fatalf("Start did not return within 5s of Shutdown")
+	}
+}
+
+func TestStartupLookupLine(t *testing.T) {
+	t.Parallel()
+	cfg := config.Defaults()
+	cfg.Logging.Output = config.OutputBoth
+	cfg.Logging.File = "audit.jsonl"
+	abs, err := filepath.Abs("pipelock.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	const lookup = "  Lookup: pipelock explain event <request-id> --config "
+	if runtime.GOOS == "windows" {
+		abs = "'" + strings.ReplaceAll(abs, "'", "''") + "'"
+	}
+	if got, want := startupLookupLine(cfg, "pipelock.yaml"), lookup+abs; got != want {
+		t.Fatalf("lookup line = %q, want %q", got, want)
+	}
+	spacedPath := filepath.Join(t.TempDir(), "first run.yaml")
+	escape := `'\''`
+	if runtime.GOOS == "windows" {
+		escape = "''"
+	}
+	if got, want := startupLookupLine(cfg, spacedPath), lookup+"'"+strings.ReplaceAll(spacedPath, "'", escape)+"'"; got != want {
+		t.Errorf("lookup line with a space in the config path = %q, want %q", got, want)
+	}
+	if got := startupLookupLine(cfg, "-"); got != "" {
+		t.Errorf("stdin config printed a lookup line naming a file: %q", got)
+	}
+	cfg.Logging.IncludeBlocked = false
+	if got := startupLookupLine(cfg, "pipelock.yaml"); got != "" {
+		t.Errorf("disabled blocked-event logging printed a lookup line: %q", got)
+	}
+	cfg.Logging.IncludeBlocked = true
+	cfg.Logging.Output = config.DefaultLogOutput
+	if got := startupLookupLine(cfg, "pipelock.yaml"); got != "" {
+		t.Fatalf("stdout-only logging printed a lookup line: %q", got)
+	}
+	cfg.Logging.Output = config.OutputFile
+	cfg.Logging.File = ""
+	if got := startupLookupLine(cfg, "pipelock.yaml"); got != "" {
+		t.Fatalf("no audit file printed a lookup line: %q", got)
 	}
 }

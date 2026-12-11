@@ -148,7 +148,7 @@ to the requested event.`, explainEventMaxCorrelatedBlocks),
 			if err != nil {
 				return cliutil.ExitCodeError(cliutil.ExitConfig, err)
 			}
-			logPath, err := resolveExplainEventLogPath(cfg, auditLog)
+			logPath, err := resolveExplainEventLogPath(cfg, auditLog, configFile != "")
 			if err != nil {
 				return cliutil.ExitCodeError(cliutil.ExitConfig, err)
 			}
@@ -190,27 +190,37 @@ to the requested event.`, explainEventMaxCorrelatedBlocks),
 	return cmd
 }
 
-func resolveExplainEventLogPath(cfg *config.Config, auditLog string) (string, error) {
+func resolveExplainEventLogPath(cfg *config.Config, auditLog string, configGiven bool) (string, error) {
 	if strings.TrimSpace(auditLog) != "" {
 		return filepath.Clean(auditLog), nil
 	}
 	if cfg.Logging.File != "" && (cfg.Logging.Output == config.OutputFile || cfg.Logging.Output == config.OutputBoth) {
 		return filepath.Clean(cfg.Logging.File), nil
 	}
+	if !configGiven {
+		// Built-in defaults never name an audit file, so the lookup needs the
+		// config the proxy runs with. The proxy startup banner prints it.
+		return "", errors.New("audit log path required: pass --config with the config file the proxy runs with, or --log with its audit log")
+	}
 	return "", errors.New("audit log path required: pass --log or set logging.output to file/both with logging.file")
 }
 
 func lookupExplainEvent(path, id string, sanitizer explainEventSanitizer) (explainEventLookup, error) {
-	if err := receiptinput.Refuse(path, "explain event", "the audit event reader"); err != nil {
+	// Audit paths may be bare names relative to the working directory. The
+	// receipt input guard still requires an explicit evidence directory.
+	resolvedPath, err := filepath.Abs(path)
+	if err != nil {
+		return explainEventLookup{}, fmt.Errorf("resolve audit log path: %w", err)
+	}
+	if err := receiptinput.Refuse(resolvedPath, "explain event", "the audit event reader"); err != nil {
 		if errors.Is(err, receiptinput.ErrUnsupported) {
 			return explainEventLookup{}, err
 		}
 		return explainEventLookup{}, fmt.Errorf("open audit log: %w", err)
 	}
-	cleanPath := filepath.Clean(path)
-	f, err := os.Open(cleanPath)
+	f, err := os.Open(filepath.Clean(resolvedPath))
 	if err != nil {
-		return explainEventLookup{}, fmt.Errorf("open audit log %s: %w", cleanPath, err)
+		return explainEventLookup{}, fmt.Errorf("open audit log %s: %w", resolvedPath, err)
 	}
 	defer func() {
 		_ = f.Close()

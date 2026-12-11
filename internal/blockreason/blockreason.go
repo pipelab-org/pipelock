@@ -461,10 +461,7 @@ func isRFC4122VariantByte(c byte) bool {
 func (i Info) SetHeaders(h http.Header) {
 	h.Del(HeaderRequestID)
 	h.Del(HeaderOperator)
-	if receiptcontent.ValidRequestID(i.RequestID) {
-		h.Set(HeaderRequestID, i.RequestID)
-		h.Set(HeaderOperator, "pipelock explain event "+i.RequestID)
-	}
+	SetRequestCorrelation(h, i.RequestID)
 	h.Set(HeaderReason, string(i.Reason))
 	h.Set(HeaderVersion, SchemaVersion)
 	h.Set(HeaderSeverity, string(i.Severity))
@@ -539,6 +536,20 @@ func SetRecordedReceipt(h http.Header, actionID string) bool {
 		return false
 	}
 	h.Set(HeaderRecordedReceipt, actionID)
+	return true
+}
+
+// SetRequestCorrelation sets the request ID header and the operator command
+// that looks the request up in the audit log, only for a valid recorded request
+// ID. A transport that writes its refusal outside SetHeaders uses it to give the
+// operator the same handle every other refusal carries. Its boolean result lets
+// an emission site fail toward silence when the ID is invalid.
+func SetRequestCorrelation(h http.Header, requestID string) bool {
+	if !receiptcontent.ValidRequestID(requestID) {
+		return false
+	}
+	h.Set(HeaderRequestID, requestID)
+	h.Set(HeaderOperator, "pipelock explain event "+requestID)
 	return true
 }
 

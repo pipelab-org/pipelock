@@ -65,7 +65,8 @@ Examples:
   pipelock sandbox -- python agent.py
   pipelock sandbox --workspace /home/user/project -- node server.js
   pipelock sandbox --best-effort --best-effort-reason "container user namespaces disabled" --best-effort-expiry 30m -- python agent.py
-  pipelock sandbox --config pipelock.yaml -- bash -c "curl https://example.com"`,
+  # Keep the config and its default audit log outside the workspace.
+  pipelock sandbox --config ../pipelock.yaml -- bash -c "curl https://example.com"`,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			dashIdx := cmd.ArgsLenAtDash()
 			if dashIdx < 0 || dashIdx >= len(args) {
@@ -164,6 +165,19 @@ Examples:
 				launchCfg.Policy = &p
 			}
 
+			auditFile := sandboxAuditFile(cfg)
+			if auditFile != "" {
+				policy := launchCfg.Policy
+				if policy == nil {
+					defaultPolicy := sandbox.DefaultPolicy(workspace)
+					policy = &defaultPolicy
+				}
+				if err := policy.ValidatePrivateAuditPath(auditFile); err != nil {
+					return err
+				}
+				launchCfg.AuditFile = auditFile
+			}
+
 			// Dry-run: preflight check without launching.
 			if dryRun {
 				result := sandbox.Preflight(workspace, command, launchCfg.Policy, useStrict)
@@ -194,14 +208,42 @@ Examples:
 			defer sc.Close()
 
 			m := metrics.New()
-			logger := audit.NewNop() // standalone sandbox uses stderr, not structured audit
-			// No structured audit sink here: disclose the policy and report
-			// warn-only wording observations on stderr instead.
-			announcePromptInjectionPolicy(cfg, nil, cmd.ErrOrStderr())
-			wirePromptInjectionStderr(sc, cmd.ErrOrStderr())
+			// Record decisions to the configured audit file, so a refusal's request
+			// ID can be looked up with pipelock explain event. Only the file is
+			// written: stdout and stderr are the sandboxed process's terminal, so
+			// a "both" config does not echo audit lines there. Only a file sink
+			// recording refusals can support a lookup.
+			logger := audit.NewNop()
+			if auditFile != "" {
+				fileLogger, logErr := audit.NewDurableFile(cfg.Logging.Format, auditFile, cfg.Logging.IncludeAllowed, cfg.Logging.IncludeBlocked)
+				if logErr != nil {
+					return fmt.Errorf("create sandbox audit logger: %w", logErr)
+				}
+				if err := fileLogger.RequireSingleFileLink(); err != nil {
+					fileLogger.Close()
+					return err
+				}
+				logger = fileLogger
+			}
+			defer logger.Close()
+			if auditFile != "" {
+				wirePromptInjectionAudit(sc, logger)
+				announcePromptInjectionPolicy(cfg, logger, cmd.ErrOrStderr())
+			} else {
+				// No structured audit sink: disclose the policy and report
+				// warn-only wording observations on stderr instead.
+				announcePromptInjectionPolicy(cfg, nil, cmd.ErrOrStderr())
+				wirePromptInjectionStderr(sc, cmd.ErrOrStderr())
+				_, _ = fmt.Fprintln(cmd.ErrOrStderr(),
+					"pipelock: no audit file configured (set logging.output to file or both with logging.file); refusals are not recorded, so they carry no explain event lookup")
+			}
+			if auditFile != "" && !logger.RecordsBlocked() {
+				_, _ = fmt.Fprintln(cmd.ErrOrStderr(),
+					"pipelock: logging.include_blocked is off; refusals carry no explain event lookup")
+			}
 
 			// Build the proxy once, share across connections.
-			p, pErr := proxy.New(cfg, logger, sc, m)
+			p, pErr := proxy.New(cfg, logger, sc, m, proxy.WithEventLookupHints(logger.RecordsBlockedJSON()))
 			if pErr != nil {
 				return fmt.Errorf("proxy init: %w", pErr)
 			}
@@ -256,6 +298,16 @@ Examples:
 	cmd.Flags().BoolVar(&dryRun, "dry-run", false, "check sandbox capabilities without launching (exit 0=capabilities ok, 1=degraded, 2=error)")
 	cmd.Flags().BoolVar(&jsonOutput, "json", false, "output dry-run result as JSON")
 	return cmd
+}
+
+// sandboxAuditFile returns the audit file the sandbox should record to, or ""
+// when the config has no file sink. It applies the rule pipelock explain event
+// uses to find the log, so a request ID the sandbox hands out resolves there.
+func sandboxAuditFile(cfg *config.Config) string {
+	if cfg.Logging.File != "" && (cfg.Logging.Output == config.OutputFile || cfg.Logging.Output == config.OutputBoth) {
+		return filepath.Clean(cfg.Logging.File)
+	}
+	return ""
 }
 
 // singleConnListener wraps a net.Conn as a net.Listener that returns

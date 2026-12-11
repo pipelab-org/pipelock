@@ -13,13 +13,13 @@ It complements `pipelock doctor`:
 pipelock verify-install --config "/absolute/path/pipelock.yaml" --no-color
 ```
 
-Human output and JSON identify the same `config_file` and synthetic scope. Without `--config`, this command checks built-in test defaults, not the file saved by init. Disabled configured controls remain disabled and can fail checks.
+Human output and JSON identify the same `config_file` and synthetic scope. Without `--config`, this command checks built-in test defaults, not the file saved by init. Controls your config leaves off stay off: a core control you turned off fails its check, and an opt-in control you left off is reported as inactive (see [Inactive controls](#inactive-controls)).
 
 Useful flags:
 
 | Flag | Purpose |
 |---|---|
-| `--config <path>` | Verify the supplied config as-is. Disabled protections are reported as failures. |
+| `--config <path>` | Verify the supplied config as-is. A disabled core control fails its check; an opt-in control left off is reported as inactive. |
 | `--json` | Emit a machine-readable report. |
 | `--output <path>` | Write the JSON report to a file. |
 | `--sign <key>` | Sign the report with an Ed25519 private key. |
@@ -58,13 +58,23 @@ The containment probes are only meaningful inside a container, pod, or similar n
 
 Runtime detection recognizes Docker's `/.dockerenv` and Podman's `/run/.containerenv`, including containers whose private cgroup namespace hides the runtime name. Available Docker, containerd, Kubernetes, and Podman cgroup paths provide a fallback; the Kubernetes service environment identifies a pod. These signals select which probes run. They don't prove isolation or turn an inconclusive connection result into a pass.
 
+## Inactive controls
+
+`verify-install --config` does not enable anything your config leaves off. What it reports depends on the control:
+
+- **Core controls** (forward proxy, MCP input scanning, response scanning, MCP tool policy): a config that turns one off **fails** that check, as before.
+- **Opt-in controls** the config leaves off are **inactive**, shown as `[ OFF]`: the WebSocket proxy, Browser Shield, `file_sentry` (also when its `scan_content` is off), MCP binary integrity and MCP tool provenance. The detail names the setting that would turn the control on.
+- **Injection detection set to warn only** (`prompt_injection_detection.action: warn`, `response_scanning.action: warn`, or `enforce: false`) is also inactive when the probe produces an observed finding without injection enforcement. The check fails when the probe produces no injection finding, even if another control blocks it.
+
+An inactive control is not a failure and not a pass: it does not count as passed, does not make the run exit `1`, and the summary reports `scanning: partial` with an `inactive` count instead of `verified`. A config written by `pipelock init` leaves these controls inactive, so a fresh install reads as partial, not broken. Enable a control to have it verified.
+
 ## Exit Codes
 
 The current container and pod probes cannot affirm containment. When all direct connections fail, the result is `unknown` with exit code `2`, even when network policy is correctly enforcing containment. This command does not ingest external policy evidence to turn that result into a pass.
 
 | Code | Meaning |
 |---|---|
-| `0` | All required checks passed. Host-mode, not-applicable containment checks count as pass. |
+| `0` | No check failed. Host-mode not-applicable containment checks and inactive controls do not fail the run. |
 | `1` | One or more checks failed. |
 | `2` | Config or setup error, or an inconclusive containment probe. |
 

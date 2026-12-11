@@ -14,6 +14,8 @@ By default this writes to `~/.cursor/hooks.json` (user-level). Pass `--project` 
 
 Without `--config`, the hook command uses a security-focused default profile (tool policy enabled with several default rules, plus MCP input scanning) that differs from Pipelock's own base defaults, which ship with tool policy disabled. With `--config`, the hook respects every setting in the file, including an explicit `enabled: false` on any feature.
 
+The hook decides each shell command, MCP tool call, and file read before it runs. It does not route Cursor's network traffic through Pipelock. Installing the hook isn't proof that traffic passes through Pipelock; for that, run `pipelock run` and point the client at it, or use `pipelock contain`.
+
 ## What gets scanned
 
 | Cursor hook event | What Pipelock evaluates |
