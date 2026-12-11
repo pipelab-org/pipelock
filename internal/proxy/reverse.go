@@ -1033,8 +1033,9 @@ func (rp *ReverseProxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request)
 			KillSwitchActive: true,
 			Transport:        TransportReverse,
 		})
-		// Record every kill-switch refusal so the request ID the response
-		// carries resolves to an audit event.
+		// One audit event for this refusal. The 403 branch used to record a
+		// second event under the contract layer for the same request ID, and
+		// that event's hint told the operator to change the contract.
 		rp.logger.LogBlocked(newHTTPAuditContext(r.Context(), rp.logger, httpAuditEvent{Method: r.Method, TargetURL: targetURL, ClientIP: clientIP, RequestID: requestID, Agent: agent}), "kill_switch", killSwitchActiveReason)
 		if gateErr == nil && gate.Verdict == config.ActionBlock {
 			reverseGate = gate
@@ -1042,7 +1043,6 @@ func (rp *ReverseProxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request)
 			if reason == "" {
 				reason = gate.WinningSource
 			}
-			rp.logger.LogBlocked(newHTTPAuditContext(r.Context(), rp.logger, httpAuditEvent{Method: r.Method, TargetURL: targetURL, ClientIP: clientIP, RequestID: requestID, Agent: agent}), blockLayerContract, reason)
 			rp.metrics.RecordReverseProxyRequest(r.Method, "403")
 			rp.metrics.RecordReverseProxyScanBlocked(scanDirectionRequest, blockLayerContract)
 			rp.metrics.RecordKillSwitchDenial("reverse_proxy", r.URL.Path)

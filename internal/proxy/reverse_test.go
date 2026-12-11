@@ -692,6 +692,56 @@ func TestReverseLookupHintFollowsAuditFile(t *testing.T) {
 	}
 }
 
+// A live contract turns the kill switch into a 403 that already writes one
+// blocked event. A second kill_switch event for the same request ID makes
+// the lookup describe two refusals.
+func TestReverseKillSwitchWithContractLogsOneBlock(t *testing.T) {
+	cfg := reverseTestConfig()
+	ks := killswitch.New(cfg)
+	ks.SetAPI(true)
+	rule := contractruntimetest.HTTPEnforceRule("r-chat", "api.example.com", "/v1/chat", http.MethodPost)
+	loader := testContractLoader(t, contractruntime.ModeLive, rule)
+
+	upstreamURL, err := url.Parse("http://127.0.0.1:1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	sc := scanner.MustNew(cfg)
+	t.Cleanup(sc.Close)
+	var cfgPtr atomic.Pointer[config.Config]
+	var scPtr atomic.Pointer[scanner.Scanner]
+	cfgPtr.Store(cfg)
+	scPtr.Store(sc)
+	filePath := filepath.Join(t.TempDir(), "audit.jsonl")
+	logger, err := audit.New("json", "file", filePath, false, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(logger.Close)
+	handler := NewReverseProxy(upstreamURL, &cfgPtr, &scPtr, logger, metrics.New(), ks, nil, nil)
+	var loaderPtr atomic.Pointer[contractruntime.Loader]
+	loaderPtr.Store(loader)
+	handler.SetContractLoader(&loaderPtr)
+
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "http://pipelock.local/v1/chat", strings.NewReader(`{}`))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set(AgentHeader, "agent-a")
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("status = %d, want 403", rec.Code)
+	}
+	data, err := os.ReadFile(filepath.Clean(filePath))
+	if err != nil {
+		t.Fatal(err)
+	}
+	id := rec.Header().Get(blockreason.HeaderRequestID)
+	events := strings.Count(string(data), `"event":"blocked"`)
+	if events != 1 || !strings.Contains(string(data), `"request_id":"`+id+`"`) || !strings.Contains(string(data), `"scanner":"kill_switch"`) || strings.Contains(string(data), "active contract") {
+		t.Fatalf("blocked events = %d, want 1 kill_switch event for %s:\n%s", events, id, data)
+	}
+}
+
 func TestReverseProxy_ModifyResponseUsesRequestSnapshot(t *testing.T) {
 	cfg := reverseTestConfig()
 	sc := scanner.MustNew(cfg)
