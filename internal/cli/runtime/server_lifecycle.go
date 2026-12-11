@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"net/url"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"time"
@@ -213,16 +214,17 @@ func (s *Server) startupSummaryLine(cfg *config.Config, fetchAddr string) string
 // startupLookupLine gives the operator the full refusal lookup command. The
 // refusal header the agent sees names only the request ID, because a config
 // path is host detail. explain event reads the audit file named by this
-// config, so the line is printed only when the config records to a file.
+// config, so the line is printed only when the config records blocks to a file.
 func startupLookupLine(cfg *config.Config, configFile string) string {
-	if cfg.Logging.File == "" || (cfg.Logging.Output != config.OutputFile && cfg.Logging.Output != config.OutputBoth) {
+	if !cfg.Logging.IncludeBlocked || cfg.Logging.File == "" ||
+		(cfg.Logging.Output != config.OutputFile && cfg.Logging.Output != config.OutputBoth) {
 		return ""
 	}
-	path := configFile
-	if abs, err := filepath.Abs(configFile); err == nil {
-		path = abs
+	path, err := filepath.Abs(configFile)
+	if err != nil {
+		return ""
 	}
-	return fmt.Sprintf("  Lookup: pipelock explain event <request-id> --config %s", path)
+	return "  Lookup: pipelock explain event <request-id> --config " + cliutil.QuoteCommandArg(path, runtime.GOOS)
 }
 
 func (s *Server) startupListeners(cfg *config.Config, fetchAddr string) []string {

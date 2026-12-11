@@ -1024,8 +1024,5 @@ func canaryToken() string {
 
 // initCommandQuote renders copyable POSIX-shell or PowerShell arguments.
 func initCommandQuote(value, goos string) string {
-	if goos == "windows" {
-		return "'" + strings.ReplaceAll(value, "'", "''") + "'"
-	}
-	return shellQuote(value)
+	return cliutil.QuoteCommandArg(value, goos)
 }
