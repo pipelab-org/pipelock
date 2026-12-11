@@ -237,8 +237,10 @@ func runInstall(ctx context.Context, env *installEnv, opts installOpts) error {
 // dryRunHostPreflight runs every read-only step 1 check, so a dry run refuses
 // the same missing prerequisites (certutil, an agent tool, required binaries)
 // that the real install refuses before it changes the host. A dry run that is
-// not root defers a check it cannot read or a command its PATH cannot find,
-// and keeps checking the rest; the privileged install repeats the deferred ones.
+// not root defers a check it cannot read. A command its PATH cannot find is
+// deferred only when a sudo secure_path directory cannot be searched; a
+// command absent from both is refused. The privileged install repeats a
+// deferred check. A root dry run refuses every failure.
 func dryRunHostPreflight(_ context.Context, env *installEnv, opts installOpts) error {
 	root := installEnvIsRoot(env)
 	for _, check := range hostPreflightChecks(env, opts) {
@@ -252,12 +254,63 @@ func dryRunHostPreflight(_ context.Context, env *installEnv, opts installOpts) e
 			continue
 		}
 		if !root && errors.Is(err, exec.ErrNotFound) {
-			_, _ = fmt.Fprintf(env.out, "[DEFERRED] host preflight: %v; this dry run is not root and its PATH can omit /usr/sbin, so the privileged install looks it up again before changing the host\n", err)
-			continue
+			found, lookErr := privilegedInstallCommand(env, err)
+			if found {
+				continue
+			}
+			if errors.Is(lookErr, fs.ErrPermission) {
+				_, _ = fmt.Fprintf(env.out, "[DEFERRED] host preflight: %v; a secure_path directory could not be searched, so the privileged install looks it up again before changing the host\n", err)
+				continue
+			}
 		}
 		return fmt.Errorf("preflight: %w", err)
 	}
 	return nil
+}
+
+// installCommandSearchDirs is the default secure_path from sudoers(5). sudo
+// resets PATH to it for the privileged install. A non-root dry run has to
+// look here itself: its own PATH often omits the sbin directories, and a miss
+// on that PATH is not proof the command is absent.
+var installCommandSearchDirs = []string{
+	"/usr/local/sbin",
+	"/usr/local/bin",
+	"/usr/sbin",
+	"/usr/bin",
+	"/sbin",
+	"/bin",
+}
+
+// privilegedInstallCommand reports whether the command named by a LookPath
+// failure exists and is executable somewhere on installCommandSearchDirs.
+// A permission error is returned only when no candidate was usable and at
+// least one directory could not be searched.
+func privilegedInstallCommand(env *installEnv, lookErr error) (bool, error) {
+	var execErr *exec.Error
+	if !errors.As(lookErr, &execErr) || execErr.Name == "" || strings.ContainsAny(execErr.Name, `/\`) {
+		return false, lookErr
+	}
+	stat := os.Stat
+	if env != nil && env.stat != nil {
+		stat = env.stat
+	}
+	var denied error
+	for _, dir := range installCommandSearchDirs {
+		info, statErr := stat(filepath.Join(dir, execErr.Name))
+		if statErr != nil {
+			if errors.Is(statErr, fs.ErrPermission) && denied == nil {
+				denied = statErr
+			}
+			continue
+		}
+		if info.Mode().IsRegular() && info.Mode().Perm()&0o111 != 0 {
+			return true, nil
+		}
+	}
+	if denied != nil {
+		return false, denied
+	}
+	return false, nil
 }
 
 func installEnvIsRoot(env *installEnv) bool {

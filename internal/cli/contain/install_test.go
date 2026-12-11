@@ -3793,8 +3793,8 @@ func TestRunInstall_DryRunDefersUnreadableAgentToolPaths(t *testing.T) {
 	}
 }
 
-// Deferring one unresolvable command must not skip the independent checks
-// after it: a non-root dry run that cannot find useradd still refuses a
+// Deferring one unreadable command must not skip the independent checks
+// after it: a non-root dry run that cannot search useradd still refuses a
 // missing certutil it can check.
 func TestRunInstall_DryRunKeepsCheckingAfterDeferral(t *testing.T) {
 	src := filepath.Join(t.TempDir(), "pipelock.yaml")
@@ -3807,6 +3807,12 @@ func TestRunInstall_DryRunKeepsCheckingAfterDeferral(t *testing.T) {
 	t.Setenv("PATH", t.TempDir()) // no useradd
 	env.euid = func() int { return 1000 }
 	env.platformFamily = platformFamilyDebian
+	stubInstallCommandSearch(env, func(name string) (os.FileInfo, error) {
+		if name == "useradd" {
+			return nil, &fs.PathError{Op: "stat", Path: name, Err: fs.ErrPermission}
+		}
+		return fakeFileInfo{mode: 0o755}, nil
+	})
 	env.lookPath = func(name string) (string, error) {
 		if name == "certutil" {
 			return "", exec.ErrNotFound
@@ -3822,10 +3828,12 @@ func TestRunInstall_DryRunKeepsCheckingAfterDeferral(t *testing.T) {
 	}
 }
 
-// A dry run that is not root looks commands up with the caller's PATH, which
-// can omit /usr/sbin where useradd and visudo live. It must defer that lookup
-// to the privileged install; a root dry run keeps refusing a missing command.
-func TestRunInstall_DryRunDefersCommandLookupWhenNotRoot(t *testing.T) {
+// A non-root dry run's PATH can omit sudo's secure_path. A command that is
+// executable on that path is accepted. A command absent from it is refused,
+// which is what the privileged install will do. An unreadable directory stays
+// deferred. A root dry run uses its own PATH and does not accept a command
+// that path cannot see.
+func TestRunInstall_DryRunResolvesCommandsOnPrivilegedPath(t *testing.T) {
 	src := filepath.Join(t.TempDir(), "pipelock.yaml")
 	if err := os.WriteFile(src, []byte("mode: balanced\nforward_proxy:\n  enabled: true\n"), 0o600); err != nil {
 		t.Fatalf("write config: %v", err)
@@ -3833,31 +3841,91 @@ func TestRunInstall_DryRunDefersCommandLookupWhenNotRoot(t *testing.T) {
 	for _, tc := range []struct {
 		name      string
 		euid      int
+		stat      func(string) (os.FileInfo, error)
+		wantErr   string
 		wantDefer bool
 	}{
-		{name: "not root", euid: 1000, wantDefer: true},
-		{name: "root", euid: 0},
+		{
+			name:    "missing from secure_path",
+			euid:    1000,
+			stat:    func(string) (os.FileInfo, error) { return nil, os.ErrNotExist },
+			wantErr: "not found",
+		},
+		{
+			name: "present on secure_path",
+			euid: 1000,
+			stat: func(string) (os.FileInfo, error) { return fakeFileInfo{mode: 0o755}, nil },
+		},
+		{
+			name: "secure_path unreadable",
+			euid: 1000,
+			stat: func(name string) (os.FileInfo, error) {
+				return nil, &fs.PathError{Op: "stat", Path: name, Err: fs.ErrPermission}
+			},
+			wantDefer: true,
+		},
+		{
+			name:    "root uses its own PATH",
+			euid:    0,
+			stat:    func(string) (os.FileInfo, error) { return fakeFileInfo{mode: 0o755}, nil },
+			wantErr: "not found",
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			env, _, buf := newFakeEnv(t)
 			trustInstallNFTForTest(env)
 			writePreflightToolsList(t, env)
-			t.Setenv("PATH", t.TempDir()) // no useradd, visudo or setfacl
+			t.Setenv("PATH", t.TempDir())
 			euid := tc.euid
 			env.euid = func() int { return euid }
+			stubInstallCommandSearch(env, tc.stat)
 			err := runInstall(context.Background(), env, installOpts{dryRun: true, configSource: src})
 			if tc.wantDefer {
 				if err != nil {
-					t.Fatalf("dry-run err = %v, want the command lookup deferred", err)
+					t.Fatalf("dry-run err = %v, want the unreadable lookup deferred", err)
 				}
 				if !strings.Contains(buf.String(), "[DEFERRED] host preflight") || !strings.Contains(buf.String(), "planned steps") {
 					t.Fatalf("dry-run output = %q, want a deferred preflight and the plan", buf.String())
 				}
 				return
 			}
-			if err == nil || !strings.Contains(err.Error(), "not found") {
-				t.Fatalf("root dry-run err = %v, want a missing-command refusal", err)
+			if tc.wantErr == "" {
+				if err != nil {
+					t.Fatalf("dry-run err = %v, want the secure_path command accepted", err)
+				}
+				if strings.Contains(buf.String(), "[DEFERRED] host preflight") {
+					t.Fatalf("accepted command was deferred: %q", buf.String())
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("dry-run err = %v, want %q", err, tc.wantErr)
+			}
+			if strings.Contains(buf.String(), "[DEFERRED] host preflight") || strings.Contains(buf.String(), "planned steps") {
+				t.Fatalf("refused dry run printed a plan: %q", buf.String())
 			}
 		})
+	}
+}
+
+// stubInstallCommandSearch answers stat for the required install commands in
+// sudo's default secure_path and leaves every other path on the previous stat.
+func stubInstallCommandSearch(env *installEnv, fn func(string) (os.FileInfo, error)) {
+	prevStat := env.stat
+	dirs := make(map[string]struct{}, len(installCommandSearchDirs))
+	for _, dir := range installCommandSearchDirs {
+		dirs[dir] = struct{}{}
+	}
+	names := map[string]struct{}{
+		"useradd": {}, "userdel": {}, "systemctl": {}, "visudo": {},
+		"sudo": {}, "setfacl": {}, "find": {}, "chmod": {},
+	}
+	env.stat = func(path string) (os.FileInfo, error) {
+		if _, dirOK := dirs[filepath.Dir(path)]; dirOK {
+			if _, nameOK := names[filepath.Base(path)]; nameOK {
+				return fn(filepath.Base(path))
+			}
+		}
+		return prevStat(path)
 	}
 }
