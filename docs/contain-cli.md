@@ -237,7 +237,7 @@ account can alter them and is outside this check's threat model.
 
 ## `pipelock contain install`
 
-Before installing, the host needs `certutil` (`libnss3-tools` on Debian/Ubuntu; see step 6 for other distributions) and at least one agent tool that `pipelock-agent` can run: `claude`, `codex`, `gemini`, or `playwright` in `/usr/local/bin`, or a runnable entry in an existing `/etc/pipelock/contain/tools.list`. Install checks both before changing the host, and `--dry-run` reports the same refusals. Register other tools with [`add-tool`](#pipelock-contain-add-tool) after install.
+Before installing, the host needs `certutil` (`libnss3-tools` on Debian/Ubuntu; see step 6 for other distributions) and at least one agent tool that `pipelock-agent` can run: `claude`, `codex`, `gemini`, or `playwright` in `/usr/local/bin`, or a runnable entry in an existing `/etc/pipelock/contain/tools.list`. Install checks both before changing the host. A `--dry-run` run as root reports the same refusals. A dry run without root can't read every path the install reads, so it marks a check it can't complete as `[DEFERRED]` and the install repeats it: a path it isn't allowed to search, or a command missing from its own `PATH` that sudo's default `secure_path` would find. Run the dry run as root when you need a definite answer. Register other tools with [`add-tool`](#pipelock-contain-add-tool) after install.
 
 On a first install, run `pipelock init` as the operator and save the config under your home directory. Use that path for `--config` so install can migrate the generated recorder, signing key, and audit log paths to the managed locations.
 
