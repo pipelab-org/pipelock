@@ -342,3 +342,69 @@ func TestDoctorRuntimeSocketWrapperTemplate(t *testing.T) {
 		})
 	}
 }
+
+// TestDoctorRuntimeSocketsDisplayFollowsXvfb reproduces a fresh install on a
+// host without Xvfb: display.enabled is omitted, so install writes no display
+// unit, and doctor must not demand one. When Xvfb is present, or a display
+// unit is installed, the display unit is still inspected.
+func TestDoctorRuntimeSocketsDisplayFollowsXvfb(t *testing.T) {
+	configPath := filepath.Join(t.TempDir(), "pipelock.yaml")
+	if err := os.WriteFile(configPath, []byte("forward_proxy:\n  enabled: true\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	wrapper := renderContainedLaunchWrapper(&installEnv{wrapperDir: "/fixture", networkNamespaceUnitPath: containedNetworkNamespaceUnit})
+	displayUnit := filepath.Base(defaultDisplayUnitPath)
+	for _, tc := range []struct {
+		name                 string
+		xvfb, unitInstalled  bool
+		wantDisplayInspected bool
+	}{
+		{name: "no xvfb no unit", wantDisplayInspected: false},
+		{name: "xvfb installed", xvfb: true, wantDisplayInspected: true},
+		{name: "display unit installed", unitInstalled: true, wantDisplayInspected: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			inspected := false
+			env := &doctorEnv{
+				wrapperDir: "/fixture",
+				configPath: configPath,
+				port:       defaultProxyPort,
+				readFile: func(path string) ([]byte, error) {
+					if path == "/fixture/plk-contained-launch" {
+						return []byte(wrapper), nil
+					}
+					return os.ReadFile(filepath.Clean(path))
+				},
+				stat: func(path string) (os.FileInfo, error) {
+					if (path == defaultXvfbPath && tc.xvfb) || (path == defaultDisplayUnitPath && tc.unitInstalled) {
+						return nil, nil
+					}
+					return nil, os.ErrNotExist
+				},
+				runCmd: func(_ context.Context, _ string, args ...string) (string, int, error) {
+					if len(args) == 4 && args[1] == displayUnit {
+						inspected = true
+						// An unmasked display unit: the check must fail on it.
+						return "", 0, nil
+					}
+					if len(args) == 4 && args[2] == "--property=BindReadOnlyPaths" {
+						parent := filepath.Dir(containedDoorwaySocketPath)
+						return parent + ":" + parent + ":rbind " + notifyBindShow(), 0, nil
+					}
+					return strings.Join(runtimeSocketTemporaryFileSystems(), " "), 0, nil
+				},
+			}
+			got := probeDoctorRuntimeSockets(t.Context(), env)
+			if inspected != tc.wantDisplayInspected {
+				t.Fatalf("display unit inspected = %v, want %v (result %+v)", inspected, tc.wantDisplayInspected, got)
+			}
+			wantStatus := statusPass
+			if tc.wantDisplayInspected {
+				wantStatus = statusFail
+			}
+			if got.status != wantStatus {
+				t.Fatalf("result = %+v, want %s", got, wantStatus)
+			}
+		})
+	}
+}
