@@ -225,8 +225,8 @@ func TestWriteBlockedError_SetsHeadersBeforeStatus(t *testing.T) {
 // tunnels and flushes streams through type assertions on the writer.
 func TestLookupHintStripperKeepsHijackAndFlush(t *testing.T) {
 	var (
-		_ http.Hijacker = (*lookupHintStripper)(nil)
-		_ http.Flusher  = (*lookupHintStripper)(nil)
+		_ http.Hijacker = (*lookupHintFlushHijacker)(nil)
+		_ http.Flusher  = (*lookupHintFlushHijacker)(nil)
 	)
 	p := &Proxy{omitEventLookupHints: true}
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
@@ -340,6 +340,46 @@ func TestEventLookupHintFollowsAuditLogger(t *testing.T) {
 			}
 			if rec.Header().Get(blockreason.HeaderRequestID) != "req-1" {
 				t.Fatal("request ID must survive regardless of the lookup command")
+			}
+		})
+	}
+}
+
+// TestLookupHintStripperMirrorsWriterCapabilities pins that the stripper never
+// claims a capability the wrapped writer lacks. CONNECT and WebSocket code
+// type-assert http.Hijacker and answer 500 when it is missing; a wrapper that
+// always claimed it would send them down the hijack-failed path instead.
+func TestLookupHintStripperMirrorsWriterCapabilities(t *testing.T) {
+	recorder := httptest.NewRecorder() // flushes, cannot hijack
+	for _, tc := range []struct {
+		name                string
+		writer              http.ResponseWriter
+		wantFlush, wantJack bool
+	}{
+		{name: "plain", writer: struct{ http.ResponseWriter }{recorder}},
+		{name: "flusher", writer: recorder, wantFlush: true},
+		{name: "hijacker", writer: struct {
+			http.ResponseWriter
+			http.Hijacker
+		}{recorder, nil}, wantJack: true},
+		{name: "both", writer: struct {
+			http.ResponseWriter
+			http.Flusher
+			http.Hijacker
+		}{recorder, recorder, nil}, wantFlush: true, wantJack: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			w := newLookupHintStripper(tc.writer)
+			if _, ok := w.(http.Flusher); ok != tc.wantFlush {
+				t.Errorf("Flusher = %v, want %v", ok, tc.wantFlush)
+			}
+			if _, ok := w.(http.Hijacker); ok != tc.wantJack {
+				t.Errorf("Hijacker = %v, want %v", ok, tc.wantJack)
+			}
+			w.Header().Set(blockreason.HeaderOperator, "pipelock explain event req-1")
+			w.WriteHeader(http.StatusForbidden)
+			if w.Header().Get(blockreason.HeaderOperator) != "" {
+				t.Error("operator command was not stripped")
 			}
 		})
 	}

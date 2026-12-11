@@ -284,7 +284,7 @@ func (rp *ReverseProxyHandler) lookupResponseWriter(w http.ResponseWriter) http.
 	if rp == nil || rp.logger.RecordsBlockedJSON() {
 		return w
 	}
-	return &lookupHintStripper{ResponseWriter: w}
+	return newLookupHintStripper(w)
 }
 
 // SetOwnerProxy wires the parent Proxy so the reverse path can invoke the same

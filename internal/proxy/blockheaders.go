@@ -207,11 +207,31 @@ func (p *Proxy) eventLookupWriter(w http.ResponseWriter) http.ResponseWriter {
 	if !omit {
 		return w
 	}
-	return &lookupHintStripper{ResponseWriter: w}
+	return newLookupHintStripper(w)
+}
+
+// newLookupHintStripper wraps w so blockreason.HeaderOperator is removed
+// before headers go out. The wrapper exposes http.Flusher and http.Hijacker
+// only when w does: code that type-asserts them must keep taking the same
+// branch it takes on the bare writer, such as a CONNECT on a writer that
+// cannot hijack answering 500 rather than failing silently.
+func newLookupHintStripper(w http.ResponseWriter) http.ResponseWriter {
+	base := &lookupHintStripper{ResponseWriter: w}
+	_, flusher := w.(http.Flusher)
+	_, hijacker := w.(http.Hijacker)
+	switch {
+	case flusher && hijacker:
+		return &lookupHintFlushHijacker{lookupHintStripper: base}
+	case flusher:
+		return &lookupHintFlusher{lookupHintStripper: base}
+	case hijacker:
+		return &lookupHintHijacker{lookupHintStripper: base}
+	default:
+		return base
+	}
 }
 
 // lookupHintStripper removes blockreason.HeaderOperator before headers go out.
-// It forwards hijack and flush, which the CONNECT and streaming paths require.
 type lookupHintStripper struct{ http.ResponseWriter }
 
 func (w *lookupHintStripper) strip() { w.Header().Del(blockreason.HeaderOperator) }
@@ -226,16 +246,31 @@ func (w *lookupHintStripper) Write(p []byte) (int, error) {
 	return w.ResponseWriter.Write(p)
 }
 
-func (w *lookupHintStripper) Flush() { _ = w.FlushError() }
-
+// FlushError lets http.ResponseController flush through the wrapper.
 func (w *lookupHintStripper) FlushError() error {
 	w.strip()
 	return http.NewResponseController(w.ResponseWriter).Flush()
 }
 
-func (w *lookupHintStripper) Hijack() (net.Conn, *bufio.ReadWriter, error) {
+func (w *lookupHintStripper) hijack() (net.Conn, *bufio.ReadWriter, error) {
 	w.strip()
 	return http.NewResponseController(w.ResponseWriter).Hijack()
 }
 
 func (w *lookupHintStripper) Unwrap() http.ResponseWriter { return w.ResponseWriter }
+
+type lookupHintFlusher struct{ *lookupHintStripper }
+
+func (w *lookupHintFlusher) Flush() { _ = w.FlushError() }
+
+type lookupHintHijacker struct{ *lookupHintStripper }
+
+func (w *lookupHintHijacker) Hijack() (net.Conn, *bufio.ReadWriter, error) { return w.hijack() }
+
+type lookupHintFlushHijacker struct{ *lookupHintStripper }
+
+func (w *lookupHintFlushHijacker) Flush() { _ = w.FlushError() }
+
+func (w *lookupHintFlushHijacker) Hijack() (net.Conn, *bufio.ReadWriter, error) {
+	return w.hijack()
+}

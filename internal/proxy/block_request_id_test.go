@@ -40,6 +40,24 @@ func assertBlockRequestID(t *testing.T, h http.Header) string {
 	return id
 }
 
+// assertBlockRequestIDWithoutLookup checks a block from a proxy whose audit
+// logger appends to no JSON file: the request ID is still sent, but the
+// explain command is not, because explain event would have nothing to open.
+func assertBlockRequestIDWithoutLookup(t *testing.T, h http.Header) string {
+	t.Helper()
+	id := h.Get(blockreason.HeaderRequestID)
+	if !receiptcontent.ValidRequestID(id) || id == "req-999" {
+		t.Fatalf("block did not use its own request ID: %q", id)
+	}
+	if got := h.Get(blockreason.HeaderOperator); got != "" {
+		t.Fatalf("operator command %q offered without a JSON audit file", got)
+	}
+	if h.Get(blockreason.HeaderVersion) != "1" {
+		t.Fatalf("schema changed: %v", h)
+	}
+	return id
+}
+
 func TestBlockReasonRequestIDScannerUnavailableTransports(t *testing.T) {
 	for _, transport := range []string{TransportFetch, TransportConnect, TransportForward, TransportWS} {
 		t.Run(transport, func(t *testing.T) {
