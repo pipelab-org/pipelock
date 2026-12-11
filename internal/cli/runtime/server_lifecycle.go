@@ -216,7 +216,8 @@ func (s *Server) startupSummaryLine(cfg *config.Config, fetchAddr string) string
 // path is host detail. explain event reads the audit file named by this
 // config, so the line is printed only when the config records blocks to a file.
 func startupLookupLine(cfg *config.Config, configFile string) string {
-	if !cfg.Logging.IncludeBlocked || cfg.Logging.File == "" ||
+	// "-" reads the config from stdin; there is no file to name in a command.
+	if configFile == "-" || !cfg.Logging.IncludeBlocked || cfg.Logging.File == "" ||
 		(cfg.Logging.Output != config.OutputFile && cfg.Logging.Output != config.OutputBoth) {
 		return ""
 	}

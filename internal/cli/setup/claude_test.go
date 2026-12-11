@@ -1070,6 +1070,9 @@ func TestClaudeRemoveCmd_RemovesHooks(t *testing.T) {
 	if strings.Contains(string(data), "claude hook") {
 		t.Error("pipelock hooks not removed")
 	}
+	if strings.Contains(buf.String(), "do not route the agent's network traffic") {
+		t.Errorf("remove printed install guidance:\n%s", buf.String())
+	}
 }
 
 func TestClaudeRemoveCmd_PreservesOtherHooks(t *testing.T) {

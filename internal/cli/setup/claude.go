@@ -731,7 +731,11 @@ func runClaudeSetup(cmd *cobra.Command, global, project, dryRun bool, configFile
 		return nil
 	}
 
-	return writeClaudeSettingsFile(cmd, targetPath, targetDir, existingData, readErr, output)
+	if err := writeClaudeSettingsFile(cmd, targetPath, targetDir, existingData, readErr, output); err != nil {
+		return err
+	}
+	_, _ = fmt.Fprint(cmd.OutOrStdout(), hookRoutingNote)
+	return nil
 }
 
 // ---------------------------------------------------------------------------
@@ -911,7 +915,6 @@ func writeClaudeSettingsFile(cmd *cobra.Command, targetPath, targetDir string, e
 	}
 
 	_, _ = fmt.Fprintf(cmd.OutOrStdout(), "Wrote pipelock hooks to %s\n", targetPath)
-	_, _ = fmt.Fprint(cmd.OutOrStdout(), hookRoutingNote)
 	return nil
 }
 

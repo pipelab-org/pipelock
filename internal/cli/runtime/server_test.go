@@ -4715,6 +4715,9 @@ func TestStartupLookupLine(t *testing.T) {
 	if got, want := startupLookupLine(cfg, spacedPath), lookup+"'"+strings.ReplaceAll(spacedPath, "'", escape)+"'"; got != want {
 		t.Errorf("lookup line with a space in the config path = %q, want %q", got, want)
 	}
+	if got := startupLookupLine(cfg, "-"); got != "" {
+		t.Errorf("stdin config printed a lookup line naming a file: %q", got)
+	}
 	cfg.Logging.IncludeBlocked = false
 	if got := startupLookupLine(cfg, "pipelock.yaml"); got != "" {
 		t.Errorf("disabled blocked-event logging printed a lookup line: %q", got)
