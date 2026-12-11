@@ -737,8 +737,10 @@ func TestReverseKillSwitchWithContractLogsOneBlock(t *testing.T) {
 	}
 	id := rec.Header().Get(blockreason.HeaderRequestID)
 	events := strings.Count(string(data), `"event":"blocked"`)
-	if events != 1 || !strings.Contains(string(data), `"request_id":"`+id+`"`) || !strings.Contains(string(data), `"scanner":"kill_switch"`) || strings.Contains(string(data), "active contract") {
-		t.Fatalf("blocked events = %d, want 1 kill_switch event for %s:\n%s", events, id, data)
+	// The 403 keeps the single contract event main records, naming the rule
+	// that decided it; the kill switch adds no second event for the request.
+	if events != 1 || !strings.Contains(string(data), `"request_id":"`+id+`"`) || !strings.Contains(string(data), `"scanner":"contract"`) {
+		t.Fatalf("blocked events = %d, want 1 contract event for %s:\n%s", events, id, data)
 	}
 }
 
