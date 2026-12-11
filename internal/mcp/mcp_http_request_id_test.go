@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -174,6 +175,39 @@ func TestSetRequestCorrelation(t *testing.T) {
 	}
 	if h.Get(blockreason.HeaderRequestID) != id || h.Get(blockreason.HeaderOperator) != "pipelock explain event "+id {
 		t.Errorf("headers = %v", h)
+	}
+}
+
+func TestHTTPListenerTextAuditDoesNotOfferJSONLookup(t *testing.T) {
+	for _, output := range []string{config.DefaultLogOutput, config.OutputBoth} {
+		t.Run(output, func(t *testing.T) {
+			var stream strings.Builder
+			logPath := filepath.Join(t.TempDir(), "audit.jsonl")
+			logger, err := audit.NewWithStream("text", output, logPath, false, true, &stream)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(logger.Close)
+			policyCfg := buildPolicyConfig(config.ActionBlock, []config.ToolPolicyRule{{
+				Name: "deny-echo", ToolPattern: "^echo$", Action: config.ActionBlock,
+			}})
+			upstream, _ := newWireContractUpstream(t)
+			baseURL, _ := startListenerProxyWithOpts(t, upstream.URL, MCPProxyOpts{
+				Scanner: testScannerForHTTP(t), PolicyCfg: policyCfg, AuditLogger: logger,
+			})
+			_, headers, _ := postWireContractRequest(t, baseURL, currentWireBody(1, "tools/call", `"name":"echo","arguments":{}`), currentWireHeaders("tools/call", "echo"))
+			id, operator := requestCorrelation(headers)
+			if !receiptcontent.ValidRequestID(id) {
+				t.Fatalf("refusal missing request ID: %q", id)
+			}
+			want := ""
+			if output == config.OutputBoth {
+				want = "pipelock explain event " + id
+			}
+			if operator != want {
+				t.Errorf("lookup command for %s = %q, want %q", output, operator, want)
+			}
+		})
 	}
 }
 
