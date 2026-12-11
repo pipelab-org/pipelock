@@ -5646,8 +5646,12 @@ func (c *Config) validateFlightRecorder(warnings *[]Warning) error {
 		if len(c.FlightRecorder.EscrowPublicKey) != 64 {
 			return fmt.Errorf("flight_recorder.escrow_public_key must be exactly 64 hex characters")
 		}
-		if _, err := hex.DecodeString(c.FlightRecorder.EscrowPublicKey); err != nil {
+		keyBytes, err := hex.DecodeString(c.FlightRecorder.EscrowPublicKey)
+		if err != nil {
 			return fmt.Errorf("flight_recorder.escrow_public_key must be hex: %w", err)
+		}
+		if err := signing.ValidateX25519PublicKey(keyBytes); err != nil {
+			return fmt.Errorf("flight_recorder.escrow_public_key is invalid: %w", err)
 		}
 	}
 	return nil

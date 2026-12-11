@@ -21,6 +21,7 @@ import (
 
 	"github.com/luckyPipewrench/pipelock/internal/receipt"
 	"github.com/luckyPipewrench/pipelock/internal/recorder"
+	"github.com/luckyPipewrench/pipelock/internal/signing"
 )
 
 // dropSentinelInterval controls how many drops occur between sentinel entries
@@ -114,6 +115,12 @@ func NewWriter(cfg WriterConfig) (*Writer, error) {
 	queueSize := cfg.QueueSize
 	if queueSize <= 0 {
 		queueSize = defaultQueueSize
+	}
+
+	if cfg.EscrowPublicKey != nil {
+		if err := signing.ValidateX25519PublicKey(cfg.EscrowPublicKey[:]); err != nil {
+			return nil, fmt.Errorf("invalid capture escrow public key: %w", err)
+		}
 	}
 
 	// Create the meta recorder for drop sentinels. It lives in a
