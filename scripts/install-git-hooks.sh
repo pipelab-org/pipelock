@@ -69,22 +69,31 @@ trap 'exit 143' TERM
 
 # Some mkdir utilities report success when a concurrent creator wins the
 # race (uutils/coreutils#16344). Only the process that created the lock owns it.
-python3 -I - "$lock_dir" <<'PY'
+# Retry in the shell so a pending signal can stop the wait between attempts.
+attempts=0
+while :; do
+  if python3 -I - "$lock_dir" <<'PY'
 import os
 import sys
-import time
 
-lock = sys.argv[1]
-for attempt in range(50):
-    try:
-        os.mkdir(lock)
-        break
-    except FileExistsError:
-        if attempt == 49:
-            sys.exit(f"install-git-hooks: another installation holds {lock}; "
-                     "wait or remove the stale lock directory and retry")
-        time.sleep(0.1)
+try:
+    os.mkdir(sys.argv[1])
+except FileExistsError:
+    sys.exit(75)  # EX_TEMPFAIL
 PY
+  then
+    break
+  else
+    status=$?
+    [ "$status" -eq 75 ] || exit "$status"
+  fi
+  attempts=$((attempts + 1))
+  if [ "$attempts" -ge 50 ]; then
+    echo "install-git-hooks: another installation holds $lock_dir; wait or remove the stale lock directory and retry" >&2
+    exit 1
+  fi
+  sleep 0.1 2>/dev/null || sleep 1
+done
 lock_acquired=1
 
 has_marker() {

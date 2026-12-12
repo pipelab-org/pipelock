@@ -598,6 +598,8 @@ class PreflightPlanTest(unittest.TestCase):
                 cwd=self.repo, capture_output=True, text=True, env=self._clean_env(),
             )
             self.assertNotEqual(conflict.returncode, 0)
+            self.assertIn("already exist", conflict.stderr)
+            self.assertIn("original custom hook before SIGTERM", hook_path.read_text(encoding="utf-8"))
             self.assertIn("existing user hook", user_hook.read_text(encoding="utf-8"))
 
             # 4. core.hooksPath set: installer refuses and prints stdin-replaying snippet without writing.
