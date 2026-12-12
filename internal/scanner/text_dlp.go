@@ -512,6 +512,8 @@ func (r TextDLPResult) Err() error {
 // (regex patterns, seed phrases, canary tokens, hostname-exfil) are unaffected
 // and run in both directions.
 type textDLPOptions struct {
+	protocolPair    string
+	protocolSuffix  string
 	receiptCards    bool // strict card floor on every decoded receipt view
 	skipURLUserinfo bool // component recursion stays within one text scan
 	typedCardView   bool // only extractor-produced boundaries carry numeric provenance
@@ -746,6 +748,16 @@ func (s *Scanner) ScanTextForDLPInboundWithCardView(ctx context.Context, text, c
 // Raw content must use WithCardView: control bytes in input are not type evidence.
 func (s *Scanner) ScanTextForDLPWithTypedCardView(ctx context.Context, text, cardView string) TextDLPResult {
 	return s.scanTextDLPViews(ctx, text, cardView, textDLPOptions{emitWarns: true, scanSecretLeak: true, typedCardView: true})
+}
+
+// ScanTextForDLPWithProtocolSuffix checks a synthetic field pair for split
+// credentials. Fixed protocol metadata cannot extend a URL in the first field.
+func (s *Scanner) ScanTextForDLPWithProtocolSuffix(ctx context.Context, field, suffix string) TextDLPResult {
+	pair := field + suffix
+	return s.scanTextDLPViews(ctx, pair, "", textDLPOptions{
+		emitWarns: true, scanSecretLeak: true, typedCardView: true,
+		protocolPair: pair, protocolSuffix: suffix,
+	})
 }
 
 // ScanTextForDLPInboundWithTypedCardView preserves inbound known-value semantics.
@@ -1419,9 +1431,14 @@ func (s *Scanner) scanTextForDLPDetectorsInner(ctx context.Context, text string,
 	// DNS-tunneling payloads). This gives MCP tool arguments and A2A content the
 	// same hostname-exfil coverage as the URL scanner without resolving DNS —
 	// the decoded labels need not be a known DLP secret to be flagged.
+	hostText, hostCleaned := text, cleaned
+	if opts.protocolSuffix != "" && text == opts.protocolPair {
+		hostText = strings.TrimSuffix(text, opts.protocolSuffix)
+		hostCleaned = strings.TrimSuffix(cleaned, opts.protocolSuffix)
+	}
 	for _, host := range extractHostsFromTextViews(
-		spanTextView{text: text, viewLabel: "raw_text"},
-		spanTextView{text: cleaned, viewLabel: ViewDLPNormalized},
+		spanTextView{text: hostText, viewLabel: "raw_text"},
+		spanTextView{text: hostCleaned, viewLabel: ViewDLPNormalized},
 	) {
 		if decodes.stopRequested() || opts.patterns == textDLPCardPatterns {
 			break

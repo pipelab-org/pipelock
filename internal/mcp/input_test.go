@@ -5673,3 +5673,16 @@ func TestUnescapeJSONUnicodeUnpairedSurrogate(t *testing.T) {
 		}
 	}
 }
+
+func TestForwardScannedInput_NavigationHostname(t *testing.T) {
+	sc := testInputScanner(t)
+	req := makeRequest(6, "tools/call", map[string]any{
+		"name":      "browser_navigate",
+		"arguments": map[string]string{"url": "https://www.propertydirectory24.example"},
+	}) + "\n"
+	var serverIn, logs bytes.Buffer
+	fwdScannedInput(strings.NewReader(req), &serverIn, &logs, sc, config.ActionBlock, config.ActionBlock, make(chan BlockedRequest, 10))
+	if !strings.Contains(serverIn.String(), "browser_navigate") {
+		t.Fatalf("navigation was not forwarded: %s", logs.String())
+	}
+}
