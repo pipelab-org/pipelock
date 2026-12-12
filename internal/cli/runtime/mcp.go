@@ -286,7 +286,7 @@ func partialNetworkResultsForLaunch(cfg *config.Config, res identity.Resolution,
 			continue
 		}
 		if transport.Kind != identity.KindSubprocess {
-			return false, errors.New("partial_network_results requires a local stdio MCP subprocess")
+			return false, fmt.Errorf("response_scanning.mcp_servers: partial_network_results for %q requires a local stdio MCP subprocess (pipelock mcp proxy -- COMMAND)", entry.Server)
 		}
 		return true, nil
 	}

@@ -5,12 +5,16 @@ package mcp
 
 import (
 	"bytes"
+	"crypto/ed25519"
+	"crypto/rand"
 	"encoding/json"
 	"io"
 	"strings"
 	"testing"
 
 	"github.com/luckyPipewrench/pipelock/internal/config"
+	"github.com/luckyPipewrench/pipelock/internal/contract/proxydecision"
+	"github.com/luckyPipewrench/pipelock/internal/mcp/jsonrpc"
 	"github.com/luckyPipewrench/pipelock/internal/mcp/transport"
 	"github.com/luckyPipewrench/pipelock/internal/scanner"
 )
@@ -31,6 +35,7 @@ func TestPartialNetworkResults(t *testing.T) {
 		{"out of order", networkTool, strings.Replace(networkFixture, "4. [GET]", "2. [GET]", 1), true, false},
 		{"other tool", "browser_tabs", networkFixture, true, false},
 		{"unknown format", networkTool, networkFixture + "\nadditional note", true, false},
+		{"other flagged row", networkTool, networkFixture + "\n5. [GET] https://0123456789abcdef0123456789abcdef0123.safeframe.vendor.example/frame.html => [200] OK", true, false},
 		{"nothing left", networkTool, "### Result\n" + strings.Split(networkFixture, "\n")[3], true, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -99,6 +104,10 @@ func TestPartialNetworkResultsBinding(t *testing.T) {
 		"non stdio":         func(o *MCPProxyOpts) { o.Transport = "http" },
 		"changed action":    func(o *MCPProxyOpts) { o.ResponseActionOverride = config.ActionWarn },
 		"live trust":        func(o *MCPProxyOpts) { o.ResponseTrustClassFn = func() string { return config.ResponseTrustUntrusted } },
+		"reasoning trust":   func(o *MCPProxyOpts) { o.ResponseTrustClass = config.ResponseTrustReasoning },
+		"live action":       func(o *MCPProxyOpts) { o.ResponseActionOverrideFn = func() string { return config.ActionBlock } },
+		"live identity":     func(o *MCPProxyOpts) { o.ServerIdentityFn = func() ServerIdentity { return ServerIdentity{} } },
+		"label only name":   func(o *MCPProxyOpts) { o.ServerName = "other" },
 	} {
 		t.Run(name, func(t *testing.T) {
 			changed := opts
@@ -119,30 +128,143 @@ func TestPartialNetworkResultsBinding(t *testing.T) {
 		makeResponse(5, networkFixture, "page"),
 		strings.Replace(string(msg), `"content":`, `"extra":true,"content":`, 1),
 		makeResponse(6, networkFixture),
+		strings.Replace(string(msg), `"jsonrpc":"2.0"`, `"jsonrpc":"2.0","extra":true`, 1),
 	} {
 		if opts.partialNetworkResponse([]byte(other), binding, v, sc) != nil {
 			t.Fatal("unexpected envelope accepted")
 		}
 	}
-	v.Error = "inspection incomplete"
-	if opts.partialNetworkResponse(msg, binding, v, sc) != nil {
-		t.Fatal("incomplete verdict accepted")
+	for name, change := range map[string]func(*jsonrpc.ScanVerdict){
+		"inspection error":  func(v *jsonrpc.ScanVerdict) { v.Error = "inspection incomplete" },
+		"uninspected field": func(v *jsonrpc.ScanVerdict) { v.Unscanned = []string{"result"} },
+		"wording finding":   func(v *jsonrpc.ScanVerdict) { v.Matches = []scanner.ResponseMatch{{PatternName: "local"}} },
+		"other DLP finding": func(v *jsonrpc.ScanVerdict) {
+			v.DLPMatches = append(v.DLPMatches, scanner.TextDLPMatch{PatternName: "local"})
+		},
+		"tool finding": func(v *jsonrpc.ScanVerdict) { v.ToolFindings = []jsonrpc.ToolFinding{{ToolName: "local"}} },
+		"warn verdict": func(v *jsonrpc.ScanVerdict) { v.Action = config.ActionWarn },
+	} {
+		t.Run("verdict "+name, func(t *testing.T) {
+			changed := v
+			change(&changed)
+			if opts.partialNetworkResponse(msg, binding, changed, sc) != nil {
+				t.Fatal("incomplete or mixed verdict accepted")
+			}
+		})
 	}
 }
 
 func TestPartialNetworkRescan(t *testing.T) {
-	cfg := config.Defaults()
-	cfg.ResponseScanning.Action = config.ActionBlock
-	cfg.ResponseScanning.Patterns = append(cfg.ResponseScanning.Patterns, config.ResponseScanPattern{Name: "local notice restriction", Regex: "network listing is incomplete"})
-	sc := scanner.MustNew(cfg)
-	t.Cleanup(sc.Close)
-	opts := networkTestOpts(sc)
-	msg := []byte(makeResponse(5, networkFixture))
-	v := ScanResponseOpts(msg, sc, opts.responseScanOptions())
-	if v.Clean || len(v.Matches) != 0 || len(v.DLPMatches) == 0 {
-		t.Fatal("expected original hostname finding only")
+	// The candidate is checked as parsed content and as the exact bytes sent. The
+	// second pattern matches only the serialized form of the notice.
+	for name, regex := range map[string]string{
+		"parsed notice":    "network listing is incomplete",
+		"serialized bytes": "withheld\\.\\\\n1\\. \\[GET\\] https://www\\.vendor\\.example/ =\\\\u003e",
+	} {
+		t.Run(name, func(t *testing.T) {
+			cfg := config.Defaults()
+			cfg.ResponseScanning.Action = config.ActionBlock
+			cfg.ResponseScanning.Patterns = append(cfg.ResponseScanning.Patterns, config.ResponseScanPattern{Name: "local notice restriction", Regex: regex})
+			sc := scanner.MustNew(cfg)
+			t.Cleanup(sc.Close)
+			opts := networkTestOpts(sc)
+			msg := []byte(makeResponse(5, networkFixture))
+			v := ScanResponseOpts(msg, sc, opts.responseScanOptions())
+			if v.Clean || len(v.Matches) != 0 || len(v.DLPMatches) == 0 {
+				t.Fatal("expected original hostname finding only")
+			}
+			if opts.partialNetworkResponse(msg, opts.networkListingBinding(), v, sc) != nil {
+				t.Fatal("candidate rejected by response policy was released")
+			}
+		})
 	}
-	if opts.partialNetworkResponse(msg, opts.networkListingBinding(), v, sc) != nil {
-		t.Fatal("candidate rejected by response policy was released")
+}
+
+func TestPartialNetworkResultsRequiredReceiptFailureBlocks(t *testing.T) {
+	sc := testInputScanner(t)
+	opts := networkTestOpts(sc)
+	emitter, rec, dir, _ := newReceiptTestHarness(t)
+	_, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	opts.ReceiptEmitter = emitter
+	opts.V2ReceiptEmitter = proxydecision.NewEmitter(proxydecision.EmitterConfig{Recorder: failingMCPV2Recorder{}, Signer: proxydecision.NewKeyedSigner(priv)})
+	opts.RequireReceipts = true
+	tracker := NewRequestTracker()
+	tracker.TrackOutcome(json.RawMessage(`5`), TrackedRequestOutcome{networkListing: opts.networkListingBinding()})
+	var out, logs bytes.Buffer
+	if _, err := ForwardScanned(transport.NewStdioReader(strings.NewReader(makeResponse(5, networkFixture)+"\n")), transport.NewStdioWriter(&out), &logs, tracker, opts); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(out.String(), "incomplete") || !strings.Contains(out.String(), "receipt emission failed") {
+		t.Fatalf("partial listing released without its required receipt: %s", out.String())
+	}
+	if err := rec.Close(); err != nil {
+		t.Fatal(err)
+	}
+	var blocked bool
+	for _, r := range readActionReceipts(t, dir) {
+		blocked = blocked || r.ActionRecord.Verdict == config.ActionBlock && r.ActionRecord.Layer == "receipt_emission_failed"
+	}
+	if !blocked {
+		t.Fatal("missing replacement block receipt")
+	}
+}
+
+func TestPartialNetworkResultsRecordsSessionExposure(t *testing.T) {
+	sc := testInputScanner(t)
+	cfg := config.Defaults()
+	for _, enabled := range []bool{false, true} {
+		opts := networkTestOpts(sc)
+		opts.PartialNetworkResults = enabled
+		rec := &taintRecorder{}
+		opts.Rec = rec
+		opts.TaintCfg = &cfg.Taint
+		opts.TaintExternalSource = true
+		tracker := NewRequestTracker()
+		tracker.TrackOutcome(json.RawMessage(`5`), TrackedRequestOutcome{networkListing: opts.networkListingBinding()})
+		var out bytes.Buffer
+		if _, err := ForwardScanned(transport.NewStdioReader(strings.NewReader(makeResponse(5, networkFixture)+"\n")), transport.NewStdioWriter(&out), io.Discard, tracker, opts); err != nil {
+			t.Fatal(err)
+		}
+		// Delivered content is exposure; a withheld whole result is not.
+		if got := rec.RiskSnapshot().Contaminated; got != enabled {
+			t.Fatalf("enabled=%t contaminated=%t", enabled, got)
+		}
+	}
+}
+
+func TestPartialNetworkResultsRememberedAmbiguousIDIsUnbound(t *testing.T) {
+	opts := networkTestOpts(testInputScanner(t))
+	id := json.RawMessage(`5`)
+	tracker := NewRequestTracker()
+	tracker.ambiguousIDs = map[string]struct{}{canonicalID(id): {}}
+	tracker.TrackOutcome(id, TrackedRequestOutcome{networkListing: opts.networkListingBinding()})
+	if got, _ := tracker.Consume(id); got.networkListing.name != "" {
+		t.Fatal("remembered ambiguous request kept its partial delivery binding")
+	}
+}
+
+func TestPartialNetworkResultsIneligibleOptsBindNothing(t *testing.T) {
+	for name, change := range map[string]func(*MCPProxyOpts){
+		"opt in missing":    func(o *MCPProxyOpts) { o.PartialNetworkResults = false },
+		"no server binding": func(o *MCPProxyOpts) { o.ServerBinding = "" },
+		"unproven name":     func(o *MCPProxyOpts) { o.PolicyServerName = "" },
+		"label only name":   func(o *MCPProxyOpts) { o.ServerName = "other" },
+		"remote transport":  func(o *MCPProxyOpts) { o.Transport = "http" },
+		"live identity":     func(o *MCPProxyOpts) { o.ServerIdentityFn = func() ServerIdentity { return ServerIdentity{} } },
+		"live action":       func(o *MCPProxyOpts) { o.ResponseActionOverrideFn = func() string { return config.ActionBlock } },
+		"live trust":        func(o *MCPProxyOpts) { o.ResponseTrustClassFn = func() string { return config.ResponseTrustUntrusted } },
+		"warn action":       func(o *MCPProxyOpts) { o.ResponseActionOverride = config.ActionWarn },
+		"reasoning trust":   func(o *MCPProxyOpts) { o.ResponseTrustClass = config.ResponseTrustReasoning },
+	} {
+		t.Run(name, func(t *testing.T) {
+			opts := networkTestOpts(testInputScanner(t))
+			change(&opts)
+			if opts.networkListingBinding() != (networkListingBinding{}) {
+				t.Fatal("ineligible server received a partial delivery binding")
+			}
+		})
 	}
 }
