@@ -802,8 +802,9 @@ type MCPDataClassLabels struct {
 // MCPResponseServerTrust assigns a response trust class to one named MCP
 // server. The server name must match the proxy's --server-name value.
 type MCPResponseServerTrust struct {
-	Server string `yaml:"server"`
-	Trust  string `yaml:"trust"` // untrusted, reasoning
+	PartialNetworkResults bool   `yaml:"partial_network_results,omitempty" json:",omitempty"`
+	Server                string `yaml:"server"`
+	Trust                 string `yaml:"trust"` // untrusted, reasoning
 }
 
 // RedirectProfile defines a local executable to invoke when a tool call

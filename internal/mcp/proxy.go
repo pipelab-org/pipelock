@@ -1416,6 +1416,12 @@ func ForwardScanned(reader transport.MessageReader, writer transport.MessageWrit
 			// distinguish them from direct injection blocks (-32000).
 			if escalationDriven {
 				outbound = blockSessionDenyResponse(verdict.ID, mcpAdaptiveBlockMessage(rec, adaptiveCfg, "mcp_response_scan", logW))
+			} else if partial := opts.partialNetworkResponse(line, trackedOutcome.networkListing, verdict, sc); partial != nil {
+				effectiveAction = config.ActionStrip
+				outbound = partial
+				writeContext = "writing partial network response"
+				label = "incomplete network listing (one request withheld)"
+				observeMCPResponseFindings(taintOpts, session.MergeFindingKinds(kinds, toolTaintFindingKinds(toolResult, toolPoisonDetected, toolAcknowledged)))
 			} else {
 				outbound = blockResponseForFinding(verdict)
 			}

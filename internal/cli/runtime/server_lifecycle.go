@@ -968,6 +968,11 @@ func (s *Server) Start(ctx context.Context) (startErr error) {
 		if resolveErr != nil {
 			return resolveErr
 		}
+		// The listener proxies a remote upstream, so it cannot honor partial
+		// network results. Refuse rather than accept an option that never acts.
+		if _, partialErr := partialNetworkResultsForLaunch(cfg, mcpResolution, mcpTransport); partialErr != nil {
+			return partialErr
+		}
 		mcpBinding := mcpRunListenerBinding(s.opts.MCPUpstream)
 		if mcpResolution.BindingMode == config.MCPAckBindingModeVerifiedLocalSession {
 			sessionBinding, bindErr := identity.SessionBinding(mcpResolution, mcpTransport)

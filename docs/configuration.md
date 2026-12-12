@@ -1547,6 +1547,24 @@ Response trust does not make a server trusted for taint propagation. If a reason
 
 Launch MCP proxies with a stable server name so the entry can match (the name is an operator label unless the upstream is registered under `mcp_identities`): use `pipelock mcp proxy --server-name analysis-server ...` for per-server wrappers, or `pipelock run --mcp-listen ... --mcp-upstream ... --mcp-server-name analysis-server` for the long-lived MCP listener.
 
+**Partial network results for a local MCP subprocess**
+
+By default, an enforcing inbound DLP finding blocks the whole network listing. To let a named stdio server return an incomplete listing when Pipelock can withhold a single flagged frame request, set the following options and launch the child with `--server-name browser`. Restart the subprocess proxy after changing this policy.
+
+```yaml
+response_scanning:
+  enabled: true
+  action: block
+  mcp_servers:
+    - server: browser
+      trust: untrusted
+      partial_network_results: true
+```
+
+This option applies only to a correlated `browser_network_requests` result with one inline text block. It supports numbered successful HTTPS GET rows under the Playwright MCP `### Result` heading. Pipelock removes the entire row with the flagged hexadecimal frame label, preserves the other request numbers and marks the listing incomplete. It scans the replacement again before delivery and records the action as `strip`. Use the original request numbers for detail calls. The browser retains its own history.
+
+A finding still blocks the whole response when Pipelock cannot attribute it to a single supported row, another finding remains, no rows would remain, or inspection fails. Extra notes, other methods or statuses, mixed content and file links are outside this format; for example, a default listing that ends with the browser's note about hidden static requests stays blocked. Only this exact row format is supported; a listing from any server or version that differs stays blocked. Clean results pass through as usual. The option requires an untrusted server and the block action. It does not change outbound scanning. Launching the same server name through a remote upstream, including `pipelock run --mcp-listen`, fails at startup. Reloading this option warns and leaves running remote listeners unchanged. A local subprocess configured for partial results also refuses to start with `mediation_envelope.enabled: true` because mediation rewrites the request that Pipelock needs to match.
+
 Forward, TLS-intercepted, and reverse traffic refuses every `206` and `304` with `response_incomplete` before response-scan exemptions, Shield exemptions, media policy, or budget truncation. For forward-proxy and TLS-intercepted traffic, an exempt host's complete response streams through untouched when `response_scanning.enabled` is true and the response is not declared SVG: no buffering, response scan-cap block, media metadata strip, Browser Shield rewrite, or injection scan is applied to that trusted response. Request-side DLP, redaction, SSRF, authority checks, and budget accounting still run. If a host needs full byte-preserving passthrough without MITM, prefer `tls_interception.passthrough_domains`.
 
 Non-exempt responses that must be buffered for response scanning, Browser Shield, or media policy normally block fail-closed if they exceed the configured scan cap (`fetch_proxy.max_response_mb` or `tls_interception.max_response_bytes`). Complete JSON responses can qualify for the bounded partial inspection described in "Oversized JSON without a host list" below. The block uses reason code `response_size` and names the host, observed size, scan ceiling, and only the remedies that path honors, narrowest first: raise the scan cap, add the host to `size_exempt_domains` (bounded scan), then, for a trusted artifact host whose downloads exceed that bound, `exempt_domains` (its responses are no longer scanned) or, on TLS intercept only, `tls_interception.passthrough_domains` (not intercepted or body-scanned, after an accepted configuration change and a new CONNECT). Data-budget truncation is separate and remains an explicit budget policy.

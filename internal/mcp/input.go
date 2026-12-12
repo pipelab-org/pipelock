@@ -893,6 +893,9 @@ func ForwardScannedInput(
 				}
 				if awaitReply {
 					outcome.Method = verdict.Method
+					if frame.ToolCallName == "browser_network_requests" && bytes.Equal(msg, frame.Raw) {
+						outcome.networkListing = opts.networkListingBinding()
+					}
 					outcome.Receipt = outcome.Receipt.InheritAdmission(admission)
 					registration, trackingErr = trackMCPAdmittedOutcome(logW, opts, tracker, verdict.ID, outcome, effect != nil)
 					if trackingErr != nil {

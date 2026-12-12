@@ -46,8 +46,9 @@ type RequestTracker struct {
 // TrackedRequestOutcome carries the receipt metadata needed to emit a
 // post-response outcome for a previously admitted MCP request.
 type TrackedRequestOutcome struct {
-	Receipt receipt.EmitOpts
-	handle  *mcpOutcomeHandle
+	networkListing networkListingBinding
+	Receipt        receipt.EmitOpts
+	handle         *mcpOutcomeHandle
 	// Method is the JSON-RPC method of the matching request, used by
 	// response-side A2A routing (Agent Card vs field-aware body scan).
 	Method          string
@@ -164,7 +165,8 @@ func (t *RequestTracker) registerOutcome(id json.RawMessage, outcome TrackedRequ
 			return nil, nil, ""
 		}
 		// A response to a duplicate outstanding ID has no unique owner.
-		if prior.outcome.handle != nil || outcome.handle != nil {
+		if prior.outcome.handle != nil || outcome.handle != nil || prior.outcome.networkListing.name != "" || outcome.networkListing.name != "" {
+			prior.outcome.networkListing = networkListingBinding{}
 			t.markAmbiguous(key)
 			retire(prior.outcome, "ambiguous_request_id")
 			retire(outcome, "ambiguous_request_id")
@@ -198,6 +200,7 @@ func (t *RequestTracker) registerOutcome(id json.RawMessage, outcome TrackedRequ
 
 	if _, ambiguous := t.ambiguousIDs[key]; ambiguous || t.ambiguityLimitReached {
 		retire(outcome, "ambiguous_request_id")
+		outcome.networkListing = networkListingBinding{}
 		outcome.Receipt = receipt.EmitOpts{}
 		outcome.handle = nil
 	}
