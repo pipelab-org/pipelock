@@ -301,6 +301,26 @@ class PreflightPlanTest(unittest.TestCase):
             self.assertEqual(fork_ok.returncode, 0, fork_ok.stdout + fork_ok.stderr)
             self.assertIn("refs/heads/branch-good-2", remote_refs())
 
+    def test_install_git_hooks_requires_python3(self) -> None:
+        scripts_dir = self._copy_hook_scripts()
+        hooks = self.repo / ".git" / "hooks"
+        original = b"#!/bin/sh\nexit 0\n"
+        (hooks / "pre-push").write_bytes(original)
+        with tempfile.TemporaryDirectory() as bin_dir:
+            for command in ("git", "mkdir"):
+                executable = shutil.which(command)
+                self.assertIsNotNone(executable)
+                (Path(bin_dir) / command).symlink_to(executable)
+            result = subprocess.run(
+                [str(scripts_dir / "install-git-hooks.sh")],
+                cwd=self.repo, capture_output=True, text=True, env=self._clean_env(PATH=bin_dir),
+            )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("install-git-hooks: install Python 3", result.stderr)
+        self.assertEqual((hooks / "pre-push").read_bytes(), original)
+        self.assertFalse((hooks / ".pipelock-install-hooks.lock").exists())
+        self.assertFalse((hooks / "pipelock-preflight").exists())
+
     def test_install_git_hooks_respects_held_lock(self) -> None:
         scripts_dir = self._copy_hook_scripts()
         hooks = self.repo / ".git" / "hooks"

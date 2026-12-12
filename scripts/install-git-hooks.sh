@@ -22,6 +22,11 @@ EOF
   exit 1
 fi
 
+if ! command -v python3 >/dev/null 2>&1; then
+  echo "install-git-hooks: install Python 3 and put python3 on PATH to install and run the pre-push hook" >&2
+  exit 1
+fi
+
 src="$ROOT/scripts/git-pre-push.sh"
 hooks_dir="$(git rev-parse --git-path hooks)"
 mkdir -p "$hooks_dir"
@@ -85,7 +90,10 @@ PY
     break
   else
     status=$?
-    [ "$status" -eq 75 ] || exit "$status"
+    if [ "$status" -ne 75 ]; then
+      echo "install-git-hooks: python3 could not create $lock_dir; check Python 3 and hooks directory permissions" >&2
+      exit "$status"
+    fi
   fi
   attempts=$((attempts + 1))
   if [ "$attempts" -ge 50 ]; then
