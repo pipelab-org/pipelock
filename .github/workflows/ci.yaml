@@ -1157,6 +1157,25 @@ jobs:
       - name: Run Guard hostile-input conformance gate
         run: bash scripts/check-guard-conformance.sh
 
+      # The Go shim skips when its Python dependencies are missing, so a green
+      # run of the ordinary test shards cannot show the verifier ran. This step
+      # installs the hash-locked fixture dependencies into a throwaway venv,
+      # requires the test, and then checks that the named test reported PASS
+      # (a skipped or unmatched test has no PASS line and fails the step).
+      - name: Python verifier fixture proof
+        env:
+          PIPELOCK_REQUIRE_PYTHON_VERIFIER: '1'
+        run: |
+          set -euo pipefail
+          venv="${RUNNER_TEMP}/python-verifier-venv"
+          out="${RUNNER_TEMP}/python-verifier-test.log"
+          python3 -m venv "$venv"
+          "$venv/bin/python" -m pip install --require-hashes -r testdata/python_verifier_fixture/requirements.txt
+          # shellcheck disable=SC1091
+          . "$venv/bin/activate"
+          go test -count=1 -short=false -v -run '^TestGoldenVectors_PythonVerifier$' ./internal/contract 2>&1 | tee "$out"
+          grep -Eq -- '^--- PASS: TestGoldenVectors_PythonVerifier( |$)' "$out"
+
   test-replay-go126:
     needs: [security-scan]
     runs-on: ubuntu-latest
