@@ -34,6 +34,7 @@ func TestPartialNetworkResults(t *testing.T) {
 		{"two frames", networkTool, networkFixture + "\n" + strings.Replace(strings.Split(networkFixture, "\n")[3], "3. [GET]", "5. [GET]", 1), true, false},
 		{"out of order", networkTool, strings.Replace(networkFixture, "4. [GET]", "2. [GET]", 1), true, false},
 		{"other tool", "browser_tabs", networkFixture, true, false},
+		{"missing heading", networkTool, strings.TrimPrefix(networkFixture, "### Result\n"), true, false},
 		{"unknown format", networkTool, networkFixture + "\nadditional note", true, false},
 		{"other flagged row", networkTool, networkFixture + "\n5. [GET] https://0123456789abcdef0123456789abcdef0123.safeframe.vendor.example/frame.html => [200] OK", true, false},
 		{"nothing left", networkTool, "### Result\n" + strings.Split(networkFixture, "\n")[3], true, false},
@@ -83,6 +84,24 @@ func networkTestOpts(sc *scanner.Scanner) MCPProxyOpts {
 		Scanner: sc, Transport: transportMCPStdio, ServerName: "browser", ServerBinding: "fixture",
 		PolicyServerName: "browser", ResponseTrustClass: config.ResponseTrustUntrusted,
 		ResponseActionOverride: config.ActionBlock, PartialNetworkResults: true,
+	}
+}
+
+func TestPartialNetworkResultsRequireConfirmation(t *testing.T) {
+	checked := false
+	result, ok := withholdNetworkRow(networkFixture, func(string, string) bool {
+		checked = true
+		return false
+	})
+	if !checked || ok || result != "" {
+		t.Fatal("expected an unconfirmed frame to prevent partial delivery")
+	}
+}
+
+func TestPartialNetworkResultsIncompleteResponse(t *testing.T) {
+	msg := makeResponse(5, networkFixture)
+	if text, ok := networkListingText([]byte(strings.TrimSuffix(strings.TrimSpace(msg), "}")), []byte("5")); ok || text != "" {
+		t.Fatal("accepted an incomplete network response")
 	}
 }
 
