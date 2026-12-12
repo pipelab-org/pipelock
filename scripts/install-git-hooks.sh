@@ -22,6 +22,11 @@ EOF
   exit 1
 fi
 
+if ! command -v python3 >/dev/null 2>&1; then
+  echo "install-git-hooks: install Python 3 and put python3 on PATH to install and run the pre-push hook" >&2
+  exit 1
+fi
+
 src="$ROOT/scripts/git-pre-push.sh"
 hooks_dir="$(git rev-parse --git-path hooks)"
 mkdir -p "$hooks_dir"
@@ -67,8 +72,29 @@ trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
+# Some mkdir utilities report success when a concurrent creator wins the
+# race (uutils/coreutils#16344). Only the process that created the lock owns it.
+# Retry in the shell so a pending signal can stop the wait between attempts.
 attempts=0
-while ! mkdir "$lock_dir" 2>/dev/null; do
+while :; do
+  if python3 -I - "$lock_dir" <<'PY'
+import os
+import sys
+
+try:
+    os.mkdir(sys.argv[1])
+except FileExistsError:
+    sys.exit(75)  # EX_TEMPFAIL
+PY
+  then
+    break
+  else
+    status=$?
+    if [ "$status" -ne 75 ]; then
+      echo "install-git-hooks: python3 could not create $lock_dir; check Python 3 and hooks directory permissions" >&2
+      exit "$status"
+    fi
+  fi
   attempts=$((attempts + 1))
   if [ "$attempts" -ge 50 ]; then
     echo "install-git-hooks: another installation holds $lock_dir; wait or remove the stale lock directory and retry" >&2

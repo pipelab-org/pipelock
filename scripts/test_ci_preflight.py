@@ -164,14 +164,18 @@ class PreflightPlanTest(unittest.TestCase):
         empty = self.preflight(PIPELOCK_PREFLIGHT_BASE="")
         self.assertIn("origin/main", empty.stderr)
 
-    def test_real_multi_ref_git_push_hook(self) -> None:
-        """Prove real multi-ref git pushes validate every distinct ahead tip via snapshots."""
+    def _copy_hook_scripts(self) -> Path:
         scripts_dir = self.repo / "scripts"
         scripts_dir.mkdir(exist_ok=True)
         for name in ("ci_preflight.py", "ci_test_packages.py", "git-pre-push.sh", "install-git-hooks.sh"):
             shutil.copy2(ROOT / "scripts" / name, scripts_dir / name)
         (scripts_dir / "git-pre-push.sh").chmod(0o755)
         (scripts_dir / "install-git-hooks.sh").chmod(0o755)
+        return scripts_dir
+
+    def test_real_multi_ref_git_push_hook(self) -> None:
+        """Prove real multi-ref git pushes validate every distinct ahead tip via snapshots."""
+        scripts_dir = self._copy_hook_scripts()
 
         with tempfile.TemporaryDirectory() as remote_tmp:
             counter_file = Path(remote_tmp) / "pin-check-runs.txt"
@@ -297,14 +301,60 @@ class PreflightPlanTest(unittest.TestCase):
             self.assertEqual(fork_ok.returncode, 0, fork_ok.stdout + fork_ok.stderr)
             self.assertIn("refs/heads/branch-good-2", remote_refs())
 
+    def test_install_git_hooks_requires_python3(self) -> None:
+        scripts_dir = self._copy_hook_scripts()
+        hooks = self.repo / ".git" / "hooks"
+        original = b"#!/bin/sh\nexit 0\n"
+        (hooks / "pre-push").write_bytes(original)
+        with tempfile.TemporaryDirectory() as bin_dir:
+            for command in ("git", "mkdir"):
+                executable = shutil.which(command)
+                self.assertIsNotNone(executable)
+                (Path(bin_dir) / command).symlink_to(executable)
+            result = subprocess.run(
+                [str(scripts_dir / "install-git-hooks.sh")],
+                cwd=self.repo, capture_output=True, text=True, env=self._clean_env(PATH=bin_dir),
+            )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("install-git-hooks: install Python 3", result.stderr)
+        self.assertEqual((hooks / "pre-push").read_bytes(), original)
+        self.assertFalse((hooks / ".pipelock-install-hooks.lock").exists())
+        self.assertFalse((hooks / "pipelock-preflight").exists())
+
+    def test_install_git_hooks_respects_held_lock(self) -> None:
+        scripts_dir = self._copy_hook_scripts()
+        hooks = self.repo / ".git" / "hooks"
+        lock = hooks / ".pipelock-install-hooks.lock"
+        lock.mkdir()
+        original = b"#!/bin/sh\nexit 0\n"
+        (hooks / "pre-push").write_bytes(original)
+
+        # Model a mkdir utility reporting success when a competing creator won.
+        real_mkdir = shutil.which("mkdir")
+        self.assertIsNotNone(real_mkdir)
+        mkdir = scripts_dir / "mkdir"
+        mkdir.write_text(
+            "#!/bin/sh\n"
+            'if [ "$1" = ".git/hooks/.pipelock-install-hooks.lock" ]; then exit 0; fi\n'
+            f'exec {shlex.quote(real_mkdir)} "$@"\n',
+            encoding="utf-8",
+        )
+        mkdir.chmod(0o755)
+        result = subprocess.run(
+            ["sh", str(scripts_dir / "install-git-hooks.sh")],
+            cwd=self.repo, capture_output=True, text=True, timeout=30,
+            env=self._clean_env(PATH=f"{scripts_dir}{os.pathsep}{os.environ['PATH']}"),
+        )
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertIn("another installation holds", result.stderr)
+        self.assertTrue(lock.is_dir())
+        self.assertEqual((hooks / "pre-push").read_bytes(), original)
+        self.assertFalse((hooks / "pre-push.user").exists())
+        self.assertFalse((hooks / "pipelock-preflight").exists())
+
     def test_install_git_hooks_preserves_existing_and_chains(self) -> None:
         """Prove install-git-hooks.sh preserves custom and pre-commit hooks, chains stdin/args, and respects core.hooksPath."""
-        scripts_dir = self.repo / "scripts"
-        scripts_dir.mkdir(exist_ok=True)
-        for name in ("ci_preflight.py", "ci_test_packages.py", "git-pre-push.sh", "install-git-hooks.sh"):
-            shutil.copy2(ROOT / "scripts" / name, scripts_dir / name)
-        (scripts_dir / "git-pre-push.sh").chmod(0o755)
-        (scripts_dir / "install-git-hooks.sh").chmod(0o755)
+        scripts_dir = self._copy_hook_scripts()
 
         with tempfile.TemporaryDirectory() as remote_tmp:
             pin_runs = Path(remote_tmp) / "pin-runs.txt"
@@ -561,17 +611,15 @@ class PreflightPlanTest(unittest.TestCase):
                 self.assertFalse(user_hook.exists(), "pre-push.user should be restored back to pre-push on SIGTERM")
                 self.assertFalse((hooks_dir / ".pipelock-install-hooks.lock").exists())
 
-            # Restore legacy_hook state for conflict guard check below.
-            legacy_hook.write_text("#!/bin/sh\n# placeholder\n", encoding="utf-8")
-
             # 3. Conflict guard: if both an unmanaged pre-push and pre-push.user exist, refuse without clobbering.
-            legacy_hook.unlink()
             user_hook.write_text("#!/bin/sh\n# existing user hook\n", encoding="utf-8")
             conflict = subprocess.run(
                 ["sh", str(scripts_dir / "install-git-hooks.sh")],
                 cwd=self.repo, capture_output=True, text=True, env=self._clean_env(),
             )
             self.assertNotEqual(conflict.returncode, 0)
+            self.assertIn("already exist", conflict.stderr)
+            self.assertIn("original custom hook before SIGTERM", hook_path.read_text(encoding="utf-8"))
             self.assertIn("existing user hook", user_hook.read_text(encoding="utf-8"))
 
             # 4. core.hooksPath set: installer refuses and prints stdin-replaying snippet without writing.
