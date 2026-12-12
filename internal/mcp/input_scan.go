@@ -905,7 +905,7 @@ func scanSplitSecret(ctx context.Context, raw json.RawMessage, joined string, sc
 	if !result.Clean && !scanner.OnlyInformational(result.Matches) {
 		return result
 	}
-	extracted := jsonrpc.ExtractStringsFromJSONResult(raw)
+	extracted, versionIndex := jsonrpc.ExtractStringsWithVersion(raw)
 	if extracted.Truncated {
 		return scanner.TextDLPResult{
 			Clean: false,
@@ -942,6 +942,12 @@ func scanSplitSecret(ctx context.Context, raw json.RawMessage, joined string, sc
 	}
 
 	// Strategy 2: pairwise concatenation (catches 2-field splits regardless of key order).
+	scanPair := func(left, right int) scanner.TextDLPResult {
+		if right == versionIndex {
+			return sc.ScanTextForDLPWithProtocolSuffix(ctx, vals[left], vals[right])
+		}
+		return sc.ScanTextForDLPWithTypedCardView(ctx, vals[left]+vals[right], "")
+	}
 	for i := 0; i < len(vals); i++ {
 		if len(vals[i]) == 0 {
 			continue
@@ -953,14 +959,13 @@ func scanSplitSecret(ctx context.Context, raw json.RawMessage, joined string, sc
 			// Generic cards use the source-ordered typed sequence above. Pairwise
 			// reconstruction belongs only to other credential detectors; it must
 			// not erase keys or scalar interruptions or reverse card pieces.
-			forwardCard, reverseCard := "", ""
-			if r := sc.ScanTextForDLPWithTypedCardView(ctx, vals[i]+vals[j], forwardCard); r.Err() != nil || len(r.Findings()) > 0 {
+			if r := scanPair(i, j); r.Err() != nil || len(r.Findings()) > 0 {
 				result = mergeInputDLP(result, r)
 				if !r.Clean {
 					return result
 				}
 			}
-			if r := sc.ScanTextForDLPWithTypedCardView(ctx, vals[j]+vals[i], reverseCard); r.Err() != nil || len(r.Findings()) > 0 {
+			if r := scanPair(j, i); r.Err() != nil || len(r.Findings()) > 0 {
 				result = mergeInputDLP(result, r)
 				if !r.Clean {
 					return result

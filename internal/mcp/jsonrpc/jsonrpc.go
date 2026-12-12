@@ -900,6 +900,14 @@ func ExtractStringsFromJSON(raw json.RawMessage) []string {
 // ExtractStringsFromJSONResult recursively extracts all string values from
 // arbitrary JSON and reports whether extraction hit the nesting cap.
 func ExtractStringsFromJSONResult(raw json.RawMessage) ExtractStringsResult {
+	result, _ := ExtractStringsWithVersion(raw)
+	return result
+}
+
+// ExtractStringsWithVersion also identifies the top-level protocol version
+// in Strings. A nested field or another value equal to Version is user data.
+func ExtractStringsWithVersion(raw json.RawMessage) (ExtractStringsResult, int) {
+	versionIndex := -1
 	var result []string
 	var atoms []extract.DLPAtom
 	var positions []int
@@ -931,6 +939,9 @@ func ExtractStringsFromJSONResult(raw json.RawMessage) ExtractStringsResult {
 			}
 		case map[string]interface{}:
 			for _, k := range SortedKeys(val) {
+				if depth == 0 && k == "jsonrpc" && val[k] == Version {
+					versionIndex = len(result)
+				}
 				visit(val[k], depth+1)
 			}
 		}
@@ -941,7 +952,7 @@ func ExtractStringsFromJSONResult(raw json.RawMessage) ExtractStringsResult {
 	if err := dec.Decode(&parsed); err == nil && json.Valid(raw) {
 		visit(parsed, 0)
 	}
-	return ExtractStringsResult{Strings: result, CardAtoms: atoms, StringPositions: positions, Truncated: truncated}
+	return ExtractStringsResult{Strings: result, CardAtoms: atoms, StringPositions: positions, Truncated: truncated}, versionIndex
 }
 
 // ExtractKeysFromJSONResult recursively extracts JSON object keys and reports

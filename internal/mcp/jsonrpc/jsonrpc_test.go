@@ -1019,3 +1019,22 @@ func TestIsOpaqueMediaPayload_SmallRealMediaIsRecognized(t *testing.T) {
 		t.Fatal("the same GIF declared as a base64 data URL must be recognized as media")
 	}
 }
+
+func TestExtractStringsWithVersion(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		raw  string
+		want int
+	}{
+		{`{"jsonrpc":"2.0","id":"2.0","params":{"jsonrpc":"2.0"}}`, 1},
+		{`{"params":{"jsonrpc":"2.0"}}`, -1},
+		{`{"jsonrpc":"other"}`, -1},
+		{`{"jsonrpc":["2.0"]}`, -1},
+		{`{"jsonrpc":"2.0"}`, 0},
+	} {
+		got, index := ExtractStringsWithVersion(json.RawMessage(tc.raw))
+		if index != tc.want || (index >= 0 && got.Strings[index] != Version) {
+			t.Errorf("%s: version index = %d, want %d", tc.raw, index, tc.want)
+		}
+	}
+}

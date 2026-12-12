@@ -4213,3 +4213,14 @@ func TestPartitionInboundAWSContiguousTokens(t *testing.T) {
 		})
 	}
 }
+
+func TestProtocolSuffixAfterExampleRedaction(t *testing.T) {
+	t.Parallel()
+	s := MustNew(testConfig())
+	t.Cleanup(s.Close)
+	key := "AKIA" + "IOSFODNN7" + "EXAMPLE"
+	field := "Example credentials: aws_access_key_id = " + key + "\nhttps://www.propertydirectory24.example"
+	if result := s.ScanTextForDLPWithProtocolSuffix(t.Context(), field, "2.0"); !result.Clean {
+		t.Fatalf("documentation URL acquired a protocol suffix: %v", result.Findings())
+	}
+}
