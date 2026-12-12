@@ -288,6 +288,9 @@ func partialNetworkResultsForLaunch(cfg *config.Config, res identity.Resolution,
 		if transport.Kind != identity.KindSubprocess {
 			return false, fmt.Errorf("response_scanning.mcp_servers: partial_network_results for %q requires a local stdio MCP subprocess (pipelock mcp proxy -- COMMAND)", entry.Server)
 		}
+		if cfg.MediationEnvelope.Enabled {
+			return false, fmt.Errorf("response_scanning.mcp_servers: partial_network_results for %q is incompatible with mediation_envelope.enabled because mediation rewrites the request", entry.Server)
+		}
 		return true, nil
 	}
 	return false, nil

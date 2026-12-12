@@ -5,6 +5,7 @@ package runtime
 
 import (
 	"net/http"
+	"strings"
 	"testing"
 
 	"github.com/luckyPipewrench/pipelock/internal/config"
@@ -279,5 +280,12 @@ func TestPartialNetworkResultsForLaunch(t *testing.T) {
 				t.Fatalf("enabled=%t, error=%v", enabled, err)
 			}
 		})
+	}
+	cfg.MediationEnvelope.Enabled = true
+	for _, name := range []string{resolutionIdentity, "other"} {
+		enabled, err := partialNetworkResultsForLaunch(cfg, identity.Resolution{Name: name, ArmingName: name}, identity.Transport{Kind: identity.KindSubprocess})
+		if enabled || (name == resolutionIdentity && (err == nil || !strings.Contains(err.Error(), "mediation_envelope.enabled"))) || (name != resolutionIdentity && err != nil) {
+			t.Fatalf("mediation for %q: enabled=%t, error=%v", name, enabled, err)
+		}
 	}
 }

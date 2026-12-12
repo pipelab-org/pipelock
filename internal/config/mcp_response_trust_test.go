@@ -199,6 +199,9 @@ func TestPartialNetworkResultsPolicy(t *testing.T) {
 			warn := func(a, b *Config) bool {
 				for _, w := range ValidateReload(a, b) {
 					if strings.Contains(w.Message, "partial network results") {
+						if !strings.Contains(w.Message, "running remote listeners") {
+							t.Fatalf("missing reload limitation: %s", w.Message)
+						}
 						return true
 					}
 				}

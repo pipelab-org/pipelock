@@ -165,7 +165,7 @@ func ValidateReload(old, updated *Config) []ReloadWarning {
 		if entry.PartialNetworkResults && !prior.PartialNetworkResults {
 			warnings = append(warnings, ReloadWarning{
 				Field:   "response_scanning.mcp_servers",
-				Message: fmt.Sprintf("MCP server %q enables partial network results for new stdio sessions", entry.Server),
+				Message: fmt.Sprintf("MCP server %q enables partial network results for new stdio sessions only. This change does not apply to running remote listeners", entry.Server),
 			})
 		}
 		if entry.Trust == ResponseTrustReasoning && (!existed || oldTrust != ResponseTrustReasoning) {
