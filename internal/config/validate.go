@@ -2547,6 +2547,9 @@ func (c *Config) validateResponseScanning(warnings *[]Warning) error {
 			return fmt.Errorf("%s.server %q duplicates an earlier MCP response trust entry", field, entry.Server)
 		}
 		seenMCPServers[entry.Server] = struct{}{}
+		if entry.PartialNetworkResults && (!c.ResponseScanning.Enabled || entry.Trust != ResponseTrustUntrusted || c.ResponseScanning.Action != ActionBlock) {
+			return fmt.Errorf("%s.partial_network_results requires enabled response scanning, action block and untrusted server trust", field)
+		}
 		switch entry.Trust {
 		case ResponseTrustUntrusted, ResponseTrustReasoning:
 			// valid

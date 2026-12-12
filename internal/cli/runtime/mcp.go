@@ -277,6 +277,22 @@ func applyMCPA2AOpts(opts *mcp.MCPProxyOpts, cfg *config.Config, baseline *mcp.C
 	}
 }
 
+func partialNetworkResultsForLaunch(cfg *config.Config, res identity.Resolution, transport identity.Transport) (bool, error) {
+	if cfg == nil || res.ArmingName == "" {
+		return false, nil
+	}
+	for _, entry := range cfg.ResponseScanning.MCPServers {
+		if entry.Server != res.ArmingName || !entry.PartialNetworkResults {
+			continue
+		}
+		if transport.Kind != identity.KindSubprocess {
+			return false, errors.New("partial_network_results requires a local stdio MCP subprocess")
+		}
+		return true, nil
+	}
+	return false, nil
+}
+
 // applyMCPResponseSuppressOpts applies a resolved identity to the proxy
 // options. Audit, receipts, adaptive state and acknowledgment lookup use the
 // resolution's Name; the suppress target, core-observe target and the trust,
@@ -1123,6 +1139,10 @@ Key-free evidence capture:
 				}
 			}
 			launchIdentity, err := resolveLaunchIdentity(cfg, serverName, launchTransport, cmd.ErrOrStderr())
+			if err != nil {
+				return err
+			}
+			partialNetworkResults, err := partialNetworkResultsForLaunch(cfg, launchIdentity, launchTransport)
 			if err != nil {
 				return err
 			}
@@ -2061,6 +2081,7 @@ Key-free evidence capture:
 				applyMCPDoWOpts(&proxyOpts, dowWiring, false)
 				applyMCPA2AOpts(&proxyOpts, cfg, a2aCardBaseline, "")
 				applyMCPResponseSuppressOpts(&proxyOpts, cfg, launchIdentity)
+				proxyOpts.PartialNetworkResults = partialNetworkResults
 				proxyOpts.ServerBinding = serverBinding
 				proxyOpts = mcpReceiptParityOpts(proxyOpts, receiptEmitter, v2ReceiptEmitter, captureConfigHash, cfg.FlightRecorder.RequireReceipts)
 				proxyOpts = proxyOpts.WithV3ReceiptWriter(receiptWriter)
@@ -2258,6 +2279,7 @@ Key-free evidence capture:
 			applyMCPDoWOpts(&proxyOpts, dowWiring, false)
 			applyMCPA2AOpts(&proxyOpts, cfg, a2aCardBaseline, "")
 			applyMCPResponseSuppressOpts(&proxyOpts, cfg, launchIdentity)
+			proxyOpts.PartialNetworkResults = partialNetworkResults
 			proxyOpts.ServerBinding = serverBinding
 			proxyOpts = mcpReceiptParityOpts(proxyOpts, receiptEmitter, v2ReceiptEmitter, captureConfigHash, cfg.FlightRecorder.RequireReceipts)
 			proxyOpts = proxyOpts.WithV3ReceiptWriter(receiptWriter)

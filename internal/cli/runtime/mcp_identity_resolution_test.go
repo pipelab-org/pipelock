@@ -258,3 +258,26 @@ func TestExternalMCPServerReloadInStrictMode(t *testing.T) {
 		t.Fatal("removing an external server in strict mode must be refused")
 	}
 }
+
+func TestPartialNetworkResultsForLaunch(t *testing.T) {
+	cfg := config.Defaults()
+	cfg.ResponseScanning.Action = config.ActionBlock
+	cfg.ResponseScanning.MCPServers = []config.MCPResponseServerTrust{{Server: resolutionIdentity, Trust: config.ResponseTrustUntrusted, PartialNetworkResults: true}}
+	for _, tc := range []struct {
+		name, arming, kind string
+		enabled, refused   bool
+	}{
+		{"local", resolutionIdentity, identity.KindSubprocess, true, false},
+		{"label only", "", identity.KindSubprocess, false, false},
+		{"different server", "other", identity.KindSubprocess, false, false},
+		{"HTTP", resolutionIdentity, identity.KindHTTP, false, true},
+		{"WebSocket", resolutionIdentity, identity.KindWS, false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			enabled, err := partialNetworkResultsForLaunch(cfg, identity.Resolution{Name: resolutionIdentity, ArmingName: tc.arming}, identity.Transport{Kind: tc.kind})
+			if enabled != tc.enabled || (err != nil) != tc.refused {
+				t.Fatalf("enabled=%t, error=%v", enabled, err)
+			}
+		})
+	}
+}

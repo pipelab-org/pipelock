@@ -155,12 +155,19 @@ func ValidateReload(old, updated *Config) []ReloadWarning {
 			Message: "response scanning disabled",
 		})
 	}
-	oldMCPTrust := make(map[string]string, len(old.ResponseScanning.MCPServers))
+	oldMCPTrust := make(map[string]MCPResponseServerTrust, len(old.ResponseScanning.MCPServers))
 	for _, entry := range old.ResponseScanning.MCPServers {
-		oldMCPTrust[entry.Server] = entry.Trust
+		oldMCPTrust[entry.Server] = entry
 	}
 	for _, entry := range updated.ResponseScanning.MCPServers {
-		oldTrust, existed := oldMCPTrust[entry.Server]
+		prior, existed := oldMCPTrust[entry.Server]
+		oldTrust := prior.Trust
+		if entry.PartialNetworkResults && !prior.PartialNetworkResults {
+			warnings = append(warnings, ReloadWarning{
+				Field:   "response_scanning.mcp_servers",
+				Message: fmt.Sprintf("MCP server %q enables partial network results for new stdio sessions", entry.Server),
+			})
+		}
 		if entry.Trust == ResponseTrustReasoning && (!existed || oldTrust != ResponseTrustReasoning) {
 			warnings = append(warnings, ReloadWarning{
 				Field:   "response_scanning.mcp_servers",
