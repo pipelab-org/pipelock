@@ -343,12 +343,15 @@ logging:
 
 		// Removing kill_switch.api_token on reload makes task grants unreachable;
 		// both the reload notice and the live listener refusal must flip together.
+		// Start already watches the file. A second, explicit reload can race
+		// the watcher and correctly report unchanged for the same edit.
+		before := s.ReloadStatus()
 		writeReloadCandidate(t, s, strings.Replace(baseYAML, "kill_switch:\n  api_token: synthetic-admin-token\n", "", 1))
-		if res := s.ReloadFile(); res.Verdict != proxy.ReloadAccepted {
-			t.Fatalf("reload removing api_token verdict = %s, want accepted", res.Verdict)
-		}
-		if !strings.Contains(buf.String(), "INFO: approval reachability after reload: mcp_http_listener/taint") {
-			t.Fatalf("missing mcp_http_listener/taint reload notice:\n%s", buf.String())
+		waitForServerOutput(t, buf, "INFO: approval reachability after reload: mcp_http_listener/taint")
+		after := s.ReloadStatus()
+		if after.Trigger != "fsnotify" || after.Verdict != proxy.ReloadAccepted || after.Generation != before.Generation+1 {
+			t.Fatalf("removing api_token: got %s/%s generation %d, want fsnotify/accepted generation %d",
+				after.Trigger, after.Verdict, after.Generation, before.Generation+1)
 		}
 		afterReloadRaw, _, _ := postMCP(sid, st, publishPayload)
 		refusal.Error = nil
