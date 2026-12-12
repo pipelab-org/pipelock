@@ -100,15 +100,23 @@ func (g *responseGate) matchesWithPairs(content, folded, distanceText string, me
 		if g.hasFold {
 			text, literal = folded, g.folded
 		}
+		// Pair absence is already a constant-space proof. Only memoize
+		// literals that still require a search after this check.
+		if pairs != nil && pairs.pairsReady {
+			filter := &pairs.raw
+			if g.hasFold {
+				filter = &pairs.fold
+			}
+			if !filter.mayContain(g.pairs) {
+				return false
+			}
+		}
 		key := responseLiteralKey{text: literal, fold: g.hasFold}
 		if found, known := memo[key]; known {
 			return found
 		}
 		var found bool
-		switch {
-		case pairs != nil && pairs.pairsReady && g.hasFold && !pairs.fold.mayContain(g.pairs):
-		case pairs != nil && pairs.pairsReady && !g.hasFold && !pairs.raw.mayContain(g.pairs):
-		case pairs != nil && pairs.usePositions(len(g.pairs)):
+		if pairs != nil && pairs.usePositions(len(g.pairs)) {
 			if positions, complete := pairs.positions.positions(literal); complete {
 				for _, at := range positions {
 					if text[at:at+len(literal)] == literal {
@@ -119,7 +127,7 @@ func (g *responseGate) matchesWithPairs(content, folded, distanceText string, me
 			} else {
 				found = strings.Contains(text, literal)
 			}
-		default:
+		} else {
 			found = strings.Contains(text, literal)
 		}
 		if memo != nil && len(memo) < responseMemoMaxEntries {
