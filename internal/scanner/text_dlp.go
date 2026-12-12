@@ -1092,6 +1092,8 @@ func (s *Scanner) scanTextForDLPDetectorsInner(ctx context.Context, text string,
 			notePositionedTextSegmentDecodeBudget(budgetViews, decodes, positions)
 		}()
 	}
+	// Bind the pair before image and documentation transforms change its text.
+	isProtocolPair := opts.protocolSuffix != "" && text == opts.protocolPair
 	imageSource := text
 	text = exciseImagesRetainingDecodedForDLP(text)
 	if text != imageSource && decodes != nil {
@@ -1432,7 +1434,7 @@ func (s *Scanner) scanTextForDLPDetectorsInner(ctx context.Context, text string,
 	// same hostname-exfil coverage as the URL scanner without resolving DNS —
 	// the decoded labels need not be a known DLP secret to be flagged.
 	hostText, hostCleaned := text, cleaned
-	if opts.protocolSuffix != "" && text == opts.protocolPair {
+	if isProtocolPair {
 		hostText = strings.TrimSuffix(text, opts.protocolSuffix)
 		hostCleaned = strings.TrimSuffix(cleaned, opts.protocolSuffix)
 	}
