@@ -1,0 +1,10 @@
+OK valid_active_manifest.json
+OK valid_compile_manifest.json
+OK valid_contract.json
+OK valid_evidence_receipt_proxy_decision.json
+OK valid_key_roster.json
+OK valid_tombstone.json
+OK valid_verification_metadata.json
+all golden vectors verified
+OK recovery_authorization: reason='roster root key compromised', fingerprint=sha256:39f713d0a644253f04529421b9f51b9b08979d08295959c4f3990ee617f5139f, target_roster_hash bound
+OK root_transition: reason='scheduled annual key rotation', old_fingerprint=sha256:21fe31dfa154a261626bf854046fd2271b7bed4b6abe45aa58877ef47f9721b9, new_fingerprint=sha256:82b554bd0ac856758d29d195d8a3c1d633086f8df6cd1b19318d15967ff66450

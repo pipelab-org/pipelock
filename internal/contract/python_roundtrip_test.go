@@ -7,9 +7,9 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"os"
 	"os/exec"
 	"path/filepath"
-	"strings"
 	"testing"
 )
 
@@ -18,10 +18,14 @@ import (
 // available or required deps are missing - this test is informational on
 // developer machines and load-bearing in CI.
 func TestGoldenVectors_PythonVerifier(t *testing.T) {
-	if testing.Short() {
+	required := os.Getenv("PIPELOCK_REQUIRE_PYTHON_VERIFIER") == "1"
+	if testing.Short() && !required {
 		t.Skip("python verifier requires python3 + cryptography + jcs deps")
 	}
 	if _, err := exec.LookPath("python3"); err != nil {
+		if required {
+			t.Fatal(err)
+		}
 		t.Skip("python3 not in PATH")
 	}
 
@@ -30,6 +34,9 @@ func TestGoldenVectors_PythonVerifier(t *testing.T) {
 	// Quick dep check: import jcs + cryptography.
 	probe := exec.CommandContext(ctx, "python3", "-c", "import jcs, cryptography.hazmat.primitives.asymmetric.ed25519")
 	if out, err := probe.CombinedOutput(); err != nil {
+		if required {
+			t.Fatalf("required Python imports: %v\n%s", err, out)
+		}
 		t.Skipf("python deps missing (need cryptography + jcs): %v\n%s", err, out)
 	}
 
@@ -49,14 +56,14 @@ func TestGoldenVectors_PythonVerifier(t *testing.T) {
 		}
 		t.Fatalf("python verifier exec error: %v\n%s", err, out)
 	}
-	if !bytes.Contains(out, []byte("all golden vectors verified")) {
-		t.Errorf("python verifier did not print success line:\n%s", out)
+	want, err := os.ReadFile(filepath.Join(filepath.Dir(verifier), "expected.txt"))
+	if err != nil {
+		t.Fatal(err)
 	}
-	// Sanity: every VERIFIERS entry should produce one OK line.
-	const expectedOKs = 7
-	got := strings.Count(string(out), "OK ")
-	if got != expectedOKs {
-		t.Errorf("expected %d OK lines, got %d:\n%s", expectedOKs, got, out)
+	// The contract summary precedes two signing checks. Require the complete
+	// ordered transcript independently of the Python verifier's registry.
+	if len(want) == 0 || !bytes.Equal(bytes.ReplaceAll(out, []byte("\r\n"), []byte("\n")), bytes.ReplaceAll(want, []byte("\r\n"), []byte("\n"))) {
+		t.Fatalf("python verifier output mismatch\nwant:\n%s\ngot:\n%s", want, out)
 	}
 	t.Logf("python verifier output:\n%s", out)
 }
