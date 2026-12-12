@@ -38,6 +38,7 @@ type responsePreFilter struct {
 // A view is owned by one sequential response scan and keyed by exact input
 // bytes in its memo. It shares the gate's derived text across pattern groups.
 type responsePreFilterView struct {
+	index          *responsePairIndex
 	outboundMatch  func(*compiledPattern, string) []ResponseMatch
 	outboundErr    func() error
 	delta          *responseDeltaView
@@ -201,6 +202,8 @@ func (pf *responsePreFilter) patternsToCheckWithMemo(content string, cached *res
 	return hits
 }
 
+type responsePairIndex struct{ raw, fold bytePairFilter }
+
 func (view *responsePreFilterView) prepareLegacy(content string) responseGatePairs {
 	if !view.ready {
 		view.folded = responseSimpleFold(content)
@@ -209,8 +212,8 @@ func (view *responsePreFilterView) prepareLegacy(content string) responseGatePai
 	if view.literals == nil && len(content) >= responseMemoMinBytes && len(content) <= responseMemoMaxBytes {
 		view.literals = make(responseLiteralMemo)
 	}
-	// Rebuilt per call on the stack: a pass over the text costs less than
-	// retaining two filters on every cached view.
+	// Only the byte sets belong to the view. Positions, search counts,
+	// density decisions and distance scratch are local to this pass.
 	var pairs responseGatePairs
 	if positions := view.positions; positions != nil && positions.isASCII() {
 		pairs.positions = positions
@@ -218,8 +221,15 @@ func (view *responsePreFilterView) prepareLegacy(content string) responseGatePai
 	// A missing pair rules out a literal without a substring search.
 	// Only build the index after repeated queries pass the pair filter.
 	if pairs.positions == nil || pairs.positions.hits == nil {
-		pairs.raw.add(content)
-		pairs.fold.add(view.folded)
+		if view.index != nil {
+			pairs.raw, pairs.fold = view.index.raw, view.index.fold
+		} else {
+			pairs.raw.add(content)
+			pairs.fold.add(view.folded)
+			if view.literals != nil {
+				view.index = &responsePairIndex{raw: pairs.raw, fold: pairs.fold}
+			}
+		}
 		pairs.pairsReady = true
 		pairs.densePairs = pairs.positions != nil && responseGatePairsDense(&pairs.fold)
 	}
