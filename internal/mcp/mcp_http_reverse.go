@@ -1250,8 +1250,6 @@ func RunHTTPListenerProxy(
 				// Score-neutral: infrastructure errors in A2A headers
 				// (e.g., DNS timeout resolving an Extensions URL) are
 				// not evidence of agent misbehavior.
-			case headerResult.IsWordingOnly():
-				recordListenerFinding(clientRecorder, session.SignalZeroPointEnforcement, listenerStateAuditKey(), "a2a", headerResult.Reason)
 			case headerResult.IsConfigMismatch():
 				recordListenerFinding(clientRecorder, session.SignalNearMiss, listenerStateAuditKey(), "a2a", headerResult.Reason)
 			default:
@@ -2038,8 +2036,6 @@ func RunHTTPListenerProxy(
 					// Score-neutral: infrastructure errors in A2A headers
 					// (e.g., DNS timeout resolving an Extensions URL) are
 					// not evidence of agent misbehavior.
-				case headerResult.IsWordingOnly():
-					recordListenerFinding(reqRec, session.SignalZeroPointEnforcement, auditSessionKey, "a2a", headerResult.Reason)
 				case headerResult.IsConfigMismatch():
 					recordListenerFinding(reqRec, session.SignalNearMiss, auditSessionKey, "a2a", headerResult.Reason)
 				default:

@@ -232,3 +232,40 @@ func TestA2AScanResultIsWordingOnly(t *testing.T) {
 		})
 	}
 }
+
+// An outgoing A2A message carried over MCP that the A2A scanner refuses only
+// for wording is still refused but adds no score; a secret keeps scoring.
+func TestMCPA2AWordingOnlyRefusalAddsNoScore(t *testing.T) {
+	a2aMessage := func(text string) string {
+		return `{"jsonrpc":"2.0","id":9,"method":"SendMessage","params":{"message":{"parts":[{"text":"` + text + `"}]}}}`
+	}
+	for _, wire := range []string{"stdio", "http"} {
+		for _, tc := range []struct {
+			name      string
+			text      string
+			wantScore bool
+		}{
+			{"wording only", quotedInjection, false},
+			{"secret", "token " + fakeGitHubToken(), true},
+		} {
+			t.Run(wire+"/"+tc.name, func(t *testing.T) {
+				rec := &mockRecorder{}
+				opts := MCPProxyOpts{
+					Scanner:     testScannerForHTTP(t),
+					Rec:         rec,
+					AdaptiveCfg: adaptiveCfgEnabled(),
+					A2ACfg:      &config.A2AScanning{Enabled: true, Action: config.ActionBlock},
+				}
+				if !runMCPInput(t, wire, a2aMessage(tc.text), opts) {
+					t.Fatal("A2A message was forwarded; it must still be refused")
+				}
+				if got := slices.Contains(rec.signals, session.SignalBlock); got != tc.wantScore {
+					t.Fatalf("SignalBlock recorded = %v, want %v (signals %v)", got, tc.wantScore, rec.signals)
+				}
+				if !tc.wantScore && !slices.Contains(rec.signals, session.SignalZeroPointEnforcement) {
+					t.Fatalf("refusal must still interrupt the clean streak: signals %v", rec.signals)
+				}
+			})
+		}
+	}
+}

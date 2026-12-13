@@ -1432,8 +1432,6 @@ func newInterceptHandler(
 					case a2aHdrResult.IsAdaptiveNeutral():
 						// Infrastructure errors (DNS timeout on embedded URLs)
 						// are score-neutral even when they cause a block.
-					case a2aHdrResult.IsWordingOnly():
-						interceptRecordFinding(ic, session.SignalZeroPointEnforcement, scannerLabelA2A, a2aHdrResult.Reason)
 					case a2aHdrResult.IsConfigMismatch():
 						interceptRecordFinding(ic, session.SignalNearMiss, scannerLabelA2A, a2aHdrResult.Reason)
 					default:
