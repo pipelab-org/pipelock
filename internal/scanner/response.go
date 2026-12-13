@@ -135,7 +135,8 @@ func (s *Scanner) scanResponseBodyWithSuppress(ctx context.Context, body []byte,
 			if wideDensity := normalize.ZalgoDensity(wide); wideDensity > density {
 				density = wideDensity
 			}
-		} else if ctx != nil && ctx.Err() != nil {
+		}
+		if ctx != nil && ctx.Err() != nil {
 			return s.ScanResponseWithSuppress(ctx, "", suppressTarget, suppress)
 		}
 		return ResponseScanResult{
