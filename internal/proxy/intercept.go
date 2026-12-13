@@ -1793,13 +1793,7 @@ func newInterceptHandler(
 								// Score the A2A finding the way the A2A path below
 								// would have, and only when it would have refused.
 								if !a2aResult.Clean && (a2aAction == config.ActionAsk || a2aResultBlocks(ic.Config, a2aAction, a2aResult)) {
-									switch {
-									case a2aResult.IsAdaptiveNeutral(), a2aResult.IsWordingOnly():
-									case a2aResult.IsConfigMismatch():
-										sig = session.SignalNearMiss
-									default:
-										sig = session.SignalBlock
-									}
+									sig = a2aRescanSignal(a2aResult, sig)
 								}
 							}
 						}

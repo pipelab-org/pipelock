@@ -53,3 +53,19 @@ func upstreamWordingSignal() session.SignalType {
 func a2aResponseIsWordingOnly(r mcp.A2AScanResult) bool {
 	return r.IsWordingOnly()
 }
+
+// a2aRescanSignal scores a refusing A2A result found by rescanning a body the
+// generic scan refused for wording only, the way the A2A path scores it.
+// Neutral and wording-only results keep the wording signal. Only a complete
+// scan can count as a configuration-mismatch near miss; an incomplete or
+// canceled scan keeps the block signal.
+func a2aRescanSignal(r mcp.A2AScanResult, wordingSig session.SignalType) session.SignalType {
+	switch {
+	case r.IsAdaptiveNeutral(), r.IsWordingOnly():
+		return wordingSig
+	case r.ScanError == "" && !r.InspectionIncomplete && r.IsConfigMismatch():
+		return session.SignalNearMiss
+	default:
+		return session.SignalBlock
+	}
+}

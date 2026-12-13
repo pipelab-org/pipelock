@@ -20,6 +20,7 @@ import (
 
 	"github.com/luckyPipewrench/pipelock/internal/config"
 	"github.com/luckyPipewrench/pipelock/internal/envelope"
+	"github.com/luckyPipewrench/pipelock/internal/mcp"
 	"github.com/luckyPipewrench/pipelock/internal/scanner"
 	"github.com/luckyPipewrench/pipelock/internal/session"
 )
@@ -289,6 +290,28 @@ func TestReverseWordingRefusalStillRecordsSessionActivity(t *testing.T) {
 			}
 			if got := sess.ScopedThreatScore(adaptiveScopeForHost(upstreamURL.Hostname())); got != 0 {
 				t.Fatalf("wording refusal added score %.2f", got)
+			}
+		})
+	}
+}
+
+func TestA2ARescanSignal(t *testing.T) {
+	mismatch := []scanner.Result{{Allowed: false, Class: scanner.ClassConfigMismatch, Reason: "ssrf on allowlisted host"}}
+	wording := []scanner.ResponseMatch{{PatternName: "Prompt Injection"}}
+	for _, tc := range []struct {
+		name string
+		r    mcp.A2AScanResult
+		want session.SignalType
+	}{
+		{"complete config mismatch", mcp.A2AScanResult{URLFindings: mismatch}, session.SignalNearMiss},
+		{"canceled config mismatch", mcp.A2AScanResult{URLFindings: mismatch, ScanError: "context canceled"}, session.SignalBlock},
+		{"incomplete config mismatch", mcp.A2AScanResult{URLFindings: mismatch, InspectionIncomplete: true}, session.SignalBlock},
+		{"wording only", mcp.A2AScanResult{InjectFindings: wording}, session.SignalZeroPointEnforcement},
+		{"secret", mcp.A2AScanResult{InjectFindings: wording, DLPFindings: []scanner.TextDLPMatch{{PatternName: "GitHub Token"}}}, session.SignalBlock},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := a2aRescanSignal(tc.r, session.SignalZeroPointEnforcement); got != tc.want {
+				t.Fatalf("signal = %v, want %v", got, tc.want)
 			}
 		})
 	}
