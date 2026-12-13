@@ -51,11 +51,5 @@ func upstreamWordingSignal() session.SignalType {
 // budget or incomplete-inspection evidence is not phrase-only and keeps the
 // signal it already had.
 func a2aResponseIsWordingOnly(r mcp.A2AScanResult) bool {
-	return len(r.InjectFindings) > 0 &&
-		len(r.DLPFindings) == 0 &&
-		len(r.URLFindings) == 0 &&
-		r.EntropyFinding == nil &&
-		!r.BudgetExceeded &&
-		!r.InspectionIncomplete &&
-		r.ScanError == ""
+	return r.IsWordingOnly()
 }

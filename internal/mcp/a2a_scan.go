@@ -1729,6 +1729,18 @@ func (r A2AScanResult) IsInfrastructureError() bool {
 	return true
 }
 
+// IsWordingOnly reports a finding made up of prompt-injection wording alone,
+// with the message fully inspected. A refusal it causes still stands but adds
+// no session score: a phrase match proves which words were present, not that
+// the session is under attack (DR-489, DR-490). Any DLP, URL, entropy, budget
+// or incomplete-inspection evidence keeps the existing signal.
+func (r A2AScanResult) IsWordingOnly() bool {
+	return !r.Clean && len(r.InjectFindings) > 0 &&
+		(len(r.DLPFindings) == 0 || scanner.OnlyInformational(r.DLPFindings)) &&
+		len(r.URLFindings) == 0 && r.EntropyFinding == nil &&
+		!r.BudgetExceeded && !r.InspectionIncomplete && r.ScanError == ""
+}
+
 // IsAdaptiveNeutral reports whether this A2A result should be score-neutral
 // for adaptive enforcement. It covers heuristic findings, protective
 // enforcement and infrastructure errors, but NOT config mismatch

@@ -422,7 +422,7 @@ func scanHTTPInputDecision(msg []byte, logW io.Writer, sessionKey, auditSessionK
 			receiptLayer, receiptPattern, receiptSeverity = contentScanAttribution(originalVerdict)
 			_, _ = fmt.Fprintf(logW, "pipelock: input: blocked (%s)\n", joinInputVerdictReasons(originalVerdict))
 			denialAudit = mcpInputBlockAudit(originalVerdict)
-			recordAdaptiveSignal(session.SignalBlock)
+			recordAdaptiveSignal(preRedactionSignal(originalVerdict))
 			receiptVerdict = config.ActionBlock
 			result.Blocked = &BlockedRequest{
 				ID:             originalVerdict.ID,
@@ -549,6 +549,8 @@ func scanHTTPInputDecision(msg []byte, logW io.Writer, sessionKey, auditSessionK
 			// on an embedded A2A URL field) block the request (fail-closed)
 			// but must not feed adaptive enforcement. Resolver wobble is not
 			// evidence of agent misbehavior.
+		case eval.A2AResult.IsWordingOnly():
+			recordAdaptiveFinding(session.SignalZeroPointEnforcement, "a2a", eval.A2AResult.Reason)
 		case eval.A2AResult.IsConfigMismatch():
 			recordAdaptiveFinding(session.SignalNearMiss, "a2a", eval.A2AResult.Reason)
 		default:
@@ -1042,7 +1044,11 @@ func scanHTTPInputDecision(msg []byte, logW io.Writer, sessionKey, auditSessionK
 	case config.ActionBlock:
 		_, _ = fmt.Fprintf(logW, "pipelock: input: blocked (%s)\n", joinStrings(reasons))
 		denialAudit = mcpInputDecisionBlockAudit(verdict, contentBlock, policyVerdict, bindingAction, chainAction, eval.ChainPatternName, baselineAction)
-		if !entropyOnlyDecision && !eval.plainToolPolicyRefusal(verdict, scoringAction, baselineAction) {
+		switch {
+		case entropyOnlyDecision, eval.plainToolPolicyRefusal(verdict, scoringAction, baselineAction):
+		case eval.neutralInputRefusal(verdict, scoringAction, baselineAction):
+			recordAdaptiveFinding(session.SignalZeroPointEnforcement, "mcp_input", joinStrings(reasons))
+		default:
 			recordAdaptiveFinding(decide.UpgradedWarningSignal(scoringAction, session.SignalBlock), "mcp_input", joinStrings(reasons))
 		}
 		receiptVerdict = effectiveAction
@@ -1346,7 +1352,11 @@ func scanHTTPInputDecision(msg []byte, logW io.Writer, sessionKey, auditSessionK
 		// HITL for input scanning is impractical - fall back to block (same as stdio proxy).
 		_, _ = fmt.Fprintf(logW, "pipelock: input: blocked (%s) [ask not supported for input scanning]\n", joinStrings(reasons))
 		denialAudit = mcpInputDecisionBlockAudit(verdict, contentBlock || (!verdict.Clean && !policyVerdict.Matched && bindingAction == "" && chainAction == "" && baselineAction == ""), policyVerdict, bindingAction, chainAction, eval.ChainPatternName, baselineAction)
-		recordAdaptiveSignal(session.SignalBlock)
+		if eval.neutralInputRefusal(verdict, scoringAction, baselineAction) {
+			recordAdaptiveSignal(session.SignalZeroPointEnforcement)
+		} else {
+			recordAdaptiveSignal(session.SignalBlock)
+		}
 		receiptVerdict = config.ActionBlock
 		result.Blocked = &BlockedRequest{
 			ID:             verdict.ID,

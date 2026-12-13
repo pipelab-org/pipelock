@@ -1432,6 +1432,8 @@ func newInterceptHandler(
 					case a2aHdrResult.IsAdaptiveNeutral():
 						// Infrastructure errors (DNS timeout on embedded URLs)
 						// are score-neutral even when they cause a block.
+					case a2aHdrResult.IsWordingOnly():
+						interceptRecordFinding(ic, session.SignalZeroPointEnforcement, scannerLabelA2A, a2aHdrResult.Reason)
 					case a2aHdrResult.IsConfigMismatch():
 						interceptRecordFinding(ic, session.SignalNearMiss, scannerLabelA2A, a2aHdrResult.Reason)
 					default:
@@ -1514,6 +1516,8 @@ func newInterceptHandler(
 				if action == config.ActionAsk || a2aResultBlocks(ic.Config, action, a2aBodyResult) {
 					switch {
 					case a2aBodyResult.IsAdaptiveNeutral():
+					case a2aBodyResult.IsWordingOnly():
+						interceptRecordFinding(ic, session.SignalZeroPointEnforcement, scannerLabelA2A, a2aBodyResult.Reason)
 					case a2aBodyResult.IsConfigMismatch():
 						interceptRecordFinding(ic, session.SignalNearMiss, scannerLabelA2A, a2aBodyResult.Reason)
 					default:
@@ -1777,7 +1781,7 @@ func newInterceptHandler(
 					if !bodyAdaptiveExempt {
 						sig := session.SignalBlock
 						if !isFailClosedBodyResult(result, bodyBytes) {
-							sig = decide.UpgradedWarningSignal(originalBodyAction, sig)
+							sig = bodyRefusalSignal(result, decide.UpgradedWarningSignal(originalBodyAction, sig))
 						}
 						interceptRecordFinding(ic, sig, scannerLabel, receiptPattern)
 					}
@@ -1806,7 +1810,7 @@ func newInterceptHandler(
 				// without any escalation, which is not the intent.
 				if action == config.ActionBlock && action != originalBodyAction && !ic.Config.EnforceEnabled() {
 					if !bodyAdaptiveExempt {
-						interceptRecordFinding(ic, decide.UpgradedWarningSignal(originalBodyAction, session.SignalBlock), scannerLabel, receiptPattern)
+						interceptRecordFinding(ic, bodyRefusalSignal(result, decide.UpgradedWarningSignal(originalBodyAction, session.SignalBlock)), scannerLabel, receiptPattern)
 					}
 					ic.Logger.LogBlocked(actx, scannerLabel, reason+" (escalated)")
 					ic.Metrics.RecordTLSRequestBlocked(scannerLabel)
@@ -1864,6 +1868,8 @@ func newInterceptHandler(
 						switch {
 						case a2aBodyResult.IsAdaptiveNeutral():
 							// Score-neutral: see header-scan path above.
+						case a2aBodyResult.IsWordingOnly():
+							interceptRecordFinding(ic, session.SignalZeroPointEnforcement, scannerLabelA2A, reason)
 						case a2aBodyResult.IsConfigMismatch():
 							interceptRecordFinding(ic, session.SignalNearMiss, scannerLabelA2A, reason)
 						default:

@@ -791,6 +791,10 @@ func (rp *ReverseProxyHandler) recordBodyBlockSignal(r *http.Request, cfg *confi
 	if len(result.DLPMatches) == 0 && len(result.InjectionMatches) == 0 {
 		return
 	}
+	if result.IsWordingOnly() {
+		rp.recordRequestSignal(session.SignalZeroPointEnforcement, in.Agent, clientIP, requestID, in.ActorAuth, cfg)
+		return
+	}
 	rp.recordRequestBlockSignal(r, in.Agent, clientIP, requestID, in.ActorAuth, cfg, layer, reason)
 }
 
@@ -800,6 +804,12 @@ func (rp *ReverseProxyHandler) recordBodyBlockSignal(r *http.Request, cfg *confi
 // activity recorded later tracks the request but deliberately defers clean
 // decay, so it cannot stand in for this finding signal.
 func (rp *ReverseProxyHandler) recordRequestWarningSignal(agent, clientIP, requestID string, actorAuth envelope.ActorAuth, cfg *config.Config) *SessionState {
+	return rp.recordRequestSignal(session.SignalWarning, agent, clientIP, requestID, actorAuth, cfg)
+}
+
+// recordRequestSignal records a zero-point request observation scoped to the
+// upstream host: a delivered warning, or a refusal whose only cause was wording.
+func (rp *ReverseProxyHandler) recordRequestSignal(sig session.SignalType, agent, clientIP, requestID string, actorAuth envelope.ActorAuth, cfg *config.Config) *SessionState {
 	if rp.owner == nil || !cfg.AdaptiveEnforcement.Enabled || isAdaptiveExempt(rp.upstream.Hostname(), cfg.AdaptiveEnforcement.ExemptDomains) {
 		return nil
 	}
@@ -809,7 +819,7 @@ func (rp *ReverseProxyHandler) recordRequestWarningSignal(agent, clientIP, reque
 	}
 	key := sessionKeyFor(cfg, agent, clientIP, actorAuth)
 	rec := sm.GetOrCreate(key)
-	recordAdaptiveSignalForScope(rec, adaptiveScopeForHost(rp.upstream.Hostname()), session.SignalWarning, &cfg.AdaptiveEnforcement, &cfg.Airlock, decide.EscalationParams{
+	recordAdaptiveSignalForScope(rec, adaptiveScopeForHost(rp.upstream.Hostname()), sig, &cfg.AdaptiveEnforcement, &cfg.Airlock, decide.EscalationParams{
 		Threshold: cfg.AdaptiveEnforcement.EscalationThreshold,
 		Logger:    rp.logger,
 		Metrics:   rp.metrics,

@@ -32,6 +32,8 @@ type reverseSignalStep struct {
 // Before the fix every reverse block reported the same scanner and an empty
 // reason, so the second distinct finding was treated as a retry of the first and
 // the score never reached the hard airlock tier from reverse blocks alone.
+// A body refused only for prompt-injection wording is still refused but adds
+// no points: a phrase match is not evidence about the caller (DR-489, DR-490).
 func TestReverseBlockSignalClassifiedDenialFingerprint(t *testing.T) {
 	awsKey := "AKIA" + "IOSFODNN7EXAMPLE"
 	ghToken := "ghp_" + strings.Repeat("a1B2c3D4e5", 3) + "a1B2c3"
@@ -67,7 +69,7 @@ func TestReverseBlockSignalClassifiedDenialFingerprint(t *testing.T) {
 				{name: "url_dlp", send: urlAWS, wantScore: blockPoints},
 				{name: "header_dlp", send: headerGH, wantScore: 2 * blockPoints},
 				{name: "body_dlp_other_pattern", send: bodyProbe, wantScore: 3 * blockPoints},
-				{name: "body_injection", send: bodyInjection, wantScore: 4 * blockPoints},
+				{name: "body_injection", send: bodyInjection, wantScore: 3 * blockPoints},
 			},
 		},
 		{
@@ -79,8 +81,8 @@ func TestReverseBlockSignalClassifiedDenialFingerprint(t *testing.T) {
 				{name: "header_dlp_retry", send: headerGH, wantScore: 2 * blockPoints},
 				{name: "body_dlp_first", send: bodyProbe, wantScore: 3 * blockPoints},
 				{name: "body_dlp_retry", send: bodyProbe, wantScore: 3 * blockPoints},
-				{name: "body_injection_first", send: bodyInjection, wantScore: 4 * blockPoints},
-				{name: "body_injection_retry", send: bodyInjection, wantScore: 4 * blockPoints},
+				{name: "body_injection_first", send: bodyInjection, wantScore: 3 * blockPoints},
+				{name: "body_injection_retry", send: bodyInjection, wantScore: 3 * blockPoints},
 			},
 		},
 		{

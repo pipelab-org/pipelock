@@ -192,6 +192,27 @@ func (v InputVerdict) IsInformationalCardRuns() bool {
 	return scanner.OnlyInformational(v.Matches) && len(v.Inject) == 0 && len(v.URLFindings) == 0 && len(v.AddressFindings) == 0 && v.Error == "" && !v.RedactedDLPOnly
 }
 
+// IsWordingOnly reports whether the request's content findings are
+// prompt-injection wording alone. A phrase match proves which words were
+// present, not that the session is under attack, so a refusal it causes must
+// not raise the session score (DR-489, DR-490). Informational card-number
+// observations carry no signal of their own and do not change the answer.
+func (v InputVerdict) IsWordingOnly() bool {
+	return len(v.Inject) > 0 &&
+		(len(v.Matches) == 0 || scanner.OnlyInformational(v.Matches)) &&
+		len(v.URLFindings) == 0 && len(v.AddressFindings) == 0 &&
+		v.Error == "" && !v.RedactedDLPOnly
+}
+
+// preRedactionSignal scores a refusal made before redaction runs. Only the
+// request content has been judged here, so wording alone adds no points.
+func preRedactionSignal(v InputVerdict) session.SignalType {
+	if v.IsWordingOnly() {
+		return session.SignalZeroPointEnforcement
+	}
+	return session.SignalBlock
+}
+
 // IsEntropyOnly checks the findings rather than the transport's generic label.
 func (v InputVerdict) IsEntropyOnly() bool {
 	if len(v.URLFindings) == 0 || len(v.Matches) > 0 || len(v.Inject) > 0 ||
@@ -511,7 +532,7 @@ func ForwardScannedInput(
 				auditContentAction(opts.auditMode(), originalVerdict, action) == config.ActionBlock {
 				_, _ = fmt.Fprintf(logW, "pipelock: input line %d: blocked (%s)\n", lineNum, joinInputVerdictReasons(originalVerdict))
 				denialAudit = mcpInputBlockAudit(originalVerdict)
-				recordAdaptiveSignal(session.SignalBlock)
+				recordAdaptiveSignal(preRedactionSignal(originalVerdict))
 				if pendingActionID != "" && (receiptEmitter != nil || opts.ReceiptGroup != nil) {
 					layer, pattern, severity := contentScanAttribution(originalVerdict)
 					if _, emitErr := opts.emitReceiptDecision(MCPDecision{
@@ -956,6 +977,8 @@ func ForwardScannedInput(
 			_, _ = fmt.Fprintf(logW, "pipelock: input line %d: a2a input blocked (%s)\n", lineNum, eval.A2AResult.Reason)
 			switch {
 			case eval.A2AResult.IsAdaptiveNeutral():
+			case eval.A2AResult.IsWordingOnly():
+				recordAdaptiveFinding(session.SignalZeroPointEnforcement, "a2a", eval.A2AResult.Reason)
 			case eval.A2AResult.IsConfigMismatch():
 				recordAdaptiveFinding(session.SignalNearMiss, "a2a", eval.A2AResult.Reason)
 			default:
@@ -2168,7 +2191,11 @@ func ForwardScannedInput(
 		case entropyOnlyDecision || numberOnlyDecision:
 			// Heuristic findings do not affect the adaptive score.
 		case effectiveAction == config.ActionBlock || effectiveAction == config.ActionAsk:
-			if !eval.plainToolPolicyRefusal(verdict, scoringAction, baselineAction) {
+			switch {
+			case eval.plainToolPolicyRefusal(verdict, scoringAction, baselineAction):
+			case eval.neutralInputRefusal(verdict, scoringAction, baselineAction):
+				recordAdaptiveFinding(session.SignalZeroPointEnforcement, "mcp_input", joinStrings(reasons))
+			default:
 				// Input ask falls back to refusal, so it retains block scoring.
 				recordAdaptiveFinding(decide.UpgradedWarningSignal(scoringAction, session.SignalBlock), "mcp_input", joinStrings(reasons))
 			}

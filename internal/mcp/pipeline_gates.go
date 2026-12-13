@@ -216,6 +216,28 @@ func (e MCPInputEvaluation) plainToolPolicyRefusal(content InputVerdict, scoring
 		!e.TaintAuditDecisionSet && !e.CrossAgentEscalate
 }
 
+// neutralInputRefusal reports a refusal whose every cause must leave the
+// session score alone: a plain tool-policy rule decision (DR-481), wording in
+// the request (DR-489, DR-490), or both. The request is still refused. Any
+// independent gate, secret, URL, address or incomplete-inspection finding
+// keeps the refusal scored.
+func (e MCPInputEvaluation) neutralInputRefusal(content InputVerdict, scoringAction, baselineAction string) bool {
+	if e.plainToolPolicyRefusal(content, scoringAction, baselineAction) {
+		return true
+	}
+	if !content.IsWordingOnly() ||
+		e.BlockingGate != "" || e.BindingAction != "" || e.ChainAction != "" ||
+		baselineAction != "" || e.A2AEffectiveAction != "" || (!e.DoWAllowed && e.DoWAction != "") ||
+		e.TaintAuditDecisionSet || e.CrossAgentEscalate {
+		return false
+	}
+	if !e.PolicyVerdict.Matched {
+		return true
+	}
+	return e.PolicyVerdict.RuleDecision &&
+		(e.PolicyVerdict.Action == config.ActionBlock || e.PolicyVerdict.Action == config.ActionWarn)
+}
+
 func applyMCPAirlockGate(opts MCPProxyOpts, eval *MCPInputEvaluation, method string) bool {
 	if method != methodToolsCall {
 		return false
