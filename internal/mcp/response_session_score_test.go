@@ -342,7 +342,13 @@ func TestUpstreamMCPContentDoesNotEscalateSession(t *testing.T) {
 				if resp.StatusCode != http.StatusBadGateway || bytes.Contains(body, []byte(upstreamStatusInjection)) || bytes.Contains(body, []byte(`"result"`)) {
 					t.Fatalf("upstream error relayed: status=%d body=%s", resp.StatusCode, body)
 				}
-				assertRecorderUnchanged(t, rec)
+				// An error body refused only for wording leaves recovery alone; a
+				// disguised protocol message still interrupts it.
+				if shape == "injection" {
+					assertWordingRefusalUnchanged(t, rec)
+				} else {
+					assertRecorderUnchanged(t, rec)
+				}
 			})
 		}
 	})

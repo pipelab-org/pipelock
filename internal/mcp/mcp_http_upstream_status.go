@@ -168,15 +168,22 @@ func (e upstreamClientError) scanEnvelope() []byte {
 // ask to preserve, and any finding falls back to the sanitized gateway error
 // the listener returned for every 4xx before relaying existed.
 func (e upstreamClientError) scan(opts MCPProxyOpts) (bool, string) {
+	ok, finding, _ := e.scanClassified(opts)
+	return ok, finding
+}
+
+// scanClassified is scan plus whether a refusal was caused only by
+// prompt-injection wording, which must leave adaptive recovery alone.
+func (e upstreamClientError) scanClassified(opts MCPProxyOpts) (ok bool, finding string, wordingOnly bool) {
 	sc := opts.scanner()
 	if sc == nil {
-		return false, "response scanner unavailable"
+		return false, "response scanner unavailable", false
 	}
 	verdict := ScanResponseOpts(e.scanEnvelope(), sc, opts.responseScanOptions())
 	if verdict.Clean && verdict.Error == "" {
-		return true, ""
+		return true, "", false
 	}
-	return false, upstreamClientErrorFinding(verdict)
+	return false, upstreamClientErrorFinding(verdict), mcpResponseIsWordingOnly(verdict)
 }
 
 // upstreamClientErrorFinding names why a reply was withheld without echoing
