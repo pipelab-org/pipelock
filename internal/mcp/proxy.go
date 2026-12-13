@@ -1630,7 +1630,7 @@ func ForwardScanned(reader transport.MessageReader, writer transport.MessageWrit
 			switch {
 			case effectiveAction == config.ActionWarn || effectiveAction == config.ActionAllow:
 				sig = session.SignalWarning
-			case mcpResponseIsWordingOnly(verdict):
+			case !receiptFailureBlock && mcpResponseIsWordingOnly(verdict):
 				sig = session.WordingRefusalSignal()
 			}
 			recordMCPAdaptiveSignal(opts, rec, sig, ep)
