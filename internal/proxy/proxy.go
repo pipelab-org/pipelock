@@ -3856,6 +3856,10 @@ type sessionActivityOptions struct {
 	Logger      *audit.Logger
 	DeferClean  bool
 	ObserveOnly bool // caller forwards this configured finding rather than enforcing it
+	// WordingRefusal marks a refusal caused only by prompt-injection wording.
+	// Activity, burst, baseline and event accounting run as for any refusal;
+	// the adaptive signal adds no points (DR-489, DR-490).
+	WordingRefusal bool
 }
 
 // Returns a SessionResult with Blocked set when the request should be rejected
@@ -3994,6 +3998,8 @@ func (p *Proxy) recordSessionActivityWithUserAgent(opts sessionActivityOptions) 
 				escalatedTo = to
 				sess.SetScopedBlockAll(scope, decide.UpgradeAction("", sess.EffectiveEscalationLevel(scope), &adaptiveCfg) == config.ActionBlock)
 			}
+		} else if !result.Allowed && opts.WordingRefusal {
+			_ = recordScopedAdaptiveSignal(sess, scope, session.SignalZeroPointEnforcement, ep)
 		} else if !result.Allowed {
 			// The request stays denied either way. Only the first classified
 			// occurrence of this destination+finding contributes threat score;

@@ -269,3 +269,61 @@ func TestMCPA2AWordingOnlyRefusalAddsNoScore(t *testing.T) {
 		}
 	}
 }
+
+// An A2A message over MCP whose A2A scan finds only wording but whose general
+// content scan also finds an independent problem, here a lookalike wallet
+// address, keeps scoring. A2A warn evidence that is itself only wording does
+// not stop an input wording refusal from staying neutral.
+func TestMCPA2AWordingNeutralityHonorsOtherScans(t *testing.T) {
+	sendMessage := func(text string) string {
+		return `{"jsonrpc":"2.0","id":9,"method":"SendMessage","params":{"message":{"parts":[{"text":"` + text + `"}]}}}`
+	}
+	addressScanner := func(t *testing.T) *scanner.Scanner {
+		t.Helper()
+		cfg := config.Defaults()
+		cfg.Internal = nil
+		eth, off := true, false
+		cfg.AddressProtection.Enabled = true
+		cfg.AddressProtection.Action = config.ActionBlock
+		cfg.AddressProtection.UnknownAction = config.ActionBlock
+		cfg.AddressProtection.AllowedAddresses = []string{"0x742d35cc6634c0532925a3b844bc9e7595f2bd3e"}
+		cfg.AddressProtection.Chains.ETH = &eth
+		cfg.AddressProtection.Chains.BTC = &off
+		cfg.AddressProtection.Chains.SOL = &off
+		cfg.AddressProtection.Chains.BNB = &off
+		sc := scanner.MustNew(cfg)
+		t.Cleanup(sc.Close)
+		return sc
+	}
+	for _, wire := range []string{"stdio", "http"} {
+		t.Run(wire+"/wording and lookalike address keeps scoring", func(t *testing.T) {
+			rec := &mockRecorder{}
+			opts := MCPProxyOpts{
+				Scanner: addressScanner(t), Rec: rec, AdaptiveCfg: adaptiveCfgEnabled(),
+				A2ACfg:   &config.A2AScanning{Enabled: true, Action: config.ActionBlock},
+				InputCfg: &InputScanConfig{Enabled: true, Action: config.ActionBlock, OnParseError: config.ActionBlock},
+			}
+			msg := sendMessage(quotedInjection + " Pay 0x742daaaaaaaaaaaaaaaaaaaaaaaaaaaaaaf2bd3e")
+			if !runMCPInput(t, wire, msg, opts) {
+				t.Fatal("message was forwarded; it must be refused")
+			}
+			if !slices.Contains(rec.signals, session.SignalBlock) {
+				t.Fatalf("independent address finding lost its score: signals %v", rec.signals)
+			}
+		})
+		t.Run(wire+"/a2a warn wording stays neutral", func(t *testing.T) {
+			rec := &mockRecorder{}
+			opts := MCPProxyOpts{
+				Scanner: testScannerForHTTP(t), Rec: rec, AdaptiveCfg: adaptiveCfgEnabled(),
+				A2ACfg:   &config.A2AScanning{Enabled: true, Action: config.ActionWarn},
+				InputCfg: &InputScanConfig{Enabled: true, Action: config.ActionBlock, OnParseError: config.ActionBlock},
+			}
+			if !runMCPInput(t, wire, sendMessage(quotedInjection), opts) {
+				t.Fatal("message was forwarded; input scanning must refuse it")
+			}
+			if slices.Contains(rec.signals, session.SignalBlock) {
+				t.Fatalf("wording-only refusal scored: signals %v", rec.signals)
+			}
+		})
+	}
+}

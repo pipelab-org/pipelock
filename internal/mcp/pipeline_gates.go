@@ -227,7 +227,7 @@ func (e MCPInputEvaluation) neutralInputRefusal(content InputVerdict, scoringAct
 	}
 	if !content.IsWordingOnly() ||
 		e.BlockingGate != "" || e.BindingAction != "" || e.ChainAction != "" ||
-		baselineAction != "" || e.A2AEffectiveAction != "" || (!e.DoWAllowed && e.DoWAction != "") ||
+		baselineAction != "" || (e.A2AEffectiveAction != "" && !e.A2AResult.IsWordingOnly()) || (!e.DoWAllowed && e.DoWAction != "") ||
 		e.TaintAuditDecisionSet || e.CrossAgentEscalate {
 		return false
 	}
@@ -236,6 +236,13 @@ func (e MCPInputEvaluation) neutralInputRefusal(content InputVerdict, scoringAct
 	}
 	return e.PolicyVerdict.RuleDecision &&
 		(e.PolicyVerdict.Action == config.ActionBlock || e.PolicyVerdict.Action == config.ActionWarn)
+}
+
+// a2aWordingOnlyRefusal reports an A2A refusal caused only by wording: the
+// A2A scan found wording alone and the general content scan of the same
+// request found nothing else, such as an address or secret.
+func (e MCPInputEvaluation) a2aWordingOnlyRefusal() bool {
+	return e.A2AResult.IsWordingOnly() && (e.ContentVerdict.Clean || e.ContentVerdict.IsWordingOnly())
 }
 
 func applyMCPAirlockGate(opts MCPProxyOpts, eval *MCPInputEvaluation, method string) bool {

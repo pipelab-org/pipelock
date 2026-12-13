@@ -977,7 +977,7 @@ func ForwardScannedInput(
 			_, _ = fmt.Fprintf(logW, "pipelock: input line %d: a2a input blocked (%s)\n", lineNum, eval.A2AResult.Reason)
 			switch {
 			case eval.A2AResult.IsAdaptiveNeutral():
-			case eval.A2AResult.IsWordingOnly():
+			case eval.a2aWordingOnlyRefusal():
 				recordAdaptiveFinding(session.SignalZeroPointEnforcement, "a2a", eval.A2AResult.Reason)
 			case eval.A2AResult.IsConfigMismatch():
 				recordAdaptiveFinding(session.SignalNearMiss, "a2a", eval.A2AResult.Reason)

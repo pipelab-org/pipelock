@@ -549,7 +549,7 @@ func scanHTTPInputDecision(msg []byte, logW io.Writer, sessionKey, auditSessionK
 			// on an embedded A2A URL field) block the request (fail-closed)
 			// but must not feed adaptive enforcement. Resolver wobble is not
 			// evidence of agent misbehavior.
-		case eval.A2AResult.IsWordingOnly():
+		case eval.a2aWordingOnlyRefusal():
 			recordAdaptiveFinding(session.SignalZeroPointEnforcement, "a2a", eval.A2AResult.Reason)
 		case eval.A2AResult.IsConfigMismatch():
 			recordAdaptiveFinding(session.SignalNearMiss, "a2a", eval.A2AResult.Reason)

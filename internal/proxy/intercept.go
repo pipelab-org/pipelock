@@ -1780,6 +1780,16 @@ func newInterceptHandler(
 						sig := session.SignalBlock
 						if !isFailClosedBodyResult(result, bodyBytes) {
 							sig = bodyRefusalSignal(result, decide.UpgradedWarningSignal(originalBodyAction, sig))
+							// The generic scan does not read A2A URL fields, and this
+							// refusal returns before the A2A scan below runs. A body
+							// it found only wording in keeps its score when the A2A
+							// scan finds anything beyond wording.
+							if isA2A && bodyBytes != nil && result.IsWordingOnly() {
+								a2aResult := mcp.ScanA2ARequestBody(r.Context(), inspected, ic.Scanner, &ic.Config.A2AScanning, a2aContentEntropyOptions(r.URL.Hostname(), ic.Config))
+								if !a2aResult.Clean && !a2aResult.IsWordingOnly() && !a2aResult.IsAdaptiveNeutral() {
+									sig = decide.UpgradedWarningSignal(originalBodyAction, session.SignalBlock)
+								}
+							}
 						}
 						interceptRecordFinding(ic, sig, scannerLabel, receiptPattern)
 					}
