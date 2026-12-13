@@ -1824,7 +1824,11 @@ func newInterceptHandler(
 				// without any escalation, which is not the intent.
 				if action == config.ActionBlock && action != originalBodyAction && !ic.Config.EnforceEnabled() {
 					if !bodyAdaptiveExempt {
-						interceptRecordFinding(ic, bodyRefusalSignal(result, decide.UpgradedWarningSignal(originalBodyAction, session.SignalBlock)), scannerLabel, receiptPattern)
+						interceptRecordFinding(ic, auditUpgradedWordingBodySignal(auditUpgradedBody{
+							Ctx: r.Context(), Config: ic.Config, Scanner: ic.Scanner, Result: result,
+							OriginalAction: originalBodyAction, Hostname: r.URL.Hostname(),
+							A2A: isA2A, Body: bodyBytes, Inspected: inspected,
+						}), scannerLabel, receiptPattern)
 					}
 					ic.Logger.LogBlocked(actx, scannerLabel, reason+" (escalated)")
 					ic.Metrics.RecordTLSRequestBlocked(scannerLabel)
