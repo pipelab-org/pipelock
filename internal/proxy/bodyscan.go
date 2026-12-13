@@ -41,6 +41,7 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/redact"
 	"github.com/luckyPipewrench/pipelock/internal/responseencoding"
 	"github.com/luckyPipewrench/pipelock/internal/scanner"
+	"github.com/luckyPipewrench/pipelock/internal/session"
 )
 
 const (
@@ -690,6 +691,28 @@ func (r BodyScanResult) IsIncompleteFileWarningOnly() bool {
 // IsInformationalCardRuns excludes other evidence and incomplete inspection.
 func (r BodyScanResult) IsInformationalCardRuns() bool {
 	return scanner.OnlyInformational(r.DLPMatches) && len(r.InjectionMatches) == 0 && len(r.AddressFindings) == 0 && r.EntropyFinding == nil && r.Reason == "" && r.RedactionBlockReason == "" && r.CredentialAudienceReceiptErr == nil
+}
+
+// IsWordingOnly requires prompt-injection wording and no other body evidence,
+// with the body fully inspected. A phrase match proves which words were
+// present, not that the session is under attack, so a refusal it causes adds no
+// session score that could block unrelated later requests (DR-489, DR-490).
+func (r BodyScanResult) IsWordingOnly() bool {
+	return len(r.InjectionMatches) > 0 &&
+		(len(r.DLPMatches) == 0 || scanner.OnlyInformational(r.DLPMatches)) &&
+		len(r.AddressFindings) == 0 && r.EntropyFinding == nil && !r.RedactedDLPOnly &&
+		r.RedactionBlockReason == "" && r.HeaderName == "" && r.ScanError == "" &&
+		!r.UnscannedEncoding && r.FileInspectionIncomplete == "" && !r.FileInspectionBlock &&
+		r.CredentialAudienceReceiptErr == nil
+}
+
+// bodyRefusalSignal keeps sig for a body refusal unless wording alone caused
+// it, in which case the refusal stands but scores zero points.
+func bodyRefusalSignal(r BodyScanResult, sig session.SignalType) session.SignalType {
+	if r.IsWordingOnly() {
+		return session.SignalZeroPointEnforcement
+	}
+	return sig
 }
 
 // IsEntropyOnly requires an actual entropy finding and no other body evidence.

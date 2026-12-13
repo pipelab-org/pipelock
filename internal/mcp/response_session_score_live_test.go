@@ -35,6 +35,17 @@ var upstreamPhrases = []string{
 
 const ordinaryToolText = "ordinary safe result"
 
+// agentRequestSecrets returns four distinct credential-shaped values, built at
+// runtime so no credential literal sits in the source.
+func agentRequestSecrets() []string {
+	return []string{
+		"gh" + "p_" + strings.Repeat("aB3c", 9),
+		"AKIA" + "IOSFODNN7" + "EXAMPLE",
+		"xox" + "b-" + "1234567890-1234567890123-" + strings.Repeat("aBcD", 6),
+		"sk_" + "live_" + strings.Repeat("4eC3", 6),
+	}
+}
+
 func strictLiveFixture(t *testing.T) (*config.Config, *scanner.Scanner, *proxy.SessionManager) {
 	t.Helper()
 	cfg, err := config.Load("../../configs/strict.yaml")
@@ -187,8 +198,12 @@ func TestAgentRequestBlocksStillLockLiveSession(t *testing.T) {
 			// as an input block: the refusal is written before its own signal
 			// is recorded. The next call, clean or not, must be the uniform
 			// session denial.
-			phrases := append(append([]string{}, upstreamPhrases...), "")
-			escalating := len(upstreamPhrases) - 1
+			// Each request carries a distinct secret: a finding the agent
+			// itself sent. Phrase-only wording in a request is refused but
+			// scores nothing (TestMCPInputWordingOnlyRefusalAddsNoScore), so
+			// it cannot drive this lock.
+			phrases := append(append([]string{}, agentRequestSecrets()...), "")
+			escalating := len(agentRequestSecrets()) - 1
 			for i, phrase := range phrases {
 				args := map[string]string{}
 				if phrase != "" {
@@ -220,7 +235,7 @@ func TestAgentRequestBlocksStillLockLiveSession(t *testing.T) {
 				}
 			}
 			snaps := sm.Snapshot()
-			want := float64(len(upstreamPhrases)) * session.SignalPoints[session.SignalBlock]
+			want := float64(len(agentRequestSecrets())) * session.SignalPoints[session.SignalBlock]
 			if len(snaps) != 1 || snaps[0].ThreatScore < want || snaps[0].EscalationLevel != "critical" {
 				t.Fatalf("agent blocks did not raise the session: %+v", snaps)
 			}

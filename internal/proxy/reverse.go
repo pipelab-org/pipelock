@@ -758,6 +758,13 @@ func (rp *ReverseProxyHandler) snapshotAndAcquire() (reverseRuntimeSnapshot, fun
 // fetch and intercept paths do: identical retries score once, a different
 // finding on the same upstream scores in its own right.
 func (rp *ReverseProxyHandler) recordRequestBlockSignal(r *http.Request, agent, clientIP, requestID string, actorAuth envelope.ActorAuth, cfg *config.Config, scannerName, reason string) {
+	rp.recordRequestRefusal(r, agent, clientIP, requestID, actorAuth, cfg, scannerName, reason, false)
+}
+
+// recordRequestRefusal records a refused request's session activity. A
+// refusal caused only by wording keeps the activity, burst and baseline
+// accounting but adds no adaptive points.
+func (rp *ReverseProxyHandler) recordRequestRefusal(r *http.Request, agent, clientIP, requestID string, actorAuth envelope.ActorAuth, cfg *config.Config, scannerName, reason string, wordingOnly bool) {
 	if rp.owner == nil {
 		return
 	}
@@ -768,16 +775,17 @@ func (rp *ReverseProxyHandler) recordRequestBlockSignal(r *http.Request, agent, 
 		result = scanner.Result{Allowed: true}
 	}
 	rp.owner.recordSessionActivityWithUserAgent(sessionActivityOptions{
-		ClientIP:   clientIP,
-		Agent:      agent,
-		Hostname:   rp.upstream.Hostname(),
-		RequestID:  requestID,
-		UserAgent:  r.UserAgent(),
-		ActorAuth:  actorAuth,
-		Result:     result,
-		Config:     cfg,
-		Logger:     rp.logger,
-		DeferClean: true,
+		ClientIP:       clientIP,
+		Agent:          agent,
+		Hostname:       rp.upstream.Hostname(),
+		RequestID:      requestID,
+		UserAgent:      r.UserAgent(),
+		ActorAuth:      actorAuth,
+		Result:         result,
+		Config:         cfg,
+		Logger:         rp.logger,
+		DeferClean:     true,
+		WordingRefusal: wordingOnly,
 	})
 }
 
@@ -791,7 +799,7 @@ func (rp *ReverseProxyHandler) recordBodyBlockSignal(r *http.Request, cfg *confi
 	if len(result.DLPMatches) == 0 && len(result.InjectionMatches) == 0 {
 		return
 	}
-	rp.recordRequestBlockSignal(r, in.Agent, clientIP, requestID, in.ActorAuth, cfg, layer, reason)
+	rp.recordRequestRefusal(r, in.Agent, clientIP, requestID, in.ActorAuth, cfg, layer, reason, result.IsWordingOnly())
 }
 
 // recordRequestWarningSignal records the same zero-point observation used
