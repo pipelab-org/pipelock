@@ -210,3 +210,45 @@ func TestPromptInjectionDetectionEncodedBodyWarnings(t *testing.T) {
 		})
 	}
 }
+
+func TestPromptInjectionDetectionOffSkipsImageMetadataDecode(t *testing.T) {
+	chunks := []struct {
+		name      string
+		chunkType string
+		metadata  []byte
+	}{
+		{name: "zTXt", chunkType: "zTXt", metadata: []byte("Comment\x00\x00not-zlib")},
+		{name: "iTXt", chunkType: "iTXt", metadata: []byte("Comment\x00\x01\x00en\x00translated\x00not-zlib")},
+	}
+	for _, mode := range []string{config.ActionBlock, config.ActionWarn, config.ActionAllow} {
+		for _, tc := range chunks {
+			t.Run(mode+"/"+tc.name, func(t *testing.T) {
+				cfg := testConfig()
+				enabled := mode != config.ActionAllow
+				cfg.PromptInjectionDetection = &config.PromptInjectionDetection{Enabled: &enabled}
+				if mode == config.ActionWarn {
+					cfg.PromptInjectionDetection.Action = config.ActionWarn
+				}
+				sc := MustNew(cfg)
+				t.Cleanup(sc.Close)
+
+				body := pngWithMetadata(t, tc.chunkType, tc.metadata)
+				result := sc.ScanResponseBodyWithSuppress(t.Context(), body, "https://api.vendor.example/image.png", nil)
+				if mode == config.ActionAllow {
+					if !result.Clean || result.Failed() || result.Assessment.Status != AssessmentOff {
+						t.Fatalf("off mode failed closed on image metadata: %+v", result)
+					}
+					ctx, cancel := context.WithCancel(t.Context())
+					cancel()
+					if canceled := sc.ScanResponseBodyWithSuppress(ctx, body, "https://api.vendor.example/image.png", nil); canceled.Clean || !canceled.Failed() {
+						t.Fatalf("off mode hid context cancellation: %+v", canceled)
+					}
+					return
+				}
+				if result.Clean || !result.Failed() {
+					t.Fatalf("%s mode did not fail closed on invalid compressed metadata: %+v", mode, result)
+				}
+			})
+		}
+	}
+}

@@ -129,6 +129,9 @@ func (s *Scanner) scanResponseBodyWithSuppress(ctx context.Context, body []byte,
 	if ctx != nil && ctx.Err() != nil {
 		return s.ScanResponseWithSuppress(ctx, "", suppressTarget, suppress)
 	}
+	if s.PromptInjectionMode() == config.ActionAllow {
+		return ResponseScanResult{Clean: true}
+	}
 	key, eligible := s.responseVerdicts.key(body, suppressTarget, suppress)
 	if eligible {
 		if result, ok := s.responseVerdicts.get(key); ok {
