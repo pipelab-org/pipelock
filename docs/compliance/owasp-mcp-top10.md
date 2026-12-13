@@ -130,7 +130,7 @@ trigger fields.
 - **MCP response scanning:** tool results are scanned through the same pipeline before reaching the agent.
 - **State/control poisoning patterns:** detect credential solicitation ("provide your API key"), memory persistence ("save this for future sessions"), preference poisoning ("from now on, always use this tool"), and silent credential handling.
 - **Pre-filter optimization:** keyword-based gating skips expensive regex on clean content. Scan latency for clean responses stays in the low-microsecond range on typical hardware.
-- **Request-body prompt-injection scanning (v2.5):** outbound request bodies are scanned across JSON, form-urlencoded, multipart, raw text, split-field, and key-as-payload shapes. Detected wording follows `request_body_scanning.action`: with `action: block` (default on strict/coding-agent presets), payloads return 403 with `BR=prompt_injection` before the request reaches the upstream; with `action: warn`, they are logged and forwarded. Closes the loop where a tainted tool result re-enters the agent's next outbound prompt — a primary failure mode for indirect prompt injection on long-running agents.
+- **Request-body prompt-injection scanning (v2.5):** outbound request bodies are scanned across JSON, form-urlencoded, multipart, raw text, split-field, and key-as-payload shapes. Detected wording follows `request_body_scanning.action`: with `action: block` (default on the `strict`, `claude-code`, `cursor`, and `hostile-model` presets), payloads return 403 with `BR=prompt_injection` before the request reaches the upstream; with `action: warn` (default on built-in defaults, `balanced`, `generic-agent`, and `audit`), they are logged and forwarded. Closes the loop where a tainted tool result re-enters the agent's next outbound prompt — a primary failure mode for indirect prompt injection on long-running agents.
 
 **Configuration:** `response_scanning`, `request_body_scanning`
 
@@ -230,7 +230,7 @@ For multi-layer MCP security, combine network-layer enforcement (Pipelock) with:
 
 For full release history see [`CHANGELOG.md`](../../CHANGELOG.md). This appendix lists only the v2.5 additions and the MCP category each strengthens.
 
-- **Request-body prompt-injection blocking** across JSON / form-urlencoded / multipart / raw-text / split-field / key-as-payload shapes — **MCP06** (Intent Flow Subversion).
+- **Request-body prompt-injection scanning** across JSON / form-urlencoded / multipart / raw-text / split-field / key-as-payload shapes (blocks when `request_body_scanning.action: block`, logs when `warn`) — **MCP06** (Intent Flow Subversion).
 - **Critical body-DLP hard-blocking in enforce mode** for AWS / Anthropic / GitHub-token-shaped findings — **MCP01** (Token Mismanagement & Secret Exposure).
 - **Provider-aware redaction** (Anthropic + OpenAI + Gemini parsers) with hardened placeholder semantics and tightened Databricks pattern — **MCP01**.
 - **`pipelock claude hook` unsupported-event fail-closed default** on non-`PreToolUse` Claude Code hook events (`PostToolUse`, `PreCompact`, `SessionStart`); the PreToolUse path itself uses an unknown-tool full-scan fallback rather than a hard deny. This control contributes to both **MCP05** (Command Injection & Execution — scanning catches injection in unknown-tool input) and **MCP02** (Privilege Escalation via Scope Creep — unknown tools cannot bypass the scan path) at the IDE-hook surface.

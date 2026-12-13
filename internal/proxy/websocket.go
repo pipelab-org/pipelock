@@ -2811,7 +2811,13 @@ func (r *wsRelay) handleClientMessageBodyResult(log *audit.Logger, bodyBytes []b
 
 	receiptPattern := reason
 	reason = result.withAudienceExplanation(reason)
-	promptInjectionHardBlock := shouldHardBlockBodyPromptInjection(result, r.hostname, r.cfg)
+	wordingCfg := r.cfg
+	if r.proxy != nil {
+		if liveCfg := r.proxy.CurrentConfig(); liveCfg != nil {
+			wordingCfg = liveCfg
+		}
+	}
+	promptInjectionHardBlock := shouldHardBlockBodyPromptInjection(result, r.hostname, wordingCfg)
 	if promptInjectionHardBlock || isFailClosedBodyResult(result, bodyBytes) {
 		r.recordFinding(bodyRefusalSignal(result, session.SignalBlock), log, scannerLabel, receiptPattern)
 		log.LogWSBlocked(audit.WSBlockedEvent{
