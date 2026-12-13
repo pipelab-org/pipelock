@@ -2961,6 +2961,27 @@ func (r *wsRelay) handleClientMessageBodyResult(log *audit.Logger, bodyBytes []b
 				PatternNames: names,
 			})
 		}
+		if len(result.InjectionMatches) > 0 {
+			if r.proxy != nil {
+				r.proxy.metrics.RecordBodyPromptInjection(config.ActionWarn, r.metricAgent)
+			}
+			names := make([]string, len(result.InjectionMatches))
+			for i, m := range result.InjectionMatches {
+				names[i] = m.PatternName
+			}
+			log.LogWSScan(audit.WSScanEvent{
+				Target:    r.targetURL,
+				Direction: audit.DirectionClientToServer,
+				ClientIP:  r.clientIP,
+				RequestID: r.requestID,
+				Agent:     r.agent, AgentAuth: string(r.actorAuth),
+				Action:       config.ActionWarn,
+				Scanner:      scannerLabelBodyPromptInjection,
+				MatchCount:   len(result.InjectionMatches),
+				PatternNames: names,
+				BundleRules:  responseBundleRules(result.InjectionMatches),
+			})
+		}
 		if result.EntropyFinding != nil {
 			r.proxy.metrics.RecordBodyEntropy(config.ActionWarn, r.metricAgent)
 			log.LogWSScan(audit.WSScanEvent{

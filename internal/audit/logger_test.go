@@ -3772,7 +3772,7 @@ func TestEmit_RemediationHintSweep(t *testing.T) {
 				logger.LogBodyScan(ctx, EventBodyPromptInjection, actionBlock, 1, []string{"Prompt Injection"})
 			},
 			wantEvent: EventBodyPromptInjection,
-			wantHint:  "request_body_scanning.trusted_hosts",
+			wantHint:  "request_body_scanning.action",
 		},
 		{
 			name: "chain detection",

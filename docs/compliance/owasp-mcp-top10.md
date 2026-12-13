@@ -130,7 +130,7 @@ trigger fields.
 - **MCP response scanning:** tool results are scanned through the same pipeline before reaching the agent.
 - **State/control poisoning patterns:** detect credential solicitation ("provide your API key"), memory persistence ("save this for future sessions"), preference poisoning ("from now on, always use this tool"), and silent credential handling.
 - **Pre-filter optimization:** keyword-based gating skips expensive regex on clean content. Scan latency for clean responses stays in the low-microsecond range on typical hardware.
-- **Request-body prompt-injection blocking (v2.5):** outbound request bodies are scanned across JSON, form-urlencoded, multipart, raw text, split-field, and key-as-payload shapes. In enforce mode, detected payloads return 403 with `BR=prompt_injection` before the request reaches the upstream, except on destinations an operator lists in `request_body_scanning.trusted_hosts`. Closes the loop where a tainted tool result re-enters the agent's next outbound prompt — a primary failure mode for indirect prompt injection on long-running agents.
+- **Request-body prompt-injection scanning (v2.5):** outbound request bodies are scanned across JSON, form-urlencoded, multipart, raw text, split-field, and key-as-payload shapes. Detected wording follows `request_body_scanning.action`: with `action: block` (default on strict/coding-agent presets), payloads return 403 with `BR=prompt_injection` before the request reaches the upstream; with `action: warn`, they are logged and forwarded. Closes the loop where a tainted tool result re-enters the agent's next outbound prompt — a primary failure mode for indirect prompt injection on long-running agents.
 
 **Configuration:** `response_scanning`, `request_body_scanning`
 
