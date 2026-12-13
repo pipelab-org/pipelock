@@ -1343,6 +1343,28 @@ func (r ToolScanResult) IsWordingOnlyRefusal() bool {
 	return true
 }
 
+// HasNonWordingFinding reports any tool-scan finding that is not a phrase
+// match: a resource limit, a refused credential acknowledgment, verified drift
+// or a verified collision, in either refusing matches or warned observations.
+func (r ToolScanResult) HasNonWordingFinding() bool {
+	if r.ResourceLimit != "" || r.CredentialAckRefused() {
+		return true
+	}
+	for _, group := range [][]ToolScanMatch{r.Matches, r.Observations} {
+		for _, m := range group {
+			if m.DriftDetected {
+				return true
+			}
+			for _, name := range m.ToolPoison {
+				if !IsPhraseOnlyToolFinding(name) {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
 // IsPhraseOnlyToolFinding reports whether a ToolPoison finding name came from
 // matching words or identifier text alone. A phrase-only finding is suspicion:
 // it may be reported, warned or refused for the listing it appears in, but it

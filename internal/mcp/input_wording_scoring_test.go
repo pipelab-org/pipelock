@@ -13,6 +13,7 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/addressprotect"
 	"github.com/luckyPipewrench/pipelock/internal/config"
 	"github.com/luckyPipewrench/pipelock/internal/contententropy"
+	"github.com/luckyPipewrench/pipelock/internal/mcp/jsonrpc"
 	"github.com/luckyPipewrench/pipelock/internal/mcp/policy"
 	"github.com/luckyPipewrench/pipelock/internal/mcp/transport"
 	"github.com/luckyPipewrench/pipelock/internal/scanner"
@@ -323,6 +324,29 @@ func TestMCPA2AWordingNeutralityHonorsOtherScans(t *testing.T) {
 			}
 			if slices.Contains(rec.signals, session.SignalBlock) {
 				t.Fatalf("wording-only refusal scored: signals %v", rec.signals)
+			}
+		})
+	}
+}
+
+func TestMCPResponseIsWordingOnlyInformationalDLP(t *testing.T) {
+	wording := []scanner.ResponseMatch{{PatternName: "Prompt Injection"}}
+	info := []scanner.TextDLPMatch{{Warn: true}}
+	enforcing := []scanner.TextDLPMatch{{PatternName: "GitHub Token"}}
+	explicit := []string{string(session.FindingWording), string(session.FindingDLP)}
+	for _, tc := range []struct {
+		name string
+		v    jsonrpc.ScanVerdict
+		want bool
+	}{
+		{"generic wording and informational card run", jsonrpc.ScanVerdict{Matches: wording, DLPMatches: info}, true},
+		{"A2A wording and informational card run", jsonrpc.ScanVerdict{Matches: wording, DLPMatches: info, TaintFindingKinds: explicit}, true},
+		{"A2A wording and enforcing DLP", jsonrpc.ScanVerdict{Matches: wording, DLPMatches: enforcing, TaintFindingKinds: explicit}, false},
+		{"A2A DLP kind without informational matches", jsonrpc.ScanVerdict{Matches: wording, TaintFindingKinds: explicit}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := mcpResponseIsWordingOnly(tc.v); got != tc.want {
+				t.Fatalf("mcpResponseIsWordingOnly = %v, want %v", got, tc.want)
 			}
 		})
 	}

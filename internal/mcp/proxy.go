@@ -1122,7 +1122,9 @@ func ForwardScanned(reader transport.MessageReader, writer transport.MessageWrit
 					// recovery alone.
 					if adaptiveCfg != nil && adaptiveCfg.Enabled {
 						toolSig := session.SignalZeroPointEnforcement
-						if toolResult.IsWordingOnlyRefusal() {
+						// The tool scanner reads only the tools; a listing that carries
+						// other result fields was not fully judged here, so it keeps the reset.
+						if toolResult.IsWordingOnlyRefusal() && toolsListResultHasOnlyTools(line) {
 							toolSig = session.WordingRefusalSignal()
 						}
 						recordMCPAdaptiveSignal(opts, rec, toolSig, decide.EscalationParams{
@@ -1630,7 +1632,7 @@ func ForwardScanned(reader transport.MessageReader, writer transport.MessageWrit
 			switch {
 			case effectiveAction == config.ActionWarn || effectiveAction == config.ActionAllow:
 				sig = session.SignalWarning
-			case !receiptFailureBlock && mcpResponseIsWordingOnly(verdict):
+			case !receiptFailureBlock && mcpResponseIsWordingOnly(verdict) && !toolResult.HasNonWordingFinding():
 				sig = session.WordingRefusalSignal()
 			}
 			recordMCPAdaptiveSignal(opts, rec, sig, ep)
