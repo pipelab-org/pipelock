@@ -1786,8 +1786,20 @@ func newInterceptHandler(
 							// scan finds anything beyond wording.
 							if isA2A && bodyBytes != nil && result.IsWordingOnly() {
 								a2aResult := mcp.ScanA2ARequestBody(r.Context(), inspected, ic.Scanner, &ic.Config.A2AScanning, a2aContentEntropyOptions(r.URL.Hostname(), ic.Config))
-								if !a2aResult.Clean && !a2aResult.IsWordingOnly() && !a2aResult.IsAdaptiveNeutral() {
-									sig = decide.UpgradedWarningSignal(originalBodyAction, session.SignalBlock)
+								a2aAction := a2aResult.Action
+								if a2aAction == "" {
+									a2aAction = ic.Config.A2AScanning.Action
+								}
+								// Score the A2A finding the way the A2A path below
+								// would have, and only when it would have refused.
+								if !a2aResult.Clean && (a2aAction == config.ActionAsk || a2aResultBlocks(ic.Config, a2aAction, a2aResult)) {
+									switch {
+									case a2aResult.IsAdaptiveNeutral(), a2aResult.IsWordingOnly():
+									case a2aResult.IsConfigMismatch():
+										sig = session.SignalNearMiss
+									default:
+										sig = session.SignalBlock
+									}
 								}
 							}
 						}
