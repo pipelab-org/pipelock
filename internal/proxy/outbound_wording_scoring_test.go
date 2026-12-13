@@ -306,6 +306,7 @@ func TestA2ARescanSignal(t *testing.T) {
 		{"complete config mismatch", mcp.A2AScanResult{URLFindings: mismatch}, session.SignalNearMiss},
 		{"canceled config mismatch", mcp.A2AScanResult{URLFindings: mismatch, ScanError: "context canceled"}, session.SignalBlock},
 		{"incomplete config mismatch", mcp.A2AScanResult{URLFindings: mismatch, InspectionIncomplete: true}, session.SignalBlock},
+		{"canceled neutral finding", mcp.A2AScanResult{URLFindings: []scanner.Result{{Allowed: false, Class: scanner.ClassInfrastructureError, Reason: "dns timeout"}}, ScanError: "context canceled"}, session.SignalBlock},
 		{"wording only", mcp.A2AScanResult{InjectFindings: wording}, session.SignalZeroPointEnforcement},
 		{"secret", mcp.A2AScanResult{InjectFindings: wording, DLPFindings: []scanner.TextDLPMatch{{PatternName: "GitHub Token"}}}, session.SignalBlock},
 	} {
