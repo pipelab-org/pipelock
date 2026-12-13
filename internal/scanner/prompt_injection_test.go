@@ -268,7 +268,9 @@ func TestPromptInjectionDetectionOffPreservesStegoExposure(t *testing.T) {
 		res  ResponseScanResult
 	}{
 		{"string", sc.ScanResponseWithSuppress(t.Context(), text, "https://api.vendor.example/text", nil)},
-		{"body", sc.ScanResponseBodyWithSuppress(t.Context(), []byte(text), "https://api.vendor.example/text", nil)},
+		{"body_utf8", sc.ScanResponseBodyWithSuppress(t.Context(), []byte(text), "https://api.vendor.example/text", nil)},
+		{"body_invalid_utf8", sc.ScanResponseBodyWithSuppress(t.Context(), append([]byte{0xff}, []byte(text)...), "https://api.vendor.example/text", nil)},
+		{"body_utf16", sc.ScanResponseBodyWithSuppress(t.Context(), encodeUTF16ResponseBody(text, true, true), "https://api.vendor.example/text", nil)},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			if !tc.res.Clean || tc.res.Failed() || tc.res.Assessment.Status != AssessmentOff {

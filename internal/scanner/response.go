@@ -130,15 +130,19 @@ func (s *Scanner) scanResponseBodyWithSuppress(ctx context.Context, body []byte,
 		return s.ScanResponseWithSuppress(ctx, "", suppressTarget, suppress)
 	}
 	if s.PromptInjectionMode() == config.ActionAllow {
-		if utf8.Valid(body) {
-			density := normalize.ZalgoDensity(string(body))
-			return ResponseScanResult{
-				Clean:         true,
-				StegoDensity:  density,
-				StegoDetected: density >= normalize.ZalgoSuspiciousThreshold,
+		density := normalize.ZalgoDensity(string(body))
+		if wide, ok, err := decodeLikelyWideResponseBody(ctx, body); err == nil && ok {
+			if wideDensity := normalize.ZalgoDensity(wide); wideDensity > density {
+				density = wideDensity
 			}
+		} else if ctx != nil && ctx.Err() != nil {
+			return s.ScanResponseWithSuppress(ctx, "", suppressTarget, suppress)
 		}
-		return ResponseScanResult{Clean: true}
+		return ResponseScanResult{
+			Clean:         true,
+			StegoDensity:  density,
+			StegoDetected: density >= normalize.ZalgoSuspiciousThreshold,
+		}
 	}
 	key, eligible := s.responseVerdicts.key(body, suppressTarget, suppress)
 	if eligible {
