@@ -40,7 +40,7 @@ func TestShouldHardBlockBodyPromptInjection_EnforceStates(t *testing.T) {
 		{name: "enforce true", enforce: &enabled, want: true},
 		{name: "enforce false", enforce: &disabled, want: false},
 		{name: "enforce false on trusted host", enforce: &disabled, trusted: []string{trustedHostsTestDestination}, want: false},
-		{name: "enforce true on trusted host", enforce: &enabled, trusted: []string{trustedHostsTestDestination}, want: false},
+		{name: "enforce true on trusted host", enforce: &enabled, trusted: []string{trustedHostsTestDestination}, want: true},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

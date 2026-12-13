@@ -46,8 +46,10 @@ func TestRequestHardBlocks_IgnoreResponseExemptDomains(t *testing.T) {
 	}
 }
 
-// request_body_scanning.trusted_hosts is the request-side list: on a trusted
-// destination both escalations fall back to the configured action.
+// request_body_scanning.trusted_hosts lets fully redacted critical DLP fall
+// back to the configured action on a trusted destination, while wording
+// follows request_body_scanning.action on every destination — including when a
+// warn co-finding populates BodyScanResult.Action.
 func TestRequestHardBlocks_HonorTrustedHosts(t *testing.T) {
 	for _, entry := range []string{trustedHostsTestDestination, "*.vendor.example", "API.Vendor.Example"} {
 		t.Run(entry, func(t *testing.T) {
@@ -56,8 +58,16 @@ func TestRequestHardBlocks_HonorTrustedHosts(t *testing.T) {
 			cfg.RequestBodyScanning.TrustedHosts = []string{entry}
 
 			injection := BodyScanResult{InjectionMatches: []scanner.ResponseMatch{{PatternName: "instruction"}}}
-			if shouldHardBlockBodyPromptInjection(injection, trustedHostsTestDestination, cfg) {
-				t.Fatal("trusted host still hard-blocked request-body injection")
+			if !shouldHardBlockBodyPromptInjection(injection, trustedHostsTestDestination, cfg) {
+				t.Fatal("trusted host bypassed request_body_scanning.action: block for wording")
+			}
+			coFinding := BodyScanResult{
+				Action:           config.ActionWarn,
+				EntropyFinding:   &ContentEntropyFinding{Entropy: 4.8, Threshold: 4.5, Length: 64},
+				InjectionMatches: []scanner.ResponseMatch{{PatternName: "instruction"}},
+			}
+			if !shouldHardBlockBodyPromptInjection(coFinding, trustedHostsTestDestination, cfg) {
+				t.Fatal("trusted host with warn co-finding bypassed request_body_scanning.action: block for wording")
 			}
 			if shouldHardBlockBodyCriticalDLP(redactedCriticalDLPResult(), trustedHostsTestDestination, cfg) {
 				t.Fatal("trusted host still hard-blocked fully redacted critical DLP")
