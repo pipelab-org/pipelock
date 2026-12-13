@@ -550,7 +550,7 @@ func scanHTTPInputDecision(msg []byte, logW io.Writer, sessionKey, auditSessionK
 			// but must not feed adaptive enforcement. Resolver wobble is not
 			// evidence of agent misbehavior.
 		case eval.a2aWordingOnlyRefusal():
-			recordAdaptiveFinding(session.SignalZeroPointEnforcement, "a2a", eval.A2AResult.Reason)
+			recordAdaptiveFinding(session.WordingRefusalSignal(), "a2a", eval.A2AResult.Reason)
 		case eval.A2AResult.IsConfigMismatch():
 			recordAdaptiveFinding(session.SignalNearMiss, "a2a", eval.A2AResult.Reason)
 		default:
@@ -1047,7 +1047,7 @@ func scanHTTPInputDecision(msg []byte, logW io.Writer, sessionKey, auditSessionK
 		switch {
 		case entropyOnlyDecision, eval.plainToolPolicyRefusal(verdict, scoringAction, baselineAction):
 		case eval.neutralInputRefusal(verdict, scoringAction, baselineAction):
-			recordAdaptiveFinding(session.SignalZeroPointEnforcement, "mcp_input", joinStrings(reasons))
+			recordAdaptiveFinding(session.WordingRefusalSignal(), "mcp_input", joinStrings(reasons))
 		default:
 			recordAdaptiveFinding(decide.UpgradedWarningSignal(scoringAction, session.SignalBlock), "mcp_input", joinStrings(reasons))
 		}
@@ -1353,7 +1353,7 @@ func scanHTTPInputDecision(msg []byte, logW io.Writer, sessionKey, auditSessionK
 		_, _ = fmt.Fprintf(logW, "pipelock: input: blocked (%s) [ask not supported for input scanning]\n", joinStrings(reasons))
 		denialAudit = mcpInputDecisionBlockAudit(verdict, contentBlock || (!verdict.Clean && !policyVerdict.Matched && bindingAction == "" && chainAction == "" && baselineAction == ""), policyVerdict, bindingAction, chainAction, eval.ChainPatternName, baselineAction)
 		if eval.neutralInputRefusal(verdict, scoringAction, baselineAction) {
-			recordAdaptiveSignal(session.SignalZeroPointEnforcement)
+			recordAdaptiveSignal(session.WordingRefusalSignal())
 		} else {
 			recordAdaptiveSignal(session.SignalBlock)
 		}

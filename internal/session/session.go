@@ -49,6 +49,14 @@ func ClassifiedDenialSignal(sig SignalType) bool {
 }
 
 // SignalPoints maps signal types to their score contribution.
+// WordingRefusalSignal is the adaptive observation for a refusal caused only
+// by prompt-injection wording, in either direction. A phrase match proves
+// which words were present, not that the session is under attack, so the
+// refusal adds no points, does not reset the clean-request recovery streak and
+// earns no clean credit: the same treatment as a plain tool-policy refusal
+// (DR-481, DR-489, DR-490; Josh 2026-12-13).
+func WordingRefusalSignal() SignalType { return SignalWarning }
+
 var SignalPoints = map[SignalType]float64{
 	SignalBlock:                      3.0,
 	SignalNearMiss:                   1.0,

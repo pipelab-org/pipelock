@@ -1151,12 +1151,17 @@ func RunHTTPListenerProxy(
 				withhold(problem)
 				return true
 			}
-			if ok, finding := reply.scan(requestBaseOpts); !ok {
+			if ok, finding, wordingOnly := reply.scanClassified(requestBaseOpts); !ok {
 				denialAudit = mcpListenerReplyBlockAudit(finding)
 				// The clean-only error relay refuses independently of adaptive
 				// upgrades and the tool-result response action. Withholding
-				// upstream content interrupts recovery without adding points.
-				recordListenerFinding(reqRec, session.SignalZeroPointEnforcement, auditSessionKey, mcpReceiptLayerResponse, finding)
+				// upstream content interrupts recovery without adding points,
+				// except a refusal caused only by wording, which leaves it alone.
+				replySig := session.SignalZeroPointEnforcement
+				if wordingOnly {
+					replySig = session.WordingRefusalSignal()
+				}
+				recordListenerFinding(reqRec, replySig, auditSessionKey, mcpReceiptLayerResponse, finding)
 				withhold(finding)
 				return true
 			}

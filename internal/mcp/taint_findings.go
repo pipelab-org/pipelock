@@ -4,6 +4,7 @@
 package mcp
 
 import (
+	"encoding/json"
 	"errors"
 
 	"github.com/luckyPipewrench/pipelock/internal/mcp/jsonrpc"
@@ -167,4 +168,47 @@ func toolTaintFindingKinds(result tools.ToolScanResult, poisoned, acknowledged b
 		kinds = append(kinds, session.FindingToolAcknowledgment)
 	}
 	return session.MergeFindingKinds(kinds)
+}
+
+// mcpResponseIsWordingOnly reports a tool result refused only for
+// prompt-injection wording: wording matches, no enforcing inbound DLP, no
+// scan error, and taint findings, if any, that are all wording.
+func mcpResponseIsWordingOnly(verdict jsonrpc.ScanVerdict) bool {
+	if len(verdict.Matches) == 0 || verdict.Error != "" || len(verdict.ToolFindings) > 0 {
+		return false
+	}
+	if len(verdict.DLPMatches) > 0 && !scanner.OnlyInformational(verdict.DLPMatches) {
+		return false
+	}
+	if len(verdict.TaintFindingKinds) == 0 {
+		return true
+	}
+	// Informational card-number observations carry no signal of their own;
+	// drop their DLP kind so explicit A2A kinds classify like generic ones.
+	var kinds []session.HostileFindingKind
+	for _, kind := range ResponseTaintFindingKinds(verdict) {
+		if kind == session.FindingDLP && scanner.OnlyInformational(verdict.DLPMatches) {
+			continue
+		}
+		kinds = append(kinds, kind)
+	}
+	return session.OnlyWordingFindings(kinds)
+}
+
+// toolsListResultHasOnlyTools reports a tools/list response whose result
+// object holds nothing but the tools array and an optional pagination cursor.
+func toolsListResultHasOnlyTools(line []byte) bool {
+	var msg struct {
+		Result map[string]json.RawMessage `json:"result"`
+	}
+	if err := json.Unmarshal(line, &msg); err != nil || msg.Result == nil {
+		return false
+	}
+	for key := range msg.Result {
+		if key != "tools" && key != "nextCursor" {
+			return false
+		}
+	}
+	_, ok := msg.Result["tools"]
+	return ok
 }

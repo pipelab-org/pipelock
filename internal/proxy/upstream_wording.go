@@ -7,6 +7,7 @@ import (
 	"context"
 
 	"github.com/luckyPipewrench/pipelock/internal/config"
+	"github.com/luckyPipewrench/pipelock/internal/decide"
 	"github.com/luckyPipewrench/pipelock/internal/mcp"
 	"github.com/luckyPipewrench/pipelock/internal/scanner"
 	"github.com/luckyPipewrench/pipelock/internal/session"
@@ -43,7 +44,7 @@ func reportShieldTrapObserved(ctx context.Context, sc *scanner.Scanner, observed
 // unrelated calls. Requests, DLP, destinations and other agent-originated
 // findings keep their own signals.
 func upstreamWordingSignal() session.SignalType {
-	return session.SignalWarning
+	return session.WordingRefusalSignal()
 }
 
 // a2aResponseIsWordingOnly reports whether an A2A response finding is made up
@@ -52,6 +53,46 @@ func upstreamWordingSignal() session.SignalType {
 // signal it already had.
 func a2aResponseIsWordingOnly(r mcp.A2AScanResult) bool {
 	return r.IsWordingOnly()
+}
+
+// auditUpgradedBody carries the inputs auditUpgradedWordingBodySignal needs.
+type auditUpgradedBody struct {
+	Ctx            context.Context
+	Config         *config.Config
+	Scanner        *scanner.Scanner
+	Result         BodyScanResult
+	OriginalAction string
+	Hostname       string
+	A2A            bool
+	Body           []byte
+	Inspected      []byte
+}
+
+// auditUpgradedWordingBodySignal scores a request-body warning that
+// escalation upgraded to a block while enforce is off. Wording alone leaves
+// recovery alone. This refusal returns before the later A2A scan, and the
+// generic scan does not read A2A structure, so an incomplete or core-floor
+// A2A result keeps the zero-point reset this branch uses for a body that was
+// not wording-only. It does not become a scored block; the enforce path
+// records that score.
+func auditUpgradedWordingBodySignal(in auditUpgradedBody) session.SignalType {
+	base := decide.UpgradedWarningSignal(in.OriginalAction, session.SignalBlock)
+	sig := bodyRefusalSignal(in.Result, base)
+	if in.Config == nil || in.Scanner == nil || !in.A2A || in.Body == nil || !in.Result.IsWordingOnly() {
+		return sig
+	}
+	a2aResult := mcp.ScanA2ARequestBody(in.Ctx, in.Inspected, in.Scanner, &in.Config.A2AScanning, a2aContentEntropyOptions(in.Hostname, in.Config))
+	a2aAction := a2aResult.Action
+	if a2aAction == "" {
+		a2aAction = in.Config.A2AScanning.Action
+	}
+	if a2aResult.Clean || (a2aAction != config.ActionAsk && !a2aResultBlocks(in.Config, a2aAction, a2aResult)) {
+		return sig
+	}
+	if a2aRescanSignal(a2aResult, sig) == sig {
+		return sig
+	}
+	return base
 }
 
 // a2aRescanSignal scores a refusing A2A result found by rescanning a body the

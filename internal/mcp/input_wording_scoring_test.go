@@ -13,6 +13,7 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/addressprotect"
 	"github.com/luckyPipewrench/pipelock/internal/config"
 	"github.com/luckyPipewrench/pipelock/internal/contententropy"
+	"github.com/luckyPipewrench/pipelock/internal/mcp/jsonrpc"
 	"github.com/luckyPipewrench/pipelock/internal/mcp/policy"
 	"github.com/luckyPipewrench/pipelock/internal/mcp/transport"
 	"github.com/luckyPipewrench/pipelock/internal/scanner"
@@ -94,8 +95,8 @@ func TestMCPInputWordingOnlyRefusalAddsNoScore(t *testing.T) {
 					if rec.score != 0 {
 						t.Fatalf("score = %.2f, want 0", rec.score)
 					}
-					if !slices.Contains(rec.signals, session.SignalZeroPointEnforcement) {
-						t.Fatalf("refusal must still interrupt the clean streak: signals %v", rec.signals)
+					if slices.Contains(rec.signals, session.SignalZeroPointEnforcement) || !slices.Contains(rec.signals, session.WordingRefusalSignal()) {
+						t.Fatalf("wording refusal must record the no-reset wording signal only: signals %v", rec.signals)
 					}
 				}
 			})
@@ -161,7 +162,7 @@ func TestInputVerdictIsWordingOnly(t *testing.T) {
 			}
 			want := session.SignalBlock
 			if tc.want {
-				want = session.SignalZeroPointEnforcement
+				want = session.WordingRefusalSignal()
 			}
 			if got := preRedactionSignal(tc.v); got != want {
 				t.Fatalf("preRedactionSignal = %v, want %v", got, want)
@@ -262,8 +263,8 @@ func TestMCPA2AWordingOnlyRefusalAddsNoScore(t *testing.T) {
 				if got := slices.Contains(rec.signals, session.SignalBlock); got != tc.wantScore {
 					t.Fatalf("SignalBlock recorded = %v, want %v (signals %v)", got, tc.wantScore, rec.signals)
 				}
-				if !tc.wantScore && !slices.Contains(rec.signals, session.SignalZeroPointEnforcement) {
-					t.Fatalf("refusal must still interrupt the clean streak: signals %v", rec.signals)
+				if !tc.wantScore && (slices.Contains(rec.signals, session.SignalZeroPointEnforcement) || !slices.Contains(rec.signals, session.WordingRefusalSignal())) {
+					t.Fatalf("wording refusal must record the no-reset wording signal only: signals %v", rec.signals)
 				}
 			})
 		}
@@ -323,6 +324,29 @@ func TestMCPA2AWordingNeutralityHonorsOtherScans(t *testing.T) {
 			}
 			if slices.Contains(rec.signals, session.SignalBlock) {
 				t.Fatalf("wording-only refusal scored: signals %v", rec.signals)
+			}
+		})
+	}
+}
+
+func TestMCPResponseIsWordingOnlyInformationalDLP(t *testing.T) {
+	wording := []scanner.ResponseMatch{{PatternName: "Prompt Injection"}}
+	info := []scanner.TextDLPMatch{{Warn: true}}
+	enforcing := []scanner.TextDLPMatch{{PatternName: "GitHub Token"}}
+	explicit := []string{string(session.FindingWording), string(session.FindingDLP)}
+	for _, tc := range []struct {
+		name string
+		v    jsonrpc.ScanVerdict
+		want bool
+	}{
+		{"generic wording and informational card run", jsonrpc.ScanVerdict{Matches: wording, DLPMatches: info}, true},
+		{"A2A wording and informational card run", jsonrpc.ScanVerdict{Matches: wording, DLPMatches: info, TaintFindingKinds: explicit}, true},
+		{"A2A wording and enforcing DLP", jsonrpc.ScanVerdict{Matches: wording, DLPMatches: enforcing, TaintFindingKinds: explicit}, false},
+		{"A2A DLP kind without informational matches", jsonrpc.ScanVerdict{Matches: wording, TaintFindingKinds: explicit}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := mcpResponseIsWordingOnly(tc.v); got != tc.want {
+				t.Fatalf("mcpResponseIsWordingOnly = %v, want %v", got, tc.want)
 			}
 		})
 	}

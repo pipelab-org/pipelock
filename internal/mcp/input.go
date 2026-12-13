@@ -208,7 +208,7 @@ func (v InputVerdict) IsWordingOnly() bool {
 // request content has been judged here, so wording alone adds no points.
 func preRedactionSignal(v InputVerdict) session.SignalType {
 	if v.IsWordingOnly() {
-		return session.SignalZeroPointEnforcement
+		return session.WordingRefusalSignal()
 	}
 	return session.SignalBlock
 }
@@ -978,7 +978,7 @@ func ForwardScannedInput(
 			switch {
 			case eval.A2AResult.IsAdaptiveNeutral():
 			case eval.a2aWordingOnlyRefusal():
-				recordAdaptiveFinding(session.SignalZeroPointEnforcement, "a2a", eval.A2AResult.Reason)
+				recordAdaptiveFinding(session.WordingRefusalSignal(), "a2a", eval.A2AResult.Reason)
 			case eval.A2AResult.IsConfigMismatch():
 				recordAdaptiveFinding(session.SignalNearMiss, "a2a", eval.A2AResult.Reason)
 			default:
@@ -2194,7 +2194,7 @@ func ForwardScannedInput(
 			switch {
 			case eval.plainToolPolicyRefusal(verdict, scoringAction, baselineAction):
 			case eval.neutralInputRefusal(verdict, scoringAction, baselineAction):
-				recordAdaptiveFinding(session.SignalZeroPointEnforcement, "mcp_input", joinStrings(reasons))
+				recordAdaptiveFinding(session.WordingRefusalSignal(), "mcp_input", joinStrings(reasons))
 			default:
 				// Input ask falls back to refusal, so it retains block scoring.
 				recordAdaptiveFinding(decide.UpgradedWarningSignal(scoringAction, session.SignalBlock), "mcp_input", joinStrings(reasons))
