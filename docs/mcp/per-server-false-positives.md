@@ -274,8 +274,9 @@ time-based path with `adaptive_enforcement.level_duration_seconds` and
 agents that are prone to benign false positives, `clean_requests_to_deescalate`
 can be set above zero to drop one level after that many consecutive clean
 requests. Scored findings and blocked upstream content, including verified tool
-drift, reset the streak. A delivered warning or a refusal solely due to explicit
-tool policy leaves both escalation and recovery alone. Neither earns clean credit.
+drift, reset the streak. A delivered warning, a refusal solely due to explicit
+tool policy, or a refusal caused only by prompt-injection wording leaves both
+escalation and recovery alone. None of them earns clean credit.
 
 Create an `mcp-reset-authority` key outside the proxy and wrapped server, then
 export only its public half into the proxy deployment:

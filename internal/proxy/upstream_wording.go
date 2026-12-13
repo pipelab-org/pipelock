@@ -43,7 +43,7 @@ func reportShieldTrapObserved(ctx context.Context, sc *scanner.Scanner, observed
 // unrelated calls. Requests, DLP, destinations and other agent-originated
 // findings keep their own signals.
 func upstreamWordingSignal() session.SignalType {
-	return session.SignalWarning
+	return session.WordingRefusalSignal()
 }
 
 // a2aResponseIsWordingOnly reports whether an A2A response finding is made up

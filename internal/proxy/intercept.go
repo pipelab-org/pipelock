@@ -1515,7 +1515,7 @@ func newInterceptHandler(
 					switch {
 					case a2aBodyResult.IsAdaptiveNeutral():
 					case a2aBodyResult.IsWordingOnly():
-						interceptRecordFinding(ic, session.SignalZeroPointEnforcement, scannerLabelA2A, a2aBodyResult.Reason)
+						interceptRecordFinding(ic, session.WordingRefusalSignal(), scannerLabelA2A, a2aBodyResult.Reason)
 					case a2aBodyResult.IsConfigMismatch():
 						interceptRecordFinding(ic, session.SignalNearMiss, scannerLabelA2A, a2aBodyResult.Reason)
 					default:
@@ -1883,7 +1883,7 @@ func newInterceptHandler(
 						case a2aBodyResult.IsAdaptiveNeutral():
 							// Score-neutral: see header-scan path above.
 						case a2aBodyResult.IsWordingOnly():
-							interceptRecordFinding(ic, session.SignalZeroPointEnforcement, scannerLabelA2A, reason)
+							interceptRecordFinding(ic, session.WordingRefusalSignal(), scannerLabelA2A, reason)
 						case a2aBodyResult.IsConfigMismatch():
 							interceptRecordFinding(ic, session.SignalNearMiss, scannerLabelA2A, reason)
 						default:
@@ -3612,8 +3612,7 @@ func newInterceptHandler(
 					// ActionAsk: no HITL terminal available inside intercepted tunnels,
 					// so fail-closed to block (consistent with HITL non-terminal default).
 					if !interceptRespExempt {
-						sig := decide.UpgradedWarningSignal(originalAction, upstreamWordingSignal())
-						interceptRecordFinding(ic, sig, responseScanLayer, reason)
+						interceptRecordFinding(ic, upstreamWordingSignal(), responseScanLayer, reason)
 					}
 					ic.Logger.LogBlocked(actx, responseScanLayer, reason)
 					ic.Metrics.RecordTLSResponseBlocked("injection")

@@ -1117,9 +1117,15 @@ func ForwardScanned(reader transport.MessageReader, writer transport.MessageWrit
 					// wording can replace the reply's explanation.
 					denialAudit = mcpToolResultDenialAudit(toolResult.ResourceLimit, blockReason)
 
-					// Refused tool definitions interrupt recovery without adding points.
+					// Refused tool definitions interrupt recovery without adding
+					// points; a refusal caused only by phrase rules leaves
+					// recovery alone.
 					if adaptiveCfg != nil && adaptiveCfg.Enabled {
-						recordMCPAdaptiveSignal(opts, rec, session.SignalZeroPointEnforcement, decide.EscalationParams{
+						toolSig := session.SignalZeroPointEnforcement
+						if toolResult.IsWordingOnlyRefusal() {
+							toolSig = session.WordingRefusalSignal()
+						}
+						recordMCPAdaptiveSignal(opts, rec, toolSig, decide.EscalationParams{
 							Threshold:     adaptiveCfg.EscalationThreshold,
 							Logger:        opts.AuditLogger,
 							Metrics:       m,
@@ -1621,8 +1627,11 @@ func ForwardScanned(reader transport.MessageReader, writer transport.MessageWrit
 				PolicyHash:    opts.receiptPolicyHash(),
 			}
 			sig := session.SignalZeroPointEnforcement
-			if effectiveAction == config.ActionWarn || effectiveAction == config.ActionAllow {
+			switch {
+			case effectiveAction == config.ActionWarn || effectiveAction == config.ActionAllow:
 				sig = session.SignalWarning
+			case mcpResponseIsWordingOnly(verdict):
+				sig = session.WordingRefusalSignal()
 			}
 			recordMCPAdaptiveSignal(opts, rec, sig, ep)
 		}

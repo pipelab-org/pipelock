@@ -94,8 +94,8 @@ func TestMCPInputWordingOnlyRefusalAddsNoScore(t *testing.T) {
 					if rec.score != 0 {
 						t.Fatalf("score = %.2f, want 0", rec.score)
 					}
-					if !slices.Contains(rec.signals, session.SignalZeroPointEnforcement) {
-						t.Fatalf("refusal must still interrupt the clean streak: signals %v", rec.signals)
+					if slices.Contains(rec.signals, session.SignalZeroPointEnforcement) || !slices.Contains(rec.signals, session.WordingRefusalSignal()) {
+						t.Fatalf("wording refusal must record the no-reset wording signal only: signals %v", rec.signals)
 					}
 				}
 			})
@@ -161,7 +161,7 @@ func TestInputVerdictIsWordingOnly(t *testing.T) {
 			}
 			want := session.SignalBlock
 			if tc.want {
-				want = session.SignalZeroPointEnforcement
+				want = session.WordingRefusalSignal()
 			}
 			if got := preRedactionSignal(tc.v); got != want {
 				t.Fatalf("preRedactionSignal = %v, want %v", got, want)
@@ -262,8 +262,8 @@ func TestMCPA2AWordingOnlyRefusalAddsNoScore(t *testing.T) {
 				if got := slices.Contains(rec.signals, session.SignalBlock); got != tc.wantScore {
 					t.Fatalf("SignalBlock recorded = %v, want %v (signals %v)", got, tc.wantScore, rec.signals)
 				}
-				if !tc.wantScore && !slices.Contains(rec.signals, session.SignalZeroPointEnforcement) {
-					t.Fatalf("refusal must still interrupt the clean streak: signals %v", rec.signals)
+				if !tc.wantScore && (slices.Contains(rec.signals, session.SignalZeroPointEnforcement) || !slices.Contains(rec.signals, session.WordingRefusalSignal())) {
+					t.Fatalf("wording refusal must record the no-reset wording signal only: signals %v", rec.signals)
 				}
 			})
 		}

@@ -168,3 +168,16 @@ func toolTaintFindingKinds(result tools.ToolScanResult, poisoned, acknowledged b
 	}
 	return session.MergeFindingKinds(kinds)
 }
+
+// mcpResponseIsWordingOnly reports a tool result refused only for
+// prompt-injection wording: wording matches, no enforcing inbound DLP, no
+// scan error, and taint findings, if any, that are all wording.
+func mcpResponseIsWordingOnly(verdict jsonrpc.ScanVerdict) bool {
+	if len(verdict.Matches) == 0 || verdict.Error != "" || len(verdict.ToolFindings) > 0 {
+		return false
+	}
+	if len(verdict.DLPMatches) > 0 && !scanner.OnlyInformational(verdict.DLPMatches) {
+		return false
+	}
+	return len(verdict.TaintFindingKinds) == 0 || session.OnlyWordingFindings(ResponseTaintFindingKinds(verdict))
+}

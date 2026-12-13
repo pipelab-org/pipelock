@@ -3858,7 +3858,8 @@ type sessionActivityOptions struct {
 	ObserveOnly bool // caller forwards this configured finding rather than enforcing it
 	// WordingRefusal marks a refusal caused only by prompt-injection wording.
 	// Activity, burst, baseline and event accounting run as for any refusal;
-	// the adaptive signal adds no points (DR-489, DR-490).
+	// the adaptive signal adds no points and leaves recovery alone (DR-489,
+	// DR-490; Josh 2026-12-13).
 	WordingRefusal bool
 }
 
@@ -3999,7 +4000,7 @@ func (p *Proxy) recordSessionActivityWithUserAgent(opts sessionActivityOptions) 
 				sess.SetScopedBlockAll(scope, decide.UpgradeAction("", sess.EffectiveEscalationLevel(scope), &adaptiveCfg) == config.ActionBlock)
 			}
 		} else if !result.Allowed && opts.WordingRefusal {
-			_ = recordScopedAdaptiveSignal(sess, scope, session.SignalZeroPointEnforcement, ep)
+			_ = recordScopedAdaptiveSignal(sess, scope, session.WordingRefusalSignal(), ep)
 		} else if !result.Allowed {
 			// The request stays denied either way. Only the first classified
 			// occurrence of this destination+finding contributes threat score;
@@ -7670,12 +7671,11 @@ func (p *Proxy) filterAndActOnResponseScan(in responseScanContext) (blocked bool
 	if parsedResponseURL, err := url.Parse(firstNonEmptyString(in.responseURL, displayURL)); err == nil {
 		responseScope = adaptiveScopeForHost(parsedResponseURL.Hostname())
 	}
-	// Wording adds no points. If adaptive enforcement upgraded a warning
-	// to a refusal, preserve the zero-point signal that interrupts recovery.
-	recordResponseSignal := func(sig session.SignalType) {
-		if sig != session.SignalZeroPointEnforcement {
-			sig = upstreamWordingSignal()
-		}
+	// Wording adds no points and, refused or not, leaves clean-request
+	// recovery alone, including when adaptive enforcement upgraded a warning
+	// to a refusal.
+	recordResponseSignal := func(_ session.SignalType) {
+		sig := upstreamWordingSignal()
 		if exempt {
 			return
 		}

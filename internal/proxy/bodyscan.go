@@ -707,10 +707,10 @@ func (r BodyScanResult) IsWordingOnly() bool {
 }
 
 // bodyRefusalSignal keeps sig for a body refusal unless wording alone caused
-// it, in which case the refusal stands but scores zero points.
+// it, in which case the refusal stands but neither scores nor resets recovery.
 func bodyRefusalSignal(r BodyScanResult, sig session.SignalType) session.SignalType {
 	if r.IsWordingOnly() {
-		return session.SignalZeroPointEnforcement
+		return session.WordingRefusalSignal()
 	}
 	return sig
 }

@@ -1322,6 +1322,27 @@ func (r ToolScanResult) HasWordingWarning() bool {
 	return false
 }
 
+// IsWordingOnlyRefusal reports a tools/list refused only because phrase rules
+// matched: no drift, no resource limit, no refused credential acknowledgment
+// and no verified finding such as a confusable name collision. Such a refusal
+// still withholds the listing but must not affect session recovery.
+func (r ToolScanResult) IsWordingOnlyRefusal() bool {
+	if !r.IsToolsList || r.Clean || r.ResourceLimit != "" || r.CredentialAckRefused() || len(r.Matches) == 0 {
+		return false
+	}
+	for _, m := range r.Matches {
+		if m.DriftDetected || (len(m.Injection) == 0 && len(m.ToolPoison) == 0) {
+			return false
+		}
+		for _, name := range m.ToolPoison {
+			if !IsPhraseOnlyToolFinding(name) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
 // IsPhraseOnlyToolFinding reports whether a ToolPoison finding name came from
 // matching words or identifier text alone. A phrase-only finding is suspicion:
 // it may be reported, warned or refused for the listing it appears in, but it

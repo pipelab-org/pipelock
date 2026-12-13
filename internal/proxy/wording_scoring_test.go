@@ -99,7 +99,9 @@ func TestFetchUpstreamWordingAddsNoAdaptiveScore(t *testing.T) {
 	}
 }
 
-func TestFetchUpgradedWordingWarningResetsRecoveryWithoutPoints(t *testing.T) {
+// A wording warning that elevation upgrades to a refusal is still refused, but
+// like a plain policy refusal it leaves clean-request recovery alone.
+func TestFetchUpgradedWordingWarningLeavesRecoveryAlone(t *testing.T) {
 	backend := newIPv4Server(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "text/plain")
 		_, _ = fmt.Fprint(w, wordingScoringPayload)
@@ -142,8 +144,8 @@ func TestFetchUpgradedWordingWarningResetsRecoveryWithoutPoints(t *testing.T) {
 	if got := rec.ScopedThreatScore(scope); got != score {
 		t.Fatalf("upgraded wording warning changed score from %v to %v", score, got)
 	}
-	if changed, _, _ := rec.RecordScopedCleanWithRecovery(scope, 0, cleanToDrop, nil); changed {
-		t.Fatal("one clean result after the refusal must not recover the destination")
+	if changed, _, _ := rec.RecordScopedCleanWithRecovery(scope, 0, cleanToDrop, nil); !changed {
+		t.Fatal("the wording refusal reset the recovery streak; one more clean result must recover the destination")
 	}
 }
 
@@ -355,8 +357,10 @@ func TestInterceptWordingWarningRecovery(t *testing.T) {
 				t.Fatalf("warning changed adaptive state: score=%v (was %v), level=%d", got, score, rec.EffectiveEscalationLevel(scope))
 			}
 			recovered, _, _ := rec.RecordScopedCleanWithRecovery(scope, 0, cleanToDrop, nil)
-			if want := tc.action == config.ActionWarn; recovered != want {
-				t.Fatalf("recovered after one clean result = %t, want %t", recovered, want)
+			// Wording refusals, like delivered wording warnings, leave the
+			// recovery streak alone.
+			if !recovered {
+				t.Fatalf("recovered after one clean result = false, want true (action %s)", tc.action)
 			}
 		})
 	}

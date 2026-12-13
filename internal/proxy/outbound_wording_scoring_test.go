@@ -317,3 +317,24 @@ func TestA2ARescanSignal(t *testing.T) {
 		})
 	}
 }
+
+// A body refused only for wording records the no-reset wording signal; any
+// other body evidence keeps the caller's signal.
+func TestBodyRefusalSignal(t *testing.T) {
+	wording := []scanner.ResponseMatch{{PatternName: "Prompt Injection"}}
+	if got := bodyRefusalSignal(BodyScanResult{InjectionMatches: wording}, session.SignalBlock); got != session.WordingRefusalSignal() {
+		t.Fatalf("wording-only body signal = %v, want the wording refusal signal", got)
+	}
+	for name, r := range map[string]BodyScanResult{
+		"secret":         {InjectionMatches: wording, DLPMatches: []scanner.TextDLPMatch{{PatternName: "GitHub Token"}}},
+		"entropy":        {InjectionMatches: wording, EntropyFinding: &ContentEntropyFinding{}},
+		"unscanned":      {InjectionMatches: wording, UnscannedEncoding: true},
+		"scan error":     {InjectionMatches: wording, ScanError: "x"},
+		"no wording":     {},
+		"redaction gate": {InjectionMatches: wording, RedactionBlockReason: "x"},
+	} {
+		if got := bodyRefusalSignal(r, session.SignalBlock); got != session.SignalBlock {
+			t.Fatalf("%s: signal = %v, want SignalBlock", name, got)
+		}
+	}
+}
