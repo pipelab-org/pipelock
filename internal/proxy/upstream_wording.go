@@ -55,18 +55,7 @@ func a2aResponseIsWordingOnly(r mcp.A2AScanResult) bool {
 	return r.IsWordingOnly()
 }
 
-// a2aRescanSignal scores a refusing A2A result found by rescanning a body the
-// generic scan refused for wording only, the way the A2A path scores it.
-// An incomplete or canceled scan keeps the block signal. Otherwise neutral and
-// wording-only results keep the wording signal and a configuration mismatch
-// is a near miss.
-// auditUpgradedWordingBodySignal scores a request-body warning that
-// escalation upgraded to a block while enforce is off. Wording alone leaves
-// recovery alone. This refusal returns before the later A2A scan, and the
-// generic scan does not read A2A structure, so an incomplete or core-floor
-// A2A result keeps the zero-point reset this branch uses for a body that was
-// not wording-only. It does not become a scored block; the enforce path
-// records that score.
+// auditUpgradedBody carries the inputs auditUpgradedWordingBodySignal needs.
 type auditUpgradedBody struct {
 	Ctx            context.Context
 	Config         *config.Config
@@ -79,6 +68,13 @@ type auditUpgradedBody struct {
 	Inspected      []byte
 }
 
+// auditUpgradedWordingBodySignal scores a request-body warning that
+// escalation upgraded to a block while enforce is off. Wording alone leaves
+// recovery alone. This refusal returns before the later A2A scan, and the
+// generic scan does not read A2A structure, so an incomplete or core-floor
+// A2A result keeps the zero-point reset this branch uses for a body that was
+// not wording-only. It does not become a scored block; the enforce path
+// records that score.
 func auditUpgradedWordingBodySignal(in auditUpgradedBody) session.SignalType {
 	base := decide.UpgradedWarningSignal(in.OriginalAction, session.SignalBlock)
 	sig := bodyRefusalSignal(in.Result, base)
@@ -99,6 +95,11 @@ func auditUpgradedWordingBodySignal(in auditUpgradedBody) session.SignalType {
 	return base
 }
 
+// a2aRescanSignal scores a refusing A2A result found by rescanning a body the
+// generic scan refused for wording only, the way the A2A path scores it.
+// An incomplete or canceled scan keeps the block signal. Otherwise neutral and
+// wording-only results keep the wording signal and a configuration mismatch
+// is a near miss.
 func a2aRescanSignal(r mcp.A2AScanResult, wordingSig session.SignalType) session.SignalType {
 	switch {
 	case r.ScanError != "" || r.InspectionIncomplete:
