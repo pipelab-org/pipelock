@@ -130,6 +130,14 @@ func (s *Scanner) scanResponseBodyWithSuppress(ctx context.Context, body []byte,
 		return s.ScanResponseWithSuppress(ctx, "", suppressTarget, suppress)
 	}
 	if s.PromptInjectionMode() == config.ActionAllow {
+		if utf8.Valid(body) {
+			density := normalize.ZalgoDensity(string(body))
+			return ResponseScanResult{
+				Clean:         true,
+				StegoDensity:  density,
+				StegoDetected: density >= normalize.ZalgoSuspiciousThreshold,
+			}
+		}
 		return ResponseScanResult{Clean: true}
 	}
 	key, eligible := s.responseVerdicts.key(body, suppressTarget, suppress)

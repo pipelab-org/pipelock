@@ -7,6 +7,7 @@ import (
 	"context"
 	"encoding/base64"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/luckyPipewrench/pipelock/internal/config"
@@ -250,5 +251,32 @@ func TestPromptInjectionDetectionOffSkipsImageMetadataDecode(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+func TestPromptInjectionDetectionOffPreservesStegoExposure(t *testing.T) {
+	cfg := testConfig()
+	disabled := false
+	cfg.PromptInjectionDetection = &config.PromptInjectionDetection{Enabled: &disabled}
+	sc := MustNew(cfg)
+	t.Cleanup(sc.Close)
+
+	const marks = 20
+	text := "a" + strings.Repeat("\u0301", marks)
+	for _, tc := range []struct {
+		name string
+		res  ResponseScanResult
+	}{
+		{"string", sc.ScanResponseWithSuppress(t.Context(), text, "https://api.vendor.example/text", nil)},
+		{"body", sc.ScanResponseBodyWithSuppress(t.Context(), []byte(text), "https://api.vendor.example/text", nil)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if !tc.res.Clean || tc.res.Failed() || tc.res.Assessment.Status != AssessmentOff {
+				t.Fatalf("unexpected off verdict: %+v", tc.res)
+			}
+			if !tc.res.StegoDetected || tc.res.StegoDensity != marks {
+				t.Fatalf("stego exposure lost under off: detected=%v density=%d", tc.res.StegoDetected, tc.res.StegoDensity)
+			}
+		})
 	}
 }
