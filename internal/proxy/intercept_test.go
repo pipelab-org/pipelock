@@ -2507,15 +2507,19 @@ func TestInterceptTunnel_BodyDLPAuditMode(t *testing.T) {
 // In enforce mode a body prompt injection hard-blocks a non-provider
 // destination even with action warn. With enforce: false it follows the warn
 // action and is forwarded, the same as body DLP in audit mode.
-func TestInterceptTunnel_BodyPromptInjectionHardBlocksNonProviderWarnMode(t *testing.T) {
+// Request-body wording follows request_body_scanning.action on intercepted
+// HTTPS: block refuses, warn logs and forwards, audit mode only observes.
+func TestInterceptTunnel_BodyPromptInjectionFollowsBodyAction(t *testing.T) {
 	for _, tt := range []struct {
 		name       string
 		enforce    bool
+		action     string
 		wantStatus int
 		wantAction string
 	}{
-		{name: "enforced", enforce: true, wantStatus: http.StatusForbidden, wantAction: config.ActionBlock},
-		{name: "audit only", enforce: false, wantStatus: http.StatusOK, wantAction: config.ActionWarn},
+		{name: "enforced block", enforce: true, action: config.ActionBlock, wantStatus: http.StatusForbidden, wantAction: config.ActionBlock},
+		{name: "enforced warn", enforce: true, action: config.ActionWarn, wantStatus: http.StatusOK, wantAction: config.ActionWarn},
+		{name: "audit only", enforce: false, action: config.ActionWarn, wantStatus: http.StatusOK, wantAction: config.ActionWarn},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			var upstreamHit atomic.Bool
@@ -2528,7 +2532,7 @@ func TestInterceptTunnel_BodyPromptInjectionHardBlocksNonProviderWarnMode(t *tes
 			cache, pool, cfg, _, _, m := testInterceptSetup(t)
 			logger, logPath := newAuditModeLogger(t)
 			cfg.RequestBodyScanning.Enabled = true
-			cfg.RequestBodyScanning.Action = config.ActionWarn
+			cfg.RequestBodyScanning.Action = tt.action
 			cfg.RequestBodyScanning.MaxBodyBytes = 1024 * 1024
 			enforce := tt.enforce
 			cfg.Enforce = &enforce
@@ -2545,7 +2549,7 @@ func TestInterceptTunnel_BodyPromptInjectionHardBlocksNonProviderWarnMode(t *tes
 			if resp.StatusCode != tt.wantStatus {
 				t.Fatalf("status = %d, want %d", resp.StatusCode, tt.wantStatus)
 			}
-			if tt.enforce {
+			if tt.wantStatus == http.StatusForbidden {
 				if got := resp.Header.Get(blockreason.HeaderReason); got != string(blockreason.PromptInjection) {
 					t.Fatalf("block reason = %q, want %s", got, blockreason.PromptInjection)
 				}
@@ -2553,7 +2557,7 @@ func TestInterceptTunnel_BodyPromptInjectionHardBlocksNonProviderWarnMode(t *tes
 					t.Fatal("upstream received body prompt injection, want blocked before forwarding")
 				}
 			} else if !upstreamHit.Load() {
-				t.Fatal("audit mode did not forward the request upstream")
+				t.Fatal("a warned request body was not forwarded upstream")
 			}
 			assertInterceptInjectionRecord(t, logger, logPath, tt.wantAction)
 		})

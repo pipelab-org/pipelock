@@ -430,12 +430,16 @@ func contentTypeMatchesAny(mediaType string, allowed []string) bool {
 	return false
 }
 
-// shouldHardBlockBodyPromptInjection forces a block for an outbound injection
-// finding unless its destination is in request_body_scanning.trusted_hosts.
-// Trusted destinations retain request scanning and the configured action.
-// Response-scanning exemptions do not affect this request-side decision.
-// Like the critical-DLP floor, it applies only in enforcement mode: with
-// enforce: false the finding follows the caller's ordinary request policy.
+// shouldHardBlockBodyPromptInjection reports whether an outbound
+// prompt-injection wording finding blocks the request. Wording follows
+// request_body_scanning.action in the caller's config snapshot. A phrase match
+// proves which words an agent sent, not that it is under attack, so unlike
+// verified critical DLP it never outranks an operator's warn. Under block, a
+// destination in request_body_scanning.trusted_hosts is still blocked by the
+// ordinary action rather than escalated here. Response-scanning exemptions do
+// not affect this request-side decision. It applies only in enforcement mode:
+// with enforce: false the finding follows the caller's ordinary request
+// policy. A nil config fails closed.
 func shouldHardBlockBodyPromptInjection(result BodyScanResult, hostname string, cfg *config.Config) bool {
 	if len(result.InjectionMatches) == 0 {
 		return false
@@ -452,7 +456,9 @@ func shouldHardBlockBodyPromptInjection(result BodyScanResult, hostname string, 
 	if isRequestBodyTrustedHost(hostname, cfg.RequestBodyScanning.TrustedHosts) {
 		return false
 	}
-	return true
+	// result.Action carries only DLP, entropy, address and unread-file
+	// findings; wording never feeds it, so read the configured action here.
+	return cfg.RequestBodyScanning.Action == config.ActionBlock
 }
 
 // shouldHardBlockCriticalDLP returns true for enforced critical credential

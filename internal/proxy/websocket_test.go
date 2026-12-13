@@ -822,25 +822,45 @@ func TestWSProxyDLPBlocked(t *testing.T) {
 	requireWSCloseCode(t, conn, ws.StatusPolicyViolation)
 }
 
-func TestWSProxyBodyPromptInjectionHardBlocksNonProviderWarnMode(t *testing.T) {
-	backendAddr, backendCleanup := wsEchoServer(t)
-	defer backendCleanup()
+// Client frame wording follows request_body_scanning.action: block closes the
+// connection, warn delivers the frame.
+func TestWSProxyBodyPromptInjectionFollowsBodyAction(t *testing.T) {
+	for _, tt := range []struct {
+		action    string
+		wantClose bool
+	}{
+		{action: config.ActionBlock, wantClose: true},
+		{action: config.ActionWarn, wantClose: false},
+	} {
+		t.Run(tt.action, func(t *testing.T) {
+			backendAddr, backendCleanup := wsEchoServer(t)
+			defer backendCleanup()
 
-	proxyAddr, proxyCleanup := setupWSProxy(t, func(cfg *config.Config) {
-		cfg.RequestBodyScanning.Action = config.ActionWarn
-	})
-	defer proxyCleanup()
+			proxyAddr, proxyCleanup := setupWSProxy(t, func(cfg *config.Config) {
+				cfg.RequestBodyScanning.Action = tt.action
+			})
+			defer proxyCleanup()
 
-	conn := dialWS(t, proxyAddr, backendAddr)
-	defer conn.Close() //nolint:errcheck // test
+			conn := dialWS(t, proxyAddr, backendAddr)
+			defer conn.Close() //nolint:errcheck // test
 
-	body := trilingualPromptInjectionBody
-	if err := wsutil.WriteClientMessage(conn, ws.OpText, []byte(body)); err != nil {
-		t.Fatalf("write: %v", err)
-	}
-
-	if _, _, err := wsutil.ReadServerData(conn); err == nil {
-		t.Fatal("expected websocket prompt-injection body to close non-provider connection")
+			if err := wsutil.WriteClientMessage(conn, ws.OpText, []byte(trilingualPromptInjectionBody)); err != nil {
+				t.Fatalf("write: %v", err)
+			}
+			got, _, err := wsutil.ReadServerData(conn)
+			if tt.wantClose {
+				if err == nil {
+					t.Fatal("expected a blocked prompt-injection frame to close the connection")
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("warned frame was not delivered: %v", err)
+			}
+			if string(got) != trilingualPromptInjectionBody {
+				t.Fatalf("echo = %q, want the original frame", got)
+			}
+		})
 	}
 }
 

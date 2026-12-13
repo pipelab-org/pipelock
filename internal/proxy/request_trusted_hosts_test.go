@@ -35,6 +35,7 @@ func redactedCriticalDLPResult() BodyScanResult {
 func TestRequestHardBlocks_IgnoreResponseExemptDomains(t *testing.T) {
 	cfg := requestTrustedHostsTestConfig()
 	cfg.ResponseScanning.ExemptDomains = []string{trustedHostsTestDestination}
+	cfg.RequestBodyScanning.Action = config.ActionBlock
 
 	injection := BodyScanResult{InjectionMatches: []scanner.ResponseMatch{{PatternName: "instruction"}}}
 	if !shouldHardBlockBodyPromptInjection(injection, trustedHostsTestDestination, cfg) {
@@ -51,6 +52,7 @@ func TestRequestHardBlocks_HonorTrustedHosts(t *testing.T) {
 	for _, entry := range []string{trustedHostsTestDestination, "*.vendor.example", "API.Vendor.Example"} {
 		t.Run(entry, func(t *testing.T) {
 			cfg := requestTrustedHostsTestConfig()
+			cfg.RequestBodyScanning.Action = config.ActionBlock
 			cfg.RequestBodyScanning.TrustedHosts = []string{entry}
 
 			injection := BodyScanResult{InjectionMatches: []scanner.ResponseMatch{{PatternName: "instruction"}}}
@@ -68,6 +70,7 @@ func TestRequestHardBlocks_HonorTrustedHosts(t *testing.T) {
 // and a redacted result that is not fully redacted keeps the hard block.
 func TestRequestHardBlocks_TrustedHostsStayNarrow(t *testing.T) {
 	cfg := requestTrustedHostsTestConfig()
+	cfg.RequestBodyScanning.Action = config.ActionBlock
 	cfg.RequestBodyScanning.TrustedHosts = []string{trustedHostsTestDestination}
 
 	injection := BodyScanResult{InjectionMatches: []scanner.ResponseMatch{{PatternName: "instruction"}}}

@@ -45,6 +45,7 @@ func TestShouldHardBlockBodyPromptInjection_EnforceStates(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			cfg := requestTrustedHostsTestConfig()
+			cfg.RequestBodyScanning.Action = config.ActionBlock
 			cfg.Enforce = tt.enforce
 			cfg.RequestBodyScanning.TrustedHosts = tt.trusted
 			if got := shouldHardBlockBodyPromptInjection(injection, trustedHostsTestDestination, cfg); got != tt.want {
@@ -57,6 +58,7 @@ func TestShouldHardBlockBodyPromptInjection_EnforceStates(t *testing.T) {
 		t.Fatal("nil config must fail closed")
 	}
 	cfg := requestTrustedHostsTestConfig()
+	cfg.RequestBodyScanning.Action = config.ActionBlock
 	cfg.Enforce = &enabled
 	if shouldHardBlockBodyPromptInjection(BodyScanResult{}, trustedHostsTestDestination, cfg) {
 		t.Fatal("a body with no injection finding must not hard block")
@@ -244,17 +246,21 @@ func assertOneInjectionEvent(t *testing.T, logger *audit.Logger, path, wantActio
 // With enforce: false and action: warn, a body injection is logged as a
 // warning and the request is forwarded. With enforcement on, the same request
 // is still blocked even though action is warn.
+// Request-body wording follows request_body_scanning.action: block refuses,
+// warn logs and forwards, and audit mode only observes.
 func TestForwardProxy_BodyPromptInjection_FollowsEnforce(t *testing.T) {
 	enabled, disabled := true, false
 	tests := []struct {
 		name       string
 		enforce    *bool
+		action     string
 		wantStatus int
 		wantHit    bool
 		wantAction string
 	}{
-		{name: "audit only", enforce: &disabled, wantStatus: http.StatusOK, wantHit: true, wantAction: config.ActionWarn},
-		{name: "enforced", enforce: &enabled, wantStatus: http.StatusForbidden, wantHit: false, wantAction: config.ActionBlock},
+		{name: "audit only", enforce: &disabled, action: config.ActionWarn, wantStatus: http.StatusOK, wantHit: true, wantAction: config.ActionWarn},
+		{name: "enforced block", enforce: &enabled, action: config.ActionBlock, wantStatus: http.StatusForbidden, wantHit: false, wantAction: config.ActionBlock},
+		{name: "enforced warn", enforce: &enabled, action: config.ActionWarn, wantStatus: http.StatusOK, wantHit: true, wantAction: config.ActionWarn},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -270,7 +276,7 @@ func TestForwardProxy_BodyPromptInjection_FollowsEnforce(t *testing.T) {
 			proxyAddr, _, cleanup := setupForwardProxyWithLogger(t, logger, func(cfg *config.Config) {
 				cfg.Enforce = tt.enforce
 				cfg.RequestBodyScanning.Enabled = true
-				cfg.RequestBodyScanning.Action = config.ActionWarn
+				cfg.RequestBodyScanning.Action = tt.action
 				cfg.RequestBodyScanning.MaxBodyBytes = 1024 * 1024
 			})
 			defer cleanup()
@@ -309,26 +315,28 @@ func TestForwardProxy_BodyPromptInjection_FollowsEnforce(t *testing.T) {
 }
 
 // The reverse proxy follows the same rule: audit mode logs a warning and
-// forwards, enforcement blocks even with action warn. An empty action cannot
+// forwards, enforcement follows the configured action. An empty action cannot
 // reach this path because config normalization defaults it to warn.
 func TestReverseProxy_BodyPromptInjection_FollowsEnforce(t *testing.T) {
 	enabled, disabled := true, false
 	tests := []struct {
 		name       string
 		enforce    *bool
+		action     string
 		wantStatus int
 		wantHits   int32
 		wantAction string
 	}{
-		{name: "audit only", enforce: &disabled, wantStatus: http.StatusOK, wantHits: 1, wantAction: config.ActionWarn},
-		{name: "enforced", enforce: &enabled, wantStatus: http.StatusForbidden, wantHits: 0, wantAction: config.ActionBlock},
+		{name: "audit only", enforce: &disabled, action: config.ActionWarn, wantStatus: http.StatusOK, wantHits: 1, wantAction: config.ActionWarn},
+		{name: "enforced block", enforce: &enabled, action: config.ActionBlock, wantStatus: http.StatusForbidden, wantHits: 0, wantAction: config.ActionBlock},
+		{name: "enforced warn", enforce: &enabled, action: config.ActionWarn, wantStatus: http.StatusOK, wantHits: 1, wantAction: config.ActionWarn},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			var hits atomic.Int32
 			cfg := reverseTestConfig()
 			cfg.Enforce = tt.enforce
-			cfg.RequestBodyScanning.Action = config.ActionWarn
+			cfg.RequestBodyScanning.Action = tt.action
 			logger, logPath := newAuditModeLogger(t)
 			proxy := reverseShieldConfiguredServer(t, cfg, func(w http.ResponseWriter, _ *http.Request) {
 				hits.Add(1)
