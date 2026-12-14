@@ -1770,7 +1770,7 @@
     "internal/proxy/websocket.go/(*wsRelay).emitReceipt/emitReceipt/d380649ace4a993f": "Carries the effect boundary and decision context selected by its caller.",
     "internal/proxy/websocket.go/(*Proxy).handleWebSocket/emitReceiptWithEmitter/14d873cb5b97b06b": "Copies the transport decision's evidence options. The calling decision determines the boundary.",
     "internal/proxy/websocket.go/(*wsRelay).recordCredentialAudienceAllows/recordCredentialAudienceAllow/fbdc2d28a303d963": "Carries the effect boundary and decision context selected by its caller.",
-    "internal/proxy/websocket.go/(*wsRelay).emitFrameReceipt/emitReceipt/8454d06cc382541c": "Carries the frame decision and selected receipt reservation. The caller binds the send or delivery effect.",
+    "internal/proxy/websocket.go/(*wsRelay).emitFrameReceipt/emitReceipt/8503cc9b638e37c3": "Carries the frame decision and selected receipt reservation. The caller binds the send or delivery effect.",
     "internal/proxy/websocket_cross_message.go/(*wsRelay).blockCrossMessageIncomplete/emitReceipt/5ada59890df360bc": "Carries the effect boundary and decision context selected by its caller.",
     "internal/proxy/websocket_cross_message.go/(*wsRelay).closeUpstreamCrossMessage/emitReceipt/a406415de941f75d": "Carries the effect boundary and decision context selected by its caller.",
     "internal/receipt/content.go/(*Emitter).contentRecord/ActionRecord/edb9fc99565e7748": "Carries the producer's selected decision and attribution to the v1 or v2 writer.",

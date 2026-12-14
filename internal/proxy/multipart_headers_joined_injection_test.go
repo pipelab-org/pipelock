@@ -33,7 +33,7 @@ func TestMultipartHeaderJoinedFieldInjection(t *testing.T) {
 	}
 	for _, surface := range []string{"forward", "intercept", "reverse"} {
 		t.Run(surface, func(t *testing.T) {
-			status, hits, _, message, _ := exerciseUpload(t, surface, uploadPolicy{config.ActionWarn, false}, multipartHeaderType, body)
+			status, hits, _, message, _ := exerciseUpload(t, surface, uploadPolicy{config.ActionBlock, false}, multipartHeaderType, body)
 			if status != http.StatusForbidden || hits != 0 {
 				t.Fatalf("split instruction forwarded: status=%d hits=%d body=%s", status, hits, message)
 			}

@@ -1600,7 +1600,7 @@ type RequestBodyScanning struct {
 	ContentEntropyExclusions  []EntropyHostExclusion            `yaml:"content_entropy_exclusions"`  // host patterns (string, or mapping with expires) exempt from per-message content entropy only
 	ContentEntropyWarnRoutes  []RequestBodyEntropyWarnRoute     `yaml:"content_entropy_warn_routes"` // exact-path or path-prefix HTTPS routes where entropy findings warn; all other scanners remain enforced
 	SigV4CredentialRoutes     []RequestBodySigV4CredentialRoute `yaml:"sigv4_credential_routes"`     // exact HTTPS body routes allowed to carry structurally valid presigned URLs
-	TrustedHosts              []string                          `yaml:"trusted_hosts"`               // destinations where request-body injection findings and fully redacted critical DLP follow the configured action instead of hard blocking; scanning still runs
+	TrustedHosts              []string                          `yaml:"trusted_hosts"`               // destinations where fully redacted critical DLP follows the configured action instead of hard blocking; scanning still runs and wording follows request_body_scanning.action on every destination
 }
 
 // RequestBodyEntropyWarnRoute is a narrow, expiring operator exception for
