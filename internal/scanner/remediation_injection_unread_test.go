@@ -15,7 +15,7 @@ func TestInjectionAndUnreadGuidance(t *testing.T) {
 	got, ok := GuidanceForResult(AuditBodyPromptInjection, reason)
 	if !ok || !strings.HasPrefix(got.AgentReason, promptInjectionAgentReason) || !strings.Contains(got.AgentReason, "could not be fully read") ||
 		strings.Contains(got.AgentReason, "secret") || strings.Contains(got.OperatorKnob, "suppress:") ||
-		!strings.Contains(got.OperatorKnob, "trusted_hosts") || !strings.Contains(got.OperatorKnob, "request_body_scanning.action") {
+		strings.Contains(got.OperatorKnob, "trusted_hosts") || !strings.Contains(got.OperatorKnob, "prompt_injection_detection") || !strings.Contains(got.OperatorKnob, "request_body_scanning.action") {
 		t.Fatalf("guidance = %+v ok=%t", got, ok)
 	}
 	agent, ok := FindingAndUnreadAgentReason(reason)

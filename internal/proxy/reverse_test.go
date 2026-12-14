@@ -1255,29 +1255,43 @@ func TestReverseProxy_DLPWarnMode(t *testing.T) {
 	}
 }
 
-func TestReverseProxy_BodyPromptInjectionHardBlocksNonProviderWarnMode(t *testing.T) {
-	cfg := reverseTestConfig()
-	cfg.RequestBodyScanning.Action = config.ActionWarn
+// Request-body wording follows request_body_scanning.action on the reverse
+// proxy: block refuses before forwarding, warn forwards.
+func TestReverseProxy_BodyPromptInjectionFollowsBodyAction(t *testing.T) {
+	for _, tt := range []struct {
+		action     string
+		wantStatus int
+		wantHit    bool
+	}{
+		{action: config.ActionBlock, wantStatus: http.StatusForbidden, wantHit: false},
+		{action: config.ActionWarn, wantStatus: http.StatusOK, wantHit: true},
+	} {
+		t.Run(tt.action, func(t *testing.T) {
+			cfg := reverseTestConfig()
+			cfg.RequestBodyScanning.Action = tt.action
 
-	var upstreamHit atomic.Bool
-	upstream := func(w http.ResponseWriter, _ *http.Request) {
-		upstreamHit.Store(true)
-		w.WriteHeader(http.StatusOK)
-	}
-	proxy := reverseTestSetup(t, cfg, upstream)
+			var upstreamHit atomic.Bool
+			upstream := func(w http.ResponseWriter, _ *http.Request) {
+				upstreamHit.Store(true)
+				w.WriteHeader(http.StatusOK)
+			}
+			proxy := reverseTestSetup(t, cfg, upstream)
 
-	body := trilingualPromptInjectionBody
-	resp := testPost(t, proxy.URL+"/api/send", "application/json", body)
-	defer func() { _ = resp.Body.Close() }()
+			resp := testPost(t, proxy.URL+"/api/send", "application/json", trilingualPromptInjectionBody)
+			defer func() { _ = resp.Body.Close() }()
 
-	if resp.StatusCode != http.StatusForbidden {
-		t.Fatalf("status = %d, want 403 (body prompt injection should hard block non-provider reverse upstream)", resp.StatusCode)
-	}
-	if got := resp.Header.Get(blockreason.HeaderReason); got != string(blockreason.PromptInjection) {
-		t.Fatalf("block reason = %q, want %s", got, blockreason.PromptInjection)
-	}
-	if upstreamHit.Load() {
-		t.Fatal("upstream received body prompt injection, want blocked before forwarding")
+			if resp.StatusCode != tt.wantStatus {
+				t.Fatalf("status = %d, want %d", resp.StatusCode, tt.wantStatus)
+			}
+			if tt.wantStatus == http.StatusForbidden {
+				if got := resp.Header.Get(blockreason.HeaderReason); got != string(blockreason.PromptInjection) {
+					t.Fatalf("block reason = %q, want %s", got, blockreason.PromptInjection)
+				}
+			}
+			if upstreamHit.Load() != tt.wantHit {
+				t.Fatalf("upstream hit = %v, want %v", upstreamHit.Load(), tt.wantHit)
+			}
+		})
 	}
 }
 

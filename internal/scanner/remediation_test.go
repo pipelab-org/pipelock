@@ -592,14 +592,19 @@ func TestA2ASSEStreamRemediationFollowsFinding(t *testing.T) {
 func TestRemediationHintsDoNotRecommendInertKnobs(t *testing.T) {
 	t.Run("request body prompt injection omits response exemptions", func(t *testing.T) {
 		hint := OperatorHintForResult(AuditBodyPromptInjection, "request body contains prompt injection")
-		if !strings.Contains(hint, "request_body_scanning.trusted_hosts") {
-			t.Fatalf("request-body prompt-injection hint = %q, want trusted-host control", hint)
+		// Wording follows request_body_scanning.action, so trusted_hosts no
+		// longer changes the outcome and must not be recommended.
+		if !strings.Contains(hint, "request_body_scanning.action") || !strings.Contains(hint, "prompt_injection_detection") {
+			t.Fatalf("request-body prompt-injection hint = %q, want the body action and wording controls", hint)
+		}
+		if strings.Contains(hint, "trusted_hosts") {
+			t.Fatalf("request-body prompt-injection hint = %q, recommends trusted_hosts, which no longer changes a wording decision", hint)
 		}
 		if strings.Contains(hint, "response_scanning.exempt_domains") {
 			t.Fatalf("request-body prompt-injection hint = %q, recommends an unconsulted response exemption", hint)
 		}
-		if !strings.Contains(hint, "configured action") || !strings.Contains(hint, "`block` action") {
-			t.Fatalf("request-body prompt-injection hint = %q, must preserve the configured action", hint)
+		if !strings.Contains(hint, "`warn` logs and forwards, `block` refuses") {
+			t.Fatalf("request-body prompt-injection hint = %q, must state what each configured action does", hint)
 		}
 	})
 

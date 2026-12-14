@@ -152,9 +152,8 @@ func isResponseScanExempt(hostname string, exemptDomains []string) bool {
 
 // isRequestBodyTrustedHost checks if a destination matches the
 // request_body_scanning.trusted_hosts list. Trusted destinations keep every
-// request-side scan; only the hard-block escalations for injection-shaped
-// request text and for fully redacted critical DLP fall back to the configured
-// action there.
+// request-side scan; only the hard-block escalation for fully redacted
+// critical DLP falls back to the configured action there.
 func isRequestBodyTrustedHost(hostname string, trustedHosts []string) bool {
 	return isDomainExempt(hostname, trustedHosts)
 }
@@ -430,13 +429,16 @@ func contentTypeMatchesAny(mediaType string, allowed []string) bool {
 	return false
 }
 
-// shouldHardBlockBodyPromptInjection forces a block for an outbound injection
-// finding unless its destination is in request_body_scanning.trusted_hosts.
-// Trusted destinations retain request scanning and the configured action.
-// Response-scanning exemptions do not affect this request-side decision.
-// Like the critical-DLP floor, it applies only in enforcement mode: with
-// enforce: false the finding follows the caller's ordinary request policy.
-func shouldHardBlockBodyPromptInjection(result BodyScanResult, hostname string, cfg *config.Config) bool {
+// shouldHardBlockBodyPromptInjection reports whether an outbound
+// prompt-injection wording finding blocks the request. Wording follows
+// request_body_scanning.action in the caller's config snapshot on every
+// destination (request_body_scanning.trusted_hosts and response_scanning
+// exemptions do not relax it). A phrase match proves which words an agent
+// sent, not that it is under attack, so unlike verified critical DLP it never
+// outranks an operator's warn. It applies only in enforcement mode: with
+// enforce: false the finding follows the caller's ordinary request policy. A
+// nil config fails closed.
+func shouldHardBlockBodyPromptInjection(result BodyScanResult, _ string, cfg *config.Config) bool {
 	if len(result.InjectionMatches) == 0 {
 		return false
 	}
@@ -446,13 +448,9 @@ func shouldHardBlockBodyPromptInjection(result BodyScanResult, hostname string, 
 	if !cfg.EnforceEnabled() {
 		return false
 	}
-	// Request-side trust is its own list. The response_scanning exemptions
-	// describe inbound trust and are documented as never loosening outbound
-	// controls, so they must not be consulted here.
-	if isRequestBodyTrustedHost(hostname, cfg.RequestBodyScanning.TrustedHosts) {
-		return false
-	}
-	return true
+	// result.Action carries only DLP, entropy, address and unread-file
+	// findings; wording never feeds it, so read the configured action here.
+	return cfg.RequestBodyScanning.Action == config.ActionBlock
 }
 
 // shouldHardBlockCriticalDLP returns true for enforced critical credential

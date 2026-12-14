@@ -48,7 +48,7 @@ func TestWebSocketOutboundWordingRefusalAddsNoScore(t *testing.T) {
 			defer backendCleanup()
 			proxyAddr, p, cleanup := setupWSProxyDefaultWithProxy(t, func(cfg *config.Config) {
 				cfg.RequestBodyScanning.Enabled = true
-				cfg.RequestBodyScanning.Action = config.ActionWarn
+				cfg.RequestBodyScanning.Action = config.ActionBlock
 				cfg.AdaptiveEnforcement.Enabled = true
 				cfg.AdaptiveEnforcement.EscalationThreshold = 100
 			})
