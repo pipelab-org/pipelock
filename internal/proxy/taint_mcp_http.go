@@ -375,7 +375,30 @@ func hasEmptyOrAbsentMCPParams(raw json.RawMessage) bool {
 	if err := json.Unmarshal(trimmed, &obj); err != nil || obj == nil {
 		return false
 	}
-	return len(obj) == 0
+	for k, v := range obj {
+		if k != "_meta" || !isEmptyMCPMeta(v) {
+			return false
+		}
+	}
+	return true
+}
+
+// isEmptyMCPMeta reports whether raw is a JSON object with no members. MCP
+// reserves params._meta for protocol metadata, and the official Python SDK
+// sends an empty one on every request (for example tools/list with
+// {"_meta":{}}). An empty object carries no data, so it cannot widen a read
+// or transport classification. A non-empty _meta, or any other JSON type,
+// still fails closed to publish.
+func isEmptyMCPMeta(raw json.RawMessage) bool {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || trimmed[0] != '{' {
+		return false
+	}
+	var meta map[string]json.RawMessage
+	if err := json.Unmarshal(trimmed, &meta); err != nil || meta == nil {
+		return false
+	}
+	return len(meta) == 0
 }
 
 func hasCursorOnlyMCPParams(raw json.RawMessage) bool {
@@ -388,6 +411,12 @@ func hasCursorOnlyMCPParams(raw json.RawMessage) bool {
 		return false
 	}
 	for k, v := range obj {
+		if k == "_meta" {
+			if !isEmptyMCPMeta(v) {
+				return false
+			}
+			continue
+		}
 		if k != "cursor" {
 			return false
 		}

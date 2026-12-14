@@ -112,6 +112,11 @@ func TestEvaluateHTTPRequestTaintMCPHTTPEndpoints(t *testing.T) {
 			{"ping", `{"jsonrpc":"2.0","id":2,"method":"ping"}`, session.ActionClassTransport},
 			{"tools/list", `{"jsonrpc":"2.0","id":3,"method":"tools/list"}`, session.ActionClassRead},
 			{"tools/list paginated", `{"jsonrpc":"2.0","id":3,"method":"tools/list","params":{"cursor":"page-2"}}`, session.ActionClassRead},
+			// The official Python MCP SDK sends an empty _meta object on every request.
+			{"tools/list with empty _meta", `{"jsonrpc":"2.0","id":3,"method":"tools/list","params":{"_meta":{}}}`, session.ActionClassRead},
+			{"tools/list paginated with empty _meta", `{"jsonrpc":"2.0","id":3,"method":"tools/list","params":{"cursor":"page-2","_meta":{}}}`, session.ActionClassRead},
+			{"ping with empty _meta", `{"jsonrpc":"2.0","id":2,"method":"ping","params":{"_meta":{}}}`, session.ActionClassTransport},
+			{"notifications/initialized with empty _meta", `{"jsonrpc":"2.0","method":"notifications/initialized","params":{"_meta":{ }}}`, session.ActionClassTransport},
 			{"resources/list", `{"jsonrpc":"2.0","id":4,"method":"resources/list"}`, session.ActionClassRead},
 			{"resources/templates/list", `{"jsonrpc":"2.0","id":5,"method":"resources/templates/list"}`, session.ActionClassRead},
 			{"prompts/list", `{"jsonrpc":"2.0","id":6,"method":"prompts/list"}`, session.ActionClassRead},
@@ -373,6 +378,55 @@ func TestEvaluateHTTPRequestTaintMCPHTTPEndpoints(t *testing.T) {
 				name: "tools/list with non-cursor params",
 				mutate: func() (*http.Request, []byte, bool) {
 					b := `{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{"cursor":"p2","extra":"leak"}}`
+					return newMCPHTTPTestRequest(t, endpoint, b), []byte(b), false
+				},
+			},
+			{
+				name: "tools/list with non-empty _meta",
+				mutate: func() (*http.Request, []byte, bool) {
+					b := `{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{"_meta":{"leak":"data"}}}`
+					return newMCPHTTPTestRequest(t, endpoint, b), []byte(b), false
+				},
+			},
+			{
+				name: "tools/list with null _meta",
+				mutate: func() (*http.Request, []byte, bool) {
+					b := `{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{"_meta":null}}`
+					return newMCPHTTPTestRequest(t, endpoint, b), []byte(b), false
+				},
+			},
+			{
+				name: "tools/list with array _meta",
+				mutate: func() (*http.Request, []byte, bool) {
+					b := `{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{"_meta":[]}}`
+					return newMCPHTTPTestRequest(t, endpoint, b), []byte(b), false
+				},
+			},
+			{
+				name: "tools/list with string _meta",
+				mutate: func() (*http.Request, []byte, bool) {
+					b := `{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{"_meta":"data"}}`
+					return newMCPHTTPTestRequest(t, endpoint, b), []byte(b), false
+				},
+			},
+			{
+				name: "tools/list with empty _meta and extra param",
+				mutate: func() (*http.Request, []byte, bool) {
+					b := `{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{"_meta":{},"extra":"leak"}}`
+					return newMCPHTTPTestRequest(t, endpoint, b), []byte(b), false
+				},
+			},
+			{
+				name: "ping with non-empty _meta",
+				mutate: func() (*http.Request, []byte, bool) {
+					b := `{"jsonrpc":"2.0","id":1,"method":"ping","params":{"_meta":{"leak":"data"}}}`
+					return newMCPHTTPTestRequest(t, endpoint, b), []byte(b), false
+				},
+			},
+			{
+				name: "notifications/initialized with nested _meta",
+				mutate: func() (*http.Request, []byte, bool) {
+					b := `{"jsonrpc":"2.0","method":"notifications/initialized","params":{"_meta":{"a":{}}}}`
 					return newMCPHTTPTestRequest(t, endpoint, b), []byte(b), false
 				},
 			},

@@ -41,6 +41,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- MCP discovery and lifecycle requests sent by the official Python SDK now keep their `read` or `transport` taint classification on configured `taint.mcp_http_endpoints`. The SDK sends an empty `params._meta` object on every request, which made `tools/list` fall back to `publish` and be refused after untrusted exposure. Only an empty `_meta` object is accepted; a non-empty or non-object `_meta` still fails closed to `publish`.
 - Fixed false-positive path entropy blocks for ordinary URL addressing syntax, including Microsoft Graph uploads. ([#2340](https://github.com/pipelab-org/pipelock/pull/2340))
 - Google OAuth access tokens in Bearer Authorization headers no longer trigger DLP findings on the compiled Google coding-client API, telemetry, and user-info routes; other destinations and query/body copies remain scanned.
 
