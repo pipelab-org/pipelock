@@ -324,6 +324,7 @@ func isLowConfidenceInboundAWSAccessID(ctx inboundAWSAccessIDContext, match Text
 
 // TextDLPMatch describes a single DLP pattern match in arbitrary text.
 type TextDLPMatch struct {
+	partialPattern    bool // Strict substring of the actual matching view, including after decoding.
 	keywordGated      bool
 	genericCard       bool
 	cardPrefixRetry   bool
@@ -1758,6 +1759,7 @@ func (s *Scanner) matchDLPPatternsLoweredWithDecodes(text, encoding, proseSource
 				credentialAudienceCarrierMask:       p.credentialAudienceCarrierMask,
 				credentialAudienceGitHosts:          p.credentialAudienceGitHosts,
 				credentialAudienceRegistryHosts:     p.credentialAudienceRegistryHosts,
+				partialPattern:                      start != 0 || end != len(matchText),
 				valueIdentity:                       sha256.Sum256([]byte(matchText[start:end])),
 				hasValueIdentity:                    true,
 				span:                                newMatchSpan(start, end, dlpViewLabel(encoding), p.name, p.bundle, p.bundleVersion),
@@ -1821,6 +1823,7 @@ func (s *Scanner) matchDLPPatternsInWhitespaceView(text, proseSource string, off
 				credentialAudienceCarrierMask:       p.credentialAudienceCarrierMask,
 				credentialAudienceGitHosts:          p.credentialAudienceGitHosts,
 				credentialAudienceRegistryHosts:     p.credentialAudienceRegistryHosts,
+				partialPattern:                      start != 0 || end != len(text),
 				valueIdentity:                       sha256.Sum256([]byte(text[start:end])),
 				hasValueIdentity:                    true,
 				span:                                newMatchSpan(start, end, dlpViewLabel("whitespace"), p.name, p.bundle, p.bundleVersion),
@@ -2239,6 +2242,8 @@ func deduplicateMatches(matches []TextDLPMatch) []TextDLPMatch {
 			if !result[i].IsInformational() && m.IsInformational() {
 				continue
 			}
+			// A whole match in any view wins over a partial match.
+			result[i].partialPattern = result[i].partialPattern && m.partialPattern
 			if !slices.Equal(result[i].credentialAudienceHosts, m.credentialAudienceHosts) ||
 				result[i].credentialAudienceAuthorizationOnly != m.credentialAudienceAuthorizationOnly ||
 				result[i].credentialAudienceCarrierMask != m.credentialAudienceCarrierMask ||

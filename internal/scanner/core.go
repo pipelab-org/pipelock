@@ -522,6 +522,7 @@ func (s *Scanner) scanCoreDLPWithPositions(text, cleaned string, decodes *decodi
 				credentialAudienceGitHosts:          p.credentialAudienceGitHosts,
 				credentialAudienceRegistryHosts:     p.credentialAudienceRegistryHosts,
 				span:                                newMatchSpan(start, end, ViewDLPNormalized, p.name, "", ""),
+				partialPattern:                      start != 0 || end != len(cleaned),
 				valueIdentity:                       sha256.Sum256([]byte(cleaned[start:end])),
 				hasValueIdentity:                    true,
 			})
@@ -618,6 +619,7 @@ func (s *Scanner) matchCoreDLPPatternsLowered(text, encoding string, lowered *dl
 				credentialAudienceGitHosts:          p.credentialAudienceGitHosts,
 				credentialAudienceRegistryHosts:     p.credentialAudienceRegistryHosts,
 				span:                                newMatchSpan(start, end, dlpViewLabel(encoding), p.name, "", ""),
+				partialPattern:                      start != 0 || end != len(text),
 				valueIdentity:                       sha256.Sum256([]byte(text[start:end])),
 				hasValueIdentity:                    true,
 			})
@@ -651,6 +653,7 @@ func (s *Scanner) matchCoreDLPPositionedJoin(compacted, source string, offsets [
 				credentialAudienceGitHosts:          p.credentialAudienceGitHosts,
 				credentialAudienceRegistryHosts:     p.credentialAudienceRegistryHosts,
 				span:                                newMatchSpan(start, end, dlpViewLabel("whitespace"), p.name, "", ""),
+				partialPattern:                      start != 0 || end != len(compacted),
 				valueIdentity:                       sha256.Sum256([]byte(compacted[start:end])),
 				hasValueIdentity:                    true,
 			})
