@@ -571,8 +571,25 @@ type uniformByteGlueRun struct {
 	start, end int
 }
 
+var asciiUniformByteGlue = func() [utf8.RuneSelf]bool {
+	var t [utf8.RuneSelf]bool
+	t['_'] = true
+	t['.'] = true
+	t['-'] = true
+	for b := 'A'; b <= 'Z'; b++ {
+		t[b] = true
+	}
+	for b := 'a'; b <= 'z'; b++ {
+		t[b] = true
+	}
+	return t
+}()
+
 func isUniformByteGlueRune(r rune) bool {
-	return r == '_' || r == '.' || r == '-' || unicode.IsLetter(r)
+	if r < utf8.RuneSelf {
+		return r >= 0 && asciiUniformByteGlue[r]
+	}
+	return unicode.IsLetter(r)
 }
 
 func hasUniformByteGlueRun(s string) bool {
@@ -626,6 +643,17 @@ func uniformByteGlueRuns(s string) []uniformByteGlueRun {
 			i++
 			continue
 		}
+		j := i + 1
+		for j < len(s) && s[j] >= '0' && s[j] <= '9' {
+			j++
+		}
+		if j >= len(s) {
+			break
+		}
+		if s[j] < utf8.RuneSelf && (!asciiUniformByteGlue[s[j]] || j+1 >= len(s) || s[j+1] < '0' || s[j+1] > '9') {
+			i = j + 1
+			continue
+		}
 		text, _, next, ok := parseUniformByteGlueRun(s, i, false)
 		if next <= i {
 			i++
@@ -677,7 +705,8 @@ func decodeUniformByteGlue(s string, withRanges bool) (string, []encodingSourceR
 func parseUniformByteGlueRun(s string, start int, withRanges bool) (text string, ranges []encodingSourceRange, next int, ok bool) {
 	i := start
 	var glue rune
-	var buf strings.Builder
+	var stackBuf [64]byte
+	buf := stackBuf[:0]
 	count := 0
 	for i < len(s) && s[i] >= '0' && s[i] <= '9' {
 		j := i
@@ -687,11 +716,11 @@ func parseUniformByteGlueRun(s string, start int, withRanges bool) (text string,
 		code, good := integerByteCode(s[i:j])
 		if !good {
 			if count >= minDecimalCodeRun && glue != 0 {
-				return buf.String(), ranges, i, true
+				return string(buf), ranges, i, true
 			}
 			return "", nil, j, false
 		}
-		buf.WriteByte(code)
+		buf = append(buf, code)
 		if withRanges {
 			ranges = append(ranges, encodingSourceRange{start: i, end: j})
 		}
@@ -700,9 +729,18 @@ func parseUniformByteGlueRun(s string, start int, withRanges bool) (text string,
 		if i >= len(s) {
 			break
 		}
-		r, size := utf8.DecodeRuneInString(s[i:])
-		if (r == utf8.RuneError && size == 1) || !isUniformByteGlueRune(r) {
-			break
+		var r rune
+		var size int
+		if s[i] < utf8.RuneSelf {
+			if !asciiUniformByteGlue[s[i]] {
+				break
+			}
+			r, size = rune(s[i]), 1
+		} else {
+			r, size = utf8.DecodeRuneInString(s[i:])
+			if (r == utf8.RuneError && size == 1) || !unicode.IsLetter(r) {
+				break
+			}
 		}
 		if i+size >= len(s) || s[i+size] < '0' || s[i+size] > '9' {
 			break
@@ -715,7 +753,7 @@ func parseUniformByteGlueRun(s string, start int, withRanges bool) (text string,
 		i += size
 	}
 	if count >= minDecimalCodeRun && glue != 0 {
-		return buf.String(), ranges, i, true
+		return string(buf), ranges, i, true
 	}
 	if i <= start {
 		return "", nil, start + 1, false

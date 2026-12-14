@@ -60,7 +60,38 @@ func dlpEncodedViewLabel(encoding string) string {
 }
 
 func dlpViewLabel(provenance string) string {
-	return spanViewLabel(ViewDLPNormalized, provenance)
+	switch provenance {
+	case "":
+		return ViewDLPNormalized
+	case encodingUnicodeTags:
+		return ViewDLPNormalized + ":" + encodingUnicodeTags
+	case encodingHex:
+		return ViewDLPNormalized + ":" + encodingHex
+	case encodingBase64:
+		return ViewDLPNormalized + ":" + encodingBase64
+	case encodingBase32:
+		return ViewDLPNormalized + ":" + encodingBase32
+	case encodingURL:
+		return ViewDLPNormalized + ":" + encodingURL
+	case encodingHTML:
+		return ViewDLPNormalized + ":" + encodingHTML
+	case encodingDecimal:
+		return ViewDLPNormalized + ":" + encodingDecimal
+	case encodingJSONUnicode:
+		return ViewDLPNormalized + ":" + encodingJSONUnicode
+	case encodingOctal:
+		return ViewDLPNormalized + ":" + encodingOctal
+	case encodingBinary:
+		return ViewDLPNormalized + ":" + encodingBinary
+	case encodingQuotedPrintable:
+		return ViewDLPNormalized + ":" + encodingQuotedPrintable
+	case "percent_decoded":
+		return ViewDLPNormalized + ":percent_decoded"
+	case "url_decoded":
+		return ViewDLPNormalized + ":url_decoded"
+	default:
+		return spanViewLabel(ViewDLPNormalized, provenance)
+	}
 }
 
 func lowerViewLabel(base string) string {

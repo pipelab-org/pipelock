@@ -60,6 +60,21 @@ type FieldTailFrame struct {
 	Overflow bool
 	paths    []string
 	values   map[string][]byte
+	hashes   map[string][sha256.Size]byte
+}
+
+func (f *FieldTailFrame) leafHash(path string, value []byte) [sha256.Size]byte {
+	if f.hashes != nil {
+		if sum, ok := f.hashes[path]; ok {
+			return sum
+		}
+	}
+	sum := sha256.Sum256(value)
+	if f.hashes == nil {
+		f.hashes = make(map[string][sha256.Size]byte, len(f.values))
+	}
+	f.hashes[path] = sum
+	return sum
 }
 
 // ParseFieldTailFrame partitions raw with JSONLeafPayloads, the same leaf
@@ -325,6 +340,7 @@ func (t *FieldTails) evictedMax() int { return 2 * t.maxPaths }
 // before it on the same field. Joined is the text a cross-frame scan
 // inspects.
 type FieldTailView struct {
+	Key    string
 	Tail   string
 	Value  string
 	Joined string
@@ -345,15 +361,15 @@ func (t *FieldTails) Views(frame FieldTailFrame) []FieldTailView {
 			continue
 		}
 		state := t.tails[path]
-		if state == nil || state.text.Len() == 0 || (!state.priority && state.last == sha256.Sum256(value)) {
+		if state == nil || state.text.Len() == 0 || (!state.priority && state.last == frame.leafHash(path, value)) {
 			continue
 		}
 		tail := state.text.String()
-		views = t.appendTailView(views, tail, string(value))
+		views = t.appendTailView(views, path, tail, string(value))
 	}
 	if text := fieldTailStreamValue(t.streamText(frame)); text != "" && t.stream.Len() > 0 {
 		tail := t.stream.String()
-		views = t.appendTailView(views, tail, text)
+		views = t.appendTailView(views, "\x00stream", tail, text)
 		// The stream value itself used to be the fixed window. A longer
 		// value is still scanned above; this view is that window.
 		if rawValue := normalize.FixedWindowSuffix(text, FieldTailBytes); rawValue != "" {
@@ -361,7 +377,7 @@ func (t *FieldTails) Views(frame FieldTailFrame) []FieldTailView {
 			if shorter := normalize.FixedWindowSuffix(tail, FieldTailBytes); shorter != "" {
 				rawTail = shorter
 			}
-			views = t.appendTailView(views, rawTail, rawValue)
+			views = t.appendTailView(views, "\x00stream\x00rawval", rawTail, rawValue)
 		}
 	}
 	return views
@@ -369,16 +385,16 @@ func (t *FieldTails) Views(frame FieldTailFrame) []FieldTailView {
 
 // appendTailView records tail joined with value, and the fixed raw window
 // of tail when the retained tail is longer than that window.
-func (t *FieldTails) appendTailView(views []FieldTailView, tail, value string) []FieldTailView {
+func (t *FieldTails) appendTailView(views []FieldTailView, key, tail, value string) []FieldTailView {
 	if tail == "" || value == "" {
 		return views
 	}
-	views = appendFieldTailView(views, FieldTailView{Tail: tail, Value: value, Joined: tail + t.separator + value})
+	views = appendFieldTailView(views, FieldTailView{Key: key, Tail: tail, Value: value, Joined: tail + t.separator + value})
 	raw := normalize.FixedWindowSuffix(tail, FieldTailBytes)
 	if raw == "" {
 		return views
 	}
-	return appendFieldTailView(views, FieldTailView{Tail: raw, Value: value, Joined: raw + t.separator + value})
+	return appendFieldTailView(views, FieldTailView{Key: key + "\x00raw", Tail: raw, Value: value, Joined: raw + t.separator + value})
 }
 
 func appendFieldTailView(views []FieldTailView, view FieldTailView) []FieldTailView {
@@ -483,7 +499,7 @@ func (t *FieldTails) Advance(frame FieldTailFrame, reset bool) {
 		if len(value) == 0 {
 			continue
 		}
-		sum := sha256.Sum256(value)
+		sum := frame.leafHash(path, value)
 		state := t.tails[path]
 		if state == nil {
 			t.evictFor()
@@ -528,7 +544,7 @@ func (t *FieldTails) streamText(frame FieldTailFrame) string {
 			if !strings.Contains(path, "/~i") {
 				continue
 			}
-			if state := t.tails[path]; state != nil && state.last == sha256.Sum256(value) {
+			if state := t.tails[path]; state != nil && state.last == frame.leafHash(path, value) {
 				continue
 			}
 		}

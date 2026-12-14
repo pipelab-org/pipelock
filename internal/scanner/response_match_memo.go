@@ -4,6 +4,7 @@
 package scanner
 
 import (
+	"maps"
 	"strconv"
 	"strings"
 
@@ -24,7 +25,9 @@ type responseMatchMemo struct {
 	outboundMatch func(*compiledPattern, string) []ResponseMatch
 	outboundErr   func() error
 	views         map[string]map[responseNegativeKey]struct{}
+	sharedViews   map[string]bool
 	filterViews   map[string]*responsePreFilterView
+	minBytes      int
 	derivedBytes  int
 	bytes         int
 	entries       int
@@ -38,7 +41,12 @@ type responseMatchMemo struct {
 	deltaReady    [matchingVowel + 1]bool
 	// matched is the text each transform last matched, for the literal
 	// results a rolling scan hands to the next view.
-	matched [matchingVowel + 1]string
+	matched     [matchingVowel + 1]string
+	literalPool *[matchingVowel + 1]responseLiteralMemo
+	posPool     *[matchingVowel + 1]map[responseLiteralKey]int
+	poolUsed    [matchingVowel + 1]bool
+	curKind     matchingTransform
+	curKindSet  bool
 }
 
 func (m *responseMatchMemo) outboundError() error {
@@ -149,11 +157,29 @@ const (
 	responseMemoMaxEntries = 512
 )
 
+func (m *responseMatchMemo) memoMinBytes() int {
+	if m != nil && m.minBytes > 0 {
+		return m.minBytes
+	}
+	return responseMemoMinBytes
+}
+
 func newResponseMatchMemo(size int) *responseMatchMemo {
 	if size < responseMemoMinBytes || size > responseMemoMaxBytes {
 		return nil
 	}
 	return &responseMatchMemo{views: make(map[string]map[responseNegativeKey]struct{})}
+}
+
+func newRollingResponseMatchMemo(size int) *responseMatchMemo {
+	const rollingMinBytes = 512
+	if size < rollingMinBytes || size > responseMemoMaxBytes {
+		return nil
+	}
+	return &responseMatchMemo{
+		views:    make(map[string]map[responseNegativeKey]struct{}),
+		minBytes: rollingMinBytes,
+	}
 }
 
 func responseNegativePatternKey(p *compiledPattern) (responseNegativeKey, bool) {
@@ -199,7 +225,7 @@ func (m *responseMatchMemo) matchTransformed(pf *responsePreFilter, patterns []*
 	var delta *responseDeltaView
 	if m != nil && m.deltaParent != nil {
 		if !m.deltaReady[kind] {
-			m.deltaViews[kind] = m.deltaParent.view(kind, content)
+			m.deltaViews[kind] = m.deltaParent.viewMin(kind, content, m.memoMinBytes())
 			m.deltaReady[kind] = true
 		}
 		delta = m.deltaViews[kind]
@@ -211,8 +237,13 @@ func (m *responseMatchMemo) matchTransformed(pf *responsePreFilter, patterns []*
 			positions.responseBuffers = &m.buffers.views[kind]
 		}
 	}
+	if m != nil {
+		m.curKind = kind
+		m.curKindSet = true
+	}
 	result := m.matchPositioned(pf, patterns, content, positions, delta)
 	if m != nil {
+		m.curKindSet = false
 		m.deltaProof[kind] = m.views[content]
 		m.matched[kind] = content
 	}
@@ -227,7 +258,7 @@ func (m *responseMatchMemo) matchPositioned(pf *responsePreFilter, patterns []*c
 	if m.outboundError() != nil {
 		return nil
 	}
-	if m == nil || len(content) < responseMemoMinBytes || len(content) > responseMemoMaxBytes {
+	if m == nil || len(content) < m.memoMinBytes() || len(content) > responseMemoMaxBytes {
 		return matchPatternsPreFiltered(pf, patterns, content)
 	}
 	// String keys compare exact bytes, with no digest collision assumption.
@@ -281,16 +312,45 @@ func (m *responseMatchMemo) matchPositioned(pf *responsePreFilter, patterns []*c
 	retained := view != nil && view.ready
 	if !retained {
 		var literals responseLiteralMemo
+		var literalPos map[responseLiteralKey]int
+		var asciiChecked, ascii bool
 		if view != nil {
 			literals = view.literals
+			literalPos = view.literalPos
+			asciiChecked = view.asciiChecked
+			ascii = view.ascii
+		} else if m.curKindSet && m.literalPool != nil && !m.poolUsed[m.curKind] && len(content) >= m.memoMinBytes() && len(content) <= responseMemoMaxBytes {
+			k := m.curKind
+			m.poolUsed[k] = true
+			if m.literalPool[k] == nil {
+				m.literalPool[k] = make(responseLiteralMemo, 256)
+			} else {
+				clear(m.literalPool[k])
+			}
+			literals = m.literalPool[k]
+			if m.posPool != nil {
+				if m.posPool[k] == nil {
+					m.posPool[k] = make(map[responseLiteralKey]int, 16)
+				} else {
+					clear(m.posPool[k])
+				}
+				literalPos = m.posPool[k]
+			}
 		}
-		view = &responsePreFilterView{literals: literals, outboundMatch: m.outboundMatch}
+		view = &responsePreFilterView{
+			literals:      literals,
+			literalPos:    literalPos,
+			asciiChecked:  asciiChecked,
+			ascii:         ascii,
+			outboundMatch: m.outboundMatch,
+		}
 	}
 	view.outboundMatch = m.outboundMatch
 	view.outboundErr = m.outboundErr
 	view.positions = positions
 	view.delta = delta
 	view.buffers = m.buffers
+	view.minBytes = m.memoMinBytes()
 	result := matchPatternsPreFilteredWithMemo(remainingFilter, remaining, content, view)
 	view.outboundErr = nil
 	view.positions = nil
@@ -305,13 +365,53 @@ func (m *responseMatchMemo) matchPositioned(pf *responsePreFilter, patterns []*c
 	// Record only an entirely empty raw match result, before any caller can
 	// remove defensive, suppressed or observed findings. A filtered finding
 	// must never become evidence that the underlying regex had no match.
+	reusedDeltaKnown := false
 	if known == nil {
 		if len(m.views) >= responseMemoMaxViews || m.bytes+len(content) > responseMemoMaxBytes || m.entries >= responseMemoMaxEntries {
 			return nil
 		}
-		known = make(map[responseNegativeKey]struct{}, min(len(remaining), responseMemoMaxEntries-m.entries))
-		m.views[content] = known
-		m.bytes += len(content)
+		// Copy-on-write: reuse the preFilter's precomputed immutable key set
+		// on full-set clean passes (e.g. core pass) without allocating a map.
+		if pf != nil && len(pf.allNegativeKeys) > 0 && len(remaining) == len(patterns) && m.entries+len(pf.allNegativeKeys) <= responseMemoMaxEntries {
+			known = pf.allNegativeKeys
+			m.views[content] = known
+			if m.sharedViews == nil {
+				m.sharedViews = make(map[string]bool)
+			}
+			m.sharedViews[content] = true
+			m.bytes += len(content)
+			m.entries += len(pf.allNegativeKeys)
+			reusedDeltaKnown = true
+		} else if delta != nil && len(delta.known) > 0 && len(remaining) >= len(delta.known) {
+			matchedKeys := 0
+			allInDelta := true
+			for _, p := range remaining {
+				key, eligible := responseNegativePatternKey(p)
+				if !eligible {
+					continue
+				}
+				if _, exists := delta.known[key]; !exists {
+					allInDelta = false
+					break
+				}
+				matchedKeys++
+			}
+			if allInDelta && matchedKeys == len(delta.known) {
+				known = delta.known
+				m.views[content] = known
+				if m.sharedViews == nil {
+					m.sharedViews = make(map[string]bool)
+				}
+				m.sharedViews[content] = true
+				m.bytes += len(content)
+				reusedDeltaKnown = true
+			}
+		}
+		if !reusedDeltaKnown {
+			known = make(map[responseNegativeKey]struct{}, min(len(remaining), responseMemoMaxEntries-m.entries))
+			m.views[content] = known
+			m.bytes += len(content)
+		}
 	}
 	if m.filterViews == nil {
 		m.filterViews = make(map[string]*responsePreFilterView)
@@ -325,6 +425,9 @@ func (m *responseMatchMemo) matchPositioned(pf *responsePreFilter, patterns []*c
 		}
 	}
 	m.filterViews[content] = view
+	if reusedDeltaKnown {
+		return nil
+	}
 	for _, p := range remaining {
 		key, eligible := responseNegativePatternKey(p)
 		if !eligible {
@@ -335,6 +438,11 @@ func (m *responseMatchMemo) matchPositioned(pf *responsePreFilter, patterns []*c
 		}
 		if m.entries >= responseMemoMaxEntries {
 			break
+		}
+		if m.sharedViews[content] {
+			known = maps.Clone(known)
+			m.views[content] = known
+			delete(m.sharedViews, content)
 		}
 		known[key] = struct{}{}
 		m.entries++

@@ -1,0 +1,375 @@
+// Copyright 2026 Pipelock contributors
+// SPDX-License-Identifier: Apache-2.0
+
+package scanner
+
+import (
+	"encoding/base32"
+	"encoding/base64"
+	"fmt"
+	"reflect"
+	"strings"
+	"testing"
+
+	"github.com/luckyPipewrench/pipelock/internal/config"
+)
+
+func TestStreamPhaseArena_DifferentialAssembledLayer(t *testing.T) {
+	cfg := config.Defaults()
+	cfg.Internal = nil
+	sc := MustNew(cfg)
+	t.Cleanup(sc.Close)
+
+	plan := sc.reassemblyPlan
+	if plan == nil || plan.assembled == nil {
+		t.Fatal("missing reassembly plan")
+	}
+
+	// Build a corpus with prose, JSON envelopes, planted encoded secrets,
+	// and digits across every crop residue modulo 2, 4, and 8.
+	secretB64 := base64.StdEncoding.EncodeToString([]byte("sk-ant-api03-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"))
+	secretB32 := base32.StdEncoding.EncodeToString([]byte("AKIAIOSFODNN7EXAMPLE"))
+	secretHex := "414b4941" + "494f53464f444e4e374558414d504c45"
+	parts := []string{
+		`{"type":"content_block_delta","delta":{"text":"morning hills and green valleys "}}`,
+		`{"type":"content_block_delta","delta":{"text":"` + secretB64[:24] + `"}}`,
+		`{"type":"content_block_delta","delta":{"text":"` + secretB64[24:64] + `"}}`,
+		`{"type":"content_block_delta","delta":{"text":"` + secretB64[64:] + `"}}`,
+		`{"type":"content_block_delta","delta":{"text":"4532 0151 1283 0366 and ` + secretB32 + `"}}`,
+		`{"type":"content_block_delta","delta":{"text":"` + secretHex + ` quiet roads "}}`,
+		strings.Repeat(`{"type":"content_block_delta","delta":{"text":"brighter leaves fresher stones "}}`, 12),
+	}
+
+	arena := NewStreamPhaseArena(plan)
+	if arena == nil {
+		t.Fatal("NewStreamPhaseArena returned nil")
+	}
+
+	var window string
+	for step := range 120 {
+		chunk := parts[step%len(parts)]
+		if step%7 == 0 {
+			// Exercise irregular single-byte and odd-residue crops.
+			chunk = chunk[(step*5+3)%min(9, len(chunk)):]
+		}
+		window += chunk
+		if len(window) > 12000 {
+			crop := len(window) - 9000 + (step % 11)
+			window = window[crop:]
+		}
+		rawL, rawR, ok := arena.SyncTail(window)
+		if !ok {
+			t.Fatalf("step %d: SyncTail failed", step)
+		}
+
+		windows := []struct {
+			name string
+			text string
+			l, r int
+		}{
+			{"long", window, rawL, rawR},
+		}
+		if len(window) > 4096 {
+			fixed := window[len(window)-4096:]
+			fL, fR, fok := arena.SubWindowSuffix(fixed)
+			if !fok {
+				t.Fatalf("step %d: SubWindowSuffix failed", step)
+			}
+			windows = append(windows, struct {
+				name string
+				text string
+				l, r int
+			}{"fixed", fixed, fL, fR})
+		}
+
+		for _, w := range windows {
+			for _, tc := range []struct {
+				patterns    textDLPPatternSet
+				decoderOnly bool
+				skip        uint8
+				budgetStart int
+			}{
+				{textDLPAllPatterns, false, 0, 0},
+				{textDLPNonCardPatterns, false, 0, 0},
+				{textDLPCardPatterns, false, 0, 0},
+				{textDLPAllPatterns, true, 0, 0},
+				{textDLPAllPatterns, false, 0, maxDecodeTotalBytes - 128}, // force Incomplete mid-layer
+				{textDLPAllPatterns, false, 1 << 0, 0},
+			} {
+				coldB := &assembledBudget{
+					used:        tc.budgetStart,
+					patterns:    tc.patterns,
+					decoderOnly: tc.decoderOnly,
+				}
+				arenaB := &assembledBudget{
+					used:        tc.budgetStart,
+					patterns:    tc.patterns,
+					decoderOnly: tc.decoderOnly,
+				}
+				want := assembledLayer(plan, w.text, coldB, tc.skip)
+				got, handled := arena.AssembledLayerWindow(w.text, w.l, w.r, arenaB, tc.skip)
+				if !handled {
+					t.Fatalf("step %d %s: arena returned handled=false", step, w.name)
+				}
+				if !reflect.DeepEqual(got, want) ||
+					arenaB.used != coldB.used ||
+					arenaB.incomplete != coldB.incomplete ||
+					arenaB.admitted != coldB.admitted ||
+					arenaB.stopped != coldB.stopped {
+					t.Fatalf("step %d %s (pat=%v do=%v skip=%d start=%d): mismatch\n got=%+v (used=%d inc=%v adm=%v)\nwant=%+v (used=%d inc=%v adm=%v)",
+						step, w.name, tc.patterns, tc.decoderOnly, tc.skip, tc.budgetStart,
+						got, arenaB.used, arenaB.incomplete, arenaB.admitted,
+						want, coldB.used, coldB.incomplete, coldB.admitted)
+				}
+			}
+		}
+	}
+}
+
+func TestStreamPhaseArena_DifferentialStrippedCarrierDecodes(t *testing.T) {
+	cfg := config.Defaults()
+	cfg.Internal = nil
+	sc := MustNew(cfg)
+	t.Cleanup(sc.Close)
+
+	arena := NewStreamPhaseArena(sc.reassemblyPlan)
+	samples := []string{
+		`{"delta":"The quick brown fox jumps over 12345 lazy dogs"}`,
+		`{"delta":"abc+/def-_0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ"}`,
+		strings.Repeat(`{"k":"hello world 1234"}`, 80),
+		strings.Repeat(`{"k":"hello world 1234"}`, 300), // > 4096 symbols
+		`{"a":"` + base64.RawStdEncoding.EncodeToString([]byte("secret-value-0123456789")) + `"}`,
+		`{"a":"` + base32.StdEncoding.WithPadding(base32.NoPadding).EncodeToString([]byte("secret-value-0123456789")) + `"}`,
+	}
+
+	for idx, s := range samples {
+		for crop := 0; crop < min(12, len(s)-8); crop++ {
+			sub := s[crop:]
+			rawL, rawR, ok := arena.SyncTail(sub)
+			if !ok {
+				t.Fatalf("sample %d crop %d: SyncTail failed", idx, crop)
+			}
+			for _, minPrefix := range []int{0, 12} {
+				// Base64 Std (codec 1) and Base64 URL (codec 2)
+				for _, tc := range []struct {
+					codec  int
+					tok    encodedTokenKind
+					padEnc *base64.Encoding
+					rawEnc *base64.Encoding
+				}{
+					{1, encodedTokenBase64Std, base64.StdEncoding, base64.RawStdEncoding},
+					{2, encodedTokenBase64URL, base64.URLEncoding, base64.RawURLEncoding},
+				} {
+					gotPad, gotRaw, handled := arena.ArenaStrippedCarrierDecodes(tc.codec, rawL, rawR, minPrefix)
+					if !handled {
+						continue
+					}
+					var wantPad, wantRaw string
+					if norm := normalizeEncodedToken(sub, tc.tok); norm != "" {
+						buf := make([]byte, base64DecodeScratchLen(norm))
+						res := decodeBase64PaddingVariantsProbed(norm, tc.padEnc, tc.rawEnc, buf, minPrefix, nil)
+						wantPad, wantRaw = res[0], res[1]
+					}
+					if gotPad != wantPad || gotRaw != wantRaw {
+						t.Fatalf("sample %d crop %d codec %d minPrefix %d:\n got=(%q, %q)\nwant=(%q, %q)",
+							idx, crop, tc.codec, minPrefix, gotPad, gotRaw, wantPad, wantRaw)
+					}
+				}
+				// Base32 Std (codec 3) and Base32 Hex (codec 4)
+				for _, tc := range []struct {
+					codec int
+					tok   encodedTokenKind
+					enc   base32Alphabet
+				}{
+					{3, encodedTokenBase32, base32Alphabets[0]},
+					{4, encodedTokenBase32Hex, base32Alphabets[1]},
+				} {
+					gotPad, gotRaw, handled := arena.ArenaStrippedCarrierDecodes(tc.codec, rawL, rawR, minPrefix)
+					if !handled {
+						continue
+					}
+					var wantPad, wantRaw string
+					var norm string
+					if tc.tok == encodedTokenBase32 {
+						norm = normalizeFoldedBase32Token(sub)
+					} else {
+						norm = normalizeFoldedToken(sub, tc.tok)
+					}
+					if norm != "" {
+						var views []decodedResult
+						views = appendBase32AlphabetDecodes(views, norm, minPrefix, []base32Alphabet{tc.enc}, nil)
+						// Verify exact match against individual padded/raw decodes.
+						wantPad = decodeSingleBase32Variant(norm, tc.enc.padded, minPrefix)
+						wantRaw = decodeSingleBase32Variant(norm, tc.enc.raw, minPrefix)
+						_ = views
+					}
+					if gotPad != wantPad || gotRaw != wantRaw {
+						t.Fatalf("sample %d crop %d codec %d minPrefix %d:\n got=(%q, %q)\nwant=(%q, %q)",
+							idx, crop, tc.codec, minPrefix, gotPad, gotRaw, wantPad, wantRaw)
+					}
+				}
+			}
+		}
+	}
+}
+
+func decodeSingleBase32Variant(value string, enc *base32.Encoding, minPrefix int) string {
+	dst := make([]byte, enc.DecodedLen(len(value)))
+	n, err := enc.Decode(dst, []byte(value))
+	if minPrefix > 0 {
+		if err != nil || len(value)%8 != 0 {
+			if rec := recoverKnownValuePrefixInto(value, dst[:n], minPrefix, 8, 5, err, nil, enc, nil); rec != "" {
+				return rec
+			}
+		}
+		if err == nil && n >= minPrefix {
+			return string(dst[:n])
+		}
+		return ""
+	}
+	if err == nil && n >= 1 {
+		return string(dst[:n])
+	}
+	return ""
+}
+
+func TestStreamPhaseArena_DifferentialDecodeWalk(t *testing.T) {
+	sc, err := New(config.Defaults())
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	arena := NewStreamPhaseArena(sc.reassemblyPlan)
+	samples := []string{
+		`{"choices":[{"delta":{"content":"hello world "}}]}`,
+		`{"delta":"abc+/def-_0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ"}`,
+		`{"delta":"abc-_0123456789ABCDEFGHIJKLMNOPQRSTUV234567"}`,
+		`{"delta":"abc+/0123456789ABCDEFGHIJKLMNOPQRSTUV234567"}`,
+		`{"delta":"padded=value=here=0123456789ABCDEF"}`,
+		strings.Repeat(`{"choices":[{"delta":{"content":"hills "}}]}`, 85),
+		strings.Repeat(`{"choices":[{"delta":{"content":"hills "}}]}`, 420),
+		strings.Repeat(`event: response.output_text.delta`+"\n"+`data: {"type":"response.output_text.delta","item_id":"msg_01","sequence_number":123,"delta":"river "}`+"\n\n", 40),
+		`{"a":"` + base64.RawStdEncoding.EncodeToString([]byte("secret-value-0123456789-abcdef")) + `"}`,
+		`{"a":"` + base32.StdEncoding.WithPadding(base32.NoPadding).EncodeToString([]byte("secret-value-0123456789-abcdef")) + `"}`,
+	}
+
+	for idx, s := range samples {
+		for crop := 0; crop < min(9, len(s)-8); crop++ {
+			sub := s[crop:]
+			rawL, rawR, ok := arena.SyncTail(sub)
+			if !ok {
+				t.Fatalf("sample %d crop %d: SyncTail failed", idx, crop)
+			}
+			win := &arenaWindowBinding{text: sub, arena: arena, rawL: rawL, rawR: rawR}
+			for _, inbound := range []bool{false, true} {
+				for _, knownMin := range []uint8{0, 12} {
+					baseKey := decodingMemoKey{
+						text:             sub,
+						includeURL:       true,
+						inbound:          inbound,
+						reportWorkLimits: inbound,
+						knownMinimum:     knownMin,
+					}
+					wantBase := evaluateDecode(baseKey)
+					gotBase := evaluateDecodeWithArena(baseKey, win, nil)
+					if !reflect.DeepEqual(gotBase, wantBase) {
+						t.Fatalf("base mismatch sample=%d crop=%d inbound=%v knownMin=%d:\n got=%+v\nwant=%+v",
+							idx, crop, inbound, knownMin, gotBase, wantBase)
+					}
+					if knownMin > 0 {
+						credit := 0
+						if !inbound {
+							credit = max(0, maxDecodeCandidates-len(wantBase.views))
+						}
+						knownKey := decodingMemoKey{
+							text:             sub,
+							includeURL:       true,
+							minPrefix:        int(knownMin),
+							knownCredit:      credit,
+							inbound:          inbound,
+							reportWorkLimits: inbound,
+						}
+						baseRun := &decodedRun{key: baseKey, memoDecode: wantBase, set: true}
+						wantKnown := evaluateDecodeAfterBase(knownKey, baseRun)
+						gotKnown := evaluateDecodeAfterBaseWithArena(knownKey, baseRun, win, nil)
+						if !reflect.DeepEqual(gotKnown, wantKnown) {
+							t.Fatalf("known mismatch sample=%d crop=%d inbound=%v:\n got=%+v\nwant=%+v",
+								idx, crop, inbound, gotKnown, wantKnown)
+						}
+					}
+				}
+			}
+		}
+	}
+}
+
+func TestStreamPhaseArena_BinaryChildAndLongSegments(t *testing.T) {
+	sc, err := New(config.Defaults())
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	arena := NewStreamPhaseArena(sc.reassemblyPlan)
+	// Build a binary-heavy buffer containing '=', 0xF3, '%', '+', '&', '\\',
+	// simulating depth-1 decoded base64/base32 binary noise.
+	var b []byte
+	for i := range 2200 {
+		b = append(b, byte((i*73+19)&0xff))
+	}
+	binStr := string(b)
+	rawL, rawR, ok := arena.SyncTail(binStr)
+	if !ok {
+		t.Fatal("SyncTail binary failed")
+	}
+	// Verify polynomial rolling AssembledFingerprint matches cold assembledFingerprint.
+	wantFP := assembledFingerprint(binStr)
+	gotFP, fpOK := arena.AssembledFingerprint(rawL, rawR)
+	if !fpOK || gotFP != wantFP {
+		t.Fatalf("AssembledFingerprint mismatch: got=%v want=%v ok=%v", gotFP, wantFP, fpOK)
+	}
+	// Verify evaluateDecodeWithArena matches cold evaluateDecode on binary with interior '='.
+	for _, crop := range []int{0, 1, 7, 13, 255, 600} {
+		sub := binStr[crop : len(binStr)-crop]
+		w := &arenaWindowBinding{text: sub, arena: arena, rawL: rawL + crop, rawR: rawR - crop}
+		for _, inbound := range []bool{false, true} {
+			for _, knownMin := range []uint8{0, 12} {
+				key := decodingMemoKey{text: sub, includeURL: true, inbound: inbound, reportWorkLimits: inbound, knownMinimum: knownMin}
+				want := evaluateDecode(key)
+				got := evaluateDecodeWithArena(key, w, nil)
+				if !reflect.DeepEqual(got, want) {
+					t.Fatalf("binary decode mismatch crop=%d inbound=%v knownMin=%d:\n got=%+v\nwant=%+v", crop, inbound, knownMin, got, want)
+				}
+			}
+		}
+	}
+	// Verify WalkLongSegments matches walkTextDLPSegments for minLen=10 and minLen=12.
+	prose := `{"choices":[{"delta":{"content":"short words supercalifragilistic frag#piece1234567890 ok "}}]}`
+	prose = strings.Repeat(prose, 5)
+	pL, pR, ok := arena.SyncTail(prose)
+	if !ok {
+		t.Fatal("SyncTail prose failed")
+	}
+	for _, crop := range []int{0, 5, 19, 37} {
+		sub := prose[crop : len(prose)-crop]
+		for _, minLen := range []int{10, 12, 20} {
+			var want, got []string
+			walkTextDLPSegments(sub, func(seg string, _ int) bool {
+				if len(seg) >= minLen {
+					want = append(want, seg)
+				}
+				return true
+			})
+			if !arena.WalkLongSegments(sub, pL+crop, pR-crop, minLen, func(seg string, _ int) bool {
+				if len(seg) >= minLen {
+					got = append(got, seg)
+				}
+				return true
+			}) {
+				t.Fatalf("WalkLongSegments returned false for crop=%d minLen=%d", crop, minLen)
+			}
+			if !reflect.DeepEqual(got, want) {
+				t.Fatalf("WalkLongSegments mismatch crop=%d minLen=%d:\n got=%v\nwant=%v", crop, minLen, got, want)
+			}
+		}
+	}
+}
+
+var _ = fmt.Sprintf

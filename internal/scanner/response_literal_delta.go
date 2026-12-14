@@ -13,6 +13,8 @@ import (
 type responseDeltaLiterals struct {
 	text  string
 	known responseLiteralMemo
+	pos   map[responseLiteralKey]int
+	ascii bool
 }
 
 const (
@@ -41,14 +43,21 @@ const (
 // most utf8.UTFMax source bytes: utf8.UTFMax source bytes per folded byte of
 // context always reach far enough.
 type responseLiteralDelta struct {
-	known     responseLiteralMemo
-	text      string
-	edits     []matchingEdit
-	identical bool
-	folds     []string
-	foldReady bool
-	foldOK    bool
-	boundary  bool
+	known         responseLiteralMemo
+	pos           map[responseLiteralKey]int
+	text          string
+	edits         []matchingEdit
+	identical     bool
+	folds         []string
+	foldPairs     bytePairFilter
+	foldReady     bool
+	foldOK        bool
+	rawPairs      bytePairFilter
+	rawPairsReady bool
+	boundary      bool
+	parentASCII   bool
+	textASCII     bool
+	asciiReady    bool
 }
 
 func newResponseLiteralDelta(view *responseDeltaView, text string) *responseLiteralDelta {
@@ -85,7 +94,15 @@ func newResponseLiteralDelta(view *responseDeltaView, text string) *responseLite
 	if changed > len(text)/4 {
 		return nil
 	}
-	return &responseLiteralDelta{known: view.literals, text: text, edits: edits, identical: len(edits) == 0, boundary: boundary}
+	return &responseLiteralDelta{
+		known:       view.literals,
+		pos:         view.literalPos,
+		text:        text,
+		edits:       edits,
+		identical:   len(edits) == 0,
+		boundary:    boundary,
+		parentASCII: view.literalASCII,
+	}
 }
 
 // responseRollingEdits aligns text as a suffix of parent followed by new
@@ -115,44 +132,134 @@ func responseRollingEdits(parent, text string) ([]matchingEdit, bool) {
 // contains reports whether literal occurs in the text (or its fold), and
 // whether it could decide that. An undecided literal takes the full search.
 func (d *responseLiteralDelta) contains(literal string, fold bool) (found, decided bool) {
-	if literal == "" {
-		return false, false
+	found, decided, _ = d.containsWithPos(literal, fold, nil)
+	return found, decided
+}
+
+func (d *responseLiteralDelta) isBothASCII() bool {
+	if !d.parentASCII {
+		return false
 	}
-	if present, known := d.known[responseLiteralKey{text: literal, fold: fold}]; !known || present {
-		return false, false
+	if !d.asciiReady {
+		d.asciiReady = true
+		ok := true
+		for _, edit := range d.edits {
+			if !isASCII(d.text[edit.viewStart:edit.viewEnd]) {
+				ok = false
+				break
+			}
+		}
+		d.textASCII = ok
+	}
+	return d.textASCII
+}
+
+// shiftUnchangedPos maps a proven parent byte range [at, at+n) into d.text
+// when it lies strictly inside a single byte-identical unchanged run.
+func (d *responseLiteralDelta) shiftUnchangedPos(at, n int) (int, bool) {
+	if at < 0 {
+		return -1, false
 	}
 	if d.identical {
-		return false, true
+		return at, true
+	}
+	p, c := 0, 0
+	for _, edit := range d.edits {
+		if at < edit.sourceStart {
+			if at >= p && at+n <= edit.sourceStart {
+				return c + (at - p), true
+			}
+			return -1, false
+		}
+		p, c = edit.sourceEnd, edit.viewEnd
+	}
+	if at >= p {
+		return c + (at - p), true
+	}
+	return -1, false
+}
+
+func (d *responseLiteralDelta) containsWithPos(literal string, fold bool, pairs []uint16) (found, decided bool, pos int) {
+	if literal == "" {
+		return false, false, -1
+	}
+	key := responseLiteralKey{text: literal, fold: fold}
+	present, known := d.known[key]
+	if !known {
+		return false, false, -1
+	}
+	if present {
+		if d.identical {
+			if at, ok := d.pos[key]; ok {
+				return true, true, at
+			}
+			return true, true, -1
+		}
+		if at, ok := d.pos[key]; ok && at >= 0 && (!fold || d.isBothASCII()) {
+			if shifted, ok := d.shiftUnchangedPos(at, len(literal)); ok {
+				return true, true, shifted
+			}
+		}
+		return false, false, -1
+	}
+	if d.identical {
+		return false, true, -1
 	}
 	reach := len(literal) - 1
 	if !fold {
+		if len(pairs) > 0 && reach <= responseLiteralDeltaFoldBytes {
+			if !d.rawPairsReady {
+				d.rawPairsReady = true
+				for _, edit := range d.edits {
+					if edit.sourceStart == 0 && edit.viewStart == 0 && edit.viewEnd == 0 {
+						continue
+					}
+					winStart := max(0, edit.viewStart-responseLiteralDeltaFoldBytes)
+					win := d.text[winStart:min(len(d.text), edit.viewEnd+responseLiteralDeltaFoldBytes)]
+					d.rawPairs.add(win)
+				}
+			}
+			if !d.rawPairs.mayContain(pairs) {
+				return false, true, -1
+			}
+		}
 		for _, edit := range d.edits {
 			if edit.sourceStart == 0 && edit.viewStart == 0 && edit.viewEnd == 0 {
 				// Pure prefix deletion cannot create a new literal occurrence at byte 0.
 				continue
 			}
-			if strings.Contains(d.text[max(0, edit.viewStart-reach):min(len(d.text), edit.viewEnd+reach)], literal) {
-				return true, true
+			winStart := max(0, edit.viewStart-reach)
+			win := d.text[winStart:min(len(d.text), edit.viewEnd+reach)]
+			if strings.Contains(win, literal) {
+				return true, true, winStart + strings.LastIndex(win, literal)
 			}
 		}
-		return false, true
+		return false, true, -1
 	}
 	if reach > responseLiteralDeltaFoldBytes || !d.boundary {
-		return false, false
+		return false, false, -1
 	}
 	if !d.foldReady {
 		d.foldReady = true
 		d.folds, d.foldOK = d.foldWindows()
+		if d.foldOK {
+			for _, window := range d.folds {
+				d.foldPairs.add(window)
+			}
+		}
 	}
 	if !d.foldOK {
-		return false, false
+		return false, false, -1
+	}
+	if len(pairs) > 0 && !d.foldPairs.mayContain(pairs) {
+		return false, true, -1
 	}
 	for _, window := range d.folds {
 		if strings.Contains(window, literal) {
-			return true, true
+			return true, true, -1
 		}
 	}
-	return false, true
+	return false, true, -1
 }
 
 // foldWindows folds the text around each edit, cut only on rune boundaries so

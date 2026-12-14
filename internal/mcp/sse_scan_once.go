@@ -75,12 +75,27 @@ func (o *sseScanOnce) joinText(tail, value string) string {
 // A clean fixed window cannot stand in for the long scan's card pass.
 // Both passes in the long scan spend the same reassembly allowance.
 func (o *sseScanOnce) rollingDLP(tail, value, card string) (scanner.TextDLPResult, []scanner.TextDLPMatch) {
+	return o.rollingDLPSlot("", tail, value, card)
+}
+
+func (o *sseScanOnce) rollingDLPSlot(slot, tail, value, card string) (scanner.TextDLPResult, []scanner.TextDLPMatch) {
 	joined := o.joinText(tail, value)
+	raw := normalize.FixedWindowSuffix(tail, rollingTailSize)
+	var fixed string
+	if raw != "" {
+		fixed = joined[len(tail)-len(raw):]
+	}
+	if slot != "" {
+		scanner.SyncStreamWindow(o.ctx, o.sc, slot, joined, fixed)
+		if card != "" && card != joined && card != fixed {
+			scanner.SyncStreamWindow(o.ctx, o.sc, slot+":card", card, "")
+		}
+	}
 	result, dropped := o.textDLP(joined, card, false)
-	if raw := normalize.FixedWindowSuffix(tail, rollingTailSize); raw != "" && result.Err() == nil {
+	if fixed != "" && result.Err() == nil {
 		// The card view is already bounded separately and stays the same
 		// for the long text and the original raw window.
-		next, nextDropped := o.textDLP(joined[len(tail)-len(raw):], card, false)
+		next, nextDropped := o.textDLP(fixed, card, false)
 		result = mergeInputDLP(result, next)
 		dropped = appendUniqueA2ADLPFindings(dropped, nextDropped)
 	}
@@ -115,6 +130,23 @@ func (o *sseScanOnce) textDLP(text, card string, typed bool) (scanner.TextDLPRes
 		o.dlp = append(o.dlp, sseDLPSeen{text: text, card: card, typed: typed, result: result})
 	}
 	return keepUnsuppressedDLP(result, o.opts.Target, o.opts.Suppress)
+}
+
+// lookupCleanDLP checks whether an identical completed, finding-free non-typed
+// DLP scan with text == card already succeeded on this event. Read-only so
+// variable-sized field loops cannot grow o.dlp.
+func (o *sseScanOnce) lookupCleanDLP(text string) (scanner.TextDLPResult, bool) {
+	if o.ctx.Err() != nil {
+		return scanner.TextDLPResult{}, false
+	}
+	for i := range o.dlp {
+		seen := &o.dlp[i]
+		if !seen.typed && seen.text == text && seen.card == text {
+			o.noteDLP(text, true)
+			return seen.result, true
+		}
+	}
+	return scanner.TextDLPResult{}, false
 }
 
 func (o *sseScanOnce) response(text string) scanner.ResponseScanResult {

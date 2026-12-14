@@ -6,6 +6,7 @@ package scanner
 import (
 	"crypto/sha256"
 	"hash"
+	"hash/maphash"
 	"reflect"
 	"sync"
 
@@ -163,12 +164,10 @@ func sum256String(text string) [sha256.Size]byte {
 	return digest
 }
 
+var assembledPayloadHashSeed = maphash.MakeSeed()
+
 func assembledPayloadFingerprint(text string) assembledPayloadKey {
-	hash := uint64(14695981039346656037)
-	for i := range len(text) {
-		hash = (hash ^ uint64(text[i])) * 1099511628211
-	}
-	return assembledPayloadKey{hash, len(text)}
+	return assembledPayloadKey{maphash.String(assembledPayloadHashSeed, text), len(text)}
 }
 
 // inspectionText verifies the bytes at an inspection boundary. Recursive
@@ -529,6 +528,9 @@ func (m *decodingMemo) reservePayloadBytes(cost int) bool {
 		return false
 	}
 	owner.retainedBytes += cost
+	if m.shared != nil && m.shared.streamScoped {
+		m.shared.ephemeralPayloadBytes += cost
+	}
 	return true
 }
 

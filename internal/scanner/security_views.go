@@ -132,7 +132,7 @@ func (s *Scanner) decodedKnownSecretViewsAfter(text string, decodes *decodingMem
 	}
 	// Consume segments in the same order without allocating the complete
 	// list. The decoder still owns its own budget and continuation state.
-	walkTextDLPSegments(text, func(segment string, _ int) bool {
+	visitKnownSeg := func(segment string, _ int) bool {
 		if decodes.stopRequested() {
 			return false
 		}
@@ -140,7 +140,13 @@ func (s *Scanner) decodedKnownSecretViewsAfter(text string, decodes *decodingMem
 			add(segment, false)
 		}
 		return true
-	})
+	}
+	if minimum < dlpMinSegmentLen || !func() bool {
+		w, ok := decodes.lookupArenaWindow(text)
+		return ok && w.arena.WalkLongSegments(text, w.rawL, w.rawR, minimum, visitKnownSeg)
+	}() {
+		walkTextDLPSegments(text, visitKnownSeg)
+	}
 	return views
 }
 

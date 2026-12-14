@@ -40,6 +40,19 @@ func Corroborated(text string, c Candidate) bool {
 	return paymentContext.MatchString(context) || hasCardExpiry(context) || paymentKey.MatchString(text[left:c.Start])
 }
 
+// MayBeCorroborated reports whether text contains any byte that could
+// participate in paymentContext, paymentKey, or expiryContext (an ASCII letter,
+// '/', or any non-ASCII byte that normalization might fold into one).
+func MayBeCorroborated(text string) bool {
+	for i := range len(text) {
+		b := text[i]
+		if (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '/' || b >= utf8.RuneSelf {
+			return true
+		}
+	}
+	return false
+}
+
 func hasCardExpiry(text string) bool {
 	for _, span := range expiryContext.FindAllStringIndex(text, -1) {
 		before, after := strings.TrimSpace(text[:span[0]]), strings.TrimSpace(text[span[1]:])

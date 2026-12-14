@@ -878,6 +878,7 @@ func (s *Scanner) scanTextDLPViews(ctx context.Context, text, cardView string, o
 	// segment decoding for unrelated credentials that callers still enforce
 	// after destination-specific card suppression.
 	emit := opts.emitWarns
+	origScanSecretLeak := opts.scanSecretLeak
 	opts.emitWarns = false
 	var original TextDLPResult
 	terminalMemos := []*decodingMemo{originalDecodes}
@@ -887,10 +888,38 @@ func (s *Scanner) scanTextDLPViews(ctx context.Context, text, cardView string, o
 	// transforms the memo has registered so far, and the second pass used to
 	// see the first pass's transforms; keep two passes for them.
 	if textDLPSinglePass && text == cardView && !s.hasDLPKeywords() {
-		opts.patterns = textDLPAllPatterns
-		opts.mergedClasses = true
-		originalDecodes.cardSource = true
-		original = s.scanTextForDLPWithDecodes(ctx, text, opts, originalDecodes)
+		usedCardOnlyShortcut := false
+		if shared != nil && !opts.receiptCards && opts.protocolSuffix == "" && len(s.canaryTokens) == 0 {
+			if assemB, ok := shared.checkNonCardClean(s, text, terminalInbound, origScanSecretLeak, opts.skipURLUserinfo); ok {
+				cardAllowance := &assembledAllowance{used: assemB}
+				cardMemo := textDecodingMemo(shared, terminalInbound, cardAllowance, kindInsensitive)
+				cardMemo.receiptDecodes = originalDecodes.receiptDecodes
+				cardMemo.scanCtx = ctx
+				cardMemo.scanStop = originalDecodes.scanStop
+				cardMemo.cardSource = true
+				cardMemo.reassemblyPatternLimit = textDLPCardPatterns
+				cardMemo.assembledBytes = assemB
+				cardOpts := opts
+				cardOpts.patterns = textDLPCardPatterns
+				cardOpts.mergedClasses = false
+				cardOpts.scanSecretLeak = false
+				cards := s.scanTextForDLPWithDecodes(ctx, text, cardOpts, cardMemo)
+				cards = finishAssembled(cards, cardMemo)
+				cardMemo.releaseTextDecodingMemo()
+				if !cards.Incomplete && !cardMemo.incomplete && !cardMemo.reassemblyIncomplete && ctx.Err() == nil {
+					allowance.used = cardAllowance.used
+					original = cards
+					terminalMemos = nil
+					usedCardOnlyShortcut = true
+				}
+			}
+		}
+		if !usedCardOnlyShortcut {
+			opts.patterns = textDLPAllPatterns
+			opts.mergedClasses = true
+			originalDecodes.cardSource = true
+			original = s.scanTextForDLPWithDecodes(ctx, text, opts, originalDecodes)
+		}
 		opts.mergedClasses = false
 		opts.patterns = textDLPCardPatterns
 		opts.scanSecretLeak = false
@@ -902,22 +931,38 @@ func (s *Scanner) scanTextDLPViews(ctx context.Context, text, cardView string, o
 			originalDecodes.reassemblyPatternLimit = textDLPNonCardPatterns
 		}
 		original = s.scanTextForDLPWithDecodes(ctx, text, opts, originalDecodes)
-		cardDecodes := originalDecodes
-		if text != cardView || s.hasGenericCardPatterns() {
-			typedDecodes := textDecodingMemo(shared, terminalInbound, allowance, kindInsensitive)
-			defer typedDecodes.releaseTextDecodingMemo()
-			typedDecodes.receiptDecodes = originalDecodes.receiptDecodes
-			typedDecodes.scanStop = originalDecodes.scanStop
-			typedDecodes.reassemblyPatternLimit = textDLPCardPatterns
-			cardDecodes = typedDecodes
-			cardDecodes.cardText = true
-			terminalMemos = append(terminalMemos, typedDecodes)
-		}
 		opts.patterns = textDLPCardPatterns
 		opts.scanSecretLeak = false
-		cards := s.scanTextForDLPWithDecodes(ctx, cardView, opts, cardDecodes)
-		original.Matches = append(original.Matches, cards.Matches...)
-		original.InformationalMatches = append(original.InformationalMatches, cards.InformationalMatches...)
+		skippedCardPass := false
+		if shared != nil && text != cardView && !s.hasDLPKeywords() && !opts.receiptCards &&
+			opts.protocolSuffix == "" && len(s.canaryTokens) == 0 && isASCIIStreamSafe(cardView) {
+			if cardAssemB, ok := shared.checkCardClean(s, cardView, terminalInbound, opts.skipURLUserinfo); ok {
+				original = finishAssembled(original, originalDecodes)
+				terminalMemos = nil
+				if !original.Incomplete && !originalDecodes.incomplete && !originalDecodes.reassemblyIncomplete &&
+					ctx.Err() == nil && allowance.used+cardAssemB < maxDecodeTotalBytes {
+					allowance.used += cardAssemB
+					skippedCardPass = true
+				}
+			}
+		}
+		if !skippedCardPass {
+			cardDecodes := originalDecodes
+			if text != cardView || s.hasGenericCardPatterns() {
+				typedDecodes := textDecodingMemo(shared, terminalInbound, allowance, kindInsensitive)
+				defer typedDecodes.releaseTextDecodingMemo()
+				typedDecodes.receiptDecodes = originalDecodes.receiptDecodes
+				typedDecodes.scanCtx = ctx
+				typedDecodes.scanStop = originalDecodes.scanStop
+				typedDecodes.reassemblyPatternLimit = textDLPCardPatterns
+				cardDecodes = typedDecodes
+				cardDecodes.cardText = true
+				terminalMemos = append(terminalMemos, typedDecodes)
+			}
+			cards := s.scanTextForDLPWithDecodes(ctx, cardView, opts, cardDecodes)
+			original.Matches = append(original.Matches, cards.Matches...)
+			original.InformationalMatches = append(original.InformationalMatches, cards.InformationalMatches...)
+		}
 	}
 	if !opts.receiptCards && (text != cardView || json.Valid([]byte(text))) {
 		for _, match := range s.corroboratedCardMatches(text) {
@@ -969,7 +1014,7 @@ func (s *Scanner) scanTextDLPViews(ctx context.Context, text, cardView string, o
 			runs = jsonnumber.ScalarIntegerCardRuns(trimmed)
 		}
 	}
-	boundaryRuns := jsonnumber.BoundaryCardRuns(cardView)
+	boundaryRuns := shared.boundaryCardRuns(cardView)
 	for i := range boundaryRuns {
 		if !opts.typedCardView {
 			boundaryRuns[i].NumberOnly = false
@@ -984,13 +1029,41 @@ func (s *Scanner) scanTextDLPViews(ctx context.Context, text, cardView string, o
 			continue
 		}
 		seenRuns[run] = struct{}{}
-		runDecodes := textDecodingMemo(shared, terminalInbound, allowance, kindInsensitive)
-		runDecodes.cardPolicyStrict = run.Reconstructed || run.DerivedNumber
-		runDecodes.scanStop = originalDecodes.scanStop
-		runDecodes.reassemblyPatternLimit = textDLPCardPatterns
-		runResult := s.scanTextForDLPWithDecodes(ctx, run.Digits, opts, runDecodes)
-		runResult = finishAssembled(runResult, runDecodes)
-		runDecodes.releaseTextDecodingMemo()
+		cardStrict := run.Reconstructed || run.DerivedNumber
+		var runResult TextDLPResult
+		cacheableRun := shared != nil && !opts.receiptCards && !s.hasDLPKeywords() && len(run.Digits) <= 64
+		cacheKey := cardRunCacheKey{digits: run.Digits, cardPolicyStrict: cardStrict, inbound: terminalInbound}
+		cacheHit := false
+		if cacheableRun && ctx.Err() == nil && allowance.used < maxDecodeTotalBytes/2 {
+			if entry, ok := shared.lookupCardRun(s, cacheKey); ok && allowance.used+entry.allowanceDelta < maxDecodeTotalBytes/2 {
+				allowance.used += entry.allowanceDelta
+				runResult = TextDLPResult{
+					Clean:                len(entry.matches) == 0,
+					Matches:              slices.Clone(entry.matches),
+					InformationalMatches: slices.Clone(entry.informational),
+				}
+				cacheHit = true
+			}
+		}
+		if !cacheHit {
+			beforeUsed := allowance.used
+			runDecodes := textDecodingMemo(shared, terminalInbound, allowance, kindInsensitive)
+			runDecodes.cardPolicyStrict = cardStrict
+			runDecodes.scanStop = originalDecodes.scanStop
+			runDecodes.reassemblyPatternLimit = textDLPCardPatterns
+			runResult = s.scanTextForDLPWithDecodes(ctx, run.Digits, opts, runDecodes)
+			runResult = finishAssembled(runResult, runDecodes)
+			cleanCache := cacheableRun && !runResult.Incomplete && !runDecodes.incomplete && !runDecodes.reassemblyIncomplete && ctx.Err() == nil
+			runDecodes.releaseTextDecodingMemo()
+			if cleanCache {
+				deltaUsed := max(0, allowance.used-beforeUsed)
+				shared.putCardRun(s, cacheKey, cardRunCacheEntry{
+					matches:        slices.Clone(runResult.Matches),
+					informational:  slices.Clone(runResult.InformationalMatches),
+					allowanceDelta: deltaUsed,
+				})
+			}
+		}
 		for i := range runResult.Matches {
 			if run.RetryOnly && !runResult.Matches[i].cardPrefixRetry {
 				continue
@@ -1007,6 +1080,34 @@ func (s *Scanner) scanTextDLPViews(ctx context.Context, text, cardView string, o
 		}
 	}
 	original = finishAssembled(original, terminalMemos...)
+	if shared != nil && !s.hasDLPKeywords() && !opts.receiptCards &&
+		opts.protocolSuffix == "" && len(s.canaryTokens) == 0 && !original.Incomplete && ctx.Err() == nil &&
+		!originalDecodes.incomplete && !originalDecodes.reassemblyIncomplete {
+		if len(original.Matches) == 0 && len(original.InformationalMatches) == 0 &&
+			len(originalDecodes.reassemblyProduced) == 0 && isASCIIStreamSafe(cardView) {
+			shared.recordCardClean(s, cardView, terminalInbound, opts.skipURLUserinfo, allowance.used)
+		}
+		if text != cardView {
+			allCard := true
+			for i := range original.Matches {
+				if !original.Matches[i].genericCard {
+					allCard = false
+					break
+				}
+			}
+			if allCard {
+				for i := range original.InformationalMatches {
+					if !original.InformationalMatches[i].genericCard {
+						allCard = false
+						break
+					}
+				}
+			}
+			if allCard && len(originalDecodes.reassemblyProduced) == 0 {
+				shared.recordNonCardClean(s, text, terminalInbound, origScanSecretLeak, opts.skipURLUserinfo, originalDecodes.assembledBytes)
+			}
+		}
+	}
 	original.Matches, original.InformationalMatches = partitionTextDLPMatches(original.Matches, original.InformationalMatches)
 	original.Clean = len(original.Matches) == 0 && !original.Incomplete
 	if emit {
@@ -1082,6 +1183,9 @@ func (s *Scanner) scanTextForDLPDetectors(ctx context.Context, text string, opts
 }
 
 func (s *Scanner) scanTextForDLPDetectorsInner(ctx context.Context, text string, opts textDLPOptions, decodes *decodingMemo) TextDLPResult {
+	if res, ok := s.tryDLPDeltaClean(ctx, text, opts, decodes); ok {
+		return res
+	}
 	// Pattern matching stops at the first enforced credential. That skip must
 	// not drop a later segment whose decode hits a work bound: the outer
 	// refusal reads the memo after this function returns, and an audience
@@ -1295,7 +1399,7 @@ func (s *Scanner) scanTextForDLPDetectorsInner(ctx context.Context, text string,
 		// decodes are not repeated. Receipt scans and scans sharing one
 		// message's decodes keep the same record.
 		seedClean := decodes.seedCleanStore()
-		walkTextDLPSegments(seedText, func(seg string, _ int) bool {
+		seedVisit := func(seg string, _ int) bool {
 			if len(seg) < 20 { // seed phrases are long; skip short segments
 				return true
 			}
@@ -1314,7 +1418,10 @@ func (s *Scanner) scanTextForDLPDetectorsInner(ctx context.Context, text string,
 				segCleanCheck = append(segCleanCheck, seg)
 			}
 			return true
-		})
+		}
+		if w, ok := decodes.lookupArenaWindow(seedText); !ok || !w.arena.WalkLongSegments(seedText, w.rawL, w.rawR, 20, seedVisit) {
+			walkTextDLPSegments(seedText, seedVisit)
+		}
 		// Seed matching preserves word boundaries. Expand tag-bearing raw and
 		// existing decoded candidates through the shared bounded graph, without
 		// normalizing unrelated binary decodes into additional seed views.
@@ -1498,6 +1605,9 @@ func (s *Scanner) scanTextForDLPDetectorsInner(ctx context.Context, text string,
 			matches = append(matches, s.decodePositionedTextSegmentsSkip(view.text, decodes, opts.patterns, gate, viewPositions, wholeCleanedClean && view.text == cleaned)...)
 		}
 		if !gate.done() {
+			if !decodes.stopRequested() && decodes != nil && decodes.reassemblyDeferred {
+				budgetViews = nil
+			}
 			matches = append(matches, s.decodeSplitHexRunsWithDecodes(text, decodes, opts.patterns, gate)...)
 		}
 	}
@@ -1532,6 +1642,7 @@ func (s *Scanner) scanTextForDLPDetectorsInner(ctx context.Context, text string,
 		enforced, informational = finishTextDLPMatches(matches, coreMatches, canaryMatches)
 	}
 	if len(enforced) == 0 && len(informational) == 0 {
+		s.recordDLPDeltaParent(ctx, text, imageSource, beforeRedaction, cleaned, htmlDecoded, opts, decodes)
 		return TextDLPResult{Clean: !decodes.terminalCanceled()}
 	}
 
@@ -2520,16 +2631,25 @@ func (s *Scanner) decodePositionedTextSegmentsSkip(text string, decodes *decodin
 	source := decodes.reassemblySegmentSource(text)
 	defer source.release()
 	var matches []TextDLPMatch
-	seenClean := make(map[string]struct{})
-	positions.walkSegments(text, func(seg string, start int) bool {
+	var seenClean map[string]struct{}
+	skipShort := decodes == nil || (!decodes.reassemblyDeferred && decodes.reassemblyPlan != nil && decodes.reassemblyPlan.assembled.nestedMinimum >= dlpMinSegmentLen)
+	visitSeg := func(seg string, start int) bool {
 		if decodes.stopRequested() {
 			return false
 		}
-		if _, dup := seenClean[seg]; dup {
+		if skipShort && len(seg) < dlpMinSegmentLen {
 			return true
 		}
+		if seenClean != nil {
+			if _, dup := seenClean[seg]; dup {
+				return true
+			}
+		}
 		source.observeAt(seg, start)
-		if len(seg) < 10 || (wholeMatchedClean && seg == text) {
+		if len(seg) < dlpMinSegmentLen || (wholeMatchedClean && seg == text) {
+			if seenClean == nil {
+				seenClean = make(map[string]struct{})
+			}
 			seenClean[seg] = struct{}{}
 			return true
 		}
@@ -2547,10 +2667,19 @@ func (s *Scanner) decodePositionedTextSegmentsSkip(text string, decodes *decodin
 			}
 		}
 		if !matched {
+			if seenClean == nil {
+				seenClean = make(map[string]struct{})
+			}
 			seenClean[seg] = struct{}{}
 		}
 		return true
-	})
+	}
+	if !skipShort || !func() bool {
+		w, ok := decodes.lookupArenaWindow(text)
+		return ok && w.arena.WalkLongSegments(text, w.rawL, w.rawR, dlpMinSegmentLen, visitSeg)
+	}() {
+		positions.walkSegments(text, visitSeg)
+	}
 	return matches
 }
 

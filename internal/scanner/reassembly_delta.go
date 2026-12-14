@@ -79,6 +79,8 @@ func (a *assembledPlan) computeCueMargins() {
 		litMargin := assembledBytesToSymbols(litBackBytes+litFwdBytes, c.width) + maxNeedle
 
 		maxShapeReach := 0
+		maxShapeThresh := 0
+		maxAdmitBytes := max(litBackBytes+litFwdBytes, maxLitBytes)
 		for _, s := range a.shapes {
 			reachBytes := min(s.minimum, maxReassembledTokenLen)
 			if s.window > 0 {
@@ -86,7 +88,12 @@ func (a *assembledPlan) computeCueMargins() {
 			}
 			reachSyms := max(128, assembledBytesToSymbols(reachBytes, c.width))
 			maxShapeReach = max(maxShapeReach, reachSyms)
+			thresh := max(1, min(128, s.minimum*8/c.width-2))
+			maxShapeThresh = max(maxShapeThresh, thresh)
+			maxAdmitBytes = max(maxAdmitBytes, reachBytes)
 		}
+		a.zeroCueBackSyms[codec] = max(maxNeedle, maxShapeThresh)
+		a.zeroAdmitBackSyms[codec] = assembledBytesToSymbols(maxAdmitBytes, c.width) + maxNeedle + 2*c.quantum
 		shapeMargin := 2 * maxShapeReach
 		// Cover two leading runes for relaxSingleGluedBoundary plus one
 		// trailing rune for a right word boundary.

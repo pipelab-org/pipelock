@@ -68,12 +68,14 @@ func (p *knownPrefixProbe) noteRecovery(value string, kind encodedTokenKind, wid
 type outboundDecodePause struct{ state *outboundDecodeState }
 
 type outboundDecodeOptions struct {
-	includeURL bool
-	minPrefix  int
-	withHTML   bool
-	sources    *keywordDecodeSources
-	pause      *outboundDecodePause
-	probe      *knownPrefixProbe
+	includeURL  bool
+	minPrefix   int
+	withHTML    bool
+	sources     *keywordDecodeSources
+	pause       *outboundDecodePause
+	probe       *knownPrefixProbe
+	arenaWin    *arenaWindowBinding
+	arenaShared *sharedDecodes
 }
 
 type outboundDecodeState struct {
@@ -182,7 +184,15 @@ func decodeOutboundWalk(out []decodedResult, queue []string, start []decodedResu
 	views := scratch[:0]
 	for head := 0; head < len(queue); head++ {
 		var stepComplete bool
-		views, stepComplete = decodeEncodingsOnceProbed(views[:0], queue[head], opts.includeURL, opts.minPrefix, opts.withHTML, opts.probe)
+		var stepArena *arenaWindowBinding
+		if head == 0 {
+			stepArena = opts.arenaWin
+		} else if opts.arenaShared != nil && len(queue[head]) >= 256 {
+			if w, ok := opts.arenaShared.lookupArenaWindowFor(queue[head], nil); ok {
+				stepArena = &w
+			}
+		}
+		views, stepComplete = decodeEncodingsOnceProbedWithArena(views[:0], queue[head], opts.includeURL, opts.minPrefix, opts.withHTML, opts.probe, stepArena)
 		complete = complete && stepComplete
 		charged := head < freeRoots
 		shortParent := opts.probe != nil && len(queue[head]) < opts.probe.minimum
@@ -259,7 +269,7 @@ func decodeKnownEncodingsForScan(text string, includeURL bool, minPrefix int, mo
 	var queue [8]string
 	var views [32]decodedResult
 	var pause outboundDecodePause
-	collected, complete := decodeOutboundWalk(views[:0], append(queue[:0], text), nil, &seen, outboundDecodeOptions{includeURL: includeURL, minPrefix: minPrefix, pause: &pause})
+	collected, complete := decodeOutboundWalk(views[:0], append(queue[:0], text), nil, &seen, outboundDecodeOptions{includeURL: includeURL, minPrefix: minPrefix, pause: &pause, arenaWin: mode.arenaWin, arenaShared: mode.arenaShared})
 	collected, phasesComplete := finishDecodePhases(text, collected, &seen, decodePhaseOptions{includeURL: includeURL, minPrefix: minPrefix, mode: mode})
 	complete = complete && phasesComplete
 	if pause.state != nil && phasesComplete {

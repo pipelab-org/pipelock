@@ -1409,8 +1409,12 @@ func ScanA2AStreamWithOptions(ctx context.Context, body io.Reader, w io.Writer, 
 	// The field tails join each JSON field only with its own earlier content.
 	fieldTail := tails.fieldTails()
 	fieldInjectionTail := tails.fieldTails()
+	fieldInjRolling := make(map[string]*scanner.RollingResponse)
+	eventCtx, nextEventDecodes, releaseEventDecodes := scanner.WithStreamSharedDecodes(ctx)
+	defer releaseEventDecodes()
 
 	for {
+		nextEventDecodes()
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
@@ -1461,7 +1465,7 @@ func ScanA2AStreamWithOptions(ctx context.Context, body io.Reader, w io.Writer, 
 		}
 
 		// Field-walk the event data payload.
-		eventResult := scanA2ABody(ctx, event, sc, cfg, nil)
+		eventResult := scanA2ABody(eventCtx, event, sc, cfg, nil)
 		if !eventResult.Clean {
 			if eventResult.InspectionIncomplete {
 				return fmt.Errorf("%w: %s", ErrSSEStreamScanError, eventResult.Reason)
@@ -1484,7 +1488,7 @@ func ScanA2AStreamWithOptions(ctx context.Context, body io.Reader, w io.Writer, 
 		// SSE metadata is string-valued (WHATWG server-sent events). Inspect
 		// each value before envelope joins can remove a credential boundary.
 		for _, metadata := range []string{reader.LastEventID(), reader.LastEventType(), reader.LastRetry()} {
-			dlpResult := sc.ScanTextForDLP(ctx, metadata)
+			dlpResult := sc.ScanTextForDLP(eventCtx, metadata)
 			if err := dlpResult.Err(); err != nil {
 				return fmt.Errorf("%w: %w", ErrSSEStreamScanError, err)
 			}
@@ -1499,7 +1503,7 @@ func ScanA2AStreamWithOptions(ctx context.Context, body io.Reader, w io.Writer, 
 			return fmt.Errorf("%w: injection in sse metadata: %s",
 				sseFindingCause(ErrA2AStreamFinding, session.FindingWording), sseInjectionNames(injResult.Matches))
 		}
-		dlpResult := sc.ScanTextForDLPWithCardView(ctx, canonical, cardCanonical)
+		dlpResult := sc.ScanTextForDLPWithCardView(eventCtx, canonical, cardCanonical)
 		if err := dlpResult.Err(); err != nil {
 			return fmt.Errorf("%w: %w", ErrSSEStreamScanError, err)
 		}
@@ -1516,9 +1520,10 @@ func ScanA2AStreamWithOptions(ctx context.Context, body io.Reader, w io.Writer, 
 			return fmt.Errorf("%w: input exceeds maximum inspectable nesting depth", ErrSSEStreamScanError)
 		}
 		var crossInjectionMatches []scanner.ResponseMatch
+		var responseWork scanner.ResponseEvent
 		if currentText != "" {
 			for i, view := range injectionTail.views(currentText) {
-				tailResult := injectionTail.scan[i].Scan(ctx, sc, view, "", nil)
+				tailResult := injectionTail.scan[i].ScanEvent(ctx, sc, view, "", nil, &responseWork)
 				if tailResult.Failed() {
 					return fmt.Errorf("%w: response scan incomplete: %s", ErrSSEStreamScanError, tailResult.ScanError)
 				}
@@ -1527,7 +1532,20 @@ func ScanA2AStreamWithOptions(ctx context.Context, body io.Reader, w io.Writer, 
 		}
 		frame := extract.ParseFieldTailFrame(event)
 		for _, view := range fieldInjectionTail.Views(frame) {
-			tailResult := sc.ScanResponse(ctx, view.Joined)
+			var tailResult scanner.ResponseScanResult
+			var rolling *scanner.RollingResponse
+			if view.Key != "" {
+				rolling = fieldInjRolling[view.Key]
+				if rolling == nil && len(fieldInjRolling) < 2*(extract.FieldTailMaxPaths+4) {
+					rolling = &scanner.RollingResponse{}
+					fieldInjRolling[view.Key] = rolling
+				}
+			}
+			if rolling != nil {
+				tailResult = rolling.ScanEvent(ctx, sc, view.Joined, "", nil, &responseWork)
+			} else {
+				tailResult = sc.ScanResponse(ctx, view.Joined)
+			}
 			if tailResult.Failed() {
 				return fmt.Errorf("%w: response scan incomplete: %s", ErrSSEStreamScanError, tailResult.ScanError)
 			}
@@ -1538,13 +1556,13 @@ func ScanA2AStreamWithOptions(ctx context.Context, body io.Reader, w io.Writer, 
 		}
 		if dlpTail := rollingDLP.String(); dlpTail != "" && currentText != "" {
 			cardBoundary := jsonnumber.CardBoundary(previousLastNumber, currentFirstNumber)
-			dlpResult := scanA2ARollingDLP(ctx, sc, dlpTail, currentText, cardTail+cardBoundary+currentCardText)
+			dlpResult := scanA2ARollingDLP(eventCtx, sc, dlpTail, currentText, cardTail+cardBoundary+currentCardText)
 			if err := dlpResult.Err(); err != nil {
 				return fmt.Errorf("%w: %w", ErrSSEStreamScanError, err)
 			}
 			if len(dlpResult.Findings()) > 0 && scanner.CardRunAction(dlpResult.Findings(), config.ActionBlock) == config.ActionWarn {
 				var err error
-				dlpResult, err = scanNewSSEDLPWarnings(ctx, sc, dlpResult, sseDLPContinuation{tail: dlpTail, value: currentText, cardTail: cardTail, cardValue: cardBoundary + currentCardText, typed: true, current: eventResult.DLPFindings}, GenericSSEScanOptions{})
+				dlpResult, err = scanNewSSEDLPWarnings(eventCtx, sc, dlpResult, sseDLPContinuation{tail: dlpTail, value: currentText, cardTail: cardTail, cardValue: cardBoundary + currentCardText, typed: true, current: eventResult.DLPFindings}, GenericSSEScanOptions{})
 				if err != nil {
 					return err
 				}
@@ -1562,13 +1580,13 @@ func ScanA2AStreamWithOptions(ctx context.Context, body io.Reader, w io.Writer, 
 		// those wrapper fields cannot hide a split card.
 		numberText, numberCard := extract.JSONNumberStreamViews(event)
 		if numberTail != "" && numberText != "" {
-			result := sc.ScanTextForDLPWithTypedCardView(ctx, numberTail+numberText, numberCardTail+jsonnumber.NumberBoundary+numberCard)
+			result := sc.ScanTextForDLPWithTypedCardView(eventCtx, numberTail+numberText, numberCardTail+jsonnumber.NumberBoundary+numberCard)
 			if err := result.Err(); err != nil {
 				return fmt.Errorf("%w: %w", ErrSSEStreamScanError, err)
 			}
 			if len(result.Findings()) > 0 && scanner.CardRunAction(result.Findings(), config.ActionBlock) == config.ActionWarn {
 				var err error
-				result, err = scanNewSSEDLPWarnings(ctx, sc, result, sseDLPContinuation{tail: numberTail, value: numberText, cardTail: numberCardTail, cardValue: jsonnumber.NumberBoundary + numberCard, typed: true, current: eventResult.DLPFindings}, GenericSSEScanOptions{})
+				result, err = scanNewSSEDLPWarnings(eventCtx, sc, result, sseDLPContinuation{tail: numberTail, value: numberText, cardTail: numberCardTail, cardValue: jsonnumber.NumberBoundary + numberCard, typed: true, current: eventResult.DLPFindings}, GenericSSEScanOptions{})
 				if err != nil {
 					return err
 				}
@@ -1588,13 +1606,20 @@ func ScanA2AStreamWithOptions(ctx context.Context, body io.Reader, w io.Writer, 
 		}
 
 		for _, view := range fieldTail.Views(frame) {
-			dlpResult := sc.ScanTextForDLP(ctx, view.Joined)
+			if view.Key != "" {
+				if baseKey, isRaw := strings.CutSuffix(view.Key, "\x00raw"); isRaw {
+					scanner.RegisterStreamSubWindow(eventCtx, sc, "field:"+baseKey, view.Joined)
+				} else {
+					scanner.SyncStreamWindow(eventCtx, sc, "field:"+view.Key, view.Joined, "")
+				}
+			}
+			dlpResult := sc.ScanTextForDLP(eventCtx, view.Joined)
 			if err := dlpResult.Err(); err != nil {
 				return fmt.Errorf("%w: %w", ErrSSEStreamScanError, err)
 			}
 			if len(dlpResult.Findings()) > 0 && scanner.CardRunAction(dlpResult.Findings(), config.ActionBlock) == config.ActionWarn {
 				var err error
-				dlpResult, err = scanNewSSEDLPWarnings(ctx, sc, dlpResult, sseDLPContinuation{tail: view.Tail, value: view.Value, cardTail: view.Tail, cardValue: view.Value, current: eventResult.DLPFindings}, GenericSSEScanOptions{})
+				dlpResult, err = scanNewSSEDLPWarnings(eventCtx, sc, dlpResult, sseDLPContinuation{tail: view.Tail, value: view.Value, cardTail: view.Tail, cardValue: view.Value, current: eventResult.DLPFindings}, GenericSSEScanOptions{})
 				if err != nil {
 					return err
 				}
@@ -1842,9 +1867,15 @@ func buildA2AReason(result A2AScanResult) string {
 // fixed window and card view are identical and independently clean.
 func scanA2ARollingDLP(ctx context.Context, sc *scanner.Scanner, tail, value, card string) scanner.TextDLPResult {
 	raw := normalize.FixedWindowSuffix(tail, rollingTailSize)
-	result := sc.ScanTextForDLPWithTypedCardView(ctx, tail+value, card)
-	if raw != "" && result.Err() == nil {
-		result = mergeInputDLP(result, sc.ScanTextForDLPWithTypedCardView(ctx, raw+value, card))
+	joined := tail + value
+	var fixed string
+	if raw != "" {
+		fixed = raw + value
+	}
+	scanner.SyncStreamWindow(ctx, sc, "a2a_rolling", joined, fixed)
+	result := sc.ScanTextForDLPWithTypedCardView(ctx, joined, card)
+	if fixed != "" && result.Err() == nil {
+		result = mergeInputDLP(result, sc.ScanTextForDLPWithTypedCardView(ctx, fixed, card))
 	}
 	return result
 }

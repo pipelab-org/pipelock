@@ -8,8 +8,9 @@ import (
 	"sync"
 )
 
-// Fingerprints use the FNV-1a recurrence published by hash/fnv. They are only
-// an index: exact projection comparison, or equality of SHA-256 projection
+// Fingerprints use a polynomial rolling hash (hash*B + (v+1)) so arena windows
+// can compute exact range fingerprints in O(1) via prefix subtraction. They are
+// only an index: exact projection comparison, or equality of SHA-256 projection
 // digests for a replayed payload, is required before reusing work.
 type (
 	assembledProjection struct {
@@ -26,9 +27,6 @@ type (
 )
 
 func assembledFingerprint(text string) (out [5]assembledProjection) {
-	for i := range out {
-		out[i].hash = 14695981039346656037
-	}
 	// Keep independent accumulators for the five RFC alphabets so their
 	// hash updates can overlap. The symbol order within each lane is unchanged.
 	for i := range len(text) {
@@ -47,7 +45,7 @@ func assembledFingerprint(text string) (out [5]assembledProjection) {
 
 func (p *assembledProjection) add(v int16) {
 	if v >= 0 {
-		p.hash = (p.hash ^ uint64(v)) * 1099511628211
+		p.hash = p.hash*polyHashBase + uint64(v+1)
 		p.symbols++
 	}
 }
@@ -248,7 +246,40 @@ func (m *decodingMemo) assembledSkip(view int) uint8 {
 		return 0
 	}
 	text := m.pendingText(view)
-	fingerprint := assembledFingerprint(text)
+	// compactTextDLPWhitespace only strips Unicode whitespace and repairs
+	// malformed non-ASCII bytes; every RFC 4648 / hex symbol is printable
+	// non-whitespace ASCII, so all five codec projections are mathematically
+	// identical to its source view.
+	if m.compactReady && text == m.compactText {
+		if srcID, ok := m.findView(m.compactSource); ok && srcID < view &&
+			(!m.textualView(text) || m.textualView(m.compactSource)) {
+			for codec := range reassemblyCodecs {
+				m.replayKeywords(view, srcID, codec)
+			}
+			return 31
+		}
+	}
+	// Stripping only ASCII C0/DEL control bytes leaves every RFC 4648 / hex
+	// symbol untouched, so all five codec projections are identical to source.
+	if m.asciiStripText != "" && text == m.asciiStripText && m.asciiStripSource != text {
+		if srcID, ok := m.findView(m.asciiStripSource); ok && srcID < view &&
+			(!m.textualView(text) || m.textualView(m.asciiStripSource)) {
+			for codec := range reassemblyCodecs {
+				m.replayKeywords(view, srcID, codec)
+			}
+			return 31
+		}
+	}
+	var fingerprint [5]assembledProjection
+	if w, ok := m.lookupArenaWindow(text); ok {
+		if fp, fpOK := w.arena.AssembledFingerprint(w.rawL, w.rawR); fpOK {
+			fingerprint = fp
+		} else {
+			fingerprint = assembledFingerprint(text)
+		}
+	} else {
+		fingerprint = assembledFingerprint(text)
+	}
 	var skip uint8
 	for codec, key := range fingerprint {
 		first := &m.assembledProjectionFirst[codec]

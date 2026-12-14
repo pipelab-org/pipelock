@@ -68,7 +68,21 @@ func (b *assembledBudget) chargesFor(text string) *assembledCharges {
 		return nil
 	}
 	c := new(assembledCharges)
-	for codec, projection := range assembledFingerprint(text) {
+	var fp [5]assembledProjection
+	if b.memo != nil {
+		if w, ok := b.memo.lookupArenaWindow(text); ok {
+			if afp, fpOK := w.arena.AssembledFingerprint(w.rawL, w.rawR); fpOK {
+				fp = afp
+			} else {
+				fp = assembledFingerprint(text)
+			}
+		} else {
+			fp = assembledFingerprint(text)
+		}
+	} else {
+		fp = assembledFingerprint(text)
+	}
+	for codec, projection := range fp {
 		key := assembledChargeKey{projection, codec}
 		var digest [sha256.Size]byte
 		digested := false

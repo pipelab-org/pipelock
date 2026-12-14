@@ -20,6 +20,10 @@ import (
 // entire walk; budget/cap boundaries and phase-closure doubts still fall back
 // to the canonical walk.
 func decodeKnownPrefixDelta(key decodingMemoKey, base decodedRun) (memoDecode, bool) {
+	return decodeKnownPrefixDeltaWithArena(key, base, nil, nil)
+}
+
+func decodeKnownPrefixDeltaWithArena(key decodingMemoKey, base decodedRun, arenaWin *arenaWindowBinding, shared *sharedDecodes) (memoDecode, bool) {
 	steps := base.knownSteps
 	minimum := key.minPrefix
 	if minimum <= 0 || (!key.inbound && key.knownCredit <= 0) || (key.inbound && len(key.text) > maxDecodeTotalBytes) ||
@@ -52,23 +56,29 @@ func decodeKnownPrefixDelta(key decodingMemoKey, base decodedRun) (memoDecode, b
 		reusedStep := false
 		if head < 0 {
 			step := steps[0]
-			if !deltaStepMayShiftTrailing(text, step) {
-				expected := base.views[:step.end]
-				views = decodeKnownPrefixDeltaOnceInto(views[:0], text, expected, step, minimum)
+			expected := base.views[:step.end]
+			if !deltaStepMayShiftTrailing(text, expected, step) {
+				views = decodeKnownPrefixDeltaOnceIntoWithArena(views[:0], text, expected, step, minimum, arenaWin)
 				reusedStep = true
 			}
 		} else if k, isBase := baseIdx[text]; isBase {
 			stepStart := int(steps[k-1].end)
 			step := steps[k]
-			if stepStart <= basePrefix && !deltaStepMayShiftTrailing(text, step) {
-				expected := base.views[stepStart:step.end]
+			expected := base.views[stepStart:step.end]
+			if stepStart <= basePrefix && !deltaStepMayShiftTrailing(text, expected, step) {
 				views = decodeKnownPrefixDeltaOnceInto(views[:0], text, expected, step, minimum)
 				reusedStep = true
 			}
 		}
 		if !reusedStep {
 			var complete bool
-			views, complete = decodeEncodingsOnceInto(views[:0], text, key.includeURL, key.minPrefix, false)
+			var stepArena *arenaWindowBinding
+			if head >= 0 && shared != nil && len(text) >= 256 {
+				if w, ok := shared.lookupArenaWindowFor(text, nil); ok {
+					stepArena = &w
+				}
+			}
+			views, complete = decodeEncodingsOnceProbedWithArena(views[:0], text, key.includeURL, key.minPrefix, false, nil, stepArena)
 			if !complete || !deltaDecodePhasesClosed(text, views) {
 				return memoDecode{}, false
 			}
@@ -111,9 +121,20 @@ func decodeKnownPrefixDelta(key decodingMemoKey, base decodedRun) (memoDecode, b
 // deltaStepMayShiftTrailing guards the rare case where raw base32 prefix
 // recovery replaces a shorter EOF base32 view and a later JSON-unicode or URL
 // phase on the same node could previously have been deduplicated against that
-// replaced view.
-func deltaStepMayShiftTrailing(text string, step knownPrefixStep) bool {
+// replaced view. If this step added no base32 view to seen, no view can vanish
+// from seen before the trailing phases.
+func deltaStepMayShiftTrailing(text string, expected []decodedResult, step knownPrefixStep) bool {
 	if step.recovery&decoderBase32 == 0 {
+		return false
+	}
+	hasBase32 := false
+	for _, v := range expected {
+		if v.encoding == encodingBase32 {
+			hasBase32 = true
+			break
+		}
+	}
+	if !hasBase32 {
 		return false
 	}
 	return strings.IndexByte(text, '%') >= 0 || strings.IndexByte(text, '+') >= 0 || strings.Contains(text, `\u`)
@@ -138,9 +159,14 @@ func deltaDecodePhasesClosed(text string, views []decodedResult) bool {
 // replace a shorter EOF decode. All other views are copied from the base step.
 // The extra stripped hex alphabet is last among the binary decodes.
 func decodeKnownPrefixDeltaOnceInto(out []decodedResult, text string, base []decodedResult, step knownPrefixStep, minimum int) []decodedResult {
+	return decodeKnownPrefixDeltaOnceIntoWithArena(out, text, base, step, minimum, nil)
+}
+
+func decodeKnownPrefixDeltaOnceIntoWithArena(out []decodedResult, text string, base []decodedResult, step knownPrefixStep, minimum int, arenaWin *arenaWindowBinding) []decodedResult {
 	if step.recovery == 0 && !step.extraHex {
 		return append(out, base...)
 	}
+	useArena := arenaWin != nil && arenaWin.arena != nil && !arenaWin.arena.failed && arenaWin.text == text
 	for len(base) > 0 && decodedBinaryClass(base[0].encoding) == 0 &&
 		base[0].encoding != encodingJSONUnicode && base[0].encoding != encodingURL {
 		out = append(out, base[0])
@@ -158,14 +184,33 @@ func decodeKnownPrefixDeltaOnceInto(out []decodedResult, text string, base []dec
 			case decoderHex:
 				out = appendHexDecodes(out, text, minimum, nil)
 			case decoderBase64:
-				out = appendBase64Decodes(out, text, minimum, nil)
+				if useArena {
+					out = appendBase64WithArena(out, text, minimum, nil, arenaWin)
+				} else {
+					out = appendBase64Decodes(out, text, minimum, nil)
+				}
 			case decoderBase32:
-				out = appendKnownBase32Views(out, text, minimum)
+				if useArena {
+					out = appendKnownBase32WithArena(out, text, minimum, arenaWin)
+				} else {
+					out = appendKnownBase32Views(out, text, minimum)
+				}
 			}
 		}
 		base = base[end:]
 	}
 	if step.extraHex && step.recovery&decoderBase32 == 0 {
+		if useArena {
+			if paddedHex, rawHex, _, _, ok := arenaWin.arena.ArenaStrippedCarrierDecodesFull(4, arenaWin.rawL, arenaWin.rawR, minimum, arenaWin.shared); ok {
+				if paddedHex != "" {
+					out = append(out, decodedResult{text: paddedHex, encoding: encodingBase32})
+				}
+				if rawHex != "" {
+					out = append(out, decodedResult{text: rawHex, encoding: encodingBase32})
+				}
+				return append(out, base...)
+			}
+		}
 		if token := normalizeFoldedToken(text, encodedTokenBase32Hex); token != "" {
 			out = appendBase32AlphabetDecodes(out, token, minimum, base32HexAlphabet, nil)
 		}

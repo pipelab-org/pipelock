@@ -14,8 +14,18 @@ import (
 // response views. Call Scan serially. The standard matcher checks the changed
 // regions or reruns a pattern when it cannot prove a safe local check.
 type RollingResponse struct {
-	scanner *Scanner
-	parent  *responseDeltaParent
+	scanner      *Scanner
+	parent       *responseDeltaParent
+	streamParent *responseStreamParent
+	// Ping-pong literal memo scratch maps reused across serial ScanEvent calls
+	// so parent.literals and the current scan's memo never alias and never
+	// re-allocate a fresh map on every event.
+	litPool      [2][matchingVowel + 1]responseLiteralMemo
+	posPool      [2][matchingVowel + 1]map[responseLiteralKey]int
+	litSlot      int
+	streamLitBuf [2][rsTrackCount][]int32
+	streamSlot   int
+	streamMisses uint8
 }
 
 // Scan performs a full response assessment, reusing eligible pattern work
@@ -59,48 +69,73 @@ func (w *ResponseEvent) decoded(sc *Scanner, text string) *responseMatchMemo {
 
 // ScanEvent performs the same assessment as Scan with optional per-event scratch.
 func (r *RollingResponse) ScanEvent(ctx context.Context, sc *Scanner, text, target string, suppress []config.SuppressEntry, work *ResponseEvent) ResponseScanResult {
+	hadStreamParent := r.streamParent != nil
+	if res, ok := r.tryStreamDelta(ctx, sc, text); ok {
+		r.streamMisses = 0
+		return res
+	}
+	if hadStreamParent && r.streamMisses < 4 {
+		r.streamMisses++
+	}
 	if len(text) > normalize.StreamTailMaxBytes+(8<<10) {
 		r.parent = nil
+		r.streamParent = nil
 		return sc.ScanResponseWithSuppress(ctx, text, target, suppress)
 	}
-	memo := newResponseMatchMemo(len(text))
+	memo := newRollingResponseMatchMemo(len(text))
 	if memo == nil {
 		r.parent = nil
+		r.streamParent = nil
 		return sc.ScanResponseWithSuppress(ctx, text, target, suppress)
 	}
 	memo.event = work
 	if r.scanner == sc {
 		memo.deltaParent = r.parent
 	}
+	nextSlot := r.litSlot ^ 1
+	memo.literalPool = &r.litPool[nextSlot]
+	memo.posPool = &r.posPool[nextSlot]
 	result := sc.scanResponseWithSuppressMemo(ctx, text, target, suppress, false, memo)
-	r.scanner, r.parent = sc, nil
-	if ctx.Err() == nil && result.Clean && !result.Failed() && !result.InspectionIncomplete && memo.deltaProof.hasNegatives() {
-		parent := newResponseDeltaParent(injectionDecodeView{text: text, proof: memo.deltaProof})
-		for kind, view := range memo.normalized {
-			if !view.ready || len(parent.proof[kind]) == 0 || view.source != view.text {
-				continue
+	r.scanner, r.parent, r.streamParent = sc, nil, nil
+	if ctx.Err() == nil && result.Clean && !result.Failed() && !result.InspectionIncomplete {
+		if r.streamMisses < 2 && len(result.Matches) == 0 && len(result.WarnedMatches) == 0 && len(result.SuppressedMatches) == 0 && len(result.ObservedCoreMatches) == 0 && !result.StegoDetected {
+			if sp := r.buildStreamParent(sc, text); sp != nil {
+				r.streamParent = sp
+				return result
 			}
-			source := parent.raw
-			if kind == int(matchingLeet) || kind == int(matchingVowel) {
-				if !parent.ready[matchingPrimary] {
+		}
+		if memo.deltaProof.hasNegatives() {
+			parent := newResponseDeltaParent(injectionDecodeView{text: text, proof: memo.deltaProof})
+			for kind, view := range memo.normalized {
+				if !view.ready || len(parent.proof[kind]) == 0 {
 					continue
 				}
-				source = parent.text[matchingPrimary]
+				source := parent.raw
+				if kind == int(matchingLeet) || kind == int(matchingVowel) {
+					if !parent.ready[matchingPrimary] {
+						continue
+					}
+					source = parent.text[matchingPrimary]
+				}
+				if view.source == source {
+					parent.text[kind], parent.ready[kind] = view.text, true
+				}
 			}
-			if view.source == source {
-				// The result is already retained as the source.
-				parent.text[kind], parent.ready[kind] = source, true
+			parent.stable = parent.raw != "" && memo.stableSource == parent.raw
+			for kind, text := range memo.matched {
+				// Completed searches are facts about this exact text. The next
+				// view uses them only after comparing its parent text with it.
+				if view := memo.filterViews[text]; text != "" && view != nil && len(view.literals) != 0 {
+					ascii := view.ascii
+					if !view.asciiChecked && len(view.literalPos) > 0 {
+						ascii = isASCII(text)
+					}
+					parent.literals[kind] = responseDeltaLiterals{text: text, known: view.literals, pos: view.literalPos, ascii: ascii}
+				}
 			}
+			r.parent = parent
+			r.litSlot = nextSlot
 		}
-		parent.stable = parent.raw != "" && memo.stableSource == parent.raw
-		for kind, text := range memo.matched {
-			// Completed searches are facts about this exact text. The next
-			// view uses them only after comparing its parent text with it.
-			if view := memo.filterViews[text]; text != "" && view != nil && len(view.literals) != 0 {
-				parent.literals[kind] = responseDeltaLiterals{text: text, known: view.literals}
-			}
-		}
-		r.parent = parent
 	}
 	return result
 }

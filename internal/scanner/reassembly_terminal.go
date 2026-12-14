@@ -24,19 +24,21 @@ import (
 // Inputs are raw bytes; non-alphabet bytes do not advance the symbol index.
 // This terminal handles one RFC layer, with no sparse or escape transducer.
 type assembledPlan struct {
-	nestedHex       bool
-	nestedMinimum   int
-	shapeGroups     [textDLPCardPatterns + 1][2][5][]assembledShapeGroup
-	shapes          []*assembledShape
-	unscreened      []int // Named residuals; these retain only historical scanner coverage.
-	admitted        []*regexp.Regexp
-	active          []bool
-	decoderAllowed  []bool
-	raw             [5]literalAutomaton[reassemblyNeedle]
-	verify          []*regexp.Regexp
-	literalBytes    []int
-	patternMaxBytes []int
-	cueMargin       [5]int
+	nestedHex         bool
+	nestedMinimum     int
+	shapeGroups       [textDLPCardPatterns + 1][2][5][]assembledShapeGroup
+	shapes            []*assembledShape
+	unscreened        []int // Named residuals; these retain only historical scanner coverage.
+	admitted          []*regexp.Regexp
+	active            []bool
+	decoderAllowed    []bool
+	raw               [5]literalAutomaton[reassemblyNeedle]
+	verify            []*regexp.Regexp
+	literalBytes      []int
+	patternMaxBytes   []int
+	cueMargin         [5]int
+	zeroCueBackSyms   [5]int
+	zeroAdmitBackSyms [5]int
 }
 
 func compileAssembledPlan(p *reassemblyPlan) (*assembledPlan, error) {
@@ -601,8 +603,7 @@ func (p *reassemblyPlan) admitsAssembledView(text string) bool {
 }
 
 type assembledScratch struct {
-	predecoded  [5][8]assembledPredecodedLane
-	readyMask   uint64
+	tape        phaseTape
 	shapeStates []uint64
 }
 
@@ -634,22 +635,17 @@ var assembledPhaseMasks = func() (out [5][8]uint8) {
 }()
 
 func putAssembledScratch(sc *assembledScratch) {
-	for mask := sc.readyMask; mask != 0; mask &= mask - 1 {
-		bit := bits.TrailingZeros64(mask)
-		l := &sc.predecoded[bit/8][bit%8]
-		l.ready = false
-		l.data = nil
-		l.digitPrefix = nil
-		if cap(l.heapData) > maxAssembledPredecodeBytes {
-			l.heapData = nil
-			l.heapPrefix = nil
-		}
+	if cap(sc.tape.data) > maxAssembledPredecodeBytes {
+		sc.tape.data = nil
 	}
-	sc.readyMask = 0
 	assembledScratchPool.Put(sc)
 }
 
 func assembledLayer(p *reassemblyPlan, text string, budget *assembledBudget, skip uint8) reassemblyResult {
+	return assembledLayerWithLane(p, text, budget, skip, nil, 0, 0, 0)
+}
+
+func assembledLayerWithLane(p *reassemblyPlan, text string, budget *assembledBudget, skip uint8, lane *physDecodedLane, bBase, bEnd int, laneGen uint64) reassemblyResult {
 	patternSet := budget.patterns
 	if patternSet != textDLPAllPatterns && patternSet != textDLPCardPatterns {
 		patternSet = textDLPNonCardPatterns
@@ -658,14 +654,151 @@ func assembledLayer(p *reassemblyPlan, text string, budget *assembledBudget, ski
 	if budget.decoderOnly {
 		decoderOnly = 1
 	}
+
+	// Check per-lane zero-cue rolling proof for depth-1 / nested-hex binary views.
+	// Only sound when no keywords, no delta registry, and text matches [bBase:bEnd).
+	useZeroCue := lane != nil && !budget.admissionOnly && len(text) >= 128 &&
+		bEnd-bBase == len(text) && !budget.memo.keywordsActive() && budget.delta == nil &&
+		!disableAssembledPredecodeForTest
+	initialSkip := skip
+	var cachedZC laneAssembledZeroCue
+	zcContained := false
+	zcOverlap := false
+	if useZeroCue {
+		lane.mu.Lock()
+		if lane.gen == laneGen {
+			for i := range lane.zeroCue {
+				e := lane.zeroCue[i]
+				if e.plan == p && e.gen == laneGen && e.patternSet == uint8(patternSet) && e.decoderOnly == budget.decoderOnly && (e.zeroMask != 0 || e.zeroAdmitMask != 0) {
+					if bBase >= e.prevBase && bEnd <= e.prevEnd {
+						cachedZC = e
+						zcContained = true
+						break
+					}
+					if bBase >= e.prevBase && bBase < e.prevEnd && bEnd > e.prevEnd && e.prevEnd-bBase >= 64 {
+						cachedZC = e
+						zcOverlap = true
+						break
+					}
+				}
+			}
+		} else {
+			useZeroCue = false
+		}
+		lane.mu.Unlock()
+	}
+
 	scan := assembledScan{p: p, text: text, budget: budget}
 	var grammarCache assembledGrammarCache
 	if budget.memo != nil {
 		grammarCache.receipt = budget.memo.receiptDecodes
 	}
-	scratch := getAssembledScratch()
-	defer putAssembledScratch(scratch)
+	var scratch *assembledScratch
+	ensureScratch := func() {
+		if scratch == nil {
+			scratch = getAssembledScratch()
+		}
+	}
+	defer func() {
+		if scratch != nil {
+			putAssembledScratch(scratch)
+		}
+	}()
 	usePredecode := len(text) <= maxAssembledPredecodeBytes && !disableAssembledPredecodeForTest
+	var newZeroMask uint8
+	var newZeroAdmitMask uint8
+	newURLDiff := initialSkip&(1<<1) != 0
+
+	// checkEdgeNoAdmit scans sub[0:stopAt] (with full context in sub) and
+	// returns true iff zero cues are admitted and all shape states end at bias
+	// (when requireSync is true).
+	checkEdgeNoAdmit := func(codec int, sub string, stopAt int, requireSync bool) (clean bool, endPos int) {
+		c := &reassemblyCodecs[codec]
+		a := &p.assembled.raw[codec]
+		groups := p.assembled.shapeGroups[patternSet][decoderOnly][codec]
+		values := &c.values
+		qMask := c.quantum - 1
+		state := uint32(0)
+		syms := 0
+		prevV := int16(0)
+		nGroups := len(groups)
+		var stStack [8]uint64
+		var states []uint64
+		if nGroups <= len(stStack) {
+			states = stStack[:nGroups]
+		} else {
+			states = make([]uint64, nGroups)
+		}
+		for j := range groups {
+			states[j] = groups[j].bias
+		}
+		allBias := func() bool {
+			for j := range groups {
+				if states[j] != groups[j].bias {
+					return false
+				}
+			}
+			return true
+		}
+		limit := len(sub)
+		if !requireSync && stopAt < limit {
+			limit = stopAt
+		}
+		for i := 0; i < limit; i++ {
+			b := sub[i]
+			v := values[b]
+			if v < 0 {
+				continue
+			}
+			syms++
+			rawEnd := i + 1
+			state = a.step(state, v)
+			pos := (syms - 1) & qMask
+			vi := int(v)
+			for j := range groups {
+				if hits := groups[j].step(pos, vi, &states[j]); hits != 0 {
+					group := &groups[j]
+					for hits != 0 {
+						laneIdx := shapePhase(hits)
+						hits &^= uint64(128) << uint(laneIdx*8)
+						entry := group.lanes[laneIdx]
+						shape, phase := entry.shape, entry.phase
+						if (syms-phase)*c.width >= 8 && shape.pair(codec, phase, syms, prevV, v) {
+							if shape.run(sub, codec, phase, syms, rawEnd, &grammarCache) {
+								return false, i
+							}
+						}
+					}
+				}
+			}
+			prevV = v
+			if state&literalAutomatonOutBit != 0 {
+				for _, hit := range a.out[state&literalAutomatonStateMask] {
+					id := hit.pattern
+					if id < 0 || (budget.decoderOnly && !p.assembled.decoderAllowed[id]) || !budget.patterns.includes(p.patterns[id].genericCard) {
+						continue
+					}
+					if hit.kind == 0 {
+						return false, i
+					}
+					startSymbol := syms - hit.length
+					for phases := assembledPhaseMasks[codec][(startSymbol*c.width-hit.delta)&7]; phases != 0; phases &= phases - 1 {
+						if assembledShortEligible(sub, codec, bits.TrailingZeros8(phases), syms, rawEnd, hit) {
+							return false, i
+						}
+					}
+				}
+			}
+			if requireSync && i+1 >= stopAt && state == 0 && allBias() {
+				return true, i + 1
+			}
+		}
+		if requireSync {
+			return false, limit
+		}
+		return true, limit
+	}
+
 	for codec := range reassemblyCodecs {
 		if budget.stopped {
 			scan.result.stopped = true
@@ -676,13 +809,195 @@ func assembledLayer(p *reassemblyPlan, text string, budget *assembledBudget, ski
 		}
 		c := &reassemblyCodecs[codec]
 		a := &p.assembled.raw[codec]
+		groups := p.assembled.shapeGroups[patternSet][decoderOnly][codec]
+		values := &c.values
+		qMask := c.quantum - 1
+		trackURLDiff := codec == 1 && skip&(1<<2) == 0
+
+		// Fast path 1: exact sub-window of a proven zero-cue window on the same lane.
+		if zcContained && cachedZC.zeroMask&(1<<uint(codec)) != 0 {
+			for chunkStart := responseBodyContextCheckBytes; chunkStart < len(text); chunkStart += responseBodyContextCheckBytes {
+				if budget.strideCanceled() {
+					scan.result.stopped = true
+					return scan.result
+				}
+			}
+			newZeroMask |= 1 << uint(codec)
+			newZeroAdmitMask |= 1 << uint(codec)
+			if codec == 1 {
+				newURLDiff = cachedZC.urlDiff
+				if trackURLDiff && !cachedZC.urlDiff {
+					skip |= 1 << 2
+					newZeroMask |= 1 << 2
+					newZeroAdmitMask |= 1 << 2
+				}
+			}
+			continue
+		}
+
+		// Fast path 2: overlapping right-extended window on a proven zero-cue lane.
+		// Verify only the tail ending at [prevEnd:bEnd) with zeroCueBackSyms lookback.
+		if zcOverlap && cachedZC.zeroMask&(1<<uint(codec)) != 0 {
+			splitPos := cachedZC.prevEnd - bBase
+			needBack := p.assembled.zeroCueBackSyms[codec]
+			scanStart := splitPos
+			for scanStart > 0 && needBack > 0 {
+				scanStart--
+				if values[text[scanStart]] >= 0 {
+					needBack--
+				}
+			}
+			tailState := uint32(0)
+			tailSyms := 0
+			nGroups := len(groups)
+			var tStack [8]uint64
+			var tStates []uint64
+			if nGroups <= len(tStack) {
+				tStates = tStack[:nGroups]
+			} else {
+				tStates = make([]uint64, nGroups)
+			}
+			for j := range groups {
+				tStates[j] = groups[j].bias
+			}
+			tailHit := false
+			suffixURLDiff := cachedZC.urlDiff
+			for i := scanStart; i < len(text); i++ {
+				b := text[i]
+				v := values[b]
+				if v < 0 {
+					if trackURLDiff && !suffixURLDiff && i >= splitPos && (b == '-' || b == '_') {
+						suffixURLDiff = true
+					}
+					continue
+				}
+				if trackURLDiff && !suffixURLDiff && i >= splitPos && v >= 62 {
+					suffixURLDiff = true
+				}
+				tailSyms++
+				tailState = a.step(tailState, v)
+				pos := (tailSyms - 1) & qMask
+				vi := int(v)
+				for j := range groups {
+					if groups[j].step(pos, vi, &tStates[j]) != 0 {
+						tailHit = true
+						break
+					}
+				}
+				if tailHit {
+					break
+				}
+				if tailState&literalAutomatonOutBit != 0 {
+					for _, hit := range a.out[tailState&literalAutomatonStateMask] {
+						id := hit.pattern
+						if id >= 0 && (!budget.decoderOnly || p.assembled.decoderAllowed[id]) && budget.patterns.includes(p.patterns[id].genericCard) {
+							tailHit = true
+							break
+						}
+					}
+					if tailHit {
+						break
+					}
+				}
+			}
+			if !tailHit {
+				for chunkStart := responseBodyContextCheckBytes; chunkStart < len(text); chunkStart += responseBodyContextCheckBytes {
+					if budget.strideCanceled() {
+						scan.result.stopped = true
+						return scan.result
+					}
+				}
+				newZeroMask |= 1 << uint(codec)
+				newZeroAdmitMask |= 1 << uint(codec)
+				if codec == 1 {
+					newURLDiff = suffixURLDiff
+					if trackURLDiff && !suffixURLDiff {
+						skip |= 1 << 2
+						newZeroMask |= 1 << 2
+						newZeroAdmitMask |= 1 << 2
+					}
+				}
+				continue
+			}
+		}
+
+		// Fast path 3: zero-admit edge verification when previous window on the
+		// same lane had scan.checked[codec] == nil (all short literals / shapes
+		// rejected). Scan only the left edge (if front dropped) and right edge
+		// (if back changed) with zeroAdmitBackSyms margin.
+		if (zcContained || zcOverlap) && cachedZC.zeroAdmitMask&(1<<uint(codec)) != 0 {
+			edgeSyms := p.assembled.zeroAdmitBackSyms[codec]
+			leftStop := 0
+			if bBase > cachedZC.prevBase {
+				rem := edgeSyms
+				for leftStop < len(text) && rem > 0 {
+					if values[text[leftStop]] >= 0 {
+						rem--
+					}
+					leftStop++
+				}
+			}
+			rightStart := len(text)
+			if bEnd != cachedZC.prevEnd {
+				splitPos := min(cachedZC.prevEnd, bEnd) - bBase
+				rightStart = splitPos
+				rem := edgeSyms
+				for rightStart > 0 && rem > 0 {
+					rightStart--
+					if values[text[rightStart]] >= 0 {
+						rem--
+					}
+				}
+			}
+			if leftStop < rightStart && leftStop+(len(text)-rightStart) < (len(text)*3)/4 {
+				edgesClean := true
+				if leftStop > 0 {
+					okL, syncEnd := checkEdgeNoAdmit(codec, text, leftStop, true)
+					if !okL || syncEnd > rightStart {
+						edgesClean = false
+					}
+				}
+				if edgesClean && rightStart < len(text) {
+					okR, _ := checkEdgeNoAdmit(codec, text[rightStart:], len(text)-rightStart, false)
+					if !okR {
+						edgesClean = false
+					}
+				}
+				if edgesClean {
+					for chunkStart := responseBodyContextCheckBytes; chunkStart < len(text); chunkStart += responseBodyContextCheckBytes {
+						if budget.strideCanceled() {
+							scan.result.stopped = true
+							return scan.result
+						}
+					}
+					newZeroAdmitMask |= 1 << uint(codec)
+					if codec == 1 {
+						suffixURLDiff := cachedZC.urlDiff
+						if trackURLDiff && !suffixURLDiff && bEnd > cachedZC.prevEnd {
+							splitPos := cachedZC.prevEnd - bBase
+							for i := splitPos; i < len(text); i++ {
+								b := text[i]
+								if b == '+' || b == '/' || b == '-' || b == '_' {
+									suffixURLDiff = true
+									break
+								}
+							}
+						}
+						newURLDiff = suffixURLDiff
+						if trackURLDiff && !suffixURLDiff {
+							skip |= 1 << 2
+							newZeroAdmitMask |= 1 << 2
+						}
+					}
+					continue
+				}
+			}
+		}
+
+		ensureScratch()
 		state := uint32(0)
 		symbols, rawEnd := 0, 0
 		previous := int16(0)
-		groups := p.assembled.shapeGroups[patternSet][decoderOnly][codec]
-		// A lane whose whole decoded text lacks the pattern's minimum digit
-		// count cannot match at any later position, so stop testing it.
-		var deadLanes [32]uint8
 		if cap(scratch.shapeStates) < len(groups) {
 			scratch.shapeStates = make([]uint64, len(groups))
 		}
@@ -690,10 +1005,12 @@ func assembledLayer(p *reassemblyPlan, text string, budget *assembledBudget, ski
 		for i := range groups {
 			shapeStates[i] = groups[i].bias
 		}
+		hadActiveCue := false
 		cue := func(phase, id int, literal *reassemblyNeedle) {
 			if id < 0 || budget.decoderOnly && !p.assembled.decoderAllowed[id] || !budget.patterns.includes(p.patterns[id].genericCard) {
 				return
 			}
+			hadActiveCue = true
 			if scan.checked[codec] != nil && scan.checked[codec][id]&(uint8(1)<<uint(phase)) != 0 {
 				return
 			}
@@ -706,33 +1023,29 @@ func assembledLayer(p *reassemblyPlan, text string, budget *assembledBudget, ski
 				scan.searchLane(codec, phase, id)
 			}
 		}
+		packed := false
+		codecPairHits := 0
 		handleShapeHits := func(j int, hits uint64, v int16) {
+			hadActiveCue = true
 			group := &groups[j]
 			for hits != 0 {
-				lane := shapePhase(hits)
-				hits &^= uint64(128) << uint(lane*8)
-				if j < len(deadLanes) && deadLanes[j]&(uint8(1)<<uint(lane)) != 0 {
-					continue
-				}
-				entry := group.lanes[lane]
+				laneIdx := shapePhase(hits)
+				hits &^= uint64(128) << uint(laneIdx*8)
+				entry := group.lanes[laneIdx]
 				shape, phase := entry.shape, entry.phase
 				if scan.checked[codec] != nil && scan.checked[codec][shape.id]&(uint8(1)<<uint(phase)) != 0 {
 					continue
 				}
 				if (symbols-phase)*c.width >= 8 && shape.pair(codec, phase, symbols, previous, v) {
 					var matched bool
-					if usePredecode {
-						pl := &scratch.predecoded[codec][phase]
-						if !pl.ready {
-							scratch.readyMask |= uint64(1) << uint(codec*8+phase)
-							pl.init(text, codec, phase)
+					if usePredecode && (packed || codecPairHits >= 3) {
+						if !packed {
+							scratch.tape.pack(text, codec)
+							packed = true
 						}
-						var laneDead bool
-						matched, laneDead = shape.runPredecoded(pl, assembledPosition{codec, phase, symbols, rawEnd}, &grammarCache)
-						if laneDead && j < len(deadLanes) {
-							deadLanes[j] |= uint8(1) << uint(lane)
-						}
+						matched = shape.runPredecoded(&scratch.tape, assembledPosition{codec, phase, symbols, rawEnd}, &grammarCache)
 					} else {
+						codecPairHits++
 						matched = shape.run(text, codec, phase, symbols, rawEnd, &grammarCache)
 					}
 					if matched {
@@ -741,9 +1054,6 @@ func assembledLayer(p *reassemblyPlan, text string, budget *assembledBudget, ski
 				}
 			}
 		}
-		values := &c.values
-		qMask := c.quantum - 1
-		trackURLDiff := codec == 1 && skip&(1<<2) == 0
 		hasURLDiff := false
 		nGroups := len(groups)
 		var g0, g1, g2, g3 *assembledShapeGroup
@@ -840,6 +1150,17 @@ func assembledLayer(p *reassemblyPlan, text string, budget *assembledBudget, ski
 				}
 			}
 		}
+		if codec == 1 {
+			newURLDiff = hasURLDiff
+		}
+		if !budget.stopped && !budget.incomplete {
+			if !hadActiveCue {
+				newZeroMask |= 1 << uint(codec)
+			}
+			if scan.checked[codec] == nil {
+				newZeroAdmitMask |= 1 << uint(codec)
+			}
+		}
 		// Base64 (codec 1) and Base64URL (codec 2) differ only on + / - _.
 		// When none of those four bytes appeared and codec 1 finished cleanly
 		// with no admissions, codec 2 would execute the exact same transitions
@@ -848,7 +1169,43 @@ func assembledLayer(p *reassemblyPlan, text string, budget *assembledBudget, ski
 		// Admission-only probes return immediately on their first admission.
 		if trackURLDiff && !hasURLDiff && scan.checked[codec] == nil && !budget.stopped && !budget.incomplete {
 			skip |= 1 << 2
+			newZeroAdmitMask |= 1 << 2
+			if !hadActiveCue {
+				newZeroMask |= 1 << 2
+			}
 		}
+	}
+	if useZeroCue && initialSkip == 0 && !zcContained && (newZeroMask != 0 || newZeroAdmitMask != 0) && !budget.stopped && !budget.incomplete {
+		ent := laneAssembledZeroCue{
+			plan:          p,
+			gen:           laneGen,
+			patternSet:    uint8(patternSet),
+			decoderOnly:   budget.decoderOnly,
+			prevBase:      bBase,
+			prevEnd:       bEnd,
+			zeroMask:      newZeroMask,
+			zeroAdmitMask: newZeroAdmitMask,
+			urlDiff:       newURLDiff,
+		}
+		lane.mu.Lock()
+		if lane.gen == laneGen {
+			slot := -1
+			for i := range lane.zeroCue {
+				e := lane.zeroCue[i]
+				if e.plan == p && e.gen == laneGen && e.patternSet == uint8(patternSet) && e.decoderOnly == budget.decoderOnly {
+					slot = i
+					break
+				}
+				if e.plan == nil || e.gen != laneGen {
+					slot = i
+				}
+			}
+			if slot < 0 {
+				slot = 0
+			}
+			lane.zeroCue[slot] = ent
+		}
+		lane.mu.Unlock()
 	}
 	scan.result.incomplete = budget.incomplete
 	scan.result.stopped = budget.stopped

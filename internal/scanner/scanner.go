@@ -335,6 +335,7 @@ type Scanner struct {
 	reassemblyPlan            *reassemblyPlan
 	canaryTokens              []compiledCanaryToken
 	dlpPreFilter              *dlpPreFilter
+	dlpDelta                  *dlpDeltaPlan
 	dlpMatchingLiterals       *matchingLiterals
 	dlpCardPatternIndices     []int
 	entropyThreshold          float64
@@ -367,6 +368,7 @@ type Scanner struct {
 	cardBareAction             string
 	minEnvSecretLen            int // minimum env var length for leak detection
 	responseMatchingLiterals   *matchingLiterals
+	responseStream             *responseStreamPlan
 	responsePatterns           []*compiledPattern
 	responseOptSpacePatterns   []*compiledPattern // \s+ → \s* variants for ZW-stripped pass
 	responseVowelFoldPatterns  []*compiledPattern // vowel-folded variants for confusable vowel attacks
@@ -935,6 +937,7 @@ func newWithOptionsAndWindowBudget(cfg *config.Config, opts Options, windowBudge
 	}
 	s.knownSecretWindows = knownSecretWindows
 	s.knownSecretEncodings = buildKnownSecretEncodings(knownSecretEncodingBudgetBytes, s.envSecrets, s.fileSecrets)
+	s.dlpDelta = newDLPDeltaPlan(s.core, s.dlpPatterns, s.dlpPreFilter, s.envSecrets, s.fileSecrets, s.knownSecretEncodings)
 
 	s.injectionMode = cfg.PromptInjectionMode()
 
@@ -1043,6 +1046,12 @@ func newWithOptionsAndWindowBudget(cfg *config.Config, opts Options, windowBudge
 	s.responseMatchingLiterals = responseMatchingProgram(
 		s.core.responsePreFilter, s.core.responseOptSpacePreFilter, s.core.responseVowelFoldPreFilter,
 		s.responsePreFilter, s.responseOptSpacePreFilter, s.responseVowelFoldPreFilter,
+	)
+	s.responseStream = newResponseStreamPlan(
+		s.core, s.responseEnabled,
+		s.responsePatterns, s.responsePreFilter,
+		s.responseOptSpacePatterns, s.responseOptSpacePreFilter,
+		s.responseVowelFoldPatterns, s.responseVowelFoldPreFilter,
 	)
 
 	// Build address protection checker if enabled.
@@ -3102,44 +3111,354 @@ func decodeEncodingsByClass(out []decodedResult, s string, minPrefix int, classe
 }
 
 func decodeEncodingsByClassProbed(out []decodedResult, s string, minPrefix int, classes decoderClass, probe *knownPrefixProbe) []decodedResult {
-	var preparedBuf preparedTokens
-	prepared := prepareTokensInto(&preparedBuf, s, classes, minPrefix != 0)
-	if decoded := normalize.DecodeTags(s); decoded != s && decoded != "" {
-		out = append(out, decodedResult{text: decoded, encoding: encodingUnicodeTags})
-		if probe != nil {
-			// The known-value pass compares tag views before and after DLP
-			// normalization, and tag segments have their own extra roots.
-			probe.unsupported = true
+	return decodeEncodingsByClassProbedWithArena(out, s, minPrefix, classes, probe, nil)
+}
+
+// hasInteriorEqForAllCodecs returns true when s contains '=' followed later by
+// an ASCII byte in the intersection of all five RFC 4648 alphabets ('2'..'7',
+// 'A'..'V', 'a'..'v'). When minPrefix == 0 and probe == nil, every stripped-
+// carrier base64/base32 decode then hits interior padding and produces no view.
+func hasInteriorEqForAllCodecs(s string) bool {
+	eq := strings.IndexByte(s, '=')
+	if eq < 0 {
+		return false
+	}
+	for i := eq + 1; i < len(s); i++ {
+		c := s[i]
+		if (c >= '2' && c <= '7') || (c >= 'A' && c <= 'V') || (c >= 'a' && c <= 'v') {
+			return true
 		}
 	}
-	out = appendTextEncodingViews(out, s)
-	if normalize.ContainsTags(s) {
+	return false
+}
+
+func decodeEncodingsByClassProbedWithArena(out []decodedResult, s string, minPrefix int, classes decoderClass, probe *knownPrefixProbe, arenaWin *arenaWindowBinding) []decodedResult {
+	useArena := arenaWin != nil && arenaWin.arena != nil && !arenaWin.arena.failed && arenaWin.text == s
+	skipStrippedByInteriorEq := !useArena && minPrefix == 0 && probe == nil && len(s) >= 64 && hasInteriorEqForAllCodecs(s)
+	var preparedBuf preparedTokens
+	var prepared *preparedTokens
+	if !useArena && !skipStrippedByInteriorEq {
+		prepared = prepareTokensInto(&preparedBuf, s, classes, minPrefix != 0)
+	}
+	if !useArena || arenaWin.arena.HasTagLead(arenaWin.rawL, arenaWin.rawR) {
+		if decoded := normalize.DecodeTags(s); decoded != s && decoded != "" {
+			out = append(out, decodedResult{text: decoded, encoding: encodingUnicodeTags})
+			if probe != nil {
+				// The known-value pass compares tag views before and after DLP
+				// normalization, and tag segments have their own extra roots.
+				probe.unsupported = true
+			}
+		}
+	}
+	if !useArena || arenaWin.arena.HasDigit(arenaWin.rawL, arenaWin.rawR) || arenaWin.arena.eqCount(arenaWin.rawL, arenaWin.rawR) > 0 {
+		out = appendTextEncodingViews(out, s)
+	}
+	if (!useArena || arenaWin.arena.HasTagLead(arenaWin.rawL, arenaWin.rawR)) && normalize.ContainsTags(s) {
 		// Retain soft line breaks when tags separate a textual carrier.
 		out = appendTextEncodingViews(out, normalize.StripZeroWidth(s))
 	}
 	if classes&decoderHex != 0 {
-		out = appendHexDecodes(out, s, minPrefix, probe)
+		if useArena && minPrefix == 0 && len(s) >= 2*binaryDeltaMinBytes && hexDecodes(s) {
+			if decoded, ok := arenaWin.arena.ArenaHexDecode(s, arenaWin.rawL, arenaWin.rawR, arenaWin.shared); ok {
+				out = append(out, decodedResult{text: decoded, encoding: encodingHex})
+			} else {
+				out = appendHexDecodes(out, s, minPrefix, probe)
+			}
+		} else {
+			before := len(out)
+			out = appendHexDecodes(out, s, minPrefix, probe)
+			if useArena && minPrefix == 0 {
+				for i := before; i < len(out); i++ {
+					if len(out[i].text) >= binaryDeltaMinBytes {
+						arenaWin.arena.RegisterRawLaneView(0, arenaWin.rawL, arenaWin.rawR, out[i].text, arenaWin.shared)
+					}
+				}
+			}
+		}
 		probe.finishCodec(decoderHex)
 	}
 	if classes&decoderBase64 != 0 {
-		out = prepared.appendBase64(out, s, minPrefix, probe)
+		if useArena {
+			out = appendBase64WithArena(out, s, minPrefix, probe, arenaWin)
+		} else if skipStrippedByInteriorEq {
+			out = appendBase64RawOnly(out, s)
+		} else {
+			out = prepared.appendBase64(out, s, minPrefix, probe)
+		}
 		probe.finishCodec(decoderBase64)
 	}
 	// Preserve the base32 modes and variant order. The class screen only
 	// proves when neither alphabet has enough input for one decoded byte.
 	if classes&decoderBase32 != 0 {
 		if minPrefix != 0 {
-			out = prepared.appendKnownBase32(out, s, minPrefix)
+			if useArena {
+				out = appendKnownBase32WithArena(out, s, minPrefix, arenaWin)
+			} else {
+				out = prepared.appendKnownBase32(out, s, minPrefix)
+			}
 		} else {
-			out = prepared.appendBase32(out, s, probe)
+			if useArena {
+				out = appendBase32WithArena(out, s, probe, arenaWin)
+			} else if skipStrippedByInteriorEq {
+				if base32FoldedDecodePossible(s) {
+					out = appendBase32AlphabetDecodes(out, normalize.ASCIIUpper(s), 0, base32Alphabets, nil)
+				}
+			} else {
+				out = prepared.appendBase32(out, s, probe)
+			}
 			probe.finishCodec(decoderBase32)
 			if probe != nil {
-				probe.extraHex = strippedBase32HexMayFit(s, probe.minimum)
+				if useArena {
+					m4 := arenaWin.arena.CodecSymCount(4, arenaWin.rawL, arenaWin.rawR)
+					kept4 := m4 + arenaWin.arena.eqCount(arenaWin.rawL, arenaWin.rawR)
+					probe.extraHex = kept4 != len(s) && kept4 >= 4 && kept4 <= maxReassembledTokenLen && m4 >= rawBase32Hex.EncodedLen(probe.minimum)
+				} else {
+					probe.extraHex = strippedBase32HexMayFit(s, probe.minimum)
+				}
 			}
 		}
 	}
-	if decoded := normalize.DecodeJSONUnicodeEscapes(s); decoded != s && decoded != "" {
-		out = append(out, decodedResult{text: decoded, encoding: encodingJSONUnicode})
+	if !useArena || arenaWin.arena.HasBackslash(arenaWin.rawL, arenaWin.rawR) {
+		if decoded := normalize.DecodeJSONUnicodeEscapes(s); decoded != s && decoded != "" {
+			out = append(out, decodedResult{text: decoded, encoding: encodingJSONUnicode})
+		}
+	}
+	return out
+}
+
+func appendBase64RawOnly(out []decodedResult, s string) []decodedResult {
+	first := 0
+	for first < len(s) && (s[first] == '\r' || s[first] == '\n') {
+		first++
+	}
+	if first == len(s) || (!encodedTokenBytes[encodedTokenBase64Std][s[first]] && !encodedTokenBytes[encodedTokenBase64URL][s[first]]) {
+		return out
+	}
+	var smallBuf [256]byte
+	rawEnd := len(s)
+	for i := first; i < len(s); i++ {
+		c := s[i]
+		if isBase64DataByte(c) || c == '=' || c == '\r' || c == '\n' {
+			continue
+		}
+		rawEnd = i + 4
+		break
+	}
+	decodedSize := base64.RawStdEncoding.DecodedLen(min(len(s), rawEnd))
+	buf := smallBuf[:]
+	if decodedSize > len(buf) {
+		buf = make([]byte, decodedSize)
+	} else {
+		buf = buf[:decodedSize]
+	}
+	standard := decodeBase64PaddingVariantsProbed(s, base64.StdEncoding, base64.RawStdEncoding, buf, 0, nil)
+	urlSafe := standard
+	if strings.ContainsAny(s, "+/-_") {
+		urlSafe = decodeBase64PaddingVariantsProbed(s, base64.URLEncoding, base64.RawURLEncoding, buf, 0, nil)
+	}
+	for i := range standard {
+		out = appendBase64View(out, standard[i])
+		out = appendBase64View(out, urlSafe[i])
+	}
+	return out
+}
+
+func appendBase64WithArena(out []decodedResult, s string, minPrefix int, probe *knownPrefixProbe, arenaWin *arenaWindowBinding) []decodedResult {
+	paddedStd, rawStd, _, probeStd, ok := arenaWin.arena.ArenaStrippedCarrierDecodesFull(1, arenaWin.rawL, arenaWin.rawR, minPrefix, arenaWin.shared)
+	if !ok {
+		return (*preparedTokens)(nil).appendBase64(out, s, minPrefix, probe)
+	}
+	// Size scratch only for raw leading-carrier decodes; stripped decodes come
+	// directly from the arena without needing a 3 KiB heap allocation.
+	var smallBase64Buffer [256]byte
+	rawPrefixLen := 0
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if isBase64DataByte(c) || c == '=' || c == '\r' || c == '\n' {
+			continue
+		}
+		rawPrefixLen = i + 4
+		break
+	}
+	if rawPrefixLen == 0 {
+		rawPrefixLen = len(s)
+	}
+	decodedSize := base64.RawStdEncoding.DecodedLen(min(len(s), rawPrefixLen))
+	base64Buffer := smallBase64Buffer[:]
+	if decodedSize > len(base64Buffer) {
+		base64Buffer = make([]byte, decodedSize)
+	} else {
+		base64Buffer = base64Buffer[:decodedSize]
+	}
+	standard := decodeBase64PaddingVariantsProbed(s, base64.StdEncoding, base64.RawStdEncoding, base64Buffer, minPrefix, probe)
+	urlSafe := standard
+	hasPlusSlash := strings.ContainsAny(s, "+/")
+	hasDashUnder := strings.ContainsAny(s, "-_")
+	sharedBase64Alphabet := !hasPlusSlash && !hasDashUnder
+	if !sharedBase64Alphabet {
+		urlSafe = decodeBase64PaddingVariantsProbed(s, base64.URLEncoding, base64.RawURLEncoding, base64Buffer, minPrefix, probe)
+	}
+	for i := range standard {
+		if len(standard[i]) >= binaryDeltaMinBytes {
+			arenaWin.arena.RegisterRawLaneView(1, arenaWin.rawL, arenaWin.rawR, standard[i], arenaWin.shared)
+		}
+		if !sharedBase64Alphabet && len(urlSafe[i]) >= binaryDeltaMinBytes && urlSafe[i] != standard[i] {
+			arenaWin.arena.RegisterRawLaneView(2, arenaWin.rawL, arenaWin.rawR, urlSafe[i], arenaWin.shared)
+		}
+		out = appendBase64View(out, standard[i])
+		out = appendBase64View(out, urlSafe[i])
+	}
+	out = appendBase64View(out, paddedStd)
+	out = appendBase64View(out, rawStd)
+	if minPrefix == 0 && probe != nil && !probe.possible && probeStd > 0 && probeStd*6/8 >= probe.minimum {
+		probe.possible = true
+	}
+	if sharedBase64Alphabet {
+		out = appendBase64View(out, paddedStd)
+		out = appendBase64View(out, rawStd)
+	} else {
+		paddedURL, rawURL, _, probeURL, okURL := arenaWin.arena.ArenaStrippedCarrierDecodesFull(2, arenaWin.rawL, arenaWin.rawR, minPrefix, arenaWin.shared)
+		if !okURL {
+			if normalizedURL := normalizeEncodedToken(s, encodedTokenBase64URL); normalizedURL != "" {
+				need := base64.RawStdEncoding.DecodedLen(len(normalizedURL))
+				if need > cap(base64Buffer) {
+					base64Buffer = make([]byte, need)
+				} else {
+					base64Buffer = base64Buffer[:need]
+				}
+				for _, decoded := range decodeBase64PaddingVariantsProbed(normalizedURL, base64.URLEncoding, base64.RawURLEncoding, base64Buffer, minPrefix, probe) {
+					out = appendBase64View(out, decoded)
+				}
+			}
+		} else {
+			out = appendBase64View(out, paddedURL)
+			out = appendBase64View(out, rawURL)
+			if minPrefix == 0 && probe != nil && !probe.possible && probeURL > 0 && probeURL*6/8 >= probe.minimum {
+				probe.possible = true
+			}
+		}
+	}
+	if hasPlusSlash && hasDashUnder {
+		mixedSize := base64DecodeScratchLen(s)
+		if mixedSize > cap(base64Buffer) {
+			base64Buffer = make([]byte, mixedSize)
+		} else {
+			base64Buffer = base64Buffer[:mixedSize]
+		}
+		out = (*preparedTokens)(nil).appendMixedBase64(out, s, base64Buffer, minPrefix, probe)
+	}
+	return out
+}
+
+func appendBase32HexOnStdToken(out []decodedResult, s string, minPrefix int, probe *knownPrefixProbe) []decodedResult {
+	var buf [maxReassembledTokenLen]byte
+	n := 0
+	for i := range len(s) {
+		c := s[i]
+		if !foldedEncodedTokenBytes[encodedTokenBase32][c] {
+			continue
+		}
+		u := asciiUpperByte(c)
+		if u >= 'W' && u <= 'Z' {
+			// First byte outside Base32Hex inside the Base32Std-stripped token.
+			if minPrefix == 0 {
+				if probe != nil && !probe.possible && n*5/8 >= probe.minimum {
+					probe.possible = true
+				}
+				return out
+			}
+			if n < rawBase32Hex.EncodedLen(minPrefix) {
+				return out
+			}
+			buf[n] = u
+			return appendBase32AlphabetDecodes(out, string(buf[:n+1]), minPrefix, base32HexAlphabet, nil)
+		}
+		buf[n] = u
+		n++
+	}
+	return appendBase32AlphabetDecodes(out, string(buf[:n]), minPrefix, base32HexAlphabet, probe)
+}
+
+func appendBase32WithArena(out []decodedResult, s string, probe *knownPrefixProbe, arenaWin *arenaWindowBinding) []decodedResult {
+	padded32, raw32, m32, probe32, ok := arenaWin.arena.ArenaStrippedCarrierDecodesFull(3, arenaWin.rawL, arenaWin.rawR, 0, arenaWin.shared)
+	if !ok {
+		return (*preparedTokens)(nil).appendBase32(out, s, probe)
+	}
+	if base32FoldedDecodePossible(s) {
+		before := len(out)
+		out = appendBase32AlphabetDecodes(out, normalize.ASCIIUpper(s), 0, base32Alphabets, probe)
+		for i := before; i < len(out); i++ {
+			if len(out[i].text) >= binaryDeltaMinBytes {
+				if !arenaWin.arena.RegisterRawLaneView(3, arenaWin.rawL, arenaWin.rawR, out[i].text, arenaWin.shared) {
+					arenaWin.arena.RegisterRawLaneView(4, arenaWin.rawL, arenaWin.rawR, out[i].text, arenaWin.shared)
+				}
+			}
+		}
+	} else if probe != nil && !probe.possible && len(s)*5/8 >= probe.minimum {
+		for _, alphabet := range base32Alphabets {
+			probe.noteRecovery(foldedBase32DecodeInput(s, alphabet.hex), alphabet.kind(), 5)
+		}
+	}
+	eqCnt := arenaWin.arena.eqCount(arenaWin.rawL, arenaWin.rawR)
+	kept32 := m32 + eqCnt
+	if kept32 == len(s) || kept32 < 4 || kept32 > maxReassembledTokenLen {
+		return out
+	}
+	if padded32 != "" {
+		out = append(out, decodedResult{text: padded32, encoding: encodingBase32})
+	}
+	if raw32 != "" {
+		out = append(out, decodedResult{text: raw32, encoding: encodingBase32})
+	}
+	if probe != nil && !probe.possible && probe32 > 0 && probe32*5/8 >= probe.minimum {
+		probe.possible = true
+	}
+	if eqCnt > 0 {
+		// Interior '=' followed by data symbols fails Base32Hex too, and its
+		// leading valid symbol count is <= probe32 so probe.possible is already exact.
+		return out
+	}
+	if probe == nil {
+		if paddedHex, rawHex, ok := arenaWin.arena.ArenaStdBase32AsHexDecodes(arenaWin.rawL, arenaWin.rawR, arenaWin.shared); ok {
+			if paddedHex != "" {
+				out = append(out, decodedResult{text: paddedHex, encoding: encodingBase32})
+			}
+			if rawHex != "" {
+				out = append(out, decodedResult{text: rawHex, encoding: encodingBase32})
+			}
+			return out
+		}
+	}
+	return appendBase32HexOnStdToken(out, s, 0, probe)
+}
+
+func appendKnownBase32WithArena(out []decodedResult, s string, minPrefix int, arenaWin *arenaWindowBinding) []decodedResult {
+	padded32, raw32, m32, _, ok3 := arenaWin.arena.ArenaStrippedCarrierDecodesFull(3, arenaWin.rawL, arenaWin.rawR, minPrefix, arenaWin.shared)
+	paddedHex, rawHex, _, _, ok4 := arenaWin.arena.ArenaStrippedCarrierDecodesFull(4, arenaWin.rawL, arenaWin.rawR, minPrefix, arenaWin.shared)
+	if !ok3 || !ok4 {
+		return (*preparedTokens)(nil).appendKnownBase32(out, s, minPrefix)
+	}
+	for i, alphabet := range base32Alphabets {
+		out = appendBase32AlphabetDecodes(out, foldedBase32DecodeInput(s, alphabet.hex), minPrefix, base32Alphabets[i:i+1], nil)
+	}
+	eqCnt := arenaWin.arena.eqCount(arenaWin.rawL, arenaWin.rawR)
+	kept32 := m32 + eqCnt
+	if kept32 != len(s) && kept32 >= 4 && kept32 <= maxReassembledTokenLen {
+		if padded32 != "" {
+			out = append(out, decodedResult{text: padded32, encoding: encodingBase32})
+		}
+		if raw32 != "" {
+			out = append(out, decodedResult{text: raw32, encoding: encodingBase32})
+		}
+		if eqCnt == 0 {
+			out = appendBase32HexOnStdToken(out, s, minPrefix, nil)
+		}
+	}
+	if paddedHex != "" {
+		out = append(out, decodedResult{text: paddedHex, encoding: encodingBase32})
+	}
+	if rawHex != "" {
+		out = append(out, decodedResult{text: rawHex, encoding: encodingBase32})
 	}
 	return out
 }
@@ -3185,8 +3504,8 @@ func appendBase64Decodes(out []decodedResult, s string, minPrefix int, probe *kn
 func (p *preparedTokens) appendBase64(out []decodedResult, s string, minPrefix int, probe *knownPrefixProbe) []decodedResult {
 	// Raw variants stop at the first byte outside both RFC 4648 alphabets;
 	// separator-stripped variants already have a bounded carrier length.
-	// Size scratch for those outputs rather than an unrelated suffix of s.
-	var smallBase64Buffer [256]byte
+	// Use a 3 KiB stack buffer covering every <= 4096-byte carrier with zero heap alloc.
+	var smallBase64Buffer [3072]byte
 	decodedSize := base64DecodeScratchLen(s)
 	base64Buffer := smallBase64Buffer[:]
 	if decodedSize > len(base64Buffer) {
@@ -3304,20 +3623,29 @@ func decodeBase64PaddingVariants(value string, padded, raw *base64.Encoding, buf
 	return decodeBase64PaddingVariantsProbed(value, padded, raw, buffer, minPrefix, nil)
 }
 
-func base64DecodeEnd(value string, kind encodedTokenKind) int {
+func base64DecodeEnd(value string, kind encodedTokenKind) (int, bool) {
 	for i := range len(value) {
 		c := value[i]
 		if c == '\r' || c == '\n' {
 			continue
 		}
 		if c == '=' {
-			return len(value)
+			j := i + 1
+			for j < len(value) && (value[j] == '=' || value[j] == '\r' || value[j] == '\n') {
+				j++
+			}
+			if j < len(value) {
+				// Interior '=' followed by a non-padding byte: both padded and
+				// raw decoders stop with CorruptInputError at or before j.
+				return min(len(value), j+4), true
+			}
+			return len(value), false
 		}
 		if !encodedTokenBytes[kind][c] {
-			return i + 1
+			return i + 1, false
 		}
 	}
-	return len(value)
+	return len(value), false
 }
 
 func decodeBase64PaddingVariantsProbed(value string, padded, raw *base64.Encoding, buffer []byte, minPrefix int, probe *knownPrefixProbe) [2]string {
@@ -3333,7 +3661,12 @@ func decodeBase64PaddingVariantsProbed(value string, padded, raw *base64.Encodin
 	if first == len(value) || !encodedTokenBytes[kind][value[first]] {
 		return out
 	}
-	value = value[:base64DecodeEnd(value, kind)]
+	end, interiorPad := base64DecodeEnd(value, kind)
+	value = value[:end]
+	if minPrefix == 0 && interiorPad {
+		probe.noteRecovery(value, kind, 6)
+		return out
+	}
 	if minPrefix > 0 && (strings.IndexByte(value, '\r') >= 0 || strings.IndexByte(value, '\n') >= 0) {
 		// Decode skips these bytes but reports error offsets that count
 		// them. Prefix recovery needs one coordinate space, as for base32.
@@ -3542,7 +3875,12 @@ func appendBase32AlphabetDecodes(out []decodedResult, value string, minPrefix in
 		}
 		// Both decoders stop at the first plain invalid byte, with the same
 		// count and error offset, before reading anything after it.
-		sub := value[:base32DecodeEnd(value, alphabet.hex, false)]
+		end, interiorPad := base32DecodeEndInfo(value, alphabet.hex, false)
+		sub := value[:end]
+		if minPrefix == 0 && interiorPad {
+			probe.noteRecovery(sub, alphabet.kind(), 5)
+			continue
+		}
 		hasPad := strings.IndexByte(sub, '=') >= 0
 		hasFF := strings.IndexByte(sub, 0xff) >= 0
 		needDst := alphabet.raw.DecodedLen(len(sub))
@@ -3652,23 +3990,40 @@ func base32AlphabetByte(c byte, hexAlphabet bool) bool {
 // of 0x80 or more becomes bytes of 0x80 or more and never 0xff or '=', so it
 // is a plain invalid byte at the same offset.
 func base32DecodeEnd(value string, hexAlphabet, fold bool) int {
+	end, _ := base32DecodeEndInfo(value, hexAlphabet, fold)
+	return end
+}
+
+func base32DecodeEndInfo(value string, hexAlphabet, fold bool) (int, bool) {
 	for i := 0; i < len(value); i++ {
 		c := value[i]
 		if fold {
 			if c >= utf8.RuneSelf {
-				return i + 1
+				return i + 1, false
 			}
 			c = asciiUpperByte(c)
 		}
 		if c == '\r' || c == '\n' || base32AlphabetByte(c, hexAlphabet) {
 			continue
 		}
-		if c == '=' || c == 0xff {
-			return len(value)
+		if c == 0xff {
+			return len(value), false
 		}
-		return i + 1
+		if c == '=' {
+			j := i + 1
+			for j < len(value) && (value[j] == '=' || value[j] == '\r' || value[j] == '\n') {
+				j++
+			}
+			if j < len(value) && value[j] != 0xff {
+				// Interior '=' followed by a non-padding, non-0xff byte: both
+				// padded and raw decoders stop with CorruptInputError at or before j.
+				return min(len(value), j+8), true
+			}
+			return len(value), false
+		}
+		return i + 1, false
 	}
-	return len(value)
+	return len(value), false
 }
 
 // foldedBase32DecodeInput is normalize.ASCIIUpper(s) cut where base32DecodeEnd
@@ -3735,6 +4090,8 @@ type decodeBudgetMode struct {
 	knownCredit      int
 	knownResumed     *bool
 	knownProbe       *knownPrefixProbe
+	arenaWin         *arenaWindowBinding
+	arenaShared      *sharedDecodes
 	inbound          bool
 	reportWorkLimits bool
 }
@@ -3872,10 +4229,16 @@ func decodeTagSegmentViews(prior []decodedResult, seen *decodeSeen, includeURL b
 // runDecodeWalk calls the walk for the scan direction directly, so a caller's
 // stack-held set and queue need not move to the heap.
 func runDecodeWalk(mode decodeBudgetMode, queue []string, start []decodedResult, seen *decodeSeen, includeURL bool, minPrefix int, withHTML bool, out []decodedResult, sources *keywordDecodeSources) ([]decodedResult, bool) {
-	if mode.inbound {
-		return decodeEncodingsInboundWalkTracked(out, queue, start, seen, inboundDecodeWalkOptions{includeURL: includeURL, minPrefix: minPrefix, withHTML: withHTML, sources: sources, reportWorkLimits: mode.reportWorkLimits, probe: mode.knownProbe})
+	var rootArena *arenaWindowBinding
+	var arenaShared *sharedDecodes
+	if !withHTML {
+		rootArena = mode.arenaWin
+		arenaShared = mode.arenaShared
 	}
-	return decodeOutboundWalk(out, queue, start, seen, outboundDecodeOptions{includeURL: includeURL, minPrefix: minPrefix, withHTML: withHTML, sources: sources, probe: mode.knownProbe})
+	if mode.inbound {
+		return decodeEncodingsInboundWalkTracked(out, queue, start, seen, inboundDecodeWalkOptions{includeURL: includeURL, minPrefix: minPrefix, withHTML: withHTML, sources: sources, reportWorkLimits: mode.reportWorkLimits, probe: mode.knownProbe, arenaWin: rootArena, arenaShared: arenaShared})
+	}
+	return decodeOutboundWalk(out, queue, start, seen, outboundDecodeOptions{includeURL: includeURL, minPrefix: minPrefix, withHTML: withHTML, sources: sources, probe: mode.knownProbe, arenaWin: rootArena, arenaShared: arenaShared})
 }
 
 // decodeEncodingsOnceInto appends one decode step's views of s to out. A walk
@@ -3885,9 +4248,14 @@ func decodeEncodingsOnceInto(out []decodedResult, s string, includeURL bool, min
 }
 
 func decodeEncodingsOnceProbed(out []decodedResult, s string, includeURL bool, minPrefix int, withHTML bool, probe *knownPrefixProbe) ([]decodedResult, bool) {
-	out = decodeEncodingsByClassProbed(out, s, minPrefix, decoderClasses(s), probe)
+	return decodeEncodingsOnceProbedWithArena(out, s, includeURL, minPrefix, withHTML, probe, nil)
+}
+
+func decodeEncodingsOnceProbedWithArena(out []decodedResult, s string, includeURL bool, minPrefix int, withHTML bool, probe *knownPrefixProbe, arenaWin *arenaWindowBinding) ([]decodedResult, bool) {
+	useArena := arenaWin != nil && arenaWin.arena != nil && !arenaWin.arena.failed && arenaWin.text == s
+	out = decodeEncodingsByClassProbedWithArena(out, s, minPrefix, decoderClasses(s), probe, arenaWin)
 	complete := true
-	if withHTML && strings.IndexByte(s, '&') >= 0 {
+	if withHTML && (!useArena || arenaWin.arena.HasAmp(arenaWin.rawL, arenaWin.rawR)) && strings.IndexByte(s, '&') >= 0 {
 		decoded, converged := decodeHTMLEntitiesChecked(s)
 		complete = converged
 		if decoded != s && decoded != "" {
@@ -3897,11 +4265,13 @@ func decodeEncodingsOnceProbed(out []decodedResult, s string, includeURL bool, m
 	if !includeURL {
 		return out, complete
 	}
-	if decoded := IterativeDecode(s); decoded != s && decoded != "" {
-		if normalize.QueryUnescapePartial(decoded) != decoded {
-			return out, false
+	if !useArena || arenaWin.arena.HasPctPlus(arenaWin.rawL, arenaWin.rawR) {
+		if decoded := IterativeDecode(s); decoded != s && decoded != "" {
+			if normalize.QueryUnescapePartial(decoded) != decoded {
+				return out, false
+			}
+			out = append(out, decodedResult{text: decoded, encoding: encodingURL})
 		}
-		out = append(out, decodedResult{text: decoded, encoding: encodingURL})
 	}
 	return out, complete
 }
@@ -7467,6 +7837,8 @@ type inboundDecodeWalkOptions struct {
 	sources          *keywordDecodeSources
 	reportWorkLimits bool
 	probe            *knownPrefixProbe
+	arenaWin         *arenaWindowBinding
+	arenaShared      *sharedDecodes
 }
 
 func decodeEncodingsInboundWalkTracked(out []decodedResult, queue []string, start []decodedResult, seen *decodeSeen, opts inboundDecodeWalkOptions) ([]decodedResult, bool) {
@@ -7506,7 +7878,15 @@ func decodeEncodingsInboundWalkTracked(out []decodedResult, queue []string, star
 	head := 0
 	for ; head < len(queue) && len(out) < maxDecodeCandidates && consumed < maxDecodeTotalBytes; head++ {
 		var stepComplete bool
-		views, stepComplete = decodeEncodingsOnceProbed(views[:0], queue[head], includeURL, minPrefix, withHTML, opts.probe)
+		var stepArena *arenaWindowBinding
+		if head == 0 {
+			stepArena = opts.arenaWin
+		} else if opts.arenaShared != nil && len(queue[head]) >= 256 {
+			if w, ok := opts.arenaShared.lookupArenaWindowFor(queue[head], nil); ok {
+				stepArena = &w
+			}
+		}
+		views, stepComplete = decodeEncodingsOnceProbedWithArena(views[:0], queue[head], includeURL, minPrefix, withHTML, opts.probe, stepArena)
 		complete = complete && stepComplete
 		shortParent := opts.probe != nil && len(queue[head]) < opts.probe.minimum
 		for _, d := range views {

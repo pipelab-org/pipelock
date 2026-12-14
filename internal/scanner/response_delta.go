@@ -152,10 +152,12 @@ func (p *responseDeltaParent) matchingText(kind matchingTransform) string {
 type responseDeltaView struct {
 	known map[responseNegativeKey]struct{}
 	// literals are completed literal searches of parent. Read only.
-	literals responseLiteralMemo
-	edits    []matchingEdit
-	parent   string
-	probes   [3]responseDeltaProbe
+	literals     responseLiteralMemo
+	literalPos   map[responseLiteralKey]int
+	literalASCII bool
+	edits        []matchingEdit
+	parent       string
+	probes       [3]responseDeltaProbe
 
 	mu           sync.Mutex
 	barriers     map[asciiByteSet]int
@@ -163,8 +165,12 @@ type responseDeltaView struct {
 }
 
 func (p *responseDeltaParent) view(kind matchingTransform, child string) *responseDeltaView {
+	return p.viewMin(kind, child, responseMemoMinBytes)
+}
+
+func (p *responseDeltaParent) viewMin(kind matchingTransform, child string, minBytes int) *responseDeltaView {
 	known := p.proof[kind]
-	if len(known) == 0 || len(child) < responseMemoMinBytes {
+	if len(known) == 0 || len(child) < minBytes {
 		return nil
 	}
 	parent := p.matchingText(kind)
@@ -181,6 +187,8 @@ func (p *responseDeltaParent) newView(kind matchingTransform, parent string, edi
 	view := newResponseDeltaView(p.proof[kind], parent, edits)
 	if literals := p.literals[kind]; len(literals.known) != 0 && literals.text == parent {
 		view.literals = literals.known
+		view.literalPos = literals.pos
+		view.literalASCII = literals.ascii
 	}
 	return view
 }

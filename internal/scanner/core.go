@@ -702,16 +702,25 @@ func (s *Scanner) decodeCoreDLPPositionedSegmentsSkip(text string, decodes *deco
 	source := decodes.reassemblySegmentSource(text)
 	defer source.release()
 	var matches []TextDLPMatch
-	seenClean := make(map[string]struct{})
-	positions.walkSegments(text, func(seg string, start int) bool {
+	var seenClean map[string]struct{}
+	skipShort := decodes == nil || (!decodes.reassemblyDeferred && decodes.reassemblyPlan != nil && decodes.reassemblyPlan.assembled.nestedMinimum >= dlpMinSegmentLen)
+	visitSeg := func(seg string, start int) bool {
 		if decodes.stopRequested() {
 			return false
 		}
-		if _, dup := seenClean[seg]; dup {
+		if skipShort && len(seg) < dlpMinSegmentLen {
 			return true
 		}
+		if seenClean != nil {
+			if _, dup := seenClean[seg]; dup {
+				return true
+			}
+		}
 		source.observeAt(seg, start)
-		if len(seg) < 10 || (wholeMatchedClean && seg == text) {
+		if len(seg) < dlpMinSegmentLen || (wholeMatchedClean && seg == text) {
+			if seenClean == nil {
+				seenClean = make(map[string]struct{})
+			}
 			seenClean[seg] = struct{}{}
 			return true
 		}
@@ -721,9 +730,18 @@ func (s *Scanner) decodeCoreDLPPositionedSegmentsSkip(text string, decodes *deco
 				return false
 			}
 		}
+		if seenClean == nil {
+			seenClean = make(map[string]struct{})
+		}
 		seenClean[seg] = struct{}{}
 		return true
-	})
+	}
+	if !skipShort || !func() bool {
+		w, ok := decodes.lookupArenaWindow(text)
+		return ok && w.arena.WalkLongSegments(text, w.rawL, w.rawR, dlpMinSegmentLen, visitSeg)
+	}() {
+		positions.walkSegments(text, visitSeg)
+	}
 	return matches
 }
 

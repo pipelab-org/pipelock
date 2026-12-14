@@ -87,6 +87,8 @@ type cardPiece struct {
 	spelling  string // string piece as written when it contains rule separators
 	number    bool
 	untrusted bool
+	rawStart  int
+	rawEnd    int
 }
 
 // stringCardPiece accepts a whole string value made of digit groups joined by
@@ -151,41 +153,76 @@ func ValidCardNumber(s string) bool { return carddlp.ValidCardNumber(s) }
 func ValidCardIssuer(digits []byte, n int) bool { return carddlp.ValidCardIssuer(digits, n) }
 
 func appendCardSubruns(runs []CardRun, pieces []cardPiece) []CardRun {
+	out, _ := appendCardSubrunsSpans(runs, nil, pieces)
+	return out
+}
+
+func appendCardSubrunsSpans(runs []CardRun, spans [][2]int, pieces []cardPiece) ([]CardRun, [][2]int) {
+	var candBuf [cardRunMaxDigits + 8]byte
+	var spaceBuf [128]byte
 	for start, first := range pieces {
-		var candidate strings.Builder
-		var spaced strings.Builder
+		candLen := 0
+		spaceLen := 0
+		var spaceHeap []byte
 		numberOnly := true
 		derived := false
 		untrusted := false
 		for end := start; end < len(pieces); end++ {
-			candidate.WriteString(pieces[end].digits)
+			digs := pieces[end].digits
+			if candLen+len(digs) > cardRunMaxDigits {
+				break
+			}
+			copy(candBuf[candLen:], digs)
+			candLen += len(digs)
+
+			sp := pieces[end].spelling
+			if sp == "" {
+				sp = digs
+			}
+			needSpace := len(sp)
 			if end > start {
-				spaced.WriteByte(' ')
+				needSpace++
 			}
-			if pieces[end].spelling != "" {
-				spaced.WriteString(pieces[end].spelling)
+			if spaceHeap == nil && spaceLen+needSpace <= len(spaceBuf) {
+				if end > start {
+					spaceBuf[spaceLen] = ' '
+					spaceLen++
+				}
+				copy(spaceBuf[spaceLen:], sp)
+				spaceLen += len(sp)
 			} else {
-				spaced.WriteString(pieces[end].digits)
+				if spaceHeap == nil {
+					spaceHeap = make([]byte, spaceLen, spaceLen+needSpace+32)
+					copy(spaceHeap, spaceBuf[:spaceLen])
+				}
+				if end > start {
+					spaceHeap = append(spaceHeap, ' ')
+				}
+				spaceHeap = append(spaceHeap, sp...)
 			}
+
 			derived = derived || pieces[end].derived
 			numberOnly = numberOnly && pieces[end].number
 			untrusted = untrusted || pieces[end].untrusted
-			size := candidate.Len()
-			if size > cardRunMaxDigits {
-				break
-			}
-			if (end > start || first.number) && size >= cardRunMinDigits {
-				if value := candidate.String(); ValidCardNumber(value) {
-					spaceCandidate := spaced.String()
+			if (end > start || first.number) && candLen >= cardRunMinDigits {
+				if value := string(candBuf[:candLen]); ValidCardNumber(value) {
+					var spaceCandidate string
 					if untrusted {
 						spaceCandidate = value
+					} else if spaceHeap != nil {
+						spaceCandidate = string(spaceHeap)
+					} else {
+						spaceCandidate = string(spaceBuf[:spaceLen])
 					}
 					runs = append(runs, CardRun{DerivedNumber: derived, Reconstructed: end > start, Digits: value, SpaceCandidate: spaceCandidate, NumberOnly: numberOnly && end > start && !untrusted})
+					if spans != nil {
+						spans = append(spans, [2]int{first.rawStart, pieces[end].rawEnd})
+					}
 				}
 			}
 		}
 	}
-	return runs
+	return runs, spans
 }
 
 // appendCardWindows enumerates overlapping candidates in the typed scalar
@@ -193,12 +230,19 @@ func appendCardSubruns(runs []CardRun, pieces []cardPiece) []CardRun {
 // them would invent matches outside that rule. Only hits crossing a typed join
 // belong here; whole-leaf matching remains the caller's ordinary scan.
 func appendCardWindows(runs []CardRun, pieces []cardPiece) []CardRun {
+	out, _ := appendCardWindowsSpans(runs, nil, pieces)
+	return out
+}
+
+func appendCardWindowsSpans(runs []CardRun, runSpans [][2]int, pieces []cardPiece) ([]CardRun, [][2]int) {
 	if len(pieces) < 2 {
-		return runs
+		return runs, runSpans
 	}
 	var joined strings.Builder
 	type span struct {
 		start, end int
+		rawStart   int
+		rawEnd     int
 		number     bool
 	}
 	spans := make([]span, 0, len(pieces))
@@ -212,7 +256,7 @@ func appendCardWindows(runs []CardRun, pieces []cardPiece) []CardRun {
 		} else {
 			joined.WriteString(piece.digits)
 		}
-		spans = append(spans, span{start, joined.Len(), piece.number})
+		spans = append(spans, span{start, joined.Len(), piece.rawStart, piece.rawEnd, piece.number})
 	}
 	text := joined.String()
 	seen := make(map[CardRun]struct{}, len(runs))
@@ -239,11 +283,16 @@ func appendCardWindows(runs []CardRun, pieces []cardPiece) []CardRun {
 			next++
 		}
 		count, stringHit := 0, false
+		rawStart, rawEnd := -1, 0
 		for _, span := range spans[next:] {
 			if span.start >= c.End {
 				break
 			}
 			if span.end > c.Start {
+				if rawStart < 0 {
+					rawStart = span.rawStart
+				}
+				rawEnd = span.rawEnd
 				count++
 				stringHit = stringHit || !span.number
 			}
@@ -264,51 +313,152 @@ func appendCardWindows(runs []CardRun, pieces []cardPiece) []CardRun {
 			if _, exists := seen[run]; !exists {
 				seen[run] = struct{}{}
 				runs = append(runs, run)
+				if runSpans != nil {
+					runSpans = append(runSpans, [2]int{rawStart, rawEnd})
+				}
 			}
 		}
 		return false
 	})
 
-	return runs
+	return runs, runSpans
 }
 
 // BoundaryCardRuns returns runs made by joining typed scalar atoms. A run
 // needs a typed boundary, so ordinary comma-separated prose is not promoted.
 func BoundaryCardRuns(view string) []CardRun {
+	runs, _ := boundaryCardRunsInternal(view, false)
+	return runs
+}
+
+// BoundaryCardRunsWithSpans returns BoundaryCardRuns plus each run's [rawStart, rawEnd)
+// byte bounds in view for incremental sliding-window reuse.
+func BoundaryCardRunsWithSpans(view string) ([]CardRun, [][2]int) {
+	return boundaryCardRunsInternal(view, true)
+}
+
+func boundaryCardRunsInternal(view string, trackSpans bool) ([]CardRun, [][2]int) {
 	if strings.IndexByte(view, '\x1f') < 0 {
-		return nil
+		return nil, nil
 	}
-	boundaries := boundarySeparator.FindAllStringSubmatch(view, -1)
-	if len(boundaries) == 0 {
-		return nil
+	var parts []string
+	var partSpans [][2]int
+	var tags []byte
+	pos := 0
+	for {
+		rel := strings.Index(view[pos:], ",\x1f")
+		if rel < 0 {
+			break
+		}
+		at := pos + rel
+		next := at + 2
+		var tag byte
+		if next < len(view) {
+			switch view[next] {
+			case ',':
+				parts = append(parts, view[pos:at])
+				if trackSpans {
+					partSpans = append(partSpans, [2]int{pos, at})
+				}
+				tags = append(tags, 0)
+				pos = next + 1
+				continue
+			case 's', 'n', 't', 'u':
+				if next+1 < len(view) && view[next+1] == ',' {
+					tag = view[next]
+					parts = append(parts, view[pos:at])
+					if trackSpans {
+						partSpans = append(partSpans, [2]int{pos, at})
+					}
+					tags = append(tags, tag)
+					pos = next + 2
+					continue
+				}
+			}
+		}
+		// Not a valid boundary separator; search past this ",\x1f".
+		if at+2 >= len(view) {
+			break
+		}
+		// Keep searching for the next separator while preserving pos as part start.
+		scan := at + 2
+		found := false
+		for scan < len(view) {
+			r2 := strings.Index(view[scan:], ",\x1f")
+			if r2 < 0 {
+				break
+			}
+			a2 := scan + r2
+			n2 := a2 + 2
+			if n2 < len(view) {
+				if view[n2] == ',' {
+					parts = append(parts, view[pos:a2])
+					if trackSpans {
+						partSpans = append(partSpans, [2]int{pos, a2})
+					}
+					tags = append(tags, 0)
+					pos = n2 + 1
+					found = true
+					break
+				}
+				if (view[n2] == 's' || view[n2] == 'n' || view[n2] == 't' || view[n2] == 'u') && n2+1 < len(view) && view[n2+1] == ',' {
+					parts = append(parts, view[pos:a2])
+					if trackSpans {
+						partSpans = append(partSpans, [2]int{pos, a2})
+					}
+					tags = append(tags, view[n2])
+					pos = n2 + 2
+					found = true
+					break
+				}
+			}
+			scan = a2 + 2
+		}
+		if !found {
+			break
+		}
 	}
-	parts := boundarySeparator.Split(view, -1)
+	if len(tags) == 0 {
+		return nil, nil
+	}
+	parts = append(parts, view[pos:])
+	if trackSpans {
+		partSpans = append(partSpans, [2]int{pos, len(view)})
+	}
 	var runs []CardRun
+	var runSpans [][2]int
+	if trackSpans {
+		runSpans = make([][2]int, 0, 8)
+	}
 	var pieces []cardPiece
 	var windows []cardPiece
 	flush := func() {
 		if len(pieces) > 1 || len(pieces) == 1 && pieces[0].derived {
-			runs = appendCardSubruns(runs, pieces)
+			runs, runSpans = appendCardSubrunsSpans(runs, runSpans, pieces)
 		}
-		pieces = nil
+		pieces = pieces[:0]
 	}
 	for i, part := range parts {
 		number := true
-		if i > 0 && (boundaries[i-1][1] == "s" || boundaries[i-1][1] == "t") {
+		if i > 0 && (tags[i-1] == 's' || tags[i-1] == 't') {
 			number = false
 		}
-		if i < len(boundaries) && (boundaries[i][1] == "n" || boundaries[i][1] == "t") {
+		if i < len(tags) && (tags[i] == 'n' || tags[i] == 't') {
 			number = false
 		}
-		untrusted := i > 0 && boundaries[i-1][1] == "u" || i < len(boundaries) && boundaries[i][1] == "u"
+		untrusted := i > 0 && tags[i-1] == 'u' || i < len(tags) && tags[i] == 'u'
 		// Only numeric atoms carry IntegralView's trailing comma mask. A string
 		// prefix, suffix, sign or comma must not be cropped into a new piece.
 		derived := number && !untrusted && strings.HasSuffix(part, ",")
 		if number || untrusted {
 			part = strings.TrimRight(part, ",")
 		}
-		windows = append(windows, cardPiece{spelling: part, number: number && !untrusted, derived: derived})
-		piece := cardPiece{digits: part, derived: derived}
+		var rs, re int
+		if trackSpans {
+			rs, re = partSpans[i][0], partSpans[i][1]
+		}
+		windows = append(windows, cardPiece{spelling: part, number: number && !untrusted, derived: derived, rawStart: rs, rawEnd: re})
+		piece := cardPiece{digits: part, derived: derived, rawStart: rs, rawEnd: re}
 		if number && !untrusted {
 			if !allDigits(part) {
 				flush()
@@ -316,6 +466,7 @@ func BoundaryCardRuns(view string) []CardRun {
 			}
 		} else if grouped, ok := stringCardPiece(part); ok {
 			piece = grouped
+			piece.rawStart, piece.rawEnd = rs, re
 		} else {
 			flush()
 			continue
@@ -325,7 +476,7 @@ func BoundaryCardRuns(view string) []CardRun {
 		pieces = append(pieces, piece)
 	}
 	flush()
-	return appendCardWindows(runs, windows)
+	return appendCardWindowsSpans(runs, runSpans, windows)
 }
 
 // CardRuns returns adjacent scalar candidates and single numeric cards.

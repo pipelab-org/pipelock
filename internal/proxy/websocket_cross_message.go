@@ -51,10 +51,14 @@ type upstreamCrossMessage struct {
 	lost         bool
 	reportedLoss bool
 	scan         [4]scanner.RollingResponse
+	fieldScan    map[string]*scanner.RollingResponse
 }
 
 func newUpstreamCrossMessage(fieldLimit int) *upstreamCrossMessage {
-	return &upstreamCrossMessage{fields: extract.NewFieldTailsWithLimit("", fieldLimit)}
+	return &upstreamCrossMessage{
+		fields:    extract.NewFieldTailsWithLimit("", fieldLimit),
+		fieldScan: make(map[string]*scanner.RollingResponse),
+	}
 }
 
 // enforce scans msg against the retained upstream content. It returns true
@@ -88,20 +92,45 @@ func (c *upstreamCrossMessage) enforce(ctx context.Context, r *wsRelay, log *aud
 	}
 	frame := c.fields.ParseFrame(msg)
 	var views [][2]string
+	var rolling []*scanner.RollingResponse
 	if len(c.tail) > 0 {
 		// Applications may concatenate messages directly or separate words.
 		// Inspect both interpretations without changing delivered bytes.
 		for _, separator := range []string{"", " "} {
+			idx := len(views)
 			views = append(views, [2]string{string(c.tail) + separator, string(msg)})
+			if idx < len(c.scan) {
+				rolling = append(rolling, &c.scan[idx])
+			} else {
+				rolling = append(rolling, nil)
+			}
 			if extended := c.extended.String(); len(extended) > crossMsgOverlap {
+				idx = len(views)
 				views = append(views, [2]string{extended + separator, string(msg)})
+				if idx < len(c.scan) {
+					rolling = append(rolling, &c.scan[idx])
+				} else {
+					rolling = append(rolling, nil)
+				}
 			}
 		}
 	}
 	for _, view := range c.fields.Views(frame) {
 		views = append(views, [2]string{view.Tail, view.Value})
+		var rs *scanner.RollingResponse
+		if view.Key != "" {
+			if c.fieldScan == nil {
+				c.fieldScan = make(map[string]*scanner.RollingResponse)
+			}
+			rs = c.fieldScan[view.Key]
+			if rs == nil && len(c.fieldScan) < 2*(extract.FieldTailMaxPaths+4) {
+				rs = &scanner.RollingResponse{}
+				c.fieldScan[view.Key] = rs
+			}
+		}
+		rolling = append(rolling, rs)
 	}
-	blocked, reported := r.enforceUpstreamCrossMessageViewsWithRolling(ctx, log, views, c.scan[:])
+	blocked, reported := r.enforceUpstreamCrossMessageViewsWithRolling(ctx, log, views, rolling)
 	if blocked {
 		return true
 	}
@@ -118,6 +147,7 @@ func (c *upstreamCrossMessage) enforce(ctx context.Context, r *wsRelay, log *aud
 		c.tail = nil
 		c.extended.Reset()
 		c.lost = false
+		clear(c.fieldScan)
 	} else {
 		c.tail = updateWSCrossMessageTail(c.tail, msg)
 		if c.extended.Retain(string(msg), "", crossMsgOverlap) != nil {
@@ -149,14 +179,14 @@ func (r *wsRelay) enforceUpstreamCrossMessageViews(ctx context.Context, log *aud
 	return r.enforceUpstreamCrossMessageViewsWithRolling(ctx, log, views, nil)
 }
 
-func (r *wsRelay) enforceUpstreamCrossMessageViewsWithRolling(ctx context.Context, log *audit.Logger, views [][2]string, rolling []scanner.RollingResponse) (blocked, reported bool) {
+func (r *wsRelay) enforceUpstreamCrossMessageViewsWithRolling(ctx context.Context, log *audit.Logger, views [][2]string, rolling []*scanner.RollingResponse) (blocked, reported bool) {
 	var matches []scanner.ResponseMatch
 	var names []string
 	reportedPatterns := make(map[string]struct{})
 	var work scanner.ResponseEvent
 	for i, view := range views {
 		var joined scanner.ResponseScanResult
-		if i < len(rolling) {
+		if i < len(rolling) && rolling[i] != nil {
 			joined = rolling[i].ScanEvent(ctx, r.scanner, view[0]+view[1], r.targetURL, r.cfg.Suppress, &work)
 		} else {
 			joined = r.scanner.ScanResponseWithSuppress(ctx, view[0]+view[1], r.targetURL, r.cfg.Suppress)
