@@ -282,3 +282,43 @@ func TestPromptInjectionDetectionOffPreservesStegoExposure(t *testing.T) {
 		})
 	}
 }
+
+type cancelAfterNErrChecksContext struct {
+	context.Context
+	remaining int
+}
+
+func (c *cancelAfterNErrChecksContext) Err() error {
+	if c.remaining <= 0 {
+		return context.Canceled
+	}
+	c.remaining--
+	return nil
+}
+
+func TestPromptInjectionDetectionOffCancelsDuringDensityScanAndFailsClosedOnMalformedWideBody(t *testing.T) {
+	cfg := testConfig()
+	disabled := false
+	cfg.PromptInjectionDetection = &config.PromptInjectionDetection{Enabled: &disabled}
+	sc := MustNew(cfg)
+	t.Cleanup(sc.Close)
+
+	t.Run("mid-scan cancellation during large density pass", func(t *testing.T) {
+		// Entry check consumes 1 call; the periodic 4096-byte check inside
+		// zalgoDensityContext trips cancellation before the loop finishes.
+		ctx := &cancelAfterNErrChecksContext{Context: t.Context(), remaining: 1}
+		largeBody := []byte(strings.Repeat("a", 16384))
+		res := sc.ScanResponseBodyWithSuppress(ctx, largeBody, "https://api.vendor.example/large.txt", nil)
+		if res.Clean || !res.Failed() {
+			t.Fatalf("off mode did not fail closed on mid-scan cancellation: %+v", res)
+		}
+	})
+
+	t.Run("truncated UTF-32BE BOM fails closed", func(t *testing.T) {
+		truncatedUTF32BE := []byte{0x00, 0x00, 0xfe, 0xff, 0x00, 0x00, 'A'}
+		res := sc.ScanResponseBodyWithSuppress(t.Context(), truncatedUTF32BE, "https://api.vendor.example/wide.txt", nil)
+		if res.Clean || !res.Failed() {
+			t.Fatalf("off mode did not fail closed on truncated UTF-32BE body: %+v", res)
+		}
+	})
+}

@@ -130,14 +130,22 @@ func (s *Scanner) scanResponseBodyWithSuppress(ctx context.Context, body []byte,
 		return s.ScanResponseWithSuppress(ctx, "", suppressTarget, suppress)
 	}
 	if s.PromptInjectionMode() == config.ActionAllow {
-		density := normalize.ZalgoDensity(string(body))
-		if wide, ok, err := decodeLikelyWideResponseBody(ctx, body); err == nil && ok {
-			if wideDensity := normalize.ZalgoDensity(wide); wideDensity > density {
+		density, err := zalgoDensityContext(ctx, string(body))
+		if err != nil {
+			return s.ScanResponseWithSuppress(ctx, "", suppressTarget, suppress)
+		}
+		wide, ok, err := decodeLikelyWideResponseBody(ctx, body)
+		if err != nil {
+			return ResponseScanResult{Clean: false, ScanError: err.Error()}
+		}
+		if ok {
+			wideDensity, err := zalgoDensityContext(ctx, wide)
+			if err != nil {
+				return s.ScanResponseWithSuppress(ctx, "", suppressTarget, suppress)
+			}
+			if wideDensity > density {
 				density = wideDensity
 			}
-		}
-		if ctx != nil && ctx.Err() != nil {
-			return s.ScanResponseWithSuppress(ctx, "", suppressTarget, suppress)
 		}
 		return ResponseScanResult{
 			Clean:         true,
@@ -198,6 +206,36 @@ func (s *Scanner) scanResponseBodyWithSuppress(ctx context.Context, body []byte,
 		s.responseVerdicts.put(key, len(body), result)
 	}
 	return result
+}
+
+// zalgoDensityContext mirrors normalize.ZalgoDensity while checking ctx.Err()
+// every 4096 bytes so canceled requests stop scanning large buffered bodies.
+func zalgoDensityContext(ctx context.Context, s string) (int, error) {
+	maxRun := 0
+	cur := 0
+	lastCheck := 0
+	for i, r := range s {
+		if ctx != nil && i-lastCheck >= 4096 {
+			if err := ctx.Err(); err != nil {
+				return 0, err
+			}
+			lastCheck = i
+		}
+		if unicode.Is(unicode.Mn, r) {
+			cur++
+			if cur > maxRun {
+				maxRun = cur
+			}
+			continue
+		}
+		cur = 0
+	}
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return 0, err
+		}
+	}
+	return maxRun, nil
 }
 
 func (s *Scanner) scanResponseBodyUncached(ctx context.Context, body []byte, suppressTarget string, suppress []config.SuppressEntry) (out ResponseScanResult) {
