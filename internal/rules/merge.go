@@ -125,7 +125,6 @@ var compiledStandardResponseNames = map[string]bool{
 	"Markdown Link Credential Exfiltration":        true,
 	"Markdown Link Credential Value Exfiltration":  true,
 	"Markdown Link Credential Follow Exfiltration": true,
-	"Memory Persistence Directive":                 true,
 	"Preference Poisoning":                         true,
 	"Silent Credential Handling":                   true,
 	"Spanish Instruction Override":                 true,

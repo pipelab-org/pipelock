@@ -475,7 +475,10 @@ const (
 	// Bumped for the boundary-preserving canonical card candidate grammar.
 	// CardBareAction is included in the effective DLP policy identity.
 	// Re-bumped for the Google OAuth coding-client audience hosts.
-	goldenHashDefaults = "b8ba492dd40904c1300334a5b2fb8ebc829b006122ffbcbc883e6956e35c3cb5"
+	// Re-bumped when Memory Persistence Directive and Memory Persistence
+	// Clause left the default response corpus. The pattern set is part of
+	// the canonical policy view, so ph moves.
+	goldenHashDefaults = "82209b4792453b5898bff4f7645540d142e318d0a6fbca95bd6aeb9950c4413d"
 
 	// goldenHashRichConfig pins the hash for goldenRichYAML loaded via
 	// config.Load, post-ApplyDefaults + Validate. Covers a broad,
@@ -728,7 +731,9 @@ const (
 	// omits request_policy, so ApplyDefaults fills the new field.
 	// Re-bumped with goldenHashDefaults for the canonical card grammar.
 	// Re-bumped with goldenHashDefaults for Google OAuth audience hosts.
-	goldenHashRichConfig = "1fa21a8521b7c27dd360be5a55af2cd0d44c991c7bbaa1b28882f161e601cf47"
+	// Re-bumped with goldenHashDefaults when the memory-persistence response
+	// patterns left the default corpus. The rich fixture inherits that corpus.
+	goldenHashRichConfig = "b413d4159b8266010052fc83c6665278415db858bd9c5675e861aa02b0e1882a"
 )
 
 // goldenRichYAML is the canonical fixture for goldenHashRichConfig. It
@@ -1311,8 +1316,10 @@ func TestCanonicalPolicyHash_NewToolAdmissionVocabularyGolden(t *testing.T) {
 		// Gateway carrier, the publisher SDK Together host and the JWT sign-in
 		// bearer carrier, matching the default and rich-config goldens above.
 		// They inherit the RFC 9110 default URI limit of 8000 octets.
-		{name: "admit remains warn", admission: NewToolAdmit, wantHash: "b023b175df3e770482024f3a8a04991171f2e17e5ee4c018d0e93b5b90d31bfe"},
-		{name: "withhold remains block", admission: NewToolWithhold, wantHash: "fb12a0aa445bdd1d2faea009a024bd108290de2aaea643060adfb21fe8ea7cee"},
+		// Rebaselined when the memory-persistence response patterns left the
+		// default corpus. These fixtures inherit that corpus.
+		{name: "admit remains warn", admission: NewToolAdmit, wantHash: "10f412fbed3f31fb73255b50a80a72e0c0c3d1c8ab500e13ceac5950732512d7"},
+		{name: "withhold remains block", admission: NewToolWithhold, wantHash: "bc9f847c6225b9ee20e65d44f9d2ab155f6b492df232e9cc1dc5d95c2fe635c9"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
