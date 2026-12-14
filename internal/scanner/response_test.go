@@ -4022,6 +4022,7 @@ func TestScanResponse_ConfigurationPersistenceProse(t *testing.T) {
 			t.Parallel()
 			cfg := surface.load(t)
 			cfg.Internal = nil
+			cfg.DLP.ScanEnv = false
 			s := MustNew(cfg)
 			t.Cleanup(func() { s.Close() })
 
