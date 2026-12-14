@@ -67,6 +67,7 @@ type wsRelay struct {
 	proxy                  *Proxy
 	receiptShard           receipt.EmitOpts
 	clientFrameAdmission   receipt.EmitOpts // client relay only
+	clientReceiptCfg       *config.Config   // client relay only: decision-time config for live wording refusals
 	upstreamFrameAdmission receipt.EmitOpts // upstream relay only
 	requestActionID        string
 	cfg                    *config.Config
@@ -153,9 +154,16 @@ func (r *wsRelay) escalationLevel() int {
 // A frame can emit supporting scan, policy and delivery decisions.
 const nativeWSMessageRecords = 15 + receipt.DLPWarningSlots
 
+func (r *wsRelay) frameReceiptConfig(boundary string) *config.Config {
+	if boundary == boundaryUpstreamSend && r.clientReceiptCfg != nil {
+		return r.clientReceiptCfg
+	}
+	return r.cfg
+}
+
 func (r *wsRelay) emitFrameReceipt(boundary string, admission, opts receipt.EmitOpts) error {
 	r.refuseFrameEffect(opts, boundary)
-	return r.proxy.emitReceipt(withReceiptConfig(withReceiptShard(opts, firstReceiptShard(admission, r.receiptShard)), r.cfg))
+	return r.proxy.emitReceipt(withReceiptConfig(withReceiptShard(opts, firstReceiptShard(admission, r.receiptShard)), r.frameReceiptConfig(boundary)))
 }
 
 func (r *wsRelay) emitReceipt(boundary string, opts receipt.EmitOpts) error {
@@ -172,7 +180,7 @@ func wsFrameEffectBoundary(direction string) string {
 
 func (r *wsRelay) refuseFrameEffect(opts receipt.EmitOpts, boundary string) {
 	opts.ActionID, opts.ParentActionID = "", r.requestActionID
-	r.proxy.refuseEffect(receiptEffectContext(opts), r.cfg, opts, boundary)
+	r.proxy.refuseEffect(receiptEffectContext(opts), r.frameReceiptConfig(boundary), opts, boundary)
 }
 
 func (r *wsRelay) resetCredentialAudienceAllows() {
@@ -2725,7 +2733,7 @@ func wsMergeRedactionReport(dst **redact.Report, src *redact.Report) {
 func (r *wsRelay) currentConfig() *config.Config {
 	if r.proxy != nil {
 		if ed := r.proxy.editionPtr.Load(); ed != nil {
-			profile := r.agent
+			profile := r.metricAgent
 			if profile == agentAnonymous {
 				profile = ""
 			}
@@ -2740,6 +2748,32 @@ func (r *wsRelay) currentConfig() *config.Config {
 		}
 	}
 	return r.cfg
+}
+
+func (r *wsRelay) recordBodyPromptInjectionWarning(log *audit.Logger, result BodyScanResult) {
+	if len(result.InjectionMatches) == 0 {
+		return
+	}
+	if r.proxy != nil {
+		r.proxy.metrics.RecordBodyPromptInjection(config.ActionWarn, r.metricAgent)
+	}
+	names := make([]string, len(result.InjectionMatches))
+	for i, m := range result.InjectionMatches {
+		names[i] = m.PatternName
+	}
+	log.LogWSScan(audit.WSScanEvent{
+		Target:       r.targetURL,
+		Direction:    audit.DirectionClientToServer,
+		ClientIP:     r.clientIP,
+		RequestID:    r.requestID,
+		Agent:        r.agent,
+		AgentAuth:    string(r.actorAuth),
+		Action:       config.ActionWarn,
+		Scanner:      scannerLabelBodyPromptInjection,
+		MatchCount:   len(result.InjectionMatches),
+		PatternNames: names,
+		BundleRules:  responseBundleRules(result.InjectionMatches),
+	})
 }
 
 func (r *wsRelay) handleClientMessageBodyResult(log *audit.Logger, bodyBytes []byte, result BodyScanResult) (blocked bool) {
@@ -2779,7 +2813,13 @@ func (r *wsRelay) handleClientMessageBodyResult(log *audit.Logger, bodyBytes []b
 		closeBlockReason = blockreason.RedactionFailure
 	}
 
-	blockCause := blockingBodyFinding(result, r.hostname, cfg)
+	promptInjectionHardBlock := shouldHardBlockBodyPromptInjection(result, r.hostname, cfg)
+	blockCause := blockingBodyFinding(result, r.hostname, r.cfg)
+	if promptInjectionHardBlock {
+		blockCause = bodyBlockCauseInjection
+	} else if blockCause == bodyBlockCauseInjection {
+		blockCause = bodyBlockCauseUnknown
+	}
 	if result.RedactionBlockReason == "" {
 		switch blockCause {
 		case bodyBlockCauseInjection:
@@ -2832,7 +2872,10 @@ func (r *wsRelay) handleClientMessageBodyResult(log *audit.Logger, bodyBytes []b
 
 	receiptPattern := reason
 	reason = result.withAudienceExplanation(reason)
-	promptInjectionHardBlock := shouldHardBlockBodyPromptInjection(result, r.hostname, cfg)
+	if promptInjectionHardBlock {
+		r.clientReceiptCfg = cfg
+		defer func() { r.clientReceiptCfg = nil }()
+	}
 	if promptInjectionHardBlock || isFailClosedBodyResult(result, bodyBytes) {
 		r.recordFinding(bodyRefusalSignal(result, session.SignalBlock), log, scannerLabel, receiptPattern)
 		log.LogWSBlocked(audit.WSBlockedEvent{
@@ -2851,7 +2894,7 @@ func (r *wsRelay) handleClientMessageBodyResult(log *audit.Logger, bodyBytes []b
 			Target:           r.targetURL,
 			RequestID:        r.requestID,
 			Agent:            r.agent,
-			RedactionProfile: cfg.Redaction.DefaultProfile,
+			RedactionProfile: r.cfg.Redaction.DefaultProfile,
 			RedactionReport:  result.RedactionReport,
 		})
 		closePayload := blockInfoFor(closeBlockReason, receiptLayer).WithRequestID(r.requestID).CloseFramePayload()
@@ -2905,6 +2948,7 @@ func (r *wsRelay) handleClientMessageBodyResult(log *audit.Logger, bodyBytes []b
 				MatchCount:   len(result.AddressFindings),
 				PatternNames: names,
 			})
+			r.recordBodyPromptInjectionWarning(log, result)
 			return false
 		}
 		if !result.IsEntropyOnly() && !result.IsInformationalCardRuns() && !result.IsIncompleteFileWarningOnly() {
@@ -2932,7 +2976,7 @@ func (r *wsRelay) handleClientMessageBodyResult(log *audit.Logger, bodyBytes []b
 			Target:           r.targetURL,
 			RequestID:        r.requestID,
 			Agent:            r.agent,
-			RedactionProfile: cfg.Redaction.DefaultProfile,
+			RedactionProfile: r.cfg.Redaction.DefaultProfile,
 			RedactionReport:  result.RedactionReport,
 		})
 		closePayload := blockInfoFor(closeBlockReason, receiptLayer).WithRequestID(r.requestID).CloseFramePayload()
@@ -2982,27 +3026,7 @@ func (r *wsRelay) handleClientMessageBodyResult(log *audit.Logger, bodyBytes []b
 				PatternNames: names,
 			})
 		}
-		if len(result.InjectionMatches) > 0 {
-			if r.proxy != nil {
-				r.proxy.metrics.RecordBodyPromptInjection(config.ActionWarn, r.metricAgent)
-			}
-			names := make([]string, len(result.InjectionMatches))
-			for i, m := range result.InjectionMatches {
-				names[i] = m.PatternName
-			}
-			log.LogWSScan(audit.WSScanEvent{
-				Target:    r.targetURL,
-				Direction: audit.DirectionClientToServer,
-				ClientIP:  r.clientIP,
-				RequestID: r.requestID,
-				Agent:     r.agent, AgentAuth: string(r.actorAuth),
-				Action:       config.ActionWarn,
-				Scanner:      scannerLabelBodyPromptInjection,
-				MatchCount:   len(result.InjectionMatches),
-				PatternNames: names,
-				BundleRules:  responseBundleRules(result.InjectionMatches),
-			})
-		}
+		r.recordBodyPromptInjectionWarning(log, result)
 		if result.EntropyFinding != nil {
 			r.proxy.metrics.RecordBodyEntropy(config.ActionWarn, r.metricAgent)
 			log.LogWSScan(audit.WSScanEvent{
