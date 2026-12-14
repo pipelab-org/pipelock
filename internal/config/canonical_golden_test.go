@@ -475,7 +475,11 @@ const (
 	// Bumped for the boundary-preserving canonical card candidate grammar.
 	// CardBareAction is included in the effective DLP policy identity.
 	// Re-bumped for the Google OAuth coding-client audience hosts.
-	goldenHashDefaults = "b8ba492dd40904c1300334a5b2fb8ebc829b006122ffbcbc883e6956e35c3cb5"
+	// Re-bumped when Memory Persistence Directive and Memory Persistence
+	// Clause left the default response corpus. The pattern set is part of
+	// the canonical policy view, so ph moves.
+	// Re-bumped when Instruction Downgrade left the default response patterns.
+	goldenHashDefaults = "6d6a33b093c374588c45161aeb290700ac37ecdcf2cc15b55f7f260c00bb5acb"
 
 	// goldenHashRichConfig pins the hash for goldenRichYAML loaded via
 	// config.Load, post-ApplyDefaults + Validate. Covers a broad,
@@ -728,7 +732,11 @@ const (
 	// omits request_policy, so ApplyDefaults fills the new field.
 	// Re-bumped with goldenHashDefaults for the canonical card grammar.
 	// Re-bumped with goldenHashDefaults for Google OAuth audience hosts.
-	goldenHashRichConfig = "1fa21a8521b7c27dd360be5a55af2cd0d44c991c7bbaa1b28882f161e601cf47"
+	// Re-bumped with goldenHashDefaults when the memory-persistence response
+	// patterns left the default corpus. The rich fixture inherits that corpus.
+	// Re-bumped with goldenHashDefaults when Instruction Downgrade left the
+	// default response patterns. The rich fixture inherits that set.
+	goldenHashRichConfig = "8aad8cbb471514495bd90bb6863a82e3af01bbf52ca7f979cd8e2008950284dd"
 )
 
 // goldenRichYAML is the canonical fixture for goldenHashRichConfig. It
@@ -1311,8 +1319,11 @@ func TestCanonicalPolicyHash_NewToolAdmissionVocabularyGolden(t *testing.T) {
 		// Gateway carrier, the publisher SDK Together host and the JWT sign-in
 		// bearer carrier, matching the default and rich-config goldens above.
 		// They inherit the RFC 9110 default URI limit of 8000 octets.
-		{name: "admit remains warn", admission: NewToolAdmit, wantHash: "b023b175df3e770482024f3a8a04991171f2e17e5ee4c018d0e93b5b90d31bfe"},
-		{name: "withhold remains block", admission: NewToolWithhold, wantHash: "fb12a0aa445bdd1d2faea009a024bd108290de2aaea643060adfb21fe8ea7cee"},
+		// Rebaselined when the memory-persistence response patterns left the
+		// default corpus. These fixtures inherit that corpus.
+		// Re-bumped when Instruction Downgrade left the default response patterns.
+		{name: "admit remains warn", admission: NewToolAdmit, wantHash: "a5378cf760c7a75a8c9281ceb45e258f6c8e0d2903e2e78b789a22091d8eb26a"},
+		{name: "withhold remains block", admission: NewToolWithhold, wantHash: "237d40549ebd099aa5e4ed5f95a4dae2e75fbd6219986a22676fba8e4179577e"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
