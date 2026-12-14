@@ -138,3 +138,115 @@ func TestKnownPrefixDeltaByteStop(t *testing.T) {
 		t.Fatal("delta fallback changed the partial walks or byte refusal")
 	}
 }
+
+func TestKnownPrefixDeltaInboundRollingCorpusParity(t *testing.T) {
+	unit := "On Monday, begin at the garden and continue to the museum. The guide recommends an early visit because the paths are quieter then. "
+	prose512 := strings.Repeat(unit, 5)[:512]
+	prose3k := strings.Repeat(unit, 26)[:3100]
+	jsonUnit := `{"type":"response.output_text.delta","delta":"garden "}` + "\n"
+	json4k := strings.Repeat(jsonUnit, 76)[:4096]
+
+	const minimum = minKnownSecretSubstringLen
+	for _, tc := range []struct {
+		name, text string
+	}{
+		{"prose_512", prose512},
+		{"prose_3k", prose3k},
+		{"json_4k", json4k},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			memo := &decodingMemo{inbound: true, knownPrefixMinimum: minimum}
+			var baseRun decodedRun
+			base := memo.decodeRun(tc.text, true, 0, 0, &baseRun)
+			if !baseRun.complete {
+				t.Fatal("inbound base walk did not complete")
+			}
+			key := decodingMemoKey{text: tc.text, includeURL: true, minPrefix: minimum, inbound: true}
+			delta, reused := decodeKnownPrefixDelta(key, baseRun)
+			if !reused {
+				t.Fatalf("expected inbound decodeKnownPrefixDelta reuse on %s (base=%d, steps=%d)", tc.name, len(base), len(baseRun.knownSteps))
+			}
+			var canonicalRun, gotRun decodedRun
+			want := (&decodingMemo{inbound: true}).decodeKnownSecretRun(tc.text, minimum, base, &canonicalRun)
+			got := memo.decodeKnownSecretRunAfterBase(tc.text, minimum, base, &gotRun, &baseRun)
+			if !slices.Equal(delta.views, want) || delta.complete != canonicalRun.complete || delta.resumed != canonicalRun.resumed {
+				t.Fatalf("delta mismatch on %s: got %d views (complete=%v), want %d views (complete=%v)", tc.name, len(delta.views), delta.complete, len(want), canonicalRun.complete)
+			}
+			if !slices.Equal(got, want) || gotRun.complete != canonicalRun.complete || gotRun.resumed != canonicalRun.resumed {
+				t.Fatalf("memo delta mismatch on %s", tc.name)
+			}
+		})
+	}
+}
+
+func TestStreamSharedDecodesPrunesEphemeralAndPreservesShort(t *testing.T) {
+	ctx, nextEvent, release := WithStreamSharedDecodes(t.Context())
+	defer release()
+	shared := sharedDecodesFrom(ctx)
+	if shared == nil {
+		t.Fatal("expected stream-scoped sharedDecodes on context")
+	}
+
+	shortKey := decodingMemoKey{text: "garden", includeURL: true, inbound: true}
+	longKey := decodingMemoKey{text: strings.Repeat("ordinary rolling prose ", 20), includeURL: true, inbound: true}
+	_, _, _ = shared.decode(shortKey)
+	_, _, _ = shared.decode(longKey)
+	_ = shared.normalize(shortKey.text)
+	_ = shared.normalize(longKey.text)
+
+	shared.mu.Lock()
+	_, hasShortBefore := shared.store.views[shortKey]
+	_, hasLongBefore := shared.store.views[longKey]
+	shared.mu.Unlock()
+	if !hasShortBefore || !hasLongBefore {
+		t.Fatalf("expected both short (%v) and long (%v) keys cached before nextEvent", hasShortBefore, hasLongBefore)
+	}
+
+	nextEvent()
+
+	shared.mu.Lock()
+	_, hasShortAfter := shared.store.views[shortKey]
+	_, hasLongAfter := shared.store.views[longKey]
+	_, hasShortNormAfter := shared.store.normalized[shortKey.text]
+	_, hasLongNormAfter := shared.store.normalized[longKey.text]
+	shared.mu.Unlock()
+	if !hasShortAfter || !hasShortNormAfter {
+		t.Fatalf("expected short keys preserved across nextEvent (view=%v, norm=%v)", hasShortAfter, hasShortNormAfter)
+	}
+	if hasLongAfter || hasLongNormAfter {
+		t.Fatalf("expected ephemeral long keys pruned on nextEvent (view=%v, norm=%v)", hasLongAfter, hasLongNormAfter)
+	}
+}
+
+func TestStreamSharedDecodesReleasesMatchBudget(t *testing.T) {
+	ctx, nextEvent, release := WithStreamSharedDecodes(t.Context())
+	defer release()
+	shared := sharedDecodesFrom(ctx)
+	initial := shared.store.retainedBytes
+	shared.store.retainDecodedMatches(decodedMatchKey{text: strings.Repeat("garden ", 100)}, nil)
+	if shared.store.decodedMatchesBytes == 0 {
+		t.Fatal("expected a retained match entry")
+	}
+	nextEvent()
+	if shared.store.retainedBytes != initial {
+		t.Fatalf("after clearing matches retained %d bytes, want %d", shared.store.retainedBytes, initial)
+	}
+}
+
+// A scan holding an old context can overlap release of the pooled store.
+func TestStreamSharedDecodesConcurrentRelease(t *testing.T) {
+	sc := MustNew(testConfig())
+	t.Cleanup(sc.Close)
+	ctx, _, release := WithStreamSharedDecodes(t.Context())
+	shared := sharedDecodesFrom(ctx)
+	key := decodedMatchKey{scanner: sc, text: "The garden opens on Monday morning."}
+	done := make(chan []TextDLPMatch)
+	go func() {
+		done <- shared.matchDecoded(key, &decodingMemo{})
+	}()
+	release()
+	matches := <-done
+	if len(matches) != 0 {
+		t.Fatalf("unexpected matches after release: %v", matches)
+	}
+}

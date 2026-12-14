@@ -35,6 +35,7 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/httpstream"
 	"github.com/luckyPipewrench/pipelock/internal/jsonnumber"
 	"github.com/luckyPipewrench/pipelock/internal/metrics"
+	"github.com/luckyPipewrench/pipelock/internal/normalize"
 	"github.com/luckyPipewrench/pipelock/internal/receipt"
 	"github.com/luckyPipewrench/pipelock/internal/redact"
 	"github.com/luckyPipewrench/pipelock/internal/scanner"
@@ -86,6 +87,8 @@ type wsRelay struct {
 	allowBinary            bool
 
 	upstreamIncomplete bool // written only by upstreamToClient, read after it returns
+	tailBudgetOnce     sync.Once
+	tailBudget         *normalize.StreamTailBudget
 	// upstreamCancelled records that the upstream direction ended because the
 	// relay or a local close stopped it, not because the upstream finished or
 	// broke off. Written only by upstreamToClient, read after it returns.
@@ -3086,6 +3089,15 @@ func (r *wsRelay) clientToUpstream(ctx context.Context, cancel context.CancelFun
 	defer r.recoverRelayPanic(cancel, &blocked)
 	frag := &plwsutil.FragmentState{MaxBytes: r.maxMsg}
 	var crossMsgTail []byte // rolling tail for text-message DLP scanning
+	tailBudget := r.crossMessageTailBudget()
+	extendedMessage := normalize.NewStreamTail(tailBudget)
+	extendedControl := normalize.NewStreamTail(tailBudget)
+	// The card view is padded by the same bytes as the message it mirrors.
+	extendedCard := normalize.NewStreamTail(tailBudget)
+	defer extendedMessage.Reset()
+	defer extendedCard.Reset()
+	defer extendedControl.Reset()
+	var tailLost bool
 	var crossMsgCardTail []byte
 	var crossMsgNumberTail []byte
 	var crossMsgNumberCardTail []byte
@@ -3094,6 +3106,7 @@ func (r *wsRelay) clientToUpstream(ctx context.Context, cancel context.CancelFun
 	// value split across messages is joined per field here as well; the raw
 	// tail cannot see across the JSON envelope between the halves.
 	fieldTail := extract.NewFieldTailsWithLimit("", r.crossMessageFieldLimit())
+	fieldTail.UseBudget(tailBudget)
 	log := r.proxy.logger.With("agent", r.agent).WithCorrelation(r.correlation)
 	redactionEnabled := r.redaction != nil && r.redaction.required
 
@@ -3279,9 +3292,25 @@ func (r *wsRelay) clientToUpstream(ctx context.Context, cancel context.CancelFun
 			if ctx.Err() != nil {
 				return
 			}
+			if tailLost && r.scanText && len(payload) > 0 {
+				r.closeCrossMessageIncomplete(log, audit.DirectionClientToServer, crossMessageTailBudgetReason)
+				blocked = true
+				return
+			}
 			if halt, policy := r.decideClientControlPayload(ctx, log, payload, &controlMsgTail); halt {
 				blocked = policy
 				return
+			}
+			if r.scanText && len(payload) > 0 {
+				if previous := extendedControl.String(); len(previous) > crossMsgOverlap {
+					joined := previous + string(payload)
+					result := r.scanner.ScanTextForDLP(ctx, joined)
+					if halt, policy := r.handleClientTextResult(ctx, log, []byte(joined), result, wsClientTextOptions{crossMessage: true}); halt {
+						blocked = policy
+						return
+					}
+				}
+				tailLost = extendedControl.Retain(string(payload), "", crossMsgOverlap) != nil
 			}
 			if ctx.Err() != nil {
 				return
@@ -3433,6 +3462,11 @@ func (r *wsRelay) clientToUpstream(ctx context.Context, cancel context.CancelFun
 		}
 
 		if isTextMessage && r.scanText {
+			if tailLost {
+				r.closeCrossMessageIncomplete(log, audit.DirectionClientToServer, crossMessageTailBudgetReason)
+				blocked = true
+				return
+			}
 			surface, scanMessage, invalid := r.scanner.WebSocketCredentialAudienceSurface(ctx, msg, r.targetURL)
 			if invalid {
 				r.handleClientMessageBodyResult(log, nil, BodyScanResult{Action: config.ActionBlock, Reason: "uninspectable Discord Gateway JSON frame"})
@@ -3500,6 +3534,14 @@ func (r *wsRelay) clientToUpstream(ctx context.Context, cancel context.CancelFun
 					return
 				}
 			}
+			if previous := extendedMessage.String(); len(previous) > crossMsgOverlap || extendedCard.Len() > crossMsgOverlap {
+				if halt, policy := r.decideClientCrossMessageTextViews(ctx, log, []byte(previous), scanMessage, []byte(extendedCard.String()), cardMsg); halt {
+					blocked = policy
+					return
+				}
+			}
+			tailLost = extendedMessage.Retain(string(scanMessage), "", crossMsgOverlap) != nil
+			tailLost = extendedCard.Retain(string(cardMsg), "", crossMsgOverlap) != nil || tailLost
 			frame := fieldTail.ParseFrame(scanMessage)
 			for _, view := range fieldTail.Views(frame) {
 				if halt, policy := r.decideClientCrossMessageTextViews(ctx, log, []byte(view.Tail), []byte(view.Value), []byte(view.Tail), []byte(view.Value)); halt {
@@ -3513,6 +3555,7 @@ func (r *wsRelay) clientToUpstream(ctx context.Context, cancel context.CancelFun
 				return
 			}
 			fieldTail.Advance(frame, false)
+			tailLost = tailLost || fieldTail.TailLost() != nil
 		}
 
 		if ctx.Err() != nil {

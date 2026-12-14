@@ -616,6 +616,23 @@ func getAssembledScratch() *assembledScratch {
 	return sc
 }
 
+// assembledPhaseMasks maps (codec, (startSymbol*width - delta)&7) to the
+// bitmask of phases in [0, quantum) satisfying ((startSymbol-phase)*width - delta) % 8 == 0.
+var assembledPhaseMasks = func() (out [5][8]uint8) {
+	for codec, c := range reassemblyCodecs {
+		for rem := range 8 {
+			var mask uint8
+			for phase := range c.quantum {
+				if (rem-phase*c.width)&7 == 0 {
+					mask |= 1 << uint(phase)
+				}
+			}
+			out[codec][rem] = mask
+		}
+	}
+	return out
+}()
+
 func putAssembledScratch(sc *assembledScratch) {
 	for mask := sc.readyMask; mask != 0; mask &= mask - 1 {
 		bit := bits.TrailingZeros64(mask)
@@ -623,6 +640,10 @@ func putAssembledScratch(sc *assembledScratch) {
 		l.ready = false
 		l.data = nil
 		l.digitPrefix = nil
+		if cap(l.heapData) > maxAssembledPredecodeBytes {
+			l.heapData = nil
+			l.heapPrefix = nil
+		}
 	}
 	sc.readyMask = 0
 	assembledScratchPool.Put(sc)
@@ -685,70 +706,148 @@ func assembledLayer(p *reassemblyPlan, text string, budget *assembledBudget, ski
 				scan.searchLane(codec, phase, id)
 			}
 		}
-		nextCancel := responseBodyContextCheckBytes
-		for i := range len(text) {
-			if i >= nextCancel {
-				nextCancel = i + responseBodyContextCheckBytes
-				if budget.strideCanceled() {
-					scan.result.stopped = true
-					return scan.result
+		handleShapeHits := func(j int, hits uint64, v int16) {
+			group := &groups[j]
+			for hits != 0 {
+				lane := shapePhase(hits)
+				hits &^= uint64(128) << uint(lane*8)
+				if j < len(deadLanes) && deadLanes[j]&(uint8(1)<<uint(lane)) != 0 {
+					continue
 				}
-			}
-			v := c.values[text[i]]
-			if v < 0 {
-				continue
-			}
-			symbols++
-			rawEnd = i + 1
-			state = a.step(state, v)
-			for j := range groups {
-				group := &groups[j]
-				hits := group.step((symbols-1)&(c.quantum-1), int(v), &shapeStates[j])
-				for hits != 0 {
-					lane := shapePhase(hits)
-					hits &^= uint64(128) << uint(lane*8)
-					if j < len(deadLanes) && deadLanes[j]&(uint8(1)<<uint(lane)) != 0 {
-						continue
-					}
-					entry := group.lanes[lane]
-					shape, phase := entry.shape, entry.phase
-					if scan.checked[codec] != nil && scan.checked[codec][shape.id]&(uint8(1)<<uint(phase)) != 0 {
-						continue
-					}
-					if (symbols-phase)*c.width >= 8 && shape.pair(codec, phase, symbols, previous, v) {
-						var matched bool
-						if usePredecode {
-							pl := &scratch.predecoded[codec][phase]
-							if !pl.ready {
-								scratch.readyMask |= uint64(1) << uint(codec*8+phase)
-								pl.init(text, codec, phase)
-							}
-							var laneDead bool
-							matched, laneDead = shape.runPredecoded(pl, assembledPosition{codec, phase, symbols, rawEnd}, &grammarCache)
-							if laneDead && j < len(deadLanes) {
-								deadLanes[j] |= uint8(1) << uint(lane)
-							}
-						} else {
-							matched = shape.run(text, codec, phase, symbols, rawEnd, &grammarCache)
+				entry := group.lanes[lane]
+				shape, phase := entry.shape, entry.phase
+				if scan.checked[codec] != nil && scan.checked[codec][shape.id]&(uint8(1)<<uint(phase)) != 0 {
+					continue
+				}
+				if (symbols-phase)*c.width >= 8 && shape.pair(codec, phase, symbols, previous, v) {
+					var matched bool
+					if usePredecode {
+						pl := &scratch.predecoded[codec][phase]
+						if !pl.ready {
+							scratch.readyMask |= uint64(1) << uint(codec*8+phase)
+							pl.init(text, codec, phase)
 						}
-						if matched {
-							cue(phase, shape.id, nil)
+						var laneDead bool
+						matched, laneDead = shape.runPredecoded(pl, assembledPosition{codec, phase, symbols, rawEnd}, &grammarCache)
+						if laneDead && j < len(deadLanes) {
+							deadLanes[j] |= uint8(1) << uint(lane)
+						}
+					} else {
+						matched = shape.run(text, codec, phase, symbols, rawEnd, &grammarCache)
+					}
+					if matched {
+						cue(phase, shape.id, nil)
+					}
+				}
+			}
+		}
+		values := &c.values
+		qMask := c.quantum - 1
+		trackURLDiff := codec == 1 && skip&(1<<2) == 0
+		hasURLDiff := false
+		nGroups := len(groups)
+		var g0, g1, g2, g3 *assembledShapeGroup
+		var s0, s1, s2, s3 uint64
+		if nGroups >= 1 && nGroups <= 4 {
+			g0, s0 = &groups[0], shapeStates[0]
+			if nGroups >= 2 {
+				g1, s1 = &groups[1], shapeStates[1]
+			}
+			if nGroups >= 3 {
+				g2, s2 = &groups[2], shapeStates[2]
+			}
+			if nGroups == 4 {
+				g3, s3 = &groups[3], shapeStates[3]
+			}
+		}
+		for chunkStart := 0; chunkStart < len(text); chunkStart += responseBodyContextCheckBytes {
+			if chunkStart > 0 && budget.strideCanceled() {
+				scan.result.stopped = true
+				return scan.result
+			}
+			chunkEnd := min(chunkStart+responseBodyContextCheckBytes, len(text))
+			for i := chunkStart; i < chunkEnd; i++ {
+				b := text[i]
+				v := values[b]
+				if v < 0 {
+					if trackURLDiff && (b == '-' || b == '_') {
+						hasURLDiff = true
+					}
+					continue
+				}
+				if trackURLDiff && v >= 62 {
+					hasURLDiff = true
+				}
+				symbols++
+				rawEnd = i + 1
+				state = a.step(state, v)
+				pos := (symbols - 1) & qMask
+				vi := int(v)
+				switch nGroups {
+				case 0:
+				case 1:
+					if hits := g0.step(pos, vi, &s0); hits != 0 {
+						handleShapeHits(0, hits, v)
+					}
+				case 2:
+					if hits := g0.step(pos, vi, &s0); hits != 0 {
+						handleShapeHits(0, hits, v)
+					}
+					if hits := g1.step(pos, vi, &s1); hits != 0 {
+						handleShapeHits(1, hits, v)
+					}
+				case 3:
+					if hits := g0.step(pos, vi, &s0); hits != 0 {
+						handleShapeHits(0, hits, v)
+					}
+					if hits := g1.step(pos, vi, &s1); hits != 0 {
+						handleShapeHits(1, hits, v)
+					}
+					if hits := g2.step(pos, vi, &s2); hits != 0 {
+						handleShapeHits(2, hits, v)
+					}
+				case 4:
+					if hits := g0.step(pos, vi, &s0); hits != 0 {
+						handleShapeHits(0, hits, v)
+					}
+					if hits := g1.step(pos, vi, &s1); hits != 0 {
+						handleShapeHits(1, hits, v)
+					}
+					if hits := g2.step(pos, vi, &s2); hits != 0 {
+						handleShapeHits(2, hits, v)
+					}
+					if hits := g3.step(pos, vi, &s3); hits != 0 {
+						handleShapeHits(3, hits, v)
+					}
+				default:
+					for j := range groups {
+						if hits := groups[j].step(pos, vi, &shapeStates[j]); hits != 0 {
+							handleShapeHits(j, hits, v)
 						}
 					}
 				}
-			}
-			previous = v
-			for _, hit := range a.out[state] {
-				startSymbol := symbols - hit.length
-				for phase := range c.quantum {
-					if ((startSymbol-phase)*c.width-hit.delta)%8 == 0 {
-						cue(phase, hit.pattern, &hit)
+				previous = v
+				if state&literalAutomatonOutBit != 0 {
+					for _, hit := range a.out[state&literalAutomatonStateMask] {
+						startSymbol := symbols - hit.length
+						for phases := assembledPhaseMasks[codec][(startSymbol*c.width-hit.delta)&7]; phases != 0; phases &= phases - 1 {
+							cue(bits.TrailingZeros8(phases), hit.pattern, &hit)
+						}
 					}
 				}
+				if budget.admissionOnly && budget.admitted {
+					return reassemblyResult{}
+				}
 			}
-			if budget.admissionOnly && budget.admitted {
-				return reassemblyResult{}
-			}
+		}
+		// Base64 (codec 1) and Base64URL (codec 2) differ only on + / - _.
+		// When none of those four bytes appeared and codec 1 finished cleanly
+		// with no admissions, codec 2 would execute the exact same transitions
+		// and admit nothing.
+		// checked belongs to this layer. Nested layers share budget.admitted.
+		// Admission-only probes return immediately on their first admission.
+		if trackURLDiff && !hasURLDiff && scan.checked[codec] == nil && !budget.stopped && !budget.incomplete {
+			skip |= 1 << 2
 		}
 	}
 	scan.result.incomplete = budget.incomplete

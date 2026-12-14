@@ -3911,10 +3911,10 @@ func TestWSProxy_CrossMessageDLP_TailEviction(t *testing.T) {
 		t.Fatalf("read prefix: %v", err)
 	}
 
-	// Message 2: 4200 bytes of clean data (exceeds 4096-byte overlap window).
-	// This should evict the key prefix from the rolling tail.
-	// Use spaces (non-alphanumeric) so tail+padding can't form a valid key pattern.
-	padding := strings.Repeat(" ", 4200)
+	// Message 2: 4200 matchable bytes the detectors keep (exceeds the
+	// 4096-byte window). This evicts the key prefix from the rolling tail.
+	// '!' is neither a deleted separator nor whitespace.
+	padding := strings.Repeat("!", 4200)
 	if err := wsutil.WriteClientMessage(conn, ws.OpText, []byte(padding)); err != nil {
 		t.Fatalf("write padding: %v", err)
 	}

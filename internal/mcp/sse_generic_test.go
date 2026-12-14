@@ -1123,14 +1123,14 @@ func TestScanGenericSSEStream_CrossEventSplitDLPBlockedAcrossThreeEvents(t *test
 }
 
 func TestScanGenericSSEStream_CrossEventSplitBeyondRollingTailNotJoined(t *testing.T) {
-	// Documented ceiling: if enough intervening bytes separate fragments to
-	// evict the first half from the bounded tail, cross-event scanning cannot
-	// join them. Per-event scanning still runs on every fragment.
+	// Documented ceiling: a matchable run the detectors keep, longer than the
+	// window, separates the halves. '!' counts toward that window and is not a
+	// deleted hex or whitespace separator.
 	key := fakeAWSKey()
 	body := strings.Join([]string{
 		"data: prefix " + key[:8],
 		"",
-		"data: " + strings.Repeat(" ", rollingTailSize+1),
+		"data: " + strings.Repeat("!", rollingTailSize+1),
 		"",
 		"data: " + key[8:] + " suffix",
 		"",

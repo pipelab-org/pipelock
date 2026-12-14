@@ -31,6 +31,7 @@ type responseGate struct {
 type responseGatePairs struct {
 	raw, fold     bytePairFilter
 	positions     *matchingView
+	delta         *responseLiteralDelta
 	searches      int
 	distance      string
 	pairsReady    bool
@@ -116,6 +117,16 @@ func (g *responseGate) matchesWithPairs(content, folded, distanceText string, me
 			return found
 		}
 		var found bool
+		if pairs != nil && pairs.delta != nil {
+			// The preceding view proved this literal absent. Only the bytes
+			// around what changed since can hold an occurrence.
+			if present, proved := pairs.delta.contains(literal, g.hasFold); proved {
+				if memo != nil && len(memo) < responseMemoMaxEntries {
+					memo[key] = present
+				}
+				return present
+			}
+		}
 		if pairs != nil && pairs.usePositions(len(g.pairs)) {
 			if positions, complete := pairs.positions.positions(literal); complete {
 				for _, at := range positions {
@@ -340,29 +351,69 @@ func isASCII(value string) bool {
 	return true
 }
 
+func asciiUpperResponse(value string) string {
+	first := -1
+	for i := range len(value) {
+		if value[i] >= 'a' && value[i] <= 'z' {
+			first = i
+			break
+		}
+	}
+	if first < 0 {
+		return value
+	}
+	buf := make([]byte, len(value))
+	copy(buf, value[:first])
+	for i := first; i < len(value); i++ {
+		c := value[i]
+		if c >= 'a' && c <= 'z' {
+			c -= 'a' - 'A'
+		}
+		buf[i] = c
+	}
+	return string(buf)
+}
+
 // Canonicalize each Unicode simple-fold orbit. Go's regexp (?i) uses these
 // orbits, including Kelvin sign and long s; ToLower alone is insufficient.
 func responseSimpleFold(value string) string {
 	if isASCII(value) {
-		return strings.ToUpper(value)
+		return asciiUpperResponse(value)
 	}
 	var out strings.Builder
-	out.Grow(len(value))
-	for _, r := range value {
-		if r < utf8.RuneSelf {
-			if r >= 'a' && r <= 'z' {
-				r -= 'a' - 'A'
-			}
-			out.WriteRune(r)
-			continue
-		}
+	// A fixed local cache avoids rewalking a repeated rune's fold orbit.
+	var cache [128]struct{ source, canonical rune }
+	for at, r := range value {
 		canonical := r
-		for folded := unicode.SimpleFold(r); folded != r; folded = unicode.SimpleFold(folded) {
-			if folded < canonical {
-				canonical = folded
+		switch {
+		case r < utf8.RuneSelf:
+			if r >= 'a' && r <= 'z' {
+				canonical -= 'a' - 'A'
 			}
+		default:
+			entry := &cache[r%rune(len(cache))]
+			if entry.source == r {
+				canonical = entry.canonical
+			} else {
+				for folded := unicode.SimpleFold(r); folded != r; folded = unicode.SimpleFold(folded) {
+					canonical = min(canonical, folded)
+				}
+				entry.source, entry.canonical = r, canonical
+			}
+		}
+		if out.Len() == 0 {
+			// Iteration reports invalid bytes as RuneError, which the fold
+			// must repair. A literal replacement character needs no write.
+			if canonical == r && (r != utf8.RuneError || strings.HasPrefix(value[at:], "\uFFFD")) {
+				continue
+			}
+			out.Grow(len(value))
+			out.WriteString(value[:at])
 		}
 		out.WriteRune(canonical)
+	}
+	if out.Len() == 0 {
+		return value
 	}
 	return out.String()
 }

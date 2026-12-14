@@ -354,7 +354,8 @@ type keywordCandidateContext struct {
 	alternatives       []*keywordDecodeSource
 	memo               *decodingMemo
 
-	offsets []int
+	offsets       []int
+	ensureOffsets func() []int
 }
 
 func (c *keywordCandidateContext) matches(gate *config.DLPKeywordMatcher, view string, start, end int) (matched bool) {
@@ -408,6 +409,9 @@ func (c *keywordCandidateContext) matches(gate *config.DLPKeywordMatcher, view s
 		ls, le, ok = c.assembledNormalizedSpan(view, logical, start, end)
 	} else if view != logical {
 		ls, le, ok = c.projectionSpan(logical, view, start, end)
+	}
+	if c.offsets == nil && c.ensureOffsets != nil {
+		c.offsets = c.ensureOffsets()
 	}
 	if c.offsets != nil {
 		ok = start >= 0 && end > start && end <= len(c.offsets)

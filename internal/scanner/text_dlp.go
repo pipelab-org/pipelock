@@ -11,6 +11,7 @@ import (
 	"encoding/json"
 	"errors"
 	"html"
+	"iter"
 	"net/url"
 	"regexp"
 	"slices"
@@ -1047,7 +1048,7 @@ func (s *Scanner) scanTextForDLPDetectors(ctx context.Context, text string, opts
 		decodes.inbound = !opts.receiptCards && (!opts.scanSecretLeak || inboundDirection(ctx))
 	}
 	if decodes != nil {
-		if opts.receiptCards && opts.scanSecretLeak && (len(s.envSecrets) > 0 || len(s.fileSecrets) > 0) {
+		if opts.scanSecretLeak && (len(s.envSecrets) > 0 || len(s.fileSecrets) > 0) {
 			minimum := min(minKnownSecretSubstringLen, s.minEnvSecretLen)
 			if minimum > 0 && minimum <= minKnownSecretSubstringLen {
 				decodes.knownPrefixMinimum = uint8(minimum)
@@ -1286,14 +1287,20 @@ func (s *Scanner) scanTextForDLPDetectorsInner(ctx context.Context, text string,
 		// Segment-level decoding: use the shared text-encoding delimiters
 		// to maintain parity. Catches encoded seed phrases embedded in URLs within
 		// MCP tool arguments (e.g., "visit https://evil/<base64-seed> now").
-		segments := textDLPSegments(seedText)
+
 		var segCleanCheck []string
-		for _, seg := range segments {
+		// A segment's decoded seed candidates are a pure function of the
+		// segment. One that an earlier scan of this message proved free of
+		// tags and seed phrases adds no candidate that could match, so its
+		// decodes are not repeated. Receipt scans and scans sharing one
+		// message's decodes keep the same record.
+		seedClean := decodes.seedCleanStore()
+		walkTextDLPSegments(seedText, func(seg string, _ int) bool {
 			if len(seg) < 20 { // seed phrases are long; skip short segments
-				continue
+				return true
 			}
-			if decodes != nil && decodes.receiptDecodes != nil && !normalize.ContainsTags(seg) && decodes.receiptDecodes.hasSeedCleanSeg(seg, s.seedMinWords, s.seedVerifyChecksum) {
-				continue
+			if seedClean != nil && !normalize.ContainsTags(seg) && seedClean.hasSeedCleanSeg(seg, s.seedMinWords, s.seedVerifyChecksum) {
+				return true
 			}
 			hadTags := normalize.ContainsTags(seg)
 			for _, d := range decodeEncodings(seg) {
@@ -1303,10 +1310,11 @@ func (s *Scanner) scanTextForDLPDetectorsInner(ctx context.Context, text string,
 				addSeedCandidate(seedCandidate{d.text, d.encoding, spanViewLabel(d.encoding+"_decoded", "text_segment")})
 				appendInvisibleSpacedSeedCandidate(d.text, d.encoding, spanViewLabel(d.encoding+"_decoded", "text_segment"))
 			}
-			if decodes != nil && decodes.receiptDecodes != nil && !hadTags {
+			if seedClean != nil && !hadTags {
 				segCleanCheck = append(segCleanCheck, seg)
 			}
-		}
+			return true
+		})
 		// Seed matching preserves word boundaries. Expand tag-bearing raw and
 		// existing decoded candidates through the shared bounded graph, without
 		// normalizing unrelated binary decodes into additional seed views.
@@ -1357,9 +1365,9 @@ func (s *Scanner) scanTextForDLPDetectorsInner(ctx context.Context, text string,
 				break // one seed match per scan is sufficient
 			}
 		}
-		if !seedFound && len(segCleanCheck) > 0 && decodes != nil && decodes.receiptDecodes != nil && !decodes.terminalCanceled() {
+		if !seedFound && len(segCleanCheck) > 0 && !decodes.terminalCanceled() {
 			for _, seg := range segCleanCheck {
-				decodes.receiptDecodes.addSeedCleanSeg(seg, s.seedMinWords, s.seedVerifyChecksum)
+				seedClean.addSeedCleanSeg(seg, s.seedMinWords, s.seedVerifyChecksum)
 			}
 		}
 	}
@@ -1376,8 +1384,8 @@ func (s *Scanner) scanTextForDLPDetectorsInner(ctx context.Context, text string,
 
 	// Check raw text against DLP patterns (before URL decoding).
 	// This catches secrets that aren't URL-encoded.
-	lowered := dlpLoweredBytes{positions: positions}
-	lowered.add(cleaned)
+	lowered := positions.loweredSummary(cleaned)
+	lowered.positions = positions
 	matches = append(matches, s.matchDLPPatternsLoweredWithDecodes(cleaned, "", text, &lowered, opts.patterns, decodes)...)
 	// Iterative URL-decode and re-check DLP patterns (catches %2D → - etc.).
 	// Uses IterativeDecode to defeat multi-layer encoding.
@@ -1423,9 +1431,9 @@ func (s *Scanner) scanTextForDLPDetectorsInner(ctx context.Context, text string,
 	}
 
 	if !decodes.stopRequested() && opts.patterns != textDLPCardPatterns && len(segmentViews) > 1 {
-		compacted, offsets, joined := decodes.compactWhitespaceWithView(cleaned, positions)
+		compacted, joined := decodes.compactWhitespaceLazyWithView(cleaned, positions)
 		decodes.registerKeywordTransform(cleaned, compacted, "projection")
-		matches = append(matches, textDLPNonCardPatterns.selectMatches(s.matchDLPPatternsInWhitespaceView(compacted, cleaned, offsets, decodes, joined))...)
+		matches = append(matches, textDLPNonCardPatterns.selectMatches(s.matchDLPPatternsInWhitespaceView(compacted, cleaned, nil, decodes, joined))...)
 	}
 
 	// Hostname exfiltration: extract URL hostnames from the text and run the
@@ -1592,7 +1600,7 @@ func (s *Scanner) matchDLPPatternsLowered(text, encoding, proseSource string, lo
 func (s *Scanner) matchDLPPatternsWithDecodes(text, encoding, source string, decodes *decodingMemo, parent *matchingView, kind matchingTransform) []TextDLPMatch {
 	cardInput := text
 	if decodes != nil && decodes.cardText {
-		text = normalize.ForCardText(text)
+		text = decodes.normalizeCard(text)
 	} else {
 		text = normalize.ForDLP(text)
 	}
@@ -1608,7 +1616,7 @@ func (s *Scanner) matchDLPPatternsWithDecodes(text, encoding, source string, dec
 	if decodes != nil && decodes.cardSource && kind != matchingSubdomain {
 		// A transform's prose context can precede that transform. Cards instead
 		// inspect the actual decoded candidate before ordinary control stripping.
-		cardText := normalize.ForCardText(cardInput)
+		cardText := decodes.normalizeCard(cardInput)
 		var cardLowered dlpLoweredBytes
 		cardLowered.add(cardText)
 		matches = append(matches, s.matchDLPPatternsLoweredWithDecodes(cardText, encoding, cardInput, &cardLowered, textDLPCardPatterns, decodes)...)
@@ -1635,7 +1643,7 @@ func (s *Scanner) matchDLPPatternsLoweredWithDecodes(text, encoding, proseSource
 		if !projectionReady {
 			projected = text
 			if patterns != textDLPCardPatterns && strings.ContainsAny(proseSource, "\t\n\r") {
-				projected = normalize.ForCardText(proseSource)
+				projected = decodes.normalizeCard(proseSource)
 			}
 			projectionReady = true
 		}
@@ -1793,8 +1801,21 @@ func (s *Scanner) matchDLPPatternsLoweredWithDecodes(text, encoding, proseSource
 func (s *Scanner) matchDLPPatternsInWhitespaceView(text, proseSource string, offsets []int, decodes *decodingMemo, view *matchingView) []TextDLPMatch {
 	// text is already compacted from normalize.ForDLP(proseSource). Do not
 	// transform it again: offsets index this exact emitted view.
+	candidates := s.dlpPreFilter.patternsToCheckInView(text, view)
+	if len(candidates) == 0 {
+		return nil
+	}
+	var ensureOffsets func() []int
+	if offsets == nil && text != proseSource {
+		ensureOffsets = func() []int {
+			if offsets == nil {
+				offsets = decodes.ensureCompactOffsets(proseSource)
+			}
+			return offsets
+		}
+	}
 	var matches []TextDLPMatch
-	for _, idx := range s.dlpPreFilter.patternsToCheckInView(text, view) {
+	for _, idx := range candidates {
 		if decodes.stopRequested() {
 			return matches
 		}
@@ -1802,9 +1823,14 @@ func (s *Scanner) matchDLPPatternsInWhitespaceView(text, proseSource string, off
 		if p.genericCard {
 			continue
 		}
-		if start, end, ok := p.matchSpanInPositionedJoin(text, proseSource, offsets, view); ok {
-			if p.credentialURLWhitespaceGrammar && !credentialURLWhitespaceMatchAllowed(text, proseSource, offsets, start, end) {
-				continue
+		if start, end, ok := p.matchSpanInPositionedJoinLazy(text, proseSource, offsets, ensureOffsets, view); ok {
+			if p.credentialURLWhitespaceGrammar {
+				if offsets == nil && ensureOffsets != nil {
+					offsets = ensureOffsets()
+				}
+				if !credentialURLWhitespaceMatchAllowed(text, proseSource, offsets, start, end) {
+					continue
+				}
 			}
 			matches = append(matches, TextDLPMatch{
 				keywordGated:                        p.keywords != nil,
@@ -1864,19 +1890,102 @@ func hasWhitespaceAdjacentToByte(text string, at int) bool {
 
 //pipelock:provenance-transform whitespace_compact
 func compactTextDLPWhitespace(text string) string {
+	// Preserve the original no-whitespace identity case, including malformed
+	// bytes. Once a space is present strings.Map also repairs malformed UTF-8.
 	if !strings.ContainsFunc(text, unicode.IsSpace) {
 		return text
 	}
-	return strings.Map(func(r rune) rune {
+	var b strings.Builder
+	b.Grow(len(text))
+	left := 0
+	for i, r := range text {
 		if unicode.IsSpace(r) {
-			return -1
+			b.WriteString(text[left:i])
+			left = i + utf8.RuneLen(r)
+		} else if r == utf8.RuneError {
+			if _, size := utf8.DecodeRuneInString(text[i:]); size == 1 {
+				b.WriteString(text[left:i])
+				b.WriteRune(r)
+				left = i + 1
+			}
 		}
-		return r
-	}, text)
+	}
+	b.WriteString(text[left:])
+	return b.String()
 }
 
 func compactTextDLPWhitespaceWithOffsets(text string) (string, []int) {
 	return compactTextDLPWhitespaceWithEdits(text, nil)
+}
+
+func compactTextDLPWhitespaceOnlyWithEdits(text string, edits *[]matchingEdit) string {
+	if !strings.ContainsFunc(text, unicode.IsSpace) {
+		return text
+	}
+	var out strings.Builder
+	out.Grow(len(text))
+	left := 0
+	for i := 0; i < len(text); {
+		b := text[i]
+		if b < utf8.RuneSelf {
+			if b == ' ' || (b >= '\t' && b <= '\r') {
+				if left < i {
+					out.WriteString(text[left:i])
+				}
+				if edits != nil {
+					last := len(*edits) - 1
+					if last >= 0 && (*edits)[last].sourceEnd == i {
+						(*edits)[last].sourceEnd++
+					} else if len(*edits) == matchingMaxEdits {
+						*edits, edits = nil, nil
+					} else {
+						*edits = append(*edits, matchingEdit{i, i + 1, out.Len(), out.Len()})
+					}
+				}
+				i++
+				left = i
+				continue
+			}
+			i++
+			continue
+		}
+		r, size := utf8.DecodeRuneInString(text[i:])
+		if r == utf8.RuneError && size == 1 {
+			if left < i {
+				out.WriteString(text[left:i])
+			}
+			if edits != nil {
+				*edits, edits = nil, nil
+			}
+			out.WriteRune(utf8.RuneError)
+			i++
+			left = i
+			continue
+		}
+		if unicode.IsSpace(r) {
+			if left < i {
+				out.WriteString(text[left:i])
+			}
+			if edits != nil {
+				last := len(*edits) - 1
+				if last >= 0 && (*edits)[last].sourceEnd == i {
+					(*edits)[last].sourceEnd += size
+				} else if len(*edits) == matchingMaxEdits {
+					*edits, edits = nil, nil
+				} else {
+					*edits = append(*edits, matchingEdit{i, i + size, out.Len(), out.Len()})
+				}
+			}
+			i += size
+			left = i
+			continue
+		}
+		i += size
+	}
+	if left < len(text) {
+		out.WriteString(text[left:])
+	}
+	return out.String()
 }
 
 func compactTextDLPWhitespaceWithEdits(text string, edits *[]matchingEdit) (string, []int) {
@@ -2116,7 +2225,7 @@ func (s *Scanner) checkSecretLeaks(cleaned, text string, decodes *decodingMemo) 
 		if decodes.stopRequested() || len(s.envSecrets) == 0 && len(s.fileSecrets) == 0 {
 			return
 		}
-		roots := newKnownSecretRoots(original)
+		roots := decodes.knownRoots(original)
 		if len(s.envSecrets) > 0 && !decodes.stopRequested() {
 			matches = append(matches, s.checkSecretsInRoots(s.envSecrets, roots, "Environment Variable Leak", "env", decodes)...)
 		}
@@ -2140,7 +2249,7 @@ func (s *Scanner) checkSecretsInRoots(secrets []string, roots knownSecretRoots, 
 	// equals the planned root.
 	text := decodes.normalize(original)
 	texts := []spanTextView{{text: text, viewLabel: ViewDLPNormalized}}
-	lowerTexts := []spanTextView{{text: strings.ToLower(text), viewLabel: lowerViewLabel(ViewDLPNormalized)}}
+	lowerTexts := []spanTextView{{text: normalize.LowerText(text), viewLabel: lowerViewLabel(ViewDLPNormalized)}}
 	// Form decoding turns an escaped '+' into a space; the RFC 3986 view keeps
 	// a known value that contains '+' whole.
 	decoded, percent := roots.decoded, roots.percent
@@ -2488,7 +2597,7 @@ func (s *Scanner) decodeSplitHexRunsWithDecodes(text string, decodes *decodingMe
 
 // adjacentHexRuns joins each maximal run of two or more consecutive hex-only
 // segments.
-func adjacentHexRuns(segments []string) []string {
+func adjacentHexRuns(segments iter.Seq[string]) []string {
 	var runs []string
 	var b strings.Builder
 	n := 0
@@ -2499,7 +2608,7 @@ func adjacentHexRuns(segments []string) []string {
 		b.Reset()
 		n = 0
 	}
-	for _, seg := range segments {
+	for seg := range segments {
 		if !isHexText(seg) {
 			flush()
 			continue
@@ -2559,7 +2668,7 @@ func walkTextDLPSegments(text string, visit func(string, int) bool) {
 			return visit(piece, start+a)
 		})
 	}
-	if !walkDelimitedTextSpans(text, isTextDLPEncodingDelimiter, emit) {
+	if !walkEncodingSpans(text, emit) {
 		return
 	}
 	if strings.Contains(text, "/") {
@@ -2592,14 +2701,38 @@ func walkDelimitedTextSpans(text string, delimiter func(rune) bool, visit func(i
 // '#' together, keeping every piece in order. Hex-run joining needs pieces
 // that sit next to each other, which the whole segments textDLPSegments adds
 // would separate.
-func textDLPFlatSegments(text string) []string {
-	return strings.FieldsFunc(text, func(r rune) bool {
+func textDLPFlatSegments(text string) iter.Seq[string] {
+	return strings.FieldsFuncSeq(text, func(r rune) bool {
 		return isTextDLPEncodingDelimiter(r) || isURLFragmentDelimiter(r)
 	})
 }
 
 func isURLFragmentDelimiter(r rune) bool {
 	return r == '#'
+}
+
+// The delimiter set is ASCII. Every byte of a multibyte rune and every
+// malformed non-ASCII byte is part of the field, as in the rune walk.
+var encodingDelimiters = func() (table [256]bool) {
+	for i := range table {
+		table[i] = isTextDLPEncodingDelimiter(rune(i))
+	}
+	return table
+}()
+
+func walkEncodingSpans(text string, visit func(int, int) bool) bool {
+	start := -1
+	for i := range len(text) {
+		if encodingDelimiters[text[i]] {
+			if start >= 0 && !visit(start, i) {
+				return false
+			}
+			start = -1
+		} else if start < 0 {
+			start = i
+		}
+	}
+	return start < 0 || visit(start, len(text))
 }
 
 //pipelock:provenance-transform text_segment

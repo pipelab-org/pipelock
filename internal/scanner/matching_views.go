@@ -89,9 +89,11 @@ func (p *matchingLiterals) walk(text string, start, end int, visit func(id, star
 			continue
 		}
 		state = p.machine.step(state, symbol)
-		for _, id := range p.machine.out[state] {
-			if !visit(id, at+1-p.lengths[id]) {
-				return false
+		if state&literalAutomatonOutBit != 0 {
+			for _, id := range p.machine.out[state&literalAutomatonStateMask] {
+				if !visit(id, at+1-p.lengths[id]) {
+					return false
+				}
 			}
 		}
 	}
@@ -123,7 +125,8 @@ type matchingView struct {
 	windows                         map[windowMatchKey][][2]int
 	windowLocations                 int
 	ascii, asciiReady               bool
-	segments                        []textByteSpan
+	lowered                         *dlpLoweredBytes
+	segments                        []segmentOffsets
 	segmentsReady, segmentsExceeded bool
 }
 
@@ -460,19 +463,19 @@ func shiftWindowMatches(matches [][]int, start int) [][]int {
 // walkSegments shares only the ordered token spans, after a complete walk.
 // Every consumer still observes the token in its own decode mode and order.
 func (v *matchingView) walkSegments(text string, visit func(string, int) bool) {
-	if v == nil || v.segmentsExceeded {
+	if v == nil || v.segmentsExceeded || len(text) > matchingMaxViewBytes {
 		walkTextDLPSegments(text, visit)
 		return
 	}
 	if v.segmentsReady {
 		for _, span := range v.segments {
-			if !visit(text[span.start:span.end], span.start) {
+			if !visit(text[span.start:span.end], int(span.start)) {
 				return
 			}
 		}
 		return
 	}
-	var spans []textByteSpan
+	var spans []segmentOffsets
 	complete := true
 	walkTextDLPSegments(text, func(segment string, start int) bool {
 		if len(spans) == matchingMaxSegments {
@@ -480,7 +483,10 @@ func (v *matchingView) walkSegments(text string, visit func(string, int) bool) {
 			spans = nil
 		}
 		if !v.segmentsExceeded {
-			spans = append(spans, textByteSpan{start, start + len(segment)})
+			if spans == nil {
+				spans = make([]segmentOffsets, 0, min(len(text)/6, matchingMaxSegments))
+			}
+			spans = append(spans, segmentOffsets{int32(start), int32(start + len(segment))}) // #nosec G115 -- bounded by matchingMaxViewBytes above.
 		}
 		complete = visit(segment, start)
 		return complete
@@ -489,3 +495,6 @@ func (v *matchingView) walkSegments(text string, visit func(string, int) bool) {
 		v.segments, v.segmentsReady = spans, true
 	}
 }
+
+// Both offsets are bounded by matchingMaxViewBytes, including the end.
+type segmentOffsets struct{ start, end int32 }

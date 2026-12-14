@@ -137,10 +137,12 @@ type decodingMemo struct {
 	decodedMatchesBytes int
 	// The whitespace-compacted view of the last text compacted in this scan.
 	// The core floor and configured patterns both compact the same view.
+	// Offsets are materialized lazily only if a pattern needs joined-view validation.
 	compactSource, compactText string
 	compactOffsets             []int
 	compactView                *matchingView
 	compactReady               bool
+	compactOffsetsReady        bool
 }
 
 // Complete text scans own these memos until finalization. Resetting every field
@@ -199,34 +201,57 @@ func (m *decodingMemo) compactWhitespace(text string) (string, []int) {
 	return compacted, offsets
 }
 
+func (m *decodingMemo) ensureCompactOffsets(text string) []int {
+	if m != nil && m.compactReady && m.compactSource == text && m.compactOffsetsReady {
+		return m.compactOffsets
+	}
+	_, offsets := compactTextDLPWhitespaceWithOffsets(text)
+	if m != nil && m.compactReady && m.compactSource == text {
+		if m.replayPayload(text) == nil && m.replayPayload(m.compactText) == nil && m.reservePayloadBytes(cap(offsets)*int(reflect.TypeFor[int]().Size())) {
+			m.compactOffsets = offsets
+			m.compactOffsetsReady = true
+		}
+	}
+	return offsets
+}
+
 func (m *decodingMemo) compactWhitespaceWithView(text string, parent *matchingView) (string, []int, *matchingView) {
+	compacted, view := m.compactWhitespaceLazyWithView(text, parent)
+	var offsets []int
+	if compacted != text {
+		offsets = m.ensureCompactOffsets(text)
+	}
+	return compacted, offsets, view
+}
+
+func (m *decodingMemo) compactWhitespaceLazyWithView(text string, parent *matchingView) (string, *matchingView) {
 	if m != nil && m.compactReady && m.compactSource == text {
 		m.reassemblyDerive(text, m.compactText)
 		view := m.compactView
 		if view != nil && view.parent != parent {
 			view = nil
 		}
-		return m.compactText, m.compactOffsets, view
+		return m.compactText, view
 	}
-	compacted, offsets := text, []int(nil)
+	compacted := text
 	var edits []matchingEdit
 	if strings.ContainsFunc(text, unicode.IsSpace) {
 		if parent == nil {
-			compacted, offsets = compactTextDLPWhitespaceWithOffsets(text)
+			compacted = compactTextDLPWhitespace(text)
 		} else {
-			compacted, offsets = compactTextDLPWhitespaceWithEdits(text, &edits)
+			compacted = compactTextDLPWhitespaceOnlyWithEdits(text, &edits)
 		}
 	}
 	view := parent.derive(compacted, edits)
 	if m != nil {
 		compacted = m.rememberGraphTransform(text, compacted, assembledPayloadWhitespace)
-		if m.replayPayload(text) == nil && m.replayPayload(compacted) == nil && m.reservePayloadBytes(cap(offsets)*int(reflect.TypeFor[int]().Size())) {
-			m.compactSource, m.compactText, m.compactOffsets, m.compactReady = m.canonicalPayload(text), compacted, offsets, true
+		if m.replayPayload(text) == nil && m.replayPayload(compacted) == nil {
+			m.compactSource, m.compactText, m.compactOffsets, m.compactReady, m.compactOffsetsReady = m.canonicalPayload(text), compacted, nil, true, false
 			m.compactView = view
 		}
 		m.reassemblyDerive(text, compacted)
 	}
-	return compacted, offsets, view
+	return compacted, view
 }
 
 // releaseDetectorCache ends the local pattern phase's whitespace retention.
@@ -325,6 +350,16 @@ type seedCleanSegKey struct {
 	verifyChecksum bool
 }
 
+type ephemeralViewEntry struct {
+	key  decodingMemoKey
+	cost int
+}
+
+type ephemeralNormEntry struct {
+	key  string
+	cost int
+}
+
 type sharedDecodes struct {
 	mu                  sync.Mutex
 	store               decodingMemo
@@ -339,6 +374,9 @@ type sharedDecodes struct {
 	loweredBytes        int
 	receiptGrammar      map[*assembledShape]map[string]bool
 	receiptGrammarBytes int
+	streamScoped        bool
+	ephemeralViews      []ephemeralViewEntry
+	ephemeralNorms      []ephemeralNormEntry
 	work                *sharedDLPWork // set only on non-pooled stores used by tests
 }
 
@@ -359,39 +397,108 @@ func WithSharedDecodes(ctx context.Context) (context.Context, func()) {
 	shared.mu.Lock()
 	// A caller may still hold a released context. Its immutable computations
 	// remain valid, but any entries it added belong to the old borrow.
-	shared.store.reset()
-	clear(shared.receiptNormalized)
-	shared.receiptNormBytes = 0
-	clear(shared.shortDecodedMatches)
-	shared.shortDecodedBytes = 0
-	clear(shared.seedCleanSeg)
-	shared.seedCleanBytes = 0
-	clear(shared.receiptGrammar)
-	shared.receiptGrammarBytes = 0
-	clear(shared.lowered)
-	clear(shared.loweredValues)
-	shared.loweredValues = shared.loweredValues[:0]
-	shared.loweredBytes = 0
+	shared.clearAllLocked()
+	shared.streamScoped = false
 	shared.store.retainedBytes = cap(shared.loweredValues) * loweredViewSize
 	shared.mu.Unlock()
 	return context.WithValue(ctx, sharedDecodesKey{}, shared), func() {
 		shared.mu.Lock()
-		shared.store.reset()
-		clear(shared.receiptNormalized)
-		shared.receiptNormBytes = 0
-		clear(shared.shortDecodedMatches)
-		shared.shortDecodedBytes = 0
-		clear(shared.seedCleanSeg)
-		shared.seedCleanBytes = 0
-		clear(shared.receiptGrammar)
-		shared.receiptGrammarBytes = 0
+		shared.clearAllLocked()
+		shared.streamScoped = false
+		shared.mu.Unlock()
+		sharedDecodesPool.Put(shared)
+	}
+}
+
+const (
+	streamSharedMaxKeyBytes   = 256
+	streamSharedMaxRetained   = 2 << 20
+	streamSharedMaxViews      = 1024
+	streamSharedMaxShortMatch = 512
+)
+
+// WithStreamSharedDecodes returns a context whose text DLP scans share pure,
+// immutable exact-key decodes, normalizations, short-decoded matches, and
+// seed-clean segment proofs across consecutive events of a single stream.
+// Entries for keys larger than streamSharedMaxKeyBytes (rolling windows) and
+// per-event lowered byte filters are pruned on nextEvent so memory stays
+// tightly bounded; each scan still owns its own decodingMemo, allowance, and
+// incomplete accounting.
+func WithStreamSharedDecodes(ctx context.Context) (context.Context, func(), func()) {
+	shared, _ := sharedDecodesPool.Get().(*sharedDecodes)
+	if shared == nil {
+		shared = &sharedDecodes{}
+	}
+	shared.mu.Lock()
+	shared.clearAllLocked()
+	shared.streamScoped = true
+	shared.store.retainedBytes = cap(shared.loweredValues) * loweredViewSize
+	shared.mu.Unlock()
+	nextEvent := func() {
+		shared.mu.Lock()
+		for _, e := range shared.ephemeralViews {
+			if _, ok := shared.store.views[e.key]; ok {
+				delete(shared.store.views, e.key)
+				shared.store.retainedBytes = max(0, shared.store.retainedBytes-e.cost)
+			}
+		}
+		clear(shared.ephemeralViews)
+		shared.ephemeralViews = shared.ephemeralViews[:0]
+		for _, e := range shared.ephemeralNorms {
+			if _, ok := shared.store.normalized[e.key]; ok {
+				delete(shared.store.normalized, e.key)
+				shared.store.retainedBytes = max(0, shared.store.retainedBytes-e.cost)
+			}
+		}
+		clear(shared.ephemeralNorms)
+		shared.ephemeralNorms = shared.ephemeralNorms[:0]
+		clear(shared.store.decodedMatches)
+		shared.store.retainedBytes -= shared.store.decodedMatchesBytes
+		shared.store.decodedMatchesBytes = 0
+		if shared.loweredBytes > 0 {
+			shared.store.retainedBytes = max(0, shared.store.retainedBytes-shared.loweredBytes)
+		}
 		clear(shared.lowered)
 		clear(shared.loweredValues)
 		shared.loweredValues = shared.loweredValues[:0]
 		shared.loweredBytes = 0
+		if shared.store.retainedBytes > streamSharedMaxRetained ||
+			len(shared.store.views)+len(shared.store.normalized) > streamSharedMaxViews ||
+			len(shared.shortDecodedMatches) > streamSharedMaxShortMatch ||
+			shared.seedCleanBytes > maxDecodeTotalBytes/2 {
+			shared.clearAllLocked()
+			shared.store.retainedBytes = cap(shared.loweredValues) * loweredViewSize
+		}
+		shared.mu.Unlock()
+	}
+	release := func() {
+		shared.mu.Lock()
+		shared.clearAllLocked()
+		shared.streamScoped = false
 		shared.mu.Unlock()
 		sharedDecodesPool.Put(shared)
 	}
+	return context.WithValue(ctx, sharedDecodesKey{}, shared), nextEvent, release
+}
+
+func (s *sharedDecodes) clearAllLocked() {
+	s.store.reset()
+	clear(s.receiptNormalized)
+	s.receiptNormBytes = 0
+	clear(s.shortDecodedMatches)
+	s.shortDecodedBytes = 0
+	clear(s.seedCleanSeg)
+	s.seedCleanBytes = 0
+	clear(s.receiptGrammar)
+	s.receiptGrammarBytes = 0
+	clear(s.lowered)
+	clear(s.loweredValues)
+	s.loweredValues = s.loweredValues[:0]
+	s.loweredBytes = 0
+	clear(s.ephemeralViews)
+	s.ephemeralViews = s.ephemeralViews[:0]
+	clear(s.ephemeralNorms)
+	s.ephemeralNorms = s.ephemeralNorms[:0]
 }
 
 // reset empties the caches and keeps their storage for reuse.
@@ -439,7 +546,20 @@ func (s *sharedDecodes) decodeDetailedAfter(key decodingMemoKey, prior, base *de
 		}
 	}
 	s.mu.Lock()
-	s.store.retainDecodeResult(key, result)
+	before := s.store.retainedBytes
+	_, existed := s.store.views[key]
+	if !existed {
+		retainKey := key
+		if s.streamScoped && len(retainKey.text) <= streamSharedMaxKeyBytes {
+			retainKey.text = strings.Clone(retainKey.text)
+		}
+		s.store.retainDecodeResult(retainKey, result)
+		if s.streamScoped && len(retainKey.text) > streamSharedMaxKeyBytes {
+			if _, added := s.store.views[retainKey]; added {
+				s.ephemeralViews = append(s.ephemeralViews, ephemeralViewEntry{key: retainKey, cost: s.store.retainedBytes - before})
+			}
+		}
+	}
 	cached, retained := s.store.views[key]
 	s.mu.Unlock()
 	if retained {
@@ -477,12 +597,34 @@ func evaluateProbedDecode(key decodingMemoKey, mode decodeBudgetMode) memoDecode
 }
 
 func evaluateDecodeAfterBase(key decodingMemoKey, base *decodedRun) memoDecode {
-	if base != nil && base.set && base.key == (decodingMemoKey{text: key.text, includeURL: key.includeURL, knownMinimum: base.key.knownMinimum}) {
+	if base != nil && base.set && base.key == (decodingMemoKey{
+		text:             key.text,
+		includeURL:       key.includeURL,
+		inbound:          key.inbound,
+		reportWorkLimits: key.reportWorkLimits,
+		knownMinimum:     base.key.knownMinimum,
+	}) {
 		if result, ok := decodeKnownPrefixDelta(key, *base); ok {
 			return result
 		}
 	}
 	return evaluateDecode(key)
+}
+
+// A retained context may read the store while it is being recycled.
+// Check its scope under the same lock as the match lookup.
+func (s *sharedDecodes) shortMatch(key decodedMatchKey, receipt bool) (shortDecodedMatchKey, []TextDLPMatch, bool, bool) {
+	if len(key.text) > maxShortDecodedMatchBytes {
+		return shortDecodedMatchKey{}, nil, false, false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !receipt && !s.streamScoped {
+		return shortDecodedMatchKey{}, nil, false, false
+	}
+	sk := key.shortKey()
+	matches, ok := s.shortDecodedMatches[sk]
+	return sk, matches, ok, true
 }
 
 func (s *sharedDecodes) matchDecoded(key decodedMatchKey, memo *decodingMemo) []TextDLPMatch {
@@ -509,11 +651,7 @@ func (s *sharedDecodes) matchDecoded(key decodedMatchKey, memo *decodingMemo) []
 		key.text = normalized
 		key.normalizedCore = true
 	}
-	if isReceipt && len(key.text) <= maxShortDecodedMatchBytes {
-		sk := key.shortKey()
-		s.mu.Lock()
-		cached, ok := s.shortDecodedMatches[sk]
-		s.mu.Unlock()
+	if sk, cached, ok, useShort := s.shortMatch(key, isReceipt); useShort {
 		if ok {
 			if isReceipt {
 				if normalized == "" {
@@ -537,7 +675,7 @@ func (s *sharedDecodes) matchDecoded(key decodedMatchKey, memo *decodingMemo) []
 		}
 		var lowered dlpLoweredBytes
 		if !key.cardOnly {
-			if len(normalized) <= maxShortDecodedMatchBytes {
+			if memo != nil && len(normalized) <= maxShortDecodedMatchBytes {
 				lowered = memo.loweredForShortDecode(normalized)
 			} else {
 				lowered = s.loweredFor(normalized)
@@ -649,6 +787,20 @@ func (s *sharedDecodes) retainShortDecodedMatches(sk shortDecodedMatchKey, match
 	sk.text = strings.Clone(sk.text)
 	s.shortDecodedMatches[sk] = matches
 	s.shortDecodedBytes += cost
+}
+
+// seedCleanStore is the message-scoped record of segments whose seed
+// candidates were proved clean: the receipt store for receipt scans, else the
+// store this scan shares with the message's other views. Nil keeps every
+// segment decode.
+func (m *decodingMemo) seedCleanStore() *sharedDecodes {
+	if m == nil {
+		return nil
+	}
+	if m.receiptDecodes != nil {
+		return m.receiptDecodes
+	}
+	return m.shared
 }
 
 func (s *sharedDecodes) hasSeedCleanSeg(seg string, minWords int, verifyChecksum bool) bool {
@@ -774,7 +926,24 @@ func (s *sharedDecodes) normalize(text string) string {
 	}
 	normalized = normalize.ForDLP(text)
 	s.mu.Lock()
-	s.store.retainNormalized(text, normalized)
+	before := s.store.retainedBytes
+	_, existed := s.store.normalized[text]
+	if !existed {
+		retainKey := text
+		retainVal := normalized
+		if s.streamScoped && len(retainKey) <= streamSharedMaxKeyBytes {
+			retainKey = strings.Clone(retainKey)
+			if retainVal == text {
+				retainVal = retainKey
+			}
+		}
+		s.store.retainNormalized(retainKey, retainVal)
+		if s.streamScoped && len(retainKey) > streamSharedMaxKeyBytes {
+			if _, added := s.store.normalized[retainKey]; added {
+				s.ephemeralNorms = append(s.ephemeralNorms, ephemeralNormEntry{key: retainKey, cost: s.store.retainedBytes - before})
+			}
+		}
+	}
 	if cached, retained := s.store.normalized[text]; retained {
 		normalized = cached
 	}
@@ -978,7 +1147,7 @@ func (m *decodingMemo) decodeRunAfterBase(text string, includeURL bool, minPrefi
 		return decoded
 	}
 	key := decodingMemoKey{text: text, includeURL: includeURL, minPrefix: minPrefix, knownCredit: mode.knownCredit, inbound: m.inbound, reportWorkLimits: mode.reportWorkLimits}
-	if minPrefix == 0 && !m.inbound {
+	if minPrefix == 0 {
 		key.knownMinimum = m.knownPrefixMinimum
 	}
 	if m.shared != nil {
@@ -1124,7 +1293,7 @@ func (m *decodingMemo) observeNormalization(text, normalized string) {
 // decoder view's normalization the text kind.
 func (m *decodingMemo) normalizeUntracked(text string) string {
 	if m != nil && m.cardText {
-		return normalize.ForCardText(text)
+		return m.normalizeCard(text)
 	}
 	if m == nil {
 		return normalize.ForDLP(text)
@@ -1228,11 +1397,11 @@ func (m *decodingMemo) matchDecodedKeyWithNormalization(key decodedMatchKey, run
 		if m != nil && m.cardText {
 			normalized = m.normalizeWithRun(key.text, nil)
 		} else {
-			normalized = normalize.ForCardText(key.text)
+			normalized = m.normalizeCard(key.text)
 		}
-		var lowered dlpLoweredBytes
-		lowered.add(normalized)
-		return key.match(normalized, &lowered, m)
+		// Card-only matching uses its compiled card indices. The byte
+		// summary is used only by the general pattern prefilter.
+		return key.match(normalized, nil, m)
 	}
 
 	if m != nil && m.keywordMode && !key.core {
@@ -1399,4 +1568,20 @@ func (s *sharedDecodes) receiptGrammarMatch(shape *assembledShape, data []byte) 
 		}
 	}
 	return result
+}
+
+// normalizeCard borrows only existing DLP normalization output. Line and
+// table delimiters need the distinct card projection. Never add a cache entry
+// or transfer a scan's accounting, ancestry or results to another pass.
+func (m *decodingMemo) normalizeCard(text string) string {
+	if m != nil && m.shared != nil && len(text) >= 256 && !strings.ContainsAny(text, "\r\n\t") {
+		shared := m.shared
+		shared.mu.Lock()
+		normalized, ok := shared.store.normalized[text]
+		shared.mu.Unlock()
+		if ok {
+			return normalized
+		}
+	}
+	return normalize.ForCardText(text)
 }

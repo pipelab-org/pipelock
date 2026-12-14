@@ -85,6 +85,7 @@ func (s *Scanner) scanAdditionalInjectionViewsWithProof(ctx context.Context, con
 }
 
 type injectionWalkOptions struct {
+	event                *ResponseEvent
 	outboundWorkLimit    int
 	nestingWorkLimit     int
 	rootProof            responseDeltaProof
@@ -150,7 +151,22 @@ func (s *Scanner) walkAdditionalInjectionViews(ctx context.Context, content, tar
 				memo.deltaParent = deltaParent
 			}
 		}
+		// Only the pure transformations cross walks. Each visitor still
+		// owns its matching buffers, negative proofs and suppression state.
+		var prepared *responseMatchMemo
+		if !outbound && options.event != nil {
+			prepared = options.event.decoded(s, view.text)
+			if prepared != nil {
+				if memo == nil {
+					memo = &responseMatchMemo{}
+				}
+				memo.normalized = prepared.normalized
+			}
+		}
 		checked := s.scanResponseMatchesWithOptions(ctx, view.text, target, suppress, responseScanOptions{skipEncodedDecode: true}, memo)
+		if prepared != nil {
+			prepared.normalized = memo.normalized
+		}
 		memo.releaseMatchingViews()
 		if memo != nil && checked.Clean && !checked.Failed() &&
 			len(checked.WarnedMatches)+len(checked.SuppressedMatches)+len(checked.ObservedCoreMatches) == 0 {

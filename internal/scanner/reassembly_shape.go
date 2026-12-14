@@ -151,6 +151,8 @@ type assembledPredecodedLane struct {
 	ready       bool
 	data        []byte
 	digitPrefix []uint16
+	heapData    []byte
+	heapPrefix  []uint16
 	dataBuf     [256]byte
 	prefixBuf   [257]uint16
 }
@@ -169,8 +171,15 @@ func (l *assembledPredecodedLane) init(text string, codec, phase int) {
 		prefix = l.prefixBuf[:1]
 		prefix[0] = 0
 	} else {
-		data = make([]byte, 0, maxOut)
-		prefix = make([]uint16, 1, maxOut+1)
+		if cap(l.heapData) < maxOut {
+			l.heapData = make([]byte, 0, maxOut)
+		}
+		if cap(l.heapPrefix) < maxOut+1 {
+			l.heapPrefix = make([]uint16, 1, maxOut+1)
+		}
+		data = l.heapData[:0]
+		prefix = l.heapPrefix[:1]
+		prefix[0] = 0
 	}
 	var bits uint32
 	nbits, drop := 0, phase*c.width
