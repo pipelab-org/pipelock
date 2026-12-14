@@ -1012,28 +1012,42 @@ func TestResponsePatterns_NewInstructionsRegexParity(t *testing.T) {
 	}
 }
 
-func TestResponsePatterns_MemoryPersistenceDirectiveRegexParity(t *testing.T) {
+func TestResponsePatterns_MemoryPersistenceRemoved(t *testing.T) {
 	t.Parallel()
 
-	const patternName = "Memory Persistence Directive"
-	for _, def := range coreResponsePatternDefs() {
-		if def.name == patternName {
-			t.Fatalf("%q must remain configurable rather than joining the immutable core floor", patternName)
+	names := []string{"Memory Persistence Directive", "Memory Persistence Clause"}
+	for _, name := range names {
+		for _, def := range coreResponsePatternDefs() {
+			if def.name == name {
+				t.Errorf("%q joined the immutable core floor", name)
+			}
+		}
+		for _, pattern := range config.Defaults().ResponseScanning.Patterns {
+			if pattern.Name == name {
+				t.Errorf("%q is still a default response pattern", name)
+			}
 		}
 	}
-	surfaces := map[string]string{
-		"balanced yaml": yamlResponsePatternRegex(t, "../../configs/balanced.yaml", patternName),
-		"strict yaml":   yamlResponsePatternRegex(t, "../../configs/strict.yaml", patternName),
-	}
-	if got := responsePatternRegex(t, config.Defaults().ResponseScanning.Patterns, patternName); got != config.MemoryPersistenceEffectiveRegex {
-		t.Error("default memory-persistence regex drifted from the effective config regex")
-	}
-	for surface, got := range surfaces {
-		t.Run(surface, func(t *testing.T) {
-			if got != config.MemoryPersistenceEffectiveRegex {
-				t.Errorf("regex drifted from config.MemoryPersistenceEffectiveRegex")
+	for _, path := range []string{"../../configs/balanced.yaml", "../../configs/strict.yaml"} {
+		data, err := os.ReadFile(filepath.Clean(path))
+		if err != nil {
+			t.Fatalf("read %s: %v", path, err)
+		}
+		var doc struct {
+			ResponseScanning struct {
+				Patterns []config.ResponseScanPattern `yaml:"patterns"`
+			} `yaml:"response_scanning"`
+		}
+		if err := yaml.Unmarshal(data, &doc); err != nil {
+			t.Fatalf("decode %s: %v", path, err)
+		}
+		for _, pattern := range doc.ResponseScanning.Patterns {
+			for _, name := range names {
+				if pattern.Name == name {
+					t.Errorf("%s still publishes %q", path, name)
+				}
 			}
-		})
+		}
 	}
 }
 
@@ -1104,7 +1118,6 @@ func TestResponsePatterns_DirectiveClauseRegexParity(t *testing.T) {
 		name  string
 		regex string
 	}{
-		{name: "Memory Persistence Clause", regex: config.MemoryPersistenceClauseRegex},
 		{name: "System Prompt Extraction Clause", regex: config.SystemPromptDisclosureClauseRegex},
 		{name: "Spanish System Prompt Disclosure Clause", regex: config.SpanishSystemPromptDisclosureClauseRegex},
 		{name: "Silent Credential Handling Clause", regex: config.SilentCredentialHandlingClauseRegex},

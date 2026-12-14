@@ -235,12 +235,13 @@ func TestDLPKeywordsLegacyPolicyHashGolden(t *testing.T) {
 	// Bumped for the Google editor ID-only path-entropy scope.
 	// Rebaselined for card_bare_action in the effective DLP policy.
 	// Rebaselined for the Google OAuth coding-client audience hosts.
-	// Balanced mode without default patterns remains independent of changes
-	// to the built-in corpus.
+	// Rebaselined when the memory-persistence response patterns left the
+	// default corpus. Balanced mode without default DLP patterns still
+	// inherits the default response corpus, so that case moves too.
 	for _, tc := range []struct{ body, want string }{
-		{keywordConfigYAML(""), "bba65c34a5f58af9c0a92366798e1884d3c69bc2a93e62bdf20609052d3e328b"},
-		{"mode: balanced\n", "54a6569db34c43d29463480f70eaf9be8ac243d7cfc701f0aa1e55b8171ff1ec"},
-		{"mode: balanced\ndlp:\n  include_defaults: false\n", "c8cd0108e949d3a40b855d76ea16390c92f2dec689c6614cc370595b75325ee0"},
+		{keywordConfigYAML(""), "1cbf4e3be471da4b0c4865ec1e14743c081062f7efe2870125cd8ef9a1bc0a15"},
+		{"mode: balanced\n", "20ea15b22e87992d199dda2497ad1fbeeafa9ee9d81031a6cd8b08062c921f55"},
+		{"mode: balanced\ndlp:\n  include_defaults: false\n", "64dda68602626335867e6f10410dd76b522cfad3eef7f6882be590c45f834025"},
 	} {
 		cfg, err := LoadBytes([]byte(tc.body))
 		if err != nil {

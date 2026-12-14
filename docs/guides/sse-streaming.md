@@ -22,8 +22,8 @@ plus the `event:`, `id:`, and `retry:` metadata fields:
 
 - DLP patterns (same set used for non-streaming response scanning)
 - Prompt injection detectors (jailbreak phrases, instruction override,
-  credential solicitation, memory persistence, covert action directives,
-  CJK instruction overrides)
+  credential solicitation, covert action directives, CJK instruction
+  overrides)
 - Cross-event DLP and prompt-injection payloads split across sequential
   `data:` events
 - Response-address protection and CEE taint propagation when enabled
