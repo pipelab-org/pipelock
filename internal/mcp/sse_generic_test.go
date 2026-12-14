@@ -18,6 +18,7 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/cardtest"
 	"github.com/luckyPipewrench/pipelock/internal/config"
 	"github.com/luckyPipewrench/pipelock/internal/mcp/transport"
+	"github.com/luckyPipewrench/pipelock/internal/normalize"
 	"github.com/luckyPipewrench/pipelock/internal/scanner"
 	"github.com/luckyPipewrench/pipelock/internal/testwait"
 )
@@ -1123,14 +1124,16 @@ func TestScanGenericSSEStream_CrossEventSplitDLPBlockedAcrossThreeEvents(t *test
 }
 
 func TestScanGenericSSEStream_CrossEventSplitBeyondRollingTailNotJoined(t *testing.T) {
-	// Documented ceiling: a matchable run the detectors keep, longer than the
-	// window, separates the halves. '!' counts toward that window and is not a
-	// deleted hex or whitespace separator.
 	key := fakeAWSKey()
+	// Check that the filler alone fills every retained view.
+	padding := "!" + strings.Repeat("a", rollingTailSize)
+	if tail, err := normalize.RetainStreamTail(key[:8], padding, "", rollingTailSize); err != nil || len(tail) != rollingTailSize {
+		t.Fatalf("expected one window of filler, got %d bytes, err=%v", len(tail), err)
+	}
 	body := strings.Join([]string{
 		"data: prefix " + key[:8],
 		"",
-		"data: " + strings.Repeat("!", rollingTailSize+1),
+		"data: " + padding,
 		"",
 		"data: " + key[8:] + " suffix",
 		"",

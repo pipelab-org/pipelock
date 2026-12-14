@@ -186,8 +186,8 @@ func TestAssembledPredecodeLongWindowParity(t *testing.T) {
 	t.Cleanup(sc.Close)
 
 	words := strings.Fields("the quick brown fox jumps over a lazy dog while morning light reaches quiet hills and rivers carry stories toward distant towns")
-	// Fake identifiers are assembled at runtime so the source holds no literal values.
-	ids := []string{"123-" + "45-" + "6789", "98765-4321", "BM1234567", "acct: 1234567890", "npi 1234567893", strings.Repeat("4111 ", 3) + "1111"}
+	// Split the synthetic SSN and card number to avoid literal matches in source.
+	ids := []string{"123-" + "45-" + "6789", "98765-4321", "BM1234567", "acct: 1234567890", "npi 1234567893", "4111" + strings.Repeat(" 1111", 3)}
 	rng := rand.New(rand.NewPCG(7, 9)) // #nosec G404 -- deterministic property corpus.
 	for _, size := range []int{4500, 9000, 18000, 36000, 60000} {
 		for variant := range 6 {
