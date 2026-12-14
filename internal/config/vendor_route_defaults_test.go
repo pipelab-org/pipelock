@@ -93,7 +93,7 @@ func TestVendorRouteDefaultsReachAYAMLBackedConfig(t *testing.T) {
 			len(got), len(want), got)
 	}
 	for i := range want {
-		if got[i].Host != want[i].Host || got[i].PathPrefix != want[i].PathPrefix || got[i].GoogleEditorID != want[i].GoogleEditorID {
+		if got[i].Host != want[i].Host || got[i].PathPrefix != want[i].PathPrefix || got[i].GoogleEditorID != want[i].GoogleEditorID || got[i].GraphDriveID != want[i].GraphDriveID {
 			t.Fatalf("inherited route %d = %+v, want %+v", i, got[i], want[i])
 		}
 	}

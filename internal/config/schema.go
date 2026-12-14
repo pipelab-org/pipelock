@@ -1327,6 +1327,7 @@ type PathEntropyExclusion struct {
 	Host           string `yaml:"host"`                                         // exact host, or *.example.com
 	PathPrefix     string `yaml:"path_prefix"`                                  // literal prefix of the escaped path, e.g. /document/d/
 	GoogleEditorID bool   `yaml:"google_editor_id,omitempty" json:",omitempty"` // skip one ID segment on a shipped Google route
+	GraphDriveID   bool   `yaml:"graph_drive_id,omitempty" json:",omitempty"`   // skip one validated Graph drive ID
 	Reason         string `yaml:"reason,omitempty"`                             // why this route is exempt, for the operator reading it later
 	Owner          string `yaml:"owner,omitempty"`
 	Expires        string `yaml:"expires,omitempty"`
@@ -1341,6 +1342,9 @@ func (e PathEntropyExclusion) RouteScope() string {
 	scope := scheme + "://" + e.Host + e.PathPrefix
 	if e.GoogleEditorID {
 		scope += " (Google editor ID segment only)"
+	}
+	if e.GraphDriveID {
+		scope += " (Microsoft Graph drive ID segment only)"
 	}
 	return scope
 }

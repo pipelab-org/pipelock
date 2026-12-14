@@ -1110,3 +1110,13 @@ mcp_tool_policy:
 		})
 	}
 }
+
+func TestExplainGraphDriveIDScope(t *testing.T) {
+	const route = "https://graph.microsoft.com/v1.0/drives/"
+	const id = "b!ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+	report, err := decodeExplainJSON(t, "--config", writeConfig(t, "mode: balanced\n"), route+id)
+	notes := strings.Join(report.Notes, "\n")
+	if err != nil || !report.Allowed || !strings.Contains(notes, route+" (Microsoft Graph drive ID segment only)") || strings.Contains(notes, id) {
+		t.Fatalf("allowed=%v error=%v notes=%q", report.Allowed, err, notes)
+	}
+}

@@ -2234,6 +2234,9 @@ func validatePathEntropyExclusions(entries []PathEntropyExclusion) error {
 		if entry.GoogleEditorID && !IsGoogleEditorIDRoute(scheme, host, prefix) {
 			return fmt.Errorf("%s.google_editor_id requires a shipped HTTPS Google editor host and path_prefix", field)
 		}
+		if entry.GraphDriveID && !IsGraphDriveIDRoute(scheme, host, prefix) {
+			return fmt.Errorf("%s.graph_drive_id requires a shipped HTTPS Microsoft Graph drive host and path_prefix", field)
+		}
 
 		expires := strings.TrimSpace(entry.Expires)
 		if expires != "" {
@@ -2242,7 +2245,7 @@ func validatePathEntropyExclusions(entries []PathEntropyExclusion) error {
 			}
 		}
 
-		key := fmt.Sprintf("%s|%s|%s|%t", scheme, host, prefix, entry.GoogleEditorID)
+		key := fmt.Sprintf("%s|%s|%s|%t|%t", scheme, host, prefix, entry.GoogleEditorID, entry.GraphDriveID)
 		if _, dup := seen[key]; dup {
 			return fmt.Errorf("%s duplicates an earlier entry for %s%s", field, host, prefix)
 		}

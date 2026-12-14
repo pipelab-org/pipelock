@@ -550,6 +550,7 @@ func canonicalPathEntropyExclusions(entries []PathEntropyExclusion) []PathEntrop
 			Host:           strings.TrimSuffix(strings.ToLower(entry.Host), "."),
 			PathPrefix:     entry.PathPrefix,
 			GoogleEditorID: entry.GoogleEditorID,
+			GraphDriveID:   entry.GraphDriveID,
 			Expires:        entry.Expires,
 		}
 	}
@@ -566,6 +567,9 @@ func canonicalPathEntropyExclusions(entries []PathEntropyExclusion) []PathEntrop
 		}
 		if a.GoogleEditorID != b.GoogleEditorID {
 			return !a.GoogleEditorID
+		}
+		if a.GraphDriveID != b.GraphDriveID {
+			return !a.GraphDriveID
 		}
 		return a.Expires < b.Expires
 	})

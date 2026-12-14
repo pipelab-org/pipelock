@@ -289,6 +289,19 @@ func IsGoogleEditorIDRoute(scheme, host, prefix string) bool {
 	return false
 }
 
+const (
+	graphHost            = "graph.microsoft.com"
+	graphDrivePrefix     = "/v1.0/drives/"
+	graphBetaDrivePrefix = "/beta/drives/"
+	graphDriveReason     = "Microsoft Graph drive ID"
+)
+
+// IsGraphDriveIDRoute limits the drive slot to the shipped HTTPS routes.
+func IsGraphDriveIDRoute(scheme, host, prefix string) bool {
+	return scheme == QueryEntropyParamDefaultScheme && host == graphHost &&
+		(prefix == graphDrivePrefix || prefix == graphBetaDrivePrefix)
+}
+
 // ShippedPathEntropyExclusions returns the vendor routes Pipelock maintains.
 // The scanner applies them alongside an operator's own list. An explicitly
 // empty list opts out.
@@ -300,7 +313,10 @@ func ShippedPathEntropyExclusions() []PathEntropyExclusion {
 	// the challenge completing, so any Cloudflare-fronted site
 	// loops on its bot check. The host is Cloudflare's own, so
 	// the exemption reaches no third-party origin.
-	return append(googleEditorPathEntropyExclusions(), PathEntropyExclusion{Host: defaultCloudflareChallengeHost, PathPrefix: defaultCloudflareChallengePathPrefix, Reason: "Cloudflare challenge route; per-challenge tokens in the path"})
+	return append(googleEditorPathEntropyExclusions(),
+		PathEntropyExclusion{Host: graphHost, PathPrefix: graphDrivePrefix, GraphDriveID: true, Reason: graphDriveReason},
+		PathEntropyExclusion{Host: graphHost, PathPrefix: graphBetaDrivePrefix, GraphDriveID: true, Reason: graphDriveReason},
+		PathEntropyExclusion{Host: defaultCloudflareChallengeHost, PathPrefix: defaultCloudflareChallengePathPrefix, Reason: "Cloudflare challenge route; per-challenge tokens in the path"})
 }
 
 // EffectivePathEntropyExclusions includes shipped routes alongside a nonempty
