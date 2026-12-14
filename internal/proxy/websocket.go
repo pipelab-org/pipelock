@@ -2722,6 +2722,26 @@ func wsMergeRedactionReport(dst **redact.Report, src *redact.Report) {
 	}
 }
 
+func (r *wsRelay) currentConfig() *config.Config {
+	if r.proxy != nil {
+		if ed := r.proxy.editionPtr.Load(); ed != nil {
+			profile := r.agent
+			if profile == agentAnonymous {
+				profile = ""
+			}
+			if resolved, _ := ed.LookupProfile(profile); resolved != nil && resolved.Config != nil {
+				return resolved.Config
+			}
+		}
+		if r.cfg == nil {
+			if liveCfg := r.proxy.CurrentConfig(); liveCfg != nil {
+				return liveCfg
+			}
+		}
+	}
+	return r.cfg
+}
+
 func (r *wsRelay) handleClientMessageBodyResult(log *audit.Logger, bodyBytes []byte, result BodyScanResult) (blocked bool) {
 	if result.CredentialAudienceReceiptErr != nil {
 		return r.blockOnCredentialAudienceReceiptFailure(log, result.CredentialAudienceReceiptErr)
@@ -2729,6 +2749,7 @@ func (r *wsRelay) handleClientMessageBodyResult(log *audit.Logger, bodyBytes []b
 	if result.Clean {
 		return false
 	}
+	cfg := r.currentConfig()
 
 	scannerLabel := scannerLabelBodyDLP
 	receiptLayer := audit.ScannerDLP
@@ -2758,7 +2779,7 @@ func (r *wsRelay) handleClientMessageBodyResult(log *audit.Logger, bodyBytes []b
 		closeBlockReason = blockreason.RedactionFailure
 	}
 
-	blockCause := blockingBodyFinding(result, r.hostname, r.cfg)
+	blockCause := blockingBodyFinding(result, r.hostname, cfg)
 	if result.RedactionBlockReason == "" {
 		switch blockCause {
 		case bodyBlockCauseInjection:
@@ -2811,13 +2832,7 @@ func (r *wsRelay) handleClientMessageBodyResult(log *audit.Logger, bodyBytes []b
 
 	receiptPattern := reason
 	reason = result.withAudienceExplanation(reason)
-	wordingCfg := r.cfg
-	if r.proxy != nil {
-		if liveCfg := r.proxy.CurrentConfig(); liveCfg != nil {
-			wordingCfg = liveCfg
-		}
-	}
-	promptInjectionHardBlock := shouldHardBlockBodyPromptInjection(result, r.hostname, wordingCfg)
+	promptInjectionHardBlock := shouldHardBlockBodyPromptInjection(result, r.hostname, cfg)
 	if promptInjectionHardBlock || isFailClosedBodyResult(result, bodyBytes) {
 		r.recordFinding(bodyRefusalSignal(result, session.SignalBlock), log, scannerLabel, receiptPattern)
 		log.LogWSBlocked(audit.WSBlockedEvent{
@@ -2836,7 +2851,7 @@ func (r *wsRelay) handleClientMessageBodyResult(log *audit.Logger, bodyBytes []b
 			Target:           r.targetURL,
 			RequestID:        r.requestID,
 			Agent:            r.agent,
-			RedactionProfile: r.cfg.Redaction.DefaultProfile,
+			RedactionProfile: cfg.Redaction.DefaultProfile,
 			RedactionReport:  result.RedactionReport,
 		})
 		closePayload := blockInfoFor(closeBlockReason, receiptLayer).WithRequestID(r.requestID).CloseFramePayload()
@@ -2848,32 +2863,32 @@ func (r *wsRelay) handleClientMessageBodyResult(log *audit.Logger, bodyBytes []b
 
 	action := result.Action
 	if action == "" {
-		action = r.cfg.RequestBodyScanning.Action
+		action = cfg.RequestBodyScanning.Action
 	}
 	if action == "" {
-		if r.cfg.EnforceEnabled() {
+		if cfg.EnforceEnabled() {
 			action = config.ActionBlock
 		} else {
 			action = config.ActionWarn
 		}
 	}
-	hardBlock := shouldHardBlockBodyCriticalDLP(result, r.hostname, r.cfg) || promptInjectionHardBlock
+	hardBlock := shouldHardBlockBodyCriticalDLP(result, r.hostname, cfg) || promptInjectionHardBlock
 	if hardBlock {
 		action = config.ActionBlock
 	}
 
 	originalAction := action
 	if !result.IsEntropyOnly() && !result.IsInformationalCardRuns() && !result.IsIncompleteFileWarningOnly() {
-		action = decide.UpgradeAction(action, r.escalationLevel(), &r.cfg.AdaptiveEnforcement)
+		action = decide.UpgradeAction(action, r.escalationLevel(), &cfg.AdaptiveEnforcement)
 	}
 	if action != originalAction {
-		sessionKey := sessionKeyFor(r.cfg, r.agent, r.clientIP, r.actorAuth)
+		sessionKey := sessionKeyFor(cfg, r.agent, r.clientIP, r.actorAuth)
 		recordAdaptiveUpgrade(log, r.proxy.metrics, adaptiveUpgrade{SessionKey: sessionKey, Level: session.EscalationLabel(r.escalationLevel()), FromAction: originalAction, ToAction: action, Scanner: scannerLabel, ClientIP: r.clientIP, RequestID: r.requestID})
 	}
 
 	switch action {
 	case config.ActionBlock:
-		if !hardBlock && !r.cfg.EnforceEnabled() && action == originalAction && len(result.AddressFindings) > 0 {
+		if !hardBlock && !cfg.EnforceEnabled() && action == originalAction && len(result.AddressFindings) > 0 {
 			r.recordFinding(session.SignalWarning, log, scannerLabelAddressProtection, receiptPattern)
 			names := make([]string, len(result.AddressFindings))
 			for i, f := range result.AddressFindings {
@@ -2897,7 +2912,7 @@ func (r *wsRelay) handleClientMessageBodyResult(log *audit.Logger, bodyBytes []b
 		}
 		blockReason := reason
 		blockPattern := receiptPattern
-		if !r.cfg.EnforceEnabled() && action != originalAction {
+		if !cfg.EnforceEnabled() && action != originalAction {
 			blockReason += " (escalated)"
 			blockPattern += " (escalated)"
 		}
@@ -2917,12 +2932,12 @@ func (r *wsRelay) handleClientMessageBodyResult(log *audit.Logger, bodyBytes []b
 			Target:           r.targetURL,
 			RequestID:        r.requestID,
 			Agent:            r.agent,
-			RedactionProfile: r.cfg.Redaction.DefaultProfile,
+			RedactionProfile: cfg.Redaction.DefaultProfile,
 			RedactionReport:  result.RedactionReport,
 		})
 		closePayload := blockInfoFor(closeBlockReason, receiptLayer).WithRequestID(r.requestID).CloseFramePayload()
 		if action != originalAction {
-			closePayload = adaptiveWSClosePayload(adaptiveAudit{log, r.clientIP, r.requestID}, r.rec, r.cfg, adaptiveScopeForHost(r.hostname), blockInfoFor(closeBlockReason, receiptLayer).WithRequestID(r.requestID))
+			closePayload = adaptiveWSClosePayload(adaptiveAudit{log, r.clientIP, r.requestID}, r.rec, cfg, adaptiveScopeForHost(r.hostname), blockInfoFor(closeBlockReason, receiptLayer).WithRequestID(r.requestID))
 		}
 		_ = closeReason // free-text closeReason kept for receipt logging above
 		r.writeClientClose(ws.StatusPolicyViolation, closePayload)
