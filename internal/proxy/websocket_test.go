@@ -2008,13 +2008,13 @@ func TestWSRelay_HandleClientMessageBodyResult_ReloadAndPerAgentWordingPolicy(t 
 		}
 	})
 
-	t.Run("reload block to warn preserves remaining scan-time entropy block cause and uses live receipt policy", func(t *testing.T) {
+	t.Run("reload block to warn preserves remaining scan-time entropy block cause and pinned receipt policy", func(t *testing.T) {
 		initialCfg := config.Defaults()
 		initialCfg.RequestBodyScanning.Action = config.ActionBlock
 		initialCfg.RequestBodyScanning.ContentEntropyAction = config.ActionBlock
 		reloadedCfg := config.Defaults()
 		reloadedCfg.RequestBodyScanning.Action = config.ActionWarn
-		reloadedCfg.RequestBodyScanning.ContentEntropyAction = config.ActionBlock
+		reloadedCfg.RequestBodyScanning.ContentEntropyAction = config.ActionWarn
 
 		rph := newReceiptProxyHelper(t)
 		p := newTestProxyWithConfig(t, initialCfg)
@@ -2059,9 +2059,9 @@ func TestWSRelay_HandleClientMessageBodyResult_ReloadAndPerAgentWordingPolicy(t 
 		if last.ActionRecord.Layer != scannerLabelBodyEntropy {
 			t.Fatalf("receipt layer = %q, want %q", last.ActionRecord.Layer, scannerLabelBodyEntropy)
 		}
-		wantPolicyHash := withReceiptConfig(receipt.EmitOpts{}, reloadedCfg).PolicyHash
+		wantPolicyHash := withReceiptConfig(receipt.EmitOpts{}, initialCfg).PolicyHash
 		if wantPolicyHash != "" && last.ActionRecord.PolicyHash != wantPolicyHash {
-			t.Fatalf("receipt policy hash = %q, want live reloaded hash %q", last.ActionRecord.PolicyHash, wantPolicyHash)
+			t.Fatalf("receipt policy hash = %q, want pinned scan hash %q", last.ActionRecord.PolicyHash, wantPolicyHash)
 		}
 	})
 }
