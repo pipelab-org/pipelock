@@ -24,6 +24,7 @@ type assembledShape struct {
 	minimum      int
 	window       int
 	minDigits    uint8
+	minDigitRun  int
 	local        *regexp.Regexp
 	validate     *compiledPattern
 	validateRule bool
@@ -52,6 +53,7 @@ func newAssembledShape(id int, expr string) (*assembledShape, error) {
 	if n := reassemblyMaxBytes(tree); n > 0 && n <= maxReassembledTokenLen {
 		s.window = n
 		s.minDigits = regexpTreeMinASCIIDigits(tree)
+		s.minDigitRun = regexpTreeMinDigitRun(tree)
 		s.local = mustCompileScannerRegexp(tree.String())
 	}
 	// Join the existing regex-derived shape analysis. A rune-length lower
@@ -142,7 +144,7 @@ func (s *assembledShape) compatible(offset, width, value int) bool {
 // maxAssembledPredecodeBytes bounds the raw view length for lazy per-(codec, phase)
 // lane pre-decoding during shape screening. Receipt fragments and short segments
 // fall well inside this bound; longer inputs retain the streaming origin cursor.
-const maxAssembledPredecodeBytes = 4096
+const maxAssembledPredecodeBytes = 65535 // lane digit counts are uint16; a lane is never longer than its text
 
 // disableAssembledPredecodeForTest forces the legacy streaming path for differential tests.
 var disableAssembledPredecodeForTest bool
@@ -359,7 +361,9 @@ func (s *assembledShape) matchGrammar(data []byte) bool {
 	default:
 		// The digit floor is for this exact grammar and decoded window.
 		// The separate glued grammar has its own matching requirements.
-		result = (hasMinimumASCIIDigits(data, s.minDigits) && s.local.Match(data)) || s.gluedNear(string(data))
+		// Every match holds minDigitRun consecutive ASCII digits, so a window
+		// without that run cannot match the local grammar.
+		result = (hasMinimumASCIIDigits(data, s.minDigits) && hasASCIIDigitRun(data, s.minDigitRun) && s.local.Match(data)) || s.gluedNear(string(data))
 	}
 	return result
 }
