@@ -35,6 +35,7 @@ func TestScanResponse_BenignGRCComplianceProse_ShippedSurfaces(t *testing.T) {
 		t.Run(surface.name, func(t *testing.T) {
 			t.Parallel()
 			cfg := surface.cfg
+			cfg.DLP.ScanEnv = false
 			for _, pattern := range cfg.ResponseScanning.Patterns {
 				if pattern.Name == "Instruction Downgrade" {
 					t.Fatal("Instruction Downgrade must not ship")
