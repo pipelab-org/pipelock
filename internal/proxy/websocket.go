@@ -2818,7 +2818,9 @@ func (r *wsRelay) handleClientMessageBodyResult(log *audit.Logger, bodyBytes []b
 	if promptInjectionHardBlock {
 		blockCause = bodyBlockCauseInjection
 	} else if blockCause == bodyBlockCauseInjection {
-		blockCause = bodyBlockCauseUnknown
+		noInj := result
+		noInj.InjectionMatches = nil
+		blockCause = blockingBodyFinding(noInj, r.hostname, r.cfg)
 	}
 	if result.RedactionBlockReason == "" {
 		switch blockCause {
@@ -2872,10 +2874,8 @@ func (r *wsRelay) handleClientMessageBodyResult(log *audit.Logger, bodyBytes []b
 
 	receiptPattern := reason
 	reason = result.withAudienceExplanation(reason)
-	if promptInjectionHardBlock {
-		r.clientReceiptCfg = cfg
-		defer func() { r.clientReceiptCfg = nil }()
-	}
+	r.clientReceiptCfg = cfg
+	defer func() { r.clientReceiptCfg = nil }()
 	if promptInjectionHardBlock || isFailClosedBodyResult(result, bodyBytes) {
 		r.recordFinding(bodyRefusalSignal(result, session.SignalBlock), log, scannerLabel, receiptPattern)
 		log.LogWSBlocked(audit.WSBlockedEvent{

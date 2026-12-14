@@ -2007,6 +2007,63 @@ func TestWSRelay_HandleClientMessageBodyResult_ReloadAndPerAgentWordingPolicy(t 
 			t.Fatalf("expected %q audit event on address audit path, got %q", scannerLabelBodyPromptInjection, string(rawAudit))
 		}
 	})
+
+	t.Run("reload block to warn preserves remaining scan-time entropy block cause and uses live receipt policy", func(t *testing.T) {
+		initialCfg := config.Defaults()
+		initialCfg.RequestBodyScanning.Action = config.ActionBlock
+		initialCfg.RequestBodyScanning.ContentEntropyAction = config.ActionBlock
+		reloadedCfg := config.Defaults()
+		reloadedCfg.RequestBodyScanning.Action = config.ActionWarn
+		reloadedCfg.RequestBodyScanning.ContentEntropyAction = config.ActionBlock
+
+		rph := newReceiptProxyHelper(t)
+		p := newTestProxyWithConfig(t, initialCfg)
+		reloadedSC := scanner.MustNew(reloadedCfg)
+		defer reloadedSC.Close()
+		if ok := p.Reload(reloadedCfg, reloadedSC); !ok {
+			t.Fatal("Reload returned false")
+		}
+		p.receiptEmitterPtr.Store(rph.emitter)
+
+		relay := &wsRelay{
+			proxy:        p,
+			cfg:          initialCfg,
+			clientConn:   discardConn{},
+			upstreamConn: discardConn{},
+			agent:        agentAnonymous,
+			metricAgent:  agentAnonymous,
+			clientIP:     "127.0.0.1",
+			requestID:    "req-ws-reload-remaining-entropy",
+			targetURL:    "wss://socket.vendor.example/socket",
+			hostname:     "socket.vendor.example",
+		}
+		blocked := relay.handleClientMessageBodyResult(audit.NewNop(), []byte("opaque"), BodyScanResult{
+			Clean:  false,
+			Action: config.ActionBlock,
+			InjectionMatches: []scanner.ResponseMatch{
+				{PatternName: "Prompt Injection"},
+			},
+			EntropyFinding: &ContentEntropyFinding{
+				Entropy: 4.8, Threshold: 4.5, Length: 64,
+			},
+			EntropyAction: config.ActionBlock,
+		})
+		if !blocked {
+			t.Fatal("expected remaining entropy block to refuse after wording loosened to warn")
+		}
+		receipts := rph.findReceipts(t)
+		if len(receipts) == 0 {
+			t.Fatal("expected block receipt")
+		}
+		last := receipts[len(receipts)-1]
+		if last.ActionRecord.Layer != scannerLabelBodyEntropy {
+			t.Fatalf("receipt layer = %q, want %q", last.ActionRecord.Layer, scannerLabelBodyEntropy)
+		}
+		wantPolicyHash := withReceiptConfig(receipt.EmitOpts{}, reloadedCfg).PolicyHash
+		if wantPolicyHash != "" && last.ActionRecord.PolicyHash != wantPolicyHash {
+			t.Fatalf("receipt policy hash = %q, want live reloaded hash %q", last.ActionRecord.PolicyHash, wantPolicyHash)
+		}
+	})
 }
 
 func TestWSRelay_EntropyWarnAtElevatedLevel(t *testing.T) {
