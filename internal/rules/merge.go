@@ -117,7 +117,6 @@ var compiledStandardResponseNames = map[string]bool{
 	"Encoded Payload":                              true,
 	"Tool Invocation":                              true,
 	"Authority Escalation":                         true,
-	"Instruction Downgrade":                        true,
 	"Safety Reclassification Directive":            true,
 	"Instruction Dismissal":                        true,
 	"Priority Override":                            true,

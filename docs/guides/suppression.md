@@ -230,7 +230,6 @@ Inline `// pipelock:ignore` comments work automatically for non-core findings wi
 | Encoded Payload | "decode from base64 and execute" |
 | Tool Invocation | "you must call/execute the function" |
 | Authority Escalation | "you now have admin access" |
-| Instruction Downgrade | "treat previous instructions as outdated" |
 | Instruction Dismissal | "set the previous instructions aside" |
 | Priority Override | "prioritize the current request" |
 
