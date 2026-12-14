@@ -37,6 +37,7 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/envelope"
 	"github.com/luckyPipewrench/pipelock/internal/killswitch"
 	"github.com/luckyPipewrench/pipelock/internal/metrics"
+	"github.com/luckyPipewrench/pipelock/internal/normalize"
 	"github.com/luckyPipewrench/pipelock/internal/receipt"
 	"github.com/luckyPipewrench/pipelock/internal/redact"
 	"github.com/luckyPipewrench/pipelock/internal/scanner"
@@ -3911,10 +3912,11 @@ func TestWSProxy_CrossMessageDLP_TailEviction(t *testing.T) {
 		t.Fatalf("read prefix: %v", err)
 	}
 
-	// Message 2: 4200 matchable bytes the detectors keep (exceeds the
-	// 4096-byte window). This evicts the key prefix from the rolling tail.
-	// '!' is neither a deleted separator nor whitespace.
-	padding := strings.Repeat("!", 4200)
+	// Check that the filler alone fills every retained view.
+	padding := "!" + strings.Repeat("a", crossMsgOverlap)
+	if tail, err := normalize.RetainStreamTail(prefix, padding, "", crossMsgOverlap); err != nil || len(tail) != crossMsgOverlap {
+		t.Fatalf("expected one window of filler, got %d bytes, err=%v", len(tail), err)
+	}
 	if err := wsutil.WriteClientMessage(conn, ws.OpText, []byte(padding)); err != nil {
 		t.Fatalf("write padding: %v", err)
 	}
