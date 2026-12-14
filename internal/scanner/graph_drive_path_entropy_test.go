@@ -197,3 +197,44 @@ func TestGraphItemBoundaries(t *testing.T) {
 		}
 	})
 }
+
+// An operator entry for a Graph drive route sits before the shipped entries.
+// Its result must not depend on that order: a drive-only entry is not applied,
+// and a combined entry skips the same spans as the shipped one.
+func TestGraphDriveRouteOrderIndependent(t *testing.T) {
+	t.Parallel()
+	const alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567"
+	probe := pathExclusionScanner(t, []config.PathEntropyExclusion{}...)
+	t.Cleanup(probe.Close)
+	rng := rand.New(rand.NewPCG(17, 43)) // #nosec G404 -- reproducible synthetic item IDs.
+	item := ""
+	for range 256 {
+		var body [32]byte
+		for j := range body {
+			body[j] = alphabet[rng.IntN(len(alphabet))]
+		}
+		if _, block := probe.requestPathEntropy("/01"+string(body[:]), nil); block {
+			item = "01" + string(body[:])
+			break
+		}
+	}
+	if item == "" {
+		t.Fatal("seed produced no item ID above the threshold")
+	}
+	target := graphOrigin + graphItems + item + "?$select=name"
+	for _, tc := range []struct {
+		name  string
+		entry config.PathEntropyExclusion
+	}{
+		{"combined first", config.PathEntropyExclusion{Host: "graph.microsoft.com", PathPrefix: "/v1.0/drives/", GraphDriveID: true, GraphItemID: true}},
+		{"drive only first", config.PathEntropyExclusion{Host: "graph.microsoft.com", PathPrefix: "/v1.0/drives/", GraphDriveID: true}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := pathExclusionScanner(t, tc.entry)
+			t.Cleanup(s.Close)
+			if got := s.Scan(t.Context(), target); !got.Allowed {
+				t.Fatalf("scanner=%q reason=%q", got.Scanner, got.Reason)
+			}
+		})
+	}
+}

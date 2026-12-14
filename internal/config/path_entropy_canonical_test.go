@@ -130,7 +130,7 @@ func TestGoogleEditorIDScopeChangesPolicyHash(t *testing.T) {
 
 func TestGraphDriveIDScope(t *testing.T) {
 	t.Parallel()
-	slot := PathEntropyExclusion{Host: graphHost, PathPrefix: graphDrivePrefix, GraphDriveID: true}
+	slot := PathEntropyExclusion{Host: graphHost, PathPrefix: graphDrivePrefix, GraphDriveID: true, GraphItemID: true}
 	for _, tc := range []struct {
 		name   string
 		change func(*PathEntropyExclusion)
@@ -139,6 +139,7 @@ func TestGraphDriveIDScope(t *testing.T) {
 		{"scheme", func(e *PathEntropyExclusion) { e.Scheme = schemeHTTP }},
 		{"prefix", func(e *PathEntropyExclusion) { e.PathPrefix = "/v1.0/" }},
 		{"both flags", func(e *PathEntropyExclusion) { e.GoogleEditorID = true }},
+		{"drive without item", func(e *PathEntropyExclusion) { e.GraphItemID = false }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			bad := slot
@@ -150,6 +151,7 @@ func TestGraphDriveIDScope(t *testing.T) {
 	}
 	prefix := slot
 	prefix.GraphDriveID = false
+	prefix.GraphItemID = false
 	if hashWithPathExclusions(t, slot) == hashWithPathExclusions(t, prefix) {
 		t.Fatal("drive slot hashed as a whole prefix")
 	}

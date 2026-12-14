@@ -6427,8 +6427,6 @@ func buildPathEntropyExclusions(entries []config.PathEntropyExclusion) []pathEnt
 				} else {
 					ex.idBounds = graphItemIDBounds
 				}
-			case !entry.GoogleEditorID && entry.GraphDriveID && !entry.GraphItemID && config.IsGraphDriveIDRoute(scheme, host, prefix):
-				ex.idBounds = graphDriveIDBounds
 			default:
 				continue
 			}

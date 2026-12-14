@@ -2240,6 +2240,12 @@ func validatePathEntropyExclusions(entries []PathEntropyExclusion) error {
 		if entry.GraphDriveID && !IsGraphDriveIDRoute(scheme, host, prefix) {
 			return fmt.Errorf("%s.graph_drive_id requires a shipped HTTPS Microsoft Graph drive host and path_prefix", field)
 		}
+		// A drive route also addresses items. Requiring both flags keeps every
+		// entry for a Graph drive route identical in effect, so entry order
+		// cannot decide whether the item ID is scored.
+		if entry.GraphDriveID && !entry.GraphItemID {
+			return fmt.Errorf("%s.graph_drive_id requires graph_item_id", field)
+		}
 
 		expires := strings.TrimSpace(entry.Expires)
 		if expires != "" {
