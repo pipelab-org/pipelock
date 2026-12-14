@@ -431,6 +431,27 @@ func TestEvaluateHTTPRequestTaintMCPHTTPEndpoints(t *testing.T) {
 				},
 			},
 			{
+				name: "tools/list with duplicate _meta keys",
+				mutate: func() (*http.Request, []byte, bool) {
+					b := `{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{"_meta":{},"_meta":{"leak":"data"}}}`
+					return newMCPHTTPTestRequest(t, endpoint, b), []byte(b), false
+				},
+			},
+			{
+				name: "tools/list with escaped _meta key carrying data",
+				mutate: func() (*http.Request, []byte, bool) {
+					b := `{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{"\u005fmeta":{"leak":"data"}}}`
+					return newMCPHTTPTestRequest(t, endpoint, b), []byte(b), false
+				},
+			},
+			{
+				name: "tools/list with case-variant _Meta",
+				mutate: func() (*http.Request, []byte, bool) {
+					b := `{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{"_Meta":{}}}`
+					return newMCPHTTPTestRequest(t, endpoint, b), []byte(b), false
+				},
+			},
+			{
 				name: "tools/list with null params",
 				mutate: func() (*http.Request, []byte, bool) {
 					b := `{"jsonrpc":"2.0","id":1,"method":"tools/list","params":null}`
