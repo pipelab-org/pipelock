@@ -238,10 +238,11 @@ func TestDLPKeywordsLegacyPolicyHashGolden(t *testing.T) {
 	// Rebaselined when the memory-persistence response patterns left the
 	// default corpus. Balanced mode without default DLP patterns still
 	// inherits the default response corpus, so that case moves too.
+	// Rebaselined when Instruction Downgrade left the default response patterns.
 	for _, tc := range []struct{ body, want string }{
-		{keywordConfigYAML(""), "1cbf4e3be471da4b0c4865ec1e14743c081062f7efe2870125cd8ef9a1bc0a15"},
-		{"mode: balanced\n", "20ea15b22e87992d199dda2497ad1fbeeafa9ee9d81031a6cd8b08062c921f55"},
-		{"mode: balanced\ndlp:\n  include_defaults: false\n", "64dda68602626335867e6f10410dd76b522cfad3eef7f6882be590c45f834025"},
+		{keywordConfigYAML(""), "f985379132384cc106c466787d42a9830cefbe1fee9575f6578ec0b926a3bac1"},
+		{"mode: balanced\n", "adab1ae9323874f27b46afba21107386fb9b98b4ed2be5d8d33a209c1aaf4afd"},
+		{"mode: balanced\ndlp:\n  include_defaults: false\n", "652ecfaf3486eb3f73b17e0f2656b929818e709ef84ec9bc3310b269bb28b5df"},
 	} {
 		cfg, err := LoadBytes([]byte(tc.body))
 		if err != nil {

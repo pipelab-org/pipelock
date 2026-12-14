@@ -478,7 +478,8 @@ const (
 	// Re-bumped when Memory Persistence Directive and Memory Persistence
 	// Clause left the default response corpus. The pattern set is part of
 	// the canonical policy view, so ph moves.
-	goldenHashDefaults = "82209b4792453b5898bff4f7645540d142e318d0a6fbca95bd6aeb9950c4413d"
+	// Re-bumped when Instruction Downgrade left the default response patterns.
+	goldenHashDefaults = "6d6a33b093c374588c45161aeb290700ac37ecdcf2cc15b55f7f260c00bb5acb"
 
 	// goldenHashRichConfig pins the hash for goldenRichYAML loaded via
 	// config.Load, post-ApplyDefaults + Validate. Covers a broad,
@@ -733,7 +734,9 @@ const (
 	// Re-bumped with goldenHashDefaults for Google OAuth audience hosts.
 	// Re-bumped with goldenHashDefaults when the memory-persistence response
 	// patterns left the default corpus. The rich fixture inherits that corpus.
-	goldenHashRichConfig = "b413d4159b8266010052fc83c6665278415db858bd9c5675e861aa02b0e1882a"
+	// Re-bumped with goldenHashDefaults when Instruction Downgrade left the
+	// default response patterns. The rich fixture inherits that set.
+	goldenHashRichConfig = "8aad8cbb471514495bd90bb6863a82e3af01bbf52ca7f979cd8e2008950284dd"
 )
 
 // goldenRichYAML is the canonical fixture for goldenHashRichConfig. It
@@ -1318,8 +1321,9 @@ func TestCanonicalPolicyHash_NewToolAdmissionVocabularyGolden(t *testing.T) {
 		// They inherit the RFC 9110 default URI limit of 8000 octets.
 		// Rebaselined when the memory-persistence response patterns left the
 		// default corpus. These fixtures inherit that corpus.
-		{name: "admit remains warn", admission: NewToolAdmit, wantHash: "10f412fbed3f31fb73255b50a80a72e0c0c3d1c8ab500e13ceac5950732512d7"},
-		{name: "withhold remains block", admission: NewToolWithhold, wantHash: "bc9f847c6225b9ee20e65d44f9d2ab155f6b492df232e9cc1dc5d95c2fe635c9"},
+		// Re-bumped when Instruction Downgrade left the default response patterns.
+		{name: "admit remains warn", admission: NewToolAdmit, wantHash: "a5378cf760c7a75a8c9281ceb45e258f6c8e0d2903e2e78b789a22091d8eb26a"},
+		{name: "withhold remains block", admission: NewToolWithhold, wantHash: "237d40549ebd099aa5e4ed5f95a4dae2e75fbd6219986a22676fba8e4179577e"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
