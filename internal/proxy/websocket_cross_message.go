@@ -120,7 +120,9 @@ func (c *upstreamCrossMessage) enforce(ctx context.Context, r *wsRelay, log *aud
 		c.lost = false
 	} else {
 		c.tail = updateWSCrossMessageTail(c.tail, msg)
-		c.lost = c.extended.Retain(string(msg), "", crossMsgOverlap) != nil
+		if c.extended.Retain(string(msg), "", crossMsgOverlap) != nil {
+			c.lost = true
+		}
 	}
 	c.fields.Advance(frame, reported)
 	return false

@@ -240,9 +240,10 @@ func ScanGenericSSEStreamWithOptions(
 			}
 			return findingErr
 		}
-		// Budget loss follows the stream's existing finding action: block
-		// closes like any incomplete inspection, warn and exempt forward.
-		budgetBlock := !opts.ResponseScanExempt && cfg.Action != config.ActionWarn
+		// Budget loss follows the stream's configured action: DLP tail history
+		// is lost alongside injection history, so ResponseScanExempt does not
+		// downgrade block mode.
+		budgetBlock := cfg.Action != config.ActionWarn
 		if loss := tails.observe(ErrSSEStreamFinding, budgetBlock, fieldTail, fieldInjectionTail); loss != nil {
 			if budgetBlock {
 				return loss

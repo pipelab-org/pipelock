@@ -3400,8 +3400,8 @@ func recoverKnownValuePrefixInto(value string, complete []byte, minimum, quantum
 		best = len(complete)
 	}
 	var offset int
-	switch {
-	case decodeErr == nil:
+	switch decodeErr {
+	case nil:
 		// Raw base32 can return success after silently dropping an
 		// incomplete final group. Its recovery boundary is EOF.
 		offset = len(value)

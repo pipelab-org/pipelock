@@ -497,6 +497,13 @@ func (t *StreamTail) Retain(value, separator string, matchableBytes int) error {
 		return nil
 	}
 	raw := RetainStreamTailRaw(t.text, value, separator, matchableBytes)
+	if len(raw) > StreamTailMaxBytes {
+		cut := len(raw) - StreamTailMaxBytes
+		for cut < len(raw) && !utf8.RuneStart(raw[cut]) {
+			cut++
+		}
+		raw = strings.Clone(raw[cut:])
+	}
 	t.budget.Reserve(StreamTailCost(raw) - StreamTailCost(t.text))
 	t.text, t.hexCount, t.hexKnown = raw, 0, false
 	return ErrStreamTailBudget

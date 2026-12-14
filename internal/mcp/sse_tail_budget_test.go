@@ -39,23 +39,38 @@ func spendSSETailBudget() []string {
 func TestScanGenericSSEStream_SpentTailBudgetBlockCloses(t *testing.T) {
 	// Under block, the first event after the budget is spent closes the
 	// stream as an incomplete inspection, like every other incomplete scan.
+	// ResponseScanExempt only relaxes prompt-injection findings; DLP tail
+	// history is lost too, so block mode still closes.
 	body := strings.Join(append(spendSSETailBudget(), `data: {"delta":"done"}`, "", ""), "\n")
 
-	var out bytes.Buffer
-	var warned int
-	opts := GenericSSEScanOptions{OnFinding: func(error) { warned++ }}
-	err := ScanGenericSSEStreamWithOptions(context.Background(), strings.NewReader(body), &out, nil, testA2AScanner(t), enabledSSECfg(), opts)
-	if !errors.Is(err, ErrSSEStreamScanError) || !errors.Is(err, normalize.ErrStreamTailBudget) {
-		t.Fatalf("spent tail budget under block returned %v, want an incomplete-inspection close", err)
-	}
-	if errors.Is(err, ErrSSEStreamFinding) {
-		t.Fatalf("budget close reported as a content finding: %v", err)
-	}
-	if warned != 0 {
-		t.Fatalf("block reported %d warnings instead of closing", warned)
-	}
-	if strings.Contains(out.String(), `"done"`) {
-		t.Fatal("an event after the budget loss was forwarded")
+	for _, tc := range []struct {
+		name   string
+		exempt bool
+	}{
+		{name: "default"},
+		{name: "response_scan_exempt", exempt: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var out bytes.Buffer
+			var warned int
+			opts := GenericSSEScanOptions{
+				ResponseScanExempt: tc.exempt,
+				OnFinding:          func(error) { warned++ },
+			}
+			err := ScanGenericSSEStreamWithOptions(context.Background(), strings.NewReader(body), &out, nil, testA2AScanner(t), enabledSSECfg(), opts)
+			if !errors.Is(err, ErrSSEStreamScanError) || !errors.Is(err, normalize.ErrStreamTailBudget) {
+				t.Fatalf("spent tail budget under block returned %v, want an incomplete-inspection close", err)
+			}
+			if errors.Is(err, ErrSSEStreamFinding) {
+				t.Fatalf("budget close reported as a content finding: %v", err)
+			}
+			if warned != 0 {
+				t.Fatalf("block reported %d warnings instead of closing", warned)
+			}
+			if strings.Contains(out.String(), `"done"`) {
+				t.Fatal("an event after the budget loss was forwarded")
+			}
+		})
 	}
 }
 

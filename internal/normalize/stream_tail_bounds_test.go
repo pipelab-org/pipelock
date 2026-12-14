@@ -261,3 +261,48 @@ func TestStreamTailBudgetRefusalKeepsRawWindow(t *testing.T) {
 		t.Fatalf("charged %d bytes after reset", budget.Used())
 	}
 }
+
+func TestStreamTailInvalidWindowErrors(t *testing.T) {
+	for _, window := range []int{0, StreamTailMaxBytes + 1} {
+		got, err := RetainStreamTail("prior", "next", " ", window)
+		if !errors.Is(err, ErrStreamTailLimit) || got != "" {
+			t.Fatalf("RetainStreamTail(window=%d) = (%q, %v), want (\"\", ErrStreamTailLimit)", window, got, err)
+		}
+
+		budget := NewStreamTailBudget(StreamTailMaxBytes)
+		tail := NewStreamTail(budget)
+		if err := tail.Retain("populated tail", "", 64); err != nil {
+			t.Fatalf("setup retain failed: %v", err)
+		}
+		beforeText := tail.String()
+		beforeUsed := budget.Used()
+		if err := tail.Retain("more", " ", window); !errors.Is(err, ErrStreamTailLimit) {
+			t.Fatalf("StreamTail.Retain(window=%d) = %v, want ErrStreamTailLimit", window, err)
+		}
+		if tail.String() != beforeText || budget.Used() != beforeUsed {
+			t.Fatalf("invalid window=%d mutated tail (%q -> %q) or budget (%d -> %d)",
+				window, beforeText, tail.String(), beforeUsed, budget.Used())
+		}
+	}
+}
+
+func TestStreamTailBudgetRefusalCapsFallbackAtMaxBytes(t *testing.T) {
+	// With matchableBytes == StreamTailMaxBytes and 3-byte runes, RetainStreamTailRaw
+	// rounds up past 65,536 bytes. Budget refusal must still keep the tail within
+	// StreamTailMaxBytes on a valid UTF-8 rune boundary.
+	threeByteRunes := strings.Repeat("朝", StreamTailMaxBytes/3+10)
+	budget := NewStreamTailBudget(1024)
+	tail := NewStreamTail(budget)
+	if err := tail.Retain(threeByteRunes, "", StreamTailMaxBytes); !errors.Is(err, ErrStreamTailBudget) {
+		t.Fatalf("got %v, want ErrStreamTailBudget", err)
+	}
+	if tail.Len() > StreamTailMaxBytes || tail.Len() < StreamTailMaxBytes-utf8.UTFMax {
+		t.Fatalf("fallback retained %d bytes, want <= %d and within one rune of cap", tail.Len(), StreamTailMaxBytes)
+	}
+	if !utf8.ValidString(tail.String()) {
+		t.Fatal("fallback tail is not valid UTF-8")
+	}
+	if budget.Used() != StreamTailCost(tail.String()) {
+		t.Fatalf("charged %d bytes, want %d", budget.Used(), StreamTailCost(tail.String()))
+	}
+}
