@@ -1,0 +1,146 @@
+// Copyright 2026 Pipelock contributors
+// SPDX-License-Identifier: Apache-2.0
+
+package mcp
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"strings"
+	"testing"
+
+	"github.com/luckyPipewrench/pipelock/internal/config"
+	"github.com/luckyPipewrench/pipelock/internal/normalize"
+	"github.com/luckyPipewrench/pipelock/internal/session"
+)
+
+// spendSSETailBudget returns JSON events whose padded fields fill the
+// stream's tail budget down to its last bytes: full-size fields first, then
+// halving sizes that take what is left.
+func spendSSETailBudget() []string {
+	var lines []string
+	field := 0
+	add := func(size int) {
+		field++
+		lines = append(lines, fmt.Sprintf(`data: {"pad%d":"%s"}`, field, strings.Repeat(" ", size)), "")
+	}
+	for range 40 {
+		add(60000)
+	}
+	for size := 30000; size >= 1; size /= 2 {
+		add(size)
+		add(size)
+	}
+	return lines
+}
+
+func TestScanGenericSSEStream_SpentTailBudgetBlockCloses(t *testing.T) {
+	// Under block, the first event after the budget is spent closes the
+	// stream as an incomplete inspection, like every other incomplete scan.
+	body := strings.Join(append(spendSSETailBudget(), `data: {"delta":"done"}`, "", ""), "\n")
+
+	var out bytes.Buffer
+	var warned int
+	opts := GenericSSEScanOptions{OnFinding: func(error) { warned++ }}
+	err := ScanGenericSSEStreamWithOptions(context.Background(), strings.NewReader(body), &out, nil, testA2AScanner(t), enabledSSECfg(), opts)
+	if !errors.Is(err, ErrSSEStreamScanError) || !errors.Is(err, normalize.ErrStreamTailBudget) {
+		t.Fatalf("spent tail budget under block returned %v, want an incomplete-inspection close", err)
+	}
+	if errors.Is(err, ErrSSEStreamFinding) {
+		t.Fatalf("budget close reported as a content finding: %v", err)
+	}
+	if warned != 0 {
+		t.Fatalf("block reported %d warnings instead of closing", warned)
+	}
+	if strings.Contains(out.String(), `"done"`) {
+		t.Fatal("an event after the budget loss was forwarded")
+	}
+}
+
+func TestScanGenericSSEStream_SpentTailBudgetWarnForwards(t *testing.T) {
+	// Under warn, the stream reports the loss once and keeps forwarding,
+	// marking later deliveries as incompletely inspected.
+	body := strings.Join(append(spendSSETailBudget(), `data: {"delta":"done"}`, "", ""), "\n")
+
+	var out bytes.Buffer
+	var losses, marked int
+	opts := GenericSSEScanOptions{
+		OnFinding: func(err error) {
+			if errors.Is(err, normalize.ErrStreamTailBudget) {
+				losses++
+			}
+		},
+		DeliverFinding: func(finding error, deliver func() (bool, error)) error {
+			if strings.Contains(finding.Error(), sseTailIncompleteNote) &&
+				errors.Is(finding, sseFindingMarkers[session.FindingInspectionIncomplete]) {
+				marked++
+			}
+			_, err := deliver()
+			return err
+		},
+	}
+	cfg := enabledSSECfg()
+	cfg.Action = config.ActionWarn
+	if err := ScanGenericSSEStreamWithOptions(context.Background(), strings.NewReader(body), &out, nil, testA2AScanner(t), cfg, opts); err != nil {
+		t.Fatalf("warn stream returned %v", err)
+	}
+	if losses != 1 {
+		t.Fatalf("tail loss reported %d times, want once", losses)
+	}
+	if marked == 0 {
+		t.Fatal("no later event was delivered as incompletely inspected")
+	}
+	if !strings.Contains(out.String(), `"done"`) {
+		t.Fatal("warn did not forward the event after the budget loss")
+	}
+}
+
+func TestScanA2AStream_SpentTailBudgetFollowsAction(t *testing.T) {
+	// Benign padded fields spend the stream's tail budget. Under block the
+	// next event closes the stream as an incomplete inspection; under warn
+	// the stream is forwarded with one inspection-incomplete warning.
+	body := strings.Join(append(spendSSETailBudget(), `data: {"delta":"done"}`, "", ""), "\n")
+
+	t.Run("block", func(t *testing.T) {
+		var out bytes.Buffer
+		var warned int
+		opts := A2AStreamOptions{
+			Config:  &config.A2AScanning{Enabled: true, Action: config.ActionBlock},
+			Warning: GenericSSEScanOptions{OnFinding: func(error) { warned++ }},
+		}
+		err := ScanA2AStreamWithOptions(context.Background(), strings.NewReader(body), &out, nil, testA2AScanner(t), opts)
+		if !errors.Is(err, ErrSSEStreamScanError) || !errors.Is(err, normalize.ErrStreamTailBudget) {
+			t.Fatalf("spent tail budget under block returned %v, want an incomplete-inspection close", err)
+		}
+		if warned != 0 {
+			t.Fatalf("block reported %d warnings instead of closing", warned)
+		}
+		if strings.Contains(out.String(), `"done"`) {
+			t.Fatal("an event after the budget loss was forwarded")
+		}
+	})
+
+	t.Run("warn", func(t *testing.T) {
+		var out bytes.Buffer
+		var losses int
+		opts := A2AStreamOptions{
+			Config: &config.A2AScanning{Enabled: true, Action: config.ActionWarn},
+			Warning: GenericSSEScanOptions{OnFinding: func(err error) {
+				if errors.Is(err, normalize.ErrStreamTailBudget) {
+					losses++
+				}
+			}},
+		}
+		if err := ScanA2AStreamWithOptions(context.Background(), strings.NewReader(body), &out, nil, testA2AScanner(t), opts); err != nil {
+			t.Fatalf("warn stream returned %v", err)
+		}
+		if losses != 1 {
+			t.Fatalf("tail loss reported %d times, want once", losses)
+		}
+		if !strings.Contains(out.String(), `"done"`) {
+			t.Fatal("warn did not forward the event after the budget loss")
+		}
+	})
+}

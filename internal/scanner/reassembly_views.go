@@ -4,6 +4,8 @@
 package scanner
 
 import (
+	"encoding/binary"
+	"hash/maphash"
 	"slices"
 	"strings"
 
@@ -196,7 +198,11 @@ func assembledEnoughSymbols(text string, minimum int) bool {
 	if minimum <= 0 {
 		return true
 	}
-	for i := range len(text) {
+	for i := 0; i < len(text); i++ {
+		if len(text)-i >= 8 && (text[i] >= 128 || text[i] <= ' ') && noAlphabetBytes(binary.LittleEndian.Uint64([]byte(text[i:i+8]))) {
+			i += 7
+			continue
+		}
 		if decoderAlphabetClasses[text[i]] != 0 {
 			minimum--
 			if minimum == 0 {
@@ -279,7 +285,10 @@ func (m *decodingMemo) reassemblyInspect(view int) bool {
 	}
 	budget := &m.reassemblyBudget
 	*budget = assembledBudget{memo: m, used: m.assembledBytes, produced: m.reassemblyProduced, patterns: m.reassemblyPatterns, decoderOnly: !m.textualView(text), charged: m.assembledCharged, registry: m.assembledChargeRegistry, delta: m.assembledDelta}
-	skip := m.assembledSkip(view)
+	var skip uint8
+	if m.reassemblyDeferred || len(m.reassemblyPending) > 1 || m.assembledProjectionEntries > 0 {
+		skip = m.assembledSkip(view)
+	}
 	r := assembledLayer(m.reassemblyPlan, text, budget, skip)
 	// A walk stopped by cancellation has not proved this view empty, and it
 	// must not become an inspection-limit finding.
@@ -318,28 +327,27 @@ type assembledEmptyKey struct {
 	decoderOnly bool
 }
 
+var emptyTerminalHashSeed = maphash.MakeSeed()
+
 func emptyTerminalShardIndex(key assembledEmptyKey) uint32 {
-	const (
-		offset32 = 2166136261
-		prime32  = 16777619
-	)
-	h := uint32(offset32)
-	h ^= uint32(key.patterns)
-	h *= prime32
+	var h maphash.Hash
+	h.SetSeed(emptyTerminalHashSeed)
+	var tag [2]byte
+	tag[0] = byte(key.patterns)
 	if key.decoderOnly {
-		h ^= 1
-		h *= prime32
+		tag[1] = 1
 	}
-	for i := range len(key.text) {
-		h ^= uint32(key.text[i])
-		h *= prime32
-	}
-	return h & (emptyTerminalShards - 1)
+	_, _ = h.Write(tag[:])
+	_, _ = h.WriteString(key.text)
+	return uint32(h.Sum64() & (emptyTerminalShards - 1))
 }
 
 // Only complete inspections that admitted no lane and no nested terminal are
 // reusable without replaying candidates, keyword context or allowance charges.
 func (s *reassemblyPlan) emptyTerminal(key assembledEmptyKey, remember bool) bool {
+	if len(key.text) > emptyTerminalShardBytes {
+		return false
+	}
 	sh := &s.emptyShards[emptyTerminalShardIndex(key)]
 	sh.mu.RLock()
 	if _, current := sh.cur[key]; current {

@@ -19,6 +19,8 @@ import (
 // Calls are sequential; the underlying matcher joins its workers before this
 // object is read or written again. A Scanner never retains or shares the memo.
 type responseMatchMemo struct {
+	stableSource  string
+	event         *ResponseEvent
 	outboundMatch func(*compiledPattern, string) []ResponseMatch
 	outboundErr   func() error
 	views         map[string]map[responseNegativeKey]struct{}
@@ -34,6 +36,9 @@ type responseMatchMemo struct {
 	deltaProof    responseDeltaProof
 	deltaViews    [matchingVowel + 1]*responseDeltaView
 	deltaReady    [matchingVowel + 1]bool
+	// matched is the text each transform last matched, for the literal
+	// results a rolling scan hands to the next view.
+	matched [matchingVowel + 1]string
 }
 
 func (m *responseMatchMemo) outboundError() error {
@@ -66,10 +71,29 @@ func (m *responseMatchMemo) normalize(text string, kind matchingTransform) strin
 	}
 	view := &m.normalized[kind]
 	if view.ready && view.source == text {
+		// An event can supply the transformation, but a no-op pass
+		// inherits only this scan's own exact-content proof.
+		if m.deltaProof[kind] == nil {
+			m.deltaProof[kind] = m.views[view.text]
+		}
 		return view.text
 	}
 	var normalized string
 	var mapped bool
+	if kind == matchingPrimary && m.event != nil && m.deltaParent != nil &&
+		m.deltaParent.stable && unchangedMatchingInterior(m.deltaParent.raw, text) {
+		m.stableSource = text
+		normalized, mapped = text, true
+	}
+	if kind == matchingSpaced && m.event != nil {
+		primary := m.normalized[matchingPrimary]
+		if primary.ready && primary.source == text && (m.stableSource == text || normalize.SpacedInputUnchanged(text)) {
+			if primary.text == text {
+				m.stableSource = text
+			}
+			normalized, mapped = primary.text, true
+		}
+	}
 	if kind == matchingLeet || kind == matchingVowel {
 		normalized, mapped = m.normalizeDelta(text, kind)
 	}
@@ -91,7 +115,7 @@ func (m *responseMatchMemo) normalizeDelta(text string, kind matchingTransform) 
 	parent := m.deltaParent.matchingText(kind)
 	mapped, ok := mapResponseNormalizedEdits(kind, text, parent, primary)
 	if ok {
-		m.deltaViews[kind] = newResponseDeltaView(m.deltaParent.proof[kind], parent, primary.edits)
+		m.deltaViews[kind] = m.deltaParent.newView(kind, parent, primary.edits)
 		m.deltaReady[kind] = true
 	}
 	return mapped, ok
@@ -167,6 +191,11 @@ func (m *responseMatchMemo) matchingView(kind matchingTransform, text string, pr
 }
 
 func (m *responseMatchMemo) matchTransformed(pf *responsePreFilter, patterns []*compiledPattern, content string, program *matchingLiterals, kind matchingTransform) []ResponseMatch {
+	// A short decoded view can borrow normalization without enabling
+	// indexed matching or exporting proofs, even if its text expands.
+	if m != nil && m.views == nil && m.outboundMatch == nil {
+		m = nil
+	}
 	var delta *responseDeltaView
 	if m != nil && m.deltaParent != nil {
 		if !m.deltaReady[kind] {
@@ -185,6 +214,7 @@ func (m *responseMatchMemo) matchTransformed(pf *responsePreFilter, patterns []*
 	result := m.matchPositioned(pf, patterns, content, positions, delta)
 	if m != nil {
 		m.deltaProof[kind] = m.views[content]
+		m.matched[kind] = content
 	}
 	return result
 }
@@ -207,7 +237,15 @@ func (m *responseMatchMemo) matchPositioned(pf *responsePreFilter, patterns []*c
 	if len(known) > 0 {
 		remaining = make([]*compiledPattern, 0, len(patterns))
 		if pf != nil {
-			remainingFilter = &responsePreFilter{windows: pf.windows, chains: pf.chains, deltaWidths: pf.deltaWidths}
+			remainingFilter = &responsePreFilter{
+				gates:           make([]*responseGate, 0, len(patterns)),
+				proofs:          make([]*responseSuffixProof, 0, len(patterns)),
+				prefixes:        make([]*responseSuffixProof, 0, len(patterns)),
+				companionProofs: make([][]*responseSuffixProof, 0, len(patterns)),
+				windows:         pf.windows,
+				chains:          pf.chains,
+				deltaWidths:     pf.deltaWidths,
+			}
 		}
 		for i, p := range patterns {
 			key, eligible := responseNegativePatternKey(p)
@@ -271,7 +309,7 @@ func (m *responseMatchMemo) matchPositioned(pf *responsePreFilter, patterns []*c
 		if len(m.views) >= responseMemoMaxViews || m.bytes+len(content) > responseMemoMaxBytes || m.entries >= responseMemoMaxEntries {
 			return nil
 		}
-		known = make(map[responseNegativeKey]struct{})
+		known = make(map[responseNegativeKey]struct{}, min(len(remaining), responseMemoMaxEntries-m.entries))
 		m.views[content] = known
 		m.bytes += len(content)
 	}
@@ -302,4 +340,34 @@ func (m *responseMatchMemo) matchPositioned(pf *responsePreFilter, patterns []*c
 		m.entries++
 	}
 	return nil
+}
+
+// The parent passed both SpacedInputUnchanged and ForMatching unchanged.
+// ASCII spaces are inert separators in the matching normalizer. They all
+// survive, hence no additional spaces were produced, and each whole run
+// between spaces is unchanged. Only the two outside pieces need rechecking.
+func unchangedMatchingInterior(parent, text string) bool {
+	const anchor = responseDeltaLook
+	if len(text) < responseMemoMinBytes {
+		return false
+	}
+	start := strings.IndexByte(text[:anchor], ' ')
+	if start < 0 {
+		return false
+	}
+	at := strings.Index(parent, text[start:start+anchor])
+	if at < 0 {
+		return false
+	}
+	n := responseDeltaPrefix(parent[at:], text[start:])
+	end := start + strings.LastIndexByte(text[start:start+n], ' ')
+	if end-start < responseMemoMinBytes/2 {
+		return false
+	}
+	for _, side := range []string{text[:start], text[end+1:]} {
+		if !normalize.SpacedInputUnchanged(side) || normalize.ForMatching(side) != side {
+			return false
+		}
+	}
+	return true
 }

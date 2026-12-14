@@ -122,10 +122,14 @@ func newResponseDeltaParent(view injectionDecodeView) *responseDeltaParent {
 }
 
 type responseDeltaParent struct {
-	proof responseDeltaProof
-	raw   string
-	text  [matchingVowel + 1]string
-	ready [matchingVowel + 1]bool
+	stable bool // raw passed both ForMatching and SpacedInputUnchanged unchanged
+	proof  responseDeltaProof
+	// literals holds, per transform, the literal searches the scan completed
+	// and the exact text they searched.
+	literals [matchingVowel + 1]responseDeltaLiterals
+	raw      string
+	text     [matchingVowel + 1]string
+	ready    [matchingVowel + 1]bool
 }
 
 func (p *responseDeltaParent) matchingText(kind matchingTransform) string {
@@ -146,10 +150,12 @@ func (p *responseDeltaParent) matchingText(kind matchingTransform) string {
 }
 
 type responseDeltaView struct {
-	known  map[responseNegativeKey]struct{}
-	edits  []matchingEdit
-	parent string
-	probes [3]responseDeltaProbe
+	known map[responseNegativeKey]struct{}
+	// literals are completed literal searches of parent. Read only.
+	literals responseLiteralMemo
+	edits    []matchingEdit
+	parent   string
+	probes   [3]responseDeltaProbe
 
 	mu           sync.Mutex
 	barriers     map[asciiByteSet]int
@@ -166,7 +172,17 @@ func (p *responseDeltaParent) view(kind matchingTransform, child string) *respon
 	if !ok {
 		return nil
 	}
-	return newResponseDeltaView(known, parent, edits)
+	return p.newView(kind, parent, edits)
+}
+
+// newView attaches the parent's literal results only when they were recorded
+// on exactly the text the edits start from.
+func (p *responseDeltaParent) newView(kind matchingTransform, parent string, edits []matchingEdit) *responseDeltaView {
+	view := newResponseDeltaView(p.proof[kind], parent, edits)
+	if literals := p.literals[kind]; len(literals.known) != 0 && literals.text == parent {
+		view.literals = literals.known
+	}
+	return view
 }
 
 // Leet and vowel folding substitute only single-byte ASCII characters.
@@ -220,8 +236,8 @@ func newResponseDeltaView(known map[responseNegativeKey]struct{}, parent string,
 }
 
 type responseDeltaWidth struct {
+	program *deltaWidthExpr
 	width   responseWindowWidth
-	tree    *syntax.Regexp // only needed for repeats outside the common ASCII-run set
 	anchors map[*syntax.Regexp]responseDeltaRunAnchor
 }
 
@@ -238,7 +254,51 @@ func newResponseDeltaWidth(tree *syntax.Regexp) (responseDeltaWidth, bool) {
 	if !ok {
 		return responseDeltaWidth{}, false
 	}
-	return responseDeltaWidth{tree: tree, anchors: responseDeltaRunAnchors(tree)}, true
+	plan := responseDeltaWidth{anchors: responseDeltaRunAnchors(tree)}
+	plan.program = plan.compile(tree, responseFixedWidths(tree))
+	if plan.program == nil {
+		return responseDeltaWidth{}, false
+	}
+	return plan, true
+}
+
+// responseFixedWidths cuts off the constant parts of a dynamic width
+// calculation. Unbounded repetitions are always measured on the current
+// text. Only the maximal subtrees between them need a retained entry.
+func responseFixedWidths(tree *syntax.Regexp) map[*syntax.Regexp]responseWindowWidth {
+	fixed := make(map[*syntax.Regexp]responseWindowWidth)
+	save := func(node *syntax.Regexp) {
+		w, ok := responseRegexpWidthWith(node, utf8.UTFMax, func(*syntax.Regexp) (responseWindowWidth, bool) {
+			return responseWindowWidth{}, false
+		})
+		if ok {
+			fixed[node] = w
+		}
+	}
+	var visit func(*syntax.Regexp) bool
+	visit = func(node *syntax.Regexp) bool {
+		if node.Op == syntax.OpPlus || node.Op == syntax.OpStar || node.Op == syntax.OpRepeat && node.Max < 0 {
+			return false
+		}
+		constant := true
+		for i, sub := range node.Sub {
+			if visit(sub) {
+				if !constant {
+					save(sub)
+				}
+			} else if constant {
+				// The first dynamic child makes all its fixed siblings
+				// maximal. Visit each such subtree only once for width.
+				for _, earlier := range node.Sub[:i] {
+					save(earlier)
+				}
+				constant = false
+			}
+		}
+		return constant
+	}
+	visit(tree)
+	return fixed
 }
 
 type responseDeltaRunAnchor struct {
@@ -417,20 +477,19 @@ func (v *responseDeltaView) matchPlannedCancel(p *compiledPattern, text string, 
 
 func (v *responseDeltaView) plannedRanges(text string, plan responseDeltaWidth) ([]regexpWindowRange, bool) {
 	width := plan.width
-	if plan.tree != nil {
+	if plan.program != nil {
 		var ok bool
-		width, ok = responseRegexpWidthWith(plan.tree, utf8.UTFMax, func(sub *syntax.Regexp) (responseWindowWidth, bool) {
-			barriers := responseRepeatBarriers(sub)
-			if barriers == (asciiByteSet{}) {
-				return responseWindowWidth{}, false
+		width.fixed, ok = plan.program.eval(func(anchor responseDeltaRunAnchor, anchored bool) (int, bool) {
+			if anchor.barriers == (asciiByteSet{}) {
+				return 0, false
 			}
-			var run int
-			if anchor, ok := plan.anchors[sub]; ok {
-				run = v.longestAnchoredRun(text, anchor)
+			var n int
+			if anchored {
+				n = v.longestAnchoredRun(text, anchor)
 			} else {
-				run = v.longestRun(text, barriers)
+				n = v.longestRun(text, anchor.barriers)
 			}
-			return responseWindowWidth{fixed: run}, run <= responseWindowMaxWidth
+			return n, n <= responseWindowMaxWidth
 		})
 		if !ok {
 			return nil, false
@@ -445,7 +504,7 @@ func (v *responseDeltaView) plannedRanges(text string, plan responseDeltaWidth) 
 // If a match could leave the probe, it would have to consume at least radius
 // minus one rune of assertion context before reaching the artificial edge.
 func (v *responseDeltaView) localRanges(text string, plan responseDeltaWidth) ([]regexpWindowRange, bool) {
-	if plan.tree == nil && plan.width.runs == 0 {
+	if plan.program == nil && plan.width.runs == 0 {
 		return v.ranges(text, plan.width)
 	}
 	for i, radius := range [...]int{256, 1024, 4096} {
@@ -459,17 +518,19 @@ func (v *responseDeltaView) localRanges(text string, plan responseDeltaWidth) ([
 			break
 		}
 		width := plan.width
-		if plan.tree != nil {
+		if plan.program != nil {
 			var ok bool
-			width, ok = responseRegexpWidthWith(plan.tree, utf8.UTFMax, func(sub *syntax.Regexp) (responseWindowWidth, bool) {
-				barriers := responseRepeatBarriers(sub)
-				if barriers == (asciiByteSet{}) {
-					return responseWindowWidth{}, false
+			width.fixed, ok = plan.program.eval(func(anchor responseDeltaRunAnchor, anchored bool) (int, bool) {
+				if anchor.barriers == (asciiByteSet{}) {
+					return 0, false
 				}
-				if anchor, ok := plan.anchors[sub]; ok {
-					return responseWindowWidth{fixed: v.longestAnchoredRun(text, anchor)}, true
+				var n int
+				if anchored {
+					n = v.longestAnchoredRun(text, anchor)
+				} else {
+					n = probe.longestRun(text, anchor.barriers)
 				}
-				return responseWindowWidth{fixed: probe.longestRun(text, barriers)}, true
+				return n, true
 			})
 			if !ok {
 				return nil, false
@@ -626,4 +687,82 @@ func alignResponseRegexpRange(text string, window regexpWindowRange) (regexpWind
 
 func responseMatchTouchesWindowEdge(loc []int, window regexpWindowRange, textLen int) bool {
 	return window.start != 0 && loc[0] == window.start || window.end != textLen && loc[1] == window.end
+}
+
+// deltaWidthExpr compiles the dynamic part of responseRegexpWidthWith.
+// A literal node holds the width of a whole constant subtree. A star
+// measures one unbounded repetition on the current text or local probe.
+// No input, run length or decision is shared between probes.
+type deltaWidthExpr struct {
+	children []deltaWidthExpr
+	op       syntax.Op
+	n        int
+	anchor   responseDeltaRunAnchor
+	anchored bool
+}
+
+func (p *responseDeltaWidth) compile(node *syntax.Regexp, fixed map[*syntax.Regexp]responseWindowWidth) *deltaWidthExpr {
+	if fixed, ok := fixed[node]; ok {
+		return &deltaWidthExpr{op: syntax.OpLiteral, n: fixed.fixed}
+	}
+	switch node.Op {
+	case syntax.OpCapture, syntax.OpQuest:
+		return p.compile(node.Sub[0], fixed)
+	case syntax.OpStar, syntax.OpPlus, syntax.OpRepeat:
+		if node.Op != syntax.OpRepeat || node.Max < 0 {
+			sub := node.Sub[0]
+			anchor, ok := p.anchors[sub]
+			if !ok {
+				anchor.barriers = responseRepeatBarriers(sub)
+			}
+			return &deltaWidthExpr{op: syntax.OpStar, anchor: anchor, anchored: ok}
+		}
+	case syntax.OpConcat, syntax.OpAlternate:
+	default:
+		return nil
+	}
+	exp := &deltaWidthExpr{op: node.Op, n: node.Max, children: make([]deltaWidthExpr, len(node.Sub))}
+	for i, sub := range node.Sub {
+		child := p.compile(sub, fixed)
+		if child == nil {
+			return nil
+		}
+		exp.children[i] = *child
+	}
+	return exp
+}
+
+func (e *deltaWidthExpr) eval(repeat func(responseDeltaRunAnchor, bool) (int, bool)) (int, bool) {
+	if e == nil {
+		return 0, false
+	}
+	switch e.op {
+	case syntax.OpLiteral:
+		return e.n, true
+	case syntax.OpStar:
+		return repeat(e.anchor, e.anchored)
+	case syntax.OpRepeat:
+		n, ok := e.children[0].eval(repeat)
+		if !ok || e.n > 0 && n > responseWindowMaxWidth/e.n {
+			return 0, false
+		}
+		return n * e.n, true
+	case syntax.OpConcat, syntax.OpAlternate:
+	// Evaluate the children below.
+	default:
+		return 0, false
+	}
+	n := 0
+	for i := range e.children {
+		part, ok := e.children[i].eval(repeat)
+		if !ok {
+			return 0, false
+		}
+		if e.op == syntax.OpConcat {
+			n += part
+		} else {
+			n = max(n, part)
+		}
+	}
+	return n, n <= responseWindowMaxWidth
 }

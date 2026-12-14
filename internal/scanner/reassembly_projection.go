@@ -29,20 +29,27 @@ func assembledFingerprint(text string) (out [5]assembledProjection) {
 	for i := range out {
 		out[i].hash = 14695981039346656037
 	}
-	for at := range len(text) {
-		b := text[at]
-		if decoderAlphabetClasses[b] == 0 {
+	// Keep independent accumulators for the five RFC alphabets so their
+	// hash updates can overlap. The symbol order within each lane is unchanged.
+	for i := range len(text) {
+		x := text[i]
+		if decoderAlphabetClasses[x] == 0 {
 			continue
 		}
-		for i := range reassemblyCodecs {
-			v := reassemblyCodecs[i].values[b]
-			if v >= 0 {
-				out[i].hash = (out[i].hash ^ uint64(v)) * 1099511628211
-				out[i].symbols++
-			}
-		}
+		out[0].add(reassemblyCodecs[0].values[x])
+		out[1].add(reassemblyCodecs[1].values[x])
+		out[2].add(reassemblyCodecs[2].values[x])
+		out[3].add(reassemblyCodecs[3].values[x])
+		out[4].add(reassemblyCodecs[4].values[x])
 	}
 	return out
+}
+
+func (p *assembledProjection) add(v int16) {
+	if v >= 0 {
+		p.hash = (p.hash ^ uint64(v)) * 1099511628211
+		p.symbols++
+	}
 }
 
 // assembledProjectionDigest is the SHA-256 of text's symbol values in one
@@ -73,9 +80,20 @@ func assembledProjectionDigest(text string, codec int) [sha256.Size]byte {
 }
 
 func assembledSameProjection(a, b string, codec int) bool {
+	if a == b {
+		return true
+	}
 	alphabet := &reassemblyCodecs[codec]
 	i, j := 0, 0
 	for {
+		for i+8 <= len(a) && j+8 <= len(b) && a[i:i+8] == b[j:j+8] {
+			i += 8
+			j += 8
+		}
+		for i < len(a) && j < len(b) && a[i] == b[j] {
+			i++
+			j++
+		}
 		for i < len(a) && alphabet.values[a[i]] < 0 {
 			i++
 		}

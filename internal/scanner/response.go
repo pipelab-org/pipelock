@@ -521,7 +521,7 @@ func (s *Scanner) scanResponseWithSuppressMemo(ctx context.Context, content, sup
 		if memo != nil && len(result.SuppressedMatches)+len(result.ObservedCoreMatches) == 0 {
 			proof = memo.deltaProof
 		}
-		result = s.scanAdditionalInjectionViewsWithProof(ctx, content, suppressTarget, suppress, result, proof)
+		result = s.walkAdditionalInjectionViews(ctx, content, suppressTarget, suppress, result, injectionWalkOptions{outboundWorkLimit: outboundInjectionDecodeWorkBytes, rootProof: proof, event: memo.decodeEvent()})
 		s.setInjectionAssessment(&result, result.Assessment.Status != AssessmentNotAssessed)
 	}
 	if result.Clean || result.Failed() || (s.responseAction != config.ActionStrip && s.responseAction != config.ActionAsk) {
@@ -830,10 +830,10 @@ func (s *Scanner) scanResponseMatchesWithOptions(ctx context.Context, content, s
 		decodeContent = preStripContent
 	}
 	if len(matches) == 0 && memo.outboundError() == nil && !options.skipEncodedDecode && (options.forceEncodedDecode || hasEncodedRun(content) || hasTextEncoding(content) || hasQuotedPrintable(preStripContent) || normalize.ContainsTags(preStripContent)) {
-		decodedSet := s.matchDecodedResponseWithSuppressMode(decodeContent, filterSuppressed, !options.forceEncodedDecode)
+		decodedSet := s.decodeEventPass(decodeContent, filterSuppressed, !options.forceEncodedDecode, false, memo)
 		matches = filterSuppressed(decodedSet.matches)
 		if len(matches) == 0 && preStripContent != content && hasQuotedPrintable(preStripContent) {
-			decodedSet = s.matchDecodedResponseWithSuppressMode(preStripContent, filterSuppressed, !options.forceEncodedDecode)
+			decodedSet = s.decodeEventPass(preStripContent, filterSuppressed, !options.forceEncodedDecode, false, memo)
 			matches = filterSuppressed(decodedSet.matches)
 		}
 	}
@@ -1131,7 +1131,16 @@ func responsePatternCanMatch(p *compiledPattern, content string) bool {
 		return true
 	}
 	for _, literal := range p.requiredLiteralsAny {
+		// A colon is unchanged by ASCII folding. Check each aligned candidate in full.
+		at := strings.IndexByte(literal, ':')
 		for i := 0; i+len(literal) <= len(content); i++ {
+			if at >= 0 {
+				next := strings.IndexByte(content[i+at:], ':')
+				if next < 0 || next > len(content)-i-len(literal) {
+					break
+				}
+				i += next
+			}
 			if asciiEqualFold(content[i:i+len(literal)], literal) {
 				return true
 			}
@@ -1971,7 +1980,12 @@ func isPrintableResponseRune(r rune, size int) bool {
 // vowel-fold) against decoded content. Without this, encoded payloads carrying
 // vowel-substituted or zero-width-separated injection would bypass detection.
 func (s *Scanner) matchDecodedNormalized(decoded, decodedViewLabel string, suppress coreResponseSuppressor) responseMatchSet {
+	return s.matchDecodedNormalizedMemo(decoded, decodedViewLabel, suppress, nil)
+}
+
+func (s *Scanner) matchDecodedNormalizedMemo(decoded, decodedViewLabel string, suppress coreResponseSuppressor, memo *responseMatchMemo) responseMatchSet {
 	return s.matchDecodedResponseViews(decoded, decodedViewLabel, suppress, responseMatchingPasses{
+		memo:          memo,
 		primary:       responseMatchingPass{s.responsePreFilter, s.responsePatterns},
 		optionalSpace: responseMatchingPass{s.responseOptSpacePreFilter, s.responseOptSpacePatterns},
 		vowelFold:     responseMatchingPass{s.responseVowelFoldPreFilter, s.responseVowelFoldPatterns},
@@ -1984,10 +1998,14 @@ type responseMatchingPass struct {
 }
 
 type responseMatchingPasses struct {
+	memo                              *responseMatchMemo
 	primary, optionalSpace, vowelFold responseMatchingPass
 }
 
-func (p responseMatchingPass) match(content string, positions *matchingView) []ResponseMatch {
+func (p responseMatchingPass) match(content string, positions *matchingView, memo *responseMatchMemo) []ResponseMatch {
+	if memo != nil && len(content) >= responseMemoMinBytes {
+		return memo.matchPositioned(p.filter, p.patterns, content, positions, nil)
+	}
 	if positions == nil {
 		return matchPatternsPreFiltered(p.filter, p.patterns, content)
 	}
@@ -1998,33 +2016,33 @@ func (p responseMatchingPass) match(content string, positions *matchingView) []R
 // A decoded value starts a new coordinate space. Its side passes can share
 // search positions before the caller projects the findings to its carrier.
 func (s *Scanner) matchDecodedResponseViews(decoded, decodedViewLabel string, suppress coreResponseSuppressor, passes responseMatchingPasses) responseMatchSet {
-	normalized := normalize.ForMatching(decoded)
+	normalized := passes.memo.normalize(decoded, matchingPrimary)
 	var root *matchingView
 	if len(normalized) >= responseMemoMinBytes {
 		root = newMatchingView(normalized, s.responseMatchingLiterals)
 	}
-	if matches := filterCoreResponsePass(normalized, "", passes.primary.match(normalized, root), decodedViewLabel, suppress); len(matches) > 0 {
+	if matches := filterCoreResponsePass(normalized, "", passes.primary.match(normalized, root, passes.memo), decodedViewLabel, suppress); len(matches) > 0 {
 		return responseMatchSet{matches: matches, content: normalized}
 	}
-	if spaced, distinct := responseDecodeSpacedView(decoded, normalized); distinct {
-		if matches := filterCoreResponsePass(spaced, "", passes.primary.match(spaced, root.transformed(matchingSpaced, spaced)), spanViewLabel("invisible_spaced", decodedViewLabel), suppress); len(matches) > 0 {
+	if spaced := passes.memo.normalize(decoded, matchingSpaced); spaced != normalized {
+		if matches := filterCoreResponsePass(spaced, "", passes.primary.match(spaced, root.transformed(matchingSpaced, spaced), passes.memo), spanViewLabel("invisible_spaced", decodedViewLabel), suppress); len(matches) > 0 {
 			return responseMatchSet{matches: matches, content: spaced}
 		}
 	}
-	if leeted := normalize.Leetspeak(normalized); leeted != normalized {
-		if matches := filterCoreResponsePass(leeted, "", passes.primary.match(leeted, root.transformed(matchingLeet, leeted)), spanViewLabel("leetspeak", decodedViewLabel), suppress); len(matches) > 0 {
+	if leeted := passes.memo.normalize(normalized, matchingLeet); leeted != normalized {
+		if matches := filterCoreResponsePass(leeted, "", passes.primary.match(leeted, root.transformed(matchingLeet, leeted), passes.memo), spanViewLabel("leetspeak", decodedViewLabel), suppress); len(matches) > 0 {
 			return responseMatchSet{matches: matches, content: leeted}
 		}
 	}
 	if len(passes.optionalSpace.patterns) > 0 {
-		if matches := filterCoreResponsePass(normalized, "", passes.optionalSpace.match(normalized, root), decodedViewLabel, suppress); len(matches) > 0 {
+		if matches := filterCoreResponsePass(normalized, "", passes.optionalSpace.match(normalized, root, passes.memo), decodedViewLabel, suppress); len(matches) > 0 {
 			return responseMatchSet{matches: matches, content: normalized}
 		}
 	}
 	if len(passes.vowelFold.patterns) > 0 {
-		folded := normalize.FoldVowels(normalized)
+		folded := passes.memo.normalize(normalized, matchingVowel)
 		if folded != normalized {
-			if matches := filterCoreResponsePass(folded, normalized, passes.vowelFold.match(folded, root.transformed(matchingVowel, folded)), vowelFoldViewLabel(decodedViewLabel), suppress); len(matches) > 0 {
+			if matches := filterCoreResponsePass(folded, normalized, passes.vowelFold.match(folded, root.transformed(matchingVowel, folded), passes.memo), vowelFoldViewLabel(decodedViewLabel), suppress); len(matches) > 0 {
 				return responseMatchSet{matches: matches, content: folded}
 			}
 		}

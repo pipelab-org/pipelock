@@ -3,7 +3,10 @@
 
 package scanner
 
-import "math"
+import (
+	"math"
+	"math/bits"
+)
 
 // literalAutomaton is an Aho-Corasick machine over a caller-supplied alphabet.
 // Encoded reassembly walks a projected alphabet; matching views walk bytes.
@@ -11,6 +14,8 @@ type literalAutomaton[T comparable] struct {
 	next     []uint32
 	out      [][]T
 	width    int
+	shift    uint8
+	pow2     bool
 	building []literalBuildNode[T]
 	edges    []literalBuildEdge
 }
@@ -63,6 +68,11 @@ func (a *literalAutomaton[T]) add(value string, alphabet *[256]int16, output T) 
 	a.building[state].out = append(a.building[state].out, output)
 }
 
+const (
+	literalAutomatonOutBit    uint32 = 1 << 31
+	literalAutomatonStateMask uint32 = literalAutomatonOutBit - 1
+)
+
 func (a *literalAutomaton[T]) build() {
 	// Compile the sparse trie into a dense transition table once.
 	a.next = make([]uint32, len(a.building)*a.width)
@@ -98,8 +108,20 @@ func (a *literalAutomaton[T]) build() {
 			queue = append(queue, next)
 		}
 	}
+	for i, target := range a.next {
+		if len(a.out[target]) > 0 {
+			a.next[i] = target | literalAutomatonOutBit
+		}
+	}
+	if a.width > 0 && a.width&(a.width-1) == 0 {
+		a.pow2 = true
+		a.shift = uint8(bits.TrailingZeros(uint(a.width)) & 63)
+	}
 }
 
 func (a *literalAutomaton[T]) step(state uint32, symbol int16) uint32 {
-	return a.next[int(state)*a.width+int(symbol)]
+	if a.pow2 {
+		return a.next[int(state&literalAutomatonStateMask)<<a.shift+int(symbol)]
+	}
+	return a.next[int(state&literalAutomatonStateMask)*a.width+int(symbol)]
 }

@@ -6,6 +6,7 @@ package mcp
 import (
 	"context"
 
+	"github.com/luckyPipewrench/pipelock/internal/normalize"
 	"github.com/luckyPipewrench/pipelock/internal/scanner"
 )
 
@@ -30,6 +31,7 @@ func withSSEViewStats(ctx context.Context, stats *sseViewStats) context.Context 
 // Findings, partial scans and warnings run again to preserve their hooks and
 // evidence.
 type sseScanOnce struct {
+	work  scanner.ResponseEvent
 	ctx   context.Context
 	sc    *scanner.Scanner
 	opts  GenericSSEScanOptions
@@ -56,6 +58,33 @@ func (o *sseScanOnce) noteDLP(text string, reused bool) {
 	if o.stats != nil && o.stats.onDLP != nil {
 		o.stats.onDLP(text, reused)
 	}
+}
+
+// joinText reuses only the input bytes. textDLP still checks context, card
+// view and scan type before deciding whether it can reuse any result.
+func (o *sseScanOnce) joinText(tail, value string) string {
+	for i := range o.dlp {
+		text := o.dlp[i].text
+		if len(text) == len(tail)+len(value) && text[:len(tail)] == tail && text[len(tail):] == value {
+			return text
+		}
+	}
+	return tail + value
+}
+
+// A clean fixed window cannot stand in for the long scan's card pass.
+// Both passes in the long scan spend the same reassembly allowance.
+func (o *sseScanOnce) rollingDLP(tail, value, card string) (scanner.TextDLPResult, []scanner.TextDLPMatch) {
+	joined := o.joinText(tail, value)
+	result, dropped := o.textDLP(joined, card, false)
+	if raw := normalize.FixedWindowSuffix(tail, rollingTailSize); raw != "" && result.Err() == nil {
+		// The card view is already bounded separately and stays the same
+		// for the long text and the original raw window.
+		next, nextDropped := o.textDLP(joined[len(tail)-len(raw):], card, false)
+		result = mergeInputDLP(result, next)
+		dropped = appendUniqueA2ADLPFindings(dropped, nextDropped)
+	}
+	return result, dropped
 }
 
 func (o *sseScanOnce) textDLP(text, card string, typed bool) (scanner.TextDLPResult, []scanner.TextDLPMatch) {
@@ -89,6 +118,10 @@ func (o *sseScanOnce) textDLP(text, card string, typed bool) (scanner.TextDLPRes
 }
 
 func (o *sseScanOnce) response(text string) scanner.ResponseScanResult {
+	return o.rollingResponse(text, nil)
+}
+
+func (o *sseScanOnce) rollingResponse(text string, rolling *scanner.RollingResponse) scanner.ResponseScanResult {
 	if o.ctx.Err() == nil {
 		for i := range o.inj {
 			if seen := &o.inj[i]; seen.text == text {
@@ -102,7 +135,12 @@ func (o *sseScanOnce) response(text string) scanner.ResponseScanResult {
 	if o.stats != nil && o.stats.onInj != nil {
 		o.stats.onInj(text, false)
 	}
-	result := o.sc.ScanResponseWithSuppress(o.ctx, text, o.opts.Target, o.opts.Suppress)
+	var result scanner.ResponseScanResult
+	if rolling == nil {
+		result = o.sc.ScanResponseWithSuppress(o.ctx, text, o.opts.Target, o.opts.Suppress)
+	} else {
+		result = rolling.ScanEvent(o.ctx, o.sc, text, o.opts.Target, o.opts.Suppress, &o.work)
+	}
 	if o.reuse && reusableSSEInjection(result) {
 		result.Matches = result.Matches[:0:0]
 		result.WarnedMatches = result.WarnedMatches[:0:0]

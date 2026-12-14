@@ -230,6 +230,41 @@ func isDecimalCodeSeparator(r rune) bool {
 // utf8.MaxRune, which float64 represents exactly. An integer parse first would
 // only repeat the rejected-field work and allocate an extra parsing error.
 func parseDecimalCharacterCode(field string) (rune, bool) {
+	if len(field) == 0 {
+		return 0, false
+	}
+	// Fast path for pure ASCII non-negative integers and immediate rejection of
+	// tokens that cannot start a finite float64 (e.g., separator-fused 'e'/'E').
+	first := field[0]
+	if (first < '0' || first > '9') && first != '+' && first != '-' && first != '.' {
+		return 0, false
+	}
+	allDigits := true
+	for i := range len(field) {
+		b := field[i]
+		if b >= '0' && b <= '9' {
+			continue
+		}
+		allDigits = false
+		if b != '.' && b != 'e' && b != 'E' && b != '+' && b != '-' &&
+			b != '_' && b != 'x' && b != 'X' && b != 'p' && b != 'P' &&
+			(b < 'a' || b > 'f') && (b < 'A' || b > 'F') {
+			return 0, false
+		}
+	}
+	if allDigits {
+		var code int64
+		for i := range len(field) {
+			code = code*10 + int64(field[i]-'0')
+			if code > utf8.MaxRune {
+				return 0, false
+			}
+		}
+		return validDecimalCharacterCode(code)
+	}
+	if len(field) == 1 {
+		return 0, false
+	}
 	value, err := strconv.ParseFloat(field, 64)
 	if err != nil || math.IsNaN(value) || math.IsInf(value, 0) || math.Trunc(value) != value {
 		return 0, false

@@ -4,6 +4,8 @@
 package scanner
 
 import (
+	"encoding/binary"
+	"math/bits"
 	"regexp"
 	"regexp/syntax"
 )
@@ -100,11 +102,26 @@ func hasMinimumASCIIDigits[T ~string | ~[]byte](text T, minimum uint8) bool {
 	if minimum == 0 {
 		return true
 	}
-	var digits uint8
+	// Compare eight bytes at a time. Clearing each high bit before adding
+	// keeps carries inside the byte. Restore the ASCII constraint from the
+	// original word, and count only lanes in ['0', '9'].
+	digits := 0
+	for len(text) >= 8 {
+		word := binary.LittleEndian.Uint64([]byte(text[:8]))
+		low := word &^ shapeHigh
+		geZero := low + (128-'0')*shapeOnes
+		gtNine := low + (127-'9')*shapeOnes
+		digits += bits.OnesCount64(geZero &^ gtNine &^ word & shapeHigh)
+		if digits >= int(minimum) {
+			return true
+		}
+		text = text[8:]
+	}
+
 	for i := 0; i < len(text); i++ {
 		if text[i] >= '0' && text[i] <= '9' {
 			digits++
-			if digits == minimum {
+			if digits == int(minimum) {
 				return true
 			}
 		}

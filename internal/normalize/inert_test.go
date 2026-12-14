@@ -12,6 +12,16 @@ import (
 	"unicode/utf8"
 )
 
+func TestExtendedInertBenignJapaneseParity(t *testing.T) {
+	for _, text := range []string{
+		"朝の公園に小さな花が咲いた。",
+		"夕方のカフェ。 Café は川のそばにある。",
+		"港の景色。 ひらがな、カタカナ、漢字。",
+	} {
+		inertParityCheck(t, strings.Repeat(text+" ", 220))
+	}
+}
+
 // inertParityCheck compares both fast-pathed pipelines with their full
 // reference pipelines on one input.
 func inertParityCheck(t *testing.T, input string) {
@@ -258,5 +268,17 @@ func (r *testBytes) IntN(n int) int {
 func (r *testBytes) fill(b []byte) {
 	for i := range b {
 		b[i] = byte(r.next() & 0xff)
+	}
+}
+
+func TestSpacedInputUnchangedParity(t *testing.T) {
+	for _, text := range []string{"朝日 川辺 山道 公園 青空 白雲 湖畔 木漏れ日 草原 静かな 水面 小雨 海岸 花壇 野原 夕暮れ", "blue sky and green fields", "Café au lait", "昼の公園。\nA day outside", "最初のページ　次のページ"} {
+		input := strings.Repeat(text+" ", 150)
+		if SpacedInputUnchanged(input) && ForMatching(input) != ForMatchingSpaced(input) {
+			t.Fatal("spaced result changed")
+		}
+	}
+	if !SpacedInputUnchanged("公園 garden 朝日") || SpacedInputUnchanged("morning\nlake") || SpacedInputUnchanged("公園　朝日") {
+		t.Fatal("unexpected eligibility")
 	}
 }

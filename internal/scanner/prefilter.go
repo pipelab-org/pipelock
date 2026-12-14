@@ -438,16 +438,48 @@ type dlpLoweredBytes struct {
 	pairs         bytePairFilter
 }
 
+// Unchanged BMP scalars can reuse their original UTF-8 bytes. Derive
+// the exceptions from the same case mapping used by strings.ToLower.
+var lowercaseChanges = func() [1024]uint64 {
+	var bits [1024]uint64
+	for r := rune(0); r <= 0xffff; r++ {
+		if unicode.ToLower(r) != r {
+			bits[r/64] |= 1 << (r % 64)
+		}
+	}
+	return bits
+}()
+
 func (l *dlpLoweredBytes) add(text string) {
+	if len(text) == 0 {
+		return
+	}
 	var prev byte
 	first := true
-	for i := 0; i < len(text); {
+	emit := func(b byte) {
+		l.present[b>>6] |= uint64(1) << (b & 63)
+		if !first {
+			idx := bytePairIndex(prev, b)
+			l.pairs[idx>>6] |= 1 << (idx & 63)
+		}
+		prev, first = b, false
+	}
+	i := 0
+	if c := text[0]; c < utf8.RuneSelf {
+		if 'A' <= c && c <= 'Z' {
+			c += 'a' - 'A'
+		}
+		l.present[c>>6] |= uint64(1) << (c & 63)
+		prev, first = c, false
+		i = 1
+	}
+	for i < len(text) {
 		c := text[i]
 		if c < utf8.RuneSelf {
 			if 'A' <= c && c <= 'Z' {
 				c += 'a' - 'A'
 			}
-			l.present[c/64] |= uint64(1) << (c % 64)
+			l.present[c>>6] |= uint64(1) << (c & 63)
 			if !first {
 				idx := bytePairIndex(prev, c)
 				l.pairs[idx>>6] |= 1 << (idx & 63)
@@ -456,24 +488,31 @@ func (l *dlpLoweredBytes) add(text string) {
 			i++
 			continue
 		}
+		if c < 0xc2 || c >= 0xf5 {
+			// Invalid UTF-8 byte maps to U+FFFD (0xef 0xbf 0xbd).
+			emit(0xef)
+			emit(0xbf)
+			emit(0xbd)
+			i++
+			continue
+		}
 		// strings.ToLower maps each rune with unicode.ToLower and writes a
 		// malformed byte as U+FFFD; DecodeRuneInString yields that rune.
 		r, size := utf8.DecodeRuneInString(text[i:])
-		var buf [utf8.UTFMax]byte
-		var lowered []byte
 		if r == utf8.RuneError && size == 1 {
-			// unicode.ToLower(U+FFFD) is U+FFFD; skip the lookup.
-			lowered = append(buf[:0], "\uFFFD"...)
-		} else {
-			lowered = buf[:utf8.EncodeRune(buf[:], unicode.ToLower(r))]
-		}
-		for _, b := range lowered {
-			l.present[b/64] |= uint64(1) << (b % 64)
-			if !first {
-				idx := bytePairIndex(prev, b)
-				l.pairs[idx>>6] |= 1 << (idx & 63)
+			emit(0xef)
+			emit(0xbf)
+			emit(0xbd)
+		} else if r <= 0xffff && lowercaseChanges[r/64]&(1<<(r%64)) == 0 {
+			for k := i; k < i+size; k++ {
+				emit(text[k])
 			}
-			prev, first = b, false
+		} else {
+			var buf [utf8.UTFMax]byte
+			n := utf8.EncodeRune(buf[:], unicode.ToLower(r))
+			for k := range n {
+				emit(buf[k])
+			}
 		}
 		i += size
 	}
@@ -528,6 +567,20 @@ func (pf *dlpPreFilter) positionedCandidates(view *matchingView) ([]int, bool) {
 	return pf.mergeAlwaysRun(hits), true
 }
 
+// loweredSummary shares only the byte sets between serial detectors on
+// the same matching view. Return a value so matcher scratch stays local.
+func (v *matchingView) loweredSummary(text string) dlpLoweredBytes {
+	if v != nil && v.text == text && v.lowered != nil {
+		return *v.lowered
+	}
+	var summary dlpLoweredBytes
+	summary.add(text)
+	if v != nil && v.text == text {
+		v.lowered = &summary
+	}
+	return summary
+}
+
 func (pf *dlpPreFilter) patternsToCheckInView(text string, view *matchingView) []int {
 	if !pf.admitsLength(text) {
 		return nil
@@ -535,7 +588,11 @@ func (pf *dlpPreFilter) patternsToCheckInView(text string, view *matchingView) [
 	if hits, ok := pf.positionedCandidates(view); ok {
 		return hits
 	}
-	return pf.mergeAlwaysRun(pf.candidates(text))
+	if view == nil || len(pf.prefixes) == 0 {
+		return pf.mergeAlwaysRun(pf.candidates(text))
+	}
+	summary := view.loweredSummary(text)
+	return pf.mergeAlwaysRun(pf.candidatesWith(text, &summary))
 }
 
 func (pf *dlpPreFilter) patternsToCheck(text string) []int {
@@ -601,7 +658,9 @@ func patternMinimumRunes(p *compiledPattern) int {
 }
 
 func (pf *dlpPreFilter) admitsLength(text string) bool {
-	return pf.minimumRunes <= 0 || utf8.RuneCountInString(text) >= pf.minimumRunes
+	// Even the widest valid rune consumes at most UTFMax bytes. A malformed
+	// byte counts as one rune. Only an inconclusive bound needs a full count.
+	return pf.minimumRunes <= len(text)/utf8.UTFMax || utf8.RuneCountInString(text) >= pf.minimumRunes
 }
 
 // ForDLP leaves ASCII unchanged or deletes controls, and repairs each malformed

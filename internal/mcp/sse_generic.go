@@ -161,19 +161,23 @@ func ScanGenericSSEStreamWithOptions(
 	}
 
 	reader := transport.NewSSEReader(body)
+	tails := newSSETailState()
+	rollingDLP, payloadDLP := tails.tail(), tails.tail()
+	// The card views are padded by the same bytes as the text they mirror.
+	rollingCards, payloadCards := tails.tail(), tails.tail()
 	var tail string
 	var cardTail string
-	var injectionTail sseInjectionTail
+	injectionTail := newSSEInjectionTail(tails)
 	var payloadTail string
 	var cardPayloadTail string
 	var numberTail string
 	var numberCardTail string
-	var payloadInjectionTail sseInjectionTail
+	payloadInjectionTail := newSSEInjectionTail(tails)
 	// JSON providers stream deltas whose text the client reassembles per
 	// field; the raw tails above cannot see across the JSON envelope that
 	// sits between two halves. These keep each field's own recent content.
-	fieldTail := extract.NewFieldTails("")
-	fieldInjectionTail := extract.NewFieldTails("")
+	fieldTail := tails.fieldTails()
+	fieldInjectionTail := tails.fieldTails()
 	// Stream-scoped on purpose. injectionTail carries bytes from one event into
 	// the next event's scan, so a finding in event N is presented again by
 	// event N+1's rolling scan. A per-event recorder starts with an empty seen
@@ -184,6 +188,7 @@ func ScanGenericSSEStreamWithOptions(
 	var warnedFinding error
 	var reportedWarnings map[string]struct{}
 	onFinding := func(err error) {
+		err = tails.mark(err, ErrSSEStreamFinding)
 		// Independent retained views can report the same rule on one event. Keep
 		// scanning every view, but deliver that identical warning only once.
 		key := err.Error()
@@ -196,7 +201,15 @@ func ScanGenericSSEStreamWithOptions(
 			opts.OnFinding(err)
 		}
 	}
+	// Pure immutable exact-key decodes, normalizations, short decoded matches,
+	// and seed-clean segment proofs are shared across consecutive events of
+	// this stream under a tight memory bound; large rolling-window entries are
+	// pruned before each new event. Every scan still owns its own decodingMemo,
+	// allowance, and incomplete accounting.
+	eventCtx, nextEventShared, releaseStream := scanner.WithStreamSharedDecodes(ctx)
+	defer releaseStream()
 	for {
+		nextEventShared()
 		warnedFinding = nil
 		reportedWarnings = make(map[string]struct{})
 		select {
@@ -226,6 +239,15 @@ func ScanGenericSSEStreamWithOptions(
 				continue
 			}
 			return findingErr
+		}
+		// Budget loss follows the stream's existing finding action: block
+		// closes like any incomplete inspection, warn and exempt forward.
+		budgetBlock := !opts.ResponseScanExempt && cfg.Action != config.ActionWarn
+		if loss := tails.observe(ErrSSEStreamFinding, budgetBlock, fieldTail, fieldInjectionTail); loss != nil {
+			if budgetBlock {
+				return loss
+			}
+			onFinding(loss)
 		}
 
 		droppedDLP := newSSEDLPDropRecorder(opts)
@@ -275,7 +297,7 @@ func ScanGenericSSEStreamWithOptions(
 		skipTailDLP := false
 		// Fixed event views can be identical. Only complete, finding-free
 		// results are reused; findings still run every warning hook.
-		once := newSSEScanOnce(ctx, sc, opts, viewStats)
+		once := newSSEScanOnce(eventCtx, sc, opts, viewStats)
 		// Metadata can make every view distinct. Avoid retaining results when
 		// the common rolling/payload duplicate is absent; all scans still run.
 		once.reuse = rollingText == payloadText && cardRollingText == cardPayloadText
@@ -336,21 +358,36 @@ func ScanGenericSSEStreamWithOptions(
 		var crossInjectionMatches []scanner.ResponseMatch
 		resetInjectionTail := false
 		if !skipTailInjection {
-			views := injectionTail.views(rollingInjectionText)
-			if idDataInjectionText != "" {
-				views = append(views, injectionTail.views(idDataInjectionText)...)
-			}
-			views = append(views, payloadInjectionTail.views(payloadText)...)
-			for _, view := range views {
-				result := once.response(view)
-				observedCore.record(result)
-				if result.Failed() {
-					return fmt.Errorf("%w: response scan incomplete: %s", ErrSSEStreamScanError, result.ScanError)
-				}
-				if result.Clean {
+			inputs := []struct {
+				tail *sseInjectionTail
+				text string
+			}{{&injectionTail, rollingInjectionText}, {&injectionTail, idDataInjectionText}, {&payloadInjectionTail, payloadText}}
+			var firstViews []string
+			for i, input := range inputs {
+				if i == 1 && input.text == "" {
 					continue
 				}
-				crossInjectionMatches = appendUniqueResponseViewMatches(crossInjectionMatches, result.Matches)
+				// Equal inputs can share joined strings, but each tail still
+				// runs its own response checks and records its own observations.
+				var views []string
+				if i != 0 && input.text == inputs[0].text && input.tail.spaced.String() == inputs[0].tail.spaced.String() && input.tail.adjacent.String() == inputs[0].tail.adjacent.String() {
+					views = firstViews
+				} else {
+					views = input.tail.views(input.text)
+					if i == 0 {
+						firstViews = views
+					}
+				}
+				for i, view := range views {
+					result := once.rollingResponse(view, &input.tail.scan[i])
+					observedCore.record(result)
+					if result.Failed() {
+						return fmt.Errorf("%w: response scan incomplete: %s", ErrSSEStreamScanError, result.ScanError)
+					}
+					if !result.Clean {
+						crossInjectionMatches = appendUniqueResponseViewMatches(crossInjectionMatches, result.Matches)
+					}
+				}
 			}
 		}
 
@@ -380,7 +417,6 @@ func ScanGenericSSEStreamWithOptions(
 
 		resetDLPTail := false
 		if !skipTailDLP && tail != "" {
-			combined := tail + rollingText
 			// Only suppression bookkeeping reads this scan, so skip it when
 			// nothing can be dropped or recorded, and keep it out of warn
 			// telemetry for content an earlier event already reported.
@@ -391,14 +427,14 @@ func ScanGenericSSEStreamWithOptions(
 				}
 				droppedDLP.markSeen(priorTailDrops)
 			}
-			tailDLPResult, droppedMatches := once.textDLP(combined, cardTail+cardRollingText, false)
+			tailDLPResult, droppedMatches := once.rollingDLP(tail, rollingText, cardTail+cardRollingText)
 			if err := checkSSEDLPContext(ctx); err != nil {
 				return err
 			}
 			droppedDLP.record(droppedMatches)
 			if (tailDLPResult.Clean || scanner.OnlyInformational(tailDLPResult.Findings())) && idDataText != "" {
 				var next scanner.TextDLPResult
-				next, droppedMatches = once.textDLP(tail+idDataText, cardTail+cardIDDataText, false)
+				next, droppedMatches = once.rollingDLP(tail, idDataText, cardTail+cardIDDataText)
 				tailDLPResult = mergeInputDLP(tailDLPResult, next)
 				if err := checkSSEDLPContext(ctx); err != nil {
 					return err
@@ -424,7 +460,7 @@ func ScanGenericSSEStreamWithOptions(
 		}
 		resetPayloadTail := false
 		if !skipTailDLP && payloadTail != "" {
-			result, droppedMatches := once.textDLP(payloadTail+payloadText, cardPayloadTail+cardPayloadText, false)
+			result, droppedMatches := once.rollingDLP(payloadTail, payloadText, cardPayloadTail+cardPayloadText)
 			if err := checkSSEDLPContext(ctx); err != nil {
 				return err
 			}
@@ -480,7 +516,7 @@ func ScanGenericSSEStreamWithOptions(
 		{
 			var warnings []scanner.TextDLPMatch
 			for _, view := range fieldTail.Views(frame) {
-				result, droppedMatches := keepUnsuppressedDLP(sc.ScanTextForDLP(ctx, view.Joined), opts.Target, opts.Suppress)
+				result, droppedMatches := keepUnsuppressedDLP(sc.ScanTextForDLP(eventCtx, view.Joined), opts.Target, opts.Suppress)
 				if err := checkSSEDLPContext(ctx); err != nil {
 					return err
 				}
@@ -534,10 +570,10 @@ func ScanGenericSSEStreamWithOptions(
 			if boundary := strings.LastIndexByte(cardPayloadText, ' '); boundary >= 0 {
 				cardPayloadText = cardPayloadText[boundary+1:]
 			}
-			tail = advanceSSERollingTail("", []byte(rollingText), true, "")
-			cardTail = advanceSSERollingTail("", []byte(cardRollingText), true, "")
-			payloadTail = advanceSSERollingTail("", []byte(payloadText), true, "")
-			cardPayloadTail = advanceSSERollingTail("", []byte(cardPayloadText), true, "")
+			tails.retain(&rollingDLP, rollingText, "", true)
+			tails.retain(&rollingCards, cardRollingText, "", true)
+			tails.retain(&payloadDLP, payloadText, "", true)
+			tails.retain(&payloadCards, cardPayloadText, "", true)
 		} else {
 			if resetDLPTail {
 				// The prior tail held the prefix that just fired, and the reset
@@ -552,11 +588,13 @@ func ScanGenericSSEStreamWithOptions(
 					payloadText = payloadText[boundary+1:]
 				}
 			}
-			tail = advanceSSERollingTail(tail, []byte(rollingText), resetDLPTail, "")
-			cardTail = advanceSSERollingTail(cardTail, []byte(cardRollingText), false, "")
-			payloadTail = advanceSSERollingTail(payloadTail, []byte(payloadText), resetPayloadTail, "")
-			cardPayloadTail = advanceSSERollingTail(cardPayloadTail, []byte(cardPayloadText), false, "")
+			tails.retain(&rollingDLP, rollingText, "", resetDLPTail)
+			tails.retain(&rollingCards, cardRollingText, "", false)
+			tails.retain(&payloadDLP, payloadText, "", resetPayloadTail)
+			tails.retain(&payloadCards, cardPayloadText, "", false)
 		}
+		tail, payloadTail = rollingDLP.String(), payloadDLP.String()
+		cardTail, cardPayloadTail = rollingCards.String(), payloadCards.String()
 		if clearDLPTailAfterCurrent || resetDLPTail {
 			// A fragment with no whitespace boundary can still hold the whole
 			// credential that was just reported. Carrying it forward makes the
@@ -572,8 +610,20 @@ func ScanGenericSSEStreamWithOptions(
 			if payloadTail, err = dropSelfMatchingSSETail(ctx, sc, payloadTail, opts); err != nil {
 				return err
 			}
+			if tail != rollingDLP.String() {
+				tails.retain(&rollingDLP, tail, "", true)
+			}
+			if payloadTail != payloadDLP.String() {
+				tails.retain(&payloadDLP, payloadTail, "", true)
+			}
 			if cardPayloadTail, err = dropSelfMatchingSSETail(ctx, sc, cardPayloadTail, opts); err != nil {
 				return err
+			}
+			if cardTail != rollingCards.String() {
+				tails.retain(&rollingCards, cardTail, "", true)
+			}
+			if cardPayloadTail != payloadCards.String() {
+				tails.retain(&payloadCards, cardPayloadTail, "", true)
 			}
 		}
 		if clearInjectionTailAfterCurrent {
@@ -583,14 +633,17 @@ func ScanGenericSSEStreamWithOptions(
 					return err
 				}
 				if i == 0 {
-					injectionTail = sseInjectionTail{spaced: next, adjacent: next}
+					injectionTail.advance([]byte(next), true)
 				} else {
-					payloadInjectionTail = sseInjectionTail{spaced: next, adjacent: next}
+					payloadInjectionTail.advance([]byte(next), true)
 				}
 			}
 		} else {
 			injectionTail.advance([]byte(rollingInjectionText), resetInjectionTail)
 			payloadInjectionTail.advance(event, resetInjectionTail)
+		}
+		if marker := tails.marker(ErrSSEStreamFinding); marker != nil {
+			warnedFinding = errors.Join(warnedFinding, marker)
 		}
 		if err := opts.deliverWarnedEvent(warnedFinding, func() (bool, error) {
 			if err := writeSSEEvent(w, event, reader.LastEventID(), reader.LastEventType(), reader.LastRetry()); err != nil {
@@ -976,25 +1029,35 @@ func sseIDDataEventText(canonical, separator string) string {
 // sseInjectionTail retains both application interpretations of event boundaries.
 // Each view uses the same bounded rolling tail as the other SSE scanners.
 type sseInjectionTail struct {
-	spaced   string
-	adjacent string
+	state    *sseTailState
+	spaced   normalize.StreamTail
+	adjacent normalize.StreamTail
+	scan     [4]scanner.RollingResponse
 }
 
-func (t sseInjectionTail) views(current string) []string {
-	if t.spaced == "" && t.adjacent == "" {
+func newSSEInjectionTail(state *sseTailState) sseInjectionTail {
+	return sseInjectionTail{state: state, spaced: state.tail(), adjacent: state.tail()}
+}
+
+func (t *sseInjectionTail) views(current string) []string {
+	if t.spaced.Len() == 0 && t.adjacent.Len() == 0 {
 		return nil
 	}
-	spaced := t.spaced + " " + current
-	adjacent := t.adjacent + current
-	if spaced == adjacent {
-		return []string{spaced}
+	views := normalize.JoinedFixedWindows(t.spaced.String(), " ", current, rollingTailSize)
+	for _, adjacent := range normalize.JoinedFixedWindows(t.adjacent.String(), "", current, rollingTailSize) {
+		if !slices.Contains(views, adjacent) {
+			views = append(views, adjacent)
+		}
 	}
-	return []string{spaced, adjacent}
+	return views
 }
 
 func (t *sseInjectionTail) advance(current []byte, reset bool) {
-	t.spaced = advanceSSERollingTail(t.spaced, current, reset, " ")
-	t.adjacent = advanceSSERollingTail(t.adjacent, current, reset, "")
+	if t.state == nil {
+		*t = newSSEInjectionTail(newSSETailState())
+	}
+	t.state.retain(&t.spaced, string(current), " ", reset)
+	t.state.retain(&t.adjacent, string(current), "", reset)
 }
 
 func advanceSSERollingTail(tail string, event []byte, reset bool, separator string) string {

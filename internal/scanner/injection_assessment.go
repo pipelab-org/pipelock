@@ -15,11 +15,14 @@ import (
 // assessment: callers must preserve findings, failures and disabled coverage.
 //
 // The scanner itself uses this answer to decide whether text was assessed, so
-// an early "not blank" can grant credit and must be exact. Only ASCII letters
+// an early "not blank" can grant credit and must be exact. ASCII letters
 // and digits take the shortcut: matching normalization never removes them.
-// Other letters do not qualify (Hangul fillers are letters that it strips),
-// so any other text takes the full pass.
+// A leading non-space scalar proven inert by the matching pipeline also
+// survives. Unicode letter status alone is insufficient.
 func IsBlankInjectionView(content string) bool {
+	if normalize.StartsWithMatchingText(content) {
+		return false
+	}
 	for i := 0; i < len(content); i++ {
 		if c := content[i]; c >= '0' && c <= '9' || c >= 'A' && c <= 'Z' || c >= 'a' && c <= 'z' {
 			return false

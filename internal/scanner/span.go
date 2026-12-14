@@ -356,10 +356,14 @@ func (p *compiledPattern) matchSpanInJoinedView(text, source string, offsets []i
 }
 
 func (p *compiledPattern) matchSpanInPositionedJoin(text, source string, offsets []int, view *matchingView) (start, end int, ok bool) {
+	return p.matchSpanInPositionedJoinLazy(text, source, offsets, nil, view)
+}
+
+func (p *compiledPattern) matchSpanInPositionedJoinLazy(text, source string, offsets []int, ensureOffsets func() []int, view *matchingView) (start, end int, ok bool) {
 	if p.keywords != nil && p.keywordContext == nil {
 		pattern := *p
-		pattern.keywordContext = &keywordCandidateContext{logical: source, offsets: offsets}
-		return pattern.matchSpanInPositionedJoin(text, source, offsets, view)
+		pattern.keywordContext = &keywordCandidateContext{logical: source, offsets: offsets, ensureOffsets: ensureOffsets}
+		return pattern.matchSpanInPositionedJoinLazy(text, source, offsets, ensureOffsets, view)
 	}
 	if p.validateJoined == nil || p.withoutLeftBoundary != nil {
 		return p.matchSpanInPositionedView(text, source, view)
@@ -374,6 +378,9 @@ func (p *compiledPattern) matchSpanInPositionedJoin(text, source string, offsets
 		return 0, 0, false
 	}
 	return p.firstAcceptedPositionedSpan(text, func(start, end int) bool {
+		if offsets == nil && ensureOffsets != nil {
+			offsets = ensureOffsets()
+		}
 		return p.validateJoined(text, start, end, source, offsets)
 	}, view)
 }

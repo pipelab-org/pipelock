@@ -215,6 +215,7 @@ func (view *responsePreFilterView) prepareLegacy(content string) responseGatePai
 	// Only the byte sets belong to the view. Positions, search counts,
 	// density decisions and distance scratch are local to this pass.
 	var pairs responseGatePairs
+	pairs.delta = newResponseLiteralDelta(view.delta, content)
 	if positions := view.positions; positions != nil && positions.isASCII() {
 		pairs.positions = positions
 	}
