@@ -7,6 +7,7 @@ import (
 	"context"
 	"encoding/base64"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/luckyPipewrench/pipelock/internal/config"
@@ -209,4 +210,115 @@ func TestPromptInjectionDetectionEncodedBodyWarnings(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestPromptInjectionDetectionOffSkipsImageMetadataDecode(t *testing.T) {
+	chunks := []struct {
+		name      string
+		chunkType string
+		metadata  []byte
+	}{
+		{name: "zTXt", chunkType: "zTXt", metadata: []byte("Comment\x00\x00not-zlib")},
+		{name: "iTXt", chunkType: "iTXt", metadata: []byte("Comment\x00\x01\x00en\x00translated\x00not-zlib")},
+	}
+	for _, mode := range []string{config.ActionBlock, config.ActionWarn, config.ActionAllow} {
+		for _, tc := range chunks {
+			t.Run(mode+"/"+tc.name, func(t *testing.T) {
+				cfg := testConfig()
+				enabled := mode != config.ActionAllow
+				cfg.PromptInjectionDetection = &config.PromptInjectionDetection{Enabled: &enabled}
+				if mode == config.ActionWarn {
+					cfg.PromptInjectionDetection.Action = config.ActionWarn
+				}
+				sc := MustNew(cfg)
+				t.Cleanup(sc.Close)
+
+				body := pngWithMetadata(t, tc.chunkType, tc.metadata)
+				result := sc.ScanResponseBodyWithSuppress(t.Context(), body, "https://api.vendor.example/image.png", nil)
+				if mode == config.ActionAllow {
+					if !result.Clean || result.Failed() || result.Assessment.Status != AssessmentOff {
+						t.Fatalf("off mode failed closed on image metadata: %+v", result)
+					}
+					ctx, cancel := context.WithCancel(t.Context())
+					cancel()
+					if canceled := sc.ScanResponseBodyWithSuppress(ctx, body, "https://api.vendor.example/image.png", nil); canceled.Clean || !canceled.Failed() {
+						t.Fatalf("off mode hid context cancellation: %+v", canceled)
+					}
+					return
+				}
+				if result.Clean || !result.Failed() {
+					t.Fatalf("%s mode did not fail closed on invalid compressed metadata: %+v", mode, result)
+				}
+			})
+		}
+	}
+}
+
+func TestPromptInjectionDetectionOffPreservesStegoExposure(t *testing.T) {
+	cfg := testConfig()
+	disabled := false
+	cfg.PromptInjectionDetection = &config.PromptInjectionDetection{Enabled: &disabled}
+	sc := MustNew(cfg)
+	t.Cleanup(sc.Close)
+
+	const marks = 20
+	text := "a" + strings.Repeat("\u0301", marks)
+	for _, tc := range []struct {
+		name string
+		res  ResponseScanResult
+	}{
+		{"string", sc.ScanResponseWithSuppress(t.Context(), text, "https://api.vendor.example/text", nil)},
+		{"body_utf8", sc.ScanResponseBodyWithSuppress(t.Context(), []byte(text), "https://api.vendor.example/text", nil)},
+		{"body_invalid_utf8", sc.ScanResponseBodyWithSuppress(t.Context(), append([]byte{0xff}, []byte(text)...), "https://api.vendor.example/text", nil)},
+		{"body_utf16", sc.ScanResponseBodyWithSuppress(t.Context(), encodeUTF16ResponseBody(text, true, true), "https://api.vendor.example/text", nil)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if !tc.res.Clean || tc.res.Failed() || tc.res.Assessment.Status != AssessmentOff {
+				t.Fatalf("unexpected off verdict: %+v", tc.res)
+			}
+			if !tc.res.StegoDetected || tc.res.StegoDensity != marks {
+				t.Fatalf("stego exposure lost under off: detected=%v density=%d", tc.res.StegoDetected, tc.res.StegoDensity)
+			}
+		})
+	}
+}
+
+type cancelAfterNErrChecksContext struct {
+	context.Context
+	remaining int
+}
+
+func (c *cancelAfterNErrChecksContext) Err() error {
+	if c.remaining <= 0 {
+		return context.Canceled
+	}
+	c.remaining--
+	return nil
+}
+
+func TestPromptInjectionDetectionOffCancelsDuringDensityScanAndFailsClosedOnMalformedWideBody(t *testing.T) {
+	cfg := testConfig()
+	disabled := false
+	cfg.PromptInjectionDetection = &config.PromptInjectionDetection{Enabled: &disabled}
+	sc := MustNew(cfg)
+	t.Cleanup(sc.Close)
+
+	t.Run("mid-scan cancellation during large density pass", func(t *testing.T) {
+		// Entry check consumes 1 call; the periodic 4096-byte check inside
+		// zalgoDensityContext trips cancellation before the loop finishes.
+		ctx := &cancelAfterNErrChecksContext{Context: t.Context(), remaining: 1}
+		largeBody := []byte(strings.Repeat("a", 16384))
+		res := sc.ScanResponseBodyWithSuppress(ctx, largeBody, "https://api.vendor.example/large.txt", nil)
+		if res.Clean || !res.Failed() {
+			t.Fatalf("off mode did not fail closed on mid-scan cancellation: %+v", res)
+		}
+	})
+
+	t.Run("truncated UTF-32BE BOM fails closed", func(t *testing.T) {
+		truncatedUTF32BE := []byte{0x00, 0x00, 0xfe, 0xff, 0x00, 0x00, 'A'}
+		res := sc.ScanResponseBodyWithSuppress(t.Context(), truncatedUTF32BE, "https://api.vendor.example/wide.txt", nil)
+		if res.Clean || !res.Failed() {
+			t.Fatalf("off mode did not fail closed on truncated UTF-32BE body: %+v", res)
+		}
+	})
 }
