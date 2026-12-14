@@ -5,9 +5,14 @@ package proxy
 
 import (
 	"bytes"
+	"context"
 	"fmt"
+	"io"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/gobwas/ws"
 	"github.com/gobwas/ws/wsutil"
@@ -18,34 +23,141 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/scanner"
 )
 
-// TestWSProxy_ClientTailBudgetFailsClosed verifies that a connection whose
-// retained tails exceed the connection budget closes before forwarding the
-// next client text message, which could not be joined with its full window.
+// TestWSProxy_ClientTailBudgetFailsClosed isolates client-to-server tail-budget
+// enforcement (with no upstream relay) and verifies both text and control frames
+// fail closed with the client-direction budget-close reason.
 func TestWSProxy_ClientTailBudgetFailsClosed(t *testing.T) {
-	backendAddr, backendCleanup := wsEchoServer(t)
-	defer backendCleanup()
-	proxyAddr, proxyCleanup := setupWSProxy(t, nil)
-	defer proxyCleanup()
-	conn := dialWS(t, proxyAddr, backendAddr)
-	defer func() { _ = conn.Close() }()
+	newClientRelay := func(t *testing.T, input []byte) (*wsRelay, *receiptFrameConn, *receiptFrameConn, string) {
+		t.Helper()
+		cfg := config.Defaults()
+		cfg.ResponseScanning.Enabled = false
+		sc := scanner.MustNew(cfg)
+		t.Cleanup(sc.Close)
+		logDir := t.TempDir()
+		logPath := filepath.Join(logDir, "audit.jsonl")
+		logger, err := audit.New("json", "file", logPath, true, true)
+		if err != nil {
+			t.Fatalf("audit.New: %v", err)
+		}
+		t.Cleanup(func() { logger.Close() })
+		p := newTestProxyWithConfig(t, cfg)
+		p.logger = logger
+		client := &receiptFrameConn{input: bytes.NewReader(input)}
+		upstream := &receiptFrameConn{input: bytes.NewReader(nil)}
+		relay := &wsRelay{
+			proxy:        p,
+			cfg:          cfg,
+			scanner:      sc,
+			maxMsg:       1 << 20,
+			scanText:     true,
+			clientConn:   client,
+			upstreamConn: upstream,
+			targetURL:    "wss://api.vendor.example/chat",
+		}
+		return relay, client, upstream, logDir
+	}
 
-	const limit = 64
-	forwarded := 0
-	for ; forwarded < limit; forwarded++ {
-		msg := fmt.Sprintf(`{"note%d":"%s"}`, forwarded, strings.Repeat(" ", 60000))
-		if err := wsutil.WriteClientMessage(conn, ws.OpText, []byte(msg)); err != nil {
-			break
+	readAuditLog := func(t *testing.T, logDir string) string {
+		t.Helper()
+		f, err := os.OpenInRoot(logDir, "audit.jsonl")
+		if err != nil {
+			t.Fatalf("open audit log: %v", err)
 		}
-		if _, _, err := wsutil.ReadServerData(conn); err != nil {
-			requireWSClosed(t, err)
-			break
+		defer func() { _ = f.Close() }()
+		rawLog, err := io.ReadAll(f)
+		if err != nil {
+			t.Fatalf("read audit log: %v", err)
 		}
+		return string(rawLog)
 	}
-	// Each round retains the padded field in both directions, so the 2 MiB
-	// budget lasts well past the first messages and ends before the limit.
-	if forwarded < 8 || forwarded == limit {
-		t.Fatalf("connection closed after %d padded messages, want a tail budget close within %d", forwarded, limit)
+
+	lastCloseFrameText := func(t *testing.T, wire []byte) string {
+		t.Helper()
+		r := bytes.NewReader(wire)
+		for r.Len() > 0 {
+			frame, err := ws.ReadFrame(r)
+			if err != nil {
+				t.Fatalf("read upstream frame: %v", err)
+			}
+			frame = ws.UnmaskFrameInPlace(frame)
+			if frame.Header.OpCode == ws.OpClose {
+				if len(frame.Payload) < 2 {
+					return ""
+				}
+				return string(frame.Payload[2:])
+			}
+		}
+		t.Fatal("upstream received no close frame")
+		return ""
 	}
+
+	t.Run("text_messages", func(t *testing.T) {
+		const limit = 64
+		var wire bytes.Buffer
+		for i := range limit {
+			msg := fmt.Sprintf(`{"note%d":"%s"}`, i, strings.Repeat(" ", 60000))
+			if err := wsutil.WriteClientMessage(&wire, ws.OpText, []byte(msg)); err != nil {
+				t.Fatalf("write client frame %d: %v", i, err)
+			}
+		}
+		relay, client, upstream, logDir := newClientRelay(t, wire.Bytes())
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		_, textFrames, _, blocked := relay.clientToUpstream(ctx, cancel, 5*time.Second)
+		if !blocked {
+			t.Fatal("client relay did not block after exceeding tail budget")
+		}
+		if textFrames < 8 || textFrames >= limit {
+			t.Fatalf("forwarded %d text frames, want >= 8 and < %d before budget close", textFrames, limit)
+		}
+		if got := lastCloseFrameText(t, upstream.output.Bytes()); got != "cross-message inspection incomplete" {
+			t.Fatalf("upstream close = %q, want cross-message inspection incomplete", got)
+		}
+		if client.output.Len() == 0 {
+			t.Fatal("client received no close frame")
+		}
+		logText := readAuditLog(t, logDir)
+		if !strings.Contains(logText, audit.DirectionClientToServer) || !strings.Contains(logText, crossMessageTailBudgetReason) {
+			t.Fatalf("audit log missing client-direction budget-close reason: %s", logText)
+		}
+	})
+
+	t.Run("control_payload", func(t *testing.T) {
+		var wire bytes.Buffer
+		// One padded text frame pushes the pre-charged budget over its limit,
+		// then a non-empty Ping control frame must fail closed on tailLost.
+		padMsg := fmt.Sprintf(`{"note0":"%s"}`, strings.Repeat(" ", 8192))
+		if err := wsutil.WriteClientMessage(&wire, ws.OpText, []byte(padMsg)); err != nil {
+			t.Fatalf("write text frame: %v", err)
+		}
+		if err := wsutil.WriteClientMessage(&wire, ws.OpPing, []byte("ping-after-loss")); err != nil {
+			t.Fatalf("write ping frame: %v", err)
+		}
+		relay, client, upstream, logDir := newClientRelay(t, wire.Bytes())
+		budget := relay.crossMessageTailBudget()
+		if !budget.Adjust(budget.Limit() - 1024) {
+			t.Fatal("could not pre-charge tail budget")
+		}
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		_, textFrames, _, blocked := relay.clientToUpstream(ctx, cancel, 5*time.Second)
+		if !blocked {
+			t.Fatal("client control payload after tail budget loss was not blocked")
+		}
+		if textFrames != 1 {
+			t.Fatalf("processed %d text frames, want 1 before control payload close", textFrames)
+		}
+		if got := lastCloseFrameText(t, upstream.output.Bytes()); got != "cross-message inspection incomplete" {
+			t.Fatalf("upstream close = %q, want cross-message inspection incomplete", got)
+		}
+		if client.output.Len() == 0 {
+			t.Fatal("client received no close frame")
+		}
+		logText := readAuditLog(t, logDir)
+		if !strings.Contains(logText, audit.DirectionClientToServer) || !strings.Contains(logText, crossMessageTailBudgetReason) {
+			t.Fatalf("audit log missing client-direction budget-close reason for control frame: %s", logText)
+		}
+	})
 }
 
 // TestWSUpstreamTailBudgetMarksInspectionIncomplete verifies the server
@@ -86,6 +198,50 @@ func TestWSUpstreamTailBudgetMarksInspectionIncomplete(t *testing.T) {
 	if !state.enforce(t.Context(), relay, log, []byte(`{"note":"done"}`)) {
 		t.Fatal("earlier tail warning suppressed the elevated session's block")
 	}
+
+	// Tail loss on the raw extended tail must stay sticky across a subsequent
+	// small retention that fits in the remaining budget, so later escalation
+	// still fails closed even when field tails never lost history.
+	t.Run("extended_loss_stays_sticky", func(t *testing.T) {
+		rec2 := &interceptMockRecorder{}
+		relay2 := &wsRelay{
+			rec:          rec2,
+			cfg:          cfg,
+			scanner:      sc,
+			proxy:        &Proxy{metrics: metrics.New(), logger: log},
+			scanText:     true,
+			targetURL:    "https://api.vendor.example",
+			clientConn:   &receiptFrameConn{input: bytes.NewReader(nil)},
+			upstreamConn: &receiptFrameConn{input: bytes.NewReader(nil)},
+		}
+		budget := relay2.crossMessageTailBudget()
+		// Leave room for ~5 KB (enough for a small later message, not 60 KB).
+		if !budget.Adjust(budget.Limit() - 6000) {
+			t.Fatal("could not pre-charge budget")
+		}
+		state2 := newUpstreamCrossMessage(config.DefaultWebSocketCrossMessageFieldLimit)
+		// Plain non-JSON messages exercise state2.extended without touching field tails.
+		if state2.enforce(t.Context(), relay2, log, []byte("canarybegin"+strings.Repeat(" ", 4990))) {
+			t.Fatal("first message blocked in warn mode")
+		}
+		if state2.enforce(t.Context(), relay2, log, []byte(strings.Repeat(" ", 60000))) {
+			t.Fatal("budget-overflow message blocked in warn mode")
+		}
+		if !state2.lost || state2.fields.TailLost() != nil {
+			t.Fatalf("expected raw extended loss only: lost=%v fieldLost=%v", state2.lost, state2.fields.TailLost())
+		}
+		// A tiny message fits in the remaining budget and must NOT clear state2.lost.
+		if state2.enforce(t.Context(), relay2, log, []byte(" ")) {
+			t.Fatal("small follow-up message blocked in warn mode")
+		}
+		if !state2.lost {
+			t.Fatal("small subsequent retention cleared sticky tail loss")
+		}
+		rec2.level = 1
+		if !state2.enforce(t.Context(), relay2, log, []byte("canaryend")) {
+			t.Fatal("escalated session failed to block after sticky extended tail loss")
+		}
+	})
 }
 
 // TestWSUpstreamTailBudgetBlockClosesIncomplete verifies the server

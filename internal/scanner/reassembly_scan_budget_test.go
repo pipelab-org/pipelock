@@ -78,9 +78,13 @@ func TestReassemblyRepeatedCodecAdmission(t *testing.T) {
 	for _, remaining := range []int{cost, cost - 1} {
 		b := freshNestedBudget()
 		b.used = maxDecodeTotalBytes - remaining
-		for _, marker := range []string{first, second} {
-			assembledLayer(p, base64.StdEncoding.EncodeToString([]byte(marker)), b, 0)
+		assembledLayer(p, base64.StdEncoding.EncodeToString([]byte(first)), b, 0)
+		wantAfterFirst := maxDecodeTotalBytes - remaining + 2*len(first)
+		if b.used != wantAfterFirst || b.incomplete {
+			t.Errorf("allowance %d after first marker: used %d (want %d), incomplete %v",
+				remaining, b.used, wantAfterFirst, b.incomplete)
 		}
+		assembledLayer(p, base64.StdEncoding.EncodeToString([]byte(second)), b, 0)
 		if b.used != maxDecodeTotalBytes || b.incomplete != (remaining < cost) {
 			t.Errorf("allowance %d: charged %d, incomplete %v", remaining, b.used-(maxDecodeTotalBytes-remaining), b.incomplete)
 		}

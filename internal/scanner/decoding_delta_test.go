@@ -234,19 +234,55 @@ func TestStreamSharedDecodesReleasesMatchBudget(t *testing.T) {
 }
 
 // A scan holding an old context can overlap release of the pooled store.
+// Deterministically pause right before cache publication, release the store,
+// re-borrow it, and verify the released scan adds neither entries nor charges
+// to the store while still returning accurate matches.
 func TestStreamSharedDecodesConcurrentRelease(t *testing.T) {
 	sc := MustNew(testConfig())
 	t.Cleanup(sc.Close)
 	ctx, _, release := WithStreamSharedDecodes(t.Context())
 	shared := sharedDecodesFrom(ctx)
 	key := decodedMatchKey{scanner: sc, text: "The garden opens on Monday morning."}
-	done := make(chan []TextDLPMatch)
+
+	reached := make(chan struct{})
+	proceed := make(chan struct{})
+	shared.mu.Lock()
+	shared.beforePublish = func() {
+		close(reached)
+		<-proceed
+	}
+	shared.mu.Unlock()
+
+	done := make(chan []TextDLPMatch, 1)
 	go func() {
 		done <- shared.matchDecoded(key, &decodingMemo{})
 	}()
+
+	<-reached
 	release()
+
+	// Simulate a fresh borrow on the same recycled store.
+	shared.mu.Lock()
+	shared.epoch++
+	shared.released = false
+	shared.clearAllLocked()
+	shared.streamScoped = true
+	shared.mu.Unlock()
+
+	close(proceed)
 	matches := <-done
 	if len(matches) != 0 {
 		t.Fatalf("unexpected matches after release: %v", matches)
+	}
+
+	shared.mu.Lock()
+	shortEntries := len(shared.shortDecodedMatches)
+	shortBytes := shared.shortDecodedBytes
+	longEntries := len(shared.store.decodedMatches)
+	longBytes := shared.store.decodedMatchesBytes
+	shared.mu.Unlock()
+	if shortEntries != 0 || shortBytes != 0 || longEntries != 0 || longBytes != 0 {
+		t.Fatalf("released scan polluted new borrow: short=(%d,%dB) long=(%d,%dB)",
+			shortEntries, shortBytes, longEntries, longBytes)
 	}
 }

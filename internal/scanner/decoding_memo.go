@@ -375,9 +375,12 @@ type sharedDecodes struct {
 	receiptGrammar      map[*assembledShape]map[string]bool
 	receiptGrammarBytes int
 	streamScoped        bool
+	released            bool
+	epoch               uint64
 	ephemeralViews      []ephemeralViewEntry
 	ephemeralNorms      []ephemeralNormEntry
 	work                *sharedDLPWork // set only on non-pooled stores used by tests
+	beforePublish       func()         // test hook run before cache publication
 }
 
 type sharedDecodesKey struct{}
@@ -397,12 +400,18 @@ func WithSharedDecodes(ctx context.Context) (context.Context, func()) {
 	shared.mu.Lock()
 	// A caller may still hold a released context. Its immutable computations
 	// remain valid, but any entries it added belong to the old borrow.
+	shared.epoch++
+	shared.released = false
+	shared.beforePublish = nil
 	shared.clearAllLocked()
 	shared.streamScoped = false
 	shared.store.retainedBytes = cap(shared.loweredValues) * loweredViewSize
 	shared.mu.Unlock()
 	return context.WithValue(ctx, sharedDecodesKey{}, shared), func() {
 		shared.mu.Lock()
+		shared.epoch++
+		shared.released = true
+		shared.beforePublish = nil
 		shared.clearAllLocked()
 		shared.streamScoped = false
 		shared.mu.Unlock()
@@ -430,6 +439,9 @@ func WithStreamSharedDecodes(ctx context.Context) (context.Context, func(), func
 		shared = &sharedDecodes{}
 	}
 	shared.mu.Lock()
+	shared.epoch++
+	shared.released = false
+	shared.beforePublish = nil
 	shared.clearAllLocked()
 	shared.streamScoped = true
 	shared.store.retainedBytes = cap(shared.loweredValues) * loweredViewSize
@@ -473,6 +485,9 @@ func WithStreamSharedDecodes(ctx context.Context) (context.Context, func(), func
 	}
 	release := func() {
 		shared.mu.Lock()
+		shared.epoch++
+		shared.released = true
+		shared.beforePublish = nil
 		shared.clearAllLocked()
 		shared.streamScoped = false
 		shared.mu.Unlock()
@@ -530,9 +545,10 @@ func (s *sharedDecodes) decode(key decodingMemoKey) ([]decodedResult, bool, bool
 // of recomputing it. Cached result slices remain immutable after publication.
 func (s *sharedDecodes) decodeDetailedAfter(key decodingMemoKey, prior, base *decodedRun) (memoDecode, bool) {
 	s.mu.Lock()
+	epoch, released := s.epoch, s.released
 	cached, ok := s.store.views[key]
 	s.mu.Unlock()
-	if ok {
+	if ok && !released {
 		return cached, true
 	}
 	var result memoDecode
@@ -545,7 +561,14 @@ func (s *sharedDecodes) decodeDetailedAfter(key decodingMemoKey, prior, base *de
 			s.work.decodedViews.Add(uint64(len(result.views)))
 		}
 	}
+	if released {
+		return result, false
+	}
 	s.mu.Lock()
+	if s.released || s.epoch != epoch {
+		s.mu.Unlock()
+		return result, false
+	}
 	before := s.store.retainedBytes
 	_, existed := s.store.views[key]
 	if !existed {
@@ -613,18 +636,16 @@ func evaluateDecodeAfterBase(key decodingMemoKey, base *decodedRun) memoDecode {
 
 // A retained context may read the store while it is being recycled.
 // Check its scope under the same lock as the match lookup.
-func (s *sharedDecodes) shortMatch(key decodedMatchKey, receipt bool) (shortDecodedMatchKey, []TextDLPMatch, bool, bool) {
-	if len(key.text) > maxShortDecodedMatchBytes {
-		return shortDecodedMatchKey{}, nil, false, false
-	}
+func (s *sharedDecodes) shortMatch(key decodedMatchKey, receipt bool) (shortDecodedMatchKey, []TextDLPMatch, bool, bool, uint64, bool, func()) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if !receipt && !s.streamScoped {
-		return shortDecodedMatchKey{}, nil, false, false
+	epoch, released, hook := s.epoch, s.released, s.beforePublish
+	if len(key.text) > maxShortDecodedMatchBytes || released || (!receipt && !s.streamScoped) {
+		return shortDecodedMatchKey{}, nil, false, false, epoch, released, hook
 	}
 	sk := key.shortKey()
 	matches, ok := s.shortDecodedMatches[sk]
-	return sk, matches, ok, true
+	return sk, matches, ok, true, epoch, released, hook
 }
 
 func (s *sharedDecodes) matchDecoded(key decodedMatchKey, memo *decodingMemo) []TextDLPMatch {
@@ -651,7 +672,7 @@ func (s *sharedDecodes) matchDecoded(key decodedMatchKey, memo *decodingMemo) []
 		key.text = normalized
 		key.normalizedCore = true
 	}
-	if sk, cached, ok, useShort := s.shortMatch(key, isReceipt); useShort {
+	if sk, cached, ok, useShort, epoch, released, beforePublish := s.shortMatch(key, isReceipt); useShort {
 		if ok {
 			if isReceipt {
 				if normalized == "" {
@@ -670,7 +691,12 @@ func (s *sharedDecodes) matchDecoded(key decodedMatchKey, memo *decodingMemo) []
 			memo.reassemblyDerive(origText, normalized)
 		}
 		if !key.cardOnly && (!key.receiptCards || key.core || filter.minimumRunes <= carddlp.MinDigits) && !filter.admitsLength(normalized) {
-			s.retainShortDecodedMatches(sk, nil)
+			if beforePublish != nil {
+				beforePublish()
+			}
+			if !released {
+				s.retainShortDecodedMatches(sk, nil, epoch)
+			}
 			return nil
 		}
 		var lowered dlpLoweredBytes
@@ -692,14 +718,20 @@ func (s *sharedDecodes) matchDecoded(key decodedMatchKey, memo *decodingMemo) []
 		if memo.terminalCanceled() || memo != nil && memo.urlCardWork != urlWork {
 			return slices.Clone(matches)
 		}
-		s.retainShortDecodedMatches(sk, matches)
+		if beforePublish != nil {
+			beforePublish()
+		}
+		if !released {
+			s.retainShortDecodedMatches(sk, matches, epoch)
+		}
 		return slices.Clone(matches)
 	}
 	cacheKey := key.cacheKey()
 	s.mu.Lock()
+	epoch, released, beforePublish := s.epoch, s.released, s.beforePublish
 	cached, ok := s.store.decodedMatches[cacheKey]
 	s.mu.Unlock()
-	if ok {
+	if ok && !released {
 		if isReceipt {
 			if normalized == "" {
 				normalized = normFor(origText)
@@ -717,9 +749,16 @@ func (s *sharedDecodes) matchDecoded(key decodedMatchKey, memo *decodingMemo) []
 		memo.reassemblyDerive(origText, normalized)
 	}
 	if !key.cardOnly && (!key.receiptCards || key.core || filter.minimumRunes <= carddlp.MinDigits) && !filter.admitsLength(normalized) {
-		s.mu.Lock()
-		s.store.retainDecodedMatchesAt(cacheKey, nil)
-		s.mu.Unlock()
+		if beforePublish != nil {
+			beforePublish()
+		}
+		if !released {
+			s.mu.Lock()
+			if !s.released && s.epoch == epoch {
+				s.store.retainDecodedMatchesAt(cacheKey, nil)
+			}
+			s.mu.Unlock()
+		}
 		return nil
 	}
 	var lowered dlpLoweredBytes
@@ -737,22 +776,37 @@ func (s *sharedDecodes) matchDecoded(key decodedMatchKey, memo *decodingMemo) []
 	if memo.terminalCanceled() || memo != nil && memo.urlCardWork != urlWork {
 		return slices.Clone(matches)
 	}
-	s.mu.Lock()
-	s.store.retainDecodedMatchesAt(cacheKey, matches)
-	s.mu.Unlock()
+	if beforePublish != nil {
+		beforePublish()
+	}
+	if !released {
+		s.mu.Lock()
+		if !s.released && s.epoch == epoch {
+			s.store.retainDecodedMatchesAt(cacheKey, matches)
+		}
+		s.mu.Unlock()
+	}
 	return slices.Clone(matches)
 }
 
 func (s *sharedDecodes) normalizeReceipt(text string) string {
 	s.mu.Lock()
+	epoch, released := s.epoch, s.released
 	normalized, ok := s.receiptNormalized[text]
 	s.mu.Unlock()
-	if ok {
+	if ok && !released {
 		return normalized
 	}
 	normalized = normalize.ForDLP(text)
+	if released {
+		return normalized
+	}
 	cost := len(text) + len(normalized) + 48
 	s.mu.Lock()
+	if s.released || s.epoch != epoch {
+		s.mu.Unlock()
+		return normalized
+	}
 	if existing, exists := s.receiptNormalized[text]; exists {
 		s.mu.Unlock()
 		return existing
@@ -768,9 +822,12 @@ func (s *sharedDecodes) normalizeReceipt(text string) string {
 	return normalized
 }
 
-func (s *sharedDecodes) retainShortDecodedMatches(sk shortDecodedMatchKey, matches []TextDLPMatch) {
+func (s *sharedDecodes) retainShortDecodedMatches(sk shortDecodedMatchKey, matches []TextDLPMatch, epoch uint64) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.released || s.epoch != epoch {
+		return
+	}
 	if _, ok := s.shortDecodedMatches[sk]; ok {
 		return
 	}
@@ -875,16 +932,25 @@ var loweredViewSize = int(reflect.TypeFor[dlpLoweredBytes]().Size())
 // the byte summary an in-flight matcher is using.
 func (s *sharedDecodes) loweredFor(text string) dlpLoweredBytes {
 	s.mu.Lock()
-	if index, ok := s.lowered[text]; ok {
-		value := s.loweredValues[index]
-		s.mu.Unlock()
-		return value
+	epoch, released := s.epoch, s.released
+	if !released {
+		if index, ok := s.lowered[text]; ok {
+			value := s.loweredValues[index]
+			s.mu.Unlock()
+			return value
+		}
 	}
 	s.mu.Unlock()
 	var value dlpLoweredBytes
 	value.add(text)
+	if released {
+		return value
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.released || s.epoch != epoch {
+		return value
+	}
 	if index, ok := s.lowered[text]; ok {
 		return s.loweredValues[index]
 	}
@@ -916,16 +982,24 @@ func (s *sharedDecodes) loweredFor(text string) dlpLoweredBytes {
 
 func (s *sharedDecodes) normalize(text string) string {
 	s.mu.Lock()
+	epoch, released := s.epoch, s.released
 	normalized, ok := s.store.normalized[text]
 	s.mu.Unlock()
-	if ok {
+	if ok && !released {
 		return normalized
 	}
 	if s.work != nil {
 		s.work.normalizeBytes.Add(uint64(len(text)))
 	}
 	normalized = normalize.ForDLP(text)
+	if released {
+		return normalized
+	}
 	s.mu.Lock()
+	if s.released || s.epoch != epoch {
+		s.mu.Unlock()
+		return normalized
+	}
 	before := s.store.retainedBytes
 	_, existed := s.store.normalized[text]
 	if !existed {
@@ -1543,14 +1617,21 @@ func (s *sharedDecodes) receiptGrammarMatch(shape *assembledShape, data []byte) 
 		return shape.matchGrammar(data)
 	}
 	s.mu.Lock()
+	epoch, released := s.epoch, s.released
 	result, ok := s.receiptGrammar[shape][string(data)]
 	s.mu.Unlock()
-	if ok {
+	if ok && !released {
 		return result
 	}
 	result = shape.matchGrammar(data)
+	if released {
+		return result
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.released || s.epoch != epoch {
+		return result
+	}
 	const entryOverhead = 32
 	cost := len(data) + entryOverhead
 	if cost <= maxDecodeTotalBytes-s.receiptGrammarBytes {
