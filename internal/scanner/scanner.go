@@ -6347,12 +6347,13 @@ type queryEntropyParamExclusionKey struct {
 // pathEntropyExclusion is a compiled path-entropy exemption. A short list
 // permits prefix and ID-slot matches in a single pass.
 type pathEntropyExclusion struct {
-	scheme     string
-	host       string
-	pathPrefix string
-	expires    string
-	idScope    string
-	idBounds   func(path, prefix string) (start, end int, ok bool)
+	scheme        string
+	host          string
+	pathPrefix    string
+	expires       string
+	idScope       string
+	pairedIDScope string
+	idBounds      func(path, prefix string) []idSpan
 }
 
 func buildPathEntropyExclusions(entries []config.PathEntropyExclusion) []pathEntropyExclusion {
@@ -6416,16 +6417,26 @@ func buildPathEntropyExclusions(entries []config.PathEntropyExclusion) []pathEnt
 			pathPrefix: prefix,
 			expires:    strings.TrimSpace(entry.Expires),
 		}
-		if entry.GoogleEditorID || entry.GraphDriveID {
+		if entry.GoogleEditorID || entry.GraphDriveID || entry.GraphItemID {
 			switch {
-			case entry.GoogleEditorID && !entry.GraphDriveID && config.IsGoogleEditorIDRoute(scheme, host, prefix):
+			case entry.GoogleEditorID && !entry.GraphDriveID && !entry.GraphItemID && config.IsGoogleEditorIDRoute(scheme, host, prefix):
 				ex.idBounds = googleEditorIDBounds
-			case entry.GraphDriveID && !entry.GoogleEditorID && config.IsGraphDriveIDRoute(scheme, host, prefix):
+			case !entry.GoogleEditorID && entry.GraphItemID && config.IsGraphItemIDRoute(scheme, host, prefix, entry.GraphDriveID):
+				if entry.GraphDriveID {
+					ex.idBounds = graphDriveItemIDBounds
+				} else {
+					ex.idBounds = graphItemIDBounds
+				}
+			case !entry.GoogleEditorID && entry.GraphDriveID && !entry.GraphItemID && config.IsGraphDriveIDRoute(scheme, host, prefix):
 				ex.idBounds = graphDriveIDBounds
 			default:
 				continue
 			}
 			entry.Scheme, entry.Host, entry.PathPrefix = scheme, host, prefix
+			if entry.GraphDriveID && entry.GraphItemID {
+				ex.pairedIDScope = entry.RouteScope()
+				entry.GraphItemID = false
+			}
 			ex.idScope = entry.RouteScope()
 		}
 		out = append(out, ex)
@@ -6470,11 +6481,18 @@ func (s *Scanner) pathEntropyPolicyAt(parsed *url.URL, now time.Time) (scoredPat
 			continue
 		}
 		if scope == "" && isDefaultEndpointPort(parsed, scheme) {
-			if start, end, ok := ex.idBounds(path, ex.pathPrefix); ok {
+			if spans := ex.idBounds(path, ex.pathPrefix); len(spans) > 0 {
 				// Keep every slash and leave the actual URL untouched. A second
 				// occurrence of the same ID still reaches the scorer.
-				scoredPath = parsed.Path[:start] + parsed.Path[end:]
+				// Remove right to left so decoded offsets remain valid.
+				for i := len(spans) - 1; i >= 0; i-- {
+					span := spans[i]
+					scoredPath = scoredPath[:span.start] + scoredPath[span.end:]
+				}
 				scope = ex.idScope
+				if len(spans) == 2 {
+					scope = ex.pairedIDScope
+				}
 			}
 		}
 	}
@@ -6486,42 +6504,83 @@ func (s *Scanner) pathEntropyPolicyAt(parsed *url.URL, now time.Time) (scoredPat
 // https://learn.microsoft.com/graph/api/drive-get?view=graph-rest-beta
 var graphDriveIDPattern = regexp.MustCompile(`^b![A-Za-z0-9_-]{64}$`)
 
-func graphDriveIDBounds(path, prefix string) (start, end int, ok bool) {
+// idSpan is a half-open byte range in the decoded path, in path order.
+type idSpan struct{ start, end int }
+
+// https://learn.microsoft.com/graph/api/driveitem-get documents the addressing
+// routes. The observed 01 + 32 base32 characters are a conservative subset.
+var graphItemIDPattern = regexp.MustCompile(`^01[A-Z2-7]{32}$`)
+
+func graphDriveIDBounds(path, prefix string) []idSpan {
 	tail, matched := strings.CutPrefix(path, prefix)
 	if !matched {
-		return 0, 0, false
+		return nil
 	}
 	segment, _, _ := strings.Cut(tail, "/")
 	id, err := url.PathUnescape(segment)
 	if err != nil || !graphDriveIDPattern.MatchString(id) {
-		return 0, 0, false
+		return nil
 	}
-	return len(prefix), len(prefix) + len(id), true
+	return []idSpan{{len(prefix), len(prefix) + len(id)}}
+}
+
+func graphDriveItemIDBounds(path, prefix string) []idSpan {
+	drive := graphDriveIDBounds(path, prefix)
+	if len(drive) == 0 {
+		return nil
+	}
+	_, rest, _ := strings.Cut(path[len(prefix):], "/")
+	tail, ok := strings.CutPrefix(rest, "items/")
+	if !ok {
+		return drive
+	}
+	return appendGraphItemID(drive, tail, drive[0].end+len("/items/"))
+}
+
+func graphItemIDBounds(path, prefix string) []idSpan {
+	tail, ok := strings.CutPrefix(path, prefix)
+	if !ok {
+		return nil
+	}
+	return appendGraphItemID(nil, tail, len(prefix))
+}
+
+func appendGraphItemID(spans []idSpan, tail string, start int) []idSpan {
+	segment, _, separated := strings.Cut(tail, "/")
+	// The colon introducing a relative path (ID:/name:) stays scored.
+	if separated {
+		segment = strings.TrimSuffix(segment, ":")
+	}
+	id, err := url.PathUnescape(segment)
+	if err != nil || !graphItemIDPattern.MatchString(id) {
+		return spans
+	}
+	return append(spans, idSpan{start, start + len(id)})
 }
 
 // googleEditorIDBounds matches the route in the escaped path and returns
 // byte offsets into the decoded path. All bytes before the ID are literal ASCII.
-func googleEditorIDBounds(path, prefix string) (start, end int, ok bool) {
+func googleEditorIDBounds(path, prefix string) []idSpan {
 	product, route, _ := strings.Cut(prefix[1:], "/")
 	tail, ok := strings.CutPrefix(path, prefix[:len(product)+2])
 	if !ok {
-		return 0, 0, false
+		return nil
 	}
 	if account, found := strings.CutPrefix(tail, "u/"); found {
 		index, rest, separated := strings.Cut(account, "/")
 		if !separated || index == "" {
-			return 0, 0, false
+			return nil
 		}
 		for i := range len(index) {
 			if !isASCIIDigit(index[i]) {
-				return 0, 0, false
+				return nil
 			}
 		}
 		tail = rest
 	}
 	tail, ok = strings.CutPrefix(tail, route)
 	if !ok {
-		return 0, 0, false
+		return nil
 	}
 	// Docs, Sheets and Slides also put a published ID after /d/e/. Forms
 	// already requires /d/e/ in its configured prefix. Drive has no /e/ form.
@@ -6531,10 +6590,10 @@ func googleEditorIDBounds(path, prefix string) (start, end int, ok bool) {
 	escapedID, _, _ := strings.Cut(tail, "/")
 	id, err := url.PathUnescape(escapedID)
 	if err != nil || id == "" || strings.ContainsAny(iterativePercentDecode(id), "/\\") {
-		return 0, 0, false
+		return nil
 	}
-	start = len(path) - len(tail)
-	return start, start + len(id), true
+	start := len(path) - len(tail)
+	return []idSpan{{start, start + len(id)}}
 }
 
 func buildQueryEntropyParamExclusions(entries []config.QueryEntropyParamExclusion) map[queryEntropyParamExclusionKey]string {

@@ -233,15 +233,17 @@ func TestPathEntropyExclusionDefaults(t *testing.T) {
 		{Host: "docs.google.com", PathPrefix: "/presentation/d/"},
 		{Host: "docs.google.com", PathPrefix: "/forms/d/e/"},
 		{Host: "drive.google.com", PathPrefix: "/file/d/"},
-		{Host: "graph.microsoft.com", PathPrefix: "/v1.0/drives/", GraphDriveID: true},
-		{Host: "graph.microsoft.com", PathPrefix: "/beta/drives/", GraphDriveID: true},
+		{Host: "graph.microsoft.com", PathPrefix: "/v1.0/drives/", GraphDriveID: true, GraphItemID: true},
+		{Host: "graph.microsoft.com", PathPrefix: "/beta/drives/", GraphDriveID: true, GraphItemID: true},
+		{Host: graphHost, PathPrefix: "/v1.0/me/drive/items/", GraphItemID: true},
+		{Host: graphHost, PathPrefix: "/beta/me/drive/items/", GraphItemID: true},
 		{Host: "challenges.cloudflare.com", PathPrefix: "/cdn-cgi/challenge-platform/"},
 	}
 	if len(got) != len(want) {
 		t.Fatalf("default path_entropy_exclusions has %d entries, want %d: %+v", len(got), len(want), got)
 	}
 	for i, w := range want {
-		if got[i].Host != w.Host || got[i].PathPrefix != w.PathPrefix || got[i].GraphDriveID != w.GraphDriveID {
+		if got[i].Host != w.Host || got[i].PathPrefix != w.PathPrefix || got[i].GraphDriveID != w.GraphDriveID || got[i].GraphItemID != w.GraphItemID {
 			t.Fatalf("entry %d = %s%s, want %s%s", i, got[i].Host, got[i].PathPrefix, w.Host, w.PathPrefix)
 		}
 		// Every shipped entry must stay narrow. A wildcard host or a bare "/"

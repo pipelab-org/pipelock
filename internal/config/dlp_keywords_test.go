@@ -241,9 +241,9 @@ func TestDLPKeywordsLegacyPolicyHashGolden(t *testing.T) {
 	// Rebaselined when Instruction Downgrade left the default response patterns.
 	// All three cases inherit the Microsoft Graph drive ID slots.
 	for _, tc := range []struct{ body, want string }{
-		{keywordConfigYAML(""), "d795f162c644e7dd3eed3fd627c74e1489df88240e7919431d30a2d14275d19c"},
-		{"mode: balanced\n", "8fb02b3a2c5c33dca130ad1a0b06346089c31191ea909da657a1913c2c8d82cc"},
-		{"mode: balanced\ndlp:\n  include_defaults: false\n", "476f81de551376eafe52ff12354e16164f816cea0121eb4be6071de911791651"},
+		{keywordConfigYAML(""), "6f897986ae48907bbe075915d94c7a1369c39ae6c244024a179cf810254c39e9"},
+		{"mode: balanced\n", "5164292f09b7b36368e47e3063b6da59f7b93e994a46ea380a07fb1d453895a5"},
+		{"mode: balanced\ndlp:\n  include_defaults: false\n", "9b20cbf14cf6a8963973e83919cba1b2f898c45f834734805813ae466eb5c4f1"},
 	} {
 		cfg, err := LoadBytes([]byte(tc.body))
 		if err != nil {

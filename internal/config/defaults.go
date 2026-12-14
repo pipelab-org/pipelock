@@ -293,13 +293,24 @@ const (
 	graphHost            = "graph.microsoft.com"
 	graphDrivePrefix     = "/v1.0/drives/"
 	graphBetaDrivePrefix = "/beta/drives/"
-	graphDriveReason     = "Microsoft Graph drive ID"
+	graphDriveReason     = "Microsoft Graph drive and item IDs"
+	graphItemPrefix      = "/v1.0/me/drive/items/"
+	graphBetaItemPrefix  = "/beta/me/drive/items/"
+	graphItemReason      = "Microsoft Graph item ID"
 )
 
 // IsGraphDriveIDRoute limits the drive slot to the shipped HTTPS routes.
 func IsGraphDriveIDRoute(scheme, host, prefix string) bool {
 	return scheme == QueryEntropyParamDefaultScheme && host == graphHost &&
 		(prefix == graphDrivePrefix || prefix == graphBetaDrivePrefix)
+}
+
+// IsGraphItemIDRoute requires a validated drive slot on drive-addressed routes.
+func IsGraphItemIDRoute(scheme, host, prefix string, drive bool) bool {
+	if drive {
+		return IsGraphDriveIDRoute(scheme, host, prefix)
+	}
+	return scheme == QueryEntropyParamDefaultScheme && host == graphHost && (prefix == graphItemPrefix || prefix == graphBetaItemPrefix)
 }
 
 // ShippedPathEntropyExclusions returns the vendor routes Pipelock maintains.
@@ -314,8 +325,10 @@ func ShippedPathEntropyExclusions() []PathEntropyExclusion {
 	// loops on its bot check. The host is Cloudflare's own, so
 	// the exemption reaches no third-party origin.
 	return append(googleEditorPathEntropyExclusions(),
-		PathEntropyExclusion{Host: graphHost, PathPrefix: graphDrivePrefix, GraphDriveID: true, Reason: graphDriveReason},
-		PathEntropyExclusion{Host: graphHost, PathPrefix: graphBetaDrivePrefix, GraphDriveID: true, Reason: graphDriveReason},
+		PathEntropyExclusion{Host: graphHost, PathPrefix: graphDrivePrefix, GraphDriveID: true, GraphItemID: true, Reason: graphDriveReason},
+		PathEntropyExclusion{Host: graphHost, PathPrefix: graphBetaDrivePrefix, GraphDriveID: true, GraphItemID: true, Reason: graphDriveReason},
+		PathEntropyExclusion{Host: graphHost, PathPrefix: graphItemPrefix, GraphItemID: true, Reason: graphItemReason},
+		PathEntropyExclusion{Host: graphHost, PathPrefix: graphBetaItemPrefix, GraphItemID: true, Reason: graphItemReason},
 		PathEntropyExclusion{Host: defaultCloudflareChallengeHost, PathPrefix: defaultCloudflareChallengePathPrefix, Reason: "Cloudflare challenge route; per-challenge tokens in the path"})
 }
 

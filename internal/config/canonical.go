@@ -551,6 +551,7 @@ func canonicalPathEntropyExclusions(entries []PathEntropyExclusion) []PathEntrop
 			PathPrefix:     entry.PathPrefix,
 			GoogleEditorID: entry.GoogleEditorID,
 			GraphDriveID:   entry.GraphDriveID,
+			GraphItemID:    entry.GraphItemID,
 			Expires:        entry.Expires,
 		}
 	}
@@ -570,6 +571,9 @@ func canonicalPathEntropyExclusions(entries []PathEntropyExclusion) []PathEntrop
 		}
 		if a.GraphDriveID != b.GraphDriveID {
 			return !a.GraphDriveID
+		}
+		if a.GraphItemID != b.GraphItemID {
+			return !a.GraphItemID
 		}
 		return a.Expires < b.Expires
 	})

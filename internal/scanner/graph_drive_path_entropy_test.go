@@ -3,6 +3,7 @@
 package scanner
 
 import (
+	"math/rand/v2"
 	"strings"
 	"testing"
 
@@ -79,6 +80,118 @@ func TestGraphDrivePathEntropy(t *testing.T) {
 		guarded := MustNew(cfg)
 		t.Cleanup(guarded.Close)
 		if got := guarded.Scan(t.Context(), route+"b!credential_"+strings.Repeat("x", 53)); got.Allowed || got.Scanner != ScannerDLP {
+			t.Fatal(got.Reason)
+		}
+	})
+}
+
+const (
+	graphOrigin = "https://graph.microsoft.com"
+	graphMe     = "/v1.0/me/drive/items/"
+	graphDrive  = "b!ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+	graphItems  = "/v1.0/drives/" + graphDrive + "/items/"
+)
+
+func TestGraphItemPathEntropy(t *testing.T) {
+	t.Parallel()
+	cfg := config.Defaults()
+	cfg.Internal = nil
+	cfg.FetchProxy.Monitoring.MaxReqPerMinute = 0
+	s := MustNew(cfg)
+	t.Cleanup(s.Close)
+	const alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567"
+	rng := rand.New(rand.NewPCG(17, 43)) // #nosec G404 -- reproducible synthetic item IDs.
+	ids := make([]string, 256)
+	blocked := 0
+	var peak float64
+	for i := range ids {
+		var body [32]byte
+		for j := range body {
+			body[j] = alphabet[rng.IntN(len(alphabet))]
+		}
+		ids[i] = "01" + string(body[:])
+		if score, block := s.requestPathEntropy("/"+ids[i], nil); block {
+			blocked++
+			peak = max(peak, score)
+		}
+	}
+	t.Logf("unfiltered %d/%d blocked, peak %.4f", blocked, len(ids), peak)
+	if blocked == 0 || peak <= 4.5 {
+		t.Fatal("seed does not exercise path entropy")
+	}
+	for _, route := range []string{graphItems, graphMe, "/beta/drives/" + graphDrive + "/items/", "/beta/me/drive/items/"} {
+		t.Run(route, func(t *testing.T) {
+			failures := 0
+			for _, id := range ids {
+				got := s.Scan(t.Context(), graphOrigin+route+id+"?$select=name")
+				if !got.Allowed {
+					if failures == 0 || got.Scanner != ScannerEntropy {
+						t.Log(got.Scanner, got.Reason)
+					}
+					failures++
+				}
+			}
+			if failures != 0 {
+				t.Fatalf("%d/%d blocked", failures, len(ids))
+			}
+		})
+	}
+}
+
+func TestGraphItemBoundaries(t *testing.T) {
+	t.Parallel()
+	const (
+		id    = "01ABCDEFGHIJKLMNOPQRSTUVWXYZ234567"
+		me    = graphOrigin + graphMe
+		items = graphOrigin + graphItems
+	)
+	s := pathExclusionScanner(t, config.ShippedPathEntropyExclusions()...)
+	t.Cleanup(s.Close)
+	for _, tc := range []struct {
+		name, target string
+		allow        bool
+	}{
+		{"escaped ID", me + "%30" + id[1:], true},
+		{"escaped drive", graphOrigin + "/v1.0/drives/b%21" + graphDrive[2:] + "/items/" + id + "/children", true},
+		{"relative path", items + id + ":/Folder%20Name:", true},
+		{"default port", graphOrigin + ":443" + graphMe + id + "/content", true},
+		{"short", me + id[:33], false},
+		{"long", me + id + "A", false},
+		{"prefix", me + "10" + id[2:], false},
+		{"joined", me + id + id, false},
+		{"encoded slash", me + id[:33] + "%2F7", false},
+		{"double escape", me + "%2530" + id[1:], false},
+		{"other host", "https://files.example" + graphMe + id, false},
+		{"cleartext", "http://graph.microsoft.com" + graphMe + id, false},
+		{"port", graphOrigin + ":8443" + graphMe + id, false},
+		{"invalid drive", graphOrigin + "/v1.0/drives/invalid/items/" + id, false},
+		{"wrong collection", graphOrigin + "/v1.0/drives/" + graphDrive + "/other/" + id, false},
+		{"repeated", items + id + "/" + id, false},
+		{"filename", items + id + ":/" + highEntropyID + ".txt", false},
+		{"content", me + id + "/content/" + highEntropyID, false},
+		{"query", me + id + "?name=" + highEntropyID, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := s.Scan(t.Context(), tc.target)
+			if got.Allowed != tc.allow || (!tc.allow && got.Scanner != ScannerEntropy) {
+				t.Fatalf("allowed=%t scanner=%s reason=%s", got.Allowed, got.Scanner, got.Reason)
+			}
+		})
+	}
+	for _, ch := range "a0189" {
+		t.Run("body "+string(ch), func(t *testing.T) {
+			if got := s.Scan(t.Context(), me+"01"+string(ch)+id[3:]); got.Allowed || got.Scanner != ScannerEntropy {
+				t.Fatal(got.Reason)
+			}
+		})
+	}
+	t.Run("credential", func(t *testing.T) {
+		cfg := config.Defaults()
+		cfg.Internal = nil
+		cfg.DLP.Patterns = append(cfg.DLP.Patterns, config.DLPPattern{Name: "Synthetic item credential", Regex: "01ABCDEFGH[A-Z2-7]{24}", Severity: config.SeverityHigh})
+		guarded := MustNew(cfg)
+		t.Cleanup(guarded.Close)
+		if got := guarded.Scan(t.Context(), items+id); got.Allowed || got.Scanner != ScannerDLP {
 			t.Fatal(got.Reason)
 		}
 	})
