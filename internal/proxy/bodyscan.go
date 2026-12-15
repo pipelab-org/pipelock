@@ -637,6 +637,19 @@ func bodyFailureLayer(result BodyScanResult, bodyBytes []byte) string {
 	return ""
 }
 
+func recordBodyDLPObservation(m *metrics.Metrics, action, agent string, matches []scanner.TextDLPMatch) {
+	// A mixed result still represents one observed match for this request.
+	for _, match := range matches {
+		if !match.IsInspectionLimit() {
+			m.RecordBodyDLP(action, agent)
+			return
+		}
+	}
+	if len(matches) > 0 {
+		m.RecordIncompleteBodyInspection(action, agent)
+	}
+}
+
 // recordIncompleteFileObservation emits the body-DLP audit event and counter
 // an inspection-limit warning already emits. An enforced hold is a block
 // record, and a credential match has already emitted this counter.

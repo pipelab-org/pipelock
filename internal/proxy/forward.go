@@ -2013,7 +2013,7 @@ func (p *Proxy) handleForwardHTTP(w http.ResponseWriter, r *http.Request) {
 			// Emit telemetry for both finding types independently.
 			// A request can trigger both DLP and address findings simultaneously.
 			if len(bodyResult.DLPMatches) > 0 {
-				p.metrics.RecordBodyDLP(action, agentLabel)
+				recordBodyDLPObservation(p.metrics, action, agentLabel, bodyResult.DLPMatches)
 				p.logger.LogBodyDLP(actx, action, len(bodyResult.DLPMatches), patternNames, bundleRules, bodyResult.CredentialAudienceMismatches...)
 			}
 			if len(bodyResult.AddressFindings) > 0 {

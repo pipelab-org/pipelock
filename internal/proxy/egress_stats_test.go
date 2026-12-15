@@ -13,6 +13,7 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/audit"
 	"github.com/luckyPipewrench/pipelock/internal/config"
 	"github.com/luckyPipewrench/pipelock/internal/metrics"
+	"github.com/luckyPipewrench/pipelock/internal/scanner"
 )
 
 func TestEgressBodyHitRequiresMatch(t *testing.T) {
@@ -43,6 +44,19 @@ func TestEgressBodyHitRequiresMatch(t *testing.T) {
 		}
 	}
 	check(0)
-	m.RecordBodyDLP(config.ActionWarn, "example")
+	recordBodyDLPObservation(m, config.ActionWarn, "example", nil)
+	check(0)
+	limits := []scanner.TextDLPMatch{{PatternName: scanner.UninspectableJSONNumberPattern}, {PatternName: scanner.UninspectableEncodedContentPattern}}
+	recordBodyDLPObservation(m, config.ActionWarn, "example", limits)
+	check(0)
+	match := scanner.TextDLPMatch{PatternName: "example"}
+	recordBodyDLPObservation(m, config.ActionWarn, "example", append(limits, match))
 	check(1)
+	recordBodyDLPObservation(m, config.ActionWarn, "example", []scanner.TextDLPMatch{match})
+	check(2)
+	w = httptest.NewRecorder()
+	m.PrometheusHandler().ServeHTTP(w, httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/metrics", nil))
+	if !strings.Contains(w.Body.String(), `pipelock_body_dlp_hits_total{action="warn",agent="example"} 4`) {
+		t.Fatal("expected one legacy observation per result")
+	}
 }
