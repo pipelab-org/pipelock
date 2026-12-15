@@ -137,13 +137,15 @@ func TestDLPDeltaBundledKindSensitiveParity(t *testing.T) {
 			defer release()
 
 			var window string
-			const maxWin = 12000
+			const maxWin = 2304
+			sawEviction := false
 			sawWanted := false
 			for i, chunk := range tc.chunks {
 				nextEvent()
 				window += chunk
 				if len(window) > maxWin {
 					window = window[len(window)-maxWin:]
+					sawEviction = true
 				}
 				SyncStreamWindow(ctx, sc, "bundled_delta", window, "")
 				got := sc.ScanTextForDLP(ctx, window)
@@ -156,6 +158,9 @@ func TestDLPDeltaBundledKindSensitiveParity(t *testing.T) {
 						sawWanted = true
 					}
 				}
+			}
+			if !sawEviction {
+				t.Fatalf("expected rolling window eviction at maxWin=%d, final len=%d", maxWin, len(window))
 			}
 			if tc.wantMatch != "" && !sawWanted {
 				t.Fatalf("expected finding containing %q, never triggered", tc.wantMatch)
@@ -299,5 +304,69 @@ func TestDLPDeltaBundledCanceledFailsClosed(t *testing.T) {
 	got := sc.ScanTextForDLP(ctx, win2)
 	if !got.Incomplete || got.Clean {
 		t.Fatalf("canceled scan must fail closed: got %s", typedCardResultKey(got))
+	}
+}
+
+// TestLaneMatchAndZeroCueSuffixProtection verifies that probing a narrower
+// suffix window on a shared physDecodedLane (such as a 4 KB fixed window after
+// a wider rolling window) does not shrink or evict the wider window's cached
+// matchState or zeroCue proof.
+func TestLaneMatchAndZeroCueSuffixProtection(t *testing.T) {
+	t.Parallel()
+	sc := newBundledDeltaTestScanner(t, false)
+	ctx, nextEvent, release := WithStreamSharedDecodes(WithInboundDirection(context.Background()))
+	defer release()
+
+	// Build a wide clean ASCII window (<= maxReassembledTokenLen) and a strict
+	// suffix sharing the exact same Base64 physical lane alignment (both symbol
+	// counts are multiples of 4).
+	wide := strings.Repeat("QuietGardenMuseumPath ", 160) // 3520 B (3360 b64 syms)
+	suffix := wide[len(wide)-1760:]                       // 1760 B (1680 b64 syms)
+	nextEvent()
+	SyncStreamWindow(ctx, sc, "suffix_guard", wide, suffix)
+
+	if r := sc.ScanTextForDLP(ctx, wide); !r.Clean {
+		t.Fatalf("expected wide scan clean, got %s", typedCardResultKey(r))
+	}
+	shared := contextDecodes(ctx, false)
+	if shared == nil {
+		t.Fatal("expected stream sharedDecodes")
+	}
+
+	// Capture the wide window's backing lane and its initial matchBase/zeroCue.
+	shared.mu.Lock()
+	var wideLane *physDecodedLane
+	var wideBase, wideEnd int
+	var wideGen uint64
+	for _, ref := range shared.laneViews {
+		if ref.lane == nil {
+			continue
+		}
+		ref.lane.mu.Lock()
+		if ref.lane.matchState != nil && ref.lane.matchEnd-ref.lane.matchBase > wideEnd-wideBase {
+			wideLane = ref.lane
+			wideBase = ref.lane.matchBase
+			wideEnd = ref.lane.matchEnd
+			wideGen = ref.lane.gen
+		}
+		ref.lane.mu.Unlock()
+	}
+	shared.mu.Unlock()
+	if wideLane == nil {
+		t.Fatal("expected wide scan to populate at least one physDecodedLane matchState")
+	}
+
+	// Probe the narrower suffix on the same event.
+	if r := sc.ScanTextForDLP(ctx, suffix); !r.Clean {
+		t.Fatalf("expected suffix scan clean, got %s", typedCardResultKey(r))
+	}
+
+	wideLane.mu.Lock()
+	defer wideLane.mu.Unlock()
+	if wideLane.gen != wideGen {
+		t.Fatalf("lane gen changed unexpectedly: %d -> %d", wideGen, wideLane.gen)
+	}
+	if wideLane.matchEnd == wideEnd && wideLane.matchBase > wideBase {
+		t.Fatalf("narrow suffix shrank wide matchState base from %d to %d (end=%d)", wideBase, wideLane.matchBase, wideEnd)
 	}
 }
