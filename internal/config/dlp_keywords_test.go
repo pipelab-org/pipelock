@@ -239,10 +239,11 @@ func TestDLPKeywordsLegacyPolicyHashGolden(t *testing.T) {
 	// default corpus. Balanced mode without default DLP patterns still
 	// inherits the default response corpus, so that case moves too.
 	// Rebaselined when Instruction Downgrade left the default response patterns.
+	// All three cases inherit the Microsoft Graph drive ID slots.
 	for _, tc := range []struct{ body, want string }{
-		{keywordConfigYAML(""), "f985379132384cc106c466787d42a9830cefbe1fee9575f6578ec0b926a3bac1"},
-		{"mode: balanced\n", "adab1ae9323874f27b46afba21107386fb9b98b4ed2be5d8d33a209c1aaf4afd"},
-		{"mode: balanced\ndlp:\n  include_defaults: false\n", "652ecfaf3486eb3f73b17e0f2656b929818e709ef84ec9bc3310b269bb28b5df"},
+		{keywordConfigYAML(""), "6f897986ae48907bbe075915d94c7a1369c39ae6c244024a179cf810254c39e9"},
+		{"mode: balanced\n", "5164292f09b7b36368e47e3063b6da59f7b93e994a46ea380a07fb1d453895a5"},
+		{"mode: balanced\ndlp:\n  include_defaults: false\n", "9b20cbf14cf6a8963973e83919cba1b2f898c45f834734805813ae466eb5c4f1"},
 	} {
 		cfg, err := LoadBytes([]byte(tc.body))
 		if err != nil {

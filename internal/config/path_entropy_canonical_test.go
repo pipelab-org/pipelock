@@ -127,3 +127,69 @@ func TestGoogleEditorIDScopeChangesPolicyHash(t *testing.T) {
 		t.Fatal("declaring an inherited ID slot changed the effective policy hash")
 	}
 }
+
+func TestGraphDriveIDScope(t *testing.T) {
+	t.Parallel()
+	slot := PathEntropyExclusion{Host: graphHost, PathPrefix: graphDrivePrefix, GraphDriveID: true, GraphItemID: true}
+	for _, tc := range []struct {
+		name   string
+		change func(*PathEntropyExclusion)
+	}{
+		{"host", func(e *PathEntropyExclusion) { e.Host = "files.example" }},
+		{"scheme", func(e *PathEntropyExclusion) { e.Scheme = schemeHTTP }},
+		{"prefix", func(e *PathEntropyExclusion) { e.PathPrefix = "/v1.0/" }},
+		{"both flags", func(e *PathEntropyExclusion) { e.GoogleEditorID = true }},
+		{"drive without item", func(e *PathEntropyExclusion) { e.GraphItemID = false }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			bad := slot
+			tc.change(&bad)
+			if validatePathEntropyExclusions([]PathEntropyExclusion{bad}) == nil {
+				t.Fatal("accepted invalid Graph scope")
+			}
+		})
+	}
+	prefix := slot
+	prefix.GraphDriveID = false
+	prefix.GraphItemID = false
+	if hashWithPathExclusions(t, slot) == hashWithPathExclusions(t, prefix) {
+		t.Fatal("drive slot hashed as a whole prefix")
+	}
+	old := []PathEntropyExclusion{{Host: "files.example", PathPrefix: "/files/"}}
+	updated := []PathEntropyExclusion{old[0], slot}
+	if len(pathEntropyExclusionsAdded(old, updated)) != 0 || len(pathEntropyExclusionsRemoved(updated, old)) != 0 {
+		t.Fatal("explicit inherited slot changed reload scope")
+	}
+	if len(pathEntropyExclusionsAdded(updated, []PathEntropyExclusion{prefix})) != 1 {
+		t.Fatal("wider prefix must trigger a reload warning")
+	}
+}
+
+func TestGraphItemIDScope(t *testing.T) {
+	t.Parallel()
+	slot := PathEntropyExclusion{Host: graphHost, PathPrefix: graphItemPrefix, GraphItemID: true}
+	for _, tc := range []struct {
+		name   string
+		change func(*PathEntropyExclusion)
+	}{
+		{"host", func(e *PathEntropyExclusion) { e.Host = "files.example" }},
+		{"scheme", func(e *PathEntropyExclusion) { e.Scheme = schemeHTTP }},
+		{"prefix", func(e *PathEntropyExclusion) { e.PathPrefix = "/v1.0/me/drive/" }},
+		{"missing drive flag", func(e *PathEntropyExclusion) { e.PathPrefix = graphDrivePrefix }},
+		{"unexpected drive flag", func(e *PathEntropyExclusion) { e.GraphDriveID = true }},
+		{"google flag", func(e *PathEntropyExclusion) { e.GoogleEditorID = true }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			bad := slot
+			tc.change(&bad)
+			if validatePathEntropyExclusions([]PathEntropyExclusion{bad}) == nil {
+				t.Fatal("accepted invalid Graph item scope")
+			}
+		})
+	}
+	prefix := slot
+	prefix.GraphItemID = false
+	if hashWithPathExclusions(t, slot) == hashWithPathExclusions(t, prefix) {
+		t.Fatal("item slot hashed as a whole prefix")
+	}
+}

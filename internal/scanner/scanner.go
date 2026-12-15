@@ -155,9 +155,9 @@ type Result struct {
 	DNSErrorKind    DNSErrorKind `json:"-"`                 // internal: DNS resolver failure subtype (set only when Class == ClassInfrastructureError on the DNS path)
 	SSRFResolvedIPs []string     `json:"-"`                 // internal: DNS answers observed by the SSRF scan on an allowed URL, for dial-time rebind detection
 	WarnMatches     []WarnMatch  `json:"warn_matches,omitempty"`
-	// GoogleEditorIDScope names the path-entropy exclusion applied to a single
+	// PathIDScope names the path-entropy exclusion applied to a single
 	// ID segment. It never includes the request's ID.
-	GoogleEditorIDScope string `json:"-"`
+	PathIDScope string `json:"-"`
 	// CredentialAudienceAllows records compiled provider-key matches allowed at
 	// their declared audience. It contains no credential material and is used by
 	// proxy audit, metrics, and receipt consumers.
@@ -1554,10 +1554,10 @@ func (s *Scanner) scanWithRateRecording(ctx context.Context, rawURL string, opti
 func (s *Scanner) scan(ctx context.Context, rawURL string, options scanOptions, minted **RateReservation) (result Result) {
 	decisions := URLDecisions{valid: true}
 	decisions.checks[urlContext] = DecisionAllowed
-	var googleEditorIDScope string
+	var pathIDScope string
 	defer func() {
 		result.Decisions = decisions
-		result.GoogleEditorIDScope = googleEditorIDScope
+		result.PathIDScope = pathIDScope
 	}()
 	now := s.currentTime()
 	decisions.checks[urlLength] = DecisionAllowed
@@ -1746,7 +1746,7 @@ func (s *Scanner) scan(ctx context.Context, rawURL string, options scanOptions, 
 		ctx = context.WithValue(ctx, oauthAuthorizationAllowanceKey{}, allowance)
 	}
 	result = s.checkEntropyWithContextAt(ctx, scanURL, now)
-	googleEditorIDScope = result.GoogleEditorIDScope
+	pathIDScope = result.PathIDScope
 	decisions.record(urlEntropy, result)
 	if !result.Allowed {
 		return result
@@ -6631,10 +6631,10 @@ func (s *Scanner) checkEntropyWithContext(ctx context.Context, parsed *url.URL) 
 
 func (s *Scanner) checkEntropyWithContextAt(ctx context.Context, parsed *url.URL, now time.Time) (result Result) {
 	relieved := false
-	var googleEditorIDScope string
+	var pathIDScope string
 	defer func() {
 		result.relief = relieved
-		result.GoogleEditorIDScope = googleEditorIDScope
+		result.PathIDScope = pathIDScope
 	}()
 	if s.entropyThreshold <= 0 {
 		return Result{Allowed: true}
@@ -6659,7 +6659,7 @@ func (s *Scanner) checkEntropyWithContextAt(ctx context.Context, parsed *url.URL
 	var path string
 	skipPath := excludedPath || routeExemptPath
 	if !skipPath {
-		path, googleEditorIDScope, skipPath = s.pathEntropyPolicyAt(parsed, now)
+		path, pathIDScope, skipPath = s.pathEntropyPolicyAt(parsed, now)
 	}
 
 	// Check path segments (skipped for excluded domains).
@@ -6796,7 +6796,9 @@ type pathEntropyExclusion struct {
 	host          string
 	pathPrefix    string
 	expires       string
-	googleIDScope string
+	idScope       string
+	pairedIDScope string
+	idBounds      func(path, prefix string) []idSpan
 }
 
 func buildPathEntropyExclusions(entries []config.PathEntropyExclusion) []pathEntropyExclusion {
@@ -6860,12 +6862,25 @@ func buildPathEntropyExclusions(entries []config.PathEntropyExclusion) []pathEnt
 			pathPrefix: prefix,
 			expires:    strings.TrimSpace(entry.Expires),
 		}
-		if entry.GoogleEditorID {
-			if !config.IsGoogleEditorIDRoute(scheme, host, prefix) {
+		if entry.GoogleEditorID || entry.GraphDriveID || entry.GraphItemID {
+			switch {
+			case entry.GoogleEditorID && !entry.GraphDriveID && !entry.GraphItemID && config.IsGoogleEditorIDRoute(scheme, host, prefix):
+				ex.idBounds = googleEditorIDBounds
+			case !entry.GoogleEditorID && entry.GraphItemID && config.IsGraphItemIDRoute(scheme, host, prefix, entry.GraphDriveID):
+				if entry.GraphDriveID {
+					ex.idBounds = graphDriveItemIDBounds
+				} else {
+					ex.idBounds = graphItemIDBounds
+				}
+			default:
 				continue
 			}
 			entry.Scheme, entry.Host, entry.PathPrefix = scheme, host, prefix
-			ex.googleIDScope = entry.RouteScope()
+			if entry.GraphDriveID && entry.GraphItemID {
+				ex.pairedIDScope = entry.RouteScope()
+				entry.GraphItemID = false
+			}
+			ex.idScope = entry.RouteScope()
 		}
 		out = append(out, ex)
 	}
@@ -6902,47 +6917,113 @@ func (s *Scanner) pathEntropyPolicyAt(parsed *url.URL, now time.Time) (scoredPat
 		if !MatchDomain(host, ex.host) {
 			continue
 		}
-		if ex.googleIDScope == "" {
+		if ex.idScope == "" {
 			if strings.HasPrefix(path, ex.pathPrefix) {
 				return scoredPath, "", true
 			}
 			continue
 		}
 		if scope == "" && isDefaultEndpointPort(parsed, scheme) {
-			if start, end, ok := googleEditorIDBounds(path, ex.pathPrefix); ok {
+			if spans := ex.idBounds(path, ex.pathPrefix); len(spans) > 0 {
 				// Keep every slash and leave the actual URL untouched. A second
 				// occurrence of the same ID still reaches the scorer.
-				scoredPath = parsed.Path[:start] + parsed.Path[end:]
-				scope = ex.googleIDScope
+				// Remove right to left so decoded offsets remain valid.
+				for i := len(spans) - 1; i >= 0; i-- {
+					span := spans[i]
+					scoredPath = scoredPath[:span.start] + scoredPath[span.end:]
+				}
+				scope = ex.idScope
+				if len(spans) == 2 {
+					scope = ex.pairedIDScope
+				}
 			}
 		}
 	}
 	return scoredPath, scope, false
 }
 
+// Match only the b! plus 64 base64url characters shown in Get drive,
+// example 2. This is a narrow example-based rule, not a general ID format.
+// https://learn.microsoft.com/graph/api/drive-get?view=graph-rest-beta
+var graphDriveIDPattern = regexp.MustCompile(`^b![A-Za-z0-9_-]{64}$`)
+
+// idSpan is a half-open byte range in the decoded path, in path order.
+type idSpan struct{ start, end int }
+
+// https://learn.microsoft.com/graph/api/driveitem-get documents the addressing
+// routes. The observed 01 + 32 base32 characters are a conservative subset.
+var graphItemIDPattern = regexp.MustCompile(`^01[A-Z2-7]{32}$`)
+
+func graphDriveIDBounds(path, prefix string) []idSpan {
+	tail, matched := strings.CutPrefix(path, prefix)
+	if !matched {
+		return nil
+	}
+	segment, _, _ := strings.Cut(tail, "/")
+	id, err := url.PathUnescape(segment)
+	if err != nil || !graphDriveIDPattern.MatchString(id) {
+		return nil
+	}
+	return []idSpan{{len(prefix), len(prefix) + len(id)}}
+}
+
+func graphDriveItemIDBounds(path, prefix string) []idSpan {
+	drive := graphDriveIDBounds(path, prefix)
+	if len(drive) == 0 {
+		return nil
+	}
+	_, rest, _ := strings.Cut(path[len(prefix):], "/")
+	tail, ok := strings.CutPrefix(rest, "items/")
+	if !ok {
+		return drive
+	}
+	return appendGraphItemID(drive, tail, drive[0].end+len("/items/"))
+}
+
+func graphItemIDBounds(path, prefix string) []idSpan {
+	tail, ok := strings.CutPrefix(path, prefix)
+	if !ok {
+		return nil
+	}
+	return appendGraphItemID(nil, tail, len(prefix))
+}
+
+func appendGraphItemID(spans []idSpan, tail string, start int) []idSpan {
+	segment, _, separated := strings.Cut(tail, "/")
+	// The colon introducing a relative path (ID:/name:) stays scored.
+	if separated {
+		segment = strings.TrimSuffix(segment, ":")
+	}
+	id, err := url.PathUnescape(segment)
+	if err != nil || !graphItemIDPattern.MatchString(id) {
+		return spans
+	}
+	return append(spans, idSpan{start, start + len(id)})
+}
+
 // googleEditorIDBounds matches the route in the escaped path and returns
 // byte offsets into the decoded path. All bytes before the ID are literal ASCII.
-func googleEditorIDBounds(path, prefix string) (start, end int, ok bool) {
+func googleEditorIDBounds(path, prefix string) []idSpan {
 	product, route, _ := strings.Cut(prefix[1:], "/")
 	tail, ok := strings.CutPrefix(path, prefix[:len(product)+2])
 	if !ok {
-		return 0, 0, false
+		return nil
 	}
 	if account, found := strings.CutPrefix(tail, "u/"); found {
 		index, rest, separated := strings.Cut(account, "/")
 		if !separated || index == "" {
-			return 0, 0, false
+			return nil
 		}
 		for i := range len(index) {
 			if !isASCIIDigit(index[i]) {
-				return 0, 0, false
+				return nil
 			}
 		}
 		tail = rest
 	}
 	tail, ok = strings.CutPrefix(tail, route)
 	if !ok {
-		return 0, 0, false
+		return nil
 	}
 	// Docs, Sheets and Slides also put a published ID after /d/e/. Forms
 	// already requires /d/e/ in its configured prefix. Drive has no /e/ form.
@@ -6952,10 +7033,10 @@ func googleEditorIDBounds(path, prefix string) (start, end int, ok bool) {
 	escapedID, _, _ := strings.Cut(tail, "/")
 	id, err := url.PathUnescape(escapedID)
 	if err != nil || id == "" || strings.ContainsAny(iterativePercentDecode(id), "/\\") {
-		return 0, 0, false
+		return nil
 	}
-	start = len(path) - len(tail)
-	return start, start + len(id), true
+	start := len(path) - len(tail)
+	return []idSpan{{start, start + len(id)}}
 }
 
 func buildQueryEntropyParamExclusions(entries []config.QueryEntropyParamExclusion) map[queryEntropyParamExclusionKey]string {

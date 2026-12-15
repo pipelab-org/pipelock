@@ -1070,7 +1070,7 @@ func pathEntropyExclusionsAdded(old, updated []PathEntropyExclusion) []string {
 	for _, entry := range canonicalPathEntropyExclusions(updated) {
 		// A nonempty list already includes the shipped ID slots. Declaring
 		// one explicitly cannot add or extend that exclusion.
-		if entry.GoogleEditorID && len(old) > 0 {
+		if (entry.GoogleEditorID || entry.GraphDriveID || entry.GraphItemID) && len(old) > 0 {
 			continue
 		}
 		tuple := pathEntropyExclusionTuple(entry)
@@ -1089,7 +1089,7 @@ func pathEntropyExclusionsRemoved(old, updated []PathEntropyExclusion) []string 
 	}
 	var removed []string
 	for _, entry := range canonicalPathEntropyExclusions(old) {
-		if entry.GoogleEditorID && len(updated) > 0 {
+		if (entry.GoogleEditorID || entry.GraphDriveID || entry.GraphItemID) && len(updated) > 0 {
 			continue
 		}
 		tuple := pathEntropyExclusionTuple(entry)
