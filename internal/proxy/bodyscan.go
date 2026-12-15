@@ -637,6 +637,38 @@ func bodyFailureLayer(result BodyScanResult, bodyBytes []byte) string {
 	return ""
 }
 
+func recordBodyDLPObservation(m *metrics.Metrics, action, agent string, matches []scanner.TextDLPMatch) {
+	if m == nil {
+		return
+	}
+	// A mixed result still represents one observed match for this request.
+	for _, match := range matches {
+		if !match.IsInspectionLimit() {
+			m.RecordBodyDLP(action, agent)
+			return
+		}
+	}
+	if len(matches) > 0 {
+		m.RecordIncompleteBodyInspection(action, agent)
+	}
+}
+
+func recordHeaderDLPObservation(m *metrics.Metrics, action, agent string, matches []scanner.TextDLPMatch) {
+	if m == nil {
+		return
+	}
+	// A mixed result still represents one observed match for this request.
+	for _, match := range matches {
+		if !match.IsInspectionLimit() {
+			m.RecordHeaderDLP(action, agent)
+			return
+		}
+	}
+	if len(matches) > 0 {
+		m.RecordIncompleteHeaderInspection(action, agent)
+	}
+}
+
 // recordIncompleteFileObservation emits the body-DLP audit event and counter
 // an inspection-limit warning already emits. An enforced hold is a block
 // record, and a credential match has already emitted this counter.
@@ -645,7 +677,7 @@ func recordIncompleteFileObservation(m *metrics.Metrics, logger *audit.Logger, c
 		return
 	}
 	if m != nil {
-		m.RecordBodyDLP(action, agent)
+		m.RecordIncompleteBodyInspection(action, agent)
 	}
 	if logger != nil {
 		logger.LogBodyDLP(ctx, action, 1, []string{result.FileInspectionIncomplete}, nil)
@@ -3292,7 +3324,7 @@ func (p *Proxy) evalHeaderDLP(ctx context.Context, e headerDLPParams) (blocked b
 	bundleRules := dlpBundleRules(headerResult.DLPMatches)
 
 	e.logger.LogHeaderDLP(e.actx, headerResult.HeaderName, action, patternNames, bundleRules, headerResult.CredentialAudienceMismatches...)
-	p.metrics.RecordHeaderDLP(action, metricAgent)
+	recordHeaderDLPObservation(p.metrics, action, metricAgent, headerResult.DLPMatches)
 
 	reason = e.reasonPrefix
 	if reason == "" {

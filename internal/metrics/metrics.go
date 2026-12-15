@@ -52,6 +52,7 @@ type Metrics struct {
 	wsRedirectHints    prometheus.Counter
 
 	// DLP / address protection / file sentry (dlp.go).
+	egress                      egressObservations
 	bodyDLPHits                 *prometheus.CounterVec
 	bodyEntropyHits             *prometheus.CounterVec
 	bodyInjectionHits           *prometheus.CounterVec
@@ -175,6 +176,7 @@ type Metrics struct {
 	evidenceFsyncErrors         *prometheus.CounterVec
 	evidenceAELRequirements     *prometheus.GaugeVec
 	evidenceSelfAuditOK         prometheus.Gauge
+	evidenceSelfAuditFailed     bool // guarded by mu, sticky until restart
 	evidenceSelfAuditFailures   *prometheus.CounterVec
 	evidenceAnchorStateSkipped  prometheus.Counter
 	evidenceAutoAnchorAttempts  prometheus.Counter
