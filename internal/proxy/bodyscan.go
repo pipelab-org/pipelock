@@ -585,7 +585,7 @@ func microsoftRefreshTexts(ctx context.Context, req BodyScanRequest, buf []byte,
 		return false
 	}
 	index, allows, excused := req.Scanner.MicrosoftRefreshAudience(ctx, buf, req.suppressTarget(), req.Method, req.ContentType)
-	if index < 0 || index >= len(extracted.Texts) || microsoftRefreshJoinHasOther(ctx, req, buf, *extracted, excused) {
+	if index < 0 || index >= len(extracted.Texts) || microsoftRefreshJoinHasOther(ctx, req, buf, *extracted, index, excused) {
 		return false
 	}
 	extracted.Texts = slices.Clone(extracted.Texts)
@@ -598,11 +598,40 @@ func microsoftRefreshTexts(ctx context.Context, req BodyScanRequest, buf []byte,
 	return true
 }
 
-// microsoftRefreshJoinHasOther scans every body view with the refresh value
-// still present. Joined views can rebuild a credential split between that
-// value and another field; anything other than an excused partial finding
-// keeps ordinary scanning.
-func microsoftRefreshJoinHasOther(ctx context.Context, req BodyScanRequest, buf []byte, extracted bodyDLPTextExtraction, excused []scanner.MicrosoftRefreshExcused) bool {
+// microsoftRefreshJoinHasOther rescans every body view with only the excused
+// ranges of the refresh value replaced by a space. The rest of the value
+// stays in place, so joined views can still rebuild a credential split with
+// another field, and an excused span cannot hide a later match of the same
+// pattern. Only an exact excused repeat, such as one in the raw document, is
+// tolerated; anything else keeps ordinary scanning.
+func microsoftRefreshJoinHasOther(ctx context.Context, req BodyScanRequest, buf []byte, extracted bodyDLPTextExtraction, index int, excused []scanner.MicrosoftRefreshExcused) bool {
+	token := extracted.Texts[index]
+	neutral := []byte(token)
+	for _, e := range excused {
+		if e.Start < 0 || e.End > len(neutral) || e.Start >= e.End {
+			return true
+		}
+		for i := e.Start; i < e.End; i++ {
+			neutral[i] = ' '
+		}
+	}
+	swap := func(texts []string) []string {
+		out := slices.Clone(texts)
+		for i, text := range out {
+			if text == token {
+				out[i] = string(neutral)
+			}
+		}
+		return out
+	}
+	extracted.Texts = swap(extracted.Texts)
+	extracted.GenericTexts = swap(extracted.GenericTexts)
+	extracted.ProviderOpaqueTexts = swap(extracted.ProviderOpaqueTexts)
+	groups := make([][]string, len(extracted.DLPFieldGroups))
+	for i, group := range extracted.DLPFieldGroups {
+		groups[i] = swap(group)
+	}
+	extracted.DLPFieldGroups = groups
 	var matches []scanner.TextDLPMatch
 	for _, view := range bodyDLPExtractionViews(buf, extracted, nil) {
 		matches = append(matches, scanBodyTextViewsForDLPWithAudience(ctx, req.Scanner, view, req.suppressTarget(), nil, nil, false, nil, "body", nil)...)
@@ -610,7 +639,9 @@ func microsoftRefreshJoinHasOther(ctx context.Context, req BodyScanRequest, buf 
 	matches = append(matches, scanProviderOpaqueTextsForDLPWithAudience(ctx, req.Scanner, extracted.ProviderOpaqueTexts, req.suppressTarget(), nil, nil, false, nil, "body", nil)...)
 	for _, match := range matches {
 		identity, ok := match.ValueIdentity()
-		if !ok || !slices.Contains(excused, scanner.MicrosoftRefreshExcused{PatternName: match.PatternName, Identity: identity}) {
+		if !ok || !slices.ContainsFunc(excused, func(e scanner.MicrosoftRefreshExcused) bool {
+			return e.PatternName == match.PatternName && e.Identity == identity
+		}) {
 			return true
 		}
 	}

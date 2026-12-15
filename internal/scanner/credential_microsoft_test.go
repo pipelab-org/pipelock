@@ -32,7 +32,7 @@ func TestMicrosoftRefreshAudience(t *testing.T) {
 		{"domain", "tenant.example", grant + token, true},
 		{"guid", "00000000-0000-0000-0000-000000000000", grant + token, true},
 		{"organizations", "organizations", grant + token, true},
-		{"encoded partial", "consumers", grant + base64.StdEncoding.EncodeToString([]byte(token)), true},
+		{"encoded partial refuses", "consumers", grant + base64.StdEncoding.EncodeToString([]byte(token)), false},
 		{"missing tenant", "", grant + token, false},
 		{"dot", "..", grant + token, false},
 		{"empty label", "a..b", grant + token, false},

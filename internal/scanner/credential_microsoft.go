@@ -5,6 +5,7 @@ package scanner
 
 import (
 	"context"
+	"crypto/sha256"
 	"mime"
 	"net/http"
 	"net/url"
@@ -23,11 +24,13 @@ var (
 )
 
 // MicrosoftRefreshExcused names one partial finding the qualification
-// excused. Cross-field views may repeat exactly this finding; any other
-// finding in them keeps ordinary body scanning.
+// excused and its byte range in the decoded refresh value. The caller
+// neutralizes only these ranges and rescans every body view; any other
+// finding keeps ordinary body scanning.
 type MicrosoftRefreshExcused struct {
 	PatternName string
 	Identity    [32]byte
+	Start, End  int
 }
 
 // MicrosoftRefreshAudience returns the value index in the ordered form
@@ -80,14 +83,78 @@ func (s *Scanner) MicrosoftRefreshAudience(ctx context.Context, body []byte, tar
 			if !ok {
 				return -1, nil, nil
 			}
+			excuse, ok := microsoftExcusedRange(token, view, m, identity, excused)
+			if !ok {
+				return -1, nil, nil
+			}
 			allows = append(allows, CredentialAudienceAllow{PatternName: m.PatternName, Surface: microsoftRefreshSurface, Destination: host})
-			excused = append(excused, MicrosoftRefreshExcused{PatternName: m.PatternName, Identity: identity})
+			excused = append(excused, excuse)
 		}
 	}
 	if ctx.Err() != nil {
 		return -1, nil, nil
 	}
 	return index, allows, excused
+}
+
+// microsoftExcusedRange locates a finding in the decoded value. A finding in
+// the decoded value must hash to its identity at its own byte range. A
+// finding in the raw form value must repeat one already located there.
+// Anything that cannot be located refuses.
+func microsoftExcusedRange(token, view string, m TextDLPMatch, identity [32]byte, prior []MicrosoftRefreshExcused) (MicrosoftRefreshExcused, bool) {
+	if view != token {
+		for _, p := range prior {
+			if p.PatternName == m.PatternName && p.Identity == identity {
+				return p, true
+			}
+		}
+		return MicrosoftRefreshExcused{}, false
+	}
+	span := m.Span()
+	// Spans use the offsets of the view that matched. The normalized view
+	// keeps the decoded value's offsets (case-insensitive patterns hash the
+	// ASCII-lowered bytes); the dot-collapsed view drops dots first. Map either
+	// back to the decoded value. Any other normalization cannot be located.
+	for _, collapse := range []bool{false, true} {
+		text, offsets := token, []int(nil)
+		if collapse {
+			text, offsets = microsoftDropDots(token)
+		}
+		if span.ByteStart < 0 || span.ByteEnd <= span.ByteStart || span.ByteEnd > len(text) {
+			continue
+		}
+		part := text[span.ByteStart:span.ByteEnd]
+		lowered := strings.ToLower(part)
+		if sha256.Sum256([]byte(part)) != identity && (len(lowered) != len(part) || sha256.Sum256([]byte(lowered)) != identity) {
+			continue
+		}
+		if !collapse {
+			return MicrosoftRefreshExcused{PatternName: m.PatternName, Identity: identity, Start: span.ByteStart, End: span.ByteEnd}, true
+		}
+		// A dot-collapsed match can run on across later segments. Accept it
+		// only as a repeat of a run already located in the decoded value, and
+		// neutralize only that run so the rescan still sees what follows.
+		start, end := offsets[span.ByteStart], offsets[span.ByteEnd-1]+1
+		for _, p := range prior {
+			if p.PatternName == m.PatternName && p.Start == start && p.End <= end {
+				return MicrosoftRefreshExcused{PatternName: m.PatternName, Identity: identity, Start: p.Start, End: p.End}, true
+			}
+		}
+	}
+	return MicrosoftRefreshExcused{}, false
+}
+
+// microsoftDropDots removes dots and records each kept byte's offset in s.
+func microsoftDropDots(s string) (string, []int) {
+	var b strings.Builder
+	offsets := make([]int, 0, len(s))
+	for i := 0; i < len(s); i++ {
+		if s[i] != '.' {
+			b.WriteByte(s[i])
+			offsets = append(offsets, i)
+		}
+	}
+	return b.String(), offsets
 }
 
 // Require key=value for every pair so the index agrees with the proxy's
