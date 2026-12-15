@@ -585,13 +585,6 @@ var asciiUniformByteGlue = func() [utf8.RuneSelf]bool {
 	return t
 }()
 
-func isUniformByteGlueRune(r rune) bool {
-	if r < utf8.RuneSelf {
-		return r >= 0 && asciiUniformByteGlue[r]
-	}
-	return unicode.IsLetter(r)
-}
-
 func hasUniformByteGlueRun(s string) bool {
 	return len(uniformByteGlueRuns(s)) > 0
 }

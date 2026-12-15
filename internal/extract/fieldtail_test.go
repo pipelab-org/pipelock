@@ -388,3 +388,22 @@ func TestFieldTailsBudgetRefusalStillTracksPath(t *testing.T) {
 		t.Fatal("reset kept the lost-tail state")
 	}
 }
+
+func TestFieldTailsAppendViewIncludesRuneAlignedSuffix(t *testing.T) {
+	tails := NewFieldTails("")
+	first := "朝" + strings.Repeat("A", FieldTailBytes-2)
+	tails.Advance(ParseFieldTailFrame([]byte(`{"delta":"`+first+`"}`)), false)
+	views := tails.Views(ParseFieldTailFrame([]byte(`{"delta":"B"}`)))
+	joined := joinedViews(views)
+	wantRuneAligned := strings.Repeat("A", FieldTailBytes-2) + "B"
+	found := false
+	for _, v := range joined {
+		if v == wantRuneAligned {
+			found = true
+			break
+		}
+	}
+	if !found {
+		t.Fatalf("expected rune-aligned 512-byte suffix view %q (len=%d) in %d views", wantRuneAligned[:16]+"...", len(wantRuneAligned), len(joined))
+	}
+}

@@ -29,6 +29,51 @@ func TestDLPDeltaGroup_PromotedGenericCredentialAnchors(t *testing.T) {
 	envSecret := "VENDOR_API_" + "KEY=" + "AbCdEfGh12345678"
 	urlSecret := "?pass" + "word=" + "supersecretval99"
 
+	// Verify Environment Variable Secret and Credential in URL were promoted out of
+	// alwaysRun into dlpDelta.configured.prefixes and that proveCleanWithEdits
+	// certifies benign deltas while rejecting secret-bearing deltas directly.
+	g := &sc.dlpDelta.configured
+	alwaysSet := make(map[int]bool, len(g.alwaysRun))
+	for _, idx := range g.alwaysRun {
+		alwaysSet[idx] = true
+	}
+	promotedTargets := map[string]bool{
+		"Environment Variable Secret": false,
+		"Credential in URL":           false,
+	}
+	for idx, p := range g.patterns {
+		if _, want := promotedTargets[p.name]; !want {
+			continue
+		}
+		if alwaysSet[idx] {
+			t.Fatalf("pattern %q (idx=%d) remained in dlpDelta.configured.alwaysRun instead of being promoted", p.name, idx)
+		}
+		for _, pfx := range g.prefixes {
+			for _, pi := range pfx.indices {
+				if pi == idx {
+					promotedTargets[p.name] = true
+					break
+				}
+			}
+		}
+	}
+	for name, mapped := range promotedTargets {
+		if !mapped {
+			t.Fatalf("pattern %q was not mapped to any promoted anchor in dlpDelta.configured.prefixes", name)
+		}
+	}
+	parentText := strings.Repeat("The quick brown fox jumps over the lazy dog. ", 25)
+	parentBits := computePrefixBits(g, parentText)
+	if _, ok := g.proveCleanWithEdits(parentText[10:]+"quiet prose ", parentText, 10, 0, len(parentText)-10, parentBits, false, textDLPAllPatterns, false, false); !ok {
+		t.Fatal("expected proveCleanWithEdits to certify benign rolling delta with promoted anchors")
+	}
+	if _, ok := g.proveCleanWithEdits(parentText[10:]+envSecret+" ", parentText, 10, 0, len(parentText)-10, parentBits, true, textDLPAllPatterns, false, false); ok {
+		t.Fatal("expected proveCleanWithEdits to reject rolling delta introducing Environment Variable Secret")
+	}
+	if _, ok := g.proveCleanWithEdits(parentText[10:]+"https://api.vendor.example/items"+urlSecret+"&ok=1", parentText, 10, 0, len(parentText)-10, parentBits, true, textDLPAllPatterns, false, false); ok {
+		t.Fatal("expected proveCleanWithEdits to reject rolling delta introducing Credential in URL")
+	}
+
 	cases := []struct {
 		name   string
 		events []string

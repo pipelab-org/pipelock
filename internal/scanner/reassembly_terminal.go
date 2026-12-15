@@ -599,7 +599,7 @@ func (s *assembledScan) produce(id int, view string, begin, finish int) bool {
 func (p *reassemblyPlan) admitsAssembledView(text string) bool {
 	probe := assembledBudget{admissionOnly: true}
 	assembledLayer(p, text, &probe, 0)
-	return probe.admitted || p.assembled.nestedHex && assembledOuterAdmits(p, text, 0)
+	return probe.admitted || p.assembled.nestedHex && assembledOuterAdmits(p, text)
 }
 
 type assembledScratch struct {

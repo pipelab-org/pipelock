@@ -73,11 +73,16 @@ func (w *ResponseEvent) decoded(sc *Scanner, text string) *responseMatchMemo {
 
 // ScanEvent performs the same assessment as Scan with optional per-event scratch.
 func (r *RollingResponse) ScanEvent(ctx context.Context, sc *Scanner, text, target string, suppress []config.SuppressEntry, work *ResponseEvent) ResponseScanResult {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	hadStreamParent := r.streamParent != nil
 	if res, ok := r.tryStreamDelta(ctx, sc, text); ok {
-		r.streamMisses = 0
-		r.streamCooldown = 0
-		r.streamHits++
+		if !res.Failed() {
+			r.streamMisses = 0
+			r.streamCooldown = 0
+			r.streamHits++
+		}
 		return res
 	}
 	if hadStreamParent {
@@ -112,7 +117,14 @@ func (r *RollingResponse) ScanEvent(ctx context.Context, sc *Scanner, text, targ
 	r.scanner, r.parent, r.streamParent = sc, nil, nil
 	if ctx.Err() == nil && result.Clean && !result.Failed() && !result.InspectionIncomplete {
 		if r.streamCooldown == 0 && len(result.Matches) == 0 && len(result.WarnedMatches) == 0 && len(result.SuppressedMatches) == 0 && len(result.ObservedCoreMatches) == 0 && !result.StegoDetected {
-			if sp := r.buildStreamParent(sc, text); sp != nil {
+			sp := r.buildStreamParent(sc, text)
+			if ctx.Err() != nil {
+				return ResponseScanResult{
+					Clean:     false,
+					ScanError: ctx.Err().Error(),
+				}
+			}
+			if sp != nil {
 				r.streamParent = sp
 				return result
 			}

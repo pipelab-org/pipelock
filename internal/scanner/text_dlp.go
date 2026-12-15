@@ -915,8 +915,9 @@ func (s *Scanner) scanTextDLPViews(ctx context.Context, text, cardView string, o
 				cardOpts.scanSecretLeak = false
 				cards := s.scanTextForDLPWithDecodes(ctx, text, cardOpts, cardMemo)
 				cards = finishAssembled(cards, cardMemo)
+				cardShortcutOK := !cards.Incomplete && !cardMemo.incomplete && !cardMemo.reassemblyIncomplete && ctx.Err() == nil
 				cardMemo.releaseTextDecodingMemo()
-				if !cards.Incomplete && !cardMemo.incomplete && !cardMemo.reassemblyIncomplete && ctx.Err() == nil {
+				if cardShortcutOK {
 					allowance.used = cardAllowance.used
 					original = cards
 					terminalMemos = nil

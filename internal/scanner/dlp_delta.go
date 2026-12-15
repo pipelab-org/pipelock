@@ -461,13 +461,21 @@ func countNonDot(s string) int {
 	return n
 }
 
+// dlpDeltaMaxBytes bounds rolling-window DLP delta caching to stream-tail-sized
+// inputs so multi-megabyte single-message payloads never enter the parent ring.
+const dlpDeltaMaxBytes = 128 << 10
+
 // dlpRollingShift checks whether child shares an exact suffix-prefix overlap
 // with parent: parent[drop:] == child[:kept], with kept >= max(256, len(child)/2).
 func dlpRollingShift(parent, child string) (drop, kept int, ok bool) {
-	if len(parent) < 256 || len(child) < dlpDeltaMinBytes {
+	return dlpRollingShiftBounded(parent, child, 256, dlpDeltaMinBytes, 256)
+}
+
+func dlpRollingShiftBounded(parent, child string, minParent, minChild, minOverlap int) (drop, kept int, ok bool) {
+	if len(parent) < minParent || len(child) < minChild {
 		return 0, 0, false
 	}
-	minKept := max(256, len(child)/2)
+	minKept := max(minOverlap, len(child)/2)
 	if len(parent) <= len(child) && len(parent) >= minKept && child[:len(parent)] == parent {
 		return 0, len(parent), true
 	}
@@ -477,18 +485,35 @@ func dlpRollingShift(parent, child string) (drop, kept int, ok bool) {
 	if len(parent) < minKept {
 		return 0, 0, false
 	}
+	minDrop := max(0, len(parent)-len(child))
 	maxDrop := len(parent) - minKept
+	if minDrop > maxDrop {
+		return 0, 0, false
+	}
+	const (
+		maxRollingShiftAttempts     = 32
+		maxRollingShiftCompareBytes = 256 << 10
+	)
 	anchor := child[:16]
 	searchLimit := min(len(parent), maxDrop+len(anchor))
-	for off := 0; off <= maxDrop; {
+	attempts := 0
+	compared := 0
+	for off := minDrop; off <= maxDrop; {
 		idx := strings.Index(parent[off:searchLimit], anchor)
 		if idx < 0 {
 			return 0, 0, false
 		}
 		d := off + idx
 		k := len(parent) - d
-		if k <= len(child) && parent[d:] == child[:k] {
-			return d, k, true
+		attempts++
+		if attempts > maxRollingShiftAttempts || compared > maxRollingShiftCompareBytes {
+			return 0, 0, false
+		}
+		if k <= len(child) && parent[len(parent)-16:] == child[k-16:k] {
+			compared += k
+			if parent[d:] == child[:k] {
+				return d, k, true
+			}
 		}
 		off = d + 1
 	}
@@ -1542,7 +1567,7 @@ func (s *Scanner) tryDLPDeltaClean(ctx context.Context, text string, opts textDL
 	if opts.receiptCards || s.hasDLPKeywords() || decodes.keywordMode || opts.protocolSuffix != "" || len(s.canaryTokens) > 0 {
 		return TextDLPResult{}, false
 	}
-	if len(text) < dlpDeltaMinBytes || len(text) > maxDecodeTotalBytes || decodes.terminalCanceled() || ctx.Err() != nil {
+	if len(text) < dlpDeltaMinBytes || len(text) > dlpDeltaMaxBytes || decodes.terminalCanceled() || ctx.Err() != nil {
 		return TextDLPResult{}, false
 	}
 	if !decodes.reassemblyKindInsensitive {
@@ -1624,10 +1649,11 @@ func (s *Scanner) tryDLPDeltaClean(ctx context.Context, text string, opts textDL
 		}
 	}
 
+	cleanedAppended := cleaned[keptCleaned:]
 	var compacted string
 	var compactDrop, keptCompact int
-	appCompacted := stripASCIIWhitespace(appended)
-	hasCompact := parent.hasCompact || len(appCompacted) != len(appended)
+	appCompacted := stripASCIIWhitespace(cleanedAppended)
+	hasCompact := parent.hasCompact || len(appCompacted) != len(cleanedAppended)
 	if !hasCompact {
 		compacted = cleaned
 		compactDrop = cleanedDrop
@@ -1645,7 +1671,6 @@ func (s *Scanner) tryDLPDeltaClean(ctx context.Context, text string, opts textDL
 		}
 	}
 
-	cleanedAppended := cleaned[keptCleaned:]
 	hadDot := parent.hadDot || strings.IndexByte(cleanedAppended, '.') >= 0
 	var dotless string
 	var dotDrop, keptDot int
@@ -2110,7 +2135,7 @@ func (s *Scanner) recordDLPDeltaParent(
 	if opts.receiptCards || s.hasDLPKeywords() || decodes.keywordMode || opts.protocolSuffix != "" || len(s.canaryTokens) > 0 {
 		return
 	}
-	if len(text) < dlpDeltaMinBytes || len(text) > maxDecodeTotalBytes {
+	if len(text) < dlpDeltaMinBytes || len(text) > dlpDeltaMaxBytes {
 		return
 	}
 	if decodes.incomplete || decodes.reassemblyIncomplete || decodes.terminalCanceled() || ctx.Err() != nil {
@@ -2281,35 +2306,7 @@ type binaryMatchState struct {
 }
 
 func dlpRollingShiftMin(parent, child string, minBytes int) (drop, kept int, ok bool) {
-	if len(parent) < 128 || len(child) < minBytes {
-		return 0, 0, false
-	}
-	minKept := max(128, len(child)/2)
-	if len(parent) <= len(child) && len(parent) >= minKept && child[:len(parent)] == parent {
-		return 0, len(parent), true
-	}
-	if len(parent) == len(child) && parent == child {
-		return 0, len(parent), true
-	}
-	if len(parent) < minKept {
-		return 0, 0, false
-	}
-	maxDrop := len(parent) - minKept
-	anchor := child[:16]
-	searchLimit := min(len(parent), maxDrop+len(anchor))
-	for off := 0; off <= maxDrop; {
-		idx := strings.Index(parent[off:searchLimit], anchor)
-		if idx < 0 {
-			return 0, 0, false
-		}
-		d := off + idx
-		k := len(parent) - d
-		if k <= len(child) && parent[d:] == child[:k] {
-			return d, k, true
-		}
-		off = d + 1
-	}
-	return 0, 0, false
+	return dlpRollingShiftBounded(parent, child, 128, minBytes, 128)
 }
 
 // findBinaryASCIICuts finds exact byte cut positions (cutL in parent, cutR in

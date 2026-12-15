@@ -136,16 +136,17 @@ func TestStreamPhaseArena_DifferentialStrippedCarrierDecodes(t *testing.T) {
 	t.Cleanup(sc.Close)
 
 	arena := NewStreamPhaseArena(sc.reassemblyPlan)
-	samples := []string{
+	supportedSamples := []string{
 		`{"delta":"The quick brown fox jumps over 12345 lazy dogs"}`,
 		`{"delta":"abc+/def-_0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ"}`,
 		strings.Repeat(`{"k":"hello world 1234"}`, 80),
-		strings.Repeat(`{"k":"hello world 1234"}`, 300), // > 4096 symbols
+		strings.Repeat(`{"k":"hello world 1234"}`, 300), // > 4096 symbols (handled as empty)
 		`{"a":"` + base64.RawStdEncoding.EncodeToString([]byte("secret-value-0123456789")) + `"}`,
 		`{"a":"` + base32.StdEncoding.WithPadding(base32.NoPadding).EncodeToString([]byte("secret-value-0123456789")) + `"}`,
 	}
 
-	for idx, s := range samples {
+	var b64Handled [5]int
+	for idx, s := range supportedSamples {
 		for crop := 0; crop < min(12, len(s)-8); crop++ {
 			sub := s[crop:]
 			rawL, rawR, ok := arena.SyncTail(sub)
@@ -165,8 +166,9 @@ func TestStreamPhaseArena_DifferentialStrippedCarrierDecodes(t *testing.T) {
 				} {
 					gotPad, gotRaw, handled := arena.ArenaStrippedCarrierDecodes(tc.codec, rawL, rawR, minPrefix)
 					if !handled {
-						continue
+						t.Fatalf("supported sample %d crop %d codec %d minPrefix %d: expected handled=true", idx, crop, tc.codec, minPrefix)
 					}
+					b64Handled[tc.codec]++
 					var wantPad, wantRaw string
 					if norm := normalizeEncodedToken(sub, tc.tok); norm != "" {
 						buf := make([]byte, base64DecodeScratchLen(norm))
@@ -189,8 +191,9 @@ func TestStreamPhaseArena_DifferentialStrippedCarrierDecodes(t *testing.T) {
 				} {
 					gotPad, gotRaw, handled := arena.ArenaStrippedCarrierDecodes(tc.codec, rawL, rawR, minPrefix)
 					if !handled {
-						continue
+						t.Fatalf("supported sample %d crop %d codec %d minPrefix %d: expected handled=true", idx, crop, tc.codec, minPrefix)
 					}
+					b64Handled[tc.codec]++
 					var wantPad, wantRaw string
 					var norm string
 					if tc.tok == encodedTokenBase32 {
@@ -213,6 +216,20 @@ func TestStreamPhaseArena_DifferentialStrippedCarrierDecodes(t *testing.T) {
 				}
 			}
 		}
+	}
+	for codec := 1; codec <= 4; codec++ {
+		if b64Handled[codec] == 0 {
+			t.Fatalf("codec %d was never handled on supported fixtures", codec)
+		}
+	}
+	// Verify padded Base32 with trailing symbols falls back cleanly to canonical decoding.
+	paddedB32 := `{"a":"MZXW6YQ=EXTRA"}`
+	rawL, rawR, ok := arena.SyncTail(paddedB32)
+	if !ok {
+		t.Fatal("padded Base32 fallback sample: SyncTail failed")
+	}
+	if _, _, handled := arena.ArenaStrippedCarrierDecodes(3, rawL, rawR, 0); handled {
+		t.Fatal("padded Base32 with trailing symbols: expected handled=false fallback")
 	}
 }
 
@@ -397,5 +414,47 @@ func TestStreamPhaseArena_Base32PaddingParity(t *testing.T) {
 				}
 			}
 		}
+	}
+}
+
+func TestStreamPhaseArena_LongRollingStreamExceeds96KiBStaysAccelerated(t *testing.T) {
+	sc := MustNew(testConfig())
+	t.Cleanup(sc.Close)
+	arena := NewStreamPhaseArena(sc.reassemblyPlan)
+
+	const winLen = 16 << 10
+	chunk := strings.Repeat("ordinary rolling prose words ", 4)
+	win := strings.Repeat(chunk, winLen/len(chunk)+1)
+	win = win[len(win)-winLen:]
+
+	// Append >120 KiB of deltas across rolling windows (past the 96 KiB
+	// phaseArenaMaxSymbols limit) and verify the arena rebuilds cleanly
+	// instead of setting a.failed permanently.
+	totalAppended := 0
+	for step := 0; totalAppended < 120<<10; step++ {
+		delta := fmt.Sprintf("step%05d quiet rolling text ", step)
+		totalAppended += len(delta)
+		win = win[len(delta):] + delta
+		rawL, rawR, ok := arena.SyncTail(win)
+		if !ok || arena.failed || rawR-rawL != len(win) {
+			t.Fatalf("step %d (appended=%d): SyncTail failed=%v ok=%v span=%d want=%d",
+				step, totalAppended, arena.failed, ok, rawR-rawL, len(win))
+		}
+	}
+}
+
+func TestStreamPhaseArena_SyncTailBoundedOnRepetitiveShorterWindow(t *testing.T) {
+	sc := MustNew(testConfig())
+	t.Cleanup(sc.Close)
+	arena := NewStreamPhaseArena(sc.reassemblyPlan)
+
+	first := strings.Repeat("a", 40<<10) + "X"
+	if _, _, ok := arena.SyncTail(first); !ok {
+		t.Fatal("initial SyncTail failed")
+	}
+	second := strings.Repeat("a", 30<<10) + "Y"
+	rawL, rawR, ok := arena.SyncTail(second)
+	if !ok || rawR-rawL != len(second) || string(arena.slab[rawL:rawR]) != second {
+		t.Fatalf("shorter repetitive SyncTail failed: ok=%v span=%d want=%d", ok, rawR-rawL, len(second))
 	}
 }

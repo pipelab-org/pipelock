@@ -159,3 +159,44 @@ func TestScanA2AStream_SpentTailBudgetFollowsAction(t *testing.T) {
 		}
 	})
 }
+
+func TestSSEFieldCleanRing_EnforcesPerStreamByteBudget(t *testing.T) {
+	dlpRings := make(map[string]*sseFieldCleanRing)
+	injRings := make(map[string]*sseFieldCleanRing)
+	streamBytes := 0
+	const maxBytes = 128 << 10
+
+	// Try to insert 32 keys * 16 distinct 60 KiB values (~30 MiB) across both rings.
+	for k := range 32 {
+		key := fmt.Sprintf("field_%02d", k)
+		for v := range 16 {
+			val := fmt.Sprintf("v%02d_%02d_", k, v) + strings.Repeat("x", 60<<10)
+			recordSSEFieldCleanRing(dlpRings, key, val, &streamBytes, maxBytes)
+			recordSSEFieldCleanRing(injRings, key, val, &streamBytes, maxBytes)
+		}
+	}
+	if streamBytes > maxBytes {
+		t.Fatalf("clean-field rings exceeded per-stream byte budget: got %d > %d", streamBytes, maxBytes)
+	}
+	actual := 0
+	for _, m := range []map[string]*sseFieldCleanRing{dlpRings, injRings} {
+		for _, r := range m {
+			for i := 0; i < r.count; i++ {
+				actual += len(r.entries[i])
+			}
+		}
+	}
+	if actual != streamBytes || actual > maxBytes {
+		t.Fatalf("byte accounting mismatch: tracked=%d actual=%d max=%d", streamBytes, actual, maxBytes)
+	}
+	// Deleting a key must release its bytes back to the shared budget.
+	for key := range dlpRings {
+		deleteSSEFieldCleanRing(dlpRings, key, &streamBytes)
+	}
+	for key := range injRings {
+		deleteSSEFieldCleanRing(injRings, key, &streamBytes)
+	}
+	if streamBytes != 0 {
+		t.Fatalf("expected 0 bytes after deleting all rings, got %d", streamBytes)
+	}
+}

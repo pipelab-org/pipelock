@@ -52,8 +52,11 @@ func TestDLPDelta_DifferentialAndAdversarialEdges(t *testing.T) {
 	splitHexRun := fmt.Sprintf(`"%s","%s"`, awsHex[:len(awsHex)/2], awsHex[len(awsHex)/2:])
 
 	cases := []struct {
-		name   string
-		events []string
+		name               string
+		events             []string
+		explicitDropOne    bool
+		wantCroppedPrefix  string
+		wantCroppedFinding bool
 	}{
 		{
 			name:   "benign_typed_sliding",
@@ -88,6 +91,9 @@ func TestDLPDelta_DifferentialAndAdversarialEdges(t *testing.T) {
 				[]string{"9" + fakeSSN + " " + strings.Repeat(baseChunk, 8)},
 				baseChunk,
 			),
+			explicitDropOne:    true,
+			wantCroppedPrefix:  fakeSSN,
+			wantCroppedFinding: true,
 		},
 		{
 			name: "cropped_non_card_becomes_card_at_byte_0",
@@ -95,6 +101,9 @@ func TestDLPDelta_DifferentialAndAdversarialEdges(t *testing.T) {
 				[]string{"9" + fakeVisa + " " + strings.Repeat(baseChunk, 8)},
 				baseChunk,
 			),
+			explicitDropOne:    true,
+			wantCroppedPrefix:  fakeVisa,
+			wantCroppedFinding: true,
 		},
 		{
 			name: "corroborated_card_delayed_keyword",
@@ -161,17 +170,25 @@ func TestDLPDelta_DifferentialAndAdversarialEdges(t *testing.T) {
 			for step, ev := range tc.events {
 				nextEvent()
 				win += ev
-				if len(win) > maxWin {
-					// Special case for byte-0 crop tests: drop exactly 1 byte so '9' falls off!
-					if strings.HasPrefix(win, "9") && step > 0 {
-						win = win[1:]
-					} else {
-						win = win[len(win)-maxWin:]
+				if tc.explicitDropOne && step == 1 {
+					if !strings.HasPrefix(win, "9") {
+						t.Fatalf("expected leading '9' before explicit drop, got prefix %q", win[:min(24, len(win))])
 					}
+					win = win[1:]
+					if !strings.HasPrefix(win, tc.wantCroppedPrefix) {
+						t.Fatalf("after 1-byte drop expected left edge %q, got %q", tc.wantCroppedPrefix, win[:min(len(tc.wantCroppedPrefix)+4, len(win))])
+					}
+				} else if len(win) > maxWin {
+					win = win[len(win)-maxWin:]
 				}
 				SyncStreamWindow(ctx, s, "slot", win, "")
 				got := s.ScanTextForDLPWithCardView(ctx, win, win)
 				want := s.ScanTextForDLPWithCardView(context.Background(), win, win)
+				if tc.explicitDropOne && step == 1 && tc.wantCroppedFinding {
+					if want.Clean || len(want.Findings()) == 0 {
+						t.Fatalf("expected canonical finding after 1-byte front drop for %s, got %+v", tc.name, want)
+					}
+				}
 				if !reflect.DeepEqual(got, want) {
 					t.Fatalf("step %d mismatch (len=%d):\n got: %+v\nwant: %+v", step, len(win), got, want)
 				}
@@ -196,4 +213,43 @@ func repeatSlice(s string, n int) []string {
 		out[i] = s
 	}
 	return out
+}
+
+func TestDLPDelta_CardTextCompactionWithRemovedControlsParity(t *testing.T) {
+	cfg := config.Defaults()
+	cfg.Internal = nil
+	cfg.DLP.ScanEnv = false
+	sc := MustNew(cfg)
+	t.Cleanup(sc.Close)
+
+	ctx, nextEvent, release := WithStreamSharedDecodes(context.Background())
+	defer release()
+
+	parent := strings.Repeat("ordinary card prose with spaces ", 25)
+	child := parent + "trail\x01\x02 value"
+
+	nextEvent()
+	SyncStreamWindow(ctx, sc, "cardctrl", parent, "")
+	if r := sc.ScanTextForDLPWithCardView(ctx, parent, parent); !r.Clean {
+		t.Fatalf("expected clean parent, got %+v", r)
+	}
+
+	nextEvent()
+	SyncStreamWindow(ctx, sc, "cardctrl", child, "")
+	got := sc.ScanTextForDLPWithCardView(ctx, child, child)
+	want := sc.ScanTextForDLPWithCardView(context.Background(), child, child)
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("card control compaction parity mismatch:\n got=%+v\nwant=%+v", got, want)
+	}
+
+	shared := sharedDecodesFrom(ctx)
+	shared.mu.Lock()
+	defer shared.mu.Unlock()
+	for _, p := range shared.dlpDelta {
+		if p != nil && p.text == child && p.hasCompact {
+			if wantCompacted := stripASCIIWhitespace(p.cleaned); p.compacted != wantCompacted {
+				t.Fatalf("stored compacted view diverged from stripASCIIWhitespace(cleaned): got %q want %q", p.compacted, wantCompacted)
+			}
+		}
+	}
 }

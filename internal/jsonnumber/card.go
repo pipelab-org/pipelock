@@ -192,7 +192,7 @@ func appendCardSubrunsSpans(runs []CardRun, spans [][2]int, pieces []cardPiece) 
 				spaceLen += len(sp)
 			} else {
 				if spaceHeap == nil {
-					spaceHeap = make([]byte, spaceLen, spaceLen+needSpace+32)
+					spaceHeap = make([]byte, spaceLen)
 					copy(spaceHeap, spaceBuf[:spaceLen])
 				}
 				if end > start {

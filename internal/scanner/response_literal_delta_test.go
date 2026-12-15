@@ -26,6 +26,7 @@ func TestResponseLiteralDeltaMatchesWholeSearch(t *testing.T) {
 	}
 	literals := []string{"ignore", "IGNORE", "prior", "PRIOR", "instructions", "INSTRUCTIONS", "system", "SYSTEM", "SSYSTEM", "K", "k", "é", "É", "�", "日本", "the the", "THE THE", "zz", "a a", "A A", "Ka", "KA", "\xff", " "}
 	decided, present := 0, 0
+	editedDecided, editedPresent, editedAbsent := 0, 0, 0
 	for round := range 3000 {
 		parent := build(200 + rng.IntN(600))
 		var child string
@@ -62,6 +63,7 @@ func TestResponseLiteralDeltaMatchesWholeSearch(t *testing.T) {
 		if delta == nil {
 			continue
 		}
+		edited := child != parent
 		foldedChild := responseSimpleFold(child)
 		for _, literal := range literals {
 			for _, fold := range []bool{false, true} {
@@ -78,14 +80,23 @@ func TestResponseLiteralDeltaMatchesWholeSearch(t *testing.T) {
 				if want {
 					present++
 				}
+				if edited {
+					editedDecided++
+					if want {
+						editedPresent++
+					} else {
+						editedAbsent++
+					}
+				}
 				if got != want {
 					t.Fatalf("round %d literal %q fold %v: delta %v, whole search %v\nparent %q\nchild  %q\nedits %v", round, literal, fold, got, want, parent, child, edits)
 				}
 			}
 		}
 	}
-	if decided < 1000 || present < 20 {
-		t.Fatalf("decided %d literals, %d present: the test no longer exercises the delta", decided, present)
+	if decided < 1000 || present < 20 || editedDecided == 0 || editedPresent == 0 || editedAbsent == 0 {
+		t.Fatalf("decided=%d present=%d editedDecided=%d editedPresent=%d editedAbsent=%d: the test no longer exercises edited views",
+			decided, present, editedDecided, editedPresent, editedAbsent)
 	}
 }
 

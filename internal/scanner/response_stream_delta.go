@@ -72,6 +72,7 @@ func newResponseStreamPlan(
 	vowelPats []*compiledPattern, vowelPF *responsePreFilter,
 ) *responseStreamPlan {
 	plan := &responseStreamPlan{}
+	overflow := false
 	var intern [rsTrackCount]map[responseLiteralKey]uint16
 	for t := range rsTrackCount {
 		intern[t] = make(map[responseLiteralKey]uint16)
@@ -84,7 +85,8 @@ func newResponseStreamPlan(
 		tr := &plan.tracks[track]
 		n := len(tr.lits)
 		if n > 0xffff {
-			return 0xffff
+			overflow = true
+			return 0
 		}
 		id := uint16(n)
 		intern[track][key] = id
@@ -205,6 +207,9 @@ func newResponseStreamPlan(
 		addGroup(rsTrackPrimary, optPF, optPats)
 		addGroup(rsTrackLeet, respPF, respPats)
 		addGroup(rsTrackVowel, vowelPF, vowelPats)
+	}
+	if overflow {
+		return nil
 	}
 	return plan
 }
@@ -767,6 +772,13 @@ func (r *RollingResponse) tryStreamDelta(ctx context.Context, sc *Scanner, text 
 				}
 			}
 		}
+	}
+
+	if ctx != nil && ctx.Err() != nil {
+		return ResponseScanResult{
+			Clean:     false,
+			ScanError: ctx.Err().Error(),
+		}, true
 	}
 
 	parent.raw = text

@@ -10,6 +10,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/luckyPipewrench/pipelock/internal/normalize"
 )
@@ -383,8 +384,8 @@ func (t *FieldTails) Views(frame FieldTailFrame) []FieldTailView {
 	return views
 }
 
-// appendTailView records tail joined with value, and the fixed raw window
-// of tail when the retained tail is longer than that window.
+// appendTailView records tail joined with value, and the fixed raw and
+// rune-aligned windows of tail when the retained tail is longer than that window.
 func (t *FieldTails) appendTailView(views []FieldTailView, key, tail, value string) []FieldTailView {
 	if tail == "" || value == "" {
 		return views
@@ -394,7 +395,19 @@ func (t *FieldTails) appendTailView(views []FieldTailView, key, tail, value stri
 	if raw == "" {
 		return views
 	}
-	return appendFieldTailView(views, FieldTailView{Key: key + "\x00raw", Tail: raw, Value: value, Joined: raw + t.separator + value})
+	views = appendFieldTailView(views, FieldTailView{Key: key + "\x00raw", Tail: raw, Value: value, Joined: raw + t.separator + value})
+	if aligned := trimLeadingUTF8Continuation(raw); aligned != "" && aligned != raw {
+		views = appendFieldTailView(views, FieldTailView{Key: key + "\x00rune", Tail: aligned, Value: value, Joined: aligned + t.separator + value})
+	}
+	return views
+}
+
+func trimLeadingUTF8Continuation(s string) string {
+	i := 0
+	for i < len(s) && !utf8.RuneStart(s[i]) {
+		i++
+	}
+	return s[i:]
 }
 
 func appendFieldTailView(views []FieldTailView, view FieldTailView) []FieldTailView {

@@ -330,10 +330,10 @@ func (m *decodingMemo) reassemblyInspect(view int) bool {
 			if admits, ok := bind.arena.OuterHexAdmits(bind.rawL, bind.rawR); ok {
 				outerAdmits = admits
 			} else {
-				outerAdmits = assembledOuterAdmits(m.reassemblyPlan, text, 0)
+				outerAdmits = assembledOuterAdmits(m.reassemblyPlan, text)
 			}
 		} else {
-			outerAdmits = assembledOuterAdmits(m.reassemblyPlan, text, 0)
+			outerAdmits = assembledOuterAdmits(m.reassemblyPlan, text)
 		}
 	}
 	nested := outerAdmits

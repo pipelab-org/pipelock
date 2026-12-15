@@ -603,18 +603,32 @@ func (a *StreamPhaseArena) SyncTail(joined string) (rawStart, rawEnd int, ok boo
 			overlapLen = len(cur)
 		} else {
 			probeLen := min(len(joined), max(64, min(len(cur), len(joined)/2)))
-			if probeLen <= len(cur) {
-				anchor := joined[:probeLen]
-				first := anchor[0]
-				for off := 0; off <= len(cur)-probeLen; {
-					idx := bytes.IndexByte(cur[off:len(cur)-probeLen+1], first)
+			minOff := max(0, len(cur)-len(joined))
+			if probeLen <= len(cur) && minOff <= len(cur)-probeLen {
+				var anchorBuf [32]byte
+				anchorLen := min(probeLen, len(anchorBuf))
+				copy(anchorBuf[:], joined[:anchorLen])
+				anchor := anchorBuf[:anchorLen]
+				const maxSyncTailProbeAttempts = 32
+				const maxSyncTailCompareBytes = 128 << 10
+				attempts := 0
+				compared := 0
+				searchEnd := len(cur) - probeLen + anchorLen
+				for off := minOff; off <= len(cur)-probeLen; {
+					idx := bytes.Index(cur[off:searchEnd], anchor)
 					if idx < 0 {
 						break
 					}
 					pos := off + idx
-					if string(cur[pos:pos+probeLen]) == anchor {
-						kept := len(cur) - pos
-						if kept <= len(joined) && string(cur[pos:]) == joined[:kept] {
+					kept := len(cur) - pos
+					attempts++
+					if attempts > maxSyncTailProbeAttempts || compared > maxSyncTailCompareBytes {
+						break
+					}
+					tailProbe := min(16, kept)
+					if kept <= len(joined) && string(cur[len(cur)-tailProbe:]) == joined[kept-tailProbe:kept] {
+						compared += kept
+						if string(cur[pos:]) == joined[:kept] {
 							overlapStart = a.head + pos
 							overlapLen = kept
 							break
@@ -635,7 +649,7 @@ func (a *StreamPhaseArena) SyncTail(joined string) (rawStart, rawEnd int, ok boo
 
 	a.head = overlapStart
 	delta := joined[overlapLen:]
-	if a.end+len(delta) > a.slabCap {
+	if a.end+len(delta) > min(a.slabCap, phaseArenaMaxSymbols) {
 		// Clean single-window rebuild once every ~110 KiB of appends (~0.0007 ms/event amortized).
 		a.Reset()
 		if !a.appendBytes(joined) {
@@ -1828,7 +1842,7 @@ func RegisterStreamSubWindow(ctx context.Context, sc *Scanner, slot, sub string)
 	shared.registerArenaSubWindow(sc, slot, sub)
 }
 
-// OuterHexAdmits returns the exact result of assembledOuterAdmits(a.plan, text, 0)
+// OuterHexAdmits returns the exact result of assembledOuterAdmits(a.plan, text)
 // in O(1) time from codec 0's physical decoded lanes.
 func (a *StreamPhaseArena) OuterHexAdmits(rawL, rawR int) (admits, ok bool) {
 	if a == nil || a.failed || a.plan == nil || a.plan.assembled == nil || rawL < a.head || rawR > a.end {

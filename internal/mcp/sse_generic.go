@@ -181,6 +181,7 @@ func ScanGenericSSEStreamWithOptions(
 	fieldInjRolling := make(map[string]*scanner.RollingResponse)
 	prevFieldClean := make(map[string]*sseFieldCleanRing)
 	prevFieldInjClean := make(map[string]*sseFieldCleanRing)
+	cleanRingBytes := 0
 	var priorDLP ssePriorDLPCache
 	// Stream-scoped on purpose. injectionTail carries bytes from one event into
 	// the next event's scan, so a finding in event N is presented again by
@@ -414,11 +415,11 @@ func ScanGenericSSEStreamWithOptions(
 				}
 				if result.Clean {
 					if view.Key != "" && len(result.Matches) == 0 && len(result.ObservedCoreMatches) == 0 && len(result.WarnedMatches) == 0 && !result.InspectionIncomplete && ctx.Err() == nil {
-						recordSSEFieldCleanRing(prevFieldInjClean, view.Key, view.Joined, 2*(extract.FieldTailMaxPaths+4))
+						recordSSEFieldCleanRing(prevFieldInjClean, view.Key, view.Joined, &cleanRingBytes, maxSSEFieldCleanRingBytes)
 					}
 					continue
 				}
-				delete(prevFieldInjClean, view.Key)
+				deleteSSEFieldCleanRing(prevFieldInjClean, view.Key, &cleanRingBytes)
 				crossInjectionMatches = appendUniqueResponseViewMatches(crossInjectionMatches, result.Matches)
 			}
 		}
@@ -564,11 +565,11 @@ func ScanGenericSSEStreamWithOptions(
 				droppedDLP.record(droppedMatches)
 				if len(result.Findings()) == 0 {
 					if view.Key != "" && result.Clean && !result.Incomplete && len(droppedMatches) == 0 && ctx.Err() == nil {
-						recordSSEFieldCleanRing(prevFieldClean, view.Key, view.Joined, 2*(extract.FieldTailMaxPaths+4))
+						recordSSEFieldCleanRing(prevFieldClean, view.Key, view.Joined, &cleanRingBytes, maxSSEFieldCleanRingBytes)
 					}
 					continue
 				}
-				delete(prevFieldClean, view.Key)
+				deleteSSEFieldCleanRing(prevFieldClean, view.Key, &cleanRingBytes)
 				if scanner.CardRunAction(result.Findings(), cfg.Action) == config.ActionWarn {
 					var err error
 					result, err = scanNewSSEDLPWarnings(eventCtx, sc, result, sseDLPContinuation{tail: view.Tail, value: view.Value, cardTail: view.Tail, cardValue: view.Value, current: dlpResult.Findings(), priorCache: &priorDLP}, opts)
@@ -1365,12 +1366,19 @@ func sseObservedCoreKey(observed scanner.ObservedCoreMatch) string {
 	return observed.Match.PatternName + "\x00" + observed.Host + "\x00" + observed.Match.MatchText
 }
 
-const maxSSEFieldCleanRingEntries = 16
+const (
+	maxSSEFieldCleanRingEntries = 16
+	maxSSEFieldCleanRingKeys    = 2 * (extract.FieldTailMaxPaths + 4)
+	// maxSSEFieldCleanRingBytes bounds total retained string bytes across both
+	// the DLP and injection clean-field rings for a single SSE stream.
+	maxSSEFieldCleanRingBytes = 1 << 20
+)
 
 type sseFieldCleanRing struct {
 	entries [maxSSEFieldCleanRingEntries]string
 	count   int
 	next    int
+	bytes   int
 }
 
 func (r *sseFieldCleanRing) contains(s string) bool {
@@ -1385,28 +1393,55 @@ func (r *sseFieldCleanRing) contains(s string) bool {
 	return false
 }
 
-func (r *sseFieldCleanRing) add(s string) {
+func (r *sseFieldCleanRing) add(s string, streamBytes *int, maxStreamBytes int) bool {
 	if r == nil || s == "" || r.contains(s) {
-		return
+		return false
+	}
+	evicted := 0
+	if r.count == maxSSEFieldCleanRingEntries {
+		evicted = len(r.entries[r.next])
+	}
+	if streamBytes != nil && *streamBytes-evicted+len(s) > maxStreamBytes {
+		return false
 	}
 	r.entries[r.next] = s
 	r.next = (r.next + 1) % maxSSEFieldCleanRingEntries
 	if r.count < maxSSEFieldCleanRingEntries {
 		r.count++
 	}
+	delta := len(s) - evicted
+	r.bytes += delta
+	if streamBytes != nil {
+		*streamBytes += delta
+	}
+	return true
 }
 
-func recordSSEFieldCleanRing(rings map[string]*sseFieldCleanRing, key, value string, maxKeys int) {
+func recordSSEFieldCleanRing(rings map[string]*sseFieldCleanRing, key, value string, streamBytes *int, maxStreamBytes int) {
 	if key == "" || value == "" {
 		return
 	}
 	ring := rings[key]
 	if ring == nil {
-		if len(rings) >= maxKeys {
+		if len(rings) >= maxSSEFieldCleanRingKeys {
+			return
+		}
+		if streamBytes != nil && *streamBytes+len(value) > maxStreamBytes {
 			return
 		}
 		ring = &sseFieldCleanRing{}
 		rings[key] = ring
 	}
-	ring.add(value)
+	ring.add(value, streamBytes, maxStreamBytes)
+}
+
+func deleteSSEFieldCleanRing(rings map[string]*sseFieldCleanRing, key string, streamBytes *int) {
+	ring := rings[key]
+	if ring == nil {
+		return
+	}
+	if streamBytes != nil {
+		*streamBytes -= ring.bytes
+	}
+	delete(rings, key)
 }

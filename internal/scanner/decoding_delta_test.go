@@ -10,7 +10,9 @@ import (
 	"reflect"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/luckyPipewrench/pipelock/internal/config"
 )
@@ -247,6 +249,9 @@ func TestStreamSharedDecodesConcurrentRelease(t *testing.T) {
 
 	reached := make(chan struct{})
 	proceed := make(chan struct{})
+	var closeProceedOnce sync.Once
+	closeProceed := func() { closeProceedOnce.Do(func() { close(proceed) }) }
+	t.Cleanup(closeProceed)
 	shared.mu.Lock()
 	shared.beforePublish = func() {
 		close(reached)
@@ -259,7 +264,15 @@ func TestStreamSharedDecodesConcurrentRelease(t *testing.T) {
 		done <- shared.matchDecoded(key, &decodingMemo{})
 	}()
 
-	<-reached
+	timer := time.NewTimer(10 * time.Second)
+	defer timer.Stop()
+	select {
+	case <-reached:
+	case matches := <-done:
+		t.Fatalf("worker exited before beforePublish with matches %v", matches)
+	case <-timer.C:
+		t.Fatal("timed out waiting for beforePublish")
+	}
 
 	// Simulate a fresh borrow on the same recycled store.
 	shared.mu.Lock()
@@ -269,7 +282,7 @@ func TestStreamSharedDecodesConcurrentRelease(t *testing.T) {
 	shared.streamScoped = true
 	shared.mu.Unlock()
 
-	close(proceed)
+	closeProceed()
 	matches := <-done
 	if len(matches) != 0 {
 		t.Fatalf("unexpected matches after release: %v", matches)
