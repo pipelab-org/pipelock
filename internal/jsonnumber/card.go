@@ -259,9 +259,22 @@ func appendCardWindowsSpans(runs []CardRun, runSpans [][2]int, pieces []cardPiec
 		spans = append(spans, span{start, joined.Len(), piece.rawStart, piece.rawEnd, piece.number})
 	}
 	text := joined.String()
-	seen := make(map[CardRun]struct{}, len(runs))
-	for _, run := range runs {
-		seen[run] = struct{}{}
+	type runSpanKey struct {
+		run  CardRun
+		span [2]int
+	}
+	var seen map[CardRun]struct{}
+	var seenSpan map[runSpanKey]struct{}
+	if runSpans != nil {
+		seenSpan = make(map[runSpanKey]struct{}, len(runs))
+		for i, run := range runs {
+			seenSpan[runSpanKey{run: run, span: runSpans[i]}] = struct{}{}
+		}
+	} else {
+		seen = make(map[CardRun]struct{}, len(runs))
+		for _, run := range runs {
+			seen[run] = struct{}{}
+		}
 	}
 
 	next := 0
@@ -301,6 +314,23 @@ func appendCardWindowsSpans(runs []CardRun, runSpans [][2]int, pieces []cardPiec
 			run := CardRun{Reconstructed: true, Digits: c.Digits, SpaceCandidate: text[c.Start:c.End], NumberOnly: !stringHit}
 			// Preserve whole-match semantics for operator Luhn regexes. WINDOW
 			// candidates absent from complete-piece reconstruction are fallback-only.
+			if runSpans != nil {
+				sp := [2]int{rawStart, rawEnd}
+				if _, exists := seenSpan[runSpanKey{run: run, span: sp}]; exists {
+					return false
+				}
+				window := text[c.Start:min(len(text), c.Start+40)]
+				if greedy := shippedCardRule.FindStringIndex(window); greedy != nil && greedy[0] == 0 && greedy[1] > c.End-c.Start {
+					run.RetryOnly = true
+				}
+				key := runSpanKey{run: run, span: sp}
+				if _, exists := seenSpan[key]; !exists {
+					seenSpan[key] = struct{}{}
+					runs = append(runs, run)
+					runSpans = append(runSpans, sp)
+				}
+				return false
+			}
 			if _, exists := seen[run]; exists {
 				return false
 			}
@@ -313,9 +343,6 @@ func appendCardWindowsSpans(runs []CardRun, runSpans [][2]int, pieces []cardPiec
 			if _, exists := seen[run]; !exists {
 				seen[run] = struct{}{}
 				runs = append(runs, run)
-				if runSpans != nil {
-					runSpans = append(runSpans, [2]int{rawStart, rawEnd})
-				}
 			}
 		}
 		return false
@@ -331,8 +358,10 @@ func BoundaryCardRuns(view string) []CardRun {
 	return runs
 }
 
-// BoundaryCardRunsWithSpans returns BoundaryCardRuns plus each run's [rawStart, rawEnd)
-// byte bounds in view for incremental sliding-window reuse.
+// BoundaryCardRunsWithSpans returns every typed boundary card run occurrence
+// plus each occurrence's [rawStart, rawEnd) byte bounds in view for incremental
+// sliding-window reuse. Unlike BoundaryCardRuns, it retains distinct occurrence
+// spans of repeated values so window filtering cannot drop a later occurrence.
 func BoundaryCardRunsWithSpans(view string) ([]CardRun, [][2]int) {
 	return boundaryCardRunsInternal(view, true)
 }

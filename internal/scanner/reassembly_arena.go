@@ -470,14 +470,6 @@ func newStreamPhaseArenaWithCap(plan *reassemblyPlan, slabCap int) *StreamPhaseA
 	return a
 }
 
-// NewStreamPhaseArenaForScanner initializes an arena bound to sc's reassembly plan.
-func NewStreamPhaseArenaForScanner(sc *Scanner) *StreamPhaseArena {
-	if sc == nil {
-		return nil
-	}
-	return NewStreamPhaseArena(sc.reassemblyPlan)
-}
-
 func (a *StreamPhaseArena) initCodecs() {
 	ap := a.plan.assembled
 	for codec := range reassemblyCodecs {

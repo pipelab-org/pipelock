@@ -736,12 +736,7 @@ func (s *Scanner) decodeCoreDLPPositionedSegmentsSkip(text string, decodes *deco
 		seenClean[seg] = struct{}{}
 		return true
 	}
-	if !skipShort || !func() bool {
-		w, ok := decodes.lookupArenaWindow(text)
-		return ok && w.arena.WalkLongSegments(text, w.rawL, w.rawR, dlpMinSegmentLen, visitSeg)
-	}() {
-		positions.walkSegments(text, visitSeg)
-	}
+	positions.walkSegments(text, visitSeg)
 	return matches
 }
 

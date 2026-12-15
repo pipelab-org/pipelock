@@ -1,0 +1,708 @@
+// Copyright 2026 Pipelock contributors
+// SPDX-License-Identifier: Apache-2.0
+
+package scanner
+
+import (
+	"context"
+	"encoding/base32"
+	"encoding/base64"
+	"encoding/hex"
+	"slices"
+	"strings"
+	"testing"
+
+	"github.com/luckyPipewrench/pipelock/internal/config"
+	"github.com/luckyPipewrench/pipelock/internal/jsonnumber"
+	"github.com/luckyPipewrench/pipelock/internal/seedprotect"
+)
+
+func syntheticLuhnDigits() (string, string, string, string) {
+	// Split synthetic Visa-like Luhn-valid digits across runtime pieces.
+	return "4111", "1111", "1111", "1111"
+}
+
+func syntheticBIP39Phrase() string {
+	// Standard BIP-39 test vector words assembled at runtime.
+	words := []string{
+		"abandon", "abandon", "abandon", "abandon",
+		"abandon", "abandon", "abandon", "abandon",
+		"abandon", "abandon", "abandon", "about",
+	}
+	return strings.Join(words, " ")
+}
+
+func sortedCardRuns(runs []jsonnumber.CardRun) []jsonnumber.CardRun {
+	out := slices.Clone(runs)
+	slices.SortFunc(out, func(a, b jsonnumber.CardRun) int {
+		if a.Digits != b.Digits {
+			return strings.Compare(a.Digits, b.Digits)
+		}
+		if a.SpaceCandidate != b.SpaceCandidate {
+			return strings.Compare(a.SpaceCandidate, b.SpaceCandidate)
+		}
+		if a.NumberOnly != b.NumberOnly {
+			if a.NumberOnly {
+				return -1
+			}
+			return 1
+		}
+		if a.Reconstructed != b.Reconstructed {
+			if a.Reconstructed {
+				return -1
+			}
+			return 1
+		}
+		if a.DerivedNumber != b.DerivedNumber {
+			if a.DerivedNumber {
+				return -1
+			}
+			return 1
+		}
+		if a.RetryOnly != b.RetryOnly {
+			if a.RetryOnly {
+				return -1
+			}
+			return 1
+		}
+		return 0
+	})
+	return out
+}
+
+func TestBoundaryCardRunsDelta_RepeatedCardAndSlidingParity(t *testing.T) {
+	p1, p2, p3, p4 := syntheticLuhnDigits()
+	// Build a typed boundary card view using ",\x1fs," and ",\x1f," separators so
+	// both WINDOW and subrun reconstruction run, with copy 1 in the dropped
+	// prefix and copy 2 strictly inside the retained interior [safeL, safeR].
+	cardWindow := "card " + p1 + ",\x1fs," + p2 + ",\x1fs," + p3 + ",\x1fs," + p4 + " tail"
+	var fillerParts []string
+	for i := range 36 {
+		fillerParts = append(fillerParts, "word"+string(rune('a'+(i%26))))
+	}
+	filler := strings.Join(fillerParts, ",\x1f,")
+	prefix := "lead0,\x1f,lead1,\x1f," + cardWindow + ",\x1f," + filler
+	middle := cardWindow + ",\x1f," + filler
+	parent := prefix + ",\x1f," + middle + ",\x1f,end0,\x1f,end1"
+
+	// Drop the prefix containing copy 1 (leaving copy 2 strictly in [safeL, safeR])
+	// and append fresh trailing separators so both left-drop and right-append run.
+	dropIdx := strings.LastIndex(parent, middle)
+	if dropIdx <= 0 {
+		t.Fatal("failed to locate middle copy")
+	}
+	dropTo := strings.Index(parent, "worda,\x1f,wordb")
+	if dropTo <= 0 || dropTo >= dropIdx {
+		t.Fatalf("unexpected drop boundary: dropTo=%d dropIdx=%d", dropTo, dropIdx)
+	}
+	child := parent[dropTo:] + ",\x1f,tail0,\x1f,tail1,\x1f,tail2"
+
+	ctx, resetEvent, release := WithStreamSharedDecodes(t.Context())
+	defer release()
+	shared := sharedDecodesFrom(ctx)
+
+	gotParent := shared.boundaryCardRuns(parent)
+	wantParent := jsonnumber.BoundaryCardRuns(parent)
+	if !slices.Equal(sortedCardRuns(gotParent), sortedCardRuns(wantParent)) {
+		t.Fatalf("parent runs mismatch:\n got=%+v\nwant=%+v", gotParent, wantParent)
+	}
+	if len(wantParent) == 0 {
+		t.Fatal("expected boundary card runs in parent fixture")
+	}
+
+	// Slide window past copy 1: cached delta reuse must preserve copy 2.
+	resetEvent()
+	gotChild := shared.boundaryCardRuns(child)
+	wantChild := jsonnumber.BoundaryCardRuns(child)
+	if !slices.Equal(sortedCardRuns(gotChild), sortedCardRuns(wantChild)) {
+		t.Fatalf("child runs mismatch after copy 1 dropped:\n got=%+v\nwant=%+v", gotChild, wantChild)
+	}
+	if len(gotChild) == 0 {
+		t.Fatal("cached delta reuse dropped the second occurrence of repeated card")
+	}
+
+	// Exact cache hit on child must return the same deduplicated runs.
+	gotChildExact := shared.boundaryCardRuns(child)
+	if !slices.Equal(sortedCardRuns(gotChildExact), sortedCardRuns(wantChild)) {
+		t.Fatalf("exact hit runs mismatch:\n got=%+v\nwant=%+v", gotChildExact, wantChild)
+	}
+
+	// Right-only append adding a new card at the right edge (absE > safeR).
+	resetEvent()
+	rightAppended := child + ",\x1f," + p1 + ",\x1fn," + p2 + ",\x1fn," + p3 + ",\x1fn," + p4
+	gotRight := shared.boundaryCardRuns(rightAppended)
+	wantRight := jsonnumber.BoundaryCardRuns(rightAppended)
+	if !slices.Equal(sortedCardRuns(gotRight), sortedCardRuns(wantRight)) {
+		t.Fatalf("right-append runs mismatch:\n got=%+v\nwant=%+v", gotRight, wantRight)
+	}
+
+	// Left-only drop where a card forms inside [0, leftSliceEnd) with ls[i][0] < safeL.
+	resetEvent()
+	leftPrefix := "pre0,\x1f," + p1 + ",\x1fn," + p2 + ",\x1fn," + p3 + ",\x1fn," + p4 + ",\x1f," + filler + ",\x1f," + filler
+	leftSlid := leftPrefix[len("pre0,\x1f,"):]
+	_ = shared.boundaryCardRuns(leftPrefix)
+	resetEvent()
+	gotLeft := shared.boundaryCardRuns(leftSlid)
+	wantLeft := jsonnumber.BoundaryCardRuns(leftSlid)
+	if !slices.Equal(sortedCardRuns(gotLeft), sortedCardRuns(wantLeft)) {
+		t.Fatalf("left-drop runs mismatch:\n got=%+v\nwant=%+v", gotLeft, wantLeft)
+	}
+
+	// Short typed view where interior separator margins fail (!ok1 || !ok2) falls back cleanly.
+	resetEvent()
+	shortParent := "a,\x1f," + strings.Repeat("x", 300) + ",\x1f,b"
+	shortChild := shortParent[2:] + ",\x1f,c"
+	_ = shared.boundaryCardRuns(shortParent)
+	resetEvent()
+	gotShort := shared.boundaryCardRuns(shortChild)
+	wantShort := jsonnumber.BoundaryCardRuns(shortChild)
+	if !slices.Equal(sortedCardRuns(gotShort), sortedCardRuns(wantShort)) {
+		t.Fatalf("short-margin fallback mismatch:\n got=%+v\nwant=%+v", gotShort, wantShort)
+	}
+
+	// End-to-end DLP parity: typed non-structured view must still detect copy 2
+	// through ScanTextForDLPWithTypedCardView after copy 1 leaves the window.
+	cfg := config.Defaults()
+	cfg.Internal = nil
+	cfg.DLP.ScanEnv = false
+	sc, err := New(cfg)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	scCtx, scReset, scRelease := WithStreamSharedDecodes(t.Context())
+	defer scRelease()
+	resParent := sc.ScanTextForDLPWithTypedCardView(scCtx, "benign wrapper text", parent)
+	if resParent.Clean {
+		t.Fatal("expected parent typed card view to block")
+	}
+	scReset()
+	resChild := sc.ScanTextForDLPWithTypedCardView(scCtx, "benign wrapper text", child)
+	coldChild := sc.ScanTextForDLPWithTypedCardView(context.Background(), "benign wrapper text", child)
+	if resChild.Clean != coldChild.Clean || resChild.Clean {
+		t.Fatalf("end-to-end repeated-card parity failure: streamClean=%v coldClean=%v", resChild.Clean, coldChild.Clean)
+	}
+}
+
+func TestBinarySeedCleanDelta_SlidingAndBoundaryDetectionParity(t *testing.T) {
+	cfg := config.Defaults()
+	cfg.Internal = nil
+	cfg.DLP.ScanEnv = false
+	cfg.SeedPhraseDetection.Enabled = ptrBool(true)
+	cfg.SeedPhraseDetection.MinWords = 12
+	cfg.SeedPhraseDetection.VerifyChecksum = ptrBool(true)
+	sc, err := New(cfg)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+
+	ctx, resetEvent, release := WithStreamSharedDecodes(t.Context())
+	defer release()
+	shared := sharedDecodesFrom(ctx)
+
+	checkRaw := func(s string) bool {
+		return len(seedprotect.DetectSpans(s, sc.seedMinWords, sc.seedVerifyChecksum)) > 0
+	}
+
+	base := strings.Repeat("ordinary telemetry words without mnemonic match ", 10) // ~480 B
+	// Cold miss -> recorded clean.
+	if !shared.checkBinarySeedClean(base, sc.seedMinWords, sc.seedVerifyChecksum, checkRaw) {
+		t.Fatal("benign base reported seed hit")
+	}
+	// Exact hit.
+	if !shared.checkBinarySeedClean(base, sc.seedMinWords, sc.seedVerifyChecksum, checkRaw) {
+		t.Fatal("exact hit failed on benign base")
+	}
+	// Right-only append slide (clean).
+	resetEvent()
+	appended := base + "trailing clean log entry "
+	if !shared.checkBinarySeedClean(appended, sc.seedMinWords, sc.seedVerifyChecksum, checkRaw) {
+		t.Fatal("clean right-append reported seed hit")
+	}
+	// Left-drop + right-append slide (clean).
+	resetEvent()
+	slid := appended[32:] + "another clean suffix token "
+	if !shared.checkBinarySeedClean(slid, sc.seedMinWords, sc.seedVerifyChecksum, checkRaw) {
+		t.Fatal("clean slide reported seed hit")
+	}
+	// Settings mismatch must not reuse the cached proof.
+	if !shared.checkBinarySeedClean(slid, sc.seedMinWords+1, sc.seedVerifyChecksum, checkRaw) {
+		t.Fatal("settings-mismatch check failed on benign text")
+	}
+	// Ring eviction (>4 distinct entries).
+	for i := range 6 {
+		distinct := strings.Repeat("alpha beta gamma delta ", 14) + strings.Repeat(string(rune('a'+i)), 24)
+		if !shared.checkBinarySeedClean(distinct, sc.seedMinWords, sc.seedVerifyChecksum, checkRaw) {
+			t.Fatalf("distinct clean entry %d reported hit", i)
+		}
+	}
+
+	// Fail-closed: seed phrase completing on the right boundary must be caught.
+	phrase := syntheticBIP39Phrase()
+	withRightSeed := slid + " " + phrase
+	if shared.checkBinarySeedClean(withRightSeed, sc.seedMinWords, sc.seedVerifyChecksum, checkRaw) {
+		t.Fatal("binary seed cache missed BIP-39 phrase appended at right edge")
+	}
+	// Fail-closed: seed phrase exposed at the left boundary after front drop.
+	gluedPrefix := "notaword" + phrase + " " + base
+	if !shared.checkBinarySeedClean(gluedPrefix, sc.seedMinWords, sc.seedVerifyChecksum, checkRaw) {
+		t.Fatal("glued prefix unexpectedly matched seed phrase")
+	}
+	croppedToSeed := gluedPrefix[len("notaword"):]
+	if shared.checkBinarySeedClean(croppedToSeed, sc.seedMinWords, sc.seedVerifyChecksum, checkRaw) {
+		t.Fatal("binary seed cache missed BIP-39 phrase exposed at left drop")
+	}
+
+	// End-to-end base64 sliding parity via ScanTextForDLP.
+	raw1 := strings.Repeat("normal log message line ", 20)
+	raw2 := raw1[24:] + " " + phrase + " tail"
+	b64_1 := base64.StdEncoding.EncodeToString([]byte(raw1))
+	b64_2 := base64.StdEncoding.EncodeToString([]byte(raw2))
+	streamCtx, streamReset, streamRelease := WithStreamSharedDecodes(t.Context())
+	defer streamRelease()
+	SyncStreamWindow(streamCtx, sc, "seed-b64", b64_1, "")
+	r1 := sc.ScanTextForDLP(streamCtx, b64_1)
+	if !r1.Clean {
+		t.Fatalf("expected clean benign base64 stream, got %+v", r1.Matches)
+	}
+	streamReset()
+	SyncStreamWindow(streamCtx, sc, "seed-b64", b64_2, "")
+	r2 := sc.ScanTextForDLP(streamCtx, b64_2)
+	cold2 := sc.ScanTextForDLP(context.Background(), b64_2)
+	if r2.Clean != cold2.Clean || r2.Clean {
+		t.Fatalf("end-to-end base64 seed parity failed: streamClean=%v coldClean=%v", r2.Clean, cold2.Clean)
+	}
+}
+
+func TestArenaBinaryLaneViewsAndExactSameParity(t *testing.T) {
+	cfg := config.Defaults()
+	cfg.Internal = nil
+	cfg.DLP.ScanEnv = false
+	sc, err := New(cfg)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+
+	// Synthetic AWS key built at runtime to avoid static literal patterns.
+	awsKey := "AKIA" + "IOSFODNN7EXAMPLE"
+
+	t.Run("pure_hex_sliding_and_subwindow", func(t *testing.T) {
+		ctx, resetEvent, release := WithStreamSharedDecodes(t.Context())
+		defer release()
+
+		plain1 := strings.Repeat("safe telemetry payload text ", 20) // 560 B -> 1120 hex chars
+		hex1 := hex.EncodeToString([]byte(plain1))
+		SyncStreamWindow(ctx, sc, "hex-slot", hex1, "")
+		// Exercise SubWindowLocate + RegisterStreamSubWindow on a 512-byte suffix.
+		sub := hex1[len(hex1)-512:]
+		RegisterStreamSubWindow(ctx, sc, "hex-slot", sub)
+
+		res1 := sc.ScanTextForDLP(ctx, hex1)
+		cold1 := sc.ScanTextForDLP(context.Background(), hex1)
+		if res1.Clean != cold1.Clean || !res1.Clean {
+			t.Fatalf("hex1 parity mismatch: stream=%v cold=%v", res1.Clean, cold1.Clean)
+		}
+
+		// Slide forward keeping long overlap -> exercises ArenaHexDecode,
+		// RegisterRawLaneView(0), registerLaneView, lookupLaneView, proveBinaryExactSame.
+		resetEvent()
+		plain2 := plain1[28:] + "more benign hex bytes here! "
+		hex2 := hex.EncodeToString([]byte(plain2))
+		SyncStreamWindow(ctx, sc, "hex-slot", hex2, "")
+		res2 := sc.ScanTextForDLP(ctx, hex2)
+		cold2 := sc.ScanTextForDLP(context.Background(), hex2)
+		if res2.Clean != cold2.Clean || !res2.Clean {
+			t.Fatalf("hex2 parity mismatch: stream=%v cold=%v", res2.Clean, cold2.Clean)
+		}
+
+		// Slide forward introducing a secret in decoded hex -> must fail closed.
+		resetEvent()
+		plain3 := plain2[28:] + "key=" + awsKey + " end "
+		hex3 := hex.EncodeToString([]byte(plain3))
+		SyncStreamWindow(ctx, sc, "hex-slot", hex3, "")
+		res3 := sc.ScanTextForDLP(ctx, hex3)
+		cold3 := sc.ScanTextForDLP(context.Background(), hex3)
+		if res3.Clean != cold3.Clean || res3.Clean {
+			t.Fatalf("hex3 secret parity mismatch: stream=%v cold=%v", res3.Clean, cold3.Clean)
+		}
+	})
+
+	t.Run("base64_and_base64url_lane_exact_same", func(t *testing.T) {
+		ctx, resetEvent, release := WithStreamSharedDecodes(t.Context())
+		defer release()
+
+		plain1 := strings.Repeat("normal prose line 01234 ", 64) // 1536 B -> 2048 b64 chars
+		plain2 := plain1[48:] + strings.Repeat("added benign segment 99 ", 2)
+		plain3 := plain2[48:] + strings.Repeat("added benign segment 88 ", 2)
+		plain4 := plain3[48:] + "tok=" + awsKey + " ok"
+		for len(plain4)%3 != 0 {
+			plain4 += "x"
+		}
+
+		for _, tc := range []struct {
+			name string
+			enc  func([]byte) string
+		}{
+			{"std", base64.StdEncoding.EncodeToString},
+			{"url", base64.RawURLEncoding.EncodeToString},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				slot := "b64-" + tc.name
+				// Include "a=1 " prefix so outer text triggers decode walk through the arena lane
+				// on every slide, exercising proveBinaryRollingStep, proveBinaryExactSame, and
+				// assembledLayerWithLane's checkEdgeNoAdmit fast path.
+				w1 := "a=1 " + tc.enc([]byte(plain1))
+				w2 := "a=1 " + tc.enc([]byte(plain2))
+				w3 := "a=1 " + tc.enc([]byte(plain3))
+				w4 := "a=1 " + tc.enc([]byte(plain4))
+				SyncStreamWindow(ctx, sc, slot, w1, "")
+				if r := sc.ScanTextForDLPWithCardView(ctx, w1, w1); !r.Clean {
+					t.Fatalf("w1 unexpectedly dirty: %+v", r.Matches)
+				}
+				if r := sc.ScanTextForDLPWithTypedCardView(ctx, w1, "typed card text"); !r.Clean {
+					t.Fatalf("w1 typed unexpectedly dirty: %+v", r.Matches)
+				}
+				resetEvent()
+				SyncStreamWindow(ctx, sc, slot, w2, "")
+				r2 := sc.ScanTextForDLPWithCardView(ctx, w2, w2)
+				cold2 := sc.ScanTextForDLPWithCardView(context.Background(), w2, w2)
+				if r2.Clean != cold2.Clean || !r2.Clean {
+					t.Fatalf("w2 parity mismatch: stream=%v cold=%v", r2.Clean, cold2.Clean)
+				}
+				// Also scan w2 with distinct cardView to cover cardSource=false -> cardSource=true transitions.
+				if r := sc.ScanTextForDLPWithTypedCardView(ctx, w2, "typed card text"); !r.Clean {
+					t.Fatalf("w2 typed unexpectedly dirty: %+v", r.Matches)
+				}
+				resetEvent()
+				SyncStreamWindow(ctx, sc, slot, w3, "")
+				r3 := sc.ScanTextForDLPWithCardView(ctx, w3, w3)
+				cold3 := sc.ScanTextForDLPWithCardView(context.Background(), w3, w3)
+				if r3.Clean != cold3.Clean || !r3.Clean {
+					t.Fatalf("w3 parity mismatch: stream=%v cold=%v", r3.Clean, cold3.Clean)
+				}
+				resetEvent()
+				SyncStreamWindow(ctx, sc, slot, w4, "")
+				r4 := sc.ScanTextForDLPWithCardView(ctx, w4, w4)
+				cold4 := sc.ScanTextForDLPWithCardView(context.Background(), w4, w4)
+				if r4.Clean != cold4.Clean || r4.Clean {
+					t.Fatalf("w4 secret parity mismatch: stream=%v cold=%v", r4.Clean, cold4.Clean)
+				}
+			})
+		}
+	})
+
+	t.Run("base32_as_hex_and_html_amp", func(t *testing.T) {
+		ctx, resetEvent, release := WithStreamSharedDecodes(t.Context())
+		defer release()
+
+		innerHex := strings.ToUpper(hex.EncodeToString([]byte("secret=" + awsKey)))
+		b32 := base32.StdEncoding.EncodeToString([]byte(strings.Repeat("00", 40) + innerHex))
+		SyncStreamWindow(ctx, sc, "b32-hex", b32, "")
+		got := sc.ScanTextForDLP(ctx, b32)
+		want := sc.ScanTextForDLP(context.Background(), b32)
+		if got.Clean != want.Clean {
+			t.Fatalf("base32-as-hex parity mismatch: stream=%v cold=%v", got.Clean, want.Clean)
+		}
+
+		// Arena HasAmp path: window with %20 (so decode runs) but without '&', then with HTML entity '&'.
+		resetEvent()
+		noAmp := strings.Repeat("plain%20text%20block%20no%20amp ", 20)
+		SyncStreamWindow(ctx, sc, "amp-slot", noAmp, "")
+		rNoAmp := sc.ScanResponse(ctx, noAmp)
+		if !rNoAmp.Clean {
+			t.Fatalf("noAmp unexpectedly dirty: %+v", rNoAmp.Matches)
+		}
+		resetEvent()
+		withAmp := noAmp[32:] + " &#x41;&#x4B;&#x49;&#x41;IOSFODNN7EXAMPLE"
+		SyncStreamWindow(ctx, sc, "amp-slot", withAmp, "")
+		rAmp := sc.ScanTextForDLP(ctx, withAmp)
+		coldAmp := sc.ScanTextForDLP(context.Background(), withAmp)
+		if rAmp.Clean != coldAmp.Clean || rAmp.Clean {
+			t.Fatalf("html entity parity mismatch: stream=%v cold=%v", rAmp.Clean, coldAmp.Clean)
+		}
+	})
+}
+
+func TestResponseStreamDelta_LocalRangesAndBoundaryParity(t *testing.T) {
+	cfg := config.Defaults()
+	cfg.Internal = nil
+	cfg.DLP.ScanEnv = false
+	cfg.ResponseScanning.Patterns = append(cfg.ResponseScanning.Patterns,
+		config.ResponseScanPattern{Name: "custom_fixed", Regex: `(?i)sentinel_alpha_omega`},
+		config.ResponseScanPattern{Name: "custom_bounded_run", Regex: `(?i)alpha_gate_[a-z]+_omega_gate`},
+		config.ResponseScanPattern{Name: "custom_barrier_run", Regex: `(?i)beta_mark_[^!\n]+_end_mark`},
+	)
+	sc, err := New(cfg)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+
+	var rr RollingResponse
+	unit := "The quick brown fox jumps over the lazy dog! "
+	base := strings.Repeat(unit, 160) // ~7.2 KiB
+
+	ctx := t.Context()
+	if r := rr.Scan(ctx, sc, base, "", nil); !r.Clean {
+		t.Fatalf("cold benign base dirty: %+v", r.Matches)
+	}
+
+	// Step 1: benign slide activating partial literal gates -> exercises rsLocalRanges + longestRun.
+	step1 := base[len(unit):] + "alpha_gate_safe_note! beta_mark_safe! "
+	r1 := rr.Scan(ctx, sc, step1, "", nil)
+	c1 := sc.ScanResponse(ctx, step1)
+	if r1.Clean != c1.Clean || !r1.Clean {
+		t.Fatalf("step1 parity mismatch: rolling=%v canonical=%v", r1.Clean, c1.Clean)
+	}
+
+	// Step 2: benign slide with harmless edit.
+	step2 := step1[len(unit):] + "more harmless words here! "
+	r2 := rr.Scan(ctx, sc, step2, "", nil)
+	c2 := sc.ScanResponse(ctx, step2)
+	if r2.Clean != c2.Clean || !r2.Clean {
+		t.Fatalf("step2 parity mismatch: rolling=%v canonical=%v", r2.Clean, c2.Clean)
+	}
+	if rr.streamHits == 0 {
+		t.Fatal("expected rolling stream delta fast path to record hits on benign slides")
+	}
+
+	// Step 3: complete custom_bounded_run across the seam -> must block identically to canonical.
+	step3 := step2[len(unit):] + "alpha_gate_abcdef_omega_gate!"
+	r3 := rr.Scan(ctx, sc, step3, "", nil)
+	c3 := sc.ScanResponse(ctx, step3)
+	if r3.Clean != c3.Clean || r3.Clean {
+		t.Fatalf("step3 injection parity mismatch: rolling=%v canonical=%v", r3.Clean, c3.Clean)
+	}
+
+	// Step 4: form a base64-encoded injection across the right boundary to exercise
+	// proveBoundaryBase64HexRunsEmpty fallback.
+	var rr2 RollingResponse
+	if r := rr2.Scan(ctx, sc, base, "", nil); !r.Clean {
+		t.Fatalf("rr2 base dirty: %+v", r.Matches)
+	}
+	encodedInj := base64.StdEncoding.EncodeToString([]byte("sentinel_alpha_omega"))
+	half := len(encodedInj) / 2
+	bStep1 := base[len(unit):] + " " + encodedInj[:half]
+	_ = rr2.Scan(ctx, sc, bStep1, "", nil)
+	bStep2 := bStep1[len(unit):] + encodedInj[half:]
+	rb2 := rr2.Scan(ctx, sc, bStep2, "", nil)
+	cb2 := sc.ScanResponse(ctx, bStep2)
+	if rb2.Clean != cb2.Clean || rb2.Clean {
+		t.Fatalf("encoded boundary injection parity mismatch: rolling=%v canonical=%v", rb2.Clean, cb2.Clean)
+	}
+}
+
+func TestDLPDelta_AnchoredRunAndBodyCleanParity(t *testing.T) {
+	cfg := config.Defaults()
+	cfg.Internal = nil
+	cfg.DLP.ScanEnv = false
+	cfg.DLP.Patterns = append(cfg.DLP.Patterns,
+		config.DLPPattern{Name: "anchored_secret_run", Regex: `tok_[^!\s]+_secret`, Severity: config.SeverityHigh},
+		config.DLPPattern{Name: "unanchored_bounded_run", Regex: `pref_[a-z]+_endtok`, Severity: config.SeverityHigh},
+		config.DLPPattern{Name: "anchored_center_run", Regex: `[a-z0-9]+@[a-z0-9]+\.secret-example`, Severity: config.SeverityHigh},
+	)
+	sc, err := New(cfg)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+
+	ctx, resetEvent, release := WithStreamSharedDecodes(t.Context())
+	defer release()
+
+	line := "ordinary stream output line without sensitive tokens\n"
+	base := strings.Repeat(line, 120) // ~6.3 KiB
+	if r := sc.ScanTextForDLP(ctx, base); !r.Clean {
+		t.Fatalf("base unexpectedly dirty: %+v", r.Matches)
+	}
+
+	// Benign slide containing the anchor prefix and center '@' without completing the secret ->
+	// exercises dlpDeltaRanges, dlpDeltaLongestAnchoredRun, proveBodyCleanOnRanges.
+	resetEvent()
+	step1 := base[len(line):] + "tok_partial_only\npref_safe\nuser@host.other\n"
+	r1 := sc.ScanTextForDLP(ctx, step1)
+	c1 := sc.ScanTextForDLP(context.Background(), step1)
+	if r1.Clean != c1.Clean || !r1.Clean {
+		t.Fatalf("step1 parity mismatch: stream=%v cold=%v", r1.Clean, c1.Clean)
+	}
+
+	// Slide completing the anchored secret -> must fail closed.
+	resetEvent()
+	step2 := step1[len(line):] + "tok_abcd1234_secret\n"
+	r2 := sc.ScanTextForDLP(ctx, step2)
+	c2 := sc.ScanTextForDLP(context.Background(), step2)
+	if r2.Clean != c2.Clean || r2.Clean {
+		t.Fatalf("step2 anchored secret parity mismatch: stream=%v cold=%v", r2.Clean, c2.Clean)
+	}
+
+	// Slide completing the unanchored bounded run -> must fail closed.
+	resetEvent()
+	step3 := step1[len(line):] + "pref_abcdef_endtok\n"
+	r3 := sc.ScanTextForDLP(ctx, step3)
+	c3 := sc.ScanTextForDLP(context.Background(), step3)
+	if r3.Clean != c3.Clean || r3.Clean {
+		t.Fatalf("step3 unanchored secret parity mismatch: stream=%v cold=%v", r3.Clean, c3.Clean)
+	}
+
+	// Slide completing the anchored center-byte run -> must fail closed.
+	resetEvent()
+	step4 := step1[len(line):] + "alice@corp.secret-example\n"
+	r4 := sc.ScanTextForDLP(ctx, step4)
+	c4 := sc.ScanTextForDLP(context.Background(), step4)
+	if r4.Clean != c4.Clean || r4.Clean {
+		t.Fatalf("step4 anchored center run parity mismatch: stream=%v cold=%v", r4.Clean, c4.Clean)
+	}
+}
+
+func TestProveBinaryExactSame_TransitionsAndRefusals(t *testing.T) {
+	cfg := config.Defaults()
+	cfg.Internal = nil
+	cfg.DLP.ScanEnv = false
+	sc, err := New(cfg)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+
+	parentRaw := strings.Repeat("ordinary decoded binary stream line ", 20)
+	childRaw := parentRaw[36:] + "trailing benign binary update text! "
+
+	ctx, _, release := WithStreamSharedDecodes(t.Context())
+	defer release()
+	shared := sharedDecodesFrom(ctx)
+	// Populate parent through recordBinaryDeltaMatchClean for core, configured+cardSource, and cardOnly.
+	coreKey := decodedMatchKey{scanner: sc, core: true}
+	cfgCardSrcKey := decodedMatchKey{scanner: sc, cardSource: true}
+	cfgCardKey := decodedMatchKey{scanner: sc}
+	cardOnlyKey := decodedMatchKey{scanner: sc, cardOnly: true}
+	shared.recordBinaryDeltaMatchClean(parentRaw, parentRaw, nil, coreKey, false)
+	shared.recordBinaryDeltaMatchClean(parentRaw, parentRaw, nil, cfgCardSrcKey, false)
+	shared.recordBinaryDeltaMatchClean(parentRaw, parentRaw, nil, cardOnlyKey, false)
+	shared.mu.Lock()
+	parent := shared.binaryExact[parentRaw]
+	shared.mu.Unlock()
+	if parent == nil {
+		t.Fatal("failed to build clean parent binaryMatchState")
+	}
+
+	// Step 1: core rolling step produces a child retaining prevHadDlp metadata.
+	childCore, ok := proveBinaryRollingStep(parent, childRaw, 36, len(parentRaw)-36, coreKey, false)
+	if !ok || childCore == nil || !childCore.coreClean || !childCore.prevHadDlp {
+		t.Fatalf("unexpected core rolling state: ok=%v st=%+v", ok, childCore)
+	}
+
+	// Exact same core hit and already-clean configured hits return immediately.
+	if got, ok := proveBinaryExactSame(childCore, childRaw, coreKey, false); !ok || got != childCore {
+		t.Fatalf("core exact-same failed: ok=%v", ok)
+	}
+	if childCore.dlpClean {
+		if got, ok := proveBinaryExactSame(childCore, childRaw, cfgCardSrcKey, true); !ok || got != childCore {
+			t.Fatalf("eager configured cardSource exact-same failed: ok=%v", ok)
+		}
+		if got, ok := proveBinaryExactSame(childCore, childRaw, cfgCardKey, true); !ok || got != childCore {
+			t.Fatalf("eager configured cardClean exact-same failed: ok=%v", ok)
+		}
+	}
+
+	// Deferred upgrade state: coreClean=true, dlpClean=false, prevHadDlp=true.
+	deferred := *childCore
+	deferred.dlpClean = false
+	deferred.cardClean = false
+	deferred.cardSrcCln = false
+	deferred.cardNorm = ""
+
+	// Step 2: configured pass with cardSource=true upgrades dlpClean + cardSrcCln via proveBinaryExactSame.
+	childCfgSrc, ok := proveBinaryExactSame(&deferred, childRaw, cfgCardSrcKey, true)
+	if !ok || !childCfgSrc.dlpClean || !childCfgSrc.cardSrcCln {
+		t.Fatalf("configured cardSource exact-same failed: ok=%v st=%+v", ok, childCfgSrc)
+	}
+	// Repeat exact-same hits the already-clean fast returns (both cardSource and cardOnly).
+	if got, ok := proveBinaryExactSame(childCfgSrc, childRaw, cfgCardSrcKey, true); !ok || got != childCfgSrc {
+		t.Fatalf("repeat configured cardSource exact-same failed: ok=%v", ok)
+	}
+	if got, ok := proveBinaryExactSame(childCfgSrc, childRaw, decodedMatchKey{scanner: sc, cardOnly: true, cardSource: true}, true); !ok || got != childCfgSrc {
+		t.Fatalf("cardOnly cardSource exact-same failed: ok=%v", ok)
+	}
+
+	// Step 3: configured pass with cardSource=false upgrades cardClean via proveBinaryExactSame.
+	childCfgCard, ok := proveBinaryExactSame(&deferred, childRaw, cfgCardKey, true)
+	if !ok || !childCfgCard.dlpClean || !childCfgCard.cardClean {
+		t.Fatalf("configured cardClean exact-same failed: ok=%v st=%+v", ok, childCfgCard)
+	}
+	if got, ok := proveBinaryExactSame(childCfgCard, childRaw, decodedMatchKey{scanner: sc, cardOnly: true}, true); !ok || got != childCfgCard {
+		t.Fatalf("cardOnly cardClean exact-same failed: ok=%v", ok)
+	}
+
+	// Refusal cases: nil state, hadScheme, and URL separator trigger must fail closed (ok=false).
+	if _, ok := proveBinaryExactSame(nil, childRaw, cfgCardKey, true); ok {
+		t.Fatal("nil state unexpectedly accepted")
+	}
+	withURLSep := deferred
+	withURLSep.norm = "prefix" + textURLTokenSeparator + "suffix"
+	if _, ok := proveBinaryExactSame(&withURLSep, childRaw, cfgCardSrcKey, true); ok {
+		t.Fatal("URL separator norm unexpectedly accepted for cardSource")
+	}
+	noPrevDlp := deferred
+	noPrevDlp.prevHadDlp = false
+	if _, ok := proveBinaryExactSame(&noPrevDlp, childRaw, cfgCardKey, false); ok {
+		t.Fatal("state without prevHadDlp unexpectedly accepted")
+	}
+}
+
+func TestTerminalZeroAdmitEdgeFastPathParity(t *testing.T) {
+	cfg := config.Defaults()
+	cfg.Internal = nil
+	cfg.DLP.ScanEnv = false
+	sc, err := New(cfg)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	awsKey := "AKIA" + "IOSFODNN7EXAMPLE"
+
+	// Build a decoded payload that contains a short cue prefix ("sk-" / "AKIA")
+	// that is NOT a valid secret so the parent window has zeroAdmitMask set while
+	// zeroMask is cleared (forcing Fast Path 3: checkEdgeNoAdmit on subsequent slides).
+	body1 := strings.Repeat("ordinary stream segment 0123456789 ", 30) +
+		"benign sk-x note " +
+		strings.Repeat("ordinary stream segment 9876543210 ", 30)
+	// Pad to a multiple of 3 for clean base64 alignment across slides.
+	for len(body1)%3 != 0 {
+		body1 += " "
+	}
+	body2 := body1[72:] + strings.Repeat("trailing benign update line ", 3)
+	for len(body2)%3 != 0 {
+		body2 += " "
+	}
+	body3 := body2[72:] + "leaked=" + awsKey + " end "
+	for len(body3)%3 != 0 {
+		body3 += " "
+	}
+
+	w1 := base64.StdEncoding.EncodeToString([]byte(body1))
+	w2 := base64.StdEncoding.EncodeToString([]byte(body2))
+	w3 := base64.StdEncoding.EncodeToString([]byte(body3))
+
+	ctx, resetEvent, release := WithStreamSharedDecodes(t.Context())
+	defer release()
+
+	// Sync a raw stream arena whose physical base64 lane decodes body1 -> body2 -> body3,
+	// then call ScanTextForDLP on the decoded stream windows through the shared lane.
+	SyncStreamWindow(ctx, sc, "edge-b64", w1, "")
+	r1 := sc.ScanTextForDLP(ctx, w1)
+	c1 := sc.ScanTextForDLP(context.Background(), w1)
+	if r1.Clean != c1.Clean || !r1.Clean {
+		t.Fatalf("w1 parity mismatch: stream=%v cold=%v", r1.Clean, c1.Clean)
+	}
+
+	resetEvent()
+	SyncStreamWindow(ctx, sc, "edge-b64", w2, "")
+	r2 := sc.ScanTextForDLP(ctx, w2)
+	c2 := sc.ScanTextForDLP(context.Background(), w2)
+	if r2.Clean != c2.Clean || !r2.Clean {
+		t.Fatalf("w2 edge-check parity mismatch: stream=%v cold=%v", r2.Clean, c2.Clean)
+	}
+
+	resetEvent()
+	SyncStreamWindow(ctx, sc, "edge-b64", w3, "")
+	r3 := sc.ScanTextForDLP(ctx, w3)
+	c3 := sc.ScanTextForDLP(context.Background(), w3)
+	if r3.Clean != c3.Clean || r3.Clean {
+		t.Fatalf("w3 secret edge parity mismatch: stream=%v cold=%v", r3.Clean, c3.Clean)
+	}
+}

@@ -889,7 +889,7 @@ func (s *sharedDecodes) boundaryCardRuns(cardView string) []jsonnumber.CardRun {
 	}
 	s.mu.Unlock()
 	if exact {
-		return slices.Clone(best.runs)
+		return dedupBoundaryCardRuns(best.runs)
 	}
 	if bestKept >= 0 {
 		// Compute conservative interior [safeL, safeR] in child coordinates.
@@ -923,14 +923,19 @@ func (s *sharedDecodes) boundaryCardRuns(cardView string) []jsonnumber.CardRun {
 			}
 		}
 		if okDelta && safeL < safeR {
+			type runSpanKey struct {
+				run  jsonnumber.CardRun
+				span [2]int
+			}
 			runs := make([]jsonnumber.CardRun, 0, len(best.runs)+8)
 			spans := make([][2]int, 0, len(best.spans)+8)
-			seen := make(map[jsonnumber.CardRun]struct{}, len(best.runs)+8)
+			seen := make(map[runSpanKey]struct{}, len(best.runs)+8)
 			addRun := func(r jsonnumber.CardRun, sp [2]int) {
-				if _, dup := seen[r]; dup {
+				key := runSpanKey{run: r, span: sp}
+				if _, dup := seen[key]; dup {
 					return
 				}
-				seen[r] = struct{}{}
+				seen[key] = struct{}{}
 				runs = append(runs, r)
 				spans = append(spans, sp)
 			}
@@ -961,12 +966,47 @@ func (s *sharedDecodes) boundaryCardRuns(cardView string) []jsonnumber.CardRun {
 				}
 			}
 			s.putBoundaryRuns(cardView, runs, spans)
-			return slices.Clone(runs)
+			return dedupBoundaryCardRuns(runs)
 		}
 	}
 	runs, spans := jsonnumber.BoundaryCardRunsWithSpans(cardView)
 	s.putBoundaryRuns(cardView, runs, spans)
-	return slices.Clone(runs)
+	return dedupBoundaryCardRuns(runs)
+}
+
+func dedupBoundaryCardRuns(runs []jsonnumber.CardRun) []jsonnumber.CardRun {
+	if len(runs) == 0 {
+		return nil
+	}
+	if len(runs) == 1 {
+		return []jsonnumber.CardRun{runs[0]}
+	}
+	var nonRetry map[jsonnumber.CardRun]struct{}
+	for _, r := range runs {
+		if !r.RetryOnly {
+			if nonRetry == nil {
+				nonRetry = make(map[jsonnumber.CardRun]struct{}, len(runs))
+			}
+			nonRetry[r] = struct{}{}
+		}
+	}
+	out := make([]jsonnumber.CardRun, 0, len(runs))
+	seen := make(map[jsonnumber.CardRun]struct{}, len(runs))
+	for _, r := range runs {
+		if r.RetryOnly && nonRetry != nil {
+			base := r
+			base.RetryOnly = false
+			if _, ok := nonRetry[base]; ok {
+				continue
+			}
+		}
+		if _, dup := seen[r]; dup {
+			continue
+		}
+		seen[r] = struct{}{}
+		out = append(out, r)
+	}
+	return out
 }
 
 func (s *sharedDecodes) putBoundaryRuns(view string, runs []jsonnumber.CardRun, spans [][2]int) {

@@ -342,9 +342,21 @@ func TestSharedDecodesSeedCleanScope(t *testing.T) {
 		store.hasSeedCleanSeg(segment, sc.seedMinWords, !sc.seedVerifyChecksum) {
 		t.Error("clean segment reused across seed settings")
 	}
+	// Verify clearAllLocked cleanup directly on a controlled store independent of pool reuse.
+	controlled := &sharedDecodes{}
+	controlled.addSeedCleanSeg(segment, sc.seedMinWords, sc.seedVerifyChecksum)
+	if !controlled.hasSeedCleanSeg(segment, sc.seedMinWords, sc.seedVerifyChecksum) {
+		t.Fatal("controlled store did not record clean segment")
+	}
+	controlled.mu.Lock()
+	controlled.clearAllLocked()
+	controlled.mu.Unlock()
+	if controlled.hasSeedCleanSeg(segment, sc.seedMinWords, sc.seedVerifyChecksum) {
+		t.Error("clean segment survived controlled store clearAllLocked")
+	}
 	release()
 	next := sharedDecodeContext(t)
 	if sharedDecodesFrom(next).hasSeedCleanSeg(segment, sc.seedMinWords, sc.seedVerifyChecksum) {
-		t.Error("clean segment survived its event")
+		t.Error("clean segment leaked to next borrower")
 	}
 }
