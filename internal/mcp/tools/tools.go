@@ -727,7 +727,7 @@ func (tb *ToolBaseline) EvaluateDefinition(in DefinitionEvaluation) DriftEvaluat
 		previous, seen := tb.rejected[key]
 		established := in.EstablishedBeforeResponse
 		withheld := established && in.BlockNewTools
-		repeat := seen && previous == hash && in.RejectedByScan && !promoteNew
+		repeat := seen && previous == hash && in.RejectedByScan
 		if !in.ReadOnly {
 			switch {
 			case promoteNew && !withheld:
@@ -740,9 +740,9 @@ func (tb *ToolBaseline) EvaluateDefinition(in DefinitionEvaluation) DriftEvaluat
 			}
 		}
 		if withheld {
-			detail := fmt.Sprintf("tool %q was not part of the established baseline", name)
-			if repeat {
-				detail = fmt.Sprintf("tool %q remains outside the baseline with the same definition", name)
+			var detail string
+			if !repeat {
+				detail = fmt.Sprintf("tool %q was not part of the established baseline", name)
 			}
 			// Withheld: never promoted, so the next tools/list re-evaluates
 			// the same name against the same still-missing baseline entry and
@@ -3284,9 +3284,6 @@ func scanToolDefsAssessed(ctx context.Context, tools []ToolDef, sc *scanner.Scan
 				match.PreviousHash = eval.PreviousHash
 				match.CurrentHash = hash
 				match.DriftDetail = eval.Detail
-				if eval.RepeatRejection {
-					match.DriftDetail = ""
-				}
 
 				if len(eval.Cues) > 0 {
 					match.DriftDetected = true

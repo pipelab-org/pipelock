@@ -1809,19 +1809,23 @@ func toolDefinitionReason(result tools.ToolScanResult, remediation string) strin
 		}
 		return reason
 	}
-	newTool, fresh := false, false
+	newTool, fresh, independent := false, false, false
 	for _, match := range result.Matches {
 		switch match.DefinitionReason() {
 		case tools.ReasonDefinitionDrift:
 			return withRemedy(tools.ReasonDefinitionDrift)
 		case tools.ReasonNewTool:
 			newTool = true
+			independent = independent || len(match.ToolPoison) > 0 || len(match.Injection) > 0
 		case tools.ReasonRepeatRejection:
 		default:
 			fresh = true
 		}
 	}
 	switch {
+	case independent:
+		// A baseline reset cannot clear the independent scan finding.
+		return tools.ReasonNewTool
 	case newTool:
 		return withRemedy(tools.ReasonNewTool)
 	case fresh || len(result.Matches) == 0:

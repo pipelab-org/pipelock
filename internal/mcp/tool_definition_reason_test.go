@@ -19,6 +19,7 @@ func TestDeniedDefinitionDiagnostics(t *testing.T) {
 		reason, logLabel, pattern, kind string
 	}{
 		{"repeat", tools.ToolScanMatch{RepeatRejection: true, DriftDetected: true, DriftCues: []string{tools.DriftCueNewTool}, ToolPoison: []string{"original"}}, "unchanged rejected tool definition", "unchanged rejected tool definition", "original", capture.KindToolPolicy},
+		{"new with scan finding", tools.ToolScanMatch{DriftDetected: true, DriftCues: []string{tools.DriftCueNewTool}, ToolPoison: []string{"current"}}, "new tool withheld", "new-tool withheld", "current", capture.KindToolPolicy},
 		{"new", tools.ToolScanMatch{DriftDetected: true, DriftCues: []string{tools.DriftCueNewTool}}, "new tool withheld; " + remedy, "new-tool withheld", "tool_new_withheld", capture.KindToolPolicy},
 		{"changed", tools.ToolScanMatch{DriftDetected: true, PreviousHash: "trusted", DriftCues: []string{"change"}}, "tool definition drift detected; " + remedy, "definition-drift", "tool_definition_drift", capture.KindToolDrift},
 	} {
@@ -57,7 +58,7 @@ func TestDeniedDefinitionHistory(t *testing.T) {
 	in.EstablishedBeforeResponse = true
 	in.BlockNewTools = true
 	for range 2 {
-		if got := b.EvaluateDefinition(in); !got.RepeatRejection || got.Promoted || !got.NewTool || len(got.Cues) != 1 || got.Cues[0] != tools.DriftCueNewTool {
+		if got := b.EvaluateDefinition(in); !got.RepeatRejection || got.Detail != "" || got.Promoted || !got.NewTool || len(got.Cues) != 1 || got.Cues[0] != tools.DriftCueNewTool {
 			t.Fatalf("repeat = %+v", got)
 		}
 	}
