@@ -16,6 +16,12 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/scanner"
 )
 
+func TestEgressWithoutMetrics(t *testing.T) {
+	matches := []scanner.TextDLPMatch{{PatternName: "example"}}
+	recordBodyDLPObservation(nil, config.ActionWarn, "example", matches)
+	recordHeaderDLPObservation(nil, config.ActionWarn, "example", matches)
+}
+
 func TestEgressBodyHitRequiresMatch(t *testing.T) {
 	m := metrics.New()
 	recordIncompleteFileObservation(m, nil, audit.LogContext{}, config.ActionWarn, "example", BodyScanResult{FileInspectionIncomplete: "sample"})

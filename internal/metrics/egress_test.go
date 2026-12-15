@@ -38,6 +38,18 @@ func readEgress(t *testing.T, m *Metrics, operational any, fault bool, active bo
 	}
 }
 
+func TestEgressIncompleteInspection(t *testing.T) {
+	// Recording an incomplete inspection is safe without a collector.
+	var disabled *Metrics
+	disabled.RecordIncompleteBodyInspection("warn", "example")
+	disabled.RecordIncompleteHeaderInspection("warn", "example")
+
+	m := New()
+	m.RecordIncompleteBodyInspection("warn", "example")
+	m.RecordIncompleteHeaderInspection("warn", "example")
+	readEgress(t, m, nil, false, false)
+}
+
 func TestEgressObservations(t *testing.T) {
 	m := New()
 	readEgress(t, m, nil, false, false)
