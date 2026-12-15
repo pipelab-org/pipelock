@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/luckyPipewrench/pipelock/internal/config"
+	"github.com/luckyPipewrench/pipelock/internal/testwait"
 )
 
 func TestKnownPrefixDeltaParity(t *testing.T) {
@@ -264,7 +265,7 @@ func TestStreamSharedDecodesConcurrentRelease(t *testing.T) {
 		done <- shared.matchDecoded(key, &decodingMemo{})
 	}()
 
-	timer := time.NewTimer(10 * time.Second)
+	timer := time.NewTimer(testwait.Deadline(10 * time.Second))
 	defer timer.Stop()
 	select {
 	case <-reached:

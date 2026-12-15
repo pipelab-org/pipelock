@@ -379,6 +379,9 @@ func (t *FieldTails) Views(frame FieldTailFrame) []FieldTailView {
 				rawTail = shorter
 			}
 			views = t.appendTailView(views, "\x00stream\x00rawval", rawTail, rawValue)
+			if aligned := trimLeadingUTF8Continuation(rawTail); aligned != "" && aligned != rawTail {
+				views = appendFieldTailView(views, FieldTailView{Key: "\x00stream\x00rawval\x00rune", Tail: aligned, Value: rawValue, Joined: aligned + t.separator + rawValue})
+			}
 		}
 	}
 	return views

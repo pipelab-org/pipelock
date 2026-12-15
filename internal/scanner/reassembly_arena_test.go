@@ -448,13 +448,20 @@ func TestStreamPhaseArena_SyncTailBoundedOnRepetitiveShorterWindow(t *testing.T)
 	t.Cleanup(sc.Close)
 	arena := NewStreamPhaseArena(sc.reassemblyPlan)
 
-	first := strings.Repeat("a", 40<<10) + "X"
+	// Place a valid suffix-prefix overlap 100 matching 32-byte anchors past
+	// minOff (exceeding maxSyncTailProbeAttempts=32) so bounded search must
+	// fall back to a clean rebuild (rawL == 0) instead of scanning exhaustively
+	// to rawL == 1920.
+	first := strings.Repeat("A", 2048) + "Q" + strings.Repeat("B", 2048)
 	if _, _, ok := arena.SyncTail(first); !ok {
 		t.Fatal("initial SyncTail failed")
 	}
-	second := strings.Repeat("a", 30<<10) + "Y"
+	second := strings.Repeat("A", 128) + "Q" + strings.Repeat("B", 2048) + strings.Repeat("C", 100)
 	rawL, rawR, ok := arena.SyncTail(second)
 	if !ok || rawR-rawL != len(second) || string(arena.slab[rawL:rawR]) != second {
 		t.Fatalf("shorter repetitive SyncTail failed: ok=%v span=%d want=%d", ok, rawR-rawL, len(second))
+	}
+	if rawL != 0 {
+		t.Fatalf("expected bounded SyncTail to fall back to rebuild (rawL=0) after anchor cap, got rawL=%d", rawL)
 	}
 }

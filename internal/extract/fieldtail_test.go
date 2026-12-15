@@ -407,3 +407,23 @@ func TestFieldTailsAppendViewIncludesRuneAlignedSuffix(t *testing.T) {
 		t.Fatalf("expected rune-aligned 512-byte suffix view %q (len=%d) in %d views", wantRuneAligned[:16]+"...", len(wantRuneAligned), len(joined))
 	}
 }
+
+func TestFieldTailsRawValueViewIncludesRuneAlignedTail(t *testing.T) {
+	tails := NewFieldTails("")
+	first := "朝" + strings.Repeat("A", FieldTailBytes-2)
+	tails.Advance(ParseFieldTailFrame([]byte(`{"delta":"`+first+`"}`)), false)
+	second := "ZB" + strings.Repeat(" ", FieldTailBytes-1)
+	views := tails.Views(ParseFieldTailFrame([]byte(`{"delta":"` + second + `"}`)))
+	joined := joinedViews(views)
+	want := strings.Repeat("A", FieldTailBytes-2) + "B" + strings.Repeat(" ", FieldTailBytes-1)
+	found := false
+	for _, v := range joined {
+		if v == want {
+			found = true
+			break
+		}
+	}
+	if !found {
+		t.Fatalf("expected rune-aligned raw-value stream view (len=%d) in %d views", len(want), len(joined))
+	}
+}

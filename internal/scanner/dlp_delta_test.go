@@ -225,31 +225,84 @@ func TestDLPDelta_CardTextCompactionWithRemovedControlsParity(t *testing.T) {
 	ctx, nextEvent, release := WithStreamSharedDecodes(context.Background())
 	defer release()
 
-	parent := strings.Repeat("ordinary card prose with spaces ", 25)
-	child := parent + "trail\x01\x02 value"
+	// Seed a cardText=true delta parent via distinct text vs cardView.
+	// Include punctuation delimiters so compacted segments stay under the
+	// 256-byte active-segment cap in replayAndVerifySegments.
+	parentCard := strings.Repeat("ordinary card prose, with spaces; ", 25)
+	parentRaw := "raw envelope prefix " + parentCard
+	childCard := parentCard[12:] + "trail\x01\x02 value;"
 
 	nextEvent()
-	SyncStreamWindow(ctx, sc, "cardctrl", parent, "")
-	if r := sc.ScanTextForDLPWithCardView(ctx, parent, parent); !r.Clean {
+	SyncStreamWindow(ctx, sc, "cardctrl", parentRaw, parentCard)
+	if r := sc.ScanTextForDLPWithCardView(ctx, parentRaw, parentCard); !r.Clean {
 		t.Fatalf("expected clean parent, got %+v", r)
 	}
 
+	// Confirm the parent seeded a cardText=true delta entry and match its config.
 	nextEvent()
-	SyncStreamWindow(ctx, sc, "cardctrl", child, "")
-	got := sc.ScanTextForDLPWithCardView(ctx, child, child)
-	want := sc.ScanTextForDLPWithCardView(context.Background(), child, child)
-	if !reflect.DeepEqual(got, want) {
-		t.Fatalf("card control compaction parity mismatch:\n got=%+v\nwant=%+v", got, want)
-	}
-
 	shared := sharedDecodesFrom(ctx)
 	shared.mu.Lock()
-	defer shared.mu.Unlock()
+	var parentCfg dlpDeltaConfig
+	foundParent := false
 	for _, p := range shared.dlpDelta {
-		if p != nil && p.text == child && p.hasCompact {
+		if p != nil && p.cfg.cardText && p.text == parentCard {
+			parentCfg = p.cfg
+			foundParent = true
+			break
+		}
+	}
+	shared.mu.Unlock()
+	if !foundParent {
+		t.Fatal("expected parent scan to seed a cardText=true dlpDeltaParent")
+	}
+
+	// Exercise tryDLPDeltaClean directly on the cardText=true path with literal
+	// ASCII control bytes in the appended suffix, asserting delta reuse succeeds
+	// and stores compacted == stripASCIIWhitespace(cleaned).
+	allowance := &assembledAllowance{}
+	memo := textDecodingMemo(shared, parentCfg.inbound, allowance, true)
+	memo.inbound = parentCfg.inbound
+	memo.scanCtx = ctx
+	memo.cardText = true
+	memo.cardSource = parentCfg.cardSource
+	memo.cardPolicyStrict = parentCfg.cardPolicyStrict
+	memo.reassemblyPlan = sc.reassemblyPlan
+	memo.reassemblyPatternLimit = parentCfg.patterns
+	defer memo.releaseTextDecodingMemo()
+
+	opts := textDLPOptions{
+		patterns:        parentCfg.patterns,
+		mergedClasses:   parentCfg.mergedClasses,
+		scanSecretLeak:  parentCfg.scanSecretLeak,
+		skipURLUserinfo: parentCfg.skipURLUserinfo,
+	}
+	deltaRes, ok := sc.tryDLPDeltaClean(ctx, childCard, opts, memo)
+	if !ok || !deltaRes.Clean {
+		t.Fatalf("expected cardText tryDLPDeltaClean to succeed, got ok=%v res=%+v", ok, deltaRes)
+	}
+	want := sc.ScanTextForDLPWithCardView(context.Background(), "raw envelope prefix "+childCard, childCard)
+	if deltaRes.Clean != want.Clean {
+		t.Fatalf("card control compaction parity mismatch: delta=%+v want=%+v", deltaRes, want)
+	}
+
+	shared.mu.Lock()
+	defer shared.mu.Unlock()
+	foundChildCardParent := false
+	for _, p := range shared.dlpDelta {
+		if p != nil && p.cfg.cardText && p.text == childCard {
+			foundChildCardParent = true
+			if !p.hasCompact {
+				t.Fatal("expected cached cardText child parent to have hasCompact=true")
+			}
 			if wantCompacted := stripASCIIWhitespace(p.cleaned); p.compacted != wantCompacted {
 				t.Fatalf("stored compacted view diverged from stripASCIIWhitespace(cleaned): got %q want %q", p.compacted, wantCompacted)
 			}
+			if strings.ContainsAny(p.compacted, "\x01\x02") {
+				t.Fatalf("stored compacted view retained stripped control bytes: %q", p.compacted)
+			}
 		}
+	}
+	if !foundChildCardParent {
+		t.Fatal("expected cardText=true child delta parent to be cached for childCard")
 	}
 }
