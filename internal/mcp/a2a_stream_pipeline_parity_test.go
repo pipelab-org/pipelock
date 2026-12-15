@@ -15,6 +15,7 @@ import (
 	"testing"
 
 	"github.com/luckyPipewrench/pipelock/internal/config"
+	"github.com/luckyPipewrench/pipelock/internal/mcp/transport"
 	"github.com/luckyPipewrench/pipelock/internal/scanner"
 )
 
@@ -73,8 +74,7 @@ func a2aParityTaskEvent(meta, text string, seq string) string {
 func a2aParityProse(n int, words []string) []string {
 	out := make([]string, n)
 	for i := range out {
-		// Pack 4 words per event so ~125 events fully saturate the 16 KiB
-		// rolling DLP tail while keeping uncached -race oracle runtime CI-safe.
+		// Keep events short so the uncached oracle stays practical under -race.
 		base := (i * 4) % len(words)
 		out[i] = words[base] + " " + words[(base+1)%len(words)] + " " + words[(base+2)%len(words)] + " " + words[(base+3)%len(words)] + " "
 	}
@@ -216,9 +216,30 @@ func TestA2AStreamPipelineMatchesBaselineOracle(t *testing.T) {
 // forward every byte. This keeps the parity test from passing vacuously.
 func TestA2AStreamPipelineOracleIsDiscriminating(t *testing.T) {
 	awsKey := "AK" + "IA" + "IOSFODNN7" + "EXAMPLE"
-	long := a2aParityProse(130, a2aParityEnglish)
+	long := a2aParityProse(180, a2aParityEnglish)
 	cfg := a2aParityCfg(config.ActionBlock)
 	benign := a2aParityStream(long, nil, nil)
+	// The retained window depends on the text. Prove the prefix has
+	// evicted data before testing the next event across that window.
+	reader := transport.NewSSEReader(strings.NewReader(benign))
+	tails := newSSETailState()
+	tail := tails.tail()
+	total := 0
+	for range long {
+		event, err := reader.ReadMessage()
+		if err != nil {
+			t.Fatal(err)
+		}
+		text, _, _, _, truncated := extractTextViewsFromEvent(event)
+		if truncated {
+			t.Fatal("truncated benign event")
+		}
+		total += len(text)
+		tails.retain(&tail, text, "", false)
+	}
+	if tails.lost != nil || tail.Len() == 0 || tail.Len() >= total {
+		t.Fatalf("expected rolling eviction, retained %d of %d bytes, loss=%v", tail.Len(), total, tails.lost)
+	}
 	if obs := observeA2AStream(t, t.Context(), cfg, benign, ScanA2AStreamWithOptions); obs.err != "" || obs.written != benign {
 		t.Fatalf("benign stream: err=%q forwarded %d of %d bytes", obs.err, len(obs.written), len(benign))
 	}
