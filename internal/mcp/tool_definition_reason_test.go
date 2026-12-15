@@ -97,3 +97,29 @@ func TestDeniedDefinitionPolicyOnly(t *testing.T) {
 		t.Fatal("policy-only withholding was remembered as an independent rejection")
 	}
 }
+
+func TestDeniedDefinitionReasonMixedList(t *testing.T) {
+	const remedy = "review baseline"
+	repeat := tools.ToolScanMatch{ToolName: "old", RepeatRejection: true, ToolPoison: []string{"original"}}
+	fresh := tools.ToolScanMatch{ToolName: "fresh", ToolPoison: []string{"current"}}
+	added := tools.ToolScanMatch{ToolName: "added", DriftDetected: true, DriftCues: []string{tools.DriftCueNewTool}}
+	changed := tools.ToolScanMatch{ToolName: "changed", DriftDetected: true, DriftCues: []string{"change"}}
+	for _, tt := range []struct {
+		name    string
+		matches []tools.ToolScanMatch
+		want    string
+	}{
+		{"only repeats", []tools.ToolScanMatch{repeat, repeat}, tools.ReasonRepeatRejection},
+		{"repeat with fresh rejection", []tools.ToolScanMatch{repeat, fresh}, ""},
+		{"fresh rejection with repeat", []tools.ToolScanMatch{fresh, repeat}, ""},
+		{"repeat with new tool", []tools.ToolScanMatch{repeat, added}, tools.ReasonNewTool + "; " + remedy},
+		{"new tool with drift", []tools.ToolScanMatch{added, changed}, tools.ReasonDefinitionDrift + "; " + remedy},
+		{"no matches", nil, ""},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := toolDefinitionReason(tools.ToolScanResult{Matches: tt.matches}, remedy); got != tt.want {
+				t.Errorf("reason = %q, want %q", got, tt.want)
+			}
+		})
+	}
+}

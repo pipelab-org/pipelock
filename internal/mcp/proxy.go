@@ -1798,27 +1798,37 @@ func emitRejectedResponseOutcome(raw, outbound []byte, logW io.Writer, tracker *
 	outcome.recordResponseOutcome(logW, opts, "error", int64(len(outbound)), reason)
 }
 
+// toolDefinitionReason names the definition-level cause of a refused
+// tools/list. Drift outranks a withheld new tool. An unchanged earlier
+// rejection is named only when every refusing match is one, so a fresh finding
+// beside it keeps the generic poisoning reason.
 func toolDefinitionReason(result tools.ToolScanResult, remediation string) string {
-	var reason string
+	withRemedy := func(reason string) string {
+		if remediation != "" {
+			return reason + "; " + remediation
+		}
+		return reason
+	}
+	newTool, fresh := false, false
 	for _, match := range result.Matches {
-		switch current := match.DefinitionReason(); current {
+		switch match.DefinitionReason() {
 		case tools.ReasonDefinitionDrift:
-			if remediation != "" {
-				return current + "; " + remediation
-			}
-			return current
+			return withRemedy(tools.ReasonDefinitionDrift)
 		case tools.ReasonNewTool:
-			reason = current
-			if remediation != "" {
-				reason += "; " + remediation
-			}
+			newTool = true
 		case tools.ReasonRepeatRejection:
-			if reason == "" {
-				reason = current
-			}
+		default:
+			fresh = true
 		}
 	}
-	return reason
+	switch {
+	case newTool:
+		return withRemedy(tools.ReasonNewTool)
+	case fresh || len(result.Matches) == 0:
+		return ""
+	default:
+		return tools.ReasonRepeatRejection
+	}
 }
 
 func toolReceiptPattern(result tools.ToolScanResult) string {
