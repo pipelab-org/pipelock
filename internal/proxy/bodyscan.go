@@ -577,6 +577,79 @@ func bodyInspectionLimitDetail(result BodyScanResult, cause bodyBlockCause) (str
 	return appendUnreadUpload(detail, result.FileInspectionIncomplete), result.ScanError == ""
 }
 
+// A form has alternating keys and values. Keep the original generic
+// texts for injection and address checks. Blank one value in a separate
+// slice for the per-field and joined scans, including content entropy.
+func microsoftRefreshTexts(ctx context.Context, req BodyScanRequest, buf []byte, extracted *bodyDLPTextExtraction, collect func(scanner.CredentialAudienceAllow)) bool {
+	if req.audienceSurface() != "body" || extracted.Err != "" {
+		return false
+	}
+	index, allows, excused := req.Scanner.MicrosoftRefreshAudience(ctx, buf, req.suppressTarget(), req.Method, req.ContentType)
+	if index < 0 || index >= len(extracted.Texts) || microsoftRefreshJoinHasOther(ctx, req, buf, *extracted, index, excused) {
+		return false
+	}
+	extracted.Texts = slices.Clone(extracted.Texts)
+	extracted.Texts[index] = ""
+	if collect != nil {
+		for _, a := range allows {
+			collect(a)
+		}
+	}
+	return true
+}
+
+// microsoftRefreshJoinHasOther scans every body view twice: once as sent, so
+// a rule matching across the refresh value and another field still runs, and
+// once with only the excused ranges replaced by a space, so an excused span
+// cannot hide a later match of the same pattern. Only an exact excused repeat
+// is tolerated in either pass; anything else keeps ordinary scanning.
+func microsoftRefreshJoinHasOther(ctx context.Context, req BodyScanRequest, buf []byte, extracted bodyDLPTextExtraction, index int, excused []scanner.MicrosoftRefreshExcused) bool {
+	token := extracted.Texts[index]
+	neutral := []byte(token)
+	for _, e := range excused {
+		if e.Start < 0 || e.End > len(neutral) || e.Start >= e.End {
+			return true
+		}
+		for i := e.Start; i < e.End; i++ {
+			neutral[i] = ' '
+		}
+	}
+	original := extracted
+	swap := func(texts []string) []string {
+		out := slices.Clone(texts)
+		for i, text := range out {
+			if text == token {
+				out[i] = string(neutral)
+			}
+		}
+		return out
+	}
+	extracted.Texts = swap(extracted.Texts)
+	extracted.GenericTexts = swap(extracted.GenericTexts)
+	extracted.ProviderOpaqueTexts = swap(extracted.ProviderOpaqueTexts)
+	groups := make([][]string, len(extracted.DLPFieldGroups))
+	for i, group := range extracted.DLPFieldGroups {
+		groups[i] = swap(group)
+	}
+	extracted.DLPFieldGroups = groups
+	var matches []scanner.TextDLPMatch
+	for _, pass := range []bodyDLPTextExtraction{original, extracted} {
+		for _, view := range bodyDLPExtractionViews(buf, pass, nil) {
+			matches = append(matches, scanBodyTextViewsForDLPWithAudience(ctx, req.Scanner, view, req.suppressTarget(), nil, nil, false, nil, "body", nil)...)
+		}
+		matches = append(matches, scanProviderOpaqueTextsForDLPWithAudience(ctx, req.Scanner, pass.ProviderOpaqueTexts, req.suppressTarget(), nil, nil, false, nil, "body", nil)...)
+	}
+	for _, match := range matches {
+		identity, ok := match.ValueIdentity()
+		if !ok || !slices.ContainsFunc(excused, func(e scanner.MicrosoftRefreshExcused) bool {
+			return e.PatternName == match.PatternName && e.Identity == identity
+		}) {
+			return true
+		}
+	}
+	return ctx.Err() != nil
+}
+
 // oauthRemainderHasCredential runs the ordinary body DLP views over the body
 // with the one designated OAuth credential blanked. Any other Anthropic key
 // those views can see, including one split across a value and the next key,
@@ -1100,6 +1173,7 @@ func scanRequestBody(ctx context.Context, req BodyScanRequest) (_ []byte, final 
 	var preRedactionDLP []scanner.TextDLPMatch
 	if req.RedactMatcher != nil {
 		extracted := extractBodyTextForDLP(buf, req)
+		microsoftRefreshTexts(ctx, req, buf, &extracted, nil)
 		// Do not scan partial pre-redaction extraction results. Redaction and
 		// the mandatory post-redaction extraction below both fail closed when
 		// this body cannot be parsed.
@@ -1177,6 +1251,7 @@ func scanRequestBody(ctx context.Context, req BodyScanRequest) (_ []byte, final 
 	// Extract text strings from body based on content type. The DLP extractor
 	// also returns generic ordered text so JSON bodies are traversed once here.
 	dlpExtracted := extractBodyTextForDLP(buf, req)
+	microsoftRefresh := microsoftRefreshTexts(ctx, req, buf, &dlpExtracted, collectAudienceAllow)
 	// Only form and JSON media types report a parse error here; any other
 	// type is scanned as raw text. A receiver parses a structured body as its
 	// declared type whatever its bytes are, so archive bytes keep that error.
@@ -1218,6 +1293,9 @@ func scanRequestBody(ctx context.Context, req BodyScanRequest) (_ []byte, final 
 	// Multipart header tokens join the injection and address views; content
 	// entropy scores them one at a time below.
 	entropyTexts := dlpExtracted.GenericTexts
+	if microsoftRefresh {
+		entropyTexts = dlpExtracted.Texts
+	}
 	texts := append(slices.Clip(dlpExtracted.GenericTexts), dlpExtracted.HeaderTokens...)
 	if dnsInspection.Parsed {
 		dlpExtracted.Texts = append(dlpExtracted.Texts, dnsInspection.DLPTexts...)
