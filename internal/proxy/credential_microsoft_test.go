@@ -131,3 +131,29 @@ func TestMicrosoftRefreshEntropy(t *testing.T) {
 		})
 	}
 }
+
+// An operator rule that matches across the refresh value and another field
+// must still run on the views as sent; neutralizing the excused span must not
+// remove part of its match.
+func TestMicrosoftRefreshOperatorRuleAcrossFields(t *testing.T) {
+	const target = "https://login.microsoftonline.com/common/oauth2/v2.0/token"
+	cfg := config.Defaults()
+	cfg.DLP.ScanEnv = false
+	cfg.DLP.Patterns = append(cfg.DLP.Patterns, config.DLPPattern{Name: "Operator cross-field fixture", Regex: `(?i)ghu_[a-z0-9_]{36,}.*zzmarker`, Severity: config.SeverityHigh})
+	sc := scanner.MustNew(cfg)
+	t.Cleanup(sc.Close)
+	value := "opaque.xGhu_" + strings.Repeat("a", 42) + "x.opaque"
+	for _, tc := range []struct {
+		scope string
+		clean bool
+	}{{"ordinary", true}, {"zzmarker", false}} {
+		in := "grant_type=refresh_token&refresh_token=" + value + "&scope=" + tc.scope
+		_, r := scanRequestBody(t.Context(), BodyScanRequest{
+			Body: strings.NewReader(in), Method: http.MethodPost, ContentType: "application/x-www-form-urlencoded",
+			MaxBytes: cfg.RequestBodyScanning.MaxBodyBytes, Scanner: sc, Target: target, Action: config.ActionBlock,
+		})
+		if r.Clean != tc.clean {
+			t.Errorf("scope=%s clean=%v want %v", tc.scope, r.Clean, tc.clean)
+		}
+	}
+}

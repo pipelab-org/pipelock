@@ -598,12 +598,11 @@ func microsoftRefreshTexts(ctx context.Context, req BodyScanRequest, buf []byte,
 	return true
 }
 
-// microsoftRefreshJoinHasOther rescans every body view with only the excused
-// ranges of the refresh value replaced by a space. The rest of the value
-// stays in place, so joined views can still rebuild a credential split with
-// another field, and an excused span cannot hide a later match of the same
-// pattern. Only an exact excused repeat, such as one in the raw document, is
-// tolerated; anything else keeps ordinary scanning.
+// microsoftRefreshJoinHasOther scans every body view twice: once as sent, so
+// a rule matching across the refresh value and another field still runs, and
+// once with only the excused ranges replaced by a space, so an excused span
+// cannot hide a later match of the same pattern. Only an exact excused repeat
+// is tolerated in either pass; anything else keeps ordinary scanning.
 func microsoftRefreshJoinHasOther(ctx context.Context, req BodyScanRequest, buf []byte, extracted bodyDLPTextExtraction, index int, excused []scanner.MicrosoftRefreshExcused) bool {
 	token := extracted.Texts[index]
 	neutral := []byte(token)
@@ -615,6 +614,7 @@ func microsoftRefreshJoinHasOther(ctx context.Context, req BodyScanRequest, buf 
 			neutral[i] = ' '
 		}
 	}
+	original := extracted
 	swap := func(texts []string) []string {
 		out := slices.Clone(texts)
 		for i, text := range out {
@@ -633,10 +633,12 @@ func microsoftRefreshJoinHasOther(ctx context.Context, req BodyScanRequest, buf 
 	}
 	extracted.DLPFieldGroups = groups
 	var matches []scanner.TextDLPMatch
-	for _, view := range bodyDLPExtractionViews(buf, extracted, nil) {
-		matches = append(matches, scanBodyTextViewsForDLPWithAudience(ctx, req.Scanner, view, req.suppressTarget(), nil, nil, false, nil, "body", nil)...)
+	for _, pass := range []bodyDLPTextExtraction{original, extracted} {
+		for _, view := range bodyDLPExtractionViews(buf, pass, nil) {
+			matches = append(matches, scanBodyTextViewsForDLPWithAudience(ctx, req.Scanner, view, req.suppressTarget(), nil, nil, false, nil, "body", nil)...)
+		}
+		matches = append(matches, scanProviderOpaqueTextsForDLPWithAudience(ctx, req.Scanner, pass.ProviderOpaqueTexts, req.suppressTarget(), nil, nil, false, nil, "body", nil)...)
 	}
-	matches = append(matches, scanProviderOpaqueTextsForDLPWithAudience(ctx, req.Scanner, extracted.ProviderOpaqueTexts, req.suppressTarget(), nil, nil, false, nil, "body", nil)...)
 	for _, match := range matches {
 		identity, ok := match.ValueIdentity()
 		if !ok || !slices.ContainsFunc(excused, func(e scanner.MicrosoftRefreshExcused) bool {
