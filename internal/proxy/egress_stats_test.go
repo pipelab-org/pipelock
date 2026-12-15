@@ -30,11 +30,18 @@ func TestEgressBodyHitRequiresMatch(t *testing.T) {
 		m.StatsHandler()(w, httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/stats", nil))
 		var stats struct {
 			Egress struct {
-				BodyHits *int `json:"body_hits"`
+				BodyHits   *int `json:"body_hits"`
+				HeaderHits *int `json:"header_hits"`
 			} `json:"secret_egress"`
 		}
 		if err := json.Unmarshal(w.Body.Bytes(), &stats); err != nil {
 			t.Fatal(err)
+		}
+		if stats.Egress.HeaderHits == nil {
+			t.Fatal("missing header hit count")
+		}
+		if *stats.Egress.HeaderHits != want {
+			t.Fatalf("expected %d header hits, got %d", want, *stats.Egress.HeaderHits)
 		}
 		if stats.Egress.BodyHits == nil {
 			t.Fatal("missing body hit count")
@@ -44,20 +51,28 @@ func TestEgressBodyHitRequiresMatch(t *testing.T) {
 		}
 	}
 	check(0)
-	recordBodyDLPObservation(m, config.ActionWarn, "example", nil)
-	check(0)
-	limits := []scanner.TextDLPMatch{{PatternName: scanner.UninspectableJSONNumberPattern}, {PatternName: scanner.UninspectableEncodedContentPattern}}
-	recordBodyDLPObservation(m, config.ActionWarn, "example", limits)
-	check(0)
+	observe := func(matches ...scanner.TextDLPMatch) {
+		recordBodyDLPObservation(m, config.ActionWarn, "example", matches)
+		recordHeaderDLPObservation(m, config.ActionWarn, "example", matches)
+	}
+	limitA := scanner.TextDLPMatch{PatternName: scanner.UninspectableJSONNumberPattern}
+	limitB := scanner.TextDLPMatch{PatternName: scanner.UninspectableEncodedContentPattern}
 	match := scanner.TextDLPMatch{PatternName: "example"}
-	recordBodyDLPObservation(m, config.ActionWarn, "example", append(limits, match))
+	observe()
+	check(0)
+	observe(limitA, limitB)
+	check(0)
+	observe(limitA, limitB, match)
 	check(1)
-	recordBodyDLPObservation(m, config.ActionWarn, "example", []scanner.TextDLPMatch{match})
+	observe(match, limitB, match)
 	check(2)
 	w = httptest.NewRecorder()
 	m.PrometheusHandler().ServeHTTP(w, httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/metrics", nil))
 	if !strings.Contains(w.Body.String(), `pipelock_body_dlp_hits_total{action="warn",agent="example"} 4`) {
-		t.Fatal("expected one legacy observation per result")
+		t.Fatal("expected one legacy body observation per result plus the file observation")
+	}
+	if !strings.Contains(w.Body.String(), `pipelock_header_dlp_hits_total{action="warn",agent="example"} 3`) {
+		t.Fatal("expected one legacy header observation per nonempty result")
 	}
 }
 
