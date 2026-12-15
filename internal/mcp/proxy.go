@@ -1110,8 +1110,8 @@ func ForwardScanned(reader transport.MessageReader, writer transport.MessageWrit
 						}
 					} else if toolResult.CredentialAckRefused() {
 						blockReason = "tools/list refused: a credential-request acknowledgment no longer matches its tool"
-					} else if toolScanHasDrift(toolResult) && toolCfg.DriftRemediation != "" {
-						blockReason = "tool definition drift detected; " + toolCfg.DriftRemediation
+					} else if reason := toolDefinitionReason(toolResult, toolCfg.DriftRemediation); reason != "" {
+						blockReason = reason
 					}
 					// Preserve the resolved enforcement cause before adaptive caller
 					// wording can replace the reply's explanation.
@@ -1798,27 +1798,30 @@ func emitRejectedResponseOutcome(raw, outbound []byte, logW io.Writer, tracker *
 	outcome.recordResponseOutcome(logW, opts, "error", int64(len(outbound)), reason)
 }
 
-func toolScanHasDrift(result tools.ToolScanResult) bool {
+func toolDefinitionReason(result tools.ToolScanResult, remediation string) string {
+	var reason string
 	for _, match := range result.Matches {
-		if match.DriftDetected {
-			return true
+		switch current := match.DefinitionReason(); current {
+		case tools.ReasonDefinitionDrift:
+			if remediation != "" {
+				return current + "; " + remediation
+			}
+			return current
+		case tools.ReasonNewTool:
+			reason = current
+			if remediation != "" {
+				reason += "; " + remediation
+			}
+		case tools.ReasonRepeatRejection:
+			if reason == "" {
+				reason = current
+			}
 		}
 	}
-	return false
+	return reason
 }
 
-func emitMCPToolScanReceipt(
-	logW io.Writer,
-	opts MCPProxyOpts,
-	result tools.ToolScanResult,
-	verdict string,
-	selected receipt.EmitOpts,
-) error {
-	serverName := strings.TrimSpace(opts.ServerName)
-	if serverName == "" {
-		serverName = "unknown.invalid"
-	}
-	requestID := canonicalID(result.RPCID)
+func toolReceiptPattern(result tools.ToolScanResult) string {
 	pattern := "tool_poisoning"
 	if result.ResourceLimit != "" {
 		pattern = result.ResourceLimit
@@ -1833,7 +1836,7 @@ func emitMCPToolScanReceipt(
 				pattern = match.ToolPoison[0]
 				break
 			}
-			if match.DriftDetected {
+			if match.DefinitionReason() == tools.ReasonDefinitionDrift {
 				pattern = "tool_definition_drift"
 				break
 			}
@@ -1841,8 +1844,32 @@ func emitMCPToolScanReceipt(
 				pattern = match.Injection[0].PatternName
 				break
 			}
+			if match.RepeatRejection {
+				pattern = "tool_repeat_rejection"
+				break
+			}
+			if match.DefinitionReason() == tools.ReasonNewTool {
+				pattern = "tool_new_withheld"
+				break
+			}
 		}
 	}
+	return pattern
+}
+
+func emitMCPToolScanReceipt(
+	logW io.Writer,
+	opts MCPProxyOpts,
+	result tools.ToolScanResult,
+	verdict string,
+	selected receipt.EmitOpts,
+) error {
+	serverName := strings.TrimSpace(opts.ServerName)
+	if serverName == "" {
+		serverName = "unknown.invalid"
+	}
+	requestID := canonicalID(result.RPCID)
+	pattern := toolReceiptPattern(result)
 	_, err := opts.emitReceiptDecision(MCPDecision{
 		Receipt: opts.withReceiptPolicyHash(withMCPResponseShard(selected, receipt.EmitOpts{
 			ActionID:  receipt.NewActionID(),

@@ -9,6 +9,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/ed25519"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -91,10 +92,11 @@ type toolsListResult struct {
 
 // ToolScanMatch describes a finding in a specific tool definition.
 type ToolScanMatch struct {
-	ToolName      string                  `json:"tool_name"`
-	Injection     []scanner.ResponseMatch `json:"injection,omitempty"`
-	ToolPoison    []string                `json:"tool_poison,omitempty"`
-	DriftDetected bool                    `json:"drift_detected,omitempty"`
+	ToolName        string                  `json:"tool_name"`
+	Injection       []scanner.ResponseMatch `json:"injection,omitempty"`
+	ToolPoison      []string                `json:"tool_poison,omitempty"`
+	RepeatRejection bool                    `json:"repeat_rejection,omitempty"`
+	DriftDetected   bool                    `json:"drift_detected,omitempty"`
 	// DriftAccepted reports a definition that changed but introduced no risk
 	// cue. It is an observation for the operator, never a finding: it does not
 	// affect the verdict, and the changed definition becomes the new baseline.
@@ -329,6 +331,9 @@ func (c *ToolScanConfig) now() time.Time {
 // ToolBaseline tracks SHA256 hashes of tool definitions for rug pull detection
 // and session binding (known tool inventory). Safe for concurrent use.
 type ToolBaseline struct {
+	// Last untrusted fingerprint per name, for diagnostics only. Never consult
+	// this map for admission, inventory membership, or drift enforcement.
+	rejected               map[[32]byte]string
 	mu                     sync.Mutex
 	hashes                 map[string]string         // tool name → SHA256(description + inputSchema)
 	structural             map[string]string         // tool name → digest of everything but the description
@@ -601,7 +606,8 @@ type DriftEvaluation struct {
 	// of an already-known name. A name seen before any baseline exists never
 	// sets this: the first tools/list establishes the baseline and every name
 	// in it is admitted silently, matching the previous behavior.
-	NewTool bool
+	NewTool         bool
+	RepeatRejection bool
 	// Cues lists what the change introduced. Empty means the change was
 	// accepted and the new definition is now the baseline.
 	Cues []string
@@ -633,6 +639,9 @@ func (e DriftEvaluation) Accepted() bool { return e.Drifted && len(e.Cues) == 0 
 // DefinitionEvaluation carries one tool definition and the promotion policy to
 // apply to it.
 type DefinitionEvaluation struct {
+	// RejectedByScan excludes clean siblings of a refused response and names
+	// withheld solely by admission policy. It affects diagnostics only.
+	RejectedByScan bool
 	// ReadOnly compares against drift trust without changing it.
 	ReadOnly bool
 	Name     string
@@ -714,16 +723,36 @@ func (tb *ToolBaseline) EvaluateDefinition(in DefinitionEvaluation) DriftEvaluat
 	}
 
 	if !exists {
+		key := sha256.Sum256([]byte(name))
+		previous, seen := tb.rejected[key]
 		established := in.EstablishedBeforeResponse
-		if established && in.BlockNewTools {
+		withheld := established && in.BlockNewTools
+		repeat := seen && previous == hash && in.RejectedByScan && !promoteNew
+		if !in.ReadOnly {
+			switch {
+			case promoteNew && !withheld:
+				delete(tb.rejected, key)
+			case in.RejectedByScan && (seen || len(tb.rejected) < maxBaselineTools):
+				if tb.rejected == nil {
+					tb.rejected = make(map[[32]byte]string)
+				}
+				tb.rejected[key] = hash
+			}
+		}
+		if withheld {
+			detail := fmt.Sprintf("tool %q was not part of the established baseline", name)
+			if repeat {
+				detail = fmt.Sprintf("tool %q remains outside the baseline with the same definition", name)
+			}
 			// Withheld: never promoted, so the next tools/list re-evaluates
 			// the same name against the same still-missing baseline entry and
 			// reports it again, exactly like a withheld changed definition.
 			return DriftEvaluation{
-				Drifted: true,
-				NewTool: true,
-				Cues:    []string{DriftCueNewTool},
-				Detail:  fmt.Sprintf("tool %q was not part of the established baseline", name),
+				Drifted:         true,
+				NewTool:         true,
+				Cues:            []string{DriftCueNewTool},
+				Detail:          detail,
+				RepeatRejection: repeat,
 			}
 		}
 		if promoteNew {
@@ -738,13 +767,14 @@ func (tb *ToolBaseline) EvaluateDefinition(in DefinitionEvaluation) DriftEvaluat
 				detail = fmt.Sprintf("tool %q added; NOT admitted to the baseline because the scan rejected it", name)
 			}
 			return DriftEvaluation{
-				Drifted:  true,
-				NewTool:  true,
-				Promoted: promoted,
-				Detail:   detail,
+				Drifted:         true,
+				RepeatRejection: repeat,
+				NewTool:         true,
+				Promoted:        promoted,
+				Detail:          detail,
 			}
 		}
-		return DriftEvaluation{Promoted: promoted}
+		return DriftEvaluation{Promoted: promoted, RepeatRejection: repeat}
 	}
 	if prevHash == hash {
 		promote()
@@ -888,6 +918,7 @@ func (tb *ToolBaseline) ResetDriftStateAtEpoch(expected uint64) bool {
 
 func (tb *ToolBaseline) resetDriftStateLocked() {
 	tb.driftEpoch++
+	tb.rejected = nil
 	tb.hashes = make(map[string]string)
 	tb.structural = make(map[string]string)
 	tb.descs = make(map[string]string)
@@ -3221,6 +3252,7 @@ func scanToolDefsAssessed(ctx context.Context, tools []ToolDef, sc *scanner.Scan
 			// change that only adds descriptive text so a legitimate vendor
 			// update does not re-report forever.
 			eval := driftBaseline.EvaluateDefinition(DefinitionEvaluation{
+				RejectedByScan:            blocking && hasFinding,
 				ReadOnly:                  cfg.ContractDiscovery,
 				Name:                      tool.Name,
 				Hash:                      hash,
@@ -3247,10 +3279,14 @@ func scanToolDefsAssessed(ctx context.Context, tools []ToolDef, sc *scanner.Scan
 				continue
 			}
 
+			match.RepeatRejection = eval.RepeatRejection
 			if eval.Drifted {
 				match.PreviousHash = eval.PreviousHash
 				match.CurrentHash = hash
 				match.DriftDetail = eval.Detail
+				if eval.RepeatRejection {
+					match.DriftDetail = ""
+				}
 
 				if len(eval.Cues) > 0 {
 					match.DriftDetected = true
@@ -3314,6 +3350,27 @@ func confusableToolNameCollisions(tools []ToolDef) map[string]bool {
 	return collisions
 }
 
+// DefinitionReason separates operator diagnostics from the enforcement cue.
+// A withheld name still triggers the same drift policy on every listing.
+func (m ToolScanMatch) DefinitionReason() string {
+	switch {
+	case m.RepeatRejection:
+		return ReasonRepeatRejection
+	case !m.DriftDetected:
+		return ""
+	case slices.Contains(m.DriftCues, DriftCueNewTool):
+		return ReasonNewTool
+	default:
+		return ReasonDefinitionDrift
+	}
+}
+
+const (
+	ReasonRepeatRejection = "unchanged rejected tool definition"
+	ReasonNewTool         = "new tool withheld"
+	ReasonDefinitionDrift = "tool definition drift detected"
+)
+
 // LogToolFindings writes per-tool scan findings to the log writer.
 func LogToolFindings(logW io.Writer, lineNum int, result ToolScanResult) {
 	if result.ResourceLimit != "" {
@@ -3332,7 +3389,12 @@ func LogToolFindings(logW io.Writer, lineNum int, result ToolScanResult) {
 		if m.CredentialAck != "" && m.CredentialAck != CredentialAckAcknowledged {
 			reasons = append(reasons, "acknowledgment refused: "+m.CredentialAck)
 		}
-		if m.DriftDetected {
+		switch reason := m.DefinitionReason(); reason {
+		case ReasonNewTool:
+			reasons = append(reasons, "new-tool withheld")
+		case ReasonRepeatRejection:
+			reasons = append(reasons, reason)
+		case ReasonDefinitionDrift:
 			reasons = append(reasons, "definition-drift")
 			if len(m.DriftCues) > 0 {
 				reasons = append(reasons, "introduced: "+strings.Join(m.DriftCues, "+"))

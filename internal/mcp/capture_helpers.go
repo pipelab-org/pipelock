@@ -215,7 +215,9 @@ func toolScanMatchesToFindings(matches []tools.ToolScanMatch) []capture.Finding 
 				MatchText:   inj.MatchText,
 			})
 		}
-		if m.DriftDetected {
+		if reason := m.DefinitionReason(); reason == tools.ReasonNewTool || reason == tools.ReasonRepeatRejection {
+			findings = append(findings, capture.Finding{Kind: capture.KindToolPolicy, ToolName: m.ToolName, PolicyRule: reason})
+		} else if reason == tools.ReasonDefinitionDrift {
 			findings = append(findings, capture.Finding{
 				Kind:      capture.KindToolDrift,
 				ToolName:  m.ToolName,
