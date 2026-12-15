@@ -638,6 +638,9 @@ func bodyFailureLayer(result BodyScanResult, bodyBytes []byte) string {
 }
 
 func recordBodyDLPObservation(m *metrics.Metrics, action, agent string, matches []scanner.TextDLPMatch) {
+	if m == nil {
+		return
+	}
 	// A mixed result still represents one observed match for this request.
 	for _, match := range matches {
 		if !match.IsInspectionLimit() {
@@ -647,6 +650,22 @@ func recordBodyDLPObservation(m *metrics.Metrics, action, agent string, matches 
 	}
 	if len(matches) > 0 {
 		m.RecordIncompleteBodyInspection(action, agent)
+	}
+}
+
+func recordHeaderDLPObservation(m *metrics.Metrics, action, agent string, matches []scanner.TextDLPMatch) {
+	if m == nil {
+		return
+	}
+	// A mixed result still represents one observed match for this request.
+	for _, match := range matches {
+		if !match.IsInspectionLimit() {
+			m.RecordHeaderDLP(action, agent)
+			return
+		}
+	}
+	if len(matches) > 0 {
+		m.RecordIncompleteHeaderInspection(action, agent)
 	}
 }
 
@@ -3305,7 +3324,7 @@ func (p *Proxy) evalHeaderDLP(ctx context.Context, e headerDLPParams) (blocked b
 	bundleRules := dlpBundleRules(headerResult.DLPMatches)
 
 	e.logger.LogHeaderDLP(e.actx, headerResult.HeaderName, action, patternNames, bundleRules, headerResult.CredentialAudienceMismatches...)
-	p.metrics.RecordHeaderDLP(action, metricAgent)
+	recordHeaderDLPObservation(p.metrics, action, metricAgent, headerResult.DLPMatches)
 
 	reason = e.reasonPrefix
 	if reason == "" {

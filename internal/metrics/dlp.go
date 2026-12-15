@@ -102,6 +102,9 @@ func (m *Metrics) RecordBodyRedactions(transport, agent, provider, parser, class
 // RecordIncompleteBodyInspection preserves the existing Prometheus series
 // without counting a match in the secret-egress summary.
 func (m *Metrics) RecordIncompleteBodyInspection(action, agent string) {
+	if m == nil {
+		return
+	}
 	m.bodyDLPHits.WithLabelValues(action, agent).Inc()
 }
 
@@ -109,6 +112,15 @@ func (m *Metrics) RecordIncompleteBodyInspection(action, agent string) {
 func (m *Metrics) RecordHeaderDLP(action, agent string) {
 	m.headerDLPHits.WithLabelValues(action, agent).Inc()
 	m.egress.headerHits.Add(1)
+}
+
+// RecordIncompleteHeaderInspection preserves the existing Prometheus series
+// without counting a match in the secret-egress summary.
+func (m *Metrics) RecordIncompleteHeaderInspection(action, agent string) {
+	if m == nil {
+		return
+	}
+	m.headerDLPHits.WithLabelValues(action, agent).Inc()
 }
 
 // RecordDLPWarnMatch increments the warn-mode DLP counter.
