@@ -160,15 +160,16 @@ func testMCPChildProxyPreparationCleanup(t *testing.T) {
 		{"success", ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			var addr, dir string
+			var listener net.Listener
+			var dir string
 			dialer := net.Dialer{Timeout: time.Second}
 			bridge, err := startMCPSandboxBridge(mcpSandboxBridgeStartOptions{
 				Context: t.Context(), Config: cfg, AuditLogger: audit.NewNop(), Rec: &proxy.SessionState{},
 				ChildIdentity: &edition.AgentIdentity{Name: "fixture", Auth: envelope.ActorAuthBound},
 				childSystemRoots: func(b *mcpSandboxBridge) ([]byte, error) {
 					t.Cleanup(func() { _ = b.Close() })
-					addr, dir = b.listener.Addr().String(), b.dir
-					conn, err := dialer.DialContext(t.Context(), "tcp4", addr)
+					listener, dir = b.listener, b.dir
+					conn, err := dialer.DialContext(t.Context(), "tcp4", listener.Addr().String())
 					if err != nil {
 						t.Fatalf("TCP listener was not bound during preparation: %v", err)
 					}
@@ -204,12 +205,12 @@ func testMCPChildProxyPreparationCleanup(t *testing.T) {
 					t.Fatalf("startup error = %v, want wrapped root failure", err)
 				}
 			}
-			if addr == "" || dir == "" {
+			if listener == nil || dir == "" {
 				t.Fatal("startup did not reach child proxy preparation")
 			}
-			if conn, err := dialer.DialContext(t.Context(), "tcp4", addr); err == nil {
-				_ = conn.Close()
-				t.Errorf("TCP listener at %s is still accepting connections", addr)
+			// A parallel test can reuse the port. Check the original listener.
+			if err := listener.Close(); !errors.Is(err, net.ErrClosed) {
+				t.Errorf("listener close after cleanup = %v, want net.ErrClosed", err)
 			}
 			if _, err := os.Stat(dir); !errors.Is(err, os.ErrNotExist) {
 				t.Errorf("bundle directory stat after cleanup = %v, want not exist", err)
