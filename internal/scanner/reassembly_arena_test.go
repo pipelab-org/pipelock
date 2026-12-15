@@ -373,3 +373,26 @@ func TestStreamPhaseArena_BinaryChildAndLongSegments(t *testing.T) {
 }
 
 var _ = fmt.Sprintf
+
+func TestStreamPhaseArena_Base32PaddingParity(t *testing.T) {
+	sc := MustNew(testConfig())
+	t.Cleanup(sc.Close)
+	arena := NewStreamPhaseArena(sc.reassemblyPlan)
+	for _, token := range []string{"MY======", "CP======", "MZXW6YQ="} {
+		for _, suffix := range []string{"", "A", "AB", "ABCDEFGH"} {
+			text := strings.Repeat(" ", 256) + token + suffix
+			want := referenceAppendBase32Decodes(appendTextEncodingViews(nil, text), token+suffix)
+			left, right, ok := arena.SyncTail(text)
+			if !ok {
+				t.Fatal("failed to register padded input")
+			}
+			win := &arenaWindowBinding{text: text, arena: arena, rawL: left, rawR: right}
+			for _, binding := range []*arenaWindowBinding{nil, win} {
+				got := decodeEncodingsByClassProbedWithArena(nil, text, 0, decoderBase32, nil, binding)
+				if !reflect.DeepEqual(got, want) {
+					t.Fatalf("token=%q suffix=%q arena=%v: got %v, want %v", token, suffix, binding != nil, got, want)
+				}
+			}
+		}
+	}
+}

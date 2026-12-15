@@ -847,7 +847,11 @@ func uninspectableEncodedContentMatch() TextDLPMatch {
 }
 
 func (s *Scanner) scanTextDLPViews(ctx context.Context, text, cardView string, opts textDLPOptions) TextDLPResult {
-	shared := sharedDecodesFrom(ctx)
+	borrowed := contextDecodes(ctx, true)
+	if borrowed != nil {
+		defer borrowed.endScan()
+	}
+	shared := borrowed
 	if opts.receiptCards {
 		shared = nil
 	}
@@ -862,7 +866,7 @@ func (s *Scanner) scanTextDLPViews(ctx context.Context, text, cardView string, o
 	originalDecodes.arenaAllowed = arenaHeld
 	defer originalDecodes.releaseTextDecodingMemo()
 	if opts.receiptCards {
-		originalDecodes.receiptDecodes = sharedDecodesFrom(ctx)
+		originalDecodes.receiptDecodes = borrowed
 	}
 	originalDecodes.scanCtx = ctx
 	originalDecodes.scanStop = !originalDecodes.terminalCanceled()

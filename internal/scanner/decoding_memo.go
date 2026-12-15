@@ -396,6 +396,7 @@ type sharedDecodes struct {
 	streamScoped          bool
 	released              bool
 	epoch                 uint64
+	activeScans           int
 	ephemeralViews        []ephemeralViewEntry
 	ephemeralNorms        []ephemeralNormEntry
 	ephemeralPayloadBytes int
@@ -435,40 +436,69 @@ type sharedDecodes struct {
 
 type sharedDecodesKey struct{}
 
-// sharedDecodesPool recycles stores between messages. A recycled store is
-// cleared first, and every entry is a pure function of its full key, so even a
-// scan still holding an old context reads only values it would compute.
+// A context identifies one borrow, even after the pool reuses the store.
+type decodeBorrow struct {
+	store *sharedDecodes
+	epoch uint64
+}
+
 var sharedDecodesPool = sync.Pool{New: func() any { return &sharedDecodes{} }}
 
-// WithSharedDecodes returns a context whose text DLP scans share decoded
-// views, and a release function the caller runs once those scans finish.
-func WithSharedDecodes(ctx context.Context) (context.Context, func()) {
+func borrowDecodes(stream bool) decodeBorrow {
 	shared, _ := sharedDecodesPool.Get().(*sharedDecodes)
 	if shared == nil {
 		shared = &sharedDecodes{}
 	}
 	shared.mu.Lock()
-	// A caller may still hold a released context. Its immutable computations
-	// remain valid, but any entries it added belong to the old borrow.
+	defer shared.mu.Unlock()
 	shared.epoch++
 	shared.released = false
 	shared.beforePublish = nil
 	shared.clearAllLocked()
 	shared.clearArenasLocked()
-	shared.streamScoped = false
+	shared.streamScoped = stream
 	shared.store.retainedBytes = cap(shared.loweredValues) * loweredViewSize
-	shared.mu.Unlock()
-	return context.WithValue(ctx, sharedDecodesKey{}, shared), func() {
-		shared.mu.Lock()
-		shared.epoch++
-		shared.released = true
-		shared.beforePublish = nil
-		shared.clearAllLocked()
-		shared.clearArenasLocked()
-		shared.streamScoped = false
-		shared.mu.Unlock()
-		sharedDecodesPool.Put(shared)
+	return decodeBorrow{shared, shared.epoch}
+}
+
+func (b decodeBorrow) release() {
+	s := b.store
+	s.mu.Lock()
+	if s.released || s.epoch != b.epoch {
+		s.mu.Unlock()
+		return
 	}
+	s.epoch++
+	s.released = true
+	s.finishBorrowLocked()
+}
+
+func (s *sharedDecodes) endScan() {
+	s.mu.Lock()
+	s.activeScans--
+	s.finishBorrowLocked()
+}
+
+// Keep the stream mode and all caches owned by this borrow until its last
+// scan exits, including concurrent scans that did not acquire arenaMu.
+func (s *sharedDecodes) finishBorrowLocked() {
+	if !s.released || s.activeScans != 0 {
+		s.mu.Unlock()
+		return
+	}
+	s.beforePublish = nil
+	s.clearAllLocked()
+	s.clearArenasLocked()
+	s.streamScoped = false
+	s.mu.Unlock()
+	sharedDecodesPool.Put(s)
+}
+
+// WithSharedDecodes returns a context whose text DLP scans share decoded
+// views, and a release function the caller runs once those scans finish.
+func WithSharedDecodes(ctx context.Context) (context.Context, func()) {
+	b := borrowDecodes(false)
+	return context.WithValue(ctx, sharedDecodesKey{}, b), b.release
 }
 
 const (
@@ -486,21 +516,14 @@ const (
 // tightly bounded; each scan still owns its own decodingMemo, allowance, and
 // incomplete accounting.
 func WithStreamSharedDecodes(ctx context.Context) (context.Context, func(), func()) {
-	shared, _ := sharedDecodesPool.Get().(*sharedDecodes)
-	if shared == nil {
-		shared = &sharedDecodes{}
-	}
-	shared.mu.Lock()
-	shared.epoch++
-	shared.released = false
-	shared.beforePublish = nil
-	shared.clearAllLocked()
-	shared.clearArenasLocked()
-	shared.streamScoped = true
-	shared.store.retainedBytes = cap(shared.loweredValues) * loweredViewSize
-	shared.mu.Unlock()
+	b := borrowDecodes(true)
+	shared := b.store
 	nextEvent := func() {
 		shared.mu.Lock()
+		if shared.released || shared.epoch != b.epoch {
+			shared.mu.Unlock()
+			return
+		}
 		for _, e := range shared.ephemeralViews {
 			if _, ok := shared.store.views[e.key]; ok {
 				delete(shared.store.views, e.key)
@@ -548,20 +571,7 @@ func WithStreamSharedDecodes(ctx context.Context) (context.Context, func(), func
 		}
 		shared.mu.Unlock()
 	}
-	release := func() {
-		shared.arenaMu.Lock()
-		shared.mu.Lock()
-		shared.epoch++
-		shared.released = true
-		shared.beforePublish = nil
-		shared.clearAllLocked()
-		shared.clearArenasLocked()
-		shared.streamScoped = false
-		shared.mu.Unlock()
-		shared.arenaMu.Unlock()
-		sharedDecodesPool.Put(shared)
-	}
-	return context.WithValue(ctx, sharedDecodesKey{}, shared), nextEvent, release
+	return context.WithValue(ctx, sharedDecodesKey{}, b), nextEvent, b.release
 }
 
 func (s *sharedDecodes) clearAllLocked() {
@@ -1092,11 +1102,27 @@ func (m *decodingMemo) reset() {
 }
 
 func sharedDecodesFrom(ctx context.Context) *sharedDecodes {
+	return contextDecodes(ctx, false)
+}
+
+func contextDecodes(ctx context.Context, pin bool) *sharedDecodes {
 	if ctx == nil {
 		return nil
 	}
-	shared, _ := ctx.Value(sharedDecodesKey{}).(*sharedDecodes)
-	return shared
+	b, _ := ctx.Value(sharedDecodesKey{}).(decodeBorrow)
+	s := b.store
+	if s == nil {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.released || s.epoch != b.epoch {
+		return nil
+	}
+	if pin {
+		s.activeScans++
+	}
+	return s
 }
 
 func (s *sharedDecodes) syncArenaWindow(sc *Scanner, slot, joined, fixedSuffix string) {

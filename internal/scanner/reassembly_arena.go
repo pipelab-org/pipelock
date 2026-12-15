@@ -1456,8 +1456,9 @@ func (a *StreamPhaseArena) ArenaStrippedCarrierDecodesFull(
 		}
 		symsBefore := int(a.rawOffsetToSym(codec, firstEq)) - L
 		symsAfter := R - int(a.rawOffsetToSym(codec, firstEq))
-		if minPrefix == 0 && symsAfter > 0 {
-			// Interior '=' followed by data symbols fails both padded and raw.
+		if minPrefix == 0 && symsAfter > 0 && q == 4 {
+			// Only Base64 rejects every such input. Let the Base32 decoder
+			// decide whether the padded group completes the view.
 			return "", "", M, symsBefore, true
 		}
 		if minPrefix > 0 && (symsBefore*w)/8 < minPrefix {
@@ -1819,10 +1820,11 @@ func RegisterStreamSubWindow(ctx context.Context, sc *Scanner, slot, sub string)
 	if sc == nil || sc.reassemblyPlan == nil || len(sub) < 256 || len(sub) > maxAssembledPredecodeBytes {
 		return
 	}
-	shared := sharedDecodesFrom(ctx)
+	shared := contextDecodes(ctx, true)
 	if shared == nil {
 		return
 	}
+	defer shared.endScan()
 	shared.registerArenaSubWindow(sc, slot, sub)
 }
 
@@ -1873,9 +1875,10 @@ func SyncStreamWindow(ctx context.Context, sc *Scanner, slot, joined, fixedSuffi
 	if sc == nil || sc.reassemblyPlan == nil || len(joined) < 256 || len(joined) > maxAssembledPredecodeBytes {
 		return
 	}
-	shared := sharedDecodesFrom(ctx)
+	shared := contextDecodes(ctx, true)
 	if shared == nil {
 		return
 	}
+	defer shared.endScan()
 	shared.syncArenaWindow(sc, slot, joined, fixedSuffix)
 }

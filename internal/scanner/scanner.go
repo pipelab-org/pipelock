@@ -3114,11 +3114,10 @@ func decodeEncodingsByClassProbed(out []decodedResult, s string, minPrefix int, 
 	return decodeEncodingsByClassProbedWithArena(out, s, minPrefix, classes, probe, nil)
 }
 
-// hasInteriorEqForAllCodecs returns true when s contains '=' followed later by
-// an ASCII byte in the intersection of all five RFC 4648 alphabets ('2'..'7',
-// 'A'..'V', 'a'..'v'). When minPrefix == 0 and probe == nil, every stripped-
-// carrier base64/base32 decode then hits interior padding and produces no view.
-func hasInteriorEqForAllCodecs(s string) bool {
+// hasInteriorEqForBase64 checks for padding followed by a symbol retained
+// by both Base64 alphabets. Base32 needs the full decoder because it can
+// finish a padded group without consuming the remaining input.
+func hasInteriorEqForBase64(s string) bool {
 	eq := strings.IndexByte(s, '=')
 	if eq < 0 {
 		return false
@@ -3134,10 +3133,10 @@ func hasInteriorEqForAllCodecs(s string) bool {
 
 func decodeEncodingsByClassProbedWithArena(out []decodedResult, s string, minPrefix int, classes decoderClass, probe *knownPrefixProbe, arenaWin *arenaWindowBinding) []decodedResult {
 	useArena := arenaWin != nil && arenaWin.arena != nil && !arenaWin.arena.failed && arenaWin.text == s
-	skipStrippedByInteriorEq := !useArena && minPrefix == 0 && probe == nil && len(s) >= 64 && hasInteriorEqForAllCodecs(s)
+	skipStrippedBase64 := !useArena && minPrefix == 0 && probe == nil && len(s) >= 64 && hasInteriorEqForBase64(s)
 	var preparedBuf preparedTokens
 	var prepared *preparedTokens
-	if !useArena && !skipStrippedByInteriorEq {
+	if !useArena && !skipStrippedBase64 {
 		prepared = prepareTokensInto(&preparedBuf, s, classes, minPrefix != 0)
 	}
 	if !useArena || arenaWin.arena.HasTagLead(arenaWin.rawL, arenaWin.rawR) {
@@ -3180,7 +3179,7 @@ func decodeEncodingsByClassProbedWithArena(out []decodedResult, s string, minPre
 	if classes&decoderBase64 != 0 {
 		if useArena {
 			out = appendBase64WithArena(out, s, minPrefix, probe, arenaWin)
-		} else if skipStrippedByInteriorEq {
+		} else if skipStrippedBase64 {
 			out = appendBase64RawOnly(out, s)
 		} else {
 			out = prepared.appendBase64(out, s, minPrefix, probe)
@@ -3199,10 +3198,6 @@ func decodeEncodingsByClassProbedWithArena(out []decodedResult, s string, minPre
 		} else {
 			if useArena {
 				out = appendBase32WithArena(out, s, probe, arenaWin)
-			} else if skipStrippedByInteriorEq {
-				if base32FoldedDecodePossible(s) {
-					out = appendBase32AlphabetDecodes(out, normalize.ASCIIUpper(s), 0, base32Alphabets, nil)
-				}
 			} else {
 				out = prepared.appendBase32(out, s, probe)
 			}
@@ -3412,11 +3407,6 @@ func appendBase32WithArena(out []decodedResult, s string, probe *knownPrefixProb
 	}
 	if probe != nil && !probe.possible && probe32 > 0 && probe32*5/8 >= probe.minimum {
 		probe.possible = true
-	}
-	if eqCnt > 0 {
-		// Interior '=' followed by data symbols fails Base32Hex too, and its
-		// leading valid symbol count is <= probe32 so probe.possible is already exact.
-		return out
 	}
 	if probe == nil {
 		if paddedHex, rawHex, ok := arenaWin.arena.ArenaStdBase32AsHexDecodes(arenaWin.rawL, arenaWin.rawR, arenaWin.shared); ok {
@@ -3875,12 +3865,7 @@ func appendBase32AlphabetDecodes(out []decodedResult, value string, minPrefix in
 		}
 		// Both decoders stop at the first plain invalid byte, with the same
 		// count and error offset, before reading anything after it.
-		end, interiorPad := base32DecodeEndInfo(value, alphabet.hex, false)
-		sub := value[:end]
-		if minPrefix == 0 && interiorPad {
-			probe.noteRecovery(sub, alphabet.kind(), 5)
-			continue
-		}
+		sub := value[:base32DecodeEnd(value, alphabet.hex, false)]
 		hasPad := strings.IndexByte(sub, '=') >= 0
 		hasFF := strings.IndexByte(sub, 0xff) >= 0
 		needDst := alphabet.raw.DecodedLen(len(sub))
@@ -3990,40 +3975,23 @@ func base32AlphabetByte(c byte, hexAlphabet bool) bool {
 // of 0x80 or more becomes bytes of 0x80 or more and never 0xff or '=', so it
 // is a plain invalid byte at the same offset.
 func base32DecodeEnd(value string, hexAlphabet, fold bool) int {
-	end, _ := base32DecodeEndInfo(value, hexAlphabet, fold)
-	return end
-}
-
-func base32DecodeEndInfo(value string, hexAlphabet, fold bool) (int, bool) {
 	for i := 0; i < len(value); i++ {
 		c := value[i]
 		if fold {
 			if c >= utf8.RuneSelf {
-				return i + 1, false
+				return i + 1
 			}
 			c = asciiUpperByte(c)
 		}
 		if c == '\r' || c == '\n' || base32AlphabetByte(c, hexAlphabet) {
 			continue
 		}
-		if c == 0xff {
-			return len(value), false
+		if c == '=' || c == 0xff {
+			return len(value)
 		}
-		if c == '=' {
-			j := i + 1
-			for j < len(value) && (value[j] == '=' || value[j] == '\r' || value[j] == '\n') {
-				j++
-			}
-			if j < len(value) && value[j] != 0xff {
-				// Interior '=' followed by a non-padding, non-0xff byte: both
-				// padded and raw decoders stop with CorruptInputError at or before j.
-				return min(len(value), j+8), true
-			}
-			return len(value), false
-		}
-		return i + 1, false
+		return i + 1
 	}
-	return len(value), false
+	return len(value)
 }
 
 // foldedBase32DecodeInput is normalize.ASCIIUpper(s) cut where base32DecodeEnd

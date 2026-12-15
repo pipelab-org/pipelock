@@ -187,8 +187,8 @@ func TestStreamSharedDecodesPrunesEphemeralAndPreservesShort(t *testing.T) {
 		t.Fatal("expected stream-scoped sharedDecodes on context")
 	}
 
-	shortKey := decodingMemoKey{text: "garden", includeURL: true, inbound: true}
-	longKey := decodingMemoKey{text: strings.Repeat("ordinary rolling prose ", 20), includeURL: true, inbound: true}
+	shortKey := decodingMemoKey{text: strings.Repeat("a", streamSharedMaxKeyBytes), includeURL: true, inbound: true}
+	longKey := decodingMemoKey{text: shortKey.text + "b", includeURL: true, inbound: true}
 	_, _, _ = shared.decode(shortKey)
 	_, _, _ = shared.decode(longKey)
 	_ = shared.normalize(shortKey.text)
@@ -240,8 +240,9 @@ func TestStreamSharedDecodesReleasesMatchBudget(t *testing.T) {
 func TestStreamSharedDecodesConcurrentRelease(t *testing.T) {
 	sc := MustNew(testConfig())
 	t.Cleanup(sc.Close)
-	ctx, _, release := WithStreamSharedDecodes(t.Context())
-	shared := sharedDecodesFrom(ctx)
+	// Keep the simulated reuse private to this test. A released pool
+	// entry could otherwise be in use by an unrelated parallel test.
+	shared := &sharedDecodes{streamScoped: true}
 	key := decodedMatchKey{scanner: sc, text: "The garden opens on Monday morning."}
 
 	reached := make(chan struct{})
@@ -259,7 +260,6 @@ func TestStreamSharedDecodesConcurrentRelease(t *testing.T) {
 	}()
 
 	<-reached
-	release()
 
 	// Simulate a fresh borrow on the same recycled store.
 	shared.mu.Lock()
@@ -284,5 +284,66 @@ func TestStreamSharedDecodesConcurrentRelease(t *testing.T) {
 	if shortEntries != 0 || shortBytes != 0 || longEntries != 0 || longBytes != 0 {
 		t.Fatalf("released scan polluted new borrow: short=(%d,%dB) long=(%d,%dB)",
 			shortEntries, shortBytes, longEntries, longBytes)
+	}
+}
+
+func TestSharedDecodesStaleContext(t *testing.T) {
+	for _, stream := range []bool{false, true} {
+		ctx := t.Context()
+		var release func()
+		var next func()
+		if stream {
+			ctx, next, release = WithStreamSharedDecodes(ctx)
+		} else {
+			ctx, release = WithSharedDecodes(ctx)
+		}
+		shared := sharedDecodesFrom(ctx)
+		if shared == nil {
+			t.Fatal("missing initial borrow")
+		}
+		// Model a later borrower without relying on sync.Pool reuse.
+		shared.mu.Lock()
+		shared.epoch++
+		shared.nonCardCleanText = "current event"
+		shared.mu.Unlock()
+		if next != nil {
+			next()
+		}
+		if sharedDecodesFrom(ctx) != nil || shared.nonCardCleanText != "current event" {
+			t.Errorf("stream=%t: stale context or event callback reached a later borrow", stream)
+		}
+		shared.mu.Lock()
+		shared.epoch--
+		shared.mu.Unlock()
+		release()
+		if sharedDecodesFrom(ctx) != nil {
+			t.Errorf("stream=%t: released context still exposes pooled store", stream)
+		}
+	}
+}
+
+func TestStreamSharedDecodesReleaseWithActiveScans(t *testing.T) {
+	ctx, _, release := WithStreamSharedDecodes(t.Context())
+	first := contextDecodes(ctx, true)
+	second := contextDecodes(ctx, true)
+	if first == nil || second != first {
+		t.Fatal("concurrent scans should share one borrow")
+	}
+	done := make(chan struct{})
+	go func() {
+		release()
+		close(done)
+	}()
+	<-done
+	first.endScan()
+	if contextDecodes(ctx, true) != nil {
+		t.Fatal("released context admitted a new scan")
+	}
+	second.mu.Lock()
+	held := second.streamScoped && second.activeScans == 1 && second.released
+	second.mu.Unlock()
+	second.endScan()
+	if !held {
+		t.Fatal("store recycled before final scan returned")
 	}
 }
