@@ -3251,8 +3251,7 @@ func scanToolDefsAssessed(ctx context.Context, tools []ToolDef, sc *scanner.Scan
 			// bar, not a verdict: block on what it introduced, and accept a
 			// change that only adds descriptive text so a legitimate vendor
 			// update does not re-report forever.
-			eval := driftBaseline.EvaluateDefinition(DefinitionEvaluation{
-				RejectedByScan:            blocking && hasFinding,
+			eval := match.evaluateDefinition(driftBaseline, blocking, hasFinding, DefinitionEvaluation{
 				ReadOnly:                  cfg.ContractDiscovery,
 				Name:                      tool.Name,
 				Hash:                      hash,
@@ -3279,7 +3278,6 @@ func scanToolDefsAssessed(ctx context.Context, tools []ToolDef, sc *scanner.Scan
 				continue
 			}
 
-			match.RepeatRejection = eval.RepeatRejection
 			if eval.Drifted {
 				match.PreviousHash = eval.PreviousHash
 				match.CurrentHash = hash
@@ -3345,6 +3343,15 @@ func confusableToolNameCollisions(tools []ToolDef) map[string]bool {
 		byNormalized[normalized] = tool.Name
 	}
 	return collisions
+}
+
+// evaluateDefinition carries the per-tool scan verdict into the diagnostic
+// history before withholding policy can add a finding of its own.
+func (m *ToolScanMatch) evaluateDefinition(b *ToolBaseline, blocking, hasFinding bool, in DefinitionEvaluation) DriftEvaluation {
+	in.RejectedByScan = blocking && hasFinding
+	eval := b.EvaluateDefinition(in)
+	m.RepeatRejection = eval.RepeatRejection
+	return eval
 }
 
 // DefinitionReason separates operator diagnostics from the enforcement cue.
