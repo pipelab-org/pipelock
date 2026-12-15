@@ -128,10 +128,21 @@ const (
 	emptyTerminalShardBytes = maxDecodeTotalBytes / emptyTerminalShards
 )
 
+const (
+	emptyTerminalFlagNoNested    uint8 = 1 << iota // main layer clean and outerAdmits == false
+	emptyTerminalFlagLayerClean                    // main layer (skip==0) admits 0 lanes (0 bytes charged, 0 findings)
+	emptyTerminalFlagNestedClean                   // nested hex admits 0 inner lanes (outer hex charge only)
+)
+
+type emptyTerminalEntry struct {
+	flags   uint8
+	hexSyms uint32
+}
+
 type emptyTerminalShard struct {
 	mu    sync.RWMutex
-	cur   map[assembledEmptyKey]struct{}
-	prev  map[assembledEmptyKey]struct{}
+	cur   map[assembledEmptyKey]emptyTerminalEntry
+	prev  map[assembledEmptyKey]emptyTerminalEntry
 	bytes int
 }
 

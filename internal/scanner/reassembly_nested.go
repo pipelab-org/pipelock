@@ -64,6 +64,30 @@ func assembledNestedHexAdmitted(p *reassemblyPlan, text string, budget *assemble
 	return assembledNestedHexFull(p, text, "", budget, false)
 }
 
+func assembledCountHexSymbols(text string) int {
+	c := &reassemblyCodecs[0]
+	n := 0
+	for i := range len(text) {
+		if c.values[text[i]] >= 0 {
+			n++
+		}
+	}
+	return n
+}
+
+// assembledChargeOuterHexOnly replays the exact outer-hex byte charges of
+// assembledHexViews for a short (< assembledDeltaMinBytes) view whose inner
+// nested-hex layers have already been proven to admit zero lanes.
+func assembledChargeOuterHexOnly(text string, hexSyms int, budget *assembledBudget) reassemblyResult {
+	charges := budget.chargesFor(text)
+	for s := 1; s < hexSyms; s++ {
+		if !budget.charge(charges, 0, (s-1)&1, (s-1)/2) {
+			return reassemblyResult{incomplete: budget.incomplete, stopped: budget.stopped}
+		}
+	}
+	return reassemblyResult{incomplete: budget.incomplete, stopped: budget.stopped}
+}
+
 // RFC 4648 packs symbols most-significant-bit first. These overlapping raw
 // windows test every possible outer byte alignment without retaining decoded
 // streams. A true inner encoding needs nestedMinimum alphabet bytes. Any escape

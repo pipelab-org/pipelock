@@ -300,7 +300,10 @@ type shortDecodedMatchKey struct {
 	receiptCards   bool
 }
 
-const maxShortDecodedMatchBytes = 64
+const (
+	maxShortDecodedMatchBytes  = 64
+	streamMaxDecodedMatchBytes = 2048
+)
 
 // decodedMatchCacheKey stores a decodedMatchKey without its candidate text.
 // The retained entry holds the SHA-256 digest and length of that text, so a
@@ -502,10 +505,10 @@ func WithSharedDecodes(ctx context.Context) (context.Context, func()) {
 }
 
 const (
-	streamSharedMaxKeyBytes   = 1024
+	streamSharedMaxKeyBytes   = 4096
 	streamSharedMaxRetained   = 2 << 20
 	streamSharedMaxViews      = 1024
-	streamSharedMaxShortMatch = 512
+	streamSharedMaxShortMatch = 1024
 )
 
 // WithStreamSharedDecodes returns a context whose text DLP scans share pure,
@@ -565,6 +568,7 @@ func WithStreamSharedDecodes(ctx context.Context) (context.Context, func(), func
 		if shared.store.retainedBytes > streamSharedMaxRetained ||
 			len(shared.store.views)+len(shared.store.normalized) > streamSharedMaxViews ||
 			len(shared.shortDecodedMatches) > streamSharedMaxShortMatch ||
+			shared.shortDecodedBytes > streamSharedMaxRetained/2 ||
 			shared.seedCleanBytes > maxDecodeTotalBytes/2 {
 			shared.clearAllLocked()
 			shared.store.retainedBytes = cap(shared.loweredValues) * loweredViewSize
@@ -1170,6 +1174,13 @@ func (s *sharedDecodes) syncArenaWindow(sc *Scanner, slot, joined, fixedSuffix s
 		return
 	}
 	defer s.arenaMu.Unlock()
+	s.syncArenaWindowHeld(sc, slot, joined, fixedSuffix)
+}
+
+func (s *sharedDecodes) syncArenaWindowHeld(sc *Scanner, slot, joined, fixedSuffix string) {
+	if sc == nil || sc.reassemblyPlan == nil || len(joined) < 256 || len(joined) > maxAssembledPredecodeBytes {
+		return
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if !s.streamScoped {
@@ -1205,6 +1216,64 @@ func (s *sharedDecodes) syncArenaWindow(sc *Scanner, slot, joined, fixedSuffix s
 			s.arenaWindows = append(s.arenaWindows, arenaWindowBinding{text: fixedSuffix, arena: arena, shared: s, rawL: fL, rawR: fR})
 		}
 	}
+}
+
+// syncMatchingArenaHeld routes an auxiliary rolling window (such as cardView or
+// normalized card text) to an existing slot whose active slab it extends, or
+// allocates a fresh slot up to maxSlots, without evicting/thrashing unrelated
+// rolling streams. Caller must already hold s.arenaMu.
+func (s *sharedDecodes) syncMatchingArenaHeld(sc *Scanner, slotPrefix string, maxSlots int, text string) {
+	if sc == nil || sc.reassemblyPlan == nil || len(text) < 256 || len(text) > maxAssembledPredecodeBytes || maxSlots <= 0 {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.streamScoped {
+		return
+	}
+	if s.arenaScanner != sc {
+		clear(s.arenas)
+		clear(s.arenaWindows)
+		s.arenaWindows = s.arenaWindows[:0]
+		s.arenaScanner = sc
+	}
+	for i := len(s.arenaWindows) - 1; i >= 0; i-- {
+		w := s.arenaWindows[i]
+		if w.arena != nil && w.arena.plan == sc.reassemblyPlan && len(w.text) == len(text) && w.text == text {
+			return
+		}
+	}
+	var matched *StreamPhaseArena
+	emptySlot := ""
+	for i := range maxSlots {
+		slot := slotPrefix + string(byte('0'+i))
+		if a := s.arenas[slot]; a != nil {
+			if a.CanExtendTail(text) {
+				matched = a
+				break
+			}
+		} else if emptySlot == "" {
+			emptySlot = slot
+		}
+	}
+	if matched == nil {
+		if emptySlot == "" || len(s.arenas) >= maxStreamPhaseArenas {
+			return
+		}
+		matched = NewStreamPhaseArena(sc.reassemblyPlan)
+		if matched == nil {
+			return
+		}
+		if s.arenas == nil {
+			s.arenas = make(map[string]*StreamPhaseArena, maxStreamPhaseArenas)
+		}
+		s.arenas[emptySlot] = matched
+	}
+	rawL, rawR, ok := matched.SyncTail(text)
+	if !ok {
+		return
+	}
+	s.arenaWindows = append(s.arenaWindows, arenaWindowBinding{text: text, arena: matched, shared: s, rawL: rawL, rawR: rawR})
 }
 
 func (s *sharedDecodes) lookupArenaWindowFor(text string, plan *reassemblyPlan) (arenaWindowBinding, bool) {
@@ -1263,10 +1332,10 @@ func (s *sharedDecodes) decodeDetailedAfterWithArena(key decodingMemoKey, prior,
 		return cached, true
 	}
 	var result memoDecode
+	var arenaWin *arenaWindowBinding
 	if prior.matches(key) {
 		result = prior.memoDecode
 	} else {
-		var arenaWin *arenaWindowBinding
 		var arenaShared *sharedDecodes
 		if allowArena {
 			arenaShared = s
@@ -1292,11 +1361,12 @@ func (s *sharedDecodes) decodeDetailedAfterWithArena(key decodingMemoKey, prior,
 	_, existed := s.store.views[key]
 	if !existed {
 		retainKey := key
-		if s.streamScoped && len(retainKey.text) <= streamSharedMaxKeyBytes {
+		ephemeral := s.streamScoped && (len(retainKey.text) > streamSharedMaxKeyBytes || arenaWin != nil)
+		if s.streamScoped && !ephemeral {
 			retainKey.text = strings.Clone(retainKey.text)
 		}
 		s.store.retainDecodeResult(retainKey, result)
-		if s.streamScoped && len(retainKey.text) > streamSharedMaxKeyBytes {
+		if ephemeral {
 			if _, added := s.store.views[retainKey]; added {
 				s.ephemeralViews = append(s.ephemeralViews, ephemeralViewEntry{key: retainKey, cost: s.store.retainedBytes - before})
 			}
@@ -1363,11 +1433,20 @@ func evaluateDecodeAfterBaseWithArena(key decodingMemoKey, base *decodedRun, are
 
 // A retained context may read the store while it is being recycled.
 // Check its scope under the same lock as the match lookup.
-func (s *sharedDecodes) shortMatch(key decodedMatchKey, receipt bool) (shortDecodedMatchKey, []TextDLPMatch, bool, bool, uint64, bool, func()) {
+func (s *sharedDecodes) shortMatch(key decodedMatchKey, origText string, receipt bool) (shortDecodedMatchKey, []TextDLPMatch, bool, bool, uint64, bool, func()) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	epoch, released, hook := s.epoch, s.released, s.beforePublish
-	if len(key.text) > maxShortDecodedMatchBytes || released || (!receipt && !s.streamScoped) {
+	if released || (!receipt && !s.streamScoped) {
+		return shortDecodedMatchKey{}, nil, false, false, epoch, released, hook
+	}
+	limit := maxShortDecodedMatchBytes
+	if s.streamScoped && !receipt {
+		if _, isLane := s.laneViews[origText]; !isLane {
+			limit = streamMaxDecodedMatchBytes
+		}
+	}
+	if len(key.text) > limit {
 		return shortDecodedMatchKey{}, nil, false, false, epoch, released, hook
 	}
 	sk := key.shortKey()
@@ -1402,7 +1481,7 @@ func (s *sharedDecodes) matchDecoded(key decodedMatchKey, memo *decodingMemo) []
 		key.text = normalized
 		key.normalizedCore = true
 	}
-	if sk, cached, ok, useShort, epoch, released, beforePublish := s.shortMatch(key, isReceipt); useShort {
+	if sk, cached, ok, useShort, epoch, released, beforePublish := s.shortMatch(key, origText, isReceipt); useShort {
 		if ok {
 			if isReceipt {
 				if normalized == "" {

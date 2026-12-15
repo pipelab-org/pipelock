@@ -200,7 +200,9 @@ func (s *assembledSegmentSource) observeAt(segment string, start int) {
 			return
 		}
 		s.cursor = start + len(segment)
-		m.addReplayPayload(segment, &assembledPayload{parent: s.replay, operation: assembledPayloadSegment, start: start, end: start + len(segment)})
+		if _, seen := m.reassemblySeen[segment]; !seen && m.replayPayload(segment) == nil {
+			m.addReplayPayload(segment, &assembledPayload{parent: s.replay, operation: assembledPayloadSegment, start: start, end: start + len(segment)})
+		}
 	}
 	if m.reassemblyKindInsensitive {
 		return

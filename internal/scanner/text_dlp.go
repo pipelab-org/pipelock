@@ -952,7 +952,7 @@ func (s *Scanner) scanTextDLPViews(ctx context.Context, text, cardView string, o
 		opts.scanSecretLeak = false
 		skippedCardPass := false
 		if shared != nil && text != cardView && !s.hasDLPKeywords() && !opts.receiptCards &&
-			opts.protocolSuffix == "" && len(s.canaryTokens) == 0 && isASCIIStreamSafe(cardView) {
+			opts.protocolSuffix == "" && len(s.canaryTokens) == 0 && isPureASCII(cardView) {
 			if cardAssemB, ok := shared.checkCardClean(s, cardView, terminalInbound, opts.skipURLUserinfo); ok {
 				original = finishAssembled(original, originalDecodes)
 				terminalMemos = nil
@@ -964,6 +964,9 @@ func (s *Scanner) scanTextDLPViews(ctx context.Context, text, cardView string, o
 			}
 		}
 		if !skippedCardPass {
+			if arenaHeld && shared != nil && text != cardView {
+				shared.syncMatchingArenaHeld(s, "__card_view__", 4, cardView)
+			}
 			cardDecodes := originalDecodes
 			if text != cardView || s.hasGenericCardPatterns() {
 				typedDecodes := textDecodingMemo(shared, terminalInbound, allowance, kindInsensitive)
@@ -1102,8 +1105,15 @@ func (s *Scanner) scanTextDLPViews(ctx context.Context, text, cardView string, o
 	if shared != nil && !s.hasDLPKeywords() && !opts.receiptCards &&
 		opts.protocolSuffix == "" && len(s.canaryTokens) == 0 && !original.Incomplete && ctx.Err() == nil &&
 		!originalDecodes.incomplete && !originalDecodes.reassemblyIncomplete {
+		allMemosClean := true
+		for _, tm := range terminalMemos {
+			if tm != nil && (tm.incomplete || tm.reassemblyIncomplete || len(tm.reassemblyProduced) > 0) {
+				allMemosClean = false
+				break
+			}
+		}
 		if len(original.Matches) == 0 && len(original.InformationalMatches) == 0 &&
-			len(originalDecodes.reassemblyProduced) == 0 && isASCIIStreamSafe(cardView) {
+			allMemosClean && isPureASCII(cardView) {
 			shared.recordCardClean(s, cardView, terminalInbound, opts.skipURLUserinfo, allowance.used)
 		}
 		if text != cardView {
@@ -1244,6 +1254,9 @@ func (s *Scanner) scanTextForDLPDetectorsInner(ctx context.Context, text string,
 	text = decodes.rememberGraphTransform(beforeRedaction, text, assembledPayloadRedactExamples)
 	decodes.reassemblyDerive(beforeRedaction, text)
 	cleaned := decodes.normalize(text)
+	if decodes != nil && decodes.cardText && decodes.arenaAllowed && decodes.shared != nil && cleaned != text {
+		decodes.shared.syncMatchingArenaHeld(s, "__card_norm__", 4, cleaned)
+	}
 	positions = newMatchingView(cleaned, s.dlpMatchingLiterals)
 	if decodes != nil {
 		priorKeywordUnit, priorKeywordInput := decodes.keywordUnit, decodes.keywordInput

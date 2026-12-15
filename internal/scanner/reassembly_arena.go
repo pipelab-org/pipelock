@@ -264,6 +264,9 @@ func (t *shapeRunTrack) findFirstMatchedHit(
 	codec, lp, bBase, bEnd int,
 	receipt *sharedDecodes,
 ) (uint32, bool) {
+	if len(t.runs) == 0 && !t.open {
+		return 0, false
+	}
 	shape := t.shape
 	laneLen := bEnd - bBase
 	if shape.local != nil && shape.validate == nil && shape.glued == nil && lane.digitsIn(bBase, bEnd) < int(shape.minDigits) {
@@ -405,8 +408,10 @@ type codecArena struct {
 	acState uint32
 	litHits []physLiteralHit
 
-	lanes  [8]physDecodedLane
-	tracks []shapeRunTrack
+	lanes     [8]physDecodedLane
+	tracks    []shapeRunTrack
+	shapeList []*assembledShape
+	shapeOpen []uint8 // bit phys set iff tracks[sIdx*quantum+phys].open
 
 	// Canonical ordered shape list per (patternSet, decoderOnly).
 	shapeRefs [textDLPCardPatterns + 1][2][]codecShapeRef
@@ -517,6 +522,8 @@ func (a *StreamPhaseArena) initCodecs() {
 									physPhase: uint8(phys),
 								})
 							}
+							ca.shapeList = append(ca.shapeList, entry.shape)
+							ca.shapeOpen = append(ca.shapeOpen, 0)
 							baseByShape[entry.shape] = base
 						}
 						refs = append(refs, codecShapeRef{baseTrack: base})
@@ -567,6 +574,7 @@ func (a *StreamPhaseArena) Reset() {
 		for p := range reassemblyCodecs[codec].quantum {
 			ca.lanes[p].reset(p)
 		}
+		clear(ca.shapeOpen)
 		for i := range ca.tracks {
 			ca.tracks[i].open = false
 			ca.tracks[i].openCleanLo = 0
@@ -574,6 +582,30 @@ func (a *StreamPhaseArena) Reset() {
 			ca.tracks[i].runs = ca.tracks[i].runs[:0]
 		}
 	}
+}
+
+// CanExtendTail reports in O(1)/bounded time whether joined extends or slides
+// from this arena's current active slab window (so SyncTail will append rather
+// than Reset).
+func (a *StreamPhaseArena) CanExtendTail(joined string) bool {
+	if a == nil || a.failed || len(joined) == 0 || a.end <= a.head {
+		return false
+	}
+	cur := a.slab[a.head:a.end]
+	if len(joined) >= len(cur) && string(cur) == joined[:len(cur)] {
+		return true
+	}
+	if len(joined) >= 32 && len(cur) >= 32 {
+		var anchor [32]byte
+		copy(anchor[:], joined[:32])
+		if idx := bytes.Index(cur, anchor[:]); idx >= 0 {
+			kept := len(cur) - idx
+			if kept <= len(joined) && string(cur[idx:]) == joined[:kept] {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // SyncTail synchronizes the arena with the latest sliding window string joined.
@@ -987,15 +1019,32 @@ func (a *StreamPhaseArena) ingestFrom(startRaw int) bool {
 
 			posModQ := symIdx & qMask
 			vi := int(v)
-			for tIdx := range ca.tracks {
-				tr := &ca.tracks[tIdx]
-				mask := tr.shape.masks[codec][posModQ][vi]
-				compat := (mask & (uint64(0xff) << uint(tr.physPhase*8))) != 0
-				tr.stepSymbol(symIdx, compat)
-				if len(tr.runs) >= phaseArenaMaxCuesPerLane {
-					a.failed = true
-					return false
+			for sIdx, sh := range ca.shapeList {
+				mask := sh.masks[codec][posModQ][vi]
+				openMask := ca.shapeOpen[sIdx]
+				if mask == 0 && openMask == 0 {
+					continue
 				}
+				base := sIdx * c.quantum
+				for phys := range c.quantum {
+					bit := uint8(1) << uint(phys)
+					compat := (mask & (uint64(0xff) << uint(phys*8))) != 0
+					if !compat && openMask&bit == 0 {
+						continue
+					}
+					tr := &ca.tracks[base+phys]
+					tr.stepSymbol(symIdx, compat)
+					if tr.open {
+						openMask |= bit
+					} else {
+						openMask &^= bit
+						if len(tr.runs) >= phaseArenaMaxCuesPerLane {
+							a.failed = true
+							return false
+						}
+					}
+				}
+				ca.shapeOpen[sIdx] = openMask
 			}
 		}
 		for (a.end >> 6) >= len(a.rawToSym64[codec]) {
@@ -1075,8 +1124,13 @@ func (s *assembledShape) runShapeOnArena(
 	window := s.window + utf8.UTFMax
 	lo := max(0, count-window)
 	hi := min(len(data), lo+2*window)
-	if s.validate == nil && s.glued == nil && lane.digitsIn(byteBase+lo, byteBase+hi) < int(s.minDigits) {
-		return false, false
+	if s.validate == nil && s.glued == nil {
+		if lane.digitsIn(byteBase+lo, byteBase+hi) < int(s.minDigits) || !hasASCIIDigitRun(data[lo:hi], s.minDigitRun) {
+			return false, false
+		}
+		if receipt == nil {
+			return s.local.Match(data[lo:hi]), false
+		}
 	}
 	return receipt.receiptGrammarMatch(s, data[lo:hi]), false
 }

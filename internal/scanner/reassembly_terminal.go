@@ -136,9 +136,21 @@ func compileAssembledPlan(p *reassemblyPlan) (*assembledPlan, error) {
 		// The admission unit is the existing normalizer cap. Under independent
 		// folded ASCII bytes, sum assembledEmissionRatio*(2/256)^length over the literal set.
 		// One expected cue per cap-sized raw region gives a three-byte minimum.
-		rate := 0.0
-		for _, lit := range literals {
-			rate += assembledEmissionRatio * math.Pow(1.0/128, float64(len(lit)))
+		literalCueRate := func(lits []string) float64 {
+			r := 0.0
+			for _, lit := range lits {
+				r += assembledEmissionRatio * math.Pow(1.0/128, float64(len(lit)))
+			}
+			return r
+		}
+		rate := literalCueRate(literals)
+		if kind == 0 && (len(literals) == 0 || rate > 1.0/float64(maxReassembledTokenLen)) && !slices.ContainsFunc(a.shapes, func(shape *assembledShape) bool { return shape.id == id }) {
+			if extended := reassemblyExtendedLeadingLiterals(anchors); len(extended) > 0 && !slices.ContainsFunc(extended, func(lit string) bool { return strings.ContainsRune(lit, utf8.RuneError) }) {
+				if extRate := literalCueRate(extended); extRate <= 1.0/float64(maxReassembledTokenLen) && (len(literals) == 0 || extRate < rate) {
+					literals = extended
+					rate = extRate
+				}
+			}
 		}
 		// A finite grammar without an admitted raw literal can join the
 		// paired screen when its syntax supplies a positive run bound.
@@ -600,6 +612,62 @@ func (p *reassemblyPlan) admitsAssembledView(text string) bool {
 	probe := assembledBudget{admissionOnly: true}
 	assembledLayer(p, text, &probe, 0)
 	return probe.admitted || p.assembled.nestedHex && assembledOuterAdmits(p, text)
+}
+
+// admitsAssembledView checks whether text can admit any lane or nested hex
+// layer under m's immutable pattern-set limit, reusing StreamPhaseArena,
+// laneViews, and empty-layer cache entries when available.
+func (m *decodingMemo) admitsAssembledView(text string, arenaWin arenaWindowBinding, arenaOK bool) bool {
+	p := m.reassemblyPlan
+	patterns := m.reassemblyPatternLimit
+	probe := assembledBudget{admissionOnly: true, patterns: patterns}
+	if arenaOK {
+		if _, handled := arenaWin.arena.AssembledLayerWindow(text, arenaWin.rawL, arenaWin.rawR, &probe, 0); handled {
+			if probe.admitted {
+				return true
+			}
+			if !p.assembled.nestedHex {
+				return false
+			}
+			if admits, ok := arenaWin.arena.OuterHexAdmits(arenaWin.rawL, arenaWin.rawR); ok {
+				return admits
+			}
+			return assembledOuterAdmits(p, text)
+		}
+	}
+	cacheAllowed := m.allowEmptyCache(text, arenaOK)
+	key := assembledEmptyKey{p, text, patterns, false}
+	if cacheAllowed {
+		if entry, ok := p.emptyEntry(key); ok {
+			if entry.flags&emptyTerminalFlagNoNested != 0 {
+				return false
+			}
+			if entry.flags&emptyTerminalFlagLayerClean != 0 {
+				return p.assembled.nestedHex && assembledOuterAdmits(p, text)
+			}
+		}
+	}
+	if !arenaOK && m.shared != nil && m.arenaAllowed {
+		if ref, ok := m.shared.lookupLaneView(text); ok {
+			assembledLayerWithLane(p, text, &probe, 0, ref.lane, ref.bBase, ref.bEnd, ref.gen)
+		} else {
+			assembledLayer(p, text, &probe, 0)
+		}
+	} else {
+		assembledLayer(p, text, &probe, 0)
+	}
+	if probe.admitted {
+		return true
+	}
+	nested := p.assembled.nestedHex && assembledOuterAdmits(p, text)
+	if cacheAllowed {
+		flags := emptyTerminalFlagLayerClean
+		if !nested {
+			flags |= emptyTerminalFlagNoNested
+		}
+		p.rememberEmptyFlags(key, flags, 0)
+	}
+	return nested
 }
 
 type assembledScratch struct {

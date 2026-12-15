@@ -241,18 +241,27 @@ func (m *decodingMemo) assembledSkip(view int) uint8 {
 		m.markIncomplete()
 		return 31
 	}
+	text := m.pendingText(view)
+	bind, isArena := m.lookupArenaWindow(text)
+	return m.assembledSkipWithText(view, text, m.pendingTextual(view, text), bind, isArena)
+}
+
+func (m *decodingMemo) assembledSkipWithText(view int, text string, textual bool, bind arenaWindowBinding, isArena bool) uint8 {
+	if view < 0 || view >= len(m.reassemblyPending) {
+		m.markIncomplete()
+		return 31
+	}
 	// Once full, bypass reuse entirely: the caller inspects the whole view.
 	if m.assembledProjectionEntries >= maxDecodeCandidates {
 		return 0
 	}
-	text := m.pendingText(view)
 	// compactTextDLPWhitespace only strips Unicode whitespace and repairs
 	// malformed non-ASCII bytes; every RFC 4648 / hex symbol is printable
 	// non-whitespace ASCII, so all five codec projections are mathematically
 	// identical to its source view.
 	if m.compactReady && text == m.compactText {
 		if srcID, ok := m.findView(m.compactSource); ok && srcID < view &&
-			(!m.textualView(text) || m.textualView(m.compactSource)) {
+			(!textual || m.textualView(m.compactSource)) {
 			for codec := range reassemblyCodecs {
 				m.replayKeywords(view, srcID, codec)
 			}
@@ -263,7 +272,7 @@ func (m *decodingMemo) assembledSkip(view int) uint8 {
 	// symbol untouched, so all five codec projections are identical to source.
 	if m.asciiStripText != "" && text == m.asciiStripText && m.asciiStripSource != text {
 		if srcID, ok := m.findView(m.asciiStripSource); ok && srcID < view &&
-			(!m.textualView(text) || m.textualView(m.asciiStripSource)) {
+			(!textual || m.textualView(m.asciiStripSource)) {
 			for codec := range reassemblyCodecs {
 				m.replayKeywords(view, srcID, codec)
 			}
@@ -271,8 +280,8 @@ func (m *decodingMemo) assembledSkip(view int) uint8 {
 		}
 	}
 	var fingerprint [5]assembledProjection
-	if w, ok := m.lookupArenaWindow(text); ok {
-		if fp, fpOK := w.arena.AssembledFingerprint(w.rawL, w.rawR); fpOK {
+	if isArena {
+		if fp, fpOK := bind.arena.AssembledFingerprint(bind.rawL, bind.rawR); fpOK {
 			fingerprint = fp
 		} else {
 			fingerprint = assembledFingerprint(text)
@@ -288,7 +297,7 @@ func (m *decodingMemo) assembledSkip(view int) uint8 {
 				m.markIncomplete()
 				return false
 			}
-			if m.textualView(text) && !entry.textual {
+			if textual && !entry.textual {
 				return false
 			}
 			return assembledSameProjection(text, m.pendingText(entry.view), codec)
@@ -317,7 +326,7 @@ func (m *decodingMemo) assembledSkip(view int) uint8 {
 		if skip&(1<<uint(codec)) != 0 || m.assembledProjectionEntries >= maxDecodeCandidates {
 			continue
 		}
-		entry := assembledProjectionEntry{key: key, view: view, ready: true, codec: uint8(codec), textual: m.textualView(text)}
+		entry := assembledProjectionEntry{key: key, view: view, ready: true, codec: uint8(codec), textual: textual}
 		if !first.ready {
 			*first = entry
 		} else {
