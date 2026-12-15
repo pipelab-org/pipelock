@@ -130,7 +130,8 @@ type decodingMemo struct {
 	knownPrefixFindings []TextDLPMatch
 	// shared, when set, replaces views and normalized as the cache. It is
 	// owned by a caller that scans several views of one message.
-	shared *sharedDecodes
+	shared       *sharedDecodes
+	arenaAllowed bool // true only while this scan holds shared.arenaMu
 	// decodedMatches holds pattern results for decoded candidates; see
 	// matchDecoded. Keys hold a digest instead of the candidate, so each
 	// entry has a fixed charge; see decodedMatchReserve.
@@ -379,6 +380,7 @@ type cardRunCacheEntry struct {
 
 type sharedDecodes struct {
 	mu                    sync.Mutex
+	arenaMu               sync.Mutex // non-blocking TryLock serializes StreamPhaseArena access across concurrent scans sharing ctx
 	store                 decodingMemo
 	receiptNormalized     map[string]string
 	receiptNormBytes      int
@@ -547,6 +549,7 @@ func WithStreamSharedDecodes(ctx context.Context) (context.Context, func(), func
 		shared.mu.Unlock()
 	}
 	release := func() {
+		shared.arenaMu.Lock()
 		shared.mu.Lock()
 		shared.epoch++
 		shared.released = true
@@ -555,6 +558,7 @@ func WithStreamSharedDecodes(ctx context.Context) (context.Context, func(), func
 		shared.clearArenasLocked()
 		shared.streamScoped = false
 		shared.mu.Unlock()
+		shared.arenaMu.Unlock()
 		sharedDecodesPool.Put(shared)
 	}
 	return context.WithValue(ctx, sharedDecodesKey{}, shared), nextEvent, release
@@ -1006,7 +1010,25 @@ func (s *sharedDecodes) lookupLaneView(view string) (laneViewRef, bool) {
 	return ref, ok
 }
 
+func (s *sharedDecodes) tryAcquireArena() bool {
+	if s == nil || !s.arenaMu.TryLock() {
+		return false
+	}
+	s.mu.Lock()
+	ok := s.streamScoped
+	s.mu.Unlock()
+	if !ok {
+		s.arenaMu.Unlock()
+		return false
+	}
+	return true
+}
+
 func (s *sharedDecodes) registerArenaSubWindow(sc *Scanner, slot, sub string) {
+	if !s.arenaMu.TryLock() {
+		return
+	}
+	defer s.arenaMu.Unlock()
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if !s.streamScoped || s.arenaScanner != sc {
@@ -1078,6 +1100,10 @@ func sharedDecodesFrom(ctx context.Context) *sharedDecodes {
 }
 
 func (s *sharedDecodes) syncArenaWindow(sc *Scanner, slot, joined, fixedSuffix string) {
+	if !s.arenaMu.TryLock() {
+		return
+	}
+	defer s.arenaMu.Unlock()
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if !s.streamScoped {
@@ -1145,20 +1171,24 @@ func (s *sharedDecodes) lookupArenaWindowFor(text string, plan *reassemblyPlan) 
 }
 
 func (m *decodingMemo) lookupArenaWindow(text string) (arenaWindowBinding, bool) {
-	if m == nil || m.shared == nil || m.reassemblyPlan == nil || len(text) < 256 {
+	if m == nil || m.shared == nil || !m.arenaAllowed || m.reassemblyPlan == nil || len(text) < 256 {
 		return arenaWindowBinding{}, false
 	}
 	return m.shared.lookupArenaWindowFor(text, m.reassemblyPlan)
 }
 
 func (s *sharedDecodes) decode(key decodingMemoKey) ([]decodedResult, bool, bool) {
-	result, retained := s.decodeDetailedAfter(key, nil, nil)
+	result, retained := s.decodeDetailedAfterWithArena(key, nil, nil, false)
 	return result.views, result.complete, retained
 }
 
 // decodeDetailedAfter uses a caller's earlier result for the same key in place
 // of recomputing it. Cached result slices remain immutable after publication.
 func (s *sharedDecodes) decodeDetailedAfter(key decodingMemoKey, prior, base *decodedRun) (memoDecode, bool) {
+	return s.decodeDetailedAfterWithArena(key, prior, base, false)
+}
+
+func (s *sharedDecodes) decodeDetailedAfterWithArena(key decodingMemoKey, prior, base *decodedRun, allowArena bool) (memoDecode, bool) {
 	s.mu.Lock()
 	epoch, released := s.epoch, s.released
 	cached, ok := s.store.views[key]
@@ -1171,10 +1201,14 @@ func (s *sharedDecodes) decodeDetailedAfter(key decodingMemoKey, prior, base *de
 		result = prior.memoDecode
 	} else {
 		var arenaWin *arenaWindowBinding
-		if w, ok := s.lookupArenaWindowFor(key.text, nil); ok {
-			arenaWin = &w
+		var arenaShared *sharedDecodes
+		if allowArena {
+			arenaShared = s
+			if w, ok := s.lookupArenaWindowFor(key.text, nil); ok {
+				arenaWin = &w
+			}
 		}
-		result = evaluateDecodeAfterBaseWithArena(key, base, arenaWin, s)
+		result = evaluateDecodeAfterBaseWithArena(key, base, arenaWin, arenaShared)
 		if s.work != nil {
 			s.work.decodeBytes.Add(uint64(len(key.text)))
 			s.work.decodedViews.Add(uint64(len(result.views)))
@@ -1411,7 +1445,7 @@ func (s *sharedDecodes) matchDecoded(key decodedMatchKey, memo *decodingMemo) []
 	}
 	if !released {
 		if len(matches) == 0 && !isReceipt && len(origText) >= binaryDeltaMinBytes {
-			s.recordBinaryDeltaMatchClean(origText, normalized, &lowered, key)
+			s.recordBinaryDeltaMatchClean(origText, normalized, &lowered, key, memo != nil && memo.arenaAllowed)
 		}
 		s.mu.Lock()
 		if !s.released && s.epoch == epoch {
@@ -1858,7 +1892,7 @@ func (m *decodingMemo) decodeRunAfterBase(text string, includeURL bool, minPrefi
 		key.knownMinimum = m.knownPrefixMinimum
 	}
 	if m.shared != nil {
-		result, retained := m.shared.decodeDetailedAfter(key, &prior, base)
+		result, retained := m.shared.decodeDetailedAfterWithArena(key, &prior, base, m.arenaAllowed)
 		run.record(key, result)
 		if !result.complete {
 			m.incomplete = true

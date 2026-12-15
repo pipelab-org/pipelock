@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"reflect"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/luckyPipewrench/pipelock/internal/carddlp"
@@ -334,4 +335,54 @@ func TestP8_10x_ArenaShapeInteriorCleanCacheParity(t *testing.T) {
 	}
 	checkWindow("step3_long_with_match", w3, l3, r3, true)
 	checkWindow("step3_fixed_with_match", sub3, sl3, sr3, true)
+}
+
+func TestP8_10x_WithStreamSharedDecodes_ConcurrentFanoutRace(t *testing.T) {
+	cfg := config.Defaults()
+	cfg.Internal = nil
+	cfg.DLP.ScanEnv = false
+	sc := MustNew(cfg)
+	defer sc.Close()
+
+	streamCtx, nextEvent, release := WithStreamSharedDecodes(t.Context())
+	defer release()
+
+	benign := strings.Repeat(`{"type":"delta","text":"The garden paths follow the river past the bakery. "} `, 80)
+	secret := "AKIA" + "IOSFODNN7EXAMPLE"
+	withSecret := benign[:2000] + " token=" + secret + " " + benign[2000:4200]
+
+	var wg sync.WaitGroup
+	// Concurrent producer syncing arena windows + advancing events while 4
+	// goroutines concurrently scan benign and secret payloads on the same ctx.
+	wg.Go(func() {
+		for i := range 24 {
+			nextEvent()
+			start := (i * 37) % 500
+			w := benign[start : start+4600]
+			SyncStreamWindow(streamCtx, sc, "raw", w, w[len(w)-4096:])
+			RegisterStreamSubWindow(streamCtx, sc, "raw", w[len(w)-1024:])
+		}
+	})
+	for g := range 4 {
+		worker := g
+		wg.Go(func() {
+			for i := range 16 {
+				if (worker+i)%4 == 0 {
+					res := sc.ScanTextForDLP(streamCtx, withSecret)
+					if res.Clean || len(res.Matches) == 0 {
+						t.Errorf("worker %d step %d missed planted secret under concurrent stream ctx", worker, i)
+						return
+					}
+				} else {
+					start := ((worker*19 + i*31) % 400)
+					res := sc.ScanTextForDLP(streamCtx, benign[start:start+4200])
+					if !res.Clean {
+						t.Errorf("worker %d step %d false positive on benign text", worker, i)
+						return
+					}
+				}
+			}
+		})
+	}
+	wg.Wait()
 }

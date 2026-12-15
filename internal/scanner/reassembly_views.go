@@ -312,7 +312,7 @@ func (m *decodingMemo) reassemblyInspect(view int) bool {
 		} else {
 			r = assembledLayer(m.reassemblyPlan, text, budget, skip)
 		}
-	} else if m.shared != nil {
+	} else if m.shared != nil && m.arenaAllowed {
 		if ref, ok := m.shared.lookupLaneView(text); ok {
 			r = assembledLayerWithLane(m.reassemblyPlan, text, budget, skip, ref.lane, ref.bBase, ref.bEnd, ref.gen)
 		} else {

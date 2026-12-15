@@ -2369,9 +2369,11 @@ func (s *sharedDecodes) tryBinaryDeltaMatchClean(origText string, key decodedMat
 	needCard := !key.core && (key.cardOnly || key.cardSource) && key.scanner.hasGenericCardPatterns()
 
 	// Fast O(1) path: depth-1 views anchored directly on a physDecodedLane.
-	if ref, ok := s.lookupLaneView(origText); ok {
-		if handled, clean := s.tryLaneMatchClean(origText, key, ref, needCard); handled {
-			return clean
+	if memo != nil && memo.arenaAllowed {
+		if ref, ok := s.lookupLaneView(origText); ok {
+			if handled, clean := s.tryLaneMatchClean(origText, key, ref, needCard); handled {
+				return clean
+			}
 		}
 	}
 
@@ -2786,7 +2788,7 @@ func proveCardSliceCleanEdits(cardText string, hasLeft bool, leftEnd, rightStart
 	return true
 }
 
-func (s *sharedDecodes) recordBinaryDeltaMatchClean(origText, normalized string, lowered *dlpLoweredBytes, key decodedMatchKey) {
+func (s *sharedDecodes) recordBinaryDeltaMatchClean(origText, normalized string, lowered *dlpLoweredBytes, key decodedMatchKey, allowArena bool) {
 	if s == nil || key.scanner == nil || key.scanner.dlpDelta == nil || key.receiptCards || key.scanner.hasDLPKeywords() {
 		return
 	}
@@ -2817,50 +2819,52 @@ func (s *sharedDecodes) recordBinaryDeltaMatchClean(origText, normalized string,
 	hadScheme := strings.Contains(normalized, textURLTokenSeparator) || (cardNorm != "" && strings.Contains(cardNorm, textURLTokenSeparator))
 
 	// If this view is anchored on a physDecodedLane, merge into or store directly on the lane.
-	if ref, ok := s.lookupLaneView(origText); ok {
-		lane := ref.lane
-		lane.mu.Lock()
-		if lane.gen == ref.gen {
-			if lane.matchScanner == key.scanner && lane.matchGen == ref.gen && lane.matchBase == ref.bBase && lane.matchEnd == ref.bEnd && lane.matchState != nil && lane.matchState.raw == origText {
-				merged := *lane.matchState
-				if key.core {
-					merged.coreClean = true
-					merged.coreBits = coreBits
-				} else if !key.cardOnly {
-					merged.dlpClean = true
-					merged.dlpBits = dlpBits
-				}
-				if cardClean {
-					merged.cardClean = true
-				}
-				if cardSrcCln {
-					merged.cardSrcCln = true
-					merged.cardNorm = cardNorm
-				}
-				merged.hadScheme = merged.hadScheme || hadScheme
-				lane.matchState = &merged
-			} else {
-				lane.matchScanner = key.scanner
-				lane.matchGen = ref.gen
-				lane.matchBase = ref.bBase
-				lane.matchEnd = ref.bEnd
-				lane.matchState = &binaryMatchState{
-					raw:        origText,
-					norm:       normalized,
-					cardNorm:   cardNorm,
-					hadEquals:  strings.IndexByte(normalized, '=') >= 0,
-					hadScheme:  hadScheme,
-					coreClean:  key.core,
-					coreBits:   coreBits,
-					dlpClean:   !key.core && !key.cardOnly,
-					dlpBits:    dlpBits,
-					cardClean:  cardClean,
-					cardSrcCln: cardSrcCln,
+	if allowArena {
+		if ref, ok := s.lookupLaneView(origText); ok {
+			lane := ref.lane
+			lane.mu.Lock()
+			if lane.gen == ref.gen {
+				if lane.matchScanner == key.scanner && lane.matchGen == ref.gen && lane.matchBase == ref.bBase && lane.matchEnd == ref.bEnd && lane.matchState != nil && lane.matchState.raw == origText {
+					merged := *lane.matchState
+					if key.core {
+						merged.coreClean = true
+						merged.coreBits = coreBits
+					} else if !key.cardOnly {
+						merged.dlpClean = true
+						merged.dlpBits = dlpBits
+					}
+					if cardClean {
+						merged.cardClean = true
+					}
+					if cardSrcCln {
+						merged.cardSrcCln = true
+						merged.cardNorm = cardNorm
+					}
+					merged.hadScheme = merged.hadScheme || hadScheme
+					lane.matchState = &merged
+				} else {
+					lane.matchScanner = key.scanner
+					lane.matchGen = ref.gen
+					lane.matchBase = ref.bBase
+					lane.matchEnd = ref.bEnd
+					lane.matchState = &binaryMatchState{
+						raw:        origText,
+						norm:       normalized,
+						cardNorm:   cardNorm,
+						hadEquals:  strings.IndexByte(normalized, '=') >= 0,
+						hadScheme:  hadScheme,
+						coreClean:  key.core,
+						coreBits:   coreBits,
+						dlpClean:   !key.core && !key.cardOnly,
+						dlpBits:    dlpBits,
+						cardClean:  cardClean,
+						cardSrcCln: cardSrcCln,
+					}
 				}
 			}
+			lane.mu.Unlock()
+			return
 		}
-		lane.mu.Unlock()
-		return
 	}
 
 	p := &binaryMatchState{

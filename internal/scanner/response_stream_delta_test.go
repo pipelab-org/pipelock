@@ -7,6 +7,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/hex"
+	"fmt"
 	"reflect"
 	"strings"
 	"testing"
@@ -163,10 +164,50 @@ func TestResponseStreamDelta_FastPathActuallyEngagesAndRespectsCancel(t *testing
 	if !res2.Clean || rolling.streamParent == nil || rolling.streamParent.raw != s2 || res2.Assessment != want2.Assessment {
 		t.Fatalf("expected streamParent fast path hit, got res=%+v want=%+v parent=%v", res2, want2, rolling.streamParent)
 	}
+	if rolling.streamHits != 1 {
+		t.Fatalf("expected tryStreamDelta fast path to record 1 hit, got %d", rolling.streamHits)
+	}
 	canceledCtx, cancel := context.WithCancel(ctx)
 	cancel()
 	res3 := rolling.Scan(canceledCtx, sc, s2[10:]+"more ", "", nil)
 	if !res3.Failed() {
 		t.Fatalf("expected fail-closed on canceled context, got %+v", res3)
+	}
+}
+
+func TestResponseStreamDelta_CooldownRecoversAfterTransientMisses(t *testing.T) {
+	cfg := config.Defaults()
+	cfg.Internal = nil
+	sc, err := New(cfg)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	ctx := context.Background()
+	var rolling RollingResponse
+
+	// Seed parent, then trigger 2 consecutive non-sliding misses to enter cooldown.
+	base := strings.Repeat(`{"choices":[{"delta":{"content":"hills and rivers "},"index":0}]}`, 10)
+	_ = rolling.Scan(ctx, sc, base, "", nil)
+	if rolling.streamParent == nil {
+		t.Fatal("expected initial streamParent")
+	}
+	_ = rolling.Scan(ctx, sc, strings.Repeat(`{"choices":[{"delta":{"content":"stone bridge lake "},"index":1}]}`, 10), "", nil)
+	_ = rolling.Scan(ctx, sc, strings.Repeat(`{"choices":[{"delta":{"content":"meadow cloud brook "},"index":2}]}`, 10), "", nil)
+	if rolling.streamParent != nil || rolling.streamCooldown == 0 {
+		t.Fatalf("expected cooldown after 2 misses, got parent=%v cooldown=%d", rolling.streamParent, rolling.streamCooldown)
+	}
+
+	// Resume normal sliding progression; cooldown must expire and re-engage fast path.
+	cur := strings.Repeat(`{"choices":[{"delta":{"content":"quiet garden path "},"index":0}]}`, 10)
+	for i := range responseStreamMissCooldown + 4 {
+		cur = cur[20:] + fmt.Sprintf(`{"choices":[{"delta":{"content":"word%d "},"index":0}]}`, i)
+		res := rolling.Scan(ctx, sc, cur, "", nil)
+		if !res.Clean {
+			t.Fatalf("step %d unexpectedly not clean", i)
+		}
+	}
+	if rolling.streamHits == 0 {
+		t.Fatalf("expected stream delta fast path to recover after cooldown, got streamHits=0 (cooldown=%d, misses=%d)",
+			rolling.streamCooldown, rolling.streamMisses)
 	}
 }

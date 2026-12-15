@@ -851,10 +851,15 @@ func (s *Scanner) scanTextDLPViews(ctx context.Context, text, cardView string, o
 	if opts.receiptCards {
 		shared = nil
 	}
+	arenaHeld := shared.tryAcquireArena()
+	if arenaHeld {
+		defer shared.arenaMu.Unlock()
+	}
 	terminalInbound := !opts.receiptCards && (!opts.scanSecretLeak || inboundDirection(ctx))
 	kindInsensitive := s.reassemblyPlan != nil && s.reassemblyPlan.kindInsensitive
 	allowance := &assembledAllowance{}
 	originalDecodes := textDecodingMemo(shared, terminalInbound, allowance, kindInsensitive)
+	originalDecodes.arenaAllowed = arenaHeld
 	defer originalDecodes.releaseTextDecodingMemo()
 	if opts.receiptCards {
 		originalDecodes.receiptDecodes = sharedDecodesFrom(ctx)
@@ -893,6 +898,7 @@ func (s *Scanner) scanTextDLPViews(ctx context.Context, text, cardView string, o
 			if assemB, ok := shared.checkNonCardClean(s, text, terminalInbound, origScanSecretLeak, opts.skipURLUserinfo); ok {
 				cardAllowance := &assembledAllowance{used: assemB}
 				cardMemo := textDecodingMemo(shared, terminalInbound, cardAllowance, kindInsensitive)
+				cardMemo.arenaAllowed = arenaHeld
 				cardMemo.receiptDecodes = originalDecodes.receiptDecodes
 				cardMemo.scanCtx = ctx
 				cardMemo.scanStop = originalDecodes.scanStop
@@ -950,6 +956,7 @@ func (s *Scanner) scanTextDLPViews(ctx context.Context, text, cardView string, o
 			cardDecodes := originalDecodes
 			if text != cardView || s.hasGenericCardPatterns() {
 				typedDecodes := textDecodingMemo(shared, terminalInbound, allowance, kindInsensitive)
+				typedDecodes.arenaAllowed = arenaHeld
 				defer typedDecodes.releaseTextDecodingMemo()
 				typedDecodes.receiptDecodes = originalDecodes.receiptDecodes
 				typedDecodes.scanCtx = ctx
@@ -1048,6 +1055,7 @@ func (s *Scanner) scanTextDLPViews(ctx context.Context, text, cardView string, o
 		if !cacheHit {
 			beforeUsed := allowance.used
 			runDecodes := textDecodingMemo(shared, terminalInbound, allowance, kindInsensitive)
+			runDecodes.arenaAllowed = arenaHeld
 			runDecodes.cardPolicyStrict = cardStrict
 			runDecodes.scanStop = originalDecodes.scanStop
 			runDecodes.reassemblyPatternLimit = textDLPCardPatterns

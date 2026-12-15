@@ -20,13 +20,17 @@ type RollingResponse struct {
 	// Ping-pong literal memo scratch maps reused across serial ScanEvent calls
 	// so parent.literals and the current scan's memo never alias and never
 	// re-allocate a fresh map on every event.
-	litPool      [2][matchingVowel + 1]responseLiteralMemo
-	posPool      [2][matchingVowel + 1]map[responseLiteralKey]int
-	litSlot      int
-	streamLitBuf [2][rsTrackCount][]int32
-	streamSlot   int
-	streamMisses uint8
+	litPool        [2][matchingVowel + 1]responseLiteralMemo
+	posPool        [2][matchingVowel + 1]map[responseLiteralKey]int
+	litSlot        int
+	streamLitBuf   [2][rsTrackCount][]int32
+	streamSlot     int
+	streamMisses   uint8
+	streamCooldown uint8
+	streamHits     uint64
 }
+
+const responseStreamMissCooldown = 32
 
 // Scan performs a full response assessment, reusing eligible pattern work
 // from the preceding view. Decoding, suppression, and finding policy still
@@ -72,10 +76,19 @@ func (r *RollingResponse) ScanEvent(ctx context.Context, sc *Scanner, text, targ
 	hadStreamParent := r.streamParent != nil
 	if res, ok := r.tryStreamDelta(ctx, sc, text); ok {
 		r.streamMisses = 0
+		r.streamCooldown = 0
+		r.streamHits++
 		return res
 	}
-	if hadStreamParent && r.streamMisses < 4 {
-		r.streamMisses++
+	if hadStreamParent {
+		if r.streamMisses < 255 {
+			r.streamMisses++
+		}
+		if r.streamMisses >= 2 {
+			r.streamCooldown = responseStreamMissCooldown
+		}
+	} else if r.streamCooldown > 0 {
+		r.streamCooldown--
 	}
 	if len(text) > normalize.StreamTailMaxBytes+(8<<10) {
 		r.parent = nil
@@ -98,7 +111,7 @@ func (r *RollingResponse) ScanEvent(ctx context.Context, sc *Scanner, text, targ
 	result := sc.scanResponseWithSuppressMemo(ctx, text, target, suppress, false, memo)
 	r.scanner, r.parent, r.streamParent = sc, nil, nil
 	if ctx.Err() == nil && result.Clean && !result.Failed() && !result.InspectionIncomplete {
-		if r.streamMisses < 2 && len(result.Matches) == 0 && len(result.WarnedMatches) == 0 && len(result.SuppressedMatches) == 0 && len(result.ObservedCoreMatches) == 0 && !result.StegoDetected {
+		if r.streamCooldown == 0 && len(result.Matches) == 0 && len(result.WarnedMatches) == 0 && len(result.SuppressedMatches) == 0 && len(result.ObservedCoreMatches) == 0 && !result.StegoDetected {
 			if sp := r.buildStreamParent(sc, text); sp != nil {
 				r.streamParent = sp
 				return result
