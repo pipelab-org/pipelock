@@ -584,8 +584,8 @@ func microsoftRefreshTexts(ctx context.Context, req BodyScanRequest, buf []byte,
 	if req.audienceSurface() != "body" || extracted.Err != "" {
 		return false
 	}
-	index, allows := req.Scanner.MicrosoftRefreshAudience(ctx, buf, req.suppressTarget(), req.Method, req.ContentType)
-	if index < 0 || index >= len(extracted.Texts) {
+	index, allows, excused := req.Scanner.MicrosoftRefreshAudience(ctx, buf, req.suppressTarget(), req.Method, req.ContentType)
+	if index < 0 || index >= len(extracted.Texts) || microsoftRefreshJoinHasOther(ctx, req, buf, *extracted, excused) {
 		return false
 	}
 	extracted.Texts = slices.Clone(extracted.Texts)
@@ -596,6 +596,25 @@ func microsoftRefreshTexts(ctx context.Context, req BodyScanRequest, buf []byte,
 		}
 	}
 	return true
+}
+
+// microsoftRefreshJoinHasOther scans every body view with the refresh value
+// still present. Joined views can rebuild a credential split between that
+// value and another field; anything other than an excused partial finding
+// keeps ordinary scanning.
+func microsoftRefreshJoinHasOther(ctx context.Context, req BodyScanRequest, buf []byte, extracted bodyDLPTextExtraction, excused []scanner.MicrosoftRefreshExcused) bool {
+	var matches []scanner.TextDLPMatch
+	for _, view := range bodyDLPExtractionViews(buf, extracted, nil) {
+		matches = append(matches, scanBodyTextViewsForDLPWithAudience(ctx, req.Scanner, view, req.suppressTarget(), nil, nil, false, nil, "body", nil)...)
+	}
+	matches = append(matches, scanProviderOpaqueTextsForDLPWithAudience(ctx, req.Scanner, extracted.ProviderOpaqueTexts, req.suppressTarget(), nil, nil, false, nil, "body", nil)...)
+	for _, match := range matches {
+		identity, ok := match.ValueIdentity()
+		if !ok || !slices.Contains(excused, scanner.MicrosoftRefreshExcused{PatternName: match.PatternName, Identity: identity}) {
+			return true
+		}
+	}
+	return ctx.Err() != nil
 }
 
 // oauthRemainderHasCredential runs the ordinary body DLP views over the body

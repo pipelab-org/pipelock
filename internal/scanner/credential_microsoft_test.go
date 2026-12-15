@@ -51,7 +51,7 @@ func TestMicrosoftRefreshAudience(t *testing.T) {
 		{"whole after decoding", "common", grant + base64.StdEncoding.EncodeToString([]byte(key)), false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			index, allows := sc.MicrosoftRefreshAudience(t.Context(), []byte(tc.body), root+tc.tenant+suffix, http.MethodPost, form)
+			index, allows, _ := sc.MicrosoftRefreshAudience(t.Context(), []byte(tc.body), root+tc.tenant+suffix, http.MethodPost, form)
 			if tc.accept && (index != 3 || len(allows) == 0) || !tc.accept && (index != -1 || len(allows) != 0) {
 				t.Fatalf("index=%d allows=%v", index, allows)
 			}
@@ -59,7 +59,7 @@ func TestMicrosoftRefreshAudience(t *testing.T) {
 	}
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
-	if index, _ := sc.MicrosoftRefreshAudience(ctx, []byte(grant+token), root+"common"+suffix, http.MethodPost, form); index != -1 {
+	if index, _, _ := sc.MicrosoftRefreshAudience(ctx, []byte(grant+token), root+"common"+suffix, http.MethodPost, form); index != -1 {
 		t.Error("canceled scan qualified")
 	}
 }
@@ -76,7 +76,7 @@ func TestMicrosoftRefreshAudienceRefusesOtherFindings(t *testing.T) {
 	}
 	qualify := func(t *testing.T, sc *Scanner, value string) int {
 		t.Helper()
-		index, allows := sc.MicrosoftRefreshAudience(t.Context(), body(value), target, http.MethodPost, form)
+		index, allows, _ := sc.MicrosoftRefreshAudience(t.Context(), body(value), target, http.MethodPost, form)
 		if index != -1 && len(allows) == 0 {
 			t.Fatalf("qualified without an allowance: index=%d", index)
 		}
@@ -111,6 +111,20 @@ func TestMicrosoftRefreshAudienceRefusesOtherFindings(t *testing.T) {
 	t.Cleanup(secSc.Close)
 	if qualify(t, secSc, token+"."+known) != -1 {
 		t.Error("known secret in the refresh value qualified")
+	}
+
+	// Core rules alone: the built-in floor must also decode every segment.
+	coreOnly := config.Defaults()
+	coreOnly.DLP.Patterns = nil
+	coreOnly.DLP.ScanEnv = false
+	coreSc := MustNew(coreOnly)
+	t.Cleanup(coreSc.Close)
+	if qualify(t, coreSc, token) != 3 {
+		t.Fatal("core-only scanner refused the plain partial match")
+	}
+	aws := "AK" + "IA" + strings.Repeat("Q", 16)
+	if qualify(t, coreSc, token+":"+base64.StdEncoding.EncodeToString([]byte(aws))) != -1 {
+		t.Error("encoded core credential was hidden by the partial built-in match")
 	}
 
 	limit := MustNew(config.Defaults())
