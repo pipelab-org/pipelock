@@ -129,7 +129,7 @@ form data, multipart uploads, and HTTP headers on forward-proxy traffic.
 |--------|------|--------|-------------|
 | `pipelock_body_dlp_hits_total` | counter | `action`, `agent` | Request body DLP observations, including incomplete inspections. `action` is `warn` or `block`. |
 | `pipelock_body_prompt_injection_hits_total` | counter | `action`, `agent` | Request body prompt-injection detections. `action` is `warn` or `block`. |
-| `pipelock_body_redactions_total` | counter | `transport`, `agent`, `provider`, `parser`, `class` | Request body redactions by transport surface, agent profile, provider format, parser, and redaction class. Incremented once per redacted field (not per request), so a single request body can produce several counts. |
+| `pipelock_body_redactions_total` | counter | `transport`, `agent`, `provider`, `parser`, `class` | Request body redactions by transport surface, agent profile, provider format, parser, and redaction class. Counts each distinct redacted value once per class within a request body. |
 | `pipelock_dlp_warn_matches_total` | counter | `pattern`, `transport` | Warn-mode DLP matches by pattern name and transport. Only incremented when the configured DLP action is `warn`; blocked matches are reflected in `pipelock_body_dlp_hits_total` instead. |
 | `pipelock_dlp_dropped_matches_total` | counter | `pattern`, `surface`, `reason` | DLP matches deliberately not enforced. `surface` is `body`, `header`, `mcp_sse`, or `mcp_stdio`; `reason` is `suppressed`, `disabled`, or `low_confidence`. WebSocket upgrade headers count as `header`; matches dropped inside WebSocket frames are not counted. |
 | `pipelock_dlp_credential_audience_allows_total` | counter | `pattern`, `surface` | Compiled credential DLP matches allowed at their declared audience (see [Provider-Key DLP Coverage](security/provider-key-dlp-coverage.md)). |
@@ -482,7 +482,7 @@ The `secret_egress` object sums observations across labels since this process st
 
 `body_hits` counts results from the forward proxy's request body check. `header_hits` counts results from the shared request header check. Each result adds one hit if it contains at least one DLP match, even if part of the inspection was incomplete. An incomplete inspection alone adds no hit. The Prometheus counters `pipelock_body_dlp_hits_total` and `pipelock_header_dlp_hits_total` also count incomplete inspections without a match, so their totals can be higher.
 
-A single request can trigger several counters. For example, three replacements in one body add three to `body_redactions`. The totals can't tell you how many requests carried secrets or what reached a destination.
+A single request can trigger several counters. Within one body and redaction class, three distinct redacted values add three to `body_redactions`. Redacting the same value three times adds one. The totals can't tell you how many requests carried secrets or what reached a destination.
 
 `local_recorder_operational` mirrors the current `evidence_health` reading. A null value means there's no measurement. If it's false, check `evidence_health` for the recorder's current state. If `recorder_fault_observed` is true, check `receipts.emit_failures` and the evidence health counters for emission failures, sequence gaps, sync errors, torn tails or confirmed self-audit failures. A temporary measurement error alone doesn't set the flag. That flag covers all receipts and stays true after recovery until the process restarts.
 
