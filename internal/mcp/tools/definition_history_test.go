@@ -3,7 +3,11 @@
 
 package tools
 
-import "testing"
+import (
+	"testing"
+
+	"github.com/luckyPipewrench/pipelock/internal/scanner"
+)
 
 func TestDeniedDefinitionScanVerdictAdapter(t *testing.T) {
 	for _, tc := range []struct {
@@ -49,5 +53,45 @@ func TestDeniedDefinitionFindingChange(t *testing.T) {
 		if match.RepeatRejection != tc.repeat {
 			t.Errorf("step %d: repeat=%v", i, match.RepeatRejection)
 		}
+	}
+}
+
+func TestDeniedDefinitionWarnAcknowledgment(t *testing.T) {
+	for _, ack := range []string{CredentialAckExpired, CredentialAckAcknowledged, ""} {
+		b := NewToolBaseline()
+		in := DefinitionEvaluation{Name: "example", Hash: "same", BlockNewTools: true, EstablishedBeforeResponse: true}
+		for i := range 2 {
+			m := ToolScanMatch{CredentialAck: ack}
+			eval := m.evaluateDefinition(b, false, true, in)
+			if m.RepeatRejection != (i == 1 && ack == CredentialAckExpired) || eval.Promoted || !eval.NewTool {
+				t.Fatalf("ack %q, listing %d: %+v", ack, i, eval)
+			}
+		}
+	}
+}
+
+func TestDeniedDefinitionSignalOrder(t *testing.T) {
+	// Model the first result returned for two opposite schema traversal orders.
+	a := rejectionSignals{Poison: []string{"b", "a"}}
+	withoutDecoded := a.digest()
+	a.addInjection("first", scanner.ViewBase64Decoded)
+	if a.digest() == withoutDecoded {
+		t.Fatal("decoded finding was ignored")
+	}
+	b := rejectionSignals{Poison: []string{"a", "b"}}
+	b.addInjection("second", scanner.ViewHexDecoded)
+	b.addInjection("third", scanner.ViewHexDecoded)
+	if a.digest() != b.digest() || a.Poison[0] != "b" {
+		t.Fatal("carrier order changed identity or mutated scan evidence")
+	}
+	b.addInjection("direct", "")
+	if a.digest() == b.digest() {
+		t.Fatal("new direct rule hidden by decoded finding")
+	}
+	a.addInjection("other", "")
+	a.addInjection("direct", "")
+	b.addInjection("other", "")
+	if a.digest() != b.digest() {
+		t.Fatal("same direct findings differ")
 	}
 }

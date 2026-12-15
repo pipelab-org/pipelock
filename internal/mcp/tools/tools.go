@@ -3352,19 +3352,44 @@ func confusableToolNameCollisions(tools []ToolDef) map[string]bool {
 	return collisions
 }
 
+// rejectionSignals retains finding identities except for the decoder's
+// first matching carrier. Schema traversal may select a different carrier
+// from the same definition. Keep that category separate from direct rules.
+type rejectionSignals struct {
+	Poison  []string
+	Direct  []string
+	Decoded bool
+	Ack     string
+}
+
+func (s *rejectionSignals) addInjection(pattern, view string) {
+	switch view {
+	case scanner.ViewBase64Decoded, scanner.ViewHexDecoded:
+		s.Decoded = true
+	default:
+		s.Direct = append(s.Direct, pattern)
+	}
+}
+
+func (s rejectionSignals) digest() [sha256.Size]byte {
+	s.Poison = slices.Clone(s.Poison)
+	slices.Sort(s.Poison)
+	slices.Sort(s.Direct)
+	data, _ := json.Marshal(s)
+	return sha256.Sum256(data)
+}
+
 // evaluateDefinition carries the per-tool scan verdict into the diagnostic
 // history before withholding policy can add a finding of its own.
 func (m *ToolScanMatch) evaluateDefinition(b *ToolBaseline, blocking, hasFinding bool, in DefinitionEvaluation) DriftEvaluation {
-	in.RejectedByScan = blocking && hasFinding
+	ackRefused := m.CredentialAck != "" && m.CredentialAck != CredentialAckAcknowledged
+	in.RejectedByScan = (blocking && hasFinding) || ackRefused
 	if in.RejectedByScan {
-		// Sibling names and acknowledgment settings can change the findings
-		// even when the definition itself is byte-for-byte identical.
-		patterns := make([]string, len(m.Injection))
-		for i, inj := range m.Injection {
-			patterns[i] = inj.PatternName
+		signals := rejectionSignals{Poison: m.ToolPoison, Ack: m.CredentialAck}
+		for _, inj := range m.Injection {
+			signals.addInjection(inj.PatternName, inj.Span().ViewLabel)
 		}
-		signals, _ := json.Marshal([][]string{m.ToolPoison, patterns, {m.CredentialAck}})
-		in.findingDigest = sha256.Sum256(signals)
+		in.findingDigest = signals.digest()
 	}
 	eval := b.EvaluateDefinition(in)
 	m.RepeatRejection = eval.RepeatRejection
