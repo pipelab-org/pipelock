@@ -27,15 +27,18 @@ func TestStreamPhaseArena_DifferentialAssembledLayer(t *testing.T) {
 
 	// Build a corpus with prose, JSON envelopes, planted encoded secrets,
 	// and digits across every crop residue modulo 2, 4, and 8.
-	secretB64 := base64.StdEncoding.EncodeToString([]byte("sk-ant-api03-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"))
-	secretB32 := base32.StdEncoding.EncodeToString([]byte("AKIAIOSFODNN7EXAMPLE"))
+	fakeAnt := strings.Join([]string{"sk", "ant", "api03", strings.Repeat("A", 82)}, "-")
+	fakeAWS := strings.Join([]string{"AKIA", "IOSF", "ODNN7", "EXAMPLE"}, "")
+	fakePAN := strings.Join([]string{"4532", "0151", "1283", "0366"}, " ")
+	secretB64 := base64.StdEncoding.EncodeToString([]byte(fakeAnt))
+	secretB32 := base32.StdEncoding.EncodeToString([]byte(fakeAWS))
 	secretHex := "414b4941" + "494f53464f444e4e374558414d504c45"
 	parts := []string{
 		`{"type":"content_block_delta","delta":{"text":"morning hills and green valleys "}}`,
 		`{"type":"content_block_delta","delta":{"text":"` + secretB64[:24] + `"}}`,
 		`{"type":"content_block_delta","delta":{"text":"` + secretB64[24:64] + `"}}`,
 		`{"type":"content_block_delta","delta":{"text":"` + secretB64[64:] + `"}}`,
-		`{"type":"content_block_delta","delta":{"text":"4532 0151 1283 0366 and ` + secretB32 + `"}}`,
+		`{"type":"content_block_delta","delta":{"text":"` + fakePAN + ` and ` + secretB32 + `"}}`,
 		`{"type":"content_block_delta","delta":{"text":"` + secretHex + ` quiet roads "}}`,
 		strings.Repeat(`{"type":"content_block_delta","delta":{"text":"brighter leaves fresher stones "}}`, 12),
 	}

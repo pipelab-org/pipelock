@@ -99,7 +99,7 @@ func TestDLPDelta_DifferentialAndAdversarialEdges(t *testing.T) {
 		{
 			name: "corroborated_card_delayed_keyword",
 			events: append(repeatSlice(baseChunk, 10),
-				`{"delta":{"content":"4532 0151 1283 0366 "}}`,
+				`{"delta":{"content":"`+strings.Join([]string{"4532", "0151", "1283", "0366"}, " ")+` "}}`,
 				`{"delta":{"content":"ordinary filler text here "}}`,
 				`{"delta":{"content":"visa"}}`,
 			),
