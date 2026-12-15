@@ -5,7 +5,7 @@ package tools
 
 import "testing"
 
-func TestDeniedDefinitionScanWiring(t *testing.T) {
+func TestDeniedDefinitionScanVerdictAdapter(t *testing.T) {
 	for _, tc := range []struct {
 		name                      string
 		blocking, finding, repeat bool
@@ -27,5 +27,27 @@ func TestDeniedDefinitionScanWiring(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestDeniedDefinitionFindingChange(t *testing.T) {
+	b := NewToolBaseline()
+	in := DefinitionEvaluation{Name: "example", Hash: "same"}
+	for i, tc := range []struct {
+		poison []string
+		ack    string
+		repeat bool
+	}{
+		{[]string{"first"}, "", false},
+		{[]string{"first"}, "", true},
+		{[]string{"first", ConfusableToolNameFinding}, "", false},
+		{[]string{"first", ConfusableToolNameFinding}, "refused", false},
+		{[]string{"first", ConfusableToolNameFinding}, "refused", true},
+	} {
+		match := ToolScanMatch{ToolPoison: tc.poison, CredentialAck: tc.ack}
+		match.evaluateDefinition(b, true, true, in)
+		if match.RepeatRejection != tc.repeat {
+			t.Errorf("step %d: repeat=%v", i, match.RepeatRejection)
+		}
 	}
 }

@@ -328,12 +328,17 @@ func (c *ToolScanConfig) now() time.Time {
 	return time.Now().UTC()
 }
 
+type rejectionFingerprint struct {
+	definition string
+	findings   [sha256.Size]byte
+}
+
 // ToolBaseline tracks SHA256 hashes of tool definitions for rug pull detection
 // and session binding (known tool inventory). Safe for concurrent use.
 type ToolBaseline struct {
 	// Last untrusted fingerprint per name, for diagnostics only. Never consult
 	// this map for admission, inventory membership, or drift enforcement.
-	rejected               map[[32]byte]string
+	rejected               map[[32]byte]rejectionFingerprint
 	mu                     sync.Mutex
 	hashes                 map[string]string         // tool name → SHA256(description + inputSchema)
 	structural             map[string]string         // tool name → digest of everything but the description
@@ -642,6 +647,7 @@ type DefinitionEvaluation struct {
 	// RejectedByScan excludes clean siblings of a refused response and names
 	// withheld solely by admission policy. It affects diagnostics only.
 	RejectedByScan bool
+	findingDigest  [sha256.Size]byte
 	// ReadOnly compares against drift trust without changing it.
 	ReadOnly bool
 	Name     string
@@ -727,16 +733,17 @@ func (tb *ToolBaseline) EvaluateDefinition(in DefinitionEvaluation) DriftEvaluat
 		previous, seen := tb.rejected[key]
 		established := in.EstablishedBeforeResponse
 		withheld := established && in.BlockNewTools
-		repeat := seen && previous == hash && in.RejectedByScan
+		current := rejectionFingerprint{definition: hash, findings: in.findingDigest}
+		repeat := seen && previous == current && in.RejectedByScan
 		if !in.ReadOnly {
 			switch {
 			case promoteNew && !withheld:
 				delete(tb.rejected, key)
 			case in.RejectedByScan && (seen || len(tb.rejected) < maxBaselineTools):
 				if tb.rejected == nil {
-					tb.rejected = make(map[[32]byte]string)
+					tb.rejected = make(map[[32]byte]rejectionFingerprint)
 				}
-				tb.rejected[key] = hash
+				tb.rejected[key] = current
 			}
 		}
 		if withheld {
@@ -3349,6 +3356,16 @@ func confusableToolNameCollisions(tools []ToolDef) map[string]bool {
 // history before withholding policy can add a finding of its own.
 func (m *ToolScanMatch) evaluateDefinition(b *ToolBaseline, blocking, hasFinding bool, in DefinitionEvaluation) DriftEvaluation {
 	in.RejectedByScan = blocking && hasFinding
+	if in.RejectedByScan {
+		// Sibling names and acknowledgment settings can change the findings
+		// even when the definition itself is byte-for-byte identical.
+		patterns := make([]string, len(m.Injection))
+		for i, inj := range m.Injection {
+			patterns[i] = inj.PatternName
+		}
+		signals, _ := json.Marshal([][]string{m.ToolPoison, patterns, {m.CredentialAck}})
+		in.findingDigest = sha256.Sum256(signals)
+	}
 	eval := b.EvaluateDefinition(in)
 	m.RepeatRejection = eval.RepeatRejection
 	return eval

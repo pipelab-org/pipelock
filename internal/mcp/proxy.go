@@ -1798,74 +1798,79 @@ func emitRejectedResponseOutcome(raw, outbound []byte, logW io.Writer, tracker *
 	outcome.recordResponseOutcome(logW, opts, "error", int64(len(outbound)), reason)
 }
 
-// toolDefinitionReason names the definition-level cause of a refused
-// tools/list. Drift outranks a withheld new tool. An unchanged earlier
-// rejection is named only when every refusing match is one, so a fresh finding
-// beside it keeps the generic poisoning reason.
-func toolDefinitionReason(result tools.ToolScanResult, remediation string) string {
-	withRemedy := func(reason string) string {
-		if remediation != "" {
-			return reason + "; " + remediation
+// toolListDiagnostic selects the same primary cause for the denial and
+// receipt. A reset cannot resolve a separate scan rejection in the list.
+func toolListDiagnostic(matches []tools.ToolScanMatch) (reason, pattern string, reset bool) {
+	var drift, added, repeat, fresh, independent bool
+	var freshPattern, addedPattern, repeatPattern string
+	for _, m := range matches {
+		signal := ""
+		if len(m.ToolPoison) != 0 {
+			signal = m.ToolPoison[0]
+		} else if len(m.Injection) != 0 {
+			signal = m.Injection[0].PatternName
 		}
-		return reason
-	}
-	newTool, fresh, independent := false, false, false
-	for _, match := range result.Matches {
-		switch match.DefinitionReason() {
-		case tools.ReasonDefinitionDrift:
-			return withRemedy(tools.ReasonDefinitionDrift)
-		case tools.ReasonNewTool:
-			newTool = true
-			independent = independent || len(match.ToolPoison) > 0 || len(match.Injection) > 0
+		independent = independent || len(m.ToolPoison) > 0 || len(m.Injection) > 0
+		switch m.DefinitionReason() {
 		case tools.ReasonRepeatRejection:
+			repeat = true
+			if repeatPattern == "" {
+				repeatPattern = signal
+			}
+		case tools.ReasonDefinitionDrift:
+			drift = true
+		case tools.ReasonNewTool:
+			added = true
+			if addedPattern == "" {
+				addedPattern = signal
+			}
 		default:
 			fresh = true
+			if freshPattern == "" {
+				freshPattern = signal
+			}
 		}
 	}
 	switch {
-	case independent:
-		// A baseline reset cannot clear the independent scan finding.
-		return tools.ReasonNewTool
-	case newTool:
-		return withRemedy(tools.ReasonNewTool)
-	case fresh || len(result.Matches) == 0:
-		return ""
+	case fresh:
+		return "", freshPattern, false
+	case drift:
+		return tools.ReasonDefinitionDrift, "tool_definition_drift", !repeat && !independent
+	case added:
+		if addedPattern != "" {
+			return tools.ReasonNewTool, addedPattern, false
+		}
+		return tools.ReasonNewTool, "tool_new_withheld", !repeat && !independent
+	case repeat:
+		if repeatPattern == "" {
+			repeatPattern = "tool_repeat_rejection"
+		}
+		return tools.ReasonRepeatRejection, repeatPattern, false
 	default:
-		return tools.ReasonRepeatRejection
+		return "", "", false
 	}
 }
 
+func toolDefinitionReason(result tools.ToolScanResult, remediation string) string {
+	reason, _, reset := toolListDiagnostic(result.Matches)
+	if reset && remediation != "" {
+		return reason + "; " + remediation
+	}
+	return reason
+}
+
 func toolReceiptPattern(result tools.ToolScanResult) string {
-	pattern := "tool_poisoning"
 	if result.ResourceLimit != "" {
-		pattern = result.ResourceLimit
-	} else {
-		for _, o := range result.Observations {
-			if o.CredentialAck == tools.CredentialAckAcknowledged && len(o.ToolPoison) > 0 {
-				pattern = o.ToolPoison[0]
-			}
-		}
-		for _, match := range result.Matches {
-			if len(match.ToolPoison) > 0 {
-				pattern = match.ToolPoison[0]
-				break
-			}
-			if match.DefinitionReason() == tools.ReasonDefinitionDrift {
-				pattern = "tool_definition_drift"
-				break
-			}
-			if len(match.Injection) > 0 {
-				pattern = match.Injection[0].PatternName
-				break
-			}
-			if match.RepeatRejection {
-				pattern = "tool_repeat_rejection"
-				break
-			}
-			if match.DefinitionReason() == tools.ReasonNewTool {
-				pattern = "tool_new_withheld"
-				break
-			}
+		return result.ResourceLimit
+	}
+	_, pattern, _ := toolListDiagnostic(result.Matches)
+	if pattern != "" {
+		return pattern
+	}
+	pattern = "tool_poisoning"
+	for _, o := range result.Observations {
+		if o.CredentialAck == tools.CredentialAckAcknowledged && len(o.ToolPoison) > 0 {
+			pattern = o.ToolPoison[0]
 		}
 	}
 	return pattern

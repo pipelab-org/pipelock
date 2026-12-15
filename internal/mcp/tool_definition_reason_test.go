@@ -18,9 +18,9 @@ func TestDeniedDefinitionDiagnostics(t *testing.T) {
 		match                           tools.ToolScanMatch
 		reason, logLabel, pattern, kind string
 	}{
-		{"repeat", tools.ToolScanMatch{RepeatRejection: true, DriftDetected: true, DriftCues: []string{tools.DriftCueNewTool}, ToolPoison: []string{"original"}}, "unchanged rejected tool definition", "unchanged rejected tool definition", "original", capture.KindToolPolicy},
-		{"new with scan finding", tools.ToolScanMatch{DriftDetected: true, DriftCues: []string{tools.DriftCueNewTool}, ToolPoison: []string{"current"}}, "new tool withheld", "new-tool withheld", "current", capture.KindToolPolicy},
-		{"new", tools.ToolScanMatch{DriftDetected: true, DriftCues: []string{tools.DriftCueNewTool}}, "new tool withheld; " + remedy, "new-tool withheld", "tool_new_withheld", capture.KindToolPolicy},
+		{"repeat", tools.ToolScanMatch{RepeatRejection: true, DriftDetected: true, DriftCues: []string{tools.DriftCueNewTool}, ToolPoison: []string{"original"}}, "unchanged rejected tool definition", "unchanged rejected tool definition", "original", capture.KindToolDrift},
+		{"new with scan finding", tools.ToolScanMatch{DriftDetected: true, DriftCues: []string{tools.DriftCueNewTool}, ToolPoison: []string{"current"}}, "new tool withheld", "new-tool withheld", "current", capture.KindToolDrift},
+		{"new", tools.ToolScanMatch{DriftDetected: true, DriftCues: []string{tools.DriftCueNewTool}}, "new tool withheld; " + remedy, "new-tool withheld", "tool_new_withheld", capture.KindToolDrift},
 		{"changed", tools.ToolScanMatch{DriftDetected: true, PreviousHash: "trusted", DriftCues: []string{"change"}}, "tool definition drift detected; " + remedy, "definition-drift", "tool_definition_drift", capture.KindToolDrift},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
@@ -113,14 +113,46 @@ func TestDeniedDefinitionReasonMixedList(t *testing.T) {
 		{"only repeats", []tools.ToolScanMatch{repeat, repeat}, tools.ReasonRepeatRejection},
 		{"repeat with fresh rejection", []tools.ToolScanMatch{repeat, fresh}, ""},
 		{"fresh rejection with repeat", []tools.ToolScanMatch{fresh, repeat}, ""},
-		{"repeat with new tool", []tools.ToolScanMatch{repeat, added}, tools.ReasonNewTool + "; " + remedy},
+		{"repeat with new tool", []tools.ToolScanMatch{repeat, added}, tools.ReasonNewTool},
 		{"new tool with drift", []tools.ToolScanMatch{added, changed}, tools.ReasonDefinitionDrift + "; " + remedy},
+		{"repeat then drift", []tools.ToolScanMatch{repeat, changed}, tools.ReasonDefinitionDrift},
+		{"drift then repeat", []tools.ToolScanMatch{changed, repeat}, tools.ReasonDefinitionDrift},
+		{"drift with scan finding", []tools.ToolScanMatch{{DriftDetected: true, ToolPoison: []string{"current"}}}, tools.ReasonDefinitionDrift},
 		{"no matches", nil, ""},
+		{"new then fresh", []tools.ToolScanMatch{added, fresh}, ""},
+		{"fresh then new", []tools.ToolScanMatch{fresh, added}, ""},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			if got := toolDefinitionReason(tools.ToolScanResult{Matches: tt.matches}, remedy); got != tt.want {
 				t.Errorf("reason = %q, want %q", got, tt.want)
 			}
 		})
+	}
+}
+
+func TestDeniedDefinitionReceiptPriority(t *testing.T) {
+	added := tools.ToolScanMatch{DriftDetected: true, DriftCues: []string{tools.DriftCueNewTool}, DriftDetail: "outside baseline"}
+	changed := tools.ToolScanMatch{DriftDetected: true, DriftDetail: "updated"}
+	repeat := tools.ToolScanMatch{RepeatRejection: true, ToolPoison: []string{"earlier"}}
+	fresh := tools.ToolScanMatch{ToolPoison: []string{"current"}}
+	for _, tc := range []struct {
+		a, b tools.ToolScanMatch
+		want string
+	}{
+		{added, fresh, "current"},
+		{repeat, fresh, "current"},
+		{added, changed, "tool_definition_drift"},
+		{repeat, changed, "tool_definition_drift"},
+		{repeat, added, "tool_new_withheld"},
+	} {
+		for _, matches := range [][]tools.ToolScanMatch{{tc.a, tc.b}, {tc.b, tc.a}} {
+			if got := toolReceiptPattern(tools.ToolScanResult{Matches: matches}); got != tc.want {
+				t.Errorf("matches %+v: got %q, want %q", matches, got, tc.want)
+			}
+		}
+	}
+	got := toolScanMatchesToFindings([]tools.ToolScanMatch{added, changed, repeat})
+	if len(got) != 3 || got[0].Kind != capture.KindToolDrift || got[0].DriftType != "new tool withheld: outside baseline" || got[1].DriftType != "updated" || got[2].Kind != capture.KindToolPoison {
+		t.Fatalf("capture findings = %+v", got)
 	}
 }

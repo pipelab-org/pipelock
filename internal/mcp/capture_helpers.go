@@ -215,13 +215,19 @@ func toolScanMatchesToFindings(matches []tools.ToolScanMatch) []capture.Finding 
 				MatchText:   inj.MatchText,
 			})
 		}
-		if reason := m.DefinitionReason(); reason == tools.ReasonNewTool || reason == tools.ReasonRepeatRejection {
-			findings = append(findings, capture.Finding{Kind: capture.KindToolPolicy, ToolName: m.ToolName, PolicyRule: reason})
-		} else if reason == tools.ReasonDefinitionDrift {
+		if m.DriftDetected {
+			detail := m.DriftDetail
+			if reason := m.DefinitionReason(); reason != tools.ReasonDefinitionDrift {
+				if detail == "" {
+					detail = reason
+				} else {
+					detail = reason + ": " + detail
+				}
+			}
 			findings = append(findings, capture.Finding{
 				Kind:      capture.KindToolDrift,
 				ToolName:  m.ToolName,
-				DriftType: m.DriftDetail,
+				DriftType: detail,
 			})
 		}
 	}
