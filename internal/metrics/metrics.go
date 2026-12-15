@@ -52,6 +52,7 @@ type Metrics struct {
 	wsRedirectHints    prometheus.Counter
 
 	// DLP / address protection / file sentry (dlp.go).
+	egress                      egressObservations
 	bodyDLPHits                 *prometheus.CounterVec
 	bodyEntropyHits             *prometheus.CounterVec
 	bodyInjectionHits           *prometheus.CounterVec

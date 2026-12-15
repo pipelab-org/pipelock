@@ -459,11 +459,30 @@ curl http://localhost:9091/stats | jq .
     "claude-code": {"allowed": 35, "blocked": 1, "tunnels": 1200},
     "cursor": {"allowed": 5, "blocked": 1, "tunnels": 323}
   },
+  "secret_egress": {
+    "body_hits": 2,
+    "header_hits": 0,
+    "body_redactions": 3,
+    "warn_matches": 0,
+    "dropped_matches": 0,
+    "credential_audience_allows": 0,
+    "local_recorder_operational": null,
+    "recorder_fault_observed": false,
+    "coverage": "unavailable"
+  },
   "evidence_health": null
 }
 ```
 
 The `agents` field is omitted when no agent-scoped traffic has been recorded.
+
+### Reading secret-egress activity
+
+The `secret_egress` object totals the six counters shown above across labels since startup. A single request can trigger several counters. For example, three replacements in one body add three to `body_redactions`. The totals describe observed activity. They can't tell you how many requests carried secrets or what reached a destination.
+
+`local_recorder_operational` mirrors the current `evidence_health` reading. A null value means there's no measurement. If it's false, check `evidence_health` for the recorder's current state. If `recorder_fault_observed` is true, check `receipts.emit_failures` and the evidence health counters for emission failures, sequence gaps, sync errors or torn tails. That flag covers all receipts and stays true after recovery until the process restarts.
+
+`coverage` stays `unavailable` because process counters can't verify collection across a time window. A zero count doesn't rule out activity. Older versions may omit the whole object.
 
 ### OTLP export
 
