@@ -1110,8 +1110,8 @@ func ForwardScanned(reader transport.MessageReader, writer transport.MessageWrit
 						}
 					} else if toolResult.CredentialAckRefused() {
 						blockReason = "tools/list refused: a credential-request acknowledgment no longer matches its tool"
-					} else if toolScanHasDrift(toolResult) && toolCfg.DriftRemediation != "" {
-						blockReason = "tool definition drift detected; " + toolCfg.DriftRemediation
+					} else if reason := toolDefinitionReason(toolResult, toolCfg.DriftRemediation); reason != "" {
+						blockReason = reason
 					}
 					// Preserve the resolved enforcement cause before adaptive caller
 					// wording can replace the reply's explanation.
@@ -1798,13 +1798,82 @@ func emitRejectedResponseOutcome(raw, outbound []byte, logW io.Writer, tracker *
 	outcome.recordResponseOutcome(logW, opts, "error", int64(len(outbound)), reason)
 }
 
-func toolScanHasDrift(result tools.ToolScanResult) bool {
-	for _, match := range result.Matches {
-		if match.DriftDetected {
-			return true
+// toolListDiagnostic selects the same primary cause for the denial and
+// receipt. A reset cannot resolve a separate scan rejection in the list.
+func toolListDiagnostic(matches []tools.ToolScanMatch) (reason, pattern string, reset bool) {
+	var drift, added, repeat, fresh, independent bool
+	var freshPattern, addedPattern, repeatPattern string
+	for _, m := range matches {
+		signal := ""
+		if len(m.ToolPoison) != 0 {
+			signal = m.ToolPoison[0]
+		} else if len(m.Injection) != 0 {
+			signal = m.Injection[0].PatternName
+		}
+		independent = independent || len(m.ToolPoison) > 0 || len(m.Injection) > 0
+		switch m.DefinitionReason() {
+		case tools.ReasonRepeatRejection:
+			repeat = true
+			if repeatPattern == "" {
+				repeatPattern = signal
+			}
+		case tools.ReasonDefinitionDrift:
+			drift = true
+		case tools.ReasonNewTool:
+			added = true
+			if addedPattern == "" {
+				addedPattern = signal
+			}
+		default:
+			fresh = true
+			if freshPattern == "" {
+				freshPattern = signal
+			}
 		}
 	}
-	return false
+	switch {
+	case fresh:
+		return "", freshPattern, false
+	case drift:
+		return tools.ReasonDefinitionDrift, "tool_definition_drift", !repeat && !independent
+	case added:
+		if addedPattern != "" {
+			return tools.ReasonNewTool, addedPattern, false
+		}
+		return tools.ReasonNewTool, "tool_new_withheld", !repeat && !independent
+	case repeat:
+		if repeatPattern == "" {
+			repeatPattern = "tool_repeat_rejection"
+		}
+		return tools.ReasonRepeatRejection, repeatPattern, false
+	default:
+		return "", "", false
+	}
+}
+
+func toolDefinitionReason(result tools.ToolScanResult, remediation string) string {
+	reason, _, reset := toolListDiagnostic(result.Matches)
+	if reset && remediation != "" {
+		return reason + "; " + remediation
+	}
+	return reason
+}
+
+func toolReceiptPattern(result tools.ToolScanResult) string {
+	if result.ResourceLimit != "" {
+		return result.ResourceLimit
+	}
+	_, pattern, _ := toolListDiagnostic(result.Matches)
+	if pattern != "" {
+		return pattern
+	}
+	pattern = "tool_poisoning"
+	for _, o := range result.Observations {
+		if o.CredentialAck == tools.CredentialAckAcknowledged && len(o.ToolPoison) > 0 {
+			pattern = o.ToolPoison[0]
+		}
+	}
+	return pattern
 }
 
 func emitMCPToolScanReceipt(
@@ -1819,30 +1888,7 @@ func emitMCPToolScanReceipt(
 		serverName = "unknown.invalid"
 	}
 	requestID := canonicalID(result.RPCID)
-	pattern := "tool_poisoning"
-	if result.ResourceLimit != "" {
-		pattern = result.ResourceLimit
-	} else {
-		for _, o := range result.Observations {
-			if o.CredentialAck == tools.CredentialAckAcknowledged && len(o.ToolPoison) > 0 {
-				pattern = o.ToolPoison[0]
-			}
-		}
-		for _, match := range result.Matches {
-			if len(match.ToolPoison) > 0 {
-				pattern = match.ToolPoison[0]
-				break
-			}
-			if match.DriftDetected {
-				pattern = "tool_definition_drift"
-				break
-			}
-			if len(match.Injection) > 0 {
-				pattern = match.Injection[0].PatternName
-				break
-			}
-		}
-	}
+	pattern := toolReceiptPattern(result)
 	_, err := opts.emitReceiptDecision(MCPDecision{
 		Receipt: opts.withReceiptPolicyHash(withMCPResponseShard(selected, receipt.EmitOpts{
 			ActionID:  receipt.NewActionID(),
