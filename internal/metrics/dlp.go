@@ -99,6 +99,12 @@ func (m *Metrics) RecordBodyRedactions(transport, agent, provider, parser, class
 	m.egress.redactions.Add(uint64(count))
 }
 
+// RecordIncompleteBodyInspection preserves the existing Prometheus series
+// without counting a match in the secret-egress summary.
+func (m *Metrics) RecordIncompleteBodyInspection(action, agent string) {
+	m.bodyDLPHits.WithLabelValues(action, agent).Inc()
+}
+
 // RecordHeaderDLP increments the request header DLP scan counter by action.
 func (m *Metrics) RecordHeaderDLP(action, agent string) {
 	m.headerDLPHits.WithLabelValues(action, agent).Inc()

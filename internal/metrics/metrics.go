@@ -176,6 +176,7 @@ type Metrics struct {
 	evidenceFsyncErrors         *prometheus.CounterVec
 	evidenceAELRequirements     *prometheus.GaugeVec
 	evidenceSelfAuditOK         prometheus.Gauge
+	evidenceSelfAuditFailed     bool // guarded by mu, sticky until restart
 	evidenceSelfAuditFailures   *prometheus.CounterVec
 	evidenceAnchorStateSkipped  prometheus.Counter
 	evidenceAutoAnchorAttempts  prometheus.Counter

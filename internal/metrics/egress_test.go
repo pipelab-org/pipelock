@@ -138,3 +138,19 @@ func TestEgressConcurrent(t *testing.T) {
 		t.Fatalf("got %d warnings", got)
 	}
 }
+
+func TestEgressSelfAuditHistory(t *testing.T) {
+	m := New()
+	// A measurement error alone says nothing about recorder integrity.
+	m.RecordSelfAuditFailure("sampler_error")
+	readEgress(t, m, nil, false, false)
+	m.SetEvidenceSelfAuditOK(false)
+	readEgress(t, m, nil, true, false)
+	m.SetEvidenceSelfAuditOK(true)
+	m.SetEvidenceHealthFunc(func() (EvidenceHealthStats, bool) {
+		return EvidenceHealthStats{LocalRecorderOperational: true}, true
+	})
+	readEgress(t, m, true, true, false)
+	m.SetEvidenceHealthFunc(nil)
+	readEgress(t, m, nil, true, false)
+}

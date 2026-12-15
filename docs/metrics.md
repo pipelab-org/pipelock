@@ -478,9 +478,9 @@ The `agents` field is omitted when no agent-scoped traffic has been recorded.
 
 ### Reading secret-egress activity
 
-The `secret_egress` object totals the six counters shown above across labels since startup. A single request can trigger several counters. For example, three replacements in one body add three to `body_redactions`. The totals describe observed activity. They can't tell you how many requests carried secrets or what reached a destination.
+The `secret_egress` object totals the six counters shown above across labels since startup. The `body_hits` count requires a DLP match. An incomplete inspection alone doesn't count as a match. A single request can trigger several counters. For example, three replacements in one body add three to `body_redactions`. The totals describe observed activity. They can't tell you how many requests carried secrets or what reached a destination.
 
-`local_recorder_operational` mirrors the current `evidence_health` reading. A null value means there's no measurement. If it's false, check `evidence_health` for the recorder's current state. If `recorder_fault_observed` is true, check `receipts.emit_failures` and the evidence health counters for emission failures, sequence gaps, sync errors or torn tails. That flag covers all receipts and stays true after recovery until the process restarts.
+`local_recorder_operational` mirrors the current `evidence_health` reading. A null value means there's no measurement. If it's false, check `evidence_health` for the recorder's current state. If `recorder_fault_observed` is true, check `receipts.emit_failures` and the evidence health counters for emission failures, sequence gaps, sync errors, torn tails or confirmed self-audit failures. A temporary measurement error alone doesn't set the flag. That flag covers all receipts and stays true after recovery until the process restarts.
 
 `coverage` stays `unavailable` because process counters can't verify collection across a time window. A zero count doesn't rule out activity. Older versions may omit the whole object.
 

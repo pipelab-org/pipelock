@@ -645,7 +645,7 @@ func recordIncompleteFileObservation(m *metrics.Metrics, logger *audit.Logger, c
 		return
 	}
 	if m != nil {
-		m.RecordBodyDLP(action, agent)
+		m.RecordIncompleteBodyInspection(action, agent)
 	}
 	if logger != nil {
 		logger.LogBodyDLP(ctx, action, 1, []string{result.FileInspectionIncomplete}, nil)

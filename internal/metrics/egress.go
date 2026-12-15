@@ -44,7 +44,7 @@ func (m *Metrics) egressStatsLocked() egressStats {
 // A fault may concern any receipt and stays set until restart. It does not
 // prove coverage for a particular run, destination or interval.
 func (m *Metrics) recorderFaultObservedLocked() bool {
-	return len(m.receiptEmitFailureCounts) > 0 ||
+	return m.evidenceSelfAuditFailed || len(m.receiptEmitFailureCounts) > 0 ||
 		len(m.evidenceSequenceGapCounts) > 0 || len(m.evidenceFsyncErrorCounts) > 0 ||
 		m.evidenceTornTailStats.Total > 0
 }
