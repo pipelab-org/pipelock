@@ -39,8 +39,18 @@ func TestStreamIndexLiteralParity(t *testing.T) {
 					if got != want {
 						t.Fatalf("literal %q fold %v", word, fold)
 					}
-					if word == "zinnia" && len(view.literals) != before {
-						t.Fatal("stored a second record for an absent pair")
+					// An absent pair may record one negative for the next
+					// rolling view's literal delta, never a positive and
+					// never a second record when the view is reused.
+					if word == "zinnia" {
+						key := responseLiteralKey{text: g.literal, fold: g.hasFold}
+						if g.hasFold {
+							key.text = g.folded
+						}
+						grew := len(view.literals) - before
+						if found, ok := view.literals[key]; grew > 1 || (round != 0 && grew != 0) || (ok && found) {
+							t.Fatal("stored a second or positive record for an absent pair")
+						}
 					}
 				}
 			}

@@ -69,10 +69,10 @@ func TestStreamPreparedDecoders(t *testing.T) {
 	}
 }
 
+// referenceFingerprint is the polynomial projection hash the stream arena can
+// extend incrementally: h = h*B + (v+1) over each codec's symbol values, from
+// zero. The +1 keeps a leading zero-valued symbol from vanishing.
 func referenceFingerprint(text string) (out [5]assembledProjection) {
-	for i := range out {
-		out[i].hash = 14695981039346656037
-	}
 	for at := range len(text) {
 		b := text[at]
 		if decoderAlphabetClasses[b] == 0 {
@@ -81,7 +81,7 @@ func referenceFingerprint(text string) (out [5]assembledProjection) {
 		for i := range reassemblyCodecs {
 			v := reassemblyCodecs[i].values[b]
 			if v >= 0 {
-				out[i].hash = (out[i].hash ^ uint64(v)) * 1099511628211
+				out[i].hash = out[i].hash*1099511628211 + uint64(v) + 1
 				out[i].symbols++
 			}
 		}
