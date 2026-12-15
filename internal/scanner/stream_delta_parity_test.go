@@ -101,6 +101,14 @@ func TestBoundaryCardRunsDelta_RepeatedCardAndSlidingParity(t *testing.T) {
 	defer release()
 	shared := sharedDecodesFrom(ctx)
 
+	// Build parent by appending to a cached view with both copies. The next
+	// slide must reuse the merged spans, while the end-to-end case below
+	// still starts with a cold parent.
+	initial := prefix + ",\x1f," + cardWindow + ",\x1f," + strings.Join(fillerParts[:20], ",\x1f,")
+	if got := shared.boundaryCardRuns(initial); len(got) != 1 {
+		t.Fatalf("expected one deduplicated run before append, got %d", len(got))
+	}
+	resetEvent()
 	gotParent := shared.boundaryCardRuns(parent)
 	wantParent := jsonnumber.BoundaryCardRuns(parent)
 	if !slices.Equal(sortedCardRuns(gotParent), sortedCardRuns(wantParent)) {
