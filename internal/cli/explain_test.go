@@ -1110,3 +1110,23 @@ mcp_tool_policy:
 		})
 	}
 }
+
+func TestExplainGraphDriveIDScope(t *testing.T) {
+	const route = "https://graph.microsoft.com/v1.0/drives/"
+	const id = "b!ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+	const item = "01ABCDEFGHIJKLMNOPQRSTUVWXYZ234567"
+	const me = "https://graph.microsoft.com/v1.0/me/drive/items/"
+	for _, tc := range []struct{ name, target, scope string }{
+		{"drive", route + id, route + " (Microsoft Graph drive ID segment only)"},
+		{"both", route + id + "/items/" + item, route + " (Microsoft Graph drive and item ID segments only)"},
+		{"item", me + item, me + " (Microsoft Graph item ID segment only)"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			report, err := decodeExplainJSON(t, "--config", writeConfig(t, "mode: balanced\n"), tc.target)
+			notes := strings.Join(report.Notes, "\n")
+			if err != nil || !report.Allowed || !strings.Contains(notes, tc.scope) || strings.Contains(notes, id) || strings.Contains(notes, item) {
+				t.Fatalf("allowed=%v error=%v notes=%q", report.Allowed, err, notes)
+			}
+		})
+	}
+}

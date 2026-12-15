@@ -2234,6 +2234,18 @@ func validatePathEntropyExclusions(entries []PathEntropyExclusion) error {
 		if entry.GoogleEditorID && !IsGoogleEditorIDRoute(scheme, host, prefix) {
 			return fmt.Errorf("%s.google_editor_id requires a shipped HTTPS Google editor host and path_prefix", field)
 		}
+		if entry.GraphItemID && !IsGraphItemIDRoute(scheme, host, prefix, entry.GraphDriveID) {
+			return fmt.Errorf("%s.graph_item_id requires a shipped HTTPS Microsoft Graph item route with graph_drive_id on drive routes", field)
+		}
+		if entry.GraphDriveID && !IsGraphDriveIDRoute(scheme, host, prefix) {
+			return fmt.Errorf("%s.graph_drive_id requires a shipped HTTPS Microsoft Graph drive host and path_prefix", field)
+		}
+		// A drive route also addresses items. Requiring both flags keeps every
+		// entry for a Graph drive route identical in effect, so entry order
+		// cannot decide whether the item ID is scored.
+		if entry.GraphDriveID && !entry.GraphItemID {
+			return fmt.Errorf("%s.graph_drive_id requires graph_item_id", field)
+		}
 
 		expires := strings.TrimSpace(entry.Expires)
 		if expires != "" {
@@ -2242,7 +2254,7 @@ func validatePathEntropyExclusions(entries []PathEntropyExclusion) error {
 			}
 		}
 
-		key := fmt.Sprintf("%s|%s|%s|%t", scheme, host, prefix, entry.GoogleEditorID)
+		key := fmt.Sprintf("%s|%s|%s|%t|%t|%t", scheme, host, prefix, entry.GoogleEditorID, entry.GraphDriveID, entry.GraphItemID)
 		if _, dup := seen[key]; dup {
 			return fmt.Errorf("%s duplicates an earlier entry for %s%s", field, host, prefix)
 		}

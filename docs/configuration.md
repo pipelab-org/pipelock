@@ -370,7 +370,7 @@ fetch_proxy:
 
 An entry asserts that on that exact route the opaque segment is a service-issued resource identifier. It is a policy assertion rather than a classifier, and it does not make the route safe: before exempting one, confirm an agent cannot place a chosen opaque segment there and later read that value back, because such a route can carry data out. An omitted scheme matches HTTPS. Set `scheme: http` only for a cleartext route; that entry matches the cleartext URL only, and anyone on the network path can read it. An https entry matches the HTTPS URL only. An entry with no host, no path prefix, or the bare root prefix `/` is refused at load rather than treated as a wildcard, because each of those three would exempt far more than one route. The prefix must be a canonical path: an encoded slash or backslash, a query or fragment delimiter in either literal or percent-encoded form, a wildcard, a dot segment, and a traversal segment are all refused. Matching compares the prefix against the request's escaped path, so a request that spells the route differently, such as `/document%2Fd/`, is a different route and stays subject to path entropy. **End `path_prefix` with `/` when the prefix ends at a segment boundary.** The prefix is matched literally, so `/document/d` also exempts `/document/de`, `/document/detail`, and every other path starting with those characters, while `/document/d/` does not. Dropping one character widens the exemption. `reason` and `owner` are governance metadata. When supplied, `expires` ends the exemption after that UTC date and changes the policy hash a receipt carries. It is a temporary incident control and may be at most 180 days ahead; shorten it, or use an exact `request_policy` route for a permanent governed path. Editing governance metadata does not change the policy hash a receipt carries.
 
-**Shipped defaults.** Six vendor routes ship enabled. The five Google entries use `google_editor_id: true` to skip exactly one identifier segment on the listed HTTPS host at its default port. Every other segment keeps the ordinary path entropy check. The sixth covers Cloudflare challenges. Turnstile and the managed challenge load from `challenges.cloudflare.com` and put per-challenge tokens in path segments under the reserved `/cdn-cgi/` path, so without it a browser workload loops on the bot check of every Cloudflare-fronted site. The host is Cloudflare's own, so a value placed in that path reaches Cloudflare rather than a site the agent chose, and the same path on any other host stays subject to path entropy.
+**Shipped defaults.** Ten vendor routes ship enabled. Five Google routes skip one editor ID. Four Microsoft Graph routes skip a validated item ID, and two of those also skip a validated drive ID. These ID rules apply only on the listed HTTPS host at its default port. Every other segment keeps the ordinary path entropy check. The last route covers Cloudflare challenges. Turnstile and the managed challenge load from `challenges.cloudflare.com` and put per-challenge tokens in path segments under the reserved `/cdn-cgi/` path, so without it a browser workload loops on the bot check of every Cloudflare-fronted site. The host is Cloudflare's own, so a value placed in that path reaches Cloudflare rather than a site the agent chose, and the same path on any other host stays subject to path entropy.
 
 ```yaml
 - host: docs.google.com
@@ -388,6 +388,20 @@ An entry asserts that on that exact route the opaque segment is a service-issued
 - host: drive.google.com
   path_prefix: /file/d/
   google_editor_id: true
+- host: graph.microsoft.com
+  path_prefix: /v1.0/drives/
+  graph_drive_id: true
+  graph_item_id: true
+- host: graph.microsoft.com
+  path_prefix: /beta/drives/
+  graph_drive_id: true
+  graph_item_id: true
+- host: graph.microsoft.com
+  path_prefix: /v1.0/me/drive/items/
+  graph_item_id: true
+- host: graph.microsoft.com
+  path_prefix: /beta/me/drive/items/
+  graph_item_id: true
 - host: challenges.cloudflare.com
   path_prefix: /cdn-cgi/challenge-platform/
 ```
@@ -396,7 +410,11 @@ Docs, Sheets and Slides use the segment after `/d/` for editor links and the seg
 
 Google describes Drive file IDs as opaque. Pipelock matches the route and one nonempty segment, without requiring a particular ID length or alphabet. Encoded path separators in the ID keep it subject to path entropy. A client that can choose the contents of the ID segment can still send those contents to the listed Google host. DLP and the other URL checks still apply.
 
-Only the listed HTTPS Google routes accept `google_editor_id: true`. Omitting it, setting it to `false`, or leaving it null keeps literal prefix behavior for that entry, including on a Google route. Your own entries are applied alongside the shipped routes. Set `path_entropy_exclusions: []` to disable the shipped routes.
+On the two Graph routes with `graph_drive_id: true`, the decoded segment immediately after `/drives/` must match `b!` followed by exactly 64 base64url characters, as in [Get drive, example 2](https://learn.microsoft.com/graph/api/drive-get?view=graph-rest-beta). The item rule on these routes requires a valid drive ID followed immediately by `/items/`. An entry with `graph_drive_id` must also set `graph_item_id`, so every entry for a drive route skips the same segments in any order.
+
+On all four [Graph item routes](https://learn.microsoft.com/graph/api/driveitem-get), `graph_item_id: true` skips only the ID immediately after `/items/` if it decodes once to `01` followed by exactly 32 uppercase base32 characters (`A-Z` or `2-7`). This conservative check covers an observed format. It cannot verify that Microsoft issued the ID. Relative paths after `:/`, folder names, filenames and query values still undergo their usual checks. The rule applies to all HTTP methods. DLP and SSRF checks still run on the original request.
+
+Each ID flag is valid only on its listed HTTPS routes. An entry with all ID flags omitted, false or null keeps literal prefix behavior. Your own entries are applied alongside the shipped routes. Set `path_entropy_exclusions: []` to disable the shipped routes.
 
 **Query entropy parameter exclusions** skip only the raw query-value entropy gate for one exact HTTPS endpoint and one exact parameter key. Subdomain entropy, path entropy, query-key entropy, adjacent parameters, DLP, SSRF, rate limits, and data budgets still apply. Use this first when a structured query language or endpoint contract creates a false positive in one parameter.
 
