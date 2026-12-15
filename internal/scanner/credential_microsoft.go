@@ -54,7 +54,9 @@ func (s *Scanner) MicrosoftRefreshAudience(ctx context.Context, body []byte, tar
 	}
 	var allows []CredentialAudienceAllow
 	for _, view := range views {
-		result := s.ScanTextForDLPQuiet(ctx, view)
+		// Decode every segment: a partial built-in match must not stop the
+		// walk before an operator or other rule sees an encoded segment.
+		result := s.scanTextForDLP(ctx, view, textDLPOptions{scanSecretLeak: true, fullDecode: true})
 		if result.Incomplete {
 			return -1, nil
 		}

@@ -7,6 +7,9 @@ import (
 	"context"
 	"encoding/base64"
 	"net/http"
+	"net/url"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -58,5 +61,61 @@ func TestMicrosoftRefreshAudience(t *testing.T) {
 	cancel()
 	if index, _ := sc.MicrosoftRefreshAudience(ctx, []byte(grant+token), root+"common"+suffix, http.MethodPost, form); index != -1 {
 		t.Error("canceled scan qualified")
+	}
+}
+
+// A partial built-in match must not hide anything else in the refresh value:
+// an operator rule seen only in a decoded segment, a known secret, or an
+// inspection limit each keep ordinary body scanning.
+func TestMicrosoftRefreshAudienceRefusesOtherFindings(t *testing.T) {
+	const target = "https://login.microsoftonline.com/common/oauth2/v2.0/token"
+	const form = "application/x-www-form-urlencoded"
+	token := "opaque-ghp_" + strings.Repeat("a", 40)
+	body := func(value string) []byte {
+		return []byte("grant_type=refresh_token&refresh_token=" + url.QueryEscape(value))
+	}
+	qualify := func(t *testing.T, sc *Scanner, value string) int {
+		t.Helper()
+		index, allows := sc.MicrosoftRefreshAudience(t.Context(), body(value), target, http.MethodPost, form)
+		if index != -1 && len(allows) == 0 {
+			t.Fatalf("qualified without an allowance: index=%d", index)
+		}
+		if index == -1 && len(allows) != 0 {
+			t.Fatalf("refused with allowances %v", allows)
+		}
+		return index
+	}
+
+	operator := config.Defaults()
+	operator.DLP.ScanEnv = false
+	operator.DLP.Patterns = append(operator.DLP.Patterns, config.DLPPattern{Name: "Operator fixture", Regex: "ZZ[A-Z]{8,}", Severity: config.SeverityHigh})
+	opSc := MustNew(operator)
+	t.Cleanup(opSc.Close)
+	if qualify(t, opSc, token) != 3 {
+		t.Fatal("operator rule scanner refused the plain partial match")
+	}
+	encoded := token + ":" + base64.StdEncoding.EncodeToString([]byte("ZZSECRETVALUE"))
+	if qualify(t, opSc, encoded) != -1 {
+		t.Error("operator rule in a decoded segment was hidden by the partial built-in match")
+	}
+
+	path := filepath.Join(t.TempDir(), "secrets")
+	known := "fixture-known-" + "R4nd0mV4lu3Q8z"
+	if err := os.WriteFile(path, []byte(known+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	secrets := config.Defaults()
+	secrets.DLP.ScanEnv = false
+	secrets.DLP.SecretsFile = path
+	secSc := MustNew(secrets)
+	t.Cleanup(secSc.Close)
+	if qualify(t, secSc, token+"."+known) != -1 {
+		t.Error("known secret in the refresh value qualified")
+	}
+
+	limit := MustNew(config.Defaults())
+	t.Cleanup(limit.Close)
+	if qualify(t, limit, token+decodeCandidateLimitText()) != -1 {
+		t.Error("inspection limit in the refresh value qualified")
 	}
 }
