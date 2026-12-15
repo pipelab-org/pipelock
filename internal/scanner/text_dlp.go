@@ -533,6 +533,16 @@ type textDLPOptions struct {
 	fullDecode bool
 }
 
+// cardCleanReusable reports whether an exact card view proved clean earlier in
+// the same stream event may skip its card pass. Typed card views carry
+// extractor-produced boundary controls (and may contain non-ASCII prose): a
+// rolling text and its fixed raw window share one such view, and the second
+// card pass is the same deterministic scan. Untyped views keep the original
+// ASCII stream-safe restriction.
+func cardCleanReusable(cardView string, typed bool) bool {
+	return typed || isASCIIStreamSafe(cardView)
+}
+
 // textDLPSinglePass lets the parity test run the two-pass scan on the same
 // input. Production never changes it.
 var textDLPSinglePass = true
@@ -952,8 +962,8 @@ func (s *Scanner) scanTextDLPViews(ctx context.Context, text, cardView string, o
 		opts.scanSecretLeak = false
 		skippedCardPass := false
 		if shared != nil && text != cardView && !s.hasDLPKeywords() && !opts.receiptCards &&
-			opts.protocolSuffix == "" && len(s.canaryTokens) == 0 && isPureASCII(cardView) {
-			if cardAssemB, ok := shared.checkCardClean(s, cardView, terminalInbound, opts.skipURLUserinfo); ok {
+			opts.protocolSuffix == "" && len(s.canaryTokens) == 0 && cardCleanReusable(cardView, opts.typedCardView) {
+			if cardAssemB, ok := shared.checkCardClean(s, cardView, terminalInbound, opts.skipURLUserinfo, opts.typedCardView); ok {
 				original = finishAssembled(original, originalDecodes)
 				terminalMemos = nil
 				if !original.Incomplete && !originalDecodes.incomplete && !originalDecodes.reassemblyIncomplete &&
@@ -964,8 +974,8 @@ func (s *Scanner) scanTextDLPViews(ctx context.Context, text, cardView string, o
 			}
 		}
 		if !skippedCardPass {
-			if arenaHeld && shared != nil && text != cardView {
-				shared.syncMatchingArenaHeld(s, "__card_view__", 4, cardView)
+			if arenaHeld && shared != nil && text != cardView && len(cardView) >= 2048 {
+				shared.syncMatchingArenaHeld(s, "__card_view__", 2, cardView)
 			}
 			cardDecodes := originalDecodes
 			if text != cardView || s.hasGenericCardPatterns() {
@@ -1113,8 +1123,8 @@ func (s *Scanner) scanTextDLPViews(ctx context.Context, text, cardView string, o
 			}
 		}
 		if len(original.Matches) == 0 && len(original.InformationalMatches) == 0 &&
-			allMemosClean && isPureASCII(cardView) {
-			shared.recordCardClean(s, cardView, terminalInbound, opts.skipURLUserinfo, allowance.used)
+			allMemosClean && cardCleanReusable(cardView, opts.typedCardView) {
+			shared.recordCardClean(s, cardView, terminalInbound, opts.skipURLUserinfo, opts.typedCardView, allowance.used)
 		}
 		if text != cardView {
 			allCard := true
@@ -1254,8 +1264,8 @@ func (s *Scanner) scanTextForDLPDetectorsInner(ctx context.Context, text string,
 	text = decodes.rememberGraphTransform(beforeRedaction, text, assembledPayloadRedactExamples)
 	decodes.reassemblyDerive(beforeRedaction, text)
 	cleaned := decodes.normalize(text)
-	if decodes != nil && decodes.cardText && decodes.arenaAllowed && decodes.shared != nil && cleaned != text {
-		decodes.shared.syncMatchingArenaHeld(s, "__card_norm__", 4, cleaned)
+	if decodes != nil && decodes.cardText && decodes.arenaAllowed && decodes.shared != nil && cleaned != text && len(cleaned) >= 2048 {
+		decodes.shared.syncMatchingArenaHeld(s, "__card_norm__", 2, cleaned)
 	}
 	positions = newMatchingView(cleaned, s.dlpMatchingLiterals)
 	if decodes != nil {

@@ -97,7 +97,7 @@ type physDecodedLane struct {
 	matchBase    int
 	matchEnd     int
 	matchState   *binaryMatchState
-	zeroCue      [2]laneAssembledZeroCue
+	zeroCue      [4]laneAssembledZeroCue
 }
 
 func (l *physDecodedLane) reset(physPhase int) {
@@ -105,7 +105,7 @@ func (l *physDecodedLane) reset(physPhase int) {
 	l.gen++
 	l.matchScanner = nil
 	l.matchState = nil
-	l.zeroCue = [2]laneAssembledZeroCue{}
+	l.zeroCue = [4]laneAssembledZeroCue{}
 	l.mu.Unlock()
 	l.data = l.data[:0]
 	l.digitBits = l.digitBits[:0]

@@ -300,10 +300,7 @@ type shortDecodedMatchKey struct {
 	receiptCards   bool
 }
 
-const (
-	maxShortDecodedMatchBytes  = 64
-	streamMaxDecodedMatchBytes = 2048
-)
+const maxShortDecodedMatchBytes = 64
 
 // decodedMatchCacheKey stores a decodedMatchKey without its candidate text.
 // The retained entry holds the SHA-256 digest and length of that text, so a
@@ -505,10 +502,10 @@ func WithSharedDecodes(ctx context.Context) (context.Context, func()) {
 }
 
 const (
-	streamSharedMaxKeyBytes   = 4096
+	streamSharedMaxKeyBytes   = 1024
 	streamSharedMaxRetained   = 2 << 20
 	streamSharedMaxViews      = 1024
-	streamSharedMaxShortMatch = 1024
+	streamSharedMaxShortMatch = 512
 )
 
 // WithStreamSharedDecodes returns a context whose text DLP scans share pure,
@@ -628,22 +625,26 @@ func (s *sharedDecodes) clearArenasLocked() {
 	s.binarySeedCleanCnt = 0
 }
 
+// cardCleanEntry proves one card view clean for the current event. Typed and
+// untyped card passes read boundary bytes differently, so typed is part of
+// the key.
 type cardCleanEntry struct {
 	scanner  *Scanner
 	cardView string
 	inbound  bool
 	skipUser bool
+	typed    bool
 	assemB   int
 }
 
-func (s *sharedDecodes) recordCardClean(sc *Scanner, cardView string, inbound, skipURLUserinfo bool, assemB int) {
+func (s *sharedDecodes) recordCardClean(sc *Scanner, cardView string, inbound, skipURLUserinfo, typed bool, assemB int) {
 	if s == nil || sc == nil || cardView == "" {
 		return
 	}
 	s.mu.Lock()
 	for i := range s.cardCleanCount {
 		e := &s.cardClean[i]
-		if e.scanner == sc && e.inbound == inbound && e.skipUser == skipURLUserinfo && e.cardView == cardView {
+		if e.scanner == sc && e.inbound == inbound && e.skipUser == skipURLUserinfo && e.typed == typed && e.cardView == cardView {
 			if assemB > e.assemB {
 				e.assemB = assemB
 			}
@@ -656,6 +657,7 @@ func (s *sharedDecodes) recordCardClean(sc *Scanner, cardView string, inbound, s
 		cardView: cardView,
 		inbound:  inbound,
 		skipUser: skipURLUserinfo,
+		typed:    typed,
 		assemB:   assemB,
 	}
 	s.cardCleanNext = (s.cardCleanNext + 1) % len(s.cardClean)
@@ -665,14 +667,14 @@ func (s *sharedDecodes) recordCardClean(sc *Scanner, cardView string, inbound, s
 	s.mu.Unlock()
 }
 
-func (s *sharedDecodes) checkCardClean(sc *Scanner, cardView string, inbound, skipURLUserinfo bool) (int, bool) {
+func (s *sharedDecodes) checkCardClean(sc *Scanner, cardView string, inbound, skipURLUserinfo, typed bool) (int, bool) {
 	if s == nil || sc == nil || cardView == "" {
 		return 0, false
 	}
 	s.mu.Lock()
 	for i := range s.cardCleanCount {
 		e := &s.cardClean[i]
-		if e.scanner == sc && e.inbound == inbound && e.skipUser == skipURLUserinfo && e.cardView == cardView {
+		if e.scanner == sc && e.inbound == inbound && e.skipUser == skipURLUserinfo && e.typed == typed && e.cardView == cardView {
 			assemB := e.assemB
 			s.mu.Unlock()
 			return assemB, true
@@ -1433,20 +1435,11 @@ func evaluateDecodeAfterBaseWithArena(key decodingMemoKey, base *decodedRun, are
 
 // A retained context may read the store while it is being recycled.
 // Check its scope under the same lock as the match lookup.
-func (s *sharedDecodes) shortMatch(key decodedMatchKey, origText string, receipt bool) (shortDecodedMatchKey, []TextDLPMatch, bool, bool, uint64, bool, func()) {
+func (s *sharedDecodes) shortMatch(key decodedMatchKey, receipt bool) (shortDecodedMatchKey, []TextDLPMatch, bool, bool, uint64, bool, func()) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	epoch, released, hook := s.epoch, s.released, s.beforePublish
-	if released || (!receipt && !s.streamScoped) {
-		return shortDecodedMatchKey{}, nil, false, false, epoch, released, hook
-	}
-	limit := maxShortDecodedMatchBytes
-	if s.streamScoped && !receipt {
-		if _, isLane := s.laneViews[origText]; !isLane {
-			limit = streamMaxDecodedMatchBytes
-		}
-	}
-	if len(key.text) > limit {
+	if len(key.text) > maxShortDecodedMatchBytes || released || (!receipt && !s.streamScoped) {
 		return shortDecodedMatchKey{}, nil, false, false, epoch, released, hook
 	}
 	sk := key.shortKey()
@@ -1481,7 +1474,7 @@ func (s *sharedDecodes) matchDecoded(key decodedMatchKey, memo *decodingMemo) []
 		key.text = normalized
 		key.normalizedCore = true
 	}
-	if sk, cached, ok, useShort, epoch, released, beforePublish := s.shortMatch(key, origText, isReceipt); useShort {
+	if sk, cached, ok, useShort, epoch, released, beforePublish := s.shortMatch(key, isReceipt); useShort {
 		if ok {
 			if isReceipt {
 				if normalized == "" {
