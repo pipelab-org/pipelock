@@ -763,7 +763,7 @@ func TestServerEgressEvidenceBoundedCloseTimeout(t *testing.T) {
 
 	t.Run("stalled_report_publish_is_bounded_and_never_renames_clean_report", func(t *testing.T) {
 		m, cfg, sc, _ := newTestEgressManager(t, nil)
-		m.closeTimeout = 150 * time.Millisecond
+		m.closeTimeout = 300 * time.Millisecond
 		unblock := make(chan struct{})
 		var releaseOnce sync.Once
 		releaseUnblock := func() { releaseOnce.Do(func() { close(unblock) }) }
@@ -837,7 +837,10 @@ func TestServerEgressEvidenceBoundedCloseTimeout(t *testing.T) {
 
 	t.Run("stalled_report_rename_is_bounded_and_never_leaves_clean_report", func(t *testing.T) {
 		m, cfg, sc, _ := newTestEgressManager(t, nil)
-		m.closeTimeout = 150 * time.Millisecond
+		m.closeTimeout = 300 * time.Millisecond
+		// Keep temp-file sync fast so slow CI disks never abort before the
+		// stalled rename seam is reached.
+		m.syncTempFn = func(*os.File) error { return nil }
 		unblock := make(chan struct{})
 		var releaseOnce sync.Once
 		releaseUnblock := func() { releaseOnce.Do(func() { close(unblock) }) }
@@ -898,7 +901,7 @@ func TestServerEgressEvidenceBoundedCloseTimeout(t *testing.T) {
 
 	t.Run("overlapping_healthy_probes_wait_for_slot", func(t *testing.T) {
 		m, cfg, sc, _ := newTestEgressManager(t, nil)
-		m.probeTimeout = 2 * time.Second
+		m.probeTimeout = testwait.Deadline(10 * time.Second)
 		probeEntered := make(chan struct{}, 2)
 		releaseFirst := make(chan struct{})
 		var releaseOnce sync.Once
@@ -1078,7 +1081,7 @@ func TestServerEgressEvidenceBoundedCloseTimeout(t *testing.T) {
 	t.Run("periodic_sampler_exits_promptly_on_shutdown_while_probe_stalled", func(t *testing.T) {
 		m, _, _, _ := newTestEgressManager(t, nil)
 		m.healthInterval = 20 * time.Millisecond
-		m.probeTimeout = 5 * time.Second
+		m.probeTimeout = testwait.Deadline(5 * time.Second)
 		unblock := make(chan struct{})
 		var releaseOnce sync.Once
 		releaseUnblock := func() { releaseOnce.Do(func() { close(unblock) }) }

@@ -30,6 +30,7 @@ import (
 const (
 	AudienceRuleGitHubAttestationBundleSAS = "github_attestation_bundle_sas"
 	AudienceRuleGitHubActionsResultsSAS    = "github_actions_results_sas"
+	AudienceRuleSignInBearer               = "provider_signin_bearer"
 )
 
 // BuiltInQualifiedAudienceHostMatches reports whether host is one of
@@ -40,6 +41,13 @@ func BuiltInQualifiedAudienceHostMatches(rule, host string) bool {
 		return destination.MatchesDomainList(host, githubAttestationBundleHosts)
 	case AudienceRuleGitHubActionsResultsSAS:
 		return destination.MatchesDomainList(host, githubActionsResultsHosts)
+	case AudienceRuleSignInBearer:
+		for _, route := range signInBearerRoutes {
+			if host == route.host {
+				return true
+			}
+		}
+		return false
 	default:
 		return false
 	}
@@ -246,9 +254,12 @@ func filterCredentialAudienceAt(candidates []credentialAudienceCandidate, target
 		if !restAllowed && !gitTransportAllowed(candidate, host, target, surface) &&
 			!releaseGrantSASCandidateAllowed(candidate, host, target, surface, now) &&
 			!registryBasicAllowed(candidate, host, target, surface) &&
-			!registryBearerAllowed(candidate, host, target, surface) &&
-			!signInBearerAllowed(candidate, host, target, surface) {
-			qualifiedRule = githubBlobSASCandidateRule(candidate, host, target, surface, now)
+			!registryBearerAllowed(candidate, host, target, surface) {
+			if signInBearerAllowed(candidate, host, target, surface) {
+				qualifiedRule = AudienceRuleSignInBearer
+			} else {
+				qualifiedRule = githubBlobSASCandidateRule(candidate, host, target, surface, now)
+			}
 			if qualifiedRule == "" {
 				continue
 			}
