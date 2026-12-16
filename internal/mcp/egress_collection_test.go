@@ -11,6 +11,7 @@ import (
 	"net/http/httptest"
 	"testing"
 
+	"github.com/luckyPipewrench/pipelock/internal/blockreason"
 	"github.com/luckyPipewrench/pipelock/internal/config"
 	"github.com/luckyPipewrench/pipelock/internal/egressobserve"
 	"github.com/luckyPipewrench/pipelock/internal/metrics"
@@ -218,5 +219,67 @@ func TestMCPEgressInspectionLimits(t *testing.T) {
 				t.Errorf("A2A observation = %v, want %v", got, tc.want)
 			}
 		}
+	}
+}
+
+func TestMCPEgressParameterResponse(t *testing.T) {
+	t.Parallel()
+	sc := auditTestScanner(t, func(cfg *config.Config) {
+		cfg.ResponseScanning.Patterns = []config.ResponseScanPattern{{Name: "sample", Regex: "RESPONSE_MARKER"}}
+	})
+	for _, tc := range []struct {
+		value  string
+		reason blockreason.Reason
+	}{
+		{"RESPONSE_MARKER", blockreason.PromptInjection},
+		{"ordinary", blockreason.ParseError},
+	} {
+		t.Run(tc.value, func(t *testing.T) {
+			m := metrics.New()
+			ctx := t.Context()
+			if tc.reason == blockreason.ParseError {
+				// Expire after header DLP, at the decoded parameter response scan.
+				live := countA2AContextChecks(func(c context.Context) { sc.ScanTextForDLP(c, tc.value) })
+				ctx = &expiringA2AContext{Context: ctx, live: live}
+			}
+			h := http.Header{"Mcp-Param-Region": {tc.value}}
+			got := scanMCPListenerHeadersForTarget(withEgressMetrics(ctx, m), h, sc, nil, "")
+			if got == nil || got.reason != tc.reason {
+				t.Fatalf("header result = %+v, want %v", got, tc.reason)
+			}
+			assertMCPCollection(t, m, 1, 0, 1)
+		})
+	}
+}
+
+func TestMCPEgressPartialInput(t *testing.T) {
+	t.Parallel()
+	sc := auditTestScanner(t, func(cfg *config.Config) {
+		cfg.DLP.Patterns = []config.DLPPattern{{Name: "sample", Regex: "MCP_SAMPLE_TEXT", Severity: config.SeverityMedium}}
+	})
+	const request = `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"echo","arguments":{"text":"MCP_SAMPLE_TEXT"}}}`
+	for _, tc := range []struct{ name, message string }{
+		{"request", request},
+		{"batch", "[" + request + "]"},
+		{"response", `{"jsonrpc":"2.0","id":1,"result":"MCP_SAMPLE_TEXT"}`},
+		{"raw", `{"sample":"MCP_SAMPLE_TEXT"}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			scan := func(ctx context.Context) InputVerdict {
+				return ScanRequest(ctx, []byte(tc.message), sc, config.ActionWarn, config.ActionForward)
+			}
+			calls := countA2AContextChecks(func(ctx context.Context) {
+				if got := scan(ctx); len(got.Matches) == 0 || got.Error != "" {
+					t.Fatalf("expected a completed sample match, got %+v", got)
+				}
+			})
+			v := scan(&expiringA2AContext{Context: t.Context(), live: calls - 1})
+			if v.Error == "" || v.Action != config.ActionBlock || v.Clean || len(v.Matches) != 0 {
+				t.Fatalf("expected unchanged incomplete verdict, got %+v", v)
+			}
+			if got := mcpInputObservation(v, true); got != metrics.EgressFindingIncomplete {
+				t.Fatalf("partial observation = %v", got)
+			}
+		})
 	}
 }

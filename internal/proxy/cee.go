@@ -982,7 +982,7 @@ func ceeAdmit(ctx context.Context, opts ceeAdmitOptions) ceeResult {
 		}
 		appendResult, bodyMatches := fb.AppendAndScanOwnedBatch(ctx, identity, bodyAppends, sc)
 		batchCheck.Finish(egressobserve.Fragments(appendResult, bodyMatches, len(bodyAppends), ctx.Err() != nil || sc == nil))
-		if appendResult != (scanner.FragmentAppendResult{}) {
+		if appendResult.Refused() {
 			return *ceeFragmentEvaluate(ctx, appendResult, nil, sctx)
 		}
 		for _, matches := range bodyMatches {

@@ -4,12 +4,14 @@
 package proxy
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"net/http"
 	"net/http/httptest"
 	"testing"
+	"time"
 
 	"github.com/gobwas/ws"
 	"github.com/gobwas/ws/wsutil"
@@ -21,10 +23,11 @@ import (
 )
 
 type egressCheckCounts struct {
-	Started    int `json:"checks_started"`
-	Finished   int `json:"checks_finished"`
-	Findings   int `json:"findings"`
-	Incomplete int `json:"incomplete"`
+	Status     string `json:"status"`
+	Started    int    `json:"checks_started"`
+	Finished   int    `json:"checks_finished"`
+	Findings   int    `json:"findings"`
+	Incomplete int    `json:"incomplete"`
 }
 
 func egressCheckSnapshot(t *testing.T, m *metrics.Metrics) egressCheckCounts {
@@ -128,5 +131,55 @@ func TestEgressWebSocketRelay(t *testing.T) {
 	after := egressCheckSnapshot(t, p.metrics)
 	if after.Finished <= before.Finished || after.Findings != 1 {
 		t.Fatalf("unexpected frame counts %+v", after)
+	}
+}
+
+func TestEgressWebSocketInvalidGatewayFrame(t *testing.T) {
+	cfg := testScannerConfig()
+	cfg.DLP.ScanEnv = false
+	cfg.RequestBodyScanning.Enabled = false
+	sc := scanner.MustNew(cfg)
+	t.Cleanup(sc.Close)
+	for _, path := range []string{"text", "relay"} {
+		t.Run(path, func(t *testing.T) {
+			p := newTestProxyWithConfig(t, cfg)
+			source := &cancelPayloadConn{cancel: func() {}}
+			sink := &cancelPayloadConn{}
+			r := &wsRelay{
+				proxy: p, cfg: cfg, scanner: sc, clientConn: source, upstreamConn: sink,
+				maxMsg: 1024, scanText: true, targetURL: "wss://gateway.discord.gg/",
+			}
+			log := audit.NewNop()
+			if r.scanClientText(t.Context(), log, []byte(`{"op":1,"d":null}`)) {
+				t.Fatal("heartbeat refused")
+			}
+			if got := egressCheckSnapshot(t, p.metrics); got != (egressCheckCounts{Started: 1, Finished: 1, Status: "checked_no_findings"}) {
+				t.Fatalf("heartbeat collection %+v", got)
+			}
+			msg := []byte("[]")
+			if path == "text" {
+				if !r.scanClientText(t.Context(), log, msg) {
+					t.Fatal("invalid frame accepted")
+				}
+			} else {
+				var wire bytes.Buffer
+				if err := ws.WriteFrame(&wire, ws.MaskFrameInPlace(ws.NewTextFrame(msg))); err != nil {
+					t.Fatal(err)
+				}
+				source.reader = bytes.NewReader(wire.Bytes())
+				n, _, _, blocked := r.clientToUpstream(t.Context(), func() {}, time.Second)
+				if !blocked || n != 0 || r.panicked.Load() {
+					t.Fatalf("invalid frame: blocked=%v bytes=%d writes=%d panic=%v", blocked, n, sink.writes, r.panicked.Load())
+				}
+				frame, err := ws.ReadFrame(&sink.written)
+				if err != nil || frame.Header.OpCode != ws.OpClose || sink.written.Len() != 0 {
+					t.Fatalf("expected only a close frame upstream, got %+v, err=%v", frame.Header, err)
+				}
+			}
+			want := egressCheckCounts{Started: 2, Finished: 2, Incomplete: 1, Status: "unverified"}
+			if got := egressCheckSnapshot(t, p.metrics); got != want {
+				t.Fatalf("collection %+v, want %+v", got, want)
+			}
+		})
 	}
 }

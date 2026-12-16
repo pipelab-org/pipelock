@@ -10,6 +10,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/luckyPipewrench/pipelock/internal/addressprotect"
 	"github.com/luckyPipewrench/pipelock/internal/audit"
 	"github.com/luckyPipewrench/pipelock/internal/config"
 	"github.com/luckyPipewrench/pipelock/internal/metrics"
@@ -123,5 +124,28 @@ func TestEgressHTTPAndWebSocketExemption(t *testing.T) {
 	blocked, _, _, _, _, err := p.dlpScanWSHeaders(t.Context(), h, sc, cfg, sigV4HeaderAWSTarget, audit.LogContext{})
 	if c := egressCheckSnapshot(t, m); blocked || err != nil || c.Findings != 2 || c.Incomplete != 0 {
 		t.Errorf("WebSocket exempt observation %+v", c)
+	}
+}
+
+func TestEgressHTTPBodyPolicyScope(t *testing.T) {
+	for _, r := range []BodyScanResult{
+		{InjectionMatches: []scanner.ResponseMatch{{}}},
+		{AddressFindings: []addressprotect.Finding{{}}},
+		{EntropyFinding: &ContentEntropyFinding{}},
+	} {
+		if got := egressBodyResult(r); got != metrics.EgressClean {
+			t.Errorf("completed non-secret check = %v", got)
+		}
+		r.ScanError = "incomplete"
+		if got := egressBodyResult(r); got != metrics.EgressUnverified {
+			t.Errorf("incomplete check = %v", got)
+		}
+		r.DLPMatches = []scanner.TextDLPMatch{{PatternName: "sample"}}
+		if got := egressBodyResult(r); got != metrics.EgressFindingIncomplete {
+			t.Errorf("partial secret finding = %v", got)
+		}
+	}
+	if got := egressBodyResult(BodyScanResult{}); got != metrics.EgressUnverified {
+		t.Errorf("unexplained result = %v", got)
 	}
 }

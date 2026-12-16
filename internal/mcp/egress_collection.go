@@ -55,7 +55,7 @@ func mcpInputObservation(v InputVerdict, enabled bool) metrics.EgressResult {
 	}
 	finding, limited := mcpEgressMatches(v.Matches)
 	unexplained := !v.Clean && !finding && len(v.Inject) == 0 && len(v.AddressFindings) == 0 && len(v.URLFindings) == 0
-	return egressobserve.Result(finding, incomplete || limited || unexplained)
+	return egressobserve.Result(finding || v.partialDLP, incomplete || limited || unexplained)
 }
 
 func (r *A2AScanResult) observeAllowedURL(u scanner.Result) {

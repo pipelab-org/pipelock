@@ -14,8 +14,10 @@ import (
 func egressBodyResult(r BodyScanResult) metrics.EgressResult {
 	found, incomplete := egressobserve.Matches(r.DLPMatches)
 	found = found || r.observed.found || r.RedactedDLPOnly || (r.RedactionReport != nil && r.RedactionReport.TotalRedactions > 0)
+	// A completed body scan can also report an unrelated policy decision.
+	other := len(r.InjectionMatches) != 0 || len(r.AddressFindings) != 0 || r.EntropyFinding != nil
 	incomplete = incomplete || r.observed.incomplete || r.ScanError != "" || r.FileInspectionIncomplete != "" || r.FileInspectionBlock ||
-		r.UnscannedEncoding || r.RedactionBlockReason != "" || r.CredentialAudienceReceiptErr != nil || (!r.Clean && !found)
+		r.UnscannedEncoding || r.RedactionBlockReason != "" || r.CredentialAudienceReceiptErr != nil || (!r.Clean && !found && !other)
 	return egressobserve.Result(found, incomplete)
 }
 

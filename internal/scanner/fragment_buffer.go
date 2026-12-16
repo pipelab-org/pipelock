@@ -142,6 +142,14 @@ type FragmentAppendResult struct {
 	// both manufactures a match from unrelated data and lets one client pad
 	// another's stream, so the caller must treat the request as uninspected.
 	OwnerMismatch bool
+	// Informational reports a joined scan observation without adding a
+	// warning to the matches used for enforcement.
+	Informational bool
+}
+
+// Refused reports an admission error independently of scan observations.
+func (r FragmentAppendResult) Refused() bool {
+	return r.CapacityExceeded || r.PathDepthExceeded || r.OwnerMismatch
 }
 
 // FragmentBuffer accumulates outbound payloads per session in rolling buffers.
@@ -279,7 +287,8 @@ func (fb *FragmentBuffer) AppendAndScanOwnedInGroup(ctx context.Context, owner i
 	fb.maybeCleanupLocked(time.Now())
 	result := fb.appendWithSnapshotLocked(owner.Key(), group.Key(), streamKey.Key(), FragmentPiece{Data: payload}, nil, &snapshot)
 	fb.mu.Unlock()
-	return result, fb.scanBatchWithCleanMemo(ctx, sc, snapshot, fragmentStreamKindData+streamKey.Key())
+	matches := fb.scanBatchObserved(ctx, sc, snapshot, fragmentStreamKindData+streamKey.Key(), &result)
+	return result, matches
 }
 
 // FragmentPiece is one leaf inside a stream. Continuity is the identity that
@@ -342,7 +351,7 @@ func (fb *FragmentBuffer) AppendAndScanOwnedBatch(ctx context.Context, owner ide
 		} else {
 			result = fb.appendSnapshotLocked(owner.Key(), item.Group.Key(), item.Stream.Key(), FragmentPiece{Data: item.Payload}, item.SourceRequestID, &snapshots[i])
 		}
-		if result != (FragmentAppendResult{}) {
+		if result.Refused() {
 			break
 		}
 		appended++
@@ -351,14 +360,14 @@ func (fb *FragmentBuffer) AppendAndScanOwnedBatch(ctx context.Context, owner ide
 		fb.retainStreamLocked(owner.Key(), item.Stream.Key())
 	}
 	fb.mu.Unlock()
-	if result != (FragmentAppendResult{}) {
+	if result.Refused() {
 		return result, nil
 	}
 	matches := make([][]DLPMatch, len(snapshots))
 	for i, item := range appends {
-		matches[i] = fb.scanBatchWithCleanMemo(ctx, sc, snapshots[i], fragmentStreamKindData+item.Stream.Key())
+		matches[i] = fb.scanBatchObserved(ctx, sc, snapshots[i], fragmentStreamKindData+item.Stream.Key(), &result)
 	}
-	return FragmentAppendResult{}, matches
+	return result, matches
 }
 
 // appendLocked performs the buffer append. Must be called with fb.mu held and
@@ -370,7 +379,7 @@ func (fb *FragmentBuffer) appendLocked(owner, group, streamKey string, payload [
 
 func (fb *FragmentBuffer) appendWithSnapshotLocked(owner, group, streamKey string, piece FragmentPiece, sourceRequestID []byte, snapshot *[]fragment) FragmentAppendResult {
 	result := fb.appendSnapshotLocked(owner, group, streamKey, piece, sourceRequestID, snapshot)
-	if result == (FragmentAppendResult{}) {
+	if !result.Refused() {
 		fb.retainStreamLocked(owner, streamKey)
 	}
 	return result
@@ -381,7 +390,7 @@ func (fb *FragmentBuffer) appendPiecesSnapshotLocked(owner, group, streamKey str
 	var result FragmentAppendResult
 	for _, piece := range merged {
 		result = fb.appendSnapshotLocked(owner, group, streamKey, piece, sourceRequestID, nil)
-		if result != (FragmentAppendResult{}) {
+		if result.Refused() {
 			return result
 		}
 	}
@@ -713,7 +722,7 @@ func (fb *FragmentBuffer) AppendAndScanPathSegmentsOwned(ctx context.Context, ow
 	result := fb.appendPathSegmentsWithSnapshot(owner, streamKey, segments, &snapshots, &snapshotKeys)
 	var matches []DLPMatch
 	for i, fragments := range snapshots {
-		matches = append(matches, fb.scanBatchWithCleanMemo(ctx, sc, fragments, snapshotKeys[i])...)
+		matches = append(matches, fb.scanBatchObserved(ctx, sc, fragments, snapshotKeys[i], &result)...)
 	}
 	return result, matches
 }
@@ -898,6 +907,10 @@ func scanOneFragmentContinuity(ctx context.Context, sc *Scanner, fragments []fra
 }
 
 func scanOneFragmentContinuityMemo(ctx context.Context, sc *Scanner, fragments []fragment, memo *fragmentCleanMemo, stream string) []DLPMatch {
+	return (fragmentScanView{memo: memo, stream: stream}).scanContinuity(ctx, sc, fragments)
+}
+
+func (view fragmentScanView) scanContinuity(ctx context.Context, sc *Scanner, fragments []fragment) []DLPMatch {
 	if len(fragments) < minFragmentsForMatch {
 		return nil
 	}
@@ -920,19 +933,20 @@ func scanOneFragmentContinuityMemo(ctx context.Context, sc *Scanner, fragments [
 		decoded[i].data = []byte(next)
 	}
 	if decoded == nil {
-		return scanOneFragmentContinuityView(ctx, sc, fragments, memo, stream, false)
+		return view.scanView(ctx, sc, fragments)
 	}
 	if sharedDecodesFrom(ctx) == nil {
 		var release func()
 		ctx, release = WithSharedDecodes(ctx)
 		defer release()
 	}
-	matches := scanOneFragmentContinuityView(ctx, sc, fragments, memo, stream, false)
+	matches := view.scanView(ctx, sc, fragments)
 	byPattern := make(map[string][]DLPMatch, len(matches))
 	for _, match := range matches {
 		byPattern[match.PatternName] = append(byPattern[match.PatternName], match)
 	}
-	for _, match := range scanOneFragmentContinuityView(ctx, sc, decoded, memo, stream, true) {
+	view.tagView = true
+	for _, match := range view.scanView(ctx, sc, decoded) {
 		if slices.ContainsFunc(byPattern[match.PatternName], func(prior DLPMatch) bool {
 			return prior.Matched == match.Matched && prior.Warn == match.Warn && slices.EqualFunc(prior.Contributors, match.Contributors, bytes.Equal)
 		}) {
@@ -946,6 +960,7 @@ func scanOneFragmentContinuityMemo(ctx context.Context, sc *Scanner, fragments [
 }
 
 type fragmentScanView struct {
+	result         *FragmentAppendResult
 	memo           *fragmentCleanMemo
 	stream         string
 	tagView, cards bool
@@ -998,12 +1013,13 @@ func splitFragmentViewResult(combined TextDLPResult, cards bool) TextDLPResult {
 	return out
 }
 
-func scanOneFragmentContinuityView(ctx context.Context, sc *Scanner, fragments []fragment, memo *fragmentCleanMemo, stream string, tagView bool) []DLPMatch {
+func (nonCardView fragmentScanView) scanView(ctx context.Context, sc *Scanner, fragments []fragment) []DLPMatch {
 	if len(fragments) < minFragmentsForMatch {
 		return nil
 	}
-	nonCardView := fragmentScanView{memo: memo, stream: stream, tagView: tagView}
-	cardView := fragmentScanView{memo: memo, stream: stream, tagView: tagView, cards: true}
+	memo, stream, tagView := nonCardView.memo, nonCardView.stream, nonCardView.tagView
+	cardView := nonCardView
+	cardView.cards = true
 
 	text, ok := joinNormalizedFragments(fragments, normalizeFragmentForDLP)
 	if !sc.hasGenericCardPatterns() {
@@ -1104,6 +1120,9 @@ func scanFragmentViewPrepared(ctx context.Context, sc *Scanner, fragments []frag
 			return nil
 		}
 		result = scan(text, false)
+	}
+	if view.result != nil && len(result.InformationalMatches) > 0 {
+		view.result.Informational = true
 	}
 	if result.Clean && len(result.Matches) == 0 && len(result.InformationalMatches) == 0 && !seenWarning {
 		if memo != nil {
@@ -1833,6 +1852,10 @@ func (m *fragmentCleanMemo) store(key fragmentCleanKey, text string) {
 }
 
 func (fb *FragmentBuffer) scanBatchWithCleanMemo(ctx context.Context, sc *Scanner, fragments []fragment, stream string) []DLPMatch {
+	return fb.scanBatchObserved(ctx, sc, fragments, stream, nil)
+}
+
+func (fb *FragmentBuffer) scanBatchObserved(ctx context.Context, sc *Scanner, fragments []fragment, stream string, result *FragmentAppendResult) []DLPMatch {
 	fb.mu.Lock()
 	limit := 4 * fb.maxBytes
 	fb.mu.Unlock()
@@ -1844,8 +1867,9 @@ func (fb *FragmentBuffer) scanBatchWithCleanMemo(ctx context.Context, sc *Scanne
 	}
 	fb.cleanMemo.mu.Unlock()
 	var matches []DLPMatch
+	view := fragmentScanView{memo: &fb.cleanMemo, stream: stream, result: result}
 	for _, group := range fragmentContinuityGroups(fragments) {
-		matches = append(matches, scanOneFragmentContinuityMemo(ctx, sc, group, &fb.cleanMemo, stream)...)
+		matches = append(matches, view.scanContinuity(ctx, sc, group)...)
 	}
 	return matches
 }

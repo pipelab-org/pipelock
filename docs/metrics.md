@@ -493,7 +493,8 @@ A single request can trigger several counters. Within one body and redaction cla
 In `/stats`, read `egress_collection.status` before interpreting a zero. The
 scope is `local_checks` on this process. One request can start several checks.
 A check contributes at most one finding, even if it reports several matches.
-A finding can include an allowed exemption. It does not imply a block.
+Findings count secret detections, including allowed exemptions. Other policy
+alerts do not count as secret detections. A finding does not imply a block.
 
 | Status | Meaning |
 |---|---|

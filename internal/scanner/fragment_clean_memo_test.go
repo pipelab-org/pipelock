@@ -244,3 +244,43 @@ func TestFragmentCleanMemoIdentityCostAndShrinkingBudget(t *testing.T) {
 		t.Fatal("shrinking budget retained entries")
 	}
 }
+
+func TestFragmentInformationalObservation(t *testing.T) {
+	cfg := config.Defaults()
+	cfg.Internal = nil
+	cfg.DLP.ScanEnv = false
+	cfg.DLP.Patterns = append(cfg.DLP.Patterns, config.DLPPattern{Name: "joined sample", Regex: "SAMPLE_JOINED", Action: config.ActionWarn, Severity: config.SeverityHigh})
+	sc := MustNew(cfg)
+	t.Cleanup(sc.Close)
+	owner := testCEEIdentity("sample-owner")
+	stream := owner.Stream("sample-stream")
+	for _, mode := range []string{"batch", "group", "path"} {
+		t.Run(mode, func(t *testing.T) {
+			fb := NewFragmentBuffer(65536, 10, 300)
+			t.Cleanup(fb.Close)
+			for i, piece := range [][]byte{[]byte("SAMPLE_"), []byte("JOINED")} {
+				var result FragmentAppendResult
+				var matches []DLPMatch
+				switch mode {
+				case "batch":
+					var streams [][]DLPMatch
+					result, streams = fb.AppendAndScanOwnedBatch(t.Context(), owner, []FragmentAppend{
+						{Group: stream, Stream: stream, Payload: piece},
+						{Group: stream, Stream: owner.Stream("other"), Payload: []byte("other")},
+					}, sc)
+					if len(streams) != 2 || len(streams[1]) != 0 {
+						t.Fatal("unexpected batch matches")
+					}
+					matches = streams[0]
+				case "group":
+					result, matches = fb.AppendAndScanOwnedInGroup(t.Context(), owner, stream, stream, piece, sc)
+				case "path":
+					result, matches = fb.AppendAndScanPathSegmentsOwned(t.Context(), owner, stream, [][]byte{piece}, sc)
+				}
+				if result.Refused() || result.Informational != (i == 1) || len(matches) != 0 {
+					t.Fatalf("piece %d result=%+v enforcement matches=%d", i, result, len(matches))
+				}
+			}
+		})
+	}
+}

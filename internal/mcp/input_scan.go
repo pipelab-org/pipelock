@@ -386,6 +386,14 @@ func ScanRequest(ctx context.Context, line []byte, sc *scanner.Scanner, action, 
 	return scanRequestForAgent(ctx, line, sc, action, onParseError, "")
 }
 
+func incompleteInputVerdict(id json.RawMessage, method, reason string, dlp scanner.TextDLPResult) InputVerdict {
+	found, _ := mcpEgressMatches(dlp.Findings())
+	return InputVerdict{
+		ID: id, Method: method, Action: config.ActionBlock,
+		Error: "response scan incomplete: " + reason, partialDLP: found,
+	}
+}
+
 func scanRequestForAgent(ctx context.Context, line []byte, sc *scanner.Scanner, action, onParseError, agentID string) InputVerdict {
 	// Detect batch request (JSON array).
 	trimmed := bytes.TrimSpace(line)
@@ -509,10 +517,10 @@ func scanRequestForAgent(ctx context.Context, line []byte, sc *scanner.Scanner, 
 		}
 
 		if err := dlpResult.Err(); err != nil {
-			return InputVerdict{ID: rpc.ID, Method: rpc.Method, Action: config.ActionBlock, Error: "response scan incomplete: " + err.Error()}
+			return incompleteInputVerdict(rpc.ID, rpc.Method, err.Error(), dlpResult)
 		}
 		if injResult.Failed() {
-			return InputVerdict{ID: rpc.ID, Method: rpc.Method, Clean: false, Action: config.ActionBlock, Error: "response scan incomplete: " + injResult.ScanError}
+			return incompleteInputVerdict(rpc.ID, rpc.Method, injResult.ScanError, dlpResult)
 		}
 
 		// Address poisoning detection. Empty agentID means global allowlist only.
@@ -632,10 +640,10 @@ func scanRequestForAgent(ctx context.Context, line []byte, sc *scanner.Scanner, 
 	}
 
 	if err := dlpResult.Err(); err != nil {
-		return InputVerdict{ID: rpc.ID, Method: rpc.Method, Action: config.ActionBlock, Error: "response scan incomplete: " + err.Error()}
+		return incompleteInputVerdict(rpc.ID, rpc.Method, err.Error(), dlpResult)
 	}
 	if injResult.Failed() {
-		return InputVerdict{ID: rpc.ID, Method: rpc.Method, Clean: false, Action: config.ActionBlock, Error: "response scan incomplete: " + injResult.ScanError}
+		return incompleteInputVerdict(rpc.ID, rpc.Method, injResult.ScanError, dlpResult)
 	}
 
 	var dlpMatches []scanner.TextDLPMatch
@@ -750,10 +758,10 @@ func scanRawBeforeForward(ctx context.Context, raw []byte, sc *scanner.Scanner, 
 	}
 
 	if err := dlpResult.Err(); err != nil {
-		return InputVerdict{ID: recoveredID, Action: config.ActionBlock, Error: "response scan incomplete: " + err.Error()}
+		return incompleteInputVerdict(recoveredID, "", err.Error(), dlpResult)
 	}
 	if injResult.Failed() {
-		return InputVerdict{ID: recoveredID, Clean: false, Action: config.ActionBlock, Error: "response scan incomplete: " + injResult.ScanError}
+		return incompleteInputVerdict(recoveredID, "", injResult.ScanError, dlpResult)
 	}
 
 	var dlpMatches []scanner.TextDLPMatch
@@ -810,7 +818,7 @@ func scanRequestBatch(ctx context.Context, line []byte, sc *scanner.Scanner, act
 	var allURL []scanner.Result
 	var allAddr []addressprotect.Finding
 	var firstID json.RawMessage
-	var hasError bool
+	var hasError, partialDLP bool
 	var firstError string
 	var batchAction string // track strictest action across batch elements
 
@@ -833,6 +841,7 @@ func scanRequestBatch(ctx context.Context, line []byte, sc *scanner.Scanner, act
 		}
 		if v.Error != "" {
 			hasError = true
+			partialDLP = partialDLP || v.partialDLP
 			if firstError == "" {
 				firstError = v.Error
 			}
@@ -851,7 +860,7 @@ func scanRequestBatch(ctx context.Context, line []byte, sc *scanner.Scanner, act
 			if firstError == uninspectableJSONDepthReason {
 				errText = uninspectableJSONDepthReason
 			}
-			return InputVerdict{ID: firstID, Clean: false, Action: batchAction, Error: errText}
+			return InputVerdict{ID: firstID, Clean: false, Action: batchAction, Error: errText, partialDLP: partialDLP}
 		}
 		return InputVerdict{ID: firstID, Clean: true, Assessment: assessment}
 	}
@@ -859,7 +868,7 @@ func scanRequestBatch(ctx context.Context, line []byte, sc *scanner.Scanner, act
 		batchAction = action
 	}
 	v := InputVerdict{
-		ID: firstID, Clean: false, Action: batchAction,
+		ID: firstID, Clean: false, Action: batchAction, partialDLP: partialDLP,
 		Matches: allDLP, Inject: allInj, URLFindings: allURL, AddressFindings: allAddr,
 	}
 	if hasError {

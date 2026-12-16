@@ -167,6 +167,9 @@ const ceeStdioKey = "_default|stdio"
 
 // InputVerdict describes the outcome of scanning a single MCP request.
 type InputVerdict struct {
+	// partialDLP records a known finding on an incomplete scan for local
+	// diagnostics only. Keep it out of match handling and the wire verdict.
+	partialDLP bool
 	// Assessment is runtime recovery evidence, separate from delivery.
 	Assessment      scanner.InjectionAssessment `json:"-"`
 	ID              json.RawMessage             `json:"id"`

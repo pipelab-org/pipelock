@@ -94,3 +94,23 @@ func TestFragments(t *testing.T) {
 		t.Fatal("missing stream incorrectly verified")
 	}
 }
+
+func TestFragmentsAdmission(t *testing.T) {
+	for _, refused := range []scanner.FragmentAppendResult{
+		{CapacityExceeded: true}, {PathDepthExceeded: true}, {OwnerMismatch: true},
+	} {
+		if got := Fragments(refused, [][]scanner.DLPMatch{nil}, 1, false); got != metrics.EgressUnverified {
+			t.Fatalf("refused %+v = %v", refused, got)
+		}
+		if got := Fragments(refused, [][]scanner.DLPMatch{{{PatternName: "sample"}}}, 1, false); got != metrics.EgressFindingIncomplete {
+			t.Fatalf("refused %+v with finding = %v", refused, got)
+		}
+	}
+	info := scanner.FragmentAppendResult{Informational: true}
+	if got := Fragments(info, [][]scanner.DLPMatch{nil}, 1, false); got != metrics.EgressFinding {
+		t.Fatalf("informational = %v", got)
+	}
+	if got := Fragments(info, [][]scanner.DLPMatch{nil}, 1, true); got != metrics.EgressFindingIncomplete {
+		t.Fatalf("interrupted informational = %v", got)
+	}
+}
