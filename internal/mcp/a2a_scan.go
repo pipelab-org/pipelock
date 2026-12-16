@@ -1419,7 +1419,7 @@ func ScanA2AStreamWithOptions(ctx context.Context, body io.Reader, w io.Writer, 
 	// The field tails join each JSON field only with its own earlier content.
 	fieldTail := tails.fieldTails()
 	fieldInjectionTail := tails.fieldTails()
-	fieldInjRolling := make(map[string]*scanner.RollingResponse)
+	fieldInjRolling := scanner.NewRollingResponseMap(2*(extract.FieldTailMaxPaths+4), scanner.DefaultRollingResponseMapMaxBytes)
 	eventCtx, nextEventDecodes, releaseEventDecodes := scanner.WithStreamSharedDecodes(ctx)
 	defer releaseEventDecodes()
 
@@ -1543,20 +1543,7 @@ func ScanA2AStreamWithOptions(ctx context.Context, body io.Reader, w io.Writer, 
 		}
 		frame := extract.ParseFieldTailFrame(event)
 		for _, view := range fieldInjectionTail.Views(frame) {
-			var tailResult scanner.ResponseScanResult
-			var rolling *scanner.RollingResponse
-			if view.Key != "" {
-				rolling = fieldInjRolling[view.Key]
-				if rolling == nil && len(fieldInjRolling) < 2*(extract.FieldTailMaxPaths+4) {
-					rolling = &scanner.RollingResponse{}
-					fieldInjRolling[view.Key] = rolling
-				}
-			}
-			if rolling != nil {
-				tailResult = rolling.ScanEvent(ctx, sc, view.Joined, "", nil, &responseWork)
-			} else {
-				tailResult = sc.ScanResponse(ctx, view.Joined)
-			}
+			tailResult := fieldInjRolling.ScanEvent(ctx, sc, view.Key, view.Joined, "", nil, &responseWork)
 			if tailResult.Failed() {
 				return fmt.Errorf("%w: response scan incomplete: %s", ErrSSEStreamScanError, tailResult.ScanError)
 			}

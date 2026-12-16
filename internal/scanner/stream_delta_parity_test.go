@@ -1179,12 +1179,33 @@ func TestStreamPhaseArena_HexDecodeRawLaneAndSubWindow(t *testing.T) {
 		t.Fatal("SubWindowLocate matched empty substring")
 	}
 
-	// RegisterStreamSubWindow registers a >= 256-byte suffix without mutating head/end.
+	// RegisterStreamSubWindow registers a >= 256-byte suffix without mutating head/end,
+	// and refuses existing substrings shorter than 256 bytes.
 	headBefore, endBefore := arena.head, arena.end
+	shortExisting := hexPayload[:254]
 	RegisterStreamSubWindow(ctx, sc, "hex-direct", sufSub)
-	RegisterStreamSubWindow(ctx, sc, "hex-direct", "too-short")
+	RegisterStreamSubWindow(ctx, sc, "hex-direct", shortExisting)
 	if arena.head != headBefore || arena.end != endBefore {
 		t.Fatalf("RegisterStreamSubWindow mutated arena bounds: (%d,%d) -> (%d,%d)", headBefore, endBefore, arena.head, arena.end)
+	}
+	shared.mu.Lock()
+	var sufBinding arenaWindowBinding
+	var hasSufBinding, hasShortBinding bool
+	for _, w := range shared.arenaWindows {
+		if w.text == sufSub {
+			sufBinding = w
+			hasSufBinding = true
+		}
+		if w.text == shortExisting {
+			hasShortBinding = true
+		}
+	}
+	shared.mu.Unlock()
+	if !hasSufBinding || sufBinding.arena != arena || sufBinding.rawL != rawR-len(sufSub) || sufBinding.rawR != rawR {
+		t.Fatalf("RegisterStreamSubWindow(sufSub) binding = (%+v, %v), want arena range (%d,%d)", sufBinding, hasSufBinding, rawR-len(sufSub), rawR)
+	}
+	if hasShortBinding {
+		t.Fatal("RegisterStreamSubWindow unexpectedly registered <256-byte existing substring")
 	}
 
 	// ArenaHexDecode serves the exact decoded bytes and registers the lane view.
@@ -1251,5 +1272,65 @@ func TestDLPDelta_LongestAnchoredRun(t *testing.T) {
 	huge := strings.Repeat("a", responseWindowMaxWidth+16) + "@" + strings.Repeat("b", 16)
 	if got := dlpDeltaLongestAnchoredRun(huge, []regexpWindowRange{{start: 0, end: len(huge)}}, anchor); got <= responseWindowMaxWidth {
 		t.Fatalf("oversized anchored run = %d, want > %d", got, responseWindowMaxWidth)
+	}
+}
+
+func TestRollingResponseMap_ByteCapLRUEvictionAndReset(t *testing.T) {
+	cfg := config.Defaults()
+	cfg.Internal = nil
+	cfg.ResponseScanning.Enabled = true
+	sc := MustNew(cfg)
+	t.Cleanup(sc.Close)
+
+	const maxBytes = 16384
+	m := NewRollingResponseMap(8, maxBytes)
+	var work ResponseEvent
+
+	// Populate distinct clean keys with ~2 KiB payloads (~6–8 KiB retained each
+	// including litPos arrays) so total exceeds maxBytes and forces LRU eviction
+	// while keeping RetainedBytes() <= maxBytes.
+	for i := range 6 {
+		key := fmt.Sprintf("field_%d", i)
+		text := fmt.Sprintf("entry-%02d ", i) + strings.Repeat("benign status telemetry output ", 64)
+		got := m.ScanEvent(t.Context(), sc, key, text, "", nil, &work)
+		want := sc.ScanResponse(t.Context(), text)
+		if got.Clean != want.Clean || !got.Clean {
+			t.Fatalf("key %s parity mismatch: got.Clean=%v want.Clean=%v", key, got.Clean, want.Clean)
+		}
+		if m.RetainedBytes() > maxBytes {
+			t.Fatalf("after key %s: RetainedBytes()=%d exceeds maxBytes=%d", key, m.RetainedBytes(), maxBytes)
+		}
+	}
+	if m.Len() == 0 || m.Len() >= 6 {
+		t.Fatalf("expected LRU eviction to trim entries, got Len()=%d", m.Len())
+	}
+
+	// Single entry larger than maxBytes scans canonically and is evicted rather than violating maxBytes.
+	oversized := strings.Repeat("ordinary long benign text block ", 650) // ~20.8 KiB > 16 KiB
+	res := m.ScanEvent(t.Context(), sc, "oversized", oversized, "", nil, &work)
+	if !res.Clean {
+		t.Fatal("oversized benign text unexpectedly flagged")
+	}
+	if m.RetainedBytes() > maxBytes {
+		t.Fatalf("after oversized key: RetainedBytes()=%d exceeds maxBytes=%d", m.RetainedBytes(), maxBytes)
+	}
+
+	// Empty key and zero-capacity map fall back cleanly without storing state.
+	emptyRes := m.ScanEvent(t.Context(), sc, "", strings.Repeat("clean fallback ", 40), "", nil, &work)
+	if !emptyRes.Clean {
+		t.Fatal("empty-key fallback unexpectedly flagged benign text")
+	}
+	disabled := NewRollingResponseMap(0, maxBytes)
+	if disabled.Get("k") != nil {
+		t.Fatal("disabled map returned non-nil RollingResponse")
+	}
+	if !disabled.ScanEvent(t.Context(), sc, "k", strings.Repeat("clean disabled ", 40), "", nil, &work).Clean {
+		t.Fatal("disabled map fallback unexpectedly flagged benign text")
+	}
+
+	// Reset clears all entries and retained-byte accounting.
+	m.Reset()
+	if m.Len() != 0 || m.RetainedBytes() != 0 {
+		t.Fatalf("after Reset: Len=%d RetainedBytes=%d, want 0, 0", m.Len(), m.RetainedBytes())
 	}
 }

@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"strings"
 	"testing"
 
 	"github.com/luckyPipewrench/pipelock/internal/audit"
@@ -165,7 +166,46 @@ func TestWebSocketUpstreamCrossMessage_FieldRollingParity(t *testing.T) {
 			canonState.fields.Advance(frame, false)
 		}
 	}
-	if len(rollingState.fieldScan) == 0 {
+	if rollingState.fieldScan.Len() == 0 {
 		t.Fatal("expected upstream fieldScan rolling cache to be populated")
+	}
+	if rollingState.fieldScan.RetainedBytes() > scanner.DefaultRollingResponseMapMaxBytes {
+		t.Fatalf("fieldScan retained %d bytes > limit %d", rollingState.fieldScan.RetainedBytes(), scanner.DefaultRollingResponseMapMaxBytes)
+	}
+}
+
+func TestWSProxy_UpstreamFieldScanRespectsByteCap(t *testing.T) {
+	cfg := config.Defaults()
+	cfg.Internal = nil
+	cfg.ResponseScanning.Enabled = true
+	cfg.ResponseScanning.Action = config.ActionWarn
+	sc := scanner.MustNew(cfg)
+	t.Cleanup(sc.Close)
+
+	log := audit.NewNop()
+	relay := &wsRelay{
+		cfg:       cfg,
+		scanner:   sc,
+		proxy:     &Proxy{metrics: metrics.New(), logger: log},
+		scanText:  true,
+		targetURL: "wss://api.vendor.example/stream",
+	}
+	state := newUpstreamCrossMessage(config.DefaultWebSocketCrossMessageFieldLimit)
+
+	// Send 32 distinct JSON field paths with ~24 KiB benign payloads each (~768 KiB x 2 joins > 1 MiB).
+	payload := strings.Repeat("ordinary structured telemetry content ", 640) // ~24 KiB
+	for i := range 32 {
+		msg := fmt.Sprintf(`{"field_%02d":"%s"}`, i, payload)
+		if state.enforce(t.Context(), relay, log, []byte(msg)) {
+			t.Fatalf("warn-mode message %d unexpectedly blocked", i)
+		}
+		// Second message on same path triggers field-join view scan.
+		msg2 := fmt.Sprintf(`{"field_%02d":" tail-%02d"}`, i, i)
+		if state.enforce(t.Context(), relay, log, []byte(msg2)) {
+			t.Fatalf("warn-mode follow-up %d unexpectedly blocked", i)
+		}
+		if got := state.fieldScan.RetainedBytes(); got > scanner.DefaultRollingResponseMapMaxBytes {
+			t.Fatalf("after field_%02d: fieldScan retained %d bytes, exceeds cap %d", i, got, scanner.DefaultRollingResponseMapMaxBytes)
+		}
 	}
 }

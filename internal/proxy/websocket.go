@@ -87,9 +87,11 @@ type wsRelay struct {
 	scanText               bool
 	allowBinary            bool
 
-	upstreamIncomplete bool // written only by upstreamToClient, read after it returns
-	tailBudgetOnce     sync.Once
-	tailBudget         *normalize.StreamTailBudget
+	upstreamIncomplete   bool // written only by upstreamToClient, read after it returns
+	tailBudgetOnce       sync.Once
+	tailBudget           *normalize.StreamTailBudget
+	clientTailBudgetOnce sync.Once
+	clientTailBudget     *normalize.StreamTailBudget
 	// upstreamCancelled records that the upstream direction ended because the
 	// relay or a local close stopped it, not because the upstream finished or
 	// broke off. Written only by upstreamToClient, read after it returns.
@@ -3138,7 +3140,7 @@ func (r *wsRelay) clientToUpstream(ctx context.Context, cancel context.CancelFun
 	defer r.recoverRelayPanic(cancel, &blocked)
 	frag := &plwsutil.FragmentState{MaxBytes: r.maxMsg}
 	var crossMsgTail []byte // rolling tail for text-message DLP scanning
-	tailBudget := r.crossMessageTailBudget()
+	tailBudget := r.clientCrossMessageTailBudget()
 	extendedMessage := normalize.NewStreamTail(tailBudget)
 	extendedControl := normalize.NewStreamTail(tailBudget)
 	// The card view is padded by the same bytes as the message it mirrors.
@@ -3355,6 +3357,7 @@ func (r *wsRelay) clientToUpstream(ctx context.Context, cancel context.CancelFun
 			if r.scanText && len(payload) > 0 {
 				if previous := extendedControl.String(); len(previous) > crossMsgOverlap {
 					joined := previous + string(payload)
+					scanner.SyncStreamWindow(ctx, r.scanner, "ws:control:ext", joined, "")
 					extCheck := r.egressMetrics().BeginEgressCheck()
 					result := r.scanner.ScanTextForDLP(ctx, joined)
 					extCheck.Finish(egressobserve.Text(result))

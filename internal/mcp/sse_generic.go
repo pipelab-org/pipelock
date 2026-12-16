@@ -178,7 +178,7 @@ func ScanGenericSSEStreamWithOptions(
 	// sits between two halves. These keep each field's own recent content.
 	fieldTail := tails.fieldTails()
 	fieldInjectionTail := tails.fieldTails()
-	fieldInjRolling := make(map[string]*scanner.RollingResponse)
+	fieldInjRolling := scanner.NewRollingResponseMap(2*(extract.FieldTailMaxPaths+4), scanner.DefaultRollingResponseMapMaxBytes)
 	prevFieldClean := make(map[string]*sseFieldCleanRing)
 	prevFieldInjClean := make(map[string]*sseFieldCleanRing)
 	cleanRingBytes := 0
@@ -400,15 +400,9 @@ func ScanGenericSSEStreamWithOptions(
 				if view.Key != "" && ctx.Err() == nil && prevFieldInjClean[view.Key].contains(view.Joined) {
 					continue
 				}
-				var rolling *scanner.RollingResponse
-				if view.Key != "" {
-					rolling = fieldInjRolling[view.Key]
-					if rolling == nil && len(fieldInjRolling) < 2*(extract.FieldTailMaxPaths+4) {
-						rolling = &scanner.RollingResponse{}
-						fieldInjRolling[view.Key] = rolling
-					}
-				}
+				rolling := fieldInjRolling.Get(view.Key)
 				result := once.rollingResponse(view.Joined, rolling)
+				fieldInjRolling.Account(view.Key)
 				observedCore.record(result)
 				if result.Failed() {
 					return fmt.Errorf("%w: response scan incomplete: %s", ErrSSEStreamScanError, result.ScanError)
@@ -601,7 +595,11 @@ func ScanGenericSSEStreamWithOptions(
 		// Warning deduplication must not erase a pending credential, including
 		// a new suffix in the same field as the warning.
 		fieldTail.Advance(frame, false)
-		fieldInjectionTail.Advance(frame, resetInjectionTail || clearInjectionTailAfterCurrent)
+		clearInjFields := resetInjectionTail || clearInjectionTailAfterCurrent
+		fieldInjectionTail.Advance(frame, clearInjFields)
+		if clearInjFields {
+			fieldInjRolling.Reset()
+		}
 
 		if clearDLPTailAfterCurrent {
 			if boundary := strings.LastIndexByte(rollingText, ' '); boundary >= 0 {

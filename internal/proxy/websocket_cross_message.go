@@ -25,9 +25,16 @@ const crossMessageIncompleteReason = "cross-message inspection incomplete: messa
 
 const crossMessageTailBudgetReason = "cross-message inspection incomplete: connection tail budget exceeded"
 
+const wsDirectionTailBudgetBytes = normalize.StreamTailConnectionMaxBytes / 2
+
 func (r *wsRelay) crossMessageTailBudget() *normalize.StreamTailBudget {
-	r.tailBudgetOnce.Do(func() { r.tailBudget = normalize.NewStreamTailBudget(0) })
+	r.tailBudgetOnce.Do(func() { r.tailBudget = normalize.NewStreamTailBudget(wsDirectionTailBudgetBytes) })
 	return r.tailBudget
+}
+
+func (r *wsRelay) clientCrossMessageTailBudget() *normalize.StreamTailBudget {
+	r.clientTailBudgetOnce.Do(func() { r.clientTailBudget = normalize.NewStreamTailBudget(wsDirectionTailBudgetBytes) })
+	return r.clientTailBudget
 }
 
 // crossMessageFieldLimit is the per-connection, per-direction JSON field
@@ -51,13 +58,13 @@ type upstreamCrossMessage struct {
 	lost         bool
 	reportedLoss bool
 	scan         [4]scanner.RollingResponse
-	fieldScan    map[string]*scanner.RollingResponse
+	fieldScan    *scanner.RollingResponseMap
 }
 
 func newUpstreamCrossMessage(fieldLimit int) *upstreamCrossMessage {
 	return &upstreamCrossMessage{
 		fields:    extract.NewFieldTailsWithLimit("", fieldLimit),
-		fieldScan: make(map[string]*scanner.RollingResponse),
+		fieldScan: scanner.NewRollingResponseMap(2*(extract.FieldTailMaxPaths+4), scanner.DefaultRollingResponseMapMaxBytes),
 	}
 }
 
@@ -93,12 +100,14 @@ func (c *upstreamCrossMessage) enforce(ctx context.Context, r *wsRelay, log *aud
 	frame := c.fields.ParseFrame(msg)
 	var views [][2]string
 	var rolling []*scanner.RollingResponse
+	var fieldKeys []string
 	if len(c.tail) > 0 {
 		// Applications may concatenate messages directly or separate words.
 		// Inspect both interpretations without changing delivered bytes.
 		for _, separator := range []string{"", " "} {
 			idx := len(views)
 			views = append(views, [2]string{string(c.tail) + separator, string(msg)})
+			fieldKeys = append(fieldKeys, "")
 			if idx < len(c.scan) {
 				rolling = append(rolling, &c.scan[idx])
 			} else {
@@ -107,6 +116,7 @@ func (c *upstreamCrossMessage) enforce(ctx context.Context, r *wsRelay, log *aud
 			if extended := c.extended.String(); len(extended) > crossMsgOverlap {
 				idx = len(views)
 				views = append(views, [2]string{extended + separator, string(msg)})
+				fieldKeys = append(fieldKeys, "")
 				if idx < len(c.scan) {
 					rolling = append(rolling, &c.scan[idx])
 				} else {
@@ -115,22 +125,15 @@ func (c *upstreamCrossMessage) enforce(ctx context.Context, r *wsRelay, log *aud
 			}
 		}
 	}
+	if c.fieldScan == nil {
+		c.fieldScan = scanner.NewRollingResponseMap(2*(extract.FieldTailMaxPaths+4), scanner.DefaultRollingResponseMapMaxBytes)
+	}
 	for _, view := range c.fields.Views(frame) {
 		views = append(views, [2]string{view.Tail, view.Value})
-		var rs *scanner.RollingResponse
-		if view.Key != "" {
-			if c.fieldScan == nil {
-				c.fieldScan = make(map[string]*scanner.RollingResponse)
-			}
-			rs = c.fieldScan[view.Key]
-			if rs == nil && len(c.fieldScan) < 2*(extract.FieldTailMaxPaths+4) {
-				rs = &scanner.RollingResponse{}
-				c.fieldScan[view.Key] = rs
-			}
-		}
-		rolling = append(rolling, rs)
+		rolling = append(rolling, nil)
+		fieldKeys = append(fieldKeys, view.Key)
 	}
-	blocked, reported := r.enforceUpstreamCrossMessageViewsWithRolling(ctx, log, views, rolling)
+	blocked, reported := r.enforceUpstreamCrossMessageViewsWithRolling(ctx, log, views, rolling, c.fieldScan, fieldKeys)
 	if blocked {
 		return true
 	}
@@ -147,7 +150,8 @@ func (c *upstreamCrossMessage) enforce(ctx context.Context, r *wsRelay, log *aud
 		c.tail = nil
 		c.extended.Reset()
 		c.lost = false
-		clear(c.fieldScan)
+		c.reportedLoss = false
+		c.fieldScan.Reset()
 	} else {
 		c.tail = updateWSCrossMessageTail(c.tail, msg)
 		if c.extended.Retain(string(msg), "", crossMsgOverlap) != nil {
@@ -176,19 +180,22 @@ func (r *wsRelay) enforceUpstreamCrossMessage(ctx context.Context, log *audit.Lo
 // enforceUpstreamCrossMessageViews reports each pattern once for the message,
 // even when multiple joins find it. Parts already matched alone are excluded.
 func (r *wsRelay) enforceUpstreamCrossMessageViews(ctx context.Context, log *audit.Logger, views [][2]string) (blocked, reported bool) {
-	return r.enforceUpstreamCrossMessageViewsWithRolling(ctx, log, views, nil)
+	return r.enforceUpstreamCrossMessageViewsWithRolling(ctx, log, views, nil, nil, nil)
 }
 
-func (r *wsRelay) enforceUpstreamCrossMessageViewsWithRolling(ctx context.Context, log *audit.Logger, views [][2]string, rolling []*scanner.RollingResponse) (blocked, reported bool) {
+func (r *wsRelay) enforceUpstreamCrossMessageViewsWithRolling(ctx context.Context, log *audit.Logger, views [][2]string, rolling []*scanner.RollingResponse, fieldScan *scanner.RollingResponseMap, fieldKeys []string) (blocked, reported bool) {
 	var matches []scanner.ResponseMatch
 	var names []string
 	reportedPatterns := make(map[string]struct{})
 	var work scanner.ResponseEvent
 	for i, view := range views {
 		var joined scanner.ResponseScanResult
-		if i < len(rolling) && rolling[i] != nil {
+		switch {
+		case fieldScan != nil && i < len(fieldKeys) && fieldKeys[i] != "":
+			joined = fieldScan.ScanEvent(ctx, r.scanner, fieldKeys[i], view[0]+view[1], r.targetURL, r.cfg.Suppress, &work)
+		case i < len(rolling) && rolling[i] != nil:
 			joined = rolling[i].ScanEvent(ctx, r.scanner, view[0]+view[1], r.targetURL, r.cfg.Suppress, &work)
-		} else {
+		default:
 			joined = r.scanner.ScanResponseWithSuppress(ctx, view[0]+view[1], r.targetURL, r.cfg.Suppress)
 		}
 		if ctx.Err() != nil {
