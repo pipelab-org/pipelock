@@ -4,6 +4,7 @@
 package proxy
 
 import (
+	"context"
 	"crypto/ed25519"
 	"crypto/rand"
 	"errors"
@@ -320,5 +321,29 @@ func TestReverseProxyEgressEvidenceInterruptedForward(t *testing.T) {
 		return nil
 	}); err != nil || !unknown {
 		t.Fatalf("expected unknown release after abort, read error %v", err)
+	}
+}
+
+func TestReverseProxyEgressEvidenceCanceledForwardWritesUnknownOutcome(t *testing.T) {
+	rp, run, dir := newTestReverseEgressSetup(t, config.ActionWarn, false)
+	reqCtx, cancelReq := context.WithCancel(t.Context())
+	rp.proxy.Transport = roundTripperFunc(func(*http.Request) (*http.Response, error) {
+		cancelReq()
+		return nil, context.Canceled
+	})
+	req := httptest.NewRequestWithContext(reqCtx, http.MethodPost, "/benign", strings.NewReader(`{"note":"BENIGN_EGRESS_MARKER"}`))
+	req.Header.Set("Content-Type", "application/json")
+	rp.ServeHTTP(httptest.NewRecorder(), req)
+	start, end := run.Seal()
+	observeAllReverseSites(t, run, start, end)
+	if report := run.Report(); report.Status != "unverified" {
+		t.Errorf("canceled forward reported %+v, want unverified", report)
+	}
+	var unknown bool
+	if err := recorder.WalkSessionHistory(dir, run.Session(), func(e recorder.Entry) error {
+		unknown = unknown || strings.Contains(string(e.RawDetail), `"release":"unknown"`)
+		return nil
+	}); err != nil || !unknown {
+		t.Fatalf("expected durable release=unknown outcome after client cancellation, read error %v", err)
 	}
 }

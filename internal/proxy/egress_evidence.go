@@ -130,13 +130,14 @@ type pendingReverseDecision struct {
 }
 
 type reverseEgressTracker struct {
-	required bool
-	ctx      context.Context
-	sc       *scanner.Scanner
-	run      *egresswriter.Run
-	upstream *url.URL
-	actionID string
-	pending  []pendingReverseDecision
+	required   bool
+	ctx        context.Context
+	sc         *scanner.Scanner
+	run        *egresswriter.Run
+	upstream   *url.URL
+	actionID   string
+	activeSite egressevidence.SiteID
+	pending    []pendingReverseDecision
 }
 
 type reverseEgressTrackerKey struct{}
@@ -316,18 +317,40 @@ func (t *reverseEgressTracker) recordAudienceAllows(
 	return nil
 }
 
+func (t *reverseEgressTracker) setActiveSite(siteID egressevidence.SiteID) {
+	if t == nil {
+		return
+	}
+	t.activeSite = siteID
+}
+
+func (t *reverseEgressTracker) recordActiveAudienceAllows(ctx context.Context, allows []scanner.CredentialAudienceAllow) error {
+	if t == nil || t.activeSite == "" {
+		return nil
+	}
+	return t.recordAudienceAllows(ctx, t.activeSite, allows)
+}
+
+func outcomeWriteContext(ctx context.Context) context.Context {
+	if ctx == nil {
+		return context.Background()
+	}
+	return context.WithoutCancel(ctx)
+}
+
 // finishUnreleased closes any open forward-intent tickets as ReleaseNone when
 // a later stage blocks the request before upstream delivery.
 func (t *reverseEgressTracker) finishUnreleased(ctx context.Context) {
 	if t == nil || len(t.pending) == 0 {
 		return
 	}
+	writeCtx := outcomeWriteContext(ctx)
 	out := egressevidence.Outcome{
 		Release:  egressevidence.ReleaseNone,
 		ByteForm: egressevidence.ByteFormNone,
 	}
 	for _, p := range t.pending {
-		_ = p.ticket.Finish(ctx, out)
+		_ = p.ticket.Finish(writeCtx, out)
 	}
 	t.pending = nil
 }
@@ -353,6 +376,7 @@ func (t *reverseEgressTracker) finishForwarded(ctx context.Context, written bool
 	if !written {
 		t.run.Interrupt()
 	}
+	writeCtx := outcomeWriteContext(ctx)
 	for _, p := range t.pending {
 		out := egressevidence.Outcome{
 			Release:  egressevidence.ReleaseUnknown,
@@ -364,7 +388,7 @@ func (t *reverseEgressTracker) finishForwarded(ctx context.Context, written bool
 				ByteForm: p.plannedForm,
 			}
 		}
-		_ = p.ticket.Finish(ctx, out)
+		_ = p.ticket.Finish(writeCtx, out)
 	}
 	t.pending = nil
 }
