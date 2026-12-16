@@ -42,8 +42,12 @@ func BuiltInQualifiedAudienceHostMatches(rule, host string) bool {
 	case AudienceRuleGitHubActionsResultsSAS:
 		return destination.MatchesDomainList(host, githubActionsResultsHosts)
 	case AudienceRuleSignInBearer:
+		dest, err := destination.New(destination.NetworkTCP, host, 443)
+		if err != nil {
+			return false
+		}
 		for _, route := range signInBearerRoutes {
-			if host == route.host {
+			if dest.Host == route.host {
 				return true
 			}
 		}
@@ -880,6 +884,63 @@ func CredentialAudienceMismatchExplanation(mismatches []CredentialAudienceMismat
 // call it and therefore remain fail-closed.
 func (s *Scanner) FilterTextDLPMatchesForDestination(matches []TextDLPMatch, target, surface string) ([]TextDLPMatch, []CredentialAudienceAllow) {
 	return s.filterTextDLPMatchesForDestination(matches, target, surface, "", "")
+}
+
+// FilterQualifiedURLQueryMatches removes path+query text-DLP re-matches for
+// patterns already authorized by a qualified URL-query rule during Scan(targetURL),
+// only when the pattern had no ungranted warn match on targetURL and the match
+// carries the exact same valueIdentity as a raw or URL-decoded match from that
+// query. Incidental views of the same token bytes (such as dot-collapse or
+// quoted-printable) are dropped; any distinct encoded or smuggled token stays.
+func (s *Scanner) FilterQualifiedURLQueryMatches(matches []TextDLPMatch, allows []CredentialAudienceAllow, warnMatches []WarnMatch) []TextDLPMatch {
+	if len(matches) == 0 || len(allows) == 0 {
+		return matches
+	}
+	warned := make(map[string]struct{}, len(warnMatches))
+	for _, wm := range warnMatches {
+		warned[wm.PatternName] = struct{}{}
+	}
+	qualified := make(map[string]struct{}, len(allows))
+	for _, allow := range allows {
+		if allow.Surface != "url" || allow.QualifiedRule == "" {
+			continue
+		}
+		if _, hasWarn := warned[allow.PatternName]; hasWarn {
+			continue
+		}
+		qualified[allow.PatternName] = struct{}{}
+	}
+	if len(qualified) == 0 {
+		return matches
+	}
+	verified := make(map[string]map[[32]byte]struct{}, len(qualified))
+	for _, m := range matches {
+		if _, ok := qualified[m.PatternName]; !ok || !m.hasValueIdentity {
+			continue
+		}
+		if m.Encoded != "" && m.Encoded != encodingURL {
+			continue
+		}
+		if verified[m.PatternName] == nil {
+			verified[m.PatternName] = make(map[[32]byte]struct{})
+		}
+		verified[m.PatternName][m.valueIdentity] = struct{}{}
+	}
+	if len(verified) == 0 {
+		return matches
+	}
+	kept := make([]TextDLPMatch, 0, len(matches))
+	for _, m := range matches {
+		if m.hasValueIdentity {
+			if ids, ok := verified[m.PatternName]; ok {
+				if _, sameValue := ids[m.valueIdentity]; sameValue {
+					continue
+				}
+			}
+		}
+		kept = append(kept, m)
+	}
+	return kept
 }
 
 // FilterHeaderDLPMatches applies the audience rule to one header value.

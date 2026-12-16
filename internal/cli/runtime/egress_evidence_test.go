@@ -899,6 +899,55 @@ func TestServerEgressEvidenceBoundedCloseTimeout(t *testing.T) {
 		}
 	})
 
+	t.Run("stalled_dir_sync_after_rename_preserves_committed_clean_report", func(t *testing.T) {
+		m, cfg, sc, _ := newTestEgressManager(t, nil)
+		m.closeTimeout = 200 * time.Millisecond
+		m.syncTempFn = func(*os.File) error { return nil }
+		unblock := make(chan struct{})
+		var releaseOnce sync.Once
+		releaseUnblock := func() { releaseOnce.Do(func() { close(unblock) }) }
+		t.Cleanup(func() {
+			releaseUnblock()
+			m.retireWG.Wait()
+		})
+		syncStarted := make(chan struct{})
+		var syncCalls atomic.Int32
+		m.syncDirFn = func(string) error {
+			if syncCalls.Add(1) == 1 {
+				close(syncStarted)
+				<-unblock
+			}
+			return nil
+		}
+
+		if err := m.Rotate(cfg, sc); err != nil {
+			t.Fatalf("Rotate with stalled post-rename dir sync: %v", err)
+		}
+		select {
+		case <-syncStarted:
+		case <-time.After(testwait.Deadline(5 * time.Second)):
+			t.Fatal("post-rename dir sync did not start")
+		}
+
+		// Both /stats and last-report.json must agree on checked_no_findings
+		// even while best-effort directory sync is still running.
+		got, ok := m.LastClosedReport()
+		if !ok || got.Status != "checked_no_findings" {
+			t.Fatalf("LastClosedReport = (%+v, %v), want checked_no_findings", got, ok)
+		}
+		diskDoc := readReportFile(t, m.recDir)
+		if diskDoc.Report.Status != "checked_no_findings" {
+			t.Fatalf("last-report.json status = %q, want checked_no_findings", diskDoc.Report.Status)
+		}
+
+		releaseUnblock()
+		m.retireWG.Wait()
+		m.closeTimeout = egressCloseTimeout
+		if err := m.Close(false); err != nil {
+			t.Fatalf("final Close: %v", err)
+		}
+	})
+
 	t.Run("overlapping_healthy_probes_wait_for_slot", func(t *testing.T) {
 		m, cfg, sc, _ := newTestEgressManager(t, nil)
 		m.probeTimeout = testwait.Deadline(10 * time.Second)

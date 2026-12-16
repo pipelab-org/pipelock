@@ -185,6 +185,7 @@ type egressEvidenceManager struct {
 	writeReportFn         func(string, []byte, os.FileMode) error
 	syncTempFn            func(*os.File) error
 	renameReportFn        func(string, string) error
+	syncDirFn             func(string) error
 	probeSlotWaitFn       func()
 
 	activeRunPtr atomic.Pointer[egresswriter.Run]
@@ -275,6 +276,9 @@ func newEgressEvidenceManager(
 	if err := mgr.writeReportFile(gen.activationSeq, gen.reg, initial, gen.run.Session(), gen.policyHash, nil); err != nil {
 		_ = gen.rec.Close()
 		return nil, fmt.Errorf("egress evidence startup report: %w", err)
+	}
+	if mgr.writeReportFn == nil {
+		mgr.syncReportDir()
 	}
 	mgr.active = gen
 	mgr.activeRunPtr.Store(gen.run)
@@ -893,7 +897,7 @@ func (m *egressEvidenceManager) publishRetiredBounded(retired *egressGeneration,
 	m.retireWG.Add(1)
 	go func() {
 		defer m.retireWG.Done()
-		done <- m.publishRetired(retired)
+		m.publishRetired(retired, done)
 	}()
 	timer := time.NewTimer(timeout)
 	defer timer.Stop()
@@ -924,7 +928,7 @@ func (m *egressEvidenceManager) publishRetiredBounded(retired *egressGeneration,
 	}
 }
 
-func (m *egressEvidenceManager) publishRetired(retired *egressGeneration) error {
+func (m *egressEvidenceManager) publishRetired(retired *egressGeneration, done chan<- error) {
 	m.publishMu.Lock()
 	defer m.publishMu.Unlock()
 
@@ -938,16 +942,19 @@ func (m *egressEvidenceManager) publishRetired(retired *egressGeneration) error 
 		return stale
 	}
 	if shouldAbort() {
-		return nil
+		done <- nil
+		return
 	}
 
 	report := retired.run.Report()
 	if shouldAbort() {
-		return nil
+		done <- nil
+		return
 	}
 	err := m.writeReportFile(retired.activationSeq, retired.reg, report, retired.run.Session(), retired.policyHash, shouldAbort)
 	if errors.Is(err, errReportPublishAborted) {
-		return nil
+		done <- nil
+		return
 	}
 	wroteClean := err == nil && report.Status != "unverified"
 	if err != nil {
@@ -963,18 +970,27 @@ func (m *egressEvidenceManager) publishRetired(retired *egressGeneration) error 
 		retired.pubCommitted = true
 	}
 	m.mu.Unlock()
-	if aborted {
-		// If timeout or superseding happened while os.Rename was already in
-		// flight, we still hold publishMu (blocking newer writers) and must
-		// replace or remove the clean report just installed on disk.
-		if wroteClean {
-			unverified := report
-			unverified.Status = "unverified"
-			_ = m.writeReportFile(retired.activationSeq, retired.reg, unverified, retired.run.Session(), retired.policyHash, nil)
+	if !aborted {
+		// Deliver completion immediately once rename and live-state commit have
+		// linearized so a slow best-effort directory sync cannot revoke an
+		// already-installed clean report.
+		done <- err
+		if err == nil && m.writeReportFn == nil {
+			m.syncReportDir()
 		}
-		return nil
+		return
 	}
-	return err
+	// If timeout or superseding happened while os.Rename was already in
+	// flight, we still hold publishMu (blocking newer writers) and must
+	// replace or remove the clean report just installed on disk.
+	if wroteClean {
+		unverified := report
+		unverified.Status = "unverified"
+		if m.writeReportFile(retired.activationSeq, retired.reg, unverified, retired.run.Session(), retired.policyHash, nil) == nil && m.writeReportFn == nil {
+			m.syncReportDir()
+		}
+	}
+	done <- nil
 }
 
 func (m *egressEvidenceManager) writeReportFile(
@@ -1066,12 +1082,19 @@ func (m *egressEvidenceManager) prepareAndCommitReportFile(dst string, raw []byt
 		return err
 	}
 	committed = true
+	return nil
+}
 
+func (m *egressEvidenceManager) syncReportDir() {
+	dir := filepath.Clean(m.reportDir)
+	if m.syncDirFn != nil {
+		_ = m.syncDirFn(dir)
+		return
+	}
 	if df, err := os.Open(dir); err == nil { // #nosec G304 -- dir is manager-owned cleaned reportDir
 		_ = df.Sync()
 		_ = df.Close()
 	}
-	return nil
 }
 
 func (m *egressEvidenceManager) removeStaleReportOnFailure(dst string, writeErr error) error {

@@ -1141,10 +1141,38 @@ func TestReverseProxyEgressEvidenceQualifiedGitHubBlobSAS(t *testing.T) {
 		t.Fatal("expected qualified SAS request to reach upstream transport")
 	}
 
+	// A base64-encoded Azure SAS smuggled in an extra query parameter alongside
+	// a valid attestation bundle SAS must still be rejected and never exempted
+	// by the raw query-qualified grant.
+	smuggledSum := sha256.Sum256([]byte("test-smuggled-sas"))
+	smuggledVals := url.Values{}
+	smuggledVals.Set("sv", "2024-11-04")
+	smuggledVals.Set("ss", "b")
+	smuggledVals.Set("srt", "o")
+	smuggledVals.Set("sp", "r")
+	smuggledVals.Set("se", now.Add(time.Hour).Format(time.RFC3339))
+	smuggledVals.Set("sig", base64.StdEncoding.EncodeToString(smuggledSum[:]))
+	smuggledSAS := smuggledVals.Encode()
+	forwarded = false
+	smuggledReq := httptest.NewRequestWithContext(
+		t.Context(),
+		http.MethodGet,
+		reqPath+"&extra="+url.QueryEscape(base64.StdEncoding.EncodeToString([]byte(smuggledSAS))),
+		nil,
+	)
+	smuggledW := httptest.NewRecorder()
+	rp.ServeHTTP(smuggledW, smuggledReq)
+	if smuggledW.Code != http.StatusForbidden {
+		t.Fatalf("smuggled encoded SAS status = %d, want 403 (body=%s)", smuggledW.Code, smuggledW.Body.String())
+	}
+	if forwarded {
+		t.Fatal("smuggled encoded SAS alongside valid attestation SAS must not be forwarded")
+	}
+
 	start, end := run.Seal()
 	observeAllReverseSites(t, run, start, end)
-	if got := run.Report(); got.Status != "findings" || got.Observed.Decisions != 1 || !got.Observed.PairedAll {
-		t.Fatalf("report = %+v, want findings with 1 handler-recorded paired decision", got)
+	if got := run.Report(); got.Status != "findings" || got.Observed.Decisions < 1 || !got.Observed.PairedAll {
+		t.Fatalf("report = %+v, want findings with handler-recorded paired decisions", got)
 	}
 
 	// Ordinary Azure SAS allowlist must NOT be broadened to the blob host, and
@@ -1314,79 +1342,15 @@ func TestReverseProxyEgressEvidenceIncompleteBodyInspectionMarksUnverified(t *te
 }
 
 func TestReverseProxyEgressEvidenceQualifiedSignInBearer(t *testing.T) {
-	cfg := config.Defaults()
-	cfg.Internal = nil
-	cfg.DLP.ScanEnv = false
-	cfg.ReverseProxy.Enabled = true
-	cfg.ReverseProxy.Upstream = "https://chatgpt.com"
-	cfg.RequestBodyScanning.Enabled = true
-	cfg.RequestBodyScanning.ScanHeaders = true
-	cfg.RequestBodyScanning.HeaderMode = config.HeaderModeAll
-	cfg.RequestBodyScanning.Action = config.ActionBlock
-	cfg.FlightRecorder.Enabled = true
-	cfg.FlightRecorder.RequireReceipts = true
-	cfg.ApplyDefaults()
-
-	sc := scanner.MustNew(cfg)
-	t.Cleanup(sc.Close)
-
-	pub, priv, err := ed25519.GenerateKey(rand.Reader)
-	if err != nil {
-		t.Fatal(err)
+	if !scanner.BuiltInQualifiedAudienceHostMatches(scanner.AudienceRuleSignInBearer, "chatgpt.com.") {
+		t.Fatal("expected trailing-dot chatgpt.com. to match sign-in bearer route")
 	}
-	upstreamURL, err := url.Parse(cfg.ReverseProxy.Upstream)
-	if err != nil {
-		t.Fatal(err)
+	if !scanner.BuiltInQualifiedAudienceHostMatches(scanner.AudienceRuleSignInBearer, "CHATGPT.COM.") {
+		t.Fatal("expected uppercase trailing-dot CHATGPT.COM. to match sign-in bearer route")
 	}
-	reg, err := ReverseProxyEgressRegistryForProfile(cfg.ReverseProxy.Profile)
-	if err != nil {
-		t.Fatal(err)
+	if scanner.BuiltInQualifiedAudienceHostMatches(scanner.AudienceRuleSignInBearer, "evil.chatgpt.com.") {
+		t.Fatal("unexpected sign-in bearer route match for subdomain evil.chatgpt.com.")
 	}
-	rec, err := recorder.NewWithScanner(recorder.Config{Enabled: true, Dir: t.TempDir(), Redact: true, SignCheckpoints: true}, sc, priv)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = rec.Close() })
-
-	authFn := AuthorizeReverseEgressDecision(reg, cfg, sc, upstreamURL)
-	run, err := egresswriter.NewRun(egresswriter.WriterConfig{
-		Registry:     reg,
-		Recorder:     rec,
-		Session:      "egress",
-		Principal:    "local",
-		Actor:        "pipelock",
-		PolicyHash:   cfg.CanonicalPolicyHash(),
-		Signer:       proxydecision.NewKeyedSigner(priv),
-		PublicKey:    pub,
-		Timeout:      time.Minute,
-		MaxDecisions: 10,
-		Authorize:    authFn,
-	}, egressevidence.HealthScope{
-		Generation:    1,
-		AgentID:       "local",
-		SessionID:     ReverseProxyEgressScope,
-		DestinationID: "rp:signin-bearer",
-	}, true)
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	var cfgPtr atomic.Pointer[config.Config]
-	cfgPtr.Store(cfg)
-	var scPtr atomic.Pointer[scanner.Scanner]
-	scPtr.Store(sc)
-	var runPtr atomic.Pointer[egresswriter.Run]
-	runPtr.Store(run)
-
-	forwarded := false
-	rp := NewReverseProxy(upstreamURL, &cfgPtr, &scPtr, audit.NewNop(), metrics.New(), nil, nil, nil)
-	attachTestReceiptEmitter(t, rp, cfg, sc, priv)
-	rp.SetEgressEvidenceRun(&runPtr)
-	rp.proxy.Transport = roundTripperFunc(func(r *http.Request) (*http.Response, error) {
-		forwarded = true
-		httptrace.ContextClientTrace(r.Context()).WroteRequest(httptrace.WroteRequestInfo{})
-		return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: io.NopCloser(strings.NewReader("{}")), Request: r}, nil
-	})
 
 	// Build a synthetic JWT carrying ChatGPT Codex sign-in claims at runtime.
 	jwtHeader := base64.RawURLEncoding.EncodeToString([]byte(`{"alg":"RS256","typ":"JWT"}`))
@@ -1394,66 +1358,152 @@ func TestReverseProxyEgressEvidenceQualifiedSignInBearer(t *testing.T) {
 	jwtSig := base64.RawURLEncoding.EncodeToString([]byte("synthetic-signature-bytes"))
 	token := jwtHeader + "." + jwtClaims + "." + jwtSig
 
-	req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/backend-api/codex/responses", strings.NewReader(`{"ok":true}`))
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Authorization", "Bearer "+token)
-	w := httptest.NewRecorder()
-	rp.ServeHTTP(w, req)
-	if w.Code != http.StatusOK {
-		t.Fatalf("sign-in bearer status = %d, want 200 (body=%s)", w.Code, w.Body.String())
-	}
-	if !forwarded {
-		t.Fatal("expected sign-in bearer request to reach upstream transport")
-	}
+	for _, tc := range []struct {
+		name     string
+		upstream string
+	}{
+		{name: "canonical_host", upstream: "https://chatgpt.com"},
+		{name: "trailing_dot_host", upstream: "https://chatgpt.com."},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := config.Defaults()
+			cfg.Internal = nil
+			cfg.DLP.ScanEnv = false
+			cfg.ReverseProxy.Enabled = true
+			cfg.ReverseProxy.Upstream = tc.upstream
+			cfg.RequestBodyScanning.Enabled = true
+			cfg.RequestBodyScanning.ScanHeaders = true
+			cfg.RequestBodyScanning.HeaderMode = config.HeaderModeAll
+			cfg.RequestBodyScanning.Action = config.ActionBlock
+			cfg.FlightRecorder.Enabled = true
+			cfg.FlightRecorder.RequireReceipts = true
+			cfg.ApplyDefaults()
 
-	start, end := run.Seal()
-	observeAllReverseSites(t, run, start, end)
-	if got := run.Report(); got.Status != "findings" || got.Observed.Decisions != 1 || !got.Observed.PairedAll {
-		t.Fatalf("report = %+v, want findings with 1 paired decision", got)
-	}
+			sc := scanner.MustNew(cfg)
+			t.Cleanup(sc.Close)
 
-	// Ordinary JWT Token allowlist must NOT be broadened to chatgpt.com, and
-	// the qualified sign-in rule must only authorize SiteReverseHeader over HTTPS.
-	baseDecision := egressevidence.Decision{
-		Version:            egressevidence.ContractVersion,
-		ActionID:           receiptcontent.NewGeneratedID().String(),
-		DecisionID:         receiptcontent.NewGeneratedID().String(),
-		SiteID:             SiteReverseHeader,
-		Plane:              egressevidence.PlaneProxy,
-		Transport:          egressevidence.TransportReverse,
-		Location:           egressevidence.LocationHeader,
-		View:               egressevidence.ViewOriginal,
-		Boundary:           egressevidence.BoundaryUpstreamRequest,
-		Phase:              egressevidence.PhaseIntent,
-		DestinationKind:    egressevidence.DestinationNetwork,
-		DestinationRef:     "chatgpt.com",
-		PatternClass:       egressevidence.PatternConfigured,
-		RuleID:             "dlp.jwt_token",
-		FindingDisposition: egressevidence.FindingAuthorize,
-		PlannedByteForm:    egressevidence.ByteFormOriginal,
-		PersistencePolicy:  egressevidence.PersistenceRequired,
-		Authorization: egressevidence.Authorization{
-			Kind:   egressevidence.AuthorizationPermit,
-			Ref:    egressRuleID("audience.JWT Token." + scanner.AudienceRuleSignInBearer),
-			Origin: egressevidence.PolicyOriginBuiltin,
-		},
-	}
-	if !authFn(baseDecision) {
-		t.Fatal("expected qualified sign-in bearer ref to be authorized on SiteReverseHeader")
-	}
-	unqualified := baseDecision
-	unqualified.Authorization.Ref = egressRuleID("audience.JWT Token")
-	if authFn(unqualified) {
-		t.Fatal("ordinary unqualified audience.jwt_token must not be authorized on chatgpt.com")
-	}
-	wrongSite := baseDecision
-	wrongSite.SiteID = SiteReverseBodyOriginal
-	wrongSite.Location = egressevidence.LocationBody
-	if authFn(wrongSite) {
-		t.Fatal("qualified sign-in bearer ref must not be authorized on SiteReverseBodyOriginal")
-	}
-	httpUpstream, _ := url.Parse("http://chatgpt.com")
-	if AuthorizeReverseEgressDecision(reg, cfg, sc, httpUpstream)(baseDecision) {
-		t.Fatal("qualified sign-in bearer ref must not be authorized on non-HTTPS upstream")
+			pub, priv, err := ed25519.GenerateKey(rand.Reader)
+			if err != nil {
+				t.Fatal(err)
+			}
+			upstreamURL, err := url.Parse(cfg.ReverseProxy.Upstream)
+			if err != nil {
+				t.Fatal(err)
+			}
+			reg, err := ReverseProxyEgressRegistryForProfile(cfg.ReverseProxy.Profile)
+			if err != nil {
+				t.Fatal(err)
+			}
+			rec, err := recorder.NewWithScanner(recorder.Config{Enabled: true, Dir: t.TempDir(), Redact: true, SignCheckpoints: true}, sc, priv)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = rec.Close() })
+
+			authFn := AuthorizeReverseEgressDecision(reg, cfg, sc, upstreamURL)
+			run, err := egresswriter.NewRun(egresswriter.WriterConfig{
+				Registry:     reg,
+				Recorder:     rec,
+				Session:      "egress",
+				Principal:    "local",
+				Actor:        "pipelock",
+				PolicyHash:   cfg.CanonicalPolicyHash(),
+				Signer:       proxydecision.NewKeyedSigner(priv),
+				PublicKey:    pub,
+				Timeout:      time.Minute,
+				MaxDecisions: 10,
+				Authorize:    authFn,
+			}, egressevidence.HealthScope{
+				Generation:    1,
+				AgentID:       "local",
+				SessionID:     ReverseProxyEgressScope,
+				DestinationID: "rp:signin-bearer:" + tc.name,
+			}, true)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			var cfgPtr atomic.Pointer[config.Config]
+			cfgPtr.Store(cfg)
+			var scPtr atomic.Pointer[scanner.Scanner]
+			scPtr.Store(sc)
+			var runPtr atomic.Pointer[egresswriter.Run]
+			runPtr.Store(run)
+
+			forwarded := false
+			rp := NewReverseProxy(upstreamURL, &cfgPtr, &scPtr, audit.NewNop(), metrics.New(), nil, nil, nil)
+			attachTestReceiptEmitter(t, rp, cfg, sc, priv)
+			rp.SetEgressEvidenceRun(&runPtr)
+			rp.proxy.Transport = roundTripperFunc(func(r *http.Request) (*http.Response, error) {
+				forwarded = true
+				httptrace.ContextClientTrace(r.Context()).WroteRequest(httptrace.WroteRequestInfo{})
+				return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: io.NopCloser(strings.NewReader("{}")), Request: r}, nil
+			})
+
+			req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/backend-api/codex/responses", strings.NewReader(`{"ok":true}`))
+			req.Header.Set("Content-Type", "application/json")
+			req.Header.Set("Authorization", "Bearer "+token)
+			w := httptest.NewRecorder()
+			rp.ServeHTTP(w, req)
+			if w.Code != http.StatusOK {
+				t.Fatalf("sign-in bearer status = %d, want 200 (body=%s)", w.Code, w.Body.String())
+			}
+			if !forwarded {
+				t.Fatal("expected sign-in bearer request to reach upstream transport")
+			}
+
+			start, end := run.Seal()
+			observeAllReverseSites(t, run, start, end)
+			if got := run.Report(); got.Status != "findings" || got.Observed.Decisions != 1 || !got.Observed.PairedAll {
+				t.Fatalf("report = %+v, want findings with 1 paired decision", got)
+			}
+
+			// Ordinary JWT Token allowlist must NOT be broadened to chatgpt.com, and
+			// the qualified sign-in rule must only authorize SiteReverseHeader over HTTPS.
+			wantDestRef, wantDestRedaction := reverseEgressDestination(t.Context(), sc, upstreamURL)
+			baseDecision := egressevidence.Decision{
+				Version:              egressevidence.ContractVersion,
+				ActionID:             receiptcontent.NewGeneratedID().String(),
+				DecisionID:           receiptcontent.NewGeneratedID().String(),
+				SiteID:               SiteReverseHeader,
+				Plane:                egressevidence.PlaneProxy,
+				Transport:            egressevidence.TransportReverse,
+				Location:             egressevidence.LocationHeader,
+				View:                 egressevidence.ViewOriginal,
+				Boundary:             egressevidence.BoundaryUpstreamRequest,
+				Phase:                egressevidence.PhaseIntent,
+				DestinationKind:      egressevidence.DestinationNetwork,
+				DestinationRef:       wantDestRef,
+				DestinationRedaction: wantDestRedaction,
+				PatternClass:         egressevidence.PatternConfigured,
+				RuleID:               "dlp.jwt_token",
+				FindingDisposition:   egressevidence.FindingAuthorize,
+				PlannedByteForm:      egressevidence.ByteFormOriginal,
+				PersistencePolicy:    egressevidence.PersistenceRequired,
+				Authorization: egressevidence.Authorization{
+					Kind:   egressevidence.AuthorizationPermit,
+					Ref:    egressRuleID("audience.JWT Token." + scanner.AudienceRuleSignInBearer),
+					Origin: egressevidence.PolicyOriginBuiltin,
+				},
+			}
+			if !authFn(baseDecision) {
+				t.Fatal("expected qualified sign-in bearer ref to be authorized on SiteReverseHeader")
+			}
+			unqualified := baseDecision
+			unqualified.Authorization.Ref = egressRuleID("audience.JWT Token")
+			if authFn(unqualified) {
+				t.Fatal("ordinary unqualified audience.jwt_token must not be authorized on chatgpt.com")
+			}
+			wrongSite := baseDecision
+			wrongSite.SiteID = SiteReverseBodyOriginal
+			wrongSite.Location = egressevidence.LocationBody
+			if authFn(wrongSite) {
+				t.Fatal("qualified sign-in bearer ref must not be authorized on SiteReverseBodyOriginal")
+			}
+			httpUpstream, _ := url.Parse("http://chatgpt.com")
+			if AuthorizeReverseEgressDecision(reg, cfg, sc, httpUpstream)(baseDecision) {
+				t.Fatal("qualified sign-in bearer ref must not be authorized on non-HTTPS upstream")
+			}
+		})
 	}
 }

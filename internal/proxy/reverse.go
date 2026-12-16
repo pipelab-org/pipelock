@@ -1130,7 +1130,8 @@ func (rp *ReverseProxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request)
 	egressTracker := rp.newReverseEgressTracker(r.Context(), snap)
 	r = r.WithContext(egressTracker.withContext(r.Context()))
 	defer egressTracker.close(r.Context())
-	var submitQualifiedQueryPatterns map[string]struct{}
+	var submitURLAllows []scanner.CredentialAudienceAllow
+	var submitURLWarns []scanner.WarnMatch
 	if cfg.ReverseProxy.Profile == config.ReverseProxyProfileSubmit {
 		urlCheck := rp.metrics.BeginEgressCheck()
 		urlResult := sc.Scan(r.Context(), targetURL)
@@ -1181,14 +1182,8 @@ func (rp *ReverseProxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request)
 				reason)
 			return
 		}
-		for _, allow := range urlResult.CredentialAudienceAllows {
-			if allow.Surface == "url" && allow.QualifiedRule != "" {
-				if submitQualifiedQueryPatterns == nil {
-					submitQualifiedQueryPatterns = make(map[string]struct{})
-				}
-				submitQualifiedQueryPatterns[allow.PatternName] = struct{}{}
-			}
-		}
+		submitURLAllows = urlResult.CredentialAudienceAllows
+		submitURLWarns = urlResult.WarnMatches
 	}
 
 	// Scan request path and query for DLP patterns. Secrets embedded in
@@ -1211,19 +1206,13 @@ func (rp *ReverseProxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request)
 		}
 		filteredMatches, audienceAllows := sc.FilterTextDLPMatchesForDestination(pathDLP.Matches, targetURL, "url")
 		// Preserve only query-qualified grants already validated by sc.Scan on
-		// the full HTTPS targetURL in submit profile, and only when the path
-		// without its query scans clean for those patterns.
-		if len(submitQualifiedQueryPatterns) > 0 && len(filteredMatches) > 0 && r.URL.RawQuery != "" {
+		// the full HTTPS targetURL in submit profile (matching pathQuery suffix
+		// and a clean path without its query), matching exact valueIdentity so
+		// distinct encoded or smuggled tokens are never exempted.
+		if len(submitURLAllows) > 0 && len(filteredMatches) > 0 && r.URL.RawQuery != "" && strings.HasSuffix(targetURL, pathQuery) {
 			pathOnlyDLP := sc.ScanTextForDLP(r.Context(), r.URL.EscapedPath())
 			if pathOnlyDLP.Err() == nil && !pathOnlyDLP.Incomplete && pathOnlyDLP.Clean {
-				kept := filteredMatches[:0]
-				for _, m := range filteredMatches {
-					if _, qualified := submitQualifiedQueryPatterns[m.PatternName]; qualified {
-						continue
-					}
-					kept = append(kept, m)
-				}
-				filteredMatches = kept
+				filteredMatches = sc.FilterQualifiedURLQueryMatches(filteredMatches, submitURLAllows, submitURLWarns)
 			}
 		}
 		pathDLP.Matches = filteredMatches
