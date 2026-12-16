@@ -687,12 +687,20 @@ func TestServerEgressEvidenceRotateDrainsPinnedRequests(t *testing.T) {
 func TestServerEgressEvidenceBoundedCloseTimeout(t *testing.T) {
 	t.Run("stalled_recorder_close_and_shutdown_wait_timeout", func(t *testing.T) {
 		m, cfg, sc, _ := newTestEgressManager(t, nil)
-		m.drainTimeout = 30 * time.Millisecond
-		m.closeTimeout = 50 * time.Millisecond
+		m.drainTimeout = 40 * time.Millisecond
+		m.closeTimeout = 150 * time.Millisecond
+		// Keep report writes fast and non-blocking here so only the fake
+		// recorder close stalls under slow CI storage.
+		m.writeReportFn = func(dst string, data []byte, mode os.FileMode) error {
+			return os.WriteFile(dst, data, mode)
+		}
 		unblock := make(chan struct{})
 		var releaseOnce sync.Once
 		releaseUnblock := func() { releaseOnce.Do(func() { close(unblock) }) }
-		t.Cleanup(releaseUnblock)
+		t.Cleanup(func() {
+			releaseUnblock()
+			m.retireWG.Wait()
+		})
 		closeStarted := make(chan struct{})
 		var closeCount atomic.Int32
 		m.closeRecFn = func(rec *recorder.Recorder) error {
@@ -708,7 +716,7 @@ func TestServerEgressEvidenceBoundedCloseTimeout(t *testing.T) {
 
 		select {
 		case <-closeStarted:
-		case <-time.After(testwait.Deadline(2 * time.Second)):
+		case <-time.After(testwait.Deadline(5 * time.Second)):
 			t.Fatal("recorder close did not start")
 		}
 
@@ -723,7 +731,7 @@ func TestServerEgressEvidenceBoundedCloseTimeout(t *testing.T) {
 			if !ok {
 				t.Fatal("Stats returned false")
 			}
-		case <-time.After(testwait.Deadline(2 * time.Second)):
+		case <-time.After(testwait.Deadline(5 * time.Second)):
 			releaseUnblock()
 			t.Fatal("Stats blocked while recorder retirement was stalled")
 		}
@@ -733,7 +741,7 @@ func TestServerEgressEvidenceBoundedCloseTimeout(t *testing.T) {
 			if err == nil {
 				t.Fatal("expected Rotate to report bounded close timeout")
 			}
-		case <-time.After(testwait.Deadline(2 * time.Second)):
+		case <-time.After(testwait.Deadline(5 * time.Second)):
 			releaseUnblock()
 			t.Fatal("Rotate blocked past bounded close timeout")
 		}
@@ -749,20 +757,27 @@ func TestServerEgressEvidenceBoundedCloseTimeout(t *testing.T) {
 			t.Fatal("expected Close to return cleanup timeout error while prior close is stalled")
 		}
 		releaseUnblock()
+		m.retireWG.Wait()
 	})
 
-	t.Run("stalled_report_publish_is_bounded_and_unverified", func(t *testing.T) {
+	t.Run("stalled_report_publish_is_bounded_and_never_renames_clean_report", func(t *testing.T) {
 		m, cfg, sc, _ := newTestEgressManager(t, nil)
-		m.closeTimeout = 50 * time.Millisecond
+		m.closeTimeout = 150 * time.Millisecond
 		unblock := make(chan struct{})
 		var releaseOnce sync.Once
 		releaseUnblock := func() { releaseOnce.Do(func() { close(unblock) }) }
-		t.Cleanup(releaseUnblock)
+		t.Cleanup(func() {
+			releaseUnblock()
+			m.retireWG.Wait()
+		})
 		writeStarted := make(chan struct{})
-		m.writeReportFn = func(dst string, data []byte, mode os.FileMode) error {
-			close(writeStarted)
-			<-unblock
-			return nil
+		var syncCalls atomic.Int32
+		m.syncTempFn = func(f *os.File) error {
+			if syncCalls.Add(1) == 1 {
+				close(writeStarted)
+				<-unblock
+			}
+			return f.Sync()
 		}
 
 		rotDone := make(chan error, 1)
@@ -770,8 +785,8 @@ func TestServerEgressEvidenceBoundedCloseTimeout(t *testing.T) {
 
 		select {
 		case <-writeStarted:
-		case <-time.After(testwait.Deadline(2 * time.Second)):
-			t.Fatal("report publish did not start")
+		case <-time.After(testwait.Deadline(5 * time.Second)):
+			t.Fatal("report publish temp-file sync did not start")
 		}
 
 		select {
@@ -779,7 +794,7 @@ func TestServerEgressEvidenceBoundedCloseTimeout(t *testing.T) {
 			if err == nil {
 				t.Fatal("expected Rotate to report bounded report-publish timeout")
 			}
-		case <-time.After(testwait.Deadline(2 * time.Second)):
+		case <-time.After(testwait.Deadline(5 * time.Second)):
 			releaseUnblock()
 			t.Fatal("Rotate blocked past bounded report-publish timeout")
 		}
@@ -789,12 +804,140 @@ func TestServerEgressEvidenceBoundedCloseTimeout(t *testing.T) {
 			t.Fatalf("stalled-publish report = (%+v, %v), want unverified", got, ok)
 		}
 
-		// Late write completion must not revert the timed-out run to verified.
-		m.writeReportFn = nil
+		// Release the stalled temp-file sync and wait for the worker to finish.
+		// It must discard its temp file instead of renaming checked_no_findings
+		// into last-report.json or reverting /stats to verified.
 		releaseUnblock()
+		m.retireWG.Wait()
+
+		if gotAfter, okAfter := m.LastClosedReport(); !okAfter || gotAfter.Status != "unverified" {
+			t.Fatalf("post-unblock LastClosedReport = (%+v, %v), want unverified", gotAfter, okAfter)
+		}
+		diskDoc := readReportFile(t, m.recDir)
+		if diskDoc.Report.Status != "unverified" {
+			t.Fatalf("timed-out publisher overwrote last-report.json with %q, want unverified", diskDoc.Report.Status)
+		}
+		entries, err := os.ReadDir(m.reportDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, entry := range entries {
+			if strings.HasPrefix(entry.Name(), ".last-report-") {
+				t.Fatalf("aborted temp report file left behind: %s", entry.Name())
+			}
+		}
+
+		// Restore normal close timeout before final graceful Close.
+		m.closeTimeout = egressCloseTimeout
 		if err := m.Close(false); err != nil {
 			t.Fatalf("Close after unblocking publish: %v", err)
 		}
+	})
+
+	t.Run("stalled_final_probe_is_bounded_and_unverified", func(t *testing.T) {
+		m, cfg, sc, _ := newTestEgressManager(t, nil)
+		m.probeTimeout = 120 * time.Millisecond
+		unblock := make(chan struct{})
+		var releaseOnce sync.Once
+		releaseUnblock := func() { releaseOnce.Do(func() { close(unblock) }) }
+		t.Cleanup(func() {
+			releaseUnblock()
+			m.retireWG.Wait()
+		})
+		probeStarted := make(chan struct{})
+		var probeCalls atomic.Int32
+		m.healthCheckFn = func() bool {
+			if probeCalls.Add(1) == 1 {
+				close(probeStarted)
+				<-unblock
+			}
+			return true
+		}
+
+		rotDone := make(chan error, 1)
+		go func() { rotDone <- m.Rotate(cfg, sc) }()
+
+		select {
+		case <-probeStarted:
+		case <-time.After(testwait.Deadline(5 * time.Second)):
+			t.Fatal("final health probe did not start")
+		}
+
+		select {
+		case err := <-rotDone:
+			if err == nil {
+				t.Fatal("expected Rotate to report bounded final health probe timeout")
+			}
+		case <-time.After(testwait.Deadline(5 * time.Second)):
+			releaseUnblock()
+			t.Fatal("Rotate blocked past bounded final health probe timeout")
+		}
+
+		got, ok := m.LastClosedReport()
+		if !ok || got.Status != "unverified" {
+			t.Fatalf("stalled-probe report = (%+v, %v), want unverified", got, ok)
+		}
+
+		releaseUnblock()
+		m.retireWG.Wait()
+		if gotAfter, okAfter := m.LastClosedReport(); !okAfter || gotAfter.Status != "unverified" {
+			t.Fatalf("late probe changed report to (%+v, %v), want unverified", gotAfter, okAfter)
+		}
+		m.probeTimeout = egressCloseTimeout
+		if err := m.Close(false); err != nil {
+			t.Fatalf("Close after stalled probe: %v", err)
+		}
+	})
+
+	t.Run("periodic_sampler_exits_promptly_on_shutdown_while_probe_stalled", func(t *testing.T) {
+		m, _, _, _ := newTestEgressManager(t, nil)
+		m.healthInterval = 20 * time.Millisecond
+		m.probeTimeout = 5 * time.Second
+		unblock := make(chan struct{})
+		var releaseOnce sync.Once
+		releaseUnblock := func() { releaseOnce.Do(func() { close(unblock) }) }
+		t.Cleanup(func() {
+			releaseUnblock()
+			m.retireWG.Wait()
+			_ = m.Close(false)
+		})
+		probeStarted := make(chan struct{})
+		var probeCalls atomic.Int32
+		m.healthCheckFn = func() bool {
+			if probeCalls.Add(1) == 1 {
+				close(probeStarted)
+				<-unblock
+			}
+			return true
+		}
+
+		ctx, cancel := context.WithCancel(t.Context())
+		var wg sync.WaitGroup
+		m.Start(ctx, &wg)
+
+		select {
+		case <-probeStarted:
+		case <-time.After(testwait.Deadline(5 * time.Second)):
+			cancel()
+			t.Fatal("periodic health probe did not start")
+		}
+
+		// Canceling shutdown ctx must unblock the joined sampler goroutine
+		// without waiting for the stalled probe to return.
+		cancel()
+		joined := make(chan struct{})
+		go func() {
+			wg.Wait()
+			close(joined)
+		}()
+		select {
+		case <-joined:
+		case <-time.After(testwait.Deadline(2 * time.Second)):
+			releaseUnblock()
+			t.Fatal("periodic sampler hung lifecycleWG.Wait while storage probe was stalled")
+		}
+		releaseUnblock()
+		m.retireWG.Wait()
 	})
 }
 
@@ -1063,6 +1206,147 @@ func TestServerReloadAbortsOnEgressPrepareFailure(t *testing.T) {
 			t.Fatalf("live mode changed to %q after closed-manager reload refusal, want %q", srv.proxy.ConfigPtr().Load().Mode, origMode)
 		}
 	})
+
+	t.Run("shutdown_waits_for_inflight_reload_and_rejects_new_reloads", func(t *testing.T) {
+		srv, cfgPath, _ := newReloadServer(t, false)
+		ctx, cancel := context.WithCancel(t.Context())
+		h := startServerAsync(ctx, srv)
+		t.Cleanup(func() {
+			cancel()
+			_ = h.wait()
+		})
+		waitServerReady(t, srv, h)
+
+		reloadPaused := make(chan struct{})
+		releaseReload := make(chan struct{})
+		var releaseOnce sync.Once
+		unlockReload := func() { releaseOnce.Do(func() { close(releaseReload) }) }
+		t.Cleanup(unlockReload)
+		var pausedOnce sync.Once
+		t.Cleanup(setReloadBeforeProxySwapHookForTest(func(s *Server) {
+			if s != srv {
+				return
+			}
+			pausedOnce.Do(func() {
+				close(reloadPaused)
+				<-releaseReload
+			})
+		}))
+
+		reloadCfg1, err := config.Load(cfgPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		reloadCfg1.Mode = config.ModeStrict
+		reload1Done := make(chan error, 1)
+		go func() { reload1Done <- srv.Reload(reloadCfg1) }()
+
+		select {
+		case <-reloadPaused:
+		case <-time.After(testwait.Deadline(5 * time.Second)):
+			t.Fatal("in-flight reload did not reach swap hook")
+		}
+
+		// Begin shutdown while the in-flight reload holds s.reloadMu. Shutdown
+		// must wait for that reload before closing egress evidence.
+		cancel()
+		select {
+		case <-h.done:
+			unlockReload()
+			t.Fatal("server shutdown finished before in-flight reload completed")
+		case <-time.After(80 * time.Millisecond):
+		}
+
+		unlockReload()
+		select {
+		case err := <-reload1Done:
+			if err != nil {
+				t.Fatalf("in-flight reload failed: %v", err)
+			}
+		case <-time.After(testwait.Deadline(5 * time.Second)):
+			t.Fatal("in-flight reload did not finish")
+		}
+		if err := h.wait(); err != nil {
+			t.Fatalf("Start shutdown: %v", err)
+		}
+
+		// Once shuttingDown is latched, any subsequent Reload must be rejected
+		// early without mutating live policy or active run state.
+		modeAfterShutdown := srv.proxy.ConfigPtr().Load().Mode
+		reloadCfg2, err := config.Load(cfgPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		reloadCfg2.Mode = config.ModeAudit
+		err = srv.Reload(reloadCfg2)
+		if err == nil || !strings.Contains(err.Error(), "shutting down") {
+			t.Fatalf("post-shutdown Reload err = %v, want shutting down rejection", err)
+		}
+		if srv.proxy.ConfigPtr().Load().Mode != modeAfterShutdown {
+			t.Fatalf("policy mutated after shutdown rejection: got %q want %q", srv.proxy.ConfigPtr().Load().Mode, modeAfterShutdown)
+		}
+	})
+
+	t.Run("bind_failure_keeps_startup_report_unverified", func(t *testing.T) {
+		upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(http.StatusOK)
+		}))
+		t.Cleanup(upstream.Close)
+
+		// Occupy the reverse-proxy listen address so Start fails to bind.
+		occupied, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = occupied.Close() })
+
+		tmp := t.TempDir()
+		recDir := filepath.Join(tmp, "recorder")
+		keyPath := writeTestReceiptSigningKey(t, tmp)
+		cfgYAML := strings.Join([]string{
+			"mode: balanced",
+			"dlp:",
+			"  scan_env: false",
+			"request_body_scanning:",
+			"  enabled: true",
+			"  action: block",
+			"  scan_headers: true",
+			"  header_mode: all",
+			"reverse_proxy:",
+			"  enabled: true",
+			"  listen: " + occupied.Addr().String(),
+			"  upstream: " + upstream.URL,
+			"flight_recorder:",
+			"  enabled: true",
+			"  dir: " + recDir,
+			"  signing_key_path: " + keyPath,
+			"  sign_checkpoints: true",
+			"  evidence_health:",
+			"    enabled: true",
+		}, "\n") + "\n"
+		cfgPath := filepath.Join(tmp, "pipelock.yaml")
+		if err := os.WriteFile(cfgPath, []byte(cfgYAML), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		var outBuf, errBuf bytes.Buffer
+		srv, err := NewServer(ServerOpts{
+			ConfigFile:    cfgPath,
+			Listen:        freeLoopbackAddr(t),
+			ListenChanged: true,
+			Stdout:        &outBuf,
+			Stderr:        &errBuf,
+		})
+		if err != nil {
+			t.Fatalf("NewServer: %v", err)
+		}
+		if err := srv.Start(t.Context()); err == nil {
+			t.Fatal("expected Start to fail on occupied reverse_proxy.listen")
+		}
+		doc := readReportFile(t, recDir)
+		if doc.Report.Status != "unverified" {
+			t.Fatalf("bind-failure last-report.json = %+v, want unverified (must not certify coverage when listener never bound)", doc)
+		}
+	})
 }
 
 func TestServerEgressEvidenceLifecycleHardening(t *testing.T) {
@@ -1288,6 +1572,102 @@ func TestServerEgressEvidenceLifecycleHardening(t *testing.T) {
 		}
 		if got, ok := mSubmit.LastClosedReport(); !ok || got.Status != "checked_no_findings" {
 			t.Fatalf("submit profile clean report = (%+v, %v), want checked_no_findings", got, ok)
+		}
+	})
+
+	t.Run("rotation_on_first_finding_releases_old_pin_during_slow_response", func(t *testing.T) {
+		upstreamEntered := make(chan struct{}, 2)
+		releaseResponse := make(chan struct{})
+		var releaseOnce sync.Once
+		unlockResponse := func() { releaseOnce.Do(func() { close(releaseResponse) }) }
+		t.Cleanup(unlockResponse)
+		var reqNum atomic.Int32
+		upstreamSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			if reqNum.Add(1) == 2 {
+				upstreamEntered <- struct{}{}
+				<-releaseResponse
+			}
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"ok":true}`))
+		}))
+		t.Cleanup(upstreamSrv.Close)
+		upstreamURL, err := url.Parse(upstreamSrv.URL)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		m, cfg, sc, _ := newTestEgressManager(t, func(c *config.Config) {
+			c.ReverseProxy.Upstream = upstreamSrv.URL
+			c.FlightRecorder.RequireReceipts = true
+		})
+		m.maxDecisions = 1
+		m.drainTimeout = 100 * time.Millisecond
+		t.Cleanup(func() { _ = m.Close(false) })
+		if err := m.Rotate(cfg, sc); err != nil {
+			t.Fatalf("initial Rotate: %v", err)
+		}
+
+		var cfgPtr atomic.Pointer[config.Config]
+		cfgPtr.Store(cfg)
+		var scPtr atomic.Pointer[scanner.Scanner]
+		scPtr.Store(sc)
+		rp := proxy.NewReverseProxy(upstreamURL, &cfgPtr, &scPtr, audit.NewNop(), metrics.New(), nil, nil, nil)
+		_, rcptPriv, err := ed25519.GenerateKey(rand.Reader)
+		if err != nil {
+			t.Fatal(err)
+		}
+		rcptRec, err := recorder.NewWithScanner(recorder.Config{Enabled: true, Dir: t.TempDir(), Redact: true, SignCheckpoints: true}, sc, rcptPriv)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = rcptRec.Close() })
+		var emPtr atomic.Pointer[receipt.Emitter]
+		emPtr.Store(receipt.NewEmitter(receipt.EmitterConfig{
+			Recorder:   rcptRec,
+			PrivKey:    rcptPriv,
+			ConfigHash: cfg.CanonicalPolicyHash(),
+			Principal:  "local",
+			Actor:      "pipelock",
+		}))
+		rp.SetReceiptEmitter(&emPtr)
+		rp.SetEgressEvidenceRun(m.RunPtr())
+		rp.SetEgressEvidenceRotate(m.RotateOnCapacity)
+
+		sendWarn := func() int {
+			req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/benign", strings.NewReader(`{"note":"BENIGN_EGRESS_MARKER"}`))
+			req.Header.Set("Content-Type", "application/json")
+			w := httptest.NewRecorder()
+			rp.ServeHTTP(w, req)
+			return w.Code
+		}
+
+		// Request 1 fills the active run (maxDecisions=1) and completes.
+		if code := sendWarn(); code != http.StatusOK {
+			t.Fatalf("request 1 status = %d, want 200", code)
+		}
+
+		// Request 2 hits capacity on its FIRST finding, rotates to a new run,
+		// and holds the upstream response open past m.drainTimeout.
+		req2Done := make(chan int, 1)
+		go func() { req2Done <- sendWarn() }()
+
+		select {
+		case <-upstreamEntered:
+		case <-time.After(testwait.Deadline(5 * time.Second)):
+			t.Fatal("request 2 did not reach upstream after capacity rotation")
+		}
+
+		// Because request 2 had no pending tickets on the full run, it must
+		// have released the full run's pin immediately so the full run drains
+		// cleanly and reports findings while request 2 is still streaming.
+		testwait.For(t, 5*time.Second, func() bool {
+			got, ok := m.LastClosedReport()
+			return ok && got.Status == "findings" && got.Observed.Decisions == 1 && got.Observed.PairedAll
+		}, "full run drains cleanly while slow post-rotation response is still open")
+
+		unlockResponse()
+		if code := <-req2Done; code != http.StatusOK {
+			t.Fatalf("request 2 status = %d, want 200", code)
 		}
 	})
 }

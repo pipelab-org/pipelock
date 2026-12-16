@@ -677,6 +677,7 @@ func (rp *ReverseProxyHandler) SetRedactionRuntimePtr(ptr *atomic.Pointer[redact
 
 type reverseRuntimeSnapshot struct {
 	egressRun        *egresswriter.Run
+	releaseEgressRun func()
 	cfg              *config.Config
 	sc               *scanner.Scanner
 	edition          edition.Edition
@@ -737,6 +738,7 @@ func (rp *ReverseProxyHandler) snapshotAndAcquire() (reverseRuntimeSnapshot, fun
 			return snap, releaseSc, true
 		}
 		if releaseRun, runOK := snap.egressRun.BeginUse(); runOK {
+			snap.releaseEgressRun = releaseRun
 			return snap, func() {
 				releaseRun()
 				releaseSc()

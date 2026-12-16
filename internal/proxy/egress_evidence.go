@@ -266,7 +266,7 @@ type reverseEgressTracker struct {
 	sc               *scanner.Scanner
 	run              *egresswriter.Run
 	rotateOnCapacity func(*egresswriter.Run) (*egresswriter.Run, func(), error)
-	releases         []func()
+	runPins          map[*egresswriter.Run]func()
 	upstream         *url.URL
 	actionID         string
 	activeSite       egressevidence.SiteID
@@ -305,9 +305,14 @@ func (rp *ReverseProxyHandler) newReverseEgressTracker(ctx context.Context, snap
 	if run == nil && !required {
 		return nil
 	}
+	var pins map[*egresswriter.Run]func()
+	if run != nil && snap.releaseEgressRun != nil {
+		pins = map[*egresswriter.Run]func(){run: snap.releaseEgressRun}
+	}
 	return &reverseEgressTracker{
 		run: run, required: required, ctx: ctx, sc: snap.sc,
 		rotateOnCapacity: rp.egressRotateFn,
+		runPins:          pins,
 		upstream:         rp.upstream,
 		actionID:         receiptcontent.NewGeneratedID().String(),
 	}
@@ -393,9 +398,39 @@ func (t *reverseEgressTracker) admitIntent(ctx context.Context, d egressevidence
 			return run, nil, nil
 		}
 		if release != nil {
-			t.releases = append(t.releases, release)
+			if t.runPins == nil {
+				t.runPins = make(map[*egresswriter.Run]func())
+			}
+			if prev := t.runPins[nextRun]; prev != nil {
+				// Keep one pin per distinct run; release any duplicate handle.
+				release()
+			} else {
+				t.runPins[nextRun] = release
+			}
 		}
 		t.run = nextRun
+		if !t.hasPendingFor(run) {
+			t.releaseRunPin(run)
+		}
+	}
+}
+
+func (t *reverseEgressTracker) hasPendingFor(run *egresswriter.Run) bool {
+	for _, p := range t.pending {
+		if p.run == run {
+			return true
+		}
+	}
+	return false
+}
+
+func (t *reverseEgressTracker) releaseRunPin(run *egresswriter.Run) {
+	if t == nil || run == nil || t.runPins == nil {
+		return
+	}
+	if rel := t.runPins[run]; rel != nil {
+		delete(t.runPins, run)
+		rel()
 	}
 }
 
@@ -547,19 +582,18 @@ func (t *reverseEgressTracker) trackForward(r *http.Request) (*http.Request, fun
 	}
 }
 
-// close finishes any unreleased tickets and releases any replacement runs
-// pinned mid-request via capacity rotation.
+// close finishes any unreleased tickets and releases any pinned runs.
 func (t *reverseEgressTracker) close(ctx context.Context) {
 	if t == nil {
 		return
 	}
 	t.finishUnreleased(ctx)
-	for _, release := range t.releases {
+	for run, release := range t.runPins {
+		delete(t.runPins, run)
 		if release != nil {
 			release()
 		}
 	}
-	t.releases = nil
 }
 
 func (t *reverseEgressTracker) finishForwarded(ctx context.Context, written bool) {
