@@ -200,3 +200,42 @@ func BenchmarkEgressCollectionParallel(b *testing.B) {
 		})
 	}
 }
+
+func TestEgressCollectionConcurrentRollover(t *testing.T) {
+	m := New()
+	now := m.collection.start
+	m.collection.now = func() time.Time { return now }
+	const workers = 32
+	const iterations = 128
+	var pending [workers]EgressCheck
+	for i := range pending {
+		pending[i] = m.BeginEgressCheck()
+	}
+	now = now.Add(time.Minute)
+	var wg sync.WaitGroup
+	start := make(chan struct{})
+	for _, ticket := range pending {
+		wg.Go(func() {
+			<-start
+			ticket.Finish(EgressFinding)
+			for i := range iterations {
+				m.BeginEgressCheck().Finish(EgressFinding)
+				if i%16 == 0 {
+					r := m.collection.snapshot()
+					if r.Finished != r.Findings || r.Finished > r.Started || r.Previous == nil || r.Previous.Started != workers || r.Previous.Finished != 0 || r.Previous.Status != "unverified" {
+						t.Errorf("incoherent concurrent snapshot: %+v previous=%+v", r, r.Previous)
+						return
+					}
+				}
+			}
+		})
+	}
+	close(start)
+	wg.Wait()
+	now = now.Add(time.Minute)
+	r := readCollection(t, m)
+	const checks = workers * iterations
+	if r.Started != checks+workers || r.Finished != r.Started || r.Findings != r.Finished || r.Status != "findings" || r.Previous == nil || r.Previous.Started != checks || r.Previous.Finished != checks || r.Previous.Findings != checks || r.Previous.Status != "findings" {
+		t.Fatalf("lost or duplicated updates: %+v previous=%+v", r, r.Previous)
+	}
+}

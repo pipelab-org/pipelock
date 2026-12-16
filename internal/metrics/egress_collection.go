@@ -4,6 +4,7 @@
 package metrics
 
 import (
+	"math/rand/v2"
 	"sync"
 	"time"
 )
@@ -44,7 +45,7 @@ type collectionReport struct {
 // Reserve an obligation before scanning so an absent result cannot look
 // like an absence of findings. The collector retains no per-request data.
 type egressCollection struct {
-	mu             sync.Mutex
+	shards         [32]collectionShard
 	start          time.Time
 	now            func() time.Time
 	total, current collectionCounts
@@ -53,11 +54,33 @@ type egressCollection struct {
 	prior          collectionWindow
 }
 
+// A check only touches its own shard. Changing the window or reading a
+// snapshot takes all shards in order, so each operation sees one interval.
+type collectionShard struct {
+	mu             sync.Mutex
+	total, current collectionCounts
+}
+
+func (c *egressCollection) lockAll() {
+	for i := range c.shards {
+		c.shards[i].mu.Lock()
+	}
+}
+
+func (c *egressCollection) unlockExcept(keep *collectionShard) {
+	for i := range c.shards {
+		if &c.shards[i] != keep {
+			c.shards[i].mu.Unlock()
+		}
+	}
+}
+
 // EgressCheck belongs to one invocation. Copies share the same completion.
 type (
 	EgressCheck struct{ ticket *checkTicket }
 	checkTicket struct {
 		owner *egressCollection
+		shard *collectionShard
 		index time.Duration
 		done  bool
 	}
@@ -68,18 +91,32 @@ func (m *Metrics) BeginEgressCheck() EgressCheck {
 	if m == nil {
 		return EgressCheck{}
 	}
-	return EgressCheck{ticket: &checkTicket{owner: &m.collection, index: m.collection.begin()}}
+	t := m.collection.begin()
+	return EgressCheck{ticket: &t}
 }
 
 // Keep the lock outside the ticket constructor so the compiler can inline
 // BeginEgressCheck and stack-allocate tickets that stay with one caller.
-func (c *egressCollection) begin() time.Duration {
-	c.mu.Lock()
-	defer c.mu.Unlock()
+func (c *egressCollection) begin() checkTicket {
+	s := &c.shards[rand.IntN(len(c.shards))] // #nosec G404 -- load distribution only.
+	c.lockCurrent(s)
+	defer s.mu.Unlock()
+	s.total.Started++
+	s.current.Started++
+	return checkTicket{owner: c, shard: s, index: c.index}
+}
+
+// Never upgrade a shard lock in place. On rollover, read the clock
+// again under all locks and retain this shard until its update completes.
+func (c *egressCollection) lockCurrent(s *collectionShard) {
+	s.mu.Lock()
+	if !c.start.IsZero() && c.clock().Sub(c.start)/time.Minute <= c.index {
+		return
+	}
+	s.mu.Unlock()
+	c.lockAll()
 	c.advance()
-	c.total.Started++
-	c.current.Started++
-	return c.index
+	c.unlockExcept(s)
 }
 
 // Finish records at most one outcome. A late result contributes to the run
@@ -90,16 +127,15 @@ func (check EgressCheck) Finish(result EgressResult) {
 		return
 	}
 	c := t.owner
-	c.mu.Lock()
-	defer c.mu.Unlock()
+	c.lockCurrent(t.shard)
+	defer t.shard.mu.Unlock()
 	if t.done {
 		return
 	}
 	t.done = true
-	c.advance()
-	c.total.finish(result)
+	t.shard.total.finish(result)
 	if t.index == c.index {
-		c.current.finish(result)
+		t.shard.current.finish(result)
 	}
 }
 
@@ -124,12 +160,28 @@ func (n collectionCounts) window(start, end time.Time) collectionWindow {
 	return collectionWindow{collectionCounts: n, Start: start.UTC(), End: end.UTC(), Status: status}
 }
 
+func (c *egressCollection) clock() time.Time {
+	if c.now != nil {
+		return c.now()
+	}
+	return time.Now()
+}
+
+func (n *collectionCounts) drain(delta *collectionCounts) {
+	n.Started += delta.Started
+	n.Finished += delta.Finished
+	n.Incomplete += delta.Incomplete
+	n.Findings += delta.Findings
+	*delta = collectionCounts{}
+}
+
 // Minute windows are half-open, anchored to process-local initialization.
 // Advance lazily in constant space, including across quiet periods.
 func (c *egressCollection) advance() time.Time {
-	now := time.Now()
-	if c.now != nil {
-		now = c.now()
+	now := c.clock()
+	for i := range c.shards {
+		c.total.drain(&c.shards[i].total)
+		c.current.drain(&c.shards[i].current)
 	}
 	if c.start.IsZero() {
 		c.start = now
@@ -150,8 +202,8 @@ func (c *egressCollection) advance() time.Time {
 }
 
 func (c *egressCollection) snapshot() collectionReport {
-	c.mu.Lock()
-	defer c.mu.Unlock()
+	c.lockAll()
+	defer c.unlockExcept(nil)
 	now := c.advance()
 	r := collectionReport{collectionWindow: c.total.window(c.start, now), Scope: "local_checks"}
 	if c.index > 0 {
@@ -168,15 +220,15 @@ func (m *Metrics) BeginEgressTransition() func() {
 		return func() {}
 	}
 	c := &m.collection
-	c.mu.Lock()
+	c.lockAll()
 	c.advance()
 	c.transitions++
 	c.total.Interrupted = true
 	c.current.Interrupted = true
-	c.mu.Unlock()
+	c.unlockExcept(nil)
 	return sync.OnceFunc(func() {
-		c.mu.Lock()
-		defer c.mu.Unlock()
+		c.lockAll()
+		defer c.unlockExcept(nil)
 		c.advance()
 		c.transitions--
 	})
