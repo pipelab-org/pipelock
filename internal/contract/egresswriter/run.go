@@ -65,6 +65,44 @@ func (r *Run) Scope() egressevidence.HealthScope {
 	return r.scope
 }
 
+// Start returns the run's UTC opening timestamp.
+func (r *Run) Start() time.Time {
+	if r == nil {
+		return time.Time{}
+	}
+	return r.start
+}
+
+// Session returns the dedicated recorder session ID bound to this run.
+func (r *Run) Session() string {
+	if r == nil || r.writer == nil {
+		return ""
+	}
+	return r.writer.Session()
+}
+
+// Registry returns the immutable site registry pinned to this run.
+func (r *Run) Registry() *egressevidence.Registry {
+	if r == nil || r.writer == nil {
+		return nil
+	}
+	return r.writer.cfg.Registry
+}
+
+// HealthError reports any terminal writer fault or sticky run interruption.
+func (r *Run) HealthError() error {
+	if r == nil || r.writer == nil {
+		return ErrWriterUnavailable
+	}
+	if err := r.writer.HealthError(); err != nil {
+		return err
+	}
+	if r.interrupted.Load() {
+		return ErrWriterUnavailable
+	}
+	return nil
+}
+
 // Observe accepts closed segments only from the trusted local monitor.
 // Producer events, including successful appends, never supply health segments.
 func (r *Run) Observe(scope egressevidence.HealthScope, s egressevidence.CoverageSegment) error {

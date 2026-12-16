@@ -1,0 +1,418 @@
+// Copyright 2026 Josh Waldrep
+// SPDX-License-Identifier: Apache-2.0
+
+package proxy
+
+import (
+	"context"
+	"net/http"
+	"net/url"
+	"strings"
+	"sync/atomic"
+
+	"github.com/luckyPipewrench/pipelock/internal/config"
+	"github.com/luckyPipewrench/pipelock/internal/contract/egresswriter"
+	"github.com/luckyPipewrench/pipelock/internal/destination"
+	"github.com/luckyPipewrench/pipelock/internal/egressevidence"
+	"github.com/luckyPipewrench/pipelock/internal/receiptcontent"
+	"github.com/luckyPipewrench/pipelock/internal/scanner"
+)
+
+const (
+	// Wired reverse-proxy classification site IDs. This registry covers only
+	// the boundaries instrumented on ReverseProxyHandler; it never claims
+	// whole-proxy or multi-transport completeness.
+	SiteReverseURLTarget         egressevidence.SiteID = "reverse.upstream_request.url.original.target"
+	SiteReverseURLPath           egressevidence.SiteID = "reverse.upstream_request.url.original.path"
+	SiteReverseHeader            egressevidence.SiteID = "reverse.upstream_request.header.original.headers"
+	SiteReverseBodyOriginal      egressevidence.SiteID = "reverse.upstream_request.body.original.content"
+	SiteReverseBodyPostTransform egressevidence.SiteID = "reverse.upstream_request.body.post_transform.content"
+
+	// ReverseProxyEgressScope labels operator reports emitted by this wiring.
+	ReverseProxyEgressScope = "reverse_proxy"
+)
+
+var reverseProxyWiredSites = []egressevidence.Site{
+	{
+		ID:        SiteReverseURLTarget,
+		Plane:     egressevidence.PlaneProxy,
+		Transport: egressevidence.TransportReverse,
+		Location:  egressevidence.LocationURL,
+		View:      egressevidence.ViewOriginal,
+		Boundary:  egressevidence.BoundaryUpstreamRequest,
+	},
+	{
+		ID:        SiteReverseURLPath,
+		Plane:     egressevidence.PlaneProxy,
+		Transport: egressevidence.TransportReverse,
+		Location:  egressevidence.LocationURL,
+		View:      egressevidence.ViewOriginal,
+		Boundary:  egressevidence.BoundaryUpstreamRequest,
+	},
+	{
+		ID:        SiteReverseHeader,
+		Plane:     egressevidence.PlaneProxy,
+		Transport: egressevidence.TransportReverse,
+		Location:  egressevidence.LocationHeader,
+		View:      egressevidence.ViewOriginal,
+		Boundary:  egressevidence.BoundaryUpstreamRequest,
+	},
+	{
+		ID:        SiteReverseBodyOriginal,
+		Plane:     egressevidence.PlaneProxy,
+		Transport: egressevidence.TransportReverse,
+		Location:  egressevidence.LocationBody,
+		View:      egressevidence.ViewOriginal,
+		Boundary:  egressevidence.BoundaryUpstreamRequest,
+	},
+	{
+		ID:        SiteReverseBodyPostTransform,
+		Plane:     egressevidence.PlaneProxy,
+		Transport: egressevidence.TransportReverse,
+		Location:  egressevidence.LocationBody,
+		View:      egressevidence.ViewPostTransform,
+		Boundary:  egressevidence.BoundaryUpstreamRequest,
+	},
+}
+
+// ReverseProxyEgressRegistry returns a fresh immutable registry of the wired
+// reverse-proxy classification boundaries.
+func ReverseProxyEgressRegistry() (*egressevidence.Registry, error) {
+	return egressevidence.NewRegistry(reverseProxyWiredSites)
+}
+
+// AuthorizeReverseEgressDecision builds the WriterConfig.Authorize callback
+// bound to one immutable reverse-proxy configuration snapshot.
+func AuthorizeReverseEgressDecision(reg *egressevidence.Registry, cfg *config.Config) func(egressevidence.Decision) bool {
+	wantPersistence := egressevidence.PersistenceBestEffort
+	if cfg != nil && cfg.FlightRecorder.RequireReceipts {
+		wantPersistence = egressevidence.PersistenceRequired
+	}
+	return func(d egressevidence.Decision) bool {
+		if reg == nil || d.ValidateAt(reg) != nil {
+			return false
+		}
+		if d.Transport != egressevidence.TransportReverse || d.DestinationKind != egressevidence.DestinationNetwork {
+			return false
+		}
+		if d.PersistencePolicy != wantPersistence {
+			return false
+		}
+		switch d.FindingDisposition {
+		case egressevidence.FindingAuthorize:
+			return d.Authorization.Kind == egressevidence.AuthorizationPermit &&
+				d.Authorization.Origin == egressevidence.PolicyOriginBuiltin
+		case egressevidence.FindingExempt:
+			return d.Authorization.Kind == egressevidence.AuthorizationExemption
+		case egressevidence.FindingBlock, egressevidence.FindingRedact, egressevidence.FindingObserve:
+			return d.Authorization.Kind == egressevidence.AuthorizationNone
+		default:
+			return false
+		}
+	}
+}
+
+// SetEgressEvidenceRun attaches the atomic pointer to the active signed
+// egress-evidence run for this reverse-proxy handler. When unset or nil, no
+// secret_egress_decision_v1 receipts are emitted and existing behavior is
+// unchanged.
+func (rp *ReverseProxyHandler) SetEgressEvidenceRun(ptr *atomic.Pointer[egresswriter.Run]) {
+	if rp == nil {
+		return
+	}
+	rp.egressRunPtr = ptr
+}
+
+type pendingReverseDecision struct {
+	ticket      *egresswriter.Pending
+	plannedForm egressevidence.ByteForm
+}
+
+type reverseEgressTracker struct {
+	run      *egresswriter.Run
+	upstream *url.URL
+	actionID string
+	pending  []pendingReverseDecision
+}
+
+type reverseEgressTrackerKey struct{}
+
+func (t *reverseEgressTracker) withContext(ctx context.Context) context.Context {
+	if t == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, reverseEgressTrackerKey{}, t)
+}
+
+func reverseEgressTrackerFromContext(ctx context.Context) *reverseEgressTracker {
+	if ctx == nil {
+		return nil
+	}
+	t, _ := ctx.Value(reverseEgressTrackerKey{}).(*reverseEgressTracker)
+	return t
+}
+
+func (rp *ReverseProxyHandler) newReverseEgressTracker() *reverseEgressTracker {
+	if rp == nil || rp.egressRunPtr == nil {
+		return nil
+	}
+	run := rp.egressRunPtr.Load()
+	if run == nil {
+		return nil
+	}
+	return &reverseEgressTracker{
+		run:      run,
+		upstream: rp.upstream,
+		actionID: receiptcontent.NewGeneratedID().String(),
+	}
+}
+
+func (t *reverseEgressTracker) buildDecision(
+	siteID egressevidence.SiteID,
+	patternClass egressevidence.PatternClass,
+	ruleID string,
+	disposition egressevidence.FindingDisposition,
+	plannedForm egressevidence.ByteForm,
+	auth egressevidence.Authorization,
+) (egressevidence.Decision, bool) {
+	if t == nil || t.run == nil {
+		return egressevidence.Decision{}, false
+	}
+	reg := t.run.Registry()
+	if reg == nil {
+		return egressevidence.Decision{}, false
+	}
+	site, ok := reg.Lookup(siteID)
+	if !ok {
+		return egressevidence.Decision{}, false
+	}
+	destRef, destRedaction := reverseEgressDestination(t.upstream)
+	decisionID := receiptcontent.NewGeneratedID().String()
+	if decisionID == t.actionID {
+		decisionID = receiptcontent.NewGeneratedID().String()
+	}
+	return egressevidence.Decision{
+		Version:              egressevidence.ContractVersion,
+		ActionID:             t.actionID,
+		DecisionID:           decisionID,
+		SiteID:               site.ID,
+		Plane:                site.Plane,
+		Transport:            site.Transport,
+		Location:             site.Location,
+		View:                 site.View,
+		Boundary:             site.Boundary,
+		Phase:                egressevidence.PhaseIntent,
+		DestinationKind:      egressevidence.DestinationNetwork,
+		DestinationRef:       destRef,
+		DestinationRedaction: destRedaction,
+		PatternClass:         patternClass,
+		RuleID:               egressRuleID(ruleID),
+		FindingDisposition:   disposition,
+		PlannedByteForm:      plannedForm,
+		Authorization:        auth,
+	}, true
+}
+
+// recordBlocked emits a signed intent + unreleased outcome for a blocked DLP
+// finding. Any writer error still leaves the request blocked and interrupts
+// the run so its report stays unverified.
+func (t *reverseEgressTracker) recordBlocked(
+	ctx context.Context,
+	siteID egressevidence.SiteID,
+	patternClass egressevidence.PatternClass,
+	ruleID string,
+) {
+	d, ok := t.buildDecision(
+		siteID, patternClass, ruleID,
+		egressevidence.FindingBlock, egressevidence.ByteFormNone,
+		egressevidence.Authorization{Kind: egressevidence.AuthorizationNone},
+	)
+	if !ok {
+		return
+	}
+	ticket, err := t.run.Before(ctx, d)
+	if err != nil || ticket == nil {
+		return
+	}
+	_ = ticket.Finish(ctx, egressevidence.Outcome{
+		Release:  egressevidence.ReleaseNone,
+		ByteForm: egressevidence.ByteFormNone,
+	})
+}
+
+// recordForward emits a signed intent before forwarding bytes on a finding
+// decision (observe, redact, or credential-audience authorization). Under
+// flight_recorder.require_receipts, a non-nil error must block the request
+// before any upstream bytes are sent.
+func (t *reverseEgressTracker) recordForward(
+	ctx context.Context,
+	siteID egressevidence.SiteID,
+	patternClass egressevidence.PatternClass,
+	ruleID string,
+	disposition egressevidence.FindingDisposition,
+	plannedForm egressevidence.ByteForm,
+	auth egressevidence.Authorization,
+) error {
+	d, ok := t.buildDecision(siteID, patternClass, ruleID, disposition, plannedForm, auth)
+	if !ok {
+		return nil
+	}
+	ticket, err := t.run.Before(ctx, d)
+	if err != nil {
+		return err
+	}
+	if ticket != nil {
+		t.pending = append(t.pending, pendingReverseDecision{ticket: ticket, plannedForm: plannedForm})
+	}
+	return nil
+}
+
+// recordAudienceAllows records signed intents for built-in credential-audience
+// permits before forwarding.
+func (t *reverseEgressTracker) recordAudienceAllows(
+	ctx context.Context,
+	siteID egressevidence.SiteID,
+	allows []scanner.CredentialAudienceAllow,
+) error {
+	if t == nil || len(allows) == 0 {
+		return nil
+	}
+	for _, allow := range allows {
+		cls := egressevidence.PatternConfigured
+		if config.IsCoreDLPPatternName(allow.PatternName) {
+			cls = egressevidence.PatternCoreFloor
+		}
+		err := t.recordForward(
+			ctx, siteID, cls, allow.PatternName,
+			egressevidence.FindingAuthorize, egressevidence.ByteFormOriginal,
+			egressevidence.Authorization{
+				Kind:   egressevidence.AuthorizationPermit,
+				Ref:    egressRuleID("audience." + allow.PatternName),
+				Origin: egressevidence.PolicyOriginBuiltin,
+			},
+		)
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// finishUnreleased closes any open forward-intent tickets as ReleaseNone when
+// a later stage blocks the request before upstream delivery.
+func (t *reverseEgressTracker) finishUnreleased(ctx context.Context) {
+	if t == nil || len(t.pending) == 0 {
+		return
+	}
+	out := egressevidence.Outcome{
+		Release:  egressevidence.ReleaseNone,
+		ByteForm: egressevidence.ByteFormNone,
+	}
+	for _, p := range t.pending {
+		_ = p.ticket.Finish(ctx, out)
+	}
+	t.pending = nil
+}
+
+// finishForwarded closes open forward-intent tickets after the upstream
+// round-trip returns. Gateway errors or missing status record ReleaseUnknown.
+func (t *reverseEgressTracker) finishForwarded(ctx context.Context, status int) {
+	if t == nil || len(t.pending) == 0 {
+		return
+	}
+	for _, p := range t.pending {
+		out := egressevidence.Outcome{
+			Release:  egressevidence.ReleaseUnknown,
+			ByteForm: egressevidence.ByteFormUnknown,
+		}
+		if status > 0 && status != http.StatusBadGateway && status != http.StatusGatewayTimeout {
+			out = egressevidence.Outcome{
+				Release:  egressevidence.ReleaseComplete,
+				ByteForm: p.plannedForm,
+			}
+		}
+		_ = p.ticket.Finish(ctx, out)
+	}
+	t.pending = nil
+}
+
+func reversePatternClass(matches []scanner.TextDLPMatch) egressevidence.PatternClass {
+	if containsCoreFloorMatch(matches) {
+		return egressevidence.PatternCoreFloor
+	}
+	return egressevidence.PatternConfigured
+}
+
+func firstDLPPatternName(matches []scanner.TextDLPMatch) string {
+	for _, m := range matches {
+		if !m.IsInspectionLimit() && strings.TrimSpace(m.PatternName) != "" {
+			return m.PatternName
+		}
+	}
+	return "dlp"
+}
+
+// egressRuleID turns a rule/pattern label into a bounded symbolic identifier
+// accepted by egressevidence.Decision without carrying raw payload content.
+func egressRuleID(name string) string {
+	name = strings.TrimSpace(strings.ToLower(name))
+	if name == "" {
+		return "dlp.rule"
+	}
+	var b strings.Builder
+	b.Grow(len(name) + 4)
+	if !strings.HasPrefix(name, "dlp.") && !strings.HasPrefix(name, "audience.") {
+		b.WriteString("dlp.")
+	}
+	lastUnderscore := false
+	for _, r := range name {
+		switch {
+		case (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') || r == '.' || r == '_' || r == '-' || r == ':':
+			b.WriteRune(r)
+			lastUnderscore = false
+		default:
+			if !lastUnderscore && b.Len() > 0 {
+				b.WriteByte('_')
+				lastUnderscore = true
+			}
+		}
+		if b.Len() >= 120 {
+			break
+		}
+	}
+	out := strings.TrimRight(b.String(), "_")
+	if out == "" || out == "dlp." || out == "audience." {
+		return "dlp.rule"
+	}
+	return out
+}
+
+func reverseEgressDestination(u *url.URL) (string, *egressevidence.DestinationRedaction) {
+	redacted := &egressevidence.DestinationRedaction{Reason: egressevidence.DestinationClassifiedSensitive}
+	if u == nil {
+		return "", redacted
+	}
+	host := strings.ToLower(strings.TrimSpace(u.Hostname()))
+	if host == "" || len(host) > 253 {
+		return "", redacted
+	}
+	if ip := destination.ParseIPLiteral(host); ip != nil {
+		norm := destination.NormalizeIP(ip).String()
+		if norm != "" {
+			return norm, nil
+		}
+		return "", redacted
+	}
+	// Validate DNS label syntax before emitting a raw host reference.
+	for _, label := range strings.Split(host, ".") {
+		if len(label) == 0 || len(label) > 63 || label[0] == '-' || label[len(label)-1] == '-' {
+			return "", redacted
+		}
+		for _, c := range label {
+			if (c < 'a' || c > 'z') && (c < '0' || c > '9') && c != '-' {
+				return "", redacted
+			}
+		}
+	}
+	return host, nil
+}

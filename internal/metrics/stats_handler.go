@@ -85,6 +85,9 @@ func (m *Metrics) StatsHandler() http.HandlerFunc {
 			stats.EvidenceHealth = &evidence
 			stats.SecretEgress.RecorderOperational = &evidence.LocalRecorderOperational
 		}
+		if egressEvidence, ok := m.EgressEvidenceStatsSnapshot(); ok {
+			stats.EgressEvidence = &egressEvidence
+		}
 		// The health callback reads gaps, sync errors and torn tails after the
 		// summary lock above. Read the fault, and the emit failures it points
 		// at, after that snapshot so this body cannot show damage with the
@@ -102,6 +105,7 @@ func (m *Metrics) StatsHandler() http.HandlerFunc {
 
 type statsResponse struct {
 	Collection        collectionReport         `json:"egress_collection"`
+	EgressEvidence    *EgressEvidenceStats     `json:"egress_evidence,omitempty"`
 	SecretEgress      egressStats              `json:"secret_egress"`
 	UptimeSeconds     float64                  `json:"uptime_seconds"`
 	Requests          requestStats             `json:"requests"`

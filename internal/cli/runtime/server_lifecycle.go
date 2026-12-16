@@ -426,6 +426,7 @@ func (s *Server) Start(ctx context.Context) (startErr error) {
 				startErr = errors.Join(startErr, err)
 			}
 		}
+		_ = s.egressEvidence.Close(proxyDrainIncomplete)
 	}()
 
 	// Capture duration timer: cancel context after the specified capture
@@ -1250,6 +1251,10 @@ func (s *Server) Start(ctx context.Context) (startErr error) {
 		rpHandler.SetEnvelopeVerifier(s.proxy.EnvelopeVerifierPtr())
 		rpHandler.SetReceiptEmitter(s.proxy.ReceiptEmitterPtr())
 		rpHandler.SetV2ReceiptEmitter(s.proxy.V2EmitterPtr())
+		if s.egressEvidence != nil {
+			rpHandler.SetEgressEvidenceRun(s.egressEvidence.RunPtr())
+			s.egressEvidence.Start(ctx, &lifecycleWG)
+		}
 		rpHandler.SetContractLoader(s.proxy.ContractLoaderPtr())
 		s.proxy.BindReverseProxyIdentity(rpHandler)
 		rpHandler.SetReloadLock(s.proxy.ReloadLock())

@@ -1,0 +1,253 @@
+// Copyright 2026 Josh Waldrep
+// SPDX-License-Identifier: Apache-2.0
+
+package proxy
+
+import (
+	"crypto/ed25519"
+	"crypto/rand"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/luckyPipewrench/pipelock/internal/audit"
+	"github.com/luckyPipewrench/pipelock/internal/config"
+	"github.com/luckyPipewrench/pipelock/internal/contract/egresswriter"
+	"github.com/luckyPipewrench/pipelock/internal/contract/proxydecision"
+	"github.com/luckyPipewrench/pipelock/internal/egressevidence"
+	"github.com/luckyPipewrench/pipelock/internal/metrics"
+	"github.com/luckyPipewrench/pipelock/internal/recorder"
+	"github.com/luckyPipewrench/pipelock/internal/scanner"
+)
+
+func newTestReverseEgressSetup(t *testing.T, action string, requireReceipts bool) (
+	*ReverseProxyHandler, *egresswriter.Run, string,
+) {
+	t.Helper()
+	upstreamSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	t.Cleanup(upstreamSrv.Close)
+	upstreamURL, err := url.Parse(upstreamSrv.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := config.Defaults()
+	cfg.Internal = nil
+	cfg.DLP.ScanEnv = false
+	cfg.DLP.Patterns = append(cfg.DLP.Patterns, config.DLPPattern{
+		Name:     "BenignMarker",
+		Regex:    "BENIGN_EGRESS_MARKER",
+		Severity: config.SeverityMedium,
+	})
+	cfg.RequestBodyScanning.Enabled = true
+	cfg.RequestBodyScanning.Action = action
+	cfg.RequestBodyScanning.ScanHeaders = true
+	cfg.RequestBodyScanning.HeaderMode = config.HeaderModeAll
+	cfg.FlightRecorder.Enabled = true
+	cfg.FlightRecorder.RequireReceipts = requireReceipts
+	cfg.ApplyDefaults()
+
+	sc := scanner.MustNew(cfg)
+	t.Cleanup(sc.Close)
+
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	recDir := t.TempDir()
+	rec, err := recorder.NewWithScanner(recorder.Config{
+		Enabled:         true,
+		Dir:             recDir,
+		Redact:          true,
+		SignCheckpoints: true,
+	}, sc, priv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = rec.Close() })
+
+	reg, err := ReverseProxyEgressRegistry()
+	if err != nil {
+		t.Fatal(err)
+	}
+	run, err := egresswriter.NewRun(egresswriter.WriterConfig{
+		Registry:     reg,
+		Recorder:     rec,
+		Session:      "egress",
+		Principal:    "local",
+		Actor:        "pipelock",
+		PolicyHash:   cfg.CanonicalPolicyHash(),
+		Signer:       proxydecision.NewKeyedSigner(priv),
+		PublicKey:    pub,
+		Timeout:      5 * time.Second,
+		MaxDecisions: 100,
+		Authorize:    AuthorizeReverseEgressDecision(reg, cfg),
+	}, egressevidence.HealthScope{
+		Generation:    1,
+		AgentID:       "local",
+		SessionID:     ReverseProxyEgressScope,
+		DestinationID: "rp:test",
+	}, requireReceipts)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var cfgPtr atomic.Pointer[config.Config]
+	cfgPtr.Store(cfg)
+	var scPtr atomic.Pointer[scanner.Scanner]
+	scPtr.Store(sc)
+	var runPtr atomic.Pointer[egresswriter.Run]
+	runPtr.Store(run)
+
+	rp := NewReverseProxy(upstreamURL, &cfgPtr, &scPtr, audit.NewNop(), metrics.New(), nil, nil, nil)
+	rp.SetEgressEvidenceRun(&runPtr)
+	return rp, run, recDir
+}
+
+func observeAllReverseSites(t *testing.T, run *egresswriter.Run, start, end time.Time) {
+	t.Helper()
+	scope := run.Scope()
+	for _, site := range run.Registry().All() {
+		if err := run.Observe(scope, egressevidence.CoverageSegment{
+			SiteID: site.ID,
+			Start:  start,
+			End:    end,
+			State:  egressevidence.CoverageComplete,
+		}); err != nil {
+			t.Fatalf("observe %s: %v", site.ID, err)
+		}
+	}
+}
+
+func TestReverseProxyEgressEvidenceVerifiedAndMissing(t *testing.T) {
+	t.Run("clean_benign_verified_after_seal_and_health", func(t *testing.T) {
+		rp, run, _ := newTestReverseEgressSetup(t, config.ActionBlock, false)
+		req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/benign", strings.NewReader(`{"note":"clean benign payload"}`))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("X-Benign", "clean")
+		w := httptest.NewRecorder()
+		rp.ServeHTTP(w, req)
+		if w.Code != http.StatusOK {
+			t.Fatalf("status = %d, want 200", w.Code)
+		}
+		if got := run.Report(); got.Status != "unverified" {
+			t.Fatalf("open run status = %s, want unverified", got.Status)
+		}
+		start, end := run.Seal()
+		observeAllReverseSites(t, run, start, end)
+		got := run.Report()
+		if got.Status != "checked_no_findings" || got.Observed.Decisions != 0 {
+			t.Fatalf("closed clean report = %+v, want checked_no_findings with 0 decisions", got)
+		}
+	})
+
+	t.Run("clean_benign_stays_unverified_without_health_evidence", func(t *testing.T) {
+		rp, run, _ := newTestReverseEgressSetup(t, config.ActionBlock, false)
+		req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/benign", strings.NewReader(`{"note":"clean"}`))
+		req.Header.Set("Content-Type", "application/json")
+		w := httptest.NewRecorder()
+		rp.ServeHTTP(w, req)
+		if w.Code != http.StatusOK {
+			t.Fatalf("status = %d, want 200", w.Code)
+		}
+		run.Seal()
+		if got := run.Report(); got.Status != "unverified" {
+			t.Fatalf("missing-health report = %+v, want unverified", got)
+		}
+	})
+
+	t.Run("blocked_finding_paired_and_verified", func(t *testing.T) {
+		rp, run, _ := newTestReverseEgressSetup(t, config.ActionBlock, false)
+		req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/benign", strings.NewReader(`{"note":"BENIGN_EGRESS_MARKER"}`))
+		req.Header.Set("Content-Type", "application/json")
+		w := httptest.NewRecorder()
+		rp.ServeHTTP(w, req)
+		if w.Code != http.StatusForbidden {
+			t.Fatalf("status = %d, want 403", w.Code)
+		}
+		start, end := run.Seal()
+		observeAllReverseSites(t, run, start, end)
+		got := run.Report()
+		if got.Status != "findings" || got.Observed.Decisions != 1 || got.Observed.Paired != 1 || !got.Observed.PairedAll || got.Observed.Contradictions != 0 {
+			t.Fatalf("blocked finding report = %+v, want findings with 1 paired decision", got)
+		}
+	})
+
+	t.Run("warn_finding_forwarded_paired_and_verified", func(t *testing.T) {
+		rp, run, _ := newTestReverseEgressSetup(t, config.ActionWarn, false)
+		req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/benign", strings.NewReader(`{"note":"BENIGN_EGRESS_MARKER"}`))
+		req.Header.Set("Content-Type", "application/json")
+		w := httptest.NewRecorder()
+		rp.ServeHTTP(w, req)
+		if w.Code != http.StatusOK {
+			t.Fatalf("status = %d, want 200", w.Code)
+		}
+		start, end := run.Seal()
+		observeAllReverseSites(t, run, start, end)
+		got := run.Report()
+		if got.Status != "findings" || got.Observed.Decisions != 1 || got.Observed.Paired != 1 || !got.Observed.PairedAll || got.Observed.Contradictions != 0 {
+			t.Fatalf("warn finding report = %+v, want findings with 1 paired decision", got)
+		}
+	})
+
+	t.Run("tampered_disk_evidence_stays_unverified", func(t *testing.T) {
+		rp, run, recDir := newTestReverseEgressSetup(t, config.ActionBlock, false)
+		req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/benign", strings.NewReader(`{"note":"BENIGN_EGRESS_MARKER"}`))
+		req.Header.Set("Content-Type", "application/json")
+		w := httptest.NewRecorder()
+		rp.ServeHTTP(w, req)
+		if w.Code != http.StatusForbidden {
+			t.Fatalf("status = %d, want 403", w.Code)
+		}
+		start, end := run.Seal()
+		observeAllReverseSites(t, run, start, end)
+		matches, err := filepath.Glob(filepath.Join(recDir, "evidence-*.jsonl"))
+		if err != nil || len(matches) == 0 {
+			t.Fatalf("expected evidence jsonl files: %v %v", matches, err)
+		}
+		if err := os.Remove(matches[0]); err != nil {
+			t.Fatal(err)
+		}
+		if got := run.Report(); got.Status != "unverified" {
+			t.Fatalf("missing disk file report = %+v, want unverified", got)
+		}
+	})
+
+	t.Run("persistence_policy_honored_on_writer_failure", func(t *testing.T) {
+		for _, tc := range []struct {
+			name     string
+			required bool
+			wantCode int
+		}{
+			{name: "best_effort_preserves_warn_and_marks_unverified", required: false, wantCode: http.StatusOK},
+			{name: "required_blocks_before_forwarding", required: true, wantCode: http.StatusForbidden},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				rp, run, _ := newTestReverseEgressSetup(t, config.ActionWarn, tc.required)
+				// Seal the run before the request so Before() fails deterministically.
+				start, end := run.Seal()
+				observeAllReverseSites(t, run, start, end)
+				req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/benign", strings.NewReader(`{"note":"BENIGN_EGRESS_MARKER"}`))
+				req.Header.Set("Content-Type", "application/json")
+				w := httptest.NewRecorder()
+				rp.ServeHTTP(w, req)
+				if w.Code != tc.wantCode {
+					t.Fatalf("status = %d, want %d", w.Code, tc.wantCode)
+				}
+				if got := run.Report(); got.Status != "unverified" {
+					t.Fatalf("failed-write report = %+v, want unverified", got)
+				}
+			})
+		}
+	})
+}

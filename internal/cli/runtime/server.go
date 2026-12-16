@@ -179,6 +179,7 @@ type Server struct {
 	receiptEmitter         *receipt.Emitter
 	receiptWriter          *v3.StreamWriter
 	receiptShardSet        *receipt.ReceiptShardSet
+	egressEvidence         *egressEvidenceManager
 	receiptGroupFailure    atomic.Pointer[error]
 	startupRequireReceipts bool
 	envelopeEmitter        *envelope.Emitter
@@ -810,6 +811,25 @@ func NewServer(opts ServerOpts) (*Server, error) {
 	if cfg.FlightRecorder.RequireReceipts && !useV3 && !receiptEmitterReady(s.receiptEmitter) {
 		s.cleanup()
 		return nil, fmt.Errorf("flight_recorder.require_receipts is enabled but no healthy signed receipt emitter is active: set flight_recorder.enabled, flight_recorder.dir, and flight_recorder.signing_key_path (run 'pipelock init'), fix any receipt-chain resume error, or disable require_receipts")
+	}
+	egressMgr, egressErr := newEgressEvidenceManager(cfg, recPrivKey, sc, m)
+	if egressErr != nil {
+		if cfg.FlightRecorder.RequireReceipts {
+			s.cleanup()
+			return nil, fmt.Errorf("initializing reverse-proxy egress evidence writer: %w", egressErr)
+		}
+		_, _ = fmt.Fprintf(opts.Stderr, "WARNING: reverse-proxy egress evidence unavailable (best-effort): %v\n", egressErr)
+	}
+	s.egressEvidence = egressMgr
+	if s.egressEvidence != nil {
+		m.SetEgressEvidenceStatsFunc(s.egressEvidence.Stats)
+	} else if cfg.ReverseProxy.Enabled {
+		m.SetEgressEvidenceStatsFunc(func() (metrics.EgressEvidenceStats, bool) {
+			return metrics.EgressEvidenceStats{
+				Scope:      proxy.ReverseProxyEgressScope,
+				CurrentRun: &metrics.EgressEvidenceRunReport{Status: "unverified"},
+			}, true
+		})
 	}
 	if err := s.initConductorProducer(cfg, m, recPrivKey, opts.Stderr); err != nil {
 		s.cleanup()

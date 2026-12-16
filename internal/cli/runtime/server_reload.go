@@ -799,6 +799,12 @@ func (s *Server) executeReloadLocked(newCfg *config.Config, restoringPriorPolicy
 	}
 	fireReloadAfterProxySwapHook(s)
 	s.refreshRuntimeState(oldCfg, newCfg, reloadBundleResult, s.proxy.ScannerPtr().Load())
+	if s.egressEvidence != nil {
+		if rotErr := s.egressEvidence.Rotate(newCfg, s.proxy.ScannerPtr().Load()); rotErr != nil {
+			s.logger.LogError(audit.NewResourceLogContext(configReloadAuditMethod, s.opts.ConfigFile),
+				fmt.Errorf("egress evidence run rotation failed: %w", rotErr))
+		}
+	}
 	publishDegradedRuleBundleMetrics(s.metrics, newCfg)
 	if reloadErr := s.proxy.LoadCertCache(newCfg); reloadErr != nil {
 		s.logger.LogError(audit.NewResourceLogContext(configReloadAuditMethod, s.opts.ConfigFile),
@@ -1426,6 +1432,10 @@ func (s *Server) finishReceiptV3(incomplete bool) error {
 // mirrors the original RunCmd deferred closures so shutdown sequencing is
 // preserved.
 func (s *Server) cleanup() {
+	if s.egressEvidence != nil {
+		_ = s.egressEvidence.Close(true)
+		s.egressEvidence = nil
+	}
 	_ = s.closeReceiptV3()
 	if s.recorder != nil {
 		_ = s.recorder.Close()
