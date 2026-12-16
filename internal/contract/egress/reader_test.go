@@ -130,14 +130,19 @@ func TestReadDecisionsRejectsDrift(t *testing.T) {
 		"missing tip":       func(v *ReadScope) { v.LastHash = "" },
 		"missing registry":  func(v *ReadScope) { v.Registry = nil },
 		"registry mismatch": func(v *ReadScope) { site := sampleSite(); site.ID = "sample.other"; v.Registry = registryFor(t, site) },
-		"policy":            func(v *ReadScope) { v.PolicyHash = "sha256:" + strings.Repeat("a", 64) },
-		"principal":         func(v *ReadScope) { v.Principal = "" },
-		"actor":             func(v *ReadScope) { v.Actor = "elsewhere" },
-		"delegate":          func(v *ReadScope) { v.DelegationChain = []string{"other"} },
-		"generation":        func(v *ReadScope) { v.ContractGeneration = 1 },
-		"manifest":          func(v *ReadScope) { v.ActiveManifestHash = "other" },
-		"contract":          func(v *ReadScope) { v.ContractHash = "other" },
-		"selector":          func(v *ReadScope) { v.SelectorID = "other" },
+		"registry superset": func(v *ReadScope) {
+			site := sampleSite()
+			site.ID = "sample.other"
+			v.Registry = registryFor(t, sampleSite(), site)
+		},
+		"policy":     func(v *ReadScope) { v.PolicyHash = "sha256:" + strings.Repeat("a", 64) },
+		"principal":  func(v *ReadScope) { v.Principal = "" },
+		"actor":      func(v *ReadScope) { v.Actor = "elsewhere" },
+		"delegate":   func(v *ReadScope) { v.DelegationChain = []string{"other"} },
+		"generation": func(v *ReadScope) { v.ContractGeneration = 1 },
+		"manifest":   func(v *ReadScope) { v.ActiveManifestHash = "other" },
+		"contract":   func(v *ReadScope) { v.ContractHash = "other" },
+		"selector":   func(v *ReadScope) { v.SelectorID = "other" },
 	} {
 		t.Run(name, func(t *testing.T) { scope := s; edit(&scope); reject(t, scope, rows) })
 	}
