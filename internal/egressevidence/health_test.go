@@ -75,6 +75,26 @@ func TestHealthIntervals(t *testing.T) {
 	}
 }
 
+func TestHealthRejectsEmptyAdjacentInterval(t *testing.T) {
+	h := sampleHealthTracker(t)
+	scope := sampleHealthScope()
+	q := healthQuery(0, 2, coverageSiteA)
+	for i := range 2 {
+		if err := h.Record(scope, healthySegment(coverageSiteA, i, i+1)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got, err := h.Assess(scope, q); err != nil || got.State != CoverageComplete {
+		t.Fatalf("valid adjacent intervals: %+v, %v", got, err)
+	}
+	if err := h.Record(scope, healthySegment(coverageSiteA, 2, 2)); err == nil {
+		t.Fatal("empty adjacent interval accepted")
+	}
+	if got, err := h.Assess(scope, q); err == nil || got.State != CoverageUnavailable {
+		t.Fatalf("invalid history still usable: %+v, %v", got, err)
+	}
+}
+
 func TestHealthScopeBinding(t *testing.T) {
 	scope := sampleHealthScope()
 	query := healthQuery(0, 1, coverageSiteA)

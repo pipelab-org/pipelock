@@ -91,11 +91,26 @@ func TestConfirmedChain(t *testing.T) {
 	if err := w.Write(t.Context(), outcome); !errors.Is(err, ErrDecisionRejected) {
 		t.Fatal("conflicting outcome accepted")
 	}
+	requirePairedDecision(t, cfg, w)
+	if _, err := NewWriter(cfg); err == nil {
+		t.Fatal("second chain on the same recorder")
+	}
+	if err := cfg.Recorder.Close(); err != nil {
+		t.Fatal(err)
+	}
+	next, _ := fixture(t, dir)
+	if openWriter(t, next).Session() == w.Session() {
+		t.Fatal("reused session")
+	}
+}
+
+func requirePairedDecision(t *testing.T, cfg WriterConfig, w *Writer) {
+	t.Helper()
 	session, n, tip, err := w.Checkpoint()
 	if err != nil || session != w.Session() || n != 2 || w.HealthError() != nil {
 		t.Fatalf("checkpoint: %d %v", n, err)
 	}
-	q, err := recorder.QuerySession(dir, session, nil)
+	q, err := recorder.QuerySession(cfg.Recorder.Dir(), session, nil)
 	if err != nil || q.Truncated || len(q.Entries) != 2 {
 		t.Fatalf("readback: %v", err)
 	}
@@ -108,16 +123,39 @@ func TestConfirmedChain(t *testing.T) {
 	if _, err := egress.ReadDecisions(scope, records[:1]); err == nil {
 		t.Fatal("missing tail accepted")
 	}
-	if _, err := NewWriter(cfg); err == nil {
-		t.Fatal("second chain on the same recorder")
+}
+
+func TestRejectedOutcomeAllowsCorrection(t *testing.T) {
+	cfg, d := fixture(t, t.TempDir())
+	rejected := false
+	cfg.Authorize = func(candidate egressevidence.Decision) bool {
+		if candidate.Outcome != nil && candidate.Outcome.Release == egressevidence.ReleaseUnknown {
+			rejected = true
+			return false
+		}
+		return true
 	}
-	if err := cfg.Recorder.Close(); err != nil {
+	w := openWriter(t, cfg)
+	if err := w.Write(t.Context(), d); err != nil {
 		t.Fatal(err)
 	}
-	next, _ := fixture(t, dir)
-	if openWriter(t, next).Session() == session {
-		t.Fatal("reused session")
+	session, count, tip, err := w.Checkpoint()
+	if err != nil || count != 1 {
+		t.Fatalf("intent checkpoint: %d %v", count, err)
 	}
+	d.Phase = egressevidence.PhaseOutcome
+	d.Outcome = &egressevidence.Outcome{Release: egressevidence.ReleaseUnknown, ByteForm: egressevidence.ByteFormUnknown}
+	if err := w.Write(t.Context(), d); !errors.Is(err, ErrDecisionRejected) || !rejected {
+		t.Fatalf("expected authorizer rejection: %v", err)
+	}
+	if id, n, hash, err := w.Checkpoint(); err != nil || id != session || n != count || hash != tip {
+		t.Fatal("rejection changed the confirmed checkpoint")
+	}
+	d.Outcome = &egressevidence.Outcome{Release: egressevidence.ReleaseNone, ByteForm: egressevidence.ByteFormNone}
+	if err := w.Write(t.Context(), d); err != nil {
+		t.Fatalf("corrected outcome: %v", err)
+	}
+	requirePairedDecision(t, cfg, w)
 }
 
 func TestLimits(t *testing.T) {

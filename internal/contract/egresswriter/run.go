@@ -216,7 +216,7 @@ func (r *Run) Report() Report {
 		return out
 	}
 	out.Observed = observed
-	if observed.Incomplete > 0 || r.interrupted.Load() {
+	if observed.Incomplete > 0 {
 		return out
 	}
 	query := egressevidence.CoverageQuery{Start: out.Start, End: out.End}
@@ -229,7 +229,8 @@ func (r *Run) Report() Report {
 		return out
 	}
 	a, err := r.health.Assess(r.scope, query)
-	if err != nil || a.State != egressevidence.CoverageComplete {
+	// Read the sticky interruption flag after the independent health snapshot.
+	if err != nil || a.State != egressevidence.CoverageComplete || r.interrupted.Load() {
 		return out
 	}
 	out.Status = "checked_no_findings"

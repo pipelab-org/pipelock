@@ -128,6 +128,9 @@ func TestRunInterruptedReadback(t *testing.T) {
 				if p.Finish(ctx, outcome) == nil {
 					t.Fatal("cancelled finish")
 				}
+				if err := p.Finish(t.Context(), outcome); err != nil {
+					t.Fatalf("retry outcome: %v", err)
+				}
 			case "removed", "interleaved":
 				if err := p.Finish(t.Context(), outcome); err != nil {
 					t.Fatal(err)
@@ -148,7 +151,11 @@ func TestRunInterruptedReadback(t *testing.T) {
 			if err := r.Observe(r.Scope(), egressevidence.CoverageSegment{SiteID: d.SiteID, Start: start, End: end, State: egressevidence.CoverageComplete}); err != nil {
 				t.Fatal(err)
 			}
-			if r.Report().Status != "unverified" {
+			report := r.Report()
+			if state == "cancelled" && (!report.Observed.PairedAll || report.Observed.Decisions != 1) {
+				t.Fatalf("retry did not complete the pair: %+v", report.Observed)
+			}
+			if report.Status != "unverified" {
 				t.Fatal("trusted damaged run")
 			}
 		})
@@ -160,8 +167,14 @@ func TestRunPrerequisites(t *testing.T) {
 	if _, err := NewRun(cfg, egressevidence.HealthScope{RunID: "existing"}, true); err == nil {
 		t.Fatal("caller-supplied run")
 	}
-	if _, err := NewRun(WriterConfig{}, egressevidence.HealthScope{}, true); err == nil {
-		t.Fatal("absent writer")
+	scope := egressevidence.HealthScope{Generation: 1, SessionID: "sample", AgentID: "sample", DestinationID: "sample"}
+	if _, err := NewRun(WriterConfig{}, scope, true); err == nil {
+		t.Fatal("missing session")
+	}
+	missing := cfg
+	missing.Recorder = nil
+	if run, err := NewRun(missing, scope, true); run != nil || !errors.Is(err, ErrWriterUnavailable) {
+		t.Fatalf("missing recorder: run present=%t, err=%v", run != nil, err)
 	}
 	if _, err := NewRun(cfg, egressevidence.HealthScope{}, true); err == nil {
 		t.Fatal("missing scope")

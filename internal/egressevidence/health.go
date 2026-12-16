@@ -8,6 +8,8 @@ import (
 	"slices"
 	"sync"
 	"time"
+
+	"github.com/luckyPipewrench/pipelock/internal/evidencename"
 )
 
 // HealthScope identifies one run of an immutable registry and policy. Use
@@ -34,7 +36,7 @@ func NewHealthTracker(registry *Registry, scope HealthScope) (*HealthTracker, er
 	if registry == nil || len(registry.order) == 0 || len(registry.order) > MaxCoverageSites {
 		return nil, errors.New("invalid health registry size")
 	}
-	if scope.Generation == 0 || !validIdentifier(scope.RunID) || !validIdentifier(scope.AgentID) || !validIdentifier(scope.SessionID) || !validIdentifier(scope.DestinationID) {
+	if scope.Generation == 0 || (!validIdentifier(scope.RunID) && !evidencename.IsRunSession(scope.RunID)) || !validIdentifier(scope.AgentID) || !validIdentifier(scope.SessionID) || !validIdentifier(scope.DestinationID) {
 		return nil, errors.New("invalid health scope")
 	}
 	return &HealthTracker{registry: registry, scope: scope, last: make(map[SiteID]int)}, nil
