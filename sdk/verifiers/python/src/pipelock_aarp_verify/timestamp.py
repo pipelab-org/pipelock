@@ -25,12 +25,15 @@ import re
 
 from .number import BadGrammarError
 
-# Anchored grammar: date, 'T', time, optional fractional seconds, zone.
+# Anchored ASCII grammar: date, 'T', time, optional fractional seconds, zone.
+# Use ASCII digits and fullmatch() so Unicode decimal digits and trailing
+# newlines cannot bypass validation (matching Go's time.Parse(RFC3339Nano)).
 _RFC3339NANO_RE = re.compile(
-    r"^(\d{4})-(\d{2})-(\d{2})"  # YYYY-MM-DD
-    r"T(\d{2}):(\d{2}):(\d{2})"  # THH:MM:SS
-    r"(?:\.(\d+))?"  # optional .fraction (1+ digits)
-    r"(Z|[+-]\d{2}:\d{2})$"  # zone: Z or +HH:MM / -HH:MM
+    r"([0-9]{4})-([0-9]{2})-([0-9]{2})"  # YYYY-MM-DD
+    r"T([0-9]{2}):([0-9]{2}):([0-9]{2})"  # THH:MM:SS
+    r"(?:\.([0-9]+))?"  # optional .fraction (1+ ASCII digits)
+    r"(Z|[+-][0-9]{2}:[0-9]{2})",  # zone: Z or +HH:MM / -HH:MM
+    re.ASCII,
 )
 
 _DAYS_IN_MONTH = (31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31)
@@ -48,7 +51,7 @@ def validate_timestamp(s: str) -> None:
     """
     if s == "":
         raise BadGrammarError("empty timestamp")
-    m = _RFC3339NANO_RE.match(s)
+    m = _RFC3339NANO_RE.fullmatch(s)
     if not m:
         raise BadGrammarError(f"timestamp {s!r} is not RFC3339Nano")
     year, month, day = int(m.group(1)), int(m.group(2)), int(m.group(3))
