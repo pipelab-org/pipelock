@@ -152,3 +152,15 @@ def test_control_mutation_is_not_vacuous(tmp_path: Path) -> None:
     head = _verify(tmp_path, lambda r: copy.deepcopy(r))
     assert head["record_count"] == 3
     assert json.dumps(head)
+
+
+@pytest.mark.parametrize(
+    "bad_ts",
+    [
+        "2026-10-07T00:00:00Z\n",
+        "\u0662\u0660\u0662\u0666-\u0661\u0660-\u0660\u0667T\u0660\u0660:\u0660\u0660:\u0660\u0660Z",
+    ],
+)
+def test_bad_grammar_timestamp_raises_ael_error(tmp_path: Path, bad_ts: str) -> None:
+    with pytest.raises(AELVerificationError, match="invalid native AEL timestamp"):
+        _verify(tmp_path, lambda r: r[0].__setitem__("ts", bad_ts))
