@@ -1526,3 +1526,17 @@ func writeTestFile(t *testing.T, dir, name, content string) {
 		t.Fatal(err)
 	}
 }
+
+func TestDescribeEntry(t *testing.T) {
+	hash := strings.Repeat("ab", 32)
+	for _, tc := range []struct{ hash, link, want string }{
+		{hash, "", "sha256:" + hash},
+		{hash, "dest", `symlink -> "dest"`},
+		{"", "", ""},
+		{"unrepresentable (not valid UTF-8)", "", "unrepresentable (not valid UTF-8)"},
+	} {
+		if got := describeEntry(tc.hash, tc.link); got != tc.want {
+			t.Errorf("describeEntry(%q, %q) = %q, want %q", tc.hash, tc.link, got, tc.want)
+		}
+	}
+}

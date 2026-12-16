@@ -4,9 +4,11 @@
 package integrity
 
 import (
+	"errors"
 	"fmt"
 	"io/fs"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -29,15 +31,40 @@ type Violation struct {
 	Type     ViolationType `json:"type"`
 	Expected string        `json:"expected,omitempty"`
 	Actual   string        `json:"actual,omitempty"`
+	// ExpectedSymlink and ActualSymlink hold link targets when either side of
+	// a modified entry is a symbolic link; empty means that side is a file.
+	ExpectedSymlink string `json:"expected_symlink,omitempty"`
+	ActualSymlink   string `json:"actual_symlink,omitempty"`
 }
 
 // alwaysExcluded are basenames that are always skipped during directory walks.
 var alwaysExcluded = []string{".git", DefaultManifestFile, DefaultManifestFile + ".sig"}
 
-// Generate walks a directory tree and produces a new manifest.
+// unrepresentableActual is the Actual value of a violation for an entry the
+// manifest cannot store.
+const unrepresentableActual = "unrepresentable (not valid UTF-8)"
+
+// errUnrepresentable marks a path or link target the manifest cannot store.
+var errUnrepresentable = errors.New("not valid UTF-8")
+
+// Generate walks a directory tree and produces a new manifest. A path or link
+// target that is not valid UTF-8 is an error, because JSON could not store it.
 func Generate(dir string, excludes []string) (*Manifest, error) {
+	return generate(dir, excludes, nil)
+}
+
+// generate walks dir. When unrepresentable is non-nil, entries the manifest
+// cannot store are collected there (by quoted path) instead of failing the walk.
+func generate(dir string, excludes []string, unrepresentable map[string]struct{}) (*Manifest, error) {
 	if err := validateExcludes(excludes); err != nil {
 		return nil, err
+	}
+	// The operator names the root; a symlinked root, such as a working
+	// directory reached through a link, is resolved so its contents are
+	// walked instead of the walk stopping at the link.
+	root, err := filepath.EvalSymlinks(dir)
+	if err != nil {
+		return nil, fmt.Errorf("resolving workspace root: %w", err)
 	}
 
 	now := time.Now().UTC().Truncate(time.Second)
@@ -49,21 +76,20 @@ func Generate(dir string, excludes []string) (*Manifest, error) {
 		Excludes: excludes,
 	}
 
-	err := filepath.WalkDir(dir, func(path string, d fs.DirEntry, err error) error {
+	err = filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return err
 		}
 
-		relPath, err := filepath.Rel(dir, path)
+		relPath, err := filepath.Rel(root, path)
 		if err != nil {
 			return err
 		}
 		relPath = filepath.ToSlash(relPath)
 
 		if relPath == "." {
-			// WalkDir visits a symlink root once and never descends into it.
 			if !d.IsDir() {
-				return fmt.Errorf("workspace root %q must be a directory. Use the directory itself instead of a symlink", path)
+				return fmt.Errorf("workspace root %q must be a directory", dir)
 			}
 			return nil
 		}
@@ -80,11 +106,19 @@ func Generate(dir string, excludes []string) (*Manifest, error) {
 
 		// JSON would replace invalid bytes and could merge distinct keys.
 		if !utf8.ValidString(relPath) {
-			return fmt.Errorf("workspace path %q is not valid UTF-8", relPath)
+			if unrepresentable != nil {
+				unrepresentable[strconv.Quote(relPath)] = struct{}{}
+				return nil
+			}
+			return fmt.Errorf("workspace path %q is %w", relPath, errUnrepresentable)
 		}
 		if d.Type()&fs.ModeSymlink != 0 {
 			entry, err := HashSymlink(path)
 			if err != nil {
+				if unrepresentable != nil && errors.Is(err, errUnrepresentable) {
+					unrepresentable[relPath] = struct{}{}
+					return nil
+				}
 				return fmt.Errorf("reading %s: %w", relPath, err)
 			}
 			m.Files[relPath] = entry
@@ -109,16 +143,31 @@ func Generate(dir string, excludes []string) (*Manifest, error) {
 
 // Check compares the current state of a directory against a stored manifest.
 // It returns any violations found (modified, added, or removed files).
+//
+// A path or link target the manifest cannot store is reported as a violation
+// (by quoted path) rather than failing the check, so other violations still
+// appear.
 func Check(dir string, manifest *Manifest) ([]Violation, error) {
-	current, err := Generate(dir, manifest.Excludes)
+	unrepresentable := make(map[string]struct{})
+	current, err := generate(dir, manifest.Excludes, unrepresentable)
 	if err != nil {
 		return nil, err
 	}
 
 	var violations []Violation
+	for path := range unrepresentable {
+		typ := ViolationAdded
+		if _, tracked := manifest.Files[path]; tracked {
+			typ = ViolationModified
+		}
+		violations = append(violations, Violation{Path: path, Type: typ, Actual: unrepresentableActual})
+	}
 
 	// Check for modified and removed files.
 	for path, expected := range manifest.Files {
+		if _, reported := unrepresentable[path]; reported {
+			continue
+		}
 		actual, exists := current.Files[path]
 		if !exists {
 			violations = append(violations, Violation{
@@ -133,10 +182,12 @@ func Check(dir string, manifest *Manifest) ([]Violation, error) {
 		// the case where the file contains the exact prefixed target bytes.
 		if actual.SHA256 != expected.SHA256 || actual.isSymlink() != expected.isSymlink() || actual.Symlink != expected.Symlink {
 			violations = append(violations, Violation{
-				Path:     path,
-				Type:     ViolationModified,
-				Expected: expected.SHA256,
-				Actual:   actual.SHA256,
+				Path:            path,
+				Type:            ViolationModified,
+				Expected:        expected.SHA256,
+				Actual:          actual.SHA256,
+				ExpectedSymlink: expected.Symlink,
+				ActualSymlink:   actual.Symlink,
 			})
 		}
 

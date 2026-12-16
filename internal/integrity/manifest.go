@@ -87,7 +87,7 @@ func HashSymlink(path string) (FileEntry, error) {
 		return FileEntry{}, fmt.Errorf("reading symlink: empty target")
 	}
 	if !utf8.ValidString(target) {
-		return FileEntry{}, fmt.Errorf("reading symlink: target is not valid UTF-8")
+		return FileEntry{}, fmt.Errorf("reading symlink: target is %w", errUnrepresentable)
 	}
 	h := sha256.New()
 	_, _ = io.WriteString(h, symlinkHashPrefix)

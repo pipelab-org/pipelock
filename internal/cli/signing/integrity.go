@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 
 	"github.com/spf13/cobra"
@@ -56,9 +57,9 @@ func integrityInitCmd() *cobra.Command {
 		Short: "Generate a new integrity manifest for a workspace",
 		Long: `Walks the directory, computes SHA256 hashes for every file, and writes
 an integrity manifest. The manifest records file hashes, sizes, and permissions.
-Use the workspace directory itself as the root. The walk records each symbolic
-link it encounters by its target without opening the target. Paths and link
-targets must be valid UTF-8.
+A symlinked workspace root is resolved first. Inside the workspace, the walk
+records each symbolic link by its target without opening the target. Paths and
+link targets must be valid UTF-8; check reports any that are not as violations.
 
 The manifest is saved as .integrity-manifest.json in the target directory by default.
 
@@ -227,8 +228,8 @@ func writeTextCheck(out io.Writer, violations []integrity.Violation) {
 		switch v.Type {
 		case integrity.ViolationModified:
 			_, _ = fmt.Fprintf(out, "  MODIFIED  %s\n", v.Path)
-			_, _ = fmt.Fprintf(out, "    expected: sha256:%s\n", v.Expected)
-			_, _ = fmt.Fprintf(out, "    actual:   sha256:%s\n\n", v.Actual)
+			_, _ = fmt.Fprintf(out, "    expected: %s\n", describeEntry(v.Expected, v.ExpectedSymlink))
+			_, _ = fmt.Fprintf(out, "    actual:   %s\n\n", describeEntry(v.Actual, v.ActualSymlink))
 		case integrity.ViolationAdded:
 			_, _ = fmt.Fprintf(out, "  ADDED     %s\n", v.Path)
 			_, _ = fmt.Fprintf(out, "    not in manifest (unexpected new file)\n\n")
@@ -243,6 +244,18 @@ func writeTextCheck(out io.Writer, violations []integrity.Violation) {
 	}
 
 	_, _ = fmt.Fprintln(out, "Run 'pipelock integrity update' after reviewing changes.")
+}
+
+// describeEntry renders one side of a modified violation for text output.
+func describeEntry(hash, symlink string) string {
+	switch {
+	case symlink != "":
+		return "symlink -> " + strconv.Quote(symlink)
+	case len(hash) == 64:
+		return "sha256:" + hash
+	default:
+		return hash
+	}
 }
 
 func integrityUpdateCmd() *cobra.Command {

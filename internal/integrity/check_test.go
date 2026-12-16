@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -1311,18 +1312,35 @@ func TestHashSymlink_Errors(t *testing.T) {
 	}
 }
 
-func TestGenerate_RejectsSymlinkRoot(t *testing.T) {
+func TestGenerate_ResolvesSymlinkRoot(t *testing.T) {
 	dir := t.TempDir()
 	writeFile(t, dir, "tracked", "data")
 	link := filepath.Join(t.TempDir(), "workspace")
 	if err := os.Symlink(dir, link); err != nil {
 		t.Skipf("directory symlink unavailable: %v", err)
 	}
-	if _, err := Generate(link, nil); err == nil || !strings.Contains(err.Error(), "workspace root") {
-		t.Fatalf("Generate should reject a symlink root, got %v", err)
+	m, err := Generate(link, nil)
+	if err != nil {
+		t.Fatalf("Generate through a symlinked root: %v", err)
 	}
-	if _, err := Check(link, &Manifest{Files: map[string]FileEntry{}}); err == nil {
-		t.Fatal("check accepted an empty baseline without walking the workspace")
+	if _, ok := m.Files["tracked"]; !ok || len(m.Files) != 1 {
+		t.Fatalf("symlinked root must be walked, got %v", m.Files)
+	}
+	// An empty baseline checked through the link must report the file.
+	v, err := Check(link, &Manifest{Files: map[string]FileEntry{}})
+	if err != nil || len(v) != 1 || v[0].Type != ViolationAdded {
+		t.Fatalf("check through a symlinked root: violations %v, error %v", v, err)
+	}
+}
+
+func TestGenerate_RootMustBeDirectory(t *testing.T) {
+	dir := t.TempDir()
+	writeFile(t, dir, "file", "data")
+	if _, err := Generate(filepath.Join(dir, "file"), nil); err == nil || !strings.Contains(err.Error(), "must be a directory") {
+		t.Fatalf("expected a non-directory root to be refused, got %v", err)
+	}
+	if _, err := Generate(filepath.Join(dir, "missing"), nil); err == nil {
+		t.Fatal("expected a missing root to be refused")
 	}
 }
 
@@ -1374,5 +1392,103 @@ func TestCheck_SameHashDifferentKind(t *testing.T) {
 	v, err := Check(dir, m)
 	if err != nil || len(v) != 1 || v[0].Type != ViolationModified || v[0].Actual != v[0].Expected {
 		t.Fatalf("expected a kind change with equal hashes, got %v, %v", v, err)
+	}
+}
+
+func TestCheck_ReportsUnrepresentableAndKeepsGoing(t *testing.T) {
+	dir := t.TempDir()
+	writeFile(t, dir, "tracked.txt", "original")
+	if err := os.Symlink("good", filepath.Join(dir, "badlink")); err != nil {
+		t.Skipf("cannot create link: %v", err)
+	}
+	m, err := Generate(dir, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Tamper with a tracked file, add a non-UTF-8 name, retarget a tracked
+	// link to a non-UTF-8 target.
+	writeFile(t, dir, "tracked.txt", "tampered")
+	badName := "new\xff"
+	if err := os.WriteFile(filepath.Join(dir, badName), []byte("x"), 0o600); err != nil {
+		t.Skipf("cannot create non-UTF-8 name: %v", err)
+	}
+	if err := os.Remove(filepath.Join(dir, "badlink")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("bad\xff", filepath.Join(dir, "badlink")); err != nil {
+		t.Fatal(err)
+	}
+	if entries, _ := os.ReadDir(dir); func() bool {
+		for _, e := range entries {
+			if e.Name() == badName {
+				return false
+			}
+		}
+		return true
+	}() {
+		t.Skip("filesystem did not preserve the original bytes")
+	}
+
+	v, err := Check(dir, m)
+	if err != nil {
+		t.Fatalf("Check must report, not fail: %v", err)
+	}
+	got := map[string]Violation{}
+	for _, x := range v {
+		got[x.Path] = x
+	}
+	if got["tracked.txt"].Type != ViolationModified {
+		t.Errorf("tampered file not reported: %v", v)
+	}
+	if x := got[strconv.Quote(badName)]; x.Type != ViolationAdded || x.Actual != unrepresentableActual {
+		t.Errorf("non-UTF-8 name not reported as added: %v", v)
+	}
+	if x := got["badlink"]; x.Type != ViolationModified || x.Actual != unrepresentableActual {
+		t.Errorf("tracked link with non-UTF-8 target not reported as modified: %v", v)
+	}
+	if len(v) != 3 {
+		t.Errorf("want 3 violations, got %v", v)
+	}
+	if _, err := Generate(dir, nil); err == nil {
+		t.Error("Generate must still refuse what it cannot store")
+	}
+}
+
+func TestCheck_ViolationCarriesLinkTargets(t *testing.T) {
+	dir := t.TempDir()
+	writeFile(t, dir, "f", "data")
+	if err := os.Symlink("old", filepath.Join(dir, "l")); err != nil {
+		t.Skipf("cannot create link: %v", err)
+	}
+	m, err := Generate(dir, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(filepath.Join(dir, "l")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("new", filepath.Join(dir, "l")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(filepath.Join(dir, "f")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("elsewhere", filepath.Join(dir, "f")); err != nil {
+		t.Fatal(err)
+	}
+	v, err := Check(dir, m)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := map[string]Violation{}
+	for _, x := range v {
+		got[x.Path] = x
+	}
+	if x := got["l"]; x.ExpectedSymlink != "old" || x.ActualSymlink != "new" {
+		t.Errorf("retarget: %+v", x)
+	}
+	if x := got["f"]; x.ExpectedSymlink != "" || x.ActualSymlink != "elsewhere" {
+		t.Errorf("file to link: %+v", x)
 	}
 }
