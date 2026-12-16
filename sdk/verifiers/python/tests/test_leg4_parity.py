@@ -219,6 +219,24 @@ def test_canonical_utc_accepts_ascii_digits_only(stamp: str, tmp_path: Path) -> 
     _require_canonical_utc("2026-01-01T00:00:00.5Z", "closed_at")
 
 
+@pytest.mark.parametrize(
+    "stamp",
+    [
+        "2026-04-15T12:00:00Z\n",
+        "٢٠٢٦-٠١-٠١T٠٠:٠٠:٠٠Z",
+    ],
+)
+def test_recovery_seal_bad_grammar_timestamp_raises_seal_error(
+    stamp: str, tmp_path: Path
+) -> None:
+    seal, trusted = _recovery_seal(tmp_path)
+    seal["observed_at"] = stamp
+    with pytest.raises(
+        recovery.RecoverySealError, match="invalid recovery seal observed_at"
+    ):
+        recovery._validate(seal, trusted)
+
+
 def test_session_open_null_group_binding_is_an_ungrouped_session() -> None:
     # Go decodes a null pointer field as absent; Rust and TypeScript agree.
     from pipelock_aarp_verify.receipt import ReceiptError, _validate_session_open

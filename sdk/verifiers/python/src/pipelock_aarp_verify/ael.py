@@ -19,6 +19,7 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 
 from .line_space import trim_go_space_bytes
 from .number import (
+    BadGrammarError,
     StrictParseError,
     UnsafeNumberError,
     enforce_cross_language_number_range,
@@ -294,7 +295,7 @@ def _validate_record(record: dict[str, Any], seq: int, prev: str) -> None:
         raise AELVerificationError("invalid native AEL timestamp")
     try:
         validate_timestamp(timestamp)
-    except ValueError as exc:
+    except (BadGrammarError, ValueError) as exc:
         raise AELVerificationError("invalid native AEL timestamp") from exc
     if not timestamp.endswith("Z") or re.search(r"\.\d*0Z$", timestamp):
         raise AELVerificationError(

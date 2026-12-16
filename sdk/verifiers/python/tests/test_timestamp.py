@@ -41,6 +41,12 @@ REJECTED = [
     "2026-04-15T12:00:00+99:00",  # offset hour out of range
     "2026-04-15T12:00:60.0Z",  # second out of range with fraction
     "2026-04-15T12:60:00Z",  # minute out of range
+    "2026-04-15T12:00:00Z\n",  # trailing newline rejected by Go
+    "2026-04-15T12:00:00+05:00\n",  # trailing newline after offset
+    "\u0662\u0660\u0662\u0666-\u0660\u0664-\u0661\u0665T\u0661\u0662:\u0660\u0660:\u0660\u0660Z",  # Arabic-Indic digits
+    "\uff12\uff10\uff12\uff16-\uff10\uff14-\uff11\uff15T\uff11\uff12:\uff10\uff10:\uff10\uff10Z",  # fullwidth digits
+    "2026-04-15T12:00:00.\u0665Z",  # Unicode digit in fraction
+    "2026-04-15T12:00:00+\u0660\u0665:\u0660\u0660",  # Unicode digits in offset
 ]
 
 
