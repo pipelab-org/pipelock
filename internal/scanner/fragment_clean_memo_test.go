@@ -246,10 +246,15 @@ func TestFragmentCleanMemoIdentityCostAndShrinkingBudget(t *testing.T) {
 }
 
 func TestFragmentInformationalObservation(t *testing.T) {
+	testFragmentObservation(t, config.ActionWarn)
+}
+func TestFragmentJoinedObservation(t *testing.T) { testFragmentObservation(t, config.ActionBlock) }
+
+func testFragmentObservation(t *testing.T, action string) {
 	cfg := config.Defaults()
 	cfg.Internal = nil
 	cfg.DLP.ScanEnv = false
-	cfg.DLP.Patterns = append(cfg.DLP.Patterns, config.DLPPattern{Name: "joined sample", Regex: "SAMPLE_JOINED", Action: config.ActionWarn, Severity: config.SeverityHigh})
+	cfg.DLP.Patterns = append(cfg.DLP.Patterns, config.DLPPattern{Name: "joined sample", Regex: "SAMPLE_JOINED", Action: action, Severity: config.SeverityHigh})
 	sc := MustNew(cfg)
 	t.Cleanup(sc.Close)
 	owner := testCEEIdentity("sample-owner")
@@ -277,7 +282,9 @@ func TestFragmentInformationalObservation(t *testing.T) {
 				case "path":
 					result, matches = fb.AppendAndScanPathSegmentsOwned(t.Context(), owner, stream, [][]byte{piece}, sc)
 				}
-				if result.Refused() || result.Informational != (i == 1) || len(matches) != 0 {
+				warn := action == config.ActionWarn && i == 1
+				block := action == config.ActionBlock && i == 1
+				if result.Refused() || result.Informational != warn || result.JoinedFinding != block || (len(matches) > 0) != block {
 					t.Fatalf("piece %d result=%+v enforcement matches=%d", i, result, len(matches))
 				}
 			}

@@ -114,3 +114,17 @@ func TestFragmentsAdmission(t *testing.T) {
 		t.Fatalf("interrupted informational = %v", got)
 	}
 }
+
+func TestFragmentsAttribution(t *testing.T) {
+	joined := scanner.FragmentAppendResult{JoinedFinding: true}
+	streams := [][]scanner.DLPMatch{nil}
+	if got := Fragments(joined, streams, 1, true); got != metrics.EgressFindingIncomplete {
+		t.Fatalf("lost finding on interruption: %v", got)
+	}
+	if got := Fragments(joined, streams, 1, false); got != metrics.EgressClean {
+		t.Fatalf("completed attribution ignored: %v", got)
+	}
+	if got := Fragments(scanner.FragmentAppendResult{}, streams, 1, true); got != metrics.EgressUnverified {
+		t.Fatalf("unexpected finding: %v", got)
+	}
+}

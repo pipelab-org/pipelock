@@ -145,6 +145,9 @@ type FragmentAppendResult struct {
 	// Informational reports a joined scan observation without adding a
 	// warning to the matches used for enforcement.
 	Informational bool
+	// JoinedFinding retains a detection before attribution to individual
+	// fragments. Only an interrupted check needs this fallback.
+	JoinedFinding bool
 }
 
 // Refused reports an admission error independently of scan observations.
@@ -1121,8 +1124,14 @@ func scanFragmentViewPrepared(ctx context.Context, sc *Scanner, fragments []frag
 		}
 		result = scan(text, false)
 	}
-	if view.result != nil && len(result.InformationalMatches) > 0 {
-		view.result.Informational = true
+	if view.result != nil {
+		view.result.Informational = view.result.Informational || len(result.InformationalMatches) > 0
+		for _, m := range result.Matches {
+			if !m.IsInspectionLimit() && !m.IsInformational() {
+				view.result.JoinedFinding = true
+				break
+			}
+		}
 	}
 	if result.Clean && len(result.Matches) == 0 && len(result.InformationalMatches) == 0 && !seenWarning {
 		if memo != nil {

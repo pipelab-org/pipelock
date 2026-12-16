@@ -69,7 +69,7 @@ func URL(r scanner.Result) metrics.EgressResult {
 // Fragments checks admission and stream completeness independently of matches.
 func Fragments(admission scanner.FragmentAppendResult, streams [][]scanner.DLPMatch, expected int, interrupted bool) metrics.EgressResult {
 	incomplete := interrupted || admission.Refused() || len(streams) != expected || expected <= 0
-	found := admission.Informational
+	found := admission.Informational || (interrupted && admission.JoinedFinding)
 	for _, stream := range streams {
 		for _, match := range stream {
 			if match.IsInspectionLimit() {
