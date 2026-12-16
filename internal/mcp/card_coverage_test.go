@@ -59,7 +59,7 @@ func TestCardSplitEvidenceKeepsOtherCredentials(t *testing.T) {
 	card := cardtest.Number()
 	prior := sc.ScanTextForDLP(t.Context(), `[`+card[:8]+`,`+card[8:]+`]`)
 	for _, raw := range []string{`["fixture","credential"]`, `["fixture","other","credential"]`, `["credential","other","fixture"]`} {
-		result := scanSplitSecret(t.Context(), json.RawMessage(raw), "ordinary separated view", sc, prior)
+		result, _ := scanSplitSecret(t.Context(), json.RawMessage(raw), "ordinary separated view", sc, prior)
 		if result.Clean || !scanner.HasEnforcingMatch(result.Matches) || len(result.Findings()) < 2 {
 			t.Fatal("warning hid cross-field credential")
 		}

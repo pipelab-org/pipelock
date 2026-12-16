@@ -2749,7 +2749,7 @@ func TestScanSplitSecret_ConcatEqualsJoined(t *testing.T) {
 	joined := "helloworld"
 	clean := scanner.TextDLPResult{Clean: true}
 
-	result := scanSplitSecret(context.Background(), raw, joined, sc, clean)
+	result, _ := scanSplitSecret(context.Background(), raw, joined, sc, clean)
 	if !result.Clean {
 		t.Error("concat == joined should return clean result unchanged")
 	}
@@ -2809,7 +2809,7 @@ func TestScanSplitSecret_InteriorFieldsAreNotSilentlySkipped(t *testing.T) {
 		values = append(values, value)
 	}
 	raw := json.RawMessage("{" + strings.Join(fields, ",") + "}")
-	result := scanSplitSecret(context.Background(), raw, strings.Join(values, "\n"), sc, scanner.TextDLPResult{Clean: true})
+	result, _ := scanSplitSecret(context.Background(), raw, strings.Join(values, "\n"), sc, scanner.TextDLPResult{Clean: true})
 	if result.Clean || len(result.Matches) != 1 || result.Matches[0].PatternName != uninspectableSplitSecretFieldsReason {
 		t.Fatalf("interior-field split secret = %+v, want explicit capacity denial", result)
 	}
@@ -2837,7 +2837,7 @@ func TestScanSplitSecret_AllFieldConcatenationPrecedesCapacityGuard(t *testing.T
 		fields = append(fields, fmt.Sprintf(`"pad_%02d":""`, i))
 	}
 	raw := json.RawMessage("{" + strings.Join(fields, ",") + "}")
-	result := scanSplitSecret(context.Background(), raw, prefix+"\n"+suffix, sc, scanner.TextDLPResult{Clean: true})
+	result, _ := scanSplitSecret(context.Background(), raw, prefix+"\n"+suffix, sc, scanner.TextDLPResult{Clean: true})
 	if result.Clean {
 		t.Fatal("all-value concatenation should detect the 65-field split secret")
 	}
@@ -2858,7 +2858,7 @@ func TestScanSplitSecret_SingleField(t *testing.T) {
 
 	raw := json.RawMessage(`{"only":"value"}`)
 	clean := scanner.TextDLPResult{Clean: true}
-	result := scanSplitSecret(context.Background(), raw, "value", sc, clean)
+	result, _ := scanSplitSecret(context.Background(), raw, "value", sc, clean)
 	if !result.Clean {
 		t.Error("single field should return clean (nothing to split)")
 	}
@@ -2874,7 +2874,7 @@ func TestScanSplitSecret_AlreadyDirty(t *testing.T) {
 
 	raw := json.RawMessage(`{"a":"x","b":"y"}`)
 	dirty := scanner.TextDLPResult{Clean: false}
-	result := scanSplitSecret(context.Background(), raw, "x\ny", sc, dirty)
+	result, _ := scanSplitSecret(context.Background(), raw, "x\ny", sc, dirty)
 	if result.Clean {
 		t.Error("already-dirty result should be returned unchanged")
 	}

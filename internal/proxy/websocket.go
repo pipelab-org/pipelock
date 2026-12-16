@@ -30,6 +30,7 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/capture"
 	"github.com/luckyPipewrench/pipelock/internal/config"
 	"github.com/luckyPipewrench/pipelock/internal/decide"
+	"github.com/luckyPipewrench/pipelock/internal/egressobserve"
 	"github.com/luckyPipewrench/pipelock/internal/envelope"
 	"github.com/luckyPipewrench/pipelock/internal/extract"
 	"github.com/luckyPipewrench/pipelock/internal/httpstream"
@@ -190,6 +191,13 @@ func (r *wsRelay) resetCredentialAudienceAllows() {
 	r.audienceMu.Lock()
 	r.audienceAllows = make(map[string]struct{})
 	r.audienceMu.Unlock()
+}
+
+func (r *wsRelay) egressMetrics() *metrics.Metrics {
+	if r.proxy == nil {
+		return nil
+	}
+	return r.proxy.metrics
 }
 
 func (r *wsRelay) resetDroppedDLP() {
@@ -476,7 +484,9 @@ func (p *Proxy) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 		RequestID: requestID, Agent: agent, Transport: TransportWS, PolicyHash: cfg.CanonicalPolicyHash(),
 	})
 	r = r.WithContext(wsScanCtx)
+	resultCheck := p.metrics.BeginEgressCheck()
 	result := sc.ScanWebSocket(wsScanCtx, targetURL)
+	resultCheck.Finish(egressobserve.URL(result))
 	p.metrics.RecordURLDecisions(TransportWS, result.Decisions)
 	if err := p.recordCredentialAudienceAllows(cfg, actx, result.CredentialAudienceAllows, TransportWS, "WS", targetURL, requestID, agent, withReceiptCredentialContext(selectedReceiptShard, r.Context())); err != nil {
 		if refuseReceiptCapacity(w, err) {
@@ -1579,7 +1589,9 @@ scanHeaders:
 			if key == headerNameAuthorization {
 				scanVal = scanner.ScrubSigV4AuthorizationForTarget(val, targetURL)
 			}
+			resultCheck := p.metrics.BeginEgressCheck()
 			result := sc.ScanTextForDLP(ctx, scanVal)
+			resultCheck.Finish(egressobserve.Header(result, scanVal != val, false))
 			if result.Err() != nil {
 				scanIncomplete = true
 			}
@@ -2046,7 +2058,10 @@ func (r *wsRelay) scanClientMessageBodyWithSurface(ctx context.Context, msg []by
 	}
 	applyWebSocketContentEntropyConfig(&bodyReq, r.cfg)
 	applyBodyScanRedaction(&bodyReq, r.redaction)
-	return scanRequestBody(ctx, bodyReq)
+	bodyCheck := r.egressMetrics().BeginEgressCheck()
+	buf, result := scanRequestBody(ctx, bodyReq)
+	bodyCheck.Finish(egressBodyResult(result))
+	return buf, result
 }
 
 func applyWebSocketContentEntropyConfig(req *BodyScanRequest, cfg *config.Config) {
@@ -2085,11 +2100,17 @@ func (r *wsRelay) decideClientControlPayload(ctx context.Context, log *audit.Log
 	}
 	*controlTail = updateWSCrossMessageTail(prevTail, payload)
 
-	if halt, blocked := r.handleClientTextResult(ctx, log, scanInput, r.scanner.ScanTextForDLP(ctx, string(scanInput)), wsClientTextOptions{crossMessage: true}); halt {
+	scanInputCheck := r.egressMetrics().BeginEgressCheck()
+	scanInputResult := r.scanner.ScanTextForDLP(ctx, string(scanInput))
+	scanInputCheck.Finish(egressobserve.Text(scanInputResult))
+	if halt, blocked := r.handleClientTextResult(ctx, log, scanInput, scanInputResult, wsClientTextOptions{crossMessage: true}); halt {
 		return true, blocked
 	}
 	if joined, ok := joinLabeledWSCrossMessageSuffixes(prevTail, payload); ok {
-		if halt, blocked := r.handleClientTextResult(ctx, log, joined, r.scanner.ScanTextForDLP(ctx, string(joined)), wsClientTextOptions{crossMessage: true}); halt {
+		joinedCheck := r.egressMetrics().BeginEgressCheck()
+		joinedResult := r.scanner.ScanTextForDLP(ctx, string(joined))
+		joinedCheck.Finish(egressobserve.Text(joinedResult))
+		if halt, blocked := r.handleClientTextResult(ctx, log, joined, joinedResult, wsClientTextOptions{crossMessage: true}); halt {
 			return true, blocked
 		}
 	}
@@ -2208,9 +2229,12 @@ func (r *wsRelay) scanClientText(ctx context.Context, log *audit.Logger, scanInp
 func (r *wsRelay) scanClientTextWithCardView(ctx context.Context, log *audit.Logger, scanInput, cardInput []byte) (blocked bool) {
 	surface, _, invalid := r.scanner.WebSocketCredentialAudienceSurface(ctx, scanInput, r.targetURL)
 	if invalid {
+		r.egressMetrics().BeginEgressCheck().Finish(metrics.EgressUnverified)
 		return r.handleClientMessageBodyResult(log, nil, BodyScanResult{Action: config.ActionBlock, Reason: "uninspectable Discord Gateway JSON frame"})
 	}
+	dlpResultCheck := r.egressMetrics().BeginEgressCheck()
 	dlpResult := r.scanner.ScanTextForDLPWithCardView(ctx, string(scanInput), string(cardInput))
+	dlpResultCheck.Finish(egressobserve.Text(dlpResult))
 	halt, _ := r.handleClientTextResult(ctx, log, scanInput, dlpResult, wsClientTextOptions{surface: surface})
 	return halt
 }
@@ -2221,7 +2245,9 @@ func (r *wsRelay) scanClientNumberText(ctx context.Context, log *audit.Logger, t
 }
 
 func (r *wsRelay) decideClientNumberText(ctx context.Context, log *audit.Logger, text, cards []byte) (halt, blocked bool) {
+	resultCheck := r.egressMetrics().BeginEgressCheck()
 	result := r.scanner.ScanTextForDLPWithTypedCardView(ctx, string(text), string(cards))
+	resultCheck.Finish(egressobserve.Text(result))
 	return r.handleClientTextResult(ctx, log, text, result, wsClientTextOptions{crossMessage: true})
 }
 
@@ -2302,16 +2328,24 @@ func (r *wsRelay) decideClientCrossMessageTextViewsSlot(ctx context.Context, log
 			scanner.RegisterStreamSubWindow(ctx, r.scanner, slot+":card", prevCards)
 		}
 	}
+	combinedDLPCheck := r.egressMetrics().BeginEgressCheck()
 	combinedDLP := r.scanner.ScanTextForDLPQuietWithCardView(ctx, combinedStr, combinedCards)
+	combinedDLPCheck.Finish(egressobserve.Text(combinedDLP))
+	prevDLPCheck := r.egressMetrics().BeginEgressCheck()
 	prevDLP := r.scanner.ScanTextForDLPQuietWithCardView(ctx, tailStr, prevCards)
+	prevDLPCheck.Finish(egressobserve.Text(prevDLP))
+	currDLPCheck := r.egressMetrics().BeginEgressCheck()
 	currDLP := r.scanner.ScanTextForDLPQuietWithCardView(ctx, string(msg), combinedCards[len(cardTail):])
+	currDLPCheck.Finish(egressobserve.Text(currDLP))
 
 	// An interrupted scan still carries matches collected before it stopped.
 	// Those decide a policy block; the error only stops forwarding when they do not.
 	unverified := combinedDLP.Err() != nil || prevDLP.Err() != nil || currDLP.Err() != nil
 	crossDLP, crossWarns := wsCrossMessageDLPMatches(combinedDLP, prevDLP, currDLP)
 	if joined, ok := joinLabeledWSCrossMessageSuffixes(tail, msg); ok {
+		joinedDLPCheck := r.egressMetrics().BeginEgressCheck()
 		joinedDLP := r.scanner.ScanTextForDLPQuiet(ctx, string(joined))
+		joinedDLPCheck.Finish(egressobserve.Text(joinedDLP))
 		if joinedDLP.Err() != nil {
 			unverified = true
 		}
@@ -3321,7 +3355,9 @@ func (r *wsRelay) clientToUpstream(ctx context.Context, cancel context.CancelFun
 			if r.scanText && len(payload) > 0 {
 				if previous := extendedControl.String(); len(previous) > crossMsgOverlap {
 					joined := previous + string(payload)
+					extCheck := r.egressMetrics().BeginEgressCheck()
 					result := r.scanner.ScanTextForDLP(ctx, joined)
+					extCheck.Finish(egressobserve.Text(result))
 					if halt, policy := r.handleClientTextResult(ctx, log, []byte(joined), result, wsClientTextOptions{crossMessage: true}); halt {
 						blocked = policy
 						return
@@ -3486,12 +3522,16 @@ func (r *wsRelay) clientToUpstream(ctx context.Context, cancel context.CancelFun
 			}
 			surface, scanMessage, invalid := r.scanner.WebSocketCredentialAudienceSurface(ctx, msg, r.targetURL)
 			if invalid {
+				r.egressMetrics().BeginEgressCheck().Finish(metrics.EgressUnverified)
 				r.handleClientMessageBodyResult(log, nil, BodyScanResult{Action: config.ActionBlock, Reason: "uninspectable Discord Gateway JSON frame"})
 				blocked = true
 				return
 			}
 			if !redactionEnabled && scanMessage != nil {
-				if halt, policy := r.handleClientTextResult(ctx, log, msg, r.scanner.ScanTextForDLP(ctx, string(msg)), wsClientTextOptions{surface: surface}); halt {
+				msgCheck := r.egressMetrics().BeginEgressCheck()
+				msgResult := r.scanner.ScanTextForDLP(ctx, string(msg))
+				msgCheck.Finish(egressobserve.Text(msgResult))
+				if halt, policy := r.handleClientTextResult(ctx, log, msg, msgResult, wsClientTextOptions{surface: surface}); halt {
 					blocked = policy
 					return
 				}
@@ -3540,7 +3580,9 @@ func (r *wsRelay) clientToUpstream(ctx context.Context, cancel context.CancelFun
 						scanner.SyncStreamWindow(ctx, r.scanner, "ws:fixed:card", cardStr, "")
 					}
 				}
+				resultCheck := r.egressMetrics().BeginEgressCheck()
 				result := r.scanner.ScanTextForDLPWithCardView(ctx, scanStr, cardStr)
+				resultCheck.Finish(egressobserve.Text(result))
 				if len(scanInput) > 0 {
 					if halt, policy := r.handleClientTextResult(ctx, log, scanInput, result, wsClientTextOptions{crossMessage: true}); halt {
 						blocked = policy
@@ -3548,7 +3590,10 @@ func (r *wsRelay) clientToUpstream(ctx context.Context, cancel context.CancelFun
 					}
 				}
 				if joined, ok := joinLabeledWSCrossMessageSuffixes(prevTail, scanMessage); ok {
-					if halt, policy := r.handleClientTextResult(ctx, log, joined, r.scanner.ScanTextForDLP(ctx, string(joined)), wsClientTextOptions{crossMessage: true}); halt {
+					joinedCheck := r.egressMetrics().BeginEgressCheck()
+					joinedResult := r.scanner.ScanTextForDLP(ctx, string(joined))
+					joinedCheck.Finish(egressobserve.Text(joinedResult))
+					if halt, policy := r.handleClientTextResult(ctx, log, joined, joinedResult, wsClientTextOptions{crossMessage: true}); halt {
 						blocked = policy
 						return
 					}

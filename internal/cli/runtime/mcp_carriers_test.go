@@ -51,8 +51,10 @@ func TestMCPProxyCarrierEnvironmentReachesRealChild(t *testing.T) {
 	}
 	t.Setenv("PIPELOCK_VSCODE_FILE_CARRIER", path)
 	t.Setenv("PIPELOCK_VSCODE_INLINE_CARRIER", "inline-value")
-	script := `printf '{"jsonrpc":"2.0","id":1,"result":{"content":[{"type":"text","text":"%s/%s"}]}}\n' "$FROM_FILE" "$FROM_INLINE"`
-	stdout, stderr, err := runMCPProxyCommandWithArgs(t, []string{"proxy", "--env-file-carrier", "PIPELOCK_VSCODE_FILE_CARRIER", "--env-carrier", "FROM_INLINE=PIPELOCK_VSCODE_INLINE_CARRIER", "--", "sh", "-c", script})
+	const input = `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"echo","arguments":{}}}` + "\n"
+	script := `IFS= read -r request || exit 1
+printf '{"jsonrpc":"2.0","id":1,"result":{"content":[{"type":"text","text":"%s/%s"}]}}\n' "$FROM_FILE" "$FROM_INLINE"`
+	stdout, stderr, err := runMCPProxyCommandWithInput(t, []string{"proxy", "--env-file-carrier", "PIPELOCK_VSCODE_FILE_CARRIER", "--env-carrier", "FROM_INLINE=PIPELOCK_VSCODE_INLINE_CARRIER", "--", "sh", "-c", script}, input)
 	if err != nil {
 		t.Fatalf("proxy failed: %v\nstderr:\n%s", err, stderr)
 	}

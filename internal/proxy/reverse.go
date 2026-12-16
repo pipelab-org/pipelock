@@ -31,6 +31,7 @@ import (
 	contractruntime "github.com/luckyPipewrench/pipelock/internal/contract/runtime"
 	"github.com/luckyPipewrench/pipelock/internal/decide"
 	"github.com/luckyPipewrench/pipelock/internal/edition"
+	"github.com/luckyPipewrench/pipelock/internal/egressobserve"
 	"github.com/luckyPipewrench/pipelock/internal/envelope"
 	"github.com/luckyPipewrench/pipelock/internal/httpstream"
 	"github.com/luckyPipewrench/pipelock/internal/killswitch"
@@ -1100,7 +1101,9 @@ func (rp *ReverseProxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request)
 	// request will actually reach, not the path-only r.URL the proxy
 	// sees from the client.
 	if cfg.ReverseProxy.Profile == config.ReverseProxyProfileSubmit {
+		urlCheck := rp.metrics.BeginEgressCheck()
 		urlResult := sc.Scan(r.Context(), targetURL)
+		urlCheck.Finish(egressobserve.URL(urlResult))
 		rp.metrics.RecordURLDecisions(TransportReverse, urlResult.Decisions)
 		if err := rp.recordCredentialAudienceAllows(cfg, newHTTPAuditContext(r.Context(), rp.logger, httpAuditEvent{Method: r.Method, TargetURL: targetURL, ClientIP: clientIP, RequestID: requestID, Agent: agent}), urlResult.CredentialAudienceAllows, r.Method, targetURL, requestID, agent, withReceiptCredentialContext(receiptShardFromContext(r.Context()), r.Context())); err != nil {
 			if refuseReceiptCapacity(w, err) {
@@ -1145,7 +1148,9 @@ func (rp *ReverseProxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request)
 	requestEffectiveAction := config.ActionAllow
 	requestScannerVerdict := config.ActionAllow
 	if pathQuery := r.URL.RequestURI(); pathQuery != "" {
+		pathCheck := rp.metrics.BeginEgressCheck()
 		pathDLP := sc.ScanTextForDLP(r.Context(), pathQuery)
+		pathCheck.Finish(egressobserve.Text(pathDLP))
 		if refuseRequestScanError(pathDLP.Err(), len(pathDLP.Matches) > 0) {
 			return
 		}
@@ -1259,7 +1264,9 @@ func (rp *ReverseProxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request)
 	if cfg.RequestBodyScanning.Enabled && cfg.RequestBodyScanning.ScanHeaders {
 		// Use the same complete upstream destination as body DLP, including
 		// configured and incoming query parameters.
-		headerResult := scanRequestHeadersForTargetWithAudience(r.Context(), r.Header, cfg, sc, targetURL, func(match scanner.TextDLPMatch, reason string) {
+		var headerObservation httpEgressObservation
+		headerCheck := rp.metrics.BeginEgressCheck()
+		headerResult := scanRequestHeadersForTargetWithAudience(headerObservation.withContext(r.Context()), r.Header, cfg, sc, targetURL, func(match scanner.TextDLPMatch, reason string) {
 			if rp.logger != nil {
 				rp.logger.LogDLPDropped(newHTTPAuditContext(r.Context(), rp.logger, httpAuditEvent{Method: r.Method, TargetURL: r.URL.String(), ClientIP: clientIP, RequestID: requestID, Agent: agent}), match.PatternName, match.Severity, "header", reason)
 			}
@@ -1267,6 +1274,7 @@ func (rp *ReverseProxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request)
 		}, func(allows []scanner.CredentialAudienceAllow) error {
 			return rp.recordCredentialAudienceAllows(cfg, newHTTPAuditContext(r.Context(), rp.logger, httpAuditEvent{Method: r.Method, TargetURL: r.URL.String(), ClientIP: clientIP, RequestID: requestID, Agent: agent}), allows, r.Method, targetURL, requestID, agent, withReceiptCredentialContext(receiptShardFromContext(r.Context()), r.Context()))
 		})
+		headerCheck.Finish(headerObservation.header(headerResult))
 		if headerResult != nil && headerResult.ScanError != "" && !bodyResultHasFinding(*headerResult) && refuseRequestScanError(scanner.ErrTextDLPIncomplete, false) {
 			return
 		}
@@ -2342,7 +2350,9 @@ func (rp *ReverseProxyHandler) scanRequest(w http.ResponseWriter, r *http.Reques
 	applyContentEntropyConfig(&bodyReq, cfg)
 	applySigV4CredentialRouteConfig(&bodyReq, cfg)
 	applyBodyScanRedaction(&bodyReq, redaction)
+	bodyCheck := rp.metrics.BeginEgressCheck()
 	bodyBytes, result := scanRequestBody(r.Context(), bodyReq)
+	bodyCheck.Finish(egressBodyResult(result))
 	if clientCanceledIncompleteBody(r.Context(), result) {
 		logRequestCanceled(rp.logger, newHTTPAuditContext(r.Context(), rp.logger, httpAuditEvent{Method: r.Method, TargetURL: receiptInput.Target, ClientIP: reverseClientIP(r), RequestID: receiptInput.RequestID, Agent: receiptInput.Agent}), result.Reason)
 		writeClientCanceled(w)

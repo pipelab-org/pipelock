@@ -261,3 +261,40 @@ func TestPrescanReuseAndRecorderBinding(t *testing.T) {
 		t.Fatalf("refused record wrote evidence: %v", files)
 	}
 }
+
+func TestDecisionProjectionKeepsVariableContent(t *testing.T) {
+	detail := v2Detail(t, func(m map[string]any) {
+		m["payload_kind"] = string(PayloadSecretEgressDecisionV1)
+		m["payload"] = map[string]any{"decision": map[string]any{
+			"phase": "intent", "transport": "future", "rule_id": "sample",
+			"authorization": map[string]any{"ref": "reference", "extra": "value"},
+		}}
+	})
+	p, err := evidenceReceiptProducer.Project(detail)
+	if err != nil {
+		t.Fatal(err)
+	}
+	seen := map[string]bool{}
+	keys := 0
+	for _, a := range p.Atoms() {
+		if !strings.HasPrefix(a.Path, "payload.decision") {
+			continue
+		}
+		if a.Kind == receiptcontent.AtomKey {
+			keys++
+			continue
+		}
+		seen[a.Path] = true
+		if a.Fixed != (a.Path == "payload.decision.phase") {
+			t.Errorf("unexpected fixed classification for %s", a.Path)
+		}
+	}
+	if keys != 1 {
+		t.Errorf("unknown key count = %d", keys)
+	}
+	for _, key := range []string{"phase", "transport", "rule_id", "authorization.ref", "authorization.extra"} {
+		if !seen["payload.decision."+key] {
+			t.Errorf("missing content for %s", key)
+		}
+	}
+}

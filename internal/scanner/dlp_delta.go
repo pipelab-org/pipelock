@@ -1564,7 +1564,7 @@ func (s *Scanner) tryDLPDeltaClean(ctx context.Context, text string, opts textDL
 	if decodes == nil || decodes.shared == nil || !decodes.shared.streamScoped || s.dlpDelta == nil {
 		return TextDLPResult{}, false
 	}
-	if opts.receiptCards || s.hasDLPKeywords() || decodes.keywordMode || opts.protocolSuffix != "" || len(s.canaryTokens) > 0 {
+	if opts.receiptCards || opts.fullDecode || s.hasDLPKeywords() || decodes.keywordMode || opts.protocolSuffix != "" || len(s.canaryTokens) > 0 {
 		return TextDLPResult{}, false
 	}
 	if len(text) < dlpDeltaMinBytes || len(text) > dlpDeltaMaxBytes || decodes.terminalCanceled() || ctx.Err() != nil {
@@ -2132,7 +2132,7 @@ func (s *Scanner) recordDLPDeltaParent(
 	if decodes == nil || decodes.shared == nil || !decodes.shared.streamScoped || s.dlpDelta == nil {
 		return
 	}
-	if opts.receiptCards || s.hasDLPKeywords() || decodes.keywordMode || opts.protocolSuffix != "" || len(s.canaryTokens) > 0 {
+	if opts.receiptCards || opts.fullDecode || s.hasDLPKeywords() || decodes.keywordMode || opts.protocolSuffix != "" || len(s.canaryTokens) > 0 {
 		return
 	}
 	if len(text) < dlpDeltaMinBytes || len(text) > dlpDeltaMaxBytes {

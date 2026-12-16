@@ -1,0 +1,282 @@
+// Copyright 2026 Josh Waldrep
+// SPDX-License-Identifier: Apache-2.0
+
+package egresswriter
+
+import (
+	"context"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/luckyPipewrench/pipelock/internal/contract/egress"
+	"github.com/luckyPipewrench/pipelock/internal/contract/receipt"
+	"github.com/luckyPipewrench/pipelock/internal/egressevidence"
+	"github.com/luckyPipewrench/pipelock/internal/recorder"
+)
+
+// Run binds a dedicated writer and an independent health monitor to one
+// immutable policy generation, agent, session and destination. Never share a
+// run across scopes. A reload or restart needs a fresh run.
+type Run struct {
+	writer      *Writer
+	appendSlot  chan struct{}
+	sealed      chan struct{}
+	health      *egressevidence.HealthTracker
+	scope       egressevidence.HealthScope
+	required    bool
+	start       time.Time
+	mu          sync.Mutex
+	end         time.Time
+	active      int
+	interrupted atomic.Bool
+}
+
+// NewRun takes the persistence posture from the effective recorder policy.
+// The dedicated recorder supplies the fresh run ID. The caller must resolve
+// scope and policy from trusted local state before admitting any evidence.
+func NewRun(cfg WriterConfig, scope egressevidence.HealthScope, required bool) (*Run, error) {
+	if scope.RunID != "" {
+		return nil, ErrDecisionRejected
+	}
+	session, err := recorder.NewRunSessionID(cfg.Session)
+	if err != nil {
+		return nil, err
+	}
+	scope.RunID = session
+	h, err := egressevidence.NewHealthTracker(cfg.Registry, scope)
+	if err != nil {
+		return nil, err
+	}
+	w, err := newWriter(cfg, session)
+	if err != nil {
+		return nil, err
+	}
+	return &Run{
+		writer: w, health: h, scope: scope, required: required, start: time.Now().UTC(),
+		appendSlot: make(chan struct{}, 1), sealed: make(chan struct{}),
+	}, nil
+}
+
+func (r *Run) Scope() egressevidence.HealthScope {
+	if r == nil {
+		return egressevidence.HealthScope{}
+	}
+	return r.scope
+}
+
+// Observe accepts closed segments only from the trusted local monitor.
+// Producer events, including successful appends, never supply health segments.
+func (r *Run) Observe(scope egressevidence.HealthScope, s egressevidence.CoverageSegment) error {
+	if r == nil {
+		return ErrWriterUnavailable
+	}
+	return r.health.Record(scope, s)
+}
+
+// Interrupt preserves lost evidence even if a later probe succeeds.
+func (r *Run) Interrupt() {
+	if r != nil {
+		r.interrupted.Store(true)
+	}
+}
+
+// Pending binds an observed release to its confirmed intent.
+type Pending struct {
+	run    *Run
+	intent egressevidence.Decision
+}
+
+// Before must precede the protected action. An error prevents that action.
+// A nil ticket with nil error preserves an existing best-effort policy verdict
+// after recording evidence loss. Neither result authorizes an action.
+func (r *Run) Before(ctx context.Context, d egressevidence.Decision) (*Pending, error) {
+	if r == nil || r.writer == nil {
+		return nil, ErrWriterUnavailable
+	}
+	r.mu.Lock()
+	if !r.end.IsZero() {
+		r.mu.Unlock()
+		return r.failedIntent()
+	}
+	r.active++
+	r.mu.Unlock()
+	defer r.leave()
+	d.PersistencePolicy = egressevidence.PersistenceBestEffort
+	if r.required {
+		d.PersistencePolicy = egressevidence.PersistenceRequired
+	}
+	if d.Phase != egressevidence.PhaseIntent || r.write(ctx, d) != nil {
+		return r.failedIntent()
+	}
+	return &Pending{run: r, intent: copyDecision(d)}, nil
+}
+
+// Queue admission and durable confirmation each have a bounded wait.
+// The caller's deadline still caps both. Writer.Write starts its own timer
+// only after admission, so contention cannot consume its storage budget.
+func (r *Run) write(ctx context.Context, d egressevidence.Decision) error {
+	if ctx == nil {
+		return ErrWriterUnavailable
+	}
+	wait, cancel := context.WithTimeout(ctx, r.writer.cfg.Timeout)
+	defer cancel()
+	select {
+	case r.appendSlot <- struct{}{}:
+		defer func() { <-r.appendSlot }()
+	case <-wait.Done():
+		return ErrWriterUnavailable
+	case <-r.sealed:
+		return ErrWriterUnavailable
+	}
+	// Admission can race both the queue timeout and sealing.
+	if expired(wait) {
+		return ErrWriterUnavailable
+	}
+	cancel()
+	select {
+	case <-r.sealed:
+		return ErrWriterUnavailable
+	default:
+		return r.writer.Write(ctx, d)
+	}
+}
+
+func (r *Run) failedIntent() (*Pending, error) {
+	r.Interrupt()
+	if r.required {
+		return nil, ErrWriterUnavailable
+	}
+	return nil, nil
+}
+
+func (r *Run) leave() { r.mu.Lock(); r.active--; r.mu.Unlock() }
+
+// Finish records what actually happened. A failure here cannot undo a send.
+func (p *Pending) Finish(ctx context.Context, out egressevidence.Outcome) error {
+	if p == nil || p.run == nil || p.run.writer == nil {
+		return ErrWriterUnavailable
+	}
+	r := p.run
+	r.mu.Lock()
+	if !r.end.IsZero() {
+		r.mu.Unlock()
+		r.Interrupt()
+		return ErrWriterUnavailable
+	}
+	r.active++
+	r.mu.Unlock()
+	defer r.leave()
+	d := p.intent
+	d.Phase = egressevidence.PhaseOutcome
+	d.Outcome = &out
+	if err := r.write(ctx, d); err != nil {
+		r.Interrupt()
+		return err
+	}
+	return nil
+}
+
+// Seal stops admission without waiting for storage. An in-flight write
+// permanently invalidates the closed window.
+func (r *Run) Seal() (time.Time, time.Time) {
+	if r == nil || r.writer == nil {
+		return time.Time{}, time.Time{}
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.end.IsZero() {
+		r.end = time.Now().UTC()
+		close(r.sealed)
+		if r.active > 0 {
+			r.Interrupt()
+		}
+	}
+	return r.start, r.end
+}
+
+// Report is a label-free view of one closed run.
+type Report struct {
+	Start    time.Time              `json:"start"`
+	End      time.Time              `json:"end"`
+	Status   string                 `json:"status"`
+	Observed egress.DecisionSummary `json:"observed"`
+}
+
+// Report verifies the stored records against the local confirmed head.
+// It cannot authenticate an exported or reconstructed checkpoint.
+func (r *Run) Report() Report {
+	if r == nil || r.writer == nil {
+		return Report{Status: "unverified"}
+	}
+	r.mu.Lock()
+	out := Report{Start: r.start, End: r.end, Status: "unverified"}
+	busy := r.active != 0
+	r.mu.Unlock()
+	if busy || !out.End.After(out.Start) {
+		return out
+	}
+	observed, err := r.readback()
+	if err != nil {
+		return out
+	}
+	out.Observed = observed
+	if observed.Incomplete > 0 {
+		return out
+	}
+	query := egressevidence.CoverageQuery{Start: out.Start, End: out.End}
+	for _, s := range r.writer.cfg.Registry.All() {
+		if s.Plane == egressevidence.PlaneProxy {
+			query.Sites = append(query.Sites, s.ID)
+		}
+	}
+	if len(query.Sites) == 0 {
+		return out
+	}
+	a, err := r.health.Assess(r.scope, query)
+	// Read the sticky interruption flag after the independent health snapshot.
+	if err != nil || a.State != egressevidence.CoverageComplete || r.interrupted.Load() {
+		return out
+	}
+	out.Status = "checked_no_findings"
+	if observed.Decisions > 0 {
+		out.Status = "findings"
+	}
+	return out
+}
+
+func (r *Run) readback() (egress.DecisionSummary, error) {
+	w := r.writer
+	w.mu.Lock()
+	count, tip, failed := w.count, w.lastHash, w.quarantined || w.busy
+	w.mu.Unlock()
+	var zero egress.DecisionSummary
+	if failed {
+		return zero, ErrWriterUnavailable
+	}
+	var records [][]byte
+	var chain recorder.ChainWalker
+	err := recorder.WalkSessionHistory(w.cfg.Recorder.Dir(), w.Session(), func(e recorder.Entry) error {
+		if err := chain.Add(e); err != nil {
+			return err
+		}
+		if e.Type == "checkpoint" {
+			return nil
+		}
+		if e.Type != receipt.EvidenceEntryType || uint64(len(records)) >= count {
+			return ErrWriterUnavailable
+		}
+		records = append(records, e.RawDetail)
+		return nil
+	})
+	if err != nil || uint64(len(records)) != count {
+		return zero, ErrWriterUnavailable
+	}
+	if count == 0 {
+		return zero, nil
+	}
+	return egress.ReadDecisions(egress.ReadScope{
+		Registry: w.cfg.Registry, PublicKey: w.cfg.PublicKey, LastHash: tip,
+		PolicyHash: w.cfg.PolicyHash, Principal: w.cfg.Principal, Actor: w.cfg.Actor,
+	}, records)
+}

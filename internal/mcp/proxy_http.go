@@ -14,6 +14,7 @@ import (
 
 	"github.com/luckyPipewrench/pipelock/internal/blockreason"
 	"github.com/luckyPipewrench/pipelock/internal/config"
+	"github.com/luckyPipewrench/pipelock/internal/egressobserve"
 	"github.com/luckyPipewrench/pipelock/internal/mcp/jsonrpc"
 	"github.com/luckyPipewrench/pipelock/internal/scanner"
 )
@@ -67,7 +68,9 @@ func scanMCPListenerHeadersForTarget(
 	decodedParamValues := make([]namedHeaderValue, 0)
 	for name, values := range headersToScan {
 		if mcpListenerShouldScanHeaderNames(cfg) {
+			headerCheck := egressMetrics(ctx).BeginEgressCheck()
 			result := sc.ScanTextForDLP(ctx, name)
+			headerCheck.Finish(egressobserve.Text(result))
 			if !result.Clean {
 				return mcpListenerHeaderDLPFinding(name, result)
 			}
@@ -78,6 +81,7 @@ func scanMCPListenerHeadersForTarget(
 			if value == "" {
 				continue
 			}
+			headerCheck := egressMetrics(ctx).BeginEgressCheck()
 			scanVal := value
 			// Same rule as the forward-proxy header scan: a repeated
 			// Authorization header is not valid HTTP, and scrubbing each
@@ -89,29 +93,39 @@ func scanMCPListenerHeadersForTarget(
 			allValues = append(allValues, scanVal)
 			result := sc.ScanTextForDLP(ctx, scanVal)
 			if !result.Clean {
+				headerCheck.Finish(egressobserve.Header(result, scanVal != value, false))
 				return mcpListenerHeaderDLPFinding(name, result)
 			}
 			if strings.HasPrefix(strings.ToLower(name), mcpParamHeaderPrefix) {
 				decoded, ok := decodeMCPHeaderValue(value)
 				if !ok {
+					headerCheck.Finish(egressobserve.Header(result, false, true))
 					return &mcpListenerHeaderDLPResult{header: name, reason: blockreason.BadRequest}
 				}
 				if response := sc.ScanResponse(ctx, decoded); !response.Clean {
+					headerCheck.Finish(egressobserve.Header(result, false, true))
 					if response.Failed() {
 						return &mcpListenerHeaderDLPResult{header: name, reason: blockreason.ParseError}
 					}
 					return &mcpListenerHeaderDLPResult{header: name, reason: blockreason.PromptInjection}
 				}
+				headerCheck.Finish(egressobserve.Text(result))
 				decodedParamValues = append(decodedParamValues, namedHeaderValue{name: strings.ToLower(name), value: decoded})
 				if decoded != value {
+					extraCheck := egressMetrics(ctx).BeginEgressCheck()
 					result = sc.ScanTextForDLP(ctx, decoded)
+					extraCheck.Finish(egressobserve.Text(result))
 					if !result.Clean {
 						return mcpListenerHeaderDLPFinding(name, result)
 					}
 				}
+			} else {
+				headerCheck.Finish(egressobserve.Header(result, scanVal != value, false))
 			}
 			if mcpListenerShouldScanHeaderNames(cfg) {
+				extraCheck := egressMetrics(ctx).BeginEgressCheck()
 				result = sc.ScanTextForDLP(ctx, name+scanVal)
+				extraCheck.Finish(egressobserve.Text(result))
 				if !result.Clean {
 					return mcpListenerHeaderDLPFinding(name, result)
 				}
@@ -121,7 +135,9 @@ func scanMCPListenerHeadersForTarget(
 
 	if len(allValues) > 1 {
 		sort.Strings(allValues)
+		headerCheck := egressMetrics(ctx).BeginEgressCheck()
 		result := sc.ScanTextForDLP(ctx, strings.Join(allValues, "\n"))
+		headerCheck.Finish(egressobserve.Text(result))
 		if !result.Clean {
 			return mcpListenerHeaderDLPFinding("(joined)", result)
 		}
@@ -137,7 +153,9 @@ func scanMCPListenerHeadersForTarget(
 		for i := range decodedParamValues {
 			joined[i] = decodedParamValues[i].value
 		}
+		headerCheck := egressMetrics(ctx).BeginEgressCheck()
 		result := sc.ScanTextForDLP(ctx, strings.Join(joined, "\n"))
+		headerCheck.Finish(egressobserve.Text(result))
 		if !result.Clean {
 			return mcpListenerHeaderDLPFinding("(joined decoded parameters)", result)
 		}

@@ -577,6 +577,79 @@ func bodyInspectionLimitDetail(result BodyScanResult, cause bodyBlockCause) (str
 	return appendUnreadUpload(detail, result.FileInspectionIncomplete), result.ScanError == ""
 }
 
+// A form has alternating keys and values. Keep the original generic
+// texts for injection and address checks. Blank one value in a separate
+// slice for the per-field and joined scans, including content entropy.
+func microsoftRefreshTexts(ctx context.Context, req BodyScanRequest, buf []byte, extracted *bodyDLPTextExtraction, collect func(scanner.CredentialAudienceAllow)) bool {
+	if req.audienceSurface() != "body" || extracted.Err != "" {
+		return false
+	}
+	index, allows, excused := req.Scanner.MicrosoftRefreshAudience(ctx, buf, req.suppressTarget(), req.Method, req.ContentType)
+	if index < 0 || index >= len(extracted.Texts) || microsoftRefreshJoinHasOther(ctx, req, buf, *extracted, index, excused) {
+		return false
+	}
+	extracted.Texts = slices.Clone(extracted.Texts)
+	extracted.Texts[index] = ""
+	if collect != nil {
+		for _, a := range allows {
+			collect(a)
+		}
+	}
+	return true
+}
+
+// microsoftRefreshJoinHasOther scans every body view twice: once as sent, so
+// a rule matching across the refresh value and another field still runs, and
+// once with only the excused ranges replaced by a space, so an excused span
+// cannot hide a later match of the same pattern. Only an exact excused repeat
+// is tolerated in either pass; anything else keeps ordinary scanning.
+func microsoftRefreshJoinHasOther(ctx context.Context, req BodyScanRequest, buf []byte, extracted bodyDLPTextExtraction, index int, excused []scanner.MicrosoftRefreshExcused) bool {
+	token := extracted.Texts[index]
+	neutral := []byte(token)
+	for _, e := range excused {
+		if e.Start < 0 || e.End > len(neutral) || e.Start >= e.End {
+			return true
+		}
+		for i := e.Start; i < e.End; i++ {
+			neutral[i] = ' '
+		}
+	}
+	original := extracted
+	swap := func(texts []string) []string {
+		out := slices.Clone(texts)
+		for i, text := range out {
+			if text == token {
+				out[i] = string(neutral)
+			}
+		}
+		return out
+	}
+	extracted.Texts = swap(extracted.Texts)
+	extracted.GenericTexts = swap(extracted.GenericTexts)
+	extracted.ProviderOpaqueTexts = swap(extracted.ProviderOpaqueTexts)
+	groups := make([][]string, len(extracted.DLPFieldGroups))
+	for i, group := range extracted.DLPFieldGroups {
+		groups[i] = swap(group)
+	}
+	extracted.DLPFieldGroups = groups
+	var matches []scanner.TextDLPMatch
+	for _, pass := range []bodyDLPTextExtraction{original, extracted} {
+		for _, view := range bodyDLPExtractionViews(buf, pass, nil) {
+			matches = append(matches, scanBodyTextViewsForDLPWithAudience(ctx, req.Scanner, view, req.suppressTarget(), nil, nil, false, nil, "body", nil)...)
+		}
+		matches = append(matches, scanProviderOpaqueTextsForDLPWithAudience(ctx, req.Scanner, pass.ProviderOpaqueTexts, req.suppressTarget(), nil, nil, false, nil, "body", nil)...)
+	}
+	for _, match := range matches {
+		identity, ok := match.ValueIdentity()
+		if !ok || !slices.ContainsFunc(excused, func(e scanner.MicrosoftRefreshExcused) bool {
+			return e.PatternName == match.PatternName && e.Identity == identity
+		}) {
+			return true
+		}
+	}
+	return ctx.Err() != nil
+}
+
 // oauthRemainderHasCredential runs the ordinary body DLP views over the body
 // with the one designated OAuth credential blanked. Any other Anthropic key
 // those views can see, including one split across a value and the next key,
@@ -637,6 +710,38 @@ func bodyFailureLayer(result BodyScanResult, bodyBytes []byte) string {
 	return ""
 }
 
+func recordBodyDLPObservation(m *metrics.Metrics, action, agent string, matches []scanner.TextDLPMatch) {
+	if m == nil {
+		return
+	}
+	// A mixed result still represents one observed match for this request.
+	for _, match := range matches {
+		if !match.IsInspectionLimit() {
+			m.RecordBodyDLP(action, agent)
+			return
+		}
+	}
+	if len(matches) > 0 {
+		m.RecordIncompleteBodyInspection(action, agent)
+	}
+}
+
+func recordHeaderDLPObservation(m *metrics.Metrics, action, agent string, matches []scanner.TextDLPMatch) {
+	if m == nil {
+		return
+	}
+	// A mixed result still represents one observed match for this request.
+	for _, match := range matches {
+		if !match.IsInspectionLimit() {
+			m.RecordHeaderDLP(action, agent)
+			return
+		}
+	}
+	if len(matches) > 0 {
+		m.RecordIncompleteHeaderInspection(action, agent)
+	}
+}
+
 // recordIncompleteFileObservation emits the body-DLP audit event and counter
 // an inspection-limit warning already emits. An enforced hold is a block
 // record, and a credential match has already emitted this counter.
@@ -645,7 +750,7 @@ func recordIncompleteFileObservation(m *metrics.Metrics, logger *audit.Logger, c
 		return
 	}
 	if m != nil {
-		m.RecordBodyDLP(action, agent)
+		m.RecordIncompleteBodyInspection(action, agent)
 	}
 	if logger != nil {
 		logger.LogBodyDLP(ctx, action, 1, []string{result.FileInspectionIncomplete}, nil)
@@ -721,6 +826,7 @@ func (r BodyScanResult) IsEntropyOnly() bool {
 
 // BodyScanResult describes the outcome of scanning a request body or headers.
 type BodyScanResult struct {
+	observed httpEgressObservation
 	// ScanError preserves ResponseScanResult.ScanError for incomplete scans.
 	ScanError string
 	// FileInspectionIncomplete names a recognized upload that was not fully read.
@@ -903,8 +1009,18 @@ const compressedRequestRewriteReason = "compressed request body would be rewritt
 // Fail-closed: oversized bodies, unsupported codings, and bodies that cannot
 // be decoded completely are always blocked.
 func scanRequestBody(ctx context.Context, req BodyScanRequest) (_ []byte, final BodyScanResult) {
+	var observed httpEgressObservation
+	ctx = observed.withContext(ctx)
 	var audienceAllows []scanner.CredentialAudienceAllow
+	dlpFinished := false
 	defer func() {
+		// Early returns can skip the final DLP context check. A cancellation
+		// during later processing cannot undo a completed DLP inspection.
+		if !dlpFinished && ctx.Err() != nil {
+			observed.incomplete = true
+		}
+		observed.found = observed.found || len(audienceAllows) > 0
+		final.observed = observed
 		final.CredentialAudienceMismatches = scanner.TextDLPCredentialAudienceMismatches(final.DLPMatches, req.suppressTarget(), req.audienceSurface())
 		// An audience allow is evidence that a credential was delivered. A
 		// pre-redaction DLP pass can collect one before redaction, content
@@ -1068,6 +1184,7 @@ func scanRequestBody(ctx context.Context, req BodyScanRequest) (_ []byte, final 
 	var preRedactionDLP []scanner.TextDLPMatch
 	if req.RedactMatcher != nil {
 		extracted := extractBodyTextForDLP(buf, req)
+		microsoftRefreshTexts(ctx, req, buf, &extracted, nil)
 		// Do not scan partial pre-redaction extraction results. Redaction and
 		// the mandatory post-redaction extraction below both fail closed when
 		// this body cannot be parsed.
@@ -1145,6 +1262,7 @@ func scanRequestBody(ctx context.Context, req BodyScanRequest) (_ []byte, final 
 	// Extract text strings from body based on content type. The DLP extractor
 	// also returns generic ordered text so JSON bodies are traversed once here.
 	dlpExtracted := extractBodyTextForDLP(buf, req)
+	microsoftRefresh := microsoftRefreshTexts(ctx, req, buf, &dlpExtracted, collectAudienceAllow)
 	// Only form and JSON media types report a parse error here; any other
 	// type is scanned as raw text. A receiver parses a structured body as its
 	// declared type whatever its bytes are, so archive bytes keep that error.
@@ -1186,6 +1304,9 @@ func scanRequestBody(ctx context.Context, req BodyScanRequest) (_ []byte, final 
 	// Multipart header tokens join the injection and address views; content
 	// entropy scores them one at a time below.
 	entropyTexts := dlpExtracted.GenericTexts
+	if microsoftRefresh {
+		entropyTexts = dlpExtracted.Texts
+	}
 	texts := append(slices.Clip(dlpExtracted.GenericTexts), dlpExtracted.HeaderTokens...)
 	if dnsInspection.Parsed {
 		dlpExtracted.Texts = append(dlpExtracted.Texts, dnsInspection.DLPTexts...)
@@ -1245,6 +1366,7 @@ func scanRequestBody(ctx context.Context, req BodyScanRequest) (_ []byte, final 
 	if err := ctx.Err(); err != nil {
 		return stopIncompleteBodyScan(result, err.Error())
 	}
+	dlpFinished = true
 	if dnsInspection.Parsed {
 		entropyTexts = dnsInspection.EntropyTexts
 	}
@@ -1989,7 +2111,11 @@ func scanBodyTextViewsForDLPWithAudience(ctx context.Context, sc *scanner.Scanne
 		dropped = append(dropped, droppedBodyDLPMatch{match: match, reason: reason})
 	}
 	var audienceAllows []scanner.CredentialAudienceAllow
+	observed, _ := ctx.Value(httpEgressKey{}).(*httpEgressObservation)
+	// View workers are joined before filtering. The observation stays local
+	// to the goroutine that applies the destination policy.
 	filterMatches := func(matches []scanner.TextDLPMatch) []scanner.TextDLPMatch {
+		observed.add(matches)
 		matches, allows := sc.FilterTextDLPMatchesForDestination(matches, target, audienceSurface)
 		audienceAllows = append(audienceAllows, allows...)
 		return filterBodyDLPMatches(matches, target, suppress, disabled, collectDropped)
@@ -3066,6 +3192,7 @@ func scanRequestHeadersWithAudience(ctx context.Context, headers http.Header, cf
 		// Replacing the result would let cancellation hide it.
 		result = applyUnfinishedHeaderScan(ctx.Err() != nil, result)
 	}()
+	observed, _ := ctx.Value(httpEgressKey{}).(*httpEgressObservation)
 	bodyCfg := cfg.RequestBodyScanning
 	disabled := bodyDLPDisabledSet(bodyCfg.DisablePatterns)
 	var allMatches []scanner.TextDLPMatch
@@ -3155,6 +3282,7 @@ func scanRequestHeadersWithAudience(ctx context.Context, headers http.Header, cf
 		// (unlike browsers) control all header names, including Sec-*.
 		if bodyCfg.HeaderMode == config.HeaderModeAll {
 			result := sc.ScanTextForDLP(ctx, name)
+			observed.text(result)
 			if !result.Clean {
 				addMatches(name, name, result.Matches)
 			}
@@ -3165,6 +3293,9 @@ func scanRequestHeadersWithAudience(ctx context.Context, headers http.Header, cf
 
 		for _, v := range values {
 			scanVal := headerValueForDLP(name, v, target, len(values))
+			if observed != nil && scanVal != v {
+				observed.found = true
+			}
 			joinedVal := scanVal
 			if scanner.CredentialAudienceHeaderSurface(name, scanVal) != "header" {
 				joinedVal = sc.ScrubAuthorizedHTTPHeaderForJoinedScan(name, scanVal, target, requestMethod)
@@ -3172,6 +3303,7 @@ func scanRequestHeadersWithAudience(ctx context.Context, headers http.Header, cf
 			joinedValues = append(joinedValues, joinedHeaderValue{scanVal, joinedVal})
 			scrubbed = scrubbed || joinedVal != scanVal
 			result := sc.ScanTextForDLP(ctx, scanVal)
+			observed.text(result)
 			if !result.Clean {
 				addMatches(name, scanVal, result.Matches)
 			}
@@ -3180,6 +3312,7 @@ func scanRequestHeadersWithAudience(ctx context.Context, headers http.Header, cf
 			if bodyCfg.HeaderMode == config.HeaderModeAll {
 				combined := name + scanVal
 				combinedResult := sc.ScanTextForDLP(ctx, combined)
+				observed.text(combinedResult)
 				if !combinedResult.Clean {
 					addMatches(name, scanVal, combinedResult.Matches)
 				}
@@ -3192,9 +3325,13 @@ func scanRequestHeadersWithAudience(ctx context.Context, headers http.Header, cf
 	// Sort to ensure deterministic ordering (Go map iteration is random).
 	if len(joinedValues) > 1 {
 		joined, scrubbedJoined := joinHeaderValuesInOriginalOrder(joinedValues)
-		matches := sc.ScanTextForDLP(ctx, joined).Matches
+		joinedResult := sc.ScanTextForDLP(ctx, joined)
+		observed.text(joinedResult)
+		matches := joinedResult.Matches
 		if scrubbed {
-			scrubbedMatches := sc.ScanTextForDLP(ctx, scrubbedJoined).Matches
+			scrubbedResult := sc.ScanTextForDLP(ctx, scrubbedJoined)
+			observed.text(scrubbedResult)
+			scrubbedMatches := scrubbedResult.Matches
 			matches = scanner.MergeJoinedHeaderMatches(matches, scrubbedMatches)
 		}
 		if len(matches) > 0 {
@@ -3263,7 +3400,9 @@ func (p *Proxy) evalHeaderDLP(ctx context.Context, e headerDLPParams) (blocked b
 	if metricAgent == "" {
 		metricAgent = e.actx.Agent()
 	}
-	headerResult := scanRequestHeadersWithAudience(ctx, e.headers, e.cfg, e.sc, e.target, e.cfg.Suppress, func(match scanner.TextDLPMatch, reason string) {
+	var headerObservation httpEgressObservation
+	headerCheck := p.metrics.BeginEgressCheck()
+	headerResult := scanRequestHeadersWithAudience(headerObservation.withContext(ctx), e.headers, e.cfg, e.sc, e.target, e.cfg.Suppress, func(match scanner.TextDLPMatch, reason string) {
 		if e.logger != nil {
 			e.logger.LogDLPDropped(e.actx, match.PatternName, match.Severity, "header", reason)
 		}
@@ -3275,6 +3414,7 @@ func (p *Proxy) evalHeaderDLP(ctx context.Context, e headerDLPParams) (blocked b
 		}
 		return p.recordCredentialAudienceAllows(e.cfg, e.actx, allows, TransportForward, e.actx.Method(), e.target, e.actx.RequestID(), e.actx.Agent(), selected)
 	})
+	headerCheck.Finish(headerObservation.header(headerResult))
 	if headerResult == nil {
 		return false, false, "", nil
 	}
@@ -3292,7 +3432,7 @@ func (p *Proxy) evalHeaderDLP(ctx context.Context, e headerDLPParams) (blocked b
 	bundleRules := dlpBundleRules(headerResult.DLPMatches)
 
 	e.logger.LogHeaderDLP(e.actx, headerResult.HeaderName, action, patternNames, bundleRules, headerResult.CredentialAudienceMismatches...)
-	p.metrics.RecordHeaderDLP(action, metricAgent)
+	recordHeaderDLPObservation(p.metrics, action, metricAgent, headerResult.DLPMatches)
 
 	reason = e.reasonPrefix
 	if reason == "" {

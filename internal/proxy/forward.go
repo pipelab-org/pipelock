@@ -25,6 +25,7 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/capture"
 	"github.com/luckyPipewrench/pipelock/internal/config"
 	"github.com/luckyPipewrench/pipelock/internal/decide"
+	"github.com/luckyPipewrench/pipelock/internal/egressobserve"
 	"github.com/luckyPipewrench/pipelock/internal/envelope"
 	"github.com/luckyPipewrench/pipelock/internal/httpstream"
 	"github.com/luckyPipewrench/pipelock/internal/mcp"
@@ -316,14 +317,19 @@ func (p *Proxy) handleConnect(w http.ResponseWriter, r *http.Request) {
 		ClientIP: clientIP, RequestID: requestID, Agent: agent, Transport: "connect", PolicyHash: cfg.CanonicalPolicyHash(),
 	})
 	r = r.WithContext(connectScanCtx)
+	urlCheck := p.metrics.BeginEgressCheck()
 	result, connectRateReservation := sc.ScanConnect(connectScanCtx, syntheticURL)
+	urlCheck.Finish(egressobserve.URL(result))
 	// A tunnel to a host a delegated source issued is relieved of the heuristic
 	// subdomain finding only when it will be intercepted: the inner request must
 	// then match the whole issued URL, or the same finding blocks it there.
 	issuedHostRelief := false
 	if entropyFinding(result) && result.Scanner == scanner.ScannerSubdomainEntropy {
 		if allowCtx, used, ok := p.connectIssuedHostContext(connectScanCtx, cfg, host, targetPort, agent, clientIP, id.Auth); ok {
-			if rescanned, reservation := sc.ScanConnect(allowCtx, syntheticURL); used.Load() {
+			rescanCheck := p.metrics.BeginEgressCheck()
+			rescanned, reservation := sc.ScanConnect(allowCtx, syntheticURL)
+			rescanCheck.Finish(egressobserve.URL(rescanned))
+			if used.Load() {
 				result, connectRateReservation, issuedHostRelief = rescanned, reservation, true
 			}
 		}
@@ -1379,7 +1385,9 @@ func (p *Proxy) handleForwardHTTP(w http.ResponseWriter, r *http.Request) {
 	snapshot, _ := r.Context().Value(ctxKeyIssuerRuntime).(*issuerCookieRuntime)
 	replay := p.issuerReplayScope(snapshot, cfg, agent, clientIP, id.Auth)
 	var replayUsed bool
+	urlCheck := p.metrics.BeginEgressCheck()
 	result := sc.Scan(replay.scanContext(fwdScanCtx, r.URL, &replayUsed), targetURL)
+	urlCheck.Finish(egressobserve.URL(result))
 	p.metrics.RecordURLDecisions(TransportForward, result.Decisions)
 	if replayUsed && result.Allowed {
 		shard := selectedReceiptShard
@@ -1415,7 +1423,9 @@ func (p *Proxy) handleForwardHTTP(w http.ResponseWriter, r *http.Request) {
 
 	// A2A header scanning: scan A2A-Extensions header for blocked URIs.
 	if isA2A {
+		a2aCheck := mcp.BeginA2AHeaderCheck(p.metrics, r.Header)
 		hdrResult := mcp.ScanA2AHeaders(r.Context(), r.Header, sc, &cfg.A2AScanning)
+		a2aCheck.Finish(hdrResult.EgressObservation())
 		if !hdrResult.Clean {
 			action := hdrResult.Action
 			if action == "" {
@@ -1759,7 +1769,9 @@ func (p *Proxy) handleForwardHTTP(w http.ResponseWriter, r *http.Request) {
 	forwardDecoded := false
 	var forwardEntropyWarnRoute *BodyEntropyWarnRouteMatch
 	scanA2AForwardBody := func(buf []byte) bool {
+		a2aCheck := p.metrics.BeginEgressCheck()
 		a2aBodyResult := mcp.ScanA2ARequestBody(r.Context(), buf, sc, &cfg.A2AScanning, a2aContentEntropyOptions(r.URL.Hostname(), cfg))
+		a2aCheck.Finish(a2aBodyResult.EgressObservation())
 		if a2aBodyResult.Clean {
 			return false
 		}
@@ -1890,7 +1902,9 @@ func (p *Proxy) handleForwardHTTP(w http.ResponseWriter, r *http.Request) {
 			bodyReq.ContentEntropyEnabled = false
 		}
 		applyBodyScanRedaction(&bodyReq, p.currentRedactionRuntimeFor(cfg))
+		bodyCheck := p.metrics.BeginEgressCheck()
 		buf, bodyResult := scanRequestBody(r.Context(), bodyReq)
+		bodyCheck.Finish(egressBodyResult(bodyResult))
 		if clientCanceledIncompleteBody(r.Context(), bodyResult) {
 			logRequestCanceled(p.logger, actx, bodyResult.Reason)
 			writeClientCanceled(w)
@@ -2013,7 +2027,7 @@ func (p *Proxy) handleForwardHTTP(w http.ResponseWriter, r *http.Request) {
 			// Emit telemetry for both finding types independently.
 			// A request can trigger both DLP and address findings simultaneously.
 			if len(bodyResult.DLPMatches) > 0 {
-				p.metrics.RecordBodyDLP(action, agentLabel)
+				recordBodyDLPObservation(p.metrics, action, agentLabel, bodyResult.DLPMatches)
 				p.logger.LogBodyDLP(actx, action, len(bodyResult.DLPMatches), patternNames, bundleRules, bodyResult.CredentialAudienceMismatches...)
 			}
 			if len(bodyResult.AddressFindings) > 0 {

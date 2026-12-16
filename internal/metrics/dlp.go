@@ -77,6 +77,7 @@ func (m *Metrics) registerDLPMetrics(reg *prometheus.Registry) {
 // RecordBodyDLP increments the request body DLP scan counter by action.
 func (m *Metrics) RecordBodyDLP(action, agent string) {
 	m.bodyDLPHits.WithLabelValues(action, agent).Inc()
+	m.egress.bodyHits.Add(1)
 }
 
 // RecordBodyEntropy increments the request body content-entropy counter by action.
@@ -95,10 +96,30 @@ func (m *Metrics) RecordBodyRedactions(transport, agent, provider, parser, class
 		return
 	}
 	m.bodyRedactions.WithLabelValues(transport, agent, provider, parser, class).Add(float64(count))
+	m.egress.redactions.Add(uint64(count))
+}
+
+// RecordIncompleteBodyInspection preserves the existing Prometheus series
+// without counting a match in the secret-egress summary.
+func (m *Metrics) RecordIncompleteBodyInspection(action, agent string) {
+	if m == nil {
+		return
+	}
+	m.bodyDLPHits.WithLabelValues(action, agent).Inc()
 }
 
 // RecordHeaderDLP increments the request header DLP scan counter by action.
 func (m *Metrics) RecordHeaderDLP(action, agent string) {
+	m.headerDLPHits.WithLabelValues(action, agent).Inc()
+	m.egress.headerHits.Add(1)
+}
+
+// RecordIncompleteHeaderInspection preserves the existing Prometheus series
+// without counting a match in the secret-egress summary.
+func (m *Metrics) RecordIncompleteHeaderInspection(action, agent string) {
+	if m == nil {
+		return
+	}
 	m.headerDLPHits.WithLabelValues(action, agent).Inc()
 }
 
@@ -108,6 +129,7 @@ func (m *Metrics) RecordDLPWarnMatch(pattern, transport string) {
 		return
 	}
 	m.dlpWarnMatches.WithLabelValues(pattern, transport).Inc()
+	m.egress.warnings.Add(1)
 }
 
 // RecordDLPDroppedMatch records a deliberately non-enforced DLP match. It is
@@ -117,6 +139,7 @@ func (m *Metrics) RecordDLPDroppedMatch(pattern, surface, reason string) {
 		return
 	}
 	m.dlpDroppedMatches.WithLabelValues(pattern, surface, reason).Inc()
+	m.egress.dropped.Add(1)
 }
 
 // RecordDLPCredentialAudienceAllow records a deliberate compiled credential
@@ -127,6 +150,7 @@ func (m *Metrics) RecordDLPCredentialAudienceAllow(pattern, surface string) {
 		return
 	}
 	m.dlpCredentialAudienceAllows.WithLabelValues(pattern, surface).Inc()
+	m.egress.allows.Add(1)
 }
 
 // RecordAddressFinding increments the address findings counter.

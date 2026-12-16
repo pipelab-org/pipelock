@@ -30,6 +30,8 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/atomicfile"
 	"github.com/luckyPipewrench/pipelock/internal/audit"
 	"github.com/luckyPipewrench/pipelock/internal/config"
+	"github.com/luckyPipewrench/pipelock/internal/egressobserve"
+	"github.com/luckyPipewrench/pipelock/internal/metrics"
 	"github.com/luckyPipewrench/pipelock/internal/receipt"
 	"github.com/luckyPipewrench/pipelock/internal/scanner"
 )
@@ -914,7 +916,13 @@ func issuerCookieScanHeaders(ctx context.Context, headers http.Header, sc *scann
 				allowance := issuerCookieAllowance{Name: name}
 				if sc != nil {
 					allowance.Name = loggableCookieName(ctx, pair, sc)
-					for _, match := range sc.ScanTextForDLP(ctx, pair).Matches {
+					m, _ := ctx.Value(issuerObservationKey{}).(*metrics.Metrics)
+					cookieCheck := m.BeginEgressCheck()
+					pairResult := sc.ScanTextForDLP(ctx, pair)
+					// The issuer allowance is itself an observation even if no
+					// pattern would have required enforcement on this pair.
+					cookieCheck.Finish(egressobserve.Result(true, pairResult.Incomplete || scanner.HasInspectionLimit(pairResult.Matches)))
+					for _, match := range pairResult.Matches {
 						allowance.Patterns = append(allowance.Patterns, match.PatternName)
 					}
 				}

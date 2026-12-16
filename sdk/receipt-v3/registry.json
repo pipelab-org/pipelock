@@ -1574,6 +1574,7 @@
     }
   },
   "emit_exclusions": {
+    "internal/contract/egresswriter/writer.go/(*Writer).appendDecision/BuildSecretEgressDecisionReceipt/6832ccc6db58a6ea": "Secret-egress decisions use a dedicated signed v2 chain outside the v3 launch profile.",
     "internal/testreceipt/oracle.go/oracleLegacyChain/Emit/73afdd4f13324a72": "This test fixture generates legacy evidence outside the launch profile.",
     "internal/testreceipt/oracle.go/oracleLegacyChain/EmitSessionOpen/f1e6c9cf7e36f34a": "This test fixture generates legacy evidence outside the launch profile.",
     "internal/cli/diag/demo.go/(*demoReceipts).emit/ActionRecord/8786bd353b701134": "This tool generates example or test evidence outside the launch profile.",

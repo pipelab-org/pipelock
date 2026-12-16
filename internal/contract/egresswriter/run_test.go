@@ -1,0 +1,377 @@
+// Copyright 2026 Josh Waldrep
+// SPDX-License-Identifier: Apache-2.0
+
+package egresswriter
+
+import (
+	"context"
+	"errors"
+	"os"
+	"path/filepath"
+	"sync"
+	"testing"
+	"testing/synctest"
+	"time"
+
+	"github.com/luckyPipewrench/pipelock/internal/egressevidence"
+	"github.com/luckyPipewrench/pipelock/internal/recorder"
+	"github.com/luckyPipewrench/pipelock/internal/testreceipt"
+	"github.com/luckyPipewrench/pipelock/internal/testwait"
+)
+
+func sampleRun(t *testing.T, required bool) (*Run, egressevidence.Decision) {
+	t.Helper()
+	cfg, d := fixture(t, t.TempDir())
+	run, err := NewRun(cfg, egressevidence.HealthScope{Generation: 1, SessionID: "sample", AgentID: "sample", DestinationID: "sample"}, required)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return run, d
+}
+
+func TestRunReport(t *testing.T) {
+	for _, state := range []string{"missing", "partial", "clean", "finding", "intent", "unknown", "wrong_scope", "interrupted"} {
+		t.Run(state, func(t *testing.T) {
+			r, d := sampleRun(t, true)
+			if state == "finding" || state == "intent" || state == "unknown" {
+				ticket, err := r.Before(t.Context(), d)
+				if err != nil || ticket == nil {
+					t.Fatal("expected confirmation")
+				}
+				if state != "intent" {
+					o := egressevidence.Outcome{Release: egressevidence.ReleaseComplete, ByteForm: egressevidence.ByteFormOriginal}
+					if state == "unknown" {
+						o = egressevidence.Outcome{Release: egressevidence.ReleaseUnknown, ByteForm: egressevidence.ByteFormUnknown}
+					}
+					if err := ticket.Finish(t.Context(), o); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+			start, end := r.Seal()
+			if state == "interrupted" {
+				r.Interrupt()
+			}
+			scope := r.Scope()
+			if state == "wrong_scope" {
+				scope.Generation++
+			}
+			seg := egressevidence.CoverageSegment{SiteID: d.SiteID, Start: start, End: end, State: egressevidence.CoverageComplete}
+			if state == "partial" {
+				seg.Start = start.Add(time.Nanosecond)
+			}
+			if state != "missing" {
+				if err := r.Observe(scope, seg); (err != nil) != (state == "wrong_scope") {
+					t.Fatalf("health evidence: %v", err)
+				}
+			}
+			got := r.Report()
+			want := "unverified"
+			if state == "clean" {
+				want = "checked_no_findings"
+			}
+			if state == "finding" {
+				want = "findings"
+			}
+			if got.Status != want {
+				t.Fatalf("got %+v want %s", got, want)
+			}
+			if (state == "finding" || state == "intent" || state == "unknown") && got.Observed.Decisions != 1 {
+				t.Fatal("known finding lost")
+			}
+			if _, err := r.Before(t.Context(), d); err == nil {
+				t.Fatal("admitted after seal")
+			}
+		})
+	}
+}
+
+func TestRunConfirmation(t *testing.T) {
+	for _, required := range []bool{true, false} {
+		r, d := sampleRun(t, required)
+		ctx, cancel := context.WithCancel(t.Context())
+		cancel()
+		ticket, err := r.Before(ctx, d)
+		if ticket != nil || (err != nil) != required {
+			t.Fatal("persistence policy ignored")
+		}
+		start, end := r.Seal()
+		if err := r.Observe(r.Scope(), egressevidence.CoverageSegment{SiteID: d.SiteID, Start: start, End: end, State: egressevidence.CoverageComplete}); err != nil {
+			t.Fatal(err)
+		}
+		if r.Report().Status != "unverified" {
+			t.Fatal("lost confirmation hidden")
+		}
+	}
+}
+
+func TestRunInterruptedReadback(t *testing.T) {
+	for _, state := range []string{"sealed", "cancelled", "removed", "interleaved"} {
+		t.Run(state, func(t *testing.T) {
+			r, d := sampleRun(t, true)
+			if r.Report().Status != "unverified" {
+				t.Fatal("open run verified")
+			}
+			p, err := r.Before(t.Context(), d)
+			if err != nil {
+				t.Fatal(err)
+			}
+			outcome := egressevidence.Outcome{Release: egressevidence.ReleaseNone, ByteForm: egressevidence.ByteFormNone}
+			switch state {
+			case "sealed":
+				r.Seal()
+				if p.Finish(t.Context(), outcome) == nil {
+					t.Fatal("late finish")
+				}
+			case "cancelled":
+				ctx, cancel := context.WithCancel(t.Context())
+				cancel()
+				if p.Finish(ctx, outcome) == nil {
+					t.Fatal("cancelled finish")
+				}
+				if err := p.Finish(t.Context(), outcome); err != nil {
+					t.Fatalf("retry outcome: %v", err)
+				}
+			case "removed", "interleaved":
+				if err := p.Finish(t.Context(), outcome); err != nil {
+					t.Fatal(err)
+				}
+				rec := r.writer.cfg.Recorder
+				if state == "removed" {
+					if err := rec.Close(); err != nil {
+						t.Fatal(err)
+					}
+					if err := os.Rename(rec.Dir(), filepath.Join(t.TempDir(), "detached")); err != nil {
+						t.Fatal(err)
+					}
+				} else if err := rec.RecordDurable(recorder.Entry{SessionID: r.Scope().RunID, Type: "request", Summary: "sample"}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			start, end := r.Seal()
+			if err := r.Observe(r.Scope(), egressevidence.CoverageSegment{SiteID: d.SiteID, Start: start, End: end, State: egressevidence.CoverageComplete}); err != nil {
+				t.Fatal(err)
+			}
+			report := r.Report()
+			if state == "cancelled" && (!report.Observed.PairedAll || report.Observed.Decisions != 1) {
+				t.Fatalf("retry did not complete the pair: %+v", report.Observed)
+			}
+			if report.Status != "unverified" {
+				t.Fatal("trusted damaged run")
+			}
+		})
+	}
+}
+
+func TestRunPrerequisites(t *testing.T) {
+	cfg, _ := fixture(t, t.TempDir())
+	if _, err := NewRun(cfg, egressevidence.HealthScope{RunID: "existing"}, true); err == nil {
+		t.Fatal("caller-supplied run")
+	}
+	scope := egressevidence.HealthScope{Generation: 1, SessionID: "sample", AgentID: "sample", DestinationID: "sample"}
+	if _, err := NewRun(WriterConfig{}, scope, true); err == nil {
+		t.Fatal("missing session")
+	}
+	missing := cfg
+	missing.Recorder = nil
+	if run, err := NewRun(missing, scope, true); run != nil || !errors.Is(err, ErrWriterUnavailable) {
+		t.Fatalf("missing recorder: run present=%t, err=%v", run != nil, err)
+	}
+	if _, err := NewRun(cfg, egressevidence.HealthScope{}, true); err == nil {
+		t.Fatal("missing scope")
+	}
+}
+
+func TestRunSealDuringAppend(t *testing.T) {
+	r, d := sampleRun(t, true)
+	ticket, err := r.Before(t.Context(), d)
+	if err != nil {
+		t.Fatal(err)
+	}
+	entered, release := make(chan struct{}), make(chan struct{})
+	r.writer.cfg.Recorder.SetSyncForTest(func(*os.File) error { close(entered); <-release; return nil })
+	done := make(chan error, 1)
+	go func() {
+		done <- ticket.Finish(t.Context(), egressevidence.Outcome{Release: egressevidence.ReleaseComplete, ByteForm: egressevidence.ByteFormOriginal})
+	}()
+	select {
+	case <-entered:
+	case <-time.After(testwait.Deadline(5 * time.Second)):
+		close(release)
+		t.Fatal("no append")
+	}
+	start, end := r.Seal()
+	close(release)
+	if err := r.Observe(r.Scope(), egressevidence.CoverageSegment{SiteID: d.SiteID, Start: start, End: end, State: egressevidence.CoverageComplete}); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	if report := r.Report(); !report.Observed.PairedAll || report.Status != "unverified" {
+		t.Fatal("in-flight append was ignored")
+	}
+}
+
+func TestRunUnavailable(t *testing.T) {
+	for _, r := range []*Run{nil, {}} {
+		if _, err := r.Before(t.Context(), egressevidence.Decision{}); err == nil {
+			t.Fatal("absent run admitted")
+		}
+		r.Interrupt()
+		if r.Observe(r.Scope(), egressevidence.CoverageSegment{}) == nil {
+			t.Fatal("accepted observation")
+		}
+		if a, b := r.Seal(); !a.IsZero() || !b.IsZero() || r.Report().Status != "unverified" {
+			t.Fatal("absent run trusted")
+		}
+	}
+	for _, p := range []*Pending{nil, {}} {
+		if p.Finish(t.Context(), egressevidence.Outcome{}) == nil {
+			t.Fatal("absent ticket confirmed")
+		}
+	}
+}
+
+func TestRunScopeBeforeBinding(t *testing.T) {
+	cfg, _ := fixture(t, t.TempDir())
+	if _, err := NewRun(cfg, egressevidence.HealthScope{}, true); err == nil || cfg.Recorder.SessionID() != "" {
+		t.Fatal("invalid scope consumed recorder")
+	}
+	scope := egressevidence.HealthScope{Generation: 1, SessionID: "sample", AgentID: "sample", DestinationID: "sample"}
+	if _, err := NewRun(cfg, scope, true); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestRunConcurrentWrites(t *testing.T) {
+	for _, required := range []bool{false, true} {
+		t.Run(map[bool]string{false: "best_effort", true: "required"}[required], func(t *testing.T) {
+			r, d := sampleRun(t, required)
+			other := d
+			other.DecisionID = "01990000-0000-7000-8000-000000000009"
+			var a, b *Pending
+			overlap := func(first, second func() error) {
+				t.Helper()
+				entered, release := make(chan struct{}), make(chan struct{})
+				unblock := sync.OnceFunc(func() { close(release) })
+				defer unblock()
+				var once sync.Once
+				r.writer.cfg.Recorder.SetSyncForTest(func(*os.File) error { once.Do(func() { close(entered); <-release }); return nil })
+				done := make(chan error, 2)
+				go func() { done <- first() }()
+				select {
+				case <-entered:
+				case err := <-done:
+					t.Fatalf("first append returned before sync: %v", err)
+				case <-time.After(testwait.Deadline(5 * time.Second)):
+					t.Fatal("sync did not start")
+				}
+				go func() { done <- second() }()
+				testwait.For(t, 5*time.Second, func() bool {
+					r.mu.Lock()
+					defer r.mu.Unlock()
+					return r.active == 2 || len(done) > 0
+				}, "second append did not start")
+				unblock()
+				for range 2 {
+					if err := <-done; err != nil {
+						t.Fatalf("overlap: %v", err)
+					}
+				}
+			}
+			overlap(func() error { var err error; a, err = r.Before(t.Context(), d); return err }, func() error { var err error; b, err = r.Before(t.Context(), other); return err })
+			if a == nil || b == nil {
+				t.Fatal("missing intent")
+			}
+			out := egressevidence.Outcome{Release: egressevidence.ReleaseComplete, ByteForm: egressevidence.ByteFormOriginal}
+			overlap(func() error { return a.Finish(t.Context(), out) }, func() error { return b.Finish(t.Context(), out) })
+			start, end := r.Seal()
+			if err := r.Observe(r.Scope(), egressevidence.CoverageSegment{SiteID: d.SiteID, Start: start, End: end, State: egressevidence.CoverageComplete}); err != nil {
+				t.Fatal(err)
+			}
+			if got := r.Report(); got.Status != "findings" || got.Observed.Decisions != 2 || !got.Observed.PairedAll {
+				t.Fatalf("lost paired evidence: %+v", got)
+			}
+		})
+	}
+}
+
+func TestRunWaitingAdmission(t *testing.T) {
+	for _, mode := range []string{"seal", "cancel", "timeout"} {
+		t.Run(mode, func(t *testing.T) {
+			r, d := sampleRun(t, true)
+			r.appendSlot <- struct{}{}
+			defer func() { <-r.appendSlot }()
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			if mode == "timeout" {
+				r.writer.cfg.Timeout = time.Millisecond
+			}
+			done := make(chan error, 1)
+			go func() { _, err := r.Before(ctx, d); done <- err }()
+			testwait.For(t, 5*time.Second, func() bool {
+				r.mu.Lock()
+				defer r.mu.Unlock()
+				return r.active == 1 || len(done) > 0
+			}, "no admission")
+			switch mode {
+			case "seal":
+				r.Seal()
+			case "cancel":
+				cancel()
+			}
+			select {
+			case err := <-done:
+				if !errors.Is(err, ErrWriterUnavailable) || !r.interrupted.Load() || r.writer.HealthError() != nil || r.writer.count != 0 {
+					t.Fatalf("waiting failure: %v", err)
+				}
+			case <-time.After(testwait.Deadline(time.Second)):
+				t.Fatal("waiting append did not stop")
+			}
+		})
+	}
+}
+
+func TestRunReadbackRefusesV3(t *testing.T) {
+	r, d := sampleRun(t, true)
+	start, end := r.Seal()
+	if err := r.Observe(r.Scope(), egressevidence.CoverageSegment{SiteID: d.SiteID, Start: start, End: end, State: egressevidence.CoverageComplete}); err != nil {
+		t.Fatal(err)
+	}
+	if r.Report().Status != "checked_no_findings" {
+		t.Fatal("expected healthy empty session")
+	}
+	path, _ := testreceipt.V3(t, t.TempDir(), false)
+	data, err := os.ReadFile(filepath.Clean(path))
+	if err != nil {
+		t.Fatal(err)
+	}
+	target := filepath.Join(r.writer.cfg.Recorder.Dir(), "evidence-"+r.Scope().RunID+"-1.jsonl")
+	if err := os.WriteFile(target, data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if r.Report().Status != "unverified" {
+		t.Fatal("treated v3 stream as empty decision history")
+	}
+}
+
+func TestRunAdmissionKeepsWriteBudget(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		r, d := sampleRun(t, true)
+		r.writer.cfg.Timeout = time.Second
+		r.appendSlot <- struct{}{}
+		r.writer.cfg.Recorder.SetSyncForTest(func(*os.File) error {
+			<-time.After(100 * time.Millisecond)
+			return nil
+		})
+		done := make(chan error, 1)
+		go func() { _, err := r.Before(t.Context(), d); done <- err }()
+		synctest.Wait()
+		<-time.After(950 * time.Millisecond)
+		<-r.appendSlot
+		if err := <-done; err != nil || r.writer.HealthError() != nil {
+			t.Fatalf("queued confirmation: %v, health: %v", err, r.writer.HealthError())
+		}
+	})
+}

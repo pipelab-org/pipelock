@@ -325,6 +325,7 @@ func isLowConfidenceInboundAWSAccessID(ctx inboundAWSAccessIDContext, match Text
 
 // TextDLPMatch describes a single DLP pattern match in arbitrary text.
 type TextDLPMatch struct {
+	partialPattern    bool // Strict substring of the actual matching view, including after decoding.
 	keywordGated      bool
 	genericCard       bool
 	cardPrefixRetry   bool
@@ -525,6 +526,11 @@ type textDLPOptions struct {
 	// over one text. Each class keeps its own decode early stop and its own
 	// result tail, so the findings equal two separate passes' findings.
 	mergedClasses bool
+	// fullDecode keeps the segment and split-hex stages running after an
+	// enforced finding, so a caller that may excuse one finding still sees
+	// every rule that matches only a decoded segment. The decode budget
+	// still bounds the walk.
+	fullDecode bool
 }
 
 // textDLPSinglePass lets the parity test run the two-pass scan on the same
@@ -1890,6 +1896,7 @@ func (s *Scanner) matchDLPPatternsLoweredWithDecodes(text, encoding, proseSource
 				credentialAudienceCarrierMask:       p.credentialAudienceCarrierMask,
 				credentialAudienceGitHosts:          p.credentialAudienceGitHosts,
 				credentialAudienceRegistryHosts:     p.credentialAudienceRegistryHosts,
+				partialPattern:                      start != 0 || end != len(matchText),
 				valueIdentity:                       sha256.Sum256([]byte(matchText[start:end])),
 				hasValueIdentity:                    true,
 				span:                                newMatchSpan(start, end, dlpViewLabel(encoding), p.name, p.bundle, p.bundleVersion),
@@ -1971,6 +1978,7 @@ func (s *Scanner) matchDLPPatternsInWhitespaceView(text, proseSource string, off
 				credentialAudienceCarrierMask:       p.credentialAudienceCarrierMask,
 				credentialAudienceGitHosts:          p.credentialAudienceGitHosts,
 				credentialAudienceRegistryHosts:     p.credentialAudienceRegistryHosts,
+				partialPattern:                      start != 0 || end != len(text),
 				valueIdentity:                       sha256.Sum256([]byte(text[start:end])),
 				hasValueIdentity:                    true,
 				span:                                newMatchSpan(start, end, dlpViewLabel("whitespace"), p.name, p.bundle, p.bundleVersion),
@@ -2472,6 +2480,8 @@ func deduplicateMatches(matches []TextDLPMatch) []TextDLPMatch {
 			if !result[i].IsInformational() && m.IsInformational() {
 				continue
 			}
+			// A whole match in any view wins over a partial match.
+			result[i].partialPattern = result[i].partialPattern && m.partialPattern
 			if !slices.Equal(result[i].credentialAudienceHosts, m.credentialAudienceHosts) ||
 				result[i].credentialAudienceAuthorizationOnly != m.credentialAudienceAuthorizationOnly ||
 				result[i].credentialAudienceCarrierMask != m.credentialAudienceCarrierMask ||
@@ -2534,8 +2544,9 @@ func finishTextDLPMatches(matches, coreMatches, canaryMatches []TextDLPMatch) (e
 // separate passes would each have stopped. The walk continues while either
 // class is open.
 type textDLPDecodeGate struct {
-	perClass bool
-	open     [2]bool // indexed by textDLPClass
+	perClass   bool
+	fullDecode bool
+	open       [2]bool // indexed by textDLPClass
 }
 
 func textDLPClass(genericCard bool) int {
@@ -2546,7 +2557,7 @@ func textDLPClass(genericCard bool) int {
 }
 
 func newTextDLPDecodeGate(opts textDLPOptions, prior []TextDLPMatch) *textDLPDecodeGate {
-	g := &textDLPDecodeGate{perClass: opts.mergedClasses}
+	g := &textDLPDecodeGate{perClass: opts.mergedClasses, fullDecode: opts.fullDecode}
 	g.open[textDLPClass(false)] = opts.patterns.includes(false)
 	g.open[textDLPClass(true)] = opts.patterns.includes(true)
 	g.close(prior)
@@ -2564,6 +2575,9 @@ func (g *textDLPDecodeGate) keep(found []TextDLPMatch) []TextDLPMatch {
 }
 
 func (g *textDLPDecodeGate) close(found []TextDLPMatch) {
+	if g.fullDecode {
+		return
+	}
 	for _, m := range found {
 		if m.IsInformational() {
 			continue

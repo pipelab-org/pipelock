@@ -53,7 +53,6 @@ func (m *Metrics) StatsHandler() http.HandlerFunc {
 				TopAnomalies: topN(m.topAnomalyTypes),
 			},
 			Receipts: receiptStats{
-				EmitFailures:   topN(m.receiptEmitFailureCounts),
 				RequiredBlocks: topRequiredReceiptBlocks(m.requiredReceiptBlocks),
 			},
 			RuleBundles: RuleBundleStats{
@@ -75,6 +74,7 @@ func (m *Metrics) StatsHandler() http.HandlerFunc {
 				}
 			}
 		}
+		stats.SecretEgress = m.egressStatsLocked()
 		m.mu.Unlock()
 
 		// Call CEE stats func outside the lock (it accesses proxy atomic pointers).
@@ -83,14 +83,26 @@ func (m *Metrics) StatsHandler() http.HandlerFunc {
 		}
 		if evidence, ok := m.EvidenceHealthStatsSnapshot(); ok {
 			stats.EvidenceHealth = &evidence
+			stats.SecretEgress.RecorderOperational = &evidence.LocalRecorderOperational
 		}
+		// The health callback reads gaps, sync errors and torn tails after the
+		// summary lock above. Read the fault, and the emit failures it points
+		// at, after that snapshot so this body cannot show damage with the
+		// flag clear.
+		m.mu.Lock()
+		stats.Receipts.EmitFailures = topN(m.receiptEmitFailureCounts)
+		stats.SecretEgress.RecorderFaultObserved = m.recorderFaultObservedLocked()
+		m.mu.Unlock()
 
+		stats.Collection = m.collection.snapshot()
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(stats)
 	}
 }
 
 type statsResponse struct {
+	Collection        collectionReport         `json:"egress_collection"`
+	SecretEgress      egressStats              `json:"secret_egress"`
 	UptimeSeconds     float64                  `json:"uptime_seconds"`
 	Requests          requestStats             `json:"requests"`
 	Tunnels           int64                    `json:"tunnels"`

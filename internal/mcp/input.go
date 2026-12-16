@@ -167,6 +167,9 @@ const ceeStdioKey = "_default|stdio"
 
 // InputVerdict describes the outcome of scanning a single MCP request.
 type InputVerdict struct {
+	// partialDLP records a known finding on an incomplete scan for local
+	// diagnostics only. Keep it out of match handling and the wire verdict.
+	partialDLP bool
 	// Assessment is runtime recovery evidence, separate from delivery.
 	Assessment      scanner.InjectionAssessment `json:"-"`
 	ID              json.RawMessage             `json:"id"`
@@ -527,7 +530,10 @@ func ForwardScannedInput(
 		stdioInputCtx := scanner.WithDLPWarnContext(opts.warnContext(), warnCtx)
 		var preRedactionDLP []scanner.TextDLPMatch
 		if redactionCfg.Matcher != nil {
+			stdioInputCtx = withEgressMetrics(stdioInputCtx, m)
+			originalCheck := m.BeginEgressCheck()
 			originalVerdict := scanRequestForAgent(stdioInputCtx, line, sc, action, onParseError, opts.addressProtectionAgent())
+			originalCheck.Finish(mcpInputObservation(originalVerdict, true))
 			if !originalVerdict.Clean && originalVerdict.Error == "" && preRedactionBlock(originalVerdict, action) &&
 				auditContentAction(opts.auditMode(), originalVerdict, action) == config.ActionBlock {
 				_, _ = fmt.Fprintf(logW, "pipelock: input line %d: blocked (%s)\n", lineNum, joinInputVerdictReasons(originalVerdict))

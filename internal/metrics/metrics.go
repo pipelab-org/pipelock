@@ -52,6 +52,8 @@ type Metrics struct {
 	wsRedirectHints    prometheus.Counter
 
 	// DLP / address protection / file sentry (dlp.go).
+	egress                      egressObservations
+	collection                  egressCollection
 	bodyDLPHits                 *prometheus.CounterVec
 	bodyEntropyHits             *prometheus.CounterVec
 	bodyInjectionHits           *prometheus.CounterVec
@@ -175,6 +177,7 @@ type Metrics struct {
 	evidenceFsyncErrors         *prometheus.CounterVec
 	evidenceAELRequirements     *prometheus.GaugeVec
 	evidenceSelfAuditOK         prometheus.Gauge
+	evidenceSelfAuditFailed     bool // guarded by mu, sticky until restart
 	evidenceSelfAuditFailures   *prometheus.CounterVec
 	evidenceAnchorStateSkipped  prometheus.Counter
 	evidenceAutoAnchorAttempts  prometheus.Counter
@@ -245,6 +248,7 @@ func New() *Metrics {
 	m := &Metrics{
 		registry:                    reg,
 		startTime:                   time.Now(),
+		collection:                  egressCollection{start: time.Now()},
 		topBlockedDomains:           make(map[string]int64),
 		topScannerHits:              make(map[string]int64),
 		topAnomalyTypes:             make(map[string]int64),

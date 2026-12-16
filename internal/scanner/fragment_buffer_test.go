@@ -1041,7 +1041,7 @@ func TestFragmentBuffer_SinglePassAndCardWhitespaceParity(t *testing.T) {
 			{data: []byte("benign-part-one-"), continuity: []byte("c1")},
 			{data: []byte("benign-part-two"), continuity: []byte("c1")},
 		}
-		if got := scanOneFragmentContinuityView(context.Background(), sc, frags, memo, "s1", false); len(got) != 0 {
+		if got := (fragmentScanView{memo: memo, stream: "s1"}).scanView(context.Background(), sc, frags); len(got) != 0 {
 			t.Fatalf("unexpected matches on clean fragments: %+v", got)
 		}
 		joined := "benign-part-one-benign-part-two"
@@ -1058,7 +1058,7 @@ func TestFragmentBuffer_SinglePassAndCardWhitespaceParity(t *testing.T) {
 			{data: []byte(aws[8:] + " c=" + card[:8]), sourceRequestID: []byte("f2"), continuity: []byte("c1")},
 			{data: []byte(card[8:]), sourceRequestID: []byte("f3"), continuity: []byte("c1")},
 		}
-		got := scanOneFragmentContinuityView(context.Background(), sc, frags, nil, "s1", false)
+		got := (fragmentScanView{stream: "s1"}).scanView(context.Background(), sc, frags)
 		var sawAWS, sawCard bool
 		for _, m := range got {
 			if strings.Contains(m.PatternName, "AWS") {
@@ -1079,7 +1079,7 @@ func TestFragmentBuffer_SinglePassAndCardWhitespaceParity(t *testing.T) {
 			{data: []byte(aws[8:] + " " + card[:8] + "\n"), sourceRequestID: []byte("f2"), continuity: []byte("c1")},
 			{data: []byte(card[8:]), sourceRequestID: []byte("f3"), continuity: []byte("c1")},
 		}
-		got := scanOneFragmentContinuityView(context.Background(), sc, frags, nil, "s1", false)
+		got := (fragmentScanView{stream: "s1"}).scanView(context.Background(), sc, frags)
 		var sawAWS, sawCard bool
 		for _, m := range got {
 			if strings.Contains(m.PatternName, "AWS") {
@@ -1117,7 +1117,7 @@ func TestFragmentBuffer_SinglePassAndCardWhitespaceParity(t *testing.T) {
 
 	t.Run("fewer_than_min_fragments_returns_nil", func(t *testing.T) {
 		frags := []fragment{{data: []byte("only-one"), continuity: []byte("c1")}}
-		if got := scanOneFragmentContinuityView(context.Background(), sc, frags, nil, "s1", false); got != nil {
+		if got := (fragmentScanView{stream: "s1"}).scanView(context.Background(), sc, frags); got != nil {
 			t.Fatalf("expected nil for single fragment, got: %+v", got)
 		}
 	})
@@ -1145,7 +1145,7 @@ func TestFragmentBuffer_SinglePassAndCardWhitespaceParity(t *testing.T) {
 			{data: []byte("CSECRET_ABCD"), sourceRequestID: []byte("f1"), continuity: []byte("c1")},
 			{data: []byte("EFGH1234"), sourceRequestID: []byte("f2"), continuity: []byte("c1")},
 		}
-		got := scanOneFragmentContinuityView(context.Background(), noCardSC, frags, nil, "s1", false)
+		got := (fragmentScanView{stream: "s1"}).scanView(context.Background(), noCardSC, frags)
 		if len(got) != 1 || got[0].PatternName != "Custom Secret" {
 			t.Fatalf("expected Custom Secret match without card patterns, got: %+v", got)
 		}
@@ -1161,7 +1161,7 @@ func TestFragmentBuffer_SinglePassAndCardWhitespaceParity(t *testing.T) {
 		nonCardKey := fragmentCleanKey{scanner: sc, stream: "s1", continuity: "c1", cardText: false}
 		cardKey := fragmentCleanKey{scanner: sc, stream: "s1", continuity: "c1", cardText: true}
 		memo.store(nonCardKey, joined)
-		if got := scanOneFragmentContinuityView(context.Background(), sc, frags, memo, "s1", false); len(got) != 0 {
+		if got := (fragmentScanView{memo: memo, stream: "s1"}).scanView(context.Background(), sc, frags); len(got) != 0 {
 			t.Fatalf("unexpected matches on clean partial-memo scan: %+v", got)
 		}
 		if !memo.lookup(cardKey, joined) {
@@ -1170,7 +1170,7 @@ func TestFragmentBuffer_SinglePassAndCardWhitespaceParity(t *testing.T) {
 		// Reciprocal case: seed only cardKey and verify nonCardKey is scanned and memoized.
 		cardOnlyMemo := &fragmentCleanMemo{limit: 4096}
 		cardOnlyMemo.store(cardKey, joined)
-		if got := scanOneFragmentContinuityView(context.Background(), sc, frags, cardOnlyMemo, "s1", false); len(got) != 0 {
+		if got := (fragmentScanView{memo: cardOnlyMemo, stream: "s1"}).scanView(context.Background(), sc, frags); len(got) != 0 {
 			t.Fatalf("unexpected matches on clean reciprocal partial-memo scan: %+v", got)
 		}
 		if !cardOnlyMemo.lookup(nonCardKey, joined) {
@@ -1199,7 +1199,7 @@ func TestFragmentBuffer_SinglePassAndCardWhitespaceParity(t *testing.T) {
 			{data: []byte(card[:8] + "\r\n"), sourceRequestID: []byte("f1"), continuity: []byte("c1")},
 			{data: []byte(card[8:]), sourceRequestID: []byte("f2"), continuity: []byte("c1")},
 		}
-		got := scanOneFragmentContinuityView(context.Background(), warnSC, frags, nil, "s1", false)
+		got := (fragmentScanView{stream: "s1"}).scanView(context.Background(), warnSC, frags)
 		if len(got) != 0 || warnings != 0 {
 			t.Fatalf("expected no match or warning across CRLF card split, got matches=%+v warnings=%d", got, warnings)
 		}

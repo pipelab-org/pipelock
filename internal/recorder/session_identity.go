@@ -57,6 +57,9 @@ func (r *Recorder) AcquireSession(sessionID string) error {
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	if r.closed {
+		return errors.New("recorder is closed")
+	}
 	if r.groupSessions != nil {
 		return errors.New("recorder: single-session acquisition is unavailable for an acquired group")
 	}

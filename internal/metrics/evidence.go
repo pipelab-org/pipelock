@@ -514,6 +514,11 @@ func (m *Metrics) SetEvidenceSelfAuditOK(ok bool) {
 		m.evidenceSelfAuditOK.Set(1)
 		return
 	}
+	// Only a confirmed failure clears this gauge. Transient sampler
+	// errors share a counter label with confirmed faults.
+	m.mu.Lock()
+	m.evidenceSelfAuditFailed = true
+	m.mu.Unlock()
 	m.evidenceSelfAuditOK.Set(0)
 }
 

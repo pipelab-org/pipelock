@@ -216,10 +216,18 @@ func toolScanMatchesToFindings(matches []tools.ToolScanMatch) []capture.Finding 
 			})
 		}
 		if m.DriftDetected {
+			detail := m.DriftDetail
+			if reason := m.DefinitionReason(); reason != tools.ReasonDefinitionDrift {
+				if detail == "" {
+					detail = reason
+				} else {
+					detail = reason + ": " + detail
+				}
+			}
 			findings = append(findings, capture.Finding{
 				Kind:      capture.KindToolDrift,
 				ToolName:  m.ToolName,
-				DriftType: m.DriftDetail,
+				DriftType: detail,
 			})
 		}
 	}
