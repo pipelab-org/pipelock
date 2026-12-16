@@ -78,6 +78,7 @@ func ReportFileMatchesStats(doc EgressEvidenceReportFile, stats metrics.EgressEv
 type egressGeneration struct {
 	scopeGen      uint64
 	activationSeq uint64
+	activated     bool
 	reg           *egressevidence.Registry
 	run           *egresswriter.Run
 	rec           *recorder.Recorder
@@ -89,7 +90,8 @@ type egressGeneration struct {
 	obsSealed bool
 	cursor    time.Time
 
-	pubTimedOut atomic.Bool
+	pubTimedOut  atomic.Bool
+	pubCommitted bool
 }
 
 // stagedEgressGeneration holds a newly opened replacement run prepared before
@@ -127,6 +129,7 @@ func (s *stagedEgressGeneration) Publish() (*egressGeneration, bool) {
 	}
 	m.activeSeq++
 	s.gen.activationSeq = m.activeSeq
+	s.gen.activated = m.listenerActive
 	activated := s.gen.run.Activate(time.Now().UTC())
 	s.gen.obsMu.Lock()
 	s.gen.cursor = activated
@@ -181,6 +184,7 @@ type egressEvidenceManager struct {
 	closeRecFn            func(*recorder.Recorder) error
 	writeReportFn         func(string, []byte, os.FileMode) error
 	syncTempFn            func(*os.File) error
+	renameReportFn        func(string, string) error
 
 	activeRunPtr atomic.Pointer[egresswriter.Run]
 	nextScopeGen atomic.Uint64
@@ -188,10 +192,10 @@ type egressEvidenceManager struct {
 
 	rotateMu  sync.Mutex
 	publishMu sync.Mutex
-	commitMu  sync.Mutex
 	retireWG  sync.WaitGroup
 
 	mu                sync.Mutex
+	listenerActive    bool
 	active            *egressGeneration
 	activeSeq         uint64
 	lastClosed        *egresswriter.Report
@@ -276,18 +280,21 @@ func newEgressEvidenceManager(
 	return mgr, nil
 }
 
-// ActivateCurrent resets the active generation's opening timestamp and coverage
-// cursor when the reverse-proxy listener successfully binds and begins serving.
+// ActivateCurrent marks the reverse-proxy listener active and resets the
+// active generation's opening timestamp and coverage cursor to bind time.
+// Generations retired before ActivateCurrent never record complete coverage.
 func (m *egressEvidenceManager) ActivateCurrent() {
 	if m == nil {
 		return
 	}
 	m.mu.Lock()
+	m.listenerActive = true
 	g := m.active
 	if m.closed || g == nil || g.run == nil {
 		m.mu.Unlock()
 		return
 	}
+	g.activated = true
 	activated := g.run.Activate(time.Now().UTC())
 	g.obsMu.Lock()
 	if !g.obsSealed {
@@ -427,7 +434,7 @@ func (m *egressEvidenceManager) observeIntervalBounded(ctx context.Context, end 
 		return
 	}
 	m.mu.Lock()
-	if m.closed || m.active == nil {
+	if m.closed || m.active == nil || !m.active.activated {
 		m.mu.Unlock()
 		return
 	}
@@ -497,9 +504,9 @@ func (m *egressEvidenceManager) sealObservation(g *egressGeneration) {
 }
 
 // probeGenerationHealthyBounded runs probeGenerationHealthy in a single owned
-// worker bounded by m.probeTimeout and ctx cancellation. Overlapping probes
-// while a prior probe is stalled immediately return (false, true) so slow
-// storage cannot pile up goroutines or stall reload/shutdown.
+// worker bounded by m.probeTimeout and ctx cancellation. Overlapping callers
+// wait for m.probeSlot within the same deadline so healthy overlapping probes
+// do not false-stall while stalled storage stays bounded to one worker.
 func (m *egressEvidenceManager) probeGenerationHealthyBounded(ctx context.Context, g *egressGeneration) (healthy, stalled bool) {
 	if g == nil || g.run == nil || g.rec == nil {
 		return false, false
@@ -508,24 +515,34 @@ func (m *egressEvidenceManager) probeGenerationHealthyBounded(ctx context.Contex
 	if timeout <= 0 {
 		timeout = egressCloseTimeout
 	}
-	select {
-	case m.probeSlot <- struct{}{}:
-	default:
-		return false, true
-	}
-	done := make(chan bool, 1)
-	m.retireWG.Add(1)
-	go func() {
-		defer m.retireWG.Done()
-		defer func() { <-m.probeSlot }()
-		done <- m.probeGenerationHealthy(g)
-	}()
 	timer := time.NewTimer(timeout)
 	defer timer.Stop()
 	var ctxDone <-chan struct{}
 	if ctx != nil {
 		ctxDone = ctx.Done()
 	}
+	select {
+	case m.probeSlot <- struct{}{}:
+	case <-timer.C:
+		return false, true
+	case <-ctxDone:
+		return false, true
+	}
+	done := make(chan bool, 1)
+	m.retireWG.Add(1)
+	go func() {
+		defer m.retireWG.Done()
+		released := false
+		defer func() {
+			if !released {
+				<-m.probeSlot
+			}
+		}()
+		ok := m.probeGenerationHealthy(g)
+		released = true
+		<-m.probeSlot
+		done <- ok
+	}()
 	select {
 	case ok := <-done:
 		return ok, false
@@ -690,6 +707,7 @@ func (m *egressEvidenceManager) RotateOnCapacity(fullRun *egresswriter.Run) (*eg
 	}
 	m.activeSeq++
 	nextGen.activationSeq = m.activeSeq
+	nextGen.activated = m.listenerActive
 	activated := nextGen.run.Activate(time.Now().UTC())
 	nextGen.obsMu.Lock()
 	nextGen.cursor = activated
@@ -719,6 +737,12 @@ func (m *egressEvidenceManager) RotateOnCapacity(fullRun *egresswriter.Run) (*eg
 func (m *egressEvidenceManager) FinalizeRetired(retired *egressGeneration, drainIncomplete bool, failReason egressevidence.CoverageReason) error {
 	if m == nil || retired == nil || retired.run == nil {
 		return nil
+	}
+	m.mu.Lock()
+	wasActivated := retired.activated
+	m.mu.Unlock()
+	if !wasActivated {
+		drainIncomplete = true
 	}
 	if drainIncomplete {
 		retired.run.Interrupt()
@@ -869,12 +893,14 @@ func (m *egressEvidenceManager) publishRetiredBounded(retired *egressGeneration,
 	case err := <-done:
 		return err
 	case <-timer.C:
-		// Latch pubTimedOut under commitMu so an in-flight temp-file sync can
-		// never rename its clean report into last-report.json after timeout.
-		m.commitMu.Lock()
-		retired.pubTimedOut.Store(true)
-		m.commitMu.Unlock()
+		// Linearize timeout vs commit under m.mu without touching any disk-I/O
+		// lock so a stalled rename or sync never blocks publication timeout.
 		m.mu.Lock()
+		if retired.pubCommitted {
+			m.mu.Unlock()
+			return <-done
+		}
+		retired.pubTimedOut.Store(true)
 		if retired.activationSeq >= m.lastClosedSeq {
 			unverified := egresswriter.Report{
 				Start:  retired.run.Start(),
@@ -912,20 +938,34 @@ func (m *egressEvidenceManager) publishRetired(retired *egressGeneration) error 
 		return nil
 	}
 	err := m.writeReportFile(retired.activationSeq, retired.reg, report, retired.run.Session(), retired.policyHash, shouldAbort)
-	if errors.Is(err, errReportPublishAborted) || shouldAbort() {
+	if errors.Is(err, errReportPublishAborted) {
 		return nil
 	}
+	wroteClean := err == nil && report.Status != "unverified"
 	if err != nil {
 		report.Status = "unverified"
 		err = fmt.Errorf("publishing reverse-proxy egress report: %w", err)
 	}
 	m.mu.Lock()
-	if !retired.pubTimedOut.Load() && retired.activationSeq >= m.lastClosedSeq {
+	aborted := retired.pubTimedOut.Load() || retired.activationSeq < m.lastClosedSeq
+	if !aborted {
 		m.lastClosed = &report
 		m.lastClosedSeq = retired.activationSeq
 		m.lastClosedSession = retired.run.Session()
+		retired.pubCommitted = true
 	}
 	m.mu.Unlock()
+	if aborted {
+		// If timeout or superseding happened while os.Rename was already in
+		// flight, we still hold publishMu (blocking newer writers) and must
+		// replace or remove the clean report just installed on disk.
+		if wroteClean {
+			unverified := report
+			unverified.Status = "unverified"
+			_ = m.writeReportFile(retired.activationSeq, retired.reg, unverified, retired.run.Session(), retired.policyHash, nil)
+		}
+		return nil
+	}
 	return err
 }
 
@@ -971,9 +1011,9 @@ func (m *egressEvidenceManager) writeReportFile(
 	return nil
 }
 
-// prepareAndCommitReportFile writes and fsyncs a temporary file in m.reportDir
-// off commitMu, then acquires commitMu right before os.Rename so a timed-out
-// or superseded publisher discards its temp file instead of replacing dst.
+// prepareAndCommitReportFile writes and fsyncs a temporary file in m.reportDir,
+// then checks shouldAbort before renaming so a timed-out or superseded
+// publisher discards its temp file instead of replacing dst.
 func (m *egressEvidenceManager) prepareAndCommitReportFile(dst string, raw []byte, shouldAbort func() bool) error {
 	dir := filepath.Clean(m.reportDir)
 	tmp, err := os.CreateTemp(dir, ".last-report-*.tmp")
@@ -1007,17 +1047,17 @@ func (m *egressEvidenceManager) prepareAndCommitReportFile(dst string, raw []byt
 		return err
 	}
 
-	m.commitMu.Lock()
 	if shouldAbort != nil && shouldAbort() {
-		m.commitMu.Unlock()
 		return errReportPublishAborted
 	}
-	if err := os.Rename(tmpPath, dst); err != nil {
-		m.commitMu.Unlock()
+	renameFn := m.renameReportFn
+	if renameFn == nil {
+		renameFn = os.Rename
+	}
+	if err := renameFn(tmpPath, dst); err != nil {
 		return err
 	}
 	committed = true
-	m.commitMu.Unlock()
 
 	if df, err := os.Open(dir); err == nil { // #nosec G304 -- dir is manager-owned cleaned reportDir
 		_ = df.Sync()

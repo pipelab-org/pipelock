@@ -453,6 +453,7 @@ func newTestEgressManager(t *testing.T, mut func(*config.Config)) (*egressEviden
 	if err != nil {
 		t.Fatal(err)
 	}
+	m.ActivateCurrent()
 	return m, cfg, sc, stats
 }
 
@@ -834,6 +835,177 @@ func TestServerEgressEvidenceBoundedCloseTimeout(t *testing.T) {
 		}
 	})
 
+	t.Run("stalled_report_rename_is_bounded_and_never_leaves_clean_report", func(t *testing.T) {
+		m, cfg, sc, _ := newTestEgressManager(t, nil)
+		m.closeTimeout = 150 * time.Millisecond
+		unblock := make(chan struct{})
+		var releaseOnce sync.Once
+		releaseUnblock := func() { releaseOnce.Do(func() { close(unblock) }) }
+		t.Cleanup(func() {
+			releaseUnblock()
+			m.retireWG.Wait()
+		})
+		renameStarted := make(chan struct{})
+		var renameCalls atomic.Int32
+		m.renameReportFn = func(oldPath, newPath string) error {
+			if renameCalls.Add(1) == 1 {
+				close(renameStarted)
+				<-unblock
+			}
+			return os.Rename(oldPath, newPath)
+		}
+
+		rotDone := make(chan error, 1)
+		go func() { rotDone <- m.Rotate(cfg, sc) }()
+
+		select {
+		case <-renameStarted:
+		case <-time.After(testwait.Deadline(5 * time.Second)):
+			t.Fatal("report publish rename did not start")
+		}
+
+		select {
+		case err := <-rotDone:
+			if err == nil {
+				t.Fatal("expected Rotate to report bounded report-publish timeout while rename is stalled")
+			}
+		case <-time.After(testwait.Deadline(5 * time.Second)):
+			releaseUnblock()
+			t.Fatal("Rotate blocked past bounded close timeout while rename was stalled")
+		}
+
+		got, ok := m.LastClosedReport()
+		if !ok || got.Status != "unverified" {
+			t.Fatalf("stalled-rename report = (%+v, %v), want unverified", got, ok)
+		}
+
+		releaseUnblock()
+		m.retireWG.Wait()
+
+		if gotAfter, okAfter := m.LastClosedReport(); !okAfter || gotAfter.Status != "unverified" {
+			t.Fatalf("post-unblock LastClosedReport = (%+v, %v), want unverified", gotAfter, okAfter)
+		}
+		diskDoc := readReportFile(t, m.recDir)
+		if diskDoc.Report.Status != "unverified" {
+			t.Fatalf("timed-out rename left last-report.json with %q, want unverified", diskDoc.Report.Status)
+		}
+
+		m.closeTimeout = egressCloseTimeout
+		if err := m.Close(false); err != nil {
+			t.Fatalf("final Close: %v", err)
+		}
+	})
+
+	t.Run("overlapping_healthy_probes_wait_for_slot", func(t *testing.T) {
+		m, cfg, sc, _ := newTestEgressManager(t, nil)
+		m.probeTimeout = 2 * time.Second
+		probeEntered := make(chan struct{}, 2)
+		releaseFirst := make(chan struct{})
+		var releaseOnce sync.Once
+		unlockFirst := func() { releaseOnce.Do(func() { close(releaseFirst) }) }
+		t.Cleanup(func() {
+			unlockFirst()
+			m.retireWG.Wait()
+		})
+		var probeCalls atomic.Int32
+		m.healthCheckFn = func() bool {
+			if probeCalls.Add(1) == 1 {
+				probeEntered <- struct{}{}
+				<-releaseFirst
+			}
+			return true
+		}
+
+		// Start a periodic probe that holds m.probeSlot briefly, then overlap
+		// Rotate's final health probe on the same slot.
+		obsDone := make(chan struct{})
+		go func() {
+			defer close(obsDone)
+			m.ObserveInterval(time.Now().UTC())
+		}()
+		select {
+		case <-probeEntered:
+		case <-time.After(testwait.Deadline(5 * time.Second)):
+			t.Fatal("first health probe did not start")
+		}
+
+		rotDone := make(chan error, 1)
+		go func() { rotDone <- m.Rotate(cfg, sc) }()
+		// Let the first probe complete well within m.probeTimeout.
+		unlockFirst()
+
+		select {
+		case <-obsDone:
+		case <-time.After(testwait.Deadline(5 * time.Second)):
+			t.Fatal("overlapping ObserveInterval did not finish")
+		}
+		select {
+		case err := <-rotDone:
+			if err != nil {
+				t.Fatalf("Rotate with overlapping healthy probe failed: %v", err)
+			}
+		case <-time.After(testwait.Deadline(5 * time.Second)):
+			t.Fatal("Rotate did not finish")
+		}
+		if got, ok := m.LastClosedReport(); !ok || got.Status != "checked_no_findings" {
+			t.Fatalf("overlapping healthy probe report = (%+v, %v), want checked_no_findings", got, ok)
+		}
+		if err := m.Close(false); err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+	})
+
+	t.Run("pre_bind_reload_stays_unverified_until_listener_activates", func(t *testing.T) {
+		cfg := config.Defaults()
+		cfg.Internal = nil
+		cfg.DLP.ScanEnv = false
+		cfg.RequestBodyScanning.Enabled = true
+		cfg.RequestBodyScanning.Action = config.ActionWarn
+		cfg.RequestBodyScanning.ScanHeaders = true
+		cfg.RequestBodyScanning.HeaderMode = config.HeaderModeAll
+		cfg.ReverseProxy.Enabled = true
+		cfg.ReverseProxy.Upstream = "https://api.vendor.example"
+		cfg.FlightRecorder.Enabled = true
+		cfg.FlightRecorder.Dir = t.TempDir()
+		enabled := true
+		cfg.FlightRecorder.EvidenceHealth.Enabled = &enabled
+		cfg.ApplyDefaults()
+		sc := scanner.MustNew(cfg)
+		t.Cleanup(sc.Close)
+		_, key, err := ed25519.GenerateKey(rand.Reader)
+		if err != nil {
+			t.Fatal(err)
+		}
+		stats := metrics.New()
+		stats.SetEvidenceHealthFunc(func() (metrics.EvidenceHealthStats, bool) {
+			return metrics.EvidenceHealthStats{LocalRecorderOperational: true, DurabilityInvariantOK: true}, true
+		})
+		m, err := newEgressEvidenceManager(cfg, key, sc, stats)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = m.Close(false) })
+
+		// Retire gen 1 before ActivateCurrent (simulating a file-triggered
+		// reload before reverse_proxy.listen binds).
+		if err := m.Rotate(cfg, sc); err != nil {
+			t.Fatalf("pre-bind Rotate: %v", err)
+		}
+		if got, ok := m.LastClosedReport(); !ok || got.Status != "unverified" {
+			t.Fatalf("pre-bind retired generation report = (%+v, %v), want unverified", got, ok)
+		}
+
+		// Once the listener binds and activates the current generation, a
+		// subsequent reload must verify cleanly.
+		m.ActivateCurrent()
+		if err := m.Rotate(cfg, sc); err != nil {
+			t.Fatalf("post-bind Rotate: %v", err)
+		}
+		if got, ok := m.LastClosedReport(); !ok || got.Status != "checked_no_findings" {
+			t.Fatalf("post-bind retired generation report = (%+v, %v), want checked_no_findings", got, ok)
+		}
+	})
+
 	t.Run("stalled_final_probe_is_bounded_and_unverified", func(t *testing.T) {
 		m, cfg, sc, _ := newTestEgressManager(t, nil)
 		m.probeTimeout = 120 * time.Millisecond
@@ -944,6 +1116,8 @@ func TestServerEgressEvidenceBoundedCloseTimeout(t *testing.T) {
 func TestServerEgressEvidenceCapacityRotation(t *testing.T) {
 	upstreamEntered := make(chan struct{}, 4)
 	releaseFirst := make(chan struct{})
+	var releaseOnce sync.Once
+	unlockFirst := func() { releaseOnce.Do(func() { close(releaseFirst) }) }
 	var reqCount atomic.Int32
 	upstreamSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		n := reqCount.Add(1)
@@ -955,6 +1129,7 @@ func TestServerEgressEvidenceCapacityRotation(t *testing.T) {
 		_, _ = w.Write([]byte(`{"ok":true}`))
 	}))
 	t.Cleanup(upstreamSrv.Close)
+	t.Cleanup(unlockFirst)
 	upstreamURL, err := url.Parse(upstreamSrv.URL)
 	if err != nil {
 		t.Fatal(err)
@@ -997,45 +1172,52 @@ func TestServerEgressEvidenceCapacityRotation(t *testing.T) {
 	rp.SetEgressEvidenceRun(m.RunPtr())
 	rp.SetEgressEvidenceRotate(m.RotateOnCapacity)
 
-	sendWarn := func() int {
+	sendWarn := func() (int, string) {
 		req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/benign", strings.NewReader(`{"note":"BENIGN_EGRESS_MARKER"}`))
 		req.Header.Set("Content-Type", "application/json")
 		w := httptest.NewRecorder()
 		rp.ServeHTTP(w, req)
-		return w.Code
+		return w.Code, w.Body.String()
 	}
 
 	// Request 1 takes decision 1 on fullRun and stays in flight at upstream.
-	req1Done := make(chan int, 1)
-	go func() { req1Done <- sendWarn() }()
+	type warnResp struct {
+		code int
+		body string
+	}
+	req1Done := make(chan warnResp, 1)
+	go func() {
+		code, body := sendWarn()
+		req1Done <- warnResp{code: code, body: body}
+	}()
 	select {
 	case <-upstreamEntered:
 	case <-time.After(testwait.Deadline(5 * time.Second)):
-		close(releaseFirst)
+		unlockFirst()
 		t.Fatal("request 1 did not reach upstream")
 	}
 
 	// Request 2 fills decision 2 on fullRun and completes.
-	if code := sendWarn(); code != http.StatusOK {
-		close(releaseFirst)
-		t.Fatalf("request 2 status = %d, want 200", code)
+	if code, body := sendWarn(); code != http.StatusOK {
+		unlockFirst()
+		t.Fatalf("request 2 status = %d, want 200 (body=%s)", code, body)
 	}
 
 	// Request 3 hits MaxDecisions on fullRun, triggers capacity rotation, and
 	// succeeds under require_receipts: true while request 1 is still in flight.
-	if code := sendWarn(); code != http.StatusOK {
-		close(releaseFirst)
-		t.Fatalf("request 3 (post-capacity) status = %d, want 200", code)
+	if code, body := sendWarn(); code != http.StatusOK {
+		unlockFirst()
+		t.Fatalf("request 3 (post-capacity) status = %d, want 200 (body=%s)", code, body)
 	}
 	if m.RunPtr().Load() == fullRun {
-		close(releaseFirst)
+		unlockFirst()
 		t.Fatal("expected capacity rotation to publish a replacement run")
 	}
 
 	// Release request 1 so its pending outcome finishes on fullRun cleanly.
-	close(releaseFirst)
-	if code := <-req1Done; code != http.StatusOK {
-		t.Fatalf("request 1 status = %d, want 200", code)
+	unlockFirst()
+	if resp := <-req1Done; resp.code != http.StatusOK {
+		t.Fatalf("request 1 status = %d, want 200 (body=%s)", resp.code, resp.body)
 	}
 
 	// Wait for background retirement of fullRun to finish cleanly.
@@ -1580,7 +1762,6 @@ func TestServerEgressEvidenceLifecycleHardening(t *testing.T) {
 		releaseResponse := make(chan struct{})
 		var releaseOnce sync.Once
 		unlockResponse := func() { releaseOnce.Do(func() { close(releaseResponse) }) }
-		t.Cleanup(unlockResponse)
 		var reqNum atomic.Int32
 		upstreamSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 			if reqNum.Add(1) == 2 {
@@ -1591,6 +1772,7 @@ func TestServerEgressEvidenceLifecycleHardening(t *testing.T) {
 			_, _ = w.Write([]byte(`{"ok":true}`))
 		}))
 		t.Cleanup(upstreamSrv.Close)
+		t.Cleanup(unlockResponse)
 		upstreamURL, err := url.Parse(upstreamSrv.URL)
 		if err != nil {
 			t.Fatal(err)

@@ -298,3 +298,67 @@ func TestDecisionProjectionKeepsVariableContent(t *testing.T) {
 		}
 	}
 }
+
+func TestDecisionGeneratedIDsProvenAndUnprovenRejected(t *testing.T) {
+	provenAction := receiptcontent.NewGeneratedID().String()
+	provenDecision := receiptcontent.NewGeneratedID().String()
+	provenDetail := v2Detail(t, func(m map[string]any) {
+		m["payload_kind"] = string(PayloadSecretEgressDecisionV1)
+		m["payload"] = map[string]any{"decision": map[string]any{
+			"action_id":   provenAction,
+			"decision_id": provenDecision,
+			"transport":   "reverse",
+			"rule_id":     "dlp.benignmarker",
+		}}
+	})
+	p, err := evidenceReceiptProducer.Project(provenDetail)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, a := range p.Atoms() {
+		if a.Path == "payload.decision.action_id" || a.Path == "payload.decision.decision_id" {
+			t.Fatalf("process-minted %s should be excluded as ProvenID, got atom %+v", a.Path, a)
+		}
+	}
+
+	// Unproven values (including a synthetic UUIDv7 whose tail bridges with
+	// fixed fields into a valid IBAN or a canary string) must stay projected
+	// as unredactable identity atoms and reject.
+	rec := v2Recorder(t)
+	for name, mutate := range map[string]func(map[string]any){
+		"unproven canary action_id": func(m map[string]any) {
+			m["payload_kind"] = string(PayloadSecretEgressDecisionV1)
+			m["payload"] = map[string]any{"decision": map[string]any{
+				"action_id":   v2Canary,
+				"decision_id": provenDecision,
+				"transport":   "reverse",
+				"rule_id":     "dlp.benignmarker",
+			}}
+		},
+		"unproven canary decision_id": func(m map[string]any) {
+			m["payload_kind"] = string(PayloadSecretEgressDecisionV1)
+			m["payload"] = map[string]any{"decision": map[string]any{
+				"action_id":   provenAction,
+				"decision_id": v2Canary,
+				"transport":   "reverse",
+				"rule_id":     "dlp.benignmarker",
+			}}
+		},
+		"unproven synthetic uuid bridging iban": func(m map[string]any) {
+			m["payload_kind"] = string(PayloadSecretEgressDecisionV1)
+			m["payload"] = map[string]any{"decision": map[string]any{
+				"action_id":   provenAction,
+				"decision_id": "01a280cd-806d-796e-9c2d-de318647b6c7",
+				"transport":   "reverse",
+				"rule_id":     "dlp.benignmarker",
+			}}
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			err := recordEvidence(context.Background(), rec, recorder.DefaultSessionBase, v2Detail(t, mutate), false)
+			if !errors.Is(err, receiptcontent.ErrRejected) {
+				t.Fatalf("err = %v, want receiptcontent.ErrRejected", err)
+			}
+		})
+	}
+}
