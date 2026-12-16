@@ -1,0 +1,370 @@
+// Copyright 2026 Josh Waldrep
+// SPDX-License-Identifier: Apache-2.0
+
+package egresswriter
+
+import (
+	"context"
+	"crypto/ed25519"
+	"crypto/rand"
+	"errors"
+	"os"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/luckyPipewrench/pipelock/internal/config"
+	"github.com/luckyPipewrench/pipelock/internal/contract/egress"
+	"github.com/luckyPipewrench/pipelock/internal/contract/proxydecision"
+	"github.com/luckyPipewrench/pipelock/internal/egressevidence"
+	"github.com/luckyPipewrench/pipelock/internal/receiptcontent"
+	"github.com/luckyPipewrench/pipelock/internal/recorder"
+	"github.com/luckyPipewrench/pipelock/internal/scanner"
+)
+
+func fixture(t *testing.T, dir string) (WriterConfig, egressevidence.Decision) {
+	t.Helper()
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec, err := recorder.New(recorder.Config{Enabled: true, Dir: dir}, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = rec.Close() })
+	raw, err := os.ReadFile("../../egressevidence/testdata/decision-v1/redacted-network-intent.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	d, err := egressevidence.ParseDecision(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reg, err := egressevidence.NewRegistry([]egressevidence.Site{{
+		ID: d.SiteID, Plane: d.Plane, Transport: d.Transport, Location: d.Location, View: d.View, Boundary: d.Boundary,
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return WriterConfig{
+		Registry: reg, Recorder: rec, Session: "sample", Principal: "operator", Actor: "sample",
+		PolicyHash: "sha256:" + strings.Repeat("a", 64), Signer: proxydecision.NewKeyedSigner(priv), PublicKey: pub, Timeout: 5 * time.Second, MaxDecisions: 2,
+		Authorize: func(r egressevidence.Decision) bool { return r.RuleID == d.RuleID && r.DestinationRedaction != nil },
+	}, d
+}
+
+func openWriter(t *testing.T, cfg WriterConfig) *Writer {
+	t.Helper()
+	w, err := NewWriter(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return w
+}
+
+func TestConfirmedChain(t *testing.T) {
+	dir := t.TempDir()
+	cfg, d := fixture(t, dir)
+	w := openWriter(t, cfg)
+	if _, _, _, err := w.Checkpoint(); err == nil {
+		t.Fatal("empty stream returned checkpoint")
+	}
+	outcome := d
+	outcome.Phase = egressevidence.PhaseOutcome
+	outcome.Outcome = &egressevidence.Outcome{Release: egressevidence.ReleaseNone, ByteForm: egressevidence.ByteFormNone}
+	if err := w.Write(t.Context(), outcome); !errors.Is(err, ErrDecisionRejected) {
+		t.Fatalf("unpaired outcome: %v", err)
+	}
+	for _, item := range []egressevidence.Decision{d, d, outcome, outcome, d} {
+		if err := w.Write(t.Context(), item); err != nil {
+			t.Fatal(err)
+		}
+	}
+	changed := d
+	changed.ActionID = "01990000-0000-7000-8000-000000000009"
+	if err := w.Write(t.Context(), changed); !errors.Is(err, ErrDecisionRejected) {
+		t.Fatal("conflicting retry accepted")
+	}
+	outcome.Outcome = &egressevidence.Outcome{Release: egressevidence.ReleaseComplete, ByteForm: egressevidence.ByteFormOriginal}
+	if err := w.Write(t.Context(), outcome); !errors.Is(err, ErrDecisionRejected) {
+		t.Fatal("conflicting outcome accepted")
+	}
+	session, n, tip, err := w.Checkpoint()
+	if err != nil || session != w.Session() || n != 2 || w.HealthError() != nil {
+		t.Fatalf("checkpoint: %d %v", n, err)
+	}
+	q, err := recorder.QuerySession(dir, session, nil)
+	if err != nil || q.Truncated || len(q.Entries) != 2 {
+		t.Fatalf("readback: %v", err)
+	}
+	scope := egress.ReadScope{Registry: cfg.Registry, PublicKey: cfg.PublicKey, Principal: cfg.Principal, Actor: cfg.Actor, PolicyHash: cfg.PolicyHash, LastHash: tip}
+	records := [][]byte{q.Entries[0].RawDetail, q.Entries[1].RawDetail}
+	got, err := egress.ReadDecisions(scope, records)
+	if err != nil || !got.PairedAll || got.Decisions != 1 || got.Paired != 1 {
+		t.Fatalf("readback: %+v %v", got, err)
+	}
+	if _, err := egress.ReadDecisions(scope, records[:1]); err == nil {
+		t.Fatal("missing tail accepted")
+	}
+	if _, err := NewWriter(cfg); err == nil {
+		t.Fatal("second chain on the same recorder")
+	}
+	if err := cfg.Recorder.Close(); err != nil {
+		t.Fatal(err)
+	}
+	next, _ := fixture(t, dir)
+	if openWriter(t, next).Session() == session {
+		t.Fatal("reused session")
+	}
+}
+
+func TestLimits(t *testing.T) {
+	cfg, d := fixture(t, t.TempDir())
+	cfg.MaxDecisions = 1
+	w := openWriter(t, cfg)
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if err := w.Write(ctx, d); !errors.Is(err, ErrWriterUnavailable) {
+		t.Fatal("canceled write admitted")
+	}
+	bad := d
+	bad.SiteID = "other"
+	if err := w.Write(t.Context(), bad); !errors.Is(err, ErrDecisionRejected) {
+		t.Fatal("unregistered site admitted")
+	}
+	bad = d
+	bad.RuleID = "another"
+	if err := w.Write(t.Context(), bad); !errors.Is(err, ErrDecisionRejected) {
+		t.Fatal("unresolved policy admitted")
+	}
+	if err := w.Write(t.Context(), d); err != nil {
+		t.Fatal(err)
+	}
+	bad = d
+	bad.DecisionID = "01990000-0000-7000-8000-000000000009"
+	if err := w.Write(t.Context(), bad); !errors.Is(err, ErrWriterCapacity) || !errors.Is(w.HealthError(), ErrWriterCapacity) {
+		t.Fatal("admitted beyond capacity")
+	}
+	if err := w.Write(t.Context(), d); err != nil {
+		t.Fatal(err)
+	}
+	d.Phase = egressevidence.PhaseOutcome
+	d.Outcome = &egressevidence.Outcome{Release: egressevidence.ReleaseNone, ByteForm: egressevidence.ByteFormNone}
+	if err := w.Write(t.Context(), d); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestHeldConfirmation(t *testing.T) {
+	cfg, d := fixture(t, t.TempDir())
+	entered, release := make(chan struct{}), make(chan struct{})
+	cfg.Recorder.SetSyncForTest(func(*os.File) error { close(entered); <-release; return nil })
+	defer close(release)
+	w := openWriter(t, cfg)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	result := make(chan error, 1)
+	go func() { result <- w.Write(ctx, d) }()
+	select {
+	case <-entered:
+	case err := <-result:
+		t.Fatalf("returned before sync: %v", err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("no sync")
+	}
+	if err := w.Write(t.Context(), d); !errors.Is(err, ErrWriterBusy) {
+		t.Fatalf("concurrent: %v", err)
+	}
+	if _, _, _, err := w.Checkpoint(); err == nil {
+		t.Fatal("unconfirmed checkpoint")
+	}
+	cancel()
+	select {
+	case err := <-result:
+		if !errors.Is(err, ErrWriterUnavailable) {
+			t.Fatalf("unconfirmed write: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("cancellation ignored")
+	}
+	if !errors.Is(w.HealthError(), ErrWriterUnavailable) || !errors.Is(w.Write(t.Context(), d), ErrWriterUnavailable) {
+		t.Fatal("uncertain writer reused")
+	}
+}
+
+func TestWriterPrerequisites(t *testing.T) {
+	cfg, _ := fixture(t, t.TempDir())
+	nop, err := recorder.New(recorder.Config{}, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, change := range map[string]func(*WriterConfig){
+		"missing recorder":     func(c *WriterConfig) { c.Recorder = nil },
+		"disabled recorder":    func(c *WriterConfig) { c.Recorder = nop },
+		"missing registry":     func(c *WriterConfig) { c.Registry = nil },
+		"empty registry":       func(c *WriterConfig) { c.Registry = &egressevidence.Registry{} },
+		"missing signer":       func(c *WriterConfig) { c.Signer = nil },
+		"missing pinned key":   func(c *WriterConfig) { c.PublicKey = nil },
+		"missing authorizer":   func(c *WriterConfig) { c.Authorize = nil },
+		"no session":           func(c *WriterConfig) { c.Session = "" },
+		"no actor":             func(c *WriterConfig) { c.Actor = "" },
+		"no principal":         func(c *WriterConfig) { c.Principal = "" },
+		"no timeout":           func(c *WriterConfig) { c.Timeout = 0 },
+		"no decision capacity": func(c *WriterConfig) { c.MaxDecisions = 0 },
+		"invalid policy":       func(c *WriterConfig) { c.PolicyHash = "invalid" },
+	} {
+		t.Run(name, func(t *testing.T) {
+			invalid := cfg
+			change(&invalid)
+			if _, err := NewWriter(invalid); !errors.Is(err, ErrWriterUnavailable) {
+				t.Fatalf("admitted: %v", err)
+			}
+		})
+	}
+}
+
+func TestUnconfirmedWriteQuarantinesSession(t *testing.T) {
+	for name, change := range map[string]func(*WriterConfig){
+		"wrong key": func(c *WriterConfig) { c.PublicKey = make(ed25519.PublicKey, ed25519.PublicKeySize) },
+		"sign":      func(c *WriterConfig) { c.Signer = failedSigner{} },
+		"sync": func(c *WriterConfig) {
+			c.Recorder.SetSyncForTest(func(*os.File) error { return errors.New("private sync error") })
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			cfg, d := fixture(t, t.TempDir())
+			change(&cfg)
+			attempts := 0
+			cfg.Authorize = func(egressevidence.Decision) bool { attempts++; return true }
+			w := openWriter(t, cfg)
+			for range 2 {
+				if err := w.Write(t.Context(), d); !errors.Is(err, ErrWriterUnavailable) || strings.Contains(err.Error(), "private") {
+					t.Fatalf("bad failure result: %v", err)
+				}
+			}
+			if !errors.Is(w.HealthError(), ErrWriterUnavailable) || attempts != 1 {
+				t.Fatalf("quarantine missing: %d attempts", attempts)
+			}
+			if _, _, _, err := w.Checkpoint(); err == nil {
+				t.Fatal("issued checkpoint")
+			}
+		})
+	}
+}
+
+func TestWriterDeadline(t *testing.T) {
+	cfg, d := fixture(t, t.TempDir())
+	release := make(chan struct{})
+	defer close(release)
+	cfg.Authorize = func(egressevidence.Decision) bool { <-release; return true }
+	cfg.Timeout = 100 * time.Millisecond
+	w := openWriter(t, cfg)
+	result := make(chan error, 1)
+	go func() { result <- w.Write(t.Context(), d) }()
+	select {
+	case err := <-result:
+		if !errors.Is(err, ErrWriterUnavailable) || !errors.Is(w.HealthError(), ErrWriterUnavailable) {
+			t.Fatal("unconfirmed writer not quarantined")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("writer hung past its deadline")
+	}
+}
+
+type failedSigner struct{}
+
+func (failedSigner) KeyID() string               { return "sample" }
+func (failedSigner) Sign([]byte) ([]byte, error) { return nil, errors.New("private signer error") }
+
+func TestClosedRecorder(t *testing.T) {
+	cfg, d := fixture(t, t.TempDir())
+	w := openWriter(t, cfg)
+	if err := cfg.Recorder.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if !errors.Is(w.Write(t.Context(), d), ErrWriterUnavailable) || w.HealthError() == nil {
+		t.Fatal("closed recorder confirmed write")
+	}
+}
+
+func TestWriterAbsent(t *testing.T) {
+	var w *Writer
+	if !errors.Is(w.HealthError(), ErrWriterUnavailable) || !errors.Is(w.Write(t.Context(), egressevidence.Decision{}), ErrWriterUnavailable) {
+		t.Fatal("missing writer reported success")
+	}
+	if _, _, _, err := w.Checkpoint(); !errors.Is(err, ErrWriterUnavailable) {
+		t.Fatal("missing writer checkpoint")
+	}
+}
+
+func TestCopyDecision(t *testing.T) {
+	raw, err := os.ReadFile("../../egressevidence/testdata/decision-v1/raw-unrewritable-outcome.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	d, err := egressevidence.ParseDecision(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cloned := copyDecision(d)
+	if cloned.RewriteFallback == d.RewriteFallback || *cloned.RewriteFallback != *d.RewriteFallback || cloned.Outcome == d.Outcome || *cloned.Outcome != *d.Outcome {
+		t.Fatal("fallback or outcome aliases original")
+	}
+}
+
+func TestContentRejectionAllowsNextDecision(t *testing.T) {
+	cfg, d := fixture(t, t.TempDir())
+	rules := config.Defaults()
+	rules.Internal = nil
+	rules.DLP.ScanEnv = false
+	rules.DLP.Patterns = append(rules.DLP.Patterns, config.DLPPattern{Name: "sample", Regex: "exampleblockedmarker", Severity: config.SeverityHigh})
+	sc := scanner.MustNew(rules)
+	t.Cleanup(sc.Close)
+	rec, err := recorder.NewWithScanner(recorder.Config{Enabled: true, Dir: t.TempDir(), Redact: true}, sc, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = rec.Close() })
+	cfg.Recorder = rec
+	// Allow for the full scanner-backed reconstruction under race instrumentation.
+	cfg.Timeout = time.Minute
+	cfg.MaxDecisions = 3
+	cfg.Authorize = func(egressevidence.Decision) bool { return true }
+	w := openWriter(t, cfg)
+	rejected := d
+	rejected.RuleID = "exampleblockedmarker"
+	if err := w.Write(t.Context(), rejected); !errors.Is(err, ErrDecisionRejected) {
+		t.Fatalf("content rejection: %v", err)
+	}
+	if err := w.HealthError(); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Write(t.Context(), d); err != nil {
+		t.Fatalf("later clean write: %v", err)
+	}
+	d.Phase = egressevidence.PhaseOutcome
+	d.Outcome = &egressevidence.Outcome{Release: egressevidence.ReleaseComplete, ByteForm: egressevidence.ByteFormOriginal}
+	if err := w.Write(t.Context(), d); err != nil {
+		t.Fatalf("later outcome: %v", err)
+	}
+	if err := w.HealthError(); err != nil {
+		t.Fatal(err)
+	}
+	if _, n, _, err := w.Checkpoint(); err != nil || n != 2 {
+		t.Fatalf("checkpoint count %d: %v", n, err)
+	}
+}
+
+func TestRejectedBeforeAppend(t *testing.T) {
+	for _, err := range []error{receiptcontent.ErrRejected, errors.Join(recorder.ErrEvidenceReadLimitExceeded, recorder.ErrSerializedEntryTooLarge)} {
+		if !rejectedBeforeAppend(err) {
+			t.Fatal("pre-append refusal classified as uncertain")
+		}
+	}
+	for _, err := range []error{recorder.ErrDurability, recorder.ErrDurabilityInherited, recorder.ErrEvidenceReadLimitExceeded, context.DeadlineExceeded} {
+		if rejectedBeforeAppend(err) {
+			t.Fatal("uncertain append classified as a pre-append refusal")
+		}
+	}
+}

@@ -35,6 +35,27 @@ var evidenceReceiptProducer = receiptcontent.Register(receiptcontent.Schema{
 // evidenceReceiptFixedValues are the producer constants of a v2 receipt:
 // each may stand as the one fixed piece of a fragment combination.
 var evidenceReceiptFixedValues = map[string][]string{
+	// Exact closed values remain in direct views and can bridge fragments.
+	// Policy references, destination text and unknown values remain variable.
+	"payload.decision.plane":                          {"proxy"},
+	"payload.decision.transport":                      {"fetch", "forward", "connect", "intercept", "reverse", "websocket", "mcp_stdio", "mcp_http_listener", "mcp_http_upstream", "mcp_ws"},
+	"payload.decision.location":                       {"url", "header", "body", "tool_arguments", "envelope", "frame"},
+	"payload.decision.view":                           {"original", "normalized", "post_transform", "reassembled", "authorization"},
+	"payload.decision.boundary":                       {"upstream_request", "upstream_frame", "tunnel_admission", "tool_dispatch"},
+	"payload.decision.phase":                          {"intent", "outcome"},
+	"payload.decision.destination_kind":               {"network", "local_process"},
+	"payload.decision.destination_redaction.reason":   {"classified_sensitive"},
+	"payload.decision.pattern_class":                  {"core_floor", "configured"},
+	"payload.decision.finding_disposition":            {"block", "redact", "observe", "authorize", "exempt"},
+	"payload.decision.planned_byte_form":              {"none", "original", "transformed"},
+	"payload.decision.authorization.kind":             {"none", "authorization", "exemption"},
+	"payload.decision.authorization.origin":           {"builtin", "operator"},
+	"payload.decision.rewrite_fallback.reason":        {"unparseable_body", "no_safe_raw_span", "unsupported_encoding", "unsupported_shape", "opaque_arguments"},
+	"payload.decision.rewrite_fallback.policy_origin": {"builtin", "operator"},
+	"payload.decision.persistence_policy":             {"required_before_action", "best_effort"},
+	"payload.decision.outcome.release":                {"none", "partial", "complete", "unknown"},
+	"payload.decision.outcome.byte_form":              {"none", "original", "transformed", "unknown"},
+
 	"payload_kind":             {string(PayloadProxyDecision), string(PayloadProxyDecisionWithSpans), string(PayloadSecretEgressDecisionV1), string(PayloadContractRatified), string(PayloadContractPromoteIntent), string(PayloadContractPromoteCommitted), string(PayloadContractRollbackAuthorized), string(PayloadContractRollbackCommitted), string(PayloadContractDemoted), string(PayloadContractExpired), string(PayloadContractDrift), string(PayloadShadowDelta), string(PayloadOpportunityMissing), string(PayloadKeyRotation), string(PayloadContractRedactionRequest), string(PayloadDeferOpened), string(PayloadDeferResolved)},
 	"payload.transport":        {"proxy", "fetch", "forward", "connect", "intercept", "websocket", "mcp_http", "mcp_stdio", "reverse"},
 	"payload.action_type":      {"read", "write", "http_request", "mcp_tool_call", "websocket_frame"},
@@ -80,6 +101,19 @@ func evidenceReceiptFields() map[string]receiptcontent.Class {
 	// the fragment search.
 	f["payload.rule_id"] = receiptcontent.Standalone
 	f["payload.policy_sources[]"] = receiptcontent.Content
+	// Only the field names come from the typed decision schema. Keep
+	// values, including references, and unknown member names in the scan.
+	f["payload.registry_hash"] = receiptcontent.Content
+	f["payload.decision"] = receiptcontent.Content
+	for _, name := range []string{
+		"version", "action_id", "decision_id", "site_id", "plane", "transport", "location", "view", "boundary", "phase",
+		"destination_kind", "destination_ref", "destination_redaction", "destination_redaction.reason",
+		"pattern_class", "rule_id", "finding_disposition", "planned_byte_form", "authorization", "authorization.kind",
+		"authorization.ref", "authorization.origin", "rewrite_fallback", "rewrite_fallback.reason", "rewrite_fallback.policy_ref",
+		"rewrite_fallback.policy_origin", "persistence_policy", "outcome", "outcome.byte_form", "outcome.release",
+	} {
+		f["payload.decision."+name] = receiptcontent.Content
+	}
 	return f
 }
 
