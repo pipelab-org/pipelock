@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -427,5 +428,80 @@ func TestLoad_NilFiles(t *testing.T) {
 	_, err := Load(path)
 	if err == nil {
 		t.Error("expected error for manifest with null files")
+	}
+}
+
+func TestSave_OversizedLinkManifestPreservesBaseline(t *testing.T) {
+	path := filepath.Join(t.TempDir(), DefaultManifestFile)
+	m := &Manifest{Version: ManifestVersion, Files: map[string]FileEntry{}}
+	if err := m.Save(path); err != nil {
+		t.Fatal(err)
+	}
+
+	// The limit applies to the encoded manifest, including JSON escapes.
+	target := strings.Repeat("&", 2048)
+	for i := 0; i*len(target)*len(`\u0026`) < maxManifestBytes; i++ {
+		m.Files[strconv.Itoa(i)] = FileEntry{Symlink: target}
+	}
+	if err := m.Save(path); err == nil || !strings.Contains(err.Error(), "exceeds") {
+		t.Fatalf("expected a size error, got %v", err)
+	}
+	if saved, err := Load(path); err != nil || len(saved.Files) != 0 {
+		t.Fatalf("original baseline was lost: %v", err)
+	}
+}
+
+func TestManifestVersionTracksSymlinks(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "a.txt"), []byte("a"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	m, err := Generate(dir, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if m.Version != ManifestVersion {
+		t.Fatalf("link-free manifest version = %d, want %d", m.Version, ManifestVersion)
+	}
+	if err := os.Symlink("a.txt", filepath.Join(dir, "l")); err != nil {
+		t.Skip("symlinks not supported on this platform")
+	}
+	m, err = Generate(dir, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if m.Version != ManifestVersionSymlinks {
+		t.Fatalf("manifest with links version = %d, want %d", m.Version, ManifestVersionSymlinks)
+	}
+	mPath := filepath.Join(t.TempDir(), DefaultManifestFile)
+	if err := m.Save(mPath); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Load(mPath); err != nil {
+		t.Fatalf("Load v2: %v", err)
+	}
+
+	// A manifest built in memory at the old version is upgraded on save.
+	m.Version = ManifestVersion
+	if err := m.Save(mPath); err != nil {
+		t.Fatal(err)
+	}
+	loaded, err := Load(mPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if loaded.Version != ManifestVersionSymlinks {
+		t.Fatalf("saved version = %d, want %d", loaded.Version, ManifestVersionSymlinks)
+	}
+}
+
+func TestParseManifestRejectsSymlinkEntriesAtVersion1(t *testing.T) {
+	data := []byte(`{"version":1,"created":"2026-01-01T00:00:00Z","updated":"2026-01-01T00:00:00Z","files":{"l":{"sha256":"ab","size":1,"mode":"","symlink":"t"}},"excludes":null}`)
+	if _, err := parseManifest(data); err == nil {
+		t.Fatal("expected version 1 manifest with a symlink entry to be rejected")
+	}
+	data = []byte(`{"version":3,"created":"2026-01-01T00:00:00Z","updated":"2026-01-01T00:00:00Z","files":{},"excludes":null}`)
+	if _, err := parseManifest(data); err == nil {
+		t.Fatal("expected unknown version to be rejected")
 	}
 }

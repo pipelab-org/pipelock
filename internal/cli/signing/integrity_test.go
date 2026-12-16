@@ -117,6 +117,68 @@ func TestIntegrityCheck_CustomManifestInsideWorkspace(t *testing.T) {
 	}
 }
 
+func TestIntegrityCheck_CustomManifestThroughRootLink(t *testing.T) {
+	dir := t.TempDir()
+	link := filepath.Join(t.TempDir(), "workspace")
+	if err := os.Symlink(dir, link); err != nil {
+		t.Skipf("directory symlink unavailable: %v", err)
+	}
+	writeTestFile(t, dir, "file.txt", "content")
+	writeTestFile(t, dir, "sub/custom.json", "tracked")
+	if err := os.Symlink("sub", filepath.Join(dir, "alias")); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct{ root, manifest string }{
+		{link, filepath.Join(dir, "custom.json")},
+		{dir, filepath.Join(dir, "alias", "other.json")},
+	} {
+		for _, op := range []string{"init", "check", "update", "check"} {
+			cmd := testRoot()
+			cmd.SetArgs([]string{"integrity", op, tc.root, "--manifest", tc.manifest})
+			var out bytes.Buffer
+			cmd.SetOut(&out)
+			if err := cmd.Execute(); err != nil {
+				t.Fatalf("%s: %v\n%s", op, err, out.String())
+			}
+			m, err := integrity.Load(tc.manifest)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, ok := m.Files["sub/custom.json"]; !ok {
+				t.Fatalf("%s excluded an unrelated file with the manifest's name", op)
+			}
+			if m.Files["alias"].Symlink == "" {
+				t.Fatalf("%s omitted the directory link", op)
+			}
+		}
+	}
+}
+
+func TestIntegrityCheck_InvalidTargetGuidance(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.Symlink("bad\xff", filepath.Join(dir, "link")); err != nil {
+		t.Skipf("non-UTF-8 target unavailable: %v", err)
+	}
+	target, err := os.Readlink(filepath.Join(dir, "link"))
+	if err != nil || target != "bad\xff" {
+		t.Skip("filesystem did not preserve the target bytes")
+	}
+	m := integrity.Manifest{Version: integrity.ManifestVersion, Files: map[string]integrity.FileEntry{}}
+	if err := m.Save(filepath.Join(dir, integrity.DefaultManifestFile)); err != nil {
+		t.Fatal(err)
+	}
+	cmd := testRoot()
+	cmd.SetArgs([]string{"integrity", "check", dir})
+	var out bytes.Buffer
+	cmd.SetOut(&out)
+	if err := cmd.Execute(); !errors.Is(err, ErrIntegrityViolation) {
+		t.Fatalf("expected a violation, got %v", err)
+	}
+	if !strings.Contains(out.String(), "not valid UTF-8") || strings.Contains(out.String(), "Run 'pipelock integrity update'") {
+		t.Fatalf("expected an explanation before suggesting update, got %s", out.String())
+	}
+}
+
 func TestIntegrityInit_WithExcludes(t *testing.T) {
 	dir := t.TempDir()
 	writeTestFile(t, dir, "keep.txt", "keep\n")
@@ -1524,5 +1586,19 @@ func writeTestFile(t *testing.T, dir, name, content string) {
 	}
 	if err := os.WriteFile(full, []byte(content), 0o600); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestDescribeEntry(t *testing.T) {
+	hash := strings.Repeat("ab", 32)
+	for _, tc := range []struct{ hash, link, want string }{
+		{hash, "", "sha256:" + hash},
+		{hash, "dest", `symlink -> "dest"`},
+		{"", "", ""},
+		{"unrepresentable (not valid UTF-8)", "", "unrepresentable (not valid UTF-8)"},
+	} {
+		if got := describeEntry(tc.hash, tc.link); got != tc.want {
+			t.Errorf("describeEntry(%q, %q) = %q, want %q", tc.hash, tc.link, got, tc.want)
+		}
 	}
 }

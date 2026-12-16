@@ -11,7 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
-	"strings"
+	"strconv"
 
 	"github.com/spf13/cobra"
 
@@ -56,6 +56,9 @@ func integrityInitCmd() *cobra.Command {
 		Short: "Generate a new integrity manifest for a workspace",
 		Long: `Walks the directory, computes SHA256 hashes for every file, and writes
 an integrity manifest. The manifest records file hashes, sizes, and permissions.
+A symlinked workspace root is resolved first. Inside the workspace, the walk
+records each symbolic link by its target without opening the target. Paths and
+link targets must be valid UTF-8; check reports any that are not as violations.
 
 The manifest is saved as .integrity-manifest.json in the target directory by default.
 
@@ -78,8 +81,7 @@ Examples:
 				return fmt.Errorf("checking for existing manifest: %w", statErr)
 			}
 
-			allExcludes := appendManifestExclude(excludes, mPath, dir)
-			m, err := integrity.Generate(dir, allExcludes)
+			m, err := integrity.Generate(dir, excludes, manifestFiles(mPath, dir)...)
 			if err != nil {
 				return err
 			}
@@ -155,11 +157,7 @@ Examples:
 				}
 			}
 
-			// Ensure the manifest file itself is excluded from the check,
-			// even when using a custom --manifest path inside the workspace.
-			m.Excludes = appendManifestExclude(m.Excludes, mPath, dir)
-
-			violations, err := integrity.Check(dir, m)
+			violations, err := integrity.Check(dir, m, manifestFiles(mPath, dir)...)
 			if err != nil {
 				return err
 			}
@@ -220,14 +218,22 @@ func writeJSONCheck(out io.Writer, violations []integrity.Violation) error {
 func writeTextCheck(out io.Writer, violations []integrity.Violation) {
 	_, _ = fmt.Fprintf(out, "Integrity check: %d violation(s) found\n\n", len(violations))
 
+	var invalidUTF8 bool
 	for _, v := range violations {
+		if v.Unrepresentable() {
+			invalidUTF8 = true
+		}
 		switch v.Type {
 		case integrity.ViolationModified:
 			_, _ = fmt.Fprintf(out, "  MODIFIED  %s\n", v.Path)
-			_, _ = fmt.Fprintf(out, "    expected: sha256:%s\n", v.Expected)
-			_, _ = fmt.Fprintf(out, "    actual:   sha256:%s\n\n", v.Actual)
+			_, _ = fmt.Fprintf(out, "    expected: %s\n", describeEntry(v.Expected, v.ExpectedSymlink))
+			_, _ = fmt.Fprintf(out, "    actual:   %s\n\n", describeEntry(v.Actual, v.ActualSymlink))
 		case integrity.ViolationAdded:
 			_, _ = fmt.Fprintf(out, "  ADDED     %s\n", v.Path)
+			if v.Unrepresentable() {
+				_, _ = fmt.Fprintf(out, "    %s\n\n", v.Actual)
+				continue
+			}
 			_, _ = fmt.Fprintf(out, "    not in manifest (unexpected new file)\n\n")
 		case integrity.ViolationRemoved:
 			_, _ = fmt.Fprintf(out, "  REMOVED   %s\n", v.Path)
@@ -239,7 +245,23 @@ func writeTextCheck(out io.Writer, violations []integrity.Violation) {
 		}
 	}
 
+	if invalidUTF8 {
+		_, _ = fmt.Fprintln(out, "Correct invalid UTF-8 in paths or link targets before updating the manifest.")
+		return
+	}
 	_, _ = fmt.Fprintln(out, "Run 'pipelock integrity update' after reviewing changes.")
+}
+
+// describeEntry renders one side of a modified violation for text output.
+func describeEntry(hash, symlink string) string {
+	switch {
+	case symlink != "":
+		return "symlink -> " + strconv.Quote(symlink)
+	case len(hash) == 64:
+		return "sha256:" + hash
+	default:
+		return hash
+	}
 }
 
 func integrityUpdateCmd() *cobra.Command {
@@ -254,6 +276,11 @@ func integrityUpdateCmd() *cobra.Command {
 		Short: "Update manifest to reflect current workspace state",
 		Long: `Re-scans the directory and overwrites the existing manifest with current
 file hashes. Use this after reviewing and approving changes detected by 'check'.
+
+Run one writer at a time. Before recording symbolic links for the first time,
+let any older updates finish and keep a trusted copy of the manifest and its
+signature. Older versions refuse to load a version 2 manifest, but an update
+that already loaded version 1 can still overwrite it and drop the link records.
 
 If --exclude flags are provided, they replace the excludes in the existing manifest.
 Otherwise, the existing excludes are preserved.
@@ -283,8 +310,7 @@ Examples:
 				useExcludes = excludes
 			}
 
-			allExcludes := appendManifestExclude(useExcludes, mPath, dir)
-			m, err := integrity.Generate(dir, allExcludes)
+			m, err := integrity.Generate(dir, useExcludes, manifestFiles(mPath, dir)...)
 			if err != nil {
 				return err
 			}
@@ -350,33 +376,26 @@ func resolveManifestPath(explicit, dir string) string {
 	return filepath.Join(dir, integrity.DefaultManifestFile)
 }
 
-// appendManifestExclude adds the manifest's relative path to the excludes list
-// if the manifest resides inside the workspace directory and has a non-default
-// name. The default manifest name is already handled by alwaysExcluded.
-func appendManifestExclude(excludes []string, manifestPath, dir string) []string {
-	rel, err := filepath.Rel(dir, manifestPath)
-	if err != nil || strings.HasPrefix(rel, "..") {
-		return excludes
+// manifestFiles returns exact paths. Treating a custom manifest name as a glob
+// would also exclude unrelated files with the same basename.
+func manifestFiles(manifestPath, dir string) []string {
+	name := filepath.Base(manifestPath)
+	if name == integrity.DefaultManifestFile { // already in alwaysExcluded
+		return nil
+	}
+	// Either directory may be reached through a link. Resolve only the
+	// parent of the manifest, since init hasn't created the file yet.
+	root, rootErr := filepath.EvalSymlinks(dir)
+	parent, parentErr := filepath.EvalSymlinks(filepath.Dir(manifestPath))
+	if rootErr != nil || parentErr != nil {
+		return nil
+	}
+	rel, err := filepath.Rel(root, filepath.Join(parent, name))
+	if err != nil || !filepath.IsLocal(rel) {
+		return nil
 	}
 	rel = filepath.ToSlash(rel)
-	// The default manifest name and its .sig companion are already in alwaysExcluded.
-	if rel == integrity.DefaultManifestFile {
-		return excludes
-	}
-	// For custom manifest paths, exclude both the manifest and its .sig companion.
-	for _, p := range []string{rel, rel + ".sig"} {
-		found := false
-		for _, e := range excludes {
-			if e == p {
-				found = true
-				break
-			}
-		}
-		if !found {
-			excludes = append(excludes, p)
-		}
-	}
-	return excludes
+	return []string{rel, rel + ".sig"}
 }
 
 func pluralFile(n int) string {

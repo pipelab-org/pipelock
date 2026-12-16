@@ -17,6 +17,7 @@ import (
 	"os"
 	"path/filepath"
 	"time"
+	"unicode/utf8"
 
 	"github.com/luckyPipewrench/pipelock/internal/atomicfile"
 	"github.com/luckyPipewrench/pipelock/internal/jsonscan"
@@ -24,8 +25,23 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/signing"
 )
 
-// ManifestVersion is the current manifest schema version.
+// ManifestVersion is the schema version of a manifest without symlink entries.
 const ManifestVersion = 1
+
+// ManifestVersionSymlinks is the schema version of a manifest that records
+// symlink entries. Older check and update commands refuse to load version 2.
+// An update that already loaded version 1 can still overwrite the manifest.
+const ManifestVersionSymlinks = 2
+
+// requiredVersion returns the lowest schema version that can carry m's entries.
+func (m *Manifest) requiredVersion() int {
+	for _, e := range m.Files {
+		if e.isSymlink() {
+			return ManifestVersionSymlinks
+		}
+	}
+	return ManifestVersion
+}
 
 const maxManifestBytes = 32 << 20
 
@@ -41,11 +57,45 @@ type Manifest struct {
 	Excludes []string             `json:"excludes"`
 }
 
-// FileEntry records integrity data for a single file.
+// FileEntry records integrity data for a single file or symbolic link.
+//
+// For a symbolic link, Symlink holds the link target exactly as stored, SHA256
+// hashes a prefix and the target, Size is the target length and Mode is empty.
+// The target field distinguishes links even if a file hashes to the same value.
+// The link is recorded, never followed.
 type FileEntry struct {
-	SHA256 string `json:"sha256"`
-	Size   int64  `json:"size"`
-	Mode   string `json:"mode"`
+	SHA256  string `json:"sha256"`
+	Size    int64  `json:"size"`
+	Mode    string `json:"mode"`
+	Symlink string `json:"symlink,omitempty"`
+}
+
+// symlinkHashPrefix separates a link target's hash from file content hashes.
+const symlinkHashPrefix = "pipelock-integrity-symlink-v1\x00"
+
+// isSymlink reports whether the entry records a symbolic link.
+func (e FileEntry) isSymlink() bool { return e.Symlink != "" }
+
+// HashSymlink records a symbolic link by its target without following it.
+func HashSymlink(path string) (FileEntry, error) {
+	target, err := os.Readlink(filepath.Clean(path))
+	if err != nil {
+		return FileEntry{}, fmt.Errorf("reading symlink: %w", err)
+	}
+	if target == "" {
+		return FileEntry{}, fmt.Errorf("reading symlink: empty target")
+	}
+	if !utf8.ValidString(target) {
+		return FileEntry{}, fmt.Errorf("reading symlink: target is %w", errUnrepresentable)
+	}
+	h := sha256.New()
+	_, _ = io.WriteString(h, symlinkHashPrefix)
+	_, _ = io.WriteString(h, target)
+	return FileEntry{
+		SHA256:  fmt.Sprintf("%x", h.Sum(nil)),
+		Size:    int64(len(target)),
+		Symlink: target,
+	}, nil
 }
 
 // Load reads and parses a manifest from disk.
@@ -82,11 +132,14 @@ func parseManifest(data []byte) (*Manifest, error) {
 		return nil, fmt.Errorf("parsing manifest: %w", err)
 	}
 
-	if m.Version != ManifestVersion {
-		return nil, fmt.Errorf("unsupported manifest version %d (expected %d)", m.Version, ManifestVersion)
+	if m.Version != ManifestVersion && m.Version != ManifestVersionSymlinks {
+		return nil, fmt.Errorf("unsupported manifest version %d (expected %d or %d)", m.Version, ManifestVersion, ManifestVersionSymlinks)
 	}
 	if m.Files == nil {
 		return nil, fmt.Errorf("parsing manifest: missing or null 'files' field")
+	}
+	if m.Version < m.requiredVersion() {
+		return nil, fmt.Errorf("parsing manifest: version %d cannot carry symlink entries", m.Version)
 	}
 
 	return &m, nil
@@ -95,6 +148,9 @@ func parseManifest(data []byte) (*Manifest, error) {
 // Save atomically writes the manifest to disk with restrictive permissions.
 // It writes to a temporary file and renames to prevent corruption on crash.
 func (m *Manifest) Save(path string) error {
+	if v := m.requiredVersion(); m.Version < v {
+		m.Version = v
+	}
 	data, err := json.MarshalIndent(m, "", "  ")
 	if err != nil {
 		return fmt.Errorf("marshaling manifest: %w", err)
@@ -102,6 +158,11 @@ func (m *Manifest) Save(path string) error {
 
 	data = append(data, '\n')
 
+	// An update that starts recording links can exceed the reader's limit.
+	// Preserve the previous baseline instead of writing an unreadable one.
+	if len(data) > maxManifestBytes {
+		return fmt.Errorf("manifest exceeds %d bytes", maxManifestBytes)
+	}
 	return atomicfile.Write(path, data, 0o600)
 }
 
