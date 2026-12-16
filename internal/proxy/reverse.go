@@ -1226,6 +1226,9 @@ func (rp *ReverseProxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request)
 		if len(pathDLP.Matches) == 0 {
 			pathDLP.Clean = true
 		}
+		if pathDLP.Incomplete {
+			egressTracker.recordIncompleteInspection()
+		}
 
 		// Capture observer: record reverse proxy URL DLP verdict for policy replay.
 		{
@@ -1311,6 +1314,9 @@ func (rp *ReverseProxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request)
 					blockInfoFor(blockreason.DLPMatch, scanner.ScannerDLP).WithRequestID(requestID),
 					reason)
 				return
+			}
+			if containsInspectionLimitMatch(pathDLP.Matches) {
+				egressTracker.recordIncompleteInspection()
 			}
 			if err := egressTracker.recordForward(
 				r.Context(), SiteReverseURLPath, reversePatternClass(pathDLP.Matches), firstDLPPatternName(pathDLP.Matches),
@@ -1398,6 +1404,9 @@ func (rp *ReverseProxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request)
 					blockInfoFor(blockreason.DLPMatch, scanner.ScannerDLP).WithRequestID(requestID),
 					reason)
 				return
+			}
+			if containsInspectionLimitMatch(headerResult.DLPMatches) {
+				egressTracker.recordIncompleteInspection()
 			}
 			if err := egressTracker.recordForward(
 				r.Context(), SiteReverseHeader, reversePatternClass(headerResult.DLPMatches), firstDLPPatternName(headerResult.DLPMatches),
@@ -2497,6 +2506,9 @@ func (rp *ReverseProxyHandler) scanRequest(w http.ResponseWriter, r *http.Reques
 
 	if result.Clean {
 		recordBodyRedactionMetrics(rp.metrics, "reverse", "", result.RedactionReport)
+		if result.FileInspectionIncomplete != "" || result.UnscannedEncoding || containsInspectionLimitMatch(result.DLPMatches) {
+			reverseEgressTrackerFromContext(r.Context()).recordIncompleteInspection()
+		}
 		if result.RedactedDLPOnly || (result.RedactionReport != nil && result.RedactionReport.TotalRedactions > 0) {
 			if err := reverseEgressTrackerFromContext(r.Context()).recordForward(
 				r.Context(), SiteReverseBodyPostTransform, egressevidence.PatternConfigured, "body_redaction",
@@ -2695,6 +2707,9 @@ func (rp *ReverseProxyHandler) scanRequest(w http.ResponseWriter, r *http.Reques
 				blockedErr.reason)
 			return true, config.ActionBlock, nil, true, nil
 		}
+	}
+	if result.FileInspectionIncomplete != "" || result.UnscannedEncoding || containsInspectionLimitMatch(result.DLPMatches) {
+		reverseEgressTrackerFromContext(r.Context()).recordIncompleteInspection()
 	}
 	recordIncompleteFileObservation(rp.metrics, rp.logger, actx, action, "", result)
 	r.Body = io.NopCloser(bytes.NewReader(bodyBytes))

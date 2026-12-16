@@ -185,6 +185,7 @@ type egressEvidenceManager struct {
 	writeReportFn         func(string, []byte, os.FileMode) error
 	syncTempFn            func(*os.File) error
 	renameReportFn        func(string, string) error
+	probeSlotWaitFn       func()
 
 	activeRunPtr atomic.Pointer[egresswriter.Run]
 	nextScopeGen atomic.Uint64
@@ -523,10 +524,17 @@ func (m *egressEvidenceManager) probeGenerationHealthyBounded(ctx context.Contex
 	}
 	select {
 	case m.probeSlot <- struct{}{}:
-	case <-timer.C:
-		return false, true
-	case <-ctxDone:
-		return false, true
+	default:
+		if m.probeSlotWaitFn != nil {
+			m.probeSlotWaitFn()
+		}
+		select {
+		case m.probeSlot <- struct{}{}:
+		case <-timer.C:
+			return false, true
+		case <-ctxDone:
+			return false, true
+		}
 	}
 	done := make(chan bool, 1)
 	m.retireWG.Add(1)

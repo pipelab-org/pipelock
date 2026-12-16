@@ -120,7 +120,7 @@ func AuthorizeReverseEgressDecision(
 	}
 	wantDestRef, wantDestRedaction := reverseEgressDestination(context.Background(), sc, upstream)
 	allowRedact := reverseRedactionAllowed(cfg)
-	builtinPermits, operatorPermits, authOnlyRefs := reverseAudiencePermitSets(cfg, upstream.Hostname())
+	builtinPermits, operatorPermits, authOnlyRefs, urlOnlyBuiltinRefs := reverseAudiencePermitSets(cfg, upstream)
 
 	return func(d egressevidence.Decision) bool {
 		if d.ValidateAt(reg) != nil {
@@ -145,8 +145,14 @@ func AuthorizeReverseEgressDecision(
 			}
 			switch d.Authorization.Origin {
 			case egressevidence.PolicyOriginBuiltin:
-				_, ok := builtinPermits[d.Authorization.Ref]
-				return ok
+				if _, ok := builtinPermits[d.Authorization.Ref]; ok {
+					return true
+				}
+				if d.SiteID == SiteReverseURLTarget {
+					_, ok := urlOnlyBuiltinRefs[d.Authorization.Ref]
+					return ok
+				}
+				return false
 			case egressevidence.PolicyOriginOperator:
 				_, ok := operatorPermits[d.Authorization.Ref]
 				return ok
@@ -196,14 +202,19 @@ func reverseRedactionAllowed(cfg *config.Config) bool {
 	return false
 }
 
-func reverseAudiencePermitSets(cfg *config.Config, upstreamHost string) (builtinRefs, operatorRefs, authOnlyRefs map[string]struct{}) {
+func reverseAudiencePermitSets(cfg *config.Config, upstream *url.URL) (builtinRefs, operatorRefs, authOnlyRefs, urlOnlyBuiltinRefs map[string]struct{}) {
 	builtinRefs = make(map[string]struct{})
 	operatorRefs = make(map[string]struct{})
 	authOnlyRefs = make(map[string]struct{})
-	host := strings.ToLower(strings.TrimSpace(upstreamHost))
-	if cfg == nil || host == "" {
-		return builtinRefs, operatorRefs, authOnlyRefs
+	urlOnlyBuiltinRefs = make(map[string]struct{})
+	if cfg == nil || upstream == nil {
+		return builtinRefs, operatorRefs, authOnlyRefs, urlOnlyBuiltinRefs
 	}
+	host := strings.ToLower(strings.TrimSpace(upstream.Hostname()))
+	if host == "" {
+		return builtinRefs, operatorRefs, authOnlyRefs, urlOnlyBuiltinRefs
+	}
+	isHTTPS := strings.EqualFold(upstream.Scheme, "https")
 	patterns := make([]config.DLPPattern, 0, len(cfg.DLP.Patterns)+len(config.CoreDLPPatterns()))
 	patterns = append(patterns, config.CoreDLPPatterns()...)
 	patterns = append(patterns, cfg.DLP.Patterns...)
@@ -211,6 +222,16 @@ func reverseAudiencePermitSets(cfg *config.Config, upstreamHost string) (builtin
 		ref := egressRuleID("audience." + pat.Name)
 		if pat.CredentialAudienceAuthorizationOnly {
 			authOnlyRefs[ref] = struct{}{}
+		}
+		if isHTTPS && pat.CredentialAudienceCarrierMask&config.CredentialAudienceCarrierReleaseGrantSAS != 0 {
+			for _, rule := range []string{
+				scanner.AudienceRuleGitHubAttestationBundleSAS,
+				scanner.AudienceRuleGitHubActionsResultsSAS,
+			} {
+				if scanner.BuiltInQualifiedAudienceHostMatches(rule, host) {
+					urlOnlyBuiltinRefs[egressRuleID("audience."+pat.Name+"."+rule)] = struct{}{}
+				}
+			}
 		}
 		if destination.MatchesDomainList(host, config.BuiltInCredentialAudienceHosts(pat.Name)) {
 			builtinRefs[ref] = struct{}{}
@@ -230,7 +251,7 @@ func reverseAudiencePermitSets(cfg *config.Config, upstreamHost string) (builtin
 			operatorRefs[ref] = struct{}{}
 		}
 	}
-	return builtinRefs, operatorRefs, authOnlyRefs
+	return builtinRefs, operatorRefs, authOnlyRefs, urlOnlyBuiltinRefs
 }
 
 // SetEgressEvidenceRun attaches the atomic pointer to the active signed
@@ -508,7 +529,11 @@ func (t *reverseEgressTracker) recordAudienceAllows(
 			cls = egressevidence.PatternCoreFloor
 		}
 		origin := egressevidence.PolicyOriginOperator
-		if destination.MatchesDomainList(allow.Destination, config.BuiltInCredentialAudienceHosts(allow.PatternName)) {
+		ref := egressRuleID("audience." + allow.PatternName)
+		if allow.QualifiedRule != "" && siteID == SiteReverseURLTarget {
+			origin = egressevidence.PolicyOriginBuiltin
+			ref = egressRuleID("audience." + allow.PatternName + "." + allow.QualifiedRule)
+		} else if destination.MatchesDomainList(allow.Destination, config.BuiltInCredentialAudienceHosts(allow.PatternName)) {
 			origin = egressevidence.PolicyOriginBuiltin
 		}
 		err := t.recordForward(
@@ -516,7 +541,7 @@ func (t *reverseEgressTracker) recordAudienceAllows(
 			egressevidence.FindingAuthorize, egressevidence.ByteFormOriginal,
 			egressevidence.Authorization{
 				Kind:   egressevidence.AuthorizationPermit,
-				Ref:    egressRuleID("audience." + allow.PatternName),
+				Ref:    ref,
 				Origin: origin,
 			},
 		)
@@ -532,6 +557,26 @@ func (t *reverseEgressTracker) setActiveSite(siteID egressevidence.SiteID) {
 		return
 	}
 	t.activeSite = siteID
+}
+
+// recordIncompleteInspection interrupts the active egress run when the reverse
+// proxy knowingly forwards a partially inspected request under warn/allow
+// policy so the scoped report closes as unverified rather than
+// checked_no_findings.
+func (t *reverseEgressTracker) recordIncompleteInspection() {
+	if t == nil || t.run == nil {
+		return
+	}
+	t.run.Interrupt()
+}
+
+func containsInspectionLimitMatch(matches []scanner.TextDLPMatch) bool {
+	for _, m := range matches {
+		if m.IsInspectionLimit() {
+			return true
+		}
+	}
+	return false
 }
 
 func (t *reverseEgressTracker) recordActiveAudienceAllows(ctx context.Context, allows []scanner.CredentialAudienceAllow) error {

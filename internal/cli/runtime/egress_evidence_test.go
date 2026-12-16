@@ -917,7 +917,15 @@ func TestServerEgressEvidenceBoundedCloseTimeout(t *testing.T) {
 		}
 
 		// Start a periodic probe that holds m.probeSlot briefly, then overlap
-		// Rotate's final health probe on the same slot.
+		// Rotate's final health probe on the same slot and wait until Rotate
+		// actually encounters the occupied slot before releasing the first.
+		slotContended := make(chan struct{}, 1)
+		m.probeSlotWaitFn = func() {
+			select {
+			case slotContended <- struct{}{}:
+			default:
+			}
+		}
 		obsDone := make(chan struct{})
 		go func() {
 			defer close(obsDone)
@@ -931,6 +939,12 @@ func TestServerEgressEvidenceBoundedCloseTimeout(t *testing.T) {
 
 		rotDone := make(chan error, 1)
 		go func() { rotDone <- m.Rotate(cfg, sc) }()
+		select {
+		case <-slotContended:
+		case <-time.After(testwait.Deadline(5 * time.Second)):
+			unlockFirst()
+			t.Fatal("second health probe did not encounter occupied probeSlot")
+		}
 		// Let the first probe complete well within m.probeTimeout.
 		unlockFirst()
 
