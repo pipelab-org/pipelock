@@ -1012,7 +1012,13 @@ func scanRequestBody(ctx context.Context, req BodyScanRequest) (_ []byte, final 
 	var observed httpEgressObservation
 	ctx = observed.withContext(ctx)
 	var audienceAllows []scanner.CredentialAudienceAllow
+	dlpFinished := false
 	defer func() {
+		// Early returns can skip the final DLP context check. A cancellation
+		// during later processing cannot undo a completed DLP inspection.
+		if !dlpFinished && ctx.Err() != nil {
+			observed.incomplete = true
+		}
 		observed.found = observed.found || len(audienceAllows) > 0
 		final.observed = observed
 		final.CredentialAudienceMismatches = scanner.TextDLPCredentialAudienceMismatches(final.DLPMatches, req.suppressTarget(), req.audienceSurface())
@@ -1191,7 +1197,6 @@ func scanRequestBody(ctx context.Context, req BodyScanRequest) (_ []byte, final 
 				preRedactionDLP = append(preRedactionDLP, scanBodyTextViewsForDLPWithAudience(ctx, req.Scanner, view, req.suppressTarget(), req.Suppress, disabled, allowEmbeddedSigV4, onDropped, audienceSurface, nil)...)
 			}
 			preRedactionDLP = append(preRedactionDLP, scanProviderOpaqueTextsForDLPWithAudience(ctx, req.Scanner, extracted.ProviderOpaqueTexts, req.suppressTarget(), req.Suppress, disabled, allowEmbeddedSigV4, onDropped, audienceSurface, nil)...)
-			observed.incomplete = observed.incomplete || ctx.Err() != nil
 		}
 	}
 
@@ -1361,6 +1366,7 @@ func scanRequestBody(ctx context.Context, req BodyScanRequest) (_ []byte, final 
 	if err := ctx.Err(); err != nil {
 		return stopIncompleteBodyScan(result, err.Error())
 	}
+	dlpFinished = true
 	if dnsInspection.Parsed {
 		entropyTexts = dnsInspection.EntropyTexts
 	}

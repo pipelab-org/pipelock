@@ -303,9 +303,11 @@ func TestMCPEgressSplitLimit(t *testing.T) {
 			t.Fatal(err)
 		}
 		msg := fmt.Appendf(nil, `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"example","arguments":%s}}`, data)
-		v := ScanRequest(t.Context(), msg, sc, config.ActionBlock, config.ActionBlock)
-		if v.Action != config.ActionBlock || len(v.Matches) != 1 || v.Matches[0].PatternName != uninspectableSplitSecretFieldsReason || mcpInputObservation(v, true) != tc.want {
-			t.Fatalf("action=%s matches=%d observation=%v want=%v", v.Action, len(v.Matches), mcpInputObservation(v, true), tc.want)
+		for _, input := range [][]byte{msg, fmt.Appendf(nil, `[%s,{"jsonrpc":"2.0","method":"ping","id":2}]`, msg)} {
+			v := ScanRequest(t.Context(), input, sc, config.ActionBlock, config.ActionBlock)
+			if v.Action != config.ActionBlock || len(v.Matches) != 1 || v.Matches[0].PatternName != uninspectableSplitSecretFieldsReason || mcpInputObservation(v, true) != tc.want {
+				t.Fatalf("action=%s matches=%d observation=%v want=%v", v.Action, len(v.Matches), mcpInputObservation(v, true), tc.want)
+			}
 		}
 	}
 }

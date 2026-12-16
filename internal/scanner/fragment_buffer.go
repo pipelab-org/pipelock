@@ -277,6 +277,12 @@ func (fb *FragmentBuffer) AppendOwnedInGroup(owner identitykey.CEEIdentity, grou
 	return fb.appendLocked(owner.Key(), group.Key(), streamKey.Key(), payload)
 }
 
+// finishScan also covers appends with no retained groups to scan.
+func (r FragmentAppendResult) finishScan(ctx context.Context) FragmentAppendResult {
+	r.Incomplete = r.Incomplete || ctx.Err() != nil
+	return r
+}
+
 // AppendAndScanOwnedInGroup captures the completed stream before retention
 // eviction, then scans that immutable snapshot after releasing the ledger lock.
 // A completing request must not evict the bytes needed to inspect itself. The
@@ -292,7 +298,7 @@ func (fb *FragmentBuffer) AppendAndScanOwnedInGroup(ctx context.Context, owner i
 	result := fb.appendWithSnapshotLocked(owner.Key(), group.Key(), streamKey.Key(), FragmentPiece{Data: payload}, nil, &snapshot)
 	fb.mu.Unlock()
 	matches := fb.scanBatchObserved(ctx, sc, snapshot, fragmentStreamKindData+streamKey.Key(), &result)
-	return result, matches
+	return result.finishScan(ctx), matches
 }
 
 // FragmentPiece is one leaf inside a stream. Continuity is the identity that
@@ -371,7 +377,7 @@ func (fb *FragmentBuffer) AppendAndScanOwnedBatch(ctx context.Context, owner ide
 	for i, item := range appends {
 		matches[i] = fb.scanBatchObserved(ctx, sc, snapshots[i], fragmentStreamKindData+item.Stream.Key(), &result)
 	}
-	return result, matches
+	return result.finishScan(ctx), matches
 }
 
 // appendLocked performs the buffer append. Must be called with fb.mu held and
@@ -728,7 +734,7 @@ func (fb *FragmentBuffer) AppendAndScanPathSegmentsOwned(ctx context.Context, ow
 	for i, fragments := range snapshots {
 		matches = append(matches, fb.scanBatchObserved(ctx, sc, fragments, snapshotKeys[i], &result)...)
 	}
-	return result, matches
+	return result.finishScan(ctx), matches
 }
 
 func (fb *FragmentBuffer) appendPathSegmentsWithSnapshot(owner identitykey.CEEIdentity, streamKey identitykey.CEEStream, segments [][]byte, snapshots *[][]fragment, snapshotKeys *[]string) FragmentAppendResult {
@@ -1886,9 +1892,6 @@ func (fb *FragmentBuffer) scanBatchObserved(ctx context.Context, sc *Scanner, fr
 	view := fragmentScanView{memo: &fb.cleanMemo, stream: stream, result: result}
 	for _, group := range fragmentContinuityGroups(fragments) {
 		matches = append(matches, view.scanContinuity(ctx, sc, group)...)
-		if result != nil && ctx.Err() != nil {
-			result.Incomplete = true
-		}
 	}
 	return matches
 }

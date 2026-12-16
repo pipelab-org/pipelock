@@ -851,9 +851,9 @@ func scanRequestBatch(ctx context.Context, line []byte, sc *scanner.Scanner, act
 				batchAction = config.ActionBlock
 			}
 		}
+		partialDLP = partialDLP || v.partialDLP
 		if v.Error != "" {
 			hasError = true
-			partialDLP = partialDLP || v.partialDLP
 			if firstError == "" {
 				firstError = v.Error
 			}

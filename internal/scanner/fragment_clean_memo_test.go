@@ -318,3 +318,33 @@ func TestFragmentAttributionObservation(t *testing.T) {
 		}
 	}
 }
+
+func TestFragmentCanceledFirstAppend(t *testing.T) {
+	cfg := config.Defaults()
+	cfg.DLP.ScanEnv = false
+	sc := MustNew(cfg)
+	t.Cleanup(sc.Close)
+	owner := testCEEIdentity("sample-owner")
+	stream := owner.Stream("sample-stream")
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	for _, mode := range []string{"path", "group", "batch"} {
+		t.Run(mode, func(t *testing.T) {
+			fb := NewFragmentBuffer(65536, 10, 300)
+			t.Cleanup(fb.Close)
+			var result FragmentAppendResult
+			piece := []byte("sample")
+			switch mode {
+			case "path":
+				result, _ = fb.AppendAndScanPathSegmentsOwned(ctx, owner, stream, [][]byte{piece}, sc)
+			case "group":
+				result, _ = fb.AppendAndScanOwnedInGroup(ctx, owner, stream, stream, piece, sc)
+			case "batch":
+				result, _ = fb.AppendAndScanOwnedBatch(ctx, owner, []FragmentAppend{{Group: stream, Stream: stream, Payload: piece}}, sc)
+			}
+			if !result.Incomplete || result.Refused() || result.JoinedFinding || result.Informational {
+				t.Fatalf("canceled observation: %+v", result)
+			}
+		})
+	}
+}

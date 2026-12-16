@@ -532,9 +532,10 @@ while the check is pending, then includes the result. An incomplete result
 keeps the run unverified until restart.
 
 A configuration handoff sets `interrupted` for every minute it touches and
-for the rest of the run. After a successful reload, use `previous_minute`
-to read the first full minute under the new configuration once it closes.
-Each later minute reports independently, even while the run remains unverified.
+for the rest of the run. Each later minute reports independently, even while
+the run remains unverified. A minute groups checks by start time. Existing
+connections can keep using an earlier configuration, so a completed minute
+cannot confirm that every check used the latest configuration.
 
 This local summary describes checks registered with the collector. It cannot
 establish that every required site ran, that a receipt was saved, or that

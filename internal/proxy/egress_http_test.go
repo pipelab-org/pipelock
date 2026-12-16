@@ -154,13 +154,22 @@ func TestEgressHTTPBodyPolicyScope(t *testing.T) {
 func TestEgressHTTPPreRedactionCancellation(t *testing.T) {
 	sc := scanner.MustNew(testScannerConfig())
 	t.Cleanup(sc.Close)
-	ctx, cancel := context.WithCancel(t.Context())
-	cancel()
-	_, result := scanRequestBody(ctx, BodyScanRequest{
-		Body: strings.NewReader("{}"), ContentType: contentTypeJSON, MaxBytes: 256,
-		Scanner: sc, RedactMatcher: redact.NewDefaultMatcher(),
-	})
-	if !result.Clean || egressBodyResult(result) != metrics.EgressUnverified {
-		t.Fatalf("clean=%v observation=%v", result.Clean, egressBodyResult(result))
+	for _, matcher := range []*redact.Matcher{nil, redact.NewDefaultMatcher()} {
+		for _, canceled := range []bool{false, true} {
+			ctx, cancel := context.WithCancel(t.Context())
+			want := metrics.EgressClean
+			if canceled {
+				cancel()
+				want = metrics.EgressUnverified
+			}
+			_, result := scanRequestBody(ctx, BodyScanRequest{
+				Body: strings.NewReader("{}"), ContentType: contentTypeJSON, MaxBytes: 256,
+				Scanner: sc, RedactMatcher: matcher,
+			})
+			cancel()
+			if !result.Clean || egressBodyResult(result) != want {
+				t.Errorf("redaction=%v canceled=%v clean=%v observation=%v want=%v", matcher != nil, canceled, result.Clean, egressBodyResult(result), want)
+			}
+		}
 	}
 }
