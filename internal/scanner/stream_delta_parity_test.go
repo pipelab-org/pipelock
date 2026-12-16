@@ -810,6 +810,41 @@ func TestRollingResponse_StreamDeltaParityAndEdgeFallbacks(t *testing.T) {
 	}
 }
 
+func TestDLPDelta_FullDecodeIsolation(t *testing.T) {
+	cfg := config.Defaults()
+	cfg.Internal = nil
+	cfg.DLP.ScanEnv = false
+	sc := MustNew(cfg)
+	t.Cleanup(sc.Close)
+	ctx, next, release := WithStreamSharedDecodes(t.Context())
+	defer release()
+	shared := sharedDecodesFrom(ctx)
+	next()
+	parent := strings.Repeat("ordinary prose, with spaces. ", 40)
+	child := parent + "more prose. "
+	memo := textDecodingMemo(shared, false, &assembledAllowance{}, true)
+	defer memo.releaseTextDecodingMemo()
+	memo.scanCtx = ctx
+	memo.reassemblyPlan = sc.reassemblyPlan
+	full := textDLPOptions{scanSecretLeak: true, fullDecode: true}
+	ordinary := textDLPOptions{scanSecretLeak: true}
+	record := func(opts textDLPOptions) {
+		sc.recordDLPDeltaParent(ctx, parent, parent, parent, parent, parent, opts, memo)
+	}
+	record(full)
+	if len(shared.dlpDelta) != 0 {
+		t.Fatal("full decode seeded a delta parent")
+	}
+	record(ordinary)
+	next()
+	if _, ok := sc.tryDLPDeltaClean(ctx, child, full, memo); ok {
+		t.Fatal("full decode reused an ordinary delta parent")
+	}
+	if result, ok := sc.tryDLPDeltaClean(ctx, child, ordinary, memo); !ok || !result.Clean {
+		t.Fatal("ordinary scan must reuse the clean parent for this fixture")
+	}
+}
+
 func TestAssembledLayerWithLane_ZeroCueAndZeroAdmitEdgeParity(t *testing.T) {
 	cfg := config.Defaults()
 	cfg.Internal = nil
@@ -847,6 +882,17 @@ func TestAssembledLayerWithLane_ZeroCueAndZeroAdmitEdgeParity(t *testing.T) {
 		return assembledLayer(plan, text, b, skip)
 	}
 
+	requireSeed := func(l *physDecodedLane, start, end int) {
+		t.Helper()
+		for _, e := range l.zeroCue {
+			if e.plan == plan && e.gen == l.gen && e.prevBase == start && e.prevEnd == end &&
+				e.patternSet == uint8(textDLPAllPatterns) && e.zeroMask != 0 {
+				return
+			}
+		}
+		t.Fatal("missing zero-cue proof for clean window")
+	}
+
 	// 1. Cold scan populates lane.zeroCue.
 	w1Start, w1End := 0, 1024
 	w1 := fullWithSecret[w1Start:w1End]
@@ -855,9 +901,7 @@ func TestAssembledLayerWithLane_ZeroCueAndZeroAdmitEdgeParity(t *testing.T) {
 	if len(got1.findings) != len(want1.findings) || len(got1.findings) != 0 {
 		t.Fatalf("w1 mismatch: got=%d want=%d", len(got1.findings), len(want1.findings))
 	}
-	if len(lane.zeroCue) == 0 {
-		t.Fatal("expected lane.zeroCue entry to be recorded on clean window")
-	}
+	requireSeed(lane, w1Start, w1End)
 
 	// 2. Contained sub-window (zcContained fast path).
 	w2Start, w2End := 64, 960
@@ -883,9 +927,7 @@ func TestAssembledLayerWithLane_ZeroCueAndZeroAdmitEdgeParity(t *testing.T) {
 	lane2 := &physDecodedLane{gen: 7}
 	memoSeed := &decodingMemo{reassemblyPlan: plan, scanCtx: t.Context()}
 	_ = assembledLayerWithLane(plan, w1, &assembledBudget{memo: memoSeed, patterns: textDLPAllPatterns}, 0, lane2, 0, 1024, 7)
-	if len(lane2.zeroCue) == 0 {
-		t.Fatal("expected lane2.zeroCue entry")
-	}
+	requireSeed(lane2, w1Start, w1End)
 	// Clear zeroMask while keeping zeroAdmitMask to exercise checkEdgeNoAdmit
 	// for both front-dropped (requireSync=true) and right-extended edges.
 	for i := range lane2.zeroCue {
@@ -913,11 +955,14 @@ func TestAssembledLayerWithLane_ZeroCueAndZeroAdmitEdgeParity(t *testing.T) {
 	laneSecret := &physDecodedLane{gen: 2}
 	preStart := secretStart - 100
 	_ = assembledLayerWithLane(plan, fullBuf[preStart:], &assembledBudget{memo: &decodingMemo{reassemblyPlan: plan, scanCtx: t.Context()}, patterns: textDLPAllPatterns}, 0, laneSecret, preStart, len(fullBuf), 2)
+	requireSeed(laneSecret, preStart, len(fullBuf))
+	seed := laneSecret.zeroCue
 	gotSecretZC := assembledLayerWithLane(plan, secretWin, &assembledBudget{memo: &decodingMemo{reassemblyPlan: plan, scanCtx: t.Context()}, patterns: textDLPAllPatterns}, 0, laneSecret, secretStart, secretEnd, 2)
 	if len(gotSecretZC.findings) != len(wantSecret.findings) {
 		t.Fatalf("zcOverlap missed edge credential: got=%d want=%d", len(gotSecretZC.findings), len(wantSecret.findings))
 	}
 	// Same test under zeroAdmitMask-only (checkEdgeNoAdmit must return clean=false).
+	laneSecret.zeroCue = seed
 	for i := range laneSecret.zeroCue {
 		laneSecret.zeroCue[i].zeroAdmitMask = laneSecret.zeroCue[i].zeroMask | laneSecret.zeroCue[i].zeroAdmitMask
 		laneSecret.zeroCue[i].zeroMask = 0
@@ -928,9 +973,13 @@ func TestAssembledLayerWithLane_ZeroCueAndZeroAdmitEdgeParity(t *testing.T) {
 	}
 
 	// 6. Stale lane generation disables zero-cue reuse without losing detection.
-	gotStale := assembledLayerWithLane(plan, secretWin, &assembledBudget{memo: &decodingMemo{reassemblyPlan: plan, scanCtx: t.Context()}, patterns: textDLPAllPatterns}, 0, laneSecret, secretStart, secretEnd, 999)
-	if len(gotStale.findings) != len(wantSecret.findings) {
-		t.Fatalf("stale generation mismatch: got=%d want=%d", len(gotStale.findings), len(wantSecret.findings))
+	// Reuse the same coordinates with different bytes from a new generation.
+	staleText := fullBuf[preStart:len(fullBuf)-len(secretB64)-2] + " " + secretB64 + " "
+	wantStale := runCold(staleText, 0)
+	laneSecret.zeroCue = seed
+	gotStale := assembledLayerWithLane(plan, staleText, &assembledBudget{memo: &decodingMemo{reassemblyPlan: plan, scanCtx: t.Context()}, patterns: textDLPAllPatterns}, 0, laneSecret, preStart, len(fullBuf), 999)
+	if len(wantStale.findings) == 0 || len(gotStale.findings) != len(wantStale.findings) {
+		t.Fatalf("stale generation mismatch: got=%d want=%d", len(gotStale.findings), len(wantStale.findings))
 	}
 
 	// 7. Canceled context on a zcContained hit must report stopped=true.
@@ -939,6 +988,7 @@ func TestAssembledLayerWithLane_ZeroCueAndZeroAdmitEdgeParity(t *testing.T) {
 	bigBenign := strings.Repeat(baseUnit, 220) // > responseBodyContextCheckBytes
 	laneCancel := &physDecodedLane{gen: 3}
 	_ = assembledLayerWithLane(plan, bigBenign, &assembledBudget{memo: &decodingMemo{reassemblyPlan: plan, scanCtx: t.Context()}, patterns: textDLPAllPatterns}, 0, laneCancel, 0, len(bigBenign), 3)
+	requireSeed(laneCancel, 0, len(bigBenign))
 	gotCanceled := assembledLayerWithLane(plan, bigBenign[64:len(bigBenign)-64], &assembledBudget{memo: &decodingMemo{reassemblyPlan: plan, scanCtx: canceledCtx}, patterns: textDLPAllPatterns}, 0, laneCancel, 64, len(bigBenign)-64, 3)
 	if !gotCanceled.stopped {
 		t.Fatal("expected canceled context on zcContained fast path to report stopped=true")
