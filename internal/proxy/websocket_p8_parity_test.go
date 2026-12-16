@@ -135,9 +135,16 @@ func TestWebSocketUpstreamCrossMessage_FieldRollingParity(t *testing.T) {
 
 	rollingState := newUpstreamCrossMessage(config.DefaultWebSocketCrossMessageFieldLimit)
 	canonState := newUpstreamCrossMessage(config.DefaultWebSocketCrossMessageFieldLimit)
+	var sawPopulatedFieldScan bool
 	for i, raw := range frames {
 		msg := []byte(raw)
 		optBlocked := rollingState.enforce(t.Context(), newRelay(), log, msg)
+		if rollingState.fieldScan.RetainedBytes() > scanner.DefaultRollingResponseMapMaxBytes {
+			t.Fatalf("frame %d: fieldScan retained %d bytes > limit %d", i, rollingState.fieldScan.RetainedBytes(), scanner.DefaultRollingResponseMapMaxBytes)
+		}
+		if !optBlocked && rollingState.fieldScan.Len() > 0 {
+			sawPopulatedFieldScan = true
+		}
 
 		// Canonical comparison without rolling response cache.
 		frame := canonState.fields.ParseFrame(msg)
@@ -166,11 +173,8 @@ func TestWebSocketUpstreamCrossMessage_FieldRollingParity(t *testing.T) {
 			canonState.fields.Advance(frame, false)
 		}
 	}
-	if rollingState.fieldScan.Len() == 0 {
-		t.Fatal("expected upstream fieldScan rolling cache to be populated")
-	}
-	if rollingState.fieldScan.RetainedBytes() > scanner.DefaultRollingResponseMapMaxBytes {
-		t.Fatalf("fieldScan retained %d bytes > limit %d", rollingState.fieldScan.RetainedBytes(), scanner.DefaultRollingResponseMapMaxBytes)
+	if !sawPopulatedFieldScan {
+		t.Fatal("expected upstream fieldScan rolling cache to be populated during benign frames")
 	}
 }
 
