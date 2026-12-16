@@ -17,6 +17,7 @@ import (
 	"os"
 	"path/filepath"
 	"time"
+	"unicode/utf8"
 
 	"github.com/luckyPipewrench/pipelock/internal/atomicfile"
 	"github.com/luckyPipewrench/pipelock/internal/jsonscan"
@@ -44,8 +45,8 @@ type Manifest struct {
 // FileEntry records integrity data for a single file or symbolic link.
 //
 // For a symbolic link, Symlink holds the link target exactly as stored, SHA256
-// hashes that target under a domain-separation prefix so it can never equal a
-// regular file's content hash, Size is the target length and Mode is empty.
+// hashes a prefix and the target, Size is the target length and Mode is empty.
+// The target field distinguishes links even if a file hashes to the same value.
 // The link is recorded, never followed.
 type FileEntry struct {
 	SHA256  string `json:"sha256"`
@@ -68,6 +69,9 @@ func HashSymlink(path string) (FileEntry, error) {
 	}
 	if target == "" {
 		return FileEntry{}, fmt.Errorf("reading symlink: empty target")
+	}
+	if !utf8.ValidString(target) {
+		return FileEntry{}, fmt.Errorf("reading symlink: target is not valid UTF-8")
 	}
 	h := sha256.New()
 	_, _ = io.WriteString(h, symlinkHashPrefix)
@@ -133,6 +137,11 @@ func (m *Manifest) Save(path string) error {
 
 	data = append(data, '\n')
 
+	// An update that starts recording links can exceed the reader's limit.
+	// Preserve the previous baseline instead of writing an unreadable one.
+	if len(data) > maxManifestBytes {
+		return fmt.Errorf("manifest exceeds %d bytes", maxManifestBytes)
+	}
 	return atomicfile.Write(path, data, 0o600)
 }
 

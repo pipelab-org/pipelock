@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+	"unicode/utf8"
 )
 
 // ViolationType describes what integrity violation was found.
@@ -60,31 +61,33 @@ func Generate(dir string, excludes []string) (*Manifest, error) {
 		relPath = filepath.ToSlash(relPath)
 
 		if relPath == "." {
-			return nil
-		}
-
-		// Record symlinks by target without following them, so an added or
-		// retargeted link is a violation rather than invisible to Check.
-		if d.Type()&fs.ModeSymlink != 0 {
-			if isExcluded(relPath, excludes) {
-				return nil
-			}
-			entry, err := HashSymlink(path)
-			if err != nil {
-				return fmt.Errorf("reading %s: %w", relPath, err)
-			}
-			m.Files[relPath] = entry
-			return nil
-		}
-
-		if d.IsDir() {
-			if isExcluded(relPath, excludes) {
-				return fs.SkipDir
+			// WalkDir visits a symlink root once and never descends into it.
+			if !d.IsDir() {
+				return fmt.Errorf("workspace root %q must be a directory. Use the directory itself instead of a symlink", path)
 			}
 			return nil
 		}
 
 		if isExcluded(relPath, excludes) {
+			if d.IsDir() {
+				return fs.SkipDir
+			}
+			return nil
+		}
+		if d.IsDir() {
+			return nil
+		}
+
+		// JSON would replace invalid bytes and could merge distinct keys.
+		if !utf8.ValidString(relPath) {
+			return fmt.Errorf("workspace path %q is not valid UTF-8", relPath)
+		}
+		if d.Type()&fs.ModeSymlink != 0 {
+			entry, err := HashSymlink(path)
+			if err != nil {
+				return fmt.Errorf("reading %s: %w", relPath, err)
+			}
+			m.Files[relPath] = entry
 			return nil
 		}
 
@@ -126,7 +129,7 @@ func Check(dir string, manifest *Manifest) ([]Violation, error) {
 		}
 
 		// A file replaced by a link, or a link by a file, is modified even in
-		// the unlikely case the recorded hashes agree.
+		// the case where the file contains the exact prefixed target bytes.
 		if actual.SHA256 != expected.SHA256 || actual.isSymlink() != expected.isSymlink() || actual.Symlink != expected.Symlink {
 			violations = append(violations, Violation{
 				Path:     path,

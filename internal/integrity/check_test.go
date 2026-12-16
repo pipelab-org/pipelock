@@ -1310,3 +1310,69 @@ func TestHashSymlink_Errors(t *testing.T) {
 		t.Error("expected error for a missing path")
 	}
 }
+
+func TestGenerate_RejectsSymlinkRoot(t *testing.T) {
+	dir := t.TempDir()
+	writeFile(t, dir, "tracked", "data")
+	link := filepath.Join(t.TempDir(), "workspace")
+	if err := os.Symlink(dir, link); err != nil {
+		t.Skipf("directory symlink unavailable: %v", err)
+	}
+	if _, err := Generate(link, nil); err == nil || !strings.Contains(err.Error(), "workspace root") {
+		t.Fatalf("Generate should reject a symlink root, got %v", err)
+	}
+	if _, err := Check(link, &Manifest{Files: map[string]FileEntry{}}); err == nil {
+		t.Fatal("check accepted an empty baseline without walking the workspace")
+	}
+}
+
+func TestGenerate_UnrepresentableLink(t *testing.T) {
+	for _, tc := range []struct{ name, target string }{
+		{"link", "target\xff"},
+		{"link\xff", "target"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			path := filepath.Join(dir, tc.name)
+			if err := os.Symlink(tc.target, path); err != nil {
+				t.Skipf("cannot create link: %v", err)
+			}
+			entries, err := os.ReadDir(dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			target, err := os.Readlink(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if entries[0].Name() != tc.name || target != tc.target {
+				t.Skip("filesystem did not preserve the original bytes")
+			}
+			if _, err := Generate(dir, nil); err == nil || !strings.Contains(err.Error(), "UTF-8") {
+				t.Fatalf("Generate should reject lossy JSON, got %v", err)
+			}
+			if m, err := Generate(dir, []string{"link*"}); err != nil || len(m.Files) != 0 {
+				t.Fatalf("excluded link: manifest %v, error %v", m, err)
+			}
+		})
+	}
+}
+
+func TestCheck_SameHashDifferentKind(t *testing.T) {
+	dir := t.TempDir()
+	writeFile(t, dir, "item", "pipelock-integrity-symlink-v1\x00dest")
+	m, err := Generate(dir, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(filepath.Join(dir, "item")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("dest", filepath.Join(dir, "item")); err != nil {
+		t.Skipf("cannot create link: %v", err)
+	}
+	v, err := Check(dir, m)
+	if err != nil || len(v) != 1 || v[0].Type != ViolationModified || v[0].Actual != v[0].Expected {
+		t.Fatalf("expected a kind change with equal hashes, got %v, %v", v, err)
+	}
+}

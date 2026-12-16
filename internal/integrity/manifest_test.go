@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -427,5 +428,25 @@ func TestLoad_NilFiles(t *testing.T) {
 	_, err := Load(path)
 	if err == nil {
 		t.Error("expected error for manifest with null files")
+	}
+}
+
+func TestSave_OversizedLinkManifestPreservesBaseline(t *testing.T) {
+	path := filepath.Join(t.TempDir(), DefaultManifestFile)
+	m := &Manifest{Version: ManifestVersion, Files: map[string]FileEntry{}}
+	if err := m.Save(path); err != nil {
+		t.Fatal(err)
+	}
+
+	// The limit applies to the encoded manifest, including JSON escapes.
+	target := strings.Repeat("&", 2048)
+	for i := 0; i*len(target)*len(`\u0026`) < maxManifestBytes; i++ {
+		m.Files[strconv.Itoa(i)] = FileEntry{Symlink: target}
+	}
+	if err := m.Save(path); err == nil || !strings.Contains(err.Error(), "exceeds") {
+		t.Fatalf("expected a size error, got %v", err)
+	}
+	if saved, err := Load(path); err != nil || len(saved.Files) != 0 {
+		t.Fatalf("original baseline was lost: %v", err)
 	}
 }
