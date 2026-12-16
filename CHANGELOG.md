@@ -43,7 +43,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- `pipelock integrity check` reports added, removed and retargeted symbolic links and swaps between files and links. The walk records each link's target without reading the destination. Use a directory as the workspace root. The walk rejects a symlink root and paths or link targets it can't store as UTF-8. With an older manifest, existing links appear as added until you review them and run `pipelock integrity update`. Use `--sign` again for signed manifests. Older binaries read new manifests but report recorded links as removed.
 - Fixed false-positive path entropy blocks for ordinary URL addressing syntax, including Microsoft Graph uploads. ([#2340](https://github.com/pipelab-org/pipelock/pull/2340))
 - Google OAuth access tokens in Bearer Authorization headers no longer trigger DLP findings on the compiled Google coding-client API, telemetry, and user-info routes; other destinations and query/body copies remain scanned.
 
