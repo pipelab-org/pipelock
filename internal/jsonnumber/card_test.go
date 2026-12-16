@@ -187,3 +187,38 @@ func TestScalarIntegerCardRuns(t *testing.T) {
 		}
 	}
 }
+
+func TestBoundaryCardRunsWithSpans_PreservesRepeatedOccurrences(t *testing.T) {
+	p1, p2, p3, p4 := "4111", "1111", "1111", "1111"
+	cardDigits := p1 + p2 + p3 + p4
+	// Repeated WINDOW card value separated by benign tokens, plus a malformed ",\x1fx," separator.
+	chunk := "note " + p1 + ",\x1fs," + p2 + ",\x1fs," + p3 + ",\x1fs," + p4 + " tail"
+	view := "a,\x1fx,b,\x1f," + chunk + ",\x1f,mid0,\x1f,mid1,\x1f," + chunk + ",\x1f,end"
+
+	runs, spans := BoundaryCardRunsWithSpans(view)
+	if len(runs) != len(spans) {
+		t.Fatalf("len(runs)=%d != len(spans)=%d", len(runs), len(spans))
+	}
+	var matchingSpans [][2]int
+	for i, r := range runs {
+		if r.Digits == cardDigits {
+			matchingSpans = append(matchingSpans, spans[i])
+		}
+	}
+	if len(matchingSpans) < 2 {
+		t.Fatalf("expected >= 2 distinct spans for repeated card, got %v (runs=%+v)", matchingSpans, runs)
+	}
+	if matchingSpans[0][1] >= matchingSpans[len(matchingSpans)-1][0] {
+		t.Fatalf("expected non-overlapping distinct occurrence spans, got %v", matchingSpans)
+	}
+	for _, sp := range matchingSpans {
+		if sp[0] < 0 || sp[1] > len(view) || sp[0] >= sp[1] {
+			t.Fatalf("invalid span %v for view len %d", sp, len(view))
+		}
+	}
+	// Cold BoundaryCardRuns still deduplicates by CardRun value.
+	cold := BoundaryCardRuns(view)
+	if len(cold) != 1 || cold[0].Digits != cardDigits {
+		t.Fatalf("cold BoundaryCardRuns=%+v, want 1 deduplicated run for %s", cold, cardDigits)
+	}
+}

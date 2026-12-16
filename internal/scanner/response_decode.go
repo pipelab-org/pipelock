@@ -5,6 +5,19 @@ package scanner
 
 import "github.com/luckyPipewrench/pipelock/internal/normalize"
 
+func (m *responseMatchMemo) decodeEvent() *ResponseEvent {
+	if m == nil || m.outboundMatch != nil {
+		return nil
+	}
+	return m.event
+}
+
+func (s *Scanner) decodeEventPass(content string, suppress coreResponseSuppressor, recoverQP, core bool, memo *responseMatchMemo) responseMatchSet {
+	d := newResponseDecodeMemo(s, core, suppress)
+	d.event = memo.decodeEvent()
+	return markFragmentBoundaries(d.recursiveMode(content, 0, recoverQP), content)
+}
+
 // responseDecodeMemo belongs to one decoded matching pass. It preserves the
 // depth-first traversal and its source projections, but shares codec results
 // and proven empty subtrees reached through multiple codecs or source runs.
@@ -12,6 +25,7 @@ import "github.com/luckyPipewrench/pipelock/internal/normalize"
 // must still be produced in the original order. All keys compare exact bytes.
 // It does not own or change the text-DLP inspection budgets.
 type responseDecodeMemo struct {
+	event           *ResponseEvent
 	scanner         *Scanner
 	core            bool
 	suppress        coreResponseSuppressor
@@ -55,9 +69,9 @@ func (m *responseDecodeMemo) normalized(content, label string) responseMatchSet 
 	before := m.evidence
 	var set responseMatchSet
 	if m.core {
-		set = m.scanner.matchDecodedCoreNormalized(content, label, m.suppress)
+		set = m.scanner.matchDecodedCoreNormalized(content, label, m.suppress, m.event.decoded(m.scanner, content))
 	} else {
-		set = m.scanner.matchDecodedNormalized(content, label, m.suppress)
+		set = m.scanner.matchDecodedNormalizedMemo(content, label, m.suppress, m.event.decoded(m.scanner, content))
 	}
 	if len(set.matches) == 0 && before == m.evidence {
 		m.emptyNormalized[content] = struct{}{}

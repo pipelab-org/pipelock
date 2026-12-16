@@ -4,6 +4,7 @@
 package normalize
 
 import (
+	"strings"
 	"sync"
 	"unicode"
 	"unicode/utf8"
@@ -15,6 +16,17 @@ import (
 // scalar is below it, which covers most scalars that decoding random bytes
 // (hex, base64 and base32 views of signatures, keys and nonces) produces.
 const inertRuneLimit = 0x800
+
+// This range includes the kana and unified ideographs found in long Japanese
+// streams. It uses a bitset only. Other non-inert runs keep the full pipeline.
+const (
+	extendedInertStart = 0x3000
+	extendedInertLimit = 0xa000
+)
+
+type extendedInertTable [(extendedInertLimit - extendedInertStart) / 64]uint64
+
+var extendedInertTables = sync.OnceValue(buildExtendedInertTables)
 
 // segmentTable precomputes one pipeline over every scalar below
 // inertRuneLimit.
@@ -39,7 +51,8 @@ type segmentTable struct {
 	// single is the full pipeline output of each scalar alone. It is the
 	// output of a run that holds exactly that scalar, since the run is
 	// bounded by inert scalars or the ends of the string.
-	single [inertRuneLimit]string
+	single        [inertRuneLimit]string
+	extendedIndex int
 }
 
 type segmentTables struct {
@@ -51,6 +64,9 @@ var segmentTablesOnce = sync.OnceValue(buildSegmentTables)
 
 func buildSegmentTables() *segmentTables {
 	t := &segmentTables{}
+	for i := range t.matching {
+		t.matching[i].extendedIndex = i + 1
+	}
 	for r := rune(0); r < inertRuneLimit; r++ {
 		single := string(r)
 		isolated := boundaryIsolated(r)
@@ -60,6 +76,36 @@ func buildSegmentTables() *segmentTables {
 		}
 	}
 	return t
+}
+
+func buildExtendedInertTables() *[4]extendedInertTable {
+	var tables [4]extendedInertTable
+	for r := rune(extendedInertStart); r < extendedInertLimit; r++ {
+		text := string(r)
+		offset := r - extendedInertStart
+		word, mask := offset/64, uint64(1)<<(offset%64)
+		// The spaced input first maps invisible characters, applies NFKC,
+		// then maps invisible characters again. A visible normalized
+		// scalar with a boundary before it survives all three steps.
+		if !isMatchingStripped(r) && norm.NFKC.PropertiesString(text).BoundaryBefore() && norm.NFKC.IsNormalString(text) {
+			tables[3][word] |= mask
+		}
+		if !boundaryIsolated(r) {
+			continue
+		}
+		if !isDLPStripped(r) && forDLPFull(text) == text {
+			tables[0][word] |= mask
+		}
+		if !isMatchingStripped(r) {
+			if decomposedMatchingFull(text) == text {
+				tables[1][word] |= mask
+			}
+			if recomposedMatchingFull(text) == text {
+				tables[2][word] |= mask
+			}
+		}
+	}
+	return &tables
 }
 
 func (t *segmentTable) fill(r rune, out string, eligible bool) {
@@ -114,38 +160,77 @@ func (t *segmentTable) isInert(r rune) bool {
 // scalars. Invalid UTF-8 bytes are split points that become U+FFFD. When the
 // output equals s, s is returned without allocating.
 func normalizeSegmented(s string, t *segmentTable, full func(string) string) string {
-	var out []byte // nil until the output first differs from s
+	var out strings.Builder // zero capacity until the output first differs from s
+	var extended *extendedInertTable
 	runStart := -1
+	pending := 0 // Start of the unchanged span waiting for a replacement.
+	// An all-ASCII run bounded by inert scalars has no Unicode neighbours
+	// that can compose across a deleted control. Emit its controls using
+	// the selected pipeline's single-rune table. Never split a mixed run.
+	ascii := true
 	flush := func(end int) {
 		run := s[runStart:end]
-		var normalized string
-		switch r, size := utf8.DecodeRuneInString(run); {
-		case size == len(run) && r < inertRuneLimit:
-			normalized = t.single[r]
-		case isPrintableASCII(run):
-			// Every pipeline using this table returns printable ASCII
-			// unchanged (see ForDLP and matchingNormalize), and a run is
-			// normalized on its own between inert scalars.
-			normalized = run
-		default:
-			normalized = full(run)
+		if ascii {
+			for i := range len(run) {
+				b := run[i]
+				if b >= ' ' && b != 0x7f {
+					continue
+				}
+				replacement := t.single[b]
+				if replacement == run[i:i+1] {
+					continue
+				}
+				if out.Cap() == 0 {
+					out.Grow(len(s))
+				}
+				out.WriteString(s[pending : runStart+i])
+				out.WriteString(replacement)
+				pending = runStart + i + 1
+			}
+		} else {
+			r, size := utf8.DecodeRuneInString(run)
+			var normalized string
+			if size == len(run) && r < inertRuneLimit {
+				normalized = t.single[r]
+			} else {
+				normalized = full(run)
+			}
+			if normalized != run {
+				if out.Cap() == 0 {
+					out.Grow(len(s))
+				}
+				out.WriteString(s[pending:runStart])
+				out.WriteString(normalized)
+				pending = end
+			}
 		}
-		if out == nil && normalized != run {
-			out = make([]byte, 0, len(s))
-			out = append(out, s[:runStart]...)
-		}
-		if out != nil {
-			out = append(out, normalized...)
-		}
+		ascii = true
 		runStart = -1
 	}
 	for i := 0; i < len(s); {
-		r, size := utf8.DecodeRuneInString(s[i:])
+		b := s[i]
+		var r rune
+		size := 1
+		if b < utf8.RuneSelf {
+			r = rune(b)
+		} else if b < 0xc2 || b >= 0xf5 {
+			r = utf8.RuneError
+		} else {
+			r, size = utf8.DecodeRuneInString(s[i:])
+		}
 		invalid := r == utf8.RuneError && size == 1
-		if !invalid && !t.isInert(r) {
+		inert := !invalid && t.isInert(r)
+		if !invalid && r >= extendedInertStart && r < extendedInertLimit {
+			if extended == nil {
+				extended = &extendedInertTables()[t.extendedIndex]
+			}
+			inert = extended.contains(r)
+		}
+		if !invalid && !inert {
 			if runStart < 0 {
 				runStart = i
 			}
+			ascii = ascii && b < utf8.RuneSelf
 			i += size
 			continue
 		}
@@ -153,21 +238,66 @@ func normalizeSegmented(s string, t *segmentTable, full func(string) string) str
 			flush(i)
 		}
 		if invalid {
-			if out == nil {
-				out = make([]byte, 0, len(s))
-				out = append(out, s[:i]...)
+			if out.Cap() == 0 {
+				out.Grow(len(s))
 			}
-			out = utf8.AppendRune(out, utf8.RuneError)
-		} else if out != nil {
-			out = append(out, s[i:i+size]...)
+			out.WriteString(s[pending:i])
+			out.WriteString("\ufffd")
+			pending = i + size
 		}
 		i += size
 	}
 	if runStart >= 0 {
 		flush(len(s))
 	}
-	if out == nil {
+	if out.Cap() == 0 {
 		return s
 	}
-	return string(out)
+	out.WriteString(s[pending:])
+	// Avoid retaining oversized backing storage when a transform removed
+	// most of the input.
+	if out.Len() < out.Cap()/2 {
+		return strings.Clone(out.String())
+	}
+	return out.String()
+}
+
+func (t *extendedInertTable) contains(r rune) bool {
+	offset := r - extendedInertStart
+	return t[offset/64]&(uint64(1)<<(offset%64)) != 0
+}
+
+// StartsWithMatchingText reports a sufficient condition for nonblank text.
+// These isolated scalars pass unchanged through DecodeTags and the recomposed
+// ForMatching pipeline, regardless of the suffix. False requires a full check.
+func StartsWithMatchingText(s string) bool {
+	for len(s) > 0 && (s[0] == ' ' || s[0] == '\n' || s[0] == '\r' || s[0] == '\t') {
+		s = s[1:]
+	}
+	r, _ := utf8.DecodeRuneInString(s)
+	return r >= extendedInertStart && r < extendedInertLimit && !unicode.IsSpace(r) &&
+		extendedInertTables()[2].contains(r)
+}
+
+// SpacedInputUnchanged reports a sufficient condition for ForMatchingSpaced
+// to receive the same input as ForMatching. Every printable ASCII run is
+// already normalized and each admitted non-ASCII scalar starts a new NFKC
+// segment. Unknown scalars take the ordinary path.
+func SpacedInputUnchanged(s string) bool {
+	var table *extendedInertTable
+	for _, r := range s {
+		if r >= ' ' && r <= '~' {
+			continue
+		}
+		if r < extendedInertStart || r >= extendedInertLimit {
+			return false
+		}
+		if table == nil {
+			table = &extendedInertTables()[3]
+		}
+		if !table.contains(r) {
+			return false
+		}
+	}
+	return true
 }

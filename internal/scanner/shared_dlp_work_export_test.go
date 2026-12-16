@@ -14,7 +14,7 @@ type SharedDLPWork struct {
 // retained capacity from another test's scan.
 func MeasureSharedDLPWork(ctx context.Context) (context.Context, func() SharedDLPWork) {
 	work := &sharedDLPWork{}
-	return context.WithValue(ctx, sharedDecodesKey{}, &sharedDecodes{work: work}), func() SharedDLPWork {
+	return context.WithValue(ctx, sharedDecodesKey{}, decodeBorrow{store: &sharedDecodes{work: work}}), func() SharedDLPWork {
 		return SharedDLPWork{
 			DecodeBytes:    work.decodeBytes.Load(),
 			DecodedViews:   work.decodedViews.Load(),

@@ -13,6 +13,7 @@ import (
 	"unicode"
 
 	"github.com/luckyPipewrench/pipelock/internal/carddlp"
+	"github.com/luckyPipewrench/pipelock/internal/jsonnumber"
 	"github.com/luckyPipewrench/pipelock/internal/normalize"
 )
 
@@ -129,7 +130,8 @@ type decodingMemo struct {
 	knownPrefixFindings []TextDLPMatch
 	// shared, when set, replaces views and normalized as the cache. It is
 	// owned by a caller that scans several views of one message.
-	shared *sharedDecodes
+	shared       *sharedDecodes
+	arenaAllowed bool // true only while this scan holds shared.arenaMu
 	// decodedMatches holds pattern results for decoded candidates; see
 	// matchDecoded. Keys hold a digest instead of the candidate, so each
 	// entry has a fixed charge; see decodedMatchReserve.
@@ -137,10 +139,14 @@ type decodingMemo struct {
 	decodedMatchesBytes int
 	// The whitespace-compacted view of the last text compacted in this scan.
 	// The core floor and configured patterns both compact the same view.
+	// Offsets are materialized lazily only if a pattern needs joined-view validation.
 	compactSource, compactText string
 	compactOffsets             []int
 	compactView                *matchingView
 	compactReady               bool
+	compactOffsetsReady        bool
+	asciiStripSource           string
+	asciiStripText             string
 }
 
 // Complete text scans own these memos until finalization. Resetting every field
@@ -199,34 +205,57 @@ func (m *decodingMemo) compactWhitespace(text string) (string, []int) {
 	return compacted, offsets
 }
 
+func (m *decodingMemo) ensureCompactOffsets(text string) []int {
+	if m != nil && m.compactReady && m.compactSource == text && m.compactOffsetsReady {
+		return m.compactOffsets
+	}
+	_, offsets := compactTextDLPWhitespaceWithOffsets(text)
+	if m != nil && m.compactReady && m.compactSource == text {
+		if m.replayPayload(text) == nil && m.replayPayload(m.compactText) == nil && m.reservePayloadBytes(cap(offsets)*int(reflect.TypeFor[int]().Size())) {
+			m.compactOffsets = offsets
+			m.compactOffsetsReady = true
+		}
+	}
+	return offsets
+}
+
 func (m *decodingMemo) compactWhitespaceWithView(text string, parent *matchingView) (string, []int, *matchingView) {
+	compacted, view := m.compactWhitespaceLazyWithView(text, parent)
+	var offsets []int
+	if compacted != text {
+		offsets = m.ensureCompactOffsets(text)
+	}
+	return compacted, offsets, view
+}
+
+func (m *decodingMemo) compactWhitespaceLazyWithView(text string, parent *matchingView) (string, *matchingView) {
 	if m != nil && m.compactReady && m.compactSource == text {
 		m.reassemblyDerive(text, m.compactText)
 		view := m.compactView
 		if view != nil && view.parent != parent {
 			view = nil
 		}
-		return m.compactText, m.compactOffsets, view
+		return m.compactText, view
 	}
-	compacted, offsets := text, []int(nil)
+	compacted := text
 	var edits []matchingEdit
 	if strings.ContainsFunc(text, unicode.IsSpace) {
 		if parent == nil {
-			compacted, offsets = compactTextDLPWhitespaceWithOffsets(text)
+			compacted = compactTextDLPWhitespace(text)
 		} else {
-			compacted, offsets = compactTextDLPWhitespaceWithEdits(text, &edits)
+			compacted = compactTextDLPWhitespaceOnlyWithEdits(text, &edits)
 		}
 	}
 	view := parent.derive(compacted, edits)
 	if m != nil {
 		compacted = m.rememberGraphTransform(text, compacted, assembledPayloadWhitespace)
-		if m.replayPayload(text) == nil && m.replayPayload(compacted) == nil && m.reservePayloadBytes(cap(offsets)*int(reflect.TypeFor[int]().Size())) {
-			m.compactSource, m.compactText, m.compactOffsets, m.compactReady = m.canonicalPayload(text), compacted, offsets, true
+		if m.replayPayload(text) == nil && m.replayPayload(compacted) == nil {
+			m.compactSource, m.compactText, m.compactOffsets, m.compactReady, m.compactOffsetsReady = m.canonicalPayload(text), compacted, nil, true, false
 			m.compactView = view
 		}
 		m.reassemblyDerive(text, compacted)
 	}
-	return compacted, offsets, view
+	return compacted, view
 }
 
 // releaseDetectorCache ends the local pattern phase's whitespace retention.
@@ -325,73 +354,779 @@ type seedCleanSegKey struct {
 	verifyChecksum bool
 }
 
+type ephemeralViewEntry struct {
+	key  decodingMemoKey
+	cost int
+}
+
+type ephemeralNormEntry struct {
+	key  string
+	cost int
+}
+
+const maxStreamCardRunCache = 4096
+
+type cardRunCacheKey struct {
+	digits           string
+	cardPolicyStrict bool
+	inbound          bool
+}
+
+type cardRunCacheEntry struct {
+	matches        []TextDLPMatch
+	informational  []TextDLPMatch
+	allowanceDelta int
+}
+
 type sharedDecodes struct {
-	mu                  sync.Mutex
-	store               decodingMemo
-	receiptNormalized   map[string]string
-	receiptNormBytes    int
-	shortDecodedMatches map[shortDecodedMatchKey][]TextDLPMatch
-	shortDecodedBytes   int
-	seedCleanSeg        map[seedCleanSegKey]struct{}
-	seedCleanBytes      int
-	lowered             map[string]int
-	loweredValues       []dlpLoweredBytes
-	loweredBytes        int
-	receiptGrammar      map[*assembledShape]map[string]bool
-	receiptGrammarBytes int
-	work                *sharedDLPWork // set only on non-pooled stores used by tests
+	mu                    sync.Mutex
+	arenaMu               sync.Mutex // non-blocking TryLock serializes StreamPhaseArena access across concurrent scans sharing ctx
+	store                 decodingMemo
+	receiptNormalized     map[string]string
+	receiptNormBytes      int
+	shortDecodedMatches   map[shortDecodedMatchKey][]TextDLPMatch
+	shortDecodedBytes     int
+	seedCleanSeg          map[seedCleanSegKey]struct{}
+	seedCleanBytes        int
+	lowered               map[string]int
+	loweredValues         []dlpLoweredBytes
+	loweredBytes          int
+	receiptGrammar        map[*assembledShape]map[string]bool
+	receiptGrammarBytes   int
+	streamScoped          bool
+	released              bool
+	epoch                 uint64
+	activeScans           int
+	ephemeralViews        []ephemeralViewEntry
+	ephemeralNorms        []ephemeralNormEntry
+	ephemeralPayloadBytes int
+	arenaScanner          *Scanner
+	arenas                map[string]*StreamPhaseArena
+	arenaWindows          []arenaWindowBinding
+	laneViews             map[string]laneViewRef
+	dlpDeltaScanner       *Scanner
+	dlpDelta              []*dlpDeltaParent
+	binaryDeltaScanner    *Scanner
+	binaryDelta           []*binaryMatchState
+	binaryExact           map[string]*binaryMatchState
+	cardRunScanner        *Scanner
+	cardRunCache          map[cardRunCacheKey]cardRunCacheEntry
+	boundaryRuns          [4]boundaryRunsCacheEntry
+	boundaryRunsNext      int
+	boundaryRunsCount     int
+	binarySeedClean       [16]binarySeedCleanEntry
+	binarySeedCleanNext   int
+	binarySeedCleanCnt    int
+	// Same-event non-card-clean proof: when text != cardView scans text with
+	// textDLPNonCardPatterns and finds zero non-card matches, a subsequent
+	// text == cardView scan on the exact same text in the same event can run
+	// only card patterns (falling back to full merged pass if budget trips).
+	nonCardCleanScanner  *Scanner
+	nonCardCleanText     string
+	nonCardCleanInbound  bool
+	nonCardCleanSecret   bool
+	nonCardCleanSkipUser bool
+	nonCardCleanAssemB   int
+	cardClean            [4]cardCleanEntry
+	cardCleanNext        int
+	cardCleanCount       int
+	work                 *sharedDLPWork // set only on non-pooled stores used by tests
+	beforePublish        func()         // test hook run before cache publication
 }
 
 type sharedDecodesKey struct{}
 
-// sharedDecodesPool recycles stores between messages. A recycled store is
-// cleared first, and every entry is a pure function of its full key, so even a
-// scan still holding an old context reads only values it would compute.
+// A context identifies one borrow, even after the pool reuses the store.
+type decodeBorrow struct {
+	store *sharedDecodes
+	epoch uint64
+}
+
 var sharedDecodesPool = sync.Pool{New: func() any { return &sharedDecodes{} }}
 
-// WithSharedDecodes returns a context whose text DLP scans share decoded
-// views, and a release function the caller runs once those scans finish.
-func WithSharedDecodes(ctx context.Context) (context.Context, func()) {
+func borrowDecodes(stream bool) decodeBorrow {
 	shared, _ := sharedDecodesPool.Get().(*sharedDecodes)
 	if shared == nil {
 		shared = &sharedDecodes{}
 	}
 	shared.mu.Lock()
-	// A caller may still hold a released context. Its immutable computations
-	// remain valid, but any entries it added belong to the old borrow.
-	shared.store.reset()
-	clear(shared.receiptNormalized)
-	shared.receiptNormBytes = 0
-	clear(shared.shortDecodedMatches)
-	shared.shortDecodedBytes = 0
-	clear(shared.seedCleanSeg)
-	shared.seedCleanBytes = 0
-	clear(shared.receiptGrammar)
-	shared.receiptGrammarBytes = 0
-	clear(shared.lowered)
-	clear(shared.loweredValues)
-	shared.loweredValues = shared.loweredValues[:0]
-	shared.loweredBytes = 0
+	defer shared.mu.Unlock()
+	shared.epoch++
+	shared.released = false
+	shared.beforePublish = nil
+	shared.clearAllLocked()
+	shared.clearArenasLocked()
+	shared.streamScoped = stream
 	shared.store.retainedBytes = cap(shared.loweredValues) * loweredViewSize
-	shared.mu.Unlock()
-	return context.WithValue(ctx, sharedDecodesKey{}, shared), func() {
+	return decodeBorrow{shared, shared.epoch}
+}
+
+func (b decodeBorrow) release() {
+	s := b.store
+	s.mu.Lock()
+	if s.released || s.epoch != b.epoch {
+		s.mu.Unlock()
+		return
+	}
+	s.epoch++
+	s.released = true
+	s.finishBorrowLocked()
+}
+
+func (s *sharedDecodes) endScan() {
+	s.mu.Lock()
+	s.activeScans--
+	s.finishBorrowLocked()
+}
+
+// Keep the stream mode and all caches owned by this borrow until its last
+// scan exits, including concurrent scans that did not acquire arenaMu.
+func (s *sharedDecodes) finishBorrowLocked() {
+	if !s.released || s.activeScans != 0 {
+		s.mu.Unlock()
+		return
+	}
+	s.beforePublish = nil
+	s.clearAllLocked()
+	s.clearArenasLocked()
+	s.streamScoped = false
+	s.mu.Unlock()
+	sharedDecodesPool.Put(s)
+}
+
+// WithSharedDecodes returns a context whose text DLP scans share decoded
+// views, and a release function the caller runs once those scans finish.
+func WithSharedDecodes(ctx context.Context) (context.Context, func()) {
+	b := borrowDecodes(false)
+	return context.WithValue(ctx, sharedDecodesKey{}, b), b.release
+}
+
+const (
+	streamSharedMaxKeyBytes   = 1024
+	streamSharedMaxRetained   = 2 << 20
+	streamSharedMaxViews      = 1024
+	streamSharedMaxShortMatch = 512
+)
+
+// WithStreamSharedDecodes returns a context whose text DLP scans share pure,
+// immutable exact-key decodes, normalizations, short-decoded matches, and
+// seed-clean segment proofs across consecutive events of a single stream.
+// Entries for keys larger than streamSharedMaxKeyBytes (rolling windows) and
+// per-event lowered byte filters are pruned on nextEvent so memory stays
+// tightly bounded; each scan still owns its own decodingMemo, allowance, and
+// incomplete accounting.
+func WithStreamSharedDecodes(ctx context.Context) (context.Context, func(), func()) {
+	b := borrowDecodes(true)
+	shared := b.store
+	nextEvent := func() {
 		shared.mu.Lock()
-		shared.store.reset()
-		clear(shared.receiptNormalized)
-		shared.receiptNormBytes = 0
-		clear(shared.shortDecodedMatches)
-		shared.shortDecodedBytes = 0
-		clear(shared.seedCleanSeg)
-		shared.seedCleanBytes = 0
-		clear(shared.receiptGrammar)
-		shared.receiptGrammarBytes = 0
+		if shared.released || shared.epoch != b.epoch {
+			shared.mu.Unlock()
+			return
+		}
+		for _, e := range shared.ephemeralViews {
+			if _, ok := shared.store.views[e.key]; ok {
+				delete(shared.store.views, e.key)
+				shared.store.retainedBytes = max(0, shared.store.retainedBytes-e.cost)
+			}
+		}
+		clear(shared.ephemeralViews)
+		shared.ephemeralViews = shared.ephemeralViews[:0]
+		for _, e := range shared.ephemeralNorms {
+			if _, ok := shared.store.normalized[e.key]; ok {
+				delete(shared.store.normalized, e.key)
+				shared.store.retainedBytes = max(0, shared.store.retainedBytes-e.cost)
+			}
+		}
+		clear(shared.ephemeralNorms)
+		shared.ephemeralNorms = shared.ephemeralNorms[:0]
+		clear(shared.arenaWindows)
+		shared.arenaWindows = shared.arenaWindows[:0]
+		clear(shared.laneViews)
+		shared.nonCardCleanScanner = nil
+		shared.nonCardCleanText = ""
+		clear(shared.cardClean[:])
+		shared.cardCleanNext = 0
+		shared.cardCleanCount = 0
+		if shared.ephemeralPayloadBytes > 0 {
+			shared.store.retainedBytes = max(0, shared.store.retainedBytes-shared.ephemeralPayloadBytes)
+			shared.ephemeralPayloadBytes = 0
+		}
+		clear(shared.store.decodedMatches)
+		shared.store.retainedBytes -= shared.store.decodedMatchesBytes
+		shared.store.decodedMatchesBytes = 0
+		if shared.loweredBytes > 0 {
+			shared.store.retainedBytes = max(0, shared.store.retainedBytes-shared.loweredBytes)
+		}
 		clear(shared.lowered)
 		clear(shared.loweredValues)
 		shared.loweredValues = shared.loweredValues[:0]
 		shared.loweredBytes = 0
+		if shared.store.retainedBytes > streamSharedMaxRetained ||
+			len(shared.store.views)+len(shared.store.normalized) > streamSharedMaxViews ||
+			len(shared.shortDecodedMatches) > streamSharedMaxShortMatch ||
+			shared.seedCleanBytes > maxDecodeTotalBytes/2 {
+			shared.clearAllLocked()
+			shared.store.retainedBytes = cap(shared.loweredValues) * loweredViewSize
+		}
 		shared.mu.Unlock()
-		sharedDecodesPool.Put(shared)
 	}
+	return context.WithValue(ctx, sharedDecodesKey{}, b), nextEvent, b.release
+}
+
+func (s *sharedDecodes) clearAllLocked() {
+	s.store.reset()
+	clear(s.receiptNormalized)
+	s.receiptNormBytes = 0
+	clear(s.shortDecodedMatches)
+	s.shortDecodedBytes = 0
+	clear(s.seedCleanSeg)
+	s.seedCleanBytes = 0
+	clear(s.receiptGrammar)
+	s.receiptGrammarBytes = 0
+	clear(s.lowered)
+	clear(s.loweredValues)
+	s.loweredValues = s.loweredValues[:0]
+	s.loweredBytes = 0
+	clear(s.ephemeralViews)
+	s.ephemeralViews = s.ephemeralViews[:0]
+	clear(s.ephemeralNorms)
+	s.ephemeralNorms = s.ephemeralNorms[:0]
+	s.ephemeralPayloadBytes = 0
+	clear(s.arenaWindows)
+	s.arenaWindows = s.arenaWindows[:0]
+	clear(s.laneViews)
+	s.nonCardCleanScanner = nil
+	s.nonCardCleanText = ""
+	clear(s.cardClean[:])
+	s.cardCleanNext = 0
+	s.cardCleanCount = 0
+}
+
+func (s *sharedDecodes) clearArenasLocked() {
+	clear(s.arenas)
+	s.arenaScanner = nil
+	clear(s.laneViews)
+	clear(s.dlpDelta)
+	s.dlpDelta = s.dlpDelta[:0]
+	s.dlpDeltaScanner = nil
+	clear(s.binaryDelta)
+	s.binaryDelta = s.binaryDelta[:0]
+	clear(s.binaryExact)
+	s.binaryDeltaScanner = nil
+	clear(s.cardRunCache)
+	s.cardRunScanner = nil
+	clear(s.boundaryRuns[:])
+	s.boundaryRunsNext = 0
+	s.boundaryRunsCount = 0
+	clear(s.binarySeedClean[:])
+	s.binarySeedCleanNext = 0
+	s.binarySeedCleanCnt = 0
+}
+
+type cardCleanEntry struct {
+	scanner  *Scanner
+	cardView string
+	inbound  bool
+	skipUser bool
+	assemB   int
+}
+
+func (s *sharedDecodes) recordCardClean(sc *Scanner, cardView string, inbound, skipURLUserinfo bool, assemB int) {
+	if s == nil || sc == nil || cardView == "" {
+		return
+	}
+	s.mu.Lock()
+	for i := range s.cardCleanCount {
+		e := &s.cardClean[i]
+		if e.scanner == sc && e.inbound == inbound && e.skipUser == skipURLUserinfo && e.cardView == cardView {
+			if assemB > e.assemB {
+				e.assemB = assemB
+			}
+			s.mu.Unlock()
+			return
+		}
+	}
+	s.cardClean[s.cardCleanNext] = cardCleanEntry{
+		scanner:  sc,
+		cardView: cardView,
+		inbound:  inbound,
+		skipUser: skipURLUserinfo,
+		assemB:   assemB,
+	}
+	s.cardCleanNext = (s.cardCleanNext + 1) % len(s.cardClean)
+	if s.cardCleanCount < len(s.cardClean) {
+		s.cardCleanCount++
+	}
+	s.mu.Unlock()
+}
+
+func (s *sharedDecodes) checkCardClean(sc *Scanner, cardView string, inbound, skipURLUserinfo bool) (int, bool) {
+	if s == nil || sc == nil || cardView == "" {
+		return 0, false
+	}
+	s.mu.Lock()
+	for i := range s.cardCleanCount {
+		e := &s.cardClean[i]
+		if e.scanner == sc && e.inbound == inbound && e.skipUser == skipURLUserinfo && e.cardView == cardView {
+			assemB := e.assemB
+			s.mu.Unlock()
+			return assemB, true
+		}
+	}
+	s.mu.Unlock()
+	return 0, false
+}
+
+func (s *sharedDecodes) recordNonCardClean(sc *Scanner, text string, inbound, scanSecretLeak, skipURLUserinfo bool, assemB int) {
+	if s == nil || sc == nil || text == "" {
+		return
+	}
+	s.mu.Lock()
+	s.nonCardCleanScanner = sc
+	s.nonCardCleanText = text
+	s.nonCardCleanInbound = inbound
+	s.nonCardCleanSecret = scanSecretLeak
+	s.nonCardCleanSkipUser = skipURLUserinfo
+	s.nonCardCleanAssemB = assemB
+	s.mu.Unlock()
+}
+
+func (s *sharedDecodes) checkNonCardClean(sc *Scanner, text string, inbound, scanSecretLeak, skipURLUserinfo bool) (int, bool) {
+	if s == nil || sc == nil || text == "" {
+		return 0, false
+	}
+	s.mu.Lock()
+	ok := s.nonCardCleanScanner == sc &&
+		s.nonCardCleanInbound == inbound &&
+		s.nonCardCleanSecret == scanSecretLeak &&
+		s.nonCardCleanSkipUser == skipURLUserinfo &&
+		s.nonCardCleanText == text
+	assemB := s.nonCardCleanAssemB
+	s.mu.Unlock()
+	if !ok {
+		return 0, false
+	}
+	return assemB, true
+}
+
+type binarySeedCleanEntry struct {
+	raw            string
+	minWords       int
+	verifyChecksum bool
+}
+
+// checkBinarySeedClean proves ds free of BIP-39 seed phrases and Unicode tags,
+// reusing prior rolling clean proofs on >= 256 B decoded binary views.
+func (s *sharedDecodes) checkBinarySeedClean(ds string, minWords int, verifyChecksum bool, checkRaw func(string) bool) bool {
+	if s == nil || len(ds) < 256 {
+		return !checkRaw(ds)
+	}
+	s.mu.Lock()
+	if !s.streamScoped {
+		s.mu.Unlock()
+		return !checkRaw(ds)
+	}
+	var best binarySeedCleanEntry
+	bestIdx := -1
+	bestDrop, bestKept := 0, -1
+	exact := false
+	for i := range s.binarySeedCleanCnt {
+		e := s.binarySeedClean[i]
+		if e.minWords != minWords || e.verifyChecksum != verifyChecksum {
+			continue
+		}
+		if e.raw == ds {
+			exact = true
+			break
+		}
+		if drop, kept, ok := dlpRollingShiftMin(e.raw, ds, 256); ok && kept > bestKept {
+			best, bestIdx, bestDrop, bestKept = e, i, drop, kept
+			if kept == len(ds) || drop == 0 {
+				break
+			}
+		}
+	}
+	s.mu.Unlock()
+	if exact {
+		return true
+	}
+	if bestKept >= 0 {
+		if cutL, cutR, ok := findBinaryASCIICuts(best.raw, ds, bestDrop, bestKept); ok {
+			const seedEdgeRadius = 320
+			leftEdge := cutL - bestDrop
+			clean := true
+			if bestDrop > 0 || leftEdge > 0 {
+				if checkRaw(ds[:min(len(ds), leftEdge+seedEdgeRadius)]) {
+					clean = false
+				}
+			}
+			if clean && cutR < len(ds) {
+				if checkRaw(ds[max(0, cutR-seedEdgeRadius):]) {
+					clean = false
+				}
+			}
+			if clean {
+				s.putBinarySeedClean(bestIdx, binarySeedCleanEntry{raw: ds, minWords: minWords, verifyChecksum: verifyChecksum})
+				return true
+			}
+			return false
+		}
+	}
+	if checkRaw(ds) {
+		return false
+	}
+	s.putBinarySeedClean(-1, binarySeedCleanEntry{raw: ds, minWords: minWords, verifyChecksum: verifyChecksum})
+	return true
+}
+
+func (s *sharedDecodes) putBinarySeedClean(replaceIdx int, entry binarySeedCleanEntry) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.streamScoped {
+		return
+	}
+	if replaceIdx >= 0 && replaceIdx < s.binarySeedCleanCnt {
+		s.binarySeedClean[replaceIdx] = entry
+		return
+	}
+	s.binarySeedClean[s.binarySeedCleanNext] = entry
+	s.binarySeedCleanNext = (s.binarySeedCleanNext + 1) % len(s.binarySeedClean)
+	if s.binarySeedCleanCnt < len(s.binarySeedClean) {
+		s.binarySeedCleanCnt++
+	}
+}
+
+type boundaryRunsCacheEntry struct {
+	view  string
+	runs  []jsonnumber.CardRun
+	spans [][2]int
+}
+
+func boundarySepAt(s string, pos int) (sepLen int, ok bool) {
+	if pos+2 >= len(s) || s[pos] != ',' || s[pos+1] != '\x1f' {
+		return 0, false
+	}
+	if s[pos+2] == ',' {
+		return 3, true
+	}
+	if pos+3 < len(s) && (s[pos+2] == 's' || s[pos+2] == 'n' || s[pos+2] == 't' || s[pos+2] == 'u') && s[pos+3] == ',' {
+		return 4, true
+	}
+	return 0, false
+}
+
+func boundaryAdvanceSeps(s string, start, minSeps, minBytes int) (end int, ok bool) {
+	seps := 0
+	limit := start + minBytes
+	for i := start; i < len(s); {
+		rel := strings.Index(s[i:], ",\x1f")
+		if rel < 0 {
+			return 0, false
+		}
+		at := i + rel
+		if sepLen, valid := boundarySepAt(s, at); valid {
+			seps++
+			endPos := at + sepLen
+			if seps >= minSeps && endPos >= limit {
+				return endPos, true
+			}
+			i = endPos
+			continue
+		}
+		i = at + 2
+	}
+	return 0, false
+}
+
+func boundaryRewindSeps(s string, end, minSeps, minBytes int) (start int, ok bool) {
+	seps := 0
+	limit := end - minBytes
+	for i := end; i > 0; {
+		idx := strings.LastIndex(s[:i], ",\x1f")
+		if idx < 0 {
+			return 0, false
+		}
+		if _, valid := boundarySepAt(s, idx); valid {
+			seps++
+			if seps >= minSeps && idx <= limit {
+				return idx, true
+			}
+		}
+		i = idx
+	}
+	return 0, false
+}
+
+func (s *sharedDecodes) boundaryCardRuns(cardView string) []jsonnumber.CardRun {
+	if strings.IndexByte(cardView, '\x1f') < 0 {
+		return nil
+	}
+	if s == nil || len(cardView) < 512 || len(cardView) > 16<<10 {
+		return jsonnumber.BoundaryCardRuns(cardView)
+	}
+	s.mu.Lock()
+	if !s.streamScoped {
+		s.mu.Unlock()
+		return jsonnumber.BoundaryCardRuns(cardView)
+	}
+	var best boundaryRunsCacheEntry
+	bestDrop, bestKept := 0, -1
+	exact := false
+	for i := range s.boundaryRunsCount {
+		e := s.boundaryRuns[i]
+		if e.view == cardView {
+			best = e
+			exact = true
+			break
+		}
+		if drop, kept, ok := dlpRollingShiftMin(e.view, cardView, 256); ok && kept > bestKept {
+			best, bestDrop, bestKept = e, drop, kept
+			if kept == len(cardView) || drop == 0 {
+				break
+			}
+		}
+	}
+	s.mu.Unlock()
+	if exact {
+		return dedupBoundaryCardRuns(best.runs)
+	}
+	if bestKept >= 0 {
+		// Compute conservative interior [safeL, safeR] in child coordinates.
+		// Every run whose [rawStart, rawEnd) lies strictly inside [safeL, safeR]
+		// cannot touch either boundary or the 40-byte greedy lookahead.
+		safeL := 0
+		leftSliceEnd := 0
+		okDelta := true
+		if bestDrop > 0 {
+			// Advance 2 separators + 16 bytes for interior start, and 24 separators + 96 bytes for leftSliceEnd.
+			var ok1, ok2 bool
+			safeL, ok1 = boundaryAdvanceSeps(cardView, 0, 2, 16)
+			if ok1 {
+				leftSliceEnd, ok2 = boundaryAdvanceSeps(cardView, safeL, 24, 96)
+			}
+			if !ok1 || !ok2 {
+				okDelta = false
+			}
+		}
+		safeR := len(cardView)
+		rightSliceStart := len(cardView)
+		if okDelta && bestKept < len(cardView) {
+			var ok1, ok2 bool
+			// Find a clean separator <= bestKept - 80 with >= 22 separators margin for greedy lookahead.
+			safeR, ok1 = boundaryRewindSeps(cardView, bestKept, 22, 80)
+			if ok1 {
+				rightSliceStart, ok2 = boundaryRewindSeps(cardView, safeR, 24, 96)
+			}
+			if !ok1 || !ok2 {
+				okDelta = false
+			}
+		}
+		if okDelta && safeL < safeR {
+			type runSpanKey struct {
+				run  jsonnumber.CardRun
+				span [2]int
+			}
+			runs := make([]jsonnumber.CardRun, 0, len(best.runs)+8)
+			spans := make([][2]int, 0, len(best.spans)+8)
+			seen := make(map[runSpanKey]struct{}, len(best.runs)+8)
+			addRun := func(r jsonnumber.CardRun, sp [2]int) {
+				key := runSpanKey{run: r, span: sp}
+				if _, dup := seen[key]; dup {
+					return
+				}
+				seen[key] = struct{}{}
+				runs = append(runs, r)
+				spans = append(spans, sp)
+			}
+			if bestDrop > 0 {
+				lr, ls := jsonnumber.BoundaryCardRunsWithSpans(cardView[:leftSliceEnd])
+				for i, r := range lr {
+					if ls[i][0] < safeL {
+						addRun(r, ls[i])
+					}
+				}
+			}
+			for i, r := range best.runs {
+				sp := best.spans[i]
+				cs := sp[0] - bestDrop
+				ce := sp[1] - bestDrop
+				if cs >= safeL && ce <= safeR {
+					addRun(r, [2]int{cs, ce})
+				}
+			}
+			if bestKept < len(cardView) {
+				rr, rs := jsonnumber.BoundaryCardRunsWithSpans(cardView[rightSliceStart:])
+				for i, r := range rr {
+					absS := rs[i][0] + rightSliceStart
+					absE := rs[i][1] + rightSliceStart
+					if absE > safeR {
+						addRun(r, [2]int{absS, absE})
+					}
+				}
+			}
+			s.putBoundaryRuns(cardView, runs, spans)
+			return dedupBoundaryCardRuns(runs)
+		}
+	}
+	runs, spans := jsonnumber.BoundaryCardRunsWithSpans(cardView)
+	s.putBoundaryRuns(cardView, runs, spans)
+	return dedupBoundaryCardRuns(runs)
+}
+
+func dedupBoundaryCardRuns(runs []jsonnumber.CardRun) []jsonnumber.CardRun {
+	if len(runs) == 0 {
+		return nil
+	}
+	if len(runs) == 1 {
+		return []jsonnumber.CardRun{runs[0]}
+	}
+	var nonRetry map[jsonnumber.CardRun]struct{}
+	for _, r := range runs {
+		if !r.RetryOnly {
+			if nonRetry == nil {
+				nonRetry = make(map[jsonnumber.CardRun]struct{}, len(runs))
+			}
+			nonRetry[r] = struct{}{}
+		}
+	}
+	out := make([]jsonnumber.CardRun, 0, len(runs))
+	seen := make(map[jsonnumber.CardRun]struct{}, len(runs))
+	for _, r := range runs {
+		if r.RetryOnly && nonRetry != nil {
+			base := r
+			base.RetryOnly = false
+			if _, ok := nonRetry[base]; ok {
+				continue
+			}
+		}
+		if _, dup := seen[r]; dup {
+			continue
+		}
+		seen[r] = struct{}{}
+		out = append(out, r)
+	}
+	return out
+}
+
+func (s *sharedDecodes) putBoundaryRuns(view string, runs []jsonnumber.CardRun, spans [][2]int) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.streamScoped {
+		return
+	}
+	s.boundaryRuns[s.boundaryRunsNext] = boundaryRunsCacheEntry{view: view, runs: runs, spans: spans}
+	s.boundaryRunsNext = (s.boundaryRunsNext + 1) % len(s.boundaryRuns)
+	if s.boundaryRunsCount < len(s.boundaryRuns) {
+		s.boundaryRunsCount++
+	}
+}
+
+type laneViewRef struct {
+	lane  *physDecodedLane
+	gen   uint64
+	codec int
+	bBase int
+	bEnd  int
+}
+
+func (s *sharedDecodes) registerLaneView(view string, lane *physDecodedLane, gen uint64, codec, bBase, bEnd int) {
+	if s == nil || lane == nil || len(view) < binaryDeltaMinBytes {
+		return
+	}
+	s.mu.Lock()
+	if s.streamScoped && len(s.laneViews) < 128 {
+		if s.laneViews == nil {
+			s.laneViews = make(map[string]laneViewRef, 32)
+		}
+		if _, exists := s.laneViews[view]; !exists {
+			s.laneViews[view] = laneViewRef{lane: lane, gen: gen, codec: codec, bBase: bBase, bEnd: bEnd}
+		}
+	}
+	s.mu.Unlock()
+}
+
+func (s *sharedDecodes) lookupLaneView(view string) (laneViewRef, bool) {
+	if s == nil || len(view) < binaryDeltaMinBytes {
+		return laneViewRef{}, false
+	}
+	s.mu.Lock()
+	if !s.streamScoped || len(s.laneViews) == 0 {
+		s.mu.Unlock()
+		return laneViewRef{}, false
+	}
+	ref, ok := s.laneViews[view]
+	s.mu.Unlock()
+	return ref, ok
+}
+
+func (s *sharedDecodes) tryAcquireArena() bool {
+	if s == nil || !s.arenaMu.TryLock() {
+		return false
+	}
+	s.mu.Lock()
+	ok := s.streamScoped
+	s.mu.Unlock()
+	if !ok {
+		s.arenaMu.Unlock()
+		return false
+	}
+	return true
+}
+
+func (s *sharedDecodes) registerArenaSubWindow(sc *Scanner, slot, sub string) {
+	if !s.arenaMu.TryLock() {
+		return
+	}
+	defer s.arenaMu.Unlock()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.streamScoped || s.arenaScanner != sc {
+		return
+	}
+	arena := s.arenas[slot]
+	if arena == nil {
+		return
+	}
+	if rawL, rawR, ok := arena.SubWindowLocate(sub); ok {
+		s.arenaWindows = append(s.arenaWindows, arenaWindowBinding{text: sub, arena: arena, shared: s, rawL: rawL, rawR: rawR})
+	}
+}
+
+func (s *sharedDecodes) lookupCardRun(sc *Scanner, key cardRunCacheKey) (cardRunCacheEntry, bool) {
+	if s == nil {
+		return cardRunCacheEntry{}, false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.streamScoped || s.cardRunScanner != sc {
+		return cardRunCacheEntry{}, false
+	}
+	entry, ok := s.cardRunCache[key]
+	return entry, ok
+}
+
+func (s *sharedDecodes) putCardRun(sc *Scanner, key cardRunCacheKey, entry cardRunCacheEntry) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.streamScoped {
+		return
+	}
+	if s.cardRunScanner != sc {
+		clear(s.cardRunCache)
+		s.cardRunScanner = sc
+	}
+	if len(s.cardRunCache) >= maxStreamCardRunCache {
+		clear(s.cardRunCache)
+	}
+	if s.cardRunCache == nil {
+		s.cardRunCache = make(map[cardRunCacheKey]cardRunCacheEntry, 256)
+	}
+	key.digits = strings.Clone(key.digits)
+	s.cardRunCache[key] = entry
 }
 
 // reset empties the caches and keeps their storage for reuse.
@@ -407,39 +1142,166 @@ func (m *decodingMemo) reset() {
 }
 
 func sharedDecodesFrom(ctx context.Context) *sharedDecodes {
+	return contextDecodes(ctx, false)
+}
+
+func contextDecodes(ctx context.Context, pin bool) *sharedDecodes {
 	if ctx == nil {
 		return nil
 	}
-	shared, _ := ctx.Value(sharedDecodesKey{}).(*sharedDecodes)
-	return shared
+	b, _ := ctx.Value(sharedDecodesKey{}).(decodeBorrow)
+	s := b.store
+	if s == nil {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.released || s.epoch != b.epoch {
+		return nil
+	}
+	if pin {
+		s.activeScans++
+	}
+	return s
+}
+
+func (s *sharedDecodes) syncArenaWindow(sc *Scanner, slot, joined, fixedSuffix string) {
+	if !s.arenaMu.TryLock() {
+		return
+	}
+	defer s.arenaMu.Unlock()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.streamScoped {
+		return
+	}
+	if s.arenaScanner != sc {
+		clear(s.arenas)
+		clear(s.arenaWindows)
+		s.arenaWindows = s.arenaWindows[:0]
+		s.arenaScanner = sc
+	}
+	arena := s.arenas[slot]
+	if arena == nil {
+		if len(s.arenas) >= maxStreamPhaseArenas {
+			return
+		}
+		arena = NewStreamPhaseArena(sc.reassemblyPlan)
+		if arena == nil {
+			return
+		}
+		if s.arenas == nil {
+			s.arenas = make(map[string]*StreamPhaseArena, maxStreamPhaseArenas)
+		}
+		s.arenas[slot] = arena
+	}
+	rawL, rawR, ok := arena.SyncTail(joined)
+	if !ok {
+		return
+	}
+	s.arenaWindows = append(s.arenaWindows, arenaWindowBinding{text: joined, arena: arena, shared: s, rawL: rawL, rawR: rawR})
+	if fixedSuffix != "" {
+		if fL, fR, fok := arena.SubWindowSuffix(fixedSuffix); fok {
+			s.arenaWindows = append(s.arenaWindows, arenaWindowBinding{text: fixedSuffix, arena: arena, shared: s, rawL: fL, rawR: fR})
+		}
+	}
+}
+
+func (s *sharedDecodes) lookupArenaWindowFor(text string, plan *reassemblyPlan) (arenaWindowBinding, bool) {
+	if s == nil || len(text) < 256 {
+		return arenaWindowBinding{}, false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for i := len(s.arenaWindows) - 1; i >= 0; i-- {
+		w := s.arenaWindows[i]
+		if w.arena != nil && (plan == nil || w.arena.plan == plan) && len(w.text) == len(text) && w.text == text {
+			return w, true
+		}
+	}
+	// Check if text is a prefix or suffix of any synced window (e.g., warning
+	// prior tail, bisect prefix tail[:mid], or 512-byte field suffix).
+	for i := len(s.arenaWindows) - 1; i >= 0; i-- {
+		w := s.arenaWindows[i]
+		if w.arena == nil || (plan != nil && w.arena.plan != plan) || len(text) > w.rawR-w.rawL {
+			continue
+		}
+		if strings.HasPrefix(w.text, text) {
+			return arenaWindowBinding{text: text, arena: w.arena, shared: w.shared, rawL: w.rawL, rawR: w.rawL + len(text)}, true
+		}
+		if strings.HasSuffix(w.text, text) {
+			return arenaWindowBinding{text: text, arena: w.arena, shared: w.shared, rawL: w.rawR - len(text), rawR: w.rawR}, true
+		}
+	}
+	return arenaWindowBinding{}, false
+}
+
+func (m *decodingMemo) lookupArenaWindow(text string) (arenaWindowBinding, bool) {
+	if m == nil || m.shared == nil || !m.arenaAllowed || m.reassemblyPlan == nil || len(text) < 256 {
+		return arenaWindowBinding{}, false
+	}
+	return m.shared.lookupArenaWindowFor(text, m.reassemblyPlan)
 }
 
 func (s *sharedDecodes) decode(key decodingMemoKey) ([]decodedResult, bool, bool) {
-	result, retained := s.decodeDetailedAfter(key, nil, nil)
+	result, retained := s.decodeDetailedAfterWithArena(key, nil, nil, false)
 	return result.views, result.complete, retained
 }
 
 // decodeDetailedAfter uses a caller's earlier result for the same key in place
 // of recomputing it. Cached result slices remain immutable after publication.
 func (s *sharedDecodes) decodeDetailedAfter(key decodingMemoKey, prior, base *decodedRun) (memoDecode, bool) {
+	return s.decodeDetailedAfterWithArena(key, prior, base, false)
+}
+
+func (s *sharedDecodes) decodeDetailedAfterWithArena(key decodingMemoKey, prior, base *decodedRun, allowArena bool) (memoDecode, bool) {
 	s.mu.Lock()
+	epoch, released := s.epoch, s.released
 	cached, ok := s.store.views[key]
 	s.mu.Unlock()
-	if ok {
+	if ok && !released {
 		return cached, true
 	}
 	var result memoDecode
 	if prior.matches(key) {
 		result = prior.memoDecode
 	} else {
-		result = evaluateDecodeAfterBase(key, base)
+		var arenaWin *arenaWindowBinding
+		var arenaShared *sharedDecodes
+		if allowArena {
+			arenaShared = s
+			if w, ok := s.lookupArenaWindowFor(key.text, nil); ok {
+				arenaWin = &w
+			}
+		}
+		result = evaluateDecodeAfterBaseWithArena(key, base, arenaWin, arenaShared)
 		if s.work != nil {
 			s.work.decodeBytes.Add(uint64(len(key.text)))
 			s.work.decodedViews.Add(uint64(len(result.views)))
 		}
 	}
+	if released {
+		return result, false
+	}
 	s.mu.Lock()
-	s.store.retainDecodeResult(key, result)
+	if s.released || s.epoch != epoch {
+		s.mu.Unlock()
+		return result, false
+	}
+	before := s.store.retainedBytes
+	_, existed := s.store.views[key]
+	if !existed {
+		retainKey := key
+		if s.streamScoped && len(retainKey.text) <= streamSharedMaxKeyBytes {
+			retainKey.text = strings.Clone(retainKey.text)
+		}
+		s.store.retainDecodeResult(retainKey, result)
+		if s.streamScoped && len(retainKey.text) > streamSharedMaxKeyBytes {
+			if _, added := s.store.views[retainKey]; added {
+				s.ephemeralViews = append(s.ephemeralViews, ephemeralViewEntry{key: retainKey, cost: s.store.retainedBytes - before})
+			}
+		}
+	}
 	cached, retained := s.store.views[key]
 	s.mu.Unlock()
 	if retained {
@@ -449,8 +1311,12 @@ func (s *sharedDecodes) decodeDetailedAfter(key decodingMemoKey, prior, base *de
 }
 
 func evaluateDecode(key decodingMemoKey) memoDecode {
+	return evaluateDecodeWithArena(key, nil, nil)
+}
+
+func evaluateDecodeWithArena(key decodingMemoKey, arenaWin *arenaWindowBinding, shared *sharedDecodes) memoDecode {
 	var resumed bool
-	mode := decodeBudgetMode{inbound: key.inbound, reportWorkLimits: key.reportWorkLimits, knownCredit: key.knownCredit, knownResumed: &resumed}
+	mode := decodeBudgetMode{inbound: key.inbound, reportWorkLimits: key.reportWorkLimits, knownCredit: key.knownCredit, knownResumed: &resumed, arenaWin: arenaWin, arenaShared: shared}
 	if key.knownMinimum != 0 {
 		result := evaluateProbedDecode(key, mode)
 		result.resumed = resumed
@@ -477,12 +1343,36 @@ func evaluateProbedDecode(key decodingMemoKey, mode decodeBudgetMode) memoDecode
 }
 
 func evaluateDecodeAfterBase(key decodingMemoKey, base *decodedRun) memoDecode {
-	if base != nil && base.set && base.key == (decodingMemoKey{text: key.text, includeURL: key.includeURL, knownMinimum: base.key.knownMinimum}) {
-		if result, ok := decodeKnownPrefixDelta(key, *base); ok {
+	return evaluateDecodeAfterBaseWithArena(key, base, nil, nil)
+}
+
+func evaluateDecodeAfterBaseWithArena(key decodingMemoKey, base *decodedRun, arenaWin *arenaWindowBinding, shared *sharedDecodes) memoDecode {
+	if base != nil && base.set && base.key == (decodingMemoKey{
+		text:             key.text,
+		includeURL:       key.includeURL,
+		inbound:          key.inbound,
+		reportWorkLimits: key.reportWorkLimits,
+		knownMinimum:     base.key.knownMinimum,
+	}) {
+		if result, ok := decodeKnownPrefixDeltaWithArena(key, *base, arenaWin, shared); ok {
 			return result
 		}
 	}
-	return evaluateDecode(key)
+	return evaluateDecodeWithArena(key, arenaWin, shared)
+}
+
+// A retained context may read the store while it is being recycled.
+// Check its scope under the same lock as the match lookup.
+func (s *sharedDecodes) shortMatch(key decodedMatchKey, receipt bool) (shortDecodedMatchKey, []TextDLPMatch, bool, bool, uint64, bool, func()) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	epoch, released, hook := s.epoch, s.released, s.beforePublish
+	if len(key.text) > maxShortDecodedMatchBytes || released || (!receipt && !s.streamScoped) {
+		return shortDecodedMatchKey{}, nil, false, false, epoch, released, hook
+	}
+	sk := key.shortKey()
+	matches, ok := s.shortDecodedMatches[sk]
+	return sk, matches, ok, true, epoch, released, hook
 }
 
 func (s *sharedDecodes) matchDecoded(key decodedMatchKey, memo *decodingMemo) []TextDLPMatch {
@@ -495,6 +1385,9 @@ func (s *sharedDecodes) matchDecoded(key decodedMatchKey, memo *decodingMemo) []
 	}
 	origText := key.text
 	isReceipt := memo != nil && memo.receiptDecodes == s
+	if !isReceipt && len(origText) >= binaryDeltaMinBytes && s.tryBinaryDeltaMatchClean(origText, key, memo) {
+		return nil
+	}
 	normFor := func(t string) string {
 		if isReceipt {
 			return s.normalizeReceipt(t)
@@ -509,11 +1402,7 @@ func (s *sharedDecodes) matchDecoded(key decodedMatchKey, memo *decodingMemo) []
 		key.text = normalized
 		key.normalizedCore = true
 	}
-	if isReceipt && len(key.text) <= maxShortDecodedMatchBytes {
-		sk := key.shortKey()
-		s.mu.Lock()
-		cached, ok := s.shortDecodedMatches[sk]
-		s.mu.Unlock()
+	if sk, cached, ok, useShort, epoch, released, beforePublish := s.shortMatch(key, isReceipt); useShort {
 		if ok {
 			if isReceipt {
 				if normalized == "" {
@@ -532,12 +1421,17 @@ func (s *sharedDecodes) matchDecoded(key decodedMatchKey, memo *decodingMemo) []
 			memo.reassemblyDerive(origText, normalized)
 		}
 		if !key.cardOnly && (!key.receiptCards || key.core || filter.minimumRunes <= carddlp.MinDigits) && !filter.admitsLength(normalized) {
-			s.retainShortDecodedMatches(sk, nil)
+			if beforePublish != nil {
+				beforePublish()
+			}
+			if !released {
+				s.retainShortDecodedMatches(sk, nil, epoch)
+			}
 			return nil
 		}
 		var lowered dlpLoweredBytes
 		if !key.cardOnly {
-			if len(normalized) <= maxShortDecodedMatchBytes {
+			if memo != nil && len(normalized) <= maxShortDecodedMatchBytes {
 				lowered = memo.loweredForShortDecode(normalized)
 			} else {
 				lowered = s.loweredFor(normalized)
@@ -554,14 +1448,20 @@ func (s *sharedDecodes) matchDecoded(key decodedMatchKey, memo *decodingMemo) []
 		if memo.terminalCanceled() || memo != nil && memo.urlCardWork != urlWork {
 			return slices.Clone(matches)
 		}
-		s.retainShortDecodedMatches(sk, matches)
+		if beforePublish != nil {
+			beforePublish()
+		}
+		if !released {
+			s.retainShortDecodedMatches(sk, matches, epoch)
+		}
 		return slices.Clone(matches)
 	}
 	cacheKey := key.cacheKey()
 	s.mu.Lock()
+	epoch, released, beforePublish := s.epoch, s.released, s.beforePublish
 	cached, ok := s.store.decodedMatches[cacheKey]
 	s.mu.Unlock()
-	if ok {
+	if ok && !released {
 		if isReceipt {
 			if normalized == "" {
 				normalized = normFor(origText)
@@ -579,9 +1479,16 @@ func (s *sharedDecodes) matchDecoded(key decodedMatchKey, memo *decodingMemo) []
 		memo.reassemblyDerive(origText, normalized)
 	}
 	if !key.cardOnly && (!key.receiptCards || key.core || filter.minimumRunes <= carddlp.MinDigits) && !filter.admitsLength(normalized) {
-		s.mu.Lock()
-		s.store.retainDecodedMatchesAt(cacheKey, nil)
-		s.mu.Unlock()
+		if beforePublish != nil {
+			beforePublish()
+		}
+		if !released {
+			s.mu.Lock()
+			if !s.released && s.epoch == epoch {
+				s.store.retainDecodedMatchesAt(cacheKey, nil)
+			}
+			s.mu.Unlock()
+		}
 		return nil
 	}
 	var lowered dlpLoweredBytes
@@ -599,22 +1506,40 @@ func (s *sharedDecodes) matchDecoded(key decodedMatchKey, memo *decodingMemo) []
 	if memo.terminalCanceled() || memo != nil && memo.urlCardWork != urlWork {
 		return slices.Clone(matches)
 	}
-	s.mu.Lock()
-	s.store.retainDecodedMatchesAt(cacheKey, matches)
-	s.mu.Unlock()
+	if beforePublish != nil {
+		beforePublish()
+	}
+	if !released {
+		if len(matches) == 0 && !isReceipt && len(origText) >= binaryDeltaMinBytes {
+			s.recordBinaryDeltaMatchClean(origText, normalized, &lowered, key, memo != nil && memo.arenaAllowed)
+		}
+		s.mu.Lock()
+		if !s.released && s.epoch == epoch {
+			s.store.retainDecodedMatchesAt(cacheKey, matches)
+		}
+		s.mu.Unlock()
+	}
 	return slices.Clone(matches)
 }
 
 func (s *sharedDecodes) normalizeReceipt(text string) string {
 	s.mu.Lock()
+	epoch, released := s.epoch, s.released
 	normalized, ok := s.receiptNormalized[text]
 	s.mu.Unlock()
-	if ok {
+	if ok && !released {
 		return normalized
 	}
 	normalized = normalize.ForDLP(text)
+	if released {
+		return normalized
+	}
 	cost := len(text) + len(normalized) + 48
 	s.mu.Lock()
+	if s.released || s.epoch != epoch {
+		s.mu.Unlock()
+		return normalized
+	}
 	if existing, exists := s.receiptNormalized[text]; exists {
 		s.mu.Unlock()
 		return existing
@@ -630,9 +1555,12 @@ func (s *sharedDecodes) normalizeReceipt(text string) string {
 	return normalized
 }
 
-func (s *sharedDecodes) retainShortDecodedMatches(sk shortDecodedMatchKey, matches []TextDLPMatch) {
+func (s *sharedDecodes) retainShortDecodedMatches(sk shortDecodedMatchKey, matches []TextDLPMatch, epoch uint64) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.released || s.epoch != epoch {
+		return
+	}
 	if _, ok := s.shortDecodedMatches[sk]; ok {
 		return
 	}
@@ -649,6 +1577,20 @@ func (s *sharedDecodes) retainShortDecodedMatches(sk shortDecodedMatchKey, match
 	sk.text = strings.Clone(sk.text)
 	s.shortDecodedMatches[sk] = matches
 	s.shortDecodedBytes += cost
+}
+
+// seedCleanStore is the message-scoped record of segments whose seed
+// candidates were proved clean: the receipt store for receipt scans, else the
+// store this scan shares with the message's other views. Nil keeps every
+// segment decode.
+func (m *decodingMemo) seedCleanStore() *sharedDecodes {
+	if m == nil {
+		return nil
+	}
+	if m.receiptDecodes != nil {
+		return m.receiptDecodes
+	}
+	return m.shared
 }
 
 func (s *sharedDecodes) hasSeedCleanSeg(seg string, minWords int, verifyChecksum bool) bool {
@@ -723,16 +1665,25 @@ var loweredViewSize = int(reflect.TypeFor[dlpLoweredBytes]().Size())
 // the byte summary an in-flight matcher is using.
 func (s *sharedDecodes) loweredFor(text string) dlpLoweredBytes {
 	s.mu.Lock()
-	if index, ok := s.lowered[text]; ok {
-		value := s.loweredValues[index]
-		s.mu.Unlock()
-		return value
+	epoch, released := s.epoch, s.released
+	if !released {
+		if index, ok := s.lowered[text]; ok {
+			value := s.loweredValues[index]
+			s.mu.Unlock()
+			return value
+		}
 	}
 	s.mu.Unlock()
 	var value dlpLoweredBytes
 	value.add(text)
+	if released {
+		return value
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.released || s.epoch != epoch {
+		return value
+	}
 	if index, ok := s.lowered[text]; ok {
 		return s.loweredValues[index]
 	}
@@ -764,17 +1715,42 @@ func (s *sharedDecodes) loweredFor(text string) dlpLoweredBytes {
 
 func (s *sharedDecodes) normalize(text string) string {
 	s.mu.Lock()
+	epoch, released := s.epoch, s.released
 	normalized, ok := s.store.normalized[text]
 	s.mu.Unlock()
-	if ok {
+	if ok && !released {
 		return normalized
 	}
 	if s.work != nil {
 		s.work.normalizeBytes.Add(uint64(len(text)))
 	}
 	normalized = normalize.ForDLP(text)
+	if released {
+		return normalized
+	}
 	s.mu.Lock()
-	s.store.retainNormalized(text, normalized)
+	if s.released || s.epoch != epoch {
+		s.mu.Unlock()
+		return normalized
+	}
+	before := s.store.retainedBytes
+	_, existed := s.store.normalized[text]
+	if !existed {
+		retainKey := text
+		retainVal := normalized
+		if s.streamScoped && len(retainKey) <= streamSharedMaxKeyBytes {
+			retainKey = strings.Clone(retainKey)
+			if retainVal == text {
+				retainVal = retainKey
+			}
+		}
+		s.store.retainNormalized(retainKey, retainVal)
+		if s.streamScoped && len(retainKey) > streamSharedMaxKeyBytes {
+			if _, added := s.store.normalized[retainKey]; added {
+				s.ephemeralNorms = append(s.ephemeralNorms, ephemeralNormEntry{key: retainKey, cost: s.store.retainedBytes - before})
+			}
+		}
+	}
 	if cached, retained := s.store.normalized[text]; retained {
 		normalized = cached
 	}
@@ -978,16 +1954,17 @@ func (m *decodingMemo) decodeRunAfterBase(text string, includeURL bool, minPrefi
 		return decoded
 	}
 	key := decodingMemoKey{text: text, includeURL: includeURL, minPrefix: minPrefix, knownCredit: mode.knownCredit, inbound: m.inbound, reportWorkLimits: mode.reportWorkLimits}
-	if minPrefix == 0 && !m.inbound {
+	if minPrefix == 0 {
 		key.knownMinimum = m.knownPrefixMinimum
 	}
 	if m.shared != nil {
-		result, retained := m.shared.decodeDetailedAfter(key, &prior, base)
+		result, retained := m.shared.decodeDetailedAfterWithArena(key, &prior, base, m.arenaAllowed)
 		run.record(key, result)
 		if !result.complete {
 			m.incomplete = true
 		}
-		if decodeRunFeedsReassembly(result.complete, m.inbound, result.resumed) {
+		if decodeRunFeedsReassembly(result.complete, m.inbound, result.resumed) &&
+			(len(result.views) > 0 || m.reassemblyDeferred || m.reassemblyPlan == nil || len(text) >= m.reassemblyPlan.assembled.nestedMinimum) {
 			kind, _ := m.viewKind(text)
 			previous, observed := m.reassemblyDecoded[key]
 			if !observed || !previous.textual() && kind.textual() {
@@ -1124,7 +2101,7 @@ func (m *decodingMemo) observeNormalization(text, normalized string) {
 // decoder view's normalization the text kind.
 func (m *decodingMemo) normalizeUntracked(text string) string {
 	if m != nil && m.cardText {
-		return normalize.ForCardText(text)
+		return m.normalizeCard(text)
 	}
 	if m == nil {
 		return normalize.ForDLP(text)
@@ -1228,11 +2205,11 @@ func (m *decodingMemo) matchDecodedKeyWithNormalization(key decodedMatchKey, run
 		if m != nil && m.cardText {
 			normalized = m.normalizeWithRun(key.text, nil)
 		} else {
-			normalized = normalize.ForCardText(key.text)
+			normalized = m.normalizeCard(key.text)
 		}
-		var lowered dlpLoweredBytes
-		lowered.add(normalized)
-		return key.match(normalized, &lowered, m)
+		// Card-only matching uses its compiled card indices. The byte
+		// summary is used only by the general pattern prefilter.
+		return key.match(normalized, nil, m)
 	}
 
 	if m != nil && m.keywordMode && !key.core {
@@ -1374,14 +2351,21 @@ func (s *sharedDecodes) receiptGrammarMatch(shape *assembledShape, data []byte) 
 		return shape.matchGrammar(data)
 	}
 	s.mu.Lock()
+	epoch, released := s.epoch, s.released
 	result, ok := s.receiptGrammar[shape][string(data)]
 	s.mu.Unlock()
-	if ok {
+	if ok && !released {
 		return result
 	}
 	result = shape.matchGrammar(data)
+	if released {
+		return result
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.released || s.epoch != epoch {
+		return result
+	}
 	const entryOverhead = 32
 	cost := len(data) + entryOverhead
 	if cost <= maxDecodeTotalBytes-s.receiptGrammarBytes {
@@ -1399,4 +2383,20 @@ func (s *sharedDecodes) receiptGrammarMatch(shape *assembledShape, data []byte) 
 		}
 	}
 	return result
+}
+
+// normalizeCard borrows only existing DLP normalization output. Line and
+// table delimiters need the distinct card projection. Never add a cache entry
+// or transfer a scan's accounting, ancestry or results to another pass.
+func (m *decodingMemo) normalizeCard(text string) string {
+	if m != nil && m.shared != nil && len(text) >= 256 && !strings.ContainsAny(text, "\r\n\t") {
+		shared := m.shared
+		shared.mu.Lock()
+		normalized, ok := shared.store.normalized[text]
+		shared.mu.Unlock()
+		if ok {
+			return normalized
+		}
+	}
+	return normalize.ForCardText(text)
 }

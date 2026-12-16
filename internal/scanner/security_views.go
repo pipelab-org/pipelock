@@ -130,13 +130,22 @@ func (s *Scanner) decodedKnownSecretViewsAfter(text string, decodes *decodingMem
 			}
 		}
 	}
-	for _, segment := range textDLPSegments(text) {
+	// Consume segments in the same order without allocating the complete
+	// list. The decoder still owns its own budget and continuation state.
+	visitKnownSeg := func(segment string, _ int) bool {
 		if decodes.stopRequested() {
-			return views
+			return false
 		}
 		if segment != text {
 			add(segment, false)
 		}
+		return true
+	}
+	if minimum < dlpMinSegmentLen || !func() bool {
+		w, ok := decodes.lookupArenaWindow(text)
+		return ok && w.arena.WalkLongSegments(text, w.rawL, w.rawR, minimum, visitKnownSeg)
+	}() {
+		walkTextDLPSegments(text, visitKnownSeg)
 	}
 	return views
 }
@@ -168,7 +177,23 @@ type knownSecretRoots struct {
 }
 
 func newKnownSecretRoots(original string) knownSecretRoots {
-	text := normalize.ForDLP(original)
+	return makeKnownSecretRoots(original, normalize.ForDLP(original))
+}
+
+// Borrow only an exact ForDLP result. The two decodings still run on every call.
+func (m *decodingMemo) knownRoots(original string) knownSecretRoots {
+	if m != nil && m.shared != nil && !m.cardText {
+		m.shared.mu.Lock()
+		text, ok := m.shared.store.normalized[original]
+		m.shared.mu.Unlock()
+		if ok {
+			return makeKnownSecretRoots(original, text)
+		}
+	}
+	return newKnownSecretRoots(original)
+}
+
+func makeKnownSecretRoots(original, text string) knownSecretRoots {
 	return knownSecretRoots{original: original, decoded: IterativeDecode(text), percent: iterativePercentDecode(text)}
 }
 

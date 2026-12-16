@@ -425,10 +425,40 @@ const ZalgoSuspiciousThreshold = 3
 // A run that begins at string start with no base character is still counted -
 // a stream of combining marks with no base is pathological either way.
 func ZalgoDensity(s string) int {
+	// Every Unicode combining mark (category Mn) is U+0300 or higher, so an
+	// ASCII string cannot contain one. The stream benches are ASCII prose.
+	for i := 0; i < len(s); i++ {
+		if s[i] >= utf8.RuneSelf {
+			return zalgoDensityRunes(s)
+		}
+	}
+	return 0
+}
+
+// Repeated scans of overlapping text can classify BMP marks with one
+// bit lookup. Derive membership from the running Go Unicode version.
+var nonspacingMarks = func() [1024]uint64 {
+	var bits [1024]uint64
+	for r := rune(0); r <= 0xffff; r++ {
+		if unicode.Is(unicode.Mn, r) {
+			bits[r/64] |= 1 << (r % 64)
+		}
+	}
+	return bits
+}()
+
+func isNonspacingMark(r rune) bool {
+	if r >= 0 && r <= 0xffff {
+		return nonspacingMarks[r/64]&(1<<(r%64)) != 0
+	}
+	return unicode.Is(unicode.Mn, r)
+}
+
+func zalgoDensityRunes(s string) int {
 	maxRun := 0
 	cur := 0
 	for _, r := range s {
-		if unicode.Is(unicode.Mn, r) {
+		if isNonspacingMark(r) {
 			cur++
 			if cur > maxRun {
 				maxRun = cur
@@ -748,9 +778,16 @@ func ForMatchingSpaced(s string) string {
 // that ForMatching removes, before or after compatibility folding. Exactly
 // then does ForMatchingSpaced differ from ForMatching.
 func ContainsInvisible(s string) bool {
-	return strings.ContainsFunc(s, func(r rune) bool {
-		return isMatchingStripped(r) || foldsToInvisible(r)
-	})
+	for _, r := range s {
+		if r <= 0xffff {
+			if scalarProperties[r]&invisibleFlag != 0 {
+				return true
+			}
+		} else if isMatchingStripped(r) || foldsToInvisible(r) {
+			return true
+		}
+	}
+	return false
 }
 
 // foldsToInvisible reports whether the compatibility decomposition of r holds
@@ -984,4 +1021,34 @@ func toolTextNormalize(s string, controls func(string) string) string {
 	s = Leetspeak(s)
 	s = Whitespace(s)
 	return s
+}
+
+const (
+	invisibleFlag byte = 1 << iota
+	lowerFlag
+)
+
+// Derive both properties from the same Unicode tables used by the full
+// operations. A RuneError may denote malformed input, which ToLower repairs.
+var scalarProperties = func() (table [65536]byte) {
+	for r := rune(0); r <= 0xffff; r++ {
+		if isMatchingStripped(r) || foldsToInvisible(r) {
+			table[r] |= invisibleFlag
+		}
+		if unicode.ToLower(r) != r || r == utf8.RuneError {
+			table[r] |= lowerFlag
+		}
+	}
+	return table
+}()
+
+// LowerText returns strings.ToLower(text). For scripts without case,
+// avoid searching Unicode case ranges again for every scalar in every view.
+func LowerText(text string) string {
+	for _, r := range text {
+		if r > 0xffff || scalarProperties[r]&lowerFlag != 0 {
+			return strings.ToLower(text)
+		}
+	}
+	return text
 }

@@ -4,10 +4,13 @@
 package extract
 
 import (
+	"errors"
 	"strconv"
 	"strings"
 	"testing"
 	"unicode/utf8"
+
+	"github.com/luckyPipewrench/pipelock/internal/normalize"
 )
 
 func joinedViews(views []FieldTailView) []string {
@@ -97,8 +100,8 @@ func TestFieldTailsBoundedAndEvictedPathFailsClosed(t *testing.T) {
 	long := strings.Repeat("é", FieldTailBytes)
 	tails.Advance(ParseFieldTailFrame([]byte(`{"long":"`+long+`"}`)), false)
 	for path, state := range tails.tails {
-		if len(state.text) > FieldTailBytes || !utf8.ValidString(state.text) {
-			t.Fatalf("tail %q not bounded on a rune boundary: len=%d", path, len(state.text))
+		if state.text.Len() > normalize.StreamTailMaxBytes || !utf8.ValidString(state.text.String()) {
+			t.Fatalf("tail %q not bounded on a rune boundary: len=%d", path, state.text.Len())
 		}
 	}
 }
@@ -290,8 +293,8 @@ func TestFieldTailsStreamTextKeepsFrameEndAndIndexedMembers(t *testing.T) {
 	long := NewFieldTails("")
 	long.Advance(ParseFieldTailFrame([]byte(`{"tool_calls":[{"index":0,"arguments":"`+strings.Repeat("a", 630)+`one-"}]}`)), false)
 	got := joinedViews(long.Views(ParseFieldTailFrame([]byte(`{"tool_calls":[{"index":4,"arguments":"two"}]}`))))
-	if len(got) != 1 || !strings.HasSuffix(got[0], "one-two") {
-		t.Fatalf("long frame views = %q, want a join ending one-two", got)
+	if len(got) != 2 || len(got[0]) <= len(got[1]) || !strings.HasSuffix(got[0], "one-two") || !strings.HasSuffix(got[1], "one-two") {
+		t.Fatalf("long frame views = %q, want both windows ending one-two", got)
 	}
 	member := NewFieldTails("")
 	member.Advance(ParseFieldTailFrame([]byte(`{"choices":[{"index":0,"delta":{"payload":"one-","role":"assistant"}}]}`)), false)
@@ -359,4 +362,68 @@ func TestFieldTailsPreservesRepeatedTextOccurrences(t *testing.T) {
 			t.Fatal("repeated evicted text lost its history without failing closed")
 		}
 	})
+}
+
+func TestFieldTailsBudgetRefusalStillTracksPath(t *testing.T) {
+	// A path that arrives after the connection budget is spent is still
+	// tracked with its raw window. Dropping it would leave its next value
+	// unjoined without Incomplete reporting that.
+	budget := normalize.NewStreamTailBudget(1)
+	tails := NewFieldTails("")
+	tails.UseBudget(budget)
+	tails.Advance(ParseFieldTailFrame([]byte(`{"delta":"morning "}`)), false)
+	if !errors.Is(tails.TailLost(), normalize.ErrStreamTailBudget) {
+		t.Fatalf("TailLost = %v, want ErrStreamTailBudget", tails.TailLost())
+	}
+	next := ParseFieldTailFrame([]byte(`{"delta":"walk"}`))
+	if tails.Incomplete(next) {
+		t.Fatal("tracked path reported incomplete")
+	}
+	joined := joinedViews(tails.Views(next))
+	if len(joined) == 0 || joined[0] != "morning walk" {
+		t.Fatalf("views = %q, want the field joined with its earlier value", joined)
+	}
+	tails.Advance(next, true)
+	if tails.TailLost() != nil {
+		t.Fatal("reset kept the lost-tail state")
+	}
+}
+
+func TestFieldTailsAppendViewIncludesRuneAlignedSuffix(t *testing.T) {
+	tails := NewFieldTails("")
+	first := "朝" + strings.Repeat("A", FieldTailBytes-2)
+	tails.Advance(ParseFieldTailFrame([]byte(`{"delta":"`+first+`"}`)), false)
+	views := tails.Views(ParseFieldTailFrame([]byte(`{"delta":"B"}`)))
+	joined := joinedViews(views)
+	wantRuneAligned := strings.Repeat("A", FieldTailBytes-2) + "B"
+	found := false
+	for _, v := range joined {
+		if v == wantRuneAligned {
+			found = true
+			break
+		}
+	}
+	if !found {
+		t.Fatalf("expected rune-aligned 512-byte suffix view %q (len=%d) in %d views", wantRuneAligned[:16]+"...", len(wantRuneAligned), len(joined))
+	}
+}
+
+func TestFieldTailsRawValueViewIncludesRuneAlignedTail(t *testing.T) {
+	tails := NewFieldTails("")
+	first := "朝" + strings.Repeat("A", FieldTailBytes-2)
+	tails.Advance(ParseFieldTailFrame([]byte(`{"delta":"`+first+`"}`)), false)
+	second := "ZB" + strings.Repeat(" ", FieldTailBytes-1)
+	views := tails.Views(ParseFieldTailFrame([]byte(`{"delta":"` + second + `"}`)))
+	joined := joinedViews(views)
+	want := strings.Repeat("A", FieldTailBytes-2) + "B" + strings.Repeat(" ", FieldTailBytes-1)
+	found := false
+	for _, v := range joined {
+		if v == want {
+			found = true
+			break
+		}
+	}
+	if !found {
+		t.Fatalf("expected rune-aligned raw-value stream view (len=%d) in %d views", len(want), len(joined))
+	}
 }

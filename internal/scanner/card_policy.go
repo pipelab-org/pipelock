@@ -45,6 +45,9 @@ func (s *Scanner) corroboratedCardMatches(text string) []TextDLPMatch {
 }
 
 func (s *Scanner) scanCorroboratedCardView(text, key string) []TextDLPMatch {
+	if (key == "" || !carddlp.CorroboratedKey(key)) && !carddlp.MayBeCorroborated(text) {
+		return nil
+	}
 	text = normalize.ForCardText(text)
 	var matches []TextDLPMatch
 	for _, idx := range s.dlpCardPatternIndices {

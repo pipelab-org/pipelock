@@ -54,6 +54,7 @@ func (s *Scanner) textURLCardMatches(ctx context.Context, text string, decodes *
 	if decodes != nil && decodes.cardSource {
 		if decodes.urlCardDecodes == nil {
 			urlDecodes := textDecodingMemo(decodes.shared, decodes.reassemblyInbound, decodes.assembledAllowance, decodes.reassemblyKindInsensitive)
+			urlDecodes.arenaAllowed = decodes.arenaAllowed
 			urlDecodes.scanCtx, urlDecodes.scanStop = ctx, decodes.scanStop
 			// As for the ordinary card-only pass, decoder work uses inbound
 			// accounting; final terminal policy keeps the parent direction.

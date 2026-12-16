@@ -151,10 +151,22 @@ func indexDataImagePrefix(text string) int {
 	if len(text) < len(dataImagePrefix) {
 		return -1
 	}
-	for i := 0; i <= len(text)-len(dataImagePrefix); i++ {
+	// Case folding cannot change the colon. Only compare prefixes aligned
+	// with that byte, including adjacent candidates after a miss.
+	const offset = len("data")
+	for start := 0; start <= len(text)-len(dataImagePrefix); {
+		n := strings.IndexByte(text[start+offset:], ':')
+		if n < 0 {
+			break
+		}
+		i := start + n
+		if i > len(text)-len(dataImagePrefix) {
+			break
+		}
 		if asciiEqualFold(text[i:i+len(dataImagePrefix)], dataImagePrefix) {
 			return i
 		}
+		start = i + 1
 	}
 	return -1
 }

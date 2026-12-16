@@ -327,3 +327,36 @@ func TestRetainChargesEachKeyOnce(t *testing.T) {
 		t.Fatalf("second retain of one normalized text charged %d bytes, first %d", m.retainedBytes, charged)
 	}
 }
+
+func TestSharedDecodesSeedCleanScope(t *testing.T) {
+	sc := MustNew(testConfig())
+	t.Cleanup(sc.Close)
+	const segment = "springgardenweatherreport"
+	ctx, release := WithSharedDecodes(t.Context())
+	store := sharedDecodesFrom(ctx)
+	sc.ScanTextForDLPWithCardView(ctx, segment, segment)
+	if !store.hasSeedCleanSeg(segment, sc.seedMinWords, sc.seedVerifyChecksum) {
+		t.Error("clean segment was not recorded")
+	}
+	if store.hasSeedCleanSeg(segment, sc.seedMinWords+1, sc.seedVerifyChecksum) ||
+		store.hasSeedCleanSeg(segment, sc.seedMinWords, !sc.seedVerifyChecksum) {
+		t.Error("clean segment reused across seed settings")
+	}
+	// Verify clearAllLocked cleanup directly on a controlled store independent of pool reuse.
+	controlled := &sharedDecodes{}
+	controlled.addSeedCleanSeg(segment, sc.seedMinWords, sc.seedVerifyChecksum)
+	if !controlled.hasSeedCleanSeg(segment, sc.seedMinWords, sc.seedVerifyChecksum) {
+		t.Fatal("controlled store did not record clean segment")
+	}
+	controlled.mu.Lock()
+	controlled.clearAllLocked()
+	controlled.mu.Unlock()
+	if controlled.hasSeedCleanSeg(segment, sc.seedMinWords, sc.seedVerifyChecksum) {
+		t.Error("clean segment survived controlled store clearAllLocked")
+	}
+	release()
+	next := sharedDecodeContext(t)
+	if sharedDecodesFrom(next).hasSeedCleanSeg(segment, sc.seedMinWords, sc.seedVerifyChecksum) {
+		t.Error("clean segment leaked to next borrower")
+	}
+}

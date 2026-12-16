@@ -24,6 +24,7 @@ type assembledShape struct {
 	minimum      int
 	window       int
 	minDigits    uint8
+	minDigitRun  int
 	local        *regexp.Regexp
 	validate     *compiledPattern
 	validateRule bool
@@ -52,6 +53,7 @@ func newAssembledShape(id int, expr string) (*assembledShape, error) {
 	if n := reassemblyMaxBytes(tree); n > 0 && n <= maxReassembledTokenLen {
 		s.window = n
 		s.minDigits = regexpTreeMinASCIIDigits(tree)
+		s.minDigitRun = regexpTreeMinDigitRun(tree)
 		s.local = mustCompileScannerRegexp(tree.String())
 	}
 	// Join the existing regex-derived shape analysis. A rune-length lower
@@ -142,107 +144,94 @@ func (s *assembledShape) compatible(offset, width, value int) bool {
 // maxAssembledPredecodeBytes bounds the raw view length for lazy per-(codec, phase)
 // lane pre-decoding during shape screening. Receipt fragments and short segments
 // fall well inside this bound; longer inputs retain the streaming origin cursor.
-const maxAssembledPredecodeBytes = 4096
+const maxAssembledPredecodeBytes = 65535 // lane digit counts are uint16; a lane is never longer than its text
 
 // disableAssembledPredecodeForTest forces the legacy streaming path for differential tests.
 var disableAssembledPredecodeForTest bool
 
-type assembledPredecodedLane struct {
-	ready       bool
-	data        []byte
-	digitPrefix []uint16
-	dataBuf     [256]byte
-	prefixBuf   [257]uint16
+// phaseTape packs accepted symbols once per codec. Every phase is a bit
+// offset in this same sequence, including phases starting mid-byte. Only
+// complete class runs need a contiguous grammar window.
+type phaseTape struct {
+	data, window []byte
+	bits         int
 }
 
-func (l *assembledPredecodedLane) init(text string, codec, phase int) {
-	if l.ready {
-		return
-	}
-	l.ready = true
+func (t *phaseTape) pack(text string, codec int) {
 	c := &reassemblyCodecs[codec]
-	maxOut := (len(text)*c.width + 7) / 8
-	var data []byte
-	var prefix []uint16
-	if maxOut <= len(l.dataBuf) {
-		data = l.dataBuf[:0]
-		prefix = l.prefixBuf[:1]
-		prefix[0] = 0
-	} else {
-		data = make([]byte, 0, maxOut)
-		prefix = make([]uint16, 1, maxOut+1)
+	size := len(text)*c.width/8 + 1
+	if cap(t.data) < size {
+		t.data = make([]byte, 0, size)
 	}
-	var bits uint32
-	nbits, drop := 0, phase*c.width
-	var digits uint16
-	for i := 0; i < len(text); i++ {
-		value := c.values[text[i]]
-		if value < 0 {
+	data := t.data[:0]
+	var acc uint16
+	n := 0
+	for i := range len(text) {
+		v := c.values[text[i]]
+		if v < 0 {
 			continue
 		}
-		if drop >= c.width {
-			drop -= c.width
-			continue
-		}
-		n := c.width - drop
-		drop = 0
-		bits = bits<<uint(n) | uint32(value)&uint32((1<<n)-1)
-		nbits += n
-		if nbits >= 8 {
-			nbits -= 8
-			b := byte(bits >> uint(nbits) & 255)
-			data = append(data, b)
-			if b >= '0' && b <= '9' {
-				digits++
-			}
-			prefix = append(prefix, digits)
+		acc = acc<<c.width | uint16(v&63)
+		n += c.width
+		if n >= 8 {
+			n -= 8
+			data = append(data, byte((acc>>n)&255))
 		}
 	}
-	l.data = data
-	l.digitPrefix = prefix
+	t.bits = len(data)*8 + n
+	// One trailing byte holds leftover bits or a zero for aligned reads.
+	t.data = append(data, byte((acc<<(8-n))&255))
 }
 
-func (s *assembledShape) runPredecoded(lane *assembledPredecodedLane, position assembledPosition, cache *assembledGrammarCache) (matched, laneDead bool) {
-	// Fast exact digit floor over the entire decoded lane: if the whole lane has
-	// fewer ASCII digits than s.minDigits, no sub-window can satisfy local.Match.
-	if s.local != nil && s.validate == nil && s.glued == nil && int(lane.digitPrefix[len(lane.data)]) < int(s.minDigits) {
-		return false, true
+func (t *phaseTape) at(bit int) byte {
+	i := bit / 8
+	pair := uint16(t.data[i])<<8 | uint16(t.data[i+1])
+	return byte((pair >> (8 - (bit & 7))) & 255)
+}
+
+func (s *assembledShape) runPredecoded(t *phaseTape, position assembledPosition, cache *assembledGrammarCache) bool {
+	width := reassemblyCodecs[position.codec].width
+	offset := position.phase * width
+	length := (t.bits - offset) / 8
+	count := (position.symbols - position.phase) * width / 8
+	if count <= 0 || count > length {
+		return false
 	}
-	c := &reassemblyCodecs[position.codec]
-	count := (position.symbols - position.phase) * c.width / 8
-	if count <= 0 || count > len(lane.data) {
-		return false, false
-	}
-	// Exact classRun over predecoded bytes.
 	required := min(s.minimum, maxReassembledTokenLen)
-	startByte := max(0, count-required)
 	consecutive := 0
-	for p := count - 1; p >= startByte; p-- {
-		if !s.members[lane.data[p]] {
+	for p := count - 1; p >= max(0, count-required); p-- {
+		if !s.members[t.at(offset+p*8)] {
 			break
 		}
 		consecutive++
 	}
 	if consecutive == 0 {
-		return false, false
+		return false
 	}
 	for p := count; consecutive < required; p++ {
-		if p >= len(lane.data) || !s.members[lane.data[p]] {
-			return false, false
+		if p >= length || !s.members[t.at(offset+p*8)] {
+			return false
 		}
 		consecutive++
 	}
-	// Exact grammarNear over predecoded bytes.
 	if s.local == nil {
-		return true, false
+		return true
 	}
 	window := s.window + utf8.UTFMax
 	lo := max(0, count-window)
-	hi := min(len(lane.data), lo+2*window)
-	if s.validate == nil && s.glued == nil && int(lane.digitPrefix[hi]-lane.digitPrefix[lo]) < int(s.minDigits) {
-		return false, false
+	hi := min(length, lo+2*window)
+	if cap(t.window) < hi-lo {
+		t.window = make([]byte, hi-lo)
 	}
-	return cache.receipt.receiptGrammarMatch(s, lane.data[lo:hi]), false
+	data := t.window[:hi-lo]
+	for i := range data {
+		data[i] = t.at(offset + (lo+i)*8)
+	}
+	// The old whole-lane digit floor is implied by this narrower floor.
+	if s.validate == nil && s.glued == nil && !hasMinimumASCIIDigits(data, s.minDigits) {
+		return false
+	}
+	return cache.receipt.receiptGrammarMatch(s, data)
 }
 
 // The symbol screen is a conservative bit projection. Confirm a complete
@@ -350,7 +339,9 @@ func (s *assembledShape) matchGrammar(data []byte) bool {
 	default:
 		// The digit floor is for this exact grammar and decoded window.
 		// The separate glued grammar has its own matching requirements.
-		result = (hasMinimumASCIIDigits(data, s.minDigits) && s.local.Match(data)) || s.gluedNear(string(data))
+		// Every match holds minDigitRun consecutive ASCII digits, so a window
+		// without that run cannot match the local grammar.
+		result = (hasMinimumASCIIDigits(data, s.minDigits) && hasASCIIDigitRun(data, s.minDigitRun) && s.local.Match(data)) || s.gluedNear(string(data))
 	}
 	return result
 }

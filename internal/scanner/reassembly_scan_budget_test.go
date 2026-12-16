@@ -4,6 +4,7 @@
 package scanner
 
 import (
+	"encoding/base64"
 	"fmt"
 	"testing"
 
@@ -65,5 +66,27 @@ func TestReassemblyIdenticalLaneCharges(t *testing.T) {
 	}
 	if b.used != 4 {
 		t.Fatalf("identical lane charged %d bytes, want 4", b.used)
+	}
+}
+
+// Nested layers share a byte allowance. Each distinct marker admits both
+// base64 alphabets even when the previous layer admitted the same codecs.
+func TestReassemblyRepeatedCodecAdmission(t *testing.T) {
+	p := reassemblyMarkerPlan(t)
+	const first, second = "MARK1000", "MARK2000"
+	const cost = 2 * (len(first) + len(second))
+	for _, remaining := range []int{cost, cost - 1} {
+		b := freshNestedBudget()
+		b.used = maxDecodeTotalBytes - remaining
+		assembledLayer(p, base64.StdEncoding.EncodeToString([]byte(first)), b, 0)
+		wantAfterFirst := maxDecodeTotalBytes - remaining + 2*len(first)
+		if b.used != wantAfterFirst || b.incomplete {
+			t.Errorf("allowance %d after first marker: used %d (want %d), incomplete %v",
+				remaining, b.used, wantAfterFirst, b.incomplete)
+		}
+		assembledLayer(p, base64.StdEncoding.EncodeToString([]byte(second)), b, 0)
+		if b.used != maxDecodeTotalBytes || b.incomplete != (remaining < cost) {
+			t.Errorf("allowance %d: charged %d, incomplete %v", remaining, b.used-(maxDecodeTotalBytes-remaining), b.incomplete)
+		}
 	}
 }
