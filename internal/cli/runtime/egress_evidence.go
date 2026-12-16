@@ -964,7 +964,14 @@ func (m *egressEvidenceManager) reportHooksSnapshot() reportWriteHooks {
 
 func (m *egressEvidenceManager) publishRetired(retired *egressGeneration, hooks reportWriteHooks, done chan<- error) {
 	m.publishMu.Lock()
-	defer m.publishMu.Unlock()
+	publishLocked := true
+	unlockPublish := func() {
+		if publishLocked {
+			publishLocked = false
+			m.publishMu.Unlock()
+		}
+	}
+	defer unlockPublish()
 
 	shouldAbort := func() bool {
 		if retired.pubTimedOut.Load() {
@@ -1014,10 +1021,10 @@ func (m *egressEvidenceManager) publishRetired(retired *egressGeneration, hooks 
 	m.mu.Unlock()
 	if !aborted {
 		// Deliver completion immediately once rename and live-state commit have
-		// linearized so a slow best-effort directory sync cannot revoke an
-		// already-installed clean report. Use the pre-captured hooks snapshot so
-		// post-done sync never races with callers updating test hooks.
+		// linearized, and release publishMu before best-effort directory sync
+		// so a slow sync cannot revoke this run or block later generations.
 		done <- err
+		unlockPublish()
 		if err == nil && hooks.writeFn == nil {
 			m.syncReportDirWith(hooks.syncDirFn)
 		}
@@ -1025,20 +1032,24 @@ func (m *egressEvidenceManager) publishRetired(retired *egressGeneration, hooks 
 	}
 	// If timeout or superseding happened while os.Rename was already in
 	// flight, we still hold publishMu (blocking newer writers) and must
-	// replace or remove the clean report just installed on disk.
+	// replace or remove the clean report just installed on disk before
+	// releasing publishMu for any best-effort directory sync.
+	needDirSync := false
 	if wroteClean {
 		unverified := report
 		unverified.Status = "unverified"
-		if m.writeReportFile(reportWriteRequest{
+		needDirSync = m.writeReportFile(reportWriteRequest{
 			gen:        retired.activationSeq,
 			reg:        retired.reg,
 			report:     unverified,
 			session:    retired.run.Session(),
 			policyHash: retired.policyHash,
 			hooks:      hooks,
-		}) == nil && hooks.writeFn == nil {
-			m.syncReportDirWith(hooks.syncDirFn)
-		}
+		}) == nil && hooks.writeFn == nil
+	}
+	unlockPublish()
+	if needDirSync {
+		m.syncReportDirWith(hooks.syncDirFn)
 	}
 	done <- nil
 }

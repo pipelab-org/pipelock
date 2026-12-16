@@ -638,6 +638,20 @@ func reverseTargetURL(upstream *url.URL, r *http.Request) string {
 	return target.String()
 }
 
+func reverseTargetCoversPathQuery(targetURL string, reqURL *url.URL) bool {
+	if reqURL == nil || reqURL.RawQuery == "" {
+		return false
+	}
+	parsed, err := url.Parse(targetURL)
+	if err != nil {
+		return false
+	}
+	if !strings.HasSuffix(parsed.EscapedPath(), reqURL.EscapedPath()) {
+		return false
+	}
+	return parsed.RawQuery == reqURL.RawQuery || strings.HasSuffix(parsed.RawQuery, "&"+reqURL.RawQuery)
+}
+
 func joinReversePaths(basePath, reqPath string) string {
 	baseSlash := strings.HasSuffix(basePath, "/")
 	reqSlash := strings.HasPrefix(reqPath, "/")
@@ -1206,10 +1220,11 @@ func (rp *ReverseProxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request)
 		}
 		filteredMatches, audienceAllows := sc.FilterTextDLPMatchesForDestination(pathDLP.Matches, targetURL, "url")
 		// Preserve only query-qualified grants already validated by sc.Scan on
-		// the full HTTPS targetURL in submit profile (matching pathQuery suffix
-		// and a clean path without its query), matching exact valueIdentity so
-		// distinct encoded or smuggled tokens are never exempted.
-		if len(submitURLAllows) > 0 && len(filteredMatches) > 0 && r.URL.RawQuery != "" && strings.HasSuffix(targetURL, pathQuery) {
+		// the full HTTPS targetURL in submit profile (matching path and merged
+		// query even when the upstream has a fixed query parameter, with a clean
+		// path without its query), matching exact valueIdentity so distinct
+		// encoded or smuggled tokens are never exempted.
+		if len(submitURLAllows) > 0 && len(filteredMatches) > 0 && reverseTargetCoversPathQuery(targetURL, r.URL) {
 			pathOnlyDLP := sc.ScanTextForDLP(r.Context(), r.URL.EscapedPath())
 			if pathOnlyDLP.Err() == nil && !pathOnlyDLP.Incomplete && pathOnlyDLP.Clean {
 				filteredMatches = sc.FilterQualifiedURLQueryMatches(filteredMatches, submitURLAllows, submitURLWarns)

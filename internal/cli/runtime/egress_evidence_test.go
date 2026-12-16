@@ -930,14 +930,26 @@ func TestServerEgressEvidenceBoundedCloseTimeout(t *testing.T) {
 		}
 
 		// Both /stats and last-report.json must agree on checked_no_findings
-		// even while best-effort directory sync is still running.
+		// even while best-effort directory sync is still running, and a second
+		// rotation must publish promptly without blocking behind the stalled sync.
 		got, ok := m.LastClosedReport()
 		if !ok || got.Status != "checked_no_findings" {
 			t.Fatalf("LastClosedReport = (%+v, %v), want checked_no_findings", got, ok)
 		}
 		diskDoc := readReportFile(t, m.recDir)
-		if diskDoc.Report.Status != "checked_no_findings" {
-			t.Fatalf("last-report.json status = %q, want checked_no_findings", diskDoc.Report.Status)
+		if diskDoc.Report.Status != "checked_no_findings" || diskDoc.Generation != 1 {
+			t.Fatalf("last-report.json = (gen=%d status=%q), want (1, checked_no_findings)", diskDoc.Generation, diskDoc.Report.Status)
+		}
+
+		if err := m.Rotate(cfg, sc); err != nil {
+			t.Fatalf("second Rotate while first dir sync is stalled: %v", err)
+		}
+		if got2, ok2 := m.LastClosedReport(); !ok2 || got2.Status != "checked_no_findings" {
+			t.Fatalf("second LastClosedReport = (%+v, %v), want checked_no_findings", got2, ok2)
+		}
+		diskDoc2 := readReportFile(t, m.recDir)
+		if diskDoc2.Report.Status != "checked_no_findings" || diskDoc2.Generation != 2 {
+			t.Fatalf("second last-report.json = (gen=%d status=%q), want (2, checked_no_findings)", diskDoc2.Generation, diskDoc2.Report.Status)
 		}
 
 		releaseUnblock()

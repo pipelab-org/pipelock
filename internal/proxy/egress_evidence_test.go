@@ -10,6 +10,7 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
@@ -139,6 +140,25 @@ func observeAllReverseSites(t *testing.T, run *egresswriter.Run, start, end time
 			t.Fatalf("observe %s: %v", site.ID, err)
 		}
 	}
+}
+
+func readSignedReverseDecisions(t *testing.T, recDir, session string) []egressevidence.Decision {
+	t.Helper()
+	var decisions []egressevidence.Decision
+	if err := recorder.WalkSessionHistory(recDir, session, func(e recorder.Entry) error {
+		var env struct {
+			Payload struct {
+				Decision egressevidence.Decision `json:"decision"`
+			} `json:"payload"`
+		}
+		if err := json.Unmarshal(e.RawDetail, &env); err == nil && env.Payload.Decision.DecisionID != "" {
+			decisions = append(decisions, env.Payload.Decision)
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("walk session history: %v", err)
+	}
+	return decisions
 }
 
 func TestReverseProxyEgressEvidenceVerifiedAndMissing(t *testing.T) {
@@ -559,6 +579,7 @@ func TestReverseProxyEgressEvidenceCorePatternAudienceDefaultsDisabled(t *testin
 			cfg.FlightRecorder.Enabled = true
 			cfg.FlightRecorder.RequireReceipts = true
 			cfg.ApplyDefaults()
+			cfg.Internal = nil
 
 			sc := scanner.MustNew(cfg)
 			t.Cleanup(sc.Close)
@@ -1039,6 +1060,9 @@ func TestReverseProxyEgressEvidenceQualifiedGitHubBlobSAS(t *testing.T) {
 	cfg.FlightRecorder.Enabled = true
 	cfg.FlightRecorder.RequireReceipts = true
 	cfg.ApplyDefaults()
+	// Disable DNS SSRF lookups after ApplyDefaults so unit tests never depend
+	// on external DNS resolution for the public attestation hostname.
+	cfg.Internal = nil
 
 	sc := scanner.MustNew(cfg)
 	t.Cleanup(sc.Close)
@@ -1055,7 +1079,8 @@ func TestReverseProxyEgressEvidenceQualifiedGitHubBlobSAS(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	rec, err := recorder.NewWithScanner(recorder.Config{Enabled: true, Dir: t.TempDir(), Redact: true, SignCheckpoints: true}, sc, priv)
+	recDir := t.TempDir()
+	rec, err := recorder.NewWithScanner(recorder.Config{Enabled: true, Dir: recDir, Redact: true, SignCheckpoints: true}, sc, priv)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1171,8 +1196,46 @@ func TestReverseProxyEgressEvidenceQualifiedGitHubBlobSAS(t *testing.T) {
 
 	start, end := run.Seal()
 	observeAllReverseSites(t, run, start, end)
-	if got := run.Report(); got.Status != "findings" || got.Observed.Decisions < 1 || !got.Observed.PairedAll {
-		t.Fatalf("report = %+v, want findings with handler-recorded paired decisions", got)
+	if got := run.Report(); got.Status != "findings" || got.Observed.Decisions != 2 || !got.Observed.PairedAll {
+		t.Fatalf("report = %+v, want findings with 2 paired decisions (1 qualified permit + 1 smuggled block)", got)
+	}
+	wantPermitRef := egressRuleID("audience.Azure SAS Token." + scanner.AudienceRuleGitHubAttestationBundleSAS)
+	var sawPermit, sawBlock bool
+	for _, dec := range readSignedReverseDecisions(t, recDir, run.Session()) {
+		if dec.SiteID != SiteReverseURLTarget || dec.Phase != egressevidence.PhaseIntent {
+			continue
+		}
+		if dec.FindingDisposition == egressevidence.FindingAuthorize &&
+			dec.Authorization.Kind == egressevidence.AuthorizationPermit &&
+			dec.Authorization.Ref == wantPermitRef &&
+			dec.Authorization.Origin == egressevidence.PolicyOriginBuiltin {
+			sawPermit = true
+		}
+		if dec.FindingDisposition == egressevidence.FindingBlock {
+			sawBlock = true
+		}
+	}
+	if !sawPermit || !sawBlock {
+		t.Fatalf("expected both qualified permit and smuggled block on SiteReverseURLTarget, got sawPermit=%v sawBlock=%v", sawPermit, sawBlock)
+	}
+
+	// Verify the same qualified SAS still forwards when the submit upstream
+	// carries a benign fixed query parameter (?download=1).
+	fixedUpstreamURL, err := url.Parse(cfg.ReverseProxy.Upstream + "?download=1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	fixedForwarded := false
+	rpFixed := NewReverseProxy(fixedUpstreamURL, &cfgPtr, &scPtr, audit.NewNop(), metrics.New(), nil, nil, nil)
+	attachTestReceiptEmitter(t, rpFixed, cfg, sc, priv)
+	rpFixed.proxy.Transport = roundTripperFunc(func(r *http.Request) (*http.Response, error) {
+		fixedForwarded = true
+		return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: io.NopCloser(strings.NewReader("{}")), Request: r}, nil
+	})
+	fixedW := httptest.NewRecorder()
+	rpFixed.ServeHTTP(fixedW, httptest.NewRequestWithContext(t.Context(), http.MethodGet, reqPath, nil))
+	if fixedW.Code != http.StatusOK || !fixedForwarded {
+		t.Fatalf("fixed-query upstream qualified SAS = (status=%d forwarded=%v), want (200, true), body=%s", fixedW.Code, fixedForwarded, fixedW.Body.String())
 	}
 
 	// Ordinary Azure SAS allowlist must NOT be broadened to the blob host, and
@@ -1378,6 +1441,7 @@ func TestReverseProxyEgressEvidenceQualifiedSignInBearer(t *testing.T) {
 			cfg.FlightRecorder.Enabled = true
 			cfg.FlightRecorder.RequireReceipts = true
 			cfg.ApplyDefaults()
+			cfg.Internal = nil
 
 			sc := scanner.MustNew(cfg)
 			t.Cleanup(sc.Close)
