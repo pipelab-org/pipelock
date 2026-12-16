@@ -1014,7 +1014,6 @@ func scanRequestBody(ctx context.Context, req BodyScanRequest) (_ []byte, final 
 	var audienceAllows []scanner.CredentialAudienceAllow
 	defer func() {
 		observed.found = observed.found || len(audienceAllows) > 0
-		observed.incomplete = observed.incomplete || ctx.Err() != nil
 		final.observed = observed
 		final.CredentialAudienceMismatches = scanner.TextDLPCredentialAudienceMismatches(final.DLPMatches, req.suppressTarget(), req.audienceSurface())
 		// An audience allow is evidence that a credential was delivered. A
