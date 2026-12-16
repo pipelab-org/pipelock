@@ -137,6 +137,18 @@
     "reason": "Produces signed lifecycle receipts."
   },
   {
+    "package": "internal/contract/egress",
+    "role": "refuses-v3",
+    "reason": "Verifies signed v2 secret-egress decision chains.",
+    "test": "TestReadDecisionsRefusesV3"
+  },
+  {
+    "package": "internal/contract/egresswriter",
+    "role": "refuses-v3",
+    "reason": "Writes signed v2 decisions and reads the dedicated session to report a closed run.",
+    "test": "TestRunReadbackRefusesV3"
+  },
+  {
     "package": "internal/contract/inference/ingest",
     "role": "refuses-v3",
     "reason": "Reads typed operational recorder entries for inference.",
