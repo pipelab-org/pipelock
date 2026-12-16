@@ -1255,6 +1255,9 @@ func (s *Server) Start(ctx context.Context) (startErr error) {
 		rpHandler.SetV2ReceiptEmitter(s.proxy.V2EmitterPtr())
 		if s.receiptWriter == nil {
 			rpHandler.SetEgressEvidenceRun(s.egressEvidence.RunPtr())
+			if s.egressEvidence != nil {
+				rpHandler.SetEgressEvidenceRotate(s.egressEvidence.RotateOnCapacity)
+			}
 		}
 		if s.egressEvidence != nil {
 			s.egressEvidence.Start(ctx, &lifecycleWG)

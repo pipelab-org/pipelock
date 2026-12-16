@@ -5,6 +5,7 @@ package egresswriter
 
 import (
 	"context"
+	"errors"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -19,17 +20,20 @@ import (
 // immutable policy generation, agent, session and destination. Never share a
 // run across scopes. A reload or restart needs a fresh run.
 type Run struct {
-	writer      *Writer
-	appendSlot  chan struct{}
-	sealed      chan struct{}
-	health      *egressevidence.HealthTracker
-	scope       egressevidence.HealthScope
-	required    bool
-	start       time.Time
-	mu          sync.Mutex
-	end         time.Time
-	active      int
-	interrupted atomic.Bool
+	writer       *Writer
+	appendSlot   chan struct{}
+	sealed       chan struct{}
+	health       *egressevidence.HealthTracker
+	scope        egressevidence.HealthScope
+	required     bool
+	start        time.Time
+	mu           sync.Mutex
+	end          time.Time
+	active       int
+	users        int
+	retiring     bool
+	usersDrained chan struct{}
+	interrupted  atomic.Bool
 }
 
 // NewRun takes the persistence posture from the effective recorder policy.
@@ -86,6 +90,13 @@ func (r *Run) MatchesPolicy(hash string, required bool) bool {
 	return r != nil && r.writer != nil && r.writer.cfg.PolicyHash == receipt.NormalizePolicyHash(hash) && r.required == required
 }
 
+// SamePolicy reports whether two runs share the exact same policy hash and
+// persistence posture, so capacity rotation never crosses a policy boundary.
+func (r *Run) SamePolicy(other *Run) bool {
+	return r != nil && other != nil && r.writer != nil && other.writer != nil &&
+		r.writer.cfg.PolicyHash == other.writer.cfg.PolicyHash && r.required == other.required
+}
+
 // Registry returns the immutable site registry pinned to this run.
 func (r *Run) Registry() *egressevidence.Registry {
 	if r == nil || r.writer == nil {
@@ -124,6 +135,69 @@ func (r *Run) Interrupt() {
 	}
 }
 
+// Interrupted reports whether the sticky interruption flag has been set.
+func (r *Run) Interrupted() bool {
+	return r == nil || r.interrupted.Load()
+}
+
+// BeginUse pins this run for one in-flight request before any Before or Finish
+// call. Returns ok=false once retirement or sealing has begun so callers can
+// snapshot the replacement run instead of racing retirement.
+func (r *Run) BeginUse() (release func(), ok bool) {
+	if r == nil || r.writer == nil {
+		return func() {}, false
+	}
+	r.mu.Lock()
+	if r.retiring || !r.end.IsZero() {
+		r.mu.Unlock()
+		return func() {}, false
+	}
+	r.users++
+	r.mu.Unlock()
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			r.mu.Lock()
+			r.users--
+			if r.retiring && r.users == 0 && r.usersDrained != nil {
+				close(r.usersDrained)
+				r.usersDrained = nil
+			}
+			r.mu.Unlock()
+		})
+	}, true
+}
+
+// BeginRetire stops new BeginUse acquisitions while keeping this run open for
+// already-pinned requests to complete Before and Finish calls. It waits until
+// all pinned users release or ctx expires, returning true when drained cleanly.
+func (r *Run) BeginRetire(ctx context.Context) bool {
+	if r == nil || r.writer == nil {
+		return true
+	}
+	r.mu.Lock()
+	r.retiring = true
+	if r.users == 0 {
+		r.mu.Unlock()
+		return true
+	}
+	if r.usersDrained == nil {
+		r.usersDrained = make(chan struct{})
+	}
+	ch := r.usersDrained
+	r.mu.Unlock()
+	if ctx == nil {
+		<-ch
+		return true
+	}
+	select {
+	case <-ch:
+		return true
+	case <-ctx.Done():
+		return false
+	}
+}
+
 // Pending binds an observed release to its confirmed intent.
 type Pending struct {
 	run    *Run
@@ -134,6 +208,18 @@ type Pending struct {
 // A nil ticket with nil error preserves an existing best-effort policy verdict
 // after recording evidence loss. Neither result authorizes an action.
 func (r *Run) Before(ctx context.Context, d egressevidence.Decision) (*Pending, error) {
+	return r.before(ctx, d, true)
+}
+
+// BeforeRotatable behaves like Before except that hitting the run's decision
+// capacity returns ErrWriterCapacity without interrupting the full run, so a
+// supervising runtime can rotate to a fresh run while preserving pending
+// outcomes on this one. Callers that cannot rotate must call Interrupt.
+func (r *Run) BeforeRotatable(ctx context.Context, d egressevidence.Decision) (*Pending, error) {
+	return r.before(ctx, d, false)
+}
+
+func (r *Run) before(ctx context.Context, d egressevidence.Decision, interruptOnCapacity bool) (*Pending, error) {
 	if r == nil || r.writer == nil {
 		return nil, ErrWriterUnavailable
 	}
@@ -149,7 +235,13 @@ func (r *Run) Before(ctx context.Context, d egressevidence.Decision) (*Pending, 
 	if r.required {
 		d.PersistencePolicy = egressevidence.PersistenceRequired
 	}
-	if d.Phase != egressevidence.PhaseIntent || r.write(ctx, d) != nil {
+	if d.Phase != egressevidence.PhaseIntent {
+		return r.failedIntent()
+	}
+	if err := r.write(ctx, d); err != nil {
+		if !interruptOnCapacity && errors.Is(err, ErrWriterCapacity) {
+			return nil, ErrWriterCapacity
+		}
 		return r.failedIntent()
 	}
 	return &Pending{run: r, intent: copyDecision(d)}, nil

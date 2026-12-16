@@ -97,6 +97,7 @@ type ReverseProxyHandler struct {
 	receiptEmitterPtr    *atomic.Pointer[receipt.Emitter]
 	v2EmitterPtr         *atomic.Pointer[proxydecision.Emitter]
 	egressRunPtr         *atomic.Pointer[egresswriter.Run]
+	egressRotateFn       func(*egresswriter.Run) (*egresswriter.Run, func(), error)
 	contractLoaderPtr    *atomic.Pointer[contractruntime.Loader]
 	editionPtr           *atomic.Pointer[editionSnapshot]
 	agentResolver        func(*http.Request) edition.AgentIdentity
@@ -723,14 +724,31 @@ func (rp *ReverseProxyHandler) snapshotRuntime() reverseRuntimeSnapshot {
 // than a request can register; surfacing that as a 503 is preferable to
 // silently scanning on torn-down state.
 func (rp *ReverseProxyHandler) snapshotAndAcquire() (reverseRuntimeSnapshot, func(), bool) {
-	for range 3 {
+	for range 5 {
 		snap := rp.snapshotRuntime()
 		if snap.sc == nil {
 			return snap, func() {}, false
 		}
-		if release, ok := snap.sc.BeginUse(); ok {
-			return snap, release, true
+		releaseSc, ok := snap.sc.BeginUse()
+		if !ok {
+			continue
 		}
+		if snap.egressRun == nil {
+			return snap, releaseSc, true
+		}
+		if releaseRun, runOK := snap.egressRun.BeginUse(); runOK {
+			return snap, func() {
+				releaseRun()
+				releaseSc()
+			}, true
+		}
+		// If a replacement run has already been published, retry so the
+		// request pins the replacement instead of touching a retiring run.
+		if rp.egressRunPtr != nil && rp.egressRunPtr.Load() != snap.egressRun {
+			releaseSc()
+			continue
+		}
+		return snap, releaseSc, true
 	}
 	return rp.snapshotRuntime(), func() {}, false
 }
@@ -1109,7 +1127,7 @@ func (rp *ReverseProxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request)
 	// sees from the client.
 	egressTracker := rp.newReverseEgressTracker(r.Context(), snap)
 	r = r.WithContext(egressTracker.withContext(r.Context()))
-	defer egressTracker.finishUnreleased(r.Context())
+	defer egressTracker.close(r.Context())
 	if cfg.ReverseProxy.Profile == config.ReverseProxyProfileSubmit {
 		urlCheck := rp.metrics.BeginEgressCheck()
 		urlResult := sc.Scan(r.Context(), targetURL)
@@ -2659,9 +2677,13 @@ func (rp *ReverseProxyHandler) scanRequest(w http.ResponseWriter, r *http.Reques
 	// Warn mode: re-wrap body and continue. The observation uses the same
 	// body-DLP event and counter as an inspection-limit warning.
 	if len(result.DLPMatches) > 0 {
+		plannedForm := egressevidence.ByteFormOriginal
+		if result.RedactedDLPOnly || (result.RedactionReport != nil && result.RedactionReport.TotalRedactions > 0) {
+			plannedForm = egressevidence.ByteFormTransformed
+		}
 		if err := reverseEgressTrackerFromContext(r.Context()).recordForward(
 			r.Context(), SiteReverseBodyOriginal, reversePatternClass(result.DLPMatches), firstDLPPatternName(result.DLPMatches),
-			egressevidence.FindingObserve, egressevidence.ByteFormOriginal,
+			egressevidence.FindingObserve, plannedForm,
 			egressevidence.Authorization{Kind: egressevidence.AuthorizationNone},
 		); err != nil {
 			blockedErr := newReceiptEmissionBlockedRequest(err)

@@ -5,6 +5,7 @@ package proxy
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"net/http/httptrace"
 	"net/url"
@@ -139,7 +140,13 @@ func AuthorizeReverseEgressDecision(
 		case egressevidence.FindingRedact:
 			return allowRedact && d.Authorization.Kind == egressevidence.AuthorizationNone && d.PlannedByteForm == egressevidence.ByteFormTransformed
 		case egressevidence.FindingObserve:
-			return d.Authorization.Kind == egressevidence.AuthorizationNone && d.PlannedByteForm == egressevidence.ByteFormOriginal
+			if d.Authorization.Kind != egressevidence.AuthorizationNone {
+				return false
+			}
+			if d.PlannedByteForm == egressevidence.ByteFormOriginal {
+				return true
+			}
+			return allowRedact && d.SiteID == SiteReverseBodyOriginal && d.PlannedByteForm == egressevidence.ByteFormTransformed
 		default:
 			return false
 		}
@@ -179,7 +186,10 @@ func reverseAudiencePermitSets(cfg *config.Config, upstreamHost string) (builtin
 	if cfg == nil || host == "" {
 		return builtinRefs, operatorRefs, authOnlyRefs
 	}
-	for _, pat := range cfg.DLP.Patterns {
+	patterns := make([]config.DLPPattern, 0, len(cfg.DLP.Patterns)+len(config.CoreDLPPatterns()))
+	patterns = append(patterns, config.CoreDLPPatterns()...)
+	patterns = append(patterns, cfg.DLP.Patterns...)
+	for _, pat := range patterns {
 		ref := egressRuleID("audience." + pat.Name)
 		if pat.CredentialAudienceAuthorizationOnly {
 			authOnlyRefs[ref] = struct{}{}
@@ -216,20 +226,33 @@ func (rp *ReverseProxyHandler) SetEgressEvidenceRun(ptr *atomic.Pointer[egresswr
 	rp.egressRunPtr = ptr
 }
 
+// SetEgressEvidenceRotate attaches the capacity-rotation callback invoked when
+// an active run reaches its decision capacity so a fresh run can admit new
+// decisions without losing pending outcomes on the retiring run.
+func (rp *ReverseProxyHandler) SetEgressEvidenceRotate(fn func(*egresswriter.Run) (*egresswriter.Run, func(), error)) {
+	if rp == nil {
+		return
+	}
+	rp.egressRotateFn = fn
+}
+
 type pendingReverseDecision struct {
+	run         *egresswriter.Run
 	ticket      *egresswriter.Pending
 	plannedForm egressevidence.ByteForm
 }
 
 type reverseEgressTracker struct {
-	required   bool
-	ctx        context.Context
-	sc         *scanner.Scanner
-	run        *egresswriter.Run
-	upstream   *url.URL
-	actionID   string
-	activeSite egressevidence.SiteID
-	pending    []pendingReverseDecision
+	required         bool
+	ctx              context.Context
+	sc               *scanner.Scanner
+	run              *egresswriter.Run
+	rotateOnCapacity func(*egresswriter.Run) (*egresswriter.Run, func(), error)
+	releases         []func()
+	upstream         *url.URL
+	actionID         string
+	activeSite       egressevidence.SiteID
+	pending          []pendingReverseDecision
 }
 
 type reverseEgressTrackerKey struct{}
@@ -266,8 +289,9 @@ func (rp *ReverseProxyHandler) newReverseEgressTracker(ctx context.Context, snap
 	}
 	return &reverseEgressTracker{
 		run: run, required: required, ctx: ctx, sc: snap.sc,
-		upstream: rp.upstream,
-		actionID: receiptcontent.NewGeneratedID().String(),
+		rotateOnCapacity: rp.egressRotateFn,
+		upstream:         rp.upstream,
+		actionID:         receiptcontent.NewGeneratedID().String(),
 	}
 }
 
@@ -317,6 +341,38 @@ func (t *reverseEgressTracker) buildDecision(
 	}, true
 }
 
+func (t *reverseEgressTracker) admitIntent(ctx context.Context, d egressevidence.Decision) (*egresswriter.Run, *egresswriter.Pending, error) {
+	if t == nil || t.run == nil {
+		if t != nil && t.required {
+			return nil, nil, egresswriter.ErrWriterUnavailable
+		}
+		return nil, nil, nil
+	}
+	if t.rotateOnCapacity == nil {
+		ticket, err := t.run.Before(ctx, d)
+		return t.run, ticket, err
+	}
+	run := t.run
+	ticket, err := run.BeforeRotatable(ctx, d)
+	if !errors.Is(err, egresswriter.ErrWriterCapacity) {
+		return run, ticket, err
+	}
+	nextRun, release, rotErr := t.rotateOnCapacity(run)
+	if rotErr != nil || nextRun == nil {
+		run.Interrupt()
+		if t.required {
+			return run, nil, egresswriter.ErrWriterUnavailable
+		}
+		return run, nil, nil
+	}
+	if release != nil {
+		t.releases = append(t.releases, release)
+	}
+	t.run = nextRun
+	ticket, err = nextRun.Before(ctx, d)
+	return nextRun, ticket, err
+}
+
 // recordBlocked emits a signed intent + unreleased outcome for a blocked DLP
 // finding. Any writer error still leaves the request blocked and interrupts
 // the run so its report stays unverified.
@@ -334,7 +390,7 @@ func (t *reverseEgressTracker) recordBlocked(
 	if !ok {
 		return
 	}
-	ticket, err := t.run.Before(ctx, d)
+	_, ticket, err := t.admitIntent(ctx, d)
 	if err != nil || ticket == nil {
 		return
 	}
@@ -364,12 +420,12 @@ func (t *reverseEgressTracker) recordForward(
 		}
 		return nil
 	}
-	ticket, err := t.run.Before(ctx, d)
+	run, ticket, err := t.admitIntent(ctx, d)
 	if err != nil {
 		return err
 	}
 	if ticket != nil {
-		t.pending = append(t.pending, pendingReverseDecision{ticket: ticket, plannedForm: plannedForm})
+		t.pending = append(t.pending, pendingReverseDecision{run: run, ticket: ticket, plannedForm: plannedForm})
 	}
 	return nil
 }
@@ -464,9 +520,27 @@ func (t *reverseEgressTracker) trackForward(r *http.Request) (*http.Request, fun
 	}
 }
 
+// close finishes any unreleased tickets and releases any replacement runs
+// pinned mid-request via capacity rotation.
+func (t *reverseEgressTracker) close(ctx context.Context) {
+	if t == nil {
+		return
+	}
+	t.finishUnreleased(ctx)
+	for _, release := range t.releases {
+		if release != nil {
+			release()
+		}
+	}
+	t.releases = nil
+}
+
 func (t *reverseEgressTracker) finishForwarded(ctx context.Context, written bool) {
 	if !written {
 		t.run.Interrupt()
+		for _, p := range t.pending {
+			p.run.Interrupt()
+		}
 	}
 	writeCtx := outcomeWriteContext(ctx)
 	for _, p := range t.pending {

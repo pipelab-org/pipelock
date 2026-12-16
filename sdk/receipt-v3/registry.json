@@ -1704,7 +1704,7 @@
     "internal/proxy/credential_audience.go/(*Proxy).recordCredentialAudienceAllow/recordCredentialAudienceAllow/8dadcdb9287400f8": "Carries the effect boundary and decision context selected by its caller.",
     "internal/proxy/credential_audience.go/(*ReverseProxyHandler).recordCredentialAudienceAllow/recordCredentialAudienceAllow/88a519981dbfda76": "Carries the effect boundary and decision context selected by its caller.",
     "internal/proxy/credential_audience.go/(*Proxy).recordCredentialAudienceAllows/recordCredentialAudienceAllow/1c0f0f4d1bb02687": "Carries the effect boundary and decision context selected by its caller.",
-    "internal/proxy/credential_audience.go/(*ReverseProxyHandler).recordCredentialAudienceAllows/recordCredentialAudienceAllow/762d6eaf7c68c575": "Carries the effect boundary and decision context selected by its caller.",
+    "internal/proxy/credential_audience.go/(*ReverseProxyHandler).recordCredentialAudienceAllows/recordCredentialAudienceAllow/b85284103a63a21e": "Carries the effect boundary and decision context selected by its caller.",
     "internal/proxy/forward.go/(*Proxy).handleConnect/emitReceiptWithEmitter/14d873cb5b97b06b": "Copies the transport decision's evidence options. The calling decision determines the boundary.",
     "internal/proxy/forward.go/(*Proxy).handleForwardHTTP/emitReceiptWithEmitter/14d873cb5b97b06b": "Copies the transport decision's evidence options. The calling decision determines the boundary.",
     "internal/proxy/forward_denial.go/(*Proxy).emitForwardDenial/Emit/6f199a1dcc7e83b0": "Carries the effect boundary and decision context selected by its caller.",

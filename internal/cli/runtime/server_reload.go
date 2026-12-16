@@ -17,6 +17,7 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/cli/runtimeconfig"
 	"github.com/luckyPipewrench/pipelock/internal/cliutil"
 	"github.com/luckyPipewrench/pipelock/internal/config"
+	"github.com/luckyPipewrench/pipelock/internal/egressevidence"
 	"github.com/luckyPipewrench/pipelock/internal/emit"
 	"github.com/luckyPipewrench/pipelock/internal/license"
 	"github.com/luckyPipewrench/pipelock/internal/mcp/policy"
@@ -761,6 +762,17 @@ func (s *Server) executeReloadLocked(newCfg *config.Config, restoringPriorPolicy
 	newSc.SetDLPWarnHook(func(ctx context.Context, patternName, severity string) {
 		emitDLPWarn(s.logger, s.metrics, s.liveReceiptEmitter(), ctx, patternName, severity)
 	})
+	var stagedEgress *stagedEgressGeneration
+	if s.egressEvidence != nil {
+		stagedEgress, err = s.egressEvidence.PrepareRotate(newCfg, newSc)
+		if err != nil {
+			newSc.Close()
+			rejectErr := fmt.Errorf("rejected: egress evidence run preparation failed: %w", err)
+			_, _ = fmt.Fprintf(s.opts.Stderr, "WARNING: config reload rejected: %v\n", rejectErr)
+			s.logger.LogError(audit.NewResourceLogContext(configReloadAuditMethod, s.opts.ConfigFile), rejectErr)
+			return rejectErr
+		}
+	}
 	// The controller must honor the candidate's kill-switch sources (its
 	// `enabled` flag and sentinel_file) before the proxy publishes the
 	// candidate, and keep honoring the current sources until it is live.
@@ -771,7 +783,17 @@ func (s *Server) executeReloadLocked(newCfg *config.Config, restoringPriorPolicy
 	// publication; AbortReload drops the candidate if publication fails.
 	s.killswitch.PrepareReload(newCfg)
 	fireReloadBeforeProxySwapHook(s)
-	if !s.proxy.Reload(newCfg, newSc) {
+	var retiredEgress *egressGeneration
+	var publishEgress func()
+	if stagedEgress != nil {
+		publishEgress = func() {
+			retiredEgress = stagedEgress.Publish()
+		}
+	}
+	if !s.proxy.ReloadWithPublish(newCfg, newSc, publishEgress) {
+		if stagedEgress != nil {
+			stagedEgress.Abort()
+		}
 		s.killswitch.AbortReload()
 		return errors.New("reload failed: proxy kept previous config")
 	}
@@ -799,10 +821,10 @@ func (s *Server) executeReloadLocked(newCfg *config.Config, restoringPriorPolicy
 	}
 	fireReloadAfterProxySwapHook(s)
 	s.refreshRuntimeState(oldCfg, newCfg, reloadBundleResult, s.proxy.ScannerPtr().Load())
-	if s.egressEvidence != nil {
-		if rotErr := s.egressEvidence.Rotate(newCfg, s.proxy.ScannerPtr().Load()); rotErr != nil {
+	if s.egressEvidence != nil && retiredEgress != nil {
+		if rotErr := s.egressEvidence.FinalizeRetired(retiredEgress, false, egressevidence.CoverageReasonReloadGap); rotErr != nil {
 			s.logger.LogError(audit.NewResourceLogContext(configReloadAuditMethod, s.opts.ConfigFile),
-				fmt.Errorf("egress evidence run rotation failed: %w", rotErr))
+				fmt.Errorf("egress evidence run retirement failed: %w", rotErr))
 		}
 	}
 	publishDegradedRuleBundleMetrics(s.metrics, newCfg)

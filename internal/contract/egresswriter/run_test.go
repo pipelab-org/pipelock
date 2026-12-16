@@ -375,3 +375,69 @@ func TestRunAdmissionKeepsWriteBudget(t *testing.T) {
 		}
 	})
 }
+
+func TestRunRetireDrainsPinnedUsersAndPreservesCapacityOutcomes(t *testing.T) {
+	cfg, d := fixture(t, t.TempDir())
+	cfg.MaxDecisions = 1
+	r, err := NewRun(cfg, egressevidence.HealthScope{Generation: 1, SessionID: "sample", AgentID: "sample", DestinationID: "sample"}, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	release, ok := r.BeginUse()
+	if !ok {
+		t.Fatal("BeginUse failed on active run")
+	}
+	ticket, err := r.BeforeRotatable(t.Context(), d)
+	if err != nil || ticket == nil {
+		t.Fatalf("first BeforeRotatable = (%v, %v), want ticket", ticket, err)
+	}
+	d2 := d
+	d2.DecisionID = "01990000-0000-7000-8000-000000000099"
+	if _, capErr := r.BeforeRotatable(t.Context(), d2); !errors.Is(capErr, ErrWriterCapacity) {
+		t.Fatalf("second BeforeRotatable err = %v, want ErrWriterCapacity", capErr)
+	}
+	if r.Interrupted() {
+		t.Fatal("BeforeRotatable interrupted full run before caller could rotate")
+	}
+
+	retireDone := make(chan bool, 1)
+	go func() { retireDone <- r.BeginRetire(t.Context()) }()
+	testwait.For(t, 2*time.Second, func() bool {
+		rel2, ok2 := r.BeginUse()
+		if ok2 {
+			rel2()
+			return false
+		}
+		return true
+	}, "BeginRetire stops new BeginUse")
+
+	select {
+	case <-retireDone:
+		t.Fatal("BeginRetire returned while pinned user was still active")
+	default:
+	}
+
+	if err := ticket.Finish(t.Context(), egressevidence.Outcome{
+		Release:  egressevidence.ReleaseComplete,
+		ByteForm: egressevidence.ByteFormOriginal,
+	}); err != nil {
+		t.Fatalf("Finish on retiring full run: %v", err)
+	}
+	release()
+
+	select {
+	case drained := <-retireDone:
+		if !drained {
+			t.Fatal("BeginRetire did not report clean drain")
+		}
+	case <-time.After(testwait.Deadline(5 * time.Second)):
+		t.Fatal("BeginRetire did not unblock after release")
+	}
+	start, end := r.Seal()
+	if err := r.Observe(r.Scope(), egressevidence.CoverageSegment{SiteID: d.SiteID, Start: start, End: end, State: egressevidence.CoverageComplete}); err != nil {
+		t.Fatal(err)
+	}
+	if got := r.Report(); got.Status != "findings" || !got.Observed.PairedAll || got.Observed.Decisions != 1 {
+		t.Fatalf("report = %+v, want findings with 1 paired decision", got)
+	}
+}

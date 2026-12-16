@@ -26,8 +26,10 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/contract/proxydecision"
 	"github.com/luckyPipewrench/pipelock/internal/egressevidence"
 	"github.com/luckyPipewrench/pipelock/internal/metrics"
+	"github.com/luckyPipewrench/pipelock/internal/receipt"
 	"github.com/luckyPipewrench/pipelock/internal/receiptcontent"
 	"github.com/luckyPipewrench/pipelock/internal/recorder"
+	"github.com/luckyPipewrench/pipelock/internal/redact"
 	"github.com/luckyPipewrench/pipelock/internal/scanner"
 )
 
@@ -502,5 +504,266 @@ func TestReverseProxyEgressEvidenceCanceledForwardWritesUnknownOutcome(t *testin
 		return nil
 	}); err != nil || !unknown {
 		t.Fatalf("expected durable release=unknown outcome after client cancellation, read error %v", err)
+	}
+}
+
+func attachTestReceiptEmitter(t *testing.T, rp *ReverseProxyHandler, cfg *config.Config, sc *scanner.Scanner, priv ed25519.PrivateKey) {
+	t.Helper()
+	rec, err := recorder.NewWithScanner(recorder.Config{Enabled: true, Dir: t.TempDir(), Redact: true, SignCheckpoints: true}, sc, priv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = rec.Close() })
+	em := receipt.NewEmitter(receipt.EmitterConfig{
+		Recorder:   rec,
+		PrivKey:    priv,
+		ConfigHash: cfg.CanonicalPolicyHash(),
+		Principal:  "local",
+		Actor:      "pipelock",
+	})
+	var emPtr atomic.Pointer[receipt.Emitter]
+	emPtr.Store(em)
+	rp.SetReceiptEmitter(&emPtr)
+}
+
+func TestReverseProxyEgressEvidenceCorePatternAudienceDefaultsDisabled(t *testing.T) {
+	// Build a synthetic GitHub-shaped token from split parts to satisfy gosec G101.
+	ghToken := "ghp_" + "A1B2C3D4E5F6G7H8I9J0K1L2M3N4O5P6Q7R8"
+	for _, tc := range []struct {
+		name     string
+		upstream string
+		wantCode int
+		wantPair int
+	}{
+		{name: "trusted_github_host_forwards_with_permit", upstream: "https://api.github.com", wantCode: http.StatusOK, wantPair: 1},
+		{name: "untrusted_host_blocks", upstream: "https://api.untrusted.example", wantCode: http.StatusForbidden, wantPair: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			includeDefaults := false
+			cfg := config.Defaults()
+			cfg.Internal = nil
+			cfg.DLP.ScanEnv = false
+			cfg.DLP.IncludeDefaults = &includeDefaults
+			cfg.DLP.Patterns = []config.DLPPattern{{
+				Name:     "CustomMarker",
+				Regex:    "CUSTOM_ONLY_MARKER",
+				Severity: config.SeverityMedium,
+			}}
+			cfg.RequestBodyScanning.Enabled = true
+			cfg.RequestBodyScanning.Action = config.ActionBlock
+			cfg.RequestBodyScanning.ScanHeaders = true
+			cfg.RequestBodyScanning.HeaderMode = config.HeaderModeAll
+			cfg.FlightRecorder.Enabled = true
+			cfg.FlightRecorder.RequireReceipts = true
+			cfg.ApplyDefaults()
+
+			sc := scanner.MustNew(cfg)
+			t.Cleanup(sc.Close)
+
+			pub, priv, err := ed25519.GenerateKey(rand.Reader)
+			if err != nil {
+				t.Fatal(err)
+			}
+			rec, err := recorder.NewWithScanner(recorder.Config{Enabled: true, Dir: t.TempDir(), Redact: true, SignCheckpoints: true}, sc, priv)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = rec.Close() })
+
+			reg, err := ReverseProxyEgressRegistry()
+			if err != nil {
+				t.Fatal(err)
+			}
+			upstreamURL, err := url.Parse(tc.upstream)
+			if err != nil {
+				t.Fatal(err)
+			}
+			run, err := egresswriter.NewRun(egresswriter.WriterConfig{
+				Registry:     reg,
+				Recorder:     rec,
+				Session:      "egress",
+				Principal:    "local",
+				Actor:        "pipelock",
+				PolicyHash:   cfg.CanonicalPolicyHash(),
+				Signer:       proxydecision.NewKeyedSigner(priv),
+				PublicKey:    pub,
+				Timeout:      time.Minute,
+				MaxDecisions: 100,
+				Authorize:    AuthorizeReverseEgressDecision(reg, cfg, sc, upstreamURL),
+			}, egressevidence.HealthScope{
+				Generation:    1,
+				AgentID:       "local",
+				SessionID:     ReverseProxyEgressScope,
+				DestinationID: "rp:core-audience",
+			}, true)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var cfgPtr atomic.Pointer[config.Config]
+			cfgPtr.Store(cfg)
+			var scPtr atomic.Pointer[scanner.Scanner]
+			scPtr.Store(sc)
+			var runPtr atomic.Pointer[egresswriter.Run]
+			runPtr.Store(run)
+
+			rp := NewReverseProxy(upstreamURL, &cfgPtr, &scPtr, audit.NewNop(), metrics.New(), nil, nil, nil)
+			attachTestReceiptEmitter(t, rp, cfg, sc, priv)
+			rp.SetEgressEvidenceRun(&runPtr)
+			rp.proxy.Transport = roundTripperFunc(func(r *http.Request) (*http.Response, error) {
+				httptrace.ContextClientTrace(r.Context()).WroteRequest(httptrace.WroteRequestInfo{})
+				return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: io.NopCloser(strings.NewReader("{}")), Request: r}, nil
+			})
+
+			req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/repos", strings.NewReader(`{"ok":true}`))
+			req.Header.Set("Content-Type", "application/json")
+			req.Header.Set("Authorization", "Bearer "+ghToken)
+			w := httptest.NewRecorder()
+			rp.ServeHTTP(w, req)
+			if w.Code != tc.wantCode {
+				t.Fatalf("status = %d, want %d (body=%s)", w.Code, tc.wantCode, w.Body.String())
+			}
+			start, end := run.Seal()
+			observeAllReverseSites(t, run, start, end)
+			if got := run.Report(); got.Status != "findings" || got.Observed.Paired != tc.wantPair || !got.Observed.PairedAll {
+				t.Fatalf("report = %+v, want findings with %d paired decision", got, tc.wantPair)
+			}
+		})
+	}
+}
+
+func TestReverseProxyEgressEvidenceWarnModeRedactedBodyForm(t *testing.T) {
+	upstreamBody := ""
+	upstreamSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		upstreamBody = string(raw)
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	t.Cleanup(upstreamSrv.Close)
+	upstreamURL, err := url.Parse(upstreamSrv.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := config.Defaults()
+	cfg.Internal = nil
+	cfg.DLP.ScanEnv = false
+	cfg.DLP.Patterns = append(cfg.DLP.Patterns, config.DLPPattern{
+		Name:     "BenignMarker",
+		Regex:    "BENIGN_EGRESS_MARKER",
+		Severity: config.SeverityMedium,
+	})
+	cfg.RequestBodyScanning.Enabled = true
+	cfg.RequestBodyScanning.Action = config.ActionWarn
+	cfg.RequestBodyScanning.ScanHeaders = true
+	cfg.RequestBodyScanning.HeaderMode = config.HeaderModeAll
+	cfg.Redaction = redact.Config{
+		Enabled:        true,
+		DefaultProfile: "benign",
+		Profiles: map[string]redact.ProfileSpec{
+			"benign": {Dictionaries: []string{"markers"}},
+		},
+		Dictionaries: map[string]redact.DictionarySpec{
+			"markers": {Class: "marker", Entries: []string{"BENIGN_EGRESS_MARKER"}},
+		},
+		Limits: redact.DefaultLimits(),
+	}
+	cfg.FlightRecorder.Enabled = true
+	cfg.FlightRecorder.RequireReceipts = true
+	cfg.ApplyDefaults()
+
+	sc := scanner.MustNew(cfg)
+	t.Cleanup(sc.Close)
+
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	recDir := t.TempDir()
+	rec, err := recorder.NewWithScanner(recorder.Config{Enabled: true, Dir: recDir, Redact: true, SignCheckpoints: true}, sc, priv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = rec.Close() })
+
+	reg, err := ReverseProxyEgressRegistry()
+	if err != nil {
+		t.Fatal(err)
+	}
+	run, err := egresswriter.NewRun(egresswriter.WriterConfig{
+		Registry:     reg,
+		Recorder:     rec,
+		Session:      "egress",
+		Principal:    "local",
+		Actor:        "pipelock",
+		PolicyHash:   cfg.CanonicalPolicyHash(),
+		Signer:       proxydecision.NewKeyedSigner(priv),
+		PublicKey:    pub,
+		Timeout:      time.Minute,
+		MaxDecisions: 100,
+		Authorize:    AuthorizeReverseEgressDecision(reg, cfg, sc, upstreamURL),
+	}, egressevidence.HealthScope{
+		Generation:    1,
+		AgentID:       "local",
+		SessionID:     ReverseProxyEgressScope,
+		DestinationID: "rp:warn-redact",
+	}, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var cfgPtr atomic.Pointer[config.Config]
+	cfgPtr.Store(cfg)
+	var scPtr atomic.Pointer[scanner.Scanner]
+	scPtr.Store(sc)
+	var runPtr atomic.Pointer[egresswriter.Run]
+	runPtr.Store(run)
+
+	p := &Proxy{}
+	p.scannerPtr.Store(sc)
+	rt, err := p.buildRedactionRuntimeWithScanner(cfg, sc)
+	if err != nil {
+		t.Fatalf("build redaction runtime: %v", err)
+	}
+	var runtimePtr atomic.Pointer[redactionRuntime]
+	runtimePtr.Store(rt)
+
+	rp := NewReverseProxy(upstreamURL, &cfgPtr, &scPtr, audit.NewNop(), metrics.New(), nil, nil, nil)
+	attachTestReceiptEmitter(t, rp, cfg, sc, priv)
+	rp.SetRedactionRuntimePtr(&runtimePtr)
+	rp.SetEgressEvidenceRun(&runPtr)
+
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/benign", strings.NewReader(`{"note":"BENIGN_EGRESS_MARKER"}`))
+	req.Header.Set("Content-Type", "application/json")
+	w := httptest.NewRecorder()
+	rp.ServeHTTP(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200 (body=%s)", w.Code, w.Body.String())
+	}
+	if strings.Contains(upstreamBody, "BENIGN_EGRESS_MARKER") || !strings.Contains(upstreamBody, "<pl:") {
+		t.Fatalf("expected rewritten body upstream, got %q", upstreamBody)
+	}
+	start, end := run.Seal()
+	observeAllReverseSites(t, run, start, end)
+	if got := run.Report(); got.Status != "findings" || got.Observed.Paired != 1 || !got.Observed.PairedAll {
+		t.Fatalf("report = %+v, want findings with 1 paired decision", got)
+	}
+	var sawTransformedIntent, sawTransformedOutcome, sawOriginal bool
+	if err := recorder.WalkSessionHistory(recDir, run.Session(), func(e recorder.Entry) error {
+		detail := string(e.RawDetail)
+		if strings.Contains(detail, `"planned_byte_form":"transformed"`) {
+			sawTransformedIntent = true
+		}
+		if strings.Contains(detail, `"byte_form":"transformed"`) {
+			sawTransformedOutcome = true
+		}
+		if strings.Contains(detail, `"planned_byte_form":"original"`) || strings.Contains(detail, `"byte_form":"original"`) {
+			sawOriginal = true
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("walk session history: %v", err)
+	}
+	if !sawTransformedIntent || !sawTransformedOutcome || sawOriginal {
+		t.Fatalf("byte forms mismatch: transformedIntent=%v transformedOutcome=%v original=%v", sawTransformedIntent, sawTransformedOutcome, sawOriginal)
 	}
 }
