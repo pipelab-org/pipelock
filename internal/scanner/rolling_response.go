@@ -126,6 +126,7 @@ func (r *RollingResponse) ScanEvent(ctx context.Context, sc *Scanner, text, targ
 			}
 			if sp != nil {
 				r.streamParent = sp
+				r.releaseDeltaPools()
 				return result
 			}
 		}
@@ -160,17 +161,31 @@ func (r *RollingResponse) ScanEvent(ctx context.Context, sc *Scanner, text, targ
 			}
 			r.parent = parent
 			r.litSlot = nextSlot
+			return result
 		}
 	}
+	r.releaseDeltaPools()
+	r.streamLitBuf = [2][rsTrackCount][]int32{}
 	return result
+}
+
+func (r *RollingResponse) releaseDeltaPools() {
+	r.litPool = [2][matchingVowel + 1]responseLiteralMemo{}
+	r.posPool = [2][matchingVowel + 1]map[responseLiteralKey]int{}
 }
 
 // DefaultRollingResponseMapMaxBytes bounds total retained parent proof bytes
 // across all keyed RollingResponse entries in one stream or connection.
 const DefaultRollingResponseMapMaxBytes = 1 << 20
 
-// RetainedBytes reports the approximate retained parent text and literal-index
-// bytes currently held by r.
+const (
+	litPoolMapBaseBytes = 256 * 32
+	posPoolMapBaseBytes = 16 * 32
+	poolMapEntryBytes   = 32
+)
+
+// RetainedBytes reports the approximate retained parent text, literal-index,
+// and scratch-pool bytes currently held by r.
 func (r *RollingResponse) RetainedBytes() int {
 	if r == nil {
 		return 0
@@ -179,7 +194,14 @@ func (r *RollingResponse) RetainedBytes() int {
 	if sp := r.streamParent; sp != nil {
 		total += len(sp.raw)
 		for t := range rsTrackCount {
-			total += len(sp.litPos[t]) * 4
+			if cap(r.streamLitBuf[r.streamSlot][t]) == 0 {
+				total += len(sp.litPos[t]) * 4
+			}
+		}
+	}
+	for slot := range r.streamLitBuf {
+		for t := range rsTrackCount {
+			total += cap(r.streamLitBuf[slot][t]) * 4
 		}
 	}
 	if p := r.parent; p != nil {
@@ -189,6 +211,20 @@ func (r *RollingResponse) RetainedBytes() int {
 		}
 		for k := range p.literals {
 			total += len(p.literals[k].text)
+		}
+	}
+	for slot := range r.litPool {
+		for kind := range r.litPool[slot] {
+			if m := r.litPool[slot][kind]; m != nil {
+				total += max(litPoolMapBaseBytes, len(m)*poolMapEntryBytes)
+			}
+		}
+	}
+	for slot := range r.posPool {
+		for kind := range r.posPool[slot] {
+			if m := r.posPool[slot][kind]; m != nil {
+				total += max(posPoolMapBaseBytes, len(m)*poolMapEntryBytes)
+			}
 		}
 	}
 	return total
@@ -257,6 +293,10 @@ func (m *RollingResponseMap) Account(key string) {
 	}
 	e := m.entries[key]
 	if e == nil {
+		return
+	}
+	if e.roller.streamParent == nil && e.roller.parent == nil {
+		m.remove(e)
 		return
 	}
 	newBytes := e.roller.RetainedBytes()
