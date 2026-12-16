@@ -41,11 +41,42 @@ type Manifest struct {
 	Excludes []string             `json:"excludes"`
 }
 
-// FileEntry records integrity data for a single file.
+// FileEntry records integrity data for a single file or symbolic link.
+//
+// For a symbolic link, Symlink holds the link target exactly as stored, SHA256
+// hashes that target under a domain-separation prefix so it can never equal a
+// regular file's content hash, Size is the target length and Mode is empty.
+// The link is recorded, never followed.
 type FileEntry struct {
-	SHA256 string `json:"sha256"`
-	Size   int64  `json:"size"`
-	Mode   string `json:"mode"`
+	SHA256  string `json:"sha256"`
+	Size    int64  `json:"size"`
+	Mode    string `json:"mode"`
+	Symlink string `json:"symlink,omitempty"`
+}
+
+// symlinkHashPrefix separates a link target's hash from file content hashes.
+const symlinkHashPrefix = "pipelock-integrity-symlink-v1\x00"
+
+// isSymlink reports whether the entry records a symbolic link.
+func (e FileEntry) isSymlink() bool { return e.Symlink != "" }
+
+// HashSymlink records a symbolic link by its target without following it.
+func HashSymlink(path string) (FileEntry, error) {
+	target, err := os.Readlink(filepath.Clean(path))
+	if err != nil {
+		return FileEntry{}, fmt.Errorf("reading symlink: %w", err)
+	}
+	if target == "" {
+		return FileEntry{}, fmt.Errorf("reading symlink: empty target")
+	}
+	h := sha256.New()
+	_, _ = io.WriteString(h, symlinkHashPrefix)
+	_, _ = io.WriteString(h, target)
+	return FileEntry{
+		SHA256:  fmt.Sprintf("%x", h.Sum(nil)),
+		Size:    int64(len(target)),
+		Symlink: target,
+	}, nil
 }
 
 // Load reads and parses a manifest from disk.

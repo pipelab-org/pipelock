@@ -56,6 +56,7 @@ func integrityInitCmd() *cobra.Command {
 		Short: "Generate a new integrity manifest for a workspace",
 		Long: `Walks the directory, computes SHA256 hashes for every file, and writes
 an integrity manifest. The manifest records file hashes, sizes, and permissions.
+Symbolic links are recorded by their target and are never followed.
 
 The manifest is saved as .integrity-manifest.json in the target directory by default.
 

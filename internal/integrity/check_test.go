@@ -162,12 +162,11 @@ func TestGenerate_SkipsManifestFile(t *testing.T) {
 	}
 }
 
-func TestGenerate_SkipsSymlinks(t *testing.T) {
+func TestGenerate_RecordsSymlinks(t *testing.T) {
 	dir := t.TempDir()
 	writeFile(t, dir, "real.txt", "real\n")
 
-	linkPath := filepath.Join(dir, "link.txt")
-	if err := os.Symlink(filepath.Join(dir, "real.txt"), linkPath); err != nil {
+	if err := os.Symlink("real.txt", filepath.Join(dir, "link.txt")); err != nil {
 		t.Skip("symlinks not supported on this platform")
 	}
 
@@ -176,11 +175,21 @@ func TestGenerate_SkipsSymlinks(t *testing.T) {
 		t.Fatalf("Generate: %v", err)
 	}
 
-	if _, ok := m.Files["link.txt"]; ok {
-		t.Error("symlinks should be skipped")
+	link, ok := m.Files["link.txt"]
+	if !ok {
+		t.Fatal("symlink should be recorded")
 	}
-	if len(m.Files) != 1 {
-		t.Errorf("expected 1 file, got %d", len(m.Files))
+	if link.Symlink != "real.txt" {
+		t.Errorf("Symlink = %q, want %q", link.Symlink, "real.txt")
+	}
+	if link.Mode != "" {
+		t.Errorf("Mode = %q, want empty for a link", link.Mode)
+	}
+	if link.SHA256 == m.Files["real.txt"].SHA256 {
+		t.Error("link entry must not carry its target file's content hash")
+	}
+	if len(m.Files) != 2 {
+		t.Errorf("expected 2 entries, got %d", len(m.Files))
 	}
 }
 
@@ -914,13 +923,13 @@ func TestManifest_Save_ReadOnlyDir(t *testing.T) {
 	}
 }
 
-func TestGenerate_SymlinkSkipped(t *testing.T) {
+func TestGenerate_SymlinkToDirectoryNotFollowed(t *testing.T) {
 	dir := t.TempDir()
-	if err := os.WriteFile(filepath.Join(dir, "real.txt"), []byte("hello"), 0o600); err != nil {
+	outside := t.TempDir()
+	if err := os.WriteFile(filepath.Join(outside, "secret.txt"), []byte("hello"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	// Create a symlink that should be skipped.
-	if err := os.Symlink(filepath.Join(dir, "real.txt"), filepath.Join(dir, "link.txt")); err != nil {
+	if err := os.Symlink(outside, filepath.Join(dir, "linkdir")); err != nil {
 		t.Skip("symlinks not supported on this platform")
 	}
 
@@ -928,11 +937,14 @@ func TestGenerate_SymlinkSkipped(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, ok := m.Files["link.txt"]; ok {
-		t.Error("expected symlink to be skipped")
+	if got := m.Files["linkdir"].Symlink; got != outside {
+		t.Errorf("linkdir Symlink = %q, want %q", got, outside)
 	}
-	if _, ok := m.Files["real.txt"]; !ok {
-		t.Error("expected real.txt in manifest")
+	if _, ok := m.Files["linkdir/secret.txt"]; ok {
+		t.Error("directory symlink must not be followed")
+	}
+	if len(m.Files) != 1 {
+		t.Errorf("expected 1 entry, got %d", len(m.Files))
 	}
 }
 
@@ -1165,5 +1177,136 @@ func TestMatchDoublestar_PatternWithoutStars(t *testing.T) {
 	}
 	if matchDoublestar("dir/file.txt", "dir/file.txt") {
 		t.Error("matchDoublestar must reject literal path patterns")
+	}
+}
+
+func TestCheck_SymlinkChanges(t *testing.T) {
+	type setupFn func(t *testing.T, dir string)
+	symlink := func(t *testing.T, target, link string) {
+		t.Helper()
+		if err := os.Symlink(target, link); err != nil {
+			t.Skip("symlinks not supported on this platform")
+		}
+	}
+	remove := func(t *testing.T, path string) {
+		t.Helper()
+		if err := os.Remove(path); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	tests := []struct {
+		name     string
+		before   setupFn
+		after    setupFn
+		excludes []string
+		want     map[string]ViolationType
+	}{
+		{
+			name:  "added link",
+			after: func(t *testing.T, dir string) { symlink(t, "/etc/passwd", filepath.Join(dir, "new")) },
+			want:  map[string]ViolationType{"new": ViolationAdded},
+		},
+		{
+			name:  "added broken link",
+			after: func(t *testing.T, dir string) { symlink(t, "missing-target", filepath.Join(dir, "dangling")) },
+			want:  map[string]ViolationType{"dangling": ViolationAdded},
+		},
+		{
+			name:   "retargeted link",
+			before: func(t *testing.T, dir string) { symlink(t, "a.txt", filepath.Join(dir, "l")) },
+			after: func(t *testing.T, dir string) {
+				remove(t, filepath.Join(dir, "l"))
+				symlink(t, "/etc/passwd", filepath.Join(dir, "l"))
+			},
+			want: map[string]ViolationType{"l": ViolationModified},
+		},
+		{
+			name:   "removed link",
+			before: func(t *testing.T, dir string) { symlink(t, "a.txt", filepath.Join(dir, "l")) },
+			after:  func(t *testing.T, dir string) { remove(t, filepath.Join(dir, "l")) },
+			want:   map[string]ViolationType{"l": ViolationRemoved},
+		},
+		{
+			name: "file replaced by link",
+			after: func(t *testing.T, dir string) {
+				remove(t, filepath.Join(dir, "a.txt"))
+				symlink(t, "/etc/passwd", filepath.Join(dir, "a.txt"))
+			},
+			want: map[string]ViolationType{"a.txt": ViolationModified},
+		},
+		{
+			name:   "link replaced by file",
+			before: func(t *testing.T, dir string) { symlink(t, "a.txt", filepath.Join(dir, "l")) },
+			after: func(t *testing.T, dir string) {
+				remove(t, filepath.Join(dir, "l"))
+				writeFile(t, dir, "l", "a.txt")
+			},
+			want: map[string]ViolationType{"l": ViolationModified},
+		},
+		{
+			name:     "excluded link ignored",
+			excludes: []string{"*.lnk"},
+			after:    func(t *testing.T, dir string) { symlink(t, "/etc/passwd", filepath.Join(dir, "x.lnk")) },
+			want:     map[string]ViolationType{},
+		},
+		{
+			name:   "unchanged link",
+			before: func(t *testing.T, dir string) { symlink(t, "a.txt", filepath.Join(dir, "l")) },
+			want:   map[string]ViolationType{},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			dir := t.TempDir()
+			writeFile(t, dir, "a.txt", "content")
+			if tt.before != nil {
+				tt.before(t, dir)
+			}
+			m, err := Generate(dir, tt.excludes)
+			if err != nil {
+				t.Fatalf("Generate: %v", err)
+			}
+			// Round-trip through disk so the stored form is what Check sees.
+			mPath := filepath.Join(t.TempDir(), DefaultManifestFile)
+			if err := m.Save(mPath); err != nil {
+				t.Fatalf("Save: %v", err)
+			}
+			loaded, err := Load(mPath)
+			if err != nil {
+				t.Fatalf("Load: %v", err)
+			}
+			if tt.after != nil {
+				tt.after(t, dir)
+			}
+			violations, err := Check(dir, loaded)
+			if err != nil {
+				t.Fatalf("Check: %v", err)
+			}
+			got := map[string]ViolationType{}
+			for _, v := range violations {
+				got[v.Path] = v.Type
+			}
+			if len(got) != len(tt.want) {
+				t.Fatalf("violations = %v, want %v", got, tt.want)
+			}
+			for path, typ := range tt.want {
+				if got[path] != typ {
+					t.Errorf("%s: violation %q, want %q (all: %v)", path, got[path], typ, got)
+				}
+			}
+		})
+	}
+}
+
+func TestHashSymlink_Errors(t *testing.T) {
+	dir := t.TempDir()
+	writeFile(t, dir, "plain.txt", "x")
+	if _, err := HashSymlink(filepath.Join(dir, "plain.txt")); err == nil {
+		t.Error("expected error for a regular file")
+	}
+	if _, err := HashSymlink(filepath.Join(dir, "missing")); err == nil {
+		t.Error("expected error for a missing path")
 	}
 }

@@ -63,8 +63,17 @@ func Generate(dir string, excludes []string) (*Manifest, error) {
 			return nil
 		}
 
-		// Skip symlinks entirely - don't follow them.
+		// Record symlinks by target without following them, so an added or
+		// retargeted link is a violation rather than invisible to Check.
 		if d.Type()&fs.ModeSymlink != 0 {
+			if isExcluded(relPath, excludes) {
+				return nil
+			}
+			entry, err := HashSymlink(path)
+			if err != nil {
+				return fmt.Errorf("reading %s: %w", relPath, err)
+			}
+			m.Files[relPath] = entry
 			return nil
 		}
 
@@ -116,7 +125,9 @@ func Check(dir string, manifest *Manifest) ([]Violation, error) {
 			continue
 		}
 
-		if actual.SHA256 != expected.SHA256 {
+		// A file replaced by a link, or a link by a file, is modified even in
+		// the unlikely case the recorded hashes agree.
+		if actual.SHA256 != expected.SHA256 || actual.isSymlink() != expected.isSymlink() || actual.Symlink != expected.Symlink {
 			violations = append(violations, Violation{
 				Path:     path,
 				Type:     ViolationModified,
