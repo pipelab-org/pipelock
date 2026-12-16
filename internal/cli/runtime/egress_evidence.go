@@ -288,26 +288,19 @@ func (m *egressEvidenceManager) probeHealthyLocked() bool {
 }
 
 func (m *egressEvidenceManager) defaultHealthCheck() bool {
-	if m.metrics == nil {
-		return true
-	}
-	if m.metrics.RecorderFaultObserved() {
+	if m.metrics == nil || m.metrics.RecorderFaultObserved() {
 		return false
 	}
-	if ev, ok := m.metrics.EvidenceHealthStatsSnapshot(); ok {
-		if !ev.LocalRecorderOperational ||
-			!ev.DurabilityInvariantOK ||
-			ev.TornTailPresent ||
-			ev.SequenceGaps.Resume > 0 ||
-			ev.SequenceGaps.SelfAudit > 0 ||
-			ev.FsyncErrors.Gated > 0 ||
-			ev.FsyncErrors.Ungated > 0 ||
-			ev.DurabilityBlocks > 0 ||
-			ev.SelfAudit.State == metrics.EvidenceSelfAuditFailed {
-			return false
-		}
-	}
-	return true
+	ev, ok := m.metrics.EvidenceHealthStatsSnapshot()
+	return ok && ev.LocalRecorderOperational &&
+		ev.DurabilityInvariantOK &&
+		!ev.TornTailPresent &&
+		ev.SequenceGaps.Resume == 0 &&
+		ev.SequenceGaps.SelfAudit == 0 &&
+		ev.FsyncErrors.Gated == 0 &&
+		ev.FsyncErrors.Ungated == 0 &&
+		ev.DurabilityBlocks == 0 &&
+		ev.SelfAudit.State != metrics.EvidenceSelfAuditFailed
 }
 
 // Rotate seals the current generation's run, computes its verified report,
