@@ -12,6 +12,7 @@ import (
 
 	"github.com/luckyPipewrench/pipelock/internal/egressevidence"
 	"github.com/luckyPipewrench/pipelock/internal/recorder"
+	"github.com/luckyPipewrench/pipelock/internal/testwait"
 )
 
 func sampleRun(t *testing.T, required bool) (*Run, egressevidence.Decision) {
@@ -178,7 +179,7 @@ func TestRunSealDuringAppend(t *testing.T) {
 	}()
 	select {
 	case <-entered:
-	case <-time.After(5 * time.Second):
+	case <-time.After(testwait.Deadline(5 * time.Second)):
 		close(release)
 		t.Fatal("no append")
 	}

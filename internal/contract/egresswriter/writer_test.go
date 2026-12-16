@@ -20,6 +20,7 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/receiptcontent"
 	"github.com/luckyPipewrench/pipelock/internal/recorder"
 	"github.com/luckyPipewrench/pipelock/internal/scanner"
+	"github.com/luckyPipewrench/pipelock/internal/testwait"
 )
 
 func fixture(t *testing.T, dir string) (WriterConfig, egressevidence.Decision) {
@@ -170,7 +171,7 @@ func TestHeldConfirmation(t *testing.T) {
 	case <-entered:
 	case err := <-result:
 		t.Fatalf("returned before sync: %v", err)
-	case <-time.After(5 * time.Second):
+	case <-time.After(testwait.Deadline(5 * time.Second)):
 		t.Fatal("no sync")
 	}
 	if err := w.Write(t.Context(), d); !errors.Is(err, ErrWriterBusy) {
@@ -185,7 +186,7 @@ func TestHeldConfirmation(t *testing.T) {
 		if !errors.Is(err, ErrWriterUnavailable) {
 			t.Fatalf("unconfirmed write: %v", err)
 		}
-	case <-time.After(5 * time.Second):
+	case <-time.After(testwait.Deadline(5 * time.Second)):
 		t.Fatal("cancellation ignored")
 	}
 	if !errors.Is(w.HealthError(), ErrWriterUnavailable) || !errors.Is(w.Write(t.Context(), d), ErrWriterUnavailable) {
@@ -267,7 +268,7 @@ func TestWriterDeadline(t *testing.T) {
 		if !errors.Is(err, ErrWriterUnavailable) || !errors.Is(w.HealthError(), ErrWriterUnavailable) {
 			t.Fatal("unconfirmed writer not quarantined")
 		}
-	case <-time.After(5 * time.Second):
+	case <-time.After(testwait.Deadline(5 * time.Second)):
 		t.Fatal("writer hung past its deadline")
 	}
 }
