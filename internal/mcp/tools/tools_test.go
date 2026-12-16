@@ -3254,14 +3254,14 @@ func TestOrdinaryContextLeakIdentifier(t *testing.T) {
 			t.Fatalf("%s is an ordinary current-request identifier", name)
 		}
 	}
-	// Only the exact identifiers are ordinary. Decorated, plural, history
-	// and message forms keep the context-leak cue.
+	// Only the exact identifiers get the exception. The pattern decides
+	// which other names match. For example, user_prompts matches neither.
 	for _, name := range []string{
 		"_user_prompt_", "user_prompts", "user_prompt_history", "userPromptHistory",
 		"user_message", "user_messages", "user_history", "USER_PROMPT", "user-prompt",
 	} {
 		if isOrdinaryContextLeakIdentifier(name) {
-			t.Fatalf("%s must stay a context-leak cue", name)
+			t.Fatalf("%s must stay outside the ordinary identifier exception", name)
 		}
 	}
 }
