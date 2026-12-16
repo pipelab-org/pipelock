@@ -94,12 +94,14 @@ func (m *Metrics) StatsHandler() http.HandlerFunc {
 		stats.SecretEgress.RecorderFaultObserved = m.recorderFaultObservedLocked()
 		m.mu.Unlock()
 
+		stats.Collection = m.collection.snapshot()
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(stats)
 	}
 }
 
 type statsResponse struct {
+	Collection        collectionReport         `json:"egress_collection"`
 	SecretEgress      egressStats              `json:"secret_egress"`
 	UptimeSeconds     float64                  `json:"uptime_seconds"`
 	Requests          requestStats             `json:"requests"`

@@ -488,6 +488,60 @@ A single request can trigger several counters. Within one body and redaction cla
 
 `coverage` stays `unavailable` because process counters can't verify collection across a time window. A zero count doesn't rule out activity. Older versions may omit the whole object.
 
+### Reading local check results
+
+In `/stats`, read `egress_collection.status` before interpreting a zero. The
+scope is `local_checks` on this process. One request can start several checks.
+A check contributes at most one finding, even if it reports several matches.
+A check that rescans retained data can report the same warning again.
+Counts describe checks with findings, including allowed exemptions. They
+do not count unique values or requests. Other policy
+alerts do not count as secret detections. A finding does not imply a block.
+
+| Status | Meaning |
+|---|---|
+| `checked_no_findings` | At least one check started. All checks in this scope finished without a finding. |
+| `findings` | All checks in scope finished and at least one reported a finding. |
+| `unverified` | No checks started, a result is missing, an inspection was incomplete, or collection crossed a transition. Keep any reported findings. |
+
+The outer object covers the run since the collector started. After the first
+minute, `previous_minute` shows the most recently closed minute using the same
+fields. Windows start at collector startup and include the start time but
+exclude the end time. Times are UTC. Restarting starts a new run.
+
+For example, a completed check and an outstanding check give this snapshot:
+
+```json
+{
+  "scope": "local_checks",
+  "start": "2026-01-01T00:00:00Z",
+  "end": "2026-01-01T00:00:15Z",
+  "checks_started": 2,
+  "checks_finished": 1,
+  "findings": 0,
+  "incomplete": 0,
+  "interrupted": false,
+  "status": "unverified"
+}
+```
+
+`incomplete` counts returned results that could not confirm a full inspection.
+Each check belongs to the minute it started. If it finishes after that
+minute closes, the closed minute stays unverified. The run stays unverified
+while the check is pending, then includes the result. An incomplete result
+keeps the run unverified until restart.
+
+A configuration handoff sets `interrupted` for every minute it touches and
+for the rest of the run. Each later minute reports independently, even while
+the run remains unverified. A minute groups checks by start time. Existing
+connections can keep using an earlier configuration, so a completed minute
+cannot confirm that every check used the latest configuration.
+
+This local summary describes checks registered with the collector. It cannot
+establish that every required site ran, that a receipt was saved, or that
+bytes reached a destination. Use `secret_egress.coverage` for the separate
+coverage claim. An absent report on an older process means unverified.
+
 ### OTLP export
 
 The `emit.otlp` configuration sends audit events as **OTLP log records** to

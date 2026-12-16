@@ -16,6 +16,7 @@ import (
 
 	"github.com/luckyPipewrench/pipelock/internal/audit"
 	"github.com/luckyPipewrench/pipelock/internal/config"
+	"github.com/luckyPipewrench/pipelock/internal/egressobserve"
 	"github.com/luckyPipewrench/pipelock/internal/extract"
 	"github.com/luckyPipewrench/pipelock/internal/identitykey"
 	"github.com/luckyPipewrench/pipelock/internal/metrics"
@@ -456,7 +457,12 @@ func ceeRecordMCP(opts ceeRecordMCPOptions) string {
 				SourceRequestID: captureRPCID(opts.frame.ID),
 			})
 		}
+		var fragmentCheck metrics.EgressCheck
+		if len(appends) > 0 {
+			fragmentCheck = m.BeginEgressCheck()
+		}
 		appendResult, streamMatches := buffer.AppendAndScanOwnedBatch(context.Background(), identity, appends, opts.sc)
+		fragmentCheck.Finish(egressobserve.Fragments(appendResult, streamMatches, len(appends), opts.sc == nil))
 		for i, path := range paths {
 			payload := fragmentPayloads[path]
 			if appendResult.OwnerMismatch {

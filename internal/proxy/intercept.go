@@ -29,6 +29,7 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/config"
 	contractruntime "github.com/luckyPipewrench/pipelock/internal/contract/runtime"
 	"github.com/luckyPipewrench/pipelock/internal/decide"
+	"github.com/luckyPipewrench/pipelock/internal/egressobserve"
 	"github.com/luckyPipewrench/pipelock/internal/envelope"
 	"github.com/luckyPipewrench/pipelock/internal/httpstream"
 	"github.com/luckyPipewrench/pipelock/internal/killswitch"
@@ -1009,7 +1010,9 @@ func newInterceptHandler(
 		var numericReliefSets [][]string
 		numericReliefSession := ""
 		numericRelieved := false
+		urlCheck := ic.Metrics.BeginEgressCheck()
 		urlResult := ic.Scanner.ScanWithReservation(interceptScanCtx, targetURL, ic.RateReservation)
+		urlCheck.Finish(egressobserve.URL(urlResult))
 		// Count the selected scan once, as soon as the issuer rescan below has
 		// settled it. A streamed response keeps this handler open until the
 		// stream ends, so waiting for return would hide the count meanwhile.
@@ -1170,7 +1173,9 @@ func newInterceptHandler(
 				if issuerReplayAuthorityMatches(r) {
 					allowCtx = replay.scanContext(allowCtx, r.URL, &replayUsed)
 				}
+				rescanCheck := ic.Metrics.BeginEgressCheck()
 				rescanned := ic.Scanner.ScanWithReservation(allowCtx, targetURL, ic.RateReservation)
+				rescanCheck.Finish(egressobserve.URL(rescanned))
 				if resourceUsed && allowKind == issuerQueryObserved {
 					allowKind = issuerQueryResourcePath
 				}
@@ -1413,7 +1418,9 @@ func newInterceptHandler(
 		// A2A header scanning: scan A2A-Extensions URIs through SSRF pipeline.
 		// Runs before body scan so header exfiltration is caught early.
 		if isA2A {
+			a2aCheck := mcp.BeginA2AHeaderCheck(ic.Metrics, r.Header)
 			a2aHdrResult := mcp.ScanA2AHeaders(r.Context(), r.Header, ic.Scanner, &ic.Config.A2AScanning)
+			a2aCheck.Finish(a2aHdrResult.EgressObservation())
 			if !a2aHdrResult.Clean {
 				// Infrastructure errors (DNS resolver failures on A2A-Extensions
 				// URIs) block the request but must not taint the finding flag -
@@ -1497,7 +1504,9 @@ func newInterceptHandler(
 			if observation := decide.ObserveCrossAgentContamination(ic.taintRecorder, &ic.taintConfig.Taint, session.CrossAgentBoundaryA2ARequest); observation.ShouldEscalate {
 				interceptRecordSignal(ic, observation.AdaptiveSignal(false))
 			}
+			a2aCheck := ic.Metrics.BeginEgressCheck()
 			a2aBodyResult := mcp.ScanA2ARequestBody(r.Context(), inspected, ic.Scanner, &ic.Config.A2AScanning, a2aContentEntropyOptions(r.URL.Hostname(), ic.Config))
+			a2aCheck.Finish(a2aBodyResult.EgressObservation())
 			if !a2aBodyResult.Clean {
 				if !a2aBodyResult.IsInfrastructureError() {
 					hasFinding = true
@@ -1608,7 +1617,9 @@ func newInterceptHandler(
 			}
 			applyBodyScanRedaction(&bodyReq, redaction)
 			bodyStart := time.Now()
+			bodyCheck := ic.Metrics.BeginEgressCheck()
 			bodyBytes, result := scanRequestBody(r.Context(), bodyReq)
+			bodyCheck.Finish(egressBodyResult(result))
 			bodyElapsed := time.Since(bodyStart)
 			requestBodyElapsed = &bodyElapsed
 			if clientCanceledIncompleteBody(r.Context(), result) {
@@ -1785,7 +1796,9 @@ func newInterceptHandler(
 							// it found only wording in keeps its score when the A2A
 							// scan finds anything beyond wording.
 							if isA2A && bodyBytes != nil && result.IsWordingOnly() {
+								a2aCheck := ic.Metrics.BeginEgressCheck()
 								a2aResult := mcp.ScanA2ARequestBody(r.Context(), inspected, ic.Scanner, &ic.Config.A2AScanning, a2aContentEntropyOptions(r.URL.Hostname(), ic.Config))
+								a2aCheck.Finish(a2aResult.EgressObservation())
 								a2aAction := a2aResult.Action
 								if a2aAction == "" {
 									a2aAction = ic.Config.A2AScanning.Action
@@ -1865,7 +1878,9 @@ func newInterceptHandler(
 			// (Cross-agent contamination for this emit was already observed
 			// right after the body was buffered, before the generic DLP block.)
 			if isA2A && bodyBytes != nil {
+				a2aCheck := ic.Metrics.BeginEgressCheck()
 				a2aBodyResult := mcp.ScanA2ARequestBody(r.Context(), inspected, ic.Scanner, &ic.Config.A2AScanning, a2aContentEntropyOptions(r.URL.Hostname(), ic.Config))
+				a2aCheck.Finish(a2aBodyResult.EgressObservation())
 				if !a2aBodyResult.Clean {
 					// Consistency with URL-scan path: infrastructure errors are
 					// score-neutral and must not set the finding flag.
@@ -1941,7 +1956,7 @@ func newInterceptHandler(
 			scanHeaders := r.Header
 			if issuerStore := ic.issuerCookieStore(); issuerStore != nil {
 				var allowances []issuerCookieAllowance
-				scanHeaders, allowances = issuerCookieScanHeaders(r.Context(), r.Header, ic.Scanner, issuerStore,
+				scanHeaders, allowances = issuerCookieScanHeaders(context.WithValue(r.Context(), issuerObservationKey{}, ic.Metrics), r.Header, ic.Scanner, issuerStore,
 					sessionKeyFor(ic.Config, ic.Agent, ic.ClientIP, ic.ActorAuth), r.URL, time.Now())
 				// Under require_receipts every allow must be durably recorded
 				// before forwarding; nothing has been written to w yet.
@@ -1958,7 +1973,9 @@ func newInterceptHandler(
 					return
 				}
 			}
-			headerResult := scanRequestHeadersForTargetWithAudience(context.WithValue(r.Context(), headerDLPMethodKey{}, r.Method), scanHeaders, ic.Config, ic.Scanner, targetURL, func(match scanner.TextDLPMatch, reason string) {
+			var headerObservation httpEgressObservation
+			headerCheck := ic.Metrics.BeginEgressCheck()
+			headerResult := scanRequestHeadersForTargetWithAudience(context.WithValue(headerObservation.withContext(r.Context()), headerDLPMethodKey{}, r.Method), scanHeaders, ic.Config, ic.Scanner, targetURL, func(match scanner.TextDLPMatch, reason string) {
 				if ic.Logger != nil {
 					ic.Logger.LogDLPDropped(actx, match.PatternName, match.Severity, "header", reason)
 				}
@@ -1975,6 +1992,7 @@ func newInterceptHandler(
 				}
 				return nil
 			})
+			headerCheck.Finish(headerObservation.header(headerResult))
 			if headerResult != nil && headerResult.ScanError != "" && !bodyResultHasFinding(*headerResult) && refuseTextDLPScanErrorForContext(r.Context(), w, ic.Logger, actx, ic.RequestID, scanner.ErrTextDLPIncomplete) {
 				return
 			}

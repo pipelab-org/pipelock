@@ -159,3 +159,27 @@ func ceeWindowHTTPAdmit(t *testing.T, cfg *config.Config, sc *scanner.Scanner, f
 		Config: cfg.CrossRequestDetection, Fragments: fb, Scanner: sc, Logger: audit.NewNop(), Metrics: m,
 	})
 }
+
+func TestCEERequestBatchInformationalObservation(t *testing.T) {
+	cfg := ceeWindowProxyConfig(t, config.ActionBlock, 0)
+	cfg.DLP.ScanEnv = false
+	cfg.DLP.Patterns = append(cfg.DLP.Patterns, config.DLPPattern{Name: "joined sample", Regex: "SAMPLE_JOINED", Severity: config.SeverityHigh, Action: config.ActionWarn})
+	sc := scanner.MustNew(cfg)
+	t.Cleanup(sc.Close)
+	fb := scanner.NewFragmentBuffer(ceeWindowBodyBytes, 10, 300)
+	t.Cleanup(fb.Close)
+	m := metrics.New()
+	for _, piece := range []string{"SAMPLE_", "JOINED"} {
+		result := ceeAdmit(t.Context(), ceeAdmitOptions{
+			ClientIP: "203.0.113.10", Outbound: []byte("ordinary"),
+			BodyFragmentPayloads: map[string][]byte{"sample": []byte(piece)},
+			Config:               cfg.CrossRequestDetection, Fragments: fb, Scanner: sc, Logger: audit.NewNop(), Metrics: m,
+		})
+		if result.Blocked || result.FragmentHit {
+			t.Fatalf("informational observation changed admission: %+v", result)
+		}
+	}
+	if got := egressCheckSnapshot(t, m); got.Findings != 1 || got.Incomplete != 0 || got.Started != got.Finished || got.Status != "findings" {
+		t.Fatalf("joined warning stats = %+v", got)
+	}
+}

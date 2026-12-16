@@ -416,7 +416,10 @@ func scanHTTPInputDecision(msg []byte, logW io.Writer, sessionKey, auditSessionK
 	}
 	var preRedactionDLP []scanner.TextDLPMatch
 	if scanEnabled && redactionCfg.Matcher != nil {
+		inputScanCtx = withEgressMetrics(inputScanCtx, m)
+		originalCheck := m.BeginEgressCheck()
 		originalVerdict := scanRequestForAgent(inputScanCtx, msg, sc, action, onParseError, opts.addressProtectionAgent())
+		originalCheck.Finish(mcpInputObservation(originalVerdict, true))
 		if !originalVerdict.Clean && originalVerdict.Error == "" && preRedactionBlock(originalVerdict, action) &&
 			auditContentAction(opts.auditMode(), originalVerdict, action) == config.ActionBlock {
 			receiptLayer, receiptPattern, receiptSeverity = contentScanAttribution(originalVerdict)

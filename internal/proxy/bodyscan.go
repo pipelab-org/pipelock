@@ -826,6 +826,7 @@ func (r BodyScanResult) IsEntropyOnly() bool {
 
 // BodyScanResult describes the outcome of scanning a request body or headers.
 type BodyScanResult struct {
+	observed httpEgressObservation
 	// ScanError preserves ResponseScanResult.ScanError for incomplete scans.
 	ScanError string
 	// FileInspectionIncomplete names a recognized upload that was not fully read.
@@ -1008,8 +1009,18 @@ const compressedRequestRewriteReason = "compressed request body would be rewritt
 // Fail-closed: oversized bodies, unsupported codings, and bodies that cannot
 // be decoded completely are always blocked.
 func scanRequestBody(ctx context.Context, req BodyScanRequest) (_ []byte, final BodyScanResult) {
+	var observed httpEgressObservation
+	ctx = observed.withContext(ctx)
 	var audienceAllows []scanner.CredentialAudienceAllow
+	dlpFinished := false
 	defer func() {
+		// Early returns can skip the final DLP context check. A cancellation
+		// during later processing cannot undo a completed DLP inspection.
+		if !dlpFinished && ctx.Err() != nil {
+			observed.incomplete = true
+		}
+		observed.found = observed.found || len(audienceAllows) > 0
+		final.observed = observed
 		final.CredentialAudienceMismatches = scanner.TextDLPCredentialAudienceMismatches(final.DLPMatches, req.suppressTarget(), req.audienceSurface())
 		// An audience allow is evidence that a credential was delivered. A
 		// pre-redaction DLP pass can collect one before redaction, content
@@ -1355,6 +1366,7 @@ func scanRequestBody(ctx context.Context, req BodyScanRequest) (_ []byte, final 
 	if err := ctx.Err(); err != nil {
 		return stopIncompleteBodyScan(result, err.Error())
 	}
+	dlpFinished = true
 	if dnsInspection.Parsed {
 		entropyTexts = dnsInspection.EntropyTexts
 	}
@@ -2099,7 +2111,11 @@ func scanBodyTextViewsForDLPWithAudience(ctx context.Context, sc *scanner.Scanne
 		dropped = append(dropped, droppedBodyDLPMatch{match: match, reason: reason})
 	}
 	var audienceAllows []scanner.CredentialAudienceAllow
+	observed, _ := ctx.Value(httpEgressKey{}).(*httpEgressObservation)
+	// View workers are joined before filtering. The observation stays local
+	// to the goroutine that applies the destination policy.
 	filterMatches := func(matches []scanner.TextDLPMatch) []scanner.TextDLPMatch {
+		observed.add(matches)
 		matches, allows := sc.FilterTextDLPMatchesForDestination(matches, target, audienceSurface)
 		audienceAllows = append(audienceAllows, allows...)
 		return filterBodyDLPMatches(matches, target, suppress, disabled, collectDropped)
@@ -3176,6 +3192,7 @@ func scanRequestHeadersWithAudience(ctx context.Context, headers http.Header, cf
 		// Replacing the result would let cancellation hide it.
 		result = applyUnfinishedHeaderScan(ctx.Err() != nil, result)
 	}()
+	observed, _ := ctx.Value(httpEgressKey{}).(*httpEgressObservation)
 	bodyCfg := cfg.RequestBodyScanning
 	disabled := bodyDLPDisabledSet(bodyCfg.DisablePatterns)
 	var allMatches []scanner.TextDLPMatch
@@ -3265,6 +3282,7 @@ func scanRequestHeadersWithAudience(ctx context.Context, headers http.Header, cf
 		// (unlike browsers) control all header names, including Sec-*.
 		if bodyCfg.HeaderMode == config.HeaderModeAll {
 			result := sc.ScanTextForDLP(ctx, name)
+			observed.text(result)
 			if !result.Clean {
 				addMatches(name, name, result.Matches)
 			}
@@ -3275,6 +3293,9 @@ func scanRequestHeadersWithAudience(ctx context.Context, headers http.Header, cf
 
 		for _, v := range values {
 			scanVal := headerValueForDLP(name, v, target, len(values))
+			if observed != nil && scanVal != v {
+				observed.found = true
+			}
 			joinedVal := scanVal
 			if scanner.CredentialAudienceHeaderSurface(name, scanVal) != "header" {
 				joinedVal = sc.ScrubAuthorizedHTTPHeaderForJoinedScan(name, scanVal, target, requestMethod)
@@ -3282,6 +3303,7 @@ func scanRequestHeadersWithAudience(ctx context.Context, headers http.Header, cf
 			joinedValues = append(joinedValues, joinedHeaderValue{scanVal, joinedVal})
 			scrubbed = scrubbed || joinedVal != scanVal
 			result := sc.ScanTextForDLP(ctx, scanVal)
+			observed.text(result)
 			if !result.Clean {
 				addMatches(name, scanVal, result.Matches)
 			}
@@ -3290,6 +3312,7 @@ func scanRequestHeadersWithAudience(ctx context.Context, headers http.Header, cf
 			if bodyCfg.HeaderMode == config.HeaderModeAll {
 				combined := name + scanVal
 				combinedResult := sc.ScanTextForDLP(ctx, combined)
+				observed.text(combinedResult)
 				if !combinedResult.Clean {
 					addMatches(name, scanVal, combinedResult.Matches)
 				}
@@ -3302,9 +3325,13 @@ func scanRequestHeadersWithAudience(ctx context.Context, headers http.Header, cf
 	// Sort to ensure deterministic ordering (Go map iteration is random).
 	if len(joinedValues) > 1 {
 		joined, scrubbedJoined := joinHeaderValuesInOriginalOrder(joinedValues)
-		matches := sc.ScanTextForDLP(ctx, joined).Matches
+		joinedResult := sc.ScanTextForDLP(ctx, joined)
+		observed.text(joinedResult)
+		matches := joinedResult.Matches
 		if scrubbed {
-			scrubbedMatches := sc.ScanTextForDLP(ctx, scrubbedJoined).Matches
+			scrubbedResult := sc.ScanTextForDLP(ctx, scrubbedJoined)
+			observed.text(scrubbedResult)
+			scrubbedMatches := scrubbedResult.Matches
 			matches = scanner.MergeJoinedHeaderMatches(matches, scrubbedMatches)
 		}
 		if len(matches) > 0 {
@@ -3373,7 +3400,9 @@ func (p *Proxy) evalHeaderDLP(ctx context.Context, e headerDLPParams) (blocked b
 	if metricAgent == "" {
 		metricAgent = e.actx.Agent()
 	}
-	headerResult := scanRequestHeadersWithAudience(ctx, e.headers, e.cfg, e.sc, e.target, e.cfg.Suppress, func(match scanner.TextDLPMatch, reason string) {
+	var headerObservation httpEgressObservation
+	headerCheck := p.metrics.BeginEgressCheck()
+	headerResult := scanRequestHeadersWithAudience(headerObservation.withContext(ctx), e.headers, e.cfg, e.sc, e.target, e.cfg.Suppress, func(match scanner.TextDLPMatch, reason string) {
 		if e.logger != nil {
 			e.logger.LogDLPDropped(e.actx, match.PatternName, match.Severity, "header", reason)
 		}
@@ -3385,6 +3414,7 @@ func (p *Proxy) evalHeaderDLP(ctx context.Context, e headerDLPParams) (blocked b
 		}
 		return p.recordCredentialAudienceAllows(e.cfg, e.actx, allows, TransportForward, e.actx.Method(), e.target, e.actx.RequestID(), e.actx.Agent(), selected)
 	})
+	headerCheck.Finish(headerObservation.header(headerResult))
 	if headerResult == nil {
 		return false, false, "", nil
 	}

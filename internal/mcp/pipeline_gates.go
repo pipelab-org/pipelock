@@ -543,6 +543,7 @@ func EvaluateMCPInputGates(
 	scanEnabled bool,
 ) MCPInputEvaluation {
 	eval := MCPInputEvaluation{}
+	ctx = withEgressMetrics(ctx, opts.Metrics)
 
 	sc := opts.scanner()
 	policyCfg := opts.policyCfg()
@@ -551,7 +552,9 @@ func EvaluateMCPInputGates(
 
 	// content scan.
 	if scanEnabled {
+		inputCheck := opts.Metrics.BeginEgressCheck()
 		eval.ContentVerdict = scanRequestForAgent(ctx, msg, sc, scanAction, onParseError, opts.addressProtectionAgent())
+		inputCheck.Finish(mcpInputObservation(eval.ContentVerdict, true))
 	} else {
 		eval.ContentVerdict = InputVerdict{Clean: true}
 		// Always backfill ID / Method from the frame so downstream
@@ -564,7 +567,9 @@ func EvaluateMCPInputGates(
 		// credential floor. Scan the already-redacted message, retain only core
 		// DLP evidence, and leave every configurable finding disabled.
 		if sc != nil {
+			floorCheck := opts.Metrics.BeginEgressCheck()
 			floorVerdict := scanRequestForAgent(ctx, msg, sc, config.ActionWarn, onParseError, opts.addressProtectionAgent())
+			floorCheck.Finish(mcpInputObservation(floorVerdict, false))
 			if floorVerdict.Error != "" {
 				eval.ContentVerdict.Clean = false
 				eval.ContentVerdict.Error = floorVerdict.Error
@@ -615,7 +620,9 @@ func EvaluateMCPInputGates(
 		// A2A body scan. Runs before the enforcement gates so an
 		// A2A body block short-circuits them.
 		if a2aCfg != nil && a2aCfg.Enabled {
+			a2aCheck := opts.Metrics.BeginEgressCheck()
 			eval.A2AResult = ScanA2ARequestBody(ctx, msg, sc, a2aCfg)
+			a2aCheck.Finish(eval.A2AResult.EgressObservation())
 			if !eval.A2AResult.Clean {
 				action := eval.A2AResult.Action
 				if action == "" {
@@ -837,6 +844,7 @@ func evaluateMCPInputGatesStdio(
 	scanEnabled bool,
 ) MCPInputEvaluation {
 	eval := MCPInputEvaluation{}
+	ctx = withEgressMetrics(ctx, opts.Metrics)
 
 	sc := opts.scanner()
 	policyCfg := opts.policyCfg()
@@ -847,11 +855,15 @@ func evaluateMCPInputGatesStdio(
 	// WebSocket so operator-visible enablement semantics do not vary by
 	// transport.
 	if scanEnabled {
+		inputCheck := opts.Metrics.BeginEgressCheck()
 		eval.ContentVerdict = scanRequestForAgent(ctx, msg, sc, scanAction, onParseError, opts.addressProtectionAgent())
+		inputCheck.Finish(mcpInputObservation(eval.ContentVerdict, true))
 	} else {
 		eval.ContentVerdict = InputVerdict{Clean: true, ID: frame.ID, Method: frame.Method}
 		if sc != nil {
+			floorCheck := opts.Metrics.BeginEgressCheck()
 			floorVerdict := scanRequestForAgent(ctx, msg, sc, config.ActionWarn, onParseError, opts.addressProtectionAgent())
+			floorCheck.Finish(mcpInputObservation(floorVerdict, false))
 			if floorVerdict.Error != "" {
 				eval.ContentVerdict.Clean = false
 				eval.ContentVerdict.Error = floorVerdict.Error
@@ -893,7 +905,9 @@ func evaluateMCPInputGatesStdio(
 		observeCrossAgentEmit(&eval, opts, session.CrossAgentBoundaryA2ARequest)
 
 		if a2aCfg != nil && a2aCfg.Enabled {
+			a2aCheck := opts.Metrics.BeginEgressCheck()
 			eval.A2AResult = ScanA2ARequestBody(ctx, msg, sc, a2aCfg)
+			a2aCheck.Finish(eval.A2AResult.EgressObservation())
 			if !eval.A2AResult.Clean {
 				action := eval.A2AResult.Action
 				if action == "" {
