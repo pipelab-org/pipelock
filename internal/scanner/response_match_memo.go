@@ -383,7 +383,7 @@ func (m *responseMatchMemo) matchPositioned(pf *responsePreFilter, patterns []*c
 			m.entries += len(pf.allNegativeKeys)
 			reusedDeltaKnown = true
 		} else if delta != nil && len(delta.known) > 0 && len(remaining) >= len(delta.known) {
-			matchedKeys := 0
+			seen := make(map[responseNegativeKey]struct{}, len(delta.known))
 			allInDelta := true
 			for _, p := range remaining {
 				key, eligible := responseNegativePatternKey(p)
@@ -394,9 +394,9 @@ func (m *responseMatchMemo) matchPositioned(pf *responsePreFilter, patterns []*c
 					allInDelta = false
 					break
 				}
-				matchedKeys++
+				seen[key] = struct{}{}
 			}
-			if allInDelta && matchedKeys == len(delta.known) {
+			if allInDelta && len(seen) == len(delta.known) {
 				known = delta.known
 				m.views[content] = known
 				if m.sharedViews == nil {

@@ -284,3 +284,55 @@ func TestResponseMatchMemoReleasesBorrowedViews(t *testing.T) {
 		t.Fatalf("reused buffers returned %v, want %v", got, want)
 	}
 }
+
+func TestResponseMatchMemo_DeltaKnownRequiresDistinctKeySet(t *testing.T) {
+	dupA1 := memoTestPattern("dup-a-1", "absent-alpha-marker")
+	dupA2 := memoTestPattern("dup-a-2", "absent-alpha-marker")
+	patB := memoTestPattern("pat-b", "present-bravo-marker")
+
+	keyA, okA := responseNegativePatternKey(dupA1)
+	keyB, okB := responseNegativePatternKey(patB)
+	if !okA || !okB || keyA == keyB {
+		t.Fatalf("fixture requires two distinct eligible keys: okA=%v okB=%v same=%v", okA, okB, keyA == keyB)
+	}
+	if keyA2, okA2 := responseNegativePatternKey(dupA2); !okA2 || keyA2 != keyA {
+		t.Fatalf("duplicate fixture must share negative key: ok=%v same=%v", okA2, keyA2 == keyA)
+	}
+
+	padding := strings.Repeat("ordinary; ", responseMemoMinBytes/10+4)
+	delta := &responseDeltaView{
+		known: map[responseNegativeKey]struct{}{
+			keyA: {},
+			keyB: {},
+		},
+	}
+
+	// Child contains patB's marker, so patB was never proven empty on child.
+	// Passing two duplicate-keyed patterns for keyA must NOT adopt delta.known
+	// by count (len == 2), or the subsequent pass with patB would skip it.
+	childWithB := padding + "present-bravo-marker"
+	memo := newResponseMatchMemo(len(childWithB))
+	if got := memo.matchPositioned(nil, []*compiledPattern{dupA1, dupA2}, childWithB, nil, delta); len(got) != 0 {
+		t.Fatalf("unexpected match for absent pattern: %v", got)
+	}
+	if memo.sharedViews[childWithB] {
+		t.Fatal("duplicate keys caused unsafe reuse of delta.known containing an unscanned key")
+	}
+	if _, leaked := memo.views[childWithB][keyB]; leaked {
+		t.Fatal("unscanned keyB leaked into child negative proof")
+	}
+	if got := memo.matchPositioned(nil, []*compiledPattern{patB}, childWithB, nil, nil); len(got) != 1 || got[0].PatternName != "pat-b" {
+		t.Fatalf("subsequent patB scan missed match after duplicate-key pass: got=%+v", got)
+	}
+
+	// When the distinct eligible keys of remaining match delta.known exactly
+	// (even with duplicate entries), sharing delta.known remains safe.
+	cleanChild := padding + "neither-marker-here"
+	cleanMemo := newResponseMatchMemo(len(cleanChild))
+	if got := cleanMemo.matchPositioned(nil, []*compiledPattern{dupA1, dupA2, patB}, cleanChild, nil, delta); len(got) != 0 {
+		t.Fatalf("unexpected match on clean child: %v", got)
+	}
+	if !cleanMemo.sharedViews[cleanChild] {
+		t.Fatal("exact distinct key set did not reuse delta.known")
+	}
+}

@@ -245,40 +245,87 @@ func TestWSUpstreamTailBudgetMarksInspectionIncomplete(t *testing.T) {
 }
 
 // TestWSUpstreamTailBudgetBlockClosesIncomplete verifies the server
-// direction under block: once the budget is spent the next server message
-// closes the relay, as every other incomplete cross-message inspection does.
+// direction under every non-warn action (block, strip, ask, and adaptive
+// escalation to a non-warn action): once the budget is spent the next server
+// message closes the relay, matching enforceUpstreamCrossMessageViewsWithRolling.
 func TestWSUpstreamTailBudgetBlockClosesIncomplete(t *testing.T) {
-	cfg := config.Defaults()
-	cfg.ResponseScanning.Action = config.ActionBlock
-	sc := scanner.MustNew(cfg)
-	t.Cleanup(sc.Close)
-	p := newTestProxyWithConfig(t, cfg)
-	client := &receiptFrameConn{input: bytes.NewReader(nil)}
-	upstream := &receiptFrameConn{input: bytes.NewReader(nil)}
-	relay := &wsRelay{proxy: p, cfg: cfg, scanner: sc, scanText: true, clientConn: client, upstreamConn: upstream, targetURL: "wss://api.vendor.example/chat"}
-	state := newUpstreamCrossMessage(config.DefaultWebSocketCrossMessageFieldLimit)
+	for _, action := range []string{config.ActionBlock, config.ActionStrip, config.ActionAsk} {
+		t.Run(action, func(t *testing.T) {
+			cfg := config.Defaults()
+			cfg.ResponseScanning.Action = action
+			sc := scanner.MustNew(cfg)
+			t.Cleanup(sc.Close)
+			p := newTestProxyWithConfig(t, cfg)
+			client := &receiptFrameConn{input: bytes.NewReader(nil)}
+			upstream := &receiptFrameConn{input: bytes.NewReader(nil)}
+			relay := &wsRelay{proxy: p, cfg: cfg, scanner: sc, scanText: true, clientConn: client, upstreamConn: upstream, targetURL: "wss://api.vendor.example/chat"}
+			state := newUpstreamCrossMessage(config.DefaultWebSocketCrossMessageFieldLimit)
 
-	closedAt := -1
-	for i := 0; i < 64; i++ {
-		msg := fmt.Sprintf(`{"note%d":"%s"}`, i, strings.Repeat(" ", 60000))
-		if state.enforce(t.Context(), relay, p.logger, []byte(msg)) {
-			closedAt = i
-			break
+			closedAt := -1
+			for i := 0; i < 64; i++ {
+				msg := fmt.Sprintf(`{"note%d":"%s"}`, i, strings.Repeat(" ", 60000))
+				if state.enforce(t.Context(), relay, p.logger, []byte(msg)) {
+					closedAt = i
+					break
+				}
+			}
+			if closedAt < 8 {
+				t.Fatalf("%s: relay closed at message %d, want a tail budget close after the budget is spent", action, closedAt)
+			}
+			if relay.upstreamIncomplete || state.reportedLoss {
+				t.Fatalf("%s: forwarded the stream as incompletely inspected instead of closing", action)
+			}
+			if used, limit := relay.crossMessageTailBudget().Used(), relay.crossMessageTailBudget().Limit(); used < limit/2 {
+				t.Fatalf("%s: closed with %d of %d budget bytes charged", action, used, limit)
+			}
+			if got := closeFrameText(t, upstream.output.Bytes()); got != "cross-message inspection incomplete" {
+				t.Fatalf("%s: upstream close = %q", action, got)
+			}
+			if client.output.Len() == 0 {
+				t.Fatalf("%s: client received no close frame", action)
+			}
+		})
+	}
+
+	t.Run("escalated_strip_closes", func(t *testing.T) {
+		cfg := config.Defaults()
+		cfg.ResponseScanning.Action = config.ActionStrip
+		cfg.AdaptiveEnforcement.Enabled = true
+		cfg.ApplyDefaults()
+		sc := scanner.MustNew(cfg)
+		t.Cleanup(sc.Close)
+		rec := &interceptMockRecorder{level: 1}
+		log := audit.NewNop()
+		client := &receiptFrameConn{input: bytes.NewReader(nil)}
+		upstream := &receiptFrameConn{input: bytes.NewReader(nil)}
+		relay := &wsRelay{
+			rec: rec, cfg: cfg, scanner: sc,
+			proxy:      &Proxy{metrics: metrics.New(), logger: log},
+			scanText:   true,
+			clientConn: client, upstreamConn: upstream,
+			targetURL: "wss://api.vendor.example/chat",
 		}
-	}
-	if closedAt < 8 {
-		t.Fatalf("relay closed at message %d, want a tail budget close after the budget is spent", closedAt)
-	}
-	if relay.upstreamIncomplete || state.reportedLoss {
-		t.Fatal("block forwarded the stream as incompletely inspected instead of closing")
-	}
-	if used, limit := relay.crossMessageTailBudget().Used(), relay.crossMessageTailBudget().Limit(); used < limit/2 {
-		t.Fatalf("closed with %d of %d budget bytes charged", used, limit)
-	}
-	if got := closeFrameText(t, upstream.output.Bytes()); got != "cross-message inspection incomplete" {
-		t.Fatalf("upstream close = %q", got)
-	}
-	if client.output.Len() == 0 {
-		t.Fatal("client received no close frame")
-	}
+		if got := relay.upstreamCrossMessageAction(); got != config.ActionStrip {
+			t.Fatalf("escalated action = %q, want %q", got, config.ActionStrip)
+		}
+		state := newUpstreamCrossMessage(config.DefaultWebSocketCrossMessageFieldLimit)
+
+		closedAt := -1
+		for i := 0; i < 64; i++ {
+			msg := fmt.Sprintf(`{"note%d":"%s"}`, i, strings.Repeat(" ", 60000))
+			if state.enforce(t.Context(), relay, log, []byte(msg)) {
+				closedAt = i
+				break
+			}
+		}
+		if closedAt < 8 {
+			t.Fatalf("escalated strip session closed at message %d, want tail budget close", closedAt)
+		}
+		if relay.upstreamIncomplete || state.reportedLoss {
+			t.Fatal("escalated strip session forwarded instead of closing on tail budget loss")
+		}
+		if got := closeFrameText(t, upstream.output.Bytes()); got != "cross-message inspection incomplete" {
+			t.Fatalf("upstream close = %q", got)
+		}
+	})
 }

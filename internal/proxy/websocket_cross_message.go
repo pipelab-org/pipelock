@@ -76,7 +76,7 @@ func (c *upstreamCrossMessage) enforce(ctx context.Context, r *wsRelay, log *aud
 	if c.lost || c.fields.TailLost() != nil {
 		// The session can escalate after the first warning. Deduplicate
 		// only the log entry, and check the live action on every loss.
-		if r.upstreamCrossMessageAction() == config.ActionBlock {
+		if r.upstreamCrossMessageAction() != config.ActionWarn {
 			r.closeCrossMessageIncomplete(log, audit.DirectionServerToClient, crossMessageTailBudgetReason)
 			return true
 		}

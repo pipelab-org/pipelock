@@ -194,7 +194,7 @@ func TestStreamPhaseArena_DifferentialStrippedCarrierDecodes(t *testing.T) {
 						t.Fatalf("supported sample %d crop %d codec %d minPrefix %d: expected handled=true", idx, crop, tc.codec, minPrefix)
 					}
 					b64Handled[tc.codec]++
-					var wantPad, wantRaw string
+					var wantViews []decodedResult
 					var norm string
 					if tc.tok == encodedTokenBase32 {
 						norm = normalizeFoldedBase32Token(sub)
@@ -202,16 +202,18 @@ func TestStreamPhaseArena_DifferentialStrippedCarrierDecodes(t *testing.T) {
 						norm = normalizeFoldedToken(sub, tc.tok)
 					}
 					if norm != "" {
-						var views []decodedResult
-						views = appendBase32AlphabetDecodes(views, norm, minPrefix, []base32Alphabet{tc.enc}, nil)
-						// Verify exact match against individual padded/raw decodes.
-						wantPad = decodeSingleBase32Variant(norm, tc.enc.padded, minPrefix)
-						wantRaw = decodeSingleBase32Variant(norm, tc.enc.raw, minPrefix)
-						_ = views
+						wantViews = appendBase32AlphabetDecodes(nil, norm, minPrefix, []base32Alphabet{tc.enc}, nil)
 					}
-					if gotPad != wantPad || gotRaw != wantRaw {
-						t.Fatalf("sample %d crop %d codec %d minPrefix %d:\n got=(%q, %q)\nwant=(%q, %q)",
-							idx, crop, tc.codec, minPrefix, gotPad, gotRaw, wantPad, wantRaw)
+					var gotViews []decodedResult
+					if gotPad != "" {
+						gotViews = append(gotViews, decodedResult{text: gotPad, encoding: encodingBase32})
+					}
+					if gotRaw != "" {
+						gotViews = append(gotViews, decodedResult{text: gotRaw, encoding: encodingBase32})
+					}
+					if !reflect.DeepEqual(gotViews, wantViews) {
+						t.Fatalf("sample %d crop %d codec %d minPrefix %d:\n got=%+v\nwant=%+v",
+							idx, crop, tc.codec, minPrefix, gotViews, wantViews)
 					}
 				}
 			}
@@ -231,26 +233,6 @@ func TestStreamPhaseArena_DifferentialStrippedCarrierDecodes(t *testing.T) {
 	if _, _, handled := arena.ArenaStrippedCarrierDecodes(3, rawL, rawR, 0); handled {
 		t.Fatal("padded Base32 with trailing symbols: expected handled=false fallback")
 	}
-}
-
-func decodeSingleBase32Variant(value string, enc *base32.Encoding, minPrefix int) string {
-	dst := make([]byte, enc.DecodedLen(len(value)))
-	n, err := enc.Decode(dst, []byte(value))
-	if minPrefix > 0 {
-		if err != nil || len(value)%8 != 0 {
-			if rec := recoverKnownValuePrefixInto(value, dst[:n], minPrefix, 8, 5, err, nil, enc, nil); rec != "" {
-				return rec
-			}
-		}
-		if err == nil && n >= minPrefix {
-			return string(dst[:n])
-		}
-		return ""
-	}
-	if err == nil && n >= 1 {
-		return string(dst[:n])
-	}
-	return ""
 }
 
 func TestStreamPhaseArena_DifferentialDecodeWalk(t *testing.T) {
@@ -391,8 +373,6 @@ func TestStreamPhaseArena_BinaryChildAndLongSegments(t *testing.T) {
 		}
 	}
 }
-
-var _ = fmt.Sprintf
 
 func TestStreamPhaseArena_Base32PaddingParity(t *testing.T) {
 	sc := MustNew(testConfig())

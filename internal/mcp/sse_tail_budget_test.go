@@ -158,6 +158,25 @@ func TestScanA2AStream_SpentTailBudgetFollowsAction(t *testing.T) {
 			t.Fatal("warn did not forward the event after the budget loss")
 		}
 	})
+
+	t.Run("non_warn_fails_closed", func(t *testing.T) {
+		var out bytes.Buffer
+		var warned int
+		opts := A2AStreamOptions{
+			Config:  &config.A2AScanning{Enabled: true, Action: config.ActionAsk},
+			Warning: GenericSSEScanOptions{OnFinding: func(error) { warned++ }},
+		}
+		err := ScanA2AStreamWithOptions(context.Background(), strings.NewReader(body), &out, nil, testA2AScanner(t), opts)
+		if !errors.Is(err, ErrSSEStreamScanError) || !errors.Is(err, normalize.ErrStreamTailBudget) {
+			t.Fatalf("spent tail budget under non-warn action returned %v, want an incomplete-inspection close", err)
+		}
+		if warned != 0 {
+			t.Fatalf("non-warn action reported %d warnings instead of closing", warned)
+		}
+		if strings.Contains(out.String(), `"done"`) {
+			t.Fatal("an event after the budget loss was forwarded")
+		}
+	})
 }
 
 func TestSSEFieldCleanRing_EnforcesPerStreamByteBudget(t *testing.T) {

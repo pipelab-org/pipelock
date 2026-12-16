@@ -1431,9 +1431,10 @@ func ScanA2AStreamWithOptions(ctx context.Context, body io.Reader, w io.Writer, 
 		}
 
 		var warnedFinding error
-		// Budget loss follows the configured A2A action: block closes like
-		// any incomplete inspection, warn forwards with the warning.
-		budgetBlock := a2aDefaultAction(cfg) == config.ActionBlock
+		// Budget loss follows the configured A2A action: warn forwards with
+		// the warning, and any non-warn action closes like any incomplete
+		// inspection.
+		budgetBlock := a2aDefaultAction(cfg) != config.ActionWarn
 		if loss := tails.observe(ErrA2AStreamFinding, budgetBlock, fieldTail, fieldInjectionTail); loss != nil {
 			if budgetBlock {
 				return loss
