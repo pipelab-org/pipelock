@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io/fs"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -32,7 +33,7 @@ type Violation struct {
 	Expected string        `json:"expected,omitempty"`
 	Actual   string        `json:"actual,omitempty"`
 	// ExpectedSymlink and ActualSymlink hold link targets when either side of
-	// a modified entry is a symbolic link; empty means that side is a file.
+	// a modified entry is a symbolic link and the target is representable.
 	ExpectedSymlink string `json:"expected_symlink,omitempty"`
 	ActualSymlink   string `json:"actual_symlink,omitempty"`
 }
@@ -44,18 +45,22 @@ var alwaysExcluded = []string{".git", DefaultManifestFile, DefaultManifestFile +
 // manifest cannot store.
 const unrepresentableActual = "unrepresentable (not valid UTF-8)"
 
+// Unrepresentable reports whether the entry prevents saving a new baseline.
+func (v Violation) Unrepresentable() bool { return v.Actual == unrepresentableActual }
+
 // errUnrepresentable marks a path or link target the manifest cannot store.
 var errUnrepresentable = errors.New("not valid UTF-8")
 
-// Generate walks a directory tree and produces a new manifest. A path or link
+// Generate walks a directory tree and produces a new manifest. manifestFiles
+// are exact relative paths to omit from this walk only. A path or link
 // target that is not valid UTF-8 is an error, because JSON could not store it.
-func Generate(dir string, excludes []string) (*Manifest, error) {
-	return generate(dir, excludes, nil)
+func Generate(dir string, excludes []string, manifestFiles ...string) (*Manifest, error) {
+	return generate(dir, excludes, nil, manifestFiles)
 }
 
 // generate walks dir. When unrepresentable is non-nil, entries the manifest
-// cannot store are collected there (by quoted path) instead of failing the walk.
-func generate(dir string, excludes []string, unrepresentable map[string]struct{}) (*Manifest, error) {
+// cannot store are collected by their original path instead of failing the walk.
+func generate(dir string, excludes []string, unrepresentable map[string]struct{}, manifestFiles []string) (*Manifest, error) {
 	if err := validateExcludes(excludes); err != nil {
 		return nil, err
 	}
@@ -100,14 +105,14 @@ func generate(dir string, excludes []string, unrepresentable map[string]struct{}
 			}
 			return nil
 		}
-		if d.IsDir() {
+		if d.IsDir() || slices.Contains(manifestFiles, relPath) {
 			return nil
 		}
 
 		// JSON would replace invalid bytes and could merge distinct keys.
 		if !utf8.ValidString(relPath) {
 			if unrepresentable != nil {
-				unrepresentable[strconv.Quote(relPath)] = struct{}{}
+				unrepresentable[relPath] = struct{}{}
 				return nil
 			}
 			return fmt.Errorf("workspace path %q is %w", relPath, errUnrepresentable)
@@ -142,25 +147,30 @@ func generate(dir string, excludes []string, unrepresentable map[string]struct{}
 }
 
 // Check compares the current state of a directory against a stored manifest.
-// It returns any violations found (modified, added, or removed files).
+// It omits the same exact manifest paths as Generate.
 //
 // A path or link target the manifest cannot store is reported as a violation
 // (by quoted path) rather than failing the check, so other violations still
 // appear.
-func Check(dir string, manifest *Manifest) ([]Violation, error) {
+func Check(dir string, manifest *Manifest, manifestFiles ...string) ([]Violation, error) {
 	unrepresentable := make(map[string]struct{})
-	current, err := generate(dir, manifest.Excludes, unrepresentable)
+	current, err := generate(dir, manifest.Excludes, unrepresentable, manifestFiles)
 	if err != nil {
 		return nil, err
 	}
 
 	var violations []Violation
 	for path := range unrepresentable {
-		typ := ViolationAdded
-		if _, tracked := manifest.Files[path]; tracked {
-			typ = ViolationModified
+		v := Violation{Path: path, Type: ViolationAdded, Actual: unrepresentableActual}
+		// Quote for display only. The quoted spelling can itself be a file.
+		if !utf8.ValidString(path) {
+			v.Path = strconv.Quote(path)
+		} else if expected, tracked := manifest.Files[path]; tracked {
+			v.Type = ViolationModified
+			v.Expected = expected.SHA256
+			v.ExpectedSymlink = expected.Symlink
 		}
-		violations = append(violations, Violation{Path: path, Type: typ, Actual: unrepresentableActual})
+		violations = append(violations, v)
 	}
 
 	// Check for modified and removed files.

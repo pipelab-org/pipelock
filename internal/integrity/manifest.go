@@ -29,9 +29,8 @@ import (
 const ManifestVersion = 1
 
 // ManifestVersionSymlinks is the schema version of a manifest that records
-// symlink entries. Older readers refuse it, so an older check cannot accept a
-// file where a link was recorded and an older update cannot rewrite the
-// baseline without its link records.
+// symlink entries. Older check and update commands refuse to load version 2.
+// An update that already loaded version 1 can still overwrite the manifest.
 const ManifestVersionSymlinks = 2
 
 // requiredVersion returns the lowest schema version that can carry m's entries.

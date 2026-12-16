@@ -1444,7 +1444,8 @@ func TestCheck_ReportsUnrepresentableAndKeepsGoing(t *testing.T) {
 	if x := got[strconv.Quote(badName)]; x.Type != ViolationAdded || x.Actual != unrepresentableActual {
 		t.Errorf("non-UTF-8 name not reported as added: %v", v)
 	}
-	if x := got["badlink"]; x.Type != ViolationModified || x.Actual != unrepresentableActual {
+	if x := got["badlink"]; x.Type != ViolationModified || x.Actual != unrepresentableActual ||
+		x.Expected != m.Files["badlink"].SHA256 || x.ExpectedSymlink != "good" {
 		t.Errorf("tracked link with non-UTF-8 target not reported as modified: %v", v)
 	}
 	if len(v) != 3 {
@@ -1452,6 +1453,34 @@ func TestCheck_ReportsUnrepresentableAndKeepsGoing(t *testing.T) {
 	}
 	if _, err := Generate(dir, nil); err == nil {
 		t.Error("Generate must still refuse what it cannot store")
+	}
+}
+
+func TestCheck_QuotedNameIsNotAPathKey(t *testing.T) {
+	dir := t.TempDir()
+	raw := "new\xff"
+	literal := strconv.Quote(raw)
+	if err := os.WriteFile(filepath.Join(dir, literal), []byte("original"), 0o600); err != nil {
+		t.Skipf("quoted names unavailable: %v", err)
+	}
+	m, err := Generate(dir, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(filepath.Join(dir, literal), filepath.Join(dir, raw)); err != nil {
+		t.Skipf("non-UTF-8 names unavailable: %v", err)
+	}
+	v, err := Check(dir, m)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var added, removed bool
+	for _, x := range v {
+		added = added || (x.Type == ViolationAdded && x.Path == literal && x.Actual == unrepresentableActual)
+		removed = removed || (x.Type == ViolationRemoved && x.Path == literal && x.Expected == m.Files[literal].SHA256)
+	}
+	if len(v) != 2 || !added || !removed {
+		t.Fatalf("want separate addition and removal, got %+v", v)
 	}
 }
 
