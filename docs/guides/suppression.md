@@ -141,16 +141,16 @@ Path patterns use the same matching rules as config suppress entries (exact, dir
 
 ## GitHub Action
 
-These examples target v3.8.0 after publication. The commit pin selects action source; the `version` input selects the binary.
+These examples target v3.9.0 after publication. The commit pin selects action source; the `version` input selects the binary.
 
 ### Exclude paths
 
 Use the `exclude-paths` input (one pattern per line):
 
 ```yaml
-- uses: pipelab-org/pipelock@3b5140812d6c37a52a22b66af1daf92759c280ab # v3.8.0 examples; source snapshot, not release tag
+- uses: pipelab-org/pipelock@3b5140812d6c37a52a22b66af1daf92759c280ab # v3.9.0 examples; source snapshot, not release tag
   with:
-    version: '3.8.0'
+    version: '3.9.0'
     exclude-paths: |
       vendor/
       *.generated.go
@@ -174,9 +174,9 @@ Write a Pipelock config file, then pass its path with the `config` input:
         reason: "Test tokens"
     EOF
 
-- uses: pipelab-org/pipelock@3b5140812d6c37a52a22b66af1daf92759c280ab # v3.8.0 examples; source snapshot, not release tag
+- uses: pipelab-org/pipelock@3b5140812d6c37a52a22b66af1daf92759c280ab # v3.9.0 examples; source snapshot, not release tag
   with:
-    version: '3.8.0'
+    version: '3.9.0'
     config: pipelock-ci.yaml
 ```
 

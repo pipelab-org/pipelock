@@ -108,7 +108,7 @@ The full argument for why proof beats promises is in [demonstration over attesta
 
 ## Quick Start
 
-These examples target v3.8.0. For an existing deployment, read the [3.8 upgrade guide](docs/guides/upgrading-to-3.8.md) before changing the binary or configuration.
+These examples target v3.9.0. For an existing deployment, read the [3.8 upgrade guide](docs/guides/upgrading-to-3.8.md) before changing the binary or configuration.
 
 **Prebuilt releases:** Download the archive for your OS and architecture from [GitHub Releases](https://github.com/pipelab-org/pipelock/releases) and [verify release integrity](#verify-release-integrity) before installing. Release binaries include the public keyring needed by [`pipelock update`](docs/cli/update.md) to verify signed release manifests.
 
@@ -118,7 +118,7 @@ These examples target v3.8.0. For an existing deployment, read the [3.8 upgrade 
 
 ```bash
 # Build the current release from source (Community edition, Go 1.26+)
-git clone --branch v3.8.0 --depth 1 https://github.com/pipelab-org/pipelock.git
+git clone --branch v3.9.0 --depth 1 https://github.com/pipelab-org/pipelock.git
 make -C pipelock install
 
 # Discover local agent integrations and save a config
@@ -137,7 +137,7 @@ pipelock check --config ./pipelock.yaml --url "https://docs.python.org/3/"      
 # See https://github.com/pipelab-org/pipelock/releases
 
 # Docker
-docker pull ghcr.io/pipelab-org/pipelock:3.8.0
+docker pull ghcr.io/pipelab-org/pipelock:3.9.0
 
 # Homebrew on macOS
 brew install luckyPipewrench/tap/pipelock
@@ -150,10 +150,10 @@ brew install luckyPipewrench/tap/pipelock
 Use GitHub CLI v2.102.0 or later for attestation verification; this release fixes a [workflow signer-matching vulnerability](https://github.com/cli/cli/security/advisories/GHSA-wjmr-j3rp-mh2g).
 
 ```bash
-gh attestation verify pipelock_3.8.0_linux_amd64.tar.gz --repo pipelab-org/pipelock --signer-workflow pipelab-org/pipelock/.github/workflows/release.yaml
-gh attestation verify oci://ghcr.io/pipelab-org/pipelock:3.8.0 --repo pipelab-org/pipelock --signer-workflow pipelab-org/pipelock/.github/workflows/release.yaml
+gh attestation verify pipelock_3.9.0_linux_amd64.tar.gz --repo pipelab-org/pipelock --signer-workflow pipelab-org/pipelock/.github/workflows/release.yaml
+gh attestation verify oci://ghcr.io/pipelab-org/pipelock:3.9.0 --repo pipelab-org/pipelock --signer-workflow pipelab-org/pipelock/.github/workflows/release.yaml
 # Helm chart, attested from 3.6.0 on:
-gh attestation verify oci://ghcr.io/pipelab-org/charts/pipelock:3.8.0 --repo pipelab-org/pipelock --signer-workflow pipelab-org/pipelock/.github/workflows/release.yaml
+gh attestation verify oci://ghcr.io/pipelab-org/charts/pipelock:3.9.0 --repo pipelab-org/pipelock --signer-workflow pipelab-org/pipelock/.github/workflows/release.yaml
 ```
 
 Release workflows publish SLSA provenance, CycloneDX SBOMs, checksums, and signed container images, and (from 3.6.0) an attested Helm chart. Source builds made with `make build` or `make install` produce a Community-only binary; pre-built release artifacts include paid-tier code that activates with a valid license key.
@@ -581,9 +581,9 @@ For false positive tuning: **[docs/false-positive-tuning.md](docs/false-positive
 
 ```bash
 # Docker
-docker pull ghcr.io/pipelab-org/pipelock:3.8.0
+docker pull ghcr.io/pipelab-org/pipelock:3.9.0
 docker run -p 8888:8888 -v "$(pwd)/pipelock.yaml":/config/pipelock.yaml:ro \
-  ghcr.io/pipelab-org/pipelock:3.8.0 \
+  ghcr.io/pipelab-org/pipelock:3.9.0 \
   run --config /config/pipelock.yaml --listen 0.0.0.0:8888
 
 # Network-isolated agent with Docker Compose
@@ -591,7 +591,7 @@ pipelock generate docker-compose --agent claude-code -o docker-compose.yaml
 docker compose up
 
 # Kubernetes with Helm (Helm 3.8+)
-helm install pipelock oci://ghcr.io/pipelab-org/charts/pipelock --version 3.8.0
+helm install pipelock oci://ghcr.io/pipelab-org/charts/pipelock --version 3.9.0
 ```
 
 Production recipes for Docker Compose, Kubernetes sidecar + NetworkPolicy, iptables/nftables, and macOS PF: **[docs/guides/deployment-recipes.md](docs/guides/deployment-recipes.md)**
@@ -600,13 +600,13 @@ Production recipes for Docker Compose, Kubernetes sidecar + NetworkPolicy, iptab
 
 ## CI Integration
 
-The commit below pins an existing action source snapshot; the comment names the examples' release target, not a release tag. The action's `version` input defaults to `latest`, so the explicit `version` keeps the binary on 3.8.0.
+The commit below pins an existing action source snapshot; the comment names the examples' release target, not a release tag. The action's `version` input defaults to `latest`, so the explicit `version` keeps the binary on 3.9.0.
 
 ```yaml
 # .github/workflows/pipelock.yaml
-- uses: pipelab-org/pipelock@3b5140812d6c37a52a22b66af1daf92759c280ab # v3.8.0 examples; source snapshot, not release tag
+- uses: pipelab-org/pipelock@3b5140812d6c37a52a22b66af1daf92759c280ab # v3.9.0 examples; source snapshot, not release tag
   with:
-    version: '3.8.0'
+    version: '3.9.0'
     scan-diff: 'true'
     fail-on-findings: 'true'
 ```
