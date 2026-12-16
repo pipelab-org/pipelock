@@ -21,6 +21,7 @@ import (
 
 	"github.com/luckyPipewrench/pipelock/internal/config"
 	"github.com/luckyPipewrench/pipelock/internal/recorder"
+	"github.com/luckyPipewrench/pipelock/internal/scanner"
 	"github.com/luckyPipewrench/pipelock/internal/signing"
 	"github.com/luckyPipewrench/pipelock/internal/testwait"
 )
@@ -361,4 +362,29 @@ func TestServerEgressEvidenceLifecycle(t *testing.T) {
 			t.Fatalf("Start shutdown: %v", err)
 		}
 	})
+}
+
+func TestServerEgressEvidenceReportFailure(t *testing.T) {
+	cfg := config.Defaults()
+	cfg.ReverseProxy.Enabled = true
+	cfg.ReverseProxy.Upstream = "https://api.vendor.example"
+	cfg.FlightRecorder.Enabled = true
+	cfg.FlightRecorder.Dir = t.TempDir()
+	cfg.ApplyDefaults()
+	sc := scanner.MustNew(cfg)
+	defer sc.Close()
+	_, key, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m, err := newEgressEvidenceManager(cfg, key, sc, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(filepath.Join(m.reportDir, egressEvidenceReportFile), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Close(false); err == nil {
+		t.Fatal("report publication failed silently")
+	}
 }

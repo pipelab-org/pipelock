@@ -81,6 +81,11 @@ func (r *Run) Session() string {
 	return r.writer.Session()
 }
 
+// MatchesPolicy checks the immutable admission policy during a runtime swap.
+func (r *Run) MatchesPolicy(hash string, required bool) bool {
+	return r != nil && r.writer != nil && r.writer.cfg.PolicyHash == receipt.NormalizePolicyHash(hash) && r.required == required
+}
+
 // Registry returns the immutable site registry pinned to this run.
 func (r *Run) Registry() *egressevidence.Registry {
 	if r == nil || r.writer == nil {

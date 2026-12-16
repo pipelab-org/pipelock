@@ -6,8 +6,11 @@ package proxy
 import (
 	"crypto/ed25519"
 	"crypto/rand"
+	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/http/httptrace"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -46,7 +49,7 @@ func newTestReverseEgressSetup(t *testing.T, action string, requireReceipts bool
 	cfg.DLP.ScanEnv = false
 	cfg.DLP.Patterns = append(cfg.DLP.Patterns, config.DLPPattern{
 		Name:     "BenignMarker",
-		Regex:    "BENIGN_EGRESS_MARKER",
+		Regex:    "BENIGN[_-]EGRESS[_-]MARKER",
 		Severity: config.SeverityMedium,
 	})
 	cfg.RequestBodyScanning.Enabled = true
@@ -56,6 +59,7 @@ func newTestReverseEgressSetup(t *testing.T, action string, requireReceipts bool
 	cfg.FlightRecorder.Enabled = true
 	cfg.FlightRecorder.RequireReceipts = requireReceipts
 	cfg.ApplyDefaults()
+	cfg.DLP.Patterns = append(cfg.DLP.Patterns, audienceReceiptTestPattern("api.vendor.example"))
 
 	sc := scanner.MustNew(cfg)
 	t.Cleanup(sc.Close)
@@ -250,4 +254,71 @@ func TestReverseProxyEgressEvidenceVerifiedAndMissing(t *testing.T) {
 			})
 		}
 	})
+}
+
+func TestReverseProxyEgressEvidenceMissingRequiredRun(t *testing.T) {
+	rp, _, _ := newTestReverseEgressSetup(t, config.ActionWarn, true)
+	rp.egressRunPtr.Store(nil)
+	tracker := rp.newReverseEgressTracker(t.Context(), rp.snapshotRuntime())
+	if err := tracker.recordForward(t.Context(), SiteReverseBodyOriginal, egressevidence.PatternConfigured, "BenignMarker", egressevidence.FindingObserve, egressevidence.ByteFormOriginal, egressevidence.Authorization{Kind: egressevidence.AuthorizationNone}); err == nil {
+		t.Fatal("missing required writer accepted a forward intent")
+	}
+}
+
+func TestReverseProxyEgressEvidencePrivateDestination(t *testing.T) {
+	rp, _, _ := newTestReverseEgressSetup(t, config.ActionWarn, false)
+	rp.upstream.Host = "BENIGN-EGRESS-MARKER.vendor.example"
+	tracker := rp.newReverseEgressTracker(t.Context(), rp.snapshotRuntime())
+	d, ok := tracker.buildDecision(SiteReverseBodyOriginal, egressevidence.PatternConfigured, "BenignMarker", egressevidence.FindingBlock, egressevidence.ByteFormNone, egressevidence.Authorization{Kind: egressevidence.AuthorizationNone})
+	if !ok || d.DestinationRef != "" || d.DestinationRedaction == nil {
+		t.Fatal("classified destination was not withheld")
+	}
+}
+
+func TestReverseProxyEgressEvidenceAudience(t *testing.T) {
+	rp, run, _ := newTestReverseEgressSetup(t, config.ActionBlock, false)
+	rp.upstream.Scheme, rp.upstream.Host = "https", "api.vendor.example"
+	rp.proxy.Transport = roundTripperFunc(func(r *http.Request) (*http.Response, error) {
+		httptrace.ContextClientTrace(r.Context()).WroteRequest(httptrace.WroteRequestInfo{})
+		return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: io.NopCloser(strings.NewReader("{}")), Request: r}, nil
+	})
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/benign", strings.NewReader(`{"key":"`+audienceReceiptTestCredential+`"}`))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer "+audienceReceiptTestCredential)
+	w := httptest.NewRecorder()
+	rp.ServeHTTP(w, req)
+	start, end := run.Seal()
+	observeAllReverseSites(t, run, start, end)
+	if got := run.Report(); w.Code != http.StatusOK || got.Status != "findings" || got.Observed.Paired != 2 {
+		t.Fatalf("status %d, expected header and body permits, got %+v", w.Code, got)
+	}
+}
+
+func TestReverseProxyEgressEvidenceInterruptedForward(t *testing.T) {
+	rp, run, dir := newTestReverseEgressSetup(t, config.ActionWarn, false)
+	rp.proxy.Transport = roundTripperFunc(func(*http.Request) (*http.Response, error) {
+		panic(http.ErrAbortHandler)
+	})
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/benign", strings.NewReader(`{"note":"BENIGN_EGRESS_MARKER"}`))
+	req.Header.Set("Content-Type", "application/json")
+	func() {
+		defer func() {
+			if err, ok := recover().(error); !ok || !errors.Is(err, http.ErrAbortHandler) {
+				t.Fatal("expected interrupted upstream")
+			}
+		}()
+		rp.ServeHTTP(httptest.NewRecorder(), req)
+	}()
+	start, end := run.Seal()
+	observeAllReverseSites(t, run, start, end)
+	if report := run.Report(); report.Status != "unverified" {
+		t.Errorf("interrupted forward reported %+v", report)
+	}
+	var unknown bool
+	if err := recorder.WalkSessionHistory(dir, run.Session(), func(e recorder.Entry) error {
+		unknown = unknown || strings.Contains(string(e.RawDetail), `"release":"unknown"`)
+		return nil
+	}); err != nil || !unknown {
+		t.Fatalf("expected unknown release after abort, read error %v", err)
+	}
 }

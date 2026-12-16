@@ -675,6 +675,7 @@ func (rp *ReverseProxyHandler) SetRedactionRuntimePtr(ptr *atomic.Pointer[redact
 }
 
 type reverseRuntimeSnapshot struct {
+	egressRun        *egresswriter.Run
 	cfg              *config.Config
 	sc               *scanner.Scanner
 	edition          edition.Edition
@@ -691,6 +692,9 @@ func (rp *ReverseProxyHandler) snapshotRuntime() reverseRuntimeSnapshot {
 	snap := reverseRuntimeSnapshot{
 		cfg: rp.cfgPtr.Load(),
 		sc:  rp.scPtr.Load(),
+	}
+	if rp.egressRunPtr != nil {
+		snap.egressRun = rp.egressRunPtr.Load()
 	}
 	if rp.editionPtr != nil {
 		if editionSnap := rp.editionPtr.Load(); editionSnap != nil {
@@ -1103,7 +1107,7 @@ func (rp *ReverseProxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request)
 	// before we forward. The target is the full upstream URL the
 	// request will actually reach, not the path-only r.URL the proxy
 	// sees from the client.
-	egressTracker := rp.newReverseEgressTracker()
+	egressTracker := rp.newReverseEgressTracker(r.Context(), snap)
 	r = r.WithContext(egressTracker.withContext(r.Context()))
 	defer egressTracker.finishUnreleased(r.Context())
 	if cfg.ReverseProxy.Profile == config.ReverseProxyProfileSubmit {
@@ -1317,7 +1321,10 @@ func (rp *ReverseProxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request)
 			}
 			rp.metrics.RecordDLPDroppedMatch(match.PatternName, "header", reason)
 		}, func(allows []scanner.CredentialAudienceAllow) error {
-			return rp.recordCredentialAudienceAllows(cfg, newHTTPAuditContext(r.Context(), rp.logger, httpAuditEvent{Method: r.Method, TargetURL: r.URL.String(), ClientIP: clientIP, RequestID: requestID, Agent: agent}), allows, r.Method, targetURL, requestID, agent, withReceiptCredentialContext(receiptShardFromContext(r.Context()), r.Context()))
+			if err := rp.recordCredentialAudienceAllows(cfg, newHTTPAuditContext(r.Context(), rp.logger, httpAuditEvent{Method: r.Method, TargetURL: r.URL.String(), ClientIP: clientIP, RequestID: requestID, Agent: agent}), allows, r.Method, targetURL, requestID, agent, withReceiptCredentialContext(receiptShardFromContext(r.Context()), r.Context())); err != nil {
+				return err
+			}
+			return reverseEgressTrackerFromContext(r.Context()).recordAudienceAllows(r.Context(), SiteReverseHeader, allows)
 		})
 		headerCheck.Finish(headerObservation.header(headerResult))
 		if headerResult != nil && headerResult.ScanError != "" && !bodyResultHasFinding(*headerResult) && refuseRequestScanError(scanner.ErrTextDLPIncomplete, false) {
@@ -2021,8 +2028,9 @@ func (rp *ReverseProxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request)
 			owner: rp.owner, cfg: cfg, options: reverseAllowReceipt, delivery: delivery,
 		}))
 	}
+	r, finishForward := egressTracker.trackForward(r)
+	defer finishForward()
 	rp.proxy.ServeHTTP(forwardWriter, r)
-	egressTracker.finishForwarded(r.Context(), forwardWriter.status)
 }
 
 // reverseInformationalGuardWriter keeps an upstream's 1xx informational
@@ -2404,7 +2412,10 @@ func (rp *ReverseProxyHandler) scanRequest(w http.ResponseWriter, r *http.Reques
 			rp.metrics.RecordDLPDroppedMatch(match.PatternName, "body", reason)
 		},
 		OnCredentialAudienceAllows: func(allows []scanner.CredentialAudienceAllow) error {
-			return rp.recordCredentialAudienceAllows(cfg, newHTTPAuditContext(r.Context(), rp.logger, httpAuditEvent{Method: r.Method, TargetURL: receiptInput.Target, ClientIP: reverseClientIP(r), RequestID: receiptInput.RequestID, Agent: receiptInput.Agent}), allows, r.Method, receiptInput.Target, receiptInput.RequestID, receiptInput.Agent, withReceiptCredentialContext(receiptShardFromContext(r.Context()), r.Context()))
+			if err := rp.recordCredentialAudienceAllows(cfg, newHTTPAuditContext(r.Context(), rp.logger, httpAuditEvent{Method: r.Method, TargetURL: receiptInput.Target, ClientIP: reverseClientIP(r), RequestID: receiptInput.RequestID, Agent: receiptInput.Agent}), allows, r.Method, receiptInput.Target, receiptInput.RequestID, receiptInput.Agent, withReceiptCredentialContext(receiptShardFromContext(r.Context()), r.Context())); err != nil {
+				return err
+			}
+			return reverseEgressTrackerFromContext(r.Context()).recordAudienceAllows(r.Context(), SiteReverseBodyOriginal, allows)
 		},
 	}
 	applyContentEntropyConfig(&bodyReq, cfg)

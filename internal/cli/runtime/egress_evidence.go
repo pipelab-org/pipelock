@@ -19,6 +19,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/luckyPipewrench/pipelock/internal/atomicfile"
 	"github.com/luckyPipewrench/pipelock/internal/config"
 	"github.com/luckyPipewrench/pipelock/internal/contract/egress"
 	"github.com/luckyPipewrench/pipelock/internal/contract/egresswriter"
@@ -195,7 +196,8 @@ func (m *egressEvidenceManager) openGenerationLocked(cfg *config.Config, sc *sca
 // RunPtr returns the atomic pointer published to ReverseProxyHandler.
 func (m *egressEvidenceManager) RunPtr() *atomic.Pointer[egresswriter.Run] {
 	if m == nil {
-		return nil
+		// A later reload may require receipts even if startup was best effort.
+		return new(atomic.Pointer[egresswriter.Run])
 	}
 	return &m.activeRunPtr
 }
@@ -301,14 +303,14 @@ func (m *egressEvidenceManager) Rotate(newCfg *config.Config, sc *scanner.Scanne
 		return nil
 	}
 	nextGen := m.generation + 1
-	m.sealActiveLocked(false, egressevidence.CoverageReasonReloadGap)
+	sealErr := m.sealActiveLocked(false, egressevidence.CoverageReasonReloadGap)
 	if err := m.openGenerationLocked(newCfg, sc, nextGen); err != nil {
 		m.active = nil
 		m.activeRec = nil
 		m.activeRunPtr.Store(nil)
-		return err
+		return errors.Join(sealErr, err)
 	}
-	return nil
+	return sealErr
 }
 
 // Close seals the active run on shutdown, computes its verified Report, writes
@@ -323,16 +325,16 @@ func (m *egressEvidenceManager) Close(drainIncomplete bool) error {
 		return nil
 	}
 	m.closed = true
-	m.sealActiveLocked(drainIncomplete, egressevidence.CoverageReasonWriterUnavailable)
+	err := m.sealActiveLocked(drainIncomplete, egressevidence.CoverageReasonWriterUnavailable)
 	m.active = nil
 	m.activeRec = nil
 	m.activeRunPtr.Store(nil)
-	return nil
+	return err
 }
 
-func (m *egressEvidenceManager) sealActiveLocked(drainIncomplete bool, failReason egressevidence.CoverageReason) {
+func (m *egressEvidenceManager) sealActiveLocked(drainIncomplete bool, failReason egressevidence.CoverageReason) error {
 	if m.active == nil {
-		return
+		return nil
 	}
 	if drainIncomplete {
 		m.active.Interrupt()
@@ -341,12 +343,24 @@ func (m *egressEvidenceManager) sealActiveLocked(drainIncomplete bool, failReaso
 	if !drainIncomplete {
 		m.observeWindowLocked(end, failReason)
 	}
-	report := m.active.Report()
-	m.lastClosed = &report
-	_ = m.writeReportFileLocked(report, m.active.Session(), m.activePolicyHash)
 	if m.activeRec != nil {
-		_ = m.activeRec.Close()
+		if err := m.activeRec.Close(); err != nil {
+			m.active.Interrupt()
+			return errors.Join(err, m.publishLocked())
+		}
 	}
+	return m.publishLocked()
+}
+
+func (m *egressEvidenceManager) publishLocked() error {
+	report := m.active.Report()
+	err := m.writeReportFileLocked(report, m.active.Session(), m.activePolicyHash)
+	if err != nil {
+		report.Status = "unverified"
+		err = fmt.Errorf("publishing reverse-proxy egress report: %w", err)
+	}
+	m.lastClosed = &report
+	return err
 }
 
 func (m *egressEvidenceManager) writeReportFileLocked(report egresswriter.Report, session, policyHash string) error {
@@ -368,11 +382,7 @@ func (m *egressEvidenceManager) writeReportFileLocked(report egresswriter.Report
 	}
 	raw = append(raw, '\n')
 	dst := filepath.Clean(filepath.Join(m.reportDir, egressEvidenceReportFile))
-	tmp := filepath.Clean(dst + ".tmp")
-	if err := os.WriteFile(tmp, raw, 0o600); err != nil {
-		return err
-	}
-	return os.Rename(tmp, dst)
+	return atomicfile.Write(dst, raw, 0o600)
 }
 
 // Stats returns the current /stats snapshot for the wired reverse-proxy scope.
@@ -383,6 +393,9 @@ func (m *egressEvidenceManager) Stats() (metrics.EgressEvidenceStats, bool) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	out := metrics.EgressEvidenceStats{Scope: proxy.ReverseProxyEgressScope}
+	if m.active == nil && !m.closed {
+		out.CurrentRun = &metrics.EgressEvidenceRunReport{Status: "unverified"}
+	}
 	if m.active != nil {
 		r := toMetricsEgressReport(m.active.Report())
 		out.CurrentRun = &r

@@ -812,7 +812,13 @@ func NewServer(opts ServerOpts) (*Server, error) {
 		s.cleanup()
 		return nil, fmt.Errorf("flight_recorder.require_receipts is enabled but no healthy signed receipt emitter is active: set flight_recorder.enabled, flight_recorder.dir, and flight_recorder.signing_key_path (run 'pipelock init'), fix any receipt-chain resume error, or disable require_receipts")
 	}
-	egressMgr, egressErr := newEgressEvidenceManager(cfg, recPrivKey, sc, m)
+	// V3 owns its directory exclusively. The reverse evidence adapter emits
+	// EvidenceReceipt v2 and cannot share or extend a v3 stream.
+	var egressMgr *egressEvidenceManager
+	var egressErr error
+	if !useV3 {
+		egressMgr, egressErr = newEgressEvidenceManager(cfg, recPrivKey, sc, m)
+	}
 	if egressErr != nil {
 		if cfg.FlightRecorder.RequireReceipts {
 			s.cleanup()

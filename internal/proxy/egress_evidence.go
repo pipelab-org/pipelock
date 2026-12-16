@@ -6,6 +6,7 @@ package proxy
 import (
 	"context"
 	"net/http"
+	"net/http/httptrace"
 	"net/url"
 	"strings"
 	"sync/atomic"
@@ -101,7 +102,7 @@ func AuthorizeReverseEgressDecision(reg *egressevidence.Registry, cfg *config.Co
 		switch d.FindingDisposition {
 		case egressevidence.FindingAuthorize:
 			return d.Authorization.Kind == egressevidence.AuthorizationPermit &&
-				d.Authorization.Origin == egressevidence.PolicyOriginBuiltin
+				(d.Authorization.Origin == egressevidence.PolicyOriginBuiltin || d.Authorization.Origin == egressevidence.PolicyOriginOperator)
 		case egressevidence.FindingExempt:
 			return d.Authorization.Kind == egressevidence.AuthorizationExemption
 		case egressevidence.FindingBlock, egressevidence.FindingRedact, egressevidence.FindingObserve:
@@ -113,7 +114,7 @@ func AuthorizeReverseEgressDecision(reg *egressevidence.Registry, cfg *config.Co
 }
 
 // SetEgressEvidenceRun attaches the atomic pointer to the active signed
-// egress-evidence run for this reverse-proxy handler. When unset or nil, no
+// egress-evidence run for this reverse-proxy handler. When unset, no
 // secret_egress_decision_v1 receipts are emitted and existing behavior is
 // unchanged.
 func (rp *ReverseProxyHandler) SetEgressEvidenceRun(ptr *atomic.Pointer[egresswriter.Run]) {
@@ -129,6 +130,9 @@ type pendingReverseDecision struct {
 }
 
 type reverseEgressTracker struct {
+	required bool
+	ctx      context.Context
+	sc       *scanner.Scanner
 	run      *egresswriter.Run
 	upstream *url.URL
 	actionID string
@@ -152,16 +156,23 @@ func reverseEgressTrackerFromContext(ctx context.Context) *reverseEgressTracker 
 	return t
 }
 
-func (rp *ReverseProxyHandler) newReverseEgressTracker() *reverseEgressTracker {
-	if rp == nil || rp.egressRunPtr == nil {
+func (rp *ReverseProxyHandler) newReverseEgressTracker(ctx context.Context, snap reverseRuntimeSnapshot) *reverseEgressTracker {
+	if rp == nil || rp.egressRunPtr == nil || snap.cfg == nil {
 		return nil
 	}
-	run := rp.egressRunPtr.Load()
-	if run == nil {
+	required := snap.cfg.FlightRecorder.RequireReceipts
+	run := snap.egressRun
+	// The runtime publishes the proxy config before rotating its writer.
+	// Never sign under the previous policy in that interval.
+	if run != nil && !run.MatchesPolicy(snap.cfg.CanonicalPolicyHash(), required) {
+		run.Interrupt()
+		run = nil
+	}
+	if run == nil && !required {
 		return nil
 	}
 	return &reverseEgressTracker{
-		run:      run,
+		run: run, required: required, ctx: ctx, sc: snap.sc,
 		upstream: rp.upstream,
 		actionID: receiptcontent.NewGeneratedID().String(),
 	}
@@ -186,7 +197,7 @@ func (t *reverseEgressTracker) buildDecision(
 	if !ok {
 		return egressevidence.Decision{}, false
 	}
-	destRef, destRedaction := reverseEgressDestination(t.upstream)
+	destRef, destRedaction := reverseEgressDestination(t.ctx, t.sc, t.upstream)
 	decisionID := receiptcontent.NewGeneratedID().String()
 	if decisionID == t.actionID {
 		decisionID = receiptcontent.NewGeneratedID().String()
@@ -255,6 +266,9 @@ func (t *reverseEgressTracker) recordForward(
 ) error {
 	d, ok := t.buildDecision(siteID, patternClass, ruleID, disposition, plannedForm, auth)
 	if !ok {
+		if t != nil && t.required {
+			return egresswriter.ErrWriterUnavailable
+		}
 		return nil
 	}
 	ticket, err := t.run.Before(ctx, d)
@@ -267,7 +281,7 @@ func (t *reverseEgressTracker) recordForward(
 	return nil
 }
 
-// recordAudienceAllows records signed intents for built-in credential-audience
+// recordAudienceAllows records signed intents for credential-audience
 // permits before forwarding.
 func (t *reverseEgressTracker) recordAudienceAllows(
 	ctx context.Context,
@@ -282,13 +296,17 @@ func (t *reverseEgressTracker) recordAudienceAllows(
 		if config.IsCoreDLPPatternName(allow.PatternName) {
 			cls = egressevidence.PatternCoreFloor
 		}
+		origin := egressevidence.PolicyOriginOperator
+		if destination.MatchesDomainList(allow.Destination, config.BuiltInCredentialAudienceHosts(allow.PatternName)) {
+			origin = egressevidence.PolicyOriginBuiltin
+		}
 		err := t.recordForward(
 			ctx, siteID, cls, allow.PatternName,
 			egressevidence.FindingAuthorize, egressevidence.ByteFormOriginal,
 			egressevidence.Authorization{
 				Kind:   egressevidence.AuthorizationPermit,
 				Ref:    egressRuleID("audience." + allow.PatternName),
-				Origin: egressevidence.PolicyOriginBuiltin,
+				Origin: origin,
 			},
 		)
 		if err != nil {
@@ -314,18 +332,33 @@ func (t *reverseEgressTracker) finishUnreleased(ctx context.Context) {
 	t.pending = nil
 }
 
-// finishForwarded closes open forward-intent tickets after the upstream
-// round-trip returns. Gateway errors or missing status record ReleaseUnknown.
-func (t *reverseEgressTracker) finishForwarded(ctx context.Context, status int) {
+// trackForward observes the upstream request write. A downstream response
+// status alone cannot establish that the transport wrote the request.
+func (t *reverseEgressTracker) trackForward(r *http.Request) (*http.Request, func()) {
 	if t == nil || len(t.pending) == 0 {
-		return
+		return r, func() {}
+	}
+	var written atomic.Bool
+	trace := &httptrace.ClientTrace{WroteRequest: func(info httptrace.WroteRequestInfo) {
+		if info.Err == nil {
+			written.Store(true)
+		}
+	}}
+	return r.WithContext(httptrace.WithClientTrace(r.Context(), trace)), func() {
+		t.finishForwarded(r.Context(), written.Load())
+	}
+}
+
+func (t *reverseEgressTracker) finishForwarded(ctx context.Context, written bool) {
+	if !written {
+		t.run.Interrupt()
 	}
 	for _, p := range t.pending {
 		out := egressevidence.Outcome{
 			Release:  egressevidence.ReleaseUnknown,
 			ByteForm: egressevidence.ByteFormUnknown,
 		}
-		if status > 0 && status != http.StatusBadGateway && status != http.StatusGatewayTimeout {
+		if written {
 			out = egressevidence.Outcome{
 				Release:  egressevidence.ReleaseComplete,
 				ByteForm: p.plannedForm,
@@ -387,14 +420,24 @@ func egressRuleID(name string) string {
 	return out
 }
 
-func reverseEgressDestination(u *url.URL) (string, *egressevidence.DestinationRedaction) {
+func reverseEgressDestination(ctx context.Context, sc *scanner.Scanner, u *url.URL) (string, *egressevidence.DestinationRedaction) {
 	redacted := &egressevidence.DestinationRedaction{Reason: egressevidence.DestinationClassifiedSensitive}
-	if u == nil {
+	if u == nil || sc == nil {
 		return "", redacted
 	}
 	host := strings.ToLower(strings.TrimSpace(u.Hostname()))
 	if host == "" || len(host) > 253 {
 		return "", redacted
+	}
+	// Check original casing as well as the exact normalized reference.
+	for _, candidate := range []string{u.Hostname(), host} {
+		result := sc.ScanTextForDLPQuiet(ctx, candidate)
+		if !result.Clean || result.Incomplete || len(result.InformationalMatches) != 0 {
+			return "", redacted
+		}
+		if u.Hostname() == host {
+			break
+		}
 	}
 	if ip := destination.ParseIPLiteral(host); ip != nil {
 		norm := destination.NormalizeIP(ip).String()
