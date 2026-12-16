@@ -108,7 +108,7 @@ The full argument for why proof beats promises is in [demonstration over attesta
 
 ## Quick Start
 
-These examples target v3.8.0. Use them after the release is published. For an existing deployment, read the [3.8 upgrade guide](docs/guides/upgrading-to-3.8.md) before changing the binary or configuration.
+These examples target v3.8.0. For an existing deployment, read the [3.8 upgrade guide](docs/guides/upgrading-to-3.8.md) before changing the binary or configuration.
 
 **Prebuilt releases:** Download the archive for your OS and architecture from [GitHub Releases](https://github.com/pipelab-org/pipelock/releases) and [verify release integrity](#verify-release-integrity) before installing. Release binaries include the public keyring needed by [`pipelock update`](docs/cli/update.md) to verify signed release manifests.
 
