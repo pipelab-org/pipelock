@@ -523,10 +523,15 @@ For example, a completed check and an outstanding check give this snapshot:
 ```
 
 `incomplete` counts returned results that could not confirm a full inspection.
-A configuration handoff marks the affected interval and run as interrupted.
-A result outstanding at minute close leaves that minute unverified and marks
-the run interrupted. A late finding still counts toward the run. A later
-minute can report its own results independently.
+Each check belongs to the minute it started. If it finishes after that
+minute closes, the closed minute stays unverified. The run stays unverified
+while the check is pending, then includes the result. An incomplete result
+keeps the run unverified until restart.
+
+A configuration handoff sets `interrupted` for every minute it touches and
+for the rest of the run. After a successful reload, use `previous_minute`
+to read the first full minute under the new configuration once it closes.
+Each later minute reports independently, even while the run remains unverified.
 
 This local summary describes checks registered with the collector. It cannot
 establish that every required site ran, that a receipt was saved, or that

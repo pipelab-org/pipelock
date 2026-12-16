@@ -197,3 +197,26 @@ func TestMCPEgressLateCancellation(t *testing.T) {
 		}
 	}
 }
+
+func TestMCPEgressInspectionLimits(t *testing.T) {
+	t.Parallel()
+	sample := scanner.TextDLPMatch{PatternName: "sample"}
+	for _, reason := range []string{uninspectableJSONDepthReason, uninspectableSplitSecretFieldsReason, scanner.UninspectableJSONNumberPattern, scanner.UninspectableEncodedContentPattern} {
+		limit := scanner.TextDLPMatch{PatternName: reason, Severity: config.SeverityCritical}
+		for _, tc := range []struct {
+			matches []scanner.TextDLPMatch
+			want    metrics.EgressResult
+		}{
+			{[]scanner.TextDLPMatch{limit}, metrics.EgressUnverified},
+			{[]scanner.TextDLPMatch{sample, limit}, metrics.EgressFindingIncomplete},
+			{[]scanner.TextDLPMatch{limit, sample}, metrics.EgressFindingIncomplete},
+		} {
+			if got := mcpInputObservation(InputVerdict{Matches: tc.matches}, true); got != tc.want {
+				t.Errorf("input observation = %v, want %v", got, tc.want)
+			}
+			if got := (A2AScanResult{DLPFindings: tc.matches}).EgressObservation(); got != tc.want {
+				t.Errorf("A2A observation = %v, want %v", got, tc.want)
+			}
+		}
+	}
+}

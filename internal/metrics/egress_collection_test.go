@@ -74,7 +74,7 @@ func TestEgressCollectionWindows(t *testing.T) {
 	now = now.Add(time.Minute)
 	outstanding.Finish(EgressFinding)
 	r = readCollection(t, m)
-	if r.Previous.Status != "unverified" || r.Previous.Finished != 0 || r.Findings != 1 || !r.Interrupted || r.Status != "unverified" {
+	if r.Previous.Status != "unverified" || r.Previous.Finished != 0 || r.Findings != 1 || r.Interrupted || r.Status != "findings" {
 		t.Fatal(r)
 	}
 	now = now.Add(5 * time.Minute)
@@ -109,19 +109,94 @@ func TestEgressCollectionReload(t *testing.T) {
 	if r := readCollection(t, m); r.Status != "checked_no_findings" {
 		t.Fatal(r)
 	}
+	pending := m.BeginEgressCheck()
 	end := m.BeginEgressTransition()
 	now = now.Add(time.Minute)
 	m.BeginEgressCheck().Finish(EgressClean)
 	end()
+	pending.Finish(EgressClean)
 	now = now.Add(time.Minute)
 	m.BeginEgressCheck().Finish(EgressClean)
 	if r := readCollection(t, m); r.Status != "unverified" || r.Previous.Status != "unverified" || !r.Interrupted || !r.Previous.Interrupted {
 		t.Fatal(r)
 	}
 	now = now.Add(time.Minute)
-	if r := readCollection(t, m); r.Previous.Status != "checked_no_findings" || r.Status != "unverified" {
+	if r := readCollection(t, m); r.Previous.Status != "checked_no_findings" || r.Previous.Interrupted || r.Status != "unverified" || !r.Interrupted {
 		t.Fatal(r)
 	}
 	var disabled *Metrics
 	disabled.BeginEgressTransition()()
+}
+
+func TestEgressCollectionPendingAtRollover(t *testing.T) {
+	for _, tc := range []struct {
+		name                 string
+		result               EgressResult
+		status               string
+		incomplete, findings uint64
+	}{
+		{"clean", EgressClean, "checked_no_findings", 0, 0},
+		{"finding", EgressFinding, "findings", 0, 1},
+		{"incomplete", EgressFindingIncomplete, "unverified", 1, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m := New()
+			now := m.collection.start
+			m.collection.now = func() time.Time { return now }
+			pending := m.BeginEgressCheck()
+			now = now.Add(time.Minute)
+			m.BeginEgressCheck().Finish(EgressClean)
+			before := readCollection(t, m)
+			if before.Status != "unverified" || before.Interrupted || before.Previous == nil || before.Previous.Status != "unverified" || before.Previous.Started != 1 || before.Previous.Finished != 0 {
+				t.Fatal(before)
+			}
+			pending.Finish(tc.result)
+			after := readCollection(t, m)
+			if after.Status != tc.status || after.Interrupted || after.Started != 2 || after.Finished != 2 || after.Incomplete != tc.incomplete || after.Findings != tc.findings || after.Previous == nil || *after.Previous != *before.Previous {
+				t.Fatal(after)
+			}
+			now = now.Add(time.Minute)
+			next := readCollection(t, m)
+			if next.Previous == nil || next.Previous.Status != "checked_no_findings" || next.Previous.Started != 1 || next.Previous.Finished != 1 || next.Previous.Findings != 0 || next.Status != tc.status {
+				t.Fatal(next)
+			}
+		})
+	}
+}
+
+// One shared collector serves concurrent requests. Include both a single
+// check and a burst of checks interleaved with periodic stats snapshots.
+func BenchmarkEgressCollectionParallel(b *testing.B) {
+	for _, tc := range []struct {
+		name   string
+		checks uint64
+		scrape bool
+	}{
+		{"one", 1, false},
+		{"burst", 8, true},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			m := New()
+			b.ReportAllocs()
+			b.ResetTimer()
+			b.RunParallel(func(pb *testing.PB) {
+				n := 0
+				for pb.Next() {
+					for range tc.checks {
+						ticket := m.BeginEgressCheck()
+						ticket.Finish(EgressClean)
+					}
+					n++
+					if tc.scrape && n%128 == 0 {
+						_ = m.collection.snapshot()
+					}
+				}
+			})
+			b.StopTimer()
+			want := uint64(max(b.N, 0)) * tc.checks
+			if r := m.collection.snapshot(); r.Started != want || r.Finished != want {
+				b.Fatalf("lost updates: %+v", r)
+			}
+		})
+	}
 }

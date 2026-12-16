@@ -68,13 +68,18 @@ func (m *Metrics) BeginEgressCheck() EgressCheck {
 	if m == nil {
 		return EgressCheck{}
 	}
-	c := &m.collection
+	return EgressCheck{ticket: &checkTicket{owner: &m.collection, index: m.collection.begin()}}
+}
+
+// Keep the lock outside the ticket constructor so the compiler can inline
+// BeginEgressCheck and stack-allocate tickets that stay with one caller.
+func (c *egressCollection) begin() time.Duration {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.advance()
 	c.total.Started++
 	c.current.Started++
-	return EgressCheck{ticket: &checkTicket{owner: c, index: c.index}}
+	return c.index
 }
 
 // Finish records at most one outcome. A late result contributes to the run
@@ -131,11 +136,8 @@ func (c *egressCollection) advance() time.Time {
 	}
 	index := now.Sub(c.start) / time.Minute
 	if index > c.index {
-		// Close before admitting a late result. Even if nobody scraped at
-		// the boundary, the run must remember the lost interval.
-		if c.current.Started != c.current.Finished {
-			c.total.Interrupted = true
-		}
+		// A pending check leaves its start minute unverified. The run
+		// still owns that check and can account for its eventual result.
 		end := c.start.Add(index * time.Minute)
 		if index-c.index > 1 {
 			c.current = collectionCounts{Interrupted: c.transitions > 0}

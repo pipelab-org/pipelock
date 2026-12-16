@@ -32,6 +32,19 @@ func egressMetrics(ctx context.Context) *metrics.Metrics {
 	return m
 }
 
+// MCP also represents local inspection limits as synthetic matches. Preserve
+// real findings alongside them without counting the limits as findings.
+func mcpEgressMatches(matches []scanner.TextDLPMatch) (finding, incomplete bool) {
+	for _, m := range matches {
+		if m.IsInspectionLimit() || m.PatternName == uninspectableJSONDepthReason || m.PatternName == uninspectableSplitSecretFieldsReason {
+			incomplete = true
+		} else {
+			finding = true
+		}
+	}
+	return finding, incomplete
+}
+
 func mcpInputObservation(v InputVerdict, enabled bool) metrics.EgressResult {
 	incomplete := !enabled || v.Error != ""
 	// Malformed resource requests can fail before there is a URL to scan.
@@ -40,7 +53,7 @@ func mcpInputObservation(v InputVerdict, enabled bool) metrics.EgressResult {
 			incomplete = true
 		}
 	}
-	finding, limited := egressobserve.Matches(v.Matches)
+	finding, limited := mcpEgressMatches(v.Matches)
 	unexplained := !v.Clean && !finding && len(v.Inject) == 0 && len(v.AddressFindings) == 0 && len(v.URLFindings) == 0
 	return egressobserve.Result(finding, incomplete || limited || unexplained)
 }
@@ -56,7 +69,7 @@ func (r *A2AScanResult) observeAllowedURL(u scanner.Result) {
 
 // EgressObservation reports secret findings separately from other A2A policy decisions.
 func (r A2AScanResult) EgressObservation() metrics.EgressResult {
-	found, limited := egressobserve.Matches(r.DLPFindings)
+	found, limited := mcpEgressMatches(r.DLPFindings)
 	for _, u := range r.URLFindings {
 		status := egressobserve.URL(u)
 		found = found || status == metrics.EgressFinding || status == metrics.EgressFindingIncomplete
