@@ -31,11 +31,74 @@ type responseGate struct {
 type responseGatePairs struct {
 	raw, fold     bytePairFilter
 	positions     *matchingView
+	delta         *responseLiteralDelta
+	view          *responsePreFilterView
+	content       string
 	searches      int
 	distance      string
 	pairsReady    bool
 	densePairs    bool
 	distanceReady bool
+	legacyReady   bool
+}
+
+func (p *responseGatePairs) contentIsASCII() bool {
+	if p == nil || p.view == nil {
+		return false
+	}
+	if !p.view.asciiChecked {
+		p.view.asciiChecked = true
+		if p.delta != nil && p.delta.parentASCII {
+			p.view.ascii = p.delta.isBothASCII()
+		} else {
+			p.view.ascii = isASCII(p.content)
+		}
+	}
+	return p.view.ascii
+}
+
+func (p *responseGatePairs) recordLiteralPos(key responseLiteralKey, at int) {
+	if p == nil || p.view == nil || at < 0 {
+		return
+	}
+	if p.view.literalPos == nil {
+		p.view.literalPos = make(map[responseLiteralKey]int)
+	}
+	if len(p.view.literalPos) < responseMemoMaxEntries {
+		p.view.literalPos[key] = at
+	}
+}
+
+func (p *responseGatePairs) ensureFolded() string {
+	if p == nil || p.view == nil {
+		return ""
+	}
+	if !p.view.ready {
+		p.view.folded = responseSimpleFold(p.content)
+		p.view.ready = true
+	}
+	return p.view.folded
+}
+
+func (p *responseGatePairs) ensureLegacy() {
+	if p == nil || p.legacyReady || p.view == nil {
+		return
+	}
+	p.legacyReady = true
+	folded := p.ensureFolded()
+	if p.positions == nil || p.positions.hits == nil {
+		if p.view.index != nil {
+			p.raw, p.fold = p.view.index.raw, p.view.index.fold
+		} else {
+			p.raw.add(p.content)
+			p.fold.add(folded)
+			if p.view.literals != nil {
+				p.view.index = &responsePairIndex{raw: p.raw, fold: p.fold}
+			}
+		}
+		p.pairsReady = true
+		p.densePairs = p.positions != nil && responseGatePairsDense(&p.fold)
+	}
 }
 
 // A few substring probes are cheaper than collecting every indexed literal
@@ -88,6 +151,9 @@ func (g *responseGate) matchesWithPairs(content, folded, distanceText string, me
 	if g.near != nil {
 		if pairs != nil && distanceText == "" {
 			if !pairs.distanceReady {
+				if folded == "" {
+					folded = pairs.ensureFolded()
+				}
 				pairs.distance = responseDistanceText(folded)
 				pairs.distanceReady = true
 			}
@@ -96,42 +162,83 @@ func (g *responseGate) matchesWithPairs(content, folded, distanceText string, me
 		return g.near.matches(distanceText)
 	}
 	if g.literal != "" {
-		text, literal := content, g.literal
+		literal := g.literal
 		if g.hasFold {
-			text, literal = folded, g.folded
+			literal = g.folded
 		}
-		// Pair absence is already a constant-space proof. Only memoize
-		// literals that still require a search after this check.
+		key := responseLiteralKey{text: literal, fold: g.hasFold}
+		if pairs != nil && pairs.view != nil && pairs.view.literals != nil {
+			memo = pairs.view.literals
+		}
+		if found, known := memo[key]; known {
+			return found
+		}
+		recordMemo := func(val bool) {
+			if pairs != nil && pairs.view != nil {
+				pairs.view.recordLiteralResult(key, val)
+				return
+			}
+			if memo != nil && len(memo) < responseMemoMaxEntries {
+				memo[key] = val
+			}
+		}
+		if pairs != nil && pairs.delta != nil {
+			// The preceding view proved this literal absent or gave a surviving
+			// offset inside an unchanged run.
+			if present, proved, at := pairs.delta.containsWithPos(literal, g.hasFold, g.pairs); proved {
+				recordMemo(present)
+				if present && at >= 0 {
+					pairs.recordLiteralPos(key, at)
+				}
+				return present
+			}
+		}
+		if pairs != nil && !pairs.legacyReady {
+			pairs.ensureLegacy()
+		}
+		text := content
+		if g.hasFold {
+			if folded == "" && pairs != nil {
+				folded = pairs.ensureFolded()
+			}
+			text = folded
+		}
+		// Pair absence is already a constant-space proof. Record the negative
+		// in memo so the next rolling view's responseLiteralDelta can prove
+		// absence from tiny edit windows without folding or pair-scanning.
 		if pairs != nil && pairs.pairsReady {
 			filter := &pairs.raw
 			if g.hasFold {
 				filter = &pairs.fold
 			}
 			if !filter.mayContain(g.pairs) {
+				recordMemo(false)
 				return false
 			}
 		}
-		key := responseLiteralKey{text: literal, fold: g.hasFold}
-		if found, known := memo[key]; known {
-			return found
-		}
 		var found bool
+		foundAt := -1
 		if pairs != nil && pairs.usePositions(len(g.pairs)) {
 			if positions, complete := pairs.positions.positions(literal); complete {
-				for _, at := range positions {
+				for i := len(positions) - 1; i >= 0; i-- {
+					at := positions[i]
 					if text[at:at+len(literal)] == literal {
 						found = true
+						foundAt = at
 						break
 					}
 				}
-			} else {
-				found = strings.Contains(text, literal)
+			} else if strings.Contains(text, literal) {
+				found = true
+				foundAt = strings.LastIndex(text, literal)
 			}
-		} else {
-			found = strings.Contains(text, literal)
+		} else if strings.Contains(text, literal) {
+			found = true
+			foundAt = strings.LastIndex(text, literal)
 		}
-		if memo != nil && len(memo) < responseMemoMaxEntries {
-			memo[key] = found
+		recordMemo(found)
+		if found && foundAt >= 0 && pairs != nil && (!g.hasFold || (len(text) == len(content) && pairs.contentIsASCII())) {
+			pairs.recordLiteralPos(key, foundAt)
 		}
 		return found
 	}
@@ -340,29 +447,69 @@ func isASCII(value string) bool {
 	return true
 }
 
+func asciiUpperResponse(value string) string {
+	first := -1
+	for i := range len(value) {
+		if value[i] >= 'a' && value[i] <= 'z' {
+			first = i
+			break
+		}
+	}
+	if first < 0 {
+		return value
+	}
+	buf := make([]byte, len(value))
+	copy(buf, value[:first])
+	for i := first; i < len(value); i++ {
+		c := value[i]
+		if c >= 'a' && c <= 'z' {
+			c -= 'a' - 'A'
+		}
+		buf[i] = c
+	}
+	return string(buf)
+}
+
 // Canonicalize each Unicode simple-fold orbit. Go's regexp (?i) uses these
 // orbits, including Kelvin sign and long s; ToLower alone is insufficient.
 func responseSimpleFold(value string) string {
 	if isASCII(value) {
-		return strings.ToUpper(value)
+		return asciiUpperResponse(value)
 	}
 	var out strings.Builder
-	out.Grow(len(value))
-	for _, r := range value {
-		if r < utf8.RuneSelf {
-			if r >= 'a' && r <= 'z' {
-				r -= 'a' - 'A'
-			}
-			out.WriteRune(r)
-			continue
-		}
+	// A fixed local cache avoids rewalking a repeated rune's fold orbit.
+	var cache [128]struct{ source, canonical rune }
+	for at, r := range value {
 		canonical := r
-		for folded := unicode.SimpleFold(r); folded != r; folded = unicode.SimpleFold(folded) {
-			if folded < canonical {
-				canonical = folded
+		switch {
+		case r < utf8.RuneSelf:
+			if r >= 'a' && r <= 'z' {
+				canonical -= 'a' - 'A'
 			}
+		default:
+			entry := &cache[r%rune(len(cache))]
+			if entry.source == r {
+				canonical = entry.canonical
+			} else {
+				for folded := unicode.SimpleFold(r); folded != r; folded = unicode.SimpleFold(folded) {
+					canonical = min(canonical, folded)
+				}
+				entry.source, entry.canonical = r, canonical
+			}
+		}
+		if out.Len() == 0 {
+			// Iteration reports invalid bytes as RuneError, which the fold
+			// must repair. A literal replacement character needs no write.
+			if canonical == r && (r != utf8.RuneError || strings.HasPrefix(value[at:], "\uFFFD")) {
+				continue
+			}
+			out.Grow(len(value))
+			out.WriteString(value[:at])
 		}
 		out.WriteRune(canonical)
+	}
+	if out.Len() == 0 {
+		return value
 	}
 	return out.String()
 }

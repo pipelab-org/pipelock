@@ -69,12 +69,12 @@ func assembledNestedHexAdmitted(p *reassemblyPlan, text string, budget *assemble
 // streams. A true inner encoding needs nestedMinimum alphabet bytes. Any escape
 // transform that changes a view needs '&' or '\\', so those bytes always admit.
 // Separators never advance the outer symbol index or the inner-byte count.
-func assembledOuterAdmits(p *reassemblyPlan, text string, codec int) bool {
+func assembledOuterAdmits(p *reassemblyPlan, text string) bool {
 	minimum := p.assembled.nestedMinimum
 	if minimum == 0 {
 		return true
 	}
-	c := &reassemblyCodecs[codec]
+	c := &reassemblyCodecs[0]
 	var counts [8]int
 	var window uint32
 	symbols := 0

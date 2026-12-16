@@ -4,6 +4,8 @@
 package scanner
 
 import (
+	"encoding/binary"
+	"hash/maphash"
 	"slices"
 	"strings"
 
@@ -165,10 +167,17 @@ func (m *decodingMemo) reassemblyObserveView(text string, kind assembledViewKind
 	if !m.reassemblySetKind(text, kind) {
 		return
 	}
-	if m.reassemblyPlan != nil && !assembledEnoughSymbols(text, m.reassemblyPlan.assembled.nestedMinimum) {
-		return
+	if m.reassemblyPlan != nil {
+		minBytes := m.reassemblyPlan.assembled.nestedMinimum
+		if w, ok := m.lookupArenaWindow(text); ok {
+			if !w.arena.HasEnoughSymbols(w.rawL, w.rawR, minBytes) {
+				return
+			}
+		} else if !assembledEnoughSymbols(text, minBytes) {
+			return
+		}
 	}
-	if m.reassemblyPlan != nil && m.reassemblyPlan.emptyTerminal(assembledEmptyKey{m.reassemblyPlan, text, m.reassemblyPatternLimit, false}, false) {
+	if m.reassemblyPlan != nil && (len(text) <= 512 || m.shared == nil || !m.shared.streamScoped) && m.reassemblyPlan.emptyTerminal(assembledEmptyKey{m.reassemblyPlan, text, m.reassemblyPatternLimit, false}, false) {
 		return
 	}
 	// The decoder or transform still owns these bytes. Prove empty admission
@@ -196,7 +205,11 @@ func assembledEnoughSymbols(text string, minimum int) bool {
 	if minimum <= 0 {
 		return true
 	}
-	for i := range len(text) {
+	for i := 0; i < len(text); i++ {
+		if len(text)-i >= 8 && (text[i] >= 128 || text[i] <= ' ') && noAlphabetBytes(binary.LittleEndian.Uint64([]byte(text[i:i+8]))) {
+			i += 7
+			continue
+		}
 		if decoderAlphabetClasses[text[i]] != 0 {
 			minimum--
 			if minimum == 0 {
@@ -274,22 +287,68 @@ func (m *decodingMemo) reassemblyInspect(view int) bool {
 	release := m.borrowPending(view, text)
 	defer release()
 	key := assembledEmptyKey{m.reassemblyPlan, text, m.reassemblyPatterns, !m.textualView(text)}
-	if m.reassemblyPlan.emptyTerminal(key, false) {
+	if (len(text) <= 512 || m.shared == nil || !m.shared.streamScoped) && m.reassemblyPlan.emptyTerminal(key, false) {
 		return false
 	}
 	budget := &m.reassemblyBudget
 	*budget = assembledBudget{memo: m, used: m.assembledBytes, produced: m.reassemblyProduced, patterns: m.reassemblyPatterns, decoderOnly: !m.textualView(text), charged: m.assembledCharged, registry: m.assembledChargeRegistry, delta: m.assembledDelta}
-	skip := m.assembledSkip(view)
-	r := assembledLayer(m.reassemblyPlan, text, budget, skip)
+	var skip uint8
+	if m.reassemblyDeferred || len(m.reassemblyPending) > 1 || m.assembledProjectionEntries > 0 {
+		skip = m.assembledSkip(view)
+	}
+	if skip == 31 {
+		// All 5 codecs (including hex bit 0 for nestedHex) are skipped by an
+		// already-inspected view with identical projections.
+		return false
+	}
+	var r reassemblyResult
+	var bind arenaWindowBinding
+	var arenaHit bool
+	if b, ok := m.lookupArenaWindow(text); ok {
+		var handled bool
+		r, handled = b.arena.AssembledLayerWindow(text, b.rawL, b.rawR, budget, skip)
+		if handled {
+			bind, arenaHit = b, true
+		} else {
+			r = assembledLayer(m.reassemblyPlan, text, budget, skip)
+		}
+	} else if m.shared != nil && m.arenaAllowed {
+		if ref, ok := m.shared.lookupLaneView(text); ok {
+			r = assembledLayerWithLane(m.reassemblyPlan, text, budget, skip, ref.lane, ref.bBase, ref.bEnd, ref.gen)
+		} else {
+			r = assembledLayer(m.reassemblyPlan, text, budget, skip)
+		}
+	} else {
+		r = assembledLayer(m.reassemblyPlan, text, budget, skip)
+	}
 	// A walk stopped by cancellation has not proved this view empty, and it
 	// must not become an inspection-limit finding.
 	stopped := r.stopped || budget.stopped
-	nested := !stopped && m.reassemblyPlan.assembled.nestedHex && skip&1 == 0 && !budget.incomplete && assembledOuterAdmits(m.reassemblyPlan, text, 0)
+	var outerAdmits bool
+	if !stopped && m.reassemblyPlan.assembled.nestedHex && skip&1 == 0 && !budget.incomplete {
+		if arenaHit {
+			if admits, ok := bind.arena.OuterHexAdmits(bind.rawL, bind.rawR); ok {
+				outerAdmits = admits
+			} else {
+				outerAdmits = assembledOuterAdmits(m.reassemblyPlan, text)
+			}
+		} else {
+			outerAdmits = assembledOuterAdmits(m.reassemblyPlan, text)
+		}
+	}
+	nested := outerAdmits
 	if nested {
 		if m.reassemblyNestedDeferred {
 			m.reassemblyNestedPending = append(m.reassemblyNestedPending, view)
 		} else {
-			more := assembledNestedHexAdmitted(m.reassemblyPlan, text, budget)
+			var more reassemblyResult
+			var handled bool
+			if arenaHit {
+				more, handled = bind.arena.ArenaNestedHexAdmitted(text, bind.rawL, bind.rawR, budget)
+			}
+			if !handled {
+				more = assembledNestedHexAdmitted(m.reassemblyPlan, text, budget)
+			}
 			assembledMerge(&r, more)
 			stopped = stopped || r.stopped || budget.stopped
 		}
@@ -318,28 +377,27 @@ type assembledEmptyKey struct {
 	decoderOnly bool
 }
 
+var emptyTerminalHashSeed = maphash.MakeSeed()
+
 func emptyTerminalShardIndex(key assembledEmptyKey) uint32 {
-	const (
-		offset32 = 2166136261
-		prime32  = 16777619
-	)
-	h := uint32(offset32)
-	h ^= uint32(key.patterns)
-	h *= prime32
+	var h maphash.Hash
+	h.SetSeed(emptyTerminalHashSeed)
+	var tag [2]byte
+	tag[0] = byte(key.patterns)
 	if key.decoderOnly {
-		h ^= 1
-		h *= prime32
+		tag[1] = 1
 	}
-	for i := range len(key.text) {
-		h ^= uint32(key.text[i])
-		h *= prime32
-	}
-	return h & (emptyTerminalShards - 1)
+	_, _ = h.Write(tag[:])
+	_, _ = h.WriteString(key.text)
+	return uint32(h.Sum64() & (emptyTerminalShards - 1))
 }
 
 // Only complete inspections that admitted no lane and no nested terminal are
 // reusable without replaying candidates, keyword context or allowance charges.
 func (s *reassemblyPlan) emptyTerminal(key assembledEmptyKey, remember bool) bool {
+	if len(key.text) > emptyTerminalShardBytes {
+		return false
+	}
 	sh := &s.emptyShards[emptyTerminalShardIndex(key)]
 	sh.mu.RLock()
 	if _, current := sh.cur[key]; current {
@@ -443,7 +501,14 @@ func finishAssembled(result TextDLPResult, memos ...*decodingMemo) TextDLPResult
 			release := m.borrowPending(view, text)
 			budget := &m.reassemblyBudget
 			*budget = assembledBudget{memo: m, used: m.assembledBytes, produced: m.reassemblyProduced, patterns: m.reassemblyPatterns, decoderOnly: !m.textualView(text), charged: m.assembledCharged, registry: m.assembledChargeRegistry, delta: m.assembledDelta}
-			more := assembledNestedHexAdmitted(m.reassemblyPlan, text, budget)
+			var more reassemblyResult
+			var handled bool
+			if b, ok := m.lookupArenaWindow(text); ok {
+				more, handled = b.arena.ArenaNestedHexAdmitted(text, b.rawL, b.rawR, budget)
+			}
+			if !handled {
+				more = assembledNestedHexAdmitted(m.reassemblyPlan, text, budget)
+			}
 			release()
 			m.assembledBytes = budget.used
 			m.assembledCharged = budget.charged

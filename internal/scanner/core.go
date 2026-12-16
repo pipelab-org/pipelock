@@ -450,12 +450,12 @@ func (s *Scanner) scanCoreResponseWithOptions(content string, suppress coreRespo
 		decodeContent = original
 	}
 	if !skipEncodedDecode && (forceEncodedDecode || hasEncodedRun(content) || hasTextEncoding(content) || hasQuotedPrintable(original) || normalize.ContainsTags(original)) {
-		if decodedSet := s.matchDecodedCoreResponseMode(decodeContent, suppress, !forceEncodedDecode); len(decodedSet.matches) > 0 {
+		if decodedSet := s.decodeEventPass(decodeContent, suppress, !forceEncodedDecode, true, memo); len(decodedSet.matches) > 0 {
 			return decodedSet
 		}
 		// Preserve soft line breaks beside the normalized decode view.
 		if original != content && hasQuotedPrintable(original) {
-			if decodedSet := s.matchDecodedCoreResponseMode(original, suppress, !forceEncodedDecode); len(decodedSet.matches) > 0 {
+			if decodedSet := s.decodeEventPass(original, suppress, !forceEncodedDecode, true, memo); len(decodedSet.matches) > 0 {
 				return decodedSet
 			}
 		}
@@ -478,8 +478,9 @@ func (s *Scanner) matchDecodedCoreResponseRecursiveMode(content string, depth in
 	return newResponseDecodeMemo(s, true, suppress).recursiveMode(content, depth, recoverQP)
 }
 
-func (s *Scanner) matchDecodedCoreNormalized(decoded, decodedViewLabel string, suppress coreResponseSuppressor) responseMatchSet {
+func (s *Scanner) matchDecodedCoreNormalized(decoded, decodedViewLabel string, suppress coreResponseSuppressor, memo *responseMatchMemo) responseMatchSet {
 	return s.matchDecodedResponseViews(decoded, decodedViewLabel, suppress, responseMatchingPasses{
+		memo:          memo,
 		primary:       responseMatchingPass{s.core.responsePreFilter, s.core.responsePatterns},
 		optionalSpace: responseMatchingPass{s.core.responseOptSpacePreFilter, s.core.responseOptSpacePatterns},
 		vowelFold:     responseMatchingPass{s.core.responseVowelFoldPreFilter, s.core.responseVowelFoldPatterns},
@@ -552,8 +553,8 @@ func (s *Scanner) scanCoreDLPWithPositions(text, cleaned string, decodes *decodi
 	// Whitespace-collapse catches key material split with ordinary spaces,
 	// tabs, or newlines before it reaches the configurable pattern layer.
 	if !decodes.stopRequested() {
-		if compacted, offsets, joined := decodes.compactWhitespaceWithView(cleaned, positions); compacted != cleaned {
-			matches = append(matches, s.matchCoreDLPPositionedJoin(compacted, cleaned, offsets, decodes, joined)...)
+		if compacted, joined := decodes.compactWhitespaceLazyWithView(cleaned, positions); compacted != cleaned {
+			matches = append(matches, s.matchCoreDLPPositionedJoin(compacted, cleaned, nil, decodes, joined)...)
 		}
 	}
 
@@ -636,13 +637,26 @@ func (s *Scanner) matchCoreDLPWhitespaceView(compacted, source string, offsets [
 }
 
 func (s *Scanner) matchCoreDLPPositionedJoin(compacted, source string, offsets []int, decodes *decodingMemo, view *matchingView) []TextDLPMatch {
+	candidates := s.core.dlpPreFilter.patternsToCheckInView(compacted, view)
+	if len(candidates) == 0 {
+		return nil
+	}
+	var ensureOffsets func() []int
+	if offsets == nil && compacted != source {
+		ensureOffsets = func() []int {
+			if offsets == nil {
+				offsets = decodes.ensureCompactOffsets(source)
+			}
+			return offsets
+		}
+	}
 	var matches []TextDLPMatch
-	for _, idx := range s.core.dlpPreFilter.patternsToCheckInView(compacted, view) {
+	for _, idx := range candidates {
 		if decodes.stopRequested() {
 			return matches
 		}
 		p := s.core.dlpPatterns[idx]
-		if start, end, ok := p.matchSpanInPositionedJoin(compacted, source, offsets, view); ok {
+		if start, end, ok := p.matchSpanInPositionedJoinLazy(compacted, source, offsets, ensureOffsets, view); ok {
 			matches = append(matches, TextDLPMatch{
 				PatternName:                         p.name,
 				Severity:                            p.severity,
@@ -691,16 +705,25 @@ func (s *Scanner) decodeCoreDLPPositionedSegmentsSkip(text string, decodes *deco
 	source := decodes.reassemblySegmentSource(text)
 	defer source.release()
 	var matches []TextDLPMatch
-	seenClean := make(map[string]struct{})
-	positions.walkSegments(text, func(seg string, start int) bool {
+	var seenClean map[string]struct{}
+	skipShort := decodes == nil || (!decodes.reassemblyDeferred && decodes.reassemblyPlan != nil && decodes.reassemblyPlan.assembled.nestedMinimum >= dlpMinSegmentLen)
+	visitSeg := func(seg string, start int) bool {
 		if decodes.stopRequested() {
 			return false
 		}
-		if _, dup := seenClean[seg]; dup {
+		if skipShort && len(seg) < dlpMinSegmentLen {
 			return true
 		}
+		if seenClean != nil {
+			if _, dup := seenClean[seg]; dup {
+				return true
+			}
+		}
 		source.observeAt(seg, start)
-		if len(seg) < 10 || (wholeMatchedClean && seg == text) {
+		if len(seg) < dlpMinSegmentLen || (wholeMatchedClean && seg == text) {
+			if seenClean == nil {
+				seenClean = make(map[string]struct{})
+			}
 			seenClean[seg] = struct{}{}
 			return true
 		}
@@ -710,9 +733,13 @@ func (s *Scanner) decodeCoreDLPPositionedSegmentsSkip(text string, decodes *deco
 				return false
 			}
 		}
+		if seenClean == nil {
+			seenClean = make(map[string]struct{})
+		}
 		seenClean[seg] = struct{}{}
 		return true
-	})
+	}
+	positions.walkSegments(text, visitSeg)
 	return matches
 }
 

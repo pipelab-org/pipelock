@@ -11,11 +11,15 @@ import (
 	"strconv"
 	"strings"
 	"unicode/utf8"
+
+	"github.com/luckyPipewrench/pipelock/internal/normalize"
 )
 
 // Field tail bounds. A stream retains at most its path budget
 // (FieldTailMaxPaths unless the caller sets one, never more than
-// FieldTailMaxPathsLimit) with at most FieldTailBytes each, plus the
+// FieldTailMaxPathsLimit) with a FieldTailBytes window per view class each
+// (see normalize.RetainStreamTail), at most normalize.StreamTailMaxBytes raw.
+// In addition to these tails and one stream-level tail, the stream retains the
 // digests of at most twice that many evicted paths, so the state per stream
 // stays bounded regardless of what the peer sends. A frame is partitioned
 // into at most FieldTailFrameMaxLeaves scalar leaves; a wider frame keeps
@@ -25,6 +29,10 @@ const (
 	FieldTailMaxPaths       = 128
 	FieldTailMaxPathsLimit  = 4096
 	FieldTailFrameMaxLeaves = 1024
+	// fieldTailEntryBytes estimates the bookkeeping of one tracked path in
+	// addition to its path bytes and retained text: the map entry, the
+	// state struct and its digest.
+	fieldTailEntryBytes = 128
 )
 
 var fieldTailLeafLimits = JSONLeafLimits{
@@ -53,6 +61,21 @@ type FieldTailFrame struct {
 	Overflow bool
 	paths    []string
 	values   map[string][]byte
+	hashes   map[string][sha256.Size]byte
+}
+
+func (f *FieldTailFrame) leafHash(path string, value []byte) [sha256.Size]byte {
+	if f.hashes != nil {
+		if sum, ok := f.hashes[path]; ok {
+			return sum
+		}
+	}
+	sum := sha256.Sum256(value)
+	if f.hashes == nil {
+		f.hashes = make(map[string][sha256.Size]byte, len(f.values))
+	}
+	f.hashes[path] = sum
+	return sum
 }
 
 // ParseFieldTailFrame partitions raw with JSONLeafPayloads, the same leaf
@@ -247,26 +270,47 @@ func walkJSONStringLeaves(decoder *json.Decoder, out map[string]struct{}, path [
 // path after the eviction record or a frame overflowed, or an overflowing
 // frame while content is retained make Incomplete report true, so the
 // caller fails closed instead of scanning a value without the content it
-// continues. The zero value is not usable; call NewFieldTails.
+// continues.
+//
+// A tail that cannot keep its window within the budget set by UseBudget
+// keeps a raw window instead, and TailLost
+// reports that the next frame cannot be joined with everything a single
+// frame would show the matchers. The zero value is not usable; call
+// NewFieldTails.
 type FieldTails struct {
 	separator string
 	maxPaths  int
 	tails     map[string]*fieldTail
 	evicted   map[[sha256.Size]byte][sha256.Size]byte
 	saturated bool
+	tailLost  error
 	clock     uint64
+	budget    *normalize.StreamTailBudget
 	// stream is the stream-level text tail: every frame's text-bearing
 	// leaves joined in arrival order regardless of path, so a value whose
 	// array index or text member changes between frames is still joined.
-	stream string
+	stream normalize.StreamTail
 }
 
 type fieldTail struct {
-	text     string
+	text     normalize.StreamTail
 	last     [sha256.Size]byte
 	seen     uint64
 	priority bool
 }
+
+// UseBudget charges every tail and tracked path to budget, which the caller
+// shares with the other tails of the same connection. Call it before the
+// first Advance.
+func (t *FieldTails) UseBudget(budget *normalize.StreamTailBudget) {
+	if t == nil {
+		return
+	}
+	t.budget = budget
+	t.stream = normalize.NewStreamTail(budget)
+}
+
+func fieldTailEntryCost(path string) int { return len(path) + fieldTailEntryBytes }
 
 // NewFieldTails returns an empty tail set with the default path budget.
 // separator is inserted between a retained tail and the next value; ""
@@ -297,6 +341,7 @@ func (t *FieldTails) evictedMax() int { return 2 * t.maxPaths }
 // before it on the same field. Joined is the text a cross-frame scan
 // inspects.
 type FieldTailView struct {
+	Key    string
 	Tail   string
 	Value  string
 	Joined string
@@ -317,22 +362,64 @@ func (t *FieldTails) Views(frame FieldTailFrame) []FieldTailView {
 			continue
 		}
 		state := t.tails[path]
-		if state == nil || state.text == "" || (!state.priority && state.last == sha256.Sum256(value)) {
+		if state == nil || state.text.Len() == 0 || (!state.priority && state.last == frame.leafHash(path, value)) {
 			continue
 		}
-		views = append(views, FieldTailView{Tail: state.text, Value: string(value), Joined: state.text + t.separator + string(value)})
+		tail := state.text.String()
+		views = t.appendTailView(views, path, tail, string(value))
 	}
-	if text := t.streamText(frame); text != "" && t.stream != "" {
-		stream := FieldTailView{Tail: t.stream, Value: text, Joined: t.stream + t.separator + text}
-		duplicate := false
-		for _, view := range views {
-			duplicate = duplicate || view.Joined == stream.Joined
-		}
-		if !duplicate {
-			views = append(views, stream)
+	if text := fieldTailStreamValue(t.streamText(frame)); text != "" && t.stream.Len() > 0 {
+		tail := t.stream.String()
+		views = t.appendTailView(views, "\x00stream", tail, text)
+		// The stream value itself used to be the fixed window. A longer
+		// value is still scanned above; this view is that window.
+		if rawValue := normalize.FixedWindowSuffix(text, FieldTailBytes); rawValue != "" {
+			rawTail := tail
+			if shorter := normalize.FixedWindowSuffix(tail, FieldTailBytes); shorter != "" {
+				rawTail = shorter
+			}
+			views = t.appendTailView(views, "\x00stream\x00rawval", rawTail, rawValue)
+			if aligned := trimLeadingUTF8Continuation(rawTail); aligned != "" && aligned != rawTail {
+				views = appendFieldTailView(views, FieldTailView{Key: "\x00stream\x00rawval\x00rune", Tail: aligned, Value: rawValue, Joined: aligned + t.separator + rawValue})
+			}
 		}
 	}
 	return views
+}
+
+// appendTailView records tail joined with value, and the fixed raw and
+// rune-aligned windows of tail when the retained tail is longer than that window.
+func (t *FieldTails) appendTailView(views []FieldTailView, key, tail, value string) []FieldTailView {
+	if tail == "" || value == "" {
+		return views
+	}
+	views = appendFieldTailView(views, FieldTailView{Key: key, Tail: tail, Value: value, Joined: tail + t.separator + value})
+	raw := normalize.FixedWindowSuffix(tail, FieldTailBytes)
+	if raw == "" {
+		return views
+	}
+	views = appendFieldTailView(views, FieldTailView{Key: key + "\x00raw", Tail: raw, Value: value, Joined: raw + t.separator + value})
+	if aligned := trimLeadingUTF8Continuation(raw); aligned != "" && aligned != raw {
+		views = appendFieldTailView(views, FieldTailView{Key: key + "\x00rune", Tail: aligned, Value: value, Joined: aligned + t.separator + value})
+	}
+	return views
+}
+
+func trimLeadingUTF8Continuation(s string) string {
+	i := 0
+	for i < len(s) && !utf8.RuneStart(s[i]) {
+		i++
+	}
+	return s[i:]
+}
+
+func appendFieldTailView(views []FieldTailView, view FieldTailView) []FieldTailView {
+	for _, existing := range views {
+		if existing.Joined == view.Joined {
+			return views
+		}
+	}
+	return append(views, view)
 }
 
 // Incomplete reports that frame cannot be joined with the content this
@@ -341,7 +428,8 @@ func (t *FieldTails) Views(frame FieldTailFrame) []FieldTailView {
 // adds a path after the stream lost track of which paths it dropped.
 // Callers must treat that as a failed cross-frame inspection rather than
 // forward the frame on the strength of the raw tail alone, which cannot see
-// across the JSON envelope.
+// across the JSON envelope. TailLost reports the separate case of a tail
+// that kept only its raw window.
 func (t *FieldTails) Incomplete(frame FieldTailFrame) bool {
 	if t == nil || !frame.OK {
 		return false
@@ -351,7 +439,7 @@ func (t *FieldTails) Incomplete(frame FieldTailFrame) bool {
 			return true
 		}
 		for _, state := range t.tails {
-			if state.text != "" {
+			if state.text.Len() > 0 {
 				return true
 			}
 		}
@@ -374,6 +462,22 @@ func (t *FieldTails) Incomplete(frame FieldTailFrame) bool {
 	return false
 }
 
+// TailLost returns normalize.ErrStreamTailBudget when an earlier Advance could not keep a full tail or field path, so the
+// next frame cannot be joined with everything a single frame would have
+// shown the matchers. It stays set until a reset Advance drops every tail.
+func (t *FieldTails) TailLost() error {
+	if t == nil {
+		return nil
+	}
+	return t.tailLost
+}
+
+func (t *FieldTails) retain(tail *normalize.StreamTail, value string) {
+	if err := tail.Retain(value, t.separator, FieldTailBytes); err != nil && t.tailLost == nil {
+		t.tailLost = err
+	}
+}
+
 // Advance records frame's text occurrences and changed envelope values. reset drops
 // every retained byte and eviction record first (the caller reported a
 // finding and must not report the same bytes again), while still
@@ -386,17 +490,20 @@ func (t *FieldTails) Advance(frame FieldTailFrame, reset bool) {
 	}
 	if reset {
 		for _, state := range t.tails {
-			state.text = ""
+			state.text.Reset()
 		}
 		clear(t.evicted)
 		t.saturated = false
-		t.stream = ""
+		t.tailLost = nil
+		t.stream.Reset()
 	}
 	if !frame.OK {
 		return
 	}
-	if text := t.streamText(frame); text != "" && !reset {
-		t.stream = rollFieldTail(t.stream, text, t.separator)
+	if !reset {
+		if text := t.streamText(frame); text != "" {
+			t.retain(&t.stream, text)
+		}
 	}
 	if frame.Overflow && !reset {
 		t.saturated = true
@@ -408,11 +515,20 @@ func (t *FieldTails) Advance(frame FieldTailFrame, reset bool) {
 		if len(value) == 0 {
 			continue
 		}
-		sum := sha256.Sum256(value)
+		sum := frame.leafHash(path, value)
 		state := t.tails[path]
 		if state == nil {
 			t.evictFor()
-			state = &fieldTail{priority: fieldTailPriority(path)}
+			if !t.budget.Adjust(fieldTailEntryCost(path)) {
+				// The path is still tracked, as it was before tails were
+				// budgeted: an untracked path is never joined and is not
+				// reported by Incomplete either.
+				if t.tailLost == nil {
+					t.tailLost = normalize.ErrStreamTailBudget
+				}
+				t.budget.Reserve(fieldTailEntryCost(path))
+			}
+			state = &fieldTail{text: normalize.NewStreamTail(t.budget), priority: fieldTailPriority(path)}
 			t.tails[path] = state
 			delete(t.evicted, sha256.Sum256([]byte(path)))
 		}
@@ -424,16 +540,15 @@ func (t *FieldTails) Advance(frame FieldTailFrame, reset bool) {
 		if reset {
 			continue
 		}
-		state.text = rollFieldTail(state.text, string(value), t.separator)
+		t.retain(&state.text, string(value))
 	}
 }
 
 // streamText is the input of the stream-level text tail for frame: in path
 // order, every text-bearing member, plus every other string member of an
 // index-keyed element (choices, tool_calls, content) whose value changed
-// since the last frame, so repeated envelope values stay out. It keeps the
-// last FieldTailBytes, where a value continued by the next frame ends. It
-// must run before Advance records frame.
+// since the last frame, so repeated envelope values stay out. It must run
+// before Advance records frame.
 func (t *FieldTails) streamText(frame FieldTailFrame) string {
 	var text strings.Builder
 	for _, path := range frame.paths {
@@ -445,13 +560,25 @@ func (t *FieldTails) streamText(frame FieldTailFrame) string {
 			if !strings.Contains(path, "/~i") {
 				continue
 			}
-			if state := t.tails[path]; state != nil && state.last == sha256.Sum256(value) {
+			if state := t.tails[path]; state != nil && state.last == frame.leafHash(path, value) {
 				continue
 			}
 		}
 		text.Write(value)
 	}
-	return rollFieldTail("", text.String(), "")
+	return text.String()
+}
+
+// fieldTailStreamValue is the end of a frame's stream text that the stream
+// view joins to the stream tail. It is the suffix RetainStreamTail keeps,
+// including the newest retained bytes when the frame is longer than the
+// per-tail bound. The fixed raw window is a separate view.
+func fieldTailStreamValue(text string) string {
+	value, err := normalize.RetainStreamTail("", text, "", FieldTailBytes)
+	if err != nil {
+		return normalize.RetainStreamTailRaw("", text, "", FieldTailBytes)
+	}
+	return value
 }
 
 // fieldTailPriority reports whether path is a member that streams carry
@@ -480,7 +607,7 @@ func (t *FieldTails) evictFor() {
 			oldest, oldestState = path, state
 		}
 	}
-	if oldestState.text != "" && !t.saturated {
+	if oldestState.text.Len() > 0 && !t.saturated {
 		if len(t.evicted) >= t.evictedMax() {
 			t.saturated = true
 			clear(t.evicted)
@@ -488,6 +615,8 @@ func (t *FieldTails) evictFor() {
 			t.evicted[sha256.Sum256([]byte(oldest))] = oldestState.last
 		}
 	}
+	oldestState.text.Reset()
+	t.budget.Adjust(-fieldTailEntryCost(oldest))
 	delete(t.tails, oldest)
 }
 
@@ -499,19 +628,4 @@ func fieldTailEvictsBefore(path string, state *fieldTail, otherPath string, othe
 		return state.seen < other.seen
 	}
 	return path < otherPath
-}
-
-func rollFieldTail(tail, value, separator string) string {
-	combined := value
-	if tail != "" {
-		combined = tail + separator + value
-	}
-	if len(combined) > FieldTailBytes {
-		start := len(combined) - FieldTailBytes
-		for start < len(combined) && !utf8.RuneStart(combined[start]) {
-			start++
-		}
-		combined = combined[start:]
-	}
-	return combined
 }

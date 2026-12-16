@@ -58,13 +58,14 @@ func Detect(text string, minWords int, verifyChecksum bool) []SeedMatch {
 // DetectSpans scans text for BIP-39 seed phrases and returns byte offsets for
 // each phrase. It uses the same checksum semantics as Detect.
 func DetectSpans(text string, minWords int, verifyChecksum bool) []SeedSpan {
-	// No window can match with fewer tokens than the smallest phrase length
-	// searched below. Every token is a non-empty field between separators,
-	// so too few fields rules a match out before any word is normalized.
-	if !hasRawFields(text, max(minWords, validLengths[0])) {
+	// No window can match unless a single boundary-free segment contains at
+	// least the smallest phrase length searched below. Every token is a
+	// non-empty field between separators, so too few fields in every segment
+	// rules a match out before any word is normalized.
+	if !hasRawSegmentFields(text, max(minWords, validLengths[0])) {
 		return nil
 	}
-	return detectSpansInTokens(tokenizeWithSpans(text), minWords, verifyChecksum)
+	return detectSpansInTokens(tokenizeSeedSpans(text, true), minWords, verifyChecksum)
 }
 
 // detectSpansInTokens is DetectSpans after tokenization.
@@ -143,18 +144,18 @@ func isSeedSeparator(r rune) bool {
 	}
 }
 
-// asciiSeedSeparator caches isSeedSeparator for ASCII, built by calling it.
-var asciiSeedSeparator = func() (table [utf8.RuneSelf]bool) {
-	for r := range rune(utf8.RuneSelf) {
+// seedSeparators caches the canonical separator predicate for the basic
+// multilingual plane. Other runes use the same predicate directly.
+var seedSeparators = func() (table [65536]bool) {
+	for r := range rune(len(table)) {
 		table[r] = isSeedSeparator(r)
 	}
 	return table
 }()
 
-// isSeedSeparatorFast is isSeedSeparator with an ASCII lookup.
 func isSeedSeparatorFast(r rune) bool {
-	if r >= 0 && r < utf8.RuneSelf {
-		return asciiSeedSeparator[r]
+	if r >= 0 && r <= 0xffff {
+		return seedSeparators[r]
 	}
 	return isSeedSeparator(r)
 }
@@ -182,6 +183,20 @@ func isSeedBoundary(r rune) bool {
 	}
 }
 
+var seedBoundaries = func() (table [65536]bool) {
+	for r := range rune(len(table)) {
+		table[r] = isSeedBoundary(r)
+	}
+	return table
+}()
+
+func isSeedBoundaryFast(r rune) bool {
+	if r >= 0 && r <= 0xffff {
+		return seedBoundaries[r]
+	}
+	return isSeedBoundary(r)
+}
+
 // hasRawFields reports whether text splits into at least want non-empty
 // fields under tokenizeWithSpans's separators. The token count never exceeds
 // the field count, because appendTokenSpan keeps a subset of these fields.
@@ -192,7 +207,13 @@ func hasRawFields(text string, want int) bool {
 	fields := 0
 	start := 0
 	for i := 0; i < len(text); {
-		r, size := utf8.DecodeRuneInString(text[i:])
+		var r rune
+		var size int
+		if b := text[i]; b < utf8.RuneSelf {
+			r, size = rune(b), 1
+		} else {
+			r, size = utf8.DecodeRuneInString(text[i:])
+		}
 		if isSeedSeparatorFast(r) {
 			if start < i {
 				fields++
@@ -207,15 +228,110 @@ func hasRawFields(text string, want int) bool {
 	return start < len(text) && fields+1 >= want
 }
 
+// hasRawSegmentFields reports whether any single boundary-free segment of text
+// splits into at least want non-empty fields under tokenizeWithSpans's
+// separators. A phrase window must start and end in the same segment.
+func hasRawSegmentFields(text string, want int) bool {
+	if want <= 0 {
+		return true
+	}
+	fields := 0
+	start := 0
+	for i := 0; i < len(text); {
+		var r rune
+		var size int
+		if b := text[i]; b < utf8.RuneSelf {
+			r, size = rune(b), 1
+		} else {
+			r, size = utf8.DecodeRuneInString(text[i:])
+		}
+		if isSeedSeparatorFast(r) {
+			if start < i {
+				fields++
+				if fields >= want {
+					return true
+				}
+			}
+			if isSeedBoundaryFast(r) {
+				fields = 0
+			}
+			start = i + size
+		}
+		i += size
+	}
+	return start < len(text) && fields+1 >= want
+}
+
 // tokenize splits text into lowercase words using seed phrase separators.
 func tokenizeWithSpans(text string) []tokenSpan {
-	tokens := make([]tokenSpan, 0, 16)
+	return tokenizeSeedSpans(text, false)
+}
+
+func tokenizeSeedSpans(text string, wordsOnly bool) []tokenSpan {
+	var tokens []tokenSpan
+	if !wordsOnly {
+		tokens = make([]tokenSpan, 0, 16)
+	}
 	start := 0
 	segment := 0
+	appendToken := func(end int) {
+		if start >= end {
+			return
+		}
+		raw := text[start:end]
+		if wordsOnly {
+			// Fast ASCII path: printable ASCII cannot change length under ForDLP,
+			// and all BIP-39 English words are 3..8 lowercase a-z letters.
+			pureASCII := true
+			allAlpha := true
+			for k := range len(raw) {
+				b := raw[k]
+				if b < ' ' || b >= 0x7f {
+					pureASCII = false
+					break
+				}
+				if (b < 'a' || b > 'z') && (b < 'A' || b > 'Z') {
+					allAlpha = false
+				}
+			}
+			if pureASCII {
+				if !allAlpha || len(raw) < 3 || len(raw) > 8 {
+					segment++
+					return
+				}
+				var buf [8]byte
+				for k := range len(raw) {
+					b := raw[k]
+					if b >= 'A' && b <= 'Z' {
+						b += 'a' - 'A'
+					}
+					buf[k] = b
+				}
+				if !IsWord(string(buf[:len(raw)])) {
+					segment++
+					return
+				}
+				tokens = append(tokens, tokenSpan{word: string(buf[:len(raw)]), start: start, end: end, segment: segment})
+				return
+			}
+		}
+		// Match on canonical words while retaining offsets into the raw text.
+		word := normalize.LowerText(normalize.ForDLP(strings.TrimSpace(raw)))
+		if word == "" {
+			return
+		}
+		if wordsOnly && !IsWord(word) {
+			// Discard storage, but keep the boundary between adjacent runs of
+			// dictionary words. No valid phrase can span this token.
+			segment++
+			return
+		}
+		tokens = append(tokens, tokenSpan{word: word, start: start, end: end, segment: segment})
+	}
 	for i := 0; i < len(text); {
 		r, size := utf8.DecodeRuneInString(text[i:])
 		if isSeedSeparatorFast(r) {
-			appendTokenSpan(&tokens, text, start, i, segment)
+			appendToken(i)
 			start = i + size
 			if isSeedBoundary(r) {
 				segment++
@@ -223,31 +339,8 @@ func tokenizeWithSpans(text string) []tokenSpan {
 		}
 		i += size
 	}
-	appendTokenSpan(&tokens, text, start, len(text), segment)
+	appendToken(len(text))
 	return tokens
-}
-
-func appendTokenSpan(tokens *[]tokenSpan, text string, start, end, segment int) {
-	if start >= end {
-		return
-	}
-	raw := text[start:end]
-	// Canonicalize the token for the wordlist lookup the same way the main DLP
-	// scanner canonicalizes secrets (normalize.ForDLP): strip control/invisible
-	// and exotic-whitespace characters, NFKC-fold compatibility forms (fullwidth),
-	// map cross-script homoglyphs (Cyrillic/Greek lookalikes) to ASCII, and strip
-	// combining marks. This is match-only: the span offsets below still index the
-	// ORIGINAL bytes, so redaction removes the real on-wire characters.
-	word := strings.ToLower(normalize.ForDLP(strings.TrimSpace(raw)))
-	if word == "" {
-		return
-	}
-	*tokens = append(*tokens, tokenSpan{
-		word:    word,
-		start:   start,
-		end:     end,
-		segment: segment,
-	})
 }
 
 // allBIP39 returns true if every word in the slice is a BIP-39 word.

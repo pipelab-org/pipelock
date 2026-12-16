@@ -1308,6 +1308,14 @@
       "fields": "`phase` and `effect_relation` from the decision that gates the request or frame send, `policy.source` is `request_snapshot` with the digest of the config revision that decided this action, retained from that revision; otherwise `unavailable` and `hash` is omitted. A hash read at emit from the live resolver is not that revision, `caller.authn` is `none`.",
       "when": "`isTextMessage && r.scanText` and `fieldTail.Incomplete(frame)`"
     },
+    "internal/proxy/websocket.go/(*wsRelay).clientToUpstream/closeCrossMessageIncomplete/bee61c435db72d91": {
+      "fields": "`phase` and `effect_relation` from the decision that gates the request or frame send, `policy.source` is `request_snapshot` with the digest of the config revision that decided this action, retained from that revision; otherwise `unavailable` and `hash` is omitted. A hash read at emit from the live resolver is not that revision, `caller.authn` is `none`.",
+      "when": "`hdr.OpCode.IsControl()`, `tailLost && r.scanText && len(payload) > 0`"
+    },
+    "internal/proxy/websocket.go/(*wsRelay).clientToUpstream/closeCrossMessageIncomplete/e3ad4524e0436104": {
+      "fields": "`phase` and `effect_relation` from the decision that gates the request or frame send, `policy.source` is `request_snapshot` with the digest of the config revision that decided this action, retained from that revision; otherwise `unavailable` and `hash` is omitted. A hash read at emit from the live resolver is not that revision, `caller.authn` is `none`.",
+      "when": "`isTextMessage && r.scanText` and `tailLost`"
+    },
     "internal/proxy/websocket.go/(*wsRelay).clientToUpstream/emitReceipt/a1b48cf670970567": {
       "fields": "`phase` and `effect_relation` from the decision that gates the request or frame send, `policy.source` is `request_snapshot` with the digest of the config revision that decided this action, retained from that revision; otherwise `unavailable` and `hash` is omitted. A hash read at emit from the live resolver is not that revision, `caller.authn` is `none`.",
       "when": "`r.proxy.ks != nil && r.proxy.ks.IsActive()`. Records `ActionBlock`"
@@ -1328,9 +1336,9 @@
       "fields": "`phase` and `effect_relation` from the decision that gates the request or frame send, `policy.source` is `request_snapshot` with the digest of the config revision that decided this action, retained from that revision; otherwise `unavailable` and `hash` is omitted. A hash read at emit from the live resolver is not that revision, `caller.authn` is `none`.",
       "when": "`closeCode != 0`. Records `ActionBlock`"
     },
-    "internal/proxy/websocket.go/(*wsRelay).decideClientCrossMessageTextViews/recordCredentialAudienceAllows/588e8af4cc39d80b": {
+    "internal/proxy/websocket.go/(*wsRelay).decideClientCrossMessageTextViewsSlot/recordCredentialAudienceAllows/588e8af4cc39d80b": {
       "fields": "`phase` and `effect_relation` from the decision that gates the request or frame send, `policy.source` is `request_snapshot` with the digest of the config revision that decided this action, retained from that revision; otherwise `unavailable` and `hash` is omitted. A hash read at emit from the live resolver is not that revision, `caller.authn` is `none`.",
-      "when": "When `decideClientCrossMessageTextViews` selects this receipt call"
+      "when": "When `decideClientCrossMessageTextViewsSlot` selects this receipt call"
     },
     "internal/proxy/websocket.go/(*Proxy).dlpScanWSHeaders/recordCredentialAudienceAllows/475b0755d126ef54": {
       "fields": "`phase` and `effect_relation` from the decision that gates the request or frame send, `policy.source` is `request_snapshot` with the digest of the config revision that decided this action, retained from that revision; otherwise `unavailable` and `hash` is omitted. A hash read at emit from the live resolver is not that revision, `caller.authn` is `none`.",
@@ -1444,13 +1452,17 @@
       "fields": "`phase` and `effect_relation` from the decision that gates client delivery or stops the response, `policy.source` is `request_snapshot` with the digest of the config revision that decided this action, retained from that revision; otherwise `unavailable` and `hash` is omitted. A hash read at emit from the live resolver is not that revision, `caller.authn` is `none`.",
       "when": "`!reported && c.fields.Incomplete(frame)`"
     },
-    "internal/proxy/websocket_cross_message.go/(*wsRelay).enforceUpstreamCrossMessageViews/closeUpstreamCrossMessage/9a5f93d7fe956bf2": {
+    "internal/proxy/websocket_cross_message.go/(*upstreamCrossMessage).enforce/closeCrossMessageIncomplete/a707e4eb4d865ea7": {
+      "fields": "`phase` and `effect_relation` from the decision that gates client delivery or stops the response, `policy.source` is `request_snapshot` with the digest of the config revision that decided this action, retained from that revision; otherwise `unavailable` and `hash` is omitted. A hash read at emit from the live resolver is not that revision, `caller.authn` is `none`.",
+      "when": "`(c.lost || c.fields.TailLost() != nil)` and `r.upstreamCrossMessageAction() != config.ActionWarn`"
+    },
+    "internal/proxy/websocket_cross_message.go/(*wsRelay).enforceUpstreamCrossMessageViewsWithRolling/closeUpstreamCrossMessage/968a59074efa021d": {
       "fields": "`phase` and `effect_relation` from the decision that gates client delivery or stops the response, `policy.source` is `request_snapshot` with the digest of the config revision that decided this action, retained from that revision; otherwise `unavailable` and `hash` is omitted. A hash read at emit from the live resolver is not that revision, `caller.authn` is `none`.",
       "when": "`joined.Failed()`"
     },
-    "internal/proxy/websocket_cross_message.go/(*wsRelay).enforceUpstreamCrossMessageViews/closeUpstreamCrossMessage/5f3bfe7ffa4d3491": {
+    "internal/proxy/websocket_cross_message.go/(*wsRelay).enforceUpstreamCrossMessageViewsWithRolling/closeUpstreamCrossMessage/5f3bfe7ffa4d3491": {
       "fields": "`phase` and `effect_relation` from the decision that gates client delivery or stops the response, `policy.source` is `request_snapshot` with the digest of the config revision that decided this action, retained from that revision; otherwise `unavailable` and `hash` is omitted. A hash read at emit from the live resolver is not that revision, `caller.authn` is `none`, `normalization` is omitted.",
-      "when": "When `enforceUpstreamCrossMessageViews` selects this receipt call"
+      "when": "When `enforceUpstreamCrossMessageViewsWithRolling` selects this receipt call"
     },
     "internal/mcp/mcp_http_forward.go/RunHTTPProxy/settle/ae5fd640eb141f4d": {
       "fields": "Set `phase`, `effect_relation`, and `outcome_class` from the observed result. Use the original intent action ID. Set `policy.source` to `request_snapshot` with the digest of the deciding revision if retained. Otherwise use `unavailable` and omit `hash`. `caller.authn` is `none`. Copy `taint` and `session` when the decision set them. Include `redaction` when the applied rewrite carries a summary. Omit `normalization`.",
@@ -1772,7 +1784,8 @@
     "internal/proxy/websocket.go/(*Proxy).handleWebSocket/emitReceiptWithEmitter/14d873cb5b97b06b": "Copies the transport decision's evidence options. The calling decision determines the boundary.",
     "internal/proxy/websocket.go/(*wsRelay).recordCredentialAudienceAllows/recordCredentialAudienceAllow/fbdc2d28a303d963": "Carries the effect boundary and decision context selected by its caller.",
     "internal/proxy/websocket.go/(*wsRelay).emitFrameReceipt/emitReceipt/8503cc9b638e37c3": "Carries the frame decision and selected receipt reservation. The caller binds the send or delivery effect.",
-    "internal/proxy/websocket_cross_message.go/(*wsRelay).blockCrossMessageIncomplete/emitReceipt/5ada59890df360bc": "Carries the effect boundary and decision context selected by its caller.",
+    "internal/proxy/websocket_cross_message.go/(*wsRelay).blockCrossMessageIncomplete/closeCrossMessageIncomplete/c15ae814b915db51": "Carries the effect boundary and decision context selected by its caller.",
+    "internal/proxy/websocket_cross_message.go/(*wsRelay).closeCrossMessageIncomplete/emitReceipt/90eef60193db9d72": "Carries the effect boundary and decision context selected by its caller.",
     "internal/proxy/websocket_cross_message.go/(*wsRelay).closeUpstreamCrossMessage/emitReceipt/a406415de941f75d": "Carries the effect boundary and decision context selected by its caller.",
     "internal/receipt/content.go/(*Emitter).contentRecord/ActionRecord/edb9fc99565e7748": "Carries the producer's selected decision and attribution to the v1 or v2 writer.",
     "internal/receipt/emitter.go/(*Emitter).emitWithControl/Receipt/a96a212c27a9e22c": "Carries the producer's selected decision and attribution to the v1 or v2 writer.",
@@ -2106,12 +2119,14 @@
     "internal/proxy/websocket.go/(*wsRelay).blockCrossMessageRedaction/emitFrameReceipt/c78baa12fd043961": "upstream_send",
     "internal/proxy/websocket.go/(*wsRelay).blockOnCredentialAudienceReceiptFailure/emitFrameReceipt/b65217633bc99c78": "upstream_send",
     "internal/proxy/websocket.go/(*wsRelay).clientToUpstream/blockCrossMessageIncomplete/4ca886ad103ed8b4": "upstream_send",
+    "internal/proxy/websocket.go/(*wsRelay).clientToUpstream/closeCrossMessageIncomplete/bee61c435db72d91": "upstream_send",
+    "internal/proxy/websocket.go/(*wsRelay).clientToUpstream/closeCrossMessageIncomplete/e3ad4524e0436104": "upstream_send",
     "internal/proxy/websocket.go/(*wsRelay).clientToUpstream/emitReceipt/a1b48cf670970567": "upstream_send",
     "internal/proxy/websocket.go/(*wsRelay).clientToUpstream/emitReceipt/2d1e439f1ca64e71": "upstream_send",
     "internal/proxy/websocket.go/(*wsRelay).clientToUpstream/emitFrameReceipt/f3d330e181d95df6": "upstream_send",
     "internal/proxy/websocket.go/(*wsRelay).clientToUpstream/emitFrameReceipt/015282117903b505": "upstream_send",
     "internal/proxy/websocket.go/(*wsRelay).clientToUpstream/emitFrameReceipt/836e2c7e89a2b79a": "upstream_send",
-    "internal/proxy/websocket.go/(*wsRelay).decideClientCrossMessageTextViews/recordCredentialAudienceAllows/588e8af4cc39d80b": "upstream_send",
+    "internal/proxy/websocket.go/(*wsRelay).decideClientCrossMessageTextViewsSlot/recordCredentialAudienceAllows/588e8af4cc39d80b": "upstream_send",
     "internal/proxy/websocket.go/(*Proxy).dlpScanWSHeaders/recordCredentialAudienceAllows/475b0755d126ef54": "upstream_send",
     "internal/proxy/websocket.go/(*wsRelay).enforceClientCEE/emitFrameReceipt/955196c24010ff0a": "upstream_send",
     "internal/proxy/websocket.go/(*wsRelay).enforceClientCEE/emitFrameReceipt/dd3c327e750797b4": "upstream_send",
@@ -2140,8 +2155,9 @@
     "internal/proxy/websocket.go/(*wsRelay).upstreamToClient/emitFrameReceipt/1bdfc480bc0c8644": "downstream_delivery",
     "internal/proxy/websocket.go/(*wsRelay).upstreamToClient/emitFrameReceipt/b88be76a47248651": "downstream_delivery",
     "internal/proxy/websocket_cross_message.go/(*upstreamCrossMessage).enforce/blockCrossMessageIncomplete/cc64c6738926b17f": "downstream_delivery",
-    "internal/proxy/websocket_cross_message.go/(*wsRelay).enforceUpstreamCrossMessageViews/closeUpstreamCrossMessage/9a5f93d7fe956bf2": "downstream_delivery",
-    "internal/proxy/websocket_cross_message.go/(*wsRelay).enforceUpstreamCrossMessageViews/closeUpstreamCrossMessage/5f3bfe7ffa4d3491": "downstream_delivery",
+    "internal/proxy/websocket_cross_message.go/(*upstreamCrossMessage).enforce/closeCrossMessageIncomplete/a707e4eb4d865ea7": "downstream_delivery",
+    "internal/proxy/websocket_cross_message.go/(*wsRelay).enforceUpstreamCrossMessageViewsWithRolling/closeUpstreamCrossMessage/968a59074efa021d": "downstream_delivery",
+    "internal/proxy/websocket_cross_message.go/(*wsRelay).enforceUpstreamCrossMessageViewsWithRolling/closeUpstreamCrossMessage/5f3bfe7ffa4d3491": "downstream_delivery",
     "internal/mcp/mcp_http_forward.go/RunHTTPProxy/settle/ae5fd640eb141f4d": "upstream_send",
     "internal/mcp/mcp_http_forward.go/RunHTTPProxy/settle/5d5ae7c43b3e1261": "upstream_send",
     "internal/mcp/mcp_http_forward.go/settleBridgeCapacityOutcome/settle/5fbf87f5fad6dca4": "upstream_send",

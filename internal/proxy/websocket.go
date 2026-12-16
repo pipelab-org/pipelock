@@ -36,6 +36,7 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/httpstream"
 	"github.com/luckyPipewrench/pipelock/internal/jsonnumber"
 	"github.com/luckyPipewrench/pipelock/internal/metrics"
+	"github.com/luckyPipewrench/pipelock/internal/normalize"
 	"github.com/luckyPipewrench/pipelock/internal/receipt"
 	"github.com/luckyPipewrench/pipelock/internal/redact"
 	"github.com/luckyPipewrench/pipelock/internal/scanner"
@@ -86,7 +87,11 @@ type wsRelay struct {
 	scanText               bool
 	allowBinary            bool
 
-	upstreamIncomplete bool // written only by upstreamToClient, read after it returns
+	upstreamIncomplete   bool // written only by upstreamToClient, read after it returns
+	tailBudgetOnce       sync.Once
+	tailBudget           *normalize.StreamTailBudget
+	clientTailBudgetOnce sync.Once
+	clientTailBudget     *normalize.StreamTailBudget
 	// upstreamCancelled records that the upstream direction ended because the
 	// relay or a local close stopped it, not because the upstream finished or
 	// broke off. Written only by upstreamToClient, read after it returns.
@@ -2297,6 +2302,10 @@ func (r *wsRelay) scanClientCrossMessageTextViews(ctx context.Context, log *audi
 }
 
 func (r *wsRelay) decideClientCrossMessageTextViews(ctx context.Context, log *audit.Logger, tail, msg, cardTail, cardMsg []byte) (halt, blocked bool) {
+	return r.decideClientCrossMessageTextViewsSlot(ctx, log, "", tail, msg, cardTail, cardMsg)
+}
+
+func (r *wsRelay) decideClientCrossMessageTextViewsSlot(ctx context.Context, log *audit.Logger, slot string, tail, msg, cardTail, cardMsg []byte) (halt, blocked bool) {
 	if len(tail) == 0 {
 		return false, false
 	}
@@ -2309,12 +2318,23 @@ func (r *wsRelay) decideClientCrossMessageTextViews(ctx context.Context, log *au
 	// then retain the exact byte-length split when comparing the separate views.
 	// Otherwise an incomplete tail's fraction can shadow the same PAN in a
 	// completed string value spanning the seam.
+	combinedStr := string(combined)
+	tailStr := string(tail)
 	combinedCards := jsonnumber.StructuredCardView(string(cardTail)+string(cardMsg), extract.MaxExtractDepth)
+	prevCards := combinedCards[:len(cardTail)]
+	if slot != "" {
+		scanner.SyncStreamWindow(ctx, r.scanner, slot, combinedStr, "")
+		scanner.RegisterStreamSubWindow(ctx, r.scanner, slot, tailStr)
+		if combinedCards != combinedStr {
+			scanner.SyncStreamWindow(ctx, r.scanner, slot+":card", combinedCards, "")
+			scanner.RegisterStreamSubWindow(ctx, r.scanner, slot+":card", prevCards)
+		}
+	}
 	combinedDLPCheck := r.egressMetrics().BeginEgressCheck()
-	combinedDLP := r.scanner.ScanTextForDLPQuietWithCardView(ctx, string(combined), combinedCards)
+	combinedDLP := r.scanner.ScanTextForDLPQuietWithCardView(ctx, combinedStr, combinedCards)
 	combinedDLPCheck.Finish(egressobserve.Text(combinedDLP))
 	prevDLPCheck := r.egressMetrics().BeginEgressCheck()
-	prevDLP := r.scanner.ScanTextForDLPQuietWithCardView(ctx, string(tail), combinedCards[:len(cardTail)])
+	prevDLP := r.scanner.ScanTextForDLPQuietWithCardView(ctx, tailStr, prevCards)
 	prevDLPCheck.Finish(egressobserve.Text(prevDLP))
 	currDLPCheck := r.egressMetrics().BeginEgressCheck()
 	currDLP := r.scanner.ScanTextForDLPQuietWithCardView(ctx, string(msg), combinedCards[len(cardTail):])
@@ -3120,6 +3140,15 @@ func (r *wsRelay) clientToUpstream(ctx context.Context, cancel context.CancelFun
 	defer r.recoverRelayPanic(cancel, &blocked)
 	frag := &plwsutil.FragmentState{MaxBytes: r.maxMsg}
 	var crossMsgTail []byte // rolling tail for text-message DLP scanning
+	tailBudget := r.clientCrossMessageTailBudget()
+	extendedMessage := normalize.NewStreamTail(tailBudget)
+	extendedControl := normalize.NewStreamTail(tailBudget)
+	// The card view is padded by the same bytes as the message it mirrors.
+	extendedCard := normalize.NewStreamTail(tailBudget)
+	defer extendedMessage.Reset()
+	defer extendedCard.Reset()
+	defer extendedControl.Reset()
+	var tailLost bool
 	var crossMsgCardTail []byte
 	var crossMsgNumberTail []byte
 	var crossMsgNumberCardTail []byte
@@ -3128,10 +3157,12 @@ func (r *wsRelay) clientToUpstream(ctx context.Context, cancel context.CancelFun
 	// value split across messages is joined per field here as well; the raw
 	// tail cannot see across the JSON envelope between the halves.
 	fieldTail := extract.NewFieldTailsWithLimit("", r.crossMessageFieldLimit())
+	fieldTail.UseBudget(tailBudget)
 	log := r.proxy.logger.With("agent", r.agent).WithCorrelation(r.correlation)
 	redactionEnabled := r.redaction != nil && r.redaction.required
 
-	baseCtx := ctx
+	baseCtx, nextStreamEvent, releaseStream := scanner.WithStreamSharedDecodes(ctx)
+	defer releaseStream()
 	finishWarnings := func() {}
 	defer func() {
 		finishWarnings()
@@ -3139,6 +3170,7 @@ func (r *wsRelay) clientToUpstream(ctx context.Context, cancel context.CancelFun
 	}()
 	for {
 		finishWarnings()
+		nextStreamEvent()
 		ctx = baseCtx
 		r.clientFrameAdmission.NativeLease.Release()
 		r.clientFrameAdmission = receipt.EmitOpts{}
@@ -3313,9 +3345,28 @@ func (r *wsRelay) clientToUpstream(ctx context.Context, cancel context.CancelFun
 			if ctx.Err() != nil {
 				return
 			}
+			if tailLost && r.scanText && len(payload) > 0 {
+				r.closeCrossMessageIncomplete(log, audit.DirectionClientToServer, crossMessageTailBudgetReason)
+				blocked = true
+				return
+			}
 			if halt, policy := r.decideClientControlPayload(ctx, log, payload, &controlMsgTail); halt {
 				blocked = policy
 				return
+			}
+			if r.scanText && len(payload) > 0 {
+				if previous := extendedControl.String(); len(previous) > crossMsgOverlap {
+					joined := previous + string(payload)
+					scanner.SyncStreamWindow(ctx, r.scanner, "ws:control:ext", joined, "")
+					extCheck := r.egressMetrics().BeginEgressCheck()
+					result := r.scanner.ScanTextForDLP(ctx, joined)
+					extCheck.Finish(egressobserve.Text(result))
+					if halt, policy := r.handleClientTextResult(ctx, log, []byte(joined), result, wsClientTextOptions{crossMessage: true}); halt {
+						blocked = policy
+						return
+					}
+				}
+				tailLost = extendedControl.Retain(string(payload), "", crossMsgOverlap) != nil
 			}
 			if ctx.Err() != nil {
 				return
@@ -3467,6 +3518,11 @@ func (r *wsRelay) clientToUpstream(ctx context.Context, cancel context.CancelFun
 		}
 
 		if isTextMessage && r.scanText {
+			if tailLost {
+				r.closeCrossMessageIncomplete(log, audit.DirectionClientToServer, crossMessageTailBudgetReason)
+				blocked = true
+				return
+			}
 			surface, scanMessage, invalid := r.scanner.WebSocketCredentialAudienceSurface(ctx, msg, r.targetURL)
 			if invalid {
 				r.egressMetrics().BeginEgressCheck().Finish(metrics.EgressUnverified)
@@ -3519,8 +3575,16 @@ func (r *wsRelay) clientToUpstream(ctx context.Context, cancel context.CancelFun
 			crossMsgTail = updateWSCrossMessageTail(prevTail, scanMessage)
 			crossMsgCardTail = updateWSCrossMessageTail(prevCardTail, cardMsg)
 			if !redactionEnabled {
+				scanStr := string(scanInput)
+				cardStr := string(cardInput)
+				if len(scanStr) > 0 {
+					scanner.SyncStreamWindow(ctx, r.scanner, "ws:fixed", scanStr, "")
+					if cardStr != scanStr {
+						scanner.SyncStreamWindow(ctx, r.scanner, "ws:fixed:card", cardStr, "")
+					}
+				}
 				resultCheck := r.egressMetrics().BeginEgressCheck()
-				result := r.scanner.ScanTextForDLPWithCardView(ctx, string(scanInput), string(cardInput))
+				result := r.scanner.ScanTextForDLPWithCardView(ctx, scanStr, cardStr)
 				resultCheck.Finish(egressobserve.Text(result))
 				if len(scanInput) > 0 {
 					if halt, policy := r.handleClientTextResult(ctx, log, scanInput, result, wsClientTextOptions{crossMessage: true}); halt {
@@ -3538,14 +3602,26 @@ func (r *wsRelay) clientToUpstream(ctx context.Context, cancel context.CancelFun
 					}
 				}
 			} else if len(prevTail) > 0 {
-				if halt, policy := r.decideClientCrossMessageTextViews(ctx, log, prevTail, scanMessage, prevCardTail, cardMsg); halt {
+				if halt, policy := r.decideClientCrossMessageTextViewsSlot(ctx, log, "ws:fixed", prevTail, scanMessage, prevCardTail, cardMsg); halt {
 					blocked = policy
 					return
 				}
 			}
+			if previous := extendedMessage.String(); len(previous) > crossMsgOverlap || extendedCard.Len() > crossMsgOverlap {
+				if halt, policy := r.decideClientCrossMessageTextViewsSlot(ctx, log, "ws:ext", []byte(previous), scanMessage, []byte(extendedCard.String()), cardMsg); halt {
+					blocked = policy
+					return
+				}
+			}
+			tailLost = extendedMessage.Retain(string(scanMessage), "", crossMsgOverlap) != nil
+			tailLost = extendedCard.Retain(string(cardMsg), "", crossMsgOverlap) != nil || tailLost
 			frame := fieldTail.ParseFrame(scanMessage)
 			for _, view := range fieldTail.Views(frame) {
-				if halt, policy := r.decideClientCrossMessageTextViews(ctx, log, []byte(view.Tail), []byte(view.Value), []byte(view.Tail), []byte(view.Value)); halt {
+				slot := ""
+				if view.Key != "" {
+					slot = "ws:field:" + view.Key
+				}
+				if halt, policy := r.decideClientCrossMessageTextViewsSlot(ctx, log, slot, []byte(view.Tail), []byte(view.Value), []byte(view.Tail), []byte(view.Value)); halt {
 					blocked = policy
 					return
 				}
@@ -3556,6 +3632,7 @@ func (r *wsRelay) clientToUpstream(ctx context.Context, cancel context.CancelFun
 				return
 			}
 			fieldTail.Advance(frame, false)
+			tailLost = tailLost || fieldTail.TailLost() != nil
 		}
 
 		if ctx.Err() != nil {

@@ -29,6 +29,7 @@ type responsePreFilter struct {
 	chainLiterals   []string
 	windowAnchors   []string
 	deltaWidths     map[*regexp.Regexp]responseDeltaWidth
+	allNegativeKeys map[responseNegativeKey]struct{}
 
 	// alwaysRun holds indices of patterns with no extractable keyword gate.
 	// A separate negative proof can still exclude these patterns.
@@ -38,17 +39,22 @@ type responsePreFilter struct {
 // A view is owned by one sequential response scan and keyed by exact input
 // bytes in its memo. It shares the gate's derived text across pattern groups.
 type responsePreFilterView struct {
-	index          *responsePairIndex
-	outboundMatch  func(*compiledPattern, string) []ResponseMatch
-	outboundErr    func() error
-	delta          *responseDeltaView
-	folded         string
-	literals       responseLiteralMemo
-	ready          bool
-	positions      *matchingView
-	buffers        *responseMatchingBuffers
-	maxWindowRun   int
-	windowRunReady bool
+	index             *responsePairIndex
+	outboundMatch     func(*compiledPattern, string) []ResponseMatch
+	outboundErr       func() error
+	delta             *responseDeltaView
+	folded            string
+	literals          responseLiteralMemo
+	inheritedLiterals responseLiteralMemo
+	literalPos        map[responseLiteralKey]int
+	asciiChecked      bool
+	ascii             bool
+	ready             bool
+	positions         *matchingView
+	buffers           *responseMatchingBuffers
+	minBytes          int
+	maxWindowRun      int
+	windowRunReady    bool
 }
 
 // newResponsePreFilter builds a pre-filter from response patterns.
@@ -106,6 +112,12 @@ func newResponsePreFilter(patterns []*compiledPattern) *responsePreFilter {
 		if pf.gates[i] == nil {
 			pf.alwaysRun = append(pf.alwaysRun, i)
 		}
+		if key, eligible := responseNegativePatternKey(p); eligible {
+			if pf.allNegativeKeys == nil {
+				pf.allNegativeKeys = make(map[responseNegativeKey]struct{}, len(patterns))
+			}
+			pf.allNegativeKeys[key] = struct{}{}
+		}
 	}
 
 	return pf
@@ -156,14 +168,13 @@ func (pf *responsePreFilter) patternsToCheckWithMemo(content string, cached *res
 			pairs = cached.prepareLegacy(content)
 			gateReady = true
 		}
-		folded, literals := cached.folded, cached.literals
-		if gate != nil && !gate.matchesWithPairs(content, folded, "", literals, &pairs) {
+		if gate != nil && !gate.matchesWithPairs(content, cached.folded, "", cached.literals, &pairs) {
 			continue
 		}
 		if len(content) >= responseMemoMinBytes && len(content) <= responseMemoMaxBytes && i < len(pf.prefixes) && pf.prefixes[i] != nil {
 			if forward == nil {
-				forward = newResponseFoldView(content, folded)
-				forward.literals = literals
+				forward = newResponseFoldView(content, pairs.ensureFolded())
+				forward.literals = cached.ensureMutableLiterals()
 			}
 			if pf.prefixes[i].provesEmpty(forward) {
 				continue
@@ -171,8 +182,8 @@ func (pf *responsePreFilter) patternsToCheckWithMemo(content string, cached *res
 		}
 		if len(content) >= responseMemoMinBytes && len(content) <= responseMemoMaxBytes && i < len(pf.companionProofs) && len(pf.companionProofs[i]) == 3 {
 			if forward == nil {
-				forward = newResponseFoldView(content, folded)
-				forward.literals = literals
+				forward = newResponseFoldView(content, pairs.ensureFolded())
+				forward.literals = cached.ensureMutableLiterals()
 			}
 			allEmpty := true
 			for _, proof := range pf.companionProofs[i] {
@@ -191,6 +202,7 @@ func (pf *responsePreFilter) patternsToCheckWithMemo(content string, cached *res
 			if view == nil {
 				// Folding is per rune and maps invalid bytes to U+FFFD, so the
 				// reversed fold equals the fold of the reversed text.
+				folded := pairs.ensureFolded()
 				view = newResponseFoldView(reverseResponseText(content), reverseResponseText(folded))
 			}
 			if pf.proofs[i].provesEmpty(view) {
@@ -204,34 +216,65 @@ func (pf *responsePreFilter) patternsToCheckWithMemo(content string, cached *res
 
 type responsePairIndex struct{ raw, fold bytePairFilter }
 
+func (view *responsePreFilterView) ensureMutableLiterals() responseLiteralMemo {
+	if view == nil {
+		return nil
+	}
+	if view.literals != nil {
+		return view.literals
+	}
+	if view.inheritedLiterals != nil {
+		cloned := make(responseLiteralMemo, len(view.inheritedLiterals))
+		for k, v := range view.inheritedLiterals {
+			cloned[k] = v
+		}
+		view.literals = cloned
+		view.inheritedLiterals = nil
+		return view.literals
+	}
+	return nil
+}
+
+func (view *responsePreFilterView) recordLiteralResult(key responseLiteralKey, val bool) {
+	if view == nil {
+		return
+	}
+	if view.literals == nil && view.inheritedLiterals != nil {
+		if prev, ok := view.inheritedLiterals[key]; ok && prev == val {
+			return
+		}
+		view.ensureMutableLiterals()
+	}
+	if view.literals != nil && len(view.literals) < responseMemoMaxEntries {
+		view.literals[key] = val
+	}
+}
+
 func (view *responsePreFilterView) prepareLegacy(content string) responseGatePairs {
-	if !view.ready {
-		view.folded = responseSimpleFold(content)
-		view.ready = true
+	minBytes := view.minBytes
+	if minBytes <= 0 {
+		minBytes = responseMemoMinBytes
 	}
-	if view.literals == nil && len(content) >= responseMemoMinBytes && len(content) <= responseMemoMaxBytes {
-		view.literals = make(responseLiteralMemo)
+	pairs := responseGatePairs{
+		delta:   newResponseLiteralDelta(view.delta, content),
+		view:    view,
+		content: content,
 	}
-	// Only the byte sets belong to the view. Positions, search counts,
-	// density decisions and distance scratch are local to this pass.
-	var pairs responseGatePairs
+	if view.literals == nil && len(content) >= minBytes && len(content) <= responseMemoMaxBytes {
+		hint := 0
+		if view.delta != nil {
+			hint = len(view.delta.literals)
+		}
+		view.literals = make(responseLiteralMemo, hint)
+	}
 	if positions := view.positions; positions != nil && positions.isASCII() {
 		pairs.positions = positions
 	}
-	// A missing pair rules out a literal without a substring search.
-	// Only build the index after repeated queries pass the pair filter.
-	if pairs.positions == nil || pairs.positions.hits == nil {
-		if view.index != nil {
-			pairs.raw, pairs.fold = view.index.raw, view.index.fold
-		} else {
-			pairs.raw.add(content)
-			pairs.fold.add(view.folded)
-			if view.literals != nil {
-				view.index = &responsePairIndex{raw: pairs.raw, fold: pairs.fold}
-			}
-		}
-		pairs.pairsReady = true
-		pairs.densePairs = pairs.positions != nil && responseGatePairsDense(&pairs.fold)
+	// Defer folding and full-text byte-pair indexing when a literal delta is
+	// available; gates proved absent on the preceding view are decided from
+	// tiny edit windows without scanning or copying the whole view.
+	if pairs.delta == nil {
+		pairs.ensureLegacy()
 	}
 	return pairs
 }

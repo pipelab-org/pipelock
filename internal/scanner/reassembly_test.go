@@ -52,7 +52,7 @@ func reassemblyTestPlan(t testing.TB) *reassemblyPlan {
 
 func reassemblyTerminal(p *reassemblyPlan, text string, budget *assembledBudget) reassemblyResult {
 	result := assembledLayer(p, text, budget, 0)
-	if p.assembled.nestedHex && !budget.incomplete && assembledOuterAdmits(p, text, 0) {
+	if p.assembled.nestedHex && !budget.incomplete && assembledOuterAdmits(p, text) {
 		more := assembledNestedHexAdmitted(p, text, budget)
 		assembledMerge(&result, more)
 	}

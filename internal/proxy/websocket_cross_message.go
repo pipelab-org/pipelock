@@ -15,12 +15,27 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/config"
 	"github.com/luckyPipewrench/pipelock/internal/decide"
 	"github.com/luckyPipewrench/pipelock/internal/extract"
+	"github.com/luckyPipewrench/pipelock/internal/normalize"
 	"github.com/luckyPipewrench/pipelock/internal/receipt"
 	"github.com/luckyPipewrench/pipelock/internal/scanner"
 	plwsutil "github.com/luckyPipewrench/pipelock/internal/wsutil"
 )
 
 const crossMessageIncompleteReason = "cross-message inspection incomplete: message exceeds JSON field limits (websocket_proxy.cross_message_field_limit)"
+
+const crossMessageTailBudgetReason = "cross-message inspection incomplete: connection tail budget exceeded"
+
+const wsDirectionTailBudgetBytes = normalize.StreamTailConnectionMaxBytes / 2
+
+func (r *wsRelay) crossMessageTailBudget() *normalize.StreamTailBudget {
+	r.tailBudgetOnce.Do(func() { r.tailBudget = normalize.NewStreamTailBudget(wsDirectionTailBudgetBytes) })
+	return r.tailBudget
+}
+
+func (r *wsRelay) clientCrossMessageTailBudget() *normalize.StreamTailBudget {
+	r.clientTailBudgetOnce.Do(func() { r.clientTailBudget = normalize.NewStreamTailBudget(wsDirectionTailBudgetBytes) })
+	return r.clientTailBudget
+}
 
 // crossMessageFieldLimit is the per-connection, per-direction JSON field
 // budget for cross-message joining.
@@ -36,12 +51,21 @@ func (r *wsRelay) crossMessageFieldLimit() int {
 // messages is inspected joined: a raw tail for any text and per-field tails
 // for JSON messages, whose envelope otherwise sits between the halves.
 type upstreamCrossMessage struct {
-	tail   []byte
-	fields *extract.FieldTails
+	tail         []byte
+	fields       *extract.FieldTails
+	extended     normalize.StreamTail
+	ready        bool
+	lost         bool
+	reportedLoss bool
+	scan         [4]scanner.RollingResponse
+	fieldScan    *scanner.RollingResponseMap
 }
 
 func newUpstreamCrossMessage(fieldLimit int) *upstreamCrossMessage {
-	return &upstreamCrossMessage{fields: extract.NewFieldTailsWithLimit("", fieldLimit)}
+	return &upstreamCrossMessage{
+		fields:    extract.NewFieldTailsWithLimit("", fieldLimit),
+		fieldScan: scanner.NewRollingResponseMap(2*(extract.FieldTailMaxPaths+4), scanner.DefaultRollingResponseMapMaxBytes),
+	}
 }
 
 // enforce scans msg against the retained upstream content. It returns true
@@ -50,19 +74,66 @@ func (c *upstreamCrossMessage) enforce(ctx context.Context, r *wsRelay, log *aud
 	if !r.scanText || !r.scanner.ResponseScanningEnabled() {
 		return false
 	}
+	if !c.ready {
+		budget := r.crossMessageTailBudget()
+		c.extended = normalize.NewStreamTail(budget)
+		c.fields.UseBudget(budget)
+		c.ready = true
+	}
+	if c.lost || c.fields.TailLost() != nil {
+		// The session can escalate after the first warning. Deduplicate
+		// only the log entry, and check the live action on every loss.
+		if r.upstreamCrossMessageAction() != config.ActionWarn {
+			r.closeCrossMessageIncomplete(log, audit.DirectionServerToClient, crossMessageTailBudgetReason)
+			return true
+		}
+		if !c.reportedLoss {
+			c.reportedLoss = true
+			r.upstreamIncomplete = true
+			log.LogWSScan(audit.WSScanEvent{
+				Target: r.targetURL, Direction: audit.DirectionServerToClient, ClientIP: r.clientIP, RequestID: r.requestID,
+				Agent: r.agent, AgentAuth: string(r.actorAuth), Action: config.ActionWarn, MatchCount: 1,
+				PatternNames: []string{"cross_message_inspection_incomplete"},
+			})
+		}
+	}
 	frame := c.fields.ParseFrame(msg)
 	var views [][2]string
+	var rolling []*scanner.RollingResponse
+	var fieldKeys []string
 	if len(c.tail) > 0 {
 		// Applications may concatenate messages directly or separate words.
 		// Inspect both interpretations without changing delivered bytes.
 		for _, separator := range []string{"", " "} {
+			idx := len(views)
 			views = append(views, [2]string{string(c.tail) + separator, string(msg)})
+			fieldKeys = append(fieldKeys, "")
+			if idx < len(c.scan) {
+				rolling = append(rolling, &c.scan[idx])
+			} else {
+				rolling = append(rolling, nil)
+			}
+			if extended := c.extended.String(); len(extended) > crossMsgOverlap {
+				idx = len(views)
+				views = append(views, [2]string{extended + separator, string(msg)})
+				fieldKeys = append(fieldKeys, "")
+				if idx < len(c.scan) {
+					rolling = append(rolling, &c.scan[idx])
+				} else {
+					rolling = append(rolling, nil)
+				}
+			}
 		}
+	}
+	if c.fieldScan == nil {
+		c.fieldScan = scanner.NewRollingResponseMap(2*(extract.FieldTailMaxPaths+4), scanner.DefaultRollingResponseMapMaxBytes)
 	}
 	for _, view := range c.fields.Views(frame) {
 		views = append(views, [2]string{view.Tail, view.Value})
+		rolling = append(rolling, nil)
+		fieldKeys = append(fieldKeys, view.Key)
 	}
-	blocked, reported := r.enforceUpstreamCrossMessageViews(ctx, log, views)
+	blocked, reported := r.enforceUpstreamCrossMessageViewsWithRolling(ctx, log, views, rolling, c.fieldScan, fieldKeys)
 	if blocked {
 		return true
 	}
@@ -77,8 +148,15 @@ func (c *upstreamCrossMessage) enforce(ctx context.Context, r *wsRelay, log *aud
 	// not reported again by the next message.
 	if reported {
 		c.tail = nil
+		c.extended.Reset()
+		c.lost = false
+		c.reportedLoss = false
+		c.fieldScan.Reset()
 	} else {
 		c.tail = updateWSCrossMessageTail(c.tail, msg)
+		if c.extended.Retain(string(msg), "", crossMsgOverlap) != nil {
+			c.lost = true
+		}
 	}
 	c.fields.Advance(frame, reported)
 	return false
@@ -102,11 +180,24 @@ func (r *wsRelay) enforceUpstreamCrossMessage(ctx context.Context, log *audit.Lo
 // enforceUpstreamCrossMessageViews reports each pattern once for the message,
 // even when multiple joins find it. Parts already matched alone are excluded.
 func (r *wsRelay) enforceUpstreamCrossMessageViews(ctx context.Context, log *audit.Logger, views [][2]string) (blocked, reported bool) {
+	return r.enforceUpstreamCrossMessageViewsWithRolling(ctx, log, views, nil, nil, nil)
+}
+
+func (r *wsRelay) enforceUpstreamCrossMessageViewsWithRolling(ctx context.Context, log *audit.Logger, views [][2]string, rolling []*scanner.RollingResponse, fieldScan *scanner.RollingResponseMap, fieldKeys []string) (blocked, reported bool) {
 	var matches []scanner.ResponseMatch
 	var names []string
 	reportedPatterns := make(map[string]struct{})
-	for _, view := range views {
-		joined := r.scanner.ScanResponseWithSuppress(ctx, view[0]+view[1], r.targetURL, r.cfg.Suppress)
+	var work scanner.ResponseEvent
+	for i, view := range views {
+		var joined scanner.ResponseScanResult
+		switch {
+		case fieldScan != nil && i < len(fieldKeys) && fieldKeys[i] != "":
+			joined = fieldScan.ScanEvent(ctx, r.scanner, fieldKeys[i], view[0]+view[1], r.targetURL, r.cfg.Suppress, &work)
+		case i < len(rolling) && rolling[i] != nil:
+			joined = rolling[i].ScanEvent(ctx, r.scanner, view[0]+view[1], r.targetURL, r.cfg.Suppress, &work)
+		default:
+			joined = r.scanner.ScanResponseWithSuppress(ctx, view[0]+view[1], r.targetURL, r.cfg.Suppress)
+		}
 		if ctx.Err() != nil {
 			return false, false
 		}
@@ -175,14 +266,18 @@ func (r *wsRelay) closeUpstreamCrossMessage(log *audit.Logger, reason, upstreamR
 // blockCrossMessageIncomplete closes the relay when a JSON message is too
 // large to join with the field content retained from earlier messages.
 func (r *wsRelay) blockCrossMessageIncomplete(log *audit.Logger, direction string) {
+	r.closeCrossMessageIncomplete(log, direction, crossMessageIncompleteReason)
+}
+
+func (r *wsRelay) closeCrossMessageIncomplete(log *audit.Logger, direction, reason string) {
 	log.LogWSBlocked(audit.WSBlockedEvent{
 		Target: r.targetURL, Direction: direction, Scanner: "ws_protocol",
-		Reason: crossMessageIncompleteReason, ClientIP: r.clientIP, RequestID: r.requestID,
+		Reason: reason, ClientIP: r.clientIP, RequestID: r.requestID,
 		Agent: r.agent, AgentAuth: string(r.actorAuth),
 	})
 	r.proxy.metrics.RecordWSScanHit("ws_protocol")
 	_ = r.emitReceipt(wsFrameEffectBoundary(direction), receipt.EmitOpts{
-		ActionID: receipt.NewActionID(), Verdict: config.ActionBlock, Layer: "ws_protocol", Pattern: crossMessageIncompleteReason,
+		ActionID: receipt.NewActionID(), Verdict: config.ActionBlock, Layer: "ws_protocol", Pattern: reason,
 		Transport: TransportWS, Method: "WS", Target: r.targetURL, RequestID: r.requestID, Agent: r.agent,
 	})
 	plwsutil.WriteCloseFrame(r.clientConn, ws.StatusPolicyViolation,
