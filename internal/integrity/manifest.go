@@ -25,8 +25,24 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/signing"
 )
 
-// ManifestVersion is the current manifest schema version.
+// ManifestVersion is the schema version of a manifest without symlink entries.
 const ManifestVersion = 1
+
+// ManifestVersionSymlinks is the schema version of a manifest that records
+// symlink entries. Older readers refuse it, so an older check cannot accept a
+// file where a link was recorded and an older update cannot rewrite the
+// baseline without its link records.
+const ManifestVersionSymlinks = 2
+
+// requiredVersion returns the lowest schema version that can carry m's entries.
+func (m *Manifest) requiredVersion() int {
+	for _, e := range m.Files {
+		if e.isSymlink() {
+			return ManifestVersionSymlinks
+		}
+	}
+	return ManifestVersion
+}
 
 const maxManifestBytes = 32 << 20
 
@@ -117,11 +133,14 @@ func parseManifest(data []byte) (*Manifest, error) {
 		return nil, fmt.Errorf("parsing manifest: %w", err)
 	}
 
-	if m.Version != ManifestVersion {
-		return nil, fmt.Errorf("unsupported manifest version %d (expected %d)", m.Version, ManifestVersion)
+	if m.Version != ManifestVersion && m.Version != ManifestVersionSymlinks {
+		return nil, fmt.Errorf("unsupported manifest version %d (expected %d or %d)", m.Version, ManifestVersion, ManifestVersionSymlinks)
 	}
 	if m.Files == nil {
 		return nil, fmt.Errorf("parsing manifest: missing or null 'files' field")
+	}
+	if m.Version < m.requiredVersion() {
+		return nil, fmt.Errorf("parsing manifest: version %d cannot carry symlink entries", m.Version)
 	}
 
 	return &m, nil
@@ -130,6 +149,9 @@ func parseManifest(data []byte) (*Manifest, error) {
 // Save atomically writes the manifest to disk with restrictive permissions.
 // It writes to a temporary file and renames to prevent corruption on crash.
 func (m *Manifest) Save(path string) error {
+	if v := m.requiredVersion(); m.Version < v {
+		m.Version = v
+	}
 	data, err := json.MarshalIndent(m, "", "  ")
 	if err != nil {
 		return fmt.Errorf("marshaling manifest: %w", err)

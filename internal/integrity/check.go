@@ -103,6 +103,7 @@ func Generate(dir string, excludes []string) (*Manifest, error) {
 		return nil, fmt.Errorf("walking directory: %w", err)
 	}
 
+	m.Version = m.requiredVersion()
 	return m, nil
 }
 
