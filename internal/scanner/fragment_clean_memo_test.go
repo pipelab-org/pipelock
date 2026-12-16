@@ -263,7 +263,12 @@ func testFragmentObservation(t *testing.T, action string) {
 		t.Run(mode, func(t *testing.T) {
 			fb := NewFragmentBuffer(65536, 10, 300)
 			t.Cleanup(fb.Close)
-			for i, piece := range [][]byte{[]byte("SAMPLE_"), []byte("JOINED")} {
+			pieces := [][]byte{[]byte("SAMPLE_"), []byte("JOINED")}
+			if action == config.ActionWarn {
+				// Each check scans the retained stream, even on a plain append.
+				pieces = append(pieces, []byte("plain"))
+			}
+			for i, piece := range pieces {
 				var result FragmentAppendResult
 				var matches []DLPMatch
 				switch mode {
@@ -282,12 +287,34 @@ func testFragmentObservation(t *testing.T, action string) {
 				case "path":
 					result, matches = fb.AppendAndScanPathSegmentsOwned(t.Context(), owner, stream, [][]byte{piece}, sc)
 				}
-				warn := action == config.ActionWarn && i == 1
+				warn := action == config.ActionWarn && i >= 1
 				block := action == config.ActionBlock && i == 1
-				if result.Refused() || result.Informational != warn || result.JoinedFinding != block || (len(matches) > 0) != block {
+				if result.Refused() || result.Informational != warn || result.JoinedFinding || result.Incomplete || (len(matches) > 0) != block {
 					t.Fatalf("piece %d result=%+v enforcement matches=%d", i, result, len(matches))
 				}
 			}
 		})
+	}
+}
+
+func TestFragmentAttributionObservation(t *testing.T) {
+	cfg := config.Defaults()
+	cfg.Internal = nil
+	cfg.DLP.ScanEnv = false
+	sc := MustNew(cfg)
+	t.Cleanup(sc.Close)
+	chunks := []fragment{{data: []byte("sample")}, {data: []byte("text")}}
+	for _, interrupted := range []bool{false, true} {
+		ctx, cancel := context.WithCancel(t.Context())
+		if interrupted {
+			cancel()
+		}
+		var observed FragmentAppendResult
+		joined := TextDLPResult{Matches: []TextDLPMatch{{PatternName: "sample"}}}
+		scanFragmentViewPrepared(ctx, sc, chunks, fragmentScanView{result: &observed}, "sampletext", &joined, false)
+		cancel()
+		if observed.Incomplete != interrupted || observed.JoinedFinding != interrupted {
+			t.Fatalf("interrupted=%v result=%+v", interrupted, observed)
+		}
 	}
 }

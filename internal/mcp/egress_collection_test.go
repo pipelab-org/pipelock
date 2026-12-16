@@ -6,6 +6,7 @@ package mcp
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -281,5 +282,30 @@ func TestMCPEgressPartialInput(t *testing.T) {
 				t.Fatalf("partial observation = %v", got)
 			}
 		})
+	}
+}
+
+func TestMCPEgressSplitLimit(t *testing.T) {
+	sc := auditTestScanner(t, func(cfg *config.Config) {
+		cfg.DLP.Patterns = []config.DLPPattern{{Name: "sample", Regex: "MCP_SAMPLE_TEXT", Severity: config.SeverityMedium, Action: config.ActionWarn}}
+	})
+	args := map[string]string{}
+	for i := 0; i <= maxPairwiseSplitFields; i++ {
+		args[fmt.Sprintf("field%d", i)] = "plain"
+	}
+	for _, tc := range []struct {
+		value string
+		want  metrics.EgressResult
+	}{{"plain", metrics.EgressUnverified}, {"MCP_SAMPLE_TEXT", metrics.EgressFindingIncomplete}} {
+		args["sample"] = tc.value
+		data, err := json.Marshal(args)
+		if err != nil {
+			t.Fatal(err)
+		}
+		msg := fmt.Appendf(nil, `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"example","arguments":%s}}`, data)
+		v := ScanRequest(t.Context(), msg, sc, config.ActionBlock, config.ActionBlock)
+		if v.Action != config.ActionBlock || len(v.Matches) != 1 || v.Matches[0].PatternName != uninspectableSplitSecretFieldsReason || mcpInputObservation(v, true) != tc.want {
+			t.Fatalf("action=%s matches=%d observation=%v want=%v", v.Action, len(v.Matches), mcpInputObservation(v, true), tc.want)
+		}
 	}
 }

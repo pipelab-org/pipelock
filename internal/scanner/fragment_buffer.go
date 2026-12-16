@@ -145,8 +145,9 @@ type FragmentAppendResult struct {
 	// Informational reports a joined scan observation without adding a
 	// warning to the matches used for enforcement.
 	Informational bool
-	// JoinedFinding retains a detection before attribution to individual
-	// fragments. Only an interrupted check needs this fallback.
+	// Incomplete records interruption at the scan boundary. JoinedFinding
+	// preserves a detection only if attribution could not finish.
+	Incomplete    bool
 	JoinedFinding bool
 }
 
@@ -1125,10 +1126,16 @@ func scanFragmentViewPrepared(ctx context.Context, sc *Scanner, fragments []frag
 		result = scan(text, false)
 	}
 	if view.result != nil {
+		view.result.Incomplete = view.result.Incomplete || result.Incomplete
 		view.result.Informational = view.result.Informational || len(result.InformationalMatches) > 0
 		for _, m := range result.Matches {
 			if !m.IsInspectionLimit() && !m.IsInformational() {
-				view.result.JoinedFinding = true
+				defer func() {
+					if result.Incomplete || ctx.Err() != nil {
+						view.result.JoinedFinding = true
+						view.result.Incomplete = true
+					}
+				}()
 				break
 			}
 		}
@@ -1879,6 +1886,9 @@ func (fb *FragmentBuffer) scanBatchObserved(ctx context.Context, sc *Scanner, fr
 	view := fragmentScanView{memo: &fb.cleanMemo, stream: stream, result: result}
 	for _, group := range fragmentContinuityGroups(fragments) {
 		matches = append(matches, view.scanContinuity(ctx, sc, group)...)
+		if result != nil && ctx.Err() != nil {
+			result.Incomplete = true
+		}
 	}
 	return matches
 }

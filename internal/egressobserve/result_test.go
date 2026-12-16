@@ -118,9 +118,11 @@ func TestFragmentsAdmission(t *testing.T) {
 func TestFragmentsAttribution(t *testing.T) {
 	joined := scanner.FragmentAppendResult{JoinedFinding: true}
 	streams := [][]scanner.DLPMatch{nil}
-	if got := Fragments(joined, streams, 1, true); got != metrics.EgressFindingIncomplete {
+	joined.Incomplete = true
+	if got := Fragments(joined, streams, 1, false); got != metrics.EgressFindingIncomplete {
 		t.Fatalf("lost finding on interruption: %v", got)
 	}
+	joined.Incomplete = false
 	if got := Fragments(joined, streams, 1, false); got != metrics.EgressClean {
 		t.Fatalf("completed attribution ignored: %v", got)
 	}

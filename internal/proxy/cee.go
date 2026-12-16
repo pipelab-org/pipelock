@@ -981,7 +981,7 @@ func ceeAdmit(ctx context.Context, opts ceeAdmitOptions) ceeResult {
 			batchCheck = m.BeginEgressCheck()
 		}
 		appendResult, bodyMatches := fb.AppendAndScanOwnedBatch(ctx, identity, bodyAppends, sc)
-		batchCheck.Finish(egressobserve.Fragments(appendResult, bodyMatches, len(bodyAppends), ctx.Err() != nil || sc == nil))
+		batchCheck.Finish(egressobserve.Fragments(appendResult, bodyMatches, len(bodyAppends), sc == nil))
 		if appendResult.Refused() {
 			return *ceeFragmentEvaluate(ctx, appendResult, nil, sctx)
 		}
@@ -1069,7 +1069,7 @@ func ceeFragmentScanInGroup(ctx context.Context, bufferKey, group string, data [
 	budget := sctx.Identity.Stream(strings.TrimPrefix(group, sctx.SessionKey))
 	fragmentCheck := sctx.Metrics.BeginEgressCheck()
 	appendResult, matches := fb.AppendAndScanOwnedInGroup(ctx, sctx.Identity, budget, stream, data, sctx.Scanner)
-	fragmentCheck.Finish(egressobserve.Fragments(appendResult, [][]scanner.DLPMatch{matches}, 1, ctx.Err() != nil || sctx.Scanner == nil))
+	fragmentCheck.Finish(egressobserve.Fragments(appendResult, [][]scanner.DLPMatch{matches}, 1, sctx.Scanner == nil))
 	return ceeFragmentEvaluate(ctx, appendResult, matches, sctx)
 }
 
@@ -1086,7 +1086,7 @@ func ceeFragmentScanSegments(ctx context.Context, bufferKey string, payload *cee
 	stream := sctx.Identity.Stream(strings.TrimPrefix(bufferKey, sctx.SessionKey))
 	fragmentCheck := sctx.Metrics.BeginEgressCheck()
 	appendResult, matches := fb.AppendAndScanPathSegmentsOwned(ctx, sctx.Identity, stream, payload.segments, sctx.Scanner)
-	fragmentCheck.Finish(egressobserve.Fragments(appendResult, [][]scanner.DLPMatch{matches}, 1, ctx.Err() != nil || sctx.Scanner == nil))
+	fragmentCheck.Finish(egressobserve.Fragments(appendResult, [][]scanner.DLPMatch{matches}, 1, sctx.Scanner == nil))
 	return ceeFragmentEvaluate(ctx, appendResult, matches, sctx)
 }
 

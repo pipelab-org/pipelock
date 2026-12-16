@@ -595,7 +595,7 @@ func TestInputTextDLPCancellationIsScanError(t *testing.T) {
 	}
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
-	got := scanSplitSecret(ctx, []byte(`{"a":"ordinary","b":"response"}`), "ordinary response", sc, scanner.TextDLPResult{Clean: true})
+	got, _ := scanSplitSecret(ctx, []byte(`{"a":"ordinary","b":"response"}`), "ordinary response", sc, scanner.TextDLPResult{Clean: true})
 	if got.Clean || got.Err() == nil || len(got.Matches) != 0 {
 		t.Fatalf("split-secret wrapper lost scan failure: %+v", got)
 	}

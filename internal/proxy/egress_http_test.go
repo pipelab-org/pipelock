@@ -14,6 +14,7 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/audit"
 	"github.com/luckyPipewrench/pipelock/internal/config"
 	"github.com/luckyPipewrench/pipelock/internal/metrics"
+	"github.com/luckyPipewrench/pipelock/internal/redact"
 	"github.com/luckyPipewrench/pipelock/internal/scanner"
 )
 
@@ -147,5 +148,19 @@ func TestEgressHTTPBodyPolicyScope(t *testing.T) {
 	}
 	if got := egressBodyResult(BodyScanResult{}); got != metrics.EgressUnverified {
 		t.Errorf("unexplained result = %v", got)
+	}
+}
+
+func TestEgressHTTPPreRedactionCancellation(t *testing.T) {
+	sc := scanner.MustNew(testScannerConfig())
+	t.Cleanup(sc.Close)
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	_, result := scanRequestBody(ctx, BodyScanRequest{
+		Body: strings.NewReader("{}"), ContentType: contentTypeJSON, MaxBytes: 256,
+		Scanner: sc, RedactMatcher: redact.NewDefaultMatcher(),
+	})
+	if !result.Clean || egressBodyResult(result) != metrics.EgressUnverified {
+		t.Fatalf("clean=%v observation=%v", result.Clean, egressBodyResult(result))
 	}
 }
