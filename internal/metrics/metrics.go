@@ -53,6 +53,7 @@ type Metrics struct {
 
 	// DLP / address protection / file sentry (dlp.go).
 	egress                      egressObservations
+	collection                  egressCollection
 	bodyDLPHits                 *prometheus.CounterVec
 	bodyEntropyHits             *prometheus.CounterVec
 	bodyInjectionHits           *prometheus.CounterVec
@@ -247,6 +248,7 @@ func New() *Metrics {
 	m := &Metrics{
 		registry:                    reg,
 		startTime:                   time.Now(),
+		collection:                  egressCollection{start: time.Now()},
 		topBlockedDomains:           make(map[string]int64),
 		topScannerHits:              make(map[string]int64),
 		topAnomalyTypes:             make(map[string]int64),

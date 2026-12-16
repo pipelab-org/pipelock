@@ -25,6 +25,7 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/capture"
 	"github.com/luckyPipewrench/pipelock/internal/config"
 	"github.com/luckyPipewrench/pipelock/internal/decide"
+	"github.com/luckyPipewrench/pipelock/internal/egressobserve"
 	"github.com/luckyPipewrench/pipelock/internal/envelope"
 	"github.com/luckyPipewrench/pipelock/internal/extract"
 	"github.com/luckyPipewrench/pipelock/internal/identitykey"
@@ -915,6 +916,7 @@ func ceeAdmit(ctx context.Context, opts ceeAdmitOptions) ceeResult {
 	// reassembly is disabled or unavailable would forward an uninspected
 	// request: a fail-open in the one direction this stream exists to close.
 	if pathPayload != nil && pathPayload.depthExceeded {
+		m.BeginEgressCheck().Finish(metrics.EgressUnverified)
 		m.RecordCrossRequestPathDepthExceeded()
 		detail := fmt.Sprintf("URL path exceeds CEE depth cap (%d segments); request cannot be safely inspected",
 			scanner.MaxPathPositions)
@@ -974,7 +976,12 @@ func ceeAdmit(ctx context.Context, opts ceeAdmitOptions) ceeResult {
 			}
 			bodyAppends = append(bodyAppends, appendItem)
 		}
+		var batchCheck metrics.EgressCheck
+		if len(bodyAppends) > 0 {
+			batchCheck = m.BeginEgressCheck()
+		}
 		appendResult, bodyMatches := fb.AppendAndScanOwnedBatch(ctx, identity, bodyAppends, sc)
+		batchCheck.Finish(egressobserve.Fragments(appendResult, bodyMatches, len(bodyAppends), ctx.Err() != nil || sc == nil))
 		if appendResult != (scanner.FragmentAppendResult{}) {
 			return *ceeFragmentEvaluate(ctx, appendResult, nil, sctx)
 		}
@@ -1060,7 +1067,9 @@ func ceeFragmentScanInGroup(ctx context.Context, bufferKey, group string, data [
 	}
 	stream := sctx.Identity.Stream(strings.TrimPrefix(bufferKey, sctx.SessionKey))
 	budget := sctx.Identity.Stream(strings.TrimPrefix(group, sctx.SessionKey))
+	fragmentCheck := sctx.Metrics.BeginEgressCheck()
 	appendResult, matches := fb.AppendAndScanOwnedInGroup(ctx, sctx.Identity, budget, stream, data, sctx.Scanner)
+	fragmentCheck.Finish(egressobserve.Fragments(appendResult, [][]scanner.DLPMatch{matches}, 1, ctx.Err() != nil || sctx.Scanner == nil))
 	return ceeFragmentEvaluate(ctx, appendResult, matches, sctx)
 }
 
@@ -1075,7 +1084,9 @@ func ceeFragmentScanSegments(ctx context.Context, bufferKey string, payload *cee
 	// Over-depth paths are denied earlier in ceeAdmit, before the
 	// fragment-reassembly gate, so they never reach this point.
 	stream := sctx.Identity.Stream(strings.TrimPrefix(bufferKey, sctx.SessionKey))
+	fragmentCheck := sctx.Metrics.BeginEgressCheck()
 	appendResult, matches := fb.AppendAndScanPathSegmentsOwned(ctx, sctx.Identity, stream, payload.segments, sctx.Scanner)
+	fragmentCheck.Finish(egressobserve.Fragments(appendResult, [][]scanner.DLPMatch{matches}, 1, ctx.Err() != nil || sctx.Scanner == nil))
 	return ceeFragmentEvaluate(ctx, appendResult, matches, sctx)
 }
 

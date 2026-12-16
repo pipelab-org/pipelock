@@ -488,6 +488,51 @@ A single request can trigger several counters. Within one body and redaction cla
 
 `coverage` stays `unavailable` because process counters can't verify collection across a time window. A zero count doesn't rule out activity. Older versions may omit the whole object.
 
+### Reading local check results
+
+In `/stats`, read `egress_collection.status` before interpreting a zero. The
+scope is `local_checks` on this process. One request can start several checks.
+A check contributes at most one finding, even if it reports several matches.
+A finding can include an allowed exemption. It does not imply a block.
+
+| Status | Meaning |
+|---|---|
+| `checked_no_findings` | At least one check started. All checks in this scope finished without a finding. |
+| `findings` | All checks in scope finished and at least one reported a finding. |
+| `unverified` | No checks started, a result is missing, an inspection was incomplete, or collection crossed a transition. Keep any reported findings. |
+
+The outer object covers the run since the collector started. After the first
+minute, `previous_minute` shows the most recently closed minute using the same
+fields. Windows start at collector startup and include the start time but
+exclude the end time. Times are UTC. Restarting starts a new run.
+
+For example, a completed check and an outstanding check give this snapshot:
+
+```json
+{
+  "scope": "local_checks",
+  "start": "2026-01-01T00:00:00Z",
+  "end": "2026-01-01T00:00:15Z",
+  "checks_started": 2,
+  "checks_finished": 1,
+  "findings": 0,
+  "incomplete": 0,
+  "interrupted": false,
+  "status": "unverified"
+}
+```
+
+`incomplete` counts returned results that could not confirm a full inspection.
+A configuration handoff marks the affected interval and run as interrupted.
+A result outstanding at minute close leaves that minute unverified and marks
+the run interrupted. A late finding still counts toward the run. A later
+minute can report its own results independently.
+
+This local summary describes checks registered with the collector. It cannot
+establish that every required site ran, that a receipt was saved, or that
+bytes reached a destination. Use `secret_egress.coverage` for the separate
+coverage claim. An absent report on an older process means unverified.
+
 ### OTLP export
 
 The `emit.otlp` configuration sends audit events as **OTLP log records** to

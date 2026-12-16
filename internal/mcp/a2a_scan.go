@@ -41,6 +41,10 @@ var ErrCardBaselineCapacity = errors.New("agent card baseline capacity exhausted
 
 // A2AScanResult describes the outcome of scanning A2A protocol traffic.
 type A2AScanResult struct {
+	// URLFindings retains blocked URLs only. Preserve reduced observations
+	// for permitted URLs without changing the verdict or retaining metadata.
+	allowedURLFinding    bool
+	dlpIncomplete        bool
 	Clean                bool
 	Action               string
 	Reason               string
@@ -188,6 +192,7 @@ func scanA2ABody(ctx context.Context, body []byte, sc *scanner.Scanner, cfg *con
 		switch class {
 		case FieldURL:
 			urlResult := sc.Scan(ctx, value)
+			result.observeAllowedURL(urlResult)
 			if !urlResult.Allowed {
 				result.Clean = false
 				result.URLFindings = append(result.URLFindings, urlResult)
@@ -208,6 +213,7 @@ func scanA2ABody(ctx context.Context, body []byte, sc *scanner.Scanner, cfg *con
 			}
 			// DLP scanning
 			dlpResult := sc.ScanTextForDLP(ctx, value)
+			result.dlpIncomplete = result.dlpIncomplete || dlpResult.Incomplete
 			if len(dlpResult.Findings()) > 0 {
 				result.Clean = false
 				result.DLPFindings = append(result.DLPFindings, dlpResult.Findings()...)
@@ -281,7 +287,9 @@ func scanA2ABody(ctx context.Context, body []byte, sc *scanner.Scanner, cfg *con
 		// Non-card credentials split across adjacent text parts are contiguous
 		// only in these views. Pass 2 owns card classification from the original
 		// document; a text join must not erase its scalar boundaries.
-		if dlpResult := sc.ScanTextForDLPWithTypedCardView(ctx, view, ""); len(dlpResult.Findings()) > 0 {
+		dlpResult := sc.ScanTextForDLPWithTypedCardView(ctx, view, "")
+		result.dlpIncomplete = result.dlpIncomplete || dlpResult.Incomplete
+		if len(dlpResult.Findings()) > 0 {
 			result.Clean = false
 			result.DLPFindings = appendUniqueA2ADLPFindings(result.DLPFindings, dlpResult.Findings())
 			findingAction := defaultFindingAction
@@ -337,6 +345,7 @@ func scanA2ABody(ctx context.Context, body []byte, sc *scanner.Scanner, cfg *con
 		if len(texts) > 0 {
 			joined := strings.Join(texts, "\n")
 			dlpResult := sc.ScanTextForDLPWithTypedCardView(ctx, joined, extract.JoinCardAtoms(extracted.Atoms, " "))
+			result.dlpIncomplete = result.dlpIncomplete || dlpResult.Incomplete
 			keyMatches, _ := a2aKeyCardMatches(ctx, sc, extracted.Atoms, nil)
 			dlpResult.Matches = append(dlpResult.Matches, keyMatches...)
 			if dlpResult.Incomplete {
@@ -644,6 +653,7 @@ func ScanA2AHeaders(ctx context.Context, headers http.Header, sc *scanner.Scanne
 			continue
 		}
 		urlResult := sc.Scan(ctx, uri)
+		result.observeAllowedURL(urlResult)
 		if !urlResult.Allowed {
 			result.Clean = false
 			result.URLFindings = append(result.URLFindings, urlResult)

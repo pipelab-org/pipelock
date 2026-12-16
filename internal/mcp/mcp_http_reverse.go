@@ -1202,7 +1202,7 @@ func RunHTTPListenerProxy(
 			return true
 		}
 		blockedByForwardedHeaderDLP := func() bool {
-			headerResult := scanMCPListenerHeadersForTarget(r.Context(), r.Header, reqScanner, opts.requestBodyCfg(), upstreamURL)
+			headerResult := scanMCPListenerHeadersForTarget(withEgressMetrics(r.Context(), opts.Metrics), r.Header, reqScanner, opts.requestBodyCfg(), upstreamURL)
 			if headerResult == nil {
 				return false
 			}
@@ -1231,7 +1231,9 @@ func RunHTTPListenerProxy(
 			if reqA2ACfg == nil || !reqA2ACfg.Enabled {
 				return false
 			}
+			headerCheck := BeginA2AHeaderCheck(opts.Metrics, r.Header)
 			headerResult := ScanA2AHeaders(r.Context(), r.Header, reqScanner, reqA2ACfg)
+			headerCheck.Finish(headerResult.EgressObservation())
 			if headerResult.Clean {
 				return false
 			}
@@ -2003,7 +2005,7 @@ func RunHTTPListenerProxy(
 		// Scan configured sensitive listener headers for DLP patterns. The
 		// body scanner doesn't see HTTP headers, so an agent could leak
 		// credentials via MCP listener headers without triggering DLP.
-		if headerResult := scanMCPListenerHeadersForTarget(r.Context(), r.Header, reqScanner, opts.requestBodyCfg(), upstreamURL); headerResult != nil {
+		if headerResult := scanMCPListenerHeadersForTarget(withEgressMetrics(r.Context(), opts.Metrics), r.Header, reqScanner, opts.requestBodyCfg(), upstreamURL); headerResult != nil {
 			reason, pattern := listenerHeaderBlockClassification(headerResult)
 			_, _ = fmt.Fprintf(safeLogW, "pipelock: %s in %s header: %s\n", reason, headerResult.header, pattern)
 			denialAudit = mcpListenerHeaderBlockAudit(headerResult)
@@ -2032,7 +2034,9 @@ func RunHTTPListenerProxy(
 		// SSRF-scanned. A2A-Version is informational and passes through
 		// without scanning.
 		if reqA2ACfg != nil && reqA2ACfg.Enabled {
+			headerCheck := BeginA2AHeaderCheck(opts.Metrics, r.Header)
 			headerResult := ScanA2AHeaders(r.Context(), r.Header, reqScanner, reqA2ACfg)
+			headerCheck.Finish(headerResult.EgressObservation())
 			if !headerResult.Clean {
 				denialAudit = mcpA2AHeaderDenialAudit(headerResult)
 				_, _ = fmt.Fprintf(safeLogW, "pipelock: a2a header blocked: %s\n", headerResult.Reason)

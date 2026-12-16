@@ -14,6 +14,7 @@ import (
 
 	"github.com/luckyPipewrench/pipelock/internal/addressprotect"
 	"github.com/luckyPipewrench/pipelock/internal/config"
+	"github.com/luckyPipewrench/pipelock/internal/egressobserve"
 	"github.com/luckyPipewrench/pipelock/internal/extract"
 	"github.com/luckyPipewrench/pipelock/internal/jsonnumber"
 	"github.com/luckyPipewrench/pipelock/internal/mcp/jsonrpc"
@@ -287,11 +288,17 @@ func scanMCPResourceURI(ctx context.Context, method string, params json.RawMessa
 	// rate-limit slot. The resolved view below records the actual request.
 	lower := strings.ToLower(uri)
 	if view != uri && (strings.HasPrefix(lower, "http://") || strings.HasPrefix(lower, "https://")) {
-		if result := sc.ScanPreflight(ctx, uri); !result.Allowed {
+		preflightCheck := egressMetrics(ctx).BeginEgressCheck()
+		result := sc.ScanPreflight(ctx, uri)
+		preflightCheck.Finish(egressobserve.URL(result))
+		if !result.Allowed {
 			return []scanner.Result{result}
 		}
 	}
-	if result := sc.Scan(ctx, view); !result.Allowed {
+	resourceCheck := egressMetrics(ctx).BeginEgressCheck()
+	result := sc.Scan(ctx, view)
+	resourceCheck.Finish(egressobserve.URL(result))
+	if !result.Allowed {
 		return []scanner.Result{result}
 	}
 	return nil

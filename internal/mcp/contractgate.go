@@ -17,6 +17,7 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/config"
 	"github.com/luckyPipewrench/pipelock/internal/contract"
 	contractruntime "github.com/luckyPipewrench/pipelock/internal/contract/runtime"
+	"github.com/luckyPipewrench/pipelock/internal/egressobserve"
 	"github.com/luckyPipewrench/pipelock/internal/mcp/policy"
 	"github.com/luckyPipewrench/pipelock/internal/receipt"
 	"github.com/luckyPipewrench/pipelock/internal/scanner"
@@ -86,7 +87,9 @@ func evaluateMCPUpstreamGateForMethod(ctx context.Context, upstreamURL, method s
 
 	sc := opts.scanner()
 	if sc != nil {
+		upstreamCheck := opts.Metrics.BeginEgressCheck()
 		scanResult = sc.Scan(ctx, gateURL)
+		upstreamCheck.Finish(egressobserve.URL(scanResult))
 		scannerMatched = !scanResult.Allowed
 		if scannerMatched {
 			scannerVerdict = config.ActionBlock

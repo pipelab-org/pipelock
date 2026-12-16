@@ -44,6 +44,7 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/decide"
 	"github.com/luckyPipewrench/pipelock/internal/dialfallback"
 	"github.com/luckyPipewrench/pipelock/internal/edition"
+	"github.com/luckyPipewrench/pipelock/internal/egressobserve"
 	"github.com/luckyPipewrench/pipelock/internal/envelope"
 	"github.com/luckyPipewrench/pipelock/internal/health"
 	"github.com/luckyPipewrench/pipelock/internal/hitl"
@@ -1167,6 +1168,7 @@ func New(cfg *config.Config, logger *audit.Logger, sc *scanner.Scanner, m *metri
 			// request calls Scan and atomically consumes its own slot. Fetch
 			// redirects dispatch here and keep consuming in this callback.
 			var result scanner.Result
+			urlCheck := p.metrics.BeginEgressCheck()
 			if redirectTransport == TransportForward {
 				// This hop is only a proposed Location. The client must
 				// submit it separately and obtain its own allow receipt.
@@ -1176,6 +1178,7 @@ func New(cfg *config.Config, logger *audit.Logger, sc *scanner.Scanner, m *metri
 			} else {
 				result = currentScanner.Scan(redirectScanCtx, redirectURL)
 			}
+			urlCheck.Finish(egressobserve.URL(result))
 			// Fetch follows its own redirects, so the response that produced this
 			// hop is first-hand proof of what the source issued. A delegated
 			// source route lets that exact Location past the entropy heuristic
@@ -1183,7 +1186,10 @@ func New(cfg *config.Config, logger *audit.Logger, sc *scanner.Scanner, m *metri
 			issuedRelief := false
 			if redirectTransport != TransportForward && entropyFinding(result) {
 				if allowCtx, used, ok := p.fetchIssuedRedirectContext(redirectScanCtx, currentCfg, req); ok {
-					if rescanned := currentScanner.Scan(allowCtx, redirectURL); used.Load() {
+					rescanCheck := p.metrics.BeginEgressCheck()
+					rescanned := currentScanner.Scan(allowCtx, redirectURL)
+					rescanCheck.Finish(egressobserve.URL(rescanned))
+					if used.Load() {
 						result, issuedRelief = rescanned, true
 					}
 				}
@@ -1234,7 +1240,11 @@ func New(cfg *config.Config, logger *audit.Logger, sc *scanner.Scanner, m *metri
 			// net/http copies custom headers to redirected requests. Recheck
 			// destination-bound credentials against this hop before dispatch.
 			if currentCfg.RequestBodyScanning.Enabled && currentCfg.RequestBodyScanning.ScanHeaders {
-				if headerResult := scanRequestHeadersForTarget(context.WithValue(req.Context(), headerDLPMethodKey{}, req.Method), req.Header, currentCfg, currentScanner, redirectURL); headerResult != nil {
+				var headerObservation httpEgressObservation
+				headerCheck := p.metrics.BeginEgressCheck()
+				headerResult := scanRequestHeadersForTarget(context.WithValue(headerObservation.withContext(req.Context()), headerDLPMethodKey{}, req.Method), req.Header, currentCfg, currentScanner, redirectURL)
+				headerCheck.Finish(headerObservation.header(headerResult))
+				if headerResult != nil {
 					action, hardBlock := headerDLPDecision(headerResult, currentCfg)
 					if hardBlock || (action == config.ActionBlock && currentCfg.EnforceEnabled()) {
 						redirectReason := headerResult.withAudienceExplanation("redirect headers are not allowed at destination")
@@ -2838,6 +2848,8 @@ func (p *Proxy) Reload(cfg *config.Config, sc *scanner.Scanner) bool {
 		}
 		receiptStage.v2.ResumeAt(seq, prev)
 	}
+	// A local observation window spanning policy generations is unverified.
+	defer p.metrics.BeginEgressTransition()()
 	// Apply only after receipt emission and chain hand-off succeed. Preparation
 	// completed validation and I/O before either receipt was written.
 	if applyBaseline != nil {
@@ -5906,7 +5918,9 @@ func (p *Proxy) handleFetch(w http.ResponseWriter, r *http.Request) {
 	})
 	scanCtx = scanner.WithOAuthAuthorizationMethod(scanCtx, http.MethodGet)
 	r = r.WithContext(scanCtx)
+	urlCheck := p.metrics.BeginEgressCheck()
 	result := sc.Scan(scanCtx, targetURL)
+	urlCheck.Finish(egressobserve.URL(result))
 	p.metrics.RecordURLDecisions(TransportFetch, result.Decisions)
 	if err := p.recordCredentialAudienceAllows(cfg, actx, result.CredentialAudienceAllows, TransportFetch, http.MethodGet, targetURL, requestID, agent, withReceiptCredentialContext(selectedReceiptShard, r.Context())); err != nil {
 		if refuseReceiptCapacity(w, err) {
