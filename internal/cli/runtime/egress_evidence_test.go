@@ -388,3 +388,37 @@ func TestServerEgressEvidenceReportFailure(t *testing.T) {
 		t.Fatal("report publication failed silently")
 	}
 }
+
+func TestServerEgressEvidenceHealthFaultLatchesUnverified(t *testing.T) {
+	cfg := config.Defaults()
+	cfg.ReverseProxy.Enabled = true
+	cfg.ReverseProxy.Upstream = "https://api.vendor.example"
+	cfg.FlightRecorder.Enabled = true
+	cfg.FlightRecorder.Dir = t.TempDir()
+	enabled := true
+	cfg.FlightRecorder.EvidenceHealth.Enabled = &enabled
+	cfg.ApplyDefaults()
+	sc := scanner.MustNew(cfg)
+	defer sc.Close()
+	_, key, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m, err := newEgressEvidenceManager(cfg, key, sc, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	healthy := false
+	m.healthCheckFn = func() bool { return healthy }
+	m.ObserveInterval(time.Now().UTC().Add(time.Millisecond))
+	// Subsequent recovery must not erase the latched unhealthy interval.
+	healthy = true
+	m.ObserveInterval(time.Now().UTC().Add(2 * time.Millisecond))
+	if err := m.Close(false); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	got, ok := m.LastClosedReport()
+	if !ok || got.Status != "unverified" {
+		t.Fatalf("transient health fault report = (%+v, %v), want unverified", got, ok)
+	}
+}

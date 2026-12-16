@@ -35,7 +35,7 @@ const (
 	egressEvidenceSubdir     = "egress-evidence"
 	egressEvidenceReportFile = "last-report.json"
 	egressEvidenceSession    = "egress"
-	egressWriteTimeout       = 5 * time.Second
+	egressWriteTimeout       = 30 * time.Second
 	egressMaxDecisions       = 10000
 	egressMinHealthInterval  = 100 * time.Millisecond
 )
@@ -61,6 +61,7 @@ type egressEvidenceManager struct {
 	privKey               ed25519.PrivateKey
 	pubKey                ed25519.PublicKey
 	reg                   *egressevidence.Registry
+	upstreamURL           *url.URL
 	destinationID         string
 	fileMode              os.FileMode
 	redact                bool
@@ -99,6 +100,10 @@ func newEgressEvidenceManager(
 	if !ok || len(pub) != ed25519.PublicKeySize {
 		return nil, errors.New("egress evidence: invalid signing public key")
 	}
+	upstreamURL, err := url.Parse(strings.TrimSpace(cfg.ReverseProxy.Upstream))
+	if err != nil || upstreamURL.Hostname() == "" {
+		return nil, errors.New("egress evidence: invalid reverse_proxy.upstream")
+	}
 	reg, err := proxy.ReverseProxyEgressRegistry()
 	if err != nil {
 		return nil, fmt.Errorf("egress evidence registry: %w", err)
@@ -123,6 +128,7 @@ func newEgressEvidenceManager(
 		privKey:               append(ed25519.PrivateKey(nil), recPrivKey...),
 		pubKey:                append(ed25519.PublicKey(nil), pub...),
 		reg:                   reg,
+		upstreamURL:           upstreamURL,
 		destinationID:         reverseDestinationScopeID(cfg.ReverseProxy.Upstream),
 		fileMode:              cfg.FlightRecorder.FileMode,
 		redact:                cfg.FlightRecorder.Redact,
@@ -178,7 +184,7 @@ func (m *egressEvidenceManager) openGenerationLocked(cfg *config.Config, sc *sca
 		PublicKey:    m.pubKey,
 		Timeout:      egressWriteTimeout,
 		MaxDecisions: egressMaxDecisions,
-		Authorize:    proxy.AuthorizeReverseEgressDecision(m.reg, cfg),
+		Authorize:    proxy.AuthorizeReverseEgressDecision(m.reg, cfg, sc, m.upstreamURL),
 	}, scope, cfg.FlightRecorder.RequireReceipts)
 	if err != nil {
 		_ = rec.Close()
@@ -245,6 +251,9 @@ func (m *egressEvidenceManager) observeWindowLocked(end time.Time, failReason eg
 		return
 	}
 	healthy := m.probeHealthyLocked()
+	if !healthy {
+		m.active.Interrupt()
+	}
 	scope := m.active.Scope()
 	for _, site := range m.reg.All() {
 		seg := egressevidence.CoverageSegment{
@@ -266,7 +275,7 @@ func (m *egressEvidenceManager) probeHealthyLocked() bool {
 	if m.active == nil || m.activeRec == nil {
 		return false
 	}
-	if m.active.HealthError() != nil {
+	if m.active.HealthError() != nil || m.activeRec.DurabilityFailed() {
 		return false
 	}
 	if info, err := os.Stat(m.recDir); err != nil || !info.IsDir() {
@@ -285,8 +294,18 @@ func (m *egressEvidenceManager) defaultHealthCheck() bool {
 	if m.metrics.RecorderFaultObserved() {
 		return false
 	}
-	if ev, ok := m.metrics.EvidenceHealthStatsSnapshot(); ok && !ev.LocalRecorderOperational {
-		return false
+	if ev, ok := m.metrics.EvidenceHealthStatsSnapshot(); ok {
+		if !ev.LocalRecorderOperational ||
+			!ev.DurabilityInvariantOK ||
+			ev.TornTailPresent ||
+			ev.SequenceGaps.Resume > 0 ||
+			ev.SequenceGaps.SelfAudit > 0 ||
+			ev.FsyncErrors.Gated > 0 ||
+			ev.FsyncErrors.Ungated > 0 ||
+			ev.DurabilityBlocks > 0 ||
+			ev.SelfAudit.State == metrics.EvidenceSelfAuditFailed {
+			return false
+		}
 	}
 	return true
 }

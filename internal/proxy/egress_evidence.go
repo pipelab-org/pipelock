@@ -83,14 +83,28 @@ func ReverseProxyEgressRegistry() (*egressevidence.Registry, error) {
 }
 
 // AuthorizeReverseEgressDecision builds the WriterConfig.Authorize callback
-// bound to one immutable reverse-proxy configuration snapshot.
-func AuthorizeReverseEgressDecision(reg *egressevidence.Registry, cfg *config.Config) func(egressevidence.Decision) bool {
+// bound to one immutable reverse-proxy configuration, scanner, and upstream
+// snapshot. It resolves persistence policy, destination privacy, and named
+// credential-audience permits against that exact snapshot before signing.
+func AuthorizeReverseEgressDecision(
+	reg *egressevidence.Registry,
+	cfg *config.Config,
+	sc *scanner.Scanner,
+	upstream *url.URL,
+) func(egressevidence.Decision) bool {
+	if reg == nil || cfg == nil || sc == nil || upstream == nil {
+		return func(egressevidence.Decision) bool { return false }
+	}
 	wantPersistence := egressevidence.PersistenceBestEffort
-	if cfg != nil && cfg.FlightRecorder.RequireReceipts {
+	if cfg.FlightRecorder.RequireReceipts {
 		wantPersistence = egressevidence.PersistenceRequired
 	}
+	wantDestRef, wantDestRedaction := reverseEgressDestination(context.Background(), sc, upstream)
+	allowRedact := reverseRedactionAllowed(cfg)
+	builtinPermits, operatorPermits, authOnlyRefs := reverseAudiencePermitSets(cfg, upstream.Hostname())
+
 	return func(d egressevidence.Decision) bool {
-		if reg == nil || d.ValidateAt(reg) != nil {
+		if d.ValidateAt(reg) != nil {
 			return false
 		}
 		if d.Transport != egressevidence.TransportReverse || d.DestinationKind != egressevidence.DestinationNetwork {
@@ -99,18 +113,96 @@ func AuthorizeReverseEgressDecision(reg *egressevidence.Registry, cfg *config.Co
 		if d.PersistencePolicy != wantPersistence {
 			return false
 		}
+		if !reverseDestinationMatches(d.DestinationRef, d.DestinationRedaction, wantDestRef, wantDestRedaction) {
+			return false
+		}
 		switch d.FindingDisposition {
 		case egressevidence.FindingAuthorize:
-			return d.Authorization.Kind == egressevidence.AuthorizationPermit &&
-				(d.Authorization.Origin == egressevidence.PolicyOriginBuiltin || d.Authorization.Origin == egressevidence.PolicyOriginOperator)
-		case egressevidence.FindingExempt:
-			return d.Authorization.Kind == egressevidence.AuthorizationExemption
-		case egressevidence.FindingBlock, egressevidence.FindingRedact, egressevidence.FindingObserve:
-			return d.Authorization.Kind == egressevidence.AuthorizationNone
+			if d.Authorization.Kind != egressevidence.AuthorizationPermit || d.PlannedByteForm != egressevidence.ByteFormOriginal {
+				return false
+			}
+			if _, authOnly := authOnlyRefs[d.Authorization.Ref]; authOnly && d.SiteID != SiteReverseHeader {
+				return false
+			}
+			switch d.Authorization.Origin {
+			case egressevidence.PolicyOriginBuiltin:
+				_, ok := builtinPermits[d.Authorization.Ref]
+				return ok
+			case egressevidence.PolicyOriginOperator:
+				_, ok := operatorPermits[d.Authorization.Ref]
+				return ok
+			default:
+				return false
+			}
+		case egressevidence.FindingBlock:
+			return d.Authorization.Kind == egressevidence.AuthorizationNone && d.PlannedByteForm == egressevidence.ByteFormNone
+		case egressevidence.FindingRedact:
+			return allowRedact && d.Authorization.Kind == egressevidence.AuthorizationNone && d.PlannedByteForm == egressevidence.ByteFormTransformed
+		case egressevidence.FindingObserve:
+			return d.Authorization.Kind == egressevidence.AuthorizationNone && d.PlannedByteForm == egressevidence.ByteFormOriginal
 		default:
 			return false
 		}
 	}
+}
+
+func reverseDestinationMatches(gotRef string, gotRedaction *egressevidence.DestinationRedaction, wantRef string, wantRedaction *egressevidence.DestinationRedaction) bool {
+	if gotRef != wantRef {
+		return false
+	}
+	if wantRedaction == nil {
+		return gotRedaction == nil
+	}
+	return gotRedaction != nil && *gotRedaction == *wantRedaction
+}
+
+func reverseRedactionAllowed(cfg *config.Config) bool {
+	if cfg == nil {
+		return false
+	}
+	if cfg.Redaction.Enabled || cfg.RequestBodyScanning.Action == config.ActionRedact {
+		return true
+	}
+	for _, action := range cfg.RequestBodyScanning.PatternActions {
+		if action == config.ActionRedact {
+			return true
+		}
+	}
+	return false
+}
+
+func reverseAudiencePermitSets(cfg *config.Config, upstreamHost string) (builtinRefs, operatorRefs, authOnlyRefs map[string]struct{}) {
+	builtinRefs = make(map[string]struct{})
+	operatorRefs = make(map[string]struct{})
+	authOnlyRefs = make(map[string]struct{})
+	host := strings.ToLower(strings.TrimSpace(upstreamHost))
+	if cfg == nil || host == "" {
+		return builtinRefs, operatorRefs, authOnlyRefs
+	}
+	for _, pat := range cfg.DLP.Patterns {
+		ref := egressRuleID("audience." + pat.Name)
+		if pat.CredentialAudienceAuthorizationOnly {
+			authOnlyRefs[ref] = struct{}{}
+		}
+		if destination.MatchesDomainList(host, config.BuiltInCredentialAudienceHosts(pat.Name)) {
+			builtinRefs[ref] = struct{}{}
+			continue
+		}
+		declared := config.AppendDeclaredCredentialAudienceHosts(
+			pat.Name, pat.CredentialAudienceHosts,
+			cfg.DLP.GitHubEnterpriseHosts, cfg.DLP.GitLabHosts,
+		)
+		gitHosts := config.AppendDeclaredCredentialAudienceHosts(
+			pat.Name, pat.CredentialAudienceGitHosts,
+			cfg.DLP.GitHubEnterpriseHosts, cfg.DLP.GitLabHosts,
+		)
+		if destination.MatchesDomainList(host, declared) ||
+			destination.MatchesDomainList(host, gitHosts) ||
+			destination.MatchesDomainList(host, pat.CredentialAudienceRegistryHosts) {
+			operatorRefs[ref] = struct{}{}
+		}
+	}
+	return builtinRefs, operatorRefs, authOnlyRefs
 }
 
 // SetEgressEvidenceRun attaches the atomic pointer to the active signed

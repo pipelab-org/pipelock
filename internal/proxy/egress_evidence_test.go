@@ -26,6 +26,7 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/contract/proxydecision"
 	"github.com/luckyPipewrench/pipelock/internal/egressevidence"
 	"github.com/luckyPipewrench/pipelock/internal/metrics"
+	"github.com/luckyPipewrench/pipelock/internal/receiptcontent"
 	"github.com/luckyPipewrench/pipelock/internal/recorder"
 	"github.com/luckyPipewrench/pipelock/internal/scanner"
 )
@@ -86,17 +87,18 @@ func newTestReverseEgressSetup(t *testing.T, action string, requireReceipts bool
 		t.Fatal(err)
 	}
 	run, err := egresswriter.NewRun(egresswriter.WriterConfig{
-		Registry:     reg,
-		Recorder:     rec,
-		Session:      "egress",
-		Principal:    "local",
-		Actor:        "pipelock",
-		PolicyHash:   cfg.CanonicalPolicyHash(),
-		Signer:       proxydecision.NewKeyedSigner(priv),
-		PublicKey:    pub,
-		Timeout:      5 * time.Second,
+		Registry:   reg,
+		Recorder:   rec,
+		Session:    "egress",
+		Principal:  "local",
+		Actor:      "pipelock",
+		PolicyHash: cfg.CanonicalPolicyHash(),
+		Signer:     proxydecision.NewKeyedSigner(priv),
+		PublicKey:  pub,
+		// Allow for full scanner-backed receipt reconstruction under race instrumentation.
+		Timeout:      time.Minute,
 		MaxDecisions: 100,
-		Authorize:    AuthorizeReverseEgressDecision(reg, cfg),
+		Authorize:    AuthorizeReverseEgressDecision(reg, cfg, sc, upstreamURL),
 	}, egressevidence.HealthScope{
 		Generation:    1,
 		AgentID:       "local",
@@ -277,8 +279,65 @@ func TestReverseProxyEgressEvidencePrivateDestination(t *testing.T) {
 }
 
 func TestReverseProxyEgressEvidenceAudience(t *testing.T) {
-	rp, run, _ := newTestReverseEgressSetup(t, config.ActionBlock, false)
-	rp.upstream.Scheme, rp.upstream.Host = "https", "api.vendor.example"
+	cfg := config.Defaults()
+	cfg.Internal = nil
+	cfg.DLP.ScanEnv = false
+	cfg.RequestBodyScanning.Enabled = true
+	cfg.RequestBodyScanning.Action = config.ActionBlock
+	cfg.RequestBodyScanning.ScanHeaders = true
+	cfg.RequestBodyScanning.HeaderMode = config.HeaderModeAll
+	cfg.FlightRecorder.Enabled = true
+	cfg.ApplyDefaults()
+	cfg.DLP.Patterns = append(cfg.DLP.Patterns, audienceReceiptTestPattern("api.vendor.example"))
+	sc := scanner.MustNew(cfg)
+	t.Cleanup(sc.Close)
+
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec, err := recorder.NewWithScanner(recorder.Config{Enabled: true, Dir: t.TempDir(), Redact: true, SignCheckpoints: true}, sc, priv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = rec.Close() })
+	reg, err := ReverseProxyEgressRegistry()
+	if err != nil {
+		t.Fatal(err)
+	}
+	upstreamURL, err := url.Parse("https://api.vendor.example")
+	if err != nil {
+		t.Fatal(err)
+	}
+	run, err := egresswriter.NewRun(egresswriter.WriterConfig{
+		Registry:     reg,
+		Recorder:     rec,
+		Session:      "egress",
+		Principal:    "local",
+		Actor:        "pipelock",
+		PolicyHash:   cfg.CanonicalPolicyHash(),
+		Signer:       proxydecision.NewKeyedSigner(priv),
+		PublicKey:    pub,
+		Timeout:      time.Minute,
+		MaxDecisions: 100,
+		Authorize:    AuthorizeReverseEgressDecision(reg, cfg, sc, upstreamURL),
+	}, egressevidence.HealthScope{
+		Generation:    1,
+		AgentID:       "local",
+		SessionID:     ReverseProxyEgressScope,
+		DestinationID: "rp:audience",
+	}, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var cfgPtr atomic.Pointer[config.Config]
+	cfgPtr.Store(cfg)
+	var scPtr atomic.Pointer[scanner.Scanner]
+	scPtr.Store(sc)
+	var runPtr atomic.Pointer[egresswriter.Run]
+	runPtr.Store(run)
+	rp := NewReverseProxy(upstreamURL, &cfgPtr, &scPtr, audit.NewNop(), metrics.New(), nil, nil, nil)
+	rp.SetEgressEvidenceRun(&runPtr)
 	rp.proxy.Transport = roundTripperFunc(func(r *http.Request) (*http.Response, error) {
 		httptrace.ContextClientTrace(r.Context()).WroteRequest(httptrace.WroteRequestInfo{})
 		return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: io.NopCloser(strings.NewReader("{}")), Request: r}, nil
@@ -292,6 +351,104 @@ func TestReverseProxyEgressEvidenceAudience(t *testing.T) {
 	observeAllReverseSites(t, run, start, end)
 	if got := run.Report(); w.Code != http.StatusOK || got.Status != "findings" || got.Observed.Paired != 2 {
 		t.Fatalf("status %d, expected header and body permits, got %+v", w.Code, got)
+	}
+}
+
+func TestAuthorizeReverseEgressDecisionPolicyResolution(t *testing.T) {
+	cfg := config.Defaults()
+	cfg.Internal = nil
+	cfg.DLP.ScanEnv = false
+	cfg.FlightRecorder.Enabled = true
+	cfg.FlightRecorder.RequireReceipts = true
+	cfg.ApplyDefaults()
+	pat := audienceReceiptTestPattern("api.vendor.example")
+	pat.CredentialAudienceAuthorizationOnly = true
+	cfg.DLP.Patterns = append(cfg.DLP.Patterns, pat)
+	sc := scanner.MustNew(cfg)
+	t.Cleanup(sc.Close)
+
+	reg, err := ReverseProxyEgressRegistry()
+	if err != nil {
+		t.Fatal(err)
+	}
+	upstreamURL, err := url.Parse("https://api.vendor.example")
+	if err != nil {
+		t.Fatal(err)
+	}
+	authorize := AuthorizeReverseEgressDecision(reg, cfg, sc, upstreamURL)
+
+	base := func(siteID egressevidence.SiteID) egressevidence.Decision {
+		site, _ := reg.Lookup(siteID)
+		d := egressevidence.Decision{
+			Version:            egressevidence.ContractVersion,
+			ActionID:           receiptcontent.NewGeneratedID().String(),
+			DecisionID:         receiptcontent.NewGeneratedID().String(),
+			SiteID:             site.ID,
+			Plane:              site.Plane,
+			Transport:          site.Transport,
+			Location:           site.Location,
+			View:               site.View,
+			Boundary:           site.Boundary,
+			Phase:              egressevidence.PhaseIntent,
+			DestinationKind:    egressevidence.DestinationNetwork,
+			DestinationRef:     "api.vendor.example",
+			PatternClass:       egressevidence.PatternConfigured,
+			RuleID:             "dlp.test",
+			FindingDisposition: egressevidence.FindingAuthorize,
+			PlannedByteForm:    egressevidence.ByteFormOriginal,
+			PersistencePolicy:  egressevidence.PersistenceRequired,
+			Authorization: egressevidence.Authorization{
+				Kind:   egressevidence.AuthorizationPermit,
+				Ref:    egressRuleID("audience." + pat.Name),
+				Origin: egressevidence.PolicyOriginOperator,
+			},
+		}
+		if err := d.ValidateAt(reg); err != nil {
+			t.Fatalf("base decision invalid: %v", err)
+		}
+		return d
+	}
+
+	// Authorized operator permit on header passes.
+	if !authorize(base(SiteReverseHeader)) {
+		t.Fatal("expected authorized header operator permit to pass")
+	}
+	// AuthorizationOnly permit on body must be rejected.
+	if authorize(base(SiteReverseBodyOriginal)) {
+		t.Fatal("expected AuthorizationOnly permit on body site to be rejected")
+	}
+	// Unknown permit ref must be rejected.
+	badRef := base(SiteReverseHeader)
+	badRef.Authorization.Ref = "audience.unconfigured_rule"
+	if authorize(badRef) {
+		t.Fatal("expected unconfigured permit ref to be rejected")
+	}
+	// Wrong origin (claiming builtin for operator-only host) must be rejected.
+	badOrigin := base(SiteReverseHeader)
+	badOrigin.Authorization.Origin = egressevidence.PolicyOriginBuiltin
+	if authorize(badOrigin) {
+		t.Fatal("expected mismatched builtin origin to be rejected")
+	}
+	// Mismatched destination host must be rejected.
+	badDest := base(SiteReverseHeader)
+	badDest.DestinationRef = "other.vendor.example"
+	if authorize(badDest) {
+		t.Fatal("expected mismatched destination ref to be rejected")
+	}
+	// FindingExempt is unsupported on reverse proxy and must be rejected.
+	exempt := base(SiteReverseHeader)
+	exempt.FindingDisposition = egressevidence.FindingExempt
+	exempt.Authorization = egressevidence.Authorization{Kind: egressevidence.AuthorizationExemption, Ref: "exempt.test", Origin: egressevidence.PolicyOriginOperator}
+	if authorize(exempt) {
+		t.Fatal("expected FindingExempt to be rejected")
+	}
+	// FindingRedact must be rejected when redaction is disabled in config.
+	redactDec := base(SiteReverseBodyPostTransform)
+	redactDec.FindingDisposition = egressevidence.FindingRedact
+	redactDec.PlannedByteForm = egressevidence.ByteFormTransformed
+	redactDec.Authorization = egressevidence.Authorization{Kind: egressevidence.AuthorizationNone}
+	if authorize(redactDec) {
+		t.Fatal("expected FindingRedact without configured redaction to be rejected")
 	}
 }
 
