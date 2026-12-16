@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/luckyPipewrench/pipelock/internal/egressevidence"
@@ -353,4 +354,24 @@ func TestRunReadbackRefusesV3(t *testing.T) {
 	if r.Report().Status != "unverified" {
 		t.Fatal("treated v3 stream as empty decision history")
 	}
+}
+
+func TestRunAdmissionKeepsWriteBudget(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		r, d := sampleRun(t, true)
+		r.writer.cfg.Timeout = time.Second
+		r.appendSlot <- struct{}{}
+		r.writer.cfg.Recorder.SetSyncForTest(func(*os.File) error {
+			<-time.After(100 * time.Millisecond)
+			return nil
+		})
+		done := make(chan error, 1)
+		go func() { _, err := r.Before(t.Context(), d); done <- err }()
+		synctest.Wait()
+		<-time.After(950 * time.Millisecond)
+		<-r.appendSlot
+		if err := <-done; err != nil || r.writer.HealthError() != nil {
+			t.Fatalf("queued confirmation: %v, health: %v", err, r.writer.HealthError())
+		}
+	})
 }

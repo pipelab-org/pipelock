@@ -112,23 +112,28 @@ func (r *Run) Before(ctx context.Context, d egressevidence.Decision) (*Pending, 
 	return &Pending{run: r, intent: copyDecision(d)}, nil
 }
 
-// Share one deadline across queueing and durable confirmation. Never hold
-// the run lock over storage, so Seal can still stop waiting callers.
+// Queue admission and durable confirmation each have a bounded wait.
+// The caller's deadline still caps both. Writer.Write starts its own timer
+// only after admission, so contention cannot consume its storage budget.
 func (r *Run) write(ctx context.Context, d egressevidence.Decision) error {
 	if ctx == nil {
 		return ErrWriterUnavailable
 	}
-	ctx, cancel := context.WithTimeout(ctx, r.writer.cfg.Timeout)
+	wait, cancel := context.WithTimeout(ctx, r.writer.cfg.Timeout)
 	defer cancel()
 	select {
 	case r.appendSlot <- struct{}{}:
 		defer func() { <-r.appendSlot }()
-	case <-ctx.Done():
+	case <-wait.Done():
 		return ErrWriterUnavailable
 	case <-r.sealed:
 		return ErrWriterUnavailable
 	}
-	// The slot and seal can become ready together.
+	// Admission can race both the queue timeout and sealing.
+	if expired(wait) {
+		return ErrWriterUnavailable
+	}
+	cancel()
 	select {
 	case <-r.sealed:
 		return ErrWriterUnavailable

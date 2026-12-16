@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -162,10 +163,18 @@ func TestCapture_EarlyErrorAfterRecorderConstructionClosesRecorder(t *testing.T)
 			},
 			wantErr: "emitter construction failed",
 		},
-		"session open": {
+		"closed recorder": {
 			configure: func(_ *Engine) {
 				afterRecorderConstructedForTest = func(rec *recorder.Recorder) {
 					_ = rec.Close()
+				}
+			},
+			wantErr: "recorder session: recorder is closed",
+		},
+		"session open": {
+			configure: func(_ *Engine) {
+				afterRecorderConstructedForTest = func(rec *recorder.Recorder) {
+					rec.SetSyncForTest(func(*os.File) error { return errors.New("sample sync failure") })
 				}
 			},
 			wantErr: "session_open receipt",
