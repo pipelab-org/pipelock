@@ -298,3 +298,107 @@ func TestDecisionProjectionKeepsVariableContent(t *testing.T) {
 		}
 	}
 }
+
+func TestDecisionGeneratedIDsProvenAndUnprovenRejected(t *testing.T) {
+	provenAction := receiptcontent.NewGeneratedID().String()
+	provenDecision := receiptcontent.NewGeneratedID().String()
+	provenDetail := v2Detail(t, func(m map[string]any) {
+		m["payload_kind"] = string(PayloadSecretEgressDecisionV1)
+		m["payload"] = map[string]any{"decision": map[string]any{
+			"action_id":   provenAction,
+			"decision_id": provenDecision,
+			"transport":   "reverse",
+			"rule_id":     "dlp.benignmarker",
+		}}
+	})
+	p, err := evidenceReceiptProducer.Project(provenDetail)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, a := range p.Atoms() {
+		if a.Path == "payload.decision.action_id" || a.Path == "payload.decision.decision_id" {
+			t.Fatalf("process-minted %s should be excluded as ProvenID, got atom %+v", a.Path, a)
+		}
+	}
+
+	// Unproven values (including a synthetic UUIDv7 whose tail bridges with
+	// fixed fields into a valid IBAN or a canary string) must stay projected
+	// as unredactable identity atoms and reject.
+	rec := v2Recorder(t)
+	for _, tc := range []struct {
+		name           string
+		unprovenPath   string
+		expectAtomPath bool
+		mutate         func(map[string]any)
+	}{
+		{
+			name:           "unproven canary action_id",
+			unprovenPath:   "payload.decision.action_id",
+			expectAtomPath: true,
+			mutate: func(m map[string]any) {
+				m["payload_kind"] = string(PayloadSecretEgressDecisionV1)
+				m["payload"] = map[string]any{"decision": map[string]any{
+					"action_id":   v2Canary,
+					"decision_id": provenDecision,
+					"transport":   "reverse",
+					"rule_id":     "dlp.benignmarker",
+				}}
+			},
+		},
+		{
+			name:           "unproven canary decision_id",
+			unprovenPath:   "payload.decision.decision_id",
+			expectAtomPath: true,
+			mutate: func(m map[string]any) {
+				m["payload_kind"] = string(PayloadSecretEgressDecisionV1)
+				m["payload"] = map[string]any{"decision": map[string]any{
+					"action_id":   provenAction,
+					"decision_id": v2Canary,
+					"transport":   "reverse",
+					"rule_id":     "dlp.benignmarker",
+				}}
+			},
+		},
+		{
+			name:         "unproven synthetic uuid bridging iban",
+			unprovenPath: "payload.decision.decision_id",
+			mutate: func(m map[string]any) {
+				m["payload_kind"] = string(PayloadSecretEgressDecisionV1)
+				m["payload"] = map[string]any{"decision": map[string]any{
+					"action_id":   provenAction,
+					"decision_id": "01a280cd-806d-796e-9c2d-de318647b6c7",
+					"transport":   "reverse",
+					"rule_id":     "dlp.benignmarker",
+				}}
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			raw := v2Detail(t, tc.mutate)
+			proj, projErr := evidenceReceiptProducer.Project(raw)
+			if projErr != nil {
+				t.Fatalf("Project: %v", projErr)
+			}
+			foundIdentity := false
+			for _, a := range proj.Atoms() {
+				if a.Path == tc.unprovenPath {
+					if !a.Identity {
+						t.Fatalf("unproven %s atom must have Identity=true, got %+v", tc.unprovenPath, a)
+					}
+					foundIdentity = true
+				}
+			}
+			if !foundIdentity {
+				t.Fatalf("expected unproven %s atom in projection, got %+v", tc.unprovenPath, proj.Atoms())
+			}
+			err := recordEvidence(context.Background(), rec, recorder.DefaultSessionBase, raw, false)
+			var rej *receiptcontent.RejectionError
+			if !errors.As(err, &rej) || !errors.Is(err, receiptcontent.ErrRejected) {
+				t.Fatalf("err = %v, want *receiptcontent.RejectionError", err)
+			}
+			if tc.expectAtomPath && (rej.Path != tc.unprovenPath || !rej.Identity) {
+				t.Fatalf("rejection = %+v, want Path=%q Identity=true", rej, tc.unprovenPath)
+			}
+		})
+	}
+}

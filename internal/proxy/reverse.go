@@ -27,10 +27,12 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/blockreason"
 	"github.com/luckyPipewrench/pipelock/internal/capture"
 	"github.com/luckyPipewrench/pipelock/internal/config"
+	"github.com/luckyPipewrench/pipelock/internal/contract/egresswriter"
 	"github.com/luckyPipewrench/pipelock/internal/contract/proxydecision"
 	contractruntime "github.com/luckyPipewrench/pipelock/internal/contract/runtime"
 	"github.com/luckyPipewrench/pipelock/internal/decide"
 	"github.com/luckyPipewrench/pipelock/internal/edition"
+	"github.com/luckyPipewrench/pipelock/internal/egressevidence"
 	"github.com/luckyPipewrench/pipelock/internal/egressobserve"
 	"github.com/luckyPipewrench/pipelock/internal/envelope"
 	"github.com/luckyPipewrench/pipelock/internal/httpstream"
@@ -94,6 +96,8 @@ type ReverseProxyHandler struct {
 	envelopeVerifierPtr  *atomic.Pointer[envelope.Verifier]
 	receiptEmitterPtr    *atomic.Pointer[receipt.Emitter]
 	v2EmitterPtr         *atomic.Pointer[proxydecision.Emitter]
+	egressRunPtr         *atomic.Pointer[egresswriter.Run]
+	egressRotateFn       func(*egresswriter.Run) (*egresswriter.Run, func(), error)
 	contractLoaderPtr    *atomic.Pointer[contractruntime.Loader]
 	editionPtr           *atomic.Pointer[editionSnapshot]
 	agentResolver        func(*http.Request) edition.AgentIdentity
@@ -634,6 +638,20 @@ func reverseTargetURL(upstream *url.URL, r *http.Request) string {
 	return target.String()
 }
 
+func reverseTargetCoversPathQuery(targetURL string, reqURL *url.URL) bool {
+	if reqURL == nil || reqURL.RawQuery == "" {
+		return false
+	}
+	parsed, err := url.Parse(targetURL)
+	if err != nil {
+		return false
+	}
+	if !strings.HasSuffix(parsed.EscapedPath(), reqURL.EscapedPath()) {
+		return false
+	}
+	return parsed.RawQuery == reqURL.RawQuery || strings.HasSuffix(parsed.RawQuery, "&"+reqURL.RawQuery)
+}
+
 func joinReversePaths(basePath, reqPath string) string {
 	baseSlash := strings.HasSuffix(basePath, "/")
 	reqSlash := strings.HasPrefix(reqPath, "/")
@@ -672,6 +690,8 @@ func (rp *ReverseProxyHandler) SetRedactionRuntimePtr(ptr *atomic.Pointer[redact
 }
 
 type reverseRuntimeSnapshot struct {
+	egressRun        *egresswriter.Run
+	releaseEgressRun func()
 	cfg              *config.Config
 	sc               *scanner.Scanner
 	edition          edition.Edition
@@ -688,6 +708,9 @@ func (rp *ReverseProxyHandler) snapshotRuntime() reverseRuntimeSnapshot {
 	snap := reverseRuntimeSnapshot{
 		cfg: rp.cfgPtr.Load(),
 		sc:  rp.scPtr.Load(),
+	}
+	if rp.egressRunPtr != nil {
+		snap.egressRun = rp.egressRunPtr.Load()
 	}
 	if rp.editionPtr != nil {
 		if editionSnap := rp.editionPtr.Load(); editionSnap != nil {
@@ -716,14 +739,32 @@ func (rp *ReverseProxyHandler) snapshotRuntime() reverseRuntimeSnapshot {
 // than a request can register; surfacing that as a 503 is preferable to
 // silently scanning on torn-down state.
 func (rp *ReverseProxyHandler) snapshotAndAcquire() (reverseRuntimeSnapshot, func(), bool) {
-	for range 3 {
+	for range 5 {
 		snap := rp.snapshotRuntime()
 		if snap.sc == nil {
 			return snap, func() {}, false
 		}
-		if release, ok := snap.sc.BeginUse(); ok {
-			return snap, release, true
+		releaseSc, ok := snap.sc.BeginUse()
+		if !ok {
+			continue
 		}
+		if snap.egressRun == nil {
+			return snap, releaseSc, true
+		}
+		if releaseRun, runOK := snap.egressRun.BeginUse(); runOK {
+			snap.releaseEgressRun = releaseRun
+			return snap, func() {
+				releaseRun()
+				releaseSc()
+			}, true
+		}
+		// If a replacement run has already been published, retry so the
+		// request pins the replacement instead of touching a retiring run.
+		if rp.egressRunPtr != nil && rp.egressRunPtr.Load() != snap.egressRun {
+			releaseSc()
+			continue
+		}
+		return snap, releaseSc, true
 	}
 	return rp.snapshotRuntime(), func() {}, false
 }
@@ -1100,6 +1141,11 @@ func (rp *ReverseProxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request)
 	// before we forward. The target is the full upstream URL the
 	// request will actually reach, not the path-only r.URL the proxy
 	// sees from the client.
+	egressTracker := rp.newReverseEgressTracker(r.Context(), snap)
+	r = r.WithContext(egressTracker.withContext(r.Context()))
+	defer egressTracker.close(r.Context())
+	var submitURLAllows []scanner.CredentialAudienceAllow
+	var submitURLWarns []scanner.WarnMatch
 	if cfg.ReverseProxy.Profile == config.ReverseProxyProfileSubmit {
 		urlCheck := rp.metrics.BeginEgressCheck()
 		urlResult := sc.Scan(r.Context(), targetURL)
@@ -1117,11 +1163,27 @@ func (rp *ReverseProxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request)
 				blockedErr.reason)
 			return
 		}
+		if err := egressTracker.recordAudienceAllows(r.Context(), SiteReverseURLTarget, urlResult.CredentialAudienceAllows); err != nil {
+			blockedErr := newReceiptEmissionBlockedRequest(err)
+			rp.logger.LogBlocked(newHTTPAuditContext(r.Context(), rp.logger, httpAuditEvent{Method: r.Method, TargetURL: targetURL, ClientIP: clientIP, RequestID: requestID, Agent: agent}), blockedErr.layer, blockedErr.detail)
+			rp.metrics.RecordReverseProxyRequest(r.Method, "403")
+			writeReverseProxyBlock(w, http.StatusForbidden,
+				blockInfoFor(blockreason.ReceiptEmissionFailed, blockedErr.layer).WithRequestID(requestID),
+				blockedErr.reason)
+			return
+		}
 		if !urlResult.Allowed {
 			if clientCanceledContextRefusal(r.Context(), urlResult) {
 				logRequestCanceled(rp.logger, newHTTPAuditContext(r.Context(), rp.logger, httpAuditEvent{Method: r.Method, TargetURL: targetURL, ClientIP: clientIP, RequestID: requestID, Agent: agent}), urlResult.Reason)
 				writeClientCanceled(w)
 				return
+			}
+			if urlResult.Scanner == scanner.ScannerDLP || urlResult.Scanner == scanner.ScannerCoreDLP {
+				cls := egressevidence.PatternConfigured
+				if urlResult.Scanner == scanner.ScannerCoreDLP {
+					cls = egressevidence.PatternCoreFloor
+				}
+				egressTracker.recordBlocked(r.Context(), SiteReverseURLTarget, cls, urlResult.Scanner)
 			}
 			rp.metrics.RecordReverseProxyRequest(r.Method, "403")
 			rp.metrics.RecordReverseProxyScanBlocked(scanDirectionRequest, scannerLabelSubmitProfile)
@@ -1134,6 +1196,8 @@ func (rp *ReverseProxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request)
 				reason)
 			return
 		}
+		submitURLAllows = urlResult.CredentialAudienceAllows
+		submitURLWarns = urlResult.WarnMatches
 	}
 
 	// Scan request path and query for DLP patterns. Secrets embedded in
@@ -1155,6 +1219,17 @@ func (rp *ReverseProxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request)
 			return
 		}
 		filteredMatches, audienceAllows := sc.FilterTextDLPMatchesForDestination(pathDLP.Matches, targetURL, "url")
+		// Preserve only query-qualified grants already validated by sc.Scan on
+		// the full HTTPS targetURL in submit profile (matching path and merged
+		// query even when the upstream has a fixed query parameter, with a clean
+		// path without its query), matching exact valueIdentity so distinct
+		// encoded or smuggled tokens are never exempted.
+		if len(submitURLAllows) > 0 && len(filteredMatches) > 0 && reverseTargetCoversPathQuery(targetURL, r.URL) {
+			pathOnlyDLP := sc.ScanTextForDLP(r.Context(), r.URL.EscapedPath())
+			if pathOnlyDLP.Err() == nil && !pathOnlyDLP.Incomplete && pathOnlyDLP.Clean {
+				filteredMatches = sc.FilterQualifiedURLQueryMatches(filteredMatches, submitURLAllows, submitURLWarns)
+			}
+		}
 		pathDLP.Matches = filteredMatches
 		if err := rp.recordCredentialAudienceAllows(cfg, newHTTPAuditContext(r.Context(), rp.logger, httpAuditEvent{Method: r.Method, TargetURL: targetURL, ClientIP: clientIP, RequestID: requestID, Agent: agent}), audienceAllows, r.Method, targetURL, requestID, agent, withReceiptCredentialContext(receiptShardFromContext(r.Context()), r.Context())); err != nil {
 			if refuseReceiptCapacity(w, err) {
@@ -1168,8 +1243,20 @@ func (rp *ReverseProxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request)
 				blockedErr.reason)
 			return
 		}
+		if err := egressTracker.recordAudienceAllows(r.Context(), SiteReverseURLPath, audienceAllows); err != nil {
+			blockedErr := newReceiptEmissionBlockedRequest(err)
+			rp.logger.LogBlocked(newHTTPAuditContext(r.Context(), rp.logger, httpAuditEvent{Method: r.Method, TargetURL: targetURL, ClientIP: clientIP, RequestID: requestID, Agent: agent}), blockedErr.layer, blockedErr.detail)
+			rp.metrics.RecordReverseProxyRequest(r.Method, "403")
+			writeReverseProxyBlock(w, http.StatusForbidden,
+				blockInfoFor(blockreason.ReceiptEmissionFailed, blockedErr.layer).WithRequestID(requestID),
+				blockedErr.reason)
+			return
+		}
 		if len(pathDLP.Matches) == 0 {
 			pathDLP.Clean = true
+		}
+		if pathDLP.Incomplete {
+			egressTracker.recordIncompleteInspection()
 		}
 
 		// Capture observer: record reverse proxy URL DLP verdict for policy replay.
@@ -1251,9 +1338,26 @@ func (rp *ReverseProxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request)
 					RequestID: requestID,
 					Agent:     agent,
 				})
+				egressTracker.recordBlocked(r.Context(), SiteReverseURLPath, reversePatternClass(pathDLP.Matches), firstDLPPatternName(pathDLP.Matches))
 				writeReverseProxyBlock(w, http.StatusForbidden,
 					blockInfoFor(blockreason.DLPMatch, scanner.ScannerDLP).WithRequestID(requestID),
 					reason)
+				return
+			}
+			if containsInspectionLimitMatch(pathDLP.Matches) {
+				egressTracker.recordIncompleteInspection()
+			}
+			if err := egressTracker.recordForward(
+				r.Context(), SiteReverseURLPath, reversePatternClass(pathDLP.Matches), firstDLPPatternName(pathDLP.Matches),
+				egressevidence.FindingObserve, egressevidence.ByteFormOriginal,
+				egressevidence.Authorization{Kind: egressevidence.AuthorizationNone},
+			); err != nil {
+				blockedErr := newReceiptEmissionBlockedRequest(err)
+				rp.logger.LogBlocked(newHTTPAuditContext(r.Context(), rp.logger, httpAuditEvent{Method: r.Method, TargetURL: targetURL, ClientIP: clientIP, RequestID: requestID, Agent: agent}), blockedErr.layer, blockedErr.detail)
+				rp.metrics.RecordReverseProxyRequest(r.Method, "403")
+				writeReverseProxyBlock(w, http.StatusForbidden,
+					blockInfoFor(blockreason.ReceiptEmissionFailed, blockedErr.layer).WithRequestID(requestID),
+					blockedErr.reason)
 				return
 			}
 			requestSignalRecorders[0] = rp.recordRequestWarningSignal(agent, clientIP, requestID, resolvedIdentity.Auth, cfg)
@@ -1265,6 +1369,7 @@ func (rp *ReverseProxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request)
 		// Use the same complete upstream destination as body DLP, including
 		// configured and incoming query parameters.
 		var headerObservation httpEgressObservation
+		egressTracker.setActiveSite(SiteReverseHeader)
 		headerCheck := rp.metrics.BeginEgressCheck()
 		headerResult := scanRequestHeadersForTargetWithAudience(headerObservation.withContext(r.Context()), r.Header, cfg, sc, targetURL, func(match scanner.TextDLPMatch, reason string) {
 			if rp.logger != nil {
@@ -1323,9 +1428,26 @@ func (rp *ReverseProxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request)
 					RequestID: requestID,
 					Agent:     agent,
 				})
+				egressTracker.recordBlocked(r.Context(), SiteReverseHeader, reversePatternClass(headerResult.DLPMatches), firstDLPPatternName(headerResult.DLPMatches))
 				writeReverseProxyBlock(w, http.StatusForbidden,
 					blockInfoFor(blockreason.DLPMatch, scanner.ScannerDLP).WithRequestID(requestID),
 					reason)
+				return
+			}
+			if containsInspectionLimitMatch(headerResult.DLPMatches) {
+				egressTracker.recordIncompleteInspection()
+			}
+			if err := egressTracker.recordForward(
+				r.Context(), SiteReverseHeader, reversePatternClass(headerResult.DLPMatches), firstDLPPatternName(headerResult.DLPMatches),
+				egressevidence.FindingObserve, egressevidence.ByteFormOriginal,
+				egressevidence.Authorization{Kind: egressevidence.AuthorizationNone},
+			); err != nil {
+				blockedErr := newReceiptEmissionBlockedRequest(err)
+				rp.logger.LogBlocked(newHTTPAuditContext(r.Context(), rp.logger, httpAuditEvent{Method: r.Method, TargetURL: targetURL, ClientIP: clientIP, RequestID: requestID, Agent: agent}), blockedErr.layer, blockedErr.detail)
+				rp.metrics.RecordReverseProxyRequest(r.Method, "403")
+				writeReverseProxyBlock(w, http.StatusForbidden,
+					blockInfoFor(blockreason.ReceiptEmissionFailed, blockedErr.layer).WithRequestID(requestID),
+					blockedErr.reason)
 				return
 			}
 			requestSignalRecorders[1] = rp.recordRequestWarningSignal(agent, clientIP, requestID, resolvedIdentity.Auth, cfg)
@@ -1962,6 +2084,8 @@ func (rp *ReverseProxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request)
 			owner: rp.owner, cfg: cfg, options: reverseAllowReceipt, delivery: delivery,
 		}))
 	}
+	r, finishForward := egressTracker.trackForward(r)
+	defer finishForward()
 	rp.proxy.ServeHTTP(forwardWriter, r)
 }
 
@@ -2347,6 +2471,7 @@ func (rp *ReverseProxyHandler) scanRequest(w http.ResponseWriter, r *http.Reques
 			return rp.recordCredentialAudienceAllows(cfg, newHTTPAuditContext(r.Context(), rp.logger, httpAuditEvent{Method: r.Method, TargetURL: receiptInput.Target, ClientIP: reverseClientIP(r), RequestID: receiptInput.RequestID, Agent: receiptInput.Agent}), allows, r.Method, receiptInput.Target, receiptInput.RequestID, receiptInput.Agent, withReceiptCredentialContext(receiptShardFromContext(r.Context()), r.Context()))
 		},
 	}
+	reverseEgressTrackerFromContext(r.Context()).setActiveSite(SiteReverseBodyOriginal)
 	applyContentEntropyConfig(&bodyReq, cfg)
 	applySigV4CredentialRouteConfig(&bodyReq, cfg)
 	applyBodyScanRedaction(&bodyReq, redaction)
@@ -2410,6 +2535,23 @@ func (rp *ReverseProxyHandler) scanRequest(w http.ResponseWriter, r *http.Reques
 
 	if result.Clean {
 		recordBodyRedactionMetrics(rp.metrics, "reverse", "", result.RedactionReport)
+		if result.FileInspectionIncomplete != "" || result.UnscannedEncoding || containsInspectionLimitMatch(result.DLPMatches) {
+			reverseEgressTrackerFromContext(r.Context()).recordIncompleteInspection()
+		}
+		if result.RedactedDLPOnly || (result.RedactionReport != nil && result.RedactionReport.TotalRedactions > 0) {
+			if err := reverseEgressTrackerFromContext(r.Context()).recordForward(
+				r.Context(), SiteReverseBodyPostTransform, egressevidence.PatternConfigured, "body_redaction",
+				egressevidence.FindingRedact, egressevidence.ByteFormTransformed,
+				egressevidence.Authorization{Kind: egressevidence.AuthorizationNone},
+			); err != nil {
+				blockedErr := newReceiptEmissionBlockedRequest(err)
+				rp.metrics.RecordReverseProxyRequest(r.Method, "403")
+				writeReverseProxyBlock(w, http.StatusForbidden,
+					blockInfoFor(blockreason.ReceiptEmissionFailed, blockedErr.layer).WithRequestID(receiptInput.RequestID),
+					blockedErr.reason)
+				return true, config.ActionBlock, nil, true, nil
+			}
+		}
 		// Re-wrap the buffered body so the reverse proxy can forward
 		// it. GetBody lets stdlib replay on redirect hops even though
 		// the reverse proxy's upstream client does not follow redirects
@@ -2540,6 +2682,9 @@ func (rp *ReverseProxyHandler) scanRequest(w http.ResponseWriter, r *http.Reques
 			Agent:     receiptInput.Agent,
 		})
 		rp.recordBodyBlockSignal(r, cfg, result, receiptInput, clientIP, requestID, signalScanner, receiptPattern)
+		if len(result.DLPMatches) > 0 || result.RedactionBlockReason != "" {
+			reverseEgressTrackerFromContext(r.Context()).recordBlocked(r.Context(), SiteReverseBodyOriginal, reversePatternClass(result.DLPMatches), firstDLPPatternName(result.DLPMatches))
+		}
 		setBodyResultHint(w, layer, reason)
 		writeReverseProxyBlock(w, http.StatusForbidden,
 			blockInfoFor(bodyBlockReason, layer).WithRequestID(requestID),
@@ -2562,6 +2707,9 @@ func (rp *ReverseProxyHandler) scanRequest(w http.ResponseWriter, r *http.Reques
 			Agent:     receiptInput.Agent,
 		})
 		rp.recordBodyBlockSignal(r, cfg, result, receiptInput, clientIP, requestID, signalScanner, receiptPattern)
+		if len(result.DLPMatches) > 0 || result.RedactionBlockReason != "" {
+			reverseEgressTrackerFromContext(r.Context()).recordBlocked(r.Context(), SiteReverseBodyOriginal, reversePatternClass(result.DLPMatches), firstDLPPatternName(result.DLPMatches))
+		}
 		setBodyResultHint(w, layer, reason)
 		writeReverseProxyBlock(w, http.StatusForbidden,
 			blockInfoFor(bodyBlockReason, layer).WithRequestID(requestID),
@@ -2571,6 +2719,27 @@ func (rp *ReverseProxyHandler) scanRequest(w http.ResponseWriter, r *http.Reques
 
 	// Warn mode: re-wrap body and continue. The observation uses the same
 	// body-DLP event and counter as an inspection-limit warning.
+	if len(result.DLPMatches) > 0 {
+		plannedForm := egressevidence.ByteFormOriginal
+		if result.RedactedDLPOnly || (result.RedactionReport != nil && result.RedactionReport.TotalRedactions > 0) {
+			plannedForm = egressevidence.ByteFormTransformed
+		}
+		if err := reverseEgressTrackerFromContext(r.Context()).recordForward(
+			r.Context(), SiteReverseBodyOriginal, reversePatternClass(result.DLPMatches), firstDLPPatternName(result.DLPMatches),
+			egressevidence.FindingObserve, plannedForm,
+			egressevidence.Authorization{Kind: egressevidence.AuthorizationNone},
+		); err != nil {
+			blockedErr := newReceiptEmissionBlockedRequest(err)
+			rp.metrics.RecordReverseProxyRequest(r.Method, "403")
+			writeReverseProxyBlock(w, http.StatusForbidden,
+				blockInfoFor(blockreason.ReceiptEmissionFailed, blockedErr.layer).WithRequestID(receiptInput.RequestID),
+				blockedErr.reason)
+			return true, config.ActionBlock, nil, true, nil
+		}
+	}
+	if result.FileInspectionIncomplete != "" || result.UnscannedEncoding || containsInspectionLimitMatch(result.DLPMatches) {
+		reverseEgressTrackerFromContext(r.Context()).recordIncompleteInspection()
+	}
 	recordIncompleteFileObservation(rp.metrics, rp.logger, actx, action, "", result)
 	r.Body = io.NopCloser(bytes.NewReader(bodyBytes))
 	r.ContentLength = int64(len(bodyBytes))

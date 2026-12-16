@@ -2339,7 +2339,7 @@ func uniqueCredentialAudienceAllows(allows []scanner.CredentialAudienceAllow) []
 	seen := make(map[string]struct{}, len(allows))
 	unique := make([]scanner.CredentialAudienceAllow, 0, len(allows))
 	for _, allow := range allows {
-		key := allow.PatternName + "\x00" + allow.Surface + "\x00" + allow.Destination
+		key := allow.PatternName + "\x00" + allow.Surface + "\x00" + allow.Destination + "\x00" + allow.QualifiedRule
 		if _, ok := seen[key]; ok {
 			continue
 		}

@@ -387,6 +387,7 @@ func (s *Server) Start(ctx context.Context) (startErr error) {
 	capacity := s.liveReceiptEmitter().NativeCapacity()
 	watchNativeCapacity(ctx, &lifecycleWG, capacity, cancel, s.opts.Stderr)
 	var mcpErr, reverseProxyErr, scanAPIErr chan error
+	var reverseListenerActive bool
 	listenerShutdownTimeout := s.opts.listenerShutdownTimeout
 	if listenerShutdownTimeout <= 0 {
 		listenerShutdownTimeout = serverShutdownTimeout
@@ -423,6 +424,16 @@ func (s *Server) Start(ctx context.Context) (startErr error) {
 		// off or none were emitted.
 		if !proxyDrainIncomplete {
 			if err := s.sealTranscriptRoot(); errors.Is(startErr, ael.ErrCapacity) && err != nil {
+				startErr = errors.Join(startErr, err)
+			}
+		}
+		s.reloadMu.Lock()
+		s.shuttingDown.Store(true)
+		retiredEgress, finishEgressClose := s.egressEvidence.BeginClose()
+		s.reloadMu.Unlock()
+		if finishEgressClose {
+			egressDrainIncomplete := proxyDrainIncomplete || (s.cfg != nil && s.cfg.ReverseProxy.Enabled && !reverseListenerActive)
+			if err := s.egressEvidence.FinishClose(retiredEgress, egressDrainIncomplete); err != nil {
 				startErr = errors.Join(startErr, err)
 			}
 		}
@@ -1250,6 +1261,12 @@ func (s *Server) Start(ctx context.Context) (startErr error) {
 		rpHandler.SetEnvelopeVerifier(s.proxy.EnvelopeVerifierPtr())
 		rpHandler.SetReceiptEmitter(s.proxy.ReceiptEmitterPtr())
 		rpHandler.SetV2ReceiptEmitter(s.proxy.V2EmitterPtr())
+		if s.receiptWriter == nil {
+			rpHandler.SetEgressEvidenceRun(s.egressEvidence.RunPtr())
+			if s.egressEvidence != nil {
+				rpHandler.SetEgressEvidenceRotate(s.egressEvidence.RotateOnCapacity)
+			}
+		}
 		rpHandler.SetContractLoader(s.proxy.ContractLoaderPtr())
 		s.proxy.BindReverseProxyIdentity(rpHandler)
 		rpHandler.SetReloadLock(s.proxy.ReloadLock())
@@ -1273,6 +1290,11 @@ func (s *Server) Start(ctx context.Context) (startErr error) {
 				s.sentry.CaptureError(err)
 			}
 			return err
+		}
+		reverseListenerActive = true
+		if s.egressEvidence != nil {
+			s.egressEvidence.ActivateCurrent()
+			s.egressEvidence.Start(ctx, &lifecycleWG)
 		}
 
 		rpLn = s.proxy.RegisterEgressProxyListener(rpLn)

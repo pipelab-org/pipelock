@@ -189,6 +189,7 @@ type Metrics struct {
 	evidenceAutoAnchorStats     EvidenceAutoAnchorStats
 	evidenceRequirementValues   map[string]bool
 	evidenceHealthFunc          func() (EvidenceHealthStats, bool)
+	egressEvidenceFunc          func() (EgressEvidenceStats, bool)
 	evidenceCollector           *evidenceCollector
 
 	// Rule bundle loading state (rule_bundles.go).

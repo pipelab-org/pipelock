@@ -2621,7 +2621,19 @@ func (p *Proxy) PrepareRequestPolicyBody(r *http.Request, in *requestPolicyInput
 // are set at construction in New()/Start() and are NOT updated by Reload.
 // Only config values read per-request (mode, enforce, user-agent, blocklists,
 // DLP patterns, response scanning, etc.) take effect immediately.
+// ReloadWithPublish runs Reload while invoking onPublish inside p.reloadMu
+// right before pointer publication so runtime-managed egress runs activate
+// atomically with the new policy. If onPublish returns false, publication
+// aborts before mutating live policy pointers and ReloadWithPublish returns false.
+func (p *Proxy) ReloadWithPublish(cfg *config.Config, sc *scanner.Scanner, onPublish func() bool) bool {
+	return p.reload(cfg, sc, onPublish)
+}
+
 func (p *Proxy) Reload(cfg *config.Config, sc *scanner.Scanner) bool {
+	return p.reload(cfg, sc, nil)
+}
+
+func (p *Proxy) reload(cfg *config.Config, sc *scanner.Scanner, onPublish func() bool) bool {
 	p.reloadSerialMu.Lock()
 	defer p.reloadSerialMu.Unlock()
 
@@ -2847,6 +2859,13 @@ func (p *Proxy) Reload(cfg *config.Config, sc *scanner.Scanner) bool {
 			return false
 		}
 		receiptStage.v2.ResumeAt(seq, prev)
+	}
+	if onPublish != nil && !onPublish() {
+		sc.Close()
+		if newEd != nil {
+			newEd.Close()
+		}
+		return false
 	}
 	// A local observation window spanning policy generations is unverified.
 	defer p.metrics.BeginEgressTransition()()

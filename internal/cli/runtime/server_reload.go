@@ -17,6 +17,7 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/cli/runtimeconfig"
 	"github.com/luckyPipewrench/pipelock/internal/cliutil"
 	"github.com/luckyPipewrench/pipelock/internal/config"
+	"github.com/luckyPipewrench/pipelock/internal/egressevidence"
 	"github.com/luckyPipewrench/pipelock/internal/emit"
 	"github.com/luckyPipewrench/pipelock/internal/license"
 	"github.com/luckyPipewrench/pipelock/internal/mcp/policy"
@@ -73,6 +74,10 @@ func (s *Server) executeReloadLocked(newCfg *config.Config, restoringPriorPolicy
 			err = fmt.Errorf("panic during config reload: %v", r)
 		}
 	}()
+
+	if s.shuttingDown.Load() {
+		return errors.New("rejected: server is shutting down")
+	}
 
 	// Reload is also called directly by the Conductor apply boundary and tests,
 	// not only by the file reloader. Reject reserved, unenforced DoW limits before
@@ -761,6 +766,35 @@ func (s *Server) executeReloadLocked(newCfg *config.Config, restoringPriorPolicy
 	newSc.SetDLPWarnHook(func(ctx context.Context, patternName, severity string) {
 		emitDLPWarn(s.logger, s.metrics, s.liveReceiptEmitter(), ctx, patternName, severity)
 	})
+	if newCfg.FlightRecorder.RequireReceipts && s.cfg != nil && s.cfg.ReverseProxy.Enabled && s.receiptWriter == nil && s.egressEvidence == nil {
+		newSc.Close()
+		rejectErr := errors.New("rejected: flight_recorder.require_receipts requires an active reverse-proxy egress evidence manager (restart required)")
+		_, _ = fmt.Fprintf(s.opts.Stderr, "WARNING: config reload rejected: %v\n", rejectErr)
+		s.logger.LogError(audit.NewResourceLogContext(configReloadAuditMethod, s.opts.ConfigFile), rejectErr)
+		return rejectErr
+	}
+	var stagedEgress *stagedEgressGeneration
+	var detachEgress bool
+	if s.egressEvidence != nil {
+		stagedEgress, err = s.egressEvidence.PrepareRotate(newCfg, newSc)
+		if err != nil {
+			if newCfg.FlightRecorder.RequireReceipts || errors.Is(err, errEgressManagerClosed) {
+				newSc.Close()
+				rejectErr := fmt.Errorf("rejected: egress evidence run preparation failed: %w", err)
+				_, _ = fmt.Fprintf(s.opts.Stderr, "WARNING: config reload rejected: %v\n", rejectErr)
+				s.logger.LogError(audit.NewResourceLogContext(configReloadAuditMethod, s.opts.ConfigFile), rejectErr)
+				return rejectErr
+			}
+			// Best-effort deployments must not block security policy reloads
+			// when optional egress evidence cannot open a replacement run.
+			// Detach the prior policy's run atomically at publication and seal
+			// it as interrupted so reports stay unverified.
+			detachEgress = true
+			_, _ = fmt.Fprintf(s.opts.Stderr, "WARNING: reverse-proxy egress evidence unavailable on reload (best-effort): %v\n", err)
+			s.logger.LogError(audit.NewResourceLogContext(configReloadAuditMethod, s.opts.ConfigFile),
+				fmt.Errorf("reverse-proxy egress evidence unavailable on reload (best-effort): %w", err))
+		}
+	}
 	// The controller must honor the candidate's kill-switch sources (its
 	// `enabled` flag and sentinel_file) before the proxy publishes the
 	// candidate, and keep honoring the current sources until it is live.
@@ -771,7 +805,26 @@ func (s *Server) executeReloadLocked(newCfg *config.Config, restoringPriorPolicy
 	// publication; AbortReload drops the candidate if publication fails.
 	s.killswitch.PrepareReload(newCfg)
 	fireReloadBeforeProxySwapHook(s)
-	if !s.proxy.Reload(newCfg, newSc) {
+	var retiredEgress *egressGeneration
+	var publishEgress func() bool
+	switch {
+	case stagedEgress != nil:
+		publishEgress = func() bool {
+			var ok bool
+			retiredEgress, ok = stagedEgress.Publish()
+			return ok
+		}
+	case detachEgress && s.egressEvidence != nil:
+		publishEgress = func() bool {
+			var ok bool
+			retiredEgress, ok = s.egressEvidence.DetachActive()
+			return ok
+		}
+	}
+	if !s.proxy.ReloadWithPublish(newCfg, newSc, publishEgress) {
+		if stagedEgress != nil {
+			stagedEgress.Abort()
+		}
 		s.killswitch.AbortReload()
 		return errors.New("reload failed: proxy kept previous config")
 	}
@@ -799,6 +852,12 @@ func (s *Server) executeReloadLocked(newCfg *config.Config, restoringPriorPolicy
 	}
 	fireReloadAfterProxySwapHook(s)
 	s.refreshRuntimeState(oldCfg, newCfg, reloadBundleResult, s.proxy.ScannerPtr().Load())
+	if s.egressEvidence != nil && retiredEgress != nil {
+		if rotErr := s.egressEvidence.FinalizeRetired(retiredEgress, detachEgress, egressevidence.CoverageReasonReloadGap); rotErr != nil {
+			s.logger.LogError(audit.NewResourceLogContext(configReloadAuditMethod, s.opts.ConfigFile),
+				fmt.Errorf("egress evidence run retirement failed: %w", rotErr))
+		}
+	}
 	publishDegradedRuleBundleMetrics(s.metrics, newCfg)
 	if reloadErr := s.proxy.LoadCertCache(newCfg); reloadErr != nil {
 		s.logger.LogError(audit.NewResourceLogContext(configReloadAuditMethod, s.opts.ConfigFile),
@@ -1426,6 +1485,10 @@ func (s *Server) finishReceiptV3(incomplete bool) error {
 // mirrors the original RunCmd deferred closures so shutdown sequencing is
 // preserved.
 func (s *Server) cleanup() {
+	if s.egressEvidence != nil {
+		_ = s.egressEvidence.Close(true)
+		s.egressEvidence = nil
+	}
 	_ = s.closeReceiptV3()
 	if s.recorder != nil {
 		_ = s.recorder.Close()

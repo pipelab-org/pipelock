@@ -369,10 +369,15 @@ func (rp *ReverseProxyHandler) recordCredentialAudienceAllows(cfg *config.Config
 	if len(selected) > 0 {
 		shard = selected[0]
 	}
-	collectReceiptCredentialEvidence(receiptEffectContext(shard), allows)
-	return confirmCredentialAudienceAllows(shard, uniqueCredentialAudienceAllows(allows), func(allow scanner.CredentialAudienceAllow, reserved receipt.EmitOpts) error {
+	effectCtx := receiptEffectContext(shard)
+	collectReceiptCredentialEvidence(effectCtx, allows)
+	unique := uniqueCredentialAudienceAllows(allows)
+	if err := confirmCredentialAudienceAllows(shard, unique, func(allow scanner.CredentialAudienceAllow, reserved receipt.EmitOpts) error {
 		return rp.recordCredentialAudienceAllow(cfg, ctx, allow, method, target, requestID, agent, reserved)
-	})
+	}); err != nil {
+		return err
+	}
+	return reverseEgressTrackerFromContext(effectCtx).recordActiveAudienceAllows(effectCtx, unique)
 }
 
 // Reserve all decisions for this scan before writing its first allow. The

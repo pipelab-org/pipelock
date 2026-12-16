@@ -103,10 +103,13 @@ func evidenceReceiptFields() map[string]receiptcontent.Class {
 	f["payload.policy_sources[]"] = receiptcontent.Content
 	// Only the field names come from the typed decision schema. Keep
 	// values, including references, and unknown member names in the scan.
+	// Process-minted action/decision IDs carry the generated-ID proof and are
+	// excluded as ProvenID; unproven or caller-chosen values remain scanned
+	// identity fields (never redacted).
 	f["payload.registry_hash"] = receiptcontent.Content
 	f["payload.decision"] = receiptcontent.Content
 	for _, name := range []string{
-		"version", "action_id", "decision_id", "site_id", "plane", "transport", "location", "view", "boundary", "phase",
+		"version", "site_id", "plane", "transport", "location", "view", "boundary", "phase",
 		"destination_kind", "destination_ref", "destination_redaction", "destination_redaction.reason",
 		"pattern_class", "rule_id", "finding_disposition", "planned_byte_form", "authorization", "authorization.kind",
 		"authorization.ref", "authorization.origin", "rewrite_fallback", "rewrite_fallback.reason", "rewrite_fallback.policy_ref",
@@ -114,6 +117,8 @@ func evidenceReceiptFields() map[string]receiptcontent.Class {
 	} {
 		f["payload.decision."+name] = receiptcontent.Content
 	}
+	f["payload.decision.action_id"] = receiptcontent.ProvenID
+	f["payload.decision.decision_id"] = receiptcontent.ProvenID
 	return f
 }
 

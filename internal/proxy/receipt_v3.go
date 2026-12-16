@@ -306,7 +306,7 @@ func withReceiptEvidenceContext(ctx context.Context) context.Context {
 }
 
 func withReceiptCredentialContext(opts receipt.EmitOpts, ctx context.Context) receipt.EmitOpts {
-	if _, ok := ctx.Value(proxyEffectEvidenceKey{}).(*proxyEffectEvidence); ok {
+	if _, ok := ctx.Value(proxyEffectEvidenceKey{}).(*proxyEffectEvidence); ok || reverseEgressTrackerFromContext(ctx) != nil {
 		opts.ContentScanContext = ctx
 	}
 	return opts
