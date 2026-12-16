@@ -17,6 +17,7 @@ import (
 
 	"github.com/luckyPipewrench/pipelock/internal/contract/receipt"
 	"github.com/luckyPipewrench/pipelock/internal/egressevidence"
+	"github.com/luckyPipewrench/pipelock/internal/testreceipt"
 )
 
 type readFixture struct {
@@ -195,5 +196,19 @@ func TestReadDecisionsWriterContext(t *testing.T) {
 	s, raw = f.chain(t, f.intent, f.outcome)
 	if _, err := ReadDecisions(s, raw); err == nil {
 		t.Fatal("accepted blank principal")
+	}
+}
+
+func TestReadDecisionsRefusesV3(t *testing.T) {
+	f := newReadFixture(t)
+	scope, _ := f.chain(t, f.intent, f.outcome)
+	path, key := testreceipt.V3(t, t.TempDir(), false)
+	data, err := os.ReadFile(filepath.Clean(path))
+	if err != nil {
+		t.Fatal(err)
+	}
+	scope.PublicKey = key
+	if got, err := ReadDecisions(scope, bytes.Split(bytes.TrimSpace(data), []byte("\n"))); err == nil || got != (DecisionSummary{}) {
+		t.Fatal("accepted a v3 stream as decision receipts")
 	}
 }

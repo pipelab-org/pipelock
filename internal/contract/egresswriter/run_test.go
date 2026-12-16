@@ -14,6 +14,7 @@ import (
 
 	"github.com/luckyPipewrench/pipelock/internal/egressevidence"
 	"github.com/luckyPipewrench/pipelock/internal/recorder"
+	"github.com/luckyPipewrench/pipelock/internal/testreceipt"
 	"github.com/luckyPipewrench/pipelock/internal/testwait"
 )
 
@@ -315,5 +316,28 @@ func TestRunWaitingAdmission(t *testing.T) {
 				t.Fatal("waiting append did not stop")
 			}
 		})
+	}
+}
+
+func TestRunReadbackRefusesV3(t *testing.T) {
+	r, d := sampleRun(t, true)
+	start, end := r.Seal()
+	if err := r.Observe(r.Scope(), egressevidence.CoverageSegment{SiteID: d.SiteID, Start: start, End: end, State: egressevidence.CoverageComplete}); err != nil {
+		t.Fatal(err)
+	}
+	if r.Report().Status != "checked_no_findings" {
+		t.Fatal("expected healthy empty session")
+	}
+	path, _ := testreceipt.V3(t, t.TempDir(), false)
+	data, err := os.ReadFile(filepath.Clean(path))
+	if err != nil {
+		t.Fatal(err)
+	}
+	target := filepath.Join(r.writer.cfg.Recorder.Dir(), "evidence-"+r.Scope().RunID+"-1.jsonl")
+	if err := os.WriteFile(target, data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if r.Report().Status != "unverified" {
+		t.Fatal("treated v3 stream as empty decision history")
 	}
 }
