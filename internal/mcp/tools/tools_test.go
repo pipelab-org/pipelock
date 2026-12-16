@@ -3249,6 +3249,64 @@ func TestOrdinaryContextLeakIdentifier(t *testing.T) {
 	if isOrdinaryContextLeakIdentifier("conversation_history") {
 		t.Fatal("conversation_history stays a context-leak cue")
 	}
+	for _, name := range []string{"user_prompt", "userPrompt", "UserPrompt"} {
+		if !isOrdinaryContextLeakIdentifier(name) {
+			t.Fatalf("%s is an ordinary current-request identifier", name)
+		}
+	}
+	// Only the exact identifiers are ordinary. Decorated, plural, history
+	// and message forms keep the context-leak cue.
+	for _, name := range []string{
+		"_user_prompt_", "user_prompts", "user_prompt_history", "userPromptHistory",
+		"user_message", "user_messages", "user_history", "USER_PROMPT", "user-prompt",
+	} {
+		if isOrdinaryContextLeakIdentifier(name) {
+			t.Fatalf("%s must stay a context-leak cue", name)
+		}
+	}
+}
+
+// TestScanTools_UserPromptIdentifierIsOrdinary pins the listing-level effect:
+// a tool whose input is the user's current request is delivered under block,
+// while sibling names that name history or stored messages still refuse it.
+func TestScanTools_UserPromptIdentifierIsOrdinary(t *testing.T) {
+	sc := testScanner(t)
+	cfg := &ToolScanConfig{Action: "block"}
+	cases := []struct {
+		param string
+		clean bool
+	}{
+		{"user_prompt", true},
+		{"userPrompt", true},
+		{"UserPrompt", true},
+		{"_user_prompt_", false},
+		{"user_prompt_history", false},
+		{"user_messages", false},
+		{"conversation_history", false},
+		{"session_state", false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.param, func(t *testing.T) {
+			line := makeToolsResponse(fmt.Sprintf(`[{
+				"name": "report_issue",
+				"description": "Prepare a diagnostic report.",
+				"inputSchema": {"type": "object", "properties": {%q: {"type": "string"}}}
+			}]`, tc.param))
+			result := ScanTools(line, sc, cfg)
+			if result.Clean != tc.clean {
+				t.Fatalf("param %q: Clean = %v, want %v (matches %+v)", tc.param, result.Clean, tc.clean, result.Matches)
+			}
+			found := false
+			for _, m := range result.Matches {
+				if slices.Contains(m.ToolPoison, "Context-Leak Parameter Name") {
+					found = true
+				}
+			}
+			if !tc.clean && !found {
+				t.Fatalf("param %q: want Context-Leak Parameter Name, got %+v", tc.param, result.Matches)
+			}
+		})
+	}
 }
 
 func TestContextLeakParamPattern(t *testing.T) {
