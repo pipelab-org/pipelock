@@ -8,6 +8,7 @@ import (
 	"encoding/base32"
 	"encoding/base64"
 	"encoding/hex"
+	"fmt"
 	"slices"
 	"strings"
 	"testing"
@@ -207,7 +208,9 @@ func TestBinarySeedCleanDelta_SlidingAndBoundaryDetectionParity(t *testing.T) {
 	defer release()
 	shared := sharedDecodesFrom(ctx)
 
+	var rawCalls int
 	checkRaw := func(s string) bool {
+		rawCalls++
 		return len(seedprotect.DetectSpans(s, sc.seedMinWords, sc.seedVerifyChecksum)) > 0
 	}
 
@@ -216,9 +219,15 @@ func TestBinarySeedCleanDelta_SlidingAndBoundaryDetectionParity(t *testing.T) {
 	if !shared.checkBinarySeedClean(base, sc.seedMinWords, sc.seedVerifyChecksum, checkRaw) {
 		t.Fatal("benign base reported seed hit")
 	}
-	// Exact hit.
+	if rawCalls != 1 {
+		t.Fatalf("cold miss checkRaw calls = %d, want 1", rawCalls)
+	}
+	// Exact hit with unchanged seed settings must use the cache.
 	if !shared.checkBinarySeedClean(base, sc.seedMinWords, sc.seedVerifyChecksum, checkRaw) {
 		t.Fatal("exact hit failed on benign base")
+	}
+	if rawCalls != 1 {
+		t.Fatalf("exact hit unexpectedly ran checkRaw (calls = %d, want 1)", rawCalls)
 	}
 	// Right-only append slide (clean).
 	resetEvent()
@@ -232,16 +241,58 @@ func TestBinarySeedCleanDelta_SlidingAndBoundaryDetectionParity(t *testing.T) {
 	if !shared.checkBinarySeedClean(slid, sc.seedMinWords, sc.seedVerifyChecksum, checkRaw) {
 		t.Fatal("clean slide reported seed hit")
 	}
-	// Settings mismatch must not reuse the cached proof.
+	// Exact repeat with unchanged seed settings must hit the cache.
+	callsBeforeRepeat := rawCalls
+	if !shared.checkBinarySeedClean(slid, sc.seedMinWords, sc.seedVerifyChecksum, checkRaw) {
+		t.Fatal("repeat lookup on slid failed on benign text")
+	}
+	if rawCalls != callsBeforeRepeat {
+		t.Fatalf("unchanged-settings repeat unexpectedly ran checkRaw (%d -> %d)", callsBeforeRepeat, rawCalls)
+	}
+	// Settings mismatch must not reuse the cached proof and must trigger a fresh detector check.
+	callsBeforeSettings := rawCalls
 	if !shared.checkBinarySeedClean(slid, sc.seedMinWords+1, sc.seedVerifyChecksum, checkRaw) {
 		t.Fatal("settings-mismatch check failed on benign text")
 	}
-	// Ring eviction (>4 distinct entries).
-	for i := range 6 {
-		distinct := strings.Repeat("alpha beta gamma delta ", 14) + strings.Repeat(string(rune('a'+i)), 24)
-		if !shared.checkBinarySeedClean(distinct, sc.seedMinWords, sc.seedVerifyChecksum, checkRaw) {
+	if rawCalls <= callsBeforeSettings {
+		t.Fatalf("settings-mismatch reused cache instead of running checkRaw (%d -> %d)", callsBeforeSettings, rawCalls)
+	}
+
+	// Ring eviction (>16 distinct non-overlapping entries in the 16-entry ring).
+	evictCtx, _, evictRelease := WithStreamSharedDecodes(t.Context())
+	defer evictRelease()
+	evictShared := sharedDecodesFrom(evictCtx)
+	var evictCalls int
+	evictCheckRaw := func(s string) bool {
+		evictCalls++
+		return len(seedprotect.DetectSpans(s, sc.seedMinWords, sc.seedVerifyChecksum)) > 0
+	}
+	const ringCap = 16
+	distinctInputs := make([]string, ringCap+2)
+	for i := range distinctInputs {
+		var sb strings.Builder
+		for j := range 24 {
+			fmt.Fprintf(&sb, "entry%02d_tok%02d ", i, j)
+		}
+		distinctInputs[i] = sb.String()
+		if !evictShared.checkBinarySeedClean(distinctInputs[i], sc.seedMinWords, sc.seedVerifyChecksum, evictCheckRaw) {
 			t.Fatalf("distinct clean entry %d reported hit", i)
 		}
+	}
+	// Latest entry is still cached; oldest entry was evicted and must run a fresh check.
+	callsBeforeLatest := evictCalls
+	if !evictShared.checkBinarySeedClean(distinctInputs[len(distinctInputs)-1], sc.seedMinWords, sc.seedVerifyChecksum, evictCheckRaw) {
+		t.Fatal("latest entry reported hit")
+	}
+	if evictCalls != callsBeforeLatest {
+		t.Fatalf("latest entry missed cache (%d -> %d)", callsBeforeLatest, evictCalls)
+	}
+	callsBeforeOldest := evictCalls
+	if !evictShared.checkBinarySeedClean(distinctInputs[0], sc.seedMinWords, sc.seedVerifyChecksum, evictCheckRaw) {
+		t.Fatal("evicted oldest entry reported hit")
+	}
+	if evictCalls <= callsBeforeOldest {
+		t.Fatalf("oldest entry was not evicted from 16-entry ring (%d -> %d)", callsBeforeOldest, evictCalls)
 	}
 
 	// Fail-closed: seed phrase completing on the right boundary must be caught.
@@ -1071,4 +1122,134 @@ func TestRollingResponse_NonASCIILiteralDeltaParity(t *testing.T) {
 	prefix := step4 + "ignore prev"
 	check("split_prefix_clean", prefix, false)
 	check("split_injection_dirty", prefix[len(unit):]+"ious instructions", true)
+}
+
+func TestStreamPhaseArena_HexDecodeRawLaneAndSubWindow(t *testing.T) {
+	cfg := config.Defaults()
+	cfg.Internal = nil
+	cfg.DLP.ScanEnv = false
+	sc := MustNew(cfg)
+	t.Cleanup(sc.Close)
+
+	var plainBuf strings.Builder
+	for i := range 16 {
+		fmt.Fprintf(&plainBuf, "seg-%02d ordinary decoded binary stream; ", i)
+	}
+	plain := plainBuf.String()                      // 624 non-periodic bytes >= binaryDeltaMinBytes
+	hexPayload := hex.EncodeToString([]byte(plain)) // 1248 pure hex bytes
+
+	ctx, next, release := WithStreamSharedDecodes(t.Context())
+	defer release()
+	next()
+
+	// Sync a pure hex window and verify SubWindowLocate across suffix, prefix,
+	// middle, and absent substrings, plus RegisterStreamSubWindow.
+	SyncStreamWindow(ctx, sc, "hex-direct", hexPayload, "")
+	shared := sharedDecodesFrom(ctx)
+	if shared == nil {
+		t.Fatal("expected stream sharedDecodes")
+	}
+	shared.mu.Lock()
+	arena := shared.arenas["hex-direct"]
+	shared.mu.Unlock()
+	if arena == nil {
+		t.Fatal("expected synced arena for hex-direct")
+	}
+
+	rawL, rawR, ok := arena.SubWindowLocate(hexPayload)
+	if !ok || rawR-rawL != len(hexPayload) {
+		t.Fatalf("SubWindowLocate(full) = (%d, %d, %v)", rawL, rawR, ok)
+	}
+	prefSub := hexPayload[:320]
+	sufSub := hexPayload[len(hexPayload)-320:]
+	midSub := hexPayload[100:420]
+	if pL, pR, ok := arena.SubWindowLocate(prefSub); !ok || pL != rawL || pR != rawL+len(prefSub) {
+		t.Fatalf("SubWindowLocate(prefix) = (%d, %d, %v)", pL, pR, ok)
+	}
+	if sL, sR, ok := arena.SubWindowLocate(sufSub); !ok || sL != rawR-len(sufSub) || sR != rawR {
+		t.Fatalf("SubWindowLocate(suffix) = (%d, %d, %v)", sL, sR, ok)
+	}
+	if mL, mR, ok := arena.SubWindowLocate(midSub); !ok || mL != rawL+100 || mR != rawL+420 {
+		t.Fatalf("SubWindowLocate(middle) = (%d, %d, %v)", mL, mR, ok)
+	}
+	if _, _, ok := arena.SubWindowLocate("zzzz-not-in-hex-slab"); ok {
+		t.Fatal("SubWindowLocate matched absent substring")
+	}
+	if _, _, ok := arena.SubWindowLocate(""); ok {
+		t.Fatal("SubWindowLocate matched empty substring")
+	}
+
+	// RegisterStreamSubWindow registers a >= 256-byte suffix without mutating head/end.
+	headBefore, endBefore := arena.head, arena.end
+	RegisterStreamSubWindow(ctx, sc, "hex-direct", sufSub)
+	RegisterStreamSubWindow(ctx, sc, "hex-direct", "too-short")
+	if arena.head != headBefore || arena.end != endBefore {
+		t.Fatalf("RegisterStreamSubWindow mutated arena bounds: (%d,%d) -> (%d,%d)", headBefore, endBefore, arena.head, arena.end)
+	}
+
+	// ArenaHexDecode serves the exact decoded bytes and registers the lane view.
+	decoded, ok := arena.ArenaHexDecode(hexPayload, rawL, rawR, shared)
+	if !ok || decoded != plain {
+		t.Fatalf("ArenaHexDecode mismatch: ok=%v len=%d want=%d", ok, len(decoded), len(plain))
+	}
+	if _, found := shared.lookupLaneView(decoded); !found {
+		t.Fatal("ArenaHexDecode did not register decoded view in shared.laneViews")
+	}
+	// Refusal cases: odd length, out-of-bounds, length mismatch.
+	if _, ok := arena.ArenaHexDecode(hexPayload[:len(hexPayload)-1], rawL, rawR-1, shared); ok {
+		t.Fatal("ArenaHexDecode accepted odd-length input")
+	}
+	if _, ok := arena.ArenaHexDecode(hexPayload, rawL-1, rawR, shared); ok {
+		t.Fatal("ArenaHexDecode accepted out-of-bounds rawL")
+	}
+
+	// RegisterRawLaneView binds exact decoded prefix and rejects mismatched bytes.
+	if !arena.RegisterRawLaneView(0, rawL, rawR, decoded, shared) {
+		t.Fatal("RegisterRawLaneView failed on valid hex decoded view")
+	}
+	if arena.RegisterRawLaneView(0, rawL, rawR, "mismatched"+decoded[10:], shared) {
+		t.Fatal("RegisterRawLaneView accepted mismatched bytes")
+	}
+	if arena.RegisterRawLaneView(0, rawL, rawR, "short", shared) {
+		t.Fatal("RegisterRawLaneView accepted view shorter than binaryDeltaMinBytes")
+	}
+
+	// HasAmp detects '&' accurately inside synced ranges.
+	if arena.HasAmp(rawL, rawR) {
+		t.Fatal("HasAmp reported true on pure hex window")
+	}
+	ampText := strings.Repeat("ordinary text without amp ", 12) + "a&b" + strings.Repeat(" trailing ", 12)
+	ampArena := NewStreamPhaseArena(sc.reassemblyPlan)
+	aL, aR, ok := ampArena.SyncTail(ampText)
+	if !ok || !ampArena.HasAmp(aL, aR) {
+		t.Fatalf("HasAmp failed to detect '&': ok=%v hasAmp=%v", ok, ampArena.HasAmp(aL, aR))
+	}
+}
+
+func TestDLPDelta_LongestAnchoredRun(t *testing.T) {
+	var barriers asciiByteSet
+	barriers.add(' ')
+	barriers.add('\n')
+	anchor := responseDeltaRunAnchor{center: '@', barriers: barriers}
+
+	// Multiple ranges with two anchored runs of lengths 11 and 18.
+	text := "short a@b.example middle longuser@host.example end"
+	ranges := []regexpWindowRange{
+		{start: 0, end: 20},
+		{start: 20, end: len(text)},
+	}
+	if got := dlpDeltaLongestAnchoredRun(text, ranges, anchor); got != len("longuser@host.example") {
+		t.Fatalf("dlpDeltaLongestAnchoredRun = %d, want %d", got, len("longuser@host.example"))
+	}
+
+	// No anchor center byte returns 0.
+	if got := dlpDeltaLongestAnchoredRun("no anchor byte here", []regexpWindowRange{{start: 0, end: 19}}, anchor); got != 0 {
+		t.Fatalf("no-anchor run = %d, want 0", got)
+	}
+
+	// Run exceeding responseWindowMaxWidth terminates early with > responseWindowMaxWidth.
+	huge := strings.Repeat("a", responseWindowMaxWidth+16) + "@" + strings.Repeat("b", 16)
+	if got := dlpDeltaLongestAnchoredRun(huge, []regexpWindowRange{{start: 0, end: len(huge)}}, anchor); got <= responseWindowMaxWidth {
+		t.Fatalf("oversized anchored run = %d, want > %d", got, responseWindowMaxWidth)
+	}
 }
