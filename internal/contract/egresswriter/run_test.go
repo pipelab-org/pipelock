@@ -5,8 +5,10 @@ package egresswriter
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 
@@ -224,5 +226,94 @@ func TestRunScopeBeforeBinding(t *testing.T) {
 	scope := egressevidence.HealthScope{Generation: 1, SessionID: "sample", AgentID: "sample", DestinationID: "sample"}
 	if _, err := NewRun(cfg, scope, true); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestRunConcurrentWrites(t *testing.T) {
+	for _, required := range []bool{false, true} {
+		t.Run(map[bool]string{false: "best_effort", true: "required"}[required], func(t *testing.T) {
+			r, d := sampleRun(t, required)
+			other := d
+			other.DecisionID = "01990000-0000-7000-8000-000000000009"
+			var a, b *Pending
+			overlap := func(first, second func() error) {
+				t.Helper()
+				entered, release := make(chan struct{}), make(chan struct{})
+				unblock := sync.OnceFunc(func() { close(release) })
+				defer unblock()
+				var once sync.Once
+				r.writer.cfg.Recorder.SetSyncForTest(func(*os.File) error { once.Do(func() { close(entered); <-release }); return nil })
+				done := make(chan error, 2)
+				go func() { done <- first() }()
+				select {
+				case <-entered:
+				case err := <-done:
+					t.Fatalf("first append returned before sync: %v", err)
+				case <-time.After(testwait.Deadline(5 * time.Second)):
+					t.Fatal("sync did not start")
+				}
+				go func() { done <- second() }()
+				testwait.For(t, 5*time.Second, func() bool {
+					r.mu.Lock()
+					defer r.mu.Unlock()
+					return r.active == 2 || len(done) > 0
+				}, "second append did not start")
+				unblock()
+				for range 2 {
+					if err := <-done; err != nil {
+						t.Fatalf("overlap: %v", err)
+					}
+				}
+			}
+			overlap(func() error { var err error; a, err = r.Before(t.Context(), d); return err }, func() error { var err error; b, err = r.Before(t.Context(), other); return err })
+			if a == nil || b == nil {
+				t.Fatal("missing intent")
+			}
+			out := egressevidence.Outcome{Release: egressevidence.ReleaseComplete, ByteForm: egressevidence.ByteFormOriginal}
+			overlap(func() error { return a.Finish(t.Context(), out) }, func() error { return b.Finish(t.Context(), out) })
+			start, end := r.Seal()
+			if err := r.Observe(r.Scope(), egressevidence.CoverageSegment{SiteID: d.SiteID, Start: start, End: end, State: egressevidence.CoverageComplete}); err != nil {
+				t.Fatal(err)
+			}
+			if got := r.Report(); got.Status != "findings" || got.Observed.Decisions != 2 || !got.Observed.PairedAll {
+				t.Fatalf("lost paired evidence: %+v", got)
+			}
+		})
+	}
+}
+
+func TestRunWaitingAdmission(t *testing.T) {
+	for _, mode := range []string{"seal", "cancel", "timeout"} {
+		t.Run(mode, func(t *testing.T) {
+			r, d := sampleRun(t, true)
+			r.appendSlot <- struct{}{}
+			defer func() { <-r.appendSlot }()
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			if mode == "timeout" {
+				r.writer.cfg.Timeout = time.Millisecond
+			}
+			done := make(chan error, 1)
+			go func() { _, err := r.Before(ctx, d); done <- err }()
+			testwait.For(t, 5*time.Second, func() bool {
+				r.mu.Lock()
+				defer r.mu.Unlock()
+				return r.active == 1 || len(done) > 0
+			}, "no admission")
+			switch mode {
+			case "seal":
+				r.Seal()
+			case "cancel":
+				cancel()
+			}
+			select {
+			case err := <-done:
+				if !errors.Is(err, ErrWriterUnavailable) || !r.interrupted.Load() || r.writer.HealthError() != nil || r.writer.count != 0 {
+					t.Fatalf("waiting failure: %v", err)
+				}
+			case <-time.After(testwait.Deadline(time.Second)):
+				t.Fatal("waiting append did not stop")
+			}
+		})
 	}
 }

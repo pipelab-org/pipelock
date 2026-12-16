@@ -20,6 +20,8 @@ import (
 // run across scopes. A reload or restart needs a fresh run.
 type Run struct {
 	writer      *Writer
+	appendSlot  chan struct{}
+	sealed      chan struct{}
 	health      *egressevidence.HealthTracker
 	scope       egressevidence.HealthScope
 	required    bool
@@ -50,7 +52,10 @@ func NewRun(cfg WriterConfig, scope egressevidence.HealthScope, required bool) (
 	if err != nil {
 		return nil, err
 	}
-	return &Run{writer: w, health: h, scope: scope, required: required, start: time.Now().UTC()}, nil
+	return &Run{
+		writer: w, health: h, scope: scope, required: required, start: time.Now().UTC(),
+		appendSlot: make(chan struct{}, 1), sealed: make(chan struct{}),
+	}, nil
 }
 
 func (r *Run) Scope() egressevidence.HealthScope {
@@ -101,10 +106,35 @@ func (r *Run) Before(ctx context.Context, d egressevidence.Decision) (*Pending, 
 	if r.required {
 		d.PersistencePolicy = egressevidence.PersistenceRequired
 	}
-	if d.Phase != egressevidence.PhaseIntent || r.writer.Write(ctx, d) != nil {
+	if d.Phase != egressevidence.PhaseIntent || r.write(ctx, d) != nil {
 		return r.failedIntent()
 	}
 	return &Pending{run: r, intent: copyDecision(d)}, nil
+}
+
+// Share one deadline across queueing and durable confirmation. Never hold
+// the run lock over storage, so Seal can still stop waiting callers.
+func (r *Run) write(ctx context.Context, d egressevidence.Decision) error {
+	if ctx == nil {
+		return ErrWriterUnavailable
+	}
+	ctx, cancel := context.WithTimeout(ctx, r.writer.cfg.Timeout)
+	defer cancel()
+	select {
+	case r.appendSlot <- struct{}{}:
+		defer func() { <-r.appendSlot }()
+	case <-ctx.Done():
+		return ErrWriterUnavailable
+	case <-r.sealed:
+		return ErrWriterUnavailable
+	}
+	// The slot and seal can become ready together.
+	select {
+	case <-r.sealed:
+		return ErrWriterUnavailable
+	default:
+		return r.writer.Write(ctx, d)
+	}
 }
 
 func (r *Run) failedIntent() (*Pending, error) {
@@ -135,7 +165,7 @@ func (p *Pending) Finish(ctx context.Context, out egressevidence.Outcome) error 
 	d := p.intent
 	d.Phase = egressevidence.PhaseOutcome
 	d.Outcome = &out
-	if err := r.writer.Write(ctx, d); err != nil {
+	if err := r.write(ctx, d); err != nil {
 		r.Interrupt()
 		return err
 	}
@@ -152,6 +182,7 @@ func (r *Run) Seal() (time.Time, time.Time) {
 	defer r.mu.Unlock()
 	if r.end.IsZero() {
 		r.end = time.Now().UTC()
+		close(r.sealed)
 		if r.active > 0 {
 			r.Interrupt()
 		}
