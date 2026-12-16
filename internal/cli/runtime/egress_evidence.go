@@ -273,12 +273,19 @@ func newEgressEvidenceManager(
 	// unverified marker so an ungraceful exit can never leave an older run's
 	// clean verdict standing for this process.
 	initial := egresswriter.Report{Start: gen.run.Start(), Status: "unverified"}
-	if err := mgr.writeReportFile(gen.activationSeq, gen.reg, initial, gen.run.Session(), gen.policyHash, nil); err != nil {
+	if err := mgr.writeReportFile(reportWriteRequest{
+		gen:        gen.activationSeq,
+		reg:        gen.reg,
+		report:     initial,
+		session:    gen.run.Session(),
+		policyHash: gen.policyHash,
+		hooks:      mgr.reportHooksSnapshot(),
+	}); err != nil {
 		_ = gen.rec.Close()
 		return nil, fmt.Errorf("egress evidence startup report: %w", err)
 	}
 	if mgr.writeReportFn == nil {
-		mgr.syncReportDir()
+		mgr.syncReportDirWith(mgr.syncDirFn)
 	}
 	mgr.active = gen
 	mgr.activeRunPtr.Store(gen.run)
@@ -893,11 +900,12 @@ func (m *egressEvidenceManager) publishRetiredBounded(retired *egressGeneration,
 	if timeout <= 0 {
 		timeout = egressCloseTimeout
 	}
+	hooks := m.reportHooksSnapshot()
 	done := make(chan error, 1)
 	m.retireWG.Add(1)
 	go func() {
 		defer m.retireWG.Done()
-		m.publishRetired(retired, done)
+		m.publishRetired(retired, hooks, done)
 	}()
 	timer := time.NewTimer(timeout)
 	defer timer.Stop()
@@ -928,7 +936,33 @@ func (m *egressEvidenceManager) publishRetiredBounded(retired *egressGeneration,
 	}
 }
 
-func (m *egressEvidenceManager) publishRetired(retired *egressGeneration, done chan<- error) {
+type reportWriteHooks struct {
+	writeFn    func(string, []byte, os.FileMode) error
+	syncTempFn func(*os.File) error
+	renameFn   func(string, string) error
+	syncDirFn  func(string) error
+}
+
+type reportWriteRequest struct {
+	gen         uint64
+	reg         *egressevidence.Registry
+	report      egresswriter.Report
+	session     string
+	policyHash  string
+	shouldAbort func() bool
+	hooks       reportWriteHooks
+}
+
+func (m *egressEvidenceManager) reportHooksSnapshot() reportWriteHooks {
+	return reportWriteHooks{
+		writeFn:    m.writeReportFn,
+		syncTempFn: m.syncTempFn,
+		renameFn:   m.renameReportFn,
+		syncDirFn:  m.syncDirFn,
+	}
+}
+
+func (m *egressEvidenceManager) publishRetired(retired *egressGeneration, hooks reportWriteHooks, done chan<- error) {
 	m.publishMu.Lock()
 	defer m.publishMu.Unlock()
 
@@ -951,7 +985,15 @@ func (m *egressEvidenceManager) publishRetired(retired *egressGeneration, done c
 		done <- nil
 		return
 	}
-	err := m.writeReportFile(retired.activationSeq, retired.reg, report, retired.run.Session(), retired.policyHash, shouldAbort)
+	err := m.writeReportFile(reportWriteRequest{
+		gen:         retired.activationSeq,
+		reg:         retired.reg,
+		report:      report,
+		session:     retired.run.Session(),
+		policyHash:  retired.policyHash,
+		shouldAbort: shouldAbort,
+		hooks:       hooks,
+	})
 	if errors.Is(err, errReportPublishAborted) {
 		done <- nil
 		return
@@ -973,10 +1015,11 @@ func (m *egressEvidenceManager) publishRetired(retired *egressGeneration, done c
 	if !aborted {
 		// Deliver completion immediately once rename and live-state commit have
 		// linearized so a slow best-effort directory sync cannot revoke an
-		// already-installed clean report.
+		// already-installed clean report. Use the pre-captured hooks snapshot so
+		// post-done sync never races with callers updating test hooks.
 		done <- err
-		if err == nil && m.writeReportFn == nil {
-			m.syncReportDir()
+		if err == nil && hooks.writeFn == nil {
+			m.syncReportDirWith(hooks.syncDirFn)
 		}
 		return
 	}
@@ -986,33 +1029,33 @@ func (m *egressEvidenceManager) publishRetired(retired *egressGeneration, done c
 	if wroteClean {
 		unverified := report
 		unverified.Status = "unverified"
-		if m.writeReportFile(retired.activationSeq, retired.reg, unverified, retired.run.Session(), retired.policyHash, nil) == nil && m.writeReportFn == nil {
-			m.syncReportDir()
+		if m.writeReportFile(reportWriteRequest{
+			gen:        retired.activationSeq,
+			reg:        retired.reg,
+			report:     unverified,
+			session:    retired.run.Session(),
+			policyHash: retired.policyHash,
+			hooks:      hooks,
+		}) == nil && hooks.writeFn == nil {
+			m.syncReportDirWith(hooks.syncDirFn)
 		}
 	}
 	done <- nil
 }
 
-func (m *egressEvidenceManager) writeReportFile(
-	gen uint64,
-	reg *egressevidence.Registry,
-	report egresswriter.Report,
-	session string,
-	policyHash string,
-	shouldAbort func() bool,
-) error {
-	regHash, err := egress.RegistryHash(reg)
+func (m *egressEvidenceManager) writeReportFile(req reportWriteRequest) error {
+	regHash, err := egress.RegistryHash(req.reg)
 	if err != nil {
 		return err
 	}
 	doc := EgressEvidenceReportFile{
 		Scope:        proxy.ReverseProxyEgressScope,
 		ProcessID:    m.processID,
-		Generation:   gen,
-		RunSession:   session,
+		Generation:   req.gen,
+		RunSession:   req.session,
 		RegistryHash: regHash,
-		PolicyHash:   policyHash,
-		Report:       report,
+		PolicyHash:   req.policyHash,
+		Report:       req.report,
 	}
 	raw, err := json.MarshalIndent(doc, "", "  ")
 	if err != nil {
@@ -1020,13 +1063,13 @@ func (m *egressEvidenceManager) writeReportFile(
 	}
 	raw = append(raw, '\n')
 	dst := filepath.Clean(filepath.Join(m.reportDir, egressEvidenceReportFile))
-	if m.writeReportFn != nil {
-		if err := m.writeReportFn(dst, raw, 0o600); err != nil {
+	if req.hooks.writeFn != nil {
+		if err := req.hooks.writeFn(dst, raw, 0o600); err != nil {
 			return m.removeStaleReportOnFailure(dst, err)
 		}
 		return nil
 	}
-	if err := m.prepareAndCommitReportFile(dst, raw, shouldAbort); err != nil {
+	if err := m.prepareAndCommitReportFile(dst, raw, req.shouldAbort, req.hooks); err != nil {
 		if errors.Is(err, errReportPublishAborted) {
 			return err
 		}
@@ -1038,7 +1081,7 @@ func (m *egressEvidenceManager) writeReportFile(
 // prepareAndCommitReportFile writes and fsyncs a temporary file in m.reportDir,
 // then checks shouldAbort before renaming so a timed-out or superseded
 // publisher discards its temp file instead of replacing dst.
-func (m *egressEvidenceManager) prepareAndCommitReportFile(dst string, raw []byte, shouldAbort func() bool) error {
+func (m *egressEvidenceManager) prepareAndCommitReportFile(dst string, raw []byte, shouldAbort func() bool, hooks reportWriteHooks) error {
 	dir := filepath.Clean(m.reportDir)
 	tmp, err := os.CreateTemp(dir, ".last-report-*.tmp")
 	if err != nil {
@@ -1059,7 +1102,7 @@ func (m *egressEvidenceManager) prepareAndCommitReportFile(dst string, raw []byt
 		_ = tmp.Close()
 		return err
 	}
-	syncFn := m.syncTempFn
+	syncFn := hooks.syncTempFn
 	if syncFn == nil {
 		syncFn = (*os.File).Sync
 	}
@@ -1074,7 +1117,7 @@ func (m *egressEvidenceManager) prepareAndCommitReportFile(dst string, raw []byt
 	if shouldAbort != nil && shouldAbort() {
 		return errReportPublishAborted
 	}
-	renameFn := m.renameReportFn
+	renameFn := hooks.renameFn
 	if renameFn == nil {
 		renameFn = os.Rename
 	}
@@ -1085,10 +1128,10 @@ func (m *egressEvidenceManager) prepareAndCommitReportFile(dst string, raw []byt
 	return nil
 }
 
-func (m *egressEvidenceManager) syncReportDir() {
+func (m *egressEvidenceManager) syncReportDirWith(syncDirFn func(string) error) {
 	dir := filepath.Clean(m.reportDir)
-	if m.syncDirFn != nil {
-		_ = m.syncDirFn(dir)
+	if syncDirFn != nil {
+		_ = syncDirFn(dir)
 		return
 	}
 	if df, err := os.Open(dir); err == nil { // #nosec G304 -- dir is manager-owned cleaned reportDir
