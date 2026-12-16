@@ -426,8 +426,14 @@ func (s *Server) Start(ctx context.Context) (startErr error) {
 				startErr = errors.Join(startErr, err)
 			}
 		}
-		if err := s.egressEvidence.Close(proxyDrainIncomplete); err != nil {
-			startErr = errors.Join(startErr, err)
+		s.reloadMu.Lock()
+		s.shuttingDown.Store(true)
+		retiredEgress, finishEgressClose := s.egressEvidence.BeginClose()
+		s.reloadMu.Unlock()
+		if finishEgressClose {
+			if err := s.egressEvidence.FinishClose(retiredEgress, proxyDrainIncomplete); err != nil {
+				startErr = errors.Join(startErr, err)
+			}
 		}
 	}()
 

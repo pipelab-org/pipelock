@@ -18,6 +18,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -457,7 +458,17 @@ func newTestEgressManager(t *testing.T, mut func(*config.Config)) (*egressEviden
 
 func TestServerEgressEvidenceReportFailure(t *testing.T) {
 	m, _, _, _ := newTestEgressManager(t, nil)
-	if err := os.Mkdir(filepath.Join(m.reportDir, egressEvidenceReportFile), 0o750); err != nil {
+	reportPath := filepath.Join(m.reportDir, egressEvidenceReportFile)
+	// Startup writes an explicit unverified marker so a prior process's clean
+	// report never survives an ungraceful exit.
+	startupDoc := readReportFile(t, m.recDir)
+	if startupDoc.Report.Status != "unverified" || startupDoc.ProcessID == "" {
+		t.Fatalf("startup report = %+v, want unverified with process_id", startupDoc)
+	}
+	if err := os.Remove(reportPath); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(reportPath, 0o750); err != nil {
 		t.Fatal(err)
 	}
 	if err := m.Close(false); err == nil {
@@ -474,6 +485,10 @@ func TestServerEgressEvidencePublicationFailureRemovesStaleReport(t *testing.T) 
 	if doc1.Report.Status != "checked_no_findings" {
 		t.Fatalf("gen1 report = %+v, want checked_no_findings", doc1)
 	}
+	stats1, ok := m.Stats()
+	if !ok || !ReportFileMatchesStats(doc1, stats1) {
+		t.Fatalf("expected gen1 report to match live stats: doc=%+v stats=%+v", doc1, stats1)
+	}
 	m.writeReportFn = func(string, []byte, os.FileMode) error {
 		return errors.New("simulated disk full")
 	}
@@ -486,6 +501,33 @@ func TestServerEgressEvidencePublicationFailureRemovesStaleReport(t *testing.T) 
 	stats, ok := m.Stats()
 	if !ok || stats.LastClosedRun == nil || stats.LastClosedRun.Status != "unverified" {
 		t.Fatalf("stats after failed publication = (%+v, %v), want last_closed_run=unverified", stats, ok)
+	}
+	// Even if a prior clean file remained readable (for example on a read-only
+	// mount where removal also fails), ReportFileMatchesStats detects the
+	// generation/session/status mismatch against live /stats.
+	if ReportFileMatchesStats(doc1, stats) {
+		t.Fatalf("stale gen1 report falsely matched post-failure stats: doc=%+v stats=%+v", doc1, stats)
+	}
+
+	// Starting a new process manager against the same flight_recorder.dir must
+	// immediately overwrite any prior process's clean last-report.json with an
+	// unverified marker carrying a distinct process_id.
+	m2, cfg2, sc2, stats2 := newTestEgressManager(t, nil)
+	if err := m2.Close(false); err != nil {
+		t.Fatalf("m2 clean Close: %v", err)
+	}
+	cleanDoc := readReportFile(t, m2.recDir)
+	if cleanDoc.Report.Status != "checked_no_findings" {
+		t.Fatalf("m2 clean report = %+v, want checked_no_findings", cleanDoc)
+	}
+	m3, err := newEgressEvidenceManager(cfg2, m2.privKey, sc2, stats2)
+	if err != nil {
+		t.Fatalf("restart manager: %v", err)
+	}
+	t.Cleanup(func() { _ = m3.Close(false) })
+	restartedDoc := readReportFile(t, m2.recDir)
+	if restartedDoc.Report.Status != "unverified" || restartedDoc.ProcessID == "" || restartedDoc.ProcessID == cleanDoc.ProcessID {
+		t.Fatalf("post-restart startup report = %+v (prev process=%q), want unverified with fresh process_id", restartedDoc, cleanDoc.ProcessID)
 	}
 }
 
@@ -643,51 +685,117 @@ func TestServerEgressEvidenceRotateDrainsPinnedRequests(t *testing.T) {
 }
 
 func TestServerEgressEvidenceBoundedCloseTimeout(t *testing.T) {
-	m, cfg, sc, _ := newTestEgressManager(t, nil)
-	m.closeTimeout = 50 * time.Millisecond
-	unblock := make(chan struct{})
-	closeStarted := make(chan struct{})
-	m.closeRecFn = func(rec *recorder.Recorder) error {
-		close(closeStarted)
-		<-unblock
-		return rec.Close()
-	}
-
-	rotDone := make(chan error, 1)
-	go func() { rotDone <- m.Rotate(cfg, sc) }()
-
-	select {
-	case <-closeStarted:
-	case <-time.After(testwait.Deadline(2 * time.Second)):
-		t.Fatal("recorder close did not start")
-	}
-
-	// /stats must not block while recorder retirement is stalled.
-	if _, ok := m.Stats(); !ok {
-		t.Fatal("Stats returned false")
-	}
-
-	select {
-	case err := <-rotDone:
-		if err == nil {
-			t.Fatal("expected Rotate to report bounded close timeout")
+	t.Run("stalled_recorder_close_and_shutdown_wait_timeout", func(t *testing.T) {
+		m, cfg, sc, _ := newTestEgressManager(t, nil)
+		m.drainTimeout = 30 * time.Millisecond
+		m.closeTimeout = 50 * time.Millisecond
+		unblock := make(chan struct{})
+		var releaseOnce sync.Once
+		releaseUnblock := func() { releaseOnce.Do(func() { close(unblock) }) }
+		t.Cleanup(releaseUnblock)
+		closeStarted := make(chan struct{})
+		var closeCount atomic.Int32
+		m.closeRecFn = func(rec *recorder.Recorder) error {
+			if closeCount.Add(1) == 1 {
+				close(closeStarted)
+				<-unblock
+			}
+			return rec.Close()
 		}
-	case <-time.After(testwait.Deadline(2 * time.Second)):
-		close(unblock)
-		t.Fatal("Rotate blocked past bounded close timeout")
-	}
 
-	got, ok := m.LastClosedReport()
-	if !ok || got.Status != "unverified" {
-		t.Fatalf("stalled-close report = (%+v, %v), want unverified", got, ok)
-	}
+		rotDone := make(chan error, 1)
+		go func() { rotDone <- m.Rotate(cfg, sc) }()
 
-	// Release the stalled close and verify the manager retains ownership cleanly.
-	m.closeRecFn = nil
-	close(unblock)
-	if err := m.Close(false); err != nil {
-		t.Fatalf("Close after unblocking: %v", err)
-	}
+		select {
+		case <-closeStarted:
+		case <-time.After(testwait.Deadline(2 * time.Second)):
+			t.Fatal("recorder close did not start")
+		}
+
+		// /stats must not block while recorder retirement is stalled.
+		statsDone := make(chan bool, 1)
+		go func() {
+			_, ok := m.Stats()
+			statsDone <- ok
+		}()
+		select {
+		case ok := <-statsDone:
+			if !ok {
+				t.Fatal("Stats returned false")
+			}
+		case <-time.After(testwait.Deadline(2 * time.Second)):
+			releaseUnblock()
+			t.Fatal("Stats blocked while recorder retirement was stalled")
+		}
+
+		select {
+		case err := <-rotDone:
+			if err == nil {
+				t.Fatal("expected Rotate to report bounded close timeout")
+			}
+		case <-time.After(testwait.Deadline(2 * time.Second)):
+			releaseUnblock()
+			t.Fatal("Rotate blocked past bounded close timeout")
+		}
+
+		got, ok := m.LastClosedReport()
+		if !ok || got.Status != "unverified" {
+			t.Fatalf("stalled-close report = (%+v, %v), want unverified", got, ok)
+		}
+
+		// While the first stalled recorder close is still in flight, Close must
+		// report a timeout error when waitBudget expires without joining retireWG.
+		if err := m.Close(false); err == nil {
+			t.Fatal("expected Close to return cleanup timeout error while prior close is stalled")
+		}
+		releaseUnblock()
+	})
+
+	t.Run("stalled_report_publish_is_bounded_and_unverified", func(t *testing.T) {
+		m, cfg, sc, _ := newTestEgressManager(t, nil)
+		m.closeTimeout = 50 * time.Millisecond
+		unblock := make(chan struct{})
+		var releaseOnce sync.Once
+		releaseUnblock := func() { releaseOnce.Do(func() { close(unblock) }) }
+		t.Cleanup(releaseUnblock)
+		writeStarted := make(chan struct{})
+		m.writeReportFn = func(dst string, data []byte, mode os.FileMode) error {
+			close(writeStarted)
+			<-unblock
+			return nil
+		}
+
+		rotDone := make(chan error, 1)
+		go func() { rotDone <- m.Rotate(cfg, sc) }()
+
+		select {
+		case <-writeStarted:
+		case <-time.After(testwait.Deadline(2 * time.Second)):
+			t.Fatal("report publish did not start")
+		}
+
+		select {
+		case err := <-rotDone:
+			if err == nil {
+				t.Fatal("expected Rotate to report bounded report-publish timeout")
+			}
+		case <-time.After(testwait.Deadline(2 * time.Second)):
+			releaseUnblock()
+			t.Fatal("Rotate blocked past bounded report-publish timeout")
+		}
+
+		got, ok := m.LastClosedReport()
+		if !ok || got.Status != "unverified" {
+			t.Fatalf("stalled-publish report = (%+v, %v), want unverified", got, ok)
+		}
+
+		// Late write completion must not revert the timed-out run to verified.
+		m.writeReportFn = nil
+		releaseUnblock()
+		if err := m.Close(false); err != nil {
+			t.Fatalf("Close after unblocking publish: %v", err)
+		}
+	})
 }
 
 func TestServerEgressEvidenceCapacityRotation(t *testing.T) {
@@ -803,81 +911,383 @@ func TestServerEgressEvidenceCapacityRotation(t *testing.T) {
 }
 
 func TestServerReloadAbortsOnEgressPrepareFailure(t *testing.T) {
-	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		w.WriteHeader(http.StatusOK)
-	}))
-	t.Cleanup(upstream.Close)
+	newReloadServer := func(t *testing.T, requireReceipts bool) (*Server, string, string) {
+		t.Helper()
+		upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(http.StatusOK)
+		}))
+		t.Cleanup(upstream.Close)
 
-	tmp := t.TempDir()
-	recDir := filepath.Join(tmp, "recorder")
-	keyPath := writeTestReceiptSigningKey(t, tmp)
-	cfgYAML := strings.Join([]string{
-		"mode: balanced",
-		"dlp:",
-		"  scan_env: false",
-		"request_body_scanning:",
-		"  enabled: true",
-		"  action: block",
-		"  scan_headers: true",
-		"  header_mode: all",
-		"reverse_proxy:",
-		"  enabled: true",
-		"  listen: " + freeLoopbackAddr(t),
-		"  upstream: " + upstream.URL,
-		"flight_recorder:",
-		"  enabled: true",
-		"  dir: " + recDir,
-		"  signing_key_path: " + keyPath,
-		"  sign_checkpoints: true",
-		"  evidence_health:",
-		"    enabled: true",
-	}, "\n") + "\n"
-	cfgPath := filepath.Join(tmp, "pipelock.yaml")
-	if err := os.WriteFile(cfgPath, []byte(cfgYAML), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	var outBuf, errBuf bytes.Buffer
-	srv, err := NewServer(ServerOpts{
-		ConfigFile:    cfgPath,
-		Listen:        freeLoopbackAddr(t),
-		ListenChanged: true,
-		Stdout:        &outBuf,
-		Stderr:        &errBuf,
-	})
-	if err != nil {
-		t.Fatalf("NewServer: %v", err)
-	}
-	t.Cleanup(func() {
-		if srv.egressEvidence != nil {
-			_ = srv.egressEvidence.Close(false)
+		tmp := t.TempDir()
+		recDir := filepath.Join(tmp, "recorder")
+		keyPath := writeTestReceiptSigningKey(t, tmp)
+		reqLine := "  require_receipts: false"
+		if requireReceipts {
+			reqLine = "  require_receipts: true"
 		}
-		if srv.proxy != nil {
-			srv.proxy.Close()
+		cfgYAML := strings.Join([]string{
+			"mode: balanced",
+			"dlp:",
+			"  scan_env: false",
+			"request_body_scanning:",
+			"  enabled: true",
+			"  action: block",
+			"  scan_headers: true",
+			"  header_mode: all",
+			"reverse_proxy:",
+			"  enabled: true",
+			"  listen: " + freeLoopbackAddr(t),
+			"  upstream: " + upstream.URL,
+			"flight_recorder:",
+			"  enabled: true",
+			"  dir: " + recDir,
+			"  signing_key_path: " + keyPath,
+			"  sign_checkpoints: true",
+			reqLine,
+			"  evidence_health:",
+			"    enabled: true",
+		}, "\n") + "\n"
+		cfgPath := filepath.Join(tmp, "pipelock.yaml")
+		if err := os.WriteFile(cfgPath, []byte(cfgYAML), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		var outBuf, errBuf bytes.Buffer
+		srv, err := NewServer(ServerOpts{
+			ConfigFile:    cfgPath,
+			Listen:        freeLoopbackAddr(t),
+			ListenChanged: true,
+			Stdout:        &outBuf,
+			Stderr:        &errBuf,
+		})
+		if err != nil {
+			t.Fatalf("NewServer: %v", err)
+		}
+		t.Cleanup(func() {
+			if srv.proxy != nil {
+				srv.proxy.Close()
+			}
+			srv.cleanup()
+		})
+		return srv, cfgPath, tmp
+	}
+
+	t.Run("required_mode_aborts_reload", func(t *testing.T) {
+		srv, cfgPath, tmp := newReloadServer(t, true)
+		origRun := srv.egressEvidence.RunPtr().Load()
+		origMode := srv.proxy.ConfigPtr().Load().Mode
+
+		blocker := filepath.Join(tmp, "not-a-dir")
+		if err := os.WriteFile(blocker, []byte("x"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		srv.egressEvidence.recDir = blocker
+
+		newCfg, err := config.Load(cfgPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		newCfg.Mode = config.ModeStrict
+		if err := srv.Reload(newCfg); err == nil {
+			t.Fatal("expected Reload to abort under require_receipts when replacement egress run preparation fails")
+		}
+		if srv.proxy.ConfigPtr().Load().Mode != origMode {
+			t.Fatalf("live mode changed to %q after failed reload, want %q", srv.proxy.ConfigPtr().Load().Mode, origMode)
+		}
+		if srv.egressEvidence.RunPtr().Load() != origRun {
+			t.Fatal("active egress run changed after failed reload")
 		}
 	})
 
-	origRun := srv.egressEvidence.RunPtr().Load()
-	origMode := srv.proxy.ConfigPtr().Load().Mode
+	t.Run("best_effort_allows_security_reload_and_detaches_run", func(t *testing.T) {
+		srv, cfgPath, tmp := newReloadServer(t, false)
 
-	// Point recDir at a regular file so replacement recorder creation fails.
-	blocker := filepath.Join(tmp, "not-a-dir")
-	if err := os.WriteFile(blocker, []byte("x"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	srv.egressEvidence.recDir = blocker
+		blocker := filepath.Join(tmp, "not-a-dir")
+		if err := os.WriteFile(blocker, []byte("x"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		srv.egressEvidence.recDir = blocker
 
-	newCfg, err := config.Load(cfgPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	newCfg.Mode = config.ModeStrict
-	if err := srv.Reload(newCfg); err == nil {
-		t.Fatal("expected Reload to abort when replacement egress run preparation fails")
-	}
-	if srv.proxy.ConfigPtr().Load().Mode != origMode {
-		t.Fatalf("live mode changed to %q after failed reload, want %q", srv.proxy.ConfigPtr().Load().Mode, origMode)
-	}
-	if srv.egressEvidence.RunPtr().Load() != origRun {
-		t.Fatal("active egress run changed after failed reload")
-	}
+		newCfg, err := config.Load(cfgPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		newCfg.Mode = config.ModeStrict
+		if err := srv.Reload(newCfg); err != nil {
+			t.Fatalf("best-effort security reload rejected: %v", err)
+		}
+		if srv.proxy.ConfigPtr().Load().Mode != config.ModeStrict {
+			t.Fatalf("live mode = %q, want strict", srv.proxy.ConfigPtr().Load().Mode)
+		}
+		if srv.egressEvidence.RunPtr().Load() != nil {
+			t.Fatal("expected active egress run to detach when best-effort replacement fails")
+		}
+		got, ok := srv.egressEvidence.LastClosedReport()
+		if !ok || got.Status != "unverified" {
+			t.Fatalf("detached run report = (%+v, %v), want unverified", got, ok)
+		}
+	})
+
+	t.Run("require_receipts_reload_rejected_without_egress_manager", func(t *testing.T) {
+		srv, cfgPath, _ := newReloadServer(t, false)
+		_ = srv.egressEvidence.Close(true)
+		srv.egressEvidence = nil
+
+		newCfg, err := config.Load(cfgPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		newCfg.FlightRecorder.RequireReceipts = true
+		if err := srv.Reload(newCfg); err == nil {
+			t.Fatal("expected Reload enabling require_receipts without egress manager to be rejected")
+		}
+		if srv.proxy.ConfigPtr().Load().FlightRecorder.RequireReceipts {
+			t.Fatal("require_receipts unexpectedly activated without egress manager")
+		}
+	})
+
+	t.Run("closed_manager_aborts_reload_without_committing_policy", func(t *testing.T) {
+		srv, cfgPath, _ := newReloadServer(t, false)
+		origMode := srv.proxy.ConfigPtr().Load().Mode
+		if err := srv.egressEvidence.Close(false); err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+		newCfg, err := config.Load(cfgPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		newCfg.Mode = config.ModeStrict
+		if err := srv.Reload(newCfg); err == nil {
+			t.Fatal("expected Reload to fail when egress manager is already closed")
+		}
+		if srv.proxy.ConfigPtr().Load().Mode != origMode {
+			t.Fatalf("live mode changed to %q after closed-manager reload refusal, want %q", srv.proxy.ConfigPtr().Load().Mode, origMode)
+		}
+	})
+}
+
+func TestServerEgressEvidenceLifecycleHardening(t *testing.T) {
+	t.Run("activation_ordered_report_publication_across_concurrent_reload_and_capacity", func(t *testing.T) {
+		m, cfg, sc, _ := newTestEgressManager(t, nil)
+		t.Cleanup(func() { _ = m.Close(false) })
+
+		// Stage a reload generation BEFORE a capacity rotation runs so the
+		// staged reload gets a lower scopeGen than the capacity replacement.
+		staged, err := m.PrepareRotate(cfg, sc)
+		if err != nil {
+			t.Fatalf("PrepareRotate: %v", err)
+		}
+		fullRun := m.RunPtr().Load()
+		capRun, capRel, err := m.RotateOnCapacity(fullRun)
+		if err != nil {
+			staged.Abort()
+			t.Fatalf("RotateOnCapacity: %v", err)
+		}
+		capRel()
+
+		// Now publish the earlier-staged reload generation AFTER capRun.
+		retiredCap, ok := staged.Publish()
+		if !ok || retiredCap == nil || retiredCap.run != capRun {
+			t.Fatalf("staged.Publish = (%v, %v), want retired capRun", retiredCap, ok)
+		}
+		if err := m.FinalizeRetired(retiredCap, false, egressevidence.CoverageReasonReloadGap); err != nil {
+			t.Fatalf("FinalizeRetired(capRun): %v", err)
+		}
+		reloadSession := m.RunPtr().Load().Session()
+		if err := m.Close(false); err != nil {
+			t.Fatalf("Close(reloadRun): %v", err)
+		}
+		doc := readReportFile(t, m.recDir)
+		if doc.RunSession != reloadSession || doc.Report.Status != "checked_no_findings" {
+			t.Fatalf("final report = %+v, want reload session %q checked_no_findings (not dropped as stale)", doc, reloadSession)
+		}
+	})
+
+	t.Run("coverage_window_starts_at_activation_not_preparation", func(t *testing.T) {
+		m, cfg, sc, _ := newTestEgressManager(t, nil)
+		t.Cleanup(func() { _ = m.Close(false) })
+
+		staged, err := m.PrepareRotate(cfg, sc)
+		if err != nil {
+			t.Fatalf("PrepareRotate: %v", err)
+		}
+		prepStart := staged.gen.run.Start()
+		testwait.For(t, time.Second, func() bool {
+			return time.Now().UTC().After(prepStart.Add(20 * time.Millisecond))
+		}, "wall clock advances after preparation")
+
+		beforePublish := time.Now().UTC()
+		retired, ok := staged.Publish()
+		if !ok {
+			t.Fatal("staged.Publish returned false")
+		}
+		_ = m.FinalizeRetired(retired, false, egressevidence.CoverageReasonReloadGap)
+		activeStart := m.RunPtr().Load().Start()
+		if activeStart.Before(beforePublish) {
+			t.Fatalf("active run start %v precedes publish time %v (prep=%v)", activeStart, beforePublish, prepStart)
+		}
+	})
+
+	t.Run("off_lock_health_probe_does_not_block_publish_or_stats", func(t *testing.T) {
+		m, cfg, sc, _ := newTestEgressManager(t, nil)
+		t.Cleanup(func() { _ = m.Close(false) })
+
+		probeStarted := make(chan struct{})
+		releaseProbe := make(chan struct{})
+		var releaseOnce sync.Once
+		unlockProbe := func() { releaseOnce.Do(func() { close(releaseProbe) }) }
+		t.Cleanup(unlockProbe)
+		var blockedOnce sync.Once
+		m.healthCheckFn = func() bool {
+			blockedOnce.Do(func() {
+				close(probeStarted)
+				<-releaseProbe
+			})
+			return true
+		}
+
+		staged, err := m.PrepareRotate(cfg, sc)
+		if err != nil {
+			t.Fatalf("PrepareRotate: %v", err)
+		}
+		obsDone := make(chan struct{})
+		go func() {
+			defer close(obsDone)
+			m.ObserveInterval(time.Now().UTC())
+		}()
+		select {
+		case <-probeStarted:
+		case <-time.After(testwait.Deadline(2 * time.Second)):
+			t.Fatal("ObserveInterval probe did not start")
+		}
+
+		pubDone := make(chan *egressGeneration, 1)
+		go func() {
+			ret, ok := staged.Publish()
+			if ok {
+				pubDone <- ret
+			} else {
+				pubDone <- nil
+			}
+		}()
+		var retired *egressGeneration
+		select {
+		case retired = <-pubDone:
+			if retired == nil {
+				t.Fatal("Publish failed while health probe was stalled")
+			}
+		case <-time.After(testwait.Deadline(2 * time.Second)):
+			unlockProbe()
+			t.Fatal("Publish blocked behind stalled health probe")
+		}
+
+		statsDone := make(chan bool, 1)
+		go func() {
+			_, ok := m.Stats()
+			statsDone <- ok
+		}()
+		select {
+		case ok := <-statsDone:
+			if !ok {
+				t.Fatal("Stats returned false")
+			}
+		case <-time.After(testwait.Deadline(2 * time.Second)):
+			unlockProbe()
+			t.Fatal("Stats blocked behind stalled health probe")
+		}
+
+		unlockProbe()
+		<-obsDone
+		if err := m.FinalizeRetired(retired, false, egressevidence.CoverageReasonReloadGap); err != nil {
+			t.Fatalf("FinalizeRetired: %v", err)
+		}
+	})
+
+	t.Run("full_run_health_sample_before_capacity_rotation_stays_verified", func(t *testing.T) {
+		m, cfg, sc, _ := newTestEgressManager(t, nil)
+		m.maxDecisions = 1
+		t.Cleanup(func() { _ = m.Close(false) })
+		if err := m.Rotate(cfg, sc); err != nil {
+			t.Fatalf("Rotate to maxDecisions=1: %v", err)
+		}
+		fullRun := m.RunPtr().Load()
+		reg := fullRun.Registry()
+		site, ok := reg.Lookup(proxy.SiteReverseBodyOriginal)
+		if !ok {
+			t.Fatal("missing SiteReverseBodyOriginal")
+		}
+		ticket, err := fullRun.BeforeRotatable(t.Context(), egressevidence.Decision{
+			Version:            egressevidence.ContractVersion,
+			ActionID:           "01990000-0000-7000-8000-000000000061",
+			DecisionID:         "01990000-0000-7000-8000-000000000062",
+			SiteID:             site.ID,
+			Plane:              site.Plane,
+			Transport:          site.Transport,
+			Location:           site.Location,
+			View:               site.View,
+			Boundary:           site.Boundary,
+			Phase:              egressevidence.PhaseIntent,
+			DestinationKind:    egressevidence.DestinationNetwork,
+			DestinationRef:     "api.vendor.example",
+			PatternClass:       egressevidence.PatternConfigured,
+			RuleID:             "syntheticmarker",
+			FindingDisposition: egressevidence.FindingBlock,
+			PlannedByteForm:    egressevidence.ByteFormNone,
+			Authorization:      egressevidence.Authorization{Kind: egressevidence.AuthorizationNone},
+		})
+		if err != nil {
+			t.Fatalf("BeforeRotatable: %v", err)
+		}
+		if err := ticket.Finish(t.Context(), egressevidence.Outcome{
+			Release:  egressevidence.ReleaseNone,
+			ByteForm: egressevidence.ByteFormNone,
+		}); err != nil {
+			t.Fatalf("Finish: %v", err)
+		}
+		// Sample health AFTER reaching capacity (at a closed past/now timestamp)
+		// and BEFORE capacity rotation.
+		testwait.For(t, time.Second, func() bool {
+			return time.Now().UTC().After(fullRun.Start())
+		}, "wall clock advances past fullRun start")
+		m.ObserveInterval(time.Now().UTC())
+		if fullRun.Interrupted() {
+			t.Fatal("health sample interrupted healthy full run before rotation")
+		}
+		_, rel, err := m.RotateOnCapacity(fullRun)
+		if err != nil {
+			t.Fatalf("RotateOnCapacity: %v", err)
+		}
+		rel()
+		testwait.For(t, 5*time.Second, func() bool {
+			got, ok := m.LastClosedReport()
+			return ok && got.Status == "findings" && got.Observed.Decisions == 1 && got.Observed.PairedAll
+		}, "full run sampled before rotation publishes findings")
+	})
+
+	t.Run("profile_scoped_registry_generic_vs_submit", func(t *testing.T) {
+		mGeneric, _, _, _ := newTestEgressManager(t, func(c *config.Config) {
+			c.ReverseProxy.Profile = ""
+		})
+		if _, ok := mGeneric.RunPtr().Load().Registry().Lookup(proxy.SiteReverseURLTarget); ok {
+			t.Fatal("generic profile manager must not register SiteReverseURLTarget")
+		}
+		if err := mGeneric.Close(false); err != nil {
+			t.Fatalf("generic Close: %v", err)
+		}
+		if got, ok := mGeneric.LastClosedReport(); !ok || got.Status != "checked_no_findings" {
+			t.Fatalf("generic profile clean report = (%+v, %v), want checked_no_findings", got, ok)
+		}
+
+		mSubmit, _, _, _ := newTestEgressManager(t, func(c *config.Config) {
+			c.ReverseProxy.Profile = config.ReverseProxyProfileSubmit
+		})
+		if _, ok := mSubmit.RunPtr().Load().Registry().Lookup(proxy.SiteReverseURLTarget); !ok {
+			t.Fatal("submit profile manager must register SiteReverseURLTarget")
+		}
+		if err := mSubmit.Close(false); err != nil {
+			t.Fatalf("submit Close: %v", err)
+		}
+		if got, ok := mSubmit.LastClosedReport(); !ok || got.Status != "checked_no_findings" {
+			t.Fatalf("submit profile clean report = (%+v, %v), want checked_no_findings", got, ok)
+		}
+	})
 }

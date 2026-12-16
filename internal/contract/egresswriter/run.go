@@ -74,6 +74,26 @@ func (r *Run) Start() time.Time {
 	if r == nil {
 		return time.Time{}
 	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.start
+}
+
+// Activate sets the run's UTC opening timestamp when a pre-staged run becomes
+// live. Once retirement, sealing, or any admission has started, Activate is a
+// no-op and returns the existing opening timestamp.
+func (r *Run) Activate(at time.Time) time.Time {
+	if r == nil {
+		return time.Time{}
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.retiring || !r.end.IsZero() || r.active > 0 || r.users > 0 {
+		return r.start
+	}
+	if !at.IsZero() {
+		r.start = at.UTC()
+	}
 	return r.start
 }
 

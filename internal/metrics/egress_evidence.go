@@ -17,16 +17,19 @@ type EgressEvidenceDecisionSummary struct {
 
 // EgressEvidenceRunReport mirrors egresswriter.Report for /stats JSON.
 type EgressEvidenceRunReport struct {
-	Start    time.Time                     `json:"start"`
-	End      time.Time                     `json:"end"`
-	Status   string                        `json:"status"`
-	Observed EgressEvidenceDecisionSummary `json:"observed"`
+	Generation uint64                        `json:"generation,omitempty"`
+	RunSession string                        `json:"run_session,omitempty"`
+	Start      time.Time                     `json:"start"`
+	End        time.Time                     `json:"end"`
+	Status     string                        `json:"status"`
+	Observed   EgressEvidenceDecisionSummary `json:"observed"`
 }
 
 // EgressEvidenceStats reports the scoped signed egress-evidence run state on /stats.
 // Scope names only the wired surface; it never claims whole-proxy coverage.
 type EgressEvidenceStats struct {
 	Scope         string                   `json:"scope"`
+	ProcessID     string                   `json:"process_id,omitempty"`
 	CurrentRun    *EgressEvidenceRunReport `json:"current_run,omitempty"`
 	LastClosedRun *EgressEvidenceRunReport `json:"last_closed_run,omitempty"`
 }

@@ -272,6 +272,7 @@ type Server struct {
 	// pointer publication; the server-level gates also depend on s.stateMu-backed
 	// mirrors such as mcpToolExtraPoison.
 	reloadMu             sync.Mutex
+	shuttingDown         atomic.Bool         // set under reloadMu on shutdown so reloads never race teardown
 	reloadOutcome        proxy.ReloadOutcome // guarded by reloadMu
 	reloadDurablePending bool                // Conductor owns final success until durable activation
 

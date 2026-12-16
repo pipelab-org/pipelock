@@ -77,10 +77,28 @@ var reverseProxyWiredSites = []egressevidence.Site{
 	},
 }
 
-// ReverseProxyEgressRegistry returns a fresh immutable registry of the wired
+// ReverseProxyEgressRegistry returns a fresh immutable registry of all wired
 // reverse-proxy classification boundaries.
 func ReverseProxyEgressRegistry() (*egressevidence.Registry, error) {
 	return egressevidence.NewRegistry(reverseProxyWiredSites)
+}
+
+// ReverseProxyEgressRegistryForProfile returns a fresh immutable registry
+// scoped to the reverse-proxy profile. In the generic profile, full URL-target
+// scanning is not executed on the request path, so SiteReverseURLTarget is
+// omitted instead of falsely claimed as covered.
+func ReverseProxyEgressRegistryForProfile(profile string) (*egressevidence.Registry, error) {
+	if profile == config.ReverseProxyProfileSubmit {
+		return egressevidence.NewRegistry(reverseProxyWiredSites)
+	}
+	sites := make([]egressevidence.Site, 0, len(reverseProxyWiredSites)-1)
+	for _, s := range reverseProxyWiredSites {
+		if s.ID == SiteReverseURLTarget {
+			continue
+		}
+		sites = append(sites, s)
+	}
+	return egressevidence.NewRegistry(sites)
 }
 
 // AuthorizeReverseEgressDecision builds the WriterConfig.Authorize callback
@@ -352,25 +370,33 @@ func (t *reverseEgressTracker) admitIntent(ctx context.Context, d egressevidence
 		ticket, err := t.run.Before(ctx, d)
 		return t.run, ticket, err
 	}
-	run := t.run
-	ticket, err := run.BeforeRotatable(ctx, d)
-	if !errors.Is(err, egresswriter.ErrWriterCapacity) {
-		return run, ticket, err
-	}
-	nextRun, release, rotErr := t.rotateOnCapacity(run)
-	if rotErr != nil || nextRun == nil {
-		run.Interrupt()
-		if t.required {
-			return run, nil, egresswriter.ErrWriterUnavailable
+	const maxCapacityRotations = 4
+	for attempt := 0; ; attempt++ {
+		run := t.run
+		ticket, err := run.BeforeRotatable(ctx, d)
+		if !errors.Is(err, egresswriter.ErrWriterCapacity) {
+			return run, ticket, err
 		}
-		return run, nil, nil
+		if attempt >= maxCapacityRotations || ctx.Err() != nil {
+			run.Interrupt()
+			if t.required {
+				return run, nil, egresswriter.ErrWriterUnavailable
+			}
+			return run, nil, nil
+		}
+		nextRun, release, rotErr := t.rotateOnCapacity(run)
+		if rotErr != nil || nextRun == nil || nextRun == run {
+			run.Interrupt()
+			if t.required {
+				return run, nil, egresswriter.ErrWriterUnavailable
+			}
+			return run, nil, nil
+		}
+		if release != nil {
+			t.releases = append(t.releases, release)
+		}
+		t.run = nextRun
 	}
-	if release != nil {
-		t.releases = append(t.releases, release)
-	}
-	t.run = nextRun
-	ticket, err = nextRun.Before(ctx, d)
-	return nextRun, ticket, err
 }
 
 // recordBlocked emits a signed intent + unreleased outcome for a blocked DLP
@@ -440,6 +466,7 @@ func (t *reverseEgressTracker) recordAudienceAllows(
 	if t == nil || len(allows) == 0 {
 		return nil
 	}
+	allows = uniqueCredentialAudienceAllows(allows)
 	for _, allow := range allows {
 		cls := egressevidence.PatternConfigured
 		if config.IsCoreDLPPatternName(allow.PatternName) {

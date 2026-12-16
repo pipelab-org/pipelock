@@ -75,6 +75,10 @@ func (s *Server) executeReloadLocked(newCfg *config.Config, restoringPriorPolicy
 		}
 	}()
 
+	if s.shuttingDown.Load() {
+		return errors.New("rejected: server is shutting down")
+	}
+
 	// Reload is also called directly by the Conductor apply boundary and tests,
 	// not only by the file reloader. Reject reserved, unenforced DoW limits before
 	// any restart-only preservation or license teardown can mutate runtime state.
@@ -762,15 +766,33 @@ func (s *Server) executeReloadLocked(newCfg *config.Config, restoringPriorPolicy
 	newSc.SetDLPWarnHook(func(ctx context.Context, patternName, severity string) {
 		emitDLPWarn(s.logger, s.metrics, s.liveReceiptEmitter(), ctx, patternName, severity)
 	})
+	if newCfg.FlightRecorder.RequireReceipts && s.cfg != nil && s.cfg.ReverseProxy.Enabled && s.receiptWriter == nil && s.egressEvidence == nil {
+		newSc.Close()
+		rejectErr := errors.New("rejected: flight_recorder.require_receipts requires an active reverse-proxy egress evidence manager (restart required)")
+		_, _ = fmt.Fprintf(s.opts.Stderr, "WARNING: config reload rejected: %v\n", rejectErr)
+		s.logger.LogError(audit.NewResourceLogContext(configReloadAuditMethod, s.opts.ConfigFile), rejectErr)
+		return rejectErr
+	}
 	var stagedEgress *stagedEgressGeneration
+	var detachEgress bool
 	if s.egressEvidence != nil {
 		stagedEgress, err = s.egressEvidence.PrepareRotate(newCfg, newSc)
 		if err != nil {
-			newSc.Close()
-			rejectErr := fmt.Errorf("rejected: egress evidence run preparation failed: %w", err)
-			_, _ = fmt.Fprintf(s.opts.Stderr, "WARNING: config reload rejected: %v\n", rejectErr)
-			s.logger.LogError(audit.NewResourceLogContext(configReloadAuditMethod, s.opts.ConfigFile), rejectErr)
-			return rejectErr
+			if newCfg.FlightRecorder.RequireReceipts || errors.Is(err, errEgressManagerClosed) {
+				newSc.Close()
+				rejectErr := fmt.Errorf("rejected: egress evidence run preparation failed: %w", err)
+				_, _ = fmt.Fprintf(s.opts.Stderr, "WARNING: config reload rejected: %v\n", rejectErr)
+				s.logger.LogError(audit.NewResourceLogContext(configReloadAuditMethod, s.opts.ConfigFile), rejectErr)
+				return rejectErr
+			}
+			// Best-effort deployments must not block security policy reloads
+			// when optional egress evidence cannot open a replacement run.
+			// Detach the prior policy's run atomically at publication and seal
+			// it as interrupted so reports stay unverified.
+			detachEgress = true
+			_, _ = fmt.Fprintf(s.opts.Stderr, "WARNING: reverse-proxy egress evidence unavailable on reload (best-effort): %v\n", err)
+			s.logger.LogError(audit.NewResourceLogContext(configReloadAuditMethod, s.opts.ConfigFile),
+				fmt.Errorf("reverse-proxy egress evidence unavailable on reload (best-effort): %w", err))
 		}
 	}
 	// The controller must honor the candidate's kill-switch sources (its
@@ -784,10 +806,19 @@ func (s *Server) executeReloadLocked(newCfg *config.Config, restoringPriorPolicy
 	s.killswitch.PrepareReload(newCfg)
 	fireReloadBeforeProxySwapHook(s)
 	var retiredEgress *egressGeneration
-	var publishEgress func()
-	if stagedEgress != nil {
-		publishEgress = func() {
-			retiredEgress = stagedEgress.Publish()
+	var publishEgress func() bool
+	switch {
+	case stagedEgress != nil:
+		publishEgress = func() bool {
+			var ok bool
+			retiredEgress, ok = stagedEgress.Publish()
+			return ok
+		}
+	case detachEgress && s.egressEvidence != nil:
+		publishEgress = func() bool {
+			var ok bool
+			retiredEgress, ok = s.egressEvidence.DetachActive()
+			return ok
 		}
 	}
 	if !s.proxy.ReloadWithPublish(newCfg, newSc, publishEgress) {
@@ -822,7 +853,7 @@ func (s *Server) executeReloadLocked(newCfg *config.Config, restoringPriorPolicy
 	fireReloadAfterProxySwapHook(s)
 	s.refreshRuntimeState(oldCfg, newCfg, reloadBundleResult, s.proxy.ScannerPtr().Load())
 	if s.egressEvidence != nil && retiredEgress != nil {
-		if rotErr := s.egressEvidence.FinalizeRetired(retiredEgress, false, egressevidence.CoverageReasonReloadGap); rotErr != nil {
+		if rotErr := s.egressEvidence.FinalizeRetired(retiredEgress, detachEgress, egressevidence.CoverageReasonReloadGap); rotErr != nil {
 			s.logger.LogError(audit.NewResourceLogContext(configReloadAuditMethod, s.opts.ConfigFile),
 				fmt.Errorf("egress evidence run retirement failed: %w", rotErr))
 		}

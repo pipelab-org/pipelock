@@ -688,9 +688,7 @@ type Proxy struct {
 	agentServers         []httpstream.GatedServer // per-agent listeners (managed by CLI)
 	shutdownGrace        time.Duration            // graceful shutdown bound; zero means defaultShutdownGrace
 	startTime            time.Time
-	reloadSerialMu       sync.Mutex // serializes staging by concurrent Reload calls
-	reloadPublishMu      sync.Mutex // serializes ReloadWithPublish one-shot publish hooks
-	reloadPublishHook    atomic.Pointer[func()]
+	reloadSerialMu       sync.Mutex   // serializes staging by concurrent Reload calls
 	reloadMu             sync.RWMutex // serializes publication and coherent request-time runtime snapshots
 	ceeAdmissionLocked   func()       // test hook: called while a CEE admission owns reloadMu.RLock
 	connectCEEReady      func()       // test hook: between CONNECT's CEE snapshot and signal recording
@@ -2624,22 +2622,18 @@ func (p *Proxy) PrepareRequestPolicyBody(r *http.Request, in *requestPolicyInput
 // Only config values read per-request (mode, enforce, user-agent, blocklists,
 // DLP patterns, response scanning, etc.) take effect immediately.
 // ReloadWithPublish runs Reload while invoking onPublish inside p.reloadMu
-// right alongside the cfg/scanner pointer swaps so runtime-managed egress runs
-// activate atomically with the new policy.
-func (p *Proxy) ReloadWithPublish(cfg *config.Config, sc *scanner.Scanner, onPublish func()) bool {
-	if onPublish == nil {
-		return p.Reload(cfg, sc)
-	}
-	p.reloadPublishMu.Lock()
-	p.reloadPublishHook.Store(&onPublish)
-	defer func() {
-		p.reloadPublishHook.Store(nil)
-		p.reloadPublishMu.Unlock()
-	}()
-	return p.Reload(cfg, sc)
+// right before pointer publication so runtime-managed egress runs activate
+// atomically with the new policy. If onPublish returns false, publication
+// aborts before mutating live policy pointers and ReloadWithPublish returns false.
+func (p *Proxy) ReloadWithPublish(cfg *config.Config, sc *scanner.Scanner, onPublish func() bool) bool {
+	return p.reload(cfg, sc, onPublish)
 }
 
 func (p *Proxy) Reload(cfg *config.Config, sc *scanner.Scanner) bool {
+	return p.reload(cfg, sc, nil)
+}
+
+func (p *Proxy) reload(cfg *config.Config, sc *scanner.Scanner, onPublish func() bool) bool {
 	p.reloadSerialMu.Lock()
 	defer p.reloadSerialMu.Unlock()
 
@@ -2866,6 +2860,13 @@ func (p *Proxy) Reload(cfg *config.Config, sc *scanner.Scanner) bool {
 		}
 		receiptStage.v2.ResumeAt(seq, prev)
 	}
+	if onPublish != nil && !onPublish() {
+		sc.Close()
+		if newEd != nil {
+			newEd.Close()
+		}
+		return false
+	}
 	// A local observation window spanning policy generations is unverified.
 	defer p.metrics.BeginEgressTransition()()
 	// Apply only after receipt emission and chain hand-off succeed. Preparation
@@ -2962,9 +2963,6 @@ func (p *Proxy) Reload(cfg *config.Config, sc *scanner.Scanner) bool {
 	if !publishCfgBeforeRedaction {
 		p.cfgPtr.Store(cfg)
 		p.contractLoaderPtr.Store(contractLoader)
-	}
-	if fn := p.reloadPublishHook.Swap(nil); fn != nil {
-		(*fn)()
 	}
 	// Admission enforces a stored airlock tier without reading the airlock
 	// flag. Release only after the config that turns airlock off is visible,

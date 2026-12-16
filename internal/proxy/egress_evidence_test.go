@@ -767,3 +767,257 @@ func TestReverseProxyEgressEvidenceWarnModeRedactedBodyForm(t *testing.T) {
 		t.Fatalf("byte forms mismatch: transformedIntent=%v transformedOutcome=%v original=%v", sawTransformedIntent, sawTransformedOutcome, sawOriginal)
 	}
 }
+
+func TestReverseProxyEgressRegistryForProfile(t *testing.T) {
+	genericReg, err := ReverseProxyEgressRegistryForProfile("")
+	if err != nil {
+		t.Fatalf("generic registry: %v", err)
+	}
+	if _, ok := genericReg.Lookup(SiteReverseURLTarget); ok {
+		t.Fatal("generic profile registry must not include SiteReverseURLTarget")
+	}
+	for _, id := range []egressevidence.SiteID{
+		SiteReverseURLPath, SiteReverseHeader, SiteReverseBodyOriginal, SiteReverseBodyPostTransform,
+	} {
+		if _, ok := genericReg.Lookup(id); !ok {
+			t.Fatalf("generic profile registry missing %q", id)
+		}
+	}
+	submitReg, err := ReverseProxyEgressRegistryForProfile(config.ReverseProxyProfileSubmit)
+	if err != nil {
+		t.Fatalf("submit registry: %v", err)
+	}
+	if _, ok := submitReg.Lookup(SiteReverseURLTarget); !ok {
+		t.Fatal("submit profile registry must include SiteReverseURLTarget")
+	}
+}
+
+func TestReverseProxyEgressEvidenceDeduplicatesRepeatedAudienceAllows(t *testing.T) {
+	ghToken := "ghp_" + "A1B2C3D4E5F6G7H8I9J0K1L2M3N4O5P6Q7R8"
+	cfg := config.Defaults()
+	cfg.Internal = nil
+	cfg.DLP.ScanEnv = false
+	cfg.RequestBodyScanning.Enabled = true
+	cfg.RequestBodyScanning.Action = config.ActionBlock
+	cfg.RequestBodyScanning.ScanHeaders = true
+	cfg.RequestBodyScanning.HeaderMode = config.HeaderModeAll
+	cfg.FlightRecorder.Enabled = true
+	cfg.FlightRecorder.RequireReceipts = true
+	cfg.ApplyDefaults()
+
+	sc := scanner.MustNew(cfg)
+	t.Cleanup(sc.Close)
+
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec, err := recorder.NewWithScanner(recorder.Config{Enabled: true, Dir: t.TempDir(), Redact: true, SignCheckpoints: true}, sc, priv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = rec.Close() })
+
+	reg, err := ReverseProxyEgressRegistry()
+	if err != nil {
+		t.Fatal(err)
+	}
+	upstreamURL, err := url.Parse("https://api.github.com")
+	if err != nil {
+		t.Fatal(err)
+	}
+	run, err := egresswriter.NewRun(egresswriter.WriterConfig{
+		Registry:     reg,
+		Recorder:     rec,
+		Session:      "egress",
+		Principal:    "local",
+		Actor:        "pipelock",
+		PolicyHash:   cfg.CanonicalPolicyHash(),
+		Signer:       proxydecision.NewKeyedSigner(priv),
+		PublicKey:    pub,
+		Timeout:      time.Minute,
+		MaxDecisions: 100,
+		Authorize:    AuthorizeReverseEgressDecision(reg, cfg, sc, upstreamURL),
+	}, egressevidence.HealthScope{
+		Generation:    1,
+		AgentID:       "local",
+		SessionID:     ReverseProxyEgressScope,
+		DestinationID: "rp:dedup-audience",
+	}, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var cfgPtr atomic.Pointer[config.Config]
+	cfgPtr.Store(cfg)
+	var scPtr atomic.Pointer[scanner.Scanner]
+	scPtr.Store(sc)
+	var runPtr atomic.Pointer[egresswriter.Run]
+	runPtr.Store(run)
+
+	rp := NewReverseProxy(upstreamURL, &cfgPtr, &scPtr, audit.NewNop(), metrics.New(), nil, nil, nil)
+	attachTestReceiptEmitter(t, rp, cfg, sc, priv)
+	rp.SetEgressEvidenceRun(&runPtr)
+	rp.proxy.Transport = roundTripperFunc(func(r *http.Request) (*http.Response, error) {
+		httptrace.ContextClientTrace(r.Context()).WroteRequest(httptrace.WroteRequestInfo{})
+		return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: io.NopCloser(strings.NewReader("{}")), Request: r}, nil
+	})
+
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/repos", strings.NewReader(`{"ok":true}`))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Add("Authorization", "Bearer "+ghToken)
+	req.Header.Add("Authorization", "Bearer "+ghToken)
+	w := httptest.NewRecorder()
+	rp.ServeHTTP(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200 (body=%s)", w.Code, w.Body.String())
+	}
+	// Also verify recordCredentialAudienceAllows directly deduplicates a raw
+	// slice containing repeated allows before calling recordActiveAudienceAllows.
+	tr := &reverseEgressTracker{
+		run: run, required: true, ctx: t.Context(), sc: sc, upstream: upstreamURL,
+		actionID: "01990000-0000-7000-8000-000000000071", activeSite: SiteReverseHeader,
+	}
+	dupAllows := []scanner.CredentialAudienceAllow{
+		{PatternName: "GitHub Token", Destination: "api.github.com", Surface: "header"},
+		{PatternName: "GitHub Token", Destination: "api.github.com", Surface: "header"},
+		{PatternName: "GitHub Token", Destination: "api.github.com", Surface: "header"},
+	}
+	shard := receipt.EmitOpts{ContentScanContext: tr.withContext(t.Context())}
+	if err := rp.recordCredentialAudienceAllows(cfg, audit.NewMethodLogContext(http.MethodPost), dupAllows, http.MethodPost, "https://api.github.com/repos", "req-dedup", "local", shard); err != nil {
+		t.Fatalf("recordCredentialAudienceAllows: %v", err)
+	}
+	tr.finishUnreleased(t.Context())
+	start, end := run.Seal()
+	observeAllReverseSites(t, run, start, end)
+	got := run.Report()
+	// 1 deduplicated decision from the HTTP request + 1 deduplicated decision
+	// from the direct 3x duplicate slice = 2 total (not 5).
+	if got.Status != "findings" || got.Observed.Decisions != 2 || got.Observed.Paired != 2 || !got.Observed.PairedAll {
+		t.Fatalf("report = %+v, want findings with 2 deduplicated paired decisions", got)
+	}
+}
+
+func TestReverseProxyEgressEvidenceMultipleCapacityRotations(t *testing.T) {
+	cfg := config.Defaults()
+	cfg.Internal = nil
+	cfg.DLP.ScanEnv = false
+	cfg.DLP.Patterns = []config.DLPPattern{{
+		Name:     "SyntheticMarker",
+		Regex:    "BENIGN_EGRESS_MARKER",
+		Severity: config.SeverityHigh,
+	}}
+	cfg.RequestBodyScanning.Enabled = true
+	cfg.RequestBodyScanning.Action = config.ActionWarn
+	cfg.RequestBodyScanning.ScanHeaders = true
+	cfg.RequestBodyScanning.HeaderMode = config.HeaderModeAll
+	cfg.FlightRecorder.Enabled = true
+	cfg.FlightRecorder.RequireReceipts = true
+	cfg.ApplyDefaults()
+
+	sc := scanner.MustNew(cfg)
+	t.Cleanup(sc.Close)
+
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	upstreamURL, err := url.Parse("https://api.vendor.example")
+	if err != nil {
+		t.Fatal(err)
+	}
+	reg, err := ReverseProxyEgressRegistry()
+	if err != nil {
+		t.Fatal(err)
+	}
+	makeRun := func(gen uint64, maxDec int) *egresswriter.Run {
+		rec, err := recorder.NewWithScanner(recorder.Config{Enabled: true, Dir: t.TempDir(), Redact: true, SignCheckpoints: true}, sc, priv)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = rec.Close() })
+		run, err := egresswriter.NewRun(egresswriter.WriterConfig{
+			Registry:     reg,
+			Recorder:     rec,
+			Session:      "egress",
+			Principal:    "local",
+			Actor:        "pipelock",
+			PolicyHash:   cfg.CanonicalPolicyHash(),
+			Signer:       proxydecision.NewKeyedSigner(priv),
+			PublicKey:    pub,
+			Timeout:      time.Minute,
+			MaxDecisions: maxDec,
+			Authorize:    AuthorizeReverseEgressDecision(reg, cfg, sc, upstreamURL),
+		}, egressevidence.HealthScope{
+			Generation:    gen,
+			AgentID:       "local",
+			SessionID:     ReverseProxyEgressScope,
+			DestinationID: "rp:multi-rot",
+		}, true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return run
+	}
+
+	fillRun := func(run *egresswriter.Run) {
+		tr := &reverseEgressTracker{run: run, required: true, ctx: t.Context(), sc: sc, upstream: upstreamURL, actionID: "01990000-0000-7000-8000-000000000051"}
+		tr.recordBlocked(t.Context(), SiteReverseBodyOriginal, egressevidence.PatternConfigured, "SyntheticMarker")
+	}
+
+	run1 := makeRun(1, 1)
+	fillRun(run1)
+	run2 := makeRun(2, 1)
+	fillRun(run2) // Also already full when handed out on first rotation!
+	run3 := makeRun(3, 5)
+
+	var cfgPtr atomic.Pointer[config.Config]
+	cfgPtr.Store(cfg)
+	var scPtr atomic.Pointer[scanner.Scanner]
+	scPtr.Store(sc)
+	var runPtr atomic.Pointer[egresswriter.Run]
+	runPtr.Store(run1)
+
+	rp := NewReverseProxy(upstreamURL, &cfgPtr, &scPtr, audit.NewNop(), metrics.New(), nil, nil, nil)
+	attachTestReceiptEmitter(t, rp, cfg, sc, priv)
+	rp.SetEgressEvidenceRun(&runPtr)
+	rp.SetEgressEvidenceRotate(func(full *egresswriter.Run) (*egresswriter.Run, func(), error) {
+		switch full {
+		case run1:
+			runPtr.Store(run2)
+			rel, ok := run2.BeginUse()
+			if !ok {
+				return nil, nil, egresswriter.ErrWriterUnavailable
+			}
+			return run2, rel, nil
+		case run2:
+			runPtr.Store(run3)
+			rel, ok := run3.BeginUse()
+			if !ok {
+				return nil, nil, egresswriter.ErrWriterUnavailable
+			}
+			return run3, rel, nil
+		default:
+			return nil, nil, egresswriter.ErrWriterUnavailable
+		}
+	})
+	rp.proxy.Transport = roundTripperFunc(func(r *http.Request) (*http.Response, error) {
+		httptrace.ContextClientTrace(r.Context()).WroteRequest(httptrace.WroteRequestInfo{})
+		return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: io.NopCloser(strings.NewReader("{}")), Request: r}, nil
+	})
+
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/benign", strings.NewReader(`{"note":"BENIGN_EGRESS_MARKER"}`))
+	req.Header.Set("Content-Type", "application/json")
+	w := httptest.NewRecorder()
+	rp.ServeHTTP(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200 after retrying past second full replacement", w.Code)
+	}
+	if run2.Interrupted() {
+		t.Fatal("full replacement run2 must not be interrupted when retry rotates to run3")
+	}
+	start3, end3 := run3.Seal()
+	observeAllReverseSites(t, run3, start3, end3)
+	if got := run3.Report(); got.Status != "findings" || got.Observed.Decisions != 1 || !got.Observed.PairedAll {
+		t.Fatalf("run3 report = %+v, want findings with 1 paired decision", got)
+	}
+}

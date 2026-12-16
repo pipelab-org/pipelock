@@ -27,6 +27,7 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/egressevidence"
 	"github.com/luckyPipewrench/pipelock/internal/metrics"
 	"github.com/luckyPipewrench/pipelock/internal/proxy"
+	"github.com/luckyPipewrench/pipelock/internal/receiptcontent"
 	"github.com/luckyPipewrench/pipelock/internal/recorder"
 	"github.com/luckyPipewrench/pipelock/internal/scanner"
 )
@@ -42,10 +43,14 @@ const (
 	egressMinHealthInterval  = 100 * time.Millisecond
 )
 
-// EgressEvidenceReportFile is the durable JSON summary written on clean run
-// seal (reload or graceful shutdown) under <flight_recorder.dir>/egress-evidence/.
+var errEgressManagerClosed = errors.New("egress evidence manager is closed")
+
+// EgressEvidenceReportFile is the durable JSON summary written on startup
+// (unverified) and on run seal (reload, capacity rotation, or graceful
+// shutdown) under <flight_recorder.dir>/egress-evidence/.
 type EgressEvidenceReportFile struct {
 	Scope        string              `json:"scope"`
+	ProcessID    string              `json:"process_id,omitempty"`
 	Generation   uint64              `json:"generation"`
 	RunSession   string              `json:"run_session"`
 	RegistryHash string              `json:"registry_hash"`
@@ -53,15 +58,36 @@ type EgressEvidenceReportFile struct {
 	Report       egresswriter.Report `json:"report"`
 }
 
+// ReportFileMatchesStats verifies that a durable last-report.json matches the
+// live /stats last_closed_run identity and status for the current process. When
+// false (for example after a read-only storage fault), consumers must treat
+// last-report.json as historical evidence rather than the latest close status.
+func ReportFileMatchesStats(doc EgressEvidenceReportFile, stats metrics.EgressEvidenceStats) bool {
+	if stats.LastClosedRun == nil || stats.ProcessID == "" {
+		return false
+	}
+	return doc.Scope == stats.Scope &&
+		doc.ProcessID == stats.ProcessID &&
+		doc.Generation == stats.LastClosedRun.Generation &&
+		doc.RunSession == stats.LastClosedRun.RunSession &&
+		doc.Report.Status == stats.LastClosedRun.Status
+}
+
 type egressGeneration struct {
-	gen             uint64
-	run             *egresswriter.Run
-	rec             *recorder.Recorder
-	cfg             *config.Config
-	sc              *scanner.Scanner
-	policyHash      string
-	cursor          time.Time
-	capacityRotated bool
+	scopeGen      uint64
+	activationSeq uint64
+	reg           *egressevidence.Registry
+	run           *egresswriter.Run
+	rec           *recorder.Recorder
+	cfg           *config.Config
+	sc            *scanner.Scanner
+	policyHash    string
+
+	obsMu     sync.Mutex
+	obsSealed bool
+	cursor    time.Time
+
+	pubTimedOut atomic.Bool
 }
 
 // stagedEgressGeneration holds a newly opened replacement run prepared before
@@ -76,15 +102,16 @@ type stagedEgressGeneration struct {
 }
 
 // Publish atomically installs the staged generation and returns the retiring
-// generation for bounded drain and sealing off the reload lock.
-func (s *stagedEgressGeneration) Publish() *egressGeneration {
+// generation for bounded drain and sealing off the reload lock. Returns ok=false
+// if the manager is already closed or this staged generation was already used.
+func (s *stagedEgressGeneration) Publish() (*egressGeneration, bool) {
 	if s == nil || s.mgr == nil || s.gen == nil {
-		return nil
+		return nil, false
 	}
 	s.mu.Lock()
 	if s.published || s.aborted {
 		s.mu.Unlock()
-		return nil
+		return nil, false
 	}
 	s.published = true
 	s.mu.Unlock()
@@ -94,13 +121,19 @@ func (s *stagedEgressGeneration) Publish() *egressGeneration {
 	if m.closed {
 		m.mu.Unlock()
 		_ = m.closeRecorderBounded(s.gen.rec)
-		return nil
+		return nil, false
 	}
+	m.activeSeq++
+	s.gen.activationSeq = m.activeSeq
+	activated := s.gen.run.Activate(time.Now().UTC())
+	s.gen.obsMu.Lock()
+	s.gen.cursor = activated
+	s.gen.obsMu.Unlock()
 	retired := m.active
 	m.active = s.gen
 	m.activeRunPtr.Store(s.gen.run)
 	m.mu.Unlock()
-	return retired
+	return retired, true
 }
 
 // Abort closes an unpublished staged recorder without disturbing the active run.
@@ -124,11 +157,11 @@ func (s *stagedEgressGeneration) Abort() {
 // pinned requests, seal the prior run, surface its disk-verified Report, and
 // open a fresh run for the new generation.
 type egressEvidenceManager struct {
+	processID             string
 	recDir                string
 	reportDir             string
 	privKey               ed25519.PrivateKey
 	pubKey                ed25519.PublicKey
-	reg                   *egressevidence.Registry
 	upstreamURL           *url.URL
 	destinationID         string
 	fileMode              os.FileMode
@@ -146,17 +179,19 @@ type egressEvidenceManager struct {
 	writeReportFn         func(string, []byte, os.FileMode) error
 
 	activeRunPtr atomic.Pointer[egresswriter.Run]
-	nextGen      atomic.Uint64
+	nextScopeGen atomic.Uint64
 
 	rotateMu  sync.Mutex
 	publishMu sync.Mutex
 	retireWG  sync.WaitGroup
 
-	mu            sync.Mutex
-	active        *egressGeneration
-	lastClosed    *egresswriter.Report
-	lastClosedGen uint64
-	closed        bool
+	mu                sync.Mutex
+	active            *egressGeneration
+	activeSeq         uint64
+	lastClosed        *egresswriter.Report
+	lastClosedSeq     uint64
+	lastClosedSession string
+	closed            bool
 }
 
 func newEgressEvidenceManager(
@@ -179,10 +214,6 @@ func newEgressEvidenceManager(
 	if err != nil || upstreamURL.Hostname() == "" {
 		return nil, errors.New("egress evidence: invalid reverse_proxy.upstream")
 	}
-	reg, err := proxy.ReverseProxyEgressRegistry()
-	if err != nil {
-		return nil, fmt.Errorf("egress evidence registry: %w", err)
-	}
 	recDir := filepath.Clean(cfg.FlightRecorder.Dir)
 	reportDir := filepath.Join(recDir, egressEvidenceSubdir)
 	if err := os.MkdirAll(reportDir, 0o750); err != nil {
@@ -198,11 +229,11 @@ func newEgressEvidenceManager(
 		interval = egressMinHealthInterval
 	}
 	mgr := &egressEvidenceManager{
+		processID:             receiptcontent.NewGeneratedID().String(),
 		recDir:                recDir,
 		reportDir:             reportDir,
 		privKey:               append(ed25519.PrivateKey(nil), recPrivKey...),
 		pubKey:                append(ed25519.PublicKey(nil), pub...),
-		reg:                   reg,
 		upstreamURL:           upstreamURL,
 		destinationID:         reverseDestinationScopeID(cfg.ReverseProxy.Upstream),
 		fileMode:              cfg.FlightRecorder.FileMode,
@@ -218,9 +249,20 @@ func newEgressEvidenceManager(
 		writeReportFn:         atomicfile.Write,
 	}
 	mgr.healthCheckFn = mgr.defaultHealthCheck
-	gen, err := mgr.buildGeneration(cfg, sc, mgr.nextGen.Add(1))
+	gen, err := mgr.buildGeneration(cfg, sc, mgr.nextScopeGen.Add(1))
 	if err != nil {
 		return nil, err
+	}
+	mgr.activeSeq = 1
+	gen.activationSeq = 1
+	gen.cursor = gen.run.Activate(time.Now().UTC())
+	// Replace any previous process's last-report.json with an explicit
+	// unverified marker so an ungraceful exit can never leave an older run's
+	// clean verdict standing for this process.
+	initial := egresswriter.Report{Start: gen.run.Start(), Status: "unverified"}
+	if err := mgr.writeReportFile(gen.activationSeq, gen.reg, initial, gen.run.Session(), gen.policyHash); err != nil {
+		_ = gen.rec.Close()
+		return nil, fmt.Errorf("egress evidence startup report: %w", err)
 	}
 	mgr.active = gen
 	mgr.activeRunPtr.Store(gen.run)
@@ -241,6 +283,8 @@ func reverseProxySiteEnabled(cfg *config.Config, siteID egressevidence.SiteID) b
 		return false
 	}
 	switch siteID {
+	case proxy.SiteReverseURLTarget:
+		return cfg.ReverseProxy.Profile == config.ReverseProxyProfileSubmit
 	case proxy.SiteReverseHeader:
 		return cfg.RequestBodyScanning.Enabled && cfg.RequestBodyScanning.ScanHeaders
 	case proxy.SiteReverseBodyOriginal, proxy.SiteReverseBodyPostTransform:
@@ -250,9 +294,13 @@ func reverseProxySiteEnabled(cfg *config.Config, siteID egressevidence.SiteID) b
 	}
 }
 
-func (m *egressEvidenceManager) buildGeneration(cfg *config.Config, sc *scanner.Scanner, gen uint64) (*egressGeneration, error) {
+func (m *egressEvidenceManager) buildGeneration(cfg *config.Config, sc *scanner.Scanner, scopeGen uint64) (*egressGeneration, error) {
 	if cfg == nil || sc == nil {
 		return nil, errors.New("egress evidence: missing config or scanner")
+	}
+	reg, err := proxy.ReverseProxyEgressRegistryForProfile(cfg.ReverseProxy.Profile)
+	if err != nil {
+		return nil, fmt.Errorf("egress evidence registry: %w", err)
 	}
 	recCfg := recorder.Config{
 		Enabled:           true,
@@ -271,14 +319,14 @@ func (m *egressEvidenceManager) buildGeneration(cfg *config.Config, sc *scanner.
 		maxDec = egressMaxDecisions
 	}
 	scope := egressevidence.HealthScope{
-		Generation:    gen,
+		Generation:    scopeGen,
 		AgentID:       "local",
 		SessionID:     proxy.ReverseProxyEgressScope,
 		DestinationID: m.destinationID,
 	}
 	policyHash := cfg.CanonicalPolicyHash()
 	run, err := egresswriter.NewRun(egresswriter.WriterConfig{
-		Registry:     m.reg,
+		Registry:     reg,
 		Recorder:     rec,
 		Session:      egressEvidenceSession,
 		Principal:    "local",
@@ -288,14 +336,15 @@ func (m *egressEvidenceManager) buildGeneration(cfg *config.Config, sc *scanner.
 		PublicKey:    m.pubKey,
 		Timeout:      egressWriteTimeout,
 		MaxDecisions: maxDec,
-		Authorize:    proxy.AuthorizeReverseEgressDecision(m.reg, cfg, sc, m.upstreamURL),
+		Authorize:    proxy.AuthorizeReverseEgressDecision(reg, cfg, sc, m.upstreamURL),
 	}, scope, cfg.FlightRecorder.RequireReceipts)
 	if err != nil {
 		_ = rec.Close()
 		return nil, fmt.Errorf("egress evidence run: %w", err)
 	}
 	return &egressGeneration{
-		gen:        gen,
+		scopeGen:   scopeGen,
+		reg:        reg,
 		run:        run,
 		rec:        rec,
 		cfg:        cfg,
@@ -336,32 +385,51 @@ func (m *egressEvidenceManager) Start(ctx context.Context, wg *sync.WaitGroup) {
 }
 
 // ObserveInterval records one closed independent health segment [cursor, end)
-// across all registered reverse-proxy sites. Never infers health from traffic.
+// across all registered reverse-proxy sites. Never infers health from traffic,
+// and performs all storage/metrics probing off m.mu so reloads and /stats never
+// stall behind a slow filesystem.
 func (m *egressEvidenceManager) ObserveInterval(end time.Time) {
 	if m == nil || !m.evidenceHealthEnabled {
 		return
 	}
 	m.mu.Lock()
-	defer m.mu.Unlock()
 	if m.closed || m.active == nil {
+		m.mu.Unlock()
 		return
 	}
-	m.observeGeneration(m.active, end.UTC(), egressevidence.CoverageReasonWriterUnavailable)
+	g := m.active
+	m.mu.Unlock()
+
+	healthy := m.probeGenerationHealthy(g)
+	m.observeGeneration(g, end.UTC(), healthy, false, egressevidence.CoverageReasonWriterUnavailable)
 }
 
-func (m *egressEvidenceManager) observeGeneration(g *egressGeneration, end time.Time, failReason egressevidence.CoverageReason) {
+func (m *egressEvidenceManager) observeGeneration(
+	g *egressGeneration,
+	end time.Time,
+	healthy bool,
+	final bool,
+	failReason egressevidence.CoverageReason,
+) {
 	if !m.evidenceHealthEnabled || g == nil || g.run == nil {
 		return
+	}
+	g.obsMu.Lock()
+	defer g.obsMu.Unlock()
+	if g.obsSealed {
+		return
+	}
+	if final {
+		g.obsSealed = true
 	}
 	if !end.After(g.cursor) {
 		return
 	}
-	healthy := m.probeGenerationHealthy(g)
 	if !healthy {
 		g.run.Interrupt()
 	}
 	scope := g.run.Scope()
-	for _, site := range m.reg.All() {
+	for _, site := range g.reg.All() {
 		seg := egressevidence.CoverageSegment{
 			SiteID: site.ID,
 			Start:  g.cursor,
@@ -381,6 +449,15 @@ func (m *egressEvidenceManager) observeGeneration(g *egressGeneration, end time.
 	g.cursor = end
 }
 
+func (m *egressEvidenceManager) sealObservation(g *egressGeneration) {
+	if g == nil {
+		return
+	}
+	g.obsMu.Lock()
+	g.obsSealed = true
+	g.obsMu.Unlock()
+}
+
 func (m *egressEvidenceManager) probeGenerationHealthy(g *egressGeneration) bool {
 	if g == nil || g.run == nil || g.rec == nil {
 		return false
@@ -388,10 +465,10 @@ func (m *egressEvidenceManager) probeGenerationHealthy(g *egressGeneration) bool
 	if g.run.Interrupted() || g.rec.DurabilityFailed() {
 		return false
 	}
-	if err := g.run.HealthError(); err != nil {
-		if !g.capacityRotated || !errors.Is(err, egresswriter.ErrWriterCapacity) {
-			return false
-		}
+	// Reaching decision capacity alone is an admission signal handled by
+	// capacity rotation, not evidence loss on already-admitted decisions.
+	if err := g.run.HealthError(); err != nil && !errors.Is(err, egresswriter.ErrWriterCapacity) {
+		return false
 	}
 	if info, err := os.Stat(m.recDir); err != nil || !info.IsDir() {
 		return false
@@ -428,13 +505,32 @@ func (m *egressEvidenceManager) PrepareRotate(newCfg *config.Config, sc *scanner
 	closed := m.closed
 	m.mu.Unlock()
 	if closed {
-		return nil, nil
+		return nil, errEgressManagerClosed
 	}
-	gen, err := m.buildGeneration(newCfg, sc, m.nextGen.Add(1))
+	gen, err := m.buildGeneration(newCfg, sc, m.nextScopeGen.Add(1))
 	if err != nil {
 		return nil, err
 	}
 	return &stagedEgressGeneration{mgr: m, gen: gen}, nil
+}
+
+// DetachActive atomically clears the active run without installing a
+// replacement so a best-effort reload can apply policy changes even when
+// replacement evidence-run creation fails.
+func (m *egressEvidenceManager) DetachActive() (*egressGeneration, bool) {
+	if m == nil {
+		return nil, false
+	}
+	m.mu.Lock()
+	if m.closed {
+		m.mu.Unlock()
+		return nil, false
+	}
+	retired := m.active
+	m.active = nil
+	m.activeRunPtr.Store(nil)
+	m.mu.Unlock()
+	return retired, true
 }
 
 // Rotate prepares, publishes, drains, seals, and reports a replacement run.
@@ -452,8 +548,11 @@ func (m *egressEvidenceManager) Rotate(newCfg *config.Config, sc *scanner.Scanne
 		m.rotateMu.Unlock()
 		return nil
 	}
-	retired := staged.Publish()
+	retired, ok := staged.Publish()
 	m.rotateMu.Unlock()
+	if !ok {
+		return nil
+	}
 	return m.FinalizeRetired(retired, false, egressevidence.CoverageReasonReloadGap)
 }
 
@@ -485,7 +584,7 @@ func (m *egressEvidenceManager) RotateOnCapacity(fullRun *egresswriter.Run) (*eg
 	cfg, sc := m.active.cfg, m.active.sc
 	m.mu.Unlock()
 
-	nextGen, err := m.buildGeneration(cfg, sc, m.nextGen.Add(1))
+	nextGen, err := m.buildGeneration(cfg, sc, m.nextScopeGen.Add(1))
 	if err != nil {
 		return nil, nil, err
 	}
@@ -505,8 +604,13 @@ func (m *egressEvidenceManager) RotateOnCapacity(fullRun *egresswriter.Run) (*eg
 		}
 		return nil, nil, egresswriter.ErrWriterUnavailable
 	}
+	m.activeSeq++
+	nextGen.activationSeq = m.activeSeq
+	activated := nextGen.run.Activate(time.Now().UTC())
+	nextGen.obsMu.Lock()
+	nextGen.cursor = activated
+	nextGen.obsMu.Unlock()
 	retired := m.active
-	retired.capacityRotated = true
 	m.active = nextGen
 	m.activeRunPtr.Store(nextGen.run)
 	rel, ok := nextGen.run.BeginUse()
@@ -524,7 +628,8 @@ func (m *egressEvidenceManager) RotateOnCapacity(fullRun *egresswriter.Run) (*eg
 }
 
 // FinalizeRetired drains pinned requests on retired off m.mu, seals it, closes
-// its dedicated recorder within a bounded deadline, and publishes its report.
+// its dedicated recorder within a bounded deadline, and publishes its report
+// within a bounded deadline.
 func (m *egressEvidenceManager) FinalizeRetired(retired *egressGeneration, drainIncomplete bool, failReason egressevidence.CoverageReason) error {
 	if m == nil || retired == nil || retired.run == nil {
 		return nil
@@ -545,8 +650,11 @@ func (m *egressEvidenceManager) FinalizeRetired(retired *egressGeneration, drain
 		}
 	}
 	_, end := retired.run.Seal()
-	if !drainIncomplete {
-		m.observeGeneration(retired, end, failReason)
+	if drainIncomplete {
+		m.sealObservation(retired)
+	} else {
+		healthy := m.probeGenerationHealthy(retired)
+		m.observeGeneration(retired, end, healthy, true, failReason)
 	}
 	var closeErr error
 	if retired.rec != nil {
@@ -555,7 +663,7 @@ func (m *egressEvidenceManager) FinalizeRetired(retired *egressGeneration, drain
 			closeErr = err
 		}
 	}
-	pubErr := m.publishRetired(retired)
+	pubErr := m.publishRetiredBounded(retired, end)
 	return errors.Join(closeErr, pubErr)
 }
 
@@ -587,24 +695,32 @@ func (m *egressEvidenceManager) closeRecorderBounded(rec *recorder.Recorder) err
 	}
 }
 
-// Close seals the active run on shutdown, computes its verified Report, writes
-// last-report.json atomically, and waits within a bounded window for retired
-// runs to finish cleanup.
-func (m *egressEvidenceManager) Close(drainIncomplete bool) error {
+// BeginClose atomically transitions the manager into the closed state and
+// detaches any active generation so callers (such as Server shutdown) can
+// serialize closing with reloads without holding a server lock across I/O.
+func (m *egressEvidenceManager) BeginClose() (*egressGeneration, bool) {
 	if m == nil {
-		return nil
+		return nil, false
 	}
 	m.mu.Lock()
 	if m.closed {
 		m.mu.Unlock()
-		return nil
+		return nil, false
 	}
 	m.closed = true
 	retired := m.active
 	m.active = nil
 	m.activeRunPtr.Store(nil)
 	m.mu.Unlock()
+	return retired, true
+}
 
+// FinishClose seals the detached active generation, writes last-report.json,
+// and waits within a bounded window for retired runs to finish cleanup.
+func (m *egressEvidenceManager) FinishClose(retired *egressGeneration, drainIncomplete bool) error {
+	if m == nil {
+		return nil
+	}
 	err := m.FinalizeRetired(retired, drainIncomplete, egressevidence.CoverageReasonWriterUnavailable)
 
 	waitDone := make(chan struct{})
@@ -620,44 +736,107 @@ func (m *egressEvidenceManager) Close(drainIncomplete bool) error {
 	defer timer.Stop()
 	select {
 	case <-waitDone:
+		return err
 	case <-timer.C:
+		return errors.Join(err, fmt.Errorf("egress evidence shutdown cleanup timed out after %s", waitBudget))
 	}
-	return err
+}
+
+// Close seals the active run on shutdown, computes its verified Report, writes
+// last-report.json atomically, and waits within a bounded window for retired
+// runs to finish cleanup.
+func (m *egressEvidenceManager) Close(drainIncomplete bool) error {
+	retired, ok := m.BeginClose()
+	if !ok {
+		return nil
+	}
+	return m.FinishClose(retired, drainIncomplete)
+}
+
+func (m *egressEvidenceManager) publishRetiredBounded(retired *egressGeneration, end time.Time) error {
+	timeout := m.closeTimeout
+	if timeout <= 0 {
+		timeout = egressCloseTimeout
+	}
+	done := make(chan error, 1)
+	m.retireWG.Add(1)
+	go func() {
+		defer m.retireWG.Done()
+		done <- m.publishRetired(retired)
+	}()
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case err := <-done:
+		return err
+	case <-timer.C:
+		retired.pubTimedOut.Store(true)
+		m.mu.Lock()
+		if retired.activationSeq >= m.lastClosedSeq {
+			unverified := egresswriter.Report{
+				Start:  retired.run.Start(),
+				End:    end,
+				Status: "unverified",
+			}
+			m.lastClosed = &unverified
+			m.lastClosedSeq = retired.activationSeq
+			m.lastClosedSession = retired.run.Session()
+		}
+		m.mu.Unlock()
+		return fmt.Errorf("egress evidence report publication timed out after %s", timeout)
+	}
 }
 
 func (m *egressEvidenceManager) publishRetired(retired *egressGeneration) error {
 	m.publishMu.Lock()
 	defer m.publishMu.Unlock()
 
+	if retired.pubTimedOut.Load() {
+		return nil
+	}
 	m.mu.Lock()
-	stale := retired.gen < m.lastClosedGen
+	stale := retired.activationSeq < m.lastClosedSeq
 	m.mu.Unlock()
 	if stale {
 		return nil
 	}
 
 	report := retired.run.Report()
-	err := m.writeReportFile(retired.gen, report, retired.run.Session(), retired.policyHash)
+	if retired.pubTimedOut.Load() {
+		return nil
+	}
+	err := m.writeReportFile(retired.activationSeq, retired.reg, report, retired.run.Session(), retired.policyHash)
+	if retired.pubTimedOut.Load() {
+		return nil
+	}
 	if err != nil {
 		report.Status = "unverified"
 		err = fmt.Errorf("publishing reverse-proxy egress report: %w", err)
 	}
 	m.mu.Lock()
-	if retired.gen >= m.lastClosedGen {
+	if !retired.pubTimedOut.Load() && retired.activationSeq >= m.lastClosedSeq {
 		m.lastClosed = &report
-		m.lastClosedGen = retired.gen
+		m.lastClosedSeq = retired.activationSeq
+		m.lastClosedSession = retired.run.Session()
 	}
 	m.mu.Unlock()
 	return err
 }
 
-func (m *egressEvidenceManager) writeReportFile(gen uint64, report egresswriter.Report, session, policyHash string) error {
-	regHash, err := egress.RegistryHash(m.reg)
+func (m *egressEvidenceManager) writeReportFile(
+	gen uint64,
+	reg *egressevidence.Registry,
+	report egresswriter.Report,
+	session string,
+	policyHash string,
+) error {
+	regHash, err := egress.RegistryHash(reg)
 	if err != nil {
 		return err
 	}
 	doc := EgressEvidenceReportFile{
 		Scope:        proxy.ReverseProxyEgressScope,
+		ProcessID:    m.processID,
 		Generation:   gen,
 		RunSession:   session,
 		RegistryHash: regHash,
@@ -695,23 +874,34 @@ func (m *egressEvidenceManager) Stats() (metrics.EgressEvidenceStats, bool) {
 	m.mu.Lock()
 	active := m.active
 	closed := m.closed
+	var activeGen uint64
+	if active != nil {
+		activeGen = active.activationSeq
+	}
 	var lastCopy *egresswriter.Report
+	var lastGen uint64
+	var lastSession string
 	if m.lastClosed != nil {
 		cp := *m.lastClosed
 		lastCopy = &cp
+		lastGen = m.lastClosedSeq
+		lastSession = m.lastClosedSession
 	}
 	m.mu.Unlock()
 
-	out := metrics.EgressEvidenceStats{Scope: proxy.ReverseProxyEgressScope}
+	out := metrics.EgressEvidenceStats{
+		Scope:     proxy.ReverseProxyEgressScope,
+		ProcessID: m.processID,
+	}
 	if active == nil && !closed {
 		out.CurrentRun = &metrics.EgressEvidenceRunReport{Status: "unverified"}
 	}
 	if active != nil && active.run != nil {
-		r := toMetricsEgressReport(active.run.Report())
+		r := toMetricsEgressReport(activeGen, active.run.Session(), active.run.Report())
 		out.CurrentRun = &r
 	}
 	if lastCopy != nil {
-		r := toMetricsEgressReport(*lastCopy)
+		r := toMetricsEgressReport(lastGen, lastSession, *lastCopy)
 		out.LastClosedRun = &r
 	}
 	return out, true
@@ -730,11 +920,13 @@ func (m *egressEvidenceManager) LastClosedReport() (egresswriter.Report, bool) {
 	return *m.lastClosed, true
 }
 
-func toMetricsEgressReport(r egresswriter.Report) metrics.EgressEvidenceRunReport {
+func toMetricsEgressReport(gen uint64, session string, r egresswriter.Report) metrics.EgressEvidenceRunReport {
 	return metrics.EgressEvidenceRunReport{
-		Start:  r.Start,
-		End:    r.End,
-		Status: r.Status,
+		Generation: gen,
+		RunSession: session,
+		Start:      r.Start,
+		End:        r.End,
+		Status:     r.Status,
 		Observed: metrics.EgressEvidenceDecisionSummary{
 			Decisions:      r.Observed.Decisions,
 			Paired:         r.Observed.Paired,

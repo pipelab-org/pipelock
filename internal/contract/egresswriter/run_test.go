@@ -441,3 +441,25 @@ func TestRunRetireDrainsPinnedUsersAndPreservesCapacityOutcomes(t *testing.T) {
 		t.Fatalf("report = %+v, want findings with 1 paired decision", got)
 	}
 }
+
+func TestRunActivateSetsStartUntilUsedOrSealed(t *testing.T) {
+	r, _ := sampleRun(t, true)
+	origStart := r.Start()
+	later := origStart.Add(2 * time.Second).UTC()
+	if got := r.Activate(later); !got.Equal(later) || !r.Start().Equal(later) {
+		t.Fatalf("Activate before use = (%v, start=%v), want %v", got, r.Start(), later)
+	}
+	release, ok := r.BeginUse()
+	if !ok {
+		t.Fatal("BeginUse failed")
+	}
+	evenLater := later.Add(5 * time.Second).UTC()
+	if got := r.Activate(evenLater); !got.Equal(later) || !r.Start().Equal(later) {
+		t.Fatalf("Activate while in use = (%v, start=%v), want unchanged %v", got, r.Start(), later)
+	}
+	release()
+	_, _ = r.Seal()
+	if got := r.Activate(evenLater); !got.Equal(later) || !r.Start().Equal(later) {
+		t.Fatalf("Activate after Seal = (%v, start=%v), want unchanged %v", got, r.Start(), later)
+	}
+}
