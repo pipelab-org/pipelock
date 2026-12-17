@@ -1012,6 +1012,9 @@ const compressedRequestRewriteReason = "compressed request body would be rewritt
 func scanRequestBody(ctx context.Context, req BodyScanRequest) (_ []byte, final BodyScanResult) {
 	var observed httpEgressObservation
 	ctx = observed.withContext(ctx)
+	// A conversation resends its history. Fields scanned clean for this agent
+	// and client are reused; no other requester's results are.
+	ctx = scanner.WithCleanScanScope(ctx, req.AgentID+"\x00"+scanner.DLPWarnContextFromCtx(ctx).ClientIP)
 	var audienceAllows []scanner.CredentialAudienceAllow
 	dlpFinished := false
 	defer func() {
@@ -1395,7 +1398,7 @@ func scanRequestBody(ctx context.Context, req BodyScanRequest) (_ []byte, final 
 	}
 	injectionCtx := scanner.WithOutboundInjectionWork(ctx)
 	for _, text := range texts {
-		injectionResult := req.Scanner.ScanResponseOutbound(injectionCtx, text)
+		injectionResult := req.Scanner.ScanRequestFieldForInjection(injectionCtx, text)
 		if injectionResult.Failed() {
 			return stopIncompleteBodyScan(result, injectionResult.ScanError)
 		}
@@ -2132,7 +2135,7 @@ func scanBodyTextViewsForDLPWithAudience(ctx context.Context, sc *scanner.Scanne
 		if allowEmbeddedSigV4 {
 			result = sc.ScanRequestBodyTextPartsWithCardViews(ctx, []string{text}, []string{cards[i]}, "")
 		} else {
-			result = sc.ScanTextForDLPWithCardView(ctx, text, cards[i])
+			result = sc.ScanRequestFieldForDLP(ctx, text, cards[i])
 		}
 		if len(result.Findings()) > 0 {
 			if matches := filterMatches(result.Findings()); len(matches) > 0 {

@@ -1,0 +1,274 @@
+// Copyright 2026 Pipelock contributors
+// SPDX-License-Identifier: Apache-2.0
+
+package scanner
+
+import (
+	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/binary"
+	"hash"
+	"sync"
+)
+
+// cleanScanGeneration bounds the entries one generation of a clean-scan memo
+// holds. Two generations are live at once. It is a memory bound, not a
+// detection threshold: a field that is not remembered is scanned in full.
+const cleanScanGeneration = 1 << 15
+
+const (
+	cleanScanFieldDLP byte = iota + 1
+	cleanScanFieldDLPInbound
+	cleanScanFieldInjection
+)
+
+// Bits recording which result slices were nil, so a remembered result is
+// rebuilt exactly as the scan returned it.
+const (
+	cleanScanNilMatches uint8 = 1 << iota
+	cleanScanNilSecondary
+	cleanScanNilSuppressed
+	cleanScanNilObserved
+)
+
+type cleanScanKey [sha256.Size]byte
+
+// cleanScanMemo remembers request fields whose complete scan returned no
+// finding of any kind. An agent resends its whole conversation with every
+// model call, so nearly every field of a request body was already scanned
+// while handling the previous one.
+//
+// It extends the reasoning behind inboundCleanViews to outbound fields. A
+// field scan is a pure function of the field and this Scanner's
+// configuration, and a reload builds a new Scanner and so a new memo. Only an
+// empty, complete result is remembered, so a hit never suppresses a match, a
+// warning, an informational finding or an incomplete verdict. Scans whose
+// context carries a per-request allowance or has already ended are neither
+// answered from nor recorded in the memo.
+//
+// Entries belong to the scope the caller attaches with WithCleanScanScope,
+// the requester a request is attributed to. One requester's fields never
+// answer another's scans, so scan time does not reveal what another
+// requester sent. A scan with no scope attached does not use the memo.
+//
+// Keys are salted SHA-256 digests: request text is not retained, and the
+// per-Scanner salt keeps a digest from being computed outside the process.
+type cleanScanMemo[V any] struct {
+	once sync.Once
+	salt [sha256.Size]byte
+
+	mu       sync.Mutex
+	current  map[cleanScanKey]V
+	previous map[cleanScanKey]V
+}
+
+func (m *cleanScanMemo[V]) key(variant byte, parts ...string) cleanScanKey {
+	m.once.Do(func() {
+		// crypto/rand.Read is documented never to return an error.
+		_, _ = rand.Read(m.salt[:])
+	})
+	digest := sha256.New()
+	_, _ = digest.Write(m.salt[:])
+	_, _ = digest.Write([]byte{variant})
+	var length [8]byte
+	for _, part := range parts {
+		// Length-prefix each part so no two part lists share a digest input.
+		binary.BigEndian.PutUint64(length[:], uint64(len(part)))
+		_, _ = digest.Write(length[:])
+		writeCleanScanText(digest, part)
+	}
+	var key cleanScanKey
+	digest.Sum(key[:0])
+	return key
+}
+
+// writeCleanScanText hashes a string without allocating a copy of it.
+func writeCleanScanText(digest hash.Hash, text string) {
+	var chunk [4096]byte
+	for len(text) > 0 {
+		n := copy(chunk[:], text)
+		_, _ = digest.Write(chunk[:n])
+		text = text[n:]
+	}
+}
+
+func (m *cleanScanMemo[V]) lookup(key cleanScanKey) (V, bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if value, ok := m.current[key]; ok {
+		return value, true
+	}
+	value, ok := m.previous[key]
+	if ok {
+		// A field still in use moves to the current generation, so it
+		// outlives the fields of conversations that have ended.
+		m.storeLocked(key, value)
+	}
+	return value, ok
+}
+
+func (m *cleanScanMemo[V]) remember(key cleanScanKey, value V) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if _, ok := m.current[key]; ok {
+		return
+	}
+	m.storeLocked(key, value)
+}
+
+func (m *cleanScanMemo[V]) storeLocked(key cleanScanKey, value V) {
+	if m.current == nil || len(m.current) >= cleanScanGeneration {
+		m.previous = m.current
+		m.current = make(map[cleanScanKey]V)
+	}
+	m.current[key] = value
+}
+
+type cleanScanScopeKey struct{}
+
+type cleanScanScope struct{ requester string }
+
+// WithCleanScanScope lets request field scans made with the returned context
+// reuse clean results recorded for the same requester, named by whatever
+// identity the caller attributes the request to. Requests the caller cannot
+// tell apart share a scope.
+func WithCleanScanScope(ctx context.Context, requester string) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, cleanScanScopeKey{}, cleanScanScope{requester: requester})
+}
+
+// CleanRequestFields reports how many clean request field results this
+// Scanner currently remembers, across every requester.
+func (s *Scanner) CleanRequestFields() int {
+	return s.cleanFieldDLP.size() + s.cleanFieldInjection.size()
+}
+
+func (m *cleanScanMemo[V]) size() int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return len(m.current) + len(m.previous)
+}
+
+// cleanScanContext reports whether a scan with ctx may use the memo, and the
+// scope its entries belong to. An ended context runs the full scan so its
+// unfinished verdict comes from the scan itself.
+func cleanScanContext(ctx context.Context) (string, bool) {
+	if ctx == nil || ctx.Err() != nil || scanContextCarriesAllowance(ctx) {
+		return "", false
+	}
+	if ctx.Value(issuerHostAllowanceContextKey{}) != nil ||
+		ctx.Value(issuerQueryReplayAllowanceContextKey{}) != nil ||
+		ctx.Value(issuerJoinedViewAllowanceContextKey{}) != nil ||
+		ctx.Value(issuerNumericCardJoinAllowanceContextKey{}) != nil {
+		return "", false
+	}
+	scope, ok := ctx.Value(cleanScanScopeKey{}).(cleanScanScope)
+	return scope.requester, ok
+}
+
+// ScanRequestFieldForDLP scans one extracted request field with the same
+// semantics as ScanTextForDLPWithCardView. A field this Scanner already
+// scanned completely for the same scope, with no finding of any kind, is
+// answered without rescanning.
+func (s *Scanner) ScanRequestFieldForDLP(ctx context.Context, text, cardView string) TextDLPResult {
+	scope, ok := cleanScanContext(ctx)
+	if !ok {
+		return s.ScanTextForDLPWithCardView(ctx, text, cardView)
+	}
+	variant := cleanScanFieldDLP
+	if inboundDirection(ctx) {
+		variant = cleanScanFieldDLPInbound
+	}
+	key := s.cleanFieldDLP.key(variant, scope, text, cardView)
+	if nilSlices, ok := s.cleanFieldDLP.lookup(key); ok {
+		result := TextDLPResult{Clean: true}
+		if nilSlices&cleanScanNilMatches == 0 {
+			result.Matches = []TextDLPMatch{}
+		}
+		if nilSlices&cleanScanNilSecondary == 0 {
+			result.InformationalMatches = []TextDLPMatch{}
+		}
+		return result
+	}
+	result := s.ScanTextForDLPWithCardView(ctx, text, cardView)
+	if result.Clean && !result.Incomplete && len(result.Matches) == 0 && len(result.InformationalMatches) == 0 && ctx.Err() == nil {
+		var nilSlices uint8
+		if result.Matches == nil {
+			nilSlices |= cleanScanNilMatches
+		}
+		if result.InformationalMatches == nil {
+			nilSlices |= cleanScanNilSecondary
+		}
+		s.cleanFieldDLP.remember(key, nilSlices)
+	}
+	return result
+}
+
+// cleanInjectionField holds every field of a ResponseScanResult that can be
+// set on a result with no finding, failure or rewrite.
+type cleanInjectionField struct {
+	assessment    InjectionAssessment
+	stegoDensity  int
+	stegoDetected bool
+	nilSlices     uint8
+}
+
+// ScanRequestFieldForInjection scans one extracted request field with the
+// same semantics as ScanResponseOutbound. A field this Scanner already
+// scanned completely for the same scope, with no finding of any kind, is
+// answered without rescanning.
+func (s *Scanner) ScanRequestFieldForInjection(ctx context.Context, text string) ResponseScanResult {
+	scope, ok := cleanScanContext(ctx)
+	if !ok {
+		return s.ScanResponseOutbound(ctx, text)
+	}
+	key := s.cleanFieldInjection.key(cleanScanFieldInjection, scope, text)
+	if field, ok := s.cleanFieldInjection.lookup(key); ok {
+		result := ResponseScanResult{
+			Clean:         true,
+			Assessment:    field.assessment,
+			StegoDetected: field.stegoDetected,
+			StegoDensity:  field.stegoDensity,
+		}
+		if field.nilSlices&cleanScanNilMatches == 0 {
+			result.Matches = []ResponseMatch{}
+		}
+		if field.nilSlices&cleanScanNilSecondary == 0 {
+			result.WarnedMatches = []ResponseMatch{}
+		}
+		if field.nilSlices&cleanScanNilSuppressed == 0 {
+			result.SuppressedMatches = []ResponseMatch{}
+		}
+		if field.nilSlices&cleanScanNilObserved == 0 {
+			result.ObservedCoreMatches = []ObservedCoreMatch{}
+		}
+		return result
+	}
+	result := s.ScanResponseOutbound(ctx, text)
+	if result.Clean && !result.Failed() && !result.InspectionIncomplete && result.TransformedContent == "" &&
+		len(result.Matches) == 0 && len(result.WarnedMatches) == 0 &&
+		len(result.SuppressedMatches) == 0 && len(result.ObservedCoreMatches) == 0 && ctx.Err() == nil {
+		field := cleanInjectionField{
+			assessment:    result.Assessment,
+			stegoDensity:  result.StegoDensity,
+			stegoDetected: result.StegoDetected,
+		}
+		if result.Matches == nil {
+			field.nilSlices |= cleanScanNilMatches
+		}
+		if result.WarnedMatches == nil {
+			field.nilSlices |= cleanScanNilSecondary
+		}
+		if result.SuppressedMatches == nil {
+			field.nilSlices |= cleanScanNilSuppressed
+		}
+		if result.ObservedCoreMatches == nil {
+			field.nilSlices |= cleanScanNilObserved
+		}
+		s.cleanFieldInjection.remember(key, field)
+	}
+	return result
+}
