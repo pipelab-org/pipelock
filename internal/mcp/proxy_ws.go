@@ -23,6 +23,20 @@ import (
 	session "github.com/luckyPipewrench/pipelock/internal/session"
 )
 
+// Reasons recorded when required egress evidence stops a WebSocket session
+// from sending before any handshake or write is attempted.
+const (
+	// The session ended before any evidence append began: the caller's
+	// shutdown, not an evidence failure.
+	wsEvidenceCanceledReason = "egress_evidence_canceled"
+	// The evidence could not be recorded, so nothing was sent.
+	wsEvidenceRefusedReason = "egress_evidence_refused"
+)
+
+// wsPreDialResult reports that the upstream dial admission ended before any
+// handshake was attempted, and whether the caller cancelled it.
+type wsPreDialResult struct{ cancelled bool }
+
 // RunWSProxy proxies MCP JSON-RPC between stdin/stdout and a WebSocket upstream.
 // Messages from stdin are scanned and forwarded as WS text frames to the upstream.
 // Messages from the upstream WS connection are scanned and written to stdout.
@@ -225,16 +239,20 @@ func RunWSProxy(
 		}
 	}()
 
-	startUpstream := func() error {
+	// startUpstream opens the upstream connection once. When it fails before any
+	// handshake was attempted, the returned pre-dial result says why, so a
+	// request that waited for the connection settles with that cause rather than
+	// as a failed handshake. A nil result means a handshake was attempted.
+	startUpstream := func() (*wsPreDialResult, error) {
 		if wsClient != nil {
-			return nil
+			return nil, nil
 		}
 		var err error
 		transportReceiptOpts = wsOpts.snapshotScanPolicy().pinReceiptWriters()
 		transportAdmission, err = admitDurableTransport(transportReceiptOpts, "WS", upstreamURL)
 		if err != nil {
 			logReceiptEmitFailure(safeLogW, err, true, config.ActionForward)
-			return fmt.Errorf("recording upstream WebSocket admission: %w", err)
+			return nil, fmt.Errorf("recording upstream WebSocket admission: %w", err)
 		}
 		dialEgress := wsOpts.beginEgress()
 		defer dialEgress.close()
@@ -244,22 +262,22 @@ func RunWSProxy(
 				// The session ended before any evidence append began. That is
 				// the caller's shutdown, not an evidence failure, so report the
 				// cancellation and let the session exit path treat it as one.
-				warnTransportAdmission(safeLogW, transportReceiptOpts, transportAdmission, "egress_evidence_canceled")
+				recordTransportAdmissionResult(safeLogW, transportReceiptOpts, transportAdmission, "cancelled", wsEvidenceCanceledReason)
 				if err := innerCtx.Err(); err != nil {
-					return err
+					return &wsPreDialResult{cancelled: true}, err
 				}
-				return context.Canceled
+				return &wsPreDialResult{cancelled: true}, context.Canceled
 			}
 			// The admission above already wrote a forward record. No dial follows,
 			// so no teardown or dial-error path will settle it; close it here.
-			warnTransportAdmission(safeLogW, transportReceiptOpts, transportAdmission, "egress_evidence_refused")
-			return ErrReceiptRequired
+			warnTransportAdmission(safeLogW, transportReceiptOpts, transportAdmission, wsEvidenceRefusedReason)
+			return &wsPreDialResult{}, ErrReceiptRequired
 		}
 		wsClient, err = transport.NewWSClientWithDialer(innerCtx, upstreamURL, opts.DialContext)
 		dialEgress.finish(true, err == nil)
 		if err != nil {
 			warnTransportAdmission(safeLogW, transportReceiptOpts, transportAdmission, "upstream_handshake_failed")
-			return fmt.Errorf("connecting to upstream: %w", err)
+			return nil, fmt.Errorf("connecting to upstream: %w", err)
 		}
 		go func(client *transport.WSClient) {
 			select {
@@ -291,10 +309,10 @@ func RunWSProxy(
 				lastScanErr = scanErr
 			}
 		}(wsClient)
-		return nil
+		return nil, nil
 	}
 	if opts.AuthorityVerifier == nil && !wsOpts.receiptEffects.enabled {
-		if err := startUpstream(); err != nil {
+		if _, err := startUpstream(); err != nil {
 			if sessionExit.inProgress() && errors.Is(err, context.Canceled) {
 				return nil
 			}
@@ -302,9 +320,29 @@ func RunWSProxy(
 		}
 	}
 
-	settleHandshakeFailure := func(decision httpInputDecision) {
-		warnTransportAdmission(safeLogW, wsOpts, decision.admission, "upstream_handshake_failed")
-		decision.Outcome.settle(safeLogW, wsOpts, "error", -1, "upstream_handshake_failed")
+	// settleCancelledBeforeSend closes a request whose message was never sent
+	// because the session ended before any evidence append began. That is the
+	// caller's shutdown, not a receipt failure.
+	settleCancelledBeforeSend := func(decision httpInputDecision) {
+		recordTransportAdmissionResult(safeLogW, wsOpts, decision.admission, "cancelled", wsEvidenceCanceledReason)
+		decision.Outcome.settle(safeLogW, wsOpts, "cancelled", -1, wsEvidenceCanceledReason)
+	}
+
+	// settleDialFailure closes the request that waited for the connection. A
+	// pre-dial result means no handshake was attempted, so the request settles
+	// as cancelled or evidence-refused; only an attempted handshake that failed
+	// is reported as upstream_handshake_failed.
+	settleDialFailure := func(decision httpInputDecision, preDial *wsPreDialResult) {
+		switch {
+		case preDial == nil:
+			warnTransportAdmission(safeLogW, wsOpts, decision.admission, "upstream_handshake_failed")
+			decision.Outcome.settle(safeLogW, wsOpts, "error", -1, "upstream_handshake_failed")
+		case preDial.cancelled:
+			settleCancelledBeforeSend(decision)
+		default:
+			warnTransportAdmission(safeLogW, wsOpts, decision.admission, wsEvidenceRefusedReason)
+			decision.Outcome.settle(safeLogW, wsOpts, mcpOutcomeStatusBlocked, -1, wsEvidenceRefusedReason)
+		}
 	}
 
 	refuseTaskRelease := func(frame MCPFrame, decision httpInputDecision, refusal string) {
@@ -441,9 +479,16 @@ func RunWSProxy(
 		}
 
 		egressAdmitted := inputOpts.egress.admit(innerCtx, true)
+		if !egressAdmitted && inputOpts.egress.cancelled {
+			// The session ended before any evidence append began. The message
+			// is never sent and nothing failed, so settle it as cancelled
+			// instead of denying it as a receipt failure.
+			settleCancelledBeforeSend(decision)
+			break
+		}
 		if egressAdmitted && !wsOpts.receiptEffects.enabled {
-			if err := startUpstream(); err != nil {
-				settleHandshakeFailure(decision)
+			if preDial, err := startUpstream(); err != nil {
+				settleDialFailure(decision, preDial)
 				if sessionExit.inProgress() && errors.Is(err, context.Canceled) {
 					break
 				}
@@ -499,9 +544,9 @@ func RunWSProxy(
 		// With authority enabled, delay the upstream TCP/WebSocket handshake
 		// until the first message has passed every existing gate plus the grant
 		// check in scanHTTPInputDecision.
-		if err := startUpstream(); err != nil {
+		if preDial, err := startUpstream(); err != nil {
 			inputOpts.finishV3Send(innerCtx, safeLogW, effect, false)
-			settleHandshakeFailure(decision)
+			settleDialFailure(decision, preDial)
 			if sessionExit.inProgress() && errors.Is(err, context.Canceled) {
 				break
 			}

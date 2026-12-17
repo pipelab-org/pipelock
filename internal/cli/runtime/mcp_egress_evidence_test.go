@@ -546,8 +546,11 @@ func TestMCPEgressEvidenceIsolationAndBounds(t *testing.T) {
 	t.Run("timed_out_retired_publishers_do_not_queue_behind_a_stalled_publisher", func(t *testing.T) {
 		m := testMCPEvidenceManager(t, egressevidence.TransportMCPHTTPListener, t.TempDir())
 		m.ActivateCurrent()
-		m.closeTimeout = 50 * time.Millisecond
-		m.drainTimeout = 25 * time.Millisecond
+		// The budget is fixed before any publisher starts. It must outlast the
+		// first publisher's way to the stalled write under -race and load, so
+		// that publisher reliably holds the slot before its timer fires.
+		m.closeTimeout = testwait.Deadline(500 * time.Millisecond)
+		m.drainTimeout = testwait.Deadline(25 * time.Millisecond)
 		stall, entered := make(chan struct{}), make(chan struct{})
 		release := sync.OnceFunc(func() { close(stall) })
 		defer release()
@@ -594,7 +597,6 @@ func TestMCPEgressEvidenceIsolationAndBounds(t *testing.T) {
 
 		// Once the stalled publisher recovers, the next generation publishes.
 		release()
-		m.closeTimeout = testwait.Deadline(5 * time.Second)
 		rotate(third)
 		testwait.For(t, 5*time.Second, func() bool { return lastClosed() == 3 }, "newest generation was not published after recovery")
 		m.retireWG.Wait()

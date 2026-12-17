@@ -8,6 +8,8 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -480,6 +482,22 @@ func (c *lateCancelCtx) Err() error {
 	return c.Context.Err()
 }
 
+// flagCancelCtx reports the caller's cancellation through Err only once the
+// flag is set. Done never closes, so the cancellation cannot reach a derived
+// context's cause: it models a caller that cancels after the writer's own
+// budget already expired, without racing the timer goroutine.
+type flagCancelCtx struct {
+	context.Context
+	cancelled atomic.Bool
+}
+
+func (c *flagCancelCtx) Err() error {
+	if c.cancelled.Load() {
+		return context.Canceled
+	}
+	return c.Context.Err()
+}
+
 func TestRunBeforeRotatableCancelable(t *testing.T) {
 	for _, required := range []bool{true, false} {
 		name := "best_effort"
@@ -594,6 +612,86 @@ func TestRunBeforeRotatableCancelable(t *testing.T) {
 		case <-time.After(testwait.Deadline(5 * time.Second)):
 			t.Fatal("queue timeout did not return")
 		}
+	})
+
+	// The writer's own budget can expire while its append is still waiting on
+	// the writer lock. That is storage unavailability, not a caller
+	// cancellation, even when the caller cancels before the write returns.
+	t.Run("pre_append_write_timeout", func(t *testing.T) {
+		// parkedWrite parks BeforeRotatableCancelable inside Writer.Write, behind
+		// the held writer lock, and returns once it is parked there.
+		parkedWrite := func(t *testing.T, ctx context.Context, timeout time.Duration) (r *Run, result <-chan error, unlock func()) {
+			t.Helper()
+			r, d := sampleRun(t, true)
+			r.writer.cfg.Timeout = timeout
+			r.writer.mu.Lock()
+			unlock = sync.OnceFunc(r.writer.mu.Unlock)
+			t.Cleanup(unlock)
+			done := make(chan error, 1)
+			go func() {
+				ticket, err := r.BeforeRotatableCancelable(ctx, d)
+				if ticket != nil {
+					err = errors.New("unexpected ticket on an unavailable writer")
+				}
+				done <- err
+			}()
+			testwait.For(t, 5*time.Second, func() bool {
+				buf := make([]byte, 1<<18)
+				for {
+					n := runtime.Stack(buf, true)
+					if n < len(buf) {
+						return strings.Contains(string(buf[:n]), "egresswriter.(*Writer).Write(")
+					}
+					buf = make([]byte, len(buf)*2)
+				}
+			}, "write did not reach the writer lock")
+			return r, done, unlock
+		}
+		await := func(t *testing.T, result <-chan error) error {
+			t.Helper()
+			select {
+			case err := <-result:
+				return err
+			case <-time.After(testwait.Deadline(5 * time.Second)):
+				t.Fatal("write did not return after the writer lock was released")
+				return nil
+			}
+		}
+
+		t.Run("budget_expires_then_caller_cancels", func(t *testing.T) {
+			timeout := 10 * time.Millisecond
+			ctx := &flagCancelCtx{Context: t.Context()}
+			r, result, unlock := parkedWrite(t, ctx, timeout)
+			// The writer's budget started before the write parked, so waiting
+			// out the whole budget again guarantees it has expired.
+			<-time.After(testwait.Deadline(10 * timeout))
+			ctx.cancelled.Store(true)
+			unlock()
+			err := await(t, result)
+			if !errors.Is(err, ErrWriterUnavailable) || errors.Is(err, context.Canceled) {
+				t.Fatalf("pre-append timeout then cancel err = %v, want unavailable and not a cancellation", err)
+			}
+			if !r.Interrupted() {
+				t.Fatal("pre-append write timeout did not interrupt the run")
+			}
+			if r.writer.HealthError() != nil || r.writer.count != 0 {
+				t.Fatalf("pre-append write timeout left writer health=%v count=%d, want a healthy empty writer", r.writer.HealthError(), r.writer.count)
+			}
+		})
+
+		t.Run("caller_cancels_first", func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			r, result, unlock := parkedWrite(t, ctx, testwait.Deadline(time.Hour))
+			cancel()
+			unlock()
+			if err := await(t, result); !errors.Is(err, context.Canceled) {
+				t.Fatalf("caller cancel err = %v, want %v", err, context.Canceled)
+			}
+			if r.Interrupted() || r.writer.HealthError() != nil || r.writer.count != 0 {
+				t.Fatalf("caller cancel damaged run: interrupted=%t health=%v count=%d", r.Interrupted(), r.writer.HealthError(), r.writer.count)
+			}
+		})
 	})
 
 	t.Run("own_budget_expiry_classification", func(t *testing.T) {

@@ -325,7 +325,10 @@ func (d mcpContractDiscoveryRequest) page(ctx context.Context, cursor *string, r
 		if err := effect.admit(ParseMCPFrame(body), receipt.EmitOpts{}); err != nil {
 			return nil, fmt.Errorf("admit discovery request: %w", err)
 		}
-		defer effect.finish()
+		// Settling the receipt intent must not outlast the acquisition deadline
+		// either: the flight stays open, with every follower behind it, until
+		// this returns. The settlement continues on its own budget.
+		defer effect.finishWithin(ctx.Done())
 		if effect.send != nil && ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
@@ -338,6 +341,14 @@ func (d mcpContractDiscoveryRequest) page(ctx context.Context, cursor *string, r
 			discScanner = d.opts.ScannerFn()
 		}
 		if !discEvidence.outgoingHeaders(req, discScanner) {
+			if discEvidence.cancelled {
+				// The acquisition ended before any evidence append began. That
+				// is the caller's deadline or cancellation, not a persistence
+				// failure, so report it as such. Nothing was sent.
+				if err := ctx.Err(); err != nil {
+					return nil, err
+				}
+			}
 			return nil, discoveryRefusalError("required egress evidence unavailable")
 		}
 		effect.sent = true

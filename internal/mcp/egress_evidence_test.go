@@ -24,6 +24,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/gobwas/ws"
+	gobwasutil "github.com/gobwas/ws/wsutil"
 	"github.com/luckyPipewrench/pipelock/internal/config"
 	"github.com/luckyPipewrench/pipelock/internal/contract/egresswriter"
 	"github.com/luckyPipewrench/pipelock/internal/contract/proxydecision"
@@ -33,6 +35,7 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/mcp/transport"
 	"github.com/luckyPipewrench/pipelock/internal/metrics"
 	"github.com/luckyPipewrench/pipelock/internal/receipt"
+	v3 "github.com/luckyPipewrench/pipelock/internal/receipt/v3"
 	"github.com/luckyPipewrench/pipelock/internal/receiptcontent"
 	"github.com/luckyPipewrench/pipelock/internal/recorder"
 	"github.com/luckyPipewrench/pipelock/internal/redact"
@@ -1157,20 +1160,30 @@ func TestMCPEgressEvidenceReviewRegressions(t *testing.T) {
 		reqCtx, cancel := context.WithTimeout(t.Context(), testwait.Deadline(300*time.Millisecond))
 		defer cancel()
 		started := time.Now()
-		done := make(chan error, 1)
-		go func() { done <- discoverMCPToolContract(discoveryRequest(reqCtx, f, srv)) }()
+		type discovered struct{ err, ctxErr error }
+		done := make(chan discovered, 1)
+		go func() {
+			err := discoverMCPToolContract(discoveryRequest(reqCtx, f, srv))
+			// The settle wait ends at the acquisition deadline, so the request
+			// context must already be expired when discovery returns.
+			done <- discovered{err: err, ctxErr: reqCtx.Err()}
+		}()
 		select {
 		case <-stalled:
-		case err := <-done:
-			t.Fatalf("discovery returned before the outcome append stalled: %v", err)
+		case res := <-done:
+			t.Fatalf("discovery returned before the outcome append stalled: %v", res.err)
 		case <-time.After(testwait.Deadline(5 * time.Second)):
 			t.Fatal("outcome append never started")
 		}
 		select {
-		case err := <-done:
+		case res := <-done:
 			var refusal discoveryRefusalError
-			if !errors.As(err, &refusal) {
-				t.Fatalf("discovery error = %v, want a refusal", err)
+			if !errors.As(res.err, &refusal) {
+				t.Fatalf("discovery error = %v, want a refusal", res.err)
+			}
+			if !errors.Is(res.ctxErr, context.DeadlineExceeded) {
+				t.Fatalf("refused discovery returned with request context error %v, want it to wait until %v",
+					res.ctxErr, context.DeadlineExceeded)
 			}
 		case <-time.After(testwait.Deadline(5 * time.Second)):
 			t.Fatal("refused discovery stayed blocked on the outcome append past its acquisition deadline")
@@ -1200,6 +1213,140 @@ func TestMCPEgressEvidenceReviewRegressions(t *testing.T) {
 		d := f.report(t, true, "unverified", 1)[0]
 		if d.Outcome.Release != egressevidence.ReleaseNone || d.Outcome.ByteForm != egressevidence.ByteFormNone {
 			t.Fatalf("refused discovery outcome = %+v, want release %s", d.Outcome, egressevidence.ReleaseNone)
+		}
+	})
+
+	// An acquisition deadline that ends header admission while it waits for the
+	// append slot is the caller's deadline, not an evidence failure.
+	t.Run("discovery_header_admission_cancelled_returns_the_acquisition_error", func(t *testing.T) {
+		entered, release := make(chan struct{}), make(chan struct{})
+		signal := sync.OnceFunc(func() { close(entered) })
+		unblock := sync.OnceFunc(func() { close(release) })
+		t.Cleanup(unblock)
+		var held atomic.Bool
+		f := newGatedEvidenceFixture(t, egressevidence.TransportMCPHTTPListener, true, 4, func(d egressevidence.Decision) {
+			if d.Phase == egressevidence.PhaseIntent && held.CompareAndSwap(false, true) {
+				signal()
+				<-release
+			}
+		})
+		// A peer holds the single append slot, so the discovery intent queues.
+		holder := f.opts.beginEgress()
+		holder.observe(argumentsSite, metrics.EgressFinding, nil)
+		holderAdmitted := make(chan bool, 1)
+		go func() { holderAdmitted <- holder.admit(t.Context(), true) }()
+		select {
+		case <-entered:
+		case <-time.After(testwait.Deadline(5 * time.Second)):
+			t.Fatal("peer never took the append slot")
+		}
+		var hits atomic.Int32
+		srv := discoveryServer(t, &hits)
+		f.opts.UpstreamHeaders = http.Header{"X-Probe": []string{mcpMarker}}
+		reqCtx, cancel := context.WithTimeout(t.Context(), testwait.Deadline(300*time.Millisecond))
+		defer cancel()
+		err := discoverMCPToolContract(discoveryRequest(reqCtx, f, srv))
+		var refusal discoveryRefusalError
+		if errors.As(err, &refusal) || !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("discovery error = %v, want the acquisition deadline %v and not an evidence refusal", err, context.DeadlineExceeded)
+		}
+		if hits.Load() != 0 {
+			t.Fatalf("cancelled discovery sent %d upstream request(s)", hits.Load())
+		}
+		unblock()
+		select {
+		case ok := <-holderAdmitted:
+			if !ok {
+				t.Fatal("peer was refused after the queued discovery gave up")
+			}
+		case <-time.After(testwait.Deadline(5 * time.Second)):
+			t.Fatal("peer never finished its admission")
+		}
+		holder.finish(true, true)
+		holder.close()
+		if f.run.Interrupted() || f.run.HealthError() != nil {
+			t.Fatalf("cancelled discovery damaged the run: interrupted=%t health=%v", f.run.Interrupted(), f.run.HealthError())
+		}
+	})
+
+	// With receipts and required evidence both on, a refused header intent
+	// settles the already-admitted send as never released. That record must not
+	// hold the discovery flight past its acquisition deadline, and must still be
+	// written once the receipt store recovers.
+	t.Run("discovery_v3_refusal_settle_is_bounded_by_the_acquisition_deadline", func(t *testing.T) {
+		f := newEvidenceFixture(t, egressevidence.TransportMCPHTTPListener, true, 1)
+		stalled, release := make(chan struct{}), make(chan struct{})
+		signal := sync.OnceFunc(func() { close(stalled) })
+		unblock := sync.OnceFunc(func() { close(release) })
+		wopts := mcpMatrixWriterOptions(t, v3MCPMatrixRow{required: true}, f.opts.Transport, nil, nil)
+		create := wopts.CreateTempFile
+		files := 0
+		wopts.CreateTempFile = func(dir, pattern string) (v3.StreamFile, error) {
+			file, err := create(dir, pattern)
+			if files++; err == nil && files == 1 {
+				if mf, ok := file.(*mcpMatrixFile); ok {
+					mf.matchActionSync = func(a v3.Action) bool {
+						return a.Phase == "outcome" && a.EffectBoundary == mcpUpstreamSendBoundary
+					}
+					mf.beforeActionSync = func() { signal(); <-release }
+				}
+			}
+			return file, err
+		}
+		writer, err := v3.OpenStreamWriter(t.Context(), wopts)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = writer.Close(context.Background(), nil) })
+		// Registered after the writer cleanup, so the stall ends before the close.
+		t.Cleanup(unblock)
+		f.opts = f.opts.WithV3ReceiptWriter(writer)
+		var hits atomic.Int32
+		srv := discoveryServer(t, &hits)
+		// Two findings against one decision of capacity: the second header
+		// intent is refused after the send was admitted.
+		f.opts.UpstreamHeaders = http.Header{
+			"X-Probe": []string{mcpMarker},
+			"X-Other": []string{"AKIA" + "QYLPMN5HFIQR7XYZ"},
+		}
+		reqCtx, cancel := context.WithTimeout(t.Context(), testwait.Deadline(300*time.Millisecond))
+		defer cancel()
+		type discovered struct{ err, ctxErr error }
+		done := make(chan discovered, 1)
+		go func() {
+			err := discoverMCPToolContract(discoveryRequest(reqCtx, f, srv))
+			done <- discovered{err: err, ctxErr: reqCtx.Err()}
+		}()
+		select {
+		case <-stalled:
+		case res := <-done:
+			t.Fatalf("discovery returned before the receipt refusal stalled: %v", res.err)
+		case <-time.After(testwait.Deadline(5 * time.Second)):
+			t.Fatal("receipt refusal never started")
+		}
+		select {
+		case res := <-done:
+			var refusal discoveryRefusalError
+			if !errors.As(res.err, &refusal) {
+				t.Fatalf("discovery error = %v, want an evidence refusal", res.err)
+			}
+			if !errors.Is(res.ctxErr, context.DeadlineExceeded) {
+				t.Fatalf("discovery returned with request context error %v, want it bounded by %v", res.ctxErr, context.DeadlineExceeded)
+			}
+		case <-time.After(testwait.Deadline(5 * time.Second)):
+			t.Fatal("discovery stayed blocked on the receipt refusal past its acquisition deadline")
+		}
+		if hits.Load() != 0 {
+			t.Fatalf("refused discovery sent %d upstream request(s)", hits.Load())
+		}
+		// The refusal is not abandoned: it is written once the store recovers.
+		unblock()
+		var refused bool
+		for _, a := range verifiedMCPV3RegressionActions(t, writer, wopts) {
+			refused = refused || a.EffectBoundary == mcpUpstreamSendBoundary && a.OutcomeClass == "not_released"
+		}
+		if !refused {
+			t.Fatal("receipt refusal was dropped instead of recorded after recovery")
 		}
 	})
 
@@ -1299,9 +1446,19 @@ func TestMCPEgressEvidenceCancellation(t *testing.T) {
 				t.Fatal("follow-up request interrupted a run")
 			}
 			// The follow-up outcome lands on the run it was admitted on.
-			recorded.report(t, true, "findings", 1)
+			for _, d := range recorded.report(t, true, "findings", 1) {
+				if d.Outcome.Release != egressevidence.ReleaseComplete {
+					t.Fatalf("follow-up outcome release = %s, want %s", d.Outcome.Release, egressevidence.ReleaseComplete)
+				}
+			}
 			if recorded != f {
-				f.report(t, true, "findings", 1)
+				// The cancelled request left its intent on the original run,
+				// and it must settle as never released.
+				for _, d := range f.report(t, true, "findings", 1) {
+					if d.Outcome.Release != egressevidence.ReleaseNone {
+						t.Fatalf("cancelled request outcome release = %s, want %s", d.Outcome.Release, egressevidence.ReleaseNone)
+					}
+				}
 			}
 		})
 	}
@@ -1488,6 +1645,9 @@ func TestMCPEgressEvidenceHeldApprovalRetiredRun(t *testing.T) {
 		if tr.admit(t.Context(), true) {
 			t.Fatal("approved held call admitted on a full, interrupted replacement")
 		}
+		if tr.run == next.run {
+			t.Fatal("admission selected the interrupted replacement run")
+		}
 		tr.close()
 	})
 
@@ -1617,9 +1777,10 @@ func TestMCPEgressEvidenceWSRefusalSettlesTransportAdmission(t *testing.T) {
 			}
 			msg := makeRequest(1, methodToolsCall, map[string]any{"name": "echo", "arguments": map[string]string{"text": "hello"}})
 			err := RunWSProxy(ctx, strings.NewReader(msg+"\n"), io.Discard, io.Discard, upstreamURL, f.opts)
-			wantErr, wantReason := ErrReceiptRequired, "egress_evidence_refused"
+			wantErr, wantReason, wantStatus := ErrReceiptRequired, "egress_evidence_refused", "status=error"
 			if scenario == "cancelled" {
-				wantErr, wantReason = context.Canceled, "egress_evidence_canceled"
+				// A cancellation is not a failure, so it must not record one.
+				wantErr, wantReason, wantStatus = context.Canceled, "egress_evidence_canceled", "status=cancelled"
 			}
 			if !errors.Is(err, wantErr) {
 				t.Fatalf("RunWSProxy error = %v, want %v", err, wantErr)
@@ -1655,8 +1816,228 @@ func TestMCPEgressEvidenceWSRefusalSettlesTransportAdmission(t *testing.T) {
 			if len(results) != 1 {
 				t.Fatalf("transport admission has %d terminal result(s), want 1", len(results))
 			}
-			if results[0].Verdict != config.ActionWarn || !strings.Contains(results[0].Pattern, wantReason) {
-				t.Fatalf("terminal result = %+v, want %s on the admitted action", results[0], wantReason)
+			if results[0].Verdict != config.ActionWarn || !strings.Contains(results[0].Pattern, wantReason) ||
+				!strings.Contains(results[0].Pattern, wantStatus) {
+				t.Fatalf("terminal result = %+v, want %s and %s on the admitted action", results[0], wantStatus, wantReason)
+			}
+		})
+	}
+}
+
+func TestMCPEgressEvidenceWSCancelledRequest(t *testing.T) {
+	const upstream = "ws://api.vendor.example/mcp"
+	const msg = `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"echo","arguments":{"text":"hello"},"_meta":{"com.pipelock/authority":"grant"}}}` + "\n"
+
+	type action struct {
+		layer   string
+		closing []string
+	}
+	// actions groups the receipts by action. The first receipt of an action is
+	// its admission; the rest are the results that close it.
+	actions := func(t *testing.T, dir string) map[string]*action {
+		t.Helper()
+		out := map[string]*action{}
+		for _, signed := range readActionReceipts(t, dir) {
+			r := signed.ActionRecord
+			if a, ok := out[r.ActionID]; ok {
+				a.closing = append(a.closing, r.Pattern)
+				continue
+			}
+			out[r.ActionID] = &action{layer: r.Layer}
+		}
+		return out
+	}
+
+	// A request that waited for the upstream connection never attempted a
+	// handshake when the dial admission ended first, so neither its receipt
+	// nor the transport admission may report a failed handshake.
+	for _, tc := range []struct {
+		scenario string
+		useV3    bool
+	}{{"cancelled", false}, {"refused", false}, {"refused", true}} {
+		scenario, useV3 := tc.scenario, tc.useV3
+		name := scenario
+		if useV3 {
+			name += "_v3"
+		}
+		t.Run("waiting_request_dial_"+name, func(t *testing.T) {
+			f := newEvidenceFixture(t, egressevidence.TransportMCPWS, true, 4)
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			// Once the send is durably admitted the dial admission comes next:
+			// end the session or lose the evidence run at that point.
+			atDialAdmission := func() {
+				if scenario == "cancelled" {
+					cancel()
+				} else {
+					f.opts.EgressEvidenceRun.Store(nil)
+				}
+			}
+			emitter, rec, dir, _ := newReceiptTestHarnessWithObserver(t, func(r *receipt.Receipt) {
+				if r.ActionRecord.Layer == mcpTransportAdmissionLayer {
+					atDialAdmission()
+				}
+			})
+			f.opts.ReceiptEmitter = emitter
+			if useV3 {
+				wopts := mcpMatrixWriterOptions(t, v3MCPMatrixRow{required: true}, "mcp_ws", nil, nil)
+				create := wopts.CreateTempFile
+				files := 0
+				wopts.CreateTempFile = func(dir, pattern string) (v3.StreamFile, error) {
+					file, err := create(dir, pattern)
+					if files++; err == nil && files == 1 {
+						if mf, ok := file.(*mcpMatrixFile); ok {
+							mf.matchActionSync = func(a v3.Action) bool {
+								return a.Phase == "intent" && a.EffectBoundary == mcpUpstreamSendBoundary
+							}
+							mf.beforeActionSync = atDialAdmission
+						}
+					}
+					return file, err
+				}
+				writer, err := v3.OpenStreamWriter(t.Context(), wopts)
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() { _ = writer.Close(context.Background(), nil) })
+				f.opts = f.opts.WithV3ReceiptWriter(writer)
+			}
+			// An audit-mode startup gate keeps a finding for the dial to record.
+			cfg := *f.cfg
+			cfg.Mode = config.ModeAudit
+			cfg.Internal = nil
+			sc := scanner.MustNew(&cfg)
+			t.Cleanup(sc.Close)
+			f.opts.Scanner = sc
+			f.opts.AuthorityVerifier = allowAuthorityVerifier(nil)
+			f.opts.AuthorityActor = "agent-a"
+			upstreamURL := upstream + "?q=" + mcpMarker
+			f.opts.AuthorityDestination = upstreamURL
+			var dials atomic.Int32
+			f.opts.DialContext = func(context.Context, string, string) (net.Conn, error) {
+				dials.Add(1)
+				return nil, errors.New("dial must not happen")
+			}
+			err := RunWSProxy(ctx, strings.NewReader(msg), io.Discard, io.Discard, upstreamURL, f.opts)
+			wantErr, wantReason, wantStatus, transportStatus := ErrReceiptRequired, "reason=egress_evidence_refused", "status=blocked", "status=error"
+			if scenario == "cancelled" {
+				wantErr, wantReason, wantStatus, transportStatus = context.Canceled, "reason=egress_evidence_canceled", "status=cancelled", "status=cancelled"
+			}
+			if !errors.Is(err, wantErr) {
+				t.Fatalf("RunWSProxy error = %v, want %v", err, wantErr)
+			}
+			if scenario == "cancelled" && errors.Is(err, ErrReceiptRequired) {
+				t.Fatalf("session cancellation reported as a receipt failure: %v", err)
+			}
+			if dials.Load() != 0 {
+				t.Fatalf("upstream dialed %d time(s) after the dial admission ended", dials.Load())
+			}
+			if err := rec.Close(); err != nil {
+				t.Fatal(err)
+			}
+			results := actions(t, dir)
+			wantActions := 2
+			if useV3 {
+				// V3 receipts replace the legacy transport admission.
+				wantActions = 1
+			}
+			if len(results) != wantActions {
+				t.Fatalf("recorded %d action(s), want %d", len(results), wantActions)
+			}
+			for id, a := range results {
+				if len(a.closing) != 1 {
+					t.Fatalf("action %s (%s) has %d terminal result(s), want 1", id, a.layer, len(a.closing))
+				}
+				got, want := a.closing[0], wantStatus
+				if a.layer == mcpTransportAdmissionLayer {
+					want = transportStatus
+				}
+				if strings.Contains(got, "upstream_handshake_failed") {
+					t.Fatalf("action %s settled as a failed handshake although none was attempted: %q", id, got)
+				}
+				if !strings.Contains(got, want) || !strings.Contains(got, wantReason) {
+					t.Fatalf("action %s (%s) terminal result %q, want %s and %s", id, a.layer, got, want, wantReason)
+				}
+			}
+		})
+	}
+
+	// A permitted message whose evidence admission ended with the session was
+	// never sent and nothing failed. It settles as cancelled and is not denied
+	// as a receipt failure, while a genuine evidence failure still is.
+	for _, scenario := range []string{"cancelled", "evidence_failed"} {
+		t.Run("permitted_message_"+scenario, func(t *testing.T) {
+			f := newEvidenceFixture(t, egressevidence.TransportMCPWS, true, 4)
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			var frames atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				conn, _, _, err := ws.UpgradeHTTP(r, w)
+				if err != nil {
+					t.Errorf("upgrade upstream: %v", err)
+					return
+				}
+				defer func() { _ = conn.Close() }()
+				for {
+					if _, _, err := gobwasutil.ReadClientData(conn); err != nil {
+						return
+					}
+					frames.Add(1)
+				}
+			}))
+			defer srv.Close()
+			var once sync.Once
+			emitter, rec, _, _ := newReceiptTestHarnessWithObserver(t, func(r *receipt.Receipt) {
+				// The request's own receipt precedes its evidence admission.
+				if r.ActionRecord.Layer == mcpTransportAdmissionLayer {
+					return
+				}
+				once.Do(func() {
+					if scenario == "cancelled" {
+						cancel()
+					} else {
+						f.run.Interrupt()
+					}
+				})
+			})
+			f.opts.ReceiptEmitter = emitter
+			// Audit mode keeps the finding without blocking the message.
+			cfg := *f.cfg
+			cfg.Mode = config.ModeAudit
+			cfg.Internal = nil
+			sc := scanner.MustNew(&cfg)
+			t.Cleanup(sc.Close)
+			f.opts.Scanner = sc
+			// A vendor hostname keeps the startup gate clean; the dialer reaches the local server.
+			f.opts.DialContext = func(ctx context.Context, network, _ string) (net.Conn, error) {
+				return (&net.Dialer{}).DialContext(ctx, network, srv.Listener.Addr().String())
+			}
+			f.opts.AuthorityVerifier = allowAuthorityVerifier(nil)
+			f.opts.AuthorityActor = "agent-a"
+			f.opts.AuthorityDestination = upstream
+			msg := `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"echo","arguments":{"text":"` + mcpMarker + `"},"_meta":{"com.pipelock/authority":"grant"}}}`
+			var out strings.Builder
+			err := RunWSProxy(ctx, strings.NewReader(msg+"\n"), &out, io.Discard, upstream, f.opts)
+			if err := rec.Close(); err != nil {
+				t.Fatal(err)
+			}
+			if frames.Load() != 0 {
+				t.Fatalf("upstream received %d frame(s) although evidence admission did not complete", frames.Load())
+			}
+			if scenario == "evidence_failed" {
+				if !strings.Contains(out.String(), `"error"`) {
+					t.Fatalf("evidence failure did not deny the message, output = %q", out.String())
+				}
+				return
+			}
+			if err != nil || errors.Is(err, ErrReceiptRequired) {
+				t.Fatalf("session cancellation reported as a failure: %v", err)
+			}
+			if out.Len() != 0 {
+				t.Fatalf("cancelled message was denied as a receipt failure: %q", out.String())
+			}
+			if f.run.Interrupted() {
+				t.Fatal("session cancellation interrupted the evidence run")
 			}
 		})
 	}

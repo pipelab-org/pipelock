@@ -264,9 +264,17 @@
       "fields": "Set `phase`, `effect_relation`, and `outcome_class` from the observed result. Use the original intent action ID. Set `policy.source` to `request_snapshot` with the digest of the deciding revision if retained. Otherwise use `unavailable` and omit `hash`. `caller.authn` is `none`. Copy `taint` and `session` when the decision set them. Include `redaction` when the applied rewrite carries a summary. Omit `normalization`.",
       "when": "WebSocket shutdown leaves a tracked request pending."
     },
-    "internal/mcp/proxy_ws.go/RunWSProxy/settle/20526ab239090f0b": {
+    "internal/mcp/proxy_ws.go/RunWSProxy/settle/0410e1cce5d7f8f7": {
       "fields": "Set `phase`, `effect_relation`, and `outcome_class` from the observed result. Use the original intent action ID. Set `policy.source` to `request_snapshot` with the digest of the deciding revision if retained. Otherwise use `unavailable` and omit `hash`. `caller.authn` is `none`. Copy `taint` and `session` when the decision set them. Include `redaction` when the applied rewrite carries a summary. Omit `normalization`.",
       "when": "The upstream WebSocket handshake fails with an admitted request pending."
+    },
+    "internal/mcp/proxy_ws.go/RunWSProxy/settle/633d74e707c2519c": {
+      "fields": "Set `phase`, `effect_relation`, and `outcome_class` from the observed result. Use the original intent action ID. Set `policy.source` to `request_snapshot` with the digest of the deciding revision if retained. Otherwise use `unavailable` and omit `hash`. `caller.authn` is `none`. Copy `taint` and `session` when the decision set them. Include `redaction` when the applied rewrite carries a summary. Omit `normalization`.",
+      "when": "Required egress evidence refuses the upstream WebSocket dial of a request that waited for the connection, before any handshake."
+    },
+    "internal/mcp/proxy_ws.go/RunWSProxy/settle/a2ab61f1803c6eec": {
+      "fields": "Set `phase`, `effect_relation`, and `outcome_class` from the observed result. Use the original intent action ID. Set `policy.source` to `request_snapshot` with the digest of the deciding revision if retained. Otherwise use `unavailable` and omit `hash`. `caller.authn` is `none`. Copy `taint` and `session` when the decision set them. Include `redaction` when the applied rewrite carries a summary. Omit `normalization`.",
+      "when": "The session ends before required egress evidence admits a message or the upstream WebSocket dial, so nothing is sent."
     },
     "internal/mcp/proxy_ws.go/RunWSProxy/settle/879584910ff6a2d6": {
       "fields": "Set `phase`, `effect_relation`, and `outcome_class` from the observed result. Use the original intent action ID. Set `policy.source` to `request_snapshot` with the digest of the deciding revision if retained. Otherwise use `unavailable` and omit `hash`. `caller.authn` is `none`. Copy `taint` and `session` when the decision set them. Include `redaction` when the applied rewrite carries a summary. Omit `normalization`.",
@@ -1858,7 +1866,9 @@
     "internal/mcp/proxy.go/ForwardScanned/settle/5086740b7d6288bf": "downstream_delivery",
     "internal/mcp/proxy.go/emitPendingIncompleteOutcomes/settle/2be7d15c848dc9b1": "upstream_send",
     "internal/mcp/proxy_ws.go/RunWSProxy/settle/1072ca5eb0af9429": "downstream_delivery",
-    "internal/mcp/proxy_ws.go/RunWSProxy/settle/20526ab239090f0b": "upstream_send",
+    "internal/mcp/proxy_ws.go/RunWSProxy/settle/0410e1cce5d7f8f7": "upstream_send",
+    "internal/mcp/proxy_ws.go/RunWSProxy/settle/633d74e707c2519c": "upstream_send",
+    "internal/mcp/proxy_ws.go/RunWSProxy/settle/a2ab61f1803c6eec": "upstream_send",
     "internal/mcp/proxy_ws.go/RunWSProxy/settle/879584910ff6a2d6": "upstream_send",
     "internal/mcp/proxy_ws.go/RunWSProxy/settle/af3c00839de40c1e": "upstream_send",
     "internal/mcp/proxy_ws.go/RunWSProxy/settle/2d200dd7420bfdb6": "upstream_send",
