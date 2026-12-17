@@ -42,7 +42,10 @@ var (
 	httpIssuer          = httpEgressSite{ev.LocationHeader, ev.ViewAuthorization, "issuer"}
 )
 
-const issuerCookieRef = "issuer.cookie"
+const (
+	issuerCookieRef   = "issuer.cookie"
+	sigV4ExemptionRef = "exemption.sigv4"
+)
 
 func (s httpEgressSite) site(tr ev.Transport) ev.Site {
 	boundary := ev.BoundaryUpstreamRequest
@@ -120,6 +123,14 @@ func AuthorizeHTTPProxyEgressDecision(reg *ev.Registry, cfg *config.Config, sc *
 			}
 			content := d.Location == ev.LocationBody && d.SiteID != httpA2ABody.site(d.Transport).ID
 			return d.Authorization.Kind == ev.AuthorizationNone && (d.PlannedByteForm == ev.ByteFormOriginal || (redact && content && d.PlannedByteForm == ev.ByteFormTransformed))
+		case ev.FindingExempt:
+			return d.Location == ev.LocationURL &&
+				d.PlannedByteForm == ev.ByteFormOriginal &&
+				d.PatternClass == ev.PatternCoreFloor &&
+				d.RuleID == egressRuleID(sigV4ExemptionRef) &&
+				d.Authorization.Kind == ev.AuthorizationExemption &&
+				d.Authorization.Origin == ev.PolicyOriginBuiltin &&
+				d.Authorization.Ref == sigV4ExemptionRef
 		case ev.FindingAuthorize:
 			wantForm := ev.ByteFormOriginal
 			if proxyOnlyHeader {
@@ -171,6 +182,7 @@ func (p *Proxy) SetHTTPEgressEvidenceRotate(fn func(*egresswriter.Run) (*egressw
 type httpEgressTracker struct {
 	reverseEgressTracker
 	transport     ev.Transport
+	mismatchRun   *egresswriter.Run
 	failed        bool
 	policyStale   bool
 	unverified    bool
@@ -197,11 +209,16 @@ func (p *Proxy) newHTTPEgressFrom(ctx context.Context, cfg *config.Config, sc *s
 			continue
 		}
 		if !ok || !run.MatchesPolicy(hash, cfgRequired) || effectiveRequired != cfgRequired {
-			stale := ok && liveCfg != nil && liveCfg.CanonicalPolicyHash() != hash
+			stale := liveCfg != nil && liveCfg.CanonicalPolicyHash() != hash
 			release()
 			if !effectiveRequired {
-				run.Interrupt()
-				return nil
+				if run == nil {
+					return nil
+				}
+				// Defer interrupting the mismatched best-effort run until this
+				// request actually forwards upstream so scanner-blocked requests
+				// do not mark a healthy run as lost.
+				return &httpEgressTracker{transport: tr, mismatchRun: run}
 			}
 			return &httpEgressTracker{failed: true, policyStale: stale, transport: tr, reverseEgressTracker: reverseEgressTracker{ctx: ctx, required: true, sc: sc, upstream: u}}
 		}
@@ -220,8 +237,10 @@ func (p *Proxy) newHTTPEgressFrom(ctx context.Context, cfg *config.Config, sc *s
 					if rel != nil {
 						rel()
 					}
-					if next != nil && !next.RequiresReceipts() {
-						next.Interrupt()
+					// Required requests refuse before forwarding and never use next.
+					// Best-effort requests defer interrupting next until upstream send.
+					if !cfgRequired && next != nil && !next.RequiresReceipts() {
+						t.mismatchRun = next
 					}
 					return nil, nil, egresswriter.ErrWriterUnavailable
 				}
@@ -301,6 +320,9 @@ func (t *httpEgressTracker) check(status metrics.EgressResult) {
 func (t *httpEgressTracker) finishForwarded(ctx context.Context, wrote bool) {
 	if t == nil {
 		return
+	}
+	if t.mismatchRun != nil {
+		t.mismatchRun.Interrupt()
 	}
 	if t.unverified || t.unverifiedURL {
 		t.recordIncompleteInspection()
@@ -406,6 +428,24 @@ func (t *httpEgressTracker) audience(site httpEgressSite, allows []scanner.Crede
 	}
 }
 
+func hasActionsResultsGrant(allows []scanner.CredentialAudienceAllow) bool {
+	for _, a := range allows {
+		if a.QualifiedRule == scanner.AudienceRuleGitHubActionsResultsSAS {
+			return true
+		}
+	}
+	return false
+}
+
+func representativeDLPClassAndRule(matches []scanner.TextDLPMatch) (ev.PatternClass, string) {
+	for _, m := range matches {
+		if !(scanner.DLPMatch{PatternName: m.PatternName}).IsInspectionLimit() && config.IsCoreDLPPatternName(m.PatternName) {
+			return ev.PatternCoreFloor, m.PatternName
+		}
+	}
+	return ev.PatternConfigured, firstDLPPatternName(matches)
+}
+
 func (t *httpEgressTracker) urlResult(site httpEgressSite, result scanner.Result, blocked bool) {
 	if t == nil {
 		return
@@ -414,6 +454,13 @@ func (t *httpEgressTracker) urlResult(site httpEgressSite, result scanner.Result
 		t.incomplete()
 	}
 	t.audience(site, result.CredentialAudienceAllows)
+	if result.Allowed && result.IsStructuralExemption() && !hasActionsResultsGrant(result.CredentialAudienceAllows) {
+		t.record(site, ev.PatternCoreFloor, sigV4ExemptionRef, ev.FindingExempt, ev.ByteFormOriginal, ev.Authorization{
+			Kind:   ev.AuthorizationExemption,
+			Origin: ev.PolicyOriginBuiltin,
+			Ref:    sigV4ExemptionRef,
+		})
+	}
 	if !result.Allowed && !scanner.IsURLInspectionLimitResult(result) && (result.Scanner == scanner.ScannerDLP || result.Scanner == scanner.ScannerCoreDLP) {
 		class := ev.PatternConfigured
 		if result.Scanner == scanner.ScannerCoreDLP {
@@ -435,7 +482,8 @@ func (t *httpEgressTracker) matches(site httpEgressSite, matches []scanner.TextD
 		t.incomplete()
 	}
 	if found {
-		t.finding(site, reversePatternClass(matches), firstDLPPatternName(matches), blocked, form)
+		class, rule := representativeDLPClassAndRule(matches)
+		t.finding(site, class, rule, blocked, form)
 	}
 }
 
@@ -446,11 +494,11 @@ func (t *httpEgressTracker) body(r BodyScanResult, blocked bool) {
 	if r.ScanError != "" || r.FileInspectionIncomplete != "" || r.FileInspectionBlock || r.UnscannedEncoding || r.RedactionBlockReason != "" || r.CredentialAudienceReceiptErr != nil {
 		t.incomplete()
 	}
-	class := reversePatternClass(r.DLPMatches)
+	class, rule := representativeDLPClassAndRule(r.DLPMatches)
 	form := ev.ByteFormOriginal
 	if !blocked && (redactionRewriteCount(r.RedactionReport) > 0 || r.RedactedDLPOnly) {
 		form = ev.ByteFormTransformed
-		t.record(httpBodyTransformed, class, firstDLPPatternName(r.DLPMatches), ev.FindingRedact, form, ev.Authorization{Kind: ev.AuthorizationNone})
+		t.record(httpBodyTransformed, class, rule, ev.FindingRedact, form, ev.Authorization{Kind: ev.AuthorizationNone})
 		if r.RedactedDLPOnly {
 			return
 		}
@@ -482,11 +530,17 @@ func (t *httpEgressTracker) a2a(site httpEgressSite, r mcp.A2AScanResult, cfg *c
 		action = cfg.A2AScanning.Action
 	}
 	blocked := !r.Clean && (a2aResultBlocks(cfg, action, r) || action == config.ActionAsk && (site == httpA2ABody || t.transport == ev.TransportIntercept))
-	class := reversePatternClass(r.DLPFindings)
-	if a2aCoreFloor(r) {
+	class, rule := representativeDLPClassAndRule(r.DLPFindings)
+	if class != ev.PatternCoreFloor && a2aCoreFloor(r) {
 		class = ev.PatternCoreFloor
+		for _, uf := range r.URLFindings {
+			if scanner.IsCoreCriticalResult(uf) && uf.Scanner != "" {
+				rule = uf.Scanner
+				break
+			}
+		}
 	}
-	t.finding(site, class, firstDLPPatternName(r.DLPFindings), blocked, ev.ByteFormOriginal)
+	t.finding(site, class, rule, blocked, ev.ByteFormOriginal)
 }
 
 func (t *httpEgressTracker) session(admission ceeAdmission, partitionReason string) {
@@ -530,8 +584,13 @@ type httpEgressTransport struct {
 }
 
 func (e httpEgressTransport) RoundTrip(r *http.Request) (*http.Response, error) {
-	if e.tracker != nil && (e.tracker.unverified || e.tracker.unverifiedURL) {
-		e.tracker.recordIncompleteInspection()
+	if e.tracker != nil {
+		if e.tracker.mismatchRun != nil {
+			e.tracker.mismatchRun.Interrupt()
+		}
+		if e.tracker.unverified || e.tracker.unverifiedURL {
+			e.tracker.recordIncompleteInspection()
+		}
 	}
 	req, finish := e.tracker.trackForward(r)
 	defer finish()
