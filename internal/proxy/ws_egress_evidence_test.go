@@ -1211,3 +1211,110 @@ func assertWSEvidenceDeliveredExact(t *testing.T, snapshot func() []string, done
 		t.Fatalf("upstream backend delivered %v, want %v", got, want)
 	}
 }
+
+// Named-profile frames share the server-policy run, so a permit for a
+// profile-only audience pattern must be signable; an undeclared one isn't.
+func TestAuthorizeWebSocketEgressDecisionProfileAudiencePermit(t *testing.T) {
+	pat := audienceReceiptTestPattern("api.vendor.example")
+	pat.Name = "ProfileOnlyAudience"
+	newAccept := func(withProfile bool) func(egressevidence.Decision) bool {
+		cfg := config.Defaults()
+		if withProfile {
+			cfg.Agents = map[string]config.AgentProfile{"client": {DLP: &config.AgentDLP{Patterns: []config.DLPPattern{pat}}}}
+		}
+		sc := scanner.MustNew(cfg)
+		t.Cleanup(sc.Close)
+		reg, err := WebSocketEgressRegistry()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return AuthorizeWebSocketEgressDecision(reg, cfg, sc)
+	}
+	reg, err := WebSocketEgressRegistry()
+	if err != nil {
+		t.Fatal(err)
+	}
+	site, _ := reg.Lookup(SiteWSHeader)
+	d := wsTestIntent(site)
+	d.Authorization = egressevidence.Authorization{Kind: egressevidence.AuthorizationPermit, Origin: egressevidence.PolicyOriginOperator, Ref: egressRuleID("audience." + pat.Name)}
+	d.FindingDisposition = egressevidence.FindingAuthorize
+	d.PlannedByteForm = egressevidence.ByteFormOriginal
+	if !newAccept(true)(d) {
+		t.Fatal("profile-declared audience permit refused")
+	}
+	if newAccept(false)(d) {
+		t.Fatal("audience permit accepted with no configured pattern declaring it")
+	}
+}
+
+// Named-profile frames land in the server-policy run, so a destination the
+// server policy treats as sensitive is withheld even when the profile's own
+// scanner sees it as clear.
+func TestWebSocketEgressProfileDestinationUsesServerClassification(t *testing.T) {
+	f := newWSEvidenceFixture(t, nil)
+	f.start(t, "ws-profile-destination")
+	cfg := f.p.CurrentConfig()
+	profileSc := f.p.ScannerPtr().Load()
+	serverCfg := cfg.Clone()
+	serverCfg.DLP.Patterns = append(serverCfg.DLP.Patterns, config.DLPPattern{Name: "HostMarker", Regex: `vendor`, Severity: config.SeverityMedium})
+	serverSc := scanner.MustNew(serverCfg)
+	t.Cleanup(serverSc.Close)
+	target := &url.URL{Scheme: "wss", Host: "api.vendor.example"}
+	build := func(ctx context.Context) egressevidence.Decision {
+		t.Helper()
+		tr := f.p.newWSEgressTrackerForPolicy(ctx, cfg, cfg.CanonicalPolicyHash(), profileSc, target)
+		if tr == nil || tr.failed {
+			t.Fatal("tracker unavailable")
+		}
+		defer tr.close()
+		d, ok := tr.buildDecision(SiteWSHeader, egressevidence.PatternConfigured, "dlp.test", egressevidence.FindingBlock, egressevidence.ByteFormNone, egressevidence.Authorization{Kind: egressevidence.AuthorizationNone})
+		if !ok {
+			t.Fatal("decision not built")
+		}
+		return d
+	}
+	if d := build(t.Context()); d.DestinationRef != "api.vendor.example" || d.DestinationRedaction != nil {
+		t.Fatalf("server frame destination = %q/%v, want clear host", d.DestinationRef, d.DestinationRedaction)
+	}
+	live := f.p.scannerPtr.Load()
+	f.p.scannerPtr.Store(serverSc)
+	t.Cleanup(func() { f.p.scannerPtr.Store(live) })
+	ctx := context.WithValue(t.Context(), httpEgressPolicyKey{}, httpEgressPolicy{hash: cfg.CanonicalPolicyHash(), scanner: serverSc})
+	if d := build(ctx); d.DestinationRef != "" || d.DestinationRedaction == nil {
+		t.Fatalf("profile frame destination = %q/%v, want withheld by server classification", d.DestinationRef, d.DestinationRedaction)
+	}
+	replaced := scanner.MustNew(serverCfg)
+	t.Cleanup(replaced.Close)
+	stale := context.WithValue(t.Context(), httpEgressPolicyKey{}, httpEgressPolicy{hash: cfg.CanonicalPolicyHash(), scanner: replaced})
+	tr := f.p.newWSEgressTrackerForPolicy(stale, cfg, cfg.CanonicalPolicyHash(), profileSc, target)
+	if tr == nil || !tr.failed || tr.refused() {
+		t.Fatal("best-effort tracker kept a replaced server scanner or refused the frame")
+	}
+	tr.close()
+	if !f.ptr.Load().Interrupted() {
+		t.Fatal("best-effort stale profile frame did not mark the run unverified")
+	}
+}
+
+// Required mode refuses a profile frame whose server scanner was replaced
+// without interrupting the healthy run.
+func TestWebSocketEgressProfileReplacedScannerRefusesRequired(t *testing.T) {
+	f := newWSEvidenceFixture(t, func(c *config.Config) { c.FlightRecorder.RequireReceipts = true })
+	run := f.startWithRequired(t, "ws-profile-required", true)
+	cfg := f.p.CurrentConfig()
+	// The run matches this request's policy, so only the scanner check can refuse.
+	if !run.MatchesPolicy(cfg.CanonicalPolicyHash(), true) {
+		t.Fatal("fixture run does not match the required policy")
+	}
+	replaced := scanner.MustNew(cfg)
+	t.Cleanup(replaced.Close)
+	stale := context.WithValue(t.Context(), httpEgressPolicyKey{}, httpEgressPolicy{hash: cfg.CanonicalPolicyHash(), scanner: replaced})
+	tr := f.p.newWSEgressTrackerForPolicy(stale, cfg, cfg.CanonicalPolicyHash(), f.p.ScannerPtr().Load(), &url.URL{Scheme: "wss", Host: "api.vendor.example"})
+	if tr == nil || !tr.refused() {
+		t.Fatal("required stale profile frame was not refused")
+	}
+	tr.close()
+	if run.Interrupted() {
+		t.Fatal("stale profile refusal interrupted the healthy run")
+	}
+}

@@ -2209,3 +2209,686 @@ func TestHTTPProxyEgressEvidenceReviewRegressions(t *testing.T) {
 		}
 	})
 }
+
+func TestHTTPProxyEgressProfileTunnelStaleServerPolicy(t *testing.T) {
+	p, cfg, sc := httpEvidenceProxy(t, config.ActionWarn, true)
+	run, _ := attachHTTPTestRun(t, p, cfg, sc, 10, false)
+	prior := cfg.Clone()
+	prior.RequestBodyScanning.Action = config.ActionBlock
+	// The profile can still match the new server hash. The CONNECT
+	// snapshot must win over both the profile and the live configuration.
+	tunnel := context.WithValue(t.Context(), httpEgressPolicyKey{}, httpEgressPolicy{hash: prior.CanonicalPolicyHash()})
+	ctx := context.WithValue(t.Context(), ctxKeyInterceptTunnel, tunnel)
+	tr := p.newHTTPEgress(ctx, cfg, sc, &url.URL{Scheme: schemeHTTPS, Host: httpTestHost}, egressevidence.TransportIntercept)
+	defer tr.close()
+	if tr == nil || !tr.failed || !tr.policyStale || run.Interrupted() {
+		t.Fatal("stale tunnel must be refused without interrupting the current run")
+	}
+}
+
+// A named profile scans with its own patterns while its records land in the
+// server-policy run, so a permit for a profile-only audience pattern must be
+// signable. A permit no configured policy declares stays refused.
+func TestAuthorizeHTTPProxyEgressDecisionProfileAudiencePermit(t *testing.T) {
+	pat := audienceReceiptTestPattern(httpTestHost)
+	pat.Name = "ProfileOnlyAudience"
+	newAccept := func(withProfile bool) func(egressevidence.Decision) bool {
+		cfg := config.Defaults()
+		cfg.DLP.ScanEnv = false
+		cfg.RequestBodyScanning.Enabled = true
+		cfg.RequestBodyScanning.ScanHeaders = true
+		if withProfile {
+			cfg.Agents = map[string]config.AgentProfile{"client": {DLP: &config.AgentDLP{Patterns: []config.DLPPattern{pat}}}}
+		}
+		sc := scanner.MustNew(cfg)
+		t.Cleanup(sc.Close)
+		reg, err := HTTPProxyEgressRegistry()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return AuthorizeHTTPProxyEgressDecision(reg, cfg, sc)
+	}
+	site := httpHeaders.site(egressevidence.TransportForward)
+	d := httpTestDecision(site)
+	d.FindingDisposition = egressevidence.FindingAuthorize
+	d.PlannedByteForm = egressevidence.ByteFormOriginal
+	d.Authorization = egressevidence.Authorization{Kind: egressevidence.AuthorizationPermit, Origin: egressevidence.PolicyOriginOperator, Ref: egressRuleID("audience." + pat.Name)}
+	if !newAccept(true)(d) {
+		t.Fatal("profile-declared audience permit refused")
+	}
+	if newAccept(false)(d) {
+		t.Fatal("audience permit accepted with no configured pattern declaring it")
+	}
+	d.Authorization.Origin = egressevidence.PolicyOriginBuiltin
+	if newAccept(true)(d) {
+		t.Fatal("profile operator permit accepted with builtin provenance")
+	}
+}
+
+// A named-profile request is classified by its own scanner, but its record
+// lands in the server-policy run. A destination either policy treats as
+// sensitive must be withheld so production and signing agree.
+func TestHTTPProxyEgressProfileDestinationUsesServerClassification(t *testing.T) {
+	p, cfg, profileSc := httpEvidenceProxy(t, config.ActionWarn, false)
+	attachHTTPTestRun(t, p, cfg, profileSc, 10, false)
+	serverCfg := cfg.Clone()
+	serverCfg.DLP.Patterns = append(serverCfg.DLP.Patterns, config.DLPPattern{Name: "HostMarker", Regex: `vendor`, Severity: config.SeverityMedium})
+	serverSc := scanner.MustNew(serverCfg)
+	t.Cleanup(serverSc.Close)
+	u := &url.URL{Scheme: schemeHTTPS, Host: httpTestHost}
+	site := httpHeaders.site(egressevidence.TransportForward)
+	build := func(ctx context.Context) egressevidence.Decision {
+		t.Helper()
+		tr := p.newHTTPEgress(ctx, cfg, profileSc, u, egressevidence.TransportForward)
+		if tr == nil || tr.failed {
+			t.Fatal("tracker unavailable")
+		}
+		defer tr.close()
+		d, ok := tr.buildDecision(site.ID, egressevidence.PatternConfigured, "dlp.test", egressevidence.FindingBlock, egressevidence.ByteFormNone, egressevidence.Authorization{Kind: egressevidence.AuthorizationNone})
+		if !ok {
+			t.Fatal("decision not built")
+		}
+		return d
+	}
+	if d := build(t.Context()); d.DestinationRef != httpTestHost || d.DestinationRedaction != nil {
+		t.Fatalf("server request destination = %q/%v, want clear host", d.DestinationRef, d.DestinationRedaction)
+	}
+	// The pinned server scanner is the live one until a reload replaces it.
+	live := p.scannerPtr.Load()
+	p.scannerPtr.Store(serverSc)
+	t.Cleanup(func() { p.scannerPtr.Store(live) })
+	ctx := context.WithValue(t.Context(), httpEgressPolicyKey{}, httpEgressPolicy{hash: cfg.CanonicalPolicyHash(), scanner: serverSc})
+	if d := build(ctx); d.DestinationRef != "" || d.DestinationRedaction == nil {
+		t.Fatalf("profile request destination = %q/%v, want withheld by server classification", d.DestinationRef, d.DestinationRedaction)
+	}
+	// A replaced server scanner means a reload published a newer policy, even
+	// when the global hash is unchanged (a profile-only edit).
+	replaced := scanner.MustNew(serverCfg)
+	t.Cleanup(replaced.Close)
+	stale := context.WithValue(t.Context(), httpEgressPolicyKey{}, httpEgressPolicy{hash: cfg.CanonicalPolicyHash(), scanner: replaced})
+	tr := p.newHTTPEgress(stale, cfg, profileSc, u, egressevidence.TransportForward)
+	if tr == nil || tr.failed || tr.mismatchRun == nil || tr.run != nil {
+		t.Fatal("best-effort stale profile request must defer interrupting the run instead of signing into it")
+	}
+	tr.close()
+}
+
+// Required mode refuses a profile request whose server scanner was replaced,
+// releases its run pin, and leaves the healthy run uninterrupted.
+func TestHTTPProxyEgressProfileReplacedScannerRefusesRequired(t *testing.T) {
+	p, cfg, profileSc := httpEvidenceProxy(t, config.ActionWarn, true)
+	run, _ := attachHTTPTestRun(t, p, cfg, profileSc, 10, false)
+	replaced := scanner.MustNew(cfg)
+	t.Cleanup(replaced.Close)
+	stale := context.WithValue(t.Context(), httpEgressPolicyKey{}, httpEgressPolicy{hash: cfg.CanonicalPolicyHash(), scanner: replaced})
+	tr := p.newHTTPEgress(stale, cfg, profileSc, &url.URL{Scheme: schemeHTTPS, Host: httpTestHost}, egressevidence.TransportForward)
+	if tr == nil || !tr.failed || !tr.policyStale {
+		t.Fatal("required stale profile request was not refused as stale")
+	}
+	w := httptest.NewRecorder()
+	if !tr.refuse(w, "req-test") || w.Header().Get("Connection") != "close" {
+		t.Fatal("stale refusal did not ask the client to reconnect")
+	}
+	tr.close()
+	if run.Interrupted() {
+		t.Fatal("stale profile refusal interrupted the healthy run")
+	}
+	retire, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	if !run.BeginRetire(retire) {
+		t.Fatal("stale refusal kept its run pin")
+	}
+}
+
+// A proxy-only header record settles its outcome immediately. If that outcome
+// can't be written, a required request must be refused before it leaves.
+func TestHTTPProxyEgressProxyOnlyHeaderOutcomeFailureRefusesRequired(t *testing.T) {
+	p, cfg, sc := httpEvidenceProxy(t, config.ActionWarn, true)
+	// Admit the intent, then refuse to sign its outcome.
+	attachHTTPTestRunWithAuthorize(t, p, cfg, sc, 10, func(d egressevidence.Decision) bool { return d.Phase != egressevidence.PhaseOutcome })
+	tr := p.newHTTPEgress(t.Context(), cfg, sc, &url.URL{Scheme: schemeHTTPS, Host: httpTestHost}, egressevidence.TransportFetch)
+	if tr == nil || tr.failed {
+		t.Fatal("tracker unavailable")
+	}
+	defer tr.close()
+	tr.record(httpHeaders, egressevidence.PatternConfigured, "dlp.test", egressevidence.FindingObserve, egressevidence.ByteFormOriginal, egressevidence.Authorization{Kind: egressevidence.AuthorizationNone})
+	if !tr.failed {
+		t.Fatal("required tracker forwarded after its outcome record failed to write")
+	}
+}
+
+// An intercepted CONNECT opens no upstream connection at the tunnel, so its
+// pending decision closes as unreleased; a passthrough tunnel settles when the
+// relay starts. Neither depends on the client acknowledgment.
+func TestHTTPProxyEgressConnectSettlesAtUpstreamBoundary(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		want egressevidence.Release
+	}{{"intercept", egressevidence.ReleaseNone}, {"passthrough", egressevidence.ReleaseComplete}} {
+		t.Run(tc.name, func(t *testing.T) {
+			p, cfg, sc := httpEvidenceProxy(t, config.ActionWarn, false)
+			run, dir := attachHTTPTestRun(t, p, cfg, sc, 10, false)
+			tr := p.newHTTPEgress(t.Context(), cfg, sc, &url.URL{Scheme: schemeHTTPS, Host: httpTestHost}, egressevidence.TransportConnect)
+			if tr == nil || tr.failed {
+				t.Fatal("tracker unavailable")
+			}
+			tr.record(httpTarget, egressevidence.PatternConfigured, "dlp.test", egressevidence.FindingObserve, egressevidence.ByteFormOriginal, egressevidence.Authorization{Kind: egressevidence.AuthorizationNone})
+			if tc.name == "intercept" {
+				tr.settleUnreleasedTunnel()
+			} else {
+				tr.finishForwarded(t.Context(), true)
+				tr.close()
+			}
+			if run.Interrupted() {
+				t.Fatal("clean tunnel settlement interrupted the run")
+			}
+			if d := httpDecisions(t, run, dir, 1)[0]; d.Outcome.Release != tc.want {
+				t.Fatalf("outcome release = %s, want %s", d.Outcome.Release, tc.want)
+			}
+		})
+	}
+}
+
+// End to end: an intercepted CONNECT with a warn-only finding on its target
+// signs the tunnel decision as unreleased; the inner request signs its own
+// upstream release.
+func TestHTTPProxyEgressInterceptedConnectDoesNotClaimTunnelRelease(t *testing.T) {
+	e := newDelegationEnv(t, func(c *config.Config) {
+		c.ForwardProxy.Enabled = true
+		c.APIAllowlist = nil
+		c.DNS.HostOverrides = map[string][]string{delegationSourceHost: {"127.0.0.1"}}
+		c.FetchProxy.Monitoring.IssuedRedirectDelegations = nil
+		c.DLP.Patterns = append(c.DLP.Patterns, config.DLPPattern{Name: "WarnHost", Regex: `vendor`, Severity: config.SeverityLow, Action: config.ActionWarn})
+	})
+	e.status.Store(http.StatusOK)
+	e.p.certCachePtr.Store(e.cache)
+	e.p.tlsTransport = e.rt.(*http.Transport)
+	run, dir := attachHTTPTestRun(t, e.p, e.cfg, e.sc, 10, false)
+	srv := httptest.NewServer(e.p.buildHandler(http.NewServeMux()))
+	defer srv.Close()
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	conn, err := (&net.Dialer{}).DialContext(ctx, "tcp", srv.Listener.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = conn.Close() }()
+	_ = conn.SetDeadline(time.Now().Add(10 * time.Second))
+	target := delegationSourceHost + ":443"
+	if _, err := fmt.Fprintf(conn, "CONNECT %s HTTP/1.1\r\nHost: %s\r\n\r\n", target, target); err != nil {
+		t.Fatal(err)
+	}
+	reader := bufio.NewReader(conn)
+	resp, err := http.ReadResponse(reader, &http.Request{Method: http.MethodConnect})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("CONNECT status %d", resp.StatusCode)
+	}
+	tunnel := tls.Client(readerConn{Reader: reader, Conn: conn}, &tls.Config{RootCAs: e.pool, ServerName: delegationSourceHost, MinVersion: tls.VersionTLS12})
+	if err := tunnel.HandshakeContext(ctx); err != nil {
+		t.Fatal(err)
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, delegationSourceURL(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Close = true
+	if err := req.Write(tunnel); err != nil {
+		t.Fatal(err)
+	}
+	inner, err := http.ReadResponse(bufio.NewReader(tunnel), req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = io.Copy(io.Discard, inner.Body)
+	_ = inner.Body.Close()
+	_ = tunnel.Close()
+	retire, stop := context.WithTimeout(t.Context(), 5*time.Second)
+	defer stop()
+	if !run.BeginRetire(retire) {
+		t.Fatal("tunnel retained the writer")
+	}
+	var sawConnect, sawInner bool
+	for _, d := range httpDecisions(t, run, dir, 2) {
+		switch d.Transport {
+		case egressevidence.TransportConnect:
+			sawConnect = true
+			if d.Outcome.Release != egressevidence.ReleaseNone {
+				t.Fatalf("intercepted CONNECT claimed tunnel release %s", d.Outcome.Release)
+			}
+		case egressevidence.TransportIntercept:
+			sawInner = true
+			if d.Outcome.Release != egressevidence.ReleaseComplete {
+				t.Fatalf("inner request release = %s, want complete", d.Outcome.Release)
+			}
+		}
+	}
+	if !sawConnect || !sawInner {
+		t.Fatalf("decisions connect=%v inner=%v", sawConnect, sawInner)
+	}
+}
+
+// A reload that leaves the server policy and every agent profile unchanged
+// replaces the scanner instance but not the classification, so an existing
+// profile tunnel keeps recording under the live scanner. A profile change
+// still makes it stale.
+func TestHTTPProxyEgressProfileSurvivesUnchangedReload(t *testing.T) {
+	p, cfg, profileSc := httpEvidenceProxy(t, config.ActionWarn, true)
+	run, _ := attachHTTPTestRun(t, p, cfg, profileSc, 10, false)
+	captured := scanner.MustNew(cfg)
+	captured.Close() // retired by the reload that replaced it
+	u := &url.URL{Scheme: schemeHTTPS, Host: httpTestHost}
+	policy := httpEgressPolicy{hash: cfg.CanonicalPolicyHash(), scanner: captured, cfg: cfg.Clone()}
+	tr := p.newHTTPEgress(context.WithValue(t.Context(), httpEgressPolicyKey{}, policy), cfg, profileSc, u, egressevidence.TransportForward)
+	if tr == nil || tr.failed || tr.policySc != p.scannerPtr.Load() {
+		t.Fatal("unchanged reload made the profile tunnel stale")
+	}
+	tr.close()
+	changed := cfg.Clone()
+	changed.Agents = map[string]config.AgentProfile{"client": {Mode: config.ModeStrict}}
+	policy.cfg = changed
+	tr = p.newHTTPEgress(context.WithValue(t.Context(), httpEgressPolicyKey{}, policy), cfg, profileSc, u, egressevidence.TransportForward)
+	if tr == nil || !tr.failed || !tr.policyStale {
+		t.Fatal("profile change did not make the tunnel stale")
+	}
+	tr.close()
+	if run.Interrupted() {
+		t.Fatal("stale refusal interrupted the healthy run")
+	}
+}
+
+// End to end: a passthrough CONNECT decision is released only once the relay
+// sends client bytes upstream. A tunnel refused before relaying (here by
+// sni_require_tls on a non-TLS payload) records no release.
+func TestHTTPProxyEgressPassthroughConnectSettlesAtRelay(t *testing.T) {
+	const payload = "plain payload, not a TLS ClientHello\n"
+	for _, tc := range []struct {
+		name       string
+		requireTLS bool
+		send       bool
+		want       egressevidence.Release
+	}{
+		{"refused_before_relay", true, true, egressevidence.ReleaseNone},
+		{"closed_without_payload", false, false, egressevidence.ReleaseNone},
+		{"relayed", false, true, egressevidence.ReleaseComplete},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			upstream, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp", "127.0.0.1:0")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = upstream.Close() }()
+			received := make(chan string, 1)
+			go func() {
+				c, err := upstream.Accept()
+				if err != nil {
+					received <- ""
+					return
+				}
+				defer func() { _ = c.Close() }()
+				_ = c.SetReadDeadline(time.Now().Add(3 * time.Second))
+				b := make([]byte, len(payload))
+				n, _ := io.ReadFull(c, b)
+				received <- string(b[:n])
+			}()
+			p, cfg, sc := httpEvidenceProxyWith(t, config.ActionWarn, false, func(c *config.Config) {
+				c.DNS.HostOverrides = map[string][]string{httpTestHost: {"127.0.0.1"}}
+				c.DLP.Patterns = append(c.DLP.Patterns, config.DLPPattern{Name: "WarnHost", Regex: `vendor`, Severity: config.SeverityLow, Action: config.ActionWarn})
+				verify := tc.requireTLS
+				c.ForwardProxy.IdleTimeoutSeconds = 1
+				c.ForwardProxy.SNIVerification = &verify
+				c.ForwardProxy.SNIRequireTLS = &verify
+			})
+			run, dir := attachHTTPTestRun(t, p, cfg, sc, 10, false)
+			srv := httptest.NewServer(http.HandlerFunc(p.handleConnect))
+			defer srv.Close()
+			conn, err := (&net.Dialer{}).DialContext(t.Context(), "tcp", srv.Listener.Addr().String())
+			if err != nil {
+				t.Fatal(err)
+			}
+			_ = conn.SetDeadline(time.Now().Add(10 * time.Second))
+			_, port, _ := net.SplitHostPort(upstream.Addr().String())
+			target := net.JoinHostPort(httpTestHost, port)
+			if _, err := fmt.Fprintf(conn, "CONNECT %s HTTP/1.1\r\nHost: %s\r\n\r\n", target, target); err != nil {
+				t.Fatal(err)
+			}
+			resp, err := http.ReadResponse(bufio.NewReader(conn), &http.Request{Method: http.MethodConnect})
+			if err != nil {
+				t.Fatal(err)
+			}
+			_ = resp.Body.Close()
+			if resp.StatusCode != http.StatusOK {
+				t.Fatalf("CONNECT status %d", resp.StatusCode)
+			}
+			if tc.send {
+				if _, err := io.WriteString(conn, payload); err != nil {
+					t.Fatalf("client write: %v", err)
+				}
+			}
+			_ = conn.Close()
+			select {
+			case got := <-received:
+				if (got == payload) != (tc.want == egressevidence.ReleaseComplete) {
+					t.Fatalf("upstream received %q for %s", got, tc.name)
+				}
+			case <-time.After(testwait.Deadline(10 * time.Second)):
+				t.Fatal("upstream never finished")
+			}
+			retire, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+			defer cancel()
+			if !run.BeginRetire(retire) {
+				t.Fatal("tunnel retained the writer")
+			}
+			var found bool
+			for _, d := range httpDecisions(t, run, dir, 1) {
+				if d.Transport == egressevidence.TransportConnect && d.Location == egressevidence.LocationURL {
+					found = true
+					if d.Outcome.Release != tc.want {
+						t.Fatalf("passthrough CONNECT release = %s, want %s", d.Outcome.Release, tc.want)
+					}
+				}
+			}
+			if !found {
+				t.Fatal("no CONNECT target decision recorded")
+			}
+		})
+	}
+}
+
+// A best-effort request admitted against one run can reach upstream after a
+// reload publishes the next one. The unrecorded forward must mark the run
+// that is live at that moment, not only the run it captured.
+func TestHTTPProxyEgressUnrecordedForwardMarksLiveRun(t *testing.T) {
+	p, cfg, profileSc := httpEvidenceProxy(t, config.ActionWarn, false)
+	captured, _ := attachHTTPTestRun(t, p, cfg, profileSc, 10, false)
+	replaced := scanner.MustNew(cfg)
+	t.Cleanup(replaced.Close)
+	stale := context.WithValue(t.Context(), httpEgressPolicyKey{}, httpEgressPolicy{hash: cfg.CanonicalPolicyHash(), scanner: replaced})
+	tr := p.newHTTPEgress(stale, cfg, profileSc, &url.URL{Scheme: schemeHTTPS, Host: httpTestHost}, egressevidence.TransportForward)
+	if tr == nil || tr.mismatchRun != captured {
+		t.Fatal("stale best-effort request did not capture its run")
+	}
+	// Publish the successor through the same pointer a reload swaps.
+	successor, _ := attachHTTPTestRun(t, &Proxy{}, cfg, profileSc, 10, false)
+	p.httpEgressRun.Store(successor)
+	if captured.Interrupted() || successor.Interrupted() {
+		t.Fatal("runs interrupted before the request forwarded")
+	}
+	tr.finishForwarded(t.Context(), true)
+	tr.close()
+	if !captured.Interrupted() || !successor.Interrupted() {
+		t.Fatalf("unrecorded forward marked captured=%v live=%v, want both", captured.Interrupted(), successor.Interrupted())
+	}
+}
+
+// A passthrough tracker with no pending decision is released at the 200, so
+// an incomplete check must be recorded on its run before the pin goes.
+func TestHTTPProxyEgressIdleTunnelRecordsIncompleteBeforeRelease(t *testing.T) {
+	p, cfg, sc := httpEvidenceProxy(t, config.ActionWarn, false)
+	run, _ := attachHTTPTestRun(t, p, cfg, sc, 10, false)
+	tr := p.newHTTPEgress(t.Context(), cfg, sc, &url.URL{Scheme: schemeHTTPS, Host: httpTestHost}, egressevidence.TransportConnect)
+	if tr == nil || tr.failed || tr.hasPending() {
+		t.Fatal("tracker unavailable")
+	}
+	tr.checkURL(metrics.EgressUnverified)
+	tr.closeIdleTunnel()
+	if !run.Interrupted() {
+		t.Fatal("incomplete tunnel check was not recorded before the run pin was released")
+	}
+	retire, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	if !run.BeginRetire(retire) {
+		t.Fatal("idle tunnel kept its run pin")
+	}
+}
+
+// The connection callback marks the run live when the unrecorded request was
+// sent. A reload that lands before the response returns must not mark the
+// successor a second time.
+func TestHTTPProxyEgressUnrecordedForwardMarksOnce(t *testing.T) {
+	p, cfg, profileSc := httpEvidenceProxy(t, config.ActionWarn, false)
+	captured, _ := attachHTTPTestRun(t, p, cfg, profileSc, 10, false)
+	replaced := scanner.MustNew(cfg)
+	t.Cleanup(replaced.Close)
+	stale := context.WithValue(t.Context(), httpEgressPolicyKey{}, httpEgressPolicy{hash: cfg.CanonicalPolicyHash(), scanner: replaced})
+	tr := p.newHTTPEgress(stale, cfg, profileSc, &url.URL{Scheme: schemeHTTPS, Host: httpTestHost}, egressevidence.TransportForward)
+	if tr == nil || tr.mismatchRun != captured {
+		t.Fatal("stale best-effort request did not capture its run")
+	}
+	defer tr.close()
+	later, _ := attachHTTPTestRun(t, &Proxy{}, cfg, profileSc, 10, false)
+	base := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		if trace := httptrace.ContextClientTrace(r.Context()); trace != nil && trace.GotConn != nil {
+			trace.GotConn(httptrace.GotConnInfo{})
+		}
+		// A reload publishes the next run while the response is in flight.
+		p.httpEgressRun.Store(later)
+		return &http.Response{StatusCode: http.StatusOK, Body: http.NoBody, Request: r}, nil
+	})
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "https://"+httpTestHost+"/", nil)
+	resp, err := httpEgressTransport{base: base, tracker: tr}.RoundTrip(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if !captured.Interrupted() {
+		t.Fatal("captured run not marked")
+	}
+	if later.Interrupted() {
+		t.Fatal("a run published after the send was marked by the delayed response")
+	}
+}
+
+// A passthrough CONNECT whose best-effort request had no usable run marks the
+// runs its bytes cross on the first upstream write. A tunnel that sends
+// nothing leaves them unmarked.
+func TestHTTPProxyEgressMismatchTunnelMarksOnFirstWrite(t *testing.T) {
+	for _, send := range []bool{true, false} {
+		t.Run(fmt.Sprintf("send=%v", send), func(t *testing.T) {
+			p, cfg, profileSc := httpEvidenceProxy(t, config.ActionWarn, false)
+			captured, _ := attachHTTPTestRun(t, p, cfg, profileSc, 10, false)
+			replaced := scanner.MustNew(cfg)
+			t.Cleanup(replaced.Close)
+			stale := context.WithValue(t.Context(), httpEgressPolicyKey{}, httpEgressPolicy{hash: cfg.CanonicalPolicyHash(), scanner: replaced})
+			tr := p.newHTTPEgress(stale, cfg, profileSc, &url.URL{Scheme: schemeHTTPS, Host: httpTestHost}, egressevidence.TransportConnect)
+			if tr == nil || tr.mismatchRun != captured || tr.hasPending() {
+				t.Fatal("stale best-effort CONNECT did not capture its run without a pending decision")
+			}
+			defer tr.close()
+			if !tr.awaitsRelease() {
+				t.Fatal("mismatch-only tunnel would skip release observation")
+			}
+			client, upstream := net.Pipe()
+			defer func() { _ = client.Close() }()
+			defer func() { _ = upstream.Close() }()
+			observed := tr.observeTunnelRelease(t.Context(), client)
+			if send {
+				go func() { _, _ = io.Copy(io.Discard, upstream) }()
+				if _, err := observed.Write([]byte("x")); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if captured.Interrupted() != send {
+				t.Fatalf("captured run interrupted=%v after send=%v", captured.Interrupted(), send)
+			}
+		})
+	}
+}
+
+// The release observer must keep the relay's half-close path: a client EOF
+// reaches the upstream as a FIN instead of waiting for the idle timeout.
+func TestHTTPProxyEgressReleaseObserverForwardsCloseWrite(t *testing.T) {
+	ln, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = ln.Close() }()
+	accepted := make(chan net.Conn, 1)
+	go func() {
+		c, _ := ln.Accept()
+		accepted <- c
+	}()
+	conn, err := (&net.Dialer{}).DialContext(t.Context(), "tcp", ln.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = conn.Close() }()
+	peer := <-accepted
+	if peer == nil {
+		t.Fatal("accept failed")
+	}
+	defer func() { _ = peer.Close() }()
+	var wrapped net.Conn = &upstreamWriteObserver{Conn: conn, onFirst: func() {}}
+	cw, ok := wrapped.(closeWriter)
+	if !ok {
+		t.Fatal("release observer hides CloseWrite from the relay")
+	}
+	if err := cw.CloseWrite(); err != nil {
+		t.Fatal(err)
+	}
+	_ = peer.SetReadDeadline(time.Now().Add(testwait.Deadline(5 * time.Second)))
+	if n, err := peer.Read(make([]byte, 1)); n != 0 || !errors.Is(err, io.EOF) {
+		t.Fatalf("upstream read after half-close = %d, %v; want EOF", n, err)
+	}
+}
+
+// A transport retry acquires a second connection. When a reload published a
+// new run between attempts, the retry marks that run too.
+func TestHTTPProxyEgressUnrecordedForwardMarksEachAttempt(t *testing.T) {
+	p, cfg, profileSc := httpEvidenceProxy(t, config.ActionWarn, false)
+	captured, _ := attachHTTPTestRun(t, p, cfg, profileSc, 10, false)
+	replaced := scanner.MustNew(cfg)
+	t.Cleanup(replaced.Close)
+	stale := context.WithValue(t.Context(), httpEgressPolicyKey{}, httpEgressPolicy{hash: cfg.CanonicalPolicyHash(), scanner: replaced})
+	tr := p.newHTTPEgress(stale, cfg, profileSc, &url.URL{Scheme: schemeHTTPS, Host: httpTestHost}, egressevidence.TransportForward)
+	if tr == nil || tr.mismatchRun != captured {
+		t.Fatal("stale best-effort request did not capture its run")
+	}
+	defer tr.close()
+	retried, _ := attachHTTPTestRun(t, &Proxy{}, cfg, profileSc, 10, false)
+	base := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		trace := httptrace.ContextClientTrace(r.Context())
+		if trace == nil || trace.GotConn == nil {
+			t.Fatal("no connection trace")
+		}
+		trace.GotConn(httptrace.GotConnInfo{Reused: true})
+		// The reused connection failed before writing; a reload lands, and
+		// the transport retries on a fresh connection.
+		p.httpEgressRun.Store(retried)
+		trace.GotConn(httptrace.GotConnInfo{})
+		return &http.Response{StatusCode: http.StatusOK, Body: http.NoBody, Request: r}, nil
+	})
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "https://"+httpTestHost+"/", nil)
+	resp, err := httpEgressTransport{base: base, tracker: tr}.RoundTrip(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if !captured.Interrupted() || !retried.Interrupted() {
+		t.Fatalf("captured interrupted=%v, retry run interrupted=%v; want both", captured.Interrupted(), retried.Interrupted())
+	}
+}
+
+// A reload can publish a run after the connection is acquired but before the
+// request is written. The run live when the write finishes is marked too.
+func TestHTTPProxyEgressUnrecordedForwardMarksRunLiveAtWrite(t *testing.T) {
+	p, cfg, profileSc := httpEvidenceProxy(t, config.ActionWarn, false)
+	captured, _ := attachHTTPTestRun(t, p, cfg, profileSc, 10, false)
+	replaced := scanner.MustNew(cfg)
+	t.Cleanup(replaced.Close)
+	stale := context.WithValue(t.Context(), httpEgressPolicyKey{}, httpEgressPolicy{hash: cfg.CanonicalPolicyHash(), scanner: replaced})
+	tr := p.newHTTPEgress(stale, cfg, profileSc, &url.URL{Scheme: schemeHTTPS, Host: httpTestHost}, egressevidence.TransportForward)
+	if tr == nil || tr.mismatchRun != captured {
+		t.Fatal("stale best-effort request did not capture its run")
+	}
+	defer tr.close()
+	duringSend, _ := attachHTTPTestRun(t, &Proxy{}, cfg, profileSc, 10, false)
+	base := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		trace := httptrace.ContextClientTrace(r.Context())
+		if trace == nil || trace.GotConn == nil || trace.WroteRequest == nil {
+			t.Fatal("no connection and write trace")
+		}
+		trace.GotConn(httptrace.GotConnInfo{})
+		p.httpEgressRun.Store(duringSend)
+		trace.WroteRequest(httptrace.WroteRequestInfo{})
+		return &http.Response{StatusCode: http.StatusOK, Body: http.NoBody, Request: r}, nil
+	})
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "https://"+httpTestHost+"/", nil)
+	resp, err := httpEgressTransport{base: base, tracker: tr}.RoundTrip(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if !captured.Interrupted() || !duringSend.Interrupted() {
+		t.Fatalf("captured interrupted=%v, run published during the send interrupted=%v; want both", captured.Interrupted(), duringSend.Interrupted())
+	}
+}
+
+// A refused capacity handoff returns no successor. The best-effort request
+// then forwards without a ticket and must still mark the run live at send.
+func TestHTTPProxyEgressRefusedRotationKeepsLossMarker(t *testing.T) {
+	p, cfg, sc := httpEvidenceProxy(t, config.ActionWarn, false)
+	run, _ := attachHTTPTestRun(t, p, cfg, sc, 1, false)
+	p.SetHTTPEgressEvidenceRotate(func(*egresswriter.Run) (*egresswriter.Run, func(), error) {
+		return nil, nil, egresswriter.ErrWriterUnavailable
+	})
+	tr := p.newHTTPEgress(t.Context(), cfg, sc, &url.URL{Host: httpTestHost, Scheme: schemeHTTPS}, egressevidence.TransportForward)
+	defer tr.close()
+	tr.urlResult(httpTarget, scanner.Result{Scanner: scanner.ScannerDLP}, true)
+	tr.matches(httpHeaders, []scanner.TextDLPMatch{{PatternName: "warn"}}, false, egressevidence.ByteFormOriginal)
+	if tr.failed || !run.Interrupted() || tr.mismatchRun != run {
+		t.Fatalf("refused rotation state = (failed=%t oldInterrupted=%t marker=%v)", tr.failed, run.Interrupted(), tr.mismatchRun != nil)
+	}
+	successor, _ := attachHTTPTestRun(t, &Proxy{}, cfg, sc, 10, false)
+	p.httpEgressRun.Store(successor)
+	base := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		if trace := httptrace.ContextClientTrace(r.Context()); trace != nil && trace.GotConn != nil {
+			trace.GotConn(httptrace.GotConnInfo{})
+		}
+		return &http.Response{StatusCode: http.StatusOK, Body: http.NoBody, Request: r}, nil
+	})
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "https://"+httpTestHost+"/", nil)
+	resp, err := httpEgressTransport{base: base, tracker: tr}.RoundTrip(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if !successor.Interrupted() {
+		t.Fatal("unrecorded send after a refused handoff left the live run clean")
+	}
+}
+
+// A best-effort decision can lose its record on the admitted run with no
+// rotation or policy mismatch. The request still forwards, so the send must
+// mark the run live then.
+func TestHTTPProxyEgressLostRecordMarksLiveRunAtSend(t *testing.T) {
+	p, cfg, sc := httpEvidenceProxy(t, config.ActionWarn, false)
+	run, _ := attachHTTPTestRun(t, p, cfg, sc, 1, false)
+	tr := p.newHTTPEgress(t.Context(), cfg, sc, &url.URL{Host: httpTestHost, Scheme: schemeHTTPS}, egressevidence.TransportForward)
+	defer tr.close()
+	tr.urlResult(httpTarget, scanner.Result{Scanner: scanner.ScannerDLP}, true)
+	tr.matches(httpHeaders, []scanner.TextDLPMatch{{PatternName: "warn"}}, false, egressevidence.ByteFormOriginal)
+	if tr.failed || !run.Interrupted() || tr.mismatchRun != run {
+		t.Fatalf("lost record state = (failed=%t runInterrupted=%t marker=%v)", tr.failed, run.Interrupted(), tr.mismatchRun != nil)
+	}
+	successor, _ := attachHTTPTestRun(t, &Proxy{}, cfg, sc, 10, false)
+	p.httpEgressRun.Store(successor)
+	base := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		if trace := httptrace.ContextClientTrace(r.Context()); trace != nil && trace.GotConn != nil {
+			trace.GotConn(httptrace.GotConnInfo{})
+		}
+		return &http.Response{StatusCode: http.StatusOK, Body: http.NoBody, Request: r}, nil
+	})
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "https://"+httpTestHost+"/", nil)
+	resp, err := httpEgressTransport{base: base, tracker: tr}.RoundTrip(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if !successor.Interrupted() {
+		t.Fatal("send after a lost record left the live run clean")
+	}
+}

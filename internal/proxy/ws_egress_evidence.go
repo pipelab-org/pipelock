@@ -99,17 +99,23 @@ func AuthorizeWebSocketEgressDecision(reg *egressevidence.Registry, cfg *config.
 		builtin, operator []string
 		authOnly          bool
 	}
-	permits := make(map[string]audience)
-	patterns := make([]config.DLPPattern, 0, len(config.CoreDLPPatterns())+len(cfg.DLP.Patterns))
-	patterns = append(patterns, config.CoreDLPPatterns()...)
-	patterns = append(patterns, cfg.DLP.Patterns...)
-	for _, pat := range patterns {
-		ref := egressRuleID("audience." + pat.Name)
-		permits[ref] = audience{
-			builtin:  config.BuiltInCredentialAudienceHosts(pat.Name),
-			operator: config.AppendDeclaredCredentialAudienceHosts(pat.Name, pat.CredentialAudienceHosts, cfg.DLP.GitHubEnterpriseHosts, cfg.DLP.GitLabHosts),
-			authOnly: pat.CredentialAudienceAuthorizationOnly,
+	// Named-profile frames are recorded in the server-policy run but scanned
+	// with the profile's patterns, so each configured policy is its own view.
+	var permitViews []map[string]audience
+	for _, view := range httpAudiencePermitViews(cfg) {
+		permits := make(map[string]audience)
+		patterns := make([]config.DLPPattern, 0, len(config.CoreDLPPatterns())+len(view.DLP.Patterns))
+		patterns = append(patterns, config.CoreDLPPatterns()...)
+		patterns = append(patterns, view.DLP.Patterns...)
+		for _, pat := range patterns {
+			ref := egressRuleID("audience." + pat.Name)
+			permits[ref] = audience{
+				builtin:  config.BuiltInCredentialAudienceHosts(pat.Name),
+				operator: config.AppendDeclaredCredentialAudienceHosts(pat.Name, pat.CredentialAudienceHosts, view.DLP.GitHubEnterpriseHosts, view.DLP.GitLabHosts),
+				authOnly: pat.CredentialAudienceAuthorizationOnly,
+			}
 		}
+		permitViews = append(permitViews, permits)
 	}
 	return func(d egressevidence.Decision) bool {
 		if d.ValidateAt(reg) != nil || d.Transport != egressevidence.TransportWebSocket || d.DestinationKind != egressevidence.DestinationNetwork || d.PersistencePolicy != policy {
@@ -142,14 +148,22 @@ func AuthorizeWebSocketEgressDecision(reg *egressevidence.Registry, cfg *config.
 			if d.DestinationRedaction != nil || d.Authorization.Kind != egressevidence.AuthorizationPermit || d.PlannedByteForm != egressevidence.ByteFormOriginal {
 				return false
 			}
-			permit, ok := permits[d.Authorization.Ref]
-			if !ok || permit.authOnly && d.SiteID != SiteWSHeader {
-				return false
+			for _, permits := range permitViews {
+				permit, ok := permits[d.Authorization.Ref]
+				if !ok || permit.authOnly && d.SiteID != SiteWSHeader {
+					continue
+				}
+				if destination.MatchesDomainList(d.DestinationRef, permit.builtin) {
+					if d.Authorization.Origin == egressevidence.PolicyOriginBuiltin {
+						return true
+					}
+					continue
+				}
+				if d.Authorization.Origin == egressevidence.PolicyOriginOperator && destination.MatchesDomainList(d.DestinationRef, permit.operator) {
+					return true
+				}
 			}
-			if destination.MatchesDomainList(d.DestinationRef, permit.builtin) {
-				return d.Authorization.Origin == egressevidence.PolicyOriginBuiltin
-			}
-			return d.Authorization.Origin == egressevidence.PolicyOriginOperator && destination.MatchesDomainList(d.DestinationRef, permit.operator)
+			return false
 		default:
 			return false
 		}
@@ -169,6 +183,7 @@ func (p *Proxy) SetWSEgressEvidenceRotate(fn func(*egresswriter.Run) (*egresswri
 // Only the client relay goroutine owns the current message's tracker.
 type wsEgressTracker struct {
 	reverseEgressTracker
+	policyRelease func()
 	proxy         *Proxy
 	failed        bool
 	headerMatches []scanner.TextDLPMatch
@@ -183,6 +198,11 @@ func (p *Proxy) resolveWebSocketAgentRuntime(r *http.Request) (*edition.Resolved
 	serverPolicyHash := ""
 	if cfg := p.CurrentConfig(); cfg != nil {
 		serverPolicyHash = cfg.CanonicalPolicyHash()
+		// Named-profile frames also need the server policy's destination
+		// classification, captured with the profile under this lock.
+		if p.wsEgressRunPtr != nil && resolved != nil && cfg != resolved.Config {
+			ctx = context.WithValue(ctx, httpEgressPolicyKey{}, httpEgressPolicy{hash: serverPolicyHash, scanner: p.scannerPtr.Load(), cfg: cfg})
+		}
 	}
 	return resolved, id, p.envelopeEmitterPtr.Load(), p.contractLoaderPtr.Load(), r.WithContext(ctx), release, serverPolicyHash
 }
@@ -265,6 +285,27 @@ func (p *Proxy) newWSEgressTrackerForPolicy(ctx context.Context, cfg *config.Con
 			release()
 			break
 		}
+		if policy, _ := ctx.Value(httpEgressPolicyKey{}).(httpEgressPolicy); policy.scanner != nil && policy.scanner != sc {
+			// The frame is stale when a reload changed the server policy or any
+			// agent profile, which the global hash alone doesn't cover.
+			var policyRelease func()
+			pinned := false
+			classifier := p.profileServerScanner(policy)
+			if classifier != nil {
+				policyRelease, pinned = classifier.BeginUse()
+			}
+			if !pinned {
+				// Same as a stale socket: best-effort records the untracked gap,
+				// required mode refuses without touching the healthy run.
+				if !t.required {
+					run.Interrupt()
+				}
+				release()
+				break
+			}
+			t.policySc = classifier
+			t.policyRelease = policyRelease
+		}
 		t.run = run
 		t.runPins = map[*egresswriter.Run]func(){run: release}
 		if rotate := p.wsEgressRotateFn; rotate != nil {
@@ -307,6 +348,10 @@ func (t *wsEgressTracker) recordIncompleteInspection() {
 func (t *wsEgressTracker) close() {
 	if t != nil {
 		t.reverseEgressTracker.close(t.ctx)
+		if t.policyRelease != nil {
+			t.policyRelease()
+			t.policyRelease = nil
+		}
 		// A request context can live until the socket closes. Drop references
 		// to retired runs as soon as the upgrade has settled.
 		t.run = nil

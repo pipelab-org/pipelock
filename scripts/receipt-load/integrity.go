@@ -130,6 +130,7 @@ type integrityReport struct {
 	ReceiptMissing     int                   `json:"receipt_missing"`
 	AmbiguousRequests  int                   `json:"ambiguous_requests"`
 	ControlReceipts    int                   `json:"control_receipts"`
+	EgressDecisions    int                   `json:"egress_decision_records_unverified"`
 	RecorderFiles      int                   `json:"recorder_files"`
 	AELFiles           int                   `json:"ael_files"`
 	OrphanSamples      []string              `json:"orphan_samples,omitempty"`
@@ -220,6 +221,7 @@ func evaluateIntegrity(in integrityInput) integrityReport {
 	rep.Sink = sink
 	rep.AmbiguousRequests = ambiguous
 	rep.ControlReceipts = obs.controlReceipts
+	rep.EgressDecisions = obs.egressDecisions
 	rep.RecorderFiles = obs.recorderFiles
 	rep.AELFiles = obs.aelFiles
 	rep.OrphanSamples = obs.orphanSamples

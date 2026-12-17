@@ -1,8 +1,10 @@
 # Secret-egress evidence contract v1: additive foundation
 
-Status: candidate interface and signed receipt fixtures. No production transport emits this
-contract yet. This document does not claim a complete classification-site census,
-a durable writer, transport parity, a queryable map, or release readiness.
+Status: candidate interface. With the legacy flight recorder and a signing key,
+the reverse-proxy, WebSocket, MCP, fetch, forward-proxy, `CONNECT` and intercepted
+HTTP boundaries emit this contract, and its declared payload maturity stays
+fixture-only. This document doesn't claim a complete classification-site census,
+durability guarantees, transport parity, a queryable map, or release readiness.
 
 `internal/egressevidence` is the dependency-light contract layer. It neither scans
 nor forwards traffic and does not change the existing signed-v1 or signed-v2
@@ -70,7 +72,7 @@ A decision carries exactly one of `destination_ref` or `destination_redaction: {
 
 Redaction is a stored fact about withheld identity. It doesn't imply that redacted records name the same destination, that collection failed, or that the request was blocked. Action and decision IDs retain their independent meaning, and intent/outcome pairing preserves the destination facts by value. A destination-filtered report must account for unresolved attribution rather than turn a redacted record into a clean empty result.
 
-Live producers are still pending. They must preserve useful grouping for ordinary unexpected destinations and remove classified-sensitive destination material under the declared evidence privacy policy. Existing receipt sanitization can supply structural coarsening, but its forwarding-oriented `Clean` predicate alone isn't that policy. Original classification/view context, including informational and pre-policy findings, must survive until the privacy decision. This is a detection-scoped guarantee, not proof that arbitrary text can never contain an unknown secret.
+Live producers sign these records at the reverse-proxy, WebSocket, MCP, fetch, forward-proxy, `CONNECT` and intercepted HTTP boundaries. They must preserve useful grouping for ordinary unexpected destinations and remove classified-sensitive destination material under the declared evidence privacy policy. Existing receipt sanitization can supply structural coarsening, but its forwarding-oriented `Clean` predicate alone isn't that policy. Original classification/view context, including informational and pre-policy findings, must survive until the privacy decision. This is a detection-scoped guarantee, not proof that arbitrary text can never contain an unknown secret.
 
 The new map's evidence privacy policy must withhold classified-sensitive destination material even when `flight_recorder.redact=false`. That legacy option retains its existing receipt behavior. This candidate represents the stored redaction fact and adds no runtime flag or key. Live finding-aware producer enforcement remains a separate integration gate.
 
@@ -123,8 +125,11 @@ not manufacture that evidence or infer producer liveness from registry presence.
 
 The posture below is the adopted rule. The existing credential-audience allow
 receipt already follows it: under `require_receipts`, a failed confirmation
-blocks with layer `credential_audience_receipt`. This candidate model has no
-production writer yet and does not itself change required-receipt behavior.
+blocks with layer `credential_audience_receipt`. The live writers follow the same
+posture for records written before the action: under `require_receipts`, a
+decision that can't be recorded refuses the action before it leaves. An outcome
+record written after release can't recall bytes already sent; if it fails, the
+run's evidence is marked unverified.
 
 The single existing `flight_recorder.require_receipts` posture controls whether
 new authoritative classification evidence must be confirmed before the protected

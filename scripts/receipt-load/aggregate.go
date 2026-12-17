@@ -82,7 +82,7 @@ func evaluateAggregateIntegrity(in integrityInput) integrityReport {
 	obs, a := in.obs, in.obs.aggregate
 	rep := integrityReport{
 		Verdict: verdictPass, ReceiptAttribution: "aggregate", Reasons: []string{},
-		Kinds: make(map[string]kindReport, kindCount), ControlReceipts: obs.controlReceipts,
+		Kinds: make(map[string]kindReport, kindCount), ControlReceipts: obs.controlReceipts, EgressDecisions: obs.egressDecisions,
 		RecorderFiles: obs.recorderFiles, AELFiles: obs.aelFiles, OrphanSamples: obs.orphanSamples,
 	}
 	if in.mode == modeOff && obs.totalFiles > 0 {

@@ -5,10 +5,14 @@ package proxy
 
 import (
 	"context"
+	"net"
 	"net/http"
 	"net/http/httptrace"
 	"net/url"
+	"reflect"
+	"sort"
 	"strings"
+	"sync"
 	"sync/atomic"
 
 	"github.com/luckyPipewrench/pipelock/internal/blockreason"
@@ -47,7 +51,63 @@ var (
 const (
 	issuerCookieRef   = "issuer.cookie"
 	sigV4ExemptionRef = "exemption.sigv4"
+
+	// HTTPProxyEgressScope labels operator reports emitted by the fetch,
+	// forward, CONNECT, and TLS-intercept wiring.
+	HTTPProxyEgressScope = "http_proxy"
 )
+
+var httpProxyEgressRegistryOnce = sync.OnceValues(HTTPProxyEgressRegistry)
+
+// HTTPProxyEgressSiteEnabled reports whether cfg turns on the scanning stage
+// behind siteID. Coverage for a site whose stage is off must be recorded as
+// collection-disabled, never complete, so each case mirrors the gate in front
+// of the matching recording call.
+func HTTPProxyEgressSiteEnabled(cfg *config.Config, siteID ev.SiteID) bool {
+	if cfg == nil {
+		return false
+	}
+	if reg, err := httpProxyEgressRegistryOnce(); err != nil {
+		return false
+	} else if _, ok := reg.Lookup(siteID); !ok {
+		return false
+	}
+	headers := cfg.RequestBodyScanning.Enabled && cfg.RequestBodyScanning.ScanHeaders
+	session := cfg.CrossRequestDetection.Enabled && cfg.CrossRequestDetection.FragmentReassembly.Enabled
+	for _, tr := range []ev.Transport{ev.TransportFetch, ev.TransportConnect, ev.TransportForward, ev.TransportIntercept} {
+		var transportOn bool
+		switch tr {
+		case ev.TransportFetch:
+			transportOn = true
+		case ev.TransportConnect, ev.TransportForward:
+			transportOn = cfg.ForwardProxy.Enabled
+		case ev.TransportIntercept:
+			transportOn = cfg.ForwardProxy.Enabled && cfg.TLSInterception.Enabled
+		}
+		gates := []struct {
+			kind httpEgressSite
+			on   bool
+		}{
+			{httpTarget, true},
+			{httpHeaders, headers},
+			{httpSession, session},
+			{httpRedirectURL, true},
+			{httpRedirectHeaders, headers},
+			{httpA2AHeaders, cfg.A2AScanning.Enabled},
+			{httpA2ABody, cfg.A2AScanning.Enabled},
+			{httpBodyOriginal, cfg.RequestBodyScanning.Enabled},
+			{httpBodyNormalized, cfg.RequestBodyScanning.Enabled},
+			{httpBodyTransformed, cfg.RequestBodyScanning.Enabled},
+			{httpIssuer, issuerCookieEnabled(cfg)},
+		}
+		for _, g := range gates {
+			if g.kind.site(tr).ID == siteID {
+				return transportOn && g.on
+			}
+		}
+	}
+	return false
+}
 
 func (s httpEgressSite) site(tr ev.Transport) ev.Site {
 	boundary := ev.BoundaryUpstreamRequest
@@ -96,6 +156,7 @@ func AuthorizeHTTPProxyEgressDecision(reg *ev.Registry, cfg *config.Config, sc *
 		persistence = ev.PersistenceRequired
 	}
 	redact := reverseRedactionAllowed(cfg)
+	permitViews := httpAudiencePermitViews(cfg)
 	return func(d ev.Decision) bool {
 		if err != nil || d.ValidateAt(reg) != nil || d.ValidateAt(wired) != nil || d.DestinationKind != ev.DestinationNetwork || d.PersistencePolicy != persistence {
 			return false
@@ -145,25 +206,60 @@ func AuthorizeHTTPProxyEgressDecision(reg *ev.Registry, cfg *config.Config, sc *
 				return issuerCookieEnabled(cfg) && d.Authorization.Origin == ev.PolicyOriginBuiltin && d.Authorization.Ref == issuerCookieRef
 			}
 			u.Scheme = schemeHTTPS
-			// This helper copies the core and configured patterns into fresh storage.
-			builtin, operator, authOnly, urlOnly, headerOnly := reverseAudiencePermitSets(cfg, u)
-			ref := d.Authorization.Ref
-			if _, ok := authOnly[ref]; ok && d.Location != ev.LocationHeader {
-				return false
-			}
-			switch d.Authorization.Origin {
-			case ev.PolicyOriginOperator:
-				_, ok := operator[ref]
-				return ok
-			case ev.PolicyOriginBuiltin:
-				_, ordinary := builtin[ref]
-				_, qualifiedURL := urlOnly[ref]
-				_, qualifiedHeader := headerOnly[ref]
-				return ordinary || qualifiedURL && d.Location == ev.LocationURL || qualifiedHeader && d.Location == ev.LocationHeader
+			for _, view := range permitViews {
+				if httpAudiencePermitted(view, u, d) {
+					return true
+				}
 			}
 		}
 		return false
 	}
+}
+
+// httpAudiencePermitViews lists the pattern sets whose audience permits the
+// shared HTTP run may sign: the server policy, then each named profile's own
+// patterns. Profile requests are scanned with the profile's patterns but
+// recorded in the server-policy run, so a permit is eligible when any
+// configured policy declares it for the destination.
+func httpAudiencePermitViews(cfg *config.Config) []*config.Config {
+	views := []*config.Config{cfg}
+	names := make([]string, 0, len(cfg.Agents))
+	for name := range cfg.Agents {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	for _, name := range names {
+		profile := cfg.Agents[name]
+		if profile.DLP == nil || len(profile.DLP.Patterns) == 0 {
+			continue
+		}
+		views = append(views, &config.Config{DLP: config.DLP{
+			Patterns:              config.CloneDLPPatterns(profile.DLP.Patterns),
+			GitHubEnterpriseHosts: cfg.DLP.GitHubEnterpriseHosts,
+			GitLabHosts:           cfg.DLP.GitLabHosts,
+		}})
+	}
+	return views
+}
+
+func httpAudiencePermitted(view *config.Config, u *url.URL, d ev.Decision) bool {
+	// This helper copies the core and configured patterns into fresh storage.
+	builtin, operator, authOnly, urlOnly, headerOnly := reverseAudiencePermitSets(view, u)
+	ref := d.Authorization.Ref
+	if _, ok := authOnly[ref]; ok && d.Location != ev.LocationHeader {
+		return false
+	}
+	switch d.Authorization.Origin {
+	case ev.PolicyOriginOperator:
+		_, ok := operator[ref]
+		return ok
+	case ev.PolicyOriginBuiltin:
+		_, ordinary := builtin[ref]
+		_, qualifiedURL := urlOnly[ref]
+		_, qualifiedHeader := headerOnly[ref]
+		return ordinary || qualifiedURL && d.Location == ev.LocationURL || qualifiedHeader && d.Location == ev.LocationHeader
+	}
+	return false
 }
 
 // SetHTTPEgressEvidenceRun attaches the live writer pointer before serving.
@@ -181,10 +277,42 @@ func (p *Proxy) SetHTTPEgressEvidenceRotate(fn func(*egresswriter.Run) (*egressw
 	}
 }
 
+type httpEgressPolicyKey struct{}
+
+// httpEgressPolicy is the server policy a named-profile request is recorded
+// under, captured under the reload lock with the profile it resolved.
+type httpEgressPolicy struct {
+	hash    string
+	scanner *scanner.Scanner
+	cfg     *config.Config
+}
+
+// profileServerScanner returns the live server-policy scanner a named-profile
+// request may classify destinations with, or nil when the policy it was
+// admitted under is no longer current. A reload that leaves the server policy
+// and every agent profile unchanged replaces the scanner instance without
+// changing classification, so the live scanner is used instead.
+func (p *Proxy) profileServerScanner(policy httpEgressPolicy) *scanner.Scanner {
+	live := p.scannerPtr.Load()
+	if live == nil || policy.scanner == live {
+		return live
+	}
+	cfg := p.CurrentConfig()
+	if cfg == nil || policy.cfg == nil || p.scannerPtr.Load() != live {
+		return nil
+	}
+	if cfg.CanonicalPolicyHash() != policy.hash || !reflect.DeepEqual(cfg.Agents, policy.cfg.Agents) {
+		return nil
+	}
+	return live
+}
+
 type httpEgressTracker struct {
 	reverseEgressTracker
+	policyRelease func()
 	transport     ev.Transport
 	mismatchRun   *egresswriter.Run
+	liveRun       func() *egresswriter.Run
 	failed        bool
 	policyStale   bool
 	unverified    bool
@@ -202,7 +330,17 @@ func (p *Proxy) newHTTPEgressFrom(ctx context.Context, cfg *config.Config, sc *s
 	cfgRequired := cfg.FlightRecorder.RequireReceipts
 	liveCfg := p.CurrentConfig()
 	baseRequired := cfgRequired || (liveCfg != nil && liveCfg.FlightRecorder.RequireReceipts)
-	hash := cfg.CanonicalPolicyHash()
+	// Intercepted requests inherit the CONNECT policy through the tunnel,
+	// even if a reload has since published a different generation.
+	policyCtx := ctx
+	if tunnel, ok := ctx.Value(ctxKeyInterceptTunnel).(context.Context); ok {
+		policyCtx = tunnel
+	}
+	policy, _ := policyCtx.Value(httpEgressPolicyKey{}).(httpEgressPolicy)
+	hash := policy.hash
+	if hash == "" {
+		hash = cfg.CanonicalPolicyHash()
+	}
 	for {
 		run := loadRun()
 		effectiveRequired := baseRequired || run.RequiresReceipts()
@@ -224,6 +362,7 @@ func (p *Proxy) newHTTPEgressFrom(ctx context.Context, cfg *config.Config, sc *s
 				return &httpEgressTracker{
 					transport:   tr,
 					mismatchRun: run,
+					liveRun:     loadRun,
 					reverseEgressTracker: reverseEgressTracker{
 						ctx:      ctx,
 						sc:       sc,
@@ -235,11 +374,34 @@ func (p *Proxy) newHTTPEgressFrom(ctx context.Context, cfg *config.Config, sc *s
 		}
 		t := &httpEgressTracker{
 			transport: tr,
+			liveRun:   loadRun,
 			reverseEgressTracker: reverseEgressTracker{
 				ctx: ctx, required: cfgRequired, sc: sc, upstream: u, run: run,
 				actionID: receiptcontent.NewGeneratedID().String(),
 				runPins:  map[*egresswriter.Run]func(){run: release},
 			},
+		}
+		if policy.scanner != nil && policy.scanner != sc {
+			// The server-policy scanner also classifies the destination, so a
+			// host either policy treats as sensitive is withheld. The request is
+			// stale when a reload changed the server policy or any agent
+			// profile, which the global hash alone doesn't cover.
+			var policyRelease func()
+			pinned := false
+			classifier := p.profileServerScanner(policy)
+			if classifier != nil {
+				policyRelease, pinned = classifier.BeginUse()
+			}
+			if !pinned {
+				t.close()
+				if !cfgRequired {
+					// Interrupt the run only if this request goes on to forward.
+					return &httpEgressTracker{transport: tr, mismatchRun: run, liveRun: loadRun, reverseEgressTracker: reverseEgressTracker{ctx: ctx, sc: sc, upstream: u}}
+				}
+				return &httpEgressTracker{failed: true, policyStale: true, transport: tr, reverseEgressTracker: reverseEgressTracker{ctx: ctx, required: true, sc: sc, upstream: u}}
+			}
+			t.policySc = classifier
+			t.policyRelease = policyRelease
 		}
 		if rotate := p.httpEgressRotate; rotate != nil {
 			t.rotateOnCapacity = func(old *egresswriter.Run) (*egresswriter.Run, func(), error) {
@@ -249,9 +411,15 @@ func (p *Proxy) newHTTPEgressFrom(ctx context.Context, cfg *config.Config, sc *s
 						rel()
 					}
 					// Required requests refuse before forwarding and never use next.
-					// Best-effort requests defer interrupting next until upstream send.
-					if !cfgRequired && next != nil && !next.RequiresReceipts() {
-						t.mismatchRun = next
+					// A best-effort request then forwards without a ticket, so it
+					// keeps a loss marker whether or not a successor came back:
+					// the send interrupts the marker run and the run live then.
+					if !cfgRequired {
+						t.mismatchRun = old
+						if next != nil && !next.RequiresReceipts() {
+							t.mismatchRun = next
+						}
+						t.liveRun = loadRun
 					}
 					return nil, nil, egresswriter.ErrWriterUnavailable
 				}
@@ -272,6 +440,10 @@ func (p *Proxy) newHTTPEgressFrom(ctx context.Context, cfg *config.Config, sc *s
 func (t *httpEgressTracker) close() {
 	if t != nil {
 		t.reverseEgressTracker.close(t.ctx)
+		if t.policyRelease != nil {
+			t.policyRelease()
+			t.policyRelease = nil
+		}
 	}
 }
 
@@ -332,13 +504,112 @@ func (t *httpEgressTracker) finishForwarded(ctx context.Context, wrote bool) {
 	if t == nil {
 		return
 	}
-	if wrote && t.mismatchRun != nil {
-		t.mismatchRun.Interrupt()
+	if wrote {
+		t.markUnrecordedForward()
 	}
 	if t.unverified || t.unverifiedURL {
 		t.recordIncompleteInspection()
 	}
 	t.reverseEgressTracker.finishForwarded(ctx, wrote)
+}
+
+// hasPending reports whether any decision still awaits its release outcome.
+func (t *httpEgressTracker) hasPending() bool {
+	return t != nil && len(t.pending) > 0
+}
+
+// awaitsRelease reports whether the first upstream write must be observed:
+// a decision awaits its release outcome, or a best-effort request without a
+// usable run must mark the runs its unrecorded bytes cross.
+func (t *httpEgressTracker) awaitsRelease() bool {
+	return t.hasPending() || (t != nil && t.mismatchRun != nil)
+}
+
+// observeTunnelRelease wraps a passthrough tunnel's upstream connection so the
+// first client bytes written upstream settle pending decisions as released,
+// or mark an unrecorded forward. The outcome is written after those bytes
+// leave, so a failed write leaves the run unverified rather than stopping
+// traffic already sent. With nothing to observe the connection is returned
+// unchanged.
+func (t *httpEgressTracker) observeTunnelRelease(ctx context.Context, target net.Conn) net.Conn {
+	if !t.awaitsRelease() || target == nil {
+		return target
+	}
+	return &upstreamWriteObserver{Conn: target, onFirst: func() {
+		t.finishForwarded(ctx, true)
+		t.close()
+	}}
+}
+
+type upstreamWriteObserver struct {
+	net.Conn
+	once    sync.Once
+	onFirst func()
+}
+
+func (c *upstreamWriteObserver) Write(b []byte) (int, error) {
+	n, err := c.Conn.Write(b)
+	if n > 0 {
+		c.once.Do(c.onFirst)
+	}
+	return n, err
+}
+
+// CloseWrite forwards a client half-close so the relay's EOF still reaches
+// the upstream through the wrapper.
+func (c *upstreamWriteObserver) CloseWrite() error {
+	if conn, ok := c.Conn.(closeWriter); ok {
+		return conn.CloseWrite()
+	}
+	return nil
+}
+
+// closeIdleTunnel releases a passthrough tracker that has nothing awaiting a
+// release outcome. An incomplete check is recorded while the run is still
+// pinned, so a reload during the SNI wait can't retire the run with a clean
+// report first.
+func (t *httpEgressTracker) closeIdleTunnel() {
+	if t == nil {
+		return
+	}
+	if t.unverified || t.unverifiedURL {
+		t.recordIncompleteInspection()
+	}
+	t.close()
+}
+
+// settleUnreleasedTunnel closes an intercepted CONNECT decision without
+// claiming release: inner requests open the upstream connection and record
+// their own release. An incomplete check at the tunnel still leaves the run
+// unverified.
+func (t *httpEgressTracker) settleUnreleasedTunnel() {
+	if t == nil {
+		return
+	}
+	if t.unverified || t.unverifiedURL {
+		t.recordIncompleteInspection()
+	}
+	t.close()
+}
+
+// markUnrecordedForward records that a best-effort request without a usable
+// run reached upstream. Both the run captured at admission and the run live
+// now lose their clean status, so a reload published in between can't leave
+// the interval the traffic actually crossed reporting complete coverage.
+func (t *httpEgressTracker) markUnrecordedForward() {
+	if t != nil {
+		markUnrecordedForward(t.mismatchRun, t.liveRun)
+	}
+}
+
+func markUnrecordedForward(captured *egresswriter.Run, live func() *egresswriter.Run) {
+	if captured == nil {
+		return
+	}
+	captured.Interrupt()
+	if live != nil {
+		live().Interrupt()
+	}
 }
 
 func (t *httpEgressTracker) reject() {
@@ -381,17 +652,37 @@ func (t *httpEgressTracker) record(site httpEgressSite, class ev.PatternClass, r
 			t.reject()
 			return
 		}
+		if ticket == nil {
+			t.noteUnrecorded()
+		}
 		if ticket != nil {
-			_ = ticket.Finish(outcomeWriteContext(t.ctx), ev.Outcome{
+			// A lost outcome is lost evidence: under require_receipts the
+			// request must not leave without it.
+			if err := ticket.Finish(outcomeWriteContext(t.ctx), ev.Outcome{
 				Release:  ev.ReleaseNone,
 				ByteForm: ev.ByteFormNone,
-			})
+			}); err != nil {
+				t.reject()
+			}
 		}
 		return
 	}
+	before := len(t.pending)
 	if err := t.recordForward(t.ctx, id, class, rule, disposition, form, auth); err != nil {
 		t.reject()
+	} else if len(t.pending) == before {
+		t.noteUnrecorded()
 	}
+}
+
+// noteUnrecorded keeps a loss marker when a best-effort decision was admitted
+// without a ticket. The writer has recorded the loss on its run, but the
+// request still forwards, so the send must also mark the run live then.
+func (t *httpEgressTracker) noteUnrecorded() {
+	if t == nil || t.required || t.run == nil || t.mismatchRun != nil {
+		return
+	}
+	t.mismatchRun = t.run
 }
 
 func (t *httpEgressTracker) finding(site httpEgressSite, class ev.PatternClass, rule string, blocked bool, form ev.ByteForm) {
@@ -613,23 +904,38 @@ type httpEgressTransport struct {
 }
 
 func (e httpEgressTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+	// Capture the runs before the transport can call back on its own goroutine.
+	// Each connection attempt marks the run live when it acquires a connection
+	// and again when it finishes writing, so a reload during the send or
+	// before a retry marks the run that carried it. The completion fallback only covers
+	// transports that never report a connection, so a delayed response can't
+	// mark a run published after the send.
 	var mismatchRun *egresswriter.Run
+	var liveRun func() *egresswriter.Run
+	var connReported atomic.Bool
+	markAttempt := func() {
+		connReported.Store(true)
+		markUnrecordedForward(mismatchRun, liveRun)
+	}
 	if e.tracker != nil {
 		if e.tracker.unverified || e.tracker.unverifiedURL {
 			e.tracker.recordIncompleteInspection()
 		}
-		mismatchRun = e.tracker.mismatchRun
+		mismatchRun, liveRun = e.tracker.mismatchRun, e.tracker.liveRun
 		if mismatchRun != nil {
 			r = r.WithContext(httptrace.WithClientTrace(r.Context(), &httptrace.ClientTrace{
-				GotConn: func(httptrace.GotConnInfo) { mismatchRun.Interrupt() },
+				GotConn: func(httptrace.GotConnInfo) { markAttempt() },
+				// The send ends after acquisition; a run published in between
+				// also carries the unrecorded request.
+				WroteRequest: func(httptrace.WroteRequestInfo) { markAttempt() },
 			}))
 		}
 	}
 	req, finish := e.tracker.trackForward(r)
 	defer finish()
 	resp, err := e.base.RoundTrip(req)
-	if err == nil && mismatchRun != nil {
-		mismatchRun.Interrupt()
+	if err == nil && mismatchRun != nil && !connReported.Load() {
+		markUnrecordedForward(mismatchRun, liveRun)
 	}
 	return resp, err
 }

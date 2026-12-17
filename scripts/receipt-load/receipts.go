@@ -85,6 +85,10 @@ type recorderObservation struct {
 	uncorrelatable  [kindCount]int
 	orphanSamples   []string
 	controlReceipts int
+	// Secret-egress decision records form their own evidence stream, verified
+	// by its separate run report. This harness only counts them; it doesn't
+	// authenticate them, so the count is unverified inventory.
+	egressDecisions int
 
 	recorderFiles int
 	aelFiles      int
@@ -396,6 +400,10 @@ func (s *recorderScanner) v2Receipt(env evidenceEnvelope) error {
 		return errors.New("missing or duplicate v2 EventID")
 	}
 	s.eventIDs[detail.EventID] = true
+	if detail.PayloadKind == contractreceipt.PayloadSecretEgressDecisionV1 {
+		s.obs.egressDecisions++
+		return nil
+	}
 	switch s.classify(detail.Payload.Target) {
 	case targetControl:
 		s.obs.controlReceipts++

@@ -432,6 +432,7 @@ func (s *Server) Start(ctx context.Context) (startErr error) {
 		s.shuttingDown.Store(true)
 		retiredEgress, finishEgressClose := s.egressEvidence.BeginClose()
 		retiredWSEgress, finishWSEgressClose := s.wsEgressEvidence.BeginClose()
+		retiredHTTPEgress, finishHTTPEgressClose := s.httpEgressEvidence.BeginClose()
 		s.reloadMu.Unlock()
 		if finishEgressClose {
 			egressDrainIncomplete := proxyDrainIncomplete || (s.cfg != nil && s.cfg.ReverseProxy.Enabled && !reverseListenerActive)
@@ -442,6 +443,12 @@ func (s *Server) Start(ctx context.Context) (startErr error) {
 		if finishWSEgressClose {
 			wsDrainIncomplete := proxyDrainIncomplete || (s.cfg != nil && s.cfg.WebSocketProxy.Enabled && !mainListenerActive)
 			if err := s.wsEgressEvidence.FinishClose(retiredWSEgress, wsDrainIncomplete); err != nil {
+				startErr = errors.Join(startErr, err)
+			}
+		}
+		if finishHTTPEgressClose {
+			httpDrainIncomplete := proxyDrainIncomplete || !mainListenerActive
+			if err := s.httpEgressEvidence.FinishClose(retiredHTTPEgress, httpDrainIncomplete); err != nil {
 				startErr = errors.Join(startErr, err)
 			}
 		}
@@ -1382,6 +1389,12 @@ func (s *Server) Start(ctx context.Context) (startErr error) {
 	if s.wsEgressEvidence != nil {
 		s.wsEgressEvidence.ActivateCurrent()
 		s.wsEgressEvidence.Start(ctx, &lifecycleWG)
+	}
+	// Fetch, forward, CONNECT, and intercept share the same listeners, so the
+	// HTTP run opens at the same point.
+	if s.httpEgressEvidence != nil {
+		s.httpEgressEvidence.ActivateCurrent()
+		s.httpEgressEvidence.Start(ctx, &lifecycleWG)
 	}
 	for _, agentLn := range boundAgentListeners {
 		lifecycleWG.Add(1)
