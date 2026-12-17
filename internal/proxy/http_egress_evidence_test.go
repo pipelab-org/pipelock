@@ -417,12 +417,33 @@ func TestHTTPProxyEgressEvidencePolicy(t *testing.T) {
 	cfg = cfg.Clone()
 	cfg.RequestBodyScanning.Action = config.ActionBlock
 	stale := begin()
-	if !stale.failed || !run.Interrupted() {
-		t.Fatal("stale policy accepted")
+	if !stale.failed || run.Interrupted() {
+		t.Fatalf("stale policy against required run: failed=%t interrupted=%t", stale.failed, run.Interrupted())
 	}
 	stale.close()
 	if !run.BeginRetire(t.Context()) {
 		t.Fatal("pin leak")
+	}
+
+	// Best-effort -> required reload publication window: replacement required
+	// run is published while proxy cfgPtr and connection cfg still carry the
+	// pre-reload best-effort policy. Must fail closed without poisoning newRun.
+	bp, bestEffortCfg, bestEffortSc := httpEvidenceProxy(t, config.ActionWarn, false)
+	reqCfg := bestEffortCfg.Clone()
+	reqCfg.FlightRecorder.RequireReceipts = true
+	reqSc := scanner.MustNew(reqCfg)
+	t.Cleanup(reqSc.Close)
+	newRun, _ := attachHTTPTestRun(t, bp, reqCfg, reqSc, 10, false)
+	if !newRun.RequiresReceipts() || bp.CurrentConfig().FlightRecorder.RequireReceipts {
+		t.Fatal("precondition: expected required run with pre-reload best-effort cfgPtr")
+	}
+	midPublish := bp.newHTTPEgress(t.Context(), bestEffortCfg, bestEffortSc, u, egressevidence.TransportIntercept)
+	if midPublish == nil || !midPublish.failed || newRun.Interrupted() {
+		t.Fatalf("mid-publish required run admission: tracker=%v interrupted=%t", midPublish, newRun.Interrupted())
+	}
+	midPublish.close()
+	if !newRun.BeginRetire(t.Context()) {
+		t.Fatal("pin leak on required replacement run")
 	}
 }
 
@@ -720,8 +741,51 @@ func TestHTTPProxyEgressEvidenceCanceledHeader(t *testing.T) {
 	tr := p.newHTTPEgress(ctx, cfg, sc, &url.URL{Host: httpTestHost}, egressevidence.TransportForward)
 	defer tr.close()
 	cancel()
-	_, _, _, err := p.evalHTTPHeaderDLP(tr, ctx, headerDLPParams{cfg: cfg, sc: sc, headers: http.Header{"X-Test": []string{"ordinary"}}})
+	_, _, _, err := p.evalHeaderDLP(ctx, headerDLPParams{cfg: cfg, sc: sc, headers: http.Header{"X-Test": []string{"ordinary"}}, egress: tr})
 	if !errors.Is(err, scanner.ErrTextDLPIncomplete) || !run.Interrupted() {
 		t.Fatalf("canceled header: %v", err)
+	}
+}
+
+func TestHTTPProxyEgressEvidenceInformationalHeaderAndWarnURL(t *testing.T) {
+	p, cfg, _ := httpEvidenceProxy(t, config.ActionBlock, false)
+	cfg = cfg.Clone()
+	cfg.DLP.Patterns = append(cfg.DLP.Patterns, config.DLPPattern{
+		Name:     "InfoOnlyHeader",
+		Regex:    "INFO_HEADER_TOKEN",
+		Severity: config.SeverityLow,
+		Action:   config.ActionWarn,
+	})
+	sc := scanner.MustNew(cfg)
+	t.Cleanup(sc.Close)
+	p.cfgPtr.Store(cfg)
+	p.scannerPtr.Store(sc)
+
+	run, dir := attachHTTPTestRun(t, p, cfg, sc, 10, false)
+	tr := p.newHTTPEgress(t.Context(), cfg, sc, &url.URL{Scheme: schemeHTTPS, Host: httpTestHost}, egressevidence.TransportForward)
+	blocked, hadFinding, _, err := p.evalHeaderDLP(t.Context(), headerDLPParams{
+		headers: http.Header{"X-Info": []string{"INFO_HEADER_TOKEN"}},
+		cfg:     cfg, sc: sc, logger: audit.NewNop(), hostname: httpTestHost, target: "https://" + httpTestHost + "/",
+		egress: tr,
+	})
+	if err != nil || blocked || hadFinding {
+		t.Fatalf("informational header changed enforcement: blocked=%t hadFinding=%t err=%v", blocked, hadFinding, err)
+	}
+	tr.finishForwarded(t.Context(), true)
+	tr.close()
+	d := httpDecisions(t, run, dir, 1)[0]
+	if d.SiteID != "forward.upstream_request.header.original.headers" || d.FindingDisposition != egressevidence.FindingObserve || d.Outcome.Release != egressevidence.ReleaseComplete {
+		t.Fatalf("informational header decision = %+v outcome=%+v", d, d.Outcome)
+	}
+
+	// WarnMatches on a URL blocked by another layer stay FindingObserve and
+	// settle as ReleaseNone when the request closes without forwarding.
+	run2, dir2 := attachHTTPTestRun(t, p, cfg, sc, 10, false)
+	tr2 := p.newHTTPEgress(t.Context(), cfg, sc, &url.URL{Scheme: schemeHTTPS, Host: httpTestHost}, egressevidence.TransportFetch)
+	tr2.urlResult(httpTarget, scanner.Result{Allowed: false, Scanner: "blocklist", WarnMatches: []scanner.WarnMatch{{PatternName: "InfoOnlyHeader"}}}, true)
+	tr2.close()
+	d2 := httpDecisions(t, run2, dir2, 1)[0]
+	if d2.FindingDisposition != egressevidence.FindingObserve || d2.Outcome.Release != egressevidence.ReleaseNone {
+		t.Fatalf("warn match on blocked URL = %+v outcome=%+v", d2, d2.Outcome)
 	}
 }

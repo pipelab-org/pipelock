@@ -33,6 +33,7 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/blockreason"
 	"github.com/luckyPipewrench/pipelock/internal/config"
 	"github.com/luckyPipewrench/pipelock/internal/contententropy"
+	"github.com/luckyPipewrench/pipelock/internal/egressevidence"
 	"github.com/luckyPipewrench/pipelock/internal/extract"
 	"github.com/luckyPipewrench/pipelock/internal/fileinspect"
 	"github.com/luckyPipewrench/pipelock/internal/jsonnumber"
@@ -3386,6 +3387,7 @@ type headerDLPParams struct {
 	start          time.Time
 	reasonPrefix   string
 	forwardHeaders bool
+	egress         *httpEgressTracker
 }
 
 // evalHeaderDLP's last return value is an incomplete inspection or a
@@ -3408,14 +3410,18 @@ func (p *Proxy) evalHeaderDLP(ctx context.Context, e headerDLPParams) (blocked b
 		}
 		p.metrics.RecordDLPDroppedMatch(match.PatternName, "header", reason)
 	}, func(allows []scanner.CredentialAudienceAllow) error {
+		e.egress.audience(httpHeaders, allows)
 		selected := receiptShardFromContext(ctx)
 		if e.forwardHeaders {
 			selected = withReceiptCredentialContext(selected, ctx)
 		}
 		return p.recordCredentialAudienceAllows(e.cfg, e.actx, allows, TransportForward, e.actx.Method(), e.target, e.actx.RequestID(), e.actx.Agent(), selected)
 	})
-	headerCheck.Finish(headerObservation.header(headerResult))
+	status := headerObservation.header(headerResult)
+	headerCheck.Finish(status)
+	e.egress.check(status)
 	if headerResult == nil {
+		e.egress.matches(httpHeaders, headerObservation.informational, false, egressevidence.ByteFormOriginal)
 		return false, false, "", nil
 	}
 	if headerResult.ScanError != "" && !bodyResultHasFinding(*headerResult) {
@@ -3425,6 +3431,7 @@ func (p *Proxy) evalHeaderDLP(ctx context.Context, e headerDLPParams) (blocked b
 		return false, false, "", headerResult.CredentialAudienceReceiptErr
 	}
 	if headerResult.Clean {
+		e.egress.matches(httpHeaders, headerObservation.informational, false, egressevidence.ByteFormOriginal)
 		return false, false, "", nil
 	}
 	action, headerHardBlock := headerDLPDecision(headerResult, e.cfg)
@@ -3441,7 +3448,9 @@ func (p *Proxy) evalHeaderDLP(ctx context.Context, e headerDLPParams) (blocked b
 	reason = headerResult.withAudienceExplanation(reason)
 	// An unfinished header scan is not forwarded, including when a finding
 	// was already recorded above and the configured action would only warn.
-	if headerDLPStopsRequest(headerResult.ScanError, headerHardBlock, action, e.cfg.EnforceEnabled()) {
+	blocked = headerDLPStopsRequest(headerResult.ScanError, headerHardBlock, action, e.cfg.EnforceEnabled())
+	e.egress.matches(httpHeaders, headerResult.DLPMatches, blocked, egressevidence.ByteFormOriginal)
+	if blocked {
 		p.metrics.RecordBlocked(e.hostname, "header_dlp", time.Since(e.start), metricAgent)
 		return true, true, reason, nil
 	}

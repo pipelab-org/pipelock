@@ -2019,6 +2019,9 @@ func newInterceptHandler(
 			headerCheckStatus := headerObservation.header(headerResult)
 			headerCheck.Finish(headerCheckStatus)
 			evidence.check(headerCheckStatus)
+			if headerResult == nil || headerResult.Clean {
+				evidence.matches(httpHeaders, headerObservation.informational, false, egressevidence.ByteFormOriginal)
+			}
 			if headerResult != nil && headerResult.ScanError != "" && !bodyResultHasFinding(*headerResult) && refuseTextDLPScanErrorForContext(r.Context(), w, ic.Logger, actx, ic.RequestID, scanner.ErrTextDLPIncomplete) {
 				return
 			}

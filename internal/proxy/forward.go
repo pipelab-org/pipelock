@@ -416,10 +416,10 @@ func (p *Proxy) handleConnect(w http.ResponseWriter, r *http.Request) {
 	// can carry Proxy-Authorization, Authorization, or custom headers that
 	// may contain secrets. Tunneled HTTP headers are only visible with TLS
 	// interception; this covers the handshake itself.
-	connectHeaderBlocked, connectHeaderHadFinding, connectHeaderReason, connectHeaderReceiptErr := p.evalHTTPHeaderDLP(evidence, r.Context(), headerDLPParams{
+	connectHeaderBlocked, connectHeaderHadFinding, connectHeaderReason, connectHeaderReceiptErr := p.evalHeaderDLP(r.Context(), headerDLPParams{
 		headers: r.Header, cfg: cfg, sc: sc, logger: p.logger, actx: headerCtx,
 		hostname: host, target: syntheticURL, metricAgent: agentLabel, start: start,
-		reasonPrefix: "CONNECT blocked: header DLP match",
+		reasonPrefix: "CONNECT blocked: header DLP match", egress: evidence,
 	})
 	if refuseTextDLPScanErrorForContext(r.Context(), w, p.logger, headerCtx, requestID, connectHeaderReceiptErr) {
 		return
@@ -1000,9 +1000,7 @@ func (p *Proxy) handleConnect(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if evidence != nil {
-		if handshakeErr == nil {
-			evidence.finishForwarded(r.Context(), true)
-		}
+		evidence.finishForwarded(r.Context(), handshakeErr == nil)
 		evidence.close()
 	}
 	if p.receiptEffects.enabled && handshakeErr != nil {
@@ -2225,9 +2223,9 @@ func (p *Proxy) handleForwardHTTP(w http.ResponseWriter, r *http.Request) {
 
 	// Request header DLP scanning.
 	// hadFinding is true even in audit/warn mode so near-miss signals are recorded.
-	forwardHeaderBlocked, forwardHeaderHadFinding, forwardHeaderReason, forwardHeaderReceiptErr := p.evalHTTPHeaderDLP(evidence, context.WithValue(r.Context(), headerDLPMethodKey{}, r.Method), headerDLPParams{
-		forwardHeaders: true,
-		headers:        r.Header, cfg: cfg, sc: sc, logger: p.logger, actx: actx,
+	forwardHeaderBlocked, forwardHeaderHadFinding, forwardHeaderReason, forwardHeaderReceiptErr := p.evalHeaderDLP(context.WithValue(r.Context(), headerDLPMethodKey{}, r.Method), headerDLPParams{
+		forwardHeaders: true, egress: evidence,
+		headers: r.Header, cfg: cfg, sc: sc, logger: p.logger, actx: actx,
 		hostname: r.URL.Hostname(), target: targetURL, metricAgent: agentLabel, start: start,
 	})
 	if refuseTextDLPScanErrorForContext(r.Context(), w, p.logger, actx, requestID, forwardHeaderReceiptErr) {

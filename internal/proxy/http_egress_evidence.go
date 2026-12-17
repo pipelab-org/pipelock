@@ -9,7 +9,6 @@ import (
 	"net/url"
 	"strings"
 	"sync/atomic"
-	"time"
 
 	"github.com/luckyPipewrench/pipelock/internal/blockreason"
 	"github.com/luckyPipewrench/pipelock/internal/config"
@@ -171,18 +170,23 @@ func (p *Proxy) newHTTPEgress(ctx context.Context, cfg *config.Config, sc *scann
 	if p == nil || p.httpEgressRun == nil || cfg == nil {
 		return nil
 	}
-	required := cfg.FlightRecorder.RequireReceipts
+	cfgRequired := cfg.FlightRecorder.RequireReceipts
+	liveCfg := p.CurrentConfig()
+	effectiveRequired := cfgRequired || (liveCfg != nil && liveCfg.FlightRecorder.RequireReceipts)
 	hash := cfg.CanonicalPolicyHash()
 	for {
 		run := p.httpEgressRun.Load()
+		if run.RequiresReceipts() {
+			effectiveRequired = true
+		}
 		release, ok := run.BeginUse()
 		if !ok && run != p.httpEgressRun.Load() {
 			continue
 		}
-		if !ok || !run.MatchesPolicy(hash, required) {
+		if !ok || !run.MatchesPolicy(hash, cfgRequired) || effectiveRequired != cfgRequired {
 			release()
-			run.Interrupt()
-			if !required {
+			if !effectiveRequired {
+				run.Interrupt()
 				return nil
 			}
 			return &httpEgressTracker{failed: true, transport: tr, reverseEgressTracker: reverseEgressTracker{ctx: ctx, required: true, sc: sc, upstream: u}}
@@ -190,7 +194,7 @@ func (p *Proxy) newHTTPEgress(ctx context.Context, cfg *config.Config, sc *scann
 		t := &httpEgressTracker{
 			transport: tr,
 			reverseEgressTracker: reverseEgressTracker{
-				ctx: ctx, required: required, sc: sc, upstream: u, run: run,
+				ctx: ctx, required: cfgRequired, sc: sc, upstream: u, run: run,
 				actionID: receiptcontent.NewGeneratedID().String(),
 				runPins:  map[*egresswriter.Run]func(){run: release},
 			},
@@ -198,11 +202,13 @@ func (p *Proxy) newHTTPEgress(ctx context.Context, cfg *config.Config, sc *scann
 		if rotate := p.httpEgressRotate; rotate != nil {
 			t.rotateOnCapacity = func(old *egresswriter.Run) (*egresswriter.Run, func(), error) {
 				next, rel, err := rotate(old)
-				if err != nil || next == old || !next.MatchesPolicy(hash, required) {
+				if err != nil || next == old || !next.MatchesPolicy(hash, cfgRequired) {
 					if rel != nil {
 						rel()
 					}
-					next.Interrupt()
+					if next != nil && !next.RequiresReceipts() {
+						next.Interrupt()
+					}
 					return nil, nil, egresswriter.ErrWriterUnavailable
 				}
 				if rel == nil {
@@ -327,7 +333,7 @@ func (t *httpEgressTracker) urlResult(site httpEgressSite, result scanner.Result
 		t.finding(site, class, result.Scanner, blocked, ev.ByteFormOriginal)
 	}
 	for _, m := range result.WarnMatches {
-		t.finding(site, httpPatternClass(m.PatternName), m.PatternName, blocked, ev.ByteFormOriginal)
+		t.finding(site, httpPatternClass(m.PatternName), m.PatternName, false, ev.ByteFormOriginal)
 	}
 }
 
@@ -417,72 +423,6 @@ func (t *httpEgressTracker) session(admission ceeAdmission, partitionReason stri
 		}
 		t.finding(httpSession, httpPatternClass(name), name, r.Blocked, ev.ByteFormOriginal)
 	}
-}
-
-// Keep the same single header scan and policy as evalHeaderDLP, retaining
-// matches and audience permits before they are reduced to booleans.
-func (p *Proxy) evalHTTPHeaderDLP(t *httpEgressTracker, ctx context.Context, e headerDLPParams) (blocked bool, hadFinding bool, reason string, receiptErr error) {
-	if t == nil {
-		return p.evalHeaderDLP(ctx, e)
-	}
-	if !e.cfg.RequestBodyScanning.Enabled || !e.cfg.RequestBodyScanning.ScanHeaders {
-		return false, false, "", nil
-	}
-	metricAgent := e.metricAgent
-	if metricAgent == "" {
-		metricAgent = e.actx.Agent()
-	}
-	var headerObservation httpEgressObservation
-	headerCheck := p.metrics.BeginEgressCheck()
-	headerResult := scanRequestHeadersWithAudience(headerObservation.withContext(ctx), e.headers, e.cfg, e.sc, e.target, e.cfg.Suppress, func(match scanner.TextDLPMatch, reason string) {
-		if e.logger != nil {
-			e.logger.LogDLPDropped(e.actx, match.PatternName, match.Severity, "header", reason)
-		}
-		p.metrics.RecordDLPDroppedMatch(match.PatternName, "header", reason)
-	}, func(allows []scanner.CredentialAudienceAllow) error {
-		t.audience(httpHeaders, allows)
-		selected := receiptShardFromContext(ctx)
-		if e.forwardHeaders {
-			selected = withReceiptCredentialContext(selected, ctx)
-		}
-		return p.recordCredentialAudienceAllows(e.cfg, e.actx, allows, TransportForward, e.actx.Method(), e.target, e.actx.RequestID(), e.actx.Agent(), selected)
-	})
-	status := headerObservation.header(headerResult)
-	headerCheck.Finish(status)
-	t.check(status)
-	if headerResult == nil {
-		return false, false, "", nil
-	}
-	if headerResult.ScanError != "" && !bodyResultHasFinding(*headerResult) {
-		return false, false, "", scanner.ErrTextDLPIncomplete
-	}
-	if headerResult.CredentialAudienceReceiptErr != nil {
-		return false, false, "", headerResult.CredentialAudienceReceiptErr
-	}
-	if headerResult.Clean {
-		return false, false, "", nil
-	}
-	action, headerHardBlock := headerDLPDecision(headerResult, e.cfg)
-	patternNames := dlpMatchNames(headerResult.DLPMatches)
-	bundleRules := dlpBundleRules(headerResult.DLPMatches)
-
-	e.logger.LogHeaderDLP(e.actx, headerResult.HeaderName, action, patternNames, bundleRules, headerResult.CredentialAudienceMismatches...)
-	recordHeaderDLPObservation(p.metrics, action, metricAgent, headerResult.DLPMatches)
-
-	reason = e.reasonPrefix
-	if reason == "" {
-		reason = "request header contains secret"
-	}
-	reason = headerResult.withAudienceExplanation(reason)
-	// An unfinished header scan is not forwarded, including when a finding
-	// was already recorded above and the configured action would only warn.
-	blocked = headerDLPStopsRequest(headerResult.ScanError, headerHardBlock, action, e.cfg.EnforceEnabled())
-	t.matches(httpHeaders, headerResult.DLPMatches, blocked, ev.ByteFormOriginal)
-	if blocked {
-		p.metrics.RecordBlocked(e.hostname, "header_dlp", time.Since(e.start), metricAgent)
-		return true, true, reason, nil
-	}
-	return false, true, reason, nil
 }
 
 type httpEgressKeyForFetch struct{}
