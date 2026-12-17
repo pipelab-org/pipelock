@@ -41,12 +41,12 @@ annotations:
       url: https://github.com/luckyPipewrench/pipelock-verify-python
   artifacthub.io/changes: |
     - kind: changed
-      description: Pipelock appVersion 3.9.0. Upgrade notes cover built-in response pattern removals, outbound wording action alignment, wording-only taint handling, and default daemon taint retention.
+      description: Pipelock appVersion 3.9.0. Upgrade notes cover built-in response pattern removals, outbound wording and balanced taint changes, default daemon taint retention, chart memory defaults and receipt v3 readers.
     - kind: added
       description: Opt-in v3 receipt format and offline verifiers, agent control-file tool-policy rules, MCP external OAuth and door-mode guards, containment control-path auditing, and CONNECT port allowlists.
     - kind: changed
-      description: Default proxy CPU limit raised to 300m for streaming workloads; incremental cross-message stream scanning and reduced scanner CPU and allocation overhead.
+      description: Default proxy memory raised to a 160Mi request and 256Mi limit; incremental stream scanning and reduced scanner CPU and allocation overhead.
     - kind: security
-      description: Inspect decoded gzip, zlib, bzip2, ZIP, and tar text within bounded limits; enforce request-body and trailer taint checks across read and extension HTTP methods.
+      description: Scan gzip and deflate request bodies; enforce request-body and trailer taint checks across read and extension HTTP methods.
     - kind: fixed
       description: TLS interception in sandbox and guard, session task rotation exposure preservation, MCP stdio and HTTP receipt settlement, and cross-request and encoded DLP coverage.
