@@ -1,8 +1,10 @@
 # Secret-egress evidence contract v1: additive foundation
 
-Status: candidate interface and signed receipt fixtures. No production transport emits this
-contract yet. This document does not claim a complete classification-site census,
-a durable writer, transport parity, a queryable map, or release readiness.
+Status: candidate interface. With the legacy flight recorder and a signing key,
+the reverse-proxy, WebSocket, MCP, fetch, forward-proxy, `CONNECT` and intercepted
+HTTP boundaries emit this contract, and its declared payload maturity stays
+fixture-only. This document doesn't claim a complete classification-site census,
+durability guarantees, transport parity, a queryable map, or release readiness.
 
 `internal/egressevidence` is the dependency-light contract layer. It neither scans
 nor forwards traffic and does not change the existing signed-v1 or signed-v2
@@ -123,8 +125,9 @@ not manufacture that evidence or infer producer liveness from registry presence.
 
 The posture below is the adopted rule. The existing credential-audience allow
 receipt already follows it: under `require_receipts`, a failed confirmation
-blocks with layer `credential_audience_receipt`. This candidate model has no
-production writer yet and does not itself change required-receipt behavior.
+blocks with layer `credential_audience_receipt`. The live writers follow the same
+posture: under `require_receipts`, a record that can't be written refuses the
+protected action before it leaves.
 
 The single existing `flight_recorder.require_receipts` posture controls whether
 new authoritative classification evidence must be confirmed before the protected
