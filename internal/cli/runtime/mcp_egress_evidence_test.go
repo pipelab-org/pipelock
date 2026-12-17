@@ -400,6 +400,14 @@ func TestMCPEgressEvidenceMetricsListen(t *testing.T) {
 	if err := validateMCPMetricsListen("127.0.0.1:9191", "", false, "127.0.0.1:9191"); err == nil {
 		t.Fatal("expected kill_switch.api_listen port collision to be rejected")
 	}
+	ksCfgPath := filepath.Join(t.TempDir(), "ks-collision.yaml")
+	if err := os.WriteFile(ksCfgPath, []byte("mode: balanced\ndlp:\n  scan_env: false\nkill_switch:\n  api_listen: \"127.0.0.1:9191\"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_, _, err = runMCPProxyCommandWithArgs(t, []string{"proxy", "--config", ksCfgPath, "--metrics-listen", "127.0.0.1:9191", "--", os.Args[0], "-test.run=TestMCPRuntimeHelperProcess$"})
+	if err == nil || !strings.Contains(err.Error(), "kill_switch.api_listen") {
+		t.Fatalf("expected CLI --metrics-listen to reject kill_switch.api_listen collision, got %v", err)
+	}
 }
 
 func TestMCPEgressEvidenceIsolationAndBounds(t *testing.T) {

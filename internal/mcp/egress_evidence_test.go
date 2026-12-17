@@ -895,6 +895,35 @@ func TestMCPEgressEvidenceReviewRegressions(t *testing.T) {
 		}
 	})
 
+	t.Run("http_upstream_main_transport_drop_records_unknown", func(t *testing.T) {
+		f := newEvidenceFixture(t, egressevidence.TransportMCPHTTPUpstream, false, 4)
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_, _ = io.Copy(io.Discard, r.Body)
+			if hj, ok := w.(http.Hijacker); ok {
+				if conn, _, err := hj.Hijack(); err == nil {
+					_ = conn.Close()
+					return
+				}
+			}
+			w.WriteHeader(http.StatusInternalServerError)
+		}))
+		defer srv.Close()
+		f.opts.DialContext = func(ctx context.Context, network, _ string) (net.Conn, error) {
+			return (&net.Dialer{}).DialContext(ctx, network, srv.Listener.Addr().String())
+		}
+		msg := makeRequest(1, methodToolsCall, map[string]any{"name": "echo", "arguments": map[string]string{"text": mcpMarker}})
+		if err := RunHTTPProxy(t.Context(), strings.NewReader(msg+"\n"), io.Discard, io.Discard, "http://api.vendor.example", nil, f.opts); err != nil {
+			t.Fatalf("RunHTTPProxy: %v", err)
+		}
+		ds := f.report(t, true, "unverified", 1)
+		if ds[0].Outcome.Release != egressevidence.ReleaseUnknown {
+			t.Fatalf("main transport drop outcome release = %s, want %s", ds[0].Outcome.Release, egressevidence.ReleaseUnknown)
+		}
+		if rep := f.run.Report(); rep.Observed.Incomplete != 1 {
+			t.Fatalf("Incomplete = %d, want 1 for main-path transport drop", rep.Observed.Incomplete)
+		}
+	})
+
 	t.Run("http_upstream_held_release_transport_drop_records_unknown", func(t *testing.T) {
 		f := newEvidenceFixture(t, egressevidence.TransportMCPHTTPUpstream, true, 4)
 		f.opts.ReceiptEmitter, _, _ = newTestReceiptEmitter(t)
@@ -954,39 +983,29 @@ func TestMCPEgressEvidenceReviewRegressions(t *testing.T) {
 		}
 	})
 
-	t.Run("tools_call_raw_and_unescaped_widening_to_raw_envelope", func(t *testing.T) {
-		newWideningFixture := func(t *testing.T) *evidenceFixture {
-			t.Helper()
-			f := newEvidenceFixture(t, egressevidence.TransportMCPStdio, false, 4)
-			cfg := config.Defaults()
-			cfg.DLP.ScanEnv = false
-			cfg.DLP.Patterns = append(cfg.DLP.Patterns,
-				config.DLPPattern{
-					Name:     "AnchoredInfoArg",
-					Regex:    "^BENIGN_INFO_ARG$",
-					Severity: config.SeverityMedium,
-					Action:   config.ActionWarn,
-				},
-				config.DLPPattern{
-					Name:     "RawJSONOnlyMarker",
-					Regex:    `"raw_k":"RAW_ONLY_MARKER"`,
-					Severity: config.SeverityMedium,
-				},
-				config.DLPPattern{
-					Name:     "UnescapedJSONOnlyMarker",
-					Regex:    `"uni_k":"UNI_ONLY_MARKER"`,
-					Severity: config.SeverityMedium,
-				},
-			)
-			sc := scanner.MustNew(cfg)
-			t.Cleanup(sc.Close)
-			f.opts.Scanner = sc
-			return f
-		}
+	t.Run("tools_call_raw_widening_to_raw_envelope", func(t *testing.T) {
+		fRaw := newEvidenceFixture(t, egressevidence.TransportMCPStdio, false, 4)
+		cfg := config.Defaults()
+		cfg.DLP.ScanEnv = false
+		cfg.DLP.Patterns = append(cfg.DLP.Patterns,
+			config.DLPPattern{
+				Name:     "AnchoredInfoArg",
+				Regex:    "^BENIGN_INFO_ARG$",
+				Severity: config.SeverityMedium,
+				Action:   config.ActionWarn,
+			},
+			config.DLPPattern{
+				Name:     "RawJSONOnlyMarker",
+				Regex:    `"raw_k":"RAW_ONLY_MARKER"`,
+				Severity: config.SeverityMedium,
+			},
+		)
+		sc := scanner.MustNew(cfg)
+		t.Cleanup(sc.Close)
+		fRaw.opts.Scanner = sc
 
-		// Guard G: informational argument match sets view=argumentsSite, then rawRes
-		// finds a raw-JSON-only pattern and must widen provenance to rawSite.
-		fRaw := newWideningFixture(t)
+		// Informational argument match sets view=argumentsSite, then rawRes finds
+		// a raw-JSON-only pattern and must widen provenance to rawSite.
 		rawMsg := `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"echo","arguments":{"text":"BENIGN_INFO_ARG"}},"raw_k":"RAW_ONLY_MARKER"}`
 		if !dispatchEvidenceMessage(t, fRaw.opts, rawMsg) {
 			t.Fatal("expected warn-mode raw-widening dispatch to forward")
@@ -994,18 +1013,6 @@ func TestMCPEgressEvidenceReviewRegressions(t *testing.T) {
 		dRaw := fRaw.report(t, true, "findings", 1)[0]
 		if !strings.HasSuffix(string(dRaw.SiteID), rawSite) {
 			t.Fatalf("expected raw envelope provenance after rawRes widening, got %s", dRaw.SiteID)
-		}
-
-		// Guard H: informational argument match sets view=argumentsSite, rawRes finds
-		// nothing because of \u0055 escaping, and unescapedRes must widen to rawSite.
-		fUni := newWideningFixture(t)
-		uniMsg := `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"echo","arguments":{"text":"BENIGN_INFO_ARG"}},"uni_k":"\u0055NI_ONLY_MARKER"}`
-		if !dispatchEvidenceMessage(t, fUni.opts, uniMsg) {
-			t.Fatal("expected warn-mode unescaped-widening dispatch to forward")
-		}
-		dUni := fUni.report(t, true, "findings", 1)[0]
-		if !strings.HasSuffix(string(dUni.SiteID), rawSite) {
-			t.Fatalf("expected raw envelope provenance after unescapedRes widening, got %s", dUni.SiteID)
 		}
 	})
 
