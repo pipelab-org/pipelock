@@ -76,7 +76,10 @@ func AuthorizeWebSocketEgressDecision(reg *egressevidence.Registry, cfg *config.
 		authOnly          bool
 	}
 	permits := make(map[string]audience)
-	for _, pat := range append(config.CoreDLPPatterns(), cfg.DLP.Patterns...) {
+	patterns := make([]config.DLPPattern, 0, len(config.CoreDLPPatterns())+len(cfg.DLP.Patterns))
+	patterns = append(patterns, config.CoreDLPPatterns()...)
+	patterns = append(patterns, cfg.DLP.Patterns...)
+	for _, pat := range patterns {
 		ref := egressRuleID("audience." + pat.Name)
 		permits[ref] = audience{
 			builtin:  config.BuiltInCredentialAudienceHosts(pat.Name),
@@ -101,9 +104,16 @@ func AuthorizeWebSocketEgressDecision(reg *egressevidence.Registry, cfg *config.
 		case egressevidence.FindingBlock:
 			return d.Authorization.Kind == egressevidence.AuthorizationNone && d.PlannedByteForm == egressevidence.ByteFormNone
 		case egressevidence.FindingRedact:
-			return redact && d.Authorization.Kind == egressevidence.AuthorizationNone && d.PlannedByteForm == egressevidence.ByteFormTransformed
+			return redact && d.SiteID == SiteWSContentPostTransform && d.Authorization.Kind == egressevidence.AuthorizationNone && d.PlannedByteForm == egressevidence.ByteFormTransformed
 		case egressevidence.FindingObserve:
-			return d.Authorization.Kind == egressevidence.AuthorizationNone && (d.PlannedByteForm == egressevidence.ByteFormOriginal || redact && d.PlannedByteForm == egressevidence.ByteFormTransformed)
+			if d.Authorization.Kind != egressevidence.AuthorizationNone {
+				return false
+			}
+			if d.PlannedByteForm == egressevidence.ByteFormOriginal {
+				return true
+			}
+			return redact && d.PlannedByteForm == egressevidence.ByteFormTransformed &&
+				(d.SiteID == SiteWSContentOriginal || d.SiteID == SiteWSContentNormalized || d.SiteID == SiteWSContentPostTransform)
 		case egressevidence.FindingAuthorize:
 			if d.DestinationRedaction != nil || d.Authorization.Kind != egressevidence.AuthorizationPermit || d.PlannedByteForm != egressevidence.ByteFormOriginal {
 				return false
@@ -242,20 +252,32 @@ func (t *wsEgressTracker) finding(site egressevidence.SiteID, cls egressevidence
 }
 
 func (t *wsEgressTracker) matches(site egressevidence.SiteID, matches []scanner.TextDLPMatch, blocked bool) {
+	t.matchesWithForm(site, matches, blocked, false)
+}
+
+func (t *wsEgressTracker) matchesWithForm(site egressevidence.SiteID, matches []scanner.TextDLPMatch, blocked, transformed bool) {
 	if t == nil {
 		return
 	}
 	if containsInspectionLimitMatch(matches) {
 		t.recordIncompleteInspection()
 	}
+	cls := reversePatternClass(matches)
 	for _, m := range matches {
 		if m.IsInspectionLimit() {
 			continue
 		}
-		if site == SiteWSContentOriginal && (m.Encoded != "" || strings.Contains(m.Span().ViewLabel, ":")) {
-			site = SiteWSContentNormalized
+		matchSite := site
+		if matchSite == SiteWSContentOriginal && (m.Encoded != "" || strings.Contains(m.Span().ViewLabel, ":")) {
+			matchSite = SiteWSContentNormalized
 		}
-		t.finding(site, reversePatternClass([]scanner.TextDLPMatch{m}), m.PatternName, blocked)
+		disposition, form := egressevidence.FindingObserve, egressevidence.ByteFormOriginal
+		if blocked {
+			disposition, form = egressevidence.FindingBlock, egressevidence.ByteFormNone
+		} else if transformed {
+			form = egressevidence.ByteFormTransformed
+		}
+		t.record(matchSite, cls, m.PatternName, disposition, form, egressevidence.Authorization{Kind: egressevidence.AuthorizationNone})
 		return
 	}
 }
@@ -289,11 +311,9 @@ func (t *wsEgressTracker) urlResult(result scanner.Result, blocked bool) {
 	if t == nil {
 		return
 	}
-	if !blocked {
-		status := egressobserve.URL(result)
-		if status == metrics.EgressUnverified || status == metrics.EgressFindingIncomplete {
-			t.recordIncompleteInspection()
-		}
+	status := egressobserve.URL(result)
+	if status == metrics.EgressUnverified || status == metrics.EgressFindingIncomplete {
+		t.recordIncompleteInspection()
 	}
 	if scanner.IsURLInspectionLimitResult(result) {
 		t.recordIncompleteInspection()
@@ -339,8 +359,12 @@ func (t *wsEgressTracker) body(result BodyScanResult, blocked bool) {
 	if status == metrics.EgressFindingIncomplete || status == metrics.EgressUnverified {
 		t.recordIncompleteInspection()
 	}
-	if !blocked && redactionRewriteCount(result.RedactionReport) > 0 {
+	redacted := redactionRewriteCount(result.RedactionReport) > 0 || result.RedactedDLPOnly
+	if !blocked && redacted {
 		t.record(SiteWSContentPostTransform, reversePatternClass(result.DLPMatches), firstDLPPatternName(result.DLPMatches), egressevidence.FindingRedact, egressevidence.ByteFormTransformed, egressevidence.Authorization{Kind: egressevidence.AuthorizationNone})
+		if !result.RedactedDLPOnly && len(result.DLPMatches) > 0 {
+			t.matchesWithForm(SiteWSContentOriginal, result.DLPMatches, false, true)
+		}
 		return
 	}
 	t.matches(SiteWSContentOriginal, result.DLPMatches, blocked)

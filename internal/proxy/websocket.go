@@ -1649,6 +1649,9 @@ scanHeaders:
 		evidence.headerMatches = allMatches
 	}
 	unfinished := scanIncomplete || ctx.Err() != nil
+	if unfinished {
+		wsEgressFromContext(ctx).recordIncompleteInspection()
+	}
 	if len(allMatches) == 0 {
 		if unfinished {
 			return false, false, "", "", "", scanner.ErrTextDLPIncomplete
@@ -2291,6 +2294,7 @@ func (r *wsRelay) scanClientTextWithCardView(ctx context.Context, log *audit.Log
 	surface, _, invalid := r.scanner.WebSocketCredentialAudienceSurface(ctx, scanInput, r.targetURL)
 	if invalid {
 		r.egressMetrics().BeginEgressCheck().Finish(metrics.EgressUnverified)
+		r.egress.recordIncompleteInspection()
 		return r.handleClientMessageBodyResult(log, nil, BodyScanResult{Action: config.ActionBlock, Reason: "uninspectable Discord Gateway JSON frame"})
 	}
 	dlpResultCheck := r.egressMetrics().BeginEgressCheck()
@@ -3425,14 +3429,15 @@ func (r *wsRelay) clientToUpstream(ctx context.Context, cancel context.CancelFun
 			if ctx.Err() != nil {
 				return
 			}
-			if tailLost && r.scanText && len(payload) > 0 {
-				r.closeCrossMessageIncomplete(log, audit.DirectionClientToServer, crossMessageTailBudgetReason)
-				blocked = true
-				return
-			}
 			r.egress = r.proxy.newWSEgressTracker(ctx, r.cfg, r.scanner, r.egressTarget)
 			if r.egress != nil {
 				r.egress.textSite = SiteWSControl
+			}
+			if tailLost && r.scanText && len(payload) > 0 {
+				r.egress.recordIncompleteInspection()
+				r.closeCrossMessageIncomplete(log, audit.DirectionClientToServer, crossMessageTailBudgetReason)
+				blocked = true
+				return
 			}
 			if halt, policy := r.decideClientControlPayload(ctx, log, payload, &controlMsgTail); halt {
 				blocked = policy
@@ -3604,6 +3609,7 @@ func (r *wsRelay) clientToUpstream(ctx context.Context, cancel context.CancelFun
 
 		if isTextMessage && r.scanText {
 			if tailLost {
+				r.egress.recordIncompleteInspection()
 				r.closeCrossMessageIncomplete(log, audit.DirectionClientToServer, crossMessageTailBudgetReason)
 				blocked = true
 				return
@@ -3611,6 +3617,7 @@ func (r *wsRelay) clientToUpstream(ctx context.Context, cancel context.CancelFun
 			surface, scanMessage, invalid := r.scanner.WebSocketCredentialAudienceSurface(ctx, msg, r.targetURL)
 			if invalid {
 				r.egressMetrics().BeginEgressCheck().Finish(metrics.EgressUnverified)
+				r.egress.recordIncompleteInspection()
 				r.handleClientMessageBodyResult(log, nil, BodyScanResult{Action: config.ActionBlock, Reason: "uninspectable Discord Gateway JSON frame"})
 				blocked = true
 				return
@@ -3715,6 +3722,7 @@ func (r *wsRelay) clientToUpstream(ctx context.Context, cancel context.CancelFun
 				}
 			}
 			if fieldTail.Incomplete(frame) {
+				r.egress.recordIncompleteInspection()
 				r.blockCrossMessageIncomplete(log, audit.DirectionClientToServer)
 				blocked = true
 				return

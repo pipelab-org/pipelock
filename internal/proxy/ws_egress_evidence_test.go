@@ -20,14 +20,15 @@ import (
 	"github.com/gobwas/ws"
 	"github.com/gobwas/ws/wsutil"
 
+	"github.com/luckyPipewrench/pipelock/internal/audit"
 	"github.com/luckyPipewrench/pipelock/internal/config"
 	"github.com/luckyPipewrench/pipelock/internal/contract/egresswriter"
 	"github.com/luckyPipewrench/pipelock/internal/contract/proxydecision"
-	"github.com/luckyPipewrench/pipelock/internal/recorder"
-	"github.com/luckyPipewrench/pipelock/internal/scanner"
-
 	"github.com/luckyPipewrench/pipelock/internal/egressevidence"
 	"github.com/luckyPipewrench/pipelock/internal/receiptcontent"
+	"github.com/luckyPipewrench/pipelock/internal/recorder"
+	"github.com/luckyPipewrench/pipelock/internal/redact"
+	"github.com/luckyPipewrench/pipelock/internal/scanner"
 )
 
 func wsTestIntent(site egressevidence.Site) egressevidence.Decision {
@@ -113,7 +114,6 @@ func (f *wsEvidenceFixture) start(t *testing.T, id string) *egresswriter.Run {
 	f.cfg.Signer = proxydecision.NewKeyedSigner(priv)
 	f.cfg.PublicKey = pub
 	f.cfg.Recorder = rec
-	t.Cleanup(f.stop)
 	f.cfg.Session = id
 	run, err := egresswriter.NewRun(f.cfg, egressevidence.HealthScope{Generation: 1, AgentID: "local", SessionID: "websocket", DestinationID: "ws:test"}, f.p.CurrentConfig().FlightRecorder.RequireReceipts)
 	if err != nil {
@@ -638,4 +638,136 @@ func TestWebSocketEgressEvidenceInspectionLimits(t *testing.T) {
 			t.Fatalf("%s limit classified as a completed scan", kind)
 		}
 	}
+}
+
+func TestWebSocketEgressEvidenceReviewRegressions(t *testing.T) {
+	t.Run("authorize_rejects_redaction_on_non_content_sites", func(t *testing.T) {
+		f := newWSEvidenceFixture(t, func(cfg *config.Config) {
+			cfg.RequestBodyScanning.Enabled = true
+			cfg.RequestBodyScanning.Action = config.ActionRedact
+		})
+		for _, id := range []egressevidence.SiteID{SiteWSHeader, SiteWSControl, SiteWSURLTarget} {
+			site, _ := f.cfg.Registry.Lookup(id)
+			d := wsTestIntent(site)
+			d.FindingDisposition = egressevidence.FindingRedact
+			d.PlannedByteForm = egressevidence.ByteFormTransformed
+			if f.cfg.Authorize(d) {
+				t.Fatalf("site %s allowed FindingRedact", id)
+			}
+			d.FindingDisposition = egressevidence.FindingObserve
+			if f.cfg.Authorize(d) {
+				t.Fatalf("site %s allowed transformed FindingObserve", id)
+			}
+		}
+		postSite, _ := f.cfg.Registry.Lookup(SiteWSContentPostTransform)
+		d := wsTestIntent(postSite)
+		d.FindingDisposition = egressevidence.FindingRedact
+		d.PlannedByteForm = egressevidence.ByteFormTransformed
+		if !f.cfg.Authorize(d) {
+			t.Fatal("post-transform site rejected FindingRedact")
+		}
+	})
+
+	t.Run("core_floor_preserved_when_configured_match_precedes_it", func(t *testing.T) {
+		f := newWSEvidenceFixture(t, nil)
+		run := f.start(t, "core-floor-order")
+		tracker := f.p.newWSEgressTracker(t.Context(), f.p.CurrentConfig(), f.p.ScannerPtr().Load(), &url.URL{Scheme: "wss", Host: "api.vendor.example"})
+		tracker.matches(SiteWSText, []scanner.TextDLPMatch{
+			{PatternName: "Marker", Severity: config.SeverityMedium},
+			{PatternName: "AWS Access ID", Severity: config.SeverityCritical},
+		}, true)
+		tracker.close()
+		wsEvidenceDrain(t, run)
+		run.Seal()
+		ds := readSignedReverseDecisions(t, f.dir, run.Session())
+		if len(ds) != 2 || ds[0].PatternClass != egressevidence.PatternCoreFloor {
+			t.Fatalf("expected core_floor pattern class, got %+v", ds)
+		}
+	})
+
+	t.Run("partial_redaction_warn_records_both_redact_and_residual_observe", func(t *testing.T) {
+		f := newWSEvidenceFixture(t, func(cfg *config.Config) {
+			cfg.RequestBodyScanning.Enabled = true
+			cfg.RequestBodyScanning.Action = config.ActionRedact
+		})
+		run := f.start(t, "partial-redact-warn")
+		tracker := f.p.newWSEgressTracker(t.Context(), f.p.CurrentConfig(), f.p.ScannerPtr().Load(), &url.URL{Scheme: "wss", Host: "api.vendor.example"})
+		tracker.body(BodyScanResult{
+			Clean:           false,
+			RedactedDLPOnly: false,
+			RedactionReport: &redact.Report{Applied: true, TotalRedactions: 1},
+			DLPMatches:      []scanner.TextDLPMatch{{PatternName: "Marker", Severity: config.SeverityMedium}},
+		}, false)
+		tracker.finish(true)
+		wsEvidenceDrain(t, run)
+		start, end := run.Seal()
+		observeAllReverseSites(t, run, start, end)
+		ds := readSignedReverseDecisions(t, f.dir, run.Session())
+		if len(ds) != 4 {
+			t.Fatalf("expected redact + residual observe pairs (4 records), got %d: %+v", len(ds), ds)
+		}
+		if ds[0].SiteID != SiteWSContentPostTransform || ds[0].FindingDisposition != egressevidence.FindingRedact || ds[0].PlannedByteForm != egressevidence.ByteFormTransformed {
+			t.Fatalf("unexpected redact intent: %+v", ds[0])
+		}
+		if ds[1].SiteID != SiteWSContentOriginal || ds[1].FindingDisposition != egressevidence.FindingObserve || ds[1].PlannedByteForm != egressevidence.ByteFormTransformed {
+			t.Fatalf("unexpected residual observe intent: %+v", ds[1])
+		}
+	})
+
+	t.Run("canceled_header_scan_marks_run_unverified", func(t *testing.T) {
+		f := newWSEvidenceFixture(t, nil)
+		run := f.start(t, "canceled-headers")
+		ctx, cancel := context.WithCancel(t.Context())
+		tracker := f.p.newWSEgressTracker(ctx, f.p.CurrentConfig(), f.p.ScannerPtr().Load(), &url.URL{Scheme: "wss", Host: "api.vendor.example"})
+		ctx = context.WithValue(ctx, wsEgressKey{}, tracker)
+		cancel()
+		_, _, _, _, _, err := f.p.dlpScanWSHeaders(ctx, http.Header{}, f.p.ScannerPtr().Load(), f.p.CurrentConfig(), "wss://api.vendor.example/", audit.LogContext{})
+		tracker.close()
+		if err == nil {
+			t.Fatal("expected incomplete error for canceled header scan")
+		}
+		wsEvidenceDrain(t, run)
+		start, end := run.Seal()
+		observeAllReverseSites(t, run, start, end)
+		if !run.Interrupted() || run.Report().Status != "unverified" {
+			t.Fatalf("canceled header scan left run verified: %+v", run.Report())
+		}
+	})
+
+	t.Run("invalid_gateway_frame_marks_run_unverified", func(t *testing.T) {
+		f := newWSEvidenceFixture(t, nil)
+		run := f.start(t, "invalid-gateway")
+		clientA, clientB := net.Pipe()
+		upstreamA, upstreamB := net.Pipe()
+		t.Cleanup(func() {
+			_ = clientA.Close()
+			_ = clientB.Close()
+			_ = upstreamA.Close()
+			_ = upstreamB.Close()
+		})
+		go func() { _, _ = ws.ReadFrame(clientB) }()
+		go func() { _, _ = ws.ReadFrame(upstreamB) }()
+		target, _ := url.Parse("wss://gateway.discord.gg/")
+		relay := &wsRelay{
+			proxy:        f.p,
+			cfg:          f.p.CurrentConfig(),
+			scanner:      f.p.ScannerPtr().Load(),
+			clientConn:   clientA,
+			upstreamConn: upstreamA,
+			targetURL:    target.String(),
+			egressTarget: target,
+			egress:       f.p.newWSEgressTracker(t.Context(), f.p.CurrentConfig(), f.p.ScannerPtr().Load(), target),
+		}
+		blocked := relay.scanClientTextWithCardView(t.Context(), audit.NewNop(), []byte("{not-json"), []byte("{not-json"))
+		relay.egress.close()
+		if !blocked {
+			t.Fatal("expected invalid gateway frame to block")
+		}
+		wsEvidenceDrain(t, run)
+		start, end := run.Seal()
+		observeAllReverseSites(t, run, start, end)
+		if !run.Interrupted() || run.Report().Status != "unverified" {
+			t.Fatalf("invalid gateway frame left run verified: %+v", run.Report())
+		}
+	})
 }
