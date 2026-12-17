@@ -1006,7 +1006,7 @@ func (p *Proxy) handleConnect(w http.ResponseWriter, r *http.Request) {
 	// unreleased. Its pre-release record is the intent admitted above.
 	if shouldIntercept {
 		evidence.settleUnreleasedTunnel()
-	} else if !evidence.hasPending() {
+	} else if !evidence.awaitsRelease() {
 		evidence.closeIdleTunnel()
 	}
 	if p.receiptEffects.enabled && handshakeErr != nil {

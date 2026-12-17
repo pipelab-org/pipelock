@@ -512,13 +512,21 @@ func (t *httpEgressTracker) hasPending() bool {
 	return t != nil && len(t.pending) > 0
 }
 
+// awaitsRelease reports whether the first upstream write must be observed:
+// a decision awaits its release outcome, or a best-effort request without a
+// usable run must mark the runs its unrecorded bytes cross.
+func (t *httpEgressTracker) awaitsRelease() bool {
+	return t.hasPending() || (t != nil && t.mismatchRun != nil)
+}
+
 // observeTunnelRelease wraps a passthrough tunnel's upstream connection so the
-// first client bytes written upstream settle pending decisions as released.
-// The outcome is written after those bytes leave, so a failed write leaves
-// the run unverified rather than stopping traffic already sent. With nothing
-// pending the connection is returned unchanged.
+// first client bytes written upstream settle pending decisions as released,
+// or mark an unrecorded forward. The outcome is written after those bytes
+// leave, so a failed write leaves the run unverified rather than stopping
+// traffic already sent. With nothing to observe the connection is returned
+// unchanged.
 func (t *httpEgressTracker) observeTunnelRelease(ctx context.Context, target net.Conn) net.Conn {
-	if !t.hasPending() || target == nil {
+	if !t.awaitsRelease() || target == nil {
 		return target
 	}
 	return &upstreamWriteObserver{Conn: target, onFirst: func() {
@@ -539,6 +547,15 @@ func (c *upstreamWriteObserver) Write(b []byte) (int, error) {
 		c.once.Do(c.onFirst)
 	}
 	return n, err
+}
+
+// CloseWrite forwards a client half-close so the relay's EOF still reaches
+// the upstream through the wrapper.
+func (c *upstreamWriteObserver) CloseWrite() error {
+	if conn, ok := c.Conn.(closeWriter); ok {
+		return conn.CloseWrite()
+	}
+	return nil
 }
 
 // closeIdleTunnel releases a passthrough tracker that has nothing awaiting a
@@ -865,16 +882,17 @@ type httpEgressTransport struct {
 }
 
 func (e httpEgressTransport) RoundTrip(r *http.Request) (*http.Response, error) {
-	// Capture the runs before the transport can call back on its own goroutine,
-	// and mark once: the connection callback names the run live at send time,
-	// and the completion fallback only covers transports that never report it.
+	// Capture the runs before the transport can call back on its own goroutine.
+	// Each connection attempt marks the run live when it sends, so a retry
+	// after a reload marks its own run. The completion fallback only covers
+	// transports that never report a connection, so a delayed response can't
+	// mark a run published after the send.
 	var mismatchRun *egresswriter.Run
 	var liveRun func() *egresswriter.Run
-	var marked atomic.Bool
-	mark := func() {
-		if marked.CompareAndSwap(false, true) {
-			markUnrecordedForward(mismatchRun, liveRun)
-		}
+	var connReported atomic.Bool
+	markAttempt := func() {
+		connReported.Store(true)
+		markUnrecordedForward(mismatchRun, liveRun)
 	}
 	if e.tracker != nil {
 		if e.tracker.unverified || e.tracker.unverifiedURL {
@@ -883,15 +901,15 @@ func (e httpEgressTransport) RoundTrip(r *http.Request) (*http.Response, error) 
 		mismatchRun, liveRun = e.tracker.mismatchRun, e.tracker.liveRun
 		if mismatchRun != nil {
 			r = r.WithContext(httptrace.WithClientTrace(r.Context(), &httptrace.ClientTrace{
-				GotConn: func(httptrace.GotConnInfo) { mark() },
+				GotConn: func(httptrace.GotConnInfo) { markAttempt() },
 			}))
 		}
 	}
 	req, finish := e.tracker.trackForward(r)
 	defer finish()
 	resp, err := e.base.RoundTrip(req)
-	if err == nil && mismatchRun != nil {
-		mark()
+	if err == nil && mismatchRun != nil && !connReported.Load() {
+		markUnrecordedForward(mismatchRun, liveRun)
 	}
 	return resp, err
 }

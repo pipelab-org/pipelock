@@ -2681,3 +2681,113 @@ func TestHTTPProxyEgressUnrecordedForwardMarksOnce(t *testing.T) {
 		t.Fatal("a run published after the send was marked by the delayed response")
 	}
 }
+
+// A passthrough CONNECT whose best-effort request had no usable run marks the
+// runs its bytes cross on the first upstream write. A tunnel that sends
+// nothing leaves them unmarked.
+func TestHTTPProxyEgressMismatchTunnelMarksOnFirstWrite(t *testing.T) {
+	for _, send := range []bool{true, false} {
+		t.Run(fmt.Sprintf("send=%v", send), func(t *testing.T) {
+			p, cfg, profileSc := httpEvidenceProxy(t, config.ActionWarn, false)
+			captured, _ := attachHTTPTestRun(t, p, cfg, profileSc, 10, false)
+			replaced := scanner.MustNew(cfg)
+			t.Cleanup(replaced.Close)
+			stale := context.WithValue(t.Context(), httpEgressPolicyKey{}, httpEgressPolicy{hash: cfg.CanonicalPolicyHash(), scanner: replaced})
+			tr := p.newHTTPEgress(stale, cfg, profileSc, &url.URL{Scheme: schemeHTTPS, Host: httpTestHost}, egressevidence.TransportConnect)
+			if tr == nil || tr.mismatchRun != captured || tr.hasPending() {
+				t.Fatal("stale best-effort CONNECT did not capture its run without a pending decision")
+			}
+			defer tr.close()
+			if !tr.awaitsRelease() {
+				t.Fatal("mismatch-only tunnel would skip release observation")
+			}
+			client, upstream := net.Pipe()
+			defer func() { _ = client.Close() }()
+			defer func() { _ = upstream.Close() }()
+			observed := tr.observeTunnelRelease(t.Context(), client)
+			if send {
+				go func() { _, _ = io.Copy(io.Discard, upstream) }()
+				if _, err := observed.Write([]byte("x")); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if captured.Interrupted() != send {
+				t.Fatalf("captured run interrupted=%v after send=%v", captured.Interrupted(), send)
+			}
+		})
+	}
+}
+
+// The release observer must keep the relay's half-close path: a client EOF
+// reaches the upstream as a FIN instead of waiting for the idle timeout.
+func TestHTTPProxyEgressReleaseObserverForwardsCloseWrite(t *testing.T) {
+	ln, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = ln.Close() }()
+	accepted := make(chan net.Conn, 1)
+	go func() {
+		c, _ := ln.Accept()
+		accepted <- c
+	}()
+	conn, err := (&net.Dialer{}).DialContext(t.Context(), "tcp", ln.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = conn.Close() }()
+	peer := <-accepted
+	if peer == nil {
+		t.Fatal("accept failed")
+	}
+	defer func() { _ = peer.Close() }()
+	var wrapped net.Conn = &upstreamWriteObserver{Conn: conn, onFirst: func() {}}
+	cw, ok := wrapped.(closeWriter)
+	if !ok {
+		t.Fatal("release observer hides CloseWrite from the relay")
+	}
+	if err := cw.CloseWrite(); err != nil {
+		t.Fatal(err)
+	}
+	_ = peer.SetReadDeadline(time.Now().Add(testwait.Deadline(5 * time.Second)))
+	if n, err := peer.Read(make([]byte, 1)); n != 0 || !errors.Is(err, io.EOF) {
+		t.Fatalf("upstream read after half-close = %d, %v; want EOF", n, err)
+	}
+}
+
+// A transport retry acquires a second connection. When a reload published a
+// new run between attempts, the retry marks that run too.
+func TestHTTPProxyEgressUnrecordedForwardMarksEachAttempt(t *testing.T) {
+	p, cfg, profileSc := httpEvidenceProxy(t, config.ActionWarn, false)
+	captured, _ := attachHTTPTestRun(t, p, cfg, profileSc, 10, false)
+	replaced := scanner.MustNew(cfg)
+	t.Cleanup(replaced.Close)
+	stale := context.WithValue(t.Context(), httpEgressPolicyKey{}, httpEgressPolicy{hash: cfg.CanonicalPolicyHash(), scanner: replaced})
+	tr := p.newHTTPEgress(stale, cfg, profileSc, &url.URL{Scheme: schemeHTTPS, Host: httpTestHost}, egressevidence.TransportForward)
+	if tr == nil || tr.mismatchRun != captured {
+		t.Fatal("stale best-effort request did not capture its run")
+	}
+	defer tr.close()
+	retried, _ := attachHTTPTestRun(t, &Proxy{}, cfg, profileSc, 10, false)
+	base := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		trace := httptrace.ContextClientTrace(r.Context())
+		if trace == nil || trace.GotConn == nil {
+			t.Fatal("no connection trace")
+		}
+		trace.GotConn(httptrace.GotConnInfo{Reused: true})
+		// The reused connection failed before writing; a reload lands, and
+		// the transport retries on a fresh connection.
+		p.httpEgressRun.Store(retried)
+		trace.GotConn(httptrace.GotConnInfo{})
+		return &http.Response{StatusCode: http.StatusOK, Body: http.NoBody, Request: r}, nil
+	})
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "https://"+httpTestHost+"/", nil)
+	resp, err := httpEgressTransport{base: base, tracker: tr}.RoundTrip(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if !captured.Interrupted() || !retried.Interrupted() {
+		t.Fatalf("captured interrupted=%v, retry run interrupted=%v; want both", captured.Interrupted(), retried.Interrupted())
+	}
+}
