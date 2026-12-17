@@ -1074,6 +1074,54 @@ func TestWebSocketEgressEvidenceReviewRegressions(t *testing.T) {
 		tracker.finish(true)
 		f.pair(t, run, SiteWSHeader, egressevidence.FindingObserve, egressevidence.ByteFormOriginal)
 
+		// Disabled informational header patterns must not produce signed decisions,
+		// and informational header matches must not feed credential-audience allow
+		// receipts when egress evidence is absent.
+		fDisabled := newWSEvidenceFixture(t, func(cfg *config.Config) {
+			cfg.Enforce = ptrBool(false)
+			cfg.RequestBodyScanning.Action = config.ActionWarn
+			cfg.RequestBodyScanning.DisablePatterns = []string{"InfoMarker"}
+			cfg.DLP.Patterns = append(cfg.DLP.Patterns, config.DLPPattern{
+				Name:     "InfoMarker",
+				Regex:    "INFO_ONLY_MARKER",
+				Severity: config.SeverityLow,
+				Action:   config.ActionWarn,
+			})
+		})
+		runDisabled := fDisabled.start(t, "info-header-disabled")
+		ctxDisabled := context.WithValue(t.Context(), wsEgressKey{}, fDisabled.p.newWSEgressTracker(t.Context(), fDisabled.p.CurrentConfig(), fDisabled.p.ScannerPtr().Load(), target))
+		blocked, _, _, _, _, err = fDisabled.p.dlpScanWSHeaders(ctxDisabled, http.Header{"User-Agent": []string{"INFO_ONLY_MARKER"}}, fDisabled.p.ScannerPtr().Load(), fDisabled.p.CurrentConfig(), target.String()+"/", audit.LogContext{})
+		if err != nil || blocked {
+			t.Fatalf("unexpected disabled info header result blocked=%t err=%v", blocked, err)
+		}
+		wsEgressFromContext(ctxDisabled).finish(true)
+		startD, endD := runDisabled.Seal()
+		for _, site := range runDisabled.Registry().All() {
+			if err := runDisabled.Observe(runDisabled.Scope(), egressevidence.CoverageSegment{SiteID: site.ID, Start: startD, End: endD, State: egressevidence.CoverageComplete}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if rep := runDisabled.Report(); rep.Observed.Decisions != 0 {
+			t.Fatalf("disabled informational pattern recorded %d decision(s), want 0", rep.Observed.Decisions)
+		}
+
+		// Informational match matching a credential-audience rule must not emit
+		// credential-audience allow receipts (require_receipts without an emitter
+		// would fail with an error if recordCredentialAudienceAllows received it).
+		fAud := newWSEvidenceFixture(t, func(cfg *config.Config) {
+			cfg.Enforce = ptrBool(false)
+			cfg.FlightRecorder.RequireReceipts = true
+			cfg.RequestBodyScanning.Action = config.ActionWarn
+			pat := audienceReceiptTestPattern("api.vendor.example")
+			pat.Action = config.ActionWarn
+			cfg.DLP.Patterns = append(cfg.DLP.Patterns, pat)
+		})
+		audTok := "tstaud-" + strings.Repeat("A", 24)
+		blocked, _, _, _, _, err = fAud.p.dlpScanWSHeaders(t.Context(), http.Header{"Authorization": []string{"Bearer " + audTok}}, fAud.p.ScannerPtr().Load(), fAud.p.CurrentConfig(), target.String()+"/", audit.LogContext{})
+		if err != nil || blocked {
+			t.Fatalf("informational audience header unexpectedly emitted receipt or blocked: blocked=%t err=%v", blocked, err)
+		}
+
 		// Cross-message informational warning must also produce a signed decision.
 		run2 := f.start(t, "info-cross")
 		relay := &wsRelay{

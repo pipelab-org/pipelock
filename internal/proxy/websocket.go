@@ -1584,6 +1584,7 @@ func (p *Proxy) dlpScanWSHeaders(ctx context.Context, headers http.Header, sc *s
 	// can exfiltrate data in any of these values.
 	var allMatches []scanner.TextDLPMatch
 	var audienceAllows []scanner.CredentialAudienceAllow
+	var infoAudienceAllows []scanner.CredentialAudienceAllow
 	matchedHeaders := make([]string, 0, 2)
 	var scanIncomplete bool
 	defer func() {
@@ -1593,6 +1594,7 @@ func (p *Proxy) dlpScanWSHeaders(ctx context.Context, headers http.Header, sc *s
 			return
 		}
 		wsEgressFromContext(ctx).allows(SiteWSHeader, audienceAllows)
+		wsEgressFromContext(ctx).allows(SiteWSHeader, infoAudienceAllows)
 		receiptErr = p.recordCredentialAudienceAllows(cfg, actx, audienceAllows, TransportWS, "WS", targetURL, actx.RequestID(), actx.Agent(), withReceiptCredentialContext(receiptShardFromContext(ctx), ctx))
 	}()
 scanHeaders:
@@ -1638,10 +1640,13 @@ scanHeaders:
 				}
 			}
 			if len(result.InformationalMatches) > 0 {
-				infoMatches, infoAllows := sc.FilterHeaderDLPMatches(result.InformationalMatches, targetURL, key, scanVal)
-				audienceAllows = append(audienceAllows, infoAllows...)
-				if len(infoMatches) > 0 {
-					wsEgressFromContext(ctx).matches(SiteWSHeader, infoMatches, false)
+				if evidence := wsEgressFromContext(ctx); evidence != nil {
+					infoMatches, infoAllows := sc.FilterHeaderDLPMatches(result.InformationalMatches, targetURL, key, scanVal)
+					infoAudienceAllows = append(infoAudienceAllows, infoAllows...)
+					infoMatches = filterBodyDLPMatches(infoMatches, targetURL, cfg.Suppress, disabled, nil)
+					if len(infoMatches) > 0 {
+						evidence.matches(SiteWSHeader, infoMatches, false)
+					}
 				}
 			}
 			if scanIncomplete {

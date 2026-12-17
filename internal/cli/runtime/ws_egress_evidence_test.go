@@ -505,4 +505,67 @@ func TestServerWebSocketEgressEvidenceReloadRegistryAndRequiredGate(t *testing.T
 			t.Fatalf("expected reload rejection for missing websocket egress evidence manager, got: %v", err)
 		}
 	})
+
+	t.Run("reverse_publish_failure_aborts_staged_ws_generation", func(t *testing.T) {
+		dir := t.TempDir()
+		recDir := filepath.Join(dir, "receipts")
+		keyPath := writeTestReceiptSigningKey(t, dir)
+		cfgYAML := strings.Join([]string{
+			"mode: balanced",
+			"dlp:",
+			"  scan_env: false",
+			"reverse_proxy:",
+			"  enabled: true",
+			"  listen: " + freeLoopbackAddr(t),
+			"  upstream: http://127.0.0.1:1",
+			"websocket_proxy:",
+			"  enabled: true",
+			"flight_recorder:",
+			"  enabled: true",
+			"  dir: " + recDir,
+			"  signing_key_path: " + keyPath,
+		}, "\n") + "\n"
+		cfgPath := filepath.Join(dir, "pipelock.yaml")
+		if err := os.WriteFile(cfgPath, []byte(cfgYAML), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		var stdout, stderr bytes.Buffer
+		srv, err := NewServer(ServerOpts{
+			ConfigFile:    cfgPath,
+			Listen:        freeLoopbackAddr(t),
+			ListenChanged: true,
+			Stdout:        &stdout,
+			Stderr:        &stderr,
+		})
+		if err != nil {
+			t.Fatalf("NewServer: %v\nstderr:\n%s", err, stderr.String())
+		}
+		defer srv.cleanup()
+		if srv.egressEvidence == nil || srv.wsEgressEvidence == nil {
+			t.Fatal("expected both reverse and websocket egress evidence managers")
+		}
+		beforeWS := srv.wsEgressEvidence.RunPtr().Load()
+		// Close reverse manager right before ReloadWithPublish runs publishEgress
+		// so both PrepareRotate calls succeed, stagedEgress.Publish() returns
+		// false, and the combined callback must short-circuit without publishing
+		// stagedWSEgress.
+		var hookCalled bool
+		t.Cleanup(setReloadBeforeProxySwapHookForTest(func(s *Server) {
+			if s == srv && !hookCalled {
+				hookCalled = true
+				_ = s.egressEvidence.Close(false)
+			}
+		}))
+		nextCfg := srv.proxy.CurrentConfig().Clone()
+		nextCfg.RequestBodyScanning.Action = config.ActionWarn
+		if err := srv.Reload(nextCfg); err == nil {
+			t.Fatal("expected reload failure when reverse publish fails")
+		}
+		if !hookCalled {
+			t.Fatal("before-proxy-swap hook did not fire")
+		}
+		if gotWS := srv.wsEgressEvidence.RunPtr().Load(); gotWS != beforeWS {
+			t.Fatal("WS egress run was published despite reverse publish failure")
+		}
+	})
 }

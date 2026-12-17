@@ -849,6 +849,9 @@ func (s *Server) executeReloadLocked(newCfg *config.Config, restoringPriorPolicy
 				retiredEgress, detOK = s.egressEvidence.DetachActive()
 				ok = ok && detOK
 			}
+			if !ok {
+				return false
+			}
 			switch {
 			case stagedWSEgress != nil:
 				var pubOK bool
