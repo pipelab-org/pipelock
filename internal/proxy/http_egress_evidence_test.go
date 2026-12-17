@@ -16,6 +16,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/http/httptrace"
 	"net/url"
 	"strings"
 	"sync"
@@ -1914,6 +1915,43 @@ func TestHTTPProxyEgressEvidenceReviewRegressions(t *testing.T) {
 		}
 		if runDialErr.Interrupted() {
 			t.Fatal("pre-write transport failure interrupted mismatched best-effort run")
+		}
+
+		// Once httptrace signals a connection/write, the mismatched run must be
+		// interrupted immediately while RoundTrip is still in flight, and remain
+		// interrupted even if the transport subsequently returns an error.
+		pFetchPostWriteErr, postWriteCfgA, _ := httpEvidenceProxyWith(t, config.ActionBlock, false, withHostOverride)
+		postWriteCfgB := postWriteCfgA.Clone()
+		postWriteCfgB.DLP.Patterns = append(postWriteCfgB.DLP.Patterns, config.DLPPattern{Name: "OtherMarker", Regex: "OTHER_MARKER_VALUE", Severity: config.SeverityMedium})
+		postWriteSCB := scanner.MustNew(postWriteCfgB)
+		runPostWriteErr, _ := attachHTTPTestRun(t, pFetchPostWriteErr, postWriteCfgB, postWriteSCB, 10, false)
+		var sawTrace atomic.Bool
+		var interruptedInFlight atomic.Bool
+		pFetchPostWriteErr.client.Transport = roundTripperFunc(func(r *http.Request) (*http.Response, error) {
+			trace := httptrace.ContextClientTrace(r.Context())
+			if trace != nil && trace.GotConn != nil && trace.WroteHeaders != nil && trace.WroteRequest != nil {
+				sawTrace.Store(true)
+				trace.GotConn(httptrace.GotConnInfo{})
+				interruptedInFlight.Store(runPostWriteErr.Interrupted())
+				trace.WroteHeaders()
+				trace.WroteRequest(httptrace.WroteRequestInfo{})
+			}
+			return nil, errors.New("upstream reset after write")
+		})
+		wPostWriteErr := httptest.NewRecorder()
+		reqPostWriteErr := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/fetch?url="+url.QueryEscape("https://"+httpTestHost+"/clean"), nil)
+		pFetchPostWriteErr.handleFetch(wPostWriteErr, reqPostWriteErr)
+		if wPostWriteErr.Code == http.StatusOK {
+			t.Fatalf("expected non-200 on post-write transport error, got %d", wPostWriteErr.Code)
+		}
+		if !sawTrace.Load() {
+			t.Fatal("expected httptrace callbacks on mismatched RoundTrip")
+		}
+		if !interruptedInFlight.Load() {
+			t.Fatal("mismatched best-effort run was not interrupted while request was in flight after GotConn")
+		}
+		if !runPostWriteErr.Interrupted() {
+			t.Fatal("post-write transport failure did not leave mismatched best-effort run interrupted")
 		}
 
 		// Direct CONNECT finishForwarded path interrupts only when wrote=true.
