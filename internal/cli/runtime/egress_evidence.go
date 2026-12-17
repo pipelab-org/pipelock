@@ -35,8 +35,10 @@ const (
 	egressEvidenceSubdir       = "egress-evidence"
 	egressEvidenceReportFile   = "last-report.json"
 	wsEgressEvidenceReportFile = "websocket-last-report.json"
+	httpEgressEvidenceReport   = "http-proxy-last-report.json"
 	egressEvidenceSession      = "egress"
 	wsEgressEvidenceSession    = "egress-ws"
+	httpEgressEvidenceSession  = "egress-http"
 	egressWriteTimeout         = 30 * time.Second
 	egressDrainTimeout         = 5 * time.Second
 	egressCloseTimeout         = 5 * time.Second
@@ -348,6 +350,36 @@ func newWebSocketEgressEvidenceManager(
 		buildRegistry:  proxy.WebSocketEgressRegistryForConfig,
 		buildAuthorize: proxy.AuthorizeWebSocketEgressDecision,
 		siteEnabled:    webSocketSiteEnabled,
+	}
+	return newScopedEgressEvidenceManager(cfg, recPrivKey, sc, m, nil, scopeCfg)
+}
+
+// newHTTPProxyEgressEvidenceManager wires the fetch, forward, CONNECT, and
+// TLS-intercept boundaries. Fetch is always served, so the scope exists
+// whenever the legacy flight recorder can sign; per-site coverage reports
+// transports and stages the config leaves off as collection-disabled.
+func newHTTPProxyEgressEvidenceManager(
+	cfg *config.Config,
+	recPrivKey ed25519.PrivateKey,
+	sc *scanner.Scanner,
+	m *metrics.Metrics,
+) (*egressEvidenceManager, error) {
+	if cfg == nil {
+		return nil, nil
+	}
+	if !cfg.FlightRecorder.Enabled || strings.TrimSpace(cfg.FlightRecorder.Dir) == "" || len(recPrivKey) != ed25519.PrivateKeySize {
+		return nil, nil
+	}
+	scopeCfg := egressEvidenceScopeConfig{
+		scope:         proxy.HTTPProxyEgressScope,
+		session:       httpEgressEvidenceSession,
+		reportFile:    httpEgressEvidenceReport,
+		destinationID: "http:proxy",
+		buildRegistry: func(*config.Config) (*egressevidence.Registry, error) {
+			return proxy.HTTPProxyEgressRegistry()
+		},
+		buildAuthorize: proxy.AuthorizeHTTPProxyEgressDecision,
+		siteEnabled:    proxy.HTTPProxyEgressSiteEnabled,
 	}
 	return newScopedEgressEvidenceManager(cfg, recPrivKey, sc, m, nil, scopeCfg)
 }
@@ -1208,7 +1240,7 @@ func (m *egressEvidenceManager) publishRetired(retired *egressGeneration, hooks 
 	wroteClean := err == nil && report.Status != "unverified"
 	if err != nil {
 		report.Status = "unverified"
-		err = fmt.Errorf("publishing reverse-proxy egress report: %w", err)
+		err = fmt.Errorf("publishing %s egress report: %w", m.scopeName(), err)
 	}
 	m.mu.Lock()
 	aborted := retired.pubTimedOut.Load() || retired.activationSeq < m.lastClosedSeq

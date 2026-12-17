@@ -12,6 +12,7 @@ import (
 	"net/url"
 	"path/filepath"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -181,6 +182,7 @@ type Server struct {
 	receiptShardSet        *receipt.ReceiptShardSet
 	egressEvidence         *egressEvidenceManager
 	wsEgressEvidence       *egressEvidenceManager
+	httpEgressEvidence     *egressEvidenceManager
 	receiptGroupFailure    atomic.Pointer[error]
 	startupRequireReceipts bool
 	envelopeEmitter        *envelope.Emitter
@@ -865,6 +867,33 @@ func NewServer(opts ServerOpts) (*Server, error) {
 			}, true
 		})
 	}
+	var httpEgressMgr *egressEvidenceManager
+	var httpEgressErr error
+	if !useV3 {
+		httpEgressMgr, httpEgressErr = newHTTPProxyEgressEvidenceManager(cfg, recPrivKey, sc, m)
+	}
+	if httpEgressErr != nil {
+		if cfg.FlightRecorder.RequireReceipts {
+			s.cleanup()
+			return nil, fmt.Errorf("initializing http proxy egress evidence writer: %w", httpEgressErr)
+		}
+		_, _ = fmt.Fprintf(opts.Stderr, "WARNING: http proxy egress evidence unavailable (best-effort): %v\n", httpEgressErr)
+	}
+	s.httpEgressEvidence = httpEgressMgr
+	if s.httpEgressEvidence != nil {
+		m.SetEgressEvidenceScopeStatsFunc(proxy.HTTPProxyEgressScope, s.httpEgressEvidence.Stats)
+	} else if cfg.FlightRecorder.Enabled && strings.TrimSpace(cfg.FlightRecorder.Dir) != "" {
+		// Fetch is always served, so a configured recorder that cannot sign
+		// HTTP evidence (missing key, v3 receipt mode, or a best-effort open
+		// failure) is an operator-visible gap rather than an absent surface.
+		// The default recorder has no directory and stays out of /stats.
+		m.SetEgressEvidenceScopeStatsFunc(proxy.HTTPProxyEgressScope, func() (metrics.EgressEvidenceStats, bool) {
+			return metrics.EgressEvidenceStats{
+				Scope:      proxy.HTTPProxyEgressScope,
+				CurrentRun: &metrics.EgressEvidenceRunReport{Status: "unverified"},
+			}, true
+		})
+	}
 	if err := s.initConductorProducer(cfg, m, recPrivKey, opts.Stderr); err != nil {
 		s.cleanup()
 		return nil, err
@@ -895,6 +924,15 @@ func NewServer(opts ServerOpts) (*Server, error) {
 		p.SetWSEgressEvidenceRun(s.wsEgressEvidence.RunPtr())
 		if s.wsEgressEvidence != nil {
 			p.SetWSEgressEvidenceRotate(s.wsEgressEvidence.RotateOnCapacity)
+		}
+	}
+	if s.receiptWriter == nil {
+		// Attach even without a manager: a nil run under a best-effort policy
+		// leaves HTTP traffic untouched, and reload refuses to require receipts
+		// until a restart opens a writer.
+		p.SetHTTPEgressEvidenceRun(s.httpEgressEvidence.RunPtr())
+		if s.httpEgressEvidence != nil {
+			p.SetHTTPEgressEvidenceRotate(s.httpEgressEvidence.RotateOnCapacity)
 		}
 	}
 	s.initReloadIdentity()

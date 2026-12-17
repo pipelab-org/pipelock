@@ -9,6 +9,7 @@ import (
 	"net/http/httptrace"
 	"net/url"
 	"strings"
+	"sync"
 	"sync/atomic"
 
 	"github.com/luckyPipewrench/pipelock/internal/blockreason"
@@ -47,7 +48,63 @@ var (
 const (
 	issuerCookieRef   = "issuer.cookie"
 	sigV4ExemptionRef = "exemption.sigv4"
+
+	// HTTPProxyEgressScope labels operator reports emitted by the fetch,
+	// forward, CONNECT, and TLS-intercept wiring.
+	HTTPProxyEgressScope = "http_proxy"
 )
+
+var httpProxyEgressRegistryOnce = sync.OnceValues(HTTPProxyEgressRegistry)
+
+// HTTPProxyEgressSiteEnabled reports whether cfg turns on the scanning stage
+// behind siteID. Coverage for a site whose stage is off must be recorded as
+// collection-disabled, never complete, so each case mirrors the gate in front
+// of the matching recording call.
+func HTTPProxyEgressSiteEnabled(cfg *config.Config, siteID ev.SiteID) bool {
+	if cfg == nil {
+		return false
+	}
+	if reg, err := httpProxyEgressRegistryOnce(); err != nil {
+		return false
+	} else if _, ok := reg.Lookup(siteID); !ok {
+		return false
+	}
+	headers := cfg.RequestBodyScanning.Enabled && cfg.RequestBodyScanning.ScanHeaders
+	session := cfg.CrossRequestDetection.Enabled && cfg.CrossRequestDetection.FragmentReassembly.Enabled
+	for _, tr := range []ev.Transport{ev.TransportFetch, ev.TransportConnect, ev.TransportForward, ev.TransportIntercept} {
+		var transportOn bool
+		switch tr {
+		case ev.TransportFetch:
+			transportOn = true
+		case ev.TransportConnect, ev.TransportForward:
+			transportOn = cfg.ForwardProxy.Enabled
+		case ev.TransportIntercept:
+			transportOn = cfg.ForwardProxy.Enabled && cfg.TLSInterception.Enabled
+		}
+		gates := []struct {
+			kind httpEgressSite
+			on   bool
+		}{
+			{httpTarget, true},
+			{httpHeaders, headers},
+			{httpSession, session},
+			{httpRedirectURL, true},
+			{httpRedirectHeaders, headers},
+			{httpA2AHeaders, cfg.A2AScanning.Enabled},
+			{httpA2ABody, cfg.A2AScanning.Enabled},
+			{httpBodyOriginal, cfg.RequestBodyScanning.Enabled},
+			{httpBodyNormalized, cfg.RequestBodyScanning.Enabled},
+			{httpBodyTransformed, cfg.RequestBodyScanning.Enabled},
+			{httpIssuer, issuerCookieEnabled(cfg)},
+		}
+		for _, g := range gates {
+			if g.kind.site(tr).ID == siteID {
+				return transportOn && g.on
+			}
+		}
+	}
+	return false
+}
 
 func (s httpEgressSite) site(tr ev.Transport) ev.Site {
 	boundary := ev.BoundaryUpstreamRequest
