@@ -704,7 +704,7 @@
       "fields": "`phase` and `effect_relation` record that no release is attempted, `policy.source` is `request_snapshot` with the digest of the config revision that decided this action, retained from that revision; otherwise `unavailable` and `hash` is omitted. A hash read at emit from the live resolver is not that revision, `caller.authn` is `none`, `redaction` is included when an applied rewrite carries its summary, and omitted otherwise. Copy `taint` and `session` when the decision set them.",
       "when": "`isA2A && bodyBytes != nil` and `!a2aBodyResult.Clean`. Records `ActionBlock`"
     },
-    "internal/proxy/intercept.go/newInterceptHandler/interceptEmitReceipt/77fc64e5079e82f7": {
+    "internal/proxy/intercept.go/newInterceptHandler/interceptEmitReceipt/b62ddbabf0f1f46b": {
       "fields": "`phase` and `effect_relation` record that no release is attempted, `policy.source` is `request_snapshot` with the digest of the config revision that decided this action, retained from that revision; otherwise `unavailable` and `hash` is omitted. A hash read at emit from the live resolver is not that revision, `caller.authn` is `none`, `redaction` is included when an applied rewrite carries its summary, and omitted otherwise. Copy `taint` and `session` when the decision set them.",
       "when": "`ic.Config.RequestBodyScanning.Enabled && ic.Config.RequestBodyScanning.ScanHeaders` and `headerResult != nil && !headerResult.Clean`. Records `ActionBlock`"
     },
@@ -1968,7 +1968,7 @@
     "internal/proxy/intercept.go/newInterceptHandler/interceptEmitReceipt/f7699694510615f7": "none",
     "internal/proxy/intercept.go/newInterceptHandler/interceptEmitReceipt/b5fc9c5c8214a470": "none",
     "internal/proxy/intercept.go/newInterceptHandler/interceptEmitReceipt/21631dddf6d5eaf4": "none",
-    "internal/proxy/intercept.go/newInterceptHandler/interceptEmitReceipt/77fc64e5079e82f7": "none",
+    "internal/proxy/intercept.go/newInterceptHandler/interceptEmitReceipt/b62ddbabf0f1f46b": "none",
     "internal/proxy/intercept.go/newInterceptHandler/interceptEmitReceipt/0f72242241f45e61": "none",
     "internal/proxy/intercept.go/newInterceptHandler/interceptEmitReceipt/611784b05b309a82": "none",
     "internal/proxy/intercept.go/newInterceptHandler/interceptEmitReceipt/a081656416632fcb": "none",

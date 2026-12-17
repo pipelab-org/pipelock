@@ -745,17 +745,18 @@ func reverseEgressDestination(ctx context.Context, sc *scanner.Scanner, u *url.U
 	if u == nil || sc == nil {
 		return "", redacted
 	}
-	host := strings.ToLower(strings.TrimSpace(u.Hostname()))
+	rawHost := u.Hostname()
+	host := destination.NormalizeHost(rawHost)
 	if host == "" || len(host) > 253 {
 		return "", redacted
 	}
-	// Check original casing as well as the exact normalized reference.
-	for _, candidate := range []string{u.Hostname(), host} {
+	// Check original casing/spelling as well as the exact normalized reference.
+	for _, candidate := range []string{rawHost, host} {
 		result := sc.ScanTextForDLPQuiet(ctx, candidate)
 		if !result.Clean || result.Incomplete || len(result.InformationalMatches) != 0 {
 			return "", redacted
 		}
-		if u.Hostname() == host {
+		if rawHost == host {
 			break
 		}
 	}

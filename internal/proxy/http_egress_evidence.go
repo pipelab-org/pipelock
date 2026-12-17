@@ -108,16 +108,24 @@ func AuthorizeHTTPProxyEgressDecision(reg *ev.Registry, cfg *config.Config, sc *
 				return false
 			}
 		}
+		proxyOnlyHeader := isProxyOnlyHTTPHeaderSite(d.Transport, d.SiteID)
 		switch d.FindingDisposition {
 		case ev.FindingBlock:
 			return d.Authorization.Kind == ev.AuthorizationNone && d.PlannedByteForm == ev.ByteFormNone
 		case ev.FindingRedact:
 			return redact && d.Authorization.Kind == ev.AuthorizationNone && d.PlannedByteForm == ev.ByteFormTransformed && d.View == ev.ViewPostTransform
 		case ev.FindingObserve:
+			if proxyOnlyHeader {
+				return d.Authorization.Kind == ev.AuthorizationNone && d.PlannedByteForm == ev.ByteFormNone
+			}
 			content := d.Location == ev.LocationBody && d.SiteID != httpA2ABody.site(d.Transport).ID
 			return d.Authorization.Kind == ev.AuthorizationNone && (d.PlannedByteForm == ev.ByteFormOriginal || (redact && content && d.PlannedByteForm == ev.ByteFormTransformed))
 		case ev.FindingAuthorize:
-			if d.DestinationRedaction != nil || d.Authorization.Kind != ev.AuthorizationPermit || d.PlannedByteForm != ev.ByteFormOriginal {
+			wantForm := ev.ByteFormOriginal
+			if proxyOnlyHeader {
+				wantForm = ev.ByteFormNone
+			}
+			if d.DestinationRedaction != nil || d.Authorization.Kind != ev.AuthorizationPermit || d.PlannedByteForm != wantForm {
 				return false
 			}
 			if d.View == ev.ViewAuthorization {
@@ -173,17 +181,19 @@ func (p *Proxy) newHTTPEgress(ctx context.Context, cfg *config.Config, sc *scann
 	if p == nil || p.httpEgressRun == nil || cfg == nil {
 		return nil
 	}
+	return p.newHTTPEgressFrom(ctx, cfg, sc, u, tr, p.httpEgressRun.Load)
+}
+
+func (p *Proxy) newHTTPEgressFrom(ctx context.Context, cfg *config.Config, sc *scanner.Scanner, u *url.URL, tr ev.Transport, loadRun func() *egresswriter.Run) *httpEgressTracker {
 	cfgRequired := cfg.FlightRecorder.RequireReceipts
 	liveCfg := p.CurrentConfig()
-	effectiveRequired := cfgRequired || (liveCfg != nil && liveCfg.FlightRecorder.RequireReceipts)
+	baseRequired := cfgRequired || (liveCfg != nil && liveCfg.FlightRecorder.RequireReceipts)
 	hash := cfg.CanonicalPolicyHash()
 	for {
-		run := p.httpEgressRun.Load()
-		if run.RequiresReceipts() {
-			effectiveRequired = true
-		}
+		run := loadRun()
+		effectiveRequired := baseRequired || run.RequiresReceipts()
 		release, ok := run.BeginUse()
-		if !ok && run != p.httpEgressRun.Load() {
+		if !ok && run != loadRun() {
 			continue
 		}
 		if !ok || !run.MatchesPolicy(hash, cfgRequired) || effectiveRequired != cfgRequired {
@@ -303,6 +313,10 @@ func (t *httpEgressTracker) reject() {
 	t.failed = t.required
 }
 
+func isProxyOnlyHTTPHeaderSite(tr ev.Transport, siteID ev.SiteID) bool {
+	return (tr == ev.TransportFetch || tr == ev.TransportConnect) && siteID == httpHeaders.site(tr).ID
+}
+
 func (t *httpEgressTracker) record(site httpEgressSite, class ev.PatternClass, rule string, disposition ev.FindingDisposition, form ev.ByteForm, auth ev.Authorization) {
 	if t == nil || t.run == nil {
 		return
@@ -318,6 +332,28 @@ func (t *httpEgressTracker) record(site httpEgressSite, class ev.PatternClass, r
 	}
 	if disposition == ev.FindingAuthorize && (t.upstream == nil || !strings.EqualFold(t.upstream.Scheme, schemeHTTPS)) {
 		t.reject()
+		return
+	}
+	// Inbound /fetch headers and CONNECT proxy-handshake headers are never
+	// forwarded upstream, so settle them immediately with ReleaseNone instead
+	// of claiming upstream release when the outgoing request/tunnel succeeds.
+	if isProxyOnlyHTTPHeaderSite(t.transport, id) {
+		d, ok := t.buildDecision(id, class, rule, disposition, ev.ByteFormNone, auth)
+		if !ok {
+			t.reject()
+			return
+		}
+		_, ticket, err := t.admitIntent(t.ctx, d)
+		if err != nil {
+			t.reject()
+			return
+		}
+		if ticket != nil {
+			_ = ticket.Finish(outcomeWriteContext(t.ctx), ev.Outcome{
+				Release:  ev.ReleaseNone,
+				ByteForm: ev.ByteFormNone,
+			})
+		}
 		return
 	}
 	if err := t.recordForward(t.ctx, id, class, rule, disposition, form, auth); err != nil {
@@ -345,8 +381,12 @@ func (t *httpEgressTracker) audience(site httpEgressSite, allows []scanner.Crede
 	if t == nil || len(allows) == 0 {
 		return
 	}
+	upstreamHost := ""
+	if t.upstream != nil {
+		upstreamHost = destination.NormalizeHost(t.upstream.Hostname())
+	}
 	for _, a := range uniqueCredentialAudienceAllows(allows) {
-		if t.upstream == nil || !strings.EqualFold(a.Destination, t.upstream.Hostname()) {
+		if upstreamHost == "" || !strings.EqualFold(a.Destination, upstreamHost) {
 			t.reject()
 			continue
 		}
@@ -518,15 +558,31 @@ func (t *httpEgressTracker) issuer(allows []issuerCookieAllowance) {
 	if t == nil {
 		return
 	}
+	var seenConfigured, seenCoreFloor bool
 	for _, a := range allows {
 		if a.incomplete {
 			t.incomplete()
+		}
+		if len(a.Patterns) == 0 {
+			continue
 		}
 		class := ev.PatternConfigured
 		for _, pattern := range a.Patterns {
 			if config.IsCoreDLPPatternName(pattern) {
 				class = ev.PatternCoreFloor
+				break
 			}
+		}
+		if class == ev.PatternCoreFloor {
+			if seenCoreFloor {
+				continue
+			}
+			seenCoreFloor = true
+		} else {
+			if seenConfigured {
+				continue
+			}
+			seenConfigured = true
 		}
 		t.record(httpIssuer, class, issuerCookieRef, ev.FindingAuthorize, ev.ByteFormOriginal, ev.Authorization{Kind: ev.AuthorizationPermit, Ref: issuerCookieRef, Origin: ev.PolicyOriginBuiltin})
 	}

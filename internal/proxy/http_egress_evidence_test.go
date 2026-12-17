@@ -9,6 +9,7 @@ import (
 	"crypto/ed25519"
 	"crypto/rand"
 	"crypto/tls"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -17,6 +18,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -25,6 +27,7 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/config"
 	"github.com/luckyPipewrench/pipelock/internal/contract/egresswriter"
 	"github.com/luckyPipewrench/pipelock/internal/contract/proxydecision"
+	contractreceipt "github.com/luckyPipewrench/pipelock/internal/contract/receipt"
 	"github.com/luckyPipewrench/pipelock/internal/egressevidence"
 	"github.com/luckyPipewrench/pipelock/internal/mcp"
 	"github.com/luckyPipewrench/pipelock/internal/metrics"
@@ -32,8 +35,19 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/recorder"
 	"github.com/luckyPipewrench/pipelock/internal/redact"
 	"github.com/luckyPipewrench/pipelock/internal/scanner"
-	"github.com/luckyPipewrench/pipelock/internal/testwait"
 )
+
+var httpTestRunPubKeys sync.Map
+
+type countingTestDialer struct {
+	base  contextDialer
+	calls *atomic.Int32
+}
+
+func (d countingTestDialer) DialContext(ctx context.Context, network, addr string) (net.Conn, error) {
+	d.calls.Add(1)
+	return d.base.DialContext(ctx, network, addr)
+}
 
 const (
 	httpTestHost = "api.vendor.example"
@@ -82,6 +96,15 @@ func httpEvidenceProxyWith(t *testing.T, action string, required bool, configure
 
 func attachHTTPTestRun(t *testing.T, p *Proxy, cfg *config.Config, sc *scanner.Scanner, limit int, reject bool) (*egresswriter.Run, string) {
 	t.Helper()
+	var override func(egressevidence.Decision) bool
+	if reject {
+		override = func(egressevidence.Decision) bool { return false }
+	}
+	return attachHTTPTestRunWithAuthorize(t, p, cfg, sc, limit, override)
+}
+
+func attachHTTPTestRunWithAuthorize(t *testing.T, p *Proxy, cfg *config.Config, sc *scanner.Scanner, limit int, override func(egressevidence.Decision) bool) (*egresswriter.Run, string) {
+	t.Helper()
 	pub, priv, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
 		t.Fatal(err)
@@ -103,8 +126,11 @@ func attachHTTPTestRun(t *testing.T, p *Proxy, cfg *config.Config, sc *scanner.S
 		t.Fatal(err)
 	}
 	authorize := AuthorizeHTTPProxyEgressDecision(reg, cfg, sc)
-	if reject {
-		authorize = func(egressevidence.Decision) bool { return false }
+	if override != nil {
+		base := authorize
+		authorize = func(d egressevidence.Decision) bool {
+			return base(d) && override(d)
+		}
 	}
 	run, err := egresswriter.NewRun(egresswriter.WriterConfig{
 		Registry:   reg,
@@ -128,6 +154,8 @@ func attachHTTPTestRun(t *testing.T, p *Proxy, cfg *config.Config, sc *scanner.S
 	if err != nil {
 		t.Fatal(err)
 	}
+	httpTestRunPubKeys.Store(run, pub)
+	t.Cleanup(func() { httpTestRunPubKeys.Delete(run) })
 
 	var ptr atomic.Pointer[egresswriter.Run]
 	ptr.Store(run)
@@ -184,10 +212,15 @@ func TestAuthorizeHTTPProxyEgressDecision(t *testing.T) {
 			if err := d.ValidateAt(reg); err != nil || !accept(d) {
 				t.Fatalf("invalid block: %v", err)
 			}
+			proxyOnly := isProxyOnlyHTTPHeaderSite(site.Transport, site.ID)
 			d.FindingDisposition = egressevidence.FindingObserve
 			d.PlannedByteForm = egressevidence.ByteFormOriginal
-			if !accept(d) {
-				t.Fatal("original observation rejected")
+			if accept(d) != !proxyOnly {
+				t.Fatalf("wrong original observation policy for proxyOnly=%t", proxyOnly)
+			}
+			d.PlannedByteForm = egressevidence.ByteFormNone
+			if accept(d) != proxyOnly {
+				t.Fatalf("wrong unreleased observation policy for proxyOnly=%t", proxyOnly)
 			}
 			d.PlannedByteForm = egressevidence.ByteFormTransformed
 			if accept(d) != strings.HasSuffix(string(site.ID), ".content") {
@@ -199,9 +232,19 @@ func TestAuthorizeHTTPProxyEgressDecision(t *testing.T) {
 			}
 			d.FindingDisposition = egressevidence.FindingAuthorize
 			d.PlannedByteForm = egressevidence.ByteFormOriginal
+			if proxyOnly {
+				d.PlannedByteForm = egressevidence.ByteFormNone
+			}
 			d.Authorization = egressevidence.Authorization{Kind: egressevidence.AuthorizationPermit, Origin: egressevidence.PolicyOriginOperator, Ref: egressRuleID("audience." + pat.Name)}
 			if accept(d) != (site.Location == egressevidence.LocationHeader && site.View == egressevidence.ViewOriginal) {
 				t.Fatal("wrong header permit policy")
+			}
+			if proxyOnly {
+				d.PlannedByteForm = egressevidence.ByteFormOriginal
+				if accept(d) {
+					t.Fatal("proxy-only header permit accepted with ByteFormOriginal")
+				}
+				d.PlannedByteForm = egressevidence.ByteFormNone
 			}
 			d.Authorization.Origin = egressevidence.PolicyOriginBuiltin
 			if accept(d) {
@@ -231,7 +274,37 @@ func TestAuthorizeHTTPProxyEgressDecision(t *testing.T) {
 
 func httpDecisions(t *testing.T, run *egresswriter.Run, dir string, n int) []egressevidence.Decision {
 	t.Helper()
-	ds := readSignedReverseDecisions(t, dir, run.Session())
+	rawPub, ok := httpTestRunPubKeys.Load(run)
+	if !ok {
+		t.Fatal("missing public key for HTTP egress test run")
+	}
+	pub := rawPub.(ed25519.PublicKey)
+	expectedKeyID := contractreceipt.SignerKeyID(pub)
+	var ds []egressevidence.Decision
+	if err := recorder.WalkSessionHistory(dir, run.Session(), func(e recorder.Entry) error {
+		var r contractreceipt.EvidenceReceipt
+		if err := json.Unmarshal(e.RawDetail, &r); err != nil {
+			t.Fatalf("unmarshal stored evidence receipt: %v", err)
+		}
+		if r.PayloadKind != contractreceipt.PayloadSecretEgressDecisionV1 {
+			return nil
+		}
+		if err := contractreceipt.VerifyWithKey(r, pub, expectedKeyID); err != nil {
+			t.Fatalf("verify stored evidence receipt signature: %v", err)
+		}
+		var payload struct {
+			Decision egressevidence.Decision `json:"decision"`
+		}
+		if err := json.Unmarshal(r.Payload, &payload); err != nil {
+			t.Fatalf("unmarshal evidence payload: %v", err)
+		}
+		if payload.Decision.DecisionID != "" {
+			ds = append(ds, payload.Decision)
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("walk session history: %v", err)
+	}
 	if len(ds) != 2*n {
 		t.Fatalf("want %d intent and outcome pairs, got %d records, interrupted=%v: %+v", n, len(ds), run.Interrupted(), ds)
 	}
@@ -356,7 +429,7 @@ func TestHTTPProxyEgressEvidenceConnectPin(t *testing.T) {
 		t.Fatal("idle tunnel retained writer")
 	}
 	d := httpDecisions(t, run, dir, 1)[0]
-	if d.SiteID != "connect.tunnel_admission.header.original.headers" || d.Outcome.Release != egressevidence.ReleaseComplete {
+	if d.SiteID != "connect.tunnel_admission.header.original.headers" || d.Outcome.Release != egressevidence.ReleaseNone || d.Outcome.ByteForm != egressevidence.ByteFormNone {
 		t.Fatal(d)
 	}
 }
@@ -431,7 +504,9 @@ func TestHTTPProxyEgressEvidencePolicy(t *testing.T) {
 		t.Fatalf("stale policy against required run: failed=%t interrupted=%t", stale.failed, run.Interrupted())
 	}
 	stale.close()
-	if !run.BeginRetire(t.Context()) {
+	retireCtx1, cancel1 := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel1()
+	if !run.BeginRetire(retireCtx1) {
 		t.Fatal("pin leak")
 	}
 
@@ -452,7 +527,9 @@ func TestHTTPProxyEgressEvidencePolicy(t *testing.T) {
 		t.Fatalf("mid-publish required run admission: tracker=%v interrupted=%t", midPublish, newRun.Interrupted())
 	}
 	midPublish.close()
-	if !newRun.BeginRetire(t.Context()) {
+	retireCtx2, cancel2 := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel2()
+	if !newRun.BeginRetire(retireCtx2) {
 		t.Fatal("pin leak on required replacement run")
 	}
 }
@@ -555,7 +632,7 @@ func TestHTTPProxyEgressEvidenceFetchWrites(t *testing.T) {
 	}
 	_ = resp.Body.Close()
 	ds := httpDecisions(t, run, dir, 2)
-	if ds[0].SiteID != "fetch.upstream_request.header.original.headers" || ds[1].SiteID != "fetch.upstream_request.header.original.redirect" || ds[0].Outcome.Release != egressevidence.ReleaseComplete || ds[1].Outcome.Release != egressevidence.ReleaseComplete {
+	if ds[0].SiteID != "fetch.upstream_request.header.original.headers" || ds[1].SiteID != "fetch.upstream_request.header.original.redirect" || ds[0].Outcome.Release != egressevidence.ReleaseNone || ds[0].Outcome.ByteForm != egressevidence.ByteFormNone || ds[1].Outcome.Release != egressevidence.ReleaseComplete {
 		t.Fatal(ds)
 	}
 }
@@ -616,15 +693,13 @@ func TestHTTPProxyEgressEvidenceHeaderAdmission(t *testing.T) {
 			req.Header.Set("Authorization", "Bearer "+audienceReceiptTestCredential)
 			w := httptest.NewRecorder()
 			p.handleFetch(w, req)
-			want := egressevidence.ReleaseComplete
-			if fail {
-				want = egressevidence.ReleaseNone
-			}
 			if (w.Code == http.StatusForbidden) != fail {
 				t.Fatalf("status %d %s", w.Code, w.Body)
 			}
 			d := httpDecisions(t, run, dir, 1)[0]
-			if d.FindingDisposition != egressevidence.FindingAuthorize || d.Outcome.Release != want {
+			// Inbound /fetch headers are not forwarded upstream, so their
+			// outcome is always ReleaseNone regardless of fetch completion.
+			if d.FindingDisposition != egressevidence.FindingAuthorize || d.Outcome.Release != egressevidence.ReleaseNone || d.Outcome.ByteForm != egressevidence.ByteFormNone {
 				t.Fatalf("permit=%+v, release=%+v", d, d.Outcome)
 			}
 		})
@@ -954,10 +1029,19 @@ func TestHTTPProxyEgressEvidenceRequiredRefusalGates(t *testing.T) {
 
 	t.Run("fetch_redirect", func(t *testing.T) {
 		for _, reject := range []bool{false, true} {
-			p, cfg, sc := httpEvidenceProxy(t, config.ActionWarn, true)
+			p, cfg, sc := httpEvidenceProxyWith(t, config.ActionWarn, true, func(c *config.Config) {
+				c.DLP.Patterns = append(c.DLP.Patterns, config.DLPPattern{
+					Name: "RedirectWarnMarker", Regex: "REDIRECT[_-]WARN[_-]MARKER", Severity: config.SeverityMedium, Action: config.ActionWarn,
+				})
+			})
 			p.receiptEmitterPtr.Store(newReceiptProxyHelper(t).emitter)
-			attachHTTPTestRun(t, p, cfg, sc, 10, reject)
-			var hop2Hits atomic.Int32
+			redirectSite := httpRedirectURL.site(egressevidence.TransportFetch).ID
+			var override func(egressevidence.Decision) bool
+			if reject {
+				override = func(d egressevidence.Decision) bool { return d.SiteID != redirectSite }
+			}
+			attachHTTPTestRunWithAuthorize(t, p, cfg, sc, 10, override)
+			var hop1Hits, hop2Hits atomic.Int32
 			hop2 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 				hop2Hits.Add(1)
 				w.Header().Set("Content-Type", "text/plain")
@@ -965,15 +1049,23 @@ func TestHTTPProxyEgressEvidenceRequiredRefusalGates(t *testing.T) {
 			}))
 			defer hop2.Close()
 			hop1 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				http.Redirect(w, r, hop2.URL+"/next", http.StatusFound)
+				hop1Hits.Add(1)
+				http.Redirect(w, r, hop2.URL+"/REDIRECT-WARN-MARKER", http.StatusFound)
 			}))
 			defer hop1.Close()
 			req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/fetch?url="+url.QueryEscape(hop1.URL), nil)
 			req.Header.Set("X-Test", httpMarker)
 			w := httptest.NewRecorder()
 			p.handleFetch(w, req)
-			if reject != (w.Code == http.StatusForbidden) || reject != (hop2Hits.Load() == 0) {
-				t.Fatalf("fetch_redirect reject=%t: status=%d hop2Hits=%d body=%s", reject, w.Code, hop2Hits.Load(), w.Body)
+			if hop1Hits.Load() != 1 {
+				t.Fatalf("fetch_redirect reject=%t: hop1Hits=%d, want 1 (initial fetch must reach hop1)", reject, hop1Hits.Load())
+			}
+			if reject {
+				if w.Code != http.StatusForbidden || !strings.Contains(w.Body.String(), "receipt emission") || hop2Hits.Load() != 0 {
+					t.Fatalf("fetch_redirect reject=true: status=%d hop2Hits=%d body=%s", w.Code, hop2Hits.Load(), w.Body)
+				}
+			} else if w.Code != http.StatusOK || hop2Hits.Load() != 1 {
+				t.Fatalf("fetch_redirect reject=false: status=%d hop2Hits=%d body=%s", w.Code, hop2Hits.Load(), w.Body)
 			}
 		}
 	})
@@ -983,7 +1075,8 @@ func TestHTTPProxyEgressEvidenceRequiredRefusalGates(t *testing.T) {
 			p, cfg, sc := httpEvidenceProxy(t, config.ActionWarn, true)
 			p.receiptEmitterPtr.Store(newReceiptProxyHelper(t).emitter)
 			attachHTTPTestRun(t, p, cfg, sc, 10, reject)
-			var connectHits atomic.Int32
+			var dialAttempts atomic.Int32
+			p.dialer = countingTestDialer{base: p.dialer, calls: &dialAttempts}
 			ln, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp4", "127.0.0.1:0")
 			if err != nil {
 				t.Fatal(err)
@@ -995,7 +1088,6 @@ func TestHTTPProxyEgressEvidenceRequiredRefusalGates(t *testing.T) {
 					if acceptErr != nil {
 						return
 					}
-					connectHits.Add(1)
 					_ = c.Close()
 				}
 			}()
@@ -1016,13 +1108,12 @@ func TestHTTPProxyEgressEvidenceRequiredRefusalGates(t *testing.T) {
 			}
 			_ = resp.Body.Close()
 			_ = conn.Close()
-			if !reject {
-				testwait.For(t, 2*time.Second, func() bool {
-					return connectHits.Load() > 0
-				}, "connect upstream accept")
-			}
-			if reject != (resp.StatusCode == http.StatusForbidden) || reject != (connectHits.Load() == 0) {
-				t.Fatalf("connect reject=%t: status=%d connectHits=%d", reject, resp.StatusCode, connectHits.Load())
+			if reject {
+				if resp.StatusCode != http.StatusForbidden || dialAttempts.Load() != 0 {
+					t.Fatalf("connect reject=true: status=%d dialAttempts=%d", resp.StatusCode, dialAttempts.Load())
+				}
+			} else if resp.StatusCode != http.StatusOK || dialAttempts.Load() != 1 {
+				t.Fatalf("connect reject=false: status=%d dialAttempts=%d", resp.StatusCode, dialAttempts.Load())
 			}
 		}
 	})
@@ -1347,6 +1438,54 @@ func TestHTTPProxyEgressEvidenceReliefRescanSupersedesUnverified(t *testing.T) {
 		if run.Interrupted() {
 			t.Fatal("clean fetch redirect relief rescan interrupted egress run")
 		}
+
+		// Control: without issued-redirect delegation relief, forwarding an
+		// entropy-flagged redirect URL in audit mode keeps the unverified URL
+		// observation and interrupts the egress run.
+		enforceFalse := false
+		cp, ccfg, csc := delegationFetchProxy(t, func(c *config.Config) {
+			c.Enforce = &enforceFalse
+			c.FetchProxy.Monitoring.IssuedRedirectDelegations = nil
+		})
+		crun, _ := attachHTTPTestRun(t, cp, ccfg, csc, 10, false)
+		var chops atomic.Int32
+		cp.client.Transport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			if chops.Add(1) == 1 {
+				return &http.Response{
+					StatusCode: http.StatusFound,
+					Header:     http.Header{"Location": []string{good}},
+					Body:       io.NopCloser(strings.NewReader("")),
+					Request:    r,
+				}, nil
+			}
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     make(http.Header),
+				Body:       io.NopCloser(strings.NewReader("ok")),
+				Request:    r,
+			}, nil
+		})
+		cctx := context.WithValue(t.Context(), ctxKeyClientIP, "127.0.0.1")
+		cctx = context.WithValue(cctx, ctxKeyRequestID, "req-delegation-control")
+		cctx = context.WithValue(cctx, ctxKeyAgent, agentAnonymous)
+		cctx = context.WithValue(cctx, ctxKeyAgentConfig, ccfg)
+		cctx = context.WithValue(cctx, ctxKeyAgentScanner, csc)
+		creq, err := http.NewRequestWithContext(cctx, http.MethodGet, delegationSourceURL(), nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ctr := cp.newHTTPEgress(cctx, ccfg, csc, creq.URL, egressevidence.TransportFetch)
+		cresp, cerr := ctr.do(cp.client, creq)
+		if cresp != nil && cresp.Body != nil {
+			_ = cresp.Body.Close()
+		}
+		ctr.close()
+		if cerr != nil || chops.Load() != 2 {
+			t.Fatalf("control audit redirect err=%v hops=%d, want nil/2", cerr, chops.Load())
+		}
+		if !crun.Interrupted() {
+			t.Fatal("unrelieved entropy redirect did not interrupt egress run")
+		}
 	})
 
 	t.Run("connect_and_intercept", func(t *testing.T) {
@@ -1436,6 +1575,185 @@ func TestHTTPProxyEgressEvidenceReliefRescanSupersedesUnverified(t *testing.T) {
 		}
 		if run.Interrupted() {
 			t.Fatal("clean CONNECT/intercept relief rescan interrupted egress run")
+		}
+
+		// Control: without an issued delegation grant, forwarding the same
+		// entropy-flagged host in audit mode keeps the unverified URL
+		// observation and interrupts the egress run.
+		enforceFalse := false
+		ce := newDelegationEnv(t, func(c *config.Config) {
+			c.Enforce = &enforceFalse
+			c.DefaultAgentIdentity = "agent-one"
+			c.ForwardProxy.Enabled = true
+			c.APIAllowlist = nil
+			c.DNS.HostOverrides = map[string][]string{host: {"127.0.0.1"}, delegationSourceHost: {"127.0.0.1"}}
+			c.FetchProxy.Monitoring.IssuedRedirectDelegations = nil
+		})
+		ce.p.certCachePtr.Store(ce.cache)
+		ce.p.tlsTransport = ce.rt.(*http.Transport)
+		ce.p.dialer = issuedRedirectTestDialer{address: preflight.Listener.Addr().String()}
+		crun, _ := attachHTTPTestRun(t, ce.p, ce.cfg, ce.sc, 10, false)
+		csrv := httptest.NewServer(ce.p.buildHandler(http.NewServeMux()))
+		defer csrv.Close()
+		ctrlConnect, ctrlInner := func(raw string) (int, int) {
+			t.Helper()
+			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+			defer cancel()
+			target, err := url.Parse(raw)
+			if err != nil {
+				t.Fatal(err)
+			}
+			conn, err := (&net.Dialer{}).DialContext(ctx, "tcp", csrv.Listener.Addr().String())
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = conn.Close() }()
+			if _, err := fmt.Fprintf(conn, "CONNECT %s HTTP/1.1\r\nHost: %s\r\n\r\n", target.Host, target.Host); err != nil {
+				t.Fatal(err)
+			}
+			reader := bufio.NewReader(conn)
+			resp, err := http.ReadResponse(reader, &http.Request{Method: http.MethodConnect})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if resp.StatusCode != http.StatusOK {
+				_ = resp.Body.Close()
+				return resp.StatusCode, 0
+			}
+			tunnel := tls.Client(readerConn{Reader: reader, Conn: conn}, &tls.Config{RootCAs: ce.pool, ServerName: target.Hostname(), MinVersion: tls.VersionTLS12})
+			if err := tunnel.HandshakeContext(ctx); err != nil {
+				t.Fatal(err)
+			}
+			req, err := http.NewRequestWithContext(ctx, http.MethodGet, raw, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			req.Close = true
+			if err := req.Write(tunnel); err != nil {
+				t.Fatal(err)
+			}
+			inner, err := http.ReadResponse(bufio.NewReader(tunnel), req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = inner.Body.Close() }()
+			if _, err := io.Copy(io.Discard, inner.Body); err != nil {
+				t.Fatal(err)
+			}
+			return resp.StatusCode, inner.StatusCode
+		}(issued)
+		if ctrlConnect != http.StatusOK || ctrlInner != http.StatusOK {
+			t.Fatalf("control audit CONNECT/GET = %d/%d, want 200/200", ctrlConnect, ctrlInner)
+		}
+		if !crun.Interrupted() {
+			t.Fatal("unrelieved CONNECT/intercept entropy URL did not interrupt egress run")
+		}
+	})
+}
+
+func TestHTTPProxyEgressEvidenceReviewRegressions(t *testing.T) {
+	t.Run("trailing_dot_upstream_matches_canonical_audience_and_destination", func(t *testing.T) {
+		p, cfg, sc := httpEvidenceProxy(t, config.ActionWarn, true)
+		run, dir := attachHTTPTestRun(t, p, cfg, sc, 10, false)
+		allow := scanner.CredentialAudienceAllow{PatternName: audienceReceiptTestPattern(httpTestHost).Name, Destination: httpTestHost}
+		for _, rawHost := range []string{httpTestHost, httpTestHost + "."} {
+			u := &url.URL{Scheme: schemeHTTPS, Host: rawHost, Path: "/v1"}
+			tr := p.newHTTPEgress(t.Context(), cfg, sc, u, egressevidence.TransportIntercept)
+			if tr == nil {
+				t.Fatalf("expected tracker for host %q", rawHost)
+			}
+			tr.audience(httpHeaders, []scanner.CredentialAudienceAllow{allow})
+			tr.finishForwarded(t.Context(), true)
+			tr.close()
+			if tr.failed {
+				t.Fatalf("audience failed for host %q", rawHost)
+			}
+		}
+		if run.Interrupted() {
+			t.Fatal("trailing-dot audience unexpectedly interrupted run")
+		}
+		ds := httpDecisions(t, run, dir, 2)
+		if ds[0].DestinationRef != httpTestHost || ds[1].DestinationRef != httpTestHost {
+			t.Fatalf("signed destinations = %q, %q; want both %q", ds[0].DestinationRef, ds[1].DestinationRef, httpTestHost)
+		}
+	})
+	t.Run("retry_drops_stale_required_posture", func(t *testing.T) {
+		// Required-to-best-effort reload: first load sees a retiring required run,
+		// retry loads the replacement best-effort run matching cfg.
+		p, bestCfg, bestSC := httpEvidenceProxy(t, config.ActionWarn, false)
+		reqCfg := bestCfg.Clone()
+		reqCfg.FlightRecorder.RequireReceipts = true
+		reqSC := scanner.MustNew(reqCfg)
+		reqRun, _ := attachHTTPTestRun(t, p, reqCfg, reqSC, 10, true)
+		if !reqRun.BeginRetire(t.Context()) {
+			t.Fatal("expected retiring required run to drain")
+		}
+		bestRun, _ := attachHTTPTestRun(t, p, bestCfg, bestSC, 10, false)
+
+		var calls int
+		loadRun := func() *egresswriter.Run {
+			calls++
+			if calls == 1 {
+				return reqRun
+			}
+			return bestRun
+		}
+		u := &url.URL{Scheme: schemeHTTPS, Host: httpTestHost, Path: "/"}
+		tr := p.newHTTPEgressFrom(t.Context(), bestCfg, bestSC, u, egressevidence.TransportFetch, loadRun)
+		if tr == nil {
+			t.Fatal("expected active best-effort tracker after retry, got nil")
+		}
+		defer tr.close()
+		if tr.failed || tr.required {
+			t.Fatalf("stale required posture leaked across retry: failed=%v required=%v", tr.failed, tr.required)
+		}
+		if calls < 3 {
+			t.Fatalf("expected retry loop to load retiring run and replacement run, calls=%d", calls)
+		}
+		if bestRun.Interrupted() {
+			t.Fatal("replacement best-effort run unexpectedly interrupted")
+		}
+	})
+
+	t.Run("issuer_cookies_skip_unmatched_and_dedupe_by_class", func(t *testing.T) {
+		p, cfg, sc := httpEvidenceProxy(t, config.ActionWarn, false)
+		cfg = cfg.Clone()
+		cfg.RequestBodyScanning.IssuerBoundSessionCookies = true
+		cfg.TLSInterception.Enabled = true
+		run, dir := attachHTTPTestRun(t, p, cfg, sc, 10, false)
+		u := &url.URL{Scheme: schemeHTTPS, Host: httpTestHost, Path: "/"}
+		tr := p.newHTTPEgress(t.Context(), cfg, sc, u, egressevidence.TransportIntercept)
+		if tr == nil {
+			t.Fatal("expected tracker")
+		}
+		coreName := config.CoreDLPPatterns()[0].Name
+		tr.issuer([]issuerCookieAllowance{
+			{Name: "session_a"},
+			{Name: "session_b", Patterns: nil},
+			{Name: "secret_1", Patterns: []string{coreName}},
+			{Name: "secret_2", Patterns: []string{coreName}},
+			{Name: "cfg_1", Patterns: []string{"BenignMarker"}},
+			{Name: "cfg_2", Patterns: []string{"BenignMarker"}},
+		})
+		tr.finishForwarded(t.Context(), true)
+		tr.close()
+		if tr.failed || run.Interrupted() {
+			t.Fatalf("unexpected failure: failed=%v interrupted=%v", tr.failed, run.Interrupted())
+		}
+		ds := httpDecisions(t, run, dir, 2)
+		if ds[0].PatternClass != egressevidence.PatternCoreFloor || ds[1].PatternClass != egressevidence.PatternConfigured {
+			t.Fatalf("unexpected issuer permit classes: %+v", ds)
+		}
+
+		// Benign cookies alone emit zero signed permit decisions.
+		runZero, dirZero := attachHTTPTestRun(t, p, cfg, sc, 10, false)
+		trZero := p.newHTTPEgress(t.Context(), cfg, sc, u, egressevidence.TransportIntercept)
+		trZero.issuer([]issuerCookieAllowance{{Name: "session_a"}, {Name: "session_b"}})
+		trZero.finishForwarded(t.Context(), true)
+		trZero.close()
+		httpDecisions(t, runZero, dirZero, 0)
+		if runZero.Interrupted() {
+			t.Fatal("benign issuer cookies unexpectedly interrupted run")
 		}
 	})
 }
