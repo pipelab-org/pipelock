@@ -2504,29 +2504,41 @@ func TestHTTPProxyEgressProfileSurvivesUnchangedReload(t *testing.T) {
 // sends client bytes upstream. A tunnel refused before relaying (here by
 // sni_require_tls on a non-TLS payload) records no release.
 func TestHTTPProxyEgressPassthroughConnectSettlesAtRelay(t *testing.T) {
+	const payload = "plain payload, not a TLS ClientHello\n"
 	for _, tc := range []struct {
 		name       string
 		requireTLS bool
+		send       bool
 		want       egressevidence.Release
-	}{{"refused_before_relay", true, egressevidence.ReleaseNone}, {"relayed", false, egressevidence.ReleaseComplete}} {
+	}{
+		{"refused_before_relay", true, true, egressevidence.ReleaseNone},
+		{"closed_without_payload", false, false, egressevidence.ReleaseNone},
+		{"relayed", false, true, egressevidence.ReleaseComplete},
+	} {
 		t.Run(tc.name, func(t *testing.T) {
 			upstream, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp", "127.0.0.1:0")
 			if err != nil {
 				t.Fatal(err)
 			}
 			defer func() { _ = upstream.Close() }()
+			received := make(chan string, 1)
 			go func() {
 				c, err := upstream.Accept()
 				if err != nil {
+					received <- ""
 					return
 				}
 				defer func() { _ = c.Close() }()
-				_, _ = io.Copy(io.Discard, c)
+				_ = c.SetReadDeadline(time.Now().Add(3 * time.Second))
+				b := make([]byte, len(payload))
+				n, _ := io.ReadFull(c, b)
+				received <- string(b[:n])
 			}()
 			p, cfg, sc := httpEvidenceProxyWith(t, config.ActionWarn, false, func(c *config.Config) {
 				c.DNS.HostOverrides = map[string][]string{httpTestHost: {"127.0.0.1"}}
 				c.DLP.Patterns = append(c.DLP.Patterns, config.DLPPattern{Name: "WarnHost", Regex: `vendor`, Severity: config.SeverityLow, Action: config.ActionWarn})
 				verify := tc.requireTLS
+				c.ForwardProxy.IdleTimeoutSeconds = 1
 				c.ForwardProxy.SNIVerification = &verify
 				c.ForwardProxy.SNIRequireTLS = &verify
 			})
@@ -2551,8 +2563,20 @@ func TestHTTPProxyEgressPassthroughConnectSettlesAtRelay(t *testing.T) {
 			if resp.StatusCode != http.StatusOK {
 				t.Fatalf("CONNECT status %d", resp.StatusCode)
 			}
-			_, _ = io.WriteString(conn, "plain payload, not a TLS ClientHello\n")
+			if tc.send {
+				if _, err := io.WriteString(conn, payload); err != nil {
+					t.Fatalf("client write: %v", err)
+				}
+			}
 			_ = conn.Close()
+			select {
+			case got := <-received:
+				if (got == payload) != (tc.want == egressevidence.ReleaseComplete) {
+					t.Fatalf("upstream received %q for %s", got, tc.name)
+				}
+			case <-time.After(10 * time.Second):
+				t.Fatal("upstream never finished")
+			}
 			retire, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 			defer cancel()
 			if !run.BeginRetire(retire) {
@@ -2618,5 +2642,42 @@ func TestHTTPProxyEgressIdleTunnelRecordsIncompleteBeforeRelease(t *testing.T) {
 	defer cancel()
 	if !run.BeginRetire(retire) {
 		t.Fatal("idle tunnel kept its run pin")
+	}
+}
+
+// The connection callback marks the run live when the unrecorded request was
+// sent. A reload that lands before the response returns must not mark the
+// successor a second time.
+func TestHTTPProxyEgressUnrecordedForwardMarksOnce(t *testing.T) {
+	p, cfg, profileSc := httpEvidenceProxy(t, config.ActionWarn, false)
+	captured, _ := attachHTTPTestRun(t, p, cfg, profileSc, 10, false)
+	replaced := scanner.MustNew(cfg)
+	t.Cleanup(replaced.Close)
+	stale := context.WithValue(t.Context(), httpEgressPolicyKey{}, httpEgressPolicy{hash: cfg.CanonicalPolicyHash(), scanner: replaced})
+	tr := p.newHTTPEgress(stale, cfg, profileSc, &url.URL{Scheme: schemeHTTPS, Host: httpTestHost}, egressevidence.TransportForward)
+	if tr == nil || tr.mismatchRun != captured {
+		t.Fatal("stale best-effort request did not capture its run")
+	}
+	defer tr.close()
+	later, _ := attachHTTPTestRun(t, &Proxy{}, cfg, profileSc, 10, false)
+	base := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		if trace := httptrace.ContextClientTrace(r.Context()); trace != nil && trace.GotConn != nil {
+			trace.GotConn(httptrace.GotConnInfo{})
+		}
+		// A reload publishes the next run while the response is in flight.
+		p.httpEgressRun.Store(later)
+		return &http.Response{StatusCode: http.StatusOK, Body: http.NoBody, Request: r}, nil
+	})
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "https://"+httpTestHost+"/", nil)
+	resp, err := httpEgressTransport{base: base, tracker: tr}.RoundTrip(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if !captured.Interrupted() {
+		t.Fatal("captured run not marked")
+	}
+	if later.Interrupted() {
+		t.Fatal("a run published after the send was marked by the delayed response")
 	}
 }

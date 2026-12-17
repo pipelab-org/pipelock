@@ -5,6 +5,7 @@ package proxy
 
 import (
 	"context"
+	"net"
 	"net/http"
 	"net/http/httptrace"
 	"net/url"
@@ -511,6 +512,35 @@ func (t *httpEgressTracker) hasPending() bool {
 	return t != nil && len(t.pending) > 0
 }
 
+// observeTunnelRelease wraps a passthrough tunnel's upstream connection so the
+// first client bytes written upstream settle pending decisions as released.
+// The outcome is written after those bytes leave, so a failed write leaves
+// the run unverified rather than stopping traffic already sent. With nothing
+// pending the connection is returned unchanged.
+func (t *httpEgressTracker) observeTunnelRelease(ctx context.Context, target net.Conn) net.Conn {
+	if !t.hasPending() || target == nil {
+		return target
+	}
+	return &upstreamWriteObserver{Conn: target, onFirst: func() {
+		t.finishForwarded(ctx, true)
+		t.close()
+	}}
+}
+
+type upstreamWriteObserver struct {
+	net.Conn
+	once    sync.Once
+	onFirst func()
+}
+
+func (c *upstreamWriteObserver) Write(b []byte) (int, error) {
+	n, err := c.Conn.Write(b)
+	if n > 0 {
+		c.once.Do(c.onFirst)
+	}
+	return n, err
+}
+
 // closeIdleTunnel releases a passthrough tracker that has nothing awaiting a
 // release outcome. An incomplete check is recorded while the run is still
 // pinned, so a reload during the SNI wait can't retire the run with a clean
@@ -835,9 +865,17 @@ type httpEgressTransport struct {
 }
 
 func (e httpEgressTransport) RoundTrip(r *http.Request) (*http.Response, error) {
-	// Capture the runs before the transport can call back on its own goroutine.
+	// Capture the runs before the transport can call back on its own goroutine,
+	// and mark once: the connection callback names the run live at send time,
+	// and the completion fallback only covers transports that never report it.
 	var mismatchRun *egresswriter.Run
 	var liveRun func() *egresswriter.Run
+	var marked atomic.Bool
+	mark := func() {
+		if marked.CompareAndSwap(false, true) {
+			markUnrecordedForward(mismatchRun, liveRun)
+		}
+	}
 	if e.tracker != nil {
 		if e.tracker.unverified || e.tracker.unverifiedURL {
 			e.tracker.recordIncompleteInspection()
@@ -845,15 +883,15 @@ func (e httpEgressTransport) RoundTrip(r *http.Request) (*http.Response, error) 
 		mismatchRun, liveRun = e.tracker.mismatchRun, e.tracker.liveRun
 		if mismatchRun != nil {
 			r = r.WithContext(httptrace.WithClientTrace(r.Context(), &httptrace.ClientTrace{
-				GotConn: func(httptrace.GotConnInfo) { markUnrecordedForward(mismatchRun, liveRun) },
+				GotConn: func(httptrace.GotConnInfo) { mark() },
 			}))
 		}
 	}
 	req, finish := e.tracker.trackForward(r)
 	defer finish()
 	resp, err := e.base.RoundTrip(req)
-	if err == nil {
-		markUnrecordedForward(mismatchRun, liveRun)
+	if err == nil && mismatchRun != nil {
+		mark()
 	}
 	return resp, err
 }

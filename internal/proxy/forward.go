@@ -1001,9 +1001,9 @@ func (p *Proxy) handleConnect(w http.ResponseWriter, r *http.Request) {
 
 	// An intercepted tunnel opens no upstream connection here; each inner
 	// request records its own release, so the tunnel decision closes as
-	// unreleased. A passthrough decision settles when the relay first sends
-	// client bytes upstream, after the SNI and admission gates below; any
-	// earlier exit closes it as unreleased.
+	// unreleased. A passthrough decision settles when client bytes are first
+	// written upstream; a tunnel that ends without sending any closes it as
+	// unreleased. Its pre-release record is the intent admitted above.
 	if shouldIntercept {
 		evidence.settleUnreleasedTunnel()
 	} else if !evidence.hasPending() {
@@ -1186,12 +1186,11 @@ func (p *Proxy) handleConnect(w http.ResponseWriter, r *http.Request) {
 		outcomeReason = killSwitchActiveReason
 		return
 	}
-	evidence.finishForwarded(r.Context(), true)
-	evidence.close()
+	upstreamConn := evidence.observeTunnelRelease(r.Context(), targetConn)
 	if clientReader.Buffered() > 0 {
 		buffered := make([]byte, clientReader.Buffered())
 		_, _ = clientReader.Read(buffered)
-		_, _ = targetConn.Write(buffered)
+		_, _ = upstreamConn.Write(buffered)
 	}
 	if errors.Is(context.Cause(tunnelCtx), errConnectKillSwitch) {
 		outcomeStatus = strconv.Itoa(http.StatusOK)
@@ -1207,7 +1206,9 @@ func (p *Proxy) handleConnect(w http.ResponseWriter, r *http.Request) {
 	// Bidirectional relay with idle timeout
 	idleTimeout := time.Duration(cfg.ForwardProxy.IdleTimeoutSeconds) * time.Second
 	stopKillWatch() // the relay below checks the same switch
-	totalBytes, relayErr := bidirectionalCopyWithError(clientRelayConn, targetConn, idleTimeout, time.Time{}, p.ks)
+	totalBytes, relayErr := bidirectionalCopyWithError(clientRelayConn, upstreamConn, idleTimeout, time.Time{}, p.ks)
+	// Both copy directions have finished; nothing sent means nothing released.
+	evidence.close()
 	outcomeStatus = strconv.Itoa(http.StatusOK)
 	outcomeBytes = totalBytes
 	outcomeReason = "complete"
