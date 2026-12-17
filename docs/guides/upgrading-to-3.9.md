@@ -13,13 +13,13 @@ This guide covers operator actions when moving from the 3.8 release line. Instal
 
 Existing YAML files that list these patterns by name keep them until you edit the file. The canonical policy hash changes for any policy whose effective patterns change. Removing the patterns during a live reload logs a warning and is accepted on `balanced` configs. Under `strict` or configurations that require receipts, the reload is rejected and the previous policy stays in effect until you restart with the reviewed configuration.
 
-To keep a removed check, add a `response_scanning.patterns` entry with the same name. The changelog lists the previous `Instruction Downgrade` expression.
+To keep a removed check, copy its complete `name` and `regex` entry from the [3.8 balanced preset](https://github.com/pipelab-org/pipelock/blob/v3.8.0/configs/balanced.yaml) into `response_scanning.patterns`. Run `pipelock check --config path/to/config.yaml` before restarting.
 
 ## Review outbound wording and taint behavior
 
 Prompt-injection wording found in a request body or WebSocket client frame now follows `request_body_scanning.action` on every destination. Built-in defaults, configs that omit the action, and the `balanced`, `generic-agent` and `audit` presets resolve to `warn`, so outbound wording is logged and forwarded. Presets that ship `block` are unchanged. To keep refusing outbound wording, keep `enforce: true` and set `request_body_scanning.action: block`.
 
-`prompt_injection_detection.enabled` and `action` now govern every phrase-only check, including MCP parameter-name rules, rule-bundle tool-name rules and Browser Shield's hidden-trap word pass. Wording alone no longer makes a session hostile, adds adaptive score or tightens later calls. Independent findings such as DLP or tool poisoning still do. If you relied on a later block after a wording match, set the effective response scan action to `block` where you want matched responses refused. See [wording detection](../configuration.md#prompt-injection-wording-detection).
+`prompt_injection_detection.enabled` and `action` now govern every phrase-only check, including MCP parameter-name rules, rule-bundle tool-name rules and Browser Shield's hidden-trap word pass. Wording alone no longer makes a session hostile, adds adaptive score or tightens later calls. Tool integrity findings can still make a session hostile. The next section covers how `balanced` handles DLP findings. If you relied on a later block after a wording match, set the effective response scan action to `block` where you want matched responses refused. See [wording detection](../configuration.md#prompt-injection-wording-detection).
 
 `Dangerous Capability` is no longer a first-seen tool finding, so a shell tool's own description no longer refuses `tools/list`. Use `mcp_tool_policy` to decide whether such a tool can be called.
 
@@ -45,7 +45,7 @@ Run one writer at a time during the upgrade. An older `update` that loaded the m
 
 ## Helm chart memory defaults
 
-The chart's default proxy memory is now a 160Mi request and a 256Mi limit, up from 32Mi and 128Mi, so a proxy that writes required receipts isn't OOM-killed under load. Namespaces with tight resource quotas need room for the larger request. Explicit `resources` values are unchanged. Sizing guidance is in the [performance guide](../performance.md).
+The chart's default proxy memory is now a 160Mi request and a 256Mi limit, up from 32Mi and 128Mi. Concurrent large responses can still exhaust the limit and interrupt receipt recording. Namespaces with tight resource quotas need room for the larger request. Explicit `resources` values are unchanged. Sizing guidance is in the [performance guide](../performance.md).
 
 ## Receipt v3 is opt-in
 

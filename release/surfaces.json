@@ -1825,6 +1825,15 @@
       "format": "version"
     },
     {
+      "id": "docs-guides-upgrading-to-3.9.md-previous-patterns",
+      "path": "docs/guides/upgrading-to-3.9.md",
+      "pattern": "/blob/(?P<value>v3\\.8\\.0)/configs/balanced\\.yaml",
+      "expected": "3.8.0",
+      "count": 1,
+      "reason": "The previous preset supplies the names and regexes removed in 3.9.",
+      "format": "version"
+    },
+    {
       "id": "docs-receipts-versioning.md-receipt-v3-minimum",
       "path": "docs/receipts/versioning.md",
       "pattern": "(?<![A-Za-z0-9.])(?P<value>v?3\\.9\\.0)(?![A-Za-z0-9-]|\\.[0-9])",
