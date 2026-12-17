@@ -461,6 +461,9 @@ func TestRunActivateSetsStartUntilUsedOrSealed(t *testing.T) {
 		t.Fatalf("Activate while in use = (%v, start=%v), want unchanged %v", got, r.Start(), later)
 	}
 	release()
+	if got := r.Activate(evenLater); !got.Equal(later) || !r.Start().Equal(later) {
+		t.Fatalf("Activate after completed admission = (%v, start=%v), want unchanged %v", got, r.Start(), later)
+	}
 	_, _ = r.Seal()
 	if got := r.Activate(evenLater); !got.Equal(later) || !r.Start().Equal(later) {
 		t.Fatalf("Activate after Seal = (%v, start=%v), want unchanged %v", got, r.Start(), later)
@@ -776,4 +779,19 @@ func TestRunBeforeRotatableCancelable(t *testing.T) {
 			t.Fatalf("capacity = (err=%v, interrupted=%t), want ErrWriterCapacity without interrupt", capErr, r.Interrupted())
 		}
 	})
+}
+
+func TestRunWriterHealthErrorSeparatesInterruptFromWriterFault(t *testing.T) {
+	var nilRun *Run
+	if !errors.Is(nilRun.WriterHealthError(), ErrWriterUnavailable) {
+		t.Fatalf("nil WriterHealthError = %v, want ErrWriterUnavailable", nilRun.WriterHealthError())
+	}
+	r, _ := sampleRun(t, true)
+	r.Interrupt()
+	if !errors.Is(r.HealthError(), ErrWriterUnavailable) {
+		t.Fatalf("HealthError after Interrupt = %v, want ErrWriterUnavailable", r.HealthError())
+	}
+	if err := r.WriterHealthError(); err != nil {
+		t.Fatalf("WriterHealthError after report-only Interrupt = %v, want nil", err)
+	}
 }

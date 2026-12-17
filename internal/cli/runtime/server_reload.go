@@ -773,6 +773,13 @@ func (s *Server) executeReloadLocked(newCfg *config.Config, restoringPriorPolicy
 		s.logger.LogError(audit.NewResourceLogContext(configReloadAuditMethod, s.opts.ConfigFile), rejectErr)
 		return rejectErr
 	}
+	if newCfg.FlightRecorder.RequireReceipts && newCfg.WebSocketProxy.Enabled && s.receiptWriter == nil && s.wsEgressEvidence == nil {
+		newSc.Close()
+		rejectErr := errors.New("rejected: flight_recorder.require_receipts requires an active websocket egress evidence manager (restart required)")
+		_, _ = fmt.Fprintf(s.opts.Stderr, "WARNING: config reload rejected: %v\n", rejectErr)
+		s.logger.LogError(audit.NewResourceLogContext(configReloadAuditMethod, s.opts.ConfigFile), rejectErr)
+		return rejectErr
+	}
 	var stagedEgress *stagedEgressGeneration
 	var detachEgress bool
 	if s.egressEvidence != nil {
@@ -795,6 +802,27 @@ func (s *Server) executeReloadLocked(newCfg *config.Config, restoringPriorPolicy
 				fmt.Errorf("reverse-proxy egress evidence unavailable on reload (best-effort): %w", err))
 		}
 	}
+	var stagedWSEgress *stagedEgressGeneration
+	var detachWSEgress bool
+	if s.wsEgressEvidence != nil {
+		stagedWSEgress, err = s.wsEgressEvidence.PrepareRotate(newCfg, newSc)
+		if err != nil {
+			if newCfg.FlightRecorder.RequireReceipts || errors.Is(err, errEgressManagerClosed) {
+				if stagedEgress != nil {
+					stagedEgress.Abort()
+				}
+				newSc.Close()
+				rejectErr := fmt.Errorf("rejected: websocket egress evidence run preparation failed: %w", err)
+				_, _ = fmt.Fprintf(s.opts.Stderr, "WARNING: config reload rejected: %v\n", rejectErr)
+				s.logger.LogError(audit.NewResourceLogContext(configReloadAuditMethod, s.opts.ConfigFile), rejectErr)
+				return rejectErr
+			}
+			detachWSEgress = true
+			_, _ = fmt.Fprintf(s.opts.Stderr, "WARNING: websocket egress evidence unavailable on reload (best-effort): %v\n", err)
+			s.logger.LogError(audit.NewResourceLogContext(configReloadAuditMethod, s.opts.ConfigFile),
+				fmt.Errorf("websocket egress evidence unavailable on reload (best-effort): %w", err))
+		}
+	}
 	// The controller must honor the candidate's kill-switch sources (its
 	// `enabled` flag and sentinel_file) before the proxy publishes the
 	// candidate, and keep honoring the current sources until it is live.
@@ -806,24 +834,37 @@ func (s *Server) executeReloadLocked(newCfg *config.Config, restoringPriorPolicy
 	s.killswitch.PrepareReload(newCfg)
 	fireReloadBeforeProxySwapHook(s)
 	var retiredEgress *egressGeneration
+	var retiredWSEgress *egressGeneration
 	var publishEgress func() bool
-	switch {
-	case stagedEgress != nil:
+	if stagedEgress != nil || (detachEgress && s.egressEvidence != nil) || stagedWSEgress != nil || (detachWSEgress && s.wsEgressEvidence != nil) {
 		publishEgress = func() bool {
-			var ok bool
-			retiredEgress, ok = stagedEgress.Publish()
-			return ok
-		}
-	case detachEgress && s.egressEvidence != nil:
-		publishEgress = func() bool {
-			var ok bool
-			retiredEgress, ok = s.egressEvidence.DetachActive()
-			return ok
+			var revOp, wsOp egressPublishOp
+			switch {
+			case stagedEgress != nil:
+				revOp.staged = stagedEgress
+			case detachEgress && s.egressEvidence != nil:
+				revOp.detach = s.egressEvidence
+			}
+			switch {
+			case stagedWSEgress != nil:
+				wsOp.staged = stagedWSEgress
+			case detachWSEgress && s.wsEgressEvidence != nil:
+				wsOp.detach = s.wsEgressEvidence
+			}
+			retired, ok := publishEgressOps(revOp, wsOp)
+			if !ok {
+				return false
+			}
+			retiredEgress, retiredWSEgress = retired[0], retired[1]
+			return true
 		}
 	}
 	if !s.proxy.ReloadWithPublish(newCfg, newSc, publishEgress) {
 		if stagedEgress != nil {
 			stagedEgress.Abort()
+		}
+		if stagedWSEgress != nil {
+			stagedWSEgress.Abort()
 		}
 		s.killswitch.AbortReload()
 		return errors.New("reload failed: proxy kept previous config")
@@ -856,6 +897,12 @@ func (s *Server) executeReloadLocked(newCfg *config.Config, restoringPriorPolicy
 		if rotErr := s.egressEvidence.FinalizeRetired(retiredEgress, detachEgress, egressevidence.CoverageReasonReloadGap); rotErr != nil {
 			s.logger.LogError(audit.NewResourceLogContext(configReloadAuditMethod, s.opts.ConfigFile),
 				fmt.Errorf("egress evidence run retirement failed: %w", rotErr))
+		}
+	}
+	if s.wsEgressEvidence != nil && retiredWSEgress != nil {
+		if rotErr := s.wsEgressEvidence.FinalizeRetired(retiredWSEgress, detachWSEgress, egressevidence.CoverageReasonReloadGap); rotErr != nil {
+			s.logger.LogError(audit.NewResourceLogContext(configReloadAuditMethod, s.opts.ConfigFile),
+				fmt.Errorf("websocket egress evidence run retirement failed: %w", rotErr))
 		}
 	}
 	publishDegradedRuleBundleMetrics(s.metrics, newCfg)
@@ -1488,6 +1535,10 @@ func (s *Server) cleanup() {
 	if s.egressEvidence != nil {
 		_ = s.egressEvidence.Close(true)
 		s.egressEvidence = nil
+	}
+	if s.wsEgressEvidence != nil {
+		_ = s.wsEgressEvidence.Close(true)
+		s.wsEgressEvidence = nil
 	}
 	_ = s.closeReceiptV3()
 	if s.recorder != nil {

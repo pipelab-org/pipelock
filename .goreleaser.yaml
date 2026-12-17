@@ -177,7 +177,7 @@ brews:
       branch: main
       token: "{{ .Env.HOMEBREW_TAP_TOKEN }}"
     homepage: "https://github.com/pipelab-org/pipelock"
-    description: "Security firewall for AI agents"
+    description: "AI agent firewall"
     license: "Apache-2.0 AND Elastic-2.0"
     directory: Formula
     commit_author:

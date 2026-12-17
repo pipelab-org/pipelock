@@ -596,6 +596,10 @@ func TestServerEgressEvidenceDisabledSitesStayUnverified(t *testing.T) {
 func TestServerEgressEvidenceRotateDrainsPinnedRequests(t *testing.T) {
 	t.Run("drains_pre_before_and_inflight_outcomes", func(t *testing.T) {
 		m, cfg, sc, _ := newTestEgressManager(t, nil)
+		// Before and Finish run receipt DLP on each record, which takes
+		// seconds under -race. The default drain window would then expire
+		// mid-test; the drain_timeout subtest covers expiry.
+		m.drainTimeout = testwait.Deadline(30 * time.Second)
 		t.Cleanup(func() { _ = m.Close(false) })
 
 		run1 := m.RunPtr().Load()

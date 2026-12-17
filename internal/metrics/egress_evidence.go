@@ -58,6 +58,54 @@ func (m *Metrics) EgressEvidenceStatsSnapshot() (EgressEvidenceStats, bool) {
 	return fn()
 }
 
+// SetEgressEvidenceScopeStatsFunc registers one named transport scope's /stats callback.
+func (m *Metrics) SetEgressEvidenceScopeStatsFunc(scope string, fn func() (EgressEvidenceStats, bool)) {
+	if m == nil || scope == "" {
+		return
+	}
+	m.mu.Lock()
+	if fn == nil {
+		delete(m.egressEvidenceScopeFuncs, scope)
+	} else {
+		if m.egressEvidenceScopeFuncs == nil {
+			m.egressEvidenceScopeFuncs = make(map[string]func() (EgressEvidenceStats, bool))
+		}
+		m.egressEvidenceScopeFuncs[scope] = fn
+	}
+	m.mu.Unlock()
+}
+
+// EgressEvidenceScopeStatsSnapshot returns the latest signed run reports keyed by scope.
+func (m *Metrics) EgressEvidenceScopeStatsSnapshot() (map[string]EgressEvidenceStats, bool) {
+	if m == nil {
+		return nil, false
+	}
+	m.mu.Lock()
+	if len(m.egressEvidenceScopeFuncs) == 0 {
+		m.mu.Unlock()
+		return nil, false
+	}
+	fns := make(map[string]func() (EgressEvidenceStats, bool), len(m.egressEvidenceScopeFuncs))
+	for k, fn := range m.egressEvidenceScopeFuncs {
+		fns[k] = fn
+	}
+	m.mu.Unlock()
+
+	out := make(map[string]EgressEvidenceStats, len(fns))
+	for scope, fn := range fns {
+		if fn == nil {
+			continue
+		}
+		if snap, ok := fn(); ok {
+			out[scope] = snap
+		}
+	}
+	if len(out) == 0 {
+		return nil, false
+	}
+	return out, true
+}
+
 // RecorderFaultObserved reports whether any sticky recorder fault has been latched.
 func (m *Metrics) RecorderFaultObserved() bool {
 	if m == nil {
