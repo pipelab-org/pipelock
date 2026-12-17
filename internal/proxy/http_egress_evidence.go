@@ -883,8 +883,9 @@ type httpEgressTransport struct {
 
 func (e httpEgressTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 	// Capture the runs before the transport can call back on its own goroutine.
-	// Each connection attempt marks the run live when it sends, so a retry
-	// after a reload marks its own run. The completion fallback only covers
+	// Each connection attempt marks the run live when it acquires a connection
+	// and again when it finishes writing, so a reload during the send or
+	// before a retry marks the run that carried it. The completion fallback only covers
 	// transports that never report a connection, so a delayed response can't
 	// mark a run published after the send.
 	var mismatchRun *egresswriter.Run
@@ -902,6 +903,9 @@ func (e httpEgressTransport) RoundTrip(r *http.Request) (*http.Response, error) 
 		if mismatchRun != nil {
 			r = r.WithContext(httptrace.WithClientTrace(r.Context(), &httptrace.ClientTrace{
 				GotConn: func(httptrace.GotConnInfo) { markAttempt() },
+				// The send ends after acquisition; a run published in between
+				// also carries the unrecorded request.
+				WroteRequest: func(httptrace.WroteRequestInfo) { markAttempt() },
 			}))
 		}
 	}

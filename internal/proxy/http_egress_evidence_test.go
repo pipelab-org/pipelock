@@ -2791,3 +2791,38 @@ func TestHTTPProxyEgressUnrecordedForwardMarksEachAttempt(t *testing.T) {
 		t.Fatalf("captured interrupted=%v, retry run interrupted=%v; want both", captured.Interrupted(), retried.Interrupted())
 	}
 }
+
+// A reload can publish a run after the connection is acquired but before the
+// request is written. The run live when the write finishes is marked too.
+func TestHTTPProxyEgressUnrecordedForwardMarksRunLiveAtWrite(t *testing.T) {
+	p, cfg, profileSc := httpEvidenceProxy(t, config.ActionWarn, false)
+	captured, _ := attachHTTPTestRun(t, p, cfg, profileSc, 10, false)
+	replaced := scanner.MustNew(cfg)
+	t.Cleanup(replaced.Close)
+	stale := context.WithValue(t.Context(), httpEgressPolicyKey{}, httpEgressPolicy{hash: cfg.CanonicalPolicyHash(), scanner: replaced})
+	tr := p.newHTTPEgress(stale, cfg, profileSc, &url.URL{Scheme: schemeHTTPS, Host: httpTestHost}, egressevidence.TransportForward)
+	if tr == nil || tr.mismatchRun != captured {
+		t.Fatal("stale best-effort request did not capture its run")
+	}
+	defer tr.close()
+	duringSend, _ := attachHTTPTestRun(t, &Proxy{}, cfg, profileSc, 10, false)
+	base := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		trace := httptrace.ContextClientTrace(r.Context())
+		if trace == nil || trace.GotConn == nil || trace.WroteRequest == nil {
+			t.Fatal("no connection and write trace")
+		}
+		trace.GotConn(httptrace.GotConnInfo{})
+		p.httpEgressRun.Store(duringSend)
+		trace.WroteRequest(httptrace.WroteRequestInfo{})
+		return &http.Response{StatusCode: http.StatusOK, Body: http.NoBody, Request: r}, nil
+	})
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "https://"+httpTestHost+"/", nil)
+	resp, err := httpEgressTransport{base: base, tracker: tr}.RoundTrip(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if !captured.Interrupted() || !duringSend.Interrupted() {
+		t.Fatalf("captured interrupted=%v, run published during the send interrupted=%v; want both", captured.Interrupted(), duringSend.Interrupted())
+	}
+}
