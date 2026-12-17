@@ -110,6 +110,11 @@ func (r *Run) MatchesPolicy(hash string, required bool) bool {
 	return r != nil && r.writer != nil && r.writer.cfg.PolicyHash == receipt.NormalizePolicyHash(hash) && r.required == required
 }
 
+// RequiresReceipts reports whether this run enforces required-receipt persistence.
+func (r *Run) RequiresReceipts() bool {
+	return r != nil && r.required
+}
+
 // SamePolicy reports whether two runs share the exact same policy hash and
 // persistence posture, so capacity rotation never crosses a policy boundary.
 func (r *Run) SamePolicy(other *Run) bool {

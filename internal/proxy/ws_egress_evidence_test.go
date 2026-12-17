@@ -101,6 +101,11 @@ func newWSEvidenceFixture(t *testing.T, configure func(*config.Config)) *wsEvide
 
 func (f *wsEvidenceFixture) start(t *testing.T, id string) *egresswriter.Run {
 	t.Helper()
+	return f.startWithRequired(t, id, f.p.CurrentConfig().FlightRecorder.RequireReceipts)
+}
+
+func (f *wsEvidenceFixture) startWithRequired(t *testing.T, id string, required bool) *egresswriter.Run {
+	t.Helper()
 	sc := f.p.ScannerPtr().Load()
 	pub, priv, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
@@ -115,7 +120,7 @@ func (f *wsEvidenceFixture) start(t *testing.T, id string) *egresswriter.Run {
 	f.cfg.PublicKey = pub
 	f.cfg.Recorder = rec
 	f.cfg.Session = id
-	run, err := egresswriter.NewRun(f.cfg, egressevidence.HealthScope{Generation: 1, AgentID: "local", SessionID: "websocket", DestinationID: "ws:test"}, f.p.CurrentConfig().FlightRecorder.RequireReceipts)
+	run, err := egresswriter.NewRun(f.cfg, egressevidence.HealthScope{Generation: 1, AgentID: "local", SessionID: "websocket", DestinationID: "ws:test"}, required)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -817,6 +822,62 @@ func TestWebSocketEgressEvidenceReviewRegressions(t *testing.T) {
 		}
 		if newRun.Interrupted() {
 			t.Fatal("stale pre-reload socket interrupted healthy post-reload required run")
+		}
+	})
+
+	t.Run("reload_publication_in_progress_refuses_stale_socket_without_interrupting_new_run", func(t *testing.T) {
+		f := newWSEvidenceFixture(t, func(cfg *config.Config) {
+			cfg.FlightRecorder.RequireReceipts = false
+		})
+		oldRun := f.start(t, "pre-reload-pub")
+		if oldRun.RequiresReceipts() {
+			t.Fatal("expected best-effort pre-reload run")
+		}
+		var nilRun *egresswriter.Run
+		if nilRun.RequiresReceipts() {
+			t.Fatal("nil run must not report required receipts")
+		}
+		c := f.dial(t)
+		if wsEvidenceEcho(t, c, "before-reload") != "before-reload" {
+			t.Fatal("initial echo failed")
+		}
+		wsEvidenceDrain(t, oldRun)
+
+		// Mirror production reload publication order: the replacement required
+		// run is published before proxy.cfgPtr stores the new config.
+		newCfg := config.Defaults()
+		newCfg.Internal = nil
+		newCfg.DLP.ScanEnv = false
+		newCfg.WebSocketProxy.Enabled = true
+		newCfg.FlightRecorder.RequireReceipts = true
+		newSc := scanner.MustNew(newCfg)
+		t.Cleanup(newSc.Close)
+
+		reg, err := WebSocketEgressRegistry()
+		if err != nil {
+			t.Fatal(err)
+		}
+		f.cfg.PolicyHash = newCfg.CanonicalPolicyHash()
+		f.cfg.Authorize = AuthorizeWebSocketEgressDecision(reg, newCfg, newSc)
+		newRun := f.startWithRequired(t, "publishing-required", true)
+		if !newRun.RequiresReceipts() {
+			t.Fatal("expected required replacement run")
+		}
+		if f.p.CurrentConfig().FlightRecorder.RequireReceipts {
+			t.Fatal("precondition: proxy cfgPtr must still hold pre-reload best-effort config")
+		}
+
+		// Stale socket attempts to send during the publication window; it must
+		// fail closed without forwarding and leave newRun uninterrupted.
+		if err := wsutil.WriteClientMessage(c, ws.OpText, []byte("during-publish")); err != nil {
+			t.Fatal(err)
+		}
+		frame, err := ws.ReadFrame(c)
+		if err != nil || frame.Header.OpCode != ws.OpClose {
+			t.Fatalf("expected close on stale socket during required reload publication, got %v, %v", frame.Header, err)
+		}
+		if newRun.Interrupted() {
+			t.Fatal("stale socket interrupted required replacement run during reload publication")
 		}
 	})
 
