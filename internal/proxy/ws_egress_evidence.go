@@ -173,9 +173,11 @@ func (p *Proxy) newWSEgressTracker(ctx context.Context, cfg *config.Config, sc *
 	if p == nil || p.wsEgressRunPtr == nil {
 		return nil
 	}
+	liveCfg := p.CurrentConfig()
+	liveRequired := cfg.FlightRecorder.RequireReceipts || (liveCfg != nil && liveCfg.FlightRecorder.RequireReceipts)
 	t := &wsEgressTracker{reverseEgressTracker: reverseEgressTracker{
 		ctx:      ctx,
-		required: cfg.FlightRecorder.RequireReceipts,
+		required: liveRequired,
 		sc:       sc,
 		upstream: target,
 		actionID: receiptcontent.NewGeneratedID().String(),
@@ -190,7 +192,18 @@ func (p *Proxy) newWSEgressTracker(ctx context.Context, cfg *config.Config, sc *
 			break
 		}
 		health := run.HealthError()
-		if !run.MatchesPolicy(cfg.CanonicalPolicyHash(), t.required) || (health != nil && !errors.Is(health, egresswriter.ErrWriterCapacity)) {
+		if !run.MatchesPolicy(cfg.CanonicalPolicyHash(), t.required) {
+			// A stale socket pinned to a pre-reload policy must never poison a
+			// healthy replacement run when required mode will refuse this frame.
+			// Under best-effort, interrupt the run because the frame may forward
+			// without a signed ticket.
+			if !t.required {
+				run.Interrupt()
+			}
+			release()
+			break
+		}
+		if health != nil && !errors.Is(health, egresswriter.ErrWriterCapacity) {
 			run.Interrupt()
 			release()
 			break
@@ -216,6 +229,12 @@ func (p *Proxy) newWSEgressTracker(ctx context.Context, cfg *config.Config, sc *
 }
 
 func (t *wsEgressTracker) refused() bool { return t != nil && t.required && t.failed }
+
+func (t *wsEgressTracker) recordIncompleteInspection() {
+	if t != nil {
+		t.reverseEgressTracker.recordIncompleteInspection()
+	}
+}
 
 func (t *wsEgressTracker) close() {
 	if t != nil {

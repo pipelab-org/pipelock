@@ -770,4 +770,93 @@ func TestWebSocketEgressEvidenceReviewRegressions(t *testing.T) {
 			t.Fatalf("invalid gateway frame left run verified: %+v", run.Report())
 		}
 	})
+
+	t.Run("nil_tracker_recordIncompleteInspection_does_not_panic", func(t *testing.T) {
+		var nilTracker *wsEgressTracker
+		nilTracker.recordIncompleteInspection()
+	})
+
+	t.Run("reload_to_required_refuses_stale_socket_without_interrupting_new_run", func(t *testing.T) {
+		f := newWSEvidenceFixture(t, func(cfg *config.Config) {
+			cfg.FlightRecorder.RequireReceipts = false
+		})
+		oldRun := f.start(t, "pre-reload")
+		c := f.dial(t)
+		if wsEvidenceEcho(t, c, "before-reload") != "before-reload" {
+			t.Fatal("initial echo failed")
+		}
+		wsEvidenceDrain(t, oldRun)
+
+		// Reload the proxy to require_receipts=true and swap in a fresh required run.
+		newCfg := config.Defaults()
+		newCfg.Internal = nil
+		newCfg.DLP.ScanEnv = false
+		newCfg.WebSocketProxy.Enabled = true
+		newCfg.FlightRecorder.RequireReceipts = true
+		newSc := scanner.MustNew(newCfg)
+		t.Cleanup(newSc.Close)
+		f.p.cfgPtr.Store(newCfg)
+		f.p.scannerPtr.Store(newSc)
+
+		reg, err := WebSocketEgressRegistry()
+		if err != nil {
+			t.Fatal(err)
+		}
+		f.cfg.PolicyHash = newCfg.CanonicalPolicyHash()
+		f.cfg.Authorize = AuthorizeWebSocketEgressDecision(reg, newCfg, newSc)
+		newRun := f.start(t, "post-reload-required")
+
+		// The pre-reload open socket holds the old config; its next frame must
+		// fail closed without forwarding and without poisoning newRun.
+		if err := wsutil.WriteClientMessage(c, ws.OpText, []byte("after-reload")); err != nil {
+			t.Fatal(err)
+		}
+		frame, err := ws.ReadFrame(c)
+		if err != nil || frame.Header.OpCode != ws.OpClose {
+			t.Fatalf("expected close on stale socket after required reload, got %v, %v", frame.Header, err)
+		}
+		if newRun.Interrupted() {
+			t.Fatal("stale pre-reload socket interrupted healthy post-reload required run")
+		}
+	})
+
+	t.Run("informational_header_and_cross_message_findings_are_signed", func(t *testing.T) {
+		f := newWSEvidenceFixture(t, func(cfg *config.Config) {
+			cfg.Enforce = ptrBool(false)
+			cfg.RequestBodyScanning.Action = config.ActionWarn
+			cfg.DLP.Patterns = append(cfg.DLP.Patterns, config.DLPPattern{
+				Name:     "InfoMarker",
+				Regex:    "INFO_ONLY_MARKER",
+				Severity: config.SeverityLow,
+				Action:   config.ActionWarn,
+			})
+		})
+		run := f.start(t, "info-header")
+		target := &url.URL{Scheme: "wss", Host: "api.vendor.example"}
+		ctx := context.WithValue(t.Context(), wsEgressKey{}, f.p.newWSEgressTracker(t.Context(), f.p.CurrentConfig(), f.p.ScannerPtr().Load(), target))
+		tracker := wsEgressFromContext(ctx)
+		blocked, _, _, _, _, err := f.p.dlpScanWSHeaders(ctx, http.Header{"User-Agent": []string{"INFO_ONLY_MARKER"}}, f.p.ScannerPtr().Load(), f.p.CurrentConfig(), target.String()+"/", audit.LogContext{})
+		if err != nil || blocked {
+			t.Fatalf("unexpected header result blocked=%t err=%v", blocked, err)
+		}
+		tracker.finish(true)
+		f.pair(t, run, SiteWSHeader, egressevidence.FindingObserve, egressevidence.ByteFormOriginal)
+
+		// Cross-message informational warning must also produce a signed decision.
+		run2 := f.start(t, "info-cross")
+		relay := &wsRelay{
+			proxy:        f.p,
+			cfg:          f.p.CurrentConfig(),
+			scanner:      f.p.ScannerPtr().Load(),
+			targetURL:    target.String() + "/",
+			egressTarget: target,
+			egress:       f.p.newWSEgressTracker(t.Context(), f.p.CurrentConfig(), f.p.ScannerPtr().Load(), target),
+		}
+		halt, crossBlocked := relay.decideClientCrossMessageTextViewsSlot(t.Context(), audit.NewNop(), "", []byte("INFO_ONLY_"), []byte("MARKER"), []byte("INFO_ONLY_"), []byte("MARKER"))
+		if halt || crossBlocked {
+			t.Fatalf("unexpected cross-message warn result halt=%t blocked=%t", halt, crossBlocked)
+		}
+		relay.egress.finish(true)
+		f.pair(t, run2, SiteWSMessages, egressevidence.FindingObserve, egressevidence.ByteFormOriginal)
+	})
 }

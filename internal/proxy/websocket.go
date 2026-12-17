@@ -1635,6 +1635,13 @@ scanHeaders:
 					matchedHeaders = append(matchedHeaders, key)
 				}
 			}
+			if len(result.InformationalMatches) > 0 {
+				infoMatches, infoAllows := sc.FilterHeaderDLPMatches(result.InformationalMatches, targetURL, key, scanVal)
+				audienceAllows = append(audienceAllows, infoAllows...)
+				if len(infoMatches) > 0 {
+					wsEgressFromContext(ctx).matches(SiteWSHeader, infoMatches, false)
+				}
+			}
 			if scanIncomplete {
 				// The handshake is refused or canceled either way. Scanning
 				// the remaining headers on a stopped context is work a
@@ -2430,6 +2437,9 @@ func (r *wsRelay) decideClientCrossMessageTextViewsSlot(ctx context.Context, log
 	}
 	if len(crossWarns) > 0 {
 		r.scanner.EmitTextDLPWarnMatches(ctx, crossWarns)
+		warnMatches, warnAllows := r.scanner.FilterTextDLPMatchesForDestination(crossWarns, r.targetURL, "websocket_frame")
+		r.egress.allows(SiteWSMessages, warnAllows)
+		r.egress.matches(SiteWSMessages, warnMatches, false)
 	}
 	crossDLP, audienceAllows := r.scanner.FilterTextDLPMatchesForDestination(crossDLP, r.targetURL, "websocket_frame")
 	r.egress.allows(SiteWSMessages, audienceAllows)
@@ -3589,6 +3599,7 @@ func (r *wsRelay) clientToUpstream(ctx context.Context, cancel context.CancelFun
 			}
 			buf, bodyResult := r.scanClientMessageBodyWithSurface(ctx, msg, surface)
 			if ctx.Err() != nil {
+				r.egress.recordIncompleteInspection()
 				return
 			}
 			wsMergeRedactionReport(&r.redactionLog, bodyResult.RedactionReport)
