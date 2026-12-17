@@ -216,4 +216,41 @@ func TestScanMCPUpstreamAndURLDLPInspectSecretsAndFailClosed(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("long_url_still_dlp_inspected", func(t *testing.T) {
+		cfg := config.Defaults()
+		cfg.DLP.ScanEnv = false
+		cfg.FetchProxy.Monitoring.MaxURLLength = 32
+		sc := MustNew(cfg)
+		t.Cleanup(sc.Close)
+
+		longClean := "http://127.0.0.1:46267/mcp/" + strings.Repeat("a", 40)
+		if res := sc.Scan(t.Context(), longClean); res.Allowed || res.Scanner != ScannerLength {
+			t.Fatalf("Scan(longClean) = allowed:%v scanner:%s, want length block", res.Allowed, res.Scanner)
+		}
+		for _, pair := range []struct {
+			label string
+			res   Result
+		}{
+			{"ScanMCPUpstream", sc.ScanMCPUpstream(t.Context(), longClean)},
+			{"ScanURLDLP", sc.ScanURLDLP(t.Context(), longClean)},
+		} {
+			if !pair.res.Allowed {
+				t.Fatalf("%s(longClean) denied: scanner=%s reason=%s", pair.label, pair.res.Scanner, pair.res.Reason)
+			}
+		}
+
+		longSecret := "http://127.0.0.1:46267/mcp/" + strings.Repeat("a", 40) + "?token=" + fakeToken
+		for _, pair := range []struct {
+			label string
+			res   Result
+		}{
+			{"ScanMCPUpstream", sc.ScanMCPUpstream(t.Context(), longSecret)},
+			{"ScanURLDLP", sc.ScanURLDLP(t.Context(), longSecret)},
+		} {
+			if pair.res.Allowed || (pair.res.Scanner != ScannerCoreDLP && pair.res.Scanner != ScannerDLP) {
+				t.Fatalf("%s(longSecret) = allowed:%v scanner:%s, want DLP block past max_url_length", pair.label, pair.res.Allowed, pair.res.Scanner)
+			}
+		}
+	})
 }

@@ -2622,4 +2622,33 @@ func TestMCPEgressEvidenceLocalPrivateUpstreams(t *testing.T) {
 			})
 		}
 	})
+
+	t.Run("configured_upstream_gate_does_not_debit_rate_limit", func(t *testing.T) {
+		target := "https://mcp.vendor.example/mcp"
+		f := newLocalFixture(t, egressevidence.TransportMCPHTTPListener, target, func(cfg *config.Config) {
+			cfg.Internal = nil
+			cfg.FetchProxy.Monitoring.MaxReqPerMinute = 1
+		})
+		for range 3 {
+			tr := f.opts.beginEgress()
+			opts := f.opts
+			opts.egress = tr
+			gate, err := evaluateMCPUpstreamGateForMethod(t.Context(), target, http.MethodPost, opts)
+			if err != nil || gate.Verdict != config.ActionAllow {
+				t.Fatalf("gate = %+v err = %v, want allow", gate, err)
+			}
+			if !tr.admit(t.Context(), true) {
+				t.Fatal("admit refused on repeated configured upstream checks")
+			}
+			tr.finish(true, true)
+		}
+		if f.run.Interrupted() {
+			t.Fatal("repeated configured upstream checks interrupted required run")
+		}
+		// Agent-chosen Scan must still have its full rate-limit slot available.
+		if res := f.opts.Scanner.Scan(t.Context(), "https://mcp.vendor.example/agent-fetch"); !res.Allowed {
+			t.Fatalf("configured MCP upstream gate debited agent rate limit: scanner=%s reason=%s", res.Scanner, res.Reason)
+		}
+		f.report(t, true, "checked_no_findings", 0)
+	})
 }

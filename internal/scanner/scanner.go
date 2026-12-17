@@ -1767,92 +1767,74 @@ func (s *Scanner) scan(ctx context.Context, rawURL string, options scanOptions, 
 		result.WarnMatches = dlpWarns
 		s.emitDLPWarns(ctx, dlpWarns)
 	}()
-	if options.dlpOnly {
-		if ctx.Err() != nil {
-			decisions.checks[urlContext] = DecisionFired | DecisionBlocked
-			return Result{
-				Allowed: false,
-				Reason:  "request context cancelled",
-				Scanner: ScannerContext,
-				Score:   1.0,
-			}
-		}
-		return Result{Allowed: true, Scanner: ScannerAll, Score: 0.0}
-	}
-	if options.mcpUpstream {
-		ssrfResult := s.checkMCPUpstreamMetadataSSRF(ctx, dest)
+	var ssrfResult Result
+	switch {
+	case options.dlpOnly:
+	case options.mcpUpstream:
+		ssrfResult = s.checkMCPUpstreamMetadataSSRF(ctx, dest)
 		decisions.record(urlSSRF, ssrfResult)
 		if !ssrfResult.Allowed {
 			return ssrfResult
 		}
-		if ctx.Err() != nil {
-			decisions.checks[urlContext] = DecisionFired | DecisionBlocked
-			return Result{
-				Allowed: false,
-				Reason:  "request context cancelled",
-				Scanner: ScannerContext,
-				Score:   1.0,
-			}
+	default:
+		if allowance := s.nativeOAuthAuthorization(ctx, scanURL, now); allowance != nil {
+			ctx = context.WithValue(ctx, oauthAuthorizationAllowanceKey{}, allowance)
 		}
-		return Result{Allowed: true, Scanner: ScannerAll, Score: 0.0}
-	}
-	if allowance := s.nativeOAuthAuthorization(ctx, scanURL, now); allowance != nil {
-		ctx = context.WithValue(ctx, oauthAuthorizationAllowanceKey{}, allowance)
-	}
-	result = s.checkEntropyWithContextAt(ctx, scanURL, now)
-	pathIDScope = result.PathIDScope
-	decisions.record(urlEntropy, result)
-	if !result.Allowed {
-		return result
-	}
+		result = s.checkEntropyWithContextAt(ctx, scanURL, now)
+		pathIDScope = result.PathIDScope
+		decisions.record(urlEntropy, result)
+		if !result.Allowed {
+			return result
+		}
 
-	// Subdomain entropy check - catches base64/hex encoded data in subdomains
-	// (e.g., "aGVsbG8.evil.com" exfiltrating data via DNS queries).
-	result = s.checkSubdomainEntropyWithContext(ctx, hostname)
-	decisions.record(urlSubdomainEntropy, result)
-	if !result.Allowed {
-		return result
-	}
+		// Subdomain entropy check - catches base64/hex encoded data in subdomains
+		// (e.g., "aGVsbG8.evil.com" exfiltrating data via DNS queries).
+		result = s.checkSubdomainEntropyWithContext(ctx, hostname)
+		decisions.record(urlSubdomainEntropy, result)
+		if !result.Allowed {
+			return result
+		}
 
-	// Nested URL destinations in query parameters. Deliberately placed AFTER the
-	// no-I/O content scanners (core DLP, DLP, entropy) and immediately before
-	// DNS-based SSRF on the outer host. An earlier revision ran this before DLP,
-	// which let a request carrying both a credential and several slow nested
-	// hostnames return a nested-resolution timeout before DLP ever ran: the
-	// secret was still refused, but the DLP finding never reached audit and the
-	// timeout is adaptive-neutral, so nothing was recorded. Content findings that
-	// need no network must be established before any check that can time out.
-	result = s.checkNestedURLs(ctx, parsed)
-	decisions.record(urlNested, result)
-	if !result.Allowed {
-		return result
-	}
+		// Nested URL destinations in query parameters. Deliberately placed AFTER the
+		// no-I/O content scanners (core DLP, DLP, entropy) and immediately before
+		// DNS-based SSRF on the outer host. An earlier revision ran this before DLP,
+		// which let a request carrying both a credential and several slow nested
+		// hostnames return a nested-resolution timeout before DLP ever ran: the
+		// secret was still refused, but the DLP finding never reached audit and the
+		// timeout is adaptive-neutral, so nothing was recorded. Content findings that
+		// need no network must be established before any check that can time out.
+		result = s.checkNestedURLs(ctx, parsed)
+		decisions.record(urlNested, result)
+		if !result.Allowed {
+			return result
+		}
 
-	// SSRF protection - DNS resolution happens here, safe after DLP.
-	// When active, core CIDRs are always included via mergedSSRFCIDRs()
-	// so private ranges (10.x, 172.16.x, 192.168.x, loopback, link-local)
-	// cannot be removed from the check set via config alone.
-	ssrfResult := s.checkSSRF(ctx, dest)
-	decisions.record(urlSSRF, ssrfResult)
-	if !ssrfResult.Allowed {
-		return ssrfResult
-	}
+		// SSRF protection - DNS resolution happens here, safe after DLP.
+		// When active, core CIDRs are always included via mergedSSRFCIDRs()
+		// so private ranges (10.x, 172.16.x, 192.168.x, loopback, link-local)
+		// cannot be removed from the check set via config alone.
+		ssrfResult = s.checkSSRF(ctx, dest)
+		decisions.record(urlSSRF, ssrfResult)
+		if !ssrfResult.Allowed {
+			return ssrfResult
+		}
 
-	// Rate limit check (per-domain)
-	result, reservation := s.checkRateLimitWithReservation(hostname, options.recordRate, options.reservation, options.mintReservation)
-	if reservation != nil && minted != nil {
-		*minted = reservation
-	}
-	decisions.record(urlRateLimit, result)
-	if !result.Allowed {
-		return result
-	}
+		// Rate limit check (per-domain)
+		result, reservation := s.checkRateLimitWithReservation(hostname, options.recordRate, options.reservation, options.mintReservation)
+		if reservation != nil && minted != nil {
+			*minted = reservation
+		}
+		decisions.record(urlRateLimit, result)
+		if !result.Allowed {
+			return result
+		}
 
-	// Data budget check (per-domain sliding window)
-	result = s.checkDataBudget(hostname)
-	decisions.record(urlDataBudget, result)
-	if !result.Allowed {
-		return result
+		// Data budget check (per-domain sliding window)
+		result = s.checkDataBudget(hostname)
+		decisions.record(urlDataBudget, result)
+		if !result.Allowed {
+			return result
+		}
 	}
 
 	// Final context check: catch cancellations that arrived during in-memory
