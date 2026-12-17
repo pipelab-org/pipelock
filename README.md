@@ -108,7 +108,7 @@ The full argument for why proof beats promises is in [demonstration over attesta
 
 ## Quick Start
 
-These examples target v3.9.0. For an existing deployment, read the [3.8 upgrade guide](docs/guides/upgrading-to-3.8.md) before changing the binary or configuration.
+These examples target v3.9.0. For an existing deployment, read the [3.9 upgrade guide](docs/guides/upgrading-to-3.9.md) before changing the binary or configuration.
 
 **Prebuilt releases:** Download the archive for your OS and architecture from [GitHub Releases](https://github.com/pipelab-org/pipelock/releases) and [verify release integrity](#verify-release-integrity) before installing. Release binaries include the public keyring needed by [`pipelock update`](docs/cli/update.md) to verify signed release manifests.
 
@@ -666,6 +666,7 @@ Full docs directory: [docs/](docs/)
 
 | Document | What's In It |
 |----------|-------------|
+| [Upgrading to 3.9](docs/guides/upgrading-to-3.9.md) | Removed built-in wording patterns, outbound wording and taint changes, integrity manifests, chart memory and receipt v3 readers |
 | [Upgrading to 3.8](docs/guides/upgrading-to-3.8.md) | Metrics listener, registry migration, exception expiry, effective policy, containment and evidence consumers |
 | [Upgrading to 3.7](docs/guides/upgrading-to-3.7.md) | Earlier receipt completion, containment restart and verifier compatibility changes |
 | [Configuration Reference](docs/configuration.md) | All config fields, defaults, hot-reload behavior, presets |
