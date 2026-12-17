@@ -29,6 +29,7 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/config"
 	contractruntime "github.com/luckyPipewrench/pipelock/internal/contract/runtime"
 	"github.com/luckyPipewrench/pipelock/internal/decide"
+	"github.com/luckyPipewrench/pipelock/internal/egressevidence"
 	"github.com/luckyPipewrench/pipelock/internal/egressobserve"
 	"github.com/luckyPipewrench/pipelock/internal/envelope"
 	"github.com/luckyPipewrench/pipelock/internal/httpstream"
@@ -1010,9 +1011,13 @@ func newInterceptHandler(
 		var numericReliefSets [][]string
 		numericReliefSession := ""
 		numericRelieved := false
+		evidence := ic.Proxy.newHTTPEgress(r.Context(), ic.Config, ic.Scanner, r.URL, egressevidence.TransportIntercept)
+		defer evidence.close()
 		urlCheck := ic.Metrics.BeginEgressCheck()
 		urlResult := ic.Scanner.ScanWithReservation(interceptScanCtx, targetURL, ic.RateReservation)
-		urlCheck.Finish(egressobserve.URL(urlResult))
+		urlCheckStatus := egressobserve.URL(urlResult)
+		urlCheck.Finish(urlCheckStatus)
+		evidence.check(urlCheckStatus)
 		// Count the selected scan once, as soon as the issuer rescan below has
 		// settled it. A streamed response keeps this handler open until the
 		// stream ends, so waiting for return would hide the count meanwhile.
@@ -1175,7 +1180,9 @@ func newInterceptHandler(
 				}
 				rescanCheck := ic.Metrics.BeginEgressCheck()
 				rescanned := ic.Scanner.ScanWithReservation(allowCtx, targetURL, ic.RateReservation)
-				rescanCheck.Finish(egressobserve.URL(rescanned))
+				rescanCheckStatus := egressobserve.URL(rescanned)
+				rescanCheck.Finish(rescanCheckStatus)
+				evidence.check(rescanCheckStatus)
 				if resourceUsed && allowKind == issuerQueryObserved {
 					allowKind = issuerQueryResourcePath
 				}
@@ -1214,6 +1221,9 @@ func newInterceptHandler(
 					}
 				}
 			}
+		}
+		if evidence != nil {
+			evidence.urlResult(httpTarget, urlResult, urlResultBlocks(ic.Config, ic.Scanner, targetURL, urlResult))
 		}
 		recordURLDecisions()
 		// Provenance is judged now, before the response exists, so evidence that
@@ -1421,6 +1431,7 @@ func newInterceptHandler(
 			a2aCheck := mcp.BeginA2AHeaderCheck(ic.Metrics, r.Header)
 			a2aHdrResult := mcp.ScanA2AHeaders(r.Context(), r.Header, ic.Scanner, &ic.Config.A2AScanning)
 			a2aCheck.Finish(a2aHdrResult.EgressObservation())
+			evidence.a2a(httpA2AHeaders, a2aHdrResult, ic.Config)
 			if !a2aHdrResult.Clean {
 				// Infrastructure errors (DNS resolver failures on A2A-Extensions
 				// URIs) block the request but must not taint the finding flag -
@@ -1482,6 +1493,7 @@ func newInterceptHandler(
 		if !ic.Config.RequestBodyScanning.Enabled && isA2A && ic.Config.A2AScanning.Enabled && r.Body != nil && r.Body != http.NoBody {
 			wire, inspected, decoded, err := readForwardBodyForProtocolScan(r.Body, strings.Join(r.Header.Values("Content-Encoding"), ","), ic.Config.RequestBodyScanning.MaxBodyBytes, r.Trailer)
 			if err != nil {
+				evidence.incomplete()
 				reason := "a2a: " + err.Error()
 				ic.Logger.LogBlocked(actx, scannerLabelA2A, reason)
 				ic.Metrics.RecordTLSRequestBlocked(scannerLabelA2A)
@@ -1507,6 +1519,7 @@ func newInterceptHandler(
 			a2aCheck := ic.Metrics.BeginEgressCheck()
 			a2aBodyResult := mcp.ScanA2ARequestBody(r.Context(), inspected, ic.Scanner, &ic.Config.A2AScanning, a2aContentEntropyOptions(r.URL.Hostname(), ic.Config))
 			a2aCheck.Finish(a2aBodyResult.EgressObservation())
+			evidence.a2a(httpA2ABody, a2aBodyResult, ic.Config)
 			if !a2aBodyResult.Clean {
 				if !a2aBodyResult.IsInfrastructureError() {
 					hasFinding = true
@@ -1598,6 +1611,7 @@ func newInterceptHandler(
 					ic.Metrics.RecordDLPDroppedMatch(match.PatternName, "body", reason)
 				},
 				OnCredentialAudienceAllows: func(allows []scanner.CredentialAudienceAllow) error {
+					evidence.audience(httpBodyOriginal, allows)
 					if ic.Proxy != nil {
 						return ic.Proxy.recordCredentialAudienceAllows(ic.Config, actx, allows, TransportConnect, r.Method, targetURL, ic.RequestID, ic.Agent, withReceiptCredentialContext(ic.receiptShard, r.Context()))
 					}
@@ -1619,10 +1633,13 @@ func newInterceptHandler(
 			bodyStart := time.Now()
 			bodyCheck := ic.Metrics.BeginEgressCheck()
 			bodyBytes, result := scanRequestBody(r.Context(), bodyReq)
-			bodyCheck.Finish(egressBodyResult(result))
+			bodyCheckStatus := egressBodyResult(result)
+			bodyCheck.Finish(bodyCheckStatus)
+			evidence.check(bodyCheckStatus)
 			bodyElapsed := time.Since(bodyStart)
 			requestBodyElapsed = &bodyElapsed
 			if clientCanceledIncompleteBody(r.Context(), result) {
+				evidence.body(result, true)
 				logRequestCanceled(ic.Logger, actx, result.Reason)
 				writeClientCanceled(w)
 				return
@@ -1787,6 +1804,7 @@ func newInterceptHandler(
 				// mode. ActionAsk also has no HITL terminal in intercepted
 				// tunnels, so it fails closed here.
 				if promptInjectionHardBlock || dlpHardBlock || isFailClosedBodyResult(result, bodyBytes) || action == config.ActionAsk || (action == config.ActionBlock && ic.Config.EnforceEnabled()) {
+					evidence.body(result, true)
 					if !bodyAdaptiveExempt {
 						sig := session.SignalBlock
 						if !isFailClosedBodyResult(result, bodyBytes) {
@@ -1799,6 +1817,7 @@ func newInterceptHandler(
 								a2aCheck := ic.Metrics.BeginEgressCheck()
 								a2aResult := mcp.ScanA2ARequestBody(r.Context(), inspected, ic.Scanner, &ic.Config.A2AScanning, a2aContentEntropyOptions(r.URL.Hostname(), ic.Config))
 								a2aCheck.Finish(a2aResult.EgressObservation())
+								evidence.a2a(httpA2ABody, a2aResult, ic.Config)
 								a2aAction := a2aResult.Action
 								if a2aAction == "" {
 									a2aAction = ic.Config.A2AScanning.Action
@@ -1836,6 +1855,7 @@ func newInterceptHandler(
 				// a base action that was already "block" would fire here even
 				// without any escalation, which is not the intent.
 				if action == config.ActionBlock && action != originalBodyAction && !ic.Config.EnforceEnabled() {
+					evidence.body(result, true)
 					if !bodyAdaptiveExempt {
 						interceptRecordFinding(ic, auditUpgradedWordingBodySignal(auditUpgradedBody{
 							Ctx: r.Context(), Config: ic.Config, Scanner: ic.Scanner, Result: result,
@@ -1873,6 +1893,7 @@ func newInterceptHandler(
 				ic.Logger.LogAnomaly(actx, scannerLabel, reason, 0.8)
 			}
 
+			evidence.body(result, false)
 			// A2A request body scanning: field-aware classification of JSON
 			// leaves. Runs after generic DLP so both scanners see the body.
 			// (Cross-agent contamination for this emit was already observed
@@ -1881,6 +1902,7 @@ func newInterceptHandler(
 				a2aCheck := ic.Metrics.BeginEgressCheck()
 				a2aBodyResult := mcp.ScanA2ARequestBody(r.Context(), inspected, ic.Scanner, &ic.Config.A2AScanning, a2aContentEntropyOptions(r.URL.Hostname(), ic.Config))
 				a2aCheck.Finish(a2aBodyResult.EgressObservation())
+				evidence.a2a(httpA2ABody, a2aBodyResult, ic.Config)
 				if !a2aBodyResult.Clean {
 					// Consistency with URL-scan path: infrastructure errors are
 					// score-neutral and must not set the finding flag.
@@ -1960,6 +1982,7 @@ func newInterceptHandler(
 					sessionKeyFor(ic.Config, ic.Agent, ic.ClientIP, ic.ActorAuth), r.URL, time.Now())
 				// Under require_receipts every allow must be durably recorded
 				// before forwarding; nothing has been written to w yet.
+				evidence.issuer(allowances)
 				issuerAllowErr := ic.recordIssuerCookieAllows(actx, r, targetURL, allowances)
 				if issuerAllowErr != nil {
 					if refuseReceiptCapacity(w, issuerAllowErr) {
@@ -1981,6 +2004,7 @@ func newInterceptHandler(
 				}
 				ic.Metrics.RecordDLPDroppedMatch(match.PatternName, "header", reason)
 			}, func(allows []scanner.CredentialAudienceAllow) error {
+				evidence.audience(httpHeaders, allows)
 				if ic.Proxy != nil {
 					return ic.Proxy.recordCredentialAudienceAllows(ic.Config, actx, allows, TransportConnect, r.Method, targetURL, ic.RequestID, ic.Agent, withReceiptCredentialContext(ic.receiptShard, r.Context()))
 				}
@@ -1992,7 +2016,9 @@ func newInterceptHandler(
 				}
 				return nil
 			})
-			headerCheck.Finish(headerObservation.header(headerResult))
+			headerCheckStatus := headerObservation.header(headerResult)
+			headerCheck.Finish(headerCheckStatus)
+			evidence.check(headerCheckStatus)
 			if headerResult != nil && headerResult.ScanError != "" && !bodyResultHasFinding(*headerResult) && refuseTextDLPScanErrorForContext(r.Context(), w, ic.Logger, actx, ic.RequestID, scanner.ErrTextDLPIncomplete) {
 				return
 			}
@@ -2064,7 +2090,9 @@ func newInterceptHandler(
 				}
 				reason := headerResult.withAudienceExplanation(receiptPattern)
 				// ActionAsk: no HITL terminal in intercepted tunnels, fail closed.
-				if headerResult.ScanError != "" || headerHardBlock || action == config.ActionAsk || (action == config.ActionBlock && (ic.Config.EnforceEnabled() || escalatedBlock)) {
+				headerBlocked := headerResult.ScanError != "" || headerHardBlock || action == config.ActionAsk || (action == config.ActionBlock && (ic.Config.EnforceEnabled() || escalatedBlock))
+				evidence.matches(httpHeaders, headerResult.DLPMatches, headerBlocked, egressevidence.ByteFormOriginal)
+				if headerBlocked {
 					interceptRecordFinding(ic, decide.UpgradedWarningSignal(originalAction, session.SignalBlock), scanner.ScannerDLP, receiptPattern)
 					ic.Logger.LogBlockedDetail(actx, "header_dlp", reason, audit.BlockDetail{
 						Header: headerResult.HeaderName, Patterns: dlpMatchNames(headerResult.DLPMatches),
@@ -2130,6 +2158,7 @@ func newInterceptHandler(
 			// to resolve and should retain the disabled behavior.
 			staleCEE := ceeEffectiveConfig(ic.Config.CrossRequestDetection, ic.Config.EnforceEnabled())
 			if !admission.Resolved && staleCEE.Enabled {
+				evidence.incomplete()
 				writeBlockedError(w,
 					blockInfoFor(blockreason.CrossRequestDeny, "cross_request").WithRequestID(ic.RequestID),
 					"blocked: live cross-request policy unavailable", http.StatusForbidden)
@@ -2158,6 +2187,7 @@ func newInterceptHandler(
 
 		if admission.Active {
 			ceeRes := admission.Result
+			evidence.session(admission, outboundPayloads.partitionReason)
 
 			// Capture observer: record intercept CEE verdict for policy replay.
 			if ic.Proxy != nil {
@@ -2470,6 +2500,9 @@ func newInterceptHandler(
 			receiptLayer = "dlp_header"
 			receiptPattern = interceptHeaderWarningPattern
 		}
+		if evidence.refuse(w, ic.RequestID) {
+			return
+		}
 		allowReceipt := withInterceptRedaction(receipt.EmitOpts{
 			ActionID:  actionID,
 			Verdict:   receiptVerdict,
@@ -2604,6 +2637,9 @@ func newInterceptHandler(
 		}
 		if ic.taint.Result.Reason == session.TaintTrustOverrideAfterHostile {
 			ic.Logger.LogTaintDecision(actx, ic.taint.auditDecision())
+		}
+		if evidence != nil {
+			interceptUpstream = httpEgressTransport{interceptUpstream, evidence}
 		}
 		resp, err := interceptUpstream.RoundTrip(r.WithContext(httptrace.WithClientTrace(r.Context(), &httptrace.ClientTrace{
 			GotConn: func(httptrace.GotConnInfo) {

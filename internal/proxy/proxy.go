@@ -39,11 +39,13 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/certgen"
 	"github.com/luckyPipewrench/pipelock/internal/cliutil"
 	"github.com/luckyPipewrench/pipelock/internal/config"
+	"github.com/luckyPipewrench/pipelock/internal/contract/egresswriter"
 	"github.com/luckyPipewrench/pipelock/internal/contract/proxydecision"
 	contractruntime "github.com/luckyPipewrench/pipelock/internal/contract/runtime"
 	"github.com/luckyPipewrench/pipelock/internal/decide"
 	"github.com/luckyPipewrench/pipelock/internal/dialfallback"
 	"github.com/luckyPipewrench/pipelock/internal/edition"
+	"github.com/luckyPipewrench/pipelock/internal/egressevidence"
 	"github.com/luckyPipewrench/pipelock/internal/egressobserve"
 	"github.com/luckyPipewrench/pipelock/internal/envelope"
 	"github.com/luckyPipewrench/pipelock/internal/health"
@@ -648,6 +650,9 @@ type contextDialer interface {
 
 // Proxy is the Pipelock fetch proxy server.
 type Proxy struct {
+	httpEgressRun    *atomic.Pointer[egresswriter.Run]
+	httpEgressRotate func(*egresswriter.Run) (*egresswriter.Run, func(), error)
+
 	receiptEffects       proxyReceiptEffects
 	cfgPtr               atomic.Pointer[config.Config]
 	issuerCookieRuntime  atomic.Pointer[issuerCookieRuntime]
@@ -1106,6 +1111,10 @@ func New(cfg *config.Config, logger *audit.Logger, sc *scanner.Scanner, m *metri
 			}
 			originalURL := via[0].URL.String()
 			redirectURL := req.URL.String()
+			evidence, _ := req.Context().Value(httpEgressKeyForFetch{}).(*httpEgressTracker)
+			if evidence != nil {
+				evidence.upstream = req.URL
+			}
 			defer func() {
 				if blockedErr, ok := blockedRequestErrorFrom(retErr); ok && blockedErr.target == "" {
 					blockedErr.target = redirectURL
@@ -1178,7 +1187,9 @@ func New(cfg *config.Config, logger *audit.Logger, sc *scanner.Scanner, m *metri
 			} else {
 				result = currentScanner.Scan(redirectScanCtx, redirectURL)
 			}
-			urlCheck.Finish(egressobserve.URL(result))
+			urlCheckStatus := egressobserve.URL(result)
+			urlCheck.Finish(urlCheckStatus)
+			evidence.check(urlCheckStatus)
 			// Fetch follows its own redirects, so the response that produced this
 			// hop is first-hand proof of what the source issued. A delegated
 			// source route lets that exact Location past the entropy heuristic
@@ -1188,11 +1199,16 @@ func New(cfg *config.Config, logger *audit.Logger, sc *scanner.Scanner, m *metri
 				if allowCtx, used, ok := p.fetchIssuedRedirectContext(redirectScanCtx, currentCfg, req); ok {
 					rescanCheck := p.metrics.BeginEgressCheck()
 					rescanned := currentScanner.Scan(allowCtx, redirectURL)
-					rescanCheck.Finish(egressobserve.URL(rescanned))
+					rescanCheckStatus := egressobserve.URL(rescanned)
+					rescanCheck.Finish(rescanCheckStatus)
+					evidence.check(rescanCheckStatus)
 					if used.Load() {
 						result, issuedRelief = rescanned, true
 					}
 				}
+			}
+			if evidence != nil {
+				evidence.urlResult(httpRedirectURL, result, urlResultBlocks(currentCfg, currentScanner, redirectURL, result))
 			}
 			p.metrics.RecordURLDecisions(redirectTransport, result.Decisions)
 			redirectAuditCtx := newHTTPAuditContext(req.Context(), logger, httpAuditEvent{Method: req.Method, TargetURL: redirectURL, ClientIP: clientIP, RequestID: requestID, Agent: agentName})
@@ -1242,11 +1258,22 @@ func New(cfg *config.Config, logger *audit.Logger, sc *scanner.Scanner, m *metri
 			if currentCfg.RequestBodyScanning.Enabled && currentCfg.RequestBodyScanning.ScanHeaders {
 				var headerObservation httpEgressObservation
 				headerCheck := p.metrics.BeginEgressCheck()
-				headerResult := scanRequestHeadersForTarget(context.WithValue(headerObservation.withContext(req.Context()), headerDLPMethodKey{}, req.Method), req.Header, currentCfg, currentScanner, redirectURL)
-				headerCheck.Finish(headerObservation.header(headerResult))
+				var onAllow func([]scanner.CredentialAudienceAllow) error
+				if evidence != nil {
+					onAllow = func(allows []scanner.CredentialAudienceAllow) error {
+						evidence.audience(httpRedirectHeaders, allows)
+						return nil
+					}
+				}
+				headerResult := scanRequestHeadersForTargetWithAudience(context.WithValue(headerObservation.withContext(req.Context()), headerDLPMethodKey{}, req.Method), req.Header, currentCfg, currentScanner, redirectURL, nil, onAllow)
+				headerCheckStatus := headerObservation.header(headerResult)
+				headerCheck.Finish(headerCheckStatus)
+				evidence.check(headerCheckStatus)
 				if headerResult != nil {
 					action, hardBlock := headerDLPDecision(headerResult, currentCfg)
-					if hardBlock || (action == config.ActionBlock && currentCfg.EnforceEnabled()) {
+					blocked := hardBlock || (action == config.ActionBlock && currentCfg.EnforceEnabled())
+					evidence.matches(httpRedirectHeaders, headerResult.DLPMatches, blocked, egressevidence.ByteFormOriginal)
+					if blocked {
 						redirectReason := headerResult.withAudienceExplanation("redirect headers are not allowed at destination")
 						logger.LogBlocked(redirectAuditCtx, "header_dlp", redirectReason)
 						blockedErr := newRedirectBlockedRequest("header_dlp", redirectReason)
@@ -1402,6 +1429,9 @@ func New(cfg *config.Config, logger *audit.Logger, sc *scanner.Scanner, m *metri
 					safeClose(req.Body, "unissued redirect body", p.logger)
 				}
 				return http.ErrUseLastResponse
+			}
+			if evidence != nil && evidence.failed {
+				return newReceiptEmissionBlockedRequest(egresswriter.ErrWriterUnavailable)
 			}
 			// Mediation envelope refresh: on every allowed redirect,
 			// rebuild the envelope on req so ph, hop, and @target-uri
@@ -5937,9 +5967,16 @@ func (p *Proxy) handleFetch(w http.ResponseWriter, r *http.Request) {
 	})
 	scanCtx = scanner.WithOAuthAuthorizationMethod(scanCtx, http.MethodGet)
 	r = r.WithContext(scanCtx)
+	evidence := p.newHTTPEgress(r.Context(), cfg, sc, parsed, egressevidence.TransportFetch)
+	defer evidence.close()
 	urlCheck := p.metrics.BeginEgressCheck()
 	result := sc.Scan(scanCtx, targetURL)
-	urlCheck.Finish(egressobserve.URL(result))
+	urlCheckStatus := egressobserve.URL(result)
+	urlCheck.Finish(urlCheckStatus)
+	evidence.check(urlCheckStatus)
+	if evidence != nil {
+		evidence.urlResult(httpTarget, result, urlResultBlocks(cfg, sc, targetURL, result))
+	}
 	p.metrics.RecordURLDecisions(TransportFetch, result.Decisions)
 	if err := p.recordCredentialAudienceAllows(cfg, actx, result.CredentialAudienceAllows, TransportFetch, http.MethodGet, targetURL, requestID, agent, withReceiptCredentialContext(selectedReceiptShard, r.Context())); err != nil {
 		if refuseReceiptCapacity(w, err) {
@@ -6264,7 +6301,7 @@ func (p *Proxy) handleFetch(w http.ResponseWriter, r *http.Request) {
 	// Request header DLP scanning (fetch is GET-only, no body to scan).
 	// hadFinding is true even in audit/warn mode so RecordClean is not applied
 	// when a header DLP match was detected.
-	headerBlocked, headerHadFinding, headerReason, headerReceiptErr := p.evalHeaderDLP(r.Context(), headerDLPParams{
+	headerBlocked, headerHadFinding, headerReason, headerReceiptErr := p.evalHTTPHeaderDLP(evidence, r.Context(), headerDLPParams{
 		headers: r.Header, cfg: cfg, sc: sc, logger: log, actx: actx,
 		hostname: parsed.Hostname(), target: displayURL, metricAgent: agentLabel, start: start,
 	})
@@ -6487,6 +6524,7 @@ func (p *Proxy) handleFetch(w http.ResponseWriter, r *http.Request) {
 	})
 	if admission.Active {
 		ceeRes := admission.Result
+		evidence.session(admission, "")
 		sessionKey := ceeSessionKey(cfg, agent, clientIP, id.Auth)
 
 		// Capture observer: record CEE verdict for policy replay.
@@ -6841,6 +6879,12 @@ func (p *Proxy) handleFetch(w http.ResponseWriter, r *http.Request) {
 	// CONNECT / WebSocket / MCP). Every field here is request-side, so the
 	// pre-egress receipt is identical to the terminal one below; the terminal
 	// emit is skipped when require_receipts is on to avoid a duplicate.
+	if evidence != nil && evidence.failed {
+		log.LogBlocked(actx, blockLayerReceiptEmission, receiptEmissionBlockReason)
+		p.metrics.RecordBlocked(parsed.Hostname(), blockLayerReceiptEmission, time.Since(start), agentLabel)
+		writeBlockedJSON(w, blockInfoFor(blockreason.ReceiptEmissionFailed, blockLayerReceiptEmission).WithRequestID(requestID), http.StatusForbidden, FetchResponse{URL: displayURL, Agent: agent, Blocked: true, BlockReason: receiptEmissionBlockReason})
+		return
+	}
 	fetchAllowReceipt := withReceiptShard(receipt.EmitOpts{
 		ActionID:            actionID,
 		Verdict:             fetchReceiptVerdict,
@@ -6926,7 +6970,7 @@ func (p *Proxy) handleFetch(w http.ResponseWriter, r *http.Request) {
 	responseencoding.RequestIdentity(req.Header)
 	fetchAttempted = true
 	req, fetchReceipt := p.startFetchReceiptEffects(req, cfg, fetchAllowReceipt)
-	resp, err := p.client.Do(req) //nolint:gosec // G704: URL validated by scanner pipeline before reaching here
+	resp, err := evidence.do(p.client, req)
 	deliveredFrom := fetchAllowReceipt
 	if fetchReceipt != nil {
 		deliveredFrom = fetchReceipt.opts
