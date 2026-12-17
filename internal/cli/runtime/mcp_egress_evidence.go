@@ -50,7 +50,7 @@ type mcpEgressEvidenceManager struct {
 	inFlightRotate  *mcpRotateInFlight
 }
 
-func validateMCPMetricsListen(metricsListen, listenAddr string, hasListen bool) error {
+func validateMCPMetricsListen(metricsListen, listenAddr string, hasListen bool, killSwitchAPIListen string) error {
 	addr := strings.TrimSpace(metricsListen)
 	if addr == "" {
 		return nil
@@ -60,14 +60,21 @@ func validateMCPMetricsListen(metricsListen, listenAddr string, hasListen bool) 
 		return fmt.Errorf("invalid metrics_listen %q: %w", addr, err)
 	}
 	port, err := strconv.Atoi(portStr)
-	if err != nil || port < 0 || port > 65535 {
-		return fmt.Errorf("invalid metrics_listen port %q", portStr)
+	if err != nil || port < 1 || port > 65535 {
+		return fmt.Errorf("invalid metrics_listen port %q: port must be between 1 and 65535", portStr)
 	}
-	if hasListen && port > 0 {
+	if hasListen {
 		if lHost, lPortStr, lErr := net.SplitHostPort(strings.TrimSpace(listenAddr)); lErr == nil {
 			if lPort, pErr := strconv.Atoi(lPortStr); pErr == nil && lPort == port &&
 				(host == lHost || host == "" || lHost == "" || host == "0.0.0.0" || lHost == "0.0.0.0" || host == "::" || lHost == "::") {
 				return fmt.Errorf("metrics_listen %q conflicts with MCP --listen %q", addr, listenAddr)
+			}
+		}
+	}
+	if ksAddr := strings.TrimSpace(killSwitchAPIListen); ksAddr != "" {
+		if _, ksPortStr, ksErr := net.SplitHostPort(ksAddr); ksErr == nil {
+			if ksPort, pErr := strconv.Atoi(ksPortStr); pErr == nil && ksPort == port {
+				return fmt.Errorf("metrics_listen port %d collides with kill_switch.api_listen port %d", port, ksPort)
 			}
 		}
 	}

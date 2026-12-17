@@ -698,11 +698,11 @@ func RunHTTPProxy(
 						localReply := safeClientOut
 						var wrote func() bool
 						var roundTripConfirmed bool
+						messageOpts.ObserveRoundTrip = func(err error) { roundTripConfirmed = err == nil }
 						if v3Hold {
 							var admitErr error
 							exchange, admitErr = heldOpts.admitV3HeldSend(releaseCtx, v3HeldEvidence, v3Release)
 							releaseCtx, wrote = observeMCPHTTPWrite(releaseCtx)
-							messageOpts.ObserveRoundTrip = func(err error) { roundTripConfirmed = err == nil }
 							releaseErr := errors.Join(admitErr, releaseCtx.Err(), v3Release.ApprovalContext.Err())
 							if releaseErr == nil {
 								releaseErr = heldOpts.commitV3HeldSend(releaseCtx, exchange, v3Release, &readyToCorrelate)
@@ -730,7 +730,7 @@ func RunHTTPProxy(
 						releaseCtx, evidenceWritten := heldEgress.httpContext(releaseCtx)
 						respReader, sendErr := httpClient.SendMessageWithOptions(releaseCtx, deferredReq.ForwardMessage, messageOpts)
 						if evidenceWritten != nil {
-							heldEgress.finish(true, evidenceWritten())
+							heldEgress.finish(true, roundTripConfirmed && evidenceWritten())
 						}
 						if v3Hold {
 							heldOpts.confirmV3HeldSend(releaseCtx, safeLogW, exchange, roundTripConfirmed && wrote())
@@ -1009,9 +1009,9 @@ func RunHTTPProxy(
 		messageOpts := transport.HTTPMessageOptions{Headers: requestHeaders}
 		var roundTripConfirmed bool
 		var wroteOneWay func() bool
+		messageOpts.ObserveRoundTrip = func(err error) { roundTripConfirmed = err == nil }
 		if effect != nil && !awaitReply {
 			sendCtx, wroteOneWay = observeMCPHTTPWrite(ctx)
-			messageOpts.ObserveRoundTrip = func(err error) { roundTripConfirmed = err == nil }
 		}
 		var taskRefusal string
 		var trackingErr error
@@ -1047,7 +1047,7 @@ func RunHTTPProxy(
 			sendCtx, evidenceWritten := fwdOpts.egress.httpContext(sendCtx)
 			reader, sendErr := httpClient.SendMessageWithOptions(sendCtx, decision.ForwardMessage, messageOpts)
 			if evidenceWritten != nil {
-				fwdOpts.egress.finish(true, sendErr == nil && evidenceWritten())
+				fwdOpts.egress.finish(true, roundTripConfirmed && evidenceWritten())
 			}
 			return reader, sendErr
 		}()

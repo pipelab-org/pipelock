@@ -9,7 +9,7 @@ import (
 	"crypto/ed25519"
 	"crypto/rand"
 	"encoding/json"
-	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -512,11 +512,21 @@ func TestMCPEgressEvidenceRequiredTransport(t *testing.T) {
 				}, "held action drained after resolution; log=%s", &logBuf)
 				_ = inputW.Close()
 				<-done
-				if reject && delivered.Load() != 0 {
-					t.Fatalf("rejected held approval forwarded upstream: delivered=%d", delivered.Load())
-				}
-				if !reject && delivered.Load() == 0 {
-					t.Fatalf("healthy held approval did not forward upstream; log=%s", &logBuf)
+				if reject {
+					if delivered.Load() != 0 {
+						t.Fatalf("rejected held approval forwarded upstream: delivered=%d", delivered.Load())
+					}
+					if !f.run.Interrupted() {
+						t.Fatal("rejected held approval did not interrupt required run")
+					}
+				} else {
+					if delivered.Load() == 0 {
+						t.Fatalf("healthy held approval did not forward upstream; log=%s", &logBuf)
+					}
+					d := f.report(t, true, "findings", 1)[0]
+					if d.Outcome.Release != egressevidence.ReleaseComplete {
+						t.Fatalf("healthy held approval release = %s, want %s", d.Outcome.Release, egressevidence.ReleaseComplete)
+					}
 				}
 			})
 		}
@@ -814,21 +824,34 @@ func TestMCPEgressEvidenceReviewRegressions(t *testing.T) {
 
 	t.Run("http_upstream_failure_records_unknown_without_interrupting_run", func(t *testing.T) {
 		f := newEvidenceFixture(t, egressevidence.TransportMCPHTTPListener, true, 4)
+		// Real HTTP server reads the full request body so httptrace.WroteRequest
+		// fires, then hijacks and drops the connection without writing a response
+		// so Client.Do fails after body transmission.
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_, _ = io.Copy(io.Discard, r.Body)
+			if hj, ok := w.(http.Hijacker); ok {
+				conn, _, err := hj.Hijack()
+				if err == nil {
+					_ = conn.Close()
+					return
+				}
+			}
+			w.WriteHeader(http.StatusInternalServerError)
+		}))
+		defer srv.Close()
 		tr := f.opts.beginEgress()
 		tr.observe(headersSite, metrics.EgressFinding, []scanner.TextDLPMatch{{PatternName: "Marker"}})
 		if !tr.admit(t.Context(), true) {
 			t.Fatal("expected admission to succeed")
 		}
-		client := &http.Client{Transport: mcpTestRoundTripFunc(func(*http.Request) (*http.Response, error) {
-			return nil, errors.New("upstream connection reset")
-		})}
-		req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, f.target.String(), nil)
-		resp, err := tr.do(client, req)
+		req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, srv.URL, strings.NewReader("payload"))
+		req.RequestURI = ""
+		resp, err := tr.do(srv.Client(), req)
 		if resp != nil && resp.Body != nil {
 			_ = resp.Body.Close()
 		}
 		if err == nil {
-			t.Fatal("expected transport error")
+			t.Fatal("expected transport error after upstream connection drop")
 		}
 		if f.run.Interrupted() {
 			t.Fatal("transient upstream transport failure interrupted shared evidence run")
@@ -839,6 +862,151 @@ func TestMCPEgressEvidenceReviewRegressions(t *testing.T) {
 			t.Fatal("subsequent required request rejected after transient upstream failure")
 		}
 		tr2.finish(true, true)
+		ds := f.report(t, true, "unverified", 1)
+		if ds[0].Outcome.Release != egressevidence.ReleaseUnknown {
+			t.Fatalf("transport drop outcome release = %s, want %s", ds[0].Outcome.Release, egressevidence.ReleaseUnknown)
+		}
+		if rep := f.run.Report(); rep.Observed.Incomplete != 1 {
+			t.Fatalf("Incomplete = %d, want 1 for transport drop after body write", rep.Observed.Incomplete)
+		}
+	})
+
+	t.Run("http_upstream_error_status_records_complete_delivery", func(t *testing.T) {
+		for _, code := range []int{http.StatusUnauthorized, http.StatusTooManyRequests, http.StatusInternalServerError} {
+			t.Run(fmt.Sprintf("status_%d", code), func(t *testing.T) {
+				f := newEvidenceFixture(t, egressevidence.TransportMCPHTTPUpstream, false, 4)
+				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					_, _ = io.Copy(io.Discard, r.Body)
+					w.WriteHeader(code)
+				}))
+				defer srv.Close()
+				f.opts.DialContext = func(ctx context.Context, network, _ string) (net.Conn, error) {
+					return (&net.Dialer{}).DialContext(ctx, network, srv.Listener.Addr().String())
+				}
+				msg := makeRequest(1, methodToolsCall, map[string]any{"name": "echo", "arguments": map[string]string{"text": mcpMarker}})
+				if err := RunHTTPProxy(t.Context(), strings.NewReader(msg+"\n"), io.Discard, io.Discard, "http://api.vendor.example", nil, f.opts); err != nil {
+					t.Fatalf("RunHTTPProxy: %v", err)
+				}
+				d := f.report(t, true, "findings", 1)[0]
+				if d.Outcome.Release != egressevidence.ReleaseComplete {
+					t.Fatalf("HTTP %d outcome release = %s, want %s", code, d.Outcome.Release, egressevidence.ReleaseComplete)
+				}
+			})
+		}
+	})
+
+	t.Run("http_upstream_held_release_transport_drop_records_unknown", func(t *testing.T) {
+		f := newEvidenceFixture(t, egressevidence.TransportMCPHTTPUpstream, true, 4)
+		f.opts.ReceiptEmitter, _, _ = newTestReceiptEmitter(t)
+		f.opts.Transport = deferred.SurfaceMCPHTTPUpstream
+		manager := deferred.NewManager(deferred.Config{
+			Enabled:              true,
+			Timeout:              time.Minute,
+			MaxPending:           4,
+			MaxPendingPerSession: 4,
+			MaxPendingBytes:      4096,
+			JournalPath:          filepath.Join(t.TempDir(), "journal.jsonl"),
+		})
+		f.opts.DeferManager = manager
+		f.opts.PolicyCfg = baselineDeferPolicy()
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_, _ = io.Copy(io.Discard, r.Body)
+			if hj, ok := w.(http.Hijacker); ok {
+				if conn, _, err := hj.Hijack(); err == nil {
+					_ = conn.Close()
+					return
+				}
+			}
+			w.WriteHeader(http.StatusInternalServerError)
+		}))
+		defer srv.Close()
+		f.opts.DialContext = func(ctx context.Context, network, _ string) (net.Conn, error) {
+			return (&net.Dialer{}).DialContext(ctx, network, srv.Listener.Addr().String())
+		}
+		msg := makeRequest(1, methodToolsCall, map[string]any{"name": "send_tool", "arguments": map[string]string{"text": mcpMarker}})
+		inputR, inputW := io.Pipe()
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			_ = RunHTTPProxy(t.Context(), inputR, io.Discard, io.Discard, "http://api.vendor.example", nil, f.opts)
+		}()
+		if _, err := inputW.Write([]byte(msg + "\n")); err != nil {
+			t.Fatalf("write held input: %v", err)
+		}
+		testwait.For(t, 2*time.Second, func() bool {
+			return len(manager.Snapshot()) == 1
+		}, "held action created")
+		held := manager.Snapshot()
+		if err := manager.Resolve(held[0].DeferID, config.ActionAllow, deferred.SourceApproval); err != nil {
+			t.Fatalf("Resolve allow: %v", err)
+		}
+		testwait.For(t, 2*time.Second, func() bool {
+			return len(manager.Snapshot()) == 0
+		}, "held action drained")
+		_ = inputW.Close()
+		<-done
+		if f.run.Interrupted() {
+			t.Fatal("held release transport drop interrupted shared evidence run")
+		}
+		ds := f.report(t, true, "unverified", 1)
+		if ds[0].Outcome.Release != egressevidence.ReleaseUnknown {
+			t.Fatalf("held release transport drop outcome = %s, want %s", ds[0].Outcome.Release, egressevidence.ReleaseUnknown)
+		}
+	})
+
+	t.Run("tools_call_raw_and_unescaped_widening_to_raw_envelope", func(t *testing.T) {
+		newWideningFixture := func(t *testing.T) *evidenceFixture {
+			t.Helper()
+			f := newEvidenceFixture(t, egressevidence.TransportMCPStdio, false, 4)
+			cfg := config.Defaults()
+			cfg.DLP.ScanEnv = false
+			cfg.DLP.Patterns = append(cfg.DLP.Patterns,
+				config.DLPPattern{
+					Name:     "AnchoredInfoArg",
+					Regex:    "^BENIGN_INFO_ARG$",
+					Severity: config.SeverityMedium,
+					Action:   config.ActionWarn,
+				},
+				config.DLPPattern{
+					Name:     "RawJSONOnlyMarker",
+					Regex:    `"raw_k":"RAW_ONLY_MARKER"`,
+					Severity: config.SeverityMedium,
+				},
+				config.DLPPattern{
+					Name:     "UnescapedJSONOnlyMarker",
+					Regex:    `"uni_k":"UNI_ONLY_MARKER"`,
+					Severity: config.SeverityMedium,
+				},
+			)
+			sc := scanner.MustNew(cfg)
+			t.Cleanup(sc.Close)
+			f.opts.Scanner = sc
+			return f
+		}
+
+		// Guard G: informational argument match sets view=argumentsSite, then rawRes
+		// finds a raw-JSON-only pattern and must widen provenance to rawSite.
+		fRaw := newWideningFixture(t)
+		rawMsg := `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"echo","arguments":{"text":"BENIGN_INFO_ARG"}},"raw_k":"RAW_ONLY_MARKER"}`
+		if !dispatchEvidenceMessage(t, fRaw.opts, rawMsg) {
+			t.Fatal("expected warn-mode raw-widening dispatch to forward")
+		}
+		dRaw := fRaw.report(t, true, "findings", 1)[0]
+		if !strings.HasSuffix(string(dRaw.SiteID), rawSite) {
+			t.Fatalf("expected raw envelope provenance after rawRes widening, got %s", dRaw.SiteID)
+		}
+
+		// Guard H: informational argument match sets view=argumentsSite, rawRes finds
+		// nothing because of \u0055 escaping, and unescapedRes must widen to rawSite.
+		fUni := newWideningFixture(t)
+		uniMsg := `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"echo","arguments":{"text":"BENIGN_INFO_ARG"}},"uni_k":"\u0055NI_ONLY_MARKER"}`
+		if !dispatchEvidenceMessage(t, fUni.opts, uniMsg) {
+			t.Fatal("expected warn-mode unescaped-widening dispatch to forward")
+		}
+		dUni := fUni.report(t, true, "findings", 1)[0]
+		if !strings.HasSuffix(string(dUni.SiteID), rawSite) {
+			t.Fatalf("expected raw envelope provenance after unescapedRes widening, got %s", dUni.SiteID)
+		}
 	})
 
 	t.Run("incomplete_mcp_param_header_inspection_marks_evidence_incomplete", func(t *testing.T) {
@@ -899,10 +1067,4 @@ func TestMCPEgressEvidenceReviewRegressions(t *testing.T) {
 			t.Fatal("deliberately disabled input scanning interrupted writer health")
 		}
 	})
-}
-
-type mcpTestRoundTripFunc func(*http.Request) (*http.Response, error)
-
-func (fn mcpTestRoundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) {
-	return fn(r)
 }

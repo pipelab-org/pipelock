@@ -1024,7 +1024,7 @@ Key-free evidence capture:
 				return err
 			}
 			if cmd.Flags().Changed("metrics-listen") {
-				if err := validateMCPMetricsListen(metricsListen, listenAddr, hasListen); err != nil {
+				if err := validateMCPMetricsListen(metricsListen, listenAddr, hasListen, cfg.KillSwitch.APIListen); err != nil {
 					return fmt.Errorf("validate --metrics-listen: %w", err)
 				}
 				cfg.MetricsListen = metricsListen

@@ -388,11 +388,17 @@ func TestMCPEgressEvidenceMetricsListen(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "invalid metrics_listen") {
 		t.Fatalf("expected configuration validation before launch, got %v", err)
 	}
-	if err := validateMCPMetricsListen("127.0.0.1:8888", "", false); err != nil {
+	if err := validateMCPMetricsListen("127.0.0.1:8888", "", false, ""); err != nil {
 		t.Fatalf("inactive fetch_proxy port 8888 should not block stdio metrics_listen: %v", err)
 	}
-	if err := validateMCPMetricsListen("127.0.0.1:9090", "127.0.0.1:9090", true); err == nil {
+	if err := validateMCPMetricsListen("127.0.0.1:0", "", false, ""); err == nil {
+		t.Fatal("expected ephemeral :0 metrics_listen to be rejected")
+	}
+	if err := validateMCPMetricsListen("127.0.0.1:9090", "127.0.0.1:9090", true, ""); err == nil {
 		t.Fatal("expected active --listen conflict to be rejected")
+	}
+	if err := validateMCPMetricsListen("127.0.0.1:9191", "", false, "127.0.0.1:9191"); err == nil {
+		t.Fatal("expected kill_switch.api_listen port collision to be rejected")
 	}
 }
 
