@@ -1013,6 +1013,28 @@ func TestWebSocketEgressEvidenceReviewRegressions(t *testing.T) {
 		}
 		staleTracker.close()
 
+		// End-to-end handleWebSocket handshake wiring: server run is keyed to
+		// serverCfg (enforce:true) while edition resolves an agent config with
+		// enforce:false (distinct canonical hash). A real upgrade + frame must
+		// succeed instead of returning 503.
+		fHandshake := newWSEvidenceFixture(t, func(cfg *config.Config) {
+			cfg.Enforce = ptrBool(false)
+			cfg.FlightRecorder.RequireReceipts = true
+		})
+		serverCfg := fHandshake.p.CurrentConfig().Clone()
+		serverCfg.Enforce = ptrBool(true)
+		if serverCfg.CanonicalPolicyHash() == fHandshake.p.CurrentConfig().CanonicalPolicyHash() {
+			t.Fatal("precondition: serverCfg and resolved agent cfg must have distinct policy hashes")
+		}
+		fHandshake.p.cfgPtr.Store(serverCfg)
+		fHandshake.cfg.PolicyHash = serverCfg.CanonicalPolicyHash()
+		_ = fHandshake.startWithRequired(t, "agent-override-handshake", true)
+		c := fHandshake.dial(t)
+		if wsEvidenceEcho(t, c, "override-handshake") != "override-handshake" {
+			t.Fatal("real WebSocket handshake with diverged agent/server policy hash failed")
+		}
+		_ = c.Close()
+
 		// Release-time cutover: a tracker admitted under best-effort must be
 		// refused once a required replacement run is published before write.
 		f2 := newWSEvidenceFixture(t, func(cfg *config.Config) {
