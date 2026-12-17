@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -464,6 +465,21 @@ func TestRunActivateSetsStartUntilUsedOrSealed(t *testing.T) {
 	}
 }
 
+// lateCancelCtx reports the caller's cancellation only after its first Err
+// check, as if the caller cancelled once the writer's queue timeout had fired
+// but before the waiting goroutine resumed.
+type lateCancelCtx struct {
+	context.Context
+	checks atomic.Int32
+}
+
+func (c *lateCancelCtx) Err() error {
+	if c.checks.Add(1) > 1 {
+		return context.Canceled
+	}
+	return c.Context.Err()
+}
+
 func TestRunBeforeRotatableCancelable(t *testing.T) {
 	for _, required := range []bool{true, false} {
 		name := "best_effort"
@@ -471,88 +487,148 @@ func TestRunBeforeRotatableCancelable(t *testing.T) {
 			name = "required"
 		}
 		t.Run("queued_cancel_preserves_run/"+name, func(t *testing.T) {
-			r, d := sampleRun(t, required)
-			r.appendSlot <- struct{}{}
-			ctx, cancel := context.WithCancel(t.Context())
-			defer cancel()
-			done := make(chan error, 1)
-			go func() {
-				ticket, err := r.BeforeRotatableCancelable(ctx, d)
-				if ticket != nil {
-					done <- errors.New("unexpected ticket on cancelled admission")
-					return
+			synctest.Test(t, func(t *testing.T) {
+				r, d := sampleRun(t, required)
+				r.appendSlot <- struct{}{}
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				done := make(chan error, 1)
+				go func() {
+					ticket, err := r.BeforeRotatableCancelable(ctx, d)
+					if ticket != nil {
+						done <- errors.New("unexpected ticket on cancelled admission")
+						return
+					}
+					done <- err
+				}()
+				// Wait returns once the caller is durably blocked on the held
+				// append slot, so the cancellation lands on a queued admission.
+				synctest.Wait()
+				if len(done) != 0 {
+					t.Fatalf("caller returned before cancellation: %v", <-done)
 				}
-				done <- err
-			}()
-			testwait.For(t, 5*time.Second, func() bool {
-				r.mu.Lock()
-				defer r.mu.Unlock()
-				return r.active == 1 || len(done) > 0
-			}, "queued caller did not enter BeforeRotatableCancelable")
-			cancel()
-			select {
-			case err := <-done:
-				if !errors.Is(err, context.Canceled) {
+				cancel()
+				if err := <-done; !errors.Is(err, context.Canceled) {
 					t.Fatalf("queued cancel err = %v, want %v", err, context.Canceled)
 				}
-			case <-time.After(testwait.Deadline(5 * time.Second)):
-				t.Fatal("queued cancel did not return")
-			}
-			<-r.appendSlot
-			if r.Interrupted() || r.HealthError() != nil || r.writer.count != 0 {
-				t.Fatalf("queued cancel damaged run: interrupted=%t health=%v count=%d", r.Interrupted(), r.HealthError(), r.writer.count)
-			}
-			ticket, err := r.BeforeRotatableCancelable(t.Context(), d)
-			if err != nil || ticket == nil {
-				t.Fatalf("follow-up admission = (%v, %v), want ticket", ticket, err)
-			}
-			if err := ticket.Finish(t.Context(), egressevidence.Outcome{
-				Release:  egressevidence.ReleaseComplete,
-				ByteForm: egressevidence.ByteFormOriginal,
-			}); err != nil {
-				t.Fatalf("follow-up Finish: %v", err)
-			}
-			start, end := r.Seal()
-			if err := r.Observe(r.Scope(), egressevidence.CoverageSegment{SiteID: d.SiteID, Start: start, End: end, State: egressevidence.CoverageComplete}); err != nil {
-				t.Fatal(err)
-			}
-			if got := r.Report(); got.Status != "findings" || !got.Observed.PairedAll || got.Observed.Decisions != 1 {
-				t.Fatalf("report = %+v, want findings with 1 paired decision", got)
-			}
+				<-r.appendSlot
+				if r.Interrupted() || r.HealthError() != nil || r.writer.count != 0 {
+					t.Fatalf("queued cancel damaged run: interrupted=%t health=%v count=%d", r.Interrupted(), r.HealthError(), r.writer.count)
+				}
+				ticket, err := r.BeforeRotatableCancelable(t.Context(), d)
+				if err != nil || ticket == nil {
+					t.Fatalf("follow-up admission = (%v, %v), want ticket", ticket, err)
+				}
+				if err := ticket.Finish(t.Context(), egressevidence.Outcome{
+					Release:  egressevidence.ReleaseComplete,
+					ByteForm: egressevidence.ByteFormOriginal,
+				}); err != nil {
+					t.Fatalf("follow-up Finish: %v", err)
+				}
+				// Fake time only moves when the bubble sleeps, and a closed run
+				// needs a window with positive length.
+				<-time.After(time.Millisecond)
+				start, end := r.Seal()
+				if err := r.Observe(r.Scope(), egressevidence.CoverageSegment{SiteID: d.SiteID, Start: start, End: end, State: egressevidence.CoverageComplete}); err != nil {
+					t.Fatal(err)
+				}
+				if got := r.Report(); got.Status != "findings" || !got.Observed.PairedAll || got.Observed.Decisions != 1 {
+					t.Fatalf("report = %+v, want findings with 1 paired decision", got)
+				}
+			})
 		})
 	}
 
 	for _, mode := range []string{"timeout", "seal"} {
 		t.Run("queued_"+mode+"_still_interrupts", func(t *testing.T) {
-			r, d := sampleRun(t, true)
-			r.appendSlot <- struct{}{}
-			defer func() { <-r.appendSlot }()
-			if mode == "timeout" {
-				r.writer.cfg.Timeout = time.Millisecond
-			}
-			done := make(chan error, 1)
-			go func() {
-				_, err := r.BeforeRotatableCancelable(t.Context(), d)
-				done <- err
-			}()
-			testwait.For(t, 5*time.Second, func() bool {
-				r.mu.Lock()
-				defer r.mu.Unlock()
-				return r.active == 1 || len(done) > 0
-			}, "queued caller did not enter BeforeRotatableCancelable")
-			if mode == "seal" {
-				r.Seal()
-			}
-			select {
-			case err := <-done:
-				if !errors.Is(err, ErrWriterUnavailable) || !r.Interrupted() {
+			synctest.Test(t, func(t *testing.T) {
+				r, d := sampleRun(t, true)
+				r.appendSlot <- struct{}{}
+				defer func() { <-r.appendSlot }()
+				if mode == "timeout" {
+					r.writer.cfg.Timeout = time.Millisecond
+				}
+				done := make(chan error, 1)
+				go func() {
+					_, err := r.BeforeRotatableCancelable(t.Context(), d)
+					done <- err
+				}()
+				// The caller is durably blocked on the held append slot before
+				// the seal; the timeout case expires in fake time while blocked.
+				synctest.Wait()
+				if mode == "seal" {
+					if len(done) != 0 {
+						t.Fatalf("caller returned before seal: %v", <-done)
+					}
+					r.Seal()
+				}
+				if err := <-done; !errors.Is(err, ErrWriterUnavailable) || !r.Interrupted() {
 					t.Fatalf("queued %s = (err=%v, interrupted=%t), want ErrWriterUnavailable + interrupted", mode, err, r.Interrupted())
 				}
-			case <-time.After(testwait.Deadline(5 * time.Second)):
-				t.Fatalf("queued %s did not return", mode)
-			}
+			})
 		})
 	}
+
+	t.Run("queue_timeout_wins_over_late_cancel", func(t *testing.T) {
+		r, d := sampleRun(t, true)
+		r.appendSlot <- struct{}{}
+		defer func() { <-r.appendSlot }()
+		r.writer.cfg.Timeout = time.Millisecond
+		// The caller's cancellation becomes visible only after the writer's
+		// queue timeout has fired and the first context check has passed.
+		ctx := &lateCancelCtx{Context: t.Context()}
+		done := make(chan error, 1)
+		go func() {
+			ticket, err := r.BeforeRotatableCancelable(ctx, d)
+			if ticket != nil {
+				err = errors.New("unexpected ticket on timed-out admission")
+			}
+			done <- err
+		}()
+		select {
+		case err := <-done:
+			if !errors.Is(err, ErrWriterUnavailable) || errors.Is(err, context.Canceled) || !r.Interrupted() ||
+				r.writer.HealthError() != nil || r.writer.count != 0 {
+				t.Fatalf("queue timeout then cancel = (err=%v, interrupted=%t, writerHealth=%v), want unavailable + interrupted", err, r.Interrupted(), r.writer.HealthError())
+			}
+		case <-time.After(testwait.Deadline(5 * time.Second)):
+			t.Fatal("queue timeout did not return")
+		}
+	})
+
+	t.Run("own_budget_expiry_classification", func(t *testing.T) {
+		cause := errors.New("own budget")
+		t.Run("timeout_then_caller_cancel", func(t *testing.T) {
+			parent, cancel := context.WithCancel(t.Context())
+			child, stop := context.WithTimeoutCause(parent, time.Millisecond, cause)
+			defer stop()
+			<-child.Done()
+			cancel()
+			if !ownBudgetExpired(parent, child, cause) {
+				t.Fatal("own timeout lost to a later caller cancellation")
+			}
+		})
+		t.Run("caller_cancel_first", func(t *testing.T) {
+			parent, cancel := context.WithCancel(t.Context())
+			child, stop := context.WithTimeoutCause(parent, time.Hour, cause)
+			defer stop()
+			cancel()
+			<-child.Done()
+			if ownBudgetExpired(parent, child, cause) {
+				t.Fatal("caller cancellation reported as own timeout")
+			}
+		})
+		t.Run("caller_deadline_first", func(t *testing.T) {
+			parent, cancel := context.WithTimeout(t.Context(), time.Millisecond)
+			defer cancel()
+			child, stop := context.WithTimeoutCause(parent, time.Hour, cause)
+			defer stop()
+			<-child.Done()
+			if ownBudgetExpired(parent, child, cause) {
+				t.Fatal("caller deadline reported as own timeout")
+			}
+		})
+	})
 
 	t.Run("cancel_during_sync_still_quarantines_and_interrupts", func(t *testing.T) {
 		r, d := sampleRun(t, true)

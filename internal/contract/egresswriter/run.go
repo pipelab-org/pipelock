@@ -253,9 +253,14 @@ func (r *Run) BeforeRotatable(ctx context.Context, d egressevidence.Decision) (*
 
 // BeforeRotatableCancelable behaves like BeforeRotatable and additionally
 // returns the caller's context error without interrupting the run when ctx is
-// cancelled before any durable append begins. Callers must still refuse the
-// protected action on any non-nil error, or call Interrupt if they proceed
-// without a receipt.
+// cancelled before the writer's append execution starts, while the call still
+// waits for admission. A writer queue timeout always interrupts the run, even
+// when the caller cancels later. Once Writer.Write has started its background
+// append (authorization, signing and storage), cancellation still quarantines
+// the writer and interrupts the run, because the writer allows a single
+// in-flight append and cannot tell whether that record became durable. Callers
+// must still refuse the protected action on any non-nil error, or call
+// Interrupt if they proceed without a receipt.
 func (r *Run) BeforeRotatableCancelable(ctx context.Context, d egressevidence.Decision) (*Pending, error) {
 	return r.before(ctx, d, beforeOptions{interruptOnCapacity: false, interruptOnCancel: false})
 }
@@ -292,6 +297,39 @@ func (r *Run) before(ctx context.Context, d egressevidence.Decision, opts before
 	return &Pending{run: r, intent: copyDecision(d)}, nil
 }
 
+// errWriterQueueTimeout marks the writer's own admission budget expiring, as
+// opposed to the caller cancelling or reaching its own deadline.
+var errWriterQueueTimeout = errors.New("egress writer queue timeout")
+
+// ownBudgetExpired reports whether child, derived from parent with a timeout
+// carrying cause, ended on that timeout rather than on the caller's
+// cancellation or deadline. The writer's timeout wins even if the caller
+// cancels before the waiting goroutine resumes.
+func ownBudgetExpired(parent, child context.Context, cause error) bool {
+	if errors.Is(context.Cause(child), cause) {
+		return true
+	}
+	if child.Err() != nil || !expired(child) {
+		return false
+	}
+	// The clock passed the deadline before its timer fired. The child's
+	// deadline is its own budget unless the caller's deadline is as early.
+	parentDeadline, ok := parent.Deadline()
+	childDeadline, _ := child.Deadline()
+	return !ok || childDeadline.Before(parentDeadline)
+}
+
+// queueExpiry classifies a queue wait that ended without admission.
+func queueExpiry(ctx, wait context.Context) error {
+	if ownBudgetExpired(ctx, wait, errWriterQueueTimeout) {
+		return ErrWriterUnavailable
+	}
+	if err := ctx.Err(); err != nil {
+		return cancelledBeforeAppendError{err: err}
+	}
+	return ErrWriterUnavailable
+}
+
 // Queue admission and durable confirmation each have a bounded wait.
 // The caller's deadline still caps both. Writer.Write starts its own timer
 // only after admission, so contention cannot consume its storage budget.
@@ -302,25 +340,19 @@ func (r *Run) write(ctx context.Context, d egressevidence.Decision) error {
 	if err := ctx.Err(); err != nil {
 		return cancelledBeforeAppendError{err: err}
 	}
-	wait, cancel := context.WithTimeout(ctx, r.writer.cfg.Timeout)
+	wait, cancel := context.WithTimeoutCause(ctx, r.writer.cfg.Timeout, errWriterQueueTimeout)
 	defer cancel()
 	select {
 	case r.appendSlot <- struct{}{}:
 		defer func() { <-r.appendSlot }()
 	case <-wait.Done():
-		if err := ctx.Err(); err != nil {
-			return cancelledBeforeAppendError{err: err}
-		}
-		return ErrWriterUnavailable
+		return queueExpiry(ctx, wait)
 	case <-r.sealed:
 		return ErrWriterUnavailable
 	}
 	// Admission can race both the queue timeout and sealing.
 	if expired(wait) {
-		if err := ctx.Err(); err != nil {
-			return cancelledBeforeAppendError{err: err}
-		}
-		return ErrWriterUnavailable
+		return queueExpiry(ctx, wait)
 	}
 	cancel()
 	select {
@@ -331,7 +363,8 @@ func (r *Run) write(ctx context.Context, d egressevidence.Decision) error {
 			return cancelledBeforeAppendError{err: err}
 		}
 		if err := r.writer.Write(ctx, d); err != nil {
-			if errors.Is(err, ErrWriterUnavailable) && ctx.Err() != nil && !errors.Is(r.writer.HealthError(), ErrWriterUnavailable) {
+			if errors.Is(err, ErrWriterUnavailable) && !errors.Is(err, errWriterWriteTimeout) &&
+				ctx.Err() != nil && !errors.Is(r.writer.HealthError(), ErrWriterUnavailable) {
 				return cancelledBeforeAppendError{err: ctx.Err()}
 			}
 			return err

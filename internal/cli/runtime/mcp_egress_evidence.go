@@ -46,8 +46,12 @@ type mcpEgressEvidenceManager struct {
 	hidden          *egressevidence.DestinationRedaction
 	retireProbeSlot chan struct{}
 	syncDirSlot     chan struct{}
-	rotateStateMu   sync.Mutex
-	inFlightRotate  *mcpRotateInFlight
+	// publishSlot serializes report publication like a lock, but a retired
+	// publisher can stop waiting for it. A stalled publisher therefore cannot
+	// accumulate waiters that outlive their own publication deadline.
+	publishSlot    chan struct{}
+	rotateStateMu  sync.Mutex
+	inFlightRotate *mcpRotateInFlight
 	// beforeRotateRegisterFn runs between the fast-path generation check and
 	// flight registration. Tests use it to hold a caller at that boundary.
 	beforeRotateRegisterFn func()
@@ -190,6 +194,7 @@ func newMCPEgressEvidenceManager(cfg *config.Config, recPrivKey ed25519.PrivateK
 		hidden:                hidden,
 		retireProbeSlot:       make(chan struct{}, 1),
 		syncDirSlot:           make(chan struct{}, 1),
+		publishSlot:           make(chan struct{}, 1),
 	}
 	mgr.healthCheckFn = mgr.defaultHealthCheck
 	gen, err := mgr.buildGeneration(cfg, sc, mgr.nextScopeGen.Add(1))
@@ -698,10 +703,14 @@ func (m *mcpEgressEvidenceManager) publishRetiredBounded(retired *egressGenerati
 	}
 	hooks := m.reportHooksSnapshot()
 	done := make(chan error, 1)
+	// pubCtx ends the wait for the publication slot once this publication times
+	// out. A publisher that already holds the slot finishes its own work.
+	pubCtx, pubCancel := context.WithCancel(context.Background())
+	defer pubCancel()
 	m.retireWG.Add(1)
 	go func() {
 		defer m.retireWG.Done()
-		m.publishRetired(retired, hooks, done)
+		m.publishRetired(pubCtx, retired, hooks, done)
 	}()
 	timer := time.NewTimer(timeout)
 	defer timer.Stop()
@@ -728,17 +737,25 @@ func (m *mcpEgressEvidenceManager) publishRetiredBounded(retired *egressGenerati
 			m.lastClosedSession = retired.run.Session()
 		}
 		m.mu.Unlock()
+		pubCancel()
 		return fmt.Errorf("egress evidence report publication timed out after %s", timeout)
 	}
 }
 
-func (m *mcpEgressEvidenceManager) publishRetired(retired *egressGeneration, hooks reportWriteHooks, done chan<- error) {
-	m.publishMu.Lock()
+func (m *mcpEgressEvidenceManager) publishRetired(ctx context.Context, retired *egressGeneration, hooks reportWriteHooks, done chan<- error) {
+	select {
+	case m.publishSlot <- struct{}{}:
+	case <-ctx.Done():
+		// This publication already timed out and recorded its unverified
+		// outcome. Leave the queue instead of waiting behind the stalled one.
+		done <- nil
+		return
+	}
 	publishLocked := true
 	unlockPublish := func() {
 		if publishLocked {
 			publishLocked = false
-			m.publishMu.Unlock()
+			<-m.publishSlot
 		}
 	}
 	defer unlockPublish()
@@ -802,9 +819,9 @@ func (m *mcpEgressEvidenceManager) publishRetired(retired *egressGeneration, hoo
 		return
 	}
 	// If timeout or superseding happened while os.Rename was already in
-	// flight, we still hold publishMu (blocking newer writers) and must
+	// flight, we still hold publishSlot (blocking newer writers) and must
 	// replace or remove the clean report just installed on disk before
-	// releasing publishMu for any best-effort directory sync.
+	// releasing publishSlot for any best-effort directory sync.
 	needDirSync := false
 	if wroteClean {
 		unverified := report

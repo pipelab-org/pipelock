@@ -240,6 +240,16 @@ func RunWSProxy(
 		defer dialEgress.close()
 		dialEgress.restoreFindings(startupFindings, startupIncomplete)
 		if !dialEgress.admit(innerCtx, true) {
+			if dialEgress.cancelled {
+				// The session ended before any evidence append began. That is
+				// the caller's shutdown, not an evidence failure, so report the
+				// cancellation and let the session exit path treat it as one.
+				warnTransportAdmission(safeLogW, transportReceiptOpts, transportAdmission, "egress_evidence_canceled")
+				if err := innerCtx.Err(); err != nil {
+					return err
+				}
+				return context.Canceled
+			}
 			// The admission above already wrote a forward record. No dial follows,
 			// so no teardown or dial-error path will settle it; close it here.
 			warnTransportAdmission(safeLogW, transportReceiptOpts, transportAdmission, "egress_evidence_refused")

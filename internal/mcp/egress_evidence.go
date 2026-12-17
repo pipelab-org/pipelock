@@ -289,6 +289,9 @@ type mcpEgressTracker struct {
 	findings                                            []mcpFinding
 	pending                                             []mcpPending
 	incomplete, transformed, redacted, admitted, closed bool
+	// cancelled is set when admit refused only because the caller ended
+	// before any durable append began. It is not an evidence failure.
+	cancelled bool
 }
 
 type mcpEgressKey struct{}
@@ -636,7 +639,7 @@ func (t *mcpEgressTracker) admit(ctx context.Context, forward bool) bool {
 	if t.run == nil {
 		return !t.required
 	}
-	if err := t.run.HealthError(); err != nil && !errors.Is(err, egresswriter.ErrWriterCapacity) && !t.repinActive() {
+	if err := t.run.HealthError(); err != nil && retiredRunError(err, t.run) && !t.repinActive() {
 		t.run.Interrupt()
 		if t.required {
 			return false
@@ -649,6 +652,7 @@ func (t *mcpEgressTracker) admit(ctx context.Context, forward bool) bool {
 	for _, f := range t.findings {
 		recorded, cancelled := t.before(ctx, t.decision(f, action, forward), forward)
 		if cancelled {
+			t.cancelled = true
 			return false
 		}
 		if !recorded && t.required {
@@ -656,6 +660,14 @@ func (t *mcpEgressTracker) admit(ctx context.Context, forward bool) bool {
 		}
 	}
 	return true
+}
+
+// retiredRunError reports whether a run's health error leaves it unusable. A
+// full run is still usable because rotation can continue it, unless it was also
+// interrupted: the writer reports capacity before the interruption, so an
+// interrupted full run would otherwise look healthy.
+func retiredRunError(err error, run *egresswriter.Run) bool {
+	return !errors.Is(err, egresswriter.ErrWriterCapacity) || run.Interrupted()
 }
 
 // repinActive moves a tracker whose pinned run was retired onto the published
@@ -672,7 +684,7 @@ func (t *mcpEgressTracker) repinActive() bool {
 	if cur == nil || cur == t.run || !t.run.SamePolicy(cur) {
 		return false
 	}
-	if err := cur.HealthError(); err != nil && !errors.Is(err, egresswriter.ErrWriterCapacity) {
+	if err := cur.HealthError(); err != nil && retiredRunError(err, cur) {
 		return false
 	}
 	if t.pins[cur] == nil {
@@ -687,13 +699,21 @@ func (t *mcpEgressTracker) repinActive() bool {
 }
 
 func (t *mcpEgressTracker) close() {
+	t.closeWithin(nil)
+}
+
+// closeWithin settles an unsent message without waiting past wait for the
+// outcome appends. A bounded caller, such as discovery with its acquisition
+// deadline, must not stay blocked behind a stalled evidence store. The pins stay
+// held until the appends settle.
+func (t *mcpEgressTracker) closeWithin(wait <-chan struct{}) {
 	if t == nil || t.closed {
 		return
 	}
 	if !t.admitted {
 		t.admit(context.Background(), false)
 	}
-	t.finish(false, false)
+	t.finishWithin(wait, false, false)
 }
 
 func (t *mcpEgressTracker) finish(attempted, written bool) {

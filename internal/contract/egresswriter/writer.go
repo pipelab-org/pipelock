@@ -11,6 +11,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strings"
 	"sync"
 	"time"
@@ -154,7 +155,8 @@ func (w *Writer) Write(ctx context.Context, d egressevidence.Decision) error {
 	if w == nil || w.session == "" || ctx == nil || ctx.Err() != nil {
 		return ErrWriterUnavailable
 	}
-	ctx, cancel := context.WithTimeout(ctx, w.cfg.Timeout)
+	caller := ctx
+	ctx, cancel := context.WithTimeoutCause(ctx, w.cfg.Timeout, errWriterWriteTimeout)
 	defer cancel()
 	if d.ValidateAt(w.cfg.Registry) != nil {
 		return ErrDecisionRejected
@@ -171,7 +173,15 @@ func (w *Writer) Write(ctx context.Context, d egressevidence.Decision) error {
 
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	if w.quarantined || expired(ctx) {
+	if w.quarantined {
+		return ErrWriterUnavailable
+	}
+	if expired(ctx) {
+		// The writer's own budget ran out before the append started. Report
+		// it apart from a caller cancellation so the run still interrupts.
+		if ownBudgetExpired(caller, ctx, errWriterWriteTimeout) {
+			return errWriterWriteTimeout
+		}
 		return ErrWriterUnavailable
 	}
 	if w.busy {
@@ -227,6 +237,10 @@ func (w *Writer) Write(ctx context.Context, d egressevidence.Decision) error {
 	w.decisions[d.DecisionID] = prior
 	return nil
 }
+
+// errWriterWriteTimeout is the cause of the writer's own write budget expiring.
+// It satisfies errors.Is(err, ErrWriterUnavailable) so callers see one error.
+var errWriterWriteTimeout = fmt.Errorf("%w: write timeout before append", ErrWriterUnavailable)
 
 // A ready acknowledgment can race a deadline before the timer goroutine runs.
 func expired(ctx context.Context) bool {

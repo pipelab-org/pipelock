@@ -10,10 +10,12 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -404,13 +406,29 @@ func TestMCPEgressEvidenceMetricsListen(t *testing.T) {
 		t.Fatal("expected kill_switch.api_listen port collision to be rejected")
 	}
 	// A blank flag value passes validation as "no listener"; it must be stored
-	// as such instead of being handed to the bind step verbatim.
-	_, blankStderr, err := runMCPProxyCommandWithArgs(t, []string{"proxy", "--metrics-listen", "  ", "--env", "PIPELOCK_TEST_MCP_HELPER=1", "--", os.Args[0], "-test.run=TestMCPRuntimeHelperProcess$"})
+	// as such instead of being handed to the bind step verbatim. The config
+	// starts with a non-empty listener, so only the flag can disable it: an
+	// ignored override would either keep that address or fail its validation.
+	// Config validation rejects port 0, so take a free port from the kernel
+	// and release it before the command runs.
+	probe, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	configuredListen := probe.Addr().String()
+	if err := probe.Close(); err != nil {
+		t.Fatal(err)
+	}
+	blankCfgPath := filepath.Join(t.TempDir(), "metrics-listen.yaml")
+	if err := os.WriteFile(blankCfgPath, []byte("mode: balanced\ndlp:\n  scan_env: false\nmetrics_listen: \""+configuredListen+"\"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_, blankStderr, err := runMCPProxyCommandWithArgs(t, []string{"proxy", "--config", blankCfgPath, "--metrics-listen", "  ", "--env", "PIPELOCK_TEST_MCP_HELPER=1", "--", os.Args[0], "-test.run=TestMCPRuntimeHelperProcess$"})
 	if err != nil {
 		t.Fatalf("whitespace-only --metrics-listen must disable the listener: %v\n%s", err, blankStderr)
 	}
-	if !strings.Contains(blankStderr, "metrics not exposed") {
-		t.Fatalf("expected no metrics listener for a blank address, stderr:\n%s", blankStderr)
+	if !strings.Contains(blankStderr, "metrics not exposed") || strings.Contains(blankStderr, configuredListen) {
+		t.Fatalf("expected the blank flag to override %s with no metrics listener, stderr:\n%s", configuredListen, blankStderr)
 	}
 	ksDir := t.TempDir()
 	ksTokenPath := filepath.Join(ksDir, "ks.tok")
@@ -455,7 +473,9 @@ func TestMCPEgressEvidenceIsolationAndBounds(t *testing.T) {
 	t.Run("stalled_retired_probe_does_not_interrupt_replacement", func(t *testing.T) {
 		m := testMCPEvidenceManager(t, egressevidence.TransportMCPHTTPListener, t.TempDir())
 		m.ActivateCurrent()
-		m.probeTimeout = 30 * time.Millisecond
+		// The retired probe stays stalled until released, so the replacement
+		// probe only needs an ordinary budget to prove it has its own slot.
+		m.probeTimeout = testwait.Deadline(5 * time.Second)
 		old := m.RunPtr().Load()
 		stall := make(chan struct{})
 		release := sync.OnceFunc(func() { close(stall) })
@@ -520,6 +540,67 @@ func TestMCPEgressEvidenceIsolationAndBounds(t *testing.T) {
 		// verifiable; an unobserved or unavailable segment would make it unverified.
 		if r := mcpReport(t, m); r.Report.Status != "checked_no_findings" {
 			t.Fatalf("replacement report %+v", r.Report)
+		}
+	})
+
+	t.Run("timed_out_retired_publishers_do_not_queue_behind_a_stalled_publisher", func(t *testing.T) {
+		m := testMCPEvidenceManager(t, egressevidence.TransportMCPHTTPListener, t.TempDir())
+		m.ActivateCurrent()
+		m.closeTimeout = 50 * time.Millisecond
+		m.drainTimeout = 25 * time.Millisecond
+		stall, entered := make(chan struct{}), make(chan struct{})
+		release := sync.OnceFunc(func() { close(stall) })
+		defer release()
+		markEntered := sync.OnceFunc(func() { close(entered) })
+		// Only the first publisher stalls inside the report write, holding the
+		// publication slot. The hook is fixed up front and stops blocking once
+		// the stall is released.
+		m.syncTempFn = func(*os.File) error { markEntered(); <-stall; return nil }
+		publishers := func() int {
+			buf := make([]byte, 1<<20)
+			n := runtime.Stack(buf, true)
+			return strings.Count(string(buf[:n]), "(*mcpEgressEvidenceManager).publishRetired(")
+		}
+		lastClosed := func() uint64 {
+			stats, _ := m.Stats()
+			if stats.LastClosedRun == nil {
+				return 0
+			}
+			return stats.LastClosedRun.Generation
+		}
+		rotate := func(full *egresswriter.Run) *egresswriter.Run {
+			t.Helper()
+			next, unpin, err := m.RotateOnCapacity(t.Context(), full)
+			if err != nil {
+				t.Fatal(err)
+			}
+			unpin()
+			return next
+		}
+
+		second := rotate(m.RunPtr().Load())
+		select {
+		case <-entered:
+		case <-time.After(testwait.Deadline(5 * time.Second)):
+			t.Fatal("first publisher never reached the report write")
+		}
+		testwait.For(t, 5*time.Second, func() bool { return lastClosed() == 1 }, "first publication timed out")
+
+		third := rotate(second)
+		testwait.For(t, 5*time.Second, func() bool { return lastClosed() == 2 }, "second publication timed out")
+		// The second publisher gave up its place in line: only the stalled
+		// first publisher is left, and the wait group no longer depends on it.
+		testwait.For(t, 5*time.Second, func() bool { return publishers() == 1 }, "timed-out publisher stayed queued behind the stalled one")
+
+		// Once the stalled publisher recovers, the next generation publishes.
+		release()
+		m.closeTimeout = testwait.Deadline(5 * time.Second)
+		rotate(third)
+		testwait.For(t, 5*time.Second, func() bool { return lastClosed() == 3 }, "newest generation was not published after recovery")
+		m.retireWG.Wait()
+		report := mcpReport(t, m)
+		if report.Generation != 3 || report.Report.Status == "" || !ReportFileMatchesStats(report, mcpStats(t, m)) {
+			t.Fatalf("published report %+v does not match the newest retired generation", report)
 		}
 	})
 

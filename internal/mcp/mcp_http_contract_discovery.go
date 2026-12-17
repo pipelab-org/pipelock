@@ -330,7 +330,9 @@ func (d mcpContractDiscoveryRequest) page(ctx context.Context, cursor *string, r
 			return nil, ctx.Err()
 		}
 		discEvidence := d.opts.beginEgress()
-		defer discEvidence.close()
+		// A refused discovery settles its intents without outlasting the
+		// acquisition deadline either.
+		defer discEvidence.closeWithin(ctx.Done())
 		discScanner := d.opts.Scanner
 		if d.opts.ScannerFn != nil {
 			discScanner = d.opts.ScannerFn()
@@ -419,6 +421,11 @@ func (d mcpContractDiscoveryRequest) page(ctx context.Context, cursor *string, r
 		}
 		inspected := bytes.TrimSpace(buf.Bytes())
 		if json.Unmarshal(inspected, &response) != nil || len(response.Error) != 0 || tools.ClassifyToolsListResult(response.Result) != tools.ToolsListValid {
+			// An ended acquisition budget starves the inspection of the
+			// response and would otherwise read as a refused inventory.
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
 			return nil, discoveryRefusalError("discovery response was refused or is not a complete inspectable tools/list result")
 		}
 		return inspected, nil
