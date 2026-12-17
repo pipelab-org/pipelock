@@ -180,6 +180,7 @@ type Server struct {
 	receiptWriter          *v3.StreamWriter
 	receiptShardSet        *receipt.ReceiptShardSet
 	egressEvidence         *egressEvidenceManager
+	wsEgressEvidence       *egressEvidenceManager
 	receiptGroupFailure    atomic.Pointer[error]
 	startupRequireReceipts bool
 	envelopeEmitter        *envelope.Emitter
@@ -830,10 +831,36 @@ func NewServer(opts ServerOpts) (*Server, error) {
 	s.egressEvidence = egressMgr
 	if s.egressEvidence != nil {
 		m.SetEgressEvidenceStatsFunc(s.egressEvidence.Stats)
+		m.SetEgressEvidenceScopeStatsFunc(proxy.ReverseProxyEgressScope, s.egressEvidence.Stats)
 	} else if cfg.ReverseProxy.Enabled {
-		m.SetEgressEvidenceStatsFunc(func() (metrics.EgressEvidenceStats, bool) {
+		unverifiedReverse := func() (metrics.EgressEvidenceStats, bool) {
 			return metrics.EgressEvidenceStats{
 				Scope:      proxy.ReverseProxyEgressScope,
+				CurrentRun: &metrics.EgressEvidenceRunReport{Status: "unverified"},
+			}, true
+		}
+		m.SetEgressEvidenceStatsFunc(unverifiedReverse)
+		m.SetEgressEvidenceScopeStatsFunc(proxy.ReverseProxyEgressScope, unverifiedReverse)
+	}
+	var wsEgressMgr *egressEvidenceManager
+	var wsEgressErr error
+	if !useV3 {
+		wsEgressMgr, wsEgressErr = newWebSocketEgressEvidenceManager(cfg, recPrivKey, sc, m)
+	}
+	if wsEgressErr != nil {
+		if cfg.FlightRecorder.RequireReceipts {
+			s.cleanup()
+			return nil, fmt.Errorf("initializing websocket egress evidence writer: %w", wsEgressErr)
+		}
+		_, _ = fmt.Fprintf(opts.Stderr, "WARNING: websocket egress evidence unavailable (best-effort): %v\n", wsEgressErr)
+	}
+	s.wsEgressEvidence = wsEgressMgr
+	if s.wsEgressEvidence != nil {
+		m.SetEgressEvidenceScopeStatsFunc(proxy.WebSocketEgressScope, s.wsEgressEvidence.Stats)
+	} else if cfg.WebSocketProxy.Enabled {
+		m.SetEgressEvidenceScopeStatsFunc(proxy.WebSocketEgressScope, func() (metrics.EgressEvidenceStats, bool) {
+			return metrics.EgressEvidenceStats{
+				Scope:      proxy.WebSocketEgressScope,
 				CurrentRun: &metrics.EgressEvidenceRunReport{Status: "unverified"},
 			}, true
 		})
@@ -864,6 +891,12 @@ func NewServer(opts ServerOpts) (*Server, error) {
 		return nil, fmt.Errorf("creating proxy: %w", pErr)
 	}
 	s.proxy = p
+	if s.receiptWriter == nil && cfg.WebSocketProxy.Enabled {
+		p.SetWSEgressEvidenceRun(s.wsEgressEvidence.RunPtr())
+		if s.wsEgressEvidence != nil {
+			p.SetWSEgressEvidenceRotate(s.wsEgressEvidence.RotateOnCapacity)
+		}
+	}
 	s.initReloadIdentity()
 	if api := p.SessionAPI(); api != nil {
 		api.SetConfigControl(s.ReloadStatus, s.ReloadFile)

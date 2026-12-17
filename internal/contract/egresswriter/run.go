@@ -31,6 +31,7 @@ type Run struct {
 	end          time.Time
 	active       int
 	users        int
+	admitted     bool
 	retiring     bool
 	usersDrained chan struct{}
 	interrupted  atomic.Bool
@@ -88,7 +89,7 @@ func (r *Run) Activate(at time.Time) time.Time {
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if r.retiring || !r.end.IsZero() || r.active > 0 || r.users > 0 {
+	if r.retiring || !r.end.IsZero() || r.active > 0 || r.users > 0 || r.admitted {
 		return r.start
 	}
 	if !at.IsZero() {
@@ -110,6 +111,11 @@ func (r *Run) MatchesPolicy(hash string, required bool) bool {
 	return r != nil && r.writer != nil && r.writer.cfg.PolicyHash == receipt.NormalizePolicyHash(hash) && r.required == required
 }
 
+// RequiresReceipts reports whether this run enforces required-receipt persistence.
+func (r *Run) RequiresReceipts() bool {
+	return r != nil && r.required
+}
+
 // SamePolicy reports whether two runs share the exact same policy hash and
 // persistence posture, so capacity rotation never crosses a policy boundary.
 func (r *Run) SamePolicy(other *Run) bool {
@@ -127,16 +133,24 @@ func (r *Run) Registry() *egressevidence.Registry {
 
 // HealthError reports any terminal writer fault or sticky run interruption.
 func (r *Run) HealthError() error {
-	if r == nil || r.writer == nil {
-		return ErrWriterUnavailable
-	}
-	if err := r.writer.HealthError(); err != nil {
+	if err := r.WriterHealthError(); err != nil {
 		return err
 	}
 	if r.interrupted.Load() {
 		return ErrWriterUnavailable
 	}
 	return nil
+}
+
+// WriterHealthError reports any terminal writer fault without conflating it
+// with the sticky report-only run interruption flag. Callers that must still
+// sign future decisions while preserving an unverified report consult this
+// instead of HealthError.
+func (r *Run) WriterHealthError() error {
+	if r == nil || r.writer == nil {
+		return ErrWriterUnavailable
+	}
+	return r.writer.HealthError()
 }
 
 // Observe accepts closed segments only from the trusted local monitor.
@@ -173,6 +187,7 @@ func (r *Run) BeginUse() (release func(), ok bool) {
 		return func() {}, false
 	}
 	r.users++
+	r.admitted = true
 	r.mu.Unlock()
 	var once sync.Once
 	return func() {
@@ -249,6 +264,7 @@ func (r *Run) before(ctx context.Context, d egressevidence.Decision, interruptOn
 		return r.failedIntent()
 	}
 	r.active++
+	r.admitted = true
 	r.mu.Unlock()
 	defer r.leave()
 	d.PersistencePolicy = egressevidence.PersistenceBestEffort
@@ -320,6 +336,7 @@ func (p *Pending) Finish(ctx context.Context, out egressevidence.Outcome) error 
 		return ErrWriterUnavailable
 	}
 	r.active++
+	r.admitted = true
 	r.mu.Unlock()
 	defer r.leave()
 	d := p.intent

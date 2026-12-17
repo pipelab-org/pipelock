@@ -88,6 +88,9 @@ func (m *Metrics) StatsHandler() http.HandlerFunc {
 		if egressEvidence, ok := m.EgressEvidenceStatsSnapshot(); ok {
 			stats.EgressEvidence = &egressEvidence
 		}
+		if scopes, ok := m.EgressEvidenceScopeStatsSnapshot(); ok {
+			stats.EgressEvidenceScopes = scopes
+		}
 		// The health callback reads gaps, sync errors and torn tails after the
 		// summary lock above. Read the fault, and the emit failures it points
 		// at, after that snapshot so this body cannot show damage with the
@@ -104,21 +107,22 @@ func (m *Metrics) StatsHandler() http.HandlerFunc {
 }
 
 type statsResponse struct {
-	Collection        collectionReport         `json:"egress_collection"`
-	EgressEvidence    *EgressEvidenceStats     `json:"egress_evidence,omitempty"`
-	SecretEgress      egressStats              `json:"secret_egress"`
-	UptimeSeconds     float64                  `json:"uptime_seconds"`
-	Requests          requestStats             `json:"requests"`
-	Tunnels           int64                    `json:"tunnels"`
-	WebSockets        int64                    `json:"websockets"`
-	TopBlockedDomains []rankedEntry            `json:"top_blocked_domains"`
-	TopScanners       []rankedEntry            `json:"top_scanners"`
-	Sessions          sessionStats             `json:"sessions"`
-	Receipts          receiptStats             `json:"receipts"`
-	RuleBundles       RuleBundleStats          `json:"rule_bundles"`
-	CEE               CEEStats                 `json:"cross_request_detection"`
-	EvidenceHealth    *EvidenceHealthStats     `json:"evidence_health"`
-	Agents            map[string]agentStatsOut `json:"agents,omitempty"`
+	Collection           collectionReport               `json:"egress_collection"`
+	EgressEvidence       *EgressEvidenceStats           `json:"egress_evidence,omitempty"`
+	EgressEvidenceScopes map[string]EgressEvidenceStats `json:"egress_evidence_scopes,omitempty"`
+	SecretEgress         egressStats                    `json:"secret_egress"`
+	UptimeSeconds        float64                        `json:"uptime_seconds"`
+	Requests             requestStats                   `json:"requests"`
+	Tunnels              int64                          `json:"tunnels"`
+	WebSockets           int64                          `json:"websockets"`
+	TopBlockedDomains    []rankedEntry                  `json:"top_blocked_domains"`
+	TopScanners          []rankedEntry                  `json:"top_scanners"`
+	Sessions             sessionStats                   `json:"sessions"`
+	Receipts             receiptStats                   `json:"receipts"`
+	RuleBundles          RuleBundleStats                `json:"rule_bundles"`
+	CEE                  CEEStats                       `json:"cross_request_detection"`
+	EvidenceHealth       *EvidenceHealthStats           `json:"evidence_health"`
+	Agents               map[string]agentStatsOut       `json:"agents,omitempty"`
 }
 
 type receiptStats struct {

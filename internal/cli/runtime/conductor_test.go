@@ -772,7 +772,7 @@ func TestNewServer_WiresConductorBundlePoller(t *testing.T) {
 }
 
 func TestApplyConductorPolicyBundleReloadsAndActivates(t *testing.T) {
-	s, signer := newConductorApplyTestServer(t)
+	s, signer := newConductorApplyTestServerWithConfig(t, "websocket_proxy:\n  enabled: true\n")
 	s.containmentManaged = true
 	oldCfg := s.proxy.CurrentConfig()
 	oldCfg.FetchProxy.Listen = "127.0.0.1:18897"
