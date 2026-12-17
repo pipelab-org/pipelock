@@ -85,6 +85,9 @@ type recorderObservation struct {
 	uncorrelatable  [kindCount]int
 	orphanSamples   []string
 	controlReceipts int
+	// Signed secret-egress decisions form their own evidence stream with a
+	// separately verified run report. They name no request target.
+	egressDecisions int
 
 	recorderFiles int
 	aelFiles      int
@@ -396,6 +399,10 @@ func (s *recorderScanner) v2Receipt(env evidenceEnvelope) error {
 		return errors.New("missing or duplicate v2 EventID")
 	}
 	s.eventIDs[detail.EventID] = true
+	if detail.PayloadKind == contractreceipt.PayloadSecretEgressDecisionV1 {
+		s.obs.egressDecisions++
+		return nil
+	}
 	switch s.classify(detail.Payload.Target) {
 	case targetControl:
 		s.obs.controlReceipts++

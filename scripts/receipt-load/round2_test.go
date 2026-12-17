@@ -87,6 +87,31 @@ func TestReviewR2V2MissingSession(t *testing.T) {
 	}
 }
 
+// Signed secret-egress decisions are a separate stream: they are counted and
+// deduplicated, but never treated as uncorrelatable request receipts.
+func TestReviewR2EgressDecisionsCountedSeparately(t *testing.T) {
+	plan := newWorkload(1, 0, 1)
+	s := &recorderScanner{plan: plan, sinkAddr: synthSink, obs: newRecorderObservation(1), eventIDs: map[string]bool{}}
+	env := evidenceEnvelope{Session: "egress-http", Detail: []byte(`{"event_id":"egress-1","payload_kind":"secret_egress_decision_v1","payload":{}}`)}
+	if err := s.v2Receipt(env); err != nil {
+		t.Fatalf("egress decision rejected: %v", err)
+	}
+	if s.obs.egressDecisions != 1 || s.obs.uncorrelatable[kindV2] != 0 {
+		t.Fatalf("egress=%d uncorrelatable=%d, want 1 and 0", s.obs.egressDecisions, s.obs.uncorrelatable[kindV2])
+	}
+	if err := s.v2Receipt(env); err == nil {
+		t.Fatal("duplicate egress decision event ID accepted")
+	}
+	// Any other v2 kind without a target still counts as uncorrelatable.
+	other := evidenceEnvelope{Session: "egress-http", Detail: []byte(`{"event_id":"other-1","payload_kind":"proxy_decision","payload":{}}`)}
+	if err := s.v2Receipt(other); err != nil {
+		t.Fatal(err)
+	}
+	if s.obs.uncorrelatable[kindV2] != 1 {
+		t.Fatalf("untargeted proxy decision uncorrelatable=%d, want 1", s.obs.uncorrelatable[kindV2])
+	}
+}
+
 func TestReviewR2NativeFileSelection(t *testing.T) {
 	plan := newWorkload(1, 2, 40)
 	dir := t.TempDir()
