@@ -511,6 +511,20 @@ func (t *httpEgressTracker) hasPending() bool {
 	return t != nil && len(t.pending) > 0
 }
 
+// closeIdleTunnel releases a passthrough tracker that has nothing awaiting a
+// release outcome. An incomplete check is recorded while the run is still
+// pinned, so a reload during the SNI wait can't retire the run with a clean
+// report first.
+func (t *httpEgressTracker) closeIdleTunnel() {
+	if t == nil {
+		return
+	}
+	if t.unverified || t.unverifiedURL {
+		t.recordIncompleteInspection()
+	}
+	t.close()
+}
+
 // settleUnreleasedTunnel closes an intercepted CONNECT decision without
 // claiming release: inner requests open the upstream connection and record
 // their own release. An incomplete check at the tunnel still leaves the run

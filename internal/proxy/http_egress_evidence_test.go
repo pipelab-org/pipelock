@@ -2599,3 +2599,24 @@ func TestHTTPProxyEgressUnrecordedForwardMarksLiveRun(t *testing.T) {
 		t.Fatalf("unrecorded forward marked captured=%v live=%v, want both", captured.Interrupted(), successor.Interrupted())
 	}
 }
+
+// A passthrough tracker with no pending decision is released at the 200, so
+// an incomplete check must be recorded on its run before the pin goes.
+func TestHTTPProxyEgressIdleTunnelRecordsIncompleteBeforeRelease(t *testing.T) {
+	p, cfg, sc := httpEvidenceProxy(t, config.ActionWarn, false)
+	run, _ := attachHTTPTestRun(t, p, cfg, sc, 10, false)
+	tr := p.newHTTPEgress(t.Context(), cfg, sc, &url.URL{Scheme: schemeHTTPS, Host: httpTestHost}, egressevidence.TransportConnect)
+	if tr == nil || tr.failed || tr.hasPending() {
+		t.Fatal("tracker unavailable")
+	}
+	tr.checkURL(metrics.EgressUnverified)
+	tr.closeIdleTunnel()
+	if !run.Interrupted() {
+		t.Fatal("incomplete tunnel check was not recorded before the run pin was released")
+	}
+	retire, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	if !run.BeginRetire(retire) {
+		t.Fatal("idle tunnel kept its run pin")
+	}
+}

@@ -1007,7 +1007,7 @@ func (p *Proxy) handleConnect(w http.ResponseWriter, r *http.Request) {
 	if shouldIntercept {
 		evidence.settleUnreleasedTunnel()
 	} else if !evidence.hasPending() {
-		evidence.close()
+		evidence.closeIdleTunnel()
 	}
 	if p.receiptEffects.enabled && handshakeErr != nil {
 		p.logger.LogError(targetCtx, handshakeErr)
