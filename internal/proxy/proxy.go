@@ -39,6 +39,7 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/certgen"
 	"github.com/luckyPipewrench/pipelock/internal/cliutil"
 	"github.com/luckyPipewrench/pipelock/internal/config"
+	"github.com/luckyPipewrench/pipelock/internal/contract/egresswriter"
 	"github.com/luckyPipewrench/pipelock/internal/contract/proxydecision"
 	contractruntime "github.com/luckyPipewrench/pipelock/internal/contract/runtime"
 	"github.com/luckyPipewrench/pipelock/internal/decide"
@@ -682,6 +683,8 @@ type Proxy struct {
 	childForwardIdentity *edition.AgentIdentity // set only on an invocation-owned child helper
 	childForwardAgent    edition.ResolvedAgent
 	wsTLSConfig          *tls.Config
+	wsEgressRunPtr       *atomic.Pointer[egresswriter.Run]
+	wsEgressRotateFn     func(*egresswriter.Run) (*egresswriter.Run, func(), error)
 	client               *http.Client
 	tlsTransport         *http.Transport // shared Transport for TLS interception upstream connections
 	server               *http.Server

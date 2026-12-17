@@ -29,6 +29,7 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/blockreason"
 	"github.com/luckyPipewrench/pipelock/internal/capture"
 	"github.com/luckyPipewrench/pipelock/internal/config"
+	"github.com/luckyPipewrench/pipelock/internal/contract/egresswriter"
 	"github.com/luckyPipewrench/pipelock/internal/decide"
 	"github.com/luckyPipewrench/pipelock/internal/egressobserve"
 	"github.com/luckyPipewrench/pipelock/internal/envelope"
@@ -63,6 +64,8 @@ func getWSSemaphore(capacity int) *tunnelSemaphore {
 
 // wsRelay holds per-connection state for a proxied WebSocket connection.
 type wsRelay struct {
+	egress                 *wsEgressTracker // owned by the client relay goroutine
+	egressTarget           *url.URL
 	clientConn             net.Conn
 	upstreamConn           net.Conn
 	scanner                *scanner.Scanner
@@ -485,11 +488,17 @@ func (p *Proxy) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 		Method: "WS", URL: scanURL, ClientIP: clientIP,
 		RequestID: requestID, Agent: agent, Transport: TransportWS, PolicyHash: cfg.CanonicalPolicyHash(),
 	})
+	evidence := p.newWSEgressTracker(wsScanCtx, cfg, sc, parsed)
+	defer evidence.close()
+	if evidence != nil {
+		wsScanCtx = context.WithValue(wsScanCtx, wsEgressKey{}, evidence)
+	}
 	r = r.WithContext(wsScanCtx)
 	resultCheck := p.metrics.BeginEgressCheck()
 	result := sc.ScanWebSocket(wsScanCtx, targetURL)
 	resultCheck.Finish(egressobserve.URL(result))
 	p.metrics.RecordURLDecisions(TransportWS, result.Decisions)
+	evidence.allows(SiteWSURLTarget, result.CredentialAudienceAllows)
 	if err := p.recordCredentialAudienceAllows(cfg, actx, result.CredentialAudienceAllows, TransportWS, "WS", targetURL, requestID, agent, withReceiptCredentialContext(selectedReceiptShard, r.Context())); err != nil {
 		if refuseReceiptCapacity(w, err) {
 			return
@@ -559,6 +568,7 @@ func (p *Proxy) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 			status = http.StatusTooManyRequests
 		}
 		if urlBlocked {
+			evidence.urlResult(result, true)
 			log.LogBlockedDetail(actx, result.Scanner, result.Reason, auditDetailFromResult(result))
 			p.metrics.RecordWSBlocked()
 			emitWebSocketReceipt(receipt.EmitOpts{
@@ -586,6 +596,7 @@ func (p *Proxy) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 			effectiveAction = decide.UpgradeAction(baseAction, sr.Level, &cfg.AdaptiveEnforcement)
 		}
 		if effectiveAction == config.ActionBlock {
+			evidence.urlResult(result, true)
 			sessionKey := sessionKeyFor(cfg, agent, clientIP, id.Auth)
 			recordAdaptiveUpgrade(log, p.metrics, adaptiveUpgrade{SessionKey: sessionKey, Level: session.EscalationLabel(sr.Level), FromAction: baseAction, ToAction: effectiveAction, Scanner: result.Scanner, ClientIP: clientIP, RequestID: requestID})
 			log.LogBlockedDetail(actx, result.Scanner, result.Reason+" (escalated)", auditDetailFromResult(result))
@@ -609,6 +620,7 @@ func (p *Proxy) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 			result.Reason, result.Score)
 	}
 
+	evidence.urlResult(result, false)
 	if sr.Blocked {
 		info, status := sr.blockResponse()
 		if sr.capacityDenied {
@@ -769,6 +781,9 @@ func (p *Proxy) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 				wsHeaderBlocked = true
 			}
 		}
+		if evidence != nil {
+			evidence.matches(SiteWSHeader, evidence.headerMatches, wsHeaderBlocked)
+		}
 		captureHeaderDLP(action, reason)
 		if !wsHeaderBlocked && headerSR.Blocked {
 			info, status := headerSR.blockResponse()
@@ -851,6 +866,7 @@ func (p *Proxy) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 	})
 	if ceeAdmission.Active {
 		ceeRes := ceeAdmission.Result
+		evidence.session(SiteWSHandshakeSession, ceeRes)
 		ceeKey := ceeSessionKey(cfg, agent, clientIP, id.Auth)
 		ceeRec, ceeBlockAll := ceeRecordSignalsAndBlockAll(ceeSignalParams{
 			Result: ceeRes, Sessions: ceeAdmission.Sessions, SessionKey: ceeKey,
@@ -920,6 +936,11 @@ func (p *Proxy) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 				adaptiveBlockDetail(adaptiveAudit{log, clientIP, requestID}, ceeRec, cfg, adaptiveScopeForHost(parsed.Hostname()), adaptiveSessionDeny), http.StatusForbidden)
 			return
 		}
+	}
+
+	if evidence.refused() {
+		writeHTTPError(w, "WebSocket evidence unavailable", http.StatusServiceUnavailable)
+		return
 	}
 
 	// request_policy runs before the contract gate so a contract allow can
@@ -1383,6 +1404,7 @@ func (p *Proxy) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 	}
 
 	relay := &wsRelay{
+		egressTarget:    parsed,
 		clientConn:      clientConn,
 		upstreamConn:    upstreamConn,
 		scanner:         sc,
@@ -1568,6 +1590,7 @@ func (p *Proxy) dlpScanWSHeaders(ctx context.Context, headers http.Header, sc *s
 		if len(allMatches) > 0 || ctx.Err() != nil || scanIncomplete {
 			return
 		}
+		wsEgressFromContext(ctx).allows(SiteWSHeader, audienceAllows)
 		receiptErr = p.recordCredentialAudienceAllows(cfg, actx, audienceAllows, TransportWS, "WS", targetURL, actx.RequestID(), actx.Agent(), withReceiptCredentialContext(receiptShardFromContext(ctx), ctx))
 	}()
 scanHeaders:
@@ -1594,6 +1617,7 @@ scanHeaders:
 			resultCheck := p.metrics.BeginEgressCheck()
 			result := sc.ScanTextForDLP(ctx, scanVal)
 			resultCheck.Finish(egressobserve.Header(result, scanVal != val, false))
+			wsEgressFromContext(ctx).text(result)
 			if result.Err() != nil {
 				scanIncomplete = true
 			}
@@ -1621,6 +1645,9 @@ scanHeaders:
 		}
 	}
 	allMatches = uniqueBodyDLPMatches(allMatches)
+	if evidence := wsEgressFromContext(ctx); evidence != nil {
+		evidence.headerMatches = allMatches
+	}
 	unfinished := scanIncomplete || ctx.Err() != nil
 	if len(allMatches) == 0 {
 		if unfinished {
@@ -1769,7 +1796,21 @@ func (p *Proxy) wsDialUpstream(ctx context.Context, targetURL string, fwdHeaders
 		Extensions: nil, // disable permessage-deflate; relay does not handle compressed frames
 	}
 
+	evidence := wsEgressFromContext(ctx)
+	var upgrade *wsUpgradeWrite
+	if evidence != nil {
+		dialer.WrapConn = func(c net.Conn) net.Conn {
+			upgrade = &wsUpgradeWrite{Conn: c}
+			return upgrade
+		}
+	}
 	conn, reader, handshake, err := dialer.Dial(dialCtx, targetURL)
+	if upgrade != nil && upgrade.attempted {
+		evidence.finish(upgrade.flushed)
+		if err == nil {
+			conn = upgrade.Conn
+		}
+	}
 	if err != nil {
 		return nil, "", err
 	}
@@ -2055,6 +2096,7 @@ func (r *wsRelay) scanClientMessageBodyWithSurface(ctx context.Context, msg []by
 		},
 		OnCredentialAudienceAllows: func(allows []scanner.CredentialAudienceAllow) error {
 			collectReceiptCredentialEvidence(ctx, allows)
+			r.egress.allows(SiteWSContentOriginal, allows)
 			return r.recordCredentialAudienceAllows(allows)
 		},
 	}
@@ -2075,6 +2117,22 @@ func applyWebSocketContentEntropyConfig(req *BodyScanRequest, cfg *config.Config
 	// floor keeps blocking the embedded access-key ID.
 	req.ContentEntropyWarnRoutes = nil
 	req.SigV4CredentialRoutes = nil
+}
+
+// Only the write callback can establish that upstream delivery was attempted.
+// A refusal from the existing receipt gate leaves all intents unreleased.
+func (r *wsRelay) writeClientEgressFrame(ctx context.Context, op ws.OpCode, payload []byte) error {
+	if r.refuseWSEgress() {
+		return egresswriter.ErrWriterUnavailable
+	}
+	return r.writeReceiptFrame(ctx, boundaryUpstreamSend, func() error {
+		if r.egress != nil && len(payload) > 0 && (!r.scanText || op == ws.OpBinary && !r.cfg.RequestBodyScanning.Enabled) {
+			r.egress.recordIncompleteInspection()
+		}
+		err := wsutil.WriteClientMessage(r.upstreamConn, op, payload)
+		r.egress.finish(err == nil)
+		return err
+	})
 }
 
 // enforceClientControlPayload scans Ping and Pong application data without
@@ -2132,6 +2190,7 @@ func (r *wsRelay) enforceClientCEE(ctx context.Context, log *audit.Logger, msg [
 	}
 
 	ceeRes := ceeAdmission.Result
+	r.egress.session(SiteWSFrameSession, ceeRes)
 	sessionKey := ceeSessionKey(r.cfg, r.agent, r.clientIP, r.actorAuth)
 	var ceeRec session.Recorder
 	var ceeBlockAll bool
@@ -2265,16 +2324,23 @@ type wsClientTextOptions struct {
 // policy decision stops the frame and is not a block. A deadline is a block,
 // matching the relay loop's context.DeadlineExceeded path.
 func (r *wsRelay) handleClientTextResult(ctx context.Context, log *audit.Logger, scanInput []byte, dlpResult scanner.TextDLPResult, opts wsClientTextOptions) (halt, blocked bool) {
+	r.egress.text(dlpResult)
 	surface := opts.surface
 	if surface == "" || opts.crossMessage {
 		surface = "websocket_frame"
 	}
 	filteredMatches, audienceAllows := r.scanner.FilterTextDLPMatchesForDestination(dlpResult.Findings(), r.targetURL, surface)
+	if r.egress != nil {
+		r.egress.allows(r.egress.textSite, audienceAllows)
+	}
 	collectReceiptCredentialEvidence(ctx, audienceAllows)
 	if err := r.recordCredentialAudienceAllows(audienceAllows); err != nil {
 		return true, r.blockOnCredentialAudienceReceiptFailure(log, err)
 	}
 	if opts.crossMessage && r.blockCrossMessageRedaction(log, filteredMatches) {
+		if r.egress != nil {
+			r.egress.matches(r.egress.textSite, filteredMatches, true)
+		}
 		return true, true
 	}
 	filteredMatches = r.filterClientFrameDLPMatches(filteredMatches)
@@ -2282,7 +2348,11 @@ func (r *wsRelay) handleClientTextResult(ctx context.Context, log *audit.Logger,
 	if checker := r.scanner.AddressChecker(); checker != nil {
 		addrFindings = checker.CheckText(string(scanInput), r.agent).Findings
 	}
-	if r.handleClientTextFindings(log, filteredMatches, addrFindings) {
+	denied := r.handleClientTextFindings(log, filteredMatches, addrFindings)
+	if r.egress != nil {
+		r.egress.matches(r.egress.textSite, filteredMatches, denied)
+	}
+	if denied {
 		return true, true
 	}
 	if dlpResult.Incomplete || ctx.Err() != nil {
@@ -2358,6 +2428,10 @@ func (r *wsRelay) decideClientCrossMessageTextViewsSlot(ctx context.Context, log
 		r.scanner.EmitTextDLPWarnMatches(ctx, crossWarns)
 	}
 	crossDLP, audienceAllows := r.scanner.FilterTextDLPMatchesForDestination(crossDLP, r.targetURL, "websocket_frame")
+	r.egress.allows(SiteWSMessages, audienceAllows)
+	if r.egress != nil && unverified {
+		r.egress.recordIncompleteInspection()
+	}
 	collectReceiptCredentialEvidence(ctx, audienceAllows)
 	if err := r.recordCredentialAudienceAllows(audienceAllows); err != nil {
 		return true, r.blockOnCredentialAudienceReceiptFailure(log, err)
@@ -2373,11 +2447,14 @@ func (r *wsRelay) decideClientCrossMessageTextViewsSlot(ctx context.Context, log
 		}
 	}
 	if r.blockCrossMessageRedaction(log, crossDLP) {
+		r.egress.matches(SiteWSMessages, crossDLP, true)
 		return true, true
 	}
 
 	crossDLP = r.filterClientFrameDLPMatches(crossDLP)
-	if r.handleClientTextFindings(log, crossDLP, crossAddr) {
+	denied := r.handleClientTextFindings(log, crossDLP, crossAddr)
+	r.egress.matches(SiteWSMessages, crossDLP, denied)
+	if denied {
 		return true, true
 	}
 	if unverified || ctx.Err() != nil {
@@ -3163,6 +3240,7 @@ func (r *wsRelay) clientToUpstream(ctx context.Context, cancel context.CancelFun
 
 	baseCtx, nextStreamEvent, releaseStream := scanner.WithStreamSharedDecodes(ctx)
 	defer releaseStream()
+	defer func() { r.egress.close() }()
 	finishWarnings := func() {}
 	defer func() {
 		finishWarnings()
@@ -3170,6 +3248,8 @@ func (r *wsRelay) clientToUpstream(ctx context.Context, cancel context.CancelFun
 	}()
 	for {
 		finishWarnings()
+		r.egress.close()
+		r.egress = nil
 		nextStreamEvent()
 		ctx = baseCtx
 		r.clientFrameAdmission.NativeLease.Release()
@@ -3350,6 +3430,10 @@ func (r *wsRelay) clientToUpstream(ctx context.Context, cancel context.CancelFun
 				blocked = true
 				return
 			}
+			r.egress = r.proxy.newWSEgressTracker(ctx, r.cfg, r.scanner, r.egressTarget)
+			if r.egress != nil {
+				r.egress.textSite = SiteWSControl
+			}
 			if halt, policy := r.decideClientControlPayload(ctx, log, payload, &controlMsgTail); halt {
 				blocked = policy
 				return
@@ -3372,10 +3456,8 @@ func (r *wsRelay) clientToUpstream(ctx context.Context, cancel context.CancelFun
 				return
 			}
 			// Ping/Pong: forward to upstream (proxy is CLIENT to upstream).
-			err = r.writeReceiptFrame(ctx, boundaryUpstreamSend, func() error {
-				return wsutil.WriteClientMessage(r.upstreamConn, hdr.OpCode, payload)
-			})
-			if err != nil {
+			if err = r.writeClientEgressFrame(ctx, hdr.OpCode, payload); err != nil {
+				blocked = r.egress.refused()
 				return
 			}
 			bytesTransferred += int64(len(payload))
@@ -3468,6 +3550,7 @@ func (r *wsRelay) clientToUpstream(ctx context.Context, cancel context.CancelFun
 			// message is available for scanning before forwarding.
 			continue
 		}
+		r.egress = r.proxy.newWSEgressTracker(ctx, r.cfg, r.scanner, r.egressTarget)
 		resetReceiptCredentialEvidence(ctx)
 		r.resetCredentialAudienceAllows()
 		r.resetDroppedDLP()
@@ -3510,7 +3593,9 @@ func (r *wsRelay) clientToUpstream(ctx context.Context, cancel context.CancelFun
 			if isNativeCapacityStop(bodyResult.CredentialAudienceReceiptErr) {
 				return
 			}
-			if r.handleClientMessageBodyResult(log, buf, bodyResult) {
+			denied := r.handleClientMessageBodyResult(log, buf, bodyResult)
+			r.egress.body(bodyResult, denied)
+			if denied {
 				blocked = true
 				return
 			}
@@ -3543,6 +3628,9 @@ func (r *wsRelay) clientToUpstream(ctx context.Context, cancel context.CancelFun
 				scanMessage = msg
 			}
 			prevTail := crossMsgTail
+			if r.egress != nil && len(prevTail) > 0 {
+				r.egress.textSite = SiteWSMessages
+			}
 			prevCardTail := crossMsgCardTail
 			numberText, numberCard := extract.JSONNumberStreamViews(scanMessage)
 			if len(crossMsgNumberTail) > 0 && numberText != "" {
@@ -3652,10 +3740,8 @@ func (r *wsRelay) clientToUpstream(ctx context.Context, cancel context.CancelFun
 		if frag.Opcode != 0 {
 			opCode = frag.Opcode
 		}
-		err = r.writeReceiptFrame(ctx, boundaryUpstreamSend, func() error {
-			return wsutil.WriteClientMessage(r.upstreamConn, opCode, msg)
-		})
-		if err != nil {
+		if err = r.writeClientEgressFrame(ctx, opCode, msg); err != nil {
+			blocked = r.egress.refused()
 			return
 		}
 		bytesTransferred += int64(len(msg))
