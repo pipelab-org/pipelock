@@ -1335,6 +1335,13 @@ func (s *Server) Start(ctx context.Context) (startErr error) {
 	agentPorts := s.proxy.Ports()
 	agentListenerCount := len(agentPorts)
 	var agentListenerErrs chan error
+	type boundAgentListener struct {
+		name string
+		addr string
+		ln   net.Listener
+		srv  *http.Server
+	}
+	var boundAgentListeners []boundAgentListener
 	if agentListenerCount > 0 {
 		handler := s.proxy.Handler()
 		agentListenerErrs = make(chan error, agentListenerCount)
@@ -1347,9 +1354,13 @@ func (s *Server) Start(ctx context.Context) (startErr error) {
 			agentWriteTimeout = 0
 		}
 
+		boundAgentListeners = make([]boundAgentListener, 0, agentListenerCount)
 		for addr, name := range agentPorts {
 			ln, lnErr := (&net.ListenConfig{}).Listen(ctx, "tcp", addr)
 			if lnErr != nil {
+				for _, prev := range boundAgentListeners {
+					_ = prev.ln.Close()
+				}
 				err := wrapBindErrorNoDoctorHint(fmt.Sprintf("agents[%s].listen", name), addr, lnErr)
 				if s.sentry != nil {
 					s.sentry.CaptureError(err)
@@ -1362,17 +1373,27 @@ func (s *Server) Start(ctx context.Context) (startErr error) {
 			// Register with proxy so its shutdown goroutine gracefully
 			// stops agent servers alongside the main server.
 			s.proxy.RegisterAgentServer(srv)
-			lifecycleWG.Add(1)
-			go func(srv *http.Server, listener net.Listener) {
-				defer lifecycleWG.Done()
-				srvErr := srv.Serve(listener)
-				if errors.Is(srvErr, http.ErrServerClosed) {
-					srvErr = nil
-				}
-				agentListenerErrs <- srvErr
-			}(srv, ln)
-			_, _ = fmt.Fprintf(s.opts.Stderr, "pipelock: agent %q listening on %s\n", name, addr)
+			boundAgentListeners = append(boundAgentListeners, boundAgentListener{name: name, addr: addr, ln: ln, srv: srv})
 		}
+	}
+	// Activate WebSocket egress evidence before any WebSocket-capable listener
+	// (agent or main) begins serving, so early handshakes cannot precede the
+	// run's opening timestamp.
+	if s.wsEgressEvidence != nil {
+		s.wsEgressEvidence.ActivateCurrent()
+		s.wsEgressEvidence.Start(ctx, &lifecycleWG)
+	}
+	for _, agentLn := range boundAgentListeners {
+		lifecycleWG.Add(1)
+		go func(srv *http.Server, listener net.Listener) {
+			defer lifecycleWG.Done()
+			srvErr := srv.Serve(listener)
+			if errors.Is(srvErr, http.ErrServerClosed) {
+				srvErr = nil
+			}
+			agentListenerErrs <- srvErr
+		}(agentLn.srv, agentLn.ln)
+		_, _ = fmt.Fprintf(s.opts.Stderr, "pipelock: agent %q listening on %s\n", agentLn.name, agentLn.addr)
 	}
 
 	// License expiry applies to all paid resolutions, including CIDR profiles
@@ -1420,10 +1441,6 @@ func (s *Server) Start(ctx context.Context) (startErr error) {
 	// running; the main proxy begins serving immediately below. Type=notify-reload
 	// uses this point for startup readiness.
 	mainListenerActive = true
-	if s.wsEgressEvidence != nil {
-		s.wsEgressEvidence.ActivateCurrent()
-		s.wsEgressEvidence.Start(ctx, &lifecycleWG)
-	}
 	sdNotifyOrLog(s.opts.Stderr, "READY=1")
 	readyNotified = true
 	s.markStartupNotified()

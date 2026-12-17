@@ -16,6 +16,7 @@ import (
 	"testing"
 
 	"github.com/luckyPipewrench/pipelock/internal/config"
+	"github.com/luckyPipewrench/pipelock/internal/contract/egress"
 	"github.com/luckyPipewrench/pipelock/internal/metrics"
 	"github.com/luckyPipewrench/pipelock/internal/proxy"
 	"github.com/luckyPipewrench/pipelock/internal/scanner"
@@ -209,6 +210,7 @@ func TestServerWebSocketEgressEvidenceReloadRegistryAndRequiredGate(t *testing.T
 		cfg2 := config.Defaults()
 		cfg2.WebSocketProxy.Enabled = true
 		cfg2.CrossRequestDetection.Enabled = true
+		cfg2.CrossRequestDetection.FragmentReassembly.Enabled = true
 		cfg2.FlightRecorder.Enabled = true
 		cfg2.FlightRecorder.Dir = cfg.FlightRecorder.Dir
 		cfg2.DLP.ScanEnv = false
@@ -228,6 +230,189 @@ func TestServerWebSocketEgressEvidenceReloadRegistryAndRequiredGate(t *testing.T
 		}
 		if secondDoc.Report.Status != "checked_no_findings" {
 			t.Fatalf("expected checked_no_findings after reload, got %+v", secondDoc)
+		}
+	})
+
+	t.Run("entropy_only_cross_request_omits_fragment_session_sites", func(t *testing.T) {
+		_, priv, err := ed25519.GenerateKey(rand.Reader)
+		if err != nil {
+			t.Fatal(err)
+		}
+		cfg := config.Defaults()
+		cfg.WebSocketProxy.Enabled = true
+		cfg.CrossRequestDetection.Enabled = true
+		cfg.CrossRequestDetection.EntropyBudget.Enabled = true
+		cfg.CrossRequestDetection.FragmentReassembly.Enabled = false
+		cfg.FlightRecorder.Enabled = true
+		cfg.FlightRecorder.Dir = t.TempDir()
+		cfg.DLP.ScanEnv = false
+		cfg.Internal = nil
+
+		reg, err := proxy.WebSocketEgressRegistryForConfig(cfg)
+		if err != nil {
+			t.Fatalf("WebSocketEgressRegistryForConfig: %v", err)
+		}
+		if _, ok := reg.Lookup(proxy.SiteWSHandshakeSession); ok {
+			t.Fatal("entropy-only config must not register SiteWSHandshakeSession")
+		}
+		if _, ok := reg.Lookup(proxy.SiteWSFrameSession); ok {
+			t.Fatal("entropy-only config must not register SiteWSFrameSession")
+		}
+		if webSocketSiteEnabled(cfg, proxy.SiteWSHandshakeSession) || webSocketSiteEnabled(cfg, proxy.SiteWSFrameSession) {
+			t.Fatal("entropy-only config must not enable WebSocket fragment session sites")
+		}
+
+		sc := scanner.MustNew(cfg)
+		defer sc.Close()
+		m := metrics.New()
+		mgr, err := newWebSocketEgressEvidenceManager(cfg, priv, sc, m)
+		if err != nil {
+			t.Fatalf("newWebSocketEgressEvidenceManager: %v", err)
+		}
+		mgr.healthCheckFn = func() bool { return true }
+		mgr.ActivateCurrent()
+		if err := mgr.Close(false); err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+		wantRegHash, err := egress.RegistryHash(reg)
+		if err != nil {
+			t.Fatalf("RegistryHash: %v", err)
+		}
+		doc := readWSReportFile(t, cfg.FlightRecorder.Dir)
+		if doc.RegistryHash != wantRegHash {
+			t.Fatalf("RegistryHash = %s, want entropy-only registry hash %s", doc.RegistryHash, wantRegHash)
+		}
+		if doc.Report.Status != "checked_no_findings" {
+			t.Fatalf("expected checked_no_findings for active non-fragment sites, got %+v", doc)
+		}
+	})
+
+	t.Run("prepare_rotate_faults_and_required_startup_failure", func(t *testing.T) {
+		// Required-mode startup must fail closed when WebSocket egress evidence
+		// initialization fails.
+		failDir := t.TempDir()
+		failRecDir := filepath.Join(failDir, "receipts")
+		if err := os.MkdirAll(failRecDir, 0o750); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(failRecDir, egressEvidenceSubdir), []byte("blocker"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		failKey := writeTestReceiptSigningKey(t, failDir)
+		failYAML := strings.Join([]string{
+			"mode: balanced",
+			"dlp:",
+			"  scan_env: false",
+			"websocket_proxy:",
+			"  enabled: true",
+			"flight_recorder:",
+			"  enabled: true",
+			"  require_receipts: true",
+			"  dir: " + failRecDir,
+			"  signing_key_path: " + failKey,
+		}, "\n") + "\n"
+		failCfgPath := filepath.Join(failDir, "pipelock.yaml")
+		if err := os.WriteFile(failCfgPath, []byte(failYAML), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		var fOut, fErr bytes.Buffer
+		if _, err := NewServer(ServerOpts{
+			ConfigFile: failCfgPath, Listen: freeLoopbackAddr(t), ListenChanged: true, Stdout: &fOut, Stderr: &fErr,
+		}); err == nil {
+			t.Fatal("expected NewServer to reject startup when required websocket egress evidence init fails")
+		}
+
+		// With an active server running both reverse-proxy and WebSocket managers,
+		// force wsEgressEvidence.PrepareRotate to fail while reverse-proxy succeeds.
+		upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(http.StatusOK)
+		}))
+		defer upstream.Close()
+		dir := t.TempDir()
+		recDir := filepath.Join(dir, "receipts")
+		keyPath := writeTestReceiptSigningKey(t, dir)
+		cfgYAML := strings.Join([]string{
+			"mode: balanced",
+			"dlp:",
+			"  scan_env: false",
+			"websocket_proxy:",
+			"  enabled: true",
+			"reverse_proxy:",
+			"  enabled: true",
+			"  listen: " + freeLoopbackAddr(t),
+			"  upstream: " + upstream.URL,
+			"flight_recorder:",
+			"  enabled: true",
+			"  dir: " + recDir,
+			"  signing_key_path: " + keyPath,
+		}, "\n") + "\n"
+		cfgPath := filepath.Join(dir, "pipelock.yaml")
+		if err := os.WriteFile(cfgPath, []byte(cfgYAML), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		var stdout, stderr bytes.Buffer
+		srv, err := NewServer(ServerOpts{
+			ConfigFile: cfgPath, Listen: freeLoopbackAddr(t), ListenChanged: true, Stdout: &stdout, Stderr: &stderr,
+		})
+		if err != nil {
+			t.Fatalf("NewServer: %v\nstderr:\n%s", err, stderr.String())
+		}
+		defer srv.cleanup()
+		if srv.wsEgressEvidence == nil || srv.egressEvidence == nil {
+			t.Fatal("expected both reverse-proxy and websocket egress evidence managers")
+		}
+		initialHash := srv.proxy.CurrentConfig().CanonicalPolicyHash()
+		initialRP := srv.egressEvidence.RunPtr().Load()
+		initialWS := srv.wsEgressEvidence.RunPtr().Load()
+
+		// Inject a PrepareRotate fault only on the WebSocket manager via a
+		// non-directory path; reverse-proxy PrepareRotate still stages cleanly
+		// and must be aborted if required-mode WebSocket preparation fails.
+		origWSRecDir := srv.wsEgressEvidence.recDir
+		brokenWSPath := filepath.Join(dir, "broken-ws-recdir")
+		if err := os.WriteFile(brokenWSPath, []byte("not-a-dir"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		srv.wsEgressEvidence.recDir = brokenWSPath
+
+		reqCfg := srv.proxy.CurrentConfig().Clone()
+		reqCfg.FlightRecorder.RequireReceipts = true
+		if err := srv.Reload(reqCfg); err == nil || !strings.Contains(err.Error(), "websocket egress evidence run preparation failed") {
+			t.Fatalf("expected required reload rejection on ws PrepareRotate fault, got: %v", err)
+		}
+		if srv.proxy.CurrentConfig().CanonicalPolicyHash() != initialHash {
+			t.Fatal("failed required reload mutated live proxy config")
+		}
+		if srv.egressEvidence.RunPtr().Load() != initialRP || srv.wsEgressEvidence.RunPtr().Load() != initialWS {
+			t.Fatal("failed required reload mutated live run pointers")
+		}
+
+		// In best-effort mode, the same fault publishes the new policy, detaches
+		// the WebSocket run, reports unverified, and recovers on the next reload.
+		bestCfg := srv.proxy.CurrentConfig().Clone()
+		bestCfg.WebSocketProxy.MaxMessageBytes = 128 * 1024
+		if err := srv.Reload(bestCfg); err != nil {
+			t.Fatalf("best-effort reload should succeed despite ws PrepareRotate fault: %v", err)
+		}
+		if srv.proxy.CurrentConfig().WebSocketProxy.MaxMessageBytes != 128*1024 {
+			t.Fatal("best-effort reload did not publish new policy")
+		}
+		if srv.wsEgressEvidence.RunPtr().Load() != nil {
+			t.Fatal("expected detached nil WebSocket run pointer after best-effort PrepareRotate fault")
+		}
+		if wsStats, ok := srv.wsEgressEvidence.Stats(); !ok || wsStats.CurrentRun == nil || wsStats.CurrentRun.Status != "unverified" {
+			t.Fatalf("expected unverified WebSocket stats while detached, got %+v (ok=%v)", wsStats, ok)
+		}
+
+		// Restore ws recDir and reload again: WebSocket evidence must recover.
+		srv.wsEgressEvidence.recDir = origWSRecDir
+		recoverCfg := srv.proxy.CurrentConfig().Clone()
+		recoverCfg.WebSocketProxy.MaxMessageBytes = 256 * 1024
+		if err := srv.Reload(recoverCfg); err != nil {
+			t.Fatalf("recovery reload failed: %v", err)
+		}
+		if srv.wsEgressEvidence.RunPtr().Load() == nil {
+			t.Fatal("expected WebSocket run pointer to recover on next successful reload")
 		}
 	})
 

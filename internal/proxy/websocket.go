@@ -66,6 +66,7 @@ func getWSSemaphore(capacity int) *tunnelSemaphore {
 type wsRelay struct {
 	egress                 *wsEgressTracker // owned by the client relay goroutine
 	egressTarget           *url.URL
+	serverPolicyHash       string
 	clientConn             net.Conn
 	upstreamConn           net.Conn
 	scanner                *scanner.Scanner
@@ -363,7 +364,7 @@ func (p *Proxy) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 	// and resolveAgent() could read different registries. The contract
 	// loader is captured for the handshake gate; per-frame scanning stays
 	// independent and unchanged.
-	resolved, id, envEmitter, snapshotContractLoader, r, releaseLicense := p.resolveAgentRuntimeFromRequest(r)
+	resolved, id, envEmitter, snapshotContractLoader, r, releaseLicense, serverPolicyHash := p.resolveWebSocketAgentRuntime(r)
 	defer releaseLicense()
 	cfg := resolved.Config
 	agent := id.Name
@@ -488,7 +489,7 @@ func (p *Proxy) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 		Method: "WS", URL: scanURL, ClientIP: clientIP,
 		RequestID: requestID, Agent: agent, Transport: TransportWS, PolicyHash: cfg.CanonicalPolicyHash(),
 	})
-	evidence := p.newWSEgressTracker(wsScanCtx, cfg, sc, parsed)
+	evidence := p.newWSEgressTrackerForPolicy(wsScanCtx, cfg, serverPolicyHash, sc, parsed)
 	defer evidence.close()
 	if evidence != nil {
 		wsScanCtx = context.WithValue(wsScanCtx, wsEgressKey{}, evidence)
@@ -1404,29 +1405,30 @@ func (p *Proxy) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 	}
 
 	relay := &wsRelay{
-		egressTarget:    parsed,
-		clientConn:      clientConn,
-		upstreamConn:    upstreamConn,
-		scanner:         sc,
-		proxy:           p,
-		receiptShard:    selectedReceiptShard,
-		requestActionID: actionID,
-		cfg:             cfg,
-		redaction:       p.currentRedactionRuntimeFor(cfg),
-		agent:           agent,
-		metricAgent:     id.Profile,
-		actorAuth:       id.Auth,
-		correlation:     correlation,
-		clientIP:        clientIP,
-		requestID:       requestID,
-		targetURL:       targetURL,
-		hostname:        strings.ToLower(parsed.Hostname()),
-		path:            parsed.Path,
-		maxMsg:          cfg.WebSocketProxy.MaxMessageBytes,
-		scanText:        scanTextFrames,
-		allowBinary:     cfg.WebSocketProxy.AllowBinaryFrames,
-		rec:             wsRec,
-		taintSessionKey: responseTaintSessionKey(cfg, agent, clientIP, id.Auth),
+		egressTarget:     parsed,
+		serverPolicyHash: serverPolicyHash,
+		clientConn:       clientConn,
+		upstreamConn:     upstreamConn,
+		scanner:          sc,
+		proxy:            p,
+		receiptShard:     selectedReceiptShard,
+		requestActionID:  actionID,
+		cfg:              cfg,
+		redaction:        p.currentRedactionRuntimeFor(cfg),
+		agent:            agent,
+		metricAgent:      id.Profile,
+		actorAuth:        id.Auth,
+		correlation:      correlation,
+		clientIP:         clientIP,
+		requestID:        requestID,
+		targetURL:        targetURL,
+		hostname:         strings.ToLower(parsed.Hostname()),
+		path:             parsed.Path,
+		maxMsg:           cfg.WebSocketProxy.MaxMessageBytes,
+		scanText:         scanTextFrames,
+		allowBinary:      cfg.WebSocketProxy.AllowBinaryFrames,
+		rec:              wsRec,
+		taintSessionKey:  responseTaintSessionKey(cfg, agent, clientIP, id.Auth),
 	}
 	// Per-frame request_policy reuses the handshake route inputs: the escaped
 	// path the handshake gate matched on and a clone of the upgrade headers (for
@@ -3439,7 +3441,7 @@ func (r *wsRelay) clientToUpstream(ctx context.Context, cancel context.CancelFun
 			if ctx.Err() != nil {
 				return
 			}
-			r.egress = r.proxy.newWSEgressTracker(ctx, r.cfg, r.scanner, r.egressTarget)
+			r.egress = r.proxy.newWSEgressTrackerForPolicy(ctx, r.cfg, r.serverPolicyHash, r.scanner, r.egressTarget)
 			if r.egress != nil {
 				r.egress.textSite = SiteWSControl
 			}
@@ -3565,7 +3567,7 @@ func (r *wsRelay) clientToUpstream(ctx context.Context, cancel context.CancelFun
 			// message is available for scanning before forwarding.
 			continue
 		}
-		r.egress = r.proxy.newWSEgressTracker(ctx, r.cfg, r.scanner, r.egressTarget)
+		r.egress = r.proxy.newWSEgressTrackerForPolicy(ctx, r.cfg, r.serverPolicyHash, r.scanner, r.egressTarget)
 		resetReceiptCredentialEvidence(ctx)
 		r.resetCredentialAudienceAllows()
 		r.resetDroppedDLP()

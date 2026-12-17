@@ -12,7 +12,9 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -29,6 +31,7 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/recorder"
 	"github.com/luckyPipewrench/pipelock/internal/redact"
 	"github.com/luckyPipewrench/pipelock/internal/scanner"
+	"github.com/luckyPipewrench/pipelock/internal/testwait"
 )
 
 func wsTestIntent(site egressevidence.Site) egressevidence.Decision {
@@ -287,7 +290,16 @@ func TestWebSocketEgressEvidenceRequiredHandshake(t *testing.T) {
 	addr := strings.TrimPrefix(srv.URL, "http://")
 	assertWSHandshakeStatus(t, f.addr, addr, http.StatusServiceUnavailable)
 	run := f.start(t, "unavailable")
-	run.Interrupt()
+	// Trigger a terminal writer fault (closed recorder) rather than a
+	// report-only interruption so required-mode handshakes fail closed with 503.
+	if err := f.cfg.Recorder.Close(); err != nil {
+		t.Fatal(err)
+	}
+	site, _ := run.Registry().Lookup(SiteWSURLTarget)
+	_, _ = run.Before(t.Context(), wsTestIntent(site))
+	if run.WriterHealthError() == nil {
+		t.Fatal("expected terminal writer health error after closed recorder write")
+	}
 	assertWSHandshakeStatus(t, f.addr, addr, http.StatusServiceUnavailable)
 	if calls.Load() != 0 {
 		t.Fatal("upstream received a refused handshake")
@@ -785,6 +797,8 @@ func TestWebSocketEgressEvidenceReviewRegressions(t *testing.T) {
 		f := newWSEvidenceFixture(t, func(cfg *config.Config) {
 			cfg.FlightRecorder.RequireReceipts = false
 		})
+		backend, delivered, done := wsEvidenceEchoCaptureBackend(t)
+		f.backend = backend
 		oldRun := f.start(t, "pre-reload")
 		c := f.dial(t)
 		if wsEvidenceEcho(t, c, "before-reload") != "before-reload" {
@@ -820,6 +834,7 @@ func TestWebSocketEgressEvidenceReviewRegressions(t *testing.T) {
 		if err != nil || frame.Header.OpCode != ws.OpClose {
 			t.Fatalf("expected close on stale socket after required reload, got %v, %v", frame.Header, err)
 		}
+		assertWSEvidenceDeliveredExact(t, delivered, done, []string{"before-reload"})
 		if newRun.Interrupted() {
 			t.Fatal("stale pre-reload socket interrupted healthy post-reload required run")
 		}
@@ -829,6 +844,8 @@ func TestWebSocketEgressEvidenceReviewRegressions(t *testing.T) {
 		f := newWSEvidenceFixture(t, func(cfg *config.Config) {
 			cfg.FlightRecorder.RequireReceipts = false
 		})
+		backend, delivered, done := wsEvidenceEchoCaptureBackend(t)
+		f.backend = backend
 		oldRun := f.start(t, "pre-reload-pub")
 		if oldRun.RequiresReceipts() {
 			t.Fatal("expected best-effort pre-reload run")
@@ -876,8 +893,140 @@ func TestWebSocketEgressEvidenceReviewRegressions(t *testing.T) {
 		if err != nil || frame.Header.OpCode != ws.OpClose {
 			t.Fatalf("expected close on stale socket during required reload publication, got %v, %v", frame.Header, err)
 		}
+		assertWSEvidenceDeliveredExact(t, delivered, done, []string{"before-reload"})
 		if newRun.Interrupted() {
 			t.Fatal("stale socket interrupted required replacement run during reload publication")
+		}
+	})
+
+	t.Run("skipped_text_inspection_marks_report_unverified_without_blocking_next_required_handshake", func(t *testing.T) {
+		f := newWSEvidenceFixture(t, func(cfg *config.Config) {
+			cfg.WebSocketProxy.ScanTextFrames = ptrBool(false)
+			cfg.FlightRecorder.RequireReceipts = true
+		})
+		run := f.startWithRequired(t, "skip-text-required", true)
+		c1 := f.dial(t)
+		if wsEvidenceEcho(t, c1, "unscanned-frame") != "unscanned-frame" {
+			t.Fatal("first frame failed with scan_text_frames=false")
+		}
+		_ = c1.Close()
+		if !run.Interrupted() {
+			t.Fatal("expected skipped text inspection to mark run interrupted")
+		}
+		// Storage/signing is healthy, so the next required handshake must still
+		// succeed rather than failing with 503, while the report stays unverified.
+		c2 := f.dial(t)
+		if wsEvidenceEcho(t, c2, "next-handshake") != "next-handshake" {
+			t.Fatal("subsequent required handshake failed after skipped text inspection")
+		}
+		_ = c2.Close()
+		f.stop()
+		start, end := run.Seal()
+		observeAllReverseSites(t, run, start, end)
+		if run.Report().Status != "unverified" {
+			t.Fatalf("expected unverified report after skipped text inspection, got %+v", run.Report())
+		}
+	})
+
+	t.Run("best_effort_stale_socket_preserves_signing_for_fresh_connections", func(t *testing.T) {
+		f := newWSEvidenceFixture(t, func(cfg *config.Config) {
+			cfg.Enforce = ptrBool(false)
+			cfg.FlightRecorder.RequireReceipts = false
+			cfg.RequestBodyScanning.Action = config.ActionWarn
+		})
+		oldRun := f.start(t, "best-effort-old")
+		stale := f.dial(t)
+		if wsEvidenceEcho(t, stale, "before-reload") != "before-reload" {
+			t.Fatal("initial echo failed")
+		}
+		wsEvidenceDrain(t, oldRun)
+
+		// Reload policy hash in best-effort mode.
+		newCfg := f.p.CurrentConfig().Clone()
+		newCfg.WebSocketProxy.MaxMessageBytes = 128 * 1024
+		newSc := scanner.MustNew(newCfg)
+		t.Cleanup(newSc.Close)
+		f.p.cfgPtr.Store(newCfg)
+		f.p.scannerPtr.Store(newSc)
+
+		reg, err := WebSocketEgressRegistry()
+		if err != nil {
+			t.Fatal(err)
+		}
+		f.cfg.PolicyHash = newCfg.CanonicalPolicyHash()
+		f.cfg.Authorize = AuthorizeWebSocketEgressDecision(reg, newCfg, newSc)
+		newRun := f.start(t, "best-effort-new")
+
+		// Stale socket sends under pre-reload policy: marks report unverified.
+		if wsEvidenceEcho(t, stale, "stale-frame") != "stale-frame" {
+			t.Fatal("stale best-effort socket stopped forwarding")
+		}
+		_ = stale.Close()
+		if !newRun.Interrupted() {
+			t.Fatal("expected stale best-effort socket to interrupt newRun report")
+		}
+
+		// Fresh socket under the current policy must still sign its decisions.
+		fresh := f.dial(t)
+		if wsEvidenceEcho(t, fresh, wsMarker) != wsMarker {
+			t.Fatal("fresh best-effort socket failed")
+		}
+		_ = fresh.Close()
+		wsEvidenceDrain(t, newRun)
+		f.stop()
+		start, end := newRun.Seal()
+		observeAllReverseSites(t, newRun, start, end)
+		rep := newRun.Report()
+		if rep.Status != "unverified" {
+			t.Fatalf("expected unverified report due to stale socket gap, got %+v", rep)
+		}
+		if rep.Observed.Decisions == 0 || !rep.Observed.PairedAll {
+			t.Fatalf("expected fresh connection decisions to stay signed and paired on newRun, got %+v", rep.Observed)
+		}
+	})
+
+	t.Run("agent_override_policy_hash_admitted_and_inflight_required_cutover_refused", func(t *testing.T) {
+		f := newWSEvidenceFixture(t, func(cfg *config.Config) {
+			cfg.FlightRecorder.RequireReceipts = true
+		})
+		run := f.startWithRequired(t, "agent-override-required", true)
+		serverHash := f.p.CurrentConfig().CanonicalPolicyHash()
+
+		// Simulate an agent profile overriding enforce:false, which alters the
+		// resolved config's CanonicalPolicyHash while sharing the server run.
+		agentCfg := f.p.CurrentConfig().Clone()
+		agentCfg.Enforce = ptrBool(false)
+		if agentCfg.CanonicalPolicyHash() == serverHash {
+			t.Fatal("precondition: enforce override must alter canonical policy hash")
+		}
+		target := &url.URL{Scheme: "wss", Host: "api.vendor.example"}
+		tracker := f.p.newWSEgressTrackerForPolicy(t.Context(), agentCfg, serverHash, f.p.ScannerPtr().Load(), target)
+		if tracker.refused() || tracker.run != run {
+			t.Fatalf("fresh agent-override upgrade was refused: refused=%v runMatch=%v", tracker.refused(), tracker.run == run)
+		}
+		tracker.close()
+
+		// A pre-reload serverPolicyHash must still be rejected.
+		staleTracker := f.p.newWSEgressTrackerForPolicy(t.Context(), agentCfg, "stale-pre-reload-hash", f.p.ScannerPtr().Load(), target)
+		if !staleTracker.refused() || staleTracker.run != nil {
+			t.Fatalf("stale pre-reload serverPolicyHash was not refused: refused=%v run=%v", staleTracker.refused(), staleTracker.run)
+		}
+		staleTracker.close()
+
+		// Release-time cutover: a tracker admitted under best-effort must be
+		// refused once a required replacement run is published before write.
+		f2 := newWSEvidenceFixture(t, func(cfg *config.Config) {
+			cfg.FlightRecorder.RequireReceipts = false
+		})
+		_ = f2.start(t, "cutover-old")
+		inflight := f2.p.newWSEgressTrackerForPolicy(t.Context(), f2.p.CurrentConfig(), f2.p.CurrentConfig().CanonicalPolicyHash(), f2.p.ScannerPtr().Load(), target)
+		defer inflight.close()
+		if inflight.refused() {
+			t.Fatal("precondition: best-effort tracker should not be refused before reload")
+		}
+		_ = f2.startWithRequired(t, "cutover-new-required", true)
+		if !inflight.refused() {
+			t.Fatal("expected in-flight best-effort tracker to fail closed at release after required run publication")
 		}
 	})
 
@@ -920,4 +1069,67 @@ func TestWebSocketEgressEvidenceReviewRegressions(t *testing.T) {
 		relay.egress.finish(true)
 		f.pair(t, run2, SiteWSMessages, egressevidence.FindingObserve, egressevidence.ByteFormOriginal)
 	})
+}
+
+func wsEvidenceEchoCaptureBackend(t *testing.T) (string, func() []string, <-chan struct{}) {
+	t.Helper()
+	var (
+		mu       sync.Mutex
+		messages []string
+		once     sync.Once
+	)
+	done := make(chan struct{})
+	lc := net.ListenConfig{}
+	ln, err := lc.Listen(t.Context(), "tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	srv := &http.Server{
+		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			conn, _, _, upgradeErr := ws.UpgradeHTTP(r, w)
+			if upgradeErr != nil {
+				return
+			}
+			defer func() {
+				_ = conn.Close()
+				once.Do(func() { close(done) })
+			}()
+			for {
+				msg, op, readErr := wsutil.ReadClientData(conn)
+				if readErr != nil {
+					return
+				}
+				if op == ws.OpText || op == ws.OpBinary {
+					mu.Lock()
+					messages = append(messages, string(msg))
+					mu.Unlock()
+					if writeErr := wsutil.WriteServerMessage(conn, op, msg); writeErr != nil {
+						return
+					}
+				}
+			}
+		}),
+		ReadHeaderTimeout: 5 * time.Second,
+	}
+	go func() { _ = srv.Serve(ln) }()
+	t.Cleanup(func() { _ = srv.Close() })
+	snapshot := func() []string {
+		mu.Lock()
+		defer mu.Unlock()
+		return slices.Clone(messages)
+	}
+	return ln.Addr().String(), snapshot, done
+}
+
+func assertWSEvidenceDeliveredExact(t *testing.T, snapshot func() []string, done <-chan struct{}, want []string) {
+	t.Helper()
+	select {
+	case <-done:
+	case <-time.After(testwait.Deadline(3 * time.Second)):
+		t.Fatal("capture backend did not observe relay close")
+	}
+	got := snapshot()
+	if !slices.Equal(got, want) {
+		t.Fatalf("upstream backend delivered %v, want %v", got, want)
+	}
 }

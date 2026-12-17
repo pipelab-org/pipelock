@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"net"
+	"net/http"
 	"net/url"
 	"strings"
 	"sync/atomic"
@@ -15,9 +16,12 @@ import (
 
 	"github.com/luckyPipewrench/pipelock/internal/config"
 	"github.com/luckyPipewrench/pipelock/internal/contract/egresswriter"
+	contractruntime "github.com/luckyPipewrench/pipelock/internal/contract/runtime"
 	"github.com/luckyPipewrench/pipelock/internal/destination"
+	"github.com/luckyPipewrench/pipelock/internal/edition"
 	"github.com/luckyPipewrench/pipelock/internal/egressevidence"
 	"github.com/luckyPipewrench/pipelock/internal/egressobserve"
+	"github.com/luckyPipewrench/pipelock/internal/envelope"
 	"github.com/luckyPipewrench/pipelock/internal/metrics"
 	"github.com/luckyPipewrench/pipelock/internal/receiptcontent"
 	"github.com/luckyPipewrench/pipelock/internal/scanner"
@@ -45,10 +49,11 @@ func WebSocketEgressRegistry() (*egressevidence.Registry, error) {
 }
 
 // WebSocketEgressRegistryForConfig scopes the registry to the configured
-// WebSocket boundary set. Cross-request session sites are omitted when
-// cross_request_detection is disabled so reports never claim unchecked sites.
+// WebSocket boundary set. Cross-request session sites are included only when
+// cross_request_detection and fragment_reassembly are both enabled, so
+// entropy-only configs never claim fragment-DLP coverage that did not run.
 func WebSocketEgressRegistryForConfig(cfg *config.Config) (*egressevidence.Registry, error) {
-	return webSocketEgressRegistry(cfg != nil && cfg.CrossRequestDetection.Enabled)
+	return webSocketEgressRegistry(cfg != nil && cfg.CrossRequestDetection.Enabled && cfg.CrossRequestDetection.FragmentReassembly.Enabled)
 }
 
 func webSocketEgressRegistry(includeSession bool) (*egressevidence.Registry, error) {
@@ -164,14 +169,51 @@ func (p *Proxy) SetWSEgressEvidenceRotate(fn func(*egresswriter.Run) (*egresswri
 // Only the client relay goroutine owns the current message's tracker.
 type wsEgressTracker struct {
 	reverseEgressTracker
+	proxy         *Proxy
 	failed        bool
 	headerMatches []scanner.TextDLPMatch
 	textSite      egressevidence.SiteID
 }
 
+func (p *Proxy) resolveWebSocketAgentRuntime(r *http.Request) (*edition.ResolvedAgent, edition.AgentIdentity, *envelope.Emitter, *contractruntime.Loader, *http.Request, context.CancelFunc, string) {
+	p.reloadMu.RLock()
+	defer p.reloadMu.RUnlock()
+	resolved, id := p.resolveAgentFromRequest(r)
+	ctx, release := agentLicenseContext(r.Context(), resolved)
+	serverPolicyHash := ""
+	if cfg := p.CurrentConfig(); cfg != nil {
+		serverPolicyHash = cfg.CanonicalPolicyHash()
+	}
+	return resolved, id, p.envelopeEmitterPtr.Load(), p.contractLoaderPtr.Load(), r.WithContext(ctx), release, serverPolicyHash
+}
+
+func (p *Proxy) wsEgressRequiresReceiptsNow() bool {
+	if p == nil {
+		return false
+	}
+	if liveCfg := p.CurrentConfig(); liveCfg != nil && liveCfg.FlightRecorder.RequireReceipts {
+		return true
+	}
+	if p.wsEgressRunPtr != nil && p.wsEgressRunPtr.Load().RequiresReceipts() {
+		return true
+	}
+	return false
+}
+
 func (p *Proxy) newWSEgressTracker(ctx context.Context, cfg *config.Config, sc *scanner.Scanner, target *url.URL) *wsEgressTracker {
+	policyHash := ""
+	if cfg != nil {
+		policyHash = cfg.CanonicalPolicyHash()
+	}
+	return p.newWSEgressTrackerForPolicy(ctx, cfg, policyHash, sc, target)
+}
+
+func (p *Proxy) newWSEgressTrackerForPolicy(ctx context.Context, cfg *config.Config, serverPolicyHash string, sc *scanner.Scanner, target *url.URL) *wsEgressTracker {
 	if p == nil || p.wsEgressRunPtr == nil {
 		return nil
+	}
+	if serverPolicyHash == "" && cfg != nil {
+		serverPolicyHash = cfg.CanonicalPolicyHash()
 	}
 	cfgRequired := cfg.FlightRecorder.RequireReceipts
 	liveCfg := p.CurrentConfig()
@@ -182,26 +224,36 @@ func (p *Proxy) newWSEgressTracker(ctx context.Context, cfg *config.Config, sc *
 		sc:       sc,
 		upstream: target,
 		actionID: receiptcontent.NewGeneratedID().String(),
-	}, textSite: SiteWSText}
+	}, proxy: p, textSite: SiteWSText}
 	for range 4 {
 		run := p.wsEgressRunPtr.Load()
 		if run.RequiresReceipts() {
 			t.required = true
 		}
 		release, ok := run.BeginUse()
+		if ok && p.wsEgressRunPtr.Load() != run {
+			release()
+			continue
+		}
 		if !ok {
 			if p.wsEgressRunPtr.Load() != run {
 				continue
 			}
 			break
 		}
-		health := run.HealthError()
-		if !run.MatchesPolicy(cfg.CanonicalPolicyHash(), cfgRequired) || t.required != cfgRequired {
+		// Consult WriterHealthError rather than HealthError so report-only
+		// interruptions (such as configured scan_text_frames=false inspection
+		// gaps or a pre-reload best-effort socket) keep the run's report
+		// unverified without blocking or detaching healthy subsequent
+		// admissions while storage/signing itself remains healthy.
+		health := run.WriterHealthError()
+		if !run.MatchesPolicy(serverPolicyHash, cfgRequired) || t.required != cfgRequired {
 			// A stale socket pinned to a pre-reload policy must never poison a
 			// healthy replacement run when required mode will refuse this frame,
 			// including during the reload publication interval before cfgPtr swaps.
-			// Under best-effort, interrupt the run because the frame may forward
-			// without a signed ticket.
+			// Under best-effort, interrupt the run so the report records the
+			// untracked stale-socket gap while current-policy connections keep
+			// signing via WriterHealthError above.
 			if !t.required {
 				run.Interrupt()
 			}
@@ -233,7 +285,18 @@ func (p *Proxy) newWSEgressTracker(ctx context.Context, cfg *config.Config, sc *
 	return t
 }
 
-func (t *wsEgressTracker) refused() bool { return t != nil && t.required && t.failed }
+func (t *wsEgressTracker) refused() bool {
+	if t == nil {
+		return false
+	}
+	if !t.required && t.proxy != nil && t.proxy.wsEgressRequiresReceiptsNow() {
+		// Enforce required-receipt cutover at release: an in-flight message
+		// admitted under best-effort before a required-receipt reload must not
+		// be written upstream without a confirmed required-persistence ticket.
+		return true
+	}
+	return t.required && t.failed
+}
 
 func (t *wsEgressTracker) recordIncompleteInspection() {
 	if t != nil {

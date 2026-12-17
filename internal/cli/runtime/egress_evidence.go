@@ -412,7 +412,7 @@ func webSocketSiteEnabled(cfg *config.Config, siteID egressevidence.SiteID) bool
 	case proxy.SiteWSURLTarget, proxy.SiteWSHeader:
 		return true
 	case proxy.SiteWSHandshakeSession, proxy.SiteWSFrameSession:
-		return cfg.CrossRequestDetection.Enabled
+		return cfg.CrossRequestDetection.Enabled && cfg.CrossRequestDetection.FragmentReassembly.Enabled
 	case proxy.SiteWSControl, proxy.SiteWSText, proxy.SiteWSMessages:
 		return scanText
 	case proxy.SiteWSContentOriginal, proxy.SiteWSContentNormalized, proxy.SiteWSContentPostTransform:
