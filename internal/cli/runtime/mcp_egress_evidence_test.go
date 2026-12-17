@@ -405,6 +405,148 @@ func TestMCPEgressEvidenceCommand(t *testing.T) {
 			t.Fatalf("v3 lock was not cleanly released after startup failure: %v\nstderr:\n%s", err, stderr)
 		}
 	})
+
+	t.Run("loopback_http_listener_required_receipts", func(t *testing.T) {
+		var hits atomic.Int32
+		upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			hits.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"jsonrpc":"2.0","id":1,"result":{"content":[{"type":"text","text":"ok"}]}}`))
+		}))
+		defer upstream.Close()
+
+		for _, format := range []string{"v3", "legacy"} {
+			t.Run(format, func(t *testing.T) {
+				hits.Store(0)
+				dir := t.TempDir()
+				rulesDir := filepath.Join(dir, "rules")
+				if err := os.MkdirAll(rulesDir, 0o750); err != nil {
+					t.Fatal(err)
+				}
+				cfgPath := filepath.Join(dir, "pipelock.yaml")
+				cfgYAML := "flight_recorder:\n  enabled: true\n  dir: " + dir +
+					"\n  receipt_format: " + format +
+					"\n  require_receipts: true\n  signing_key_path: " + key +
+					"\nrules:\n  rules_dir: " + rulesDir +
+					"\ncross_request_detection:\n  enabled: true\n  fragment_reassembly:\n    enabled: true" +
+					"\na2a_scanning:\n  enabled: true" +
+					"\nrequest_body_scanning:\n  enabled: true\n  scan_headers: true\n"
+				if err := os.WriteFile(cfgPath, []byte(cfgYAML), 0o600); err != nil {
+					t.Fatal(err)
+				}
+
+				pr, pw := io.Pipe()
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+
+				cmd := McpCmd()
+				cmd.SetContext(ctx)
+				cmd.SetOut(io.Discard)
+				cmd.SetErr(pw)
+				cmd.SetArgs([]string{
+					"proxy",
+					"--config", cfgPath,
+					"--listen", "127.0.0.1:0",
+					"--upstream", upstream.URL + "/mcp",
+				})
+				done := make(chan error, 1)
+				go func() {
+					err := cmd.Execute()
+					_ = pw.Close()
+					done <- err
+				}()
+
+				addrCh := make(chan string, 1)
+				stderrCh := make(chan string, 1)
+				go func() {
+					var buf strings.Builder
+					raw := make([]byte, 4096)
+					sentAddr := false
+					for {
+						n, rErr := pr.Read(raw)
+						if n > 0 {
+							buf.Write(raw[:n])
+							if !sentAddr {
+								for _, line := range strings.Split(buf.String(), "\n") {
+									const prefix = "MCP reverse proxy listening on "
+									if idx := strings.Index(line, prefix); idx >= 0 {
+										addr := strings.Fields(line[idx+len(prefix):])
+										if len(addr) > 0 {
+											addrCh <- addr[0]
+											sentAddr = true
+											break
+										}
+									}
+								}
+							}
+						}
+						if rErr != nil {
+							stderrCh <- buf.String()
+							return
+						}
+					}
+				}()
+
+				var listenAddr string
+				select {
+				case listenAddr = <-addrCh:
+				case err := <-done:
+					t.Fatalf("proxy exited before listening: err=%v stderr=%s", err, <-stderrCh)
+				case <-time.After(testwait.Deadline(10 * time.Second)):
+					cancel()
+					t.Fatalf("timed out waiting for MCP listener; stderr=%s", <-stderrCh)
+				}
+
+				reqBody := `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"read_note","arguments":{"path":"notes.txt"}}}`
+				req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, "http://"+listenAddr+"/mcp", strings.NewReader(reqBody))
+				if err != nil {
+					t.Fatal(err)
+				}
+				req.Header.Set("Content-Type", "application/json")
+				req.Header.Set("Accept", "application/json, text/event-stream")
+				resp, err := http.DefaultClient.Do(req)
+				if err != nil {
+					cancel()
+					t.Fatalf("POST %s: %v", listenAddr, err)
+				}
+				respBody, _ := io.ReadAll(resp.Body)
+				_ = resp.Body.Close()
+
+				cancel()
+				select {
+				case err := <-done:
+					if err != nil && !errors.Is(err, context.Canceled) {
+						t.Fatalf("proxy shutdown err = %v stderr = %s", err, <-stderrCh)
+					}
+				case <-time.After(testwait.Deadline(10 * time.Second)):
+					t.Fatal("timed out waiting for proxy shutdown")
+				}
+				<-stderrCh
+
+				if resp.StatusCode != http.StatusOK {
+					t.Fatalf("status = %d body = %q, want 200", resp.StatusCode, string(respBody))
+				}
+				if hits.Load() != 1 {
+					t.Fatalf("upstream hits = %d, want 1", hits.Load())
+				}
+				matches, err := filepath.Glob(filepath.Join(dir, egressEvidenceSubdir, "mcp_http_listener-*-last-report.json"))
+				if err != nil || len(matches) != 1 {
+					t.Fatalf("expected 1 listener egress report, got %v (err=%v)", matches, err)
+				}
+				rawReport, err := os.ReadFile(filepath.Clean(matches[0]))
+				if err != nil {
+					t.Fatal(err)
+				}
+				var doc EgressEvidenceReportFile
+				if err := json.Unmarshal(rawReport, &doc); err != nil {
+					t.Fatal(err)
+				}
+				if doc.Report.Status != "checked_no_findings" {
+					t.Fatalf("report status = %q, want checked_no_findings (%+v)", doc.Report.Status, doc.Report)
+				}
+			})
+		}
+	})
 }
 
 func TestMCPEgressEvidenceMetricsListen(t *testing.T) {

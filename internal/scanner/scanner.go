@@ -1510,9 +1510,30 @@ func (s *Scanner) ScanPreflight(ctx context.Context, rawURL string) Result {
 	return result
 }
 
+// ScanMCPUpstream runs URL parsing, canonicalization, core and configured DLP,
+// and the cloud-metadata SSRF hard floor on an operator-configured MCP upstream
+// URL. Local and private MCP servers (loopback, RFC1918, non-metadata
+// link-local) are allowed, matching NewMetadataSafeDialContext, while cloud
+// metadata endpoints remain blocked and DLP inspection always runs.
+func (s *Scanner) ScanMCPUpstream(ctx context.Context, rawURL string) Result {
+	result, _ := s.scanWithRateRecording(ctx, rawURL, scanOptions{mcpUpstream: true})
+	return result
+}
+
+// ScanURLDLP runs URL parsing, canonicalization, and core plus configured DLP
+// on rawURL without agent-destination policy stages (allowlist, blocklist,
+// SSRF, entropy, rate limit, or data budget). It is used to obtain an honest
+// egress DLP observation when a separate upstream gate stopped before DLP ran.
+func (s *Scanner) ScanURLDLP(ctx context.Context, rawURL string) Result {
+	result, _ := s.scanWithRateRecording(ctx, rawURL, scanOptions{dlpOnly: true})
+	return result
+}
+
 type scanOptions struct {
 	recordRate      bool
 	websocket       bool
+	mcpUpstream     bool
+	dlpOnly         bool
 	reservation     *RateReservation
 	mintReservation bool
 }
@@ -1560,14 +1581,16 @@ func (s *Scanner) scan(ctx context.Context, rawURL string, options scanOptions, 
 		result.PathIDScope = pathIDScope
 	}()
 	now := s.currentTime()
-	decisions.checks[urlLength] = DecisionAllowed
-	if s.maxURLLength > 0 && len(rawURL) > s.maxURLLength {
-		decisions.checks[urlLength] = DecisionFired | DecisionBlocked
-		return Result{
-			Allowed: false,
-			Reason:  fmt.Sprintf("URL length %d exceeds maximum %d", len(rawURL), s.maxURLLength),
-			Scanner: ScannerLength,
-			Score:   0.8,
+	if !options.mcpUpstream && !options.dlpOnly {
+		decisions.checks[urlLength] = DecisionAllowed
+		if s.maxURLLength > 0 && len(rawURL) > s.maxURLLength {
+			decisions.checks[urlLength] = DecisionFired | DecisionBlocked
+			return Result{
+				Allowed: false,
+				Reason:  fmt.Sprintf("URL length %d exceeds maximum %d", len(rawURL), s.maxURLLength),
+				Scanner: ScannerLength,
+				Score:   0.8,
+			}
 		}
 	}
 
@@ -1629,44 +1652,46 @@ func (s *Scanner) scan(ctx context.Context, rawURL string, options scanOptions, 
 		return Result{Allowed: false, Reason: "invalid destination host or port", Scanner: ScannerParser, Score: 1.0}
 	}
 
-	// CRLF injection check - %0D%0A in URLs enables header injection.
-	// Runs early because CRLF is never legitimate in a URL.
-	result = checkCRLF(rawURL)
-	decisions.record(urlCRLF, result)
-	if !result.Allowed {
-		return result
-	}
+	if !options.mcpUpstream && !options.dlpOnly {
+		// CRLF injection check - %0D%0A in URLs enables header injection.
+		// Runs early because CRLF is never legitimate in a URL.
+		result = checkCRLF(rawURL)
+		decisions.record(urlCRLF, result)
+		if !result.Allowed {
+			return result
+		}
 
-	// Path traversal check - /../ sequences are defense-in-depth.
-	result = checkPathTraversal(parsed)
-	decisions.record(urlTraversal, result)
-	if !result.Allowed {
-		return result
-	}
+		// Path traversal check - /../ sequences are defense-in-depth.
+		result = checkPathTraversal(parsed)
+		decisions.record(urlTraversal, result)
+		if !result.Allowed {
+			return result
+		}
 
-	// Allowlist check - if configured, only allowlisted domains are permitted.
-	// Runs before DNS to reject disallowed domains without any network I/O.
-	result = s.checkAllowlist(dest)
-	decisions.record(urlAllowlist, result)
-	if !result.Allowed {
-		return result
-	}
+		// Allowlist check - if configured, only allowlisted domains are permitted.
+		// Runs before DNS to reject disallowed domains without any network I/O.
+		result = s.checkAllowlist(dest)
+		decisions.record(urlAllowlist, result)
+		if !result.Allowed {
+			return result
+		}
 
-	// Blocklist check - before DNS to avoid resolving known-bad domains.
-	result = s.checkBlocklist(hostname)
-	decisions.record(urlBlocklist, result)
-	if !result.Allowed {
-		return result
-	}
+		// Blocklist check - before DNS to avoid resolving known-bad domains.
+		result = s.checkBlocklist(hostname)
+		decisions.record(urlBlocklist, result)
+		if !result.Allowed {
+			return result
+		}
 
-	// Core SSRF literal - immutable safety floor for IP literals. Runs ALWAYS,
-	// even when cfg.Internal is nil (SSRF disabled). Blocks direct requests
-	// to private IPs (127.0.0.1, 169.254.169.254, 10.x, etc.). Respects
-	// ssrf.ip_allowlist for operator overrides.
-	result = s.checkCoreSSRFLiteral(dest)
-	decisions.record(urlCoreSSRF, result)
-	if !result.Allowed {
-		return result
+		// Core SSRF literal - immutable safety floor for IP literals. Runs ALWAYS,
+		// even when cfg.Internal is nil (SSRF disabled). Blocks direct requests
+		// to private IPs (127.0.0.1, 169.254.169.254, 10.x, etc.). Respects
+		// ssrf.ip_allowlist for operator overrides.
+		result = s.checkCoreSSRFLiteral(dest)
+		decisions.record(urlCoreSSRF, result)
+		if !result.Allowed {
+			return result
+		}
 	}
 
 	// SigV4 presigned URL carve-out. Detect once before content-scanning
@@ -1742,6 +1767,35 @@ func (s *Scanner) scan(ctx context.Context, rawURL string, options scanOptions, 
 		result.WarnMatches = dlpWarns
 		s.emitDLPWarns(ctx, dlpWarns)
 	}()
+	if options.dlpOnly {
+		if ctx.Err() != nil {
+			decisions.checks[urlContext] = DecisionFired | DecisionBlocked
+			return Result{
+				Allowed: false,
+				Reason:  "request context cancelled",
+				Scanner: ScannerContext,
+				Score:   1.0,
+			}
+		}
+		return Result{Allowed: true, Scanner: ScannerAll, Score: 0.0}
+	}
+	if options.mcpUpstream {
+		ssrfResult := s.checkMCPUpstreamMetadataSSRF(ctx, dest)
+		decisions.record(urlSSRF, ssrfResult)
+		if !ssrfResult.Allowed {
+			return ssrfResult
+		}
+		if ctx.Err() != nil {
+			decisions.checks[urlContext] = DecisionFired | DecisionBlocked
+			return Result{
+				Allowed: false,
+				Reason:  "request context cancelled",
+				Scanner: ScannerContext,
+				Score:   1.0,
+			}
+		}
+		return Result{Allowed: true, Scanner: ScannerAll, Score: 0.0}
+	}
 	if allowance := s.nativeOAuthAuthorization(ctx, scanURL, now); allowance != nil {
 		ctx = context.WithValue(ctx, oauthAuthorizationAllowanceKey{}, allowance)
 	}
@@ -1844,6 +1898,67 @@ func IsCloudMetadataIP(ip net.IP) bool {
 
 func isCloudMetadataIP(ip net.IP) bool {
 	return IsCloudMetadataIP(ip)
+}
+
+// checkMCPUpstreamMetadataSSRF enforces only the cloud-metadata hard floor for
+// operator-configured MCP upstreams. Local and private servers are allowed,
+// matching NewMetadataSafeDialContext, while literal and resolved cloud
+// metadata endpoints remain blocked even when ssrf.ip_allowlist covers them.
+func (s *Scanner) checkMCPUpstreamMetadataSSRF(ctx context.Context, dest destination.Destination) Result {
+	hostname := dest.Host
+	if ctx.Err() != nil {
+		return Result{
+			Allowed: false,
+			Reason:  "request context cancelled",
+			Scanner: ScannerContext,
+			Score:   1.0,
+			Hint:    HintForScanner(ScannerContext),
+		}
+	}
+	if literalIP := ParseIPLiteral(hostname); literalIP != nil {
+		if isCloudMetadataIP(literalIP) {
+			return Result{
+				Allowed: false,
+				Reason:  fmt.Sprintf("SSRF blocked: %s is a cloud metadata endpoint", hostname),
+				Scanner: ScannerSSRFMetadata,
+				Score:   1.0,
+			}
+		}
+		return Result{Allowed: true}
+	}
+	if len(s.internalCIDRs) == 0 && !s.destinationGrants.Contains(dest) {
+		return Result{Allowed: true}
+	}
+	dnsCtx, dnsCancel := context.WithTimeout(ctx, ssrfLookupCeiling)
+	defer dnsCancel()
+	ips, err := s.resolver.LookupHost(dnsCtx, hostname)
+	if err != nil {
+		if ctx.Err() != nil {
+			return Result{
+				Allowed: false,
+				Reason:  "request context cancelled",
+				Scanner: ScannerContext,
+				Score:   1.0,
+				Hint:    HintForScanner(ScannerContext),
+			}
+		}
+		// Dial-time NewMetadataSafeDialContext resolves and enforces the cloud
+		// metadata floor fail-closed before opening any socket. Do not turn a
+		// non-metadata resolver miss on a configured upstream into an
+		// unverified egress DLP failure.
+		return Result{Allowed: true}
+	}
+	for _, a := range destination.ParseResolved(ips) {
+		if isCloudMetadataIP(a.IP) {
+			return Result{
+				Allowed: false,
+				Reason:  fmt.Sprintf("SSRF blocked: %s resolves to cloud metadata endpoint %s", hostname, a.Display),
+				Scanner: ScannerSSRFMetadata,
+				Score:   1.0,
+			}
+		}
+	}
+	return Result{Allowed: true}
 }
 
 // checkSSRF blocks requests to internal/private IP ranges.
