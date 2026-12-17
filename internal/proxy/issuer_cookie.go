@@ -873,8 +873,9 @@ func issuerCookiePathMatches(cookiePath, requestPath string) bool {
 // issuerCookieAllowance names one returned cookie pair left out of header DLP
 // and the patterns it would have matched. It never carries the value.
 type issuerCookieAllowance struct {
-	Name     string
-	Patterns []string
+	incomplete bool
+	Name       string
+	Patterns   []string
 }
 
 // issuerCookieScanHeaders returns the headers header DLP should scan. The
@@ -919,6 +920,7 @@ func issuerCookieScanHeaders(ctx context.Context, headers http.Header, sc *scann
 					m, _ := ctx.Value(issuerObservationKey{}).(*metrics.Metrics)
 					cookieCheck := m.BeginEgressCheck()
 					pairResult := sc.ScanTextForDLP(ctx, pair)
+					allowance.incomplete = pairResult.Incomplete || scanner.HasInspectionLimit(pairResult.Matches) || scanner.HasInspectionLimit(pairResult.InformationalMatches) || ctx.Err() != nil
 					// The issuer allowance is itself an observation even if no
 					// pattern would have required enforcement on this pair.
 					cookieCheck.Finish(egressobserve.Result(true, pairResult.Incomplete || scanner.HasInspectionLimit(pairResult.Matches)))

@@ -25,6 +25,7 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/capture"
 	"github.com/luckyPipewrench/pipelock/internal/config"
 	"github.com/luckyPipewrench/pipelock/internal/decide"
+	"github.com/luckyPipewrench/pipelock/internal/egressevidence"
 	"github.com/luckyPipewrench/pipelock/internal/egressobserve"
 	"github.com/luckyPipewrench/pipelock/internal/envelope"
 	"github.com/luckyPipewrench/pipelock/internal/httpstream"
@@ -317,9 +318,13 @@ func (p *Proxy) handleConnect(w http.ResponseWriter, r *http.Request) {
 		ClientIP: clientIP, RequestID: requestID, Agent: agent, Transport: "connect", PolicyHash: cfg.CanonicalPolicyHash(),
 	})
 	r = r.WithContext(connectScanCtx)
+	evidence := p.newHTTPEgress(r.Context(), cfg, sc, &url.URL{Scheme: schemeHTTPS, Host: target}, egressevidence.TransportConnect)
+	defer evidence.close()
 	urlCheck := p.metrics.BeginEgressCheck()
 	result, connectRateReservation := sc.ScanConnect(connectScanCtx, syntheticURL)
-	urlCheck.Finish(egressobserve.URL(result))
+	urlCheckStatus := egressobserve.URL(result)
+	urlCheck.Finish(urlCheckStatus)
+	evidence.checkURL(urlCheckStatus)
 	// A tunnel to a host a delegated source issued is relieved of the heuristic
 	// subdomain finding only when it will be intercepted: the inner request must
 	// then match the whole issued URL, or the same finding blocks it there.
@@ -328,11 +333,16 @@ func (p *Proxy) handleConnect(w http.ResponseWriter, r *http.Request) {
 		if allowCtx, used, ok := p.connectIssuedHostContext(connectScanCtx, cfg, host, targetPort, agent, clientIP, id.Auth); ok {
 			rescanCheck := p.metrics.BeginEgressCheck()
 			rescanned, reservation := sc.ScanConnect(allowCtx, syntheticURL)
-			rescanCheck.Finish(egressobserve.URL(rescanned))
+			rescanCheckStatus := egressobserve.URL(rescanned)
+			rescanCheck.Finish(rescanCheckStatus)
+			evidence.checkURL(rescanCheckStatus)
 			if used.Load() {
 				result, connectRateReservation, issuedHostRelief = rescanned, reservation, true
 			}
 		}
+	}
+	if evidence != nil {
+		evidence.urlResult(httpTarget, result, urlResultBlocks(cfg, sc, syntheticURL, result))
 	}
 	p.metrics.RecordURLDecisions(TransportConnect, result.Decisions)
 	if issuedHostRelief && result.Allowed {
@@ -409,7 +419,7 @@ func (p *Proxy) handleConnect(w http.ResponseWriter, r *http.Request) {
 	connectHeaderBlocked, connectHeaderHadFinding, connectHeaderReason, connectHeaderReceiptErr := p.evalHeaderDLP(r.Context(), headerDLPParams{
 		headers: r.Header, cfg: cfg, sc: sc, logger: p.logger, actx: headerCtx,
 		hostname: host, target: syntheticURL, metricAgent: agentLabel, start: start,
-		reasonPrefix: "CONNECT blocked: header DLP match",
+		reasonPrefix: "CONNECT blocked: header DLP match", egress: evidence,
 	})
 	if refuseTextDLPScanErrorForContext(r.Context(), w, p.logger, headerCtx, requestID, connectHeaderReceiptErr) {
 		return
@@ -793,6 +803,9 @@ func (p *Proxy) handleConnect(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if evidence.refuse(w, requestID) {
+		return
+	}
 	allowReceipt := withReceiptShard(receipt.EmitOpts{
 		ActionID:  actionID,
 		Verdict:   config.ActionAllow,
@@ -986,6 +999,10 @@ func (p *Proxy) handleConnect(w http.ResponseWriter, r *http.Request) {
 		_, handshakeErr = io.WriteString(clientConn, "HTTP/1.1 200 Connection Established\r\n\r\n")
 	}
 
+	if evidence != nil {
+		evidence.finishForwarded(r.Context(), handshakeErr == nil)
+		evidence.close()
+	}
 	if p.receiptEffects.enabled && handshakeErr != nil {
 		p.logger.LogError(targetCtx, handshakeErr)
 		return
@@ -1385,9 +1402,16 @@ func (p *Proxy) handleForwardHTTP(w http.ResponseWriter, r *http.Request) {
 	snapshot, _ := r.Context().Value(ctxKeyIssuerRuntime).(*issuerCookieRuntime)
 	replay := p.issuerReplayScope(snapshot, cfg, agent, clientIP, id.Auth)
 	var replayUsed bool
+	evidence := p.newHTTPEgress(r.Context(), cfg, sc, r.URL, egressevidence.TransportForward)
+	defer evidence.close()
 	urlCheck := p.metrics.BeginEgressCheck()
 	result := sc.Scan(replay.scanContext(fwdScanCtx, r.URL, &replayUsed), targetURL)
-	urlCheck.Finish(egressobserve.URL(result))
+	urlCheckStatus := egressobserve.URL(result)
+	urlCheck.Finish(urlCheckStatus)
+	evidence.checkURL(urlCheckStatus)
+	if evidence != nil {
+		evidence.urlResult(httpTarget, result, urlResultBlocks(cfg, sc, targetURL, result))
+	}
 	p.metrics.RecordURLDecisions(TransportForward, result.Decisions)
 	if replayUsed && result.Allowed {
 		shard := selectedReceiptShard
@@ -1426,6 +1450,7 @@ func (p *Proxy) handleForwardHTTP(w http.ResponseWriter, r *http.Request) {
 		a2aCheck := mcp.BeginA2AHeaderCheck(p.metrics, r.Header)
 		hdrResult := mcp.ScanA2AHeaders(r.Context(), r.Header, sc, &cfg.A2AScanning)
 		a2aCheck.Finish(hdrResult.EgressObservation())
+		evidence.a2a(httpA2AHeaders, hdrResult, cfg)
 		if !hdrResult.Clean {
 			action := hdrResult.Action
 			if action == "" {
@@ -1772,6 +1797,7 @@ func (p *Proxy) handleForwardHTTP(w http.ResponseWriter, r *http.Request) {
 		a2aCheck := p.metrics.BeginEgressCheck()
 		a2aBodyResult := mcp.ScanA2ARequestBody(r.Context(), buf, sc, &cfg.A2AScanning, a2aContentEntropyOptions(r.URL.Hostname(), cfg))
 		a2aCheck.Finish(a2aBodyResult.EgressObservation())
+		evidence.a2a(httpA2ABody, a2aBodyResult, cfg)
 		if a2aBodyResult.Clean {
 			return false
 		}
@@ -1822,6 +1848,7 @@ func (p *Proxy) handleForwardHTTP(w http.ResponseWriter, r *http.Request) {
 	if !cfg.RequestBodyScanning.Enabled && isA2A && cfg.A2AScanning.Enabled && r.Body != nil && r.Body != http.NoBody {
 		wire, inspected, decoded, err := readForwardBodyForProtocolScan(r.Body, strings.Join(r.Header.Values("Content-Encoding"), ","), cfg.RequestBodyScanning.MaxBodyBytes, r.Trailer)
 		if err != nil {
+			evidence.incomplete()
 			reason := "a2a: " + err.Error()
 			p.logger.LogBlocked(actx, scannerLabelA2A, reason)
 			emitForwardReceipt(withForwardRedaction(receipt.EmitOpts{
@@ -1893,6 +1920,7 @@ func (p *Proxy) handleForwardHTTP(w http.ResponseWriter, r *http.Request) {
 				p.metrics.RecordDLPDroppedMatch(match.PatternName, "body", reason)
 			},
 			OnCredentialAudienceAllows: func(allows []scanner.CredentialAudienceAllow) error {
+				evidence.audience(httpBodyOriginal, allows)
 				return p.recordCredentialAudienceAllows(cfg, actx, allows, TransportForward, r.Method, targetURL, requestID, agent, withReceiptCredentialContext(selectedReceiptShard, r.Context()))
 			},
 		}
@@ -1904,8 +1932,11 @@ func (p *Proxy) handleForwardHTTP(w http.ResponseWriter, r *http.Request) {
 		applyBodyScanRedaction(&bodyReq, p.currentRedactionRuntimeFor(cfg))
 		bodyCheck := p.metrics.BeginEgressCheck()
 		buf, bodyResult := scanRequestBody(r.Context(), bodyReq)
-		bodyCheck.Finish(egressBodyResult(bodyResult))
+		bodyCheckStatus := egressBodyResult(bodyResult)
+		bodyCheck.Finish(bodyCheckStatus)
+		evidence.check(bodyCheckStatus)
 		if clientCanceledIncompleteBody(r.Context(), bodyResult) {
+			evidence.body(bodyResult, true)
 			logRequestCanceled(p.logger, actx, bodyResult.Reason)
 			writeClientCanceled(w)
 			return
@@ -2056,6 +2087,7 @@ func (p *Proxy) handleForwardHTTP(w http.ResponseWriter, r *http.Request) {
 			// Fail-closed: if the body cannot be replayed or redaction explicitly
 			// failed closed, never forward the partially-consumed request.
 			if promptInjectionHardBlock || dlpHardBlock || isFailClosedBodyResult(bodyResult, buf) {
+				evidence.body(bodyResult, true)
 				p.logger.LogBlocked(actx, scannerLabel, reason)
 				emitForwardReceipt(withForwardRedaction(receipt.EmitOpts{
 					ActionID:            actionID,
@@ -2098,6 +2130,7 @@ func (p *Proxy) handleForwardHTTP(w http.ResponseWriter, r *http.Request) {
 				recordAdaptiveUpgrade(p.logger, p.metrics, adaptiveUpgrade{SessionKey: sessionKey, Level: session.EscalationLabel(sr.Level), FromAction: originalBodyAction, ToAction: action, Scanner: scannerLabel, ClientIP: clientIP, RequestID: requestID})
 			}
 
+			evidence.body(bodyResult, action == config.ActionBlock)
 			if action == config.ActionBlock && cfg.EnforceEnabled() {
 				emitForwardReceipt(withForwardRedaction(receipt.EmitOpts{
 					ActionID:            actionID,
@@ -2163,6 +2196,9 @@ func (p *Proxy) handleForwardHTTP(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 
+		if bodyResult.Clean {
+			evidence.body(bodyResult, false)
+		}
 		// A2A request body scanning: field-aware classification of JSON leaves.
 		// Generic body DLP sees opaque text, but A2A file/url fields need the
 		// protocol-aware URL scanner so non-text FilePart URIs cannot bypass
@@ -2188,8 +2224,8 @@ func (p *Proxy) handleForwardHTTP(w http.ResponseWriter, r *http.Request) {
 	// Request header DLP scanning.
 	// hadFinding is true even in audit/warn mode so near-miss signals are recorded.
 	forwardHeaderBlocked, forwardHeaderHadFinding, forwardHeaderReason, forwardHeaderReceiptErr := p.evalHeaderDLP(context.WithValue(r.Context(), headerDLPMethodKey{}, r.Method), headerDLPParams{
-		forwardHeaders: true,
-		headers:        r.Header, cfg: cfg, sc: sc, logger: p.logger, actx: actx,
+		forwardHeaders: true, egress: evidence,
+		headers: r.Header, cfg: cfg, sc: sc, logger: p.logger, actx: actx,
 		hostname: r.URL.Hostname(), target: targetURL, metricAgent: agentLabel, start: start,
 	})
 	if refuseTextDLPScanErrorForContext(r.Context(), w, p.logger, actx, requestID, forwardHeaderReceiptErr) {
@@ -2326,6 +2362,7 @@ func (p *Proxy) handleForwardHTTP(w http.ResponseWriter, r *http.Request) {
 	})
 	if ceeAdmission.Active {
 		ceeRes := ceeAdmission.Result
+		evidence.session(ceeAdmission, ceePayloads.partitionReason)
 		sessionKey := ceeSessionKey(cfg, agent, clientIP, id.Auth)
 
 		// Capture observer: record forward CEE verdict for policy replay.
@@ -2788,6 +2825,9 @@ func (p *Proxy) handleForwardHTTP(w http.ResponseWriter, r *http.Request) {
 		writeTaskDenial(session.TaskApprovalStale, staleTaskDetail)
 		return
 	}
+	if evidence.refuse(w, requestID) {
+		return
+	}
 	forwardAllowReceipt := withReceiptShard(withForwardRedaction(receipt.EmitOpts{
 		ActionID:            actionID,
 		Verdict:             forwardReceiptVerdict,
@@ -2973,7 +3013,7 @@ func (p *Proxy) handleForwardHTTP(w http.ResponseWriter, r *http.Request) {
 	if forwardTaint.Result.Reason == session.TaintTrustOverrideAfterHostile {
 		p.logger.LogTaintDecision(actx, forwardTaint.auditDecision())
 	}
-	resp, err := replay.forwardClient(p.client).Do(outReq)
+	resp, err := evidence.do(replay.forwardClient(p.client), outReq)
 	p.confirmObservedEffect(r.Context(), forwardAllowReceipt, upstreamEffect, resp != nil)
 	if resp != nil {
 		refusalBoundary = boundaryDownstreamDelivery

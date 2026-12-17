@@ -21,10 +21,10 @@ func egressBodyResult(r BodyScanResult) metrics.EgressResult {
 	return egressobserve.Result(found, incomplete)
 }
 
-// Collect evidence before policy filters remove a match. Only these two bits
-// travel with the scan, including when the caller receives a nil header result.
+// Collect evidence before policy filters remove a match.
 type httpEgressObservation struct {
 	found, incomplete bool
+	informational     []scanner.TextDLPMatch
 }
 
 type (
@@ -51,6 +51,9 @@ func (o *httpEgressObservation) text(r scanner.TextDLPResult) {
 	}
 	o.add(r.Matches)
 	o.add(r.InformationalMatches)
+	if len(r.InformationalMatches) > 0 {
+		o.informational = append(o.informational, r.InformationalMatches...)
+	}
 	o.incomplete = o.incomplete || r.Incomplete
 }
 
