@@ -83,6 +83,11 @@ type mcpMatrixFile struct {
 	matchActionSync       func(v3.Action) bool
 	beforeActionSync      func()
 	actionSyncArmed       atomic.Bool
+	// matchActionWrite and beforeActionWrite stall the append itself, which is
+	// where an observed outcome waits: it is acknowledged after the write, with
+	// no per-action sync.
+	matchActionWrite  func(v3.Action) bool
+	beforeActionWrite func()
 }
 
 func (f *mcpMatrixFile) Write(p []byte) (int, error) {
@@ -98,6 +103,9 @@ func (f *mcpMatrixFile) Write(p []byte) (int, error) {
 		(replyIntent && f.scenario == "reply intent write fail") ||
 		(f.writeCount == 3 && (f.scenario == "local denial intent write fail" || f.scenario == "preadmitted reply intent write fail")) {
 		return 0, errors.New("fixture append failure")
+	}
+	if f.matchActionWrite != nil && f.beforeActionWrite != nil && mcpMatrixWriteMatches(p, f.matchActionWrite) {
+		f.beforeActionWrite()
 	}
 	n, err := f.File.Write(p)
 	if err == nil && (replyIntent || f.matchActionSync != nil && mcpMatrixWriteMatches(p, f.matchActionSync)) {

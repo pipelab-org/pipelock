@@ -55,6 +55,11 @@ type mcpEgressEvidenceManager struct {
 	// beforeRotateRegisterFn runs between the fast-path generation check and
 	// flight registration. Tests use it to hold a caller at that boundary.
 	beforeRotateRegisterFn func()
+	// publishWaitFn reports, per generation, that a publisher began waiting for
+	// publishSlot (waiting=true) or gave up waiting after its publication
+	// deadline (waiting=false). Tests use it to prove which publisher queued and
+	// left while another still holds the slot.
+	publishWaitFn func(gen uint64, waiting bool)
 }
 
 func validateMCPMetricsListen(metricsListen, listenAddr string, hasListen bool, killSwitchAPIListen string) error {
@@ -745,11 +750,21 @@ func (m *mcpEgressEvidenceManager) publishRetiredBounded(retired *egressGenerati
 func (m *mcpEgressEvidenceManager) publishRetired(ctx context.Context, retired *egressGeneration, hooks reportWriteHooks, done chan<- error) {
 	select {
 	case m.publishSlot <- struct{}{}:
-	case <-ctx.Done():
-		// This publication already timed out and recorded its unverified
-		// outcome. Leave the queue instead of waiting behind the stalled one.
-		done <- nil
-		return
+	default:
+		if m.publishWaitFn != nil {
+			m.publishWaitFn(retired.activationSeq, true)
+		}
+		select {
+		case m.publishSlot <- struct{}{}:
+		case <-ctx.Done():
+			// This publication already timed out and recorded its unverified
+			// outcome. Leave the queue instead of waiting behind the stalled one.
+			if m.publishWaitFn != nil {
+				m.publishWaitFn(retired.activationSeq, false)
+			}
+			done <- nil
+			return
+		}
 	}
 	publishLocked := true
 	unlockPublish := func() {

@@ -255,7 +255,10 @@ func RunWSProxy(
 			return nil, fmt.Errorf("recording upstream WebSocket admission: %w", err)
 		}
 		dialEgress := wsOpts.beginEgress()
-		defer dialEgress.close()
+		// Settling the dial's evidence must not outlast the session: a stalled
+		// evidence store cannot keep shutdown waiting. The run stays pinned until
+		// the outcome appends finish.
+		defer dialEgress.closeWithin(ctx.Done())
 		dialEgress.restoreFindings(startupFindings, startupIncomplete)
 		if !dialEgress.admit(innerCtx, true) {
 			if dialEgress.cancelled {
@@ -274,18 +277,22 @@ func RunWSProxy(
 			return &wsPreDialResult{}, ErrReceiptRequired
 		}
 		wsClient, err = transport.NewWSClientWithDialer(innerCtx, upstreamURL, opts.DialContext)
-		dialEgress.finish(true, err == nil)
+		if err == nil {
+			// Watch the socket before settling the dial's evidence, so a session
+			// that ends while that append is stalled still closes the connection.
+			go func(client *transport.WSClient) {
+				select {
+				case <-innerCtx.Done():
+					_ = client.Close()
+				case <-done:
+				}
+			}(wsClient)
+		}
+		dialEgress.finishWithin(ctx.Done(), true, err == nil)
 		if err != nil {
 			warnTransportAdmission(safeLogW, transportReceiptOpts, transportAdmission, "upstream_handshake_failed")
 			return nil, fmt.Errorf("connecting to upstream: %w", err)
 		}
-		go func(client *transport.WSClient) {
-			select {
-			case <-innerCtx.Done():
-				_ = client.Close()
-			case <-done:
-			}
-		}(wsClient)
 
 		// Upstream -> stdout goroutine: scan responses via ForwardScanned.
 		// WSClient implements MessageReader; ForwardScanned loops until EOF.
@@ -374,7 +381,9 @@ func RunWSProxy(
 	finishWarnings := func() {}
 	var currentEgress *mcpEgressTracker
 	settleMessage := func() {
-		currentEgress.close()
+		// Bounded by the session so a stalled evidence append cannot hold shutdown;
+		// the run stays pinned until that append settles.
+		currentEgress.closeWithin(ctx.Done())
 		currentEgress = nil
 		finishWarnings()
 		admission.ReleaseNativeAdmission()
@@ -585,7 +594,7 @@ func RunWSProxy(
 
 		// Forward to upstream.
 		writeErr := wsClient.WriteMessage(decision.ForwardMessage)
-		inputOpts.egress.finish(true, writeErr == nil)
+		inputOpts.egress.finishWithin(ctx.Done(), true, writeErr == nil)
 		if writeErr != nil {
 			inputOpts.finishV3Send(innerCtx, safeLogW, effect, true)
 			upstreamWriteFailed = ctx.Err() == nil

@@ -175,42 +175,54 @@ func TestMCPEgressEvidenceHealth(t *testing.T) {
 }
 
 func TestMCPEgressEvidenceTimeouts(t *testing.T) {
+	// Each stage names the timeout its own stalled hook must trigger, so a
+	// different timeout (for example the shutdown cleanup wait) cannot satisfy it.
+	wantTimeout := map[string]string{
+		"probe":   "final health probe timed out",
+		"close":   "recorder close timed out",
+		"publish": "report publication timed out",
+		"rename":  "report publication timed out",
+	}
 	for _, stage := range []string{"probe", "close", "publish", "rename"} {
 		t.Run(stage, func(t *testing.T) {
 			m := testMCPEvidenceManager(t, egressevidence.TransportMCPStdio, t.TempDir())
 			m.ActivateCurrent()
-			m.probeTimeout = 50 * time.Millisecond
-			m.closeTimeout = 75 * time.Millisecond
-			m.drainTimeout = 25 * time.Millisecond
+			m.probeTimeout = testwait.Deadline(50 * time.Millisecond)
+			m.closeTimeout = testwait.Deadline(75 * time.Millisecond)
+			if stage == "publish" || stage == "rename" {
+				// Publication reaches its stalled hook only after the report is
+				// staged and written, so its budget must outlast scheduling and the
+				// temp-file write under load. A deadline that fires first aborts the
+				// publisher before the hook runs and the stage proves nothing.
+				m.closeTimeout = testwait.Deadline(500 * time.Millisecond)
+			}
+			m.drainTimeout = testwait.Deadline(25 * time.Millisecond)
 			stall := make(chan struct{})
 			release := sync.OnceFunc(func() { close(stall) })
 			defer release()
-			var renameEntered chan struct{}
+			entered := make(chan struct{})
+			markEntered := sync.OnceFunc(func() { close(entered) })
 			switch stage {
 			case "probe":
-				m.healthCheckFn = func() bool { <-stall; return true }
+				m.healthCheckFn = func() bool { markEntered(); <-stall; return true }
 			case "close":
-				m.closeRecFn = func(r *recorder.Recorder) error { <-stall; return r.Close() }
+				m.closeRecFn = func(r *recorder.Recorder) error { markEntered(); <-stall; return r.Close() }
 			case "publish":
-				m.syncTempFn = func(*os.File) error { <-stall; return nil }
+				m.syncTempFn = func(*os.File) error { markEntered(); <-stall; return nil }
 			case "rename":
-				renameEntered = make(chan struct{})
-				markEntered := sync.OnceFunc(func() { close(renameEntered) })
 				m.renameReportFn = func(a, b string) error { markEntered(); <-stall; return os.Rename(a, b) }
 			}
 			done := make(chan error, 1)
 			go func() { done <- m.Close(false) }()
-			if renameEntered != nil {
-				select {
-				case <-renameEntered:
-				case <-time.After(testwait.Deadline(3 * time.Second)):
-					t.Fatal("rename hook did not start before timeout")
-				}
+			select {
+			case <-entered:
+			case <-time.After(testwait.Deadline(3 * time.Second)):
+				t.Fatalf("%s stall hook did not start before the timeout", stage)
 			}
 			select {
 			case err := <-done:
-				if err == nil || !strings.Contains(err.Error(), "timed out") {
-					t.Fatalf("close: %v", err)
+				if err == nil || !strings.Contains(err.Error(), wantTimeout[stage]) {
+					t.Fatalf("close: want %q, got %v", wantTimeout[stage], err)
 				}
 			case <-time.After(testwait.Deadline(3 * time.Second)):
 				t.Fatal("unbounded close")
@@ -269,6 +281,13 @@ func TestMCPEgressEvidenceConcurrentRotation(t *testing.T) {
 		stats, _ := m.Stats()
 		return stats.LastClosedRun != nil && stats.LastClosedRun.Generation == 2
 	}, "second publication during stalled directory sync")
+	// The directory sync is still stalled, so only the on-disk report can show
+	// that generation 2 was published. Check it before generation 3 closes and
+	// could replace it, so a lost generation 2 write cannot be masked.
+	gen2Report := mcpReport(t, m)
+	if gen2Report.Generation != 2 || gen2Report.Report.Status != "checked_no_findings" || !ReportFileMatchesStats(gen2Report, mcpStats(t, m)) {
+		t.Fatalf("generation 2 report was not written cleanly while directory sync stalled: %+v", gen2Report)
+	}
 	// Even while best-effort directory sync is still stalled, Close must succeed
 	// without attributing sync latency to required-mode shutdown failure.
 	if err := m.Close(false); err != nil {
@@ -555,6 +574,20 @@ func TestMCPEgressEvidenceIsolationAndBounds(t *testing.T) {
 		release := sync.OnceFunc(func() { close(stall) })
 		defer release()
 		markEntered := sync.OnceFunc(func() { close(entered) })
+		// Generation 2 is the publisher that must queue behind the stalled first
+		// one and then leave once its own deadline passes.
+		queued, left := make(chan struct{}), make(chan struct{})
+		markQueued := sync.OnceFunc(func() { close(queued) })
+		markLeft := sync.OnceFunc(func() { close(left) })
+		m.publishWaitFn = func(gen uint64, waiting bool) {
+			switch {
+			case gen != 2:
+			case waiting:
+				markQueued()
+			default:
+				markLeft()
+			}
+		}
 		// Only the first publisher stalls inside the report write, holding the
 		// publication slot. The hook is fixed up front and stops blocking once
 		// the stall is released.
@@ -590,9 +623,20 @@ func TestMCPEgressEvidenceIsolationAndBounds(t *testing.T) {
 		testwait.For(t, 5*time.Second, func() bool { return lastClosed() == 1 }, "first publication timed out")
 
 		third := rotate(second)
+		select {
+		case <-queued:
+		case <-time.After(testwait.Deadline(5 * time.Second)):
+			t.Fatal("generation 2 publisher never queued behind the stalled first publisher")
+		}
 		testwait.For(t, 5*time.Second, func() bool { return lastClosed() == 2 }, "second publication timed out")
-		// The second publisher gave up its place in line: only the stalled
-		// first publisher is left, and the wait group no longer depends on it.
+		// The second publisher gave up its place in line while the first is still
+		// stalled (nothing has released it yet): only the stalled first publisher
+		// is left, and the wait group no longer depends on it.
+		select {
+		case <-left:
+		case <-time.After(testwait.Deadline(5 * time.Second)):
+			t.Fatal("generation 2 publisher did not leave the queue after its deadline")
+		}
 		testwait.For(t, 5*time.Second, func() bool { return publishers() == 1 }, "timed-out publisher stayed queued behind the stalled one")
 
 		// Once the stalled publisher recovers, the next generation publishes.
@@ -601,17 +645,24 @@ func TestMCPEgressEvidenceIsolationAndBounds(t *testing.T) {
 		testwait.For(t, 5*time.Second, func() bool { return lastClosed() == 3 }, "newest generation was not published after recovery")
 		m.retireWG.Wait()
 		report := mcpReport(t, m)
-		if report.Generation != 3 || report.Report.Status == "" || !ReportFileMatchesStats(report, mcpStats(t, m)) {
-			t.Fatalf("published report %+v does not match the newest retired generation", report)
+		if report.Generation != 3 || report.Report.Status != "checked_no_findings" || !ReportFileMatchesStats(report, mcpStats(t, m)) {
+			t.Fatalf("published report %+v is not a clean report for the newest retired generation", report)
 		}
 	})
 
 	t.Run("rotate_on_capacity_respects_cancelled_context", func(t *testing.T) {
 		m := testMCPEvidenceManager(t, egressevidence.TransportMCPStdio, t.TempDir())
+		m.ActivateCurrent()
+		var reachedRegistration atomic.Bool
+		m.beforeRotateRegisterFn = func() { reachedRegistration.Store(true) }
+		builds := m.nextScopeGen.Load()
 		ctx, cancel := context.WithCancel(t.Context())
 		cancel()
-		if _, _, err := m.RotateOnCapacity(ctx, m.RunPtr().Load()); err == nil {
-			t.Fatal("expected RotateOnCapacity to reject cancelled context")
+		if _, _, err := m.RotateOnCapacity(ctx, m.RunPtr().Load()); !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected context.Canceled from RotateOnCapacity, got %v", err)
+		}
+		if reachedRegistration.Load() || m.nextScopeGen.Load() != builds {
+			t.Fatal("a pre-cancelled rotation reached flight registration or staged a generation")
 		}
 	})
 }

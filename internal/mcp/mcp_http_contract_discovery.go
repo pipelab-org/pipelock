@@ -360,7 +360,10 @@ func (d mcpContractDiscoveryRequest) page(ctx context.Context, cursor *string, r
 			return nil, fmt.Errorf("%w: %w", discoveryRefusalError("upstream discovery request failed"), err)
 		}
 		defer func() { _ = resp.Body.Close() }()
-		effect.observe()
+		// Record the observation only. Confirming it here would block this flight
+		// on the receipt store; the deferred finishWithin confirms it within the
+		// acquisition deadline instead.
+		effect.observed = true
 		if resp.StatusCode != http.StatusOK {
 			return nil, discoveryRefusalError(fmt.Sprintf("upstream discovery returned HTTP %d", resp.StatusCode))
 		}

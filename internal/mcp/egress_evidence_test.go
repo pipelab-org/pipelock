@@ -1350,6 +1350,179 @@ func TestMCPEgressEvidenceReviewRegressions(t *testing.T) {
 		}
 	})
 
+	// A successful discovery records the observed send and confirms it as
+	// completed. That confirmation must not hold the flight past its acquisition
+	// deadline when the receipt store stalls, and must still be written once the
+	// store recovers.
+	t.Run("discovery_v3_confirm_is_bounded_by_the_acquisition_deadline", func(t *testing.T) {
+		f := newEvidenceFixture(t, egressevidence.TransportMCPHTTPListener, true, 4)
+		stalled, release := make(chan struct{}), make(chan struct{})
+		signal := sync.OnceFunc(func() { close(stalled) })
+		unblock := sync.OnceFunc(func() { close(release) })
+		wopts := mcpMatrixWriterOptions(t, v3MCPMatrixRow{required: true}, f.opts.Transport, nil, nil)
+		create := wopts.CreateTempFile
+		files := 0
+		wopts.CreateTempFile = func(dir, pattern string) (v3.StreamFile, error) {
+			file, err := create(dir, pattern)
+			if files++; err == nil && files == 1 {
+				if mf, ok := file.(*mcpMatrixFile); ok {
+					// An observed outcome is acknowledged after its append, so the
+					// append is what the receipt store stalls.
+					mf.matchActionWrite = func(a v3.Action) bool {
+						return a.Phase == "outcome" && a.EffectBoundary == mcpUpstreamSendBoundary
+					}
+					mf.beforeActionWrite = func() { signal(); <-release }
+				}
+			}
+			return file, err
+		}
+		writer, err := v3.OpenStreamWriter(t.Context(), wopts)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = writer.Close(context.Background(), nil) })
+		// Registered after the writer cleanup, so the stall ends before the close.
+		t.Cleanup(unblock)
+		f.opts = f.opts.WithV3ReceiptWriter(writer)
+		var hits atomic.Int32
+		srv := discoveryServer(t, &hits)
+		reqCtx, cancel := context.WithTimeout(t.Context(), testwait.Deadline(300*time.Millisecond))
+		defer cancel()
+		type discovered struct{ err, ctxErr error }
+		done := make(chan discovered, 1)
+		go func() {
+			err := discoverMCPToolContract(discoveryRequest(reqCtx, f, srv))
+			done <- discovered{err: err, ctxErr: reqCtx.Err()}
+		}()
+		select {
+		case <-stalled:
+		case res := <-done:
+			t.Fatalf("discovery returned before the confirmation stalled: %v", res.err)
+		case <-time.After(testwait.Deadline(5 * time.Second)):
+			t.Fatal("send confirmation never started")
+		}
+		select {
+		case res := <-done:
+			if res.err != nil && !errors.Is(res.err, context.DeadlineExceeded) {
+				t.Fatalf("discovery error = %v, want success or %v", res.err, context.DeadlineExceeded)
+			}
+			if !errors.Is(res.ctxErr, context.DeadlineExceeded) {
+				t.Fatalf("discovery returned with request context error %v, want it bounded by %v", res.ctxErr, context.DeadlineExceeded)
+			}
+		case <-time.After(testwait.Deadline(5 * time.Second)):
+			t.Fatal("discovery stayed blocked on the send confirmation past its acquisition deadline")
+		}
+		if hits.Load() != 1 {
+			t.Fatalf("discovery sent %d upstream request(s), want 1", hits.Load())
+		}
+		// The confirmation is not abandoned: the observed send is recorded as
+		// completed once the store recovers.
+		unblock()
+		var completed int
+		for _, a := range verifiedMCPV3RegressionActions(t, writer, wopts) {
+			if a.Phase == "outcome" && a.EffectBoundary == mcpUpstreamSendBoundary {
+				if a.OutcomeClass != "completed" {
+					t.Fatalf("observed discovery send settled as %s, want completed", a.OutcomeClass)
+				}
+				completed++
+			}
+		}
+		if completed != 1 {
+			t.Fatalf("recorded %d completed upstream_send outcome(s) after recovery, want 1", completed)
+		}
+	})
+
+	// A WebSocket session that ends while an evidence outcome append is stalled
+	// must shut down without waiting for the store. The append is not abandoned:
+	// the run stays pinned until it finishes, so the interval is never reported
+	// clean early.
+	t.Run("ws_shutdown_is_not_held_by_a_stalled_outcome_append", func(t *testing.T) {
+		const upstream = "ws://api.vendor.example/mcp"
+		frame := `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"echo","arguments":{"text":"` + mcpMarker + `"}}}` + "\n"
+		for _, stage := range []string{"after_dial", "after_frame_write"} {
+			t.Run(stage, func(t *testing.T) {
+				stalled, release := make(chan struct{}), make(chan struct{})
+				signal := sync.OnceFunc(func() { close(stalled) })
+				unblock := sync.OnceFunc(func() { close(release) })
+				t.Cleanup(unblock)
+				f := newGatedEvidenceFixture(t, egressevidence.TransportMCPWS, true, 4, func(d egressevidence.Decision) {
+					if d.Phase == egressevidence.PhaseOutcome {
+						signal()
+						<-release
+					}
+				})
+				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					conn, _, _, err := ws.UpgradeHTTP(r, w)
+					if err != nil {
+						t.Errorf("upgrade upstream: %v", err)
+						return
+					}
+					defer func() { _ = conn.Close() }()
+					for {
+						if _, _, err := gobwasutil.ReadClientData(conn); err != nil {
+							return
+						}
+					}
+				}))
+				defer srv.Close()
+				f.opts.ReceiptEmitter, _, _ = newTestReceiptEmitter(t)
+				f.opts.DialContext = func(ctx context.Context, network, _ string) (net.Conn, error) {
+					return (&net.Dialer{}).DialContext(ctx, network, srv.Listener.Addr().String())
+				}
+				// Audit mode keeps a finding without blocking, so there is an
+				// outcome to append after the dial or after the frame is written.
+				cfg := *f.cfg
+				cfg.Mode = config.ModeAudit
+				cfg.Internal = nil
+				sc := scanner.MustNew(&cfg)
+				t.Cleanup(sc.Close)
+				f.opts.Scanner = sc
+				target, input := upstream, ""
+				if stage == "after_dial" {
+					target = upstream + "?q=" + mcpMarker
+				} else {
+					input = frame
+				}
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				done := make(chan error, 1)
+				go func() { done <- RunWSProxy(ctx, strings.NewReader(input), io.Discard, io.Discard, target, f.opts) }()
+				select {
+				case <-stalled:
+				case err := <-done:
+					t.Fatalf("session ended before the outcome append stalled: %v", err)
+				case <-time.After(testwait.Deadline(5 * time.Second)):
+					t.Fatal("outcome append never started")
+				}
+				// The session ends while the append is stalled.
+				cancel()
+				select {
+				case err := <-done:
+					if errors.Is(err, ErrReceiptRequired) {
+						t.Fatalf("session shutdown reported as a receipt failure: %v", err)
+					}
+				case <-time.After(testwait.Deadline(5 * time.Second)):
+					t.Fatal("WebSocket shutdown stayed blocked on the stalled outcome append")
+				}
+				// The append is still in flight, so the run must still be pinned.
+				pinCtx, pinCancel := context.WithTimeout(t.Context(), testwait.Deadline(100*time.Millisecond))
+				defer pinCancel()
+				if f.run.BeginRetire(pinCtx) {
+					t.Fatal("run was released while its outcome append was still stalled")
+				}
+				unblock()
+				drainCtx, drainCancel := context.WithTimeout(t.Context(), testwait.Deadline(5*time.Second))
+				defer drainCancel()
+				if !f.run.BeginRetire(drainCtx) {
+					t.Fatal("outcome append never settled after storage recovered")
+				}
+				if f.run.Interrupted() {
+					t.Fatal("bounded shutdown interrupted a run whose append later succeeded")
+				}
+			})
+		}
+	})
+
 	t.Run("disabled_input_scanning_preserves_consecutive_required_requests", func(t *testing.T) {
 		f := newEvidenceFixture(t, egressevidence.TransportMCPStdio, true, 4)
 		f.opts.ReceiptEmitter, _, _ = newTestReceiptEmitter(t)
@@ -1879,8 +2052,11 @@ func TestMCPEgressEvidenceWSCancelledRequest(t *testing.T) {
 				}
 			})
 			f.opts.ReceiptEmitter = emitter
+			var v3Writer *v3.StreamWriter
+			var v3Opts v3.StreamWriterOptions
 			if useV3 {
 				wopts := mcpMatrixWriterOptions(t, v3MCPMatrixRow{required: true}, "mcp_ws", nil, nil)
+				v3Opts = wopts
 				create := wopts.CreateTempFile
 				files := 0
 				wopts.CreateTempFile = func(dir, pattern string) (v3.StreamFile, error) {
@@ -1900,6 +2076,7 @@ func TestMCPEgressEvidenceWSCancelledRequest(t *testing.T) {
 					t.Fatal(err)
 				}
 				t.Cleanup(func() { _ = writer.Close(context.Background(), nil) })
+				v3Writer = writer
 				f.opts = f.opts.WithV3ReceiptWriter(writer)
 			}
 			// An audit-mode startup gate keeps a finding for the dial to record.
@@ -1959,6 +2136,33 @@ func TestMCPEgressEvidenceWSCancelledRequest(t *testing.T) {
 					t.Fatalf("action %s (%s) terminal result %q, want %s and %s", id, a.layer, got, want, wantReason)
 				}
 			}
+			if !useV3 {
+				return
+			}
+			// The signed record must also say the admitted send never left: one
+			// intent for the upstream send, and exactly one outcome for that action
+			// classed as not released.
+			var admittedID string
+			var intents int
+			actions := verifiedMCPV3RegressionActions(t, v3Writer, v3Opts)
+			for _, a := range actions {
+				if a.Phase == "intent" && a.EffectBoundary == mcpUpstreamSendBoundary {
+					admittedID = a.ActionID
+					intents++
+				}
+			}
+			if intents != 1 {
+				t.Fatalf("signed record has %d upstream_send intent(s), want 1", intents)
+			}
+			var outcomes []v3.Action
+			for _, a := range actions {
+				if a.Phase == "outcome" && a.EffectBoundary == mcpUpstreamSendBoundary && a.ActionID == admittedID {
+					outcomes = append(outcomes, a)
+				}
+			}
+			if len(outcomes) != 1 || outcomes[0].OutcomeClass != "not_released" {
+				t.Fatalf("admitted upstream_send %s outcomes = %+v, want exactly one not_released", admittedID, outcomes)
+			}
 		})
 	}
 
@@ -1987,7 +2191,7 @@ func TestMCPEgressEvidenceWSCancelledRequest(t *testing.T) {
 			}))
 			defer srv.Close()
 			var once sync.Once
-			emitter, rec, _, _ := newReceiptTestHarnessWithObserver(t, func(r *receipt.Receipt) {
+			emitter, rec, dir, _ := newReceiptTestHarnessWithObserver(t, func(r *receipt.Receipt) {
 				// The request's own receipt precedes its evidence admission.
 				if r.ActionRecord.Layer == mcpTransportAdmissionLayer {
 					return
@@ -2035,6 +2239,37 @@ func TestMCPEgressEvidenceWSCancelledRequest(t *testing.T) {
 			}
 			if out.Len() != 0 {
 				t.Fatalf("cancelled message was denied as a receipt failure: %q", out.String())
+			}
+			// A warned message has no admitted action to settle: its finding
+			// receipt is already complete. Any action that was admitted, and any
+			// terminal result recorded, must be the cancellation and nothing else.
+			terminals := map[string]int{}
+			admitted := map[string]bool{}
+			receipts := readActionReceipts(t, dir)
+			if len(receipts) == 0 {
+				t.Fatal("cancelled message left no receipt")
+			}
+			for _, signed := range receipts {
+				r := signed.ActionRecord
+				if r.Verdict == config.ActionForward {
+					admitted[r.ActionID] = true
+				}
+				if strings.Contains(r.Pattern, "status=") {
+					terminals[r.ActionID]++
+					if !strings.Contains(r.Pattern, "status=cancelled") || !strings.Contains(r.Pattern, "reason="+wsEvidenceCanceledReason) {
+						t.Fatalf("action %s terminal result %q, want status=cancelled and reason=%s", r.ActionID, r.Pattern, wsEvidenceCanceledReason)
+					}
+				}
+			}
+			for id := range admitted {
+				if terminals[id] != 1 {
+					t.Fatalf("admitted action %s has %d terminal result(s), want 1", id, terminals[id])
+				}
+			}
+			for id, n := range terminals {
+				if n != 1 {
+					t.Fatalf("action %s has %d terminal result(s), want at most 1", id, n)
+				}
 			}
 			if f.run.Interrupted() {
 				t.Fatal("session cancellation interrupted the evidence run")
