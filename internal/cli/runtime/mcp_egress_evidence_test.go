@@ -54,7 +54,7 @@ func testMCPEvidenceManager(t *testing.T, mode egressevidence.Transport, dir str
 	stats.SetEvidenceHealthFunc(func() (metrics.EvidenceHealthStats, bool) {
 		return metrics.EvidenceHealthStats{LocalRecorderOperational: true, DurabilityInvariantOK: true}, true
 	})
-	m, err := newMCPEgressEvidenceManager(cfg, key, sc, stats, mode, "https://api.vendor.example")
+	m, err := newMCPEgressEvidenceManager(cfg, key, sc, stats, mode, "https://api.vendor.example", false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -80,8 +80,7 @@ func mcpStats(t *testing.T, m *mcpEgressEvidenceManager) metrics.EgressEvidenceS
 
 func mcpReport(t *testing.T, m *mcpEgressEvidenceManager) EgressEvidenceReportFile {
 	t.Helper()
-	path := filepath.Join(m.recDir, "egress-evidence", string(m.mode)+"-last-report.json")
-	raw, err := os.ReadFile(filepath.Clean(path))
+	raw, err := os.ReadFile(m.reportPath())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -181,6 +180,7 @@ func TestMCPEgressEvidenceTimeouts(t *testing.T) {
 			stall := make(chan struct{})
 			release := sync.OnceFunc(func() { close(stall) })
 			defer release()
+			var renameEntered chan struct{}
 			switch stage {
 			case "probe":
 				m.healthCheckFn = func() bool { <-stall; return true }
@@ -189,16 +189,25 @@ func TestMCPEgressEvidenceTimeouts(t *testing.T) {
 			case "publish":
 				m.syncTempFn = func(*os.File) error { <-stall; return nil }
 			case "rename":
-				m.renameReportFn = func(a, b string) error { <-stall; return os.Rename(a, b) }
+				renameEntered = make(chan struct{})
+				markEntered := sync.OnceFunc(func() { close(renameEntered) })
+				m.renameReportFn = func(a, b string) error { markEntered(); <-stall; return os.Rename(a, b) }
 			}
 			done := make(chan error, 1)
 			go func() { done <- m.Close(false) }()
+			if renameEntered != nil {
+				select {
+				case <-renameEntered:
+				case <-time.After(testwait.Deadline(3 * time.Second)):
+					t.Fatal("rename hook did not start before timeout")
+				}
+			}
 			select {
 			case err := <-done:
 				if err == nil || !strings.Contains(err.Error(), "timed out") {
 					t.Fatalf("close: %v", err)
 				}
-			case <-time.After(3 * time.Second):
+			case <-time.After(testwait.Deadline(3 * time.Second)):
 				t.Fatal("unbounded close")
 			}
 			m.syncTempFn = nil
@@ -225,7 +234,7 @@ func TestMCPEgressEvidenceConcurrentRotation(t *testing.T) {
 	var wg sync.WaitGroup
 	for range 4 {
 		wg.Go(func() {
-			next, unpin, err := m.RotateOnCapacity(old)
+			next, unpin, err := m.RotateOnCapacity(t.Context(), old)
 			if err != nil {
 				t.Error(err)
 				return
@@ -239,14 +248,14 @@ func TestMCPEgressEvidenceConcurrentRotation(t *testing.T) {
 	wg.Wait()
 	select {
 	case <-entered:
-	case <-time.After(3 * time.Second):
+	case <-time.After(testwait.Deadline(3 * time.Second)):
 		t.Fatal("no directory sync")
 	}
 	stats := mcpStats(t, m)
 	if stats.CurrentRun == nil || stats.LastClosedRun == nil || stats.CurrentRun.Generation != 2 || stats.LastClosedRun.Generation != 1 {
 		t.Fatalf("generation mismatch: %+v", stats)
 	}
-	_, unpin, err := m.RotateOnCapacity(m.RunPtr().Load())
+	_, unpin, err := m.RotateOnCapacity(t.Context(), m.RunPtr().Load())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -255,10 +264,12 @@ func TestMCPEgressEvidenceConcurrentRotation(t *testing.T) {
 		stats, _ := m.Stats()
 		return stats.LastClosedRun != nil && stats.LastClosedRun.Generation == 2
 	}, "second publication during stalled directory sync")
-	release()
+	// Even while best-effort directory sync is still stalled, Close must succeed
+	// without attributing sync latency to required-mode shutdown failure.
 	if err := m.Close(false); err != nil {
 		t.Fatal(err)
 	}
+	release()
 	stats = mcpStats(t, m)
 	if !ReportFileMatchesStats(mcpReport(t, m), stats) || stats.LastClosedRun.Generation != 3 {
 		t.Fatal("latest generation lost")
@@ -306,19 +317,70 @@ func TestMCPEgressEvidenceCommand(t *testing.T) {
 			if err != nil {
 				t.Fatalf("command: %v, %s", err, stderr)
 			}
-			data, err := os.ReadFile(filepath.Clean(filepath.Join(dir, egressEvidenceSubdir, "mcp_stdio-last-report.json")))
+			matches, err := filepath.Glob(filepath.Join(dir, egressEvidenceSubdir, "mcp_stdio-*-last-report.json"))
 			if scenario != "signed" {
-				if !os.IsNotExist(err) {
-					t.Fatalf("unexpected report: %v", err)
+				if err != nil || len(matches) != 0 {
+					t.Fatalf("unexpected report: %v %v", matches, err)
 				}
 				return
 			}
+			if err != nil || len(matches) != 1 {
+				t.Fatalf("expected 1 scoped stdio report, got %v (err=%v)", matches, err)
+			}
+			data, err := os.ReadFile(filepath.Clean(matches[0]))
 			var doc EgressEvidenceReportFile
 			if err != nil || json.Unmarshal(data, &doc) != nil || doc.Report.End.IsZero() || doc.Report.Status != "unverified" {
 				t.Fatalf("disabled inspection report: %+v, %v", doc, err)
 			}
 		})
 	}
+
+	t.Run("signed_v3_startup_and_failure_cleanup", func(t *testing.T) {
+		dir := t.TempDir()
+		path := writeMCPProxyConfig(t, dir, key, true)
+		b, err := os.ReadFile(filepath.Clean(path))
+		if err != nil {
+			t.Fatal(err)
+		}
+		v3Cfg := strings.Replace(string(b), "flight_recorder:", "flight_recorder:\n  receipt_format: v3\n  require_receipts: true", 1)
+		if err := os.WriteFile(path, []byte(v3Cfg), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		_, stderr, err := runMCPProxyCommand(t, path)
+		if err != nil {
+			t.Fatalf("signed v3 startup failed: %v\nstderr:\n%s", err, stderr)
+		}
+		matches, err := filepath.Glob(filepath.Join(dir, egressEvidenceSubdir, "mcp_stdio-*-last-report.json"))
+		if err != nil || len(matches) != 1 {
+			t.Fatalf("expected v3 MCP egress report, got %v (err=%v)", matches, err)
+		}
+
+		// Failure path: blocked egress-evidence dir must fail startup AND close
+		// the opened v3 writer so a subsequent launch can acquire the v3 lock.
+		failDir := t.TempDir()
+		if err := os.WriteFile(filepath.Join(failDir, egressEvidenceSubdir), []byte("not a dir"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		failPath := writeMCPProxyConfig(t, failDir, key, true)
+		fb, err := os.ReadFile(filepath.Clean(failPath))
+		if err != nil {
+			t.Fatal(err)
+		}
+		failV3 := strings.Replace(string(fb), "flight_recorder:", "flight_recorder:\n  receipt_format: v3\n  require_receipts: true", 1)
+		if err := os.WriteFile(failPath, []byte(failV3), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		_, stderr, err = runMCPProxyCommand(t, failPath)
+		if err == nil || !strings.Contains(err.Error(), "required MCP egress evidence") {
+			t.Fatalf("expected v3 required egress init error, got err=%v stderr=%s", err, stderr)
+		}
+		if err := os.Remove(filepath.Join(failDir, egressEvidenceSubdir)); err != nil {
+			t.Fatal(err)
+		}
+		if _, stderr, err = runMCPProxyCommand(t, failPath); err != nil {
+			t.Fatalf("v3 lock was not cleanly released after startup failure: %v\nstderr:\n%s", err, stderr)
+		}
+	})
 }
 
 func TestMCPEgressEvidenceMetricsListen(t *testing.T) {
@@ -326,4 +388,83 @@ func TestMCPEgressEvidenceMetricsListen(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "invalid metrics_listen") {
 		t.Fatalf("expected configuration validation before launch, got %v", err)
 	}
+	if err := validateMCPMetricsListen("127.0.0.1:8888", "", false); err != nil {
+		t.Fatalf("inactive fetch_proxy port 8888 should not block stdio metrics_listen: %v", err)
+	}
+	if err := validateMCPMetricsListen("127.0.0.1:9090", "127.0.0.1:9090", true); err == nil {
+		t.Fatal("expected active --listen conflict to be rejected")
+	}
+}
+
+func TestMCPEgressEvidenceIsolationAndBounds(t *testing.T) {
+	t.Run("concurrent_stdio_proxies_use_distinct_report_files", func(t *testing.T) {
+		dir := t.TempDir()
+		m1 := testMCPEvidenceManager(t, egressevidence.TransportMCPStdio, dir)
+		m2 := testMCPEvidenceManager(t, egressevidence.TransportMCPStdio, dir)
+		if m1.reportPath() == m2.reportPath() {
+			t.Fatalf("concurrent stdio managers share report path %s", m1.reportPath())
+		}
+		m1.ActivateCurrent()
+		m2.ActivateCurrent()
+		if err := m1.Close(false); err != nil {
+			t.Fatal(err)
+		}
+		if !ReportFileMatchesStats(mcpReport(t, m1), mcpStats(t, m1)) {
+			t.Fatal("m1 report does not match m1 stats after m2 started")
+		}
+		if err := m2.Close(false); err != nil {
+			t.Fatal(err)
+		}
+		if !ReportFileMatchesStats(mcpReport(t, m1), mcpStats(t, m1)) || !ReportFileMatchesStats(mcpReport(t, m2), mcpStats(t, m2)) {
+			t.Fatal("closing m2 clobbered m1 report or mismatched m2 stats")
+		}
+	})
+
+	t.Run("stalled_retired_probe_does_not_interrupt_replacement", func(t *testing.T) {
+		m := testMCPEvidenceManager(t, egressevidence.TransportMCPHTTPListener, t.TempDir())
+		m.ActivateCurrent()
+		m.probeTimeout = 30 * time.Millisecond
+		old := m.RunPtr().Load()
+		stall := make(chan struct{})
+		release := sync.OnceFunc(func() { close(stall) })
+		defer release()
+		retireEntered := make(chan struct{})
+		markRetire := sync.OnceFunc(func() { close(retireEntered) })
+		m.healthCheckFn = func() bool {
+			// Stall the first probe (from retired FinalizeRetired) while
+			// letting active sampling on the replacement succeed.
+			select {
+			case <-retireEntered:
+				return true
+			default:
+				markRetire()
+				<-stall
+				return true
+			}
+		}
+		next, unpin, err := m.RotateOnCapacity(t.Context(), old)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer unpin()
+		select {
+		case <-retireEntered:
+		case <-time.After(testwait.Deadline(3 * time.Second)):
+			t.Fatal("retired probe did not start")
+		}
+		m.ObserveInterval(time.Now().UTC())
+		if next.Interrupted() {
+			t.Fatal("stalled retired probe interrupted healthy replacement run")
+		}
+		release()
+	})
+
+	t.Run("rotate_on_capacity_respects_cancelled_context", func(t *testing.T) {
+		m := testMCPEvidenceManager(t, egressevidence.TransportMCPStdio, t.TempDir())
+		ctx, cancel := context.WithCancel(t.Context())
+		cancel()
+		if _, _, err := m.RotateOnCapacity(ctx, m.RunPtr().Load()); err == nil {
+			t.Fatal("expected RotateOnCapacity to reject cancelled context")
+		}
+	})
 }

@@ -329,8 +329,17 @@ func (d mcpContractDiscoveryRequest) page(ctx context.Context, cursor *string, r
 		if effect.send != nil && ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
+		discEvidence := d.opts.beginEgress()
+		defer discEvidence.close()
+		discScanner := d.opts.Scanner
+		if d.opts.ScannerFn != nil {
+			discScanner = d.opts.ScannerFn()
+		}
+		if !discEvidence.outgoingHeaders(req, discScanner) {
+			return nil, discoveryRefusalError("required egress evidence unavailable")
+		}
 		effect.sent = true
-		resp, err := d.client.Do(req)
+		resp, err := discEvidence.do(d.client, req)
 		if err != nil {
 			// The refusal is all the client sees; the cause stays for the log.
 			return nil, fmt.Errorf("%w: %w", discoveryRefusalError("upstream discovery request failed"), err)

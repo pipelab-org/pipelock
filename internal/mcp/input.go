@@ -910,12 +910,13 @@ func ForwardScannedInput(
 		}
 		writeReleasedMessage := func(msg []byte) (bool, error) {
 			ctx := opts.warnContext()
+			var effect *mcpV3Exchange
+			var admitErr error
 			if !opts.egress.admit(ctx, true) {
-				outcome.settle(logW, opts, mcpOutcomeStatusBlocked, -1, "receipt_admission_failed")
-				sendInputDenial(opts, mcpReceiptMcpInputDenialAudit(), nativeAdmissionDenial(frame.ID, ErrReceiptRequired), blockedCh)
-				return false, nil
+				admitErr = ErrReceiptRequired
+			} else {
+				effect, admitErr = opts.startV3Send(ctx, frame, v3Evidence)
 			}
-			effect, admitErr := opts.startV3Send(ctx, frame, v3Evidence)
 			if admitErr != nil {
 				outcome.settle(logW, opts, mcpOutcomeStatusBlocked, -1, "receipt_admission_failed")
 				logMCPV3Error(logW, admitErr)
@@ -1919,9 +1920,9 @@ func ForwardScannedInput(
 							}
 						}
 						// forwardMu is held by Prepare's release claim.
-						writeErr := writer.WriteMessage(heldLine)
-						heldEgress.finish(true, writeErr == nil)
-						if err := writeErr; err != nil {
+						heldWriteComplete := false
+						defer func() { heldEgress.finish(true, heldWriteComplete) }()
+						if err := writer.WriteMessage(heldLine); err != nil {
 							tracker.removeOwnedOutcome(heldID, registration)
 							releaseOutcome.settle(logW, heldOpts, "error", -1, mcpUpstreamWriteFailed)
 							if v3Hold {
@@ -1945,6 +1946,7 @@ func ForwardScannedInput(
 							_, _ = fmt.Fprintf(logW, "pipelock: input forward error: %v\n", err)
 							return
 						}
+						heldWriteComplete = true
 						heldOpts.confirmV3HeldSend(releaseCtx, logW, exchange, true)
 						if heldNotification {
 							releaseOutcome.settle(logW, heldOpts, "forwarded", -1, "notification_forwarded")

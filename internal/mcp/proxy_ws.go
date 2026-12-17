@@ -427,12 +427,8 @@ func RunWSProxy(
 			continue
 		}
 
-		if !inputOpts.egress.admit(innerCtx, true) {
-			decision.Outcome.settle(safeLogW, inputOpts, mcpOutcomeStatusBlocked, -1, "receipt_admission_failed")
-			writeNativeAdmissionDenial(inputOpts, safeLogW, localClientOut, frame, ErrReceiptRequired)
-			continue
-		}
-		if !wsOpts.receiptEffects.enabled {
+		egressAdmitted := inputOpts.egress.admit(innerCtx, true)
+		if egressAdmitted && !wsOpts.receiptEffects.enabled {
 			if err := startUpstream(); err != nil {
 				settleHandshakeFailure(decision)
 				if sessionExit.inProgress() && errors.Is(err, context.Canceled) {
@@ -468,7 +464,13 @@ func RunWSProxy(
 			}
 		}
 
-		effect, err := inputOpts.startV3Send(innerCtx, frame, decision.v3Evidence)
+		var effect *mcpV3Exchange
+		var err error
+		if !egressAdmitted {
+			err = ErrReceiptRequired
+		} else {
+			effect, err = inputOpts.startV3Send(innerCtx, frame, decision.v3Evidence)
+		}
 		if err != nil {
 			tracker.removeOwnedOutcome(frame.ID, registration)
 			decision.Outcome.settle(safeLogW, inputOpts, mcpOutcomeStatusBlocked, -1, "receipt_admission_failed")

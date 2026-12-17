@@ -1024,10 +1024,10 @@ Key-free evidence capture:
 				return err
 			}
 			if cmd.Flags().Changed("metrics-listen") {
-				cfg.MetricsListen = metricsListen
-				if err := cfg.Validate(); err != nil {
+				if err := validateMCPMetricsListen(metricsListen, listenAddr, hasListen); err != nil {
 					return fmt.Errorf("validate --metrics-listen: %w", err)
 				}
+				cfg.MetricsListen = metricsListen
 			}
 			if cfg.MCPDoor.Enabled {
 				if !hasListen {
@@ -1484,6 +1484,15 @@ Key-free evidence capture:
 					if err != nil {
 						return fmt.Errorf("open v3 receipt writer: %w", err)
 					}
+					if receiptWriter != nil {
+						defer func() {
+							heartbeatCancel()
+							if closeErr := finishReceiptV3(context.WithoutCancel(cmd.Context()), receiptWriter, errors.Is(runErr, httpstream.ErrShutdownIncomplete)); closeErr != nil {
+								runErr = errors.Join(runErr, fmt.Errorf("close v3 receipt writer: %w", closeErr))
+							}
+						}()
+						cmd.PrintErrln("  Receipts: v3 stream opened")
+					}
 				} else if cfg.FlightRecorder.ReceiptChainCount() > 1 {
 					var groupErr error
 					receiptGroup, groupErr = buildMCPReceiptGroup(template, cfg.FlightRecorder.ReceiptChainCount())
@@ -1538,7 +1547,7 @@ Key-free evidence capture:
 				}
 				if len(recPrivKey) != 0 {
 					mode := mcpEvidenceMode(upstreamURL, hasListen, isWSUpstream)
-					mgr, initErr := newMCPEgressEvidenceManager(cfg, recPrivKey, sc, mcpMetrics, mode, upstreamURL)
+					mgr, initErr := newMCPEgressEvidenceManager(cfg, recPrivKey, sc, mcpMetrics, mode, upstreamURL, useV3)
 					if initErr != nil {
 						if cfg.FlightRecorder.RequireReceipts {
 							return fmt.Errorf("required MCP egress evidence: %w", initErr)
@@ -1588,15 +1597,6 @@ Key-free evidence capture:
 			}
 			if cfg.FlightRecorder.RequireReceipts && !useV3 && !receiptEmitterReady(receiptEmitter) {
 				return fmt.Errorf("flight_recorder.require_receipts is enabled but no healthy signed receipt emitter is active: set flight_recorder.enabled, flight_recorder.dir, and flight_recorder.signing_key_path (run 'pipelock init'), fix any receipt-chain resume error, or disable require_receipts")
-			}
-			if receiptWriter != nil {
-				defer func() {
-					heartbeatCancel()
-					if closeErr := finishReceiptV3(context.WithoutCancel(cmd.Context()), receiptWriter, errors.Is(runErr, httpstream.ErrShutdownIncomplete)); closeErr != nil {
-						runErr = errors.Join(runErr, fmt.Errorf("close v3 receipt writer: %w", closeErr))
-					}
-				}()
-				cmd.PrintErrln("  Receipts: v3 stream opened")
 			}
 			capacity := receiptEmitter.NativeCapacity()
 			var capacityWG sync.WaitGroup

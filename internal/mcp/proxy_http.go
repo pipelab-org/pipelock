@@ -105,11 +105,15 @@ func scanMCPListenerHeadersForTarget(
 			if strings.HasPrefix(strings.ToLower(name), mcpParamHeaderPrefix) {
 				decoded, ok := decodeMCPHeaderValue(value)
 				if !ok {
-					headerCheck.Finish(egressobserve.Header(result, false, true))
+					obs := egressobserve.Header(result, false, true)
+					egressTracker(ctx).observe(headersSite, obs, nil)
+					headerCheck.Finish(obs)
 					return &mcpListenerHeaderDLPResult{header: name, reason: blockreason.BadRequest}
 				}
 				if response := sc.ScanResponse(ctx, decoded); !response.Clean {
-					headerCheck.Finish(egressobserve.Header(result, false, true))
+					obs := egressobserve.Header(result, false, true)
+					egressTracker(ctx).observe(headersSite, obs, nil)
+					headerCheck.Finish(obs)
 					if response.Failed() {
 						return &mcpListenerHeaderDLPResult{header: name, reason: blockreason.ParseError}
 					}

@@ -620,14 +620,20 @@ func scanRequestForAgent(ctx context.Context, line []byte, sc *scanner.Scanner, 
 	// hex). The joined string is not valid base64/hex as a unit, so encoding
 	// checks only work on individual field values.
 	if dlpResult.Clean || scanner.OnlyInformational(dlpResult.Findings()) {
+		hadFinding := len(dlpResult.Matches)+len(dlpResult.InformationalMatches) > 0
 		for i, s := range strs {
 			if r := sc.ScanTextForDLPWithCardView(ctx, s, cards[i]); r.Err() != nil || len(r.Findings()) > 0 {
-				hadPrior := len(dlpResult.Matches)+len(dlpResult.InformationalMatches) > 0
 				dlpResult = mergeInputDLP(dlpResult, r)
-				if !hadPrior && len(r.Findings()) > 0 {
-					if rpc.Method == methodToolsCall && i < len(allInArgs) && allInArgs[i] {
-						view = argumentsSite
-					} else {
+				if len(r.Findings()) > 0 {
+					inArgs := rpc.Method == methodToolsCall && i < len(allInArgs) && allInArgs[i]
+					if !hadFinding {
+						if inArgs {
+							view = argumentsSite
+						} else {
+							view = rawSite
+						}
+						hadFinding = true
+					} else if !inArgs {
 						view = rawSite
 					}
 				}
@@ -635,14 +641,19 @@ func scanRequestForAgent(ctx context.Context, line []byte, sc *scanner.Scanner, 
 		}
 	}
 	if dlpResult.Clean || scanner.OnlyInformational(dlpResult.Findings()) {
-		if len(dlpResult.Matches) == 0 && len(dlpResult.InformationalMatches) == 0 {
+		rawRes := sc.ScanTextForDLPWithCardView(ctx, string(trimmed), jsonnumber.CardView(string(trimmed), extract.MaxExtractDepth))
+		if len(rawRes.Findings()) > 0 || (len(dlpResult.Matches) == 0 && len(dlpResult.InformationalMatches) == 0) {
 			view = rawSite
 		}
-		dlpResult = mergeInputDLP(dlpResult, sc.ScanTextForDLPWithCardView(ctx, string(trimmed), jsonnumber.CardView(string(trimmed), extract.MaxExtractDepth)))
+		dlpResult = mergeInputDLP(dlpResult, rawRes)
 	}
 	if dlpResult.Clean || scanner.OnlyInformational(dlpResult.Findings()) {
 		if unescaped := unescapeJSONUnicode(string(trimmed)); unescaped != string(trimmed) {
-			dlpResult = mergeInputDLP(dlpResult, sc.ScanTextForDLPWithCardView(ctx, unescaped, unescapeJSONUnicode(jsonnumber.CardView(string(trimmed), extract.MaxExtractDepth))))
+			unescapedRes := sc.ScanTextForDLPWithCardView(ctx, unescaped, unescapeJSONUnicode(jsonnumber.CardView(string(trimmed), extract.MaxExtractDepth)))
+			if len(unescapedRes.Findings()) > 0 {
+				view = rawSite
+			}
+			dlpResult = mergeInputDLP(dlpResult, unescapedRes)
 		}
 	}
 

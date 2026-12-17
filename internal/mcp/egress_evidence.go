@@ -123,7 +123,8 @@ func AuthorizeMCPEgressDecision(
 	if cfg.FlightRecorder.RequireReceipts {
 		policy = ee.PersistenceRequired
 	}
-	redact := cfg.Redaction.Enabled || cfg.MCPInputScanning.Action == config.ActionRedact
+	inputAction := cfg.MCPInputScanning.Action
+	redact := cfg.Redaction.Enabled || inputAction == config.ActionRedact
 	permits := mcpHeaderPermits(cfg, upstream)
 	return func(d ee.Decision) bool {
 		if site, ok := expected.Lookup(d.SiteID); !ok || site.Transport != d.Transport || site.Location != d.Location || site.View != d.View || site.Boundary != d.Boundary {
@@ -280,7 +281,7 @@ type mcpEgressTracker struct {
 	ref                                                 string
 	hidden                                              *ee.DestinationRedaction
 	required                                            bool
-	rotate                                              func(*egresswriter.Run) (*egresswriter.Run, func(), error)
+	rotate                                              func(context.Context, *egresswriter.Run) (*egresswriter.Run, func(), error)
 	run                                                 *egresswriter.Run
 	pins                                                map[*egresswriter.Run]func()
 	findings                                            []mcpFinding
@@ -583,7 +584,7 @@ func (t *mcpEgressTracker) before(ctx context.Context, d ee.Decision) bool {
 		if !errors.Is(err, egresswriter.ErrWriterCapacity) || t.rotate == nil || attempt >= 4 || ctx.Err() != nil {
 			break
 		}
-		next, release, err := t.rotate(t.run)
+		next, release, err := t.rotate(ctx, t.run)
 		if err != nil || release == nil || !t.run.SamePolicy(next) || t.pins[next] != nil {
 			if release != nil {
 				release()
@@ -643,7 +644,7 @@ func (t *mcpEgressTracker) finish(attempted, written bool) {
 		return
 	}
 	t.closed = true
-	if t.incomplete || (attempted && !written) {
+	if t.incomplete {
 		for r := range t.pins {
 			r.Interrupt()
 		}
@@ -677,7 +678,7 @@ func (t *mcpEgressTracker) do(client *http.Client, r *http.Request) (*http.Respo
 	}
 	ctx, wrote := observeMCPHTTPWrite(r.Context())
 	resp, err := client.Do(r.WithContext(ctx))
-	t.finish(true, wrote())
+	t.finish(true, err == nil && wrote())
 	return resp, err
 }
 

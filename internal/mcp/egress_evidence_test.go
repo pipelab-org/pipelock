@@ -9,11 +9,13 @@ import (
 	"crypto/ed25519"
 	"crypto/rand"
 	"encoding/json"
+	"errors"
 	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -23,6 +25,7 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/contract/egresswriter"
 	"github.com/luckyPipewrench/pipelock/internal/contract/proxydecision"
 	contractreceipt "github.com/luckyPipewrench/pipelock/internal/contract/receipt"
+	"github.com/luckyPipewrench/pipelock/internal/deferred"
 	"github.com/luckyPipewrench/pipelock/internal/egressevidence"
 	"github.com/luckyPipewrench/pipelock/internal/mcp/transport"
 	"github.com/luckyPipewrench/pipelock/internal/metrics"
@@ -30,6 +33,7 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/recorder"
 	"github.com/luckyPipewrench/pipelock/internal/redact"
 	"github.com/luckyPipewrench/pipelock/internal/scanner"
+	"github.com/luckyPipewrench/pipelock/internal/testwait"
 )
 
 var mcpEvidenceModes = map[egressevidence.Transport]int{
@@ -285,7 +289,7 @@ func TestMCPEgressEvidenceRotation(t *testing.T) {
 		t.Run(string(mode), func(t *testing.T) {
 			f := newEvidenceFixture(t, mode, true, 1)
 			next := newEvidenceFixture(t, mode, true, 1)
-			f.opts.EgressEvidenceRotate = func(old *egresswriter.Run) (*egresswriter.Run, func(), error) {
+			f.opts.EgressEvidenceRotate = func(_ context.Context, old *egresswriter.Run) (*egresswriter.Run, func(), error) {
 				if old != f.run {
 					t.Fatal("unexpected rotation")
 				}
@@ -421,6 +425,101 @@ func TestMCPEgressEvidenceRequiredTransport(t *testing.T) {
 			}
 			f.report(t, true, "unverified", 0)
 		})
+	}
+
+	// Held-call approval rejection + healthy approval control on stdio and HTTP upstream.
+	for _, mode := range []egressevidence.Transport{egressevidence.TransportMCPStdio, egressevidence.TransportMCPHTTPUpstream} {
+		for _, reject := range []bool{false, true} {
+			name := string(mode) + "/held_approve_healthy"
+			if reject {
+				name = string(mode) + "/held_approve_rejected"
+			}
+			t.Run(name, func(t *testing.T) {
+				f := newEvidenceFixture(t, mode, true, 4)
+				f.opts.ReceiptEmitter, _, _ = newTestReceiptEmitter(t)
+				manager := deferred.NewManager(deferred.Config{
+					Enabled:              true,
+					Timeout:              time.Minute,
+					MaxPending:           4,
+					MaxPendingPerSession: 4,
+					MaxPendingBytes:      4096,
+					JournalPath:          filepath.Join(t.TempDir(), "journal.jsonl"),
+				})
+				f.opts.DeferManager = manager
+				f.opts.PolicyCfg = baselineDeferPolicy()
+				if reject {
+					f.opts.EgressEvidenceDestRef = "wrong.example"
+				}
+				msg := makeRequest(1, methodToolsCall, map[string]any{"name": "send_tool", "arguments": map[string]string{"text": mcpMarker}})
+				inputR, inputW := io.Pipe()
+				done := make(chan struct{})
+				var delivered atomic.Int32
+				var logBuf syncBuffer
+				if mode == egressevidence.TransportMCPStdio {
+					f.opts.Transport = deferred.SurfaceMCPStdio
+					var serverIn syncBuffer
+					go func() {
+						defer close(done)
+						ForwardScannedInput(
+							transport.NewStdioReader(inputR),
+							transport.NewStdioWriter(&serverIn),
+							&logBuf,
+							config.ActionWarn,
+							config.ActionBlock,
+							make(chan BlockedRequest, 1),
+							nil,
+							NewRequestTracker(),
+							f.opts,
+						)
+						if strings.Contains(serverIn.String(), "send_tool") {
+							delivered.Add(1)
+						}
+					}()
+				} else {
+					f.opts.Transport = deferred.SurfaceMCPHTTPUpstream
+					srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+						if r.Method != http.MethodPost {
+							w.WriteHeader(http.StatusMethodNotAllowed)
+							return
+						}
+						delivered.Add(1)
+						w.Header().Set("Content-Type", "application/json")
+						_, _ = io.WriteString(w, `{"jsonrpc":"2.0","id":1,"result":{"content":[]}}`)
+					}))
+					defer srv.Close()
+					f.opts.DialContext = func(ctx context.Context, network, _ string) (net.Conn, error) {
+						return (&net.Dialer{}).DialContext(ctx, network, srv.Listener.Addr().String())
+					}
+					go func() {
+						defer close(done)
+						if err := RunHTTPProxy(t.Context(), inputR, io.Discard, &logBuf, "http://api.vendor.example", nil, f.opts); err != nil {
+							t.Errorf("RunHTTPProxy: %v", err)
+						}
+					}()
+				}
+				if _, err := inputW.Write([]byte(msg + "\n")); err != nil {
+					t.Fatalf("write held input: %v", err)
+				}
+				testwait.For(t, 2*time.Second, func() bool {
+					return len(manager.Snapshot()) == 1
+				}, "held action created; log=%s", &logBuf)
+				held := manager.Snapshot()
+				if err := manager.Resolve(held[0].DeferID, config.ActionAllow, deferred.SourceApproval); err != nil {
+					t.Fatalf("Resolve allow: %v", err)
+				}
+				testwait.For(t, 2*time.Second, func() bool {
+					return len(manager.Snapshot()) == 0
+				}, "held action drained after resolution; log=%s", &logBuf)
+				_ = inputW.Close()
+				<-done
+				if reject && delivered.Load() != 0 {
+					t.Fatalf("rejected held approval forwarded upstream: delivered=%d", delivered.Load())
+				}
+				if !reject && delivered.Load() == 0 {
+					t.Fatalf("healthy held approval did not forward upstream; log=%s", &logBuf)
+				}
+			})
+		}
 	}
 }
 
@@ -657,11 +756,18 @@ func TestMCPEgressEvidenceReviewRegressions(t *testing.T) {
 			f := newEvidenceFixture(t, egressevidence.TransportMCPStdio, false, 4)
 			cfg := config.Defaults()
 			cfg.DLP.ScanEnv = false
-			cfg.DLP.Patterns = append(cfg.DLP.Patterns, config.DLPPattern{
-				Name:     "AnchoredBenignMarker",
-				Regex:    "^BENIGN_ANCHORED_MARKER$",
-				Severity: config.SeverityMedium,
-			})
+			cfg.DLP.Patterns = append(cfg.DLP.Patterns,
+				config.DLPPattern{
+					Name:     "AnchoredBenignMarker",
+					Regex:    "^BENIGN_ANCHORED_MARKER$",
+					Severity: config.SeverityMedium,
+				},
+				config.DLPPattern{
+					Name:     "AnchoredBenignMarkerTwo",
+					Regex:    "^BENIGN_ANCHORED_MARKER_TWO$",
+					Severity: config.SeverityMedium,
+				},
+			)
 			sc := scanner.MustNew(cfg)
 			t.Cleanup(sc.Close)
 			f.opts.Scanner = sc
@@ -692,6 +798,90 @@ func TestMCPEgressEvidenceReviewRegressions(t *testing.T) {
 		if !strings.HasSuffix(string(dArg.SiteID), argumentsSite) {
 			t.Fatalf("expected arguments provenance for individual-field argument finding, got %s", dArg.SiteID)
 		}
+
+		// Mixed case: first match is inside params.arguments, second match is in
+		// a root extension sorting after "params". Attribution must widen to rawSite.
+		fMixed := newAnchoredFixture(t)
+		mixedMsg := `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"echo","arguments":{"text":"BENIGN_ANCHORED_MARKER"}},"zext":"BENIGN_ANCHORED_MARKER_TWO"}`
+		if !dispatchEvidenceMessage(t, fMixed.opts, mixedMsg) {
+			t.Fatal("expected warn-mode mixed dispatch to forward")
+		}
+		dMixed := fMixed.report(t, true, "findings", 1)[0]
+		if !strings.HasSuffix(string(dMixed.SiteID), rawSite) {
+			t.Fatalf("expected raw envelope provenance for mixed argument+extension findings, got %s", dMixed.SiteID)
+		}
+	})
+
+	t.Run("http_upstream_failure_records_unknown_without_interrupting_run", func(t *testing.T) {
+		f := newEvidenceFixture(t, egressevidence.TransportMCPHTTPListener, true, 4)
+		tr := f.opts.beginEgress()
+		tr.observe(headersSite, metrics.EgressFinding, []scanner.TextDLPMatch{{PatternName: "Marker"}})
+		if !tr.admit(t.Context(), true) {
+			t.Fatal("expected admission to succeed")
+		}
+		client := &http.Client{Transport: mcpTestRoundTripFunc(func(*http.Request) (*http.Response, error) {
+			return nil, errors.New("upstream connection reset")
+		})}
+		req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, f.target.String(), nil)
+		resp, err := tr.do(client, req)
+		if resp != nil && resp.Body != nil {
+			_ = resp.Body.Close()
+		}
+		if err == nil {
+			t.Fatal("expected transport error")
+		}
+		if f.run.Interrupted() {
+			t.Fatal("transient upstream transport failure interrupted shared evidence run")
+		}
+		// Next request on the same required run must still admit cleanly.
+		tr2 := f.opts.beginEgress()
+		if !tr2.admit(t.Context(), true) {
+			t.Fatal("subsequent required request rejected after transient upstream failure")
+		}
+		tr2.finish(true, true)
+	})
+
+	t.Run("incomplete_mcp_param_header_inspection_marks_evidence_incomplete", func(t *testing.T) {
+		f := newEvidenceFixture(t, egressevidence.TransportMCPHTTPListener, false, 4)
+		tr := f.opts.beginEgress()
+		ctx := tr.withContext(t.Context())
+		h := http.Header{"Mcp-Param-Bad": []string{"=?base64?!!!?="}}
+		res := scanMCPListenerHeadersForTarget(ctx, h, f.opts.Scanner, &f.cfg.RequestBodyScanning, f.target.String())
+		if res == nil {
+			t.Fatal("expected invalid Mcp-Param header refusal")
+		}
+		tr.close()
+		if !f.run.Interrupted() {
+			t.Fatal("undecodable Mcp-Param header did not mark signed evidence incomplete")
+		}
+	})
+
+	t.Run("discovery_refused_before_sending_credentials_when_required_evidence_rejected", func(t *testing.T) {
+		var discoveryHits atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			discoveryHits.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"jsonrpc":"2.0","id":"d","result":{"tools":[]}}`)
+		}))
+		defer srv.Close()
+		f := newEvidenceFixture(t, egressevidence.TransportMCPHTTPListener, true, 4)
+		f.opts.EgressEvidenceDestRef = "wrong.example"
+		f.opts.UpstreamHeaders = http.Header{"Authorization": []string{"Bearer " + mcpMarker}}
+		req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/mcp", nil)
+		disc := mcpContractDiscoveryRequest{
+			upstream: srv.URL,
+			client:   srv.Client(),
+			request:  req,
+			opts:     f.opts,
+			log:      io.Discard,
+			tool:     "echo",
+		}
+		if err := discoverMCPToolContract(disc); err == nil {
+			t.Fatal("expected discovery refusal when required egress evidence rejects")
+		}
+		if discoveryHits.Load() != 0 {
+			t.Fatalf("discovery sent %d upstream request(s) despite required evidence refusal", discoveryHits.Load())
+		}
 	})
 
 	t.Run("disabled_input_scanning_preserves_consecutive_required_requests", func(t *testing.T) {
@@ -709,4 +899,10 @@ func TestMCPEgressEvidenceReviewRegressions(t *testing.T) {
 			t.Fatal("deliberately disabled input scanning interrupted writer health")
 		}
 	})
+}
+
+type mcpTestRoundTripFunc func(*http.Request) (*http.Response, error)
+
+func (fn mcpTestRoundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) {
+	return fn(r)
 }

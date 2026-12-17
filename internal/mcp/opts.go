@@ -140,7 +140,7 @@ type MCPProxyOpts struct {
 	// A nil pointer disables signed egress evidence. An empty active slot
 	// instead means a configured writer is unavailable.
 	EgressEvidenceRun           *atomic.Pointer[egresswriter.Run]
-	EgressEvidenceRotate        func(*egresswriter.Run) (*egresswriter.Run, func(), error)
+	EgressEvidenceRotate        func(context.Context, *egresswriter.Run) (*egresswriter.Run, func(), error)
 	EgressEvidenceTransport     egressevidence.Transport
 	EgressEvidenceDestRef       string
 	EgressEvidenceDestRedaction *egressevidence.DestinationRedaction

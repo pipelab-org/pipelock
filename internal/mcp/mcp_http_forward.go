@@ -965,12 +965,13 @@ func RunHTTPProxy(
 			continue
 		}
 
+		var effect *mcpV3Exchange
+		var admitErr error
 		if !fwdOpts.egress.admit(ctx, true) {
-			decision.Outcome.settle(safeLogW, fwdOpts, mcpOutcomeStatusBlocked, -1, "receipt_admission_failed")
-			writeNativeAdmissionDenial(fwdOpts, safeLogW, safeClientOut, frame, ErrReceiptRequired)
-			continue
+			admitErr = ErrReceiptRequired
+		} else {
+			effect, admitErr = fwdOpts.startV3Send(ctx, frame, decision.v3Evidence)
 		}
-		effect, admitErr := fwdOpts.startV3Send(ctx, frame, decision.v3Evidence)
 		if admitErr != nil {
 			decision.Outcome.settle(safeLogW, fwdOpts, "blocked", -1, "receipt_admission_failed")
 			logMCPV3Error(safeLogW, admitErr)
@@ -1046,7 +1047,7 @@ func RunHTTPProxy(
 			sendCtx, evidenceWritten := fwdOpts.egress.httpContext(sendCtx)
 			reader, sendErr := httpClient.SendMessageWithOptions(sendCtx, decision.ForwardMessage, messageOpts)
 			if evidenceWritten != nil {
-				fwdOpts.egress.finish(true, evidenceWritten())
+				fwdOpts.egress.finish(true, sendErr == nil && evidenceWritten())
 			}
 			return reader, sendErr
 		}()
