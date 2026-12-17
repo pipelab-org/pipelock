@@ -89,75 +89,79 @@ func evaluateMCPUpstreamGateForMethod(ctx context.Context, upstreamURL, method s
 	sc := opts.scanner()
 	if sc == nil {
 		opts.egress.markIncomplete()
+		if loader != nil && loader.Current() != nil {
+			return mcpContractGateOutput{}, fmt.Errorf("scanner unavailable")
+		}
+		return mcpContractGateOutput{
+			Verdict:       config.ActionAllow,
+			LiveVerdict:   config.ActionAllow,
+			PolicySources: []string{contractruntime.PolicySourceScanner},
+			WinningSource: contractruntime.WinningSourceScanner,
+		}, nil
 	}
 	hasLoader := loader != nil && loader.Current() != nil
-	if sc != nil {
-		upstreamCheck := opts.Metrics.BeginEgressCheck()
-		// Live-lock deployments intentionally keep the full sc.Scan security
-		// floor so signed contract rules cannot bypass allowlist, blocklist,
-		// rate-limit, or private-address SSRF checks (operators opt private
-		// upstreams in via ssrf.ip_allowlist). Without an active loader, use
-		// ScanMCPUpstream to enforce URL DLP and the cloud-metadata hard floor.
-		if hasLoader {
+	upstreamCheck := opts.Metrics.BeginEgressCheck()
+	// Live-lock deployments intentionally keep the full sc.Scan security
+	// floor so signed contract rules cannot bypass allowlist, blocklist,
+	// rate-limit, or private-address SSRF checks (operators opt private
+	// upstreams in via ssrf.ip_allowlist). Without an active loader, use
+	// ScanMCPUpstream to enforce URL DLP and the cloud-metadata hard floor.
+	if hasLoader {
+		scanResult = sc.Scan(ctx, gateURL)
+	} else {
+		scanResult = sc.ScanMCPUpstream(ctx, gateURL)
+		// Reconcile first live-lock manifest activation before observing
+		// or authorizing the upstream: if a previously empty loader
+		// published its first active set while ScanMCPUpstream ran, upgrade
+		// to the full live-lock scanner floor.
+		if loader != nil && loader.Current() != nil {
+			hasLoader = true
 			scanResult = sc.Scan(ctx, gateURL)
-		} else {
-			scanResult = sc.ScanMCPUpstream(ctx, gateURL)
-			// Reconcile first live-lock manifest activation before observing
-			// or authorizing the upstream: if a previously empty loader
-			// published its first active set while ScanMCPUpstream ran, upgrade
-			// to the full live-lock scanner floor.
-			if loader != nil && loader.Current() != nil {
-				hasLoader = true
-				scanResult = sc.Scan(ctx, gateURL)
-			}
-		}
-		upstreamStatus := mcpUpstreamEgressStatus(ctx, sc, gateURL, scanResult)
-		upstreamCheck.Finish(upstreamStatus)
-		opts.egress.observe(upstreamSite, upstreamStatus, nil)
-		scannerMatched = !scanResult.Allowed
-		if scannerMatched {
-			scannerVerdict = config.ActionBlock
-		} else {
-			scannerVerdict = config.ActionAllow
-		}
-		// The metadata SSRF hard floor applies even when no live-lock
-		// contract is configured, and even if DLP matched a secret on a
-		// literal cloud metadata URL first. Preserve the historical no-loader
-		// allow fallback for other upstream scanner results in this narrow path.
-		metadataBlocked := scannerMatched && scanResult.Scanner == scanner.ScannerSSRFMetadata
-		if !metadataBlocked && !hasLoader {
-			if parsed, parseErr := url.Parse(gateURL); parseErr == nil {
-				host := strings.ToLower(parsed.Hostname())
-				if ip := scanner.ParseIPLiteral(host); ip != nil && scanner.IsCloudMetadataIP(ip) {
-					metadataBlocked = true
-					scanResult = scanner.Result{
-						Allowed: false,
-						Reason:  fmt.Sprintf("SSRF blocked: %s is a cloud metadata endpoint", host),
-						Scanner: scanner.ScannerSSRFMetadata,
-						Score:   1.0,
-					}
-					scannerMatched = true
-					scannerVerdict = config.ActionBlock
-				}
-			}
-		}
-		if metadataBlocked {
-			if method == "" {
-				method = http.MethodPost
-			}
-			return evaluateMCPHTTPGate(mcpHTTPGateInput{
-				opts:             opts,
-				targetURL:        gateURL,
-				method:           method,
-				effectiveAction:  mcpContractURLAction,
-				scannerVerdict:   scannerVerdict,
-				scannerMatched:   scannerMatched,
-				killSwitchActive: opts.KillSwitch != nil && opts.KillSwitch.IsActive(),
-			})
 		}
 	}
-	if !hasLoader && loader != nil && loader.Current() != nil {
-		hasLoader = true
+	upstreamStatus := mcpUpstreamEgressStatus(ctx, sc, gateURL, scanResult)
+	upstreamCheck.Finish(upstreamStatus)
+	opts.egress.observe(upstreamSite, upstreamStatus, nil)
+	scannerMatched = !scanResult.Allowed
+	if scannerMatched {
+		scannerVerdict = config.ActionBlock
+	} else {
+		scannerVerdict = config.ActionAllow
+	}
+	// The metadata SSRF hard floor applies even when no live-lock
+	// contract is configured, and even if DLP matched a secret on a
+	// literal cloud metadata URL first. Preserve the historical no-loader
+	// allow fallback for other upstream scanner results in this narrow path.
+	metadataBlocked := scannerMatched && scanResult.Scanner == scanner.ScannerSSRFMetadata
+	if !metadataBlocked && !hasLoader {
+		if parsed, parseErr := url.Parse(gateURL); parseErr == nil {
+			host := strings.ToLower(parsed.Hostname())
+			if ip := scanner.ParseIPLiteral(host); ip != nil && scanner.IsCloudMetadataIP(ip) {
+				metadataBlocked = true
+				scanResult = scanner.Result{
+					Allowed: false,
+					Reason:  fmt.Sprintf("SSRF blocked: %s is a cloud metadata endpoint", host),
+					Scanner: scanner.ScannerSSRFMetadata,
+					Score:   1.0,
+				}
+				scannerMatched = true
+				scannerVerdict = config.ActionBlock
+			}
+		}
+	}
+	if metadataBlocked {
+		if method == "" {
+			method = http.MethodPost
+		}
+		return evaluateMCPHTTPGate(mcpHTTPGateInput{
+			opts:             opts,
+			targetURL:        gateURL,
+			method:           method,
+			effectiveAction:  mcpContractURLAction,
+			scannerVerdict:   scannerVerdict,
+			scannerMatched:   scannerMatched,
+			killSwitchActive: opts.KillSwitch != nil && opts.KillSwitch.IsActive(),
+		})
 	}
 	if !hasLoader {
 		return mcpContractGateOutput{
@@ -166,9 +170,6 @@ func evaluateMCPUpstreamGateForMethod(ctx context.Context, upstreamURL, method s
 			PolicySources: []string{contractruntime.PolicySourceScanner},
 			WinningSource: contractruntime.WinningSourceScanner,
 		}, nil
-	}
-	if sc == nil {
-		return mcpContractGateOutput{}, fmt.Errorf("scanner unavailable")
 	}
 	if method == "" {
 		method = http.MethodPost
