@@ -15,7 +15,9 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/destination"
 	ee "github.com/luckyPipewrench/pipelock/internal/egressevidence"
 	"github.com/luckyPipewrench/pipelock/internal/egressobserve"
+	"github.com/luckyPipewrench/pipelock/internal/extract"
 	"github.com/luckyPipewrench/pipelock/internal/metrics"
+	"github.com/luckyPipewrench/pipelock/internal/normalize"
 	"github.com/luckyPipewrench/pipelock/internal/receiptcontent"
 	"github.com/luckyPipewrench/pipelock/internal/scanner"
 )
@@ -156,7 +158,7 @@ func AuthorizeMCPEgressDecision(
 
 func mcpHeaderPermits(cfg *config.Config, u *url.URL) map[string]ee.PolicyOrigin {
 	refs := make(map[string]ee.PolicyOrigin)
-	if u == nil || (!strings.EqualFold(u.Scheme, "https") && !strings.EqualFold(u.Scheme, "wss")) {
+	if u == nil || !strings.EqualFold(u.Scheme, "https") {
 		return refs
 	}
 	host := strings.ToLower(u.Hostname())
@@ -335,17 +337,114 @@ func (o MCPProxyOpts) beginEgress() *mcpEgressTracker {
 	return t
 }
 
+// mcpToolsCallArgStringCounts returns the multiset of extracted JSON strings
+// inside params.arguments for a tools/call envelope, or nil when absent.
+func mcpToolsCallArgStringCounts(raw []byte) map[string]int {
+	_, argRaw := extractToolCallFields(raw)
+	if len(argRaw) == 0 {
+		return nil
+	}
+	extracted := extract.AllStringsFromJSONResult([]byte(argRaw))
+	if extracted.Truncated || len(extracted.Strings) == 0 {
+		return nil
+	}
+	counts := make(map[string]int, len(extracted.Strings))
+	for _, s := range extracted.Strings {
+		counts[s]++
+	}
+	return counts
+}
+
+// mcpJoinedFindingsInArguments reports whether every non-limit finding in
+// initial maps strictly to strings drawn from params.arguments (excluding
+// method, request ID, and envelope fields outside params.arguments).
+func mcpJoinedFindingsInArguments(strs []string, baseCount int, argCounts map[string]int, res scanner.TextDLPResult) bool {
+	if len(argCounts) == 0 {
+		return false
+	}
+	findings := res.Findings()
+	if len(findings) == 0 {
+		return false
+	}
+	// Compute byte offsets of each strs[i] inside normalize.ForDLP(joinStrings(strs)).
+	// ForDLP removes C0 control characters including '\n', so normalized tokens
+	// concatenate directly.
+	type tokenRange struct {
+		start, end int
+		idx        int
+		val        string
+	}
+	ranges := make([]tokenRange, 0, len(strs))
+	pos := 0
+	for i, s := range strs {
+		end := pos + len(normalize.ForDLP(s))
+		ranges = append(ranges, tokenRange{start: pos, end: end, idx: i, val: s})
+		pos = end
+	}
+	matchedAny := false
+	for _, m := range findings {
+		if m.IsInspectionLimit() {
+			continue
+		}
+		span := m.Span()
+		if span.ViewLabel != scanner.ViewDLPNormalized {
+			continue
+		}
+		matchedAny = true
+		if span.ByteStart < 0 || span.ByteEnd <= span.ByteStart || span.ByteEnd > pos {
+			return false
+		}
+		overlapped := false
+		for _, r := range ranges {
+			if r.end <= span.ByteStart || r.start >= span.ByteEnd {
+				continue
+			}
+			overlapped = true
+			if r.idx >= baseCount || argCounts[r.val] == 0 {
+				return false
+			}
+		}
+		if !overlapped {
+			return false
+		}
+	}
+	return matchedAny
+}
+
+func mcpValuesAllInArguments(vals []string, argCounts map[string]int) bool {
+	if len(vals) == 0 || len(argCounts) == 0 {
+		return false
+	}
+	rem := make(map[string]int, len(argCounts))
+	for k, v := range argCounts {
+		rem[k] = v
+	}
+	for _, v := range vals {
+		if rem[v] <= 0 {
+			return false
+		}
+		rem[v]--
+	}
+	return true
+}
+
 // scanInputSplit preserves the producing view before the raw fallback can
 // merge more matches. The final verdict also carries inspection-limit flags.
-func scanInputSplit(ctx context.Context, raw []byte, joined string, sc *scanner.Scanner, initial scanner.TextDLPResult, method string) (scanner.TextDLPResult, bool, string) {
-	result, partial := scanSplitSecret(ctx, raw, joined, sc, initial)
+func scanInputSplit(ctx context.Context, raw []byte, joined string, strs []string, baseCount int, sc *scanner.Scanner, initial scanner.TextDLPResult, method string) (scanner.TextDLPResult, bool, string, map[string]int) {
+	result, partial, splitVals := scanSplitSecretWithProvenance(ctx, raw, joined, sc, initial)
+	var argCounts map[string]int
+	if method == methodToolsCall {
+		argCounts = mcpToolsCallArgStringCounts(raw)
+	}
 	view := rawSite
 	if len(result.Matches)+len(result.InformationalMatches) > len(initial.Matches)+len(initial.InformationalMatches) {
-		view = splitSite
-	} else if method == methodToolsCall {
+		if method == methodToolsCall && mcpValuesAllInArguments(splitVals, argCounts) {
+			view = splitSite
+		}
+	} else if method == methodToolsCall && mcpJoinedFindingsInArguments(strs, baseCount, argCounts, initial) {
 		view = argumentsSite
 	}
-	return result, partial, view
+	return result, partial, view, argCounts
 }
 
 func (t *mcpEgressTracker) observeInput(view *string, final *InputVerdict) {

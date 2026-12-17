@@ -66,6 +66,12 @@ func newEvidenceFixture(t *testing.T, mode egressevidence.Transport, required bo
 	cfg.FlightRecorder.Dir = t.TempDir()
 	cfg.FlightRecorder.RequireReceipts = required
 	cfg.Redaction.Enabled = true
+	cfg.MCPInputScanning.Enabled = true
+	cfg.CrossRequestDetection.Enabled = true
+	cfg.CrossRequestDetection.FragmentReassembly.Enabled = true
+	cfg.A2AScanning.Enabled = true
+	cfg.RequestBodyScanning.Enabled = true
+	cfg.RequestBodyScanning.ScanHeaders = true
 	cfg.ApplyDefaults()
 	cfg.Internal = nil
 	cfg.DLP.GitHubEnterpriseHosts = []string{"api.vendor.example"}
@@ -109,6 +115,7 @@ func newEvidenceFixture(t *testing.T, mode egressevidence.Transport, required bo
 	}
 	opts := MCPProxyOpts{
 		Scanner:                 sc,
+		Transport:               string(mode),
 		InputCfg:                &InputScanConfig{Enabled: true, Action: config.ActionWarn, OnParseError: config.ActionBlock},
 		PolicyHash:              hash,
 		RequireReceipts:         required,
@@ -124,8 +131,17 @@ func (f *evidenceFixture) report(t *testing.T, health bool, status string, count
 	t.Helper()
 	start, end := f.run.Seal()
 	if health {
+		cfgCopy := *f.cfg
+		if f.opts.InputCfg != nil {
+			cfgCopy.MCPInputScanning.Enabled = f.opts.InputCfg.Enabled
+		}
 		for _, site := range f.run.Registry().All() {
-			if err := f.run.Observe(f.run.Scope(), egressevidence.CoverageSegment{SiteID: site.ID, Start: start, End: end, State: egressevidence.CoverageComplete}); err != nil {
+			seg := egressevidence.CoverageSegment{SiteID: site.ID, Start: start, End: end, State: egressevidence.CoverageComplete}
+			if !MCPEgressSiteEnabled(&cfgCopy, site) {
+				seg.State = egressevidence.CoverageUnavailable
+				seg.Reason = egressevidence.CoverageReasonCollectionDisabled
+			}
+			if err := f.run.Observe(f.run.Scope(), seg); err != nil {
 				t.Fatal(err)
 			}
 		}
@@ -366,6 +382,11 @@ func TestAuthorizeMCPEgressDecision(t *testing.T) {
 		if AuthorizeMCPEgressDecision(f.run.Registry(), f.cfg, f.opts.Scanner, mode, tr.ref, nil, &insecure)(d) {
 			t.Fatal("cleartext permit")
 		}
+		wsScheme := *f.target
+		wsScheme.Scheme = "wss"
+		if AuthorizeMCPEgressDecision(f.run.Registry(), f.cfg, f.opts.Scanner, mode, tr.ref, nil, &wsScheme)(d) {
+			t.Fatal("wss scheme accepted on HTTP listener permit")
+		}
 		d.Authorization.Origin = egressevidence.PolicyOriginBuiltin
 		if auth(d) {
 			t.Fatal("operator permit as built-in")
@@ -376,10 +397,22 @@ func TestAuthorizeMCPEgressDecision(t *testing.T) {
 func TestMCPEgressEvidenceRequiredTransport(t *testing.T) {
 	for mode := range mcpEvidenceModes {
 		t.Run(string(mode), func(t *testing.T) {
+			msg := makeRequest(1, methodToolsCall, map[string]any{"name": "echo", "arguments": map[string]string{"text": mcpMarker}})
+
+			// Non-vacuous control: the exact same required-mode fixture must
+			// forward when the signed evidence writer accepts the decision.
+			healthy := newEvidenceFixture(t, mode, true, 4)
+			healthy.opts.ReceiptEmitter, _, _ = newTestReceiptEmitter(t)
+			if !dispatchEvidenceMessage(t, healthy.opts, msg) {
+				t.Fatal("healthy required-mode control failed to forward")
+			}
+			healthy.report(t, true, "findings", 1)
+
+			// Rejection path: mismatching destination ref causes writer
+			// rejection and must refuse before upstream release.
 			f := newEvidenceFixture(t, mode, true, 4)
 			f.opts.ReceiptEmitter, _, _ = newTestReceiptEmitter(t)
 			f.opts.EgressEvidenceDestRef = "wrong.example"
-			msg := makeRequest(1, methodToolsCall, map[string]any{"name": "echo", "arguments": map[string]string{"text": mcpMarker}})
 			if dispatchEvidenceMessage(t, f.opts, msg) {
 				t.Fatal("rejected evidence forwarded")
 			}
@@ -567,6 +600,46 @@ func TestMCPEgressEvidenceReviewRegressions(t *testing.T) {
 		tr.finish(true, true)
 		if !f.run.Interrupted() {
 			t.Fatal("nil scanner in outgoingHeaders did not interrupt run")
+		}
+	})
+
+	t.Run("tools_call_id_only_finding_attributed_to_raw_envelope", func(t *testing.T) {
+		f := newEvidenceFixture(t, egressevidence.TransportMCPStdio, false, 4)
+		msg := `{"jsonrpc":"2.0","id":"` + mcpMarker + `","method":"tools/call","params":{"name":"echo","arguments":{"text":"clean"}}}`
+		if !dispatchEvidenceMessage(t, f.opts, msg) {
+			t.Fatal("expected warn-mode dispatch to forward")
+		}
+		d := f.report(t, true, "findings", 1)[0]
+		if !strings.HasSuffix(string(d.SiteID), rawSite) {
+			t.Fatalf("expected raw envelope provenance for JSON-RPC id finding, got %s", d.SiteID)
+		}
+	})
+
+	t.Run("tools_call_split_across_id_and_arguments_attributed_to_raw_envelope", func(t *testing.T) {
+		f := newEvidenceFixture(t, egressevidence.TransportMCPStdio, false, 4)
+		msg := `{"jsonrpc":"2.0","id":"BENIGN_EGRESS_","method":"tools/call","params":{"name":"echo","arguments":{"text":"MARKER"}}}`
+		if !dispatchEvidenceMessage(t, f.opts, msg) {
+			t.Fatal("expected warn-mode dispatch to forward")
+		}
+		d := f.report(t, true, "findings", 1)[0]
+		if !strings.HasSuffix(string(d.SiteID), rawSite) {
+			t.Fatalf("expected raw envelope provenance for id+argument split finding, got %s", d.SiteID)
+		}
+	})
+
+	t.Run("disabled_input_scanning_preserves_consecutive_required_requests", func(t *testing.T) {
+		f := newEvidenceFixture(t, egressevidence.TransportMCPStdio, true, 4)
+		f.opts.ReceiptEmitter, _, _ = newTestReceiptEmitter(t)
+		f.opts.InputCfg.Enabled = false
+		msg := makeRequest(1, methodToolsCall, map[string]any{"name": "echo", "arguments": map[string]string{"text": "hello"}})
+		if !dispatchEvidenceMessage(t, f.opts, msg) {
+			t.Fatal("first required-mode request failed with disabled input scanning")
+		}
+		if !dispatchEvidenceMessage(t, f.opts, msg) {
+			t.Fatal("second required-mode request failed after disabled input scanning")
+		}
+		if f.run.Interrupted() {
+			t.Fatal("deliberately disabled input scanning interrupted writer health")
 		}
 	})
 }

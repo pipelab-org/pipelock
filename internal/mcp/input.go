@@ -646,7 +646,7 @@ func ForwardScannedInput(
 		if opts.egress != nil {
 			opts.egress.transformed = redactionReport != nil && redactionReport.Applied && redactionReport.TotalRedactions > 0
 			opts.egress.redacted = verdict.RedactedDLPOnly
-			if verdict.Error != "" || !scanEnabled {
+			if verdict.Error != "" {
 				opts.egress.incomplete = true
 			}
 		}
