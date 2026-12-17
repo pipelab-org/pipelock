@@ -238,6 +238,8 @@ func (p *Proxy) SetHTTPEgressEvidenceRotate(fn func(*egresswriter.Run) (*egressw
 	}
 }
 
+type httpEgressPolicyKey struct{}
+
 type httpEgressTracker struct {
 	reverseEgressTracker
 	transport     ev.Transport
@@ -259,7 +261,16 @@ func (p *Proxy) newHTTPEgressFrom(ctx context.Context, cfg *config.Config, sc *s
 	cfgRequired := cfg.FlightRecorder.RequireReceipts
 	liveCfg := p.CurrentConfig()
 	baseRequired := cfgRequired || (liveCfg != nil && liveCfg.FlightRecorder.RequireReceipts)
-	hash := cfg.CanonicalPolicyHash()
+	// Intercepted requests inherit the CONNECT policy through the tunnel,
+	// even if a reload has since published a different generation.
+	policyCtx := ctx
+	if tunnel, ok := ctx.Value(ctxKeyInterceptTunnel).(context.Context); ok {
+		policyCtx = tunnel
+	}
+	hash, _ := policyCtx.Value(httpEgressPolicyKey{}).(string)
+	if hash == "" {
+		hash = cfg.CanonicalPolicyHash()
+	}
 	for {
 		run := loadRun()
 		effectiveRequired := baseRequired || run.RequiresReceipts()

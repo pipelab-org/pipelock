@@ -2209,3 +2209,19 @@ func TestHTTPProxyEgressEvidenceReviewRegressions(t *testing.T) {
 		}
 	})
 }
+
+func TestHTTPProxyEgressProfileTunnelStaleServerPolicy(t *testing.T) {
+	p, cfg, sc := httpEvidenceProxy(t, config.ActionWarn, true)
+	run, _ := attachHTTPTestRun(t, p, cfg, sc, 10, false)
+	prior := cfg.Clone()
+	prior.RequestBodyScanning.Action = config.ActionBlock
+	// The profile can still match the new server hash. The CONNECT
+	// snapshot must win over both the profile and the live configuration.
+	tunnel := context.WithValue(t.Context(), httpEgressPolicyKey{}, prior.CanonicalPolicyHash())
+	ctx := context.WithValue(t.Context(), ctxKeyInterceptTunnel, tunnel)
+	tr := p.newHTTPEgress(ctx, cfg, sc, &url.URL{Scheme: schemeHTTPS, Host: httpTestHost}, egressevidence.TransportIntercept)
+	defer tr.close()
+	if tr == nil || !tr.failed || !tr.policyStale || run.Interrupted() {
+		t.Fatal("stale tunnel must be refused without interrupting the current run")
+	}
+}

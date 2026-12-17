@@ -197,6 +197,11 @@ func roundTripOver(t *testing.T, conn net.Conn, host, path string) int {
 // traffic through fetch, forward, CONNECT, and TLS interception on a started
 // server that requires receipts, then checks /stats and the sealed report.
 func TestServerHTTPProxyEgressEvidenceEndToEnd(t *testing.T) {
+	testHTTPProxyEgressEndToEnd(t)
+}
+
+func testHTTPProxyEgressEndToEnd(t *testing.T, extra ...string) {
+	t.Helper()
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write([]byte("ok"))
@@ -214,7 +219,7 @@ func TestServerHTTPProxyEgressEvidenceEndToEnd(t *testing.T) {
 	dir := t.TempDir()
 	metricsAddr := freeLoopbackAddr(t)
 	proxyAddr := freeLoopbackAddr(t)
-	cfgPath, recDir, roots := httpEgressFullConfig(t, dir, "metrics_listen: "+metricsAddr)
+	cfgPath, recDir, roots := httpEgressFullConfig(t, dir, append(extra, "metrics_listen: "+metricsAddr)...)
 
 	var outBuf, errBuf bytes.Buffer
 	srv, err := NewServer(ServerOpts{
@@ -263,6 +268,7 @@ func TestServerHTTPProxyEgressEvidenceEndToEnd(t *testing.T) {
 	if got := roundTripOver(t, tunnel, tunnelTarget, "/clean"); got != http.StatusOK {
 		t.Fatalf("GET through benign CONNECT tunnel = %d, want 200", got)
 	}
+	_ = tunnel.Close()
 
 	reloaded, err := config.Load(cfgPath)
 	if err != nil {
