@@ -6,7 +6,11 @@ package scanner
 import (
 	"context"
 	"fmt"
+	"go/ast"
+	"go/parser"
+	"go/token"
 	"net/url"
+	"path/filepath"
 	"reflect"
 	"slices"
 	"strings"
@@ -160,8 +164,7 @@ func TestScanRequestField_ContextsThatBypassMemo(t *testing.T) {
 	contexts := map[string]context.Context{
 		"canceled":             canceled,
 		"no scope":             context.Background(),
-		"oauth method":         WithOAuthAuthorizationMethod(cleanMemoContext(), "GET"),
-		"oauth policy":         WithOAuthAuthorizationPolicy(cleanMemoContext(), config.Defaults()),
+		"oauth allowance":      context.WithValue(cleanMemoContext(), oauthAuthorizationAllowanceKey{}, &oauthAuthorizationAllowance{}),
 		"issuer host":          WithIssuerHostAllowance(cleanMemoContext(), func(string) bool { return false }),
 		"issuer query":         WithIssuerQueryAllowance(cleanMemoContext(), func(string, string) bool { return false }),
 		"issuer query replay":  WithIssuerQueryReplayAllowance(cleanMemoContext(), func(string) bool { return false }),
@@ -219,6 +222,93 @@ func TestCleanScanMemo_KeysSeparateVariantsAndParts(t *testing.T) {
 	var other cleanScanMemo[uint8]
 	if other.key(cleanScanFieldDLP, "ab", "c") == keys[0] {
 		t.Fatal("two memos must not share a salt")
+	}
+}
+
+// Every proxied request carries its method and the OAuth endpoint policy.
+// They are inputs to the URL pipeline, not allowances, and must not switch
+// the memo off, or no real request would ever use it.
+func TestScanRequestField_RequestFactsDoNotBypassMemo(t *testing.T) {
+	s := cleanMemoScanner(t, nil)
+	ctx := WithOAuthAuthorizationPolicy(WithOAuthAuthorizationMethod(cleanMemoContext(), "POST"), config.Defaults())
+	ctx = WithDLPWarnContext(ctx, DLPWarnContext{Method: "POST", Agent: cleanMemoAgent, Transport: "forward"})
+	s.ScanRequestFieldForDLP(ctx, cleanMemoProse, cleanMemoProse)
+	s.ScanRequestFieldForInjection(ctx, cleanMemoProse)
+	if got := s.CleanRequestFields(); got != 2 {
+		t.Fatalf("a request context recorded %d clean fields, want 2", got)
+	}
+}
+
+// The memo is sound because a field scan reads nothing from its context that
+// can change a finding-free result: direction, which is part of the key, and
+// values that only shape reporting or share work. Every other context value
+// is read by the URL pipeline alone. This pins the functions that read each
+// context value in this package. A new reader, or a reader that moves into a
+// text scan, fails here and must be weighed against the memo first.
+func TestCleanScanMemo_ContextReaders(t *testing.T) {
+	want := map[string][]string{
+		"cleanScanScopeKey":                        {"cleanScanContext"},
+		"dlpWarnBufferKey":                         {"bufferDLPWarning"},
+		"dlpWarnCtxKey":                            {"DLPWarnContextFromCtx"},
+		"inboundScanCtxKey":                        {"inboundDirection"},
+		"issuerHostAllowanceContextKey":            {"checkSubdomainEntropyWithContext", "cleanScanContext"},
+		"issuerJoinedViewAllowanceContextKey":      {"cleanScanContext", "issuerJoinedViewsIssued"},
+		"issuerNumericCardJoinAllowanceContextKey": {"cleanScanContext", "issuerNumericCardJoinState"},
+		"issuerPathAllowanceContextKey":            {"cleanScanContext", "issuerPathAllowed", "scanContextCarriesAllowance"},
+		"issuerQueryAllowanceContextKey":           {"cleanScanContext", "issuerQueryAllowed", "scanContextCarriesAllowance"},
+		"issuerQueryReplayAllowanceContextKey":     {"cleanScanContext", "issuerQueryReplayAllowed"},
+		"issuerSegmentAllowanceContextKey":         {"cleanScanContext", "issuerSegmentAllowed", "scanContextCarriesAllowance"},
+		"oauthAuthorizationAllowanceKey":           {"cleanScanContext", "nativeOAuthNestedTarget", "nativeOAuthQueryAllowed", "scanContextCarriesAllowance"},
+		"oauthAuthorizationMethodKey":              {"nativeOAuthAuthorization", "scanContextCarriesAllowance"},
+		"oauthAuthorizationPolicyKey":              {"nativeOAuthAuthorization", "scanContextCarriesAllowance"},
+		"outboundInjectionContextKey":              {"runInjectionWalk", "walkAdditionalInjectionViews"},
+		"outboundMatchWorkKey":                     {"scanResponseMatchesWithOptions", "tryStreamDelta"},
+		"sharedDecodesKey":                         {"contextDecodes"},
+	}
+	got := map[string][]string{}
+	files, err := filepath.Glob("*.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	fset := token.NewFileSet()
+	for _, name := range files {
+		if strings.HasSuffix(name, "_test.go") {
+			continue
+		}
+		file, err := parser.ParseFile(fset, name, nil, parser.SkipObjectResolution)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, decl := range file.Decls {
+			fn, ok := decl.(*ast.FuncDecl)
+			if !ok || fn.Body == nil {
+				continue
+			}
+			ast.Inspect(fn.Body, func(node ast.Node) bool {
+				call, ok := node.(*ast.CallExpr)
+				if !ok || len(call.Args) != 1 {
+					return true
+				}
+				selector, ok := call.Fun.(*ast.SelectorExpr)
+				if !ok || selector.Sel.Name != "Value" {
+					return true
+				}
+				literal, ok := call.Args[0].(*ast.CompositeLit)
+				if !ok {
+					return true
+				}
+				if key, ok := literal.Type.(*ast.Ident); ok && !slices.Contains(got[key.Name], fn.Name.Name) {
+					got[key.Name] = append(got[key.Name], fn.Name.Name)
+				}
+				return true
+			})
+		}
+	}
+	for key := range got {
+		slices.Sort(got[key])
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("context readers changed; weigh each change against cleanScanContext before updating this list:\n got %v\nwant %v", got, want)
 	}
 }
 

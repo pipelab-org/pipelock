@@ -155,13 +155,24 @@ func (m *cleanScanMemo[V]) size() int {
 // cleanScanContext reports whether a scan with ctx may use the memo, and the
 // scope its entries belong to. An ended context runs the full scan so its
 // unfinished verdict comes from the scan itself.
+//
+// A context holding a per-request allowance is refused even though only the
+// URL pipeline reads allowances today: a field scan that started to honor one
+// would otherwise be answered from a result recorded without it. The request
+// method and the OAuth endpoint policy are not allowances. Every proxied
+// request carries them, and the URL pipeline alone turns them into one.
+// TestCleanScanMemo_ContextReaders pins which functions read each value.
 func cleanScanContext(ctx context.Context) (string, bool) {
-	if ctx == nil || ctx.Err() != nil || scanContextCarriesAllowance(ctx) {
+	if ctx == nil || ctx.Err() != nil {
 		return "", false
 	}
-	if ctx.Value(issuerHostAllowanceContextKey{}) != nil ||
+	if ctx.Value(oauthAuthorizationAllowanceKey{}) != nil ||
+		ctx.Value(issuerHostAllowanceContextKey{}) != nil ||
+		ctx.Value(issuerQueryAllowanceContextKey{}) != nil ||
 		ctx.Value(issuerQueryReplayAllowanceContextKey{}) != nil ||
 		ctx.Value(issuerJoinedViewAllowanceContextKey{}) != nil ||
+		ctx.Value(issuerPathAllowanceContextKey{}) != nil ||
+		ctx.Value(issuerSegmentAllowanceContextKey{}) != nil ||
 		ctx.Value(issuerNumericCardJoinAllowanceContextKey{}) != nil {
 		return "", false
 	}
