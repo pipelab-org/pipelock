@@ -1292,7 +1292,7 @@ func collectActiveSegs(src string, minLen int, decodes *decodingMemo) ([]dlpDelt
 			cloned := strings.Clone(seg)
 			idxBySeg[cloned] = len(out)
 			var savedViews []decodedResult
-			comp := baseRun.complete && !decodes.incomplete && len(views) <= 16
+			comp := baseRun.complete && !baseRun.knownOnlyBranch && !decodes.incomplete && len(views) <= 16
 			if comp && len(views) > 0 {
 				savedViews = append([]decodedResult(nil), views...)
 			}
@@ -1497,7 +1497,7 @@ func replayAndVerifySegments(
 					ok = false
 					return false
 				}
-				comp := baseRun.complete && !decodes.incomplete && len(views) <= 16
+				comp := baseRun.complete && !baseRun.knownOnlyBranch && !decodes.incomplete && len(views) <= 16
 				if !updateNext(seg, absStart, views, comp) {
 					ok = false
 					return false
