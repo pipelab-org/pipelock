@@ -651,18 +651,46 @@ func TestMCPEgressEvidenceReviewRegressions(t *testing.T) {
 		}
 	})
 
-	t.Run("tools_call_individual_encoded_extension_collision_keeps_raw_provenance", func(t *testing.T) {
-		f := newEvidenceFixture(t, egressevidence.TransportMCPStdio, false, 4)
-		// Base64 of "BENIGN_EGRESS_MARKER" in an envelope extension outside params.arguments,
-		// with an identical decoy key inside arguments. Must stay rawSite.
-		b64 := "QkVOSUdOX0VHUkVTU19NQVJLRVI="
-		msg := `{"jsonrpc":"2.0","id":1,"method":"tools/call","ext":"` + b64 + `","params":{"name":"echo","arguments":{"` + b64 + `":"clean"}}}`
-		if !dispatchEvidenceMessage(t, f.opts, msg) {
+	t.Run("tools_call_individual_field_branch_uses_structural_provenance", func(t *testing.T) {
+		newAnchoredFixture := func(t *testing.T) *evidenceFixture {
+			t.Helper()
+			f := newEvidenceFixture(t, egressevidence.TransportMCPStdio, false, 4)
+			cfg := config.Defaults()
+			cfg.DLP.ScanEnv = false
+			cfg.DLP.Patterns = append(cfg.DLP.Patterns, config.DLPPattern{
+				Name:     "AnchoredBenignMarker",
+				Regex:    "^BENIGN_ANCHORED_MARKER$",
+				Severity: config.SeverityMedium,
+			})
+			sc := scanner.MustNew(cfg)
+			t.Cleanup(sc.Close)
+			f.opts.Scanner = sc
+			return f
+		}
+
+		// Negative case: anchored pattern matches only inside the individual-field
+		// loop (never on joined/concat/pairwise views). Value lives in envelope
+		// extension "ext" with an identical decoy key inside params.arguments.
+		fExt := newAnchoredFixture(t)
+		extMsg := `{"jsonrpc":"2.0","id":1,"method":"tools/call","ext":"BENIGN_ANCHORED_MARKER","params":{"name":"echo","arguments":{"BENIGN_ANCHORED_MARKER":"clean"}}}`
+		if !dispatchEvidenceMessage(t, fExt.opts, extMsg) {
 			t.Fatal("expected warn-mode dispatch to forward")
 		}
-		d := f.report(t, true, "findings", 1)[0]
-		if !strings.HasSuffix(string(d.SiteID), rawSite) {
-			t.Fatalf("expected raw envelope provenance for encoded extension finding, got %s", d.SiteID)
+		dExt := fExt.report(t, true, "findings", 1)[0]
+		if !strings.HasSuffix(string(dExt.SiteID), rawSite) {
+			t.Fatalf("expected raw envelope provenance for individual-field extension finding, got %s", dExt.SiteID)
+		}
+
+		// Positive case: anchored pattern lives strictly inside params.arguments,
+		// so the individual-field loop must attribute it to argumentsSite.
+		fArg := newAnchoredFixture(t)
+		argMsg := `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"echo","arguments":{"text":"BENIGN_ANCHORED_MARKER"}}}`
+		if !dispatchEvidenceMessage(t, fArg.opts, argMsg) {
+			t.Fatal("expected warn-mode dispatch to forward")
+		}
+		dArg := fArg.report(t, true, "findings", 1)[0]
+		if !strings.HasSuffix(string(dArg.SiteID), argumentsSite) {
+			t.Fatalf("expected arguments provenance for individual-field argument finding, got %s", dArg.SiteID)
 		}
 	})
 
