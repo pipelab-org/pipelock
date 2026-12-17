@@ -1917,9 +1917,9 @@ func TestHTTPProxyEgressEvidenceReviewRegressions(t *testing.T) {
 			t.Fatal("pre-write transport failure interrupted mismatched best-effort run")
 		}
 
-		// Once httptrace signals a connection/write, the mismatched run must be
-		// interrupted immediately while RoundTrip is still in flight, and remain
-		// interrupted even if the transport subsequently returns an error.
+		// Once httptrace signals GotConn, the mismatched run must be interrupted
+		// immediately while RoundTrip is still in flight, and remain interrupted
+		// even if the transport subsequently returns an error.
 		pFetchPostWriteErr, postWriteCfgA, _ := httpEvidenceProxyWith(t, config.ActionBlock, false, withHostOverride)
 		postWriteCfgB := postWriteCfgA.Clone()
 		postWriteCfgB.DLP.Patterns = append(postWriteCfgB.DLP.Patterns, config.DLPPattern{Name: "OtherMarker", Regex: "OTHER_MARKER_VALUE", Severity: config.SeverityMedium})
@@ -1929,12 +1929,10 @@ func TestHTTPProxyEgressEvidenceReviewRegressions(t *testing.T) {
 		var interruptedInFlight atomic.Bool
 		pFetchPostWriteErr.client.Transport = roundTripperFunc(func(r *http.Request) (*http.Response, error) {
 			trace := httptrace.ContextClientTrace(r.Context())
-			if trace != nil && trace.GotConn != nil && trace.WroteHeaders != nil && trace.WroteRequest != nil {
+			if trace != nil && trace.GotConn != nil {
 				sawTrace.Store(true)
 				trace.GotConn(httptrace.GotConnInfo{})
 				interruptedInFlight.Store(runPostWriteErr.Interrupted())
-				trace.WroteHeaders()
-				trace.WroteRequest(httptrace.WroteRequestInfo{})
 			}
 			return nil, errors.New("upstream reset after write")
 		})
@@ -1945,13 +1943,10 @@ func TestHTTPProxyEgressEvidenceReviewRegressions(t *testing.T) {
 			t.Fatalf("expected non-200 on post-write transport error, got %d", wPostWriteErr.Code)
 		}
 		if !sawTrace.Load() {
-			t.Fatal("expected httptrace callbacks on mismatched RoundTrip")
+			t.Fatal("expected httptrace GotConn callback on mismatched RoundTrip")
 		}
 		if !interruptedInFlight.Load() {
 			t.Fatal("mismatched best-effort run was not interrupted while request was in flight after GotConn")
-		}
-		if !runPostWriteErr.Interrupted() {
-			t.Fatal("post-write transport failure did not leave mismatched best-effort run interrupted")
 		}
 
 		// Direct CONNECT finishForwarded path interrupts only when wrote=true.

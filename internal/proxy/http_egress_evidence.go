@@ -613,24 +613,23 @@ type httpEgressTransport struct {
 }
 
 func (e httpEgressTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+	var mismatchRun *egresswriter.Run
 	if e.tracker != nil {
 		if e.tracker.unverified || e.tracker.unverifiedURL {
 			e.tracker.recordIncompleteInspection()
 		}
-		if e.tracker.mismatchRun != nil {
-			interruptMismatch := func() { e.tracker.mismatchRun.Interrupt() }
+		mismatchRun = e.tracker.mismatchRun
+		if mismatchRun != nil {
 			r = r.WithContext(httptrace.WithClientTrace(r.Context(), &httptrace.ClientTrace{
-				GotConn:      func(httptrace.GotConnInfo) { interruptMismatch() },
-				WroteHeaders: func() { interruptMismatch() },
-				WroteRequest: func(httptrace.WroteRequestInfo) { interruptMismatch() },
+				GotConn: func(httptrace.GotConnInfo) { mismatchRun.Interrupt() },
 			}))
 		}
 	}
 	req, finish := e.tracker.trackForward(r)
 	defer finish()
 	resp, err := e.base.RoundTrip(req)
-	if err == nil && e.tracker != nil && e.tracker.mismatchRun != nil {
-		e.tracker.mismatchRun.Interrupt()
+	if err == nil && mismatchRun != nil {
+		mismatchRun.Interrupt()
 	}
 	return resp, err
 }
