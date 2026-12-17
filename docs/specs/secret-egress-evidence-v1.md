@@ -126,8 +126,10 @@ not manufacture that evidence or infer producer liveness from registry presence.
 The posture below is the adopted rule. The existing credential-audience allow
 receipt already follows it: under `require_receipts`, a failed confirmation
 blocks with layer `credential_audience_receipt`. The live writers follow the same
-posture: under `require_receipts`, a record that can't be written refuses the
-protected action before it leaves.
+posture for records written before the action: under `require_receipts`, a
+decision that can't be recorded refuses the action before it leaves. An outcome
+record written after release can't recall bytes already sent; if it fails, the
+run's evidence is marked unverified.
 
 The single existing `flight_recorder.require_receipts` posture controls whether
 new authoritative classification evidence must be confirmed before the protected

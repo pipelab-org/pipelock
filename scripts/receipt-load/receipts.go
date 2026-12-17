@@ -85,8 +85,9 @@ type recorderObservation struct {
 	uncorrelatable  [kindCount]int
 	orphanSamples   []string
 	controlReceipts int
-	// Signed secret-egress decisions form their own evidence stream with a
-	// separately verified run report. They name no request target.
+	// Secret-egress decision records form their own evidence stream, verified
+	// by its separate run report. This harness only counts them; it doesn't
+	// authenticate them, so the count is unverified inventory.
 	egressDecisions int
 
 	recorderFiles int

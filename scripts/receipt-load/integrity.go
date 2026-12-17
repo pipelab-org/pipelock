@@ -130,7 +130,7 @@ type integrityReport struct {
 	ReceiptMissing     int                   `json:"receipt_missing"`
 	AmbiguousRequests  int                   `json:"ambiguous_requests"`
 	ControlReceipts    int                   `json:"control_receipts"`
-	EgressDecisions    int                   `json:"egress_decisions"`
+	EgressDecisions    int                   `json:"egress_decision_records_unverified"`
 	RecorderFiles      int                   `json:"recorder_files"`
 	AELFiles           int                   `json:"ael_files"`
 	OrphanSamples      []string              `json:"orphan_samples,omitempty"`
