@@ -1017,7 +1017,7 @@ func newInterceptHandler(
 		urlResult := ic.Scanner.ScanWithReservation(interceptScanCtx, targetURL, ic.RateReservation)
 		urlCheckStatus := egressobserve.URL(urlResult)
 		urlCheck.Finish(urlCheckStatus)
-		evidence.check(urlCheckStatus)
+		evidence.checkURL(urlCheckStatus)
 		// Count the selected scan once, as soon as the issuer rescan below has
 		// settled it. A streamed response keeps this handler open until the
 		// stream ends, so waiting for return would hide the count meanwhile.
@@ -1182,7 +1182,7 @@ func newInterceptHandler(
 				rescanned := ic.Scanner.ScanWithReservation(allowCtx, targetURL, ic.RateReservation)
 				rescanCheckStatus := egressobserve.URL(rescanned)
 				rescanCheck.Finish(rescanCheckStatus)
-				evidence.check(rescanCheckStatus)
+				evidence.checkURL(rescanCheckStatus)
 				if resourceUsed && allowKind == issuerQueryObserved {
 					allowKind = issuerQueryResourcePath
 				}
@@ -1996,7 +1996,7 @@ func newInterceptHandler(
 					return
 				}
 			}
-			headerObservation := httpEgressObservation{collectInformational: evidence != nil}
+			var headerObservation httpEgressObservation
 			headerCheck := ic.Metrics.BeginEgressCheck()
 			headerResult := scanRequestHeadersForTargetWithAudience(context.WithValue(headerObservation.withContext(r.Context()), headerDLPMethodKey{}, r.Method), scanHeaders, ic.Config, ic.Scanner, targetURL, func(match scanner.TextDLPMatch, reason string) {
 				if ic.Logger != nil {

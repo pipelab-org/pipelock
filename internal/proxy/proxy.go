@@ -1189,7 +1189,7 @@ func New(cfg *config.Config, logger *audit.Logger, sc *scanner.Scanner, m *metri
 			}
 			urlCheckStatus := egressobserve.URL(result)
 			urlCheck.Finish(urlCheckStatus)
-			evidence.check(urlCheckStatus)
+			evidence.checkURL(urlCheckStatus)
 			// Fetch follows its own redirects, so the response that produced this
 			// hop is first-hand proof of what the source issued. A delegated
 			// source route lets that exact Location past the entropy heuristic
@@ -1201,7 +1201,7 @@ func New(cfg *config.Config, logger *audit.Logger, sc *scanner.Scanner, m *metri
 					rescanned := currentScanner.Scan(allowCtx, redirectURL)
 					rescanCheckStatus := egressobserve.URL(rescanned)
 					rescanCheck.Finish(rescanCheckStatus)
-					evidence.check(rescanCheckStatus)
+					evidence.checkURL(rescanCheckStatus)
 					if used.Load() {
 						result, issuedRelief = rescanned, true
 					}
@@ -1256,7 +1256,7 @@ func New(cfg *config.Config, logger *audit.Logger, sc *scanner.Scanner, m *metri
 			// net/http copies custom headers to redirected requests. Recheck
 			// destination-bound credentials against this hop before dispatch.
 			if currentCfg.RequestBodyScanning.Enabled && currentCfg.RequestBodyScanning.ScanHeaders {
-				headerObservation := httpEgressObservation{collectInformational: evidence != nil}
+				var headerObservation httpEgressObservation
 				headerCheck := p.metrics.BeginEgressCheck()
 				var onAllow func([]scanner.CredentialAudienceAllow) error
 				if evidence != nil {
@@ -5979,7 +5979,7 @@ func (p *Proxy) handleFetch(w http.ResponseWriter, r *http.Request) {
 	result := sc.Scan(scanCtx, targetURL)
 	urlCheckStatus := egressobserve.URL(result)
 	urlCheck.Finish(urlCheckStatus)
-	evidence.check(urlCheckStatus)
+	evidence.checkURL(urlCheckStatus)
 	if evidence != nil {
 		evidence.urlResult(httpTarget, result, urlResultBlocks(cfg, sc, targetURL, result))
 	}

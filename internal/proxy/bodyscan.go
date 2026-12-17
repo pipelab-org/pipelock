@@ -3402,7 +3402,7 @@ func (p *Proxy) evalHeaderDLP(ctx context.Context, e headerDLPParams) (blocked b
 	if metricAgent == "" {
 		metricAgent = e.actx.Agent()
 	}
-	headerObservation := httpEgressObservation{collectInformational: e.egress != nil}
+	var headerObservation httpEgressObservation
 	headerCheck := p.metrics.BeginEgressCheck()
 	headerResult := scanRequestHeadersWithAudience(headerObservation.withContext(ctx), e.headers, e.cfg, e.sc, e.target, e.cfg.Suppress, func(match scanner.TextDLPMatch, reason string) {
 		if e.logger != nil {

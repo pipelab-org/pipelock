@@ -162,10 +162,11 @@ func (p *Proxy) SetHTTPEgressEvidenceRotate(fn func(*egresswriter.Run) (*egressw
 
 type httpEgressTracker struct {
 	reverseEgressTracker
-	transport   ev.Transport
-	failed      bool
-	policyStale bool
-	unverified  bool
+	transport     ev.Transport
+	failed        bool
+	policyStale   bool
+	unverified    bool
+	unverifiedURL bool
 }
 
 func (p *Proxy) newHTTPEgress(ctx context.Context, cfg *config.Config, sc *scanner.Scanner, u *url.URL, tr ev.Transport) *httpEgressTracker {
@@ -186,7 +187,7 @@ func (p *Proxy) newHTTPEgress(ctx context.Context, cfg *config.Config, sc *scann
 			continue
 		}
 		if !ok || !run.MatchesPolicy(hash, cfgRequired) || effectiveRequired != cfgRequired {
-			stale := ok && (!run.MatchesPolicy(hash, cfgRequired) || effectiveRequired != cfgRequired)
+			stale := ok && liveCfg != nil && liveCfg.CanonicalPolicyHash() != hash
 			release()
 			if !effectiveRequired {
 				run.Interrupt()
@@ -256,6 +257,20 @@ func (t *httpEgressTracker) incomplete() {
 	}
 }
 
+func (t *httpEgressTracker) checkURL(status metrics.EgressResult) {
+	if t == nil {
+		return
+	}
+	if t.ctx.Err() != nil {
+		t.recordIncompleteInspection()
+		return
+	}
+	// Track the latest URL-stage status without interrupting immediately so
+	// non-DLP refusals that release zero bytes never poison the shared run,
+	// and a clean relief rescan supersedes an initial unverified result.
+	t.unverifiedURL = status == metrics.EgressUnverified || status == metrics.EgressFindingIncomplete
+}
+
 func (t *httpEgressTracker) check(status metrics.EgressResult) {
 	if t == nil {
 		return
@@ -264,20 +279,20 @@ func (t *httpEgressTracker) check(status metrics.EgressResult) {
 		t.recordIncompleteInspection()
 		return
 	}
-	// Record unverified status without interrupting immediately so non-DLP
-	// refusals (blocklist, allowlist, SSRF, rate limit) that release zero
-	// bytes never poison the shared run. If the request forwards, RoundTrip
-	// or finishForwarded escalates unverified into a run interruption.
 	if status == metrics.EgressUnverified || status == metrics.EgressFindingIncomplete {
 		t.unverified = true
 	}
 }
 
+// finishForwarded escalates deferred unverified checks on the CONNECT hijack
+// path (forward.go). Forward, fetch, and intercept use trackForward, whose
+// closure binds to embedded reverseEgressTracker.finishForwarded and therefore
+// escalates inside httpEgressTransport.RoundTrip instead.
 func (t *httpEgressTracker) finishForwarded(ctx context.Context, wrote bool) {
 	if t == nil {
 		return
 	}
-	if t.unverified {
+	if t.unverified || t.unverifiedURL {
 		t.recordIncompleteInspection()
 	}
 	t.reverseEgressTracker.finishForwarded(ctx, wrote)
@@ -475,7 +490,7 @@ type httpEgressTransport struct {
 }
 
 func (e httpEgressTransport) RoundTrip(r *http.Request) (*http.Response, error) {
-	if e.tracker != nil && e.tracker.unverified {
+	if e.tracker != nil && (e.tracker.unverified || e.tracker.unverifiedURL) {
 		e.tracker.recordIncompleteInspection()
 	}
 	req, finish := e.tracker.trackForward(r)

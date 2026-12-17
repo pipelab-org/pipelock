@@ -324,7 +324,7 @@ func (p *Proxy) handleConnect(w http.ResponseWriter, r *http.Request) {
 	result, connectRateReservation := sc.ScanConnect(connectScanCtx, syntheticURL)
 	urlCheckStatus := egressobserve.URL(result)
 	urlCheck.Finish(urlCheckStatus)
-	evidence.check(urlCheckStatus)
+	evidence.checkURL(urlCheckStatus)
 	// A tunnel to a host a delegated source issued is relieved of the heuristic
 	// subdomain finding only when it will be intercepted: the inner request must
 	// then match the whole issued URL, or the same finding blocks it there.
@@ -335,7 +335,7 @@ func (p *Proxy) handleConnect(w http.ResponseWriter, r *http.Request) {
 			rescanned, reservation := sc.ScanConnect(allowCtx, syntheticURL)
 			rescanCheckStatus := egressobserve.URL(rescanned)
 			rescanCheck.Finish(rescanCheckStatus)
-			evidence.check(rescanCheckStatus)
+			evidence.checkURL(rescanCheckStatus)
 			if used.Load() {
 				result, connectRateReservation, issuedHostRelief = rescanned, reservation, true
 			}
@@ -1408,7 +1408,7 @@ func (p *Proxy) handleForwardHTTP(w http.ResponseWriter, r *http.Request) {
 	result := sc.Scan(replay.scanContext(fwdScanCtx, r.URL, &replayUsed), targetURL)
 	urlCheckStatus := egressobserve.URL(result)
 	urlCheck.Finish(urlCheckStatus)
-	evidence.check(urlCheckStatus)
+	evidence.checkURL(urlCheckStatus)
 	if evidence != nil {
 		evidence.urlResult(httpTarget, result, urlResultBlocks(cfg, sc, targetURL, result))
 	}
