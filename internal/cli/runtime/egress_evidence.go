@@ -32,15 +32,27 @@ import (
 )
 
 const (
-	egressEvidenceSubdir     = "egress-evidence"
-	egressEvidenceReportFile = "last-report.json"
-	egressEvidenceSession    = "egress"
-	egressWriteTimeout       = 30 * time.Second
-	egressDrainTimeout       = 5 * time.Second
-	egressCloseTimeout       = 5 * time.Second
-	egressMaxDecisions       = 10000
-	egressMinHealthInterval  = 100 * time.Millisecond
+	egressEvidenceSubdir       = "egress-evidence"
+	egressEvidenceReportFile   = "last-report.json"
+	wsEgressEvidenceReportFile = "websocket-last-report.json"
+	egressEvidenceSession      = "egress"
+	wsEgressEvidenceSession    = "egress-ws"
+	egressWriteTimeout         = 30 * time.Second
+	egressDrainTimeout         = 5 * time.Second
+	egressCloseTimeout         = 5 * time.Second
+	egressMaxDecisions         = 10000
+	egressMinHealthInterval    = 100 * time.Millisecond
 )
+
+type egressEvidenceScopeConfig struct {
+	scope          string
+	session        string
+	reportFile     string
+	destinationID  string
+	buildRegistry  func(*config.Config) (*egressevidence.Registry, error)
+	buildAuthorize func(*egressevidence.Registry, *config.Config, *scanner.Scanner) func(egressevidence.Decision) bool
+	siteEnabled    func(*config.Config, egressevidence.SiteID) bool
+}
 
 var (
 	errEgressManagerClosed  = errors.New("egress evidence manager is closed")
@@ -162,6 +174,7 @@ func (s *stagedEgressGeneration) Abort() {
 // pinned requests, seal the prior run, surface its disk-verified Report, and
 // open a fresh run for the new generation.
 type egressEvidenceManager struct {
+	scopeCfg              egressEvidenceScopeConfig
 	processID             string
 	recDir                string
 	reportDir             string
@@ -218,13 +231,61 @@ func newEgressEvidenceManager(
 	if !cfg.FlightRecorder.Enabled || strings.TrimSpace(cfg.FlightRecorder.Dir) == "" || len(recPrivKey) != ed25519.PrivateKeySize {
 		return nil, nil
 	}
-	pub, ok := recPrivKey.Public().(ed25519.PublicKey)
-	if !ok || len(pub) != ed25519.PublicKeySize {
-		return nil, errors.New("egress evidence: invalid signing public key")
-	}
 	upstreamURL, err := url.Parse(strings.TrimSpace(cfg.ReverseProxy.Upstream))
 	if err != nil || upstreamURL.Hostname() == "" {
 		return nil, errors.New("egress evidence: invalid reverse_proxy.upstream")
+	}
+	scopeCfg := egressEvidenceScopeConfig{
+		scope:         proxy.ReverseProxyEgressScope,
+		session:       egressEvidenceSession,
+		reportFile:    egressEvidenceReportFile,
+		destinationID: reverseDestinationScopeID(cfg.ReverseProxy.Upstream),
+		buildRegistry: func(c *config.Config) (*egressevidence.Registry, error) {
+			return proxy.ReverseProxyEgressRegistryForProfile(c.ReverseProxy.Profile)
+		},
+		buildAuthorize: func(reg *egressevidence.Registry, c *config.Config, s *scanner.Scanner) func(egressevidence.Decision) bool {
+			return proxy.AuthorizeReverseEgressDecision(reg, c, s, upstreamURL)
+		},
+		siteEnabled: reverseProxySiteEnabled,
+	}
+	return newScopedEgressEvidenceManager(cfg, recPrivKey, sc, m, upstreamURL, scopeCfg)
+}
+
+func newWebSocketEgressEvidenceManager(
+	cfg *config.Config,
+	recPrivKey ed25519.PrivateKey,
+	sc *scanner.Scanner,
+	m *metrics.Metrics,
+) (*egressEvidenceManager, error) {
+	if cfg == nil || !cfg.WebSocketProxy.Enabled {
+		return nil, nil
+	}
+	if !cfg.FlightRecorder.Enabled || strings.TrimSpace(cfg.FlightRecorder.Dir) == "" || len(recPrivKey) != ed25519.PrivateKeySize {
+		return nil, nil
+	}
+	scopeCfg := egressEvidenceScopeConfig{
+		scope:          proxy.WebSocketEgressScope,
+		session:        wsEgressEvidenceSession,
+		reportFile:     wsEgressEvidenceReportFile,
+		destinationID:  "ws:proxy",
+		buildRegistry:  proxy.WebSocketEgressRegistryForConfig,
+		buildAuthorize: proxy.AuthorizeWebSocketEgressDecision,
+		siteEnabled:    webSocketSiteEnabled,
+	}
+	return newScopedEgressEvidenceManager(cfg, recPrivKey, sc, m, nil, scopeCfg)
+}
+
+func newScopedEgressEvidenceManager(
+	cfg *config.Config,
+	recPrivKey ed25519.PrivateKey,
+	sc *scanner.Scanner,
+	m *metrics.Metrics,
+	upstreamURL *url.URL,
+	scopeCfg egressEvidenceScopeConfig,
+) (*egressEvidenceManager, error) {
+	pub, ok := recPrivKey.Public().(ed25519.PublicKey)
+	if !ok || len(pub) != ed25519.PublicKeySize {
+		return nil, errors.New("egress evidence: invalid signing public key")
 	}
 	recDir := filepath.Clean(cfg.FlightRecorder.Dir)
 	reportDir := filepath.Join(recDir, egressEvidenceSubdir)
@@ -241,13 +302,14 @@ func newEgressEvidenceManager(
 		interval = egressMinHealthInterval
 	}
 	mgr := &egressEvidenceManager{
+		scopeCfg:              scopeCfg,
 		processID:             receiptcontent.NewGeneratedID().String(),
 		recDir:                recDir,
 		reportDir:             reportDir,
 		privKey:               append(ed25519.PrivateKey(nil), recPrivKey...),
 		pubKey:                append(ed25519.PublicKey(nil), pub...),
 		upstreamURL:           upstreamURL,
-		destinationID:         reverseDestinationScopeID(cfg.ReverseProxy.Upstream),
+		destinationID:         scopeCfg.destinationID,
 		fileMode:              cfg.FlightRecorder.FileMode,
 		redact:                cfg.FlightRecorder.Redact,
 		signCheckpoints:       cfg.FlightRecorder.SignCheckpoints,
@@ -341,11 +403,66 @@ func reverseProxySiteEnabled(cfg *config.Config, siteID egressevidence.SiteID) b
 	}
 }
 
+func webSocketSiteEnabled(cfg *config.Config, siteID egressevidence.SiteID) bool {
+	if cfg == nil || !cfg.WebSocketProxy.Enabled {
+		return false
+	}
+	scanText := cfg.WebSocketProxy.ScanTextFrames == nil || *cfg.WebSocketProxy.ScanTextFrames
+	switch siteID {
+	case proxy.SiteWSURLTarget, proxy.SiteWSHeader:
+		return true
+	case proxy.SiteWSHandshakeSession, proxy.SiteWSFrameSession:
+		return cfg.CrossRequestDetection.Enabled
+	case proxy.SiteWSControl, proxy.SiteWSText, proxy.SiteWSMessages:
+		return scanText
+	case proxy.SiteWSContentOriginal, proxy.SiteWSContentNormalized, proxy.SiteWSContentPostTransform:
+		return scanText && cfg.RequestBodyScanning.Enabled
+	default:
+		return false
+	}
+}
+
+func (m *egressEvidenceManager) scopeName() string {
+	if m != nil && m.scopeCfg.scope != "" {
+		return m.scopeCfg.scope
+	}
+	return proxy.ReverseProxyEgressScope
+}
+
+func (m *egressEvidenceManager) sessionName() string {
+	if m != nil && m.scopeCfg.session != "" {
+		return m.scopeCfg.session
+	}
+	return egressEvidenceSession
+}
+
+func (m *egressEvidenceManager) reportFileName() string {
+	if m != nil && m.scopeCfg.reportFile != "" {
+		return m.scopeCfg.reportFile
+	}
+	return egressEvidenceReportFile
+}
+
+func (m *egressEvidenceManager) isSiteEnabled(cfg *config.Config, siteID egressevidence.SiteID) bool {
+	if m != nil && m.scopeCfg.siteEnabled != nil {
+		return m.scopeCfg.siteEnabled(cfg, siteID)
+	}
+	return reverseProxySiteEnabled(cfg, siteID)
+}
+
 func (m *egressEvidenceManager) buildGeneration(cfg *config.Config, sc *scanner.Scanner, scopeGen uint64) (*egressGeneration, error) {
 	if cfg == nil || sc == nil {
 		return nil, errors.New("egress evidence: missing config or scanner")
 	}
-	reg, err := proxy.ReverseProxyEgressRegistryForProfile(cfg.ReverseProxy.Profile)
+	var (
+		reg *egressevidence.Registry
+		err error
+	)
+	if m.scopeCfg.buildRegistry != nil {
+		reg, err = m.scopeCfg.buildRegistry(cfg)
+	} else {
+		reg, err = proxy.ReverseProxyEgressRegistryForProfile(cfg.ReverseProxy.Profile)
+	}
 	if err != nil {
 		return nil, fmt.Errorf("egress evidence registry: %w", err)
 	}
@@ -368,14 +485,20 @@ func (m *egressEvidenceManager) buildGeneration(cfg *config.Config, sc *scanner.
 	scope := egressevidence.HealthScope{
 		Generation:    scopeGen,
 		AgentID:       "local",
-		SessionID:     proxy.ReverseProxyEgressScope,
+		SessionID:     m.scopeName(),
 		DestinationID: m.destinationID,
 	}
 	policyHash := cfg.CanonicalPolicyHash()
+	var authorize func(egressevidence.Decision) bool
+	if m.scopeCfg.buildAuthorize != nil {
+		authorize = m.scopeCfg.buildAuthorize(reg, cfg, sc)
+	} else {
+		authorize = proxy.AuthorizeReverseEgressDecision(reg, cfg, sc, m.upstreamURL)
+	}
 	run, err := egresswriter.NewRun(egresswriter.WriterConfig{
 		Registry:     reg,
 		Recorder:     rec,
-		Session:      egressEvidenceSession,
+		Session:      m.sessionName(),
 		Principal:    "local",
 		Actor:        "pipelock",
 		PolicyHash:   policyHash,
@@ -383,7 +506,7 @@ func (m *egressEvidenceManager) buildGeneration(cfg *config.Config, sc *scanner.
 		PublicKey:    m.pubKey,
 		Timeout:      egressWriteTimeout,
 		MaxDecisions: maxDec,
-		Authorize:    proxy.AuthorizeReverseEgressDecision(reg, cfg, sc, m.upstreamURL),
+		Authorize:    authorize,
 	}, scope, cfg.FlightRecorder.RequireReceipts)
 	if err != nil {
 		_ = rec.Close()
@@ -494,7 +617,7 @@ func (m *egressEvidenceManager) observeGeneration(
 			State:  egressevidence.CoverageComplete,
 		}
 		switch {
-		case !reverseProxySiteEnabled(g.cfg, site.ID):
+		case !m.isSiteEnabled(g.cfg, site.ID):
 			seg.State = egressevidence.CoverageUnavailable
 			seg.Reason = egressevidence.CoverageReasonCollectionDisabled
 		case !healthy:
@@ -1060,7 +1183,7 @@ func (m *egressEvidenceManager) writeReportFile(req reportWriteRequest) error {
 		return err
 	}
 	doc := EgressEvidenceReportFile{
-		Scope:        proxy.ReverseProxyEgressScope,
+		Scope:        m.scopeName(),
 		ProcessID:    m.processID,
 		Generation:   req.gen,
 		RunSession:   req.session,
@@ -1073,7 +1196,7 @@ func (m *egressEvidenceManager) writeReportFile(req reportWriteRequest) error {
 		return err
 	}
 	raw = append(raw, '\n')
-	dst := filepath.Clean(filepath.Join(m.reportDir, egressEvidenceReportFile))
+	dst := filepath.Clean(filepath.Join(m.reportDir, m.reportFileName()))
 	if req.hooks.writeFn != nil {
 		if err := req.hooks.writeFn(dst, raw, 0o600); err != nil {
 			return m.removeStaleReportOnFailure(dst, err)
@@ -1156,7 +1279,7 @@ func (m *egressEvidenceManager) removeStaleReportOnFailure(dst string, writeErr 
 	// closed run fails; remove a stale regular file if possible.
 	if info, statErr := os.Lstat(dst); statErr == nil && info.Mode().IsRegular() {
 		if rmErr := os.Remove(dst); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
-			return errors.Join(writeErr, fmt.Errorf("remove stale %s: %w", egressEvidenceReportFile, rmErr))
+			return errors.Join(writeErr, fmt.Errorf("remove stale %s: %w", m.reportFileName(), rmErr))
 		}
 	}
 	return writeErr
@@ -1186,7 +1309,7 @@ func (m *egressEvidenceManager) Stats() (metrics.EgressEvidenceStats, bool) {
 	m.mu.Unlock()
 
 	out := metrics.EgressEvidenceStats{
-		Scope:     proxy.ReverseProxyEgressScope,
+		Scope:     m.scopeName(),
 		ProcessID: m.processID,
 	}
 	if active == nil && !closed {

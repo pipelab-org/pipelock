@@ -388,6 +388,7 @@ func (s *Server) Start(ctx context.Context) (startErr error) {
 	watchNativeCapacity(ctx, &lifecycleWG, capacity, cancel, s.opts.Stderr)
 	var mcpErr, reverseProxyErr, scanAPIErr chan error
 	var reverseListenerActive bool
+	var mainListenerActive bool
 	listenerShutdownTimeout := s.opts.listenerShutdownTimeout
 	if listenerShutdownTimeout <= 0 {
 		listenerShutdownTimeout = serverShutdownTimeout
@@ -430,10 +431,17 @@ func (s *Server) Start(ctx context.Context) (startErr error) {
 		s.reloadMu.Lock()
 		s.shuttingDown.Store(true)
 		retiredEgress, finishEgressClose := s.egressEvidence.BeginClose()
+		retiredWSEgress, finishWSEgressClose := s.wsEgressEvidence.BeginClose()
 		s.reloadMu.Unlock()
 		if finishEgressClose {
 			egressDrainIncomplete := proxyDrainIncomplete || (s.cfg != nil && s.cfg.ReverseProxy.Enabled && !reverseListenerActive)
 			if err := s.egressEvidence.FinishClose(retiredEgress, egressDrainIncomplete); err != nil {
+				startErr = errors.Join(startErr, err)
+			}
+		}
+		if finishWSEgressClose {
+			wsDrainIncomplete := proxyDrainIncomplete || (s.cfg != nil && s.cfg.WebSocketProxy.Enabled && !mainListenerActive)
+			if err := s.wsEgressEvidence.FinishClose(retiredWSEgress, wsDrainIncomplete); err != nil {
 				startErr = errors.Join(startErr, err)
 			}
 		}
@@ -1411,6 +1419,11 @@ func (s *Server) Start(ctx context.Context) (startErr error) {
 	// All configured listeners are bound and auxiliary serving goroutines are
 	// running; the main proxy begins serving immediately below. Type=notify-reload
 	// uses this point for startup readiness.
+	mainListenerActive = true
+	if s.wsEgressEvidence != nil {
+		s.wsEgressEvidence.ActivateCurrent()
+		s.wsEgressEvidence.Start(ctx, &lifecycleWG)
+	}
 	sdNotifyOrLog(s.opts.Stderr, "READY=1")
 	readyNotified = true
 	s.markStartupNotified()

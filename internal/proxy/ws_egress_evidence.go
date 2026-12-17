@@ -34,28 +34,47 @@ const (
 	SiteWSText                 egressevidence.SiteID = "websocket.upstream_frame.frame.original.text"
 	SiteWSMessages             egressevidence.SiteID = "websocket.upstream_frame.frame.reassembled.messages"
 	SiteWSFrameSession         egressevidence.SiteID = "websocket.upstream_frame.frame.reassembled.session"
+
+	// WebSocketEgressScope labels operator reports emitted by WebSocket wiring.
+	WebSocketEgressScope = "websocket"
 )
 
 // WebSocketEgressRegistry covers the outbound upgrade and client messages only.
 func WebSocketEgressRegistry() (*egressevidence.Registry, error) {
+	return webSocketEgressRegistry(true)
+}
+
+// WebSocketEgressRegistryForConfig scopes the registry to the configured
+// WebSocket boundary set. Cross-request session sites are omitted when
+// cross_request_detection is disabled so reports never claim unchecked sites.
+func WebSocketEgressRegistryForConfig(cfg *config.Config) (*egressevidence.Registry, error) {
+	return webSocketEgressRegistry(cfg != nil && cfg.CrossRequestDetection.Enabled)
+}
+
+func webSocketEgressRegistry(includeSession bool) (*egressevidence.Registry, error) {
 	request := func(id egressevidence.SiteID, loc egressevidence.Location, view egressevidence.View) egressevidence.Site {
 		return egressevidence.Site{ID: id, Plane: egressevidence.PlaneProxy, Transport: egressevidence.TransportWebSocket, Location: loc, View: view, Boundary: egressevidence.BoundaryUpstreamRequest}
 	}
 	frame := func(id egressevidence.SiteID, view egressevidence.View) egressevidence.Site {
 		return egressevidence.Site{ID: id, Plane: egressevidence.PlaneProxy, Transport: egressevidence.TransportWebSocket, Location: egressevidence.LocationFrame, View: view, Boundary: egressevidence.BoundaryUpstreamFrame}
 	}
-	return egressevidence.NewRegistry([]egressevidence.Site{
+	sites := []egressevidence.Site{
 		request(SiteWSURLTarget, egressevidence.LocationURL, egressevidence.ViewOriginal),
 		request(SiteWSHeader, egressevidence.LocationHeader, egressevidence.ViewOriginal),
-		request(SiteWSHandshakeSession, egressevidence.LocationEnvelope, egressevidence.ViewReassembled),
 		frame(SiteWSContentOriginal, egressevidence.ViewOriginal),
 		frame(SiteWSContentNormalized, egressevidence.ViewNormalized),
 		frame(SiteWSContentPostTransform, egressevidence.ViewPostTransform),
 		frame(SiteWSControl, egressevidence.ViewOriginal),
 		frame(SiteWSText, egressevidence.ViewOriginal),
 		frame(SiteWSMessages, egressevidence.ViewReassembled),
-		frame(SiteWSFrameSession, egressevidence.ViewReassembled),
-	})
+	}
+	if includeSession {
+		sites = append(sites,
+			request(SiteWSHandshakeSession, egressevidence.LocationEnvelope, egressevidence.ViewReassembled),
+			frame(SiteWSFrameSession, egressevidence.ViewReassembled),
+		)
+	}
+	return egressevidence.NewRegistry(sites)
 }
 
 // AuthorizeWebSocketEgressDecision checks each connection's destination against
