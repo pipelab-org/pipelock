@@ -1246,3 +1246,46 @@ func TestAuthorizeWebSocketEgressDecisionProfileAudiencePermit(t *testing.T) {
 		t.Fatal("audience permit accepted with no configured pattern declaring it")
 	}
 }
+
+// Named-profile frames land in the server-policy run, so a destination the
+// server policy treats as sensitive is withheld even when the profile's own
+// scanner sees it as clear.
+func TestWebSocketEgressProfileDestinationUsesServerClassification(t *testing.T) {
+	f := newWSEvidenceFixture(t, nil)
+	f.start(t, "ws-profile-destination")
+	cfg := f.p.CurrentConfig()
+	profileSc := f.p.ScannerPtr().Load()
+	serverCfg := cfg.Clone()
+	serverCfg.DLP.Patterns = append(serverCfg.DLP.Patterns, config.DLPPattern{Name: "HostMarker", Regex: `vendor`, Severity: config.SeverityMedium})
+	serverSc := scanner.MustNew(serverCfg)
+	t.Cleanup(serverSc.Close)
+	target := &url.URL{Scheme: "wss", Host: "api.vendor.example"}
+	build := func(ctx context.Context) egressevidence.Decision {
+		t.Helper()
+		tr := f.p.newWSEgressTrackerForPolicy(ctx, cfg, cfg.CanonicalPolicyHash(), profileSc, target)
+		if tr == nil || tr.failed {
+			t.Fatal("tracker unavailable")
+		}
+		defer tr.close()
+		d, ok := tr.buildDecision(SiteWSHeader, egressevidence.PatternConfigured, "dlp.test", egressevidence.FindingBlock, egressevidence.ByteFormNone, egressevidence.Authorization{Kind: egressevidence.AuthorizationNone})
+		if !ok {
+			t.Fatal("decision not built")
+		}
+		return d
+	}
+	if d := build(t.Context()); d.DestinationRef != "api.vendor.example" || d.DestinationRedaction != nil {
+		t.Fatalf("server frame destination = %q/%v, want clear host", d.DestinationRef, d.DestinationRedaction)
+	}
+	ctx := context.WithValue(t.Context(), httpEgressPolicyKey{}, httpEgressPolicy{hash: cfg.CanonicalPolicyHash(), scanner: serverSc})
+	if d := build(ctx); d.DestinationRef != "" || d.DestinationRedaction == nil {
+		t.Fatalf("profile frame destination = %q/%v, want withheld by server classification", d.DestinationRef, d.DestinationRedaction)
+	}
+	retired := scanner.MustNew(serverCfg)
+	retired.Close()
+	stale := context.WithValue(t.Context(), httpEgressPolicyKey{}, httpEgressPolicy{hash: cfg.CanonicalPolicyHash(), scanner: retired})
+	if tr := f.p.newWSEgressTrackerForPolicy(stale, cfg, cfg.CanonicalPolicyHash(), profileSc, target); tr == nil || !tr.failed {
+		t.Fatal("tracker kept a retired server scanner")
+	} else {
+		tr.close()
+	}
+}

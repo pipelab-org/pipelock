@@ -183,6 +183,7 @@ func (p *Proxy) SetWSEgressEvidenceRotate(fn func(*egresswriter.Run) (*egresswri
 // Only the client relay goroutine owns the current message's tracker.
 type wsEgressTracker struct {
 	reverseEgressTracker
+	policyRelease func()
 	proxy         *Proxy
 	failed        bool
 	headerMatches []scanner.TextDLPMatch
@@ -197,6 +198,11 @@ func (p *Proxy) resolveWebSocketAgentRuntime(r *http.Request) (*edition.Resolved
 	serverPolicyHash := ""
 	if cfg := p.CurrentConfig(); cfg != nil {
 		serverPolicyHash = cfg.CanonicalPolicyHash()
+		// Named-profile frames also need the server policy's destination
+		// classification, captured with the profile under this lock.
+		if p.wsEgressRunPtr != nil && resolved != nil && cfg != resolved.Config {
+			ctx = context.WithValue(ctx, httpEgressPolicyKey{}, httpEgressPolicy{hash: serverPolicyHash, scanner: p.scannerPtr.Load()})
+		}
 	}
 	return resolved, id, p.envelopeEmitterPtr.Load(), p.contractLoaderPtr.Load(), r.WithContext(ctx), release, serverPolicyHash
 }
@@ -279,6 +285,16 @@ func (p *Proxy) newWSEgressTrackerForPolicy(ctx context.Context, cfg *config.Con
 			release()
 			break
 		}
+		if policy, _ := ctx.Value(httpEgressPolicyKey{}).(httpEgressPolicy); policy.scanner != nil && policy.scanner != sc {
+			// A retired server scanner means a reload published a newer policy.
+			policyRelease, pinned := policy.scanner.BeginUse()
+			if !pinned {
+				release()
+				break
+			}
+			t.policySc = policy.scanner
+			t.policyRelease = policyRelease
+		}
 		t.run = run
 		t.runPins = map[*egresswriter.Run]func(){run: release}
 		if rotate := p.wsEgressRotateFn; rotate != nil {
@@ -321,6 +337,10 @@ func (t *wsEgressTracker) recordIncompleteInspection() {
 func (t *wsEgressTracker) close() {
 	if t != nil {
 		t.reverseEgressTracker.close(t.ctx)
+		if t.policyRelease != nil {
+			t.policyRelease()
+			t.policyRelease = nil
+		}
 		// A request context can live until the socket closes. Drop references
 		// to retired runs as soon as the upgrade has settled.
 		t.run = nil

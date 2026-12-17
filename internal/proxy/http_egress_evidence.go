@@ -277,8 +277,16 @@ func (p *Proxy) SetHTTPEgressEvidenceRotate(fn func(*egresswriter.Run) (*egressw
 
 type httpEgressPolicyKey struct{}
 
+// httpEgressPolicy is the server policy a named-profile request is recorded
+// under, captured under the reload lock with the profile it resolved.
+type httpEgressPolicy struct {
+	hash    string
+	scanner *scanner.Scanner
+}
+
 type httpEgressTracker struct {
 	reverseEgressTracker
+	policyRelease func()
 	transport     ev.Transport
 	mismatchRun   *egresswriter.Run
 	failed        bool
@@ -304,7 +312,8 @@ func (p *Proxy) newHTTPEgressFrom(ctx context.Context, cfg *config.Config, sc *s
 	if tunnel, ok := ctx.Value(ctxKeyInterceptTunnel).(context.Context); ok {
 		policyCtx = tunnel
 	}
-	hash, _ := policyCtx.Value(httpEgressPolicyKey{}).(string)
+	policy, _ := policyCtx.Value(httpEgressPolicyKey{}).(httpEgressPolicy)
+	hash := policy.hash
 	if hash == "" {
 		hash = cfg.CanonicalPolicyHash()
 	}
@@ -346,6 +355,21 @@ func (p *Proxy) newHTTPEgressFrom(ctx context.Context, cfg *config.Config, sc *s
 				runPins:  map[*egresswriter.Run]func(){run: release},
 			},
 		}
+		if policy.scanner != nil && policy.scanner != sc {
+			// The server-policy scanner also classifies the destination, so a
+			// host either policy treats as sensitive is withheld. A retired
+			// scanner means a reload published a newer policy.
+			policyRelease, pinned := policy.scanner.BeginUse()
+			if !pinned {
+				t.close()
+				if !cfgRequired {
+					return nil
+				}
+				return &httpEgressTracker{failed: true, policyStale: true, transport: tr, reverseEgressTracker: reverseEgressTracker{ctx: ctx, required: true, sc: sc, upstream: u}}
+			}
+			t.policySc = policy.scanner
+			t.policyRelease = policyRelease
+		}
 		if rotate := p.httpEgressRotate; rotate != nil {
 			t.rotateOnCapacity = func(old *egresswriter.Run) (*egresswriter.Run, func(), error) {
 				next, rel, err := rotate(old)
@@ -377,6 +401,10 @@ func (p *Proxy) newHTTPEgressFrom(ctx context.Context, cfg *config.Config, sc *s
 func (t *httpEgressTracker) close() {
 	if t != nil {
 		t.reverseEgressTracker.close(t.ctx)
+		if t.policyRelease != nil {
+			t.policyRelease()
+			t.policyRelease = nil
+		}
 	}
 }
 

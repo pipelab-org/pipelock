@@ -294,6 +294,7 @@ type reverseEgressTracker struct {
 	required             bool
 	ctx                  context.Context
 	sc                   *scanner.Scanner
+	policySc             *scanner.Scanner // server-policy scanner when sc is a named profile's
 	run                  *egresswriter.Run
 	rotateOnCapacity     func(*egresswriter.Run) (*egresswriter.Run, func(), error)
 	runPins              map[*egresswriter.Run]func()
@@ -369,6 +370,13 @@ func (t *reverseEgressTracker) buildDecision(
 		return egressevidence.Decision{}, false
 	}
 	destRef, destRedaction := reverseEgressDestination(t.ctx, t.sc, t.upstream)
+	if destRedaction == nil && t.policySc != nil {
+		// Withhold the destination when either the request's or the server's
+		// policy classifies it as sensitive.
+		if _, serverRedaction := reverseEgressDestination(t.ctx, t.policySc, t.upstream); serverRedaction != nil {
+			destRef, destRedaction = "", serverRedaction
+		}
+	}
 	decisionID := receiptcontent.NewGeneratedID().String()
 	if decisionID == t.actionID {
 		decisionID = receiptcontent.NewGeneratedID().String()

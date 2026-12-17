@@ -3636,7 +3636,7 @@ func (p *Proxy) resolveAgentRuntimeFromRequest(r *http.Request) (*edition.Resolv
 	// the profile. The shared run uses the server hash, while the scanner
 	// and ordinary receipts keep the resolved profile.
 	if server := p.cfgPtr.Load(); p.httpEgressRun != nil && server != nil && server != resolved.Config {
-		ctx = context.WithValue(ctx, httpEgressPolicyKey{}, server.CanonicalPolicyHash())
+		ctx = context.WithValue(ctx, httpEgressPolicyKey{}, httpEgressPolicy{hash: server.CanonicalPolicyHash(), scanner: p.scannerPtr.Load()})
 	}
 	if r.Method == http.MethodConnect || (r.URL != nil && r.URL.Scheme == schemeHTTP) {
 		ctx = context.WithValue(ctx, ctxKeyIssuerRuntime, p.issuerCookieRuntime.Load())

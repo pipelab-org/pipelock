@@ -2217,7 +2217,7 @@ func TestHTTPProxyEgressProfileTunnelStaleServerPolicy(t *testing.T) {
 	prior.RequestBodyScanning.Action = config.ActionBlock
 	// The profile can still match the new server hash. The CONNECT
 	// snapshot must win over both the profile and the live configuration.
-	tunnel := context.WithValue(t.Context(), httpEgressPolicyKey{}, prior.CanonicalPolicyHash())
+	tunnel := context.WithValue(t.Context(), httpEgressPolicyKey{}, httpEgressPolicy{hash: prior.CanonicalPolicyHash()})
 	ctx := context.WithValue(t.Context(), ctxKeyInterceptTunnel, tunnel)
 	tr := p.newHTTPEgress(ctx, cfg, sc, &url.URL{Scheme: schemeHTTPS, Host: httpTestHost}, egressevidence.TransportIntercept)
 	defer tr.close()
@@ -2262,5 +2262,47 @@ func TestAuthorizeHTTPProxyEgressDecisionProfileAudiencePermit(t *testing.T) {
 	d.Authorization.Origin = egressevidence.PolicyOriginBuiltin
 	if newAccept(true)(d) {
 		t.Fatal("profile operator permit accepted with builtin provenance")
+	}
+}
+
+// A named-profile request is classified by its own scanner, but its record
+// lands in the server-policy run. A destination either policy treats as
+// sensitive must be withheld so production and signing agree.
+func TestHTTPProxyEgressProfileDestinationUsesServerClassification(t *testing.T) {
+	p, cfg, profileSc := httpEvidenceProxy(t, config.ActionWarn, false)
+	attachHTTPTestRun(t, p, cfg, profileSc, 10, false)
+	serverCfg := cfg.Clone()
+	serverCfg.DLP.Patterns = append(serverCfg.DLP.Patterns, config.DLPPattern{Name: "HostMarker", Regex: `vendor`, Severity: config.SeverityMedium})
+	serverSc := scanner.MustNew(serverCfg)
+	t.Cleanup(serverSc.Close)
+	u := &url.URL{Scheme: schemeHTTPS, Host: httpTestHost}
+	site := httpHeaders.site(egressevidence.TransportForward)
+	build := func(ctx context.Context) egressevidence.Decision {
+		t.Helper()
+		tr := p.newHTTPEgress(ctx, cfg, profileSc, u, egressevidence.TransportForward)
+		if tr == nil || tr.failed {
+			t.Fatal("tracker unavailable")
+		}
+		defer tr.close()
+		d, ok := tr.buildDecision(site.ID, egressevidence.PatternConfigured, "dlp.test", egressevidence.FindingBlock, egressevidence.ByteFormNone, egressevidence.Authorization{Kind: egressevidence.AuthorizationNone})
+		if !ok {
+			t.Fatal("decision not built")
+		}
+		return d
+	}
+	if d := build(t.Context()); d.DestinationRef != httpTestHost || d.DestinationRedaction != nil {
+		t.Fatalf("server request destination = %q/%v, want clear host", d.DestinationRef, d.DestinationRedaction)
+	}
+	ctx := context.WithValue(t.Context(), httpEgressPolicyKey{}, httpEgressPolicy{hash: cfg.CanonicalPolicyHash(), scanner: serverSc})
+	if d := build(ctx); d.DestinationRef != "" || d.DestinationRedaction == nil {
+		t.Fatalf("profile request destination = %q/%v, want withheld by server classification", d.DestinationRef, d.DestinationRedaction)
+	}
+	// A retired server scanner means a newer policy was published.
+	retired := scanner.MustNew(serverCfg)
+	retired.Close()
+	stale := context.WithValue(t.Context(), httpEgressPolicyKey{}, httpEgressPolicy{hash: cfg.CanonicalPolicyHash(), scanner: retired})
+	if tr := p.newHTTPEgress(stale, cfg, profileSc, u, egressevidence.TransportForward); tr != nil {
+		tr.close()
+		t.Fatal("best-effort tracker kept a retired server scanner")
 	}
 }
