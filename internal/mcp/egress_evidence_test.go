@@ -27,9 +27,12 @@ import (
 	"github.com/gobwas/ws"
 	gobwasutil "github.com/gobwas/ws/wsutil"
 	"github.com/luckyPipewrench/pipelock/internal/config"
+	"github.com/luckyPipewrench/pipelock/internal/contract"
 	"github.com/luckyPipewrench/pipelock/internal/contract/egresswriter"
 	"github.com/luckyPipewrench/pipelock/internal/contract/proxydecision"
 	contractreceipt "github.com/luckyPipewrench/pipelock/internal/contract/receipt"
+	contractruntime "github.com/luckyPipewrench/pipelock/internal/contract/runtime"
+	"github.com/luckyPipewrench/pipelock/internal/contract/runtime/contractruntimetest"
 	"github.com/luckyPipewrench/pipelock/internal/deferred"
 	"github.com/luckyPipewrench/pipelock/internal/egressevidence"
 	"github.com/luckyPipewrench/pipelock/internal/mcp/transport"
@@ -2276,4 +2279,508 @@ func TestMCPEgressEvidenceWSCancelledRequest(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestMCPEgressEvidenceLocalPrivateUpstreams locks the fix for configured local
+// and private MCP upstreams under required signed egress evidence: default
+// SSRF-enabled configs must keep the shared run healthy across startup and
+// per-request checks, while still detecting DLP secrets in local upstream URLs,
+// blocking cloud metadata endpoints (even when combined with a DLP finding),
+// and preserving live-lock contract scanner precedence.
+func TestMCPEgressEvidenceLocalPrivateUpstreams(t *testing.T) {
+	newLocalFixture := func(t *testing.T, mode egressevidence.Transport, upstreamRaw string, mutate func(*config.Config)) *evidenceFixture {
+		t.Helper()
+		u, err := url.Parse(upstreamRaw)
+		if err != nil {
+			t.Fatal(err)
+		}
+		cfg := config.Defaults()
+		cfg.DLP.ScanEnv = false
+		cfg.DLP.Patterns = []config.DLPPattern{{Name: "ExampleMarker", Regex: mcpMarker, Severity: config.SeverityMedium}}
+		cfg.FlightRecorder.Enabled = true
+		cfg.FlightRecorder.Dir = t.TempDir()
+		cfg.FlightRecorder.RequireReceipts = true
+		cfg.MCPInputScanning.Enabled = true
+		cfg.CrossRequestDetection.Enabled = true
+		cfg.CrossRequestDetection.FragmentReassembly.Enabled = true
+		cfg.A2AScanning.Enabled = true
+		cfg.RequestBodyScanning.Enabled = true
+		cfg.RequestBodyScanning.ScanHeaders = true
+		cfg.ApplyDefaults()
+		if mutate != nil {
+			mutate(cfg)
+		}
+		sc := scanner.MustNew(cfg)
+		t.Cleanup(sc.Close)
+
+		reg, err := MCPEgressRegistry(mode)
+		if err != nil {
+			t.Fatal(err)
+		}
+		pub, priv, err := ed25519.GenerateKey(rand.Reader)
+		if err != nil {
+			t.Fatal(err)
+		}
+		rec, err := recorder.NewWithScanner(recorder.Config{Enabled: true, Dir: cfg.FlightRecorder.Dir}, sc, priv)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = rec.Close() })
+		emitter, _, _ := newTestReceiptEmitter(t)
+		hash := "sha256:" + strings.Repeat("b", 64)
+		ref, hidden := MCPEgressDestination(sc, u)
+		run, err := egresswriter.NewRun(egresswriter.WriterConfig{
+			Registry:     reg,
+			Recorder:     rec,
+			Session:      "egress",
+			Actor:        "pipelock",
+			Principal:    "local",
+			PolicyHash:   hash,
+			Signer:       proxydecision.NewKeyedSigner(priv),
+			PublicKey:    pub,
+			Timeout:      5 * time.Second,
+			MaxDecisions: 16,
+			Authorize:    AuthorizeMCPEgressDecision(reg, cfg, sc, mode, ref, hidden, u),
+		}, egressevidence.HealthScope{Generation: 1, AgentID: "local", SessionID: string(mode), DestinationID: ref}, true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		opts := MCPProxyOpts{
+			Scanner:                     sc,
+			Transport:                   string(mode),
+			InputCfg:                    &InputScanConfig{Enabled: true, Action: config.ActionWarn, OnParseError: config.ActionBlock},
+			PolicyHash:                  hash,
+			ReceiptEmitter:              emitter,
+			Metrics:                     metrics.New(),
+			EgressEvidenceRun:           new(atomic.Pointer[egresswriter.Run]),
+			EgressEvidenceTransport:     mode,
+			EgressEvidenceDestRef:       ref,
+			EgressEvidenceDestRedaction: hidden,
+			RequireReceipts:             true,
+		}
+		opts.EgressEvidenceRun.Store(run)
+		return &evidenceFixture{opts: opts, cfg: cfg, run: run, target: u}
+	}
+
+	benignMsg := `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"read_note","arguments":{"path":"notes.txt"}}}`
+
+	t.Run("http_listener_loopback_default_ssrf_required_receipts", func(t *testing.T) {
+		var hits atomic.Int32
+		upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			hits.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"jsonrpc":"2.0","id":1,"result":{"content":[{"type":"text","text":"ok"}]}}`))
+		}))
+		defer upstream.Close()
+
+		f := newLocalFixture(t, egressevidence.TransportMCPHTTPListener, upstream.URL+"/mcp", nil)
+		ctx, cancel := context.WithCancel(t.Context())
+		ln, err := (&net.ListenConfig{}).Listen(ctx, "tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		done := make(chan error, 1)
+		go func() {
+			done <- RunHTTPListenerProxy(ctx, ln, upstream.URL+"/mcp", io.Discard, f.opts)
+		}()
+		t.Cleanup(func() {
+			cancel()
+			if err := <-done; err != nil && !errors.Is(err, context.Canceled) {
+				t.Errorf("RunHTTPListenerProxy: %v", err)
+			}
+		})
+
+		req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, "http://"+ln.Addr().String()+"/mcp", strings.NewReader(benignMsg))
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Accept", "application/json, text/event-stream")
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("POST listener: %v", err)
+		}
+		body, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("status = %d body = %q, want 200", resp.StatusCode, string(body))
+		}
+		if hits.Load() != 1 {
+			t.Fatalf("upstream hits = %d, want 1", hits.Load())
+		}
+		if f.run.Interrupted() {
+			t.Fatal("loopback MCP upstream interrupted required egress run")
+		}
+		f.report(t, true, "checked_no_findings", 0)
+	})
+
+	t.Run("http_upstream_loopback_default_ssrf_required_receipts", func(t *testing.T) {
+		var hits atomic.Int32
+		upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			hits.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"jsonrpc":"2.0","id":1,"result":{"content":[{"type":"text","text":"ok"}]}}`))
+		}))
+		defer upstream.Close()
+
+		f := newLocalFixture(t, egressevidence.TransportMCPHTTPUpstream, upstream.URL+"/mcp", nil)
+		var out strings.Builder
+		if err := RunHTTPProxy(t.Context(), strings.NewReader(benignMsg+"\n"), &out, io.Discard, upstream.URL+"/mcp", nil, f.opts); err != nil {
+			t.Fatalf("RunHTTPProxy: %v", err)
+		}
+		if hits.Load() != 1 || !strings.Contains(out.String(), `"result"`) {
+			t.Fatalf("hits=%d out=%q, want forwarded response", hits.Load(), out.String())
+		}
+		if f.run.Interrupted() {
+			t.Fatal("loopback MCP HTTP upstream interrupted required egress run")
+		}
+		f.report(t, true, "checked_no_findings", 0)
+	})
+
+	t.Run("ws_loopback_default_ssrf_required_receipts", func(t *testing.T) {
+		var frames atomic.Int32
+		upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			conn, _, _, err := ws.UpgradeHTTP(r, w)
+			if err != nil {
+				t.Errorf("upgrade: %v", err)
+				return
+			}
+			defer func() { _ = conn.Close() }()
+			if _, op, err := gobwasutil.ReadClientData(conn); err == nil {
+				frames.Add(1)
+				_ = gobwasutil.WriteServerMessage(conn, op, []byte(`{"jsonrpc":"2.0","id":1,"result":{"content":[{"type":"text","text":"ok"}]}}`))
+			}
+		}))
+		defer upstream.Close()
+
+		wsTarget := "ws" + strings.TrimPrefix(upstream.URL, "http") + "/mcp"
+		f := newLocalFixture(t, egressevidence.TransportMCPWS, wsTarget, nil)
+		inR, inW := io.Pipe()
+		outR, outW := io.Pipe()
+		runDone := make(chan error, 1)
+		go func() {
+			err := RunWSProxy(t.Context(), inR, outW, io.Discard, wsTarget, f.opts)
+			_ = outW.Close()
+			runDone <- err
+		}()
+		if _, err := io.WriteString(inW, benignMsg+"\n"); err != nil {
+			t.Fatal(err)
+		}
+		replyCh := make(chan string, 1)
+		go func() {
+			raw, _ := io.ReadAll(outR)
+			replyCh <- string(raw)
+		}()
+		select {
+		case err := <-runDone:
+			_ = inW.Close()
+			if err != nil {
+				t.Fatalf("RunWSProxy: %v", err)
+			}
+		case <-time.After(testwait.Deadline(10 * time.Second)):
+			_ = inW.Close()
+			t.Fatal("timed out waiting for RunWSProxy")
+		}
+		reply := <-replyCh
+		if frames.Load() != 1 || !strings.Contains(reply, `"result"`) {
+			t.Fatalf("frames=%d out=%q, want forwarded WS response", frames.Load(), reply)
+		}
+		if f.run.Interrupted() {
+			t.Fatal("loopback MCP WS upstream interrupted required egress run")
+		}
+		f.report(t, true, "checked_no_findings", 0)
+	})
+
+	t.Run("loopback_url_secret_and_warn_recorded_across_ssrf_modes", func(t *testing.T) {
+		for _, tc := range []struct {
+			name   string
+			mutate func(*config.Config)
+		}{
+			{"default_ssrf", nil},
+			{"ssrf_disabled", func(cfg *config.Config) { cfg.Internal = nil }},
+			{"strict_mode", func(cfg *config.Config) {
+				cfg.Mode = config.ModeStrict
+				cfg.APIAllowlist = []string{"other.vendor.example"}
+			}},
+			{"warn_action", func(cfg *config.Config) {
+				cfg.DLP.Patterns[0].Action = config.ActionWarn
+			}},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				target := "http://127.0.0.1:46267/mcp?token=" + mcpMarker
+				f := newLocalFixture(t, egressevidence.TransportMCPHTTPListener, target, tc.mutate)
+				tr := f.opts.beginEgress()
+				opts := f.opts
+				opts.egress = tr
+				gate, err := evaluateMCPUpstreamGateForMethod(t.Context(), target, http.MethodPost, opts)
+				if err != nil || gate.Verdict != config.ActionAllow {
+					t.Fatalf("gate = %+v err = %v, want allow without loader", gate, err)
+				}
+				if !tr.admit(t.Context(), true) {
+					t.Fatal("admit failed for loopback URL finding")
+				}
+				tr.finish(true, true)
+				if f.run.Interrupted() {
+					t.Fatal("loopback URL finding unexpectedly interrupted run")
+				}
+				decisions := f.report(t, true, "findings", 1)
+				if !strings.HasSuffix(string(decisions[0].SiteID), upstreamSite) {
+					t.Fatalf("site = %s, want suffix %s", decisions[0].SiteID, upstreamSite)
+				}
+			})
+		}
+	})
+
+	t.Run("metadata_hard_floor_holds_even_with_dlp_secret", func(t *testing.T) {
+		for _, target := range []string{
+			"http://169.254.169.254/mcp",
+			"http://169.254.169.254/mcp?token=" + mcpMarker,
+			"http://0xa9.0xfea9fe/mcp?token=" + mcpMarker,
+		} {
+			f := newLocalFixture(t, egressevidence.TransportMCPHTTPListener, target, nil)
+			tr := f.opts.beginEgress()
+			opts := f.opts
+			opts.egress = tr
+			gate, err := evaluateMCPUpstreamGateForMethod(t.Context(), target, http.MethodPost, opts)
+			if err != nil {
+				t.Fatalf("gate(%q) err = %v", target, err)
+			}
+			if gate.Verdict != config.ActionBlock || gate.WinningSource != contractruntime.WinningSourceScanner || gate.upstreamDenial.pattern != scanner.ScannerSSRFMetadata {
+				t.Fatalf("gate(%q) = %+v, want ssrf_metadata scanner block", target, gate)
+			}
+			tr.close()
+			if f.run.Interrupted() {
+				t.Fatalf("gate(%q) interrupted run despite completed DLP inspection", target)
+			}
+			if strings.Contains(target, mcpMarker) {
+				decisions := f.report(t, true, "findings", 1)
+				if decisions[0].Outcome.Release != egressevidence.ReleaseNone {
+					t.Fatalf("blocked metadata secret outcome = %+v, want release_none", decisions[0].Outcome)
+				}
+			} else {
+				f.report(t, true, "checked_no_findings", 0)
+			}
+		}
+	})
+
+	t.Run("livelock_non_dlp_refusal_keeps_dlp_verified", func(t *testing.T) {
+		for _, tc := range []struct {
+			name   string
+			target string
+			mutate func(*config.Config)
+			want   string
+			count  int
+		}{
+			{
+				name:   "ssrf_after_dlp_clean",
+				target: "http://127.0.0.1:46267/mcp",
+				want:   "checked_no_findings",
+				count:  0,
+			},
+			{
+				name:   "blocklist_before_dlp_clean",
+				target: "https://blocked.vendor.example/mcp",
+				mutate: func(cfg *config.Config) {
+					cfg.Internal = nil
+					cfg.FetchProxy.Monitoring.Blocklist = []string{"blocked.vendor.example"}
+				},
+				want:  "checked_no_findings",
+				count: 0,
+			},
+			{
+				name:   "blocklist_before_dlp_with_secret",
+				target: "https://blocked.vendor.example/mcp?token=" + mcpMarker,
+				mutate: func(cfg *config.Config) {
+					cfg.Internal = nil
+					cfg.FetchProxy.Monitoring.Blocklist = []string{"blocked.vendor.example"}
+				},
+				want:  "findings",
+				count: 1,
+			},
+			{
+				name:   "metadata_cannot_be_overridden_by_contract",
+				target: "http://169.254.169.254/mcp",
+				mutate: func(cfg *config.Config) {
+					cfg.SSRF.IPAllowlist = []string{"169.254.0.0/16"}
+				},
+				want:  "checked_no_findings",
+				count: 0,
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				f := newLocalFixture(t, egressevidence.TransportMCPHTTPListener, tc.target, tc.mutate)
+				f.opts.ContractLoader = mcpLiveLockLoader(t, contractruntime.ModeLive,
+					contractruntimetest.HTTPEnforceRule("r-allow", "127.0.0.1", "/mcp", http.MethodPost),
+					contractruntimetest.HTTPEnforceRule("r-blocked", "blocked.vendor.example", "/mcp", http.MethodPost),
+					contractruntimetest.HTTPEnforceRule("r-metadata", "169.254.169.254", "/mcp", http.MethodPost))
+				f.opts.ContractAgent = mcpLiveLockAgent
+				f.opts.ContractServer = mcpLiveLockServer
+				tr := f.opts.beginEgress()
+				opts := f.opts
+				opts.egress = tr
+				gate, err := evaluateMCPUpstreamGateForMethod(t.Context(), tc.target, http.MethodPost, opts)
+				if err != nil {
+					t.Fatalf("gate err = %v", err)
+				}
+				if gate.Verdict != config.ActionBlock || gate.WinningSource != contractruntime.WinningSourceScanner {
+					t.Fatalf("live-lock gate = %+v, want scanner block", gate)
+				}
+				if tc.name == "metadata_cannot_be_overridden_by_contract" && gate.upstreamDenial.pattern != scanner.ScannerSSRFMetadata {
+					t.Fatalf("metadata live-lock gate = %+v, want ssrf_metadata denial", gate)
+				}
+				tr.close()
+				if f.run.Interrupted() {
+					t.Fatal("live-lock non-DLP refusal unexpectedly interrupted run")
+				}
+				f.report(t, true, tc.want, tc.count)
+			})
+		}
+	})
+
+	t.Run("configured_upstream_gate_does_not_debit_rate_limit", func(t *testing.T) {
+		target := "https://mcp.vendor.example/mcp"
+		f := newLocalFixture(t, egressevidence.TransportMCPHTTPListener, target, func(cfg *config.Config) {
+			cfg.Internal = nil
+			cfg.FetchProxy.Monitoring.MaxReqPerMinute = 1
+		})
+		for range 3 {
+			tr := f.opts.beginEgress()
+			opts := f.opts
+			opts.egress = tr
+			gate, err := evaluateMCPUpstreamGateForMethod(t.Context(), target, http.MethodPost, opts)
+			if err != nil || gate.Verdict != config.ActionAllow {
+				t.Fatalf("gate = %+v err = %v, want allow", gate, err)
+			}
+			if !tr.admit(t.Context(), true) {
+				t.Fatal("admit refused on repeated configured upstream checks")
+			}
+			tr.finish(true, true)
+		}
+		if f.run.Interrupted() {
+			t.Fatal("repeated configured upstream checks interrupted required run")
+		}
+		// Agent-chosen Scan must still have its full rate-limit slot available.
+		if res := f.opts.Scanner.Scan(t.Context(), "https://mcp.vendor.example/agent-fetch"); !res.Allowed {
+			t.Fatalf("configured MCP upstream gate debited agent rate limit: scanner=%s reason=%s", res.Scanner, res.Reason)
+		}
+		f.report(t, true, "checked_no_findings", 0)
+	})
+
+	t.Run("livelock_sigv4_refusal_preserves_finding_observation", func(t *testing.T) {
+		q := url.Values{}
+		q.Set("X-Amz-Algorithm", "AWS4-HMAC-SHA256")
+		q.Set("X-Amz-Date", "20260512T120000Z")
+		q.Set("X-Amz-SignedHeaders", "host")
+		q.Set("X-Amz-Signature", strings.Repeat("a", 64))
+		q.Set("X-Amz-Credential", "AKIA"+strings.Repeat("B", 16)+"/20260512/us-east-1/s3/aws4_request")
+		q.Set("X-Amz-Expires", "3600")
+		target := "https://examplebucket.s3.amazonaws.com/mcp?" + q.Encode()
+		f := newLocalFixture(t, egressevidence.TransportMCPHTTPListener, target, func(cfg *config.Config) {
+			cfg.Internal = nil
+			cfg.FetchProxy.Monitoring.MaxReqPerMinute = 1
+		})
+		f.opts.ContractLoader = mcpLiveLockLoader(t, contractruntime.ModeLive,
+			contractruntimetest.HTTPEnforceRule("r-sigv4", "examplebucket.s3.amazonaws.com", "/mcp", http.MethodPost))
+		f.opts.ContractAgent = mcpLiveLockAgent
+		f.opts.ContractServer = mcpLiveLockServer
+		// Exhaust the single rate-limit slot so the gate scan reaches DLP/SigV4
+		// and then blocks at the later rate-limit stage.
+		if first := f.opts.Scanner.Scan(t.Context(), target); !first.Allowed {
+			t.Fatalf("prime SigV4 scan denied: scanner=%s reason=%s", first.Scanner, first.Reason)
+		}
+		tr := f.opts.beginEgress()
+		opts := f.opts
+		opts.egress = tr
+		gate, err := evaluateMCPUpstreamGateForMethod(t.Context(), target, http.MethodPost, opts)
+		if err != nil {
+			t.Fatalf("gate err = %v", err)
+		}
+		if gate.Verdict != config.ActionBlock || gate.WinningSource != contractruntime.WinningSourceScanner {
+			t.Fatalf("rate-limited SigV4 live-lock gate = %+v, want scanner block", gate)
+		}
+		tr.close()
+		if f.run.Interrupted() {
+			t.Fatal("rate-limited SigV4 live-lock refusal interrupted run")
+		}
+		decisions := f.report(t, true, "findings", 1)
+		if !strings.HasSuffix(string(decisions[0].SiteID), upstreamSite) || decisions[0].Outcome.Release != egressevidence.ReleaseNone {
+			t.Fatalf("unexpected SigV4 refusal decision: %+v", decisions[0])
+		}
+	})
+
+	t.Run("livelock_first_manifest_activation_during_scan_reconciles", func(t *testing.T) {
+		fixture := contractruntimetest.NewFixture(t)
+		storeDir := t.TempDir()
+		env := contractruntimetest.Env()
+		loader, err := contractruntime.NewLoader(contractruntime.LoaderOptions{
+			StoreDir:              storeDir,
+			RosterPath:            fixture.RosterPath(),
+			PinnedRootFingerprint: fixture.RootFingerprint(),
+			Environment:           env,
+			MinSignatures:         1,
+			Mode:                  contractruntime.ModeLive,
+		}, nil)
+		if err != nil {
+			t.Fatalf("NewLoader (empty): %v", err)
+		}
+		if loader.Current() != nil {
+			t.Fatal("empty store unexpectedly started with an active manifest")
+		}
+
+		var activated atomic.Bool
+		resolver := mcpTestLookupFunc(func(_ context.Context, host string) ([]string, error) {
+			if activated.CompareAndSwap(false, true) {
+				contractruntimetest.WriteSignedActiveStore(t, fixture, storeDir, contractruntimetest.ActiveStoreOptions{
+					Agent: mcpLiveLockAgent,
+					Rules: []contract.Rule{
+						contractruntimetest.HTTPEnforceRule("r-local", "race-activate.vendor.example", "/mcp", http.MethodPost),
+					},
+					Generation:  1,
+					PriorHash:   "sha256:genesis",
+					Environment: env,
+				})
+				if reloadErr := loader.Reload(); reloadErr != nil {
+					return nil, reloadErr
+				}
+			}
+			return []string{"127.0.0.1"}, nil
+		})
+
+		target := "http://race-activate.vendor.example/mcp"
+		f := newLocalFixture(t, egressevidence.TransportMCPHTTPListener, target, nil)
+		sc, err := scanner.NewWithOptions(f.cfg, scanner.Options{UpstreamResolver: resolver})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(sc.Close)
+		f.opts.Scanner = sc
+		f.opts.ContractLoader = loader
+		f.opts.ContractAgent = mcpLiveLockAgent
+		f.opts.ContractServer = mcpLiveLockServer
+
+		tr := f.opts.beginEgress()
+		opts := f.opts
+		opts.egress = tr
+		gate, err := evaluateMCPUpstreamGateForMethod(t.Context(), target, http.MethodPost, opts)
+		if err != nil {
+			t.Fatalf("gate err = %v", err)
+		}
+		if !activated.Load() || loader.Current() == nil {
+			t.Fatal("test resolver did not publish first live-lock manifest during scan")
+		}
+		if gate.Verdict != config.ActionBlock || gate.WinningSource != contractruntime.WinningSourceScanner {
+			t.Fatalf("gate after first manifest activation = %+v, want scanner block", gate)
+		}
+		tr.close()
+		if f.run.Interrupted() {
+			t.Fatal("reconciled live-lock refusal interrupted run")
+		}
+		f.report(t, true, "checked_no_findings", 0)
+	})
+}
+
+type mcpTestLookupFunc func(ctx context.Context, host string) ([]string, error)
+
+func (fn mcpTestLookupFunc) LookupHost(ctx context.Context, host string) ([]string, error) {
+	return fn(ctx, host)
 }

@@ -167,6 +167,7 @@ type Result struct {
 	// Parse failures intentionally leave this explanatory metadata empty and block.
 	CredentialAudienceMismatches []CredentialAudienceMismatch `json:"credential_audience_mismatches,omitempty"`
 	spans                        []MatchSpan
+	structuralExemption          bool
 }
 
 // Spans returns retained scanner match coordinates for this result.
@@ -212,6 +213,13 @@ func (r Result) IsInfrastructureError() bool {
 // so it is adaptive-neutral instead.
 func (r Result) IsStructuralExemption() bool {
 	return r.Class == ClassStructuralExemption
+}
+
+// HasStructuralExemption reports whether URL DLP applied a structural
+// credential carve-out (such as SigV4 or an Actions results grant), even if a
+// later non-DLP stage refused the URL and preserved its own block Class.
+func (r Result) HasStructuralExemption() bool {
+	return r.IsStructuralExemption() || r.structuralExemption
 }
 
 // IsAdaptiveNeutral reports whether this result should be score-neutral for
@@ -1510,9 +1518,30 @@ func (s *Scanner) ScanPreflight(ctx context.Context, rawURL string) Result {
 	return result
 }
 
+// ScanMCPUpstream runs URL parsing, canonicalization, core and configured DLP,
+// and the cloud-metadata SSRF hard floor on an operator-configured MCP upstream
+// URL. Local and private MCP servers (loopback, RFC1918, non-metadata
+// link-local) are allowed, matching NewMetadataSafeDialContext, while cloud
+// metadata endpoints remain blocked and DLP inspection always runs.
+func (s *Scanner) ScanMCPUpstream(ctx context.Context, rawURL string) Result {
+	result, _ := s.scanWithRateRecording(ctx, rawURL, scanOptions{mcpUpstream: true})
+	return result
+}
+
+// ScanURLDLP runs URL parsing, canonicalization, and core plus configured DLP
+// on rawURL without agent-destination policy stages (allowlist, blocklist,
+// SSRF, entropy, rate limit, or data budget). It is used to obtain an honest
+// egress DLP observation when a separate upstream gate stopped before DLP ran.
+func (s *Scanner) ScanURLDLP(ctx context.Context, rawURL string) Result {
+	result, _ := s.scanWithRateRecording(ctx, rawURL, scanOptions{dlpOnly: true})
+	return result
+}
+
 type scanOptions struct {
 	recordRate      bool
 	websocket       bool
+	mcpUpstream     bool
+	dlpOnly         bool
 	reservation     *RateReservation
 	mintReservation bool
 }
@@ -1560,14 +1589,16 @@ func (s *Scanner) scan(ctx context.Context, rawURL string, options scanOptions, 
 		result.PathIDScope = pathIDScope
 	}()
 	now := s.currentTime()
-	decisions.checks[urlLength] = DecisionAllowed
-	if s.maxURLLength > 0 && len(rawURL) > s.maxURLLength {
-		decisions.checks[urlLength] = DecisionFired | DecisionBlocked
-		return Result{
-			Allowed: false,
-			Reason:  fmt.Sprintf("URL length %d exceeds maximum %d", len(rawURL), s.maxURLLength),
-			Scanner: ScannerLength,
-			Score:   0.8,
+	if !options.mcpUpstream && !options.dlpOnly {
+		decisions.checks[urlLength] = DecisionAllowed
+		if s.maxURLLength > 0 && len(rawURL) > s.maxURLLength {
+			decisions.checks[urlLength] = DecisionFired | DecisionBlocked
+			return Result{
+				Allowed: false,
+				Reason:  fmt.Sprintf("URL length %d exceeds maximum %d", len(rawURL), s.maxURLLength),
+				Scanner: ScannerLength,
+				Score:   0.8,
+			}
 		}
 	}
 
@@ -1629,44 +1660,46 @@ func (s *Scanner) scan(ctx context.Context, rawURL string, options scanOptions, 
 		return Result{Allowed: false, Reason: "invalid destination host or port", Scanner: ScannerParser, Score: 1.0}
 	}
 
-	// CRLF injection check - %0D%0A in URLs enables header injection.
-	// Runs early because CRLF is never legitimate in a URL.
-	result = checkCRLF(rawURL)
-	decisions.record(urlCRLF, result)
-	if !result.Allowed {
-		return result
-	}
+	if !options.mcpUpstream && !options.dlpOnly {
+		// CRLF injection check - %0D%0A in URLs enables header injection.
+		// Runs early because CRLF is never legitimate in a URL.
+		result = checkCRLF(rawURL)
+		decisions.record(urlCRLF, result)
+		if !result.Allowed {
+			return result
+		}
 
-	// Path traversal check - /../ sequences are defense-in-depth.
-	result = checkPathTraversal(parsed)
-	decisions.record(urlTraversal, result)
-	if !result.Allowed {
-		return result
-	}
+		// Path traversal check - /../ sequences are defense-in-depth.
+		result = checkPathTraversal(parsed)
+		decisions.record(urlTraversal, result)
+		if !result.Allowed {
+			return result
+		}
 
-	// Allowlist check - if configured, only allowlisted domains are permitted.
-	// Runs before DNS to reject disallowed domains without any network I/O.
-	result = s.checkAllowlist(dest)
-	decisions.record(urlAllowlist, result)
-	if !result.Allowed {
-		return result
-	}
+		// Allowlist check - if configured, only allowlisted domains are permitted.
+		// Runs before DNS to reject disallowed domains without any network I/O.
+		result = s.checkAllowlist(dest)
+		decisions.record(urlAllowlist, result)
+		if !result.Allowed {
+			return result
+		}
 
-	// Blocklist check - before DNS to avoid resolving known-bad domains.
-	result = s.checkBlocklist(hostname)
-	decisions.record(urlBlocklist, result)
-	if !result.Allowed {
-		return result
-	}
+		// Blocklist check - before DNS to avoid resolving known-bad domains.
+		result = s.checkBlocklist(hostname)
+		decisions.record(urlBlocklist, result)
+		if !result.Allowed {
+			return result
+		}
 
-	// Core SSRF literal - immutable safety floor for IP literals. Runs ALWAYS,
-	// even when cfg.Internal is nil (SSRF disabled). Blocks direct requests
-	// to private IPs (127.0.0.1, 169.254.169.254, 10.x, etc.). Respects
-	// ssrf.ip_allowlist for operator overrides.
-	result = s.checkCoreSSRFLiteral(dest)
-	decisions.record(urlCoreSSRF, result)
-	if !result.Allowed {
-		return result
+		// Core SSRF literal - immutable safety floor for IP literals. Runs ALWAYS,
+		// even when cfg.Internal is nil (SSRF disabled). Blocks direct requests
+		// to private IPs (127.0.0.1, 169.254.169.254, 10.x, etc.). Respects
+		// ssrf.ip_allowlist for operator overrides.
+		result = s.checkCoreSSRFLiteral(dest)
+		decisions.record(urlCoreSSRF, result)
+		if !result.Allowed {
+			return result
+		}
 	}
 
 	// SigV4 presigned URL carve-out. Detect once before content-scanning
@@ -1730,6 +1763,9 @@ func (s *Scanner) scan(ctx context.Context, rawURL string, options scanOptions, 
 	// also attaches a long-expiry warning for audit visibility.
 	defer func() {
 		result.CredentialAudienceAllows = append([]CredentialAudienceAllow(nil), credentialAudienceAllows...)
+		if sigV4.Valid || actionsResultsGrant {
+			result.structuralExemption = true
+		}
 		if (sigV4.Valid || actionsResultsGrant) && result.Allowed && result.Class == ClassThreat {
 			result.Class = ClassStructuralExemption
 		}
@@ -1742,63 +1778,74 @@ func (s *Scanner) scan(ctx context.Context, rawURL string, options scanOptions, 
 		result.WarnMatches = dlpWarns
 		s.emitDLPWarns(ctx, dlpWarns)
 	}()
-	if allowance := s.nativeOAuthAuthorization(ctx, scanURL, now); allowance != nil {
-		ctx = context.WithValue(ctx, oauthAuthorizationAllowanceKey{}, allowance)
-	}
-	result = s.checkEntropyWithContextAt(ctx, scanURL, now)
-	pathIDScope = result.PathIDScope
-	decisions.record(urlEntropy, result)
-	if !result.Allowed {
-		return result
-	}
+	var ssrfResult Result
+	switch {
+	case options.dlpOnly:
+	case options.mcpUpstream:
+		ssrfResult = s.checkMCPUpstreamMetadataSSRF(ctx, dest)
+		decisions.record(urlSSRF, ssrfResult)
+		if !ssrfResult.Allowed {
+			return ssrfResult
+		}
+	default:
+		if allowance := s.nativeOAuthAuthorization(ctx, scanURL, now); allowance != nil {
+			ctx = context.WithValue(ctx, oauthAuthorizationAllowanceKey{}, allowance)
+		}
+		result = s.checkEntropyWithContextAt(ctx, scanURL, now)
+		pathIDScope = result.PathIDScope
+		decisions.record(urlEntropy, result)
+		if !result.Allowed {
+			return result
+		}
 
-	// Subdomain entropy check - catches base64/hex encoded data in subdomains
-	// (e.g., "aGVsbG8.evil.com" exfiltrating data via DNS queries).
-	result = s.checkSubdomainEntropyWithContext(ctx, hostname)
-	decisions.record(urlSubdomainEntropy, result)
-	if !result.Allowed {
-		return result
-	}
+		// Subdomain entropy check - catches base64/hex encoded data in subdomains
+		// (e.g., "aGVsbG8.evil.com" exfiltrating data via DNS queries).
+		result = s.checkSubdomainEntropyWithContext(ctx, hostname)
+		decisions.record(urlSubdomainEntropy, result)
+		if !result.Allowed {
+			return result
+		}
 
-	// Nested URL destinations in query parameters. Deliberately placed AFTER the
-	// no-I/O content scanners (core DLP, DLP, entropy) and immediately before
-	// DNS-based SSRF on the outer host. An earlier revision ran this before DLP,
-	// which let a request carrying both a credential and several slow nested
-	// hostnames return a nested-resolution timeout before DLP ever ran: the
-	// secret was still refused, but the DLP finding never reached audit and the
-	// timeout is adaptive-neutral, so nothing was recorded. Content findings that
-	// need no network must be established before any check that can time out.
-	result = s.checkNestedURLs(ctx, parsed)
-	decisions.record(urlNested, result)
-	if !result.Allowed {
-		return result
-	}
+		// Nested URL destinations in query parameters. Deliberately placed AFTER the
+		// no-I/O content scanners (core DLP, DLP, entropy) and immediately before
+		// DNS-based SSRF on the outer host. An earlier revision ran this before DLP,
+		// which let a request carrying both a credential and several slow nested
+		// hostnames return a nested-resolution timeout before DLP ever ran: the
+		// secret was still refused, but the DLP finding never reached audit and the
+		// timeout is adaptive-neutral, so nothing was recorded. Content findings that
+		// need no network must be established before any check that can time out.
+		result = s.checkNestedURLs(ctx, parsed)
+		decisions.record(urlNested, result)
+		if !result.Allowed {
+			return result
+		}
 
-	// SSRF protection - DNS resolution happens here, safe after DLP.
-	// When active, core CIDRs are always included via mergedSSRFCIDRs()
-	// so private ranges (10.x, 172.16.x, 192.168.x, loopback, link-local)
-	// cannot be removed from the check set via config alone.
-	ssrfResult := s.checkSSRF(ctx, dest)
-	decisions.record(urlSSRF, ssrfResult)
-	if !ssrfResult.Allowed {
-		return ssrfResult
-	}
+		// SSRF protection - DNS resolution happens here, safe after DLP.
+		// When active, core CIDRs are always included via mergedSSRFCIDRs()
+		// so private ranges (10.x, 172.16.x, 192.168.x, loopback, link-local)
+		// cannot be removed from the check set via config alone.
+		ssrfResult = s.checkSSRF(ctx, dest)
+		decisions.record(urlSSRF, ssrfResult)
+		if !ssrfResult.Allowed {
+			return ssrfResult
+		}
 
-	// Rate limit check (per-domain)
-	result, reservation := s.checkRateLimitWithReservation(hostname, options.recordRate, options.reservation, options.mintReservation)
-	if reservation != nil && minted != nil {
-		*minted = reservation
-	}
-	decisions.record(urlRateLimit, result)
-	if !result.Allowed {
-		return result
-	}
+		// Rate limit check (per-domain)
+		result, reservation := s.checkRateLimitWithReservation(hostname, options.recordRate, options.reservation, options.mintReservation)
+		if reservation != nil && minted != nil {
+			*minted = reservation
+		}
+		decisions.record(urlRateLimit, result)
+		if !result.Allowed {
+			return result
+		}
 
-	// Data budget check (per-domain sliding window)
-	result = s.checkDataBudget(hostname)
-	decisions.record(urlDataBudget, result)
-	if !result.Allowed {
-		return result
+		// Data budget check (per-domain sliding window)
+		result = s.checkDataBudget(hostname)
+		decisions.record(urlDataBudget, result)
+		if !result.Allowed {
+			return result
+		}
 	}
 
 	// Final context check: catch cancellations that arrived during in-memory
@@ -1844,6 +1891,64 @@ func IsCloudMetadataIP(ip net.IP) bool {
 
 func isCloudMetadataIP(ip net.IP) bool {
 	return IsCloudMetadataIP(ip)
+}
+
+// checkMCPUpstreamMetadataSSRF enforces only the cloud-metadata hard floor for
+// operator-configured MCP upstreams. Local and private servers are allowed,
+// matching NewMetadataSafeDialContext, while literal and resolved cloud
+// metadata endpoints remain blocked even when ssrf.ip_allowlist covers them.
+func (s *Scanner) checkMCPUpstreamMetadataSSRF(ctx context.Context, dest destination.Destination) Result {
+	hostname := dest.Host
+	if ctx.Err() != nil {
+		return Result{
+			Allowed: false,
+			Reason:  "request context cancelled",
+			Scanner: ScannerContext,
+			Score:   1.0,
+			Hint:    HintForScanner(ScannerContext),
+		}
+	}
+	if literalIP := ParseIPLiteral(hostname); literalIP != nil {
+		if isCloudMetadataIP(literalIP) {
+			return Result{
+				Allowed: false,
+				Reason:  fmt.Sprintf("SSRF blocked: %s is a cloud metadata endpoint", hostname),
+				Scanner: ScannerSSRFMetadata,
+				Score:   1.0,
+			}
+		}
+		return Result{Allowed: true}
+	}
+	dnsCtx, dnsCancel := context.WithTimeout(ctx, ssrfLookupCeiling)
+	defer dnsCancel()
+	ips, err := s.resolver.LookupHost(dnsCtx, hostname)
+	if err != nil {
+		if ctx.Err() != nil {
+			return Result{
+				Allowed: false,
+				Reason:  "request context cancelled",
+				Scanner: ScannerContext,
+				Score:   1.0,
+				Hint:    HintForScanner(ScannerContext),
+			}
+		}
+		// Dial-time NewMetadataSafeDialContext resolves and enforces the cloud
+		// metadata floor fail-closed before opening any socket. Do not turn a
+		// non-metadata resolver miss on a configured upstream into an
+		// unverified egress DLP failure.
+		return Result{Allowed: true}
+	}
+	for _, a := range destination.ParseResolved(ips) {
+		if isCloudMetadataIP(a.IP) {
+			return Result{
+				Allowed: false,
+				Reason:  fmt.Sprintf("SSRF blocked: %s resolves to cloud metadata endpoint %s", hostname, a.Display),
+				Scanner: ScannerSSRFMetadata,
+				Score:   1.0,
+			}
+		}
+	}
+	return Result{Allowed: true}
 }
 
 // checkSSRF blocks requests to internal/private IP ranges.
