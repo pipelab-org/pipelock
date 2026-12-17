@@ -218,7 +218,15 @@ func (p *Proxy) newHTTPEgressFrom(ctx context.Context, cfg *config.Config, sc *s
 				// Defer interrupting the mismatched best-effort run until this
 				// request actually forwards upstream so scanner-blocked requests
 				// do not mark a healthy run as lost.
-				return &httpEgressTracker{transport: tr, mismatchRun: run}
+				return &httpEgressTracker{
+					transport:   tr,
+					mismatchRun: run,
+					reverseEgressTracker: reverseEgressTracker{
+						ctx:      ctx,
+						sc:       sc,
+						upstream: u,
+					},
+				}
 			}
 			return &httpEgressTracker{failed: true, policyStale: stale, transport: tr, reverseEgressTracker: reverseEgressTracker{ctx: ctx, required: true, sc: sc, upstream: u}}
 		}
@@ -290,7 +298,7 @@ func (t *httpEgressTracker) checkURL(status metrics.EgressResult) {
 	if t == nil {
 		return
 	}
-	if t.ctx.Err() != nil {
+	if t.ctx != nil && t.ctx.Err() != nil {
 		t.recordIncompleteInspection()
 		return
 	}
@@ -304,7 +312,7 @@ func (t *httpEgressTracker) check(status metrics.EgressResult) {
 	if t == nil {
 		return
 	}
-	if t.ctx.Err() != nil {
+	if t.ctx != nil && t.ctx.Err() != nil {
 		t.recordIncompleteInspection()
 		return
 	}
@@ -439,7 +447,7 @@ func hasActionsResultsGrant(allows []scanner.CredentialAudienceAllow) bool {
 
 func representativeDLPClassAndRule(matches []scanner.TextDLPMatch) (ev.PatternClass, string) {
 	for _, m := range matches {
-		if !(scanner.DLPMatch{PatternName: m.PatternName}).IsInspectionLimit() && config.IsCoreDLPPatternName(m.PatternName) {
+		if !m.IsInspectionLimit() && !m.Warn && scanner.IsCoreCriticalMatch(m) && strings.TrimSpace(m.PatternName) != "" {
 			return ev.PatternCoreFloor, m.PatternName
 		}
 	}
@@ -553,7 +561,7 @@ func (t *httpEgressTracker) session(admission ceeAdmission, partitionReason stri
 		return
 	}
 	r := admission.Result
-	if t.ctx.Err() != nil || partitionReason == ceeJSONPartitionReasonIncomplete {
+	if t.ctx != nil && t.ctx.Err() != nil || partitionReason == ceeJSONPartitionReasonIncomplete {
 		t.incomplete()
 	}
 	if (scanner.DLPMatch{PatternName: r.BlockKind}).IsInspectionLimit() {

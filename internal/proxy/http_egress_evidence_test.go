@@ -1815,28 +1815,74 @@ func TestHTTPProxyEgressEvidenceReviewRegressions(t *testing.T) {
 		scB := scanner.MustNew(cfgB)
 		u := &url.URL{Scheme: schemeHTTPS, Host: httpTestHost, Path: "/"}
 
-		// Scanner-blocked best-effort request with stale policy never forwards, so
-		// the live best-effort run must remain uninterrupted.
-		runBlocked, _ := attachHTTPTestRun(t, p, cfgB, scB, 10, false)
-		trBlocked := p.newHTTPEgress(t.Context(), cfgA, scA, u, egressevidence.TransportForward)
-		if trBlocked == nil {
-			t.Fatal("expected deferred-mismatch tracker")
+		// Scanner-blocked best-effort /fetch with stale policy hits checkURL
+		// without panicking, never forwards, and leaves the live run healthy.
+		withHostOverride := func(c *config.Config) {
+			c.DNS.HostOverrides = map[string][]string{httpTestHost: {"127.0.0.1"}}
 		}
-		trBlocked.close()
+		pFetchBlocked, fetchCfgA, _ := httpEvidenceProxyWith(t, config.ActionBlock, false, withHostOverride)
+		fetchCfgB := fetchCfgA.Clone()
+		fetchCfgB.DLP.Patterns = append(fetchCfgB.DLP.Patterns, config.DLPPattern{Name: "OtherMarker", Regex: "OTHER_MARKER_VALUE", Severity: config.SeverityMedium})
+		fetchSCB := scanner.MustNew(fetchCfgB)
+		var blockedHits atomic.Int32
+		pFetchBlocked.client.Transport = roundTripperFunc(func(r *http.Request) (*http.Response, error) {
+			blockedHits.Add(1)
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{"Content-Type": []string{"text/plain"}},
+				Body:       io.NopCloser(strings.NewReader("ok")),
+				Request:    r,
+			}, nil
+		})
+		runBlocked, _ := attachHTTPTestRun(t, pFetchBlocked, fetchCfgB, fetchSCB, 10, false)
+		wBlocked := httptest.NewRecorder()
+		reqBlocked := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/fetch?url="+url.QueryEscape("https://"+httpTestHost+"/leak?token="+"AKIA"+"IOSFODNN7EXAMPLE"), nil)
+		pFetchBlocked.handleFetch(wBlocked, reqBlocked)
+		if wBlocked.Code != http.StatusForbidden || blockedHits.Load() != 0 {
+			t.Fatalf("blocked mismatched /fetch = (code=%d hits=%d), want 403 and 0 hits", wBlocked.Code, blockedHits.Load())
+		}
 		if runBlocked.Interrupted() {
-			t.Fatal("blocked mismatched best-effort request interrupted live run")
+			t.Fatal("blocked mismatched best-effort /fetch interrupted live run")
 		}
 
-		// Forwarded best-effort request with stale policy must interrupt the live run.
-		runFwd, _ := attachHTTPTestRun(t, p, cfgB, scB, 10, false)
-		trFwd := p.newHTTPEgress(t.Context(), cfgA, scA, u, egressevidence.TransportForward)
-		if trFwd == nil {
-			t.Fatal("expected deferred-mismatch tracker")
+		// Forwarded best-effort /fetch with stale policy hits checkURL and
+		// httpEgressTransport.RoundTrip without panicking and interrupts the live run.
+		pFetchFwd, fwdCfgA, _ := httpEvidenceProxyWith(t, config.ActionBlock, false, withHostOverride)
+		fwdCfgB := fwdCfgA.Clone()
+		fwdCfgB.DLP.Patterns = append(fwdCfgB.DLP.Patterns, config.DLPPattern{Name: "OtherMarker", Regex: "OTHER_MARKER_VALUE", Severity: config.SeverityMedium})
+		fwdSCB := scanner.MustNew(fwdCfgB)
+		var fwdHits atomic.Int32
+		pFetchFwd.client.Transport = roundTripperFunc(func(r *http.Request) (*http.Response, error) {
+			fwdHits.Add(1)
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{"Content-Type": []string{"text/plain"}},
+				Body:       io.NopCloser(strings.NewReader("ok")),
+				Request:    r,
+			}, nil
+		})
+		runFwd, _ := attachHTTPTestRun(t, pFetchFwd, fwdCfgB, fwdSCB, 10, false)
+		wFwd := httptest.NewRecorder()
+		reqFwd := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/fetch?url="+url.QueryEscape("https://"+httpTestHost+"/clean"), nil)
+		pFetchFwd.handleFetch(wFwd, reqFwd)
+		if wFwd.Code != http.StatusOK || fwdHits.Load() != 1 {
+			t.Fatalf("forwarded mismatched /fetch = (code=%d hits=%d), want 200 and 1 hit", wFwd.Code, fwdHits.Load())
 		}
-		trFwd.finishForwarded(t.Context(), true)
-		trFwd.close()
 		if !runFwd.Interrupted() {
-			t.Fatal("forwarded mismatched best-effort request did not interrupt live run")
+			t.Fatal("forwarded mismatched best-effort /fetch did not interrupt live run via RoundTrip")
+		}
+
+		// Direct CONNECT finishForwarded path also interrupts mismatched live run.
+		runConnect, _ := attachHTTPTestRun(t, p, cfgB, scB, 10, false)
+		trConnect := p.newHTTPEgress(t.Context(), cfgA, scA, u, egressevidence.TransportConnect)
+		if trConnect == nil {
+			t.Fatal("expected deferred-mismatch CONNECT tracker")
+		}
+		trConnect.checkURL(metrics.EgressClean)
+		trConnect.finishForwarded(t.Context(), true)
+		trConnect.close()
+		if !runConnect.Interrupted() {
+			t.Fatal("forwarded mismatched best-effort CONNECT did not interrupt live run")
 		}
 
 		// Required request hitting capacity where rotation yields a best-effort
@@ -1979,6 +2025,44 @@ func TestHTTPProxyEgressEvidenceReviewRegressions(t *testing.T) {
 		}
 		if ds[0].PatternClass != egressevidence.PatternCoreFloor || ds[0].RuleID != egressRuleID(coreName) {
 			t.Fatalf("paired (class=%s, rule=%s), want (core_floor, %s)", ds[0].PatternClass, ds[0].RuleID, egressRuleID(coreName))
+		}
+
+		// A2A DLPFindings: configured match followed by core match pairs core_floor with core rule.
+		runA2A, dirA2A := attachHTTPTestRun(t, p, cfg, sc, 10, false)
+		trA2A := p.newHTTPEgress(t.Context(), cfg, sc, u, egressevidence.TransportForward)
+		trA2A.a2a(httpA2ABody, mcp.A2AScanResult{
+			Clean:  false,
+			Action: config.ActionWarn,
+			DLPFindings: []scanner.TextDLPMatch{
+				{PatternName: "BenignMarker"},
+				{PatternName: coreName},
+			},
+		}, cfg)
+		trA2A.finishForwarded(t.Context(), true)
+		trA2A.close()
+		dsA2A := httpDecisions(t, runA2A, dirA2A, 1)
+		if dsA2A[0].PatternClass != egressevidence.PatternCoreFloor || dsA2A[0].RuleID != egressRuleID(coreName) {
+			t.Fatalf("a2a dlp paired (class=%s, rule=%s), want (core_floor, %s)", dsA2A[0].PatternClass, dsA2A[0].RuleID, egressRuleID(coreName))
+		}
+
+		// A2A URLFindings: configured DLPFinding plus core-critical URLFinding pairs core_floor with core URL scanner.
+		runA2AURL, dirA2AURL := attachHTTPTestRun(t, p, cfg, sc, 10, false)
+		trA2AURL := p.newHTTPEgress(t.Context(), cfg, sc, u, egressevidence.TransportForward)
+		trA2AURL.a2a(httpA2ABody, mcp.A2AScanResult{
+			Clean:  false,
+			Action: config.ActionWarn,
+			DLPFindings: []scanner.TextDLPMatch{
+				{PatternName: "BenignMarker"},
+			},
+			URLFindings: []scanner.Result{
+				{Allowed: false, Scanner: scanner.ScannerCoreDLP},
+			},
+		}, cfg)
+		trA2AURL.finishForwarded(t.Context(), true)
+		trA2AURL.close()
+		dsA2AURL := httpDecisions(t, runA2AURL, dirA2AURL, 1)
+		if dsA2AURL[0].PatternClass != egressevidence.PatternCoreFloor || dsA2AURL[0].RuleID != egressRuleID(scanner.ScannerCoreDLP) {
+			t.Fatalf("a2a url paired (class=%s, rule=%s), want (core_floor, %s)", dsA2AURL[0].PatternClass, dsA2AURL[0].RuleID, egressRuleID(scanner.ScannerCoreDLP))
 		}
 	})
 }
