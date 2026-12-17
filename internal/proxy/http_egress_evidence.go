@@ -6,6 +6,7 @@ package proxy
 import (
 	"context"
 	"net/http"
+	"net/http/httptrace"
 	"net/url"
 	"strings"
 	"sync/atomic"
@@ -19,6 +20,7 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/mcp"
 	"github.com/luckyPipewrench/pipelock/internal/metrics"
 	"github.com/luckyPipewrench/pipelock/internal/receiptcontent"
+	"github.com/luckyPipewrench/pipelock/internal/redact"
 	"github.com/luckyPipewrench/pipelock/internal/scanner"
 )
 
@@ -209,7 +211,8 @@ func (p *Proxy) newHTTPEgressFrom(ctx context.Context, cfg *config.Config, sc *s
 			continue
 		}
 		if !ok || !run.MatchesPolicy(hash, cfgRequired) || effectiveRequired != cfgRequired {
-			stale := liveCfg != nil && liveCfg.CanonicalPolicyHash() != hash
+			curCfg := p.CurrentConfig()
+			stale := curCfg != nil && curCfg.CanonicalPolicyHash() != hash
 			release()
 			if !effectiveRequired {
 				if run == nil {
@@ -329,7 +332,7 @@ func (t *httpEgressTracker) finishForwarded(ctx context.Context, wrote bool) {
 	if t == nil {
 		return
 	}
-	if t.mismatchRun != nil {
+	if wrote && t.mismatchRun != nil {
 		t.mismatchRun.Interrupt()
 	}
 	if t.unverified || t.unverifiedURL {
@@ -495,6 +498,21 @@ func (t *httpEgressTracker) matches(site httpEgressSite, matches []scanner.TextD
 	}
 }
 
+func redactionRuleName(report *redact.Report) string {
+	if report != nil {
+		var best redact.Class
+		for cls, n := range report.ByClass {
+			if n > 0 && (best == "" || cls < best) {
+				best = cls
+			}
+		}
+		if best != "" {
+			return "redaction." + string(best)
+		}
+	}
+	return "redaction"
+}
+
 func (t *httpEgressTracker) body(r BodyScanResult, blocked bool) {
 	if t == nil {
 		return
@@ -502,14 +520,17 @@ func (t *httpEgressTracker) body(r BodyScanResult, blocked bool) {
 	if r.ScanError != "" || r.FileInspectionIncomplete != "" || r.FileInspectionBlock || r.UnscannedEncoding || r.RedactionBlockReason != "" || r.CredentialAudienceReceiptErr != nil {
 		t.incomplete()
 	}
-	class, rule := representativeDLPClassAndRule(r.DLPMatches)
 	form := ev.ByteFormOriginal
 	if !blocked && (redactionRewriteCount(r.RedactionReport) > 0 || r.RedactedDLPOnly) {
 		form = ev.ByteFormTransformed
-		t.record(httpBodyTransformed, class, rule, ev.FindingRedact, form, ev.Authorization{Kind: ev.AuthorizationNone})
 		if r.RedactedDLPOnly {
+			class, rule := representativeDLPClassAndRule(r.DLPMatches)
+			t.record(httpBodyTransformed, class, rule, ev.FindingRedact, form, ev.Authorization{Kind: ev.AuthorizationNone})
 			return
 		}
+		// Residual r.DLPMatches survived redaction; attribute the rewrite to
+		// the redaction report instead of a surviving match.
+		t.record(httpBodyTransformed, ev.PatternConfigured, redactionRuleName(r.RedactionReport), ev.FindingRedact, form, ev.Authorization{Kind: ev.AuthorizationNone})
 	}
 	site := httpBodyOriginal
 	for _, m := range r.DLPMatches {
@@ -592,17 +613,26 @@ type httpEgressTransport struct {
 }
 
 func (e httpEgressTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+	var mismatchCrossed atomic.Bool
 	if e.tracker != nil {
-		if e.tracker.mismatchRun != nil {
-			e.tracker.mismatchRun.Interrupt()
-		}
 		if e.tracker.unverified || e.tracker.unverifiedURL {
 			e.tracker.recordIncompleteInspection()
+		}
+		if e.tracker.mismatchRun != nil {
+			r = r.WithContext(httptrace.WithClientTrace(r.Context(), &httptrace.ClientTrace{
+				GotConn:      func(httptrace.GotConnInfo) { mismatchCrossed.Store(true) },
+				WroteHeaders: func() { mismatchCrossed.Store(true) },
+				WroteRequest: func(httptrace.WroteRequestInfo) { mismatchCrossed.Store(true) },
+			}))
 		}
 	}
 	req, finish := e.tracker.trackForward(r)
 	defer finish()
-	return e.base.RoundTrip(req)
+	resp, err := e.base.RoundTrip(req)
+	if e.tracker != nil && e.tracker.mismatchRun != nil && (err == nil || mismatchCrossed.Load()) {
+		e.tracker.mismatchRun.Interrupt()
+	}
+	return resp, err
 }
 
 func (t *httpEgressTracker) do(client *http.Client, r *http.Request) (*http.Response, error) {

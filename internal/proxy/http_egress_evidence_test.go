@@ -35,6 +35,7 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/recorder"
 	"github.com/luckyPipewrench/pipelock/internal/redact"
 	"github.com/luckyPipewrench/pipelock/internal/scanner"
+	"github.com/luckyPipewrench/pipelock/internal/testwait"
 )
 
 var httpTestRunPubKeys sync.Map
@@ -1593,6 +1594,7 @@ func TestHTTPProxyEgressEvidenceReliefRescanSupersedesUnverified(t *testing.T) {
 		ce.p.tlsTransport = ce.rt.(*http.Transport)
 		ce.p.dialer = issuedRedirectTestDialer{address: preflight.Listener.Addr().String()}
 		crun, _ := attachHTTPTestRun(t, ce.p, ce.cfg, ce.sc, 10, false)
+		crunInner, _ := attachHTTPTestRun(t, &Proxy{}, ce.cfg, ce.sc, 10, false)
 		csrv := httptest.NewServer(ce.p.buildHandler(http.NewServeMux()))
 		defer csrv.Close()
 		ctrlConnect, ctrlInner := func(raw string) (int, int) {
@@ -1623,6 +1625,10 @@ func TestHTTPProxyEgressEvidenceReliefRescanSupersedesUnverified(t *testing.T) {
 				_ = resp.Body.Close()
 				return resp.StatusCode, 0
 			}
+			// Verify CONNECT interrupted its own run independently before swapping
+			// a fresh run for the intercepted inner request.
+			testwait.For(t, 5*time.Second, crun.Interrupted, "unrelieved CONNECT did not interrupt its egress run")
+			ce.p.httpEgressRun.Store(crunInner)
 			tunnel := tls.Client(readerConn{Reader: reader, Conn: conn}, &tls.Config{RootCAs: ce.pool, ServerName: target.Hostname(), MinVersion: tls.VersionTLS12})
 			if err := tunnel.HandshakeContext(ctx); err != nil {
 				t.Fatal(err)
@@ -1648,8 +1654,8 @@ func TestHTTPProxyEgressEvidenceReliefRescanSupersedesUnverified(t *testing.T) {
 		if ctrlConnect != http.StatusOK || ctrlInner != http.StatusOK {
 			t.Fatalf("control audit CONNECT/GET = %d/%d, want 200/200", ctrlConnect, ctrlInner)
 		}
-		if !crun.Interrupted() {
-			t.Fatal("unrelieved CONNECT/intercept entropy URL did not interrupt egress run")
+		if !crunInner.Interrupted() {
+			t.Fatal("unrelieved intercepted GET entropy URL did not interrupt its egress run")
 		}
 	})
 }
@@ -1806,6 +1812,24 @@ func TestHTTPProxyEgressEvidenceReviewRegressions(t *testing.T) {
 		if recSame.Header().Get("Connection") != "" || strings.Contains(recSame.Body.String(), "reconnect required") {
 			t.Fatalf("matching-policy refusal unexpectedly marked stale: conn=%q body=%q", recSame.Header().Get("Connection"), recSame.Body.String())
 		}
+
+		// Reload racing between initial CurrentConfig read and loadRun must still
+		// classify the refusal as stale by re-reading CurrentConfig.
+		pRace, raceCfgA, raceSCA := httpEvidenceProxy(t, config.ActionWarn, true)
+		raceCfgB := raceCfgA.Clone()
+		raceCfgB.DLP.Patterns = append(raceCfgB.DLP.Patterns, config.DLPPattern{Name: "RaceMarker", Regex: "RACE_MARKER_VALUE", Severity: config.SeverityMedium})
+		raceRunB, _ := attachHTTPTestRun(t, &Proxy{}, raceCfgB, scanner.MustNew(raceCfgB), 10, false)
+		trRace := pRace.newHTTPEgressFrom(t.Context(), raceCfgA, raceSCA, u, egressevidence.TransportIntercept, func() *egresswriter.Run {
+			pRace.cfgPtr.Store(raceCfgB)
+			return raceRunB
+		})
+		if trRace == nil || !trRace.failed || !trRace.policyStale {
+			t.Fatalf("expected stale tracker after concurrent reload, got %+v", trRace)
+		}
+		recRace := httptest.NewRecorder()
+		if !trRace.refuse(recRace, "req-race") || recRace.Header().Get("Connection") != "close" {
+			t.Fatalf("race stale refusal = (conn=%q body=%q)", recRace.Header().Get("Connection"), recRace.Body.String())
+		}
 	})
 
 	t.Run("mismatched_best_effort_run_interrupted_only_on_forward_and_not_by_refused_required_rotation", func(t *testing.T) {
@@ -1872,7 +1896,36 @@ func TestHTTPProxyEgressEvidenceReviewRegressions(t *testing.T) {
 			t.Fatal("forwarded mismatched best-effort /fetch did not interrupt live run via RoundTrip")
 		}
 
-		// Direct CONNECT finishForwarded path also interrupts mismatched live run.
+		// Pre-write transport failure (no connection/bytes crossed boundary) must
+		// NOT interrupt the mismatched best-effort run.
+		pFetchDialErr, dialErrCfgA, _ := httpEvidenceProxyWith(t, config.ActionBlock, false, withHostOverride)
+		dialErrCfgB := dialErrCfgA.Clone()
+		dialErrCfgB.DLP.Patterns = append(dialErrCfgB.DLP.Patterns, config.DLPPattern{Name: "OtherMarker", Regex: "OTHER_MARKER_VALUE", Severity: config.SeverityMedium})
+		dialErrSCB := scanner.MustNew(dialErrCfgB)
+		pFetchDialErr.client.Transport = roundTripperFunc(func(*http.Request) (*http.Response, error) {
+			return nil, errors.New("dial tcp: connection refused")
+		})
+		runDialErr, _ := attachHTTPTestRun(t, pFetchDialErr, dialErrCfgB, dialErrSCB, 10, false)
+		wDialErr := httptest.NewRecorder()
+		reqDialErr := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/fetch?url="+url.QueryEscape("https://"+httpTestHost+"/clean"), nil)
+		pFetchDialErr.handleFetch(wDialErr, reqDialErr)
+		if wDialErr.Code == http.StatusOK {
+			t.Fatalf("expected non-200 on pre-write dial error, got %d", wDialErr.Code)
+		}
+		if runDialErr.Interrupted() {
+			t.Fatal("pre-write transport failure interrupted mismatched best-effort run")
+		}
+
+		// Direct CONNECT finishForwarded path interrupts only when wrote=true.
+		runConnectUnwritten, _ := attachHTTPTestRun(t, p, cfgB, scB, 10, false)
+		trConnectUnwritten := p.newHTTPEgress(t.Context(), cfgA, scA, u, egressevidence.TransportConnect)
+		trConnectUnwritten.checkURL(metrics.EgressClean)
+		trConnectUnwritten.finishForwarded(t.Context(), false)
+		trConnectUnwritten.close()
+		if runConnectUnwritten.Interrupted() {
+			t.Fatal("unwritten CONNECT finishForwarded interrupted mismatched live run")
+		}
+
 		runConnect, _ := attachHTTPTestRun(t, p, cfgB, scB, 10, false)
 		trConnect := p.newHTTPEgress(t.Context(), cfgA, scA, u, egressevidence.TransportConnect)
 		if trConnect == nil {
@@ -2079,6 +2132,47 @@ func TestHTTPProxyEgressEvidenceReviewRegressions(t *testing.T) {
 		dsWarnCore := httpDecisions(t, runWarnCore, dirWarnCore, 1)
 		if dsWarnCore[0].PatternClass != egressevidence.PatternConfigured || dsWarnCore[0].RuleID != egressRuleID("BenignMarker") {
 			t.Fatalf("warn-only core match paired (class=%s, rule=%s), want (configured, %s)", dsWarnCore[0].PatternClass, dsWarnCore[0].RuleID, egressRuleID("BenignMarker"))
+		}
+	})
+
+	t.Run("redaction_credits_redaction_report_not_surviving_dlp_match", func(t *testing.T) {
+		p, cfg, sc := httpEvidenceProxy(t, config.ActionWarn, true)
+		cfg = cfg.Clone()
+		cfg.Redaction.Enabled = true
+		run, dir := attachHTTPTestRun(t, p, cfg, sc, 10, false)
+		u := &url.URL{Scheme: schemeHTTPS, Host: httpTestHost, Path: "/upload"}
+		tr := p.newHTTPEgress(t.Context(), cfg, sc, u, egressevidence.TransportForward)
+		tr.body(BodyScanResult{
+			DLPMatches: []scanner.TextDLPMatch{{PatternName: "BenignMarker"}},
+			RedactionReport: &redact.Report{
+				Applied:         true,
+				TotalRedactions: 1,
+				ByClass:         map[redact.Class]int{redact.ClassIPv4: 1},
+			},
+		}, false)
+		tr.finishForwarded(t.Context(), true)
+		tr.close()
+		ds := httpDecisions(t, run, dir, 2)
+		if ds[0].FindingDisposition != egressevidence.FindingRedact || ds[0].RuleID != egressRuleID("redaction.ipv4") {
+			t.Fatalf("redact decision = (disp=%s rule=%s), want (redact, %s)", ds[0].FindingDisposition, ds[0].RuleID, egressRuleID("redaction.ipv4"))
+		}
+		if ds[1].FindingDisposition != egressevidence.FindingObserve || ds[1].RuleID != egressRuleID("BenignMarker") {
+			t.Fatalf("residual observe decision = (disp=%s rule=%s), want (observe, %s)", ds[1].FindingDisposition, ds[1].RuleID, egressRuleID("BenignMarker"))
+		}
+
+		// RedactedDLPOnly preserves the single FindingRedact decision with its DLP rule.
+		runOnly, dirOnly := attachHTTPTestRun(t, p, cfg, sc, 10, false)
+		trOnly := p.newHTTPEgress(t.Context(), cfg, sc, u, egressevidence.TransportForward)
+		trOnly.body(BodyScanResult{
+			DLPMatches:      []scanner.TextDLPMatch{{PatternName: "BenignMarker"}},
+			RedactedDLPOnly: true,
+			RedactionReport: &redact.Report{Applied: true, TotalRedactions: 1},
+		}, false)
+		trOnly.finishForwarded(t.Context(), true)
+		trOnly.close()
+		dsOnly := httpDecisions(t, runOnly, dirOnly, 1)
+		if dsOnly[0].FindingDisposition != egressevidence.FindingRedact || dsOnly[0].RuleID != egressRuleID("BenignMarker") {
+			t.Fatalf("redacted-only decision = (disp=%s rule=%s), want (redact, %s)", dsOnly[0].FindingDisposition, dsOnly[0].RuleID, egressRuleID("BenignMarker"))
 		}
 	})
 }
