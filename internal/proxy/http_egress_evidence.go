@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptrace"
 	"net/url"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -153,6 +154,7 @@ func AuthorizeHTTPProxyEgressDecision(reg *ev.Registry, cfg *config.Config, sc *
 		persistence = ev.PersistenceRequired
 	}
 	redact := reverseRedactionAllowed(cfg)
+	permitViews := httpAudiencePermitViews(cfg)
 	return func(d ev.Decision) bool {
 		if err != nil || d.ValidateAt(reg) != nil || d.ValidateAt(wired) != nil || d.DestinationKind != ev.DestinationNetwork || d.PersistencePolicy != persistence {
 			return false
@@ -202,25 +204,60 @@ func AuthorizeHTTPProxyEgressDecision(reg *ev.Registry, cfg *config.Config, sc *
 				return issuerCookieEnabled(cfg) && d.Authorization.Origin == ev.PolicyOriginBuiltin && d.Authorization.Ref == issuerCookieRef
 			}
 			u.Scheme = schemeHTTPS
-			// This helper copies the core and configured patterns into fresh storage.
-			builtin, operator, authOnly, urlOnly, headerOnly := reverseAudiencePermitSets(cfg, u)
-			ref := d.Authorization.Ref
-			if _, ok := authOnly[ref]; ok && d.Location != ev.LocationHeader {
-				return false
-			}
-			switch d.Authorization.Origin {
-			case ev.PolicyOriginOperator:
-				_, ok := operator[ref]
-				return ok
-			case ev.PolicyOriginBuiltin:
-				_, ordinary := builtin[ref]
-				_, qualifiedURL := urlOnly[ref]
-				_, qualifiedHeader := headerOnly[ref]
-				return ordinary || qualifiedURL && d.Location == ev.LocationURL || qualifiedHeader && d.Location == ev.LocationHeader
+			for _, view := range permitViews {
+				if httpAudiencePermitted(view, u, d) {
+					return true
+				}
 			}
 		}
 		return false
 	}
+}
+
+// httpAudiencePermitViews lists the pattern sets whose audience permits the
+// shared HTTP run may sign: the server policy, then each named profile's own
+// patterns. Profile requests are scanned with the profile's patterns but
+// recorded in the server-policy run, so a permit is eligible when any
+// configured policy declares it for the destination.
+func httpAudiencePermitViews(cfg *config.Config) []*config.Config {
+	views := []*config.Config{cfg}
+	names := make([]string, 0, len(cfg.Agents))
+	for name := range cfg.Agents {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	for _, name := range names {
+		profile := cfg.Agents[name]
+		if profile.DLP == nil || len(profile.DLP.Patterns) == 0 {
+			continue
+		}
+		views = append(views, &config.Config{DLP: config.DLP{
+			Patterns:              config.CloneDLPPatterns(profile.DLP.Patterns),
+			GitHubEnterpriseHosts: cfg.DLP.GitHubEnterpriseHosts,
+			GitLabHosts:           cfg.DLP.GitLabHosts,
+		}})
+	}
+	return views
+}
+
+func httpAudiencePermitted(view *config.Config, u *url.URL, d ev.Decision) bool {
+	// This helper copies the core and configured patterns into fresh storage.
+	builtin, operator, authOnly, urlOnly, headerOnly := reverseAudiencePermitSets(view, u)
+	ref := d.Authorization.Ref
+	if _, ok := authOnly[ref]; ok && d.Location != ev.LocationHeader {
+		return false
+	}
+	switch d.Authorization.Origin {
+	case ev.PolicyOriginOperator:
+		_, ok := operator[ref]
+		return ok
+	case ev.PolicyOriginBuiltin:
+		_, ordinary := builtin[ref]
+		_, qualifiedURL := urlOnly[ref]
+		_, qualifiedHeader := headerOnly[ref]
+		return ordinary || qualifiedURL && d.Location == ev.LocationURL || qualifiedHeader && d.Location == ev.LocationHeader
+	}
+	return false
 }
 
 // SetHTTPEgressEvidenceRun attaches the live writer pointer before serving.

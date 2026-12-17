@@ -1211,3 +1211,38 @@ func assertWSEvidenceDeliveredExact(t *testing.T, snapshot func() []string, done
 		t.Fatalf("upstream backend delivered %v, want %v", got, want)
 	}
 }
+
+// Named-profile frames share the server-policy run, so a permit for a
+// profile-only audience pattern must be signable; an undeclared one isn't.
+func TestAuthorizeWebSocketEgressDecisionProfileAudiencePermit(t *testing.T) {
+	pat := audienceReceiptTestPattern("api.vendor.example")
+	pat.Name = "ProfileOnlyAudience"
+	newAccept := func(withProfile bool) func(egressevidence.Decision) bool {
+		cfg := config.Defaults()
+		if withProfile {
+			cfg.Agents = map[string]config.AgentProfile{"client": {DLP: &config.AgentDLP{Patterns: []config.DLPPattern{pat}}}}
+		}
+		sc := scanner.MustNew(cfg)
+		t.Cleanup(sc.Close)
+		reg, err := WebSocketEgressRegistry()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return AuthorizeWebSocketEgressDecision(reg, cfg, sc)
+	}
+	reg, err := WebSocketEgressRegistry()
+	if err != nil {
+		t.Fatal(err)
+	}
+	site, _ := reg.Lookup(SiteWSHeader)
+	d := wsTestIntent(site)
+	d.Authorization = egressevidence.Authorization{Kind: egressevidence.AuthorizationPermit, Origin: egressevidence.PolicyOriginOperator, Ref: egressRuleID("audience." + pat.Name)}
+	d.FindingDisposition = egressevidence.FindingAuthorize
+	d.PlannedByteForm = egressevidence.ByteFormOriginal
+	if !newAccept(true)(d) {
+		t.Fatal("profile-declared audience permit refused")
+	}
+	if newAccept(false)(d) {
+		t.Fatal("audience permit accepted with no configured pattern declaring it")
+	}
+}

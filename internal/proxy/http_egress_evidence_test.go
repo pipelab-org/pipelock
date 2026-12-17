@@ -2225,3 +2225,42 @@ func TestHTTPProxyEgressProfileTunnelStaleServerPolicy(t *testing.T) {
 		t.Fatal("stale tunnel must be refused without interrupting the current run")
 	}
 }
+
+// A named profile scans with its own patterns while its records land in the
+// server-policy run, so a permit for a profile-only audience pattern must be
+// signable. A permit no configured policy declares stays refused.
+func TestAuthorizeHTTPProxyEgressDecisionProfileAudiencePermit(t *testing.T) {
+	pat := audienceReceiptTestPattern(httpTestHost)
+	pat.Name = "ProfileOnlyAudience"
+	newAccept := func(withProfile bool) func(egressevidence.Decision) bool {
+		cfg := config.Defaults()
+		cfg.DLP.ScanEnv = false
+		cfg.RequestBodyScanning.Enabled = true
+		cfg.RequestBodyScanning.ScanHeaders = true
+		if withProfile {
+			cfg.Agents = map[string]config.AgentProfile{"client": {DLP: &config.AgentDLP{Patterns: []config.DLPPattern{pat}}}}
+		}
+		sc := scanner.MustNew(cfg)
+		t.Cleanup(sc.Close)
+		reg, err := HTTPProxyEgressRegistry()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return AuthorizeHTTPProxyEgressDecision(reg, cfg, sc)
+	}
+	site := httpHeaders.site(egressevidence.TransportForward)
+	d := httpTestDecision(site)
+	d.FindingDisposition = egressevidence.FindingAuthorize
+	d.PlannedByteForm = egressevidence.ByteFormOriginal
+	d.Authorization = egressevidence.Authorization{Kind: egressevidence.AuthorizationPermit, Origin: egressevidence.PolicyOriginOperator, Ref: egressRuleID("audience." + pat.Name)}
+	if !newAccept(true)(d) {
+		t.Fatal("profile-declared audience permit refused")
+	}
+	if newAccept(false)(d) {
+		t.Fatal("audience permit accepted with no configured pattern declaring it")
+	}
+	d.Authorization.Origin = egressevidence.PolicyOriginBuiltin
+	if newAccept(true)(d) {
+		t.Fatal("profile operator permit accepted with builtin provenance")
+	}
+}

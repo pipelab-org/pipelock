@@ -99,17 +99,23 @@ func AuthorizeWebSocketEgressDecision(reg *egressevidence.Registry, cfg *config.
 		builtin, operator []string
 		authOnly          bool
 	}
-	permits := make(map[string]audience)
-	patterns := make([]config.DLPPattern, 0, len(config.CoreDLPPatterns())+len(cfg.DLP.Patterns))
-	patterns = append(patterns, config.CoreDLPPatterns()...)
-	patterns = append(patterns, cfg.DLP.Patterns...)
-	for _, pat := range patterns {
-		ref := egressRuleID("audience." + pat.Name)
-		permits[ref] = audience{
-			builtin:  config.BuiltInCredentialAudienceHosts(pat.Name),
-			operator: config.AppendDeclaredCredentialAudienceHosts(pat.Name, pat.CredentialAudienceHosts, cfg.DLP.GitHubEnterpriseHosts, cfg.DLP.GitLabHosts),
-			authOnly: pat.CredentialAudienceAuthorizationOnly,
+	// Named-profile frames are recorded in the server-policy run but scanned
+	// with the profile's patterns, so each configured policy is its own view.
+	var permitViews []map[string]audience
+	for _, view := range httpAudiencePermitViews(cfg) {
+		permits := make(map[string]audience)
+		patterns := make([]config.DLPPattern, 0, len(config.CoreDLPPatterns())+len(view.DLP.Patterns))
+		patterns = append(patterns, config.CoreDLPPatterns()...)
+		patterns = append(patterns, view.DLP.Patterns...)
+		for _, pat := range patterns {
+			ref := egressRuleID("audience." + pat.Name)
+			permits[ref] = audience{
+				builtin:  config.BuiltInCredentialAudienceHosts(pat.Name),
+				operator: config.AppendDeclaredCredentialAudienceHosts(pat.Name, pat.CredentialAudienceHosts, view.DLP.GitHubEnterpriseHosts, view.DLP.GitLabHosts),
+				authOnly: pat.CredentialAudienceAuthorizationOnly,
+			}
 		}
+		permitViews = append(permitViews, permits)
 	}
 	return func(d egressevidence.Decision) bool {
 		if d.ValidateAt(reg) != nil || d.Transport != egressevidence.TransportWebSocket || d.DestinationKind != egressevidence.DestinationNetwork || d.PersistencePolicy != policy {
@@ -142,14 +148,22 @@ func AuthorizeWebSocketEgressDecision(reg *egressevidence.Registry, cfg *config.
 			if d.DestinationRedaction != nil || d.Authorization.Kind != egressevidence.AuthorizationPermit || d.PlannedByteForm != egressevidence.ByteFormOriginal {
 				return false
 			}
-			permit, ok := permits[d.Authorization.Ref]
-			if !ok || permit.authOnly && d.SiteID != SiteWSHeader {
-				return false
+			for _, permits := range permitViews {
+				permit, ok := permits[d.Authorization.Ref]
+				if !ok || permit.authOnly && d.SiteID != SiteWSHeader {
+					continue
+				}
+				if destination.MatchesDomainList(d.DestinationRef, permit.builtin) {
+					if d.Authorization.Origin == egressevidence.PolicyOriginBuiltin {
+						return true
+					}
+					continue
+				}
+				if d.Authorization.Origin == egressevidence.PolicyOriginOperator && destination.MatchesDomainList(d.DestinationRef, permit.operator) {
+					return true
+				}
 			}
-			if destination.MatchesDomainList(d.DestinationRef, permit.builtin) {
-				return d.Authorization.Origin == egressevidence.PolicyOriginBuiltin
-			}
-			return d.Authorization.Origin == egressevidence.PolicyOriginOperator && destination.MatchesDomainList(d.DestinationRef, permit.operator)
+			return false
 		default:
 			return false
 		}
