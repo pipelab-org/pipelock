@@ -463,9 +463,12 @@ func RunHTTPProxy(
 			// block unrelated upstream work. OnceFunc also makes the manager's
 			// deferred cleanup safe after this early denial cleanup.
 			var finishDeniedRelease func()
+			heldEgress := fwdOpts.egress
+			fwdOpts.egress = nil
 			currentEgress = nil
 			heldOpts, releaseHeld, holdErr := fwdOpts.splitDeferredAdmission()
-			finishHeldAdmission := func() { fwdOpts.egress.close(); releaseHeld() }
+			heldOpts.egress = heldEgress
+			finishHeldAdmission := func() { heldEgress.close(); releaseHeld() }
 			if holdErr == nil && (heldOpts.nativeAdmission.NativeLease != nil || v3Hold) {
 				heldWork.Add(1)
 				release := finishHeldAdmission
@@ -515,7 +518,7 @@ func RunHTTPProxy(
 					// applies before SendMessage; the upstream may have been
 					// locked while the call was held.
 					if res.FinalDecision == config.ActionAllow {
-						gate, gateErr := fwdOpts.egress.upstreamGate(ctx, upstreamURL, http.MethodPost, fwdOpts)
+						gate, gateErr := evaluateMCPUpstreamGate(ctx, upstreamURL, heldOpts)
 						switch {
 						case gateErr != nil:
 							gateAudit = mcpListenerContractEvalDenialAudit()
@@ -536,7 +539,7 @@ func RunHTTPProxy(
 							res.Reason = deferredUpstreamContractReason
 						}
 					}
-					if res.FinalDecision == config.ActionAllow && !fwdOpts.egress.admit(ctx, true) {
+					if res.FinalDecision == config.ActionAllow && !heldEgress.admit(ctx, true) {
 						res.FinalDecision = config.ActionBlock
 						res.Reason = mcpReceiptEmissionReason
 					}
@@ -724,10 +727,10 @@ func RunHTTPProxy(
 								return
 							}
 						}
-						releaseCtx, evidenceWritten := fwdOpts.egress.httpContext(releaseCtx)
+						releaseCtx, evidenceWritten := heldEgress.httpContext(releaseCtx)
 						respReader, sendErr := httpClient.SendMessageWithOptions(releaseCtx, deferredReq.ForwardMessage, messageOpts)
 						if evidenceWritten != nil {
-							fwdOpts.egress.finish(true, evidenceWritten())
+							heldEgress.finish(true, evidenceWritten())
 						}
 						if v3Hold {
 							heldOpts.confirmV3HeldSend(releaseCtx, safeLogW, exchange, roundTripConfirmed && wrote())
@@ -906,7 +909,7 @@ func RunHTTPProxy(
 			continue
 		}
 
-		if gate, gateErr := fwdOpts.egress.upstreamGate(ctx, upstreamURL, http.MethodPost, opts); gateErr != nil {
+		if gate, gateErr := evaluateMCPUpstreamGate(ctx, upstreamURL, fwdOpts); gateErr != nil {
 			outcome := decision.Outcome
 			denialAudit = mcpListenerContractEvalDenialAudit()
 			_, _ = fmt.Fprintf(safeLogW, "pipelock: contract upstream evaluation failed: %v\n", gateErr)

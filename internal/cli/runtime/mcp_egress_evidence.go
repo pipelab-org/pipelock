@@ -101,6 +101,10 @@ func newMCPEgressEvidenceManager(cfg *config.Config, recPrivKey ed25519.PrivateK
 	if interval < egressMinHealthInterval {
 		interval = egressMinHealthInterval
 	}
+	destID := "local_process"
+	if mode != egressevidence.TransportMCPStdio {
+		destID = string(mode) + ":" + strings.TrimPrefix(reverseDestinationScopeID(raw), "rp:")
+	}
 	base := &egressEvidenceManager{
 		processID:             receiptcontent.NewGeneratedID().String(),
 		recDir:                recDir,
@@ -108,7 +112,7 @@ func newMCPEgressEvidenceManager(cfg *config.Config, recPrivKey ed25519.PrivateK
 		privKey:               append(ed25519.PrivateKey(nil), recPrivKey...),
 		pubKey:                append(ed25519.PublicKey(nil), pub...),
 		upstreamURL:           upstreamURL,
-		destinationID:         string(mode) + "." + reverseDestinationScopeID(raw),
+		destinationID:         destID,
 		fileMode:              cfg.FlightRecorder.FileMode,
 		redact:                cfg.FlightRecorder.Redact,
 		signCheckpoints:       cfg.FlightRecorder.SignCheckpoints,
@@ -189,7 +193,7 @@ func (m *mcpEgressEvidenceManager) buildGeneration(cfg *config.Config, sc *scann
 	run, err := egresswriter.NewRun(egresswriter.WriterConfig{
 		Registry:     reg,
 		Recorder:     rec,
-		Session:      egressEvidenceSession,
+		Session:      egressEvidenceSession + "-" + string(m.mode),
 		Principal:    "local",
 		Actor:        "pipelock",
 		PolicyHash:   policyHash,
@@ -292,16 +296,17 @@ func (m *mcpEgressEvidenceManager) observeGeneration(
 	}
 	scope := g.run.Scope()
 	for _, site := range g.reg.All() {
-		if !mcp.MCPEgressSiteEnabled(g.cfg, site) {
-			continue
-		}
 		seg := egressevidence.CoverageSegment{
 			SiteID: site.ID,
 			Start:  g.cursor,
 			End:    end,
 			State:  egressevidence.CoverageComplete,
 		}
-		if !healthy {
+		switch {
+		case !mcp.MCPEgressSiteEnabled(g.cfg, site):
+			seg.State = egressevidence.CoverageUnavailable
+			seg.Reason = egressevidence.CoverageReasonCollectionDisabled
+		case !healthy:
 			seg.State = egressevidence.CoverageUnavailable
 			seg.Reason = failReason
 		}

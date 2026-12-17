@@ -800,8 +800,9 @@ func scanHTTPInputDecision(msg []byte, logW io.Writer, sessionKey, auditSessionK
 			matchedPattern: &matchedPattern,
 			blockKind:      &ceeBlockKind,
 			contributors:   &ceeContributors,
+			egress:         opts.egress,
 		}
-		if reason := opts.egress.session(ceeOpts); reason != "" {
+		if reason := ceeRecordMCP(ceeOpts); reason != "" {
 			// Capture: record CEE verdict.
 			obs.ObserveCEEVerdict(context.Background(), &capture.CEERecord{
 				Subsurface:        "cee_mcp_http",
@@ -1407,8 +1408,9 @@ func scanHTTPInputDecision(msg []byte, logW io.Writer, sessionKey, auditSessionK
 			matchedPattern: &matchedPattern,
 			blockKind:      &ceeBlockKind,
 			contributors:   &ceeContributors,
+			egress:         opts.egress,
 		}
-		if reason := opts.egress.session(ceeOpts); reason != "" {
+		if reason := ceeRecordMCP(ceeOpts); reason != "" {
 			// Capture: record CEE verdict (warn-path).
 			obs.ObserveCEEVerdict(context.Background(), &capture.CEERecord{
 				Subsurface:        "cee_mcp_http",

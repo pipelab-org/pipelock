@@ -1199,8 +1199,9 @@ func ForwardScannedInput(
 				matchedPattern: &matchedPattern,
 				blockKind:      &ceeBlockKind,
 				contributors:   &ceeContributors,
+				egress:         opts.egress,
 			}
-			if reason := opts.egress.session(ceeOpts); reason != "" {
+			if reason := ceeRecordMCP(ceeOpts); reason != "" {
 				// Capture: record CEE verdict.
 				obs.ObserveCEEVerdict(context.Background(), &capture.CEERecord{
 					Subsurface:        "cee_mcp_stdio",
@@ -1747,10 +1748,12 @@ func ForwardScannedInput(
 			var v3Release deferred.Release
 			var v3HeldEvidence receipt.EmitOpts
 			heldOpts, releaseHeldAdmission, holdErr := opts.splitDeferredAdmission()
+			heldEgress := opts.egress
+			opts.egress = nil
 			currentEgress = nil
 			heldCallbacks.Add(1)
 			finishHeldAdmission := func() {
-				opts.egress.close()
+				heldEgress.close()
 				releaseHeldAdmission()
 				heldCallbacks.Done()
 			}
@@ -1790,7 +1793,7 @@ func ForwardScannedInput(
 					if res.ResolutionSource == deferred.SourceKillSwitch {
 						markDeferredKillSwitch(&res)
 					}
-					if res.FinalDecision == config.ActionAllow && !opts.egress.admit(heldOpts.warnContext(), true) {
+					if res.FinalDecision == config.ActionAllow && !heldEgress.admit(heldOpts.warnContext(), true) {
 						res.FinalDecision = config.ActionBlock
 						res.Reason = mcpReceiptEmissionReason
 					}
@@ -1917,7 +1920,7 @@ func ForwardScannedInput(
 						}
 						// forwardMu is held by Prepare's release claim.
 						writeErr := writer.WriteMessage(heldLine)
-						opts.egress.finish(true, writeErr == nil)
+						heldEgress.finish(true, writeErr == nil)
 						if err := writeErr; err != nil {
 							tracker.removeOwnedOutcome(heldID, registration)
 							releaseOutcome.settle(logW, heldOpts, "error", -1, mcpUpstreamWriteFailed)
@@ -2079,8 +2082,9 @@ func ForwardScannedInput(
 				matchedPattern: &matchedPattern,
 				blockKind:      &ceeBlockKind,
 				contributors:   &ceeContributors,
+				egress:         opts.egress,
 			}
-			if reason := opts.egress.session(ceeOpts); reason != "" {
+			if reason := ceeRecordMCP(ceeOpts); reason != "" {
 				// Capture: record CEE verdict (warn-path).
 				obs.ObserveCEEVerdict(context.Background(), &capture.CEERecord{
 					Subsurface:        "cee_mcp_stdio",

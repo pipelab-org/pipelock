@@ -435,7 +435,9 @@ func TestMCPEgressEvidenceSites(t *testing.T) {
 					t.Fatal("missed header")
 				}
 			case upstreamSite:
-				_, err := tr.upstreamGate(ctx, f.target.String()+"/"+mcpMarker, http.MethodPost, f.opts)
+				opts := f.opts
+				opts.egress = tr
+				_, err := evaluateMCPUpstreamGateForMethod(ctx, f.target.String()+"/"+mcpMarker, http.MethodPost, opts)
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -503,4 +505,68 @@ func TestMCPEgressEvidenceDestination(t *testing.T) {
 	if auth(d) {
 		t.Fatal("wrong persistence accepted")
 	}
+}
+
+func TestMCPEgressEvidenceReviewRegressions(t *testing.T) {
+	t.Run("incomplete_scan_on_blocked_message_interrupts_run", func(t *testing.T) {
+		f := newEvidenceFixture(t, egressevidence.TransportMCPStdio, false, 4)
+		tr := f.opts.beginEgress()
+		tr.markIncomplete()
+		tr.close()
+		if !f.run.Interrupted() {
+			t.Fatal("incomplete scan on blocked/unattempted message did not interrupt run")
+		}
+	})
+
+	t.Run("authorize_restricts_redact_and_redacted_destination_permits", func(t *testing.T) {
+		f := newEvidenceFixture(t, egressevidence.TransportMCPHTTPListener, false, 4)
+		f.cfg.Redaction.Enabled = true
+		auth := AuthorizeMCPEgressDecision(f.run.Registry(), f.cfg, f.opts.Scanner, egressevidence.TransportMCPHTTPListener, f.opts.EgressEvidenceDestRef, nil, f.target)
+		tr := f.opts.beginEgress()
+		defer tr.close()
+		for _, suffix := range []string{upstreamSite, headersSite, a2aHeadersSite, sessionSite, resourceSite} {
+			d := tr.decision(mcpFinding{suffix: suffix, pattern: "sample", auth: egressevidence.Authorization{Kind: egressevidence.AuthorizationNone}}, receiptcontent.NewGeneratedID().String(), true)
+			d.PersistencePolicy = egressevidence.PersistenceBestEffort
+			d.FindingDisposition = egressevidence.FindingRedact
+			d.PlannedByteForm = egressevidence.ByteFormTransformed
+			if auth(d) {
+				t.Fatalf("site %s allowed FindingRedact", suffix)
+			}
+		}
+		for _, suffix := range []string{upstreamSite, headersSite, a2aHeadersSite} {
+			d := tr.decision(mcpFinding{suffix: suffix, pattern: "sample", auth: egressevidence.Authorization{Kind: egressevidence.AuthorizationNone}}, receiptcontent.NewGeneratedID().String(), true)
+			d.PersistencePolicy = egressevidence.PersistenceBestEffort
+			d.FindingDisposition = egressevidence.FindingObserve
+			d.PlannedByteForm = egressevidence.ByteFormTransformed
+			if auth(d) {
+				t.Fatalf("non-dispatch site %s allowed transformed FindingObserve", suffix)
+			}
+		}
+		redacted := &egressevidence.DestinationRedaction{Reason: egressevidence.DestinationClassifiedSensitive}
+		redactedAuth := AuthorizeMCPEgressDecision(f.run.Registry(), f.cfg, f.opts.Scanner, egressevidence.TransportMCPHTTPListener, "", redacted, f.target)
+		d := tr.decision(mcpFinding{
+			suffix:  headersSite,
+			pattern: "GitHub Token",
+			auth:    egressevidence.Authorization{Kind: egressevidence.AuthorizationPermit, Origin: egressevidence.PolicyOriginOperator, Ref: mcpRuleID("audience.GitHub Token")},
+		}, receiptcontent.NewGeneratedID().String(), true)
+		d.PersistencePolicy = egressevidence.PersistenceBestEffort
+		d.DestinationRef = ""
+		d.DestinationRedaction = redacted
+		if redactedAuth(d) {
+			t.Fatal("FindingAuthorize accepted for redacted destination")
+		}
+	})
+
+	t.Run("outgoing_headers_nil_scanner_marks_incomplete", func(t *testing.T) {
+		f := newEvidenceFixture(t, egressevidence.TransportMCPHTTPListener, false, 4)
+		req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, f.target.String(), nil)
+		tr := f.opts.beginEgress()
+		if !tr.outgoingHeaders(req, nil) {
+			t.Fatal("best-effort nil scanner unexpectedly refused")
+		}
+		tr.finish(true, true)
+		if !f.run.Interrupted() {
+			t.Fatal("nil scanner in outgoingHeaders did not interrupt run")
+		}
+	})
 }

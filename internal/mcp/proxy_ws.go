@@ -8,7 +8,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"net/http"
 	"net/url"
 	"os"
 	"strings"
@@ -59,15 +58,21 @@ func RunWSProxy(
 	opts.A2ACardURL = a2aCardURLForWSUpstream(opts.A2ACardURL)
 	startupAuditOpts := opts
 	startupAuditOpts.Transport = "mcp_ws"
-	handshake := opts.beginEgress()
-	defer handshake.close()
-	if gate, gateErr := handshake.upstreamGate(ctx, upstreamURL, http.MethodPost, opts); gateErr != nil {
+	startupEgress := opts.beginEgress()
+	startupGateOpts := opts
+	startupGateOpts.egress = startupEgress
+	gate, gateErr := evaluateMCPUpstreamGate(ctx, upstreamURL, startupGateOpts)
+	if gateErr != nil {
+		startupEgress.close()
 		dropMCPDenial(startupAuditOpts, mcpStartupDenialAudit(mcpListenerContractEvalDenialAudit()), "startup")
 		return fmt.Errorf("contract upstream evaluation: %w", gateErr)
 	} else if gate.Verdict == config.ActionBlock {
+		startupEgress.close()
 		dropMCPDenial(startupAuditOpts, mcpStartupDenialAudit(mcpUpstreamGateDenialAudit(gate)), "startup")
 		return fmt.Errorf("contract upstream denied: %s", mcpContractBlockReason(gate))
 	}
+	startupFindings, startupIncomplete := startupEgress.snapshotFindings()
+	startupEgress.finish(false, false)
 
 	// Separate parent and inner context. The parent context comes from
 	// signal handling (SIGINT/SIGTERM). The inner context is cancelled
@@ -231,11 +236,14 @@ func RunWSProxy(
 			logReceiptEmitFailure(safeLogW, err, true, config.ActionForward)
 			return fmt.Errorf("recording upstream WebSocket admission: %w", err)
 		}
-		if !handshake.admit(innerCtx, true) {
+		dialEgress := wsOpts.beginEgress()
+		defer dialEgress.close()
+		dialEgress.restoreFindings(startupFindings, startupIncomplete)
+		if !dialEgress.admit(innerCtx, true) {
 			return ErrReceiptRequired
 		}
 		wsClient, err = transport.NewWSClientWithDialer(innerCtx, upstreamURL, opts.DialContext)
-		handshake.finish(true, err == nil)
+		dialEgress.finish(true, err == nil)
 		if err != nil {
 			warnTransportAdmission(safeLogW, transportReceiptOpts, transportAdmission, "upstream_handshake_failed")
 			return fmt.Errorf("connecting to upstream: %w", err)

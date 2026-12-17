@@ -1555,6 +1555,12 @@ Key-free evidence capture:
 					}
 				}
 			}
+			if evidence == nil {
+				mode := mcpEvidenceMode(upstreamURL, hasListen, isWSUpstream)
+				mcpMetrics.SetEgressEvidenceStatsFunc(func() (metrics.EgressEvidenceStats, bool) {
+					return metrics.EgressEvidenceStats{Scope: string(mode), CurrentRun: &metrics.EgressEvidenceRunReport{Status: "unverified"}}, true
+				})
+			}
 			if evidence != nil {
 				sampleCtx, stopSampling := context.WithCancel(heartbeatCtx)
 				var samples sync.WaitGroup
