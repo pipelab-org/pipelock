@@ -81,7 +81,8 @@ func TestDocsDeclareLiveStatsAndDefaults(t *testing.T) {
 	t.Run("receipt v3 operator docs", func(t *testing.T) {
 		cli := readDocAccuracyFile(t, root, "docs/cli/verify-receipt.md")
 		mustContain(t, cli, "## ActionReceipt v1 and EvidenceReceipt v2")
-		mustContain(t, cli, "The v3 reader and writer are unreleased.")
+		mustContain(t, cli, "Receipt v3 is available in Pipelock 3.9.0 and later.")
+		mustNotContain(t, cli, "unreleased")
 		mustContain(t, cli, "pipelock verify-receipt --chain evidence --key signer.pub")
 		for _, row := range []string{
 			"| `VALID` | 0 |",

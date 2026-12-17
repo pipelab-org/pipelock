@@ -139,7 +139,7 @@ Receipt emission failures are logged and do not fail requests by default. Set `f
 
 `require_receipts` covers the per-request, configured receipt-covered enforcement points — `allow`/`block` decisions on `tools/call` and on A2A methods, plus the request-path proxy decisions — not "every byte that flows." It does not mint a separate receipt for each clean frame of a streamed exchange: per-frame allow receipts on a long-lived stream (for example each clean WebSocket frame, or each clean SSE chunk) would be O(n) in stream length, so clean streaming frames are intentionally summarized rather than emitted individually. A blocked frame still emits its block receipt. CONNECT handshake-header DLP blocks are logged and counted without a signed receipt. See the [transport coverage matrix](transport-modes.md#signed-action-receipt-coverage) for receipt-covered paths and exceptions.
 
-## Receipt v3 on main
+## Receipt v3
 
 With v3 and required receipts, Pipelock confirms the releasing record on disk before it releases the covered effect. The record shows what Pipelock decided. A separate outcome record shows what Pipelock observed. When an intent survives without a confirmed outcome, the verifier can report `outcome_unknown`. If a write or flush fails, a successor stream pins the last confirmed record. After a crash without a signed close, a successor can pin the last complete record it found, and the predecessor's end remains unproven unless independently established.
 
