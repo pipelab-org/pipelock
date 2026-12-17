@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/http"
 	"net/url"
 	"os"
 	"strings"
@@ -58,7 +59,9 @@ func RunWSProxy(
 	opts.A2ACardURL = a2aCardURLForWSUpstream(opts.A2ACardURL)
 	startupAuditOpts := opts
 	startupAuditOpts.Transport = "mcp_ws"
-	if gate, gateErr := evaluateMCPUpstreamGate(ctx, upstreamURL, opts); gateErr != nil {
+	handshake := opts.beginEgress()
+	defer handshake.close()
+	if gate, gateErr := handshake.upstreamGate(ctx, upstreamURL, http.MethodPost, opts); gateErr != nil {
 		dropMCPDenial(startupAuditOpts, mcpStartupDenialAudit(mcpListenerContractEvalDenialAudit()), "startup")
 		return fmt.Errorf("contract upstream evaluation: %w", gateErr)
 	} else if gate.Verdict == config.ActionBlock {
@@ -228,7 +231,11 @@ func RunWSProxy(
 			logReceiptEmitFailure(safeLogW, err, true, config.ActionForward)
 			return fmt.Errorf("recording upstream WebSocket admission: %w", err)
 		}
+		if !handshake.admit(innerCtx, true) {
+			return ErrReceiptRequired
+		}
 		wsClient, err = transport.NewWSClientWithDialer(innerCtx, upstreamURL, opts.DialContext)
+		handshake.finish(true, err == nil)
 		if err != nil {
 			warnTransportAdmission(safeLogW, transportReceiptOpts, transportAdmission, "upstream_handshake_failed")
 			return fmt.Errorf("connecting to upstream: %w", err)
@@ -306,7 +313,10 @@ func RunWSProxy(
 	var stdinErr error
 	var admission receipt.EmitOpts
 	finishWarnings := func() {}
+	var currentEgress *mcpEgressTracker
 	settleMessage := func() {
+		currentEgress.close()
+		currentEgress = nil
 		finishWarnings()
 		admission.ReleaseNativeAdmission()
 	}
@@ -392,6 +402,8 @@ func RunWSProxy(
 		}
 
 		// Input scanning: DLP, injection, policy, chain detection.
+		inputOpts.egress = inputOpts.beginEgress()
+		currentEgress = inputOpts.egress
 		decision := scanHTTPInputDecision(msg, safeLogW, sessionKey, sessionKey, inputOpts)
 		if decision.Synthetic != nil {
 			if err := deliverMCPSynthetic(decision.Synthetic, localClientOut); err != nil {
@@ -407,6 +419,11 @@ func RunWSProxy(
 			continue
 		}
 
+		if !inputOpts.egress.admit(innerCtx, true) {
+			decision.Outcome.settle(safeLogW, inputOpts, mcpOutcomeStatusBlocked, -1, "receipt_admission_failed")
+			writeNativeAdmissionDenial(inputOpts, safeLogW, localClientOut, frame, ErrReceiptRequired)
+			continue
+		}
 		if !wsOpts.receiptEffects.enabled {
 			if err := startUpstream(); err != nil {
 				settleHandshakeFailure(decision)
@@ -500,6 +517,7 @@ func RunWSProxy(
 
 		// Forward to upstream.
 		writeErr := wsClient.WriteMessage(decision.ForwardMessage)
+		inputOpts.egress.finish(true, writeErr == nil)
 		if writeErr != nil {
 			inputOpts.finishV3Send(innerCtx, safeLogW, effect, true)
 			upstreamWriteFailed = ctx.Err() == nil

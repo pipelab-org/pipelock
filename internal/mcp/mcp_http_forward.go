@@ -209,7 +209,7 @@ func RunHTTPProxy(
 	}
 	opts.TaintExternalSource = true
 
-	if gate, gateErr := evaluateMCPUpstreamGate(ctx, upstreamURL, opts); gateErr != nil {
+	if gate, gateErr := mcpStartupGate(ctx, upstreamURL, opts); gateErr != nil {
 		dropMCPDenial(opts, mcpStartupDenialAudit(mcpListenerContractEvalDenialAudit()), "startup")
 		return fmt.Errorf("contract upstream evaluation: %w", gateErr)
 	} else if gate.Verdict == config.ActionBlock {
@@ -329,7 +329,10 @@ func RunHTTPProxy(
 	var lastScanErr error
 	var admission receipt.EmitOpts
 	finishWarnings := func() {}
+	var currentEgress *mcpEgressTracker
 	settleAdmission := func() {
+		currentEgress.close()
+		currentEgress = nil
 		finishWarnings()
 		admission.ReleaseNativeAdmission()
 	}
@@ -407,6 +410,8 @@ func RunHTTPProxy(
 
 		// Input scanning - call ScanRequest and CheckRequest directly.
 		// The sequential (non-concurrent) architecture means no channel needed.
+		fwdOpts.egress = fwdOpts.beginEgress()
+		currentEgress = fwdOpts.egress
 		decision := scanHTTPInputDecision(msg, safeLogW, invocationKey, invocationKey, fwdOpts)
 		if decision.Synthetic != nil {
 			if err := deliverMCPSynthetic(decision.Synthetic, safeClientOut); err != nil {
@@ -458,7 +463,9 @@ func RunHTTPProxy(
 			// block unrelated upstream work. OnceFunc also makes the manager's
 			// deferred cleanup safe after this early denial cleanup.
 			var finishDeniedRelease func()
-			heldOpts, finishHeldAdmission, holdErr := fwdOpts.splitDeferredAdmission()
+			currentEgress = nil
+			heldOpts, releaseHeld, holdErr := fwdOpts.splitDeferredAdmission()
+			finishHeldAdmission := func() { fwdOpts.egress.close(); releaseHeld() }
 			if holdErr == nil && (heldOpts.nativeAdmission.NativeLease != nil || v3Hold) {
 				heldWork.Add(1)
 				release := finishHeldAdmission
@@ -508,7 +515,7 @@ func RunHTTPProxy(
 					// applies before SendMessage; the upstream may have been
 					// locked while the call was held.
 					if res.FinalDecision == config.ActionAllow {
-						gate, gateErr := evaluateMCPUpstreamGate(ctx, upstreamURL, fwdOpts)
+						gate, gateErr := fwdOpts.egress.upstreamGate(ctx, upstreamURL, http.MethodPost, fwdOpts)
 						switch {
 						case gateErr != nil:
 							gateAudit = mcpListenerContractEvalDenialAudit()
@@ -528,6 +535,10 @@ func RunHTTPProxy(
 							res.ResolutionSource = deferred.SourceUpstreamContract
 							res.Reason = deferredUpstreamContractReason
 						}
+					}
+					if res.FinalDecision == config.ActionAllow && !fwdOpts.egress.admit(ctx, true) {
+						res.FinalDecision = config.ActionBlock
+						res.Reason = mcpReceiptEmissionReason
 					}
 					if res.FinalDecision != config.ActionAllow {
 						return res, nil
@@ -713,7 +724,11 @@ func RunHTTPProxy(
 								return
 							}
 						}
+						releaseCtx, evidenceWritten := fwdOpts.egress.httpContext(releaseCtx)
 						respReader, sendErr := httpClient.SendMessageWithOptions(releaseCtx, deferredReq.ForwardMessage, messageOpts)
+						if evidenceWritten != nil {
+							fwdOpts.egress.finish(true, evidenceWritten())
+						}
 						if v3Hold {
 							heldOpts.confirmV3HeldSend(releaseCtx, safeLogW, exchange, roundTripConfirmed && wrote())
 							releaseOpts = releaseOpts.withV3POST(exchange, registration)
@@ -891,7 +906,7 @@ func RunHTTPProxy(
 			continue
 		}
 
-		if gate, gateErr := evaluateMCPUpstreamGate(ctx, upstreamURL, opts); gateErr != nil {
+		if gate, gateErr := fwdOpts.egress.upstreamGate(ctx, upstreamURL, http.MethodPost, opts); gateErr != nil {
 			outcome := decision.Outcome
 			denialAudit = mcpListenerContractEvalDenialAudit()
 			_, _ = fmt.Fprintf(safeLogW, "pipelock: contract upstream evaluation failed: %v\n", gateErr)
@@ -947,6 +962,11 @@ func RunHTTPProxy(
 			continue
 		}
 
+		if !fwdOpts.egress.admit(ctx, true) {
+			decision.Outcome.settle(safeLogW, fwdOpts, mcpOutcomeStatusBlocked, -1, "receipt_admission_failed")
+			writeNativeAdmissionDenial(fwdOpts, safeLogW, safeClientOut, frame, ErrReceiptRequired)
+			continue
+		}
 		effect, admitErr := fwdOpts.startV3Send(ctx, frame, decision.v3Evidence)
 		if admitErr != nil {
 			decision.Outcome.settle(safeLogW, fwdOpts, "blocked", -1, "receipt_admission_failed")
@@ -1020,7 +1040,12 @@ func RunHTTPProxy(
 				}
 			}
 			attempted = true
-			return httpClient.SendMessageWithOptions(sendCtx, decision.ForwardMessage, messageOpts)
+			sendCtx, evidenceWritten := fwdOpts.egress.httpContext(sendCtx)
+			reader, sendErr := httpClient.SendMessageWithOptions(sendCtx, decision.ForwardMessage, messageOpts)
+			if evidenceWritten != nil {
+				fwdOpts.egress.finish(true, evidenceWritten())
+			}
+			return reader, sendErr
 		}()
 		switch {
 		case !attempted:

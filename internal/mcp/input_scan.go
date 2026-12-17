@@ -291,6 +291,7 @@ func scanMCPResourceURI(ctx context.Context, method string, params json.RawMessa
 		preflightCheck := egressMetrics(ctx).BeginEgressCheck()
 		result := sc.ScanPreflight(ctx, uri)
 		preflightCheck.Finish(egressobserve.URL(result))
+		egressTracker(ctx).observe(resourceSite, egressobserve.URL(result), nil)
 		if !result.Allowed {
 			return []scanner.Result{result}
 		}
@@ -298,6 +299,7 @@ func scanMCPResourceURI(ctx context.Context, method string, params json.RawMessa
 	resourceCheck := egressMetrics(ctx).BeginEgressCheck()
 	result := sc.Scan(ctx, view)
 	resourceCheck.Finish(egressobserve.URL(result))
+	egressTracker(ctx).observe(resourceSite, egressobserve.URL(result), nil)
 	if !result.Allowed {
 		return []scanner.Result{result}
 	}
@@ -469,8 +471,8 @@ func scanRequestForAgent(ctx context.Context, line []byte, sc *scanner.Scanner, 
 		dlpResult := sc.ScanTextForDLPWithTypedCardView(ctx, joined, extract.JoinCardAtoms(extracted.Atoms, " "))
 
 		// Catch secrets split across multiple JSON fields.
-		var partial bool
-		dlpResult, partial = scanSplitSecret(ctx, trimmed, joined, sc, dlpResult)
+		dlpResult, partial, view := scanInputSplit(ctx, trimmed, joined, sc, dlpResult, "")
+		defer egressTracker(ctx).observeInput(&view, &final)
 		if partial {
 			defer func() { final.partialDLP = true }()
 		}
@@ -494,6 +496,9 @@ func scanRequestForAgent(ctx context.Context, line []byte, sc *scanner.Scanner, 
 		// Also unescape JSON \uXXXX sequences so DLP patterns match
 		// secrets encoded with JSON unicode escapes (parser differential fix).
 		if dlpResult.Clean || scanner.OnlyInformational(dlpResult.Findings()) {
+			if len(dlpResult.Matches) == 0 && len(dlpResult.InformationalMatches) == 0 {
+				view = rawSite
+			}
 			dlpResult = mergeInputDLP(dlpResult, sc.ScanTextForDLPWithCardView(ctx, raw, jsonnumber.CardView(raw, extract.MaxExtractDepth)))
 		}
 		if dlpResult.Clean || scanner.OnlyInformational(dlpResult.Findings()) {
@@ -603,8 +608,8 @@ func scanRequestForAgent(ctx context.Context, line []byte, sc *scanner.Scanner, 
 	dlpResult := sc.ScanTextForDLPWithTypedCardView(ctx, joined, extract.JoinCardAtoms(atoms, " "))
 
 	// Catch secrets split across multiple JSON fields.
-	var partial bool
-	dlpResult, partial = scanSplitSecret(ctx, trimmed, joined, sc, dlpResult)
+	dlpResult, partial, view := scanInputSplit(ctx, trimmed, joined, sc, dlpResult, rpc.Method)
+	defer egressTracker(ctx).observeInput(&view, &final)
 	if partial {
 		defer func() { final.partialDLP = true }()
 	}
@@ -620,6 +625,9 @@ func scanRequestForAgent(ctx context.Context, line []byte, sc *scanner.Scanner, 
 		}
 	}
 	if dlpResult.Clean || scanner.OnlyInformational(dlpResult.Findings()) {
+		if len(dlpResult.Matches) == 0 && len(dlpResult.InformationalMatches) == 0 {
+			view = rawSite
+		}
 		dlpResult = mergeInputDLP(dlpResult, sc.ScanTextForDLPWithCardView(ctx, string(trimmed), jsonnumber.CardView(string(trimmed), extract.MaxExtractDepth)))
 	}
 	if dlpResult.Clean || scanner.OnlyInformational(dlpResult.Findings()) {
@@ -715,8 +723,8 @@ func scanRawBeforeForward(ctx context.Context, raw []byte, sc *scanner.Scanner, 
 	dlpResult := sc.ScanTextForDLPWithTypedCardView(ctx, joined, extract.JoinCardAtoms(extracted.Atoms, " "))
 
 	// Catch secrets split across multiple JSON fields.
-	var partial bool
-	dlpResult, partial = scanSplitSecret(ctx, raw, joined, sc, dlpResult)
+	dlpResult, partial, view := scanInputSplit(ctx, raw, joined, sc, dlpResult, "")
+	defer egressTracker(ctx).observeInput(&view, &final)
 	if partial {
 		defer func() { final.partialDLP = true }()
 	}
@@ -732,6 +740,9 @@ func scanRawBeforeForward(ctx context.Context, raw []byte, sc *scanner.Scanner, 
 
 	// Fall back to full raw text for cross-structure patterns.
 	if dlpResult.Clean || scanner.OnlyInformational(dlpResult.Findings()) {
+		if len(dlpResult.Matches) == 0 && len(dlpResult.InformationalMatches) == 0 {
+			view = rawSite
+		}
 		dlpResult = mergeInputDLP(dlpResult, sc.ScanTextForDLPWithCardView(ctx, text, jsonnumber.CardView(text, extract.MaxExtractDepth)))
 	}
 	// JSON unicode unescape: resolve \uXXXX sequences in raw text so DLP

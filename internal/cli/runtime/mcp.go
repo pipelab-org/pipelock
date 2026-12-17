@@ -804,6 +804,7 @@ func mcpProxyCmdWithReceiptWriter(newAuditLogger mcpAuditLoggerFactory, listener
 	var configFile string
 	var upstreamURL string
 	var listenAddr string
+	var metricsListen string
 	var envVars []string
 	var envCarriers []string
 	var envUnset []string
@@ -1021,6 +1022,12 @@ Key-free evidence capture:
 			cfg, err := cliutil.LoadConfigOrDefault(configFile)
 			if err != nil {
 				return err
+			}
+			if cmd.Flags().Changed("metrics-listen") {
+				cfg.MetricsListen = metricsListen
+				if err := cfg.Validate(); err != nil {
+					return fmt.Errorf("validate --metrics-listen: %w", err)
+				}
 			}
 			if cfg.MCPDoor.Enabled {
 				if !hasListen {
@@ -1357,6 +1364,7 @@ Key-free evidence capture:
 				return fmt.Errorf("flight_recorder.require_receipts is enabled but receipt heartbeat emission failed: %w", heartbeatErr)
 			}
 			var receiptWriter *v3.StreamWriter
+			var evidence *mcpEgressEvidenceManager
 			var receiptEmitter *receipt.Emitter
 			var v2ReceiptEmitter *proxydecision.Emitter
 			var receiptGroup *mcp.MCPReceiptGroup
@@ -1528,6 +1536,40 @@ Key-free evidence capture:
 						cmd.PrintErrf("  Receipts: disabled — set flight_recorder.signing_key_path to enable signed action receipts\n")
 					}
 				}
+				if len(recPrivKey) != 0 {
+					mode := mcpEvidenceMode(upstreamURL, hasListen, isWSUpstream)
+					mgr, initErr := newMCPEgressEvidenceManager(cfg, recPrivKey, sc, mcpMetrics, mode, upstreamURL)
+					if initErr != nil {
+						if cfg.FlightRecorder.RequireReceipts {
+							return fmt.Errorf("required MCP egress evidence: %w", initErr)
+						}
+						cmd.PrintErrf("  MCP egress evidence unavailable: %v\n", initErr)
+						mcpMetrics.SetEgressEvidenceStatsFunc(func() (metrics.EgressEvidenceStats, bool) {
+							return metrics.EgressEvidenceStats{Scope: string(mode), CurrentRun: &metrics.EgressEvidenceRunReport{Status: "unverified"}}, true
+						})
+					} else {
+						evidence = mgr
+						// Standalone MCP has no server evidence-health monitor. Probe
+						// the primary recorder directly alongside the dedicated writer.
+						evidence.healthCheckFn = func() bool { return !rec.DurabilityFailed() && !mcpMetrics.RecorderFaultObserved() }
+					}
+				}
+			}
+			if evidence != nil {
+				sampleCtx, stopSampling := context.WithCancel(heartbeatCtx)
+				var samples sync.WaitGroup
+				evidence.Start(sampleCtx, &samples)
+				defer func() {
+					stopSampling()
+					samples.Wait()
+					if closeErr := evidence.Close(runErr != nil); closeErr != nil {
+						if cfg.FlightRecorder.RequireReceipts {
+							runErr = errors.Join(runErr, closeErr)
+						} else {
+							cmd.PrintErrf("  MCP egress evidence close: %v\n", closeErr)
+						}
+					}
+				}()
 			}
 			// require_receipts escalates a missing receipt to a block. With no
 			// live signed emitter (recorder disabled, no dir, or no signing
@@ -1797,6 +1839,7 @@ Key-free evidence capture:
 						return mcp.ServerIdentity{Name: launchIdentity.Name, PolicyName: launchIdentity.ArmingName, Binding: serverBinding, BindingMode: launchIdentity.BindingMode, Revision: launchIdentity.Revision}
 					})
 					listenerOpts = mcpReceiptParityOpts(listenerOpts, receiptEmitter, v2ReceiptEmitter, captureConfigHash, cfg.FlightRecorder.RequireReceipts)
+					evidence.attach(&listenerOpts)
 					listenerOpts = listenerOpts.WithV3ReceiptWriter(receiptWriter)
 					listenerOpts.ReceiptGroup = receiptGroup
 					_, _ = fmt.Fprintf(cmd.ErrOrStderr(), "pipelock: MCP reverse proxy %s -> %s (%s, input=%s, tools=%s, policy=%s)\n",
@@ -1860,6 +1903,7 @@ Key-free evidence capture:
 					applyMCPResponseSuppressOpts(&wsOpts, cfg, launchIdentity)
 					wsOpts.ServerBinding = serverBinding
 					wsOpts = mcpReceiptParityOpts(wsOpts, receiptEmitter, v2ReceiptEmitter, captureConfigHash, cfg.FlightRecorder.RequireReceipts)
+					evidence.attach(&wsOpts)
 					wsOpts = wsOpts.WithV3ReceiptWriter(receiptWriter)
 					wsOpts.ReceiptGroup = receiptGroup
 					_, _ = fmt.Fprintf(cmd.ErrOrStderr(), "pipelock: proxying WS upstream %s (%s, input=%s, tools=%s, policy=%s)\n",
@@ -1919,6 +1963,7 @@ Key-free evidence capture:
 				applyMCPResponseSuppressOpts(&httpOpts, cfg, launchIdentity)
 				httpOpts.ServerBinding = serverBinding
 				httpOpts = mcpReceiptParityOpts(httpOpts, receiptEmitter, v2ReceiptEmitter, captureConfigHash, cfg.FlightRecorder.RequireReceipts)
+				evidence.attach(&httpOpts)
 				httpOpts = httpOpts.WithV3ReceiptWriter(receiptWriter)
 				httpOpts.ReceiptGroup = receiptGroup
 				_, _ = fmt.Fprintf(cmd.ErrOrStderr(), "pipelock: proxying upstream %s (%s, input=%s, tools=%s, policy=%s)\n",
@@ -2087,6 +2132,7 @@ Key-free evidence capture:
 				proxyOpts.PartialNetworkResults = partialNetworkResults
 				proxyOpts.ServerBinding = serverBinding
 				proxyOpts = mcpReceiptParityOpts(proxyOpts, receiptEmitter, v2ReceiptEmitter, captureConfigHash, cfg.FlightRecorder.RequireReceipts)
+				evidence.attach(&proxyOpts)
 				proxyOpts = proxyOpts.WithV3ReceiptWriter(receiptWriter)
 				proxyOpts.ReceiptGroup = receiptGroup
 				// Acquire the invocation before starting its egress bridge. Both
@@ -2285,6 +2331,7 @@ Key-free evidence capture:
 			proxyOpts.PartialNetworkResults = partialNetworkResults
 			proxyOpts.ServerBinding = serverBinding
 			proxyOpts = mcpReceiptParityOpts(proxyOpts, receiptEmitter, v2ReceiptEmitter, captureConfigHash, cfg.FlightRecorder.RequireReceipts)
+			evidence.attach(&proxyOpts)
 			proxyOpts = proxyOpts.WithV3ReceiptWriter(receiptWriter)
 			proxyOpts.ReceiptGroup = receiptGroup
 			// The unsandboxed path has no UID/GID map setup. Harden before
@@ -2364,6 +2411,7 @@ Key-free evidence capture:
 
 	cmd.Flags().StringVarP(&configFile, "config", "c", "", "config file path")
 	cmd.Flags().StringVar(&upstreamURL, "upstream", "", "upstream MCP server URL (Streamable HTTP transport)")
+	cmd.Flags().StringVar(&metricsListen, "metrics-listen", "", "override metrics_listen for the dedicated /metrics and /stats listener")
 	cmd.Flags().StringVar(&listenAddr, "listen", "", "listen address for HTTP reverse proxy mode (e.g. 0.0.0.0:8889)")
 	cmd.Flags().StringVar(&listenerAuthTokenFile, "listener-auth-token-file", "", "secure file containing the HTTP listener bearer token")
 	cmd.Flags().StringArrayVar(&listenerAllowedOrigins, "listener-allowed-origin", nil, "browser Origin allowed to call the HTTP listener (repeatable, exact serialized origin)")

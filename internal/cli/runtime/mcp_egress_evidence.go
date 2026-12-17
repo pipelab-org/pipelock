@@ -1,0 +1,651 @@
+// Copyright 2026 Josh Waldrep
+// SPDX-License-Identifier: Apache-2.0
+
+package runtime
+
+import (
+	"context"
+	"crypto/ed25519"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/url"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/luckyPipewrench/pipelock/internal/config"
+	"github.com/luckyPipewrench/pipelock/internal/contract/egress"
+	"github.com/luckyPipewrench/pipelock/internal/contract/egresswriter"
+	"github.com/luckyPipewrench/pipelock/internal/contract/proxydecision"
+	"github.com/luckyPipewrench/pipelock/internal/egressevidence"
+	"github.com/luckyPipewrench/pipelock/internal/mcp"
+	"github.com/luckyPipewrench/pipelock/internal/metrics"
+	"github.com/luckyPipewrench/pipelock/internal/receiptcontent"
+	"github.com/luckyPipewrench/pipelock/internal/recorder"
+	"github.com/luckyPipewrench/pipelock/internal/scanner"
+)
+
+// The standalone proxy has one immutable mode. Reuse the recorder, health
+// probe, generation state and atomic file operations of the server manager.
+type mcpEgressEvidenceManager struct {
+	*egressEvidenceManager
+	mode   egressevidence.Transport
+	ref    string
+	hidden *egressevidence.DestinationRedaction
+}
+
+func mcpEvidenceMode(raw string, listener, ws bool) egressevidence.Transport {
+	switch {
+	case listener:
+		return egressevidence.TransportMCPHTTPListener
+	case ws:
+		return egressevidence.TransportMCPWS
+	case raw != "":
+		return egressevidence.TransportMCPHTTPUpstream
+	default:
+		return egressevidence.TransportMCPStdio
+	}
+}
+
+func (m *mcpEgressEvidenceManager) attach(opts *mcp.MCPProxyOpts) {
+	if m == nil {
+		return
+	}
+	m.ActivateCurrent()
+	opts.EgressEvidenceRun = m.RunPtr()
+	opts.EgressEvidenceRotate = m.RotateOnCapacity
+	opts.EgressEvidenceTransport = m.mode
+	opts.EgressEvidenceDestRef = m.ref
+	opts.EgressEvidenceDestRedaction = m.hidden
+}
+
+func (m *mcpEgressEvidenceManager) Stats() (metrics.EgressEvidenceStats, bool) {
+	stats, ok := m.egressEvidenceManager.Stats()
+	stats.Scope = string(m.mode)
+	return stats, ok
+}
+
+func newMCPEgressEvidenceManager(cfg *config.Config, recPrivKey ed25519.PrivateKey, sc *scanner.Scanner, stats *metrics.Metrics, mode egressevidence.Transport, raw string) (*mcpEgressEvidenceManager, error) {
+	if cfg == nil || !cfg.FlightRecorder.Enabled || len(recPrivKey) == 0 {
+		return nil, nil
+	}
+	if len(recPrivKey) != ed25519.PrivateKeySize || cfg.FlightRecorder.Dir == "" || sc == nil || stats == nil {
+		return nil, errors.New("invalid MCP egress evidence configuration")
+	}
+	var upstreamURL *url.URL
+	var hidden *egressevidence.DestinationRedaction
+	ref := "local_process"
+	if mode != egressevidence.TransportMCPStdio {
+		u, err := url.Parse(raw)
+		if err != nil || u.Hostname() == "" {
+			return nil, errors.New("invalid MCP egress upstream")
+		}
+		upstreamURL = u
+		ref, hidden = mcp.MCPEgressDestination(sc, u)
+	}
+	pub := recPrivKey.Public().(ed25519.PublicKey)
+	recDir := filepath.Clean(cfg.FlightRecorder.Dir)
+	reportDir := filepath.Join(recDir, egressEvidenceSubdir)
+	if err := os.MkdirAll(reportDir, 0o750); err != nil {
+		return nil, fmt.Errorf("egress evidence directory: %w", err)
+	}
+	interval := 30 * time.Second
+	if raw := strings.TrimSpace(cfg.FlightRecorder.EvidenceHealth.SelfAuditInterval); raw != "" {
+		if parsed, parseErr := time.ParseDuration(raw); parseErr == nil && parsed > 0 {
+			interval = parsed
+		}
+	}
+	if interval < egressMinHealthInterval {
+		interval = egressMinHealthInterval
+	}
+	base := &egressEvidenceManager{
+		processID:             receiptcontent.NewGeneratedID().String(),
+		recDir:                recDir,
+		reportDir:             reportDir,
+		privKey:               append(ed25519.PrivateKey(nil), recPrivKey...),
+		pubKey:                append(ed25519.PublicKey(nil), pub...),
+		upstreamURL:           upstreamURL,
+		destinationID:         string(mode) + "." + reverseDestinationScopeID(raw),
+		fileMode:              cfg.FlightRecorder.FileMode,
+		redact:                cfg.FlightRecorder.Redact,
+		signCheckpoints:       cfg.FlightRecorder.SignCheckpoints,
+		maxEntries:            cfg.FlightRecorder.MaxEntriesPerFile,
+		maxDecisions:          egressMaxDecisions,
+		evidenceHealthEnabled: cfg.FlightRecorder.EvidenceHealthEnabled(),
+		healthInterval:        interval,
+		drainTimeout:          egressDrainTimeout,
+		closeTimeout:          egressCloseTimeout,
+		probeTimeout:          egressCloseTimeout,
+		metrics:               stats,
+		probeSlot:             make(chan struct{}, 1),
+	}
+	mgr := &mcpEgressEvidenceManager{egressEvidenceManager: base, mode: mode, ref: ref, hidden: hidden}
+	mgr.healthCheckFn = mgr.defaultHealthCheck
+	gen, err := mgr.buildGeneration(cfg, sc, mgr.nextScopeGen.Add(1))
+	if err != nil {
+		return nil, err
+	}
+	mgr.activeSeq = 1
+	gen.activationSeq = 1
+	gen.cursor = gen.run.Activate(time.Now().UTC())
+	// Replace any previous process's scoped report with an explicit
+	// unverified marker so an ungraceful exit can never leave an older run's
+	// clean verdict standing for this process.
+	initial := egresswriter.Report{Start: gen.run.Start(), Status: "unverified"}
+	if err := mgr.writeReportFile(reportWriteRequest{
+		gen:        gen.activationSeq,
+		reg:        gen.reg,
+		report:     initial,
+		session:    gen.run.Session(),
+		policyHash: gen.policyHash,
+		hooks:      mgr.reportHooksSnapshot(),
+	}); err != nil {
+		_ = gen.rec.Close()
+		return nil, fmt.Errorf("egress evidence startup report: %w", err)
+	}
+	if mgr.writeReportFn == nil {
+		mgr.syncReportDirWith(mgr.syncDirFn)
+	}
+	mgr.active = gen
+	mgr.activeRunPtr.Store(gen.run)
+	stats.SetEgressEvidenceStatsFunc(mgr.Stats)
+	return mgr, nil
+}
+
+func (m *mcpEgressEvidenceManager) buildGeneration(cfg *config.Config, sc *scanner.Scanner, scopeGen uint64) (*egressGeneration, error) {
+	if cfg == nil || sc == nil {
+		return nil, errors.New("egress evidence: missing config or scanner")
+	}
+	reg, err := mcp.MCPEgressRegistry(m.mode)
+	if err != nil {
+		return nil, fmt.Errorf("egress evidence registry: %w", err)
+	}
+	recCfg := recorder.Config{
+		Enabled:           true,
+		Dir:               m.recDir,
+		Redact:            m.redact,
+		SignCheckpoints:   m.signCheckpoints,
+		MaxEntriesPerFile: m.maxEntries,
+		FileMode:          m.fileMode,
+	}
+	rec, err := recorder.NewWithScanner(recCfg, sc, m.privKey)
+	if err != nil {
+		return nil, fmt.Errorf("egress evidence recorder: %w", err)
+	}
+	maxDec := m.maxDecisions
+	if maxDec <= 0 {
+		maxDec = egressMaxDecisions
+	}
+	scope := egressevidence.HealthScope{
+		Generation:    scopeGen,
+		AgentID:       "local",
+		SessionID:     string(m.mode),
+		DestinationID: m.destinationID,
+	}
+	policyHash := cfg.CanonicalPolicyHash()
+	run, err := egresswriter.NewRun(egresswriter.WriterConfig{
+		Registry:     reg,
+		Recorder:     rec,
+		Session:      egressEvidenceSession,
+		Principal:    "local",
+		Actor:        "pipelock",
+		PolicyHash:   policyHash,
+		Signer:       proxydecision.NewKeyedSigner(m.privKey),
+		PublicKey:    m.pubKey,
+		Timeout:      egressWriteTimeout,
+		MaxDecisions: maxDec,
+		Authorize:    mcp.AuthorizeMCPEgressDecision(reg, cfg, sc, m.mode, m.ref, m.hidden, m.upstreamURL),
+	}, scope, cfg.FlightRecorder.RequireReceipts)
+	if err != nil {
+		_ = rec.Close()
+		return nil, fmt.Errorf("egress evidence run: %w", err)
+	}
+	return &egressGeneration{
+		scopeGen:   scopeGen,
+		reg:        reg,
+		run:        run,
+		rec:        rec,
+		cfg:        cfg,
+		sc:         sc,
+		policyHash: policyHash,
+		cursor:     run.Start(),
+	}, nil
+}
+
+// Start runs the independent periodic health sampler until ctx is cancelled.
+// Each probe runs under a bounded deadline and returns promptly on ctx
+// cancellation so shutdown joins never block indefinitely on stalled storage.
+func (m *mcpEgressEvidenceManager) Start(ctx context.Context, wg *sync.WaitGroup) {
+	if m == nil || !m.evidenceHealthEnabled {
+		return
+	}
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		ticker := time.NewTicker(m.healthInterval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case now := <-ticker.C:
+				m.observeIntervalBounded(ctx, now.UTC())
+			}
+		}
+	}()
+}
+
+// ObserveInterval records one closed independent health segment [cursor, end)
+// across all registered MCP sites. Never infers health from traffic,
+// and performs all storage/metrics probing off m.mu so reloads and /stats never
+// stall behind a slow filesystem.
+func (m *mcpEgressEvidenceManager) ObserveInterval(end time.Time) {
+	m.observeIntervalBounded(context.Background(), end)
+}
+
+func (m *mcpEgressEvidenceManager) observeIntervalBounded(ctx context.Context, end time.Time) {
+	if m == nil || !m.evidenceHealthEnabled {
+		return
+	}
+	m.mu.Lock()
+	if m.closed || m.active == nil || !m.active.activated {
+		m.mu.Unlock()
+		return
+	}
+	g := m.active
+	m.mu.Unlock()
+
+	healthy, stalled := m.probeGenerationHealthyBounded(ctx, g)
+	if stalled && ctx != nil && ctx.Err() != nil {
+		g.run.Interrupt()
+		return
+	}
+	m.observeGeneration(g, end.UTC(), healthy, false, egressevidence.CoverageReasonWriterUnavailable)
+}
+
+func (m *mcpEgressEvidenceManager) observeGeneration(
+	g *egressGeneration,
+	end time.Time,
+	healthy bool,
+	final bool,
+	failReason egressevidence.CoverageReason,
+) {
+	if !m.evidenceHealthEnabled || g == nil || g.run == nil {
+		return
+	}
+	g.obsMu.Lock()
+	defer g.obsMu.Unlock()
+	if g.obsSealed {
+		return
+	}
+	if final {
+		g.obsSealed = true
+	}
+	if !end.After(g.cursor) {
+		return
+	}
+	if !healthy {
+		g.run.Interrupt()
+	}
+	scope := g.run.Scope()
+	for _, site := range g.reg.All() {
+		if !mcp.MCPEgressSiteEnabled(g.cfg, site) {
+			continue
+		}
+		seg := egressevidence.CoverageSegment{
+			SiteID: site.ID,
+			Start:  g.cursor,
+			End:    end,
+			State:  egressevidence.CoverageComplete,
+		}
+		if !healthy {
+			seg.State = egressevidence.CoverageUnavailable
+			seg.Reason = failReason
+		}
+		if err := g.run.Observe(scope, seg); err != nil {
+			g.run.Interrupt()
+		}
+	}
+	g.cursor = end
+}
+
+func (m *mcpEgressEvidenceManager) RotateOnCapacity(fullRun *egresswriter.Run) (*egresswriter.Run, func(), error) {
+	if m == nil || fullRun == nil {
+		return nil, nil, egresswriter.ErrWriterUnavailable
+	}
+	m.rotateMu.Lock()
+	defer m.rotateMu.Unlock()
+
+	m.mu.Lock()
+	if m.closed || m.active == nil {
+		m.mu.Unlock()
+		return nil, nil, egresswriter.ErrWriterUnavailable
+	}
+	if m.active.run != fullRun {
+		cur := m.active.run
+		m.mu.Unlock()
+		if cur != nil && cur.SamePolicy(fullRun) {
+			if rel, ok := cur.BeginUse(); ok {
+				return cur, rel, nil
+			}
+		}
+		return nil, nil, egresswriter.ErrWriterUnavailable
+	}
+	cfg, sc := m.active.cfg, m.active.sc
+	// Track in-progress staging on retireWG before unlocking m.mu so a
+	// concurrent BeginClose/FinishClose waits for this recorder lifecycle.
+	m.retireWG.Add(1)
+	m.mu.Unlock()
+	defer m.retireWG.Done()
+
+	nextGen, err := m.buildGeneration(cfg, sc, m.nextScopeGen.Add(1))
+	if err != nil {
+		return nil, nil, err
+	}
+
+	m.mu.Lock()
+	if m.closed || m.active == nil || m.active.run != fullRun {
+		var cur *egresswriter.Run
+		if !m.closed && m.active != nil {
+			cur = m.active.run
+		}
+		m.mu.Unlock()
+		_ = m.closeRecorderBounded(nextGen.rec)
+		if cur != nil && cur.SamePolicy(fullRun) {
+			if rel, ok := cur.BeginUse(); ok {
+				return cur, rel, nil
+			}
+		}
+		return nil, nil, egresswriter.ErrWriterUnavailable
+	}
+	m.activeSeq++
+	nextGen.activationSeq = m.activeSeq
+	nextGen.activated = m.listenerActive
+	activated := nextGen.run.Activate(time.Now().UTC())
+	nextGen.obsMu.Lock()
+	nextGen.cursor = activated
+	nextGen.obsMu.Unlock()
+	retired := m.active
+	m.active = nextGen
+	m.activeRunPtr.Store(nextGen.run)
+	rel, ok := nextGen.run.BeginUse()
+	// Register async retirement on retireWG while still holding m.mu so
+	// shutdown cannot observe zero workers after nextGen is exposed.
+	m.retireWG.Add(1)
+	m.mu.Unlock()
+
+	go func() {
+		defer m.retireWG.Done()
+		_ = m.FinalizeRetired(retired, false, egressevidence.CoverageReasonWriterUnavailable)
+	}()
+	if !ok {
+		return nil, nil, egresswriter.ErrWriterUnavailable
+	}
+	return nextGen.run, rel, nil
+}
+
+// FinalizeRetired drains pinned requests on retired off m.mu, seals it, probes
+// final health within a bounded deadline, closes its dedicated recorder within
+// a bounded deadline, and publishes its report within a bounded deadline.
+func (m *mcpEgressEvidenceManager) FinalizeRetired(retired *egressGeneration, drainIncomplete bool, failReason egressevidence.CoverageReason) error {
+	if m == nil || retired == nil || retired.run == nil {
+		return nil
+	}
+	m.mu.Lock()
+	wasActivated := retired.activated
+	m.mu.Unlock()
+	if !wasActivated {
+		drainIncomplete = true
+	}
+	if drainIncomplete {
+		retired.run.Interrupt()
+	} else {
+		timeout := m.drainTimeout
+		if timeout <= 0 {
+			timeout = egressDrainTimeout
+		}
+		drainCtx, cancel := context.WithTimeout(context.Background(), timeout)
+		drained := retired.run.BeginRetire(drainCtx)
+		cancel()
+		if !drained {
+			retired.run.Interrupt()
+			drainIncomplete = true
+		}
+	}
+	_, end := retired.run.Seal()
+	var probeErr error
+	if drainIncomplete {
+		m.sealObservation(retired)
+	} else if m.evidenceHealthEnabled {
+		healthy, stalled := m.probeGenerationHealthyBounded(context.Background(), retired)
+		if stalled {
+			retired.run.Interrupt()
+			m.sealObservation(retired)
+			timeout := m.probeTimeout
+			if timeout <= 0 {
+				timeout = egressCloseTimeout
+			}
+			probeErr = fmt.Errorf("egress evidence final health probe timed out after %s", timeout)
+		} else {
+			m.observeGeneration(retired, end, healthy, true, failReason)
+		}
+	} else {
+		m.sealObservation(retired)
+	}
+	var closeErr error
+	if retired.rec != nil {
+		if err := m.closeRecorderBounded(retired.rec); err != nil {
+			retired.run.Interrupt()
+			closeErr = err
+		}
+	}
+	pubErr := m.publishRetiredBounded(retired, end)
+	return errors.Join(probeErr, closeErr, pubErr)
+}
+
+func (m *mcpEgressEvidenceManager) FinishClose(retired *egressGeneration, drainIncomplete bool) error {
+	if m == nil {
+		return nil
+	}
+	err := m.FinalizeRetired(retired, drainIncomplete, egressevidence.CoverageReasonWriterUnavailable)
+
+	waitDone := make(chan struct{})
+	go func() {
+		m.retireWG.Wait()
+		close(waitDone)
+	}()
+	waitBudget := m.drainTimeout + m.closeTimeout
+	if waitBudget <= 0 {
+		waitBudget = egressDrainTimeout + egressCloseTimeout
+	}
+	timer := time.NewTimer(waitBudget)
+	defer timer.Stop()
+	select {
+	case <-waitDone:
+		return err
+	case <-timer.C:
+		return errors.Join(err, fmt.Errorf("egress evidence shutdown cleanup timed out after %s", waitBudget))
+	}
+}
+
+// Close seals the active run on shutdown, computes its verified Report, writes
+// the scoped report atomically, and waits within a bounded window for retired
+// runs to finish cleanup.
+func (m *mcpEgressEvidenceManager) Close(drainIncomplete bool) error {
+	retired, ok := m.BeginClose()
+	if !ok {
+		return nil
+	}
+	return m.FinishClose(retired, drainIncomplete)
+}
+
+func (m *mcpEgressEvidenceManager) publishRetiredBounded(retired *egressGeneration, end time.Time) error {
+	timeout := m.closeTimeout
+	if timeout <= 0 {
+		timeout = egressCloseTimeout
+	}
+	hooks := m.reportHooksSnapshot()
+	done := make(chan error, 1)
+	m.retireWG.Add(1)
+	go func() {
+		defer m.retireWG.Done()
+		m.publishRetired(retired, hooks, done)
+	}()
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case err := <-done:
+		return err
+	case <-timer.C:
+		// Linearize timeout vs commit under m.mu without touching any disk-I/O
+		// lock so a stalled rename or sync never blocks publication timeout.
+		m.mu.Lock()
+		if retired.pubCommitted {
+			m.mu.Unlock()
+			return <-done
+		}
+		retired.pubTimedOut.Store(true)
+		if retired.activationSeq >= m.lastClosedSeq {
+			unverified := egresswriter.Report{
+				Start:  retired.run.Start(),
+				End:    end,
+				Status: "unverified",
+			}
+			m.lastClosed = &unverified
+			m.lastClosedSeq = retired.activationSeq
+			m.lastClosedSession = retired.run.Session()
+		}
+		m.mu.Unlock()
+		return fmt.Errorf("egress evidence report publication timed out after %s", timeout)
+	}
+}
+
+func (m *mcpEgressEvidenceManager) publishRetired(retired *egressGeneration, hooks reportWriteHooks, done chan<- error) {
+	m.publishMu.Lock()
+	publishLocked := true
+	unlockPublish := func() {
+		if publishLocked {
+			publishLocked = false
+			m.publishMu.Unlock()
+		}
+	}
+	defer unlockPublish()
+
+	shouldAbort := func() bool {
+		if retired.pubTimedOut.Load() {
+			return true
+		}
+		m.mu.Lock()
+		stale := retired.activationSeq < m.lastClosedSeq
+		m.mu.Unlock()
+		return stale
+	}
+	if shouldAbort() {
+		done <- nil
+		return
+	}
+
+	report := retired.run.Report()
+	if shouldAbort() {
+		done <- nil
+		return
+	}
+	err := m.writeReportFile(reportWriteRequest{
+		gen:         retired.activationSeq,
+		reg:         retired.reg,
+		report:      report,
+		session:     retired.run.Session(),
+		policyHash:  retired.policyHash,
+		shouldAbort: shouldAbort,
+		hooks:       hooks,
+	})
+	if errors.Is(err, errReportPublishAborted) {
+		done <- nil
+		return
+	}
+	wroteClean := err == nil && report.Status != "unverified"
+	if err != nil {
+		report.Status = "unverified"
+		err = fmt.Errorf("publishing MCP egress report: %w", err)
+	}
+	m.mu.Lock()
+	aborted := retired.pubTimedOut.Load() || retired.activationSeq < m.lastClosedSeq
+	if !aborted {
+		m.lastClosed = &report
+		m.lastClosedSeq = retired.activationSeq
+		m.lastClosedSession = retired.run.Session()
+		retired.pubCommitted = true
+	}
+	m.mu.Unlock()
+	if !aborted {
+		// Deliver completion immediately once rename and live-state commit have
+		// linearized, and release publishMu before best-effort directory sync
+		// so a slow sync cannot revoke this run or block later generations.
+		done <- err
+		unlockPublish()
+		if err == nil && hooks.writeFn == nil {
+			m.syncReportDirWith(hooks.syncDirFn)
+		}
+		return
+	}
+	// If timeout or superseding happened while os.Rename was already in
+	// flight, we still hold publishMu (blocking newer writers) and must
+	// replace or remove the clean report just installed on disk before
+	// releasing publishMu for any best-effort directory sync.
+	needDirSync := false
+	if wroteClean {
+		unverified := report
+		unverified.Status = "unverified"
+		needDirSync = m.writeReportFile(reportWriteRequest{
+			gen:        retired.activationSeq,
+			reg:        retired.reg,
+			report:     unverified,
+			session:    retired.run.Session(),
+			policyHash: retired.policyHash,
+			hooks:      hooks,
+		}) == nil && hooks.writeFn == nil
+	}
+	unlockPublish()
+	if needDirSync {
+		m.syncReportDirWith(hooks.syncDirFn)
+	}
+	done <- nil
+}
+
+func (m *mcpEgressEvidenceManager) writeReportFile(req reportWriteRequest) error {
+	regHash, err := egress.RegistryHash(req.reg)
+	if err != nil {
+		return err
+	}
+	doc := EgressEvidenceReportFile{
+		Scope:        string(m.mode),
+		ProcessID:    m.processID,
+		Generation:   req.gen,
+		RunSession:   req.session,
+		RegistryHash: regHash,
+		PolicyHash:   req.policyHash,
+		Report:       req.report,
+	}
+	raw, err := json.MarshalIndent(doc, "", "  ")
+	if err != nil {
+		return err
+	}
+	raw = append(raw, '\n')
+	dst := filepath.Clean(filepath.Join(m.reportDir, string(m.mode)+"-"+egressEvidenceReportFile))
+	if req.hooks.writeFn != nil {
+		if err := req.hooks.writeFn(dst, raw, 0o600); err != nil {
+			return m.removeStaleReportOnFailure(dst, err)
+		}
+		return nil
+	}
+	if err := m.prepareAndCommitReportFile(dst, raw, req.shouldAbort, req.hooks); err != nil {
+		if errors.Is(err, errReportPublishAborted) {
+			return err
+		}
+		return m.removeStaleReportOnFailure(dst, err)
+	}
+	return nil
+}

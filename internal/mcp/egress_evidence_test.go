@@ -1,0 +1,506 @@
+// Copyright 2026 Josh Waldrep
+// SPDX-License-Identifier: Apache-2.0
+
+package mcp
+
+import (
+	"bytes"
+	"context"
+	"crypto/ed25519"
+	"crypto/rand"
+	"encoding/json"
+	"io"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/luckyPipewrench/pipelock/internal/config"
+	"github.com/luckyPipewrench/pipelock/internal/contract/egresswriter"
+	"github.com/luckyPipewrench/pipelock/internal/contract/proxydecision"
+	contractreceipt "github.com/luckyPipewrench/pipelock/internal/contract/receipt"
+	"github.com/luckyPipewrench/pipelock/internal/egressevidence"
+	"github.com/luckyPipewrench/pipelock/internal/mcp/transport"
+	"github.com/luckyPipewrench/pipelock/internal/metrics"
+	"github.com/luckyPipewrench/pipelock/internal/receiptcontent"
+	"github.com/luckyPipewrench/pipelock/internal/recorder"
+	"github.com/luckyPipewrench/pipelock/internal/redact"
+	"github.com/luckyPipewrench/pipelock/internal/scanner"
+)
+
+var mcpEvidenceModes = map[egressevidence.Transport]int{
+	egressevidence.TransportMCPStdio: 6, egressevidence.TransportMCPHTTPUpstream: 7, egressevidence.TransportMCPWS: 7, egressevidence.TransportMCPHTTPListener: 9,
+}
+
+func TestMCPEgressEvidenceInventory(t *testing.T) {
+	for mode, n := range mcpEvidenceModes {
+		reg, err := MCPEgressRegistry(mode)
+		if err != nil || len(reg.All()) != n {
+			t.Fatalf("%s inventory: %v", mode, err)
+		}
+	}
+	if _, err := MCPEgressRegistry(egressevidence.TransportReverse); err == nil {
+		t.Fatal("accepted non-MCP mode")
+	}
+}
+
+const mcpMarker = "BENIGN_EGRESS_MARKER"
+
+type evidenceFixture struct {
+	opts   MCPProxyOpts
+	cfg    *config.Config
+	run    *egresswriter.Run
+	target *url.URL
+}
+
+func newEvidenceFixture(t *testing.T, mode egressevidence.Transport, required bool, capacity int) *evidenceFixture {
+	t.Helper()
+	cfg := config.Defaults()
+	cfg.Internal = nil
+	cfg.DLP.ScanEnv = false
+	cfg.DLP.Patterns = []config.DLPPattern{{Name: "ExampleMarker", Regex: mcpMarker, Severity: config.SeverityMedium}}
+	cfg.FlightRecorder.Dir = t.TempDir()
+	cfg.FlightRecorder.RequireReceipts = required
+	cfg.Redaction.Enabled = true
+	cfg.ApplyDefaults()
+	cfg.Internal = nil
+	cfg.DLP.GitHubEnterpriseHosts = []string{"api.vendor.example"}
+	sc := scanner.MustNew(cfg)
+	t.Cleanup(sc.Close)
+	target, _ := url.Parse("https://api.vendor.example")
+	ref := target.Hostname()
+	if mode == egressevidence.TransportMCPStdio {
+		target = nil
+		ref = "local_process"
+	}
+	reg, err := MCPEgressRegistry(mode)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pub, key, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec, err := recorder.NewWithScanner(recorder.Config{Enabled: true, Dir: cfg.FlightRecorder.Dir}, sc, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = rec.Close() })
+	hash := "sha256:" + strings.Repeat("a", 64)
+	run, err := egresswriter.NewRun(egresswriter.WriterConfig{
+		Registry:     reg,
+		Recorder:     rec,
+		Session:      "egress",
+		Actor:        "pipelock",
+		Principal:    "local",
+		PolicyHash:   hash,
+		Signer:       proxydecision.NewKeyedSigner(key),
+		PublicKey:    pub,
+		Timeout:      5 * time.Second,
+		MaxDecisions: capacity,
+		Authorize:    AuthorizeMCPEgressDecision(reg, cfg, sc, mode, ref, nil, target),
+	}, egressevidence.HealthScope{Generation: 1, AgentID: "local", SessionID: string(mode), DestinationID: ref}, required)
+	if err != nil {
+		t.Fatal(err)
+	}
+	opts := MCPProxyOpts{
+		Scanner:                 sc,
+		InputCfg:                &InputScanConfig{Enabled: true, Action: config.ActionWarn, OnParseError: config.ActionBlock},
+		PolicyHash:              hash,
+		RequireReceipts:         required,
+		EgressEvidenceTransport: mode,
+		EgressEvidenceRun:       new(atomic.Pointer[egresswriter.Run]),
+		EgressEvidenceDestRef:   ref,
+	}
+	opts.EgressEvidenceRun.Store(run)
+	return &evidenceFixture{opts, cfg, run, target}
+}
+
+func (f *evidenceFixture) report(t *testing.T, health bool, status string, count int) []egressevidence.Decision {
+	t.Helper()
+	start, end := f.run.Seal()
+	if health {
+		for _, site := range f.run.Registry().All() {
+			if err := f.run.Observe(f.run.Scope(), egressevidence.CoverageSegment{SiteID: site.ID, Start: start, End: end, State: egressevidence.CoverageComplete}); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	got := f.run.Report()
+	if got.Status != status || got.Observed.Decisions != count || got.Observed.Paired != count || got.Observed.Contradictions != 0 {
+		t.Fatalf("report %+v, want %s with %d pairs", got, status, count)
+	}
+	var out []egressevidence.Decision
+	err := recorder.WalkSessionHistory(f.cfg.FlightRecorder.Dir, f.run.Session(), func(e recorder.Entry) error {
+		if e.Type != contractreceipt.EvidenceEntryType {
+			return nil
+		}
+		if bytes.Contains(e.RawDetail, []byte(mcpMarker)) {
+			t.Error("marker persisted")
+		}
+		r, err := contractreceipt.ParseEvidenceReceipt(e.RawDetail)
+		if err != nil {
+			return err
+		}
+		var payload contractreceipt.PayloadSecretEgressDecisionV1Struct
+		if err := json.Unmarshal(r.Payload, &payload); err != nil {
+			return err
+		}
+		if payload.Decision.Outcome != nil {
+			out = append(out, payload.Decision)
+		}
+		return nil
+	})
+	if err != nil || len(out) != count {
+		t.Fatalf("readback %d: %v", len(out), err)
+	}
+	return out
+}
+
+func dispatchEvidenceMessage(t *testing.T, opts MCPProxyOpts, msg string) bool {
+	t.Helper()
+	input := strings.NewReader(msg + "\n")
+	route := func(srv *httptest.Server) string {
+		opts.DialContext = func(ctx context.Context, network, _ string) (net.Conn, error) {
+			return (&net.Dialer{}).DialContext(ctx, network, srv.Listener.Addr().String())
+		}
+		return "http://api.vendor.example"
+	}
+	switch opts.EgressEvidenceTransport {
+	case egressevidence.TransportMCPStdio:
+		var output bytes.Buffer
+		opts.stdioInputScanDisabled = !opts.InputCfg.Enabled
+		ForwardScannedInput(transport.NewStdioReader(input), transport.NewStdioWriter(&output), io.Discard, opts.InputCfg.Action, config.ActionBlock, make(chan BlockedRequest, 2), nil, NewRequestTracker(), opts)
+		if opts.RedactMatcher != nil && strings.Contains(output.String(), mcpMarker) {
+			t.Fatal("original marker forwarded")
+		}
+		return output.Len() != 0
+	case egressevidence.TransportMCPWS:
+		srv, n, closed := wsDrainServerObserved(t)
+		defer srv.Close()
+		if err := RunWSProxy(t.Context(), input, io.Discard, io.Discard, "ws"+strings.TrimPrefix(route(srv), "http"), opts); err != nil {
+			t.Fatal(err)
+		}
+		waitForSignal(t, closed, "WebSocket drain")
+		return n.Load() != 0
+	default:
+		var calls atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method != http.MethodPost {
+				w.WriteHeader(http.StatusMethodNotAllowed)
+				return
+			}
+			calls.Add(1)
+			raw, _ := io.ReadAll(r.Body)
+			if opts.RedactMatcher != nil && bytes.Contains(raw, []byte(mcpMarker)) {
+				t.Error("marker forwarded")
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"jsonrpc":"2.0","id":1,"result":{"content":[]}}`)
+		}))
+		defer srv.Close()
+		if opts.EgressEvidenceTransport == egressevidence.TransportMCPHTTPListener {
+			base, _ := startListenerProxyWithOpts(t, route(srv), opts)
+			_ = listenerPost(t, base, "", msg)
+		} else if err := RunHTTPProxy(t.Context(), input, io.Discard, io.Discard, route(srv), nil, opts); err != nil {
+			t.Fatal(err)
+		}
+		return calls.Load() != 0
+	}
+}
+
+func TestMCPEgressEvidenceTransports(t *testing.T) {
+	for mode := range mcpEvidenceModes {
+		for _, scenario := range []string{"clean", "missing", "block", "warn", "redact", "failure", "incomplete"} {
+			t.Run(string(mode)+"/"+scenario, func(t *testing.T) {
+				f := newEvidenceFixture(t, mode, false, 8)
+				value := mcpMarker
+				count, status := 1, "findings"
+				form, disposition, release := egressevidence.ByteFormOriginal, egressevidence.FindingObserve, egressevidence.ReleaseComplete
+				switch scenario {
+				case "clean", "missing":
+					value = "hello"
+					count = 0
+					status = "checked_no_findings"
+					if scenario == "missing" {
+						status = "unverified"
+					}
+				case "block":
+					f.opts.InputCfg.Action = config.ActionBlock
+					form, disposition, release = egressevidence.ByteFormNone, egressevidence.FindingBlock, egressevidence.ReleaseNone
+				case "redact":
+					f.opts.RedactMatcher = testRedactionMatcher()
+					if err := f.opts.RedactMatcher.AddDictionary(redact.Dictionary{Class: "marker", Entries: []string{mcpMarker}}); err != nil {
+						t.Fatal(err)
+					}
+					f.opts.RedactLimits = redact.DefaultLimits().ToLimits()
+					form, disposition = egressevidence.ByteFormTransformed, egressevidence.FindingRedact
+				case "incomplete":
+					f.opts.InputCfg.Enabled = false
+					value, status, count = "hello", "unverified", 0
+				case "failure":
+					f.opts.EgressEvidenceDestRef = "wrong.example"
+					status = "unverified"
+					count = 0
+				}
+				msg := makeRequest(1, methodToolsCall, map[string]any{"name": "echo", "arguments": map[string]string{"text": value}})
+				sent := dispatchEvidenceMessage(t, f.opts, msg)
+				if sent != (scenario != "block") {
+					t.Fatalf("forwarded=%t", sent)
+				}
+				decisions := f.report(t, scenario != "missing", status, count)
+				if count > 0 {
+					d := decisions[0]
+					if d.Outcome.Release != release || d.Outcome.ByteForm != form || d.FindingDisposition != disposition || d.SiteID != egressevidence.SiteID(string(mode)+argumentsSite) {
+						t.Fatalf("decision %+v, outcome %+v", d, d.Outcome)
+					}
+				}
+			})
+		}
+	}
+}
+
+func TestMCPEgressEvidenceRotation(t *testing.T) {
+	for mode := range mcpEvidenceModes {
+		t.Run(string(mode), func(t *testing.T) {
+			f := newEvidenceFixture(t, mode, true, 1)
+			next := newEvidenceFixture(t, mode, true, 1)
+			f.opts.EgressEvidenceRotate = func(old *egresswriter.Run) (*egresswriter.Run, func(), error) {
+				if old != f.run {
+					t.Fatal("unexpected rotation")
+				}
+				rel, _ := next.run.BeginUse()
+				return next.run, rel, nil
+			}
+			tr := f.opts.beginEgress()
+			tr.observe(argumentsSite, metrics.EgressFinding, nil)
+			tr.observe(rawSite, metrics.EgressFinding, nil)
+			if !tr.admit(t.Context(), true) {
+				t.Fatal("rotation blocked")
+			}
+			tr.finish(true, true)
+			tr.close()
+			f.report(t, true, "findings", 1)
+			next.report(t, true, "findings", 1)
+		})
+	}
+}
+
+func TestMCPEgressEvidenceFailurePolicy(t *testing.T) {
+	for mode := range mcpEvidenceModes {
+		for _, scenario := range []string{"missing", "rejected", "partial", "unknown"} {
+			t.Run(string(mode)+"/"+scenario, func(t *testing.T) {
+				required := scenario == "missing" || scenario == "rejected"
+				f := newEvidenceFixture(t, mode, required, 4)
+				if scenario == "missing" {
+					f.opts.EgressEvidenceRun.Store(nil)
+				}
+				if scenario == "rejected" {
+					f.opts.EgressEvidenceDestRef = "wrong.example"
+				}
+				tr := f.opts.beginEgress()
+				tr.observe(argumentsSite, metrics.EgressFinding, nil)
+				if scenario == "partial" {
+					tr.observe(a2aSite, metrics.EgressUnverified, nil)
+				}
+				if tr.admit(t.Context(), true) == required {
+					t.Fatal("wrong release decision")
+				}
+				if !required {
+					tr.finish(true, scenario != "unknown")
+				}
+				tr.close()
+				if scenario != "missing" {
+					count := 1
+					if required {
+						count = 0
+					}
+					f.report(t, true, "unverified", count)
+				}
+			})
+		}
+	}
+}
+
+func TestAuthorizeMCPEgressDecision(t *testing.T) {
+	for mode := range mcpEvidenceModes {
+		f := newEvidenceFixture(t, mode, false, 4)
+		tr := f.opts.beginEgress()
+		defer tr.close()
+		auth := AuthorizeMCPEgressDecision(f.run.Registry(), f.cfg, f.opts.Scanner, mode, tr.ref, nil, f.target)
+		d := tr.decision(mcpFinding{suffix: argumentsSite, pattern: "ExampleMarker", auth: egressevidence.Authorization{Kind: egressevidence.AuthorizationNone}}, receiptcontent.NewGeneratedID().String(), true)
+		d.PersistencePolicy = egressevidence.PersistenceBestEffort
+		if !auth(d) {
+			t.Fatal("valid observe denied")
+		}
+		bad := d
+		bad.DestinationRef = "wrong.example"
+		if auth(bad) {
+			t.Fatal("wrong destination accepted")
+		}
+		bad = d
+		bad.Transport = egressevidence.TransportReverse
+		if auth(bad) {
+			t.Fatal("wrong transport accepted")
+		}
+		permit := egressevidence.Authorization{Kind: egressevidence.AuthorizationPermit, Origin: egressevidence.PolicyOriginOperator, Ref: "audience.github_token"}
+		d.FindingDisposition = egressevidence.FindingAuthorize
+		d.Authorization = permit
+		if auth(d) {
+			t.Fatal("audience on dispatch")
+		}
+		if mode != egressevidence.TransportMCPHTTPListener {
+			continue
+		}
+		d = tr.decision(mcpFinding{suffix: headersSite, pattern: "GitHub Token", auth: permit}, receiptcontent.NewGeneratedID().String(), true)
+		d.PersistencePolicy = egressevidence.PersistenceBestEffort
+		if !auth(d) {
+			t.Fatal("operator header denied")
+		}
+		insecure := *f.target
+		insecure.Scheme = "http"
+		if AuthorizeMCPEgressDecision(f.run.Registry(), f.cfg, f.opts.Scanner, mode, tr.ref, nil, &insecure)(d) {
+			t.Fatal("cleartext permit")
+		}
+		d.Authorization.Origin = egressevidence.PolicyOriginBuiltin
+		if auth(d) {
+			t.Fatal("operator permit as built-in")
+		}
+	}
+}
+
+func TestMCPEgressEvidenceRequiredTransport(t *testing.T) {
+	for mode := range mcpEvidenceModes {
+		t.Run(string(mode), func(t *testing.T) {
+			f := newEvidenceFixture(t, mode, true, 4)
+			f.opts.ReceiptEmitter, _, _ = newTestReceiptEmitter(t)
+			f.opts.EgressEvidenceDestRef = "wrong.example"
+			msg := makeRequest(1, methodToolsCall, map[string]any{"name": "echo", "arguments": map[string]string{"text": mcpMarker}})
+			if dispatchEvidenceMessage(t, f.opts, msg) {
+				t.Fatal("rejected evidence forwarded")
+			}
+			if !f.run.Interrupted() {
+				t.Fatal("writer rejection did not interrupt run")
+			}
+			f.report(t, true, "unverified", 0)
+		})
+	}
+}
+
+func TestMCPEgressEvidenceSession(t *testing.T) {
+	for _, action := range []string{config.ActionWarn, config.ActionBlock} {
+		t.Run(action, func(t *testing.T) {
+			f := newEvidenceFixture(t, egressevidence.TransportMCPStdio, false, 4)
+			cfg := ceeWindowMCPConfig(t, action, 128)
+			f.opts.CEE = NewCEEDeps(cfg.CrossRequestDetection, metrics.New())
+			defer f.opts.CEE.Close()
+			for i, piece := range []string{"BENIGN_EGRESS_", "MARKER"} {
+				msg := string(mcpChunkedCEERequest(i+1, piece))
+				sent := dispatchEvidenceMessage(t, f.opts, msg)
+				if sent != (i == 0 || action == config.ActionWarn) {
+					t.Fatalf("piece %d: forwarded=%t", i, sent)
+				}
+			}
+			d := f.report(t, true, "findings", 1)[0]
+			if !strings.HasSuffix(string(d.SiteID), sessionSite) || (d.Outcome.Release == egressevidence.ReleaseComplete) != (action == config.ActionWarn) {
+				t.Fatalf("unexpected session decision %+v", d)
+			}
+		})
+	}
+}
+
+func TestMCPEgressEvidenceSites(t *testing.T) {
+	for _, tc := range []struct{ site, msg string }{
+		{rawSite, `{"jsonrpc":"2.0","id":1,"method":"ping","params":{"data":"BENIGN_EGRESS_MARKER"}}`},
+		{splitSite, `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"echo","arguments":{"a":"BENIGN_EGRESS_","b":"MARKER"}}}`},
+		{resourceSite, `{"jsonrpc":"2.0","id":1,"method":"resources/read","params":{"uri":"https://api.vendor.example/BENIGN_EGRESS_MARKER"}}`},
+		{a2aSite, `{"jsonrpc":"2.0","id":1,"method":"SendMessage","params":{"message":{"parts":[{"text":"BENIGN_EGRESS_MARKER"}]}}}`},
+		{headersSite, ""},
+		{a2aHeadersSite, ""},
+		{upstreamSite, ""},
+	} {
+		t.Run(tc.site, func(t *testing.T) {
+			f := newEvidenceFixture(t, egressevidence.TransportMCPHTTPListener, false, 8)
+			tr := f.opts.beginEgress()
+			ctx := tr.withContext(t.Context())
+			sc := f.opts.Scanner
+			switch tc.site {
+			case headersSite:
+				h := http.Header{"Authorization": []string{mcpMarker}}
+				if scanMCPListenerHeadersForTarget(ctx, h, sc, nil, f.target.String()) == nil {
+					t.Fatal("missed header")
+				}
+			case upstreamSite:
+				_, err := tr.upstreamGate(ctx, f.target.String()+"/"+mcpMarker, http.MethodPost, f.opts)
+				if err != nil {
+					t.Fatal(err)
+				}
+			case a2aHeadersSite:
+				cfg := f.cfg.A2AScanning
+				cfg.Enabled = true
+				h := http.Header{"A2a-Extensions": []string{f.target.String() + "/" + mcpMarker}}
+				result := ScanA2AHeaders(ctx, h, sc, &cfg)
+				tr.observe(a2aHeadersSite, result.EgressObservation(), result.DLPFindings)
+			default:
+				f.opts.egress = tr
+				cfg := f.cfg.A2AScanning
+				cfg.Enabled = true
+				f.opts.A2ACfg = &cfg
+				_ = scanHTTPInputDecision([]byte(tc.msg), io.Discard, "session", "audit", f.opts)
+			}
+			tr.close()
+			for _, d := range f.report(t, true, "findings", len(tr.findings)) {
+				if strings.HasSuffix(string(d.SiteID), tc.site) {
+					return
+				}
+			}
+			t.Fatalf("missing %s in %+v", tc.site, tr.findings)
+		})
+	}
+}
+
+func TestMCPEgressEvidenceHeaderPermit(t *testing.T) {
+	f := newEvidenceFixture(t, egressevidence.TransportMCPHTTPListener, true, 4)
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, f.target.String(), nil)
+	req.Header.Set(listenerAuthorization, "Bearer "+fakeGitHubToken())
+	tr := f.opts.beginEgress()
+	defer tr.close()
+	if !tr.outgoingHeaders(req, f.opts.Scanner) {
+		t.Fatal("valid audience decision rejected")
+	}
+	tr.finish(true, true)
+	d := f.report(t, true, "findings", 1)[0]
+	if d.FindingDisposition != egressevidence.FindingAuthorize || d.Authorization.Origin != egressevidence.PolicyOriginOperator || d.Outcome.ByteForm != egressevidence.ByteFormOriginal {
+		t.Fatalf("unexpected permit: %+v", d)
+	}
+}
+
+func TestMCPEgressEvidenceDestination(t *testing.T) {
+	f := newEvidenceFixture(t, egressevidence.TransportMCPHTTPUpstream, false, 3)
+	for _, host := range []string{mcpMarker + ".example", "example..invalid", "-invalid.example", "invalid_name.example", ""} {
+		if ref, hidden := MCPEgressDestination(f.opts.Scanner, &url.URL{Host: host}); ref != "" || hidden == nil {
+			t.Fatalf("exposed host %s", host)
+		}
+	}
+	if ref, hidden := MCPEgressDestination(f.opts.Scanner, &url.URL{Host: "API.VENDOR.EXAMPLE"}); ref != "api.vendor.example" || hidden != nil {
+		t.Fatalf("host=%s hidden=%v", ref, hidden)
+	}
+	tr := f.opts.beginEgress()
+	defer tr.close()
+	d := tr.decision(mcpFinding{suffix: argumentsSite, pattern: "sample", auth: egressevidence.Authorization{Kind: egressevidence.AuthorizationNone}}, receiptcontent.NewGeneratedID().String(), true)
+	d.PersistencePolicy = egressevidence.PersistenceBestEffort
+	d.DestinationRef = ""
+	d.DestinationRedaction = &egressevidence.DestinationRedaction{Reason: egressevidence.DestinationClassifiedSensitive}
+	auth := AuthorizeMCPEgressDecision(f.run.Registry(), f.cfg, f.opts.Scanner, d.Transport, "", d.DestinationRedaction, f.target)
+	if !auth(d) {
+		t.Fatal("sensitive reference denied")
+	}
+	d.PersistencePolicy = egressevidence.PersistenceRequired
+	if auth(d) {
+		t.Fatal("wrong persistence accepted")
+	}
+}
