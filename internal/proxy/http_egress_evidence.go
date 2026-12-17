@@ -357,13 +357,19 @@ func (p *Proxy) newHTTPEgressFrom(ctx context.Context, cfg *config.Config, sc *s
 		}
 		if policy.scanner != nil && policy.scanner != sc {
 			// The server-policy scanner also classifies the destination, so a
-			// host either policy treats as sensitive is withheld. A retired
-			// scanner means a reload published a newer policy.
-			policyRelease, pinned := policy.scanner.BeginUse()
+			// host either policy treats as sensitive is withheld. A replaced
+			// scanner means a reload published a newer policy, including a
+			// profile-only change the global hash doesn't cover.
+			var policyRelease func()
+			pinned := false
+			if policy.scanner == p.scannerPtr.Load() {
+				policyRelease, pinned = policy.scanner.BeginUse()
+			}
 			if !pinned {
 				t.close()
 				if !cfgRequired {
-					return nil
+					// Interrupt the run only if this request goes on to forward.
+					return &httpEgressTracker{transport: tr, mismatchRun: run, reverseEgressTracker: reverseEgressTracker{ctx: ctx, sc: sc, upstream: u}}
 				}
 				return &httpEgressTracker{failed: true, policyStale: true, transport: tr, reverseEgressTracker: reverseEgressTracker{ctx: ctx, required: true, sc: sc, upstream: u}}
 			}
@@ -474,6 +480,20 @@ func (t *httpEgressTracker) finishForwarded(ctx context.Context, wrote bool) {
 	t.reverseEgressTracker.finishForwarded(ctx, wrote)
 }
 
+// settleUnreleasedTunnel closes an intercepted CONNECT decision without
+// claiming release: inner requests open the upstream connection and record
+// their own release. An incomplete check at the tunnel still leaves the run
+// unverified.
+func (t *httpEgressTracker) settleUnreleasedTunnel() {
+	if t == nil {
+		return
+	}
+	if t.unverified || t.unverifiedURL {
+		t.recordIncompleteInspection()
+	}
+	t.close()
+}
+
 func (t *httpEgressTracker) reject() {
 	t.recordIncompleteInspection()
 	t.failed = t.required
@@ -515,10 +535,14 @@ func (t *httpEgressTracker) record(site httpEgressSite, class ev.PatternClass, r
 			return
 		}
 		if ticket != nil {
-			_ = ticket.Finish(outcomeWriteContext(t.ctx), ev.Outcome{
+			// A lost outcome is lost evidence: under require_receipts the
+			// request must not leave without it.
+			if err := ticket.Finish(outcomeWriteContext(t.ctx), ev.Outcome{
 				Release:  ev.ReleaseNone,
 				ByteForm: ev.ByteFormNone,
-			})
+			}); err != nil {
+				t.reject()
+			}
 		}
 		return
 	}

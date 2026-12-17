@@ -2293,16 +2293,180 @@ func TestHTTPProxyEgressProfileDestinationUsesServerClassification(t *testing.T)
 	if d := build(t.Context()); d.DestinationRef != httpTestHost || d.DestinationRedaction != nil {
 		t.Fatalf("server request destination = %q/%v, want clear host", d.DestinationRef, d.DestinationRedaction)
 	}
+	// The pinned server scanner is the live one until a reload replaces it.
+	live := p.scannerPtr.Load()
+	p.scannerPtr.Store(serverSc)
+	t.Cleanup(func() { p.scannerPtr.Store(live) })
 	ctx := context.WithValue(t.Context(), httpEgressPolicyKey{}, httpEgressPolicy{hash: cfg.CanonicalPolicyHash(), scanner: serverSc})
 	if d := build(ctx); d.DestinationRef != "" || d.DestinationRedaction == nil {
 		t.Fatalf("profile request destination = %q/%v, want withheld by server classification", d.DestinationRef, d.DestinationRedaction)
 	}
-	// A retired server scanner means a newer policy was published.
-	retired := scanner.MustNew(serverCfg)
-	retired.Close()
-	stale := context.WithValue(t.Context(), httpEgressPolicyKey{}, httpEgressPolicy{hash: cfg.CanonicalPolicyHash(), scanner: retired})
-	if tr := p.newHTTPEgress(stale, cfg, profileSc, u, egressevidence.TransportForward); tr != nil {
-		tr.close()
-		t.Fatal("best-effort tracker kept a retired server scanner")
+	// A replaced server scanner means a reload published a newer policy, even
+	// when the global hash is unchanged (a profile-only edit).
+	replaced := scanner.MustNew(serverCfg)
+	t.Cleanup(replaced.Close)
+	stale := context.WithValue(t.Context(), httpEgressPolicyKey{}, httpEgressPolicy{hash: cfg.CanonicalPolicyHash(), scanner: replaced})
+	tr := p.newHTTPEgress(stale, cfg, profileSc, u, egressevidence.TransportForward)
+	if tr == nil || tr.failed || tr.mismatchRun == nil || tr.run != nil {
+		t.Fatal("best-effort stale profile request must defer interrupting the run instead of signing into it")
+	}
+	tr.close()
+}
+
+// Required mode refuses a profile request whose server scanner was replaced,
+// releases its run pin, and leaves the healthy run uninterrupted.
+func TestHTTPProxyEgressProfileReplacedScannerRefusesRequired(t *testing.T) {
+	p, cfg, profileSc := httpEvidenceProxy(t, config.ActionWarn, true)
+	run, _ := attachHTTPTestRun(t, p, cfg, profileSc, 10, false)
+	replaced := scanner.MustNew(cfg)
+	t.Cleanup(replaced.Close)
+	stale := context.WithValue(t.Context(), httpEgressPolicyKey{}, httpEgressPolicy{hash: cfg.CanonicalPolicyHash(), scanner: replaced})
+	tr := p.newHTTPEgress(stale, cfg, profileSc, &url.URL{Scheme: schemeHTTPS, Host: httpTestHost}, egressevidence.TransportForward)
+	if tr == nil || !tr.failed || !tr.policyStale {
+		t.Fatal("required stale profile request was not refused as stale")
+	}
+	w := httptest.NewRecorder()
+	if !tr.refuse(w, "req-test") || w.Header().Get("Connection") != "close" {
+		t.Fatal("stale refusal did not ask the client to reconnect")
+	}
+	tr.close()
+	if run.Interrupted() {
+		t.Fatal("stale profile refusal interrupted the healthy run")
+	}
+	retire, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	if !run.BeginRetire(retire) {
+		t.Fatal("stale refusal kept its run pin")
+	}
+}
+
+// A proxy-only header record settles its outcome immediately. If that outcome
+// can't be written, a required request must be refused before it leaves.
+func TestHTTPProxyEgressProxyOnlyHeaderOutcomeFailureRefusesRequired(t *testing.T) {
+	p, cfg, sc := httpEvidenceProxy(t, config.ActionWarn, true)
+	// Admit the intent, then refuse to sign its outcome.
+	attachHTTPTestRunWithAuthorize(t, p, cfg, sc, 10, func(d egressevidence.Decision) bool { return d.Phase != egressevidence.PhaseOutcome })
+	tr := p.newHTTPEgress(t.Context(), cfg, sc, &url.URL{Scheme: schemeHTTPS, Host: httpTestHost}, egressevidence.TransportFetch)
+	if tr == nil || tr.failed {
+		t.Fatal("tracker unavailable")
+	}
+	defer tr.close()
+	tr.record(httpHeaders, egressevidence.PatternConfigured, "dlp.test", egressevidence.FindingObserve, egressevidence.ByteFormOriginal, egressevidence.Authorization{Kind: egressevidence.AuthorizationNone})
+	if !tr.failed {
+		t.Fatal("required tracker forwarded after its outcome record failed to write")
+	}
+}
+
+// An intercepted CONNECT opens no upstream connection at the tunnel, so its
+// pending decision closes as unreleased; a passthrough tunnel settles at the
+// upstream dial. Neither depends on the client acknowledgment.
+func TestHTTPProxyEgressConnectSettlesAtUpstreamBoundary(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		want egressevidence.Release
+	}{{"intercept", egressevidence.ReleaseNone}, {"passthrough", egressevidence.ReleaseComplete}} {
+		t.Run(tc.name, func(t *testing.T) {
+			p, cfg, sc := httpEvidenceProxy(t, config.ActionWarn, false)
+			run, dir := attachHTTPTestRun(t, p, cfg, sc, 10, false)
+			tr := p.newHTTPEgress(t.Context(), cfg, sc, &url.URL{Scheme: schemeHTTPS, Host: httpTestHost}, egressevidence.TransportConnect)
+			if tr == nil || tr.failed {
+				t.Fatal("tracker unavailable")
+			}
+			tr.record(httpTarget, egressevidence.PatternConfigured, "dlp.test", egressevidence.FindingObserve, egressevidence.ByteFormOriginal, egressevidence.Authorization{Kind: egressevidence.AuthorizationNone})
+			if tc.name == "intercept" {
+				tr.settleUnreleasedTunnel()
+			} else {
+				tr.finishForwarded(t.Context(), true)
+				tr.close()
+			}
+			if run.Interrupted() {
+				t.Fatal("clean tunnel settlement interrupted the run")
+			}
+			if d := httpDecisions(t, run, dir, 1)[0]; d.Outcome.Release != tc.want {
+				t.Fatalf("outcome release = %s, want %s", d.Outcome.Release, tc.want)
+			}
+		})
+	}
+}
+
+// End to end: an intercepted CONNECT with a warn-only finding on its target
+// signs the tunnel decision as unreleased; the inner request signs its own
+// upstream release.
+func TestHTTPProxyEgressInterceptedConnectDoesNotClaimTunnelRelease(t *testing.T) {
+	e := newDelegationEnv(t, func(c *config.Config) {
+		c.ForwardProxy.Enabled = true
+		c.APIAllowlist = nil
+		c.DNS.HostOverrides = map[string][]string{delegationSourceHost: {"127.0.0.1"}}
+		c.FetchProxy.Monitoring.IssuedRedirectDelegations = nil
+		c.DLP.Patterns = append(c.DLP.Patterns, config.DLPPattern{Name: "WarnHost", Regex: `vendor`, Severity: config.SeverityLow, Action: config.ActionWarn})
+	})
+	e.status.Store(http.StatusOK)
+	e.p.certCachePtr.Store(e.cache)
+	e.p.tlsTransport = e.rt.(*http.Transport)
+	run, dir := attachHTTPTestRun(t, e.p, e.cfg, e.sc, 10, false)
+	srv := httptest.NewServer(e.p.buildHandler(http.NewServeMux()))
+	defer srv.Close()
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	conn, err := (&net.Dialer{}).DialContext(ctx, "tcp", srv.Listener.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = conn.Close() }()
+	_ = conn.SetDeadline(time.Now().Add(10 * time.Second))
+	target := delegationSourceHost + ":443"
+	if _, err := fmt.Fprintf(conn, "CONNECT %s HTTP/1.1\r\nHost: %s\r\n\r\n", target, target); err != nil {
+		t.Fatal(err)
+	}
+	reader := bufio.NewReader(conn)
+	resp, err := http.ReadResponse(reader, &http.Request{Method: http.MethodConnect})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("CONNECT status %d", resp.StatusCode)
+	}
+	tunnel := tls.Client(readerConn{Reader: reader, Conn: conn}, &tls.Config{RootCAs: e.pool, ServerName: delegationSourceHost, MinVersion: tls.VersionTLS12})
+	if err := tunnel.HandshakeContext(ctx); err != nil {
+		t.Fatal(err)
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, delegationSourceURL(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Close = true
+	if err := req.Write(tunnel); err != nil {
+		t.Fatal(err)
+	}
+	inner, err := http.ReadResponse(bufio.NewReader(tunnel), req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = io.Copy(io.Discard, inner.Body)
+	_ = inner.Body.Close()
+	_ = tunnel.Close()
+	retire, stop := context.WithTimeout(t.Context(), 5*time.Second)
+	defer stop()
+	if !run.BeginRetire(retire) {
+		t.Fatal("tunnel retained the writer")
+	}
+	var sawConnect, sawInner bool
+	for _, d := range httpDecisions(t, run, dir, 2) {
+		switch d.Transport {
+		case egressevidence.TransportConnect:
+			sawConnect = true
+			if d.Outcome.Release != egressevidence.ReleaseNone {
+				t.Fatalf("intercepted CONNECT claimed tunnel release %s", d.Outcome.Release)
+			}
+		case egressevidence.TransportIntercept:
+			sawInner = true
+			if d.Outcome.Release != egressevidence.ReleaseComplete {
+				t.Fatalf("inner request release = %s, want complete", d.Outcome.Release)
+			}
+		}
+	}
+	if !sawConnect || !sawInner {
+		t.Fatalf("decisions connect=%v inner=%v", sawConnect, sawInner)
 	}
 }

@@ -286,9 +286,19 @@ func (p *Proxy) newWSEgressTrackerForPolicy(ctx context.Context, cfg *config.Con
 			break
 		}
 		if policy, _ := ctx.Value(httpEgressPolicyKey{}).(httpEgressPolicy); policy.scanner != nil && policy.scanner != sc {
-			// A retired server scanner means a reload published a newer policy.
-			policyRelease, pinned := policy.scanner.BeginUse()
+			// A replaced server scanner means a reload published a newer
+			// policy, including a profile-only change the global hash misses.
+			var policyRelease func()
+			pinned := false
+			if policy.scanner == p.scannerPtr.Load() {
+				policyRelease, pinned = policy.scanner.BeginUse()
+			}
 			if !pinned {
+				// Same as a stale socket: best-effort records the untracked gap,
+				// required mode refuses without touching the healthy run.
+				if !t.required {
+					run.Interrupt()
+				}
 				release()
 				break
 			}

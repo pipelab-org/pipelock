@@ -889,6 +889,11 @@ func (p *Proxy) handleConnect(w http.ResponseWriter, r *http.Request) {
 	} else {
 		targetConn, err = p.ssrfSafeDialContext(dialCtx, "tcp", target)
 		p.confirmObservedEffect(r.Context(), allowReceipt, tunnelEffect, targetConn != nil && err == nil)
+		if targetConn != nil && err == nil {
+			// The upstream connection is the release at the tunnel boundary.
+			// A later client acknowledgment or SNI check can't undo it.
+			evidence.finishForwarded(r.Context(), true)
+		}
 	}
 	if err != nil {
 		var ssrfErr *ssrfDialBlockError
@@ -999,8 +1004,12 @@ func (p *Proxy) handleConnect(w http.ResponseWriter, r *http.Request) {
 		_, handshakeErr = io.WriteString(clientConn, "HTTP/1.1 200 Connection Established\r\n\r\n")
 	}
 
-	if evidence != nil {
-		evidence.finishForwarded(r.Context(), handshakeErr == nil)
+	// Passthrough decisions settled at the upstream dial. An intercepted
+	// tunnel opens no upstream connection here; each inner request records
+	// its own release, so the tunnel decision closes as unreleased.
+	if shouldIntercept {
+		evidence.settleUnreleasedTunnel()
+	} else {
 		evidence.close()
 	}
 	if p.receiptEffects.enabled && handshakeErr != nil {

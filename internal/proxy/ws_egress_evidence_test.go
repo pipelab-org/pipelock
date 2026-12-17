@@ -1276,16 +1276,42 @@ func TestWebSocketEgressProfileDestinationUsesServerClassification(t *testing.T)
 	if d := build(t.Context()); d.DestinationRef != "api.vendor.example" || d.DestinationRedaction != nil {
 		t.Fatalf("server frame destination = %q/%v, want clear host", d.DestinationRef, d.DestinationRedaction)
 	}
+	live := f.p.scannerPtr.Load()
+	f.p.scannerPtr.Store(serverSc)
+	t.Cleanup(func() { f.p.scannerPtr.Store(live) })
 	ctx := context.WithValue(t.Context(), httpEgressPolicyKey{}, httpEgressPolicy{hash: cfg.CanonicalPolicyHash(), scanner: serverSc})
 	if d := build(ctx); d.DestinationRef != "" || d.DestinationRedaction == nil {
 		t.Fatalf("profile frame destination = %q/%v, want withheld by server classification", d.DestinationRef, d.DestinationRedaction)
 	}
-	retired := scanner.MustNew(serverCfg)
-	retired.Close()
-	stale := context.WithValue(t.Context(), httpEgressPolicyKey{}, httpEgressPolicy{hash: cfg.CanonicalPolicyHash(), scanner: retired})
-	if tr := f.p.newWSEgressTrackerForPolicy(stale, cfg, cfg.CanonicalPolicyHash(), profileSc, target); tr == nil || !tr.failed {
-		t.Fatal("tracker kept a retired server scanner")
-	} else {
-		tr.close()
+	replaced := scanner.MustNew(serverCfg)
+	t.Cleanup(replaced.Close)
+	stale := context.WithValue(t.Context(), httpEgressPolicyKey{}, httpEgressPolicy{hash: cfg.CanonicalPolicyHash(), scanner: replaced})
+	tr := f.p.newWSEgressTrackerForPolicy(stale, cfg, cfg.CanonicalPolicyHash(), profileSc, target)
+	if tr == nil || !tr.failed || tr.refused() {
+		t.Fatal("best-effort tracker kept a replaced server scanner or refused the frame")
+	}
+	tr.close()
+	if !f.ptr.Load().Interrupted() {
+		t.Fatal("best-effort stale profile frame did not mark the run unverified")
+	}
+}
+
+// Required mode refuses a profile frame whose server scanner was replaced
+// without interrupting the healthy run.
+func TestWebSocketEgressProfileReplacedScannerRefusesRequired(t *testing.T) {
+	f := newWSEvidenceFixture(t, nil)
+	run := f.startWithRequired(t, "ws-profile-required", true)
+	cfg := f.p.CurrentConfig().Clone()
+	cfg.FlightRecorder.RequireReceipts = true
+	replaced := scanner.MustNew(cfg)
+	t.Cleanup(replaced.Close)
+	stale := context.WithValue(t.Context(), httpEgressPolicyKey{}, httpEgressPolicy{hash: cfg.CanonicalPolicyHash(), scanner: replaced})
+	tr := f.p.newWSEgressTrackerForPolicy(stale, cfg, cfg.CanonicalPolicyHash(), f.p.ScannerPtr().Load(), &url.URL{Scheme: "wss", Host: "api.vendor.example"})
+	if tr == nil || !tr.refused() {
+		t.Fatal("required stale profile frame was not refused")
+	}
+	tr.close()
+	if run.Interrupted() {
+		t.Fatal("stale profile refusal interrupted the healthy run")
 	}
 }
