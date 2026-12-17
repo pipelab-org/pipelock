@@ -1996,7 +1996,7 @@ func newInterceptHandler(
 					return
 				}
 			}
-			var headerObservation httpEgressObservation
+			headerObservation := httpEgressObservation{collectInformational: evidence != nil}
 			headerCheck := ic.Metrics.BeginEgressCheck()
 			headerResult := scanRequestHeadersForTargetWithAudience(context.WithValue(headerObservation.withContext(r.Context()), headerDLPMethodKey{}, r.Method), scanHeaders, ic.Config, ic.Scanner, targetURL, func(match scanner.TextDLPMatch, reason string) {
 				if ic.Logger != nil {
@@ -2019,7 +2019,10 @@ func newInterceptHandler(
 			headerCheckStatus := headerObservation.header(headerResult)
 			headerCheck.Finish(headerCheckStatus)
 			evidence.check(headerCheckStatus)
-			if headerResult == nil || headerResult.Clean {
+			if headerResult != nil && (headerResult.ScanError != "" || headerResult.CredentialAudienceReceiptErr != nil) {
+				evidence.incomplete()
+			}
+			if len(headerObservation.informational) > 0 {
 				evidence.matches(httpHeaders, headerObservation.informational, false, egressevidence.ByteFormOriginal)
 			}
 			if headerResult != nil && headerResult.ScanError != "" && !bodyResultHasFinding(*headerResult) && refuseTextDLPScanErrorForContext(r.Context(), w, ic.Logger, actx, ic.RequestID, scanner.ErrTextDLPIncomplete) {

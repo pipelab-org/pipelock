@@ -162,8 +162,10 @@ func (p *Proxy) SetHTTPEgressEvidenceRotate(fn func(*egresswriter.Run) (*egressw
 
 type httpEgressTracker struct {
 	reverseEgressTracker
-	transport ev.Transport
-	failed    bool
+	transport   ev.Transport
+	failed      bool
+	policyStale bool
+	unverified  bool
 }
 
 func (p *Proxy) newHTTPEgress(ctx context.Context, cfg *config.Config, sc *scanner.Scanner, u *url.URL, tr ev.Transport) *httpEgressTracker {
@@ -184,12 +186,13 @@ func (p *Proxy) newHTTPEgress(ctx context.Context, cfg *config.Config, sc *scann
 			continue
 		}
 		if !ok || !run.MatchesPolicy(hash, cfgRequired) || effectiveRequired != cfgRequired {
+			stale := ok && (!run.MatchesPolicy(hash, cfgRequired) || effectiveRequired != cfgRequired)
 			release()
 			if !effectiveRequired {
 				run.Interrupt()
 				return nil
 			}
-			return &httpEgressTracker{failed: true, transport: tr, reverseEgressTracker: reverseEgressTracker{ctx: ctx, required: true, sc: sc, upstream: u}}
+			return &httpEgressTracker{failed: true, policyStale: stale, transport: tr, reverseEgressTracker: reverseEgressTracker{ctx: ctx, required: true, sc: sc, upstream: u}}
 		}
 		t := &httpEgressTracker{
 			transport: tr,
@@ -236,7 +239,14 @@ func (t *httpEgressTracker) refuse(w http.ResponseWriter, requestID string) bool
 		return false
 	}
 	err := newReceiptEmissionBlockedRequest(egresswriter.ErrWriterUnavailable)
-	writeBlockedError(w, blockInfoFor(blockreason.ReceiptEmissionFailed, err.layer).WithRequestID(requestID), err.reason, http.StatusForbidden)
+	reason := err.reason
+	if t.policyStale {
+		// Close stale keep-alive connections (such as long-lived intercepted
+		// tunnels) so clients reconnect under the reloaded policy.
+		w.Header().Set("Connection", "close")
+		reason = "egress policy reloaded; reconnect required"
+	}
+	writeBlockedError(w, blockInfoFor(blockreason.ReceiptEmissionFailed, err.layer).WithRequestID(requestID), reason, http.StatusForbidden)
 	return true
 }
 
@@ -247,9 +257,30 @@ func (t *httpEgressTracker) incomplete() {
 }
 
 func (t *httpEgressTracker) check(status metrics.EgressResult) {
-	if t != nil && (status == metrics.EgressUnverified || status == metrics.EgressFindingIncomplete || t.ctx.Err() != nil) {
+	if t == nil {
+		return
+	}
+	if t.ctx.Err() != nil {
+		t.recordIncompleteInspection()
+		return
+	}
+	// Record unverified status without interrupting immediately so non-DLP
+	// refusals (blocklist, allowlist, SSRF, rate limit) that release zero
+	// bytes never poison the shared run. If the request forwards, RoundTrip
+	// or finishForwarded escalates unverified into a run interruption.
+	if status == metrics.EgressUnverified || status == metrics.EgressFindingIncomplete {
+		t.unverified = true
+	}
+}
+
+func (t *httpEgressTracker) finishForwarded(ctx context.Context, wrote bool) {
+	if t == nil {
+		return
+	}
+	if t.unverified {
 		t.recordIncompleteInspection()
 	}
+	t.reverseEgressTracker.finishForwarded(ctx, wrote)
 }
 
 func (t *httpEgressTracker) reject() {
@@ -324,6 +355,9 @@ func (t *httpEgressTracker) urlResult(site httpEgressSite, result scanner.Result
 	if t == nil {
 		return
 	}
+	if scanner.IsURLInspectionLimitResult(result) {
+		t.incomplete()
+	}
 	t.audience(site, result.CredentialAudienceAllows)
 	if !result.Allowed && !scanner.IsURLInspectionLimitResult(result) && (result.Scanner == scanner.ScannerDLP || result.Scanner == scanner.ScannerCoreDLP) {
 		class := ev.PatternConfigured
@@ -354,6 +388,9 @@ func (t *httpEgressTracker) body(r BodyScanResult, blocked bool) {
 	if t == nil {
 		return
 	}
+	if r.ScanError != "" || r.FileInspectionIncomplete != "" || r.FileInspectionBlock || r.UnscannedEncoding || r.RedactionBlockReason != "" || r.CredentialAudienceReceiptErr != nil {
+		t.incomplete()
+	}
 	class := reversePatternClass(r.DLPMatches)
 	form := ev.ByteFormOriginal
 	if !blocked && (redactionRewriteCount(r.RedactionReport) > 0 || r.RedactedDLPOnly) {
@@ -376,6 +413,9 @@ func (t *httpEgressTracker) body(r BodyScanResult, blocked bool) {
 func (t *httpEgressTracker) a2a(site httpEgressSite, r mcp.A2AScanResult, cfg *config.Config) {
 	if t == nil {
 		return
+	}
+	if r.InspectionIncomplete {
+		t.incomplete()
 	}
 	status := r.EgressObservation()
 	t.check(status)
@@ -435,6 +475,9 @@ type httpEgressTransport struct {
 }
 
 func (e httpEgressTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+	if e.tracker != nil && e.tracker.unverified {
+		e.tracker.recordIncompleteInspection()
+	}
 	req, finish := e.tracker.trackForward(r)
 	defer finish()
 	return e.base.RoundTrip(req)

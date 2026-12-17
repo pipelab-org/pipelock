@@ -3402,7 +3402,7 @@ func (p *Proxy) evalHeaderDLP(ctx context.Context, e headerDLPParams) (blocked b
 	if metricAgent == "" {
 		metricAgent = e.actx.Agent()
 	}
-	var headerObservation httpEgressObservation
+	headerObservation := httpEgressObservation{collectInformational: e.egress != nil}
 	headerCheck := p.metrics.BeginEgressCheck()
 	headerResult := scanRequestHeadersWithAudience(headerObservation.withContext(ctx), e.headers, e.cfg, e.sc, e.target, e.cfg.Suppress, func(match scanner.TextDLPMatch, reason string) {
 		if e.logger != nil {
@@ -3425,9 +3425,11 @@ func (p *Proxy) evalHeaderDLP(ctx context.Context, e headerDLPParams) (blocked b
 		return false, false, "", nil
 	}
 	if headerResult.ScanError != "" && !bodyResultHasFinding(*headerResult) {
+		e.egress.incomplete()
 		return false, false, "", scanner.ErrTextDLPIncomplete
 	}
 	if headerResult.CredentialAudienceReceiptErr != nil {
+		e.egress.incomplete()
 		return false, false, "", headerResult.CredentialAudienceReceiptErr
 	}
 	if headerResult.Clean {
@@ -3449,7 +3451,13 @@ func (p *Proxy) evalHeaderDLP(ctx context.Context, e headerDLPParams) (blocked b
 	// An unfinished header scan is not forwarded, including when a finding
 	// was already recorded above and the configured action would only warn.
 	blocked = headerDLPStopsRequest(headerResult.ScanError, headerHardBlock, action, e.cfg.EnforceEnabled())
+	if headerResult.ScanError != "" {
+		e.egress.incomplete()
+	}
 	e.egress.matches(httpHeaders, headerResult.DLPMatches, blocked, egressevidence.ByteFormOriginal)
+	if len(headerObservation.informational) > 0 {
+		e.egress.matches(httpHeaders, headerObservation.informational, false, egressevidence.ByteFormOriginal)
+	}
 	if blocked {
 		p.metrics.RecordBlocked(e.hostname, "header_dlp", time.Since(e.start), metricAgent)
 		return true, true, reason, nil

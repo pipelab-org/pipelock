@@ -1256,7 +1256,7 @@ func New(cfg *config.Config, logger *audit.Logger, sc *scanner.Scanner, m *metri
 			// net/http copies custom headers to redirected requests. Recheck
 			// destination-bound credentials against this hop before dispatch.
 			if currentCfg.RequestBodyScanning.Enabled && currentCfg.RequestBodyScanning.ScanHeaders {
-				var headerObservation httpEgressObservation
+				headerObservation := httpEgressObservation{collectInformational: evidence != nil}
 				headerCheck := p.metrics.BeginEgressCheck()
 				var onAllow func([]scanner.CredentialAudienceAllow) error
 				if evidence != nil {
@@ -1269,7 +1269,10 @@ func New(cfg *config.Config, logger *audit.Logger, sc *scanner.Scanner, m *metri
 				headerCheckStatus := headerObservation.header(headerResult)
 				headerCheck.Finish(headerCheckStatus)
 				evidence.check(headerCheckStatus)
-				if headerResult == nil || headerResult.Clean {
+				if headerResult != nil && (headerResult.ScanError != "" || headerResult.CredentialAudienceReceiptErr != nil) {
+					evidence.incomplete()
+				}
+				if len(headerObservation.informational) > 0 {
 					evidence.matches(httpRedirectHeaders, headerObservation.informational, false, egressevidence.ByteFormOriginal)
 				}
 				if headerResult != nil {

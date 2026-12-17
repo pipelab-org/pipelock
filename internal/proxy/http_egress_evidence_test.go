@@ -40,6 +40,11 @@ const (
 
 func httpEvidenceProxy(t *testing.T, action string, required bool) (*Proxy, *config.Config, *scanner.Scanner) {
 	t.Helper()
+	return httpEvidenceProxyWith(t, action, required, nil)
+}
+
+func httpEvidenceProxyWith(t *testing.T, action string, required bool, configure func(*config.Config)) (*Proxy, *config.Config, *scanner.Scanner) {
+	t.Helper()
 	cfg := config.Defaults()
 	cfg.Internal = nil
 	cfg.SSRF.IPAllowlist = []string{"127.0.0.0/8", "::1/128"}
@@ -56,6 +61,9 @@ func httpEvidenceProxy(t *testing.T, action string, required bool) (*Proxy, *con
 	cfg.RequestBodyScanning.HeaderMode = config.HeaderModeAll
 	cfg.FlightRecorder.Enabled = true
 	cfg.FlightRecorder.RequireReceipts = required
+	if configure != nil {
+		configure(cfg)
+	}
 	cfg.ApplyDefaults()
 	cfg.DLP.Patterns = append(cfg.DLP.Patterns, audienceReceiptTestPattern(httpTestHost))
 
@@ -67,7 +75,7 @@ func httpEvidenceProxy(t *testing.T, action string, required bool) (*Proxy, *con
 		t.Fatal(err)
 	}
 	t.Cleanup(p.Close)
-	return p, cfg, sc
+	return p, p.CurrentConfig(), sc
 }
 
 func attachHTTPTestRun(t *testing.T, p *Proxy, cfg *config.Config, sc *scanner.Scanner, limit int, reject bool) (*egresswriter.Run, string) {
@@ -778,6 +786,23 @@ func TestHTTPProxyEgressEvidenceInformationalHeaderAndWarnURL(t *testing.T) {
 		t.Fatalf("informational header decision = %+v outcome=%+v", d, d.Outcome)
 	}
 
+	// Co-occurring informational + enforced header match must record both (R1-F4).
+	runCo, dirCo := attachHTTPTestRun(t, p, cfg, sc, 10, false)
+	trCo := p.newHTTPEgress(t.Context(), cfg, sc, &url.URL{Scheme: schemeHTTPS, Host: httpTestHost}, egressevidence.TransportForward)
+	blockedCo, hadFindingCo, _, errCo := p.evalHeaderDLP(t.Context(), headerDLPParams{
+		headers: http.Header{"X-Info": []string{"INFO_HEADER_TOKEN"}, "X-Secret": []string{httpMarker}},
+		cfg:     cfg, sc: sc, logger: audit.NewNop(), hostname: httpTestHost, target: "https://" + httpTestHost + "/",
+		egress: trCo,
+	})
+	if errCo != nil || !blockedCo || !hadFindingCo {
+		t.Fatalf("co-occurring header: blocked=%t hadFinding=%t err=%v", blockedCo, hadFindingCo, errCo)
+	}
+	trCo.close()
+	dsCo := httpDecisions(t, runCo, dirCo, 2)
+	if dsCo[0].FindingDisposition != egressevidence.FindingBlock || dsCo[1].FindingDisposition != egressevidence.FindingObserve || dsCo[1].Outcome.Release != egressevidence.ReleaseNone {
+		t.Fatalf("co-occurring header decisions = %+v", dsCo)
+	}
+
 	// WarnMatches on a URL blocked by another layer stay FindingObserve and
 	// settle as ReleaseNone when the request closes without forwarding.
 	run2, dir2 := attachHTTPTestRun(t, p, cfg, sc, 10, false)
@@ -788,4 +813,325 @@ func TestHTTPProxyEgressEvidenceInformationalHeaderAndWarnURL(t *testing.T) {
 	if d2.FindingDisposition != egressevidence.FindingObserve || d2.Outcome.Release != egressevidence.ReleaseNone {
 		t.Fatalf("warn match on blocked URL = %+v outcome=%+v", d2, d2.Outcome)
 	}
+}
+
+func TestHTTPProxyEgressEvidenceNonDLPRefusalDoesNotInterruptRun(t *testing.T) {
+	p, cfg, sc := httpEvidenceProxyWith(t, config.ActionBlock, false, func(cfg *config.Config) {
+		cfg.FetchProxy.Monitoring.Blocklist = []string{"*.blocked.example"}
+	})
+
+	run, _ := attachHTTPTestRun(t, p, cfg, sc, 10, false)
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "http://x.blocked.example/path", nil)
+	w := httptest.NewRecorder()
+	p.handleForwardHTTP(w, req)
+	if w.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 blocklisted forward, got %d %s", w.Code, w.Body)
+	}
+	if run.Interrupted() {
+		t.Fatal("non-DLP URL refusal interrupted shared run even though zero bytes left")
+	}
+
+	// Unverified status that actually forwards still interrupts the run.
+	tr := p.newHTTPEgress(t.Context(), cfg, sc, &url.URL{Scheme: schemeHTTPS, Host: httpTestHost}, egressevidence.TransportForward)
+	tr.check(metrics.EgressUnverified)
+	if run.Interrupted() {
+		t.Fatal("unverified check interrupted before any bytes forwarded")
+	}
+	tr.finishForwarded(t.Context(), true)
+	tr.close()
+	if !run.Interrupted() {
+		t.Fatal("forwarding after unverified check must interrupt the run")
+	}
+}
+
+func TestHTTPProxyEgressEvidenceRequiredRefusalGates(t *testing.T) {
+	// Every transport gate must pass with a healthy legacy receipt emitter and
+	// healthy evidence writer, and fail closed (403, 0 upstream hits) when the
+	// evidence writer rejects.
+	t.Run("forward", func(t *testing.T) {
+		for _, reject := range []bool{false, true} {
+			p, cfg, sc := httpEvidenceProxy(t, config.ActionWarn, true)
+			p.receiptEmitterPtr.Store(newReceiptProxyHelper(t).emitter)
+			attachHTTPTestRun(t, p, cfg, sc, 10, reject)
+			var hits atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				hits.Add(1)
+				w.WriteHeader(http.StatusOK)
+			}))
+			defer srv.Close()
+			req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, srv.URL, strings.NewReader(httpMarker))
+			req.Header.Set("Content-Type", "text/plain")
+			w := httptest.NewRecorder()
+			p.handleForwardHTTP(w, req)
+			if reject != (w.Code == http.StatusForbidden) || reject != (hits.Load() == 0) {
+				t.Fatalf("forward reject=%t: status=%d hits=%d body=%s", reject, w.Code, hits.Load(), w.Body)
+			}
+		}
+	})
+
+	t.Run("fetch", func(t *testing.T) {
+		for _, reject := range []bool{false, true} {
+			p, cfg, sc := httpEvidenceProxy(t, config.ActionWarn, true)
+			p.receiptEmitterPtr.Store(newReceiptProxyHelper(t).emitter)
+			attachHTTPTestRun(t, p, cfg, sc, 10, reject)
+			var hits atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				hits.Add(1)
+				w.Header().Set("Content-Type", "text/plain")
+				_, _ = io.WriteString(w, "ok")
+			}))
+			defer srv.Close()
+			req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/fetch?url="+url.QueryEscape(srv.URL), nil)
+			req.Header.Set("X-Test", httpMarker)
+			w := httptest.NewRecorder()
+			p.handleFetch(w, req)
+			if reject != (w.Code == http.StatusForbidden) || reject != (hits.Load() == 0) {
+				t.Fatalf("fetch reject=%t: status=%d hits=%d body=%s", reject, w.Code, hits.Load(), w.Body)
+			}
+		}
+	})
+
+	t.Run("fetch_redirect", func(t *testing.T) {
+		for _, reject := range []bool{false, true} {
+			p, cfg, sc := httpEvidenceProxy(t, config.ActionWarn, true)
+			p.receiptEmitterPtr.Store(newReceiptProxyHelper(t).emitter)
+			attachHTTPTestRun(t, p, cfg, sc, 10, reject)
+			var hop2Hits atomic.Int32
+			hop2 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				hop2Hits.Add(1)
+				w.Header().Set("Content-Type", "text/plain")
+				_, _ = io.WriteString(w, "hop2")
+			}))
+			defer hop2.Close()
+			hop1 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				http.Redirect(w, r, hop2.URL+"/next", http.StatusFound)
+			}))
+			defer hop1.Close()
+			req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/fetch?url="+url.QueryEscape(hop1.URL), nil)
+			req.Header.Set("X-Test", httpMarker)
+			w := httptest.NewRecorder()
+			p.handleFetch(w, req)
+			if reject != (w.Code == http.StatusForbidden) || reject != (hop2Hits.Load() == 0) {
+				t.Fatalf("fetch_redirect reject=%t: status=%d hop2Hits=%d body=%s", reject, w.Code, hop2Hits.Load(), w.Body)
+			}
+		}
+	})
+
+	t.Run("connect", func(t *testing.T) {
+		for _, reject := range []bool{false, true} {
+			p, cfg, sc := httpEvidenceProxy(t, config.ActionWarn, true)
+			p.receiptEmitterPtr.Store(newReceiptProxyHelper(t).emitter)
+			attachHTTPTestRun(t, p, cfg, sc, 10, reject)
+			upstream := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+			defer upstream.Close()
+			srv := httptest.NewServer(http.HandlerFunc(p.handleConnect))
+			defer srv.Close()
+			conn, err := (&net.Dialer{}).DialContext(t.Context(), "tcp", srv.Listener.Addr().String())
+			if err != nil {
+				t.Fatal(err)
+			}
+			_ = conn.SetDeadline(time.Now().Add(time.Minute))
+			addr := upstream.Listener.Addr().String()
+			if _, err := fmt.Fprintf(conn, "CONNECT %s HTTP/1.1\r\nHost: %s\r\nX-Test: %s\r\n\r\n", addr, addr, httpMarker); err != nil {
+				t.Fatal(err)
+			}
+			resp, err := http.ReadResponse(bufio.NewReader(conn), &http.Request{Method: http.MethodConnect})
+			if err != nil {
+				t.Fatal(err)
+			}
+			_ = resp.Body.Close()
+			_ = conn.Close()
+			if reject != (resp.StatusCode == http.StatusForbidden) {
+				t.Fatalf("connect reject=%t: status=%d", reject, resp.StatusCode)
+			}
+		}
+	})
+
+	t.Run("intercept", func(t *testing.T) {
+		for _, reject := range []bool{false, true} {
+			var hits atomic.Int32
+			p, handler, _, target, ic := newTaintInterceptFixture(t, func(cfg *config.Config) {
+				cfg.RequestBodyScanning.Enabled = true
+				cfg.RequestBodyScanning.Action = config.ActionWarn
+				cfg.FlightRecorder.Enabled = true
+				cfg.FlightRecorder.RequireReceipts = true
+				cfg.DLP.Patterns = append(cfg.DLP.Patterns, config.DLPPattern{
+					Name: "BenignMarker", Regex: "BENIGN[_-]EGRESS[_-]MARKER", Severity: config.SeverityMedium,
+				})
+			})
+			ic.Scanner = scanner.MustNew(ic.Config)
+			t.Cleanup(ic.Scanner.Close)
+			p.receiptEmitterPtr.Store(newReceiptProxyHelper(t).emitter)
+			attachHTTPTestRun(t, p, ic.Config, ic.Scanner, 10, reject)
+			req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, target, strings.NewReader(httpMarker))
+			req.Header.Set("Content-Type", "text/plain")
+			w := httptest.NewRecorder()
+			handler.ServeHTTP(w, req)
+			if w.Code == http.StatusOK {
+				hits.Add(1)
+			}
+			if reject != (w.Code == http.StatusForbidden) || reject != (hits.Load() == 0) {
+				t.Fatalf("intercept reject=%t: status=%d body=%s", reject, w.Code, w.Body)
+			}
+		}
+	})
+}
+
+func TestHTTPProxyEgressEvidenceStalePolicyClosesConnection(t *testing.T) {
+	bp, bestEffortCfg, bestEffortSc := httpEvidenceProxy(t, config.ActionWarn, false)
+	reqCfg := bestEffortCfg.Clone()
+	reqCfg.FlightRecorder.RequireReceipts = true
+	reqSc := scanner.MustNew(reqCfg)
+	t.Cleanup(reqSc.Close)
+
+	// liveCfg required half: cfgPtr already holds required config while run is
+	// still the pre-reload best-effort run. Must fail closed and close conn.
+	oldRun, _ := attachHTTPTestRun(t, bp, bestEffortCfg, bestEffortSc, 10, false)
+	bp.cfgPtr.Store(reqCfg)
+	bp.scannerPtr.Store(reqSc)
+	tr := bp.newHTTPEgress(t.Context(), bestEffortCfg, bestEffortSc, &url.URL{Scheme: schemeHTTPS, Host: httpTestHost}, egressevidence.TransportIntercept)
+	if tr == nil || !tr.failed || !tr.policyStale || oldRun.Interrupted() {
+		t.Fatalf("liveCfg required half: tr=%+v interrupted=%t", tr, oldRun.Interrupted())
+	}
+	w := httptest.NewRecorder()
+	if !tr.refuse(w, "req-stale") {
+		t.Fatal("expected refuse to block stale policy tracker")
+	}
+	if w.Code != http.StatusForbidden || w.Header().Get("Connection") != "close" || !strings.Contains(w.Body.String(), "reconnect required") {
+		t.Fatalf("stale policy response: code=%d conn=%q body=%q", w.Code, w.Header().Get("Connection"), w.Body.String())
+	}
+	tr.close()
+
+	// Rotation guard: if rotate returns a newer required replacement run with a
+	// different policy hash, the replacement run must NOT be interrupted.
+	p2, cfg2, sc2 := httpEvidenceProxy(t, config.ActionWarn, true)
+	newerCfg := cfg2.Clone()
+	newerCfg.RequestBodyScanning.Action = config.ActionBlock
+	newerRun, _ := attachHTTPTestRun(t, p2, newerCfg, sc2, 10, false)
+	oldRun2, _ := attachHTTPTestRun(t, p2, cfg2, sc2, 1, false)
+	p2.SetHTTPEgressEvidenceRotate(func(*egresswriter.Run) (*egresswriter.Run, func(), error) {
+		rel, _ := newerRun.BeginUse()
+		return newerRun, rel, nil
+	})
+	tr2 := p2.newHTTPEgress(t.Context(), cfg2, sc2, &url.URL{Scheme: schemeHTTPS, Host: httpTestHost}, egressevidence.TransportForward)
+	tr2.urlResult(httpTarget, scanner.Result{Scanner: scanner.ScannerDLP}, true)
+	tr2.matches(httpHeaders, []scanner.TextDLPMatch{{PatternName: "warn"}}, false, egressevidence.ByteFormOriginal)
+	tr2.close()
+	if !tr2.failed || newerRun.Interrupted() {
+		t.Fatalf("rotation into newer required run: failed=%t newerInterrupted=%t", tr2.failed, newerRun.Interrupted())
+	}
+	if !oldRun2.Interrupted() {
+		t.Fatal("exhausted old run must still be interrupted on failed rotation")
+	}
+}
+
+func TestHTTPProxyEgressEvidenceHandlerWiringSites(t *testing.T) {
+	t.Run("forward_url_and_a2a_headers", func(t *testing.T) {
+		p, cfg, sc := httpEvidenceProxyWith(t, config.ActionBlock, false, func(cfg *config.Config) {
+			cfg.A2AScanning.Enabled = true
+			cfg.A2AScanning.Action = config.ActionBlock
+		})
+
+		run, dir := attachHTTPTestRun(t, p, cfg, sc, 10, false)
+		req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "http://api.vendor.example/"+httpMarker, nil)
+		w := httptest.NewRecorder()
+		p.handleForwardHTTP(w, req)
+		if w.Code != http.StatusForbidden {
+			t.Fatalf("forward URL status=%d %s", w.Code, w.Body)
+		}
+		d := httpDecisions(t, run, dir, 1)[0]
+		if d.SiteID != "forward.upstream_request.url.original.target" || d.FindingDisposition != egressevidence.FindingBlock {
+			t.Fatalf("forward URL decision = %+v", d)
+		}
+
+		runA2A, dirA2A := attachHTTPTestRun(t, p, cfg, sc, 10, false)
+		reqA2A := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "http://api.vendor.example/tasks/send", strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"tasks/send"}`))
+		reqA2A.Header.Set("Content-Type", "application/json")
+		reqA2A.Header.Set("A2A-Extensions", "https://api.vendor.example/"+httpMarker)
+		wA2A := httptest.NewRecorder()
+		p.handleForwardHTTP(wA2A, reqA2A)
+		if wA2A.Code != http.StatusForbidden {
+			t.Fatalf("forward A2A header status=%d %s", wA2A.Code, wA2A.Body)
+		}
+		dA2A := httpDecisions(t, runA2A, dirA2A, 1)[0]
+		if dA2A.SiteID != "forward.upstream_request.header.original.a2a" {
+			t.Fatalf("forward A2A header decision = %+v", dA2A)
+		}
+	})
+
+	t.Run("connect_url_target", func(t *testing.T) {
+		p, cfg, sc := httpEvidenceProxy(t, config.ActionBlock, false)
+		run, dir := attachHTTPTestRun(t, p, cfg, sc, 10, false)
+		req := httptest.NewRequestWithContext(t.Context(), http.MethodConnect, "http://"+httpMarker+".vendor.example:443", nil)
+		req.Host = httpMarker + ".vendor.example:443"
+		w := httptest.NewRecorder()
+		p.handleConnect(w, req)
+		if w.Code != http.StatusForbidden {
+			t.Fatalf("connect URL status=%d %s", w.Code, w.Body)
+		}
+		d := httpDecisions(t, run, dir, 1)[0]
+		if d.SiteID != "connect.tunnel_admission.url.original.target" {
+			t.Fatalf("connect URL decision = %+v", d)
+		}
+	})
+
+	t.Run("intercept_informational_and_issuer_and_redirect_informational", func(t *testing.T) {
+		// Intercept informational header wiring.
+		p, handler, _, target, ic := newTaintInterceptFixture(t, func(cfg *config.Config) {
+			cfg.RequestBodyScanning.Enabled = true
+			cfg.RequestBodyScanning.ScanHeaders = true
+			cfg.RequestBodyScanning.HeaderMode = config.HeaderModeAll
+			cfg.RequestBodyScanning.Action = config.ActionBlock
+			cfg.DLP.Patterns = append(cfg.DLP.Patterns, config.DLPPattern{
+				Name: "InfoOnlyHeader", Regex: "INFO_HEADER_TOKEN", Severity: config.SeverityLow, Action: config.ActionWarn,
+			})
+		})
+		ic.Scanner = scanner.MustNew(ic.Config)
+		t.Cleanup(ic.Scanner.Close)
+		run, dir := attachHTTPTestRun(t, p, ic.Config, ic.Scanner, 10, false)
+		req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, target, nil)
+		req.Header.Set("X-Info", "INFO_HEADER_TOKEN")
+		w := httptest.NewRecorder()
+		handler.ServeHTTP(w, req)
+		if w.Code != http.StatusOK {
+			t.Fatalf("intercept informational status=%d %s", w.Code, w.Body)
+		}
+		d := httpDecisions(t, run, dir, 1)[0]
+		if d.SiteID != "intercept.upstream_request.header.original.headers" || d.FindingDisposition != egressevidence.FindingObserve {
+			t.Fatalf("intercept informational decision = %+v", d)
+		}
+
+		// Fetch redirect informational header wiring.
+		fp, fcfg, fsc := httpEvidenceProxyWith(t, config.ActionBlock, false, func(cfg *config.Config) {
+			cfg.DLP.Patterns = append(cfg.DLP.Patterns, config.DLPPattern{
+				Name: "InfoOnlyHeader", Regex: "INFO_HEADER_TOKEN", Severity: config.SeverityLow, Action: config.ActionWarn,
+			})
+		})
+		frun, fdir := attachHTTPTestRun(t, fp, fcfg, fsc, 10, false)
+		hop := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/" {
+				http.Redirect(w, r, "/done", http.StatusFound)
+				return
+			}
+			w.Header().Set("Content-Type", "text/plain")
+			_, _ = io.WriteString(w, "ok")
+		}))
+		defer hop.Close()
+		freq, err := http.NewRequestWithContext(t.Context(), http.MethodGet, hop.URL+"/", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		freq.Header.Set("X-Info", "INFO_HEADER_TOKEN")
+		ftr := fp.newHTTPEgress(t.Context(), fcfg, fsc, freq.URL, egressevidence.TransportFetch)
+		fresp, ferr := ftr.do(fp.client, freq)
+		ftr.close()
+		if ferr != nil {
+			t.Fatalf("fetch redirect informational err=%v", ferr)
+		}
+		_ = fresp.Body.Close()
+		fds := httpDecisions(t, frun, fdir, 1)
+		if fds[0].SiteID != "fetch.upstream_request.header.original.redirect" || fds[0].FindingDisposition != egressevidence.FindingObserve {
+			t.Fatalf("fetch redirect informational decision = %+v", fds)
+		}
+	})
 }
