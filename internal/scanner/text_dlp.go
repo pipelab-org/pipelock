@@ -1792,7 +1792,7 @@ func (s *Scanner) matchDLPPatternsLoweredWithDecodes(text, encoding, proseSource
 		// admission and validator instead of screening unrelated prefixes.
 		candidates = s.dlpCardPatternIndices
 	} else {
-		candidates = s.dlpPreFilter.patternsToCheckWith(text, lowered)
+		candidates = s.dlpPreFilter.patternsToCheckWith(text, lowered, decodes)
 	}
 	for _, idx := range candidates {
 		if decodes.stopRequested() {

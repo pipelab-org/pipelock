@@ -530,3 +530,53 @@ func windowLiteralEqual(text, needle string) bool {
 	}
 	return true
 }
+
+// dlpRegexpMisses retains one normalized input per scan. A validator rejection
+// is never a proof: only an empty raw regexp result enters negative.
+type dlpRegexpMisses struct {
+	parent   string
+	negative map[*regexp.Regexp]bool
+}
+
+// These independently normalized decoder outputs have no positional parent.
+// Alignment checks all unchanged bytes, even across nested transforms.
+func (m *dlpRegexpMisses) excludes(w *regexpWindowPlan, text string) bool {
+	edits, _, ok := responseDeltaEdits(m.parent, text)
+	if !ok {
+		return false
+	}
+	budget := len(text) / 4
+	for _, edit := range edits {
+		// A new match must consume an edit or see different assertion context.
+		// Allow a split UTF-8 rune plus its neighbour on each side. From either
+		// edge, even a partial match fits the full plan's core/block allowance.
+		// grow stops only at ASCII barriers or a real edge. Keep a further rune
+		// for assertions. Artificial edge hits can only force a full retry.
+		const pad = 2 * utf8.UTFMax
+		left, _ := w.grow(text, max(0, edit.viewStart-pad), -1, &budget)
+		right, _ := w.grow(text, min(len(text), edit.viewEnd+pad), 1, &budget)
+		budget -= right - left
+		if budget <= 0 || w.re.MatchString(text[max(0, left-utf8.UTFMax):min(len(text), right+utf8.UTFMax)]) {
+			return false
+		}
+	}
+	return true
+}
+
+// Limit the proof to one large input in the scan-local deferred phase. Clone
+// the parent so a substring cannot pin a larger backing allocation. These
+// cutoffs only control reuse, never the amount of text inspected.
+func (m *decodingMemo) regexpMissesFor(p *compiledPattern, text string) *dlpRegexpMisses {
+	if m == nil || !m.reassemblyDeferred || len(text) < 32<<10 || len(text) > 1<<20 ||
+		p.regexpWindows == nil || p.regexpWindows.re != p.re {
+		return nil
+	}
+	// On small standalone bodies the clone costs more than the saved work.
+	if len(text) < 128<<10 && (m.shared == nil || !m.reassemblyInbound) {
+		return nil
+	}
+	if m.regexpMisses == nil {
+		m.regexpMisses = &dlpRegexpMisses{parent: strings.Clone(text), negative: make(map[*regexp.Regexp]bool)}
+	}
+	return m.regexpMisses
+}

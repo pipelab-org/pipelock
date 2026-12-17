@@ -607,7 +607,7 @@ func (s *Scanner) matchCoreDLPPatternsLowered(text, encoding string, lowered *dl
 	if lowered.preparedASCII != nil {
 		foldedInput = lowered.preparedASCII
 	}
-	for _, idx := range s.core.dlpPreFilter.patternsToCheckWith(text, lowered) {
+	for _, idx := range s.core.dlpPreFilter.patternsToCheckWith(text, lowered, decodes) {
 		if decodes.stopRequested() {
 			return matches
 		}
