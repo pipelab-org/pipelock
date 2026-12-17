@@ -2064,5 +2064,21 @@ func TestHTTPProxyEgressEvidenceReviewRegressions(t *testing.T) {
 		if dsA2AURL[0].PatternClass != egressevidence.PatternCoreFloor || dsA2AURL[0].RuleID != egressRuleID(scanner.ScannerCoreDLP) {
 			t.Fatalf("a2a url paired (class=%s, rule=%s), want (core_floor, %s)", dsA2AURL[0].PatternClass, dsA2AURL[0].RuleID, egressRuleID(scanner.ScannerCoreDLP))
 		}
+
+		// Warn-only core-named match stays configured (matching containsCoreFloorMatch).
+		runWarnCore, dirWarnCore := attachHTTPTestRun(t, p, cfg, sc, 10, false)
+		trWarnCore := p.newHTTPEgress(t.Context(), cfg, sc, u, egressevidence.TransportForward)
+		trWarnCore.body(BodyScanResult{
+			DLPMatches: []scanner.TextDLPMatch{
+				{PatternName: "BenignMarker"},
+				{PatternName: coreName, Warn: true},
+			},
+		}, false)
+		trWarnCore.finishForwarded(t.Context(), true)
+		trWarnCore.close()
+		dsWarnCore := httpDecisions(t, runWarnCore, dirWarnCore, 1)
+		if dsWarnCore[0].PatternClass != egressevidence.PatternConfigured || dsWarnCore[0].RuleID != egressRuleID("BenignMarker") {
+			t.Fatalf("warn-only core match paired (class=%s, rule=%s), want (configured, %s)", dsWarnCore[0].PatternClass, dsWarnCore[0].RuleID, egressRuleID("BenignMarker"))
+		}
 	})
 }
