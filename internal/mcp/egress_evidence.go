@@ -5,9 +5,11 @@ package mcp
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"net/http"
 	"net/url"
+	"sort"
 	"strings"
 
 	"github.com/luckyPipewrench/pipelock/internal/config"
@@ -337,29 +339,57 @@ func (o MCPProxyOpts) beginEgress() *mcpEgressTracker {
 	return t
 }
 
-// mcpToolsCallArgStringCounts returns the multiset of extracted JSON strings
-// inside params.arguments for a tools/call envelope, or nil when absent.
-func mcpToolsCallArgStringCounts(raw []byte) map[string]int {
-	_, argRaw := extractToolCallFields(raw)
-	if len(argRaw) == 0 {
-		return nil
+// mcpToolsCallArgFlags walks a decoded JSON-RPC envelope in the exact
+// sorted-key order used by extract.AllStringsFromJSONResult and
+// jsonrpc.ExtractStringsWithVersion, returning positional flags marking which
+// extracted entries originate structurally inside root params.arguments.
+func mcpToolsCallArgFlags(raw json.RawMessage) (allInArgs, valInArgs []bool) {
+	if !json.Valid(raw) {
+		return nil, nil
 	}
-	extracted := extract.AllStringsFromJSONResult([]byte(argRaw))
-	if extracted.Truncated || len(extracted.Strings) == 0 {
-		return nil
+	var parsed any
+	if err := extract.DecodeJSON(raw, &parsed); err != nil {
+		return nil, nil
 	}
-	counts := make(map[string]int, len(extracted.Strings))
-	for _, s := range extracted.Strings {
-		counts[s]++
+	var visit func(v any, depth int, inParams, inArgs bool)
+	visit = func(v any, depth int, inParams, inArgs bool) {
+		if depth > extract.MaxExtractDepth {
+			return
+		}
+		switch val := v.(type) {
+		case string:
+			allInArgs = append(allInArgs, inArgs)
+			valInArgs = append(valInArgs, inArgs)
+		case json.Number, bool:
+			allInArgs = append(allInArgs, inArgs)
+		case []any:
+			for _, item := range val {
+				visit(item, depth+1, false, inArgs)
+			}
+		case map[string]any:
+			keys := make([]string, 0, len(val))
+			for k := range val {
+				keys = append(keys, k)
+			}
+			sort.Strings(keys)
+			for _, k := range keys {
+				allInArgs = append(allInArgs, inArgs)
+				childInParams := depth == 0 && k == "params"
+				childInArgs := inArgs || (inParams && k == "arguments")
+				visit(val[k], depth+1, childInParams, childInArgs)
+			}
+		}
 	}
-	return counts
+	visit(parsed, 0, false, false)
+	return allInArgs, valInArgs
 }
 
 // mcpJoinedFindingsInArguments reports whether every non-limit finding in
-// initial maps strictly to strings drawn from params.arguments (excluding
-// method, request ID, and envelope fields outside params.arguments).
-func mcpJoinedFindingsInArguments(strs []string, baseCount int, argCounts map[string]int, res scanner.TextDLPResult) bool {
-	if len(argCounts) == 0 {
+// initial maps strictly to positional tokens structurally inside
+// params.arguments (excluding method, request ID, and envelope fields outside
+// params.arguments).
+func mcpJoinedFindingsInArguments(strs []string, baseCount int, allInArgs []bool, res scanner.TextDLPResult) bool {
+	if len(allInArgs) != baseCount || baseCount == 0 {
 		return false
 	}
 	findings := res.Findings()
@@ -372,13 +402,12 @@ func mcpJoinedFindingsInArguments(strs []string, baseCount int, argCounts map[st
 	type tokenRange struct {
 		start, end int
 		idx        int
-		val        string
 	}
 	ranges := make([]tokenRange, 0, len(strs))
 	pos := 0
 	for i, s := range strs {
 		end := pos + len(normalize.ForDLP(s))
-		ranges = append(ranges, tokenRange{start: pos, end: end, idx: i, val: s})
+		ranges = append(ranges, tokenRange{start: pos, end: end, idx: i})
 		pos = end
 	}
 	matchedAny := false
@@ -400,7 +429,7 @@ func mcpJoinedFindingsInArguments(strs []string, baseCount int, argCounts map[st
 				continue
 			}
 			overlapped = true
-			if r.idx >= baseCount || argCounts[r.val] == 0 {
+			if r.idx >= baseCount || !allInArgs[r.idx] {
 				return false
 			}
 		}
@@ -411,40 +440,35 @@ func mcpJoinedFindingsInArguments(strs []string, baseCount int, argCounts map[st
 	return matchedAny
 }
 
-func mcpValuesAllInArguments(vals []string, argCounts map[string]int) bool {
-	if len(vals) == 0 || len(argCounts) == 0 {
+func mcpIndicesAllInArguments(indices []int, valInArgs []bool, valCount int) bool {
+	if len(indices) == 0 || len(valInArgs) != valCount {
 		return false
 	}
-	rem := make(map[string]int, len(argCounts))
-	for k, v := range argCounts {
-		rem[k] = v
-	}
-	for _, v := range vals {
-		if rem[v] <= 0 {
+	for _, idx := range indices {
+		if idx < 0 || idx >= len(valInArgs) || !valInArgs[idx] {
 			return false
 		}
-		rem[v]--
 	}
 	return true
 }
 
 // scanInputSplit preserves the producing view before the raw fallback can
 // merge more matches. The final verdict also carries inspection-limit flags.
-func scanInputSplit(ctx context.Context, raw []byte, joined string, strs []string, baseCount int, sc *scanner.Scanner, initial scanner.TextDLPResult, method string) (scanner.TextDLPResult, bool, string, map[string]int) {
-	result, partial, splitVals := scanSplitSecretWithProvenance(ctx, raw, joined, sc, initial)
-	var argCounts map[string]int
+func scanInputSplit(ctx context.Context, raw []byte, joined string, strs []string, baseCount int, sc *scanner.Scanner, initial scanner.TextDLPResult, method string) (scanner.TextDLPResult, bool, string, []bool) {
+	result, partial, splitIndices, valCount := scanSplitSecretWithProvenance(ctx, raw, joined, sc, initial)
+	var allInArgs, valInArgs []bool
 	if method == methodToolsCall {
-		argCounts = mcpToolsCallArgStringCounts(raw)
+		allInArgs, valInArgs = mcpToolsCallArgFlags(raw)
 	}
 	view := rawSite
 	if len(result.Matches)+len(result.InformationalMatches) > len(initial.Matches)+len(initial.InformationalMatches) {
-		if method == methodToolsCall && mcpValuesAllInArguments(splitVals, argCounts) {
+		if method == methodToolsCall && mcpIndicesAllInArguments(splitIndices, valInArgs, valCount) {
 			view = splitSite
 		}
-	} else if method == methodToolsCall && mcpJoinedFindingsInArguments(strs, baseCount, argCounts, initial) {
+	} else if method == methodToolsCall && mcpJoinedFindingsInArguments(strs, baseCount, allInArgs, initial) {
 		view = argumentsSite
 	}
-	return result, partial, view, argCounts
+	return result, partial, view, allInArgs
 }
 
 func (t *mcpEgressTracker) observeInput(view *string, final *InputVerdict) {

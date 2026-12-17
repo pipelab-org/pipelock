@@ -627,6 +627,45 @@ func TestMCPEgressEvidenceReviewRegressions(t *testing.T) {
 		}
 	})
 
+	t.Run("tools_call_id_argument_key_collision_keeps_raw_provenance", func(t *testing.T) {
+		f := newEvidenceFixture(t, egressevidence.TransportMCPStdio, false, 4)
+		msg := `{"jsonrpc":"2.0","id":"BENIGN_EGRESS_","method":"tools/call","params":{"name":"echo","arguments":{"BENIGN_EGRESS_":"clean","text":"MARKER"}}}`
+		if !dispatchEvidenceMessage(t, f.opts, msg) {
+			t.Fatal("expected warn-mode dispatch to forward")
+		}
+		d := f.report(t, true, "findings", 1)[0]
+		if !strings.HasSuffix(string(d.SiteID), rawSite) {
+			t.Fatalf("expected raw envelope provenance when id matches argument key, got %s", d.SiteID)
+		}
+	})
+
+	t.Run("tools_call_extension_value_collision_keeps_raw_provenance", func(t *testing.T) {
+		f := newEvidenceFixture(t, egressevidence.TransportMCPStdio, false, 4)
+		msg := `{"jsonrpc":"2.0","id":1,"method":"tools/call","ext":{"a":"BENIGN_EGRESS_","b":"MARKER"},"params":{"name":"echo","arguments":{"a":"BENIGN_EGRESS_","mid":"clean","b":"MARKER"}}}`
+		if !dispatchEvidenceMessage(t, f.opts, msg) {
+			t.Fatal("expected warn-mode dispatch to forward")
+		}
+		d := f.report(t, true, "findings", 1)[0]
+		if !strings.HasSuffix(string(d.SiteID), rawSite) {
+			t.Fatalf("expected raw envelope provenance when envelope extension collides with argument strings, got %s", d.SiteID)
+		}
+	})
+
+	t.Run("tools_call_individual_encoded_extension_collision_keeps_raw_provenance", func(t *testing.T) {
+		f := newEvidenceFixture(t, egressevidence.TransportMCPStdio, false, 4)
+		// Base64 of "BENIGN_EGRESS_MARKER" in an envelope extension outside params.arguments,
+		// with an identical decoy key inside arguments. Must stay rawSite.
+		b64 := "QkVOSUdOX0VHUkVTU19NQVJLRVI="
+		msg := `{"jsonrpc":"2.0","id":1,"method":"tools/call","ext":"` + b64 + `","params":{"name":"echo","arguments":{"` + b64 + `":"clean"}}}`
+		if !dispatchEvidenceMessage(t, f.opts, msg) {
+			t.Fatal("expected warn-mode dispatch to forward")
+		}
+		d := f.report(t, true, "findings", 1)[0]
+		if !strings.HasSuffix(string(d.SiteID), rawSite) {
+			t.Fatalf("expected raw envelope provenance for encoded extension finding, got %s", d.SiteID)
+		}
+	})
+
 	t.Run("disabled_input_scanning_preserves_consecutive_required_requests", func(t *testing.T) {
 		f := newEvidenceFixture(t, egressevidence.TransportMCPStdio, true, 4)
 		f.opts.ReceiptEmitter, _, _ = newTestReceiptEmitter(t)
