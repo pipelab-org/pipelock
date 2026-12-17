@@ -2,9 +2,9 @@
 
 Verify a signed receipt, a chain, a whole recorder, or a receipt group. Pin the trusted signer with `--key`; repeat it for rotated keys. See the [receipt verification guide](../guides/receipt-verification.md) for formats and trust limits.
 
-## Receipt v3 on main
+## Receipt v3
 
-Use a build from `main` for receipt v3. The v3 reader and writer are unreleased.
+Receipt v3 is available in Pipelock 3.9.0 and later. It is opt-in; legacy receipts remain the default for new evidence directories.
 
 ```bash
 pipelock verify-receipt --chain evidence --key signer.pub

@@ -7,7 +7,7 @@ A mediator-signed record of a supported action or security decision. It is evide
 _Avoid_: complete audit trail, AEL grade
 
 **ActionReceipt v1**:
-The current released **Action Receipt** format for a mediated decision, including its verdict and context. **Receipt v3** is its unreleased, opt-in format (note: the config selector for v1/v2 still uses the literal value `legacy`).
+The default **Action Receipt** format for a mediated decision, including its verdict and context. **Receipt v3** is its opt-in format, available in Pipelock 3.9.0 and later (note: the config selector for v1/v2 still uses the literal value `legacy`).
 _Avoid_: deprecated format, receipt v3, evidence receipt v2
 
 **EvidenceReceipt v2**:
@@ -15,7 +15,7 @@ A typed evidence format for contract lifecycle, shadow, drift, and contract-awar
 _Avoid_: action receipt v1, receipt v3
 
 **Receipt v3**:
-An unreleased, opt-in format for signed statements about mediated decisions in a linked stream. Its records can represent stages of a decision and its outcome.
+An opt-in format, available in Pipelock 3.9.0 and later,  for signed statements about mediated decisions in a linked stream. Its records can represent stages of a decision and its outcome.
 _Avoid_: default receipt format, released format
 
 **Flight Recorder**:

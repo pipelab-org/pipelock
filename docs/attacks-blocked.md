@@ -206,7 +206,7 @@ internal:
   - "192.168.0.0/16"
 ```
 
-**Why it works:** SSRF protection at layer 6 checks the resolved IP address against the `internal` CIDR list. If the DNS response points to a private IP, the request is blocked. DNS pinning reduces the rebinding window.
+**Why it works:** SSRF protection at the DNS resolution stage checks the resolved IP address against the `internal` CIDR list. If the DNS response points to a private IP, the request is blocked. DNS pinning reduces the rebinding window.
 
 **Note:** DNS rebinding is a TOCTOU (time-of-check/time-of-use) race. DNS pinning mitigates it but doesn't eliminate it entirely. For high-security environments, use strict mode with an allowlist.
 

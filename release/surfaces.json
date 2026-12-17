@@ -1384,9 +1384,9 @@
       "id": "docs-owasp-mapping.md-1",
       "path": "docs/owasp-mapping.md",
       "pattern": "^\\ \\ \\#\\ (?P<value>[0-9][0-9,]*(?:\\.[0-9]+)?\\+?)\\ patterns",
-      "expected": "29",
+      "expected": "stats:Response patterns",
       "count": 1,
-      "reason": "Published policy, algorithm/example count or measured historical figure; not a current release-number claim."
+      "reason": "Public default count; derived by the existing TestCanonicalStats contract."
     },
     {
       "id": "docs-policy-spec-v0.1.md-1",
@@ -1768,6 +1768,78 @@
       "expected": "5.1.3",
       "count": 1,
       "reason": "RFC 8032 section number for point decoding, not a release version.",
+      "format": "version"
+    },
+    {
+      "id": "docs-cli-verify-receipt.md-receipt-v3-minimum",
+      "path": "docs/cli/verify-receipt.md",
+      "pattern": "(?<![A-Za-z0-9.])(?P<value>v?3\\.9\\.0)(?![A-Za-z0-9-]|\\.[0-9])",
+      "expected": "3.9.0",
+      "count": 1,
+      "reason": "Minimum Pipelock version for opt-in receipt v3; a fixed historical boundary, not the current release.",
+      "format": "version"
+    },
+    {
+      "id": "docs-configuration.md-receipt-v3-minimum",
+      "path": "docs/configuration.md",
+      "pattern": "(?<![A-Za-z0-9.])(?P<value>v?3\\.9\\.0)(?![A-Za-z0-9-]|\\.[0-9])",
+      "expected": "3.9.0",
+      "count": 1,
+      "reason": "Minimum Pipelock version for opt-in receipt v3; a fixed historical boundary, not the current release.",
+      "format": "version"
+    },
+    {
+      "id": "docs-evidence-README.md-receipt-v3-minimum",
+      "path": "docs/evidence/README.md",
+      "pattern": "(?<![A-Za-z0-9.])(?P<value>v?3\\.9\\.0)(?![A-Za-z0-9-]|\\.[0-9])",
+      "expected": "3.9.0",
+      "count": 2,
+      "reason": "Minimum Pipelock version for opt-in receipt v3; a fixed historical boundary, not the current release.",
+      "format": "version"
+    },
+    {
+      "id": "docs-glossary-GLOSSARY-MAP.md-receipt-v3-minimum",
+      "path": "docs/glossary/GLOSSARY-MAP.md",
+      "pattern": "(?<![A-Za-z0-9.])(?P<value>v?3\\.9\\.0)(?![A-Za-z0-9-]|\\.[0-9])",
+      "expected": "3.9.0",
+      "count": 1,
+      "reason": "Minimum Pipelock version for opt-in receipt v3; a fixed historical boundary, not the current release.",
+      "format": "version"
+    },
+    {
+      "id": "docs-glossary-receipts-and-evidence-GLOSSARY.md-receipt-v3-minimum",
+      "path": "docs/glossary/receipts-and-evidence/GLOSSARY.md",
+      "pattern": "(?<![A-Za-z0-9.])(?P<value>v?3\\.9\\.0)(?![A-Za-z0-9-]|\\.[0-9])",
+      "expected": "3.9.0",
+      "count": 2,
+      "reason": "Minimum Pipelock version for opt-in receipt v3; a fixed historical boundary, not the current release.",
+      "format": "version"
+    },
+    {
+      "id": "docs-guides-receipt-verification.md-receipt-v3-minimum",
+      "path": "docs/guides/receipt-verification.md",
+      "pattern": "(?<![A-Za-z0-9.])(?P<value>v?3\\.9\\.0)(?![A-Za-z0-9-]|\\.[0-9])",
+      "expected": "3.9.0",
+      "count": 3,
+      "reason": "Minimum Pipelock version for opt-in receipt v3; a fixed historical boundary, not the current release.",
+      "format": "version"
+    },
+    {
+      "id": "docs-guides-upgrading-to-3.9.md-previous-patterns",
+      "path": "docs/guides/upgrading-to-3.9.md",
+      "pattern": "/blob/(?P<value>v3\\.8\\.0)/configs/balanced\\.yaml",
+      "expected": "3.8.0",
+      "count": 1,
+      "reason": "The previous preset supplies the names and regexes removed in 3.9.",
+      "format": "version"
+    },
+    {
+      "id": "docs-receipts-versioning.md-receipt-v3-minimum",
+      "path": "docs/receipts/versioning.md",
+      "pattern": "(?<![A-Za-z0-9.])(?P<value>v?3\\.9\\.0)(?![A-Za-z0-9-]|\\.[0-9])",
+      "expected": "3.9.0",
+      "count": 1,
+      "reason": "Minimum Pipelock version for opt-in receipt v3; a fixed historical boundary, not the current release.",
       "format": "version"
     }
   ],
