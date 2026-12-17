@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptrace"
 	"net/url"
+	"reflect"
 	"sort"
 	"strings"
 	"sync"
@@ -282,6 +283,27 @@ type httpEgressPolicyKey struct{}
 type httpEgressPolicy struct {
 	hash    string
 	scanner *scanner.Scanner
+	cfg     *config.Config
+}
+
+// profileServerScanner returns the live server-policy scanner a named-profile
+// request may classify destinations with, or nil when the policy it was
+// admitted under is no longer current. A reload that leaves the server policy
+// and every agent profile unchanged replaces the scanner instance without
+// changing classification, so the live scanner is used instead.
+func (p *Proxy) profileServerScanner(policy httpEgressPolicy) *scanner.Scanner {
+	live := p.scannerPtr.Load()
+	if live == nil || policy.scanner == live {
+		return live
+	}
+	cfg := p.CurrentConfig()
+	if cfg == nil || policy.cfg == nil || p.scannerPtr.Load() != live {
+		return nil
+	}
+	if cfg.CanonicalPolicyHash() != policy.hash || !reflect.DeepEqual(cfg.Agents, policy.cfg.Agents) {
+		return nil
+	}
+	return live
 }
 
 type httpEgressTracker struct {
@@ -289,6 +311,7 @@ type httpEgressTracker struct {
 	policyRelease func()
 	transport     ev.Transport
 	mismatchRun   *egresswriter.Run
+	liveRun       func() *egresswriter.Run
 	failed        bool
 	policyStale   bool
 	unverified    bool
@@ -338,6 +361,7 @@ func (p *Proxy) newHTTPEgressFrom(ctx context.Context, cfg *config.Config, sc *s
 				return &httpEgressTracker{
 					transport:   tr,
 					mismatchRun: run,
+					liveRun:     loadRun,
 					reverseEgressTracker: reverseEgressTracker{
 						ctx:      ctx,
 						sc:       sc,
@@ -357,23 +381,24 @@ func (p *Proxy) newHTTPEgressFrom(ctx context.Context, cfg *config.Config, sc *s
 		}
 		if policy.scanner != nil && policy.scanner != sc {
 			// The server-policy scanner also classifies the destination, so a
-			// host either policy treats as sensitive is withheld. A replaced
-			// scanner means a reload published a newer policy, including a
-			// profile-only change the global hash doesn't cover.
+			// host either policy treats as sensitive is withheld. The request is
+			// stale when a reload changed the server policy or any agent
+			// profile, which the global hash alone doesn't cover.
 			var policyRelease func()
 			pinned := false
-			if policy.scanner == p.scannerPtr.Load() {
-				policyRelease, pinned = policy.scanner.BeginUse()
+			classifier := p.profileServerScanner(policy)
+			if classifier != nil {
+				policyRelease, pinned = classifier.BeginUse()
 			}
 			if !pinned {
 				t.close()
 				if !cfgRequired {
 					// Interrupt the run only if this request goes on to forward.
-					return &httpEgressTracker{transport: tr, mismatchRun: run, reverseEgressTracker: reverseEgressTracker{ctx: ctx, sc: sc, upstream: u}}
+					return &httpEgressTracker{transport: tr, mismatchRun: run, liveRun: loadRun, reverseEgressTracker: reverseEgressTracker{ctx: ctx, sc: sc, upstream: u}}
 				}
 				return &httpEgressTracker{failed: true, policyStale: true, transport: tr, reverseEgressTracker: reverseEgressTracker{ctx: ctx, required: true, sc: sc, upstream: u}}
 			}
-			t.policySc = policy.scanner
+			t.policySc = classifier
 			t.policyRelease = policyRelease
 		}
 		if rotate := p.httpEgressRotate; rotate != nil {
@@ -387,6 +412,7 @@ func (p *Proxy) newHTTPEgressFrom(ctx context.Context, cfg *config.Config, sc *s
 					// Best-effort requests defer interrupting next until upstream send.
 					if !cfgRequired && next != nil && !next.RequiresReceipts() {
 						t.mismatchRun = next
+						t.liveRun = loadRun
 					}
 					return nil, nil, egresswriter.ErrWriterUnavailable
 				}
@@ -471,13 +497,18 @@ func (t *httpEgressTracker) finishForwarded(ctx context.Context, wrote bool) {
 	if t == nil {
 		return
 	}
-	if wrote && t.mismatchRun != nil {
-		t.mismatchRun.Interrupt()
+	if wrote {
+		t.markUnrecordedForward()
 	}
 	if t.unverified || t.unverifiedURL {
 		t.recordIncompleteInspection()
 	}
 	t.reverseEgressTracker.finishForwarded(ctx, wrote)
+}
+
+// hasPending reports whether any decision still awaits its release outcome.
+func (t *httpEgressTracker) hasPending() bool {
+	return t != nil && len(t.pending) > 0
 }
 
 // settleUnreleasedTunnel closes an intercepted CONNECT decision without
@@ -492,6 +523,26 @@ func (t *httpEgressTracker) settleUnreleasedTunnel() {
 		t.recordIncompleteInspection()
 	}
 	t.close()
+}
+
+// markUnrecordedForward records that a best-effort request without a usable
+// run reached upstream. Both the run captured at admission and the run live
+// now lose their clean status, so a reload published in between can't leave
+// the interval the traffic actually crossed reporting complete coverage.
+func (t *httpEgressTracker) markUnrecordedForward() {
+	if t != nil {
+		markUnrecordedForward(t.mismatchRun, t.liveRun)
+	}
+}
+
+func markUnrecordedForward(captured *egresswriter.Run, live func() *egresswriter.Run) {
+	if captured == nil {
+		return
+	}
+	captured.Interrupt()
+	if live != nil {
+		live().Interrupt()
+	}
 }
 
 func (t *httpEgressTracker) reject() {
@@ -770,23 +821,25 @@ type httpEgressTransport struct {
 }
 
 func (e httpEgressTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+	// Capture the runs before the transport can call back on its own goroutine.
 	var mismatchRun *egresswriter.Run
+	var liveRun func() *egresswriter.Run
 	if e.tracker != nil {
 		if e.tracker.unverified || e.tracker.unverifiedURL {
 			e.tracker.recordIncompleteInspection()
 		}
-		mismatchRun = e.tracker.mismatchRun
+		mismatchRun, liveRun = e.tracker.mismatchRun, e.tracker.liveRun
 		if mismatchRun != nil {
 			r = r.WithContext(httptrace.WithClientTrace(r.Context(), &httptrace.ClientTrace{
-				GotConn: func(httptrace.GotConnInfo) { mismatchRun.Interrupt() },
+				GotConn: func(httptrace.GotConnInfo) { markUnrecordedForward(mismatchRun, liveRun) },
 			}))
 		}
 	}
 	req, finish := e.tracker.trackForward(r)
 	defer finish()
 	resp, err := e.base.RoundTrip(req)
-	if err == nil && mismatchRun != nil {
-		mismatchRun.Interrupt()
+	if err == nil {
+		markUnrecordedForward(mismatchRun, liveRun)
 	}
 	return resp, err
 }

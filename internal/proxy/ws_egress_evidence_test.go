@@ -1299,10 +1299,13 @@ func TestWebSocketEgressProfileDestinationUsesServerClassification(t *testing.T)
 // Required mode refuses a profile frame whose server scanner was replaced
 // without interrupting the healthy run.
 func TestWebSocketEgressProfileReplacedScannerRefusesRequired(t *testing.T) {
-	f := newWSEvidenceFixture(t, nil)
+	f := newWSEvidenceFixture(t, func(c *config.Config) { c.FlightRecorder.RequireReceipts = true })
 	run := f.startWithRequired(t, "ws-profile-required", true)
-	cfg := f.p.CurrentConfig().Clone()
-	cfg.FlightRecorder.RequireReceipts = true
+	cfg := f.p.CurrentConfig()
+	// The run matches this request's policy, so only the scanner check can refuse.
+	if !run.MatchesPolicy(cfg.CanonicalPolicyHash(), true) {
+		t.Fatal("fixture run does not match the required policy")
+	}
 	replaced := scanner.MustNew(cfg)
 	t.Cleanup(replaced.Close)
 	stale := context.WithValue(t.Context(), httpEgressPolicyKey{}, httpEgressPolicy{hash: cfg.CanonicalPolicyHash(), scanner: replaced})

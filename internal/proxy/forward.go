@@ -889,11 +889,6 @@ func (p *Proxy) handleConnect(w http.ResponseWriter, r *http.Request) {
 	} else {
 		targetConn, err = p.ssrfSafeDialContext(dialCtx, "tcp", target)
 		p.confirmObservedEffect(r.Context(), allowReceipt, tunnelEffect, targetConn != nil && err == nil)
-		if targetConn != nil && err == nil {
-			// The upstream connection is the release at the tunnel boundary.
-			// A later client acknowledgment or SNI check can't undo it.
-			evidence.finishForwarded(r.Context(), true)
-		}
 	}
 	if err != nil {
 		var ssrfErr *ssrfDialBlockError
@@ -1004,12 +999,14 @@ func (p *Proxy) handleConnect(w http.ResponseWriter, r *http.Request) {
 		_, handshakeErr = io.WriteString(clientConn, "HTTP/1.1 200 Connection Established\r\n\r\n")
 	}
 
-	// Passthrough decisions settled at the upstream dial. An intercepted
-	// tunnel opens no upstream connection here; each inner request records
-	// its own release, so the tunnel decision closes as unreleased.
+	// An intercepted tunnel opens no upstream connection here; each inner
+	// request records its own release, so the tunnel decision closes as
+	// unreleased. A passthrough decision settles when the relay first sends
+	// client bytes upstream, after the SNI and admission gates below; any
+	// earlier exit closes it as unreleased.
 	if shouldIntercept {
 		evidence.settleUnreleasedTunnel()
-	} else {
+	} else if !evidence.hasPending() {
 		evidence.close()
 	}
 	if p.receiptEffects.enabled && handshakeErr != nil {
@@ -1189,6 +1186,8 @@ func (p *Proxy) handleConnect(w http.ResponseWriter, r *http.Request) {
 		outcomeReason = killSwitchActiveReason
 		return
 	}
+	evidence.finishForwarded(r.Context(), true)
+	evidence.close()
 	if clientReader.Buffered() > 0 {
 		buffered := make([]byte, clientReader.Buffered())
 		_, _ = clientReader.Read(buffered)

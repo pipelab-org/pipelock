@@ -201,7 +201,7 @@ func (p *Proxy) resolveWebSocketAgentRuntime(r *http.Request) (*edition.Resolved
 		// Named-profile frames also need the server policy's destination
 		// classification, captured with the profile under this lock.
 		if p.wsEgressRunPtr != nil && resolved != nil && cfg != resolved.Config {
-			ctx = context.WithValue(ctx, httpEgressPolicyKey{}, httpEgressPolicy{hash: serverPolicyHash, scanner: p.scannerPtr.Load()})
+			ctx = context.WithValue(ctx, httpEgressPolicyKey{}, httpEgressPolicy{hash: serverPolicyHash, scanner: p.scannerPtr.Load(), cfg: cfg})
 		}
 	}
 	return resolved, id, p.envelopeEmitterPtr.Load(), p.contractLoaderPtr.Load(), r.WithContext(ctx), release, serverPolicyHash
@@ -286,12 +286,13 @@ func (p *Proxy) newWSEgressTrackerForPolicy(ctx context.Context, cfg *config.Con
 			break
 		}
 		if policy, _ := ctx.Value(httpEgressPolicyKey{}).(httpEgressPolicy); policy.scanner != nil && policy.scanner != sc {
-			// A replaced server scanner means a reload published a newer
-			// policy, including a profile-only change the global hash misses.
+			// The frame is stale when a reload changed the server policy or any
+			// agent profile, which the global hash alone doesn't cover.
 			var policyRelease func()
 			pinned := false
-			if policy.scanner == p.scannerPtr.Load() {
-				policyRelease, pinned = policy.scanner.BeginUse()
+			classifier := p.profileServerScanner(policy)
+			if classifier != nil {
+				policyRelease, pinned = classifier.BeginUse()
 			}
 			if !pinned {
 				// Same as a stale socket: best-effort records the untracked gap,
@@ -302,7 +303,7 @@ func (p *Proxy) newWSEgressTrackerForPolicy(ctx context.Context, cfg *config.Con
 				release()
 				break
 			}
-			t.policySc = policy.scanner
+			t.policySc = classifier
 			t.policyRelease = policyRelease
 		}
 		t.run = run
