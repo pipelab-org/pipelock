@@ -107,22 +107,22 @@ func (m *Metrics) StatsHandler() http.HandlerFunc {
 }
 
 type statsResponse struct {
-	Collection        collectionReport         `json:"egress_collection"`
+	Collection           collectionReport               `json:"egress_collection"`
 	EgressEvidence       *EgressEvidenceStats           `json:"egress_evidence,omitempty"`
 	EgressEvidenceScopes map[string]EgressEvidenceStats `json:"egress_evidence_scopes,omitempty"`
-	SecretEgress      egressStats              `json:"secret_egress"`
-	UptimeSeconds     float64                  `json:"uptime_seconds"`
-	Requests          requestStats             `json:"requests"`
-	Tunnels           int64                    `json:"tunnels"`
-	WebSockets        int64                    `json:"websockets"`
-	TopBlockedDomains []rankedEntry            `json:"top_blocked_domains"`
-	TopScanners       []rankedEntry            `json:"top_scanners"`
-	Sessions          sessionStats             `json:"sessions"`
-	Receipts          receiptStats             `json:"receipts"`
-	RuleBundles       RuleBundleStats          `json:"rule_bundles"`
-	CEE               CEEStats                 `json:"cross_request_detection"`
-	EvidenceHealth    *EvidenceHealthStats     `json:"evidence_health"`
-	Agents            map[string]agentStatsOut `json:"agents,omitempty"`
+	SecretEgress         egressStats                    `json:"secret_egress"`
+	UptimeSeconds        float64                        `json:"uptime_seconds"`
+	Requests             requestStats                   `json:"requests"`
+	Tunnels              int64                          `json:"tunnels"`
+	WebSockets           int64                          `json:"websockets"`
+	TopBlockedDomains    []rankedEntry                  `json:"top_blocked_domains"`
+	TopScanners          []rankedEntry                  `json:"top_scanners"`
+	Sessions             sessionStats                   `json:"sessions"`
+	Receipts             receiptStats                   `json:"receipts"`
+	RuleBundles          RuleBundleStats                `json:"rule_bundles"`
+	CEE                  CEEStats                       `json:"cross_request_detection"`
+	EvidenceHealth       *EvidenceHealthStats           `json:"evidence_health"`
+	Agents               map[string]agentStatsOut       `json:"agents,omitempty"`
 }
 
 type receiptStats struct {
