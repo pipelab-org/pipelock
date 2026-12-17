@@ -374,6 +374,7 @@ func (p *Proxy) newHTTPEgressFrom(ctx context.Context, cfg *config.Config, sc *s
 		}
 		t := &httpEgressTracker{
 			transport: tr,
+			liveRun:   loadRun,
 			reverseEgressTracker: reverseEgressTracker{
 				ctx: ctx, required: cfgRequired, sc: sc, upstream: u, run: run,
 				actionID: receiptcontent.NewGeneratedID().String(),
@@ -651,6 +652,9 @@ func (t *httpEgressTracker) record(site httpEgressSite, class ev.PatternClass, r
 			t.reject()
 			return
 		}
+		if ticket == nil {
+			t.noteUnrecorded()
+		}
 		if ticket != nil {
 			// A lost outcome is lost evidence: under require_receipts the
 			// request must not leave without it.
@@ -663,9 +667,22 @@ func (t *httpEgressTracker) record(site httpEgressSite, class ev.PatternClass, r
 		}
 		return
 	}
+	before := len(t.pending)
 	if err := t.recordForward(t.ctx, id, class, rule, disposition, form, auth); err != nil {
 		t.reject()
+	} else if len(t.pending) == before {
+		t.noteUnrecorded()
 	}
+}
+
+// noteUnrecorded keeps a loss marker when a best-effort decision was admitted
+// without a ticket. The writer has recorded the loss on its run, but the
+// request still forwards, so the send must also mark the run live then.
+func (t *httpEgressTracker) noteUnrecorded() {
+	if t == nil || t.required || t.run == nil || t.mismatchRun != nil {
+		return
+	}
+	t.mismatchRun = t.run
 }
 
 func (t *httpEgressTracker) finding(site httpEgressSite, class ev.PatternClass, rule string, blocked bool, form ev.ByteForm) {

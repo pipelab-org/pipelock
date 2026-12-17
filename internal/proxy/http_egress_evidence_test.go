@@ -2860,3 +2860,35 @@ func TestHTTPProxyEgressRefusedRotationKeepsLossMarker(t *testing.T) {
 		t.Fatal("unrecorded send after a refused handoff left the live run clean")
 	}
 }
+
+// A best-effort decision can lose its record on the admitted run with no
+// rotation or policy mismatch. The request still forwards, so the send must
+// mark the run live then.
+func TestHTTPProxyEgressLostRecordMarksLiveRunAtSend(t *testing.T) {
+	p, cfg, sc := httpEvidenceProxy(t, config.ActionWarn, false)
+	run, _ := attachHTTPTestRun(t, p, cfg, sc, 1, false)
+	tr := p.newHTTPEgress(t.Context(), cfg, sc, &url.URL{Host: httpTestHost, Scheme: schemeHTTPS}, egressevidence.TransportForward)
+	defer tr.close()
+	tr.urlResult(httpTarget, scanner.Result{Scanner: scanner.ScannerDLP}, true)
+	tr.matches(httpHeaders, []scanner.TextDLPMatch{{PatternName: "warn"}}, false, egressevidence.ByteFormOriginal)
+	if tr.failed || !run.Interrupted() || tr.mismatchRun != run {
+		t.Fatalf("lost record state = (failed=%t runInterrupted=%t marker=%v)", tr.failed, run.Interrupted(), tr.mismatchRun != nil)
+	}
+	successor, _ := attachHTTPTestRun(t, &Proxy{}, cfg, sc, 10, false)
+	p.httpEgressRun.Store(successor)
+	base := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		if trace := httptrace.ContextClientTrace(r.Context()); trace != nil && trace.GotConn != nil {
+			trace.GotConn(httptrace.GotConnInfo{})
+		}
+		return &http.Response{StatusCode: http.StatusOK, Body: http.NoBody, Request: r}, nil
+	})
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "https://"+httpTestHost+"/", nil)
+	resp, err := httpEgressTransport{base: base, tracker: tr}.RoundTrip(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if !successor.Interrupted() {
+		t.Fatal("send after a lost record left the live run clean")
+	}
+}
