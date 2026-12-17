@@ -568,4 +568,63 @@ func TestServerWebSocketEgressEvidenceReloadRegistryAndRequiredGate(t *testing.T
 			t.Fatal("WS egress run was published despite reverse publish failure")
 		}
 	})
+
+	t.Run("ws_publish_failure_aborts_staged_reverse_generation", func(t *testing.T) {
+		dir := t.TempDir()
+		recDir := filepath.Join(dir, "receipts")
+		keyPath := writeTestReceiptSigningKey(t, dir)
+		cfgYAML := strings.Join([]string{
+			"mode: balanced",
+			"dlp:",
+			"  scan_env: false",
+			"reverse_proxy:",
+			"  enabled: true",
+			"  listen: " + freeLoopbackAddr(t),
+			"  upstream: http://127.0.0.1:1",
+			"websocket_proxy:",
+			"  enabled: true",
+			"flight_recorder:",
+			"  enabled: true",
+			"  dir: " + recDir,
+			"  signing_key_path: " + keyPath,
+		}, "\n") + "\n"
+		cfgPath := filepath.Join(dir, "pipelock.yaml")
+		if err := os.WriteFile(cfgPath, []byte(cfgYAML), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		var stdout, stderr bytes.Buffer
+		srv, err := NewServer(ServerOpts{
+			ConfigFile:    cfgPath,
+			Listen:        freeLoopbackAddr(t),
+			ListenChanged: true,
+			Stdout:        &stdout,
+			Stderr:        &stderr,
+		})
+		if err != nil {
+			t.Fatalf("NewServer: %v\nstderr:\n%s", err, stderr.String())
+		}
+		defer srv.cleanup()
+		if srv.egressEvidence == nil || srv.wsEgressEvidence == nil {
+			t.Fatal("expected both reverse and websocket egress evidence managers")
+		}
+		beforeRev := srv.egressEvidence.RunPtr().Load()
+		var hookCalled bool
+		t.Cleanup(setReloadBeforeProxySwapHookForTest(func(s *Server) {
+			if s == srv && !hookCalled {
+				hookCalled = true
+				_ = s.wsEgressEvidence.Close(false)
+			}
+		}))
+		nextCfg := srv.proxy.CurrentConfig().Clone()
+		nextCfg.RequestBodyScanning.Action = config.ActionWarn
+		if err := srv.Reload(nextCfg); err == nil {
+			t.Fatal("expected reload failure when WS publish fails")
+		}
+		if !hookCalled {
+			t.Fatal("before-proxy-swap hook did not fire")
+		}
+		if gotRev := srv.egressEvidence.RunPtr().Load(); gotRev != beforeRev {
+			t.Fatal("reverse egress run was published despite WS publish failure")
+		}
+	})
 }

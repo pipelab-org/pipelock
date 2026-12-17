@@ -168,6 +168,83 @@ func (s *stagedEgressGeneration) Abort() {
 	_ = s.mgr.closeRecorderBounded(s.gen.rec)
 }
 
+type egressPublishOp struct {
+	staged *stagedEgressGeneration
+	detach *egressEvidenceManager
+}
+
+// publishEgressOps validates and applies one or more staged publications or
+// detaches atomically across managers. If any participating manager is closed
+// or any staged generation was already used, no manager is mutated and all
+// callers' staged generations remain abortable.
+func publishEgressOps(ops ...egressPublishOp) ([]*egressGeneration, bool) {
+	retired := make([]*egressGeneration, len(ops))
+	lockedStaged := make([]*stagedEgressGeneration, 0, len(ops))
+	lockedMgrs := make([]*egressEvidenceManager, 0, len(ops))
+	unlockAll := func() {
+		for i := len(lockedMgrs) - 1; i >= 0; i-- {
+			lockedMgrs[i].mu.Unlock()
+		}
+		for i := len(lockedStaged) - 1; i >= 0; i-- {
+			lockedStaged[i].mu.Unlock()
+		}
+	}
+	for _, op := range ops {
+		switch {
+		case op.staged != nil:
+			if op.staged.mgr == nil || op.staged.gen == nil {
+				unlockAll()
+				return nil, false
+			}
+			op.staged.mu.Lock()
+			lockedStaged = append(lockedStaged, op.staged)
+			if op.staged.published || op.staged.aborted {
+				unlockAll()
+				return nil, false
+			}
+			op.staged.mgr.mu.Lock()
+			lockedMgrs = append(lockedMgrs, op.staged.mgr)
+			if op.staged.mgr.closed {
+				unlockAll()
+				return nil, false
+			}
+		case op.detach != nil:
+			op.detach.mu.Lock()
+			lockedMgrs = append(lockedMgrs, op.detach)
+			if op.detach.closed {
+				unlockAll()
+				return nil, false
+			}
+		}
+	}
+	now := time.Now().UTC()
+	for i, op := range ops {
+		switch {
+		case op.staged != nil:
+			s := op.staged
+			m := s.mgr
+			s.published = true
+			m.activeSeq++
+			s.gen.activationSeq = m.activeSeq
+			s.gen.activated = m.listenerActive
+			activated := s.gen.run.Activate(now)
+			s.gen.obsMu.Lock()
+			s.gen.cursor = activated
+			s.gen.obsMu.Unlock()
+			retired[i] = m.active
+			m.active = s.gen
+			m.activeRunPtr.Store(s.gen.run)
+		case op.detach != nil:
+			m := op.detach
+			retired[i] = m.active
+			m.active = nil
+			m.activeRunPtr.Store(nil)
+		}
+	}
+	unlockAll()
+	return retired, true
+}
+
 // egressEvidenceManager binds a dedicated egresswriter.Run and independent
 // local health monitor to one reverse-proxy runtime lifecycle. Each policy
 // generation gets its own immutable run; reloads and capacity rotations drain

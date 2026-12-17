@@ -1105,21 +1105,29 @@ func TestWebSocketEgressEvidenceReviewRegressions(t *testing.T) {
 			t.Fatalf("disabled informational pattern recorded %d decision(s), want 0", rep.Observed.Decisions)
 		}
 
-		// Informational match matching a credential-audience rule must not emit
-		// credential-audience allow receipts (require_receipts without an emitter
-		// would fail with an error if recordCredentialAudienceAllows received it).
-		fAud := newWSEvidenceFixture(t, func(cfg *config.Config) {
-			cfg.Enforce = ptrBool(false)
-			cfg.FlightRecorder.RequireReceipts = true
-			cfg.RequestBodyScanning.Action = config.ActionWarn
-			pat := audienceReceiptTestPattern("api.vendor.example")
-			pat.Action = config.ActionWarn
-			cfg.DLP.Patterns = append(cfg.DLP.Patterns, pat)
-		})
-		audTok := "tstaud-" + strings.Repeat("A", 24)
-		blocked, _, _, _, _, err = fAud.p.dlpScanWSHeaders(t.Context(), http.Header{"Authorization": []string{"Bearer " + audTok}}, fAud.p.ScannerPtr().Load(), fAud.p.CurrentConfig(), target.String()+"/", audit.LogContext{})
-		if err != nil || blocked {
-			t.Fatalf("informational audience header unexpectedly emitted receipt or blocked: blocked=%t err=%v", blocked, err)
+		// Disabled informational cross-message pattern must also record 0 decisions.
+		runDisabledCross := fDisabled.start(t, "info-cross-disabled")
+		relayDisabled := &wsRelay{
+			proxy:        fDisabled.p,
+			cfg:          fDisabled.p.CurrentConfig(),
+			scanner:      fDisabled.p.ScannerPtr().Load(),
+			targetURL:    target.String() + "/",
+			egressTarget: target,
+			egress:       fDisabled.p.newWSEgressTracker(t.Context(), fDisabled.p.CurrentConfig(), fDisabled.p.ScannerPtr().Load(), target),
+		}
+		haltDisabled, crossBlockedDisabled := relayDisabled.decideClientCrossMessageTextViewsSlot(t.Context(), audit.NewNop(), "", []byte("INFO_ONLY_"), []byte("MARKER"), []byte("INFO_ONLY_"), []byte("MARKER"))
+		if haltDisabled || crossBlockedDisabled {
+			t.Fatalf("unexpected disabled cross-message result halt=%t blocked=%t", haltDisabled, crossBlockedDisabled)
+		}
+		relayDisabled.egress.finish(true)
+		startDC, endDC := runDisabledCross.Seal()
+		for _, site := range runDisabledCross.Registry().All() {
+			if err := runDisabledCross.Observe(runDisabledCross.Scope(), egressevidence.CoverageSegment{SiteID: site.ID, Start: startDC, End: endDC, State: egressevidence.CoverageComplete}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if rep := runDisabledCross.Report(); rep.Observed.Decisions != 0 {
+			t.Fatalf("disabled cross-message informational pattern recorded %d decision(s), want 0", rep.Observed.Decisions)
 		}
 
 		// Cross-message informational warning must also produce a signed decision.

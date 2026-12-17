@@ -1584,7 +1584,6 @@ func (p *Proxy) dlpScanWSHeaders(ctx context.Context, headers http.Header, sc *s
 	// can exfiltrate data in any of these values.
 	var allMatches []scanner.TextDLPMatch
 	var audienceAllows []scanner.CredentialAudienceAllow
-	var infoAudienceAllows []scanner.CredentialAudienceAllow
 	matchedHeaders := make([]string, 0, 2)
 	var scanIncomplete bool
 	defer func() {
@@ -1594,7 +1593,6 @@ func (p *Proxy) dlpScanWSHeaders(ctx context.Context, headers http.Header, sc *s
 			return
 		}
 		wsEgressFromContext(ctx).allows(SiteWSHeader, audienceAllows)
-		wsEgressFromContext(ctx).allows(SiteWSHeader, infoAudienceAllows)
 		receiptErr = p.recordCredentialAudienceAllows(cfg, actx, audienceAllows, TransportWS, "WS", targetURL, actx.RequestID(), actx.Agent(), withReceiptCredentialContext(receiptShardFromContext(ctx), ctx))
 	}()
 scanHeaders:
@@ -1640,13 +1638,8 @@ scanHeaders:
 				}
 			}
 			if len(result.InformationalMatches) > 0 {
-				if evidence := wsEgressFromContext(ctx); evidence != nil {
-					infoMatches, infoAllows := sc.FilterHeaderDLPMatches(result.InformationalMatches, targetURL, key, scanVal)
-					infoAudienceAllows = append(infoAudienceAllows, infoAllows...)
-					infoMatches = filterBodyDLPMatches(infoMatches, targetURL, cfg.Suppress, disabled, nil)
-					if len(infoMatches) > 0 {
-						evidence.matches(SiteWSHeader, infoMatches, false)
-					}
+				if infoMatches := filterBodyDLPMatches(result.InformationalMatches, targetURL, cfg.Suppress, disabled, nil); len(infoMatches) > 0 {
+					wsEgressFromContext(ctx).matches(SiteWSHeader, infoMatches, false)
 				}
 			}
 			if scanIncomplete {
@@ -2444,9 +2437,9 @@ func (r *wsRelay) decideClientCrossMessageTextViewsSlot(ctx context.Context, log
 	}
 	if len(crossWarns) > 0 {
 		r.scanner.EmitTextDLPWarnMatches(ctx, crossWarns)
-		warnMatches, warnAllows := r.scanner.FilterTextDLPMatchesForDestination(crossWarns, r.targetURL, "websocket_frame")
-		r.egress.allows(SiteWSMessages, warnAllows)
-		r.egress.matches(SiteWSMessages, warnMatches, false)
+		if warnMatches := r.filterClientFrameDLPMatches(crossWarns); len(warnMatches) > 0 {
+			r.egress.matches(SiteWSMessages, warnMatches, false)
+		}
 	}
 	crossDLP, audienceAllows := r.scanner.FilterTextDLPMatchesForDestination(crossDLP, r.targetURL, "websocket_frame")
 	r.egress.allows(SiteWSMessages, audienceAllows)

@@ -838,31 +838,25 @@ func (s *Server) executeReloadLocked(newCfg *config.Config, restoringPriorPolicy
 	var publishEgress func() bool
 	if stagedEgress != nil || (detachEgress && s.egressEvidence != nil) || stagedWSEgress != nil || (detachWSEgress && s.wsEgressEvidence != nil) {
 		publishEgress = func() bool {
-			ok := true
+			var revOp, wsOp egressPublishOp
 			switch {
 			case stagedEgress != nil:
-				var pubOK bool
-				retiredEgress, pubOK = stagedEgress.Publish()
-				ok = ok && pubOK
+				revOp.staged = stagedEgress
 			case detachEgress && s.egressEvidence != nil:
-				var detOK bool
-				retiredEgress, detOK = s.egressEvidence.DetachActive()
-				ok = ok && detOK
-			}
-			if !ok {
-				return false
+				revOp.detach = s.egressEvidence
 			}
 			switch {
 			case stagedWSEgress != nil:
-				var pubOK bool
-				retiredWSEgress, pubOK = stagedWSEgress.Publish()
-				ok = ok && pubOK
+				wsOp.staged = stagedWSEgress
 			case detachWSEgress && s.wsEgressEvidence != nil:
-				var detOK bool
-				retiredWSEgress, detOK = s.wsEgressEvidence.DetachActive()
-				ok = ok && detOK
+				wsOp.detach = s.wsEgressEvidence
 			}
-			return ok
+			retired, ok := publishEgressOps(revOp, wsOp)
+			if !ok {
+				return false
+			}
+			retiredEgress, retiredWSEgress = retired[0], retired[1]
+			return true
 		}
 	}
 	if !s.proxy.ReloadWithPublish(newCfg, newSc, publishEgress) {
