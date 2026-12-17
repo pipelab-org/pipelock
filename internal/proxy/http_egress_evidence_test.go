@@ -2574,7 +2574,7 @@ func TestHTTPProxyEgressPassthroughConnectSettlesAtRelay(t *testing.T) {
 				if (got == payload) != (tc.want == egressevidence.ReleaseComplete) {
 					t.Fatalf("upstream received %q for %s", got, tc.name)
 				}
-			case <-time.After(10 * time.Second):
+			case <-time.After(testwait.Deadline(10 * time.Second)):
 				t.Fatal("upstream never finished")
 			}
 			retire, cancel := context.WithTimeout(t.Context(), 10*time.Second)
