@@ -17,6 +17,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -1185,6 +1186,91 @@ func TestMCPEgressEvidenceCancellation(t *testing.T) {
 			}
 			follow.finish(true, true)
 			follow.close()
+		})
+	}
+
+	for _, required := range []bool{true, false} {
+		name := "best_effort"
+		if required {
+			name = "required"
+		}
+		t.Run("queued_behind_append_slot/"+name, func(t *testing.T) {
+			entered, release := make(chan struct{}), make(chan struct{})
+			signal := sync.OnceFunc(func() { close(entered) })
+			unblock := sync.OnceFunc(func() { close(release) })
+			t.Cleanup(unblock)
+			f := newGatedEvidenceFixture(t, egressevidence.TransportMCPHTTPListener, required, 4, func(d egressevidence.Decision) {
+				if d.Phase == egressevidence.PhaseIntent {
+					signal()
+					<-release
+				}
+			})
+
+			trA := f.opts.beginEgress()
+			findings(trA, 1)
+			doneA := make(chan bool, 1)
+			go func() { doneA <- trA.admit(t.Context(), true) }()
+			select {
+			case <-entered:
+			case ok := <-doneA:
+				t.Fatalf("first request returned before holding append slot: admit=%t", ok)
+			case <-time.After(testwait.Deadline(5 * time.Second)):
+				t.Fatal("first request never reached Authorize gate")
+			}
+
+			trB := f.opts.beginEgress()
+			findings(trB, 1)
+			ctxB, cancelB := context.WithCancel(t.Context())
+			defer cancelB()
+			doneB := make(chan bool, 1)
+			go func() { doneB <- trB.admit(ctxB, true) }()
+
+			testwait.For(t, 5*time.Second, func() bool {
+				buf := make([]byte, 1<<18)
+				for {
+					n := runtime.Stack(buf, true)
+					if n < len(buf) {
+						return strings.Count(string(buf[:n]), "egresswriter.(*Run).write(") >= 2
+					}
+					buf = make([]byte, len(buf)*2)
+				}
+			}, "queued request did not enter egresswriter.(*Run).write")
+
+			cancelB()
+			select {
+			case ok := <-doneB:
+				if ok {
+					t.Fatal("cancelled queued request was admitted")
+				}
+			case <-time.After(testwait.Deadline(5 * time.Second)):
+				t.Fatal("cancelled queued request stayed blocked on append slot")
+			}
+			trB.close()
+			if f.run.Interrupted() || f.run.HealthError() != nil {
+				t.Fatalf("cancelled queued request damaged shared run: interrupted=%t health=%v", f.run.Interrupted(), f.run.HealthError())
+			}
+
+			unblock()
+			select {
+			case ok := <-doneA:
+				if !ok {
+					t.Fatal("in-flight request was refused after peer queued cancel")
+				}
+			case <-time.After(testwait.Deadline(5 * time.Second)):
+				t.Fatal("in-flight request did not finish admission")
+			}
+			trA.finish(true, true)
+			trA.close()
+
+			trC := f.opts.beginEgress()
+			findings(trC, 1)
+			if !trC.admit(t.Context(), true) {
+				t.Fatal("subsequent request refused after cancelled queued peer")
+			}
+			trC.finish(true, true)
+			trC.close()
+
+			f.report(t, true, "findings", 2)
 		})
 	}
 

@@ -224,11 +224,23 @@ type Pending struct {
 	intent egressevidence.Decision
 }
 
+type beforeOptions struct {
+	interruptOnCapacity bool
+	interruptOnCancel   bool
+}
+
+type cancelledBeforeAppendError struct {
+	err error
+}
+
+func (e cancelledBeforeAppendError) Error() string { return e.err.Error() }
+func (e cancelledBeforeAppendError) Unwrap() error { return e.err }
+
 // Before must precede the protected action. An error prevents that action.
 // A nil ticket with nil error preserves an existing best-effort policy verdict
 // after recording evidence loss. Neither result authorizes an action.
 func (r *Run) Before(ctx context.Context, d egressevidence.Decision) (*Pending, error) {
-	return r.before(ctx, d, true)
+	return r.before(ctx, d, beforeOptions{interruptOnCapacity: true, interruptOnCancel: true})
 }
 
 // BeforeRotatable behaves like Before except that hitting the run's decision
@@ -236,10 +248,19 @@ func (r *Run) Before(ctx context.Context, d egressevidence.Decision) (*Pending, 
 // supervising runtime can rotate to a fresh run while preserving pending
 // outcomes on this one. Callers that cannot rotate must call Interrupt.
 func (r *Run) BeforeRotatable(ctx context.Context, d egressevidence.Decision) (*Pending, error) {
-	return r.before(ctx, d, false)
+	return r.before(ctx, d, beforeOptions{interruptOnCapacity: false, interruptOnCancel: true})
 }
 
-func (r *Run) before(ctx context.Context, d egressevidence.Decision, interruptOnCapacity bool) (*Pending, error) {
+// BeforeRotatableCancelable behaves like BeforeRotatable and additionally
+// returns the caller's context error without interrupting the run when ctx is
+// cancelled before any durable append begins. Callers must still refuse the
+// protected action on any non-nil error, or call Interrupt if they proceed
+// without a receipt.
+func (r *Run) BeforeRotatableCancelable(ctx context.Context, d egressevidence.Decision) (*Pending, error) {
+	return r.before(ctx, d, beforeOptions{interruptOnCapacity: false, interruptOnCancel: false})
+}
+
+func (r *Run) before(ctx context.Context, d egressevidence.Decision, opts beforeOptions) (*Pending, error) {
 	if r == nil || r.writer == nil {
 		return nil, ErrWriterUnavailable
 	}
@@ -259,8 +280,12 @@ func (r *Run) before(ctx context.Context, d egressevidence.Decision, interruptOn
 		return r.failedIntent()
 	}
 	if err := r.write(ctx, d); err != nil {
-		if !interruptOnCapacity && errors.Is(err, ErrWriterCapacity) {
+		if !opts.interruptOnCapacity && errors.Is(err, ErrWriterCapacity) {
 			return nil, ErrWriterCapacity
+		}
+		var cancelled cancelledBeforeAppendError
+		if !opts.interruptOnCancel && errors.As(err, &cancelled) {
+			return nil, cancelled.err
 		}
 		return r.failedIntent()
 	}
@@ -274,18 +299,27 @@ func (r *Run) write(ctx context.Context, d egressevidence.Decision) error {
 	if ctx == nil {
 		return ErrWriterUnavailable
 	}
+	if err := ctx.Err(); err != nil {
+		return cancelledBeforeAppendError{err: err}
+	}
 	wait, cancel := context.WithTimeout(ctx, r.writer.cfg.Timeout)
 	defer cancel()
 	select {
 	case r.appendSlot <- struct{}{}:
 		defer func() { <-r.appendSlot }()
 	case <-wait.Done():
+		if err := ctx.Err(); err != nil {
+			return cancelledBeforeAppendError{err: err}
+		}
 		return ErrWriterUnavailable
 	case <-r.sealed:
 		return ErrWriterUnavailable
 	}
 	// Admission can race both the queue timeout and sealing.
 	if expired(wait) {
+		if err := ctx.Err(); err != nil {
+			return cancelledBeforeAppendError{err: err}
+		}
 		return ErrWriterUnavailable
 	}
 	cancel()
@@ -293,7 +327,16 @@ func (r *Run) write(ctx context.Context, d egressevidence.Decision) error {
 	case <-r.sealed:
 		return ErrWriterUnavailable
 	default:
-		return r.writer.Write(ctx, d)
+		if err := ctx.Err(); err != nil {
+			return cancelledBeforeAppendError{err: err}
+		}
+		if err := r.writer.Write(ctx, d); err != nil {
+			if errors.Is(err, ErrWriterUnavailable) && ctx.Err() != nil && !errors.Is(r.writer.HealthError(), ErrWriterUnavailable) {
+				return cancelledBeforeAppendError{err: ctx.Err()}
+			}
+			return err
+		}
+		return nil
 	}
 }
 
@@ -327,6 +370,10 @@ func (p *Pending) Finish(ctx context.Context, out egressevidence.Outcome) error 
 	d.Outcome = &out
 	if err := r.write(ctx, d); err != nil {
 		r.Interrupt()
+		var cancelled cancelledBeforeAppendError
+		if errors.As(err, &cancelled) {
+			return ErrWriterUnavailable
+		}
 		return err
 	}
 	return nil

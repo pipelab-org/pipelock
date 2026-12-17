@@ -577,18 +577,31 @@ func (t *mcpEgressTracker) decision(f mcpFinding, action string, forward bool) e
 	return d
 }
 
-// before records one intent. A cancelled request is refused without marking
-// any run's evidence as lost: the message was never sent, and the interrupt
-// is sticky, so it would otherwise fail every later request on that run.
-func (t *mcpEgressTracker) before(ctx context.Context, d ee.Decision) bool {
+// before records one intent. When cancelSafe is true (gating an outgoing
+// message before any bytes leave), a request cancelled before any durable
+// append begins is refused without marking any run's evidence as lost: the
+// message is never sent, and the interrupt is sticky, so it would otherwise
+// fail every later request on that run.
+func (t *mcpEgressTracker) before(ctx context.Context, d ee.Decision, cancelSafe bool) (recorded, cancelled bool) {
 	for attempt := 0; ; attempt++ {
-		if ctx != nil && ctx.Err() != nil {
-			return false
+		if cancelSafe && ctx != nil && ctx.Err() != nil {
+			return false, true
 		}
-		ticket, err := t.run.BeforeRotatable(ctx, d)
+		var (
+			ticket *egresswriter.Pending
+			err    error
+		)
+		if cancelSafe {
+			ticket, err = t.run.BeforeRotatableCancelable(ctx, d)
+		} else {
+			ticket, err = t.run.BeforeRotatable(ctx, d)
+		}
 		if ticket != nil && err == nil {
 			t.pending = append(t.pending, mcpPending{ticket, d.PlannedByteForm})
-			return true
+			return true, false
+		}
+		if cancelSafe && err != nil && ctx != nil && ctx.Err() != nil && errors.Is(err, ctx.Err()) {
+			return false, true
 		}
 		if !errors.Is(err, egresswriter.ErrWriterCapacity) || t.rotate == nil || attempt >= 4 {
 			break
@@ -598,8 +611,8 @@ func (t *mcpEgressTracker) before(ctx context.Context, d ee.Decision) bool {
 			if release != nil {
 				release()
 			}
-			if err != nil && ctx != nil && ctx.Err() != nil && errors.Is(err, ctx.Err()) {
-				return false
+			if cancelSafe && err != nil && ctx != nil && ctx.Err() != nil && errors.Is(err, ctx.Err()) {
+				return false, true
 			}
 			break
 		}
@@ -607,7 +620,7 @@ func (t *mcpEgressTracker) before(ctx context.Context, d ee.Decision) bool {
 		t.pins[next] = release
 	}
 	t.run.Interrupt()
-	return false
+	return false, false
 }
 
 // Collect observations during scanning. Admit only once the policy has
@@ -634,7 +647,11 @@ func (t *mcpEgressTracker) admit(ctx context.Context, forward bool) bool {
 	}
 	action := receiptcontent.NewGeneratedID().String()
 	for _, f := range t.findings {
-		if !t.before(ctx, t.decision(f, action, forward)) && t.required {
+		recorded, cancelled := t.before(ctx, t.decision(f, action, forward), forward)
+		if cancelled {
+			return false
+		}
+		if !recorded && t.required {
 			return false
 		}
 	}

@@ -463,3 +463,143 @@ func TestRunActivateSetsStartUntilUsedOrSealed(t *testing.T) {
 		t.Fatalf("Activate after Seal = (%v, start=%v), want unchanged %v", got, r.Start(), later)
 	}
 }
+
+func TestRunBeforeRotatableCancelable(t *testing.T) {
+	for _, required := range []bool{true, false} {
+		name := "best_effort"
+		if required {
+			name = "required"
+		}
+		t.Run("queued_cancel_preserves_run/"+name, func(t *testing.T) {
+			r, d := sampleRun(t, required)
+			r.appendSlot <- struct{}{}
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			done := make(chan error, 1)
+			go func() {
+				ticket, err := r.BeforeRotatableCancelable(ctx, d)
+				if ticket != nil {
+					done <- errors.New("unexpected ticket on cancelled admission")
+					return
+				}
+				done <- err
+			}()
+			testwait.For(t, 5*time.Second, func() bool {
+				r.mu.Lock()
+				defer r.mu.Unlock()
+				return r.active == 1 || len(done) > 0
+			}, "queued caller did not enter BeforeRotatableCancelable")
+			cancel()
+			select {
+			case err := <-done:
+				if !errors.Is(err, context.Canceled) {
+					t.Fatalf("queued cancel err = %v, want %v", err, context.Canceled)
+				}
+			case <-time.After(testwait.Deadline(5 * time.Second)):
+				t.Fatal("queued cancel did not return")
+			}
+			<-r.appendSlot
+			if r.Interrupted() || r.HealthError() != nil || r.writer.count != 0 {
+				t.Fatalf("queued cancel damaged run: interrupted=%t health=%v count=%d", r.Interrupted(), r.HealthError(), r.writer.count)
+			}
+			ticket, err := r.BeforeRotatableCancelable(t.Context(), d)
+			if err != nil || ticket == nil {
+				t.Fatalf("follow-up admission = (%v, %v), want ticket", ticket, err)
+			}
+			if err := ticket.Finish(t.Context(), egressevidence.Outcome{
+				Release:  egressevidence.ReleaseComplete,
+				ByteForm: egressevidence.ByteFormOriginal,
+			}); err != nil {
+				t.Fatalf("follow-up Finish: %v", err)
+			}
+			start, end := r.Seal()
+			if err := r.Observe(r.Scope(), egressevidence.CoverageSegment{SiteID: d.SiteID, Start: start, End: end, State: egressevidence.CoverageComplete}); err != nil {
+				t.Fatal(err)
+			}
+			if got := r.Report(); got.Status != "findings" || !got.Observed.PairedAll || got.Observed.Decisions != 1 {
+				t.Fatalf("report = %+v, want findings with 1 paired decision", got)
+			}
+		})
+	}
+
+	for _, mode := range []string{"timeout", "seal"} {
+		t.Run("queued_"+mode+"_still_interrupts", func(t *testing.T) {
+			r, d := sampleRun(t, true)
+			r.appendSlot <- struct{}{}
+			defer func() { <-r.appendSlot }()
+			if mode == "timeout" {
+				r.writer.cfg.Timeout = time.Millisecond
+			}
+			done := make(chan error, 1)
+			go func() {
+				_, err := r.BeforeRotatableCancelable(t.Context(), d)
+				done <- err
+			}()
+			testwait.For(t, 5*time.Second, func() bool {
+				r.mu.Lock()
+				defer r.mu.Unlock()
+				return r.active == 1 || len(done) > 0
+			}, "queued caller did not enter BeforeRotatableCancelable")
+			if mode == "seal" {
+				r.Seal()
+			}
+			select {
+			case err := <-done:
+				if !errors.Is(err, ErrWriterUnavailable) || !r.Interrupted() {
+					t.Fatalf("queued %s = (err=%v, interrupted=%t), want ErrWriterUnavailable + interrupted", mode, err, r.Interrupted())
+				}
+			case <-time.After(testwait.Deadline(5 * time.Second)):
+				t.Fatalf("queued %s did not return", mode)
+			}
+		})
+	}
+
+	t.Run("cancel_during_sync_still_quarantines_and_interrupts", func(t *testing.T) {
+		r, d := sampleRun(t, true)
+		entered, release := make(chan struct{}), make(chan struct{})
+		unblock := sync.OnceFunc(func() { close(release) })
+		defer unblock()
+		r.writer.cfg.Recorder.SetSyncForTest(func(*os.File) error { close(entered); <-release; return nil })
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		done := make(chan error, 1)
+		go func() {
+			_, err := r.BeforeRotatableCancelable(ctx, d)
+			done <- err
+		}()
+		select {
+		case <-entered:
+		case err := <-done:
+			t.Fatalf("returned before sync: %v", err)
+		case <-time.After(testwait.Deadline(5 * time.Second)):
+			t.Fatal("sync did not start")
+		}
+		cancel()
+		select {
+		case err := <-done:
+			if !errors.Is(err, ErrWriterUnavailable) || !r.Interrupted() || !errors.Is(r.writer.HealthError(), ErrWriterUnavailable) {
+				t.Fatalf("sync cancel = (err=%v, interrupted=%t, writerHealth=%v), want unavailable + interrupted + quarantined", err, r.Interrupted(), r.writer.HealthError())
+			}
+		case <-time.After(testwait.Deadline(5 * time.Second)):
+			t.Fatal("sync cancel did not return")
+		}
+	})
+
+	t.Run("capacity_still_rotatable", func(t *testing.T) {
+		cfg, d := fixture(t, t.TempDir())
+		cfg.MaxDecisions = 1
+		r, err := NewRun(cfg, egressevidence.HealthScope{Generation: 1, SessionID: "sample", AgentID: "sample", DestinationID: "sample"}, true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ticket, err := r.BeforeRotatableCancelable(t.Context(), d)
+		if err != nil || ticket == nil {
+			t.Fatalf("first BeforeRotatableCancelable = (%v, %v), want ticket", ticket, err)
+		}
+		d2 := d
+		d2.DecisionID = "01990000-0000-7000-8000-000000000098"
+		if _, capErr := r.BeforeRotatableCancelable(t.Context(), d2); !errors.Is(capErr, ErrWriterCapacity) || r.Interrupted() {
+			t.Fatalf("capacity = (err=%v, interrupted=%t), want ErrWriterCapacity without interrupt", capErr, r.Interrupted())
+		}
+	})
+}
