@@ -339,7 +339,9 @@ func (d mcpContractDiscoveryRequest) page(ctx context.Context, cursor *string, r
 			return nil, discoveryRefusalError("required egress evidence unavailable")
 		}
 		effect.sent = true
-		resp, err := discEvidence.do(d.client, req)
+		// The outcome record must not outlast the acquisition deadline: the
+		// flight stays open, with every follower behind it, until this returns.
+		resp, err := discEvidence.doWithin(ctx.Done(), d.client, req)
 		if err != nil {
 			// The refusal is all the client sees; the cause stays for the log.
 			return nil, fmt.Errorf("%w: %w", discoveryRefusalError("upstream discovery request failed"), err)

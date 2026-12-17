@@ -1027,7 +1027,8 @@ Key-free evidence capture:
 				if err := validateMCPMetricsListen(metricsListen, listenAddr, hasListen, cfg.KillSwitch.APIListen); err != nil {
 					return fmt.Errorf("validate --metrics-listen: %w", err)
 				}
-				cfg.MetricsListen = metricsListen
+				// Store the trimmed value validation accepted; a blank flag disables the listener.
+				cfg.MetricsListen = strings.TrimSpace(metricsListen)
 			}
 			if cfg.MCPDoor.Enabled {
 				if !hasListen {

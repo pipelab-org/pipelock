@@ -11,6 +11,7 @@ import (
 	"net/url"
 	"sort"
 	"strings"
+	"sync/atomic"
 
 	"github.com/luckyPipewrench/pipelock/internal/config"
 	"github.com/luckyPipewrench/pipelock/internal/contract/egresswriter"
@@ -282,6 +283,7 @@ type mcpEgressTracker struct {
 	hidden                                              *ee.DestinationRedaction
 	required                                            bool
 	rotate                                              func(context.Context, *egresswriter.Run) (*egresswriter.Run, func(), error)
+	active                                              *atomic.Pointer[egresswriter.Run]
 	run                                                 *egresswriter.Run
 	pins                                                map[*egresswriter.Run]func()
 	findings                                            []mcpFinding
@@ -316,6 +318,7 @@ func (o MCPProxyOpts) beginEgress() *mcpEgressTracker {
 		hidden:   o.EgressEvidenceDestRedaction,
 		required: o.requireReceipts(),
 		rotate:   o.EgressEvidenceRotate,
+		active:   o.EgressEvidenceRun,
 		pins:     make(map[*egresswriter.Run]func()),
 	}
 	for range 4 {
@@ -574,20 +577,29 @@ func (t *mcpEgressTracker) decision(f mcpFinding, action string, forward bool) e
 	return d
 }
 
+// before records one intent. A cancelled request is refused without marking
+// any run's evidence as lost: the message was never sent, and the interrupt
+// is sticky, so it would otherwise fail every later request on that run.
 func (t *mcpEgressTracker) before(ctx context.Context, d ee.Decision) bool {
 	for attempt := 0; ; attempt++ {
+		if ctx != nil && ctx.Err() != nil {
+			return false
+		}
 		ticket, err := t.run.BeforeRotatable(ctx, d)
 		if ticket != nil && err == nil {
 			t.pending = append(t.pending, mcpPending{ticket, d.PlannedByteForm})
 			return true
 		}
-		if !errors.Is(err, egresswriter.ErrWriterCapacity) || t.rotate == nil || attempt >= 4 || ctx.Err() != nil {
+		if !errors.Is(err, egresswriter.ErrWriterCapacity) || t.rotate == nil || attempt >= 4 {
 			break
 		}
 		next, release, err := t.rotate(ctx, t.run)
 		if err != nil || release == nil || !t.run.SamePolicy(next) || t.pins[next] != nil {
 			if release != nil {
 				release()
+			}
+			if err != nil && ctx != nil && ctx.Err() != nil && errors.Is(err, ctx.Err()) {
+				return false
 			}
 			break
 		}
@@ -611,7 +623,7 @@ func (t *mcpEgressTracker) admit(ctx context.Context, forward bool) bool {
 	if t.run == nil {
 		return !t.required
 	}
-	if err := t.run.HealthError(); err != nil && !errors.Is(err, egresswriter.ErrWriterCapacity) {
+	if err := t.run.HealthError(); err != nil && !errors.Is(err, egresswriter.ErrWriterCapacity) && !t.repinActive() {
 		t.run.Interrupt()
 		if t.required {
 			return false
@@ -629,6 +641,34 @@ func (t *mcpEgressTracker) admit(ctx context.Context, forward bool) bool {
 	return true
 }
 
+// repinActive moves a tracker whose pinned run was retired onto the published
+// run when both share one policy and the published run is healthy. A held
+// approval can outlive its run: capacity rotation retires the run, and the
+// drain budget interrupts it while the call waits. The approved call keeps its
+// scan-time findings and is recorded on the replacement; with no compatible
+// healthy run the caller still refuses.
+func (t *mcpEgressTracker) repinActive() bool {
+	if t.active == nil {
+		return false
+	}
+	cur := t.active.Load()
+	if cur == nil || cur == t.run || !t.run.SamePolicy(cur) {
+		return false
+	}
+	if err := cur.HealthError(); err != nil && !errors.Is(err, egresswriter.ErrWriterCapacity) {
+		return false
+	}
+	if t.pins[cur] == nil {
+		release, ok := cur.BeginUse()
+		if !ok {
+			return false
+		}
+		t.pins[cur] = release
+	}
+	t.run = cur
+	return true
+}
+
 func (t *mcpEgressTracker) close() {
 	if t == nil || t.closed {
 		return
@@ -640,6 +680,15 @@ func (t *mcpEgressTracker) close() {
 }
 
 func (t *mcpEgressTracker) finish(attempted, written bool) {
+	t.finishWithin(nil, attempted, written)
+}
+
+// finishWithin settles every pending intent and releases the run pins. When
+// wait is non-nil the caller stops waiting for the outcome appends once wait
+// closes. The appends keep their own writer timeout and the pins stay held
+// until they settle, so the run reports the interval as unconfirmed until
+// then; a failed append still interrupts the run.
+func (t *mcpEgressTracker) finishWithin(wait <-chan struct{}, attempted, written bool) {
 	if t == nil || t.closed {
 		return
 	}
@@ -649,19 +698,39 @@ func (t *mcpEgressTracker) finish(attempted, written bool) {
 			r.Interrupt()
 		}
 	}
-	for _, p := range t.pending {
-		out := ee.Outcome{Release: ee.ReleaseNone, ByteForm: ee.ByteFormNone}
-		if written {
-			out.Release = ee.ReleaseComplete
-			out.ByteForm = p.form
-		} else if attempted {
-			out.Release = ee.ReleaseUnknown
-			out.ByteForm = ee.ByteFormUnknown
-		}
-		_ = p.ticket.Finish(context.Background(), out)
-	}
+	pending := t.pending
+	releases := make([]func(), 0, len(t.pins))
 	for _, release := range t.pins {
-		release()
+		releases = append(releases, release)
+	}
+	finalize := func() {
+		for _, p := range pending {
+			out := ee.Outcome{Release: ee.ReleaseNone, ByteForm: ee.ByteFormNone}
+			if written {
+				out.Release = ee.ReleaseComplete
+				out.ByteForm = p.form
+			} else if attempted {
+				out.Release = ee.ReleaseUnknown
+				out.ByteForm = ee.ByteFormUnknown
+			}
+			_ = p.ticket.Finish(context.Background(), out)
+		}
+		for _, release := range releases {
+			release()
+		}
+	}
+	if wait == nil || len(pending) == 0 {
+		finalize()
+		return
+	}
+	finalized := make(chan struct{})
+	go func() {
+		defer close(finalized)
+		finalize()
+	}()
+	select {
+	case <-finalized:
+	case <-wait:
 	}
 }
 
@@ -673,12 +742,19 @@ func (t *mcpEgressTracker) httpContext(ctx context.Context) (context.Context, fu
 }
 
 func (t *mcpEgressTracker) do(client *http.Client, r *http.Request) (*http.Response, error) {
+	return t.doWithin(nil, client, r)
+}
+
+// doWithin sends r and records its outcome without waiting past wait. A
+// bounded caller, such as discovery with its acquisition deadline, must not
+// stay blocked behind a stalled evidence store.
+func (t *mcpEgressTracker) doWithin(wait <-chan struct{}, client *http.Client, r *http.Request) (*http.Response, error) {
 	if t == nil {
 		return client.Do(r)
 	}
 	ctx, wrote := observeMCPHTTPWrite(r.Context())
 	resp, err := client.Do(r.WithContext(ctx))
-	t.finish(true, err == nil && wrote())
+	t.finishWithin(wait, true, err == nil && wrote())
 	return resp, err
 }
 

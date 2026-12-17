@@ -8,6 +8,7 @@ import (
 	"crypto/ed25519"
 	"crypto/rand"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -15,10 +16,12 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/luckyPipewrench/pipelock/internal/config"
+	"github.com/luckyPipewrench/pipelock/internal/contract/egresswriter"
 	"github.com/luckyPipewrench/pipelock/internal/egressevidence"
 	"github.com/luckyPipewrench/pipelock/internal/mcp"
 	"github.com/luckyPipewrench/pipelock/internal/mcp/transport"
@@ -400,6 +403,15 @@ func TestMCPEgressEvidenceMetricsListen(t *testing.T) {
 	if err := validateMCPMetricsListen("127.0.0.1:9191", "", false, "127.0.0.1:9191"); err == nil {
 		t.Fatal("expected kill_switch.api_listen port collision to be rejected")
 	}
+	// A blank flag value passes validation as "no listener"; it must be stored
+	// as such instead of being handed to the bind step verbatim.
+	_, blankStderr, err := runMCPProxyCommandWithArgs(t, []string{"proxy", "--metrics-listen", "  ", "--env", "PIPELOCK_TEST_MCP_HELPER=1", "--", os.Args[0], "-test.run=TestMCPRuntimeHelperProcess$"})
+	if err != nil {
+		t.Fatalf("whitespace-only --metrics-listen must disable the listener: %v\n%s", err, blankStderr)
+	}
+	if !strings.Contains(blankStderr, "metrics not exposed") {
+		t.Fatalf("expected no metrics listener for a blank address, stderr:\n%s", blankStderr)
+	}
 	ksDir := t.TempDir()
 	ksTokenPath := filepath.Join(ksDir, "ks.tok")
 	if err := os.WriteFile(ksTokenPath, []byte("test-ks-val\n"), 0o600); err != nil {
@@ -450,11 +462,13 @@ func TestMCPEgressEvidenceIsolationAndBounds(t *testing.T) {
 		defer release()
 		retireEntered := make(chan struct{})
 		markRetire := sync.OnceFunc(func() { close(retireEntered) })
+		var replacementProbed atomic.Bool
 		m.healthCheckFn = func() bool {
 			// Stall the first probe (from retired FinalizeRetired) while
 			// letting active sampling on the replacement succeed.
 			select {
 			case <-retireEntered:
+				replacementProbed.Store(true)
 				return true
 			default:
 				markRetire()
@@ -466,17 +480,47 @@ func TestMCPEgressEvidenceIsolationAndBounds(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		unpin = sync.OnceFunc(unpin)
 		defer unpin()
 		select {
 		case <-retireEntered:
 		case <-time.After(testwait.Deadline(3 * time.Second)):
 			t.Fatal("retired probe did not start")
 		}
-		m.ObserveInterval(time.Now().UTC())
+		end := time.Now().UTC()
+		m.ObserveInterval(end)
+		// The replacement must be sampled through its own probe slot while the
+		// retired probe is stalled. A shared slot would time out here, leave the
+		// interval unobserved, and still leave the run uninterrupted.
+		if !replacementProbed.Load() {
+			t.Fatal("replacement was not sampled while the retired probe was stalled")
+		}
+		m.mu.Lock()
+		active := m.active
+		m.mu.Unlock()
+		active.obsMu.Lock()
+		cursor := active.cursor
+		active.obsMu.Unlock()
+		if active.run != next || !cursor.Equal(end) {
+			t.Fatalf("replacement coverage cursor %v, want sampled interval end %v", cursor, end)
+		}
 		if next.Interrupted() {
 			t.Fatal("stalled retired probe interrupted healthy replacement run")
 		}
 		release()
+		unpin()
+		testwait.For(t, 3*time.Second, func() bool {
+			stats, _ := m.Stats()
+			return stats.LastClosedRun != nil && stats.LastClosedRun.Generation == 1 && len(m.retireProbeSlot) == 0
+		}, "retired generation published and probe slot freed")
+		if err := m.Close(false); err != nil {
+			t.Fatal(err)
+		}
+		// Complete coverage across the sampled interval keeps the replacement
+		// verifiable; an unobserved or unavailable segment would make it unverified.
+		if r := mcpReport(t, m); r.Report.Status != "checked_no_findings" {
+			t.Fatalf("replacement report %+v", r.Report)
+		}
 	})
 
 	t.Run("rotate_on_capacity_respects_cancelled_context", func(t *testing.T) {
@@ -485,6 +529,113 @@ func TestMCPEgressEvidenceIsolationAndBounds(t *testing.T) {
 		cancel()
 		if _, _, err := m.RotateOnCapacity(ctx, m.RunPtr().Load()); err == nil {
 			t.Fatal("expected RotateOnCapacity to reject cancelled context")
+		}
+	})
+}
+
+func TestMCPEgressEvidenceRotationRegistration(t *testing.T) {
+	type rotation struct {
+		run   *egresswriter.Run
+		unpin func()
+		err   error
+	}
+	// hold parks the first caller between its fast-path generation check and
+	// flight registration; later callers pass straight through.
+	hold := func(t *testing.T, m *mcpEgressEvidenceManager) (held <-chan struct{}, proceed func()) {
+		t.Helper()
+		var calls atomic.Int32
+		heldCh, proceedCh := make(chan struct{}), make(chan struct{})
+		proceed = sync.OnceFunc(func() { close(proceedCh) })
+		t.Cleanup(proceed)
+		m.beforeRotateRegisterFn = func() {
+			if calls.Add(1) == 1 {
+				close(heldCh)
+				<-proceedCh
+			}
+		}
+		return heldCh, proceed
+	}
+	startStale := func(t *testing.T, m *mcpEgressEvidenceManager, held <-chan struct{}, stale *egresswriter.Run) <-chan rotation {
+		t.Helper()
+		out := make(chan rotation, 1)
+		go func() {
+			run, unpin, err := m.RotateOnCapacity(context.Background(), stale)
+			out <- rotation{run, unpin, err}
+		}()
+		select {
+		case <-held:
+		case <-time.After(testwait.Deadline(3 * time.Second)):
+			t.Fatal("caller did not reach flight registration")
+		}
+		return out
+	}
+	await := func(t *testing.T, out <-chan rotation) rotation {
+		t.Helper()
+		select {
+		case r := <-out:
+			return r
+		case <-time.After(testwait.Deadline(3 * time.Second)):
+			t.Fatal("stale caller did not return")
+			return rotation{}
+		}
+	}
+
+	t.Run("stale_caller_cannot_start_second_build", func(t *testing.T) {
+		m := testMCPEvidenceManager(t, egressevidence.TransportMCPHTTPListener, t.TempDir())
+		m.ActivateCurrent()
+		old := m.RunPtr().Load()
+		held, proceed := hold(t, m)
+		stale := startStale(t, m, held, old)
+
+		next, unpin, err := m.RotateOnCapacity(t.Context(), old)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer unpin()
+		builds := m.nextScopeGen.Load()
+		proceed()
+
+		got := await(t, stale)
+		if got.err != nil {
+			t.Fatalf("stale caller: %v", got.err)
+		}
+		defer got.unpin()
+		if got.run != next {
+			t.Fatal("stale caller was not handed the published replacement")
+		}
+		if after := m.nextScopeGen.Load(); after != builds {
+			t.Fatalf("stale caller staged %d extra generation(s) for an already-rotated run", after-builds)
+		}
+		m.rotateStateMu.Lock()
+		leaked := m.inFlightRotate
+		m.rotateStateMu.Unlock()
+		if leaked != nil {
+			t.Fatal("stale caller left a rotation flight registered")
+		}
+	})
+
+	t.Run("closed_manager_starts_no_build", func(t *testing.T) {
+		m := testMCPEvidenceManager(t, egressevidence.TransportMCPHTTPListener, t.TempDir())
+		m.ActivateCurrent()
+		old := m.RunPtr().Load()
+		held, proceed := hold(t, m)
+		stale := startStale(t, m, held, old)
+
+		if err := m.Close(false); err != nil {
+			t.Fatal(err)
+		}
+		builds := m.nextScopeGen.Load()
+		proceed()
+
+		got := await(t, stale)
+		if got.unpin != nil {
+			got.unpin()
+		}
+		if !errors.Is(got.err, egresswriter.ErrWriterUnavailable) {
+			t.Fatalf("closed manager rotation err=%v", got.err)
+		}
+		if after := m.nextScopeGen.Load(); after != builds {
+			t.Fatal("rotation started a recorder build after close")
 		}
 	})
 }

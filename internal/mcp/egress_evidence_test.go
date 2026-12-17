@@ -9,6 +9,7 @@ import (
 	"crypto/ed25519"
 	"crypto/rand"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -17,6 +18,7 @@ import (
 	"net/url"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -29,6 +31,7 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/egressevidence"
 	"github.com/luckyPipewrench/pipelock/internal/mcp/transport"
 	"github.com/luckyPipewrench/pipelock/internal/metrics"
+	"github.com/luckyPipewrench/pipelock/internal/receipt"
 	"github.com/luckyPipewrench/pipelock/internal/receiptcontent"
 	"github.com/luckyPipewrench/pipelock/internal/recorder"
 	"github.com/luckyPipewrench/pipelock/internal/redact"
@@ -62,6 +65,13 @@ type evidenceFixture struct {
 }
 
 func newEvidenceFixture(t *testing.T, mode egressevidence.Transport, required bool, capacity int) *evidenceFixture {
+	t.Helper()
+	return newGatedEvidenceFixture(t, mode, required, capacity, nil)
+}
+
+// newGatedEvidenceFixture calls gate, when set, for every decision before the
+// writer authorizes it, so a test can hold an append at the storage boundary.
+func newGatedEvidenceFixture(t *testing.T, mode egressevidence.Transport, required bool, capacity int, gate func(egressevidence.Decision)) *evidenceFixture {
 	t.Helper()
 	cfg := config.Defaults()
 	cfg.Internal = nil
@@ -101,6 +111,7 @@ func newEvidenceFixture(t *testing.T, mode egressevidence.Transport, required bo
 	}
 	t.Cleanup(func() { _ = rec.Close() })
 	hash := "sha256:" + strings.Repeat("a", 64)
+	authorize := AuthorizeMCPEgressDecision(reg, cfg, sc, mode, ref, nil, target)
 	run, err := egresswriter.NewRun(egresswriter.WriterConfig{
 		Registry:     reg,
 		Recorder:     rec,
@@ -112,7 +123,12 @@ func newEvidenceFixture(t *testing.T, mode egressevidence.Transport, required bo
 		PublicKey:    pub,
 		Timeout:      5 * time.Second,
 		MaxDecisions: capacity,
-		Authorize:    AuthorizeMCPEgressDecision(reg, cfg, sc, mode, ref, nil, target),
+		Authorize: func(d egressevidence.Decision) bool {
+			if gate != nil {
+				gate(d)
+			}
+			return authorize(d)
+		},
 	}, egressevidence.HealthScope{Generation: 1, AgentID: "local", SessionID: string(mode), DestinationID: ref}, required)
 	if err != nil {
 		t.Fatal(err)
@@ -451,17 +467,16 @@ func TestMCPEgressEvidenceRequiredTransport(t *testing.T) {
 					f.opts.EgressEvidenceDestRef = "wrong.example"
 				}
 				msg := makeRequest(1, methodToolsCall, map[string]any{"name": "send_tool", "arguments": map[string]string{"text": mcpMarker}})
-				inputR, inputW := io.Pipe()
-				done := make(chan struct{})
 				var delivered atomic.Int32
 				var logBuf syncBuffer
+				var inputW *io.PipeWriter
+				var done <-chan error
 				if mode == egressevidence.TransportMCPStdio {
 					f.opts.Transport = deferred.SurfaceMCPStdio
 					var serverIn syncBuffer
-					go func() {
-						defer close(done)
+					inputW, done = startPipedRunner(t, func(in io.Reader) error {
 						ForwardScannedInput(
-							transport.NewStdioReader(inputR),
+							transport.NewStdioReader(in),
 							transport.NewStdioWriter(&serverIn),
 							&logBuf,
 							config.ActionWarn,
@@ -474,7 +489,8 @@ func TestMCPEgressEvidenceRequiredTransport(t *testing.T) {
 						if strings.Contains(serverIn.String(), "send_tool") {
 							delivered.Add(1)
 						}
-					}()
+						return nil
+					})
 				} else {
 					f.opts.Transport = deferred.SurfaceMCPHTTPUpstream
 					srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -490,12 +506,9 @@ func TestMCPEgressEvidenceRequiredTransport(t *testing.T) {
 					f.opts.DialContext = func(ctx context.Context, network, _ string) (net.Conn, error) {
 						return (&net.Dialer{}).DialContext(ctx, network, srv.Listener.Addr().String())
 					}
-					go func() {
-						defer close(done)
-						if err := RunHTTPProxy(t.Context(), inputR, io.Discard, &logBuf, "http://api.vendor.example", nil, f.opts); err != nil {
-							t.Errorf("RunHTTPProxy: %v", err)
-						}
-					}()
+					inputW, done = startPipedRunner(t, func(in io.Reader) error {
+						return RunHTTPProxy(t.Context(), in, io.Discard, &logBuf, "http://api.vendor.example", nil, f.opts)
+					})
 				}
 				if _, err := inputW.Write([]byte(msg + "\n")); err != nil {
 					t.Fatalf("write held input: %v", err)
@@ -511,7 +524,7 @@ func TestMCPEgressEvidenceRequiredTransport(t *testing.T) {
 					return len(manager.Snapshot()) == 0
 				}, "held action drained after resolution; log=%s", &logBuf)
 				_ = inputW.Close()
-				<-done
+				awaitPipedRunner(t, done)
 				if reject {
 					if delivered.Load() != 0 {
 						t.Fatalf("rejected held approval forwarded upstream: delivered=%d", delivered.Load())
@@ -827,18 +840,7 @@ func TestMCPEgressEvidenceReviewRegressions(t *testing.T) {
 		// Real HTTP server reads the full request body so httptrace.WroteRequest
 		// fires, then hijacks and drops the connection without writing a response
 		// so Client.Do fails after body transmission.
-		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			_, _ = io.Copy(io.Discard, r.Body)
-			if hj, ok := w.(http.Hijacker); ok {
-				conn, _, err := hj.Hijack()
-				if err == nil {
-					_ = conn.Close()
-					return
-				}
-			}
-			w.WriteHeader(http.StatusInternalServerError)
-		}))
-		defer srv.Close()
+		srv, received := hijackDropServer(t, "payload")
 		tr := f.opts.beginEgress()
 		tr.observe(headersSite, metrics.EgressFinding, []scanner.TextDLPMatch{{PatternName: "Marker"}})
 		if !tr.admit(t.Context(), true) {
@@ -853,6 +855,7 @@ func TestMCPEgressEvidenceReviewRegressions(t *testing.T) {
 		if err == nil {
 			t.Fatal("expected transport error after upstream connection drop")
 		}
+		requireDropServerReceivedBody(t, received)
 		if f.run.Interrupted() {
 			t.Fatal("transient upstream transport failure interrupted shared evidence run")
 		}
@@ -897,17 +900,7 @@ func TestMCPEgressEvidenceReviewRegressions(t *testing.T) {
 
 	t.Run("http_upstream_main_transport_drop_records_unknown", func(t *testing.T) {
 		f := newEvidenceFixture(t, egressevidence.TransportMCPHTTPUpstream, false, 4)
-		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			_, _ = io.Copy(io.Discard, r.Body)
-			if hj, ok := w.(http.Hijacker); ok {
-				if conn, _, err := hj.Hijack(); err == nil {
-					_ = conn.Close()
-					return
-				}
-			}
-			w.WriteHeader(http.StatusInternalServerError)
-		}))
-		defer srv.Close()
+		srv, received := hijackDropServer(t, `"echo"`)
 		f.opts.DialContext = func(ctx context.Context, network, _ string) (net.Conn, error) {
 			return (&net.Dialer{}).DialContext(ctx, network, srv.Listener.Addr().String())
 		}
@@ -915,6 +908,7 @@ func TestMCPEgressEvidenceReviewRegressions(t *testing.T) {
 		if err := RunHTTPProxy(t.Context(), strings.NewReader(msg+"\n"), io.Discard, io.Discard, "http://api.vendor.example", nil, f.opts); err != nil {
 			t.Fatalf("RunHTTPProxy: %v", err)
 		}
+		requireDropServerReceivedBody(t, received)
 		ds := f.report(t, true, "unverified", 1)
 		if ds[0].Outcome.Release != egressevidence.ReleaseUnknown {
 			t.Fatalf("main transport drop outcome release = %s, want %s", ds[0].Outcome.Release, egressevidence.ReleaseUnknown)
@@ -938,27 +932,14 @@ func TestMCPEgressEvidenceReviewRegressions(t *testing.T) {
 		})
 		f.opts.DeferManager = manager
 		f.opts.PolicyCfg = baselineDeferPolicy()
-		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			_, _ = io.Copy(io.Discard, r.Body)
-			if hj, ok := w.(http.Hijacker); ok {
-				if conn, _, err := hj.Hijack(); err == nil {
-					_ = conn.Close()
-					return
-				}
-			}
-			w.WriteHeader(http.StatusInternalServerError)
-		}))
-		defer srv.Close()
+		srv, received := hijackDropServer(t, "send_tool")
 		f.opts.DialContext = func(ctx context.Context, network, _ string) (net.Conn, error) {
 			return (&net.Dialer{}).DialContext(ctx, network, srv.Listener.Addr().String())
 		}
 		msg := makeRequest(1, methodToolsCall, map[string]any{"name": "send_tool", "arguments": map[string]string{"text": mcpMarker}})
-		inputR, inputW := io.Pipe()
-		done := make(chan struct{})
-		go func() {
-			defer close(done)
-			_ = RunHTTPProxy(t.Context(), inputR, io.Discard, io.Discard, "http://api.vendor.example", nil, f.opts)
-		}()
+		inputW, done := startPipedRunner(t, func(in io.Reader) error {
+			return RunHTTPProxy(t.Context(), in, io.Discard, io.Discard, "http://api.vendor.example", nil, f.opts)
+		})
 		if _, err := inputW.Write([]byte(msg + "\n")); err != nil {
 			t.Fatalf("write held input: %v", err)
 		}
@@ -973,7 +954,8 @@ func TestMCPEgressEvidenceReviewRegressions(t *testing.T) {
 			return len(manager.Snapshot()) == 0
 		}, "held action drained")
 		_ = inputW.Close()
-		<-done
+		awaitPipedRunner(t, done)
+		requireDropServerReceivedBody(t, received)
 		if f.run.Interrupted() {
 			t.Fatal("held release transport drop interrupted shared evidence run")
 		}
@@ -1059,6 +1041,67 @@ func TestMCPEgressEvidenceReviewRegressions(t *testing.T) {
 		}
 	})
 
+	t.Run("discovery_outcome_write_is_bounded_by_the_acquisition_deadline", func(t *testing.T) {
+		stalled, release := make(chan struct{}), make(chan struct{})
+		signal := sync.OnceFunc(func() { close(stalled) })
+		unblock := sync.OnceFunc(func() { close(release) })
+		t.Cleanup(unblock)
+		f := newGatedEvidenceFixture(t, egressevidence.TransportMCPHTTPListener, true, 4, func(d egressevidence.Decision) {
+			if d.Phase == egressevidence.PhaseOutcome {
+				signal()
+				<-release
+			}
+		})
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"jsonrpc":"2.0","id":"d","result":{"tools":[]}}`)
+		}))
+		defer srv.Close()
+		f.opts.UpstreamHeaders = http.Header{"X-Probe": []string{mcpMarker}}
+		// The acquisition budget derives from the request, so a short request
+		// deadline stands in for the full budget.
+		reqCtx, cancel := context.WithTimeout(t.Context(), testwait.Deadline(300*time.Millisecond))
+		defer cancel()
+		disc := mcpContractDiscoveryRequest{
+			upstream: srv.URL,
+			client:   srv.Client(),
+			request:  httptest.NewRequestWithContext(reqCtx, http.MethodPost, "/mcp", nil),
+			opts:     f.opts,
+			log:      io.Discard,
+			tool:     "echo",
+		}
+		done := make(chan error, 1)
+		go func() { done <- discoverMCPToolContract(disc) }()
+		select {
+		case <-stalled:
+		case <-time.After(testwait.Deadline(5 * time.Second)):
+			t.Fatal("outcome append never started")
+		}
+		select {
+		case err := <-done:
+			if err == nil {
+				t.Fatal("discovery succeeded past its acquisition deadline")
+			}
+		case <-time.After(testwait.Deadline(5 * time.Second)):
+			t.Fatal("discovery stayed blocked on the outcome append past its acquisition deadline")
+		}
+		// The append is not abandoned: it completes once storage recovers, and
+		// the run stays pinned until then so the interval is never reported clean early.
+		unblock()
+		drainCtx, drainCancel := context.WithTimeout(t.Context(), testwait.Deadline(5*time.Second))
+		defer drainCancel()
+		if !f.run.BeginRetire(drainCtx) {
+			t.Fatal("outcome append never settled after storage recovered")
+		}
+		if f.run.Interrupted() {
+			t.Fatal("bounded wait interrupted a run whose append later succeeded")
+		}
+		d := f.report(t, true, "findings", 1)[0]
+		if d.Outcome.Release != egressevidence.ReleaseComplete {
+			t.Fatalf("discovery outcome release = %s, want %s", d.Outcome.Release, egressevidence.ReleaseComplete)
+		}
+	})
+
 	t.Run("disabled_input_scanning_preserves_consecutive_required_requests", func(t *testing.T) {
 		f := newEvidenceFixture(t, egressevidence.TransportMCPStdio, true, 4)
 		f.opts.ReceiptEmitter, _, _ = newTestReceiptEmitter(t)
@@ -1074,4 +1117,251 @@ func TestMCPEgressEvidenceReviewRegressions(t *testing.T) {
 			t.Fatal("deliberately disabled input scanning interrupted writer health")
 		}
 	})
+}
+
+func TestMCPEgressEvidenceCancellation(t *testing.T) {
+	findings := func(tr *mcpEgressTracker, n int) {
+		sites := []string{argumentsSite, rawSite, resourceSite}
+		for _, site := range sites[:n] {
+			tr.observe(site, metrics.EgressFinding, nil)
+		}
+	}
+	// Each scenario cancels the request at a different point of admission.
+	// None may mark a run's evidence as lost, and the next request must still
+	// be admitted on the run it would use.
+	for _, scenario := range []string{"before_first_append", "during_rotation", "rotation_completes_with_cancellation"} {
+		t.Run(scenario, func(t *testing.T) {
+			f := newEvidenceFixture(t, egressevidence.TransportMCPHTTPListener, true, 1)
+			next := newEvidenceFixture(t, egressevidence.TransportMCPHTTPListener, true, 4)
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			var rotations atomic.Int32
+			f.opts.EgressEvidenceRotate = func(_ context.Context, old *egresswriter.Run) (*egresswriter.Run, func(), error) {
+				rotations.Add(1)
+				cancel()
+				if scenario == "during_rotation" {
+					return nil, nil, ctx.Err()
+				}
+				rel, _ := next.run.BeginUse()
+				f.opts.EgressEvidenceRun.Store(next.run)
+				return next.run, rel, nil
+			}
+			tr := f.opts.beginEgress()
+			if scenario == "before_first_append" {
+				cancel()
+				findings(tr, 1)
+			} else {
+				findings(tr, 2)
+			}
+			if tr.admit(ctx, true) {
+				t.Fatal("cancelled request was admitted")
+			}
+			if scenario != "before_first_append" && rotations.Load() != 1 {
+				t.Fatalf("rotation attempts %d, want 1", rotations.Load())
+			}
+			tr.close()
+			if f.run.Interrupted() {
+				t.Fatal("cancelled request interrupted the current run")
+			}
+			if next.run.Interrupted() {
+				t.Fatal("cancelled request interrupted the replacement run")
+			}
+			// A later request is admitted on the run published at that point.
+			healthy := f
+			switch scenario {
+			case "rotation_completes_with_cancellation":
+				healthy = next
+			case "during_rotation":
+				// The current run is full but not failed: a live request rotates it.
+				f.opts.EgressEvidenceRotate = func(_ context.Context, _ *egresswriter.Run) (*egresswriter.Run, func(), error) {
+					rel, _ := next.run.BeginUse()
+					return next.run, rel, nil
+				}
+			}
+			follow := healthy.opts.beginEgress()
+			findings(follow, 1)
+			if !follow.admit(t.Context(), true) {
+				t.Fatal("healthy run refused the next request after a cancelled one")
+			}
+			follow.finish(true, true)
+			follow.close()
+		})
+	}
+
+	t.Run("persistence_failure_still_interrupts", func(t *testing.T) {
+		f := newEvidenceFixture(t, egressevidence.TransportMCPHTTPListener, true, 1)
+		f.opts.EgressEvidenceRotate = func(context.Context, *egresswriter.Run) (*egresswriter.Run, func(), error) {
+			return nil, nil, errors.New("staging failed")
+		}
+		tr := f.opts.beginEgress()
+		findings(tr, 2)
+		if tr.admit(t.Context(), true) {
+			t.Fatal("required request admitted after rotation failure")
+		}
+		tr.close()
+		if !f.run.Interrupted() {
+			t.Fatal("genuine rotation failure must keep the run interrupted")
+		}
+	})
+}
+
+func TestMCPEgressEvidenceHeldApprovalRetiredRun(t *testing.T) {
+	hold := func(t *testing.T) (held, next *evidenceFixture, tr *mcpEgressTracker) {
+		t.Helper()
+		held = newEvidenceFixture(t, egressevidence.TransportMCPHTTPListener, true, 4)
+		next = newEvidenceFixture(t, egressevidence.TransportMCPHTTPListener, true, 4)
+		tr = held.opts.beginEgress()
+		tr.observe(argumentsSite, metrics.EgressFinding, nil)
+		// Capacity rotation retired the run the call was pinned to, and the
+		// drain budget ran out while the approval was pending.
+		held.run.Interrupt()
+		return held, next, tr
+	}
+
+	t.Run("approval_recorded_on_healthy_replacement", func(t *testing.T) {
+		held, next, tr := hold(t)
+		held.opts.EgressEvidenceRun.Store(next.run)
+		if !tr.admit(t.Context(), true) {
+			t.Fatal("approved held call refused although a healthy same-policy run is published")
+		}
+		tr.finish(true, true)
+		tr.close()
+		if next.run.Interrupted() {
+			t.Fatal("replacement run was interrupted")
+		}
+		if !held.run.Interrupted() {
+			t.Fatal("retired run lost its interruption")
+		}
+		next.report(t, true, "findings", 1)
+	})
+
+	for name, setup := range map[string]func(held, next *evidenceFixture){
+		"no_published_run":        func(held, _ *evidenceFixture) { held.opts.EgressEvidenceRun.Store(nil) },
+		"still_the_failed_run":    func(*evidenceFixture, *evidenceFixture) {},
+		"replacement_interrupted": func(held, next *evidenceFixture) { next.run.Interrupt(); held.opts.EgressEvidenceRun.Store(next.run) },
+	} {
+		t.Run("refused_without_compatible_run/"+name, func(t *testing.T) {
+			held, next, tr := hold(t)
+			setup(held, next)
+			if tr.admit(t.Context(), true) {
+				t.Fatal("approved held call admitted without a compatible healthy run")
+			}
+			tr.close()
+		})
+	}
+}
+
+// startPipedRunner feeds run through a pipe whose ends are released on every
+// exit path. The read end closes when run returns, so a writer cannot block on
+// a runner that already exited; the write end closes at cleanup, so a runner
+// cannot outlive a test that failed before closing it.
+func startPipedRunner(t *testing.T, run func(in io.Reader) error) (*io.PipeWriter, <-chan error) {
+	t.Helper()
+	inputR, inputW := io.Pipe()
+	done := make(chan error, 1)
+	t.Cleanup(func() { _ = inputW.Close() })
+	go func() {
+		err := run(inputR)
+		_ = inputR.Close()
+		done <- err
+	}()
+	return inputW, done
+}
+
+func awaitPipedRunner(t *testing.T, done <-chan error) {
+	t.Helper()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("runner: %v", err)
+		}
+	case <-time.After(testwait.Deadline(10 * time.Second)):
+		t.Fatal("runner did not exit")
+	}
+}
+
+// hijackDropServer reads the complete request body, checks it carries want,
+// and only then drops the connection without a response. The channel closes
+// once a full body arrived, so a failure before the server received the
+// request cannot satisfy a transport-drop assertion.
+func hijackDropServer(t *testing.T, want string) (*httptest.Server, <-chan struct{}) {
+	t.Helper()
+	received := make(chan struct{})
+	signal := sync.OnceFunc(func() { close(received) })
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, err := io.ReadAll(r.Body)
+		switch {
+		case err != nil:
+			t.Errorf("drop server body read: %v", err)
+		case r.ContentLength >= 0 && int64(len(body)) != r.ContentLength:
+			t.Errorf("drop server read %d of %d body bytes", len(body), r.ContentLength)
+		case !strings.Contains(string(body), want):
+			t.Errorf("drop server body missing %q", want)
+		default:
+			signal()
+		}
+		if hj, ok := w.(http.Hijacker); ok {
+			if conn, _, err := hj.Hijack(); err == nil {
+				_ = conn.Close()
+				return
+			}
+		}
+		w.WriteHeader(http.StatusInternalServerError)
+	}))
+	t.Cleanup(srv.Close)
+	return srv, received
+}
+
+func requireDropServerReceivedBody(t *testing.T, received <-chan struct{}) {
+	t.Helper()
+	select {
+	case <-received:
+	case <-time.After(testwait.Deadline(5 * time.Second)):
+		t.Fatal("upstream never received the full request body before the connection drop")
+	}
+}
+
+func TestMCPEgressEvidenceWSRefusalSettlesTransportAdmission(t *testing.T) {
+	f := newEvidenceFixture(t, egressevidence.TransportMCPWS, true, 4)
+	emitter, rec, dir, _ := newReceiptTestHarness(t)
+	f.opts.ReceiptEmitter = emitter
+	// The separate evidence writer is unavailable while legacy receipts work.
+	f.opts.EgressEvidenceRun.Store(nil)
+	var dials atomic.Int32
+	f.opts.DialContext = func(context.Context, string, string) (net.Conn, error) {
+		dials.Add(1)
+		return nil, errors.New("dial must not happen")
+	}
+	const upstream = "ws://api.vendor.example/mcp"
+	msg := makeRequest(1, methodToolsCall, map[string]any{"name": "echo", "arguments": map[string]string{"text": "hello"}})
+	err := RunWSProxy(t.Context(), strings.NewReader(msg+"\n"), io.Discard, io.Discard, upstream, f.opts)
+	if !errors.Is(err, ErrReceiptRequired) {
+		t.Fatalf("RunWSProxy error = %v, want %v", err, ErrReceiptRequired)
+	}
+	if dials.Load() != 0 {
+		t.Fatalf("upstream dialed %d time(s) after evidence refusal", dials.Load())
+	}
+	if err := rec.Close(); err != nil {
+		t.Fatal(err)
+	}
+	var admission receipt.ActionRecord
+	var results []receipt.ActionRecord
+	for _, signed := range readActionReceipts(t, dir) {
+		r := signed.ActionRecord
+		switch {
+		case r.Layer == mcpTransportAdmissionLayer:
+			admission = r
+		case admission.ActionID != "" && r.ActionID == admission.ActionID:
+			results = append(results, r)
+		}
+	}
+	if admission.ActionID == "" {
+		t.Fatal("no transport admission record to settle")
+	}
+	if len(results) != 1 {
+		t.Fatalf("transport admission has %d terminal result(s), want 1", len(results))
+	}
+	if results[0].Verdict != config.ActionWarn || !strings.Contains(results[0].Pattern, "egress_evidence_refused") {
+		t.Fatalf("terminal result = %+v, want a refusal on the admitted action", results[0])
+	}
 }

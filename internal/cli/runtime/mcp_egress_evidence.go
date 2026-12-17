@@ -48,6 +48,9 @@ type mcpEgressEvidenceManager struct {
 	syncDirSlot     chan struct{}
 	rotateStateMu   sync.Mutex
 	inFlightRotate  *mcpRotateInFlight
+	// beforeRotateRegisterFn runs between the fast-path generation check and
+	// flight registration. Tests use it to hold a caller at that boundary.
+	beforeRotateRegisterFn func()
 }
 
 func validateMCPMetricsListen(metricsListen, listenAddr string, hasListen bool, killSwitchAPIListen string) error {
@@ -465,19 +468,34 @@ func (m *mcpEgressEvidenceManager) RotateOnCapacity(ctx context.Context, fullRun
 	if m.active.run != fullRun {
 		cur := m.active.run
 		m.mu.Unlock()
-		if cur != nil && cur.SamePolicy(fullRun) {
-			if rel, ok := cur.BeginUse(); ok {
-				return cur, rel, nil
-			}
-		}
-		return nil, nil, egresswriter.ErrWriterUnavailable
+		return samePolicyReplacement(cur, fullRun)
 	}
-	cfg, sc := m.active.cfg, m.active.sc
 	m.mu.Unlock()
+
+	if m.beforeRotateRegisterFn != nil {
+		m.beforeRotateRegisterFn()
+	}
 
 	// Share a single bounded staging attempt per fullRun so concurrent callers
 	// never spawn unbounded recorders and each caller can abort on ctx.Done().
+	// The active run and closed state are checked again in the same critical
+	// section that registers the flight, so a caller holding a stale fullRun can
+	// neither replace the flight of a newer generation nor start a build after
+	// close.
 	m.rotateStateMu.Lock()
+	m.mu.Lock()
+	if m.closed || m.active == nil {
+		m.mu.Unlock()
+		m.rotateStateMu.Unlock()
+		return nil, nil, egresswriter.ErrWriterUnavailable
+	}
+	if m.active.run != fullRun {
+		cur := m.active.run
+		m.mu.Unlock()
+		m.rotateStateMu.Unlock()
+		return samePolicyReplacement(cur, fullRun)
+	}
+	cfg, sc := m.active.cfg, m.active.sc
 	inflight := m.inFlightRotate
 	if inflight == nil || inflight.fullRun != fullRun {
 		inflight = &mcpRotateInFlight{
@@ -538,6 +556,7 @@ func (m *mcpEgressEvidenceManager) RotateOnCapacity(ctx context.Context, fullRun
 			}()
 		}(inflight)
 	}
+	m.mu.Unlock()
 	m.rotateStateMu.Unlock()
 
 	var ctxDone <-chan struct{}
@@ -563,6 +582,12 @@ func (m *mcpEgressEvidenceManager) RotateOnCapacity(ctx context.Context, fullRun
 		cur = m.active.run
 	}
 	m.mu.Unlock()
+	return samePolicyReplacement(cur, fullRun)
+}
+
+// samePolicyReplacement pins cur for one request when it carries the same
+// policy as the run the caller outgrew.
+func samePolicyReplacement(cur, fullRun *egresswriter.Run) (*egresswriter.Run, func(), error) {
 	if cur != nil && cur.SamePolicy(fullRun) {
 		if rel, ok := cur.BeginUse(); ok {
 			return cur, rel, nil
