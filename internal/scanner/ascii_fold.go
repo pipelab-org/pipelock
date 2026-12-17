@@ -176,6 +176,6 @@ func (p *compiledPattern) matchPositionedSpanInPreparedView(text, source string,
 	if !p.admitsView(text) {
 		return 0, 0, false
 	}
-	locations := p.regexpWindows.findAllWithPositions(p.re, p.asciiFoldedRE, text, input.get(text), positions)
+	locations := p.regexpWindows.screened(p.foldedScreen, p.re, p.asciiFoldedRE, text, input.get(text), positions)
 	return p.firstAcceptedLocations(text, locations, nil)
 }

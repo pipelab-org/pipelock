@@ -11,6 +11,8 @@ import (
 	"slices"
 	"strings"
 	"sync"
+
+	"github.com/luckyPipewrench/pipelock/internal/regexscreen"
 )
 
 // WithOutboundInjectionWork shares bounded matcher work among the outbound
@@ -146,9 +148,9 @@ func (w *outboundMatchWork) regex(re *regexp.Regexp) *outboundRegexp {
 		w.programs = make(map[*regexp.Regexp]*outboundRegexp)
 	}
 	p := &outboundRegexp{
-		owner: w, prog: prog, states: [][]uint32{nil},
+		owner: w, walk: regexscreen.NewWalker(prog), states: [][]uint32{nil},
 		stateIDs: make(map[string]int), steps: make(map[outboundRuneKey]outboundRegexpState),
-		lineSteps: make(map[outboundLineKey]outboundRegexpState), marks: make([]uint32, len(prog.Inst)),
+		lineSteps: make(map[outboundLineKey]outboundRegexpState),
 	}
 	w.programs[re] = p
 	return p
@@ -161,16 +163,12 @@ func (w *outboundMatchWork) regex(re *regexp.Regexp) *outboundRegexp {
 type outboundRegexp struct {
 	mu         sync.Mutex
 	owner      *outboundMatchWork
-	prog       *syntax.Prog
+	walk       *regexscreen.Walker
 	states     [][]uint32
 	stateIDs   map[string]int
 	steps      map[outboundRuneKey]outboundRegexpState
 	lineSteps  map[outboundLineKey]outboundRegexpState
 	stateBytes int
-	marks      []uint32
-	generation uint32
-	stack      []uint32
-	outputs    []uint32
 }
 
 type outboundRuneKey struct {
@@ -191,18 +189,6 @@ type outboundRegexpState struct {
 	possible bool
 }
 
-// EmptyOpContext distinguishes only text edges, newlines and ASCII word
-// boundaries. The current rune itself must still be matched exactly.
-func outboundPreviousClass(r rune) rune {
-	if r < 0 || r == '\n' {
-		return r
-	}
-	if syntax.IsWordChar(r) {
-		return 'a'
-	}
-	return ' '
-}
-
 func (p *outboundRegexp) advance(state outboundRegexpState, next rune) outboundRegexpState {
 	key := outboundRuneKey{state.id, state.previous, next}
 	if state.frontier == nil {
@@ -210,67 +196,25 @@ func (p *outboundRegexp) advance(state outboundRegexpState, next rune) outboundR
 			return result
 		}
 	}
-	p.generation++
-	if p.generation == 0 {
-		clear(p.marks)
-		p.generation++
-	}
 	frontier := state.frontier
 	if frontier == nil {
 		frontier = p.states[state.id]
 	}
-	// Start at every position so the check includes unanchored matches.
-	p.stack = append(p.stack[:0], frontier...)
-	// The start index addresses the instruction slice capped at compilation.
-	p.stack = append(p.stack, uint32(p.prog.Start)) // #nosec G115 -- start is a validated instruction index.
-	p.outputs = p.outputs[:0]
-	assertions := syntax.EmptyOpContext(state.previous, next)
-	result := outboundRegexpState{previous: outboundPreviousClass(next)}
-	for len(p.stack) > 0 {
-		pc := p.stack[len(p.stack)-1]
-		p.stack = p.stack[:len(p.stack)-1]
-		if p.marks[pc] == p.generation {
-			continue
-		}
-		p.marks[pc] = p.generation
-		inst := &p.prog.Inst[pc]
-		switch inst.Op {
-		case syntax.InstAlt, syntax.InstAltMatch:
-			p.stack = append(p.stack, inst.Out, inst.Arg)
-		case syntax.InstCapture, syntax.InstNop:
-			p.stack = append(p.stack, inst.Out)
-		case syntax.InstEmptyWidth:
-			if uint32(assertions)&inst.Arg == inst.Arg {
-				p.stack = append(p.stack, inst.Out)
-			}
-		case syntax.InstRune, syntax.InstRune1:
-			if next >= 0 && inst.MatchRune(next) {
-				p.outputs = append(p.outputs, inst.Out)
-			}
-		case syntax.InstRuneAny:
-			if next >= 0 {
-				p.outputs = append(p.outputs, inst.Out)
-			}
-		case syntax.InstRuneAnyNotNL:
-			if next >= 0 && next != '\n' {
-				p.outputs = append(p.outputs, inst.Out)
-			}
-		case syntax.InstFail:
-		default:
-			result.possible = true
-			return result
-		}
+	outputs, possible := p.walk.Move(frontier, state.previous, next)
+	result := outboundRegexpState{previous: regexscreen.PreviousClass(next), possible: possible}
+	if possible {
+		return result
 	}
-	if len(p.outputs) > 0 {
+	if len(outputs) > 0 {
 		if state.frontier == nil && p.stateBytes < outboundStateBytes {
-			id := p.internState()
+			id := p.internState(outputs)
 			if id != 0 {
 				result.id = id
 			} else {
-				result.frontier = append(state.frontier[:0], p.outputs...)
+				result.frontier = append(state.frontier[:0], outputs...)
 			}
 		} else {
-			result.frontier = append(state.frontier[:0], p.outputs...)
+			result.frontier = append(state.frontier[:0], outputs...)
 		}
 	}
 	if state.frontier == nil && result.frontier == nil && len(p.steps) < outboundMaxRuneSteps && p.owner.charge(80) {
@@ -279,8 +223,8 @@ func (p *outboundRegexp) advance(state outboundRegexpState, next rune) outboundR
 	return result
 }
 
-func (p *outboundRegexp) internState() int {
-	key := outboundFrontierKey(p.outputs)
+func (p *outboundRegexp) internState(outputs []uint32) int {
+	key := outboundFrontierKey(outputs)
 	if id, exists := p.stateIDs[key]; exists {
 		return id
 	}
@@ -292,7 +236,7 @@ func (p *outboundRegexp) internState() int {
 	id := len(p.states)
 	p.stateBytes += cost
 	p.stateIDs[key] = id
-	p.states = append(p.states, slices.Clone(slices.Compact(p.outputs)))
+	p.states = append(p.states, slices.Clone(slices.Compact(outputs)))
 	return id
 }
 

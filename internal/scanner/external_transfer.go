@@ -85,7 +85,10 @@ func responseRegexpLocations(re *regexp.Regexp, content string, captures bool) [
 }
 
 func responsePatternMatchLocationsWith(p *compiledPattern, content string, locations func(*regexp.Regexp, bool) [][]int) [][]int {
-	locs := locations(p.re, false)
+	var locs [][]int
+	if mayMatchRegexp(p.screen, p.re, content) {
+		locs = locations(p.re, false)
+	}
 	if !hasExternalTransferCompanions(p) {
 		return locs
 	}

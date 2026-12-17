@@ -226,7 +226,7 @@ func (p *compiledPattern) firstBoundaryOrGluedSpan(text string) (int, int, bool)
 }
 
 func (p *compiledPattern) firstBoundedBodySpan(text string) (int, int, bool) {
-	for _, loc := range p.regexpWindows.findAll(p.re, text) {
+	for _, loc := range p.regexpWindows.screened(p.screen, p.re, p.re, text, text, nil) {
 		bodyLoc := p.withoutLeftBoundary.FindStringIndex(text[loc[0]:loc[1]])
 		if bodyLoc == nil {
 			continue
@@ -447,7 +447,7 @@ func (p *compiledPattern) invalidLeadingCandidates(source string) []string {
 // a later reconstructed key and mask it from enforcement.
 func (p *compiledPattern) providerCandidateSpans(text string) [][2]int {
 	if p.providerPrefixRE == nil {
-		locs := p.bodyRegexpWindows.findAll(p.withoutLeftBoundary, text)
+		locs := p.bodyRegexpWindows.screened(p.bodyScreen, p.withoutLeftBoundary, p.withoutLeftBoundary, text, text, nil)
 		spans := make([][2]int, len(locs))
 		for i, loc := range locs {
 			spans[i] = [2]int{loc[0], loc[1]}
@@ -461,7 +461,7 @@ func (p *compiledPattern) providerCandidateSpans(text string) [][2]int {
 // provider-key match without rerunning the regex over the remaining text. All
 // three canonical bodies share the existing 20-character opaque-suffix minimum.
 func (p *compiledPattern) canonicalProviderCandidateSpans(text string) [][2]int {
-	outer := p.bodyRegexpWindows.findAll(p.withoutLeftBoundary, text)
+	outer := p.bodyRegexpWindows.screened(p.bodyScreen, p.withoutLeftBoundary, p.withoutLeftBoundary, text, text, nil)
 	spans := make([][2]int, 0, len(outer))
 	for _, loc := range outer {
 		spans = append(spans, [2]int{loc[0], loc[1]})
@@ -561,7 +561,7 @@ func (p *compiledPattern) firstAcceptedPositionedSpan(text string, joined func(i
 	}
 
 	if !p.wifOverlapRetry {
-		return p.firstAcceptedLocations(text, p.regexpWindows.findAllWithPositions(p.re, p.re, text, text, view), joined)
+		return p.firstAcceptedLocations(text, p.regexpWindows.screened(p.screen, p.re, p.re, text, text, view), joined)
 	}
 	return firstWIFCandidate(text, func(start, end int) bool {
 		return p.accepts(text, start, end) && (joined == nil || joined(start, end))

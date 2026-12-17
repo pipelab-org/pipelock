@@ -9,6 +9,8 @@ import (
 	"strings"
 	"unicode"
 	"unicode/utf8"
+
+	"github.com/luckyPipewrench/pipelock/internal/regexscreen"
 )
 
 const (
@@ -410,19 +412,58 @@ func (w *regexpWindowPlan) findAll(re *regexp.Regexp, text string) [][]int {
 // The alternate matcher is admitted only by the ASCII-folded path, which
 // already proves that its matches and byte offsets agree with the source RE.
 func (w *regexpWindowPlan) findAllWithPositions(source, matcher *regexp.Regexp, text, view string, positions *matchingView) [][]int {
-	if w == nil || w.re != source || len(text) < regexpWindowMinText {
-		return matcher.FindAllStringIndex(view, -1)
+	return w.screened(nil, source, matcher, text, view, positions)
+}
+
+func (s *Scanner) prepareRegexpScreens() {
+	var budget regexscreen.Budget
+	screens := make(map[*regexp.Regexp]*regexscreen.Screen)
+	get := func(re *regexp.Regexp) *regexscreen.Screen {
+		if re != nil && screens[re] == nil {
+			screens[re] = budget.New(re)
+		}
+		return screens[re]
 	}
-	windows, ok := w.rangesWithPositions(text, positions)
-	if !ok {
-		return matcher.FindAllStringIndex(view, -1)
+	for _, group := range [][]*compiledPattern{
+		s.dlpPatterns, s.core.dlpPatterns,
+		s.responsePatterns, s.responseOptSpacePatterns, s.responseVowelFoldPatterns,
+		s.core.responsePatterns, s.core.responseOptSpacePatterns, s.core.responseVowelFoldPatterns,
+	} {
+		for _, p := range group {
+			p.screen = get(p.re)
+			p.bodyScreen = get(p.withoutLeftBoundary)
+			p.foldedScreen = get(p.asciiFoldedRE)
+		}
 	}
-	return matchRegexpWindows(matcher, view, windows, positions)
+}
+
+// Keep small windows on the direct path. This cutoff changes cost only.
+func mayMatchRegexp(screen *regexscreen.Screen, re *regexp.Regexp, text string) bool {
+	return len(text) < 512 || screen.Maybe(re, text)
+}
+
+func (w *regexpWindowPlan) screened(screen *regexscreen.Screen, source, matcher *regexp.Regexp, text, view string, positions *matchingView) [][]int {
+	if w != nil && w.re == source && len(text) >= regexpWindowMinText {
+		if windows, ok := w.rangesWithPositions(text, positions); ok {
+			return screenedWindows(screen, matcher, view, windows, positions)
+		}
+	}
+	if !mayMatchRegexp(screen, matcher, view) {
+		return nil
+	}
+	return matcher.FindAllStringIndex(view, -1)
 }
 
 func matchRegexpWindows(matcher *regexp.Regexp, view string, windows []regexpWindowRange, positions *matchingView) [][]int {
+	return screenedWindows(nil, matcher, view, windows, positions)
+}
+
+func screenedWindows(screen *regexscreen.Screen, matcher *regexp.Regexp, view string, windows []regexpWindowRange, positions *matchingView) [][]int {
 	var out [][]int
 	for _, window := range windows {
+		if !mayMatchRegexp(screen, matcher, view[window.start:window.end]) {
+			continue
+		}
 		if positions != nil {
 			out = append(out, positions.windowMatches(matcher, view, window)...)
 			continue
