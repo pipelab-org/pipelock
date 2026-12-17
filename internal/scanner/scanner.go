@@ -167,6 +167,7 @@ type Result struct {
 	// Parse failures intentionally leave this explanatory metadata empty and block.
 	CredentialAudienceMismatches []CredentialAudienceMismatch `json:"credential_audience_mismatches,omitempty"`
 	spans                        []MatchSpan
+	structuralExemption          bool
 }
 
 // Spans returns retained scanner match coordinates for this result.
@@ -212,6 +213,13 @@ func (r Result) IsInfrastructureError() bool {
 // so it is adaptive-neutral instead.
 func (r Result) IsStructuralExemption() bool {
 	return r.Class == ClassStructuralExemption
+}
+
+// HasStructuralExemption reports whether URL DLP applied a structural
+// credential carve-out (such as SigV4 or an Actions results grant), even if a
+// later non-DLP stage refused the URL and preserved its own block Class.
+func (r Result) HasStructuralExemption() bool {
+	return r.IsStructuralExemption() || r.structuralExemption
 }
 
 // IsAdaptiveNeutral reports whether this result should be score-neutral for
@@ -1755,6 +1763,9 @@ func (s *Scanner) scan(ctx context.Context, rawURL string, options scanOptions, 
 	// also attaches a long-expiry warning for audit visibility.
 	defer func() {
 		result.CredentialAudienceAllows = append([]CredentialAudienceAllow(nil), credentialAudienceAllows...)
+		if sigV4.Valid || actionsResultsGrant {
+			result.structuralExemption = true
+		}
 		if (sigV4.Valid || actionsResultsGrant) && result.Allowed && result.Class == ClassThreat {
 			result.Class = ClassStructuralExemption
 		}

@@ -102,6 +102,14 @@ func evaluateMCPUpstreamGateForMethod(ctx context.Context, upstreamURL, method s
 			scanResult = sc.Scan(ctx, gateURL)
 		} else {
 			scanResult = sc.ScanMCPUpstream(ctx, gateURL)
+			// Reconcile first live-lock manifest activation before observing
+			// or authorizing the upstream: if a previously empty loader
+			// published its first active set while ScanMCPUpstream ran, upgrade
+			// to the full live-lock scanner floor.
+			if loader != nil && loader.Current() != nil {
+				hasLoader = true
+				scanResult = sc.Scan(ctx, gateURL)
+			}
 		}
 		upstreamStatus := mcpUpstreamEgressStatus(ctx, sc, gateURL, scanResult)
 		upstreamCheck.Finish(upstreamStatus)
@@ -147,6 +155,9 @@ func evaluateMCPUpstreamGateForMethod(ctx context.Context, upstreamURL, method s
 				killSwitchActive: opts.KillSwitch != nil && opts.KillSwitch.IsActive(),
 			})
 		}
+	}
+	if !hasLoader && loader != nil && loader.Current() != nil {
+		hasLoader = true
 	}
 	if !hasLoader {
 		return mcpContractGateOutput{
@@ -197,7 +208,7 @@ func mcpUpstreamEgressStatus(ctx context.Context, sc *scanner.Scanner, gateURL s
 		return egressobserve.URL(sc.ScanURLDLP(ctx, gateURL))
 	}
 	limited := scanner.IsURLInspectionLimitResult(scanResult)
-	found := scanResult.IsStructuralExemption() || len(scanResult.WarnMatches) > 0 ||
+	found := scanResult.HasStructuralExemption() || len(scanResult.WarnMatches) > 0 ||
 		len(scanResult.CredentialAudienceAllows) > 0 || len(scanResult.CredentialAudienceMismatches) > 0 ||
 		(!limited && dlpFired)
 	return egressobserve.Result(found, limited)

@@ -56,7 +56,7 @@ func URL(r scanner.Result) metrics.EgressResult {
 	limited := scanner.IsURLInspectionLimitResult(r)
 	blocked := !r.Allowed && !limited && (r.Scanner == scanner.ScannerDLP || r.Scanner == scanner.ScannerCoreDLP)
 	checked := blocked
-	found := blocked || r.IsStructuralExemption() || len(r.WarnMatches) > 0 || len(r.CredentialAudienceAllows) > 0 || len(r.CredentialAudienceMismatches) > 0
+	found := blocked || r.HasStructuralExemption() || len(r.WarnMatches) > 0 || len(r.CredentialAudienceAllows) > 0 || len(r.CredentialAudienceMismatches) > 0
 	r.Decisions.Range(func(check, _ string, decision scanner.Decision) {
 		if check == scanner.ScannerDLP && decision != scanner.DecisionNotEvaluated {
 			checked = true

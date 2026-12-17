@@ -4,6 +4,8 @@
 package egressobserve
 
 import (
+	"net/url"
+	"strings"
 	"testing"
 
 	"github.com/luckyPipewrench/pipelock/internal/config"
@@ -71,6 +73,37 @@ func TestURLRefusalAfterDLP(t *testing.T) {
 	r.WarnMatches = []scanner.WarnMatch{{PatternName: "example"}}
 	if URL(r) != metrics.EgressFindingIncomplete {
 		t.Fatal("lost warning on refusal")
+	}
+
+	// A SigV4-exempted URL refused by a later non-DLP stage (e.g., rate limit)
+	// must retain its structural-exemption finding evidence rather than
+	// collapsing to EgressUnverified.
+	rlCfg := config.Defaults()
+	rlCfg.Internal = nil
+	rlCfg.DLP.ScanEnv = false
+	rlCfg.FetchProxy.Monitoring.MaxReqPerMinute = 1
+	rlSc := scanner.MustNew(rlCfg)
+	t.Cleanup(rlSc.Close)
+	q := url.Values{}
+	q.Set("X-Amz-Algorithm", "AWS4-HMAC-SHA256")
+	q.Set("X-Amz-Date", "20260512T120000Z")
+	q.Set("X-Amz-SignedHeaders", "host")
+	q.Set("X-Amz-Signature", strings.Repeat("a", 64))
+	q.Set("X-Amz-Credential", "AKIA"+strings.Repeat("B", 16)+"/20260512/us-east-1/s3/aws4_request")
+	q.Set("X-Amz-Expires", "3600")
+	sigV4URL := "https://examplebucket.s3.amazonaws.com/object/key.bin?" + q.Encode()
+	if first := rlSc.Scan(t.Context(), sigV4URL); !first.Allowed || !first.HasStructuralExemption() {
+		t.Fatalf("first SigV4 scan = allowed:%v exempt:%v scanner:%s reason:%s", first.Allowed, first.HasStructuralExemption(), first.Scanner, first.Reason)
+	}
+	second := rlSc.Scan(t.Context(), sigV4URL)
+	if second.Allowed || second.Scanner != scanner.ScannerRateLimit {
+		t.Fatalf("second SigV4 scan = allowed:%v scanner:%s, want rate-limit refusal", second.Allowed, second.Scanner)
+	}
+	if !second.HasStructuralExemption() || second.IsStructuralExemption() {
+		t.Fatalf("refused SigV4 exemption flags: has=%v is=%v class=%v", second.HasStructuralExemption(), second.IsStructuralExemption(), second.Class)
+	}
+	if got := URL(second); got != metrics.EgressFindingIncomplete {
+		t.Fatalf("URL(refused SigV4) = %v, want %v", got, metrics.EgressFindingIncomplete)
 	}
 }
 

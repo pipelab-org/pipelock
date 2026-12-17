@@ -27,6 +27,7 @@ import (
 	"github.com/gobwas/ws"
 	gobwasutil "github.com/gobwas/ws/wsutil"
 	"github.com/luckyPipewrench/pipelock/internal/config"
+	"github.com/luckyPipewrench/pipelock/internal/contract"
 	"github.com/luckyPipewrench/pipelock/internal/contract/egresswriter"
 	"github.com/luckyPipewrench/pipelock/internal/contract/proxydecision"
 	contractreceipt "github.com/luckyPipewrench/pipelock/internal/contract/receipt"
@@ -2664,4 +2665,122 @@ func TestMCPEgressEvidenceLocalPrivateUpstreams(t *testing.T) {
 		}
 		f.report(t, true, "checked_no_findings", 0)
 	})
+
+	t.Run("livelock_sigv4_refusal_preserves_finding_observation", func(t *testing.T) {
+		q := url.Values{}
+		q.Set("X-Amz-Algorithm", "AWS4-HMAC-SHA256")
+		q.Set("X-Amz-Date", "20260512T120000Z")
+		q.Set("X-Amz-SignedHeaders", "host")
+		q.Set("X-Amz-Signature", strings.Repeat("a", 64))
+		q.Set("X-Amz-Credential", "AKIA"+strings.Repeat("B", 16)+"/20260512/us-east-1/s3/aws4_request")
+		q.Set("X-Amz-Expires", "3600")
+		target := "https://examplebucket.s3.amazonaws.com/mcp?" + q.Encode()
+		f := newLocalFixture(t, egressevidence.TransportMCPHTTPListener, target, func(cfg *config.Config) {
+			cfg.Internal = nil
+			cfg.FetchProxy.Monitoring.MaxReqPerMinute = 1
+		})
+		f.opts.ContractLoader = mcpLiveLockLoader(t, contractruntime.ModeLive,
+			contractruntimetest.HTTPEnforceRule("r-sigv4", "examplebucket.s3.amazonaws.com", "/mcp", http.MethodPost))
+		f.opts.ContractAgent = mcpLiveLockAgent
+		f.opts.ContractServer = mcpLiveLockServer
+		// Exhaust the single rate-limit slot so the gate scan reaches DLP/SigV4
+		// and then blocks at the later rate-limit stage.
+		if first := f.opts.Scanner.Scan(t.Context(), target); !first.Allowed {
+			t.Fatalf("prime SigV4 scan denied: scanner=%s reason=%s", first.Scanner, first.Reason)
+		}
+		tr := f.opts.beginEgress()
+		opts := f.opts
+		opts.egress = tr
+		gate, err := evaluateMCPUpstreamGateForMethod(t.Context(), target, http.MethodPost, opts)
+		if err != nil {
+			t.Fatalf("gate err = %v", err)
+		}
+		if gate.Verdict != config.ActionBlock || gate.WinningSource != contractruntime.WinningSourceScanner {
+			t.Fatalf("rate-limited SigV4 live-lock gate = %+v, want scanner block", gate)
+		}
+		tr.close()
+		if f.run.Interrupted() {
+			t.Fatal("rate-limited SigV4 live-lock refusal interrupted run")
+		}
+		decisions := f.report(t, true, "findings", 1)
+		if !strings.HasSuffix(string(decisions[0].SiteID), upstreamSite) || decisions[0].Outcome.Release != egressevidence.ReleaseNone {
+			t.Fatalf("unexpected SigV4 refusal decision: %+v", decisions[0])
+		}
+	})
+
+	t.Run("livelock_first_manifest_activation_during_scan_reconciles", func(t *testing.T) {
+		fixture := contractruntimetest.NewFixture(t)
+		storeDir := t.TempDir()
+		env := contractruntimetest.Env()
+		loader, err := contractruntime.NewLoader(contractruntime.LoaderOptions{
+			StoreDir:              storeDir,
+			RosterPath:            fixture.RosterPath(),
+			PinnedRootFingerprint: fixture.RootFingerprint(),
+			Environment:           env,
+			MinSignatures:         1,
+			Mode:                  contractruntime.ModeLive,
+		}, nil)
+		if err != nil {
+			t.Fatalf("NewLoader (empty): %v", err)
+		}
+		if loader.Current() != nil {
+			t.Fatal("empty store unexpectedly started with an active manifest")
+		}
+
+		var activated atomic.Bool
+		resolver := mcpTestLookupFunc(func(_ context.Context, host string) ([]string, error) {
+			if activated.CompareAndSwap(false, true) {
+				contractruntimetest.WriteSignedActiveStore(t, fixture, storeDir, contractruntimetest.ActiveStoreOptions{
+					Agent: mcpLiveLockAgent,
+					Rules: []contract.Rule{
+						contractruntimetest.HTTPEnforceRule("r-local", "race-activate.vendor.example", "/mcp", http.MethodPost),
+					},
+					Generation:  1,
+					PriorHash:   "sha256:genesis",
+					Environment: env,
+				})
+				if reloadErr := loader.Reload(); reloadErr != nil {
+					return nil, reloadErr
+				}
+			}
+			return []string{"127.0.0.1"}, nil
+		})
+
+		target := "http://race-activate.vendor.example/mcp"
+		f := newLocalFixture(t, egressevidence.TransportMCPHTTPListener, target, nil)
+		sc, err := scanner.NewWithOptions(f.cfg, scanner.Options{UpstreamResolver: resolver})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(sc.Close)
+		f.opts.Scanner = sc
+		f.opts.ContractLoader = loader
+		f.opts.ContractAgent = mcpLiveLockAgent
+		f.opts.ContractServer = mcpLiveLockServer
+
+		tr := f.opts.beginEgress()
+		opts := f.opts
+		opts.egress = tr
+		gate, err := evaluateMCPUpstreamGateForMethod(t.Context(), target, http.MethodPost, opts)
+		if err != nil {
+			t.Fatalf("gate err = %v", err)
+		}
+		if !activated.Load() || loader.Current() == nil {
+			t.Fatal("test resolver did not publish first live-lock manifest during scan")
+		}
+		if gate.Verdict != config.ActionBlock || gate.WinningSource != contractruntime.WinningSourceScanner {
+			t.Fatalf("gate after first manifest activation = %+v, want scanner block", gate)
+		}
+		tr.close()
+		if f.run.Interrupted() {
+			t.Fatal("reconciled live-lock refusal interrupted run")
+		}
+		f.report(t, true, "checked_no_findings", 0)
+	})
+}
+
+type mcpTestLookupFunc func(ctx context.Context, host string) ([]string, error)
+
+func (fn mcpTestLookupFunc) LookupHost(ctx context.Context, host string) ([]string, error) {
+	return fn(ctx, host)
 }
