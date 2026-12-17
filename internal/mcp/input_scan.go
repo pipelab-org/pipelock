@@ -291,6 +291,7 @@ func scanMCPResourceURI(ctx context.Context, method string, params json.RawMessa
 		preflightCheck := egressMetrics(ctx).BeginEgressCheck()
 		result := sc.ScanPreflight(ctx, uri)
 		preflightCheck.Finish(egressobserve.URL(result))
+		egressTracker(ctx).observe(resourceSite, egressobserve.URL(result), nil)
 		if !result.Allowed {
 			return []scanner.Result{result}
 		}
@@ -298,6 +299,7 @@ func scanMCPResourceURI(ctx context.Context, method string, params json.RawMessa
 	resourceCheck := egressMetrics(ctx).BeginEgressCheck()
 	result := sc.Scan(ctx, view)
 	resourceCheck.Finish(egressobserve.URL(result))
+	egressTracker(ctx).observe(resourceSite, egressobserve.URL(result), nil)
 	if !result.Allowed {
 		return []scanner.Result{result}
 	}
@@ -469,8 +471,8 @@ func scanRequestForAgent(ctx context.Context, line []byte, sc *scanner.Scanner, 
 		dlpResult := sc.ScanTextForDLPWithTypedCardView(ctx, joined, extract.JoinCardAtoms(extracted.Atoms, " "))
 
 		// Catch secrets split across multiple JSON fields.
-		var partial bool
-		dlpResult, partial = scanSplitSecret(ctx, trimmed, joined, sc, dlpResult)
+		dlpResult, partial, view, _ := scanInputSplit(ctx, trimmed, joined, extracted.Strings, len(extracted.Strings), sc, dlpResult, "")
+		defer egressTracker(ctx).observeInput(&view, &final)
 		if partial {
 			defer func() { final.partialDLP = true }()
 		}
@@ -494,6 +496,9 @@ func scanRequestForAgent(ctx context.Context, line []byte, sc *scanner.Scanner, 
 		// Also unescape JSON \uXXXX sequences so DLP patterns match
 		// secrets encoded with JSON unicode escapes (parser differential fix).
 		if dlpResult.Clean || scanner.OnlyInformational(dlpResult.Findings()) {
+			if len(dlpResult.Matches) == 0 && len(dlpResult.InformationalMatches) == 0 {
+				view = rawSite
+			}
 			dlpResult = mergeInputDLP(dlpResult, sc.ScanTextForDLPWithCardView(ctx, raw, jsonnumber.CardView(raw, extract.MaxExtractDepth)))
 		}
 		if dlpResult.Clean || scanner.OnlyInformational(dlpResult.Findings()) {
@@ -581,6 +586,8 @@ func scanRequestForAgent(ctx context.Context, line []byte, sc *scanner.Scanner, 
 		atoms = []extract.DLPAtom{{Text: strs[0], Card: cards[0]}}
 	}
 
+	baseCount := len(strs)
+
 	// Include method name and ID in DLP scan - agents can exfiltrate
 	// secrets by encoding them into method names or request IDs.
 	if rpc.Method != "" {
@@ -603,8 +610,8 @@ func scanRequestForAgent(ctx context.Context, line []byte, sc *scanner.Scanner, 
 	dlpResult := sc.ScanTextForDLPWithTypedCardView(ctx, joined, extract.JoinCardAtoms(atoms, " "))
 
 	// Catch secrets split across multiple JSON fields.
-	var partial bool
-	dlpResult, partial = scanSplitSecret(ctx, trimmed, joined, sc, dlpResult)
+	dlpResult, partial, view, allInArgs := scanInputSplit(ctx, trimmed, joined, strs, baseCount, sc, dlpResult, rpc.Method)
+	defer egressTracker(ctx).observeInput(&view, &final)
 	if partial {
 		defer func() { final.partialDLP = true }()
 	}
@@ -613,18 +620,40 @@ func scanRequestForAgent(ctx context.Context, line []byte, sc *scanner.Scanner, 
 	// hex). The joined string is not valid base64/hex as a unit, so encoding
 	// checks only work on individual field values.
 	if dlpResult.Clean || scanner.OnlyInformational(dlpResult.Findings()) {
+		hadFinding := len(dlpResult.Matches)+len(dlpResult.InformationalMatches) > 0
 		for i, s := range strs {
 			if r := sc.ScanTextForDLPWithCardView(ctx, s, cards[i]); r.Err() != nil || len(r.Findings()) > 0 {
 				dlpResult = mergeInputDLP(dlpResult, r)
+				if len(r.Findings()) > 0 {
+					inArgs := rpc.Method == methodToolsCall && i < len(allInArgs) && allInArgs[i]
+					if !hadFinding {
+						if inArgs {
+							view = argumentsSite
+						} else {
+							view = rawSite
+						}
+						hadFinding = true
+					} else if !inArgs {
+						view = rawSite
+					}
+				}
 			}
 		}
 	}
 	if dlpResult.Clean || scanner.OnlyInformational(dlpResult.Findings()) {
-		dlpResult = mergeInputDLP(dlpResult, sc.ScanTextForDLPWithCardView(ctx, string(trimmed), jsonnumber.CardView(string(trimmed), extract.MaxExtractDepth)))
+		rawRes := sc.ScanTextForDLPWithCardView(ctx, string(trimmed), jsonnumber.CardView(string(trimmed), extract.MaxExtractDepth))
+		if len(rawRes.Findings()) > 0 || (len(dlpResult.Matches) == 0 && len(dlpResult.InformationalMatches) == 0) {
+			view = rawSite
+		}
+		dlpResult = mergeInputDLP(dlpResult, rawRes)
 	}
 	if dlpResult.Clean || scanner.OnlyInformational(dlpResult.Findings()) {
 		if unescaped := unescapeJSONUnicode(string(trimmed)); unescaped != string(trimmed) {
-			dlpResult = mergeInputDLP(dlpResult, sc.ScanTextForDLPWithCardView(ctx, unescaped, unescapeJSONUnicode(jsonnumber.CardView(string(trimmed), extract.MaxExtractDepth))))
+			unescapedRes := sc.ScanTextForDLPWithCardView(ctx, unescaped, unescapeJSONUnicode(jsonnumber.CardView(string(trimmed), extract.MaxExtractDepth)))
+			if len(unescapedRes.Findings()) > 0 {
+				view = rawSite
+			}
+			dlpResult = mergeInputDLP(dlpResult, unescapedRes)
 		}
 	}
 
@@ -715,8 +744,8 @@ func scanRawBeforeForward(ctx context.Context, raw []byte, sc *scanner.Scanner, 
 	dlpResult := sc.ScanTextForDLPWithTypedCardView(ctx, joined, extract.JoinCardAtoms(extracted.Atoms, " "))
 
 	// Catch secrets split across multiple JSON fields.
-	var partial bool
-	dlpResult, partial = scanSplitSecret(ctx, raw, joined, sc, dlpResult)
+	dlpResult, partial, view, _ := scanInputSplit(ctx, raw, joined, extracted.Strings, len(extracted.Strings), sc, dlpResult, "")
+	defer egressTracker(ctx).observeInput(&view, &final)
 	if partial {
 		defer func() { final.partialDLP = true }()
 	}
@@ -732,6 +761,9 @@ func scanRawBeforeForward(ctx context.Context, raw []byte, sc *scanner.Scanner, 
 
 	// Fall back to full raw text for cross-structure patterns.
 	if dlpResult.Clean || scanner.OnlyInformational(dlpResult.Findings()) {
+		if len(dlpResult.Matches) == 0 && len(dlpResult.InformationalMatches) == 0 {
+			view = rawSite
+		}
 		dlpResult = mergeInputDLP(dlpResult, sc.ScanTextForDLPWithCardView(ctx, text, jsonnumber.CardView(text, extract.MaxExtractDepth)))
 	}
 	// JSON unicode unescape: resolve \uXXXX sequences in raw text so DLP
@@ -932,8 +964,13 @@ func pairwiseSplitWorkExceeded(vals []string) bool {
 //
 // Enforcing findings stop this pass; informational warnings keep inspecting.
 func scanSplitSecret(ctx context.Context, raw json.RawMessage, joined string, sc *scanner.Scanner, result scanner.TextDLPResult) (scanner.TextDLPResult, bool) {
+	res, partial, _, _ := scanSplitSecretWithProvenance(ctx, raw, joined, sc, result)
+	return res, partial
+}
+
+func scanSplitSecretWithProvenance(ctx context.Context, raw json.RawMessage, joined string, sc *scanner.Scanner, result scanner.TextDLPResult) (scanner.TextDLPResult, bool, []int, int) {
 	if !result.Clean && !scanner.OnlyInformational(result.Matches) {
-		return result, false
+		return result, false, nil, 0
 	}
 	extracted, versionIndex := jsonrpc.ExtractStringsWithVersion(raw)
 	if extracted.Truncated {
@@ -944,21 +981,24 @@ func scanSplitSecret(ctx context.Context, raw json.RawMessage, joined string, sc
 				PatternName: uninspectableJSONDepthReason,
 				Severity:    config.SeverityCritical,
 			}},
-		}, found
+		}, found, nil, 0
 	}
 	vals := extracted.Strings
 	cardAtoms := extract.AllStringsFromJSONResult(raw).Atoms
 	if len(vals) <= 1 {
-		return result, false
+		return result, false, nil, len(vals)
 	}
 
+	var matchedIndices []int
 	// Strategy 1: sorted-key concatenation (catches N-field splits in sorted order).
 	concat := strings.Join(vals, "")
 	if concat != joined {
 		if r := sc.ScanTextForDLPWithTypedCardView(ctx, concat, extract.JoinCardAtoms(cardAtoms, "")); r.Err() != nil || len(r.Findings()) > 0 {
 			result = mergeInputDLP(result, r)
+			concatIndices := splitMatchedIndices(vals, r)
+			matchedIndices = append(matchedIndices, concatIndices...)
 			if !r.Clean {
-				return result, false
+				return result, false, concatIndices, len(vals)
 			}
 		}
 	}
@@ -970,7 +1010,7 @@ func scanSplitSecret(ctx context.Context, raw json.RawMessage, joined string, sc
 				PatternName: uninspectableSplitSecretFieldsReason,
 				Severity:    config.SeverityCritical,
 			}},
-		}, found
+		}, found, nil, len(vals)
 	}
 
 	// Strategy 2: pairwise concatenation (catches 2-field splits regardless of key order).
@@ -993,20 +1033,49 @@ func scanSplitSecret(ctx context.Context, raw json.RawMessage, joined string, sc
 			// not erase keys or scalar interruptions or reverse card pieces.
 			if r := scanPair(i, j); r.Err() != nil || len(r.Findings()) > 0 {
 				result = mergeInputDLP(result, r)
+				matchedIndices = append(matchedIndices, i, j)
 				if !r.Clean {
-					return result, false
+					return result, false, []int{i, j}, len(vals)
 				}
 			}
 			if r := scanPair(j, i); r.Err() != nil || len(r.Findings()) > 0 {
 				result = mergeInputDLP(result, r)
+				matchedIndices = append(matchedIndices, j, i)
 				if !r.Clean {
-					return result, false
+					return result, false, []int{j, i}, len(vals)
 				}
 			}
 		}
 	}
 
-	return result, false
+	return result, false, matchedIndices, len(vals)
+}
+
+func splitMatchedIndices(vals []string, r scanner.TextDLPResult) []int {
+	var matched []int
+	seen := make([]bool, len(vals))
+	for _, m := range r.Findings() {
+		if m.IsInspectionLimit() {
+			continue
+		}
+		span := m.Span()
+		if span.ViewLabel != scanner.ViewDLPNormalized {
+			continue
+		}
+		if span.ByteStart < 0 || span.ByteEnd <= span.ByteStart {
+			return nil
+		}
+		pos := 0
+		for i, v := range vals {
+			end := pos + len(normalize.ForDLP(v))
+			if end > span.ByteStart && pos < span.ByteEnd && !seen[i] {
+				seen[i] = true
+				matched = append(matched, i)
+			}
+			pos = end
+		}
+	}
+	return matched
 }
 
 // mergeInputDLP retains informational evidence while later views find stricter matches.

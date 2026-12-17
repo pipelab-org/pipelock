@@ -390,7 +390,7 @@ func scanHTTPInputDecision(msg []byte, logW io.Writer, sessionKey, auditSessionK
 
 	// Build the scan context once so pre-redaction and post-redaction
 	// scans share the same DLPWarnContext.
-	inputScanCtx := opts.warnContext()
+	inputScanCtx := opts.egress.withContext(opts.warnContext())
 	wc := scanner.DLPWarnContextFromCtx(inputScanCtx)
 	if policyHash := opts.receiptPolicyHash(); policyHash != "" {
 		wc.PolicyHash = policyHash
@@ -495,6 +495,13 @@ func scanHTTPInputDecision(msg []byte, logW io.Writer, sessionKey, auditSessionK
 	// warn so the request forwards scrubbed but the match is still recorded.
 	// Refresh the receipt attribution from the restored verdict.
 	verdict = restoreRedactedDLPEvidence(verdict, preRedactionDLP, redactionReport, action)
+	if opts.egress != nil {
+		opts.egress.transformed = redactionReport != nil && redactionReport.Applied && redactionReport.TotalRedactions > 0
+		opts.egress.redacted = verdict.RedactedDLPOnly
+		if verdict.Error != "" {
+			opts.egress.incomplete = true
+		}
+	}
 	if verdict.RedactedDLPOnly {
 		eval.ContentVerdict = verdict
 		receiptLayer, receiptPattern, receiptSeverity = pickAttribution(eval)
@@ -793,6 +800,7 @@ func scanHTTPInputDecision(msg []byte, logW io.Writer, sessionKey, auditSessionK
 			matchedPattern: &matchedPattern,
 			blockKind:      &ceeBlockKind,
 			contributors:   &ceeContributors,
+			egress:         opts.egress,
 		}
 		if reason := ceeRecordMCP(ceeOpts); reason != "" {
 			// Capture: record CEE verdict.
@@ -1400,6 +1408,7 @@ func scanHTTPInputDecision(msg []byte, logW io.Writer, sessionKey, auditSessionK
 			matchedPattern: &matchedPattern,
 			blockKind:      &ceeBlockKind,
 			contributors:   &ceeContributors,
+			egress:         opts.egress,
 		}
 		if reason := ceeRecordMCP(ceeOpts); reason != "" {
 			// Capture: record CEE verdict (warn-path).

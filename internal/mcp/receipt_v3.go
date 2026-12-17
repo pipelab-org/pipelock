@@ -821,6 +821,28 @@ func (x *mcpV3NetworkExchange) finish() {
 	}
 }
 
+// finishWithin settles the exchange without waiting past wait. A bounded
+// caller, such as discovery with its acquisition deadline, must not stay
+// blocked behind a stalled receipt store. Settlement continues as one bounded
+// attempt on the writer's separate finalization budget, which outlives the
+// caller's cancellation. It is not a recovery guarantee: each EffectToken
+// settles at most once, so an attempt that fails or times out is not retried
+// here, and repairing durability stays with the stream writer.
+func (x *mcpV3NetworkExchange) finishWithin(wait <-chan struct{}) {
+	if x.send == nil {
+		return
+	}
+	finished := make(chan struct{})
+	go func() {
+		defer close(finished)
+		x.finish()
+	}()
+	select {
+	case <-finished:
+	case <-wait:
+	}
+}
+
 func (x *mcpV3NetworkExchange) streamWriter(base transport.MessageWriter, observed bool) transport.MessageWriter {
 	if x.send == nil {
 		return base

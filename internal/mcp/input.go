@@ -384,13 +384,16 @@ func ForwardScannedInput(
 	lineNum := 0
 	baseOpts := opts
 	var admission receipt.EmitOpts
+	var currentEgress *mcpEgressTracker
 	finishWarnings := func() {}
 	defer func() {
+		currentEgress.close()
 		finishWarnings()
 		admission.ReleaseNativeAdmission()
 	}()
 
 	for {
+		currentEgress.close()
 		finishWarnings()
 		admission.ReleaseNativeAdmission()
 		admission = receipt.EmitOpts{}
@@ -527,7 +530,9 @@ func ForwardScannedInput(
 		if policyHash != "" {
 			warnCtx.PolicyHash = policyHash
 		}
-		stdioInputCtx := scanner.WithDLPWarnContext(opts.warnContext(), warnCtx)
+		opts.egress = opts.beginEgress()
+		currentEgress = opts.egress
+		stdioInputCtx := scanner.WithDLPWarnContext(opts.egress.withContext(opts.warnContext()), warnCtx)
 		var preRedactionDLP []scanner.TextDLPMatch
 		if redactionCfg.Matcher != nil {
 			stdioInputCtx = withEgressMetrics(stdioInputCtx, m)
@@ -638,6 +643,13 @@ func ForwardScannedInput(
 		// recorded. Feeding it back into eval keeps the receipt attribution and
 		// the downstream reasons consistent with the restored verdict.
 		verdict = restoreRedactedDLPEvidence(verdict, preRedactionDLP, redactionReport, action)
+		if opts.egress != nil {
+			opts.egress.transformed = redactionReport != nil && redactionReport.Applied && redactionReport.TotalRedactions > 0
+			opts.egress.redacted = verdict.RedactedDLPOnly
+			if verdict.Error != "" {
+				opts.egress.incomplete = true
+			}
+		}
 		if verdict.RedactedDLPOnly {
 			eval.ContentVerdict = verdict
 		}
@@ -898,7 +910,13 @@ func ForwardScannedInput(
 		}
 		writeReleasedMessage := func(msg []byte) (bool, error) {
 			ctx := opts.warnContext()
-			effect, admitErr := opts.startV3Send(ctx, frame, v3Evidence)
+			var effect *mcpV3Exchange
+			var admitErr error
+			if !opts.egress.admit(ctx, true) {
+				admitErr = ErrReceiptRequired
+			} else {
+				effect, admitErr = opts.startV3Send(ctx, frame, v3Evidence)
+			}
 			if admitErr != nil {
 				outcome.settle(logW, opts, mcpOutcomeStatusBlocked, -1, "receipt_admission_failed")
 				logMCPV3Error(logW, admitErr)
@@ -939,7 +957,9 @@ func ForwardScannedInput(
 					}
 				}
 				attempted = true
-				return "", writer.WriteMessage(msg)
+				writeErr := writer.WriteMessage(msg)
+				opts.egress.finish(true, writeErr == nil)
+				return "", writeErr
 			}()
 			switch {
 			case err != nil || !attempted:
@@ -1180,6 +1200,7 @@ func ForwardScannedInput(
 				matchedPattern: &matchedPattern,
 				blockKind:      &ceeBlockKind,
 				contributors:   &ceeContributors,
+				egress:         opts.egress,
 			}
 			if reason := ceeRecordMCP(ceeOpts); reason != "" {
 				// Capture: record CEE verdict.
@@ -1728,8 +1749,12 @@ func ForwardScannedInput(
 			var v3Release deferred.Release
 			var v3HeldEvidence receipt.EmitOpts
 			heldOpts, releaseHeldAdmission, holdErr := opts.splitDeferredAdmission()
+			heldEgress := opts.egress
+			opts.egress = nil
+			currentEgress = nil
 			heldCallbacks.Add(1)
 			finishHeldAdmission := func() {
+				heldEgress.close()
 				releaseHeldAdmission()
 				heldCallbacks.Done()
 			}
@@ -1768,6 +1793,10 @@ func ForwardScannedInput(
 					}
 					if res.ResolutionSource == deferred.SourceKillSwitch {
 						markDeferredKillSwitch(&res)
+					}
+					if res.FinalDecision == config.ActionAllow && !heldEgress.admit(heldOpts.warnContext(), true) {
+						res.FinalDecision = config.ActionBlock
+						res.Reason = mcpReceiptEmissionReason
 					}
 					if res.FinalDecision != config.ActionAllow {
 						return res, nil
@@ -1891,6 +1920,8 @@ func ForwardScannedInput(
 							}
 						}
 						// forwardMu is held by Prepare's release claim.
+						heldWriteComplete := false
+						defer func() { heldEgress.finish(true, heldWriteComplete) }()
 						if err := writer.WriteMessage(heldLine); err != nil {
 							tracker.removeOwnedOutcome(heldID, registration)
 							releaseOutcome.settle(logW, heldOpts, "error", -1, mcpUpstreamWriteFailed)
@@ -1915,6 +1946,7 @@ func ForwardScannedInput(
 							_, _ = fmt.Fprintf(logW, "pipelock: input forward error: %v\n", err)
 							return
 						}
+						heldWriteComplete = true
 						heldOpts.confirmV3HeldSend(releaseCtx, logW, exchange, true)
 						if heldNotification {
 							releaseOutcome.settle(logW, heldOpts, "forwarded", -1, "notification_forwarded")
@@ -2052,6 +2084,7 @@ func ForwardScannedInput(
 				matchedPattern: &matchedPattern,
 				blockKind:      &ceeBlockKind,
 				contributors:   &ceeContributors,
+				egress:         opts.egress,
 			}
 			if reason := ceeRecordMCP(ceeOpts); reason != "" {
 				// Capture: record CEE verdict (warn-path).

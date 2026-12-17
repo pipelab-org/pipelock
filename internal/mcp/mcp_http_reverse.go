@@ -234,7 +234,7 @@ func RunHTTPListenerProxy(
 	}
 	startupAuditOpts := opts
 	startupAuditOpts.Transport = "mcp_http_listener"
-	if gate, gateErr := evaluateMCPUpstreamGate(ctx, upstreamURL, opts); gateErr != nil {
+	if gate, gateErr := mcpStartupGate(ctx, upstreamURL, opts); gateErr != nil {
 		dropMCPDenial(startupAuditOpts, mcpStartupDenialAudit(mcpListenerContractEvalDenialAudit()), "startup")
 		return fmt.Errorf("contract upstream evaluation: %w", gateErr)
 	} else if gate.Verdict == config.ActionBlock {
@@ -265,6 +265,12 @@ func RunHTTPListenerProxy(
 	// once here so we do not re-run opts.redactionConfig() three times.
 	baseRedactionCfg := opts.redactionConfig()
 	baseOpts := MCPProxyOpts{
+		EgressEvidenceRun:           opts.EgressEvidenceRun,
+		EgressEvidenceRotate:        opts.EgressEvidenceRotate,
+		EgressEvidenceTransport:     opts.EgressEvidenceTransport,
+		EgressEvidenceDestRef:       opts.EgressEvidenceDestRef,
+		EgressEvidenceDestRedaction: opts.EgressEvidenceDestRedaction,
+
 		receiptEffects:            opts.receiptEffects,
 		TaskOperatorAPI:           opts.TaskOperatorAPI,
 		TaskOperatorAPIFn:         opts.TaskOperatorAPIFn,
@@ -610,6 +616,10 @@ func RunHTTPListenerProxy(
 		r = r.WithContext(admissionCtx)
 		requestBaseOpts.WarnContext = admissionCtx
 		reqScanner := requestBaseOpts.scanner()
+		evidence := requestBaseOpts.beginEgress()
+		defer evidence.close()
+		requestBaseOpts.egress = evidence
+		r = r.WithContext(evidence.withContext(r.Context()))
 		if reqScanner == nil {
 			_, _ = fmt.Fprintf(safeLogW, "pipelock: scanner unavailable\n")
 			denialAudit = mcpOperationalBlockAudit(scanner.AuditScannerUnavailable, "mcp_input", "MCP scanner unavailable")
@@ -966,6 +976,7 @@ func RunHTTPListenerProxy(
 		// intent is read only on refusal so a held best-effort receipt becomes an
 		// intent only for a call that is actually refused.
 		blockedByUpstreamContract := func(rpcID json.RawMessage, gateOpts MCPProxyOpts, intent func() TrackedRequestOutcome) bool {
+			gateOpts.egress = evidence
 			if gate, gateErr := evaluateMCPUpstreamGateForMethod(r.Context(), upstreamURL, r.Method, gateOpts); gateErr != nil {
 				denialAudit = mcpListenerContractEvalDenialAudit()
 				_, _ = fmt.Fprintf(safeLogW, "pipelock: contract upstream evaluation failed: %v\n", gateErr)
@@ -1234,6 +1245,7 @@ func RunHTTPListenerProxy(
 			headerCheck := BeginA2AHeaderCheck(opts.Metrics, r.Header)
 			headerResult := ScanA2AHeaders(r.Context(), r.Header, reqScanner, reqA2ACfg)
 			headerCheck.Finish(headerResult.EgressObservation())
+			evidence.observe(a2aHeadersSite, headerResult.EgressObservation(), headerResult.DLPFindings)
 			if headerResult.Clean {
 				return false
 			}
@@ -1390,8 +1402,13 @@ func RunHTTPListenerProxy(
 			if effect.send != nil && effect.ctx.Err() != nil {
 				return
 			}
+			if !evidence.outgoingHeaders(upReq, reqScanner) {
+				denialAudit = mcpReceiptMcpInputDenialAudit()
+				http.Error(w, "required egress evidence unavailable", http.StatusServiceUnavailable)
+				return
+			}
 			effect.sent = true
-			upResp, err := upstreamStreamClient.Do(upReq)
+			upResp, err := evidence.do(upstreamStreamClient, upReq)
 			if err != nil {
 				warnTransportAdmission(safeLogW, requestBaseOpts, admission, "upstream_error")
 				if handleMetadataDialError(err, nil) {
@@ -1609,8 +1626,13 @@ func RunHTTPListenerProxy(
 			if effect.send != nil && effect.ctx.Err() != nil {
 				return
 			}
+			if !evidence.outgoingHeaders(upReq, reqScanner) {
+				denialAudit = mcpReceiptMcpInputDenialAudit()
+				http.Error(w, "required egress evidence unavailable", http.StatusServiceUnavailable)
+				return
+			}
 			effect.sent = true
-			upResp, err := upstreamClient.Do(upReq)
+			upResp, err := evidence.do(upstreamClient, upReq)
 			if err != nil {
 				warnTransportAdmission(safeLogW, requestBaseOpts, admission, "upstream_error")
 				if handleMetadataDialError(err, nil) {
@@ -2037,6 +2059,7 @@ func RunHTTPListenerProxy(
 			headerCheck := BeginA2AHeaderCheck(opts.Metrics, r.Header)
 			headerResult := ScanA2AHeaders(r.Context(), r.Header, reqScanner, reqA2ACfg)
 			headerCheck.Finish(headerResult.EgressObservation())
+			evidence.observe(a2aHeadersSite, headerResult.EgressObservation(), headerResult.DLPFindings)
 			if !headerResult.Clean {
 				denialAudit = mcpA2AHeaderDenialAudit(headerResult)
 				_, _ = fmt.Fprintf(safeLogW, "pipelock: a2a header blocked: %s\n", headerResult.Reason)
@@ -2316,8 +2339,13 @@ func RunHTTPListenerProxy(
 			sendCtx, wroteReply = observeMCPHTTPWrite(upReq.Context())
 			upReq = upReq.WithContext(sendCtx)
 		}
+		if !evidence.outgoingHeaders(upReq, reqScanner) {
+			denialAudit = mcpReceiptMcpInputDenialAudit()
+			http.Error(w, "required egress evidence unavailable", http.StatusServiceUnavailable)
+			return
+		}
 		effect.sent = true
-		upResp, err := upstreamClient.Do(upReq)
+		upResp, err := evidence.do(upstreamClient, upReq)
 		if err == nil && wroteReply != nil && wroteReply() {
 			effect.observe()
 		}

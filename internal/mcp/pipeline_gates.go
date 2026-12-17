@@ -623,6 +623,7 @@ func EvaluateMCPInputGates(
 			a2aCheck := opts.Metrics.BeginEgressCheck()
 			eval.A2AResult = ScanA2ARequestBody(ctx, msg, sc, a2aCfg)
 			a2aCheck.Finish(eval.A2AResult.EgressObservation())
+			opts.egress.observe(a2aSite, eval.A2AResult.EgressObservation(), eval.A2AResult.DLPFindings)
 			if !eval.A2AResult.Clean {
 				action := eval.A2AResult.Action
 				if action == "" {
@@ -908,6 +909,7 @@ func evaluateMCPInputGatesStdio(
 			a2aCheck := opts.Metrics.BeginEgressCheck()
 			eval.A2AResult = ScanA2ARequestBody(ctx, msg, sc, a2aCfg)
 			a2aCheck.Finish(eval.A2AResult.EgressObservation())
+			opts.egress.observe(a2aSite, eval.A2AResult.EgressObservation(), eval.A2AResult.DLPFindings)
 			if !eval.A2AResult.Clean {
 				action := eval.A2AResult.Action
 				if action == "" {

@@ -17,9 +17,11 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/authority"
 	"github.com/luckyPipewrench/pipelock/internal/capture"
 	"github.com/luckyPipewrench/pipelock/internal/config"
+	"github.com/luckyPipewrench/pipelock/internal/contract/egresswriter"
 	"github.com/luckyPipewrench/pipelock/internal/contract/proxydecision"
 	contractruntime "github.com/luckyPipewrench/pipelock/internal/contract/runtime"
 	"github.com/luckyPipewrench/pipelock/internal/deferred"
+	"github.com/luckyPipewrench/pipelock/internal/egressevidence"
 	"github.com/luckyPipewrench/pipelock/internal/envelope"
 	"github.com/luckyPipewrench/pipelock/internal/filesentry"
 	"github.com/luckyPipewrench/pipelock/internal/hitl"
@@ -135,6 +137,15 @@ func (o MCPProxyOpts) minSubjectTrust() config.DoWSubjectTrust {
 // Required: Scanner (dereferenced unconditionally in all scan paths).
 // Optional (nil-safe): all other fields - functions check before use.
 type MCPProxyOpts struct {
+	// A nil pointer disables signed egress evidence. An empty active slot
+	// instead means a configured writer is unavailable.
+	EgressEvidenceRun           *atomic.Pointer[egresswriter.Run]
+	EgressEvidenceRotate        func(context.Context, *egresswriter.Run) (*egresswriter.Run, func(), error)
+	EgressEvidenceTransport     egressevidence.Transport
+	EgressEvidenceDestRef       string
+	EgressEvidenceDestRedaction *egressevidence.DestinationRedaction
+	egress                      *mcpEgressTracker
+
 	receiptEffects        mcpReceiptEffects
 	v3Session             *mcpV3Session
 	v3POST                *mcpV3POST

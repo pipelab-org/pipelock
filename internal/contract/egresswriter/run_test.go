@@ -8,7 +8,10 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -465,6 +468,317 @@ func TestRunActivateSetsStartUntilUsedOrSealed(t *testing.T) {
 	if got := r.Activate(evenLater); !got.Equal(later) || !r.Start().Equal(later) {
 		t.Fatalf("Activate after Seal = (%v, start=%v), want unchanged %v", got, r.Start(), later)
 	}
+}
+
+// lateCancelCtx reports the caller's cancellation only after its first Err
+// check, as if the caller cancelled once the writer's queue timeout had fired
+// but before the waiting goroutine resumed.
+type lateCancelCtx struct {
+	context.Context
+	checks atomic.Int32
+}
+
+func (c *lateCancelCtx) Err() error {
+	if c.checks.Add(1) > 1 {
+		return context.Canceled
+	}
+	return c.Context.Err()
+}
+
+// flagCancelCtx reports the caller's cancellation through Err only once the
+// flag is set. Done never closes, so the cancellation cannot reach a derived
+// context's cause: it models a caller that cancels after the writer's own
+// budget already expired, without racing the timer goroutine.
+type flagCancelCtx struct {
+	context.Context
+	cancelled atomic.Bool
+}
+
+func (c *flagCancelCtx) Err() error {
+	if c.cancelled.Load() {
+		return context.Canceled
+	}
+	return c.Context.Err()
+}
+
+func TestRunBeforeRotatableCancelable(t *testing.T) {
+	for _, required := range []bool{true, false} {
+		name := "best_effort"
+		if required {
+			name = "required"
+		}
+		t.Run("queued_cancel_preserves_run/"+name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				r, d := sampleRun(t, required)
+				r.appendSlot <- struct{}{}
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				done := make(chan error, 1)
+				go func() {
+					ticket, err := r.BeforeRotatableCancelable(ctx, d)
+					if ticket != nil {
+						done <- errors.New("unexpected ticket on cancelled admission")
+						return
+					}
+					done <- err
+				}()
+				// Wait returns once the caller is durably blocked on the held
+				// append slot, so the cancellation lands on a queued admission.
+				synctest.Wait()
+				if len(done) != 0 {
+					t.Fatalf("caller returned before cancellation: %v", <-done)
+				}
+				cancel()
+				if err := <-done; !errors.Is(err, context.Canceled) {
+					t.Fatalf("queued cancel err = %v, want %v", err, context.Canceled)
+				}
+				<-r.appendSlot
+				if r.Interrupted() || r.HealthError() != nil || r.writer.count != 0 {
+					t.Fatalf("queued cancel damaged run: interrupted=%t health=%v count=%d", r.Interrupted(), r.HealthError(), r.writer.count)
+				}
+				ticket, err := r.BeforeRotatableCancelable(t.Context(), d)
+				if err != nil || ticket == nil {
+					t.Fatalf("follow-up admission = (%v, %v), want ticket", ticket, err)
+				}
+				if err := ticket.Finish(t.Context(), egressevidence.Outcome{
+					Release:  egressevidence.ReleaseComplete,
+					ByteForm: egressevidence.ByteFormOriginal,
+				}); err != nil {
+					t.Fatalf("follow-up Finish: %v", err)
+				}
+				// Fake time only moves when the bubble sleeps, and a closed run
+				// needs a window with positive length.
+				<-time.After(time.Millisecond)
+				start, end := r.Seal()
+				if err := r.Observe(r.Scope(), egressevidence.CoverageSegment{SiteID: d.SiteID, Start: start, End: end, State: egressevidence.CoverageComplete}); err != nil {
+					t.Fatal(err)
+				}
+				if got := r.Report(); got.Status != "findings" || !got.Observed.PairedAll || got.Observed.Decisions != 1 {
+					t.Fatalf("report = %+v, want findings with 1 paired decision", got)
+				}
+			})
+		})
+	}
+
+	for _, mode := range []string{"timeout", "seal"} {
+		t.Run("queued_"+mode+"_still_interrupts", func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				r, d := sampleRun(t, true)
+				r.appendSlot <- struct{}{}
+				defer func() { <-r.appendSlot }()
+				if mode == "timeout" {
+					r.writer.cfg.Timeout = time.Millisecond
+				}
+				done := make(chan error, 1)
+				go func() {
+					_, err := r.BeforeRotatableCancelable(t.Context(), d)
+					done <- err
+				}()
+				// The caller is durably blocked on the held append slot before
+				// the seal; the timeout case expires in fake time while blocked.
+				synctest.Wait()
+				if mode == "seal" {
+					if len(done) != 0 {
+						t.Fatalf("caller returned before seal: %v", <-done)
+					}
+					r.Seal()
+				}
+				if err := <-done; !errors.Is(err, ErrWriterUnavailable) || !r.Interrupted() {
+					t.Fatalf("queued %s = (err=%v, interrupted=%t), want ErrWriterUnavailable + interrupted", mode, err, r.Interrupted())
+				}
+			})
+		})
+	}
+
+	t.Run("queue_timeout_wins_over_late_cancel", func(t *testing.T) {
+		r, d := sampleRun(t, true)
+		r.appendSlot <- struct{}{}
+		defer func() { <-r.appendSlot }()
+		r.writer.cfg.Timeout = time.Millisecond
+		// The caller's cancellation becomes visible only after the writer's
+		// queue timeout has fired and the first context check has passed.
+		ctx := &lateCancelCtx{Context: t.Context()}
+		done := make(chan error, 1)
+		go func() {
+			ticket, err := r.BeforeRotatableCancelable(ctx, d)
+			if ticket != nil {
+				err = errors.New("unexpected ticket on timed-out admission")
+			}
+			done <- err
+		}()
+		select {
+		case err := <-done:
+			if !errors.Is(err, ErrWriterUnavailable) || errors.Is(err, context.Canceled) || !r.Interrupted() ||
+				r.writer.HealthError() != nil || r.writer.count != 0 {
+				t.Fatalf("queue timeout then cancel = (err=%v, interrupted=%t, writerHealth=%v), want unavailable + interrupted", err, r.Interrupted(), r.writer.HealthError())
+			}
+		case <-time.After(testwait.Deadline(5 * time.Second)):
+			t.Fatal("queue timeout did not return")
+		}
+	})
+
+	// The writer's own budget can expire while its append is still waiting on
+	// the writer lock. That is storage unavailability, not a caller
+	// cancellation, even when the caller cancels before the write returns.
+	t.Run("pre_append_write_timeout", func(t *testing.T) {
+		// parkedWrite parks BeforeRotatableCancelable inside Writer.Write, behind
+		// the held writer lock, and returns once it is parked there.
+		parkedWrite := func(t *testing.T, ctx context.Context, timeout time.Duration) (r *Run, result <-chan error, unlock func()) {
+			t.Helper()
+			r, d := sampleRun(t, true)
+			r.writer.cfg.Timeout = timeout
+			r.writer.mu.Lock()
+			unlock = sync.OnceFunc(r.writer.mu.Unlock)
+			t.Cleanup(unlock)
+			done := make(chan error, 1)
+			go func() {
+				ticket, err := r.BeforeRotatableCancelable(ctx, d)
+				if ticket != nil {
+					err = errors.New("unexpected ticket on an unavailable writer")
+				}
+				done <- err
+			}()
+			testwait.For(t, 5*time.Second, func() bool {
+				buf := make([]byte, 1<<18)
+				for {
+					n := runtime.Stack(buf, true)
+					if n < len(buf) {
+						return strings.Contains(string(buf[:n]), "egresswriter.(*Writer).Write(")
+					}
+					buf = make([]byte, len(buf)*2)
+				}
+			}, "write did not reach the writer lock")
+			return r, done, unlock
+		}
+		await := func(t *testing.T, result <-chan error) error {
+			t.Helper()
+			select {
+			case err := <-result:
+				return err
+			case <-time.After(testwait.Deadline(5 * time.Second)):
+				t.Fatal("write did not return after the writer lock was released")
+				return nil
+			}
+		}
+
+		t.Run("budget_expires_then_caller_cancels", func(t *testing.T) {
+			timeout := 10 * time.Millisecond
+			ctx := &flagCancelCtx{Context: t.Context()}
+			r, result, unlock := parkedWrite(t, ctx, timeout)
+			// The writer's budget started before the write parked, so waiting
+			// out the whole budget again guarantees it has expired.
+			<-time.After(testwait.Deadline(10 * timeout))
+			ctx.cancelled.Store(true)
+			unlock()
+			err := await(t, result)
+			if !errors.Is(err, ErrWriterUnavailable) || errors.Is(err, context.Canceled) {
+				t.Fatalf("pre-append timeout then cancel err = %v, want unavailable and not a cancellation", err)
+			}
+			if !r.Interrupted() {
+				t.Fatal("pre-append write timeout did not interrupt the run")
+			}
+			if r.writer.HealthError() != nil || r.writer.count != 0 {
+				t.Fatalf("pre-append write timeout left writer health=%v count=%d, want a healthy empty writer", r.writer.HealthError(), r.writer.count)
+			}
+		})
+
+		t.Run("caller_cancels_first", func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			r, result, unlock := parkedWrite(t, ctx, testwait.Deadline(time.Hour))
+			cancel()
+			unlock()
+			if err := await(t, result); !errors.Is(err, context.Canceled) {
+				t.Fatalf("caller cancel err = %v, want %v", err, context.Canceled)
+			}
+			if r.Interrupted() || r.writer.HealthError() != nil || r.writer.count != 0 {
+				t.Fatalf("caller cancel damaged run: interrupted=%t health=%v count=%d", r.Interrupted(), r.writer.HealthError(), r.writer.count)
+			}
+		})
+	})
+
+	t.Run("own_budget_expiry_classification", func(t *testing.T) {
+		cause := errors.New("own budget")
+		t.Run("timeout_then_caller_cancel", func(t *testing.T) {
+			parent, cancel := context.WithCancel(t.Context())
+			child, stop := context.WithTimeoutCause(parent, time.Millisecond, cause)
+			defer stop()
+			<-child.Done()
+			cancel()
+			if !ownBudgetExpired(parent, child, cause) {
+				t.Fatal("own timeout lost to a later caller cancellation")
+			}
+		})
+		t.Run("caller_cancel_first", func(t *testing.T) {
+			parent, cancel := context.WithCancel(t.Context())
+			child, stop := context.WithTimeoutCause(parent, time.Hour, cause)
+			defer stop()
+			cancel()
+			<-child.Done()
+			if ownBudgetExpired(parent, child, cause) {
+				t.Fatal("caller cancellation reported as own timeout")
+			}
+		})
+		t.Run("caller_deadline_first", func(t *testing.T) {
+			parent, cancel := context.WithTimeout(t.Context(), time.Millisecond)
+			defer cancel()
+			child, stop := context.WithTimeoutCause(parent, time.Hour, cause)
+			defer stop()
+			<-child.Done()
+			if ownBudgetExpired(parent, child, cause) {
+				t.Fatal("caller deadline reported as own timeout")
+			}
+		})
+	})
+
+	t.Run("cancel_during_sync_still_quarantines_and_interrupts", func(t *testing.T) {
+		r, d := sampleRun(t, true)
+		entered, release := make(chan struct{}), make(chan struct{})
+		unblock := sync.OnceFunc(func() { close(release) })
+		defer unblock()
+		r.writer.cfg.Recorder.SetSyncForTest(func(*os.File) error { close(entered); <-release; return nil })
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		done := make(chan error, 1)
+		go func() {
+			_, err := r.BeforeRotatableCancelable(ctx, d)
+			done <- err
+		}()
+		select {
+		case <-entered:
+		case err := <-done:
+			t.Fatalf("returned before sync: %v", err)
+		case <-time.After(testwait.Deadline(5 * time.Second)):
+			t.Fatal("sync did not start")
+		}
+		cancel()
+		select {
+		case err := <-done:
+			if !errors.Is(err, ErrWriterUnavailable) || !r.Interrupted() || !errors.Is(r.writer.HealthError(), ErrWriterUnavailable) {
+				t.Fatalf("sync cancel = (err=%v, interrupted=%t, writerHealth=%v), want unavailable + interrupted + quarantined", err, r.Interrupted(), r.writer.HealthError())
+			}
+		case <-time.After(testwait.Deadline(5 * time.Second)):
+			t.Fatal("sync cancel did not return")
+		}
+	})
+
+	t.Run("capacity_still_rotatable", func(t *testing.T) {
+		cfg, d := fixture(t, t.TempDir())
+		cfg.MaxDecisions = 1
+		r, err := NewRun(cfg, egressevidence.HealthScope{Generation: 1, SessionID: "sample", AgentID: "sample", DestinationID: "sample"}, true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ticket, err := r.BeforeRotatableCancelable(t.Context(), d)
+		if err != nil || ticket == nil {
+			t.Fatalf("first BeforeRotatableCancelable = (%v, %v), want ticket", ticket, err)
+		}
+		d2 := d
+		d2.DecisionID = "01990000-0000-7000-8000-000000000098"
+		if _, capErr := r.BeforeRotatableCancelable(t.Context(), d2); !errors.Is(capErr, ErrWriterCapacity) || r.Interrupted() {
+			t.Fatalf("capacity = (err=%v, interrupted=%t), want ErrWriterCapacity without interrupt", capErr, r.Interrupted())
+		}
+	})
 }
 
 func TestRunWriterHealthErrorSeparatesInterruptFromWriterFault(t *testing.T) {

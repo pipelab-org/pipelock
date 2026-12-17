@@ -314,7 +314,8 @@ type ceeRecordMCPOptions struct {
 	// audit observes the entropy budget and ordinary fragment actions.
 	// Inspection limits, owner mismatch, capacity, and a reassembled core
 	// credential still refuse.
-	audit bool
+	audit  bool
+	egress *mcpEgressTracker
 }
 
 // ceeFragmentBlockClientReason is the neutral client-visible reason for a
@@ -365,8 +366,11 @@ func ceeRecordMCP(opts ceeRecordMCPOptions) string {
 		// streams falls back to scanning the whole raw frame. Record the same
 		// partition-fallback counter the forward proxy uses so operators see the
 		// degraded-inspection signal on the MCP transport too.
-		if fallbackReason != "" && m != nil {
-			m.RecordCrossRequestJSONPartitionFallback(fallbackReason)
+		if fallbackReason != "" {
+			opts.egress.markIncomplete()
+			if m != nil {
+				m.RecordCrossRequestJSONPartitionFallback(fallbackReason)
+			}
 		}
 	}
 	if len(opts.entropyPayload) == 0 && len(fragmentPayloads) == 0 {
@@ -462,7 +466,11 @@ func ceeRecordMCP(opts ceeRecordMCPOptions) string {
 			fragmentCheck = m.BeginEgressCheck()
 		}
 		appendResult, streamMatches := buffer.AppendAndScanOwnedBatch(context.Background(), identity, appends, opts.sc)
-		fragmentCheck.Finish(egressobserve.Fragments(appendResult, streamMatches, len(appends), opts.sc == nil))
+		fragmentStatus := egressobserve.Fragments(appendResult, streamMatches, len(appends), opts.sc == nil)
+		fragmentCheck.Finish(fragmentStatus)
+		if len(appends) > 0 {
+			opts.egress.observeFragments(fragmentStatus, streamMatches)
+		}
 		for i, path := range paths {
 			payload := fragmentPayloads[path]
 			if appendResult.OwnerMismatch {

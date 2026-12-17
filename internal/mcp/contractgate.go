@@ -86,10 +86,15 @@ func evaluateMCPUpstreamGateForMethod(ctx context.Context, upstreamURL, method s
 	}()
 
 	sc := opts.scanner()
+	if sc == nil {
+		opts.egress.markIncomplete()
+	}
 	if sc != nil {
 		upstreamCheck := opts.Metrics.BeginEgressCheck()
 		scanResult = sc.Scan(ctx, gateURL)
-		upstreamCheck.Finish(egressobserve.URL(scanResult))
+		upstreamStatus := egressobserve.URL(scanResult)
+		upstreamCheck.Finish(upstreamStatus)
+		opts.egress.observe(upstreamSite, upstreamStatus, nil)
 		scannerMatched = !scanResult.Allowed
 		if scannerMatched {
 			scannerVerdict = config.ActionBlock

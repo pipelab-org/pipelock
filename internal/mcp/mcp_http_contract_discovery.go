@@ -325,18 +325,45 @@ func (d mcpContractDiscoveryRequest) page(ctx context.Context, cursor *string, r
 		if err := effect.admit(ParseMCPFrame(body), receipt.EmitOpts{}); err != nil {
 			return nil, fmt.Errorf("admit discovery request: %w", err)
 		}
-		defer effect.finish()
+		// Settling the receipt intent must not outlast the acquisition deadline
+		// either: the flight stays open, with every follower behind it, until
+		// this returns. The settlement continues on its own budget.
+		defer effect.finishWithin(ctx.Done())
 		if effect.send != nil && ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
+		discEvidence := d.opts.beginEgress()
+		// A refused discovery settles its intents without outlasting the
+		// acquisition deadline either.
+		defer discEvidence.closeWithin(ctx.Done())
+		discScanner := d.opts.Scanner
+		if d.opts.ScannerFn != nil {
+			discScanner = d.opts.ScannerFn()
+		}
+		if !discEvidence.outgoingHeaders(req, discScanner) {
+			if discEvidence.cancelled {
+				// The acquisition ended before any evidence append began. That
+				// is the caller's deadline or cancellation, not a persistence
+				// failure, so report it as such. Nothing was sent.
+				if err := ctx.Err(); err != nil {
+					return nil, err
+				}
+			}
+			return nil, discoveryRefusalError("required egress evidence unavailable")
+		}
 		effect.sent = true
-		resp, err := d.client.Do(req)
+		// The outcome record must not outlast the acquisition deadline: the
+		// flight stays open, with every follower behind it, until this returns.
+		resp, err := discEvidence.doWithin(ctx.Done(), d.client, req)
 		if err != nil {
 			// The refusal is all the client sees; the cause stays for the log.
 			return nil, fmt.Errorf("%w: %w", discoveryRefusalError("upstream discovery request failed"), err)
 		}
 		defer func() { _ = resp.Body.Close() }()
-		effect.observe()
+		// Record the observation only. Confirming it here would block this flight
+		// on the receipt store; the deferred finishWithin confirms it within the
+		// acquisition deadline instead.
+		effect.observed = true
 		if resp.StatusCode != http.StatusOK {
 			return nil, discoveryRefusalError(fmt.Sprintf("upstream discovery returned HTTP %d", resp.StatusCode))
 		}
@@ -408,6 +435,11 @@ func (d mcpContractDiscoveryRequest) page(ctx context.Context, cursor *string, r
 		}
 		inspected := bytes.TrimSpace(buf.Bytes())
 		if json.Unmarshal(inspected, &response) != nil || len(response.Error) != 0 || tools.ClassifyToolsListResult(response.Result) != tools.ToolsListValid {
+			// An ended acquisition budget starves the inspection of the
+			// response and would otherwise read as a refused inventory.
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
 			return nil, discoveryRefusalError("discovery response was refused or is not a complete inspectable tools/list result")
 		}
 		return inspected, nil
