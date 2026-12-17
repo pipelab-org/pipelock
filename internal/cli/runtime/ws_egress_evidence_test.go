@@ -13,12 +13,14 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/luckyPipewrench/pipelock/internal/config"
 	"github.com/luckyPipewrench/pipelock/internal/contract/egress"
 	"github.com/luckyPipewrench/pipelock/internal/metrics"
 	"github.com/luckyPipewrench/pipelock/internal/proxy"
+	"github.com/luckyPipewrench/pipelock/internal/recorder"
 	"github.com/luckyPipewrench/pipelock/internal/scanner"
 )
 
@@ -545,6 +547,25 @@ func TestServerWebSocketEgressEvidenceReloadRegistryAndRequiredGate(t *testing.T
 			t.Fatal("expected both reverse and websocket egress evidence managers")
 		}
 		beforeWS := srv.wsEgressEvidence.RunPtr().Load()
+		var stagedRevClosed, stagedWSClosed atomic.Int32
+		srv.egressEvidence.mu.Lock()
+		activeRevRec := srv.egressEvidence.active.rec
+		srv.egressEvidence.closeRecFn = func(rec *recorder.Recorder) error {
+			if rec != activeRevRec {
+				stagedRevClosed.Add(1)
+			}
+			return rec.Close()
+		}
+		srv.egressEvidence.mu.Unlock()
+		srv.wsEgressEvidence.mu.Lock()
+		activeWSRec := srv.wsEgressEvidence.active.rec
+		srv.wsEgressEvidence.closeRecFn = func(rec *recorder.Recorder) error {
+			if rec != activeWSRec {
+				stagedWSClosed.Add(1)
+			}
+			return rec.Close()
+		}
+		srv.wsEgressEvidence.mu.Unlock()
 		// Close reverse manager right before ReloadWithPublish runs publishEgress
 		// so both PrepareRotate calls succeed, stagedEgress.Publish() returns
 		// false, and the combined callback must short-circuit without publishing
@@ -566,6 +587,9 @@ func TestServerWebSocketEgressEvidenceReloadRegistryAndRequiredGate(t *testing.T
 		}
 		if gotWS := srv.wsEgressEvidence.RunPtr().Load(); gotWS != beforeWS {
 			t.Fatal("WS egress run was published despite reverse publish failure")
+		}
+		if stagedRevClosed.Load() != 1 || stagedWSClosed.Load() != 1 {
+			t.Fatalf("staged recorder closes = rev:%d ws:%d, want 1/1", stagedRevClosed.Load(), stagedWSClosed.Load())
 		}
 	})
 
@@ -608,6 +632,25 @@ func TestServerWebSocketEgressEvidenceReloadRegistryAndRequiredGate(t *testing.T
 			t.Fatal("expected both reverse and websocket egress evidence managers")
 		}
 		beforeRev := srv.egressEvidence.RunPtr().Load()
+		var stagedRevClosed, stagedWSClosed atomic.Int32
+		srv.egressEvidence.mu.Lock()
+		activeRevRec := srv.egressEvidence.active.rec
+		srv.egressEvidence.closeRecFn = func(rec *recorder.Recorder) error {
+			if rec != activeRevRec {
+				stagedRevClosed.Add(1)
+			}
+			return rec.Close()
+		}
+		srv.egressEvidence.mu.Unlock()
+		srv.wsEgressEvidence.mu.Lock()
+		activeWSRec := srv.wsEgressEvidence.active.rec
+		srv.wsEgressEvidence.closeRecFn = func(rec *recorder.Recorder) error {
+			if rec != activeWSRec {
+				stagedWSClosed.Add(1)
+			}
+			return rec.Close()
+		}
+		srv.wsEgressEvidence.mu.Unlock()
 		var hookCalled bool
 		t.Cleanup(setReloadBeforeProxySwapHookForTest(func(s *Server) {
 			if s == srv && !hookCalled {
@@ -625,6 +668,9 @@ func TestServerWebSocketEgressEvidenceReloadRegistryAndRequiredGate(t *testing.T
 		}
 		if gotRev := srv.egressEvidence.RunPtr().Load(); gotRev != beforeRev {
 			t.Fatal("reverse egress run was published despite WS publish failure")
+		}
+		if stagedRevClosed.Load() != 1 || stagedWSClosed.Load() != 1 {
+			t.Fatalf("staged recorder closes = rev:%d ws:%d, want 1/1", stagedRevClosed.Load(), stagedWSClosed.Load())
 		}
 	})
 }
