@@ -95,16 +95,19 @@ func TestScanMCPUpstreamCloudMetadataHardFloor(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			cfg := config.Defaults()
 			cfg.DLP.ScanEnv = false
+			// Place a non-metadata link-local IP first to ensure every resolved
+			// address is checked for cloud metadata membership, even when
+			// ordinary SSRF checks are disabled, alongside a benign private DNS
+			// allow control.
+			cfg.DNS.HostOverrides = map[string][]string{
+				"metadata-mixed.vendor.example": {"169.254.0.1", "169.254.169.254"},
+				"local-control.vendor.example":  {"127.0.0.1"},
+			}
 			if disableInternal {
 				cfg.Internal = nil
 			} else {
 				cfg.Internal = []string{"169.254.0.0/16"}
 				cfg.SSRF.IPAllowlist = []string{"169.254.0.0/16"}
-				cfg.DNS.HostOverrides = map[string][]string{
-					// Place a non-metadata link-local IP first to ensure every resolved
-					// address is checked for cloud metadata membership.
-					"metadata-mixed.vendor.example": {"169.254.0.1", "169.254.169.254"},
-				}
 			}
 			sc := MustNew(cfg)
 			t.Cleanup(sc.Close)
@@ -114,15 +117,16 @@ func TestScanMCPUpstreamCloudMetadataHardFloor(t *testing.T) {
 				"http://0xa9.0xfea9fe/mcp",
 				"http://[fd00:ec2::254]/mcp",
 				"http://[::ffff:169.254.169.254]/mcp",
-			}
-			if !disableInternal {
-				targets = append(targets, "http://metadata-mixed.vendor.example/mcp")
+				"http://metadata-mixed.vendor.example/mcp",
 			}
 			for _, target := range targets {
 				res := sc.ScanMCPUpstream(t.Context(), target)
 				if res.Allowed || res.Scanner != ScannerSSRFMetadata {
 					t.Fatalf("ScanMCPUpstream(%q) = allowed:%v scanner:%s reason:%s, want ssrf_metadata block", target, res.Allowed, res.Scanner, res.Reason)
 				}
+			}
+			if res := sc.ScanMCPUpstream(t.Context(), "http://local-control.vendor.example/mcp"); !res.Allowed {
+				t.Fatalf("ScanMCPUpstream(local-control) denied: scanner=%s reason=%s", res.Scanner, res.Reason)
 			}
 		})
 	}

@@ -1908,9 +1908,6 @@ func (s *Scanner) checkMCPUpstreamMetadataSSRF(ctx context.Context, dest destina
 		}
 		return Result{Allowed: true}
 	}
-	if len(s.internalCIDRs) == 0 && !s.destinationGrants.Contains(dest) {
-		return Result{Allowed: true}
-	}
 	dnsCtx, dnsCancel := context.WithTimeout(ctx, ssrfLookupCeiling)
 	defer dnsCancel()
 	ips, err := s.resolver.LookupHost(dnsCtx, hostname)

@@ -2596,12 +2596,22 @@ func TestMCPEgressEvidenceLocalPrivateUpstreams(t *testing.T) {
 				want:  "findings",
 				count: 1,
 			},
+			{
+				name:   "metadata_cannot_be_overridden_by_contract",
+				target: "http://169.254.169.254/mcp",
+				mutate: func(cfg *config.Config) {
+					cfg.SSRF.IPAllowlist = []string{"169.254.0.0/16"}
+				},
+				want:  "checked_no_findings",
+				count: 0,
+			},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				f := newLocalFixture(t, egressevidence.TransportMCPHTTPListener, tc.target, tc.mutate)
 				f.opts.ContractLoader = mcpLiveLockLoader(t, contractruntime.ModeLive,
 					contractruntimetest.HTTPEnforceRule("r-allow", "127.0.0.1", "/mcp", http.MethodPost),
-					contractruntimetest.HTTPEnforceRule("r-blocked", "blocked.vendor.example", "/mcp", http.MethodPost))
+					contractruntimetest.HTTPEnforceRule("r-blocked", "blocked.vendor.example", "/mcp", http.MethodPost),
+					contractruntimetest.HTTPEnforceRule("r-metadata", "169.254.169.254", "/mcp", http.MethodPost))
 				f.opts.ContractAgent = mcpLiveLockAgent
 				f.opts.ContractServer = mcpLiveLockServer
 				tr := f.opts.beginEgress()
@@ -2613,6 +2623,9 @@ func TestMCPEgressEvidenceLocalPrivateUpstreams(t *testing.T) {
 				}
 				if gate.Verdict != config.ActionBlock || gate.WinningSource != contractruntime.WinningSourceScanner {
 					t.Fatalf("live-lock gate = %+v, want scanner block", gate)
+				}
+				if tc.name == "metadata_cannot_be_overridden_by_contract" && gate.upstreamDenial.pattern != scanner.ScannerSSRFMetadata {
+					t.Fatalf("metadata live-lock gate = %+v, want ssrf_metadata denial", gate)
 				}
 				tr.close()
 				if f.run.Interrupted() {

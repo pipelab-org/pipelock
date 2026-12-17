@@ -93,6 +93,11 @@ func evaluateMCPUpstreamGateForMethod(ctx context.Context, upstreamURL, method s
 	hasLoader := loader != nil && loader.Current() != nil
 	if sc != nil {
 		upstreamCheck := opts.Metrics.BeginEgressCheck()
+		// Live-lock deployments intentionally keep the full sc.Scan security
+		// floor so signed contract rules cannot bypass allowlist, blocklist,
+		// rate-limit, or private-address SSRF checks (operators opt private
+		// upstreams in via ssrf.ip_allowlist). Without an active loader, use
+		// ScanMCPUpstream to enforce URL DLP and the cloud-metadata hard floor.
 		if hasLoader {
 			scanResult = sc.Scan(ctx, gateURL)
 		} else {
