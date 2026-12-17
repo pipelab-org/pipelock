@@ -8,6 +8,7 @@ import (
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
+	"crypto/tls"
 	"errors"
 	"fmt"
 	"io"
@@ -31,6 +32,7 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/recorder"
 	"github.com/luckyPipewrench/pipelock/internal/redact"
 	"github.com/luckyPipewrench/pipelock/internal/scanner"
+	"github.com/luckyPipewrench/pipelock/internal/testwait"
 )
 
 const (
@@ -1014,6 +1016,11 @@ func TestHTTPProxyEgressEvidenceRequiredRefusalGates(t *testing.T) {
 			}
 			_ = resp.Body.Close()
 			_ = conn.Close()
+			if !reject {
+				testwait.For(t, 2*time.Second, func() bool {
+					return connectHits.Load() > 0
+				}, "connect upstream accept")
+			}
 			if reject != (resp.StatusCode == http.StatusForbidden) || reject != (connectHits.Load() == 0) {
 				t.Fatalf("connect reject=%t: status=%d connectHits=%d", reject, resp.StatusCode, connectHits.Load())
 			}
@@ -1113,6 +1120,33 @@ func TestHTTPProxyEgressEvidenceStalePolicyClosesConnection(t *testing.T) {
 	if !tr2.failed || newerRun.Interrupted() {
 		t.Fatalf("rotation into newer required run: failed=%t newerInterrupted=%t", tr2.failed, newerRun.Interrupted())
 	}
+
+	// Mismatched run hash while connection config matches live config: must
+	// fail closed without claiming the connection is stale or forcing close.
+	p3, cfg3, sc3 := httpEvidenceProxy(t, config.ActionWarn, true)
+	mismatchCfg := cfg3.Clone()
+	mismatchCfg.RequestBodyScanning.Action = config.ActionBlock
+	attachHTTPTestRun(t, p3, mismatchCfg, sc3, 10, false)
+	tr3 := p3.newHTTPEgress(t.Context(), cfg3, sc3, &url.URL{Scheme: schemeHTTPS, Host: httpTestHost}, egressevidence.TransportForward)
+	if tr3 == nil || !tr3.failed || tr3.policyStale {
+		t.Fatalf("matching liveCfg with mismatched run: tr=%+v, want failed=true policyStale=false", tr3)
+	}
+	w3 := httptest.NewRecorder()
+	if !tr3.refuse(w3, "req-mismatch") {
+		t.Fatal("expected refuse to block mismatched run")
+	}
+	if w3.Code != http.StatusForbidden || w3.Header().Get("Connection") == "close" || strings.Contains(w3.Body.String(), "reconnect required") {
+		t.Fatalf("non-stale mismatch response: code=%d conn=%q body=%q", w3.Code, w3.Header().Get("Connection"), w3.Body.String())
+	}
+	tr3.close()
+
+	// Nil liveCfg must also leave policyStale=false on a run mismatch.
+	p3.cfgPtr.Store(nil)
+	trNil := p3.newHTTPEgress(t.Context(), cfg3, sc3, &url.URL{Scheme: schemeHTTPS, Host: httpTestHost}, egressevidence.TransportForward)
+	if trNil == nil || !trNil.failed || trNil.policyStale {
+		t.Fatalf("nil liveCfg with mismatched run: tr=%+v, want failed=true policyStale=false", trNil)
+	}
+	trNil.close()
 	if !oldRun2.Interrupted() {
 		t.Fatal("exhausted old run must still be interrupted on failed rotation")
 	}
@@ -1263,6 +1297,145 @@ func TestHTTPProxyEgressEvidenceHandlerWiringSites(t *testing.T) {
 		fdsCo := httpDecisions(t, frunCo, fdirCo, 2)
 		if fdsCo[0].SiteID != "fetch.upstream_request.header.original.redirect" || fdsCo[0].FindingDisposition != egressevidence.FindingBlock || fdsCo[1].FindingDisposition != egressevidence.FindingObserve {
 			t.Fatalf("fetch redirect co-occurring decisions = %+v", fdsCo)
+		}
+	})
+}
+
+func TestHTTPProxyEgressEvidenceReliefRescanSupersedesUnverified(t *testing.T) {
+	t.Run("fetch_redirect", func(t *testing.T) {
+		good := delegationFilesURL(delegationFilesPath, delegationTicketQuery())
+		p, cfg, sc := delegationFetchProxy(t, nil)
+		run, _ := attachHTTPTestRun(t, p, cfg, sc, 10, false)
+		var hops atomic.Int32
+		p.client.Transport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			if hops.Add(1) == 1 {
+				return &http.Response{
+					StatusCode: http.StatusFound,
+					Header:     http.Header{"Location": []string{good}},
+					Body:       io.NopCloser(strings.NewReader("")),
+					Request:    r,
+				}, nil
+			}
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     make(http.Header),
+				Body:       io.NopCloser(strings.NewReader("ok")),
+				Request:    r,
+			}, nil
+		})
+		ctx := context.WithValue(t.Context(), ctxKeyClientIP, "127.0.0.1")
+		ctx = context.WithValue(ctx, ctxKeyRequestID, "req-delegation")
+		ctx = context.WithValue(ctx, ctxKeyAgent, agentAnonymous)
+		ctx = context.WithValue(ctx, ctxKeyAgentConfig, cfg)
+		ctx = context.WithValue(ctx, ctxKeyAgentScanner, sc)
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, delegationSourceURL(), nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		tr := p.newHTTPEgress(ctx, cfg, sc, req.URL, egressevidence.TransportFetch)
+		resp, err := tr.do(p.client, req)
+		if resp != nil && resp.Body != nil {
+			_ = resp.Body.Close()
+		}
+		tr.close()
+		if err != nil {
+			t.Fatalf("delegated redirect fetch failed: %v", err)
+		}
+		if hops.Load() != 2 {
+			t.Fatalf("hops = %d, want 2", hops.Load())
+		}
+		if run.Interrupted() {
+			t.Fatal("clean fetch redirect relief rescan interrupted egress run")
+		}
+	})
+
+	t.Run("connect_and_intercept", func(t *testing.T) {
+		preflight := newIPv4Server(t, http.NotFoundHandler())
+		defer preflight.Close()
+		_, port, err := net.SplitHostPort(preflight.Listener.Addr().String())
+		if err != nil {
+			t.Fatal(err)
+		}
+		var host string
+		e := newDelegationEnv(t, func(c *config.Config) {
+			probe := scanner.MustNew(c)
+			host = heuristicEntropyHost(t, probe)
+			probe.Close()
+			c.DefaultAgentIdentity = "agent-one"
+			c.ForwardProxy.Enabled = true
+			c.APIAllowlist = nil
+			c.DNS.HostOverrides = map[string][]string{host: {"127.0.0.1"}, delegationSourceHost: {"127.0.0.1"}}
+			c.FetchProxy.Monitoring.IssuedRedirectDelegations[0].TargetOrigins = []string{"https://" + net.JoinHostPort(host, port)}
+		})
+		e.p.certCachePtr.Store(e.cache)
+		e.p.tlsTransport = e.rt.(*http.Transport)
+		e.p.dialer = issuedRedirectTestDialer{address: preflight.Listener.Addr().String()}
+		run, _ := attachHTTPTestRun(t, e.p, e.cfg, e.sc, 10, false)
+		srv := httptest.NewServer(e.p.buildHandler(http.NewServeMux()))
+		defer srv.Close()
+
+		issued := "https://" + net.JoinHostPort(host, port) + "/dl/archive.bin?id=7"
+		request := func(raw string) (int, int) {
+			t.Helper()
+			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+			defer cancel()
+			conn, err := (&net.Dialer{}).DialContext(ctx, "tcp", srv.Listener.Addr().String())
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = conn.Close() }()
+			deadline, _ := ctx.Deadline()
+			if err := conn.SetDeadline(deadline); err != nil {
+				t.Fatal(err)
+			}
+			target, err := url.Parse(raw)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := fmt.Fprintf(conn, "CONNECT %s HTTP/1.1\r\nHost: %s\r\n\r\n", target.Host, target.Host); err != nil {
+				t.Fatal(err)
+			}
+			reader := bufio.NewReader(conn)
+			resp, err := http.ReadResponse(reader, &http.Request{Method: http.MethodConnect})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if resp.StatusCode != http.StatusOK {
+				_ = resp.Body.Close()
+				return resp.StatusCode, 0
+			}
+			tunnel := tls.Client(readerConn{Reader: reader, Conn: conn}, &tls.Config{RootCAs: e.pool, ServerName: target.Hostname(), MinVersion: tls.VersionTLS12})
+			if err := tunnel.HandshakeContext(ctx); err != nil {
+				t.Fatal(err)
+			}
+			req, err := http.NewRequestWithContext(ctx, http.MethodGet, raw, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			req.Close = true
+			if err := req.Write(tunnel); err != nil {
+				t.Fatal(err)
+			}
+			inner, err := http.ReadResponse(bufio.NewReader(tunnel), req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = inner.Body.Close() }()
+			if _, err := io.Copy(io.Discard, inner.Body); err != nil {
+				t.Fatal(err)
+			}
+			return resp.StatusCode, inner.StatusCode
+		}
+
+		e.issue(http.StatusFound, issued)
+		if connect, inner := request(delegationSourceURL()); connect != http.StatusOK || inner != http.StatusFound {
+			t.Fatalf("source CONNECT/GET = %d/%d, want 200/302", connect, inner)
+		}
+		if connect, inner := request(issued); connect != http.StatusOK || inner != http.StatusOK {
+			t.Fatalf("issued CONNECT/GET = %d/%d, want 200/200", connect, inner)
+		}
+		if run.Interrupted() {
+			t.Fatal("clean CONNECT/intercept relief rescan interrupted egress run")
 		}
 	})
 }
