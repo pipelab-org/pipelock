@@ -2826,3 +2826,37 @@ func TestHTTPProxyEgressUnrecordedForwardMarksRunLiveAtWrite(t *testing.T) {
 		t.Fatalf("captured interrupted=%v, run published during the send interrupted=%v; want both", captured.Interrupted(), duringSend.Interrupted())
 	}
 }
+
+// A refused capacity handoff returns no successor. The best-effort request
+// then forwards without a ticket and must still mark the run live at send.
+func TestHTTPProxyEgressRefusedRotationKeepsLossMarker(t *testing.T) {
+	p, cfg, sc := httpEvidenceProxy(t, config.ActionWarn, false)
+	run, _ := attachHTTPTestRun(t, p, cfg, sc, 1, false)
+	p.SetHTTPEgressEvidenceRotate(func(*egresswriter.Run) (*egresswriter.Run, func(), error) {
+		return nil, nil, egresswriter.ErrWriterUnavailable
+	})
+	tr := p.newHTTPEgress(t.Context(), cfg, sc, &url.URL{Host: httpTestHost, Scheme: schemeHTTPS}, egressevidence.TransportForward)
+	defer tr.close()
+	tr.urlResult(httpTarget, scanner.Result{Scanner: scanner.ScannerDLP}, true)
+	tr.matches(httpHeaders, []scanner.TextDLPMatch{{PatternName: "warn"}}, false, egressevidence.ByteFormOriginal)
+	if tr.failed || !run.Interrupted() || tr.mismatchRun != run {
+		t.Fatalf("refused rotation state = (failed=%t oldInterrupted=%t marker=%v)", tr.failed, run.Interrupted(), tr.mismatchRun != nil)
+	}
+	successor, _ := attachHTTPTestRun(t, &Proxy{}, cfg, sc, 10, false)
+	p.httpEgressRun.Store(successor)
+	base := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		if trace := httptrace.ContextClientTrace(r.Context()); trace != nil && trace.GotConn != nil {
+			trace.GotConn(httptrace.GotConnInfo{})
+		}
+		return &http.Response{StatusCode: http.StatusOK, Body: http.NoBody, Request: r}, nil
+	})
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "https://"+httpTestHost+"/", nil)
+	resp, err := httpEgressTransport{base: base, tracker: tr}.RoundTrip(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if !successor.Interrupted() {
+		t.Fatal("unrecorded send after a refused handoff left the live run clean")
+	}
+}

@@ -410,9 +410,14 @@ func (p *Proxy) newHTTPEgressFrom(ctx context.Context, cfg *config.Config, sc *s
 						rel()
 					}
 					// Required requests refuse before forwarding and never use next.
-					// Best-effort requests defer interrupting next until upstream send.
-					if !cfgRequired && next != nil && !next.RequiresReceipts() {
-						t.mismatchRun = next
+					// A best-effort request then forwards without a ticket, so it
+					// keeps a loss marker whether or not a successor came back:
+					// the send interrupts the marker run and the run live then.
+					if !cfgRequired {
+						t.mismatchRun = old
+						if next != nil && !next.RequiresReceipts() {
+							t.mismatchRun = next
+						}
 						t.liveRun = loadRun
 					}
 					return nil, nil, egresswriter.ErrWriterUnavailable
