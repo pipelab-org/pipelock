@@ -427,9 +427,6 @@ type sharedDecodes struct {
 	nonCardCleanSecret   bool
 	nonCardCleanSkipUser bool
 	nonCardCleanAssemB   int
-	cardClean            [4]cardCleanEntry
-	cardCleanNext        int
-	cardCleanCount       int
 	work                 *sharedDLPWork // set only on non-pooled stores used by tests
 	beforePublish        func()         // test hook run before cache publication
 }
@@ -545,9 +542,6 @@ func WithStreamSharedDecodes(ctx context.Context) (context.Context, func(), func
 		clear(shared.laneViews)
 		shared.nonCardCleanScanner = nil
 		shared.nonCardCleanText = ""
-		clear(shared.cardClean[:])
-		shared.cardCleanNext = 0
-		shared.cardCleanCount = 0
 		if shared.ephemeralPayloadBytes > 0 {
 			shared.store.retainedBytes = max(0, shared.store.retainedBytes-shared.ephemeralPayloadBytes)
 			shared.ephemeralPayloadBytes = 0
@@ -599,9 +593,6 @@ func (s *sharedDecodes) clearAllLocked() {
 	clear(s.laneViews)
 	s.nonCardCleanScanner = nil
 	s.nonCardCleanText = ""
-	clear(s.cardClean[:])
-	s.cardCleanNext = 0
-	s.cardCleanCount = 0
 }
 
 func (s *sharedDecodes) clearArenasLocked() {
@@ -623,60 +614,6 @@ func (s *sharedDecodes) clearArenasLocked() {
 	clear(s.binarySeedClean[:])
 	s.binarySeedCleanNext = 0
 	s.binarySeedCleanCnt = 0
-}
-
-type cardCleanEntry struct {
-	scanner  *Scanner
-	cardView string
-	inbound  bool
-	skipUser bool
-	assemB   int
-}
-
-func (s *sharedDecodes) recordCardClean(sc *Scanner, cardView string, inbound, skipURLUserinfo bool, assemB int) {
-	if s == nil || sc == nil || cardView == "" {
-		return
-	}
-	s.mu.Lock()
-	for i := range s.cardCleanCount {
-		e := &s.cardClean[i]
-		if e.scanner == sc && e.inbound == inbound && e.skipUser == skipURLUserinfo && e.cardView == cardView {
-			if assemB > e.assemB {
-				e.assemB = assemB
-			}
-			s.mu.Unlock()
-			return
-		}
-	}
-	s.cardClean[s.cardCleanNext] = cardCleanEntry{
-		scanner:  sc,
-		cardView: cardView,
-		inbound:  inbound,
-		skipUser: skipURLUserinfo,
-		assemB:   assemB,
-	}
-	s.cardCleanNext = (s.cardCleanNext + 1) % len(s.cardClean)
-	if s.cardCleanCount < len(s.cardClean) {
-		s.cardCleanCount++
-	}
-	s.mu.Unlock()
-}
-
-func (s *sharedDecodes) checkCardClean(sc *Scanner, cardView string, inbound, skipURLUserinfo bool) (int, bool) {
-	if s == nil || sc == nil || cardView == "" {
-		return 0, false
-	}
-	s.mu.Lock()
-	for i := range s.cardCleanCount {
-		e := &s.cardClean[i]
-		if e.scanner == sc && e.inbound == inbound && e.skipUser == skipURLUserinfo && e.cardView == cardView {
-			assemB := e.assemB
-			s.mu.Unlock()
-			return assemB, true
-		}
-	}
-	s.mu.Unlock()
-	return 0, false
 }
 
 func (s *sharedDecodes) recordNonCardClean(sc *Scanner, text string, inbound, scanSecretLeak, skipURLUserinfo bool, assemB int) {

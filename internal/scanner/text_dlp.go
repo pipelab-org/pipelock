@@ -533,13 +533,6 @@ type textDLPOptions struct {
 	fullDecode bool
 }
 
-// A clean proof stores the previous scan's total charge, including its text
-// pass. Replaying it for a different typed window would charge that text again.
-// Keep the existing untyped ASCII eligibility only.
-func cardCleanReusable(cardView string, typed bool) bool {
-	return !typed && isASCIIStreamSafe(cardView)
-}
-
 // textDLPSinglePass lets the parity test run the two-pass scan on the same
 // input. Production never changes it.
 var textDLPSinglePass = true
@@ -960,40 +953,25 @@ func (s *Scanner) scanTextDLPViewsWithAllowance(ctx context.Context, text, cardV
 		original = s.scanTextForDLPWithDecodes(ctx, text, opts, originalDecodes)
 		opts.patterns = textDLPCardPatterns
 		opts.scanSecretLeak = false
-		skippedCardPass := false
-		if shared != nil && text != cardView && !s.hasDLPKeywords() && !opts.receiptCards &&
-			opts.protocolSuffix == "" && len(s.canaryTokens) == 0 && cardCleanReusable(cardView, opts.typedCardView) {
-			if cardAssemB, ok := shared.checkCardClean(s, cardView, terminalInbound, opts.skipURLUserinfo); ok {
-				original = finishAssembled(original, originalDecodes)
-				terminalMemos = nil
-				if !original.Incomplete && !originalDecodes.incomplete && !originalDecodes.reassemblyIncomplete &&
-					ctx.Err() == nil && allowance.used+cardAssemB < maxDecodeTotalBytes {
-					allowance.used += cardAssemB
-					skippedCardPass = true
-				}
-			}
+		if arenaHeld && shared != nil && text != cardView && len(cardView) >= 2048 {
+			shared.syncMatchingArenaHeld(s, "__card_view__", 2, cardView)
 		}
-		if !skippedCardPass {
-			if arenaHeld && shared != nil && text != cardView && len(cardView) >= 2048 {
-				shared.syncMatchingArenaHeld(s, "__card_view__", 2, cardView)
-			}
-			cardDecodes := originalDecodes
-			if text != cardView || s.hasGenericCardPatterns() {
-				typedDecodes := textDecodingMemo(shared, terminalInbound, allowance, kindInsensitive)
-				typedDecodes.arenaAllowed = arenaHeld
-				defer typedDecodes.releaseTextDecodingMemo()
-				typedDecodes.receiptDecodes = originalDecodes.receiptDecodes
-				typedDecodes.scanCtx = ctx
-				typedDecodes.scanStop = originalDecodes.scanStop
-				typedDecodes.reassemblyPatternLimit = textDLPCardPatterns
-				cardDecodes = typedDecodes
-				cardDecodes.cardText = true
-				terminalMemos = append(terminalMemos, typedDecodes)
-			}
-			cards := s.scanTextForDLPWithDecodes(ctx, cardView, opts, cardDecodes)
-			original.Matches = append(original.Matches, cards.Matches...)
-			original.InformationalMatches = append(original.InformationalMatches, cards.InformationalMatches...)
+		cardDecodes := originalDecodes
+		if text != cardView || s.hasGenericCardPatterns() {
+			typedDecodes := textDecodingMemo(shared, terminalInbound, allowance, kindInsensitive)
+			typedDecodes.arenaAllowed = arenaHeld
+			defer typedDecodes.releaseTextDecodingMemo()
+			typedDecodes.receiptDecodes = originalDecodes.receiptDecodes
+			typedDecodes.scanCtx = ctx
+			typedDecodes.scanStop = originalDecodes.scanStop
+			typedDecodes.reassemblyPatternLimit = textDLPCardPatterns
+			cardDecodes = typedDecodes
+			cardDecodes.cardText = true
+			terminalMemos = append(terminalMemos, typedDecodes)
 		}
+		cards := s.scanTextForDLPWithDecodes(ctx, cardView, opts, cardDecodes)
+		original.Matches = append(original.Matches, cards.Matches...)
+		original.InformationalMatches = append(original.InformationalMatches, cards.InformationalMatches...)
 	}
 	if !opts.receiptCards && (text != cardView || json.Valid([]byte(text))) {
 		for _, match := range s.corroboratedCardMatches(text) {
@@ -1115,17 +1093,6 @@ func (s *Scanner) scanTextDLPViewsWithAllowance(ctx context.Context, text, cardV
 	if shared != nil && !s.hasDLPKeywords() && !opts.receiptCards &&
 		opts.protocolSuffix == "" && len(s.canaryTokens) == 0 && !original.Incomplete && ctx.Err() == nil &&
 		!originalDecodes.incomplete && !originalDecodes.reassemblyIncomplete {
-		allMemosClean := true
-		for _, tm := range terminalMemos {
-			if tm != nil && (tm.incomplete || tm.reassemblyIncomplete || len(tm.reassemblyProduced) > 0) {
-				allMemosClean = false
-				break
-			}
-		}
-		if len(original.Matches) == 0 && len(original.InformationalMatches) == 0 &&
-			allMemosClean && cardCleanReusable(cardView, opts.typedCardView) {
-			shared.recordCardClean(s, cardView, terminalInbound, opts.skipURLUserinfo, allowance.used)
-		}
 		if text != cardView {
 			allCard := true
 			for i := range original.Matches {
