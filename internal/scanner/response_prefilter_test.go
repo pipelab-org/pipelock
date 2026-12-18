@@ -310,6 +310,13 @@ func assertResponsePreFilterSelectsGeneratedMatches(
 		always[i] = true
 	}
 
+	// Race builds still generate matches for every pattern in every group.
+	// Keep the full attempt budget for hard-to-generate expressions and all
+	// known CJK controls. The ordinary suite explores more variants per rule.
+	matchTarget := 400
+	if raceEnabled {
+		matchTarget = 40
+	}
 	for i, pattern := range patterns {
 		tree, err := syntax.Parse(pattern.re.String(), syntax.Perl)
 		if err != nil {
@@ -338,7 +345,7 @@ func assertResponsePreFilterSelectsGeneratedMatches(
 				}
 			}
 		}
-		for attempt := 0; attempt < 40000 && matched < 400; attempt++ {
+		for attempt := 0; attempt < 40000 && matched < matchTarget; attempt++ {
 			candidate := genMatch(tree, rnd, 0)
 			if candidate == "" {
 				continue
