@@ -15,6 +15,7 @@ import copy
 import json
 import os
 import select
+import shutil
 import re
 import subprocess
 import tempfile
@@ -966,17 +967,27 @@ test "${{ needs.test-replay-go127.result }}" = "success"
         self.assertIn(".base.json", upload["with"]["path"])
         self.assertIn(".base.selection.json", upload["with"]["path"])
 
+    @unittest.skipUnless(all(shutil.which(tool) for tool in ("setsid", "pkill", "pgrep")),
+                         "pair cancellation needs util-linux setsid and procps pkill/pgrep (GitHub's Ubuntu runners have them)")
     def test_pair_cancellation_stops_both_shards(self):
         for producer in sorted(RACE_PRODUCERS):
             step = next(s for s in self.jobs[producer]["steps"] if "ci_race_shard.sh" in s.get("run", ""))
             with self.subTest(producer=producer), tempfile.TemporaryDirectory() as tmp:
                 scripts = Path(tmp) / "scripts"
                 scripts.mkdir()
+                # Each stub shard writes its own summary and leaves a grandchild
+                # in its session; cancellation must stop the grandchild too and
+                # still publish both summaries.
                 (scripts / "ci_race_shard.sh").write_text(
+                    'echo "section $$" > "$GITHUB_STEP_SUMMARY"\n'
+                    'sleep 60 & echo $! > "$GITHUB_STEP_SUMMARY.child"\n'
                     'trap \'echo stopped; exit 143\' TERM\necho ready\nsleep 4\n'
                 )
+                for shard in ("a", "b"):
+                    (Path(tmp) / "race" / shard).mkdir(parents=True)
+                summary = Path(tmp) / "step-summary.md"
                 env = dict(os.environ, SHARD="a", PARTNER="b", RUNNER_TEMP=tmp,
-                           RECEIPT_LOAD_EVIDENCE_DIR=tmp)
+                           RECEIPT_LOAD_EVIDENCE_DIR=tmp, GITHUB_STEP_SUMMARY=str(summary))
                 with subprocess.Popen(
                     ["bash", "-e", "-c", step["run"]], cwd=tmp, env=env,
                     stdout=subprocess.PIPE, bufsize=0,
@@ -986,9 +997,14 @@ test "${{ needs.test-replay-go127.result }}" = "success"
                             self.assertTrue(select.select([proc.stdout], [], [], 3)[0])
                             self.assertEqual(proc.stdout.readline(), b"ready\n")
                         proc.terminate()
-                        output, _ = proc.communicate(timeout=3)
+                        output, _ = proc.communicate(timeout=25)
                         self.assertNotEqual(proc.returncode, 0)
                         self.assertEqual(output.splitlines(), [b"stopped", b"stopped"])
+                        self.assertEqual(len(summary.read_text().splitlines()), 2)
+                        for shard in ("a", "b"):
+                            child = int((Path(tmp) / "race" / shard / "summary.md.child").read_text())
+                            with self.assertRaises(ProcessLookupError):
+                                os.kill(child, 0)
                     finally:
                         if proc.poll() is None:
                             proc.kill()

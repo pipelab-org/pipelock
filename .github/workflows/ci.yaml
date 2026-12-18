@@ -522,15 +522,37 @@ jobs:
           # Each shard owns a process group so cancellation reaches its retry
           # supervisor even when the runner signals only this step shell.
           pids=()
+          # Each shard writes its own summary; publish them in pair order so the
+          # two shards' sections never interleave.
+          publish_summaries() {
+            for shard in "$SHARD" "$PARTNER"; do
+              if [ -f "$RUNNER_TEMP/race/$shard/summary.md" ]; then
+                cat "$RUNNER_TEMP/race/$shard/summary.md" >> "$GITHUB_STEP_SUMMARY"
+              fi
+            done
+          }
           cancel_pair() {
             trap '' INT TERM
-            for pid in $(jobs -pr); do
-              # setsid made each shard a session leader; signal the whole
-              # session, which also reaches the failure classifier that
-              # timeout moved into its own process group.
+            # setsid made each shard a session leader; signal the whole
+            # session, which also reaches the failure classifier that timeout
+            # moved into its own process group, then wait for every process in
+            # each session (not just the direct child) before exiting.
+            for pid in "${pids[@]}"; do
               pkill -TERM -s "$pid" 2>/dev/null || kill -TERM "$pid" 2>/dev/null || true
             done
+            for _ in $(seq 40); do
+              live=0
+              for pid in "${pids[@]}"; do
+                if pgrep -s "$pid" >/dev/null 2>&1; then live=1; fi
+              done
+              [ "$live" -eq 0 ] && break
+              sleep 0.5
+            done
+            for pid in "${pids[@]}"; do
+              pkill -KILL -s "$pid" 2>/dev/null || true
+            done
             wait || true
+            publish_summaries
             exit 143
           }
           trap cancel_pair INT TERM
@@ -546,13 +568,7 @@ jobs:
           for pid in "${pids[@]}"; do
             wait "$pid" || status=1
           done
-          # Each shard wrote its own summary; publish them in pair order so the
-          # two shards' sections never interleave.
-          for shard in "$SHARD" "$PARTNER"; do
-            if [ -f "$RUNNER_TEMP/race/$shard/summary.md" ]; then
-              cat "$RUNNER_TEMP/race/$shard/summary.md" >> "$GITHUB_STEP_SUMMARY"
-            fi
-          done
+          publish_summaries
           exit "$status"
 
       - name: Upload test timing (${{ matrix.shard }})
@@ -976,15 +992,37 @@ jobs:
           # Each shard owns a process group so cancellation reaches its retry
           # supervisor even when the runner signals only this step shell.
           pids=()
+          # Each shard writes its own summary; publish them in pair order so the
+          # two shards' sections never interleave.
+          publish_summaries() {
+            for shard in "$SHARD" "$PARTNER"; do
+              if [ -f "$RUNNER_TEMP/race/$shard/summary.md" ]; then
+                cat "$RUNNER_TEMP/race/$shard/summary.md" >> "$GITHUB_STEP_SUMMARY"
+              fi
+            done
+          }
           cancel_pair() {
             trap '' INT TERM
-            for pid in $(jobs -pr); do
-              # setsid made each shard a session leader; signal the whole
-              # session, which also reaches the failure classifier that
-              # timeout moved into its own process group.
+            # setsid made each shard a session leader; signal the whole
+            # session, which also reaches the failure classifier that timeout
+            # moved into its own process group, then wait for every process in
+            # each session (not just the direct child) before exiting.
+            for pid in "${pids[@]}"; do
               pkill -TERM -s "$pid" 2>/dev/null || kill -TERM "$pid" 2>/dev/null || true
             done
+            for _ in $(seq 40); do
+              live=0
+              for pid in "${pids[@]}"; do
+                if pgrep -s "$pid" >/dev/null 2>&1; then live=1; fi
+              done
+              [ "$live" -eq 0 ] && break
+              sleep 0.5
+            done
+            for pid in "${pids[@]}"; do
+              pkill -KILL -s "$pid" 2>/dev/null || true
+            done
             wait || true
+            publish_summaries
             exit 143
           }
           trap cancel_pair INT TERM
@@ -1000,13 +1038,7 @@ jobs:
           for pid in "${pids[@]}"; do
             wait "$pid" || status=1
           done
-          # Each shard wrote its own summary; publish them in pair order so the
-          # two shards' sections never interleave.
-          for shard in "$SHARD" "$PARTNER"; do
-            if [ -f "$RUNNER_TEMP/race/$shard/summary.md" ]; then
-              cat "$RUNNER_TEMP/race/$shard/summary.md" >> "$GITHUB_STEP_SUMMARY"
-            fi
-          done
+          publish_summaries
           exit "$status"
 
       - name: Upload test timing (${{ matrix.shard }})
