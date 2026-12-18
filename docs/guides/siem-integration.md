@@ -51,12 +51,10 @@ with the event type as its body and the event fields as attributes.
    hash alone cannot establish that a receipt exists.
 3. **Offline signed proof.** Mark a receipt **verified** only after checking
    the signature against an independently pinned public key and matching the
-   signed action ID and policy digest to the case. For an extracted action
-   receipt (legacy or v3) use `pipelock verify-receipt receipt.json --key <pinned-pubkey>`.
-   For a legacy (v1/v2) recorder directory use
-   `pipelock verify-receipt --chain DIR --whole-recorder --key <pinned-pubkey>`.
-   v3 receipt deployments do not support `--whole-recorder`; verify individual
-   recorded receipts with `--key <pinned-pubkey>` instead.
+   signed action ID and policy digest to the case.
+   - Legacy extracted ActionReceipt (v1/v2): `pipelock verify-receipt receipt.json --key <pinned-pubkey>`.
+   - Legacy recorder directory: `pipelock verify-receipt --chain DIR --whole-recorder --key <pinned-pubkey>`.
+   - Receipt v3 stream or recorder directory: `pipelock verify-receipt --format v3 --chain DIR --key <pinned-pubkey>` or `pipelock verify-receipt --format v3 <stream-file> --key <pinned-pubkey>`. v3 does not support `--whole-recorder`, and a standalone record requires its v3 stream/chain context (plus `--format v3` when the filename does not identify a v3 stream) to verify.
    A valid signature authenticates the signed record. It does not authenticate
    the SIEM alert or establish that every event reached the sink.
    See [receipt verification](receipt-verification.md) for scope and exit codes.

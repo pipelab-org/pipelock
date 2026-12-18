@@ -436,6 +436,17 @@ func ForwardScannedInput(
 			if opts.receiptEffects.enabled {
 				br.v3Evidence = mcpInputDenialEvidence(opts, frame, descriptor, v3Evidence)
 				br.v3Evidence.ActionID, br.v3Evidence.ParentActionID = "", ""
+				if !br.v3RefusalSigned && br.v3RefusalErr == nil {
+					refusal := mcpV3ReplyEvidence(br.v3Evidence)
+					br.v3RefusalErr = opts.refuseV3Reply(opts.warnContext(), refusal)
+					br.v3RefusalSigned = br.v3RefusalErr == nil
+					if br.v3RefusalSigned {
+						br.v3RefusalID = refusal.ActionID
+						descriptor.recordedID = refusal.ActionID
+					}
+				} else if br.v3RefusalSigned && br.v3RefusalID != "" {
+					descriptor.recordedID = br.v3RefusalID
+				}
 			}
 			descriptor.policyHash = opts.PolicyHash
 			sendMCPDenial(opts, descriptor, br, out)
