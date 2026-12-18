@@ -244,6 +244,7 @@ func TestCleanScanMemo_ContextReaders(t *testing.T) {
 	want := map[string][]string{
 		"cleanScanScopeKey":                        {"cleanScanContext"},
 		"dlpWarnBufferKey":                         {"bufferDLPWarning"},
+		"injectionWarnBufferKey":                   {"bufferInjectionWarning"},
 		"dlpWarnCtxKey":                            {"DLPWarnContextFromCtx"},
 		"inboundScanCtxKey":                        {"inboundDirection"},
 		"issuerHostAllowanceContextKey":            {"checkSubdomainEntropyWithContext", "cleanScanContext"},

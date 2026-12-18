@@ -6,6 +6,7 @@ package scanner
 import (
 	"context"
 	"net/http"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -91,4 +92,55 @@ func TestBufferDLPWarningsNilContextAndCallbackPanic(t *testing.T) {
 		}
 	}()
 	replay()
+}
+
+func TestBufferInjectionWarningsDefersAndReplaysInOrder(t *testing.T) {
+	t.Parallel()
+	cfg := config.Defaults()
+	cfg.Internal = nil
+	cfg.DLP.ScanEnv = false
+	sc := MustNew(cfg)
+	t.Cleanup(sc.Close)
+
+	var seen [][]string
+	sc.SetInjectionWarnHook(func(_ context.Context, names []string) {
+		seen = append(seen, slices.Clone(names))
+	})
+
+	ctxA, replayA := BufferInjectionWarnings(t.Context())
+	ctxB, replayB := BufferInjectionWarnings(t.Context())
+
+	sc.ReportInjectionWarnings(ctxB, []string{"pattern_b"})
+	sc.ReportInjectionWarnings(ctxA, []string{"pattern_a"})
+	if len(seen) != 0 {
+		t.Fatalf("warnings fired before replay: %v", seen)
+	}
+
+	replayA()
+	replayB()
+	if len(seen) != 2 || !slices.Equal(seen[0], []string{"pattern_a"}) || !slices.Equal(seen[1], []string{"pattern_b"}) {
+		t.Fatalf("replayed warnings = %v, want [[pattern_a] [pattern_b]]", seen)
+	}
+
+	// Second replay is a no-op.
+	replayA()
+	if len(seen) != 2 {
+		t.Fatalf("second replay emitted duplicate warnings: %v", seen)
+	}
+
+	// Cancellation during replay stops remaining callbacks in the batch.
+	cancelCtx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	var cancelSeen int
+	sc.SetInjectionWarnHook(func(_ context.Context, _ []string) {
+		cancelSeen++
+		cancel()
+	})
+	bufCtx, replayCancel := BufferInjectionWarnings(cancelCtx)
+	sc.ReportInjectionWarnings(bufCtx, []string{"first"})
+	sc.ReportInjectionWarnings(bufCtx, []string{"second"})
+	replayCancel()
+	if cancelSeen != 1 {
+		t.Fatalf("canceled replay invoked hook %d times, want 1", cancelSeen)
+	}
 }
