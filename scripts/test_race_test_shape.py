@@ -58,7 +58,7 @@ def race_workflow() -> str:
     body = (ROOT / "scripts/ci_race_shard.sh").read_text(encoding="utf-8")
     for variant in ("oss", "enterprise"):
         job = job_block(ci, f"test-{variant}-go126")
-        call = f'setsid bash scripts/ci_race_shard.sh --variant {variant} --shard "$shard"'
+        call = f'setsid --wait bash scripts/ci_race_shard.sh --variant {variant} --shard "$shard"'
         if 'for shard in "$SHARD" "$PARTNER"; do' not in job or not any(
             line.strip().startswith(call) for line in job.splitlines()
         ):

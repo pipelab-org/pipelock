@@ -19,6 +19,7 @@ import shutil
 import re
 import subprocess
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -975,19 +976,17 @@ test "${{ needs.test-replay-go127.result }}" = "success"
             with self.subTest(producer=producer), tempfile.TemporaryDirectory() as tmp:
                 scripts = Path(tmp) / "scripts"
                 scripts.mkdir()
-                # Each stub shard writes its own summary and leaves a grandchild
-                # in its session; cancellation must stop the grandchild too and
-                # still publish both summaries.
+                # Each stub shard writes its summary, leaves one ordinary and one
+                # TERM-resistant grandchild in its session, and waits.
                 (scripts / "ci_race_shard.sh").write_text(
+                    'while [ "$#" -gt 0 ]; do [ "$1" = --session-file ] && echo "$$" > "$2"; shift; done\n'
                     'echo "section $$" > "$GITHUB_STEP_SUMMARY"\n'
                     'sleep 60 & echo $! > "$GITHUB_STEP_SUMMARY.child"\n'
+                    "bash -c 'trap \"\" TERM; sleep 60' & echo $! > \"$GITHUB_STEP_SUMMARY.stubborn\"\n"
                     'trap \'echo stopped; exit 143\' TERM\necho ready\nsleep 4\n'
                 )
-                for shard in ("a", "b"):
-                    (Path(tmp) / "race" / shard).mkdir(parents=True)
-                summary = Path(tmp) / "step-summary.md"
                 env = dict(os.environ, SHARD="a", PARTNER="b", RUNNER_TEMP=tmp,
-                           RECEIPT_LOAD_EVIDENCE_DIR=tmp, GITHUB_STEP_SUMMARY=str(summary))
+                           RECEIPT_LOAD_EVIDENCE_DIR=tmp, GITHUB_STEP_SUMMARY=str(Path(tmp) / "step-summary.md"))
                 with subprocess.Popen(
                     ["bash", "-e", "-c", step["run"]], cwd=tmp, env=env,
                     stdout=subprocess.PIPE, bufsize=0,
@@ -996,18 +995,36 @@ test "${{ needs.test-replay-go127.result }}" = "success"
                         for _ in range(2):
                             self.assertTrue(select.select([proc.stdout], [], [], 3)[0])
                             self.assertEqual(proc.stdout.readline(), b"ready\n")
+                        started = time.monotonic()
                         proc.terminate()
-                        output, _ = proc.communicate(timeout=25)
+                        output, _ = proc.communicate(timeout=10)
+                        # GitHub sends SIGTERM 7.5s after SIGINT on cancellation.
+                        self.assertLess(time.monotonic() - started, 7.5)
                         self.assertNotEqual(proc.returncode, 0)
                         self.assertEqual(output.splitlines(), [b"stopped", b"stopped"])
-                        self.assertEqual(len(summary.read_text().splitlines()), 2)
                         for shard in ("a", "b"):
-                            child = int((Path(tmp) / "race" / shard / "summary.md.child").read_text())
-                            with self.assertRaises(ProcessLookupError):
-                                os.kill(child, 0)
+                            base = Path(tmp) / "race" / shard
+                            self.assertTrue((base / "summary.md").read_text().startswith("section "))
+                            for name in ("summary.md.child", "summary.md.stubborn"):
+                                child = int((base / name).read_text())
+                                with self.assertRaises(ProcessLookupError):
+                                    os.kill(child, 0)
                     finally:
                         if proc.poll() is None:
                             proc.kill()
+
+    def test_pair_summaries_publish_on_every_outcome(self):
+        for producer in sorted(RACE_PRODUCERS):
+            steps = self.jobs[producer]["steps"]
+            run_index = next(i for i, s in enumerate(steps) if "ci_race_shard.sh" in s.get("run", ""))
+            publish = steps[run_index + 1]
+            with self.subTest(producer=producer):
+                self.assertEqual(publish.get("name"), "Publish race shard summaries")
+                self.assertEqual(publish.get("if"), "${{ always() }}")
+                self.assertEqual(publish["env"], {"SHARD": "${{ matrix.shard }}", "PARTNER": "${{ matrix.partner }}"})
+                self.assertIn('for shard in "$SHARD" "$PARTNER"', publish["run"])
+                self.assertIn('>> "$GITHUB_STEP_SUMMARY"', publish["run"])
+                self.assertNotIn("GITHUB_STEP_SUMMARY\" >>", steps[run_index]["run"])
 
     def test_race_pairs_cover_every_shard_exactly_once(self):
         def pair_proxies(entries):

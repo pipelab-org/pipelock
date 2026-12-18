@@ -7,13 +7,16 @@
 # per-test ceiling, and classified on failure. The main-push race lane in
 # .github/workflows/ci.yaml runs two of these at once on one runner.
 #
-# usage: ci_race_shard.sh --variant oss|enterprise --shard NAME --json-out FILE
+# usage: ci_race_shard.sh --variant oss|enterprise --shard NAME --json-out FILE [--session-file FILE]
+#
+# --session-file records this process id. Started under setsid, that is the id
+# of the shard's session, which the pair step signals on cancellation.
 #
 # Exit status is the shard's: a test failure, a summary failure (a top-level
 # test over TEST_CEILING_SECONDS) or a planner error is non-zero.
 set -uo pipefail
 
-variant="" shard="" json_out=""
+variant="" shard="" json_out="" session_file=""
 while [ "$#" -gt 0 ]; do
   if [ "$#" -lt 2 ]; then
     echo "ci_race_shard: missing value for $1" >&2
@@ -23,6 +26,7 @@ while [ "$#" -gt 0 ]; do
     --variant) variant="${2:-}"; shift 2 ;;
     --shard) shard="${2:-}"; shift 2 ;;
     --json-out) json_out="${2:-}"; shift 2 ;;
+    --session-file) session_file="${2:-}"; shift 2 ;;
     *) echo "ci_race_shard: unknown argument $1" >&2; exit 2 ;;
   esac
 done
@@ -36,6 +40,10 @@ if [[ ! "$shard" =~ ^[a-z]+-[0-9]+$ ]] || [ -z "$json_out" ]; then
   exit 2
 fi
 
+if [ -n "$session_file" ]; then
+  echo "$$" > "$session_file"
+fi
+
 label="${label_variant} race Go 1.26 ${shard}"
 budget="${SHARD_BUDGET_SECONDS:-600}"
 ceiling="${TEST_CEILING_SECONDS:-300}"
@@ -46,6 +54,13 @@ planner_tags=()
 packages="$(python3 scripts/ci_test_packages.py "${planner_tags[@]}" --shard "$shard")" || exit $?
 # proxy-N and scanner-N run disjoint halves of one package tree's tests.
 test_selector="$(python3 scripts/ci_test_packages.py "${planner_tags[@]}" --shard "$shard" --selector)" || exit $?
+# Public runners are 4 vCPU, and -race multiplies scheduler pressure. The
+# main-push race lane runs two of these shards on one runner, so a pair can
+# reach 8 concurrent race tests (6 with a proxy shard) against the 4 this
+# fan-out was sized for. Measured shards average 1.1 to 1.4 active top-level
+# tests (main run 50322597237), so the pair usually stays under the CPU count;
+# deadline and timer tests are where contention would show first. Recheck
+# hosted pass rates and per-test times before raising either value.
 package_parallelism=2
 if [[ "$shard" == proxy-* ]]; then
   # The proxy shard has two race-instrumented packages. Running them

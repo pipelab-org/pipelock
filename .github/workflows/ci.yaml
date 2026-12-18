@@ -519,40 +519,36 @@ jobs:
           set -uo pipefail
           # Both shards start at once; each keeps its own retry, summary, failure
           # classification and timing file. The step fails if either fails.
-          # Each shard owns a process group so cancellation reaches its retry
-          # supervisor even when the runner signals only this step shell.
+          # Each shard runs in its own session (setsid) and records that
+          # session's id itself, so cancellation reaches every process in the
+          # shard, including the failure classifier timeout moves into its own
+          # process group. setsid --wait makes `wait` report the shard's status
+          # whether or not setsid had to fork.
           pids=()
-          # Each shard writes its own summary; publish them in pair order so the
-          # two shards' sections never interleave.
-          publish_summaries() {
+          sessions() {
             for shard in "$SHARD" "$PARTNER"; do
-              if [ -f "$RUNNER_TEMP/race/$shard/summary.md" ]; then
-                cat "$RUNNER_TEMP/race/$shard/summary.md" >> "$GITHUB_STEP_SUMMARY"
-              fi
+              [ -s "$RUNNER_TEMP/race/$shard/session" ] && cat "$RUNNER_TEMP/race/$shard/session"
             done
           }
           cancel_pair() {
             trap '' INT TERM
-            # setsid made each shard a session leader; signal the whole
-            # session, which also reaches the failure classifier that timeout
-            # moved into its own process group, then wait for every process in
-            # each session (not just the direct child) before exiting.
-            for pid in "${pids[@]}"; do
-              pkill -TERM -s "$pid" 2>/dev/null || kill -TERM "$pid" 2>/dev/null || true
+            # GitHub allows about 7.5s after SIGINT before SIGTERM and SIGKILL,
+            # so drain for at most 5s, then force-kill what is left.
+            for sid in $(sessions); do
+              pkill -TERM -s "$sid" 2>/dev/null || true
             done
-            for _ in $(seq 40); do
+            for _ in $(seq 10); do
               live=0
-              for pid in "${pids[@]}"; do
-                if pgrep -s "$pid" >/dev/null 2>&1; then live=1; fi
+              for sid in $(sessions); do
+                if pgrep -s "$sid" >/dev/null 2>&1; then live=1; fi
               done
               [ "$live" -eq 0 ] && break
               sleep 0.5
             done
-            for pid in "${pids[@]}"; do
-              pkill -KILL -s "$pid" 2>/dev/null || true
+            for sid in $(sessions); do
+              pkill -KILL -s "$sid" 2>/dev/null || true
             done
             wait || true
-            publish_summaries
             exit 143
           }
           trap cancel_pair INT TERM
@@ -560,7 +556,8 @@ jobs:
             mkdir -p "$RUNNER_TEMP/race/$shard" "$RECEIPT_LOAD_EVIDENCE_DIR/$shard"
             RECEIPT_LOAD_EVIDENCE_DIR="$RECEIPT_LOAD_EVIDENCE_DIR/$shard" \
               GITHUB_STEP_SUMMARY="$RUNNER_TEMP/race/$shard/summary.md" \
-              setsid bash scripts/ci_race_shard.sh --variant oss --shard "$shard" \
+              setsid --wait bash scripts/ci_race_shard.sh --variant oss --shard "$shard" \
+              --session-file "$RUNNER_TEMP/race/$shard/session" \
               --json-out "$RUNNER_TEMP/race/$shard/go-test-oss.json" &
             pids+=("$!")
           done
@@ -568,8 +565,22 @@ jobs:
           for pid in "${pids[@]}"; do
             wait "$pid" || status=1
           done
-          publish_summaries
           exit "$status"
+
+      - name: Publish race shard summaries
+        # Runs after a failure, cancellation or job timeout too, so the rows
+        # each shard's summarizer and failure classifier already wrote always
+        # reach the job summary, in pair order so they never interleave.
+        if: ${{ always() }}
+        env:
+          SHARD: ${{ matrix.shard }}
+          PARTNER: ${{ matrix.partner }}
+        run: |
+          for shard in "$SHARD" "$PARTNER"; do
+            if [ -f "$RUNNER_TEMP/race/$shard/summary.md" ]; then
+              cat "$RUNNER_TEMP/race/$shard/summary.md" >> "$GITHUB_STEP_SUMMARY"
+            fi
+          done
 
       - name: Upload test timing (${{ matrix.shard }})
         # Raw go test JSON, kept so scripts/ci_test_durations.py can refresh
@@ -989,40 +1000,36 @@ jobs:
           set -uo pipefail
           # Both shards start at once; each keeps its own retry, summary, failure
           # classification and timing file. The step fails if either fails.
-          # Each shard owns a process group so cancellation reaches its retry
-          # supervisor even when the runner signals only this step shell.
+          # Each shard runs in its own session (setsid) and records that
+          # session's id itself, so cancellation reaches every process in the
+          # shard, including the failure classifier timeout moves into its own
+          # process group. setsid --wait makes `wait` report the shard's status
+          # whether or not setsid had to fork.
           pids=()
-          # Each shard writes its own summary; publish them in pair order so the
-          # two shards' sections never interleave.
-          publish_summaries() {
+          sessions() {
             for shard in "$SHARD" "$PARTNER"; do
-              if [ -f "$RUNNER_TEMP/race/$shard/summary.md" ]; then
-                cat "$RUNNER_TEMP/race/$shard/summary.md" >> "$GITHUB_STEP_SUMMARY"
-              fi
+              [ -s "$RUNNER_TEMP/race/$shard/session" ] && cat "$RUNNER_TEMP/race/$shard/session"
             done
           }
           cancel_pair() {
             trap '' INT TERM
-            # setsid made each shard a session leader; signal the whole
-            # session, which also reaches the failure classifier that timeout
-            # moved into its own process group, then wait for every process in
-            # each session (not just the direct child) before exiting.
-            for pid in "${pids[@]}"; do
-              pkill -TERM -s "$pid" 2>/dev/null || kill -TERM "$pid" 2>/dev/null || true
+            # GitHub allows about 7.5s after SIGINT before SIGTERM and SIGKILL,
+            # so drain for at most 5s, then force-kill what is left.
+            for sid in $(sessions); do
+              pkill -TERM -s "$sid" 2>/dev/null || true
             done
-            for _ in $(seq 40); do
+            for _ in $(seq 10); do
               live=0
-              for pid in "${pids[@]}"; do
-                if pgrep -s "$pid" >/dev/null 2>&1; then live=1; fi
+              for sid in $(sessions); do
+                if pgrep -s "$sid" >/dev/null 2>&1; then live=1; fi
               done
               [ "$live" -eq 0 ] && break
               sleep 0.5
             done
-            for pid in "${pids[@]}"; do
-              pkill -KILL -s "$pid" 2>/dev/null || true
+            for sid in $(sessions); do
+              pkill -KILL -s "$sid" 2>/dev/null || true
             done
             wait || true
-            publish_summaries
             exit 143
           }
           trap cancel_pair INT TERM
@@ -1030,7 +1037,8 @@ jobs:
             mkdir -p "$RUNNER_TEMP/race/$shard" "$RECEIPT_LOAD_EVIDENCE_DIR/$shard"
             RECEIPT_LOAD_EVIDENCE_DIR="$RECEIPT_LOAD_EVIDENCE_DIR/$shard" \
               GITHUB_STEP_SUMMARY="$RUNNER_TEMP/race/$shard/summary.md" \
-              setsid bash scripts/ci_race_shard.sh --variant enterprise --shard "$shard" \
+              setsid --wait bash scripts/ci_race_shard.sh --variant enterprise --shard "$shard" \
+              --session-file "$RUNNER_TEMP/race/$shard/session" \
               --json-out "$RUNNER_TEMP/race/$shard/go-test-enterprise.json" &
             pids+=("$!")
           done
@@ -1038,8 +1046,22 @@ jobs:
           for pid in "${pids[@]}"; do
             wait "$pid" || status=1
           done
-          publish_summaries
           exit "$status"
+
+      - name: Publish race shard summaries
+        # Runs after a failure, cancellation or job timeout too, so the rows
+        # each shard's summarizer and failure classifier already wrote always
+        # reach the job summary, in pair order so they never interleave.
+        if: ${{ always() }}
+        env:
+          SHARD: ${{ matrix.shard }}
+          PARTNER: ${{ matrix.partner }}
+        run: |
+          for shard in "$SHARD" "$PARTNER"; do
+            if [ -f "$RUNNER_TEMP/race/$shard/summary.md" ]; then
+              cat "$RUNNER_TEMP/race/$shard/summary.md" >> "$GITHUB_STEP_SUMMARY"
+            fi
+          done
 
       - name: Upload test timing (${{ matrix.shard }})
         # Raw go test JSON, kept so scripts/ci_test_durations.py can refresh
