@@ -1431,12 +1431,7 @@ func scanRequestBody(ctx context.Context, req BodyScanRequest) (_ []byte, final 
 					if ctx.Err() != nil {
 						return
 					}
-					joinedFields := []string{strings.Join(sortedBodyTexts(dlpExtracted.GenericTexts), "\n"), strings.Join(sortedBodyTexts(dlpExtracted.MultipartFields), "\n")}
-					if len(dlpExtracted.MultipartFields) > 0 {
-						partTexts := append(slices.Clip(dlpExtracted.MultipartFields), dlpExtracted.HeaderTokens...)
-						joinedFields = append(joinedFields, strings.Join(partTexts, "\n"), strings.Join(sortedBodyTexts(partTexts), "\n"))
-					}
-					for _, jf := range joinedFields {
+					for _, jf := range bodyMultipartInjectionJoinedFields(dlpExtracted) {
 						fieldResult := req.Scanner.ScanResponseOutbound(fieldCtx, jf)
 						if fieldResult.Failed() {
 							injOutcome.fieldErr = fieldResult.ScanError
@@ -1492,13 +1487,18 @@ func scanRequestBody(ctx context.Context, req BodyScanRequest) (_ []byte, final 
 	if injPanic != nil {
 		panic(injPanic)
 	}
-	if err := ctx.Err(); err != nil {
+	// All parallel injection views have finished. Merge every completed
+	// finding once up front so no cancellation or view error can discard a
+	// finding that another view already produced.
+	if parallelInjection {
 		result.InjectionMatches = mergeJoinedInjectionMatches(
 			append(result.InjectionMatches, injOutcome.perFieldMatches...),
 			injOutcome.inOrderMatches,
 			injOutcome.sortedMatches,
 			injOutcome.fieldMatches,
 		)
+	}
+	if err := ctx.Err(); err != nil {
 		return stopIncompleteBodyScan(result, err.Error())
 	}
 	dlpFinished = true
@@ -1528,66 +1528,25 @@ func scanRequestBody(ctx context.Context, req BodyScanRequest) (_ []byte, final 
 		action = config.StrongestAction(action, result.EntropyAction)
 	}
 	if parallelInjection {
-		if injOutcome.replayPerField != nil {
-			injOutcome.replayPerField()
+		for _, stage := range []struct {
+			replay func()
+			err    string
+		}{
+			{injOutcome.replayPerField, injOutcome.perFieldErr},
+			{injOutcome.replayInOrder, injOutcome.inOrderErr},
+			{injOutcome.replaySorted, injOutcome.sortedErr},
+			{injOutcome.replayField, injOutcome.fieldErr},
+		} {
+			if stage.replay != nil {
+				stage.replay()
+			}
+			if stage.err != "" {
+				return stopIncompleteBodyScan(result, stage.err)
+			}
+			if err := ctx.Err(); err != nil {
+				return stopIncompleteBodyScan(result, err.Error())
+			}
 		}
-		result.InjectionMatches = append(result.InjectionMatches, injOutcome.perFieldMatches...)
-		if injOutcome.perFieldErr != "" {
-			return stopIncompleteBodyScan(result, injOutcome.perFieldErr)
-		}
-		if err := ctx.Err(); err != nil {
-			result.InjectionMatches = mergeJoinedInjectionMatches(
-				result.InjectionMatches,
-				injOutcome.inOrderMatches,
-				injOutcome.sortedMatches,
-				injOutcome.fieldMatches,
-			)
-			return stopIncompleteBodyScan(result, err.Error())
-		}
-		var inOrderInjection, sortedInjection, fieldInjection []scanner.ResponseMatch
-		// A joined view that already finished keeps its findings when a later
-		// view stops early. Dropping them would let an unfinished scan read as
-		// one that found nothing.
-		stopJoinedScan := func(scanErr string) ([]byte, BodyScanResult) {
-			result.InjectionMatches = mergeJoinedInjectionMatches(result.InjectionMatches, inOrderInjection, sortedInjection, fieldInjection)
-			return stopIncompleteBodyScan(result, scanErr)
-		}
-		if injOutcome.replayInOrder != nil {
-			injOutcome.replayInOrder()
-		}
-		if injOutcome.inOrderErr != "" {
-			return stopIncompleteBodyScan(result, injOutcome.inOrderErr)
-		}
-		inOrderInjection = injOutcome.inOrderMatches
-		if err := ctx.Err(); err != nil {
-			return stopJoinedScan(err.Error())
-		}
-		if injOutcome.replaySorted != nil {
-			injOutcome.replaySorted()
-		}
-		if injOutcome.sortedErr != "" {
-			return stopJoinedScan(injOutcome.sortedErr)
-		}
-		sortedInjection = injOutcome.sortedMatches
-		if err := ctx.Err(); err != nil {
-			return stopJoinedScan(err.Error())
-		}
-		if injOutcome.replayField != nil {
-			injOutcome.replayField()
-		}
-		if injOutcome.fieldErr != "" {
-			fieldInjection = injOutcome.fieldMatches
-			return stopJoinedScan(injOutcome.fieldErr)
-		}
-		fieldInjection = injOutcome.fieldMatches
-		if err := ctx.Err(); err != nil {
-			return stopJoinedScan(err.Error())
-		}
-		// The joined views re-read every field, so they repeat what the per-field
-		// scan already found. Keep every per-field match and add only the
-		// occurrences a joined view alone detected, such as a phrase split across
-		// fields.
-		result.InjectionMatches = mergeJoinedInjectionMatches(result.InjectionMatches, inOrderInjection, sortedInjection, fieldInjection)
 	} else {
 		injectionCtx := scanner.WithOutboundInjectionWork(ctx)
 		for _, text := range texts {
@@ -1620,12 +1579,7 @@ func scanRequestBody(ctx context.Context, req BodyScanRequest) (_ []byte, final 
 			sortedInjection = joinedResult.Matches
 		}
 		if len(dlpExtracted.HeaderTokens) > 0 || len(dlpExtracted.MultipartFields) > 0 {
-			joinedFields := []string{strings.Join(sortedBodyTexts(dlpExtracted.GenericTexts), "\n"), strings.Join(sortedBodyTexts(dlpExtracted.MultipartFields), "\n")}
-			if len(dlpExtracted.MultipartFields) > 0 {
-				partTexts := append(slices.Clip(dlpExtracted.MultipartFields), dlpExtracted.HeaderTokens...)
-				joinedFields = append(joinedFields, strings.Join(partTexts, "\n"), strings.Join(sortedBodyTexts(partTexts), "\n"))
-			}
-			for _, jf := range joinedFields {
+			for _, jf := range bodyMultipartInjectionJoinedFields(dlpExtracted) {
 				fieldResult := req.Scanner.ScanResponseOutbound(injectionCtx, jf)
 				if fieldResult.Failed() {
 					return stopJoinedScan(fieldResult.ScanError)
@@ -2704,6 +2658,18 @@ func sortedBodyTexts(texts []string) []string {
 	copy(sorted, texts)
 	sort.Strings(sorted)
 	return sorted
+}
+
+func bodyMultipartInjectionJoinedFields(extracted bodyDLPTextExtraction) []string {
+	joinedFields := []string{
+		strings.Join(sortedBodyTexts(extracted.GenericTexts), "\n"),
+		strings.Join(sortedBodyTexts(extracted.MultipartFields), "\n"),
+	}
+	if len(extracted.MultipartFields) > 0 {
+		partTexts := append(slices.Clip(extracted.MultipartFields), extracted.HeaderTokens...)
+		joinedFields = append(joinedFields, strings.Join(partTexts, "\n"), strings.Join(sortedBodyTexts(partTexts), "\n"))
+	}
+	return joinedFields
 }
 
 // applyRedaction is the pre-DLP content-transformation step. JSON bodies are
