@@ -1,0 +1,160 @@
+// Copyright 2026 Josh Waldrep
+// SPDX-License-Identifier: Apache-2.0
+
+package proxy
+
+import (
+	"errors"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strconv"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/luckyPipewrench/pipelock/internal/audit"
+	"github.com/luckyPipewrench/pipelock/internal/config"
+	"github.com/luckyPipewrench/pipelock/internal/edition"
+	"github.com/luckyPipewrench/pipelock/internal/receipt"
+	"github.com/luckyPipewrench/pipelock/internal/scanner"
+	"github.com/luckyPipewrench/pipelock/internal/session"
+)
+
+type recordingBudget struct {
+	edition.BudgetChecker
+	recorded []int64
+}
+
+func (b *recordingBudget) RecordBytes(n int64) error {
+	b.recorded = append(b.recorded, n)
+	return nil
+}
+
+type failAfterReader struct {
+	data []byte
+	err  error
+}
+
+func (f *failAfterReader) Read(p []byte) (int, error) {
+	if len(f.data) == 0 {
+		return 0, f.err
+	}
+	n := copy(p, f.data)
+	f.data = f.data[n:]
+	return n, nil
+}
+
+// handlerOutcome stands in for the variables handleForwardHTTP owns and its
+// deferred outcome receipt reads after delivery returns.
+type handlerOutcome struct {
+	status, reason string
+	bytes          int64
+	sseDelivered   bool
+	findingKinds   []session.HostileFindingKind
+}
+
+func newStreamDelivery(t *testing.T, body io.Reader, budgetRemaining int64) (*forwardResponseDelivery, *httptest.ResponseRecorder, *handlerOutcome, *recordingBudget, *int) {
+	t.Helper()
+	cfg := config.Defaults()
+	cfg.Internal = nil
+	p := newTestProxyWithConfig(t, cfg)
+	r := httptest.NewRequest(http.MethodGet, "http://api.vendor.example/file", nil)
+	w := httptest.NewRecorder()
+	resp := &http.Response{
+		StatusCode: http.StatusPartialContent,
+		Header:     http.Header{"X-Upstream": []string{"kept"}},
+		Body:       io.NopCloser(body),
+		Request:    r,
+	}
+	out := &handlerOutcome{status: "unknown", bytes: -1, reason: "incomplete"}
+	budget := &recordingBudget{BudgetChecker: edition.NoopBudget}
+	allowCalls := new(int)
+	maxBytes := int64(1 << 20)
+	if budgetRemaining >= 0 && budgetRemaining < maxBytes {
+		maxBytes = budgetRemaining
+	}
+	return &forwardResponseDelivery{
+		p: p, w: w, r: r, resp: resp, cfg: cfg, sc: scanner.MustNew(cfg),
+		actx: audit.LogContext{}, start: time.Now(), budget: budget,
+		agentLabel: "test", targetURL: r.URL.String(),
+		emitForwardReceipt:      func(receipt.EmitOpts) {},
+		emitForwardAllowReceipt: func() { *allowCalls++ },
+		finishDownloadError:     func(error) string { return "download_error" },
+		policyObserved:          new(atomic.Bool),
+		redirectExempt:          new(atomic.Bool),
+		respHost:                "api.vendor.example",
+		configMaxBytes:          1 << 20,
+		maxBytes:                maxBytes,
+		budgetRemaining:         budgetRemaining,
+		outcomeStatus:           &out.status,
+		outcomeBytes:            &out.bytes,
+		outcomeReason:           &out.reason,
+		sseDelivered:            &out.sseDelivered,
+		responseFindingKinds:    &out.findingKinds,
+	}, w, out, budget, allowCalls
+}
+
+func TestForwardResponseDelivery_DeliverStream(t *testing.T) {
+	body := strings.Repeat("x", 100)
+	tests := []struct {
+		name            string
+		budgetRemaining int64
+		wantBody        string
+		wantReason      string
+	}{
+		{name: "unlimited budget streams whole body", budgetRemaining: -1, wantBody: body, wantReason: "complete"},
+		{name: "byte budget truncates the stream", budgetRemaining: 10, wantBody: body[:10], wantReason: "budget_truncated"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			d, w, out, budget, allowCalls := newStreamDelivery(t, strings.NewReader(body), tt.budgetRemaining)
+			d.deliverStream()
+
+			if w.Code != http.StatusPartialContent {
+				t.Fatalf("status = %d, want upstream %d", w.Code, http.StatusPartialContent)
+			}
+			if got := w.Header().Get("X-Upstream"); got != "kept" {
+				t.Fatalf("upstream header = %q, want kept", got)
+			}
+			if got := w.Body.String(); got != tt.wantBody {
+				t.Fatalf("body length = %d, want %d", len(got), len(tt.wantBody))
+			}
+			// The handler's deferred outcome receipt reads these after return.
+			wantBytes := int64(len(tt.wantBody))
+			if out.status != strconv.Itoa(http.StatusPartialContent) || out.bytes != wantBytes || out.reason != tt.wantReason {
+				t.Fatalf("outcome = (%q, %d, %q), want (%q, %d, %q)", out.status, out.bytes, out.reason,
+					strconv.Itoa(http.StatusPartialContent), wantBytes, tt.wantReason)
+			}
+			if *allowCalls != 1 {
+				t.Fatalf("allow receipt emitted %d times, want 1", *allowCalls)
+			}
+			if len(budget.recorded) != 1 || budget.recorded[0] != wantBytes {
+				t.Fatalf("budget recorded %v, want [%d]", budget.recorded, wantBytes)
+			}
+			if out.sseDelivered {
+				t.Fatal("plain stream must not mark SSE delivery")
+			}
+		})
+	}
+}
+
+func TestForwardResponseDelivery_DeliverStreamCopyError(t *testing.T) {
+	readErr := errors.New("upstream reset")
+	d, w, out, budget, allowCalls := newStreamDelivery(t, &failAfterReader{data: []byte("partial"), err: readErr}, -1)
+	d.deliverStream()
+
+	if got := w.Body.String(); got != "partial" {
+		t.Fatalf("body = %q, want the bytes read before the error", got)
+	}
+	if out.reason != "download_error" || out.bytes != int64(len("partial")) {
+		t.Fatalf("outcome = (%q, %d), want (download_error, %d)", out.reason, out.bytes, len("partial"))
+	}
+	if *allowCalls != 1 {
+		t.Fatalf("allow receipt emitted %d times, want 1", *allowCalls)
+	}
+	if len(budget.recorded) != 1 || budget.recorded[0] != int64(len("partial")) {
+		t.Fatalf("budget recorded %v, want the partial byte count", budget.recorded)
+	}
+}

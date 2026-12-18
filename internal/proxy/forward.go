@@ -3228,6 +3228,22 @@ func (p *Proxy) handleForwardHTTP(w http.ResponseWriter, r *http.Request) {
 	fwdRespExempt := isResponseScanExempt(fwdRespHost, cfg.ResponseScanning.ExemptDomains)
 	fwdRespSizeExempt := isResponseSizeExempt(fwdRespHost, cfg.ResponseScanning.SizeExemptDomains)
 
+	delivery := &forwardResponseDelivery{
+		p: p, w: w, r: r, resp: resp, cfg: cfg, sc: sc, actx: actx, start: start,
+		id: id, budget: resolved.Budget,
+		actionID: actionID, requestID: requestID, agent: agent, agentLabel: agentLabel,
+		clientIP: clientIP, targetURL: targetURL, receiptShard: selectedReceiptShard, isA2A: isA2A,
+		forwardTaint: forwardTaint, forwardAllowReceipt: forwardAllowReceipt,
+		emitForwardReceipt: emitForwardReceipt, withForwardRedaction: withForwardRedaction,
+		emitForwardAllowReceipt: emitForwardAllowReceipt, finishDownloadError: finishDownloadError,
+		forwardRec: forwardRec, observeResponseFindings: observeResponseFindings, hasFinding: hasFinding,
+		structuralExemption: result.IsStructuralExemption(), redirectExempt: redirectExempt, policyObserved: policyObserved,
+		authenticatedArtifact: fwdAuthenticatedArtifact, respHost: fwdRespHost, respExempt: fwdRespExempt,
+		configMaxBytes: configMaxBytes, maxBytes: maxBytes, budgetRemaining: budgetRemaining,
+		outcomeStatus: &outcomeStatus, outcomeBytes: &outcomeBytes, outcomeReason: &outcomeReason,
+		sseDelivered: &sseDelivered, responseFindingKinds: &responseFindingKinds,
+	}
+
 	// SSE streaming: activate on Content-Type alone. The dispatcher's
 	// passthrough branches honor each child Enabled flag and keep
 	// chunk-by-chunk flushing when scanning is opted out, so streaming UX
@@ -3243,222 +3259,7 @@ func (p *Proxy) handleForwardHTTP(w http.ResponseWriter, r *http.Request) {
 	// security boundary.
 	fwdRespIsSSE := HasSingleSSEContentType(resp.Header)
 	if fwdRespIsSSE && !fwdAuthenticatedArtifact {
-		if sc.ResponseScanningEnabled() && fwdRespExempt {
-			p.logger.LogResponseScanExempt(actx, fwdRespHost)
-			p.metrics.RecordResponseScanExempt(ExemptReasonDomain, TransportForward)
-		}
-		sseOpts := SSEDispatchOptions{
-			nativeAdmission: selectedReceiptShard,
-			IsA2A:           isA2A,
-			A2A:             &cfg.A2AScanning,
-			GenericSSE:      &cfg.ResponseScanning.SSEStreaming,
-			// A task can rotate while the stream stays open. Re-record the
-			// stream for events delivered under the new task.
-			OnDelivery: func() { observeResponseFindings(nil) },
-			Generic: mcp.GenericSSEScanOptions{
-				Target:             targetURL,
-				Suppress:           cfg.Suppress,
-				ResponseScanExempt: fwdRespExempt,
-				ConfirmFinding:     p.legacySSEFindingConfirmer(cfg, withReceiptShard(receipt.EmitOpts{ParentActionID: actionID, Transport: TransportForward, Method: r.Method, Target: targetURL, RequestID: requestID, Agent: agent}, selectedReceiptShard), p.emitAllowPathReceipt),
-				DeliverFinding:     p.sseFindingDelivery(r.Context(), cfg, withReceiptShard(receipt.EmitOpts{ParentActionID: actionID, Transport: TransportForward, Method: r.Method, Target: targetURL, RequestID: requestID, Agent: agent}, selectedReceiptShard)),
-				OnObservedCoreResponse: func(observed scanner.ObservedCoreMatch) {
-					recordObservedCoreResponseMatches(p.metrics, p.logger, actx, []scanner.ObservedCoreMatch{observed}, TransportForward)
-				},
-				OnFinding: func(err error) {
-					// Track BOTH responseFindingKinds (for taint context)
-					// AND hasFinding (for adaptive-decay protection). The
-					// success branch below decays the adaptive score when
-					// hasFinding is false; warn-mode generic SSE findings
-					// are forwarded inline by GenericSSEScanOptions and
-					// the dispatcher returns nil, so without setting
-					// hasFinding here a flood of warn-only findings would
-					// dilute the session escalation signal.
-					responseFindingKinds = session.MergeFindingKinds(responseFindingKinds, observedSSEFindingKinds(err))
-					observeResponseFindings(responseFindingKinds)
-					hasFinding = true
-					p.logger.LogAnomaly(actx, LayerSSEStream, err.Error(), 0)
-				},
-				OnDroppedDLP: func(match scanner.TextDLPMatch, reason string) {
-					if p.logger != nil {
-						p.logger.LogDLPDropped(actx, match.PatternName, match.Severity, "mcp_sse", reason)
-					}
-					p.metrics.RecordDLPDroppedMatch(match.PatternName, "mcp_sse", reason)
-				},
-			},
-		}
-		sseLayer := SSEStreamLayer(sseOpts)
-		sseAction := cfg.ResponseScanning.SSEStreaming.Action
-		if isA2A {
-			sseAction = cfg.A2AScanning.Action
-			if cfg.ResponseScanning.Enabled {
-				sseAction = config.StricterAction(cfg.ResponseScanning.Action, sseAction)
-			}
-			if cfg.ResponseScanning.SSEStreaming.Enabled {
-				sseAction = config.StricterAction(cfg.ResponseScanning.SSEStreaming.Action, sseAction)
-			}
-		}
-
-		// Fail-closed: compressed SSE streams cannot be scanned.
-		if IsSSECompressed(resp.Header) {
-			msg := "compressed " + sseLayer + " response cannot be scanned"
-			p.logger.LogBlocked(actx, sseLayer, msg)
-			p.metrics.RecordBlocked(r.URL.Hostname(), sseLayer, time.Since(start), agentLabel)
-			emitForwardReceipt(withForwardRedaction(receipt.EmitOpts{
-				ActionID:            actionID,
-				Verdict:             config.ActionBlock,
-				Layer:               sseLayer,
-				Pattern:             msg,
-				Transport:           "forward",
-				Method:              r.Method,
-				Target:              targetURL,
-				RequestID:           requestID,
-				Agent:               agent,
-				SessionTaintLevel:   forwardTaint.Risk.Level.String(),
-				SessionContaminated: forwardTaint.Risk.Contaminated,
-				RecentTaintSources:  forwardTaint.Risk.Sources,
-				SessionTaskID:       forwardTaint.Task.CurrentTaskID,
-				SessionTaskLabel:    forwardTaint.Task.CurrentTaskLabel,
-				AuthorityKind:       forwardTaint.Authority.String(),
-				TaintDecision:       forwardTaint.Result.Decision.String(),
-				TaintDecisionReason: forwardTaint.Result.Reason,
-				TaskOverrideApplied: forwardTaint.TaskOverrideApplied,
-			}))
-			writeBlockedError(w,
-				blockInfoFor(blockreason.CompressedResponse, sseLayer).WithRequestID(requestID),
-				"blocked: "+msg, http.StatusForbidden)
-			outcomeStatus = strconv.Itoa(http.StatusForbidden)
-			outcomeReason = "compressed_sse"
-			return
-		}
-		observeResponseFindings(nil)
-		copyResponseHeaders(w.Header(), resp.Header)
-		w.WriteHeader(resp.StatusCode)
-		flusher, _ := w.(http.Flusher)
-		if err := DispatchSSEScan(r.Context(), resp.Body, httpstream.Writer{Writer: w}, flusher, sc, sseOpts); err != nil {
-			responseFindingKinds = session.MergeFindingKinds(responseFindingKinds, sseTaintFindingKinds(err))
-			observeResponseFindings(responseFindingKinds)
-			if errors.Is(err, mcp.ErrReceiptRequired) {
-				p.recordRequiredReceiptBlock(err, TransportForward)
-				outcomeStatus = strconv.Itoa(resp.StatusCode)
-				outcomeReason = receiptEmissionFailedLayer
-				_ = httpstream.Abort(r.Context(), err)
-				return
-			}
-			if isNativeCapacityStop(err) {
-				outcomeStatus = strconv.Itoa(resp.StatusCode)
-				outcomeReason = nativeCapacityStopReason
-				if !p.legacyReceiptsRequired(cfg) {
-					emitForwardReceipt(nativeStreamCloseReceipt(forwardAllowReceipt))
-				}
-				_ = httpstream.Abort(r.Context(), err)
-				return
-			}
-			// Findings and incomplete scans keep their evidence below, even
-			// when the client also went away.
-			if !IsSSEStreamFinding(err) && !IsSSEStreamScanError(err) {
-				outcomeStatus = strconv.Itoa(resp.StatusCode)
-				outcomeReason = sseStreamReason(recordStreamError(r.Context(), p.logger, actx, err))
-				emitForwardAllowReceipt()
-				_ = httpstream.Abort(r.Context(), err)
-				return
-			}
-			if IsSSEStreamFinding(err) {
-				// Same adaptive-decay protection as the OnFinding path
-				// above. A2A warn-mode findings reach this branch (the
-				// A2A scanner returns ErrA2AStreamFinding on detection),
-				// and without hasFinding the success-path decay would
-				// otherwise treat a real finding as a clean response.
-				hasFinding = true
-			}
-			// Distinguish scanning findings from internal/IO errors. In warn
-			// mode, A2A findings are logged without an additional receipt.
-			// Generic SSE warn-mode findings are handled inline by
-			// GenericSSEScanOptions.OnFinding and return nil.
-			if IsSSEStreamScanError(err) {
-				reason := "response scan failed: " + err.Error()
-				p.logger.LogError(actx, fmt.Errorf("%s", reason))
-				p.metrics.RecordBlocked(r.URL.Hostname(), "response_scan_error", time.Since(start), agentLabel)
-				emitForwardReceipt(withForwardRedaction(receipt.EmitOpts{
-					ActionID:            actionID,
-					Verdict:             config.ActionBlock,
-					Layer:               "response_scan_error",
-					Pattern:             reason,
-					Transport:           "forward",
-					Method:              r.Method,
-					Target:              targetURL,
-					RequestID:           requestID,
-					Agent:               agent,
-					SessionTaintLevel:   forwardTaint.Risk.Level.String(),
-					SessionContaminated: forwardTaint.Risk.Contaminated,
-					RecentTaintSources:  forwardTaint.Risk.Sources,
-					SessionTaskID:       forwardTaint.Task.CurrentTaskID,
-					SessionTaskLabel:    forwardTaint.Task.CurrentTaskLabel,
-					AuthorityKind:       forwardTaint.Authority.String(),
-					TaintDecision:       forwardTaint.Result.Decision.String(),
-					TaintDecisionReason: forwardTaint.Result.Reason,
-					TaskOverrideApplied: forwardTaint.TaskOverrideApplied,
-				}))
-				// Streaming headers are already committed. Preserve the
-				// client-visible upstream status and record the incomplete scan
-				// in the outcome reason.
-				outcomeStatus = strconv.Itoa(resp.StatusCode)
-				outcomeReason = "response_scan_error"
-			} else if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-				p.logger.LogError(actx, err)
-				outcomeStatus = strconv.Itoa(resp.StatusCode)
-				outcomeReason = "sse_stream_cancelled"
-			} else if IsSSEStreamFinding(err) && sseAction == config.ActionWarn {
-				p.logger.LogAnomaly(actx, sseLayer, err.Error(), 0)
-				outcomeStatus = strconv.Itoa(resp.StatusCode)
-				outcomeReason = sseLayer
-			} else {
-				p.logger.LogBlocked(actx, sseLayer, err.Error())
-				p.metrics.RecordBlocked(r.URL.Hostname(), sseLayer, time.Since(start), agentLabel)
-				emitForwardReceipt(withForwardRedaction(receipt.EmitOpts{
-					ActionID:            actionID,
-					Verdict:             config.ActionBlock,
-					Layer:               sseLayer,
-					Pattern:             err.Error(),
-					Transport:           "forward",
-					Method:              r.Method,
-					Target:              targetURL,
-					RequestID:           requestID,
-					Agent:               agent,
-					SessionTaintLevel:   forwardTaint.Risk.Level.String(),
-					SessionContaminated: forwardTaint.Risk.Contaminated,
-					RecentTaintSources:  forwardTaint.Risk.Sources,
-					SessionTaskID:       forwardTaint.Task.CurrentTaskID,
-					SessionTaskLabel:    forwardTaint.Task.CurrentTaskLabel,
-					AuthorityKind:       forwardTaint.Authority.String(),
-					TaintDecision:       forwardTaint.Result.Decision.String(),
-					TaintDecisionReason: forwardTaint.Result.Reason,
-					TaskOverrideApplied: forwardTaint.TaskOverrideApplied,
-				}))
-				outcomeStatus = strconv.Itoa(resp.StatusCode)
-				outcomeReason = sseLayer
-			}
-		} else {
-			duration := time.Since(start)
-			p.metrics.RecordAllowed(duration, agentLabel)
-			emitForwardAllowReceipt()
-			p.logger.LogForwardHTTP(actx, resp.StatusCode, 0, duration)
-			outcomeStatus = strconv.Itoa(resp.StatusCode)
-			outcomeBytes = 0
-			outcomeReason = "complete"
-			sseDelivered = true
-			if forwardRec != nil && cfg.AdaptiveEnforcement.Enabled && !hasFinding && !fwdAuthenticatedArtifact && !result.IsStructuralExemption() && !redirectExempt.Load() && !policyObserved.Load() {
-				forwardScope := adaptiveScopeForHost(fwdRespHost)
-				recordCleanForAdaptiveScope(forwardRec, forwardScope, &cfg.AdaptiveEnforcement, !fwdRespExempt && !fwdAuthenticatedArtifact, adaptiveRecoveryContext{
-					sessionKey: sessionKeyFor(cfg, agent, clientIP, id.Auth),
-					scope:      forwardScope,
-					reason:     adaptiveRecoveryClean,
-					clientIP:   clientIP,
-					requestID:  requestID,
-					logger:     p.logger,
-					metrics:    p.metrics,
-				})
-			}
-		}
+		delivery.deliverSSE()
 		return
 	}
 
@@ -3481,58 +3282,7 @@ func (p *Proxy) handleForwardHTTP(w http.ResponseWriter, r *http.Request) {
 	// Declared SVG stays on the buffered Shield path even for a trusted host:
 	// it is active content, and the SVG floor never admits unvalidated bytes.
 	if fwdRespExempt && cfg.ResponseScanning.Enabled && !responseHeadersDeclareSVG(resp.Header) {
-		p.logger.LogResponseScanExemptFullTrust(actx, fwdRespHost)
-		p.metrics.RecordResponseScanExempt(ExemptReasonDomain, TransportForward)
-		copyResponseHeaders(w.Header(), resp.Header)
-		w.WriteHeader(resp.StatusCode)
-		written, copyErr := httpstream.Copy(w, resp.Body)
-		outcomeStatus = strconv.Itoa(resp.StatusCode)
-		outcomeBytes = written
-		recordResponseScanExemptOverCapUnscanned(p.metrics, p.logger, actx, fwdRespHost, TransportForward, written, configMaxBytes)
-		if copyErr != nil {
-			outcomeReason = finishDownloadError(copyErr)
-			sc.RecordRequest(strings.ToLower(r.URL.Hostname()), int(written))
-			_ = resolved.Budget.RecordBytes(written)
-			emitForwardAllowReceipt()
-			_ = httpstream.Abort(r.Context(), copyErr)
-			return
-		}
-		// Account streamed bytes against both budgets so a trusted download
-		// still decrements the per-domain data budget and the per-agent byte
-		// budget. No scan-size cap is applied (the host is trusted to carry
-		// large files), but cumulative budget enforcement still blocks future
-		// requests once the budget is exhausted.
-		sc.RecordRequest(strings.ToLower(r.URL.Hostname()), int(written))
-		_ = resolved.Budget.RecordBytes(written)
-		duration := time.Since(start)
-		p.metrics.RecordAllowed(duration, agentLabel)
-		// Record the allow verdict on the capture surface so exempt downloads
-		// stay visible to policy replay. No scan ran, so findings are empty.
-		p.captureObs.ObserveResponseVerdict(r.Context(), &capture.ResponseVerdictRecord{
-			Subsurface:        "response_forward",
-			Transport:         "forward",
-			SessionID:         captureSessionKey(agent, clientIP),
-			SessionIDOriginal: captureSessionKeyOriginal(agent, clientIP),
-			RequestID:         requestID,
-			ConfigHash:        cfg.CanonicalPolicyHash(),
-			Agent:             agent,
-			Profile:           id.Profile,
-			ActionClass:       captureHTTPActionClass(r.Method),
-			Request:           capture.CaptureRequest{Method: r.Method, URL: targetURL},
-			TransformKind:     capture.TransformRaw,
-			EffectiveAction:   config.ActionAllow,
-			Outcome:           captureOutcome(config.ActionAllow, true),
-		})
-		if !p.legacyReceiptsRequired(cfg) {
-			emitForwardReceipt(forwardAllowReceipt)
-		}
-		p.logger.LogForwardHTTP(actx, resp.StatusCode, int(written), duration)
-		outcomeStatus = strconv.Itoa(resp.StatusCode)
-		outcomeBytes = written
-		outcomeReason = streamCloseReason(copyErr, written, configMaxBytes, "complete")
-		if forwardRec != nil && cfg.AdaptiveEnforcement.Enabled && !hasFinding && !fwdAuthenticatedArtifact && !policyObserved.Load() {
-			recordCleanForAdaptiveScope(forwardRec, adaptiveScopeForHost(fwdRespHost), &cfg.AdaptiveEnforcement, false, adaptiveRecoveryContext{})
-		}
+		delivery.deliverExempt()
 		return
 	}
 
@@ -4260,44 +4010,7 @@ func (p *Proxy) handleForwardHTTP(w http.ResponseWriter, r *http.Request) {
 	// truncated and reported via the budget_truncated anomaly below. (Whether
 	// max_response_mb should remain a silent streaming cap on this no-scan path
 	// is a separate backward-compat decision, intentionally left unchanged.)
-	copyResponseHeaders(w.Header(), resp.Header)
-	w.WriteHeader(resp.StatusCode)
-	written, copyErr := httpstream.Copy(w, io.LimitReader(resp.Body, maxBytes))
-
-	// Record data budget for the target domain
-	sc.RecordRequest(strings.ToLower(r.URL.Hostname()), int(written))
-
-	// Record bytes for per-agent budget tracking.
-	_ = resolved.Budget.RecordBytes(written)
-	outcomeStatus = strconv.Itoa(resp.StatusCode)
-	outcomeBytes = written
-	if copyErr != nil {
-		outcomeReason = finishDownloadError(copyErr)
-		emitForwardAllowReceipt()
-		_ = httpstream.Abort(r.Context(), copyErr)
-		return
-	}
-
-	// Detect truncated response due to budget exhaustion.
-	if budgetRemaining >= 0 && written >= budgetRemaining {
-		reason := fmt.Sprintf("response truncated at byte budget: %d bytes written", written)
-		p.logger.LogAnomaly(actx, "budget_truncated", reason, 0)
-		responseBudgetTruncated = true
-	}
-
-	duration := time.Since(start)
-	p.metrics.RecordAllowed(duration, agentLabel)
-	emitForwardAllowReceipt()
-	p.logger.LogForwardHTTP(actx, resp.StatusCode, int(written), duration)
-	outcomeStatus = strconv.Itoa(resp.StatusCode)
-	outcomeBytes = written
-	outcomeReason = "complete"
-	if responseBudgetTruncated {
-		outcomeReason = "budget_truncated"
-	}
-	if forwardRec != nil && cfg.AdaptiveEnforcement.Enabled && !hasFinding && !fwdAuthenticatedArtifact && !policyObserved.Load() {
-		recordCleanForAdaptiveScope(forwardRec, adaptiveScopeForHost(fwdRespHost), &cfg.AdaptiveEnforcement, false, adaptiveRecoveryContext{})
-	}
+	delivery.deliverStream()
 }
 
 func a2aBodyBlockReason(result mcp.A2AScanResult) blockreason.Reason {
