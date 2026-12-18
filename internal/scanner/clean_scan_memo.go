@@ -10,15 +10,17 @@ import (
 	"encoding/binary"
 	"hash"
 	"sync"
+	"time"
 )
 
-// Each memo admits at most eight requesters for the Scanner's lifetime.
-// Two generations per requester retain up to 32,768 fields in total.
-// Once full, unseen requesters always scan in full. Only a requester's
-// own writes and promotions can age its fields out.
+// Two generations for each of eight requesters retain up to 32,768 fields
+// per memo. Only a requester's own activity and idle time age its fields.
 const (
 	cleanScanScopes     = 8
 	cleanScanGeneration = 1 << 11
+	// Twenty minutes allows a conversation to pause while freeing slots
+	// left by short-lived clients without waiting for a Scanner reload.
+	cleanScanIdle = 20 * time.Minute
 )
 
 const (
@@ -68,10 +70,12 @@ type cleanScanMemo[V any] struct {
 	salt [sha256.Size]byte
 
 	mu     sync.Mutex
+	now    func() time.Time
 	scopes map[cleanScanDigest]*cleanScanStore[V]
 }
 
 type cleanScanStore[V any] struct {
+	lastUsed time.Time
 	current  map[cleanScanDigest]V
 	previous map[cleanScanDigest]V
 }
@@ -117,10 +121,34 @@ func writeCleanScanText(digest hash.Hash, text string) {
 	}
 }
 
+func (s *cleanScanStore[V]) expired(now time.Time) bool {
+	return now.Sub(s.lastUsed) > cleanScanIdle
+}
+
+func (m *cleanScanMemo[V]) nowLocked() time.Time {
+	if m.now != nil {
+		return m.now()
+	}
+	return time.Now()
+}
+
+// Expire on the requester's own access even if nobody else needs a slot.
+func (m *cleanScanMemo[V]) touchLocked(scope cleanScanDigest, now time.Time) *cleanScanStore[V] {
+	store := m.scopes[scope]
+	if store != nil {
+		if store.expired(now) {
+			delete(m.scopes, scope)
+			return nil
+		}
+		store.lastUsed = now
+	}
+	return store
+}
+
 func (m *cleanScanMemo[V]) lookup(key cleanScanKey) (V, bool) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	store := m.scopes[key.scope]
+	store := m.touchLocked(key.scope, m.nowLocked())
 	if store == nil {
 		var zero V
 		return zero, false
@@ -140,15 +168,23 @@ func (m *cleanScanMemo[V]) lookup(key cleanScanKey) (V, bool) {
 func (m *cleanScanMemo[V]) remember(key cleanScanKey, value V) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	store := m.scopes[key.scope]
+	now := m.nowLocked()
+	store := m.touchLocked(key.scope, now)
 	if store == nil {
+		if len(m.scopes) >= cleanScanScopes {
+			for scope, candidate := range m.scopes {
+				if candidate.expired(now) {
+					delete(m.scopes, scope)
+				}
+			}
+		}
 		if len(m.scopes) >= cleanScanScopes {
 			return
 		}
 		if m.scopes == nil {
 			m.scopes = make(map[cleanScanDigest]*cleanScanStore[V])
 		}
-		store = &cleanScanStore[V]{}
+		store = &cleanScanStore[V]{lastUsed: now}
 		m.scopes[key.scope] = store
 	}
 	if _, ok := store.current[key.field]; ok {

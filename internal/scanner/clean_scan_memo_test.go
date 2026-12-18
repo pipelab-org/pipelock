@@ -16,6 +16,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/luckyPipewrench/pipelock/internal/config"
 )
@@ -555,5 +556,108 @@ func TestScanRequestField_FullScopeTable(t *testing.T) {
 	}
 	if n := s.CleanRequestFields(); n != 2*cleanScanScopes {
 		t.Fatalf("stored %d fields, want %d", n, 2*cleanScanScopes)
+	}
+}
+
+func TestCleanScanMemo_ReclaimsIdleScopes(t *testing.T) {
+	now := time.Time{}
+	m := cleanScanMemo[int]{now: func() time.Time { return now }}
+	var keys [cleanScanScopes]cleanScanKey
+	for i := range keys {
+		keys[i] = m.key(cleanScanFieldDLP, fmt.Sprint(i), cleanMemoProse)
+		m.remember(keys[i], i)
+	}
+	now = now.Add(cleanScanIdle)
+	// A miss and a duplicate write both count as activity at the boundary.
+	m.lookup(m.key(cleanScanFieldDLP, "0", "another field"))
+	m.remember(keys[1], 1)
+	now = now.Add(time.Nanosecond)
+	ninth := m.key(cleanScanFieldDLP, "new", cleanMemoProse)
+	m.remember(ninth, 9)
+	if got, ok := m.lookup(ninth); !ok || got != 9 {
+		t.Fatal("ninth requester did not get reuse after idle expiry")
+	}
+	if len(m.scopes) != 3 {
+		t.Fatalf("retained %d scopes, want two active and one new", len(m.scopes))
+	}
+	for i, key := range keys {
+		got, ok := m.lookup(key)
+		if ok != (i < 2) || (ok && got != i) {
+			t.Fatalf("scope %d after reclamation: got (%d, %t)", i, got, ok)
+		}
+	}
+	m.remember(keys[2], 42)
+	if got, ok := m.lookup(keys[2]); !ok || got != 42 {
+		t.Fatal("returning requester did not start fresh")
+	}
+}
+
+func TestCleanScanMemo_ActiveScopesStayAdmitted(t *testing.T) {
+	now := time.Time{}
+	m := cleanScanMemo[int]{now: func() time.Time { return now }}
+	var keys [cleanScanScopes]cleanScanKey
+	for i := range keys {
+		keys[i] = m.key(cleanScanFieldDLP, fmt.Sprint(i), cleanMemoProse)
+		m.remember(keys[i], i)
+	}
+	for round := range 256 {
+		now = now.Add(cleanScanIdle)
+		newcomer := m.key(cleanScanFieldDLP, fmt.Sprint(cleanScanScopes+round), cleanMemoProse)
+		m.remember(newcomer, round)
+		if _, ok := m.lookup(newcomer); ok {
+			t.Fatalf("newcomer admitted to active table in round %d", round)
+		}
+		for i, key := range keys {
+			if got, ok := m.lookup(key); !ok || got != i {
+				t.Fatalf("active scope %d lost in round %d", i, round)
+			}
+		}
+	}
+}
+
+func TestScanRequestField_IdleRescan(t *testing.T) {
+	s := cleanMemoScanner(t, nil)
+	fresh := cleanMemoScanner(t, nil)
+	now := time.Time{}
+	s.cleanFieldDLP.now = func() time.Time { return now }
+	s.cleanFieldInjection.now = s.cleanFieldDLP.now
+	ctx := cleanMemoContext()
+	wantDLP := fresh.ScanTextForDLPWithCardView(ctx, cleanMemoProse, cleanMemoProse)
+	wantInjection := fresh.ScanResponseOutbound(ctx, cleanMemoProse)
+	scan := func() [2]int {
+		t.Helper()
+		c := &cleanMemoChecks{Context: ctx}
+		if got := s.ScanRequestFieldForDLP(c, cleanMemoProse, cleanMemoProse); !reflect.DeepEqual(got, wantDLP) {
+			t.Fatalf("DLP = %+v, want %+v", got, wantDLP)
+		}
+		dlp := c.checks
+		c.checks = 0
+		if got := s.ScanRequestFieldForInjection(c, cleanMemoProse); !reflect.DeepEqual(got, wantInjection) {
+			t.Fatalf("injection = %+v, want %+v", got, wantInjection)
+		}
+		return [2]int{dlp, c.checks}
+	}
+	full, hit := scan(), scan()
+	if full[0] <= hit[0] || full[1] <= hit[1] {
+		t.Fatalf("expected reuse before expiry: full %v, hit %v", full, hit)
+	}
+	now = now.Add(cleanScanIdle + time.Nanosecond)
+	if got := scan(); got != full {
+		t.Fatalf("idle return checks %v, want full scan %v", got, full)
+	}
+	if got := scan(); got != hit {
+		t.Fatalf("after rescan checks %v, want hit %v", got, hit)
+	}
+}
+
+func TestCleanScanMemo_IdleStoreStartsFresh(t *testing.T) {
+	now := time.Time{}
+	m := cleanScanMemo[int]{now: func() time.Time { return now }}
+	key := m.key(cleanScanFieldDLP, cleanMemoAgent, cleanMemoProse)
+	m.remember(key, 1)
+	now = now.Add(cleanScanIdle + time.Nanosecond)
+	m.remember(key, 2)
+	if got, ok := m.lookup(key); !ok || got != 2 {
+		t.Fatal("store reused an expired generation")
 	}
 }
