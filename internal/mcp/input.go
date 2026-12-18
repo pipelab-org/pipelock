@@ -1498,12 +1498,17 @@ func ForwardScannedInput(
 			if opts.receiptEffects.enabled {
 				effectiveAction = config.ActionBlock
 				denialAudit = mcpInputGateBlockAudit(scanner.AuditMCPRedirect, mcpV3RedirectRefusal, audit.BlockClassProtective)
-				refusalErr := opts.refuseV3Reply(opts.warnContext(), receipt.EmitOpts{ActionID: receipt.NewActionID(), Method: method, Transport: opts.Transport, Target: "mcp://response", RequestID: canonicalID(verdict.ID)})
-				sendInputDenial(opts, denialAudit, BlockedRequest{
+				refusalID := receipt.NewActionID()
+				refusalErr := opts.refuseV3Reply(opts.warnContext(), receipt.EmitOpts{ActionID: refusalID, Method: method, Transport: opts.Transport, Target: "mcp://response", RequestID: canonicalID(verdict.ID)})
+				br := BlockedRequest{
 					ID: verdict.ID, IsNotification: isNotification,
 					LogMessage: mcpV3RedirectRefusal, ErrorCode: -32002, ErrorMessage: mcpV3RedirectRefusal,
 					v3RefusalSigned: refusalErr == nil, v3RefusalErr: refusalErr,
-				}, blockedCh)
+				}
+				if refusalErr == nil {
+					br.v3RefusalID = refusalID
+				}
+				sendInputDenial(opts, denialAudit, br, blockedCh)
 				break
 			}
 			if !checkTaskRelease(true) {
