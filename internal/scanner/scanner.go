@@ -3237,7 +3237,7 @@ func hasInteriorEqForBase64(s string) bool {
 }
 
 func decodeEncodingsByClassProbedWithArena(out []decodedResult, s string, minPrefix int, classes decoderClass, probe *knownPrefixProbe, arenaWin *arenaWindowBinding) []decodedResult {
-	useArena := arenaWin != nil && arenaWin.arena != nil && !arenaWin.arena.failed && arenaWin.text == s
+	useArena := arenaWin != nil && arenaWin.live() && !arenaWin.arena.failed && arenaWin.text == s
 	skipStrippedBase64 := !useArena && minPrefix == 0 && probe == nil && len(s) >= 64 && hasInteriorEqForBase64(s)
 	var preparedBuf preparedTokens
 	var prepared *preparedTokens
@@ -4325,7 +4325,7 @@ func decodeEncodingsOnceProbed(out []decodedResult, s string, includeURL bool, m
 }
 
 func decodeEncodingsOnceProbedWithArena(out []decodedResult, s string, includeURL bool, minPrefix int, withHTML bool, probe *knownPrefixProbe, arenaWin *arenaWindowBinding) ([]decodedResult, bool) {
-	useArena := arenaWin != nil && arenaWin.arena != nil && !arenaWin.arena.failed && arenaWin.text == s
+	useArena := arenaWin != nil && arenaWin.live() && !arenaWin.arena.failed && arenaWin.text == s
 	out = decodeEncodingsByClassProbedWithArena(out, s, minPrefix, decoderClasses(s), probe, arenaWin)
 	complete := true
 	if withHTML && (!useArena || arenaWin.arena.HasAmp(arenaWin.rawL, arenaWin.rawR)) && strings.IndexByte(s, '&') >= 0 {

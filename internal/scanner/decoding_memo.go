@@ -1241,7 +1241,7 @@ func (s *sharedDecodes) syncMatchingArenaHeld(sc *Scanner, slotPrefix string, ma
 	}
 	for i := len(s.arenaWindows) - 1; i >= 0; i-- {
 		w := s.arenaWindows[i]
-		if w.arena != nil && w.arena.plan == sc.reassemblyPlan && len(w.text) == len(text) && w.text == text {
+		if w.live() && w.arena.plan == sc.reassemblyPlan && len(w.text) == len(text) && w.text == text {
 			return
 		}
 	}

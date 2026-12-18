@@ -166,7 +166,7 @@ func decodeKnownPrefixDeltaOnceIntoWithArena(out []decodedResult, text string, b
 	if step.recovery == 0 && !step.extraHex {
 		return append(out, base...)
 	}
-	useArena := arenaWin != nil && arenaWin.arena != nil && !arenaWin.arena.failed && arenaWin.text == text
+	useArena := arenaWin != nil && arenaWin.live() && !arenaWin.arena.failed && arenaWin.text == text
 	for len(base) > 0 && decodedBinaryClass(base[0].encoding) == 0 &&
 		base[0].encoding != encodingJSONUnicode && base[0].encoding != encodingURL {
 		out = append(out, base[0])
