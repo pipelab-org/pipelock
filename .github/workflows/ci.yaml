@@ -1782,6 +1782,11 @@ jobs:
         with:
           go-version: '1.26'
 
+      # go mod verify checks downloaded modules against go.sum, but not stale or
+      # missing go.sum lines. Those used to surface only at release freeze.
+      - name: go.sum is tidy
+        run: bash scripts/ci-retry.sh make tidy-check
+
       - name: golangci-lint (OSS)
         uses: golangci/golangci-lint-action@ba0d7d2ec06a0ea1cb5fa41b2e4a3ab91d21278a # v9
         with:
