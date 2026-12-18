@@ -1287,9 +1287,9 @@ func (s *Scanner) scanTextForDLPDetectorsInner(ctx context.Context, text string,
 	// prepended to results; main scanner also runs to capture additional
 	// findings (env leaks, seed phrases, non-core patterns).
 	var coreMatches []TextDLPMatch
-	var cleanedRun decodedRun
+	var bodyRuns bodyDecodeRuns
 	if opts.patterns != textDLPCardPatterns {
-		coreMatches = s.scanCoreDLPWithPositions(text, cleaned, decodes, positions, &cleanedRun)
+		coreMatches = s.scanCoreDLPWithPositions(text, cleaned, decodes, positions, &bodyRuns)
 	}
 
 	var userinfoMatches []TextDLPMatch
@@ -1596,11 +1596,11 @@ func (s *Scanner) scanTextForDLPDetectorsInner(ctx context.Context, text string,
 	wholeCleanedClean := false
 	if !decodes.stopRequested() {
 		before := len(matches)
-		matches = append(matches, s.decodeAndMatchWithDecodes(cleaned, decodes, opts.patterns, cleanedRun)...)
+		matches = append(matches, s.decodeAndMatchWithDecodes(cleaned, decodes, opts.patterns, bodyRuns.cleaned)...)
 		wholeCleanedClean = len(matches) == before && !decodes.stopRequested()
 	}
-	if !decodes.stopRequested() && (normalize.ContainsTags(text) || (hasTextEncoding(text) && text != cleaned)) {
-		matches = append(matches, s.decodeAndMatchWithDecodes(text, decodes, opts.patterns, decodedRun{})...)
+	if !decodes.stopRequested() && (normalize.ContainsTags(text) || (text != cleaned && hasTextEncoding(text))) {
+		matches = append(matches, s.decodeAndMatchWithDecodes(text, decodes, opts.patterns, bodyRuns.raw)...)
 	}
 
 	// Segment-level encoding detection: split text on URL/path delimiters and
@@ -1792,7 +1792,7 @@ func (s *Scanner) matchDLPPatternsLoweredWithDecodes(text, encoding, proseSource
 		// admission and validator instead of screening unrelated prefixes.
 		candidates = s.dlpCardPatternIndices
 	} else {
-		candidates = s.dlpPreFilter.patternsToCheckWith(text, lowered)
+		candidates = s.dlpPreFilter.patternsToCheckWith(text, lowered, decodes)
 	}
 	for _, idx := range candidates {
 		if decodes.stopRequested() {
@@ -2366,7 +2366,7 @@ func (s *Scanner) checkSecretLeaks(cleaned, text string, decodes *decodingMemo) 
 		}
 	}
 	check(cleaned)
-	if !decodes.stopRequested() && (normalize.ContainsTags(text) || (hasTextEncoding(text) && text != cleaned)) {
+	if !decodes.stopRequested() && (normalize.ContainsTags(text) || (text != cleaned && hasTextEncoding(text))) {
 		check(text)
 	}
 	return matches

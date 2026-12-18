@@ -170,12 +170,28 @@ func (v *asciiFoldedInput) get(source string) string {
 // matchPositionedSpanInPreparedView changes only the regexp's input and instructions.
 // Admission, validators, source context and returned spans use original bytes.
 func (p *compiledPattern) matchPositionedSpanInPreparedView(text, source string, input *asciiFoldedInput, memo *decodingMemo, positions *matchingView) (int, int, bool) {
-	if p.asciiFoldedRE == nil || p.asciiFoldedSource != p.re || p.withoutLeftBoundary != nil || p.keywords != nil || p.wifOverlapRetry {
+	folded := p.asciiFoldedRE != nil && p.asciiFoldedSource == p.re
+	card := p.genericCard || p.cardPrefixRetry
+	if (!folded && card) || p.withoutLeftBoundary != nil || p.keywords != nil || p.wifOverlapRetry {
 		return p.matchPositionedSpanWithDecodes(text, source, memo, positions)
 	}
 	if !p.admitsView(text) {
 		return 0, 0, false
 	}
-	locations := p.regexpWindows.findAllWithPositions(p.re, p.asciiFoldedRE, text, input.get(text), positions)
+	var misses *dlpRegexpMisses
+	if !card && positions == nil {
+		misses = memo.regexpMissesFor(p, text)
+		if misses != nil && misses.negative[p.re] && misses.excludes(p.regexpWindows, text) {
+			return 0, 0, false
+		}
+	}
+	matcher, view, screen := p.re, text, p.screen
+	if folded {
+		matcher, view, screen = p.asciiFoldedRE, input.get(text), p.foldedScreen
+	}
+	locations := p.regexpWindows.screened(screen, p.re, matcher, text, view, positions)
+	if misses != nil && len(locations) == 0 && len(misses.negative) < matchingMaxWindows && misses.parent == text {
+		misses.negative[p.re] = true
+	}
 	return p.firstAcceptedLocations(text, locations, nil)
 }

@@ -329,7 +329,10 @@ func cachedAssembledOrigin(text string, position assembledPosition, n int, cache
 		cache.origins = make(map[assembledOriginKey]assembledOriginEntry)
 	}
 	prev, ok := cache.origins[key]
-	if ok && prev.text == text && target >= prev.symbol && target <= position.symbols && prev.raw <= position.end {
+	// Sparse cues can be far apart. Walk from the previous origin only
+	// when it is closer in symbols than the current end. Otherwise use
+	// the exact backwards walk below, including its dense-input shortcut.
+	if ok && prev.text == text && target >= prev.symbol && target-prev.symbol < position.symbols-target && prev.raw <= position.end {
 		raw := prev.raw
 		remaining := target - prev.symbol
 		for remaining > 0 && raw < position.end {

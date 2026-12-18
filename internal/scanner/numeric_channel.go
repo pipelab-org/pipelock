@@ -4,6 +4,7 @@
 package scanner
 
 import (
+	"iter"
 	"math"
 	"strconv"
 	"strings"
@@ -179,10 +180,8 @@ func decodeCharacterCodes(numeric string, separator func(rune) bool, parse func(
 		runLen = 0
 		runRanges = runRanges[:0]
 	}
-	offset := 0
-	for field := range strings.FieldsFuncSeq(numeric, separator) {
-		start := offset + strings.Index(numeric[offset:], field)
-		offset = start + len(field)
+	for start, offset := range characterFields(numeric, separator) {
+		field := numeric[start:offset]
 		if !hasMinimumASCIIDigits(field, 1) {
 			flush()
 			continue
@@ -277,4 +276,50 @@ func validDecimalCharacterCode(code int64) (rune, bool) {
 		return 0, false
 	}
 	return rune(code), true
+}
+
+// A nil separator selects the text encoding grammar. The known-value
+// channel has different boundaries and keeps its original field iterator.
+func characterFields(s string, separator func(rune) bool) iter.Seq2[int, int] {
+	return func(yield func(int, int) bool) {
+		if separator != nil {
+			offset := 0
+			for field := range strings.FieldsFuncSeq(s, separator) {
+				start := offset + strings.Index(s[offset:], field)
+				offset = start + len(field)
+				if !yield(start, offset) {
+					return
+				}
+			}
+			return
+		}
+		for i := nextCharacterCodeField(s, 0); i < len(s); {
+			start := i
+			for i < len(s) {
+				r, n := utf8.DecodeRuneInString(s[i:])
+				if characterCodeSeparatorFast(r) {
+					break
+				}
+				i += n
+			}
+			if !yield(start, i) {
+				return
+			}
+			for i < len(s) {
+				r, n := utf8.DecodeRuneInString(s[i:])
+				if !characterCodeSeparatorFast(r) {
+					break
+				}
+				i += n
+			}
+			// A nonnumeric field breaks a run. Emit one empty field to flush
+			// it before seeking the next eligible field at a true rune boundary.
+			if i < len(s) && !characterCodeFirst[s[i]] {
+				if !yield(i, i) {
+					return
+				}
+				i = nextCharacterCodeField(s, i+1)
+			}
+		}
+	}
 }

@@ -288,3 +288,32 @@ func TestKnownPrefixCredentialPathsStillBlock(t *testing.T) {
 		t.Fatal("canceled scan of the credential returned clean")
 	}
 }
+
+func TestCoreRawDecodeRunParity(t *testing.T) {
+	sc := decodeRunScanner(t)
+	for _, text := range []string{"ordinary prose", "line\n=41=42=43", "line\n=4D=41=52=4B=31=32=33=34", "line\n" + base64.StdEncoding.EncodeToString([]byte("MARK1234")) + " =41"} {
+		cleaned := normalize.ForDLP(text)
+		check := func(reuse bool) ([]TextDLPMatch, decodeRunState) {
+			memo := &decodingMemo{shared: &sharedDecodes{}, inbound: true, reassemblyInbound: true, reassemblyPlan: sc.reassemblyPlan, reassemblyDeferred: true}
+			defer memo.releaseProjection()
+			memo.shared.store.retainedBytes = maxDecodeTotalBytes
+			var runs bodyDecodeRuns
+			matches := sc.scanCoreDLPWithPositions(text, cleaned, memo, nil, &runs)
+			if text != cleaned && hasTextEncoding(text) {
+				if !runs.raw.set || runs.raw.key.text != text {
+					t.Fatal("raw run missing")
+				}
+				if !reuse {
+					runs.raw = decodedRun{}
+				}
+				matches = append(matches, sc.decodeAndMatchWithDecodes(text, memo, textDLPAllPatterns, runs.raw)...)
+			}
+			return matches, observeDecodeRunState(memo)
+		}
+		want, ws := check(false)
+		got, gs := check(true)
+		if !reflect.DeepEqual(want, got) || !reflect.DeepEqual(ws, gs) {
+			t.Fatal("raw replay changed results or accounting")
+		}
+	}
+}
