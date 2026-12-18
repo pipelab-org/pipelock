@@ -90,3 +90,52 @@ func bufferDLPWarning(ctx context.Context, hook func(context.Context, string, st
 	buffer.mu.Unlock()
 	return true
 }
+
+type injectionWarnBufferKey struct{}
+
+type bufferedInjectionWarning struct {
+	ctx   context.Context
+	hook  func(context.Context, []string)
+	names []string
+}
+
+type injectionWarnBuffer struct {
+	mu       sync.Mutex
+	warnings []bufferedInjectionWarning
+}
+
+// BufferInjectionWarnings defers prompt-injection warning hooks until replay
+// is called. Callers scanning independent views concurrently give each view
+// its own buffer, join those scans, then replay on the request goroutine in
+// deterministic view order.
+func BufferInjectionWarnings(ctx context.Context) (context.Context, func()) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	buffer := &injectionWarnBuffer{}
+	return context.WithValue(ctx, injectionWarnBufferKey{}, buffer), func() {
+		buffer.mu.Lock()
+		warnings := buffer.warnings
+		buffer.warnings = nil
+		buffer.mu.Unlock()
+		for _, warning := range warnings {
+			warning.hook(warning.ctx, warning.names)
+		}
+	}
+}
+
+func bufferInjectionWarning(ctx context.Context, hook func(context.Context, []string), names []string) bool {
+	if ctx == nil {
+		return false
+	}
+	buffer, _ := ctx.Value(injectionWarnBufferKey{}).(*injectionWarnBuffer)
+	if buffer == nil {
+		return false
+	}
+	callbackCtx := context.WithValue(ctx, injectionWarnBufferKey{}, (*injectionWarnBuffer)(nil))
+	copied := append([]string(nil), names...)
+	buffer.mu.Lock()
+	buffer.warnings = append(buffer.warnings, bufferedInjectionWarning{ctx: callbackCtx, hook: hook, names: copied})
+	buffer.mu.Unlock()
+	return true
+}

@@ -1350,6 +1350,114 @@ func scanRequestBody(ctx context.Context, req BodyScanRequest) (_ []byte, final 
 		}
 	}
 
+	// Redaction and extraction are complete, so texts and dlpExtracted are
+	// immutable from here on. Run the outbound prompt-injection phase
+	// concurrently with DLP scanning, buffering injection warning hooks so
+	// outcomes, cancellations, and callbacks replay in exact serial order.
+	sortedTexts := sortedBodyTexts(texts)
+	joined := strings.Join(sortedTexts, "\n")
+	type bodyInjectionOutcome struct {
+		perFieldMatches []scanner.ResponseMatch
+		perFieldErr     string
+		replayPerField  func()
+		inOrderMatches  []scanner.ResponseMatch
+		inOrderErr      string
+		replayInOrder   func()
+		sortedMatches   []scanner.ResponseMatch
+		sortedErr       string
+		replaySorted    func()
+		fieldMatches    []scanner.ResponseMatch
+		fieldErr        string
+		replayField     func()
+	}
+	var injOutcome bodyInjectionOutcome
+	var injPanic any
+	var injWG sync.WaitGroup
+	defer injWG.Wait()
+	injWG.Go(func() {
+		defer func() { injPanic = recover() }()
+		if ctx.Err() != nil {
+			return
+		}
+		injectionCtx := scanner.WithOutboundInjectionWork(ctx)
+		perFieldCtx, replayPerField := scanner.BufferInjectionWarnings(injectionCtx)
+		injOutcome.replayPerField = replayPerField
+		for _, text := range texts {
+			injectionResult := req.Scanner.ScanRequestFieldForInjection(perFieldCtx, text)
+			if injectionResult.Failed() {
+				injOutcome.perFieldErr = injectionResult.ScanError
+				return
+			}
+			if !injectionResult.Clean {
+				injOutcome.perFieldMatches = append(injOutcome.perFieldMatches, injectionResult.Matches...)
+			}
+		}
+
+		// Joined scan: catches instruction phrases split across multiple
+		// fields. Run in-order, sorted, and optional field-only views
+		// concurrently and reconcile in deterministic order after join.
+		joinedInOrder := strings.Join(texts, "\n")
+		inOrderCtx, replayInOrder := scanner.BufferInjectionWarnings(injectionCtx)
+		sortedCtx, replaySorted := scanner.BufferInjectionWarnings(injectionCtx)
+		injOutcome.replayInOrder = replayInOrder
+		injOutcome.replaySorted = replaySorted
+
+		var viewWG sync.WaitGroup
+		var sortedPanic, fieldPanic any
+		viewWG.Go(func() {
+			defer func() { sortedPanic = recover() }()
+			if ctx.Err() != nil {
+				return
+			}
+			res := req.Scanner.ScanResponseOutbound(sortedCtx, joined)
+			if res.Failed() {
+				injOutcome.sortedErr = res.ScanError
+				return
+			}
+			if !res.Clean {
+				injOutcome.sortedMatches = res.Matches
+			}
+		})
+		if len(dlpExtracted.HeaderTokens) > 0 || len(dlpExtracted.MultipartFields) > 0 {
+			fieldCtx, replayField := scanner.BufferInjectionWarnings(injectionCtx)
+			injOutcome.replayField = replayField
+			viewWG.Go(func() {
+				defer func() { fieldPanic = recover() }()
+				if ctx.Err() != nil {
+					return
+				}
+				joinedFields := []string{strings.Join(sortedBodyTexts(dlpExtracted.GenericTexts), "\n"), strings.Join(sortedBodyTexts(dlpExtracted.MultipartFields), "\n")}
+				if len(dlpExtracted.MultipartFields) > 0 {
+					partTexts := append(slices.Clip(dlpExtracted.MultipartFields), dlpExtracted.HeaderTokens...)
+					joinedFields = append(joinedFields, strings.Join(partTexts, "\n"), strings.Join(sortedBodyTexts(partTexts), "\n"))
+				}
+				for _, jf := range joinedFields {
+					fieldResult := req.Scanner.ScanResponseOutbound(fieldCtx, jf)
+					if fieldResult.Failed() {
+						injOutcome.fieldErr = fieldResult.ScanError
+						return
+					}
+					injOutcome.fieldMatches = mergeJoinedInjectionMatches(injOutcome.fieldMatches, fieldResult.Matches)
+				}
+			})
+		}
+		if ctx.Err() == nil {
+			res := req.Scanner.ScanResponseOutbound(inOrderCtx, joinedInOrder)
+			if res.Failed() {
+				injOutcome.inOrderErr = res.ScanError
+			} else if !res.Clean {
+				injOutcome.inOrderMatches = res.Matches
+			}
+		}
+		viewWG.Wait()
+		if sortedPanic != nil {
+			panic(sortedPanic)
+		}
+		if fieldPanic != nil {
+			panic(fieldPanic)
+		}
+	})
+
 	// Scan each extracted string individually (catches per-field encoded secrets).
 	disabledDLP := bodyDLPDisabledSet(req.DisablePatterns)
 	var matches []scanner.TextDLPMatch
@@ -1373,6 +1481,10 @@ func scanRequestBody(ctx context.Context, req BodyScanRequest) (_ []byte, final 
 			result.RedactedDLPOnly = redactReport != nil && redactReport.Applied
 			action = config.StrongestAction(action, requestBodyDLPAction(preRedactionDLP, req.Action, req.PatternActions))
 		}
+	}
+	injWG.Wait()
+	if injPanic != nil {
+		panic(injPanic)
 	}
 	if err := ctx.Err(); err != nil {
 		return stopIncompleteBodyScan(result, err.Error())
@@ -1403,22 +1515,16 @@ func scanRequestBody(ctx context.Context, req BodyScanRequest) (_ []byte, final 
 		}
 		action = config.StrongestAction(action, result.EntropyAction)
 	}
-	injectionCtx := scanner.WithOutboundInjectionWork(ctx)
-	for _, text := range texts {
-		injectionResult := req.Scanner.ScanRequestFieldForInjection(injectionCtx, text)
-		if injectionResult.Failed() {
-			return stopIncompleteBodyScan(result, injectionResult.ScanError)
-		}
-		if !injectionResult.Clean {
-			result.InjectionMatches = append(result.InjectionMatches, injectionResult.Matches...)
-		}
+	if injOutcome.replayPerField != nil {
+		injOutcome.replayPerField()
 	}
-
-	// Joined scan: catches secrets or instruction phrases split across
-	// multiple fields. Prompt-injection scanning uses source extraction order
-	// first because phrase order matters; DLP still uses a sorted join below
-	// for deterministic split-secret detection.
-	joinedInOrder := strings.Join(texts, "\n")
+	result.InjectionMatches = append(result.InjectionMatches, injOutcome.perFieldMatches...)
+	if injOutcome.perFieldErr != "" {
+		return stopIncompleteBodyScan(result, injOutcome.perFieldErr)
+	}
+	if err := ctx.Err(); err != nil {
+		return stopIncompleteBodyScan(result, err.Error())
+	}
 	var inOrderInjection, sortedInjection, fieldInjection []scanner.ResponseMatch
 	// A joined view that already finished keeps its findings when a later
 	// view stops early. Dropping them would let an unfinished scan read as
@@ -1427,41 +1533,36 @@ func scanRequestBody(ctx context.Context, req BodyScanRequest) (_ []byte, final 
 		result.InjectionMatches = mergeJoinedInjectionMatches(result.InjectionMatches, inOrderInjection, sortedInjection, fieldInjection)
 		return stopIncompleteBodyScan(result, scanErr)
 	}
-	injectionResult := req.Scanner.ScanResponseOutbound(injectionCtx, joinedInOrder)
-	if injectionResult.Failed() {
-		return stopIncompleteBodyScan(result, injectionResult.ScanError)
+	if injOutcome.replayInOrder != nil {
+		injOutcome.replayInOrder()
 	}
-	if !injectionResult.Clean {
-		inOrderInjection = injectionResult.Matches
+	if injOutcome.inOrderErr != "" {
+		return stopIncompleteBodyScan(result, injOutcome.inOrderErr)
 	}
-
-	// Sort to ensure deterministic ordering for DLP (Go map iteration in
-	// non-JSON body parsers and query maps can otherwise vary).
-	sorted := sortedBodyTexts(texts)
-	joined := strings.Join(sorted, "\n")
-	injectionResult = req.Scanner.ScanResponseOutbound(injectionCtx, joined)
-	if injectionResult.Failed() {
-		return stopJoinedScan(injectionResult.ScanError)
+	inOrderInjection = injOutcome.inOrderMatches
+	if err := ctx.Err(); err != nil {
+		return stopJoinedScan(err.Error())
 	}
-	if !injectionResult.Clean {
-		sortedInjection = injectionResult.Matches
+	if injOutcome.replaySorted != nil {
+		injOutcome.replaySorted()
 	}
-	// Tokens and regions must not interrupt a split phrase that a narrower
-	// view detects. Preserve the field-only joins and the token-bearing part
-	// reading without regions, as well as the complete reading above.
-	if len(dlpExtracted.HeaderTokens) > 0 || len(dlpExtracted.MultipartFields) > 0 {
-		joinedFields := []string{strings.Join(sortedBodyTexts(dlpExtracted.GenericTexts), "\n"), strings.Join(sortedBodyTexts(dlpExtracted.MultipartFields), "\n")}
-		if len(dlpExtracted.MultipartFields) > 0 {
-			partTexts := append(slices.Clip(dlpExtracted.MultipartFields), dlpExtracted.HeaderTokens...)
-			joinedFields = append(joinedFields, strings.Join(partTexts, "\n"), strings.Join(sortedBodyTexts(partTexts), "\n"))
-		}
-		for _, joinedFields := range joinedFields {
-			fieldResult := req.Scanner.ScanResponseOutbound(injectionCtx, joinedFields)
-			if fieldResult.Failed() {
-				return stopJoinedScan(fieldResult.ScanError)
-			}
-			fieldInjection = mergeJoinedInjectionMatches(fieldInjection, fieldResult.Matches)
-		}
+	if injOutcome.sortedErr != "" {
+		return stopJoinedScan(injOutcome.sortedErr)
+	}
+	sortedInjection = injOutcome.sortedMatches
+	if err := ctx.Err(); err != nil {
+		return stopJoinedScan(err.Error())
+	}
+	if injOutcome.replayField != nil {
+		injOutcome.replayField()
+	}
+	if injOutcome.fieldErr != "" {
+		fieldInjection = injOutcome.fieldMatches
+		return stopJoinedScan(injOutcome.fieldErr)
+	}
+	fieldInjection = injOutcome.fieldMatches
+	if err := ctx.Err(); err != nil {
+		return stopJoinedScan(err.Error())
 	}
 	// The joined views re-read every field, so they repeat what the per-field
 	// scan already found. Keep every per-field match and add only the
@@ -2185,7 +2286,9 @@ func scanBodyTextViewsForDLPWithAudience(ctx context.Context, sc *scanner.Scanne
 				if allowEmbeddedSigV4 {
 					ordered = sc.ScanRequestBodyTextPartsWithCardAtoms(orderedCtx, texts, atoms, bodyDLPJoinSeparator)
 				} else {
-					ordered = sc.ScanTextForDLPWithTypedCardView(orderedCtx, strings.Join(texts, bodyDLPJoinSeparator), extract.JoinCardAtoms(atoms, bodyDLPJoinSeparator))
+					// The sorted view scans extract.JoinCardAtoms(atoms, bodyDLPJoinSeparator)
+					// in the same parallel batch; avoid duplicating that card pass here.
+					ordered = sc.ScanTextForDLPWithTypedCardView(orderedCtx, strings.Join(texts, bodyDLPJoinSeparator), "")
 				}
 			}
 		}
