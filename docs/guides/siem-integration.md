@@ -52,9 +52,11 @@ with the event type as its body and the event fields as attributes.
 3. **Offline signed proof.** Mark a receipt **verified** only after checking
    the signature against an independently pinned public key and matching the
    signed action ID and policy digest to the case. For an extracted action
-   receipt use `pipelock verify-receipt receipt.json --key <pinned-pubkey>`.
-   For a recorder directory use
+   receipt (legacy or v3) use `pipelock verify-receipt receipt.json --key <pinned-pubkey>`.
+   For a legacy (v1/v2) recorder directory use
    `pipelock verify-receipt --chain DIR --whole-recorder --key <pinned-pubkey>`.
+   v3 receipt deployments do not support `--whole-recorder`; verify individual
+   recorded receipts with `--key <pinned-pubkey>` instead.
    A valid signature authenticates the signed record. It does not authenticate
    the SIEM alert or establish that every event reached the sink.
    See [receipt verification](receipt-verification.md) for scope and exit codes.
@@ -62,14 +64,17 @@ with the event type as its body and the event fields as attributes.
 | Format | Case fields |
 |---|---|
 | JSON | `fields.request_id`, `fields.action_id`, `fields.policy_hash` |
-| CEF | `dvchost` and `pipelockInstance` identify the instance. `externalId` uses `pipelockActionId` when linked and otherwise the request ID. Linked events retain `pipelockRequestId`. The digest is `pipelockPolicyHash`. |
+| CEF | `dvchost` and `pipelockInstance` identify the instance. `externalId` intentionally prefers `pipelockActionId` when linked and falls back to `request_id` when unlinked; linked events retain `pipelockRequestId` so SIEM rules joining strictly on request ID should read `pipelockRequestId` when present and fall back to `externalId`. The digest is `pipelockPolicyHash`. |
 | OCSF Detection Finding | `finding_info.uid` uses the receipt ID or falls back to a deterministic event hash. Read `unmapped.pipelock.action_id`, `unmapped.pipelock.policy_hash` and `unmapped.pipelock.fields.request_id`. Top-level `action_id` is the numeric OCSF action code. |
 | OTLP | LogRecord attributes `request_id`, `action_id`, `policy_hash` and `pipelock.instance` |
 
 Receipt links cover URL scanner blocks on fetch, forward proxy, CONNECT and
-WebSocket handshakes, and MCP input blocks where the action receipt is written
-before denial logging, including tool input scanning on stdio and HTTP.
-Do not infer a link from a WebSocket frame, an SSE response, a request ID or
+WebSocket handshakes (including adaptive-escalation URL blocks on fetch and
+WebSocket handshakes), and MCP input blocks where the action receipt is written
+before denial logging on stdio and HTTP (including A2A, airlock, DoW, frozen
+tool, chain, parse error, taint, and content/policy gates).
+Do not infer a link from a WebSocket frame, an SSE response, CONNECT/forward
+adaptive-escalation blocks without a direct URL receipt, a request ID, or
 a fallback finding ID. Sink delivery is best effort and cannot change the
 block decision.
 

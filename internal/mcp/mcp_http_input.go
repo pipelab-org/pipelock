@@ -143,6 +143,7 @@ func scanHTTPInputDecision(msg []byte, logW io.Writer, sessionKey, auditSessionK
 				result.Blocked.v3RefusalSigned = result.Blocked.v3RefusalErr == nil
 				if result.Blocked.v3RefusalSigned {
 					result.Blocked.v3RefusalID = refusal.ActionID
+					denialAudit.recordedID = refusal.ActionID
 				}
 			}
 			denialAudit.policyHash = opts.PolicyHash

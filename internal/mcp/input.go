@@ -1014,6 +1014,7 @@ func ForwardScannedInput(
 			default:
 				recordAdaptiveFinding(session.SignalBlock, "a2a", eval.A2AResult.Reason)
 			}
+			_ = emitToolReceipt(config.ActionBlock)
 			sendInputDenial(opts, denialAudit, BlockedRequest{
 				ID:             verdict.ID,
 				IsNotification: isRPCNotification(verdict.ID),
@@ -1021,7 +1022,6 @@ func ForwardScannedInput(
 				ErrorCode:      -32001,
 				ErrorMessage:   "pipelock: request blocked by A2A input scanning",
 			}, blockedCh)
-			_ = emitToolReceipt(config.ActionBlock)
 			continue
 		case blockingGateAirlockHard, blockingGateAirlockMissing:
 			blockMessage := mcpAirlockDiagnostic(eval, opts, rec, logW)
@@ -1040,7 +1040,9 @@ func ForwardScannedInput(
 			if m != nil {
 				m.RecordAirlockDenial(eval.AirlockTier, "mcp", methodToolsCall)
 			}
-			sendInputDenial(opts, mcpAirlockDenialAudit(), BlockedRequest{
+			denialAudit = mcpAirlockDenialAudit()
+			_ = emitToolReceipt(config.ActionBlock)
+			sendInputDenial(opts, denialAudit, BlockedRequest{
 				ID:             verdict.ID,
 				IsNotification: isRPCNotification(verdict.ID),
 				LogMessage:     airlockMsg,
@@ -1048,12 +1050,12 @@ func ForwardScannedInput(
 				ErrorMessage:   blockMessage,
 				ErrorData:      mcpBlockReasonData(blockreason.AirlockActive),
 			}, blockedCh)
-			_ = emitToolReceipt(config.ActionBlock)
 			continue
 		case blockingGateDoW:
 			denialAudit = mcpDoWDenialAudit(opts, enforcementTarget, eval.DoWReason)
 			recordDoWMetric(m, config.ActionBlock, opts)
 			recordAdaptiveFinding(session.SignalBlock, scanner.ScannerDenialOfWallet, eval.DoWReason)
+			_ = emitToolReceipt(config.ActionBlock)
 			sendInputDenial(opts, denialAudit, BlockedRequest{
 				ID:             verdict.ID,
 				IsNotification: isRPCNotification(verdict.ID),
@@ -1061,7 +1063,6 @@ func ForwardScannedInput(
 				ErrorCode:      -32600,
 				ErrorMessage:   "pipelock: " + eval.DoWReason,
 			}, blockedCh)
-			_ = emitToolReceipt(config.ActionBlock)
 			continue
 		case blockingGateFrozenTool:
 			frozenMsg := fmt.Sprintf("pipelock: input line %d: tools/call %q blocked by frozen tool inventory", lineNum, eval.FrozenToolName)
@@ -1071,6 +1072,7 @@ func ForwardScannedInput(
 				m.RecordBlocked("mcp", "frozen_tool", 0, "")
 			}
 			recordAdaptiveSignal(session.SignalBlock)
+			_ = emitToolReceipt(config.ActionBlock)
 			sendInputDenial(opts, denialAudit, BlockedRequest{
 				ID:             verdict.ID,
 				IsNotification: isRPCNotification(verdict.ID),
@@ -1078,11 +1080,11 @@ func ForwardScannedInput(
 				ErrorCode:      -32600,
 				ErrorMessage:   "pipelock: tool not in frozen inventory",
 			}, blockedCh)
-			_ = emitToolReceipt(config.ActionBlock)
 			continue
 		case blockingGateChain:
 			denialAudit = mcpChainBlockAudit(eval.ChainPatternName)
 			recordAdaptiveFinding(session.SignalBlock, "chain", eval.ChainPatternName)
+			_ = emitToolReceipt(config.ActionBlock)
 			sendInputDenial(opts, denialAudit, BlockedRequest{
 				ID:             verdict.ID,
 				IsNotification: isRPCNotification(verdict.ID),
@@ -1090,22 +1092,23 @@ func ForwardScannedInput(
 				ErrorCode:      -32004,
 				ErrorMessage:   fmt.Sprintf("tool call blocked: chain pattern %q detected", eval.ChainPatternName),
 			}, blockedCh)
-			_ = emitToolReceipt(config.ActionBlock)
 			continue
 		case blockingGateParseError:
 			_, _ = fmt.Fprintf(logW, "pipelock: input line %d: %s\n", lineNum, verdict.Error)
 			denialAudit = mcpInputBlockAudit(verdict)
+			_ = emitToolReceipt(config.ActionBlock)
 			sendInputDenial(opts, denialAudit, BlockedRequest{
 				ID:             verdict.ID,
 				IsNotification: isRPCNotification(verdict.ID),
 				LogMessage:     fmt.Sprintf("pipelock: input line %d: blocked (parse error)", lineNum),
 				ErrorCode:      jsonRPCErrorCodeForInputError(verdict.Error),
 			}, blockedCh)
-			_ = emitToolReceipt(config.ActionBlock)
 			continue
 		case blockingGateTaintBlock, blockingGateTaintAskDenied:
 			logTaintDecision()
-			sendInputDenial(opts, mcpTaintDenialAudit(), BlockedRequest{
+			denialAudit = mcpTaintDenialAudit()
+			_ = emitToolReceipt(config.ActionBlock)
+			sendInputDenial(opts, denialAudit, BlockedRequest{
 				ID:             verdict.ID,
 				IsNotification: isRPCNotification(verdict.ID),
 				LogMessage:     fmt.Sprintf("pipelock: input line %d: blocked by taint policy", lineNum),
@@ -1113,7 +1116,6 @@ func ForwardScannedInput(
 				ErrorMessage:   taintDecision.refusalMessage(),
 				ErrorData:      taintDecision.refusalData(),
 			}, blockedCh)
-			_ = emitToolReceipt(config.ActionBlock)
 			continue
 		}
 

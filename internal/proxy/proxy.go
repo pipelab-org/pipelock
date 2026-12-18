@@ -6193,9 +6193,8 @@ func (p *Proxy) handleFetch(w http.ResponseWriter, r *http.Request) {
 			recordAdaptiveUpgrade(log, p.metrics, adaptiveUpgrade{SessionKey: sessionKey, Level: session.EscalationLabel(sr.Level), FromAction: baseAction, ToAction: effectiveAction, Scanner: result.Scanner, ClientIP: clientIP, RequestID: requestID})
 			adaptiveDetail := fmt.Sprintf("%s (escalated by %s level=%s auto_recover_at=%s hint=%s)", result.Reason, adaptiveEnforcementLayer, session.EscalationLabel(sr.Level), sr.AutoRecoverAt.Format(time.RFC3339), adaptiveRecoverHint)
 			responseDetail := decide.AdaptiveBlockMessage(result.Scanner)
-			log.LogBlockedDetail(actx, adaptiveEnforcementLayer, adaptiveDetail+"; "+adaptiveAuditDetail(sr.recorder, cfg, adaptiveScopeForHost(parsed.Hostname()), result.Scanner), auditDetailFromResult(result))
 			p.metrics.RecordBlocked(parsed.Hostname(), result.Scanner, time.Since(start), agentLabel)
-			emitFetchReceipt(receipt.EmitOpts{
+			recordedID := emitFetchReceipt(receipt.EmitOpts{
 				ActionID:            receipt.NewActionID(),
 				Verdict:             config.ActionBlock,
 				Layer:               adaptiveEnforcementLayer,
@@ -6215,6 +6214,7 @@ func (p *Proxy) handleFetch(w http.ResponseWriter, r *http.Request) {
 				TaintDecisionReason: fetchTaint.Result.Reason,
 				TaskOverrideApplied: fetchTaint.TaskOverrideApplied,
 			})
+			log.LogBlockedDetail(actx.WithDecisionEvidence(recordedID, cfg.CanonicalPolicyHash()), adaptiveEnforcementLayer, adaptiveDetail+"; "+adaptiveAuditDetail(sr.recorder, cfg, adaptiveScopeForHost(parsed.Hostname()), result.Scanner), auditDetailFromResult(result))
 			escalatedStatus := http.StatusForbidden
 			if result.Scanner == scanner.ScannerRateLimit {
 				escalatedStatus = http.StatusTooManyRequests
