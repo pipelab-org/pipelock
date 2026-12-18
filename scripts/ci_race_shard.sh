@@ -13,8 +13,18 @@
 # of the shard's session, which the pair step signals on cancellation.
 #
 # Exit status is the shard's: a test failure, a summary failure (a top-level
-# test over TEST_CEILING_SECONDS) or a planner error is non-zero.
+# test over TEST_CEILING_SECONDS) or a planner error is non-zero. Status 3 is
+# reserved for a shard that could not record its session: the pair step stops
+# the partner only on that status, so every other failure is reported as 1
+# instead of 3 and the partner still finishes and publishes its summary.
 set -uo pipefail
+
+finish() {
+  if [ "$1" -eq 3 ]; then
+    exit 1
+  fi
+  exit "$1"
+}
 
 variant="" shard="" json_out="" session_file=""
 while [ "$#" -gt 0 ]; do
@@ -41,7 +51,7 @@ if [[ ! "$shard" =~ ^[a-z]+-[0-9]+$ ]] || [ -z "$json_out" ]; then
 fi
 
 if [ -n "$session_file" ]; then
-  echo "$$" > "$session_file" || exit 1
+  echo "$$" > "$session_file" || exit 3
 fi
 
 label="${label_variant} race Go 1.26 ${shard}"
@@ -51,9 +61,9 @@ started=$SECONDS
 
 planner_tags=()
 [ "$variant" = enterprise ] && planner_tags=(--tags enterprise)
-packages="$(python3 scripts/ci_test_packages.py "${planner_tags[@]}" --shard "$shard")" || exit $?
+packages="$(python3 scripts/ci_test_packages.py "${planner_tags[@]}" --shard "$shard")" || finish $?
 # proxy-N and scanner-N run disjoint halves of one package tree's tests.
-test_selector="$(python3 scripts/ci_test_packages.py "${planner_tags[@]}" --shard "$shard" --selector)" || exit $?
+test_selector="$(python3 scripts/ci_test_packages.py "${planner_tags[@]}" --shard "$shard" --selector)" || finish $?
 # Public runners are 4 vCPU, and -race multiplies scheduler pressure. The
 # main-push race lane runs two of these shards on one runner, so a pair can
 # reach 8 concurrent race tests (6 with a proxy shard) against the 4 this
@@ -88,6 +98,6 @@ if [ "$elapsed" -gt "$budget" ]; then
   echo "::warning title=CI shard over time budget::${label} took ${elapsed}s, over the ${budget}s budget. Refresh scripts/ci_test_durations.json from the go-test-json artifacts or raise TEST_SPLITS for the tree."
 fi
 if [ "$summary_status" -ne 0 ]; then
-  exit "$summary_status"
+  finish "$summary_status"
 fi
-exit "$test_status"
+finish "$test_status"

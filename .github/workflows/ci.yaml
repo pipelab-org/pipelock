@@ -548,8 +548,7 @@ jobs:
             done
             [ -n "$(jobs -rp)" ]
           }
-          cancel_pair() {
-            trap '' INT TERM
+          stop_pair() {
             # GitHub allows about 7.5s after SIGINT before SIGTERM and SIGKILL,
             # so drain for at most 5s, then force-kill what is left.
             signal_pair TERM
@@ -558,6 +557,10 @@ jobs:
               sleep 0.5
             done
             signal_pair KILL
+          }
+          cancel_pair() {
+            trap '' INT TERM
+            stop_pair
             wait || true
             exit 143
           }
@@ -571,9 +574,19 @@ jobs:
               --json-out "$RUNNER_TEMP/race/$shard/go-test-oss.json" &
             pids+=("$!")
           done
+          # Status 3 means a shard could not record its session and stopped
+          # before testing. The step fails either way, so stop the partner
+          # rather than let it run on. Any other failure lets the partner
+          # finish and publish its own summary.
           status=0
-          for pid in "${pids[@]}"; do
-            wait "$pid" || status=1
+          for _ in "${pids[@]}"; do
+            shard_status=0
+            wait -n || shard_status=$?
+            if [ "$shard_status" -eq 3 ]; then
+              echo "::error title=Race shard setup failed::a shard could not record its session; stopping its partner"
+              stop_pair
+            fi
+            [ "$shard_status" -eq 0 ] || status=1
           done
           exit "$status"
 
@@ -1041,8 +1054,7 @@ jobs:
             done
             [ -n "$(jobs -rp)" ]
           }
-          cancel_pair() {
-            trap '' INT TERM
+          stop_pair() {
             # GitHub allows about 7.5s after SIGINT before SIGTERM and SIGKILL,
             # so drain for at most 5s, then force-kill what is left.
             signal_pair TERM
@@ -1051,6 +1063,10 @@ jobs:
               sleep 0.5
             done
             signal_pair KILL
+          }
+          cancel_pair() {
+            trap '' INT TERM
+            stop_pair
             wait || true
             exit 143
           }
@@ -1064,9 +1080,19 @@ jobs:
               --json-out "$RUNNER_TEMP/race/$shard/go-test-enterprise.json" &
             pids+=("$!")
           done
+          # Status 3 means a shard could not record its session and stopped
+          # before testing. The step fails either way, so stop the partner
+          # rather than let it run on. Any other failure lets the partner
+          # finish and publish its own summary.
           status=0
-          for pid in "${pids[@]}"; do
-            wait "$pid" || status=1
+          for _ in "${pids[@]}"; do
+            shard_status=0
+            wait -n || shard_status=$?
+            if [ "$shard_status" -eq 3 ]; then
+              echo "::error title=Race shard setup failed::a shard could not record its session; stopping its partner"
+              stop_pair
+            fi
+            [ "$shard_status" -eq 0 ] || status=1
           done
           exit "$status"
 

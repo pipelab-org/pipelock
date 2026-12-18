@@ -535,6 +535,18 @@ def unit_cache_errors(unit: dict) -> list[str]:
     return errors
 
 
+def wait_until_gone(pid: int, deadline: float = 3.0) -> bool:
+    """True once pid no longer exists; a killed process can linger briefly as a zombie."""
+    end = time.monotonic() + deadline
+    while time.monotonic() < end:
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return True
+        time.sleep(0.05)
+    return False
+
+
 def step_runs_unconditionally(step: dict) -> bool:
     """Return True when a step cannot skip after its job has already started.
 
@@ -988,7 +1000,21 @@ test "${{ needs.test-replay-go127.result }}" = "success"
                         cwd=tmp, capture_output=True, timeout=5,
                     )
                     self.assertFalse((Path(tmp) / "planned").exists(), result.stderr)
-                    self.assertNotEqual(result.returncode, 0)
+                    self.assertEqual(result.returncode, 3)
+
+    def test_shard_reserves_status_three_for_session_failure(self):
+        # Status 3 makes the pair step stop the partner, so an ordinary failure
+        # that happens to exit 3 must not be reported as 3.
+        with tempfile.TemporaryDirectory() as tmp:
+            scripts = Path(tmp) / "scripts"
+            scripts.mkdir()
+            (scripts / "ci_test_packages.py").write_text("raise SystemExit(3)\n")
+            result = subprocess.run(
+                ["bash", str(ROOT / "scripts/ci_race_shard.sh"), "--variant", "oss",
+                 "--shard", "proxy-0", "--session-file", str(Path(tmp) / "session"), "--json-out", "out.json"],
+                cwd=tmp, capture_output=True, timeout=5,
+            )
+            self.assertEqual(result.returncode, 1, result.stderr)
 
     @unittest.skipUnless(all(shutil.which(tool) for tool in ("setsid", "pkill", "pgrep")),
                          "pair cancellation needs util-linux setsid and procps pkill/pgrep (GitHub's Ubuntu runners have them)")
@@ -1029,8 +1055,7 @@ test "${{ needs.test-replay-go127.result }}" = "success"
                             self.assertTrue((base / "summary.md").read_text().startswith("section "))
                             for name in ("summary.md.child", "summary.md.stubborn"):
                                 child = int((base / name).read_text())
-                                with self.assertRaises(ProcessLookupError):
-                                    os.kill(child, 0)
+                                self.assertTrue(wait_until_gone(child), f"{shard} {name} still alive")
                     finally:
                         if proc.poll() is None:
                             proc.kill()
@@ -1076,8 +1101,7 @@ test "${{ needs.test-replay-go127.result }}" = "success"
                             base = Path(tmp) / "race" / shard
                             self.assertFalse((base / "session").exists())
                             stub = int((base / "summary.md.pid").read_text())
-                            with self.assertRaises(ProcessLookupError):
-                                os.kill(stub, 0)
+                            self.assertTrue(wait_until_gone(stub), f"{shard} stub still alive")
                     finally:
                         if proc.poll() is None:
                             proc.kill()
@@ -1087,6 +1111,64 @@ test "${{ needs.test-replay-go127.result }}" = "success"
                                 os.kill(int(pid_file.read_text()), signal.SIGKILL)
                             except (ProcessLookupError, ValueError):
                                 pass
+
+    def run_pair_with_first_shard_status(self, producer: str, first_status: int, partner_seconds: int):
+        """Run the pair step with stub shards: shard a exits first_status at once,
+        shard b runs partner_seconds and records whether it finished or was stopped."""
+        step = next(s for s in self.jobs[producer]["steps"] if "ci_race_shard.sh" in s.get("run", ""))
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        scripts = Path(tmp.name) / "scripts"
+        scripts.mkdir()
+        (scripts / "ci_race_shard.sh").write_text(
+            'while [ "$#" -gt 0 ]; do case "$1" in --session-file) session="$2" ;; --shard) shard="$2" ;; esac; shift; done\n'
+            f'if [ "$shard" = a ]; then exit {first_status}; fi\n'
+            'echo "$$" > "$session"\n'
+            "trap 'echo stopped > \"$GITHUB_STEP_SUMMARY\"; exit 143' TERM\n"
+            f"sleep {partner_seconds} & wait $!\n"
+            'echo finished > "$GITHUB_STEP_SUMMARY"\n'
+        )
+        env = dict(os.environ, SHARD="a", PARTNER="b", RUNNER_TEMP=tmp.name,
+                   RECEIPT_LOAD_EVIDENCE_DIR=tmp.name, GITHUB_STEP_SUMMARY=str(Path(tmp.name) / "step-summary.md"))
+        started = time.monotonic()
+        try:
+            result = subprocess.run(["bash", "-e", "-c", step["run"]], cwd=tmp.name, env=env,
+                                    capture_output=True, timeout=partner_seconds + 10)
+        finally:
+            record = Path(tmp.name) / "race" / "b" / "session"
+            if record.exists():
+                try:
+                    os.killpg(int(record.read_text()), signal.SIGKILL)
+                except (ProcessLookupError, ValueError):
+                    pass
+        partner = (Path(tmp.name) / "race" / "b" / "summary.md").read_text().strip()
+        return result, time.monotonic() - started, partner
+
+    @unittest.skipUnless(all(shutil.which(tool) for tool in ("setsid", "pkill", "pgrep")),
+                         "pair step needs util-linux setsid and procps pkill/pgrep (GitHub's Ubuntu runners have them)")
+    def test_pair_session_failure_stops_partner(self):
+        for producer in sorted(RACE_PRODUCERS):
+            with self.subTest(producer=producer):
+                result, elapsed, partner = self.run_pair_with_first_shard_status(producer, 3, 30)
+                self.assertEqual(result.returncode, 1, result.stderr)
+                self.assertLess(elapsed, 7.5)
+                self.assertEqual(partner, "stopped")
+                self.assertIn(b"Race shard setup failed", result.stdout)
+
+    @unittest.skipUnless(all(shutil.which(tool) for tool in ("setsid", "pkill", "pgrep")),
+                         "pair step needs util-linux setsid and procps pkill/pgrep (GitHub's Ubuntu runners have them)")
+    def test_pair_test_failure_lets_partner_finish(self):
+        for producer in sorted(RACE_PRODUCERS):
+            for first_status in (1, 2):
+                with self.subTest(producer=producer, first_status=first_status):
+                    result, _, partner = self.run_pair_with_first_shard_status(producer, first_status, 2)
+                    self.assertEqual(result.returncode, 1, result.stderr)
+                    self.assertEqual(partner, "finished")
+                    self.assertNotIn(b"Race shard setup failed", result.stdout)
+            with self.subTest(producer=producer, first_status=0):
+                result, _, partner = self.run_pair_with_first_shard_status(producer, 0, 1)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(partner, "finished")
 
     def test_pair_summaries_publish_on_every_outcome(self):
         for producer in sorted(RACE_PRODUCERS):
