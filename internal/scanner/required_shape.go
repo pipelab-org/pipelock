@@ -396,58 +396,47 @@ func (g *regexShapeGate) admits(text string) bool {
 	if len(text) < g.minLen {
 		return false
 	}
+	// Probe the last byte of the shortest possible run first. A separator
+	// anywhere in this interval rules out every start through that separator.
+	// On success extend to the maximal run so boundaries, digit counts and
+	// leading positions see exactly the same bytes as a left-to-right walk.
+	class := &g.class
 	if g.wholeWord {
-		return g.admitsWord(text)
+		class = &asciiWordBytes
 	}
-	return g.admitsRun(text)
-}
-
-func (g *regexShapeGate) admitsRun(text string) bool {
-	start, digits := 0, 0
-	runAdmits := func(end int) bool {
-		return end-start >= g.minLen && digits >= int(g.minDigits) && g.hasLeadingStart(text[start:end]) && g.containsLiteral(text[start:end])
-	}
-	for i := range len(text) {
-		c := text[i]
-		if g.class.has(c) {
-			if c >= '0' && c <= '9' {
-				digits++
+nextRun:
+	for start := 0; start <= len(text)-g.minLen; {
+		end := start + g.minLen
+		for i := end - 1; i >= start; i-- {
+			if !class.has(text[i]) {
+				start = i + 1
+				continue nextRun
 			}
-			continue
 		}
-		if runAdmits(i) {
+		for end < len(text) && class.has(text[end]) {
+			end++
+		}
+		run := text[start:end]
+		if g.wholeWord {
+			if (g.maxLen < 0 || len(run) <= g.maxLen) && g.admitsWord(run) {
+				return true
+			}
+		} else if hasMinimumASCIIDigits(run, g.minDigits) && g.hasLeadingStart(run) && g.containsLiteral(run) {
 			return true
 		}
-		start, digits = i+1, 0
+		start = end + 1
 	}
-	return runAdmits(len(text))
+	return false
 }
 
-func (g *regexShapeGate) admitsWord(text string) bool {
-	start, digits, inClass := 0, 0, true
-	wordAdmits := func(end int) bool {
-		length := end - start
-		return inClass && length >= g.minLen && (g.maxLen < 0 || length <= g.maxLen) &&
-			digits >= int(g.minDigits) && g.containsLiteral(text[start:end])
-	}
-	for i := range len(text) {
-		c := text[i]
-		if asciiWordBytes.has(c) {
-			offset := i - start
-			if !g.class.has(c) || (offset < len(g.positions) && !g.positions[offset].has(c)) {
-				inClass = false
-			}
-			if c >= '0' && c <= '9' {
-				digits++
-			}
-			continue
+func (g *regexShapeGate) admitsWord(word string) bool {
+	for i := range len(word) {
+		c := word[i]
+		if !g.class.has(c) || i < len(g.positions) && !g.positions[i].has(c) {
+			return false
 		}
-		if wordAdmits(i) {
-			return true
-		}
-		start, digits, inClass = i+1, 0, true
 	}
-	return wordAdmits(len(text))
+	return hasMinimumASCIIDigits(word, g.minDigits) && g.containsLiteral(word)
 }
 
 // hasLeadingStart reports whether some offset in run leaves room for minLen

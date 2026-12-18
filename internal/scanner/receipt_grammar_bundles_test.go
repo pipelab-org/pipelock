@@ -48,3 +48,12 @@ func BenchmarkTextDLPHealthcare(b *testing.B) {
 		}
 	}
 }
+
+func TestRegexShapeGateHealthcare(t *testing.T) {
+	cfg := config.Defaults()
+	cfg.DLP.ScanEnv = false
+	testrules.MergeHealthcare(t, cfg)
+	sc := scanner.MustNew(cfg)
+	defer sc.Close()
+	scanner.CheckBundleRunParity(t, sc)
+}
