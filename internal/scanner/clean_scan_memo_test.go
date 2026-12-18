@@ -49,12 +49,6 @@ func cleanMemoCredential() string {
 	return "gh" + "p_" + strings.Repeat("aB3x", 9)
 }
 
-func cleanMemoSize[V any](m *cleanScanMemo[V]) int {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	return len(m.current) + len(m.previous)
-}
-
 func cleanMemoTexts() []string {
 	return []string{
 		"",
@@ -109,7 +103,7 @@ func TestScanRequestField_RemembersOnlyEmptyCompleteResults(t *testing.T) {
 			}
 		}
 	}
-	if size := cleanMemoSize(&s.cleanFieldDLP); size != 0 {
+	if size := s.cleanFieldDLP.size(); size != 0 {
 		t.Fatalf("DLP memo holds %d entries after scanning only fields with findings", size)
 	}
 	for range 2 {
@@ -117,7 +111,7 @@ func TestScanRequestField_RemembersOnlyEmptyCompleteResults(t *testing.T) {
 			t.Fatalf("wording fixture must produce an injection finding: %+v", result)
 		}
 	}
-	if size := cleanMemoSize(&s.cleanFieldInjection); size != 0 {
+	if size := s.cleanFieldInjection.size(); size != 0 {
 		t.Fatalf("injection memo holds %d entries after scanning only a field with findings", size)
 	}
 
@@ -127,7 +121,7 @@ func TestScanRequestField_RemembersOnlyEmptyCompleteResults(t *testing.T) {
 	if result := s.ScanRequestFieldForInjection(ctx, cleanMemoProse); !result.Clean {
 		t.Fatalf("ordinary field refused: %+v", result)
 	}
-	if dlp, injection := cleanMemoSize(&s.cleanFieldDLP), cleanMemoSize(&s.cleanFieldInjection); dlp != 1 || injection != 1 {
+	if dlp, injection := s.cleanFieldDLP.size(), s.cleanFieldInjection.size(); dlp != 1 || injection != 1 {
 		t.Fatalf("memo sizes after one ordinary field = %d and %d, want 1 and 1", dlp, injection)
 	}
 }
@@ -185,10 +179,10 @@ func TestScanRequestField_ContextsThatBypassMemo(t *testing.T) {
 			if got, want := s.ScanRequestFieldForInjection(ctx, cleanMemoWording), reference.ScanResponseOutbound(ctx, cleanMemoWording); !reflect.DeepEqual(got, want) {
 				t.Fatalf("injection result = %+v, want the full scan's %+v", got, want)
 			}
-			before := cleanMemoSize(&s.cleanFieldDLP) + cleanMemoSize(&s.cleanFieldInjection)
+			before := s.cleanFieldDLP.size() + s.cleanFieldInjection.size()
 			s.ScanRequestFieldForDLP(ctx, cleanMemoProse, cleanMemoProse)
 			s.ScanRequestFieldForInjection(ctx, cleanMemoProse)
-			if after := cleanMemoSize(&s.cleanFieldDLP) + cleanMemoSize(&s.cleanFieldInjection); after != before {
+			if after := s.cleanFieldDLP.size() + s.cleanFieldInjection.size(); after != before {
 				t.Fatalf("a scan with this context recorded %d memo entries", after-before)
 			}
 		})
@@ -198,16 +192,16 @@ func TestScanRequestField_ContextsThatBypassMemo(t *testing.T) {
 func TestCleanScanMemo_KeysSeparateVariantsAndParts(t *testing.T) {
 	var memo cleanScanMemo[uint8]
 	keys := []cleanScanKey{
-		memo.key(cleanScanFieldDLP, "ab", "c"),
-		memo.key(cleanScanFieldDLP, "a", "bc"),
-		memo.key(cleanScanFieldDLP, "abc", ""),
-		memo.key(cleanScanFieldDLP, "", "abc"),
-		memo.key(cleanScanFieldDLP, "abc"),
-		memo.key(cleanScanFieldDLPInbound, "ab", "c"),
-		memo.key(cleanScanFieldInjection, "ab", "c"),
-		memo.key(cleanScanFieldDLP, strings.Repeat("a", 4096), ""),
-		memo.key(cleanScanFieldDLP, strings.Repeat("a", 4097), ""),
-		memo.key(cleanScanFieldDLP, strings.Repeat("a", 4096), "a"),
+		memo.key(cleanScanFieldDLP, cleanMemoAgent, "ab", "c"),
+		memo.key(cleanScanFieldDLP, cleanMemoAgent, "a", "bc"),
+		memo.key(cleanScanFieldDLP, cleanMemoAgent, "abc", ""),
+		memo.key(cleanScanFieldDLP, cleanMemoAgent, "", "abc"),
+		memo.key(cleanScanFieldDLP, cleanMemoAgent, "abc"),
+		memo.key(cleanScanFieldDLPInbound, cleanMemoAgent, "ab", "c"),
+		memo.key(cleanScanFieldInjection, cleanMemoAgent, "ab", "c"),
+		memo.key(cleanScanFieldDLP, cleanMemoAgent, strings.Repeat("a", 4096), ""),
+		memo.key(cleanScanFieldDLP, cleanMemoAgent, strings.Repeat("a", 4097), ""),
+		memo.key(cleanScanFieldDLP, cleanMemoAgent, strings.Repeat("a", 4096), "a"),
 	}
 	for i := range keys {
 		for j := i + 1; j < len(keys); j++ {
@@ -216,11 +210,11 @@ func TestCleanScanMemo_KeysSeparateVariantsAndParts(t *testing.T) {
 			}
 		}
 	}
-	if memo.key(cleanScanFieldDLP, "ab", "c") != keys[0] {
+	if memo.key(cleanScanFieldDLP, cleanMemoAgent, "ab", "c") != keys[0] {
 		t.Fatal("a key must be stable within one memo")
 	}
 	var other cleanScanMemo[uint8]
-	if other.key(cleanScanFieldDLP, "ab", "c") == keys[0] {
+	if other.key(cleanScanFieldDLP, cleanMemoAgent, "ab", "c") == keys[0] {
 		t.Fatal("two memos must not share a salt")
 	}
 }
@@ -346,10 +340,10 @@ func TestScanRequestField_AgentsDoNotShareEntries(t *testing.T) {
 	second := WithCleanScanScope(context.Background(), "second-agent")
 	s.ScanRequestFieldForDLP(first, cleanMemoProse, cleanMemoProse)
 	s.ScanRequestFieldForDLP(second, cleanMemoProse, cleanMemoProse)
-	if size := cleanMemoSize(&s.cleanFieldDLP); size != 4 {
+	if size := s.cleanFieldDLP.size(); size != 4 {
 		t.Fatalf("memo holds %d entries, want the two planted and one per agent", size)
 	}
-	if got := s.CleanRequestFields(); got != cleanMemoSize(&s.cleanFieldDLP)+cleanMemoSize(&s.cleanFieldInjection) {
+	if got := s.CleanRequestFields(); got != s.cleanFieldDLP.size()+s.cleanFieldInjection.size() {
 		t.Fatalf("CleanRequestFields = %d, want every remembered entry", got)
 	}
 }
@@ -376,23 +370,23 @@ func TestScanRequestField_NewScannerStartsEmpty(t *testing.T) {
 
 func TestCleanScanMemo_BoundedAndKeepsFieldsInUse(t *testing.T) {
 	var memo cleanScanMemo[uint8]
-	live := memo.key(cleanScanFieldDLP, "live")
+	live := memo.key(cleanScanFieldDLP, cleanMemoAgent, "live")
 	memo.remember(live, 1)
 	for i := range 3*cleanScanGeneration + 17 {
-		memo.remember(memo.key(cleanScanFieldDLP, fmt.Sprintf("field %d", i)), 0)
+		memo.remember(memo.key(cleanScanFieldDLP, cleanMemoAgent, fmt.Sprintf("field %d", i)), 0)
 		if i%1024 == 0 {
 			if value, ok := memo.lookup(live); !ok || value != 1 {
 				t.Fatalf("a field looked up every 1024 inserts was dropped at insert %d", i)
 			}
 		}
 	}
-	if size := cleanMemoSize(&memo); size > 2*cleanScanGeneration {
+	if size := memo.size(); size > 2*cleanScanGeneration {
 		t.Fatalf("memo holds %d entries, bound is %d", size, 2*cleanScanGeneration)
 	}
-	if _, ok := memo.lookup(memo.key(cleanScanFieldDLP, "field 0")); ok {
+	if _, ok := memo.lookup(memo.key(cleanScanFieldDLP, cleanMemoAgent, "field 0")); ok {
 		t.Fatal("a field never looked up again must age out")
 	}
-	last := memo.key(cleanScanFieldDLP, fmt.Sprintf("field %d", 3*cleanScanGeneration+16))
+	last := memo.key(cleanScanFieldDLP, cleanMemoAgent, fmt.Sprintf("field %d", 3*cleanScanGeneration+16))
 	if _, ok := memo.lookup(last); !ok {
 		t.Fatal("the newest field must be present")
 	}
@@ -413,6 +407,7 @@ func TestScanRequestField_ConcurrentScans(t *testing.T) {
 	failures := make(chan string, 64)
 	for worker := range 8 {
 		workers.Go(func() {
+			ctx := WithCleanScanScope(ctx, fmt.Sprintf("worker-%d", worker%4))
 			for round := range 6 {
 				i := (worker + round) % len(texts)
 				if got := s.ScanRequestFieldForDLP(ctx, texts[i], texts[i]); !reflect.DeepEqual(got, wantDLP[i]) {
@@ -484,5 +479,81 @@ func TestScanRequestField_CanceledDuringLookup(t *testing.T) {
 	defer cancel()
 	if got := s.ScanRequestFieldForInjection(cancelOnScope{ctx, cancel}, cleanMemoProse); !reflect.DeepEqual(got, s.ScanResponseOutbound(ctx, cleanMemoProse)) {
 		t.Errorf("injection hit after cancellation: %+v", got)
+	}
+}
+
+func TestCleanScanMemo_RequesterRotationIsolation(t *testing.T) {
+	s := cleanMemoScanner(t, nil)
+	ctx := cleanMemoContext()
+	s.ScanRequestFieldForDLP(ctx, cleanMemoProse, cleanMemoProse)
+	s.ScanRequestFieldForInjection(ctx, cleanMemoProse)
+	dlp := s.cleanFieldDLP.key(cleanScanFieldDLP, cleanMemoAgent, cleanMemoProse, cleanMemoProse)
+	injection := s.cleanFieldInjection.key(cleanScanFieldInjection, cleanMemoAgent, cleanMemoProse)
+	// Exceed even the original scanner-wide two-generation capacity.
+	for i := range 1 << 17 {
+		text := fmt.Sprintf("field %d", i)
+		s.cleanFieldDLP.remember(s.cleanFieldDLP.key(cleanScanFieldDLP, "busy", text, text), 0)
+		s.cleanFieldInjection.remember(s.cleanFieldInjection.key(cleanScanFieldInjection, "busy", text), cleanInjectionField{})
+	}
+	if _, ok := s.cleanFieldDLP.lookup(dlp); !ok {
+		t.Error("another requester evicted the DLP entry")
+	}
+	if _, ok := s.cleanFieldInjection.lookup(injection); !ok {
+		t.Error("another requester evicted the injection entry")
+	}
+}
+
+// A hit checks cancellation before and after lookup. Full scans also check
+// cancellation inside the scanner. Count those checks without a timing test.
+type cleanMemoChecks struct {
+	context.Context
+	checks int
+}
+
+func (c *cleanMemoChecks) Err() error {
+	c.checks++
+	return c.Context.Err()
+}
+
+func TestScanRequestField_FullScopeTable(t *testing.T) {
+	s := cleanMemoScanner(t, nil)
+	fresh := cleanMemoScanner(t, nil)
+	ctx := cleanMemoContext()
+	wantDLP := fresh.ScanTextForDLPWithCardView(ctx, cleanMemoProse, cleanMemoProse)
+	wantInjection := fresh.ScanResponseOutbound(ctx, cleanMemoProse)
+	type counts struct{ dlp, injection int }
+	scan := func(i int) counts {
+		t.Helper()
+		c := &cleanMemoChecks{Context: WithCleanScanScope(t.Context(), fmt.Sprintf("scope-%d", i))}
+		if got := s.ScanRequestFieldForDLP(c, cleanMemoProse, cleanMemoProse); !reflect.DeepEqual(got, wantDLP) {
+			t.Fatalf("scope %d DLP = %+v, want %+v", i, got, wantDLP)
+		}
+		dlp := c.checks
+		c.checks = 0
+		if got := s.ScanRequestFieldForInjection(c, cleanMemoProse); !reflect.DeepEqual(got, wantInjection) {
+			t.Fatalf("scope %d injection = %+v, want %+v", i, got, wantInjection)
+		}
+		return counts{dlp, c.checks}
+	}
+	full := scan(0)
+	hit := scan(0)
+	if full.dlp <= hit.dlp || full.injection <= hit.injection {
+		t.Fatalf("full scan %+v must do more work than hit %+v", full, hit)
+	}
+	for i := 1; i < cleanScanScopes; i++ {
+		scan(i)
+	}
+	for range 3 {
+		if got := scan(cleanScanScopes); got != full {
+			t.Fatalf("overflow scan checks %+v, want full scan %+v", got, full)
+		}
+	}
+	for i := range cleanScanScopes {
+		if got := scan(i); got != hit {
+			t.Fatalf("scope %d checks %+v, want hit %+v", i, got, hit)
+		}
+	}
+	if n := s.CleanRequestFields(); n != 2*cleanScanScopes {
+		t.Fatalf("stored %d fields, want %d", n, 2*cleanScanScopes)
 	}
 }

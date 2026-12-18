@@ -12,10 +12,14 @@ import (
 	"sync"
 )
 
-// cleanScanGeneration bounds the entries one generation of a clean-scan memo
-// holds. Two generations are live at once. It is a memory bound, not a
-// detection threshold: a field that is not remembered is scanned in full.
-const cleanScanGeneration = 1 << 15
+// Each memo admits at most eight requesters for the Scanner's lifetime.
+// Two generations per requester retain up to 32,768 fields in total.
+// Once full, unseen requesters always scan in full. Only a requester's
+// own writes and promotions can age its fields out.
+const (
+	cleanScanScopes     = 8
+	cleanScanGeneration = 1 << 11
+)
 
 const (
 	cleanScanFieldDLP byte = iota + 1
@@ -32,7 +36,12 @@ const (
 	cleanScanNilObserved
 )
 
-type cleanScanKey [sha256.Size]byte
+type cleanScanDigest [sha256.Size]byte
+
+// Only the field digest is stored per entry.
+type cleanScanKey struct {
+	scope, field cleanScanDigest
+}
 
 // cleanScanMemo remembers request fields whose complete scan returned no
 // finding of any kind. An agent resends its whole conversation with every
@@ -58,12 +67,23 @@ type cleanScanMemo[V any] struct {
 	once sync.Once
 	salt [sha256.Size]byte
 
-	mu       sync.Mutex
-	current  map[cleanScanKey]V
-	previous map[cleanScanKey]V
+	mu     sync.Mutex
+	scopes map[cleanScanDigest]*cleanScanStore[V]
 }
 
-func (m *cleanScanMemo[V]) key(variant byte, parts ...string) cleanScanKey {
+type cleanScanStore[V any] struct {
+	current  map[cleanScanDigest]V
+	previous map[cleanScanDigest]V
+}
+
+func (m *cleanScanMemo[V]) key(variant byte, scope string, parts ...string) cleanScanKey {
+	return cleanScanKey{
+		scope: m.digest(0, scope),
+		field: m.digest(variant, scope, parts...),
+	}
+}
+
+func (m *cleanScanMemo[V]) digest(variant byte, scope string, parts ...string) cleanScanDigest {
 	m.once.Do(func() {
 		// crypto/rand.Read is documented never to return an error.
 		_, _ = rand.Read(m.salt[:])
@@ -72,13 +92,17 @@ func (m *cleanScanMemo[V]) key(variant byte, parts ...string) cleanScanKey {
 	_, _ = digest.Write(m.salt[:])
 	_, _ = digest.Write([]byte{variant})
 	var length [8]byte
-	for _, part := range parts {
+	writePart := func(part string) {
 		// Length-prefix each part so no two part lists share a digest input.
 		binary.BigEndian.PutUint64(length[:], uint64(len(part)))
 		_, _ = digest.Write(length[:])
 		writeCleanScanText(digest, part)
 	}
-	var key cleanScanKey
+	writePart(scope)
+	for _, part := range parts {
+		writePart(part)
+	}
+	var key cleanScanDigest
 	digest.Sum(key[:0])
 	return key
 }
@@ -96,14 +120,19 @@ func writeCleanScanText(digest hash.Hash, text string) {
 func (m *cleanScanMemo[V]) lookup(key cleanScanKey) (V, bool) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if value, ok := m.current[key]; ok {
+	store := m.scopes[key.scope]
+	if store == nil {
+		var zero V
+		return zero, false
+	}
+	if value, ok := store.current[key.field]; ok {
 		return value, true
 	}
-	value, ok := m.previous[key]
+	value, ok := store.previous[key.field]
 	if ok {
 		// A field still in use moves to the current generation, so it
 		// outlives the fields of conversations that have ended.
-		m.storeLocked(key, value)
+		store.storeLocked(key.field, value)
 	}
 	return value, ok
 }
@@ -111,16 +140,27 @@ func (m *cleanScanMemo[V]) lookup(key cleanScanKey) (V, bool) {
 func (m *cleanScanMemo[V]) remember(key cleanScanKey, value V) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if _, ok := m.current[key]; ok {
+	store := m.scopes[key.scope]
+	if store == nil {
+		if len(m.scopes) >= cleanScanScopes {
+			return
+		}
+		if m.scopes == nil {
+			m.scopes = make(map[cleanScanDigest]*cleanScanStore[V])
+		}
+		store = &cleanScanStore[V]{}
+		m.scopes[key.scope] = store
+	}
+	if _, ok := store.current[key.field]; ok {
 		return
 	}
-	m.storeLocked(key, value)
+	store.storeLocked(key.field, value)
 }
 
-func (m *cleanScanMemo[V]) storeLocked(key cleanScanKey, value V) {
+func (m *cleanScanStore[V]) storeLocked(key cleanScanDigest, value V) {
 	if m.current == nil || len(m.current) >= cleanScanGeneration {
 		m.previous = m.current
-		m.current = make(map[cleanScanKey]V)
+		m.current = make(map[cleanScanDigest]V)
 	}
 	m.current[key] = value
 }
@@ -149,7 +189,11 @@ func (s *Scanner) CleanRequestFields() int {
 func (m *cleanScanMemo[V]) size() int {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	return len(m.current) + len(m.previous)
+	var n int
+	for _, store := range m.scopes {
+		n += len(store.current) + len(store.previous)
+	}
+	return n
 }
 
 // cleanScanContext reports whether a scan with ctx may use the memo, and the
