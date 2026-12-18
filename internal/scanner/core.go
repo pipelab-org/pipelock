@@ -500,7 +500,7 @@ func (s *Scanner) scanCoreDLPWithDecodes(text string, decodes *decodingMemo) []T
 	return s.scanCoreDLPWithPositions(text, decodes.normalizeUntracked(text), decodes, nil, nil)
 }
 
-func (s *Scanner) scanCoreDLPWithPositions(text, cleaned string, decodes *decodingMemo, positions *matchingView, cleanedRun *decodedRun) []TextDLPMatch {
+func (s *Scanner) scanCoreDLPWithPositions(text, cleaned string, decodes *decodingMemo, positions *matchingView, runs *bodyDecodeRuns) []TextDLPMatch {
 	if s.core == nil || len(s.core.dlpPatterns) == 0 || decodes.stopRequested() {
 		return nil
 	}
@@ -563,13 +563,16 @@ func (s *Scanner) scanCoreDLPWithPositions(text, cleaned string, decodes *decodi
 	// bounding candidate count and candidate size.
 	if !decodes.stopRequested() {
 		decodedMatches, run := s.decodeAndMatchCoreRun(cleaned, decodes)
-		if cleanedRun != nil {
-			*cleanedRun = run
+		if runs != nil {
+			runs.cleaned = run
 		}
 		matches = append(matches, decodedMatches...)
 	}
-	if !decodes.stopRequested() && (normalize.ContainsTags(text) || (hasTextEncoding(text) && text != cleaned)) {
+	if !decodes.stopRequested() && (normalize.ContainsTags(text) || (text != cleaned && hasTextEncoding(text))) {
 		textMatches, run := s.decodeAndMatchCoreRun(text, decodes)
+		if runs != nil {
+			runs.raw = run
+		}
 		matches = append(matches, textMatches...)
 		for _, d := range decodes.decodeAgain(text, run) {
 			if decodes.stopRequested() {
@@ -604,7 +607,7 @@ func (s *Scanner) matchCoreDLPPatternsLowered(text, encoding string, lowered *dl
 	if lowered.preparedASCII != nil {
 		foldedInput = lowered.preparedASCII
 	}
-	for _, idx := range s.core.dlpPreFilter.patternsToCheckWith(text, lowered) {
+	for _, idx := range s.core.dlpPreFilter.patternsToCheckWith(text, lowered, decodes) {
 		if decodes.stopRequested() {
 			return matches
 		}
@@ -1086,4 +1089,11 @@ func (s *Scanner) CorePatternCount() (dlp, response int) {
 		return 0, 0
 	}
 	return len(s.core.dlpPatterns), len(s.core.responsePatterns)
+}
+
+// Both body passes consume the same bounded decodes. Keep the original
+// separate from the normalized input. decodeWithRun checks the entire key
+// and repeats retention, incomplete and reassembly bookkeeping on reuse.
+type bodyDecodeRuns struct {
+	cleaned, raw decodedRun
 }

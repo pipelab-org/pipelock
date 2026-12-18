@@ -342,10 +342,13 @@ func matchResponseWindow(p *compiledPattern, text, folded string, plan *regexpWi
 	}
 	if plan.responseWidth != (responseWindowWidth{}) {
 		if ranges, ok := plan.responseRanges(text, folded, view.positions, view.maxWindowRun); ok {
-			return responseMatchesAt(p, text, matchRegexpWindows(p.re, text, ranges, view.positions))
+			return responseMatchesAt(p, text, screenedWindows(p.screen, p.re, text, ranges, view.positions))
 		}
 	} else if view.positions != nil && view.positions.hits != nil {
-		return responseMatchesAt(p, text, plan.findAllWithPositions(p.re, p.re, text, text, view.positions))
+		return responseMatchesAt(p, text, plan.screened(p.screen, p.re, p.re, text, text, view.positions))
+	}
+	if !mayMatchRegexp(p.screen, p.re, text) {
+		return nil
 	}
 	return responseMatchesAt(p, text, p.re.FindAllStringIndex(text, -1))
 }

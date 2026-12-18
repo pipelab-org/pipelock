@@ -9,6 +9,8 @@ import (
 	"strings"
 	"unicode"
 	"unicode/utf8"
+
+	"github.com/luckyPipewrench/pipelock/internal/regexscreen"
 )
 
 const (
@@ -410,19 +412,58 @@ func (w *regexpWindowPlan) findAll(re *regexp.Regexp, text string) [][]int {
 // The alternate matcher is admitted only by the ASCII-folded path, which
 // already proves that its matches and byte offsets agree with the source RE.
 func (w *regexpWindowPlan) findAllWithPositions(source, matcher *regexp.Regexp, text, view string, positions *matchingView) [][]int {
-	if w == nil || w.re != source || len(text) < regexpWindowMinText {
-		return matcher.FindAllStringIndex(view, -1)
+	return w.screened(nil, source, matcher, text, view, positions)
+}
+
+func (s *Scanner) prepareRegexpScreens() {
+	var budget regexscreen.Budget
+	screens := make(map[*regexp.Regexp]*regexscreen.Screen)
+	get := func(re *regexp.Regexp) *regexscreen.Screen {
+		if re != nil && screens[re] == nil {
+			screens[re] = budget.New(re)
+		}
+		return screens[re]
 	}
-	windows, ok := w.rangesWithPositions(text, positions)
-	if !ok {
-		return matcher.FindAllStringIndex(view, -1)
+	for _, group := range [][]*compiledPattern{
+		s.dlpPatterns, s.core.dlpPatterns,
+		s.responsePatterns, s.responseOptSpacePatterns, s.responseVowelFoldPatterns,
+		s.core.responsePatterns, s.core.responseOptSpacePatterns, s.core.responseVowelFoldPatterns,
+	} {
+		for _, p := range group {
+			p.screen = get(p.re)
+			p.bodyScreen = get(p.withoutLeftBoundary)
+			p.foldedScreen = get(p.asciiFoldedRE)
+		}
 	}
-	return matchRegexpWindows(matcher, view, windows, positions)
+}
+
+// Keep small windows on the direct path. This cutoff changes cost only.
+func mayMatchRegexp(screen *regexscreen.Screen, re *regexp.Regexp, text string) bool {
+	return len(text) < 512 || screen.Maybe(re, text)
+}
+
+func (w *regexpWindowPlan) screened(screen *regexscreen.Screen, source, matcher *regexp.Regexp, text, view string, positions *matchingView) [][]int {
+	if w != nil && w.re == source && len(text) >= regexpWindowMinText {
+		if windows, ok := w.rangesWithPositions(text, positions); ok {
+			return screenedWindows(screen, matcher, view, windows, positions)
+		}
+	}
+	if !mayMatchRegexp(screen, matcher, view) {
+		return nil
+	}
+	return matcher.FindAllStringIndex(view, -1)
 }
 
 func matchRegexpWindows(matcher *regexp.Regexp, view string, windows []regexpWindowRange, positions *matchingView) [][]int {
+	return screenedWindows(nil, matcher, view, windows, positions)
+}
+
+func screenedWindows(screen *regexscreen.Screen, matcher *regexp.Regexp, view string, windows []regexpWindowRange, positions *matchingView) [][]int {
 	var out [][]int
 	for _, window := range windows {
+		if !mayMatchRegexp(screen, matcher, view[window.start:window.end]) {
+			continue
+		}
 		if positions != nil {
 			out = append(out, positions.windowMatches(matcher, view, window)...)
 			continue
@@ -488,4 +529,54 @@ func windowLiteralEqual(text, needle string) bool {
 		}
 	}
 	return true
+}
+
+// dlpRegexpMisses retains one normalized input per scan. A validator rejection
+// is never a proof: only an empty raw regexp result enters negative.
+type dlpRegexpMisses struct {
+	parent   string
+	negative map[*regexp.Regexp]bool
+}
+
+// These independently normalized decoder outputs have no positional parent.
+// Alignment checks all unchanged bytes, even across nested transforms.
+func (m *dlpRegexpMisses) excludes(w *regexpWindowPlan, text string) bool {
+	edits, _, ok := responseDeltaEdits(m.parent, text)
+	if !ok {
+		return false
+	}
+	budget := len(text) / 4
+	for _, edit := range edits {
+		// A new match must consume an edit or see different assertion context.
+		// Allow a split UTF-8 rune plus its neighbour on each side. From either
+		// edge, even a partial match fits the full plan's core/block allowance.
+		// grow stops only at ASCII barriers or a real edge. Keep a further rune
+		// for assertions. Artificial edge hits can only force a full retry.
+		const pad = 2 * utf8.UTFMax
+		left, _ := w.grow(text, max(0, edit.viewStart-pad), -1, &budget)
+		right, _ := w.grow(text, min(len(text), edit.viewEnd+pad), 1, &budget)
+		budget -= right - left
+		if budget <= 0 || w.re.MatchString(text[max(0, left-utf8.UTFMax):min(len(text), right+utf8.UTFMax)]) {
+			return false
+		}
+	}
+	return true
+}
+
+// Limit the proof to one large input in the scan-local deferred phase. Clone
+// the parent so a substring cannot pin a larger backing allocation. These
+// cutoffs only control reuse, never the amount of text inspected.
+func (m *decodingMemo) regexpMissesFor(p *compiledPattern, text string) *dlpRegexpMisses {
+	if m == nil || !m.reassemblyDeferred || len(text) < 32<<10 || len(text) > 1<<20 ||
+		p.regexpWindows == nil || p.regexpWindows.re != p.re {
+		return nil
+	}
+	// On small standalone bodies the clone costs more than the saved work.
+	if len(text) < 128<<10 && (m.shared == nil || !m.reassemblyInbound) {
+		return nil
+	}
+	if m.regexpMisses == nil {
+		m.regexpMisses = &dlpRegexpMisses{parent: strings.Clone(text), negative: make(map[*regexp.Regexp]bool)}
+	}
+	return m.regexpMisses
 }
