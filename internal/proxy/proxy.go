@@ -5845,7 +5845,7 @@ func (p *Proxy) handleFetch(w http.ResponseWriter, r *http.Request) {
 	r = r.WithContext(context.WithValue(r.Context(), ctxKeyAgentAuth, string(id.Auth)))
 	refusalBoundary := boundaryUpstreamSend
 	var fetchAttempted bool
-	emitFetchReceipt := func(opts receipt.EmitOpts) {
+	emitFetchReceipt := func(opts receipt.EmitOpts) string {
 		if p.v3ReceiptsEnabled() && opts.Verdict == config.ActionBlock {
 			if fetchAttempted {
 				opts.ActionID = ""
@@ -5854,7 +5854,7 @@ func (p *Proxy) handleFetch(w http.ResponseWriter, r *http.Request) {
 			if opts.Layer != blockLayerReceiptEmission {
 				blockreason.SetRecordedReceipt(w.Header(), id)
 			}
-			return
+			return id
 		}
 		opts = withReceiptShard(opts, selectedReceiptShard)
 		opts = withReceiptConfig(opts, cfg)
@@ -5862,7 +5862,9 @@ func (p *Proxy) handleFetch(w http.ResponseWriter, r *http.Request) {
 			if opts.Verdict == config.ActionBlock {
 				blockreason.SetRecordedReceipt(w.Header(), opts.ActionID)
 			}
+			return opts.ActionID
 		}
+		return ""
 	}
 	if err := p.verifyInboundEnvelope(r, cfg); err != nil {
 		pattern := inboundEnvelopeFailurePattern(err)
@@ -6130,9 +6132,8 @@ func (p *Proxy) handleFetch(w http.ResponseWriter, r *http.Request) {
 
 	if !result.Allowed {
 		if urlBlocked {
-			log.LogBlockedDetail(actx, result.Scanner, result.Reason, auditDetailFromResult(result))
 			p.recordDecision(config.ActionBlock, result.Scanner, result.Reason, "fetch", requestID)
-			emitFetchReceipt(receipt.EmitOpts{
+			recordedID := emitFetchReceipt(receipt.EmitOpts{
 				ActionID:            actionID,
 				Verdict:             config.ActionBlock,
 				Layer:               result.Scanner,
@@ -6152,6 +6153,7 @@ func (p *Proxy) handleFetch(w http.ResponseWriter, r *http.Request) {
 				TaintDecisionReason: fetchTaint.Result.Reason,
 				TaskOverrideApplied: fetchTaint.TaskOverrideApplied,
 			})
+			log.LogBlockedDetail(actx.WithDecisionEvidence(recordedID, cfg.CanonicalPolicyHash()), result.Scanner, result.Reason, auditDetailFromResult(result))
 			p.metrics.RecordBlocked(parsed.Hostname(), result.Scanner, time.Since(start), agentLabel)
 			status := http.StatusForbidden
 			if result.Scanner == scanner.ScannerRateLimit {
@@ -6191,9 +6193,8 @@ func (p *Proxy) handleFetch(w http.ResponseWriter, r *http.Request) {
 			recordAdaptiveUpgrade(log, p.metrics, adaptiveUpgrade{SessionKey: sessionKey, Level: session.EscalationLabel(sr.Level), FromAction: baseAction, ToAction: effectiveAction, Scanner: result.Scanner, ClientIP: clientIP, RequestID: requestID})
 			adaptiveDetail := fmt.Sprintf("%s (escalated by %s level=%s auto_recover_at=%s hint=%s)", result.Reason, adaptiveEnforcementLayer, session.EscalationLabel(sr.Level), sr.AutoRecoverAt.Format(time.RFC3339), adaptiveRecoverHint)
 			responseDetail := decide.AdaptiveBlockMessage(result.Scanner)
-			log.LogBlockedDetail(actx, adaptiveEnforcementLayer, adaptiveDetail+"; "+adaptiveAuditDetail(sr.recorder, cfg, adaptiveScopeForHost(parsed.Hostname()), result.Scanner), auditDetailFromResult(result))
 			p.metrics.RecordBlocked(parsed.Hostname(), result.Scanner, time.Since(start), agentLabel)
-			emitFetchReceipt(receipt.EmitOpts{
+			recordedID := emitFetchReceipt(receipt.EmitOpts{
 				ActionID:            receipt.NewActionID(),
 				Verdict:             config.ActionBlock,
 				Layer:               adaptiveEnforcementLayer,
@@ -6213,6 +6214,7 @@ func (p *Proxy) handleFetch(w http.ResponseWriter, r *http.Request) {
 				TaintDecisionReason: fetchTaint.Result.Reason,
 				TaskOverrideApplied: fetchTaint.TaskOverrideApplied,
 			})
+			log.LogBlockedDetail(actx.WithDecisionEvidence(recordedID, cfg.CanonicalPolicyHash()), adaptiveEnforcementLayer, adaptiveDetail+"; "+adaptiveAuditDetail(sr.recorder, cfg, adaptiveScopeForHost(parsed.Hostname()), result.Scanner), auditDetailFromResult(result))
 			escalatedStatus := http.StatusForbidden
 			if result.Scanner == scanner.ScannerRateLimit {
 				escalatedStatus = http.StatusTooManyRequests

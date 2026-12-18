@@ -149,16 +149,19 @@ func (p *Proxy) handleConnect(w http.ResponseWriter, r *http.Request) {
 	defer finishWarnings()
 	r = r.WithContext(warnCtx)
 	r = r.WithContext(context.WithValue(r.Context(), ctxKeyReceiptShard, selectedReceiptShard))
-	emitConnectReceipt := func(opts receipt.EmitOpts) {
+	emitConnectReceipt := func(opts receipt.EmitOpts) string {
 		if p.v3ReceiptsEnabled() && opts.Verdict == config.ActionBlock {
-			blockreason.SetRecordedReceipt(w.Header(), p.refuseEffect(r.Context(), cfg, opts, boundaryTunnelOpen))
-			return
+			id := p.refuseEffect(r.Context(), cfg, opts, boundaryTunnelOpen)
+			blockreason.SetRecordedReceipt(w.Header(), id)
+			return id
 		}
 		opts = withReceiptShard(opts, selectedReceiptShard)
 		opts = withReceiptConfig(opts, cfg)
 		if e := p.receiptEmitterPtr.Load(); e != nil && p.emitReceiptWithEmitter(opts, e) == nil {
 			blockreason.SetRecordedReceipt(w.Header(), opts.ActionID)
+			return opts.ActionID
 		}
+		return ""
 	}
 
 	if err := p.verifyInboundEnvelope(r, cfg); err != nil {
@@ -301,7 +304,7 @@ func (p *Proxy) handleConnect(w http.ResponseWriter, r *http.Request) {
 			MetricAgent: agentLabel,
 			Started:     start,
 			ActionID:    actionID,
-			Emit:        emitConnectReceipt,
+			Emit:        func(opts receipt.EmitOpts) { emitConnectReceipt(opts) },
 			Method:      http.MethodConnect,
 			Target:      connectReceiptTarget,
 			Transport:   TransportConnect,
@@ -527,8 +530,7 @@ func (p *Proxy) handleConnect(w http.ResponseWriter, r *http.Request) {
 			status = http.StatusTooManyRequests
 		}
 		if urlBlocked {
-			p.logger.LogBlockedDetail(targetCtx, result.Scanner, result.Reason, auditDetailFromResult(result))
-			emitConnectReceipt(receipt.EmitOpts{
+			recordedID := emitConnectReceipt(receipt.EmitOpts{
 				ActionID:  actionID,
 				Verdict:   config.ActionBlock,
 				Layer:     result.Scanner,
@@ -539,6 +541,7 @@ func (p *Proxy) handleConnect(w http.ResponseWriter, r *http.Request) {
 				RequestID: requestID,
 				Agent:     agent,
 			})
+			p.logger.LogBlockedDetail(targetCtx.WithDecisionEvidence(recordedID, cfg.CanonicalPolicyHash()), result.Scanner, result.Reason, auditDetailFromResult(result))
 			p.metrics.RecordTunnelBlocked(agentLabel)
 			if cfg.ExplainBlocksEnabled() && result.Hint != "" {
 				w.Header().Set("X-Pipelock-Hint", result.Hint)
@@ -1289,13 +1292,14 @@ func (p *Proxy) handleForwardHTTP(w http.ResponseWriter, r *http.Request) {
 	r = r.WithContext(context.WithValue(r.Context(), ctxKeyAgentAuth, string(id.Auth)))
 	refusalBoundary := boundaryUpstreamSend
 	var upstreamAdmitted bool
-	emitForwardReceipt := func(opts receipt.EmitOpts) {
+	emitForwardReceipt := func(opts receipt.EmitOpts) string {
 		if p.v3ReceiptsEnabled() && opts.Verdict == config.ActionBlock {
 			if upstreamAdmitted {
 				opts.ActionID = ""
 			}
-			blockreason.SetRecordedReceipt(w.Header(), p.refuseEffect(r.Context(), cfg, opts, refusalBoundary))
-			return
+			id := p.refuseEffect(r.Context(), cfg, opts, refusalBoundary)
+			blockreason.SetRecordedReceipt(w.Header(), id)
+			return id
 		}
 		opts = withReceiptShard(opts, selectedReceiptShard)
 		opts = withReceiptConfig(opts, cfg)
@@ -1306,7 +1310,9 @@ func (p *Proxy) handleForwardHTTP(w http.ResponseWriter, r *http.Request) {
 			if opts.Verdict == config.ActionBlock {
 				blockreason.SetRecordedReceipt(w.Header(), opts.ActionID)
 			}
+			return opts.ActionID
 		}
+		return ""
 	}
 	if err := p.verifyInboundEnvelope(r, cfg); err != nil {
 		p.logger.LogError(audit.NewMethodLogContext(r.Method), fmt.Errorf("inbound envelope verify rejected forward: %w", err))
@@ -1394,7 +1400,7 @@ func (p *Proxy) handleForwardHTTP(w http.ResponseWriter, r *http.Request) {
 			Hostname:    r.URL.Hostname(),
 			Started:     start,
 			ActionID:    actionID,
-			Emit:        emitForwardReceipt,
+			Emit:        func(opts receipt.EmitOpts) { emitForwardReceipt(opts) },
 			Method:      r.Method,
 			Target:      targetURL,
 			Transport:   TransportForward,
@@ -1603,8 +1609,7 @@ func (p *Proxy) handleForwardHTTP(w http.ResponseWriter, r *http.Request) {
 			status = http.StatusTooManyRequests
 		}
 		if urlBlocked {
-			p.logger.LogBlockedDetail(actx, result.Scanner, result.Reason, auditDetailFromResult(result))
-			emitForwardReceipt(receipt.EmitOpts{
+			recordedID := emitForwardReceipt(receipt.EmitOpts{
 				ActionID:  actionID,
 				Verdict:   config.ActionBlock,
 				Layer:     result.Scanner,
@@ -1615,6 +1620,7 @@ func (p *Proxy) handleForwardHTTP(w http.ResponseWriter, r *http.Request) {
 				RequestID: requestID,
 				Agent:     agent,
 			})
+			p.logger.LogBlockedDetail(actx.WithDecisionEvidence(recordedID, cfg.CanonicalPolicyHash()), result.Scanner, result.Reason, auditDetailFromResult(result))
 			p.metrics.RecordBlocked(r.URL.Hostname(), result.Scanner, time.Since(start), agentLabel)
 			if cfg.ExplainBlocksEnabled() && result.Hint != "" {
 				w.Header().Set("X-Pipelock-Hint", result.Hint)
@@ -3234,7 +3240,7 @@ func (p *Proxy) handleForwardHTTP(w http.ResponseWriter, r *http.Request) {
 		actionID: actionID, requestID: requestID, agent: agent, agentLabel: agentLabel,
 		clientIP: clientIP, targetURL: targetURL, receiptShard: selectedReceiptShard, isA2A: isA2A,
 		forwardTaint: forwardTaint, forwardAllowReceipt: forwardAllowReceipt,
-		emitForwardReceipt: emitForwardReceipt, withForwardRedaction: withForwardRedaction,
+		emitForwardReceipt: func(opts receipt.EmitOpts) { emitForwardReceipt(opts) }, withForwardRedaction: withForwardRedaction,
 		emitForwardAllowReceipt: emitForwardAllowReceipt, finishDownloadError: finishDownloadError,
 		forwardRec: forwardRec, observeResponseFindings: observeResponseFindings, hasFinding: hasFinding,
 		structuralExemption: result.IsStructuralExemption(), redirectExempt: redirectExempt, policyObserved: policyObserved,

@@ -77,6 +77,7 @@ type MCPDecision struct {
 
 	outcome            *TrackedRequestOutcome
 	retryV1NotAppended bool
+	denial             *mcpDenialAudit
 }
 
 // EmitMCPDecision emits the receipt and (optionally) injects the
@@ -233,6 +234,12 @@ func emitMCPDecision(
 			}
 		}
 		v1Emitted = err == nil
+		// Optional emitters can skip or absorb errors. Only a successful
+		// action receipt write supplies an ID for the terminal block.
+		if v1Emitted && d.denial != nil && verdict == config.ActionBlock {
+			d.denial.recordedID = d.Receipt.ActionID
+			d.denial.policyHash = d.Receipt.PolicyHash
+		}
 		if v1Emitted && d.outcome != nil && d.Receipt.DecisionPhase == receipt.DecisionPhaseIntent {
 			d.outcome.Receipt = d.Receipt
 			d.outcome.handle = &mcpOutcomeHandle{v1: receiptEmitter, v2: v2Emitter, required: d.RequiredMode}

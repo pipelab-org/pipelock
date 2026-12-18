@@ -128,6 +128,16 @@ func FormatOCSFEvent(event Event, deviceVersion string) string {
 	decisionType := eventDecisionType(event)
 	eventURL := ocsfURLFromEvent(event)
 
+	pipelock := map[string]any{
+		"event_type":    event.Type,
+		"severity":      event.Severity.String(),
+		"instance_id":   event.InstanceID,
+		"action":        action,
+		"decision_type": decisionType,
+		"agent_label":   ocsfTruncateString(eventAgent(event)),
+		"agent_auth":    eventAgentAuth(event),
+		"fields":        ocsfJSONValue(event.Fields),
+	}
 	record := ocsfDetectionFinding{
 		ActivityID:   ocsfActivityIDCreate,
 		ActivityName: ocsfActivityNameCreate,
@@ -164,19 +174,16 @@ func FormatOCSFEvent(event Event, deviceVersion string) string {
 		HTTPRequest:  ocsfHTTPRequestFromEvent(event),
 		StatusDetail: ocsfStringField(event.Fields, fieldReason, "error"),
 		Unmapped: map[string]any{
-			"pipelock": map[string]any{
-				"event_type":    event.Type,
-				"severity":      event.Severity.String(),
-				"instance_id":   event.InstanceID,
-				"action":        action,
-				"decision_type": decisionType,
-				"agent_label":   ocsfTruncateString(eventAgent(event)),
-				"agent_auth":    eventAgentAuth(event),
-				"fields":        ocsfJSONValue(event.Fields),
-			},
+			"pipelock": pipelock,
 		},
 	}
 
+	// The schema reserves top-level action_id for a numeric action code.
+	for _, key := range []string{"action_id", "policy_hash"} {
+		if value, ok := event.Fields[key].(string); ok && value != "" {
+			pipelock[key] = value
+		}
+	}
 	if record.ActionID == 0 {
 		record.Action = ""
 	}
@@ -423,6 +430,9 @@ func ocsfStringField(fields map[string]any, keys ...string) string {
 }
 
 func ocsfFindingUID(event Event) string {
+	if id, ok := event.Fields["action_id"].(string); ok && id != "" {
+		return id
+	}
 	sum := sha256.New()
 	_, _ = fmt.Fprintf(sum, "%s|%s|%s|", event.InstanceID, event.Type, event.Timestamp.UTC().Format(time.RFC3339Nano))
 	fields, err := json.Marshal(ocsfJSONValue(event.Fields))

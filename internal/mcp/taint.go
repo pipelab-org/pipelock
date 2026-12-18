@@ -566,6 +566,7 @@ func taintApprovalReason(decision taintDecision) string {
 }
 
 type mcpToolReceiptOpts struct {
+	denial  *mcpDenialAudit
 	Outcome *TrackedRequestOutcome
 	// ProxyOpts carries the scanner and policy snapshot that made this decision.
 	ProxyOpts        MCPProxyOpts
@@ -612,6 +613,7 @@ func emitMCPToolReceipt(opts mcpToolReceiptOpts) error {
 		return nil
 	}
 	if _, err := opts.ProxyOpts.emitAdmittedReceiptDecision(MCPDecision{
+		denial:         opts.denial,
 		Receipt:        opts.receiptOptions(),
 		RequireReceipt: opts.RequireReceipt || (opts.ProxyOpts.ReceiptGroup != nil && opts.RequireReceipts),
 		RequiredMode:   opts.RequireReceipts,

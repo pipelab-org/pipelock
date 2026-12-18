@@ -143,8 +143,10 @@ func scanHTTPInputDecision(msg []byte, logW io.Writer, sessionKey, auditSessionK
 				result.Blocked.v3RefusalSigned = result.Blocked.v3RefusalErr == nil
 				if result.Blocked.v3RefusalSigned {
 					result.Blocked.v3RefusalID = refusal.ActionID
+					denialAudit.recordedID = refusal.ActionID
 				}
 			}
+			denialAudit.policyHash = opts.PolicyHash
 			result.Blocked = inputMCPDenial(opts, denialAudit, result.Blocked)
 		}
 	}()
@@ -226,6 +228,7 @@ func scanHTTPInputDecision(msg []byte, logW io.Writer, sessionKey, auditSessionK
 			receiptShard = opts.ReceiptGroup.Shards.Admit(receiptShard)
 		}
 		receiptOpts := mcpToolReceiptOpts{
+			denial:            &denialAudit,
 			ProxyOpts:         opts,
 			Shard:             receiptShard,
 			Log:               logW,

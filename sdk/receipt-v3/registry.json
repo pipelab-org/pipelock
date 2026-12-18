@@ -84,11 +84,11 @@
       "fields": "`phase` is resolution. `hold` carries the original defer id as `hold.id` and records `hold.resolution_policy` and `hold.resolution_source`. The original hold carries `hold.policy` and any `hold.parent`. Set `hold.correction:true` when a later block replaces an allow. `session` is the authority session id and original id, omitted when empty. `taint` records authority user-broad, decision allow, and reason `defer_resolution`. An `ask` resolution requires the retained `approval_api` channel and `observed:true`. Omit `ask` for other resolution verdicts. `policy.source` is `request_snapshot` with the digest of the config revision that decided this action, retained from that revision; otherwise `unavailable` and `hash` is omitted. A hash read at emit from the live resolver is not that revision. `caller.authn` is `none`.",
       "when": "`config.ActionDefer` and `holdErr != nil`"
     },
-    "internal/mcp/input.go/ForwardScannedInput/emitReceiptDecision/d35c3bd7e89ba0dc": {
+    "internal/mcp/input.go/ForwardScannedInput/emitReceiptDecision/8e31a42d8b8c8701": {
       "fields": "`phase` and `effect_relation` record that no release is attempted, `policy.source` is `request_snapshot` with the digest of the config revision that decided this action, retained from that revision; otherwise `unavailable` and `hash` is omitted. A hash read at emit from the live resolver is not that revision, `caller.authn` is `none`, `taint` and `session` are copied when the intent or tool decision set them, and omitted when it did not, `redaction` is included when an applied rewrite carries its summary, and omitted otherwise.",
       "when": "`redactionCfg.Matcher != nil`. Records `ActionBlock`"
     },
-    "internal/mcp/input.go/ForwardScannedInput/emitReceiptDecision/dfce370971da9c96": {
+    "internal/mcp/input.go/ForwardScannedInput/emitReceiptDecision/3c2a5acd21071b7c": {
       "fields": "`phase` and `effect_relation` record that no release is attempted, `policy.source` is `request_snapshot` with the digest of the config revision that decided this action, retained from that revision; otherwise `unavailable` and `hash` is omitted. A hash read at emit from the live resolver is not that revision, `caller.authn` is `none`, `taint` and `session` are copied when the intent or tool decision set them, and omitted when it did not, `redaction` is included when an applied rewrite carries its summary, and omitted otherwise.",
       "when": "`redactErr != nil`. Records `ActionBlock`"
     },
@@ -392,7 +392,7 @@
       "fields": "`phase` and `effect_relation` from the decision that gates the request or frame send, `policy.source` is `request_snapshot` with the digest of the config revision that decided this action, retained from that revision; otherwise `unavailable` and `hash` is omitted. A hash read at emit from the live resolver is not that revision, `caller.authn` is `none`.",
       "when": "When `evalHeaderDLP` selects this receipt call"
     },
-    "internal/proxy/forward.go/(*Proxy).handleConnect/emitForwardDenial/2c491386d87dec0b": {
+    "internal/proxy/forward.go/(*Proxy).handleConnect/emitForwardDenial/22081f92221e9f46": {
       "fields": "`phase` and `effect_relation` record that no release is attempted, `policy.source` is `request_snapshot` with the digest of the config revision that decided this action, retained from that revision; otherwise `unavailable` and `hash` is omitted. A hash read at emit from the live resolver is not that revision, `caller.authn` is `none`.",
       "when": "When `handleConnect` selects this receipt call"
     },
@@ -448,7 +448,7 @@
       "fields": "`phase` and `effect_relation` from the decision that gates client delivery or stops the response, `policy.source` is `request_snapshot` with the digest of the config revision that decided this action, retained from that revision; otherwise `unavailable` and `hash` is omitted. A hash read at emit from the live resolver is not that revision, `caller.authn` is `none`, `shield` is included when the response summary is in scope, and omitted otherwise, `normalization` is included only when that decision built a text-normalization view, and omitted otherwise.",
       "when": "`!scanResult.Clean` and `cfg.FlightRecorder.RequireReceipts`"
     },
-    "internal/proxy/forward.go/(*Proxy).handleForwardHTTP/emitForwardDenial/c7eb3a73538c8d5e": {
+    "internal/proxy/forward.go/(*Proxy).handleForwardHTTP/emitForwardDenial/ef3e99776bad6e0b": {
       "fields": "`phase` and `effect_relation` record that no release is attempted, `policy.source` is `request_snapshot` with the digest of the config revision that decided this action, retained from that revision; otherwise `unavailable` and `hash` is omitted. A hash read at emit from the live resolver is not that revision, `caller.authn` is `none`.",
       "when": "When `handleForwardHTTP` selects this receipt call"
     },
@@ -1693,7 +1693,7 @@
     "internal/mcp/pipeline_decision.go/emitMCPStreamDiagnostic/emitReceiptDecision/88bca5215f825119": "Passes the caller's stream diagnostic to the selected writer as a single-phase warning.",
     "internal/mcp/proxy.go/emitMCPToolScanReceipt/emitReceiptDecision/3131d98507c2861f": "Carries the effect boundary and decision context selected by its caller.",
     "internal/mcp/response_receipt.go/confirmMCPResponseEffect/emitReceiptDecision/9f3251d32c5350e6": "Carries the effect boundary and decision context selected by its caller.",
-    "internal/mcp/taint.go/emitMCPToolReceipt/emitAdmittedReceiptDecision/2e5b75e1010d4e11": "Passes the caller's tool decision and its original shard admission to the shared writer.",
+    "internal/mcp/taint.go/emitMCPToolReceipt/emitAdmittedReceiptDecision/463af6237e733caa": "Passes the caller's tool decision and its original shard admission to the shared writer.",
     "internal/proxy/credential_audience.go/(*Proxy).emitAllowPathReceipt/emitCredentialAudienceReceiptWithFallback/588d17e86a5ec874": "Carries the effect boundary and decision context selected by its caller.",
     "internal/proxy/credential_audience.go/(*ReverseProxyHandler).emitAllowPathReceipt/emitCredentialAudienceReceiptWithFallback/935578f681ef5b0b": "Carries the effect boundary and decision context selected by its caller.",
     "internal/proxy/credential_audience.go/(*ReverseProxyHandler).emitAllowPathReceipt/emitGroupV2Receipt/d0bec78a1985948f": "Carries the effect boundary and decision context selected by its caller.",
@@ -1811,7 +1811,9 @@
     "internal/mcp/receipt_v3.go/(MCPProxyOpts).admitV3CardBatch/AdmitBatch/c4caa5d6d38146cd": "Admits the signature and baseline checks with the request policy and attribution supplied by the Agent Card producer.",
     "internal/proxy/receipt_v3.go/(*Proxy).admitV3CardAcceptance/AdmitBatch/0ed04b1b137c0426": "Admits the signature and baseline checks with the request policy and attribution supplied by the Agent Card producer.",
     "internal/mcp/defer_resolution.go/emitHoldFailureResolution/refuseV3HoldAdmission/8b9fd7b73dbf38ce": "Delegates v3 admission rejections to the approval-prompt producer.",
-    "internal/mcp/receipt_v3.go/(MCPProxyOpts).admitV3HeldSend/AdmitHeld/7d9f8862082670d7": "Passes the held upstream-send action and captured policy to the v3 effect gate."
+    "internal/mcp/receipt_v3.go/(MCPProxyOpts).admitV3HeldSend/AdmitHeld/7d9f8862082670d7": "Passes the held upstream-send action and captured policy to the v3 effect gate.",
+    "internal/proxy/forward.go/(*Proxy).handleForwardHTTP/emitForwardReceipt/914a713f88c0b2b9": "Adapts emitForwardReceipt's recorded-ID return value to the void forward-denial callback.",
+    "internal/proxy/forward.go/(*Proxy).handleForwardHTTP/emitForwardReceipt/914a713f88c0b2b9-2": "Adapts emitForwardReceipt's recorded-ID return value to the void forward-response-delivery callback."
   },
   "emit_sites": {
     "internal/mcp/receipt_v3.go/(*mcpV3ReplyWriter).admit/Admit/d930c207f6adb938": "downstream_delivery",
@@ -1821,8 +1823,8 @@
     "internal/mcp/defer_resolution.go/(*deferredReceiptSettlement).commitRelease/settleResult/fe65a6480ec69bdd": "upstream_send",
     "internal/mcp/defer_resolution.go/(*deferredReceiptSettlement).commitRelease/emitMCPToolReceipt/9527a1f960a23f9e": "upstream_send",
     "internal/mcp/input.go/ForwardScannedInput/emitHoldFailureResolution/c5e45125cddef802": "approval_prompt",
-    "internal/mcp/input.go/ForwardScannedInput/emitReceiptDecision/d35c3bd7e89ba0dc": "none",
-    "internal/mcp/input.go/ForwardScannedInput/emitReceiptDecision/dfce370971da9c96": "none",
+    "internal/mcp/input.go/ForwardScannedInput/emitReceiptDecision/8e31a42d8b8c8701": "none",
+    "internal/mcp/input.go/ForwardScannedInput/emitReceiptDecision/3c2a5acd21071b7c": "none",
     "internal/mcp/input.go/ForwardScannedInput/emitMCPToolReceipt/256763ef8d42b2fc": "upstream_send",
     "internal/mcp/input.go/ForwardScannedInput/settle/ebcc6adb666adb88": "upstream_send",
     "internal/mcp/input.go/ForwardScannedInput/settle/f05c94d6f607fb47": "upstream_send",
@@ -1898,7 +1900,7 @@
     "internal/mcp/proxy_ws.go/RunWSProxy/settle/33c9ea7f0e5b406b": "upstream_send",
     "internal/mcp/proxy_ws.go/RunWSProxy/settle/d4520d61e7fe7b9a": "upstream_send",
     "internal/proxy/bodyscan.go/(*Proxy).evalHeaderDLP/recordCredentialAudienceAllows/9c82ca7412ec77dc": "upstream_send",
-    "internal/proxy/forward.go/(*Proxy).handleConnect/emitForwardDenial/2c491386d87dec0b": "none",
+    "internal/proxy/forward.go/(*Proxy).handleConnect/emitForwardDenial/22081f92221e9f46": "none",
     "internal/proxy/forward.go/(*Proxy).handleConnect/emitOutcomeReceipt/f630c3466dd17a6c": "tunnel_open",
     "internal/proxy/forward.go/(*Proxy).handleConnect/emitRecordedReceipt/08c2d9350efbfe26": "tunnel_open",
     "internal/proxy/forward.go/(*Proxy).handleConnect/emitRequestPolicyReceipt/58c76ccbed0e20bf": "none",
@@ -1912,7 +1914,7 @@
     "internal/proxy/forward.go/(*Proxy).handleForwardHTTP/confirmResponseDecision/d778615028204812": "downstream_delivery",
     "internal/proxy/forward.go/(*Proxy).handleForwardHTTP/confirmResponseDecision/facaba1a6ae8d77b": "downstream_delivery",
     "internal/proxy/forward.go/(*Proxy).handleForwardHTTP/confirmResponseDecision/f6d57b59ce717e92": "downstream_delivery",
-    "internal/proxy/forward.go/(*Proxy).handleForwardHTTP/emitForwardDenial/c7eb3a73538c8d5e": "none",
+    "internal/proxy/forward.go/(*Proxy).handleForwardHTTP/emitForwardDenial/ef3e99776bad6e0b": "none",
     "internal/proxy/forward.go/(*Proxy).handleForwardHTTP/emitForwardReceipt/853e1c12af69eda0": "none",
     "internal/proxy/forward.go/(*Proxy).handleForwardHTTP/emitForwardReceipt/f333633a45481ee9": "none",
     "internal/proxy/forward.go/(*Proxy).handleForwardHTTP/emitForwardReceipt/3ef1f13562fbb3ab": "none",
