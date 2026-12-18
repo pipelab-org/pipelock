@@ -853,6 +853,10 @@ func uninspectableEncodedContentMatch() TextDLPMatch {
 }
 
 func (s *Scanner) scanTextDLPViews(ctx context.Context, text, cardView string, opts textDLPOptions) TextDLPResult {
+	return s.scanTextDLPViewsWithAllowance(ctx, text, cardView, opts, &assembledAllowance{})
+}
+
+func (s *Scanner) scanTextDLPViewsWithAllowance(ctx context.Context, text, cardView string, opts textDLPOptions, allowance *assembledAllowance) TextDLPResult {
 	borrowed := contextDecodes(ctx, true)
 	if borrowed != nil {
 		defer borrowed.endScan()
@@ -867,7 +871,6 @@ func (s *Scanner) scanTextDLPViews(ctx context.Context, text, cardView string, o
 	}
 	terminalInbound := !opts.receiptCards && (!opts.scanSecretLeak || inboundDirection(ctx))
 	kindInsensitive := s.reassemblyPlan != nil && s.reassemblyPlan.kindInsensitive
-	allowance := &assembledAllowance{}
 	originalDecodes := textDecodingMemo(shared, terminalInbound, allowance, kindInsensitive)
 	originalDecodes.arenaAllowed = arenaHeld
 	defer originalDecodes.releaseTextDecodingMemo()
@@ -905,7 +908,9 @@ func (s *Scanner) scanTextDLPViews(ctx context.Context, text, cardView string, o
 	if textDLPSinglePass && text == cardView && !s.hasDLPKeywords() {
 		usedCardOnlyShortcut := false
 		if shared != nil && !opts.receiptCards && opts.protocolSuffix == "" && len(s.canaryTokens) == 0 {
-			if assemB, ok := shared.checkNonCardClean(s, text, terminalInbound, origScanSecretLeak, opts.skipURLUserinfo); ok {
+			// The merged scan charges shared decodes once. A separate card
+			// pass can charge them again, so replay only zero-cost proofs.
+			if assemB, ok := shared.checkNonCardClean(s, text, terminalInbound, origScanSecretLeak, opts.skipURLUserinfo); ok && assemB == 0 {
 				cardAllowance := &assembledAllowance{used: assemB}
 				cardMemo := textDecodingMemo(shared, terminalInbound, cardAllowance, kindInsensitive)
 				cardMemo.arenaAllowed = arenaHeld
@@ -950,37 +955,25 @@ func (s *Scanner) scanTextDLPViews(ctx context.Context, text, cardView string, o
 		original = s.scanTextForDLPWithDecodes(ctx, text, opts, originalDecodes)
 		opts.patterns = textDLPCardPatterns
 		opts.scanSecretLeak = false
-		skippedCardPass := false
-		if shared != nil && text != cardView && !s.hasDLPKeywords() && !opts.receiptCards &&
-			opts.protocolSuffix == "" && len(s.canaryTokens) == 0 && isASCIIStreamSafe(cardView) {
-			if cardAssemB, ok := shared.checkCardClean(s, cardView, terminalInbound, opts.skipURLUserinfo); ok {
-				original = finishAssembled(original, originalDecodes)
-				terminalMemos = nil
-				if !original.Incomplete && !originalDecodes.incomplete && !originalDecodes.reassemblyIncomplete &&
-					ctx.Err() == nil && allowance.used+cardAssemB < maxDecodeTotalBytes {
-					allowance.used += cardAssemB
-					skippedCardPass = true
-				}
-			}
+		if arenaHeld && shared != nil && text != cardView && len(cardView) >= 2048 {
+			shared.syncMatchingArenaHeld(s, "__card_view__", 2, cardView)
 		}
-		if !skippedCardPass {
-			cardDecodes := originalDecodes
-			if text != cardView || s.hasGenericCardPatterns() {
-				typedDecodes := textDecodingMemo(shared, terminalInbound, allowance, kindInsensitive)
-				typedDecodes.arenaAllowed = arenaHeld
-				defer typedDecodes.releaseTextDecodingMemo()
-				typedDecodes.receiptDecodes = originalDecodes.receiptDecodes
-				typedDecodes.scanCtx = ctx
-				typedDecodes.scanStop = originalDecodes.scanStop
-				typedDecodes.reassemblyPatternLimit = textDLPCardPatterns
-				cardDecodes = typedDecodes
-				cardDecodes.cardText = true
-				terminalMemos = append(terminalMemos, typedDecodes)
-			}
-			cards := s.scanTextForDLPWithDecodes(ctx, cardView, opts, cardDecodes)
-			original.Matches = append(original.Matches, cards.Matches...)
-			original.InformationalMatches = append(original.InformationalMatches, cards.InformationalMatches...)
+		cardDecodes := originalDecodes
+		if text != cardView || s.hasGenericCardPatterns() {
+			typedDecodes := textDecodingMemo(shared, terminalInbound, allowance, kindInsensitive)
+			typedDecodes.arenaAllowed = arenaHeld
+			defer typedDecodes.releaseTextDecodingMemo()
+			typedDecodes.receiptDecodes = originalDecodes.receiptDecodes
+			typedDecodes.scanCtx = ctx
+			typedDecodes.scanStop = originalDecodes.scanStop
+			typedDecodes.reassemblyPatternLimit = textDLPCardPatterns
+			cardDecodes = typedDecodes
+			cardDecodes.cardText = true
+			terminalMemos = append(terminalMemos, typedDecodes)
 		}
+		cards := s.scanTextForDLPWithDecodes(ctx, cardView, opts, cardDecodes)
+		original.Matches = append(original.Matches, cards.Matches...)
+		original.InformationalMatches = append(original.InformationalMatches, cards.InformationalMatches...)
 	}
 	if !opts.receiptCards && (text != cardView || json.Valid([]byte(text))) {
 		for _, match := range s.corroboratedCardMatches(text) {
@@ -1102,10 +1095,6 @@ func (s *Scanner) scanTextDLPViews(ctx context.Context, text, cardView string, o
 	if shared != nil && !s.hasDLPKeywords() && !opts.receiptCards &&
 		opts.protocolSuffix == "" && len(s.canaryTokens) == 0 && !original.Incomplete && ctx.Err() == nil &&
 		!originalDecodes.incomplete && !originalDecodes.reassemblyIncomplete {
-		if len(original.Matches) == 0 && len(original.InformationalMatches) == 0 &&
-			len(originalDecodes.reassemblyProduced) == 0 && isASCIIStreamSafe(cardView) {
-			shared.recordCardClean(s, cardView, terminalInbound, opts.skipURLUserinfo, allowance.used)
-		}
 		if text != cardView {
 			allCard := true
 			for i := range original.Matches {
@@ -1244,6 +1233,9 @@ func (s *Scanner) scanTextForDLPDetectorsInner(ctx context.Context, text string,
 	text = decodes.rememberGraphTransform(beforeRedaction, text, assembledPayloadRedactExamples)
 	decodes.reassemblyDerive(beforeRedaction, text)
 	cleaned := decodes.normalize(text)
+	if decodes != nil && decodes.cardText && decodes.arenaAllowed && decodes.shared != nil && cleaned != text && len(cleaned) >= 2048 {
+		decodes.shared.syncMatchingArenaHeld(s, "__card_norm__", 2, cleaned)
+	}
 	positions = newMatchingView(cleaned, s.dlpMatchingLiterals)
 	if decodes != nil {
 		priorKeywordUnit, priorKeywordInput := decodes.keywordUnit, decodes.keywordInput

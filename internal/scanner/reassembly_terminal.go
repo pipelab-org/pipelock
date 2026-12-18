@@ -136,9 +136,21 @@ func compileAssembledPlan(p *reassemblyPlan) (*assembledPlan, error) {
 		// The admission unit is the existing normalizer cap. Under independent
 		// folded ASCII bytes, sum assembledEmissionRatio*(2/256)^length over the literal set.
 		// One expected cue per cap-sized raw region gives a three-byte minimum.
-		rate := 0.0
-		for _, lit := range literals {
-			rate += assembledEmissionRatio * math.Pow(1.0/128, float64(len(lit)))
+		literalCueRate := func(lits []string) float64 {
+			r := 0.0
+			for _, lit := range lits {
+				r += assembledEmissionRatio * math.Pow(1.0/128, float64(len(lit)))
+			}
+			return r
+		}
+		rate := literalCueRate(literals)
+		if kind == 0 && (len(literals) == 0 || rate > 1.0/float64(maxReassembledTokenLen)) && !slices.ContainsFunc(a.shapes, func(shape *assembledShape) bool { return shape.id == id }) {
+			if extended := reassemblyExtendedLeadingLiterals(anchors); len(extended) > 0 && !slices.ContainsFunc(extended, func(lit string) bool { return strings.ContainsRune(lit, utf8.RuneError) }) {
+				if extRate := literalCueRate(extended); extRate <= 1.0/float64(maxReassembledTokenLen) && (len(literals) == 0 || extRate < rate) {
+					literals = extended
+					rate = extRate
+				}
+			}
 		}
 		// A finite grammar without an admitted raw literal can join the
 		// paired screen when its syntax supplies a positive run bound.
@@ -284,6 +296,7 @@ type (
 		incomplete      bool
 		produced        map[assembledIdentity]struct{}
 		admitted        bool
+		nestedEscape    bool // A changed escape view needs a charge beyond outer hex.
 		admissionOnly   bool
 		recheckMask     uint8
 		keywordAdmitted bool
@@ -605,6 +618,62 @@ func (p *reassemblyPlan) admitsAssembledView(text string) bool {
 	return probe.admitted || p.assembled.nestedHex && assembledOuterAdmits(p, text)
 }
 
+// admitsAssembledView checks whether text can admit any lane or nested hex
+// layer under m's immutable pattern-set limit, reusing StreamPhaseArena,
+// laneViews, and empty-layer cache entries when available.
+func (m *decodingMemo) admitsAssembledView(text string, arenaWin arenaWindowBinding, arenaOK bool) bool {
+	p := m.reassemblyPlan
+	patterns := m.reassemblyPatternLimit
+	probe := assembledBudget{admissionOnly: true, patterns: patterns}
+	if arenaOK {
+		if _, handled := arenaWin.arena.AssembledLayerWindow(text, arenaWin.rawL, arenaWin.rawR, &probe, 0); handled {
+			if probe.admitted {
+				return true
+			}
+			if !p.assembled.nestedHex {
+				return false
+			}
+			if admits, ok := arenaWin.arena.OuterHexAdmits(arenaWin.rawL, arenaWin.rawR); ok {
+				return admits
+			}
+			return assembledOuterAdmits(p, text)
+		}
+	}
+	cacheAllowed := m.allowEmptyCache(text, arenaOK)
+	key := assembledEmptyKey{p, text, patterns, false}
+	if cacheAllowed {
+		if entry, ok := p.emptyEntry(key); ok {
+			if entry.flags&emptyTerminalFlagNoNested != 0 {
+				return false
+			}
+			if entry.flags&emptyTerminalFlagLayerClean != 0 {
+				return p.assembled.nestedHex && assembledOuterAdmits(p, text)
+			}
+		}
+	}
+	if !arenaOK && m.shared != nil && m.arenaAllowed {
+		if ref, ok := m.shared.lookupLaneView(text); ok {
+			assembledLayerWithLane(p, text, &probe, 0, ref.lane, ref.bBase, ref.bEnd, ref.gen)
+		} else {
+			assembledLayer(p, text, &probe, 0)
+		}
+	} else {
+		assembledLayer(p, text, &probe, 0)
+	}
+	if probe.admitted {
+		return true
+	}
+	nested := p.assembled.nestedHex && assembledOuterAdmits(p, text)
+	if cacheAllowed {
+		flags := emptyTerminalFlagLayerClean
+		if !nested {
+			flags |= emptyTerminalFlagNoNested
+		}
+		p.rememberEmptyFlags(key, flags, 0)
+	}
+	return nested
+}
+
 type assembledScratch struct {
 	tape        phaseTape
 	shapeStates []uint64
@@ -670,18 +739,23 @@ func assembledLayerWithLane(p *reassemblyPlan, text string, budget *assembledBud
 	if useZeroCue {
 		lane.mu.Lock()
 		if lane.gen == laneGen {
+			bestOverlap := 0
 			for i := range lane.zeroCue {
 				e := lane.zeroCue[i]
 				if e.plan == p && e.gen == laneGen && e.patternSet == uint8(patternSet) && e.decoderOnly == budget.decoderOnly && (e.zeroMask != 0 || e.zeroAdmitMask != 0) {
 					if bBase >= e.prevBase && bEnd <= e.prevEnd {
 						cachedZC = e
 						zcContained = true
+						zcOverlap = false
 						break
 					}
-					if bBase >= e.prevBase && bBase < e.prevEnd && bEnd > e.prevEnd && e.prevEnd-bBase >= 64 {
-						cachedZC = e
-						zcOverlap = true
-						break
+					if bBase >= e.prevBase && bBase < e.prevEnd && bEnd > e.prevEnd {
+						ov := e.prevEnd - bBase
+						if ov >= 64 && ov > bestOverlap {
+							cachedZC = e
+							zcOverlap = true
+							bestOverlap = ov
+						}
 					}
 				}
 			}
@@ -1059,9 +1133,9 @@ func assembledLayerWithLane(p *reassemblyPlan, text string, budget *assembledBud
 		}
 		hasURLDiff := false
 		nGroups := len(groups)
-		var g0, g1, g2, g3 *assembledShapeGroup
-		var s0, s1, s2, s3 uint64
-		if nGroups >= 1 && nGroups <= 4 {
+		var g0, g1, g2, g3, g4, g5, g6, g7 *assembledShapeGroup
+		var s0, s1, s2, s3, s4, s5, s6, s7 uint64
+		if nGroups >= 1 && nGroups <= 8 {
 			g0, s0 = &groups[0], shapeStates[0]
 			if nGroups >= 2 {
 				g1, s1 = &groups[1], shapeStates[1]
@@ -1069,8 +1143,20 @@ func assembledLayerWithLane(p *reassemblyPlan, text string, budget *assembledBud
 			if nGroups >= 3 {
 				g2, s2 = &groups[2], shapeStates[2]
 			}
-			if nGroups == 4 {
+			if nGroups >= 4 {
 				g3, s3 = &groups[3], shapeStates[3]
+			}
+			if nGroups >= 5 {
+				g4, s4 = &groups[4], shapeStates[4]
+			}
+			if nGroups >= 6 {
+				g5, s5 = &groups[5], shapeStates[5]
+			}
+			if nGroups >= 7 {
+				g6, s6 = &groups[6], shapeStates[6]
+			}
+			if nGroups == 8 {
+				g7, s7 = &groups[7], shapeStates[7]
 			}
 		}
 		for chunkStart := 0; chunkStart < len(text); chunkStart += responseBodyContextCheckBytes {
@@ -1131,6 +1217,88 @@ func assembledLayerWithLane(p *reassemblyPlan, text string, budget *assembledBud
 					}
 					if hits := g3.step(pos, vi, &s3); hits != 0 {
 						handleShapeHits(3, hits, v)
+					}
+				case 5:
+					if hits := g0.step(pos, vi, &s0); hits != 0 {
+						handleShapeHits(0, hits, v)
+					}
+					if hits := g1.step(pos, vi, &s1); hits != 0 {
+						handleShapeHits(1, hits, v)
+					}
+					if hits := g2.step(pos, vi, &s2); hits != 0 {
+						handleShapeHits(2, hits, v)
+					}
+					if hits := g3.step(pos, vi, &s3); hits != 0 {
+						handleShapeHits(3, hits, v)
+					}
+					if hits := g4.step(pos, vi, &s4); hits != 0 {
+						handleShapeHits(4, hits, v)
+					}
+				case 6:
+					if hits := g0.step(pos, vi, &s0); hits != 0 {
+						handleShapeHits(0, hits, v)
+					}
+					if hits := g1.step(pos, vi, &s1); hits != 0 {
+						handleShapeHits(1, hits, v)
+					}
+					if hits := g2.step(pos, vi, &s2); hits != 0 {
+						handleShapeHits(2, hits, v)
+					}
+					if hits := g3.step(pos, vi, &s3); hits != 0 {
+						handleShapeHits(3, hits, v)
+					}
+					if hits := g4.step(pos, vi, &s4); hits != 0 {
+						handleShapeHits(4, hits, v)
+					}
+					if hits := g5.step(pos, vi, &s5); hits != 0 {
+						handleShapeHits(5, hits, v)
+					}
+				case 7:
+					if hits := g0.step(pos, vi, &s0); hits != 0 {
+						handleShapeHits(0, hits, v)
+					}
+					if hits := g1.step(pos, vi, &s1); hits != 0 {
+						handleShapeHits(1, hits, v)
+					}
+					if hits := g2.step(pos, vi, &s2); hits != 0 {
+						handleShapeHits(2, hits, v)
+					}
+					if hits := g3.step(pos, vi, &s3); hits != 0 {
+						handleShapeHits(3, hits, v)
+					}
+					if hits := g4.step(pos, vi, &s4); hits != 0 {
+						handleShapeHits(4, hits, v)
+					}
+					if hits := g5.step(pos, vi, &s5); hits != 0 {
+						handleShapeHits(5, hits, v)
+					}
+					if hits := g6.step(pos, vi, &s6); hits != 0 {
+						handleShapeHits(6, hits, v)
+					}
+				case 8:
+					if hits := g0.step(pos, vi, &s0); hits != 0 {
+						handleShapeHits(0, hits, v)
+					}
+					if hits := g1.step(pos, vi, &s1); hits != 0 {
+						handleShapeHits(1, hits, v)
+					}
+					if hits := g2.step(pos, vi, &s2); hits != 0 {
+						handleShapeHits(2, hits, v)
+					}
+					if hits := g3.step(pos, vi, &s3); hits != 0 {
+						handleShapeHits(3, hits, v)
+					}
+					if hits := g4.step(pos, vi, &s4); hits != 0 {
+						handleShapeHits(4, hits, v)
+					}
+					if hits := g5.step(pos, vi, &s5); hits != 0 {
+						handleShapeHits(5, hits, v)
+					}
+					if hits := g6.step(pos, vi, &s6); hits != 0 {
+						handleShapeHits(6, hits, v)
+					}
+					if hits := g7.step(pos, vi, &s7); hits != 0 {
+						handleShapeHits(7, hits, v)
 					}
 				default:
 					for j := range groups {
@@ -1193,18 +1361,43 @@ func assembledLayerWithLane(p *reassemblyPlan, text string, budget *assembledBud
 		lane.mu.Lock()
 		if lane.gen == laneGen {
 			slot := -1
+			emptySlot := -1
+			narrowestSlot := -1
+			narrowestSpan := int(^uint(0) >> 1)
 			for i := range lane.zeroCue {
 				e := lane.zeroCue[i]
-				if e.plan == p && e.gen == laneGen && e.patternSet == uint8(patternSet) && e.decoderOnly == budget.decoderOnly {
-					slot = i
-					break
-				}
 				if e.plan == nil || e.gen != laneGen {
-					slot = i
+					if emptySlot < 0 {
+						emptySlot = i
+					}
+					continue
+				}
+				if e.plan == p && e.gen == laneGen && e.patternSet == uint8(patternSet) && e.decoderOnly == budget.decoderOnly {
+					// Same-tier update (shifted rolling window or strictly wider window):
+					// never let a narrow suffix window (e.g. 4 KB fixed) overwrite a
+					// wide rolling window (e.g. 18 KB joined) on the same lane.
+					baseDiff := bBase - e.prevBase
+					if baseDiff < 0 {
+						baseDiff = -baseDiff
+					}
+					if (bBase <= e.prevBase && bEnd >= e.prevEnd) || baseDiff <= 2048 {
+						slot = i
+						break
+					}
+				}
+				if span := e.prevEnd - e.prevBase; span < narrowestSpan {
+					narrowestSpan = span
+					narrowestSlot = i
 				}
 			}
 			if slot < 0 {
-				slot = 0
+				if emptySlot >= 0 {
+					slot = emptySlot
+				} else if narrowestSlot >= 0 {
+					slot = narrowestSlot
+				} else {
+					slot = 0
+				}
 			}
 			lane.zeroCue[slot] = ent
 		}

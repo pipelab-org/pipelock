@@ -29,6 +29,7 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/extract"
 	"github.com/luckyPipewrench/pipelock/internal/metrics"
 	"github.com/luckyPipewrench/pipelock/internal/scanner"
+	"github.com/luckyPipewrench/pipelock/internal/testrules"
 )
 
 const (
@@ -310,6 +311,14 @@ func BenchmarkScanRequestBodyLongTranscript(b *testing.B) {
 // Include escape-heavy natural text and tool schemas: a prose transcript alone
 // understates the work performed for code and structured agent histories.
 func BenchmarkScanRequestBodyAgentHistory(b *testing.B) {
+	benchmarkRequestHistory(b, false)
+}
+
+func BenchmarkScanRequestBodyHealthcare(b *testing.B) {
+	benchmarkRequestHistory(b, true)
+}
+
+func benchmarkRequestHistory(b *testing.B, bundled bool) {
 	const markdown = "## Report files\n\n| File | State | Version |\n|---|---|---|\n| output.json | reviewed | 3 |\n\n" +
 		"The report contains a row for each ordinary operation. " +
 		"[Report details](https://api.vendor.example/reports?state=ready%20items&page=3)\n\n" +
@@ -328,9 +337,15 @@ func BenchmarkScanRequestBodyAgentHistory(b *testing.B) {
 		{name: "tools_256KiB", content: markdown + source, bytes: 256 << 10},
 		{name: "tools_known_value_256KiB", content: markdown + source, bytes: 256 << 10, knownSecret: true},
 	} {
+		if bundled && (tc.knownSecret || tc.bytes <= 64<<10) {
+			continue
+		}
 		b.Run(tc.name, func(b *testing.B) {
 			cfg := testScannerConfig()
 			cfg.DLP.ScanEnv = false
+			if bundled {
+				testrules.MergeHealthcare(b, cfg)
+			}
 			if tc.knownSecret {
 				path := filepath.Join(b.TempDir(), "synthetic-secrets")
 				if err := os.WriteFile(path, []byte(highEntropyFiller(40)+"\n"), 0o600); err != nil {

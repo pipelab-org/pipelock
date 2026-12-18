@@ -390,3 +390,90 @@ func TestIndexASCIIFold(t *testing.T) {
 		}
 	}
 }
+
+// Compare admission itself, including conservative positives. A changed
+// admission can change later inspection work even when no regex matches.
+func TestRegexShapeGateRunParity(t *testing.T) {
+	checkRunParity(t, shapeGateSubjects(t))
+}
+
+// CheckBundleRunParity exercises gates built by the runtime bundle loader.
+func CheckBundleRunParity(t *testing.T, sc *Scanner) {
+	t.Helper()
+	var subjects []shapeGateSubject
+	for _, p := range sc.dlpPatterns {
+		if p.shapeGate == nil {
+			continue
+		}
+		tree, err := syntax.Parse(p.re.String(), syntax.Perl)
+		if err != nil {
+			t.Fatal(err)
+		}
+		subjects = append(subjects, shapeGateSubject{p.name, p.re, tree, p.shapeGate})
+	}
+	checkRunParity(t, subjects)
+}
+
+func checkRunParity(t *testing.T, subjects []shapeGateSubject) {
+	t.Helper()
+	rng := newTestRand(510)
+	for _, subject := range subjects {
+		g := subject.gate
+		for range 100 {
+			var b strings.Builder
+			generateShapeMatch(rng, subject.tree, &b)
+			alphabet := "aA0_9 :.-/x\xff"
+			noise := func() string {
+				var s strings.Builder
+				for range rng.IntN(3*g.minLen + 1) {
+					s.WriteByte(alphabet[rng.IntN(len(alphabet))])
+				}
+				return s.String()
+			}
+			text := noise() + b.String() + noise()
+			if rng.IntN(2) == 0 {
+				text = noise() + text + noise() + b.String()
+			}
+			if got, want := g.admits(text), referenceShapeAdmission(g, text); got != want {
+				t.Fatalf("%s admission %v, want %v for %q", subject.name, got, want, text)
+			}
+		}
+	}
+}
+
+func referenceShapeAdmission(g *regexShapeGate, text string) bool {
+	for _, r := range g.nonASCII {
+		if strings.ContainsRune(text, r) {
+			return true
+		}
+	}
+	for start := 0; start < len(text); {
+		end := start
+		digits := 0
+		valid := true
+		for end < len(text) {
+			c := text[end]
+			if g.wholeWord && !asciiWordBytes.has(c) || !g.wholeWord && !g.class.has(c) {
+				break
+			}
+			if !g.class.has(c) || g.wholeWord && end-start < len(g.positions) && !g.positions[end-start].has(c) {
+				valid = false
+			}
+			if c >= '0' && c <= '9' {
+				digits++
+			}
+			end++
+		}
+		run := text[start:end]
+		if g.wholeWord {
+			valid = valid && (g.maxLen < 0 || len(run) <= g.maxLen)
+		} else {
+			valid = g.hasLeadingStart(run)
+		}
+		if valid && len(run) >= g.minLen && digits >= int(g.minDigits) && g.containsLiteral(run) {
+			return true
+		}
+		start = end + 1
+	}
+	return false
+}

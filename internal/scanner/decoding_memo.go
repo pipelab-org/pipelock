@@ -429,9 +429,6 @@ type sharedDecodes struct {
 	nonCardCleanSecret   bool
 	nonCardCleanSkipUser bool
 	nonCardCleanAssemB   int
-	cardClean            [4]cardCleanEntry
-	cardCleanNext        int
-	cardCleanCount       int
 	work                 *sharedDLPWork // set only on non-pooled stores used by tests
 	beforePublish        func()         // test hook run before cache publication
 }
@@ -547,9 +544,6 @@ func WithStreamSharedDecodes(ctx context.Context) (context.Context, func(), func
 		clear(shared.laneViews)
 		shared.nonCardCleanScanner = nil
 		shared.nonCardCleanText = ""
-		clear(shared.cardClean[:])
-		shared.cardCleanNext = 0
-		shared.cardCleanCount = 0
 		if shared.ephemeralPayloadBytes > 0 {
 			shared.store.retainedBytes = max(0, shared.store.retainedBytes-shared.ephemeralPayloadBytes)
 			shared.ephemeralPayloadBytes = 0
@@ -567,6 +561,7 @@ func WithStreamSharedDecodes(ctx context.Context) (context.Context, func(), func
 		if shared.store.retainedBytes > streamSharedMaxRetained ||
 			len(shared.store.views)+len(shared.store.normalized) > streamSharedMaxViews ||
 			len(shared.shortDecodedMatches) > streamSharedMaxShortMatch ||
+			shared.shortDecodedBytes > streamSharedMaxRetained/2 ||
 			shared.seedCleanBytes > maxDecodeTotalBytes/2 {
 			shared.clearAllLocked()
 			shared.store.retainedBytes = cap(shared.loweredValues) * loweredViewSize
@@ -600,9 +595,6 @@ func (s *sharedDecodes) clearAllLocked() {
 	clear(s.laneViews)
 	s.nonCardCleanScanner = nil
 	s.nonCardCleanText = ""
-	clear(s.cardClean[:])
-	s.cardCleanNext = 0
-	s.cardCleanCount = 0
 }
 
 func (s *sharedDecodes) clearArenasLocked() {
@@ -624,60 +616,6 @@ func (s *sharedDecodes) clearArenasLocked() {
 	clear(s.binarySeedClean[:])
 	s.binarySeedCleanNext = 0
 	s.binarySeedCleanCnt = 0
-}
-
-type cardCleanEntry struct {
-	scanner  *Scanner
-	cardView string
-	inbound  bool
-	skipUser bool
-	assemB   int
-}
-
-func (s *sharedDecodes) recordCardClean(sc *Scanner, cardView string, inbound, skipURLUserinfo bool, assemB int) {
-	if s == nil || sc == nil || cardView == "" {
-		return
-	}
-	s.mu.Lock()
-	for i := range s.cardCleanCount {
-		e := &s.cardClean[i]
-		if e.scanner == sc && e.inbound == inbound && e.skipUser == skipURLUserinfo && e.cardView == cardView {
-			if assemB > e.assemB {
-				e.assemB = assemB
-			}
-			s.mu.Unlock()
-			return
-		}
-	}
-	s.cardClean[s.cardCleanNext] = cardCleanEntry{
-		scanner:  sc,
-		cardView: cardView,
-		inbound:  inbound,
-		skipUser: skipURLUserinfo,
-		assemB:   assemB,
-	}
-	s.cardCleanNext = (s.cardCleanNext + 1) % len(s.cardClean)
-	if s.cardCleanCount < len(s.cardClean) {
-		s.cardCleanCount++
-	}
-	s.mu.Unlock()
-}
-
-func (s *sharedDecodes) checkCardClean(sc *Scanner, cardView string, inbound, skipURLUserinfo bool) (int, bool) {
-	if s == nil || sc == nil || cardView == "" {
-		return 0, false
-	}
-	s.mu.Lock()
-	for i := range s.cardCleanCount {
-		e := &s.cardClean[i]
-		if e.scanner == sc && e.inbound == inbound && e.skipUser == skipURLUserinfo && e.cardView == cardView {
-			assemB := e.assemB
-			s.mu.Unlock()
-			return assemB, true
-		}
-	}
-	s.mu.Unlock()
-	return 0, false
 }
 
 func (s *sharedDecodes) recordNonCardClean(sc *Scanner, text string, inbound, scanSecretLeak, skipURLUserinfo bool, assemB int) {
@@ -1091,7 +1029,7 @@ func (s *sharedDecodes) registerArenaSubWindow(sc *Scanner, slot, sub string) {
 		return
 	}
 	if rawL, rawR, ok := arena.SubWindowLocate(sub); ok {
-		s.arenaWindows = append(s.arenaWindows, arenaWindowBinding{text: sub, arena: arena, shared: s, rawL: rawL, rawR: rawR})
+		s.arenaWindows = append(s.arenaWindows, arenaWindowBinding{text: sub, arena: arena, shared: s, rawL: rawL, rawR: rawR, gen: arena.gen})
 	}
 }
 
@@ -1174,6 +1112,13 @@ func (s *sharedDecodes) syncArenaWindow(sc *Scanner, slot, joined, fixedSuffix s
 		return
 	}
 	defer s.arenaMu.Unlock()
+	s.syncArenaWindowHeld(sc, slot, joined, fixedSuffix)
+}
+
+func (s *sharedDecodes) syncArenaWindowHeld(sc *Scanner, slot, joined, fixedSuffix string) {
+	if sc == nil || sc.reassemblyPlan == nil || len(joined) < 256 || len(joined) > maxAssembledPredecodeBytes {
+		return
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if !s.streamScoped {
@@ -1203,12 +1148,70 @@ func (s *sharedDecodes) syncArenaWindow(sc *Scanner, slot, joined, fixedSuffix s
 	if !ok {
 		return
 	}
-	s.arenaWindows = append(s.arenaWindows, arenaWindowBinding{text: joined, arena: arena, shared: s, rawL: rawL, rawR: rawR})
+	s.arenaWindows = append(s.arenaWindows, arenaWindowBinding{text: joined, arena: arena, shared: s, rawL: rawL, rawR: rawR, gen: arena.gen})
 	if fixedSuffix != "" {
 		if fL, fR, fok := arena.SubWindowSuffix(fixedSuffix); fok {
-			s.arenaWindows = append(s.arenaWindows, arenaWindowBinding{text: fixedSuffix, arena: arena, shared: s, rawL: fL, rawR: fR})
+			s.arenaWindows = append(s.arenaWindows, arenaWindowBinding{text: fixedSuffix, arena: arena, shared: s, rawL: fL, rawR: fR, gen: arena.gen})
 		}
 	}
+}
+
+// syncMatchingArenaHeld routes an auxiliary rolling window (such as cardView or
+// normalized card text) to an existing slot whose active slab it extends, or
+// allocates a fresh slot up to maxSlots, without evicting/thrashing unrelated
+// rolling streams. Caller must already hold s.arenaMu.
+func (s *sharedDecodes) syncMatchingArenaHeld(sc *Scanner, slotPrefix string, maxSlots int, text string) {
+	if sc == nil || sc.reassemblyPlan == nil || len(text) < 256 || len(text) > maxAssembledPredecodeBytes || maxSlots <= 0 {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.streamScoped {
+		return
+	}
+	if s.arenaScanner != sc {
+		clear(s.arenas)
+		clear(s.arenaWindows)
+		s.arenaWindows = s.arenaWindows[:0]
+		s.arenaScanner = sc
+	}
+	for i := len(s.arenaWindows) - 1; i >= 0; i-- {
+		w := s.arenaWindows[i]
+		if w.live() && w.arena.plan == sc.reassemblyPlan && len(w.text) == len(text) && w.text == text {
+			return
+		}
+	}
+	var matched *StreamPhaseArena
+	emptySlot := ""
+	for i := range maxSlots {
+		slot := slotPrefix + string(byte('0'+i))
+		if a := s.arenas[slot]; a != nil {
+			if a.CanExtendTail(text) {
+				matched = a
+				break
+			}
+		} else if emptySlot == "" {
+			emptySlot = slot
+		}
+	}
+	if matched == nil {
+		if emptySlot == "" || len(s.arenas) >= maxStreamPhaseArenas {
+			return
+		}
+		matched = NewStreamPhaseArena(sc.reassemblyPlan)
+		if matched == nil {
+			return
+		}
+		if s.arenas == nil {
+			s.arenas = make(map[string]*StreamPhaseArena, maxStreamPhaseArenas)
+		}
+		s.arenas[emptySlot] = matched
+	}
+	rawL, rawR, ok := matched.SyncTail(text)
+	if !ok {
+		return
+	}
+	s.arenaWindows = append(s.arenaWindows, arenaWindowBinding{text: text, arena: matched, shared: s, rawL: rawL, rawR: rawR, gen: matched.gen})
 }
 
 func (s *sharedDecodes) lookupArenaWindowFor(text string, plan *reassemblyPlan) (arenaWindowBinding, bool) {
@@ -1219,7 +1222,7 @@ func (s *sharedDecodes) lookupArenaWindowFor(text string, plan *reassemblyPlan) 
 	defer s.mu.Unlock()
 	for i := len(s.arenaWindows) - 1; i >= 0; i-- {
 		w := s.arenaWindows[i]
-		if w.arena != nil && (plan == nil || w.arena.plan == plan) && len(w.text) == len(text) && w.text == text {
+		if w.live() && (plan == nil || w.arena.plan == plan) && len(w.text) == len(text) && w.text == text {
 			return w, true
 		}
 	}
@@ -1227,14 +1230,14 @@ func (s *sharedDecodes) lookupArenaWindowFor(text string, plan *reassemblyPlan) 
 	// prior tail, bisect prefix tail[:mid], or 512-byte field suffix).
 	for i := len(s.arenaWindows) - 1; i >= 0; i-- {
 		w := s.arenaWindows[i]
-		if w.arena == nil || (plan != nil && w.arena.plan != plan) || len(text) > w.rawR-w.rawL {
+		if !w.live() || (plan != nil && w.arena.plan != plan) || len(text) > w.rawR-w.rawL {
 			continue
 		}
 		if strings.HasPrefix(w.text, text) {
-			return arenaWindowBinding{text: text, arena: w.arena, shared: w.shared, rawL: w.rawL, rawR: w.rawL + len(text)}, true
+			return arenaWindowBinding{text: text, arena: w.arena, shared: w.shared, rawL: w.rawL, rawR: w.rawL + len(text), gen: w.gen}, true
 		}
 		if strings.HasSuffix(w.text, text) {
-			return arenaWindowBinding{text: text, arena: w.arena, shared: w.shared, rawL: w.rawR - len(text), rawR: w.rawR}, true
+			return arenaWindowBinding{text: text, arena: w.arena, shared: w.shared, rawL: w.rawR - len(text), rawR: w.rawR, gen: w.gen}, true
 		}
 	}
 	return arenaWindowBinding{}, false
@@ -1267,10 +1270,10 @@ func (s *sharedDecodes) decodeDetailedAfterWithArena(key decodingMemoKey, prior,
 		return cached, true
 	}
 	var result memoDecode
+	var arenaWin *arenaWindowBinding
 	if prior.matches(key) {
 		result = prior.memoDecode
 	} else {
-		var arenaWin *arenaWindowBinding
 		var arenaShared *sharedDecodes
 		if allowArena {
 			arenaShared = s
@@ -1296,11 +1299,12 @@ func (s *sharedDecodes) decodeDetailedAfterWithArena(key decodingMemoKey, prior,
 	_, existed := s.store.views[key]
 	if !existed {
 		retainKey := key
-		if s.streamScoped && len(retainKey.text) <= streamSharedMaxKeyBytes {
+		ephemeral := s.streamScoped && (len(retainKey.text) > streamSharedMaxKeyBytes || arenaWin != nil)
+		if s.streamScoped && !ephemeral {
 			retainKey.text = strings.Clone(retainKey.text)
 		}
 		s.store.retainDecodeResult(retainKey, result)
-		if s.streamScoped && len(retainKey.text) > streamSharedMaxKeyBytes {
+		if ephemeral {
 			if _, added := s.store.views[retainKey]; added {
 				s.ephemeralViews = append(s.ephemeralViews, ephemeralViewEntry{key: retainKey, cost: s.store.retainedBytes - before})
 			}

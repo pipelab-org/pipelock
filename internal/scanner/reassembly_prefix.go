@@ -46,6 +46,155 @@ func reassemblyCueAnchors(tree *syntax.Regexp) []string {
 	return out
 }
 
+// reassemblyExtendedLeadingLiterals enumerates leading literals while continuing
+// concatenation through complete branches of an alternation (e.g.
+// (icd...|diagnosis...|dx)[\s:#=] extends "dx" to "dx ", "dx:", etc. without
+// losing already-stopped longer branches like "icd" and "diagnosis").
+// Used strictly as a lower-rate AC cue screen for already-admitted patterns;
+// assembledRawAdmits retains sole ownership of decoderAllowed policy.
+func reassemblyExtendedLeadingLiterals(re *syntax.Regexp) []string {
+	done, active, ok := extendedLeadingLiteralParts(re)
+	if !ok {
+		return nil
+	}
+	combined := make([]string, 0, len(done)+len(active))
+	combined = append(combined, done...)
+	combined = append(combined, active...)
+	return allNonEmptyStrings(combined)
+}
+
+func extendedLeadingLiteralParts(re *syntax.Regexp) (done, active []string, ok bool) {
+	const maxExtendedLiterals = 64
+	switch re.Op {
+	case syntax.OpEmptyMatch, syntax.OpBeginLine, syntax.OpEndLine,
+		syntax.OpBeginText, syntax.OpEndText, syntax.OpWordBoundary,
+		syntax.OpNoWordBoundary:
+		return nil, []string{""}, true
+	case syntax.OpLiteral:
+		if len(re.Rune) == 0 {
+			return nil, []string{""}, true
+		}
+		return nil, []string{string(re.Rune)}, true
+	case syntax.OpCharClass:
+		parts, ok := smallCharClassAlternatives(re.Rune)
+		if !ok {
+			return nil, nil, false
+		}
+		return nil, parts, true
+	case syntax.OpCapture:
+		if len(re.Sub) != 1 {
+			return nil, nil, false
+		}
+		return extendedLeadingLiteralParts(re.Sub[0])
+	case syntax.OpConcat:
+		active = []string{""}
+		for _, sub := range re.Sub {
+			if len(active) == 0 {
+				break
+			}
+			// Keep already-long active prefixes fixed when further expansion
+			// could blow up the literal set.
+			var keep, expand []string
+			for _, a := range active {
+				if len(a) >= 3 {
+					keep = append(keep, a)
+				} else {
+					expand = append(expand, a)
+				}
+			}
+			if len(expand) == 0 {
+				done = append(done, keep...)
+				active = nil
+				break
+			}
+			subDone, subActive, subOK := extendedLeadingLiteralParts(sub)
+			if !subOK {
+				// Cannot extend further: every active prefix must already be non-empty.
+				for _, a := range expand {
+					if a == "" {
+						return nil, nil, false
+					}
+				}
+				done = append(done, keep...)
+				done = append(done, expand...)
+				active = nil
+				break
+			}
+			done = append(done, keep...)
+			var nextDone, nextActive []string
+			if len(subDone) > 0 {
+				nextDone = combineLiteralAlternatives(expand, subDone)
+				if len(nextDone) == 0 {
+					return nil, nil, false
+				}
+			}
+			if len(subActive) > 0 {
+				nextActive = combineLiteralAlternatives(expand, subActive)
+				if len(nextActive) == 0 {
+					return nil, nil, false
+				}
+			}
+			if len(done)+len(nextDone)+len(nextActive) > maxExtendedLiterals {
+				return nil, nil, false
+			}
+			done = append(done, nextDone...)
+			active = nextActive
+		}
+		if len(done)+len(active) == 0 {
+			return nil, nil, false
+		}
+		return done, active, true
+	case syntax.OpAlternate:
+		for _, sub := range re.Sub {
+			bDone, bActive, bOK := extendedLeadingLiteralParts(sub)
+			if !bOK || (len(bDone) == 0 && len(bActive) == 0) {
+				return nil, nil, false
+			}
+			if len(done)+len(active)+len(bDone)+len(bActive) > maxExtendedLiterals {
+				return nil, nil, false
+			}
+			done = append(done, bDone...)
+			active = append(active, bActive...)
+		}
+		return done, active, true
+	case syntax.OpPlus:
+		if len(re.Sub) != 1 {
+			return nil, nil, false
+		}
+		parts, _ := leadingLiteralAnchors(re.Sub[0])
+		parts = allNonEmptyStrings(parts)
+		if len(parts) == 0 {
+			return nil, nil, false
+		}
+		return parts, nil, true
+	case syntax.OpRepeat:
+		if re.Min == 0 || len(re.Sub) != 1 {
+			return nil, nil, false
+		}
+		parts, complete := leadingLiteralAnchors(re.Sub[0])
+		if len(parts) == 0 {
+			return nil, nil, false
+		}
+		if re.Min != re.Max || !complete {
+			parts = allNonEmptyStrings(parts)
+			if len(parts) == 0 {
+				return nil, nil, false
+			}
+			return parts, nil, true
+		}
+		result := []string{""}
+		for range re.Min {
+			result = combineLiteralAlternatives(result, parts)
+			if len(result) == 0 {
+				return nil, nil, false
+			}
+		}
+		return nil, result, true
+	default:
+		return nil, nil, false
+	}
+}
+
 // A required leading literal can verify a longer mandatory prefix before it
 // admits a lane. The exposure and weight are the same admission arithmetic as
 // assembledAdmittedTree; maxReassembledTokenLen bounds this local verification

@@ -20,7 +20,7 @@ import (
 const (
 	maxDLPDeltaParents          = 48
 	maxDLPDeltaActiveSegs       = 256
-	maxDLPDeltaActiveSegBytes   = 1024
+	maxDLPDeltaActiveSegBytes   = 4096
 	maxDLPDeltaActiveTotalBytes = 24 << 10
 	dlpDeltaMinBytes            = 512
 	dlpDeltaEdgeMargin          = 8
@@ -1107,6 +1107,23 @@ func (info *dlpDeltaPattern) admitsSlice(sub string) bool {
 }
 
 func provePatternCleanOnRanges(p *compiledPattern, info *dlpDeltaPattern, text string, ranges []regexpWindowRange, joinedView bool) bool {
+	if p.wifOverlapRetry {
+		if p.validate == nil || p.validateJoined != nil || p.credentialURLWhitespaceGrammar || p.genericCard || (joinedView && (p.validateAt != nil || p.skipSpan != nil)) {
+			return false
+		}
+		for _, w := range ranges {
+			sub := text[w.start:w.end]
+			if !info.admitsSlice(sub) || !p.admitsView(sub) {
+				continue
+			}
+			if _, _, found := firstWIFCandidate(sub, func(start, end int) bool {
+				return p.accepts(sub, start, end)
+			}); found {
+				return false
+			}
+		}
+		return true
+	}
 	for _, w := range ranges {
 		sub := text[w.start:w.end]
 		if !info.admitsSlice(sub) || !p.admitsView(sub) {
@@ -1116,7 +1133,7 @@ func provePatternCleanOnRanges(p *compiledPattern, info *dlpDeltaPattern, text s
 		if len(locs) == 0 {
 			continue
 		}
-		if p.validate == nil || p.validateJoined != nil || p.credentialURLWhitespaceGrammar || p.wifOverlapRetry || p.genericCard || (joinedView && (p.validateAt != nil || p.skipSpan != nil)) {
+		if p.validate == nil || p.validateJoined != nil || p.credentialURLWhitespaceGrammar || p.genericCard || (joinedView && (p.validateAt != nil || p.skipSpan != nil)) {
 			return false
 		}
 		for _, loc := range locs {
@@ -1275,8 +1292,8 @@ func collectActiveSegs(src string, minLen int, decodes *decodingMemo) ([]dlpDelt
 			cloned := strings.Clone(seg)
 			idxBySeg[cloned] = len(out)
 			var savedViews []decodedResult
-			comp := baseRun.complete && !baseRun.knownOnlyBranch && !decodes.incomplete
-			if comp && len(views) <= 8 {
+			comp := baseRun.complete && !baseRun.knownOnlyBranch && !decodes.incomplete && len(views) <= 16
+			if comp && len(views) > 0 {
 				savedViews = append([]decodedResult(nil), views...)
 			}
 			out = append(out, dlpDeltaActiveSeg{text: cloned, lastStart: start, views: savedViews, complete: comp})
@@ -1292,20 +1309,39 @@ func collectActiveSegs(src string, minLen int, decodes *decodingMemo) ([]dlpDelt
 	return out, true
 }
 
+func dlpDeltaViewPromotesSubstring(seg string, views []decodedResult, outerA, outerB string) bool {
+	for _, v := range views {
+		if v.text == seg || len(v.text) < dlpMinSegmentLen {
+			continue
+		}
+		if (outerA != "" && strings.Contains(outerA, v.text)) || (outerB != "" && strings.Contains(outerB, v.text)) {
+			return true
+		}
+	}
+	return false
+}
+
 // replayAndVerifySegments replays surviving interior active segments into
-// decodes (preserving exact reassemblyObserve and incomplete state) and verifies
-// all boundary segments touching offset 0 (if drop > 0) or [kept, len(text)).
-// If a brand-new active segment appears at a boundary, it returns ok=false so
-// the canonical full scan inspects it and updates the parent cleanly.
+// decodes (preserving exact reassemblyObserve, view-kind ancestry, and
+// incomplete state) and verifies all boundary segments touching offset 0
+// (if drop > 0) or [kept, len(text)).
+// If a brand-new active segment appears at a boundary, or if a decoded view
+// could match a skipped textual segment under kind-sensitive reassembly, it
+// returns ok=false so the canonical full scan inspects it and updates the
+// parent cleanly.
 func replayAndVerifySegments(
+	sc *Scanner,
 	text string,
 	drop, kept, minSegLen int,
 	parentActive []dlpDeltaActiveSeg,
 	decodes *decodingMemo,
 	replayDecode bool,
+	syncGrowingArena bool,
+	outerA, outerB string,
 	verifyNewSeg func(seg string, views []decodedResult, baseRun *decodedRun) bool,
 ) ([]dlpDeltaActiveSeg, bool) {
 	// Step 1: carry forward surviving interior active segments (O(len(parentActive))).
+	kindSensitive := decodes != nil && !decodes.reassemblyKindInsensitive
 	canSkipEmpty := replayDecode && decodes != nil && decodes.reassemblyPlan != nil &&
 		!decodes.keywordMode && !decodes.incomplete && !decodes.reassemblyIncomplete
 	pendingSlack := 0
@@ -1313,25 +1349,44 @@ func replayAndVerifySegments(
 		pendingSlack = maxDecodeCandidates - 64 - len(decodes.reassemblyPending)
 	}
 	checkSegEmpty := func(a *dlpDeltaActiveSeg) bool {
-		if !canSkipEmpty || !a.complete || len(a.views) == 0 || pendingSlack < 1+len(a.views) {
+		if !canSkipEmpty || !a.complete || pendingSlack < 1+len(a.views) {
 			return false
 		}
 		plan := decodes.reassemblyPlan
 		pats := decodes.reassemblyPatterns
 		if a.emptyPlan == plan && a.emptyPatterns == pats {
+			if kindSensitive {
+				decodes.reassemblySetKind(a.text, assembledTextView)
+			}
 			pendingSlack -= 1 + len(a.views)
 			return true
 		}
 		if !plan.emptyTerminal(assembledEmptyKey{plan, a.text, pats, false}, false) {
 			return false
 		}
+		allTextualEmpty := true
 		for _, v := range a.views {
-			if !plan.emptyTerminal(assembledEmptyKey{plan, v.text, pats, v.text != a.text}, false) {
+			if plan.emptyTerminal(assembledEmptyKey{plan, v.text, pats, false}, false) {
+				continue
+			}
+			if !kindSensitive || v.text == a.text || strings.ContainsAny(a.text, "%+&\\") {
 				return false
 			}
+			if kind, known := decodes.viewKind(v.text); known && kind.textual() {
+				return false
+			}
+			if !plan.emptyTerminal(assembledEmptyKey{plan, v.text, pats, true}, false) {
+				return false
+			}
+			allTextualEmpty = false
 		}
-		a.emptyPlan = plan
-		a.emptyPatterns = pats
+		if allTextualEmpty {
+			a.emptyPlan = plan
+			a.emptyPatterns = pats
+		}
+		if kindSensitive {
+			decodes.reassemblySetKind(a.text, assembledTextView)
+		}
 		pendingSlack -= 1 + len(a.views)
 		return true
 	}
@@ -1341,24 +1396,32 @@ func replayAndVerifySegments(
 		next = make([]dlpDeltaActiveSeg, 0, len(parentActive))
 		for _, a := range parentActive {
 			shifted := a.lastStart - drop
+			survived := false
 			if shifted >= 0 && shifted+len(a.text) <= kept {
 				// Guaranteed still present in child[0:kept].
 				a.lastStart = shifted
-				skip := checkSegEmpty(&a)
-				next = append(next, a)
-				totalBytes += len(a.text)
-				if replayDecode && !skip {
-					decodes.decode(a.text, true)
-				}
+				survived = true
 			} else if strings.Contains(text[:kept], a.text) {
 				// Still present at an earlier offset; keep conservatively.
-				pos := strings.LastIndex(text[:kept], a.text)
-				a.lastStart = pos
-				skip := checkSegEmpty(&a)
-				next = append(next, a)
-				totalBytes += len(a.text)
-				if replayDecode && !skip {
-					decodes.decode(a.text, true)
+				a.lastStart = strings.LastIndex(text[:kept], a.text)
+				survived = true
+			}
+			if !survived {
+				continue
+			}
+			skip := checkSegEmpty(&a)
+			if skip && kindSensitive && dlpDeltaViewPromotesSubstring(a.text, a.views, outerA, outerB) {
+				return nil, false
+			}
+			next = append(next, a)
+			totalBytes += len(a.text)
+			if replayDecode && !skip {
+				if kindSensitive {
+					decodes.reassemblySetKind(a.text, assembledTextView)
+				}
+				views := decodes.decode(a.text, true)
+				if kindSensitive && dlpDeltaViewPromotesSubstring(a.text, views, outerA, outerB) {
+					return nil, false
 				}
 			}
 		}
@@ -1373,25 +1436,33 @@ func replayAndVerifySegments(
 		}
 		return -1
 	}
-	updateNext := func(seg string, start int, views []decodedResult, comp bool) {
+	updateNext := func(seg string, start int, views []decodedResult, comp bool) bool {
 		for i := range next {
 			if next[i].text == seg {
 				if start > next[i].lastStart {
 					next[i].lastStart = start
 				}
-				return
+				return true
 			}
 		}
 		cloned := strings.Clone(seg)
 		var savedViews []decodedResult
-		if comp && len(views) <= 8 {
+		comp = comp && len(views) <= 16
+		if comp && len(views) > 0 {
 			savedViews = append([]decodedResult(nil), views...)
 		}
 		next = append(next, dlpDeltaActiveSeg{text: cloned, lastStart: start, views: savedViews, complete: comp})
 		totalBytes += len(cloned)
 		if replayDecode {
-			decodes.decode(seg, true)
+			if kindSensitive {
+				decodes.reassemblySetKind(seg, assembledTextView)
+			}
+			liveViews := decodes.decode(seg, true)
+			if kindSensitive && dlpDeltaViewPromotesSubstring(seg, liveViews, outerA, outerB) {
+				return false
+			}
 		}
+		return true
 	}
 
 	checkBoundaryRange := func(sliceStart, sliceEnd int) bool {
@@ -1403,18 +1474,34 @@ func replayAndVerifySegments(
 			absStart := sliceStart + relStart
 			if idx := findKnownActive(seg); idx >= 0 {
 				a := parentActive[idx]
-				updateNext(seg, absStart, a.views, a.complete)
+				if !updateNext(seg, absStart, a.views, a.complete) {
+					ok = false
+					return false
+				}
 				return true
+			}
+			if kindSensitive && replayDecode {
+				decodes.reassemblySetKind(seg, assembledTextView)
+			}
+			if syncGrowingArena && replayDecode && decodes != nil && decodes.arenaAllowed && decodes.shared != nil && len(seg) >= 256 {
+				decodes.shared.syncMatchingArenaHeld(sc, "__compacted_seg__", 2, seg)
 			}
 			var baseRun decodedRun
 			views := decodes.decodeRun(seg, true, 0, 0, &baseRun)
 			if len(views) > 0 || baseRun.knownOnlyBranch {
+				if kindSensitive && dlpDeltaViewPromotesSubstring(seg, views, outerA, outerB) {
+					ok = false
+					return false
+				}
 				if verifyNewSeg == nil || len(seg) > maxDLPDeltaActiveSegBytes || len(next) >= maxDLPDeltaActiveSegs || totalBytes+len(seg) > maxDLPDeltaActiveTotalBytes || !verifyNewSeg(seg, views, &baseRun) {
 					ok = false
 					return false
 				}
-				comp := baseRun.complete && !baseRun.knownOnlyBranch && !decodes.incomplete
-				updateNext(seg, absStart, views, comp)
+				comp := baseRun.complete && !baseRun.knownOnlyBranch && !decodes.incomplete && len(views) <= 16
+				if !updateNext(seg, absStart, views, comp) {
+					ok = false
+					return false
+				}
 				return true
 			}
 			return true
@@ -1568,9 +1655,6 @@ func (s *Scanner) tryDLPDeltaClean(ctx context.Context, text string, opts textDL
 		return TextDLPResult{}, false
 	}
 	if len(text) < dlpDeltaMinBytes || len(text) > dlpDeltaMaxBytes || decodes.terminalCanceled() || ctx.Err() != nil {
-		return TextDLPResult{}, false
-	}
-	if !decodes.reassemblyKindInsensitive {
 		return TextDLPResult{}, false
 	}
 
@@ -1886,6 +1970,7 @@ func (s *Scanner) tryDLPDeltaClean(ctx context.Context, text string, opts textDL
 	}
 
 	// Canonical idempotent memo side effects.
+	decodes.reassemblySetKind(text, assembledInputView)
 	decodes.reassemblyObserve(text)
 	decodes.observeNormalization(text, cleaned)
 	if cleaned != text {
@@ -1914,6 +1999,15 @@ func (s *Scanner) tryDLPDeltaClean(ctx context.Context, text string, opts textDL
 	}
 	if len(s.dlpPatterns) > 0 || opts.patterns == textDLPCardPatterns {
 		if m := s.decodeAndMatchWithDecodes(cleaned, decodes, opts.patterns, cleanedRun); len(m) > 0 {
+			return TextDLPResult{}, false
+		}
+	}
+	if !decodes.reassemblyKindInsensitive {
+		outerB := ""
+		if compacted != cleaned {
+			outerB = compacted
+		}
+		if dlpDeltaViewPromotesSubstring(cleaned, cleanedRun.views, cleaned, outerB) {
 			return TextDLPResult{}, false
 		}
 	}
@@ -2004,7 +2098,11 @@ func (s *Scanner) tryDLPDeltaClean(ctx context.Context, text string, opts textDL
 		}
 	}
 
-	nextCleanedSegs, okSeg := replayAndVerifySegments(cleaned, cleanedDrop, keptCleaned, dlpMinSegmentLen, parent.activeCleanedSegs, decodes, true, verifySegInline(true, true, text == cleaned, true))
+	outerCompacted := ""
+	if compacted != cleaned {
+		outerCompacted = compacted
+	}
+	nextCleanedSegs, okSeg := replayAndVerifySegments(s, cleaned, cleanedDrop, keptCleaned, dlpMinSegmentLen, parent.activeCleanedSegs, decodes, true, false, cleaned, outerCompacted, verifySegInline(true, true, text == cleaned, true))
 	if !okSeg {
 		decodes.knownPrefixFindings = decodes.knownPrefixFindings[:savedKnownFindings]
 		return TextDLPResult{}, false
@@ -2021,7 +2119,7 @@ func (s *Scanner) tryDLPDeltaClean(ctx context.Context, text string, opts textDL
 	}
 	var nextCompactedSegs []dlpDeltaActiveSeg
 	if compacted != cleaned {
-		nextCompactedSegs, okSeg = replayAndVerifySegments(compacted, compactDrop, keptCompact, dlpMinSegmentLen, parent.activeCompactedSegs, decodes, true, verifySegInline(false, true, false, false))
+		nextCompactedSegs, okSeg = replayAndVerifySegments(s, compacted, compactDrop, keptCompact, dlpMinSegmentLen, parent.activeCompactedSegs, decodes, true, true, cleaned, outerCompacted, verifySegInline(false, true, false, false))
 		if !okSeg {
 			decodes.knownPrefixFindings = decodes.knownPrefixFindings[:savedKnownFindings]
 			return TextDLPResult{}, false
@@ -2029,7 +2127,7 @@ func (s *Scanner) tryDLPDeltaClean(ctx context.Context, text string, opts textDL
 	}
 	var nextRawSeedSegs []dlpDeltaActiveSeg
 	if s.seedEnabled && opts.patterns != textDLPCardPatterns && text != cleaned {
-		nextRawSeedSegs, okSeg = replayAndVerifySegments(text, drop, kept, 20, parent.activeRawSeedSegs, decodes, false, verifySegInline(false, false, true, false))
+		nextRawSeedSegs, okSeg = replayAndVerifySegments(s, text, drop, kept, 20, parent.activeRawSeedSegs, decodes, false, false, cleaned, outerCompacted, verifySegInline(false, false, true, false))
 		if !okSeg {
 			decodes.knownPrefixFindings = decodes.knownPrefixFindings[:savedKnownFindings]
 			return TextDLPResult{}, false
@@ -2139,9 +2237,6 @@ func (s *Scanner) recordDLPDeltaParent(
 		return
 	}
 	if decodes.incomplete || decodes.reassemblyIncomplete || decodes.terminalCanceled() || ctx.Err() != nil {
-		return
-	}
-	if !decodes.reassemblyKindInsensitive {
 		return
 	}
 	if text != imageSource || text != beforeRedaction || htmlDecoded != cleaned {
@@ -2477,9 +2572,9 @@ func (s *sharedDecodes) tryLaneMatchClean(origText string, key decodedMatchKey, 
 	if !ok {
 		return false, false
 	}
-	// Preserve a wider parent window (e.g. numJoined) when a shorter prefix
-	// sub-window (e.g. numberTail) probes the same lane in the same event.
-	if ref.bEnd >= prevEnd {
+	// Preserve a wider parent window (e.g. joined or numJoined) when a shorter
+	// suffix or prefix sub-window (e.g. fixed or numberTail) probes the same lane.
+	if ref.bEnd > prevEnd || (ref.bEnd == prevEnd && ref.bBase <= prevBase) {
 		lane.mu.Lock()
 		if lane.gen == ref.gen {
 			lane.matchScanner = key.scanner
@@ -2839,7 +2934,7 @@ func (s *sharedDecodes) recordBinaryDeltaMatchClean(origText, normalized string,
 					}
 					merged.hadScheme = merged.hadScheme || hadScheme
 					lane.matchState = &merged
-				} else {
+				} else if lane.matchScanner != key.scanner || lane.matchGen != ref.gen || lane.matchState == nil || lane.matchEnd != ref.bEnd || lane.matchBase >= ref.bBase {
 					lane.matchScanner = key.scanner
 					lane.matchGen = ref.gen
 					lane.matchBase = ref.bBase
