@@ -73,6 +73,7 @@ func cefExtension(event Event) string {
 	}
 	if event.InstanceID != "" {
 		values["pipelockInstance"] = event.InstanceID
+		values["dvchost"] = event.InstanceID
 	}
 	if action := eventAction(event); action != "" {
 		values["act"] = action
@@ -94,6 +95,12 @@ func cefExtension(event Event) string {
 		}
 	}
 
+	if id, ok := event.Fields["action_id"].(string); ok && id != "" {
+		values["externalId"] = id
+		if req, ok := event.Fields["request_id"].(string); ok && req != "" {
+			values["pipelockRequestId"] = req
+		}
+	}
 	for _, key := range sortedKeys(event.Fields) {
 		if isAgentIdentityField(key) {
 			continue

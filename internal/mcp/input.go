@@ -437,6 +437,7 @@ func ForwardScannedInput(
 				br.v3Evidence = mcpInputDenialEvidence(opts, frame, descriptor, v3Evidence)
 				br.v3Evidence.ActionID, br.v3Evidence.ParentActionID = "", ""
 			}
+			descriptor.policyHash = opts.PolicyHash
 			sendMCPDenial(opts, descriptor, br, out)
 		}
 		var admissionErr error
@@ -547,6 +548,7 @@ func ForwardScannedInput(
 				if pendingActionID != "" && (receiptEmitter != nil || opts.ReceiptGroup != nil) {
 					layer, pattern, severity := contentScanAttribution(originalVerdict)
 					if _, emitErr := opts.emitReceiptDecision(MCPDecision{
+						denial: &denialAudit,
 						Receipt: opts.withReceiptPolicyHash(receipt.EmitOpts{
 							ActionID:  pendingActionID,
 							Verdict:   config.ActionBlock,
@@ -592,6 +594,7 @@ func ForwardScannedInput(
 			if pendingActionID != "" && (receiptEmitter != nil || opts.ReceiptGroup != nil) {
 				layer, pattern, severity := redactionBlockAttribution(redactErr)
 				if _, emitErr := opts.emitReceiptDecision(MCPDecision{
+					denial: &denialAudit,
 					Receipt: opts.withReceiptPolicyHash(receipt.EmitOpts{
 						ActionID:         pendingActionID,
 						Verdict:          config.ActionBlock,
@@ -803,6 +806,7 @@ func ForwardScannedInput(
 				receiptShard = opts.ReceiptGroup.Shards.Admit(receiptShard)
 			}
 			receiptOpts := mcpToolReceiptOpts{
+				denial:            &denialAudit,
 				ProxyOpts:         opts,
 				Shard:             receiptShard,
 				Log:               logW,
@@ -1462,6 +1466,12 @@ func ForwardScannedInput(
 				if errMsg == "" {
 					errMsg = "pipelock: " + bindingReason
 				}
+			}
+			// Finalization publishes the alert immediately. Record this
+			// decision first and skip the common trailing emission.
+			if !opts.receiptEffects.enabled {
+				_ = emitToolReceipt(config.ActionBlock)
+				receiptEmitted = true
 			}
 			sendInputDenial(opts, denialAudit, BlockedRequest{
 				ID:             verdict.ID,

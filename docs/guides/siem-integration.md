@@ -9,7 +9,9 @@ platforms, detection rule examples, and automated kill switch response.
 
 ## Event Schema
 
-All three sinks default to the same JSON envelope (OTLP wraps it as an OTLP LogRecord); the webhook and syslog sinks can also emit CEF (`format: cef`) or OCSF (`format: ocsf`) instead of JSON (see the format options below):
+Webhook and syslog default to the JSON envelope below. Both also support
+CEF (`format: cef`) and OCSF (`format: ocsf`). OTLP sends a protobuf LogRecord
+with the event type as its body and the event fields as attributes.
 
 ```json
 {
@@ -19,10 +21,10 @@ All three sinks default to the same JSON envelope (OTLP wraps it as an OTLP LogR
   "pipelock_instance": "prod-node-1",
   "fields": {
     "method": "GET",
-    "url": "https://attacker.com/steal?key=AKIA...",
-    "scanner": "dlp",
-    "reason": "AWS access key pattern detected",
-    "client_ip": "10.0.0.50",
+    "url": "https://blocked.example/",
+    "scanner": "blocklist",
+    "reason": "domain is on the blocklist",
+    "client_ip": "192.0.2.50",
     "request_id": "req-abc-123"
   }
 }
@@ -35,6 +37,41 @@ All three sinks default to the same JSON envelope (OTLP wraps it as an OTLP LogR
 | `timestamp` | string | RFC 3339, nanosecond precision, UTC. Trailing zeros are trimmed. Use ISO 8601 parsing, not fixed-width extraction. |
 | `pipelock_instance` | string | Hostname, `emit.instance_id` config override, or `"pipelock"` fallback |
 | `fields` | object | Event-specific key-value pairs (vary by type) |
+
+## From alert to case to offline signed proof
+
+1. **Alert.** Keep the instance, timestamp, scanner and `request_id`. MCP
+   denials reuse the listener's request ID or generate one for the decision,
+   including on stdio. The client JSON-RPC ID is unsuitable for this join.
+2. **Case.** An `action_id` links a recorded decision to the alert. Mark it
+   **linked, unverified**. Save the ID and the decision's `policy_hash` (the
+   SHA-256 digest in hex) and retrieve the matching receipt from the recorder.
+   With **no receipt link**, keep the request ID. Recording may be disabled,
+   skipped or unsuccessful, or the event may have no receipt mapping. A policy
+   hash alone cannot establish that a receipt exists.
+3. **Offline signed proof.** Mark a receipt **verified** only after checking
+   the signature against an independently pinned public key and matching the
+   signed action ID and policy digest to the case. For an extracted action
+   receipt use `pipelock verify-receipt receipt.json --key <pinned-pubkey>`.
+   For a recorder directory use
+   `pipelock verify-receipt --chain DIR --whole-recorder --key <pinned-pubkey>`.
+   A valid signature authenticates the signed record. It does not authenticate
+   the SIEM alert or establish that every event reached the sink.
+   See [receipt verification](receipt-verification.md) for scope and exit codes.
+
+| Format | Case fields |
+|---|---|
+| JSON | `fields.request_id`, `fields.action_id`, `fields.policy_hash` |
+| CEF | `dvchost` and `pipelockInstance` identify the instance. `externalId` uses `pipelockActionId` when linked and otherwise the request ID. Linked events retain `pipelockRequestId`. The digest is `pipelockPolicyHash`. |
+| OCSF Detection Finding | `finding_info.uid` uses the receipt ID or falls back to a deterministic event hash. Read `unmapped.pipelock.action_id`, `unmapped.pipelock.policy_hash` and `unmapped.pipelock.fields.request_id`. Top-level `action_id` is the numeric OCSF action code. |
+| OTLP | LogRecord attributes `request_id`, `action_id`, `policy_hash` and `pipelock.instance` |
+
+Receipt links cover URL scanner blocks on fetch, forward proxy, CONNECT and
+WebSocket handshakes, and MCP input blocks where the action receipt is written
+before denial logging, including tool input scanning on stdio and HTTP.
+Do not infer a link from a WebSocket frame, an SSE response, a request ID or
+a fallback finding ID. Sink delivery is best effort and cannot change the
+block decision.
 
 ## Event Types
 
@@ -59,7 +96,7 @@ on a sink to receive the info events as well.
 
 | Type | Description | Key Fields |
 |------|-------------|------------|
-| `blocked` | Request blocked by scanner pipeline | `method`, `url`, `scanner`, `reason`, `client_ip`, `request_id` |
+| `blocked` | Request blocked by scanner pipeline | `method`, `scanner`, `reason`, `request_id`, and where applicable `url`, `target`, `resource`, `client_ip`, `action_id`, `policy_hash` |
 | `anomaly` | Behavioral anomaly detected | `method`, `url`, `reason`, `client_ip`, `request_id`, `score` |
 | `session_anomaly` | Session-level anomaly | `session`, `anomaly_type`, `detail`, `client_ip`, `request_id`, `score` |
 | `mcp_unknown_tool` | Unregistered MCP tool call attempted | `tool`, `action` |

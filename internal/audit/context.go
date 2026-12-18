@@ -4,9 +4,11 @@
 package audit
 
 import (
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"net/http"
+	"strings"
 
 	"github.com/luckyPipewrench/pipelock/internal/envelope"
 )
@@ -20,6 +22,8 @@ import (
 //   - Target: CONNECT tunnel host:port destinations
 //   - Resource: MCP tool names, config file paths, listen addresses
 type LogContext struct {
+	actionID        string
+	policyHash      string
 	scanTransport   string
 	mcpServer       string
 	mcp             bool
@@ -148,9 +152,9 @@ func NewHTTPLogContext(method, url, clientIP, requestID, agent string) (LogConte
 	return newLogContext(LogContextOpts{Method: method, URL: url, ClientIP: clientIP, RequestID: requestID, Agent: agent})
 }
 
-// NewMCPLogContext creates a LogContext for MCP proxy requests. HTTP-specific
-// fields (ClientIP, RequestID) are omitted by design since MCP stdio has no
-// HTTP transport layer.
+// NewMCPLogContext creates a LogContext for MCP proxy requests. The denial
+// finalizer attaches a proxy-generated request ID even for stdio, where
+// no HTTP request exists.
 func NewMCPLogContext(method, resource, agent string) (LogContext, error) {
 	if resource == "" {
 		return LogContext{}, errLogContextMissingResource
@@ -228,6 +232,20 @@ func (c LogContext) WithMCPRoute(transport, direction string) LogContext {
 func (c LogContext) WithRequestID(requestID string) LogContext {
 	if c.mcp && c.requestID == "" {
 		c.requestID = requestID
+	}
+	return c
+}
+
+// WithDecisionEvidence takes only the ID returned by a successful write.
+// Never forward a config label or arbitrary fallback as a policy digest.
+func (c LogContext) WithDecisionEvidence(recordedID, policyHash string) LogContext {
+	c.actionID = recordedID
+	c.policyHash = ""
+	digest := strings.TrimPrefix(policyHash, "sha256:")
+	if len(digest) == 64 {
+		if _, err := hex.DecodeString(digest); err == nil {
+			c.policyHash = digest
+		}
 	}
 	return c
 }

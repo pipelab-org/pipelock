@@ -5845,7 +5845,7 @@ func (p *Proxy) handleFetch(w http.ResponseWriter, r *http.Request) {
 	r = r.WithContext(context.WithValue(r.Context(), ctxKeyAgentAuth, string(id.Auth)))
 	refusalBoundary := boundaryUpstreamSend
 	var fetchAttempted bool
-	emitFetchReceipt := func(opts receipt.EmitOpts) {
+	emitFetchReceipt := func(opts receipt.EmitOpts) string {
 		if p.v3ReceiptsEnabled() && opts.Verdict == config.ActionBlock {
 			if fetchAttempted {
 				opts.ActionID = ""
@@ -5854,7 +5854,7 @@ func (p *Proxy) handleFetch(w http.ResponseWriter, r *http.Request) {
 			if opts.Layer != blockLayerReceiptEmission {
 				blockreason.SetRecordedReceipt(w.Header(), id)
 			}
-			return
+			return id
 		}
 		opts = withReceiptShard(opts, selectedReceiptShard)
 		opts = withReceiptConfig(opts, cfg)
@@ -5862,7 +5862,9 @@ func (p *Proxy) handleFetch(w http.ResponseWriter, r *http.Request) {
 			if opts.Verdict == config.ActionBlock {
 				blockreason.SetRecordedReceipt(w.Header(), opts.ActionID)
 			}
+			return opts.ActionID
 		}
+		return ""
 	}
 	if err := p.verifyInboundEnvelope(r, cfg); err != nil {
 		pattern := inboundEnvelopeFailurePattern(err)
@@ -6130,9 +6132,8 @@ func (p *Proxy) handleFetch(w http.ResponseWriter, r *http.Request) {
 
 	if !result.Allowed {
 		if urlBlocked {
-			log.LogBlockedDetail(actx, result.Scanner, result.Reason, auditDetailFromResult(result))
 			p.recordDecision(config.ActionBlock, result.Scanner, result.Reason, "fetch", requestID)
-			emitFetchReceipt(receipt.EmitOpts{
+			recordedID := emitFetchReceipt(receipt.EmitOpts{
 				ActionID:            actionID,
 				Verdict:             config.ActionBlock,
 				Layer:               result.Scanner,
@@ -6152,6 +6153,7 @@ func (p *Proxy) handleFetch(w http.ResponseWriter, r *http.Request) {
 				TaintDecisionReason: fetchTaint.Result.Reason,
 				TaskOverrideApplied: fetchTaint.TaskOverrideApplied,
 			})
+			log.LogBlockedDetail(actx.WithDecisionEvidence(recordedID, cfg.CanonicalPolicyHash()), result.Scanner, result.Reason, auditDetailFromResult(result))
 			p.metrics.RecordBlocked(parsed.Hostname(), result.Scanner, time.Since(start), agentLabel)
 			status := http.StatusForbidden
 			if result.Scanner == scanner.ScannerRateLimit {

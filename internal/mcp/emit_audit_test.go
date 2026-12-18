@@ -6,6 +6,8 @@ package mcp
 import (
 	"bytes"
 	"context"
+	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -21,9 +23,21 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/emit"
 	"github.com/luckyPipewrench/pipelock/internal/mcp/policy"
 	"github.com/luckyPipewrench/pipelock/internal/mcp/transport"
+	"github.com/luckyPipewrench/pipelock/internal/receipt"
+	"github.com/luckyPipewrench/pipelock/internal/receiptcontent"
 	"github.com/luckyPipewrench/pipelock/internal/redact"
 	"github.com/luckyPipewrench/pipelock/internal/scanner"
 )
+
+type offlineAuditSink struct{ fields map[string]any }
+
+func (s *offlineAuditSink) Emit(_ context.Context, e emit.Event) error {
+	if e.Type == string(audit.EventBlocked) {
+		s.fields = e.Fields
+	}
+	return errors.New("offline")
+}
+func (*offlineAuditSink) Close() error { return nil }
 
 func TestMCPInputBlockAuditParity(t *testing.T) {
 	secret := "AKIA" + "Z7VRSQ5TJN2XMPLQ"
@@ -31,39 +45,79 @@ func TestMCPInputBlockAuditParity(t *testing.T) {
 		"name": "play_game", "arguments": map[string]string{"player": secret},
 	})
 	for _, surface := range []string{"stdio", "http_input"} {
-		t.Run(surface, func(t *testing.T) {
-			var events bytes.Buffer
-			logger, err := audit.NewWithStream("json", "stdout", "", true, true, &events)
-			if err != nil {
-				t.Fatal(err)
-			}
-			t.Cleanup(logger.Close)
-			sc := testInputScanner(t)
-			opts := MCPProxyOpts{Scanner: sc, AuditLogger: logger, InputCfg: newHTTPInputCfg(config.ActionBlock)}
-			switch surface {
-			case "stdio":
-				var forwarded bytes.Buffer
-				blocked := make(chan BlockedRequest, 1)
-				ForwardScannedInput(transport.NewStdioReader(strings.NewReader(request+"\n")), transport.NewStdioWriter(&forwarded), io.Discard,
-					config.ActionBlock, config.ActionBlock, blocked, nil, nil, opts)
-				if len(blocked) != 1 || forwarded.Len() != 0 {
-					t.Fatalf("stdio block missing: blocked=%d forwarded=%q", len(blocked), forwarded.String())
+		for _, mode := range []string{"recorded", "disabled", "failed"} {
+			t.Run(surface+"/"+mode, func(t *testing.T) {
+				var events bytes.Buffer
+				logger, err := audit.NewWithStream("json", "stdout", "", true, true, &events)
+				if err != nil {
+					t.Fatal(err)
 				}
-			case "http_input":
-				if blocked := scanHTTPInput([]byte(request), io.Discard, "session", "session", opts); blocked == nil {
-					t.Fatal("HTTP input block missing")
+				t.Cleanup(logger.Close)
+				sc := testInputScanner(t)
+				opts := MCPProxyOpts{Scanner: sc, AuditLogger: logger, InputCfg: newHTTPInputCfg(config.ActionBlock)}
+				sink := new(offlineAuditSink)
+				logger.SetEmitter(emit.NewEmitter("edge", sink))
+				emitter, rec, dir, pub := newReceiptTestHarness(t)
+				hash := strings.Repeat("a", 64)
+				opts.PolicyHash = "sha256:" + hash
+				if mode != "disabled" {
+					opts.ReceiptEmitter = emitter
 				}
-			}
-			if !strings.Contains(events.String(), `"event":"blocked"`) || !strings.Contains(events.String(), `"scanner":"`+scanner.AuditMCPInputDLP+`"`) || !strings.Contains(events.String(), "mcp_input_scanning.action") {
-				t.Fatalf("DLP block audit event missing: %s", events.String())
-			}
-			if strings.Contains(events.String(), secret) {
-				t.Fatalf("DLP audit leaked request bytes: %s", events.String())
-			}
-			if got := strings.Count(events.String(), `"event":"blocked"`); got != 1 {
-				t.Fatalf("blocked event count = %d, want exactly 1: %s", got, events.String())
-			}
-		})
+				if mode == "failed" {
+					emitter.MarkUnhealthy(errors.New("unavailable"))
+				}
+				switch surface {
+				case "stdio":
+					opts.Transport = transportMCPStdio
+					var forwarded bytes.Buffer
+					blocked := make(chan BlockedRequest, 1)
+					ForwardScannedInput(transport.NewStdioReader(strings.NewReader(request+"\n")), transport.NewStdioWriter(&forwarded), io.Discard,
+						config.ActionBlock, config.ActionBlock, blocked, nil, nil, opts)
+					if len(blocked) != 1 || forwarded.Len() != 0 {
+						t.Fatalf("stdio block missing: blocked=%d forwarded=%q", len(blocked), forwarded.String())
+					}
+				case "http_input":
+					opts.Transport = transportMCPHTTP
+					if blocked := scanHTTPInput([]byte(request), io.Discard, "session", "session", opts); blocked == nil {
+						t.Fatal("HTTP input block missing")
+					}
+				}
+				if !strings.Contains(events.String(), `"event":"blocked"`) || !strings.Contains(events.String(), `"scanner":"`+scanner.AuditMCPInputDLP+`"`) || !strings.Contains(events.String(), "mcp_input_scanning.action") {
+					t.Fatalf("DLP block audit event missing: %s", events.String())
+				}
+				if strings.Contains(events.String(), secret) {
+					t.Fatalf("DLP audit leaked request bytes: %s", events.String())
+				}
+				if got := strings.Count(events.String(), `"event":"blocked"`); got != 1 {
+					t.Fatalf("blocked event count = %d, want exactly 1: %s", got, events.String())
+				}
+				raw, err := json.Marshal(sink.fields)
+				if err != nil {
+					t.Fatal(err)
+				}
+				reqID, _ := sink.fields["request_id"].(string)
+				if !receiptcontent.ValidRequestID(reqID) || sink.fields["policy_hash"] != hash || strings.Contains(string(raw), secret) || !strings.Contains(events.String(), reqID) {
+					t.Fatalf("bad alert: %s", raw)
+				}
+				id, ok := sink.fields["action_id"]
+				if mode != "recorded" {
+					if ok || strings.Contains(events.String(), `"action_id"`) {
+						t.Fatal("unexpected receipt link")
+					}
+					return
+				}
+				if err := rec.Close(); err != nil {
+					t.Fatal(err)
+				}
+				receipts := readActionReceipts(t, dir)
+				if len(receipts) != 1 || receipts[0].ActionRecord.ActionID != id || receipts[0].ActionRecord.PolicyHash != hash || !strings.Contains(events.String(), receipts[0].ActionRecord.ActionID) {
+					t.Fatalf("mismatched receipt (%d) and event %s", len(receipts), raw)
+				}
+				if err := receipt.VerifyWithKey(receipts[0], pub); err != nil {
+					t.Fatal(err)
+				}
+			})
+		}
 	}
 }
 

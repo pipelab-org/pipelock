@@ -813,7 +813,7 @@ func TestMakeSyslogMessage_CEF(t *testing.T) {
 	if err != nil {
 		t.Fatalf("makeSyslogMessage CEF: %v", err)
 	}
-	want := "CEF:0|Pipelock|Pipelock|1.2.3|header_dlp|header_dlp: header token|6|act=block cat=header_dlp msg=header token pipelockEvent=header_dlp pipelockInstance=test-instance pipelockSeverity=warn rt=2026-07-05T12:00:00Z suser=agent-a"
+	want := "CEF:0|Pipelock|Pipelock|1.2.3|header_dlp|header_dlp: header token|6|act=block cat=header_dlp dvchost=test-instance msg=header token pipelockEvent=header_dlp pipelockInstance=test-instance pipelockSeverity=warn rt=2026-07-05T12:00:00Z suser=agent-a"
 	if msg.message != want {
 		t.Fatalf("message =\n%s\nwant\n%s", msg.message, want)
 	}
