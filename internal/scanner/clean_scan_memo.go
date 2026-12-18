@@ -194,7 +194,7 @@ func (s *Scanner) ScanRequestFieldForDLP(ctx context.Context, text, cardView str
 		variant = cleanScanFieldDLPInbound
 	}
 	key := s.cleanFieldDLP.key(variant, scope, text, cardView)
-	if nilSlices, ok := s.cleanFieldDLP.lookup(key); ok {
+	if nilSlices, ok := s.cleanFieldDLP.lookup(key); ok && ctx.Err() == nil {
 		result := TextDLPResult{Clean: true}
 		if nilSlices&cleanScanNilMatches == 0 {
 			result.Matches = []TextDLPMatch{}
@@ -237,7 +237,7 @@ func (s *Scanner) ScanRequestFieldForInjection(ctx context.Context, text string)
 		return s.ScanResponseOutbound(ctx, text)
 	}
 	key := s.cleanFieldInjection.key(cleanScanFieldInjection, scope, text)
-	if field, ok := s.cleanFieldInjection.lookup(key); ok {
+	if field, ok := s.cleanFieldInjection.lookup(key); ok && ctx.Err() == nil {
 		result := ResponseScanResult{
 			Clean:         true,
 			Assessment:    field.assessment,

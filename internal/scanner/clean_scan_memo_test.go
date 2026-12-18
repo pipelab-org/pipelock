@@ -456,3 +456,33 @@ func TestCleanScanMemo_ResultFieldsAreAccountedFor(t *testing.T) {
 		t.Fatalf("InjectionAssessment fields = %v, want %v: update cleanInjectionField", got, want)
 	}
 }
+
+// Cancel after the initial context check, while resolving the request scope.
+type cancelOnScope struct {
+	context.Context
+	cancel context.CancelFunc
+}
+
+func (c cancelOnScope) Value(key any) any {
+	if _, ok := key.(cleanScanScopeKey); ok {
+		c.cancel()
+	}
+	return c.Context.Value(key)
+}
+
+func TestScanRequestField_CanceledDuringLookup(t *testing.T) {
+	s := cleanMemoScanner(t, nil)
+	warm := cleanMemoContext()
+	s.ScanRequestFieldForDLP(warm, cleanMemoProse, cleanMemoProse)
+	s.ScanRequestFieldForInjection(warm, cleanMemoProse)
+	ctx, cancel := context.WithCancel(warm)
+	defer cancel()
+	if got := s.ScanRequestFieldForDLP(cancelOnScope{ctx, cancel}, cleanMemoProse, cleanMemoProse); !reflect.DeepEqual(got, s.ScanTextForDLPWithCardView(ctx, cleanMemoProse, cleanMemoProse)) {
+		t.Errorf("DLP hit after cancellation: %+v", got)
+	}
+	ctx, cancel = context.WithCancel(warm)
+	defer cancel()
+	if got := s.ScanRequestFieldForInjection(cancelOnScope{ctx, cancel}, cleanMemoProse); !reflect.DeepEqual(got, s.ScanResponseOutbound(ctx, cleanMemoProse)) {
+		t.Errorf("injection hit after cancellation: %+v", got)
+	}
+}
