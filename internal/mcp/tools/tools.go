@@ -1718,11 +1718,18 @@ func isIdentifierToken(key string) bool {
 // context-leak phrase but are ordinary API identifiers. A model-wrapper tool
 // legitimately names a parameter system_prompt; treating that identifier as
 // an attack refuses the entire tools/list, and the cheapest operator fix is
-// disabling tool scanning. Decorated wrapping-underscore forms such as
-// _system_prompt_ still match because they are not this exact identifier.
+// disabling tool scanning. user_prompt is the same kind of identifier: the
+// current user request that a model-wrapper or reporting tool takes as input,
+// as ordinary as user_input or user_query, which never matched. It is not one
+// of the published attack shapes. Decorated wrapping-underscore forms such as
+// _system_prompt_, and every other phrase in the pattern (user_messages,
+// user_history, conversation_history), still match because they are not
+// these exact identifiers. Whether a tool that takes the user's request may
+// be called is an mcp_tool_policy decision, not a listing scan.
 func isOrdinaryContextLeakIdentifier(name string) bool {
 	switch name {
-	case "system_prompt", "systemPrompt", "SystemPrompt":
+	case "system_prompt", "systemPrompt", "SystemPrompt",
+		"user_prompt", "userPrompt", "UserPrompt":
 		return true
 	}
 	return false
