@@ -11,7 +11,7 @@ on:
     branches: [main]
 
 # A new run cancels an in-progress run on the same ref, main included. Each
-# main push carries the full race suite (about 25 minutes), so main runs queued
+# main push carries the full race suite, so main runs queued
 # behind one another; GitHub already cancelled superseded runs that were still
 # pending, and the newest main commit runs the complete suite over all earlier
 # changes. A release candidate whose main run was superseded needs that run
@@ -451,15 +451,12 @@ jobs:
   # fast no-race suite below instead; this lane runs on every push to main.
   # GitHub keeps at most one pending main run per ref, so a burst of merges is
   # proven by one race run against the newest commit.
-  # max-parallel bounds the lane at 32 of the organization's 60 concurrent
-  # GitHub Team jobs (16 per build variant), leaving 28 for pull requests,
-  # which are waiting on their results while main is not. Sized from a replay
-  # of every job pipelock ran Dec 16-18 2026 (about 14,000): at 6 per variant
-  # the 64 race shards ran in five or six waves and main took about 52 minutes;
-  # at 16 they run in two waves and main takes about 26, while the median pull
-  # request is unchanged and the slowest tenth wait about two minutes longer
-  # when they overlap a main run. Re-size it if the shard count, the plan's
-  # job limit, or the pull request volume changes.
+  # Each variant can run 16 of its 32 shards at once. That leaves 28 of
+  # the 60 GitHub Team slots for all other jobs, including pull requests.
+  # Replaying this repository's Dec 16-18, 2026 runner traffic put median
+  # main CI near 26 minutes, down from 52 at six slots per variant. The
+  # median pull request saw little change, but busy runs can wait longer.
+  # Recheck queue times if traffic, shard counts or runner limits change.
   test-oss-go126:
     needs: [security-scan]
     if: ${{ github.event_name == 'push' }}
