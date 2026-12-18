@@ -127,4 +127,20 @@ func TestBufferInjectionWarningsDefersAndReplaysInOrder(t *testing.T) {
 	if len(seen) != 2 {
 		t.Fatalf("second replay emitted duplicate warnings: %v", seen)
 	}
+
+	// Cancellation during replay stops remaining callbacks in the batch.
+	cancelCtx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	var cancelSeen int
+	sc.SetInjectionWarnHook(func(_ context.Context, _ []string) {
+		cancelSeen++
+		cancel()
+	})
+	bufCtx, replayCancel := BufferInjectionWarnings(cancelCtx)
+	sc.ReportInjectionWarnings(bufCtx, []string{"first"})
+	sc.ReportInjectionWarnings(bufCtx, []string{"second"})
+	replayCancel()
+	if cancelSeen != 1 {
+		t.Fatalf("canceled replay invoked hook %d times, want 1", cancelSeen)
+	}
 }

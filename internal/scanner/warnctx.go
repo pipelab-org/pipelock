@@ -119,6 +119,9 @@ func BufferInjectionWarnings(ctx context.Context) (context.Context, func()) {
 		buffer.warnings = nil
 		buffer.mu.Unlock()
 		for _, warning := range warnings {
+			if warning.ctx.Err() != nil {
+				break
+			}
 			warning.hook(warning.ctx, warning.names)
 		}
 	}
