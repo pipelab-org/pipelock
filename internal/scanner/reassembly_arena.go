@@ -427,6 +427,7 @@ type StreamPhaseArena struct {
 	head    int
 	end     int
 	failed  bool
+	gen     uint64
 
 	// Sparse raw byte positions for rare special bytes (zero 128 KiB prefix arrays!).
 	eqRawPos        []uint32
@@ -540,6 +541,7 @@ func (a *StreamPhaseArena) Reset() {
 	if a == nil {
 		return
 	}
+	a.gen++
 	a.slab = a.slab[:0]
 	a.head = 0
 	a.end = 0
@@ -1926,6 +1928,11 @@ type arenaWindowBinding struct {
 	shared *sharedDecodes
 	rawL   int
 	rawR   int
+	gen    uint64
+}
+
+func (w arenaWindowBinding) live() bool {
+	return w.arena != nil && w.arena.gen == w.gen
 }
 
 // SyncStreamWindow synchronizes a bounded per-stream StreamPhaseArena for slot

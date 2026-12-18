@@ -1095,7 +1095,7 @@ func (s *sharedDecodes) registerArenaSubWindow(sc *Scanner, slot, sub string) {
 		return
 	}
 	if rawL, rawR, ok := arena.SubWindowLocate(sub); ok {
-		s.arenaWindows = append(s.arenaWindows, arenaWindowBinding{text: sub, arena: arena, shared: s, rawL: rawL, rawR: rawR})
+		s.arenaWindows = append(s.arenaWindows, arenaWindowBinding{text: sub, arena: arena, shared: s, rawL: rawL, rawR: rawR, gen: arena.gen})
 	}
 }
 
@@ -1212,10 +1212,10 @@ func (s *sharedDecodes) syncArenaWindowHeld(sc *Scanner, slot, joined, fixedSuff
 	if !ok {
 		return
 	}
-	s.arenaWindows = append(s.arenaWindows, arenaWindowBinding{text: joined, arena: arena, shared: s, rawL: rawL, rawR: rawR})
+	s.arenaWindows = append(s.arenaWindows, arenaWindowBinding{text: joined, arena: arena, shared: s, rawL: rawL, rawR: rawR, gen: arena.gen})
 	if fixedSuffix != "" {
 		if fL, fR, fok := arena.SubWindowSuffix(fixedSuffix); fok {
-			s.arenaWindows = append(s.arenaWindows, arenaWindowBinding{text: fixedSuffix, arena: arena, shared: s, rawL: fL, rawR: fR})
+			s.arenaWindows = append(s.arenaWindows, arenaWindowBinding{text: fixedSuffix, arena: arena, shared: s, rawL: fL, rawR: fR, gen: arena.gen})
 		}
 	}
 }
@@ -1275,7 +1275,7 @@ func (s *sharedDecodes) syncMatchingArenaHeld(sc *Scanner, slotPrefix string, ma
 	if !ok {
 		return
 	}
-	s.arenaWindows = append(s.arenaWindows, arenaWindowBinding{text: text, arena: matched, shared: s, rawL: rawL, rawR: rawR})
+	s.arenaWindows = append(s.arenaWindows, arenaWindowBinding{text: text, arena: matched, shared: s, rawL: rawL, rawR: rawR, gen: matched.gen})
 }
 
 func (s *sharedDecodes) lookupArenaWindowFor(text string, plan *reassemblyPlan) (arenaWindowBinding, bool) {
@@ -1286,7 +1286,7 @@ func (s *sharedDecodes) lookupArenaWindowFor(text string, plan *reassemblyPlan) 
 	defer s.mu.Unlock()
 	for i := len(s.arenaWindows) - 1; i >= 0; i-- {
 		w := s.arenaWindows[i]
-		if w.arena != nil && (plan == nil || w.arena.plan == plan) && len(w.text) == len(text) && w.text == text {
+		if w.live() && (plan == nil || w.arena.plan == plan) && len(w.text) == len(text) && w.text == text {
 			return w, true
 		}
 	}
@@ -1294,14 +1294,14 @@ func (s *sharedDecodes) lookupArenaWindowFor(text string, plan *reassemblyPlan) 
 	// prior tail, bisect prefix tail[:mid], or 512-byte field suffix).
 	for i := len(s.arenaWindows) - 1; i >= 0; i-- {
 		w := s.arenaWindows[i]
-		if w.arena == nil || (plan != nil && w.arena.plan != plan) || len(text) > w.rawR-w.rawL {
+		if !w.live() || (plan != nil && w.arena.plan != plan) || len(text) > w.rawR-w.rawL {
 			continue
 		}
 		if strings.HasPrefix(w.text, text) {
-			return arenaWindowBinding{text: text, arena: w.arena, shared: w.shared, rawL: w.rawL, rawR: w.rawL + len(text)}, true
+			return arenaWindowBinding{text: text, arena: w.arena, shared: w.shared, rawL: w.rawL, rawR: w.rawL + len(text), gen: w.gen}, true
 		}
 		if strings.HasSuffix(w.text, text) {
-			return arenaWindowBinding{text: text, arena: w.arena, shared: w.shared, rawL: w.rawR - len(text), rawR: w.rawR}, true
+			return arenaWindowBinding{text: text, arena: w.arena, shared: w.shared, rawL: w.rawR - len(text), rawR: w.rawR, gen: w.gen}, true
 		}
 	}
 	return arenaWindowBinding{}, false
