@@ -122,23 +122,25 @@ func optimizerBenignText(rnd *rand.Rand, size int) string {
 }
 
 // Replace every match span until the text is clean for the given patterns.
-func optimizerSanitize(patterns []*compiledPattern, text string) string {
+// The boolean reports whether the whole-view oracle proved the returned
+// text clean. Reaching the pass limit does not establish that.
+func optimizerSanitize(patterns []*compiledPattern, text string) (string, bool) {
 	for range 32 {
 		matches := matchPatternsAgainst(patterns, text)
 		if len(matches) == 0 {
-			return text
+			return text, true
 		}
 		out := []byte(text)
-		for _, p := range patterns {
-			for _, loc := range p.re.FindAllStringIndex(text, -1) {
-				for i := loc[0]; i < loc[1]; i++ {
-					out[i] = '~'
-				}
+		// These fixtures are plain regexps. The oracle already collected
+		// every span, including the full byte length of clipped match text.
+		for _, match := range matches {
+			for i := match.Position; i < match.Position+match.matchLength; i++ {
+				out[i] = '~'
 			}
 		}
 		text = string(out)
 	}
-	return text
+	return text, false
 }
 
 func optimizerPlant(rnd *rand.Rand, text string) string {
@@ -241,19 +243,24 @@ func TestResponseOptimizerMatcherDifferential(t *testing.T) {
 				return r
 			}, parent)
 		}
+		clean := false
 		if rnd.Intn(4) != 0 {
-			parent = optimizerSanitize(patterns, parent)
+			parent, clean = optimizerSanitize(patterns, parent)
 		}
 		// Replacing multibyte runes or sanitizing can shrink the parent below
 		// the memo floor. Pad it back so every iteration exercises the memo.
 		if short := responseMemoMinBytes - len(parent); short > 0 {
 			parent += strings.Repeat("~", short)
+			clean = false
 		}
 		parentMemo := newResponseMatchMemo(len(parent))
 		parentMemo.buffers = &buffers
 		parentMemo.chainWindows = chainWindows
 		got := parentMemo.matchTransformed(pf, patterns, parent, program, matchingPrimary)
-		want := matchPatternsAgainst(patterns, parent)
+		var want []ResponseMatch
+		if !clean {
+			want = matchPatternsAgainst(patterns, parent)
+		}
 		if !reflect.DeepEqual(got, want) {
 			t.Fatalf("iteration %d parent: got %v, want %v", i, got, want)
 		}
@@ -279,11 +286,14 @@ func TestResponseOptimizerMatcherDifferential(t *testing.T) {
 			memo.chainWindows = chainWindows
 			memo.deltaParent = deltaParent
 			got := memo.matchTransformed(pf, patterns, child, program, matchingPrimary)
-			want := matchPatternsAgainst(patterns, child)
-			if !reflect.DeepEqual(got, want) {
-				t.Fatalf("iteration %d child: got %v, want %v\nparent matched: %v", i, got, want, matchPatternsAgainst(patterns, parent))
+			childWant := want
+			if child != parent {
+				childWant = matchPatternsAgainst(patterns, child)
 			}
-			if len(want) > 0 {
+			if !reflect.DeepEqual(got, childWant) {
+				t.Fatalf("iteration %d child: got %v, want %v\nparent matched: %v", i, got, childWant, want)
+			}
+			if len(childWant) > 0 {
 				positives++
 			}
 		}
