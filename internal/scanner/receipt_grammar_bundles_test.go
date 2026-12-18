@@ -4,6 +4,7 @@
 package scanner_test
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/luckyPipewrench/pipelock/internal/config"
@@ -29,5 +30,21 @@ func TestReceiptGrammarPrefilterParity(t *testing.T) {
 			t.Cleanup(s.Close)
 			scanner.CheckReceiptGrammarPrefilter(t, s)
 		})
+	}
+}
+
+func BenchmarkTextDLPHealthcare(b *testing.B) {
+	cfg := config.Defaults()
+	cfg.DLP.ScanEnv = false
+	testrules.MergeHealthcare(b, cfg)
+	sc := scanner.MustNew(cfg)
+	b.Cleanup(sc.Close)
+	text := strings.Repeat("## Report files\n| output.json | reviewed | 3 |\nThe report contains a row for each ordinary operation.\n", 2800)
+	b.SetBytes(int64(len(text)))
+	b.ReportAllocs()
+	for b.Loop() {
+		if res := sc.ScanTextForDLP(b.Context(), text); !res.Clean {
+			b.Fatal(res.Matches)
+		}
 	}
 }
