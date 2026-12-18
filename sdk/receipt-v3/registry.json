@@ -536,7 +536,7 @@
       "fields": "`phase` and `effect_relation` record that no release is attempted, `policy.source` is `request_snapshot` with the digest of the config revision that decided this action, retained from that revision; otherwise `unavailable` and `hash` is omitted. A hash read at emit from the live resolver is not that revision, `caller.authn` is `none`, `redaction` is included when an applied rewrite carries its summary, and omitted otherwise.",
       "when": "`artifactErr != nil`. Records `ActionBlock`"
     },
-    "internal/proxy/forward.go/(*Proxy).handleForwardHTTP/emitForwardReceipt/33de89bf1a2504d4": {
+    "internal/proxy/forward_response.go/(*forwardResponseDelivery).deliverSSE/emitForwardReceipt/2f38a939a1758da6": {
       "fields": "`phase` and `effect_relation` record that no release is attempted, `policy.source` is `request_snapshot` with the digest of the config revision that decided this action, retained from that revision; otherwise `unavailable` and `hash` is omitted. A hash read at emit from the live resolver is not that revision, `caller.authn` is `none`, `redaction` is included when an applied rewrite carries its summary, and omitted otherwise.",
       "when": "`fwdRespIsSSE && !fwdAuthenticatedArtifact` and `IsSSECompressed(resp.Header)`. Records `ActionBlock`"
     },
@@ -544,15 +544,15 @@
       "fields": "`phase` and `effect_relation` record that no release is attempted, `policy.source` is `request_snapshot` with the digest of the config revision that decided this action, retained from that revision; otherwise `unavailable` and `hash` is omitted. A hash read at emit from the live resolver is not that revision, `caller.authn` is `none`, `redaction` is included when an applied rewrite carries its summary, and omitted otherwise.",
       "when": "Records `ActionBlock`"
     },
-    "internal/proxy/forward.go/(*Proxy).handleForwardHTTP/emitForwardReceipt/57a794b610edc044": {
+    "internal/proxy/forward_response.go/(*forwardResponseDelivery).deliverSSE/emitForwardReceipt/432a9507ff645356": {
       "fields": "`phase` and `effect_relation` record that no release is attempted, `policy.source` is `request_snapshot` with the digest of the config revision that decided this action, retained from that revision; otherwise `unavailable` and `hash` is omitted. A hash read at emit from the live resolver is not that revision, `caller.authn` is `none`, `redaction` is included when an applied rewrite carries its summary, and omitted otherwise.",
       "when": "`err != nil` and `IsSSEStreamScanError(err)`. Records `ActionBlock`"
     },
-    "internal/proxy/forward.go/(*Proxy).handleForwardHTTP/emitForwardReceipt/2ac1053476a4a1bd": {
+    "internal/proxy/forward_response.go/(*forwardResponseDelivery).deliverSSE/emitForwardReceipt/27401889350f6b17": {
       "fields": "`phase` and `effect_relation` record that no release is attempted, `policy.source` is `request_snapshot` with the digest of the config revision that decided this action, retained from that revision; otherwise `unavailable` and `hash` is omitted. A hash read at emit from the live resolver is not that revision, `caller.authn` is `none`, `redaction` is included when an applied rewrite carries its summary, and omitted otherwise.",
       "when": "otherwise after `IsSSEStreamScanError(err)` and otherwise after `IsSSEStreamFinding(err) && sseAction == config.ActionWarn`. Records `ActionBlock`"
     },
-    "internal/proxy/forward.go/(*Proxy).handleForwardHTTP/emitForwardReceipt/bd79e323572f8489": {
+    "internal/proxy/forward_response.go/(*forwardResponseDelivery).deliverExempt/emitForwardReceipt/77f8696c30d341b7": {
       "fields": "`phase` and `effect_relation` from the decision that gates client delivery or stops the response, `policy.source` is `request_snapshot` with the digest of the config revision that decided this action, retained from that revision; otherwise `unavailable` and `hash` is omitted. A hash read at emit from the live resolver is not that revision, `caller.authn` is `none`, `contract` is included when this call sets the contract gate result, and omitted otherwise, `redaction` is included when an applied rewrite carries its summary, and omitted otherwise, `normalization` is included only when that decision built a text-normalization view, and omitted otherwise.",
       "when": "`fwdRespExempt && cfg.ResponseScanning.Enabled && !responseHeadersDeclareSVG(resp.Header)` and `!cfg.FlightRecorder.RequireReceipts`"
     },
@@ -632,7 +632,7 @@
       "fields": "`phase` and `effect_relation` from the decision that gates the request or frame send, `policy.source` is `request_snapshot` with the digest of the config revision that decided this action, retained from that revision; otherwise `unavailable` and `hash` is omitted. A hash read at emit from the live resolver is not that revision, `caller.authn` is `none`.",
       "when": "When `handleForwardHTTP` selects this receipt call"
     },
-    "internal/proxy/forward.go/(*Proxy).handleForwardHTTP/legacySSEFindingConfirmer/a2167bc33018d09f": {
+    "internal/proxy/forward_response.go/(*forwardResponseDelivery).deliverSSE/legacySSEFindingConfirmer/8b074013df726807": {
       "fields": "`phase` and `effect_relation` from the warning before delivery of the inspected SSE event, `policy.source` is `request_snapshot` with the digest of the config revision that decided this action, retained from that revision; otherwise `unavailable` and `hash` is omitted. A hash read at emit from the live resolver is not that revision, `caller.authn` is `none`.",
       "when": "Required receipts and a warning on an inspected SSE event"
     },
@@ -1508,7 +1508,7 @@
       "fields": "`phase` and `effect_relation` from the decision that gates client delivery or stops the response, `policy.source` is `request_snapshot` with the digest of the config revision that decided this action, retained from that revision; otherwise `unavailable` and `hash` is omitted. A hash read at emit from the live resolver is not that revision, `caller.authn` is `none`.",
       "when": "`HasSingleSSEContentType(resp.Header)` and `IsSSEStreamScanError(err)`. Records `ActionBlock`"
     },
-    "internal/proxy/forward.go/(*Proxy).handleForwardHTTP/sseFindingDelivery/1490975f9c542364": {
+    "internal/proxy/forward_response.go/(*forwardResponseDelivery).deliverSSE/sseFindingDelivery/74b459459ae01e75": {
       "fields": "Uses the event warning, the request policy snapshot, available request attribution and the parent action ID. Settles from the event write and observed flush.",
       "when": "When enabled v3 receipts admit a warned SSE event before its write."
     },
@@ -1606,7 +1606,7 @@
     "internal/playground/liverun.go/StartLiveRun/EmitSessionOpen/c5be03925512e69f": "Replay capture and playground artifacts retain their existing format.",
     "internal/proxy/forward.go/(*Proxy).handleConnect/emitReceipt/361113f4323f1107": "Records a capacity-stop terminal diagnostic for the CONNECT tunnel without a matching action intent.",
     "internal/proxy/forward.go/(*Proxy).handleForwardHTTP/emitForwardReceipt/fb692c71ca72a59c": "Records a capacity-stop terminal diagnostic for the forward HTTP download without a matching action intent.",
-    "internal/proxy/forward.go/(*Proxy).handleForwardHTTP/emitForwardReceipt/eb065529d1f7d428": "Records a capacity-stop terminal diagnostic for the forward HTTP SSE without a matching action intent.",
+    "internal/proxy/forward_response.go/(*forwardResponseDelivery).deliverSSE/emitForwardReceipt/da4f39a180660ceb": "Records a capacity-stop terminal diagnostic for the forward HTTP SSE without a matching action intent.",
     "internal/proxy/intercept.go/newInterceptHandler/recordCredentialAudienceAllow/0eab37345681b572": "Records the credential-audience observation in audit and metrics when the interception context has no receipt writer.",
     "internal/proxy/intercept.go/newInterceptHandler/recordCredentialAudienceAllow/a23a54f57f52ad94": "Records the credential-audience observation in audit and metrics when the interception context has no receipt writer.",
     "internal/proxy/intercept.go/newInterceptHandler/interceptEmitReceipt/55135c90bc419e9b": "Records a capacity-stop terminal diagnostic for the intercepted HTTP download without a matching action intent.",
@@ -1934,11 +1934,11 @@
     "internal/proxy/forward.go/(*Proxy).handleForwardHTTP/emitForwardReceipt/a5e69753ce224827": "none",
     "internal/proxy/forward.go/(*Proxy).handleForwardHTTP/emitForwardReceipt/13740dc7031853a9": "none",
     "internal/proxy/forward.go/(*Proxy).handleForwardHTTP/emitForwardReceipt/81bc4e0139fca38f": "none",
-    "internal/proxy/forward.go/(*Proxy).handleForwardHTTP/emitForwardReceipt/33de89bf1a2504d4": "none",
+    "internal/proxy/forward_response.go/(*forwardResponseDelivery).deliverSSE/emitForwardReceipt/2f38a939a1758da6": "none",
     "internal/proxy/forward.go/(*Proxy).handleForwardHTTP/emitForwardReceipt/c742f2ec2274ddc0": "none",
-    "internal/proxy/forward.go/(*Proxy).handleForwardHTTP/emitForwardReceipt/57a794b610edc044": "none",
-    "internal/proxy/forward.go/(*Proxy).handleForwardHTTP/emitForwardReceipt/2ac1053476a4a1bd": "none",
-    "internal/proxy/forward.go/(*Proxy).handleForwardHTTP/emitForwardReceipt/bd79e323572f8489": "downstream_delivery",
+    "internal/proxy/forward_response.go/(*forwardResponseDelivery).deliverSSE/emitForwardReceipt/432a9507ff645356": "none",
+    "internal/proxy/forward_response.go/(*forwardResponseDelivery).deliverSSE/emitForwardReceipt/27401889350f6b17": "none",
+    "internal/proxy/forward_response.go/(*forwardResponseDelivery).deliverExempt/emitForwardReceipt/77f8696c30d341b7": "downstream_delivery",
     "internal/proxy/forward.go/(*Proxy).handleForwardHTTP/emitForwardReceipt/cc86f3e970e237ca": "none",
     "internal/proxy/forward.go/(*Proxy).handleForwardHTTP/emitForwardReceipt/dcce38fe8f413f7f": "none",
     "internal/proxy/forward.go/(*Proxy).handleForwardHTTP/emitForwardReceipt/de36e57bce734540": "none",
@@ -1958,7 +1958,7 @@
     "internal/proxy/forward.go/(*Proxy).handleForwardHTTP/emitRequiredReceipt/cfb241a7823ca0d9": "upstream_send",
     "internal/proxy/forward.go/(*Proxy).handleForwardHTTP/recordCredentialAudienceAllows/566197dbb8b3bd65": "upstream_send",
     "internal/proxy/forward.go/(*Proxy).handleForwardHTTP/recordCredentialAudienceAllows/779ee30dda14b30d": "upstream_send",
-    "internal/proxy/forward.go/(*Proxy).handleForwardHTTP/legacySSEFindingConfirmer/a2167bc33018d09f": "downstream_delivery",
+    "internal/proxy/forward_response.go/(*forwardResponseDelivery).deliverSSE/legacySSEFindingConfirmer/8b074013df726807": "downstream_delivery",
     "internal/proxy/intercept.go/interceptEmitOutcomeReceipt/emitReceiptFailureMarker/8a2f204c09932d4b": "none",
     "internal/proxy/intercept.go/interceptEmitOutcomeReceipt/emitReceiptFailureMarker/0ece8ae27178e8ec": "none",
     "internal/proxy/intercept.go/interceptEmitBoundaryReceipt/recordReceiptEmitterUnavailable/2f68b1b625715da6": "none",
@@ -2177,7 +2177,7 @@
     "internal/proxy/intercept_taint.go/refuseInterceptTaint/interceptEmitReceipt/3727ae1d7f179453": "none",
     "internal/proxy/reverse.go/(*ReverseProxyHandler).modifyResponse/emitReverseStreamReceipt/5785e62d3d5d9515": "downstream_delivery",
     "internal/proxy/reverse.go/(*ReverseProxyHandler).modifyResponse/emitReverseStreamReceipt/cc259a3759fc6c36": "downstream_delivery",
-    "internal/proxy/forward.go/(*Proxy).handleForwardHTTP/sseFindingDelivery/1490975f9c542364": "downstream_delivery",
+    "internal/proxy/forward_response.go/(*forwardResponseDelivery).deliverSSE/sseFindingDelivery/74b459459ae01e75": "downstream_delivery",
     "internal/proxy/intercept.go/newInterceptHandler/sseFindingDelivery/77dba1eeb887d360": "downstream_delivery",
     "internal/proxy/proxy.go/(*Proxy).emitRequestPolicyReceipt/recordEffectRefusal/7359a85299cbe14d": "upstream_send",
     "internal/proxy/reverse.go/(*ReverseProxyHandler).emitRequestPolicyReceipt/recordEffectRefusal/727e7272828a900f": "upstream_send",
