@@ -65,12 +65,12 @@ RACE_PRODUCERS = {"test-oss-go126", "test-enterprise-go126"}
 RACE_AGGREGATE = "race-go126"
 RACE_LANE_CONDITION = "${{ github.event_name == 'push' }}"
 RACE_AGGREGATE_CONDITION = "${{ always() && github.event_name == 'push' }}"
-# Concurrent-job cap per race matrix. The main race lane gets six per build
-# variant; the Go 1.27 matrix, which runs beside a pull request's own no-race
-# lane, gets ten under the 60-job GitHub Team limit.
+# Concurrent-job cap per race matrix. The main race lane gets sixteen per build
+# variant, 32 of the 60-job GitHub Team limit; the Go 1.27 matrix, which runs
+# beside a pull request's own no-race lane, gets ten.
 RACE_MAX_PARALLEL = {
-    "test-oss-go126": 6,
-    "test-enterprise-go126": 6,
+    "test-oss-go126": 16,
+    "test-enterprise-go126": 16,
     "test-oss-go127": 10,
     "test-enterprise-go127": 10,
 }
@@ -937,7 +937,7 @@ test "${{ needs.test-replay-go127.result }}" = "success"
     def test_uncapped_race_lane_fails_the_contract(self):
         for producer, value in (
             ("test-enterprise-go126", None),
-            ("test-enterprise-go126", 7),
+            ("test-enterprise-go126", RACE_MAX_PARALLEL["test-enterprise-go126"] + 1),
             ("test-oss-go127", None),
             ("test-oss-go127", RACE_MAX_PARALLEL["test-oss-go127"] + 1),
             ("test-oss-go126", 0),
