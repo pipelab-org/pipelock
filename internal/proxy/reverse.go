@@ -2476,7 +2476,7 @@ func (rp *ReverseProxyHandler) scanRequest(w http.ResponseWriter, r *http.Reques
 	applySigV4CredentialRouteConfig(&bodyReq, cfg)
 	applyBodyScanRedaction(&bodyReq, redaction)
 	bodyCheck := rp.metrics.BeginEgressCheck()
-	bodyBytes, result := scanRequestBody(r.Context(), bodyReq)
+	bodyBytes, result := scanRequestBody(requestFieldContext(r.Context(), receiptInput.Agent, reverseClientIP(r), receiptInput.ActorAuth), bodyReq)
 	bodyCheck.Finish(egressBodyResult(result))
 	if clientCanceledIncompleteBody(r.Context(), result) {
 		logRequestCanceled(rp.logger, newHTTPAuditContext(r.Context(), rp.logger, httpAuditEvent{Method: r.Method, TargetURL: receiptInput.Target, ClientIP: reverseClientIP(r), RequestID: receiptInput.RequestID, Agent: receiptInput.Agent}), result.Reason)

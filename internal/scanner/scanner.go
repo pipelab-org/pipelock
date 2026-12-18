@@ -337,6 +337,8 @@ type Scanner struct {
 	keywordPatterns           bool
 	now                       func() time.Time
 	inboundCleanViews         inboundCleanViews
+	cleanFieldDLP             cleanScanMemo[uint8]
+	cleanFieldInjection       cleanScanMemo[cleanInjectionField]
 	core                      *compiledCoreScanner // immutable safety floor - always runs, no config knobs
 	allowlist                 []string
 	blocklist                 []string

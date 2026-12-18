@@ -34,6 +34,7 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/config"
 	"github.com/luckyPipewrench/pipelock/internal/contententropy"
 	"github.com/luckyPipewrench/pipelock/internal/egressevidence"
+	"github.com/luckyPipewrench/pipelock/internal/envelope"
 	"github.com/luckyPipewrench/pipelock/internal/extract"
 	"github.com/luckyPipewrench/pipelock/internal/fileinspect"
 	"github.com/luckyPipewrench/pipelock/internal/jsonnumber"
@@ -1002,6 +1003,15 @@ type BodyScanRequest struct {
 // be updated in place, and this path does not re-encode.
 const compressedRequestRewriteReason = "compressed request body would be rewritten and cannot be forwarded unchanged"
 
+// Only infrastructure-bound identities can reuse scans. A caller-supplied
+// label or a shared default cannot distinguish clients behind one address.
+func requestFieldContext(ctx context.Context, agent, clientIP string, auth envelope.ActorAuth) context.Context {
+	if auth != envelope.ActorAuthBound || agent == "" || clientIP == "" || strings.ContainsRune(agent, 0) {
+		return ctx
+	}
+	return scanner.WithCleanScanScope(ctx, agent+"\x00"+clientIP)
+}
+
 // scanRequestBody reads, buffers, and scans an HTTP request body for
 // credential exfiltration and prompt injection.
 // The returned buffer is what a caller re-wraps for forwarding. For a single
@@ -1395,7 +1405,7 @@ func scanRequestBody(ctx context.Context, req BodyScanRequest) (_ []byte, final 
 	}
 	injectionCtx := scanner.WithOutboundInjectionWork(ctx)
 	for _, text := range texts {
-		injectionResult := req.Scanner.ScanResponseOutbound(injectionCtx, text)
+		injectionResult := req.Scanner.ScanRequestFieldForInjection(injectionCtx, text)
 		if injectionResult.Failed() {
 			return stopIncompleteBodyScan(result, injectionResult.ScanError)
 		}
@@ -2132,7 +2142,7 @@ func scanBodyTextViewsForDLPWithAudience(ctx context.Context, sc *scanner.Scanne
 		if allowEmbeddedSigV4 {
 			result = sc.ScanRequestBodyTextPartsWithCardViews(ctx, []string{text}, []string{cards[i]}, "")
 		} else {
-			result = sc.ScanTextForDLPWithCardView(ctx, text, cards[i])
+			result = sc.ScanRequestFieldForDLP(ctx, text, cards[i])
 		}
 		if len(result.Findings()) > 0 {
 			if matches := filterMatches(result.Findings()); len(matches) > 0 {
