@@ -296,6 +296,7 @@ type (
 		incomplete      bool
 		produced        map[assembledIdentity]struct{}
 		admitted        bool
+		nestedEscape    bool // A changed escape view needs a charge beyond outer hex.
 		admissionOnly   bool
 		recheckMask     uint8
 		keywordAdmitted bool

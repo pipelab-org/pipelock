@@ -272,6 +272,7 @@ func assembledNestedHexFull(p *reassemblyPlan, text, nibbles string, budget *ass
 				continue
 			}
 			prior = decoded
+			budget.nestedEscape = true
 			escRes, kwAdmitted := assembledNestedHexRunEscape(p, view, decoded, escape, budget, base != nil)
 			assembledMerge(&result, escRes)
 			if base != nil {

@@ -9,6 +9,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"fmt"
+	"reflect"
 	"strings"
 	"sync"
 	"testing"
@@ -332,6 +333,41 @@ func TestBundledSlidingWindowAndEmptyLayerBudgetParity(t *testing.T) {
 }
 
 func TestEmptyLayerNestedCleanBudgetExhaustionParity(t *testing.T) {
+	for _, escape := range []string{"&amp;", `\u0041`} {
+		t.Run(escape, func(t *testing.T) {
+			text := hex.EncodeToString([]byte(escape))
+			scan := func(plan *reassemblyPlan, start int, inbound bool) (TextDLPResult, int) {
+				allowance := &assembledAllowance{used: start}
+				m := textDecodingMemo(nil, false, allowance, plan.kindInsensitive)
+				defer m.releaseTextDecodingMemo()
+				m.reassemblyPlan, m.reassemblyPatterns, m.reassemblyInbound = plan, textDLPAllPatterns, inbound
+				m.reassemblyObserve(text)
+				result := finishAssembled(TextDLPResult{Clean: true}, m)
+				return result, allowance.used
+			}
+			warm := newBundledShapeTestScanner(t).reassemblyPlan
+			first, used := scan(warm, 0, false)
+			outer := len(text) - 1
+			if !first.Clean || used != outer+1 {
+				t.Fatalf("cold result=%+v used=%d want %d", first, used, outer+1)
+			}
+			if replay, got := scan(warm, 0, false); got != used || !reflect.DeepEqual(first, replay) {
+				t.Errorf("cold used=%d warm used=%d", used, got)
+			}
+			for _, inbound := range []bool{false, true} {
+				start := maxDecodeTotalBytes - outer
+				cold, want := scan(newBundledShapeTestScanner(t).reassemblyPlan, start, inbound)
+				replay, got := scan(warm, start, inbound)
+				if !inbound && !HasInspectionLimit(cold.Matches) || inbound && len(cold.InformationalMatches) == 0 {
+					t.Fatalf("missing cold inspection evidence: %+v", cold)
+				}
+				if !reflect.DeepEqual(cold, replay) || got != want {
+					t.Errorf("inbound=%v cold clean=%v limits=%v warnings=%d warm clean=%v limits=%v warnings=%d", inbound, cold.Clean, HasInspectionLimit(cold.Matches), len(cold.InformationalMatches), replay.Clean, HasInspectionLimit(replay.Matches), len(replay.InformationalMatches))
+				}
+			}
+		})
+	}
+
 	sc := newBundledShapeTestScanner(t)
 	plan := sc.reassemblyPlan
 
@@ -352,6 +388,11 @@ func TestEmptyLayerNestedCleanBudgetExhaustionParity(t *testing.T) {
 	m1.releaseTextDecodingMemo()
 	if !res1.Clean || used1 != hexSyms-1 {
 		t.Fatalf("warm pass: clean=%v used=%d want used=%d", res1.Clean, used1, hexSyms-1)
+	}
+
+	key := assembledEmptyKey{plan, seg, textDLPAllPatterns, true}
+	if entry, ok := plan.emptyEntry(key); !ok || entry.flags&emptyTerminalFlagNestedClean == 0 {
+		t.Fatal("ordinary outer-only view should warm the nested cache")
 	}
 
 	// Second scan starts with budget nearly exhausted: must hit Incomplete at exact same byte.

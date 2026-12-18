@@ -620,7 +620,7 @@ func finishAssembled(result TextDLPResult, memos ...*decodingMemo) TextDLPResult
 			}
 			if !handled {
 				more = assembledNestedHexAdmitted(m.reassemblyPlan, text, budget)
-				if nestedCacheable && !more.stopped && !budget.stopped && !more.incomplete && !budget.incomplete && !budget.admitted && len(more.findings) == 0 {
+				if nestedCacheable && !budget.nestedEscape && !more.stopped && !budget.stopped && !more.incomplete && !budget.incomplete && !budget.admitted && len(more.findings) == 0 {
 					m.reassemblyPlan.rememberEmptyFlags(nestedKey, emptyTerminalFlagNestedClean, uint32(assembledCountHexSymbols(text)&0x7fffffff))
 				}
 			}
