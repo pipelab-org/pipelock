@@ -13,15 +13,6 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/config"
 )
 
-func parseExtended(t *testing.T, expr string) (done, active []string, ok bool) {
-	t.Helper()
-	tree, err := syntax.Parse(expr, syntax.Perl)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return extendedLeadingLiteralParts(tree.Simplify())
-}
-
 // TestExtendedLeadingLiteralFallback pins the cue compiler's refusal points.
 // A refusal must stay a refusal: accepting a partial literal set would drop a
 // real match from the reassembly screen while the full text scan still sees it.
