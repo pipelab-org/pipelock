@@ -73,13 +73,13 @@ func TestTypedCardViewCleanReuseParity(t *testing.T) {
 
 	fixedOf := func(joined string) string { return joined[len(joined)-4096:] }
 	for _, view := range []struct {
-		name  string
-		card  string
-		typed bool
+		name, text, card string
+		typed            bool
 	}{
-		{"fixed window decode charge", englishCard, true},
-		{"printable typed view", "quiet garden", true},
-		{"printable untyped view", "quiet garden", false},
+		{"fixed window decode charge", fixedOf(englishJoined), englishCard, true},
+		{"printable typed view", fixedOf(englishJoined), "quiet garden", true},
+		{"printable untyped view", fixedOf(englishJoined), "quiet garden", false},
+		{"merged after split", englishJoined, englishJoined, false},
 	} {
 		t.Run(view.name, func(t *testing.T) {
 			scan := func(warm bool) (TextDLPResult, int) {
@@ -88,7 +88,10 @@ func TestTypedCardViewCleanReuseParity(t *testing.T) {
 				nextEvent()
 				if warm {
 					var r TextDLPResult
-					if view.typed {
+					if view.text == view.card {
+						// Prime a non-card proof before scanning the same text in one pass.
+						r = sc.ScanTextForDLPWithCardView(ctx, englishJoined, "quiet garden")
+					} else if view.typed {
 						r = sc.ScanTextForDLPWithTypedCardView(ctx, englishJoined, view.card)
 					} else {
 						r = sc.ScanTextForDLPWithCardView(ctx, englishJoined, view.card)
@@ -99,7 +102,7 @@ func TestTypedCardViewCleanReuseParity(t *testing.T) {
 				}
 				allowance := &assembledAllowance{}
 				opts := textDLPOptions{emitWarns: true, scanSecretLeak: true, typedCardView: view.typed}
-				r := sc.scanTextDLPViewsWithAllowance(ctx, fixedOf(englishJoined), view.card, opts, allowance)
+				r := sc.scanTextDLPViewsWithAllowance(ctx, view.text, view.card, opts, allowance)
 				return r, allowance.used
 			}
 			cold, coldUsed := scan(false)

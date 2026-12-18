@@ -908,7 +908,9 @@ func (s *Scanner) scanTextDLPViewsWithAllowance(ctx context.Context, text, cardV
 	if textDLPSinglePass && text == cardView && !s.hasDLPKeywords() {
 		usedCardOnlyShortcut := false
 		if shared != nil && !opts.receiptCards && opts.protocolSuffix == "" && len(s.canaryTokens) == 0 {
-			if assemB, ok := shared.checkNonCardClean(s, text, terminalInbound, origScanSecretLeak, opts.skipURLUserinfo); ok {
+			// The merged scan charges shared decodes once. A separate card
+			// pass can charge them again, so replay only zero-cost proofs.
+			if assemB, ok := shared.checkNonCardClean(s, text, terminalInbound, origScanSecretLeak, opts.skipURLUserinfo); ok && assemB == 0 {
 				cardAllowance := &assembledAllowance{used: assemB}
 				cardMemo := textDecodingMemo(shared, terminalInbound, cardAllowance, kindInsensitive)
 				cardMemo.arenaAllowed = arenaHeld
