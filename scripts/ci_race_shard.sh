@@ -41,7 +41,7 @@ if [[ ! "$shard" =~ ^[a-z]+-[0-9]+$ ]] || [ -z "$json_out" ]; then
 fi
 
 if [ -n "$session_file" ]; then
-  echo "$$" > "$session_file"
+  echo "$$" > "$session_file" || exit 1
 fi
 
 label="${label_variant} race Go 1.26 ${shard}"

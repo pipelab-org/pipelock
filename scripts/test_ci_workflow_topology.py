@@ -972,6 +972,24 @@ test "${{ needs.test-replay-go127.result }}" = "success"
         self.assertIn(".base.json", upload["with"]["path"])
         self.assertIn(".base.selection.json", upload["with"]["path"])
 
+    def test_shard_requires_requested_session_record_before_planning(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            scripts = Path(tmp) / "scripts"
+            scripts.mkdir()
+            (scripts / "ci_test_packages.py").write_text(
+                'from pathlib import Path\nPath("planned").touch()\nraise SystemExit(42)\n'
+            )
+            for variant in ("oss", "enterprise"):
+                with self.subTest(variant=variant):
+                    (Path(tmp) / "planned").unlink(missing_ok=True)
+                    result = subprocess.run(
+                        ["bash", str(ROOT / "scripts/ci_race_shard.sh"), "--variant", variant,
+                         "--shard", "proxy-0", "--session-file", tmp, "--json-out", "out.json"],
+                        cwd=tmp, capture_output=True, timeout=5,
+                    )
+                    self.assertFalse((Path(tmp) / "planned").exists(), result.stderr)
+                    self.assertNotEqual(result.returncode, 0)
+
     @unittest.skipUnless(all(shutil.which(tool) for tool in ("setsid", "pkill", "pgrep")),
                          "pair cancellation needs util-linux setsid and procps pkill/pgrep (GitHub's Ubuntu runners have them)")
     def test_pair_cancellation_stops_both_shards(self):
@@ -1016,6 +1034,12 @@ test "${{ needs.test-replay-go127.result }}" = "success"
                     finally:
                         if proc.poll() is None:
                             proc.kill()
+                        # A failed assertion can leave both sleepers behind.
+                        for record in Path(tmp).glob("race/*/session"):
+                            try:
+                                os.killpg(int(record.read_text()), signal.SIGKILL)
+                            except (ProcessLookupError, ValueError):
+                                pass
 
     @unittest.skipUnless(all(shutil.which(tool) for tool in ("setsid", "pkill", "pgrep")),
                          "pair cancellation needs util-linux setsid and procps pkill/pgrep (GitHub's Ubuntu runners have them)")
