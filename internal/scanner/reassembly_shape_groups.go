@@ -45,6 +45,27 @@ func (a *assembledPlan) buildShapeGroups(p *reassemblyPlan) {
 			}
 		}
 	}
+	a.hasRaw = [textDLPCardPatterns + 1][2][5]bool{}
+	for codec := range a.raw {
+		for _, hits := range a.raw[codec].out {
+			for _, hit := range hits {
+				if hit.pattern < 0 || hit.pattern >= len(p.patterns) {
+					continue
+				}
+				genericCard := p.patterns[hit.pattern].genericCard
+				decoderAllowed := a.decoderAllowed[hit.pattern]
+				for set := textDLPAllPatterns; set <= textDLPCardPatterns; set++ {
+					if !set.includes(genericCard) {
+						continue
+					}
+					a.hasRaw[set][0][codec] = true
+					if decoderAllowed {
+						a.hasRaw[set][1][codec] = true
+					}
+				}
+			}
+		}
+	}
 }
 
 func (g *assembledShapeGroup) step(position, value int, state *uint64) uint64 {

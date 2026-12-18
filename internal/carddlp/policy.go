@@ -98,17 +98,37 @@ func VisitStrict(text string, yield func(Candidate) bool) bool {
 	return VisitStrictNormalized(normalize.ForCardText(text), yield)
 }
 
+// hasStrictCardDigitRun reports whether text contains any run of at least
+// MinDigits ASCII digits bridged only by bytes Visit or the strict
+// separator-stripped pass can cross. Any non-ASCII byte conservatively keeps
+// the run alive so UTF-8 decoding is skipped on pure-ASCII misses.
+func hasStrictCardDigitRun(text string) bool {
+	run := 0
+	for i := range len(text) {
+		b := text[i]
+		if digit(b) {
+			run++
+			if run >= MinDigits {
+				return true
+			}
+			continue
+		}
+		if run == 0 {
+			continue
+		}
+		if separator(b) || controlSeparator(b) || b >= utf8.RuneSelf {
+			continue
+		}
+		run = 0
+	}
+	return false
+}
+
 // VisitStrictNormalized runs the strict card screen on text exactly as given.
 // ForCardText is not idempotent (a confusable can map to a letter that the next
 // pass folds again), so callers that must match VisitStrict use VisitStrict.
 func VisitStrictNormalized(text string, yield func(Candidate) bool) bool {
-	digits := 0
-	for i := 0; i < len(text) && digits < MinDigits; i++ {
-		if digit(text[i]) {
-			digits++
-		}
-	}
-	if digits < MinDigits {
+	if !hasStrictCardDigitRun(text) {
 		return false
 	}
 	if Visit(text, false, func(c Candidate) bool {

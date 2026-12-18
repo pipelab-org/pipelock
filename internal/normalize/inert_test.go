@@ -246,6 +246,62 @@ func FuzzInertMatchesFullPipeline(f *testing.F) {
 	})
 }
 
+func TestForDLPMayHaveMinASCIIDigitsExhaustive(t *testing.T) {
+	countASCIIDigits := func(s string) int {
+		n := 0
+		for i := range len(s) {
+			if s[i] >= '0' && s[i] <= '9' {
+				n++
+			}
+		}
+		return n
+	}
+	// Every valid Unicode scalar whose ForDLP output contains an ASCII digit must
+	// be admitted by ForDLPMayHaveMinASCIIDigits(string(r), 1).
+	for r := rune(0); r <= utf8.MaxRune; r++ {
+		if !utf8.ValidRune(r) {
+			continue
+		}
+		s := string(r)
+		gotDigits := countASCIIDigits(ForDLP(s))
+		if gotDigits >= 1 && !ForDLPMayHaveMinASCIIDigits(s, 1) {
+			t.Fatalf("ForDLPMayHaveMinASCIIDigits rejected U+%04X whose ForDLP=%q has %d digits", r, ForDLP(s), gotDigits)
+		}
+	}
+	// Multi-rune and random decoded-byte inputs must never return false when
+	// ForDLP(input) has at least minimum ASCII digits.
+	samples := []string{
+		"", "abc", "1234567890123", "12345678901234",
+		"1234567890123\xff\xfe\u00e9\u00a0\u0085\u200b",
+		"1234567890123\uff14",
+		"1234567890123\u0664",
+		"1234567890123\u2460",
+		"1234567890123\u00b2",
+		"123456789012\u247d",
+		"a\u03011234567890123",
+		strings.Repeat("\u00c3\u00a9\u00d0\u00b0\xff", 20) + "12345",
+	}
+	rng := &testBytes{state: 4242}
+	buf := make([]byte, 96)
+	for range 2000 {
+		n := 1 + rng.IntN(len(buf))
+		rng.fill(buf[:n])
+		samples = append(samples, string(buf[:n]))
+	}
+	for _, s := range samples {
+		actual := countASCIIDigits(ForDLP(s))
+		for _, minDigits := range []int{0, 1, 14} {
+			if actual >= minDigits && !ForDLPMayHaveMinASCIIDigits(s, minDigits) {
+				t.Fatalf("ForDLPMayHaveMinASCIIDigits(%q, %d) = false, want true (ForDLP digits=%d)", s, minDigits, actual)
+			}
+		}
+	}
+	// Random 2-byte inert UTF-8 with few digits must be rejected (non-vacuity).
+	if ForDLPMayHaveMinASCIIDigits("123\u00e9\u00f8\u0430\u00a0\u0085\xff456", 14) {
+		t.Fatal("ForDLPMayHaveMinASCIIDigits failed to reject inert non-digit UTF-8 with only 6 digits")
+	}
+}
+
 // testBytes is a deterministic splitmix64 byte source for differential tests.
 type testBytes struct{ state uint64 }
 

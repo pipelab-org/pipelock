@@ -150,31 +150,73 @@ func ApplyReceiptCardPolicy(text string, result TextDLPResult) TextDLPResult {
 }
 
 func mayContainStrictReceiptCardASCII(text string) bool {
-	digits := 0
+	run := 0
+	totalDigits := 0
 	hasBackslash := false
 	for i := 0; i < len(text); {
 		b := text[i]
 		if b >= utf8.RuneSelf {
 			// Malformed UTF-8 bytes and literal U+FFFD normalize to U+FFFD under
-			// ForCardText, which never contributes digits or JSON escape syntax.
+			// ForCardText, which never contributes digits or JSON escape syntax
+			// and breaks strict digit runs. Any other valid non-ASCII rune admits
+			// conservatively (fullwidth/Arabic digits, invisibles, Unicode dashes).
 			r, size := utf8.DecodeRuneInString(text[i:])
 			if r != utf8.RuneError {
 				return true
 			}
+			run = 0
 			i += size
 			continue
 		}
 		if b >= '0' && b <= '9' {
-			digits++
-			if digits >= carddlp.MinDigits {
+			run++
+			totalDigits++
+			if run >= carddlp.MinDigits {
 				return true
 			}
-		} else if b == '\\' {
-			hasBackslash = true
+			i++
+			continue
 		}
+		if b == '\\' {
+			hasBackslash = true
+			run = 0
+			i++
+			continue
+		}
+		// ForCardText strips C0 controls (except \t\n\r, which are strict
+		// controlSeparators) and 0x7f; separator bytes bridge strict runs.
+		if run > 0 && (b < ' ' || b == 0x7f || b == ' ' || b == '-' || b == '.' || b == '/' || b == '_' || b == ',') {
+			i++
+			continue
+		}
+		run = 0
 		i++
 	}
-	return hasBackslash && strings.Contains(text, `\u`) && receiptCardJSONCandidate(text)
+	if !hasBackslash || !receiptCardJSONCandidateAfterControls(text) {
+		return false
+	}
+	// Non-\u JSON escapes (\n, \r, \t, \b, \f, \/) can bridge existing digits
+	// but cannot create digits; only \uXXXX escapes can introduce digits.
+	return totalDigits >= carddlp.MinDigits || strings.Contains(text, `\u`)
+}
+
+// receiptCardJSONCandidateAfterControls mirrors receiptCardJSONCandidate on the
+// ASCII result of normalize.ForCardText, which strips C0 controls (except
+// \t\n\r) and 0x7f before strictReceiptCardMatchNormalized trims and parses JSON.
+func receiptCardJSONCandidateAfterControls(text string) bool {
+	start := 0
+	for start < len(text) && (text[start] <= ' ' || text[start] == 0x7f) {
+		start++
+	}
+	end := len(text)
+	for end > start && (text[end-1] <= ' ' || text[end-1] == 0x7f) {
+		end--
+	}
+	if end-start < 2 {
+		return false
+	}
+	first, last := text[start], text[end-1]
+	return (first == '{' && last == '}') || (first == '[' && last == ']') || (first == '"' && last == '"')
 }
 
 func strictReceiptCardMatch(text, encoding string) (TextDLPMatch, bool) {

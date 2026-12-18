@@ -222,3 +222,32 @@ func TestDottedPrefixBeforeNumericDashTail(t *testing.T) {
 		}
 	}
 }
+
+func TestVisitURLPunctuationAndDigitRunGate(t *testing.T) {
+	pan14 := cardtest.Issuer("3019", 14)
+	for _, sep := range []string{"=", "&", "%"} {
+		text := "a=" + pan14[:7] + sep + pan14[7:] + "&ok=1"
+		if !Visit(text, true, func(c Candidate) bool { return c.Digits == pan14 }) {
+			t.Fatalf("Visit(allGroups=true) missed 14-digit card with URL separator %q in %q", sep, text)
+		}
+		if VisitWindow(text, func(Candidate) bool { return true }) {
+			t.Fatalf("VisitWindow unexpectedly bridged URL separator %q in %q", sep, text)
+		}
+	}
+	if !VisitWindow("8"+pan14[:7]+"-"+pan14[7:]+"9", func(c Candidate) bool { return c.Digits == pan14 }) {
+		t.Fatal("VisitWindow missed open-edge 14-digit card")
+	}
+	// Scattered digits totaling >= 14 with letter breaks cannot form a card run.
+	scattered := "a1234b5678c9012d3456e"
+	if Visit(scattered, false, func(Candidate) bool { return true }) || Visit(scattered, true, func(Candidate) bool { return true }) {
+		t.Fatalf("scattered digits matched unexpectedly: %q", scattered)
+	}
+	if VisitStrictNormalized(scattered, func(Candidate) bool { return true }) {
+		t.Fatalf("VisitStrictNormalized matched scattered digits: %q", scattered)
+	}
+	// Non-ASCII bytes inside a 14-digit strict run must still be visited.
+	nbspPan := pan14[:4] + "\u00a0" + pan14[4:10] + "\u00a0" + pan14[10:]
+	if !VisitStrictNormalized(nbspPan, func(c Candidate) bool { return c.Digits == pan14 }) {
+		t.Fatalf("VisitStrictNormalized missed NBSP-bridged 14-digit card %q", nbspPan)
+	}
+}

@@ -2788,8 +2788,7 @@ func appendQueryConcatTargets(targets []dlpTarget, path, rawQuery string, decode
 	if rawQuery == "" || !strings.Contains(rawQuery, "&") {
 		return targets
 	}
-	concat := orderedQueryConcat(rawQuery)
-	proseSource := orderedQueryProseSource(rawQuery)
+	concat, proseSource := orderedQueryConcatAndProse(rawQuery)
 	if decodes.keywordsActive() {
 		decodes.registerKeywordTransform(config.DLPKeywordContext(proseSource), concat, "projection")
 		decodes.registerKeywordTransform(config.DLPKeywordContext(rawQuery), concat, keywordQueryValues)
@@ -2841,23 +2840,21 @@ func appendPathQueryConcatTargets(targets []dlpTarget, path, rawQuery string, de
 	// asymmetry rather than special-casing one more encoding depth.
 	decodedPath := IterativeDecode(path)
 
-	queryConcat := orderedQueryConcat(rawQuery)
+	queryConcat, queryProse := orderedQueryConcatAndProse(rawQuery)
 
 	// Both path views are kept. The raw one preserves the previous behavior for
 	// a path whose escapes are meaningful, and the decoded one covers the
 	// multi-escaped case; they are identical for an ordinary URL and the second
 	// is then skipped.
-	seen := make(map[string]struct{}, 2)
-	for _, p := range []string{path, decodedPath} {
-		concat := stripURLNoise(p) + queryConcat
-		if concat == "" {
-			continue
+	firstConcat := stripURLNoise(path) + queryConcat
+	if firstConcat != "" {
+		targets = appendPathQueryConcatViews(targets, firstConcat, path+"\x00"+queryProse, decodes)
+	}
+	if decodedPath != path {
+		secondConcat := stripURLNoise(decodedPath) + queryConcat
+		if secondConcat != "" && secondConcat != firstConcat {
+			targets = appendPathQueryConcatViews(targets, secondConcat, decodedPath+"\x00"+queryProse, decodes)
 		}
-		if _, dup := seen[concat]; dup {
-			continue
-		}
-		seen[concat] = struct{}{}
-		targets = appendPathQueryConcatViews(targets, concat, p+"\x00"+orderedQueryProseSource(rawQuery), decodes)
 	}
 	return targets
 }
@@ -2891,9 +2888,43 @@ func orderedQueryProseSource(rawQuery string) string {
 	return orderedQueryJoin(rawQuery, "\x00")
 }
 
+func orderedQueryConcatAndProse(rawQuery string) (concat, prose string) {
+	if !strings.Contains(rawQuery, "&") {
+		_, value, _ := strings.Cut(rawQuery, "=")
+		if value == "" {
+			return "", ""
+		}
+		v := IterativeDecode(value)
+		return v, v
+	}
+	var cb, pb strings.Builder
+	cb.Grow(len(rawQuery))
+	pb.Grow(len(rawQuery))
+	rest := rawQuery
+	for {
+		pair, next, hasMore := strings.Cut(rest, "&")
+		_, value, _ := strings.Cut(pair, "=")
+		if value != "" {
+			decoded := IterativeDecode(value)
+			if pb.Len() > 0 {
+				pb.WriteByte('\x00')
+			}
+			cb.WriteString(decoded)
+			pb.WriteString(decoded)
+		}
+		if !hasMore {
+			break
+		}
+		rest = next
+	}
+	return cb.String(), pb.String()
+}
+
 func orderedQueryJoin(rawQuery, separator string) string {
 	var b strings.Builder
-	for _, pair := range strings.Split(rawQuery, "&") {
+	rest := rawQuery
+	for {
+		pair, next, hasMore := strings.Cut(rest, "&")
 		_, value, _ := strings.Cut(pair, "=")
 		if value != "" {
 			if separator != "" && b.Len() > 0 {
@@ -2901,6 +2932,10 @@ func orderedQueryJoin(rawQuery, separator string) string {
 			}
 			b.WriteString(IterativeDecode(value))
 		}
+		if !hasMore {
+			break
+		}
+		rest = next
 	}
 	return b.String()
 }

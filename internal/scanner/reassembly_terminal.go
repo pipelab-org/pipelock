@@ -27,6 +27,7 @@ type assembledPlan struct {
 	nestedHex         bool
 	nestedMinimum     int
 	shapeGroups       [textDLPCardPatterns + 1][2][5][]assembledShapeGroup
+	hasRaw            [textDLPCardPatterns + 1][2][5]bool
 	shapes            []*assembledShape
 	unscreened        []int // Named residuals; these retain only historical scanner coverage.
 	admitted          []*regexp.Regexp
@@ -597,12 +598,16 @@ func (s *assembledScan) produce(id int, view string, begin, finish int) bool {
 	}
 	identity := sha256.Sum256([]byte(view[begin:finish]))
 	key := assembledIdentity{pattern: id, value: identity}
-	if s.budget.produced != nil {
-		if _, exists := s.budget.produced[key]; exists {
-			return false
+	if s.budget.produced == nil {
+		s.budget.produced = make(map[assembledIdentity]struct{})
+		if s.budget.memo != nil {
+			s.budget.memo.reassemblyProduced = s.budget.produced
 		}
-		s.budget.produced[key] = struct{}{}
 	}
+	if _, exists := s.budget.produced[key]; exists {
+		return false
+	}
+	s.budget.produced[key] = struct{}{}
 	pattern := s.p.patterns[id]
 	informational := pattern.isPublicExample(view, begin, finish)
 	s.result.findings = append(s.result.findings, pattern.textDLPFinding(view, s.encoding, begin, finish, informational))
@@ -887,6 +892,16 @@ func assembledLayerWithLane(p *reassemblyPlan, text string, budget *assembledBud
 		c := &reassemblyCodecs[codec]
 		a := &p.assembled.raw[codec]
 		groups := p.assembled.shapeGroups[patternSet][decoderOnly][codec]
+		hasRaw := p.assembled.hasRaw[patternSet][decoderOnly][codec]
+		if !hasRaw && len(groups) == 0 {
+			for chunkStart := responseBodyContextCheckBytes; chunkStart < len(text); chunkStart += responseBodyContextCheckBytes {
+				if budget.strideCanceled() {
+					scan.result.stopped = true
+					return scan.result
+				}
+			}
+			continue
+		}
 		values := &c.values
 		qMask := c.quantum - 1
 		trackURLDiff := codec == 1 && skip&(1<<2) == 0
@@ -1179,7 +1194,9 @@ func assembledLayerWithLane(p *reassemblyPlan, text string, budget *assembledBud
 				}
 				symbols++
 				rawEnd = i + 1
-				state = a.step(state, v)
+				if hasRaw {
+					state = a.step(state, v)
+				}
 				pos := (symbols - 1) & qMask
 				vi := int(v)
 				switch nGroups {
@@ -1308,7 +1325,7 @@ func assembledLayerWithLane(p *reassemblyPlan, text string, budget *assembledBud
 					}
 				}
 				previous = v
-				if state&literalAutomatonOutBit != 0 {
+				if hasRaw && state&literalAutomatonOutBit != 0 {
 					for _, hit := range a.out[state&literalAutomatonStateMask] {
 						startSymbol := symbols - hit.length
 						for phases := assembledPhaseMasks[codec][(startSymbol*c.width-hit.delta)&7]; phases != 0; phases &= phases - 1 {

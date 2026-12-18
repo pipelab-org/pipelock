@@ -18,8 +18,8 @@ import (
 type Screen struct {
 	budget *Budget
 	re     *regexp.Regexp
+	d      atomic.Pointer[machine]
 	mu     sync.Mutex
-	d      *machine
 }
 
 // Budget limits aggregate retained work for one scanner, independently
@@ -46,14 +46,24 @@ func (b *Budget) New(re *regexp.Regexp) *Screen { return &Screen{re: re, budget:
 // Maybe returns true on uncertainty, including contention. Callers still use
 // the original regexp for all matches, ordering and submatch offsets.
 func (s *Screen) Maybe(re *regexp.Regexp, text string) bool {
-	if s == nil || s.re != re || !s.mu.TryLock() {
+	if s == nil || s.re != re {
+		return true
+	}
+	if d := s.d.Load(); d != nil {
+		if result, ok := d.runFast(text); ok {
+			return result
+		}
+	}
+	if !s.mu.TryLock() {
 		return true
 	}
 	defer s.mu.Unlock()
-	if s.d == nil {
-		s.d = s.budget.compile(re.String())
+	d := s.d.Load()
+	if d == nil {
+		d = s.budget.compile(re.String())
+		s.d.Store(d)
 	}
-	return s.d.run(text)
+	return d.run(text)
 }
 
 const (
@@ -68,13 +78,14 @@ const (
 type state struct {
 	prev rune
 	pcs  []uint32
-	next [end + 1]uint16
+	next [end + 1]atomic.Uint32
 }
 
 type machine struct {
 	budget *Budget
 	walk   *Walker
-	states []*state
+	count  int
+	states *[maxStates]atomic.Pointer[state]
 }
 
 func (b *Budget) compile(expr string) *machine {
@@ -87,9 +98,9 @@ func (b *Budget) compile(expr string) *machine {
 	if err != nil || len(prog.Inst) > maxInst {
 		return d
 	}
-	// Include instruction backing storage, scratch vectors, rune tables
-	// and the initial state. Charge each additional frontier separately.
-	cost := 1024 + cap(prog.Inst)*96
+	// Include instruction backing storage, scratch vectors, rune tables,
+	// state pointer table and the initial state. Charge each additional frontier separately.
+	cost := 1024 + maxStates*8 + cap(prog.Inst)*96
 	for _, inst := range prog.Inst {
 		cost += cap(inst.Rune) * 4
 	}
@@ -97,21 +108,53 @@ func (b *Budget) compile(expr string) *machine {
 		return d
 	}
 	d.walk = NewWalker(prog)
-	d.states = []*state{nil, nil, {prev: -1}}
+	d.states = new([maxStates]atomic.Pointer[state])
+	d.states[start].Store(&state{prev: -1})
+	d.count = start + 1
 	return d
+}
+
+// runFast executes cached ASCII transitions without taking Screen.mu.
+// Every published state pointer is stored before any transition targeting its
+// ID is written, so a non-zero ID >= start guarantees a non-nil state.
+func (d *machine) runFast(text string) (bool, bool) {
+	if d.walk == nil {
+		return true, true
+	}
+	cur := d.states[start].Load()
+	for i := range len(text) {
+		c := text[i]
+		if c >= utf8.RuneSelf {
+			return false, false
+		}
+		n := cur.next[c].Load()
+		if n == unknown {
+			return false, false
+		}
+		if n == maybe {
+			return true, true
+		}
+		cur = d.states[n].Load()
+	}
+	n := cur.next[end].Load()
+	if n == unknown {
+		return false, false
+	}
+	return n == maybe, true
 }
 
 func (d *machine) run(text string) bool {
 	if d.walk == nil {
 		return true
 	}
-	id := uint16(start)
+	id := uint32(start)
 	for i := 0; i < len(text); {
 		c := text[i]
 		if c >= utf8.RuneSelf {
 			r, size := utf8.DecodeRuneInString(text[i:])
 			i += size
-			out, possible := d.walk.Move(d.states[id].pcs, d.states[id].prev, r)
+			st := d.states[id].Load()
+			out, possible := d.walk.Move(st.pcs, st.prev, r)
 			if possible {
 				return true
 			}
@@ -122,18 +165,20 @@ func (d *machine) run(text string) bool {
 			continue
 		}
 		i++
-		n := d.states[id].next[c]
+		st := d.states[id].Load()
+		n := st.next[c].Load()
 		if n == unknown {
-			n = d.step(id, c)
+			n = d.step(st, c)
 		}
 		if n == maybe {
 			return true
 		}
 		id = n
 	}
-	n := d.states[id].next[end]
+	st := d.states[id].Load()
+	n := st.next[end].Load()
 	if n == unknown {
-		n = d.step(id, end)
+		n = d.step(st, end)
 	}
 	return n == maybe
 }
@@ -141,37 +186,38 @@ func (d *machine) run(text string) bool {
 // The frontier contains destinations after consuming the last rune, before
 // resolving assertions. Start a fresh search at every boundary including EOF.
 // Captures and branch priority cannot affect existence in Go regexps.
-func (d *machine) step(id uint16, c byte) uint16 {
-	s := d.states[id]
+func (d *machine) step(s *state, c byte) uint32 {
 	r := rune(c)
 	if c == end {
 		r = -1
 	}
 	out, possible := d.walk.Move(s.pcs, s.prev, r)
 	if possible {
-		s.next[c] = maybe
+		s.next[c].Store(maybe)
 		return maybe
 	}
-	n := uint16(start)
+	n := uint32(start)
 	if c != end {
 		n = d.intern(PreviousClass(r), out)
 	}
-	s.next[c] = n
+	s.next[c].Store(n)
 	return n
 }
 
-func (d *machine) intern(r rune, out []uint32) uint16 {
+func (d *machine) intern(r rune, out []uint32) uint32 {
 	slices.Sort(out)
 	out = slices.Compact(out)
-	for i, s := range d.states[start:] {
+	for id := start; id < d.count; id++ {
+		s := d.states[id].Load()
 		if s.prev == r && slices.Equal(s.pcs, out) {
-			return uint16(i + start) // #nosec G115 -- bounded by maxStates.
+			return uint32(id) // #nosec G115 -- bounded by maxStates.
 		}
 	}
-	if len(d.states) >= maxStates || len(out) > 256 || !d.budget.charge(352+len(out)*4) {
+	if d.count >= maxStates || len(out) > 256 || !d.budget.charge(608+len(out)*4) {
 		return maybe
 	}
-	id := uint16(len(d.states)) // #nosec G115 -- bounded by maxStates.
-	d.states = append(d.states, &state{prev: r, pcs: slices.Clone(out)})
-	return id
+	id := d.count
+	d.states[id].Store(&state{prev: r, pcs: slices.Clone(out)})
+	d.count++
+	return uint32(id) // #nosec G115 -- bounded by maxStates.
 }

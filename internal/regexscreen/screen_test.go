@@ -53,7 +53,7 @@ func TestScreenEdges(t *testing.T) {
 func TestScreenFallback(t *testing.T) {
 	re := regexp.MustCompile("a{300}b")
 	s := new(Budget).New(re)
-	if !s.Maybe(re, strings.Repeat("a", 300)) || len(s.d.states) != maxStates {
+	if !s.Maybe(re, strings.Repeat("a", 300)) || s.d.Load().count != maxStates {
 		t.Fatal("state overflow did not defer")
 	}
 	original := regexp.MustCompile("a")
@@ -88,14 +88,24 @@ func TestScreenFallback(t *testing.T) {
 func TestScreenConcurrent(t *testing.T) {
 	re := regexp.MustCompile("(?im)^k.*end$")
 	s := new(Budget).New(re)
+	// Warm ASCII transitions first so concurrent readers exercise runFast
+	// alongside writers encountering non-ASCII and uncached transitions.
+	if s.Maybe(re, "ordinary text") {
+		t.Fatal("unexpected match on ordinary text")
+	}
 	var wg sync.WaitGroup
 	for range 16 {
 		wg.Go(func() {
 			for range 50 {
-				s.Maybe(re, "ordinary text")
+				if s.Maybe(re, "ordinary text") {
+					t.Error("false positive on warm ASCII")
+				}
 				if !s.Maybe(re, "plain\nK line END") {
 					t.Error("lost match")
 				}
+				// Cold ASCII may return true on TryLock contention; exercise
+				// concurrent state publication alongside warm readers.
+				s.Maybe(re, "other ascii line")
 			}
 		})
 	}
@@ -109,7 +119,7 @@ func TestBudgetFallback(t *testing.T) {
 	}
 	re := regexp.MustCompile("a")
 	screen := b.New(re)
-	if !screen.Maybe(re, "b") || screen.d.walk != nil {
+	if !screen.Maybe(re, "b") || screen.d.Load().walk != nil || screen.d.Load().states != nil {
 		t.Fatal("program cached beyond cap")
 	}
 	d := new(Budget).compile("a")

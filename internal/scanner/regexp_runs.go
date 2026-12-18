@@ -437,9 +437,10 @@ func (s *Scanner) prepareRegexpScreens() {
 	}
 }
 
-// Keep small windows on the direct path. This cutoff changes cost only.
+// Screen before invoking Go's backtracking regexp engine; Screen.Maybe is
+// lock-free on warm ASCII hits and falls back to the regexp on uncertainty.
 func mayMatchRegexp(screen *regexscreen.Screen, re *regexp.Regexp, text string) bool {
-	return len(text) < 512 || screen.Maybe(re, text)
+	return screen.Maybe(re, text)
 }
 
 func (w *regexpWindowPlan) screened(screen *regexscreen.Screen, source, matcher *regexp.Regexp, text, view string, positions *matchingView) [][]int {

@@ -55,7 +55,7 @@ func referenceTokenDecode(out []decodedResult, s string, minPrefix int, classes 
 
 func TestStreamPreparedDecoders(t *testing.T) {
 	for _, unit := range []string{"Morning walk in the park ", "公園の朝日 ", "Monday, 08/04 12:34 A.M. +12.5 sunny ", "2026-12-11 totals = 22/40, 32/80. ", "The village market _ café & tea / lunch + dinner. "} {
-		for _, n := range []int{0, 1, 255, 256, 300, 512, 700, 800, 1024, 2048, 4095, 4096, 4097, 64000} {
+		for _, n := range []int{0, 1, 15, 16, 64, 128, 255, 256, 300, 512, 700, 800, 1024, 2048, 4095, 4096, 4097, 64000} {
 			text := strings.Repeat(unit, n/len(unit)+1)[:n]
 			for _, k := range []int{0, 8, 24} {
 				a, b := &knownPrefixProbe{minimum: 12}, &knownPrefixProbe{minimum: 12}
@@ -104,12 +104,12 @@ func TestStreamPreparedIndexes(t *testing.T) {
 }
 
 func TestStreamPreparedTokens(t *testing.T) {
-	for _, n := range []int{255, 256, 1000, maxReassembledTokenLen, maxReassembledTokenLen + 1} {
+	for _, n := range []int{0, 15, 16, 64, 128, 255, 256, 1000, maxReassembledTokenLen, maxReassembledTokenLen + 1} {
 		for _, unit := range []string{"Tuesday, 9:30. / Garden + river _ path - green. ", "来週の公園 ", "SouthStation"} {
 			s := strings.Repeat(unit, n/len(unit)+1)[:n]
 			for _, known := range []bool{true, false} {
 				p := prepareTokens(s, decoderAll, known)
-				if (p != nil) != (n >= 256 && n <= maxReassembledTokenLen) {
+				if (p != nil) != (n >= 16 && n <= maxReassembledTokenLen) {
 					t.Fatalf("unexpected preparation at %d", n)
 				}
 				for k := range mixedToken + 1 {

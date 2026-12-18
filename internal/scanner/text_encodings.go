@@ -255,6 +255,14 @@ func hasCharacterCodeRunPrepared(s string, runs []uniformByteGlueRun, ready bool
 			}
 		} else {
 			for i < len(s) {
+				b := s[i]
+				if b < utf8.RuneSelf {
+					if !asciiCharacterCodeSeparators[b] {
+						break
+					}
+					i++
+					continue
+				}
 				r, size := utf8.DecodeRuneInString(s[i:])
 				if !characterCodeSeparatorFast(r) {
 					break
@@ -274,6 +282,14 @@ func hasCharacterCodeRunPrepared(s string, runs []uniformByteGlueRun, ready bool
 		}
 		i++
 		for i < len(s) {
+			b := s[i]
+			if b < utf8.RuneSelf {
+				if asciiCharacterCodeSeparators[b] {
+					break
+				}
+				i++
+				continue
+			}
 			r, n := utf8.DecodeRuneInString(s[i:])
 			if characterCodeSeparatorFast(r) {
 				break
@@ -340,10 +356,28 @@ func nextCharacterCodeField(s string, i int) int {
 
 func hasMinimumCharacterCodeFields(s string) bool {
 	fields := 0
-	for range strings.FieldsFuncSeq(s, characterCodeSeparatorFast) {
-		fields++
-		if fields >= minDecimalCodeRun {
-			return true
+	inField := false
+	for i := 0; i < len(s); {
+		b := s[i]
+		var sep bool
+		if b < utf8.RuneSelf {
+			sep = asciiCharacterCodeSeparators[b]
+			i++
+		} else {
+			r, size := utf8.DecodeRuneInString(s[i:])
+			sep = characterCodeSeparatorFast(r)
+			i += size
+		}
+		if sep {
+			inField = false
+			continue
+		}
+		if !inField {
+			inField = true
+			fields++
+			if fields >= minDecimalCodeRun {
+				return true
+			}
 		}
 	}
 	return false
@@ -400,9 +434,9 @@ func textEncodingViewsMode(s string, recoverQP bool) []textEncodingView {
 	// RFC 2045 section 6.7 permits binary octets inside a valid carrier.
 	// Otherwise, retain the existing printable-text admission and recover
 	// embedded text runs independently of malformed or non-text padding.
-	// decodeQuotedPrintable returns s verbatim without an equals sign.
-	// Avoid a UTF-8 prepass when the input has no RFC 2045 markers.
-	if !strings.Contains(s, "=") {
+	// decodeQuotedPrintable returns s verbatim without a valid escape or soft
+	// line break. Avoid a UTF-8 prepass when the input has no RFC 2045 markers.
+	if !hasQuotedPrintable(s) {
 		return out
 	}
 	if (recoverQP && hasQuotedPrintableSourceRun(s)) || (!recoverQP && utf8.ValidString(s)) {

@@ -576,12 +576,15 @@ func finishAssembled(result TextDLPResult, memos ...*decodingMemo) TextDLPResult
 		m.assembledCharged = allowance.charged
 		m.assembledChargeRegistry = allowance.registry
 		m.assembledDelta = allowance.delta
-		m.reassemblyProduced = make(map[assembledIdentity]struct{})
-		for id, p := range m.reassemblyPlan.patterns {
-			for _, matches := range [][]TextDLPMatch{result.Matches, result.InformationalMatches} {
-				for _, match := range matches {
-					if p.name == match.PatternName && match.hasValueIdentity {
-						m.reassemblyProduced[assembledIdentity{pattern: id, value: match.valueIdentity}] = struct{}{}
+		m.reassemblyProduced = nil
+		if len(result.Matches) > 0 || len(result.InformationalMatches) > 0 {
+			m.reassemblyProduced = make(map[assembledIdentity]struct{})
+			for id, p := range m.reassemblyPlan.patterns {
+				for _, matches := range [][]TextDLPMatch{result.Matches, result.InformationalMatches} {
+					for _, match := range matches {
+						if p.name == match.PatternName && match.hasValueIdentity {
+							m.reassemblyProduced[assembledIdentity{pattern: id, value: match.valueIdentity}] = struct{}{}
+						}
 					}
 				}
 			}

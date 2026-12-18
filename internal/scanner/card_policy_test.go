@@ -270,3 +270,48 @@ func TestCardTypedAtomsCanceledScanIsIncomplete(t *testing.T) {
 		t.Fatalf("canceled typed-atom scan reported clean=%v incomplete=%v", result.Clean, result.Incomplete)
 	}
 }
+
+func TestStrictReceiptCardJSONEscapesAndUnicode(t *testing.T) {
+	cfg := config.Defaults()
+	cfg.Internal = nil
+	cfg.DLP.ScanEnv = false
+	sc := MustNew(cfg)
+	t.Cleanup(sc.Close)
+
+	pan14 := cardtest.Issuer("3019", 14)
+	cases := []struct {
+		name string
+		text string
+	}{
+		{"json-newline", `{"v":"` + pan14[:4] + `\n` + pan14[4:10] + `\n` + pan14[10:] + `"}`},
+		{"json-c0-prefix-object", "\x01" + `{"v":"` + pan14[:4] + `\n` + pan14[4:10] + `\n` + pan14[10:] + `"}` + "\x7f"},
+		{"json-c0-prefix-array", "\x02" + `["` + pan14[:4] + `\t` + pan14[4:10] + `\t` + pan14[10:] + `"]`},
+		{"json-c0-prefix-string", "\x01" + `"` + pan14[:4] + `\/` + pan14[4:10] + `\/` + pan14[10:] + `"`},
+		{"json-tab", `{"v":"` + pan14[:4] + `\t` + pan14[4:10] + `\t` + pan14[10:] + `"}`},
+		{"json-cr", `{"v":"` + pan14[:4] + `\r` + pan14[4:10] + `\r` + pan14[10:] + `"}`},
+		{"json-formfeed", `{"v":"` + pan14[:4] + `\f` + pan14[4:10] + `\f` + pan14[10:] + `"}`},
+		{"json-backspace", `{"v":"` + pan14[:4] + `\b` + pan14[4:10] + `\b` + pan14[10:] + `"}`},
+		{"json-slash", `{"v":"` + pan14[:4] + `\/` + pan14[4:10] + `\/` + pan14[10:] + `"}`},
+		{"json-u0020", `{"v":"` + pan14[:4] + `\u0020` + pan14[4:10] + `\u0020` + pan14[10:] + `"}`},
+		{"json-u-digit", `{"v":"` + `\u003` + pan14[:1] + pan14[1:] + `"}`},
+		{"zwsp", pan14[:4] + "\u200b" + pan14[4:10] + "\u200b" + pan14[10:]},
+		{"nbsp", pan14[:4] + "\u00a0" + pan14[4:10] + "\u00a0" + pan14[10:]},
+		{"c0-soh", pan14[:4] + "\x01" + pan14[4:10] + "\x01" + pan14[10:]},
+		{"fullwidth", strings.NewReplacer("0", "０", "1", "１", "2", "２", "3", "３", "4", "４", "5", "５", "6", "６", "7", "７", "8", "８", "9", "９").Replace(pan14)},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if !mayContainStrictReceiptCardASCII(tc.text) {
+				t.Fatalf("mayContainStrictReceiptCardASCII(%q) = false, want true", tc.text)
+			}
+			res := sc.ScanTextForReceiptDLP(t.Context(), tc.text)
+			if res.Clean || len(res.Matches) == 0 {
+				t.Fatalf("ScanTextForReceiptDLP(%q) was clean, want card finding", tc.text)
+			}
+			floor := ApplyReceiptCardPolicy(tc.text, TextDLPResult{Clean: true})
+			if floor.Clean || len(floor.Matches) == 0 {
+				t.Fatalf("ApplyReceiptCardPolicy(%q) was clean, want card finding", tc.text)
+			}
+		})
+	}
+}

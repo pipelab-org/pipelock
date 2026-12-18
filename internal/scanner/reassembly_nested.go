@@ -15,9 +15,14 @@ func assembledMerge(result *reassemblyResult, more reassemblyResult) {
 func assembledHexViews(text string, budget *assembledBudget) (views [2]string) {
 	charges := budget.chargesFor(text)
 	var data [2][]byte
+	var stackBuf [2][256]byte
 	capacity := min(len(text)/2, (maxDecodeTotalBytes-budget.used)/2)
 	for phase := range data {
-		data[phase] = make([]byte, 0, capacity)
+		if capacity <= len(stackBuf[phase]) {
+			data[phase] = stackBuf[phase][:0]
+		} else {
+			data[phase] = make([]byte, 0, capacity)
+		}
 	}
 	previous := byte(0)
 	symbols := 0
