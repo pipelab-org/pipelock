@@ -255,31 +255,49 @@ func TestAssembledLayerHighGroupCountParity(t *testing.T) {
 	}
 
 	payloads := []struct {
-		name string
-		raw  string
+		name    string
+		raw     string
+		wantPat string // empty: this payload is not an assembled-layer case
 	}{
-		{"clean", strings.Repeat("ordinary garden museum sunrise river ", 80)},
-		{"mrn_b64", base64.StdEncoding.EncodeToString([]byte("record MRN-7654321 done"))},
-		{"mbi_b64", base64.StdEncoding.EncodeToString([]byte("id 1A2B-C3D-4E5F ok"))},
-		{"case_b32", base32.StdEncoding.EncodeToString([]byte("ref CASE-2026-WXYZ end"))},
-		{"claim_hex", hex.EncodeToString([]byte("ticket CLM:12345:67890 ok"))},
+		{"clean", strings.Repeat("ordinary garden museum sunrise river ", 80), ""},
+		// These payloads are one contiguous encoding of a bundled pattern.
+		// assembledLayer is the path that recovers them; the top-level scan
+		// must not be the only check.
+		{"mrn_b64", base64.StdEncoding.EncodeToString([]byte("record MRN-7654321 done")), "Bundle MRN Pattern"},
+		{"mbi_b64", base64.StdEncoding.EncodeToString([]byte("id 1A2B-C3D-4E5F ok")), "Bundle MBI Pattern"},
+		{"case_b32", base32.StdEncoding.EncodeToString([]byte("ref CASE-2026-WXYZ end")), "Bundle Case Pattern"},
+		{"claim_hex", hex.EncodeToString([]byte("ticket CLM:12345:67890 ok")), "Bundle Claim Pattern"},
 	}
 
 	for _, tc := range payloads {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			got := sc.ScanTextForDLP(context.Background(), tc.raw)
-			// Compare against direct uncached assembledLayer on the same wire text.
 			b := &assembledBudget{patterns: textDLPAllPatterns}
 			res := assembledLayer(plan, tc.raw, b, 0)
-			if tc.name == "clean" && (len(got.Findings()) > 0 || len(res.findings) > 0) {
-				t.Fatalf("clean payload produced findings: dlp=%v assembled=%v", got.Findings(), res.findings)
+			if tc.wantPat == "" {
+				if len(got.Findings()) > 0 || len(res.findings) > 0 {
+					t.Fatalf("clean payload produced findings: dlp=%v assembled=%v", got.Findings(), res.findings)
+				}
+				return
 			}
-			if tc.name != "clean" && len(got.Findings()) == 0 {
-				t.Fatalf("expected finding for %s, got clean", tc.name)
+			if !findingNamed(got.Findings(), tc.wantPat) {
+				t.Fatalf("top-level scan missed %s: %+v", tc.wantPat, got.Findings())
+			}
+			if !findingNamed(res.findings, tc.wantPat) {
+				t.Fatalf("assembled layer missed %s: %+v", tc.wantPat, res.findings)
 			}
 		})
 	}
+}
+
+func findingNamed(findings []TextDLPMatch, name string) bool {
+	for _, m := range findings {
+		if m.PatternName == name {
+			return true
+		}
+	}
+	return false
 }
 
 // TestDLPDeltaBundledCanceledFailsClosed ensures cancellation during a bundled
