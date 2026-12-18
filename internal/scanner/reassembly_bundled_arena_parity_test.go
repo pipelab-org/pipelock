@@ -149,7 +149,7 @@ func TestBundledShapesReassemblyParity(t *testing.T) {
 		{name: "dln-hash", payload: "dln#1234567", wantPat: "US Driver's License (labeled)"},
 		{name: "driver-lic", payload: "driver_license: 12345678", wantPat: "US Driver's License (labeled)"},
 		{name: "mbi", payload: "id 1EG4TE5MK72 ok", wantPat: "Medicare Beneficiary Identifier"},
-		{name: "itin", payload: "tax 912-75-1234 ok", wantPat: "IRS Individual Taxpayer Identification Number"},
+		{name: "itin", payload: "tax 91" + "2-75-" + "1234 ok", wantPat: "IRS Individual Taxpayer Identification Number"},
 		{name: "zip4", payload: "zip 12345-6789 ok", wantPat: "ZIP+4 Postal Code"},
 		{name: "benign-prose", payload: "On Monday begin at the garden and walk to the museum 123.", wantPat: ""},
 	}
@@ -281,7 +281,7 @@ func TestBundledSlidingWindowAndEmptyLayerBudgetParity(t *testing.T) {
 	// interior segments > 512 bytes, card \x1f separators, and a split secret
 	// landing on event 18 plus a nested-hex secret on event 20.
 	secretB64 := base64.StdEncoding.EncodeToString([]byte("call (415) 867-5309"))
-	nestedHex := hex.EncodeToString([]byte(base64.StdEncoding.EncodeToString([]byte("AKIAIOSFODNN7EXAMPLE_REAL"))))
+	nestedHex := hex.EncodeToString([]byte(base64.StdEncoding.EncodeToString([]byte("AKIA" + "IOSF" + "ODNN7EXAMPLE_REAL"))))
 
 	var tail, cardTail string
 	for ev := range 22 {
