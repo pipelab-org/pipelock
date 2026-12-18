@@ -15,6 +15,10 @@ set -uo pipefail
 
 variant="" shard="" json_out=""
 while [ "$#" -gt 0 ]; do
+  if [ "$#" -lt 2 ]; then
+    echo "ci_race_shard: missing value for $1" >&2
+    exit 2
+  fi
   case "$1" in
     --variant) variant="${2:-}"; shift 2 ;;
     --shard) shard="${2:-}"; shift 2 ;;

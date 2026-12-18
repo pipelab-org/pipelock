@@ -446,19 +446,11 @@ jobs:
           echo "$decision"
           echo "$decision" >> "$GITHUB_OUTPUT"
 
-  # Race lane. The race detector multiplies test time by five to eleven, so the
-  # full race suite costs about six runner-hours per run. Pull requests get the
-  # fast no-race suite below instead; this lane runs on every push to main.
-  # GitHub keeps at most one pending main run per ref, so a burst of merges is
-  # proven by one race run against the newest commit.
-  # Each variant runs its 32 shards as 16 pairs, all at once: 32 of the 60
-  # GitHub Team slots for both variants, leaving 28 for all other jobs,
-  # including pull requests. A race shard keeps only about one of a runner's
-  # four cores busy (main run 50322597237's go test streams average 1.1 to 1.4
-  # active top-level tests), so two scanner shards run together on four cores
-  # in 350s against 360s and 365s apart. Pairing turns the former two waves
-  # into one; the lane takes about as long as its slowest pair. Recheck queue
-  # times if traffic, shard counts or runner limits change.
+  # Main pushes run the full race suite. Each variant schedules 16 pairs
+  # under its existing 16-job cap. Run 50322597237 used 514 job-minutes
+  # across 64 separate jobs. A local four-core probe ran two prebuilt scanner
+  # selections together in 350s versus 360s and 365s separately. Check hosted
+  # timings and queue delays separately, including compile and memory pressure.
   test-oss-go126:
     needs: [security-scan]
     if: ${{ github.event_name == 'push' }}
@@ -475,8 +467,7 @@ jobs:
       # Two shards per runner, longest paired with shortest by the planner's
       # predicted weight, and never two proxy shards together (proxy already
       # serializes its packages to bound memory). Each shard is one
-      # scripts/ci_race_shard.sh process; a race shard uses about one core of
-      # the four, so the pair runs in about the time of its longer shard.
+      # scripts/ci_race_shard.sh process. Revisit pairs when weights change.
       # The topology test proves every planner shard appears exactly once.
       matrix:
         include:
@@ -528,11 +519,22 @@ jobs:
           set -uo pipefail
           # Both shards start at once; each keeps its own retry, summary, failure
           # classification and timing file. The step fails if either fails.
+          # Each shard owns a process group so cancellation reaches its retry
+          # supervisor even when the runner signals only this step shell.
           pids=()
+          cancel_pair() {
+            trap '' INT TERM
+            for pid in $(jobs -pr); do
+              kill -TERM -- "-$pid" 2>/dev/null || kill -TERM "$pid" 2>/dev/null || true
+            done
+            wait || true
+            exit 143
+          }
+          trap cancel_pair INT TERM
           for shard in "$SHARD" "$PARTNER"; do
             mkdir -p "$RUNNER_TEMP/race/$shard" "$RECEIPT_LOAD_EVIDENCE_DIR/$shard"
             RECEIPT_LOAD_EVIDENCE_DIR="$RECEIPT_LOAD_EVIDENCE_DIR/$shard" \
-              bash scripts/ci_race_shard.sh --variant oss --shard "$shard" \
+              setsid bash scripts/ci_race_shard.sh --variant oss --shard "$shard" \
               --json-out "$RUNNER_TEMP/race/$shard/go-test-oss.json" &
             pids+=("$!")
           done
@@ -908,8 +910,7 @@ jobs:
       # Two shards per runner, longest paired with shortest by the planner's
       # predicted weight, and never two proxy shards together (proxy already
       # serializes its packages to bound memory). Each shard is one
-      # scripts/ci_race_shard.sh process; a race shard uses about one core of
-      # the four, so the pair runs in about the time of its longer shard.
+      # scripts/ci_race_shard.sh process. Revisit pairs when weights change.
       # The topology test proves every planner shard appears exactly once.
       matrix:
         include:
@@ -961,11 +962,22 @@ jobs:
           set -uo pipefail
           # Both shards start at once; each keeps its own retry, summary, failure
           # classification and timing file. The step fails if either fails.
+          # Each shard owns a process group so cancellation reaches its retry
+          # supervisor even when the runner signals only this step shell.
           pids=()
+          cancel_pair() {
+            trap '' INT TERM
+            for pid in $(jobs -pr); do
+              kill -TERM -- "-$pid" 2>/dev/null || kill -TERM "$pid" 2>/dev/null || true
+            done
+            wait || true
+            exit 143
+          }
+          trap cancel_pair INT TERM
           for shard in "$SHARD" "$PARTNER"; do
             mkdir -p "$RUNNER_TEMP/race/$shard" "$RECEIPT_LOAD_EVIDENCE_DIR/$shard"
             RECEIPT_LOAD_EVIDENCE_DIR="$RECEIPT_LOAD_EVIDENCE_DIR/$shard" \
-              bash scripts/ci_race_shard.sh --variant enterprise --shard "$shard" \
+              setsid bash scripts/ci_race_shard.sh --variant enterprise --shard "$shard" \
               --json-out "$RUNNER_TEMP/race/$shard/go-test-enterprise.json" &
             pids+=("$!")
           done

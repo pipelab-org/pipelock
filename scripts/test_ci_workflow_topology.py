@@ -13,6 +13,8 @@ from __future__ import annotations
 
 import copy
 import json
+import os
+import select
 import re
 import subprocess
 import tempfile
@@ -20,6 +22,8 @@ import unittest
 from pathlib import Path
 
 import yaml
+
+from scripts import ci_test_packages
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -381,7 +385,10 @@ def race_pair_errors(jobs: dict) -> list[str]:
     """Paired race matrices run every planner shard exactly once, two per runner."""
     errors = []
     for producer in sorted(RACE_PRODUCERS):
-        include = jobs.get(producer, {}).get("strategy", {}).get("matrix", {}).get("include")
+        matrix = jobs.get(producer, {}).get("strategy", {}).get("matrix", {})
+        if set(matrix) != {"include"}:
+            errors.append(f"{producer} must use only an include matrix")
+        include = matrix.get("include")
         if not isinstance(include, list) or not include:
             errors.append(f"{producer} must pair its shards two per runner")
             continue
@@ -959,13 +966,48 @@ test "${{ needs.test-replay-go127.result }}" = "success"
         self.assertIn(".base.json", upload["with"]["path"])
         self.assertIn(".base.selection.json", upload["with"]["path"])
 
+    def test_pair_cancellation_stops_both_shards(self):
+        for producer in sorted(RACE_PRODUCERS):
+            step = next(s for s in self.jobs[producer]["steps"] if "ci_race_shard.sh" in s.get("run", ""))
+            with self.subTest(producer=producer), tempfile.TemporaryDirectory() as tmp:
+                scripts = Path(tmp) / "scripts"
+                scripts.mkdir()
+                (scripts / "ci_race_shard.sh").write_text(
+                    'trap \'echo stopped; exit 143\' TERM\necho ready\nsleep 4\n'
+                )
+                env = dict(os.environ, SHARD="a", PARTNER="b", RUNNER_TEMP=tmp,
+                           RECEIPT_LOAD_EVIDENCE_DIR=tmp)
+                with subprocess.Popen(
+                    ["bash", "-e", "-c", step["run"]], cwd=tmp, env=env,
+                    stdout=subprocess.PIPE, bufsize=0,
+                ) as proc:
+                    try:
+                        for _ in range(2):
+                            self.assertTrue(select.select([proc.stdout], [], [], 3)[0])
+                            self.assertEqual(proc.stdout.readline(), b"ready\n")
+                        proc.terminate()
+                        output, _ = proc.communicate(timeout=3)
+                        self.assertNotEqual(proc.returncode, 0)
+                        self.assertEqual(output.splitlines(), [b"stopped", b"stopped"])
+                    finally:
+                        if proc.poll() is None:
+                            proc.kill()
+
     def test_race_pairs_cover_every_shard_exactly_once(self):
+        def pair_proxies(entries):
+            first, second = [e for e in entries if e["shard"].startswith("proxy-")][:2]
+            first["partner"], second["shard"] = second["shard"], first["partner"]
+
+        self.assertEqual(SHARDS, set(ci_test_packages.SHARDS))
         self.assertEqual(race_pair_errors(self.jobs), [])
         for producer in sorted(RACE_PRODUCERS):
+            broken = copy.deepcopy(self.jobs)
+            broken[producer]["strategy"]["matrix"]["repeat"] = [1, 2]
+            self.assertNotEqual(race_pair_errors(broken), [])
             cases = {
                 "dropped shard": lambda inc: inc.pop(),
                 "duplicated shard": lambda inc: inc.__setitem__(0, {"shard": inc[1]["shard"], "partner": inc[0]["partner"]}),
-                "proxy pair": lambda inc: inc.append({"shard": "proxy-0", "partner": "proxy-1"}),
+                "proxy pair": pair_proxies,
                 "extra key": lambda inc: inc[0].__setitem__("third", "rest-0"),
                 "unpaired": lambda inc: inc[0].pop("partner"),
             }
