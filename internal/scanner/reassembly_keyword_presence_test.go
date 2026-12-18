@@ -21,7 +21,14 @@ func TestReassemblyKeywordPresence(t *testing.T) {
 	cfg.DLP.Patterns = append(cfg.DLP.Patterns, config.DLPPattern{Name: keywordPattern, Regex: `[0-9]{16}`, Severity: config.SeverityHigh, Keywords: []string{"lookup"}})
 	sc := MustNew(cfg)
 	t.Cleanup(sc.Close)
-	data := make([]byte, 256<<10)
+	// Only vary the amount of unlabeled data. Even under race, each
+	// encoding and its decoded digits stay above the predecode limit.
+	// Keep the labeled proximity control identical in both builds.
+	size := 256 << 10
+	if raceEnabled {
+		size = maxAssembledPredecodeBytes + 1
+	}
+	data := make([]byte, size)
 	r := rand.New(rand.NewSource(1)) // #nosec G404 -- deterministic admission corpus.
 	for i := range data {
 		data[i] = "0123456789"[r.Intn(10)]
