@@ -265,7 +265,10 @@ func TestA2AStreamPipelineOracleIsDiscriminating(t *testing.T) {
 	if tails.lost != nil || tail.Len() == 0 || tail.Len() >= total {
 		t.Fatalf("expected rolling eviction, retained %d of %d bytes, loss=%v", tail.Len(), total, tails.lost)
 	}
-	a2aStreamParity(t, cfg, benign, false)
+	control := a2aStreamParity(t, cfg, benign, false)
+	if control.err != "" || control.written != benign {
+		t.Fatalf("benign stream failed: %q forwarded=%d want=%d", control.err, len(control.written), len(benign))
+	}
 	split := a2aParityStream(a2aWithTail(long, awsKey[:7], awsKey[7:]), nil, nil)
 	obs := a2aStreamParity(t, cfg, split, false)
 	if !obs.finding || !strings.Contains(strings.ToLower(obs.err), "dlp") || strings.Contains(obs.written, awsKey[7:]) {
