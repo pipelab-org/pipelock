@@ -316,7 +316,7 @@ func scanA2ABodyWithCache(ctx context.Context, body []byte, sc *scanner.Scanner,
 					result.Clean = false
 					result.InjectFindings = appendUniqueResponseViewMatches(result.InjectFindings, injectResult.Matches)
 					action = config.StrongestAction(action, defaultFindingAction)
-				} else if ctx.Err() == nil && len(injectResult.WarnedMatches) == 0 {
+				} else if ctx.Err() == nil && !injectResult.InspectionIncomplete && len(injectResult.WarnedMatches) == 0 {
 					leafCache.markCleanResp(sc, value)
 				}
 			}
@@ -421,7 +421,7 @@ func scanA2ABodyWithCache(ctx context.Context, body []byte, sc *scanner.Scanner,
 					findingAction = config.ActionBlock
 				}
 				action = config.StrongestAction(action, findingAction)
-			} else if ctx.Err() == nil && len(injectResult.WarnedMatches) == 0 {
+			} else if ctx.Err() == nil && !injectResult.InspectionIncomplete && len(injectResult.WarnedMatches) == 0 {
 				leafCache.markCleanResp(sc, view)
 			}
 		}
