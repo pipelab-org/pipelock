@@ -370,3 +370,45 @@ func TestLaneMatchAndZeroCueSuffixProtection(t *testing.T) {
 		t.Fatalf("narrow suffix shrank wide matchState base from %d to %d (end=%d)", wideBase, wideLane.matchBase, wideEnd)
 	}
 }
+
+// A completed known-prefix probe can return only a subset of the ordinary
+// views. Neither the initial window nor an append may cache it as exhaustive.
+func TestDLPDeltaKnownOnlySegmentReuse(t *testing.T) {
+	const (
+		seg    = "sampleSegment"
+		prefix = "x "
+		window = prefix + seg + " "
+	)
+	for _, tc := range []struct {
+		name         string
+		minimum      uint8
+		wantComplete bool
+		wantViews    int
+	}{
+		{"ordinary", 0, true, 1},
+		{"known-only", 8, false, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			memo := &decodingMemo{knownPrefixMinimum: tc.minimum}
+			key := decodingMemoKey{text: seg, includeURL: true, knownMinimum: tc.minimum}
+			memo.retainDecode(key, []decodedResult{{text: "sample view"}}, true)
+			check := func(writer string, active []dlpDeltaActiveSeg, ok bool) {
+				t.Helper()
+				if !ok || len(active) != 1 || active[0].text != seg {
+					t.Fatalf("%s: expected one active segment, got %v, ok=%t", writer, active, ok)
+				}
+				a := active[0]
+				if a.complete != tc.wantComplete || len(a.views) != tc.wantViews {
+					t.Errorf("%s: complete=%t, saved views=%d, want reusable=%t", writer, a.complete, len(a.views), tc.wantComplete)
+				}
+			}
+			active, ok := collectActiveSegs(window, 8, memo)
+			check("initial", active, ok)
+			verify := func(_ string, _ []decodedResult, run *decodedRun) bool {
+				return run.complete && run.knownOnlyBranch == (tc.minimum != 0)
+			}
+			active, ok = replayAndVerifySegments(nil, window, 0, len(prefix), 8, nil, memo, true, false, "", "", verify)
+			check("append", active, ok)
+		})
+	}
+}
