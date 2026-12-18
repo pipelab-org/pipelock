@@ -451,17 +451,19 @@ jobs:
   # fast no-race suite below instead; this lane runs on every push to main.
   # GitHub keeps at most one pending main run per ref, so a burst of merges is
   # proven by one race run against the newest commit.
-  # Each variant can run 16 of its 32 shards at once. That leaves 28 of
-  # the 60 GitHub Team slots for all other jobs, including pull requests.
-  # Replaying this repository's Dec 16-18, 2026 runner traffic put median
-  # main CI near 26 minutes, down from 52 at six slots per variant. The
-  # median pull request saw little change, but busy runs can wait longer.
-  # Recheck queue times if traffic, shard counts or runner limits change.
+  # Each variant runs its 32 shards as 16 pairs, all at once: 32 of the 60
+  # GitHub Team slots for both variants, leaving 28 for all other jobs,
+  # including pull requests. A race shard keeps only about one of a runner's
+  # four cores busy (main run 50322597237's go test streams average 1.1 to 1.4
+  # active top-level tests), so two scanner shards run together on four cores
+  # in 350s against 360s and 365s apart. Pairing turns the former two waves
+  # into one; the lane takes about as long as its slowest pair. Recheck queue
+  # times if traffic, shard counts or runner limits change.
   test-oss-go126:
     needs: [security-scan]
     if: ${{ github.event_name == 'push' }}
     runs-on: ubuntu-latest
-    name: race-oss (1.26, ${{ matrix.shard }})
+    name: race-oss (1.26, ${{ matrix.shard }} + ${{ matrix.partner }})
     # Two 31-minute whole-command attempts (62m), 15 minutes to classify a
     # failure, and 6 minutes for setup, kill grace, and upload. The classifier
     # runs only after a failure, and the step still has to reach its own exit:
@@ -470,8 +472,30 @@ jobs:
     strategy:
       fail-fast: false
       max-parallel: 16
+      # Two shards per runner, longest paired with shortest by the planner's
+      # predicted weight, and never two proxy shards together (proxy already
+      # serializes its packages to bound memory). Each shard is one
+      # scripts/ci_race_shard.sh process; a race shard uses about one core of
+      # the four, so the pair runs in about the time of its longer shard.
+      # The topology test proves every planner shard appears exactly once.
       matrix:
-        shard: ['proxy-0', 'proxy-1', 'proxy-2', 'proxy-3', 'proxy-4', 'proxy-5', 'proxy-6', 'proxy-7', 'proxy-8', 'scanner-0', 'scanner-1', 'scanner-2', 'scanner-3', 'scanner-4', 'mcp-0', 'mcp-1', 'mcp-2', 'mcp-3', 'mcp-4', 'mcp-5', 'mcpsub-0', 'mcpsub-1', 'runtime-0', 'runtime-1', 'rest-0', 'rest-1', 'rest-2', 'rest-3', 'rest-4', 'rest-5', 'rest-6', 'rest-7']
+        include:
+          - {shard: rest-0, partner: mcpsub-1}
+          - {shard: scanner-0, partner: mcpsub-0}
+          - {shard: scanner-1, partner: runtime-1}
+          - {shard: scanner-2, partner: runtime-0}
+          - {shard: scanner-3, partner: mcp-5}
+          - {shard: scanner-4, partner: mcp-4}
+          - {shard: rest-1, partner: mcp-3}
+          - {shard: proxy-0, partner: rest-2}
+          - {shard: proxy-1, partner: rest-3}
+          - {shard: proxy-2, partner: rest-4}
+          - {shard: proxy-3, partner: rest-5}
+          - {shard: proxy-4, partner: rest-6}
+          - {shard: proxy-6, partner: mcp-0}
+          - {shard: proxy-7, partner: mcp-1}
+          - {shard: proxy-8, partner: mcp-2}
+          - {shard: proxy-5, partner: rest-7}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -490,65 +514,35 @@ jobs:
 
       - name: Run tests (OSS race)
         env:
-          RECEIPT_LOAD_EVIDENCE_DIR: ${{ runner.temp }}/receipt-load-evidence
-          TEST_LABEL: OSS race Go 1.26 ${{ matrix.shard }}
-          TEST_SHARD: ${{ matrix.shard }}
-          # Advisory test-step budget: warns when a shard drifts so its weights
-          # get refreshed. Never fails.
+          # Advisory test-step budget per shard: warns when a shard drifts so its
+          # weights get refreshed. Never fails.
           SHARD_BUDGET_SECONDS: '600'
           # Hard ceiling for one top-level test. The planner places whole
           # top-level tests, so one test this slow overloads its shard; the
           # summarizer fails the shard and names the test to split.
           TEST_CEILING_SECONDS: '300'
+          SHARD: ${{ matrix.shard }}
+          PARTNER: ${{ matrix.partner }}
+          RECEIPT_LOAD_EVIDENCE_DIR: ${{ runner.temp }}/receipt-load-evidence
         run: |
-          set -o pipefail
-          set +e
-          packages="$(python3 scripts/ci_test_packages.py --shard "$TEST_SHARD")" || exit $?
-          # proxy-N and scanner-N run disjoint halves of one package tree's tests.
-          test_selector="$(python3 scripts/ci_test_packages.py --shard "$TEST_SHARD" --selector)" || exit $?
-          package_parallelism=2
-          if [[ "$TEST_SHARD" == proxy-* ]]; then
-            # The proxy shard has two race-instrumented packages. Running them
-            # sequentially lowers peak memory without serializing t.Parallel
-            # tests inside either package.
-            package_parallelism=1
-          fi
-          # Public runners are 4 vCPU, and -race multiplies scheduler pressure.
-          # Keep package and intra-package test fan-out below CPU count so
-          # deadline/timer tests are not starved by the shard matrix.
-          # go test's own -timeout must fire well inside the whole-command
-          # attempt deadline: only go test's timeout panic names the test that
-          # hung. With a 20m timeout and a 21m attempt, compile time let the
-          # attempt deadline win and the shard died without naming anything.
-          # The package timeout is a hang detector, not a performance gate.
-          # Hosted runner speed varies: unchanged scanner and mcp shards averaged
-          # 450s to 765s across main runs on Nov 7, and the tests running when
-          # the 15m timeout fired had been going for seconds. The tradeoff: a
-          # package can now grow past 15 minutes and still pass, including a
-          # product slowdown. Growth is flagged, not blocked, by the 600s warning
-          # and the weekly drift job; changed tests are still budget-checked on
-          # pull requests, and scan speed is measured by the benchmark gate.
-          bash scripts/ci-test-with-retry.sh --packages "$packages" --attempt-timeout-seconds 1860 -- \
-            go test -race -p="$package_parallelism" -parallel=2 -timeout=25m -count=1 ${test_selector:+"$test_selector"} -json \
-            | python3 scripts/stream_go_test_json.py --label "$TEST_LABEL" --json-out /tmp/go-test-oss.json
-          test_status=$?
-          python3 scripts/summarize_go_test_json.py --label "$TEST_LABEL" --max-test-seconds "$TEST_CEILING_SECONDS" < /tmp/go-test-oss.json
-          summary_status=$?
-          if [ "$test_status" -ne 0 ]; then
-            # Diagnostic only: rerun the failed tests and label each flaky or
-            # deterministic. The shard keeps its failing status either way.
-            timeout --kill-after=10s 900 python3 scripts/ci_flake_report.py --label "$TEST_LABEL" < /tmp/go-test-oss.json \
-              || echo "::warning title=Failure classification incomplete::the rerun of failed tests did not finish"
-          fi
-          if [ "$SECONDS" -gt "$SHARD_BUDGET_SECONDS" ]; then
-            echo "::warning title=CI shard over time budget::${TEST_LABEL} took ${SECONDS}s, over the ${SHARD_BUDGET_SECONDS}s budget. Refresh scripts/ci_test_durations.json from the go-test-json artifacts or raise TEST_SPLITS for the tree."
-          fi
-          if [ "$summary_status" -ne 0 ]; then
-            exit "$summary_status"
-          fi
-          exit "$test_status"
+          set -uo pipefail
+          # Both shards start at once; each keeps its own retry, summary, failure
+          # classification and timing file. The step fails if either fails.
+          pids=()
+          for shard in "$SHARD" "$PARTNER"; do
+            mkdir -p "$RUNNER_TEMP/race/$shard" "$RECEIPT_LOAD_EVIDENCE_DIR/$shard"
+            RECEIPT_LOAD_EVIDENCE_DIR="$RECEIPT_LOAD_EVIDENCE_DIR/$shard" \
+              bash scripts/ci_race_shard.sh --variant oss --shard "$shard" \
+              --json-out "$RUNNER_TEMP/race/$shard/go-test-oss.json" &
+            pids+=("$!")
+          done
+          status=0
+          for pid in "${pids[@]}"; do
+            wait "$pid" || status=1
+          done
+          exit "$status"
 
-      - name: Upload test timing
+      - name: Upload test timing (${{ matrix.shard }})
         # Raw go test JSON, kept so scripts/ci_test_durations.py can refresh
         # the shard weights from real runner timings.
         if: ${{ !cancelled() }}
@@ -556,7 +550,17 @@ jobs:
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: go-test-json-oss-go126-${{ matrix.shard }}
-          path: /tmp/go-test-oss.json
+          path: ${{ runner.temp }}/race/${{ matrix.shard }}/go-test-oss.json
+          retention-days: 14
+          if-no-files-found: ignore
+
+      - name: Upload test timing (${{ matrix.partner }})
+        if: ${{ !cancelled() }}
+        continue-on-error: true
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: go-test-json-oss-go126-${{ matrix.partner }}
+          path: ${{ runner.temp }}/race/${{ matrix.partner }}/go-test-oss.json
           retention-days: 14
           if-no-files-found: ignore
 
@@ -564,7 +568,7 @@ jobs:
         if: ${{ failure() }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: receipt-load-test-oss-go126-${{ matrix.shard }}
+          name: receipt-load-test-oss-go126-${{ matrix.shard }}-${{ matrix.partner }}
           path: ${{ runner.temp }}/receipt-load-evidence
           retention-days: 7
           if-no-files-found: ignore
@@ -892,7 +896,7 @@ jobs:
     needs: [security-scan]
     if: ${{ github.event_name == 'push' }}
     runs-on: ubuntu-latest
-    name: race-enterprise (1.26, ${{ matrix.shard }})
+    name: race-enterprise (1.26, ${{ matrix.shard }} + ${{ matrix.partner }})
     # Two 31-minute whole-command attempts (62m), 15 minutes to classify a
     # failure, and 6 minutes for setup, kill grace, and upload. The classifier
     # runs only after a failure, and the step still has to reach its own exit:
@@ -901,8 +905,30 @@ jobs:
     strategy:
       fail-fast: false
       max-parallel: 16
+      # Two shards per runner, longest paired with shortest by the planner's
+      # predicted weight, and never two proxy shards together (proxy already
+      # serializes its packages to bound memory). Each shard is one
+      # scripts/ci_race_shard.sh process; a race shard uses about one core of
+      # the four, so the pair runs in about the time of its longer shard.
+      # The topology test proves every planner shard appears exactly once.
       matrix:
-        shard: ['proxy-0', 'proxy-1', 'proxy-2', 'proxy-3', 'proxy-4', 'proxy-5', 'proxy-6', 'proxy-7', 'proxy-8', 'scanner-0', 'scanner-1', 'scanner-2', 'scanner-3', 'scanner-4', 'mcp-0', 'mcp-1', 'mcp-2', 'mcp-3', 'mcp-4', 'mcp-5', 'mcpsub-0', 'mcpsub-1', 'runtime-0', 'runtime-1', 'rest-0', 'rest-1', 'rest-2', 'rest-3', 'rest-4', 'rest-5', 'rest-6', 'rest-7']
+        include:
+          - {shard: rest-0, partner: mcpsub-1}
+          - {shard: scanner-0, partner: mcpsub-0}
+          - {shard: scanner-1, partner: runtime-1}
+          - {shard: scanner-2, partner: runtime-0}
+          - {shard: scanner-3, partner: mcp-5}
+          - {shard: scanner-4, partner: mcp-4}
+          - {shard: rest-1, partner: mcp-3}
+          - {shard: proxy-0, partner: rest-2}
+          - {shard: proxy-1, partner: rest-3}
+          - {shard: proxy-2, partner: rest-4}
+          - {shard: proxy-3, partner: rest-5}
+          - {shard: proxy-4, partner: rest-6}
+          - {shard: proxy-6, partner: mcp-0}
+          - {shard: proxy-7, partner: mcp-1}
+          - {shard: proxy-8, partner: mcp-2}
+          - {shard: proxy-5, partner: rest-7}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -921,65 +947,35 @@ jobs:
 
       - name: Run tests (enterprise race)
         env:
-          RECEIPT_LOAD_EVIDENCE_DIR: ${{ runner.temp }}/receipt-load-evidence
-          TEST_LABEL: enterprise race Go 1.26 ${{ matrix.shard }}
-          TEST_SHARD: ${{ matrix.shard }}
-          # Advisory test-step budget: warns when a shard drifts so its weights
-          # get refreshed. Never fails.
+          # Advisory test-step budget per shard: warns when a shard drifts so its
+          # weights get refreshed. Never fails.
           SHARD_BUDGET_SECONDS: '600'
           # Hard ceiling for one top-level test. The planner places whole
           # top-level tests, so one test this slow overloads its shard; the
           # summarizer fails the shard and names the test to split.
           TEST_CEILING_SECONDS: '300'
+          SHARD: ${{ matrix.shard }}
+          PARTNER: ${{ matrix.partner }}
+          RECEIPT_LOAD_EVIDENCE_DIR: ${{ runner.temp }}/receipt-load-evidence
         run: |
-          set -o pipefail
-          set +e
-          packages="$(python3 scripts/ci_test_packages.py --tags enterprise --shard "$TEST_SHARD")" || exit $?
-          # proxy-N and scanner-N run disjoint halves of one package tree's tests.
-          test_selector="$(python3 scripts/ci_test_packages.py --shard "$TEST_SHARD" --selector)" || exit $?
-          package_parallelism=2
-          if [[ "$TEST_SHARD" == proxy-* ]]; then
-            # The proxy shard has two race-instrumented packages. Running them
-            # sequentially lowers peak memory without serializing t.Parallel
-            # tests inside either package.
-            package_parallelism=1
-          fi
-          # Public runners are 4 vCPU, and -race multiplies scheduler pressure.
-          # Keep package and intra-package test fan-out below CPU count so
-          # deadline/timer tests are not starved by the shard matrix.
-          # go test's own -timeout must fire well inside the whole-command
-          # attempt deadline: only go test's timeout panic names the test that
-          # hung. With a 20m timeout and a 21m attempt, compile time let the
-          # attempt deadline win and the shard died without naming anything.
-          # The package timeout is a hang detector, not a performance gate.
-          # Hosted runner speed varies: unchanged scanner and mcp shards averaged
-          # 450s to 765s across main runs on Nov 7, and the tests running when
-          # the 15m timeout fired had been going for seconds. The tradeoff: a
-          # package can now grow past 15 minutes and still pass, including a
-          # product slowdown. Growth is flagged, not blocked, by the 600s warning
-          # and the weekly drift job; changed tests are still budget-checked on
-          # pull requests, and scan speed is measured by the benchmark gate.
-          bash scripts/ci-test-with-retry.sh --packages "$packages" --attempt-timeout-seconds 1860 -- \
-            go test -tags enterprise -race -p="$package_parallelism" -parallel=2 -timeout=25m -count=1 ${test_selector:+"$test_selector"} -json \
-            | python3 scripts/stream_go_test_json.py --label "$TEST_LABEL" --json-out /tmp/go-test-enterprise.json
-          test_status=$?
-          python3 scripts/summarize_go_test_json.py --label "$TEST_LABEL" --max-test-seconds "$TEST_CEILING_SECONDS" < /tmp/go-test-enterprise.json
-          summary_status=$?
-          if [ "$test_status" -ne 0 ]; then
-            # Diagnostic only: rerun the failed tests and label each flaky or
-            # deterministic. The shard keeps its failing status either way.
-            timeout --kill-after=10s 900 python3 scripts/ci_flake_report.py --tags enterprise --label "$TEST_LABEL" < /tmp/go-test-enterprise.json \
-              || echo "::warning title=Failure classification incomplete::the rerun of failed tests did not finish"
-          fi
-          if [ "$SECONDS" -gt "$SHARD_BUDGET_SECONDS" ]; then
-            echo "::warning title=CI shard over time budget::${TEST_LABEL} took ${SECONDS}s, over the ${SHARD_BUDGET_SECONDS}s budget. Refresh scripts/ci_test_durations.json from the go-test-json artifacts or raise TEST_SPLITS for the tree."
-          fi
-          if [ "$summary_status" -ne 0 ]; then
-            exit "$summary_status"
-          fi
-          exit "$test_status"
+          set -uo pipefail
+          # Both shards start at once; each keeps its own retry, summary, failure
+          # classification and timing file. The step fails if either fails.
+          pids=()
+          for shard in "$SHARD" "$PARTNER"; do
+            mkdir -p "$RUNNER_TEMP/race/$shard" "$RECEIPT_LOAD_EVIDENCE_DIR/$shard"
+            RECEIPT_LOAD_EVIDENCE_DIR="$RECEIPT_LOAD_EVIDENCE_DIR/$shard" \
+              bash scripts/ci_race_shard.sh --variant enterprise --shard "$shard" \
+              --json-out "$RUNNER_TEMP/race/$shard/go-test-enterprise.json" &
+            pids+=("$!")
+          done
+          status=0
+          for pid in "${pids[@]}"; do
+            wait "$pid" || status=1
+          done
+          exit "$status"
 
-      - name: Upload test timing
+      - name: Upload test timing (${{ matrix.shard }})
         # Raw go test JSON, kept so scripts/ci_test_durations.py can refresh
         # the shard weights from real runner timings.
         if: ${{ !cancelled() }}
@@ -987,7 +983,17 @@ jobs:
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: go-test-json-enterprise-go126-${{ matrix.shard }}
-          path: /tmp/go-test-enterprise.json
+          path: ${{ runner.temp }}/race/${{ matrix.shard }}/go-test-enterprise.json
+          retention-days: 14
+          if-no-files-found: ignore
+
+      - name: Upload test timing (${{ matrix.partner }})
+        if: ${{ !cancelled() }}
+        continue-on-error: true
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: go-test-json-enterprise-go126-${{ matrix.partner }}
+          path: ${{ runner.temp }}/race/${{ matrix.partner }}/go-test-enterprise.json
           retention-days: 14
           if-no-files-found: ignore
 
@@ -995,7 +1001,7 @@ jobs:
         if: ${{ failure() }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: receipt-load-test-enterprise-go126-${{ matrix.shard }}
+          name: receipt-load-test-enterprise-go126-${{ matrix.shard }}-${{ matrix.partner }}
           path: ${{ runner.temp }}/receipt-load-evidence
           retention-days: 7
           if-no-files-found: ignore

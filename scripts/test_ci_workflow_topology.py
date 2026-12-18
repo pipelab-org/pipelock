@@ -363,6 +363,38 @@ def skip_carveout_errors(jobs: dict) -> list[str]:
     return errors
 
 
+
+def matrix_shards(job: dict) -> list[str]:
+    """Every shard a matrix runs, in order, whether listed or paired per runner."""
+    matrix = job.get("strategy", {}).get("matrix", {})
+    if "shard" in matrix:
+        return list(matrix["shard"])
+    shards = []
+    for entry in matrix.get("include", []) or []:
+        shards.append(entry.get("shard"))
+        if "partner" in entry:
+            shards.append(entry["partner"])
+    return shards
+
+
+def race_pair_errors(jobs: dict) -> list[str]:
+    """Paired race matrices run every planner shard exactly once, two per runner."""
+    errors = []
+    for producer in sorted(RACE_PRODUCERS):
+        include = jobs.get(producer, {}).get("strategy", {}).get("matrix", {}).get("include")
+        if not isinstance(include, list) or not include:
+            errors.append(f"{producer} must pair its shards two per runner")
+            continue
+        for entry in include:
+            if not isinstance(entry, dict) or set(entry) != {"shard", "partner"}:
+                errors.append(f"{producer} has a malformed shard pair {entry!r}")
+            elif entry["shard"].startswith("proxy-") and entry["partner"].startswith("proxy-"):
+                errors.append(f"{producer} pairs two proxy shards on one runner")
+        shards = matrix_shards(jobs[producer])
+        if sorted(shards) != sorted(SHARDS) or len(shards) != len(set(shards)):
+            errors.append(f"{producer} does not run every planner shard exactly once")
+    return errors
+
 def race_lane_errors(jobs: dict) -> list[str]:
     """Pin the Go 1.26 race lane to main-side events and a bounded footprint.
 
@@ -527,9 +559,9 @@ def topology_errors(jobs: dict) -> list[str]:
         if any(producer not in jobs for producer in (oss, enterprise, replay, aggregate)):
             continue
 
-        if set(jobs[oss]["strategy"]["matrix"]["shard"]) != SHARDS:
+        if set(matrix_shards(jobs[oss])) != SHARDS:
             errors.append(f"{oss} does not preserve the shard set")
-        if set(jobs[enterprise]["strategy"]["matrix"]["shard"]) != SHARDS:
+        if set(matrix_shards(jobs[enterprise])) != SHARDS:
             errors.append(f"{enterprise} does not preserve the shard set")
 
         aggregate_needs = set(jobs[aggregate].get("needs", []))
@@ -585,6 +617,7 @@ def topology_errors(jobs: dict) -> list[str]:
 
     errors.extend(skip_carveout_errors(jobs))
     errors.extend(race_lane_errors(jobs))
+    errors.extend(race_pair_errors(jobs))
     errors.extend(unit_lane_errors(jobs))
 
     missing_required = REQUIRED_PRODUCERS - jobs.keys()
@@ -925,6 +958,22 @@ test "${{ needs.test-replay-go127.result }}" = "success"
         upload = next(step for step in job["steps"] if step.get("name") == "Upload changed-test race timing")
         self.assertIn(".base.json", upload["with"]["path"])
         self.assertIn(".base.selection.json", upload["with"]["path"])
+
+    def test_race_pairs_cover_every_shard_exactly_once(self):
+        self.assertEqual(race_pair_errors(self.jobs), [])
+        for producer in sorted(RACE_PRODUCERS):
+            cases = {
+                "dropped shard": lambda inc: inc.pop(),
+                "duplicated shard": lambda inc: inc.__setitem__(0, {"shard": inc[1]["shard"], "partner": inc[0]["partner"]}),
+                "proxy pair": lambda inc: inc.append({"shard": "proxy-0", "partner": "proxy-1"}),
+                "extra key": lambda inc: inc[0].__setitem__("third", "rest-0"),
+                "unpaired": lambda inc: inc[0].pop("partner"),
+            }
+            for name, mutate in cases.items():
+                with self.subTest(producer=producer, case=name):
+                    broken = copy.deepcopy(self.jobs)
+                    mutate(broken[producer]["strategy"]["matrix"]["include"])
+                    self.assertNotEqual(race_pair_errors(broken), [], name)
 
     def test_race_lane_on_pull_requests_fails_the_contract(self):
         self.assertEqual(race_lane_errors(self.jobs), [])

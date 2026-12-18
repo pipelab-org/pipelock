@@ -272,7 +272,9 @@ class WorkflowContractTest(unittest.TestCase):
     def test_hunter_runs_the_planner_shards_main_runs(self):
         shards = self.hunter["jobs"]["hunt"]["strategy"]["matrix"]["shard"]
         self.assertEqual(shards, list(planner.SHARDS))
-        self.assertEqual(shards, self.ci["test-enterprise-go126"]["strategy"]["matrix"]["shard"])
+        include = self.ci["test-enterprise-go126"]["strategy"]["matrix"]["include"]
+        main_shards = [entry[key] for entry in include for key in ("shard", "partner")]
+        self.assertEqual(sorted(shards), sorted(main_shards))
 
     def test_hunter_is_scheduled_read_only_and_fails_closed(self):
         triggers = self.hunter[True] if True in self.hunter else self.hunter["on"]
@@ -298,6 +300,9 @@ class WorkflowContractTest(unittest.TestCase):
         for job in ("test-oss-go126", "test-enterprise-go126"):
             with self.subTest(job=job):
                 run = "\n".join(step.get("run", "") for step in self.ci[job]["steps"])
+                # The paired race lane runs each shard through the shared script.
+                self.assertIn("scripts/ci_race_shard.sh", run)
+                run = (WORKFLOWS.parents[1] / "scripts" / "ci_race_shard.sh").read_text(encoding="utf-8")
                 self.assertIn('if [ "$test_status" -ne 0 ]; then', run)
                 self.assertIn("ci_flake_report.py", run)
                 # The classifier runs before the original status is returned.
