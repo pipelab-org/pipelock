@@ -523,6 +523,48 @@ func (l *dlpLoweredBytes) add(text string) {
 // through the same complete substring check of strings.ToLower(text), which
 // is built only when some prefix survives.
 func (pf *dlpPreFilter) candidatesWith(text string, lowered *dlpLoweredBytes) []int {
+	return pf.candidatesForScan(text, lowered, nil)
+}
+
+// A newly present literal must overlap an edit or straddle a deletion.
+// Align after Unicode lowercasing, which can change both lengths and offsets.
+type dlpLiteralMisses struct {
+	parent string
+	absent map[string]bool
+}
+
+const literalDeltaWidth = 64
+
+func (m *decodingMemo) literalDelta(text, lower string) (*dlpLiteralMisses, []regexpWindowRange) {
+	if m == nil || !m.reassemblyDeferred || len(lower) < 128<<10 || len(lower) > 1<<20 {
+		return nil, nil
+	}
+	if m.literalMisses == nil {
+		// ToLower can return a substring of a much larger allocation unchanged.
+		saved := lower
+		if lower == text {
+			saved = strings.Clone(lower)
+		}
+		m.literalMisses = &dlpLiteralMisses{parent: saved, absent: make(map[string]bool)}
+	}
+	parent := m.literalMisses
+	if parent.parent == lower {
+		return parent, nil
+	}
+	edits, _, ok := responseDeltaEdits(parent.parent, lower)
+	if !ok {
+		return nil, nil
+	}
+	windows, ok := responseDeltaRanges(lower, edits, literalDeltaWidth)
+	if !ok || len(windows) == 0 {
+		return nil, nil
+	}
+	return parent, windows
+}
+
+func (pf *dlpPreFilter) candidatesForScan(text string, lowered *dlpLoweredBytes, memo *decodingMemo) []int {
+	var parent *dlpLiteralMisses
+	var windows []regexpWindowRange
 	var lower string
 	var hits []int
 	for _, prefix := range pf.prefixes {
@@ -535,9 +577,21 @@ func (pf *dlpPreFilter) candidatesWith(text string, lowered *dlpLoweredBytes) []
 		}
 		if lower == "" {
 			lower = strings.ToLower(text)
+			if lowered.positions == nil {
+				parent, windows = memo.literalDelta(text, lower)
+			}
 		}
-		if strings.Contains(lower, prefix.text) {
+		if len(windows) > 0 && parent.absent[prefix.text] {
+			for _, window := range windows {
+				if strings.Contains(lower[window.start:window.end], prefix.text) {
+					hits = append(hits, prefix.indices...)
+					break
+				}
+			}
+		} else if strings.Contains(lower, prefix.text) {
 			hits = append(hits, prefix.indices...)
+		} else if parent != nil && len(windows) == 0 && len(prefix.text) <= literalDeltaWidth && len(parent.absent) < matchingMaxWindows {
+			parent.absent[prefix.text] = true
 		}
 	}
 	return hits
@@ -604,7 +658,7 @@ func (pf *dlpPreFilter) patternsToCheck(text string) []int {
 
 // patternsToCheckWith is patternsToCheck for a text whose lowered bytes are
 // already recorded.
-func (pf *dlpPreFilter) patternsToCheckWith(text string, lowered *dlpLoweredBytes) []int {
+func (pf *dlpPreFilter) patternsToCheckWith(text string, lowered *dlpLoweredBytes, memo *decodingMemo) []int {
 	if !pf.admitsLength(text) {
 		return nil
 	}
@@ -616,7 +670,7 @@ func (pf *dlpPreFilter) patternsToCheckWith(text string, lowered *dlpLoweredByte
 	if len(pf.prefixes) == 0 {
 		return pf.mergeAlwaysRun(nil)
 	}
-	return pf.mergeAlwaysRun(pf.candidatesWith(text, lowered))
+	return pf.mergeAlwaysRun(pf.candidatesForScan(text, lowered, memo))
 }
 
 func (pf *dlpPreFilter) mergeAlwaysRun(hits []int) []int {

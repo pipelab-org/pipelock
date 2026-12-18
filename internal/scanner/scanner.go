@@ -38,6 +38,7 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/destination"
 	"github.com/luckyPipewrench/pipelock/internal/jsonnumber"
 	"github.com/luckyPipewrench/pipelock/internal/normalize"
+	"github.com/luckyPipewrench/pipelock/internal/regexscreen"
 	"github.com/luckyPipewrench/pipelock/internal/reqpolicy"
 	"github.com/luckyPipewrench/pipelock/internal/seedprotect"
 )
@@ -488,6 +489,7 @@ func (s *Scanner) getDLPWarnHook() func(ctx context.Context, patternName, severi
 }
 
 type compiledPattern struct {
+	screen, bodyScreen, foldedScreen *regexscreen.Screen
 	// The folded alternative is valid only for the immutable source expression.
 	asciiFoldedRE, asciiFoldedSource *regexp.Regexp
 	keywords                         *config.DLPKeywordMatcher
@@ -1076,6 +1078,7 @@ func newWithOptionsAndWindowBudget(cfg *config.Config, opts Options, windowBudge
 		s.addressChecker = addressprotect.NewChecker(&cfg.AddressProtection, agentAddrs)
 	}
 
+	s.prepareRegexpScreens()
 	s.responseVerdicts.revision = s.responsePatternRevision()
 	scannerRegexpCache.finishBuild(scannerRegexpIdleBuilds)
 	return s, nil

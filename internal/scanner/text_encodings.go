@@ -381,7 +381,7 @@ func textEncodingViewsMode(s string, recoverQP bool) []textEncodingView {
 		})
 	}
 	if hasCharacterCodeRunPrepared(s, runs, true) {
-		if decoded, _ := decodeCharacterCodes(s, characterCodeSeparatorFast, parseDecimalCharacterCode, false); decoded != "" && decoded != s {
+		if decoded, _ := decodeCharacterCodes(s, nil, parseDecimalCharacterCode, false); decoded != "" && decoded != s {
 			out = append(out, textEncodingView{decodedResult{text: decoded, encoding: encodingDecimal}, encodingSourceRange{0, len(s)}})
 		}
 		for _, encoding := range []string{encodingOctal, encodingBinary} {
@@ -795,7 +795,7 @@ func decodePrefixedCharacterCodes(s, encoding string, withRanges bool) (string, 
 	if encoding == encodingBinary {
 		prefix, base = 'b', 2
 	}
-	return decodeCharacterCodes(s, characterCodeSeparatorFast, func(field string) (rune, bool) {
+	return decodeCharacterCodes(s, nil, func(field string) (rune, bool) {
 		return parsePrefixedCharacterCode(field, prefix, base)
 	}, withRanges)
 }

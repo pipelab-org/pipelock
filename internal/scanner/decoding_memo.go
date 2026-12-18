@@ -39,6 +39,8 @@ type decodingMemoKey struct {
 // stopped at a depth or work bound with decodable work left. It is a property of the
 // scan, not of one view, so it survives cache hits and unretained decodes.
 type decodingMemo struct {
+	literalMisses       *dlpLiteralMisses
+	regexpMisses        *dlpRegexpMisses
 	recentLowered       *recentDecodedLowered
 	knownPrefixMinimum  uint8          // zero leaves the ordinary decoder unprobed
 	receiptCards        bool           // strict policy follows the existing decode pipeline
@@ -1069,6 +1071,8 @@ func (s *sharedDecodes) putCardRun(sc *Scanner, key cardRunCacheKey, entry cardR
 
 // reset empties the caches and keeps their storage for reuse.
 func (m *decodingMemo) reset() {
+	m.regexpMisses = nil
+	m.literalMisses = nil
 	clear(m.views)
 	clear(m.normalized)
 	clear(m.decodedMatches)
