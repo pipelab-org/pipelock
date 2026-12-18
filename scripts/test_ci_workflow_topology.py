@@ -16,6 +16,7 @@ import json
 import os
 import select
 import shutil
+import signal
 import re
 import subprocess
 import tempfile
@@ -776,7 +777,10 @@ class CIWorkflowTopologyTest(unittest.TestCase):
                 self.assertEqual(tests[0]["env"]["RECEIPT_LOAD_EVIDENCE_DIR"], "${{ runner.temp }}/receipt-load-evidence")
                 steps = [s for s in job["steps"] if s.get("name") == "Upload receipt-load failure evidence"]
                 self.assertEqual(len(steps), 1)
-                self.assertEqual(steps[0]["if"], "${{ failure() }}")
+                # A paired race shard can fail while its partner runs on; if the
+                # job is then cancelled, failure() never fires for that shard.
+                paired = name in RACE_PRODUCERS
+                self.assertEqual(steps[0]["if"], "${{ failure() || cancelled() }}" if paired else "${{ failure() }}")
                 matrix = job["strategy"]["matrix"]
                 self.assertTrue(all("${{ matrix.%s }}" % key in steps[0]["with"]["name"] for key in matrix if key != "include"))
                 self.assertEqual(steps[0]["with"]["retention-days"], 7)
@@ -1012,6 +1016,53 @@ test "${{ needs.test-replay-go127.result }}" = "success"
                     finally:
                         if proc.poll() is None:
                             proc.kill()
+
+    @unittest.skipUnless(all(shutil.which(tool) for tool in ("setsid", "pkill", "pgrep")),
+                         "pair cancellation needs util-linux setsid and procps pkill/pgrep (GitHub's Ubuntu runners have them)")
+    def test_pair_cancellation_stops_shards_still_starting(self):
+        # Cancellation can arrive before a shard records its session. A shard
+        # stuck there, ignoring TERM, must still be killed in time.
+        for producer in sorted(RACE_PRODUCERS):
+            step = next(s for s in self.jobs[producer]["steps"] if "ci_race_shard.sh" in s.get("run", ""))
+            with self.subTest(producer=producer), tempfile.TemporaryDirectory() as tmp:
+                scripts = Path(tmp) / "scripts"
+                scripts.mkdir()
+                (scripts / "ci_race_shard.sh").write_text(
+                    "trap '' TERM\n"
+                    'echo "$$" > "$GITHUB_STEP_SUMMARY.pid"\n'
+                    "echo ready\n"
+                    "while :; do :; done\n"
+                )
+                env = dict(os.environ, SHARD="a", PARTNER="b", RUNNER_TEMP=tmp,
+                           RECEIPT_LOAD_EVIDENCE_DIR=tmp, GITHUB_STEP_SUMMARY=str(Path(tmp) / "step-summary.md"))
+                with subprocess.Popen(
+                    ["bash", "-e", "-c", step["run"]], cwd=tmp, env=env,
+                    stdout=subprocess.PIPE, bufsize=0,
+                ) as proc:
+                    try:
+                        for _ in range(2):
+                            self.assertTrue(select.select([proc.stdout], [], [], 3)[0])
+                            self.assertEqual(proc.stdout.readline(), b"ready\n")
+                        started = time.monotonic()
+                        proc.terminate()
+                        proc.communicate(timeout=10)
+                        self.assertLess(time.monotonic() - started, 7.5)
+                        self.assertNotEqual(proc.returncode, 0)
+                        for shard in ("a", "b"):
+                            base = Path(tmp) / "race" / shard
+                            self.assertFalse((base / "session").exists())
+                            stub = int((base / "summary.md.pid").read_text())
+                            with self.assertRaises(ProcessLookupError):
+                                os.kill(stub, 0)
+                    finally:
+                        if proc.poll() is None:
+                            proc.kill()
+                        # A regression leaves the stubs spinning; never leak them.
+                        for pid_file in Path(tmp).glob("race/*/summary.md.pid"):
+                            try:
+                                os.kill(int(pid_file.read_text()), signal.SIGKILL)
+                            except (ProcessLookupError, ValueError):
+                                pass
 
     def test_pair_summaries_publish_on_every_outcome(self):
         for producer in sorted(RACE_PRODUCERS):

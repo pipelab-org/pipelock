@@ -530,24 +530,34 @@ jobs:
               [ -s "$RUNNER_TEMP/race/$shard/session" ] && cat "$RUNNER_TEMP/race/$shard/session"
             done
           }
+          # A shard records its session only after parsing its arguments, so
+          # cancellation also signals every launched background job directly.
+          # That covers a shard still starting up, and it keeps the drain and
+          # the final wait bounded.
+          signal_pair() {
+            for sid in $(sessions); do
+              pkill "-$1" -s "$sid" 2>/dev/null || true
+            done
+            for pid in $(jobs -p); do
+              kill "-$1" "$pid" 2>/dev/null || true
+            done
+          }
+          pair_alive() {
+            for sid in $(sessions); do
+              pgrep -s "$sid" >/dev/null 2>&1 && return 0
+            done
+            [ -n "$(jobs -rp)" ]
+          }
           cancel_pair() {
             trap '' INT TERM
             # GitHub allows about 7.5s after SIGINT before SIGTERM and SIGKILL,
             # so drain for at most 5s, then force-kill what is left.
-            for sid in $(sessions); do
-              pkill -TERM -s "$sid" 2>/dev/null || true
-            done
+            signal_pair TERM
             for _ in $(seq 10); do
-              live=0
-              for sid in $(sessions); do
-                if pgrep -s "$sid" >/dev/null 2>&1; then live=1; fi
-              done
-              [ "$live" -eq 0 ] && break
+              pair_alive || break
               sleep 0.5
             done
-            for sid in $(sessions); do
-              pkill -KILL -s "$sid" 2>/dev/null || true
-            done
+            signal_pair KILL
             wait || true
             exit 143
           }
@@ -605,7 +615,9 @@ jobs:
           if-no-files-found: ignore
 
       - name: Upload receipt-load failure evidence
-        if: ${{ failure() }}
+        # A shard can fail while its partner still runs; if the job is then
+        # cancelled, the pair never reports failure(), so upload on cancel too.
+        if: ${{ failure() || cancelled() }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: receipt-load-test-oss-go126-${{ matrix.shard }}-${{ matrix.partner }}
@@ -1011,24 +1023,34 @@ jobs:
               [ -s "$RUNNER_TEMP/race/$shard/session" ] && cat "$RUNNER_TEMP/race/$shard/session"
             done
           }
+          # A shard records its session only after parsing its arguments, so
+          # cancellation also signals every launched background job directly.
+          # That covers a shard still starting up, and it keeps the drain and
+          # the final wait bounded.
+          signal_pair() {
+            for sid in $(sessions); do
+              pkill "-$1" -s "$sid" 2>/dev/null || true
+            done
+            for pid in $(jobs -p); do
+              kill "-$1" "$pid" 2>/dev/null || true
+            done
+          }
+          pair_alive() {
+            for sid in $(sessions); do
+              pgrep -s "$sid" >/dev/null 2>&1 && return 0
+            done
+            [ -n "$(jobs -rp)" ]
+          }
           cancel_pair() {
             trap '' INT TERM
             # GitHub allows about 7.5s after SIGINT before SIGTERM and SIGKILL,
             # so drain for at most 5s, then force-kill what is left.
-            for sid in $(sessions); do
-              pkill -TERM -s "$sid" 2>/dev/null || true
-            done
+            signal_pair TERM
             for _ in $(seq 10); do
-              live=0
-              for sid in $(sessions); do
-                if pgrep -s "$sid" >/dev/null 2>&1; then live=1; fi
-              done
-              [ "$live" -eq 0 ] && break
+              pair_alive || break
               sleep 0.5
             done
-            for sid in $(sessions); do
-              pkill -KILL -s "$sid" 2>/dev/null || true
-            done
+            signal_pair KILL
             wait || true
             exit 143
           }
@@ -1086,7 +1108,9 @@ jobs:
           if-no-files-found: ignore
 
       - name: Upload receipt-load failure evidence
-        if: ${{ failure() }}
+        # A shard can fail while its partner still runs; if the job is then
+        # cancelled, the pair never reports failure(), so upload on cancel too.
+        if: ${{ failure() || cancelled() }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: receipt-load-test-enterprise-go126-${{ matrix.shard }}-${{ matrix.partner }}
