@@ -625,26 +625,22 @@ func (s *sharedDecodes) clearArenasLocked() {
 	s.binarySeedCleanCnt = 0
 }
 
-// cardCleanEntry proves one card view clean for the current event. Typed and
-// untyped card passes read boundary bytes differently, so typed is part of
-// the key.
 type cardCleanEntry struct {
 	scanner  *Scanner
 	cardView string
 	inbound  bool
 	skipUser bool
-	typed    bool
 	assemB   int
 }
 
-func (s *sharedDecodes) recordCardClean(sc *Scanner, cardView string, inbound, skipURLUserinfo, typed bool, assemB int) {
+func (s *sharedDecodes) recordCardClean(sc *Scanner, cardView string, inbound, skipURLUserinfo bool, assemB int) {
 	if s == nil || sc == nil || cardView == "" {
 		return
 	}
 	s.mu.Lock()
 	for i := range s.cardCleanCount {
 		e := &s.cardClean[i]
-		if e.scanner == sc && e.inbound == inbound && e.skipUser == skipURLUserinfo && e.typed == typed && e.cardView == cardView {
+		if e.scanner == sc && e.inbound == inbound && e.skipUser == skipURLUserinfo && e.cardView == cardView {
 			if assemB > e.assemB {
 				e.assemB = assemB
 			}
@@ -657,7 +653,6 @@ func (s *sharedDecodes) recordCardClean(sc *Scanner, cardView string, inbound, s
 		cardView: cardView,
 		inbound:  inbound,
 		skipUser: skipURLUserinfo,
-		typed:    typed,
 		assemB:   assemB,
 	}
 	s.cardCleanNext = (s.cardCleanNext + 1) % len(s.cardClean)
@@ -667,14 +662,14 @@ func (s *sharedDecodes) recordCardClean(sc *Scanner, cardView string, inbound, s
 	s.mu.Unlock()
 }
 
-func (s *sharedDecodes) checkCardClean(sc *Scanner, cardView string, inbound, skipURLUserinfo, typed bool) (int, bool) {
+func (s *sharedDecodes) checkCardClean(sc *Scanner, cardView string, inbound, skipURLUserinfo bool) (int, bool) {
 	if s == nil || sc == nil || cardView == "" {
 		return 0, false
 	}
 	s.mu.Lock()
 	for i := range s.cardCleanCount {
 		e := &s.cardClean[i]
-		if e.scanner == sc && e.inbound == inbound && e.skipUser == skipURLUserinfo && e.typed == typed && e.cardView == cardView {
+		if e.scanner == sc && e.inbound == inbound && e.skipUser == skipURLUserinfo && e.cardView == cardView {
 			assemB := e.assemB
 			s.mu.Unlock()
 			return assemB, true

@@ -7,6 +7,7 @@ import (
 	"context"
 	"encoding/base64"
 	"fmt"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -49,9 +50,8 @@ func typedCardProse(words []string, n int) []string {
 	return out
 }
 
-// A rolling text and its fixed raw window share one typed card view. Once the
-// long scan proves that view clean, the fixed scan may skip its identical card
-// pass. Every result must equal a scan with no stream state at all.
+// The rolling and fixed windows share a typed card view but have distinct
+// text charges. Each scan must match a fresh scan.
 func TestTypedCardViewCleanReuseParity(t *testing.T) {
 	t.Parallel()
 	cfg := config.Defaults()
@@ -60,7 +60,7 @@ func TestTypedCardViewCleanReuseParity(t *testing.T) {
 	sc := MustNew(cfg)
 	t.Cleanup(func() { sc.Close() })
 
-	awsKey := "AK" + "IA" + "IOSFODNN7" + "EXAMPLE"
+	awsKey := strings.Join([]string{"AK", "IA", "IOSFODNN7", "EXAMPLE"}, "")
 	cardPieces := []string{"4111", "1111", "1111", "1111"}
 	english := strings.Fields("On Monday begin at the garden and continue to the museum because the paths are quieter then")
 	japanese := strings.Fields("朝日 川辺 山道 公園 青空 白雲 図書館 市場 駅 劇場")
@@ -72,16 +72,42 @@ func TestTypedCardViewCleanReuseParity(t *testing.T) {
 	cardJoined, cardCard := typedCardRollingViews(cardValues, cardNumbers)
 
 	fixedOf := func(joined string) string { return joined[len(joined)-4096:] }
+	for _, view := range []struct{ name, card string }{
+		{"fixed window decode charge", englishCard},
+		{"printable typed view", "quiet garden"},
+	} {
+		t.Run(view.name, func(t *testing.T) {
+			scan := func(warm bool) (TextDLPResult, int) {
+				ctx, nextEvent, release := WithStreamSharedDecodes(context.Background())
+				defer release()
+				nextEvent()
+				if warm {
+					if r := sc.ScanTextForDLPWithTypedCardView(ctx, englishJoined, view.card); !r.Clean {
+						t.Fatalf("priming scan: %+v", r)
+					}
+				}
+				allowance := &assembledAllowance{}
+				opts := textDLPOptions{emitWarns: true, scanSecretLeak: true, typedCardView: true}
+				r := sc.scanTextDLPViewsWithAllowance(ctx, fixedOf(englishJoined), view.card, opts, allowance)
+				return r, allowance.used
+			}
+			cold, coldUsed := scan(false)
+			warm, warmUsed := scan(true)
+			if !cold.Clean || coldUsed == 0 || coldUsed != warmUsed || !reflect.DeepEqual(cold, warm) {
+				t.Fatalf("cold charged %d: %+v, warm charged %d: %+v", coldUsed, cold, warmUsed, warm)
+			}
+		})
+	}
+
 	cases := []struct {
 		name          string
 		joined, card  string
 		fixed         string
-		wantReuse     bool
 		wantFixedFind bool
 	}{
-		{name: "clean english", joined: englishJoined, card: englishCard, fixed: fixedOf(englishJoined), wantReuse: true},
-		{name: "clean japanese", joined: japaneseJoined, card: japaneseCard, fixed: fixedOf(japaneseJoined), wantReuse: true},
-		{name: "secret only in fixed window", joined: englishJoined, card: englishCard, fixed: fixedOf(englishJoined) + " " + awsKey, wantReuse: true, wantFixedFind: true},
+		{name: "clean english", joined: englishJoined, card: englishCard, fixed: fixedOf(englishJoined)},
+		{name: "clean japanese", joined: japaneseJoined, card: japaneseCard, fixed: fixedOf(japaneseJoined)},
+		{name: "secret only in fixed window", joined: englishJoined, card: englishCard, fixed: fixedOf(englishJoined) + " " + awsKey, wantFixedFind: true},
 		{name: "card in typed view is never reused", joined: cardJoined, card: cardCard, fixed: fixedOf(cardJoined), wantFixedFind: true},
 	}
 	for _, tc := range cases {
@@ -99,11 +125,8 @@ func TestTypedCardViewCleanReuseParity(t *testing.T) {
 			if typedCardResultKey(gotJoined) != typedCardResultKey(wantJoined) {
 				t.Fatalf("long scan:\n got %s\nwant %s", typedCardResultKey(gotJoined), typedCardResultKey(wantJoined))
 			}
-			shared := contextDecodes(ctx, false)
-			_, typedHit := shared.checkCardClean(sc, tc.card, false, false, true)
-			_, untypedHit := shared.checkCardClean(sc, tc.card, false, false, false)
-			if typedHit != tc.wantReuse || untypedHit {
-				t.Fatalf("clean proof: typed=%v untyped=%v, want typed=%v untyped=false", typedHit, untypedHit, tc.wantReuse)
+			if _, ok := contextDecodes(ctx, false).checkCardClean(sc, tc.card, false, false); ok {
+				t.Fatal("typed scan recorded a card proof")
 			}
 
 			gotFixed := sc.ScanTextForDLPWithTypedCardView(ctx, tc.fixed, tc.card)
@@ -115,25 +138,17 @@ func TestTypedCardViewCleanReuseParity(t *testing.T) {
 				t.Fatalf("fixed scan findings %s, want findings=%v", typedCardResultKey(gotFixed), tc.wantFixedFind)
 			}
 
-			// The untyped scan of the same bytes must not borrow the typed proof.
+			// Check the same bytes as untyped input as well.
 			gotUntyped := sc.ScanTextForDLPWithCardView(ctx, tc.fixed, tc.card)
 			wantUntyped := sc.ScanTextForDLPWithCardView(context.Background(), tc.fixed, tc.card)
 			if typedCardResultKey(gotUntyped) != typedCardResultKey(wantUntyped) {
 				t.Fatalf("untyped scan:\n got %s\nwant %s", typedCardResultKey(gotUntyped), typedCardResultKey(wantUntyped))
 			}
-
-			// The proof belongs to one event.
-			nextEvent()
-			if _, ok := contextDecodes(ctx, false).checkCardClean(sc, tc.card, false, false, true); ok {
-				t.Fatal("card clean proof survived into the next event")
-			}
 		})
 	}
 }
 
-// A clean proof whose recorded inspection cost no longer fits the decode
-// allowance must not stand in for the card pass: the scan runs it and still
-// reports the card it would otherwise have skipped.
+// Even a matching untyped proof must not suppress the typed card pass.
 func TestTypedCardViewCleanReuseRespectsAllowance(t *testing.T) {
 	t.Parallel()
 	cfg := config.Defaults()
@@ -144,7 +159,7 @@ func TestTypedCardViewCleanReuseRespectsAllowance(t *testing.T) {
 
 	// Only the card pass finds this card: the value is an encoded string, so
 	// neither the non-card text pass nor the typed number runs can see it.
-	encodedCard := base64.StdEncoding.EncodeToString([]byte("4111" + "1111" + "1111" + "1111"))
+	encodedCard := base64.StdEncoding.EncodeToString([]byte(strings.Join([]string{"4111", "1111", "1111", "1111"}, "")))
 	values := append(typedCardProse(strings.Fields("quiet rivers and open fields"), 400), encodedCard)
 	joined, card := typedCardRollingViews(values, map[int]bool{7: true})
 	fixed := joined[len(joined)-2048:]
@@ -159,7 +174,7 @@ func TestTypedCardViewCleanReuseRespectsAllowance(t *testing.T) {
 	ctx, nextEvent, release := WithStreamSharedDecodes(context.Background())
 	defer release()
 	nextEvent()
-	contextDecodes(ctx, false).recordCardClean(sc, card, false, false, true, maxDecodeTotalBytes)
+	contextDecodes(ctx, false).recordCardClean(sc, card, false, false, maxDecodeTotalBytes)
 	got := sc.ScanTextForDLPWithTypedCardView(ctx, fixed, card)
 	if typedCardResultKey(got) != typedCardResultKey(want) {
 		t.Fatalf("over-allowance proof changed the scan:\n got %s\nwant %s", typedCardResultKey(got), typedCardResultKey(want))
@@ -168,8 +183,8 @@ func TestTypedCardViewCleanReuseRespectsAllowance(t *testing.T) {
 	// A proof for different bytes or for untyped scans proves nothing here.
 	nextEvent()
 	shared := contextDecodes(ctx, false)
-	shared.recordCardClean(sc, card+" ", false, false, true, 0)
-	shared.recordCardClean(sc, card, false, false, false, 0)
+	shared.recordCardClean(sc, card+" ", false, false, 0)
+	shared.recordCardClean(sc, card, false, false, 0)
 	got = sc.ScanTextForDLPWithTypedCardView(ctx, fixed, card)
 	if typedCardResultKey(got) != typedCardResultKey(want) {
 		t.Fatalf("unrelated proof changed the scan:\n got %s\nwant %s", typedCardResultKey(got), typedCardResultKey(want))

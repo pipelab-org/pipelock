@@ -533,14 +533,11 @@ type textDLPOptions struct {
 	fullDecode bool
 }
 
-// cardCleanReusable reports whether an exact card view proved clean earlier in
-// the same stream event may skip its card pass. Typed card views carry
-// extractor-produced boundary controls (and may contain non-ASCII prose): a
-// rolling text and its fixed raw window share one such view, and the second
-// card pass is the same deterministic scan. Untyped views keep the original
-// ASCII stream-safe restriction.
+// A clean proof stores the previous scan's total charge, including its text
+// pass. Replaying it for a different typed window would charge that text again.
+// Keep the existing untyped ASCII eligibility only.
 func cardCleanReusable(cardView string, typed bool) bool {
-	return typed || isASCIIStreamSafe(cardView)
+	return !typed && isASCIIStreamSafe(cardView)
 }
 
 // textDLPSinglePass lets the parity test run the two-pass scan on the same
@@ -863,6 +860,10 @@ func uninspectableEncodedContentMatch() TextDLPMatch {
 }
 
 func (s *Scanner) scanTextDLPViews(ctx context.Context, text, cardView string, opts textDLPOptions) TextDLPResult {
+	return s.scanTextDLPViewsWithAllowance(ctx, text, cardView, opts, &assembledAllowance{})
+}
+
+func (s *Scanner) scanTextDLPViewsWithAllowance(ctx context.Context, text, cardView string, opts textDLPOptions, allowance *assembledAllowance) TextDLPResult {
 	borrowed := contextDecodes(ctx, true)
 	if borrowed != nil {
 		defer borrowed.endScan()
@@ -877,7 +878,6 @@ func (s *Scanner) scanTextDLPViews(ctx context.Context, text, cardView string, o
 	}
 	terminalInbound := !opts.receiptCards && (!opts.scanSecretLeak || inboundDirection(ctx))
 	kindInsensitive := s.reassemblyPlan != nil && s.reassemblyPlan.kindInsensitive
-	allowance := &assembledAllowance{}
 	originalDecodes := textDecodingMemo(shared, terminalInbound, allowance, kindInsensitive)
 	originalDecodes.arenaAllowed = arenaHeld
 	defer originalDecodes.releaseTextDecodingMemo()
@@ -963,7 +963,7 @@ func (s *Scanner) scanTextDLPViews(ctx context.Context, text, cardView string, o
 		skippedCardPass := false
 		if shared != nil && text != cardView && !s.hasDLPKeywords() && !opts.receiptCards &&
 			opts.protocolSuffix == "" && len(s.canaryTokens) == 0 && cardCleanReusable(cardView, opts.typedCardView) {
-			if cardAssemB, ok := shared.checkCardClean(s, cardView, terminalInbound, opts.skipURLUserinfo, opts.typedCardView); ok {
+			if cardAssemB, ok := shared.checkCardClean(s, cardView, terminalInbound, opts.skipURLUserinfo); ok {
 				original = finishAssembled(original, originalDecodes)
 				terminalMemos = nil
 				if !original.Incomplete && !originalDecodes.incomplete && !originalDecodes.reassemblyIncomplete &&
@@ -1124,7 +1124,7 @@ func (s *Scanner) scanTextDLPViews(ctx context.Context, text, cardView string, o
 		}
 		if len(original.Matches) == 0 && len(original.InformationalMatches) == 0 &&
 			allMemosClean && cardCleanReusable(cardView, opts.typedCardView) {
-			shared.recordCardClean(s, cardView, terminalInbound, opts.skipURLUserinfo, opts.typedCardView, allowance.used)
+			shared.recordCardClean(s, cardView, terminalInbound, opts.skipURLUserinfo, allowance.used)
 		}
 		if text != cardView {
 			allCard := true
