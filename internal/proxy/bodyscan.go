@@ -1483,22 +1483,25 @@ func scanRequestBody(ctx context.Context, req BodyScanRequest) (_ []byte, final 
 			action = config.StrongestAction(action, requestBodyDLPAction(preRedactionDLP, req.Action, req.PatternActions))
 		}
 	}
-	injWG.Wait()
-	if injPanic != nil {
-		panic(injPanic)
-	}
-	// All parallel injection views have finished. Merge every completed
-	// finding once up front so no cancellation or view error can discard a
-	// finding that another view already produced.
-	if parallelInjection {
-		result.InjectionMatches = mergeJoinedInjectionMatches(
-			append(result.InjectionMatches, injOutcome.perFieldMatches...),
-			injOutcome.inOrderMatches,
-			injOutcome.sortedMatches,
-			injOutcome.fieldMatches,
-		)
+	joinParallelInjection := func() {
+		injWG.Wait()
+		if injPanic != nil {
+			panic(injPanic)
+		}
+		// All parallel injection views have finished. Merge every completed
+		// finding once up front so no cancellation or view error can discard a
+		// finding that another view already produced.
+		if parallelInjection {
+			result.InjectionMatches = mergeJoinedInjectionMatches(
+				append(result.InjectionMatches, injOutcome.perFieldMatches...),
+				injOutcome.inOrderMatches,
+				injOutcome.sortedMatches,
+				injOutcome.fieldMatches,
+			)
+		}
 	}
 	if err := ctx.Err(); err != nil {
+		joinParallelInjection()
 		return stopIncompleteBodyScan(result, err.Error())
 	}
 	dlpFinished = true
@@ -1528,6 +1531,10 @@ func scanRequestBody(ctx context.Context, req BodyScanRequest) (_ []byte, final 
 		action = config.StrongestAction(action, result.EntropyAction)
 	}
 	if parallelInjection {
+		joinParallelInjection()
+		if err := ctx.Err(); err != nil {
+			return stopIncompleteBodyScan(result, err.Error())
+		}
 		for _, stage := range []struct {
 			replay func()
 			err    string
