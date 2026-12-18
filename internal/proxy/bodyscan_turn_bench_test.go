@@ -11,6 +11,7 @@ import (
 	"testing"
 
 	"github.com/luckyPipewrench/pipelock/internal/config"
+	"github.com/luckyPipewrench/pipelock/internal/envelope"
 	"github.com/luckyPipewrench/pipelock/internal/scanner"
 )
 
@@ -86,7 +87,7 @@ func BenchmarkScanRequestBodyAgentTurn(b *testing.B) {
 				return encode(fmt.Sprintf("Turn %d finished.\n%s", turn, strings.Repeat(tc.content, 2048/len(tc.content)+1)[:2048]))
 			}
 			scan := func(body []byte) BodyScanResult {
-				_, result := scanRequestBody(b.Context(), BodyScanRequest{
+				_, result := scanRequestBody(requestFieldContext(b.Context(), "report-agent", "192.0.2.10", envelope.ActorAuthBound), BodyScanRequest{
 					Body: bytes.NewReader(body), ContentType: "application/json",
 					MaxBytes: len(body) + 1, Scanner: sc, Action: config.ActionBlock,
 				})

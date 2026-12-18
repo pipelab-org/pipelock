@@ -1940,7 +1940,7 @@ func (p *Proxy) handleForwardHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		applyBodyScanRedaction(&bodyReq, p.currentRedactionRuntimeFor(cfg))
 		bodyCheck := p.metrics.BeginEgressCheck()
-		buf, bodyResult := scanRequestBody(r.Context(), bodyReq)
+		buf, bodyResult := scanRequestBody(requestFieldContext(r.Context(), agent, clientIP, id.Auth), bodyReq)
 		bodyCheckStatus := egressBodyResult(bodyResult)
 		bodyCheck.Finish(bodyCheckStatus)
 		evidence.check(bodyCheckStatus)

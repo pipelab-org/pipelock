@@ -13,6 +13,7 @@ import (
 	"testing"
 
 	"github.com/luckyPipewrench/pipelock/internal/config"
+	"github.com/luckyPipewrench/pipelock/internal/envelope"
 	"github.com/luckyPipewrench/pipelock/internal/scanner"
 )
 
@@ -30,7 +31,7 @@ func fieldMemoBody(t *testing.T, fields ...string) []byte {
 }
 
 func fieldMemoScan(sc *scanner.Scanner, body []byte) BodyScanResult {
-	_, result := scanRequestBody(context.Background(), BodyScanRequest{
+	_, result := scanRequestBody(requestFieldContext(context.Background(), "report-agent", "192.0.2.10", envelope.ActorAuthBound), BodyScanRequest{
 		Body: bytes.NewReader(body), ContentType: "application/json",
 		MaxBytes: len(body) + 1, Scanner: sc, Action: config.ActionBlock,
 	})
@@ -89,7 +90,7 @@ func TestScanRequestBody_FieldReuseIsPerRequester(t *testing.T) {
 	body := fieldMemoBody(t, "Entry 1: report totals reconciled.", "Entry 2: status pending review.")
 	scan := func(agent, clientIP string) int {
 		ctx := scanner.WithDLPWarnContext(context.Background(), scanner.DLPWarnContext{Agent: agent, ClientIP: clientIP})
-		_, result := scanRequestBody(ctx, BodyScanRequest{
+		_, result := scanRequestBody(requestFieldContext(ctx, agent, clientIP, envelope.ActorAuthBound), BodyScanRequest{
 			Body: bytes.NewReader(body), ContentType: "application/json",
 			MaxBytes: len(body) + 1, Scanner: sc, Action: config.ActionBlock, AgentID: agent,
 		})
@@ -112,8 +113,8 @@ func TestScanRequestBody_FieldReuseIsPerRequester(t *testing.T) {
 		t.Fatalf("another client recorded %d fields, want its own %d", other-2*first, first)
 	}
 	// A client address must not be able to stand in for part of an agent name.
-	if other := scan("report-agent\x00192.0.2", ".10"); other != 4*first {
-		t.Fatalf("a requester spelled across the separator recorded %d fields, want its own %d", other-3*first, first)
+	if other := scan("report-agent\x00192.0.2", ".10"); other != 3*first {
+		t.Fatalf("a requester spelled across the separator recorded %d fields, want its own %d", other-3*first, 0)
 	}
 }
 
@@ -155,5 +156,32 @@ func TestScanRequestBody_SplitAcrossScannedAndNewField(t *testing.T) {
 				t.Fatalf("after the first piece was scanned alone = %+v, want %+v", got, want)
 			}
 		})
+	}
+}
+
+func TestScanRequestBody_UnboundCallerScansInFull(t *testing.T) {
+	sc := scanner.MustNew(testScannerConfig())
+	defer sc.Close()
+	body := fieldMemoBody(t, "Ordinary status report.")
+	for _, tc := range []struct {
+		agent, client string
+		auth          envelope.ActorAuth
+	}{
+		{"", "192.0.2.10", envelope.ActorAuthBound},
+		{"report-agent", "", envelope.ActorAuthBound},
+		{"report-agent", "192.0.2.10", ""},
+		{"report-agent", "192.0.2.10", envelope.ActorAuthSelfDeclared},
+		{"report-agent", "192.0.2.10", envelope.ActorAuthMatched},
+		{"report-agent", "192.0.2.10", envelope.ActorAuthConfigDefault},
+	} {
+		agent := tc.agent
+		ctx := scanner.WithDLPWarnContext(t.Context(), scanner.DLPWarnContext{Agent: agent, ClientIP: "192.0.2.10"})
+		_, result := scanRequestBody(requestFieldContext(ctx, agent, tc.client, tc.auth), BodyScanRequest{
+			Body: bytes.NewReader(body), ContentType: "application/json",
+			MaxBytes: len(body) + 1, Scanner: sc, Action: config.ActionBlock, AgentID: agent,
+		})
+		if !result.Clean || sc.CleanRequestFields() != 0 {
+			t.Errorf("unbound caller %q: clean=%v retained=%d", agent, result.Clean, sc.CleanRequestFields())
+		}
 	}
 }
