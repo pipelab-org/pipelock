@@ -67,7 +67,13 @@ class DurationTest(unittest.TestCase):
     def test_parallelism_matches_ci_race_shape(self):
         ci = (ROOT / ".github/workflows/ci.yaml").read_text(encoding="utf-8")
         self.assertEqual(RACE_PARALLELISM, 2)
-        self.assertEqual(ci.count("-parallel=2 -timeout=25m"), 4)
+        # Go 1.27 race jobs run go test inline; both Go 1.26 race variants run
+        # it through the shared per-shard script.
+        script = (ROOT / "scripts/ci_race_shard.sh").read_text(encoding="utf-8")
+        self.assertEqual(ci.count("-parallel=2 -timeout=25m"), 2)
+        self.assertEqual(script.count("-parallel=2 -timeout=25m"), 1)
+        self.assertEqual(ci.count("scripts/ci_race_shard.sh --variant oss"), 1)
+        self.assertEqual(ci.count("scripts/ci_race_shard.sh --variant enterprise"), 1)
 
     def test_parallel_leaves_and_retry_deduplication(self):
         events = [

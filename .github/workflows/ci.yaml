@@ -525,7 +525,10 @@ jobs:
           cancel_pair() {
             trap '' INT TERM
             for pid in $(jobs -pr); do
-              kill -TERM -- "-$pid" 2>/dev/null || kill -TERM "$pid" 2>/dev/null || true
+              # setsid made each shard a session leader; signal the whole
+              # session, which also reaches the failure classifier that
+              # timeout moved into its own process group.
+              pkill -TERM -s "$pid" 2>/dev/null || kill -TERM "$pid" 2>/dev/null || true
             done
             wait || true
             exit 143
@@ -534,6 +537,7 @@ jobs:
           for shard in "$SHARD" "$PARTNER"; do
             mkdir -p "$RUNNER_TEMP/race/$shard" "$RECEIPT_LOAD_EVIDENCE_DIR/$shard"
             RECEIPT_LOAD_EVIDENCE_DIR="$RECEIPT_LOAD_EVIDENCE_DIR/$shard" \
+              GITHUB_STEP_SUMMARY="$RUNNER_TEMP/race/$shard/summary.md" \
               setsid bash scripts/ci_race_shard.sh --variant oss --shard "$shard" \
               --json-out "$RUNNER_TEMP/race/$shard/go-test-oss.json" &
             pids+=("$!")
@@ -541,6 +545,13 @@ jobs:
           status=0
           for pid in "${pids[@]}"; do
             wait "$pid" || status=1
+          done
+          # Each shard wrote its own summary; publish them in pair order so the
+          # two shards' sections never interleave.
+          for shard in "$SHARD" "$PARTNER"; do
+            if [ -f "$RUNNER_TEMP/race/$shard/summary.md" ]; then
+              cat "$RUNNER_TEMP/race/$shard/summary.md" >> "$GITHUB_STEP_SUMMARY"
+            fi
           done
           exit "$status"
 
@@ -968,7 +979,10 @@ jobs:
           cancel_pair() {
             trap '' INT TERM
             for pid in $(jobs -pr); do
-              kill -TERM -- "-$pid" 2>/dev/null || kill -TERM "$pid" 2>/dev/null || true
+              # setsid made each shard a session leader; signal the whole
+              # session, which also reaches the failure classifier that
+              # timeout moved into its own process group.
+              pkill -TERM -s "$pid" 2>/dev/null || kill -TERM "$pid" 2>/dev/null || true
             done
             wait || true
             exit 143
@@ -977,6 +991,7 @@ jobs:
           for shard in "$SHARD" "$PARTNER"; do
             mkdir -p "$RUNNER_TEMP/race/$shard" "$RECEIPT_LOAD_EVIDENCE_DIR/$shard"
             RECEIPT_LOAD_EVIDENCE_DIR="$RECEIPT_LOAD_EVIDENCE_DIR/$shard" \
+              GITHUB_STEP_SUMMARY="$RUNNER_TEMP/race/$shard/summary.md" \
               setsid bash scripts/ci_race_shard.sh --variant enterprise --shard "$shard" \
               --json-out "$RUNNER_TEMP/race/$shard/go-test-enterprise.json" &
             pids+=("$!")
@@ -984,6 +999,13 @@ jobs:
           status=0
           for pid in "${pids[@]}"; do
             wait "$pid" || status=1
+          done
+          # Each shard wrote its own summary; publish them in pair order so the
+          # two shards' sections never interleave.
+          for shard in "$SHARD" "$PARTNER"; do
+            if [ -f "$RUNNER_TEMP/race/$shard/summary.md" ]; then
+              cat "$RUNNER_TEMP/race/$shard/summary.md" >> "$GITHUB_STEP_SUMMARY"
+            fi
           done
           exit "$status"
 
