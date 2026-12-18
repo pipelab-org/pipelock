@@ -49,6 +49,9 @@ func (s *Scanner) ReportInjectionWarnings(ctx context.Context, names []string) {
 		return
 	}
 	if hook := s.injectionWarnHook.Load(); hook != nil {
+		if bufferInjectionWarning(ctx, *hook, names) {
+			return
+		}
 		(*hook)(ctx, names)
 	}
 }
