@@ -60,7 +60,7 @@ func newStreamDelivery(t *testing.T, body io.Reader, budgetRemaining int64) (*fo
 	cfg := config.Defaults()
 	cfg.Internal = nil
 	p := newTestProxyWithConfig(t, cfg)
-	r := httptest.NewRequest(http.MethodGet, "http://api.vendor.example/file", nil)
+	r := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "http://api.vendor.example/file", nil)
 	w := httptest.NewRecorder()
 	resp := &http.Response{
 		StatusCode: http.StatusPartialContent,
