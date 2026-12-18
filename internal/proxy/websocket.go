@@ -378,13 +378,14 @@ func (p *Proxy) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 	r = r.WithContext(context.WithValue(r.Context(), ctxKeyAgentAuth, string(id.Auth)))
 	var v3AdmissionID string
 	var upstreamAdmitted bool
-	emitWebSocketReceipt := func(opts receipt.EmitOpts) {
+	emitWebSocketReceipt := func(opts receipt.EmitOpts) string {
 		if p.v3ReceiptsEnabled() && opts.Verdict == config.ActionBlock {
 			if upstreamAdmitted {
 				opts.ActionID = ""
 			}
-			blockreason.SetRecordedReceipt(w.Header(), p.refuseEffect(r.Context(), cfg, opts, boundaryUpstreamSend))
-			return
+			id := p.refuseEffect(r.Context(), cfg, opts, boundaryUpstreamSend)
+			blockreason.SetRecordedReceipt(w.Header(), id)
+			return id
 		}
 		opts = withReceiptShard(opts, selectedReceiptShard)
 		if opts.Layer == nativeStreamCloseLayer {
@@ -393,7 +394,9 @@ func (p *Proxy) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 		opts = withReceiptConfig(opts, cfg)
 		if e := p.receiptEmitterPtr.Load(); e != nil && p.emitReceiptWithEmitter(opts, e) == nil {
 			blockreason.SetRecordedReceipt(w.Header(), opts.ActionID)
+			return opts.ActionID
 		}
+		return ""
 	}
 	if err := p.verifyInboundEnvelope(r, cfg); err != nil {
 		p.logger.LogError(audit.NewMethodLogContext(r.Method), fmt.Errorf("inbound envelope verify rejected WebSocket: %w", err))
@@ -570,9 +573,8 @@ func (p *Proxy) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 		}
 		if urlBlocked {
 			evidence.urlResult(result, true)
-			log.LogBlockedDetail(actx, result.Scanner, result.Reason, auditDetailFromResult(result))
 			p.metrics.RecordWSBlocked()
-			emitWebSocketReceipt(receipt.EmitOpts{
+			recordedID := emitWebSocketReceipt(receipt.EmitOpts{
 				ActionID:  receipt.NewActionID(),
 				Verdict:   config.ActionBlock,
 				Layer:     result.Scanner,
@@ -583,6 +585,7 @@ func (p *Proxy) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 				RequestID: requestID,
 				Agent:     agent,
 			})
+			log.LogBlockedDetail(actx.WithDecisionEvidence(recordedID, cfg.CanonicalPolicyHash()), result.Scanner, result.Reason, auditDetailFromResult(result))
 			if cfg.ExplainBlocksEnabled() && result.Hint != "" {
 				w.Header().Set("X-Pipelock-Hint", result.Hint)
 			}
@@ -600,9 +603,8 @@ func (p *Proxy) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 			evidence.urlResult(result, true)
 			sessionKey := sessionKeyFor(cfg, agent, clientIP, id.Auth)
 			recordAdaptiveUpgrade(log, p.metrics, adaptiveUpgrade{SessionKey: sessionKey, Level: session.EscalationLabel(sr.Level), FromAction: baseAction, ToAction: effectiveAction, Scanner: result.Scanner, ClientIP: clientIP, RequestID: requestID})
-			log.LogBlockedDetail(actx, result.Scanner, result.Reason+" (escalated)", auditDetailFromResult(result))
 			p.metrics.RecordWSBlocked()
-			emitWebSocketReceipt(receipt.EmitOpts{
+			recordedID := emitWebSocketReceipt(receipt.EmitOpts{
 				ActionID:  receipt.NewActionID(),
 				Verdict:   config.ActionBlock,
 				Layer:     result.Scanner,
@@ -613,6 +615,7 @@ func (p *Proxy) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 				RequestID: requestID,
 				Agent:     agent,
 			})
+			log.LogBlockedDetail(actx.WithDecisionEvidence(recordedID, cfg.CanonicalPolicyHash()), result.Scanner, result.Reason+" (escalated)", auditDetailFromResult(result))
 			writeBlockedError(w, blockInfoForResult(result).WithRequestID(requestID),
 				adaptiveBlockDetail(adaptiveAudit{log, clientIP, requestID}, sr.recorder, cfg, adaptiveScopeForHost(parsed.Hostname()), result.Scanner), status)
 			return

@@ -34,7 +34,7 @@ func TestFormatCEFEvent(t *testing.T) {
 	}
 
 	got := FormatCEFEvent(event, "1.2.3")
-	want := "CEF:0|Pipelock|Pipelock|1.2.3|body_dlp|body_dlp: secret detected|6|act=block cat=body_dlp cs1=dlp cs2=api-key externalId=req-123 msg=secret detected pipelockEvent=body_dlp pipelockInstance=test-instance pipelockSeverity=warn request=https://api.vendor.example/v1/chat requestMethod=POST rt=2026-07-05T12:34:56.000000789Z src=203.0.113.10 suser=agent-a"
+	want := "CEF:0|Pipelock|Pipelock|1.2.3|body_dlp|body_dlp: secret detected|6|act=block cat=body_dlp cs1=dlp cs2=api-key dvchost=test-instance externalId=req-123 msg=secret detected pipelockEvent=body_dlp pipelockInstance=test-instance pipelockSeverity=warn request=https://api.vendor.example/v1/chat requestMethod=POST rt=2026-07-05T12:34:56.000000789Z src=203.0.113.10 suser=agent-a"
 	if got != want {
 		t.Fatalf("FormatCEFEvent() =\n%s\nwant\n%s", got, want)
 	}
@@ -313,7 +313,7 @@ func TestFormatCEFEventSampleProof(t *testing.T) {
 	}
 
 	got := FormatCEFEvent(event, "dev")
-	want := "CEF:0|Pipelock|Pipelock|dev|body_dlp|body_dlp: secret detected|6|act=block cat=body_dlp cs1=dlp externalId=req-123 msg=secret detected pipelockEvent=body_dlp pipelockInstance=fedora-demo pipelockSeverity=warn request=https://api.vendor.example/v1/chat requestMethod=POST rt=2026-07-05T12:34:56Z src=203.0.113.10 suser=agent-a"
+	want := "CEF:0|Pipelock|Pipelock|dev|body_dlp|body_dlp: secret detected|6|act=block cat=body_dlp cs1=dlp dvchost=fedora-demo externalId=req-123 msg=secret detected pipelockEvent=body_dlp pipelockInstance=fedora-demo pipelockSeverity=warn request=https://api.vendor.example/v1/chat requestMethod=POST rt=2026-07-05T12:34:56Z src=203.0.113.10 suser=agent-a"
 	if got != want {
 		t.Fatalf("FormatCEFEvent() =\n%s\nwant\n%s", got, want)
 	}

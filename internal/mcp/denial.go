@@ -12,13 +12,16 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/config"
 	"github.com/luckyPipewrench/pipelock/internal/mcp/transport"
 	"github.com/luckyPipewrench/pipelock/internal/receipt"
+	"github.com/luckyPipewrench/pipelock/internal/receiptcontent"
 )
 
 type mcpDenialAudit struct {
-	kind    mcpDenialKind
-	pattern string
-	context *audit.LogContext
-	detail  audit.BlockDetail
+	recordedID string
+	policyHash string
+	kind       mcpDenialKind
+	pattern    string
+	context    *audit.LogContext
+	detail     audit.BlockDetail
 }
 
 type mcpDenialScope struct {
@@ -60,9 +63,13 @@ func newMCPDenial(opts MCPProxyOpts, descriptor mcpDenialAudit, direction string
 		method = "CEE"
 	}
 	create := func() *mcpTerminalDecision {
+		requestID := opts.requestID
+		if requestID == "" {
+			requestID = receiptcontent.NewRequestID()
+		}
 		terminal := &mcpTerminalDecision{
 			audit: descriptor, logger: opts.AuditLogger,
-			scope: mcpDenialScope{transport: firstNonEmpty(opts.Transport, transportMCPStdio), direction: direction, method: method, requestID: opts.requestID},
+			scope: mcpDenialScope{transport: firstNonEmpty(opts.Transport, transportMCPStdio), direction: direction, method: method, requestID: requestID},
 		}
 		if !descriptor.keepsOwnRefusal() {
 			terminal.projectReply = func(reply []byte) []byte { return adaptiveDeniedReply(opts, reply) }
@@ -97,6 +104,7 @@ func finishMCPDenial(d *mcpDenial, adapter mcpDenialAdapter) error {
 			ctx = *terminal.audit.context
 		}
 		ctx = ctx.WithMCPRoute(terminal.scope.transport, terminal.scope.direction).WithRequestID(terminal.scope.requestID)
+		ctx = ctx.WithDecisionEvidence(terminal.audit.recordedID, terminal.audit.policyHash)
 		detail := terminal.audit.detail
 		detail.Class = spec.class
 		terminal.logger.LogMCPBlocked(ctx, spec.label, reason, detail)

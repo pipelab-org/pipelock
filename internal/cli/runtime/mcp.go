@@ -1504,7 +1504,7 @@ Key-free evidence capture:
 					receiptEmitter = receiptGroup.Shards.ProcessEmitter()
 					v2ReceiptEmitter = receiptGroup.V2[opening.ProcessShardIndex]
 					cmd.PrintErrf("  Receipts: %d signed chains enabled\n", opening.ShardCount)
-				} else {
+				} else if !rec.IsNop() {
 					receiptEmitter = receipt.NewEmitter(template)
 
 					// Loud, one-time startup signal when the chain could not be

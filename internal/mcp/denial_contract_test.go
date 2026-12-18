@@ -4,6 +4,7 @@
 package mcp
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"go/ast"
@@ -307,28 +308,25 @@ func denialSourceViolations(file *ast.File, info *types.Info, fset *token.FileSe
 }
 
 type denialSourcePackage struct {
-	files   []*ast.File
-	info    *types.Info
-	fset    *token.FileSet
-	imports types.Importer
+	files []*ast.File
+	info  *types.Info
+	fset  *token.FileSet
 }
 
 // Use Go's own export files with the standard-library type checker. This keeps
 // the guard independent of third-party analyzer dependencies.
-func loadDenialSource(t *testing.T, tags string, platform ...string) denialSourcePackage {
+func loadDenialSource(t *testing.T, tags, platform string) denialSourcePackage {
 	t.Helper()
-	if testing.Short() && len(platform) != 0 {
+	if testing.Short() {
 		t.Skip("cross-platform source contract skipped in short mode")
 	}
-	command := exec.CommandContext(t.Context(), "go", "list", "-export", "-deps", "-json", "-tags=", ".")
+	command := exec.CommandContext(t.Context(), "go", "list", "-export", "-deps", "-json=ImportPath,Export,Dir,GoFiles", "-tags=", ".")
 	if tags == "enterprise" {
-		command = exec.CommandContext(t.Context(), "go", "list", "-export", "-deps", "-json", "-tags=enterprise", ".")
+		command = exec.CommandContext(t.Context(), "go", "list", "-export", "-deps", "-json=ImportPath,Export,Dir,GoFiles", "-tags=enterprise", ".")
 	} else if tags != "" {
 		t.Fatalf("unsupported source contract build tags %q", tags)
 	}
-	if len(platform) != 0 {
-		command.Env = append(os.Environ(), "GOOS="+platform[0], "GOARCH=amd64", "CGO_ENABLED=0")
-	}
+	command.Env = append(os.Environ(), "GOOS="+platform, "GOARCH=amd64", "CGO_ENABLED=0")
 	output, err := command.Output()
 	if err != nil {
 		t.Fatalf("go list export data: %v", err)
@@ -339,7 +337,7 @@ func loadDenialSource(t *testing.T, tags string, platform ...string) denialSourc
 		GoFiles    []string
 		ImportPath string
 	}
-	decoder := json.NewDecoder(strings.NewReader(string(output)))
+	decoder := json.NewDecoder(bytes.NewReader(output))
 	for decoder.More() {
 		var pkg struct {
 			Dir        string
@@ -373,7 +371,7 @@ func loadDenialSource(t *testing.T, tags string, platform ...string) denialSourc
 	if _, err := checker.Check(source.ImportPath, fset, files, info); err != nil {
 		t.Fatal(err)
 	}
-	return denialSourcePackage{files: files, info: info, fset: fset, imports: imports}
+	return denialSourcePackage{files: files, info: info, fset: fset}
 }
 
 func TestMCPDenialSourceContract(t *testing.T) {
@@ -391,14 +389,35 @@ func TestMCPDenialSourceContract(t *testing.T) {
 	}
 }
 
+// Snippets import only their real dependencies. Loading and type-checking
+// the MCP tree is the job of the platform matrix above, not each fixture.
+func denialSnippetImporter(t *testing.T) types.Importer {
+	t.Helper()
+	return importer.ForCompiler(token.NewFileSet(), "gc", func(path string) (io.ReadCloser, error) {
+		const format = "-f={{.Export}}"
+		var cmd *exec.Cmd
+		switch path {
+		case "github.com/luckyPipewrench/pipelock/internal/audit":
+			cmd = exec.CommandContext(t.Context(), "go", "list", "-export", "-tags=", format, "../audit")
+		case "github.com/luckyPipewrench/pipelock/internal/mcp/transport":
+			cmd = exec.CommandContext(t.Context(), "go", "list", "-export", "-tags=", format, "./transport")
+		case "net/http":
+			cmd = exec.CommandContext(t.Context(), "go", "list", "-export", "-tags=", format, "net/http")
+		default:
+			return nil, fmt.Errorf("unexpected snippet import %q", path)
+		}
+		output, err := cmd.Output()
+		if err != nil {
+			return nil, fmt.Errorf("go list export for %s: %w", path, err)
+		}
+		return os.Open(strings.TrimSpace(string(output)))
+	})
+}
+
 // Parse/type-check malicious snippets against the real audit package export.
 // Aliasing both the import and receiver type must not evade the source guard.
 func TestMCPDenialSourceContractRejectsAliasedLogger(t *testing.T) {
-	pkg := loadDenialSource(t, "")
-	auditPackage, err := pkg.imports.Import("github.com/luckyPipewrench/pipelock/internal/audit")
-	if err != nil {
-		t.Fatal(err)
-	}
+	imports := denialSnippetImporter(t)
 	for _, source := range []string{
 		`package mcp; import a "github.com/luckyPipewrench/pipelock/internal/audit"; func bypass(l *a.Logger, c a.LogContext) { l.LogBlocked(c,"mcp_input_dlp","test") }`,
 		`package mcp; import a "github.com/luckyPipewrench/pipelock/internal/audit"; func bypass(l *a.Logger, c a.LogContext) { f:=l.LogBlocked; f(c,"mcp_input_dlp","test") }`,
@@ -410,7 +429,7 @@ func TestMCPDenialSourceContractRejectsAliasedLogger(t *testing.T) {
 			t.Fatal(err)
 		}
 		info := &types.Info{Types: map[ast.Expr]types.TypeAndValue{}, Uses: map[*ast.Ident]types.Object{}, Defs: map[*ast.Ident]types.Object{}, Selections: map[*ast.SelectorExpr]*types.Selection{}}
-		checker := types.Config{Importer: denialTestImporter{pkg: auditPackage}}
+		checker := types.Config{Importer: imports}
 		if _, err := checker.Check("github.com/luckyPipewrench/pipelock/internal/mcp", fset, []*ast.File{file}, info); err != nil {
 			t.Fatal(err)
 		}
@@ -420,12 +439,8 @@ func TestMCPDenialSourceContractRejectsAliasedLogger(t *testing.T) {
 	}
 }
 
-type denialTestImporter struct{ pkg *types.Package }
-
-func (i denialTestImporter) Import(string) (*types.Package, error) { return i.pkg, nil }
-
 func TestMCPDenialSourceContractRejectsDirectWire(t *testing.T) {
-	pkg := loadDenialSource(t, "")
+	imports := denialSnippetImporter(t)
 	for _, source := range []string{
 		`package mcp; import renamed "github.com/luckyPipewrench/pipelock/internal/mcp/transport"; func bypass(w renamed.MessageWriter) error { return w.WriteMessage([]byte("denied")) }`,
 		`package mcp; import renamed "github.com/luckyPipewrench/pipelock/internal/mcp/transport"; type alias=renamed.MessageWriter; func bypass(w alias) error { return w.WriteMessage([]byte("denied")) }`,
@@ -437,7 +452,7 @@ func TestMCPDenialSourceContractRejectsDirectWire(t *testing.T) {
 			t.Fatal(err)
 		}
 		info := &types.Info{Types: map[ast.Expr]types.TypeAndValue{}, Uses: map[*ast.Ident]types.Object{}, Defs: map[*ast.Ident]types.Object{}, Selections: map[*ast.SelectorExpr]*types.Selection{}}
-		checker := types.Config{Importer: pkg.imports}
+		checker := types.Config{Importer: imports}
 		if _, err := checker.Check("github.com/luckyPipewrench/pipelock/internal/mcp", fset, []*ast.File{file}, info); err != nil {
 			t.Fatal(err)
 		}
@@ -450,7 +465,7 @@ func TestMCPDenialSourceContractRejectsDirectWire(t *testing.T) {
 // Each remaining source rule needs its own bypass fixture. Without one, the
 // rule could be disabled while the clean production tree still passes.
 func TestMCPDenialSourceContractRejectsHandoffAndListenerBypass(t *testing.T) {
-	pkg := loadDenialSource(t, "")
+	imports := denialSnippetImporter(t)
 	for name, source := range map[string]string{
 		"blocked request handoff":   `package mcp; type BlockedRequest struct{ ID int }; func bypass(out chan<- BlockedRequest) { out <- BlockedRequest{} }`,
 		"terminal identity":         `package mcp; type mcpTerminalDecision struct{}; func bypass() *mcpTerminalDecision { return &mcpTerminalDecision{} }`,
@@ -473,7 +488,7 @@ func TestMCPDenialSourceContractRejectsHandoffAndListenerBypass(t *testing.T) {
 				t.Fatal(err)
 			}
 			info := &types.Info{Types: map[ast.Expr]types.TypeAndValue{}, Uses: map[*ast.Ident]types.Object{}, Defs: map[*ast.Ident]types.Object{}, Selections: map[*ast.SelectorExpr]*types.Selection{}}
-			checker := types.Config{Importer: pkg.imports}
+			checker := types.Config{Importer: imports}
 			if _, err := checker.Check("github.com/luckyPipewrench/pipelock/internal/mcp", fset, []*ast.File{file}, info); err != nil {
 				t.Fatal(err)
 			}

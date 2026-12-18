@@ -409,6 +409,8 @@ func (l *Logger) LogBlockedDetail(ctx LogContext, scanner, reason string, detail
 		optStr("client_ip", ctx.clientIP).
 		optStr("request_id", ctx.requestID).
 		correlationField(ctx.correlation).
+		optStr("action_id", ctx.actionID).
+		optStr("policy_hash", ctx.policyHash).
 		str("scanner", scanner).
 		str("reason", reason).
 		optStr("header", detail.Header).
