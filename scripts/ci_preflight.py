@@ -571,6 +571,23 @@ def _unguarded_indirect_race_script_tests(repo: Path) -> set[str]:
     return unguarded
 
 
+def _discover_script_test_paths(repo: Path) -> list[str]:
+    """Discover script unittest files matching scripts/run_script_tests.py package boundaries."""
+    scripts_dir = repo / "scripts"
+    if not scripts_dir.is_dir():
+        return []
+    found: list[str] = []
+    for root, dirs, files in os.walk(scripts_dir):
+        dirs[:] = sorted(d for d in dirs if (Path(root) / d / "__init__.py").is_file())
+        for name in sorted(files):
+            if not (fnmatch.fnmatch(name, "*test*.py") and re.match(r"^[a-zA-Z_]\w*\.py$", name)):
+                continue
+            if not (name.startswith("test_") or name.endswith("_test.py")):
+                continue
+            found.append((Path(root) / name).relative_to(repo).as_posix())
+    return sorted(found)
+
+
 def build_plan(
     repo: Path,
     merge_base: str,
@@ -703,13 +720,7 @@ def build_plan(
             scripts_path = str(repo / "scripts")
             py_path = os.pathsep.join(filter(None, [scripts_path, os.environ.get("PYTHONPATH", "")]))
             script_env["PYTHONPATH"] = py_path
-            safe_tests = sorted(
-                p.relative_to(repo).as_posix()
-                for p in (repo / "scripts").rglob("*test*.py")
-                if p.is_file()
-                and (p.name.startswith("test_") or p.name.endswith("_test.py"))
-                and p.relative_to(repo).as_posix() not in unguarded_race_scripts
-            )
+            safe_tests = [p for p in _discover_script_test_paths(repo) if p not in unguarded_race_scripts]
             if safe_tests:
                 steps.append(("script unit tests", [sys.executable, "-m", "unittest", *safe_tests], script_env))
             notes.append(
@@ -718,7 +729,7 @@ def build_plan(
             )
         elif (repo / "scripts/run_script_tests.py").is_file():
             steps.append(("script unit tests", [sys.executable, "scripts/run_script_tests.py"], script_env))
-        elif (repo / "scripts").is_dir() and any((repo / "scripts").rglob("*test*.py")):
+        elif _discover_script_test_paths(repo):
             scripts_path = str(repo / "scripts")
             py_path = os.pathsep.join(filter(None, [scripts_path, os.environ.get("PYTHONPATH", "")]))
             script_env["PYTHONPATH"] = py_path

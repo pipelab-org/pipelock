@@ -1078,47 +1078,54 @@ test "${{ needs.test-replay-go127.result }}" = "success"
                 scripts = Path(tmp) / "scripts"
                 scripts.mkdir()
                 trace_file = Path(tmp) / "signal-trace.log"
+                hold_fifo = Path(tmp) / "hold.fifo"
+                os.mkfifo(hold_fifo)
                 (scripts / "ci_race_shard.sh").write_text(
                     'while [ "$#" -gt 0 ]; do [ "$1" = --session-file ] && echo "$$" > "$2"; shift; done\n'
                     'trap \'echo stopped; exit 143\' TERM\n'
                     'echo ready\n'
-                    'sleep 4 &\n'
+                    'cat "$HOLD_FIFO" &\n'
                     'wait $!\n'
                 )
                 wrapper = (
-                    f'pkill() {{ printf "pkill %s\\n" "$*" >> "{trace_file}"; command pkill "$@"; }}\n'
-                    f'kill() {{ printf "kill %s\\n" "$*" >> "{trace_file}"; builtin kill "$@"; }}\n'
+                    'pkill() { printf "pkill %s\\n" "$*" >> "$SIGNAL_TRACE_FILE"; command pkill "$@"; }\n'
+                    'kill() { printf "kill %s\\n" "$*" >> "$SIGNAL_TRACE_FILE"; builtin kill "$@"; }\n'
                 ) + step["run"]
                 env = dict(os.environ, SHARD="a", PARTNER="b", RUNNER_TEMP=tmp,
-                           RECEIPT_LOAD_EVIDENCE_DIR=tmp, GITHUB_STEP_SUMMARY=str(Path(tmp) / "step-summary.md"))
-                with subprocess.Popen(
-                    ["bash", "-e", "-c", wrapper], cwd=tmp, env=env,
-                    stdout=subprocess.PIPE, bufsize=0,
-                ) as proc:
-                    try:
-                        for _ in range(2):
-                            self.assertTrue(select.select([proc.stdout], [], [], 3)[0])
-                            self.assertEqual(proc.stdout.readline(), b"ready\n")
-                        proc.terminate()
-                        output, _ = proc.communicate(timeout=10)
-                        self.assertNotEqual(proc.returncode, 0)
-                        self.assertEqual(output.splitlines(), [b"stopped", b"stopped"])
-                        sids = [
-                            (Path(tmp) / "race" / shard / "session").read_text().strip()
-                            for shard in ("a", "b")
-                        ]
-                        trace = trace_file.read_text().splitlines()
-                        for sid in sids:
-                            self.assertEqual(trace.count(f"pkill -TERM -s {sid}"), 1, trace)
-                            self.assertNotIn(f"kill -TERM {sid}", trace)
-                    finally:
-                        if proc.poll() is None:
-                            proc.kill()
-                        for record in Path(tmp).glob("race/*/session"):
-                            try:
-                                os.killpg(int(record.read_text()), signal.SIGKILL)
-                            except (ProcessLookupError, ValueError):
-                                pass
+                           RECEIPT_LOAD_EVIDENCE_DIR=tmp, GITHUB_STEP_SUMMARY=str(Path(tmp) / "step-summary.md"),
+                           SIGNAL_TRACE_FILE=str(trace_file), HOLD_FIFO=str(hold_fifo))
+                hold_fd = os.open(hold_fifo, os.O_RDWR)
+                try:
+                    with subprocess.Popen(
+                        ["bash", "-e", "-c", wrapper], cwd=tmp, env=env,
+                        stdout=subprocess.PIPE, bufsize=0,
+                    ) as proc:
+                        try:
+                            for _ in range(2):
+                                self.assertTrue(select.select([proc.stdout], [], [], 3)[0])
+                                self.assertEqual(proc.stdout.readline(), b"ready\n")
+                            proc.terminate()
+                            output, _ = proc.communicate(timeout=10)
+                            self.assertNotEqual(proc.returncode, 0)
+                            self.assertEqual(output.splitlines(), [b"stopped", b"stopped"])
+                            sids = [
+                                (Path(tmp) / "race" / shard / "session").read_text().strip()
+                                for shard in ("a", "b")
+                            ]
+                            trace = trace_file.read_text().splitlines()
+                            for sid in sids:
+                                self.assertEqual(trace.count(f"pkill -TERM -s {sid}"), 1, trace)
+                                self.assertNotIn(f"kill -TERM {sid}", trace)
+                        finally:
+                            if proc.poll() is None:
+                                proc.kill()
+                            for record in Path(tmp).glob("race/*/session"):
+                                try:
+                                    os.killpg(int(record.read_text()), signal.SIGKILL)
+                                except (ProcessLookupError, ValueError):
+                                    pass
+                finally:
+                    os.close(hold_fd)
 
     @unittest.skipUnless(all(shutil.which(tool) for tool in ("setsid", "pkill", "pgrep")),
                          "pair cancellation needs util-linux setsid and procps pkill/pgrep (GitHub's Ubuntu runners have them)")

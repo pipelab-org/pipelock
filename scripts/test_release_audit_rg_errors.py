@@ -32,10 +32,11 @@ class ReleaseAuditRipgrepErrorTest(unittest.TestCase):
                 encoding="utf-8",
             )
             fake_rg.chmod(fake_rg.stat().st_mode | stat.S_IXUSR)
+            bash_path = Path(shutil.which("bash") or "/bin/bash").resolve()
             result = subprocess.run(
-                [str(Path(shutil.which("bash") or "/bin/bash").resolve()), str(RELEASE_AUDIT)],
+                [str(bash_path), str(RELEASE_AUDIT)],
                 cwd=ROOT,
-                env=os.environ | {"PATH": f"{temp_dir}:/usr/bin:/bin"},
+                env=os.environ | {"PATH": os.pathsep.join([temp_dir, str(bash_path.parent), "/usr/bin", "/bin"])},
                 check=False,
                 capture_output=True,
                 text=True,

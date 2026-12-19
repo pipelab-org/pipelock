@@ -1519,20 +1519,39 @@ class PreflightPlanTest(unittest.TestCase):
         self.assertEqual(targeted_env.get(ci_preflight.SKIP_RACE_SCRIPT_TESTS_ENV), "1")
 
         # Older snapshots whose test_ci_changed_tests.py predates PIPELOCK_SKIP_SCRIPT_RACE_TESTS
-        # skip the unguarded indirect race test modules under --policy-only / --skip-race, while
-        # still running other script tests and leaving the default path unchanged.
+        # skip the unguarded indirect race test modules under --policy-only / --skip-race,
+        # respect run_script_tests.py's package boundaries (excluding non-package subtrees
+        # such as scripts/e2e/browser_repro), and leave the default path unchanged.
         (self.repo / "scripts" / "test_ci_changed_tests.py").write_text("import unittest\n", encoding="utf-8")
         (self.repo / "scripts" / "test_safe_script.py").write_text(
             "import unittest\nclass T(unittest.TestCase):\n    def test_ok(self): self.assertTrue(True)\n",
             encoding="utf-8",
         )
+        non_pkg = self.repo / "scripts" / "e2e" / "browser_repro"
+        non_pkg.mkdir(parents=True, exist_ok=True)
+        (non_pkg / "managed.py").write_text("VALUE = 1\n", encoding="utf-8")
+        (non_pkg / "test_artifacts.py").write_text(
+            "import unittest\nimport managed\nclass B(unittest.TestCase):\n    def test_b(self): self.assertEqual(managed.VALUE, 1)\n",
+            encoding="utf-8",
+        )
+        pkg_dir = self.repo / "scripts" / "pkg"
+        pkg_dir.mkdir(parents=True, exist_ok=True)
+        (pkg_dir / "__init__.py").write_text("", encoding="utf-8")
+        (pkg_dir / "test_pkg.py").write_text(
+            "import unittest\nclass P(unittest.TestCase):\n    def test_p(self): self.assertTrue(True)\n",
+            encoding="utf-8",
+        )
         old_policy_steps, old_policy_notes = ci_preflight.build_plan(
             self.repo, self.base, [".github/workflows/ci.yaml"], policy_only=True,
         )
-        old_cmd = next(cmd for label, cmd, _ in old_policy_steps if label == "script unit tests")
+        old_cmd, old_env = next((cmd, env) for label, cmd, env in old_policy_steps if label == "script unit tests")
         self.assertIn("scripts/test_safe_script.py", old_cmd)
+        self.assertIn("scripts/pkg/test_pkg.py", old_cmd)
+        self.assertNotIn("scripts/e2e/browser_repro/test_artifacts.py", old_cmd)
         self.assertNotIn("scripts/test_ci_changed_tests.py", old_cmd)
         self.assertTrue(any("scripts/test_ci_changed_tests.py" in n for n in old_policy_notes), old_policy_notes)
+        old_run = subprocess.run(old_cmd, cwd=self.repo, capture_output=True, text=True, env=self._clean_env(**old_env))
+        self.assertEqual(old_run.returncode, 0, old_run.stdout + old_run.stderr)
         old_default_steps, _ = ci_preflight.build_plan(self.repo, self.base, [".github/workflows/ci.yaml"])
         old_default_cmd = next(cmd for label, cmd, _ in old_default_steps if label == "script unit tests")
         self.assertEqual(old_default_cmd, [sys.executable, "scripts/run_script_tests.py"])
