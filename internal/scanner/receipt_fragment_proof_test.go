@@ -589,14 +589,18 @@ func TestProveReceiptFragmentsClean_WIFValidatorProvenanceAndSecretPlanCap(t *te
 			t.Fatalf("New: %v", err)
 		}
 		t.Cleanup(sc.Close)
-		// Encode a dash-separated card ("4-2-4-2-...") so hex contains 'd' (0x2d),
-		// keeping ASCII digit runs < 14 (clearing Stage 3) while leading '-' and
-		// '&ok=z' clear Stage 0 '=XX', so the fixture reaches Stage 4C's valB sinkNode.
-		hx := hex.EncodeToString([]byte("4-2-4-2-" + "4-2-4-2-" + "4-2-4-2-" + "4-2-4-2"))
+		// Encode a dash-separated sequence ("4-2-4-2-4-2-4-2-") -> 32 hex chars
+		// containing 'd' (0x2d), split 16 + 16 so NEITHER chunk alone reaches the
+		// 28-hex-digit threshold (even in reverse order), while leading '-' and
+		// '&ok=z' clear Stage 0 and Stage 3 so Stage 4C's valB sinkNode catches it.
+		hx := hex.EncodeToString([]byte("4-2-4-2-" + "4-2-4-2-"))
+		if len(hx) != 32 {
+			t.Fatalf("precondition failed: expected 32 hex chars, got %d", len(hx))
+		}
 		in := ReceiptFragmentProofInput{
 			Parts: []string{
-				"https://api.vendor.example/p?v=-" + hx[:30],
-				hx[30:] + "&ok=z",
+				"https://api.vendor.example/p?v=-" + hx[:16],
+				hx[16:] + "&ok=z",
 			},
 			MaxSize: 2,
 		}
@@ -698,12 +702,21 @@ func TestProveReceiptFragmentsClean_WIFValidatorProvenanceAndSecretPlanCap(t *te
 			MaxSize: 2,
 		}
 		plan := sc.getReceiptFragmentPlan()
+		if plan.secretPlan == nil {
+			t.Fatal("precondition failed: expected non-nil secretPlan when envSecrets are active")
+		}
 		g, ok := buildReceiptProofGraph(in)
 		if !ok {
 			t.Fatal("expected graph to build")
 		}
-		if plan.secretPlan != nil && !plan.secretPlan.proveGraphClean(&g) {
+		if !plan.secretPlan.proveGraphClean(&g) {
 			t.Fatal("precondition failed: phase-0 secretPlan must not already decline phase-shifted mixed-b64 fixture")
+		}
+		// Invoke Stage 4B (proveWholeStringBinaryDecodes) directly to isolate
+		// raw mixed-alphabet Base64 prefix recovery independently of Stage 4A.
+		knownMin := min(minKnownSecretSubstringLen, sc.minEnvSecretLen)
+		if _, _, _, ok := sc.proveWholeStringBinaryDecodes(t.Context(), plan, &g, true, knownMin); ok {
+			t.Fatal("proveWholeStringBinaryDecodes must decline phase-shifted raw mixed-alphabet base64 envSecret prefix")
 		}
 		if sc.ProveReceiptFragmentsClean(t.Context(), in) {
 			t.Fatal("prover must decline phase-shifted raw mixed-alphabet base64 envSecret prefix")
