@@ -209,7 +209,7 @@ def execute_gate(
     with tempfile.TemporaryDirectory(prefix="pipelock-ci-gate-") as temp_dir:
         completed = subprocess.run(
             [
-                shutil.which("bash") or "/bin/bash", "-eo", "pipefail", "-c",
+                str(Path(shutil.which("bash") or "/bin/bash").resolve()), "-eo", "pipefail", "-c",
                 substitute_needs_results(
                     run.replace(POLICY_OUTPUT, go_toolchain).replace(DOCS_OUTPUT, docs_only).replace(TREE_OUTPUT, queue_tree),
                     results,

@@ -1509,11 +1509,33 @@ class PreflightPlanTest(unittest.TestCase):
                 step_env = next(env for label, _, env in steps if label == "script unit tests")
                 self.assertEqual(step_env.get(ci_preflight.SKIP_RACE_SCRIPT_TESTS_ENV), "1")
 
-        # Also applies to targeted changed script tests.
-        (self.repo / "scripts" / "test_ci_changed_tests.py").write_text("import unittest\n", encoding="utf-8")
+        # Also applies to targeted changed script tests when the snapshot honors the env var.
+        (self.repo / "scripts" / "test_ci_changed_tests.py").write_text(
+            f"import unittest\n# honors {ci_preflight.SKIP_RACE_SCRIPT_TESTS_ENV}\n",
+            encoding="utf-8",
+        )
         targeted, _ = ci_preflight.build_plan(self.repo, self.base, ["scripts/test_ci_changed_tests.py"], policy_only=True)
         targeted_env = next(env for label, _, env in targeted if label == "changed script unit tests")
         self.assertEqual(targeted_env.get(ci_preflight.SKIP_RACE_SCRIPT_TESTS_ENV), "1")
+
+        # Older snapshots whose test_ci_changed_tests.py predates PIPELOCK_SKIP_SCRIPT_RACE_TESTS
+        # skip the unguarded indirect race test modules under --policy-only / --skip-race, while
+        # still running other script tests and leaving the default path unchanged.
+        (self.repo / "scripts" / "test_ci_changed_tests.py").write_text("import unittest\n", encoding="utf-8")
+        (self.repo / "scripts" / "test_safe_script.py").write_text(
+            "import unittest\nclass T(unittest.TestCase):\n    def test_ok(self): self.assertTrue(True)\n",
+            encoding="utf-8",
+        )
+        old_policy_steps, old_policy_notes = ci_preflight.build_plan(
+            self.repo, self.base, [".github/workflows/ci.yaml"], policy_only=True,
+        )
+        old_cmd = next(cmd for label, cmd, _ in old_policy_steps if label == "script unit tests")
+        self.assertIn("scripts/test_safe_script.py", old_cmd)
+        self.assertNotIn("scripts/test_ci_changed_tests.py", old_cmd)
+        self.assertTrue(any("scripts/test_ci_changed_tests.py" in n for n in old_policy_notes), old_policy_notes)
+        old_default_steps, _ = ci_preflight.build_plan(self.repo, self.base, [".github/workflows/ci.yaml"])
+        old_default_cmd = next(cmd for label, cmd, _ in old_default_steps if label == "script unit tests")
+        self.assertEqual(old_default_cmd, [sys.executable, "scripts/run_script_tests.py"])
 
         # End-to-end proof: with CGO_ENABLED=0 and the exclusion env set, both
         # real-race script test modules pass cleanly without invoking go test -race.

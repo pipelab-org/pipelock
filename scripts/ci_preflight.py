@@ -36,6 +36,7 @@ CROSS_TARGETS: tuple[tuple[str, str], ...] = (
 SOURCE_EXTENSIONS = frozenset({".go", ".py", ".sh", ".rs", ".ts", ".js"})
 MODULE_FILES = frozenset({"go.mod", "go.sum", "go.work"})
 SKIP_RACE_SCRIPT_TESTS_ENV = "PIPELOCK_SKIP_SCRIPT_RACE_TESTS"
+INDIRECT_RACE_SCRIPT_TESTS = frozenset({"scripts/test_ci_changed_tests.py", "scripts/test_ci_flake_hunter.py"})
 GO_BUILD_LINE_RE = re.compile(r"^\s*//go:build(?:\s|$)")
 PLUS_BUILD_LINE_RE = re.compile(r"^\s*//\s*\+build(?:\s|$)")
 GIT_REPO_ENV_VARS = (
@@ -560,6 +561,16 @@ def _filter_packages_for_context(
     return [pkg for pkg in pkgs if (repo / pkg).resolve() not in excluded_dirs]
 
 
+def _unguarded_indirect_race_script_tests(repo: Path) -> set[str]:
+    """Return indirect go-test-race script modules in repo that predate SKIP_RACE_SCRIPT_TESTS_ENV."""
+    unguarded: set[str] = set()
+    for rel in INDIRECT_RACE_SCRIPT_TESTS:
+        path = repo / rel
+        if path.is_file() and SKIP_RACE_SCRIPT_TESTS_ENV not in path.read_text(encoding="utf-8", errors="replace"):
+            unguarded.add(rel)
+    return unguarded
+
+
 def build_plan(
     repo: Path,
     merge_base: str,
@@ -683,11 +694,29 @@ def build_plan(
         and (Path(p).name.startswith("test_") or Path(p).name.endswith("_test.py"))
         and (repo / p).is_file()
     )
+    unguarded_race_scripts = _unguarded_indirect_race_script_tests(repo) if (policy_only or skip_race) else set()
     if shared_ci_changed:
         script_env: dict[str, str] = {}
         if policy_only or skip_race:
             script_env[SKIP_RACE_SCRIPT_TESTS_ENV] = "1"
-        if (repo / "scripts/run_script_tests.py").is_file():
+        if unguarded_race_scripts and (repo / "scripts").is_dir():
+            scripts_path = str(repo / "scripts")
+            py_path = os.pathsep.join(filter(None, [scripts_path, os.environ.get("PYTHONPATH", "")]))
+            script_env["PYTHONPATH"] = py_path
+            safe_tests = sorted(
+                p.relative_to(repo).as_posix()
+                for p in (repo / "scripts").rglob("*test*.py")
+                if p.is_file()
+                and (p.name.startswith("test_") or p.name.endswith("_test.py"))
+                and p.relative_to(repo).as_posix() not in unguarded_race_scripts
+            )
+            if safe_tests:
+                steps.append(("script unit tests", [sys.executable, "-m", "unittest", *safe_tests], script_env))
+            notes.append(
+                "Older snapshot predates script race-test exclusion; skipped indirect race test module(s): "
+                + ", ".join(sorted(unguarded_race_scripts))
+            )
+        elif (repo / "scripts/run_script_tests.py").is_file():
             steps.append(("script unit tests", [sys.executable, "scripts/run_script_tests.py"], script_env))
         elif (repo / "scripts").is_dir() and any((repo / "scripts").rglob("*test*.py")):
             scripts_path = str(repo / "scripts")
@@ -701,18 +730,26 @@ def build_plan(
                 )
             )
     elif script_tests:
-        scripts_path = str(repo / "scripts")
-        py_path = os.pathsep.join(filter(None, [scripts_path, os.environ.get("PYTHONPATH", "")]))
-        script_env = {"PYTHONPATH": py_path}
-        if policy_only or skip_race:
-            script_env[SKIP_RACE_SCRIPT_TESTS_ENV] = "1"
-        steps.append(
-            (
-                "changed script unit tests",
-                [sys.executable, "-m", "unittest", *script_tests],
-                script_env,
+        filtered_tests = [p for p in script_tests if p not in unguarded_race_scripts]
+        skipped_tests = [p for p in script_tests if p in unguarded_race_scripts]
+        if filtered_tests:
+            scripts_path = str(repo / "scripts")
+            py_path = os.pathsep.join(filter(None, [scripts_path, os.environ.get("PYTHONPATH", "")]))
+            script_env = {"PYTHONPATH": py_path}
+            if policy_only or skip_race:
+                script_env[SKIP_RACE_SCRIPT_TESTS_ENV] = "1"
+            steps.append(
+                (
+                    "changed script unit tests",
+                    [sys.executable, "-m", "unittest", *filtered_tests],
+                    script_env,
+                )
             )
-        )
+        if skipped_tests:
+            notes.append(
+                "Older snapshot predates script race-test exclusion; skipped indirect race test module(s): "
+                + ", ".join(sorted(skipped_tests))
+            )
 
     if any(p.endswith(".md") for p in paths):
         steps.append(("docs check", ["make", "docs-check"], {}))

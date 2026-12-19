@@ -33,7 +33,7 @@ class ReleaseAuditRipgrepErrorTest(unittest.TestCase):
             )
             fake_rg.chmod(fake_rg.stat().st_mode | stat.S_IXUSR)
             result = subprocess.run(
-                [shutil.which("bash") or "/bin/bash", str(RELEASE_AUDIT)],
+                [str(Path(shutil.which("bash") or "/bin/bash").resolve()), str(RELEASE_AUDIT)],
                 cwd=ROOT,
                 env=os.environ | {"PATH": f"{temp_dir}:/usr/bin:/bin"},
                 check=False,
