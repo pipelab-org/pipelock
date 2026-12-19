@@ -16,12 +16,10 @@ import (
 // prose is intentionally excluded. Keep every consumer on this one grammar.
 const URLPattern = `(?i)\b(?:https?|wss?|s?ftp|ftps|file)://[^\s"'<>\\]+`
 
-var (
-	// urlSchemePrefixRE derives from the sole URL grammar and handles non-ASCII
-	// scheme prefixes (such as Unicode simple-fold ſftp). ASCII prefixes use the
-	// exact byte matcher below.
-	urlSchemePrefixRE = regexp.MustCompile(strings.SplitN(URLPattern, "://", 2)[0] + "://$")
-)
+// urlSchemePrefixRE derives from the sole URL grammar and handles non-ASCII
+// scheme prefixes (such as Unicode simple-fold ſftp). ASCII prefixes use the
+// exact byte matcher below.
+var urlSchemePrefixRE = regexp.MustCompile(strings.SplitN(URLPattern, "://", 2)[0] + "://$")
 
 // https is the longest scheme in URLPattern. The grammar parity test checks
 // this bound independently, including future edits to that grammar.

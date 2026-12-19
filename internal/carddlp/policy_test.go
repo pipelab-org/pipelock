@@ -406,6 +406,7 @@ func referenceVisitStrictNormalized(text string, yield func(Candidate) bool) boo
 func TestVisitStrictNormalizedReferenceParity(t *testing.T) {
 	pan16 := cardtest.Issuer("4019", 16)
 	pan14 := cardtest.Issuer("3019", 14)
+	visaTestPAN := "4" + strings.Repeat("1", 15)
 	digest32 := base64.RawStdEncoding.EncodeToString(make([]byte, 32))
 	sum64 := sha512.Sum512([]byte("strict-parity-digest"))
 	digest64 := base64.RawStdEncoding.EncodeToString(sum64[:])
@@ -434,20 +435,18 @@ func TestVisitStrictNormalizedReferenceParity(t *testing.T) {
 		cardtest.Grouped(pan16, "\u2212"),
 		cardtest.Grouped(pan14, "\u00a0"),
 		strings.Repeat("0", 40) + pan16 + strings.Repeat("9", 30),
-		"4111111111111111" + pan16,
+		visaTestPAN + pan16,
 		"prefix/alpha/beta/gamma/" + pan16[:8] + "\u2013" + pan16[8:],
 	}
 
-	state := uint64(0x20261218_0000002a)
+	state := 0x20261218
 	nextInt := func(n int) int {
-		state ^= state << 13
-		state ^= state >> 7
-		state ^= state << 17
-		return int(state % uint64(n)) //nolint:gosec // n is small positive slice length
+		state = (state*1103515245 + 12345) & 0x7fffffff
+		return state % n
 	}
 	pieces := []string{
 		"card-", "visa_", "req-", "s1-r99182-m000042", "abc", "----", "/", "+", "_", "-", " ", "\t", "\u2212", "\u00a0",
-		pan16, pan14, pan16[:8], pan16[8:], "4111111111111111",
+		pan16, pan14, pan16[:8], pan16[8:], visaTestPAN,
 		"11111111-1111-4111-8111-111111111111", "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
 		digest32, digest64, letterDigest, "0123", "4567", "89", "a",
 	}
