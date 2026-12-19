@@ -255,18 +255,27 @@ func TestMatchGrammarZeroAllocAndGluedParity(t *testing.T) {
 		t.Fatal("expected valid US phone to match via matchGrammar")
 	}
 
+	if phoneShape.glued != nil {
+		t.Fatal("expected US Phone Number shape to be non-glued")
+	}
+
 	// Non-matching non-glued shape with enough digits must allocate 0 bytes.
 	nonMatch := []byte("0123456789abcdefghij0123456789abcdefghij")
 	if phoneShape.matchGrammar(nonMatch) {
 		t.Fatal("unexpected phone match on non-phone digits")
 	}
-	allocs := testing.AllocsPerRun(50, func() {
-		if phoneShape.matchGrammar(nonMatch) {
-			t.Fatal("unexpected match")
+	// Go's race detector drops 1 in 4 sync.Pool.Put calls (sync/pool.go), which
+	// forces regexp.(*Regexp).Match to reallocate pooled bitState objects.
+	// Keep functional parity in both modes and enforce 0 allocations without -race.
+	if !raceEnabled {
+		allocs := testing.AllocsPerRun(50, func() {
+			if phoneShape.matchGrammar(nonMatch) {
+				t.Fatal("unexpected match")
+			}
+		})
+		if allocs != 0 {
+			t.Fatalf("non-glued matchGrammar allocated %.1f times, want 0", allocs)
 		}
-	})
-	if allocs != 0 {
-		t.Fatalf("non-glued matchGrammar allocated %.1f times, want 0", allocs)
 	}
 }
 
