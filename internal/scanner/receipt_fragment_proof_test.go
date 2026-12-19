@@ -556,10 +556,26 @@ func TestProveReceiptFragmentsClean_WIFValidatorProvenanceAndSecretPlanCap(t *te
 			t.Fatalf("New: %v", err)
 		}
 		t.Cleanup(sc.Close)
-		// Hex-encoded Luhn card separated by '!' fails ordinary decode (0 child views)
-		// while registering the root for card-only terminal reassembly.
+		// Interleave '=z' so normalizeHex disqualifies hex ('z'), interior '='
+		// rejects Base64/Base32, and '=z' avoids quoted-printable (=XX), leaving
+		// 0 ordinary decoded views while card-only terminal reassembly still
+		// reassembles the 32 hex digits into the Luhn card.
 		hx := hex.EncodeToString([]byte("4242" + "4242" + "4242" + "4242"))
-		obfuscated := hx[:8] + "!" + hx[8:16] + "!" + hx[16:24] + "!" + hx[24:]
+		obfuscated := hx[:8] + "=z" + hx[8:16] + "=z" + hx[16:24] + "=z" + hx[24:]
+		probe := textDecodingMemo(nil, false, &assembledAllowance{}, sc.reassemblyPlan.kindInsensitive)
+		probe.inbound = true
+		probe.receiptCards = true
+		probe.cardText = true
+		probe.minimumDecodedBytes = 14
+		probe.reassemblyPlan = sc.reassemblyPlan
+		probe.reassemblyPatternLimit = textDLPCardPatterns
+		probe.reassemblyPatterns = textDLPCardPatterns
+		probe.reassemblyPatternSelected = true
+		views := probe.decode(obfuscated, true)
+		probe.releaseTextDecodingMemo()
+		if len(views) != 0 {
+			t.Fatalf("precondition failed: expected 0 ordinary decoded views, got %d", len(views))
+		}
 		if _, ok := sc.verifyConcreteURLCardCandidateClean(t.Context(), obfuscated); ok {
 			t.Fatal("verifyConcreteURLCardCandidateClean must decline obfuscated hex card even when ordinary decode returns 0 views")
 		}
@@ -573,18 +589,124 @@ func TestProveReceiptFragmentsClean_WIFValidatorProvenanceAndSecretPlanCap(t *te
 			t.Fatalf("New: %v", err)
 		}
 		t.Cleanup(sc.Close)
-		// Two chunks build a 32-hex-digit query value terminated by '&ok=1'
-		// (adding an edge from intermediate node >= 2 back to sinkNode).
-		hx := hex.EncodeToString([]byte("4242" + "4242" + "4242" + "4242"))
+		// Encode a dash-separated card ("4-2-4-2-...") so hex contains 'd' (0x2d),
+		// keeping ASCII digit runs < 14 (clearing Stage 3) while leading '-' and
+		// '&ok=z' clear Stage 0 '=XX', so the fixture reaches Stage 4C's valB sinkNode.
+		hx := hex.EncodeToString([]byte("4-2-4-2-" + "4-2-4-2-" + "4-2-4-2-" + "4-2-4-2"))
 		in := ReceiptFragmentProofInput{
 			Parts: []string{
-				"https://api.vendor.example/p?v=" + hx[:16],
-				hx[16:] + "&ok=1",
+				"https://api.vendor.example/p?v=-" + hx[:30],
+				hx[30:] + "&ok=z",
 			},
 			MaxSize: 2,
 		}
+		plan := sc.getReceiptFragmentPlan()
+		g, ok := buildReceiptProofGraph(in)
+		if !ok || !proveTextEncodingsAbsent(&g) {
+			t.Fatal("precondition failed: fixture must clear Stage 0 text-encoding check")
+		}
+		roots, ok := sc.proveURLViews(&g)
+		if !ok {
+			t.Fatal("precondition failed: fixture must clear Stage 3 URL views")
+		}
+		if _, ok := sc.proveURLTargetCardDecodes(t.Context(), plan, &g, roots); ok {
+			t.Fatal("proveURLTargetCardDecodes must decline multi-chunk hex card query value terminated by '&'")
+		}
+	})
+
+	t.Run("nested-hex derived graph preserves topological order on multi-nibble join", func(t *testing.T) {
+		cfg := config.Defaults()
+		cfg.DLP.ScanEnv = false
+		sc, err := New(cfg)
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		t.Cleanup(sc.Close)
+		plan := sc.getReceiptFragmentPlan()
+		// Build a 4-node DAG (0 -> 2 direct, 0 -> 1 -> 2 -> 3) where the direct
+		// edge 0->2 carries 0 hex symbols (discovering (u=2, slot=0) first),
+		// while 0->1->2 arrives later with an even hex count (joining (u=2, slot=0)
+		// from a higher-ID node) and 2->3 completes a double-hex-encoded card!
+		// Without toposortSmallGraph(&innerSG), the late edge into (2,0) could
+		// drop the accumulated inner state before 2->3 runs.
+		cardHex := hex.EncodeToString([]byte("4242" + "4242" + "4242" + "4242"))
+		doubleHex := hex.EncodeToString([]byte(cardHex))
+		sg := receiptSmallGraph{
+			nodeCount: 4,
+			final:     []bool{false, false, false, true},
+			chunks: []string{
+				"",               // 0: 0->2 direct (discovers (2,0) early)
+				doubleHex[:17],   // 1: 0->1 odd hex nibbles (pending nibble!)
+				doubleHex[17:32], // 2: 1->2 completes byte, joins (2,0) late
+				doubleHex[32:],   // 3: 2->3 completes double-hex card
+			},
+			edges: [][]receiptSmallEdge{
+				{{to: 2, chunk: 0}, {to: 1, chunk: 1}},
+				{{to: 2, chunk: 2}},
+				{{to: 3, chunk: 3}},
+				nil,
+			},
+		}
+		c := &reassemblyCodecs[0]
+		hexSyms := make([][]uint8, len(sg.chunks))
+		for i, ch := range sg.chunks {
+			for j := range len(ch) {
+				if v := c.values[ch[j]]; v >= 0 && v <= 0xff {
+					hexSyms[i] = append(hexSyms[i], uint8(v))
+				}
+			}
+		}
+		if _, ok := sc.proveSmallGraphNestedHexInner(plan, &plan.cardClassMask, &plan.cardClassReq, plan.cardClassCount, plan.cardHasRaw, &sg, hexSyms); ok {
+			t.Fatal("proveSmallGraphNestedHexInner must decline double-hex card arriving via late multi-nibble join")
+		}
+	})
+
+	t.Run("leading-dot charcode predicate directly declines Stage 0", func(t *testing.T) {
+		in := ReceiptFragmentProofInput{
+			Parts:   []string{".0, .0 .0, .0", " .0, .0 .0, .0"},
+			MaxSize: 2,
+		}
+		g, ok := buildReceiptProofGraph(in)
+		if !ok {
+			t.Fatal("expected graph to build")
+		}
+		if proveTextEncodingsAbsent(&g) {
+			t.Fatal("proveTextEncodingsAbsent must decline 8-field leading-dot charcode run")
+		}
+	})
+
+	t.Run("raw mixed-alphabet base64 prefix recovery isolated from phase-0 secretPlan", func(t *testing.T) {
+		rawSecret := "m9Kq4Vn7Rp2Xw8Tz" + "3Lb6Yd1Jf5Hc0Gs9"
+		t.Setenv("PIPELOCK_UNIT_MIXED_B64_SECRET", rawSecret)
+		cfg := config.Defaults()
+		cfg.DLP.ScanEnv = true
+		sc, err := New(cfg)
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		t.Cleanup(sc.Close)
+		// 4-byte prefix (\xfb\xef\xff\x01) shifts the 3-byte Base64 alignment by 1
+		// so phase-0 secretPlan does NOT match rawSecret directly, while still
+		// containing both '/' and '-' (and no '+').
+		stdEnc := base64.RawStdEncoding.EncodeToString([]byte("\xfb\xef\xff\x01" + rawSecret))
+		mixed := strings.ReplaceAll(stdEnc, "+", "-")
+		if !strings.Contains(mixed, "/") || !strings.ContainsAny(mixed, "-_") || strings.Contains(mixed, "+") {
+			t.Fatalf("precondition failed: mixed %q must contain '/' and '-'/'_' without '+'", mixed)
+		}
+		in := ReceiptFragmentProofInput{
+			Parts:   []string{mixed[:14], mixed[14:] + " tail"},
+			MaxSize: 2,
+		}
+		plan := sc.getReceiptFragmentPlan()
+		g, ok := buildReceiptProofGraph(in)
+		if !ok {
+			t.Fatal("expected graph to build")
+		}
+		if plan.secretPlan != nil && !plan.secretPlan.proveGraphClean(&g) {
+			t.Fatal("precondition failed: phase-0 secretPlan must not already decline phase-shifted mixed-b64 fixture")
+		}
 		if sc.ProveReceiptFragmentsClean(t.Context(), in) {
-			t.Fatal("prover must decline multi-chunk hex card query value terminated by '&'")
+			t.Fatal("prover must decline phase-shifted raw mixed-alphabet base64 envSecret prefix")
 		}
 	})
 }

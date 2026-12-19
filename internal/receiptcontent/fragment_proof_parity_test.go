@@ -347,18 +347,18 @@ func TestFragmentCleanProver_DifferentialParity(t *testing.T) {
 		{
 			name: "multi-chunk URL query value hex card terminated by ampersand",
 			parts: []string{
-				"https://api.vendor.example/p?v=" + hexCard[:16],
-				hexCard[16:] + "&ok=1",
+				"https://api.vendor.example/p?v=-" + hexCard[:16],
+				hexCard[16:] + "&ok=z",
 			},
 			bridges: defaultBridges,
 		},
 		{
 			name: "URL query value with obfuscated terminal-reassembly card (empty ordinary decode)",
 			parts: []string{
-				"https://api.vendor.example/p?v=" + strings.Join([]string{
+				"https://api.vendor.example/p?v=-" + strings.Join([]string{
 					hexCard[:8], hexCard[8:16],
-				}, "!"),
-				"!" + hexCard[16:24] + "!" + hexCard[24:] + "&ok=1",
+				}, "=z"),
+				"=z" + hexCard[16:24] + "=z" + hexCard[24:] + "&ok=z",
 			},
 			bridges: defaultBridges,
 		},
@@ -508,15 +508,15 @@ func TestFragmentCleanProver_EnvSecretKeywordsCanaryBudgetAndCancel(t *testing.T
 	})
 
 	t.Run("raw mixed-alphabet base64 prefix recovery with active envSecret preserves parity", func(t *testing.T) {
-		// Prefix bytes \xfb\xef\xff encode to "+///" in standard Base64; replacing
-		// '+' with '-' yields a mixed-alphabet string containing both '/' and '-'
-		// (and no '+', which Stage 0 excludes) so appendMixedBase64 is exercised.
+		// 4-byte prefix (\xfb\xef\xff\x01) shifts the 3-byte Base64 alignment by 1
+		// so phase-0 matching does not recognize rawSecret directly, while replacing
+		// '+' with '-' yields both '/' and '-' without '+' so appendMixedBase64 runs.
 		rawSecret := "m9Kq4Vn7Rp2Xw8Tz" + "3Lb6Yd1Jf5Hc0Gs9"
 		t.Setenv("PIPELOCK_MIXED_B64_SECRET", rawSecret)
 		sc, cached, _ := newParityScannerAndCache(t, func(cfg *config.Config) {
 			cfg.DLP.ScanEnv = true
 		})
-		stdEnc := base64.RawStdEncoding.EncodeToString([]byte("\xfb\xef\xff" + rawSecret))
+		stdEnc := base64.RawStdEncoding.EncodeToString([]byte("\xfb\xef\xff\x01" + rawSecret))
 		mixed := strings.ReplaceAll(stdEnc, "+", "-")
 		if !strings.Contains(mixed, "/") || !strings.ContainsAny(mixed, "-_") || strings.Contains(mixed, "+") {
 			t.Fatalf("precondition failed: mixed %q must contain '/' and '-'/'_' without '+'", mixed)

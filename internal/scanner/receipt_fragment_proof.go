@@ -3861,73 +3861,14 @@ func (s *Scanner) proveURLTargetCardDecodes(ctx context.Context, plan *receiptFr
 	// cross-branch joins into strict ascending order u < e.to) and verify
 	// textual-decoder absence on the reconstructed target strings before
 	// running card-only terminal reassembly and whole-target binary decodes.
-	finalizeSG := func(b *sgBuilder) bool {
-		if !b.hasEdges {
-			return true
-		}
-		n := b.g.nodeCount
-		indeg := make([]int, n)
-		for u := range n {
-			for _, e := range b.g.edges[u] {
-				indeg[e.to]++
-			}
-		}
-		if indeg[0] != 0 {
-			return false
-		}
-		order := make([]int, 0, n)
-		order = append(order, 0)
-		for u := 1; u < n; u++ {
-			if indeg[u] == 0 {
-				order = append(order, u)
-			}
-		}
-		for head := 0; head < len(order); head++ {
-			u := order[head]
-			for _, e := range b.g.edges[u] {
-				indeg[e.to]--
-				if indeg[e.to] == 0 {
-					order = append(order, int(e.to))
-				}
-			}
-		}
-		if len(order) != n {
-			return false // cycle -> fail closed
-		}
-		remap := make([]uint16, n)
-		for newIdx, oldIdx := range order {
-			remap[oldIdx] = uint16(newIdx & 0xffff)
-		}
-		if remap[0] != 0 {
-			return false
-		}
-		newFinal := make([]bool, n)
-		newEdges := make([][]receiptSmallEdge, n)
-		for oldU := range n {
-			nu := remap[oldU]
-			newFinal[nu] = b.g.final[oldU]
-			if len(b.g.edges[oldU]) == 0 {
-				continue
-			}
-			edges := make([]receiptSmallEdge, len(b.g.edges[oldU]))
-			for i, e := range b.g.edges[oldU] {
-				nv := remap[e.to]
-				if nu >= nv {
-					return false
-				}
-				edges[i] = receiptSmallEdge{to: nv, chunk: e.chunk}
-			}
-			newEdges[nu] = edges
-		}
-		b.g.final = newFinal
-		b.g.edges = newEdges
-		return true
-	}
 	for _, b := range []*sgBuilder{valB, concatB, pqB} {
-		if !finalizeSG(b) {
+		if !b.hasEdges {
+			continue
+		}
+		if !toposortSmallGraph(&b.g) {
 			return 0, false
 		}
-		if b.hasEdges && !proveSmallGraphTextEncodingsAbsent(&b.g) {
+		if !proveSmallGraphTextEncodingsAbsent(&b.g) {
 			return 0, false
 		}
 	}
@@ -4954,6 +4895,13 @@ func (s *Scanner) proveSmallGraphNestedHexInner(
 			}
 		}
 
+		// Topologically sort innerSG so every edge strictly satisfies u < int(e.to)
+		// even when direct edges discover a destination before an intermediate
+		// pending-nibble state joins it.
+		if !toposortSmallGraph(&innerSG) {
+			return 0, false
+		}
+
 		// Verify exact escape absence on the outer-decoded hex byte DAG:
 		// (a) HTML entity unescaping (assembledUnescapeString escape==1):
 		//     every '&...' entity window is unchanged by decodeHTMLEntitiesChecked.
@@ -4990,6 +4938,75 @@ func (s *Scanner) proveSmallGraphNestedHexInner(
 		}
 	}
 	return extraBudget, true
+}
+
+// toposortSmallGraph remaps the nodes of sg in place using Kahn's algorithm so
+// root 0 stays at index 0 and every edge strictly satisfies u < int(e.to).
+// Returns false (fail closed) on any cycle or non-zero root in-degree.
+func toposortSmallGraph(sg *receiptSmallGraph) bool {
+	n := sg.nodeCount
+	if n <= 1 {
+		return true
+	}
+	indeg := make([]int, n)
+	for u := range n {
+		for _, e := range sg.edges[u] {
+			if int(e.to) >= n {
+				return false
+			}
+			indeg[e.to]++
+		}
+	}
+	if indeg[0] != 0 {
+		return false
+	}
+	order := make([]int, 0, n)
+	order = append(order, 0)
+	for u := 1; u < n; u++ {
+		if indeg[u] == 0 {
+			order = append(order, u)
+		}
+	}
+	for head := 0; head < len(order); head++ {
+		u := order[head]
+		for _, e := range sg.edges[u] {
+			indeg[e.to]--
+			if indeg[e.to] == 0 {
+				order = append(order, int(e.to))
+			}
+		}
+	}
+	if len(order) != n {
+		return false // cycle -> fail closed
+	}
+	remap := make([]uint16, n)
+	for newIdx, oldIdx := range order {
+		remap[oldIdx] = uint16(newIdx & 0xffff)
+	}
+	if remap[0] != 0 {
+		return false
+	}
+	newFinal := make([]bool, n)
+	newEdges := make([][]receiptSmallEdge, n)
+	for oldU := range n {
+		nu := remap[oldU]
+		newFinal[nu] = sg.final[oldU]
+		if len(sg.edges[oldU]) == 0 {
+			continue
+		}
+		edges := make([]receiptSmallEdge, len(sg.edges[oldU]))
+		for i, e := range sg.edges[oldU] {
+			nv := remap[e.to]
+			if nu >= nv {
+				return false
+			}
+			edges[i] = receiptSmallEdge{to: nv, chunk: e.chunk}
+		}
+		newEdges[nu] = edges
+	}
+	sg.final = newFinal
+	sg.edges = newEdges
+	return true
 }
 
 // proveSmallGraphEscapesIdentity proves both html.UnescapeString and
