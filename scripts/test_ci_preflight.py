@@ -1637,7 +1637,7 @@ class PreflightPlanTest(unittest.TestCase):
 
         ok_proc = run_real_pre_push("refs/heads/legacy-ok", legacy_ok_sha)
         self.assertEqual(ok_proc.returncode, 0, ok_proc.stdout + ok_proc.stderr)
-        self.assertIn("-m unittest discover -s scripts -p *test*.py", ok_proc.stdout)
+        self.assertIn("-m unittest scripts/test_legacy_script.py", ok_proc.stdout)
 
         fail_proc = run_real_pre_push("refs/heads/legacy-fail", legacy_fail_sha)
         self.assertNotEqual(fail_proc.returncode, 0, fail_proc.stdout + fail_proc.stderr)

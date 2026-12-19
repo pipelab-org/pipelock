@@ -749,14 +749,14 @@ def build_plan(
             )
         elif (repo / "scripts/run_script_tests.py").is_file():
             steps.append(("script unit tests", [sys.executable, "scripts/run_script_tests.py"], script_env))
-        elif _discover_script_test_paths(repo):
+        elif (legacy_tests := _discover_script_test_paths(repo)):
             scripts_path = str(repo / "scripts")
             py_path = os.pathsep.join(filter(None, [scripts_path, os.environ.get("PYTHONPATH", "")]))
             script_env["PYTHONPATH"] = py_path
             steps.append(
                 (
                     "script unit tests",
-                    [sys.executable, "-m", "unittest", "discover", "-s", "scripts", "-p", "*test*.py"],
+                    [sys.executable, "-m", "unittest", *legacy_tests],
                     script_env,
                 )
             )

@@ -32,7 +32,8 @@ class ReleaseAuditRipgrepErrorTest(unittest.TestCase):
                 encoding="utf-8",
             )
             fake_rg.chmod(fake_rg.stat().st_mode | stat.S_IXUSR)
-            bash_path = Path(os.path.abspath(shutil.which("bash") or "/bin/bash"))
+            raw_bash = shutil.which("bash") or "/bin/bash"
+            bash_path = Path(raw_bash) if os.path.isabs(raw_bash) else Path.cwd() / raw_bash
             result = subprocess.run(
                 [str(bash_path), str(RELEASE_AUDIT)],
                 cwd=ROOT,
