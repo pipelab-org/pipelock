@@ -571,8 +571,26 @@ def _unguarded_indirect_race_script_tests(repo: Path) -> set[str]:
     return unguarded
 
 
+def _has_unittest_definitions(path: Path) -> bool:
+    """Return True if a Python file defines a TestCase subclass or load_tests."""
+    try:
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+    except (OSError, SyntaxError, UnicodeError):
+        return True
+    for node in ast.walk(tree):
+        if isinstance(node, ast.FunctionDef) and node.name == "load_tests":
+            return True
+        if isinstance(node, ast.ClassDef):
+            for base in node.bases:
+                if isinstance(base, ast.Name) and base.id.endswith("TestCase"):
+                    return True
+                if isinstance(base, ast.Attribute) and base.attr.endswith("TestCase"):
+                    return True
+    return False
+
+
 def _discover_script_test_paths(repo: Path) -> list[str]:
-    """Discover script unittest files matching scripts/run_script_tests.py package boundaries."""
+    """Discover script unittest files matching scripts/run_script_tests.py discovery rules."""
     scripts_dir = repo / "scripts"
     if not scripts_dir.is_dir():
         return []
@@ -582,9 +600,11 @@ def _discover_script_test_paths(repo: Path) -> list[str]:
         for name in sorted(files):
             if not (fnmatch.fnmatch(name, "*test*.py") and re.match(r"^[a-zA-Z_]\w*\.py$", name)):
                 continue
-            if not (name.startswith("test_") or name.endswith("_test.py")):
+            path = Path(root) / name
+            is_named_test = name.startswith("test_") or name.endswith("_test.py")
+            if not is_named_test and not _has_unittest_definitions(path):
                 continue
-            found.append((Path(root) / name).relative_to(repo).as_posix())
+            found.append(path.relative_to(repo).as_posix())
     return sorted(found)
 
 

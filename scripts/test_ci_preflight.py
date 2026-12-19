@@ -1527,6 +1527,14 @@ class PreflightPlanTest(unittest.TestCase):
             "import unittest\nclass T(unittest.TestCase):\n    def test_ok(self): self.assertTrue(True)\n",
             encoding="utf-8",
         )
+        (self.repo / "scripts" / "weird_test_suite.py").write_text(
+            "import unittest\nclass W(unittest.TestCase):\n    def test_w(self): self.assertTrue(True)\n",
+            encoding="utf-8",
+        )
+        (self.repo / "scripts" / "helper_test_data.py").write_text(
+            "DATA = 1\n",
+            encoding="utf-8",
+        )
         non_pkg = self.repo / "scripts" / "e2e" / "browser_repro"
         non_pkg.mkdir(parents=True, exist_ok=True)
         (non_pkg / "managed.py").write_text("VALUE = 1\n", encoding="utf-8")
@@ -1546,7 +1554,9 @@ class PreflightPlanTest(unittest.TestCase):
         )
         old_cmd, old_env = next((cmd, env) for label, cmd, env in old_policy_steps if label == "script unit tests")
         self.assertIn("scripts/test_safe_script.py", old_cmd)
+        self.assertIn("scripts/weird_test_suite.py", old_cmd)
         self.assertIn("scripts/pkg/test_pkg.py", old_cmd)
+        self.assertNotIn("scripts/helper_test_data.py", old_cmd)
         self.assertNotIn("scripts/e2e/browser_repro/test_artifacts.py", old_cmd)
         self.assertNotIn("scripts/test_ci_changed_tests.py", old_cmd)
         self.assertTrue(any("scripts/test_ci_changed_tests.py" in n for n in old_policy_notes), old_policy_notes)
