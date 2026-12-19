@@ -915,9 +915,16 @@ func TestReceiptFragmentProof_UncoveredAndFallbackHardening(t *testing.T) {
 		if ml, ok := minRawMaskBytes(`AAAA[\t\n\f\r]BBBB`, &plan.kind0ByteMask); !ok || ml != 9 {
 			t.Fatalf(`[\t\n\f\r] is in mask: got (ml=%d, ok=%v), want (9, true)`, ml, ok)
 		}
-		// Case-folded U+017F (ſ) can match 1-byte 's', so its minimum byte contribution is 1, not 2.
-		if ml, ok := minRawMaskBytes("(?i)AAA\u017fBBB", &plan.kind0ByteMask); !ok || ml != 7 {
-			t.Fatalf("case-folded U+017F: got (ml=%d, ok=%v), want (7, true)", ml, ok)
+		// Case-folded ASCII 's' can match U+017F (ſ, UTF-8 0xc5 0xbf). Removing 0xc5 from
+		// a copied mask while keeping 's'/'S' must break the run under (?i) (SimpleFold
+		// closure) while leaving case-sensitive "AAAAsBBBB" contiguous at 9 bytes.
+		maskNoLongS := plan.kind0ByteMask
+		maskNoLongS[0xc5] = 0
+		if ml, ok := minRawMaskBytes("(?i)AAAAsBBBB", &maskNoLongS); !ok || ml != 4 {
+			t.Fatalf("case-folded 's' without U+017F mask byte: got (ml=%d, ok=%v), want (4, true)", ml, ok)
+		}
+		if ml, ok := minRawMaskBytes("AAAAsBBBB", &maskNoLongS); !ok || ml != 9 {
+			t.Fatalf("case-sensitive 's' without U+017F mask byte: got (ml=%d, ok=%v), want (9, true)", ml, ok)
 		}
 	})
 
@@ -928,9 +935,9 @@ func TestReceiptFragmentProof_UncoveredAndFallbackHardening(t *testing.T) {
 		// yields 8 uncharged slash-Base64 runs per active slash view (raw + compacted).
 		chunkA := "YWJjPz8/YWJjPz8=YWJjPz8/YWJjPz8="
 		chunkB := "ZGVmPz8/ZGVmPz8=ZGVmPz8/ZGVmPz8="
-		// Include a space-bearing part (with a non-hex disqualifier) so both raw and
-		// compacted views are active while staying below receiptProofMaxSegments.
-		parts := []string{chunkA, chunkB, " z"}
+		// Include a space-bearing part bounded by delimiters (with a non-hex disqualifier)
+		// so raw and compacted views are both active without merging into chunkA/chunkB.
+		parts := []string{chunkA, chunkB, " ,z,"}
 		g, ok := buildReceiptProofGraph(ReceiptFragmentProofInput{
 			Parts:   parts,
 			MaxSize: 4,
@@ -946,32 +953,40 @@ func TestReceiptFragmentProof_UncoveredAndFallbackHardening(t *testing.T) {
 				proveSplitHexAbsent(&g), okWhole, okURL)
 		}
 		// Measure exact cost of every decoded segment on the 4-chunk path across raw and
-		// compacted delimiter + slash-Base64 views and assert the prover upper bound dominates it.
+		// compacted delimiter + slash-Base64 views, and track interior + global segment
+		// maxima using the exact same >=10 admission threshold as proveSegmentsAndDecodes.
 		concat := chunkA + chunkB + chunkA + chunkB
 		var actualBytes, actualCands, maxSegCands int
-		chargeSeg := func(seg string) {
-			if len(seg) < minSegmentDecodeLen {
-				return
+		measureSeg := func(seg string) (int, int) {
+			if len(seg) < 10 {
+				return 0, 0
 			}
 			b, c, _, ok := sc.verifyConcreteDecodeCandidateClean(t.Context(), plan, seg, false, 0, false)
 			if !ok {
 				t.Fatalf("verifyConcreteDecodeCandidateClean unexpectedly declined benign seg %q", seg)
 			}
-			actualBytes += b
-			actualCands += c
 			if c > maxSegCands {
 				maxSegCands = c
 			}
+			return b, c
 		}
-		for _, view := range []string{concat, strings.ReplaceAll(concat, " ", "")} {
+		scanViewSegs := func(view string, recordActual bool) {
 			for _, seg := range strings.FieldsFunc(view, func(r rune) bool { return r >= 0 && r < 128 && encodingDelimiters[byte(r)] }) {
-				chargeSeg(seg)
+				b, c := measureSeg(seg)
+				if recordActual {
+					actualBytes += b
+					actualCands += c
+				}
 			}
 			var cur []byte
 			pad := 0
 			flush := func() {
 				if len(cur) >= minSegmentDecodeLen && strings.Contains(string(cur), "/") {
-					chargeSeg(string(cur))
+					b, c := measureSeg(string(cur))
+					if recordActual {
+						actualBytes += b
+						actualCands += c
+					}
 				}
 				cur = cur[:0]
 				pad = 0
@@ -998,13 +1013,52 @@ func TestReceiptFragmentProof_UncoveredAndFallbackHardening(t *testing.T) {
 			}
 			flush()
 		}
+		for _, view := range []string{concat, strings.ReplaceAll(concat, " ", "")} {
+			scanViewSegs(view, true)
+		}
+		withSpace := chunkA + " ,z," + chunkB + chunkA
+		for _, view := range []string{withSpace, strings.ReplaceAll(withSpace, " ", "")} {
+			scanViewSegs(view, false)
+		}
 		if maxSegCands == 0 {
 			t.Fatal("expected at least one decoded slash-Base64 segment candidate")
 		}
-		// With 2 delimiter views (k+1 = 5 each) and 2 slash views (2*k = 8 each),
-		// the 4-edge boundary reservation must be at least 26 * maxSegCands.
-		if parentCands < 26*maxSegCands {
-			t.Fatalf("expected 4-edge boundary reservation >= 26*maxSegCands (%d), got parentCands=%d", 26*maxSegCands, parentCands)
+		// Compute exact interior delimiter candidate count per chunk (chunkA and chunkB
+		// each have one strictly-interior 15-byte delimiter segment between their two '/'
+		// chars in both raw and compacted delimiter views; " z" has none).
+		interiorCandsFor := func(ch string) int {
+			total := 0
+			for _, v := range []string{ch, strings.ReplaceAll(ch, " ", "")} {
+				firstEnd := -1
+				lastStart := 0
+				for i := range len(v) {
+					if encodingDelimiters[v[i]] {
+						if firstEnd < 0 {
+							firstEnd = i
+						} else if i > lastStart {
+							_, c := measureSeg(v[lastStart:i])
+							total += c
+						}
+						lastStart = i + 1
+					}
+				}
+			}
+			return total
+		}
+		maxChunkInteriorCands := max(interiorCandsFor(chunkA), interiorCandsFor(chunkB))
+		bestInteriorCands := 4 * maxChunkInteriorCands
+		// Subtract whole-string and strictly-interior candidates to isolate the boundary
+		// reservation directly. With 2 delimiter views (k+1 = 5 each) and 2 slash views
+		// (2*k = 8 each), the 4-edge boundary reservation must equal 26 * maxSegCands
+		// (strictly exceeding the old 24 * maxSegCands formula).
+		_, wholeCands, _, okWhole := sc.proveWholeStringBinaryDecodes(t.Context(), plan, &g, false, 0)
+		if !okWhole {
+			t.Fatal("proveWholeStringBinaryDecodes unexpectedly declined benign 4-edge graph")
+		}
+		isolatedBoundaryCands := parentCands - wholeCands - bestInteriorCands
+		if isolatedBoundaryCands != 26*maxSegCands {
+			t.Fatalf("expected isolated 4-edge boundary reservation == 26*maxSegCands (%d), got %d (parentCands=%d wholeCands=%d bestInteriorCands=%d maxSegCands=%d)",
+				26*maxSegCands, isolatedBoundaryCands, parentCands, wholeCands, bestInteriorCands, maxSegCands)
 		}
 		if actualBytes > parentBytes || actualCands > parentCands {
 			t.Fatalf("segment upper bound exceeded: actual=(bytes=%d, cands=%d) > bound=(bytes=%d, cands=%d)",

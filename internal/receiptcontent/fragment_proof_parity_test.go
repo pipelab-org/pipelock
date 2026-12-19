@@ -640,8 +640,10 @@ func TestFragmentCleanProver_WithReplacementAndMultisetParity(t *testing.T) {
 	t.Run("per-request intent then outcome achieves zero-prover all-covered outcome and exact parity", func(t *testing.T) {
 		sc, cached, detCalls := newParityScannerAndCache(t, nil)
 		var proverCalls atomic.Int64
+		var lastProofIn scanner.ReceiptFragmentProofInput
 		cached.SetFragmentCleanProver(func(ctx context.Context, in scanner.ReceiptFragmentProofInput) bool {
 			proverCalls.Add(1)
+			lastProofIn = in
 			return sc.ProveReceiptFragmentsClean(ctx, in)
 		})
 
@@ -702,6 +704,25 @@ func TestFragmentCleanProver_WithReplacementAndMultisetParity(t *testing.T) {
 		}
 		if proverCalls.Load() != 1 {
 			t.Fatalf("expected exactly 1 uncovered prover invocation on intent2, got %d", proverCalls.Load())
+		}
+		if len(lastProofIn.CoveredParts) != len(lastProofIn.Parts) {
+			t.Fatalf("expected CoveredParts forwarded on intent2: len(CoveredParts)=%d len(Parts)=%d",
+				len(lastProofIn.CoveredParts), len(lastProofIn.Parts))
+		}
+		for i, cov := range lastProofIn.CoveredParts {
+			wantCov := lastProofIn.Parts[i] != "http://r000011.load.example:33011"
+			if cov != wantCov {
+				t.Fatalf("intent2 CoveredParts[%d] (%q) = %v, want %v", i, lastProofIn.Parts[i], cov, wantCov)
+			}
+		}
+		if len(lastProofIn.CoveredBridges) != len(bridges) {
+			t.Fatalf("expected CoveredBridges forwarded on intent2: got %d, want %d",
+				len(lastProofIn.CoveredBridges), len(bridges))
+		}
+		for i, cov := range lastProofIn.CoveredBridges {
+			if !cov {
+				t.Fatalf("intent2 CoveredBridges[%d] = false, want true", i)
+			}
 		}
 		if gotCalls := detCalls.Load(); gotCalls > 30 {
 			t.Fatalf("expected uncovered prover to avoid fragment fallback on intent2, got %d detector calls", gotCalls)
