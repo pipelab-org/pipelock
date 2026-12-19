@@ -311,28 +311,108 @@ func scanFragmentsWithCache(ctx context.Context, det Detector, p *Projection, cl
 			return nil, err
 		}
 	}
-	if n >= 2 {
-		var covered []bool
-		if cleanCache != nil {
-			covered = cleanCache.matchCleanSubsequence(parts, maxSize)
+	var covered []bool
+	var plainCovWR bool
+	var bridgeCovered bridgeCoverage
+	var bridgeCovWR bool
+	if cleanCache != nil {
+		if n >= 2 {
+			covered, plainCovWR = cleanCache.matchCleanSubsequence(parts, maxSize)
 		}
+		if len(cands) > 0 {
+			bridgeCovered, bridgeCovWR = cleanCache.matchCleanBridgeSubsequence(cands, bridges, bridgeSize)
+		}
+	}
+	plainAllCovered := n < 2 || (len(covered) == n && allTrue(covered))
+	bridgeAllCovered := len(cands) == 0 || (len(bridgeCovered.cands) == n && len(bridgeCovered.bridges) == len(bridges) && allTrue(bridgeCovered.cands) && allTrue(bridgeCovered.bridges))
+	if cleanCache != nil && plainAllCovered && bridgeAllCovered && (n >= 2 || len(cands) > 0) {
+		if ctx.Err() != nil {
+			return nil, scanner.ErrTextDLPIncomplete
+		}
+		if noInfo == nil || noInfo() {
+			cleanCache.recordCleanTuple(parts, maxSize, maxSize <= 3 && plainCovWR)
+			if bridgeSize > 0 {
+				cleanCache.recordCleanBridgeTuple(cands, bridges, bridgeSize, bridgeSize <= 3 && bridgeCovWR)
+			}
+		}
+		return nil, nil
+	}
+	if cleanCache != nil && cleanCache.fragmentProver != nil && ctx.Err() == nil && (n >= 2 || len(cands) > 0) {
+		var bridgeTexts []string
+		if len(cands) > 0 {
+			bridgeTexts = make([]string, len(bridges))
+			for i, br := range bridges {
+				bridgeTexts[i] = br.text
+			}
+		}
+		var effCovParts, effCovBridges []bool
+		anyCov := false
+		if n > 0 {
+			effCovParts = make([]bool, n)
+			for i := range n {
+				covPlain := n < 2 || (len(covered) == n && covered[i])
+				covBridge := len(cands) == 0 || (len(bridgeCovered.cands) == n && bridgeCovered.cands[i])
+				if covPlain && covBridge {
+					effCovParts[i] = true
+					anyCov = true
+				}
+			}
+		}
+		if len(cands) > 0 && len(bridgeCovered.bridges) == len(bridges) {
+			effCovBridges = bridgeCovered.bridges
+			for _, ok := range effCovBridges {
+				if ok {
+					anyCov = true
+					break
+				}
+			}
+		}
+		if !anyCov {
+			effCovParts = nil
+			effCovBridges = nil
+		}
+		if cleanCache.fragmentProver(ctx, scanner.ReceiptFragmentProofInput{
+			Parts:          parts,
+			MaxSize:        maxSize,
+			Bridges:        bridgeTexts,
+			BridgeSize:     bridgeSize,
+			CoveredParts:   effCovParts,
+			CoveredBridges: effCovBridges,
+		}) {
+			if ctx.Err() != nil {
+				return nil, scanner.ErrTextDLPIncomplete
+			}
+			if noInfo == nil || noInfo() {
+				// A full-graph prover proof covers all combinations with
+				// replacement; an uncovered-graph proof preserves that closure
+				// inductively whenever every covered entry it relied on had it.
+				plainWR := maxSize <= 3 && (!anyCov || (n < 2 || plainCovWR))
+				bridgeWR := bridgeSize <= 3 && (!anyCov || (len(cands) == 0 || bridgeCovWR))
+				cleanCache.recordCleanTuple(parts, maxSize, plainWR)
+				if bridgeSize > 0 {
+					cleanCache.recordCleanBridgeTuple(cands, bridges, bridgeSize, bridgeWR)
+				}
+			}
+			return nil, nil
+		}
+		if ctx.Err() != nil {
+			return nil, scanner.ErrTextDLPIncomplete
+		}
+	}
+	if n >= 2 {
 		if f, err := combineFragmentsWithSkip(ctx, det, parts, paths, fields, maxSize, covered); f != nil || err != nil {
 			return f, err
 		}
 	}
 	if len(cands) > 0 {
-		var covered bridgeCoverage
-		if cleanCache != nil {
-			covered = cleanCache.matchCleanBridgeSubsequence(cands, bridges, bridgeSize)
-		}
-		if f, err := bridgeFragmentsWithSkip(ctx, det, cands, bridges, bridgeSize, covered); f != nil || err != nil {
+		if f, err := bridgeFragmentsWithSkip(ctx, det, cands, bridges, bridgeSize, bridgeCovered); f != nil || err != nil {
 			return f, err
 		}
 	}
 	if cleanCache != nil && ctx.Err() == nil && (noInfo == nil || noInfo()) {
-		cleanCache.recordCleanTuple(parts, maxSize)
+		cleanCache.recordCleanTuple(parts, maxSize, false)
 		if bridgeSize > 0 {
-			cleanCache.recordCleanBridgeTuple(cands, bridges, bridgeSize)
+			cleanCache.recordCleanBridgeTuple(cands, bridges, bridgeSize, false)
 		}
 	}
 	return nil, nil
@@ -382,6 +462,15 @@ func coversCombination(covered []bool, idx []int) bool {
 		}
 	}
 	return true
+}
+
+func allTrue(mask []bool) bool {
+	for _, ok := range mask {
+		if !ok {
+			return false
+		}
+	}
+	return len(mask) > 0
 }
 
 // bridgeFragmentsWithSkip completes the search over combinations that hold exactly one

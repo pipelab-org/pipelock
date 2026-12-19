@@ -136,6 +136,9 @@ func terminalRetainedBytes(m *decodingMemo, roots map[string]bool) int {
 	for text, parent := range m.reassemblyParents {
 		owned[text], owned[parent] = true, true
 	}
+	if m.assembledFirstText != "" {
+		owned[m.assembledFirstText] = true
+	}
 	for text := range m.assembledCharged {
 		owned[text] = true
 	}

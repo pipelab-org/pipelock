@@ -7,7 +7,6 @@ import (
 	"context"
 	"net/url"
 	"strings"
-	"unicode/utf8"
 
 	"github.com/luckyPipewrench/pipelock/internal/carddlp"
 	"github.com/luckyPipewrench/pipelock/internal/normalize"
@@ -49,6 +48,10 @@ func (s *Scanner) textURLCardMatches(ctx context.Context, text string, decodes *
 		// must not enter the pure decoded-match cache, including an empty result.
 		decodes.urlCardWork++
 	}
+	locs := textURLTokens(text)
+	if len(locs) == 0 {
+		return nil
+	}
 	// URL reconstruction adds card views, not another all-pattern scan. Keep
 	// terminal admission on that exact partition while sharing pure decodes.
 	if decodes != nil && decodes.cardSource {
@@ -69,87 +72,86 @@ func (s *Scanner) textURLCardMatches(ctx context.Context, text string, decodes *
 			urlDecodes.minimumDecodedBytes = carddlp.MinDigits
 			decodes.urlCardDecodes = urlDecodes
 		}
-		return s.textURLCardMatches(ctx, text, decodes.urlCardDecodes)
+		return s.textURLCardMatchesForTokens(ctx, text, locs, decodes.urlCardDecodes)
 	}
 
+	return s.textURLCardMatchesForTokens(ctx, text, locs, decodes)
+}
+
+func (s *Scanner) textURLCardMatchesForTokens(ctx context.Context, text string, locs []textByteSpan, decodes *decodingMemo) []TextDLPMatch {
 	var matches []TextDLPMatch
-	for _, loc := range textURLTokens(text) {
+	var cleanTargets map[string]struct{}
+	dedupClean := !s.hasDLPKeywords()
+	for _, loc := range locs {
 		if ctx.Err() != nil {
 			break
 		}
-		token := text[loc.start:loc.end]
-		var targets []dlpTarget
-		if parsed, err := url.Parse(token); err == nil {
-			targets = urlDLPTargets(parsed, decodes)
-		} else {
-			// Malformed escapes (e.g. %ZZ in path) make url.Parse fail; retain
-			// raw URL and query-concatenation views so malformed syntax cannot
-			// disable embedded-URL card enforcement.
-			targets = append(targets, dlpTarget{token, dlpViewLabel("url"), ""})
-			if _, rest, ok := strings.Cut(token, "?"); ok {
-				rawQuery, _, _ := strings.Cut(rest, "#")
-				targets = appendQueryConcatTargets(targets, "", rawQuery, decodes)
+		matches = append(matches, s.textURLCardTokenMatches(ctx, text[loc.start:loc.end], decodes, &cleanTargets, dedupClean)...)
+	}
+	return matches
+}
+
+func (s *Scanner) textURLCardTokenMatches(ctx context.Context, token string, decodes *decodingMemo, cleanTargets *map[string]struct{}, dedupClean bool) []TextDLPMatch {
+	var targets []dlpTarget
+	if parsed, err := url.Parse(token); err == nil {
+		targets = urlDLPTargets(parsed, decodes)
+	} else {
+		// Malformed escapes (e.g. %ZZ in path) make url.Parse fail; retain
+		// raw URL and query-concatenation views so malformed syntax cannot
+		// disable embedded-URL card enforcement.
+		targets = append(targets, dlpTarget{token, dlpViewLabel("url"), ""})
+		if _, rest, ok := strings.Cut(token, "?"); ok {
+			rawQuery, _, _ := strings.Cut(rest, "#")
+			targets = appendQueryConcatTargets(targets, "", rawQuery, decodes)
+		}
+	}
+
+	var matches []TextDLPMatch
+	for _, target := range targets {
+		if dedupClean && cleanTargets != nil && *cleanTargets != nil {
+			if _, seen := (*cleanTargets)[target.text]; seen {
+				continue
 			}
 		}
-
-		for _, target := range targets {
-			if !mayHaveMinASCIIDigitsAfterForDLP(target.text, carddlp.MinDigits) {
-				continue
+		if !mayHaveCardDigitsAfterForDLP(target.text) {
+			continue
+		}
+		view := normalize.ForDLP(target.text)
+		// This partition contains only Luhn validators, all of which need
+		// MinDigits ASCII digits. Decoded and reconstructed targets above
+		// remain independent; a short raw target cannot hide a longer one.
+		if !hasMinimumASCIIDigits(view, carddlp.MinDigits) {
+			continue
+		}
+		before := len(matches)
+		for _, id := range s.dlpCardPatternIndices {
+			p := *s.dlpPatterns[id]
+			p.cardURL = true
+			p.cardReceipt = decodes != nil && decodes.receiptCards
+			var example textByteSpan
+			pattern := p.withPublicExamples(view, &example)
+			start, end, found := pattern.matchSpanWithDecodes(view, target.text, decodes)
+			if example.end > 0 {
+				matches = append(matches, p.textDLPFinding(view, "url", example.start, example.end, true))
 			}
-			view := normalize.ForDLP(target.text)
-			// This partition contains only Luhn validators, all of which need
-			// MinDigits ASCII digits. Decoded and reconstructed targets above
-			// remain independent; a short raw target cannot hide a longer one.
-			if !hasMinimumASCIIDigits(view, carddlp.MinDigits) {
-				continue
+			if found {
+				matches = append(matches, p.textDLPFinding(view, "url", start, end, false))
 			}
-			for _, id := range s.dlpCardPatternIndices {
-				p := *s.dlpPatterns[id]
-				p.cardURL = true
-				p.cardReceipt = decodes != nil && decodes.receiptCards
-				var example textByteSpan
-				pattern := p.withPublicExamples(view, &example)
-				start, end, found := pattern.matchSpanWithDecodes(view, target.text, decodes)
-				if example.end > 0 {
-					matches = append(matches, p.textDLPFinding(view, "url", example.start, example.end, true))
-				}
-				if found {
-					matches = append(matches, p.textDLPFinding(view, "url", start, end, false))
-				}
+		}
+		if dedupClean && cleanTargets != nil && len(matches) == before && ctx.Err() == nil {
+			if *cleanTargets == nil {
+				*cleanTargets = make(map[string]struct{}, len(targets))
 			}
+			(*cleanTargets)[target.text] = struct{}{}
 		}
 	}
 	return matches
 }
 
-// mayHaveMinASCIIDigitsAfterForDLP reports whether normalize.ForDLP(text) could
-// contain at least minimum ASCII digits. ASCII bytes never turn non-digits into
-// digits under ForDLP, and malformed UTF-8 bytes or U+FFFD normalize to U+FFFD.
-// Any other valid non-ASCII rune (such as fullwidth/Arabic digits) admits conservatively.
-func mayHaveMinASCIIDigitsAfterForDLP(text string, minimum int) bool {
-	if minimum <= 0 {
-		return true
-	}
-	digits := 0
-	for i := 0; i < len(text); {
-		b := text[i]
-		if b >= utf8.RuneSelf {
-			r, size := utf8.DecodeRuneInString(text[i:])
-			if r != utf8.RuneError {
-				return true
-			}
-			i += size
-			continue
-		}
-		if b >= '0' && b <= '9' {
-			digits++
-			if digits >= minimum {
-				return true
-			}
-		}
-		i++
-	}
-	return false
+// mayHaveCardDigitsAfterForDLP reports whether normalize.ForDLP(text) could
+// contain at least carddlp.MinDigits ASCII digits.
+func mayHaveCardDigitsAfterForDLP(text string) bool {
+	return normalize.ForDLPMayHaveMinASCIIDigits(text, carddlp.MinDigits)
 }
 
 // textURLTokens is the sole embedded-URL tokenizer, shared by card, hostname,

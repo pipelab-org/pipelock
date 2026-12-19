@@ -347,6 +347,8 @@ type Scanner struct {
 	canaryTokens              []compiledCanaryToken
 	dlpPreFilter              *dlpPreFilter
 	dlpDelta                  *dlpDeltaPlan
+	receiptProofOnce          sync.Once
+	receiptProof              *receiptFragmentPlan
 	dlpMatchingLiterals       *matchingLiterals
 	dlpCardPatternIndices     []int
 	entropyThreshold          float64
@@ -2788,8 +2790,7 @@ func appendQueryConcatTargets(targets []dlpTarget, path, rawQuery string, decode
 	if rawQuery == "" || !strings.Contains(rawQuery, "&") {
 		return targets
 	}
-	concat := orderedQueryConcat(rawQuery)
-	proseSource := orderedQueryProseSource(rawQuery)
+	concat, proseSource := orderedQueryConcatAndProse(rawQuery)
 	if decodes.keywordsActive() {
 		decodes.registerKeywordTransform(config.DLPKeywordContext(proseSource), concat, "projection")
 		decodes.registerKeywordTransform(config.DLPKeywordContext(rawQuery), concat, keywordQueryValues)
@@ -2841,23 +2842,21 @@ func appendPathQueryConcatTargets(targets []dlpTarget, path, rawQuery string, de
 	// asymmetry rather than special-casing one more encoding depth.
 	decodedPath := IterativeDecode(path)
 
-	queryConcat := orderedQueryConcat(rawQuery)
+	queryConcat, queryProse := orderedQueryConcatAndProse(rawQuery)
 
 	// Both path views are kept. The raw one preserves the previous behavior for
 	// a path whose escapes are meaningful, and the decoded one covers the
 	// multi-escaped case; they are identical for an ordinary URL and the second
 	// is then skipped.
-	seen := make(map[string]struct{}, 2)
-	for _, p := range []string{path, decodedPath} {
-		concat := stripURLNoise(p) + queryConcat
-		if concat == "" {
-			continue
+	firstConcat := stripURLNoise(path) + queryConcat
+	if firstConcat != "" {
+		targets = appendPathQueryConcatViews(targets, firstConcat, path+"\x00"+queryProse, decodes)
+	}
+	if decodedPath != path {
+		secondConcat := stripURLNoise(decodedPath) + queryConcat
+		if secondConcat != "" && secondConcat != firstConcat {
+			targets = appendPathQueryConcatViews(targets, secondConcat, decodedPath+"\x00"+queryProse, decodes)
 		}
-		if _, dup := seen[concat]; dup {
-			continue
-		}
-		seen[concat] = struct{}{}
-		targets = appendPathQueryConcatViews(targets, concat, p+"\x00"+orderedQueryProseSource(rawQuery), decodes)
 	}
 	return targets
 }
@@ -2891,9 +2890,43 @@ func orderedQueryProseSource(rawQuery string) string {
 	return orderedQueryJoin(rawQuery, "\x00")
 }
 
+func orderedQueryConcatAndProse(rawQuery string) (concat, prose string) {
+	if !strings.Contains(rawQuery, "&") {
+		_, value, _ := strings.Cut(rawQuery, "=")
+		if value == "" {
+			return "", ""
+		}
+		v := IterativeDecode(value)
+		return v, v
+	}
+	var cb, pb strings.Builder
+	cb.Grow(len(rawQuery))
+	pb.Grow(len(rawQuery))
+	rest := rawQuery
+	for {
+		pair, next, hasMore := strings.Cut(rest, "&")
+		_, value, _ := strings.Cut(pair, "=")
+		if value != "" {
+			decoded := IterativeDecode(value)
+			if pb.Len() > 0 {
+				pb.WriteByte('\x00')
+			}
+			cb.WriteString(decoded)
+			pb.WriteString(decoded)
+		}
+		if !hasMore {
+			break
+		}
+		rest = next
+	}
+	return cb.String(), pb.String()
+}
+
 func orderedQueryJoin(rawQuery, separator string) string {
 	var b strings.Builder
-	for _, pair := range strings.Split(rawQuery, "&") {
+	rest := rawQuery
+	for {
+		pair, next, hasMore := strings.Cut(rest, "&")
 		_, value, _ := strings.Cut(pair, "=")
 		if value != "" {
 			if separator != "" && b.Len() > 0 {
@@ -2901,6 +2934,10 @@ func orderedQueryJoin(rawQuery, separator string) string {
 			}
 			b.WriteString(IterativeDecode(value))
 		}
+		if !hasMore {
+			break
+		}
+		rest = next
 	}
 	return b.String()
 }
@@ -3604,15 +3641,26 @@ func appendBase64Decodes(out []decodedResult, s string, minPrefix int, probe *kn
 func (p *preparedTokens) appendBase64(out []decodedResult, s string, minPrefix int, probe *knownPrefixProbe) []decodedResult {
 	// Raw variants stop at the first byte outside both RFC 4648 alphabets;
 	// separator-stripped variants already have a bounded carrier length.
-	// Use a 3 KiB stack buffer covering every <= 4096-byte carrier with zero heap alloc.
-	var smallBase64Buffer [3072]byte
+	// Keep the short-input frame small (256 B) and use a 3 KiB stack helper for
+	// medium carriers up to 4096 bytes so short strings avoid zeroing 3 KiB.
 	decodedSize := base64DecodeScratchLen(s)
-	base64Buffer := smallBase64Buffer[:]
-	if decodedSize > len(base64Buffer) {
-		base64Buffer = make([]byte, decodedSize)
-	} else {
-		base64Buffer = base64Buffer[:decodedSize]
+	if decodedSize <= 256 {
+		var tinyBuf [256]byte
+		return p.appendBase64WithBuf(out, s, minPrefix, probe, tinyBuf[:decodedSize])
 	}
+	if decodedSize <= 3072 {
+		return p.appendBase64Medium(out, s, minPrefix, probe, decodedSize)
+	}
+	return p.appendBase64WithBuf(out, s, minPrefix, probe, make([]byte, decodedSize))
+}
+
+//go:noinline
+func (p *preparedTokens) appendBase64Medium(out []decodedResult, s string, minPrefix int, probe *knownPrefixProbe, decodedSize int) []decodedResult {
+	var smallBase64Buffer [3072]byte
+	return p.appendBase64WithBuf(out, s, minPrefix, probe, smallBase64Buffer[:decodedSize])
+}
+
+func (p *preparedTokens) appendBase64WithBuf(out []decodedResult, s string, minPrefix int, probe *knownPrefixProbe, base64Buffer []byte) []decodedResult {
 	standard := decodeBase64PaddingVariantsProbed(s, base64.StdEncoding, base64.RawStdEncoding, base64Buffer, minPrefix, probe)
 	urlSafe := standard
 	sharedBase64Alphabet := !strings.ContainsAny(s, "+/-_")
@@ -3958,8 +4006,22 @@ func appendBase32AlphabetDecodes(out []decodedResult, value string, minPrefix in
 		// Keep prefix recovery in that same input coordinate space.
 		value = strings.ReplaceAll(strings.ReplaceAll(value, "\r", ""), "\n", "")
 	}
+	if len(value) <= 256 {
+		var tinyDst [168]byte
+		var tinySrc [256]byte
+		return appendBase32AlphabetDecodesWithBuf(out, value, minPrefix, alphabets, probe, tinyDst[:], tinySrc[:])
+	}
+	return appendBase32AlphabetDecodesLarge(out, value, minPrefix, alphabets, probe)
+}
+
+//go:noinline
+func appendBase32AlphabetDecodesLarge(out []decodedResult, value string, minPrefix int, alphabets []base32Alphabet, probe *knownPrefixProbe) []decodedResult {
 	var smallDst [2600]byte
 	var smallSrc [4096]byte
+	return appendBase32AlphabetDecodesWithBuf(out, value, minPrefix, alphabets, probe, smallDst[:], smallSrc[:])
+}
+
+func appendBase32AlphabetDecodesWithBuf(out []decodedResult, value string, minPrefix int, alphabets []base32Alphabet, probe *knownPrefixProbe, smallDst, smallSrc []byte) []decodedResult {
 	var dstBuf []byte
 	var srcBuf []byte
 	for _, alphabet := range alphabets {
@@ -7955,11 +8017,12 @@ func queryValueDecodedTargetsWithDecodes(decoded string, decodes *decodingMemo) 
 		}
 	}
 	addDecoded(decoded)
-	for _, segment := range textDLPSegments(decoded) {
+	walkTextDLPSegments(decoded, func(segment string, _ int) bool {
 		if segment != decoded {
 			addDecoded(segment)
 		}
-	}
+		return true
+	})
 	// A malformed escape delimits independently encoded query runs. Keep
 	// the intact view too; this does not filter arbitrary encoding junk.
 	start := 0
@@ -8241,9 +8304,13 @@ func urlDLPTargets(parsed *url.URL, decodes *decodingMemo) []dlpTarget {
 	// Noise-strip each value to catch dot-separated keys (e.g. "s.k.-.a.n.t.-..." → "sk-ant-...").
 	// Try hex/base64/base32 decoding to catch encoded secrets
 	// (e.g. ?key=736b2d616e742d... is hex-encoded sk-ant-...).
+	var dnsQueryValues []string
 	for _, pair := range rawQuerySecurityPairs(parsed.RawQuery) {
 		key := pair.key
 		decodedKey := IterativeDecode(key)
+		if pair.hasValue && decodedKey == dnsQueryParam {
+			dnsQueryValues = append(dnsQueryValues, pair.value)
+		}
 		onceKey := normalize.QueryUnescapePartial(key)
 		targets = append(targets, dlpTarget{onceKey, dlpViewLabel("url_query_key"), ""})
 		targets = append(targets, queryValueDecodedTargetsWithDecodes(onceKey, decodes)...)
@@ -8321,10 +8388,14 @@ func urlDLPTargets(parsed *url.URL, decodes *decodingMemo) []dlpTarget {
 	// Also noise-strip the concatenation to defeat inserted garbage params
 	// (e.g., "?part1=sk-ant-&mid=%20&part2=AAAA" → "sk-ant-AAAA...").
 	targets = appendQueryConcatTargets(targets, parsed.Path, parsed.RawQuery, decodes)
-	for _, text := range dnsQueryDLPTexts(parsed.RawQuery) {
-		targets = append(targets, dlpTarget{text, dlpViewLabel("doh"), ""})
-		for _, d := range decodes.decode(text, true) {
-			targets = append(targets, dlpTarget{d.text, dlpViewLabel(d.encoding), ""})
+	for _, dnsVal := range dnsQueryValues {
+		if msg, ok := parseDNSQueryValue(dnsVal); ok {
+			for _, text := range msg.dlpTexts() {
+				targets = append(targets, dlpTarget{text, dlpViewLabel("doh"), ""})
+				for _, d := range decodes.decode(text, true) {
+					targets = append(targets, dlpTarget{d.text, dlpViewLabel(d.encoding), ""})
+				}
+			}
 		}
 	}
 

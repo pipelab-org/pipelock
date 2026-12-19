@@ -34,6 +34,9 @@ func VisitWindow(text string, yield func(Candidate) bool) bool {
 type candidateView struct{ allGroups, openEdges, strictSeparators bool }
 
 func visit(text string, view candidateView, yield func(Candidate) bool) bool {
+	if !hasCandidateDigitRun(text, view.allGroups) {
+		return false
+	}
 	for start := 0; start < len(text); {
 		if !digit(text[start]) {
 			start++
@@ -149,6 +152,34 @@ func canonical(g []int) bool {
 
 func digit(b byte) bool { return b >= '0' && b <= '9' }
 func word(b byte) bool  { return digit(b) || b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' || b == '_' }
+
+// hasCandidateDigitRun reports whether text contains any run of at least
+// MinDigits ASCII digits bridged solely by separators visit can cross.
+func hasCandidateDigitRun(text string, allGroups bool) bool {
+	run := 0
+	for i := range len(text) {
+		b := text[i]
+		if digit(b) {
+			run++
+			if run >= MinDigits {
+				return true
+			}
+			continue
+		}
+		if run == 0 {
+			continue
+		}
+		if allGroups {
+			if urlSeparator(b) || controlSeparator(b) {
+				continue
+			}
+		} else if separator(b) || controlSeparator(b) {
+			continue
+		}
+		run = 0
+	}
+	return false
+}
 
 func separator(b byte) bool {
 	return b == ' ' || b == '-' || b == '.' || b == '/' || b == '_' || b == ','

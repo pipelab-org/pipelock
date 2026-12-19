@@ -13,10 +13,13 @@ import (
 // a later window cannot pay for an unvisited earlier window.
 // One text scan owns one terminal allowance across all of its typed views.
 type assembledAllowance struct {
-	used     int
-	charged  map[string]*assembledCharges
-	registry *assembledChargeRegistry
-	delta    *assembledDeltaRegistry
+	used         int
+	charged      map[string]*assembledCharges
+	registry     *assembledChargeRegistry
+	delta        *assembledDeltaRegistry
+	firstText    string
+	firstCharges *assembledCharges
+	inlineCharge assembledCharges
 }
 
 type (
@@ -24,6 +27,7 @@ type (
 	assembledCharges  struct {
 		lanes     [5][8][]assembledInterval
 		canonical [5]*assembledCharges
+		inlineHex [2]assembledInterval
 	}
 	assembledChargeKey struct {
 		projection assembledProjection
@@ -45,21 +49,54 @@ type (
 	}
 )
 
+func (b *assembledBudget) lookupCharges(text string) *assembledCharges {
+	if b.firstCharges != nil && b.firstText == text {
+		return b.firstCharges
+	}
+	return b.charged[text]
+}
+
 func (b *assembledBudget) chargesFor(text string) *assembledCharges {
 	var replay *assembledPayload
 	if b.memo != nil {
 		replay = b.memo.replayPayload(text)
 	}
+	// Most short scans charge at most one distinct non-replay view. Keep that
+	// first source inline without allocating maps or computing five-codec
+	// fingerprints; promote into the full registry as soon as a second source
+	// or a replay payload arrives.
+	if b.registry == nil && b.charged == nil && replay == nil {
+		if b.firstCharges == nil {
+			var c *assembledCharges
+			if b.memo != nil && b.memo.assembledAllowance != nil {
+				b.memo.assembledAllowance.inlineCharge = assembledCharges{}
+				c = &b.memo.assembledAllowance.inlineCharge
+			} else {
+				c = new(assembledCharges)
+			}
+			b.firstText = text
+			b.firstCharges = c
+			return c
+		}
+		if b.firstText == text {
+			return b.firstCharges
+		}
+	}
 	if b.registry == nil {
 		b.registry = &assembledChargeRegistry{entries: make(map[assembledChargeKey][]assembledChargeEntry)}
+	}
+	if b.charged == nil {
+		b.charged = make(map[string]*assembledCharges)
+	}
+	if b.firstCharges != nil {
+		b.registerCharges(b.firstText, nil, b.firstCharges)
+		b.firstText = ""
+		b.firstCharges = nil
 	}
 	if replay != nil {
 		if c := b.registry.replays[replay]; c != nil {
 			return c
 		}
-	}
-	if b.charged == nil {
-		b.charged = make(map[string]*assembledCharges)
 	}
 	if c := b.charged[text]; replay == nil && c != nil {
 		return c
@@ -68,6 +105,11 @@ func (b *assembledBudget) chargesFor(text string) *assembledCharges {
 		return nil
 	}
 	c := new(assembledCharges)
+	b.registerCharges(text, replay, c)
+	return c
+}
+
+func (b *assembledBudget) registerCharges(text string, replay *assembledPayload, c *assembledCharges) {
 	var fp [5]assembledProjection
 	if b.memo != nil {
 		if w, ok := b.memo.lookupArenaWindow(text); ok {
@@ -123,7 +165,6 @@ func (b *assembledBudget) chargesFor(text string) *assembledCharges {
 		}
 		b.registry.replays[replay] = c
 	}
-	return c
 }
 
 func (b *assembledBudget) charge(c *assembledCharges, codec, phase, offset int) bool {
@@ -173,6 +214,40 @@ func (b *assembledBudget) charge(c *assembledCharges, codec, phase, offset int) 
 		*lane = append(*lane, assembledInterval{})
 		copy((*lane)[i+1:], (*lane)[i:])
 		(*lane)[i] = assembledInterval{offset, offset + 1}
+	}
+	return true
+}
+
+// chargeHexPhases charges offsets [0, count0) on hex phase 0 and [0, count1) on
+// hex phase 1. Callers ensure b.used+count0+count1 <= maxDecodeTotalBytes; when
+// both lanes are empty on a registered source, it records both intervals directly
+// and otherwise falls back to exact interleaved per-byte charging.
+func (b *assembledBudget) chargeHexPhases(c *assembledCharges, count0, count1 int) bool {
+	if c != nil {
+		if canonical := c.canonical[0]; canonical != nil {
+			c = canonical
+		}
+		lane0 := &c.lanes[0][0]
+		lane1 := &c.lanes[0][1]
+		if len(*lane0) == 0 && len(*lane1) == 0 && b.used+count0+count1 <= maxDecodeTotalBytes {
+			if count0 > 0 {
+				c.inlineHex[0] = assembledInterval{0, count0}
+				*lane0 = c.inlineHex[0:1:1]
+				b.used += count0
+			}
+			if count1 > 0 {
+				c.inlineHex[1] = assembledInterval{0, count1}
+				*lane1 = c.inlineHex[1:2:2]
+				b.used += count1
+			}
+			return true
+		}
+	}
+	total := count0 + count1
+	for k := range total {
+		if !b.charge(c, 0, k&1, k/2) {
+			return false
+		}
 	}
 	return true
 }

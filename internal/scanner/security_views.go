@@ -18,9 +18,23 @@ type rawQuerySecurityPair struct {
 }
 
 func rawQuerySecurityPairs(query string) []rawQuerySecurityPair {
+	if query == "" {
+		return nil
+	}
 	var values []rawQuerySecurityPair
-	for _, pair := range strings.FieldsFunc(query, func(r rune) bool { return r == '&' || r == ';' }) {
-		key, value, hasValue := strings.Cut(pair, "=")
+	start := 0
+	for i := 0; i < len(query); i++ {
+		if query[i] != '&' && query[i] != ';' {
+			continue
+		}
+		if i > start {
+			key, value, hasValue := strings.Cut(query[start:i], "=")
+			values = append(values, rawQuerySecurityPair{key: key, value: value, hasValue: hasValue})
+		}
+		start = i + 1
+	}
+	if start < len(query) {
+		key, value, hasValue := strings.Cut(query[start:], "=")
 		values = append(values, rawQuerySecurityPair{key: key, value: value, hasValue: hasValue})
 	}
 	return values

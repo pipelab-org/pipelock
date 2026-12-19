@@ -27,6 +27,9 @@ type assembledPlan struct {
 	nestedHex         bool
 	nestedMinimum     int
 	shapeGroups       [textDLPCardPatterns + 1][2][5][]assembledShapeGroup
+	shapeFlatMasks    [textDLPCardPatterns + 1][2][5][]uint64
+	shapeBiases       [textDLPCardPatterns + 1][2][5][8]uint64
+	hasRaw            [textDLPCardPatterns + 1][2][5]bool
 	shapes            []*assembledShape
 	unscreened        []int // Named residuals; these retain only historical scanner coverage.
 	admitted          []*regexp.Regexp
@@ -291,6 +294,8 @@ type (
 		decoderOnly     bool
 		charged         map[string]*assembledCharges
 		registry        *assembledChargeRegistry
+		firstText       string
+		firstCharges    *assembledCharges
 		delta           *assembledDeltaRegistry
 		used            int
 		incomplete      bool
@@ -597,12 +602,16 @@ func (s *assembledScan) produce(id int, view string, begin, finish int) bool {
 	}
 	identity := sha256.Sum256([]byte(view[begin:finish]))
 	key := assembledIdentity{pattern: id, value: identity}
-	if s.budget.produced != nil {
-		if _, exists := s.budget.produced[key]; exists {
-			return false
+	if s.budget.produced == nil {
+		s.budget.produced = make(map[assembledIdentity]struct{})
+		if s.budget.memo != nil {
+			s.budget.memo.reassemblyProduced = s.budget.produced
 		}
-		s.budget.produced[key] = struct{}{}
 	}
+	if _, exists := s.budget.produced[key]; exists {
+		return false
+	}
+	s.budget.produced[key] = struct{}{}
 	pattern := s.p.patterns[id]
 	informational := pattern.isPublicExample(view, begin, finish)
 	s.result.findings = append(s.result.findings, pattern.textDLPFinding(view, s.encoding, begin, finish, informational))
@@ -887,6 +896,16 @@ func assembledLayerWithLane(p *reassemblyPlan, text string, budget *assembledBud
 		c := &reassemblyCodecs[codec]
 		a := &p.assembled.raw[codec]
 		groups := p.assembled.shapeGroups[patternSet][decoderOnly][codec]
+		hasRaw := p.assembled.hasRaw[patternSet][decoderOnly][codec]
+		if !hasRaw && len(groups) == 0 {
+			for chunkStart := responseBodyContextCheckBytes; chunkStart < len(text); chunkStart += responseBodyContextCheckBytes {
+				if budget.strideCanceled() {
+					scan.result.stopped = true
+					return scan.result
+				}
+			}
+			continue
+		}
 		values := &c.values
 		qMask := c.quantum - 1
 		trackURLDiff := codec == 1 && skip&(1<<2) == 0
@@ -1133,6 +1152,11 @@ func assembledLayerWithLane(p *reassemblyPlan, text string, budget *assembledBud
 		}
 		hasURLDiff := false
 		nGroups := len(groups)
+		flat := p.assembled.shapeFlatMasks[patternSet][decoderOnly][codec]
+		biases := p.assembled.shapeBiases[patternSet][decoderOnly][codec]
+		width := uint(c.width)
+		expectedFlatLen := c.quantum * (1 << width) * nGroups
+		useFlat := nGroups >= 1 && nGroups <= 8 && len(flat) == expectedFlatLen
 		var g0, g1, g2, g3, g4, g5, g6, g7 *assembledShapeGroup
 		var s0, s1, s2, s3, s4, s5, s6, s7 uint64
 		if nGroups >= 1 && nGroups <= 8 {
@@ -1165,159 +1189,365 @@ func assembledLayerWithLane(p *reassemblyPlan, text string, budget *assembledBud
 				return scan.result
 			}
 			chunkEnd := min(chunkStart+responseBodyContextCheckBytes, len(text))
-			for i := chunkStart; i < chunkEnd; i++ {
-				b := text[i]
-				v := values[b]
-				if v < 0 {
-					if trackURLDiff && (b == '-' || b == '_') {
+			switch {
+			case useFlat && nGroups == 1 && !trackURLDiff:
+				b0 := biases[0]
+				for i := chunkStart; i < chunkEnd; i++ {
+					v := values[text[i]]
+					if v < 0 {
+						continue
+					}
+					symbols++
+					rawEnd = i + 1
+					if hasRaw {
+						state = a.step(state, v)
+					}
+					k0 := flat[(((symbols-1)&qMask)<<width)|int(v)]
+					s0 = ((s0 + shapeOnes) & k0) | (b0 &^ k0)
+					if h := s0 & shapeHigh; h != 0 {
+						r := (h >> 7) * 255
+						s0 = (s0 &^ r) | (b0 & r)
+						handleShapeHits(0, h, v)
+					}
+					previous = v
+					if hasRaw && state&literalAutomatonOutBit != 0 {
+						for _, hit := range a.out[state&literalAutomatonStateMask] {
+							startSymbol := symbols - hit.length
+							for phases := assembledPhaseMasks[codec][(startSymbol*c.width-hit.delta)&7]; phases != 0; phases &= phases - 1 {
+								cue(bits.TrailingZeros8(phases), hit.pattern, &hit)
+							}
+						}
+					}
+					if budget.admissionOnly && budget.admitted {
+						return reassemblyResult{}
+					}
+				}
+			case useFlat && nGroups == 3 && !trackURLDiff:
+				b0, b1, b2 := biases[0], biases[1], biases[2]
+				for i := chunkStart; i < chunkEnd; i++ {
+					v := values[text[i]]
+					if v < 0 {
+						continue
+					}
+					symbols++
+					rawEnd = i + 1
+					if hasRaw {
+						state = a.step(state, v)
+					}
+					idx := ((((symbols - 1) & qMask) << width) | int(v)) * 3
+					row := flat[idx : idx+3 : idx+3]
+					k0, k1, k2 := row[0], row[1], row[2]
+					s0 = ((s0 + shapeOnes) & k0) | (b0 &^ k0)
+					s1 = ((s1 + shapeOnes) & k1) | (b1 &^ k1)
+					s2 = ((s2 + shapeOnes) & k2) | (b2 &^ k2)
+					if (s0|s1|s2)&shapeHigh != 0 {
+						if h := s0 & shapeHigh; h != 0 {
+							r := (h >> 7) * 255
+							s0 = (s0 &^ r) | (b0 & r)
+							handleShapeHits(0, h, v)
+						}
+						if h := s1 & shapeHigh; h != 0 {
+							r := (h >> 7) * 255
+							s1 = (s1 &^ r) | (b1 & r)
+							handleShapeHits(1, h, v)
+						}
+						if h := s2 & shapeHigh; h != 0 {
+							r := (h >> 7) * 255
+							s2 = (s2 &^ r) | (b2 & r)
+							handleShapeHits(2, h, v)
+						}
+					}
+					previous = v
+					if hasRaw && state&literalAutomatonOutBit != 0 {
+						for _, hit := range a.out[state&literalAutomatonStateMask] {
+							startSymbol := symbols - hit.length
+							for phases := assembledPhaseMasks[codec][(startSymbol*c.width-hit.delta)&7]; phases != 0; phases &= phases - 1 {
+								cue(bits.TrailingZeros8(phases), hit.pattern, &hit)
+							}
+						}
+					}
+					if budget.admissionOnly && budget.admitted {
+						return reassemblyResult{}
+					}
+				}
+			case useFlat && nGroups == 3 && trackURLDiff:
+				b0, b1, b2 := biases[0], biases[1], biases[2]
+				for i := chunkStart; i < chunkEnd; i++ {
+					b := text[i]
+					v := values[b]
+					if v < 0 {
+						if b == '-' || b == '_' {
+							hasURLDiff = true
+						}
+						continue
+					}
+					if v >= 62 {
 						hasURLDiff = true
 					}
-					continue
-				}
-				if trackURLDiff && v >= 62 {
-					hasURLDiff = true
-				}
-				symbols++
-				rawEnd = i + 1
-				state = a.step(state, v)
-				pos := (symbols - 1) & qMask
-				vi := int(v)
-				switch nGroups {
-				case 0:
-				case 1:
-					if hits := g0.step(pos, vi, &s0); hits != 0 {
-						handleShapeHits(0, hits, v)
+					symbols++
+					rawEnd = i + 1
+					if hasRaw {
+						state = a.step(state, v)
 					}
-				case 2:
-					if hits := g0.step(pos, vi, &s0); hits != 0 {
-						handleShapeHits(0, hits, v)
-					}
-					if hits := g1.step(pos, vi, &s1); hits != 0 {
-						handleShapeHits(1, hits, v)
-					}
-				case 3:
-					if hits := g0.step(pos, vi, &s0); hits != 0 {
-						handleShapeHits(0, hits, v)
-					}
-					if hits := g1.step(pos, vi, &s1); hits != 0 {
-						handleShapeHits(1, hits, v)
-					}
-					if hits := g2.step(pos, vi, &s2); hits != 0 {
-						handleShapeHits(2, hits, v)
-					}
-				case 4:
-					if hits := g0.step(pos, vi, &s0); hits != 0 {
-						handleShapeHits(0, hits, v)
-					}
-					if hits := g1.step(pos, vi, &s1); hits != 0 {
-						handleShapeHits(1, hits, v)
-					}
-					if hits := g2.step(pos, vi, &s2); hits != 0 {
-						handleShapeHits(2, hits, v)
-					}
-					if hits := g3.step(pos, vi, &s3); hits != 0 {
-						handleShapeHits(3, hits, v)
-					}
-				case 5:
-					if hits := g0.step(pos, vi, &s0); hits != 0 {
-						handleShapeHits(0, hits, v)
-					}
-					if hits := g1.step(pos, vi, &s1); hits != 0 {
-						handleShapeHits(1, hits, v)
-					}
-					if hits := g2.step(pos, vi, &s2); hits != 0 {
-						handleShapeHits(2, hits, v)
-					}
-					if hits := g3.step(pos, vi, &s3); hits != 0 {
-						handleShapeHits(3, hits, v)
-					}
-					if hits := g4.step(pos, vi, &s4); hits != 0 {
-						handleShapeHits(4, hits, v)
-					}
-				case 6:
-					if hits := g0.step(pos, vi, &s0); hits != 0 {
-						handleShapeHits(0, hits, v)
-					}
-					if hits := g1.step(pos, vi, &s1); hits != 0 {
-						handleShapeHits(1, hits, v)
-					}
-					if hits := g2.step(pos, vi, &s2); hits != 0 {
-						handleShapeHits(2, hits, v)
-					}
-					if hits := g3.step(pos, vi, &s3); hits != 0 {
-						handleShapeHits(3, hits, v)
-					}
-					if hits := g4.step(pos, vi, &s4); hits != 0 {
-						handleShapeHits(4, hits, v)
-					}
-					if hits := g5.step(pos, vi, &s5); hits != 0 {
-						handleShapeHits(5, hits, v)
-					}
-				case 7:
-					if hits := g0.step(pos, vi, &s0); hits != 0 {
-						handleShapeHits(0, hits, v)
-					}
-					if hits := g1.step(pos, vi, &s1); hits != 0 {
-						handleShapeHits(1, hits, v)
-					}
-					if hits := g2.step(pos, vi, &s2); hits != 0 {
-						handleShapeHits(2, hits, v)
-					}
-					if hits := g3.step(pos, vi, &s3); hits != 0 {
-						handleShapeHits(3, hits, v)
-					}
-					if hits := g4.step(pos, vi, &s4); hits != 0 {
-						handleShapeHits(4, hits, v)
-					}
-					if hits := g5.step(pos, vi, &s5); hits != 0 {
-						handleShapeHits(5, hits, v)
-					}
-					if hits := g6.step(pos, vi, &s6); hits != 0 {
-						handleShapeHits(6, hits, v)
-					}
-				case 8:
-					if hits := g0.step(pos, vi, &s0); hits != 0 {
-						handleShapeHits(0, hits, v)
-					}
-					if hits := g1.step(pos, vi, &s1); hits != 0 {
-						handleShapeHits(1, hits, v)
-					}
-					if hits := g2.step(pos, vi, &s2); hits != 0 {
-						handleShapeHits(2, hits, v)
-					}
-					if hits := g3.step(pos, vi, &s3); hits != 0 {
-						handleShapeHits(3, hits, v)
-					}
-					if hits := g4.step(pos, vi, &s4); hits != 0 {
-						handleShapeHits(4, hits, v)
-					}
-					if hits := g5.step(pos, vi, &s5); hits != 0 {
-						handleShapeHits(5, hits, v)
-					}
-					if hits := g6.step(pos, vi, &s6); hits != 0 {
-						handleShapeHits(6, hits, v)
-					}
-					if hits := g7.step(pos, vi, &s7); hits != 0 {
-						handleShapeHits(7, hits, v)
-					}
-				default:
-					for j := range groups {
-						if hits := groups[j].step(pos, vi, &shapeStates[j]); hits != 0 {
-							handleShapeHits(j, hits, v)
+					idx := ((((symbols - 1) & qMask) << width) | int(v)) * 3
+					row := flat[idx : idx+3 : idx+3]
+					k0, k1, k2 := row[0], row[1], row[2]
+					s0 = ((s0 + shapeOnes) & k0) | (b0 &^ k0)
+					s1 = ((s1 + shapeOnes) & k1) | (b1 &^ k1)
+					s2 = ((s2 + shapeOnes) & k2) | (b2 &^ k2)
+					if (s0|s1|s2)&shapeHigh != 0 {
+						if h := s0 & shapeHigh; h != 0 {
+							r := (h >> 7) * 255
+							s0 = (s0 &^ r) | (b0 & r)
+							handleShapeHits(0, h, v)
+						}
+						if h := s1 & shapeHigh; h != 0 {
+							r := (h >> 7) * 255
+							s1 = (s1 &^ r) | (b1 & r)
+							handleShapeHits(1, h, v)
+						}
+						if h := s2 & shapeHigh; h != 0 {
+							r := (h >> 7) * 255
+							s2 = (s2 &^ r) | (b2 & r)
+							handleShapeHits(2, h, v)
 						}
 					}
-				}
-				previous = v
-				if state&literalAutomatonOutBit != 0 {
-					for _, hit := range a.out[state&literalAutomatonStateMask] {
-						startSymbol := symbols - hit.length
-						for phases := assembledPhaseMasks[codec][(startSymbol*c.width-hit.delta)&7]; phases != 0; phases &= phases - 1 {
-							cue(bits.TrailingZeros8(phases), hit.pattern, &hit)
+					previous = v
+					if hasRaw && state&literalAutomatonOutBit != 0 {
+						for _, hit := range a.out[state&literalAutomatonStateMask] {
+							startSymbol := symbols - hit.length
+							for phases := assembledPhaseMasks[codec][(startSymbol*c.width-hit.delta)&7]; phases != 0; phases &= phases - 1 {
+								cue(bits.TrailingZeros8(phases), hit.pattern, &hit)
+							}
 						}
 					}
+					if budget.admissionOnly && budget.admitted {
+						return reassemblyResult{}
+					}
 				}
-				if budget.admissionOnly && budget.admitted {
-					return reassemblyResult{}
+			case useFlat && nGroups == 6 && !trackURLDiff:
+				b0, b1, b2, b3, b4, b5 := biases[0], biases[1], biases[2], biases[3], biases[4], biases[5]
+				for i := chunkStart; i < chunkEnd; i++ {
+					v := values[text[i]]
+					if v < 0 {
+						continue
+					}
+					symbols++
+					rawEnd = i + 1
+					if hasRaw {
+						state = a.step(state, v)
+					}
+					idx := ((((symbols - 1) & qMask) << width) | int(v)) * 6
+					row := flat[idx : idx+6 : idx+6]
+					k0, k1, k2, k3, k4, k5 := row[0], row[1], row[2], row[3], row[4], row[5]
+					s0 = ((s0 + shapeOnes) & k0) | (b0 &^ k0)
+					s1 = ((s1 + shapeOnes) & k1) | (b1 &^ k1)
+					s2 = ((s2 + shapeOnes) & k2) | (b2 &^ k2)
+					s3 = ((s3 + shapeOnes) & k3) | (b3 &^ k3)
+					s4 = ((s4 + shapeOnes) & k4) | (b4 &^ k4)
+					s5 = ((s5 + shapeOnes) & k5) | (b5 &^ k5)
+					if (s0|s1|s2|s3|s4|s5)&shapeHigh != 0 {
+						if h := s0 & shapeHigh; h != 0 {
+							r := (h >> 7) * 255
+							s0 = (s0 &^ r) | (b0 & r)
+							handleShapeHits(0, h, v)
+						}
+						if h := s1 & shapeHigh; h != 0 {
+							r := (h >> 7) * 255
+							s1 = (s1 &^ r) | (b1 & r)
+							handleShapeHits(1, h, v)
+						}
+						if h := s2 & shapeHigh; h != 0 {
+							r := (h >> 7) * 255
+							s2 = (s2 &^ r) | (b2 & r)
+							handleShapeHits(2, h, v)
+						}
+						if h := s3 & shapeHigh; h != 0 {
+							r := (h >> 7) * 255
+							s3 = (s3 &^ r) | (b3 & r)
+							handleShapeHits(3, h, v)
+						}
+						if h := s4 & shapeHigh; h != 0 {
+							r := (h >> 7) * 255
+							s4 = (s4 &^ r) | (b4 & r)
+							handleShapeHits(4, h, v)
+						}
+						if h := s5 & shapeHigh; h != 0 {
+							r := (h >> 7) * 255
+							s5 = (s5 &^ r) | (b5 & r)
+							handleShapeHits(5, h, v)
+						}
+					}
+					previous = v
+					if hasRaw && state&literalAutomatonOutBit != 0 {
+						for _, hit := range a.out[state&literalAutomatonStateMask] {
+							startSymbol := symbols - hit.length
+							for phases := assembledPhaseMasks[codec][(startSymbol*c.width-hit.delta)&7]; phases != 0; phases &= phases - 1 {
+								cue(bits.TrailingZeros8(phases), hit.pattern, &hit)
+							}
+						}
+					}
+					if budget.admissionOnly && budget.admitted {
+						return reassemblyResult{}
+					}
+				}
+			default:
+				for i := chunkStart; i < chunkEnd; i++ {
+					b := text[i]
+					v := values[b]
+					if v < 0 {
+						if trackURLDiff && (b == '-' || b == '_') {
+							hasURLDiff = true
+						}
+						continue
+					}
+					if trackURLDiff && v >= 62 {
+						hasURLDiff = true
+					}
+					symbols++
+					rawEnd = i + 1
+					if hasRaw {
+						state = a.step(state, v)
+					}
+					pos := (symbols - 1) & qMask
+					vi := int(v)
+					switch nGroups {
+					case 0:
+					case 1:
+						if hits := g0.step(pos, vi, &s0); hits != 0 {
+							handleShapeHits(0, hits, v)
+						}
+					case 2:
+						if hits := g0.step(pos, vi, &s0); hits != 0 {
+							handleShapeHits(0, hits, v)
+						}
+						if hits := g1.step(pos, vi, &s1); hits != 0 {
+							handleShapeHits(1, hits, v)
+						}
+					case 3:
+						if hits := g0.step(pos, vi, &s0); hits != 0 {
+							handleShapeHits(0, hits, v)
+						}
+						if hits := g1.step(pos, vi, &s1); hits != 0 {
+							handleShapeHits(1, hits, v)
+						}
+						if hits := g2.step(pos, vi, &s2); hits != 0 {
+							handleShapeHits(2, hits, v)
+						}
+					case 4:
+						if hits := g0.step(pos, vi, &s0); hits != 0 {
+							handleShapeHits(0, hits, v)
+						}
+						if hits := g1.step(pos, vi, &s1); hits != 0 {
+							handleShapeHits(1, hits, v)
+						}
+						if hits := g2.step(pos, vi, &s2); hits != 0 {
+							handleShapeHits(2, hits, v)
+						}
+						if hits := g3.step(pos, vi, &s3); hits != 0 {
+							handleShapeHits(3, hits, v)
+						}
+					case 5:
+						if hits := g0.step(pos, vi, &s0); hits != 0 {
+							handleShapeHits(0, hits, v)
+						}
+						if hits := g1.step(pos, vi, &s1); hits != 0 {
+							handleShapeHits(1, hits, v)
+						}
+						if hits := g2.step(pos, vi, &s2); hits != 0 {
+							handleShapeHits(2, hits, v)
+						}
+						if hits := g3.step(pos, vi, &s3); hits != 0 {
+							handleShapeHits(3, hits, v)
+						}
+						if hits := g4.step(pos, vi, &s4); hits != 0 {
+							handleShapeHits(4, hits, v)
+						}
+					case 6:
+						if hits := g0.step(pos, vi, &s0); hits != 0 {
+							handleShapeHits(0, hits, v)
+						}
+						if hits := g1.step(pos, vi, &s1); hits != 0 {
+							handleShapeHits(1, hits, v)
+						}
+						if hits := g2.step(pos, vi, &s2); hits != 0 {
+							handleShapeHits(2, hits, v)
+						}
+						if hits := g3.step(pos, vi, &s3); hits != 0 {
+							handleShapeHits(3, hits, v)
+						}
+						if hits := g4.step(pos, vi, &s4); hits != 0 {
+							handleShapeHits(4, hits, v)
+						}
+						if hits := g5.step(pos, vi, &s5); hits != 0 {
+							handleShapeHits(5, hits, v)
+						}
+					case 7:
+						if hits := g0.step(pos, vi, &s0); hits != 0 {
+							handleShapeHits(0, hits, v)
+						}
+						if hits := g1.step(pos, vi, &s1); hits != 0 {
+							handleShapeHits(1, hits, v)
+						}
+						if hits := g2.step(pos, vi, &s2); hits != 0 {
+							handleShapeHits(2, hits, v)
+						}
+						if hits := g3.step(pos, vi, &s3); hits != 0 {
+							handleShapeHits(3, hits, v)
+						}
+						if hits := g4.step(pos, vi, &s4); hits != 0 {
+							handleShapeHits(4, hits, v)
+						}
+						if hits := g5.step(pos, vi, &s5); hits != 0 {
+							handleShapeHits(5, hits, v)
+						}
+						if hits := g6.step(pos, vi, &s6); hits != 0 {
+							handleShapeHits(6, hits, v)
+						}
+					case 8:
+						if hits := g0.step(pos, vi, &s0); hits != 0 {
+							handleShapeHits(0, hits, v)
+						}
+						if hits := g1.step(pos, vi, &s1); hits != 0 {
+							handleShapeHits(1, hits, v)
+						}
+						if hits := g2.step(pos, vi, &s2); hits != 0 {
+							handleShapeHits(2, hits, v)
+						}
+						if hits := g3.step(pos, vi, &s3); hits != 0 {
+							handleShapeHits(3, hits, v)
+						}
+						if hits := g4.step(pos, vi, &s4); hits != 0 {
+							handleShapeHits(4, hits, v)
+						}
+						if hits := g5.step(pos, vi, &s5); hits != 0 {
+							handleShapeHits(5, hits, v)
+						}
+						if hits := g6.step(pos, vi, &s6); hits != 0 {
+							handleShapeHits(6, hits, v)
+						}
+						if hits := g7.step(pos, vi, &s7); hits != 0 {
+							handleShapeHits(7, hits, v)
+						}
+					default:
+						for j := range groups {
+							if hits := groups[j].step(pos, vi, &shapeStates[j]); hits != 0 {
+								handleShapeHits(j, hits, v)
+							}
+						}
+					}
+					previous = v
+					if hasRaw && state&literalAutomatonOutBit != 0 {
+						for _, hit := range a.out[state&literalAutomatonStateMask] {
+							startSymbol := symbols - hit.length
+							for phases := assembledPhaseMasks[codec][(startSymbol*c.width-hit.delta)&7]; phases != 0; phases &= phases - 1 {
+								cue(bits.TrailingZeros8(phases), hit.pattern, &hit)
+							}
+						}
+					}
+					if budget.admissionOnly && budget.admitted {
+						return reassemblyResult{}
+					}
 				}
 			}
 		}

@@ -58,6 +58,11 @@ type segmentTable struct {
 type segmentTables struct {
 	dlp      segmentTable
 	matching [2]segmentTable // index 1 recomposes with NFC, index 0 does not
+	// dlpNoDigit marks non-ASCII scalars < inertRuneLimit that cannot produce an
+	// ASCII digit under ForDLP and cannot combine backward across an NFKC
+	// boundary (either stripped before NFKC, or NFKC BoundaryBefore with zero
+	// ASCII digits in forDLPFull(string(r))).
+	dlpNoDigit [inertRuneLimit / 64]uint64
 }
 
 var segmentTablesOnce = sync.OnceValue(buildSegmentTables)
@@ -70,7 +75,11 @@ func buildSegmentTables() *segmentTables {
 	for r := rune(0); r < inertRuneLimit; r++ {
 		single := string(r)
 		isolated := boundaryIsolated(r)
-		t.dlp.fill(r, forDLPFull(single), isolated && !isDLPStripped(r))
+		dlpOut := forDLPFull(single)
+		t.dlp.fill(r, dlpOut, isolated && !isDLPStripped(r))
+		if r >= utf8.RuneSelf && (isDLPStripped(r) || (norm.NFKC.PropertiesString(single).BoundaryBefore() && !containsASCIIDigit(dlpOut))) {
+			t.dlpNoDigit[r/64] |= uint64(1) << (r % 64)
+		}
 		for i, recompose := range []bool{false, true} {
 			t.matching[i].fill(r, matchingNormalizeFull(single, recompose), isolated && !isMatchingStripped(r))
 		}
@@ -147,6 +156,65 @@ func isMatchingStripped(r rune) bool {
 
 func isDLPStripped(r rune) bool {
 	return isDLPControl(r) || isExoticWhitespace(r)
+}
+
+func containsASCIIDigit(s string) bool {
+	for i := range len(s) {
+		if s[i] >= '0' && s[i] <= '9' {
+			return true
+		}
+	}
+	return false
+}
+
+// ForDLPMayHaveMinASCIIDigits reports whether ForDLP(text) could contain at
+// least minimum ASCII digits. ASCII bytes never turn non-digits into digits
+// under ForDLP, malformed UTF-8 becomes U+FFFD, and any non-ASCII scalar that
+// is either stripped before NFKC or has NFKC BoundaryBefore with zero ASCII
+// digits in its isolated DLP output cannot contribute a digit or compose
+// backward. Any other non-ASCII scalar admits conservatively.
+func ForDLPMayHaveMinASCIIDigits(text string, minimum int) bool {
+	if minimum <= 0 {
+		return true
+	}
+	var tables *segmentTables
+	digits := 0
+	for i := 0; i < len(text); {
+		b := text[i]
+		if b < utf8.RuneSelf {
+			if b >= '0' && b <= '9' {
+				digits++
+				if digits >= minimum {
+					return true
+				}
+			}
+			i++
+			continue
+		}
+		if b < 0xc2 || b >= 0xf5 {
+			i++
+			continue
+		}
+		r, size := utf8.DecodeRuneInString(text[i:])
+		if r == utf8.RuneError {
+			i += size
+			continue
+		}
+		if r < inertRuneLimit {
+			if tables == nil {
+				tables = segmentTablesOnce()
+			}
+			if tables.dlpNoDigit[r/64]&(uint64(1)<<(r%64)) != 0 {
+				i += size
+				continue
+			}
+		} else if isDLPStripped(r) {
+			i += size
+			continue
+		}
+		return true
+	}
+	return false
 }
 
 func (t *segmentTable) isInert(r rune) bool {

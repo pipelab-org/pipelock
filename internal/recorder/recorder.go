@@ -2186,6 +2186,7 @@ func NewWithScanner(cfg Config, sc *scanner.Scanner, key ed25519.PrivateKey) (*R
 			_ = r.Close()
 			return nil, err
 		}
+		cached.SetFragmentCleanProver(sc.ProveReceiptFragmentsClean)
 		r.contentCache = cached
 		r.contentDetector = nil
 		r.contentScanSlots = make(chan struct{}, runtime.GOMAXPROCS(0))

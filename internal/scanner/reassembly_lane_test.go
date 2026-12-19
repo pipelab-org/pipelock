@@ -228,7 +228,7 @@ func TestReassemblyUnicodeShapeRun(t *testing.T) {
 					if result.incomplete || found != complete {
 						t.Fatalf("fold=%q complete=%v codec=%d phase=%d: %+v", folded, complete, codec, phase, result)
 					}
-					if charges := budget.charged[body]; !complete && charges != nil && len(charges.lanes[codec][phase]) != 0 {
+					if charges := budget.lookupCharges(body); !complete && charges != nil && len(charges.lanes[codec][phase]) != 0 {
 						t.Fatalf("isolated folded rune admitted its decoded lane: fold=%q codec=%d phase=%d", folded, codec, phase)
 					}
 				}
@@ -288,7 +288,7 @@ func TestReassemblyShapeMinimum(t *testing.T) {
 			if result.incomplete || len(result.findings) > 0 {
 				t.Fatal("short class run changed decision", codec, phase, result)
 			}
-			if charges := budget.charged[body]; charges != nil && len(charges.lanes[codec][phase]) != 0 {
+			if charges := budget.lookupCharges(body); charges != nil && len(charges.lanes[codec][phase]) != 0 {
 				t.Fatal("short class run admitted its lane", codec, phase)
 			}
 		}

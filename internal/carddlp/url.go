@@ -16,19 +16,99 @@ import (
 // prose is intentionally excluded. Keep every consumer on this one grammar.
 const URLPattern = `(?i)\b(?:https?|wss?|s?ftp|ftps|file)://[^\s"'<>\\]+`
 
-var (
-	// Both probes derive from the sole URL grammar. The first only locates
-	// a scheme ending at a known delimiter; the second keeps the full match
-	// anchored so a malformed candidate cannot rescan the remaining body.
-	urlSchemePrefixRE = regexp.MustCompile(strings.SplitN(URLPattern, "://", 2)[0] + "://$")
-	// The prefix probe already checked the original word boundary. Repeating
-	// it after slicing would change Unicode simple-fold schemes such as ſftp.
-	urlTokenStartRE = regexp.MustCompile(`\A(?:` + strings.Replace(URLPattern, `\b`, "", 1) + `)`)
-)
+// urlSchemePrefixRE derives from the sole URL grammar and handles non-ASCII
+// scheme prefixes (such as Unicode simple-fold ſftp). ASCII prefixes use the
+// exact byte matcher below.
+var urlSchemePrefixRE = regexp.MustCompile(strings.SplitN(URLPattern, "://", 2)[0] + "://$")
 
 // https is the longest scheme in URLPattern. The grammar parity test checks
 // this bound independently, including future edits to that grammar.
 const maxURLSchemeRunes = len("https")
+
+var urlTokenStopBytes = func() (stop [256]bool) {
+	// Exact RE2 \s ([\t\n\f\r ]) plus "'<>\ from URLPattern's [^\s"'<>\\]+.
+	for _, b := range []byte{' ', '\t', '\n', '\f', '\r', '"', '\'', '<', '>', '\\'} {
+		stop[b] = true
+	}
+	return stop
+}()
+
+func isASCIIWordByte(b byte) bool {
+	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
+}
+
+func isASCIITrailByte(b byte) bool {
+	return b == '.' || b == ',' || b == ';' || b == ':' || b == ')' || b == ']' || b == '}'
+}
+
+func equalFoldASCII(s, lower string) bool {
+	if len(s) != len(lower) {
+		return false
+	}
+	for i := range len(lower) {
+		c := s[i]
+		if c >= 'A' && c <= 'Z' {
+			c += 'a' - 'A'
+		}
+		if c != lower[i] {
+			return false
+		}
+	}
+	return true
+}
+
+// matchURLSchemeStart matches urlSchemePrefixRE against text[probeStart:colon+3].
+// When text[probeStart:colon] is pure ASCII, it matches directly without invoking
+// the regexp engine; any non-ASCII byte falls back to urlSchemePrefixRE.
+func matchURLSchemeStart(text string, probeStart, colon int) (int, bool) {
+	for i := probeStart; i < colon; i++ {
+		if text[i] >= utf8.RuneSelf {
+			loc := urlSchemePrefixRE.FindStringIndex(text[probeStart : colon+3])
+			if loc == nil {
+				return 0, false
+			}
+			return probeStart + loc[0], true
+		}
+	}
+	// Check exact schemes from URLPattern: https?, wss?, s?ftp, ftps, file.
+	// Only ftp is a suffix of another scheme (sftp), and a word byte ('s')
+	// before ftp forbids \b unless sftp itself starts at a word boundary.
+	avail := colon - probeStart
+	if avail >= 5 && equalFoldASCII(text[colon-5:colon], "https") {
+		start := colon - 5
+		if start == 0 || !isASCIIWordByte(text[start-1]) {
+			return start, true
+		}
+		return 0, false
+	}
+	if avail >= 4 {
+		s4 := text[colon-4 : colon]
+		if equalFoldASCII(s4, "http") || equalFoldASCII(s4, "sftp") || equalFoldASCII(s4, "ftps") || equalFoldASCII(s4, "file") {
+			start := colon - 4
+			if start == 0 || !isASCIIWordByte(text[start-1]) {
+				return start, true
+			}
+			return 0, false
+		}
+	}
+	if avail >= 3 {
+		s3 := text[colon-3 : colon]
+		if equalFoldASCII(s3, "wss") || equalFoldASCII(s3, "ftp") {
+			start := colon - 3
+			if start == 0 || !isASCIIWordByte(text[start-1]) {
+				return start, true
+			}
+			return 0, false
+		}
+	}
+	if avail >= 2 && equalFoldASCII(text[colon-2:colon], "ws") {
+		start := colon - 2
+		if start == 0 || !isASCIIWordByte(text[start-1]) {
+			return start, true
+		}
+	}
+	return 0, false
+}
 
 // URLSpan locates an embedded URL in the supplied text, using byte offsets.
 type URLSpan struct{ Start, End int }
@@ -45,37 +125,69 @@ func URLSpans(text string) []URLSpan {
 		// Keep a full rune of preceding context so the probe cannot invent a
 		// word boundary at the beginning of its bounded window.
 		probeStart := max(0, colon-(maxURLSchemeRunes+1)*utf8.UTFMax)
-		loc := urlSchemePrefixRE.FindStringIndex(text[probeStart : colon+3])
-		if loc == nil {
+		start, ok := matchURLSchemeStart(text, probeStart, colon)
+		if !ok {
 			at = colon + 1
 			continue
 		}
-		start := probeStart + loc[0]
-		full := urlTokenStartRE.FindStringIndex(text[start:])
-		if full == nil {
+		bodyStart := colon + 3
+		end := bodyStart
+		for end < len(text) && !urlTokenStopBytes[text[end]] {
+			end++
+		}
+		if end == bodyStart {
 			at = colon + 1
 			continue
 		}
-		end := start + full[1]
 		at = end
-		token := text[start:end]
-		balance := map[byte]int{
-			')': strings.Count(token, ")") - strings.Count(token, "("),
-			']': strings.Count(token, "]") - strings.Count(token, "["),
-			'}': strings.Count(token, "}") - strings.Count(token, "{"),
-		}
-		for end > start {
-			last := text[end-1]
-			if strings.ContainsRune(".,;:", rune(last)) {
-				end--
-				continue
+		if end > start && isASCIITrailByte(text[end-1]) {
+			var balParen, balBracket, balBrace int
+			counted := false
+			for end > start {
+				last := text[end-1]
+				if last == '.' || last == ',' || last == ';' || last == ':' {
+					end--
+					continue
+				}
+				if last != ')' && last != ']' && last != '}' {
+					break
+				}
+				if !counted {
+					for i := start; i < at; i++ {
+						switch text[i] {
+						case ')':
+							balParen++
+						case '(':
+							balParen--
+						case ']':
+							balBracket++
+						case '[':
+							balBracket--
+						case '}':
+							balBrace++
+						case '{':
+							balBrace--
+						}
+					}
+					counted = true
+				}
+				if last == ')' && balParen > 0 {
+					balParen--
+					end--
+					continue
+				}
+				if last == ']' && balBracket > 0 {
+					balBracket--
+					end--
+					continue
+				}
+				if last == '}' && balBrace > 0 {
+					balBrace--
+					end--
+					continue
+				}
+				break
 			}
-			if balance[last] > 0 {
-				balance[last]--
-				end--
-				continue
-			}
-			break
 		}
 		spans = append(spans, URLSpan{start, end})
 	}

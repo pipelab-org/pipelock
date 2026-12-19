@@ -53,7 +53,7 @@ func TestScreenEdges(t *testing.T) {
 func TestScreenFallback(t *testing.T) {
 	re := regexp.MustCompile("a{300}b")
 	s := new(Budget).New(re)
-	if !s.Maybe(re, strings.Repeat("a", 300)) || len(s.d.states) != maxStates {
+	if !s.Maybe(re, strings.Repeat("a", 300)) || s.d.Load().count != maxStates {
 		t.Fatal("state overflow did not defer")
 	}
 	original := regexp.MustCompile("a")
@@ -61,13 +61,13 @@ func TestScreenFallback(t *testing.T) {
 	if bound.Maybe(original, "z") || !bound.Maybe(regexp.MustCompile("z"), "z") {
 		t.Fatal("stale program")
 	}
-	if !new(Budget).compile("[").run("") || new(Budget).compile(strings.Repeat("a{1000}", 17)).walk != nil {
+	if !new(Budget).compile("[").runFrom("", start, 0) || new(Budget).compile(strings.Repeat("a{1000}", 17)).walk != nil {
 		t.Fatal("unsupported program")
 	}
 	d := new(Budget).compile("a")
 	d.walk.generation = ^uint32(0)
 	d.walk.marks[d.walk.prog.Start] = 1
-	if !d.run("a") {
+	if !d.runFrom("a", start, 0) {
 		t.Fatal("generation wrap lost a match")
 	}
 	if d.intern(' ', make([]uint32, 1)) == maybe {
@@ -80,7 +80,7 @@ func TestScreenFallback(t *testing.T) {
 	if d.intern(' ', wide) != maybe {
 		t.Fatal("wide frontier retained")
 	}
-	if !new(Budget).compile("é{300}").run(strings.Repeat("é", 280)) {
+	if !new(Budget).compile("é{300}").runFrom(strings.Repeat("é", 280), start, 0) {
 		t.Fatal("unicode overflow")
 	}
 }
@@ -88,14 +88,24 @@ func TestScreenFallback(t *testing.T) {
 func TestScreenConcurrent(t *testing.T) {
 	re := regexp.MustCompile("(?im)^k.*end$")
 	s := new(Budget).New(re)
+	// Warm ASCII transitions first so concurrent readers exercise runFast
+	// alongside writers encountering non-ASCII and uncached transitions.
+	if s.Maybe(re, "ordinary text") {
+		t.Fatal("unexpected match on ordinary text")
+	}
 	var wg sync.WaitGroup
 	for range 16 {
 		wg.Go(func() {
 			for range 50 {
-				s.Maybe(re, "ordinary text")
+				if s.Maybe(re, "ordinary text") {
+					t.Error("false positive on warm ASCII")
+				}
 				if !s.Maybe(re, "plain\nK line END") {
 					t.Error("lost match")
 				}
+				// Cold ASCII may return true on TryLock contention; exercise
+				// concurrent state publication alongside warm readers.
+				s.Maybe(re, "other ascii line")
 			}
 		})
 	}
@@ -109,12 +119,42 @@ func TestBudgetFallback(t *testing.T) {
 	}
 	re := regexp.MustCompile("a")
 	screen := b.New(re)
-	if !screen.Maybe(re, "b") || screen.d.walk != nil {
+	if !screen.Maybe(re, "b") || screen.d.Load().walk != nil || screen.d.Load().states != nil {
 		t.Fatal("program cached beyond cap")
 	}
 	d := new(Budget).compile("a")
 	d.budget.used.Store(maxBytes)
-	if !d.run("b") {
+	if !d.runFrom("b", start, 0) {
 		t.Fatal("state cached beyond cap")
+	}
+}
+
+func TestRunFastResumeCheckpoint(t *testing.T) {
+	re := regexp.MustCompile("z")
+	s := new(Budget).New(re)
+	prefix := strings.Repeat("x", 1024)
+	if s.Maybe(re, prefix) {
+		t.Fatal("unexpected match on ASCII prefix")
+	}
+	d := s.d.Load()
+	if d == nil {
+		t.Fatal("expected compiled machine")
+	}
+	withUnicode := prefix + "é"
+	stateID, pos, _, ok := d.runFast(withUnicode)
+	if ok {
+		t.Fatal("expected runFast to stop at non-ASCII suffix")
+	}
+	if pos != len(prefix) {
+		t.Fatalf("expected checkpoint at byte %d, got %d", len(prefix), pos)
+	}
+	if stateID < start {
+		t.Fatalf("expected valid state checkpoint >= %d, got %d", start, stateID)
+	}
+	if s.Maybe(re, withUnicode) {
+		t.Fatal("unexpected match on prefix + non-ASCII")
+	}
+	if !s.Maybe(re, withUnicode+"z") {
+		t.Fatal("expected match after resumed non-ASCII suffix")
 	}
 }

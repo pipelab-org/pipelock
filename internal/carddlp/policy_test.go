@@ -10,8 +10,10 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"fmt"
+	"reflect"
 	"strings"
 	"testing"
+	"unicode/utf8"
 
 	"github.com/luckyPipewrench/pipelock/internal/cardtest"
 )
@@ -272,6 +274,206 @@ func TestCardReceiptUUIDShape(t *testing.T) {
 	} {
 		if got := canonicalUUID(tc.token); got != tc.want {
 			t.Errorf("UUID %q=%v want=%v", tc.token, got, tc.want)
+		}
+	}
+}
+
+func referencePaymentToken(token string) bool {
+	first := strings.IndexFunc(token, func(r rune) bool { return r >= '0' && r <= '9' })
+	if first <= 0 || !CorroboratedKey(strings.TrimRight(token[:first], "-_/")) {
+		return false
+	}
+	for i := first; i < len(token); i++ {
+		if asciiLetter(token[i]) {
+			return false
+		}
+	}
+	return true
+}
+
+func referenceStrictIdentifierSpans(text string) []identifierSpan {
+	var spans []identifierSpan
+	opaque := func(token string) bool {
+		letters := strings.IndexFunc(token, func(r rune) bool { return r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' }) >= 0
+		return letters && !referencePaymentToken(token) || canonicalUUID(token)
+	}
+	for start := 0; start < len(text); {
+		if !identifierByte(text[start]) {
+			start++
+			continue
+		}
+		end := start + 1
+		for end < len(text) && identifierByte(text[end]) {
+			end++
+		}
+		token := text[start:end]
+		if !strings.Contains(token, "/") || encodedDigestToken(token) {
+			if opaque(token) {
+				spans = append(spans, identifierSpan{start, end})
+			}
+		} else {
+			offset := start
+			for _, part := range strings.Split(token, "/") {
+				if opaque(part) {
+					spans = append(spans, identifierSpan{offset, offset + len(part)})
+				}
+				offset += len(part) + 1
+			}
+		}
+		start = end
+	}
+	return spans
+}
+
+func referenceVisitStrictNormalized(text string, yield func(Candidate) bool) bool {
+	if Visit(text, false, func(c Candidate) bool {
+		if c.PublicExample || IsPublicTestPAN(c.Digits) {
+			return false
+		}
+		return yield(c)
+	}) {
+		return true
+	}
+	var run strings.Builder
+	var offsets []int
+	flush := func() bool {
+		digits := run.String()
+		if len(digits) < MinDigits {
+			run.Reset()
+			offsets = offsets[:0]
+			return false
+		}
+		publicEnds := make([]int, len(digits))
+		for public := range publicTestPANs {
+			for offset := 0; offset < len(digits); {
+				i := strings.Index(digits[offset:], public)
+				if i < 0 {
+					break
+				}
+				i += offset
+				for start := i; start+MinDigits <= i+len(public); start++ {
+					publicEnds[start] = max(publicEnds[start], i+len(public))
+				}
+				offset = i + 1
+			}
+		}
+		for start := 0; start < len(digits); start++ {
+			for size := MinDigits; size <= MaxDigits && start+size <= len(digits); size++ {
+				value := digits[start : start+size]
+				public := start+size <= publicEnds[start]
+				if !public && ValidCardNumber(value) && !IsPublicTestPAN(value) && yield(Candidate{Start: offsets[start], End: offsets[start+size-1] + 1, Digits: value}) {
+					return true
+				}
+			}
+		}
+		run.Reset()
+		offsets = offsets[:0]
+		return false
+	}
+	barriers := referenceStrictIdentifierSpans(text)
+	nextBarrier := 0
+	for i := 0; i < len(text); {
+		if nextBarrier < len(barriers) && i == barriers[nextBarrier].start {
+			if flush() {
+				return true
+			}
+			i = barriers[nextBarrier].end
+			nextBarrier++
+			continue
+		}
+		size := 1
+		switch {
+		case digit(text[i]):
+			run.WriteByte(text[i])
+			offsets = append(offsets, i)
+		case separator(text[i]) || controlSeparator(text[i]):
+		default:
+			var unicodeSeparator bool
+			if text[i] >= utf8.RuneSelf {
+				var r rune
+				r, size = utf8.DecodeRuneInString(text[i:])
+				unicodeSeparator = strictUnicodeSeparator(r)
+			}
+			if !unicodeSeparator && flush() {
+				return true
+			}
+		}
+		i += size
+	}
+	return flush()
+}
+
+func TestVisitStrictNormalizedReferenceParity(t *testing.T) {
+	pan16 := cardtest.Issuer("4019", 16)
+	pan14 := cardtest.Issuer("3019", 14)
+	visaTestPAN := "4" + strings.Repeat("1", 15)
+	digest32 := base64.RawStdEncoding.EncodeToString(make([]byte, 32))
+	sum64 := sha512.Sum512([]byte("strict-parity-digest"))
+	digest64 := base64.RawStdEncoding.EncodeToString(sum64[:])
+	letterDigestBytes := make([]byte, 32)
+	for i := range letterDigestBytes {
+		letterDigestBytes[i] = 0x41
+	}
+	letterDigest := base64.RawStdEncoding.EncodeToString(letterDigestBytes)
+
+	corpus := []string{
+		"",
+		"s1-r174299982-m000042 https://api.vendor.example/v1/items/42 forward_response outcome allow",
+		"card-" + cardtest.Grouped(pan16, "-"),
+		"card-" + cardtest.Grouped(pan16, "-") + "a",
+		"card-" + pan14 + "/suffix",
+		"folder/" + cardtest.Grouped(pan16, "-"),
+		cardtest.Grouped(pan16[:8], "-") + "/-abc-" + cardtest.Grouped(pan16[8:], "-"),
+		cardtest.Grouped(pan16[:8], "-") + "/----/" + cardtest.Grouped(pan16[8:], "-"),
+		cardtest.Grouped(pan16, "-") + "/",
+		"11111111-1111-4111-8111-111111111111/" + pan16,
+		"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa " + pan16,
+		pan16[:8] + "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa" + pan16[8:],
+		digest32 + " " + pan16,
+		digest64 + "/" + pan14,
+		pan16[:8] + letterDigest + pan16[8:],
+		cardtest.Grouped(pan16, "\u2212"),
+		cardtest.Grouped(pan14, "\u00a0"),
+		strings.Repeat("0", 40) + pan16 + strings.Repeat("9", 30),
+		visaTestPAN + pan16,
+		pan16[8:] + pan16 + pan16[:8] + "_" + pan16[8:] + pan16[8:] + " ",
+		"prefix/alpha/beta/gamma/" + pan16[:8] + "\u2013" + pan16[8:],
+	}
+
+	state := 0x20261218
+	nextInt := func(n int) int {
+		state = (state*1103515245 + 12345) & 0x7fffffff
+		return (state >> 16) % n
+	}
+	pieces := []string{
+		"card-", "visa_", "req-", "s1-r99182-m000042", "abc", "----", "/", "+", "_", "-", " ", "\t", "\u2212", "\u00a0",
+		pan16, pan14, pan16[:8], pan16[8:], visaTestPAN,
+		"11111111-1111-4111-8111-111111111111", "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+		digest32, digest64, letterDigest, "0123", "4567", "89", "a",
+	}
+	for range 300 {
+		var b strings.Builder
+		count := 2 + nextInt(8)
+		for range count {
+			b.WriteString(pieces[nextInt(len(pieces))])
+		}
+		corpus = append(corpus, b.String())
+	}
+
+	for i, text := range corpus {
+		for _, stopAfter := range []int{0, 1, 2} {
+			var want, got []Candidate
+			wantRet := referenceVisitStrictNormalized(text, func(c Candidate) bool {
+				want = append(want, c)
+				return stopAfter > 0 && len(want) >= stopAfter
+			})
+			gotRet := VisitStrictNormalized(text, func(c Candidate) bool {
+				got = append(got, c)
+				return stopAfter > 0 && len(got) >= stopAfter
+			})
+			if gotRet != wantRet || !reflect.DeepEqual(got, want) {
+				t.Fatalf("case %d (stopAfter=%d) text=%q:\ngot  ret=%v cands=%+v\nwant ret=%v cands=%+v", i, stopAfter, text, gotRet, got, wantRet, want)
+			}
 		}
 	}
 }

@@ -98,17 +98,37 @@ func VisitStrict(text string, yield func(Candidate) bool) bool {
 	return VisitStrictNormalized(normalize.ForCardText(text), yield)
 }
 
+// hasStrictCardDigitRun reports whether text contains any run of at least
+// MinDigits ASCII digits bridged only by bytes Visit or the strict
+// separator-stripped pass can cross. Any non-ASCII byte conservatively keeps
+// the run alive so UTF-8 decoding is skipped on pure-ASCII misses.
+func hasStrictCardDigitRun(text string) bool {
+	run := 0
+	for i := range len(text) {
+		b := text[i]
+		if digit(b) {
+			run++
+			if run >= MinDigits {
+				return true
+			}
+			continue
+		}
+		if run == 0 {
+			continue
+		}
+		if separator(b) || controlSeparator(b) || b >= utf8.RuneSelf {
+			continue
+		}
+		run = 0
+	}
+	return false
+}
+
 // VisitStrictNormalized runs the strict card screen on text exactly as given.
 // ForCardText is not idempotent (a confusable can map to a letter that the next
 // pass folds again), so callers that must match VisitStrict use VisitStrict.
 func VisitStrictNormalized(text string, yield func(Candidate) bool) bool {
-	digits := 0
-	for i := 0; i < len(text) && digits < MinDigits; i++ {
-		if digit(text[i]) {
-			digits++
-		}
-	}
-	if digits < MinDigits {
+	if !hasStrictCardDigitRun(text) {
 		return false
 	}
 	if Visit(text, false, func(c Candidate) bool {
@@ -119,19 +139,21 @@ func VisitStrictNormalized(text string, yield func(Candidate) bool) bool {
 	}) {
 		return true
 	}
-	var run strings.Builder
-	var offsets []int
+	var digitBuf [64]byte
+	var offsetBuf [64]int
+	digits := digitBuf[:0]
+	offsets := offsetBuf[:0]
 	flush := func() bool {
-		digits := run.String()
 		if len(digits) < MinDigits {
-			run.Reset()
+			digits = digits[:0]
 			offsets = offsets[:0]
 			return false
 		}
-		publicEnds := make([]int, len(digits))
+		digitStr := string(digits)
+		publicEnds := make([]int, len(digitStr))
 		for public := range publicTestPANs {
-			for offset := 0; offset < len(digits); {
-				i := strings.Index(digits[offset:], public)
+			for offset := 0; offset < len(digitStr); {
+				i := strings.Index(digitStr[offset:], public)
 				if i < 0 {
 					break
 				}
@@ -142,16 +164,16 @@ func VisitStrictNormalized(text string, yield func(Candidate) bool) bool {
 				offset = i + 1
 			}
 		}
-		for start := 0; start < len(digits); start++ {
-			for size := MinDigits; size <= MaxDigits && start+size <= len(digits); size++ {
-				value := digits[start : start+size]
+		for start := 0; start < len(digitStr); start++ {
+			for size := MinDigits; size <= MaxDigits && start+size <= len(digitStr); size++ {
+				value := digitStr[start : start+size]
 				public := start+size <= publicEnds[start]
 				if !public && ValidCardNumber(value) && !IsPublicTestPAN(value) && yield(Candidate{Start: offsets[start], End: offsets[start+size-1] + 1, Digits: value}) {
 					return true
 				}
 			}
 		}
-		run.Reset()
+		digits = digits[:0]
 		offsets = offsets[:0]
 		return false
 	}
@@ -169,7 +191,7 @@ func VisitStrictNormalized(text string, yield func(Candidate) bool) bool {
 		size := 1
 		switch {
 		case digit(text[i]):
-			run.WriteByte(text[i])
+			digits = append(digits, text[i])
 			offsets = append(offsets, i)
 		case separator(text[i]) || controlSeparator(text[i]):
 		default:
@@ -232,16 +254,22 @@ func canonicalUUID(token string) bool {
 // A payment label attached to a digit presentation is positive context, not
 // an opaque identifier (for example card-4019-...). Do not exempt its digits.
 func paymentToken(token string) bool {
-	first := strings.IndexFunc(token, func(r rune) bool { return r >= '0' && r <= '9' })
-	if first <= 0 || !CorroboratedKey(strings.TrimRight(token[:first], "-_/")) {
+	first := -1
+	for i := range len(token) {
+		if digit(token[i]) {
+			first = i
+			break
+		}
+	}
+	if first <= 0 {
 		return false
 	}
-	for i := first; i < len(token); i++ {
+	for i := first + 1; i < len(token); i++ {
 		if asciiLetter(token[i]) {
 			return false
 		}
 	}
-	return true
+	return CorroboratedKey(strings.TrimRight(token[:first], "-_/"))
 }
 
 type identifierSpan struct{ start, end int }
@@ -251,31 +279,62 @@ type identifierSpan struct{ start, end int }
 // classified component by component so folder/PAN and UUID/PAN keep scanning.
 func strictIdentifierSpans(text string) []identifierSpan {
 	var spans []identifierSpan
-	opaque := func(token string) bool {
-		letters := strings.IndexFunc(token, func(r rune) bool { return r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' }) >= 0
-		return letters && !paymentToken(token) || canonicalUUID(token)
-	}
 	for start := 0; start < len(text); {
 		if !identifierByte(text[start]) {
 			start++
 			continue
 		}
-		end := start + 1
+		end := start
+		hasDigit := false
+		hasLetter := false
+		hasSlash := false
 		for end < len(text) && identifierByte(text[end]) {
+			b := text[end]
+			switch {
+			case digit(b):
+				hasDigit = true
+			case asciiLetter(b):
+				hasLetter = true
+			case b == '/':
+				hasSlash = true
+			}
 			end++
 		}
+		// A digit-free opaque identifier always contains an ASCII letter (or
+		// '+' for a valid base64 digest), which flushes any active digit run
+		// in VisitStrictNormalized without adding digits. Omitting its span
+		// preserves VisitStrictNormalized output identically.
+		if !hasDigit {
+			start = end
+			continue
+		}
 		token := text[start:end]
-		if !strings.Contains(token, "/") || encodedDigestToken(token) {
-			if opaque(token) {
+		if !hasSlash || encodedDigestToken(token) {
+			if hasLetter && !paymentToken(token) || canonicalUUID(token) {
 				spans = append(spans, identifierSpan{start, end})
 			}
 		} else {
-			offset := start
-			for _, part := range strings.Split(token, "/") {
-				if opaque(part) {
-					spans = append(spans, identifierSpan{offset, offset + len(part)})
+			partStart := start
+			for partStart <= end {
+				partEnd := partStart
+				partDigit := false
+				partLetter := false
+				for partEnd < end && text[partEnd] != '/' {
+					b := text[partEnd]
+					if digit(b) {
+						partDigit = true
+					} else if asciiLetter(b) {
+						partLetter = true
+					}
+					partEnd++
 				}
-				offset += len(part) + 1
+				if partDigit {
+					part := text[partStart:partEnd]
+					if partLetter && !paymentToken(part) || canonicalUUID(part) {
+						spans = append(spans, identifierSpan{partStart, partEnd})
+					}
+				}
+				partStart = partEnd + 1
 			}
 		}
 		start = end

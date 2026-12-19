@@ -252,7 +252,7 @@ func TestCanonMinDigitsSkipIsNecessary(t *testing.T) {
 			b.WriteString(atoms[rnd.IntN(len(atoms))])
 		}
 		text := b.String()
-		if !mayHaveMinASCIIDigitsAfterForDLP(text, carddlp.MinDigits) && hasMinimumASCIIDigits(normalize.ForDLP(text), carddlp.MinDigits) {
+		if !mayHaveCardDigitsAfterForDLP(text) && hasMinimumASCIIDigits(normalize.ForDLP(text), carddlp.MinDigits) {
 			t.Fatalf("%q: skip refuses a view with %d digits", text, carddlp.MinDigits)
 		}
 	}

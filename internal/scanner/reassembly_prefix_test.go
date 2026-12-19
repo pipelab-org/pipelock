@@ -87,7 +87,7 @@ func TestReassemblyPrefixRejectsIncompleteCredentials(t *testing.T) {
 				if result.incomplete || len(result.findings) != 0 {
 					t.Fatal("incomplete credential changed decision", tc.name, codec, phase, result)
 				}
-				if charges := budget.charged[body]; charges != nil && len(charges.lanes[codec][phase]) != 0 {
+				if charges := budget.lookupCharges(body); charges != nil && len(charges.lanes[codec][phase]) != 0 {
 					t.Fatal("short prefix materialized a lane", tc.name, codec, phase)
 				}
 			}
