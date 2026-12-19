@@ -152,6 +152,14 @@ func TestResponseSuffixProofFallback(t *testing.T) {
 	if !proof.provesEmpty(suffixProofView("ordinary text")) {
 		t.Fatal("absent suffix must prove empty")
 	}
+
+	// Repeated rows have identical failed reads, but each read must still
+	// consume its share of the budget even if the result was reused.
+	rows := strings.Repeat(" report pending for the afternoon meeting.\n", 80)
+	long := newResponsePrefixProof(regexp.MustCompile(`(?s)report.{100}ready`))
+	if long.provesEmpty(newResponseFoldView(rows, responseSimpleFold(rows))) {
+		t.Fatal("repeated reads must exhaust the shared budget")
+	}
 }
 
 func TestResponseSuffixProofPrefilterAndMemo(t *testing.T) {
@@ -248,5 +256,38 @@ func TestResponseSuffixProofBudgetReader(t *testing.T) {
 	unknown := &syntax.Regexp{Op: syntax.Op(255)}
 	if reverseResponseSyntax(unknown) != nil || reverseResponseSyntax(&syntax.Regexp{Op: syntax.OpCapture, Sub: []*syntax.Regexp{unknown}}) != nil {
 		t.Fatal("unknown syntax must be inconclusive")
+	}
+}
+
+func TestResponsePrefixProofRepeatedRows(t *testing.T) {
+	proof := newResponsePrefixProof(regexp.MustCompile(`\breport[ ]+ready\b`))
+	rows := strings.Repeat(" report pending for the afternoon meeting.\n", 80)
+	for _, tc := range []struct {
+		name, text string
+		empty      bool
+	}{
+		{"same", rows, true},
+		{"changed final row", rows + " report ready", false},
+		{"preceding word", strings.Repeat("xreport ready for the afternoon meeting.\n", 80) + " report ready", false},
+		{"end of text", strings.Repeat(" report readymade for the afternoon meeting.\n", 80) + " report ready", false},
+		{"multibyte", strings.Repeat("☀report pending for the afternoon meeting.\n", 80) + "☀report ready", false},
+		{"invalid", rows + "\xffreport ready", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := proof.provesEmpty(newResponseFoldView(tc.text, responseSimpleFold(tc.text))); got != tc.empty {
+				t.Fatalf("proved empty = %t, want %t", got, tc.empty)
+			}
+		})
+	}
+}
+
+func BenchmarkResponsePrefixProofRows(b *testing.B) {
+	proof := newResponsePrefixProof(regexp.MustCompile(`\breport[ ]+ready\b`))
+	rows := strings.Repeat(" report pending for the afternoon meeting.\n", 80)
+	view := newResponseFoldView(rows, responseSimpleFold(rows))
+	for b.Loop() {
+		if !proof.provesEmpty(view) {
+			b.Fatal("expected ordinary rows to be ruled out")
+		}
 	}
 }
