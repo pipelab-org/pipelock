@@ -436,13 +436,14 @@ func TestVisitStrictNormalizedReferenceParity(t *testing.T) {
 		cardtest.Grouped(pan14, "\u00a0"),
 		strings.Repeat("0", 40) + pan16 + strings.Repeat("9", 30),
 		visaTestPAN + pan16,
+		pan16[8:] + pan16 + pan16[:8] + "_" + pan16[8:] + pan16[8:] + " ",
 		"prefix/alpha/beta/gamma/" + pan16[:8] + "\u2013" + pan16[8:],
 	}
 
 	state := 0x20261218
 	nextInt := func(n int) int {
 		state = (state*1103515245 + 12345) & 0x7fffffff
-		return state % n
+		return (state >> 16) % n
 	}
 	pieces := []string{
 		"card-", "visa_", "req-", "s1-r99182-m000042", "abc", "----", "/", "+", "_", "-", " ", "\t", "\u2212", "\u00a0",
