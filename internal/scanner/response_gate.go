@@ -86,19 +86,19 @@ func (p *responseGatePairs) ensureLegacy() {
 	}
 	p.legacyReady = true
 	folded := p.ensureFolded()
-	if p.positions == nil || p.positions.hits == nil {
-		if p.view.index != nil {
-			p.raw, p.fold = p.view.index.raw, p.view.index.fold
-		} else {
-			p.raw.add(p.content)
-			p.fold.add(folded)
-			if p.view.literals != nil {
-				p.view.index = &responsePairIndex{raw: p.raw, fold: p.fold}
-			}
+	// A populated position index can still omit literals or truncate
+	// frequent hits. Keep the pair filter for those full-text fallbacks.
+	if p.view.index != nil {
+		p.raw, p.fold = p.view.index.raw, p.view.index.fold
+	} else {
+		p.raw.add(p.content)
+		p.fold.add(folded)
+		if p.view.literals != nil {
+			p.view.index = &responsePairIndex{raw: p.raw, fold: p.fold}
 		}
-		p.pairsReady = true
-		p.densePairs = p.positions != nil && responseGatePairsDense(&p.fold)
 	}
+	p.pairsReady = true
+	p.densePairs = p.positions != nil && responseGatePairsDense(&p.fold)
 }
 
 // A few substring probes are cheaper than collecting every indexed literal

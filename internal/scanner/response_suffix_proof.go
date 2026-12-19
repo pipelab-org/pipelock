@@ -258,11 +258,22 @@ func (p *responseSuffixProof) provesEmpty(v *responseFoldView) bool {
 		if pos == prev {
 			continue // several anchors at one position need one run
 		}
-		prev = pos
 		re, from := p.head, 0
 		if pos > 0 {
 			re, from = p.mid, responsePreviousRuneStart(content, pos)
+			// Two mid runs use the same anchored regexp. If the last miss
+			// stopped before EOF, identical bytes through its last read
+			// (including the preceding rune and lookahead) reproduce it.
+			// Require valid UTF-8 so a trailing partial rune cannot change
+			// decoding. Charge the same rune budget even on a replay.
+			if prev > 0 && v.sameOffsets && reader.i < len(reader.s) &&
+				reader.read <= budget && strings.HasPrefix(content[from:], reader.s[:reader.i]) {
+				budget -= reader.read
+				prev = pos
+				continue
+			}
 		}
+		prev = pos
 		reader.reset(content[from:], budget)
 		matched := re.MatchReader(reader)
 		if reader.exhausted {

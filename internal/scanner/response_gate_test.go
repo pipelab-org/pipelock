@@ -212,3 +212,31 @@ func TestResponseGateDifferentialCorpus(t *testing.T) {
 		}
 	}
 }
+
+func TestResponseGatePartialPositionIndex(t *testing.T) {
+	text := strings.Repeat("Report ready. ", responseMemoMinBytes)
+	view := &responsePreFilterView{positions: newMatchingView(text, newMatchingLiterals([]string{"ready"}))}
+	view.positions.index()
+	if view.positions.hits == nil {
+		t.Fatal("fixture needs an existing position index")
+	}
+	for _, tc := range []struct {
+		literal    string
+		fold, want bool
+	}{
+		{"archive", true, false},
+		{"report", true, true},
+		{"report", false, false},
+		{"Report", false, true},
+		{"ready", false, true},
+	} {
+		pairs := view.prepareLegacy(text)
+		gate := newResponseLiteralGate(tc.literal, tc.fold)
+		if got := gate.matchesWithPairs(text, view.folded, "", view.literals, &pairs); got != tc.want {
+			t.Fatalf("literal %q, fold %t: got %t", tc.literal, tc.fold, got)
+		}
+		if !pairs.pairsReady {
+			t.Fatal("partial positions left unindexed literals without the pair filter")
+		}
+	}
+}
