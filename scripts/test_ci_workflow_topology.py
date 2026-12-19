@@ -1068,6 +1068,106 @@ test "${{ needs.test-replay-go127.result }}" = "success"
 
     @unittest.skipUnless(all(shutil.which(tool) for tool in ("setsid", "pkill", "pgrep")),
                          "pair cancellation needs util-linux setsid and procps pkill/pgrep (GitHub's Ubuntu runners have them)")
+    def test_pair_cancellation_signals_recorded_session_once(self):
+        # When setsid execs in place, jobs -p and the recorded session id are
+        # the same PID. Trace actual pkill and kill invocations directly so
+        # signal coalescing or scheduler timing cannot hide duplicate sends.
+        for producer in sorted(RACE_PRODUCERS):
+            step = next(s for s in self.jobs[producer]["steps"] if "ci_race_shard.sh" in s.get("run", ""))
+            with self.subTest(producer=producer), tempfile.TemporaryDirectory() as tmp:
+                scripts = Path(tmp) / "scripts"
+                scripts.mkdir()
+                trace_file = Path(tmp) / "signal-trace.log"
+                (scripts / "ci_race_shard.sh").write_text(
+                    'while [ "$#" -gt 0 ]; do [ "$1" = --session-file ] && echo "$$" > "$2"; shift; done\n'
+                    'trap \'echo stopped; exit 143\' TERM\n'
+                    'echo ready\n'
+                    'sleep 4 &\n'
+                    'wait $!\n'
+                )
+                wrapper = (
+                    f'pkill() {{ printf "pkill %s\\n" "$*" >> "{trace_file}"; command pkill "$@"; }}\n'
+                    f'kill() {{ printf "kill %s\\n" "$*" >> "{trace_file}"; builtin kill "$@"; }}\n'
+                ) + step["run"]
+                env = dict(os.environ, SHARD="a", PARTNER="b", RUNNER_TEMP=tmp,
+                           RECEIPT_LOAD_EVIDENCE_DIR=tmp, GITHUB_STEP_SUMMARY=str(Path(tmp) / "step-summary.md"))
+                with subprocess.Popen(
+                    ["bash", "-e", "-c", wrapper], cwd=tmp, env=env,
+                    stdout=subprocess.PIPE, bufsize=0,
+                ) as proc:
+                    try:
+                        for _ in range(2):
+                            self.assertTrue(select.select([proc.stdout], [], [], 3)[0])
+                            self.assertEqual(proc.stdout.readline(), b"ready\n")
+                        proc.terminate()
+                        output, _ = proc.communicate(timeout=10)
+                        self.assertNotEqual(proc.returncode, 0)
+                        self.assertEqual(output.splitlines(), [b"stopped", b"stopped"])
+                        sids = [
+                            (Path(tmp) / "race" / shard / "session").read_text().strip()
+                            for shard in ("a", "b")
+                        ]
+                        trace = trace_file.read_text().splitlines()
+                        for sid in sids:
+                            self.assertEqual(trace.count(f"pkill -TERM -s {sid}"), 1, trace)
+                            self.assertNotIn(f"kill -TERM {sid}", trace)
+                    finally:
+                        if proc.poll() is None:
+                            proc.kill()
+                        for record in Path(tmp).glob("race/*/session"):
+                            try:
+                                os.killpg(int(record.read_text()), signal.SIGKILL)
+                            except (ProcessLookupError, ValueError):
+                                pass
+
+    @unittest.skipUnless(all(shutil.which(tool) for tool in ("setsid", "pkill", "pgrep")),
+                         "pair cancellation needs util-linux setsid and procps pkill/pgrep (GitHub's Ubuntu runners have them)")
+    def test_pair_cancellation_falls_back_to_direct_kill_when_pkill_fails(self):
+        # If pkill fails for a recorded session, signal_pair must still fall
+        # back to signaling the background job directly so cancellation never
+        # hangs waiting on a TERM-resistant leader.
+        for producer in sorted(RACE_PRODUCERS):
+            step = next(s for s in self.jobs[producer]["steps"] if "ci_race_shard.sh" in s.get("run", ""))
+            with self.subTest(producer=producer), tempfile.TemporaryDirectory() as tmp:
+                scripts = Path(tmp) / "scripts"
+                scripts.mkdir()
+                (scripts / "ci_race_shard.sh").write_text(
+                    'while [ "$#" -gt 0 ]; do [ "$1" = --session-file ] && echo "$$" > "$2"; shift; done\n'
+                    "trap '' TERM\n"
+                    'echo "$$" > "$GITHUB_STEP_SUMMARY.pid"\n'
+                    'echo ready\n'
+                    'while :; do :; done\n'
+                )
+                wrapper = 'pkill() { return 3; }\n' + step["run"]
+                env = dict(os.environ, SHARD="a", PARTNER="b", RUNNER_TEMP=tmp,
+                           RECEIPT_LOAD_EVIDENCE_DIR=tmp, GITHUB_STEP_SUMMARY=str(Path(tmp) / "step-summary.md"))
+                with subprocess.Popen(
+                    ["bash", "-e", "-c", wrapper], cwd=tmp, env=env,
+                    stdout=subprocess.PIPE, bufsize=0,
+                ) as proc:
+                    try:
+                        for _ in range(2):
+                            self.assertTrue(select.select([proc.stdout], [], [], 3)[0])
+                            self.assertEqual(proc.stdout.readline(), b"ready\n")
+                        started = time.monotonic()
+                        proc.terminate()
+                        proc.communicate(timeout=10)
+                        self.assertLess(time.monotonic() - started, 7.5)
+                        self.assertNotEqual(proc.returncode, 0)
+                        for shard in ("a", "b"):
+                            pid = int((Path(tmp) / "race" / shard / "summary.md.pid").read_text())
+                            self.assertTrue(wait_until_gone(pid), f"{shard} leader still alive after failed pkill")
+                    finally:
+                        if proc.poll() is None:
+                            proc.kill()
+                        for pid_file in Path(tmp).glob("race/*/summary.md.pid"):
+                            try:
+                                os.kill(int(pid_file.read_text()), signal.SIGKILL)
+                            except (ProcessLookupError, ValueError):
+                                pass
+
+    @unittest.skipUnless(all(shutil.which(tool) for tool in ("setsid", "pkill", "pgrep")),
+                         "pair cancellation needs util-linux setsid and procps pkill/pgrep (GitHub's Ubuntu runners have them)")
     def test_pair_cancellation_stops_shards_still_starting(self):
         # Cancellation can arrive before a shard records its session. A shard
         # stuck there, ignoring TERM, must still be killed in time.

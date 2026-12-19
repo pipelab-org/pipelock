@@ -1455,6 +1455,46 @@ class PreflightPlanTest(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("docs check: make docs-check", result.stdout)
 
+    def test_shell_scripts_and_requirements_trigger_script_unit_tests(self) -> None:
+        for path in ("scripts/ci_race_shard.sh", "scripts/test_example.sh", ".github/requirements-scripts-test.txt"):
+            with self.subTest(path=path):
+                steps, _ = ci_preflight.build_plan(self.repo, self.base, [path])
+                labels = {label for label, _, _ in steps}
+                self.assertIn("script unit tests", labels)
+                cmd = next(c for label, c, _ in steps if label == "script unit tests")
+                self.assertEqual(cmd, [sys.executable, "scripts/run_script_tests.py"])
+
+    def test_policy_only_keeps_policy_and_script_tests_but_skips_go_suites(self) -> None:
+        paths = ["internal/small/a_test.go", ".github/workflows/ci.yaml", "go.mod"]
+        steps, notes = ci_preflight.build_plan(self.repo, self.base, paths, policy_only=True)
+        labels = {label for label, _, _ in steps}
+        self.assertIn("script unit tests", labels)
+        self.assertIn("test stability policy", labels)
+        self.assertIn("test deadline scaling policy", labels)
+        self.assertIn("source header check", labels)
+        for heavy in ("go vet (OSS)", "golangci-lint (OSS)", "go test -race (OSS)"):
+            self.assertNotIn(heavy, labels)
+        self.assertEqual(notes, [])
+
+    def test_policy_only_cli_flag_skips_go_suites(self) -> None:
+        (self.repo / "internal" / "small" / "a_test.go").write_text(
+            "package small\nimport \"testing\"\nfunc TestEdited(t *testing.T) {}\n",
+            encoding="utf-8",
+        )
+        (self.repo / ".github" / "workflows").mkdir(parents=True, exist_ok=True)
+        (self.repo / ".github" / "workflows" / "ci.yaml").write_text("name: CI\n", encoding="utf-8")
+        result = subprocess.run(
+            [sys.executable, str(ROOT / "scripts" / "ci_preflight.py"), "--repo", str(self.repo), "--base", self.base, "--policy-only", "--dry-run"],
+            capture_output=True,
+            text=True,
+            env=self._clean_env(),
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("script unit tests:", result.stdout)
+        self.assertIn("test stability policy:", result.stdout)
+        self.assertNotIn("go vet", result.stdout)
+        self.assertNotIn("golangci-lint", result.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()

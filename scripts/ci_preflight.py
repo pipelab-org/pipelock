@@ -565,6 +565,7 @@ def build_plan(
     paths: list[str],
     *,
     skip_race: bool = False,
+    policy_only: bool = False,
     added_or_deleted_paths: list[str] | None = None,
     untracked_paths: list[str] | None = None,
     build_tag_changed: bool | None = None,
@@ -585,7 +586,7 @@ def build_plan(
     steps.extend(policy)
     notes.extend(policy_notes)
 
-    go_pkgs = _existing_go_packages(repo, paths)
+    go_pkgs = [] if policy_only else _existing_go_packages(repo, paths)
 
     if go_pkgs:
         oss_pkgs = _filter_packages_for_context(repo, go_pkgs)
@@ -654,7 +655,7 @@ def build_plan(
                     "instead of racing the whole heavy tree."
                 )
 
-    module_files = sorted(p for p in paths if p in MODULE_FILES)
+    module_files = [] if policy_only else sorted(p for p in paths if p in MODULE_FILES)
     if module_files:
         notes.append(
             f"Module file(s) changed ({', '.join(module_files)}): no local check maps to them; "
@@ -663,8 +664,14 @@ def build_plan(
 
     shared_ci_changed = any(
         p.startswith(".github/workflows/")
+        or p == ".github/requirements-scripts-test.txt"
         or p == "Makefile"
-        or (p.startswith("scripts/") and p.endswith(".py") and not (Path(p).name.startswith("test_") or Path(p).name.endswith("_test.py")))
+        or (p.startswith("scripts/") and p.endswith(".sh"))
+        or (
+            p.startswith("scripts/")
+            and p.endswith(".py")
+            and not (Path(p).name.startswith("test_") or Path(p).name.endswith("_test.py"))
+        )
         for p in paths
     )
     script_tests = sorted(
@@ -704,6 +711,7 @@ def _run_preflight_in(
     base_label: str,
     dry_run: bool,
     skip_race: bool,
+    policy_only: bool = False,
 ) -> int:
     try:
         merge_base, paths = changed_files(repo, base_sha)
@@ -726,6 +734,7 @@ def _run_preflight_in(
         merge_base,
         paths,
         skip_race=skip_race,
+        policy_only=policy_only,
         added_or_deleted_paths=added_deleted,
         untracked_paths=untracked,
         build_tag_changed=build_tag_changed,
@@ -765,6 +774,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--repo", type=Path, default=ROOT, help="repository root")
     parser.add_argument("--dry-run", action="store_true", help="print planned checks without running them")
     parser.add_argument("--skip-race", action="store_true", help="skip targeted -race test runs")
+    parser.add_argument("--policy-only", action="store_true", help="run only diff-triggered lint-policy, script, docs, and header checks without Go vet, lint, or race tests")
     parser.add_argument("--pre-push", action="store_true", help="read Git pre-push ref lines from stdin and validate every distinct pushed commit tip")
     args = parser.parse_args(argv)
 
@@ -789,6 +799,7 @@ def main(argv: list[str] | None = None) -> int:
                         base_label=args.base,
                         dry_run=args.dry_run,
                         skip_race=args.skip_race,
+                        policy_only=args.policy_only,
                     )
             except (OSError, subprocess.CalledProcessError) as exc:
                 print(f"ci_preflight: failed to create snapshot for {tip_sha[:10]}: {exc}", file=sys.stderr)
@@ -802,7 +813,14 @@ def main(argv: list[str] | None = None) -> int:
     except (ValueError, OSError, subprocess.CalledProcessError) as exc:
         print(f"ci_preflight: {exc}", file=sys.stderr)
         return 1
-    return _run_preflight_in(repo, base_sha, base_label=args.base, dry_run=args.dry_run, skip_race=args.skip_race)
+    return _run_preflight_in(
+        repo,
+        base_sha,
+        base_label=args.base,
+        dry_run=args.dry_run,
+        skip_race=args.skip_race,
+        policy_only=args.policy_only,
+    )
 
 
 if __name__ == "__main__":
