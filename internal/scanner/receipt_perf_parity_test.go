@@ -327,3 +327,275 @@ func TestAssembledHexViewsBulkChargeParity(t *testing.T) {
 		}
 	})
 }
+
+func TestAssembledChargesInlineSlotPromotionAndHexBacking(t *testing.T) {
+	t.Run("single-source-inline-and-canonical-promotion", func(t *testing.T) {
+		al := &assembledAllowance{}
+		memo := textDecodingMemo(nil, false, al, false)
+		defer memo.releaseTextDecodingMemo()
+
+		b := &assembledBudget{memo: memo}
+		first := "a1b2c3d4e5f6"
+		c1 := b.chargesFor(first)
+		if c1 == nil || b.charged != nil || b.registry != nil || b.firstCharges != c1 {
+			t.Fatalf("expected inline single-source charge slot, got c1=%v charged=%v registry=%v first=%v", c1, b.charged, b.registry, b.firstCharges)
+		}
+		if !b.chargeHexPhases(c1, 6, 5) || b.used != 11 {
+			t.Fatalf("chargeHexPhases failed: used=%d", b.used)
+		}
+		// Repeat call for same text stays on the inline slot without double-charging.
+		if c1Again := b.chargesFor(first); c1Again != c1 || b.charged != nil {
+			t.Fatalf("repeat chargesFor unexpectedly promoted: same=%v charged=%v", c1Again == c1, b.charged)
+		}
+		// Appending a disjoint later interval on phase 0 must not overwrite phase 1's inline backing.
+		if !b.charge(c1, 0, 0, 10) || b.used != 12 {
+			t.Fatalf("disjoint phase-0 charge failed: used=%d", b.used)
+		}
+		if len(c1.lanes[0][1]) != 1 || c1.lanes[0][1][0] != (assembledInterval{0, 5}) {
+			t.Fatalf("phase-1 inline backing corrupted after phase-0 growth: %+v", c1.lanes[0][1])
+		}
+
+		// Second distinct text with identical hex projection promotes first and canonicalizes onto c1.
+		sameProj := "!" + first + "!"
+		c2 := b.chargesFor(sameProj)
+		if c2 == nil || b.charged == nil || b.registry == nil || b.firstCharges != nil {
+			t.Fatalf("expected promotion on second text: c2=%v charged=%v registry=%v first=%v", c2, b.charged, b.registry, b.firstCharges)
+		}
+		if c2.canonical[0] != c1 {
+			t.Fatalf("expected second text to canonicalize codec 0 onto promoted first charges")
+		}
+		usedBefore := b.used
+		if !b.chargeHexPhases(c2, 6, 5) || b.used != usedBefore {
+			t.Fatalf("canonicalized second text double-charged: before=%d after=%d", usedBefore, b.used)
+		}
+
+		// Third distinct text with different projection charges independently.
+		other := "00112233"
+		c3 := b.chargesFor(other)
+		if c3 == nil || c3.canonical[0] != nil {
+			t.Fatalf("unexpected canonicalization for distinct hex projection: %+v", c3)
+		}
+		if !b.chargeHexPhases(c3, 4, 3) || b.used != usedBefore+7 {
+			t.Fatalf("distinct third text charge mismatch: got=%d want=%d", b.used, usedBefore+7)
+		}
+	})
+
+	t.Run("replay-payload-promotes-without-retaining-raw-text", func(t *testing.T) {
+		al := &assembledAllowance{}
+		memo := textDecodingMemo(nil, false, al, false)
+		defer memo.releaseTextDecodingMemo()
+
+		b := &assembledBudget{memo: memo}
+		first := "12345678"
+		c1 := b.chargesFor(first)
+		if c1 == nil || !b.chargeHexPhases(c1, 4, 3) {
+			t.Fatal("failed initial inline charge")
+		}
+
+		secretReplay := "deadbeef01234567"
+		p := &assembledPayload{digest: sum256String(secretReplay)}
+		memo.reassemblyReplayPayloads = map[assembledPayloadKey][]*assembledPayload{
+			assembledPayloadFingerprint(secretReplay): {p},
+		}
+		cReplay := b.chargesFor(secretReplay)
+		if cReplay == nil || b.firstCharges != nil {
+			t.Fatalf("expected replay promotion: cReplay=%v first=%v", cReplay, b.firstCharges)
+		}
+		if _, leaked := b.charged[secretReplay]; leaked {
+			t.Fatal("replay payload raw text leaked into charged map")
+		}
+		for _, entries := range b.registry.entries {
+			for _, ent := range entries {
+				if ent.source == secretReplay {
+					t.Fatal("replay payload raw text leaked into charge registry entry")
+				}
+			}
+		}
+	})
+
+	t.Run("cross-memo-shared-allowance-promotion", func(t *testing.T) {
+		cfg := config.Defaults()
+		cfg.Internal = nil
+		cfg.DLP.ScanEnv = false
+		sc := MustNew(cfg)
+		t.Cleanup(sc.Close)
+
+		al := &assembledAllowance{}
+		m1 := textDecodingMemo(nil, false, al, sc.reassemblyPlan.kindInsensitive)
+		defer m1.releaseTextDecodingMemo()
+		m2 := textDecodingMemo(nil, false, al, sc.reassemblyPlan.kindInsensitive)
+		defer m2.releaseTextDecodingMemo()
+		m1.reassemblyPlan = sc.reassemblyPlan
+		m2.reassemblyPlan = sc.reassemblyPlan
+		m1.reassemblyPatterns = textDLPAllPatterns
+		m2.reassemblyPatterns = textDLPAllPatterns
+
+		// Two views with identical hex projection (admitting nested hex via "26" -> '&'):
+		// memo 1 charges inline into al.inlineCharge; memo 2 promotes and canonicalizes
+		// onto memo 1's charges without double-charging.
+		v1 := hex.EncodeToString([]byte("&plain-text-view"))
+		v2 := "!" + v1 + "!"
+		m1.reassemblyObserve(v1)
+		m2.reassemblyObserve(v2)
+		_ = finishAssembled(TextDLPResult{Clean: true}, m1, m2)
+
+		alSolo := &assembledAllowance{}
+		mSolo := textDecodingMemo(nil, false, alSolo, sc.reassemblyPlan.kindInsensitive)
+		defer mSolo.releaseTextDecodingMemo()
+		mSolo.reassemblyPlan = sc.reassemblyPlan
+		mSolo.reassemblyPatterns = textDLPAllPatterns
+		mSolo.reassemblyObserve(v1)
+		_ = finishAssembled(TextDLPResult{Clean: true}, mSolo)
+
+		if al.used == 0 || al.used != alSolo.used {
+			t.Fatalf("cross-memo canonical promotion mismatch: shared=%d solo=%d", al.used, alSolo.used)
+		}
+		if al.firstCharges != nil || al.charged == nil || al.registry == nil {
+			t.Fatalf("expected promoted shared allowance after two distinct memos: first=%v charged=%v reg=%v", al.firstCharges, al.charged, al.registry)
+		}
+	})
+}
+
+func TestAssembledLayerFlatShapeTableParity(t *testing.T) {
+	cfg := config.Defaults()
+	cfg.Internal = nil
+	cfg.DLP.ScanEnv = false
+	sc := MustNew(cfg)
+	t.Cleanup(sc.Close)
+
+	flatPlan := sc.reassemblyPlan
+	if flatPlan == nil || flatPlan.assembled == nil {
+		t.Fatal("expected assembled plan")
+	}
+	var seenCounts [9]bool
+	for set := textDLPAllPatterns; set <= textDLPCardPatterns; set++ {
+		for dec := range flatPlan.assembled.shapeGroups[set] {
+			for codec, c := range reassemblyCodecs {
+				n := len(flatPlan.assembled.shapeGroups[set][dec][codec])
+				flatLen := len(flatPlan.assembled.shapeFlatMasks[set][dec][codec])
+				if n == 1 || n == 3 || n == 6 {
+					wantLen := c.quantum * (1 << c.width) * n
+					if flatLen != wantLen {
+						t.Fatalf("expected flat table len=%d for (set=%d dec=%d codec=%d n=%d), got %d", wantLen, set, dec, codec, n, flatLen)
+					}
+					seenCounts[n] = true
+				} else if flatLen != 0 {
+					t.Fatalf("expected unused flat table to stay empty for n=%d, got len=%d", n, flatLen)
+				}
+			}
+		}
+	}
+	for _, want := range []int{1, 3} {
+		if !seenCounts[want] {
+			t.Fatalf("sanity: default config did not exercise flat nGroups=%d (seen=%v)", want, seenCounts)
+		}
+	}
+	// Build a 6-shape custom plan (6 shapes * 8 base32 phases = 48 lanes = 6 groups)
+	// so the nGroups==6 flat-table branch is always exercised directly.
+	sixPatterns := make([]*compiledPattern, 6)
+	for i := range sixPatterns {
+		sixPatterns[i] = &compiledPattern{
+			name: "Shape" + string(rune('A'+i)),
+			re:   regexp.MustCompile(`[0-9]{16}`),
+		}
+	}
+	sixPlan, err := newReassemblyPlan(sixPatterns)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := len(sixPlan.assembled.shapeGroups[textDLPAllPatterns][0][3]); got != 6 {
+		t.Fatalf("sanity: expected 6 base32 shape groups on sixPlan, got %d", got)
+	}
+	if wantFlat := reassemblyCodecs[3].quantum * (1 << reassemblyCodecs[3].width) * 6; len(sixPlan.assembled.shapeFlatMasks[textDLPAllPatterns][0][3]) != wantFlat {
+		t.Fatalf("sanity: expected populated nGroups=6 flat table len=%d, got %d", wantFlat, len(sixPlan.assembled.shapeFlatMasks[textDLPAllPatterns][0][3]))
+	}
+	cloneWithoutFlat := func(src *reassemblyPlan) *reassemblyPlan {
+		fallbackAssembled := *src.assembled
+		fallbackAssembled.shapeFlatMasks = [textDLPCardPatterns + 1][2][5][]uint64{}
+		return &reassemblyPlan{
+			keywords:        src.keywords,
+			kindInsensitive: src.kindInsensitive,
+			patterns:        src.patterns,
+			required:        src.required,
+			assembled:       &fallbackAssembled,
+		}
+	}
+	sixFallbackPlan := cloneWithoutFlat(sixPlan)
+	sixInput := "p!" + base32.StdEncoding.EncodeToString([]byte(" 1234567890123456 ")) + "!q"
+	bSixFlat := &assembledBudget{patterns: textDLPAllPatterns}
+	bSixRef := &assembledBudget{patterns: textDLPAllPatterns}
+	rSixFlat := assembledLayer(sixPlan, sixInput, bSixFlat, 0)
+	rSixRef := assembledLayer(sixFallbackPlan, sixInput, bSixRef, 0)
+	if len(rSixFlat.findings) == 0 || !reflect.DeepEqual(rSixFlat.findings, rSixRef.findings) ||
+		rSixFlat.incomplete != rSixRef.incomplete || rSixFlat.stopped != rSixRef.stopped || bSixFlat.used != bSixRef.used {
+		t.Fatalf("nGroups=6 parity mismatch: flat=(len=%d used=%d) ref=(len=%d used=%d)", len(rSixFlat.findings), bSixFlat.used, len(rSixRef.findings), bSixRef.used)
+	}
+	// Clone the default plan with shapeFlatMasks zeroed to force the default assembledShapeGroup.step path.
+	fallbackPlan := cloneWithoutFlat(flatPlan)
+
+	pan16 := cardtest.Issuer("4019", 16)
+	ghToken := "ghp_" + strings.Repeat("aB3dE5fG", 4) + "1234"
+	inputs := []struct {
+		name string
+		text string
+	}{
+		{"benign-url-with-slash", "http://127.0.0.1:36677/ok?wk=000106&tag=alpha-beta_gamma+delta"},
+		{"hex-card", "x!" + hex.EncodeToString([]byte(" "+pan16+" ")) + "!y"},
+		{"b64-token", "p!" + base64.StdEncoding.EncodeToString([]byte(" "+ghToken+" ")) + "+/q"},
+		{"b64url-token", "p!" + base64.RawURLEncoding.EncodeToString([]byte(" "+ghToken+" ")) + "-_q"},
+		{"b32-token", "p!" + base32.StdEncoding.EncodeToString([]byte(" "+ghToken+" ")) + "!q"},
+		{"b32hex-card", "p!" + base32.HexEncoding.EncodeToString([]byte(" "+pan16+" ")) + "!q"},
+	}
+
+	for _, patSet := range []textDLPPatternSet{textDLPAllPatterns, textDLPCardPatterns} {
+		for _, decoderOnly := range []bool{false, true} {
+			for _, admissionOnly := range []bool{false, true} {
+				for _, tc := range inputs {
+					bFlat := &assembledBudget{patterns: patSet, decoderOnly: decoderOnly, admissionOnly: admissionOnly}
+					bRef := &assembledBudget{patterns: patSet, decoderOnly: decoderOnly, admissionOnly: admissionOnly}
+					rFlat := assembledLayer(flatPlan, tc.text, bFlat, 0)
+					rRef := assembledLayer(fallbackPlan, tc.text, bRef, 0)
+					if rFlat.incomplete != rRef.incomplete || rFlat.stopped != rRef.stopped ||
+						bFlat.used != bRef.used || bFlat.admitted != bRef.admitted ||
+						!reflect.DeepEqual(rFlat.findings, rRef.findings) {
+						t.Fatalf("parity mismatch (%s set=%d decOnly=%v admOnly=%v): flat=(len=%d used=%d adm=%v inc=%v stop=%v) ref=(len=%d used=%d adm=%v inc=%v stop=%v)",
+							tc.name, patSet, decoderOnly, admissionOnly,
+							len(rFlat.findings), bFlat.used, bFlat.admitted, rFlat.incomplete, rFlat.stopped,
+							len(rRef.findings), bRef.used, bRef.admitted, rRef.incomplete, rRef.stopped)
+					}
+				}
+			}
+		}
+	}
+
+	// Verify successful multi-chunk (>64 KiB) differential parity with a secret after the chunk boundary.
+	chunkPad := strings.Repeat("!@# ", responseBodyContextCheckBytes/4+8)
+	longSecret := chunkPad + "x!" + hex.EncodeToString([]byte(" "+pan16+" ")) + "!y"
+	bLongFlat := &assembledBudget{patterns: textDLPAllPatterns}
+	bLongRef := &assembledBudget{patterns: textDLPAllPatterns}
+	rLongFlat := assembledLayer(flatPlan, longSecret, bLongFlat, 0)
+	rLongRef := assembledLayer(fallbackPlan, longSecret, bLongRef, 0)
+	if len(rLongFlat.findings) == 0 || !reflect.DeepEqual(rLongFlat.findings, rLongRef.findings) ||
+		rLongFlat.incomplete != rLongRef.incomplete || rLongFlat.stopped != rLongRef.stopped || bLongFlat.used != bLongRef.used {
+		t.Fatalf("multi-chunk flat parity mismatch: flat=(len=%d used=%d) ref=(len=%d used=%d)",
+			len(rLongFlat.findings), bLongFlat.used, len(rLongRef.findings), bLongRef.used)
+	}
+
+	// Verify multi-chunk cancel stride parity against the fallback path.
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	longBody := strings.Repeat("http://127.0.0.1:36677/ok?wk=000106 ", 2500)
+	runCanceled := func(plan *reassemblyPlan) reassemblyResult {
+		memo := textDecodingMemo(nil, false, &assembledAllowance{}, plan.kindInsensitive)
+		defer memo.releaseTextDecodingMemo()
+		memo.scanCtx = ctx
+		memo.scanStop = true
+		memo.reassemblyPlan = plan
+		return assembledLayer(plan, longBody, &assembledBudget{memo: memo, patterns: textDLPAllPatterns}, 0)
+	}
+	rStopFlat := runCanceled(flatPlan)
+	rStopRef := runCanceled(fallbackPlan)
+	if !rStopFlat.stopped || rStopFlat.stopped != rStopRef.stopped || rStopFlat.incomplete != rStopRef.incomplete {
+		t.Fatalf("canceled multi-chunk parity mismatch: flat=%+v ref=%+v", rStopFlat, rStopRef)
+	}
+}

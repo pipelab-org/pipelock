@@ -302,7 +302,7 @@ func (m *decodingMemo) reassemblyInspect(view int) bool {
 		}
 	}
 	budget := &m.reassemblyBudget
-	*budget = assembledBudget{memo: m, used: m.assembledBytes, produced: m.reassemblyProduced, patterns: m.reassemblyPatterns, decoderOnly: !textual, charged: m.assembledCharged, registry: m.assembledChargeRegistry, delta: m.assembledDelta}
+	*budget = assembledBudget{memo: m, used: m.assembledBytes, produced: m.reassemblyProduced, patterns: m.reassemblyPatterns, decoderOnly: !textual, charged: m.assembledCharged, registry: m.assembledChargeRegistry, firstText: m.assembledFirstText, firstCharges: m.assembledFirstCharges, delta: m.assembledDelta}
 	var skip uint8
 	if m.reassemblyDeferred || len(m.reassemblyPending) > 1 || m.assembledProjectionEntries > 0 {
 		skip = m.assembledSkipWithText(view, text, textual, bind, isArena)
@@ -380,6 +380,8 @@ func (m *decodingMemo) reassemblyInspect(view int) bool {
 	m.assembledBytes = budget.used
 	m.assembledCharged = budget.charged
 	m.assembledChargeRegistry = budget.registry
+	m.assembledFirstText = budget.firstText
+	m.assembledFirstCharges = budget.firstCharges
 	m.assembledDelta = budget.delta
 	if !stopped && r.incomplete {
 		m.reassemblyIncomplete = true
@@ -575,6 +577,8 @@ func finishAssembled(result TextDLPResult, memos ...*decodingMemo) TextDLPResult
 		m.assembledBytes = max(m.assembledBytes, allowance.used)
 		m.assembledCharged = allowance.charged
 		m.assembledChargeRegistry = allowance.registry
+		m.assembledFirstText = allowance.firstText
+		m.assembledFirstCharges = allowance.firstCharges
 		m.assembledDelta = allowance.delta
 		m.reassemblyProduced = nil
 		if len(result.Matches) > 0 || len(result.InformationalMatches) > 0 {
@@ -605,7 +609,7 @@ func finishAssembled(result TextDLPResult, memos ...*decodingMemo) TextDLPResult
 			}
 			release := m.borrowPending(view, text)
 			budget := &m.reassemblyBudget
-			*budget = assembledBudget{memo: m, used: m.assembledBytes, produced: m.reassemblyProduced, patterns: m.reassemblyPatterns, decoderOnly: !m.textualView(text), charged: m.assembledCharged, registry: m.assembledChargeRegistry, delta: m.assembledDelta}
+			*budget = assembledBudget{memo: m, used: m.assembledBytes, produced: m.reassemblyProduced, patterns: m.reassemblyPatterns, decoderOnly: !m.textualView(text), charged: m.assembledCharged, registry: m.assembledChargeRegistry, firstText: m.assembledFirstText, firstCharges: m.assembledFirstCharges, delta: m.assembledDelta}
 			var more reassemblyResult
 			var handled bool
 			b, isArena := m.lookupArenaWindow(text)
@@ -631,6 +635,8 @@ func finishAssembled(result TextDLPResult, memos ...*decodingMemo) TextDLPResult
 			m.assembledBytes = budget.used
 			m.assembledCharged = budget.charged
 			m.assembledChargeRegistry = budget.registry
+			m.assembledFirstText = budget.firstText
+			m.assembledFirstCharges = budget.firstCharges
 			m.assembledDelta = budget.delta
 			m.reassemblyFindings = append(m.reassemblyFindings, more.findings...)
 			if more.stopped {
@@ -655,6 +661,8 @@ func finishAssembled(result TextDLPResult, memos ...*decodingMemo) TextDLPResult
 		allowance.used = m.assembledBytes
 		allowance.charged = m.assembledCharged
 		allowance.registry = m.assembledChargeRegistry
+		allowance.firstText = m.assembledFirstText
+		allowance.firstCharges = m.assembledFirstCharges
 		allowance.delta = m.assembledDelta
 		// An inbound scan that stopped at any decoder bound (percent round,
 		// entity pass, work or candidate limit) reports the same non-enforcing

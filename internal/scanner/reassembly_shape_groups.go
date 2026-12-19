@@ -42,6 +42,25 @@ func (a *assembledPlan) buildShapeGroups(p *reassemblyPlan) {
 					}
 				}
 				a.shapeGroups[set][decoderOnly][codec] = groups
+				var biases [8]uint64
+				var flat []uint64
+				if n := len(groups); n == 1 || n == 3 || n == 6 {
+					nVals := 1 << c.width
+					flat = make([]uint64, c.quantum*nVals*n)
+					for gIdx := range n {
+						biases[gIdx] = groups[gIdx].bias
+					}
+					for position := range c.quantum {
+						for value := range nVals {
+							base := (position*nVals + value) * n
+							for gIdx := range n {
+								flat[base+gIdx] = groups[gIdx].masks[position][value]
+							}
+						}
+					}
+				}
+				a.shapeFlatMasks[set][decoderOnly][codec] = flat
+				a.shapeBiases[set][decoderOnly][codec] = biases
 			}
 		}
 	}
