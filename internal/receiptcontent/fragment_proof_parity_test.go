@@ -637,9 +637,18 @@ func TestFragmentCleanProver_WithReplacementAndMultisetParity(t *testing.T) {
 		}
 	})
 
-	t.Run("per-request intent then outcome achieves zero-call outcome coverage and exact parity", func(t *testing.T) {
+	t.Run("per-request intent then outcome achieves zero-prover all-covered outcome and exact parity", func(t *testing.T) {
 		sc, cached, detCalls := newParityScannerAndCache(t, nil)
-		bridges := []string{"anonymous", "GET", "forward", "action_receipt", "read", "receipt: allow read forward"}
+		var proverCalls atomic.Int64
+		cached.SetFragmentCleanProver(func(ctx context.Context, in scanner.ReceiptFragmentProofInput) bool {
+			proverCalls.Add(1)
+			return sc.ProveReceiptFragmentsClean(ctx, in)
+		})
+
+		// Keep cold depth-3 full graph below the 4,096 projection cap:
+		// 10 distinct parts (local, forward_response, target, 7 taint URLs) + 3 bridges
+		// => 10^3 + 3*10^2*3 = 1,900 < 4,096, so cold intent1 acquires withReplacement=true.
+		bridges := []string{"anonymous", "GET", "forward"}
 		makeParts := func(target string, taint []string) []string {
 			parts := []string{"local", target}
 			for _, u := range taint {
@@ -647,47 +656,107 @@ func TestFragmentCleanProver_WithReplacementAndMultisetParity(t *testing.T) {
 			}
 			return parts
 		}
-		taint := make([]string, 10)
-		for i := range 10 {
+		// Pad with repeated benign atoms so len(parts) == 22 (> SubsequenceMaxParts=20),
+		// selecting maxSize == 3 and bridgeSize == 3 just like production per-request receipts.
+		makeWideParts := func(target string, taint []string) []string {
+			parts := makeParts(target, taint)
+			for len(parts) < 22 {
+				parts = append(parts, "forward_response")
+			}
+			return parts
+		}
+		taint := make([]string, 7)
+		for i := range 7 {
 			taint[i] = "http://r00000" + string(rune('0'+i)) + ".load.example:3300" + string(rune('0'+i))
 		}
-		// Seed tuple with 10-taint window + target r000010 (cold).
-		intent1 := buildTestProjection(t, makeParts("http://r000010.load.example:33010", taint), bridges)
+		// Cold intent1: full-graph proof sets withReplacement=true on both tuple and bridge rings.
+		intent1 := buildTestProjection(t, makeWideParts("http://r000010.load.example:33010", taint), bridges)
 		want1, wantE1 := Scan(t.Context(), sc.ScanTextForReceiptDLP, intent1)
 		got1, gotE1 := cached.Scan(t.Context(), intent1)
 		assertReportParity(t, "per-request intent1", got1, gotE1, want1, wantE1)
+		if proverCalls.Load() != 1 {
+			t.Fatalf("expected exactly 1 prover invocation on cold intent1, got %d", proverCalls.Load())
+		}
+		cached.tuples.mu.RLock()
+		if len(cached.tuples.entries) == 0 || !cached.tuples.entries[len(cached.tuples.entries)-1].withReplacement {
+			cached.tuples.mu.RUnlock()
+			t.Fatal("expected cold intent1 to record withReplacement=true in tuples")
+		}
+		cached.tuples.mu.RUnlock()
+		cached.bridgeTuples.mu.RLock()
+		if len(cached.bridgeTuples.entries) == 0 || !cached.bridgeTuples.entries[len(cached.bridgeTuples.entries)-1].withReplacement {
+			cached.bridgeTuples.mu.RUnlock()
+			t.Fatal("expected cold intent1 to record withReplacement=true in bridgeTuples")
+		}
+		cached.bridgeTuples.mu.RUnlock()
 
 		// Next intent introduces 1 new URL (r000011) and shifts r000010 into taint[0].
-		taint2 := append([]string{"http://r000010.load.example:33010"}, taint[:9]...)
-		intent2 := buildTestProjection(t, makeParts("http://r000011.load.example:33011", taint2), bridges)
+		// Uncovered-only prover proves it clean and inductively preserves withReplacement=true.
+		taint2 := append([]string{"http://r000010.load.example:33010"}, taint[:6]...)
+		intent2 := buildTestProjection(t, makeWideParts("http://r000011.load.example:33011", taint2), bridges)
 		detCalls.Store(0)
+		proverCalls.Store(0)
 		got2, gotE2 := cached.Scan(t.Context(), intent2)
 		if gotE2 != nil || !got2.Clean() {
 			t.Fatalf("intent2 failed: rep=%+v err=%v", got2, gotE2)
 		}
-		// Uncovered-only prover proves intent2 clean with zero fragment fallback calls
-		// (only direct atom/structured/values calls).
+		if proverCalls.Load() != 1 {
+			t.Fatalf("expected exactly 1 uncovered prover invocation on intent2, got %d", proverCalls.Load())
+		}
 		if gotCalls := detCalls.Load(); gotCalls > 30 {
 			t.Fatalf("expected uncovered prover to avoid fragment fallback on intent2, got %d detector calls", gotCalls)
 		}
+		cached.tuples.mu.RLock()
+		if !cached.tuples.entries[len(cached.tuples.entries)-1].withReplacement {
+			cached.tuples.mu.RUnlock()
+			t.Fatal("expected intent2 to preserve withReplacement=true inductively")
+		}
+		cached.tuples.mu.RUnlock()
 
 		// Outcome of request 11 repeats r000011 in both target and taint[0]; with
-		// inductive withReplacement closure from intent2, outcome is 100% covered.
-		taint3 := append([]string{"http://r000011.load.example:33011"}, taint2[:9]...)
-		outcome2 := buildTestProjection(t, makeParts("http://r000011.load.example:33011", taint3), bridges)
+		// inductive withReplacement closure from intent2, outcome2 is 100% covered and
+		// MUST skip both the prover (proverCalls == 0) and fragment fallback loops.
+		taint3 := append([]string{"http://r000011.load.example:33011"}, taint2[:6]...)
+		outcome2 := buildTestProjection(t, makeWideParts("http://r000011.load.example:33011", taint3), bridges)
 		want3, wantE3 := Scan(t.Context(), sc.ScanTextForReceiptDLP, outcome2)
 		detCalls.Store(0)
+		proverCalls.Store(0)
 		got3, gotE3 := cached.Scan(t.Context(), outcome2)
 		assertReportParity(t, "per-request outcome2", got3, gotE3, want3, wantE3)
+		if proverCalls.Load() != 0 {
+			t.Fatalf("expected all-covered outcome2 to make 0 prover calls, got %d", proverCalls.Load())
+		}
 		if gotCalls := detCalls.Load(); gotCalls > 30 {
 			t.Fatalf("expected outcome2 to hit all-covered fast path, got %d detector calls", gotCalls)
 		}
 
-		// Canceled context on all-covered tuple still fails closed with ErrTextDLPIncomplete.
+		// Exercise the all-covered cancellation guard directly at the fragment-search boundary
+		// so direct atom/structured/values scans cannot mask it.
 		ctx, cancel := context.WithCancel(t.Context())
 		cancel()
-		if _, err := cached.Scan(ctx, outcome2); !errors.Is(err, scanner.ErrTextDLPIncomplete) {
-			t.Fatalf("expected ErrTextDLPIncomplete on canceled all-covered scan, got %v", err)
+		proverCalls.Store(0)
+		if _, err := scanFragmentsWithCache(ctx, cached.Detect, outcome2, cached, func() bool { return true }); !errors.Is(err, scanner.ErrTextDLPIncomplete) {
+			t.Fatalf("expected ErrTextDLPIncomplete from all-covered guard in scanFragmentsWithCache, got %v", err)
+		}
+		if proverCalls.Load() != 0 {
+			t.Fatalf("canceled all-covered scanFragmentsWithCache must not invoke prover, got %d", proverCalls.Load())
+		}
+	})
+
+	t.Run("cleanTupleRing record never upgrades larger maxSize entry with smaller withReplacement", func(t *testing.T) {
+		_, cached, _ := newParityScannerAndCache(t, nil)
+		var ring cleanTupleRing
+		parts := cached.tupleParts([]string{"alpha", "beta", "gamma", "delta"})
+		ring.record(parts, 4, false)
+		ring.record(parts, 3, true)
+		if len(ring.entries) != 2 {
+			t.Fatalf("expected distinct size-4(false) and size-3(true) entries, got %d", len(ring.entries))
+		}
+		if ring.entries[0].maxSize != 4 || ring.entries[0].withReplacement {
+			t.Fatalf("size-4 entry must remain withReplacement=false, got %+v", ring.entries[0])
+		}
+		if ring.entries[1].maxSize != 3 || !ring.entries[1].withReplacement {
+			t.Fatalf("size-3 entry must record withReplacement=true, got %+v", ring.entries[1])
 		}
 	})
 }

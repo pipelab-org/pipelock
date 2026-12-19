@@ -315,10 +315,13 @@ func (r *cleanTupleRing) record(parts []cleanTuplePart, maxSize int, withReplace
 	defer r.mu.Unlock()
 	for i, entry := range r.entries {
 		if entry.maxSize >= maxSize && slices.Equal(entry.parts, parts) {
-			if withReplacement && !entry.withReplacement {
-				r.entries[i].withReplacement = true
+			if !withReplacement || entry.withReplacement {
+				return
 			}
-			return
+			if entry.maxSize == maxSize {
+				r.entries[i].withReplacement = true
+				return
+			}
 		}
 	}
 	entry := cleanTupleEntry{maxSize: maxSize, withReplacement: withReplacement, parts: parts}

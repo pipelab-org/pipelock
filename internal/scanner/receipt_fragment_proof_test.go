@@ -735,21 +735,52 @@ func TestReceiptFragmentProof_UncoveredAndFallbackHardening(t *testing.T) {
 	t.Cleanup(sc.Close)
 
 	t.Run("coverage slice length mismatch fails closed", func(t *testing.T) {
-		if sc.ProveReceiptFragmentsClean(t.Context(), ReceiptFragmentProofInput{
-			Parts:        []string{"alpha", "beta"},
-			MaxSize:      2,
-			CoveredParts: []bool{true},
-		}) {
-			t.Fatal("expected CoveredParts length mismatch to fail closed")
-		}
-		if sc.ProveReceiptFragmentsClean(t.Context(), ReceiptFragmentProofInput{
-			Parts:          []string{"alpha", "beta"},
-			MaxSize:        2,
-			Bridges:        []string{"allow", "GET"},
-			BridgeSize:     3,
-			CoveredBridges: []bool{true},
-		}) {
-			t.Fatal("expected CoveredBridges length mismatch to fail closed")
+		for _, tc := range []struct {
+			name string
+			in   ReceiptFragmentProofInput
+		}{
+			{
+				name: "short CoveredParts",
+				in: ReceiptFragmentProofInput{
+					Parts:        []string{"alpha", "beta"},
+					MaxSize:      2,
+					CoveredParts: []bool{true},
+				},
+			},
+			{
+				name: "non-nil empty CoveredParts",
+				in: ReceiptFragmentProofInput{
+					Parts:        []string{"alpha", "beta"},
+					MaxSize:      2,
+					CoveredParts: []bool{},
+				},
+			},
+			{
+				name: "short CoveredBridges",
+				in: ReceiptFragmentProofInput{
+					Parts:          []string{"alpha", "beta"},
+					MaxSize:        2,
+					Bridges:        []string{"allow", "GET"},
+					BridgeSize:     3,
+					CoveredBridges: []bool{true},
+				},
+			},
+			{
+				name: "non-nil empty CoveredBridges",
+				in: ReceiptFragmentProofInput{
+					Parts:          []string{"alpha", "beta"},
+					MaxSize:        2,
+					Bridges:        []string{"allow", "GET"},
+					BridgeSize:     3,
+					CoveredBridges: []bool{},
+				},
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				if sc.ProveReceiptFragmentsClean(t.Context(), tc.in) {
+					t.Fatalf("expected %s to fail closed", tc.name)
+				}
+			})
 		}
 	})
 
@@ -852,6 +883,132 @@ func TestReceiptFragmentProof_UncoveredAndFallbackHardening(t *testing.T) {
 			Parts: []string{b64FW[:18], b64FW[18:]}, MaxSize: 2,
 		}) {
 			t.Fatal("prover must decline Base64 view containing fullwidth confusable GitHub token")
+		}
+	})
+
+	t.Run("minRawMaskBytes derives class membership from kind0ByteMask across all ASCII controls", func(t *testing.T) {
+		plan := sc.getReceiptFragmentPlan()
+		// Every ASCII control byte 0x00..0x1f must agree exactly with plan.kind0ByteMask:
+		// masked bytes preserve the contiguous 9-byte run (4+1+4), while unmasked bytes
+		// break the run down to 4 bytes (and return ok=false when tested alone).
+		for b := range byte(0x20) {
+			expr := "AAAA" + string([]byte{'[', b, ']'}) + "BBBB"
+			ml, ok := minRawMaskBytes(expr, &plan.kind0ByteMask)
+			if plan.kind0ByteMask[b] != 0 {
+				if !ok || ml != 9 {
+					t.Fatalf("control byte 0x%02x in mask: got (ml=%d, ok=%v), want (9, true)", b, ml, ok)
+				}
+			} else {
+				if !ok || ml != 4 {
+					t.Fatalf("control byte 0x%02x outside mask: got (ml=%d, ok=%v), want (4, true)", b, ml, ok)
+				}
+				if loneML, loneOK := minRawMaskBytes(string([]byte{'[', b, ']'}), &plan.kind0ByteMask); loneOK || loneML != 0 {
+					t.Fatalf("lone control byte 0x%02x outside mask: got (ml=%d, ok=%v), want (0, false)", b, loneML, loneOK)
+				}
+			}
+		}
+		// Class spanning vertical tab (\t-\r includes 0x0b) must break the contiguous run,
+		// whereas explicit [\t\n\f\r] stays inside kind0ByteMask.
+		if ml, ok := minRawMaskBytes(`AAAA[\t-\r]BBBB`, &plan.kind0ByteMask); !ok || ml != 4 {
+			t.Fatalf(`[\t-\r] spans vertical tab 0x0b: got (ml=%d, ok=%v), want (4, true)`, ml, ok)
+		}
+		if ml, ok := minRawMaskBytes(`AAAA[\t\n\f\r]BBBB`, &plan.kind0ByteMask); !ok || ml != 9 {
+			t.Fatalf(`[\t\n\f\r] is in mask: got (ml=%d, ok=%v), want (9, true)`, ml, ok)
+		}
+		// Case-folded U+017F (ſ) can match 1-byte 's', so its minimum byte contribution is 1, not 2.
+		if ml, ok := minRawMaskBytes("(?i)AAA\u017fBBB", &plan.kind0ByteMask); !ok || ml != 7 {
+			t.Fatalf("case-folded U+017F: got (ml=%d, ok=%v), want (7, true)", ml, ok)
+		}
+	})
+
+	t.Run("slash-Base64 4-edge boundary bound reserves 2*k runs per active slash view", func(t *testing.T) {
+		plan := sc.getReceiptFragmentPlan()
+		// Each chunk has a prefix slash-Base64 run ended by '=' padding followed by a
+		// suffix slash-Base64 run ended by '=' at the chunk boundary, so a 4-edge path
+		// yields 8 uncharged slash-Base64 runs per active slash view (raw + compacted).
+		chunkA := "YWJjPz8/YWJjPz8=YWJjPz8/YWJjPz8="
+		chunkB := "ZGVmPz8/ZGVmPz8=ZGVmPz8/ZGVmPz8="
+		// Include a space-bearing part (with a non-hex disqualifier) so both raw and
+		// compacted views are active while staying below receiptProofMaxSegments.
+		parts := []string{chunkA, chunkB, " z"}
+		g, ok := buildReceiptProofGraph(ReceiptFragmentProofInput{
+			Parts:   parts,
+			MaxSize: 4,
+		})
+		if !ok {
+			t.Fatal("buildReceiptProofGraph unexpectedly declined")
+		}
+		parentBytes, parentCands, _, ok := sc.proveSegmentsAndDecodes(t.Context(), plan, &g, nil)
+		if !ok {
+			_, _, _, okWhole := sc.proveWholeStringBinaryDecodes(t.Context(), plan, &g, false, 0)
+			_, okURL := sc.proveURLTargetCardDecodes(t.Context(), plan, &g, nil)
+			t.Fatalf("proveSegmentsAndDecodes unexpectedly declined benign 4-edge slash-Base64 graph (splitHex=%v whole=%v url=%v)",
+				proveSplitHexAbsent(&g), okWhole, okURL)
+		}
+		// Measure exact cost of every decoded segment on the 4-chunk path across raw and
+		// compacted delimiter + slash-Base64 views and assert the prover upper bound dominates it.
+		concat := chunkA + chunkB + chunkA + chunkB
+		var actualBytes, actualCands, maxSegCands int
+		chargeSeg := func(seg string) {
+			if len(seg) < minSegmentDecodeLen {
+				return
+			}
+			b, c, _, ok := sc.verifyConcreteDecodeCandidateClean(t.Context(), plan, seg, false, 0, false)
+			if !ok {
+				t.Fatalf("verifyConcreteDecodeCandidateClean unexpectedly declined benign seg %q", seg)
+			}
+			actualBytes += b
+			actualCands += c
+			if c > maxSegCands {
+				maxSegCands = c
+			}
+		}
+		for _, view := range []string{concat, strings.ReplaceAll(concat, " ", "")} {
+			for _, seg := range strings.FieldsFunc(view, func(r rune) bool { return r >= 0 && r < 128 && encodingDelimiters[byte(r)] }) {
+				chargeSeg(seg)
+			}
+			var cur []byte
+			pad := 0
+			flush := func() {
+				if len(cur) >= minSegmentDecodeLen && strings.Contains(string(cur), "/") {
+					chargeSeg(string(cur))
+				}
+				cur = cur[:0]
+				pad = 0
+			}
+			for i := range len(view) {
+				b := view[i]
+				if isBase64DataByte(b) || b == '=' {
+					if b == '=' {
+						if pad < 2 && len(cur) > 0 {
+							cur = append(cur, '=')
+							pad++
+						} else {
+							flush()
+						}
+					} else if pad > 0 {
+						flush()
+						cur = append(cur, b)
+					} else {
+						cur = append(cur, b)
+					}
+				} else {
+					flush()
+				}
+			}
+			flush()
+		}
+		if maxSegCands == 0 {
+			t.Fatal("expected at least one decoded slash-Base64 segment candidate")
+		}
+		// With 2 delimiter views (k+1 = 5 each) and 2 slash views (2*k = 8 each),
+		// the 4-edge boundary reservation must be at least 26 * maxSegCands.
+		if parentCands < 26*maxSegCands {
+			t.Fatalf("expected 4-edge boundary reservation >= 26*maxSegCands (%d), got parentCands=%d", 26*maxSegCands, parentCands)
+		}
+		if actualBytes > parentBytes || actualCands > parentCands {
+			t.Fatalf("segment upper bound exceeded: actual=(bytes=%d, cands=%d) > bound=(bytes=%d, cands=%d)",
+				actualBytes, actualCands, parentBytes, parentCands)
 		}
 	})
 }

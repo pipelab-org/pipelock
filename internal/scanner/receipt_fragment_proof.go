@@ -18,6 +18,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"unicode"
 	"unicode/utf8"
 
 	"github.com/luckyPipewrench/pipelock/internal/carddlp"
@@ -391,9 +392,9 @@ func (s *Scanner) compileReceiptFragmentPlan() *receiptFragmentPlan {
 		if pat == nil || pat.re == nil {
 			continue
 		}
-		ml, ok := minRawMaskBytes(pat.re.String())
+		ml, ok := minRawMaskBytes(pat.re.String(), &plan.kind0ByteMask)
 		if ok && pat.withoutLeftBoundary != nil {
-			bl, bok := minRawMaskBytes(pat.withoutLeftBoundary.String())
+			bl, bok := minRawMaskBytes(pat.withoutLeftBoundary.String(), &plan.kind0ByteMask)
 			if !bok {
 				ok = false
 			} else if bl < ml {
@@ -785,10 +786,10 @@ func buildReceiptProofGraph(in ReceiptFragmentProofInput) (receiptProofGraph, bo
 	if in.MaxSize < 0 || in.MaxSize > 4 || in.BridgeSize < 0 || in.BridgeSize > 4 {
 		return g, false
 	}
-	if len(in.CoveredParts) > 0 && len(in.CoveredParts) != len(in.Parts) {
+	if in.CoveredParts != nil && len(in.CoveredParts) != len(in.Parts) {
 		return g, false
 	}
-	if len(in.CoveredBridges) > 0 && len(in.CoveredBridges) != len(in.Bridges) {
+	if in.CoveredBridges != nil && len(in.CoveredBridges) != len(in.Bridges) {
 		return g, false
 	}
 	wantPlain := len(in.Parts) >= 2 && in.MaxSize >= 2
@@ -1853,19 +1854,51 @@ func minPrintableASCIIBytes(expr string) (int, bool) {
 }
 
 // minRawMaskBytes returns a provable lower bound on the longest contiguous run
-// of bytes in plan.kind0ByteMask (0x20..0x7E, \t\n\f\r, U+017F, U+212A) that
-// every match of expr against raw unnormalized bytes must contain.
-func minRawMaskBytes(expr string) (int, bool) {
+// of bytes in mask that every match of expr against raw unnormalized bytes must
+// contain. Membership is derived directly from mask (and SimpleFold closure
+// when FoldCase is active) so the regex proof and run verifier share one table.
+func minRawMaskBytes(expr string, mask *[256]uint8) (int, bool) {
+	if mask == nil {
+		return 0, false
+	}
 	re, err := syntax.Parse(expr, syntax.Perl)
 	if err != nil {
 		return 0, false
 	}
-	runeAllowed := func(c rune) bool {
-		return (c >= 0x20 && c <= 0x7e) || c == '\t' || c == '\n' || c == '\f' || c == '\r' || c == 0x017f || c == 0x212a
+	singleRuneBytes := func(c rune) (int, bool) {
+		if c < 0 || !utf8.ValidRune(c) {
+			return 0, false
+		}
+		var buf [utf8.UTFMax]byte
+		n := utf8.EncodeRune(buf[:], c)
+		for _, b := range buf[:n] {
+			if mask[b] == 0 {
+				return 0, false
+			}
+		}
+		return n, true
+	}
+	runeMinBytes := func(c rune, foldCase bool) (int, bool) {
+		minN, ok := singleRuneBytes(c)
+		if !ok {
+			return 0, false
+		}
+		if foldCase {
+			for f := unicode.SimpleFold(c); f != c; f = unicode.SimpleFold(f) {
+				fn, fok := singleRuneBytes(f)
+				if !fok {
+					return 0, false
+				}
+				if fn < minN {
+					minN = fn
+				}
+			}
+		}
+		return minN, true
 	}
 	// walk returns (minRun, allInMask):
-	//   minRun:    minimum contiguous kind0ByteMask byte run inside every match of r
-	//   allInMask: true iff every byte matched by r is guaranteed in kind0ByteMask
+	//   minRun:    minimum contiguous mask byte run inside every match of r
+	//   allInMask: true iff every byte matched by r is guaranteed in mask
 	var walk func(r *syntax.Regexp) (int, bool)
 	walk = func(r *syntax.Regexp) (int, bool) {
 		switch r.Op {
@@ -1877,9 +1910,10 @@ func minRawMaskBytes(expr string) (int, bool) {
 		case syntax.OpLiteral:
 			best, cur := 0, 0
 			all := true
+			foldCase := r.Flags&syntax.FoldCase != 0
 			for _, c := range r.Rune {
-				if runeAllowed(c) {
-					cur += utf8.RuneLen(c)
+				if n, ok := runeMinBytes(c, foldCase); ok {
+					cur += n
 					if cur > best {
 						best = cur
 					}
@@ -1890,24 +1924,36 @@ func minRawMaskBytes(expr string) (int, bool) {
 			}
 			return best, all
 		case syntax.OpCharClass:
-			if len(r.Rune) == 0 {
+			if len(r.Rune) == 0 || len(r.Rune)%2 != 0 {
 				return 0, false
 			}
 			minB := 4
+			foldCase := r.Flags&syntax.FoldCase != 0
 			for i := 0; i < len(r.Rune); i += 2 {
 				lo, hi := r.Rune[i], r.Rune[i+1]
-				if (lo == 0x017f && hi == 0x017f) || (lo == 0x212a && hi == 0x212a) {
-					if l := utf8.RuneLen(lo); l < minB {
-						minB = l
+				if lo < 0 || hi < lo {
+					return 0, false
+				}
+				if hi <= 0x7f {
+					for c := lo; c <= hi; c++ {
+						n, ok := runeMinBytes(c, foldCase)
+						if !ok {
+							return 0, false
+						}
+						if n < minB {
+							minB = n
+						}
 					}
 					continue
 				}
-				if lo >= '\t' && hi <= '\r' {
-					minB = 1
-					continue
-				}
-				if lo >= 0x20 && hi <= 0x7e {
-					minB = 1
+				if lo == hi {
+					n, ok := runeMinBytes(lo, foldCase)
+					if !ok {
+						return 0, false
+					}
+					if n < minB {
+						minB = n
+					}
 					continue
 				}
 				return 0, false
@@ -2804,11 +2850,15 @@ func (s *Scanner) proveSegmentsAndDecodes(ctx context.Context, plan *receiptFrag
 	}
 
 	// Conservative per-path DAG upper bound on segment decode work.
-	// Every maximal segment on a k-edge path in any active view (raw delim,
-	// compacted delim, raw slash-Base64, compacted slash-Base64) is either
+	// Every maximal segment on a k-edge path in any active view is either
 	// strictly interior to one chunk (exact verified cost summed per chunk) or
-	// touches one of the k+1 boundary points of the path (at most k+1 boundary
-	// segments per active view, each bounded by the global segment maximum).
+	// an uncharged boundary segment:
+	// - Delimiter views (raw, compacted): at most 1 uncharged segment per chunk
+	//   junction plus start/end, i.e. at most k+1 per view.
+	// - Slash-Base64 views (raw, compacted): trailing '=' padding can end one
+	//   uncharged suffix run at a chunk boundary while the next chunk begins an
+	//   uncharged prefix run, so each chunk contributes at most 2 uncharged runs
+	//   (prefix + suffix), i.e. at most 2*k per view.
 	chunkInterior := make([]receiptDecodeCacheEntry, len(g.chunks))
 	addInteriorDelim := func(chunks []string) {
 		for idx, ch := range chunks {
@@ -2871,17 +2921,18 @@ func (s *Scanner) proveSegmentsAndDecodes(ctx context.Context, plan *receiptFrag
 			}
 		}
 	}
-	activeViews := 1
+	delimViews := 1
+	slashViews := 0
 	addInteriorDelim(g.chunks)
 	if g.hasSpace {
-		activeViews++
+		delimViews++
 		addInteriorDelim(compactedChunks)
 	}
 	if g.hasSlash {
-		activeViews++
+		slashViews++
 		addInteriorSlashB64(g.chunks)
 		if g.hasSpace {
-			activeViews++
+			slashViews++
 			addInteriorSlashB64(compactedChunks)
 		}
 	}
@@ -2916,7 +2967,7 @@ func (s *Scanner) proveSegmentsAndDecodes(ctx context.Context, plan *receiptFrag
 		bestCands = max(bestCands, maxPathCands[u])
 		bestAssem = max(bestAssem, maxPathAssem[u])
 	}
-	maxBoundarySegs := activeViews*(bestEdges+1) + 4
+	maxBoundarySegs := delimViews*(bestEdges+1) + slashViews*(2*bestEdges)
 	parentBytes := bestBytes + maxBoundarySegs*segMaxBytes + wholeBytes
 	parentCands := bestCands + maxBoundarySegs*segMaxCands + wholeCands
 	assembledBytes := bestAssem + maxBoundarySegs*segMaxAssembled + wholeAssembled + urlAssembled
