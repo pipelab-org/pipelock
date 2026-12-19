@@ -183,10 +183,10 @@ func (c *receiptDecodeCache) lookup(d [16]byte) (receiptDecodeCacheEntry, bool) 
 	}
 	if e, ok := s.prev[d]; ok {
 		if s.cur == nil {
-			s.cur = make(map[[16]byte]receiptDecodeCacheEntry, receiptDecodeCachePerShard)
+			s.cur = make(map[[16]byte]receiptDecodeCacheEntry)
 		}
 		if len(s.cur) >= receiptDecodeCachePerShard {
-			s.prev, s.cur = s.cur, make(map[[16]byte]receiptDecodeCacheEntry, receiptDecodeCachePerShard)
+			s.prev, s.cur = s.cur, make(map[[16]byte]receiptDecodeCacheEntry)
 		}
 		s.cur[d] = e
 		return e, true
@@ -202,10 +202,10 @@ func (c *receiptDecodeCache) put(d [16]byte, e receiptDecodeCacheEntry) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.cur == nil {
-		s.cur = make(map[[16]byte]receiptDecodeCacheEntry, receiptDecodeCachePerShard)
+		s.cur = make(map[[16]byte]receiptDecodeCacheEntry)
 	}
 	if len(s.cur) >= receiptDecodeCachePerShard {
-		s.prev, s.cur = s.cur, make(map[[16]byte]receiptDecodeCacheEntry, receiptDecodeCachePerShard)
+		s.prev, s.cur = s.cur, make(map[[16]byte]receiptDecodeCacheEntry)
 	}
 	s.cur[d] = e
 }
@@ -339,12 +339,11 @@ func (s *Scanner) compileReceiptFragmentPlan() *receiptFragmentPlan {
 	}
 
 	// Compute provable minimum printable-ASCII run length required in
-	// normalize.ForDLP(view) for any alwaysRun pattern, card, seed, or known
-	// secret to match (prefixed patterns are screened separately by prefixAC).
+	// normalize.ForDLP(view) for any alwaysRun pattern, card, or known secret
+	// to match (prefixed patterns are screened separately by prefixAC; seed
+	// detection runs before this screen so non-ASCII separators are never
+	// skipped).
 	minLen := carddlp.MinDigits
-	if s.seedEnabled && s.seedMinWords > 0 {
-		minLen = min(minLen, 3*s.seedMinWords)
-	}
 	if len(s.envSecrets) > 0 || len(s.fileSecrets) > 0 {
 		secMin := min(minKnownSecretSubstringLen, s.minEnvSecretLen)
 		if secMin > 0 {
@@ -3761,11 +3760,25 @@ func (s *Scanner) verifyDecodedViewSliceClean(ctx context.Context, plan *receipt
 				}
 			}
 		}
+		// Seed-phrase detection supports non-ASCII Unicode separators (e.g. Pd
+		// dashes, U+2022, U+00B7, Unicode spaces), so run it BEFORE the
+		// contiguous printable-ASCII-run screen below. DetectSpans already
+		// fast-rejects views with too few raw fields before word normalization.
+		if checkSeed && len(d.text) >= 12 {
+			if len(seedprotect.DetectSpans(normalize.ForMatching(d.text), s.seedMinWords, s.seedVerifyChecksum)) > 0 {
+				return 0, 0, 0, false
+			}
+			if normalize.ContainsInvisible(d.text) {
+				if len(seedprotect.DetectSpans(normalize.ForMatchingSpaced(d.text), s.seedMinWords, s.seedVerifyChecksum)) > 0 {
+					return 0, 0, 0, false
+				}
+			}
+		}
 		// Fast single-ForDLP screen: check prefixAC (covers every core +
 		// configured prefixed pattern plus data:image/ and AWS example creds)
 		// and verify longest printable-ASCII run < minNormLen (covers every
-		// alwaysRun pattern, seed, and known secret) and ASCII digits < 14
-		// (covers strict receipt cards).
+		// alwaysRun pattern and known secret) and ASCII digits < 14 (covers
+		// strict receipt cards).
 		// When d.text contains only ASCII bytes, malformed UTF-8, and literal
 		// U+FFFD, normalize.ForDLP strips C0/DEL bytes, leaves 0x20..0x7E
 		// unchanged, and maps malformed bytes/U+FFFD to U+FFFD (non-ASCII), so
@@ -3848,16 +3861,6 @@ func (s *Scanner) verifyDecodedViewSliceClean(ctx context.Context, plan *receipt
 		}
 		if _, found := strictReceiptCardMatch(d.text, d.encoding); found {
 			return 0, 0, 0, false
-		}
-		if checkSeed && len(d.text) >= 12 {
-			if len(seedprotect.DetectSpans(normalize.ForMatching(d.text), s.seedMinWords, s.seedVerifyChecksum)) > 0 {
-				return 0, 0, 0, false
-			}
-			if normalize.ContainsInvisible(d.text) {
-				if len(seedprotect.DetectSpans(normalize.ForMatchingSpaced(d.text), s.seedMinWords, s.seedVerifyChecksum)) > 0 {
-					return 0, 0, 0, false
-				}
-			}
 		}
 	}
 	// Always run terminal finalization even when ordinary decode returned 0

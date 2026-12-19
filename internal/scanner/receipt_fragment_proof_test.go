@@ -757,6 +757,51 @@ func TestProveReceiptFragmentsClean_WIFValidatorProvenanceAndSecretPlanCap(t *te
 			t.Fatal("prover must decline ambiguous consecutive URL starts without delimiter")
 		}
 	})
+
+	t.Run("decoded seed phrase with non-ASCII separators must not be skipped by ASCII run screen", func(t *testing.T) {
+		cfg := config.Defaults()
+		cfg.DLP.ScanEnv = false
+		sc, err := New(cfg)
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		t.Cleanup(sc.Close)
+
+		words := []string{
+			"abandon", "abandon", "abandon", "abandon", "abandon", "abandon",
+			"abandon", "abandon", "abandon", "abandon", "abandon", "about",
+		}
+		for _, tc := range []struct {
+			name string
+			sep  string
+		}{
+			{name: "em_dash", sep: "\u2014"},
+			{name: "bullet", sep: "\u2022"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				phrase := strings.Join(words, tc.sep)
+				// Use RawURLEncoding so '+' and '=' don't cause an unrelated early
+				// graph refusal before verifyDecodedViewSliceClean runs.
+				enc := base64.RawURLEncoding.EncodeToString([]byte(phrase))
+				if strings.ContainsAny(enc, "+=") {
+					t.Fatalf("precondition failed: RawURLEncoding produced forbidden char in %q", enc)
+				}
+				full := enc
+				res := sc.ScanTextForReceiptDLP(t.Context(), full)
+				if res.Clean {
+					t.Fatalf("precondition failed: ScanTextForReceiptDLP must detect encoded %s-separated seed phrase", tc.name)
+				}
+				mid := len(enc) / 2
+				in := ReceiptFragmentProofInput{
+					Parts:   []string{enc[:mid], enc[mid:]},
+					MaxSize: 2,
+				}
+				if sc.ProveReceiptFragmentsClean(t.Context(), in) {
+					t.Fatalf("prover must decline split base64-encoded %s-separated seed phrase", tc.name)
+				}
+			})
+		}
+	})
 }
 
 func TestReceiptFragmentProof_UncoveredAndFallbackHardening(t *testing.T) {
