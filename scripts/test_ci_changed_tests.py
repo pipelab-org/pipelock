@@ -5,6 +5,7 @@
 
 import io
 import json
+import os
 import subprocess
 import tempfile
 import unittest
@@ -148,6 +149,8 @@ func Testhelper() {}
             self.assertIn("parse", result.stderr)
 
     def test_race_measurement_end_to_end(self):
+        if os.environ.get("PIPELOCK_SKIP_SCRIPT_RACE_TESTS") == "1":
+            self.skipTest("skipping indirect go test -race integration test")
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             def git(*args):
@@ -506,6 +509,8 @@ class ChangedTestRunnerTest(unittest.TestCase):
             self.assertEqual(overrides["trees"]["proxy"]["TestChanged"], recorded)
 
     def test_unrecorded_skip_cannot_stand_in_for_a_race_shard_measurement(self):
+        if os.environ.get("PIPELOCK_SKIP_SCRIPT_RACE_TESTS") == "1":
+            self.skipTest("skipping indirect go test -race integration test")
         # The CI race jobs set TEST_SHARD; changed-test measurement does not.
         # Use real Go output to show why an unrecorded skip is not a zero-cost
         # measurement of what the shard will run.
@@ -537,6 +542,8 @@ func TestChanged(t *testing.T) {
             self.assertTrue(any(e.get("Test") == "TestChanged" and e["Action"] == "pass" for e in events))
 
     def test_skipped_subtest_charges_unmeasured_floor_and_cannot_bypass_the_gate(self):
+        if os.environ.get("PIPELOCK_SKIP_SCRIPT_RACE_TESTS") == "1":
+            self.skipTest("skipping indirect go test -race integration test")
         # Measurement accepts a platform subtest skip. An unrecorded parent must
         # still cost the unmeasured floor, or a zero weight passes the budget
         # gate that refuses an unmeasured new test.

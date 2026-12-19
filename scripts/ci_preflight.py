@@ -35,6 +35,7 @@ CROSS_TARGETS: tuple[tuple[str, str], ...] = (
 
 SOURCE_EXTENSIONS = frozenset({".go", ".py", ".sh", ".rs", ".ts", ".js"})
 MODULE_FILES = frozenset({"go.mod", "go.sum", "go.work"})
+SKIP_RACE_SCRIPT_TESTS_ENV = "PIPELOCK_SKIP_SCRIPT_RACE_TESTS"
 GO_BUILD_LINE_RE = re.compile(r"^\s*//go:build(?:\s|$)")
 PLUS_BUILD_LINE_RE = re.compile(r"^\s*//\s*\+build(?:\s|$)")
 GIT_REPO_ENV_VARS = (
@@ -683,15 +684,33 @@ def build_plan(
         and (repo / p).is_file()
     )
     if shared_ci_changed:
-        steps.append(("script unit tests", [sys.executable, "scripts/run_script_tests.py"], {}))
+        script_env: dict[str, str] = {}
+        if policy_only or skip_race:
+            script_env[SKIP_RACE_SCRIPT_TESTS_ENV] = "1"
+        if (repo / "scripts/run_script_tests.py").is_file():
+            steps.append(("script unit tests", [sys.executable, "scripts/run_script_tests.py"], script_env))
+        elif (repo / "scripts").is_dir() and any((repo / "scripts").rglob("*test*.py")):
+            scripts_path = str(repo / "scripts")
+            py_path = os.pathsep.join(filter(None, [scripts_path, os.environ.get("PYTHONPATH", "")]))
+            script_env["PYTHONPATH"] = py_path
+            steps.append(
+                (
+                    "script unit tests",
+                    [sys.executable, "-m", "unittest", "discover", "-s", "scripts", "-p", "*test*.py"],
+                    script_env,
+                )
+            )
     elif script_tests:
         scripts_path = str(repo / "scripts")
         py_path = os.pathsep.join(filter(None, [scripts_path, os.environ.get("PYTHONPATH", "")]))
+        script_env = {"PYTHONPATH": py_path}
+        if policy_only or skip_race:
+            script_env[SKIP_RACE_SCRIPT_TESTS_ENV] = "1"
         steps.append(
             (
                 "changed script unit tests",
                 [sys.executable, "-m", "unittest", *script_tests],
-                {"PYTHONPATH": py_path},
+                script_env,
             )
         )
 

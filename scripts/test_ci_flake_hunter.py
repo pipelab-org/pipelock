@@ -90,6 +90,8 @@ func TestBroken(t *testing.T) { t.Fatal("always") }
 '''
 
     def test_flaky_and_deterministic_are_told_apart_and_exit_is_zero(self):
+        if os.environ.get("PIPELOCK_SKIP_SCRIPT_RACE_TESTS") == "1":
+            self.skipTest("skipping indirect go test -race integration test")
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             (root / "go.mod").write_text("module example.test/fixture\n\ngo 1.26\n")
@@ -112,6 +114,8 @@ func TestBroken(t *testing.T) { t.Fatal("always") }
             self.assertIn("| example.test/fixture | TestFlaky | 1 of 3 | FLAKY |", text)
 
     def test_rerun_that_dies_before_every_repeat_is_unknown(self):
+        if os.environ.get("PIPELOCK_SKIP_SCRIPT_RACE_TESTS") == "1":
+            self.skipTest("skipping indirect go test -race integration test")
         # One recorded failure, then the test process exits. That is not a
         # finished sample of three runs, so it must not be called flaky.
         source = '''package fixture
@@ -201,6 +205,8 @@ func TestPartial(t *testing.T) {
         self.assertIn("| a | TestA | 1 of 5 | FLAKY |", seen[1])
 
     def test_data_race_during_rerun_is_classified_as_data_race_not_flaky(self):
+        if os.environ.get("PIPELOCK_SKIP_SCRIPT_RACE_TESTS") == "1":
+            self.skipTest("skipping indirect go test -race integration test")
         # A test that triggers a data race only on one rerun must be labeled
         # DATA RACE rather than FLAKY.
         source = '''package fixture
