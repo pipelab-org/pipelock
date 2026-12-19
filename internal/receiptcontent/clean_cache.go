@@ -74,11 +74,19 @@ type cleanCache struct {
 // is and not remembered. Texts are keyed by a keyed SHA-256 digest truncated
 // to 128 bits; the key is random per cache, so text is never retained and no
 // one outside the process can choose a colliding pair.
+// FragmentCleanProver is a one-sided sound prover bound to the exact same
+// immutable scanner generation as a CachedDetector's detector. When it returns
+// true with a live context, every admitted combination in the fragment search
+// is guaranteed to return a clean result with zero matches, zero informational
+// matches, and zero budget exhaustion.
+type FragmentCleanProver func(ctx context.Context, in scanner.ReceiptFragmentProofInput) bool
+
 type CachedDetector struct {
-	det          Detector
-	cache        cleanCache
-	tuples       cleanTupleRing
-	bridgeTuples cleanTupleRing
+	det            Detector
+	fragmentProver FragmentCleanProver
+	cache          cleanCache
+	tuples         cleanTupleRing
+	bridgeTuples   cleanTupleRing
 }
 
 // NewCachedDetector wraps det with a clean-result cache of about entries
@@ -95,6 +103,15 @@ func NewCachedDetector(det Detector, entries int) (*CachedDetector, error) {
 		return nil, fmt.Errorf("receiptcontent: clean cache key: %w", err)
 	}
 	return d, nil
+}
+
+// SetFragmentCleanProver attaches an optional one-sided sound prover during
+// construction before the CachedDetector is shared concurrently. Callers must
+// only bind a prover from the exact same immutable scanner generation as det.
+func (d *CachedDetector) SetFragmentCleanProver(prover FragmentCleanProver) {
+	if d != nil {
+		d.fragmentProver = prover
+	}
 }
 
 // Detect is the cached Detector.

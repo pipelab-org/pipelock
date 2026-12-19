@@ -347,6 +347,8 @@ type Scanner struct {
 	canaryTokens              []compiledCanaryToken
 	dlpPreFilter              *dlpPreFilter
 	dlpDelta                  *dlpDeltaPlan
+	receiptProofOnce          sync.Once
+	receiptProof              *receiptFragmentPlan
 	dlpMatchingLiterals       *matchingLiterals
 	dlpCardPatternIndices     []int
 	entropyThreshold          float64

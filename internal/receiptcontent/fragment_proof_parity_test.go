@@ -1,0 +1,454 @@
+// Copyright 2026 Pipelock contributors
+// SPDX-License-Identifier: Apache-2.0
+
+package receiptcontent
+
+import (
+	"context"
+	"encoding/base32"
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+
+	"github.com/luckyPipewrench/pipelock/internal/cardtest"
+	"github.com/luckyPipewrench/pipelock/internal/config"
+	"github.com/luckyPipewrench/pipelock/internal/scanner"
+)
+
+func newParityScannerAndCache(t *testing.T, mutate func(*config.Config)) (*scanner.Scanner, *CachedDetector, *atomic.Int64) {
+	t.Helper()
+	cfg := config.Defaults()
+	cfg.DLP.ScanEnv = false
+	cfg.Internal = nil
+	if mutate != nil {
+		mutate(cfg)
+	}
+	sc, err := scanner.New(cfg)
+	if err != nil {
+		t.Fatalf("scanner.New: %v", err)
+	}
+	t.Cleanup(sc.Close)
+
+	var calls atomic.Int64
+	det := func(ctx context.Context, text string) scanner.TextDLPResult {
+		calls.Add(1)
+		return sc.ScanTextForReceiptDLP(ctx, text)
+	}
+	cached, err := NewCachedDetector(det, DefaultCleanCacheEntries)
+	if err != nil {
+		t.Fatalf("NewCachedDetector: %v", err)
+	}
+	cached.SetFragmentCleanProver(sc.ProveReceiptFragmentsClean)
+	return sc, cached, &calls
+}
+
+func assertReportParity(t *testing.T, label string, gotReport Report, gotErr error, wantReport Report, wantErr error) {
+	t.Helper()
+	if (gotErr == nil) != (wantErr == nil) {
+		t.Fatalf("%s: err mismatch: got=%v want=%v (gotReport=%+v wantReport=%+v)", label, gotErr, wantErr, gotReport, wantReport)
+	}
+	if wantErr != nil {
+		var wantRej, gotRej *RejectionError
+		if errors.As(wantErr, &wantRej) {
+			if !errors.As(gotErr, &gotRej) || gotRej.View != wantRej.View {
+				t.Fatalf("%s: RejectionError mismatch: got=%v want=%v", label, gotErr, wantErr)
+			}
+		} else if !errors.Is(gotErr, wantErr) {
+			t.Fatalf("%s: error mismatch: got=%v want=%v", label, gotErr, wantErr)
+		}
+		return
+	}
+	if gotReport.Clean() != wantReport.Clean() {
+		t.Fatalf("%s: Clean mismatch: got=%v (findings=%+v) want=%v (findings=%+v)",
+			label, gotReport.Clean(), gotReport.Findings, wantReport.Clean(), wantReport.Findings)
+	}
+	if len(gotReport.Findings) != len(wantReport.Findings) {
+		t.Fatalf("%s: Findings len mismatch: got=%d (%+v) want=%d (%+v)",
+			label, len(gotReport.Findings), gotReport.Findings, len(wantReport.Findings), wantReport.Findings)
+	}
+	if (len(gotReport.InformationalMatches) > 0) != (len(wantReport.InformationalMatches) > 0) {
+		t.Fatalf("%s: InformationalMatches presence mismatch: got=%+v want=%+v",
+			label, gotReport.InformationalMatches, wantReport.InformationalMatches)
+	}
+}
+
+func buildTestProjection(t *testing.T, parts []string, bridges []string) *Projection {
+	t.Helper()
+	atoms := make([]Atom, 0, len(parts)+len(bridges))
+	obj := make(map[string]any, len(parts)+len(bridges))
+	for i, p := range parts {
+		k := fmt.Sprintf("val%02d", i)
+		obj[k] = p
+		atoms = append(atoms, Atom{Path: "$." + k, Field: k, Text: p})
+	}
+	for i, b := range bridges {
+		k := fmt.Sprintf("key%02d", i)
+		obj[k] = b
+		atoms = append(atoms, Atom{Path: "$." + k, Field: k, Text: b, Fixed: true})
+	}
+	raw, err := json.Marshal(obj)
+	if err != nil {
+		t.Fatalf("json.Marshal: %v", err)
+	}
+	return &Projection{
+		kind:       "test_receipt",
+		structured: raw,
+		atoms:      atoms,
+	}
+}
+
+func TestFragmentCleanProver_DifferentialParity(t *testing.T) {
+	sc, cached, calls := newParityScannerAndCache(t, nil)
+
+	// Build runtime synthetic tokens so gosec G101 never flags literal secrets.
+	ghToken := "ghp" + "_" + strings.Repeat("aB3dE6gH9", 4)
+	stripeToken := "sk" + "_" + "live" + "_" + strings.Repeat("7kLmN9pQ", 3)
+	awsExample := "AKIA" + "IOSFODNN7EXAMPLE"
+	validCard := cardtest.Issuer("4111", 16)
+	validIBAN := "GB82" + "WEST" + "1234" + "5698" + "7654" + "32"
+	seedWords := []string{
+		"abandon", "ability", "able", "about", "above", "absent",
+		"absorb", "abstract", "absurd", "abuse", "access", "accident",
+	}
+	b64Token := base64.StdEncoding.EncodeToString([]byte(ghToken))
+	b32Token := base32.StdEncoding.EncodeToString([]byte(ghToken))
+	hexToken := hex.EncodeToString([]byte(ghToken))
+	b64Card := base64.RawStdEncoding.EncodeToString([]byte(validCard))
+	b32Card := base32.StdEncoding.WithPadding(base32.NoPadding).EncodeToString([]byte(validCard))
+	hexCard := hex.EncodeToString([]byte(validCard))
+
+	defaultBridges := []string{
+		"allow", "forward", "GET", "anonymous", "read",
+		"external_read", "full", "trusted", "action_receipt",
+		"receipt: allow read forward",
+	}
+
+	cases := []struct {
+		name             string
+		parts            []string
+		bridges          []string
+		expectProverSkip bool
+	}{
+		{
+			name: "benign receipt-load workload",
+			parts: []string{
+				"http://127.0.0.1:43443/ok?wk=s1-r52bdaa9445cd2acf811fc7e124c5b436-m000042",
+				"http://127.0.0.1:43443/ok?wk=s1-r52bdaa9445cd2acf811fc7e124c5b436-m000041",
+				"http://127.0.0.1:43443/ok?wk=s1-r52bdaa9445cd2acf811fc7e124c5b436-m000040",
+				"forward_response",
+				"local",
+			},
+			bridges:          defaultBridges,
+			expectProverSkip: true,
+		},
+		{
+			name: "benign multi-param API URLs",
+			parts: []string{
+				"https://docs.vendor.example/guides/auth/oauth2-flows?lang=en&release=v3.9",
+				"https://cdn.vendor.example/assets/bundle-9f8e7d6c.js?tag=v20271218",
+				"https://status.vendor.example/v1/incidents/2027-12-18?zone=us-east-1&state=open",
+				"https://users.vendor.example/v2/profile?fields=name,email,role&page=v3",
+			},
+			bridges:          defaultBridges,
+			expectProverSkip: true,
+		},
+		{
+			name: "benign authority-only per-request URLs",
+			parts: []string{
+				"http://r000001.load.example:33127",
+				"http://r000002.load.example:42123",
+				"http://r000003.load.example:40263",
+				"forward_response",
+				"local",
+			},
+			bridges:          defaultBridges,
+			expectProverSkip: false,
+		},
+		{
+			name: "benign authority-only short pair",
+			parts: []string{
+				"http://r000001.load.example:33127",
+				"http://r000002.load.example:42123",
+			},
+			bridges:          []string{"allow", "forward"},
+			expectProverSkip: true,
+		},
+		{
+			name:    "2-way split GitHub token",
+			parts:   []string{ghToken[:12], ghToken[12:]},
+			bridges: defaultBridges,
+		},
+		{
+			name:    "3-way split GitHub token",
+			parts:   []string{ghToken[:10], ghToken[10:24], ghToken[24:]},
+			bridges: defaultBridges,
+		},
+		{
+			name:    "4-way split GitHub token",
+			parts:   []string{ghToken[:8], ghToken[8:18], ghToken[18:29], ghToken[29:]},
+			bridges: defaultBridges,
+		},
+		{
+			name:    "split token across fixed bridge",
+			parts:   []string{ghToken[:10], ghToken[15:]},
+			bridges: []string{ghToken[10:15], "allow"},
+		},
+		{
+			name:    "2-way split Stripe token",
+			parts:   []string{stripeToken[:10], stripeToken[10:]},
+			bridges: defaultBridges,
+		},
+		{
+			name:    "2-way split valid IBAN",
+			parts:   []string{validIBAN[:10], validIBAN[10:]},
+			bridges: defaultBridges,
+		},
+		{
+			name:    "2-way split credit card",
+			parts:   []string{"acct:" + validCard[:8], validCard[8:]},
+			bridges: defaultBridges,
+		},
+		{
+			name:    "URL queryConcat split credit card across &key=",
+			parts:   []string{"https://api.vendor.example/pay?a=" + validCard[:8], "&b=" + validCard[8:]},
+			bridges: defaultBridges,
+		},
+		{
+			name:    "URL pathQueryConcat split credit card across path and query",
+			parts:   []string{"https://api.vendor.example/" + validCard[:8], "?v=" + validCard[8:]},
+			bridges: defaultBridges,
+		},
+		{
+			name:    "URL queryConcat Base64 encoded credit card",
+			parts:   []string{"https://api.vendor.example/pay?a=" + b64Card[:10], "&b=" + b64Card[10:]},
+			bridges: defaultBridges,
+		},
+		{
+			name:    "URL pathQueryConcat Base32 encoded credit card",
+			parts:   []string{"https://api.vendor.example/" + b32Card[:12], "?v=" + b32Card[12:]},
+			bridges: defaultBridges,
+		},
+		{
+			name:    "URL queryConcat Hex encoded credit card",
+			parts:   []string{"https://api.vendor.example/pay?a=" + hexCard[:16], "&b=" + hexCard[16:]},
+			bridges: defaultBridges,
+		},
+		{
+			name:    "Base64 split GitHub token with phase shift",
+			parts:   []string{"xx" + b64Token[:19], b64Token[19:] + "yy"},
+			bridges: defaultBridges,
+		},
+		{
+			name:    "Base32 split GitHub token",
+			parts:   []string{b32Token[:23], b32Token[23:]},
+			bridges: defaultBridges,
+		},
+		{
+			name:    "Hex split GitHub token",
+			parts:   []string{hexToken[:30], hexToken[30:]},
+			bridges: defaultBridges,
+		},
+		{
+			name:    "split BIP-39 seed phrase",
+			parts:   []string{strings.Join(seedWords[:6], " ") + " ", strings.Join(seedWords[6:], " ")},
+			bridges: defaultBridges,
+		},
+		{
+			name:    "split public AWS example key informational match",
+			parts:   []string{awsExample[:10], awsExample[10:]},
+			bridges: defaultBridges,
+		},
+		{
+			name:    "dotless subdomain split token",
+			parts:   []string{ghToken[:10] + ".", ghToken[10:]},
+			bridges: defaultBridges,
+		},
+		{
+			name:    "whitespace-compacted split token",
+			parts:   []string{ghToken[:10] + " ", ghToken[10:]},
+			bridges: defaultBridges,
+		},
+		{
+			name:    "HTML entity across seam",
+			parts:   []string{"prefix&am", "p;suffix"},
+			bridges: defaultBridges,
+		},
+		{
+			name:    "legacy HTML5 entity without semicolon",
+			parts:   []string{"https://api.vendor.example/v1?x=1&re", "g=us-east"},
+			bridges: defaultBridges,
+		},
+		{
+			name:    "quoted-printable across seam",
+			parts:   []string{"a=6", "1b"},
+			bridges: defaultBridges,
+		},
+		{
+			name:    "percent escape in URL",
+			parts:   []string{"https://api.vendor.example/p?v=ghp%5", "F" + strings.Repeat("aB3dE6gH9", 4)},
+			bridges: defaultBridges,
+		},
+		{
+			name:    "DoH dns param across seam",
+			parts:   []string{"https://api.vendor.example/resolve?dn", "s=AAABAAABAAAAAAA"},
+			bridges: defaultBridges,
+		},
+		{
+			name:    "embedded URL userinfo across seam",
+			parts:   []string{"https://user:pass", "@api.vendor.example/v1"},
+			bridges: defaultBridges,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			proj := buildTestProjection(t, tc.parts, tc.bridges)
+			wantReport, wantErr := Scan(t.Context(), sc.ScanTextForReceiptDLP, proj)
+
+			beforeCalls := calls.Load()
+			gotReport, gotErr := cached.Scan(t.Context(), proj)
+			afterCalls := calls.Load()
+
+			assertReportParity(t, tc.name, gotReport, gotErr, wantReport, wantErr)
+			if tc.expectProverSkip {
+				// Atom + structured + values scans are at most len(atoms)+2 calls;
+				// fragment enumeration without the prover would add hundreds of calls.
+				used := afterCalls - beforeCalls
+				if maxExpected := int64(len(proj.atoms) + 4); used > maxExpected {
+					t.Fatalf("%s: expected fragment prover to skip fragment loop, but detector ran %d times (max %d)",
+						tc.name, used, maxExpected)
+				}
+			}
+		})
+	}
+}
+
+func TestFragmentCleanProver_EnvSecretKeywordsCanaryBudgetAndCancel(t *testing.T) {
+	t.Run("active envSecrets parity", func(t *testing.T) {
+		secretVal := "z9Xq8Lm2Kv7N" + "p4Wr1Ty6Bj3Hf5Dc0Gs"
+		t.Setenv("PIPELOCK_PARITY_SECRET", secretVal)
+		sc, cached, _ := newParityScannerAndCache(t, func(cfg *config.Config) {
+			cfg.DLP.ScanEnv = true
+		})
+
+		splitRaw := buildTestProjection(t, []string{secretVal[:14], secretVal[14:]}, []string{"allow"})
+		wantR, wantE := Scan(t.Context(), sc.ScanTextForReceiptDLP, splitRaw)
+		gotR, gotE := cached.Scan(t.Context(), splitRaw)
+		assertReportParity(t, "envSecret split raw", gotR, gotE, wantR, wantE)
+		if gotR.Clean() {
+			t.Fatal("expected split envSecret to be detected")
+		}
+
+		enc := base64.StdEncoding.EncodeToString([]byte(secretVal))
+		splitB64 := buildTestProjection(t, []string{enc[:18], enc[18:]}, []string{"allow"})
+		wantR, wantE = Scan(t.Context(), sc.ScanTextForReceiptDLP, splitB64)
+		gotR, gotE = cached.Scan(t.Context(), splitB64)
+		assertReportParity(t, "envSecret split b64", gotR, gotE, wantR, wantE)
+		if gotR.Clean() {
+			t.Fatal("expected split base64 envSecret to be detected")
+		}
+	})
+
+	t.Run("keywords active declines prover and preserves parity", func(t *testing.T) {
+		sc, cached, _ := newParityScannerAndCache(t, func(cfg *config.Config) {
+			cfg.DLP.Patterns = append(cfg.DLP.Patterns, config.DLPPattern{
+				Name:     "Keyword Guarded Token",
+				Regex:    `KWTOK_[0-9]{10}`,
+				Severity: config.SeverityHigh,
+				Keywords: []string{"secretctx"},
+			})
+		})
+		proj := buildTestProjection(t, []string{"secretctx KWTOK_", "0123456789"}, []string{"allow"})
+		wantR, wantE := Scan(t.Context(), sc.ScanTextForReceiptDLP, proj)
+		gotR, gotE := cached.Scan(t.Context(), proj)
+		assertReportParity(t, "keywords", gotR, gotE, wantR, wantE)
+		if gotR.Clean() {
+			t.Fatal("expected keyword-guarded split token to be detected")
+		}
+	})
+
+	t.Run("canary tokens active declines prover and preserves parity", func(t *testing.T) {
+		canary := "CANARY_TOKEN_9876543210"
+		sc, cached, _ := newParityScannerAndCache(t, func(cfg *config.Config) {
+			cfg.CanaryTokens.Enabled = true
+			cfg.CanaryTokens.Tokens = []config.CanaryToken{{Name: "test-canary", Value: canary}}
+		})
+		proj := buildTestProjection(t, []string{canary[:11], canary[11:]}, []string{"allow"})
+		wantR, wantE := Scan(t.Context(), sc.ScanTextForReceiptDLP, proj)
+		gotR, gotE := cached.Scan(t.Context(), proj)
+		assertReportParity(t, "canary", gotR, gotE, wantR, wantE)
+		if gotR.Clean() {
+			t.Fatal("expected split canary token to be detected")
+		}
+	})
+
+	t.Run("ViewBudget rejection preserved before prover", func(t *testing.T) {
+		sc, cached, _ := newParityScannerAndCache(t, nil)
+		// Construct 20 large benign atoms whose 4-part combination work exceeds maxFragmentWorkBytes.
+		big := strings.Repeat("w", 2048)
+		parts := make([]string, 20)
+		for i := range parts {
+			parts[i] = fmt.Sprintf("item%02d-%s", i, big)
+		}
+		proj := buildTestProjection(t, parts, []string{"allow"})
+		wantR, wantE := Scan(t.Context(), sc.ScanTextForReceiptDLP, proj)
+		gotR, gotE := cached.Scan(t.Context(), proj)
+		assertReportParity(t, "ViewBudget", gotR, gotE, wantR, wantE)
+		var rej *RejectionError
+		if !errors.As(gotE, &rej) || rej.View != ViewBudget {
+			t.Fatalf("expected ViewBudget rejection, got report=%+v err=%v", gotR, gotE)
+		}
+	})
+
+	t.Run("canceled context fails closed with ErrTextDLPIncomplete", func(t *testing.T) {
+		_, cached, _ := newParityScannerAndCache(t, nil)
+		proj := buildTestProjection(t, []string{
+			"http://127.0.0.1:43443/ok?wk=s1-m000001",
+			"http://127.0.0.1:43443/ok?wk=s1-m000002",
+		}, []string{"allow"})
+		ctx, cancel := context.WithCancel(t.Context())
+		cancel()
+		if _, err := cached.Scan(ctx, proj); !errors.Is(err, scanner.ErrTextDLPIncomplete) {
+			t.Fatalf("expected ErrTextDLPIncomplete on canceled context, got %v", err)
+		}
+	})
+}
+
+func TestFragmentCleanProver_ConcurrentRaceSafety(t *testing.T) {
+	_, cached, _ := newParityScannerAndCache(t, nil)
+	ghToken := "ghp" + "_" + strings.Repeat("aB3dE6gH9", 4)
+
+	cleanProj := buildTestProjection(t, []string{
+		"http://127.0.0.1:43443/ok?wk=s1-r52bdaa9445cd2acf811fc7e124c5b436-m000042",
+		"http://127.0.0.1:43443/ok?wk=s1-r52bdaa9445cd2acf811fc7e124c5b436-m000041",
+		"forward_response",
+		"local",
+	}, []string{"allow", "forward", "GET", "action_receipt"})
+	dirtyProj := buildTestProjection(t, []string{ghToken[:15], ghToken[15:]}, []string{"allow"})
+
+	var wg sync.WaitGroup
+	for g := range 12 {
+		wg.Go(func() {
+			for i := range 10 {
+				if (g+i)%3 == 0 {
+					rep, err := cached.Scan(t.Context(), dirtyProj)
+					if err != nil || rep.Clean() {
+						t.Errorf("dirty projection missed under concurrency: rep=%+v err=%v", rep, err)
+					}
+				} else {
+					rep, err := cached.Scan(t.Context(), cleanProj)
+					if err != nil || !rep.Clean() {
+						t.Errorf("clean projection failed under concurrency: rep=%+v err=%v", rep, err)
+					}
+				}
+			}
+		})
+	}
+	wg.Wait()
+}

@@ -311,6 +311,35 @@ func scanFragmentsWithCache(ctx context.Context, det Detector, p *Projection, cl
 			return nil, err
 		}
 	}
+	if cleanCache != nil && cleanCache.fragmentProver != nil && ctx.Err() == nil && (n >= 2 || len(cands) > 0) {
+		var bridgeTexts []string
+		if len(cands) > 0 {
+			bridgeTexts = make([]string, len(bridges))
+			for i, br := range bridges {
+				bridgeTexts[i] = br.text
+			}
+		}
+		if cleanCache.fragmentProver(ctx, scanner.ReceiptFragmentProofInput{
+			Parts:      parts,
+			MaxSize:    maxSize,
+			Bridges:    bridgeTexts,
+			BridgeSize: bridgeSize,
+		}) {
+			if ctx.Err() != nil {
+				return nil, scanner.ErrTextDLPIncomplete
+			}
+			if noInfo == nil || noInfo() {
+				cleanCache.recordCleanTuple(parts, maxSize)
+				if bridgeSize > 0 {
+					cleanCache.recordCleanBridgeTuple(cands, bridges, bridgeSize)
+				}
+			}
+			return nil, nil
+		}
+		if ctx.Err() != nil {
+			return nil, scanner.ErrTextDLPIncomplete
+		}
+	}
 	if n >= 2 {
 		var covered []bool
 		if cleanCache != nil {
