@@ -361,6 +361,54 @@ func TestProveReceiptFragmentsClean_MustDeclineSplitFindings(t *testing.T) {
 				MaxSize: 2,
 			},
 		},
+		{
+			name: "3-chunk URL separator via single-byte slash bridge",
+			in: ReceiptFragmentProofInput{
+				Parts: []string{
+					"http:",
+					"/" + "4a7f9c2e8b1d6053e9a2c4f81d7b3e6094c2f8a1e7d5b3094f6a2c8e1d7b3a94.vendor.example/status",
+				},
+				MaxSize:    4,
+				Bridges:    []string{"/"},
+				BridgeSize: 3,
+			},
+		},
+		{
+			name: "3-chunk URL separator across plain parts",
+			in: ReceiptFragmentProofInput{
+				Parts: []string{
+					"http:",
+					"/",
+					"/" + "4a7f9c2e8b1d6053e9a2c4f81d7b3e6094c2f8a1e7d5b3094f6a2c8e1d7b3a94.vendor.example/status",
+				},
+				MaxSize: 3,
+			},
+		},
+		{
+			name: "leading-dot decimal charcode run across seam",
+			in: ReceiptFragmentProofInput{
+				Parts:   []string{".65e2 .66e2 .67e2 .68e2", " .69e2 .70e2 .71e2 .72e2"},
+				MaxSize: 2,
+			},
+		},
+		{
+			name: "hex-float decimal charcode run across seam",
+			in: ReceiptFragmentProofInput{
+				Parts:   []string{"0x67p0 0x68p0 0x70p0 0x5fp0", " 0x61p0 0x62p0 0x63p0 0x64p0"},
+				MaxSize: 2,
+			},
+		},
+		{
+			name: "whitespace-compacted slash-containing base64 run",
+			in: func() ReceiptFragmentProofInput {
+				// Use a payload whose base64 contains '/' and split with spaces.
+				enc := base64.StdEncoding.EncodeToString([]byte("\xff" + ghTok))
+				return ReceiptFragmentProofInput{
+					Parts:   []string{"p:" + enc[:12] + " ", enc[12:28] + " ", enc[28:]},
+					MaxSize: 3,
+				}
+			}(),
+		},
 	}
 
 	for _, tc := range cases {
@@ -388,4 +436,72 @@ func TestProveReceiptFragmentsClean_CanceledContext(t *testing.T) {
 	if sc.ProveReceiptFragmentsClean(ctx, in) {
 		t.Fatalf("prover must return false for canceled context")
 	}
+}
+
+func TestProveReceiptFragmentsClean_WIFValidatorProvenanceAndSecretPlanCap(t *testing.T) {
+	t.Run("custom WIF copy without ValidatorWIF does not enable Base58 shortcut", func(t *testing.T) {
+		cfg := config.Defaults()
+		cfg.DLP.ScanEnv = false
+		for i := range cfg.DLP.Patterns {
+			if cfg.DLP.Patterns[i].Name == "Bitcoin WIF Private Key" {
+				cfg.DLP.Patterns[i].Validator = ""
+			}
+		}
+		sc, err := New(cfg)
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		t.Cleanup(sc.Close)
+		plan := sc.getReceiptFragmentPlan()
+		if plan.checkBitcoinWIF {
+			t.Fatal("checkBitcoinWIF must remain false when canonical ValidatorWIF is absent")
+		}
+		fakeMatch := "k" + strings.Repeat("a", 25) + "l" + strings.Repeat("b", 25)
+		in := ReceiptFragmentProofInput{
+			Parts:   []string{"p=" + fakeMatch[:20], fakeMatch[20:]},
+			MaxSize: 2,
+		}
+		if sc.ProveReceiptFragmentsClean(t.Context(), in) {
+			t.Fatal("prover must decline split unvalidated WIF-regex match")
+		}
+	})
+
+	t.Run("secret plan byte ceiling falls back cleanly without dense allocation", func(t *testing.T) {
+		secret := "z9Xq8Lm2Kv7N" + "p4Wr1Ty6Bj3Hf5Dc0Gs"
+		t.Setenv("PIPELOCK_CAP_TEST_SECRET", secret)
+		cfg := config.Defaults()
+		cfg.DLP.ScanEnv = true
+		sc, err := New(cfg)
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		t.Cleanup(sc.Close)
+		sp := sc.compileReceiptSecretPhase0Plan(4096)
+		if sp == nil || !sp.unsupported {
+			t.Fatal("expected secret plan exceeding byte ceiling to mark unsupported=true")
+		}
+		if len(sp.directAC.next) != 0 || len(sp.std64AC.next) != 0 || len(sp.hexNoZeroAC.next) != 0 {
+			t.Fatal("expected dense transition tables to remain unallocated when byte ceiling is exceeded")
+		}
+	})
+
+	t.Run("decoded control-char envSecret declined", func(t *testing.T) {
+		secret := "z9Xq8Lm2\x01Kv7N" + "p4Wr1Ty6Bj3Hf5Dc0Gs"
+		t.Setenv("PIPELOCK_UNIT_CTRL_SECRET", secret)
+		cfg := config.Defaults()
+		cfg.DLP.ScanEnv = true
+		sc, err := New(cfg)
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		t.Cleanup(sc.Close)
+		enc := base64.StdEncoding.EncodeToString([]byte(secret))
+		in := ReceiptFragmentProofInput{
+			Parts:   []string{"x=" + enc[:16], enc[16:]},
+			MaxSize: 2,
+		}
+		if sc.ProveReceiptFragmentsClean(t.Context(), in) {
+			t.Fatal("prover must decline decoded envSecret containing control character")
+		}
+	})
 }

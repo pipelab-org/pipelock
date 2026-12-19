@@ -292,6 +292,7 @@ func (s *Scanner) compileReceiptFragmentPlan() *receiptFragmentPlan {
 	// 2. Compile alwaysRun regexes into immutable small ASCII DFAs.
 	const canonicalBitcoinWIF = `(?i)(?:5[1-9A-HJ-NP-Za-km-z]{50}|[KL][1-9A-HJ-NP-Za-km-z]{51})`
 	const canonicalIBAN = `(?i)\b[A-Z]{2}\d{2}[A-Z0-9]{11,30}\b`
+	wifPtr := reflect.ValueOf(validateWIF).Pointer()
 	mod97Ptr := reflect.ValueOf(validateMod97).Pointer()
 	addAlways := func(patterns []*compiledPattern, indices []int) bool {
 		for _, idx := range indices {
@@ -299,7 +300,8 @@ func (s *Scanner) compileReceiptFragmentPlan() *receiptFragmentPlan {
 			if p == nil || p.re == nil {
 				return false
 			}
-			if p.name == "Bitcoin WIF Private Key" && p.re.String() == canonicalBitcoinWIF && p.withoutLeftBoundary == nil {
+			if p.name == "Bitcoin WIF Private Key" && p.re.String() == canonicalBitcoinWIF && p.withoutLeftBoundary == nil &&
+				p.wifOverlapRetry && p.validate != nil && reflect.ValueOf(p.validate).Pointer() == wifPtr {
 				plan.checkBitcoinWIF = true
 				continue
 			}
@@ -502,7 +504,7 @@ func (s *Scanner) compileReceiptFragmentPlan() *receiptFragmentPlan {
 
 	// 4. Precompute phase-0 known-secret Aho-Corasick automata if any secrets exist.
 	if len(s.envSecrets) > 0 || len(s.fileSecrets) > 0 {
-		sp := s.compileReceiptSecretPhase0Plan()
+		sp := s.compileReceiptSecretPhase0Plan(receiptProofMaxSecretACBytes)
 		if sp.unsupported {
 			return plan
 		}
@@ -590,7 +592,12 @@ func compileReceiptAlwaysDFA(name, expr string) (receiptAlwaysDFA, bool) {
 	return receiptAlwaysDFA{name: name, states: states}, true
 }
 
-func (s *Scanner) compileReceiptSecretPhase0Plan() *receiptSecretPhase0Plan {
+// receiptProofMaxSecretACBytes caps the combined dense transition-table
+// allocation across all five phase-0 secret Aho-Corasick automata before
+// build() runs (128 uint32 entries = 512 bytes/state; 32 MiB = 65,536 states).
+const receiptProofMaxSecretACBytes = 32 << 20
+
+func (s *Scanner) compileReceiptSecretPhase0Plan(maxACBytes int) *receiptSecretPhase0Plan {
 	sp := &receiptSecretPhase0Plan{
 		directAC:    newLiteralAutomaton[int](128),
 		std64AC:     newLiteralAutomaton[int](128),
@@ -599,6 +606,14 @@ func (s *Scanner) compileReceiptSecretPhase0Plan() *receiptSecretPhase0Plan {
 		hexNoZeroAC: newLiteralAutomaton[int](128),
 	}
 	const maxNeedlePrefix = 48
+	withinByteCap := func() bool {
+		bytes := (len(sp.directAC.building)*sp.directAC.width +
+			len(sp.std64AC.building)*sp.std64AC.width +
+			len(sp.url64AC.building)*sp.url64AC.width +
+			len(sp.std32AC.building)*sp.std32AC.width +
+			len(sp.hexNoZeroAC.building)*sp.hexNoZeroAC.width) * 4
+		return bytes <= maxACBytes
+	}
 	capNeedle := func(str string) string {
 		if len(str) > maxNeedlePrefix {
 			return str[:maxNeedlePrefix]
@@ -623,7 +638,7 @@ func (s *Scanner) compileReceiptSecretPhase0Plan() *receiptSecretPhase0Plan {
 		}
 		sp.directAC.add(str, &receiptLowerASCIIValues, 1)
 		sp.hasDirect = true
-		return true
+		return withinByteCap()
 	}
 	addExact := func(ac *literalAutomaton[int], flag *bool, str string) bool {
 		if str == "" {
@@ -635,7 +650,7 @@ func (s *Scanner) compileReceiptSecretPhase0Plan() *receiptSecretPhase0Plan {
 		}
 		ac.add(str, &receiptExactASCIIValues, 1)
 		*flag = true
-		return true
+		return withinByteCap()
 	}
 	addHexNoZero := func(hexStr string) bool {
 		if hexStr == "" {
@@ -659,18 +674,26 @@ func (s *Scanner) compileReceiptSecretPhase0Plan() *receiptSecretPhase0Plan {
 		}
 		sp.hexNoZeroAC.add(proj, &receiptLowerASCIIValues, 1)
 		sp.hasHex = true
-		return true
+		return withinByteCap()
 	}
 
+	// All entries in s.knownSecretWindows created by buildKnownValueWindows share
+	// one backing candidate slice; deduplicate by slice base pointer so windows
+	// are traversed once rather than once per secret.
+	seenWindowSlices := make(map[*knownValueWindowCandidate]struct{}, 2)
 	processList := func(secrets []string) bool {
 		for _, secret := range secrets {
 			if !addDirect(secret) {
 				return false
 			}
-			if winIdx, ok := s.knownSecretWindows[secret]; ok {
-				for _, w := range winIdx.windows {
-					if !addDirect(string(w.window.value[:])) {
-						return false
+			if winIdx, ok := s.knownSecretWindows[secret]; ok && len(winIdx.windows) > 0 {
+				basePtr := &winIdx.windows[0]
+				if _, seen := seenWindowSlices[basePtr]; !seen {
+					seenWindowSlices[basePtr] = struct{}{}
+					for _, w := range winIdx.windows {
+						if !addDirect(string(w.window.value[:])) {
+							return false
+						}
 					}
 				}
 			}
@@ -706,8 +729,7 @@ func (s *Scanner) compileReceiptSecretPhase0Plan() *receiptSecretPhase0Plan {
 		return true
 	}
 	if !processList(s.envSecrets) || !processList(s.fileSecrets) {
-		sp.unsupported = true
-		return sp
+		return &receiptSecretPhase0Plan{unsupported: true}
 	}
 	if sp.hasDirect {
 		sp.directAC.build()
@@ -1205,7 +1227,13 @@ func proveTextEncodingsAbsent(g *receiptProofGraph) bool {
 		run      uint8
 	}
 	isCharCodeFieldByte := func(b byte) bool {
-		return (b >= '0' && b <= '9') || b == 'o' || b == 'O' || b == 'b' || b == 'B' || b == '.' || b == 'e' || b == 'E' || b == '-'
+		// Exact union of bytes accepted by parseDecimalCharacterCode (numeric_channel.go)
+		// and decodePrefixedCharacterCodes (0o/0O/0b/0B). '+' is excluded by Stage 0.
+		return (b >= '0' && b <= '9') ||
+			(b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F') ||
+			b == '.' || b == '-' || b == '_' ||
+			b == 'x' || b == 'X' || b == 'p' || b == 'P' ||
+			b == 'o' || b == 'O'
 	}
 	flushCC := func(st *ccFieldKey) bool {
 		if !st.inField {
@@ -1249,8 +1277,8 @@ func proveTextEncodingsAbsent(g *receiptProofGraph) bool {
 					}
 					if !cur.inField {
 						cur.inField = true
-						// Character codes must start with a digit (or '-' for JSON numbers).
-						cur.fieldBad = (b < '0' || b > '9') && b != '-'
+						// parseDecimalCharacterCode accepts fields starting with digit, '-', '.', or '+' ('+' is excluded by Stage 0).
+						cur.fieldBad = (b < '0' || b > '9') && b != '-' && b != '.'
 					} else if !cur.fieldBad && !isCharCodeFieldByte(b) {
 						cur.fieldBad = true
 					}
@@ -1975,25 +2003,51 @@ func (s *Scanner) proveURLViews(g *receiptProofGraph) ([]string, bool) {
 	if !g.hasColon && !g.hasSlash {
 		return nil, true
 	}
-	// Ensure no seam can manufacture "://" from trailing ':' / ':/' + leading '//' / '/'.
-	endsColon, endsColonSlash := false, false
-	startsSlash, startsDoubleSlash := false, false
-	for _, ch := range g.chunks {
-		if strings.HasSuffix(ch, ":") {
-			endsColon = true
+	// Graph-wide 3-state reachability check ensuring NO multi-chunk path
+	// (2, 3, or more chunks, including via single-byte '/' bridges) can form "://".
+	// States: bit 0 = ground, bit 1 = ended with ':', bit 2 = ended with ':/'.
+	var sepMask [receiptProofMaxNodes]uint8
+	sepMask[0] = 1 << 0
+	for u := range g.nodeCount {
+		m := sepMask[u]
+		if m == 0 {
+			continue
 		}
-		if strings.HasSuffix(ch, ":/") {
-			endsColonSlash = true
+		for _, e := range g.edges[u] {
+			ch := g.chunks[e.chunk]
+			dst := int(e.to)
+			for st := uint8(0); st < 3; st++ {
+				if m&(1<<st) == 0 {
+					continue
+				}
+				cur := st
+				fromSeam := st > 0
+				for i := range len(ch) {
+					switch ch[i] {
+					case ':':
+						cur = 1
+						fromSeam = false
+					case '/':
+						switch cur {
+						case 1:
+							cur = 2
+						case 2:
+							if fromSeam {
+								return nil, false
+							}
+							cur = 0
+						default:
+							cur = 0
+							fromSeam = false
+						}
+					default:
+						cur = 0
+						fromSeam = false
+					}
+				}
+				sepMask[dst] |= 1 << cur
+			}
 		}
-		if strings.HasPrefix(ch, "/") {
-			startsSlash = true
-		}
-		if strings.HasPrefix(ch, "//") {
-			startsDoubleSlash = true
-		}
-	}
-	if (endsColon && startsDoubleSlash) || (endsColonSlash && startsSlash) {
-		return nil, false
 	}
 	if !g.hasURLSep {
 		return nil, true
@@ -2419,9 +2473,14 @@ func (s *Scanner) proveSegmentsAndDecodes(ctx context.Context, plan *receiptFrag
 		if !collectDelimSegments(compacted) {
 			return 0, 0, 0, false
 		}
+		if g.hasSlash {
+			if !collectSlashBase64Runs(g, compacted, addSeg) {
+				return 0, 0, 0, false
+			}
+		}
 	}
 	if g.hasSlash {
-		if !collectSlashBase64Runs(g, addSeg) {
+		if !collectSlashBase64Runs(g, g.chunks, addSeg) {
 			return 0, 0, 0, false
 		}
 	}
@@ -2513,7 +2572,7 @@ func (s *Scanner) proveSegmentsAndDecodes(ctx context.Context, plan *receiptFrag
 	return parentBytes, parentCands, assembledBytes, true
 }
 
-func collectSlashBase64Runs(g *receiptProofGraph, addSeg func(string) bool) bool {
+func collectSlashBase64Runs(g *receiptProofGraph, chunks []string, addSeg func(string) bool) bool {
 	type b64State struct {
 		text string
 		pad  uint8 // 0, 1, 2
@@ -2539,7 +2598,7 @@ func collectSlashBase64Runs(g *receiptProofGraph, addSeg func(string) bool) bool
 			}
 		}
 		for _, e := range g.edges[u] {
-			ch := g.chunks[e.chunk]
+			ch := chunks[e.chunk]
 			for _, st := range pending[u] {
 				cur := st
 				runStart := -1
@@ -3056,6 +3115,27 @@ func (s *Scanner) proveWholeStringBinaryDecodes(ctx context.Context, plan *recei
 			}) {
 				return 0, 0, 0, false
 			}
+			// Mirror appendMixedBase64 raw prefix recovery (text_encodings.go:118-130)
+			// when both '/' (note '+' is excluded by Stage 0) and '-'/'_' can occur.
+			if g.hasSlash {
+				mixedChunks := make([]string, len(sg.chunks))
+				for i, ch := range sg.chunks {
+					mixedChunks[i] = mixedBase64Symbols.Replace(ch)
+				}
+				if !freezeCodecOnSmallGraph(&sg, mixedChunks, func(b byte) int8 {
+					if b == '=' {
+						return 0
+					}
+					if encodedTokenBytes[encodedTokenBase64Std][b] {
+						return 1
+					}
+					return -1
+				}, dropInvalid, dropB64Pad, func(prefix string, kind frozenPrefixKind) bool {
+					return checkB64(prefix, kind, base64.StdEncoding, base64.RawStdEncoding)
+				}) {
+					return 0, 0, 0, false
+				}
+			}
 		}
 		if !freezeCodecOnSmallGraph(&sg, sg.chunks, func(b byte) int8 {
 			u := asciiUpperByte(b)
@@ -3191,6 +3271,27 @@ func (s *Scanner) verifyDecodedViewSliceClean(ctx context.Context, plan *receipt
 		if normalize.ContainsTags(d.text) || strings.Contains(d.text, textURLTokenSeparator) {
 			return 0, 0, 0, false
 		}
+		// Match known env/file secrets on the exact reference representation
+		// (raw decoded bytes, with ForDLP only for encodingUnicodeTags per
+		// security_views.go:94-100) BEFORE any normalized printable-run fast skip.
+		if hasSecrets {
+			rawText := d.text
+			if d.encoding == encodingUnicodeTags {
+				rawText = normalize.ForDLP(d.text)
+			}
+			views := []spanTextView{{text: rawText, viewLabel: dlpViewLabel(d.encoding)}}
+			hits := newKnownValueWindowHits(views)
+			for _, secret := range s.envSecrets {
+				if _, _, _, _, matched := matchDecodedKnownSecret(secret, s.knownSecretWindows[secret], views, hits); matched {
+					return 0, 0, 0, false
+				}
+			}
+			for _, secret := range s.fileSecrets {
+				if _, _, _, _, matched := matchDecodedKnownSecret(secret, s.knownSecretWindows[secret], views, hits); matched {
+					return 0, 0, 0, false
+				}
+			}
+		}
 		// Fast single-ForDLP screen: check prefixAC (covers every core +
 		// configured prefixed pattern plus data:image/ and AWS example creds)
 		// and verify longest printable-ASCII run < minNormLen (covers every
@@ -3241,20 +3342,6 @@ func (s *Scanner) verifyDecodedViewSliceClean(ctx context.Context, plan *receipt
 			}
 			if normalize.ContainsInvisible(d.text) {
 				if len(seedprotect.DetectSpans(normalize.ForMatchingSpaced(d.text), s.seedMinWords, s.seedVerifyChecksum)) > 0 {
-					return 0, 0, 0, false
-				}
-			}
-		}
-		if hasSecrets {
-			views := []spanTextView{{text: normalize.ForDLP(d.text), viewLabel: ViewDLPNormalized}}
-			hits := newKnownValueWindowHits(views)
-			for _, secret := range s.envSecrets {
-				if _, _, _, _, matched := matchDecodedKnownSecret(secret, s.knownSecretWindows[secret], views, hits); matched {
-					return 0, 0, 0, false
-				}
-			}
-			for _, secret := range s.fileSecrets {
-				if _, _, _, _, matched := matchDecodedKnownSecret(secret, s.knownSecretWindows[secret], views, hits); matched {
 					return 0, 0, 0, false
 				}
 			}

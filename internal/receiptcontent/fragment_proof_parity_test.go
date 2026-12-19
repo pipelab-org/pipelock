@@ -11,6 +11,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"reflect"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -56,25 +57,19 @@ func assertReportParity(t *testing.T, label string, gotReport Report, gotErr err
 	if wantErr != nil {
 		var wantRej, gotRej *RejectionError
 		if errors.As(wantErr, &wantRej) {
-			if !errors.As(gotErr, &gotRej) || gotRej.View != wantRej.View {
-				t.Fatalf("%s: RejectionError mismatch: got=%v want=%v", label, gotErr, wantErr)
+			if !errors.As(gotErr, &gotRej) || *gotRej != *wantRej || gotErr.Error() != wantErr.Error() {
+				t.Fatalf("%s: RejectionError mismatch: got=%+v (%q) want=%+v (%q)", label, gotRej, gotErr.Error(), wantRej, wantErr.Error())
 			}
-		} else if !errors.Is(gotErr, wantErr) {
+		} else if !errors.Is(gotErr, wantErr) || gotErr.Error() != wantErr.Error() {
 			t.Fatalf("%s: error mismatch: got=%v want=%v", label, gotErr, wantErr)
 		}
 		return
 	}
-	if gotReport.Clean() != wantReport.Clean() {
-		t.Fatalf("%s: Clean mismatch: got=%v (findings=%+v) want=%v (findings=%+v)",
-			label, gotReport.Clean(), gotReport.Findings, wantReport.Clean(), wantReport.Findings)
+	if !reflect.DeepEqual(gotReport.Findings, wantReport.Findings) {
+		t.Fatalf("%s: Findings mismatch:\n  got:  %+v\n  want: %+v", label, gotReport.Findings, wantReport.Findings)
 	}
-	if len(gotReport.Findings) != len(wantReport.Findings) {
-		t.Fatalf("%s: Findings len mismatch: got=%d (%+v) want=%d (%+v)",
-			label, len(gotReport.Findings), gotReport.Findings, len(wantReport.Findings), wantReport.Findings)
-	}
-	if (len(gotReport.InformationalMatches) > 0) != (len(wantReport.InformationalMatches) > 0) {
-		t.Fatalf("%s: InformationalMatches presence mismatch: got=%+v want=%+v",
-			label, gotReport.InformationalMatches, wantReport.InformationalMatches)
+	if !reflect.DeepEqual(gotReport.InformationalMatches, wantReport.InformationalMatches) {
+		t.Fatalf("%s: InformationalMatches mismatch:\n  got:  %+v\n  want: %+v", label, gotReport.InformationalMatches, wantReport.InformationalMatches)
 	}
 }
 
@@ -304,6 +299,40 @@ func TestFragmentCleanProver_DifferentialParity(t *testing.T) {
 			parts:   []string{"https://user:pass", "@api.vendor.example/v1"},
 			bridges: defaultBridges,
 		},
+		{
+			name: "3-chunk URL separator via single-byte slash bridge (hostname exfil)",
+			parts: []string{
+				"http:",
+				"/" + "4a7f9c2e8b1d6053e9a2c4f81d7b3e6094c2f8a1e7d5b3094f6a2c8e1d7b3a94.vendor.example/status",
+			},
+			bridges: []string{"/"},
+		},
+		{
+			name: "3-chunk URL separator across plain parts (hostname exfil)",
+			parts: []string{
+				"http:",
+				"/",
+				"/" + "4a7f9c2e8b1d6053e9a2c4f81d7b3e6094c2f8a1e7d5b3094f6a2c8e1d7b3a94.vendor.example/status",
+			},
+			bridges: defaultBridges,
+		},
+		{
+			name: "whitespace-compacted slash-containing base64 run across atoms",
+			parts: []string{
+				"p:" + b64Token[:8] + " ",
+				b64Token[8:20] + " ",
+				b64Token[20:],
+			},
+			bridges: defaultBridges,
+		},
+		{
+			name: "decimal hex-float character codes across atoms",
+			parts: []string{
+				"0x67p0 0x68p0 0x70p0 0x5fp0",
+				" 0x61p0 0x62p0 0x63p0 0x64p0",
+			},
+			bridges: defaultBridges,
+		},
 	}
 
 	for _, tc := range cases {
@@ -404,6 +433,65 @@ func TestFragmentCleanProver_EnvSecretKeywordsCanaryBudgetAndCancel(t *testing.T
 		if !errors.As(gotE, &rej) || rej.View != ViewBudget {
 			t.Fatalf("expected ViewBudget rejection, got report=%+v err=%v", gotR, gotE)
 		}
+	})
+
+	t.Run("decoded known secret with control char preserves raw representation parity", func(t *testing.T) {
+		ctrlSecret := "z9Xq8Lm2\x01Kv7N" + "p4Wr1Ty6Bj3Hf5Dc0Gs"
+		t.Setenv("PIPELOCK_CTRL_SECRET", ctrlSecret)
+		sc, cached, _ := newParityScannerAndCache(t, func(cfg *config.Config) {
+			cfg.DLP.ScanEnv = true
+		})
+		enc := base64.StdEncoding.EncodeToString([]byte(ctrlSecret))
+		proj := buildTestProjection(t, []string{"x=" + enc[:16], enc[16:]}, []string{"allow"})
+		wantR, wantE := Scan(t.Context(), sc.ScanTextForReceiptDLP, proj)
+		gotR, gotE := cached.Scan(t.Context(), proj)
+		assertReportParity(t, "ctrl envSecret split b64", gotR, gotE, wantR, wantE)
+		if gotR.Clean() {
+			t.Fatal("expected decoded control-byte envSecret to be detected")
+		}
+	})
+
+	t.Run("custom Bitcoin WIF pattern without canonical validator preserves parity", func(t *testing.T) {
+		sc, cached, _ := newParityScannerAndCache(t, func(cfg *config.Config) {
+			// Copy canonical WIF display name & regex without ValidatorWIF so
+			// case-insensitive regex matches lowercase 'l'/'o' (non-Base58) inputs.
+			for i := range cfg.DLP.Patterns {
+				if cfg.DLP.Patterns[i].Name == "Bitcoin WIF Private Key" {
+					cfg.DLP.Patterns[i].Validator = ""
+				}
+			}
+		})
+		// 'l' and 'O' are excluded from Base58 but accepted by (?i)[KL][1-9A-HJ-NP-Za-km-z]{51}.
+		fakeMatch := "k" + strings.Repeat("a", 25) + "l" + strings.Repeat("b", 25)
+		proj := buildTestProjection(t, []string{"p=" + fakeMatch[:20], fakeMatch[20:]}, []string{"allow"})
+		wantR, wantE := Scan(t.Context(), sc.ScanTextForReceiptDLP, proj)
+		gotR, gotE := cached.Scan(t.Context(), proj)
+		assertReportParity(t, "custom WIF without validator", gotR, gotE, wantR, wantE)
+		if gotR.Clean() {
+			t.Fatal("expected unvalidated custom WIF copy to match")
+		}
+	})
+
+	t.Run("raw mixed-alphabet base64 prefix recovery with active envSecret preserves parity", func(t *testing.T) {
+		// Choose a secret whose standard base64 contains '/' and whose URL-safe
+		// encoding uses '-' or '_' so mixing both families exercises appendMixedBase64.
+		rawSecret := "a?b?c?d?e?f?g?h?" + "i?j?k?l?m?n?o?p?"
+		t.Setenv("PIPELOCK_MIXED_B64_SECRET", rawSecret)
+		sc, cached, _ := newParityScannerAndCache(t, func(cfg *config.Config) {
+			cfg.DLP.ScanEnv = true
+		})
+		stdEnc := base64.RawStdEncoding.EncodeToString([]byte(rawSecret))
+		// Mix '/' (std) and '-' (url) in one prefix followed by non-base64 text.
+		mixed := strings.Replace(stdEnc, "+", "-", 1)
+		if !strings.Contains(mixed, "/") || !strings.ContainsAny(mixed, "-_") {
+			// Ensure both '/' and '-' appear in the encoded form.
+			mixed = base64.RawStdEncoding.EncodeToString([]byte("\xff\xfe\xfd" + rawSecret))
+			mixed = strings.Replace(mixed, "+", "-", 1)
+		}
+		proj := buildTestProjection(t, []string{mixed[:12], mixed[12:] + " tail"}, []string{"allow"})
+		wantR, wantE := Scan(t.Context(), sc.ScanTextForReceiptDLP, proj)
+		gotR, gotE := cached.Scan(t.Context(), proj)
+		assertReportParity(t, "mixed b64 envSecret", gotR, gotE, wantR, wantE)
 	})
 
 	t.Run("canceled context fails closed with ErrTextDLPIncomplete", func(t *testing.T) {
