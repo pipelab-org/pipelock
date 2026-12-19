@@ -1155,7 +1155,7 @@ test "${{ needs.test-replay-go127.result }}" = "success"
                    RECEIPT_LOAD_EVIDENCE_DIR=tmp.name, GITHUB_STEP_SUMMARY=str(Path(tmp.name) / "step-summary.md"))
         started = time.monotonic()
         try:
-            result = subprocess.run(["bash", "-e", "-c", step["run"]], cwd=tmp.name, env=env,
+            result = subprocess.run(["bash", "-e", "-u", "-c", step["run"]], cwd=tmp.name, env=env,
                                     capture_output=True, timeout=partner_seconds + 10)
         finally:
             record = Path(tmp.name) / "race" / "b" / "session"

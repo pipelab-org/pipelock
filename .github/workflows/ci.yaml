@@ -577,8 +577,9 @@ jobs:
           # Status 3 means a shard could not record its session and stopped
           # before testing. The step fails either way, so stop the partner
           # rather than let it run on. Any other failure lets the partner
-          # finish and publish its own summary. Collect each launched PID
-          # explicitly so early exits are never skipped or misreported as 127.
+          # finish and publish its own summary. Poll Bash's own running job list
+          # (jobs -rp) and collect each launched PID with explicit wait so no
+          # early exit can be skipped by wait -n or fail under set -u.
           record_shard_status() {
             if [ "$1" -eq 3 ]; then
               echo "::error title=Race shard setup failed::a shard could not record its session; stopping its partner"
@@ -589,37 +590,28 @@ jobs:
           remaining=("${pids[@]}")
           status=0
           while [ "${#remaining[@]}" -gt 0 ]; do
-            shard_status=0
-            done_pid=""
-            for pid in "${remaining[@]}"; do
-              if ! kill -0 "$pid" 2>/dev/null; then
-                done_pid="$pid"
-                wait "$done_pid" || shard_status=$?
-                break
-              fi
-            done
-            if [ -z "$done_pid" ]; then
-              if [ "${#remaining[@]}" -eq 1 ]; then
-                done_pid="${remaining[0]}"
-                wait "$done_pid" || shard_status=$?
-              else
-                wait -n -p done_pid "${remaining[@]}" || shard_status=$?
-                if [ -z "$done_pid" ]; then
-                  for pid in "${remaining[@]}"; do
-                    pid_status=0
-                    wait "$pid" || pid_status=$?
-                    record_shard_status "$pid_status"
-                  done
-                  break
-                fi
-              fi
+            if [ "${#remaining[@]}" -eq 1 ]; then
+              shard_status=0
+              wait "${remaining[0]}" || shard_status=$?
+              record_shard_status "$shard_status"
+              break
             fi
-            record_shard_status "$shard_status"
+            running="$(jobs -rp)"
+            reaped=0
             next=()
             for pid in "${remaining[@]}"; do
-              [ "$pid" = "$done_pid" ] || next+=("$pid")
+              case $'\n'"$running"$'\n' in
+                *$'\n'"$pid"$'\n'*) next+=("$pid") ;;
+                *)
+                  shard_status=0
+                  wait "$pid" || shard_status=$?
+                  record_shard_status "$shard_status"
+                  reaped=1
+                  ;;
+              esac
             done
             remaining=("${next[@]}")
+            [ "$reaped" -eq 1 ] || sleep 0.2
           done
           exit "$status"
 
@@ -1116,8 +1108,9 @@ jobs:
           # Status 3 means a shard could not record its session and stopped
           # before testing. The step fails either way, so stop the partner
           # rather than let it run on. Any other failure lets the partner
-          # finish and publish its own summary. Collect each launched PID
-          # explicitly so early exits are never skipped or misreported as 127.
+          # finish and publish its own summary. Poll Bash's own running job list
+          # (jobs -rp) and collect each launched PID with explicit wait so no
+          # early exit can be skipped by wait -n or fail under set -u.
           record_shard_status() {
             if [ "$1" -eq 3 ]; then
               echo "::error title=Race shard setup failed::a shard could not record its session; stopping its partner"
@@ -1128,37 +1121,28 @@ jobs:
           remaining=("${pids[@]}")
           status=0
           while [ "${#remaining[@]}" -gt 0 ]; do
-            shard_status=0
-            done_pid=""
-            for pid in "${remaining[@]}"; do
-              if ! kill -0 "$pid" 2>/dev/null; then
-                done_pid="$pid"
-                wait "$done_pid" || shard_status=$?
-                break
-              fi
-            done
-            if [ -z "$done_pid" ]; then
-              if [ "${#remaining[@]}" -eq 1 ]; then
-                done_pid="${remaining[0]}"
-                wait "$done_pid" || shard_status=$?
-              else
-                wait -n -p done_pid "${remaining[@]}" || shard_status=$?
-                if [ -z "$done_pid" ]; then
-                  for pid in "${remaining[@]}"; do
-                    pid_status=0
-                    wait "$pid" || pid_status=$?
-                    record_shard_status "$pid_status"
-                  done
-                  break
-                fi
-              fi
+            if [ "${#remaining[@]}" -eq 1 ]; then
+              shard_status=0
+              wait "${remaining[0]}" || shard_status=$?
+              record_shard_status "$shard_status"
+              break
             fi
-            record_shard_status "$shard_status"
+            running="$(jobs -rp)"
+            reaped=0
             next=()
             for pid in "${remaining[@]}"; do
-              [ "$pid" = "$done_pid" ] || next+=("$pid")
+              case $'\n'"$running"$'\n' in
+                *$'\n'"$pid"$'\n'*) next+=("$pid") ;;
+                *)
+                  shard_status=0
+                  wait "$pid" || shard_status=$?
+                  record_shard_status "$shard_status"
+                  reaped=1
+                  ;;
+              esac
             done
             remaining=("${next[@]}")
+            [ "$reaped" -eq 1 ] || sleep 0.2
           done
           exit "$status"
 
