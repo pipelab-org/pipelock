@@ -2485,11 +2485,12 @@ func (s *Scanner) proveURLViews(g *receiptProofGraph) ([]string, bool) {
 		uVal
 	)
 	type uState struct {
-		mode      urlMode
-		prevWord  bool // previous char was word char (affects URLSpans start boundary)
-		valRun    uint8
-		concatRun uint8 // digit run across pathNoise + query values (deleting '&key=')
-		keyMatch  uint8 // 0..4 prefix match for exact key "dns" (4 = non-dns)
+		mode        urlMode
+		prevWord    bool // previous char was word char (affects URLSpans start boundary)
+		wordStarted bool // active URL started immediately after a word char, so URLSpans may reject it
+		valRun      uint8
+		concatRun   uint8 // digit run across pathNoise + query values (deleting '&key=')
+		keyMatch    uint8 // 0..4 prefix match for exact key "dns" (4 = non-dns)
 	}
 	stepKey := func(km uint8, b byte) uint8 {
 		switch km {
@@ -2531,7 +2532,14 @@ func (s *Scanner) proveURLViews(g *receiptProofGraph) ([]string, bool) {
 				cur := st
 				// Step chunk bytes through streaming URL state machine.
 				i := 0
+				if info.isURL && cur.mode != uOut && cur.wordStarted && !cur.prevWord {
+					// Fail closed on ambiguous consecutive URL starts: the earlier URL
+					// followed a word byte so URLSpans can reject it, while the non-word
+					// byte before this chunk satisfies \b and lets URLSpans start here.
+					return nil, false
+				}
 				if cur.mode == uOut && info.isURL {
+					cur.wordStarted = st.prevWord
 					// If preceded by a word byte, URLSpans may skip or start;
 					// conservatively consider starting a URL here regardless!
 					// Also check if URL path ends without query vs has query.
@@ -2576,6 +2584,7 @@ func (s *Scanner) proveURLViews(g *receiptProofGraph) ([]string, bool) {
 					b := ch[i]
 					if b == ' ' {
 						cur.mode = uOut
+						cur.wordStarted = false
 						cur.valRun = 0
 						cur.concatRun = 0
 						cur.keyMatch = 0
@@ -2883,25 +2892,28 @@ func (s *Scanner) proveSegmentsAndDecodes(ctx context.Context, plan *receiptFrag
 	addInteriorSlashB64 := func(chunks []string) {
 		for idx, ch := range chunks {
 			seenBreak := false
-			cur := ""
+			runStart, runEnd := -1, -1
 			pad := uint8(0)
 			flush := func(strictlyInterior bool) {
-				if strictlyInterior && len(cur) >= minSegmentDecodeLen && strings.Contains(cur, "/") {
-					if c, ok := segCosts[cur]; ok {
-						chunkInterior[idx].bytes += c.bytes
-						chunkInterior[idx].cands += c.cands
-						chunkInterior[idx].assembled += c.assembled
+				if strictlyInterior && runStart >= 0 && runEnd-runStart >= minSegmentDecodeLen {
+					cur := ch[runStart:runEnd]
+					if strings.Contains(cur, "/") {
+						if c, ok := segCosts[cur]; ok {
+							chunkInterior[idx].bytes += c.bytes
+							chunkInterior[idx].cands += c.cands
+							chunkInterior[idx].assembled += c.assembled
+						}
 					}
 				}
-				cur = ""
+				runStart, runEnd = -1, -1
 				pad = 0
 			}
 			for i := range len(ch) {
 				b := ch[i]
 				if isBase64DataByte(b) || b == '=' {
 					if b == '=' {
-						if pad < 2 && len(cur) > 0 {
-							cur += "="
+						if pad < 2 && runStart >= 0 {
+							runEnd = i + 1
 							pad++
 						} else {
 							flush(seenBreak)
@@ -2910,9 +2922,13 @@ func (s *Scanner) proveSegmentsAndDecodes(ctx context.Context, plan *receiptFrag
 					} else if pad > 0 {
 						flush(seenBreak)
 						seenBreak = true
-						cur = string(b)
+						runStart = i
+						runEnd = i + 1
 					} else {
-						cur += string(b)
+						if runStart < 0 {
+							runStart = i
+						}
+						runEnd = i + 1
 					}
 				} else {
 					flush(seenBreak)
@@ -4029,13 +4045,15 @@ func (s *Scanner) proveURLTargetCardDecodes(ctx context.Context, plan *receiptFr
 		mVal
 	)
 	type urlStreamState struct {
-		mode      uint8
-		hasAmp    bool
-		hasPath   bool
-		hasQuery  bool
-		valOpen   bool // currently inside an open query value in valB
-		openKey   string
-		openPathS string // open '/' path segment when in mPath
+		mode        uint8
+		prevWord    bool
+		wordStarted bool
+		hasAmp      bool
+		hasPath     bool
+		hasQuery    bool
+		valOpen     bool // currently inside an open query value in valB
+		openKey     string
+		openPathS   string // open '/' path segment when in mPath
 	}
 	stateNodeKey := func(gNode uint8, mode uint8, tag uint8) uint32 {
 		return uint32(gNode)<<8 | uint32(mode)<<4 | uint32(tag)
@@ -4099,11 +4117,15 @@ func (s *Scanner) proveURLTargetCardDecodes(ctx context.Context, plan *receiptFr
 				}
 
 				i := 0
+				if mi.isURL && cur.mode != mOut && cur.wordStarted && !cur.prevWord {
+					return 0, false
+				}
 				if cur.mode == mOut {
 					if !mi.isURL {
 						i = len(ch)
 					} else if mi.hasQuery {
 						cur.mode = mKey
+						cur.wordStarted = st.prevWord
 						cur.hasQuery = true
 						cur.hasAmp = false
 						cur.valOpen = false
@@ -4120,6 +4142,7 @@ func (s *Scanner) proveURLTargetCardDecodes(ctx context.Context, plan *receiptFr
 						i = mi.qIdx + 1
 					} else if mi.hasPortOnly {
 						cur.mode = mPort
+						cur.wordStarted = st.prevWord
 						cur.hasQuery = false
 						cur.hasAmp = false
 						cur.hasPath = false
@@ -4129,6 +4152,7 @@ func (s *Scanner) proveURLTargetCardDecodes(ctx context.Context, plan *receiptFr
 						i = len(ch)
 					} else {
 						cur.mode = mPath
+						cur.wordStarted = st.prevWord
 						cur.hasQuery = false
 						cur.hasAmp = false
 						cur.valOpen = false
@@ -4297,6 +4321,10 @@ func (s *Scanner) proveURLTargetCardDecodes(ctx context.Context, plan *receiptFr
 					}
 				}
 
+				if len(ch) > 0 {
+					last := ch[len(ch)-1]
+					cur.prevWord = (last >= 'a' && last <= 'z') || (last >= 'A' && last <= 'Z') || (last >= '0' && last <= '9') || last == '_'
+				}
 				if len(g.edges[e.to]) == 0 {
 					if dstFinal {
 						if len(cur.openKey) >= 19 {
@@ -4671,7 +4699,7 @@ func (s *Scanner) verifyCardDecodedViewFast(ctx context.Context, plan *receiptFr
 	hasCardRaw := plan.cardHasRaw[0] || plan.cardHasRaw[1] || plan.cardHasRaw[2] || plan.cardHasRaw[3] || plan.cardHasRaw[4]
 	if !hasCardRaw && !hasEscapeTrigger && b64Syms < 19 && digits < 8 &&
 		(!hasAmp || func() bool { dec, ok := decodeHTMLEntitiesChecked(str); return ok && dec == str }()) &&
-		!mayHaveMinASCIIDigitsAfterForDLP(str, carddlp.MinDigits) &&
+		!mayHaveCardDigitsAfterForDLP(str) &&
 		!normalize.ContainsTags(str) &&
 		!strings.Contains(str, textURLTokenSeparator) {
 		// Neither direct card matching nor any recursive decode (at most 18
@@ -4714,7 +4742,7 @@ func (s *Scanner) verifyConcreteURLCardCandidateClean(ctx context.Context, cand 
 		return 0, false
 	}
 	checkText := func(txt string) bool {
-		if !mayHaveMinASCIIDigitsAfterForDLP(txt, carddlp.MinDigits) {
+		if !mayHaveCardDigitsAfterForDLP(txt) {
 			return true
 		}
 		view := normalize.ForDLP(txt)

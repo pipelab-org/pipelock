@@ -49,8 +49,13 @@ func (s *Screen) Maybe(re *regexp.Regexp, text string) bool {
 	if s == nil || s.re != re {
 		return true
 	}
+	resumeID, resumePos := uint32(start), 0
+	var fastD *machine
 	if d := s.d.Load(); d != nil {
-		if result, ok := d.runFast(text); ok {
+		fastD = d
+		var result, ok bool
+		resumeID, resumePos, result, ok = d.runFast(text)
+		if ok {
 			return result
 		}
 	}
@@ -62,8 +67,11 @@ func (s *Screen) Maybe(re *regexp.Regexp, text string) bool {
 	if d == nil {
 		d = s.budget.compile(re.String())
 		s.d.Store(d)
+		resumeID, resumePos = start, 0
+	} else if d != fastD {
+		resumeID, resumePos = start, 0
 	}
-	return d.run(text)
+	return d.runFrom(text, resumeID, resumePos)
 }
 
 const (
@@ -117,38 +125,42 @@ func (b *Budget) compile(expr string) *machine {
 // runFast executes cached ASCII transitions without taking Screen.mu.
 // Every published state pointer is stored before any transition targeting its
 // ID is written, so a non-zero ID >= start guarantees a non-nil state.
-func (d *machine) runFast(text string) (bool, bool) {
+// When it cannot finish lock-free, it returns the checkpoint (state ID, byte
+// offset) from which runFrom can resume under Screen.mu without rescanning the
+// cached prefix.
+func (d *machine) runFast(text string) (uint32, int, bool, bool) {
 	if d.walk == nil {
-		return true, true
+		return start, 0, true, true
 	}
-	cur := d.states[start].Load()
+	id := uint32(start)
+	cur := d.states[id].Load()
 	for i := range len(text) {
 		c := text[i]
 		if c >= utf8.RuneSelf {
-			return false, false
+			return id, i, false, false
 		}
 		n := cur.next[c].Load()
 		if n == unknown {
-			return false, false
+			return id, i, false, false
 		}
 		if n == maybe {
-			return true, true
+			return n, i + 1, true, true
 		}
+		id = n
 		cur = d.states[n].Load()
 	}
 	n := cur.next[end].Load()
 	if n == unknown {
-		return false, false
+		return id, len(text), false, false
 	}
-	return n == maybe, true
+	return n, len(text), n == maybe, true
 }
 
-func (d *machine) run(text string) bool {
+func (d *machine) runFrom(text string, id uint32, i int) bool {
 	if d.walk == nil {
 		return true
 	}
-	id := uint32(start)
-	for i := 0; i < len(text); {
+	for i < len(text) {
 		c := text[i]
 		if c >= utf8.RuneSelf {
 			r, size := utf8.DecodeRuneInString(text[i:])

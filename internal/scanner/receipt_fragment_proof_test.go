@@ -16,6 +16,7 @@ import (
 
 func TestProveReceiptFragmentsClean_BenignWorkloads(t *testing.T) {
 	cfg := config.Defaults()
+	cfg.DLP.ScanEnv = false
 	sc, err := New(cfg)
 	if err != nil {
 		t.Fatalf("New: %v", err)
@@ -189,6 +190,7 @@ func TestProveReceiptFragmentsClean_WithEnvSecrets(t *testing.T) {
 
 func TestProveReceiptFragmentsClean_MustDeclineSplitFindings(t *testing.T) {
 	cfg := config.Defaults()
+	cfg.DLP.ScanEnv = false
 	sc, err := New(cfg)
 	if err != nil {
 		t.Fatalf("New: %v", err)
@@ -424,6 +426,7 @@ func TestProveReceiptFragmentsClean_MustDeclineSplitFindings(t *testing.T) {
 
 func TestProveReceiptFragmentsClean_CanceledContext(t *testing.T) {
 	cfg := config.Defaults()
+	cfg.DLP.ScanEnv = false
 	sc, err := New(cfg)
 	if err != nil {
 		t.Fatalf("New: %v", err)
@@ -505,11 +508,14 @@ func TestProveReceiptFragmentsClean_WIFValidatorProvenanceAndSecretPlanCap(t *te
 			MaxSize: 2,
 		}
 		plan := sc.getReceiptFragmentPlan()
+		if !plan.eligible || plan.secretPlan == nil {
+			t.Fatal("precondition failed: expected eligible plan with non-nil secretPlan when envSecrets are active")
+		}
 		g, ok := buildReceiptProofGraph(in)
 		if !ok {
 			t.Fatal("expected graph to build")
 		}
-		if plan.secretPlan != nil && !plan.secretPlan.proveGraphClean(&g) {
+		if !plan.secretPlan.proveGraphClean(&g) {
 			t.Fatal("precondition failed: phase-0 secretPlan must not already decline phase-shifted fixture")
 		}
 		if sc.ProveReceiptFragmentsClean(t.Context(), in) {
@@ -702,8 +708,8 @@ func TestProveReceiptFragmentsClean_WIFValidatorProvenanceAndSecretPlanCap(t *te
 			MaxSize: 2,
 		}
 		plan := sc.getReceiptFragmentPlan()
-		if plan.secretPlan == nil {
-			t.Fatal("precondition failed: expected non-nil secretPlan when envSecrets are active")
+		if !plan.eligible || plan.secretPlan == nil {
+			t.Fatal("precondition failed: expected eligible plan with non-nil secretPlan when envSecrets are active")
 		}
 		g, ok := buildReceiptProofGraph(in)
 		if !ok {
@@ -720,6 +726,35 @@ func TestProveReceiptFragmentsClean_WIFValidatorProvenanceAndSecretPlanCap(t *te
 		}
 		if sc.ProveReceiptFragmentsClean(t.Context(), in) {
 			t.Fatal("prover must decline phase-shifted raw mixed-alphabet base64 envSecret prefix")
+		}
+	})
+
+	t.Run("ambiguous consecutive URL starts without delimiter decline fail-closed", func(t *testing.T) {
+		cfg := config.Defaults()
+		cfg.DLP.ScanEnv = false
+		sc, err := New(cfg)
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		t.Cleanup(sc.Close)
+
+		in := ReceiptFragmentProofInput{
+			Parts:   []string{"x", "http://a.vendor.example/", "https://b.vendor.example/?k=v"},
+			MaxSize: 3,
+		}
+		g, ok := buildReceiptProofGraph(in)
+		if !ok {
+			t.Fatal("expected graph to build")
+		}
+		plan := sc.getReceiptFragmentPlan()
+		if _, ok := sc.proveURLViews(&g); ok {
+			t.Fatal("proveURLViews must decline ambiguous consecutive URL starts outside uOut")
+		}
+		if _, ok := sc.proveURLTargetCardDecodes(t.Context(), plan, &g, nil); ok {
+			t.Fatal("proveURLTargetCardDecodes must decline ambiguous consecutive URL starts outside mOut")
+		}
+		if sc.ProveReceiptFragmentsClean(t.Context(), in) {
+			t.Fatal("prover must decline ambiguous consecutive URL starts without delimiter")
 		}
 	})
 }

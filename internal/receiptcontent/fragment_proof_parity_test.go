@@ -72,6 +72,9 @@ func assertReportParity(t *testing.T, label string, gotReport Report, gotErr err
 	}
 }
 
+// buildTestProjection builds a fragment-stage parity fixture (Atom.Kind unset
+// so cases reach fragment enumeration rather than short-circuiting in the
+// joined-values view).
 func buildTestProjection(t *testing.T, parts []string, bridges []string) *Projection {
 	t.Helper()
 	atoms := make([]Atom, 0, len(parts)+len(bridges))
@@ -778,6 +781,56 @@ func TestFragmentCleanProver_WithReplacementAndMultisetParity(t *testing.T) {
 		}
 		if ring.entries[1].maxSize != 3 || !ring.entries[1].withReplacement {
 			t.Fatalf("size-3 entry must record withReplacement=true, got %+v", ring.entries[1])
+		}
+	})
+
+	t.Run("joined AtomValue view parity alongside prover", func(t *testing.T) {
+		sc, cached, _ := newParityScannerAndCache(t, nil)
+		ghToken := "ghp" + "_" + strings.Repeat("aB3dE6gH9", 4)
+		buildValueProjection := func(parts []string, bridges []string) *Projection {
+			atoms := make([]Atom, 0, len(parts)+len(bridges))
+			obj := make(map[string]any, len(parts)+len(bridges))
+			for i, p := range parts {
+				k := fmt.Sprintf("val%02d", i)
+				obj[k] = p
+				atoms = append(atoms, Atom{Path: "$." + k, Field: k, Kind: AtomValue, Text: p})
+			}
+			for i, b := range bridges {
+				k := fmt.Sprintf("key%02d", i)
+				obj[k] = b
+				atoms = append(atoms, Atom{Path: "$." + k, Field: k, Kind: AtomValue, Fixed: true, BridgeOnly: true, Text: b})
+			}
+			raw, err := json.Marshal(obj)
+			if err != nil {
+				t.Fatalf("json.Marshal: %v", err)
+			}
+			return &Projection{kind: "test_value_receipt", structured: raw, atoms: atoms}
+		}
+
+		benign := buildValueProjection(
+			[]string{
+				"https://api.vendor.example/v1/items/1",
+				"https://api.vendor.example/v1/items/2",
+				"forward_response",
+			},
+			[]string{"allow", "forward", "GET"},
+		)
+		wantB, wantEB := Scan(t.Context(), sc.ScanTextForReceiptDLP, benign)
+		gotB, gotEB := cached.Scan(t.Context(), benign)
+		assertReportParity(t, "AtomValue benign", gotB, gotEB, wantB, wantEB)
+		if wantEB != nil || len(wantB.Findings) != 0 {
+			t.Fatalf("expected benign AtomValue projection clean, got err=%v findings=%+v", wantEB, wantB.Findings)
+		}
+
+		splitSecret := buildValueProjection(
+			[]string{ghToken[:16], ghToken[16:]},
+			[]string{"allow", "forward"},
+		)
+		wantS, wantES := Scan(t.Context(), sc.ScanTextForReceiptDLP, splitSecret)
+		gotS, gotES := cached.Scan(t.Context(), splitSecret)
+		assertReportParity(t, "AtomValue split secret", gotS, gotES, wantS, wantES)
+		if len(wantS.Findings) == 0 {
+			t.Fatal("expected AtomValue joined-values view to report split secret")
 		}
 	})
 }

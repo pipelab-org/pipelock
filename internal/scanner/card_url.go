@@ -113,7 +113,7 @@ func (s *Scanner) textURLCardTokenMatches(ctx context.Context, token string, dec
 				continue
 			}
 		}
-		if !mayHaveMinASCIIDigitsAfterForDLP(target.text, carddlp.MinDigits) {
+		if !mayHaveCardDigitsAfterForDLP(target.text) {
 			continue
 		}
 		view := normalize.ForDLP(target.text)
@@ -148,10 +148,10 @@ func (s *Scanner) textURLCardTokenMatches(ctx context.Context, token string, dec
 	return matches
 }
 
-// mayHaveMinASCIIDigitsAfterForDLP reports whether normalize.ForDLP(text) could
-// contain at least minimum ASCII digits.
-func mayHaveMinASCIIDigitsAfterForDLP(text string, minimum int) bool {
-	return normalize.ForDLPMayHaveMinASCIIDigits(text, minimum)
+// mayHaveCardDigitsAfterForDLP reports whether normalize.ForDLP(text) could
+// contain at least carddlp.MinDigits ASCII digits.
+func mayHaveCardDigitsAfterForDLP(text string) bool {
+	return normalize.ForDLPMayHaveMinASCIIDigits(text, carddlp.MinDigits)
 }
 
 // textURLTokens is the sole embedded-URL tokenizer, shared by card, hostname,

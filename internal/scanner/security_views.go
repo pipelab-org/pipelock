@@ -23,8 +23,8 @@ func rawQuerySecurityPairs(query string) []rawQuerySecurityPair {
 	}
 	var values []rawQuerySecurityPair
 	start := 0
-	for i := 0; i <= len(query); i++ {
-		if i < len(query) && query[i] != '&' && query[i] != ';' {
+	for i := 0; i < len(query); i++ {
+		if query[i] != '&' && query[i] != ';' {
 			continue
 		}
 		if i > start {
@@ -32,6 +32,10 @@ func rawQuerySecurityPairs(query string) []rawQuerySecurityPair {
 			values = append(values, rawQuerySecurityPair{key: key, value: value, hasValue: hasValue})
 		}
 		start = i + 1
+	}
+	if start < len(query) {
+		key, value, hasValue := strings.Cut(query[start:], "=")
+		values = append(values, rawQuerySecurityPair{key: key, value: value, hasValue: hasValue})
 	}
 	return values
 }
