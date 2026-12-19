@@ -531,14 +531,30 @@ jobs:
             done
           }
           # A shard records its session only after parsing its arguments, so
-          # cancellation also signals every launched background job directly.
-          # That covers a shard still starting up, and it keeps the drain and
-          # the final wait bounded.
+          # cancellation also signals any launched background job whose PID was
+          # not already signaled through a recorded session. Skipping PIDs that
+          # pkill already signaled avoids sending a second signal when setsid
+          # execs in place, while keeping direct fallback when pkill fails, for
+          # starting-up shards, and for forked setsid wrappers.
           signal_pair() {
-            for sid in $(sessions); do
-              pkill "-$1" -s "$sid" 2>/dev/null || true
-            done
+            local signaled=() sid pid already
+            while IFS= read -r sid || [ -n "$sid" ]; do
+              [ -n "$sid" ] || continue
+              if pkill "-$1" -s "$sid" 2>/dev/null; then
+                signaled+=("$sid")
+              fi
+            done < <(sessions)
             for pid in $(jobs -p); do
+              already=0
+              if [ "${#signaled[@]}" -gt 0 ]; then
+                for sid in "${signaled[@]}"; do
+                  if [ "$pid" = "$sid" ]; then
+                    already=1
+                    break
+                  fi
+                done
+              fi
+              [ "$already" -eq 1 ] && continue
               kill "-$1" "$pid" 2>/dev/null || true
             done
           }
@@ -1062,14 +1078,30 @@ jobs:
             done
           }
           # A shard records its session only after parsing its arguments, so
-          # cancellation also signals every launched background job directly.
-          # That covers a shard still starting up, and it keeps the drain and
-          # the final wait bounded.
+          # cancellation also signals any launched background job whose PID was
+          # not already signaled through a recorded session. Skipping PIDs that
+          # pkill already signaled avoids sending a second signal when setsid
+          # execs in place, while keeping direct fallback when pkill fails, for
+          # starting-up shards, and for forked setsid wrappers.
           signal_pair() {
-            for sid in $(sessions); do
-              pkill "-$1" -s "$sid" 2>/dev/null || true
-            done
+            local signaled=() sid pid already
+            while IFS= read -r sid || [ -n "$sid" ]; do
+              [ -n "$sid" ] || continue
+              if pkill "-$1" -s "$sid" 2>/dev/null; then
+                signaled+=("$sid")
+              fi
+            done < <(sessions)
             for pid in $(jobs -p); do
+              already=0
+              if [ "${#signaled[@]}" -gt 0 ]; then
+                for sid in "${signaled[@]}"; do
+                  if [ "$pid" = "$sid" ]; then
+                    already=1
+                    break
+                  fi
+                done
+              fi
+              [ "$already" -eq 1 ] && continue
               kill "-$1" "$pid" 2>/dev/null || true
             done
           }

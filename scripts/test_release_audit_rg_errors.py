@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import os
+import shutil
 import stat
 import subprocess
 import tempfile
@@ -31,10 +32,12 @@ class ReleaseAuditRipgrepErrorTest(unittest.TestCase):
                 encoding="utf-8",
             )
             fake_rg.chmod(fake_rg.stat().st_mode | stat.S_IXUSR)
+            raw_bash = shutil.which("bash") or "/bin/bash"
+            bash_path = Path(raw_bash) if os.path.isabs(raw_bash) else Path.cwd() / raw_bash
             result = subprocess.run(
-                ["/usr/bin/bash", str(RELEASE_AUDIT)],
+                [str(bash_path), str(RELEASE_AUDIT)],
                 cwd=ROOT,
-                env=os.environ | {"PATH": f"{temp_dir}:/usr/bin:/bin"},
+                env=os.environ | {"PATH": os.pathsep.join([temp_dir, str(bash_path.parent), "/usr/bin", "/bin"])},
                 check=False,
                 capture_output=True,
                 text=True,

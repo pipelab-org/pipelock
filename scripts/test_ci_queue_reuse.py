@@ -258,12 +258,25 @@ class WorkflowReuseStepTest(unittest.TestCase):
             checker = temp / "source.py"
             output = temp / "output"
             calls = temp / "timeout-calls"
+            timeout_shim = temp / "timeout_shim.py"
+            timeout_shim.write_text(
+                "import os, signal, subprocess, sys\n"
+                "with open(os.environ['TIMEOUT_CALLS'], 'a', encoding='utf-8') as f:\n"
+                "    f.write(' '.join(sys.argv[1:]) + '\\n')\n"
+                "proc = subprocess.Popen(sys.argv[3:], start_new_session=True)\n"
+                "try:\n"
+                "    raise SystemExit(proc.wait(timeout=1.0))\n"
+                "except subprocess.TimeoutExpired:\n"
+                "    os.killpg(proc.pid, signal.SIGKILL)\n"
+                "    proc.wait()\n"
+                "    raise SystemExit(137)\n",
+                encoding="utf-8",
+            )
             for name, body in {
                 "git": '#!/bin/sh\ncat "$CHECKER_SOURCE"\n',
-                # Exercise real process termination without spending the full
-                # production budget. Record its arguments to pin that budget.
-                "timeout": '#!/bin/sh\nprintf "%s\\n" "$*" >> "$TIMEOUT_CALLS"\n'
-                           'shift 2\nexec /usr/bin/timeout --signal=KILL 1s "$@"\n',
+                # Exercise real process termination portably (Linux and macOS) without
+                # spending the full production budget. Record args to pin that budget.
+                "timeout": '#!/bin/sh\nexec "$TIMEOUT_PYTHON" "$TIMEOUT_SHIM" "$@"\n',
             }.items():
                 executable = temp / name
                 executable.write_text(body)
@@ -271,6 +284,7 @@ class WorkflowReuseStepTest(unittest.TestCase):
             env = os.environ | {
                 "PATH": f"{temp}:{os.environ['PATH']}",
                 "CHECKER_SOURCE": str(checker), "TIMEOUT_CALLS": str(calls),
+                "TIMEOUT_PYTHON": sys.executable, "TIMEOUT_SHIM": str(timeout_shim),
                 "GITHUB_OUTPUT": str(output), "BASE_SHA": BASE,
                 "QUEUE_REF": QUEUE_REF, "QUEUE_SHA": QUEUE_SHA, "REPO": REPO,
                 "TMPDIR": str(temp),
@@ -287,8 +301,8 @@ class WorkflowReuseStepTest(unittest.TestCase):
                     checker.write_text(source)
                     output.write_text("")
                     result = subprocess.run(
-                        ["/usr/bin/timeout", "--signal=KILL", "5s", "bash", "-euo", "pipefail", "-c", script],
-                        env=env, capture_output=True, text=True, check=False, timeout=10,
+                        ["bash", "-euo", "pipefail", "-c", script],
+                        env=env, capture_output=True, text=True, check=False, timeout=5,
                     )
                     self.assertEqual(result.returncode, 0, result.stderr)
                     self.assertEqual(output.read_text(), f"queue_tree_tested={expected}\n")

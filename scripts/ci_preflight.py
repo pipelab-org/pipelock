@@ -35,6 +35,8 @@ CROSS_TARGETS: tuple[tuple[str, str], ...] = (
 
 SOURCE_EXTENSIONS = frozenset({".go", ".py", ".sh", ".rs", ".ts", ".js"})
 MODULE_FILES = frozenset({"go.mod", "go.sum", "go.work"})
+SKIP_RACE_SCRIPT_TESTS_ENV = "PIPELOCK_SKIP_SCRIPT_RACE_TESTS"
+INDIRECT_RACE_SCRIPT_TESTS = frozenset({"scripts/test_ci_changed_tests.py", "scripts/test_ci_flake_hunter.py"})
 GO_BUILD_LINE_RE = re.compile(r"^\s*//go:build(?:\s|$)")
 PLUS_BUILD_LINE_RE = re.compile(r"^\s*//\s*\+build(?:\s|$)")
 GIT_REPO_ENV_VARS = (
@@ -559,12 +561,60 @@ def _filter_packages_for_context(
     return [pkg for pkg in pkgs if (repo / pkg).resolve() not in excluded_dirs]
 
 
+def _unguarded_indirect_race_script_tests(repo: Path) -> set[str]:
+    """Return indirect go-test-race script modules in repo that predate SKIP_RACE_SCRIPT_TESTS_ENV."""
+    unguarded: set[str] = set()
+    for rel in INDIRECT_RACE_SCRIPT_TESTS:
+        path = repo / rel
+        if path.is_file() and SKIP_RACE_SCRIPT_TESTS_ENV not in path.read_text(encoding="utf-8", errors="replace"):
+            unguarded.add(rel)
+    return unguarded
+
+
+def _has_unittest_definitions(path: Path) -> bool:
+    """Return True if a Python file defines a TestCase subclass or load_tests."""
+    try:
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+    except (OSError, SyntaxError, UnicodeError):
+        return True
+    for node in ast.walk(tree):
+        if isinstance(node, ast.FunctionDef) and node.name == "load_tests":
+            return True
+        if isinstance(node, ast.ClassDef):
+            for base in node.bases:
+                if isinstance(base, ast.Name) and base.id.endswith("TestCase"):
+                    return True
+                if isinstance(base, ast.Attribute) and base.attr.endswith("TestCase"):
+                    return True
+    return False
+
+
+def _discover_script_test_paths(repo: Path) -> list[str]:
+    """Discover script unittest files matching scripts/run_script_tests.py discovery rules."""
+    scripts_dir = repo / "scripts"
+    if not scripts_dir.is_dir():
+        return []
+    found: list[str] = []
+    for root, dirs, files in os.walk(scripts_dir):
+        dirs[:] = sorted(d for d in dirs if (Path(root) / d / "__init__.py").is_file())
+        for name in sorted(files):
+            if not (fnmatch.fnmatch(name, "*test*.py") and re.match(r"^[a-zA-Z_]\w*\.py$", name)):
+                continue
+            path = Path(root) / name
+            is_named_test = name.startswith("test_") or name.endswith("_test.py")
+            if not is_named_test and not _has_unittest_definitions(path):
+                continue
+            found.append(path.relative_to(repo).as_posix())
+    return sorted(found)
+
+
 def build_plan(
     repo: Path,
     merge_base: str,
     paths: list[str],
     *,
     skip_race: bool = False,
+    policy_only: bool = False,
     added_or_deleted_paths: list[str] | None = None,
     untracked_paths: list[str] | None = None,
     build_tag_changed: bool | None = None,
@@ -585,7 +635,7 @@ def build_plan(
     steps.extend(policy)
     notes.extend(policy_notes)
 
-    go_pkgs = _existing_go_packages(repo, paths)
+    go_pkgs = [] if policy_only else _existing_go_packages(repo, paths)
 
     if go_pkgs:
         oss_pkgs = _filter_packages_for_context(repo, go_pkgs)
@@ -654,7 +704,7 @@ def build_plan(
                     "instead of racing the whole heavy tree."
                 )
 
-    module_files = sorted(p for p in paths if p in MODULE_FILES)
+    module_files = [] if policy_only else sorted(p for p in paths if p in MODULE_FILES)
     if module_files:
         notes.append(
             f"Module file(s) changed ({', '.join(module_files)}): no local check maps to them; "
@@ -663,8 +713,14 @@ def build_plan(
 
     shared_ci_changed = any(
         p.startswith(".github/workflows/")
+        or p == ".github/requirements-scripts-test.txt"
         or p == "Makefile"
-        or (p.startswith("scripts/") and p.endswith(".py") and not (Path(p).name.startswith("test_") or Path(p).name.endswith("_test.py")))
+        or (p.startswith("scripts/") and p.endswith(".sh"))
+        or (
+            p.startswith("scripts/")
+            and p.endswith(".py")
+            and not (Path(p).name.startswith("test_") or Path(p).name.endswith("_test.py"))
+        )
         for p in paths
     )
     script_tests = sorted(
@@ -675,18 +731,56 @@ def build_plan(
         and (Path(p).name.startswith("test_") or Path(p).name.endswith("_test.py"))
         and (repo / p).is_file()
     )
+    unguarded_race_scripts = _unguarded_indirect_race_script_tests(repo) if (policy_only or skip_race) else set()
     if shared_ci_changed:
-        steps.append(("script unit tests", [sys.executable, "scripts/run_script_tests.py"], {}))
-    elif script_tests:
-        scripts_path = str(repo / "scripts")
-        py_path = os.pathsep.join(filter(None, [scripts_path, os.environ.get("PYTHONPATH", "")]))
-        steps.append(
-            (
-                "changed script unit tests",
-                [sys.executable, "-m", "unittest", *script_tests],
-                {"PYTHONPATH": py_path},
+        script_env: dict[str, str] = {}
+        if policy_only or skip_race:
+            script_env[SKIP_RACE_SCRIPT_TESTS_ENV] = "1"
+        if unguarded_race_scripts and (repo / "scripts").is_dir():
+            scripts_path = str(repo / "scripts")
+            py_path = os.pathsep.join(filter(None, [scripts_path, os.environ.get("PYTHONPATH", "")]))
+            script_env["PYTHONPATH"] = py_path
+            safe_tests = [p for p in _discover_script_test_paths(repo) if p not in unguarded_race_scripts]
+            if safe_tests:
+                steps.append(("script unit tests", [sys.executable, "-m", "unittest", *safe_tests], script_env))
+            notes.append(
+                "Older snapshot predates script race-test exclusion; skipped indirect race test module(s): "
+                + ", ".join(sorted(unguarded_race_scripts))
             )
-        )
+        elif (repo / "scripts/run_script_tests.py").is_file():
+            steps.append(("script unit tests", [sys.executable, "scripts/run_script_tests.py"], script_env))
+        elif (legacy_tests := _discover_script_test_paths(repo)):
+            scripts_path = str(repo / "scripts")
+            py_path = os.pathsep.join(filter(None, [scripts_path, os.environ.get("PYTHONPATH", "")]))
+            script_env["PYTHONPATH"] = py_path
+            steps.append(
+                (
+                    "script unit tests",
+                    [sys.executable, "-m", "unittest", *legacy_tests],
+                    script_env,
+                )
+            )
+    elif script_tests:
+        filtered_tests = [p for p in script_tests if p not in unguarded_race_scripts]
+        skipped_tests = [p for p in script_tests if p in unguarded_race_scripts]
+        if filtered_tests:
+            scripts_path = str(repo / "scripts")
+            py_path = os.pathsep.join(filter(None, [scripts_path, os.environ.get("PYTHONPATH", "")]))
+            script_env = {"PYTHONPATH": py_path}
+            if policy_only or skip_race:
+                script_env[SKIP_RACE_SCRIPT_TESTS_ENV] = "1"
+            steps.append(
+                (
+                    "changed script unit tests",
+                    [sys.executable, "-m", "unittest", *filtered_tests],
+                    script_env,
+                )
+            )
+        if skipped_tests:
+            notes.append(
+                "Older snapshot predates script race-test exclusion; skipped indirect race test module(s): "
+                + ", ".join(sorted(skipped_tests))
+            )
 
     if any(p.endswith(".md") for p in paths):
         steps.append(("docs check", ["make", "docs-check"], {}))
@@ -704,6 +798,7 @@ def _run_preflight_in(
     base_label: str,
     dry_run: bool,
     skip_race: bool,
+    policy_only: bool = False,
 ) -> int:
     try:
         merge_base, paths = changed_files(repo, base_sha)
@@ -726,6 +821,7 @@ def _run_preflight_in(
         merge_base,
         paths,
         skip_race=skip_race,
+        policy_only=policy_only,
         added_or_deleted_paths=added_deleted,
         untracked_paths=untracked,
         build_tag_changed=build_tag_changed,
@@ -765,6 +861,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--repo", type=Path, default=ROOT, help="repository root")
     parser.add_argument("--dry-run", action="store_true", help="print planned checks without running them")
     parser.add_argument("--skip-race", action="store_true", help="skip targeted -race test runs")
+    parser.add_argument("--policy-only", action="store_true", help="run only diff-triggered lint-policy, script, docs, and header checks without Go vet, lint, or race tests")
     parser.add_argument("--pre-push", action="store_true", help="read Git pre-push ref lines from stdin and validate every distinct pushed commit tip")
     args = parser.parse_args(argv)
 
@@ -789,6 +886,7 @@ def main(argv: list[str] | None = None) -> int:
                         base_label=args.base,
                         dry_run=args.dry_run,
                         skip_race=args.skip_race,
+                        policy_only=args.policy_only,
                     )
             except (OSError, subprocess.CalledProcessError) as exc:
                 print(f"ci_preflight: failed to create snapshot for {tip_sha[:10]}: {exc}", file=sys.stderr)
@@ -802,7 +900,14 @@ def main(argv: list[str] | None = None) -> int:
     except (ValueError, OSError, subprocess.CalledProcessError) as exc:
         print(f"ci_preflight: {exc}", file=sys.stderr)
         return 1
-    return _run_preflight_in(repo, base_sha, base_label=args.base, dry_run=args.dry_run, skip_race=args.skip_race)
+    return _run_preflight_in(
+        repo,
+        base_sha,
+        base_label=args.base,
+        dry_run=args.dry_run,
+        skip_race=args.skip_race,
+        policy_only=args.policy_only,
+    )
 
 
 if __name__ == "__main__":

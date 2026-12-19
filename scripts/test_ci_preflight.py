@@ -34,6 +34,8 @@ class PreflightPlanTest(unittest.TestCase):
         (self.repo / "internal" / "small" / "a.go").write_text("package small\n", encoding="utf-8")
         (self.repo / "internal" / "proxy").mkdir(parents=True)
         (self.repo / "internal" / "proxy" / "p.go").write_text("package proxy\n", encoding="utf-8")
+        (self.repo / "scripts").mkdir(parents=True)
+        (self.repo / "scripts" / "run_script_tests.py").write_text("#!/usr/bin/env python3\n", encoding="utf-8")
         self._git("add", ".")
         self._git("commit", "-m", "base")
         self.base = self._git("rev-parse", "HEAD").strip()
@@ -1421,7 +1423,7 @@ class PreflightPlanTest(unittest.TestCase):
 
     def test_changed_script_tests_set_scripts_pythonpath(self) -> None:
         scripts_dir = self.repo / "scripts"
-        scripts_dir.mkdir()
+        scripts_dir.mkdir(exist_ok=True)
         (scripts_dir / "helper_mod.py").write_text("VALUE = 42\n", encoding="utf-8")
         (scripts_dir / "test_sibling.py").write_text(
             "import unittest\nimport helper_mod\n"
@@ -1454,6 +1456,196 @@ class PreflightPlanTest(unittest.TestCase):
         )
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("docs check: make docs-check", result.stdout)
+
+    def test_shell_scripts_and_requirements_trigger_script_unit_tests(self) -> None:
+        for path in ("scripts/ci_race_shard.sh", "scripts/test_example.sh", ".github/requirements-scripts-test.txt"):
+            with self.subTest(path=path):
+                steps, _ = ci_preflight.build_plan(self.repo, self.base, [path])
+                labels = {label for label, _, _ in steps}
+                self.assertIn("script unit tests", labels)
+                cmd = next(c for label, c, _ in steps if label == "script unit tests")
+                self.assertEqual(cmd, [sys.executable, "scripts/run_script_tests.py"])
+
+    def test_policy_only_keeps_policy_and_script_tests_but_skips_go_suites(self) -> None:
+        paths = ["internal/small/a_test.go", ".github/workflows/ci.yaml", "go.mod"]
+        steps, notes = ci_preflight.build_plan(self.repo, self.base, paths, policy_only=True)
+        labels = {label for label, _, _ in steps}
+        self.assertIn("script unit tests", labels)
+        self.assertIn("test stability policy", labels)
+        self.assertIn("test deadline scaling policy", labels)
+        self.assertIn("source header check", labels)
+        for heavy in ("go vet (OSS)", "golangci-lint (OSS)", "go test -race (OSS)"):
+            self.assertNotIn(heavy, labels)
+        self.assertEqual(notes, [])
+
+    def test_policy_only_cli_flag_skips_go_suites(self) -> None:
+        (self.repo / "internal" / "small" / "a_test.go").write_text(
+            "package small\nimport \"testing\"\nfunc TestEdited(t *testing.T) {}\n",
+            encoding="utf-8",
+        )
+        (self.repo / ".github" / "workflows").mkdir(parents=True, exist_ok=True)
+        (self.repo / ".github" / "workflows" / "ci.yaml").write_text("name: CI\n", encoding="utf-8")
+        result = subprocess.run(
+            [sys.executable, str(ROOT / "scripts" / "ci_preflight.py"), "--repo", str(self.repo), "--base", self.base, "--policy-only", "--dry-run"],
+            capture_output=True,
+            text=True,
+            env=self._clean_env(),
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("script unit tests:", result.stdout)
+        self.assertIn(f"{ci_preflight.SKIP_RACE_SCRIPT_TESTS_ENV}=1", result.stdout)
+        self.assertIn("test stability policy:", result.stdout)
+        self.assertNotIn("go vet", result.stdout)
+        self.assertNotIn("golangci-lint", result.stdout)
+
+    def test_policy_only_and_skip_race_exclude_indirect_script_race_tests(self) -> None:
+        default_steps, _ = ci_preflight.build_plan(self.repo, self.base, [".github/workflows/ci.yaml"])
+        default_env = next(env for label, _, env in default_steps if label == "script unit tests")
+        self.assertNotIn(ci_preflight.SKIP_RACE_SCRIPT_TESTS_ENV, default_env)
+
+        for kwargs in ({"policy_only": True}, {"skip_race": True}):
+            with self.subTest(**kwargs):
+                steps, _ = ci_preflight.build_plan(self.repo, self.base, [".github/workflows/ci.yaml"], **kwargs)
+                step_env = next(env for label, _, env in steps if label == "script unit tests")
+                self.assertEqual(step_env.get(ci_preflight.SKIP_RACE_SCRIPT_TESTS_ENV), "1")
+
+        # Also applies to targeted changed script tests when the snapshot honors the env var.
+        (self.repo / "scripts" / "test_ci_changed_tests.py").write_text(
+            f"import unittest\n# honors {ci_preflight.SKIP_RACE_SCRIPT_TESTS_ENV}\n",
+            encoding="utf-8",
+        )
+        targeted, _ = ci_preflight.build_plan(self.repo, self.base, ["scripts/test_ci_changed_tests.py"], policy_only=True)
+        targeted_env = next(env for label, _, env in targeted if label == "changed script unit tests")
+        self.assertEqual(targeted_env.get(ci_preflight.SKIP_RACE_SCRIPT_TESTS_ENV), "1")
+
+        # Older snapshots whose test_ci_changed_tests.py predates PIPELOCK_SKIP_SCRIPT_RACE_TESTS
+        # skip the unguarded indirect race test modules under --policy-only / --skip-race,
+        # respect run_script_tests.py's package boundaries (excluding non-package subtrees
+        # such as scripts/e2e/browser_repro), and leave the default path unchanged.
+        (self.repo / "scripts" / "test_ci_changed_tests.py").write_text("import unittest\n", encoding="utf-8")
+        (self.repo / "scripts" / "test_safe_script.py").write_text(
+            "import unittest\nclass T(unittest.TestCase):\n    def test_ok(self): self.assertTrue(True)\n",
+            encoding="utf-8",
+        )
+        (self.repo / "scripts" / "weird_test_suite.py").write_text(
+            "import unittest\nclass W(unittest.TestCase):\n    def test_w(self): self.assertTrue(True)\n",
+            encoding="utf-8",
+        )
+        (self.repo / "scripts" / "helper_test_data.py").write_text(
+            "DATA = 1\n",
+            encoding="utf-8",
+        )
+        non_pkg = self.repo / "scripts" / "e2e" / "browser_repro"
+        non_pkg.mkdir(parents=True, exist_ok=True)
+        (non_pkg / "managed.py").write_text("VALUE = 1\n", encoding="utf-8")
+        (non_pkg / "test_artifacts.py").write_text(
+            "import unittest\nimport managed\nclass B(unittest.TestCase):\n    def test_b(self): self.assertEqual(managed.VALUE, 1)\n",
+            encoding="utf-8",
+        )
+        pkg_dir = self.repo / "scripts" / "pkg"
+        pkg_dir.mkdir(parents=True, exist_ok=True)
+        (pkg_dir / "__init__.py").write_text("", encoding="utf-8")
+        (pkg_dir / "test_pkg.py").write_text(
+            "import unittest\nclass P(unittest.TestCase):\n    def test_p(self): self.assertTrue(True)\n",
+            encoding="utf-8",
+        )
+        old_policy_steps, old_policy_notes = ci_preflight.build_plan(
+            self.repo, self.base, [".github/workflows/ci.yaml"], policy_only=True,
+        )
+        old_cmd, old_env = next((cmd, env) for label, cmd, env in old_policy_steps if label == "script unit tests")
+        self.assertIn("scripts/test_safe_script.py", old_cmd)
+        self.assertIn("scripts/weird_test_suite.py", old_cmd)
+        self.assertIn("scripts/pkg/test_pkg.py", old_cmd)
+        self.assertNotIn("scripts/helper_test_data.py", old_cmd)
+        self.assertNotIn("scripts/e2e/browser_repro/test_artifacts.py", old_cmd)
+        self.assertNotIn("scripts/test_ci_changed_tests.py", old_cmd)
+        self.assertTrue(any("scripts/test_ci_changed_tests.py" in n for n in old_policy_notes), old_policy_notes)
+        old_run = subprocess.run(old_cmd, cwd=self.repo, capture_output=True, text=True, env=self._clean_env(**old_env))
+        self.assertEqual(old_run.returncode, 0, old_run.stdout + old_run.stderr)
+        old_default_steps, _ = ci_preflight.build_plan(self.repo, self.base, [".github/workflows/ci.yaml"])
+        old_default_cmd = next(cmd for label, cmd, _ in old_default_steps if label == "script unit tests")
+        self.assertEqual(old_default_cmd, [sys.executable, "scripts/run_script_tests.py"])
+
+        # End-to-end proof: with CGO_ENABLED=0 and the exclusion env set, both
+        # real-race script test modules pass cleanly without invoking go test -race.
+        scripts_path = str(ROOT / "scripts")
+        env = self._clean_env(
+            CGO_ENABLED="0",
+            PYTHONPATH=os.pathsep.join(filter(None, [scripts_path, os.environ.get("PYTHONPATH", "")])),
+            **{ci_preflight.SKIP_RACE_SCRIPT_TESTS_ENV: "1"},
+        )
+        for mod in ("scripts/test_ci_changed_tests.py", "scripts/test_ci_flake_hunter.py"):
+            with self.subTest(module=mod):
+                proc = subprocess.run(
+                    [sys.executable, "-m", "unittest", mod],
+                    cwd=ROOT,
+                    capture_output=True,
+                    text=True,
+                    env=env,
+                )
+                self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+
+    def test_pre_push_supports_snapshots_predating_run_script_tests(self) -> None:
+        # Simulate a non-HEAD branch forked before scripts/run_script_tests.py existed,
+        # where only a shell script under scripts/ changed.
+        self._git("rm", "scripts/run_script_tests.py")
+        (self.repo / "scripts").mkdir(exist_ok=True)
+        (self.repo / "Makefile").write_text("source-header-check:\n\t@true\n", encoding="utf-8")
+        (self.repo / "scripts" / "ci-retry.sh").write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        (self.repo / "scripts" / "test_legacy_script.py").write_text(
+            "import unittest\nclass LegacyTest(unittest.TestCase):\n    def test_ok(self): self.assertTrue(True)\n",
+            encoding="utf-8",
+        )
+        self._git("add", "Makefile", "scripts/ci-retry.sh", "scripts/test_legacy_script.py")
+        self._git("commit", "-m", "legacy base without run_script_tests.py")
+        legacy_base = self._git("rev-parse", "HEAD").strip()
+
+        # Passing legacy feature branch: edit only scripts/ci-retry.sh.
+        self._git("checkout", "-b", "legacy-ok", legacy_base)
+        (self.repo / "scripts" / "ci-retry.sh").write_text("#!/bin/sh\n# updated\nexit 0\n", encoding="utf-8")
+        self._git("commit", "-am", "edit shell script on legacy branch")
+        legacy_ok_sha = self._git("rev-parse", "HEAD").strip()
+
+        # Failing legacy feature branch: unit test fails and must still fail closed.
+        self._git("checkout", "-b", "legacy-fail", legacy_base)
+        (self.repo / "scripts" / "ci-retry.sh").write_text("#!/bin/sh\n# broken\nexit 0\n", encoding="utf-8")
+        (self.repo / "scripts" / "test_legacy_script.py").write_text(
+            "import unittest\nclass LegacyTest(unittest.TestCase):\n    def test_ok(self): self.fail('boom')\n",
+            encoding="utf-8",
+        )
+        self._git("commit", "-am", "break legacy script test")
+        legacy_fail_sha = self._git("rev-parse", "HEAD").strip()
+
+        # Snapshot with neither run_script_tests.py nor any *test*.py files.
+        self._git("checkout", "-b", "legacy-no-tests", legacy_base)
+        self._git("rm", "scripts/test_legacy_script.py")
+        (self.repo / "scripts" / "ci-retry.sh").write_text("#!/bin/sh\n# no py tests\nexit 0\n", encoding="utf-8")
+        self._git("commit", "-am", "no python script tests")
+        legacy_notests_sha = self._git("rev-parse", "HEAD").strip()
+
+        # Switch back to a different branch so each push exercises a non-HEAD snapshot.
+        self._git("checkout", "main")
+
+        def run_real_pre_push(ref: str, sha: str) -> subprocess.CompletedProcess:
+            return subprocess.run(
+                [sys.executable, str(ROOT / "scripts" / "ci_preflight.py"), "--repo", str(self.repo), "--base", legacy_base, "--pre-push"],
+                input=f"{ref} {sha} {ref} {'0' * 40}\n",
+                capture_output=True,
+                text=True,
+                env=self._clean_env(),
+            )
+
+        ok_proc = run_real_pre_push("refs/heads/legacy-ok", legacy_ok_sha)
+        self.assertEqual(ok_proc.returncode, 0, ok_proc.stdout + ok_proc.stderr)
+        self.assertIn("-m unittest scripts/test_legacy_script.py", ok_proc.stdout)
+
+        fail_proc = run_real_pre_push("refs/heads/legacy-fail", legacy_fail_sha)
+        self.assertNotEqual(fail_proc.returncode, 0, fail_proc.stdout + fail_proc.stderr)
+        self.assertIn("script unit tests", fail_proc.stdout + fail_proc.stderr)
+
+        notests_proc = run_real_pre_push("refs/heads/legacy-no-tests", legacy_notests_sha)
+        self.assertEqual(notests_proc.returncode, 0, notests_proc.stdout + notests_proc.stderr)
+        self.assertNotIn("script unit tests", notests_proc.stdout)
 
 
 if __name__ == "__main__":
