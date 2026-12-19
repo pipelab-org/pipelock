@@ -26,6 +26,31 @@ func assembledHexViews(text string, budget *assembledBudget) (views [2]string) {
 	}
 	previous := byte(0)
 	symbols := 0
+	// Fast path when text is below one cancel stride and the remaining decode
+	// allowance comfortably fits all possible emitted bytes across both phases.
+	if len(text) < responseBodyContextCheckBytes && budget.used+len(text) <= maxDecodeTotalBytes {
+		hexValues := &reassemblyCodecs[0].values
+		for i := range len(text) {
+			v := hexValues[text[i]]
+			if v < 0 {
+				continue
+			}
+			nibble := byte(v & 15)
+			if symbols > 0 {
+				phase := (symbols - 1) & 1
+				data[phase] = append(data[phase], previous<<4|nibble)
+			}
+			previous = nibble
+			symbols++
+		}
+		if symbols > 1 && !budget.chargeHexPhases(charges, len(data[0]), len(data[1])) {
+			return views
+		}
+		for phase := range views {
+			views[phase] = string(data[phase])
+		}
+		return views
+	}
 	nextCancel := responseBodyContextCheckBytes
 	for i := range len(text) {
 		if i >= nextCancel {

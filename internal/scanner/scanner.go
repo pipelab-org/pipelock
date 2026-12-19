@@ -3639,15 +3639,26 @@ func appendBase64Decodes(out []decodedResult, s string, minPrefix int, probe *kn
 func (p *preparedTokens) appendBase64(out []decodedResult, s string, minPrefix int, probe *knownPrefixProbe) []decodedResult {
 	// Raw variants stop at the first byte outside both RFC 4648 alphabets;
 	// separator-stripped variants already have a bounded carrier length.
-	// Use a 3 KiB stack buffer covering every <= 4096-byte carrier with zero heap alloc.
-	var smallBase64Buffer [3072]byte
+	// Keep the short-input frame small (256 B) and use a 3 KiB stack helper for
+	// medium carriers up to 4096 bytes so short strings avoid zeroing 3 KiB.
 	decodedSize := base64DecodeScratchLen(s)
-	base64Buffer := smallBase64Buffer[:]
-	if decodedSize > len(base64Buffer) {
-		base64Buffer = make([]byte, decodedSize)
-	} else {
-		base64Buffer = base64Buffer[:decodedSize]
+	if decodedSize <= 256 {
+		var tinyBuf [256]byte
+		return p.appendBase64WithBuf(out, s, minPrefix, probe, tinyBuf[:decodedSize])
 	}
+	if decodedSize <= 3072 {
+		return p.appendBase64Medium(out, s, minPrefix, probe, decodedSize)
+	}
+	return p.appendBase64WithBuf(out, s, minPrefix, probe, make([]byte, decodedSize))
+}
+
+//go:noinline
+func (p *preparedTokens) appendBase64Medium(out []decodedResult, s string, minPrefix int, probe *knownPrefixProbe, decodedSize int) []decodedResult {
+	var smallBase64Buffer [3072]byte
+	return p.appendBase64WithBuf(out, s, minPrefix, probe, smallBase64Buffer[:decodedSize])
+}
+
+func (p *preparedTokens) appendBase64WithBuf(out []decodedResult, s string, minPrefix int, probe *knownPrefixProbe, base64Buffer []byte) []decodedResult {
 	standard := decodeBase64PaddingVariantsProbed(s, base64.StdEncoding, base64.RawStdEncoding, base64Buffer, minPrefix, probe)
 	urlSafe := standard
 	sharedBase64Alphabet := !strings.ContainsAny(s, "+/-_")
@@ -3993,8 +4004,22 @@ func appendBase32AlphabetDecodes(out []decodedResult, value string, minPrefix in
 		// Keep prefix recovery in that same input coordinate space.
 		value = strings.ReplaceAll(strings.ReplaceAll(value, "\r", ""), "\n", "")
 	}
+	if len(value) <= 256 {
+		var tinyDst [168]byte
+		var tinySrc [256]byte
+		return appendBase32AlphabetDecodesWithBuf(out, value, minPrefix, alphabets, probe, tinyDst[:], tinySrc[:])
+	}
+	return appendBase32AlphabetDecodesLarge(out, value, minPrefix, alphabets, probe)
+}
+
+//go:noinline
+func appendBase32AlphabetDecodesLarge(out []decodedResult, value string, minPrefix int, alphabets []base32Alphabet, probe *knownPrefixProbe) []decodedResult {
 	var smallDst [2600]byte
 	var smallSrc [4096]byte
+	return appendBase32AlphabetDecodesWithBuf(out, value, minPrefix, alphabets, probe, smallDst[:], smallSrc[:])
+}
+
+func appendBase32AlphabetDecodesWithBuf(out []decodedResult, value string, minPrefix int, alphabets []base32Alphabet, probe *knownPrefixProbe, smallDst, smallSrc []byte) []decodedResult {
 	var dstBuf []byte
 	var srcBuf []byte
 	for _, alphabet := range alphabets {
@@ -7990,11 +8015,12 @@ func queryValueDecodedTargetsWithDecodes(decoded string, decodes *decodingMemo) 
 		}
 	}
 	addDecoded(decoded)
-	for _, segment := range textDLPSegments(decoded) {
+	walkTextDLPSegments(decoded, func(segment string, _ int) bool {
 		if segment != decoded {
 			addDecoded(segment)
 		}
-	}
+		return true
+	})
 	// A malformed escape delimits independently encoded query runs. Keep
 	// the intact view too; this does not filter arbitrary encoding junk.
 	start := 0
@@ -8276,9 +8302,13 @@ func urlDLPTargets(parsed *url.URL, decodes *decodingMemo) []dlpTarget {
 	// Noise-strip each value to catch dot-separated keys (e.g. "s.k.-.a.n.t.-..." → "sk-ant-...").
 	// Try hex/base64/base32 decoding to catch encoded secrets
 	// (e.g. ?key=736b2d616e742d... is hex-encoded sk-ant-...).
+	var dnsQueryValues []string
 	for _, pair := range rawQuerySecurityPairs(parsed.RawQuery) {
 		key := pair.key
 		decodedKey := IterativeDecode(key)
+		if pair.hasValue && decodedKey == dnsQueryParam {
+			dnsQueryValues = append(dnsQueryValues, pair.value)
+		}
 		onceKey := normalize.QueryUnescapePartial(key)
 		targets = append(targets, dlpTarget{onceKey, dlpViewLabel("url_query_key"), ""})
 		targets = append(targets, queryValueDecodedTargetsWithDecodes(onceKey, decodes)...)
@@ -8356,10 +8386,14 @@ func urlDLPTargets(parsed *url.URL, decodes *decodingMemo) []dlpTarget {
 	// Also noise-strip the concatenation to defeat inserted garbage params
 	// (e.g., "?part1=sk-ant-&mid=%20&part2=AAAA" → "sk-ant-AAAA...").
 	targets = appendQueryConcatTargets(targets, parsed.Path, parsed.RawQuery, decodes)
-	for _, text := range dnsQueryDLPTexts(parsed.RawQuery) {
-		targets = append(targets, dlpTarget{text, dlpViewLabel("doh"), ""})
-		for _, d := range decodes.decode(text, true) {
-			targets = append(targets, dlpTarget{d.text, dlpViewLabel(d.encoding), ""})
+	for _, dnsVal := range dnsQueryValues {
+		if msg, ok := parseDNSQueryValue(dnsVal); ok {
+			for _, text := range msg.dlpTexts() {
+				targets = append(targets, dlpTarget{text, dlpViewLabel("doh"), ""})
+				for _, d := range decodes.decode(text, true) {
+					targets = append(targets, dlpTarget{d.text, dlpViewLabel(d.encoding), ""})
+				}
+			}
 		}
 	}
 

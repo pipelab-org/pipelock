@@ -176,3 +176,35 @@ func (b *assembledBudget) charge(c *assembledCharges, codec, phase, offset int) 
 	}
 	return true
 }
+
+// chargeHexPhases charges offsets [0, count0) on hex phase 0 and [0, count1) on
+// hex phase 1. Callers ensure b.used+count0+count1 <= maxDecodeTotalBytes; when
+// both lanes are empty on a registered source, it records both intervals directly
+// and otherwise falls back to exact interleaved per-byte charging.
+func (b *assembledBudget) chargeHexPhases(c *assembledCharges, count0, count1 int) bool {
+	if c != nil {
+		if canonical := c.canonical[0]; canonical != nil {
+			c = canonical
+		}
+		lane0 := &c.lanes[0][0]
+		lane1 := &c.lanes[0][1]
+		if len(*lane0) == 0 && len(*lane1) == 0 && b.used+count0+count1 <= maxDecodeTotalBytes {
+			if count0 > 0 {
+				*lane0 = append(*lane0, assembledInterval{0, count0})
+				b.used += count0
+			}
+			if count1 > 0 {
+				*lane1 = append(*lane1, assembledInterval{0, count1})
+				b.used += count1
+			}
+			return true
+		}
+	}
+	total := count0 + count1
+	for k := range total {
+		if !b.charge(c, 0, k&1, k/2) {
+			return false
+		}
+	}
+	return true
+}

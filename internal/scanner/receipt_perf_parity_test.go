@@ -5,8 +5,11 @@ package scanner
 
 import (
 	"context"
+	"encoding/base32"
 	"encoding/base64"
 	"encoding/hex"
+	"net/url"
+	"reflect"
 	"regexp"
 	"strings"
 	"testing"
@@ -217,4 +220,110 @@ func TestHasMinimumCharacterCodeFieldsUTF8Parity(t *testing.T) {
 			t.Fatalf("hasMinimumCharacterCodeFields(%q) = %v, want %v (fields=%d)", s, got, want >= minDecimalCodeRun, want)
 		}
 	}
+}
+
+func TestRawQuerySecurityPairsAndDoHParity(t *testing.T) {
+	queries := []string{
+		"",
+		"a=1",
+		"&a=1&&b=2;",
+		";;k1=v1;k2;k3=a=b&",
+		"k=%E2%9C%93&dns=abc",
+	}
+	for _, q := range queries {
+		var want []rawQuerySecurityPair
+		for _, pair := range strings.FieldsFunc(q, func(r rune) bool { return r == '&' || r == ';' }) {
+			k, v, ok := strings.Cut(pair, "=")
+			want = append(want, rawQuerySecurityPair{key: k, value: v, hasValue: ok})
+		}
+		got := rawQuerySecurityPairs(q)
+		if !reflect.DeepEqual(got, want) {
+			t.Fatalf("rawQuerySecurityPairs(%q) = %+v, want %+v", q, got, want)
+		}
+	}
+
+	// Build a minimal valid DNS query message for "secret.vendor.example".
+	dnsMsg := []byte{
+		0x12, 0x34, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+		6, 's', 'e', 'c', 'r', 'e', 't',
+		6, 'v', 'e', 'n', 'd', 'o', 'r',
+		7, 'e', 'x', 'a', 'm', 'p', 'l', 'e',
+		0, 0x00, 0x01, 0x00, 0x01,
+	}
+	dnsParam := base64.RawURLEncoding.EncodeToString(dnsMsg)
+	u, err := url.Parse("https://dns.vendor.example/dns-query?foo=1&%64%6e%73=" + dnsParam + "&bar=2")
+	if err != nil {
+		t.Fatal(err)
+	}
+	targets := urlDLPTargets(u, nil)
+	foundDoH := false
+	for _, tgt := range targets {
+		if tgt.viewLabel == dlpViewLabel("doh") && strings.Contains(tgt.text, "secret.vendor.example") {
+			foundDoH = true
+			break
+		}
+	}
+	if !foundDoH {
+		t.Fatalf("urlDLPTargets missed DoH query target: %+v", targets)
+	}
+}
+
+func TestBase64AndBase32BufferTiersParity(t *testing.T) {
+	for _, size := range []int{24, 240, 600, 4200} {
+		raw := strings.Repeat("AbCd0123", size/8+1)[:size]
+		b64 := base64.StdEncoding.EncodeToString([]byte(raw))
+		gotB64 := appendBase64Decodes(nil, b64, 0, nil)
+		foundB64 := false
+		for _, d := range gotB64 {
+			if d.text == raw {
+				foundB64 = true
+				break
+			}
+		}
+		if !foundB64 {
+			t.Fatalf("base64 tier size=%d missed decoded payload", size)
+		}
+
+		b32 := base32.StdEncoding.EncodeToString([]byte(raw))
+		gotB32 := appendBase32Views(nil, b32, nil)
+		foundB32 := false
+		for _, d := range gotB32 {
+			if d.text == raw {
+				foundB32 = true
+				break
+			}
+		}
+		if !foundB32 {
+			t.Fatalf("base32 tier size=%d missed decoded payload", size)
+		}
+	}
+}
+
+func TestAssembledHexViewsBulkChargeParity(t *testing.T) {
+	text := "prefix-" + hex.EncodeToString([]byte("0123456789abcdef")) + "-suffix"
+
+	t.Run("fresh-vs-precharged-and-near-budget", func(t *testing.T) {
+		freshBudget := &assembledBudget{}
+		gotViews := assembledHexViews(text, freshBudget)
+
+		// Compare against a budget with a pre-existing interval on phase 0 (forces fallback loop).
+		preBudget := &assembledBudget{}
+		preCharges := preBudget.chargesFor(text)
+		preBudget.charge(preCharges, 0, 0, 0)
+		preViews := assembledHexViews(text, preBudget)
+
+		if gotViews != preViews {
+			t.Fatalf("views mismatch: bulk=%q precharged=%q", gotViews, preViews)
+		}
+		if freshBudget.used != preBudget.used || freshBudget.incomplete || preBudget.incomplete {
+			t.Fatalf("budget mismatch: bulk=(used=%d inc=%v) pre=(used=%d inc=%v)", freshBudget.used, freshBudget.incomplete, preBudget.used, preBudget.incomplete)
+		}
+
+		// Near maxDecodeTotalBytes: must still set incomplete and stop at the exact bound.
+		nearBudget := &assembledBudget{used: maxDecodeTotalBytes - 3}
+		nearViews := assembledHexViews(text, nearBudget)
+		if !nearBudget.incomplete || nearBudget.used != maxDecodeTotalBytes || nearViews != [2]string{} {
+			t.Fatalf("near-budget mismatch: used=%d inc=%v views=%q", nearBudget.used, nearBudget.incomplete, nearViews)
+		}
+	})
 }
