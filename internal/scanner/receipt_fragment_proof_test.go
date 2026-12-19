@@ -8,6 +8,8 @@ import (
 	"encoding/base32"
 	"encoding/base64"
 	"encoding/hex"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -121,17 +123,44 @@ func TestProveReceiptFragmentsClean_BenignWorkloads(t *testing.T) {
 	}
 }
 
-func TestProveReceiptFragmentsClean_WithEnvSecrets(t *testing.T) {
-	secret := "z9Xq8Lm2Kv7N" + "p4Wr1Ty6Bj3H" + "f5Dc0Gs"
-	t.Setenv("PIPELOCK_TEST_SECRET_TOKEN", secret)
+func newScannerWithIsolatedFileSecret(t *testing.T, secret string) *Scanner {
+	t.Helper()
+	secretsPath := filepath.Join(t.TempDir(), "secrets.txt")
+	if err := os.WriteFile(secretsPath, []byte(secret+"\n"), 0o600); err != nil {
+		t.Fatalf("WriteFile secrets: %v", err)
+	}
 	cfg := config.Defaults()
+	cfg.DLP.ScanEnv = false
+	cfg.DLP.SecretsFile = secretsPath
 	sc, err := New(cfg)
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
 	t.Cleanup(sc.Close)
-	if len(sc.envSecrets) == 0 {
-		t.Fatalf("expected non-empty envSecrets")
+	if len(sc.fileSecrets) != 1 || sc.fileSecrets[0] != secret {
+		t.Fatalf("expected exactly one isolated file secret, got %d", len(sc.fileSecrets))
+	}
+	return sc
+}
+
+func TestProveReceiptFragmentsClean_WithEnvSecrets(t *testing.T) {
+	secret := "z9Xq8Lm2Kv7N" + "p4Wr1Ty6Bj3H" + "f5Dc0Gs"
+	for _, env := range os.Environ() {
+		name, val, ok := strings.Cut(env, "=")
+		if ok && !isNonSecretEnvName(name) && len(val) >= 16 {
+			t.Setenv(name, "")
+		}
+	}
+	t.Setenv("PIPELOCK_TEST_SECRET_TOKEN", secret)
+	cfg := config.Defaults()
+	cfg.DLP.ScanEnv = true
+	sc, err := New(cfg)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	t.Cleanup(sc.Close)
+	if len(sc.envSecrets) != 1 || sc.envSecrets[0] != secret {
+		t.Fatalf("expected exactly one isolated envSecret, got %d", len(sc.envSecrets))
 	}
 
 	benign := ReceiptFragmentProofInput{
@@ -473,14 +502,11 @@ func TestProveReceiptFragmentsClean_WIFValidatorProvenanceAndSecretPlanCap(t *te
 
 	t.Run("secret plan byte ceiling falls back cleanly without dense allocation", func(t *testing.T) {
 		secret := "z9Xq8Lm2Kv7N" + "p4Wr1Ty6Bj3Hf5Dc0Gs"
-		t.Setenv("PIPELOCK_CAP_TEST_SECRET", secret)
-		cfg := config.Defaults()
-		cfg.DLP.ScanEnv = true
-		sc, err := New(cfg)
-		if err != nil {
-			t.Fatalf("New: %v", err)
+		sc := newScannerWithIsolatedFileSecret(t, secret)
+		okPlan := sc.compileReceiptSecretPhase0Plan(1 << 20)
+		if okPlan == nil || okPlan.unsupported {
+			t.Fatal("precondition failed: expected same secret fixture to compile under sufficient byte ceiling")
 		}
-		t.Cleanup(sc.Close)
 		sp := sc.compileReceiptSecretPhase0Plan(4096)
 		if sp == nil || !sp.unsupported {
 			t.Fatal("expected secret plan exceeding byte ceiling to mark unsupported=true")
@@ -492,14 +518,7 @@ func TestProveReceiptFragmentsClean_WIFValidatorProvenanceAndSecretPlanCap(t *te
 
 	t.Run("decoded control-char envSecret isolated from phase-0 matcher", func(t *testing.T) {
 		secret := "z9Xq8Lm2\x01Kv7N" + "p4Wr1Ty6Bj3Hf5Dc0Gs"
-		t.Setenv("PIPELOCK_UNIT_CTRL_SECRET", secret)
-		cfg := config.Defaults()
-		cfg.DLP.ScanEnv = true
-		sc, err := New(cfg)
-		if err != nil {
-			t.Fatalf("New: %v", err)
-		}
-		t.Cleanup(sc.Close)
+		sc := newScannerWithIsolatedFileSecret(t, secret)
 		// 1-byte prefix shifts Base64 phase so Stage 2 secretPlan does NOT match it;
 		// only the repaired raw-byte decoded-view matcher in Stage 4 catches it.
 		enc := base64.StdEncoding.EncodeToString([]byte("x" + secret))
@@ -687,14 +706,7 @@ func TestProveReceiptFragmentsClean_WIFValidatorProvenanceAndSecretPlanCap(t *te
 
 	t.Run("raw mixed-alphabet base64 prefix recovery isolated from phase-0 secretPlan", func(t *testing.T) {
 		rawSecret := "m9Kq4Vn7Rp2Xw8Tz" + "3Lb6Yd1Jf5Hc0Gs9"
-		t.Setenv("PIPELOCK_UNIT_MIXED_B64_SECRET", rawSecret)
-		cfg := config.Defaults()
-		cfg.DLP.ScanEnv = true
-		sc, err := New(cfg)
-		if err != nil {
-			t.Fatalf("New: %v", err)
-		}
-		t.Cleanup(sc.Close)
+		sc := newScannerWithIsolatedFileSecret(t, rawSecret)
 		// 4-byte prefix (\xfb\xef\xff\x01) shifts the 3-byte Base64 alignment by 1
 		// so phase-0 secretPlan does NOT match rawSecret directly, while still
 		// containing both '/' and '-' (and no '+').
