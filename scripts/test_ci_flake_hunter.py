@@ -306,7 +306,7 @@ class WorkflowContractTest(unittest.TestCase):
                 self.assertIn('if [ "$test_status" -ne 0 ]; then', run)
                 self.assertIn("ci_flake_report.py", run)
                 # The classifier runs before the original status is returned.
-                self.assertLess(run.index("ci_flake_report.py"), run.index('exit "$test_status"'))
+                self.assertLess(run.index("ci_flake_report.py"), run.index('finish "$test_status"'))
                 self.assertIn('timeout --kill-after=10s 900 python3 scripts/ci_flake_report.py', run)
                 attempt = int(re.search(r"--attempt-timeout-seconds (\d+)", run).group(1))
                 classify = int(re.search(r"\btimeout --kill-after=\S+ (\d+) python3 scripts/ci_flake_report.py", run).group(1))
