@@ -387,7 +387,9 @@ func TestProveReceiptFragmentsClean_MustDeclineSplitFindings(t *testing.T) {
 		{
 			name: "leading-dot decimal charcode run across seam",
 			in: ReceiptFragmentProofInput{
-				Parts:   []string{".65e2 .66e2 .67e2 .68e2", " .69e2 .70e2 .71e2 .72e2"},
+				// 8 single-digit leading-dot fields with mixed separators (< 14 digits,
+				// non-uniform glue) so ONLY the leading-'.' field-start predicate catches it.
+				Parts:   []string{".0, .0 .0, .0", " .0, .0 .0, .0"},
 				MaxSize: 2,
 			},
 		},
@@ -485,7 +487,7 @@ func TestProveReceiptFragmentsClean_WIFValidatorProvenanceAndSecretPlanCap(t *te
 		}
 	})
 
-	t.Run("decoded control-char envSecret declined", func(t *testing.T) {
+	t.Run("decoded control-char envSecret isolated from phase-0 matcher", func(t *testing.T) {
 		secret := "z9Xq8Lm2\x01Kv7N" + "p4Wr1Ty6Bj3Hf5Dc0Gs"
 		t.Setenv("PIPELOCK_UNIT_CTRL_SECRET", secret)
 		cfg := config.Defaults()
@@ -495,13 +497,94 @@ func TestProveReceiptFragmentsClean_WIFValidatorProvenanceAndSecretPlanCap(t *te
 			t.Fatalf("New: %v", err)
 		}
 		t.Cleanup(sc.Close)
-		enc := base64.StdEncoding.EncodeToString([]byte(secret))
+		// 1-byte prefix shifts Base64 phase so Stage 2 secretPlan does NOT match it;
+		// only the repaired raw-byte decoded-view matcher in Stage 4 catches it.
+		enc := base64.StdEncoding.EncodeToString([]byte("x" + secret))
 		in := ReceiptFragmentProofInput{
 			Parts:   []string{"x=" + enc[:16], enc[16:]},
 			MaxSize: 2,
 		}
+		plan := sc.getReceiptFragmentPlan()
+		g, ok := buildReceiptProofGraph(in)
+		if !ok {
+			t.Fatal("expected graph to build")
+		}
+		if plan.secretPlan != nil && !plan.secretPlan.proveGraphClean(&g) {
+			t.Fatal("precondition failed: phase-0 secretPlan must not already decline phase-shifted fixture")
+		}
 		if sc.ProveReceiptFragmentsClean(t.Context(), in) {
 			t.Fatal("prover must decline decoded envSecret containing control character")
+		}
+	})
+
+	t.Run("reconstructed URL queryConcat textual encoding trigger declined (B1)", func(t *testing.T) {
+		cfg := config.Defaults()
+		cfg.DLP.ScanEnv = false
+		sc, err := New(cfg)
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		t.Cleanup(sc.Close)
+		// Original graph has no '=XX' ('=fo', '=4&', '=1z' each have a non-hex byte),
+		// but queryConcat removes '&b=' and creates 'foo=41z' quoted-printable!
+		in := ReceiptFragmentProofInput{
+			Parts: []string{
+				"https://api.vendor.example/p?a=foo=4",
+				"&b=1z",
+			},
+			MaxSize: 2,
+		}
+		plan := sc.getReceiptFragmentPlan()
+		g, ok := buildReceiptProofGraph(in)
+		if !ok || !proveTextEncodingsAbsent(&g) {
+			t.Fatal("precondition failed: original graph must pass Stage 0 text-encoding check")
+		}
+		roots, ok := sc.proveURLViews(&g)
+		if !ok {
+			t.Fatal("precondition failed: URL views must pass Stage 3")
+		}
+		if _, ok := sc.proveURLTargetCardDecodes(t.Context(), plan, &g, roots); ok {
+			t.Fatal("proveURLTargetCardDecodes must decline reconstructed queryConcat with newly formed '=41'")
+		}
+	})
+
+	t.Run("empty ordinary decode still runs terminal reassembly finalization (B2)", func(t *testing.T) {
+		cfg := config.Defaults()
+		cfg.DLP.ScanEnv = false
+		sc, err := New(cfg)
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		t.Cleanup(sc.Close)
+		// Hex-encoded Luhn card separated by '!' fails ordinary decode (0 child views)
+		// while registering the root for card-only terminal reassembly.
+		hx := hex.EncodeToString([]byte("4242" + "4242" + "4242" + "4242"))
+		obfuscated := hx[:8] + "!" + hx[8:16] + "!" + hx[16:24] + "!" + hx[24:]
+		if _, ok := sc.verifyConcreteURLCardCandidateClean(t.Context(), obfuscated); ok {
+			t.Fatal("verifyConcreteURLCardCandidateClean must decline obfuscated hex card even when ordinary decode returns 0 views")
+		}
+	})
+
+	t.Run("URL query value terminated at sinkNode preserves topological hex check (B3)", func(t *testing.T) {
+		cfg := config.Defaults()
+		cfg.DLP.ScanEnv = false
+		sc, err := New(cfg)
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		t.Cleanup(sc.Close)
+		// Two chunks build a 32-hex-digit query value terminated by '&ok=1'
+		// (adding an edge from intermediate node >= 2 back to sinkNode).
+		hx := hex.EncodeToString([]byte("4242" + "4242" + "4242" + "4242"))
+		in := ReceiptFragmentProofInput{
+			Parts: []string{
+				"https://api.vendor.example/p?v=" + hx[:16],
+				hx[16:] + "&ok=1",
+			},
+			MaxSize: 2,
+		}
+		if sc.ProveReceiptFragmentsClean(t.Context(), in) {
+			t.Fatal("prover must decline multi-chunk hex card query value terminated by '&'")
 		}
 	})
 }

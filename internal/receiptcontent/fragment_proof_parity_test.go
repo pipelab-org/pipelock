@@ -63,7 +63,6 @@ func assertReportParity(t *testing.T, label string, gotReport Report, gotErr err
 		} else if !errors.Is(gotErr, wantErr) || gotErr.Error() != wantErr.Error() {
 			t.Fatalf("%s: error mismatch: got=%v want=%v", label, gotErr, wantErr)
 		}
-		return
 	}
 	if !reflect.DeepEqual(gotReport.Findings, wantReport.Findings) {
 		t.Fatalf("%s: Findings mismatch:\n  got:  %+v\n  want: %+v", label, gotReport.Findings, wantReport.Findings)
@@ -112,6 +111,10 @@ func TestFragmentCleanProver_DifferentialParity(t *testing.T) {
 		"absorb", "abstract", "absurd", "abuse", "access", "accident",
 	}
 	b64Token := base64.StdEncoding.EncodeToString([]byte(ghToken))
+	slashB64Token := base64.StdEncoding.EncodeToString([]byte("\xff" + ghToken))
+	if !strings.Contains(slashB64Token, "/") {
+		t.Fatalf("precondition failed: slashB64Token %q must contain '/'", slashB64Token)
+	}
 	b32Token := base32.StdEncoding.EncodeToString([]byte(ghToken))
 	hexToken := hex.EncodeToString([]byte(ghToken))
 	b64Card := base64.RawStdEncoding.EncodeToString([]byte(validCard))
@@ -319,9 +322,9 @@ func TestFragmentCleanProver_DifferentialParity(t *testing.T) {
 		{
 			name: "whitespace-compacted slash-containing base64 run across atoms",
 			parts: []string{
-				"p:" + b64Token[:8] + " ",
-				b64Token[8:20] + " ",
-				b64Token[20:],
+				"p:" + slashB64Token[:10] + " ",
+				slashB64Token[10:24] + " ",
+				slashB64Token[24:],
 			},
 			bridges: defaultBridges,
 		},
@@ -330,6 +333,32 @@ func TestFragmentCleanProver_DifferentialParity(t *testing.T) {
 			parts: []string{
 				"0x67p0 0x68p0 0x70p0 0x5fp0",
 				" 0x61p0 0x62p0 0x63p0 0x64p0",
+			},
+			bridges: defaultBridges,
+		},
+		{
+			name: "reconstructed URL queryConcat quoted-printable encoded card",
+			parts: []string{
+				"https://api.vendor.example/p?a=" + validCard[:12] + "=",
+				"&b=" + hex.EncodeToString([]byte(validCard[12:13])) + validCard[13:],
+			},
+			bridges: defaultBridges,
+		},
+		{
+			name: "multi-chunk URL query value hex card terminated by ampersand",
+			parts: []string{
+				"https://api.vendor.example/p?v=" + hexCard[:16],
+				hexCard[16:] + "&ok=1",
+			},
+			bridges: defaultBridges,
+		},
+		{
+			name: "URL query value with obfuscated terminal-reassembly card (empty ordinary decode)",
+			parts: []string{
+				"https://api.vendor.example/p?v=" + strings.Join([]string{
+					hexCard[:8], hexCard[8:16],
+				}, "!"),
+				"!" + hexCard[16:24] + "!" + hexCard[24:] + "&ok=1",
 			},
 			bridges: defaultBridges,
 		},
@@ -441,7 +470,13 @@ func TestFragmentCleanProver_EnvSecretKeywordsCanaryBudgetAndCancel(t *testing.T
 		sc, cached, _ := newParityScannerAndCache(t, func(cfg *config.Config) {
 			cfg.DLP.ScanEnv = true
 		})
-		enc := base64.StdEncoding.EncodeToString([]byte(ctrlSecret))
+		// Prefix with 1 byte so the 3-byte Base64 phase shifts and does NOT match
+		// phase-0 base64(ctrlSecret) directly, isolating the decoded-view check.
+		enc := base64.StdEncoding.EncodeToString([]byte("x" + ctrlSecret))
+		directEnc := base64.RawStdEncoding.EncodeToString([]byte(ctrlSecret))
+		if strings.Contains(enc, directEnc[:16]) {
+			t.Fatalf("precondition failed: phase-shifted encoding overlaps direct base64")
+		}
 		proj := buildTestProjection(t, []string{"x=" + enc[:16], enc[16:]}, []string{"allow"})
 		wantR, wantE := Scan(t.Context(), sc.ScanTextForReceiptDLP, proj)
 		gotR, gotE := cached.Scan(t.Context(), proj)
@@ -473,25 +508,26 @@ func TestFragmentCleanProver_EnvSecretKeywordsCanaryBudgetAndCancel(t *testing.T
 	})
 
 	t.Run("raw mixed-alphabet base64 prefix recovery with active envSecret preserves parity", func(t *testing.T) {
-		// Choose a secret whose standard base64 contains '/' and whose URL-safe
-		// encoding uses '-' or '_' so mixing both families exercises appendMixedBase64.
-		rawSecret := "a?b?c?d?e?f?g?h?" + "i?j?k?l?m?n?o?p?"
+		// Prefix bytes \xfb\xef\xff encode to "+///" in standard Base64; replacing
+		// '+' with '-' yields a mixed-alphabet string containing both '/' and '-'
+		// (and no '+', which Stage 0 excludes) so appendMixedBase64 is exercised.
+		rawSecret := "m9Kq4Vn7Rp2Xw8Tz" + "3Lb6Yd1Jf5Hc0Gs9"
 		t.Setenv("PIPELOCK_MIXED_B64_SECRET", rawSecret)
 		sc, cached, _ := newParityScannerAndCache(t, func(cfg *config.Config) {
 			cfg.DLP.ScanEnv = true
 		})
-		stdEnc := base64.RawStdEncoding.EncodeToString([]byte(rawSecret))
-		// Mix '/' (std) and '-' (url) in one prefix followed by non-base64 text.
-		mixed := strings.Replace(stdEnc, "+", "-", 1)
-		if !strings.Contains(mixed, "/") || !strings.ContainsAny(mixed, "-_") {
-			// Ensure both '/' and '-' appear in the encoded form.
-			mixed = base64.RawStdEncoding.EncodeToString([]byte("\xff\xfe\xfd" + rawSecret))
-			mixed = strings.Replace(mixed, "+", "-", 1)
+		stdEnc := base64.RawStdEncoding.EncodeToString([]byte("\xfb\xef\xff" + rawSecret))
+		mixed := strings.ReplaceAll(stdEnc, "+", "-")
+		if !strings.Contains(mixed, "/") || !strings.ContainsAny(mixed, "-_") || strings.Contains(mixed, "+") {
+			t.Fatalf("precondition failed: mixed %q must contain '/' and '-'/'_' without '+'", mixed)
 		}
-		proj := buildTestProjection(t, []string{mixed[:12], mixed[12:] + " tail"}, []string{"allow"})
+		proj := buildTestProjection(t, []string{mixed[:14], mixed[14:] + " tail"}, []string{"allow"})
 		wantR, wantE := Scan(t.Context(), sc.ScanTextForReceiptDLP, proj)
 		gotR, gotE := cached.Scan(t.Context(), proj)
 		assertReportParity(t, "mixed b64 envSecret", gotR, gotE, wantR, wantE)
+		if gotR.Clean() {
+			t.Fatal("expected raw mixed-alphabet base64 envSecret prefix to be detected")
+		}
 	})
 
 	t.Run("canceled context fails closed with ErrTextDLPIncomplete", func(t *testing.T) {

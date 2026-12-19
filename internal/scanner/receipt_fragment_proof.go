@@ -1014,19 +1014,35 @@ func (s *Scanner) ProveReceiptFragmentsClean(ctx context.Context, in ReceiptFrag
 // (b) Quoted-printable triggers ('=' followed by 2 hex digits) never occur,
 // (c) Character-code / uniform-byte-glue runs never reach 8 consecutive tokens.
 func proveTextEncodingsAbsent(g *receiptProofGraph) bool {
+	sg := graphAsSmall(g)
+	return proveSmallGraphTextEncodingsAbsent(&sg)
+}
+
+// proveSmallGraphTextEncodingsAbsent verifies that no path in a topologically
+// ordered printable-ASCII graph sg (excluding % \ # @ + { } [ ] " ' < > ;) can
+// trigger HTML entity unescaping, quoted-printable decoding, uniform-byte-glue
+// decoding, or character-code decoding.
+func proveSmallGraphTextEncodingsAbsent(sg *receiptSmallGraph) bool {
+	hasAmp := false
+	for _, ch := range sg.chunks {
+		if strings.IndexByte(ch, '&') >= 0 {
+			hasAmp = true
+			break
+		}
+	}
 	// (a) HTML entities: if any chunk contains '&', verify every '&...' entity
-	// window across g (including across edges) is unchanged by
+	// window across sg (including across edges) is unchanged by
 	// decodeHTMLEntitiesChecked. An HTML5 entity body only consists of
 	// [A-Za-z0-9#]; as soon as a terminator byte (';' or any non-body byte) or
 	// the 48-byte bound is reached, we check that complete window once and
 	// discard it without propagating across further edges.
-	if g.hasAmp {
+	if hasAmp {
 		isBody := func(b byte) bool {
 			return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '#'
 		}
-		var nodeTails [receiptProofMaxNodes][]string
-		var nodeSeen [receiptProofMaxNodes]map[string]struct{}
-		pushTail := func(u uint8, tail string) bool {
+		nodeTails := make([][]string, sg.nodeCount)
+		nodeSeen := make([]map[string]struct{}, sg.nodeCount)
+		pushTail := func(u uint16, tail string) bool {
 			if dec, ok := decodeHTMLEntitiesChecked(tail); !ok || dec != tail {
 				return false
 			}
@@ -1046,7 +1062,7 @@ func proveTextEncodingsAbsent(g *receiptProofGraph) bool {
 			nodeTails[u] = append(nodeTails[u], tail)
 			return true
 		}
-		advanceTail := func(dst uint8, prefix, ch string) bool {
+		advanceTail := func(dst uint16, prefix, ch string) bool {
 			need := 48 - len(prefix)
 			if need <= 0 {
 				return true
@@ -1072,9 +1088,9 @@ func proveTextEncodingsAbsent(g *receiptProofGraph) bool {
 			}
 			return pushTail(dst, ext)
 		}
-		for u := range g.nodeCount {
-			for _, e := range g.edges[u] {
-				ch := g.chunks[e.chunk]
+		for u := range sg.nodeCount {
+			for _, e := range sg.edges[u] {
+				ch := sg.chunks[e.chunk]
 				for _, prev := range nodeTails[u] {
 					if !advanceTail(e.to, prev, ch) {
 						return false
@@ -1097,15 +1113,15 @@ func proveTextEncodingsAbsent(g *receiptProofGraph) bool {
 
 	// (b) Quoted-printable: '=' followed by 2 hex digits (printable ASCII has no \r/\n).
 	// 3-state machine: 0=ground, 1=saw '=', 2=saw '=' + 1 hex digit.
-	var qpReach [receiptProofMaxNodes]uint8
+	qpReach := make([]uint8, sg.nodeCount)
 	qpReach[0] = 1 << 0
-	for u := range g.nodeCount {
+	for u := range sg.nodeCount {
 		mask := qpReach[u]
 		if mask == 0 {
 			continue
 		}
-		for _, e := range g.edges[u] {
-			ch := g.chunks[e.chunk]
+		for _, e := range sg.edges[u] {
+			ch := sg.chunks[e.chunk]
 			for st := uint8(0); st < 3; st++ {
 				if mask&(1<<st) == 0 {
 					continue
@@ -1152,12 +1168,12 @@ func proveTextEncodingsAbsent(g *receiptProofGraph) bool {
 		pendingGlue byte   // single glue byte just seen after a valid number
 		run         uint8  // consecutive valid numbers in current uniform-glue chain
 	}
-	var gReached [receiptProofMaxNodes][]glueKey
-	var gSeen [receiptProofMaxNodes]map[glueKey]struct{}
+	gReached := make([][]glueKey, sg.nodeCount)
+	gSeen := make([]map[glueKey]struct{}, sg.nodeCount)
 	gReached[0] = []glueKey{{}}
-	for u := range g.nodeCount {
-		for _, e := range g.edges[u] {
-			ch := g.chunks[e.chunk]
+	for u := range sg.nodeCount {
+		for _, e := range sg.edges[u] {
+			ch := sg.chunks[e.chunk]
 			for _, st := range gReached[u] {
 				cur := st
 				for i := range len(ch) {
@@ -1251,11 +1267,11 @@ func proveTextEncodingsAbsent(g *receiptProofGraph) bool {
 		st.fieldBad = false
 		return true
 	}
-	var cReached [receiptProofMaxNodes][]ccFieldKey
-	var cSeen [receiptProofMaxNodes]map[ccFieldKey]struct{}
+	cReached := make([][]ccFieldKey, sg.nodeCount)
+	cSeen := make([]map[ccFieldKey]struct{}, sg.nodeCount)
 	cReached[0] = []ccFieldKey{{}}
-	for u := range g.nodeCount {
-		if g.final[u] {
+	for u := range sg.nodeCount {
+		if sg.final[u] {
 			for _, st := range cReached[u] {
 				cp := st
 				if !flushCC(&cp) {
@@ -1263,8 +1279,8 @@ func proveTextEncodingsAbsent(g *receiptProofGraph) bool {
 				}
 			}
 		}
-		for _, e := range g.edges[u] {
-			ch := g.chunks[e.chunk]
+		for _, e := range sg.edges[u] {
+			ch := sg.chunks[e.chunk]
 			for _, st := range cReached[u] {
 				cur := st
 				for i := range len(ch) {
@@ -3347,10 +3363,11 @@ func (s *Scanner) verifyDecodedViewSliceClean(ctx context.Context, plan *receipt
 			}
 		}
 	}
-	if len(allViews) > 0 {
-		if res := finishAssembled(TextDLPResult{Clean: true}, memo); !res.Clean || res.Incomplete || len(res.Matches) > 0 || len(res.InformationalMatches) > 0 {
-			return 0, 0, 0, false
-		}
+	// Always run terminal finalization even when ordinary decode returned 0
+	// views: decodingMemo registers the root input for deferred terminal
+	// reassembly before checking whether ordinary decoding emitted children.
+	if res := finishAssembled(TextDLPResult{Clean: true}, memo); !res.Clean || res.Incomplete || len(res.Matches) > 0 || len(res.InformationalMatches) > 0 {
+		return 0, 0, 0, false
 	}
 	return totalBytes, len(allViews), memo.assembledAllowance.used, true
 }
@@ -3840,6 +3857,81 @@ func (s *Scanner) proveURLTargetCardDecodes(ctx context.Context, plan *receiptFr
 		assembledTotal += asm
 	}
 
+	// Topologically order each URL target graph (moving sinkNode and any
+	// cross-branch joins into strict ascending order u < e.to) and verify
+	// textual-decoder absence on the reconstructed target strings before
+	// running card-only terminal reassembly and whole-target binary decodes.
+	finalizeSG := func(b *sgBuilder) bool {
+		if !b.hasEdges {
+			return true
+		}
+		n := b.g.nodeCount
+		indeg := make([]int, n)
+		for u := range n {
+			for _, e := range b.g.edges[u] {
+				indeg[e.to]++
+			}
+		}
+		if indeg[0] != 0 {
+			return false
+		}
+		order := make([]int, 0, n)
+		order = append(order, 0)
+		for u := 1; u < n; u++ {
+			if indeg[u] == 0 {
+				order = append(order, u)
+			}
+		}
+		for head := 0; head < len(order); head++ {
+			u := order[head]
+			for _, e := range b.g.edges[u] {
+				indeg[e.to]--
+				if indeg[e.to] == 0 {
+					order = append(order, int(e.to))
+				}
+			}
+		}
+		if len(order) != n {
+			return false // cycle -> fail closed
+		}
+		remap := make([]uint16, n)
+		for newIdx, oldIdx := range order {
+			remap[oldIdx] = uint16(newIdx & 0xffff)
+		}
+		if remap[0] != 0 {
+			return false
+		}
+		newFinal := make([]bool, n)
+		newEdges := make([][]receiptSmallEdge, n)
+		for oldU := range n {
+			nu := remap[oldU]
+			newFinal[nu] = b.g.final[oldU]
+			if len(b.g.edges[oldU]) == 0 {
+				continue
+			}
+			edges := make([]receiptSmallEdge, len(b.g.edges[oldU]))
+			for i, e := range b.g.edges[oldU] {
+				nv := remap[e.to]
+				if nu >= nv {
+					return false
+				}
+				edges[i] = receiptSmallEdge{to: nv, chunk: e.chunk}
+			}
+			newEdges[nu] = edges
+		}
+		b.g.final = newFinal
+		b.g.edges = newEdges
+		return true
+	}
+	for _, b := range []*sgBuilder{valB, concatB, pqB} {
+		if !finalizeSG(b) {
+			return 0, false
+		}
+		if b.hasEdges && !proveSmallGraphTextEncodingsAbsent(&b.g) {
+			return 0, false
+		}
+	}
+
 	// Verify card-only terminal reassembly on concatB and pqB (which delete
 	// '&key=' or path separators so they are not contiguous substrings of raw text).
 	if concatB.hasEdges {
@@ -4154,7 +4246,8 @@ func (s *Scanner) verifyCardDecodedViewFast(ctx context.Context, plan *receiptFr
 		}
 	}
 	str := string(dec)
-	if !hasEscapeTrigger && b64Syms < 19 && digits < 8 &&
+	hasCardRaw := plan.cardHasRaw[0] || plan.cardHasRaw[1] || plan.cardHasRaw[2] || plan.cardHasRaw[3] || plan.cardHasRaw[4]
+	if !hasCardRaw && !hasEscapeTrigger && b64Syms < 19 && digits < 8 &&
 		(!hasAmp || func() bool { dec, ok := decodeHTMLEntitiesChecked(str); return ok && dec == str }()) &&
 		!mayHaveMinASCIIDigitsAfterForDLP(str, carddlp.MinDigits) &&
 		!normalize.ContainsTags(str) &&
@@ -4233,10 +4326,10 @@ func (s *Scanner) verifyConcreteURLCardCandidateClean(ctx context.Context, cand 
 			return 0, false
 		}
 	}
-	if len(views) > 0 {
-		if res := finishAssembled(TextDLPResult{Clean: true}, memo); !res.Clean || res.Incomplete || len(res.Matches) > 0 || len(res.InformationalMatches) > 0 {
-			return 0, false
-		}
+	// Always run terminal finalization even when ordinary decode returned 0
+	// views: memo.decode registers cand itself for deferred terminal inspection.
+	if res := finishAssembled(TextDLPResult{Clean: true}, memo); !res.Clean || res.Incomplete || len(res.Matches) > 0 || len(res.InformationalMatches) > 0 {
+		return 0, false
 	}
 	return memo.assembledAllowance.used, true
 }
