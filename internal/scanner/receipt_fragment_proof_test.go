@@ -723,3 +723,135 @@ func TestProveReceiptFragmentsClean_WIFValidatorProvenanceAndSecretPlanCap(t *te
 		}
 	})
 }
+
+func TestReceiptFragmentProof_UncoveredAndFallbackHardening(t *testing.T) {
+	cfg := config.Defaults()
+	cfg.Internal = nil
+	cfg.DLP.ScanEnv = false
+	sc, err := New(cfg)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	t.Cleanup(sc.Close)
+
+	t.Run("coverage slice length mismatch fails closed", func(t *testing.T) {
+		if sc.ProveReceiptFragmentsClean(t.Context(), ReceiptFragmentProofInput{
+			Parts:        []string{"alpha", "beta"},
+			MaxSize:      2,
+			CoveredParts: []bool{true},
+		}) {
+			t.Fatal("expected CoveredParts length mismatch to fail closed")
+		}
+		if sc.ProveReceiptFragmentsClean(t.Context(), ReceiptFragmentProofInput{
+			Parts:          []string{"alpha", "beta"},
+			MaxSize:        2,
+			Bridges:        []string{"allow", "GET"},
+			BridgeSize:     3,
+			CoveredBridges: []bool{true},
+		}) {
+			t.Fatal("expected CoveredBridges length mismatch to fail closed")
+		}
+	})
+
+	t.Run("duplicate text covered once and uncovered once still catches self-pair secret", func(t *testing.T) {
+		// Build a secret formed by repeating one identical 20-byte chunk twice
+		// using a custom scanner pattern so X+X is a finding while X alone is clean.
+		half := "Z9kQ2mV7xR4pN8wL"
+		patCfg := config.Defaults()
+		patCfg.Internal = nil
+		patCfg.DLP.ScanEnv = false
+		patCfg.DLP.Patterns = append(patCfg.DLP.Patterns, config.DLPPattern{
+			Name:     "Unit Repeat Token",
+			Regex:    half + half,
+			Severity: config.SeverityHigh,
+		})
+		scRep, err := New(patCfg)
+		if err != nil {
+			t.Fatalf("New custom: %v", err)
+		}
+		t.Cleanup(scRep.Close)
+
+		in := ReceiptFragmentProofInput{
+			Parts:        []string{half, half, "benign"},
+			MaxSize:      3,
+			CoveredParts: []bool{true, false, true},
+		}
+		if scRep.ProveReceiptFragmentsClean(t.Context(), in) {
+			t.Fatal("uncovered graph must include self-pair when identical text appears both covered and uncovered")
+		}
+	})
+
+	t.Run("strictly-interior non-card digit run passes while real card fails closed", func(t *testing.T) {
+		bridges := []string{"anonymous", "GET", "forward", "action_receipt", "read", "receipt: allow read forward"}
+		// Contains a 17-digit letter-flanked run (55054006943780152) that is not a valid card.
+		benignParts := []string{"local", "tag-c55054006943780152a15e303a956c0a-m000042"}
+		if !sc.ProveReceiptFragmentsClean(t.Context(), ReceiptFragmentProofInput{
+			Parts: benignParts, MaxSize: 3, Bridges: bridges, BridgeSize: 3,
+		}) {
+			t.Fatal("expected benign strictly-interior non-card 17-digit atom to pass prover")
+		}
+
+		// Real Luhn-valid Visa-prefixed 16-digit sequence strictly flanked by letters must fail closed.
+		realCard := "4532" + "0151" + "1283" + "0366"
+		dirtyInterior := []string{"local", "tag-a" + realCard + "z-m000042"}
+		if sc.ProveReceiptFragmentsClean(t.Context(), ReceiptFragmentProofInput{
+			Parts: dirtyInterior, MaxSize: 3, Bridges: bridges, BridgeSize: 3,
+		}) {
+			t.Fatal("prover must decline strictly-interior real Luhn card digits")
+		}
+
+		// Cross-chunk card digits (not strictly interior) must fail closed.
+		splitCard := []string{"prefix" + realCard[:8], realCard[8:] + "suffix"}
+		if sc.ProveReceiptFragmentsClean(t.Context(), ReceiptFragmentProofInput{
+			Parts: splitCard, MaxSize: 2,
+		}) {
+			t.Fatal("prover must decline cross-chunk card digits")
+		}
+	})
+
+	t.Run("kind0 minRawMaskBytes covers partial-mask patterns while declining split encoded credentials", func(t *testing.T) {
+		plan := sc.getReceiptFragmentPlan()
+		for id, pat := range sc.reassemblyPlan.patterns {
+			if pat == nil || pat.re == nil {
+				continue
+			}
+			if pat.name == "Environment Variable Secret" && plan.kind0PatternMin[id] < 9 {
+				t.Fatalf("expected Environment Variable Secret kind0PatternMin >= 9, got %d", plan.kind0PatternMin[id])
+			}
+			if pat.name == "Credential in URL" && plan.kind0PatternMin[id] < 7 {
+				t.Fatalf("expected Credential in URL kind0PatternMin >= 7, got %d", plan.kind0PatternMin[id])
+			}
+		}
+
+		// Must fail closed on real Base32Hex-encoded Credential in URL split across fragments.
+		cred := "token" + "=" + "S3cr3tVal99"
+		enc := base32HexAlphabet[0].raw.EncodeToString([]byte(cred))
+		splitCred := []string{"prefix " + enc[:len(enc)/2], enc[len(enc)/2:] + " suffix"}
+		if sc.ProveReceiptFragmentsClean(t.Context(), ReceiptFragmentProofInput{
+			Parts: splitCred, MaxSize: 2,
+		}) {
+			t.Fatal("prover must decline Base32Hex-encoded Credential in URL split across fragments")
+		}
+	})
+
+	t.Run("zero-alloc ForDLP screen declines C0-split prefix and fullwidth confusable inside decoded view", func(t *testing.T) {
+		// Base64-encode a GitHub token split by a NUL byte (\x00), which
+		// normalize.ForDLP strips so the token reassembles after decoding.
+		ghSplit := "ghp" + "\x00" + "_" + strings.Repeat("A", 36)
+		b64C0 := base64.RawStdEncoding.EncodeToString([]byte(ghSplit))
+		if sc.ProveReceiptFragmentsClean(t.Context(), ReceiptFragmentProofInput{
+			Parts: []string{b64C0[:16], b64C0[16:]}, MaxSize: 2,
+		}) {
+			t.Fatal("prover must decline Base64 view containing C0-split GitHub token")
+		}
+
+		// Base64-encode a fullwidth Unicode confusable GitHub token (triggers needFullNorm).
+		ghFullwidth := "\uff47\uff48\uff50\uff3f" + strings.Repeat("B", 36)
+		b64FW := base64.RawStdEncoding.EncodeToString([]byte(ghFullwidth))
+		if sc.ProveReceiptFragmentsClean(t.Context(), ReceiptFragmentProofInput{
+			Parts: []string{b64FW[:18], b64FW[18:]}, MaxSize: 2,
+		}) {
+			t.Fatal("prover must decline Base64 view containing fullwidth confusable GitHub token")
+		}
+	})
+}

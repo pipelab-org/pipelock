@@ -576,3 +576,118 @@ func TestFragmentCleanProver_ConcurrentRaceSafety(t *testing.T) {
 	}
 	wg.Wait()
 }
+
+func TestFragmentCleanProver_WithReplacementAndMultisetParity(t *testing.T) {
+	t.Run("fallback tuple never grants with-replacement coverage for self-pair secrets", func(t *testing.T) {
+		half := "Z9kQ2mV7xR4pN8wL"
+		sc, cached, _ := newParityScannerAndCache(t, func(cfg *config.Config) {
+			cfg.DLP.Patterns = append(cfg.DLP.Patterns, config.DLPPattern{
+				Name:     "Unit Repeat Token",
+				Regex:    half + half,
+				Severity: config.SeverityHigh,
+			})
+		})
+		// Tuple 1 contains a forbidden trigger ('@') so the prover declines and
+		// records the tuple via the fallback loop (withReplacement=false).
+		// Tuple 1 has only one copy of half, so half+half was never scanned.
+		p1 := buildTestProjection(t, []string{half, "user@vendor.example", "local"}, []string{"allow"})
+		if rep, err := cached.Scan(t.Context(), p1); err != nil || !rep.Clean() {
+			t.Fatalf("tuple 1 should be clean: rep=%+v err=%v", rep, err)
+		}
+		// Tuple 2 repeats half twice with maxSize<=3 (22 parts -> wide maxSize=3).
+		// Because tuple 1 came from fallback (withReplacement=false), the second
+		// copy of half MUST NOT be covered and half+half MUST be caught.
+		parts2 := []string{half, half, "local"}
+		for i := range 19 {
+			parts2 = append(parts2, "item_"+string(rune('a'+i%26))+string(rune('0'+i/10)))
+		}
+		p2 := buildTestProjection(t, parts2, []string{"allow"})
+		wantR, wantE := Scan(t.Context(), sc.ScanTextForReceiptDLP, p2)
+		gotR, gotE := cached.Scan(t.Context(), p2)
+		assertReportParity(t, "fallback non-replacement self-pair", gotR, gotE, wantR, wantE)
+		if gotR.Clean() {
+			t.Fatal("expected repeated half+half secret to be caught after fallback-only tuple")
+		}
+	})
+
+	t.Run("size-4 keeps order-preserving matching while size-3 uses unordered multiset", func(t *testing.T) {
+		p0, p1, p2, p3 := "AA11BB22", "CC33DD44", "EE55FF66", "GG77HH88"
+		sc, cached, _ := newParityScannerAndCache(t, func(cfg *config.Config) {
+			cfg.DLP.Patterns = append(cfg.DLP.Patterns, config.DLPPattern{
+				Name:     "Unit Ordered 4-Part Secret",
+				Regex:    p0 + p1 + p2 + p3,
+				Severity: config.SeverityHigh,
+			})
+		})
+		// First scan has parts in non-matching order [p0, p2, p1, p3] (size 4
+		// only tests forward and reverse, so neither joins p0+p1+p2+p3).
+		// Include '@' so it uses fallback (withReplacement=false, order-sensitive).
+		projClean := buildTestProjection(t, []string{p0, p2, p1, p3, "note@vendor.example"}, nil)
+		if rep, err := cached.Scan(t.Context(), projClean); err != nil || !rep.Clean() {
+			t.Fatalf("expected reordered size-4 tuple clean: rep=%+v err=%v", rep, err)
+		}
+		// Second scan puts the same 4 parts in secret order [p0, p1, p2, p3] (size 4).
+		// Size 4 MUST keep order-preserving LCS and MUST detect the secret.
+		projDirty := buildTestProjection(t, []string{p0, p1, p2, p3, "note@vendor.example"}, nil)
+		wantR, wantE := Scan(t.Context(), sc.ScanTextForReceiptDLP, projDirty)
+		gotR, gotE := cached.Scan(t.Context(), projDirty)
+		assertReportParity(t, "size-4 order sensitivity", gotR, gotE, wantR, wantE)
+		if gotR.Clean() {
+			t.Fatal("size-4 tuple matching must preserve order and catch reordered 4-part secret")
+		}
+	})
+
+	t.Run("per-request intent then outcome achieves zero-call outcome coverage and exact parity", func(t *testing.T) {
+		sc, cached, detCalls := newParityScannerAndCache(t, nil)
+		bridges := []string{"anonymous", "GET", "forward", "action_receipt", "read", "receipt: allow read forward"}
+		makeParts := func(target string, taint []string) []string {
+			parts := []string{"local", target}
+			for _, u := range taint {
+				parts = append(parts, "forward_response", u)
+			}
+			return parts
+		}
+		taint := make([]string, 10)
+		for i := range 10 {
+			taint[i] = "http://r00000" + string(rune('0'+i)) + ".load.example:3300" + string(rune('0'+i))
+		}
+		// Seed tuple with 10-taint window + target r000010 (cold).
+		intent1 := buildTestProjection(t, makeParts("http://r000010.load.example:33010", taint), bridges)
+		want1, wantE1 := Scan(t.Context(), sc.ScanTextForReceiptDLP, intent1)
+		got1, gotE1 := cached.Scan(t.Context(), intent1)
+		assertReportParity(t, "per-request intent1", got1, gotE1, want1, wantE1)
+
+		// Next intent introduces 1 new URL (r000011) and shifts r000010 into taint[0].
+		taint2 := append([]string{"http://r000010.load.example:33010"}, taint[:9]...)
+		intent2 := buildTestProjection(t, makeParts("http://r000011.load.example:33011", taint2), bridges)
+		detCalls.Store(0)
+		got2, gotE2 := cached.Scan(t.Context(), intent2)
+		if gotE2 != nil || !got2.Clean() {
+			t.Fatalf("intent2 failed: rep=%+v err=%v", got2, gotE2)
+		}
+		// Uncovered-only prover proves intent2 clean with zero fragment fallback calls
+		// (only direct atom/structured/values calls).
+		if gotCalls := detCalls.Load(); gotCalls > 30 {
+			t.Fatalf("expected uncovered prover to avoid fragment fallback on intent2, got %d detector calls", gotCalls)
+		}
+
+		// Outcome of request 11 repeats r000011 in both target and taint[0]; with
+		// inductive withReplacement closure from intent2, outcome is 100% covered.
+		taint3 := append([]string{"http://r000011.load.example:33011"}, taint2[:9]...)
+		outcome2 := buildTestProjection(t, makeParts("http://r000011.load.example:33011", taint3), bridges)
+		want3, wantE3 := Scan(t.Context(), sc.ScanTextForReceiptDLP, outcome2)
+		detCalls.Store(0)
+		got3, gotE3 := cached.Scan(t.Context(), outcome2)
+		assertReportParity(t, "per-request outcome2", got3, gotE3, want3, wantE3)
+		if gotCalls := detCalls.Load(); gotCalls > 30 {
+			t.Fatalf("expected outcome2 to hit all-covered fast path, got %d detector calls", gotCalls)
+		}
+
+		// Canceled context on all-covered tuple still fails closed with ErrTextDLPIncomplete.
+		ctx, cancel := context.WithCancel(t.Context())
+		cancel()
+		if _, err := cached.Scan(ctx, outcome2); !errors.Is(err, scanner.ErrTextDLPIncomplete) {
+			t.Fatalf("expected ErrTextDLPIncomplete on canceled all-covered scan, got %v", err)
+		}
+	})
+}

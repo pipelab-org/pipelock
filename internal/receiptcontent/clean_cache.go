@@ -28,8 +28,8 @@ const (
 	DefaultCleanCacheEntries = 1 << 16
 
 	// cleanTupleRingSize bounds how many recent clean fragment-part tuples
-	// are remembered for exact order-preserving subsequence skipping.
-	cleanTupleRingSize = 64
+	// are remembered for exact subsequence/multiset skipping.
+	cleanTupleRingSize = 256
 	// Wider admitted projections still run the full search without tuple reuse.
 	maxCleanTupleParts = 64
 )
@@ -42,8 +42,9 @@ type cleanTuplePart struct {
 }
 
 type cleanTupleEntry struct {
-	maxSize int
-	parts   []cleanTuplePart
+	maxSize         int
+	withReplacement bool
+	parts           []cleanTuplePart
 }
 
 type cleanTupleRing struct {
@@ -140,20 +141,20 @@ func (d *CachedDetector) Scan(ctx context.Context, p *Projection) (Report, error
 	return scanWithCleanCache(ctx, d.Detect, p, d)
 }
 
-// matchCleanSubsequence returns a mask of part indices that map in order to a
-// previously verified clean parts tuple of at least maxSize. Every 2..maxSize
-// combination whose parts are all marked true is guaranteed clean under this
-// immutable scanner generation.
-func (d *CachedDetector) matchCleanSubsequence(parts []string, maxSize int) []bool {
+// matchCleanSubsequence returns a mask of part indices that map to a
+// previously verified clean parts tuple of at least maxSize, plus whether the
+// matched entry proved combinations with replacement (true only when derived
+// inductively from fragment-prover proofs for maxSize <= 3).
+func (d *CachedDetector) matchCleanSubsequence(parts []string, maxSize int) ([]bool, bool) {
 	if len(parts) < 2 || len(parts) > maxCleanTupleParts {
-		return nil
+		return nil, false
 	}
 	return d.tuples.match(d.tupleParts(parts), maxSize)
 }
 
-func (d *CachedDetector) recordCleanTuple(parts []string, maxSize int) {
+func (d *CachedDetector) recordCleanTuple(parts []string, maxSize int, withReplacement bool) {
 	if len(parts) >= 2 && len(parts) <= maxCleanTupleParts {
-		d.tuples.record(d.tupleParts(parts), maxSize)
+		d.tuples.record(d.tupleParts(parts), maxSize, withReplacement)
 	}
 }
 
@@ -165,14 +166,14 @@ func (d *CachedDetector) tupleParts(parts []string) []cleanTuplePart {
 	return keys
 }
 
-func (d *CachedDetector) matchCleanBridgeSubsequence(cands, bridges []fragmentPiece, bridgeSize int) bridgeCoverage {
+func (d *CachedDetector) matchCleanBridgeSubsequence(cands, bridges []fragmentPiece, bridgeSize int) (bridgeCoverage, bool) {
 	if len(cands)+len(bridges) > maxCleanTupleParts {
-		return bridgeCoverage{}
+		return bridgeCoverage{}, false
 	}
 	parts := d.bridgeTupleParts(cands, bridges)
-	covered := d.bridgeTuples.match(parts, bridgeSize)
+	covered, wr := d.bridgeTuples.match(parts, bridgeSize)
 	if covered == nil {
-		return bridgeCoverage{}
+		return bridgeCoverage{}, false
 	}
 	mask := bridgeCoverage{cands: make([]bool, 0, len(cands)), bridges: make([]bool, 0, len(bridges))}
 	for i, part := range parts {
@@ -182,12 +183,12 @@ func (d *CachedDetector) matchCleanBridgeSubsequence(cands, bridges []fragmentPi
 			mask.cands = append(mask.cands, covered[i])
 		}
 	}
-	return mask
+	return mask, wr
 }
 
-func (d *CachedDetector) recordCleanBridgeTuple(cands, bridges []fragmentPiece, bridgeSize int) {
+func (d *CachedDetector) recordCleanBridgeTuple(cands, bridges []fragmentPiece, bridgeSize int, withReplacement bool) {
 	if len(cands)+len(bridges) <= maxCleanTupleParts {
-		d.bridgeTuples.record(d.bridgeTupleParts(cands, bridges), bridgeSize)
+		d.bridgeTuples.record(d.bridgeTupleParts(cands, bridges), bridgeSize, withReplacement)
 	}
 }
 
@@ -209,38 +210,118 @@ func (d *CachedDetector) bridgeTupleParts(cands, bridges []fragmentPiece) []clea
 	return parts
 }
 
-func (r *cleanTupleRing) match(parts []cleanTuplePart, maxSize int) []bool {
+func (r *cleanTupleRing) match(parts []cleanTuplePart, maxSize int) ([]bool, bool) {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 	var bestMask []bool
+	bestWR := false
 	bestLen := 1 // need at least two matched parts to skip any pair
+	// Sizes 2 and 3 test every permutation (2! and 3!) of both plain and
+	// single-bridge combinations, so relative projection order does not change
+	// the tested strings and unordered multiset matching is exact. When an entry
+	// also proved combinations with replacement (fragment-prover closure), any
+	// multiplicity of its member parts is covered. Size 4 tests only forward and
+	// reverse projection orders, so it requires an order-preserving subsequence.
+	unordered := maxSize <= 3
 	for i := range r.entries {
 		// New projections usually change only the most recent tuple's target.
 		entry := r.entries[(r.next+len(r.entries)-1-i)%len(r.entries)]
-		if entry.maxSize < maxSize || len(entry.parts) <= bestLen {
+		if entry.maxSize < maxSize {
 			continue
 		}
-		mask, matched := lcsDigestMask(parts, entry.parts)
-		if matched > bestLen {
+		if (!unordered || !entry.withReplacement) && len(entry.parts) <= bestLen {
+			continue
+		}
+		var mask []bool
+		var matched int
+		wr := false
+		if unordered {
+			if entry.withReplacement {
+				mask, matched = setDigestMask(parts, entry.parts)
+				wr = true
+			} else {
+				mask, matched = multisetDigestMask(parts, entry.parts)
+			}
+		} else {
+			mask, matched = lcsDigestMask(parts, entry.parts)
+		}
+		if matched > bestLen || (matched == bestLen && wr && !bestWR) {
 			bestLen = matched
 			bestMask = mask
-			if bestLen >= len(parts)-1 {
+			bestWR = wr
+			if bestLen >= len(parts) && (bestWR || !unordered) {
 				break
 			}
 		}
 	}
-	return bestMask
+	return bestMask, bestWR
 }
 
-func (r *cleanTupleRing) record(parts []cleanTuplePart, maxSize int) {
+// setDigestMask matches each part in a that appears anywhere in b, allowing
+// repeated occurrences in a. Valid only when b was verified with replacement
+// for all permutations (maxSize <= 3).
+func setDigestMask(a, b []cleanTuplePart) ([]bool, int) {
+	n := len(a)
+	if n < 2 || len(b) == 0 {
+		return nil, 0
+	}
+	mask := make([]bool, n)
+	matched := 0
+	for i, ap := range a {
+		for _, bp := range b {
+			if bp == ap {
+				mask[i] = true
+				matched++
+				break
+			}
+		}
+	}
+	if matched < 2 {
+		return nil, matched
+	}
+	return mask, matched
+}
+
+// multisetDigestMask matches each part in a to a distinct equal part in b
+// without requiring order preservation. Every 2- or 3-part subset of marked
+// indices in a has the exact same set of all-permutation concatenations as its
+// matched subset in b.
+func multisetDigestMask(a, b []cleanTuplePart) ([]bool, int) {
+	n, m := len(a), len(b)
+	if n < 2 || m < 2 || m > maxCleanTupleParts {
+		return nil, 0
+	}
+	var used [maxCleanTupleParts]bool
+	mask := make([]bool, n)
+	matched := 0
+	for i, ap := range a {
+		for j := range m {
+			if !used[j] && b[j] == ap {
+				used[j] = true
+				mask[i] = true
+				matched++
+				break
+			}
+		}
+	}
+	if matched < 2 {
+		return nil, matched
+	}
+	return mask, matched
+}
+
+func (r *cleanTupleRing) record(parts []cleanTuplePart, maxSize int, withReplacement bool) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	for _, entry := range r.entries {
+	for i, entry := range r.entries {
 		if entry.maxSize >= maxSize && slices.Equal(entry.parts, parts) {
+			if withReplacement && !entry.withReplacement {
+				r.entries[i].withReplacement = true
+			}
 			return
 		}
 	}
-	entry := cleanTupleEntry{maxSize: maxSize, parts: parts}
+	entry := cleanTupleEntry{maxSize: maxSize, withReplacement: withReplacement, parts: parts}
 	if len(r.entries) < cleanTupleRingSize {
 		r.entries = append(r.entries, entry)
 	} else {

@@ -13,6 +13,7 @@ import (
 	"io"
 	"net/url"
 	"reflect"
+	"regexp"
 	"regexp/syntax"
 	"slices"
 	"strings"
@@ -28,18 +29,24 @@ import (
 
 // ReceiptFragmentProofInput describes the exact bounded fragment search
 // admitted by receiptcontent before enumerating combinations.
+// When CoveredParts or CoveredBridges are provided (matching len(Parts) and
+// len(Bridges) respectively), the prover restricts its graph to combinations
+// containing at least one uncovered piece, preserving exact equivalence with
+// clean-subsequence skipping.
 type ReceiptFragmentProofInput struct {
-	Parts      []string
-	MaxSize    int
-	Bridges    []string
-	BridgeSize int
+	Parts          []string
+	MaxSize        int
+	Bridges        []string
+	BridgeSize     int
+	CoveredParts   []bool
+	CoveredBridges []bool
 }
 
 const (
 	receiptProofMaxUniqueAtoms     = 64
 	receiptProofMaxCombinedBytes   = assembledDeltaMinBytes - 1 // strictly < 4096
 	receiptProofMaxAlwaysDFAStates = 256
-	receiptProofMaxNodes           = 10
+	receiptProofMaxNodes           = 16
 	receiptProofMaxSegments        = 2048
 	receiptProofMaxFrozenInputs    = 4096
 	receiptProofMaxDecodedViews    = 256
@@ -393,7 +400,7 @@ func (s *Scanner) compileReceiptFragmentPlan() *receiptFragmentPlan {
 				ml = bl
 			}
 		}
-		if ok && ml >= 8 {
+		if ok && ml >= 6 {
 			plan.kind0PatternMin[id] = uint16(min(ml, maxReassembledTokenLen))
 		}
 	}
@@ -778,6 +785,12 @@ func buildReceiptProofGraph(in ReceiptFragmentProofInput) (receiptProofGraph, bo
 	if in.MaxSize < 0 || in.MaxSize > 4 || in.BridgeSize < 0 || in.BridgeSize > 4 {
 		return g, false
 	}
+	if len(in.CoveredParts) > 0 && len(in.CoveredParts) != len(in.Parts) {
+		return g, false
+	}
+	if len(in.CoveredBridges) > 0 && len(in.CoveredBridges) != len(in.Bridges) {
+		return g, false
+	}
 	wantPlain := len(in.Parts) >= 2 && in.MaxSize >= 2
 	wantBridge := len(in.Parts) > 0 && len(in.Bridges) > 0 && in.BridgeSize >= 2
 	if !wantPlain && !wantBridge {
@@ -798,9 +811,13 @@ func buildReceiptProofGraph(in ReceiptFragmentProofInput) (receiptProofGraph, bo
 		return id, true
 	}
 
+	hasCov := len(in.CoveredParts) > 0 || len(in.CoveredBridges) > 0
 	pIDs := make([]uint16, 0, len(in.Parts))
+	var covPIDs, uncPIDs []uint16
 	seenP := make(map[uint16]struct{}, len(in.Parts))
-	for _, p := range in.Parts {
+	seenCovP := make(map[uint16]struct{}, len(in.Parts))
+	seenUncP := make(map[uint16]struct{}, len(in.Parts))
+	for i, p := range in.Parts {
 		id, ok := addChunk(p)
 		if !ok {
 			return g, false
@@ -809,11 +826,25 @@ func buildReceiptProofGraph(in ReceiptFragmentProofInput) (receiptProofGraph, bo
 			seenP[id] = struct{}{}
 			pIDs = append(pIDs, id)
 		}
+		if hasCov {
+			if len(in.CoveredParts) > 0 && in.CoveredParts[i] {
+				if _, dup := seenCovP[id]; !dup {
+					seenCovP[id] = struct{}{}
+					covPIDs = append(covPIDs, id)
+				}
+			} else if _, dup := seenUncP[id]; !dup {
+				seenUncP[id] = struct{}{}
+				uncPIDs = append(uncPIDs, id)
+			}
+		}
 	}
 	bIDs := make([]uint16, 0, len(in.Bridges))
+	var covBIDs, uncBIDs []uint16
 	if wantBridge {
 		seenB := make(map[uint16]struct{}, len(in.Bridges))
-		for _, br := range in.Bridges {
+		seenCovB := make(map[uint16]struct{}, len(in.Bridges))
+		seenUncB := make(map[uint16]struct{}, len(in.Bridges))
+		for i, br := range in.Bridges {
 			id, ok := addChunk(br)
 			if !ok {
 				return g, false
@@ -821,6 +852,17 @@ func buildReceiptProofGraph(in ReceiptFragmentProofInput) (receiptProofGraph, bo
 			if _, dup := seenB[id]; !dup {
 				seenB[id] = struct{}{}
 				bIDs = append(bIDs, id)
+			}
+			if hasCov {
+				if len(in.CoveredBridges) > 0 && in.CoveredBridges[i] {
+					if _, dup := seenCovB[id]; !dup {
+						seenCovB[id] = struct{}{}
+						covBIDs = append(covBIDs, id)
+					}
+				} else if _, dup := seenUncB[id]; !dup {
+					seenUncB[id] = struct{}{}
+					uncBIDs = append(uncBIDs, id)
+				}
 			}
 		}
 	}
@@ -855,12 +897,6 @@ func buildReceiptProofGraph(in ReceiptFragmentProofInput) (receiptProofGraph, bo
 		}
 	}
 
-	// Build nodes in topological order:
-	// Node ID mapping:
-	//   (depth 0, bridge 0) -> 0
-	//   for d = 1..maxD:
-	//     (d, 0) if needed
-	//     (d, 1) if needed
 	maxD := 0
 	if wantPlain {
 		maxD = max(maxD, in.MaxSize)
@@ -868,57 +904,186 @@ func buildReceiptProofGraph(in ReceiptFragmentProofInput) (receiptProofGraph, bo
 	if wantBridge {
 		maxD = max(maxD, in.BridgeSize)
 	}
-	var nodeID [5][2]int
-	for d := range 5 {
-		nodeID[d][0] = -1
-		nodeID[d][1] = -1
-	}
-	nodeID[0][0] = 0
-	g.nodeCount = 1
-	allocNode := func(d, br int) uint8 {
-		if nodeID[d][br] < 0 {
-			nodeID[d][br] = g.nodeCount
-			g.nodeCount++
-		}
-		return uint8(nodeID[d][br] & 0xff)
-	}
 
-	for d := 0; d < maxD; d++ {
-		if u := nodeID[d][0]; u >= 0 {
-			// Can take a candidate p if plain needs d+1 <= MaxSize OR bridge needs d+1 <= BridgeSize-1.
-			needP := (wantPlain && d+1 <= in.MaxSize) || (wantBridge && d+1 < in.BridgeSize)
-			if needP {
-				v := allocNode(d+1, 0)
+	if hasCov && (len(covPIDs) > 0 || len(covBIDs) > 0) {
+		if len(uncPIDs) == 0 && len(uncBIDs) == 0 {
+			return receiptProofGraph{}, true
+		}
+		isFinalState := func(d, br, unc int) bool {
+			if unc == 0 {
+				return false
+			}
+			if br == 0 {
+				return wantPlain && d >= 2 && d <= in.MaxSize
+			}
+			return wantBridge && d >= 2 && d <= in.BridgeSize
+		}
+		canTakePart := func(d, br int) bool {
+			if br == 0 {
+				return (wantPlain && d+1 <= in.MaxSize) || (wantBridge && d+1 < in.BridgeSize)
+			}
+			return wantBridge && d+1 <= in.BridgeSize
+		}
+		canTakeBridge := func(d, br int) bool {
+			return br == 0 && wantBridge && d+1 <= in.BridgeSize
+		}
+		var reach [5][2][2]bool
+		for d := maxD; d >= 0; d-- {
+			for br := range 2 {
+				for unc := range 2 {
+					ok := isFinalState(d, br, unc)
+					if d < maxD {
+						if canTakePart(d, br) {
+							if len(covPIDs) > 0 && reach[d+1][br][unc] {
+								ok = true
+							}
+							if len(uncPIDs) > 0 && reach[d+1][br][1] {
+								ok = true
+							}
+						}
+						if canTakeBridge(d, br) {
+							if len(covBIDs) > 0 && reach[d+1][1][unc] {
+								ok = true
+							}
+							if len(uncBIDs) > 0 && reach[d+1][1][1] {
+								ok = true
+							}
+						}
+					}
+					reach[d][br][unc] = ok
+				}
+			}
+		}
+		if !reach[0][0][0] {
+			return receiptProofGraph{}, true
+		}
+		var nodeID [5][2][2]int
+		for d := range 5 {
+			for br := range 2 {
+				nodeID[d][br][0] = -1
+				nodeID[d][br][1] = -1
+			}
+		}
+		nodeID[0][0][0] = 0
+		g.nodeCount = 1
+		sinkID := -1
+		allocNode := func(d, br, unc int) uint8 {
+			if d == maxD {
+				if sinkID < 0 {
+					sinkID = g.nodeCount
+					g.nodeCount++
+				}
+				return uint8(sinkID & 0xff)
+			}
+			if nodeID[d][br][unc] < 0 {
+				nodeID[d][br][unc] = g.nodeCount
+				g.nodeCount++
+			}
+			return uint8(nodeID[d][br][unc] & 0xff)
+		}
+		addEdges := func(u int, v uint8, cids []uint16) {
+			for _, cid := range cids {
+				g.edges[u] = append(g.edges[u], receiptProofEdge{to: v, chunk: cid})
+			}
+		}
+		for d, nextReach := range reach[1:] {
+			if d >= maxD {
+				break
+			}
+			for br := range 2 {
+				for unc := range 2 {
+					u := nodeID[d][br][unc]
+					if u < 0 {
+						continue
+					}
+					if canTakePart(d, br) {
+						if len(covPIDs) > 0 && nextReach[br][unc] {
+							addEdges(u, allocNode(d+1, br, unc), covPIDs)
+						}
+						if len(uncPIDs) > 0 && nextReach[br][1] {
+							addEdges(u, allocNode(d+1, br, 1), uncPIDs)
+						}
+					}
+					if canTakeBridge(d, br) {
+						if len(covBIDs) > 0 && nextReach[1][unc] {
+							addEdges(u, allocNode(d+1, 1, unc), covBIDs)
+						}
+						if len(uncBIDs) > 0 && nextReach[1][1] {
+							addEdges(u, allocNode(d+1, 1, 1), uncBIDs)
+						}
+					}
+				}
+			}
+		}
+		for d := 2; d < maxD; d++ {
+			for br := range 2 {
+				if id := nodeID[d][br][1]; id >= 0 && isFinalState(d, br, 1) {
+					g.final[id] = true
+				}
+			}
+		}
+		if sinkID >= 0 {
+			g.final[sinkID] = true
+		}
+	} else {
+		// Build nodes in topological order:
+		// Node ID mapping:
+		//   (depth 0, bridge 0) -> 0
+		//   for d = 1..maxD:
+		//     (d, 0) if needed
+		//     (d, 1) if needed
+		var nodeID [5][2]int
+		for d := range 5 {
+			nodeID[d][0] = -1
+			nodeID[d][1] = -1
+		}
+		nodeID[0][0] = 0
+		g.nodeCount = 1
+		allocNode := func(d, br int) uint8 {
+			if nodeID[d][br] < 0 {
+				nodeID[d][br] = g.nodeCount
+				g.nodeCount++
+			}
+			return uint8(nodeID[d][br] & 0xff)
+		}
+
+		for d := 0; d < maxD; d++ {
+			if u := nodeID[d][0]; u >= 0 {
+				// Can take a candidate p if plain needs d+1 <= MaxSize OR bridge needs d+1 <= BridgeSize-1.
+				needP := (wantPlain && d+1 <= in.MaxSize) || (wantBridge && d+1 < in.BridgeSize)
+				if needP {
+					v := allocNode(d+1, 0)
+					for _, cid := range pIDs {
+						g.edges[u] = append(g.edges[u], receiptProofEdge{to: v, chunk: cid})
+					}
+				}
+				// Can take a bridge b if wantBridge && d+1 <= BridgeSize.
+				if wantBridge && d+1 <= in.BridgeSize {
+					v := allocNode(d+1, 1)
+					for _, cid := range bIDs {
+						g.edges[u] = append(g.edges[u], receiptProofEdge{to: v, chunk: cid})
+					}
+				}
+			}
+			if u := nodeID[d][1]; u >= 0 && wantBridge && d+1 <= in.BridgeSize {
+				v := allocNode(d+1, 1)
 				for _, cid := range pIDs {
 					g.edges[u] = append(g.edges[u], receiptProofEdge{to: v, chunk: cid})
 				}
 			}
-			// Can take a bridge b if wantBridge && d+1 <= BridgeSize.
-			if wantBridge && d+1 <= in.BridgeSize {
-				v := allocNode(d+1, 1)
-				for _, cid := range bIDs {
-					g.edges[u] = append(g.edges[u], receiptProofEdge{to: v, chunk: cid})
+		}
+		if wantPlain {
+			for d := 2; d <= in.MaxSize; d++ {
+				if id := nodeID[d][0]; id >= 0 {
+					g.final[id] = true
 				}
 			}
 		}
-		if u := nodeID[d][1]; u >= 0 && wantBridge && d+1 <= in.BridgeSize {
-			v := allocNode(d+1, 1)
-			for _, cid := range pIDs {
-				g.edges[u] = append(g.edges[u], receiptProofEdge{to: v, chunk: cid})
-			}
-		}
-	}
-	if wantPlain {
-		for d := 2; d <= in.MaxSize; d++ {
-			if id := nodeID[d][0]; id >= 0 {
-				g.final[id] = true
-			}
-		}
-	}
-	if wantBridge {
-		for d := 2; d <= in.BridgeSize; d++ {
-			if id := nodeID[d][1]; id >= 0 {
-				g.final[id] = true
+		if wantBridge {
+			for d := 2; d <= in.BridgeSize; d++ {
+				if id := nodeID[d][1]; id >= 0 {
+					g.final[id] = true
+				}
 			}
 		}
 	}
@@ -972,7 +1137,7 @@ func (s *Scanner) ProveReceiptFragmentsClean(ctx context.Context, in ReceiptFrag
 	}
 
 	// Stage 1: Plaintext, dotless, and whitespace-compacted regex + card monoid.
-	if !plan.proveRegexAndCardViews(&g) {
+	if !s.proveRegexAndCardViews(plan, &g) {
 		return false
 	}
 
@@ -1315,12 +1480,12 @@ func proveSmallGraphTextEncodingsAbsent(sg *receiptSmallGraph) bool {
 	return true
 }
 
-func (p *receiptFragmentPlan) proveRegexAndCardViews(g *receiptProofGraph) bool {
+func (s *Scanner) proveRegexAndCardViews(p *receiptFragmentPlan, g *receiptProofGraph) bool {
 	// 1. Raw view: prefixAC + alwaysDFAs + BitcoinWIF Base58 run + strict card digit run.
 	if !p.proveRegexOnChunks(g, g.chunks) {
 		return false
 	}
-	if !proveCardDigitRunAbsent(g, g.chunks) {
+	if !s.proveCardDigitRunAbsent(g, g.chunks) {
 		return false
 	}
 	// 2. Dotless subdomain view (if any chunk contains '.').
@@ -1687,10 +1852,9 @@ func minPrintableASCIIBytes(expr string) (int, bool) {
 	return walk(re.Simplify())
 }
 
-// minRawMaskBytes returns a provable lower bound on the contiguous byte count
-// of any match of expr against raw unnormalized bytes, and whether every
-// matched rune's UTF-8 bytes lie strictly inside plan.kind0ByteMask
-// (0x20..0x7E, \t\n\f\r, U+017F, U+212A).
+// minRawMaskBytes returns a provable lower bound on the longest contiguous run
+// of bytes in plan.kind0ByteMask (0x20..0x7E, \t\n\f\r, U+017F, U+212A) that
+// every match of expr against raw unnormalized bytes must contain.
 func minRawMaskBytes(expr string) (int, bool) {
 	re, err := syntax.Parse(expr, syntax.Perl)
 	if err != nil {
@@ -1699,6 +1863,9 @@ func minRawMaskBytes(expr string) (int, bool) {
 	runeAllowed := func(c rune) bool {
 		return (c >= 0x20 && c <= 0x7e) || c == '\t' || c == '\n' || c == '\f' || c == '\r' || c == 0x017f || c == 0x212a
 	}
+	// walk returns (minRun, allInMask):
+	//   minRun:    minimum contiguous kind0ByteMask byte run inside every match of r
+	//   allInMask: true iff every byte matched by r is guaranteed in kind0ByteMask
 	var walk func(r *syntax.Regexp) (int, bool)
 	walk = func(r *syntax.Regexp) (int, bool) {
 		switch r.Op {
@@ -1708,14 +1875,20 @@ func minRawMaskBytes(expr string) (int, bool) {
 			syntax.OpBeginText, syntax.OpEndText, syntax.OpWordBoundary, syntax.OpNoWordBoundary:
 			return 0, true
 		case syntax.OpLiteral:
-			bytes := 0
+			best, cur := 0, 0
+			all := true
 			for _, c := range r.Rune {
-				if !runeAllowed(c) {
-					return 0, false
+				if runeAllowed(c) {
+					cur += utf8.RuneLen(c)
+					if cur > best {
+						best = cur
+					}
+				} else {
+					all = false
+					cur = 0
 				}
-				bytes += utf8.RuneLen(c)
 			}
-			return bytes, true
+			return best, all
 		case syntax.OpCharClass:
 			if len(r.Rune) == 0 {
 				return 0, false
@@ -1751,8 +1924,8 @@ func minRawMaskBytes(expr string) (int, bool) {
 			if len(r.Sub) != 1 {
 				return 0, false
 			}
-			_, ok := walk(r.Sub[0])
-			return 0, ok
+			_, all := walk(r.Sub[0])
+			return 0, all
 		case syntax.OpPlus:
 			if len(r.Sub) != 1 {
 				return 0, false
@@ -1762,41 +1935,58 @@ func minRawMaskBytes(expr string) (int, bool) {
 			if len(r.Sub) != 1 {
 				return 0, false
 			}
-			m, ok := walk(r.Sub[0])
-			if !ok {
-				return 0, false
+			m, all := walk(r.Sub[0])
+			if r.Min == 0 {
+				return 0, all
 			}
-			return r.Min * m, true
+			if all {
+				return r.Min * m, true
+			}
+			return m, false
 		case syntax.OpConcat:
-			total := 0
+			best, cur := 0, 0
+			all := true
 			for _, sub := range r.Sub {
-				m, ok := walk(sub)
-				if !ok {
-					return 0, false
+				m, subAll := walk(sub)
+				if m > best {
+					best = m
 				}
-				total += m
+				if subAll {
+					cur += m
+					if cur > best {
+						best = cur
+					}
+				} else {
+					all = false
+					cur = 0
+				}
 			}
-			return total, true
+			return best, all
 		case syntax.OpAlternate:
 			if len(r.Sub) == 0 {
 				return 0, false
 			}
 			best := -1
+			all := true
 			for _, sub := range r.Sub {
-				m, ok := walk(sub)
-				if !ok {
-					return 0, false
-				}
+				m, subAll := walk(sub)
 				if best < 0 || m < best {
 					best = m
 				}
+				if !subAll {
+					all = false
+				}
 			}
-			return best, true
+			if best < 0 {
+				return 0, false
+			}
+			return best, all
 		default:
 			return 0, false
 		}
 	}
-	return walk(re.Simplify())
+	minRun, _ := walk(re.Simplify())
+	return minRun, minRun > 0
 }
 
 // proveIBANAbsent proves that no \w-bounded token across g can match the
@@ -1908,52 +2098,104 @@ func proveIBANAbsent(g *receiptProofGraph, chunks []string) bool {
 // proveCardDigitRunAbsent uses the conservative printable-ASCII card digit-run
 // monoid (every punctuation byte bridges, ASCII letters reset to 0). If no path
 // can reach carddlp.MinDigits (14), neither strict receipt card policy, generic
-// card regexes, nor ScalarIntegerCardRuns can match.
-func proveCardDigitRunAbsent(g *receiptProofGraph, chunks []string) bool {
+// card regexes, nor ScalarIntegerCardRuns can match. A digit run that is
+// strictly interior to one chunk (flanked on both sides by ASCII letters) cannot
+// merge with adjacent chunks, so it is verified directly without identifier-barrier
+// suppression.
+func (s *Scanner) proveCardDigitRunAbsent(g *receiptProofGraph, chunks []string) bool {
 	type cardSum struct {
-		prefix, suffix, peak int
-		hasLetter            bool
+		prefix, suffix int
+		hasLetter      bool
 	}
 	sums := make([]cardSum, len(chunks))
 	for i, ch := range chunks {
-		var s cardSum
+		var cs cardSum
 		run := 0
+		segStart := 0
 		for j := range len(ch) {
 			b := ch[j]
 			switch {
 			case b >= '0' && b <= '9':
 				run++
-				if !s.hasLetter {
-					s.prefix = run
-				}
-				if run > s.peak {
-					s.peak = run
+				if !cs.hasLetter {
+					cs.prefix = run
 				}
 			case (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z'):
-				s.hasLetter = true
+				if cs.hasLetter && run >= carddlp.MinDigits {
+					if !s.interiorCardSpanClean(ch[segStart:j]) {
+						return false
+					}
+				}
+				cs.hasLetter = true
+				segStart = j + 1
 				run = 0
 			}
 		}
-		s.suffix = run
-		if s.peak >= carddlp.MinDigits {
+		cs.suffix = run
+		if cs.prefix >= carddlp.MinDigits || cs.suffix >= carddlp.MinDigits {
 			return false
 		}
-		sums[i] = s
+		sums[i] = cs
 	}
 	var maxSuf [receiptProofMaxNodes]int
 	for u := range g.nodeCount {
 		in := maxSuf[u]
 		for _, e := range g.edges[u] {
-			s := sums[e.chunk]
-			if in+s.prefix >= carddlp.MinDigits {
+			cs := sums[e.chunk]
+			if in+cs.prefix >= carddlp.MinDigits {
 				return false
 			}
-			out := s.suffix
-			if !s.hasLetter {
-				out = in + s.suffix
+			out := cs.suffix
+			if !cs.hasLetter {
+				out = in + cs.suffix
 			}
 			if out > maxSuf[e.to] {
 				maxSuf[e.to] = out
+			}
+		}
+	}
+	return true
+}
+
+// interiorCardSpanClean verifies that a letter-flanked span inside a single
+// chunk cannot produce any strict receipt card or configured card finding,
+// checking both the raw span and its extracted contiguous digits (which carry
+// no identifier barriers).
+func (s *Scanner) interiorCardSpanClean(span string) bool {
+	var digitBuf [64]byte
+	digits := digitBuf[:0]
+	for i := range len(span) {
+		if b := span[i]; b >= '0' && b <= '9' {
+			digits = append(digits, b)
+		}
+	}
+	digitStr := string(digits)
+	for _, cand := range [2]string{digitStr, span} {
+		if _, found := strictReceiptCardMatch(cand, ""); found {
+			return false
+		}
+		hit := false
+		carddlp.VisitCorroborated(cand, func(c carddlp.Candidate) bool {
+			hit = true
+			return true
+		})
+		if hit {
+			return false
+		}
+		for _, idx := range s.dlpCardPatternIndices {
+			p := s.dlpPatterns[idx].forReceipt()
+			if p.re == nil {
+				return false
+			}
+			for _, re := range [2]*regexp.Regexp{p.re, p.withoutLeftBoundary} {
+				if re == nil {
+					continue
+				}
+				for _, m := range re.FindAllStringIndex(cand, -1) {
+					if p.validate == nil || p.validate(cand[m[0]:m[1]]) {
+						return false
+					}
+				}
 			}
 		}
 	}
@@ -2481,16 +2723,17 @@ func (s *Scanner) proveSegmentsAndDecodes(ctx context.Context, plan *receiptFrag
 	if !collectDelimSegments(g.chunks) {
 		return 0, 0, 0, false
 	}
+	var compactedChunks []string
 	if g.hasSpace {
-		compacted := make([]string, len(g.chunks))
+		compactedChunks = make([]string, len(g.chunks))
 		for i, ch := range g.chunks {
-			compacted[i] = strings.ReplaceAll(ch, " ", "")
+			compactedChunks[i] = strings.ReplaceAll(ch, " ", "")
 		}
-		if !collectDelimSegments(compacted) {
+		if !collectDelimSegments(compactedChunks) {
 			return 0, 0, 0, false
 		}
 		if g.hasSlash {
-			if !collectSlashBase64Runs(g, compacted, addSeg) {
+			if !collectSlashBase64Runs(g, compactedChunks, addSeg) {
 				return 0, 0, 0, false
 			}
 		}
@@ -2515,6 +2758,7 @@ func (s *Scanner) proveSegmentsAndDecodes(ctx context.Context, plan *receiptFrag
 
 	// Tier 4A: Verify every unique segment once (with generation-local digest cache).
 	segMaxBytes, segMaxCands, segMaxAssembled := 0, 0, 0
+	segCosts := make(map[string]receiptDecodeCacheEntry, len(segments))
 	for seg := range segments {
 		if ctx.Err() != nil {
 			return 0, 0, 0, false
@@ -2522,6 +2766,7 @@ func (s *Scanner) proveSegmentsAndDecodes(ctx context.Context, plan *receiptFrag
 		checkSeed := s.seedEnabled && len(seg) >= 20
 		key := plan.decodeCache.digest(0, seg, checkSeed)
 		if cached, ok := plan.decodeCache.lookup(key); ok {
+			segCosts[seg] = cached
 			segMaxBytes = max(segMaxBytes, cached.bytes)
 			segMaxCands = max(segMaxCands, cached.cands)
 			segMaxAssembled = max(segMaxAssembled, cached.assembled)
@@ -2531,9 +2776,11 @@ func (s *Scanner) proveSegmentsAndDecodes(ctx context.Context, plan *receiptFrag
 		if !ok {
 			return 0, 0, 0, false
 		}
+		entry := receiptDecodeCacheEntry{bytes: b, cands: c, assembled: asm}
 		if ctx.Err() == nil {
-			plan.decodeCache.put(key, receiptDecodeCacheEntry{bytes: b, cands: c, assembled: asm})
+			plan.decodeCache.put(key, entry)
 		}
+		segCosts[seg] = entry
 		segMaxBytes = max(segMaxBytes, b)
 		segMaxCands = max(segMaxCands, c)
 		segMaxAssembled = max(segMaxAssembled, asm)
@@ -2556,35 +2803,123 @@ func (s *Scanner) proveSegmentsAndDecodes(ctx context.Context, plan *receiptFrag
 		urlAssembled = ua
 	}
 
-	// Conservative upper bound on segment roots per combination.
-	chunkDelims := make([]int, len(g.chunks))
-	for i, ch := range g.chunks {
-		d := 0
-		for j := range len(ch) {
-			if encodingDelimiters[ch[j]] || ch[j] == '#' {
-				d++
+	// Conservative per-path DAG upper bound on segment decode work.
+	// Every maximal segment on a k-edge path in any active view (raw delim,
+	// compacted delim, raw slash-Base64, compacted slash-Base64) is either
+	// strictly interior to one chunk (exact verified cost summed per chunk) or
+	// touches one of the k+1 boundary points of the path (at most k+1 boundary
+	// segments per active view, each bounded by the global segment maximum).
+	chunkInterior := make([]receiptDecodeCacheEntry, len(g.chunks))
+	addInteriorDelim := func(chunks []string) {
+		for idx, ch := range chunks {
+			firstEnd := -1
+			lastStart := 0
+			for i := range len(ch) {
+				if encodingDelimiters[ch[i]] {
+					if firstEnd < 0 {
+						firstEnd = i
+					} else if i > lastStart {
+						if c, ok := segCosts[ch[lastStart:i]]; ok {
+							chunkInterior[idx].bytes += c.bytes
+							chunkInterior[idx].cands += c.cands
+							chunkInterior[idx].assembled += c.assembled
+						}
+					}
+					lastStart = i + 1
+				}
 			}
 		}
-		chunkDelims[i] = d
 	}
-	var maxPathDelims [receiptProofMaxNodes]int
+	addInteriorSlashB64 := func(chunks []string) {
+		for idx, ch := range chunks {
+			seenBreak := false
+			cur := ""
+			pad := uint8(0)
+			flush := func(strictlyInterior bool) {
+				if strictlyInterior && len(cur) >= minSegmentDecodeLen && strings.Contains(cur, "/") {
+					if c, ok := segCosts[cur]; ok {
+						chunkInterior[idx].bytes += c.bytes
+						chunkInterior[idx].cands += c.cands
+						chunkInterior[idx].assembled += c.assembled
+					}
+				}
+				cur = ""
+				pad = 0
+			}
+			for i := range len(ch) {
+				b := ch[i]
+				if isBase64DataByte(b) || b == '=' {
+					if b == '=' {
+						if pad < 2 && len(cur) > 0 {
+							cur += "="
+							pad++
+						} else {
+							flush(seenBreak)
+							seenBreak = true
+						}
+					} else if pad > 0 {
+						flush(seenBreak)
+						seenBreak = true
+						cur = string(b)
+					} else {
+						cur += string(b)
+					}
+				} else {
+					flush(seenBreak)
+					seenBreak = true
+				}
+			}
+		}
+	}
+	activeViews := 1
+	addInteriorDelim(g.chunks)
+	if g.hasSpace {
+		activeViews++
+		addInteriorDelim(compactedChunks)
+	}
+	if g.hasSlash {
+		activeViews++
+		addInteriorSlashB64(g.chunks)
+		if g.hasSpace {
+			activeViews++
+			addInteriorSlashB64(compactedChunks)
+		}
+	}
+	var maxPathEdges [receiptProofMaxNodes]int
+	var maxPathBytes [receiptProofMaxNodes]int
+	var maxPathCands [receiptProofMaxNodes]int
+	var maxPathAssem [receiptProofMaxNodes]int
 	for u := range g.nodeCount {
 		for _, e := range g.edges[u] {
-			if nd := maxPathDelims[u] + chunkDelims[e.chunk]; nd > maxPathDelims[e.to] {
-				maxPathDelims[e.to] = nd
+			ic := chunkInterior[e.chunk]
+			if ne := maxPathEdges[u] + 1; ne > maxPathEdges[e.to] {
+				maxPathEdges[e.to] = ne
+			}
+			if nb := maxPathBytes[u] + ic.bytes; nb > maxPathBytes[e.to] {
+				maxPathBytes[e.to] = nb
+			}
+			if nc := maxPathCands[u] + ic.cands; nc > maxPathCands[e.to] {
+				maxPathCands[e.to] = nc
+			}
+			if na := maxPathAssem[u] + ic.assembled; na > maxPathAssem[e.to] {
+				maxPathAssem[e.to] = na
 			}
 		}
 	}
-	bestDelims := 0
+	bestEdges, bestBytes, bestCands, bestAssem := 0, 0, 0, 0
 	for u := range g.nodeCount {
-		if g.final[u] && maxPathDelims[u] > bestDelims {
-			bestDelims = maxPathDelims[u]
+		if !g.final[u] {
+			continue
 		}
+		bestEdges = max(bestEdges, maxPathEdges[u])
+		bestBytes = max(bestBytes, maxPathBytes[u])
+		bestCands = max(bestCands, maxPathCands[u])
+		bestAssem = max(bestAssem, maxPathAssem[u])
 	}
-	maxSegsPerComb := 2*(bestDelims+1) + 4
-	parentBytes := maxSegsPerComb*segMaxBytes + wholeBytes
-	parentCands := maxSegsPerComb*segMaxCands + wholeCands
-	assembledBytes := maxSegsPerComb*segMaxAssembled + wholeAssembled + urlAssembled
+	maxBoundarySegs := activeViews*(bestEdges+1) + 4
+	parentBytes := bestBytes + maxBoundarySegs*segMaxBytes + wholeBytes
+	parentCands := bestCands + maxBoundarySegs*segMaxCands + wholeCands
+	assembledBytes := bestAssem + maxBoundarySegs*segMaxAssembled + wholeAssembled + urlAssembled
 	return parentBytes, parentCands, assembledBytes, true
 }
 
@@ -2812,13 +3147,17 @@ const (
 // (for minPrefix == 0 where invalid bytes guarantee zero decoded output).
 // When dropInteriorPad is true, states frozen by interior '=' are dropped early
 // (for minPrefix == 0 Base64 where interior '=' guarantees zero decoded output).
-func freezeCodecOnSmallGraph(
+type frozenPrefixItem struct {
+	prefix string
+	kind   frozenPrefixKind
+}
+
+func freezeCodecCollectOnSmallGraph(
 	sg *receiptSmallGraph,
 	chunks []string,
 	classify func(byte) int8,
 	dropInvalid, dropInteriorPad bool,
-	emit func(prefix string, kind frozenPrefixKind) bool,
-) bool {
+) ([]frozenPrefixItem, bool) {
 	type fState struct {
 		prefix string
 		sawPad bool
@@ -2827,19 +3166,25 @@ func freezeCodecOnSmallGraph(
 	reached := make([][]fState, sg.nodeCount)
 	seen := make([]map[fState]struct{}, sg.nodeCount)
 	reached[0] = []fState{{}}
-	emitted := 0
-	doEmit := func(prefix string, kind frozenPrefixKind) bool {
-		emitted++
-		if emitted > 4096 {
+	var out []frozenPrefixItem
+	outSeen := make(map[frozenPrefixItem]struct{}, 64)
+	addOut := func(prefix string, kind frozenPrefixKind) bool {
+		item := frozenPrefixItem{prefix: prefix, kind: kind}
+		if _, dup := outSeen[item]; dup {
+			return true
+		}
+		if len(out) >= receiptProofMaxFrozenInputs {
 			return false
 		}
-		return emit(prefix, kind)
+		outSeen[item] = struct{}{}
+		out = append(out, item)
+		return true
 	}
 	for u := range sg.nodeCount {
 		if sg.final[u] {
 			for _, st := range reached[u] {
-				if !doEmit(st.prefix, st.kind) {
-					return false
+				if !addOut(st.prefix, st.kind) {
+					return nil, false
 				}
 			}
 		}
@@ -2879,8 +3224,8 @@ func freezeCodecOnSmallGraph(
 					cur.prefix += ch[:end]
 				}
 				if isLeaf {
-					if sg.final[dst] && !doEmit(cur.prefix, cur.kind) {
-						return false
+					if sg.final[dst] && !addOut(cur.prefix, cur.kind) {
+						return nil, false
 					}
 					continue
 				}
@@ -2889,12 +3234,31 @@ func freezeCodecOnSmallGraph(
 				}
 				if _, ok := seen[dst][cur]; !ok {
 					if len(reached[dst]) >= 512 {
-						return false
+						return nil, false
 					}
 					seen[dst][cur] = struct{}{}
 					reached[dst] = append(reached[dst], cur)
 				}
 			}
+		}
+	}
+	return out, true
+}
+
+func freezeCodecOnSmallGraph(
+	sg *receiptSmallGraph,
+	chunks []string,
+	classify func(byte) int8,
+	dropInvalid, dropInteriorPad bool,
+	emit func(prefix string, kind frozenPrefixKind) bool,
+) bool {
+	out, ok := freezeCodecCollectOnSmallGraph(sg, chunks, classify, dropInvalid, dropInteriorPad)
+	if !ok {
+		return false
+	}
+	for _, item := range out {
+		if !emit(item.prefix, item.kind) {
+			return false
 		}
 	}
 	return true
@@ -2960,6 +3324,7 @@ func (s *Scanner) proveWholeStringBinaryDecodes(ctx context.Context, plan *recei
 
 	seenViews := make(map[string]struct{}, 64)
 	totalBytes, totalCands, totalAssembled := 0, 0, 0
+	useGlobalCache := true
 
 	verifyView := func(encTag byte, encName, decoded string) bool {
 		if decoded == "" {
@@ -2973,18 +3338,21 @@ func (s *Scanner) proveWholeStringBinaryDecodes(ctx context.Context, plan *recei
 		if ctx.Err() != nil {
 			return false
 		}
-		ck := plan.decodeCache.digest(encTag, decoded, s.seedEnabled)
-		if cached, ok := plan.decodeCache.lookup(ck); ok {
-			totalBytes = max(totalBytes, cached.bytes)
-			totalCands = max(totalCands, cached.cands)
-			totalAssembled = max(totalAssembled, cached.assembled)
-			return true
+		var ck [16]byte
+		if useGlobalCache {
+			ck = plan.decodeCache.digest(encTag, decoded, s.seedEnabled)
+			if cached, ok := plan.decodeCache.lookup(ck); ok {
+				totalBytes = max(totalBytes, cached.bytes)
+				totalCands = max(totalCands, cached.cands)
+				totalAssembled = max(totalAssembled, cached.assembled)
+				return true
+			}
 		}
 		b, c, asm, ok := s.verifySingleDecodedViewClean(ctx, plan, decoded, encName, hasSecrets, knownMin, s.seedEnabled)
 		if !ok {
 			return false
 		}
-		if ctx.Err() == nil {
+		if useGlobalCache && ctx.Err() == nil {
 			plan.decodeCache.put(ck, receiptDecodeCacheEntry{bytes: b, cands: c, assembled: asm})
 		}
 		totalBytes = max(totalBytes, b)
@@ -3184,54 +3552,66 @@ func (s *Scanner) proveWholeStringBinaryDecodes(ctx context.Context, plan *recei
 	}
 
 	// 4. Stripped Base64 (std, mixed, url) & Stripped Base32 (std -> both std+hex, hex -> hex).
+	// Collect all stripped prefixes first so over-cap graphs decline immediately
+	// without spending CPU decoding earlier codecs.
 	classifyStripped := func(b byte) int8 {
 		if b == '=' {
 			return 0
 		}
 		return 1
 	}
-	if !freezeCodecOnSmallGraph(&sg, projectTokenChunks(sg.chunks, int(encodedTokenBase64Std)), classifyStripped, false, dropB64Pad, func(prefix string, kind frozenPrefixKind) bool {
-		if len(prefix) < 4 {
-			return true
-		}
-		return checkB64(prefix, kind, base64.StdEncoding, base64.RawStdEncoding)
-	}) {
+	b64StdOut, ok := freezeCodecCollectOnSmallGraph(&sg, projectTokenChunks(sg.chunks, int(encodedTokenBase64Std)), classifyStripped, false, dropB64Pad)
+	if !ok {
 		return 0, 0, 0, false
 	}
+	var b64URLOut, b64MixedOut []frozenPrefixItem
 	if sg.hasURLB64 {
-		if !freezeCodecOnSmallGraph(&sg, projectTokenChunks(sg.chunks, int(encodedTokenBase64URL)), classifyStripped, false, dropB64Pad, func(prefix string, kind frozenPrefixKind) bool {
-			if len(prefix) < 4 {
-				return true
-			}
-			return checkB64(prefix, kind, base64.URLEncoding, base64.RawURLEncoding)
-		}) {
+		b64URLOut, ok = freezeCodecCollectOnSmallGraph(&sg, projectTokenChunks(sg.chunks, int(encodedTokenBase64URL)), classifyStripped, false, dropB64Pad)
+		if !ok {
 			return 0, 0, 0, false
 		}
-		if !freezeCodecOnSmallGraph(&sg, projectTokenChunks(sg.chunks, int(mixedToken)), classifyStripped, false, dropB64Pad, func(prefix string, kind frozenPrefixKind) bool {
-			if len(prefix) < 4 {
-				return true
-			}
-			return checkB64(prefix, kind, base64.StdEncoding, base64.RawStdEncoding)
-		}) {
+		b64MixedOut, ok = freezeCodecCollectOnSmallGraph(&sg, projectTokenChunks(sg.chunks, int(mixedToken)), classifyStripped, false, dropB64Pad)
+		if !ok {
 			return 0, 0, 0, false
 		}
 	}
-	if !freezeCodecOnSmallGraph(&sg, projectTokenChunks(sg.chunks, int(encodedTokenBase32)), classifyStripped, false, false, func(prefix string, kind frozenPrefixKind) bool {
-		if len(prefix) < 4 {
-			return true
+	b32StdOut, ok := freezeCodecCollectOnSmallGraph(&sg, projectTokenChunks(sg.chunks, int(encodedTokenBase32)), classifyStripped, false, false)
+	if !ok {
+		return 0, 0, 0, false
+	}
+	b32HexOut, ok := freezeCodecCollectOnSmallGraph(&sg, projectTokenChunks(sg.chunks, int(encodedTokenBase32Hex)), classifyStripped, false, false)
+	if !ok {
+		return 0, 0, 0, false
+	}
+	// Large one-off uncovered graphs (e.g. per-request destinations) rarely
+	// repeat whole-string combinations across requests; skip global SHA-256
+	// cache hashing and rely on seenViews deduplication within this projection.
+	useGlobalCache = len(b64StdOut) <= 64
+	for _, item := range b64StdOut {
+		if len(item.prefix) >= 4 && !checkB64(item.prefix, item.kind, base64.StdEncoding, base64.RawStdEncoding) {
+			return 0, 0, 0, false
 		}
+	}
+	for _, item := range b64URLOut {
+		if len(item.prefix) >= 4 && !checkB64(item.prefix, item.kind, base64.URLEncoding, base64.RawURLEncoding) {
+			return 0, 0, 0, false
+		}
+	}
+	for _, item := range b64MixedOut {
+		if len(item.prefix) >= 4 && !checkB64(item.prefix, item.kind, base64.StdEncoding, base64.RawStdEncoding) {
+			return 0, 0, 0, false
+		}
+	}
+	for _, item := range b32StdOut {
 		// appendBase32 runs both std and hex alphabets on the std32-stripped token.
-		return checkB32(prefix, kind, base32Alphabets)
-	}) {
-		return 0, 0, 0, false
-	}
-	if !freezeCodecOnSmallGraph(&sg, projectTokenChunks(sg.chunks, int(encodedTokenBase32Hex)), classifyStripped, false, false, func(prefix string, kind frozenPrefixKind) bool {
-		if len(prefix) < 4 {
-			return true
+		if len(item.prefix) >= 4 && !checkB32(item.prefix, item.kind, base32Alphabets) {
+			return 0, 0, 0, false
 		}
-		return checkB32(prefix, kind, base32HexAlphabet)
-	}) {
-		return 0, 0, 0, false
+	}
+	for _, item := range b32HexOut {
+		if len(item.prefix) >= 4 && !checkB32(item.prefix, item.kind, base32HexAlphabet) {
+			return 0, 0, 0, false
+		}
 	}
 
 	// Whole-string decoding runs at most once per combination (up to 16 views across codecs).
@@ -3259,7 +3639,13 @@ func (s *Scanner) verifySingleDecodedViewClean(ctx context.Context, plan *receip
 	if memo.incomplete || memo.reassemblyIncomplete || ctx.Err() != nil {
 		return 0, 0, 0, false
 	}
-	allViews := make([]decodedResult, 0, 1+len(children))
+	var viewBuf [16]decodedResult
+	var allViews []decodedResult
+	if 1+len(children) <= len(viewBuf) {
+		allViews = viewBuf[:0]
+	} else {
+		allViews = make([]decodedResult, 0, 1+len(children))
+	}
 	allViews = append(allViews, decodedResult{text: decoded, encoding: encoding})
 	allViews = append(allViews, children...)
 	if hasSecrets && knownMin > 0 {
@@ -3313,14 +3699,25 @@ func (s *Scanner) verifyDecodedViewSliceClean(ctx context.Context, plan *receipt
 		// and verify longest printable-ASCII run < minNormLen (covers every
 		// alwaysRun pattern, seed, and known secret) and ASCII digits < 14
 		// (covers strict receipt cards).
+		// When d.text contains only ASCII bytes, malformed UTF-8, and literal
+		// U+FFFD, normalize.ForDLP strips C0/DEL bytes, leaves 0x20..0x7E
+		// unchanged, and maps malformed bytes/U+FFFD to U+FFFD (non-ASCII), so
+		// scan d.text directly without allocating; fall back to normalize.ForDLP
+		// if any valid non-ASCII rune appears.
 		if minNormLen > 0 {
-			normDLP := normalize.ForDLP(d.text)
 			maxRun, curRun, digits := 0, 0, 0
 			pfxHit := false
 			st := uint32(0)
-			for i := range len(normDLP) {
-				b := normDLP[i]
-				if b >= 0x20 && b <= 0x7e {
+			needFullNorm := false
+			raw := d.text
+			for i := 0; i < len(raw); {
+				b := raw[i]
+				if b < utf8.RuneSelf {
+					i++
+					if b < 0x20 || b == 0x7f {
+						// normalize.ForDLP strips C0/DEL bytes without breaking runs.
+						continue
+					}
 					curRun++
 					if curRun > maxRun {
 						maxRun = curRun
@@ -3334,9 +3731,42 @@ func (s *Scanner) verifyDecodedViewSliceClean(ctx context.Context, plan *receipt
 							pfxHit = true
 						}
 					}
-				} else {
-					curRun = 0
-					st = 0
+					continue
+				}
+				r, size := utf8.DecodeRuneInString(raw[i:])
+				if r != utf8.RuneError {
+					needFullNorm = true
+					break
+				}
+				i += size
+				curRun = 0
+				st = 0
+			}
+			if needFullNorm {
+				normDLP := normalize.ForDLP(raw)
+				maxRun, curRun, digits = 0, 0, 0
+				pfxHit = false
+				st = 0
+				for i := range len(normDLP) {
+					b := normDLP[i]
+					if b >= 0x20 && b <= 0x7e {
+						curRun++
+						if curRun > maxRun {
+							maxRun = curRun
+						}
+						if b >= '0' && b <= '9' {
+							digits++
+						}
+						if plan.hasPrefixAC && !pfxHit {
+							st = plan.prefixAC.step(st, receiptLowerASCIIValues[b])
+							if st&literalAutomatonOutBit != 0 {
+								pfxHit = true
+							}
+						}
+					} else {
+						curRun = 0
+						st = 0
+					}
 				}
 			}
 			if !pfxHit && maxRun < minNormLen && digits < carddlp.MinDigits {
