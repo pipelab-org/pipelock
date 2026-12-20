@@ -1299,7 +1299,7 @@ class TestReleaseArtifacts(unittest.TestCase):
                 "Verify Go version",
                 "Preflight Homebrew tap credential",
                 # The draft must carry the frozen, smoke-tested bytes before Homebrew.
-                "Bind the draft release to the frozen bytes before any consumer write",
+                "Bind the draft release to the frozen bytes before the Homebrew update",
                 "Publish Homebrew formula",
                 "Reverify the release manifest signature and publish",
                 "Update floating major tag for GitHub Action",

@@ -252,8 +252,8 @@ def bind(dist, frozen, checksums_sha256=None, exact_inventory=False):
         if payload != entry["sha256"]:
             raise FrozenError(f"{name}: packaged {entry['id']} is {payload}, not the frozen {entry['sha256']}")
     prefixes = tuple(f"{p}_{manifest['version']}_" for p in ARCHIVE_PROJECT.values())
-    # A published release offers exactly the frozen archives: with exact_inventory, an
-    # archive of any other name is refused too, not only those for these projects.
+    # With exact_inventory, any other .tar.gz, .tgz or .zip file is refused too,
+    # not only those named for these projects. Other file types are not checked.
     extra = sorted(n for n in os.listdir(dist) if (exact_inventory or n.startswith(prefixes))
                    and n.endswith((".tar.gz", ".zip", ".tgz")) and n not in expected)
     if extra:

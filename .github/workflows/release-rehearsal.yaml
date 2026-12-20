@@ -97,8 +97,8 @@ jobs:
       # GoReleaser's release pipeline, as release-build runs it: the post-build
       # hook swaps in the frozen binaries, then it packages and builds the
       # images. Nothing is published or pushed; IMAGE_NAMESPACE names local
-      # images only. If a binding refuses, the differing binaries are uploaded
-      # as a workflow artifact for diagnosis.
+      # images only. If the archive binding refuses, the differing binaries are
+      # uploaded as a workflow artifact for diagnosis.
       - name: Package the release without publishing
         env:
           PIPELOCK_SNAPSHOT_VERSION: ${{ needs.frozen.outputs.version }}
@@ -277,8 +277,11 @@ jobs:
           if not ok:
               # A failed stage, or a rerun that reused jobs from an earlier attempt, has no
               # complete clock in this attempt; never report it as accepted.
-              print(f"No complete clock: frozen {os.environ['FROZEN_RESULT']}, package {os.environ['PACKAGE_RESULT']}, "
-                    f"{len(freeze)} freeze, {len(smoke)} smoke and {len(package)} package jobs completed in this attempt.")
+              fresh = [j for j in freeze + smoke + package
+                       if j.get("started_at") and t(j["started_at"]) >= start]
+              print(f"No complete clock: frozen {os.environ['FROZEN_RESULT']}, package {os.environ['PACKAGE_RESULT']}; "
+                    f"{len(freeze)} freeze, {len(smoke)} smoke and {len(package)} package jobs listed, "
+                    f"{len(fresh)} of them started in this attempt.")
           else:
               print("| Stage | Seconds from run start |")
               print("| --- | --- |")

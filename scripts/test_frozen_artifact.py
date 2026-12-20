@@ -335,7 +335,7 @@ class Bind(unittest.TestCase):
         self.assertIn("not in the snapshot", run_with(snapshot(lambda e: e.pop(0))).stderr)
 
     def test_exact_inventory_refuses_any_other_archive(self):
-        # CodeRabbit on #2478: a published release offers exactly the frozen archives.
+        # CodeRabbit on #2478: exact_inventory refuses any other .tar.gz, .tgz or .zip archive.
         (self.release / "unrelated-tool_1.0_linux_amd64.tar.gz").write_bytes(b"x")
         fa.bind(str(self.release), str(self.frozen))  # the packaging check only owns its projects
         with self.assertRaisesRegex(fa.FrozenError, "no frozen target"):
@@ -865,9 +865,9 @@ class ReleaseBinding(unittest.TestCase):
         bind_at = run.index('scripts/release-bind-draft.sh "$GITHUB_REF_NAME" "$FROZEN"')
         self.assertLess(bind_at, run.index("gh release edit \"$GITHUB_REF_NAME\" --draft=false"))
         self.assertEqual(step["env"]["FROZEN"], "${{ runner.temp }}/frozen")
-        # Review R2-F2: the draft is also bound before the first consumer write (Homebrew).
+        # Review R2-F2: the draft is also bound before the Homebrew update.
         names = [st.get("name") or st.get("uses", "") for st in publish["steps"]]
-        early = names.index("Bind the draft release to the frozen bytes before any consumer write")
+        early = names.index("Bind the draft release to the frozen bytes before the Homebrew update")
         self.assertLess(early, names.index("Publish Homebrew formula"))
         self.assertIn("download-artifact", names[early - 1])
         self.assertEqual(publish["steps"][early]["run"], 'scripts/release-bind-draft.sh "$GITHUB_REF_NAME" "$FROZEN"')
