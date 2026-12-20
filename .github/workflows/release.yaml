@@ -1678,6 +1678,20 @@ jobs:
           # release already public; a failed publish edit then leaves it public
           # rather than attempting to withdraw it.
           was_draft="$(gh release view "$GITHUB_REF_NAME" --json isDraft --jq .isDraft)"
+          # Withdrawals act on this release by its ID, so they cannot reach a
+          # different release later created under the same tag.
+          release_id="$(gh release view "$GITHUB_REF_NAME" --json databaseId --jq .databaseId)"
+          [[ "$release_id" =~ ^[0-9]+$ ]] || { echo "::error::could not read ${GITHUB_REF_NAME}'s release ID"; exit 1; }
+          # The withdrawal itself can fail (for example during an API outage);
+          # the error then says the release may still be public, and the step
+          # still fails.
+          withdraw() {
+            if gh api -X PATCH "repos/${GITHUB_REPOSITORY}/releases/${release_id}" -F draft=true > /dev/null; then
+              echo "it is back in draft"
+            else
+              echo "returning it to draft also failed, so it may still be public"
+            fi
+          }
           bound="$(assets)"
           printf '%s\n' "$bound" > "$verify_dir/assets.json"
           # The downloaded bytes must hash to these GitHub-computed digests, so
@@ -1690,8 +1704,8 @@ jobs:
           # release that was already public is left public.
           if ! gh release edit "$GITHUB_REF_NAME" --draft=false; then
             if [ "$was_draft" = true ]; then
-              gh release edit "$GITHUB_REF_NAME" --draft=true || true
-              echo "::error::publishing ${GITHUB_REF_NAME} failed or its result is unknown; it was returned to draft where possible"
+              state="$(withdraw)"
+              echo "::error::publishing ${GITHUB_REF_NAME} failed or its result is unknown; ${state}"
             else
               echo "::error::${GITHUB_REF_NAME} was already public before this attempt and the publish edit failed; it was left public"
             fi
@@ -1705,16 +1719,6 @@ jobs:
             published=""
             sleep $((attempt * 5))
           done
-          # The withdrawal itself can fail (for example during an API outage);
-          # the error then says the release may still be public, and the step
-          # still fails.
-          withdraw() {
-            if gh release edit "$GITHUB_REF_NAME" --draft=true >&2; then
-              echo "it is back in draft"
-            else
-              echo "returning it to draft also failed, so it may still be public"
-            fi
-          }
           if [ -z "$published" ]; then
             state="$(withdraw)"
             echo "::error::could not read ${GITHUB_REF_NAME}'s assets after publication; ${state}. Compare gh release view ${GITHUB_REF_NAME} --json assets with the bound listing below, then rerun this job to republish"

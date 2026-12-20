@@ -1467,8 +1467,10 @@ class TestReleaseArtifacts(unittest.TestCase):
         # that finds the release already public does not withdraw it on a
         # failed edit.
         self.assertEqual(promotion_lines[undraft_at[0] + 1], 'if [ "$was_draft" = true ]; then')
-        self.assertEqual(promotion_lines[undraft_at[0] + 2],
-                         'gh release edit "$GITHUB_REF_NAME" --draft=true || true')
+        # The same reporting withdrawal as the post-publication branches, so a
+        # failed restore says the release may still be public.
+        self.assertEqual(promotion_lines[undraft_at[0] + 2], 'state="$(withdraw)"')
+        self.assertIn("${state}", promotion_lines[undraft_at[0] + 3])
         self.assertEqual(promotion_lines[undraft_at[0] + 7], "exit 1")
         was_draft_at = [i for i, text in enumerate(promotion_lines)
                         if text == 'was_draft="$(gh release view "$GITHUB_REF_NAME" --json isDraft --jq .isDraft)"']
@@ -1499,13 +1501,20 @@ class TestReleaseArtifacts(unittest.TestCase):
         # An unreadable listing is unknown, and a changed one is a swap: both
         # fail and try to return the release to draft (review R6-F1), whatever
         # was_draft says. A failed withdrawal is reported, not silent.
-        # The edit's own output (a URL) goes to stderr so it cannot become part
-        # of the captured state in the error annotation (review R9-F1).
-        withdraw_at = index_of('if gh release edit "$GITHUB_REF_NAME" --draft=true >&2; then')
+        # The withdrawal acts on the release ID read before publishing, so it
+        # cannot reach a different release later created under the same tag,
+        # and its API output is discarded so it cannot become part of the
+        # captured state in the error annotation (review R9-F1).
+        release_id_at = index_of('release_id="$(gh release view "$GITHUB_REF_NAME" --json databaseId --jq .databaseId)"')
+        withdraw_at = index_of('if gh api -X PATCH "repos/${GITHUB_REPOSITORY}/releases/${release_id}" -F draft=true > /dev/null; then')
         self.assertEqual(promotion_lines[withdraw_at - 1], "withdraw() {")
         self.assertIn("may still be public", promotion_lines[withdraw_at + 3])
+        self.assertLess(release_id_at, withdraw_at)
+        self.assertLess(withdraw_at, undraft_at[0])
+        self.assertNotIn("--draft=true", "\n".join(promotion_lines))
         withdraw_calls = [i for i, text in enumerate(promotion_lines) if text == 'state="$(withdraw)"']
-        self.assertEqual(len(withdraw_calls), 2)
+        self.assertEqual(len(withdraw_calls), 3)
+        withdraw_calls = withdraw_calls[1:]
         self.assertLess(bound_at, bind_at)
         self.assertLess(bind_at, undraft_at[0])
         self.assertLess(undraft_at[0], published_at)
