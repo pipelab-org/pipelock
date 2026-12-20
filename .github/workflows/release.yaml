@@ -572,7 +572,9 @@ jobs:
             index_digest="$("$tool_dir/crane" digest "${repository}:${staging_tag}")"
             printf '%s_index=%s\n' "$name" "$index_digest" >> "$GITHUB_OUTPUT"
             for arch in amd64 arm64; do
-              child_digest="$("$tool_dir/crane" manifest "${repository}:${staging_tag}" | jq -er --arg arch "$arch" '
+              # Read the children from the index digest captured above, never the
+              # tag again: the index attested and promoted later is this one.
+              child_digest="$("$tool_dir/crane" manifest "${repository}@${index_digest}" | jq -er --arg arch "$arch" '
                 [.manifests[] | select(
                   .platform.os == "linux" and
                   .platform.architecture == $arch
@@ -1654,7 +1656,10 @@ jobs:
           # cannot be rewritten in place: replacing one gives it a new ID. So the
           # asset identities read before the binding must still be the ones
           # attached after publication; otherwise the release goes back to draft
-          # and the job fails.
+          # and the job fails. This contains a swap after publication; it cannot
+          # recall a download made in between. If the published assets cannot be
+          # read at all, the result is unknown and the release also goes back to
+          # draft.
           assets() {
             gh release view "$GITHUB_REF_NAME" --json assets \
               --jq '[.assets[] | [.name, .id, .size, .digest]] | sort'
@@ -1662,7 +1667,19 @@ jobs:
           bound="$(assets)"
           scripts/release-bind-draft.sh "$GITHUB_REF_NAME" "$FROZEN"
           gh release edit "$GITHUB_REF_NAME" --draft=false
-          published="$(assets)"
+          published=""
+          for attempt in 1 2 3; do
+            if published="$(assets)"; then
+              break
+            fi
+            published=""
+            sleep $((attempt * 5))
+          done
+          if [ -z "$published" ]; then
+            gh release edit "$GITHUB_REF_NAME" --draft=true
+            echo "::error::could not read ${GITHUB_REF_NAME}'s assets after publication; it is back in draft until they are checked"
+            exit 1
+          fi
           if [ "$published" != "$bound" ]; then
             gh release edit "$GITHUB_REF_NAME" --draft=true
             echo "::error::release assets changed between the frozen-bytes binding and publication; ${GITHUB_REF_NAME} is back in draft"

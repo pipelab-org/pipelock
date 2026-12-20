@@ -588,7 +588,10 @@ class TestReleaseArtifacts(unittest.TestCase):
         self.assertIn("Resolve release image platform digests", self.workflow)
         self.assertIn('for arch in amd64 arm64; do', self.workflow)
         self.assertIn('staging_tag="${TAG#v}-staging"', self.workflow)
-        self.assertIn('"$tool_dir/crane" manifest "${repository}:${staging_tag}"', self.workflow)
+        # The children come from the index digest that is attested and promoted,
+        # never a second read of the mutable staging tag.
+        self.assertIn('"$tool_dir/crane" manifest "${repository}@${index_digest}"', self.workflow)
+        self.assertNotIn('"$tool_dir/crane" manifest "${repository}:${staging_tag}"', self.workflow)
         self.assertIn('"$tool_dir/crane" digest "${repository}:${staging_tag}-${arch}"', self.workflow)
         self.assertIn('is not the index child', self.workflow)
         for name, repository_name in PLATFORM_ARTIFACTS.items():
@@ -1470,15 +1473,24 @@ class TestReleaseArtifacts(unittest.TestCase):
 
         bound_at = index_of('bound="$(assets)"')
         bind_at = index_of('scripts/release-bind-draft.sh "$GITHUB_REF_NAME" "$FROZEN"')
-        published_at = index_of('published="$(assets)"')
+        # The re-read runs inside `if`, so a failed read cannot exit before the
+        # release goes back to draft.
+        published_at = index_of('if published="$(assets)"; then')
+        unreadable_at = index_of('if [ -z "$published" ]; then')
         compare_at = index_of('if [ "$published" != "$bound" ]; then')
-        redraft_at = index_of('gh release edit "$GITHUB_REF_NAME" --draft=true')
+        redraft_at = [i for i, text in enumerate(promotion_lines)
+                      if text == 'gh release edit "$GITHUB_REF_NAME" --draft=true']
+        self.assertEqual(len(redraft_at), 2)
         self.assertLess(bound_at, bind_at)
         self.assertLess(bind_at, undraft_at[0])
         self.assertLess(undraft_at[0], published_at)
-        self.assertLess(published_at, compare_at)
-        self.assertLess(compare_at, redraft_at)
-        self.assertEqual(promotion_lines[redraft_at + 2], "exit 1")
+        self.assertLess(published_at, unreadable_at)
+        self.assertLess(unreadable_at, redraft_at[0])
+        self.assertLess(redraft_at[0], compare_at)
+        self.assertLess(compare_at, redraft_at[1])
+        for at in redraft_at:
+            self.assertEqual(promotion_lines[at + 2], "exit 1")
+        self.assertNotIn('published="$(assets)"', promotion_lines)
         self.assertIn("[.assets[] | [.name, .id, .size, .digest]] | sort", promotion_steps[0])
 
         # The same fail-closed treatment for the PRE-promotion gate. Only the
