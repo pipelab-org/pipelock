@@ -2696,13 +2696,18 @@ func TestMCPV3SandboxDrainInterruptsBlockedOutput(t *testing.T) {
 		stack := make([]byte, 1<<20)
 		t.Fatalf("%s\nproxy log:\n%s\ngoroutines:\n%s", what, proxyLog.String(), stack[:runtime.Stack(stack, true)])
 	}
+	// Keep cat alive until cancellation. An immediate EOF can start the
+	// shutdown drain before the refusal reaches the blocked writer.
+	input := newClosableInputReader(jsonToolsCallEcho + "\n")
+	defer func() { _ = input.Close() }()
 	go func() {
 		child := exec.CommandContext(deadline, "cat")
-		done <- runProxyWithSandbox(ctx, child, child.Start, strings.NewReader(jsonToolsCallEcho+"\n"),
-			out, proxyLog, opts)
+		done <- runProxyWithSandbox(ctx, child, child.Start, input, out, proxyLog, opts)
 	}()
 	select {
 	case <-out.entered:
+	case err := <-done:
+		t.Fatalf("sandbox exited before the denial write: %v", err)
 	case <-deadline.Done():
 		stalled("denial write never started")
 	}
