@@ -22,7 +22,7 @@ trap 'rm -rf "$work"' EXIT
 
 gh release download "$tag" \
 	--pattern release.json --pattern release.json.sig \
-	--pattern '*.tar.gz' --pattern '*.zip' --pattern checksums.txt \
+	--pattern '*.tar.gz' --pattern '*.tgz' --pattern '*.zip' --pattern checksums.txt \
 	--dir "$work" --clobber
 go run ./cmd/pipelock-release-manifest --verify --manifest "$work/release.json"
 manifest_tag="$(jq -r .tag "$work/release.json")"
@@ -35,4 +35,4 @@ if ! [[ "$checksums_sha256" =~ ^[0-9a-f]{64}$ ]]; then
 	echo "release-bind-draft: signed release manifest names no checksums.txt digest" >&2
 	exit 1
 fi
-python3 scripts/frozen_artifact.py bind "$work" "$frozen" --checksums-sha256 "$checksums_sha256"
+python3 scripts/frozen_artifact.py bind "$work" "$frozen" --checksums-sha256 "$checksums_sha256" --exact-inventory

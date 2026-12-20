@@ -1238,7 +1238,7 @@ class TestReleaseArtifacts(unittest.TestCase):
         parsed = load_workflow(WORKFLOW)
         build = parsed["jobs"]["release-build"]
         promote = parsed["jobs"]["release-promote"]
-        self.assertEqual(promote["needs"], ["release-build"])
+        self.assertEqual(promote["needs"], ["release-build", "release-freeze"])
         self.assertEqual(promote["environment"], "release-promotion")
         self.assertEqual(promote["permissions"], {"contents": "write", "packages": "write"})
 

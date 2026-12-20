@@ -1019,7 +1019,7 @@ jobs:
             dist/release-images.json
 
   release-promote:
-    needs: [release-build]
+    needs: [release-build, release-freeze]
     runs-on: ubuntu-latest
     # Approval wait does not count against this; it bounds the promotion itself
     # so a hung registry call cannot hold the release-publication concurrency
@@ -1177,6 +1177,22 @@ jobs:
               if assets.get(name) != digest:
                   raise SystemExit(f"Homebrew checksum for {name} does not match signed release.json")
           PY
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.release-freeze.outputs.artifact_id }}
+          merge-multiple: true
+          digest-mismatch: error
+          path: ${{ runner.temp }}/frozen
+
+      # Before the first external write (image promotion, then the chart), the
+      # live draft must carry exactly the frozen, smoke-tested archives and the
+      # signed checksums.txt, and nothing else.
+      - name: Bind the draft release to the frozen bytes before promotion
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          FROZEN: ${{ runner.temp }}/frozen
+        run: scripts/release-bind-draft.sh "$GITHUB_REF_NAME" "$FROZEN"
 
       - name: Promote verified image manifests
         env:

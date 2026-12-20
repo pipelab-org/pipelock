@@ -273,6 +273,9 @@ class Bind(unittest.TestCase):
         with self.assertRaisesRegex(fa.FrozenError, "not the one the signed release manifest names"):
             fa.bind(str(self.release), str(self.frozen), checksums_sha256=signed)
 
+    def test_release_bind_draft_script_requires_the_exact_inventory(self):
+        self.assertIn("--exact-inventory", (ROOT / "scripts" / "release-bind-draft.sh").read_text())
+
     def test_release_bind_draft_script(self):
         # The script the release runs: signed manifest, tag, signed checksums digest, then bind.
         stub = self.tmp / "bin"
@@ -299,6 +302,13 @@ class Bind(unittest.TestCase):
         self.assertIn("is for v9.9.8, not v9.9.9", run().stderr)
         manifest("v9.9.9", "0" * 64)
         self.assertIn("not the one the signed release manifest names", run().stderr)
+
+    def test_exact_inventory_refuses_any_other_archive(self):
+        # CodeRabbit on #2478: a published release offers exactly the frozen archives.
+        (self.release / "unrelated-tool_1.0_linux_amd64.tar.gz").write_bytes(b"x")
+        fa.bind(str(self.release), str(self.frozen))  # the packaging check only owns its projects
+        with self.assertRaisesRegex(fa.FrozenError, "no frozen target"):
+            fa.bind(str(self.release), str(self.frozen), exact_inventory=True)
 
     def test_duplicate_checksum_line_refuses(self):
         text = (self.release / "checksums.txt").read_text()
@@ -678,6 +688,17 @@ class ReleaseBinding(unittest.TestCase):
         self.assertLess(early, names.index("Publish Homebrew formula"))
         self.assertIn("download-artifact", names[early - 1])
         self.assertEqual(publish["steps"][early]["run"], 'scripts/release-bind-draft.sh "$GITHUB_REF_NAME" "$FROZEN"')
+
+    def test_promotion_binds_the_live_draft_before_its_first_external_write(self):
+        # CodeRabbit on #2478: release-promote writes images and the chart before release-publish.
+        promote = self.release["release-promote"]
+        self.assertIn("release-freeze", promote["needs"])
+        names = [st.get("name") or st.get("uses", "") for st in promote["steps"]]
+        bind = names.index("Bind the draft release to the frozen bytes before promotion")
+        self.assertIn("download-artifact", names[bind - 1])
+        self.assertLess(bind, names.index("Promote verified image manifests"))
+        self.assertLess(bind, names.index("Stage Helm chart locally"))
+        self.assertEqual(promote["steps"][bind]["run"], 'scripts/release-bind-draft.sh "$GITHUB_REF_NAME" "$FROZEN"')
 
     def test_shared_build_accepts_every_preflight_version(self):
         # Review R1-F3: hyphenated prereleases such as 1.2.3-rc-hotfix.1 are valid release versions.

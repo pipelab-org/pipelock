@@ -158,7 +158,7 @@ def archive_member(path, member_name):
         return bundle.extractfile(members[0]).read()
 
 
-def bind(dist, frozen, checksums_sha256=None):
+def bind(dist, frozen, checksums_sha256=None, exact_inventory=False):
     """Every release archive the packager made for a frozen target carries exactly the frozen,
     smoke-tested executable, and checksums.txt names each archive's real digest. A missing,
     extra or different archive refuses, so a release can only package the bytes that were tested."""
@@ -187,8 +187,10 @@ def bind(dist, frozen, checksums_sha256=None):
         if payload != entry["sha256"]:
             raise FrozenError(f"{name}: packaged {entry['id']} is {payload}, not the frozen {entry['sha256']}")
     prefixes = tuple(f"{p}_{manifest['version']}_" for p in ARCHIVE_PROJECT.values())
-    extra = sorted(n for n in os.listdir(dist) if n.startswith(prefixes)
-                   and n.endswith((".tar.gz", ".zip")) and n not in expected)
+    # A published release offers exactly the frozen archives: with exact_inventory, an
+    # archive of any other name is refused too, not only those for these projects.
+    extra = sorted(n for n in os.listdir(dist) if (exact_inventory or n.startswith(prefixes))
+                   and n.endswith((".tar.gz", ".zip", ".tgz")) and n not in expected)
     if extra:
         raise FrozenError(f"release archives for no frozen target: {extra}")
     return manifest, sorted(expected)
@@ -363,6 +365,7 @@ def main(argv=None):
     b.add_argument("dist")
     b.add_argument("frozen")
     b.add_argument("--checksums-sha256", help="require checksums.txt to have this digest (the signed manifest's)")
+    b.add_argument("--exact-inventory", action="store_true", help="refuse any archive that is not a frozen target")
     i = sub.add_parser("bind-image")
     i.add_argument("frozen")
     i.add_argument("goarch", choices=("amd64", "arm64"))
@@ -375,7 +378,7 @@ def main(argv=None):
                              args.run_id, args.run_attempt)
             print(f"{len(manifest['files'])} binaries frozen for {manifest['commit']} as {manifest['version']}")
         elif args.command == "bind":
-            manifest, names = bind(args.dist, args.frozen, args.checksums_sha256)
+            manifest, names = bind(args.dist, args.frozen, args.checksums_sha256, args.exact_inventory)
             print(f"{len(names)} release archives carry the frozen {manifest['version']} bytes")
         elif args.command == "bind-image":
             digest = bind_image(sys.stdin.buffer, args.frozen, args.goarch)
