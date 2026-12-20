@@ -123,7 +123,7 @@ func (r *Recorder) appendDurableLocked(e Entry, scan *ReceiptScan, advance func(
 		r: r, state: state, session: e.SessionID, pending: pending,
 		prev: r.lastDurableTicket, finished: make(chan struct{}),
 	}
-	if r.lastDurableTicket != nil {
+	if r.lastDurableTicket != nil && !r.lastDurableTicket.notified {
 		r.lastDurableTicket.next = ticket
 	}
 	r.lastDurableTicket = ticket

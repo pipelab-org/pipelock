@@ -2425,19 +2425,42 @@ func TestLegacyMaintenanceFlushesConfirmedDurableTicketsBeforeCheckpoint(t *test
 	}); err != nil {
 		t.Fatalf("legacy Record: %v", err)
 	}
+	// ticket was already notified by the checkpoint flush while still serving as
+	// lastDurableTicket; appending a follow-up ticket before ticket.Wait() must
+	// not attach a stale next link onto the already-notified ticket.
+	ticket2, err := rec.AppendDurableWithReceiptScanPreAdvance(Entry{
+		SessionID: "durable-session",
+		Type:      "request",
+		Summary:   "durable-2",
+	}, nil, nil)
+	if err != nil {
+		t.Fatalf("append durable-2: %v", err)
+	}
 	if err := ticket.Wait(); err != nil {
 		t.Fatalf("ticket.Wait: %v", err)
+	}
+	if err := ticket2.Wait(); err != nil {
+		t.Fatalf("ticket2.Wait: %v", err)
+	}
+	rec.mu.Lock()
+	staleNext := ticket.next
+	rec.mu.Unlock()
+	if staleNext != nil {
+		t.Fatal("already-notified ticket retained a stale next pointer to a later ticket")
 	}
 
 	observer.mu.Lock()
 	observed := append([]Entry(nil), observer.entries...)
 	observer.mu.Unlock()
 
-	if len(observed) != 3 {
-		t.Fatalf("observer saw %d entries (%+v), want 3 (durable-0, legacy-1, checkpoint without duplicates)", len(observed), observed)
+	if len(observed) != 4 {
+		t.Fatalf("observer saw %d entries (%+v), want 4 (durable-0, legacy-1, checkpoint, durable-2 without duplicates)", len(observed), observed)
 	}
 	if observed[2].Type != checkpointType {
-		t.Fatalf("observer entry[2].Type = %q, want trailing %q", observed[2].Type, checkpointType)
+		t.Fatalf("observer entry[2].Type = %q, want %q before durable-2", observed[2].Type, checkpointType)
+	}
+	if observed[3].Summary != "durable-2" {
+		t.Fatalf("observer entry[3].Summary = %q, want durable-2", observed[3].Summary)
 	}
 	if err := rec.Close(); err != nil {
 		t.Fatalf("Close: %v", err)
