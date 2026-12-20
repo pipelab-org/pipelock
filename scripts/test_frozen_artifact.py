@@ -176,7 +176,7 @@ class Fetch(unittest.TestCase):
         self.zip = self.bundle()
         self.run = {"id": 100, "run_attempt": 2, "head_sha": COMMIT, "head_branch": "main", "conclusion": "success",
                     "path": fa.WORKFLOW_PATH, "repository": {"full_name": fa.REPOSITORY}}
-        self.artifact = {"id": 5, "name": f"frozen-{COMMIT}-2", "expired": False, "workflow_run": {"id": 100}}
+        self.artifact = {"id": 5, "name": f"frozen-{COMMIT}", "expired": False, "workflow_run": {"id": 100}}
         self.seal()
 
     def bundle(self, binaries=True):
@@ -192,11 +192,6 @@ class Fetch(unittest.TestCase):
         self.artifact["digest"] = "sha256:" + hashlib.sha256(self.zip).hexdigest()
 
     def fetch(self):
-        def fake_gh_json(path):
-            if "/runs?" in path:
-                return {"workflow_runs": [self.run]}
-            return {"artifacts": [self.artifact]}
-
         def fake_run(cmd, check, stdout=None, **kwargs):
             stdout.write(self.zip)
             return subprocess.CompletedProcess(cmd, 0)
@@ -206,7 +201,9 @@ class Fetch(unittest.TestCase):
         def listing(path):
             if "/runs?" in path:
                 return {"workflow_runs": [self.run]}
-            return {"artifacts": self.artifacts if self.artifacts is not None else [self.artifact]}
+            self.assertIn(f"artifacts?name=frozen-{COMMIT}&", path)
+            artifacts = self.artifacts if self.artifacts is not None else [self.artifact]
+            return {"total_count": getattr(self, "total_count", len(artifacts)), "artifacts": artifacts}
 
         with mock.patch.object(fa, "gh_json", side_effect=listing), mock.patch.object(fa.subprocess, "run", fake_run):
             return fa.fetch(str(self.tmp / "nightly"))
@@ -254,15 +251,22 @@ class Fetch(unittest.TestCase):
         # Review R1-F3: attempt 3 reran only smoke; the freeze and its artifact are attempt 2's.
         self.run["run_attempt"] = 3
         run, artifact, manifest = self.fetch()
-        self.assertEqual((artifact["name"], manifest["run_attempt"]), (f"frozen-{COMMIT}-2", "2"))
+        self.assertEqual((artifact["name"], manifest["run_attempt"]), (f"frozen-{COMMIT}", "2"))
 
-    def test_attempt_outside_the_run_or_two_freezes_refuse(self):
-        self.artifact["name"] = f"frozen-{COMMIT}-4"
-        with self.assertRaisesRegex(fa.FrozenError, "names no attempt"):
+    def test_attempt_outside_the_run_or_two_artifacts_refuse(self):
+        # Review R2-F1: only the run's single (overwritten or reused) artifact counts.
+        self.run["run_attempt"] = 1
+        with self.assertRaisesRegex(fa.FrozenError, "not an attempt of run"):
             self.fetch()
-        self.artifact["name"] = f"frozen-{COMMIT}-2"
-        self.artifacts = [self.artifact, dict(self.artifact, id=6, name=f"frozen-{COMMIT}-1")]
+        self.run["run_attempt"] = 2
+        self.artifacts = [self.artifact, dict(self.artifact, id=6)]
         with self.assertRaisesRegex(fa.FrozenError, "no single unexpired"):
+            self.fetch()
+
+    def test_truncated_listing_refuses(self):
+        # Review R2-F2: a listing that does not show every matching artifact proves nothing.
+        self.total_count = 2
+        with self.assertRaisesRegex(fa.FrozenError, "listing is incomplete"):
             self.fetch()
 
     def test_trusted_repository_cannot_be_overridden(self):
@@ -272,10 +276,13 @@ class Fetch(unittest.TestCase):
         with self.assertRaises(SystemExit):
             fa.main(["fetch", str(self.tmp / "x"), "--repo", "someone/fork"])
 
-    def test_manifest_from_another_attempt_refuses(self):
-        self.run["run_attempt"] = 3
-        self.artifact["name"] = f"frozen-{COMMIT}-3"
-        with self.assertRaisesRegex(fa.FrozenError, "manifest run_attempt"):
+    def test_manifest_from_another_run_refuses(self):
+        manifest = json.loads((self.dist / "manifest.json").read_text())
+        manifest["run_id"] = "99"
+        (self.dist / "manifest.json").write_text(json.dumps(manifest))
+        self.zip = self.bundle()
+        self.seal()
+        with self.assertRaisesRegex(fa.FrozenError, "manifest run_id"):
             self.fetch()
         self.assertFalse((self.tmp / "nightly").exists())
 
@@ -302,7 +309,9 @@ class Workflow(unittest.TestCase):
         # Review R1-F3 and R1-F4.
         steps = self.jobs["artifact-smoke"]["steps"]
         download = next(s for s in steps if "download-artifact" in s.get("uses", ""))
-        self.assertEqual(download["with"]["name"], "frozen-${{ github.sha }}-${{ needs.freeze.outputs.attempt }}")
+        self.assertEqual(download["with"]["name"], "frozen-${{ github.sha }}")
+        upload = next(s for s in self.jobs["freeze"]["steps"] if "upload-artifact" in s.get("uses", ""))
+        self.assertEqual((upload["with"]["name"], upload["with"]["overwrite"]), ("frozen-${{ github.sha }}", True))
         run = next(s for s in steps if s.get("name") == "Check and run the frozen bytes")
         self.assertEqual(run["env"]["ATTEMPT_WANT"], "${{ needs.freeze.outputs.attempt }}")
         self.assertIn('--run-attempt "$ATTEMPT_WANT" | tr -d \'\\r\'', run["run"])

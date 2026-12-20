@@ -137,9 +137,10 @@ def gh_json(*args):
 
 def fetch(dest):
     """Newest accepted nightly: a successful push run of ci.yaml on main in pipelab-org/pipelock,
-    the one freeze artifact that run produced (a rerun of failed jobs reuses the attempt that
-    froze it), GitHub's recorded artifact digest, and a manifest bound to the same commit, run
-    and attempt. Everything is checked in a fresh directory; dest must not exist yet."""
+    the run's one frozen artifact (ci.yaml overwrites it on a full rerun and reuses it on a
+    rerun of failed jobs, so it is the build that run's smoke jobs checked), GitHub's recorded
+    artifact digest, and a manifest bound to the same commit and run and to an attempt of it.
+    Everything is checked in a fresh directory; dest must not exist yet."""
     repo = REPOSITORY
     if os.path.lexists(dest):
         raise FrozenError(f"{dest} already exists; fetch into a new directory")
@@ -148,17 +149,16 @@ def fetch(dest):
         if (run.get("path") != WORKFLOW_PATH or run.get("head_branch") != "main"
                 or run.get("conclusion") != "success" or run["repository"]["full_name"] != repo):
             continue
-        prefix = f"frozen-{run['head_sha']}-"
-        listed = gh_json(f"repos/{repo}/actions/runs/{run['id']}/artifacts?per_page=100")
-        artifacts = [a for a in listed.get("artifacts", []) if str(a.get("name", "")).startswith(prefix)]
+        name = f"frozen-{run['head_sha']}"
+        listed = gh_json(f"repos/{repo}/actions/runs/{run['id']}/artifacts?name={name}&per_page=100")
+        artifacts = [a for a in listed.get("artifacts", []) if a.get("name") == name]
+        if listed.get("total_count") != len(listed.get("artifacts", [])):
+            raise FrozenError(f"run {run['id']}: artifact listing is incomplete")
         if not artifacts:
             continue
         if len(artifacts) != 1 or artifacts[0].get("expired"):
-            raise FrozenError(f"run {run['id']} has no single unexpired freeze artifact")
+            raise FrozenError(f"run {run['id']} has no single unexpired frozen artifact")
         artifact = artifacts[0]
-        attempt = artifact["name"][len(prefix):]
-        if not attempt.isdigit() or not 1 <= int(attempt) <= int(run["run_attempt"]):
-            raise FrozenError(f"artifact {artifact['name']} names no attempt of run {run['id']}")
         if (artifact.get("workflow_run") or {}).get("id") != run["id"] or not str(artifact.get("digest", "")).startswith("sha256:"):
             raise FrozenError(f"artifact {artifact.get('id')} is not bound to run {run['id']}")
         parent = os.path.dirname(os.path.abspath(dest))
@@ -177,7 +177,10 @@ def fetch(dest):
                     if not target.startswith(staged + os.sep):
                         raise FrozenError(f"{member}: path leaves the destination")
                 bundle.extractall(staged)
-            manifest = load_manifest(staged, commit=run["head_sha"], run_id=run["id"], run_attempt=attempt)
+            manifest = load_manifest(staged, commit=run["head_sha"], run_id=run["id"])
+            attempt = str(manifest.get("run_attempt", ""))
+            if not attempt.isdigit() or not 1 <= int(attempt) <= int(run["run_attempt"]):
+                raise FrozenError(f"manifest names attempt {attempt!r}, not an attempt of run {run['id']}")
             for goos, goarch in TARGETS:
                 verify(staged, goos, goarch)
             os.rename(staged, dest)

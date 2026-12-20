@@ -2466,8 +2466,10 @@ jobs:
     timeout-minutes: 20
     permissions:
       contents: read
-    # A rerun of failed jobs reuses a successful freeze, so smoke binds to the
-    # attempt that froze, not its own.
+    # One frozen artifact per run. A full rerun overwrites it; a rerun of failed
+    # jobs reuses the successful freeze and its artifact, so smoke binds the
+    # manifest to the attempt that froze, not its own. Either way the run's only
+    # frozen artifact is the one its smoke jobs checked.
     outputs:
       version: ${{ steps.manifest.outputs.version }}
       attempt: ${{ steps.manifest.outputs.attempt }}
@@ -2536,7 +2538,8 @@ jobs:
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: frozen-${{ github.sha }}-${{ github.run_attempt }}
+          name: frozen-${{ github.sha }}
+          overwrite: true
           path: |
             dist/manifest.json
             dist/*/pipelock
@@ -2574,7 +2577,7 @@ jobs:
 
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: frozen-${{ github.sha }}-${{ needs.freeze.outputs.attempt }}
+          name: frozen-${{ github.sha }}
           path: ${{ runner.temp }}/frozen
 
       - name: Check and run the frozen bytes
