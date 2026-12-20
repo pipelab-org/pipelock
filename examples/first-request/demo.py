@@ -59,12 +59,15 @@ def command(args, *, timeout, **kwargs):
     if _pending is not None:
         raise SystemExit(128 + _pending)
     with subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                          stderr=subprocess.PIPE, **kwargs) as child:
+                          stderr=subprocess.PIPE, start_new_session=True, **kwargs) as child:
         try:
             output, _ = interruptible(child.communicate, timeout=timeout)
-        finally:
-            if child.poll() is None:
-                child.kill()
+        except BaseException:
+            # Stop tools spawned by the command before the context reaps its leader.
+            if child.returncode is None:
+                with suppress(ProcessLookupError):
+                    os.killpg(child.pid, signal.SIGKILL)
+            raise
         if child.returncode:
             raise subprocess.CalledProcessError(child.returncode, args)
         return output
@@ -320,6 +323,11 @@ Pipelock · Playground book lookup
 
 
 def main():
+    code = run_cli()
+    return 128 + _pending if _pending is not None else code
+
+
+def run_cli():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--details", action="store_true", help="show the evidence immediately")
     parser.add_argument("--status-only", action="store_true", help="simulate a tool that returns only an HTTP status")
@@ -354,7 +362,7 @@ def main():
                 print(result.details)
     elif not args.report:
         print("Use --details to see evidence for a new run.")
-    return 128 + _pending if _pending is not None else result.code
+    return result.code
 
 
 if __name__ == "__main__":

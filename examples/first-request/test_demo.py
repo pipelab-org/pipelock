@@ -6,6 +6,7 @@ import io
 import json
 import os
 from pathlib import Path
+import select
 import signal
 import socket
 import subprocess
@@ -208,7 +209,7 @@ class FirstRequest(unittest.TestCase):
 
     def test_signal_during_command_start(self):
         # Stand in for the build and interrupt before Popen returns to its caller.
-        with subprocess.Popen(["sleep", "30"]) as child:
+        with subprocess.Popen(["sleep", "30"], start_new_session=True) as child:
             def start(*args, **kwargs):
                 demo.request_stop(signal.SIGTERM, None)
                 return child
@@ -222,6 +223,43 @@ class FirstRequest(unittest.TestCase):
                 self.assertIsNotNone(child.returncode)
             finally:
                 child.kill()
+
+    def test_interrupted_command_stops_descendant(self):
+        # The background sleep holds stdout open until it exits.
+        with contextlib.ExitStack() as cleanup:
+            pipes = []
+
+            def interrupt(child, **kwargs):
+                self.assertEqual(child.stdout.readline(), b"ready\n")
+                pipes.append(cleanup.enter_context(os.fdopen(os.dup(child.stdout.fileno()), "rb")))
+                demo.request_stop(signal.SIGTERM, None)
+
+            with patch.object(demo, "_pending", None), patch.object(
+                subprocess.Popen, "communicate", interrupt
+            ), self.assertRaises(SystemExit):
+                demo.command(["sh", "-c", "sleep 3 & echo ready; wait"], timeout=5)
+            self.assertTrue(select.select(pipes, [], [], 1)[0])
+            self.assertEqual(pipes[0].read(1), b"")
+
+    def test_report_error_exit_status(self):
+        result = demo.Result(0, "ok", "details")
+        for sig, expected in ((None, 4), (signal.SIGHUP, 129)):
+            def fail(*args):
+                if sig is not None:
+                    demo.request_stop(sig, None)
+                raise OSError
+
+            with (
+                self.subTest(sig=sig),
+                tempfile.TemporaryDirectory() as tmp,
+                patch.object(demo, "_pending", None),
+                patch.object(demo, "run_demo", return_value=result),
+                patch.object(demo, "report", fail),
+                patch.object(sys, "argv", ["demo.py", "--report", str(Path(tmp) / "result.html")]),
+                contextlib.redirect_stdout(io.StringIO()),
+                contextlib.redirect_stderr(io.StringIO()),
+            ):
+                self.assertEqual(demo.main(), expected)
 
     def test_signal_during_report(self):
         result = demo.Result(0, "ok", "details")
