@@ -66,7 +66,7 @@ The per-primitive prior-art mapping lives at
 | [`cmd/pipelock-verifier/`](https://github.com/pipelab-org/pipelock/tree/main/cmd/pipelock-verifier) | Standalone verifier binary (no network surface, drop-in for CI). |
 | [`sdk/verifiers/ts/`](https://github.com/pipelab-org/pipelock/tree/main/sdk/verifiers/ts) | TypeScript verifier. |
 | [`sdk/verifiers/rust/`](https://github.com/pipelab-org/pipelock/tree/main/sdk/verifiers/rust) | Rust verifier. |
-| [`pipelock-verify-python`](https://github.com/luckyPipewrench/pipelock-verify-python) | Python verifier, `pip install pipelock-verify`. |
+| [`pipelock-verify-python`](https://github.com/pipelab-org/pipelock-verify-python) | Python verifier, `pip install pipelock-verify`. |
 | [`sdk/conformance/testdata/`](https://github.com/pipelab-org/pipelock/tree/main/sdk/conformance/testdata) | Cross-language conformance fixtures. |
 | [`sdk/audit-packet/`](https://github.com/pipelab-org/pipelock/tree/main/sdk/audit-packet) | Audit Packet v0 schema (locked) and Go bindings. |
 | https://pipelab.org/schemas/audit-packet-v0.schema.json | Audit Packet v0 JSON Schema, served. |

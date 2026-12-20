@@ -235,7 +235,7 @@ Receipt mode verifies both signed receipt subsequences and checks the recorder h
 
 A valid receipt prefix prints `VALID PREFIX, END UNPROVEN` and exits 3. Exit 0 requires proof of the endpoint for the declared scope: a terminal signed `session_close` binding the final head, sequence, and count; a whole-recorder transcript root covered by its trailing signed checkpoint (both only in a per-run session); a complete receipt-group close; or an independently known final receipt hash or sequence supplied with `--expect-head` or `--expect-seq`. A signer key establishes trust in the signer, not the endpoint. Restart links and recovery seals don't prove an end.
 
-A run's EvidenceReceipt v2 chain has no terminal record, so in receipt-chain mode a single-chain recorder run that recorded v2 receipts reports `VALID PREFIX, END UNPROVEN` and exits 3 even after a clean shutdown. A directory written with `flight_recorder.receipt_chains` above 1 is checked as a receipt group instead, and a closed group that verifies exits 0 with `GROUP_VALID`. Verify a recorder directory with `pipelock verify-receipt --chain <dir> --whole-recorder`, which proves the end from the run's transcript root. The standalone `pipelock-verifier`, the TypeScript and Rust verifiers, and the in-repository Python reference verifier have no whole-recorder mode; with them, pin the end with `--expect-head` or `--expect-seq` from an independently retained head, or accept the prefix explicitly with `--allow-prefix`. The published PyPI package `pipelock-verify` 0.4.1 has none of these options. It checks only the ActionReceipt v1 chain in a recorder file, has no end proof, and exits 0 when that chain verifies, so its result doesn't replace `--whole-recorder`.
+A run's EvidenceReceipt v2 chain has no terminal record, so in receipt-chain mode a single-chain recorder run that recorded v2 receipts reports `VALID PREFIX, END UNPROVEN` and exits 3 even after a clean shutdown. A directory written with `flight_recorder.receipt_chains` above 1 is checked as a receipt group instead, and a closed group that verifies exits 0 with `GROUP_VALID`. Verify a recorder directory with `pipelock verify-receipt --chain <dir> --whole-recorder`, which proves the end from the run's transcript root. The standalone `pipelock-verifier`, the TypeScript and Rust verifiers, and the in-repository Python reference verifier have no whole-recorder mode; with them, pin the end with `--expect-head` or `--expect-seq` from an independently retained head, or accept the prefix explicitly with `--allow-prefix`. The published PyPI package `pipelock-verify` 0.5.0 lacks these options on its v1/v2 chain reader. That reader checks the ActionReceipt v1 and EvidenceReceipt v2 chains in a recorder file, has no v1/v2 chain end proof, and exits 0 when those chains verify, so its result doesn't replace `--whole-recorder` (its separate `pipelock-verify v3` reader accepts `--expect-head` and `--expect-seq` pins on v3 streams).
 
 Pipelock has recorded each run under its own per-run session (`<base>.run.<id>`) since v3.6.0. Older releases recorded every run under one shared session such as `proxy` and resumed that chain after each restart, so a close or seal there doesn't show that nothing came after it. Those chains exit 3. In receipt-chain mode, pin the endpoint with `--expect-head` or `--expect-seq`. Under `--whole-recorder` a receipt pin can't authenticate the recorder entries, so it never proves the end there; use `--allow-prefix` to accept the prefix.
 
@@ -349,7 +349,7 @@ error, including a directory with several chains and no `--session`.
 
 ### Receipt groups with multiple chains
 
-Set `flight_recorder.receipt_chains` to 2–32 to enable signed receipt groups. The Go, TypeScript, Rust, and in-repository Python verifiers check the complete group with pinned signer keys. The published PyPI package `pipelock-verify` 0.4.1 verifies the ActionReceipt v1 chain in each shard file, but not the EvidenceReceipt v2 chain or the group; use `pipelock verify-receipt`, `pipelock-verifier`, `@pipelock/verifier-ts` 0.6.15 or `pipelock-verifier-rs` 0.6.15 for group evidence. The default of one chain keeps the existing single-chain format.
+Set `flight_recorder.receipt_chains` to 2–32 to enable signed receipt groups. The Go, TypeScript, Rust, and in-repository Python verifiers check the complete group with pinned signer keys. The published PyPI package `pipelock-verify` 0.5.0 verifies ActionReceipt v1 and EvidenceReceipt v2 chains in a standalone file starting at sequence zero, not the group or later rotated shard files that begin after sequence zero; use `pipelock verify-receipt`, `pipelock-verifier`, `@pipelock/verifier-ts` 0.6.23 or `pipelock-verifier-rs` 0.6.23 for group evidence. The default of one chain keeps the existing single-chain format.
 
 With `flight_recorder.receipt_chains > 1`, one process writes several independent run sessions. A signed group opening lists their exact session IDs and signer. Each shard has its own signed `session_open`, action and evidence receipts, `session_close`, transcript root, and final checkpoint. The signed group close names every final shard head. A restarted process writes a new group and a signed transition to its predecessor.
 
@@ -927,7 +927,7 @@ surface that fits your downstream audit pipeline:
 | Go (in-tree reference) | `sdk/audit-packet/` and `cmd/pipelock-verifier/` | Server-side audit pipelines, CI workflows, EvidenceReceipt v2 receipt/chain verification |
 | TypeScript | [`sdk/verifiers/ts/`](../../sdk/verifiers/ts/) | Node-based audit / SIEM, browser-side evidence inspection |
 | Rust | [`sdk/verifiers/rust/`](../../sdk/verifiers/rust/) | Embedded use, audit-platform sidecars, no-runtime environments |
-| Python (companion) | [`pipelock-verify-python`](https://github.com/luckyPipewrench/pipelock-verify-python) | Python-based audit pipelines and Jupyter analysis. Verifies ActionReceipt v1 chains and individual EvidenceReceipt v2 envelopes; install from PyPI as `pipelock-verify`. It doesn't verify receipt groups or chain end proof. |
+| Python (companion) | [`pipelock-verify-python`](https://github.com/pipelab-org/pipelock-verify-python) | Python-based audit pipelines and Jupyter analysis. Verifies ActionReceipt v1 and EvidenceReceipt v2 chains, individual v1 and v2 receipts, and v3-core evidence (`pipelock-verify v3` in 0.5.0 and later); install from PyPI as `pipelock-verify`. It doesn't verify receipt groups or v1/v2 chain end proof; its `v3` reader accepts `--expect-head` and `--expect-seq` stream pins. |
 | Browser wasm (Go implementation) | `cmd/pipelock-verifier-wasm/` | In-browser receipt and chain verification without treating wasm as an independent fifth implementation |
 
 The browser group verifier accepts ZIP bundles up to 8 MiB compressed and 32 MiB uncompressed, with a 32 MiB limit per entry. Larger bundles report `GROUP_INCOMPLETE` with an unsupported-size message. Use a host verifier for those bundles; host native AEL streams have a 256 MiB file limit.
@@ -941,14 +941,14 @@ For TypeScript and Rust CLI directory verification, `--dir` defaults to the lega
 
 ### Receipt v3 readers
 
-This table describes Pipelock 3.9.0 and later. Older Pipelock release binaries and the published `pipelock-verify` package do not read v3. Check the provenance of your verifier build before using it to appraise v3 evidence.
+This table describes Pipelock 3.9.0 and later. Older Pipelock release binaries and `pipelock-verify` releases before 0.5.0 do not read v3. Check the provenance of your verifier build before using it to appraise v3 evidence.
 
 | Reader (3.9.0) | V3-only evidence | Directory with both legacy and v3 evidence |
 |---|---|---|
 | `pipelock verify-receipt --chain <dir>` | Verifies | Verifies the v3 streams and checks legacy evidence against the cutover inventory |
 | Standalone Go `pipelock-verifier chain --dir <dir>` | Verifies | Verifies the v3 streams and checks legacy evidence against the cutover inventory |
 | Browser wasm verifier built from this source | Verifies within browser limits | Verifies within browser limits |
-| In-tree TypeScript, Rust, and Python v3 readers | Verify | Return `USE_HOST_VERIFIER` as an unsupported finding. Use `pipelock verify-receipt --chain <dir>`. |
+| TypeScript (`@pipelock/verifier-ts`), Rust (`pipelock-verifier-rs`), and Python (`pipelock-verify` 0.5.0 and later) v3 readers | Verify v3-core | Return `USE_HOST_VERIFIER` as an unsupported finding (exit 3 unless an invalid finding forces exit 1). Use `pipelock verify-receipt --chain <dir>`. |
 
 The TypeScript, Rust, and Python implementations also return `USE_HOST_VERIFIER` when a stream pins a non-empty cutover inventory, even if you pass only v3 stream files. They have separate commands or APIs for legacy evidence. The browser v3 verifier returns `USE_HOST_VERIFIER` when its input exceeds its archive limits. See the [v3 result and exit codes](../cli/verify-receipt.md#receipt-v3).
 
@@ -1016,13 +1016,13 @@ go test ./sdk/conformance/ -run TestGenerateGoldenFiles -update
 5. Reject `broken-chain.jsonl`: chain verification must fail at seq 3.
 
 A reference Python verifier is available at
-[pipelock-verify-python](https://github.com/luckyPipewrench/pipelock-verify-python).
+[pipelock-verify-python](https://github.com/pipelab-org/pipelock-verify-python).
 First-party TypeScript and Rust verifiers ship in-tree under
 `sdk/verifiers/ts/` and `sdk/verifiers/rust/`; the standalone
 `pipelock-verifier` Go CLI ships under `cmd/pipelock-verifier/`. The Go,
 TypeScript, and Rust implementations validate the same canonical conformance
-vectors; the Python companion continues to cover the v1 chain surface noted
-above.
+vectors; the Python companion covers the ActionReceipt v1, EvidenceReceipt v2,
+and Receipt v3-core surfaces noted above. Its v3 reader accepts `--expect-head` and `--expect-seq` pins to prove each pinned stream's endpoint; receipt groups and v1/v2 chain end proof remain unsupported.
 
 ## Exporting the signer key
 

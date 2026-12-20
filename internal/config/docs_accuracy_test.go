@@ -98,7 +98,8 @@ func TestDocsDeclareLiveStatsAndDefaults(t *testing.T) {
 		guide := readDocAccuracyFile(t, root, "docs/guides/receipt-verification.md")
 		mustContain(t, guide, "`USE_HOST_VERIFIER`")
 		mustContain(t, guide, "[reader inventory](../security/receipt-readers.json)")
-		mustContain(t, guide, "the published `pipelock-verify` package do not read v3")
+		mustContain(t, guide, "`pipelock-verify` releases before 0.5.0 do not read v3")
+		mustContain(t, guide, "`pipelock-verify` 0.5.0 and later")
 	})
 
 	t.Run("chart and sidecar recipe memory limit parity", func(t *testing.T) {
