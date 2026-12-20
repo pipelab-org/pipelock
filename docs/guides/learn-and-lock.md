@@ -364,4 +364,4 @@ Pipelock watches the active-manifest store directory (fsnotify, 100ms debounce, 
 - [`docs/configuration.md`](../configuration.md#learn-and-lock) — `learn` configuration reference.
 - [`docs/guides/receipt-transports.md`](receipt-transports.md) — verifying receipts externally.
 - [`docs/guides/federation.md`](federation.md) — cross-org envelope verification (independent of contracts).
-- [`pipelock-verify-python`](https://github.com/luckyPipewrench/pipelock-verify-python) — external Python verifier; verifies individual EvidenceReceipt v2 envelopes.
+- [`pipelock-verify-python`](https://github.com/pipelab-org/pipelock-verify-python) — external Python verifier; verifies ActionReceipt v1 and EvidenceReceipt v2 chains, individual v1 and v2 envelopes, and Receipt v3-core evidence without receipt groups or end proof.

@@ -188,7 +188,7 @@ EVIDENCE_FILE="$(find evidence -maxdepth 1 -type f -name 'evidence-proxy.run.*-0
 ```
 
 ```bash
-pip install pipelock-verify
+pip install 'pipelock-verify>=0.5.0'
 python -m pipelock_verify "$EVIDENCE_FILE" --key <public-key-hex>
 ```
 

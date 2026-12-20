@@ -1811,8 +1811,8 @@
       "path": "docs/guides/detection-integration.md",
       "pattern": "(?<![A-Za-z0-9.])(?P<value>v?0\\.5\\.0)(?![A-Za-z0-9-]|\\.[0-9])",
       "expected": "0.5.0",
-      "count": 1,
-      "reason": "Minimum published pipelock-verify version for Receipt v3-core verification; a fixed historical boundary.",
+      "count": 2,
+      "reason": "Minimum published pipelock-verify version for v1/v2 chain and Receipt v3-core verification; a fixed historical boundary.",
       "format": "version"
     },
     {

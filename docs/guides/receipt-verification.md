@@ -948,7 +948,7 @@ This table describes Pipelock 3.9.0 and later. Older Pipelock release binaries a
 | `pipelock verify-receipt --chain <dir>` | Verifies | Verifies the v3 streams and checks legacy evidence against the cutover inventory |
 | Standalone Go `pipelock-verifier chain --dir <dir>` | Verifies | Verifies the v3 streams and checks legacy evidence against the cutover inventory |
 | Browser wasm verifier built from this source | Verifies within browser limits | Verifies within browser limits |
-| TypeScript (`@pipelock/verifier-ts`), Rust (`pipelock-verifier-rs`), and Python (`pipelock-verify` 0.5.0 and later) v3 readers | Verify v3-core | Return `USE_HOST_VERIFIER` as an unsupported finding (exit 3). Use `pipelock verify-receipt --chain <dir>`. |
+| TypeScript (`@pipelock/verifier-ts`), Rust (`pipelock-verifier-rs`), and Python (`pipelock-verify` 0.5.0 and later) v3 readers | Verify v3-core | Return `USE_HOST_VERIFIER` as an unsupported finding (exit 3 unless an invalid finding forces exit 1). Use `pipelock verify-receipt --chain <dir>`. |
 
 The TypeScript, Rust, and Python implementations also return `USE_HOST_VERIFIER` when a stream pins a non-empty cutover inventory, even if you pass only v3 stream files. They have separate commands or APIs for legacy evidence. The browser v3 verifier returns `USE_HOST_VERIFIER` when its input exceeds its archive limits. See the [v3 result and exit codes](../cli/verify-receipt.md#receipt-v3).
 
@@ -1016,13 +1016,13 @@ go test ./sdk/conformance/ -run TestGenerateGoldenFiles -update
 5. Reject `broken-chain.jsonl`: chain verification must fail at seq 3.
 
 A reference Python verifier is available at
-[pipelock-verify-python](https://github.com/luckyPipewrench/pipelock-verify-python).
+[pipelock-verify-python](https://github.com/pipelab-org/pipelock-verify-python).
 First-party TypeScript and Rust verifiers ship in-tree under
 `sdk/verifiers/ts/` and `sdk/verifiers/rust/`; the standalone
 `pipelock-verifier` Go CLI ships under `cmd/pipelock-verifier/`. The Go,
 TypeScript, and Rust implementations validate the same canonical conformance
-vectors; the Python companion continues to cover the v1 chain surface noted
-above.
+vectors; the Python companion covers the ActionReceipt v1, EvidenceReceipt v2,
+and Receipt v3-core surfaces noted above, without receipt groups or end proof.
 
 ## Exporting the signer key
 
