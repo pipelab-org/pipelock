@@ -534,7 +534,17 @@ func analyzeDoctorInertExemptions(cfg *config.Config) []ConfigSemanticFinding {
 				ConfigScopeRequestBodyIgnoreHeaders,
 				header,
 				requestHeaderIgnoreListInertDetail(cfg.RequestBodyScanning),
-				"enable request_body_scanning with scan_headers=true and header_mode=all to make ignore_headers effective, or remove the unused header exemption",
+				"enable request_body_scanning with scan_headers=true and header_mode=all to skip non-core patterns; the immutable core DLP floor still applies to forwarded headers, or remove the unused header exemption",
+			))
+		}
+	} else {
+		for _, header := range operatorAddedHeaderNames(cfg.RequestBodyScanning.IgnoreHeaders, defaultRequestBodyIgnoreHeaders()) {
+			findings = append(findings, newConfigSemanticFinding(
+				ConfigSemanticKindAdvisory,
+				ConfigScopeRequestBodyIgnoreHeaders,
+				header,
+				"request_body_scanning.ignore_headers skips non-core DLP patterns; the immutable core DLP floor still applies to forwarded header values",
+				"remove this ignore_headers entry if full DLP inspection is intended",
 			))
 		}
 	}

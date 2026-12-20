@@ -124,8 +124,8 @@ const (
 
 // Header mode constants for request body scanning.
 const (
-	HeaderModeSensitive = "sensitive" // scan only explicitly listed headers
-	HeaderModeAll       = "all"       // scan all headers except ignore list
+	HeaderModeSensitive = "sensitive" // full DLP on listed headers; core DLP on other forwarded values
+	HeaderModeAll       = "all"       // full DLP except ignore list; core DLP on every forwarded value
 )
 
 // MCP tool provenance verification mode constants.
@@ -1599,9 +1599,9 @@ type RequestBodyScanning struct {
 	MaxBodyBytes              int                               `yaml:"max_body_bytes"`                                                             // fail-closed above this limit
 	ScanHeaders               bool                              `yaml:"scan_headers"`                                                               // scan request headers for DLP
 	IssuerBoundSessionCookies bool                              `yaml:"issuer_bound_session_cookies" json:"issuer_bound_session_cookies,omitempty"` // default true; skip cookie pairs returned to their intercepted HTTPS issuer
-	HeaderMode                string                            `yaml:"header_mode"`                                                                // "sensitive" (listed headers) or "all" (everything except ignore list)
-	SensitiveHeaders          []string                          `yaml:"sensitive_headers"`                                                          // headers to scan in sensitive mode
-	IgnoreHeaders             []string                          `yaml:"ignore_headers"`                                                             // headers to skip in all mode
+	HeaderMode                string                            `yaml:"header_mode"`                                                                // full DLP selection: "sensitive" or "all"; forwarded values retain core DLP
+	SensitiveHeaders          []string                          `yaml:"sensitive_headers"`                                                          // headers receiving full DLP in sensitive mode
+	IgnoreHeaders             []string                          `yaml:"ignore_headers"`                                                             // headers skipping non-core DLP in all mode; forwarded values retain core DLP
 	ContentEntropyEnabled     bool                              `yaml:"content_entropy_enabled"`                                                    // per-message opaque high-entropy body/frame detection
 	ContentEntropyAction      string                            `yaml:"content_entropy_action"`                                                     // warn, block
 	ContentEntropyThreshold   float64                           `yaml:"content_entropy_threshold"`                                                  // Shannon entropy bits per character (0,8]; non-positive fails validation while enabled

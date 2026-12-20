@@ -487,6 +487,19 @@ func (s *Scanner) matchDecodedCoreNormalized(decoded, decodedViewLabel string, s
 	})
 }
 
+// ScanTextForCoreDLP checks only immutable core credential patterns. Configuration
+// exclusions do not affect this floor. An interrupted scan retains any findings
+// but cannot establish that the text is clean.
+func (s *Scanner) ScanTextForCoreDLP(ctx context.Context, text string) TextDLPResult {
+	memo := &decodingMemo{scanCtx: ctx, scanStop: ctx.Err() == nil}
+	matches := s.scanCoreDLPWithDecodes(text, memo)
+	if memo.inspectionIncomplete() {
+		matches = append(matches, uninspectableEncodedContentMatch())
+	}
+	incomplete := ctx.Err() != nil
+	return TextDLPResult{Clean: len(matches) == 0 && !incomplete, Matches: matches, Incomplete: incomplete}
+}
+
 // scanCoreDLP runs core DLP patterns against text. Returns matches found by
 // core patterns only.
 func (s *Scanner) scanCoreDLP(text string) []TextDLPMatch {

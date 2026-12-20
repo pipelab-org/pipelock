@@ -532,14 +532,14 @@ func TestDoctorConfigSemantics(t *testing.T) {
 			wantWarn: 0,
 		},
 		{
-			name: "request header ignore entry NOT flagged in all header mode",
+			name: "request header ignore entry advisory in all header mode",
 			mutate: func(cfg *config.Config) {
 				cfg.RequestBodyScanning.Enabled = true
 				cfg.RequestBodyScanning.ScanHeaders = true
 				cfg.RequestBodyScanning.HeaderMode = config.HeaderModeAll
 				cfg.RequestBodyScanning.IgnoreHeaders = []string{"X-Provider-Trace"}
 			},
-			wantWarn: 0,
+			wantWarn: 1,
 		},
 		{
 			name: "query entropy param exclusion with complete metadata is NOT flagged",
@@ -821,7 +821,7 @@ func TestConfigSemanticHelperBranches(t *testing.T) {
 		t.Fatalf("operatorAddedStrings = %v, want [tls.vendor.example]", added)
 	}
 
-	headers := operatorAddedHeaderNames([]string{"", "accept", "X-Provider-Trace"}, defaultRequestBodyIgnoreHeaders())
+	headers := operatorAddedHeaderNames([]string{"", "accept-encoding", "X-Provider-Trace"}, defaultRequestBodyIgnoreHeaders())
 	if len(headers) != 1 || headers[0] != "X-Provider-Trace" {
 		t.Fatalf("operatorAddedHeaderNames = %v, want [X-Provider-Trace]", headers)
 	}
@@ -1002,7 +1002,7 @@ request_body_scanning:
   scan_headers: true
   header_mode: all
   ignore_headers:
-    - Accept
+    - Accept-Encoding
 `
 	if err := os.WriteFile(cfgPath, []byte(body), 0o600); err != nil {
 		t.Fatal(err)
@@ -1015,7 +1015,7 @@ request_body_scanning:
 	findings := AnalyzeConfigSemantics(cfg)
 	for _, finding := range findings {
 		if finding.Scope == "request_body_scanning.ignore_headers" &&
-			finding.Subject == "accept" &&
+			finding.Subject == "accept-encoding" &&
 			finding.Kind == ConfigSemanticKindInert {
 			t.Fatalf("default header was flagged inert: %+v", finding)
 		}
@@ -1120,5 +1120,28 @@ func TestDoctorResponseExemptWithScannerOffIsAdvisory(t *testing.T) {
 	}
 	if !found {
 		t.Fatal("no response exempt_domains finding")
+	}
+}
+
+func TestDoctorConfigSemanticsForwardedIgnoreHeaders(t *testing.T) {
+	for _, mode := range []string{config.HeaderModeSensitive, config.HeaderModeAll} {
+		for _, header := range []string{"User-Agent", "Accept", "Content-Type", "X-Provider-Trace"} {
+			cfg := config.Defaults()
+			cfg.ApplyDefaults()
+			cfg.RequestBodyScanning.HeaderMode = mode
+			cfg.RequestBodyScanning.IgnoreHeaders = []string{header}
+			found := false
+			for _, finding := range AnalyzeConfigSemantics(cfg) {
+				if finding.Scope == ConfigScopeRequestBodyIgnoreHeaders && finding.Subject == strings.ToLower(header) {
+					found = true
+					if !strings.Contains(finding.Detail+finding.Next, "immutable core DLP floor") {
+						t.Fatalf("warning omits core floor: %+v", finding)
+					}
+				}
+			}
+			if !found {
+				t.Fatalf("missing forwarded header warning for %s in %s", header, mode)
+			}
+		}
 	}
 }
