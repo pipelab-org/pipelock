@@ -1495,20 +1495,24 @@ class TestReleaseArtifacts(unittest.TestCase):
         published_at = index_of('if published="$(assets)"; then')
         unreadable_at = index_of('if [ -z "$published" ]; then')
         compare_at = index_of('if [ "$published" != "$bound" ]; then')
-        redraft_at = [i for i, text in enumerate(promotion_lines)
-                      if text == 'gh release edit "$GITHUB_REF_NAME" --draft=true']
         # An unreadable listing is unknown, and a changed one is a swap: both
-        # return the release to draft and fail (review R6-F1).
-        self.assertEqual(len(redraft_at), 2)
+        # return the release to draft and fail (review R6-F1), whatever
+        # was_draft says. A failed withdrawal is reported, not silent.
+        withdraw_at = index_of('if gh release edit "$GITHUB_REF_NAME" --draft=true; then')
+        self.assertEqual(promotion_lines[withdraw_at - 1], "withdraw() {")
+        self.assertIn("may still be public", promotion_lines[withdraw_at + 3])
+        withdraw_calls = [i for i, text in enumerate(promotion_lines) if text == 'state="$(withdraw)"']
+        self.assertEqual(len(withdraw_calls), 2)
         self.assertLess(bound_at, bind_at)
         self.assertLess(bind_at, undraft_at[0])
         self.assertLess(undraft_at[0], published_at)
         self.assertLess(published_at, unreadable_at)
-        self.assertEqual(redraft_at[0], unreadable_at + 1)
+        self.assertEqual(withdraw_calls[0], unreadable_at + 1)
         self.assertEqual(promotion_lines[unreadable_at + 4], "exit 1")
-        self.assertLess(redraft_at[0], compare_at)
-        self.assertEqual(redraft_at[1], compare_at + 1)
-        self.assertEqual(promotion_lines[redraft_at[1] + 2], "exit 1")
+        self.assertLess(withdraw_calls[0], compare_at)
+        self.assertEqual(withdraw_calls[1], compare_at + 1)
+        self.assertEqual(promotion_lines[compare_at + 5], "exit 1")
+        self.assertNotIn("was_draft", "\n".join(promotion_lines[unreadable_at:compare_at + 6]))
         self.assertNotIn('published="$(assets)"', promotion_lines)
         self.assertIn("[.assets[] | [.name, .id, .size, .digest]] | sort", promotion_steps[0])
 

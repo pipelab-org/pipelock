@@ -1695,15 +1695,27 @@ jobs:
             published=""
             sleep $((attempt * 5))
           done
+          # The withdrawal itself can fail (for example during an API outage);
+          # the error then says the release may still be public, and the step
+          # still fails.
+          withdraw() {
+            if gh release edit "$GITHUB_REF_NAME" --draft=true; then
+              echo "it is back in draft"
+            else
+              echo "returning it to draft also failed, so it may still be public"
+            fi
+          }
           if [ -z "$published" ]; then
-            gh release edit "$GITHUB_REF_NAME" --draft=true
-            echo "::error::could not read ${GITHUB_REF_NAME}'s assets after publication; it is back in draft. Compare gh release view ${GITHUB_REF_NAME} --json assets with the bound listing below, then rerun this job to republish"
+            state="$(withdraw)"
+            echo "::error::could not read ${GITHUB_REF_NAME}'s assets after publication; ${state}. Compare gh release view ${GITHUB_REF_NAME} --json assets with the bound listing below, then rerun this job to republish"
             echo "bound listing: $bound"
             exit 1
           fi
           if [ "$published" != "$bound" ]; then
-            gh release edit "$GITHUB_REF_NAME" --draft=true
-            echo "::error::release assets changed between the frozen-bytes binding and publication; ${GITHUB_REF_NAME} is back in draft"
+            state="$(withdraw)"
+            echo "::error::release assets changed between the frozen-bytes binding and publication; ${GITHUB_REF_NAME}: ${state}"
+            echo "bound listing: $bound"
+            echo "published listing: $published"
             exit 1
           fi
 
