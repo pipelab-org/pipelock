@@ -317,6 +317,56 @@ class Bind(unittest.TestCase):
             fa.bind(str(self.release), str(self.frozen))
 
 
+class Adopt(unittest.TestCase):
+    """Release packaging copies the frozen binary over GoReleaser's own build."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp)
+        self.frozen = make_dist(self.tmp)
+        write(self.frozen)
+        rebuilt = self.tmp / "rebuilt" / "pipelock_darwin_arm64_v8.0"
+        rebuilt.mkdir(parents=True)
+        self.dest = rebuilt / "pipelock"
+        self.dest.write_bytes(b"a rebuild that differs")
+        self.want = (self.frozen / "pipelock_darwin_arm64" / "pipelock").read_bytes()
+
+    def adopt(self, frozen=None, build_id="pipelock", goos="darwin", goarch="arm64", dest=None, version="3.8.0-1-gabc"):
+        return fa.adopt(str(self.frozen) if frozen is None else frozen, build_id, goos, goarch,
+                        str(dest or self.dest), version)
+
+    def test_frozen_bytes_replace_the_rebuild(self):
+        digest = self.adopt()
+        self.assertEqual(self.dest.read_bytes(), self.want)
+        self.assertEqual(digest, hashlib.sha256(self.want).hexdigest())
+        self.assertTrue(os.access(self.dest, os.X_OK))
+
+    def test_no_frozen_directory_keeps_the_build(self):
+        self.assertIsNone(self.adopt(frozen=""))
+        self.assertEqual(self.dest.read_bytes(), b"a rebuild that differs")
+
+    def test_wrong_version_tampered_bytes_or_target_refuse(self):
+        with self.assertRaisesRegex(fa.FrozenError, "version"):
+            self.adopt(version="3.9.0")
+        with self.assertRaisesRegex(fa.FrozenError, "not a frozen target"):
+            self.adopt(build_id="license-service", goos="linux", goarch="amd64")
+        with self.assertRaisesRegex(fa.FrozenError, "not the pipelock-verifier"):
+            self.adopt(build_id="pipelock-verifier")
+        (self.frozen / "pipelock_darwin_arm64" / "pipelock").write_bytes(b"tampered")
+        with self.assertRaisesRegex(fa.FrozenError, "not the manifest"):
+            self.adopt()
+        self.assertEqual(self.dest.read_bytes(), b"a rebuild that differs")
+
+    def test_goreleaser_runs_adopt_after_both_public_builds(self):
+        import yaml
+        config = yaml.safe_load((ROOT / ".goreleaser.yaml").read_text())
+        hooks = {b["id"]: b.get("hooks", {}).get("post") for b in config["builds"]}
+        for build_id in fa.IDS:
+            self.assertEqual(hooks[build_id], [{"cmd": f'python3 scripts/frozen_artifact.py adopt {build_id} '
+                                                       '{{ .Os }} {{ .Arch }} "{{ .Path }}" --version {{ .Version }}'}])
+        self.assertIsNone(hooks["license-service"])
+
+
 class BindImage(unittest.TestCase):
     """A release image's /pipelock must be the frozen linux binary for its architecture."""
 
@@ -672,13 +722,25 @@ class ReleaseBinding(unittest.TestCase):
         self.assertIn("release-freeze", build["needs"])
         names = [st.get("name") or st.get("uses", "") for st in build["steps"]]
         goreleaser = names.index("Run GoReleaser")
-        self.assertIn("download-artifact", names[goreleaser + 1])
-        self.assertEqual(names[goreleaser + 2], "Bind the packaged archives to the frozen bytes")
-        self.assertEqual(names[goreleaser + 3], "Generate and upload self-update release manifest")
-        download = build["steps"][goreleaser + 1]
+        # The frozen binaries arrive first, and GoReleaser's adopt hook packages them.
+        self.assertIn("download-artifact", names[goreleaser - 1])
+        self.assertEqual(names[goreleaser + 1], "Bind the packaged archives to the frozen bytes")
+        self.assertEqual(names[goreleaser + 2], "Generate and upload self-update release manifest")
+        download = build["steps"][goreleaser - 1]
         self.assertEqual(download["with"]["artifact-ids"], "${{ needs.release-freeze.outputs.artifact_id }}")
         self.assertEqual(download["with"]["digest-mismatch"], "error")
-        self.assertIn("frozen_artifact.py bind dist", build["steps"][goreleaser + 2]["run"])
+        self.assertEqual(build["steps"][goreleaser]["env"]["PIPELOCK_FROZEN_DIR"], download["with"]["path"])
+        self.assertIn("frozen_artifact.py bind dist", build["steps"][goreleaser + 1]["run"])
+
+    def test_rehearsal_packages_through_the_same_adoption(self):
+        steps = self.rehearsal["jobs"]["package"]["steps"]
+        names = [st.get("name") or st.get("uses", "") for st in steps]
+        package = names.index("Package the release without publishing")
+        self.assertIn("download-artifact", names[package - 1])
+        self.assertEqual(steps[package]["env"]["PIPELOCK_FROZEN_DIR"], steps[package - 1]["with"]["path"])
+        # The freeze itself must never adopt: it is what produces the frozen bytes.
+        freeze = next(st for st in self.frozen["jobs"]["freeze"]["steps"] if st.get("name") == "Build the public targets once")
+        self.assertNotIn("PIPELOCK_FROZEN_DIR", json.dumps(freeze))
 
     def test_shared_build_holds_no_write_access_and_takes_its_version_from_the_caller(self):
         self.assertEqual(self.frozen["permissions"], {"contents": "read"})

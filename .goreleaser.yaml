@@ -33,6 +33,12 @@ builds:
       - -X github.com/luckyPipewrench/pipelock/internal/license.PublicKeyHex={{.Env.LICENSE_PUBLIC_KEY}}
       - -X github.com/luckyPipewrench/pipelock/internal/rules.KeyringHex={{.Env.RULES_KEYRING_HEX}}
       - -X github.com/luckyPipewrench/pipelock/internal/release.PublicKeyringHex={{.Env.RELEASE_KEYRING_HEX}}
+    # Release packaging uses the frozen, smoke-tested binary when
+    # PIPELOCK_FROZEN_DIR names one (scripts/frozen_artifact.py adopt); the
+    # frozen build itself and local builds leave it unset and keep this build.
+    hooks:
+      post:
+        - cmd: python3 scripts/frozen_artifact.py adopt pipelock {{ .Os }} {{ .Arch }} "{{ .Path }}" --version {{ .Version }}
 
   # License service: cluster-only webhook handler for Polar subscription events.
   # Linux-only (runs in k8s), not distributed via Homebrew or public archives.
@@ -85,6 +91,12 @@ builds:
       - -X github.com/luckyPipewrench/pipelock/internal/cliutil.BuildDate={{.CommitDate}}
       - -X github.com/luckyPipewrench/pipelock/internal/cliutil.GitCommit={{.ShortCommit}}
       - -X github.com/luckyPipewrench/pipelock/internal/cliutil.GoVersion={{.Env.GOVERSION}}
+    # Release packaging uses the frozen, smoke-tested binary when
+    # PIPELOCK_FROZEN_DIR names one (scripts/frozen_artifact.py adopt); the
+    # frozen build itself and local builds leave it unset and keep this build.
+    hooks:
+      post:
+        - cmd: python3 scripts/frozen_artifact.py adopt pipelock-verifier {{ .Os }} {{ .Arch }} "{{ .Path }}" --version {{ .Version }}
 
 archives:
   - id: pipelock

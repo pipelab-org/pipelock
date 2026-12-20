@@ -23,6 +23,7 @@ import argparse
 import hashlib
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tarfile
@@ -134,6 +135,32 @@ def verify(directory, goos, goarch, **expect):
     if set(paths) != set(IDS):
         raise FrozenError(f"no complete {goos}/{goarch} build in the manifest")
     return manifest, paths
+
+
+def adopt(frozen, build_id, goos, goarch, dest, version):
+    """Replace a binary GoReleaser just built with the frozen, smoke-tested one.
+
+    Runs as a GoReleaser post-build hook, before archives and images are made,
+    so the release packages the exact bytes the frozen build produced instead
+    of depending on a second build reproducing them. The manifest must be for
+    this version and the frozen file must match its recorded digest."""
+    if not frozen:
+        return None
+    key = (build_id, goos, goarch)
+    if key not in EXPECTED:
+        raise FrozenError(f"{key} is not a frozen target")
+    manifest, paths = verify(frozen, goos, goarch, version=version)
+    source = paths[build_id]
+    if os.path.basename(dest) != binary_name(build_id, goos):
+        raise FrozenError(f"{dest}: not the {build_id} {goos}/{goarch} binary")
+    tmp = dest + ".frozen-tmp"
+    shutil.copyfile(source, tmp)
+    os.chmod(tmp, 0o755)
+    os.replace(tmp, dest)
+    want = next(f["sha256"] for f in manifest["files"] if (f["id"], f["goos"], f["goarch"]) == key)
+    if sha256_file(dest) != want:
+        raise FrozenError(f"{dest}: adopted bytes do not match the frozen {want}")
+    return want
 
 
 ARCHIVE_PROJECT = {"pipelock": "pipelock", "pipelock-verifier": "pipelock-verifier"}
@@ -375,6 +402,12 @@ def main(argv=None):
     i = sub.add_parser("bind-image")
     i.add_argument("frozen")
     i.add_argument("goarch", choices=("amd64", "arm64"))
+    a = sub.add_parser("adopt", help="GoReleaser post-build hook: use the frozen binary (PIPELOCK_FROZEN_DIR)")
+    a.add_argument("build_id")
+    a.add_argument("goos")
+    a.add_argument("goarch")
+    a.add_argument("dest")
+    a.add_argument("--version", required=True)
     f = sub.add_parser("fetch")
     f.add_argument("dest")
     args = parser.parse_args(argv)
@@ -389,6 +422,11 @@ def main(argv=None):
         elif args.command == "bind-image":
             digest = bind_image(sys.stdin.buffer, args.frozen, args.goarch)
             print(f"image /pipelock is the frozen linux/{args.goarch} build ({digest})")
+        elif args.command == "adopt":
+            digest = adopt(os.environ.get("PIPELOCK_FROZEN_DIR", ""), args.build_id, args.goos, args.goarch,
+                           args.dest, args.version)
+            if digest:
+                print(f"{args.build_id} {args.goos}/{args.goarch}: packaging the frozen build ({digest})")
         elif args.command == "verify":
             _, paths = verify(args.directory, args.goos, args.goarch, commit=args.commit, version=args.version,
                               run_id=args.run_id, run_attempt=args.run_attempt)

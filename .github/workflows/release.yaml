@@ -455,6 +455,17 @@ jobs:
           echo "GoReleaser version: $got"
           echo "$tool_dir" >> "$GITHUB_PATH"
 
+      # The frozen, smoke-tested binaries. GoReleaser's post-build hook
+      # (scripts/frozen_artifact.py adopt) packages these exact bytes instead
+      # of its own rebuild, so the archives and images never depend on a second
+      # build reproducing the first.
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.release-freeze.outputs.artifact_id }}
+          merge-multiple: true
+          digest-mismatch: error
+          path: ${{ runner.temp }}/frozen
+
       # Keep the GitHub Release private while the artifact set is assembled and
       # checked. GoReleaser publishes only staging image tags; the consumer
       # version and latest manifests are promoted after attestation completes.
@@ -467,17 +478,11 @@ jobs:
           LICENSE_PUBLIC_KEY: ${{ secrets.LICENSE_PUBLIC_KEY }}
           RULES_KEYRING_HEX: ${{ secrets.RULES_KEYRING_HEX }}
           RELEASE_KEYRING_HEX: ${{ secrets.RELEASE_KEYRING_HEX }}
+          PIPELOCK_FROZEN_DIR: ${{ runner.temp }}/frozen
 
       # The draft is still private. Every archive GoReleaser just packaged must
       # carry exactly the frozen, smoke-tested executable; a difference stops the
       # release here, before the self-update manifest, attestation or promotion.
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          artifact-ids: ${{ needs.release-freeze.outputs.artifact_id }}
-          merge-multiple: true
-          digest-mismatch: error
-          path: ${{ runner.temp }}/frozen
-
       - name: Bind the packaged archives to the frozen bytes
         env:
           FROZEN: ${{ runner.temp }}/frozen
