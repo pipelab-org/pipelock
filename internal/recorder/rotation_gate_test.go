@@ -2069,7 +2069,11 @@ func TestRecordGroupGateRefusesWhileGroupClosing(t *testing.T) {
 			t.Cleanup(unblock)
 			syncStarted := make(chan struct{}, 1)
 			rec.mu.Lock()
+			heldFile := rec.file
 			rec.fileSync = func(f *os.File) error {
+				if f != heldFile {
+					return f.Sync()
+				}
 				select {
 				case syncStarted <- struct{}{}:
 				default:
