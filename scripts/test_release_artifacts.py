@@ -1490,19 +1490,18 @@ class TestReleaseArtifacts(unittest.TestCase):
         compare_at = index_of('if [ "$published" != "$bound" ]; then')
         redraft_at = [i for i, text in enumerate(promotion_lines)
                       if text == 'gh release edit "$GITHUB_REF_NAME" --draft=true']
-        # Only a changed listing withdraws the release. An unreadable one fails
-        # the job but leaves the release public: its bytes were already tied to
-        # GitHub's digests, and withdrawing would break Homebrew and downloads.
-        self.assertEqual(len(redraft_at), 1)
+        # An unreadable listing is unknown, and a changed one is a swap: both
+        # return the release to draft and fail (review R6-F1).
+        self.assertEqual(len(redraft_at), 2)
         self.assertLess(bound_at, bind_at)
         self.assertLess(bind_at, undraft_at[0])
         self.assertLess(undraft_at[0], published_at)
         self.assertLess(published_at, unreadable_at)
-        self.assertLess(unreadable_at, compare_at)
-        self.assertEqual(promotion_lines[unreadable_at + 3], "exit 1")
-        self.assertNotIn("--draft=true", "\n".join(promotion_lines[unreadable_at:compare_at]))
-        self.assertLess(compare_at, redraft_at[0])
-        self.assertEqual(promotion_lines[redraft_at[0] + 2], "exit 1")
+        self.assertEqual(redraft_at[0], unreadable_at + 1)
+        self.assertEqual(promotion_lines[unreadable_at + 4], "exit 1")
+        self.assertLess(redraft_at[0], compare_at)
+        self.assertEqual(redraft_at[1], compare_at + 1)
+        self.assertEqual(promotion_lines[redraft_at[1] + 2], "exit 1")
         self.assertNotIn('published="$(assets)"', promotion_lines)
         self.assertIn("[.assets[] | [.name, .id, .size, .digest]] | sort", promotion_steps[0])
 

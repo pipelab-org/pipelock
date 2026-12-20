@@ -1658,10 +1658,10 @@ jobs:
           # attached after publication; otherwise the release goes back to draft
           # and the job fails. This contains a swap after publication; it cannot
           # recall a download made in between. If the published assets cannot be
-          # read at all, the release stays public and the job fails: the bytes
-          # were already tied to GitHub's digests before publication, and
-          # withdrawing them would break Homebrew and downloads while images,
-          # chart and formula are already out.
+          # read at all, the result is unknown, so the release also goes back to
+          # draft and the job fails. That trades availability (Homebrew and
+          # direct downloads stop until an operator checks the assets and
+          # republishes) for never leaving unverified bytes public.
           assets() {
             gh release view "$GITHUB_REF_NAME" --json assets \
               --jq '[.assets[] | [.name, .id, .size, .digest]] | sort'
@@ -1688,7 +1688,8 @@ jobs:
             sleep $((attempt * 5))
           done
           if [ -z "$published" ]; then
-            echo "::error::${GITHUB_REF_NAME} is published but its assets could not be read back; compare gh release view ${GITHUB_REF_NAME} --json assets with the bound listing above, then rerun this job"
+            gh release edit "$GITHUB_REF_NAME" --draft=true
+            echo "::error::could not read ${GITHUB_REF_NAME}'s assets after publication; it is back in draft. Compare gh release view ${GITHUB_REF_NAME} --json assets with the bound listing below, then rerun this job to republish"
             echo "bound listing: $bound"
             exit 1
           fi
