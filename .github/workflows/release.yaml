@@ -1672,7 +1672,12 @@ jobs:
           # assets and republishes) for not leaving unverified bytes public.
           # Every read and edit below acts on one release, found by tag once and
           # then addressed by its ID, so a different release later created under
-          # the same tag can be neither published nor withdrawn by this step.
+          # the same tag can be neither published nor withdrawn by this step, and
+          # the snapshots compared before and after publication include the
+          # release's tag, so retagging it is detected like an asset change.
+          # These checks catch accidental or concurrent edits to the draft. They
+          # cannot stop someone with release write access, who could publish any
+          # bytes without this workflow at all.
           release_id="$(gh release view "$GITHUB_REF_NAME" --json databaseId --jq .databaseId)"
           [[ "$release_id" =~ ^[0-9]+$ ]] || { echo "::error::could not read ${GITHUB_REF_NAME}'s release ID"; exit 1; }
           release_api="repos/${GITHUB_REPOSITORY}/releases/${release_id}"
@@ -1681,7 +1686,7 @@ jobs:
             exit 1
           }
           assets() {
-            gh api "$release_api" --jq '[.assets[] | [.name, .id, .size, .digest]] | sort'
+            gh api "$release_api" --jq '[.tag_name, ([.assets[] | [.name, .id, .size, .digest]] | sort)]'
           }
           # A rerun (for example to finish the floating tag update) can find the
           # release already public; a failed publish edit then leaves it public
@@ -1698,7 +1703,11 @@ jobs:
             fi
           }
           bound="$(assets)"
-          printf '%s\n' "$bound" > "$verify_dir/assets.json"
+          test "$(jq -r '.[0]' <<< "$bound")" = "$GITHUB_REF_NAME" || {
+            echo "::error::release ${release_id} is no longer ${GITHUB_REF_NAME}'s release"
+            exit 1
+          }
+          jq -c '.[1]' <<< "$bound" > "$verify_dir/assets.json"
           # The downloaded bytes must hash to these GitHub-computed digests, so
           # what is checked is what this snapshot, and the one after
           # publication, names.
@@ -1732,7 +1741,7 @@ jobs:
           fi
           if [ "$published" != "$bound" ]; then
             state="$(withdraw)"
-            echo "::error::release assets changed between the frozen-bytes binding and publication; ${GITHUB_REF_NAME}: ${state}"
+            echo "::error::release tag or assets changed between the frozen-bytes binding and publication; ${GITHUB_REF_NAME}: ${state}"
             echo "bound listing: $bound"
             echo "published listing: $published"
             exit 1

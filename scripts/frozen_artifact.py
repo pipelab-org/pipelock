@@ -174,7 +174,7 @@ DRAFT_PATTERNS = ("release.json", "release.json.sig", "*.tar.gz", "*.tgz", "*.zi
 def match_assets(work, snapshot):
     """The files just downloaded are exactly the snapshot's assets that match DRAFT_PATTERNS.
 
-    snapshot is the publish step's `gh release view --json assets` listing of
+    snapshot is the publish step's asset list for the release (read by ID through the REST API) of
     [name, id, size, digest]. GitHub computes each asset's sha256 digest itself,
     so requiring every downloaded file to hash to its snapshot digest ties the
     checked bytes to the asset identities compared again after publication.

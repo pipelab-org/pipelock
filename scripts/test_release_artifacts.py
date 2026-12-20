@@ -1266,12 +1266,13 @@ case "$*" in
   "release view v9.9.9 --json databaseId --jq .databaseId") cat "$STATE/id";;
   *"--jq .tag_name") echo "$TAG_OF_ID";;
   *"--jq .draft") echo true;;
-  *"--jq [.assets"*) echo '[["a.zip",1,1,"sha256:00"]]';;
+  *"--jq [.tag_name"*) tag=v9.9.9; [ -f "$STATE/published" ] && tag="$TAG_AFTER"; echo "[\"$tag\",[[\"a.zip\",1,1,\"sha256:00\"]]]";;
+  *"-F draft=false"*) touch "$STATE/published";;
   *"-X PATCH"*) :;;
   *) exit 3;;
 esac
 """
-        def run_fragment(release_id, tag_of_id="v9.9.9"):
+        def run_fragment(release_id, tag_of_id="v9.9.9", tag_after="v9.9.9"):
             work = Path(tempfile.mkdtemp())
             self.addCleanup(lambda: subprocess.run(["rm", "-rf", str(work)], check=False))
             (work / "bin").mkdir()
@@ -1284,7 +1285,7 @@ esac
             (work / "state" / "id").write_text(release_id + "\n")
             (work / "step.sh").write_text("set -euo pipefail\nsleep() { :; }\nverify_dir=$PWD/vd; mkdir -p vd\n" + fragment)
             env = dict(os.environ, PATH=f"{work / 'bin'}:{os.environ['PATH']}", LOG=str(work / "log"),
-                       STATE=str(work / "state"), TAG_OF_ID=tag_of_id, GITHUB_REF_NAME="v9.9.9",
+                       STATE=str(work / "state"), TAG_OF_ID=tag_of_id, TAG_AFTER=tag_after, GITHUB_REF_NAME="v9.9.9",
                        GITHUB_REPOSITORY="o/r", FROZEN="/frozen")
             result = subprocess.run(["bash", "step.sh"], cwd=work, env=env, capture_output=True, text=True)
             log = (work / "log").read_text() if (work / "log").exists() else ""
@@ -1302,6 +1303,12 @@ esac
         self.assertIn("gh api -X PATCH repos/o/r/releases/101 -F draft=false", log)
         self.assertNotIn("release edit", log)
         self.assertEqual(log.count("gh release view"), 1)
+        self.assertNotIn("draft=true", log)
+        # Review R20-F1: the same release retagged after publication changes the
+        # snapshot, so the step fails and withdraws it by ID.
+        code, log = run_fragment("101", tag_after="v9.9.8")
+        self.assertNotEqual(code, 0)
+        self.assertIn("gh api -X PATCH repos/o/r/releases/101 -F draft=true", log)
 
     def test_promotion_is_separate_protected_and_signature_gated(self) -> None:  # noqa: PLR0915
         parsed = load_workflow(WORKFLOW)
@@ -1540,7 +1547,7 @@ esac
         bound_at = index_of('bound="$(assets)"')
         # The checked downloads must hash to this snapshot's GitHub digests
         # (review R4-F1: identities alone cannot bind the bytes checked).
-        snapshot_at = index_of("printf '%s\\n' \"$bound\" > \"$verify_dir/assets.json\"")
+        snapshot_at = index_of("jq -c '.[1]' <<< \"$bound\" > \"$verify_dir/assets.json\"")
         bind_at = index_of('scripts/release-bind-draft.sh "$GITHUB_REF_NAME" "$FROZEN" "$verify_dir/assets.json"')
         self.assertLess(snapshot_at, bind_at)
         # The re-read runs inside `if`, so a failed read cannot exit before the
@@ -1583,7 +1590,7 @@ esac
         self.assertEqual(promotion_lines[compare_at + 5], "exit 1")
         self.assertNotIn("was_draft", "\n".join(promotion_lines[unreadable_at:compare_at + 6]))
         self.assertNotIn('published="$(assets)"', promotion_lines)
-        self.assertIn("[.assets[] | [.name, .id, .size, .digest]] | sort", promotion_steps[0])
+        self.assertIn("[.tag_name, ([.assets[] | [.name, .id, .size, .digest]] | sort)]", promotion_steps[0])
 
         # The same fail-closed treatment for the PRE-promotion gate. Only the
         # publish step was checked this way, so `--verify ... || true` in the

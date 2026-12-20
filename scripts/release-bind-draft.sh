@@ -13,8 +13,8 @@
 # pipelock-verifier archive to carry exactly the frozen executable, and no other
 # such archive (scripts/frozen_artifact.py bind --exact-inventory).
 #
-# With ASSET_SNAPSHOT (the publish step's `gh release view --json assets`
-# listing), each of those downloaded files must also hash to that snapshot's
+# With ASSET_SNAPSHOT (the publish step's asset list for the release, read by
+# its ID through the REST API), each of those downloaded files must also hash to that snapshot's
 # GitHub-computed digest, so the bytes checked here are the assets the step
 # compares again after publication. Other draft assets are not downloaded.
 #
