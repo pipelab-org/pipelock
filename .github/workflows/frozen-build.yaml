@@ -6,8 +6,9 @@
 # the release build contract at the caller's version, every binary's digest
 # goes into manifest.json (scripts/frozen_artifact.py), and artifact-smoke
 # runs exactly those bytes on each shipped platform. Callers bind what they
-# package to this manifest with `scripts/frozen_artifact.py bind`, so a release
-# can only ship the bytes these jobs ran. No signing and no write token here.
+# package to this manifest with `scripts/frozen_artifact.py bind`, which checks
+# that each packaged public executable is a byte these jobs ran at the time of
+# the check. No signing and no write token here.
 name: Frozen build
 
 on:
@@ -47,11 +48,11 @@ jobs:
     timeout-minutes: 20
     permissions:
       contents: read
-    # Smoke and the accepted record use the exact artifact ID and digest this
-    # upload returned, never the name: replacing an artifact by name is best
-    # effort, so a name can still resolve to an older upload. A rerun of failed
-    # jobs reuses a successful freeze, so smoke binds the manifest to the attempt
-    # that froze, not its own.
+    # Smoke and the callers download by the exact artifact ID this upload
+    # returned, with the download action's digest check, never by name:
+    # replacing an artifact by name is best effort, so a name can still resolve
+    # to an older upload. A rerun of failed jobs reuses a successful freeze, so
+    # smoke binds the manifest to the attempt that froze, not its own.
     outputs:
       version: ${{ steps.manifest.outputs.version }}
       attempt: ${{ steps.manifest.outputs.attempt }}

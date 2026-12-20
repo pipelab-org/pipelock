@@ -1460,11 +1460,12 @@ class TestReleaseArtifacts(unittest.TestCase):
             )
         self.assertEqual(promotion_lines[verify_at[0]], canonical_verify)
         # Undraft runs inside `if !`: a failed edit may still have published (a
-        # lost response), so its failure branch returns the release to draft and
-        # fails the step rather than exiting before any reconciliation.
+        # lost response), so its failure branch fails the step rather than exiting
+        # before any reconciliation, and tries to return the release to draft.
         self.assertEqual(promotion_lines[undraft_at[0]], f"if ! {undraft_cmd}; then")
-        # Only a transition this attempt made is undone: a rerun that finds the
-        # release already public never withdraws it on a failed edit.
+        # Only a transition this attempt made is attempted to be undone: a rerun
+        # that finds the release already public does not withdraw it on a
+        # failed edit.
         self.assertEqual(promotion_lines[undraft_at[0] + 1], 'if [ "$was_draft" = true ]; then')
         self.assertEqual(promotion_lines[undraft_at[0] + 2],
                          'gh release edit "$GITHUB_REF_NAME" --draft=true || true')
@@ -1478,7 +1479,7 @@ class TestReleaseArtifacts(unittest.TestCase):
 
         # Draft assets can change after the binding read them. The asset
         # identities read before the binding must be the ones attached after
-        # publication, or the release goes back to draft and the step fails.
+        # publication, or the step fails and tries to return the release to draft.
         def index_of(line):
             found = [i for i, text in enumerate(promotion_lines) if text == line]
             self.assertEqual(len(found), 1, line)
@@ -1491,12 +1492,12 @@ class TestReleaseArtifacts(unittest.TestCase):
         bind_at = index_of('scripts/release-bind-draft.sh "$GITHUB_REF_NAME" "$FROZEN" "$verify_dir/assets.json"')
         self.assertLess(snapshot_at, bind_at)
         # The re-read runs inside `if`, so a failed read cannot exit before the
-        # release goes back to draft.
+        # step tries to return the release to draft.
         published_at = index_of('if published="$(assets)"; then')
         unreadable_at = index_of('if [ -z "$published" ]; then')
         compare_at = index_of('if [ "$published" != "$bound" ]; then')
         # An unreadable listing is unknown, and a changed one is a swap: both
-        # return the release to draft and fail (review R6-F1), whatever
+        # fail and try to return the release to draft (review R6-F1), whatever
         # was_draft says. A failed withdrawal is reported, not silent.
         # The edit's own output (a URL) goes to stderr so it cannot become part
         # of the captured state in the error annotation (review R9-F1).

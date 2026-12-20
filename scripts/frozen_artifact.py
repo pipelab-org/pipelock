@@ -168,7 +168,7 @@ DRAFT_PATTERNS = ("release.json", "release.json.sig", "*.tar.gz", "*.tgz", "*.zi
 
 
 def match_assets(work, snapshot):
-    """The files just downloaded and checked are exactly the snapshot's assets.
+    """The files just downloaded are exactly the snapshot's assets that match DRAFT_PATTERNS.
 
     snapshot is the publish step's `gh release view --json assets` listing of
     [name, id, size, digest]. GitHub computes each asset's sha256 digest itself,
@@ -223,9 +223,10 @@ def archive_member(path, member_name):
 
 
 def bind(dist, frozen, checksums_sha256=None, exact_inventory=False):
-    """Every release archive the packager made for a frozen target carries exactly the frozen,
+    """Each pipelock and pipelock-verifier archive for a frozen target carries exactly the frozen,
     smoke-tested executable, and checksums.txt names each archive's real digest. A missing,
-    extra or different archive refuses, so a release can only package the bytes that were tested."""
+    extra or different archive of these projects refuses; with exact_inventory, so does any
+    other .tar.gz, .tgz or .zip archive."""
     manifest = load_manifest(frozen)
     for goos, goarch in TARGETS:
         verify(frozen, goos, goarch)

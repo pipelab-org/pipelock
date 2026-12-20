@@ -7,8 +7,9 @@
 # then the same archive and image bindings release-build applies and a negative
 # control. A rehearsal shows the packaged executables are the frozen,
 # smoke-tested bytes and records how long that took, queue and runner startup
-# included. Its images stay on the runner; it never creates a tag, draft,
-# pushed image or release, and it holds no keyrings or write token.
+# included. It does not run the signed draft checks, which need a real draft.
+# Its images are never pushed; it never creates a tag, draft or release, and it
+# holds no release keyrings and only a read-only GitHub token.
 name: Release rehearsal
 
 on:
@@ -95,7 +96,9 @@ jobs:
 
       # GoReleaser's release pipeline, as release-build runs it: the post-build
       # hook swaps in the frozen binaries, then it packages and builds the
-      # images; nothing leaves the runner. IMAGE_NAMESPACE names local images only.
+      # images. Nothing is published or pushed; IMAGE_NAMESPACE names local
+      # images only. If a binding refuses, the differing binaries are uploaded
+      # as a workflow artifact for diagnosis.
       - name: Package the release without publishing
         env:
           PIPELOCK_SNAPSHOT_VERSION: ${{ needs.frozen.outputs.version }}
@@ -265,9 +268,12 @@ jobs:
           package = find(lambda n: n == "package")
           print("## Release rehearsal clock")
           print()
+          # A rerun lists jobs reused from an earlier attempt too; they started
+          # before this attempt did, so they never count toward its clock.
           ok = (os.environ["FROZEN_RESULT"] == "success" and os.environ["PACKAGE_RESULT"] == "success"
                 and len(freeze) == 1 and len(smoke) == 6 and len(package) == 1
-                and all(j["conclusion"] == "success" for j in freeze + smoke + package))
+                and all(j["conclusion"] == "success" and j.get("started_at")
+                        and t(j["started_at"]) >= start for j in freeze + smoke + package))
           if not ok:
               # A failed stage, or a rerun that reused jobs from an earlier attempt, has no
               # complete clock in this attempt; never report it as accepted.

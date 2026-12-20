@@ -176,7 +176,7 @@ class Verify(unittest.TestCase):
 
 
 class Bind(unittest.TestCase):
-    """A release may only package the frozen, smoke-tested executables."""
+    """Packaged pipelock and pipelock-verifier archives must carry the frozen, smoke-tested executables."""
 
     def setUp(self):
         import tarfile
@@ -776,7 +776,7 @@ class Workflow(unittest.TestCase):
 
 
 class ReleaseBinding(unittest.TestCase):
-    """release.yaml ships only bytes the shared frozen build ran; the rehearsal never publishes."""
+    """release.yaml checks its packaged public executables against the shared frozen build; the rehearsal never publishes."""
 
     def setUp(self):
         import yaml
@@ -809,6 +809,30 @@ class ReleaseBinding(unittest.TestCase):
         self.assertEqual(download["with"]["digest-mismatch"], "error")
         self.assertEqual(build["steps"][goreleaser]["env"]["PIPELOCK_FROZEN_DIR"], download["with"]["path"])
         self.assertIn("frozen_artifact.py bind dist", build["steps"][goreleaser + 1]["run"])
+
+    def test_rehearsal_clock_ignores_jobs_reused_from_an_earlier_attempt(self):
+        # Review R13-F1: a rerun lists reused jobs that finished before this
+        # attempt started; they must never produce an accepted clock.
+        steps = self.rehearsal["jobs"]["timing"]["steps"]
+        run = next(st["run"] for st in steps if st.get("name", "").startswith("Report the rehearsal clock"))
+        script = run.split("<<'PY'", 1)[1].split("\n", 1)[1].split("\nPY\n", 1)[0]
+
+        def clock(started):
+            work = Path(tempfile.mkdtemp())
+            self.addCleanup(shutil.rmtree, work)
+            names = ["frozen / freeze", "package"] + [f"frozen / artifact-smoke ({p})" for p in range(6)]
+            jobs = [{"name": n, "conclusion": "success", "started_at": started,
+                     "completed_at": started.replace(":00Z", ":30Z")} for n in names]
+            (work / "jobs.json").write_text(json.dumps({"jobs": jobs}))
+            (work / "run.json").write_text(json.dumps({"run_started_at": "2026-12-20T12:00:00Z"}))
+            env = dict(os.environ, FROZEN_RESULT="success", PACKAGE_RESULT="success")
+            return subprocess.run([sys.executable, "-c", script], cwd=work, env=env,
+                                  capture_output=True, text=True, check=True).stdout
+
+        self.assertIn("No complete clock", clock("2026-12-20T11:55:00Z"))
+        fresh = clock("2026-12-20T12:05:00Z")
+        self.assertNotIn("No complete clock", fresh)
+        self.assertIn("| frozen artifact ready | 330 |", fresh)
 
     def test_rehearsal_packages_through_the_same_adoption(self):
         steps = self.rehearsal["jobs"]["package"]["steps"]
@@ -885,7 +909,7 @@ class ReleaseBinding(unittest.TestCase):
         # Review R1-F4.
         report = next(st for st in self.rehearsal["jobs"]["timing"]["steps"] if st.get("name", "").startswith("Report"))["run"]
         self.assertIn("No complete clock", report)
-        self.assertIn('all(j["conclusion"] == "success" for j in freeze + smoke + package)', report)
+        self.assertIn('t(j["started_at"]) >= start for j in freeze + smoke + package', report)
         self.assertIn("len(smoke) == 6", report)
 
     def test_rehearsal_never_publishes_or_holds_secrets(self):

@@ -1192,9 +1192,11 @@ jobs:
           digest-mismatch: error
           path: ${{ runner.temp }}/frozen
 
-      # Before the first external write (image promotion, then the chart), the
-      # live draft must carry exactly the frozen, smoke-tested archives and the
-      # signed checksums.txt, and nothing else.
+      # Before this job promotes images (and before the chart), the live draft's
+      # pipelock and pipelock-verifier archives must carry the frozen,
+      # smoke-tested executables, its checksums.txt must be the one the signed
+      # manifest names, and it must hold no other .tar.gz, .tgz or .zip archive.
+      # Other draft assets (the signed manifest, SBOMs) are not part of this check.
       - name: Bind the draft release to the frozen bytes before promotion
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -1551,9 +1553,10 @@ jobs:
           digest-mismatch: error
           path: ${{ runner.temp }}/frozen
 
-      # Before the first consumer write (Homebrew), the draft must carry the
-      # frozen, smoke-tested executables and the signed checksums.txt. The
-      # publishing step checks again, immediately before leaving draft.
+      # Before this job updates Homebrew, the draft's archives must carry the
+      # frozen, smoke-tested executables and its checksums.txt must be the
+      # signed one. The publishing step checks again, immediately before
+      # leaving draft.
       - name: Bind the draft release to the frozen bytes before any consumer write
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -1648,8 +1651,8 @@ jobs:
           }
           echo "verified asset digests:"
           sha256sum "$verify_dir/release.json" "$verify_dir/release.json.sig"
-          # Draft assets stay mutable until publication. Re-read every archive,
-          # checksums.txt and the signed manifest actually attached to the draft
+          # Draft assets stay mutable until publication. Re-read every .tar.gz,
+          # .tgz and .zip archive, checksums.txt and the signed manifest attached to the draft
           # and require the frozen, smoke-tested executables and the signed
           # checksums.txt digest, in this same step as publication.
           # GitHub cannot publish only if the assets are unchanged, and an asset
@@ -1678,7 +1681,9 @@ jobs:
           # publication, names.
           scripts/release-bind-draft.sh "$GITHUB_REF_NAME" "$FROZEN" "$verify_dir/assets.json"
           # A failed edit may still have published (a lost response), so any
-          # failure is treated as unknown: back to draft, and the step fails.
+          # failure is treated as unknown and the step fails. If this attempt
+          # found the release in draft, it tries to return it to draft; a
+          # release that was already public is left public.
           if ! gh release edit "$GITHUB_REF_NAME" --draft=false; then
             if [ "$was_draft" = true ]; then
               gh release edit "$GITHUB_REF_NAME" --draft=true || true

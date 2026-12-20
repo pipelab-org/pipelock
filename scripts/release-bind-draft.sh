@@ -6,18 +6,20 @@
 #
 #   scripts/release-bind-draft.sh TAG FROZEN_DIR [ASSET_SNAPSHOT]
 #
-# With ASSET_SNAPSHOT (the publish step's `gh release view --json assets`
-# listing), every downloaded file must also hash to that snapshot's
-# GitHub-computed digest, so the bytes checked here are the assets the step
-# compares again after publication.
+# Downloads the draft's release.json, release.json.sig, checksums.txt and every
+# .tar.gz, .tgz and .zip archive into a fresh directory, verifies the manifest
+# signature, tag and commit (the one the tag points at), then requires
+# checksums.txt to be the one the signed manifest names, each pipelock and
+# pipelock-verifier archive to carry exactly the frozen executable, and no other
+# such archive (scripts/frozen_artifact.py bind --exact-inventory).
 #
-# Downloads the draft's signed release.json and signature, every archive and
-# checksums.txt into a fresh directory, verifies the manifest signature, tag and
-# commit (the one the tag points at),
-# then requires checksums.txt to be the one the signed manifest names and every
-# archive to carry exactly the frozen executable (scripts/frozen_artifact.py
-# bind). release.yaml runs it before the first consumer write and again in the
-# step that leaves draft, because draft assets stay mutable until then.
+# With ASSET_SNAPSHOT (the publish step's `gh release view --json assets`
+# listing), each of those downloaded files must also hash to that snapshot's
+# GitHub-computed digest, so the bytes checked here are the assets the step
+# compares again after publication. Other draft assets are not downloaded.
+#
+# release.yaml runs it before promoting images, before updating Homebrew and in
+# the step that leaves draft, because draft assets stay mutable until then.
 
 set -euo pipefail
 
