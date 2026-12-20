@@ -66,12 +66,15 @@ Stop the test proxy cleanly. Check that the fresh recorder directory contains ex
 pipelock verify-receipt --key "${PUBLIC_KEY:?}" \
   --whole-recorder --require-seal "${RECORDING:?}" &&
   jq -c 'select(.type == "action_receipt") | .detail.action_record |
-    {timestamp, action_id, request_id, transport, method, target, verdict, layer}' \
+    {timestamp, action_id, request_id, transport, method, target, verdict, decision_phase, layer}' \
     "$RECORDING"
 ```
 
-1. Find the `connect` admission with the header value as its `action_id`. Check for `CONNECT`, the expected HTTPS origin and an `allow` verdict.
-2. Use its nonempty `request_id` to find the single `intercept` admission for that origin. Check for `POST`, `allow` and a distinct `action_id`. An `outcome` row can repeat an action ID. Check for a later block before reporting success.
+For steps 1 and 2, count only rows where `decision_phase` is `intent`. These are the admission decisions. An `outcome` row can repeat the same action ID and verdict.
+
+1. Find the single `connect` admission with the header value as its `action_id`. Check for `CONNECT`, the expected HTTPS origin and an `allow` verdict.
+2. Use its nonempty `request_id` to find the single `intercept` admission for that origin. Check for `POST`, `allow` and a distinct `action_id`.
+3. Check all rows for both action IDs, including outcomes. If any verdict is `block`, report **request not verified**.
 
 If either command fails, either match is missing or ambiguous, or the reply was blocked or unexpected, report **request not verified**. Never pick the nearest timestamp. A connection receipt alone doesn't show that Pipelock saw the POST.
 
