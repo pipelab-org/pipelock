@@ -1,18 +1,22 @@
 #!/usr/bin/env python3
 # Copyright 2026 Pipelock contributors
 # SPDX-License-Identifier: Apache-2.0
-"""Freeze, check and fetch the one development build CI makes per commit.
+"""Freeze, check, package and fetch the frozen builds of the public release targets.
 
-ci.yaml's freeze job builds the public release targets once and records each
-binary's SHA-256 in manifest.json. artifact-smoke runs exactly those bytes on
-every shipped platform. A green main push run's frozen artifact is the opt-in
-nightly. These are development builds: no embedded keyrings, a
-scripts/git-version.sh version, and never a release candidate.
+A freeze builds the public release targets once and records each binary's
+SHA-256 in manifest.json; artifact-smoke runs exactly those bytes on every
+shipped platform. ci.yaml freezes one development build per commit (no
+embedded keyrings, a scripts/git-version.sh version, never a release
+candidate); a green main push run's frozen artifact is the opt-in nightly.
+frozen-build.yaml freezes a release at its tag's version with the release
+keyrings (release.yaml's release-freeze) or a rehearsal version.
 
   write  DIST OUT          check dist/ against the expected inventory, write the manifest
   verify DIR GOOS GOARCH   check one platform's files against the manifest, print their paths
+  adopt  ID GOOS GOARCH DEST  GoReleaser post-build hook: copy the frozen binary over DEST (PIPELOCK_FROZEN_DIR)
   bind   DIST FROZEN       check the archives for the frozen targets in DIST carry the frozen bytes
   bind-image FROZEN GOARCH  require the image filesystem tar on stdin to hold the frozen linux pipelock
+  match-assets WORK SNAPSHOT  require downloaded draft assets to hash to a gh release asset snapshot
   fetch  DEST              download the newest accepted pipelab-org/pipelock main nightly into a new directory
 
 The expected inventory lives here, not in GoReleaser's output, so a missing
