@@ -39,6 +39,8 @@ TARGETS = (
 EXPECTED = {(i, goos, goarch) for i in IDS for goos, goarch in TARGETS}
 WORKFLOW_PATH = ".github/workflows/ci.yaml"
 REPOSITORY = "pipelab-org/pipelock"
+# Provenance comes from github.com itself, whatever host the local GitHub CLI defaults to.
+HOST = "github.com"
 
 
 class FrozenError(Exception):
@@ -220,14 +222,14 @@ def bind_image(stream, frozen, goarch):
 
 
 def gh_json(*args):
-    out = subprocess.run(["gh", "api", *args], check=True, capture_output=True, text=True).stdout
+    out = subprocess.run(["gh", "api", "--hostname", HOST, *args], check=True, capture_output=True, text=True).stdout
     return json.loads(out)
 
 
 def download(repo, artifact, archive):
     """Download one artifact zip and require GitHub's recorded digest for it."""
     with open(archive, "wb") as handle:
-        subprocess.run(["gh", "api", f"repos/{repo}/actions/artifacts/{artifact['id']}/zip"],
+        subprocess.run(["gh", "api", "--hostname", HOST, f"repos/{repo}/actions/artifacts/{artifact['id']}/zip"],
                        check=True, stdout=handle)
     if "sha256:" + sha256_file(archive) != artifact.get("digest"):
         raise FrozenError(f"artifact {artifact['id']} does not match GitHub's recorded digest")

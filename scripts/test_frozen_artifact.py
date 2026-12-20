@@ -421,6 +421,8 @@ class Fetch(unittest.TestCase):
 
     def fetch(self):
         def fake_run(cmd, check, stdout=None, **kwargs):
+            # CodeRabbit: every download names github.com, never the CLI's default host.
+            self.assertEqual(cmd[:4], ["gh", "api", "--hostname", "github.com"])
             artifact_id = int(cmd[-1].split("/")[-2])
             stdout.write(self.zips[artifact_id])
             return subprocess.CompletedProcess(cmd, 0)
@@ -566,6 +568,15 @@ class Fetch(unittest.TestCase):
                 with self.assertRaisesRegex(fa.FrozenError, "no accepted main run"):
                     self.fetch()
                 self.run[field] = original
+
+    def test_metadata_requests_name_github_com(self):
+        calls = []
+        def fake_run(cmd, check, capture_output=True, text=True):
+            calls.append(cmd)
+            return subprocess.CompletedProcess(cmd, 0, stdout="{}")
+        with mock.patch.object(fa.subprocess, "run", fake_run):
+            fa.gh_json("repos/x")
+        self.assertEqual(calls[0][:4], ["gh", "api", "--hostname", "github.com"])
 
     def test_trusted_repository_cannot_be_overridden(self):
         # Review R1-F5.
