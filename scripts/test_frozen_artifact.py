@@ -158,6 +158,16 @@ class Verify(unittest.TestCase):
         with self.assertRaisesRegex(fa.FrozenError, "own path|leaves the artifact"):
             self.verify()
 
+    def test_relative_directory_verifies(self):
+        # CodeRabbit: a relative directory such as "." must not trip the containment check.
+        cwd = os.getcwd()
+        os.chdir(self.dist)
+        try:
+            _, paths = fa.verify(".", "linux", "amd64", commit=COMMIT)
+        finally:
+            os.chdir(cwd)
+        self.assertTrue(paths["pipelock"].endswith("pipelock_linux_amd64/pipelock"))
+
     def test_cli_prints_paths_and_fails_closed(self):
         ok = fa.main(["verify", str(self.dist), "linux", "arm64", "--commit", COMMIT])
         self.assertEqual(ok, 0)
@@ -235,6 +245,9 @@ class Fetch(unittest.TestCase):
         run, artifact, manifest = self.fetch()
         self.assertEqual((run["id"], artifact["id"], manifest["commit"]), (100, 5, COMMIT))
         self.assertTrue((self.tmp / "nightly" / "manifest.json").exists())
+        # CodeRabbit: the fetched unix binaries are runnable, not stripped of their execute bit.
+        linux = self.tmp / "nightly" / "pipelock_linux_amd64" / "pipelock"
+        self.assertTrue(os.access(linux, os.X_OK))
 
     def test_older_artifact_with_the_same_name_is_never_used(self):
         # Review R2-F1: a failed best-effort replacement leaves an older frozen-<sha>; the record
@@ -388,9 +401,13 @@ class Workflow(unittest.TestCase):
         gate = self.jobs["build"]["steps"]
         record = next(s for s in gate if s.get("name") == "Record the accepted frozen artifact")
         self.assertEqual(record["env"]["FROZEN_ID"], "${{ needs.freeze.outputs.artifact_id }}")
+        # CodeRabbit: only a main push writes the record a nightly fetch reads.
+        main_push = "github.event_name == 'push' && github.ref == 'refs/heads/main'"
+        self.assertIn(main_push, record["if"])
         self.assertGreater(gate.index(record), 0)  # after the gate step
         upload = gate[gate.index(record) + 1]
         self.assertEqual(upload["with"]["name"], "accepted-${{ github.sha }}")
+        self.assertIn(main_push, upload["if"])
         run = next(s for s in steps if s.get("name") == "Check and run the frozen bytes")
         self.assertEqual(run["env"]["ATTEMPT_WANT"], "${{ needs.freeze.outputs.attempt }}")
         self.assertIn('--run-attempt "$ATTEMPT_WANT" | tr -d \'\\r\'', run["run"])
