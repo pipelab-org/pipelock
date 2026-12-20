@@ -2401,27 +2401,41 @@ func TestHTTPProxyEgressInterceptedConnectDoesNotClaimTunnelRelease(t *testing.T
 		c.DLP.Patterns = append(c.DLP.Patterns, config.DLPPattern{Name: "WarnHost", Regex: `vendor`, Severity: config.SeverityLow, Action: config.ActionWarn})
 	})
 	e.status.Store(http.StatusOK)
+	const wantBody = "intercepted response"
+	e.sourcePayload.Store(&struct{ contentType, body string }{"text/plain", wantBody})
 	e.p.certCachePtr.Store(e.cache)
 	e.p.tlsTransport = e.rt.(*http.Transport)
 	run, dir := attachHTTPTestRun(t, e.p, e.cfg, e.sc, 10, false)
 	srv := httptest.NewServer(e.p.buildHandler(http.NewServeMux()))
 	defer srv.Close()
-	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	started := time.Now()
+	defer func() {
+		if t.Failed() {
+			t.Logf("exchange elapsed=%s upstream hits=%d interrupted=%t", time.Since(started), e.sourceHit.Load(), run.Interrupted())
+		}
+	}()
+	ctx, cancel := context.WithTimeout(t.Context(), testwait.Deadline(10*time.Second))
 	defer cancel()
 	conn, err := (&net.Dialer{}).DialContext(ctx, "tcp", srv.Listener.Addr().String())
 	if err != nil {
-		t.Fatal(err)
+		t.Fatalf("dial proxy: %v", err)
 	}
 	defer func() { _ = conn.Close() }()
-	_ = conn.SetDeadline(time.Now().Add(10 * time.Second))
+	deadline, ok := ctx.Deadline()
+	if !ok {
+		t.Fatal("missing CONNECT deadline")
+	}
+	if err := conn.SetDeadline(deadline); err != nil {
+		t.Fatalf("set CONNECT deadline: %v", err)
+	}
 	target := delegationSourceHost + ":443"
 	if _, err := fmt.Fprintf(conn, "CONNECT %s HTTP/1.1\r\nHost: %s\r\n\r\n", target, target); err != nil {
-		t.Fatal(err)
+		t.Fatalf("write CONNECT: %v", err)
 	}
 	reader := bufio.NewReader(conn)
 	resp, err := http.ReadResponse(reader, &http.Request{Method: http.MethodConnect})
 	if err != nil {
-		t.Fatal(err)
+		t.Fatalf("read CONNECT response: %v", err)
 	}
 	_ = resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
@@ -2429,24 +2443,33 @@ func TestHTTPProxyEgressInterceptedConnectDoesNotClaimTunnelRelease(t *testing.T
 	}
 	tunnel := tls.Client(readerConn{Reader: reader, Conn: conn}, &tls.Config{RootCAs: e.pool, ServerName: delegationSourceHost, MinVersion: tls.VersionTLS12})
 	if err := tunnel.HandshakeContext(ctx); err != nil {
-		t.Fatal(err)
+		t.Fatalf("TLS handshake: %v", err)
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, delegationSourceURL(), nil)
 	if err != nil {
-		t.Fatal(err)
+		t.Fatalf("create inner GET: %v", err)
 	}
 	req.Close = true
 	if err := req.Write(tunnel); err != nil {
-		t.Fatal(err)
+		t.Fatalf("write inner GET: %v", err)
 	}
 	inner, err := http.ReadResponse(bufio.NewReader(tunnel), req)
 	if err != nil {
-		t.Fatal(err)
+		t.Fatalf("read inner headers: %v", err)
 	}
-	_, _ = io.Copy(io.Discard, inner.Body)
+	body, readErr := io.ReadAll(inner.Body)
 	_ = inner.Body.Close()
 	_ = tunnel.Close()
-	retire, stop := context.WithTimeout(t.Context(), 5*time.Second)
+	if readErr != nil {
+		t.Fatalf("read inner body: %v", readErr)
+	}
+	if inner.StatusCode != http.StatusOK {
+		t.Fatalf("inner GET status %d", inner.StatusCode)
+	}
+	if string(body) != wantBody {
+		t.Fatalf("inner GET body = %q, want %q", body, wantBody)
+	}
+	retire, stop := context.WithTimeout(t.Context(), testwait.Deadline(5*time.Second))
 	defer stop()
 	if !run.BeginRetire(retire) {
 		t.Fatal("tunnel retained the writer")
