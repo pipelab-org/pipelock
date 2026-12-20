@@ -303,6 +303,29 @@ class Bind(unittest.TestCase):
         manifest("v9.9.9", "0" * 64)
         self.assertIn("not the one the signed release manifest names", run().stderr)
 
+        # Review R4-F1: with the publish step's asset snapshot, the downloaded
+        # bytes must be exactly the snapshot's GitHub-digested assets.
+        manifest("v9.9.9", signed)
+        def snapshot(mutate=None):
+            entries = [[f.name, i, f.stat().st_size, "sha256:" + hashlib.sha256(f.read_bytes()).hexdigest()]
+                       for i, f in enumerate(sorted(assets.iterdir()))]
+            entries.append(["pipelock_9.9.9.sbom.json", 999, 3, "sha256:" + "a" * 64])  # not downloaded
+            if mutate:
+                mutate(entries)
+            path = self.tmp / "assets.json"
+            path.write_text(json.dumps(entries))
+            return path
+        def run_with(path):
+            return subprocess.run(["bash", str(ROOT / "scripts" / "release-bind-draft.sh"), "v9.9.9", str(self.frozen),
+                                   str(path)], cwd=ROOT, env=env, capture_output=True, text=True)
+        ok = run_with(snapshot())
+        self.assertEqual(ok.returncode, 0, ok.stderr)
+        self.assertIn("downloaded assets match the release asset snapshot", ok.stdout)
+        def swapped(entries):
+            entries[0][3] = "sha256:" + "b" * 64
+        self.assertIn("downloaded bytes are not the snapshot's asset", run_with(snapshot(swapped)).stderr)
+        self.assertIn("not in the snapshot", run_with(snapshot(lambda e: e.pop(0))).stderr)
+
     def test_exact_inventory_refuses_any_other_archive(self):
         # CodeRabbit on #2478: a published release offers exactly the frozen archives.
         (self.release / "unrelated-tool_1.0_linux_amd64.tar.gz").write_bytes(b"x")
@@ -315,6 +338,53 @@ class Bind(unittest.TestCase):
         (self.release / "checksums.txt").write_text(text + text.splitlines()[0] + "\n")
         with self.assertRaisesRegex(fa.FrozenError, "twice"):
             fa.bind(str(self.release), str(self.frozen))
+
+
+class MatchAssets(unittest.TestCase):
+    """The downloaded draft assets are exactly a GitHub asset snapshot's bytes."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp)
+        self.files = {"pipelock_1.0.0_linux_amd64.tar.gz": b"archive", "checksums.txt": b"sums",
+                      "release.json": b"{}", "release.json.sig": b"sig"}
+        for name, data in self.files.items():
+            (self.tmp / name).write_bytes(data)
+
+    def snapshot(self):
+        entries = [[n, i, len(d), "sha256:" + hashlib.sha256(d).hexdigest()] for i, (n, d) in enumerate(self.files.items())]
+        entries.append(["pipelock_1.0.0.sbom.json", 9, 1, "sha256:" + "c" * 64])
+        return entries
+
+    def test_matching_download_passes(self):
+        self.assertEqual(len(fa.match_assets(str(self.tmp), self.snapshot())), 4)
+
+    def test_swapped_bytes_extra_or_missing_files_refuse(self):
+        snap = self.snapshot()
+        (self.tmp / "checksums.txt").write_bytes(b"other")
+        with self.assertRaisesRegex(fa.FrozenError, "checksums.txt: downloaded bytes are not"):
+            fa.match_assets(str(self.tmp), snap)
+        (self.tmp / "checksums.txt").write_bytes(b"sums")
+        (self.tmp / "extra.zip").write_bytes(b"x")
+        with self.assertRaisesRegex(fa.FrozenError, "not in the snapshot"):
+            fa.match_assets(str(self.tmp), snap)
+        (self.tmp / "extra.zip").unlink()
+        (self.tmp / "release.json.sig").unlink()
+        with self.assertRaisesRegex(fa.FrozenError, "missing"):
+            fa.match_assets(str(self.tmp), snap)
+
+    def test_missing_digest_duplicate_or_malformed_snapshot_refuses(self):
+        for bad in (None, "", "md5:abc", "sha256:" + "a" * 10):
+            snap = self.snapshot()
+            snap[0][3] = bad
+            with self.assertRaisesRegex(fa.FrozenError, "no sha256 digest"):
+                fa.match_assets(str(self.tmp), snap)
+        snap = self.snapshot()
+        snap.append(list(snap[0]))
+        with self.assertRaisesRegex(fa.FrozenError, "listed twice"):
+            fa.match_assets(str(self.tmp), snap)
+        with self.assertRaisesRegex(fa.FrozenError, "malformed"):
+            fa.match_assets(str(self.tmp), [["name", 1, 2]])
 
 
 class Adopt(unittest.TestCase):

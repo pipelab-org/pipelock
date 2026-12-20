@@ -4,7 +4,12 @@
 #
 # Bind a draft GitHub Release to the frozen, smoke-tested build.
 #
-#   scripts/release-bind-draft.sh TAG FROZEN_DIR
+#   scripts/release-bind-draft.sh TAG FROZEN_DIR [ASSET_SNAPSHOT]
+#
+# With ASSET_SNAPSHOT (the publish step's `gh release view --json assets`
+# listing), every downloaded file must also hash to that snapshot's
+# GitHub-computed digest, so the bytes checked here are the assets the step
+# compares again after publication.
 #
 # Downloads the draft's signed release.json and signature, every archive and
 # checksums.txt into a fresh directory, verifies the manifest signature and tag,
@@ -17,6 +22,7 @@ set -euo pipefail
 
 tag="${1:?usage: release-bind-draft.sh TAG FROZEN_DIR}"
 frozen="${2:?usage: release-bind-draft.sh TAG FROZEN_DIR}"
+snapshot="${3:-}"
 work="$(mktemp -d "${RUNNER_TEMP:-${TMPDIR:-/tmp}}/release-bind.XXXXXX")"
 trap 'rm -rf "$work"' EXIT
 
@@ -24,6 +30,9 @@ gh release download "$tag" \
 	--pattern release.json --pattern release.json.sig \
 	--pattern '*.tar.gz' --pattern '*.tgz' --pattern '*.zip' --pattern checksums.txt \
 	--dir "$work" --clobber
+if [ -n "$snapshot" ]; then
+	python3 scripts/frozen_artifact.py match-assets "$work" "$snapshot"
+fi
 go run ./cmd/pipelock-release-manifest --verify --manifest "$work/release.json"
 manifest_tag="$(jq -r .tag "$work/release.json")"
 if [ "$manifest_tag" != "$tag" ]; then

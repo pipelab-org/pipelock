@@ -1665,8 +1665,18 @@ jobs:
               --jq '[.assets[] | [.name, .id, .size, .digest]] | sort'
           }
           bound="$(assets)"
-          scripts/release-bind-draft.sh "$GITHUB_REF_NAME" "$FROZEN"
-          gh release edit "$GITHUB_REF_NAME" --draft=false
+          printf '%s\n' "$bound" > "$verify_dir/assets.json"
+          # The downloaded bytes must hash to these GitHub-computed digests, so
+          # what is checked is what this snapshot, and the one after
+          # publication, names.
+          scripts/release-bind-draft.sh "$GITHUB_REF_NAME" "$FROZEN" "$verify_dir/assets.json"
+          # A failed edit may still have published (a lost response), so any
+          # failure is treated as unknown: back to draft, and the step fails.
+          if ! gh release edit "$GITHUB_REF_NAME" --draft=false; then
+            gh release edit "$GITHUB_REF_NAME" --draft=true || true
+            echo "::error::publishing ${GITHUB_REF_NAME} failed or its result is unknown; it was returned to draft where possible"
+            exit 1
+          fi
           published=""
           for attempt in 1 2 3; do
             if published="$(assets)"; then

@@ -1452,14 +1452,20 @@ class TestReleaseArtifacts(unittest.TestCase):
         undraft_at = [i for i, line in enumerate(promotion_lines) if undraft_cmd in line]
         self.assertEqual(len(verify_at), 1, "promotion step must run the verifier exactly once")
         self.assertEqual(len(undraft_at), 1, "promotion step must undraft exactly once")
-        for i in verify_at + undraft_at:
+        for i in verify_at:
             self.assertNotRegex(
                 promotion_lines[i],
                 r"(\|\||&&|;|\||>|<|\btrue\b)",
                 f"release-gating command must fail closed, found: {promotion_lines[i]}",
             )
         self.assertEqual(promotion_lines[verify_at[0]], canonical_verify)
-        self.assertEqual(promotion_lines[undraft_at[0]], undraft_cmd)
+        # Undraft runs inside `if !`: a failed edit may still have published (a
+        # lost response), so its failure branch returns the release to draft and
+        # fails the step rather than exiting before any reconciliation.
+        self.assertEqual(promotion_lines[undraft_at[0]], f"if ! {undraft_cmd}; then")
+        self.assertEqual(promotion_lines[undraft_at[0] + 1],
+                         'gh release edit "$GITHUB_REF_NAME" --draft=true || true')
+        self.assertEqual(promotion_lines[undraft_at[0] + 3], "exit 1")
         self.assertLess(verify_at[0], undraft_at[0])
         self.assertNotIn("- name: Publish GitHub release", self.workflow)
 
@@ -1472,7 +1478,11 @@ class TestReleaseArtifacts(unittest.TestCase):
             return found[0]
 
         bound_at = index_of('bound="$(assets)"')
-        bind_at = index_of('scripts/release-bind-draft.sh "$GITHUB_REF_NAME" "$FROZEN"')
+        # The checked downloads must hash to this snapshot's GitHub digests
+        # (review R4-F1: identities alone cannot bind the bytes checked).
+        snapshot_at = index_of("printf '%s\\n' \"$bound\" > \"$verify_dir/assets.json\"")
+        bind_at = index_of('scripts/release-bind-draft.sh "$GITHUB_REF_NAME" "$FROZEN" "$verify_dir/assets.json"')
+        self.assertLess(snapshot_at, bind_at)
         # The re-read runs inside `if`, so a failed read cannot exit before the
         # release goes back to draft.
         published_at = index_of('if published="$(assets)"; then')

@@ -163,6 +163,41 @@ def adopt(frozen, build_id, goos, goarch, dest, version):
     return want
 
 
+# The assets release-bind-draft.sh downloads, as gh release download patterns.
+DRAFT_PATTERNS = ("release.json", "release.json.sig", "*.tar.gz", "*.tgz", "*.zip", "checksums.txt")
+
+
+def match_assets(work, snapshot):
+    """The files just downloaded and checked are exactly the snapshot's assets.
+
+    snapshot is the publish step's `gh release view --json assets` listing of
+    [name, id, size, digest]. GitHub computes each asset's sha256 digest itself,
+    so requiring every downloaded file to hash to its snapshot digest ties the
+    checked bytes to the asset identities compared again after publication.
+    Asset IDs and names alone cannot do that: an asset can be renamed by ID."""
+    import fnmatch
+    names = {}
+    for entry in snapshot:
+        if not isinstance(entry, list) or len(entry) != 4:
+            raise FrozenError(f"malformed asset snapshot entry {entry!r}")
+        name, _, size, digest = entry
+        if name in names:
+            raise FrozenError(f"asset {name} listed twice")
+        if not isinstance(digest, str) or not digest.startswith("sha256:") or len(digest) != 71:
+            raise FrozenError(f"asset {name} has no sha256 digest from GitHub")
+        names[name] = (size, digest[len("sha256:"):])
+    want = {n for n in names if any(fnmatch.fnmatchcase(n, p) for p in DRAFT_PATTERNS)}
+    got = set(os.listdir(work))
+    if got != want:
+        raise FrozenError(f"downloaded {sorted(got - want)} not in the snapshot, missing {sorted(want - got)}")
+    for name in sorted(got):
+        path = os.path.join(work, name)
+        size, digest = names[name]
+        if os.path.getsize(path) != size or sha256_file(path) != digest:
+            raise FrozenError(f"{name}: downloaded bytes are not the snapshot's asset {digest}")
+    return sorted(got)
+
+
 ARCHIVE_PROJECT = {"pipelock": "pipelock", "pipelock-verifier": "pipelock-verifier"}
 
 
@@ -408,6 +443,9 @@ def main(argv=None):
     a.add_argument("goarch")
     a.add_argument("dest")
     a.add_argument("--version", required=True)
+    m = sub.add_parser("match-assets", help="downloaded draft assets are exactly a gh release asset snapshot")
+    m.add_argument("work")
+    m.add_argument("snapshot")
     f = sub.add_parser("fetch")
     f.add_argument("dest")
     args = parser.parse_args(argv)
@@ -427,6 +465,10 @@ def main(argv=None):
                            args.dest, args.version)
             if digest:
                 print(f"{args.build_id} {args.goos}/{args.goarch}: packaging the frozen build ({digest})")
+        elif args.command == "match-assets":
+            with open(args.snapshot, encoding="utf-8") as handle:
+                names = match_assets(args.work, json.load(handle))
+            print(f"{len(names)} downloaded assets match the release asset snapshot")
         elif args.command == "verify":
             _, paths = verify(args.directory, args.goos, args.goarch, commit=args.commit, version=args.version,
                               run_id=args.run_id, run_attempt=args.run_attempt)

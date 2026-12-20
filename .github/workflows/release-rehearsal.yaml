@@ -152,10 +152,17 @@ jobs:
                       print(meta)
                   a = open(base + ".frozen", "rb").read()
                   b = packaged
-                  diffs = [i for i in range(min(len(a), len(b))) if a[i] != b[i]]
-                  print(f"differing bytes in the shared {min(len(a), len(b))}: {len(diffs)}; "
+                  # Bounded: count differences and keep only the first offsets.
+                  shared = min(len(a), len(b))
+                  first, count = [], 0
+                  for i in range(shared):
+                      if a[i] != b[i]:
+                          count += 1
+                          if len(first) < 16:
+                              first.append(hex(i))
+                  print(f"differing bytes in the shared {shared}: {count}; "
                         f"length frozen {len(a)}, packaged {len(b)} ({len(b) - len(a):+d}); "
-                        f"first offsets: {[hex(i) for i in diffs[:16]]}")
+                        f"first offsets: {first}")
                   if entry["goos"] == "linux":
                       # Which ELF sections hold the differing bytes.
                       sections = subprocess.run(["readelf", "-SW", base + ".frozen"], capture_output=True, text=True).stdout
@@ -164,7 +171,8 @@ jobs:
                           parts = line.replace("[ ", "[").split()
                           if len(parts) > 6 and parts[0].startswith("[") and parts[0] != "[Nr]":
                               name, off, size = parts[1], int(parts[4], 16), int(parts[5], 16)
-                              n = sum(1 for i in diffs if off <= i < off + size)
+                              end = min(off + size, shared)
+                              n = sum(1 for x, y in zip(a[off:end], b[off:end]) if x != y)
                               if n:
                                   hits[name] = n
                       print(f"differing bytes by section: {hits}")
