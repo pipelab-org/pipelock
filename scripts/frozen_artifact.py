@@ -135,52 +135,81 @@ def gh_json(*args):
     return json.loads(out)
 
 
+def download(repo, artifact, archive):
+    """Download one artifact zip and require GitHub's recorded digest for it."""
+    with open(archive, "wb") as handle:
+        subprocess.run(["gh", "api", f"repos/{repo}/actions/artifacts/{artifact['id']}/zip"],
+                       check=True, stdout=handle)
+    if "sha256:" + sha256_file(archive) != artifact.get("digest"):
+        raise FrozenError(f"artifact {artifact['id']} does not match GitHub's recorded digest")
+
+
+def extract(archive, directory):
+    os.makedirs(directory)
+    with zipfile.ZipFile(archive) as bundle:
+        for member in bundle.namelist():
+            target = os.path.normpath(os.path.join(directory, member))
+            if not target.startswith(directory + os.sep):
+                raise FrozenError(f"{member}: path leaves the destination")
+        bundle.extractall(directory)
+
+
+def accepted_record(repo, run, tmp):
+    """The run's one accepted record, written by the build gate only after every check passed.
+    It names the exact frozen artifact (ID and digest) that run's smoke jobs downloaded."""
+    name = f"accepted-{run['head_sha']}"
+    listed = gh_json(f"repos/{repo}/actions/runs/{run['id']}/artifacts?name={name}&per_page=100")
+    if listed.get("total_count") != len(listed.get("artifacts", [])):
+        raise FrozenError(f"run {run['id']}: artifact listing is incomplete")
+    records = [a for a in listed.get("artifacts", []) if a.get("name") == name]
+    if not records:
+        return None
+    if len(records) != 1 or records[0].get("expired") or (records[0].get("workflow_run") or {}).get("id") != run["id"]:
+        raise FrozenError(f"run {run['id']} has no single unexpired accepted record")
+    archive = os.path.join(tmp, "accepted.zip")
+    download(repo, records[0], archive)
+    extract(archive, os.path.join(tmp, "accepted"))
+    with open(os.path.join(tmp, "accepted", "accepted.json"), encoding="utf-8") as handle:
+        record = json.load(handle)
+    attempt = str(record.get("freeze_attempt", ""))
+    if (record.get("schema") != SCHEMA or record.get("commit") != run["head_sha"]
+            or record.get("run_id") != str(run["id"]) or type(record.get("artifact_id")) is not int
+            or not str(record.get("artifact_digest", "")).startswith("sha256:")
+            or not attempt.isdigit() or not 1 <= int(attempt) <= int(run["run_attempt"])):
+        raise FrozenError(f"run {run['id']}: accepted record does not describe this run")
+    return record
+
+
 def fetch(dest):
     """Newest accepted nightly: a successful push run of ci.yaml on main in pipelab-org/pipelock,
-    the run's one frozen artifact (ci.yaml overwrites it on a full rerun and reuses it on a
-    rerun of failed jobs, so it is the build that run's smoke jobs checked), GitHub's recorded
-    artifact digest, and a manifest bound to the same commit and run and to an attempt of it.
-    Everything is checked in a fresh directory; dest must not exist yet."""
+    its accepted record (written by the build gate after every check passed), and exactly the
+    frozen artifact that record names by ID and digest, bound to the same run. Never selected
+    by name: replacing an artifact by name is best effort. Everything is checked in a fresh
+    directory; dest must not exist yet."""
     repo = REPOSITORY
     if os.path.lexists(dest):
         raise FrozenError(f"{dest} already exists; fetch into a new directory")
     runs = gh_json(f"repos/{repo}/actions/workflows/ci.yaml/runs?branch=main&event=push&status=success&per_page=10")
+    parent = os.path.dirname(os.path.abspath(dest))
     for run in runs.get("workflow_runs", []):
         if (run.get("path") != WORKFLOW_PATH or run.get("head_branch") != "main"
                 or run.get("conclusion") != "success" or run["repository"]["full_name"] != repo):
             continue
-        name = f"frozen-{run['head_sha']}"
-        listed = gh_json(f"repos/{repo}/actions/runs/{run['id']}/artifacts?name={name}&per_page=100")
-        artifacts = [a for a in listed.get("artifacts", []) if a.get("name") == name]
-        if listed.get("total_count") != len(listed.get("artifacts", [])):
-            raise FrozenError(f"run {run['id']}: artifact listing is incomplete")
-        if not artifacts:
-            continue
-        if len(artifacts) != 1 or artifacts[0].get("expired"):
-            raise FrozenError(f"run {run['id']} has no single unexpired frozen artifact")
-        artifact = artifacts[0]
-        if (artifact.get("workflow_run") or {}).get("id") != run["id"] or not str(artifact.get("digest", "")).startswith("sha256:"):
-            raise FrozenError(f"artifact {artifact.get('id')} is not bound to run {run['id']}")
-        parent = os.path.dirname(os.path.abspath(dest))
         with tempfile.TemporaryDirectory(dir=parent) as tmp:
+            record = accepted_record(repo, run, tmp)
+            if record is None:
+                continue
+            artifact = gh_json(f"repos/{repo}/actions/artifacts/{record['artifact_id']}")
+            if (artifact.get("id") != record["artifact_id"] or artifact.get("name") != f"frozen-{run['head_sha']}"
+                    or artifact.get("expired") or (artifact.get("workflow_run") or {}).get("id") != run["id"]
+                    or artifact.get("digest") != record["artifact_digest"]):
+                raise FrozenError(f"artifact {record['artifact_id']} is not the one run {run['id']} accepted")
             archive = os.path.join(tmp, "artifact.zip")
-            with open(archive, "wb") as handle:
-                subprocess.run(["gh", "api", f"repos/{repo}/actions/artifacts/{artifact['id']}/zip"],
-                               check=True, stdout=handle)
-            if "sha256:" + sha256_file(archive) != artifact["digest"]:
-                raise FrozenError("downloaded artifact does not match GitHub's recorded digest")
+            download(repo, artifact, archive)
             staged = os.path.join(tmp, "nightly")
-            os.makedirs(staged)
-            with zipfile.ZipFile(archive) as bundle:
-                for member in bundle.namelist():
-                    target = os.path.normpath(os.path.join(staged, member))
-                    if not target.startswith(staged + os.sep):
-                        raise FrozenError(f"{member}: path leaves the destination")
-                bundle.extractall(staged)
-            manifest = load_manifest(staged, commit=run["head_sha"], run_id=run["id"])
-            attempt = str(manifest.get("run_attempt", ""))
-            if not attempt.isdigit() or not 1 <= int(attempt) <= int(run["run_attempt"]):
-                raise FrozenError(f"manifest names attempt {attempt!r}, not an attempt of run {run['id']}")
+            extract(archive, staged)
+            manifest = load_manifest(staged, commit=run["head_sha"], run_id=run["id"],
+                                     run_attempt=record["freeze_attempt"])
             for goos, goarch in TARGETS:
                 verify(staged, goos, goarch)
             os.rename(staged, dest)

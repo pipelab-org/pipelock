@@ -2466,13 +2466,16 @@ jobs:
     timeout-minutes: 20
     permissions:
       contents: read
-    # One frozen artifact per run. A full rerun overwrites it; a rerun of failed
-    # jobs reuses the successful freeze and its artifact, so smoke binds the
-    # manifest to the attempt that froze, not its own. Either way the run's only
-    # frozen artifact is the one its smoke jobs checked.
+    # Smoke and the accepted record use the exact artifact ID and digest this
+    # upload returned, never the name: replacing an artifact by name is best
+    # effort, so a name can still resolve to an older upload. A rerun of failed
+    # jobs reuses a successful freeze, so smoke binds the manifest to the attempt
+    # that froze, not its own.
     outputs:
       version: ${{ steps.manifest.outputs.version }}
       attempt: ${{ steps.manifest.outputs.attempt }}
+      artifact_id: ${{ steps.upload.outputs.artifact-id }}
+      artifact_digest: ${{ steps.upload.outputs.artifact-digest }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -2537,6 +2540,7 @@ jobs:
           printf 'manifest sha256 %s\n' "$(sha256sum dist/manifest.json | cut -d' ' -f1)" | tee -a "$GITHUB_STEP_SUMMARY"
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        id: upload
         with:
           name: frozen-${{ github.sha }}
           overwrite: true
@@ -2577,7 +2581,9 @@ jobs:
 
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: frozen-${{ github.sha }}
+          artifact-ids: ${{ needs.freeze.outputs.artifact_id }}
+          merge-multiple: true
+          digest-mismatch: error
           path: ${{ runner.temp }}/frozen
 
       - name: Check and run the frozen bytes
@@ -2835,6 +2841,36 @@ jobs:
               exit 1
             fi
           done
+
+      # Only after the gate above passed: name the exact frozen artifact this run
+      # accepted. A nightly fetch resolves the build through this record, by
+      # artifact ID and digest, and never by name.
+      - name: Record the accepted frozen artifact
+        if: ${{ needs.freeze.result == 'success' }}
+        env:
+          FROZEN_ID: ${{ needs.freeze.outputs.artifact_id }}
+          FROZEN_DIGEST: ${{ needs.freeze.outputs.artifact_digest }}
+          FROZEN_ATTEMPT: ${{ needs.freeze.outputs.attempt }}
+        run: |
+          set -euo pipefail
+          digest="${FROZEN_DIGEST#sha256:}"
+          [[ "$FROZEN_ID" =~ ^[0-9]+$ && "$digest" =~ ^[0-9a-f]{64}$ && "$FROZEN_ATTEMPT" =~ ^[0-9]+$ ]] || {
+            echo "freeze reported no artifact identity" >&2
+            exit 1
+          }
+          mkdir -p "$RUNNER_TEMP/accepted"
+          printf '{"schema": 1, "commit": "%s", "run_id": "%s", "run_attempt": "%s", "freeze_attempt": "%s", "artifact_id": %s, "artifact_digest": "sha256:%s"}\n' \
+            "$GITHUB_SHA" "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" "$FROZEN_ATTEMPT" "$FROZEN_ID" "$digest" \
+            > "$RUNNER_TEMP/accepted/accepted.json"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ needs.freeze.result == 'success' }}
+        with:
+          name: accepted-${{ github.sha }}
+          path: ${{ runner.temp }}/accepted/accepted.json
+          overwrite: true
+          if-no-files-found: error
+          retention-days: 30
 
       # Only after the gate above passed: record the tree this pull request run
       # proved, so a merge group with the identical tree can reuse the result.
