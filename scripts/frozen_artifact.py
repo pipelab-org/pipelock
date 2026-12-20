@@ -224,9 +224,10 @@ def archive_member(path, member_name):
 
 def bind(dist, frozen, checksums_sha256=None, exact_inventory=False):
     """Each pipelock and pipelock-verifier archive for a frozen target carries exactly the frozen,
-    smoke-tested executable, and checksums.txt names each archive's real digest. A missing,
-    extra or different archive of these projects refuses; with exact_inventory, so does any
-    other .tar.gz, .tgz or .zip archive."""
+    smoke-tested executable, and checksums.txt names each archive's real digest. A missing or
+    different archive refuses, as does an extra .tar.gz, .tgz or .zip archive of these projects
+    at the manifest's version; with exact_inventory, so does any other .tar.gz, .tgz or .zip
+    archive, whatever its name or version."""
     manifest = load_manifest(frozen)
     for goos, goarch in TARGETS:
         verify(frozen, goos, goarch)
