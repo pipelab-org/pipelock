@@ -1266,13 +1266,13 @@ case "$*" in
   "release view v9.9.9 --json databaseId --jq .databaseId") cat "$STATE/id";;
   *"--jq .tag_name") echo "$TAG_OF_ID";;
   *"--jq .draft") echo true;;
-  *"--jq [.tag_name"*) tag=v9.9.9; draft=true; [ -f "$STATE/published" ] && tag="$TAG_AFTER" && draft="$DRAFT_AFTER"; echo "[\"$tag\",$draft,[[\"a.zip\",1,1,\"sha256:00\"]]]";;
+  *"--jq [.tag_name"*) tag=v9.9.9; draft="$DRAFT_BEFORE"; [ -f "$STATE/published" ] && tag="$TAG_AFTER" && draft="$DRAFT_AFTER"; echo "[\"$tag\",$draft,[[\"a.zip\",1,1,\"sha256:00\"]]]";;
   *"-F draft=false"*) touch "$STATE/published";;
   *"-X PATCH"*) :;;
   *) exit 3;;
 esac
 """
-        def run_fragment(release_id, tag_of_id="v9.9.9", tag_after="v9.9.9", draft_after="false"):
+        def run_fragment(release_id, tag_of_id="v9.9.9", tag_after="v9.9.9", draft_after="false", draft_before="true"):
             work = Path(tempfile.mkdtemp())
             self.addCleanup(lambda: subprocess.run(["rm", "-rf", str(work)], check=False))
             (work / "bin").mkdir()
@@ -1285,7 +1285,7 @@ esac
             (work / "state" / "id").write_text(release_id + "\n")
             (work / "step.sh").write_text("set -euo pipefail\nsleep() { :; }\nverify_dir=$PWD/vd; mkdir -p vd\n" + fragment)
             env = dict(os.environ, PATH=f"{work / 'bin'}:{os.environ['PATH']}", LOG=str(work / "log"),
-                       STATE=str(work / "state"), TAG_OF_ID=tag_of_id, TAG_AFTER=tag_after, DRAFT_AFTER=draft_after, GITHUB_REF_NAME="v9.9.9",
+                       STATE=str(work / "state"), TAG_OF_ID=tag_of_id, TAG_AFTER=tag_after, DRAFT_AFTER=draft_after, DRAFT_BEFORE=draft_before, GITHUB_REF_NAME="v9.9.9",
                        GITHUB_REPOSITORY="o/r", FROZEN="/frozen")
             result = subprocess.run(["bash", "step.sh"], cwd=work, env=env, capture_output=True, text=True)
             log = (work / "log").read_text() if (work / "log").exists() else ""
@@ -1313,6 +1313,11 @@ esac
         # again after the publish edit; the step must not report success.
         code, log = run_fragment("101", draft_after="true")
         self.assertNotEqual(code, 0)
+        # Review R22-F1: a rerun that reads the release as already public
+        # never sends a publish edit, and still passes the after checks.
+        code, log = run_fragment("101", draft_before="false")
+        self.assertEqual(code, 0, log)
+        self.assertNotIn("draft=false", log)
 
     def test_promotion_is_separate_protected_and_signature_gated(self) -> None:  # noqa: PLR0915
         parsed = load_workflow(WORKFLOW)
@@ -1523,18 +1528,17 @@ esac
         # Undraft runs inside `if !`: a failed edit may still have published (a
         # lost response), so its failure branch fails the step rather than exiting
         # before any reconciliation, and tries to return the release to draft.
-        self.assertEqual(promotion_lines[undraft_at[0]], f"if ! {undraft_cmd}; then")
-        # Only a transition this attempt made is attempted to be undone: a rerun
-        # that finds the release already public does not withdraw it on a
-        # failed edit.
-        self.assertEqual(promotion_lines[undraft_at[0] + 1], 'if [ "$was_draft" = true ]; then')
+        # Only a release this attempt found in draft is published (review
+        # R22-F1): a public rerun sends no publish edit at all.
+        self.assertEqual(promotion_lines[undraft_at[0]], f'if [ "$was_draft" = true ] && ! {undraft_cmd}; then')
         # The same reporting withdrawal as the post-publication branches, so a
         # failed restore says the release may still be public.
-        self.assertEqual(promotion_lines[undraft_at[0] + 2], 'state="$(withdraw)"')
-        self.assertIn("${state}", promotion_lines[undraft_at[0] + 3])
-        self.assertEqual(promotion_lines[undraft_at[0] + 7], "exit 1")
+        self.assertEqual(promotion_lines[undraft_at[0] + 1], 'state="$(withdraw)"')
+        self.assertIn("${state}", promotion_lines[undraft_at[0] + 2])
+        self.assertEqual(promotion_lines[undraft_at[0] + 3], "exit 1")
+        # The draft state comes from the same read as the bound snapshot.
         was_draft_at = [i for i, text in enumerate(promotion_lines)
-                        if text == 'was_draft="$(gh api "$release_api" --jq .draft)"']
+                        if text == 'was_draft="$(jq -r \'.[1]\' <<< "$state_before")"']
         self.assertEqual(len(was_draft_at), 1)
         self.assertLess(was_draft_at[0], undraft_at[0])
         self.assertLess(verify_at[0], undraft_at[0])
@@ -1548,7 +1552,9 @@ esac
             self.assertEqual(len(found), 1, line)
             return found[0]
 
-        bound_at = index_of('bound="$(assets)"')
+        state_before_at = index_of('state_before="$(release_state)"')
+        bound_at = index_of('bound="$(jq -c \'del(.[1])\' <<< "$state_before")"')
+        self.assertLess(state_before_at, bound_at)
         # The checked downloads must hash to this snapshot's GitHub digests
         # (review R4-F1: identities alone cannot bind the bytes checked).
         snapshot_at = index_of("jq -c '.[1]' <<< \"$bound\" > \"$verify_dir/assets.json\"")

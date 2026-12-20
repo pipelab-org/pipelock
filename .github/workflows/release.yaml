@@ -1694,10 +1694,6 @@ jobs:
           assets() {
             release_state | jq -c 'del(.[1])'
           }
-          # A rerun (for example to finish the floating tag update) can find the
-          # release already public; a failed publish edit then leaves it public
-          # rather than attempting to withdraw it.
-          was_draft="$(gh api "$release_api" --jq .draft)"
           # The withdrawal itself can fail (for example during an API outage);
           # the error then says the release may still be public, and the step
           # still fails.
@@ -1708,7 +1704,13 @@ jobs:
               echo "returning it to draft also failed, so it may still be public"
             fi
           }
-          bound="$(assets)"
+          # The draft state comes from the same read as the bound snapshot. A
+          # rerun (for example to finish the floating tag update) that finds the
+          # release already public does not edit it at all; the checks after
+          # publication still apply.
+          state_before="$(release_state)"
+          was_draft="$(jq -r '.[1]' <<< "$state_before")"
+          bound="$(jq -c 'del(.[1])' <<< "$state_before")"
           test "$(jq -r '.[0]' <<< "$bound")" = "$GITHUB_REF_NAME" || {
             echo "::error::release ${release_id} is no longer ${GITHUB_REF_NAME}'s release"
             exit 1
@@ -1719,16 +1721,11 @@ jobs:
           # publication, names.
           scripts/release-bind-draft.sh "$GITHUB_REF_NAME" "$FROZEN" "$verify_dir/assets.json"
           # A failed edit may still have published (a lost response), so any
-          # failure is treated as unknown and the step fails. If this attempt
-          # found the release in draft, it tries to return it to draft; a
-          # release that was already public is left public.
-          if ! gh api -X PATCH "$release_api" -F draft=false > /dev/null; then
-            if [ "$was_draft" = true ]; then
-              state="$(withdraw)"
-              echo "::error::publishing ${GITHUB_REF_NAME} failed or its result is unknown; ${state}"
-            else
-              echo "::error::${GITHUB_REF_NAME} was already public before this attempt and the publish edit failed; it was left public"
-            fi
+          # failure is treated as unknown: the step tries to return the release
+          # to draft and fails.
+          if [ "$was_draft" = true ] && ! gh api -X PATCH "$release_api" -F draft=false > /dev/null; then
+            state="$(withdraw)"
+            echo "::error::publishing ${GITHUB_REF_NAME} failed or its result is unknown; ${state}"
             exit 1
           fi
           published=""
