@@ -189,6 +189,8 @@ func TestPublishedDocsDoNotAdvertiseRetiredTrafficHITL(t *testing.T) {
 		"internal/hitl",
 		"hitl/                Human-in-the-loop",
 		"ask (HITL)",
+		"Actions are `block`, `strip`, `warn`, or `ask`",
+		"`warn`, `ask`, or `block`",
 	}
 	for _, path := range docs {
 		raw, err := os.ReadFile(path) //nolint:gosec // static repo doc paths in test table

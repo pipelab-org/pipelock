@@ -2518,7 +2518,7 @@ behavioral_baseline:
 | `enabled` | `false` | Enable profile-then-lock behavioral baselines |
 | `profile_dir` | `""` | Directory for persisted per-agent profile JSON files; required when enabled |
 | `learning_window` | `10` | Completed identity sessions to observe before building a profile |
-| `deviation_action` | `"warn"` | Action for locked-profile deviations: `warn`, `ask`, or `block` |
+| `deviation_action` | `"warn"` | Action for locked-profile deviations: `warn` or `block` (legacy `ask` is accepted with a deprecation warning and fails closed as `block` on HTTP and failed MCP checks; completed MCP deviations are observed as `warn` when `enforce` is false) |
 | `auto_ratify` | `false` | Automatically lock learned profiles. Dangerous for production because poisoned training traffic can approve itself. |
 | `sensitivity_sigma` | `2.0` | Standard-deviation multiplier for deviation detection |
 | `lock_dimensions` | `tool_calls`, `unique_tools`, `domains`, `duration`, `requests` | Optional subset of `tool_calls`, `unique_tools`, `domains`, `bytes`, `duration`, `requests`. `bytes` remains stored in profiles for compatibility but is not part of default enforcement until transport byte recording is wired into session state. |
@@ -4498,7 +4498,7 @@ behavioral_baseline:
 |-------|---------|-------------|
 | `enabled` | `false` | Enable behavioral baseline learning and enforcement. Requires `session_profiling.enabled: true` because the baseline engine runs on session records. |
 | `learning_window` | `10` | Sessions to observe before building the statistical profile |
-| `deviation_action` | `warn` | Action on deviation from a locked profile: `warn`, `ask`, or `block` |
+| `deviation_action` | `warn` | Action on deviation from a locked profile: `warn` or `block` (legacy `ask` is accepted with a deprecation warning and fails closed as `block` on HTTP and failed MCP checks; completed MCP deviations are observed as `warn` when `enforce` is false) |
 | `profile_dir` | (required if enabled) | Directory where learned profiles persist as JSON |
 | `auto_ratify` | `false` | Lock learned profiles without operator approval. **Dangerous:** an attacker active during the learning window gets their behavior baselined as normal. |
 | `sensitivity_sigma` | `2.0` | Standard deviations from the learned mean before a metric counts as deviant |

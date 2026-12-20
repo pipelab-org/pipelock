@@ -49,8 +49,8 @@ func TestMCPCommandsLegacyAskDeprecationWarnings(t *testing.T) {
 					t.Fatalf("decode scan stdout JSON: %v; stdout=%q", err, out.String())
 				}
 				for _, want := range wantWarnings {
-					if !strings.Contains(errOut.String(), want) {
-						t.Errorf("mcp scan stderr missing %q:\n%s", want, errOut.String())
+					if got := strings.Count(errOut.String(), want); got != 1 {
+						t.Errorf("mcp scan stderr count for %q = %d, want 1:\n%s", want, got, errOut.String())
 					}
 				}
 			})
@@ -69,8 +69,8 @@ func TestMCPCommandsLegacyAskDeprecationWarnings(t *testing.T) {
 					t.Fatalf("proxy: %v; stderr=%s", err, errOut.String())
 				}
 				for _, want := range wantWarnings {
-					if !strings.Contains(errOut.String(), want) {
-						t.Errorf("mcp proxy stderr missing %q:\n%s", want, errOut.String())
+					if got := strings.Count(errOut.String(), want); got != 1 {
+						t.Errorf("mcp proxy stderr count for %q = %d, want 1:\n%s", want, got, errOut.String())
 					}
 				}
 				if gotAudit := strings.Contains(errOut.String(), mcpRequestAuditModeWarning); gotAudit == enforce {
@@ -127,5 +127,8 @@ func TestMCPProxyHelpMarksLegacyAskDeprecated(t *testing.T) {
 	}
 	if !strings.Contains(help, "legacy ask is deprecated") {
 		t.Fatalf("mcp proxy help missing legacy ask deprecation note:\n%s", help)
+	}
+	if !strings.Contains(help, "fails closed as block") {
+		t.Fatalf("mcp proxy help missing legacy ask fail-closed explanation:\n%s", help)
 	}
 }
