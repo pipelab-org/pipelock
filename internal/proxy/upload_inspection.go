@@ -17,22 +17,29 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/scanner"
 )
 
+type uploadTextInspection struct {
+	texts  []string
+	unread string
+	limit  string
+}
+
 // inspectUploadTextViews supplements request DLP only. The original body and
 // generic injection/entropy views stay unchanged. Incomplete files retain their
 // recovered views, so an early parser error can't conceal an existing finding.
-func inspectUploadTextViews(ctx context.Context, body []byte, req BodyScanRequest, extracted bodyDLPTextExtraction) ([]string, string) {
+func inspectUploadTextViews(ctx context.Context, body []byte, req BodyScanRequest, extracted bodyDLPTextExtraction) uploadTextInspection {
 	remaining := req.MaxBytes
-	var views []string
-	var incomplete string
+	var inspection uploadTextInspection
 	inspect := func(data []byte) {
-		if fileinspect.Kind(data) == "" {
+		r := fileinspect.Inspect(ctx, data, fileinspect.Limits{MaxBytes: remaining, MaxDepth: extract.MaxExtractDepth})
+		if !r.Recognized {
 			return
 		}
-		r := fileinspect.Inspect(ctx, data, fileinspect.Limits{MaxBytes: remaining, MaxDepth: extract.MaxExtractDepth})
-		views = append(views, r.Texts...)
+		inspection.texts = append(inspection.texts, r.Texts...)
 		remaining -= r.ReadBytes
-		if !r.Complete && incomplete == "" {
-			incomplete = fmt.Sprintf("%s upload not fully read: %s; %s", r.Type, r.Reason, scanner.IncompleteFileGovernedSuffix)
+		if r.Limited && !strings.HasSuffix(r.Type, "ZIP") {
+			inspection.limit = "compressed content exceeds the inspection limit"
+		} else if !r.Complete && inspection.unread == "" {
+			inspection.unread = fmt.Sprintf("%s upload not fully read: %s; %s", r.Type, r.Reason, scanner.IncompleteFileGovernedSuffix)
 		}
 	}
 	mediaType, _, _ := mime.ParseMediaType(req.ContentType)
@@ -58,24 +65,32 @@ func inspectUploadTextViews(ctx context.Context, body []byte, req BodyScanReques
 		for _, part := range extracted.FileParts {
 			inspect(part)
 		}
-	case fileinspect.Kind(body) != "":
-		inspect(body)
 	case mediaType == contentTypeJSON || strings.HasSuffix(mediaType, "+json"):
+		// A wrapper at the start of a decoded text field belongs to the
+		// scanner walks. An archive found only further in, such as one
+		// behind a self-extractor stub, is outside their prefix match, and
+		// an archive reader still opens it, so it is read here as a file.
 		for _, text := range extracted.GenericTexts {
-			// These are the same bounded candidates used by text DLP today.
-			// No attachment-name, MIME, or provider-specific carrier rule is added.
-			for _, decoded := range scanner.DecodedTextDLPViews(text) {
-				if fileinspect.Kind([]byte(decoded)) != "" {
-					inspect([]byte(decoded))
-					// A recognized binary format owns its bytes. Later text
-					// decoder candidates can alter percent escapes or Unicode
-					// inside compressed bytes; they aren't additional files.
-					break
+			for _, decoded := range scanner.DecodedTextUploadViews(ctx, text) {
+				data := []byte(decoded)
+				kind := fileinspect.Kind(data)
+				// A zlib header is two weak bytes that random data matches,
+				// so it can't claim the field ahead of a later view.
+				if kind == "" || kind == "zlib" {
+					continue
 				}
+				if fileinspect.PrefixKind(data) != kind {
+					inspect(data)
+				}
+				// A recognized binary format owns its bytes. Later text
+				// decoder candidates can alter escapes inside them.
+				break
 			}
 		}
+	default:
+		inspect(body)
 	}
-	return views, incomplete
+	return inspection
 }
 
 // multipartPreamble returns the bytes before the first delimiter line, which

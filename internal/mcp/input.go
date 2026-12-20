@@ -2370,6 +2370,9 @@ func inputVerdictReasons(verdict InputVerdict) []string {
 	for _, m := range verdict.Matches {
 		reasons = append(reasons, m.PatternName)
 	}
+	if detail := scanner.WithCompressionInspectionDetail("", verdict.Matches); detail != "" {
+		reasons = append(reasons, detail)
+	}
 	for _, m := range verdict.Inject {
 		reasons = append(reasons, m.PatternName)
 	}

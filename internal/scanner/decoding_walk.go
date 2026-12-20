@@ -68,6 +68,7 @@ func (p *knownPrefixProbe) noteRecovery(value string, kind encodedTokenKind, wid
 type outboundDecodePause struct{ state *outboundDecodeState }
 
 type outboundDecodeOptions struct {
+	compression *compressionWalk
 	includeURL  bool
 	minPrefix   int
 	withHTML    bool
@@ -117,7 +118,14 @@ func (s *outboundDecodeState) run() ([]decodedResult, bool, bool) {
 				s.views = s.scratch[:0]
 			}
 			var stepComplete bool
-			s.views, stepComplete = decodeEncodingsOnceInto(s.views[:0], s.queue[s.head], s.opts.includeURL, s.opts.minPrefix, s.opts.withHTML)
+			s.views, stepComplete = decodeEncodingsOnceInto(s.views[:0], s.queue[s.head], decodeStepOptions{
+				includeURL:  s.opts.includeURL,
+				minPrefix:   s.opts.minPrefix,
+				withHTML:    s.opts.withHTML,
+				compression: s.opts.compression,
+				spent:       s.consumed,
+				usedSlots:   len(s.out),
+			})
 			s.complete = s.complete && stepComplete
 			s.charged, s.loaded, s.next = s.head < s.freeRoots, true, 0
 		}
@@ -192,7 +200,16 @@ func decodeOutboundWalk(out []decodedResult, queue []string, start []decodedResu
 				stepArena = &w
 			}
 		}
-		views, stepComplete = decodeEncodingsOnceProbedWithArena(views[:0], queue[head], opts.includeURL, opts.minPrefix, opts.withHTML, opts.probe, stepArena)
+		views, stepComplete = decodeEncodingsOnceInto(views[:0], queue[head], decodeStepOptions{
+			includeURL:  opts.includeURL,
+			minPrefix:   opts.minPrefix,
+			withHTML:    opts.withHTML,
+			compression: opts.compression,
+			probe:       opts.probe,
+			arenaWin:    stepArena,
+			spent:       consumed,
+			usedSlots:   len(out),
+		})
 		complete = complete && stepComplete
 		charged := head < freeRoots
 		shortParent := opts.probe != nil && len(queue[head]) < opts.probe.minimum
@@ -225,7 +242,7 @@ func decodeOutboundWalk(out []decodedResult, queue []string, start []decodedResu
 					// HTML/tag phases may extend the original graph before resume.
 					opts.pause.state = &outboundDecodeState{
 						out: slices.Clone(out), queue: slices.Clone(queue), seen: &seenCopy,
-						opts:     outboundDecodeOptions{includeURL: opts.includeURL, minPrefix: opts.minPrefix, withHTML: opts.withHTML, sources: opts.sources},
+						opts:     outboundDecodeOptions{includeURL: opts.includeURL, minPrefix: opts.minPrefix, withHTML: opts.withHTML, sources: opts.sources, compression: opts.compression},
 						consumed: consumed, limit: maxDecodeCandidates, freeRoots: freeRoots, complete: complete,
 						views: slices.Clone(views), head: head, next: next, loaded: true, charged: charged,
 					}
@@ -269,7 +286,7 @@ func decodeKnownEncodingsForScan(text string, includeURL bool, minPrefix int, mo
 	var queue [8]string
 	var views [32]decodedResult
 	var pause outboundDecodePause
-	collected, complete := decodeOutboundWalk(views[:0], append(queue[:0], text), nil, &seen, outboundDecodeOptions{includeURL: includeURL, minPrefix: minPrefix, pause: &pause, arenaWin: mode.arenaWin, arenaShared: mode.arenaShared})
+	collected, complete := decodeOutboundWalk(views[:0], append(queue[:0], text), nil, &seen, outboundDecodeOptions{includeURL: includeURL, minPrefix: minPrefix, pause: &pause, compression: mode.compression, arenaWin: mode.arenaWin, arenaShared: mode.arenaShared})
 	collected, phasesComplete := finishDecodePhases(text, collected, &seen, decodePhaseOptions{includeURL: includeURL, minPrefix: minPrefix, mode: mode})
 	complete = complete && phasesComplete
 	if pause.state != nil && phasesComplete {

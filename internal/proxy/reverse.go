@@ -1404,8 +1404,8 @@ func (rp *ReverseProxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request)
 			requestEffectiveAction = strongestRequestAction(requestEffectiveAction, action)
 			requestScannerVerdict = scannerVerdictForContinuingAction(requestEffectiveAction, cfg.EnforceEnabled())
 			patternNames := dlpMatchNames(headerResult.DLPMatches)
-			rp.logger.LogHeaderDLP(newHTTPAuditContext(r.Context(), rp.logger, httpAuditEvent{Method: r.Method, TargetURL: r.URL.String(), ClientIP: clientIP, RequestID: requestID, Agent: ""}), headerResult.HeaderName,
-				action, patternNames, nil, headerResult.CredentialAudienceMismatches...)
+			rp.logger.LogHeaderDLPMatches(newHTTPAuditContext(r.Context(), rp.logger, httpAuditEvent{Method: r.Method, TargetURL: r.URL.String(), ClientIP: clientIP, RequestID: requestID, Agent: ""}), headerResult.HeaderName,
+				action, headerResult.DLPMatches, nil, headerResult.CredentialAudienceMismatches...)
 
 			if headerResult.ScanError != "" || headerHardBlock || (action == config.ActionBlock && cfg.EnforceEnabled()) {
 				receiptPattern := fmt.Sprintf("header DLP: %s", strings.Join(patternNames, ", "))

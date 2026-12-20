@@ -22,9 +22,10 @@ import (
 
 // DLPMatch describes a single DLP pattern match found in reassembled fragments.
 type DLPMatch struct {
-	PatternName string
-	Matched     string
-	Warn        bool // true for warn-mode patterns (informational only)
+	inspectionCompression compressionIssue
+	PatternName           string
+	Matched               string
+	Warn                  bool // true for warn-mode patterns (informational only)
 	// Contributors identifies only the retained source requests whose bytes
 	// overlap this occurrence. Values are opaque, caller-sanitized identifiers.
 	Contributors [][]byte
@@ -45,6 +46,9 @@ func HasCoreFragmentMatch(matches []DLPMatch) bool {
 func (m DLPMatch) IsInspectionLimit() bool {
 	return (TextDLPMatch{PatternName: m.PatternName}).IsInspectionLimit()
 }
+
+// InspectionDetail retains the cause attached to a fragment inspection refusal.
+func (m DLPMatch) InspectionDetail() string { return m.inspectionCompression.reason() }
 
 // MaxFragmentSourceRequestIDBytes bounds provenance metadata independently of
 // caller behavior. It matches the MCP capture RPC-ID ceiling; keeping the
@@ -1183,13 +1187,13 @@ func scanFragmentViewPrepared(ctx context.Context, sc *Scanner, fragments []frag
 		return imageSplicedFragmentMatches(ctx, sc, imageSpliceView{excised: excised, decoded: decoded, removed: removed, ranges: ranges, joined: result.Matches, normalize: normalizeView})
 	}
 	complete := completeFragmentOccurrences(ctx, sc, ranges)
-	patternSet := make(map[string]struct{}, len(result.Matches))
+	patternSet := make(map[string]compressionIssue, len(result.Matches))
 	patternNames := make([]string, 0, len(result.Matches))
 	for _, match := range result.Matches {
 		if _, duplicate := patternSet[match.PatternName]; duplicate {
 			continue
 		}
-		patternSet[match.PatternName] = struct{}{}
+		patternSet[match.PatternName] = match.inspectionCompression
 		patternNames = append(patternNames, match.PatternName)
 	}
 	sort.Strings(patternNames)
@@ -1232,7 +1236,7 @@ func scanFragmentViewPrepared(ctx context.Context, sc *Scanner, fragments []frag
 					} else {
 						// A rule that matches the replacement bytes cannot make
 						// progress. Report rather than loop forever or drop it.
-						matches = append(matches, DLPMatch{PatternName: match.PatternName})
+						matches = append(matches, DLPMatch{PatternName: match.PatternName, inspectionCompression: match.inspectionCompression})
 						crossed = true
 					}
 					continue
@@ -1241,7 +1245,7 @@ func scanFragmentViewPrepared(ctx context.Context, sc *Scanner, fragments []frag
 					// The span claims one request but its bytes do not match
 					// the rule there: the scanner rewrote text before recording
 					// positions. The location is unknown, so report the rule.
-					matches = append(matches, DLPMatch{PatternName: match.PatternName})
+					matches = append(matches, DLPMatch{PatternName: match.PatternName, inspectionCompression: match.inspectionCompression})
 					crossed = true
 					continue
 				}
@@ -1249,7 +1253,7 @@ func scanFragmentViewPrepared(ctx context.Context, sc *Scanner, fragments []frag
 				crossed = true
 			}
 			if len(rawTargets) == 0 && invalidTargetFound {
-				matches = append(matches, DLPMatch{PatternName: patternName})
+				matches = append(matches, DLPMatch{PatternName: patternName, inspectionCompression: patternSet[patternName]})
 				crossed = true
 			}
 			if crossed || len(rawTargets) == 0 || !remasked {
@@ -1463,7 +1467,7 @@ func appendCrossFragmentMatch(matches []DLPMatch, match TextDLPMatch, ranges []f
 		// The scanner found a real DLP match but did not expose a raw-view
 		// coordinate that could prove it was wholly inspected in one request.
 		// Do not turn missing provenance into an allow decision.
-		return append(matches, DLPMatch{PatternName: match.PatternName})
+		return append(matches, DLPMatch{PatternName: match.PatternName, inspectionCompression: match.inspectionCompression})
 	}
 	if spanIsWithinOneFragment(ranges, span.ByteStart, span.ByteEnd) {
 		return matches

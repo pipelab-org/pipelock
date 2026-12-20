@@ -764,10 +764,10 @@ func TestInspectDirectoryAttributeOnFile(t *testing.T) {
 	split := []byte(`<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>AKIAQ9W8E7</w:t></w:r><w:r><w:t>R6T5Y4U3I2</w:t></w:r></w:p></w:body></w:document>`)
 	const unixHost, fatHost = 3 << 8, 0
 	unixDir, fatDir := uint32(0o040755)<<16, uint32(0x10)
-	t.Run("unread binary", func(t *testing.T) {
+	t.Run("compressed member", func(t *testing.T) {
 		r := Inspect(t.Context(), rawArchive(t, rawMember{name: "notes.bin", data: gz.Bytes(), creator: fatHost, attrs: fatDir}), Limits{1 << 20, 64})
-		if r.Complete || r.Reason != "non-text member has no reader" {
-			t.Fatalf("complete=%t reason=%q", r.Complete, r.Reason)
+		if !r.Complete || !strings.Contains(strings.Join(r.Texts, "\n"), key) {
+			t.Fatalf("compressed directory-marked member was not read: complete=%t reason=%q", r.Complete, r.Reason)
 		}
 	})
 	t.Run("split runs joined", func(t *testing.T) {

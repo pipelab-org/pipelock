@@ -1224,7 +1224,7 @@ func passthroughSSE(ctx context.Context, body io.Reader, w io.Writer, flusher ht
 // Transport wrappers must never record a withheld limit-bearing event as warn.
 func sseDLPFindingError(matches []scanner.TextDLPMatch, phase string) error {
 	if scanner.HasInspectionLimit(matches) {
-		return fmt.Errorf("%w: %s: %s", ErrSSEStreamScanError, phase, sseDLPMatchNames(matches))
+		return fmt.Errorf("%w: %s: %s", ErrSSEStreamScanError, phase, scanner.WithCompressionInspectionDetail(sseDLPMatchNames(matches), matches))
 	}
 	return fmt.Errorf("%w: %s: %s", sseFindingCause(ErrSSEStreamFinding, session.FindingDLP), phase, sseDLPMatchNames(matches))
 }

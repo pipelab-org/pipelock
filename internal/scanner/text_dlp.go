@@ -325,20 +325,21 @@ func isLowConfidenceInboundAWSAccessID(ctx inboundAWSAccessIDContext, match Text
 
 // TextDLPMatch describes a single DLP pattern match in arbitrary text.
 type TextDLPMatch struct {
-	partialPattern    bool // Strict substring of the actual matching view, including after decoding.
-	keywordGated      bool
-	genericCard       bool
-	cardPrefixRetry   bool
-	numberOnlyCardRun bool
-	informational     bool
-	CardConfidence    string `json:"card_confidence,omitempty"`
-	PatternName       string `json:"pattern_name"`
-	Severity          string `json:"severity"`
-	Encoded           string `json:"encoded,omitempty"` // Encoding of the matched view; empty for plaintext.
-	Bundle            string `json:"bundle,omitempty"`
-	BundleVersion     string `json:"bundle_version,omitempty"`
-	Warn              bool   `json:"warn,omitempty"`            // true for warn-mode patterns (informational only)
-	ProviderOpaque    bool   `json:"provider_opaque,omitempty"` // true when proxy scoped this match to trusted provider opaque ciphertext
+	partialPattern        bool // Strict substring of the actual matching view, including after decoding.
+	keywordGated          bool
+	genericCard           bool
+	cardPrefixRetry       bool
+	numberOnlyCardRun     bool
+	inspectionCompression compressionIssue
+	informational         bool
+	CardConfidence        string `json:"card_confidence,omitempty"`
+	PatternName           string `json:"pattern_name"`
+	Severity              string `json:"severity"`
+	Encoded               string `json:"encoded,omitempty"` // Encoding of the matched view; empty for plaintext.
+	Bundle                string `json:"bundle,omitempty"`
+	BundleVersion         string `json:"bundle_version,omitempty"`
+	Warn                  bool   `json:"warn,omitempty"`            // true for warn-mode patterns (informational only)
+	ProviderOpaque        bool   `json:"provider_opaque,omitempty"` // true when proxy scoped this match to trusted provider opaque ciphertext
 	// PartialLen is the number of contiguous bytes of a known value (canary or
 	// environment/file secret) found when the whole value was absent. Zero
 	// means a whole-value match. It lives in its own field so PatternName stays
@@ -852,6 +853,35 @@ func uninspectableEncodedContentMatch() TextDLPMatch {
 	return TextDLPMatch{PatternName: UninspectableEncodedContentPattern, Severity: config.SeverityCritical}
 }
 
+func uninspectableEncodedContentMatchForIssue(issue compressionIssue) TextDLPMatch {
+	match := uninspectableEncodedContentMatch()
+	match.inspectionCompression = issue
+	return match
+}
+
+// InspectionDetail is the format or output limit behind an encoded-content
+// finding. It contains no material from the inspected payload.
+func (m TextDLPMatch) InspectionDetail() string { return m.inspectionCompression.reason() }
+
+// WithCompressionInspectionDetail adds the reason to existing transport text
+// while leaving pattern names and their enforcement identity unchanged.
+func WithCompressionInspectionDetail(reason string, matches []TextDLPMatch) string {
+	var issue compressionIssue
+	for _, match := range matches {
+		if match.IsInspectionLimit() && match.inspectionCompression.kind != "" {
+			issue.record(match.inspectionCompression)
+		}
+	}
+	detail := issue.reason()
+	if detail == "" || strings.Contains(reason, detail) {
+		return reason
+	}
+	if reason == "" {
+		return detail
+	}
+	return reason + "; " + detail
+}
+
 func (s *Scanner) scanTextDLPViews(ctx context.Context, text, cardView string, opts textDLPOptions) TextDLPResult {
 	return s.scanTextDLPViewsWithAllowance(ctx, text, cardView, opts, &assembledAllowance{})
 }
@@ -878,6 +908,7 @@ func (s *Scanner) scanTextDLPViewsWithAllowance(ctx context.Context, text, cardV
 		originalDecodes.receiptDecodes = borrowed
 	}
 	originalDecodes.scanCtx = ctx
+	originalDecodes.compressionSource = &compressionSourceRef{text: text}
 	originalDecodes.scanStop = !originalDecodes.terminalCanceled()
 	if !s.hasGenericCardPatterns() {
 		emit := opts.emitWarns
@@ -907,7 +938,8 @@ func (s *Scanner) scanTextDLPViewsWithAllowance(ctx context.Context, text, cardV
 	// see the first pass's transforms; keep two passes for them.
 	if textDLPSinglePass && text == cardView && !s.hasDLPKeywords() {
 		usedCardOnlyShortcut := false
-		if shared != nil && !opts.receiptCards && opts.protocolSuffix == "" && len(s.canaryTokens) == 0 {
+		if shared != nil && !opts.receiptCards && opts.protocolSuffix == "" && len(s.canaryTokens) == 0 &&
+			httpUploadCompressionFrom(ctx) == nil && !originalDecodes.inspectionIncomplete() {
 			// The merged scan charges shared decodes once. A separate card
 			// pass can charge them again, so replay only zero-cost proofs.
 			if assemB, ok := shared.checkNonCardClean(s, text, terminalInbound, origScanSecretLeak, opts.skipURLUserinfo); ok && assemB == 0 {
@@ -917,6 +949,7 @@ func (s *Scanner) scanTextDLPViewsWithAllowance(ctx context.Context, text, cardV
 				cardMemo.receiptDecodes = originalDecodes.receiptDecodes
 				cardMemo.scanCtx = ctx
 				cardMemo.scanStop = originalDecodes.scanStop
+				cardMemo.compressionSource = originalDecodes.compressionSource
 				cardMemo.cardSource = true
 				cardMemo.reassemblyPatternLimit = textDLPCardPatterns
 				cardMemo.assembledBytes = assemB
@@ -926,7 +959,7 @@ func (s *Scanner) scanTextDLPViewsWithAllowance(ctx context.Context, text, cardV
 				cardOpts.scanSecretLeak = false
 				cards := s.scanTextForDLPWithDecodes(ctx, text, cardOpts, cardMemo)
 				cards = finishAssembled(cards, cardMemo)
-				cardShortcutOK := !cards.Incomplete && !cardMemo.incomplete && !cardMemo.reassemblyIncomplete && ctx.Err() == nil
+				cardShortcutOK := !cards.Incomplete && !cardMemo.inspectionIncomplete() && !cardMemo.reassemblyIncomplete && ctx.Err() == nil
 				cardMemo.releaseTextDecodingMemo()
 				if cardShortcutOK {
 					allowance.used = cardAllowance.used
@@ -966,6 +999,10 @@ func (s *Scanner) scanTextDLPViewsWithAllowance(ctx context.Context, text, cardV
 			typedDecodes.receiptDecodes = originalDecodes.receiptDecodes
 			typedDecodes.scanCtx = ctx
 			typedDecodes.scanStop = originalDecodes.scanStop
+			typedDecodes.compressionSource = originalDecodes.compressionSource
+			if text != cardView {
+				typedDecodes.compressionSource = &compressionSourceRef{text: cardView}
+			}
 			typedDecodes.reassemblyPatternLimit = textDLPCardPatterns
 			cardDecodes = typedDecodes
 			cardDecodes.cardText = true
@@ -1042,7 +1079,7 @@ func (s *Scanner) scanTextDLPViewsWithAllowance(ctx context.Context, text, cardV
 		seenRuns[run] = struct{}{}
 		cardStrict := run.Reconstructed || run.DerivedNumber
 		var runResult TextDLPResult
-		cacheableRun := shared != nil && !opts.receiptCards && !s.hasDLPKeywords() && len(run.Digits) <= 64
+		cacheableRun := shared != nil && !opts.receiptCards && !s.hasDLPKeywords() && len(run.Digits) <= 64 && httpUploadCompressionFrom(ctx) == nil
 		cacheKey := cardRunCacheKey{digits: run.Digits, cardPolicyStrict: cardStrict, inbound: terminalInbound}
 		cacheHit := false
 		if cacheableRun && ctx.Err() == nil && allowance.used < maxDecodeTotalBytes/2 {
@@ -1061,11 +1098,13 @@ func (s *Scanner) scanTextDLPViewsWithAllowance(ctx context.Context, text, cardV
 			runDecodes := textDecodingMemo(shared, terminalInbound, allowance, kindInsensitive)
 			runDecodes.arenaAllowed = arenaHeld
 			runDecodes.cardPolicyStrict = cardStrict
+			runDecodes.scanCtx = ctx
 			runDecodes.scanStop = originalDecodes.scanStop
+			runDecodes.compressionSource = &compressionSourceRef{text: run.Digits}
 			runDecodes.reassemblyPatternLimit = textDLPCardPatterns
 			runResult = s.scanTextForDLPWithDecodes(ctx, run.Digits, opts, runDecodes)
 			runResult = finishAssembled(runResult, runDecodes)
-			cleanCache := cacheableRun && !runResult.Incomplete && !runDecodes.incomplete && !runDecodes.reassemblyIncomplete && ctx.Err() == nil
+			cleanCache := cacheableRun && !runResult.Incomplete && !runDecodes.inspectionIncomplete() && !runDecodes.reassemblyIncomplete && ctx.Err() == nil
 			runDecodes.releaseTextDecodingMemo()
 			if cleanCache {
 				deltaUsed := max(0, allowance.used-beforeUsed)
@@ -1094,7 +1133,7 @@ func (s *Scanner) scanTextDLPViewsWithAllowance(ctx context.Context, text, cardV
 	original = finishAssembled(original, terminalMemos...)
 	if shared != nil && !s.hasDLPKeywords() && !opts.receiptCards &&
 		opts.protocolSuffix == "" && len(s.canaryTokens) == 0 && !original.Incomplete && ctx.Err() == nil &&
-		!originalDecodes.incomplete && !originalDecodes.reassemblyIncomplete {
+		httpUploadCompressionFrom(ctx) == nil && !originalDecodes.inspectionIncomplete() && !originalDecodes.reassemblyIncomplete {
 		if text != cardView {
 			allCard := true
 			for i := range original.Matches {
@@ -1151,7 +1190,7 @@ func (s *Scanner) scanTextForDLPWithDecodes(ctx context.Context, text string, op
 // large legitimate downloads must keep their delivery contract.
 func (s *Scanner) scanTextForDLPDetectors(ctx context.Context, text string, opts textDLPOptions, decodes *decodingMemo) TextDLPResult {
 	if decodes == nil && s.hasDLPKeywords() {
-		decodes = &decodingMemo{}
+		decodes = &decodingMemo{scanCtx: ctx, compressionSource: &compressionSourceRef{text: text}}
 	}
 	if decodes != nil {
 		decodes.inbound = !opts.receiptCards && (!opts.scanSecretLeak || inboundDirection(ctx))
@@ -1184,7 +1223,7 @@ func (s *Scanner) scanTextForDLPDetectors(ctx context.Context, text string, opts
 		}
 	}
 	if opts.scanSecretLeak && !inboundDirection(ctx) && decodes.inspectionIncomplete() && !HasInspectionLimit(result.Matches[:at]) {
-		result.Matches = slices.Insert(result.Matches, at, uninspectableEncodedContentMatch())
+		result.Matches = slices.Insert(result.Matches, at, uninspectableEncodedContentMatchForIssue(decodes.compressionIssue))
 		result.Clean = false
 	}
 	return result

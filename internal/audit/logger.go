@@ -11,6 +11,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/luckyPipewrench/pipelock/internal/envelope"
@@ -1292,6 +1293,48 @@ func (l *Logger) LogBodyScan(ctx LogContext, eventType EventType, action string,
 // LogHeaderDLP logs a request header DLP scan detection.
 // When bundleRules is non-empty, bundle provenance is included in the audit event.
 func (l *Logger) LogHeaderDLP(ctx LogContext, headerName, action string, patternNames []string, bundleRules []BundleRuleHit, mismatches ...scannerpkg.CredentialAudienceMismatch) {
+	l.logHeaderDLP(ctx, headerDLPHit{
+		headerName:  headerName,
+		action:      action,
+		patterns:    patternNames,
+		hint:        scannerpkg.OperatorHintForPatterns(scannerpkg.AuditHeaderDLP, patternNames),
+		bundleRules: bundleRules,
+		mismatches:  mismatches,
+	})
+}
+
+// LogHeaderDLPMatches logs a header DLP hit from its matches. The remediation
+// hint also uses the scanner's inspection detail (for example an unsupported
+// compressed format), which pattern names alone do not carry.
+func (l *Logger) LogHeaderDLPMatches(ctx LogContext, headerName, action string, matches []scannerpkg.TextDLPMatch, bundleRules []BundleRuleHit, mismatches ...scannerpkg.CredentialAudienceMismatch) {
+	names := make([]string, 0, len(matches))
+	seen := make(map[string]struct{}, len(matches))
+	for _, m := range matches {
+		if _, ok := seen[m.PatternName]; !ok {
+			seen[m.PatternName] = struct{}{}
+			names = append(names, m.PatternName)
+		}
+	}
+	reason := scannerpkg.WithCompressionInspectionDetail(strings.Join(names, ", "), matches)
+	guidance, _ := scannerpkg.GuidanceForResultWithPatterns(scannerpkg.AuditHeaderDLP, reason, names)
+	l.logHeaderDLP(ctx, headerDLPHit{
+		headerName:  headerName,
+		action:      action,
+		patterns:    names,
+		hint:        guidance.OperatorKnob,
+		bundleRules: bundleRules,
+		mismatches:  mismatches,
+	})
+}
+
+type headerDLPHit struct {
+	headerName, action, hint string
+	patterns                 []string
+	bundleRules              []BundleRuleHit
+	mismatches               []scannerpkg.CredentialAudienceMismatch
+}
+
+func (l *Logger) logHeaderDLP(ctx LogContext, hit headerDLPHit) {
 	technique := TechniqueForScanner(ScannerDLP)
 
 	e := newLogEntry(l.zl.Warn(), EventHeaderDLP).
@@ -1299,21 +1342,21 @@ func (l *Logger) LogHeaderDLP(ctx LogContext, headerName, action string, pattern
 		optStr("url", dropURLContentSegments(ctx.url, false)).
 		optStr("target", dropURLContentSegments(ctx.target, false)).
 		optStr("resource", ctx.resource).
-		str("header", headerName).
-		str("action", action).
+		str("header", hit.headerName).
+		str("action", hit.action).
 		optStr("client_ip", ctx.clientIP).
 		optStr("request_id", ctx.requestID).
 		correlationField(ctx.correlation).
 		agentField(ctx.agent, ctx.agentAuth).
-		strs("patterns", patternNames).
-		optStr("remediation_hint", scannerpkg.OperatorHintForPatterns(scannerpkg.AuditHeaderDLP, patternNames)).
+		strs("patterns", hit.patterns).
+		optStr("remediation_hint", hit.hint).
 		str("mitre_technique", technique)
-	if len(bundleRules) > 0 {
-		e.bundleRulesField(bundleRules)
+	if len(hit.bundleRules) > 0 {
+		e.bundleRulesField(hit.bundleRules)
 	}
-	if len(mismatches) > 0 {
-		e.event = e.event.Interface("credential_audience_mismatches", mismatches)
-		e.fields["credential_audience_mismatches"] = mismatches
+	if len(hit.mismatches) > 0 {
+		e.event = e.event.Interface("credential_audience_mismatches", hit.mismatches)
+		e.fields["credential_audience_mismatches"] = hit.mismatches
 	}
 	e.msg("request header DLP scan hit")
 

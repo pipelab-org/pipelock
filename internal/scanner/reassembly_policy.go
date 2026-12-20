@@ -131,8 +131,12 @@ func (m *decodingMemo) reassemblyDerivedKind(source string) assembledViewKind {
 // terminal stopped at its existing decoded-byte allowance.
 const PartialEncodedContentPattern = "Partial encoded content inspection"
 
-func partialEncodedContentMatch() TextDLPMatch {
-	return TextDLPMatch{PatternName: PartialEncodedContentPattern, Severity: config.SeverityHigh, Warn: true, informational: true}
+func partialEncodedContentMatch(issues ...compressionIssue) TextDLPMatch {
+	var issue compressionIssue
+	if len(issues) > 0 {
+		issue = issues[0]
+	}
+	return TextDLPMatch{inspectionCompression: issue, PatternName: PartialEncodedContentPattern, Severity: config.SeverityHigh, Warn: true, informational: true}
 }
 
 type assembledSegmentSource struct {

@@ -4,6 +4,7 @@
 package scanner
 
 import (
+	"context"
 	"crypto/sha256"
 	"hash"
 	"hash/maphash"
@@ -38,19 +39,22 @@ type assembledPayload struct {
 }
 
 type assembledDecodeRecipe struct {
-	source      *assembledPayload
-	includeURL  bool
-	minPrefix   int
-	inbound     bool
-	knownCredit int
-	current     []decodedResult // borrowed while draining or held as the scan's one replayed decode
-	cache       *assembledRecipeCache
+	source            *assembledPayload
+	compressionSource *compressionSourceRef
+	ctx               context.Context
+	includeURL        bool
+	minPrefix         int
+	inbound           bool
+	knownCredit       int
+	current           []decodedResult // borrowed while draining or held as the scan's one replayed decode
+	cache             *assembledRecipeCache
 }
 
-// replay uses the same transferred slots as the recorded decode. Without
-// them, a resumed view's ordinal can be absent even though its scan finished.
+// replay uses the same transferred slots and compression source as the recorded
+// decode. Without them, a resumed or boundary-checked view's ordinal can drift
+// even though the original scan finished.
 func (r *assembledDecodeRecipe) replay(source string) []decodedResult {
-	views, _ := decodeEncodingsForScan(source, r.includeURL, r.minPrefix, decodeBudgetMode{inbound: r.inbound, reportWorkLimits: r.inbound, knownCredit: r.knownCredit}, nil)
+	views, _ := decodeEncodingsForScan(source, r.includeURL, r.minPrefix, decodeBudgetMode{ctx: r.ctx, compressionSource: r.compressionSource, inbound: r.inbound, reportWorkLimits: r.inbound, knownCredit: r.knownCredit}, nil)
 	return views
 }
 
@@ -468,7 +472,7 @@ func (m *decodingMemo) observeDecodedRecipe(key decodingMemoKey, views []decoded
 		m.reassemblyObserveDecoded(key.text, views)
 		return
 	}
-	recipe := &assembledDecodeRecipe{source: m.payloadSource(key.text), includeURL: key.includeURL, minPrefix: key.minPrefix, inbound: key.inbound, knownCredit: key.knownCredit, cache: m.recipeCache()}
+	recipe := &assembledDecodeRecipe{source: m.payloadSource(key.text), compressionSource: key.compressionSource, ctx: m.scanCtx, includeURL: key.includeURL, minPrefix: key.minPrefix, inbound: key.inbound, knownCredit: key.knownCredit, cache: m.recipeCache()}
 	var borrowed []*assembledPayload
 	for ordinal, view := range views {
 		if existing := m.replayPayload(view.text); existing != nil {

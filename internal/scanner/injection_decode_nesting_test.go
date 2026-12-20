@@ -56,7 +56,7 @@ func newNestingTestScanner(t *testing.T, action string) *Scanner {
 func deepestLineage(t *testing.T, text string) int {
 	t.Helper()
 	deepest := 0
-	if _, err := visitAdditionalInjectionViews(t.Context(), text, injectionWalkOptions{outboundWorkLimit: outboundInjectionDecodeWorkBytes, includeLegacyCovered: true},
+	if err := visitAdditionalInjectionViews(t.Context(), text, injectionWalkOptions{outboundWorkLimit: outboundInjectionDecodeWorkBytes, includeLegacyCovered: true},
 		func(_ int, _, view injectionDecodeView, _ injectionDecodeAlignment, _ bool, _ *responseDeltaProof) bool {
 			deepest = max(deepest, view.depth)
 			return true
@@ -150,7 +150,7 @@ func requirePhraseOnlyPastLineage(t *testing.T, text, wantSubstr string) {
 		t.Fatalf("fixture already contains %q in raw text", wantSubstr)
 	}
 	foundPast := false
-	if _, err := visitAdditionalInjectionViews(t.Context(), text, injectionWalkOptions{
+	if err := visitAdditionalInjectionViews(t.Context(), text, injectionWalkOptions{
 		outboundWorkLimit:    outboundInjectionDecodeWorkBytes,
 		includeLegacyCovered: true,
 	}, func(_ int, _, view injectionDecodeView, _ injectionDecodeAlignment, _ bool, _ *responseDeltaProof) bool {
@@ -285,7 +285,7 @@ func TestInjectionDecodeByteLevelsInspectSupersetOfLineageCap(t *testing.T) {
 			continue
 		}
 		got := map[string]struct{}{}
-		if _, err := visitAdditionalInjectionViews(t.Context(), root, injectionWalkOptions{outboundWorkLimit: outboundInjectionDecodeWorkBytes, includeLegacyCovered: true},
+		if err := visitAdditionalInjectionViews(t.Context(), root, injectionWalkOptions{outboundWorkLimit: outboundInjectionDecodeWorkBytes, includeLegacyCovered: true},
 			func(_ int, _, view injectionDecodeView, _ injectionDecodeAlignment, _ bool, _ *responseDeltaProof) bool {
 				got[view.text] = struct{}{}
 				return true
@@ -320,7 +320,7 @@ func TestInjectionDecodeCommutingClassesStayBounded(t *testing.T) {
 	}
 	text := b.String()
 	views := 0
-	if _, err := visitAdditionalInjectionViews(t.Context(), text, injectionWalkOptions{outboundWorkLimit: outboundInjectionDecodeWorkBytes, includeLegacyCovered: true},
+	if err := visitAdditionalInjectionViews(t.Context(), text, injectionWalkOptions{outboundWorkLimit: outboundInjectionDecodeWorkBytes, includeLegacyCovered: true},
 		func(_ int, _, _ injectionDecodeView, _ injectionDecodeAlignment, _ bool, _ *responseDeltaProof) bool {
 			views++
 			return true
@@ -476,7 +476,7 @@ func TestInjectionDecodeOutboundWindowsMatchReference(t *testing.T) {
 					matchViewLen = len(tc.text)
 				} else {
 					outCtx := context.WithValue(t.Context(), outboundInjectionContextKey{}, true)
-					if _, err := visitAdditionalInjectionViews(outCtx, tc.text, injectionWalkOptions{
+					if err := visitAdditionalInjectionViews(outCtx, tc.text, injectionWalkOptions{
 						outboundWorkLimit:    outboundInjectionDecodeWorkBytes,
 						includeLegacyCovered: true,
 					}, func(_ int, _, view injectionDecodeView, _ injectionDecodeAlignment, _ bool, _ *responseDeltaProof) bool {
@@ -1161,7 +1161,7 @@ func TestInjectionDecodeDeferredParentDecodedOnce(t *testing.T) {
 
 	// Exhaust Phase 1's retained budget so every child of parentHead defers.
 	w.used = maxDecodeTotalBytes
-	if stopped, _ := w.expandParent(parentHead, false); stopped {
+	if stopped, _ := w.expandParent(t.Context(), parentHead, false); stopped {
 		t.Fatal("unexpected early stop in phase 1")
 	}
 	if len(w.deferred) != 1 || w.deferred[0].head != parentHead {
@@ -1182,7 +1182,7 @@ func TestInjectionDecodeDeferredParentDecodedOnce(t *testing.T) {
 	beforePhase2Views := len(q.views)
 	w.deferred, w.extended = nil, true
 	for _, d := range deferred {
-		w.expandParent(d.head, true)
+		w.expandParent(t.Context(), d.head, true)
 	}
 	if admitted := len(q.views) - beforePhase2Views; admitted < 3 {
 		t.Fatalf("phase 2 admitted only %d deferred children, want >= 3", admitted)
@@ -2775,7 +2775,7 @@ func TestInjectionDecodeNestingRecomputationWorkBounded(t *testing.T) {
 				// exact spans and charge all multi-pass rounds to nestingWork.
 				qFull, wFull, headFull, fullHook := setupReadyParent(1 << 30)
 				beforeFull := len(qFull.views)
-				if stopped, _ := wFull.expandParent(headFull, true); stopped {
+				if stopped, _ := wFull.expandParent(t.Context(), headFull, true); stopped {
 					t.Fatal("within-budget expandParent stopped walk")
 				}
 				if !hasTarget(qFull, beforeFull) || wFull.incomplete {
@@ -2800,7 +2800,7 @@ func TestInjectionDecodeNestingRecomputationWorkBounded(t *testing.T) {
 				}
 				qTight, wTight, headTight, tightHook := setupReadyParent(tightLimit)
 				beforeTight := len(qTight.views)
-				if stopped, _ := wTight.expandParent(headTight, true); stopped {
+				if stopped, _ := wTight.expandParent(t.Context(), headTight, true); stopped {
 					t.Fatal("tight-budget expandParent stopped walk")
 				}
 				if hasTarget(qTight, beforeTight) {
@@ -2821,7 +2821,7 @@ func TestInjectionDecodeNestingRecomputationWorkBounded(t *testing.T) {
 				// within the 256 B cap.
 				qMin, wMin, headMin, minHook := setupReadyParent(injectionNestWorkMinStep)
 				beforeMin := len(qMin.views)
-				if stopped, _ := wMin.expandParent(headMin, true); stopped {
+				if stopped, _ := wMin.expandParent(t.Context(), headMin, true); stopped {
 					t.Fatal("min-budget expandParent stopped walk")
 				}
 				if hasTarget(qMin, beforeMin) || !wMin.incomplete || wMin.nestingWork > injectionNestWorkMinStep || *minHook != wMin.nestingWork {
@@ -3018,7 +3018,7 @@ func TestInjectionDecodeNestingRecomputationWorkBounded(t *testing.T) {
 		urlDecodedLen := len(IterativeDecode(largeParentText))
 		perChildLimit := parentLen + urlDecodedLen + parentLen + 2*injectionNestWorkMinStep
 		q2, w2, hook2 := makeLargeCompressedQueue(perChildLimit)
-		if stopped, _ := w2.expandParent(1, true); stopped {
+		if stopped, _ := w2.expandParent(t.Context(), 1, true); stopped {
 			t.Fatal("expandParent stopped walk")
 		}
 		foundCheapExtract := false
@@ -3215,4 +3215,11 @@ func TestInjectionDecodeNestingRecomputationWorkBounded(t *testing.T) {
 			})
 		}
 	})
+}
+
+// visitAdditionalInjectionViews runs the injection decode walk for tests that
+// only need the visited views and the walk error.
+func visitAdditionalInjectionViews(ctx context.Context, content string, options injectionWalkOptions, visit func(int, injectionDecodeView, injectionDecodeView, injectionDecodeAlignment, bool, *responseDeltaProof) bool) error {
+	_, err := runInjectionWalk(ctx, content, options, visit)
+	return err
 }

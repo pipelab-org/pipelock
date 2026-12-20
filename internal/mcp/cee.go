@@ -540,6 +540,9 @@ func ceeRecordMCP(opts ceeRecordMCPOptions) string {
 				switch {
 				case inspectionLimit && primary.PatternName == scanner.UninspectableEncodedContentPattern:
 					operatorReason = scanner.DecodeFragmentLimitOperatorReason
+					if detail := primary.InspectionDetail(); detail != "" {
+						operatorReason = "cross-request fragment refused: " + primary.PatternName + "; " + detail
+					}
 				case inspectionLimit:
 					operatorReason = fmt.Sprintf("cross-request fragment refused: %s; reduce nesting or number size in the JSON tool arguments at their source (typed JSON number and depth limits are fixed)", primary.PatternName)
 				case coreFragment:
@@ -561,10 +564,15 @@ func ceeRecordMCP(opts ceeRecordMCPOptions) string {
 						*opts.denialAudit = mcpCEEFragmentDenialAudit(operatorReason)
 						switch {
 						case inspectionLimit && primary.PatternName == scanner.UninspectableEncodedContentPattern:
-							*opts.denialAudit = mcpCeeFragmentDecodeLimitDenialAudit()
+							if primary.InspectionDetail() == "" {
+								*opts.denialAudit = mcpCeeFragmentDecodeLimitDenialAudit()
+							}
 						case inspectionLimit:
 							*opts.denialAudit = mcpCeeFragmentLimitDenialAudit()
 						}
+					}
+					if detail := primary.InspectionDetail(); detail != "" {
+						return ceeFragmentBlockClientReason + "; " + detail
 					}
 					return ceeFragmentBlockClientReason
 				}

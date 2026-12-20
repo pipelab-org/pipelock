@@ -18,14 +18,16 @@ import (
 )
 
 type decodingMemoKey struct {
-	knownCredit      int
-	text             string
-	includeURL       bool
-	minPrefix        int
-	inbound          bool
-	keyword          bool
-	reportWorkLimits bool
-	knownMinimum     uint8
+	compressionSource *compressionSourceRef
+	knownCredit       int
+	text              string
+	includeURL        bool
+	minPrefix         int
+	inbound           bool
+	keyword           bool
+	reportWorkLimits  bool
+	knownMinimum      uint8
+	uploadCompression *uploadCompression
 }
 
 // decodingMemo shares immutable decoded and normalized views within one scan.
@@ -96,7 +98,8 @@ type decodingMemo struct {
 	// scanCtx bounds terminal finalization. A canceled caller stops later
 	// views and long walks. That stop stays off the inspection-limit flags:
 	// the caller reports cancellation from its own context check.
-	scanCtx context.Context
+	scanCtx           context.Context
+	compressionSource *compressionSourceRef
 	// scanStop is set only when the scan starts with a live context. A
 	// context that is already canceled still produces its findings and is
 	// reported incomplete by the caller. A cancel that arrives during the
@@ -118,15 +121,16 @@ type decodingMemo struct {
 	keywordBudget   *keywordWorkBudget
 	keywordUnit     string
 	// keywordInput is the text DLP input whose keyword unit is keywordUnit.
-	keywordInput   string
-	keywordRawURL  string
-	keywordURL     *urlKeywordContext
-	keywordSources map[string][]*keywordDecodeSource
-	views          map[decodingMemoKey]memoDecode
-	normalized     map[string]string
-	retainedBytes  int
-	incomplete     bool
-	inbound        bool
+	keywordInput     string
+	keywordRawURL    string
+	keywordURL       *urlKeywordContext
+	keywordSources   map[string][]*keywordDecodeSource
+	views            map[decodingMemoKey]memoDecode
+	normalized       map[string]string
+	retainedBytes    int
+	incomplete       bool
+	compressionIssue compressionIssue
+	inbound          bool
 	// knownPrefixFindings are pattern matches on views the ordinary decode
 	// graph did not contain. Known-prefix recovery produces them, and a
 	// finished continuation no longer has a candidate-cap refusal to stand
@@ -1253,20 +1257,21 @@ func (m *decodingMemo) lookupArenaWindow(text string) (arenaWindowBinding, bool)
 }
 
 func (s *sharedDecodes) decode(key decodingMemoKey) ([]decodedResult, bool, bool) {
-	result, retained := s.decodeDetailedAfterWithArena(key, nil, nil, false)
-	return result.views, result.complete, retained
+	result, retained := s.decodeDetailedAfterWithArena(context.Background(), key, nil, nil, false)
+	return result.views, result.complete && result.issue.kind == "", retained
 }
 
-// decodeDetailedAfter uses a caller's earlier result for the same key in place
-// of recomputing it. Cached result slices remain immutable after publication.
-func (s *sharedDecodes) decodeDetailedAfter(key decodingMemoKey, prior, base *decodedRun) (memoDecode, bool) {
-	return s.decodeDetailedAfterWithArena(key, prior, base, false)
+// decodeDetailedAfter uses a caller's earlier, context-complete result for the
+// same key in place of recomputing it. Cached result slices remain immutable
+// after publication.
+func (s *sharedDecodes) decodeDetailedAfter(ctx context.Context, key decodingMemoKey, prior, base *decodedRun) (memoDecode, bool) {
+	return s.decodeDetailedAfterWithArena(ctx, key, prior, base, false)
 }
 
-func (s *sharedDecodes) decodeDetailedAfterWithArena(key decodingMemoKey, prior, base *decodedRun, allowArena bool) (memoDecode, bool) {
+func (s *sharedDecodes) decodeDetailedAfterWithArena(ctx context.Context, key decodingMemoKey, prior, base *decodedRun, allowArena bool) (memoDecode, bool) {
 	s.mu.Lock()
 	epoch, released := s.epoch, s.released
-	cached, ok := s.store.views[key]
+	cached, ok := s.store.findDecode(key)
 	s.mu.Unlock()
 	if ok && !released {
 		return cached, true
@@ -1283,13 +1288,13 @@ func (s *sharedDecodes) decodeDetailedAfterWithArena(key decodingMemoKey, prior,
 				arenaWin = &w
 			}
 		}
-		result = evaluateDecodeAfterBaseWithArena(key, base, arenaWin, arenaShared)
+		result = evaluateDecodeAfterBaseWithArena(ctx, key, base, arenaWin, arenaShared)
 		if s.work != nil {
 			s.work.decodeBytes.Add(uint64(len(key.text)))
 			s.work.decodedViews.Add(uint64(len(result.views)))
 		}
 	}
-	if released {
+	if released || scanContextDone(ctx) {
 		return result, false
 	}
 	s.mu.Lock()
@@ -1298,9 +1303,12 @@ func (s *sharedDecodes) decodeDetailedAfterWithArena(key decodingMemoKey, prior,
 		return result, false
 	}
 	before := s.store.retainedBytes
-	_, existed := s.store.views[key]
+	_, existed := s.store.findDecode(key)
 	if !existed {
 		retainKey := key
+		if !result.sourceSensitive {
+			retainKey.compressionSource = nil
+		}
 		ephemeral := s.streamScoped && (len(retainKey.text) > streamSharedMaxKeyBytes || arenaWin != nil)
 		if s.streamScoped && !ephemeral {
 			retainKey.text = strings.Clone(retainKey.text)
@@ -1312,7 +1320,7 @@ func (s *sharedDecodes) decodeDetailedAfterWithArena(key decodingMemoKey, prior,
 			}
 		}
 	}
-	cached, retained := s.store.views[key]
+	cached, retained := s.store.findDecode(key)
 	s.mu.Unlock()
 	if retained {
 		return cached, true
@@ -1320,44 +1328,54 @@ func (s *sharedDecodes) decodeDetailedAfterWithArena(key decodingMemoKey, prior,
 	return result, false
 }
 
-func evaluateDecode(key decodingMemoKey) memoDecode {
-	return evaluateDecodeWithArena(key, nil, nil)
+// evaluateDecode runs the canonical walk for key. The known-prefix probe is
+// used only for keys without a compression source (see decodeRunAfterBase);
+// any compression observation also withholds the reusable step record.
+func evaluateDecode(ctx context.Context, key decodingMemoKey) memoDecode {
+	return evaluateDecodeWithArena(ctx, key, nil, nil)
 }
 
-func evaluateDecodeWithArena(key decodingMemoKey, arenaWin *arenaWindowBinding, shared *sharedDecodes) memoDecode {
-	var resumed bool
-	mode := decodeBudgetMode{inbound: key.inbound, reportWorkLimits: key.reportWorkLimits, knownCredit: key.knownCredit, knownResumed: &resumed, arenaWin: arenaWin, arenaShared: shared}
+func evaluateDecodeWithArena(ctx context.Context, key decodingMemoKey, arenaWin *arenaWindowBinding, shared *sharedDecodes) memoDecode {
+	var result memoDecode
+	mode := decodeBudgetMode{
+		ctx:                   ctx,
+		compressionSource:     key.compressionSource,
+		compressionSourceUsed: &result.sourceSensitive,
+		compressionTouched:    &result.compressionTouched,
+		issue:                 &result.issue,
+		inbound:               key.inbound,
+		reportWorkLimits:      key.reportWorkLimits,
+		knownCredit:           key.knownCredit,
+		knownResumed:          &result.resumed,
+		arenaWin:              arenaWin,
+		arenaShared:           shared,
+	}
 	if key.knownMinimum != 0 {
-		result := evaluateProbedDecode(key, mode)
-		result.resumed = resumed
+		var steps [16]knownPrefixStep
+		probe := knownPrefixProbe{minimum: int(key.knownMinimum), steps: steps[:0]}
+		mode.knownProbe = &probe
+		views, complete := decodeEncodingsForScan(key.text, key.includeURL, key.minPrefix, mode, nil)
+		result.views = slices.Clip(views)
+		result.complete = complete
+		result.knownOnlyBranch = probe.branched || probe.unsupported || !complete || len(views) >= maxDecodeCandidates
+		if probe.branched && !probe.unsupported && complete && len(views) < maxDecodeCandidates && !result.sourceSensitive && !result.compressionTouched && result.issue.kind == "" {
+			result.knownSteps = slices.Clip(slices.Clone(probe.steps))
+		}
 		return result
 	}
 	views, complete := decodeEncodingsForScan(key.text, key.includeURL, key.minPrefix, mode, nil)
-	return memoDecode{views: slices.Clip(views), complete: complete, resumed: resumed, knownOnlyBranch: !complete || len(views) >= maxDecodeCandidates}
-}
-
-func evaluateProbedDecode(key decodingMemoKey, mode decodeBudgetMode) memoDecode {
-	var steps [16]knownPrefixStep
-	probe := knownPrefixProbe{minimum: int(key.knownMinimum), steps: steps[:0]}
-	mode.knownProbe = &probe
-	views, complete := decodeEncodingsForScan(key.text, key.includeURL, key.minPrefix, mode, nil)
-	result := memoDecode{
-		views:           slices.Clip(views),
-		complete:        complete,
-		knownOnlyBranch: probe.branched || probe.unsupported || !complete || len(views) >= maxDecodeCandidates,
-	}
-	if probe.branched && !probe.unsupported && complete && len(views) < maxDecodeCandidates {
-		result.knownSteps = slices.Clip(slices.Clone(probe.steps))
-	}
+	result.views = slices.Clip(views)
+	result.complete = complete
+	result.knownOnlyBranch = !complete || len(views) >= maxDecodeCandidates
 	return result
 }
 
-func evaluateDecodeAfterBase(key decodingMemoKey, base *decodedRun) memoDecode {
-	return evaluateDecodeAfterBaseWithArena(key, base, nil, nil)
+func evaluateDecodeAfterBase(ctx context.Context, key decodingMemoKey, base *decodedRun) memoDecode {
+	return evaluateDecodeAfterBaseWithArena(ctx, key, base, nil, nil)
 }
 
-func evaluateDecodeAfterBaseWithArena(key decodingMemoKey, base *decodedRun, arenaWin *arenaWindowBinding, shared *sharedDecodes) memoDecode {
-	if base != nil && base.set && base.key == (decodingMemoKey{
+func evaluateDecodeAfterBaseWithArena(ctx context.Context, key decodingMemoKey, base *decodedRun, arenaWin *arenaWindowBinding, shared *sharedDecodes) memoDecode {
+	if key.compressionSource == nil && key.uploadCompression == nil && base != nil && base.set && base.key == (decodingMemoKey{
 		text:             key.text,
 		includeURL:       key.includeURL,
 		inbound:          key.inbound,
@@ -1368,7 +1386,7 @@ func evaluateDecodeAfterBaseWithArena(key decodingMemoKey, base *decodedRun, are
 			return result
 		}
 	}
-	return evaluateDecodeWithArena(key, arenaWin, shared)
+	return evaluateDecodeWithArena(ctx, key, arenaWin, shared)
 }
 
 // A retained context may read the store while it is being recycled.
@@ -1769,12 +1787,15 @@ func (s *sharedDecodes) normalize(text string) string {
 }
 
 type memoDecode struct {
-	views           []decodedResult
-	sources         *keywordDecodeSources
-	knownSteps      []knownPrefixStep
-	complete        bool
-	resumed         bool
-	knownOnlyBranch bool
+	views              []decodedResult
+	sources            *keywordDecodeSources
+	knownSteps         []knownPrefixStep
+	issue              compressionIssue
+	complete           bool
+	resumed            bool
+	knownOnlyBranch    bool
+	sourceSensitive    bool
+	compressionTouched bool
 }
 
 // markIncomplete records a bound reached outside the fixpoint decoder. A nil
@@ -1797,7 +1818,7 @@ func decodeRunFeedsReassembly(complete, inbound, resumed bool) bool {
 // inspectionIncomplete reports whether any bound in this scan returned a
 // partial result.
 func (m *decodingMemo) inspectionIncomplete() bool {
-	return m != nil && m.incomplete
+	return m != nil && (m.incomplete || (!m.inbound || !m.urlAccounting) && m.compressionIssue.refuses(m.scanCtx))
 }
 
 // decodeHTML is decodeHTMLEntities that records a chain left undecoded at the
@@ -1846,7 +1867,7 @@ func (m *decodingMemo) decodeKnownSecretRunAfterBase(text string, minimum int, b
 	// Keyword provenance has its own maxDecodeCandidates node budget. The
 	// prefix continuation does not carry that source graph, so transferring
 	// slots would clear a refusal without inspecting required source context.
-	if m != nil && !m.inbound && !m.incomplete && !m.keywordMode {
+	if m != nil && !m.inbound && !m.inspectionIncomplete() && !m.keywordMode {
 		credit = max(0, maxDecodeCandidates-len(base))
 	}
 	return m.decodeRunAfterBase(text, true, minimum, credit, run, baseRun)
@@ -1876,9 +1897,19 @@ func (r *decodedRun) matches(key decodingMemoKey) bool {
 	return r != nil && r.set && r.key == key
 }
 
-func (r *decodedRun) record(key decodingMemoKey, result memoDecode) {
-	if r != nil {
+func (r *decodedRun) record(key decodingMemoKey, result memoDecode, ctx context.Context) {
+	if r != nil && !scanContextDone(ctx) {
 		*r = decodedRun{key: key, memoDecode: result, set: true}
+	}
+}
+
+func (m *decodingMemo) recordDecode(result memoDecode) {
+	m.incomplete = m.incomplete || !result.complete
+	if result.issue.kind != "" {
+		m.compressionIssue.record(result.issue)
+	}
+	if result.compressionTouched || result.sourceSensitive || result.issue.kind != "" {
+		markCleanScanCompressionTouched(m.scanCtx)
 	}
 }
 
@@ -1911,20 +1942,22 @@ func (m *decodingMemo) decodeRunAfterBase(text string, includeURL bool, minPrefi
 		// Card-only outbound passes retain inbound accounting, but their work
 		// stops must not create a new outbound refusal. The enclosing text scan
 		// owns direction; standalone decode memos use their explicit inbound bit.
-		mode = decodeBudgetMode{inbound: m.inbound, reportWorkLimits: m.inbound && !m.urlAccounting && (m.reassemblyPlan == nil || m.reassemblyInbound)}
+		source := compressionSourceFrom(m.scanCtx)
+		if source.sourceText() == "" {
+			source = m.compressionSource
+		}
+		mode = decodeBudgetMode{ctx: m.scanCtx, compressionSource: source, inbound: m.inbound, reportWorkLimits: m.inbound && !m.urlAccounting && (m.reassemblyPlan == nil || m.reassemblyInbound)}
 		if minPrefix > 0 && !m.inbound {
 			mode.knownCredit = max(0, min(credit, maxDecodeCandidates))
 		}
 	}
 	if m != nil && m.keywordMode && minPrefix == 0 {
-		key := decodingMemoKey{text: text, includeURL: includeURL, minPrefix: minPrefix, knownCredit: mode.knownCredit, inbound: m.inbound, keyword: true, reportWorkLimits: mode.reportWorkLimits}
-		if cached, ok := m.views[key]; ok {
+		key := decodingMemoKey{text: text, compressionSource: mode.compressionSource, includeURL: includeURL, minPrefix: minPrefix, knownCredit: mode.knownCredit, inbound: m.inbound, keyword: true, reportWorkLimits: mode.reportWorkLimits, uploadCompression: httpUploadCompressionFrom(mode.ctx)}
+		if cached, ok := m.findDecode(key); ok {
 			if cached.sources != nil {
 				cached.sources.bindParents(text, m.keywordSources[text])
 			}
-			if !cached.complete {
-				m.incomplete = true
-			}
+			m.recordDecode(cached)
 			if decodeRunFeedsReassembly(cached.complete, m.inbound, cached.resumed) && m.textualView(text) && !m.isTextRoot(text) {
 				m.observeDecodedRecipe(key, cached.views, true)
 			}
@@ -1935,12 +1968,15 @@ func (m *decodingMemo) decodeRunAfterBase(text string, includeURL bool, minPrefi
 		if parents := m.keywordSources[text]; len(parents) > 0 {
 			sources.bindParents(text, parents)
 		}
-		views, complete := decodeEncodingsForScan(text, includeURL, minPrefix, mode, sources)
-		m.retainDecode(key, views, complete)
-		if cached, ok := m.views[key]; ok {
-			cached.sources = sources
-			m.views[key] = cached
+		entry := memoDecode{sources: sources}
+		mode.issue = &entry.issue
+		mode.compressionSourceUsed = &entry.sourceSensitive
+		mode.compressionTouched = &entry.compressionTouched
+		entry.views, entry.complete = decodeEncodingsForScan(text, includeURL, minPrefix, mode, sources)
+		if !scanContextDone(mode.ctx) {
+			m.retainDecodeResult(key, entry)
 		}
+		views, complete := entry.views, entry.complete
 		if m.keywordSources == nil {
 			m.keywordSources = make(map[string][]*keywordDecodeSource)
 		}
@@ -1952,9 +1988,9 @@ func (m *decodingMemo) decodeRunAfterBase(text string, includeURL bool, minPrefi
 				}
 			}
 		}
-		m.incomplete = m.incomplete || !complete
+		m.recordDecode(entry)
 		if complete || m.inbound {
-			_, retained := m.views[key]
+			_, retained := m.findDecode(key)
 			m.observeDecodedRecipe(key, views, retained)
 		}
 		return views
@@ -1963,16 +1999,14 @@ func (m *decodingMemo) decodeRunAfterBase(text string, includeURL bool, minPrefi
 		decoded, _ := decodeEncodingsFixpointMode(text, includeURL, minPrefix)
 		return decoded
 	}
-	key := decodingMemoKey{text: text, includeURL: includeURL, minPrefix: minPrefix, knownCredit: mode.knownCredit, inbound: m.inbound, reportWorkLimits: mode.reportWorkLimits}
-	if minPrefix == 0 {
+	key := decodingMemoKey{text: text, compressionSource: mode.compressionSource, includeURL: includeURL, minPrefix: minPrefix, knownCredit: mode.knownCredit, inbound: m.inbound, reportWorkLimits: mode.reportWorkLimits, uploadCompression: httpUploadCompressionFrom(mode.ctx)}
+	if minPrefix == 0 && key.compressionSource == nil && key.uploadCompression == nil {
 		key.knownMinimum = m.knownPrefixMinimum
 	}
 	if m.shared != nil {
-		result, retained := m.shared.decodeDetailedAfterWithArena(key, &prior, base, m.arenaAllowed)
-		run.record(key, result)
-		if !result.complete {
-			m.incomplete = true
-		}
+		result, retained := m.shared.decodeDetailedAfterWithArena(mode.ctx, key, &prior, base, m.arenaAllowed)
+		run.record(key, result, mode.ctx)
+		m.recordDecode(result)
 		if decodeRunFeedsReassembly(result.complete, m.inbound, result.resumed) &&
 			(len(result.views) > 0 || m.reassemblyDeferred || m.reassemblyPlan == nil || len(text) >= m.reassemblyPlan.assembled.nestedMinimum) {
 			kind, _ := m.viewKind(text)
@@ -1992,11 +2026,9 @@ func (m *decodingMemo) decodeRunAfterBase(text string, includeURL bool, minPrefi
 		}
 		return result.views
 	}
-	if cached, ok := m.views[key]; ok {
-		run.record(key, cached)
-		if !cached.complete {
-			m.incomplete = true
-		}
+	if cached, ok := m.findDecode(key); ok {
+		run.record(key, cached, mode.ctx)
+		m.recordDecode(cached)
 		if decodeRunFeedsReassembly(cached.complete, m.inbound, cached.resumed) && m.textualView(text) && !m.isTextRoot(text) {
 			m.observeDecodedRecipe(key, cached.views, true)
 		}
@@ -2006,16 +2038,27 @@ func (m *decodingMemo) decodeRunAfterBase(text string, includeURL bool, minPrefi
 	if prior.matches(key) {
 		result = prior.memoDecode
 	} else if m.receiptDecodes != nil {
-		result, _ = m.receiptDecodes.decodeDetailedAfter(key, nil, base)
+		result, _ = m.receiptDecodes.decodeDetailedAfter(mode.ctx, key, nil, base)
+	} else if key.knownMinimum == 0 && (key.compressionSource != nil || key.uploadCompression != nil || mode.compression != nil || mode.skipCompression) {
+		// Compression-aware decode keeps the caller's exact mode and the
+		// canonical walk; no known-prefix delta applies.
+		mode.knownResumed = &result.resumed
+		mode.issue = &result.issue
+		mode.compressionSourceUsed = &result.sourceSensitive
+		mode.compressionTouched = &result.compressionTouched
+		views, complete := decodeEncodingsForScan(text, includeURL, minPrefix, mode, nil)
+		result.views = slices.Clip(views)
+		result.complete = complete
+		result.knownOnlyBranch = !complete || len(views) >= maxDecodeCandidates
 	} else {
-		result = evaluateDecodeAfterBase(key, base)
+		result = evaluateDecodeAfterBase(mode.ctx, key, base)
 	}
-	run.record(key, result)
-	if !result.complete {
-		m.incomplete = true
+	run.record(key, result, mode.ctx)
+	m.recordDecode(result)
+	if !scanContextDone(mode.ctx) {
+		m.retainDecodeResult(key, result)
 	}
-	m.retainDecodeResult(key, result)
-	_, retained := m.views[key]
+	_, retained := m.findDecode(key)
 	// An unfinished resume keeps the candidate-cap refusal, which already
 	// decides this scan. A resume that finishes has cleared that refusal, so
 	// its views join reassembly. Inbound keeps its partial-view contract.
@@ -2029,7 +2072,21 @@ func (m *decodingMemo) retainDecode(key decodingMemoKey, decoded []decodedResult
 	m.retainDecodeResult(key, memoDecode{views: slices.Clip(decoded), complete: complete, knownOnlyBranch: key.knownMinimum != 0})
 }
 
+// A decode that never tests an archive carrier boundary is independent of
+// its enclosing text. Share it across roots and charge only the decoded input.
+func (m *decodingMemo) findDecode(key decodingMemoKey) (memoDecode, bool) {
+	if cached, ok := m.views[key]; ok || key.compressionSource == nil {
+		return cached, ok
+	}
+	key.compressionSource = nil
+	cached, ok := m.views[key]
+	return cached, ok && !cached.sourceSensitive
+}
+
 func (m *decodingMemo) retainDecodeResult(key decodingMemoKey, result memoDecode) {
+	if !result.sourceSensitive {
+		key.compressionSource = nil
+	}
 	// Two scans sharing a store can both miss a key and both retain it. The
 	// map keeps one entry, so only the first may charge the budget.
 	if _, ok := m.views[key]; ok {
@@ -2040,6 +2097,9 @@ func (m *decodingMemo) retainDecodeResult(key decodingMemoKey, result memoDecode
 	}
 	remaining := m.generalRetentionRemaining()
 	cost := len(key.text) + len(result.knownSteps)*knownPrefixStepSize
+	if source := key.compressionSource.sourceText(); source != key.text {
+		cost += len(source)
+	}
 	if cost > remaining {
 		return
 	}

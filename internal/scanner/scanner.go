@@ -249,6 +249,12 @@ func IsHostnameExfilResult(r Result) bool {
 			strings.HasPrefix(r.Reason, subdomainEncodedChunksReasonPrefix))
 }
 
+func (s *Scanner) emitInboundURLCompressionWarning(ctx context.Context, decodes *decodingMemo) {
+	if decodes.compressionIssue.kind != "" {
+		s.EmitTextDLPWarnMatches(ctx, []TextDLPMatch{partialEncodedContentMatch(decodes.compressionIssue)})
+	}
+}
+
 // ScanURLCoreFloor runs only the core credential floor on rawURL, after the
 // same SigV4 presigned-URL carve-out the full pipeline applies. Scan stops at
 // the first failing stage, so a URL refused by an earlier stage (blocklist,
@@ -265,7 +271,10 @@ func (s *Scanner) ScanURLCoreFloor(rawURL string) Result {
 // marked by WithInboundDirection. URL depth limits and credential findings
 // still hold on both directions.
 func (s *Scanner) ScanURLCoreFloorWithContext(ctx context.Context, rawURL string) Result {
-	decodes := decodingMemo{urlAccounting: true, inbound: inboundDirection(ctx)}
+	decodes := decodingMemo{urlAccounting: true, inbound: inboundDirection(ctx), scanCtx: ctx}
+	if decodes.inbound {
+		defer s.emitInboundURLCompressionWarning(ctx, &decodes)
+	}
 	parsed, err := url.Parse(rawURL)
 	if err != nil {
 		if matches := s.scanCoreDLPWithDecodes(rawURL, &decodes); len(matches) > 0 {
@@ -279,7 +288,7 @@ func (s *Scanner) ScanURLCoreFloorWithContext(ctx context.Context, rawURL string
 		// The text scan's decoding stopped at an inspection bound, so the URL was
 		// not fully inspected even though it does not parse.
 		if decodes.inspectionIncomplete() {
-			return urlInspectionLimitResult()
+			return urlInspectionLimitResult(decodes.compressionIssue)
 		}
 		// Parsing a different URL component must not discard recoverable
 		// query credentials or a credential split across userinfo. Inspection
@@ -1727,7 +1736,10 @@ func (s *Scanner) scan(ctx context.Context, rawURL string, options scanOptions, 
 
 	// Core DLP - immutable safety floor. Runs BEFORE main DLP, BEFORE DNS.
 	// Core findings are FINAL; the main scanner cannot override a core block.
-	decodes := decodingMemo{urlAccounting: true, inbound: inboundDirection(ctx)}
+	decodes := decodingMemo{urlAccounting: true, inbound: inboundDirection(ctx), scanCtx: ctx}
+	if decodes.inbound {
+		defer s.emitInboundURLCompressionWarning(ctx, &decodes)
+	}
 	result = s.checkCoreDLPWithDecodes(scanURL, &decodes)
 	decisions.record(urlCoreDLP, result)
 	if !result.Allowed {
@@ -2283,10 +2295,13 @@ func (s *Scanner) checkNestedURLs(ctx context.Context, parsed *url.URL) Result {
 	if !s.scanNestedURLs || parsed == nil || parsed.RawQuery == "" {
 		return Result{Allowed: true}
 	}
-	decodes := decodingMemo{urlAccounting: true, inbound: inboundDirection(ctx)}
+	decodes := decodingMemo{urlAccounting: true, inbound: inboundDirection(ctx), scanCtx: ctx}
+	if decodes.inbound {
+		defer s.emitInboundURLCompressionWarning(ctx, &decodes)
+	}
 	candidates := nestedURLCandidatesWithDecodes(nativeOAuthNestedTarget(ctx, parsed).RawQuery, s.maxURLLength, &decodes)
 	if !decodes.inbound && decodes.inspectionIncomplete() {
-		return urlInspectionLimitResult()
+		return urlInspectionLimitResult(decodes.compressionIssue)
 	}
 	if len(candidates) == 0 {
 		return Result{Allowed: true}
@@ -4227,13 +4242,20 @@ func decodeEncodingsBudgetMode(s string, includeURL bool, minPrefix int, inbound
 // decodeBudgetMode keeps view accounting separate from warning policy. An
 // outbound card-only pass uses inbound accounting without gaining new refusals.
 type decodeBudgetMode struct {
-	knownCredit      int
-	knownResumed     *bool
-	knownProbe       *knownPrefixProbe
-	arenaWin         *arenaWindowBinding
-	arenaShared      *sharedDecodes
-	inbound          bool
-	reportWorkLimits bool
+	compressionSource     *compressionSourceRef
+	compressionSourceUsed *bool
+	compressionTouched    *bool
+	ctx                   context.Context
+	issue                 *compressionIssue
+	compression           *compressionWalk
+	knownCredit           int
+	knownResumed          *bool
+	knownProbe            *knownPrefixProbe
+	arenaWin              *arenaWindowBinding
+	arenaShared           *sharedDecodes
+	inbound               bool
+	reportWorkLimits      bool
+	skipCompression       bool
 }
 
 func decodeEncodingsForScan(s string, includeURL bool, minPrefix int, mode decodeBudgetMode, sources *keywordDecodeSources) ([]decodedResult, bool) {
@@ -4243,6 +4265,22 @@ func decodeEncodingsForScan(s string, includeURL bool, minPrefix int, mode decod
 	if mode.inbound && len(s) > maxDecodeTotalBytes {
 		// Keep the size shortcut and the outbound card-only pass policy.
 		return nil, !mode.reportWorkLimits
+	}
+	if mode.ctx == nil {
+		mode.ctx = context.Background()
+	}
+	if !mode.skipCompression {
+		compression := compressionWalk{ctx: mode.ctx, source: mode.compressionSource}
+		mode.compression = &compression
+		if mode.issue != nil {
+			defer func() { *mode.issue = compression.issue }()
+		}
+		if mode.compressionSourceUsed != nil {
+			defer func() { *mode.compressionSourceUsed = compression.sourceSensitive }()
+		}
+		if mode.compressionTouched != nil {
+			defer func() { *mode.compressionTouched = compression.touched }()
+		}
 	}
 	if !mode.inbound && minPrefix > 0 && mode.knownCredit > 0 && sources == nil {
 		return decodeKnownEncodingsForScan(s, includeURL, minPrefix, mode)
@@ -4376,26 +4414,30 @@ func runDecodeWalk(mode decodeBudgetMode, queue []string, start []decodedResult,
 		arenaShared = mode.arenaShared
 	}
 	if mode.inbound {
-		return decodeEncodingsInboundWalkTracked(out, queue, start, seen, inboundDecodeWalkOptions{includeURL: includeURL, minPrefix: minPrefix, withHTML: withHTML, sources: sources, reportWorkLimits: mode.reportWorkLimits, probe: mode.knownProbe, arenaWin: rootArena, arenaShared: arenaShared})
+		return decodeEncodingsInboundWalkTracked(out, queue, start, seen, inboundDecodeWalkOptions{includeURL: includeURL, minPrefix: minPrefix, withHTML: withHTML, sources: sources, reportWorkLimits: mode.reportWorkLimits, compression: mode.compression, probe: mode.knownProbe, arenaWin: rootArena, arenaShared: arenaShared})
 	}
-	return decodeOutboundWalk(out, queue, start, seen, outboundDecodeOptions{includeURL: includeURL, minPrefix: minPrefix, withHTML: withHTML, sources: sources, probe: mode.knownProbe, arenaWin: rootArena, arenaShared: arenaShared})
+	return decodeOutboundWalk(out, queue, start, seen, outboundDecodeOptions{includeURL: includeURL, minPrefix: minPrefix, withHTML: withHTML, sources: sources, compression: mode.compression, probe: mode.knownProbe, arenaWin: rootArena, arenaShared: arenaShared})
 }
 
 // decodeEncodingsOnceInto appends one decode step's views of s to out. A walk
 // copies each view it admits, so it reuses one scratch slice for every step.
-func decodeEncodingsOnceInto(out []decodedResult, s string, includeURL bool, minPrefix int, withHTML bool) ([]decodedResult, bool) {
-	return decodeEncodingsOnceProbed(out, s, includeURL, minPrefix, withHTML, nil)
+type decodeStepOptions struct {
+	includeURL  bool
+	minPrefix   int
+	withHTML    bool
+	compression *compressionWalk
+	probe       *knownPrefixProbe
+	arenaWin    *arenaWindowBinding
+	spent       int
+	usedSlots   int
 }
 
-func decodeEncodingsOnceProbed(out []decodedResult, s string, includeURL bool, minPrefix int, withHTML bool, probe *knownPrefixProbe) ([]decodedResult, bool) {
-	return decodeEncodingsOnceProbedWithArena(out, s, includeURL, minPrefix, withHTML, probe, nil)
-}
-
-func decodeEncodingsOnceProbedWithArena(out []decodedResult, s string, includeURL bool, minPrefix int, withHTML bool, probe *knownPrefixProbe, arenaWin *arenaWindowBinding) ([]decodedResult, bool) {
-	useArena := arenaWin != nil && arenaWin.live() && !arenaWin.arena.failed && arenaWin.text == s
-	out = decodeEncodingsByClassProbedWithArena(out, s, minPrefix, decoderClasses(s), probe, arenaWin)
+func decodeEncodingsOnceInto(out []decodedResult, s string, opts decodeStepOptions) ([]decodedResult, bool) {
+	minPrefix, withHTML, includeURL := opts.minPrefix, opts.withHTML, opts.includeURL
+	useArena := opts.arenaWin != nil && opts.arenaWin.live() && !opts.arenaWin.arena.failed && opts.arenaWin.text == s
+	out = decodeEncodingsByClassProbedWithArena(out, s, minPrefix, decoderClasses(s), opts.probe, opts.arenaWin)
 	complete := true
-	if withHTML && (!useArena || arenaWin.arena.HasAmp(arenaWin.rawL, arenaWin.rawR)) && strings.IndexByte(s, '&') >= 0 {
+	if withHTML && (!useArena || opts.arenaWin.arena.HasAmp(opts.arenaWin.rawL, opts.arenaWin.rawR)) && strings.IndexByte(s, '&') >= 0 {
 		decoded, converged := decodeHTMLEntitiesChecked(s)
 		complete = converged
 		if decoded != s && decoded != "" {
@@ -4403,17 +4445,29 @@ func decodeEncodingsOnceProbedWithArena(out []decodedResult, s string, includeUR
 		}
 	}
 	if !includeURL {
-		return out, complete
+		return expandCompressionProbed(out, s, opts), complete
 	}
-	if !useArena || arenaWin.arena.HasPctPlus(arenaWin.rawL, arenaWin.rawR) {
+	if !useArena || opts.arenaWin.arena.HasPctPlus(opts.arenaWin.rawL, opts.arenaWin.rawR) {
 		if decoded := IterativeDecode(s); decoded != s && decoded != "" {
 			if normalize.QueryUnescapePartial(decoded) != decoded {
-				return out, false
+				return expandCompressionProbed(out, s, opts), false
 			}
 			out = append(out, decodedResult{text: decoded, encoding: encodingURL})
 		}
 	}
-	return out, complete
+	return expandCompressionProbed(out, s, opts), complete
+}
+
+// expandCompressionProbed appends compressed-content views. The known-prefix
+// delta does not model those views, so any added view refuses delta reuse and
+// the decode keeps the canonical walk.
+func expandCompressionProbed(out []decodedResult, s string, opts decodeStepOptions) []decodedResult {
+	before := len(out)
+	out = opts.compression.expandDLP(out, s, opts.spent, opts.usedSlots)
+	if opts.probe != nil && len(out) != before {
+		opts.probe.unsupported = true
+	}
+	return out
 }
 
 // checkDLP runs DLP regex patterns against the full URL string including hostname.
@@ -4553,7 +4607,7 @@ func (s *Scanner) checkDLPWithDecodesAt(parsed *url.URL, decodes *decodingMemo, 
 	// A configured content finding must not hide an exhausted outbound walk
 	// from callers that release ordinary findings under warn or audit policy.
 	if decodes != nil && !decodes.inbound && decodes.inspectionIncomplete() {
-		return urlInspectionLimitResult(), warnMatches
+		return urlInspectionLimitResult(decodes.compressionIssue), warnMatches
 	}
 	for _, target := range targets {
 		if target.text == "" {
@@ -4755,7 +4809,7 @@ func (s *Scanner) checkDLPWithDecodesAt(parsed *url.URL, decodes *decodingMemo, 
 	// runs. Views first decoded here (configured-pattern targets, query
 	// subsequences) can still reach a bound, and are refused the same way.
 	if decodes.inspectionIncomplete() {
-		return urlInspectionLimitResult(), warnMatches
+		return urlInspectionLimitResult(decodes.compressionIssue), warnMatches
 	}
 
 	return Result{Allowed: true}, deduplicateWarnMatches(warnMatches)
@@ -5181,7 +5235,7 @@ func (s *Scanner) checkSecretsInURLWithDecodes(secrets []string, parsed *url.URL
 		}
 
 		if decodes != nil && !decodes.inbound && decodes.inspectionIncomplete() {
-			return urlInspectionLimitResult()
+			return urlInspectionLimitResult(decodes.compressionIssue)
 		}
 		hits := newKnownValueWindowHits(texts)
 		for _, secret := range secrets {
@@ -5270,7 +5324,7 @@ func (s *Scanner) knownPrefixPatternResult(parsed *url.URL, decodes *decodingMem
 func (s *Scanner) checkCanaryInURLWithDecodes(parsed *url.URL, decodes *decodingMemo) Result {
 	matches := s.scanCanaryTextWithDecodes(parsed.String(), decodes)
 	if decodes != nil && !decodes.inbound && decodes.inspectionIncomplete() {
-		return urlInspectionLimitResult()
+		return urlInspectionLimitResult(decodes.compressionIssue)
 	}
 	if len(matches) > 0 {
 		m := matches[0]
@@ -8053,6 +8107,7 @@ func queryValueDecodedTargetsWithDecodes(decoded string, decodes *decodingMemo) 
 // decodeEncodingsInboundWalkTracked preserves response inspection accounting.
 // Admitted views are appended to out; tag-segment walks retain prior admissions.
 type inboundDecodeWalkOptions struct {
+	compression      *compressionWalk
 	includeURL       bool
 	minPrefix        int
 	withHTML         bool
@@ -8108,7 +8163,16 @@ func decodeEncodingsInboundWalkTracked(out []decodedResult, queue []string, star
 				stepArena = &w
 			}
 		}
-		views, stepComplete = decodeEncodingsOnceProbedWithArena(views[:0], queue[head], includeURL, minPrefix, withHTML, opts.probe, stepArena)
+		views, stepComplete = decodeEncodingsOnceInto(views[:0], queue[head], decodeStepOptions{
+			includeURL:  includeURL,
+			minPrefix:   minPrefix,
+			withHTML:    withHTML,
+			compression: opts.compression,
+			probe:       opts.probe,
+			arenaWin:    stepArena,
+			spent:       consumed,
+			usedSlots:   len(out),
+		})
 		complete = complete && stepComplete
 		shortParent := opts.probe != nil && len(queue[head]) < opts.probe.minimum
 		for _, d := range views {

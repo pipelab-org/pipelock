@@ -2089,7 +2089,7 @@ func newInterceptHandler(
 						RequestID:  ic.RequestID,
 					})
 				}
-				ic.Logger.LogHeaderDLP(actx, headerResult.HeaderName, action, dlpMatchNames(headerResult.DLPMatches), dlpBundleRules(headerResult.DLPMatches), headerResult.CredentialAudienceMismatches...)
+				ic.Logger.LogHeaderDLPMatches(actx, headerResult.HeaderName, action, headerResult.DLPMatches, dlpBundleRules(headerResult.DLPMatches), headerResult.CredentialAudienceMismatches...)
 				receiptPattern := "request header contains secret"
 				if escalatedBlock && !ic.Config.EnforceEnabled() {
 					receiptPattern += " (escalated)"

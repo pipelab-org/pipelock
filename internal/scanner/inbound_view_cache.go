@@ -7,6 +7,7 @@ import (
 	"context"
 	"strconv"
 	"sync"
+	"sync/atomic"
 )
 
 // inboundStructuralViewBudget bounds the bytes of view text the clean-view
@@ -85,8 +86,13 @@ func (s *Scanner) ScanTextForDLPInboundStructuralView(ctx context.Context, text,
 			return TextDLPResult{Clean: true}
 		}
 	}
-	result := s.ScanTextForDLPInboundWithTypedCardView(ctx, text, cardView)
-	if memo && result.Clean && !result.Incomplete && len(result.Matches) == 0 && len(result.InformationalMatches) == 0 {
+	scanCtx := ctx
+	var compressionTouched *atomic.Bool
+	if memo {
+		scanCtx, compressionTouched = withCleanScanCompressionObserver(ctx)
+	}
+	result := s.ScanTextForDLPInboundWithTypedCardView(scanCtx, text, cardView)
+	if memo && result.Clean && !result.Incomplete && !compressionTouched.Load() && len(result.Matches) == 0 && len(result.InformationalMatches) == 0 {
 		s.inboundCleanViews.remember(key)
 	}
 	return result

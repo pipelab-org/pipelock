@@ -572,7 +572,7 @@ func bodyInspectionLimitDetail(result BodyScanResult, cause bodyBlockCause) (str
 	}) {
 		return "", false
 	}
-	detail := scanner.RequestBodyInspectionLimitPrefix + strings.Join(dlpMatchNames(result.DLPMatches), ", ")
+	detail := scanner.WithCompressionInspectionDetail(scanner.RequestBodyInspectionLimitPrefix+strings.Join(dlpMatchNames(result.DLPMatches), ", "), result.DLPMatches)
 	if result.ScanError != "" {
 		detail += "; request body scan failed: " + result.ScanError
 	}
@@ -881,6 +881,7 @@ type BodyScanResult struct {
 }
 
 func (r BodyScanResult) withAudienceExplanation(reason string) string {
+	reason = scanner.WithCompressionInspectionDetail(reason, r.DLPMatches)
 	if explanation := scanner.CredentialAudienceMismatchExplanation(r.CredentialAudienceMismatches); explanation != "" {
 		return reason + "; " + explanation
 	}
@@ -1052,6 +1053,9 @@ func scanRequestBody(ctx context.Context, req BodyScanRequest) (_ []byte, final 
 	collectAudienceAllow := func(allow scanner.CredentialAudienceAllow) {
 		audienceAllows = append(audienceAllows, allow)
 	}
+	// HTTP request bodies and WebSocket client frames share the unread-upload
+	// policy for recognized formats that can't be read.
+	ctx, decodedUploadReason := scanner.WithHTTPUploadCompression(ctx, req.MaxBytes)
 	// A single gzip, x-gzip, or deflate coding is decoded and scanned.
 	// Every other coding keeps the unread-body refusal.
 	coding, codingErr := responseencoding.ParseRequestCoding([]string{req.ContentEncoding})
@@ -1200,6 +1204,7 @@ func scanRequestBody(ctx context.Context, req BodyScanRequest) (_ []byte, final 
 		// the mandatory post-redaction extraction below both fail closed when
 		// this body cannot be parsed.
 		if extracted.Err == "" {
+			ctx = scanner.WithStructuredCompressionSources(ctx, extracted.GenericTexts)
 			disabled := bodyDLPDisabledSet(req.DisablePatterns)
 			// No allow is collected here: redaction may rewrite the credential
 			// before forwarding, and a credential that survives redaction is
@@ -1302,7 +1307,9 @@ func scanRequestBody(ctx context.Context, req BodyScanRequest) (_ []byte, final 
 			dlpExtracted.Atoms = append(dlpExtracted.Atoms, extract.DLPAtom{Text: raw, Card: raw})
 		}
 	}
-	fileTexts, fileIncomplete := inspectUploadTextViews(ctx, buf, req, dlpExtracted)
+	ctx = scanner.WithStructuredCompressionSources(ctx, dlpExtracted.GenericTexts)
+	fileInspection := inspectUploadTextViews(ctx, buf, req, dlpExtracted)
+	fileTexts := fileInspection.texts
 	for _, text := range fileTexts {
 		dlpExtracted.Texts = append(dlpExtracted.Texts, text)
 		if len(dlpExtracted.CardTexts) > 0 {
@@ -1325,7 +1332,7 @@ func scanRequestBody(ctx context.Context, req BodyScanRequest) (_ []byte, final 
 
 	// A multipart form with no parts can still carry text or a file in its
 	// preamble or epilogue. These decide the result like any field.
-	if len(texts) == 0 && len(dlpExtracted.Texts) == 0 && len(fileTexts) == 0 && fileIncomplete == "" {
+	if len(texts) == 0 && len(dlpExtracted.Texts) == 0 && len(fileTexts) == 0 && fileInspection.unread == "" && fileInspection.limit == "" {
 		if len(preRedactionDLP) > 0 {
 			return finish(buf, BodyScanResult{
 				Clean:           false,
@@ -1340,15 +1347,29 @@ func scanRequestBody(ctx context.Context, req BodyScanRequest) (_ []byte, final 
 
 	var result BodyScanResult
 	var action string
-	if fileIncomplete != "" {
-		result.FileInspectionIncomplete = fileIncomplete
-		result.FileInspectionBlock = req.Action == config.ActionBlock && !req.AuditMode
-		result.Reason = fileIncomplete
-		action = req.Action
-		if action == "" || req.AuditMode {
-			action = config.ActionWarn
+	applyUnreadUpload := func() {
+		if result.FileInspectionIncomplete != "" {
+			return
 		}
+		reason := fileInspection.unread
+		if reason == "" && decodedUploadReason != nil {
+			if decoded := decodedUploadReason(); decoded != "" {
+				reason = decoded + "; " + scanner.IncompleteFileGovernedSuffix
+			}
+		}
+		if reason == "" {
+			return
+		}
+		result.FileInspectionIncomplete = reason
+		result.FileInspectionBlock = req.Action == config.ActionBlock && !req.AuditMode
+		result.Reason = reason
+		fileAction := req.Action
+		if fileAction == "" || req.AuditMode {
+			fileAction = config.ActionWarn
+		}
+		action = config.StrongestAction(action, fileAction)
 	}
+	applyUnreadUpload()
 
 	// Redaction and extraction are complete, so texts and dlpExtracted are
 	// immutable from here on. For larger bodies, overlap outbound prompt-injection
@@ -1471,6 +1492,7 @@ func scanRequestBody(ctx context.Context, req BodyScanRequest) (_ []byte, final 
 	if ctx.Err() == nil {
 		matches = append(matches, scanProviderOpaqueTextsForDLPWithAudience(ctx, req.Scanner, dlpExtracted.ProviderOpaqueTexts, req.suppressTarget(), req.Suppress, disabledDLP, allowEmbeddedSigV4, onDropped, audienceSurface, collectAudienceAllow)...)
 	}
+	applyUnreadUpload()
 	matches = uniqueBodyDLPMatches(matches)
 	if len(matches) > 0 {
 		result.DLPMatches = matches
@@ -1503,6 +1525,9 @@ func scanRequestBody(ctx context.Context, req BodyScanRequest) (_ []byte, final 
 	if err := ctx.Err(); err != nil {
 		joinParallelInjection()
 		return stopIncompleteBodyScan(result, err.Error())
+	}
+	if fileInspection.limit != "" {
+		return stopIncompleteBodyScan(result, fileInspection.limit)
 	}
 	dlpFinished = true
 	if dnsInspection.Parsed {
@@ -1596,6 +1621,7 @@ func scanRequestBody(ctx context.Context, req BodyScanRequest) (_ []byte, final 
 		}
 		result.InjectionMatches = mergeJoinedInjectionMatches(result.InjectionMatches, inOrderInjection, sortedInjection, fieldInjection)
 	}
+	applyUnreadUpload()
 
 	// Address poisoning detection alongside DLP.
 	// Note: body address findings are currently emitted/counted as body_dlp
@@ -3425,6 +3451,12 @@ func scanRequestHeadersWithAudience(ctx context.Context, headers http.Header, cf
 		headerNames = append(headerNames, name)
 	}
 	sort.Strings(headerNames)
+	var originalFields []string
+	for _, name := range headerNames {
+		originalFields = append(originalFields, name)
+		originalFields = append(originalFields, headersToScan[name]...)
+	}
+	ctx = scanner.WithStructuredCompressionSources(ctx, originalFields)
 
 	var joinedValues []joinedHeaderValue
 	scrubbed := false
@@ -3589,10 +3621,9 @@ func (p *Proxy) evalHeaderDLP(ctx context.Context, e headerDLPParams) (blocked b
 		return false, false, "", nil
 	}
 	action, headerHardBlock := headerDLPDecision(headerResult, e.cfg)
-	patternNames := dlpMatchNames(headerResult.DLPMatches)
 	bundleRules := dlpBundleRules(headerResult.DLPMatches)
 
-	e.logger.LogHeaderDLP(e.actx, headerResult.HeaderName, action, patternNames, bundleRules, headerResult.CredentialAudienceMismatches...)
+	e.logger.LogHeaderDLPMatches(e.actx, headerResult.HeaderName, action, headerResult.DLPMatches, bundleRules, headerResult.CredentialAudienceMismatches...)
 	recordHeaderDLPObservation(p.metrics, action, metricAgent, headerResult.DLPMatches)
 
 	reason = e.reasonPrefix

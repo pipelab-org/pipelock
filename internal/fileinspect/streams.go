@@ -1,0 +1,276 @@
+// Copyright 2026 Josh Waldrep
+// SPDX-License-Identifier: Apache-2.0
+
+package fileinspect
+
+import (
+	"archive/tar"
+	"bytes"
+	"compress/bzip2"
+	"compress/gzip"
+	"compress/zlib"
+	"errors"
+	"fmt"
+	"io"
+	"math"
+	"slices"
+)
+
+var (
+	errWeakSignature  = errors.New("unconfirmed zlib header")
+	errExpansionLimit = errors.New("compressed content exceeds the inspection limit")
+)
+
+func (w *walk) limit(message string) error {
+	w.limited = true
+	return errors.New(message)
+}
+
+func (w *walk) extract(data []byte, kind string, depth int) error {
+	if err := w.ctx.Err(); err != nil {
+		return err
+	}
+	// Give weak zlib headers a bounded confirmation read even at the depth
+	// limit, so a mere header coincidence cannot trigger a refusal.
+	if depth >= w.limits.MaxDepth && kind != kindZlib {
+		return w.limit("nested archive exceeds extraction depth budget")
+	}
+	source := bytes.NewReader(data)
+	input := &contextBytes{walk: w, source: source}
+	switch kind {
+	case kindZIP:
+		return w.archive(data, depth)
+	case kindGzip:
+		return w.gzip(input, depth)
+	case kindZlib:
+		return w.zlib(input, depth)
+	case kindBzip2:
+		return w.stream(bzip2.NewReader(input), depth)
+	case kindTar:
+		return w.tar(input, depth)
+	default:
+		if depth > 0 {
+			return fmt.Errorf("embedded %s format has no upload reader", kind)
+		}
+		return fmt.Errorf("format has no upload reader")
+	}
+}
+
+// The codecs use ReadByte to avoid reading into a following member or tail.
+// Check cancellation even when the standard library is consuming metadata.
+type contextBytes struct {
+	walk   *walk
+	source *bytes.Reader
+}
+
+func (r *contextBytes) Read(p []byte) (int, error) {
+	if err := r.walk.ctx.Err(); err != nil {
+		return 0, err
+	}
+	return r.source.Read(p)
+}
+
+func (r *contextBytes) ReadByte() (byte, error) {
+	if err := r.walk.ctx.Err(); err != nil {
+		return 0, err
+	}
+	return r.source.ReadByte()
+}
+
+func (w *walk) read(r io.Reader) ([]byte, error) {
+	limit := int64(min(w.remaining, math.MaxInt64-1)) + 1
+	data, err := io.ReadAll(io.LimitReader(&contextReader{w.ctx, r}, limit))
+	if len(data) > w.remaining {
+		data = data[:w.remaining]
+		w.limited = true
+		if err == nil {
+			err = errExpansionLimit
+		} else {
+			err = fmt.Errorf("compressed content exceeds the inspection limit: %w", err)
+		}
+	}
+	w.remaining -= len(data)
+	return data, err
+}
+
+func (w *walk) metadata(values ...string) error {
+	for _, value := range values {
+		if len(value) > w.remaining {
+			w.result.Texts = append(w.result.Texts, value[:w.remaining])
+			w.remaining = 0
+			return w.limit("compressed content exceeds the inspection limit")
+		}
+		w.remaining -= len(value)
+		w.result.Texts = append(w.result.Texts, value)
+	}
+	return nil
+}
+
+func (w *walk) addStream(data []byte, depth int) error {
+	if len(data) == 0 {
+		return nil
+	}
+	if w.recurse {
+		if kind := PrefixKind(data); kind != "" {
+			before := len(w.result.Texts)
+			err := w.extract(data, kind, depth+1)
+			weak := errors.Is(err, errWeakSignature)
+			// An unconfirmed zlib view supplements, never replaces, the bytes.
+			if weak || len(w.result.Texts) == before {
+				w.result.Texts = append(w.result.Texts, string(data))
+			}
+			if !weak {
+				return err
+			}
+			return nil
+		}
+	}
+	w.result.Texts = append(w.result.Texts, string(data))
+	return nil
+}
+
+func (w *walk) stream(reader io.Reader, depth int) error {
+	data, err := w.read(reader)
+	nestedErr := w.addStream(data, depth)
+	if err != nil {
+		return fmt.Errorf("reading compressed stream: %w", err)
+	}
+	return nestedErr
+}
+
+func (w *walk) gzip(input *contextBytes, depth int) error {
+	reader, err := gzip.NewReader(input)
+	if err != nil {
+		return fmt.Errorf("reading gzip header: %w", err)
+	}
+	defer func() { _ = reader.Close() }()
+	var firstErr error
+	for {
+		if err := w.useEntry(); err != nil {
+			return err
+		}
+		reader.Multistream(false)
+		if err := w.metadata(reader.Name, reader.Comment, string(reader.Extra)); err != nil {
+			return err
+		}
+		data, readErr := w.read(reader)
+		if err := w.addStream(data, depth); err != nil && firstErr == nil {
+			firstErr = err
+		}
+		if readErr != nil {
+			return fmt.Errorf("reading gzip member: %w", readErr)
+		}
+		if input.source.Len() == 0 {
+			return firstErr
+		}
+		if err := reader.Reset(input); err != nil {
+			return fmt.Errorf("reading subsequent gzip header: %w", err)
+		}
+	}
+}
+
+func (w *walk) zlib(input *contextBytes, depth int) error {
+	reader, err := zlib.NewReader(input)
+	if err != nil {
+		if ctxErr := w.ctx.Err(); ctxErr != nil {
+			return ctxErr
+		}
+		return errWeakSignature
+	}
+	defer func() { _ = reader.Close() }()
+	wasLimited := w.limited
+	data, err := w.read(reader)
+	if err != nil && !errors.Is(err, errExpansionLimit) {
+		w.limited = wasLimited
+		if ctxErr := w.ctx.Err(); ctxErr != nil {
+			return ctxErr
+		}
+		// An unconfirmed header cannot refuse content, but a receiver can
+		// still accept a stream that ends early or fails its checksum. Keep
+		// any recovered bytes as an additional view for the content scanners.
+		if len(data) > 0 {
+			w.result.Texts = append(w.result.Texts, string(data))
+		}
+		return errWeakSignature
+	}
+	if depth >= w.limits.MaxDepth {
+		return w.limit("nested archive exceeds extraction depth budget")
+	}
+	nestedErr := w.addStream(data, depth)
+	if err != nil {
+		return err
+	}
+	if input.source.Len() > 0 {
+		return fmt.Errorf("zlib stream has trailing data")
+	}
+	return nestedErr
+}
+
+func (w *walk) useEntry() error {
+	if w.entries <= 0 {
+		return w.limit("compressed content exceeds the inspection limit")
+	}
+	w.entries--
+	return nil
+}
+
+func (w *walk) tar(input *contextBytes, depth int) error {
+	// Next may consume hidden PAX/GNU records and padding before returning
+	// an entry. Bound the raw read and charge all such bytes to this walk.
+	raw := &io.LimitedReader{R: input}
+	reader := tar.NewReader(raw)
+	var firstErr error
+	for {
+		limit := int64(min(w.remaining, math.MaxInt64-1)) + 1
+		raw.N = limit
+		header, err := reader.Next()
+		used := int(limit - raw.N)
+		w.remaining -= min(w.remaining, used)
+		if raw.N == 0 {
+			return w.limit("tar metadata exceeds the inspection limit")
+		}
+		if errors.Is(err, io.EOF) {
+			if input.source.Len() > 0 {
+				tail, err := w.read(input)
+				if err != nil {
+					return err
+				}
+				for _, b := range tail {
+					if b != 0 {
+						return fmt.Errorf("tar stream has trailing data")
+					}
+				}
+			}
+			return firstErr
+		}
+		if err != nil {
+			return fmt.Errorf("reading tar header: %w", err)
+		}
+		if err := w.useEntry(); err != nil {
+			return err
+		}
+		// Header text occupies raw bytes already charged above.
+		w.result.Texts = append(w.result.Texts, header.Name, header.Linkname)
+		keys := make([]string, 0, len(header.PAXRecords))
+		for key := range header.PAXRecords {
+			keys = append(keys, key)
+		}
+		slices.Sort(keys)
+		for _, key := range keys {
+			w.result.Texts = append(w.result.Texts, header.PAXRecords[key])
+		}
+		// The logical read is separately limited because sparse entries can
+		// expand from fewer physical bytes. Charge the logical bytes once.
+		raw.N = int64(min(w.remaining, math.MaxInt64-1)) + 1
+		// POSIX ustar: an unrecognized typeflag is extracted as a regular
+		// file, and contiguous files carry data. The reader yields no bytes
+		// for header-only types, so every entry's data is read.
+		data, err := w.read(reader)
+		if nestedErr := w.addStream(data, depth); nestedErr != nil && firstErr == nil {
+			firstErr = nestedErr
+		}
+		if err != nil {
+			return fmt.Errorf("reading tar member: %w", err)
+		}
+	}
+}
