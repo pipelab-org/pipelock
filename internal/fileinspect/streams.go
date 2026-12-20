@@ -17,8 +17,9 @@ import (
 )
 
 var (
-	errWeakSignature  = errors.New("unconfirmed zlib header")
-	errExpansionLimit = errors.New("compressed content exceeds the inspection limit")
+	errWeakSignature       = errors.New("unconfirmed zlib header")
+	errExpansionLimit      = errors.New("compressed content exceeds the inspection limit")
+	errMetadataEntryBudget = errors.New("metadata entry budget exceeded")
 )
 
 func (w *walk) limit(message string) error {
@@ -111,7 +112,7 @@ func (w *walk) addStream(data []byte, depth int) error {
 		return nil
 	}
 	if w.recurse {
-		if kind := PrefixKind(data); kind != "" {
+		if kind := Kind(data); kind != "" {
 			before := len(w.result.Texts)
 			err := w.extract(data, kind, depth+1)
 			weak := errors.Is(err, errWeakSignature)
@@ -252,14 +253,14 @@ func (w *walk) tar(input *contextBytes, depth int) error {
 			return err
 		}
 		// Header text occupies raw bytes already charged above.
-		w.result.Texts = append(w.result.Texts, header.Name, header.Linkname)
+		w.result.Texts = append(w.result.Texts, header.Name, header.Linkname, header.Uname, header.Gname)
 		keys := make([]string, 0, len(header.PAXRecords))
 		for key := range header.PAXRecords {
 			keys = append(keys, key)
 		}
 		slices.Sort(keys)
 		for _, key := range keys {
-			w.result.Texts = append(w.result.Texts, header.PAXRecords[key])
+			w.result.Texts = append(w.result.Texts, key, header.PAXRecords[key])
 		}
 		// The logical read is separately limited because sparse entries can
 		// expand from fewer physical bytes. Charge the logical bytes once.

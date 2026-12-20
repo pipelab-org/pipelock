@@ -23,6 +23,9 @@ func (w *walk) preflight(data []byte) error {
 	}
 	arch, err := parseCanonicalZIP(data, w.entries)
 	if err != nil {
+		if errors.Is(err, errMetadataEntryBudget) {
+			w.limited = true
+		}
 		return err
 	}
 	w.parsed = &arch

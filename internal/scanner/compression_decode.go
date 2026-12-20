@@ -24,8 +24,9 @@ const (
 )
 
 type compressionIssue struct {
-	kind    string
-	limited bool
+	kind           string
+	limited        bool
+	uploadZIPLimit bool
 }
 
 func (i compressionIssue) reason() string {
@@ -50,7 +51,7 @@ func compressionIssueFor(result fileinspect.Result) compressionIssue {
 }
 
 func (i *compressionIssue) record(other compressionIssue) {
-	if i.kind == "" || other.limited {
+	if i.kind == "" || other.limited && (!i.limited || !other.uploadZIPLimit) {
 		*i = other
 	}
 }
@@ -61,11 +62,16 @@ type compressionWalk struct {
 	touched         bool
 	ctx             context.Context
 	used            int
+	boundaryScans   int
 	issue           compressionIssue
 	// Only compressed paths and lossless binary transforms need state in the
 	// text graph. Digests keep metadata from pinning materialized or rejected views.
 	parents   map[[32]byte]compressionParent
 	attempted map[[32]byte]struct{}
+}
+
+func (w *compressionWalk) candidatesExhausted() bool {
+	return w != nil && (len(w.attempted) >= maxDecodeCandidates || w.boundaryScans >= maxDecodeCandidates) && w.issue.limited
 }
 
 // zlibConfirmBytes bounds the output of a confirmation read for an
@@ -136,14 +142,17 @@ func (w *compressionWalk) inspect(raw []byte, depth, spent, slots int) fileinspe
 		MaxDepth: responseDecodeMaxDepth - depth,
 	}
 	var result fileinspect.Result
+	uploadZIPLimit := false
 	if upload := httpUploadCompressionFrom(w.ctx); upload != nil {
-		result = upload.read(w.ctx, uploadCompressionRead{digest: key, depth: depth}, raw, limits, max(0, slots))
+		result, uploadZIPLimit = upload.read(w.ctx, uploadCompressionRead{digest: key, depth: depth}, raw, limits, max(0, slots))
 	} else {
 		result = fileinspect.InspectPrefix(w.ctx, raw, limits, max(0, slots), extract.MaxExtractDepth)
 	}
 	w.used += result.ReadBytes
 	if !scanContextDone(w.ctx) && result.Recognized && !result.Complete {
-		w.issue.record(compressionIssueFor(result))
+		issue := compressionIssueFor(result)
+		issue.uploadZIPLimit = uploadZIPLimit
+		w.issue.record(issue)
 	}
 	return result
 }
@@ -214,11 +223,14 @@ func (w *compressionWalk) expandDLP(out []decodedResult, text string, spent, use
 		return out
 	}
 	tryCarrier := func(carrier string) bool {
+		if w.candidatesExhausted() {
+			return false
+		}
 		raw := decodeCompressionCarrier(carrier)
 		if raw == nil {
 			raw = decodeCompressionBase32(carrier)
 		}
-		if raw == nil || !w.atCarrierBoundary(carrier) {
+		if raw == nil || !w.atCarrierBoundary(carrier, fileinspect.PrefixKind(raw)) {
 			return false
 		}
 		admit(raw, strings.HasSuffix(carrier, "="))
@@ -230,7 +242,7 @@ func (w *compressionWalk) expandDLP(out []decodedResult, text string, spent, use
 		return out
 	}
 	visitEncodedRunSpans(text, base64.RawStdEncoding.EncodedLen(4), func(run encodedRunSpan) bool {
-		if scanContextDone(w.ctx) {
+		if scanContextDone(w.ctx) || w.candidatesExhausted() {
 			return false
 		}
 		if run.text != whole {
@@ -360,9 +372,44 @@ type compressionSourceRef struct {
 	text string
 	// runs indexes the source's encoded runs once, so checking each carrier
 	// is not a rescan of the whole source.
-	runsOnce   sync.Once
-	runs       map[string]struct{}
-	runLengths []int
+	runsOnce     sync.Once
+	runs         map[string]struct{}
+	runLengths   []int
+	isolatedOnce sync.Once
+	isolatedRuns map[string]struct{}
+}
+
+// hasIsolatedRun reports whether carrier appears in the source as a complete
+// run bounded by non-base64-data bytes on the left and neither base64 data nor
+// '=' padding on the right. The source is indexed once in O(n).
+func (r *compressionSourceRef) hasIsolatedRun(carrier string) bool {
+	if r == nil || r.text == "" {
+		return false
+	}
+	r.isolatedOnce.Do(func() {
+		r.isolatedRuns = make(map[string]struct{})
+		source := r.text
+		for i := 0; i < len(source); {
+			if !isBase64DataByte(source[i]) {
+				i++
+				continue
+			}
+			start := i
+			for i < len(source) && isBase64DataByte(source[i]) {
+				i++
+			}
+			end := i
+			for end < len(source) && source[end] == '=' {
+				end++
+			}
+			if end == len(source) || !isBase64DataByte(source[end]) {
+				r.isolatedRuns[source[start:end]] = struct{}{}
+			}
+			i = end
+		}
+	})
+	_, ok := r.isolatedRuns[carrier]
+	return ok
 }
 
 // joinedRunPrefix reports whether a shorter complete source run is a prefix of
@@ -412,14 +459,26 @@ func compressionSourceFrom(ctx context.Context) *compressionSourceRef {
 	return source
 }
 
-func (w *compressionWalk) atCarrierBoundary(carrier string) bool {
+func (w *compressionWalk) atCarrierBoundary(carrier, kind string) bool {
 	w.sourceSensitive = true
 	w.touched = true
 	markCleanScanCompressionTouched(w.ctx)
-	if source := compressionSourceFrom(w.ctx); source.sourceText() != "" {
-		return compressionCarrierBoundary(source, carrier)
+	source := compressionSourceFrom(w.ctx)
+	if source.sourceText() == "" {
+		source = w.source
 	}
-	return compressionCarrierBoundary(w.source, carrier)
+	if text := source.sourceText(); text == "" || text == carrier || source.hasIsolatedRun(carrier) {
+		return true
+	}
+	if w.boundaryScans >= maxDecodeCandidates {
+		if kind == "" {
+			kind = "compressed"
+		}
+		w.issue.record(compressionIssue{kind: kind, limited: true})
+		return false
+	}
+	w.boundaryScans++
+	return compressionCarrierBoundary(source, carrier)
 }
 
 // A legacy text segment may split a base64 run at its '/' or '=' characters.

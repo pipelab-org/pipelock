@@ -254,4 +254,42 @@ func TestInspectPrefixZIPWeakZlibAndEmbeddedArchive(t *testing.T) {
 	if r := InspectPrefix(t.Context(), hkText, Limits{1 << 20, 5}, 100, 5); !r.Recognized || !r.Complete || !slices.Contains(r.Texts, "HK "+streamNote) {
 		t.Fatalf("HK UTF-8 member in ZIP = %+v", r)
 	}
+	// Entry-budget exhaustion on a valid ZIP must set Limited=true.
+	if r := InspectPrefix(t.Context(), hkText, Limits{1 << 20, 5}, 0, 5); !r.Recognized || r.Complete || !r.Limited {
+		t.Fatalf("ZIP entry-budget exhaustion must be Limited=true: %+v", r)
+	}
+	// Recursive upload inspection must detect self-extracting archives inside gzip/tar streams.
+	gzipStubRAR := gzipFixture(t, []byte("stubRar!\x1a\x07\x00"), "sfx.bin")
+	if r := Inspect(t.Context(), gzipStubRAR, Limits{1 << 20, 5}); !r.Recognized || r.Complete {
+		t.Errorf("gzip(stub+RAR) accepted as complete: %+v", r)
+	}
+	var tarBuf bytes.Buffer
+	tw := tar.NewWriter(&tarBuf)
+	hdr := tar.Header{
+		Name:       "sfx.bin",
+		Mode:       0o600,
+		Size:       int64(len("stub7z\xbc\xaf\x27\x1c")),
+		Uname:      "owner-key-id",
+		Gname:      "group-key-id",
+		Format:     tar.FormatPAX,
+		PAXRecords: map[string]string{"SCHILY.xattr.secret_key": "pax-val"},
+	}
+	if err := tw.WriteHeader(&hdr); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tw.Write([]byte("stub7z\xbc\xaf\x27\x1c")); err != nil {
+		t.Fatal(err)
+	}
+	if err := tw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	tarRes := Inspect(t.Context(), tarBuf.Bytes(), Limits{1 << 20, 5})
+	if !tarRes.Recognized || tarRes.Complete {
+		t.Errorf("tar(stub+7z) accepted as complete: %+v", tarRes)
+	}
+	for _, want := range []string{"owner-key-id", "group-key-id", "SCHILY.xattr.secret_key", "pax-val"} {
+		if !slices.Contains(tarRes.Texts, want) {
+			t.Errorf("tar metadata missing %q in %v", want, tarRes.Texts)
+		}
+	}
 }

@@ -5,6 +5,7 @@ package scanner
 
 import (
 	"context"
+	"strings"
 	"sync"
 
 	"github.com/luckyPipewrench/pipelock/internal/extract"
@@ -45,26 +46,32 @@ func httpUploadCompressionFrom(ctx context.Context) *uploadCompression {
 	return u
 }
 
-func (u *uploadCompression) read(ctx context.Context, key uploadCompressionRead, raw []byte, limits fileinspect.Limits, entries int) fileinspect.Result {
+func (u *uploadCompression) read(ctx context.Context, key uploadCompressionRead, raw []byte, limits fileinspect.Limits, entries int) (fileinspect.Result, bool) {
 	u.mu.Lock()
 	defer u.mu.Unlock()
 	if read, ok := u.reads[key]; ok {
 		if read.ReadBytes > limits.MaxBytes {
-			return fileinspect.Result{Type: read.Type, Recognized: read.Recognized, Limited: true}
+			limited := fileinspect.Result{Type: read.Type, Recognized: read.Recognized, Limited: true}
+			zipLimit := limited.Recognized && strings.HasSuffix(limited.Type, "ZIP")
+			if zipLimit {
+				u.unread.record(compressionIssueFor(limited))
+			}
+			return limited, zipLimit
 		}
-		return read
+		return read, read.Recognized && !read.Complete && read.Limited && strings.HasSuffix(read.Type, "ZIP")
 	}
 	kind := fileinspect.PrefixKind(raw)
 	if len(u.reads) >= maxDecodeCandidates && kind != "zlib" {
-		return fileinspect.Result{Type: kind, Recognized: true, Limited: true}
+		return fileinspect.Result{Type: kind, Recognized: true, Limited: true}, false
 	}
 	limits.MaxBytes = max(0, min(limits.MaxBytes, u.remaining))
 	read := fileinspect.InspectPrefix(ctx, raw, limits, entries, extract.MaxExtractDepth)
 	u.remaining -= read.ReadBytes
 	if ctx.Err() != nil {
-		return read
+		return read, false
 	}
-	if read.Recognized && !read.Complete && !read.Limited {
+	zipLimit := read.Recognized && !read.Complete && read.Limited && strings.HasSuffix(read.Type, "ZIP")
+	if read.Recognized && !read.Complete && (!read.Limited || zipLimit) {
 		u.unread.record(compressionIssueFor(read))
 	}
 	if len(u.reads) < maxDecodeCandidates {
@@ -73,9 +80,9 @@ func (u *uploadCompression) read(ctx context.Context, key uploadCompressionRead,
 		}
 		u.reads[key] = read
 	}
-	return read
+	return read, zipLimit
 }
 
 func (i compressionIssue) refuses(ctx context.Context) bool {
-	return i.kind != "" && (i.limited || httpUploadCompressionFrom(ctx) == nil)
+	return i.kind != "" && (i.limited && !i.uploadZIPLimit || httpUploadCompressionFrom(ctx) == nil)
 }

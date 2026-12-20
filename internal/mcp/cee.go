@@ -564,9 +564,11 @@ func ceeRecordMCP(opts ceeRecordMCPOptions) string {
 						*opts.denialAudit = mcpCEEFragmentDenialAudit(operatorReason)
 						switch {
 						case inspectionLimit && primary.PatternName == scanner.UninspectableEncodedContentPattern:
-							if primary.InspectionDetail() == "" {
-								*opts.denialAudit = mcpCeeFragmentDecodeLimitDenialAudit()
+							denial := mcpCeeFragmentDecodeLimitDenialAudit()
+							if primary.InspectionDetail() != "" {
+								denial.pattern = operatorReason
 							}
+							*opts.denialAudit = denial
 						case inspectionLimit:
 							*opts.denialAudit = mcpCeeFragmentLimitDenialAudit()
 						}

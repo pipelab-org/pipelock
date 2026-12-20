@@ -1527,6 +1527,7 @@ func scanRequestBody(ctx context.Context, req BodyScanRequest) (_ []byte, final 
 		return stopIncompleteBodyScan(result, err.Error())
 	}
 	if fileInspection.limit != "" {
+		joinParallelInjection()
 		return stopIncompleteBodyScan(result, fileInspection.limit)
 	}
 	dlpFinished = true

@@ -599,9 +599,7 @@ func isQueryEntropyReason(reason string) bool {
 // GuidanceForResultWithPatterns uses exact structured finding names when the
 // caller has them, without interpreting display text as a pattern identifier.
 func GuidanceForResultWithPatterns(label, reason string, patterns []string) (RemediationGuidance, bool) {
-	if guidance, ok := compressionInspectionGuidance(stripNestedURLReasonPrefix(reason)); ok {
-		return guidance, true
-	}
+	stripped := stripNestedURLReasonPrefix(reason)
 	structured := false
 	for _, pattern := range patterns {
 		if strings.TrimSpace(pattern) == "" {
@@ -609,13 +607,16 @@ func GuidanceForResultWithPatterns(label, reason string, patterns []string) (Rem
 		}
 		structured = true
 		if pattern == UninspectableEncodedContentPattern {
-			if _, combined := findingBeforeUnread(stripNestedURLReasonPrefix(reason)); combined {
+			if guidance, ok := compressionInspectionGuidance(stripped); ok {
+				return guidance, true
+			}
+			if _, combined := findingBeforeUnread(stripped); combined {
 				return decodeLimitBeforeUnread().guidance(), true
 			}
 			return decodeInspectionLimitGuidance(), true
 		}
 		if (TextDLPMatch{PatternName: pattern}).IsInspectionLimit() {
-			if _, combined := findingBeforeUnread(stripNestedURLReasonPrefix(reason)); combined {
+			if _, combined := findingBeforeUnread(stripped); combined {
 				return inspectionLimitBeforeUnread().guidance(), true
 			}
 			return jsonInspectionLimitGuidance(), true

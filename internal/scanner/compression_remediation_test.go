@@ -5,6 +5,7 @@ package scanner
 
 import (
 	"encoding/base64"
+	"encoding/binary"
 	"net/url"
 	"strings"
 	"testing"
@@ -45,6 +46,11 @@ func TestCompressionInspectionGuidance(t *testing.T) {
 	if g, ok := GuidanceForResultWithPatterns(ScannerDLP, mcpReason, []string{UninspectableEncodedContentPattern}); !ok || !strings.Contains(g.OperatorKnob, "Unpack the content") || strings.Contains(g.OperatorKnob, "stacked encoding") {
 		t.Fatalf("MCP newline-joined compression guidance = %+v", g)
 	}
+	// A custom DLP pattern name containing a compression clause must keep normal DLP guidance.
+	customName := "Provider Key; " + compressionLimitReason
+	if g, ok := GuidanceForResultWithPatterns(ScannerBodyDLP, "request header contains secret: "+customName, []string{customName}); !ok || strings.Contains(g.OperatorKnob, "expanded size") {
+		t.Fatalf("custom pattern name hijacked into compression guidance: %+v", g)
+	}
 }
 
 func TestCompressionURLRefusalReason(t *testing.T) {
@@ -57,5 +63,38 @@ func TestCompressionURLRefusalReason(t *testing.T) {
 	}
 	if inbound := s.ScanURLCoreFloorWithContext(WithInboundDirection(t.Context()), target); !inbound.Allowed {
 		t.Fatalf("unreadable inbound compression alone refused URL: %+v", inbound)
+	}
+}
+
+func TestCompressionCarrierBoundaryLinearOnManyMagicTokens(t *testing.T) {
+	s := inspectionLimitScanner(t)
+	var b strings.Builder
+	var raw [8]byte
+	raw[0], raw[1], raw[2], raw[3] = 0x28, 0xb5, 0x2f, 0xfd // zstd magic
+	for i := range uint32(15000) {
+		if i > 0 {
+			b.WriteByte(' ')
+		}
+		binary.LittleEndian.PutUint32(raw[4:], i)
+		b.WriteString(base64.StdEncoding.EncodeToString(raw[:]))
+	}
+	payload := b.String()
+
+	res := s.ScanTextForDLP(t.Context(), payload)
+	foundLimit := false
+	for _, m := range res.Matches {
+		if m.PatternName == UninspectableEncodedContentPattern && strings.Contains(m.InspectionDetail(), compressionLimitReason) {
+			foundLimit = true
+			break
+		}
+	}
+	if !foundLimit {
+		t.Fatalf("expected candidate-limit refusal on many distinct zstd-magic tokens, got %+v", res)
+	}
+
+	// Inbound response scan must also stay bounded without quadratic stalls.
+	resp := s.ScanResponse(WithInboundDirection(t.Context()), payload)
+	if resp.ScanError != "" {
+		t.Fatalf("unexpected inbound scan error: %s", resp.ScanError)
 	}
 }

@@ -31,11 +31,11 @@ func inspectUploadTextViews(ctx context.Context, body []byte, req BodyScanReques
 	var inspection uploadTextInspection
 	inspect := func(data []byte) {
 		r := fileinspect.Inspect(ctx, data, fileinspect.Limits{MaxBytes: remaining, MaxDepth: extract.MaxExtractDepth})
+		inspection.texts = append(inspection.texts, r.Texts...)
+		remaining -= r.ReadBytes
 		if !r.Recognized {
 			return
 		}
-		inspection.texts = append(inspection.texts, r.Texts...)
-		remaining -= r.ReadBytes
 		if r.Limited && !strings.HasSuffix(r.Type, "ZIP") {
 			inspection.limit = "compressed content exceeds the inspection limit"
 		} else if !r.Complete && inspection.unread == "" {

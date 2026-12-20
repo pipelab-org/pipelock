@@ -7,6 +7,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/base64"
+	"errors"
 	"io"
 	"net"
 	"net/http"
@@ -14,6 +15,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -259,8 +261,10 @@ func TestUploadInspectionWebSocketLiveRelayPolicy(t *testing.T) {
 			cfg.RequestBodyScanning.ContentEntropyEnabled = false
 			cfg.Enforce = ptrBool(!tc.audit)
 			cfg.AdaptiveEnforcement.Enabled = false
+			var logMu sync.Mutex
 			var logBuf bytes.Buffer
-			logger, err := audit.NewWithStream("json", "stdout", "", true, true, &logBuf)
+			logWriter := &lockedTestWriter{mu: &logMu, buf: &logBuf}
+			logger, err := audit.NewWithStream("json", "stdout", "", true, true, logWriter)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -286,16 +290,40 @@ func TestUploadInspectionWebSocketLiveRelayPolicy(t *testing.T) {
 			got, _, err := wsutil.ReadServerData(conn)
 			if tc.wantDeliver {
 				if err != nil || !bytes.Equal(got, msg) {
-					t.Fatalf("expected delivery under %s, got err=%v body=%q log=%s", tc.name, err, got, logBuf.String())
+					t.Fatalf("expected delivery under %s, got err=%v body=%q log=%s", tc.name, err, got, logWriter.String())
 				}
-				if tc.wantFormat != "" && !strings.Contains(logBuf.String(), tc.wantFormat) {
-					t.Fatalf("delivered unread %s was not logged: %s", tc.wantFormat, logBuf.String())
+				if tc.wantFormat != "" && !strings.Contains(logWriter.String(), tc.wantFormat) {
+					t.Fatalf("delivered unread %s was not logged: %s", tc.wantFormat, logWriter.String())
 				}
 				return
 			}
 			if err == nil {
 				t.Fatalf("expected withhold under %s, but frame was echoed back: %q", tc.name, got)
 			}
+			var closed wsutil.ClosedError
+			if !errors.As(err, &closed) || closed.Code != ws.StatusPolicyViolation {
+				t.Fatalf("expected StatusPolicyViolation close under %s, got err=%v", tc.name, err)
+			}
+			if tc.wantFormat != "" && !strings.Contains(logWriter.String(), tc.wantFormat) {
+				t.Fatalf("withheld unread %s was not logged: %s", tc.wantFormat, logWriter.String())
+			}
 		})
 	}
+}
+
+type lockedTestWriter struct {
+	mu  *sync.Mutex
+	buf *bytes.Buffer
+}
+
+func (w *lockedTestWriter) Write(p []byte) (int, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.buf.Write(p)
+}
+
+func (w *lockedTestWriter) String() string {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.buf.String()
 }

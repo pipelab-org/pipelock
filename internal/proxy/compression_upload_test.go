@@ -101,3 +101,43 @@ func TestCompressedUploadJSONEmbeddedArchive(t *testing.T) {
 		t.Fatalf("status=%d origin hits=%d reason=%s", status, hits, reason)
 	}
 }
+
+// An oversized ZIP embedded in a JSON string follows the ZIP unread-file policy
+// (allowed under warn or enforce:false, withheld under block with enforce:true),
+// matching raw and multipart ZIP uploads.
+func TestCompressedUploadJSONZIPLimitPolicy(t *testing.T) {
+	var buf bytes.Buffer
+	z := zip.NewWriter(&buf)
+	f, err := z.Create("large.txt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = f.Write([]byte(strings.Repeat(" ", 2*1024*1024))); err != nil {
+		t.Fatal(err)
+	}
+	if err = z.Close(); err != nil {
+		t.Fatal(err)
+	}
+	mediaType, data := compressedUploadCarrier(t, "json", buf.Bytes())
+	for _, tc := range []struct {
+		name   string
+		policy uploadPolicy
+		status int
+		reason string
+	}{
+		{"warn", uploadPolicy{config.ActionWarn, false}, http.StatusCreated, ""},
+		{"audit", uploadPolicy{config.ActionBlock, true}, http.StatusCreated, ""},
+		{"block", uploadPolicy{config.ActionBlock, false}, http.StatusForbidden, "compressed content exceeds the inspection limit"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newUploadHarness(t, "forward", tc.policy)
+			status, hits, intact, reason, _ := h.exercise(t, http.Header{"Content-Type": {mediaType}}, data)
+			if status != tc.status || !strings.Contains(reason, tc.reason) {
+				t.Fatalf("status=%d want=%d origin hits=%d reason=%s", status, tc.status, hits, reason)
+			}
+			if status == http.StatusCreated && (hits != 1 || !intact) || status == http.StatusForbidden && hits != 0 {
+				t.Fatalf("status=%d origin hits=%d intact=%v", status, hits, intact)
+			}
+		})
+	}
+}

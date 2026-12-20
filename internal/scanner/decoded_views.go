@@ -260,19 +260,21 @@ func expandResponseDecodeStep(ctx context.Context, text string, options response
 		addCompressed(responseDecodedCarrier{text: text, source: encodedRunSpan{end: len(text)}})
 	}
 	outcome.Malformed = decoder.visitBase64HexCarriers(text, gate, func() bool { return !legacyTruncated }, func(carrier responseDecodedCarrier) bool {
-		if options.compression != nil && fileinspect.PrefixKind([]byte(carrier.text)) != "" {
-			recognized := false
-			if !parent.synthetic {
-				trimmed := strings.TrimSpace(carrier.source.text)
-				if raw := decodeCompressionCarrier(trimmed); raw != nil && string(raw) == carrier.text && options.compression.atCarrierBoundary(trimmed) {
-					recognized = addCompressed(carrier)
+		if options.compression != nil {
+			if kind := fileinspect.PrefixKind([]byte(carrier.text)); kind != "" {
+				recognized := false
+				if !parent.synthetic && !options.compression.candidatesExhausted() {
+					trimmed := strings.TrimSpace(carrier.source.text)
+					if raw := decodeCompressionCarrier(trimmed); raw != nil && string(raw) == carrier.text && options.compression.atCarrierBoundary(trimmed, kind) {
+						recognized = addCompressed(carrier)
+					}
 				}
-			}
-			// Confirmed wrappers are inspected via their decompressed views, and
-			// non-printable bytes never enter text matchers. Printable text that
-			// only matched a weak zlib prefix keeps ordinary text inspection.
-			if recognized || !isPrintableText([]byte(carrier.text)) {
-				return true
+				// Confirmed wrappers are inspected via their decompressed views, and
+				// non-printable bytes never enter text matchers. Printable text that
+				// only matched a weak zlib prefix keeps ordinary text inspection.
+				if recognized || !isPrintableText([]byte(carrier.text)) {
+					return true
+				}
 			}
 		}
 		add(injectionDecodeView{
@@ -286,11 +288,11 @@ func expandResponseDecodeStep(ctx context.Context, text string, options response
 	if options.compression != nil {
 		// Strong four-byte frames can be shorter than the legacy text-run floor.
 		visitEncodedRunSpans(text, base64.RawStdEncoding.EncodedLen(4), func(run encodedRunSpan) bool {
-			if scanContextDone(options.compression.ctx) {
+			if scanContextDone(options.compression.ctx) || options.compression.candidatesExhausted() {
 				return false
 			}
 			if !parent.synthetic && len(run.text) < minSegmentDecodeLen && run.text != text {
-				if raw := decodeCompressionCarrier(run.text); raw != nil && options.compression.atCarrierBoundary(run.text) {
+				if raw := decodeCompressionCarrier(run.text); raw != nil && options.compression.atCarrierBoundary(run.text, fileinspect.PrefixKind(raw)) {
 					addCompressed(responseDecodedCarrier{text: string(raw), source: run})
 				}
 			}
