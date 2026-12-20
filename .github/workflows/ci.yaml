@@ -2489,7 +2489,7 @@ jobs:
           cache: false
 
       - name: Verify Go version
-        run: test "$(go env GOVERSION)" = go1.26.12
+        run: test "$(go env GOVERSION)" = "go1.26.12"
 
       # The same archive and digest as release.yaml's release-build.
       - name: Install and verify GoReleaser
