@@ -632,10 +632,14 @@ Scans request bodies and headers for secret exfiltration and prompt injection be
 **Scope:** Forward HTTP proxy (`HTTPS_PROXY` and `HTTP_PROXY` absolute-URI requests), reverse proxy, outbound WebSocket client text messages, fetch handler headers, and intercepted CONNECT tunnels (when `tls_interception.enabled` is true).
 
 Forwarded end-to-end header values receive the immutable core DLP floor in both
-header modes. Headers stripped or rewritten before forwarding (the default
-`ignore_headers` list, canonical hop-by-hop headers, and headers nominated by
-`Connection`) do not need that per-value floor. `User-Agent`, `Accept`, and
-`Content-Type` are forwarded and are not ignored by default. In `sensitive` mode,
+header modes. Headers stripped or rewritten before forwarding (canonical
+hop-by-hop headers other than `Upgrade`, headers nominated by `Connection` other
+than `Upgrade`, plus `Host`, `Content-Length`, and `Accept-Encoding`) do not
+receive that per-value floor. `Upgrade` remains in the default `ignore_headers`
+list for non-core scans in `all` mode, but because reverse-proxy upgrade
+requests can forward it, `Upgrade` still receives per-value core inspection.
+`User-Agent`, `Accept`, and `Content-Type` are forwarded and are not ignored by
+default. In `sensitive` mode,
 non-sensitive headers receive only per-value core inspection, without header-name,
 name+value, or joined cross-header scanning. Listed sensitive headers retain full
 DLP and joined-value inspection. In `all` mode, non-ignored headers also receive
