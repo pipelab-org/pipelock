@@ -33,8 +33,16 @@ const (
 	// shutdownDrainScanCapacity bounds the scans the test can park. A request
 	// signs about four receipts, so this leaves a wide margin.
 	shutdownDrainScanCapacity = 16 * shutdownDrainInflight
-	// shutdownDrainGrace is the listener drain grace the test runs under.
-	shutdownDrainGrace = 400 * time.Millisecond
+)
+
+var (
+	// shutdownDrainGrace is the listener drain grace the test runs under. It
+	// scales with testwait's CI deadline scale: after the first release, a
+	// handler must sign its receipts, each scan waiting for a tick, before the
+	// stall period that starts at the end of the grace runs out. On a loaded
+	// race runner that took longer than the unscaled 300 ms margin, so the
+	// drain correctly reported a stall the test had not intended.
+	shutdownDrainGrace = testwait.Deadline(400 * time.Millisecond)
 	// shutdownDrainFirstRelease is when the first parked scan runs after
 	// shutdown starts: after the grace period, before a stall could be declared.
 	shutdownDrainFirstRelease = shutdownDrainGrace + shutdownDrainGrace/4
