@@ -81,7 +81,7 @@ func TestInspectStreamFormats(t *testing.T) {
 	}
 	gzipMembers := append(gzipFixture(t, []byte(streamNote), "first"), gzipFixture(t, []byte("second member"), "second")...)
 	pax := tarFixture(t, tar.FormatPAX)
-	splitTarGzip := append(gzipFixture(t, pax[:len(pax)/2], "part1"), gzipFixture(t, pax[len(pax)/2:], "part2")...)
+	splitTarGzip := append(gzipFixture(t, pax[:tarBlockSize/2], "part1"), gzipFixture(t, pax[tarBlockSize/2:], "part2")...)
 	for _, tc := range []struct {
 		name  string
 		data  []byte
