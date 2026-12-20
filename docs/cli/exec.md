@@ -39,6 +39,42 @@ For interception, `exec` reads the system CA bundle and appends the Pipelock CA,
 
 Each distinct CA bundle is written once, as a private file in the user cache under `pipelock/exec-ca`, named by its content. The same bytes are reused. A different bundle gets a new file so a child that's still reading the previous one keeps it. Bundles persist after exit so Unix process replacement, long-running children, and printed environment settings keep working. After every command using an old bundle has exited, the operator can remove that file. Dry-run with a CA also creates the bundle. A symlink in the cache path is refused. On Unix, Pipelock removes group and other write access from cache entries you own, and refuses an entry owned by another account or a cache directory other accounts can write without the sticky bit, because another account could replace the bundle after Pipelock checks it.
 
+## Verify one HTTPS request
+
+A successful `exec --dry-run` means the launch checks passed. It sends no application request. To check one real request, match the receipt reference from the launched client to a signed decision.
+
+Use a disposable test proxy with TLS interception enabled for your test origin, a matching CA and a [signed flight recorder](../guides/flight-recorder.md) with `require_receipts: true`. This setting can stop traffic if recording fails. Leave your regular proxy alone. Start with an empty recorder directory, one writer and no other clients. Before starting it, save the trusted signer public key separately. Start the test proxy with `pipelock run --config pipelock.yaml`.
+
+In a second terminal with a private Bash session, set `TEST_URL` to a harmless HTTPS endpoint you control that returns a known response to a POST. Use the same `pipelock.yaml` as the running test proxy. This starts a fresh curl process for one request. It doesn't install a system CA.
+
+```bash
+pipelock exec --config pipelock.yaml --require-intercept -- \
+  curl -q --fail --show-error --silent --max-time 15 \
+  --dump-header - --header 'Content-Type: application/json' \
+  --data '{"book":"Orchards"}' "${TEST_URL:?Set TEST_URL first}"
+```
+
+Check that curl succeeded and returned the expected reply. Keep the single `X-Pipelock-Receipt` value from the proxy's CONNECT response. Keep headers private. They can contain cookies. If the reference is missing or ambiguous, report **request not verified**. Best-effort recording can produce an allow receipt without returning a reference.
+
+Stop the test proxy cleanly. Check that the fresh recorder directory contains exactly one recorder JSONL file. Set `RECORDING` to that file and `PUBLIC_KEY` to the trusted signer public key file. Keep both files unchanged. The second command uses jq to show the action records only after verification succeeds.
+
+```bash
+pipelock verify-receipt --key "${PUBLIC_KEY:?}" \
+  --whole-recorder --require-seal "${RECORDING:?}" &&
+  jq -c 'select(.type == "action_receipt") | .detail.action_record |
+    {timestamp, action_id, request_id, transport, method, target, verdict, layer}' \
+    "$RECORDING"
+```
+
+1. Find the `connect` admission with the header value as its `action_id`. Check for `CONNECT`, the expected HTTPS origin and an `allow` verdict.
+2. Use its nonempty `request_id` to find the single `intercept` admission for that origin. Check for `POST`, `allow` and a distinct `action_id`. An `outcome` row can repeat an action ID. Check for a later block before reporting success.
+
+If either command fails, either match is missing or ambiguous, or the reply was blocked or unexpected, report **request not verified**. Never pick the nearest timestamp. A connection receipt alone doesn't show that Pipelock saw the POST.
+
+With both matches and the expected reply, you can say **this request was verified**. Pipelock signed the decision to allow the inspected POST. The reply is separate evidence from curl. This check doesn't prove a service saved anything or every byte was scanned.
+
+**Client identity remains unverified.** A [self-declared name](../configuration.md#agent-resolution) is a label. A [request ID](../guides/receipt-transports.md) can come from a caller and multiple requests can share a connection. Don't use this single-request procedure to identify a process on a shared proxy or infer coverage of other traffic.
+
 ## Environment contract
 
 Inherited `*_PROXY` variables are removed case-insensitively, including custom names and a `NO_PROXY=*` bypass. Managed CA overrides, `npm_config_noproxy`, `npm_config_cafile`, and `NODE_USE_ENV_PROXY` are replaced. Other environment settings are retained, including credentials and `NODE_OPTIONS`. A program flag or an application config file can still override routing. CA variables below are set only when a CA is supplied. Proxy variables, `npm_config_noproxy`, and `NODE_USE_ENV_PROXY=1` are always set.
