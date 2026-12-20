@@ -1670,23 +1670,28 @@ jobs:
           # the release may still be public. A withdrawal trades availability
           # (Homebrew and direct downloads stop until an operator checks the
           # assets and republishes) for not leaving unverified bytes public.
+          # Every read and edit below acts on one release, found by tag once and
+          # then addressed by its ID, so a different release later created under
+          # the same tag can be neither published nor withdrawn by this step.
+          release_id="$(gh release view "$GITHUB_REF_NAME" --json databaseId --jq .databaseId)"
+          [[ "$release_id" =~ ^[0-9]+$ ]] || { echo "::error::could not read ${GITHUB_REF_NAME}'s release ID"; exit 1; }
+          release_api="repos/${GITHUB_REPOSITORY}/releases/${release_id}"
+          test "$(gh api "$release_api" --jq .tag_name)" = "$GITHUB_REF_NAME" || {
+            echo "::error::release ${release_id} is not ${GITHUB_REF_NAME}'s release"
+            exit 1
+          }
           assets() {
-            gh release view "$GITHUB_REF_NAME" --json assets \
-              --jq '[.assets[] | [.name, .id, .size, .digest]] | sort'
+            gh api "$release_api" --jq '[.assets[] | [.name, .id, .size, .digest]] | sort'
           }
           # A rerun (for example to finish the floating tag update) can find the
           # release already public; a failed publish edit then leaves it public
           # rather than attempting to withdraw it.
-          was_draft="$(gh release view "$GITHUB_REF_NAME" --json isDraft --jq .isDraft)"
-          # Withdrawals act on this release by its ID, so they cannot reach a
-          # different release later created under the same tag.
-          release_id="$(gh release view "$GITHUB_REF_NAME" --json databaseId --jq .databaseId)"
-          [[ "$release_id" =~ ^[0-9]+$ ]] || { echo "::error::could not read ${GITHUB_REF_NAME}'s release ID"; exit 1; }
+          was_draft="$(gh api "$release_api" --jq .draft)"
           # The withdrawal itself can fail (for example during an API outage);
           # the error then says the release may still be public, and the step
           # still fails.
           withdraw() {
-            if gh api -X PATCH "repos/${GITHUB_REPOSITORY}/releases/${release_id}" -F draft=true > /dev/null; then
+            if gh api -X PATCH "$release_api" -F draft=true > /dev/null; then
               echo "it is back in draft"
             else
               echo "returning it to draft also failed, so it may still be public"
@@ -1702,7 +1707,7 @@ jobs:
           # failure is treated as unknown and the step fails. If this attempt
           # found the release in draft, it tries to return it to draft; a
           # release that was already public is left public.
-          if ! gh release edit "$GITHUB_REF_NAME" --draft=false; then
+          if ! gh api -X PATCH "$release_api" -F draft=false > /dev/null; then
             if [ "$was_draft" = true ]; then
               state="$(withdraw)"
               echo "::error::publishing ${GITHUB_REF_NAME} failed or its result is unknown; ${state}"
@@ -1721,7 +1726,7 @@ jobs:
           done
           if [ -z "$published" ]; then
             state="$(withdraw)"
-            echo "::error::could not read ${GITHUB_REF_NAME}'s assets after publication; ${state}. Compare gh release view ${GITHUB_REF_NAME} --json assets with the bound listing below, then rerun this job to republish"
+            echo "::error::could not read ${GITHUB_REF_NAME}'s assets after publication; ${state}. Compare gh api ${release_api} with the bound listing below, then rerun this job to republish"
             echo "bound listing: $bound"
             exit 1
           fi

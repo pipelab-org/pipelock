@@ -863,7 +863,7 @@ class ReleaseBinding(unittest.TestCase):
         step = next(st for st in publish["steps"] if st.get("name") == "Reverify the release manifest signature and publish")
         run = step["run"]
         bind_at = run.index('scripts/release-bind-draft.sh "$GITHUB_REF_NAME" "$FROZEN"')
-        self.assertLess(bind_at, run.index("gh release edit \"$GITHUB_REF_NAME\" --draft=false"))
+        self.assertLess(bind_at, run.index('gh api -X PATCH "$release_api" -F draft=false'))
         self.assertEqual(step["env"]["FROZEN"], "${{ runner.temp }}/frozen")
         # Review R2-F2: the draft is also bound before the Homebrew update.
         names = [st.get("name") or st.get("uses", "") for st in publish["steps"]]

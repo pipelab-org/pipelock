@@ -1253,6 +1253,56 @@ class TestReleaseArtifacts(unittest.TestCase):
                     )
         self.assertEqual(sites, 3)
 
+    def test_publish_step_acts_only_on_the_bound_release_id(self) -> None:
+        """Review R19-F1/F2: run the real publish fragment against a stub gh."""
+        import tempfile
+        parsed = load_workflow(WORKFLOW)
+        run = next(script for name, script in self._job_runs("release-publish")
+                   if name == "Reverify the release manifest signature and publish")
+        fragment = run[run.index("# Every read and edit below acts on one release"):]
+        stub = r"""#!/bin/bash
+echo "gh $*" >> "$LOG"
+case "$*" in
+  "release view v9.9.9 --json databaseId --jq .databaseId") cat "$STATE/id";;
+  *"--jq .tag_name") echo "$TAG_OF_ID";;
+  *"--jq .draft") echo true;;
+  *"--jq [.assets"*) echo '[["a.zip",1,1,"sha256:00"]]';;
+  *"-X PATCH"*) :;;
+  *) exit 3;;
+esac
+"""
+        def run_fragment(release_id, tag_of_id="v9.9.9"):
+            work = Path(tempfile.mkdtemp())
+            self.addCleanup(lambda: subprocess.run(["rm", "-rf", str(work)], check=False))
+            (work / "bin").mkdir()
+            (work / "scripts").mkdir()
+            (work / "bin" / "gh").write_text(stub)
+            (work / "bin" / "gh").chmod(0o755)
+            (work / "scripts" / "release-bind-draft.sh").write_text("#!/bin/bash\n")
+            (work / "scripts" / "release-bind-draft.sh").chmod(0o755)
+            (work / "state").mkdir()
+            (work / "state" / "id").write_text(release_id + "\n")
+            (work / "step.sh").write_text("set -euo pipefail\nsleep() { :; }\nverify_dir=$PWD/vd; mkdir -p vd\n" + fragment)
+            env = dict(os.environ, PATH=f"{work / 'bin'}:{os.environ['PATH']}", LOG=str(work / "log"),
+                       STATE=str(work / "state"), TAG_OF_ID=tag_of_id, GITHUB_REF_NAME="v9.9.9",
+                       GITHUB_REPOSITORY="o/r", FROZEN="/frozen")
+            result = subprocess.run(["bash", "step.sh"], cwd=work, env=env, capture_output=True, text=True)
+            log = (work / "log").read_text() if (work / "log").exists() else ""
+            return result.returncode, log
+
+        # A malformed ID, or an ID whose release is another tag's, stops the step
+        # before anything is published.
+        for release_id, tag in (("abc", "v9.9.9"), ("", "v9.9.9"), ("101", "v9.9.8")):
+            code, log = run_fragment(release_id, tag)
+            self.assertNotEqual(code, 0, (release_id, tag))
+            self.assertNotIn("draft=false", log, (release_id, tag))
+        # Publication edits release 101 by ID and never by tag.
+        code, log = run_fragment("101")
+        self.assertEqual(code, 0, log)
+        self.assertIn("gh api -X PATCH repos/o/r/releases/101 -F draft=false", log)
+        self.assertNotIn("release edit", log)
+        self.assertEqual(log.count("gh release view"), 1)
+
     def test_promotion_is_separate_protected_and_signature_gated(self) -> None:  # noqa: PLR0915
         parsed = load_workflow(WORKFLOW)
         build = parsed["jobs"]["release-build"]
@@ -1417,7 +1467,7 @@ class TestReleaseArtifacts(unittest.TestCase):
             self.assertIn(digest_name, input_checks)
         self.assertIn("^sha256:[a-f0-9]{64}$", input_checks)
 
-        undraft_cmd = 'gh release edit "$GITHUB_REF_NAME" --draft=false'
+        undraft_cmd = 'gh api -X PATCH "$release_api" -F draft=false > /dev/null'
         verify_cmd = "go run ./cmd/pipelock-release-manifest --verify --manifest"
         promotion_steps = [
             script
@@ -1434,7 +1484,7 @@ class TestReleaseArtifacts(unittest.TestCase):
             (job_name, name)
             for job_name in parsed["jobs"]
             for name, script in self._job_runs(job_name)
-            if any(undraft_cmd in line for line in self._executable_lines(script))
+            if any("draft=false" in line for line in self._executable_lines(script))
         ]
         self.assertEqual(
             undrafting_steps,
@@ -1473,7 +1523,7 @@ class TestReleaseArtifacts(unittest.TestCase):
         self.assertIn("${state}", promotion_lines[undraft_at[0] + 3])
         self.assertEqual(promotion_lines[undraft_at[0] + 7], "exit 1")
         was_draft_at = [i for i, text in enumerate(promotion_lines)
-                        if text == 'was_draft="$(gh release view "$GITHUB_REF_NAME" --json isDraft --jq .isDraft)"']
+                        if text == 'was_draft="$(gh api "$release_api" --jq .draft)"']
         self.assertEqual(len(was_draft_at), 1)
         self.assertLess(was_draft_at[0], undraft_at[0])
         self.assertLess(verify_at[0], undraft_at[0])
@@ -1506,7 +1556,14 @@ class TestReleaseArtifacts(unittest.TestCase):
         # and its API output is discarded so it cannot become part of the
         # captured state in the error annotation (review R9-F1).
         release_id_at = index_of('release_id="$(gh release view "$GITHUB_REF_NAME" --json databaseId --jq .databaseId)"')
-        withdraw_at = index_of('if gh api -X PATCH "repos/${GITHUB_REPOSITORY}/releases/${release_id}" -F draft=true > /dev/null; then')
+        release_api_at = index_of('release_api="repos/${GITHUB_REPOSITORY}/releases/${release_id}"')
+        self.assertLess(release_id_at, release_api_at)
+        # Review R19-F1: reads, publication and withdrawal all address the same
+        # release ID; only the ID itself is looked up by tag.
+        tag_lookups = [text for text in promotion_lines
+                       if "gh release view" in text or "gh release edit" in text]
+        self.assertEqual(tag_lookups, ['release_id="$(gh release view "$GITHUB_REF_NAME" --json databaseId --jq .databaseId)"'])
+        withdraw_at = index_of('if gh api -X PATCH "$release_api" -F draft=true > /dev/null; then')
         self.assertEqual(promotion_lines[withdraw_at - 1], "withdraw() {")
         self.assertIn("may still be public", promotion_lines[withdraw_at + 3])
         self.assertLess(release_id_at, withdraw_at)
