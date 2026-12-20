@@ -1498,7 +1498,9 @@ class TestReleaseArtifacts(unittest.TestCase):
         # An unreadable listing is unknown, and a changed one is a swap: both
         # return the release to draft and fail (review R6-F1), whatever
         # was_draft says. A failed withdrawal is reported, not silent.
-        withdraw_at = index_of('if gh release edit "$GITHUB_REF_NAME" --draft=true; then')
+        # The edit's own output (a URL) goes to stderr so it cannot become part
+        # of the captured state in the error annotation (review R9-F1).
+        withdraw_at = index_of('if gh release edit "$GITHUB_REF_NAME" --draft=true >&2; then')
         self.assertEqual(promotion_lines[withdraw_at - 1], "withdraw() {")
         self.assertIn("may still be public", promotion_lines[withdraw_at + 3])
         withdraw_calls = [i for i, text in enumerate(promotion_lines) if text == 'state="$(withdraw)"']

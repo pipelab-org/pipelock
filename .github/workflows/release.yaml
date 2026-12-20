@@ -1699,7 +1699,7 @@ jobs:
           # the error then says the release may still be public, and the step
           # still fails.
           withdraw() {
-            if gh release edit "$GITHUB_REF_NAME" --draft=true; then
+            if gh release edit "$GITHUB_REF_NAME" --draft=true >&2; then
               echo "it is back in draft"
             else
               echo "returning it to draft also failed, so it may still be public"
