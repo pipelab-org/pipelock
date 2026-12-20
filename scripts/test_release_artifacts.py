@@ -1463,9 +1463,16 @@ class TestReleaseArtifacts(unittest.TestCase):
         # lost response), so its failure branch returns the release to draft and
         # fails the step rather than exiting before any reconciliation.
         self.assertEqual(promotion_lines[undraft_at[0]], f"if ! {undraft_cmd}; then")
-        self.assertEqual(promotion_lines[undraft_at[0] + 1],
+        # Only a transition this attempt made is undone: a rerun that finds the
+        # release already public never withdraws it on a failed edit.
+        self.assertEqual(promotion_lines[undraft_at[0] + 1], 'if [ "$was_draft" = true ]; then')
+        self.assertEqual(promotion_lines[undraft_at[0] + 2],
                          'gh release edit "$GITHUB_REF_NAME" --draft=true || true')
-        self.assertEqual(promotion_lines[undraft_at[0] + 3], "exit 1")
+        self.assertEqual(promotion_lines[undraft_at[0] + 7], "exit 1")
+        was_draft_at = [i for i, text in enumerate(promotion_lines)
+                        if text == 'was_draft="$(gh release view "$GITHUB_REF_NAME" --json isDraft --jq .isDraft)"']
+        self.assertEqual(len(was_draft_at), 1)
+        self.assertLess(was_draft_at[0], undraft_at[0])
         self.assertLess(verify_at[0], undraft_at[0])
         self.assertNotIn("- name: Publish GitHub release", self.workflow)
 
