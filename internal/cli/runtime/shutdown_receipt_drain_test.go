@@ -35,14 +35,19 @@ const (
 	shutdownDrainScanCapacity = 16 * shutdownDrainInflight
 	// shutdownDrainGrace is the listener drain grace the test runs under.
 	shutdownDrainGrace = 400 * time.Millisecond
-	// shutdownDrainFirstRelease is when the first parked scan runs after
-	// shutdown starts: after the grace period, before a stall could be declared.
-	shutdownDrainFirstRelease = shutdownDrainGrace + shutdownDrainGrace/4
 	// shutdownDrainTick spaces the releases that follow, short enough that even
 	// a single inspection slot (GOMAXPROCS=1) finishes its first handler well
 	// inside one stall period.
 	shutdownDrainTick = shutdownDrainGrace / 80
 )
+
+// Give progressing handlers the CI scheduling budget. Keep the first release
+// past the listener grace, with three quarters of a stall period left for
+// the first handler to finish. Deliberate stalls use the unscaled grace.
+func progressingDrainTiming() (grace, firstRelease time.Duration) {
+	grace = testwait.Deadline(shutdownDrainGrace)
+	return grace, grace + grace/4
+}
 
 // parkedOutcomeScans holds every armed receipt content scan while it owns its
 // inspection slot, the way a saturated production scanner leaves scans
@@ -239,11 +244,12 @@ func countOutcomeReceipts(t *testing.T, dir string, open receipt.ReceiptGroupOpe
 // outlasts the listener grace period, the run must wait for the receipts and
 // then close the group, because every scan finishes within a bounded time.
 func TestServer_ShutdownJoinsInFlightOutcomeReceipts(t *testing.T) {
-	h := startShutdownDrainHarness(t, 2, shutdownDrainGrace)
+	grace, firstRelease := progressingDrainTiming()
+	h := startShutdownDrainHarness(t, 2, grace)
 	open, _ := h.server.receiptShardSet.Opening()
 	h.stop()
 	dripStop := make(chan struct{})
-	go h.scans.drip(shutdownDrainFirstRelease, shutdownDrainTick, dripStop)
+	go h.scans.drip(firstRelease, shutdownDrainTick, dripStop)
 	defer close(dripStop)
 
 	select {
@@ -254,8 +260,8 @@ func TestServer_ShutdownJoinsInFlightOutcomeReceipts(t *testing.T) {
 	case <-time.After(testwait.Deadline(30 * time.Second)):
 		t.Fatal("shutdown did not finish")
 	}
-	if elapsed := time.Since(h.started); elapsed <= shutdownDrainGrace {
-		t.Fatalf("shutdown took %s, so the outcome queue never outlasted the %s grace; the test proves nothing", elapsed, shutdownDrainGrace)
+	if elapsed := time.Since(h.started); elapsed <= grace {
+		t.Fatalf("shutdown took %s, so the outcome queue never outlasted the %s grace; the test proves nothing", elapsed, grace)
 	}
 	if got := len(h.scans.parked); got < shutdownDrainInflight {
 		t.Fatalf("only %d outcome scans parked, want at least %d", got, shutdownDrainInflight)
@@ -299,17 +305,19 @@ func TestServer_ShutdownFailsClosedWhenOutcomeReceiptsStall(t *testing.T) {
 func TestServer_RestartAfterOutcomeReceiptShutdown(t *testing.T) {
 	for _, stalled := range []bool{false, true} {
 		t.Run(fmt.Sprintf("stalled=%t", stalled), func(t *testing.T) {
+			grace, firstRelease := progressingDrainTiming()
 			if stalled {
-				t.Cleanup(scanner.SetCloseDrainTimeoutForTest(shutdownDrainGrace))
+				grace = shutdownDrainGrace
+				t.Cleanup(scanner.SetCloseDrainTimeoutForTest(grace))
 			}
-			h := startShutdownDrainHarness(t, 2, shutdownDrainGrace)
+			h := startShutdownDrainHarness(t, 2, grace)
 			first, _ := h.server.receiptShardSet.Opening()
 			trusted := []string{first.SignerKey}
 			h.stop()
 			dripStop := make(chan struct{})
 			defer close(dripStop)
 			if !stalled {
-				go h.scans.drip(shutdownDrainFirstRelease, shutdownDrainTick, dripStop)
+				go h.scans.drip(firstRelease, shutdownDrainTick, dripStop)
 			}
 			err := <-h.run
 			if stalled != errors.Is(err, proxy.ErrShutdownIncomplete) {
