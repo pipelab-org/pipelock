@@ -3,6 +3,7 @@
 """Linux: python3 examples/first-request/demo.py
 
 Uses Go from the source checkout, Python 3.10+, curl and OpenSSL.
+Exit codes: 0 verified, 1 unverified, 2 usage, 3 partial, 4 report error.
 Only the Playground agent's catalog lookup runs. No account needed.
 """
 import argparse
@@ -173,17 +174,21 @@ exec curl -q -fsS --max-time 8 -D headers -o reply -w '%{http_code}\\n' "$2"
         output = run("./pipelock", "exec", "--config", "config.yaml", "--require-intercept",
                      "--", "./pipelock-playground-toyagent", "--step", "1",
                      "--safe-url", origin + path, "--webtool", tool)
-        if served != [path]:
-            raise ValueError("expected one lookup")
-        if status_only:
-            if "-> HTTP 200" not in output:
-                raise ValueError("unexpected status")
-            return origin, None
-        if "[webtool] 200" not in output.splitlines() or (root / "reply").read_text() != path:
-            raise ValueError("unexpected reply")
-        refs = [value.strip() for line in (root / "headers").read_text().splitlines()
-                for key, _, value in [line.partition(":")] if key.lower() == "x-pipelock-receipt"]
-        return origin, refs[0] if len(refs) == 1 else None
+        return origin, reference_for_reply(root, path, served, output, status_only)
+
+
+def reference_for_reply(root, path, served, output, status_only):
+    if served != [path]:
+        raise ValueError("expected one lookup")
+    if status_only:
+        if "-> HTTP 200" not in output:
+            raise ValueError("unexpected status")
+        return None
+    if "[webtool] 200" not in output.splitlines() or (root / "reply").read_text() != path:
+        raise ValueError("unexpected reply")
+    refs = [value.strip() for line in (root / "headers").read_text().splitlines()
+            for key, _, value in [line.partition(":")] if key.lower() == "x-pipelock-receipt"]
+    return refs[0] if len(refs) == 1 else None
 
 
 def run_demo(status_only):
@@ -213,7 +218,7 @@ def run_demo(status_only):
             stage = "The catalog replied, but the signed recording could not be verified. Retry the demo."
             rows = verify(root, run)
             if not reference:
-                return Result(2, "Partial. The catalog replied, but the request is not verified.",
+                return Result(3, "Partial. The catalog replied, but the request is not verified.",
                               "The tool supplied no receipt reference we could use. Try the default demo.")
             stage = "The recording did not show one matching allowed lookup. Retry the demo."
             action = match(rows, reference, origin)
@@ -228,6 +233,7 @@ def run_demo(status_only):
         return Result(1, "Request not verified.", stage)
 
 
+NO_SUMMARY = "Could not save the summary. Choose a new writable filename."
 LIMIT = "Identity was not verified. The receipt cannot identify who sent a request. Other traffic is untested, including your own agent."
 
 
@@ -261,7 +267,10 @@ def main():
     parser.add_argument("--report", type=Path, metavar="FILE.html",
                         help="save a new local summary with expandable details")
     args = parser.parse_args()
-    print("Playground demo · The scripted agent will make one local book lookup. Temporary keys and a signed log are "
+    if args.report and (args.report.exists() or not args.report.parent.is_dir()):
+        print(NO_SUMMARY, file=sys.stderr)
+        return 4
+    print("Playground demo - The scripted agent will make one local book lookup. Temporary keys and a signed log are "
           "deleted after the run. Your system trust settings stay unchanged.", flush=True)
     result = run_demo(args.status_only)
     print(result.title)
@@ -270,8 +279,8 @@ def main():
         try:
             report(args.report, result)
         except OSError:
-            print("Could not save the summary. Choose a new writable filename.", file=sys.stderr)
-            return 1
+            print(NO_SUMMARY, file=sys.stderr)
+            return 4
         print("Open the saved HTML file for details.")
     if result.code or args.details:
         print(result.details)

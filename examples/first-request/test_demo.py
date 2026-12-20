@@ -1,13 +1,15 @@
 # Copyright 2026 Pipelock contributors
 # SPDX-License-Identifier: Apache-2.0
 """Run with python3 -m unittest discover -s examples/first-request."""
+import json
 import os
 from pathlib import Path
+import socket
 import subprocess
 import sys
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import demo
 
@@ -16,8 +18,8 @@ class FirstRequest(unittest.TestCase):
     def entry(self, *args):
         with tempfile.TemporaryDirectory() as tmp:
             result = subprocess.run(
-                [sys.executable, demo.__file__, *args], cwd=tmp, timeout=60,
-                env=dict(os.environ, TMPDIR=tmp), capture_output=True, text=True,
+                [sys.executable, demo.__file__, *args], cwd=tmp, timeout=240,
+                env=dict(os.environ, TMPDIR=tmp, PYTHONIOENCODING="ascii"), capture_output=True, text=True,
             )
             self.assertEqual(list(Path(tmp).iterdir()), [])
             self.assertIn("Other traffic is untested", result.stdout)
@@ -46,9 +48,22 @@ class FirstRequest(unittest.TestCase):
                 demo.report(path, demo.Result(1, "other", "other"))
             self.assertEqual(path.read_text(), page)
 
+    def test_unusable_report_path_fails_before_run(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            existing = Path(tmp) / "kept.html"
+            existing.write_text("keep")
+            for path in (existing, Path(tmp) / "missing" / "new.html"):
+                with self.subTest(path=path):
+                    result = subprocess.run([sys.executable, demo.__file__, "--report", str(path)],
+                                            cwd=tmp, timeout=10, capture_output=True, text=True)
+                    self.assertEqual(result.returncode, 4)
+                    self.assertIn("Choose a new writable filename", result.stderr)
+                    self.assertNotIn("verified", result.stdout)
+            self.assertEqual(existing.read_text(), "keep")
+
     def test_status_only(self):
         result = self.entry("--status-only")
-        self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+        self.assertEqual(result.returncode, 3, result.stdout + result.stderr)
         self.assertIn("Partial", result.stdout)
         self.assertIn("no receipt reference", result.stdout)
         self.assertNotIn("Action ID", result.stdout)
@@ -73,8 +88,92 @@ class FirstRequest(unittest.TestCase):
         get = dict(common, action_id="g", transport="intercept", method="GET", timestamp="now")
         rows = [connect, get, dict(get, decision_phase="outcome")]
         self.assertEqual(demo.match(rows, "c", common["target"]), get)
+        later = [dict(r, request_id="two", action_id=r["action_id"] + "2") for r in rows]
+        self.assertEqual(demo.match(rows + later, "c2", common["target"])["action_id"], "g2")
+        self.assertEqual(demo.match(rows + later, "c", common["target"]), get)
+        no_time = {k: v for k, v in get.items() if k != "timestamp"}
         for bad in ([], rows[:1], rows+[get], rows+[connect],
                     rows+[dict(get, verdict="block", decision_phase="outcome")],
-                    [connect, dict(get, request_id="other")]):
+                    [connect, dict(get, request_id="other")],
+                    [connect, dict(get, target="https://other.example:443")],
+                    [dict(connect, target="https://other.example:443"), get],
+                    [connect, dict(get, method="POST")], [connect, no_time],
+                    [dict(connect, transport="forward"), get],
+                    [dict(connect, method="GET"), get]):
             with self.subTest(bad=bad):
                 self.assertIsNone(demo.match(bad, "c", common["target"]))
+        self.assertIsNone(demo.match(rows, "unknown", common["target"]))
+
+    def test_verify_requires_whole_sealed_recording(self):
+        good = dict(valid=True, scope="whole_recorder", end_proof=dict(proven=True))
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "records").mkdir()
+            (root / "records" / "run.jsonl").write_text("")
+            seen = []
+
+            def fake(result):
+                return lambda *args: seen.append(args) or json.dumps(result)
+
+            self.assertEqual(demo.verify(root, fake(good)), [])
+            self.assertLessEqual({"--whole-recorder", "--require-seal"}, set(map(str, seen[0])))
+            for bad in (dict(good, valid=False), dict(good, scope="chain"),
+                        dict(good, end_proof=dict(proven=False)), dict(good, end_proof=None)):
+                with self.subTest(bad=bad), self.assertRaises((ValueError, TypeError)):
+                    demo.verify(root, fake(bad))
+
+    def test_unsealed_recording(self):
+        verify = demo.verify
+
+        def unsealed(root, *args):
+            recording, = (root / "records").glob("*.jsonl")
+            lines = recording.read_text().splitlines(True)
+            recording.write_text("".join(lines[:-1]))
+            return verify(root, *args)
+
+        with patch.object(demo, "verify", unsealed):
+            result = demo.run_demo(False)
+        self.assertEqual(result.code, 1)
+        self.assertIn("signed recording", result.details)
+        self.assertNotIn("Action ID", result.details)
+
+    def test_proxy_must_own_listener(self):
+        with socket.socket() as other:
+            other.bind((demo.LOOP, 0))
+            other.listen()
+            port = other.getsockname()[1]
+            with subprocess.Popen(["sleep", "30"]) as child, patch.object(demo.time, "sleep"):
+                try:
+                    with self.assertRaises(RuntimeError):
+                        demo.wait_for_proxy(child, port)
+                finally:
+                    child.kill()
+
+    def test_reply_binding(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            args = (root, "/book", ["/book"], "[webtool] 200", False)
+            (root / "reply").write_text("/book")
+            header = "X-Pipelock-Receipt: one\n"
+            (root / "headers").write_text(header)
+            self.assertEqual(demo.reference_for_reply(*args), "one")
+            (root / "headers").write_text(header * 2)
+            self.assertIsNone(demo.reference_for_reply(*args))
+            for served in ([], ["/other"], ["/book", "/book"]):
+                with self.assertRaises(ValueError):
+                    demo.reference_for_reply(root, "/book", served, "[webtool] 200", False)
+            (root / "reply").write_text("unexpected")
+            with self.assertRaises(ValueError):
+                demo.reference_for_reply(*args)
+
+    def test_failed_shutdown(self):
+        proxy = Mock()
+        proxy.wait.return_value = 1
+        with self.assertRaises(RuntimeError):
+            demo.stop(proxy)
+
+    def test_invalid_option(self):
+        result = subprocess.run([sys.executable, demo.__file__, "--bogus"],
+                                capture_output=True, text=True, timeout=10)
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("usage:", result.stderr)
