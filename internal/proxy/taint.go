@@ -1028,13 +1028,12 @@ func taskActionBodyLimit(cfg *config.Config) int {
 // releaseTaintDecision is the taint evidence for a request a pre-send recheck
 // let through. Exposure and task always come from the live decision. The
 // decision itself comes from the live result when that result allows the
-// send, for example an exact grant that matched after late exposure, unless
-// a one-time approval of this exact action is what authorizes the release.
+// send, for example an exact grant that matched after late exposure.
 func releaseTaintDecision(admitted, after taintDecision) taintDecision {
 	released := admitted
 	released.Risk = after.Risk
 	released.Task = after.Task
-	if after.Result.Decision == session.PolicyAllow && admitted.Result.Reason != session.TaskApprovalGranted {
+	if after.Result.Decision == session.PolicyAllow {
 		released.Result = after.Result
 		released.Authority = after.Authority
 		released.ActionClass = after.ActionClass

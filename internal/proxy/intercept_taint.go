@@ -207,12 +207,10 @@ func refuseInterceptTaint(ic *InterceptContext, w http.ResponseWriter, reason st
 }
 
 func interceptTaskAdmissionCurrent(ic *InterceptContext) bool {
-	switch ic.taint.Result.Reason {
-	case session.TaskPermissionGranted, session.TaskApprovalGranted:
+	if ic.taint.Result.Reason == session.TaskPermissionGranted {
 		return forwardTaskAdmissionCurrent(ic.taintRecorder, ic.taintTask, ic.taint)
-	default:
-		return true
 	}
+	return true
 }
 
 // recheckInterceptTaint refuses stricter decisions after signing and durable

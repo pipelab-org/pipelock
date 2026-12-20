@@ -27,16 +27,16 @@ See also: [OWASP AIVSS coverage mapping](https://pipelab.org/learn/owasp-aivss-c
 
 **Pipelock coverage:**
 
-- **Response scanning:** fetched web content is scanned for prompt injection patterns before reaching the agent. Actions: `block` (reject entirely), `strip` (redact matched text), `warn` (log and pass through), `ask` (human approval).
+- **Response scanning:** fetched web content is scanned for prompt injection patterns before reaching the agent. Actions: `block` (reject entirely), `strip` (redact matched text), or `warn` (log and pass through); legacy `ask` is deprecated and fails closed as `block`.
 - **MCP response scanning:** `pipelock mcp proxy` wraps MCP servers and scans JSON-RPC tool results through the same injection detector. Text is concatenated across content blocks, catching injection split across multiple blocks.
-- **MCP input scanning:** client requests are scanned for injection patterns in tool arguments before reaching the MCP server. Catches injection payloads being sent *to* tools, not just returned *from* them. Actions: `block` or `warn` (no `ask`, since input scanning runs on the request path with no terminal interaction).
+- **MCP input scanning:** client requests are scanned for injection patterns in tool arguments before reaching the MCP server. Catches injection payloads being sent *to* tools, not just returned *from* them. Actions: `block` or `warn`.
 - **Pattern matching:** detects "ignore previous instructions," system/role overrides, jailbreak templates (DAN, developer mode), and multi-language variants.
 
 **Configuration:**
 ```yaml
 response_scanning:
   enabled: true
-  action: block  # block, strip, warn, or ask
+  action: block  # block, strip, or warn (legacy ask is deprecated and blocks)
   # 32 patterns ship by default (prompt injection, system override,
   # role override, jailbreak, credential solicitation, etc). Example:
   patterns:

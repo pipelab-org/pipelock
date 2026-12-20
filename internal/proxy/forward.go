@@ -2807,12 +2807,10 @@ func (p *Proxy) handleForwardHTTP(w http.ResponseWriter, r *http.Request) {
 
 	const staleTaskDetail = "the task changed or its permission expired before release"
 	taskAdmissionCurrent := func() bool {
-		switch forwardTaint.Result.Reason {
-		case session.TaskPermissionGranted, session.TaskApprovalGranted:
+		if forwardTaint.Result.Reason == session.TaskPermissionGranted {
 			return forwardTaskAdmissionCurrent(forwardRec, forwardTask, forwardTaint)
-		default:
-			return true
 		}
+		return true
 	}
 	if !taskAdmissionCurrent() {
 		writeTaskDenial(session.TaskApprovalStale, staleTaskDetail)

@@ -102,7 +102,8 @@ func TestCatalog_ExcludesRetiredInteractiveHITL(t *testing.T) {
 				}
 			case frameworkMITREATLAS + "/ATLAS14":
 				sawATLAS14 = true
-				if c.Status != StatusPartial || len(c.Features) != 3 || c.Features[2] != featureKillSwitch {
+				if c.Status != StatusPartial || len(c.Features) != 3 ||
+					c.Features[0] != featureFlightRecorder || c.Features[1] != featureAttestation || c.Features[2] != featureKillSwitch {
 					t.Errorf("mitre_atlas/ATLAS14 = (%q, %v)", c.Status, c.Features)
 				}
 			}
