@@ -11,7 +11,7 @@ scripts/git-version.sh version, and never a release candidate.
 
   write  DIST OUT          check dist/ against the expected inventory, write the manifest
   verify DIR GOOS GOARCH   check one platform's files against the manifest, print their paths
-  bind   DIST FROZEN       require every release archive in DIST to carry the frozen bytes
+  bind   DIST FROZEN       require each pipelock and pipelock-verifier archive in DIST to carry the frozen bytes
   bind-image FROZEN GOARCH  require the image filesystem tar on stdin to hold the frozen linux pipelock
   fetch  DEST              download the newest accepted pipelab-org/pipelock main nightly into a new directory
 
@@ -435,7 +435,7 @@ def main(argv=None):
     b.add_argument("dist")
     b.add_argument("frozen")
     b.add_argument("--checksums-sha256", help="require checksums.txt to have this digest (the signed manifest's)")
-    b.add_argument("--exact-inventory", action="store_true", help="refuse any archive that is not a frozen target")
+    b.add_argument("--exact-inventory", action="store_true", help="also refuse any other .tar.gz, .tgz or .zip file in DIST, whatever its name or version")
     i = sub.add_parser("bind-image")
     i.add_argument("frozen")
     i.add_argument("goarch", choices=("amd64", "arm64"))
