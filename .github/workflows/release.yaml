@@ -239,6 +239,10 @@ jobs:
   # exactly (scripts/frozen_artifact.py bind) before anything is promoted.
   release-freeze:
     needs: [release-preflight]
+    # The workflow default is no permissions, and a called workflow cannot
+    # raise its caller's ceiling; the shared build needs to read the tagged tree.
+    permissions:
+      contents: read
     uses: ./.github/workflows/frozen-build.yaml
     with:
       version: ${{ needs.release-preflight.outputs.version }}
@@ -1463,7 +1467,7 @@ jobs:
   # and needs no environment approval: it runs only after the approved
   # release-promote job succeeded.
   release-publish:
-    needs: [release-promote, release-attest-chart, release-publish-chart]
+    needs: [release-promote, release-attest-chart, release-publish-chart, release-freeze]
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
@@ -1550,10 +1554,18 @@ jobs:
       # allows. It does not make the pair atomic, which GitHub does not offer, so
       # the digests that were verified are recorded in the job log as the record
       # of what the decision was made against.
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.release-freeze.outputs.artifact_id }}
+          merge-multiple: true
+          digest-mismatch: error
+          path: ${{ runner.temp }}/frozen
+
       - name: Reverify the release manifest signature and publish
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           RELEASE_KEYRING_HEX: ${{ secrets.RELEASE_KEYRING_HEX }}
+          FROZEN: ${{ runner.temp }}/frozen
         run: |
           set -euo pipefail
           verify_dir="$RUNNER_TEMP/release-manifest-verify"
@@ -1578,6 +1590,16 @@ jobs:
           }
           echo "verified asset digests:"
           sha256sum "$verify_dir/release.json" "$verify_dir/release.json.sig"
+          # Draft assets stay mutable until publication. Re-read every archive and
+          # checksums.txt actually attached to the draft and require each to carry
+          # the frozen, smoke-tested executable, in this same step as publication.
+          assets_dir="$RUNNER_TEMP/release-assets-verify"
+          rm -rf "$assets_dir"
+          mkdir -p "$assets_dir"
+          gh release download "$GITHUB_REF_NAME" \
+            --pattern '*.tar.gz' --pattern '*.zip' --pattern checksums.txt \
+            --dir "$assets_dir" --clobber
+          python3 scripts/frozen_artifact.py bind "$assets_dir" "$FROZEN"
           gh release edit "$GITHUB_REF_NAME" --draft=false
 
       # Move the floating major tag for this tag's major line, and only when

@@ -106,6 +106,34 @@ jobs:
           FROZEN: ${{ runner.temp }}/frozen
         run: python3 scripts/frozen_artifact.py bind dist "$FROZEN"
 
+      # Negative control, on a copy: same archive name and a refreshed checksum,
+      # but a packaged executable that is not the frozen one. The binding must
+      # refuse it for exactly that reason; the real output above is untouched.
+      - name: Refuse a repackaged executable that differs
+        env:
+          FROZEN: ${{ runner.temp }}/frozen
+          VERSION: ${{ needs.frozen.outputs.version }}
+        run: |
+          set -euo pipefail
+          tampered="$RUNNER_TEMP/tampered"
+          rm -rf "$tampered"
+          cp -r dist "$tampered"
+          archive="pipelock_${VERSION}_linux_amd64.tar.gz"
+          work="$RUNNER_TEMP/repack"
+          rm -rf "$work"
+          mkdir -p "$work"
+          tar -xzf "$tampered/$archive" -C "$work"
+          printf 'x' >> "$work/pipelock"
+          # Plain member names, as GoReleaser writes them (no "./" prefix).
+          ( cd "$work" && tar -czf "$tampered/$archive" -- * )
+          ( cd "$tampered" && sha256sum *.tar.gz *.zip > checksums.txt )
+          if out="$(python3 scripts/frozen_artifact.py bind "$tampered" "$FROZEN" 2>&1)"; then
+            echo "::error::binding accepted a repackaged executable that differs"
+            exit 1
+          fi
+          printf '%s\n' "$out"
+          grep -q "${archive}: packaged pipelock is .*, not the frozen" <<< "$out"
+
   timing:
     needs: [frozen, package]
     if: ${{ always() }}
@@ -125,24 +153,36 @@ jobs:
           gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/attempts/$GITHUB_RUN_ATTEMPT/jobs?per_page=50" > jobs.json
           gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" > run.json
           python3 - <<'PY' | tee -a "$GITHUB_STEP_SUMMARY"
-          import json
+          import json, os
           from datetime import datetime
           t = lambda s: datetime.fromisoformat(s.replace("Z", "+00:00"))
           run = json.load(open("run.json"))
-          jobs = {j["name"]: j for j in json.load(open("jobs.json"))["jobs"] if j.get("completed_at")}
+          jobs = [j for j in json.load(open("jobs.json"))["jobs"] if j.get("completed_at")]
           start = t(run["run_started_at"])
-          freeze = next(j for n, j in jobs.items() if n.endswith("freeze"))
-          package = jobs["package"]
-          smoke = [j for n, j in jobs.items() if "artifact-smoke" in n]
+          def find(test):
+              found = [j for j in jobs if test(j["name"])]
+              return found
+          freeze = find(lambda n: n.endswith("freeze"))
+          smoke = find(lambda n: "artifact-smoke" in n)
+          package = find(lambda n: n == "package")
           print("## Release rehearsal clock")
           print()
-          print("| Stage | Seconds from run start |")
-          print("| --- | --- |")
-          print(f"| frozen artifact ready | {(t(freeze['completed_at']) - start).total_seconds():.0f} |")
-          print(f"| last smoke run accepted | {max((t(j['completed_at']) - start).total_seconds() for j in smoke):.0f} |")
-          print(f"| packaged and bound | {(t(package['completed_at']) - start).total_seconds():.0f} |")
-          print()
-          frozen_to_bound = (t(package["completed_at"]) - t(freeze["completed_at"])).total_seconds()
-          print(f"Frozen artifact to bound release, queue and startup included: {frozen_to_bound:.0f} s")
+          ok = (os.environ["FROZEN_RESULT"] == "success" and os.environ["PACKAGE_RESULT"] == "success"
+                and len(freeze) == 1 and len(smoke) == 6 and len(package) == 1
+                and all(j["conclusion"] == "success" for j in freeze + smoke + package))
+          if not ok:
+              # A failed stage, or a rerun that reused jobs from an earlier attempt, has no
+              # complete clock in this attempt; never report it as accepted.
+              print(f"No complete clock: frozen {os.environ['FROZEN_RESULT']}, package {os.environ['PACKAGE_RESULT']}, "
+                    f"{len(freeze)} freeze, {len(smoke)} smoke and {len(package)} package jobs completed in this attempt.")
+          else:
+              print("| Stage | Seconds from run start |")
+              print("| --- | --- |")
+              print(f"| frozen artifact ready | {(t(freeze[0]['completed_at']) - start).total_seconds():.0f} |")
+              print(f"| last smoke run accepted | {max((t(j['completed_at']) - start).total_seconds() for j in smoke):.0f} |")
+              print(f"| packaged and bound | {(t(package[0]['completed_at']) - start).total_seconds():.0f} |")
+              print()
+              frozen_to_bound = (t(package[0]["completed_at"]) - t(freeze[0]["completed_at"])).total_seconds()
+              print(f"Frozen artifact to bound release, queue and startup included: {frozen_to_bound:.0f} s")
           PY
           test "$FROZEN_RESULT" = success && test "$PACKAGE_RESULT" = success

@@ -106,7 +106,7 @@ jobs:
           RELEASE_KEYRING_HEX: ${{ secrets.RELEASE_KEYRING_HEX }}
         run: |
           set -euo pipefail
-          [[ "$PIPELOCK_SNAPSHOT_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$ ]] || {
+          [[ "$PIPELOCK_SNAPSHOT_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]] || {
             echo "::error::invalid frozen version: $PIPELOCK_SNAPSHOT_VERSION"
             exit 1
           }

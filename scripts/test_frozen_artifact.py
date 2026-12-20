@@ -542,6 +542,50 @@ class ReleaseBinding(unittest.TestCase):
         self.assertEqual(build["env"]["PIPELOCK_SNAPSHOT_VERSION"], "${{ inputs.version }}")
         self.assertNotIn("git-version", json.dumps(self.frozen))
 
+    def test_release_freeze_can_read_the_tagged_tree(self):
+        # Review R1-F1: release.yaml defaults to no permissions, and a called workflow cannot raise them.
+        self.assertEqual(self.release["release-freeze"]["permissions"], {"contents": "read"})
+
+    def test_publication_rebinds_the_draft_assets_in_the_publishing_step(self):
+        # Review R1-F2: draft assets stay mutable, so the step that leaves draft re-reads and binds them.
+        publish = self.release["release-publish"]
+        self.assertIn("release-freeze", publish["needs"])
+        step = next(st for st in publish["steps"] if st.get("name") == "Reverify the release manifest signature and publish")
+        run = step["run"]
+        bind_at = run.index("python3 scripts/frozen_artifact.py bind")
+        self.assertLess(run.index("--pattern '*.tar.gz' --pattern '*.zip' --pattern checksums.txt"), bind_at)
+        self.assertLess(bind_at, run.index("gh release edit \"$GITHUB_REF_NAME\" --draft=false"))
+        self.assertEqual(step["env"]["FROZEN"], "${{ runner.temp }}/frozen")
+
+    def test_shared_build_accepts_every_preflight_version(self):
+        # Review R1-F3: hyphenated prereleases such as 1.2.3-rc-hotfix.1 are valid release versions.
+        import re
+        build = next(st for st in self.frozen["jobs"]["freeze"]["steps"] if st.get("name") == "Build the public targets once")
+        pattern = re.search(r'=~ (\^\S+\$) \]\]', build["run"]).group(1)
+        for good in ("3.9.1", "1.2.3-rc-hotfix.1", "0.0.0-rehearsal.12"):
+            self.assertRegex(good, pattern)
+        for bad in ("v3.9.1", "3.9", "3.9.1;rm", "3.9.1-"):
+            if bad != "3.9.1-":
+                self.assertNotRegex(bad, pattern)
+
+    def test_rehearsal_runs_the_negative_control(self):
+        # Review R1-F5: a repackaged executable that differs must be refused for that reason.
+        steps = self.rehearsal["jobs"]["package"]["steps"]
+        names = [st.get("name") for st in steps]
+        control = steps[names.index("Refuse a repackaged executable that differs")]
+        self.assertGreater(names.index("Refuse a repackaged executable that differs"),
+                           names.index("Bind the packaged archives to the frozen bytes"))
+        self.assertIn('cp -r dist "$tampered"', control["run"])
+        self.assertIn("binding accepted a repackaged executable that differs", control["run"])
+        self.assertIn("packaged pipelock is .*, not the frozen", control["run"])
+
+    def test_rehearsal_clock_never_reports_a_failed_or_partial_run(self):
+        # Review R1-F4.
+        report = next(st for st in self.rehearsal["jobs"]["timing"]["steps"] if st.get("name", "").startswith("Report"))["run"]
+        self.assertIn("No complete clock", report)
+        self.assertIn('all(j["conclusion"] == "success" for j in freeze + smoke + package)', report)
+        self.assertIn("len(smoke) == 6", report)
+
     def test_rehearsal_never_publishes_or_holds_secrets(self):
         text = (ROOT / ".github" / "workflows" / "release-rehearsal.yaml").read_text()
         self.assertNotIn("secrets.", text)

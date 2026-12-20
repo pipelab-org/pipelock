@@ -1248,7 +1248,9 @@ class TestReleaseArtifacts(unittest.TestCase):
         publish_runs = self._job_runs("release-publish")
         # Consumer-facing publishes wait for promotion, attestation, and the
         # digest-verified chart publication; any failure leaves a draft.
-        self.assertEqual(publish["needs"], ["release-promote", "release-attest-chart", "release-publish-chart"])
+        # release-freeze supplies the frozen manifest the publishing step re-binds
+        # the draft assets to before leaving draft.
+        self.assertEqual(publish["needs"], ["release-promote", "release-attest-chart", "release-publish-chart", "release-freeze"])
         self.assertNotIn("if", publish, "publish must require both successful dependencies")
         self.assertEqual(publish["permissions"], {"contents": "write"})
         self.assertNotIn("environment", publish)
