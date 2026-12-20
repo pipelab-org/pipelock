@@ -206,17 +206,48 @@ class FirstRequest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 demo.reference_for_reply(*args)
 
+    def test_signal_during_command_start(self):
+        # Stand in for the build and interrupt before Popen returns to its caller.
+        with subprocess.Popen(["sleep", "30"]) as child:
+            def start(*args, **kwargs):
+                demo.request_stop(signal.SIGTERM, None)
+                return child
+
+            try:
+                with patch.object(demo, "_pending", None), patch.object(
+                    subprocess, "Popen", start
+                ), self.assertRaises(SystemExit) as exit_status:
+                    demo.run_demo(False)
+                self.assertEqual(exit_status.exception.code, 143)
+                self.assertIsNotNone(child.returncode)
+            finally:
+                child.kill()
+
+    def test_signal_during_report(self):
+        result = demo.Result(0, "ok", "details")
+        with tempfile.TemporaryDirectory() as tmp, patch.object(demo, "_pending", None), patch.object(
+            demo, "run_demo", return_value=result
+        ), patch.object(demo, "report", side_effect=lambda *_: demo.request_stop(signal.SIGHUP, None)), patch.object(
+            sys, "argv", ["demo.py", "--report", str(Path(tmp) / "result.html")]
+        ), contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(demo.main(), 129)
+
     def test_interrupted_startup(self):
         # Signal only the demo process, just as the proxy is being acquired.
         script = """
 import os, runpy, signal, sys
-from unittest.mock import Mock, patch
+from unittest.mock import MagicMock, Mock, patch
 proxy = Mock()
 proxy.wait.return_value = 0
-def start(*args, **kwargs):
+def start(args, **kwargs):
+    if args[:2] != ["./pipelock", "run"]:
+        child = MagicMock(returncode=0)
+        child.__enter__.return_value = child
+        child.communicate.return_value = ("", "")
+        return child
     os.kill(os.getpid(), int(os.environ["DEMO_SIGNAL"]))
     return proxy
-with patch("subprocess.run"), patch("subprocess.Popen", start), patch("ssl.SSLContext.load_cert_chain"):
+with patch("subprocess.Popen", start), patch("ssl.SSLContext.load_cert_chain"):
     try:
         runpy.run_path(sys.argv.pop(1), run_name="__main__")
     finally:
@@ -260,7 +291,7 @@ with patch("subprocess.run"), patch("subprocess.Popen", start), patch("ssl.SSLCo
         self.assertIn("temporary directory", result.details)
 
     def test_missing_default_reference(self):
-        with patch.object(demo.subprocess, "run"), patch.object(
+        with patch.object(demo, "command"), patch.object(
             demo, "lookup", return_value=("https://catalog.vendor.example", None)
         ), patch.object(demo, "verify", return_value=[]):
             result = demo.run_demo(False)

@@ -54,6 +54,22 @@ def interruptible(operation, *args, **kwargs):
         _interruptible = False
 
 
+def command(args, *, timeout, **kwargs):
+    # Acquire with signals deferred. The context waits for the child even on exit.
+    if _pending is not None:
+        raise SystemExit(128 + _pending)
+    with subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                          stderr=subprocess.PIPE, **kwargs) as child:
+        try:
+            output, _ = interruptible(child.communicate, timeout=timeout)
+        finally:
+            if child.poll() is None:
+                child.kill()
+        if child.returncode:
+            raise subprocess.CalledProcessError(child.returncode, args)
+        return output
+
+
 @dataclass(frozen=True)
 class Result:
     code: int
@@ -227,12 +243,11 @@ def run_demo(status_only):
             print("Building the demo. The first build may take a few minutes.", flush=True)
             build = ["go", "build", "-mod=readonly", "-p=2", "-o", tmp + "/", "./cmd/pipelock",
                      "./cmd/pipelock-playground-toyagent", "./cmd/pipelock-playground-webtool"]
-            interruptible(subprocess.run, build, cwd=REPO, check=True, timeout=180, capture_output=True)
+            command(build, cwd=REPO, timeout=180)
             env = dict(HOME=tmp, PIPELOCK_HOME=tmp, XDG_CACHE_HOME=str(root / "cache"), PATH="/usr/bin:/bin")
 
             def run(*args):
-                return interruptible(subprocess.run, args, cwd=root, env=env, check=True, timeout=20,
-                                     stdin=subprocess.DEVNULL, capture_output=True, text=True).stdout
+                return command(args, cwd=root, env=env, timeout=20, text=True)
 
             stage = "Local setup failed. Check OpenSSL and temporary directory access."
             run("./pipelock", "tls", "init", "--out", tmp)
@@ -339,7 +354,7 @@ def main():
                 print(result.details)
     elif not args.report:
         print("Use --details to see evidence for a new run.")
-    return result.code
+    return 128 + _pending if _pending is not None else result.code
 
 
 if __name__ == "__main__":
