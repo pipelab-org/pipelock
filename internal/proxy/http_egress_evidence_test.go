@@ -2401,6 +2401,8 @@ func TestHTTPProxyEgressInterceptedConnectDoesNotClaimTunnelRelease(t *testing.T
 		c.DLP.Patterns = append(c.DLP.Patterns, config.DLPPattern{Name: "WarnHost", Regex: `vendor`, Severity: config.SeverityLow, Action: config.ActionWarn})
 	})
 	e.status.Store(http.StatusOK)
+	const wantBody = "intercepted response"
+	e.sourcePayload.Store(&struct{ contentType, body string }{"text/plain", wantBody})
 	e.p.certCachePtr.Store(e.cache)
 	e.p.tlsTransport = e.rt.(*http.Transport)
 	run, dir := attachHTTPTestRun(t, e.p, e.cfg, e.sc, 10, false)
@@ -2455,7 +2457,7 @@ func TestHTTPProxyEgressInterceptedConnectDoesNotClaimTunnelRelease(t *testing.T
 	if err != nil {
 		t.Fatalf("read inner headers: %v", err)
 	}
-	_, readErr := io.Copy(io.Discard, inner.Body)
+	body, readErr := io.ReadAll(inner.Body)
 	_ = inner.Body.Close()
 	_ = tunnel.Close()
 	if readErr != nil {
@@ -2463,6 +2465,9 @@ func TestHTTPProxyEgressInterceptedConnectDoesNotClaimTunnelRelease(t *testing.T
 	}
 	if inner.StatusCode != http.StatusOK {
 		t.Fatalf("inner GET status %d", inner.StatusCode)
+	}
+	if string(body) != wantBody {
+		t.Fatalf("inner GET body = %q, want %q", body, wantBody)
 	}
 	retire, stop := context.WithTimeout(t.Context(), testwait.Deadline(5*time.Second))
 	defer stop()
