@@ -5,6 +5,7 @@
 Uses Go from the source checkout, Python 3.10+, curl and OpenSSL.
 Exit codes: 0 verified, 1 unverified, 2 usage, 3 partial, 4 report error.
 Only the Playground agent's catalog lookup runs. No account needed.
+For your own client, see docs/cli/exec.md in the checkout.
 """
 import argparse
 from contextlib import ExitStack, suppress
@@ -192,10 +193,12 @@ def reference_for_reply(root, path, served, output, status_only):
 
 
 def run_demo(status_only):
-    stage = "Build failed. Run from a Linux checkout with Go and the project dependencies."
+    stage = "Could not create the temporary directory. Check free space and write access."
     try:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
+            stage = "Build failed. Check Go, the project dependencies and your temporary directory."
+            print("Building the demo. The first build may take a few minutes.", flush=True)
             subprocess.run(["go", "build", "-mod=readonly", "-p=2", "-o", tmp + "/", "./cmd/pipelock",
                             "./cmd/pipelock-playground-toyagent", "./cmd/pipelock-playground-webtool"],
                            cwd=REPO, check=True, timeout=180, capture_output=True)
@@ -214,27 +217,41 @@ def run_demo(status_only):
                 "-subj", "/CN=" + HOST, "-addext", "subjectAltName=DNS:" + HOST,
                 "-keyout", "server.key", "-out", "server.crt")
             stage = "The inspected lookup did not finish. Check curl and local proxy startup."
+            print("Looking up one sample book over HTTPS...", flush=True)
             origin, reference = lookup(root, env, run, status_only)
             stage = "The catalog replied, but the signed recording could not be verified. Retry the demo."
+            print("Checking the signed log...", flush=True)
             rows = verify(root, run)
+            if not reference and not status_only:
+                return Result(3, "Partial. The catalog replied (HTTP 200), but the request is not verified.",
+                              "The receipt reference was missing or ambiguous. The signed log alone "
+                              "cannot link this reply to one request. Keep this lookup unverified.")
             if not reference:
-                return Result(3, "Partial. The catalog replied, but the request is not verified.",
-                              "The tool supplied no receipt reference we could use. Try the default demo.")
+                return Result(3, "Partial. The catalog replied (HTTP 200), but the request is not verified.",
+                              "The tool supplied no receipt reference we could use to match its reply "
+                              "to a decision in the log. A status code alone is not enough.\n"
+                              "Try a new lookup from the checkout with a tool that keeps the reference:\n"
+                              "python3 examples/first-request/demo.py --details\n"
+                              "That checks only the new request. The earlier lookup stays unverified.")
             stage = "The recording did not show one matching allowed lookup. Retry the demo."
             action = match(rows, reference, origin)
             if action is None:
                 raise ValueError("no unique allowed request")
             return Result(0, "This request was verified. Pipelock inspected and allowed the HTTPS "
                           "lookup. The catalog replied as expected.",
-                          f"GET {origin} at {action['timestamp']}\nAction ID {action['action_id']}\n"
-                          "The tool received the expected reply. Its connection reference matched one "
-                          "allowed GET in the signed, sealed recording. This does not verify every byte.")
+                          f"GET {origin} (local test server) at {action['timestamp']}\nAction ID {action['action_id']}\n"
+                          "The catalog echoed the randomly chosen book number. The demo used curl to keep a receipt "
+                          "reference with the reply. It linked the connection to one allowed GET in "
+                          "the signed log. The log confirms the decision, not the book number or every byte.")
     except (OSError, RuntimeError, subprocess.SubprocessError, ValueError, KeyError, TypeError):
         return Result(1, "Request not verified.", stage)
 
 
-NO_SUMMARY = "Could not save the summary. Choose a new writable filename."
-LIMIT = "Identity was not verified. The receipt cannot identify who sent a request. Other traffic is untested, including your own agent."
+NO_SUMMARY = "Cannot save the summary. Choose a new writable filename in an existing folder."
+LIMIT = ("Identity was not verified. The receipt cannot identify who sent a request. "
+         "Other traffic is untested, including your own agent.")
+NEXT = ("Want to try your own client? See Readiness and trust in docs/cli/exec.md. "
+        "Launching a client alone does not verify its requests.")
 
 
 def report(path, result):
@@ -253,6 +270,7 @@ details {{border-top: 1px solid #abbeb9; padding-top: 1em; white-space: pre-line
 Pipelock · Playground book lookup
 <h1>{escape(result.title)}</h1>
 <p>{LIMIT}</p>
+{'' if result.code else f'<p>{NEXT}</p>'}
 <details><summary>What did we check?</summary>{escape(result.details)}</details>
 """
     with os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w",
@@ -263,7 +281,7 @@ Pipelock · Playground book lookup
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--details", action="store_true", help="show the evidence immediately")
-    parser.add_argument("--status-only", action="store_true", help="compare a tool without receipt output")
+    parser.add_argument("--status-only", action="store_true", help="simulate a tool that returns only an HTTP status")
     parser.add_argument("--report", type=Path, metavar="FILE.html",
                         help="save a new local summary with expandable details")
     args = parser.parse_args()
@@ -275,13 +293,15 @@ def main():
     result = run_demo(args.status_only)
     print(result.title)
     print(LIMIT)
+    if not result.code:
+        print(NEXT)
     if args.report:
         try:
             report(args.report, result)
         except OSError:
             print(NO_SUMMARY, file=sys.stderr)
             return 4
-        print("Open the saved HTML file for details.")
+        print(f"Open {ascii(str(args.report))} in a browser and select What did we check?")
     if result.code or args.details:
         print(result.details)
     elif not args.report and sys.stdin.isatty():

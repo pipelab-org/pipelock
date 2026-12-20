@@ -30,7 +30,10 @@ class FirstRequest(unittest.TestCase):
         result = self.entry("--details")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn("This request was verified", result.stdout)
+        self.assertIn("Building", result.stdout)
         self.assertIn("GET", result.stdout)
+        self.assertIn("book number", result.stdout)
+        self.assertIn("docs/cli/exec.md", result.stdout)
         self.assertIn("Identity was not verified", result.stdout)
 
     def test_report(self):
@@ -39,7 +42,11 @@ class FirstRequest(unittest.TestCase):
             result = self.entry("--report", str(path))
             self.assertEqual(result.returncode, 0, result.stdout)
             page = path.read_text()
+            self.assertIn(str(path), result.stdout)
             self.assertIn("<details>", page)
+            self.assertIn("summary", page)
+            self.assertIn("book number", page)
+            self.assertIn("local test server", page)
             self.assertIn("Action ID", page)
             self.assertNotIn("Action ID", result.stdout)
             self.assertNotIn("X-Pipelock-Receipt", page)
@@ -65,7 +72,11 @@ class FirstRequest(unittest.TestCase):
         result = self.entry("--status-only")
         self.assertEqual(result.returncode, 3, result.stdout + result.stderr)
         self.assertIn("Partial", result.stdout)
+        self.assertIn("HTTP 200", result.stdout)
+        self.assertNotIn("Want to try your own client", result.stdout)
         self.assertIn("no receipt reference", result.stdout)
+        self.assertIn("python3 examples/first-request/demo.py --details", result.stdout)
+        self.assertIn("earlier lookup", result.stdout)
         self.assertNotIn("Action ID", result.stdout)
 
     def test_missing_key(self):
@@ -177,3 +188,18 @@ class FirstRequest(unittest.TestCase):
                                 capture_output=True, text=True, timeout=10)
         self.assertEqual(result.returncode, 2)
         self.assertIn("usage:", result.stderr)
+
+    def test_temp_failure(self):
+        with patch.object(demo.tempfile, "TemporaryDirectory", side_effect=OSError):
+            result = demo.run_demo(False)
+        self.assertEqual(result.code, 1)
+        self.assertIn("temporary directory", result.details)
+
+    def test_missing_default_reference(self):
+        with patch.object(demo.subprocess, "run"), patch.object(
+            demo, "lookup", return_value=("https://catalog.vendor.example", None)
+        ), patch.object(demo, "verify", return_value=[]):
+            result = demo.run_demo(False)
+        self.assertEqual(result.code, 3)
+        self.assertIn("missing or ambiguous", result.details)
+        self.assertNotIn("Try a new lookup", result.details)
