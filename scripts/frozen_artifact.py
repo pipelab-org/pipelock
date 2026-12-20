@@ -115,6 +115,7 @@ def load_manifest(directory, commit=None, version=None, run_id=None, run_attempt
 
 
 def verify(directory, goos, goarch, **expect):
+    directory = os.path.abspath(directory)
     manifest = load_manifest(directory, **expect)
     paths = {}
     for entry in manifest["files"]:
@@ -308,7 +309,11 @@ def fetch(dest):
             manifest = load_manifest(staged, commit=run["head_sha"], run_id=run["id"],
                                      run_attempt=record["freeze_attempt"])
             for goos, goarch in TARGETS:
-                verify(staged, goos, goarch)
+                _, paths = verify(staged, goos, goarch)
+                if goos != "windows":
+                    # ZIP extraction drops the execute bit; restore it on the verified files.
+                    for path in paths.values():
+                        os.chmod(path, 0o755)
             os.rename(staged, dest)
         return run, artifact, manifest
     raise FrozenError("no accepted main run with a frozen artifact among the newest successful runs")
