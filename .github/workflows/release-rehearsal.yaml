@@ -151,7 +151,9 @@ jobs:
                   a = open(base + ".frozen", "rb").read()
                   b = packaged
                   diffs = [i for i in range(min(len(a), len(b))) if a[i] != b[i]]
-                  print(f"differing bytes: {len(diffs)}; first offsets: {[hex(i) for i in diffs[:16]]}")
+                  print(f"differing bytes in the shared {min(len(a), len(b))}: {len(diffs)}; "
+                        f"length frozen {len(a)}, packaged {len(b)} ({len(b) - len(a):+d}); "
+                        f"first offsets: {[hex(i) for i in diffs[:16]]}")
                   if entry["goos"] == "linux":
                       # Which ELF sections hold the differing bytes.
                       sections = subprocess.run(["readelf", "-SW", base + ".frozen"], capture_output=True, text=True).stdout

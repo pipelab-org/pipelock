@@ -1460,6 +1460,27 @@ class TestReleaseArtifacts(unittest.TestCase):
         self.assertLess(verify_at[0], undraft_at[0])
         self.assertNotIn("- name: Publish GitHub release", self.workflow)
 
+        # Draft assets can change after the binding read them. The asset
+        # identities read before the binding must be the ones attached after
+        # publication, or the release goes back to draft and the step fails.
+        def index_of(line):
+            found = [i for i, text in enumerate(promotion_lines) if text == line]
+            self.assertEqual(len(found), 1, line)
+            return found[0]
+
+        bound_at = index_of('bound="$(assets)"')
+        bind_at = index_of('scripts/release-bind-draft.sh "$GITHUB_REF_NAME" "$FROZEN"')
+        published_at = index_of('published="$(assets)"')
+        compare_at = index_of('if [ "$published" != "$bound" ]; then')
+        redraft_at = index_of('gh release edit "$GITHUB_REF_NAME" --draft=true')
+        self.assertLess(bound_at, bind_at)
+        self.assertLess(bind_at, undraft_at[0])
+        self.assertLess(undraft_at[0], published_at)
+        self.assertLess(published_at, compare_at)
+        self.assertLess(compare_at, redraft_at)
+        self.assertEqual(promotion_lines[redraft_at + 2], "exit 1")
+        self.assertIn("[.assets[] | [.name, .id, .size, .digest]] | sort", promotion_steps[0])
+
         # The same fail-closed treatment for the PRE-promotion gate. Only the
         # publish step was checked this way, so `--verify ... || true` in the
         # first gate would have passed every assertion in this file while

@@ -1645,8 +1645,24 @@ jobs:
           # checksums.txt and the signed manifest actually attached to the draft
           # and require the frozen, smoke-tested executables and the signed
           # checksums.txt digest, in this same step as publication.
+          # GitHub cannot publish only if the assets are unchanged, and an asset
+          # cannot be rewritten in place: replacing one gives it a new ID. So the
+          # asset identities read before the binding must still be the ones
+          # attached after publication; otherwise the release goes back to draft
+          # and the job fails.
+          assets() {
+            gh release view "$GITHUB_REF_NAME" --json assets \
+              --jq '[.assets[] | [.name, .id, .size, .digest]] | sort'
+          }
+          bound="$(assets)"
           scripts/release-bind-draft.sh "$GITHUB_REF_NAME" "$FROZEN"
           gh release edit "$GITHUB_REF_NAME" --draft=false
+          published="$(assets)"
+          if [ "$published" != "$bound" ]; then
+            gh release edit "$GITHUB_REF_NAME" --draft=true
+            echo "::error::release assets changed between the frozen-bytes binding and publication; ${GITHUB_REF_NAME} is back in draft"
+            exit 1
+          fi
 
       # Move the floating major tag for this tag's major line, and only when
       # this tag is the newest stable release in that line. A prerelease or an
