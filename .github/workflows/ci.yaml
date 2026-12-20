@@ -2466,8 +2466,11 @@ jobs:
     timeout-minutes: 20
     permissions:
       contents: read
+    # A rerun of failed jobs reuses a successful freeze, so smoke binds to the
+    # attempt that froze, not its own.
     outputs:
       version: ${{ steps.manifest.outputs.version }}
+      attempt: ${{ steps.manifest.outputs.attempt }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -2528,6 +2531,7 @@ jobs:
             --version "$version" --commit "$GITHUB_SHA" --tree "$(git rev-parse 'HEAD^{tree}')" \
             --go "$(go env GOVERSION)" --run-id "$GITHUB_RUN_ID" --run-attempt "$GITHUB_RUN_ATTEMPT"
           echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "attempt=$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
           printf 'manifest sha256 %s\n' "$(sha256sum dist/manifest.json | cut -d' ' -f1)" | tee -a "$GITHUB_STEP_SUMMARY"
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -2570,7 +2574,7 @@ jobs:
 
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: frozen-${{ github.sha }}-${{ github.run_attempt }}
+          name: frozen-${{ github.sha }}-${{ needs.freeze.outputs.attempt }}
           path: ${{ runner.temp }}/frozen
 
       - name: Check and run the frozen bytes
@@ -2580,14 +2584,16 @@ jobs:
           GOOS_WANT: ${{ matrix.goos }}
           GOARCH_WANT: ${{ matrix.goarch }}
           VERSION_WANT: ${{ needs.freeze.outputs.version }}
+          ATTEMPT_WANT: ${{ needs.freeze.outputs.attempt }}
         run: |
           set -euo pipefail
           py="$(command -v python3 || command -v python)"
           paths="$("$py" scripts/frozen_artifact.py verify "$FROZEN" "$GOOS_WANT" "$GOARCH_WANT" \
             --commit "$GITHUB_SHA" --version "$VERSION_WANT" \
-            --run-id "$GITHUB_RUN_ID" --run-attempt "$GITHUB_RUN_ATTEMPT")"
+            --run-id "$GITHUB_RUN_ID" --run-attempt "$ATTEMPT_WANT" | tr -d '\r')"
           pipelock="$(printf '%s\n' "$paths" | sed -n 's/^pipelock=//p')"
           verifier="$(printf '%s\n' "$paths" | sed -n 's/^pipelock-verifier=//p')"
+          test -f "$pipelock" && test -f "$verifier"
           chmod +x "$pipelock" "$verifier"
           got="$("$pipelock" --version | head -1 | tr -d '\r')"
           test "$got" = "pipelock version $VERSION_WANT" || { echo "::error::version stamp: $got"; exit 1; }

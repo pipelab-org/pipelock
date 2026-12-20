@@ -81,6 +81,17 @@ class Write(unittest.TestCase):
         with self.assertRaisesRegex(fa.FrozenError, "duplicate build target"):
             write(dist)
 
+    def test_two_targets_cannot_share_one_file(self):
+        # Review R1-F2: twelve labels must be twelve files, each in its own target directory.
+        dist = make_dist(self.tmp)
+        artifacts = json.loads((dist / "artifacts.json").read_text())
+        arm = next(a for a in artifacts if a.get("extra", {}).get("ID") == "pipelock" and a.get("goos") == "darwin" and a["goarch"] == "arm64")
+        amd = next(a for a in artifacts if a.get("extra", {}).get("ID") == "pipelock" and a.get("goos") == "darwin" and a["goarch"] == "amd64")
+        arm["path"] = amd["path"]
+        (dist / "artifacts.json").write_text(json.dumps(artifacts))
+        with self.assertRaisesRegex(fa.FrozenError, "own path"):
+            write(dist)
+
     def test_unexpected_binary_name_refuses(self):
         dist = make_dist(self.tmp)
         artifacts = json.loads((dist / "artifacts.json").read_text())
@@ -89,7 +100,7 @@ class Write(unittest.TestCase):
         first.rename(renamed)
         artifacts[0]["path"] = str(renamed)
         (dist / "artifacts.json").write_text(json.dumps(artifacts))
-        with self.assertRaisesRegex(fa.FrozenError, "unexpected binary name"):
+        with self.assertRaisesRegex(fa.FrozenError, "own path"):
             write(dist)
 
 
@@ -129,13 +140,22 @@ class Verify(unittest.TestCase):
         with self.assertRaisesRegex(fa.FrozenError, "exactly the expected targets"):
             self.verify()
 
+    def test_manifest_cannot_point_two_targets_at_one_file(self):
+        manifest = json.loads((self.dist / "manifest.json").read_text())
+        amd = next(f for f in manifest["files"] if (f["id"], f["goos"], f["goarch"]) == ("pipelock", "darwin", "amd64"))
+        arm = next(f for f in manifest["files"] if (f["id"], f["goos"], f["goarch"]) == ("pipelock", "darwin", "arm64"))
+        arm["path"], arm["sha256"] = amd["path"], amd["sha256"]
+        (self.dist / "manifest.json").write_text(json.dumps(manifest))
+        with self.assertRaisesRegex(fa.FrozenError, "one file for two targets"):
+            self.verify("darwin", "arm64")
+
     def test_manifest_path_cannot_leave_the_artifact(self):
         manifest = json.loads((self.dist / "manifest.json").read_text())
         for entry in manifest["files"]:
             if (entry["goos"], entry["goarch"], entry["id"]) == ("linux", "amd64", "pipelock"):
                 entry["path"] = "../outside"
         (self.dist / "manifest.json").write_text(json.dumps(manifest))
-        with self.assertRaisesRegex(fa.FrozenError, "leaves the artifact"):
+        with self.assertRaisesRegex(fa.FrozenError, "own path|leaves the artifact"):
             self.verify()
 
     def test_cli_prints_paths_and_fails_closed(self):
@@ -151,18 +171,25 @@ class Fetch(unittest.TestCase):
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, self.tmp)
-        dist = make_dist(self.tmp)
-        write(dist, run_id="100", run_attempt="2")
-        buffer = io.BytesIO()
-        with zipfile.ZipFile(buffer, "w") as bundle:
-            bundle.write(dist / "manifest.json", "manifest.json")
-            for entry in json.loads((dist / "manifest.json").read_text())["files"]:
-                bundle.write(dist / entry["path"], entry["path"])
-        self.zip = buffer.getvalue()
+        self.dist = make_dist(self.tmp)
+        write(self.dist, run_id="100", run_attempt="2")
+        self.zip = self.bundle()
         self.run = {"id": 100, "run_attempt": 2, "head_sha": COMMIT, "head_branch": "main", "conclusion": "success",
                     "path": fa.WORKFLOW_PATH, "repository": {"full_name": fa.REPOSITORY}}
-        self.artifact = {"id": 5, "name": f"frozen-{COMMIT}-2", "expired": False, "workflow_run": {"id": 100},
-                         "digest": "sha256:" + hashlib.sha256(self.zip).hexdigest()}
+        self.artifact = {"id": 5, "name": f"frozen-{COMMIT}-2", "expired": False, "workflow_run": {"id": 100}}
+        self.seal()
+
+    def bundle(self, binaries=True):
+        buffer = io.BytesIO()
+        with zipfile.ZipFile(buffer, "w") as bundle:
+            bundle.write(self.dist / "manifest.json", "manifest.json")
+            if binaries:
+                for entry in json.loads((self.dist / "manifest.json").read_text())["files"]:
+                    bundle.write(self.dist / entry["path"], entry["path"])
+        return buffer.getvalue()
+
+    def seal(self):
+        self.artifact["digest"] = "sha256:" + hashlib.sha256(self.zip).hexdigest()
 
     def fetch(self):
         def fake_gh_json(path):
@@ -174,7 +201,14 @@ class Fetch(unittest.TestCase):
             stdout.write(self.zip)
             return subprocess.CompletedProcess(cmd, 0)
 
-        with mock.patch.object(fa, "gh_json", side_effect=fake_gh_json), mock.patch.object(fa.subprocess, "run", fake_run):
+        self.artifacts = getattr(self, "artifacts", None)
+
+        def listing(path):
+            if "/runs?" in path:
+                return {"workflow_runs": [self.run]}
+            return {"artifacts": self.artifacts if self.artifacts is not None else [self.artifact]}
+
+        with mock.patch.object(fa, "gh_json", side_effect=listing), mock.patch.object(fa.subprocess, "run", fake_run):
             return fa.fetch(str(self.tmp / "nightly"))
 
     def test_accepted_run_is_fetched_and_verified(self):
@@ -201,11 +235,49 @@ class Fetch(unittest.TestCase):
                     self.fetch()
                 self.run[field] = original
 
+    def test_existing_destination_is_never_reused(self):
+        # Review R1-F1: an old nightly on disk must not supply files missing from the download.
+        self.fetch()
+        self.zip = self.bundle(binaries=False)
+        self.seal()
+        with self.assertRaisesRegex(fa.FrozenError, "already exists"):
+            self.fetch()
+
+    def test_download_missing_binaries_leaves_nothing(self):
+        self.zip = self.bundle(binaries=False)
+        self.seal()
+        with self.assertRaises((fa.FrozenError, OSError)):
+            self.fetch()
+        self.assertFalse((self.tmp / "nightly").exists())
+
+    def test_rerun_of_failed_jobs_keeps_the_freezing_attempt(self):
+        # Review R1-F3: attempt 3 reran only smoke; the freeze and its artifact are attempt 2's.
+        self.run["run_attempt"] = 3
+        run, artifact, manifest = self.fetch()
+        self.assertEqual((artifact["name"], manifest["run_attempt"]), (f"frozen-{COMMIT}-2", "2"))
+
+    def test_attempt_outside_the_run_or_two_freezes_refuse(self):
+        self.artifact["name"] = f"frozen-{COMMIT}-4"
+        with self.assertRaisesRegex(fa.FrozenError, "names no attempt"):
+            self.fetch()
+        self.artifact["name"] = f"frozen-{COMMIT}-2"
+        self.artifacts = [self.artifact, dict(self.artifact, id=6, name=f"frozen-{COMMIT}-1")]
+        with self.assertRaisesRegex(fa.FrozenError, "no single unexpired"):
+            self.fetch()
+
+    def test_trusted_repository_cannot_be_overridden(self):
+        # Review R1-F5.
+        import inspect
+        self.assertEqual(list(inspect.signature(fa.fetch).parameters), ["dest"])
+        with self.assertRaises(SystemExit):
+            fa.main(["fetch", str(self.tmp / "x"), "--repo", "someone/fork"])
+
     def test_manifest_from_another_attempt_refuses(self):
         self.run["run_attempt"] = 3
         self.artifact["name"] = f"frozen-{COMMIT}-3"
         with self.assertRaisesRegex(fa.FrozenError, "manifest run_attempt"):
             self.fetch()
+        self.assertFalse((self.tmp / "nightly").exists())
 
 
 class Workflow(unittest.TestCase):
@@ -225,6 +297,15 @@ class Workflow(unittest.TestCase):
         script = build["steps"][0]["run"]
         self.assertIn('"$FREEZE_RESULT"', script)
         self.assertIn('"$ARTIFACT_SMOKE_RESULT"', script)
+
+    def test_smoke_binds_the_freezing_attempt_and_strips_carriage_returns(self):
+        # Review R1-F3 and R1-F4.
+        steps = self.jobs["artifact-smoke"]["steps"]
+        download = next(s for s in steps if "download-artifact" in s.get("uses", ""))
+        self.assertEqual(download["with"]["name"], "frozen-${{ github.sha }}-${{ needs.freeze.outputs.attempt }}")
+        run = next(s for s in steps if s.get("name") == "Check and run the frozen bytes")
+        self.assertEqual(run["env"]["ATTEMPT_WANT"], "${{ needs.freeze.outputs.attempt }}")
+        self.assertIn('--run-attempt "$ATTEMPT_WANT" | tr -d \'\\r\'', run["run"])
 
     def test_smoke_covers_every_shipped_platform(self):
         matrix = self.jobs["artifact-smoke"]["strategy"]["matrix"]["include"]

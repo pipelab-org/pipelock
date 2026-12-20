@@ -11,7 +11,7 @@ scripts/git-version.sh version, and never a release candidate.
 
   write  DIST OUT          check dist/ against the expected inventory, write the manifest
   verify DIR GOOS GOARCH   check one platform's files against the manifest, print their paths
-  fetch  DEST [--repo R]   download the newest accepted main nightly and verify it
+  fetch  DEST              download the newest accepted pipelab-org/pipelock main nightly into a new directory
 
 The expected inventory lives here, not in GoReleaser's output, so a missing
 or extra target fails instead of being recorded.
@@ -54,6 +54,15 @@ def binary_name(build_id, goos):
     return build_id + (".exe" if goos == "windows" else "")
 
 
+def check_target_path(key, path):
+    """GoReleaser puts each target in its own <id>_<goos>_<goarch>[_variant] directory."""
+    build_id, goos, goarch = key
+    parts = path.replace("\\", "/").split("/")
+    if (len(parts) != 2 or parts[1] != binary_name(build_id, goos)
+            or not (parts[0] == f"{build_id}_{goos}_{goarch}" or parts[0].startswith(f"{build_id}_{goos}_{goarch}_"))):
+        raise FrozenError(f"{path}: not the {build_id} {goos}/{goarch} binary's own path")
+
+
 def write(dist, out, version, commit, tree, go, run_id, run_attempt):
     with open(os.path.join(dist, "artifacts.json"), encoding="utf-8") as handle:
         artifacts = json.load(handle)
@@ -67,9 +76,8 @@ def write(dist, out, version, commit, tree, go, run_id, run_attempt):
         if key in seen:
             raise FrozenError(f"duplicate build target {key}")
         seen.add(key)
-        path = os.path.relpath(artifact["path"], dist)
-        if os.path.basename(path) != binary_name(key[0], key[1]):
-            raise FrozenError(f"{path}: unexpected binary name for {key}")
+        path = os.path.relpath(artifact["path"], dist).replace(os.sep, "/")
+        check_target_path(key, path)
         files.append({"id": key[0], "goos": key[1], "goarch": key[2], "path": path,
                       "sha256": sha256_file(os.path.join(dist, path))})
     missing = EXPECTED - seen
@@ -96,6 +104,11 @@ def load_manifest(directory, commit=None, version=None, run_id=None, run_attempt
     keys = [(f["id"], f["goos"], f["goarch"]) for f in manifest.get("files", [])]
     if len(keys) != len(set(keys)) or set(keys) != EXPECTED:
         raise FrozenError("manifest does not list exactly the expected targets")
+    paths = [f["path"] for f in manifest["files"]]
+    if len(paths) != len(set(paths)):
+        raise FrozenError("manifest lists one file for two targets")
+    for entry in manifest["files"]:
+        check_target_path((entry["id"], entry["goos"], entry["goarch"]), entry["path"])
     return manifest
 
 
@@ -122,40 +135,52 @@ def gh_json(*args):
     return json.loads(out)
 
 
-def fetch(dest, repo=REPOSITORY):
-    """Newest accepted nightly: a successful push run of ci.yaml on main in the expected
-    repository, its freeze artifact for that exact run and attempt, GitHub's recorded
-    artifact digest, and a manifest bound to the same commit, run and attempt."""
+def fetch(dest):
+    """Newest accepted nightly: a successful push run of ci.yaml on main in pipelab-org/pipelock,
+    the one freeze artifact that run produced (a rerun of failed jobs reuses the attempt that
+    froze it), GitHub's recorded artifact digest, and a manifest bound to the same commit, run
+    and attempt. Everything is checked in a fresh directory; dest must not exist yet."""
+    repo = REPOSITORY
+    if os.path.lexists(dest):
+        raise FrozenError(f"{dest} already exists; fetch into a new directory")
     runs = gh_json(f"repos/{repo}/actions/workflows/ci.yaml/runs?branch=main&event=push&status=success&per_page=10")
     for run in runs.get("workflow_runs", []):
         if (run.get("path") != WORKFLOW_PATH or run.get("head_branch") != "main"
                 or run.get("conclusion") != "success" or run["repository"]["full_name"] != repo):
             continue
-        name = f"frozen-{run['head_sha']}-{run['run_attempt']}"
-        listed = gh_json(f"repos/{repo}/actions/runs/{run['id']}/artifacts?name={name}")
-        artifacts = [a for a in listed.get("artifacts", []) if a.get("name") == name and not a.get("expired")]
-        if len(artifacts) != 1:
+        prefix = f"frozen-{run['head_sha']}-"
+        listed = gh_json(f"repos/{repo}/actions/runs/{run['id']}/artifacts?per_page=100")
+        artifacts = [a for a in listed.get("artifacts", []) if str(a.get("name", "")).startswith(prefix)]
+        if not artifacts:
             continue
+        if len(artifacts) != 1 or artifacts[0].get("expired"):
+            raise FrozenError(f"run {run['id']} has no single unexpired freeze artifact")
         artifact = artifacts[0]
+        attempt = artifact["name"][len(prefix):]
+        if not attempt.isdigit() or not 1 <= int(attempt) <= int(run["run_attempt"]):
+            raise FrozenError(f"artifact {artifact['name']} names no attempt of run {run['id']}")
         if (artifact.get("workflow_run") or {}).get("id") != run["id"] or not str(artifact.get("digest", "")).startswith("sha256:"):
             raise FrozenError(f"artifact {artifact.get('id')} is not bound to run {run['id']}")
-        with tempfile.TemporaryDirectory() as tmp:
+        parent = os.path.dirname(os.path.abspath(dest))
+        with tempfile.TemporaryDirectory(dir=parent) as tmp:
             archive = os.path.join(tmp, "artifact.zip")
             with open(archive, "wb") as handle:
                 subprocess.run(["gh", "api", f"repos/{repo}/actions/artifacts/{artifact['id']}/zip"],
                                check=True, stdout=handle)
             if "sha256:" + sha256_file(archive) != artifact["digest"]:
                 raise FrozenError("downloaded artifact does not match GitHub's recorded digest")
-            os.makedirs(dest, exist_ok=True)
+            staged = os.path.join(tmp, "nightly")
+            os.makedirs(staged)
             with zipfile.ZipFile(archive) as bundle:
                 for member in bundle.namelist():
-                    target = os.path.normpath(os.path.join(dest, member))
-                    if not target.startswith(os.path.normpath(dest) + os.sep):
+                    target = os.path.normpath(os.path.join(staged, member))
+                    if not target.startswith(staged + os.sep):
                         raise FrozenError(f"{member}: path leaves the destination")
-                bundle.extractall(dest)
-        manifest = load_manifest(dest, commit=run["head_sha"], run_id=run["id"], run_attempt=run["run_attempt"])
-        for goos, goarch in TARGETS:
-            verify(dest, goos, goarch)
+                bundle.extractall(staged)
+            manifest = load_manifest(staged, commit=run["head_sha"], run_id=run["id"], run_attempt=attempt)
+            for goos, goarch in TARGETS:
+                verify(staged, goos, goarch)
+            os.rename(staged, dest)
         return run, artifact, manifest
     raise FrozenError("no accepted main run with a frozen artifact among the newest successful runs")
 
@@ -176,7 +201,6 @@ def main(argv=None):
         v.add_argument(flag)
     f = sub.add_parser("fetch")
     f.add_argument("dest")
-    f.add_argument("--repo", default=REPOSITORY)
     args = parser.parse_args(argv)
     try:
         if args.command == "write":
@@ -189,7 +213,7 @@ def main(argv=None):
             for build_id in IDS:
                 print(f"{build_id}={paths[build_id]}")
         else:
-            run, artifact, manifest = fetch(args.dest, args.repo)
+            run, artifact, manifest = fetch(args.dest)
             print(f"nightly {manifest['version']} from run {run['id']} attempt {run['run_attempt']} "
                   f"({run['head_sha']}), artifact {artifact['digest']}, all targets verified")
     except (FrozenError, OSError, KeyError, ValueError, subprocess.CalledProcessError) as exc:
