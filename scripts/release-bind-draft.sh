@@ -12,7 +12,8 @@
 # compares again after publication.
 #
 # Downloads the draft's signed release.json and signature, every archive and
-# checksums.txt into a fresh directory, verifies the manifest signature and tag,
+# checksums.txt into a fresh directory, verifies the manifest signature, tag and
+# commit (the one the tag points at),
 # then requires checksums.txt to be the one the signed manifest names and every
 # archive to carry exactly the frozen executable (scripts/frozen_artifact.py
 # bind). release.yaml runs it before the first consumer write and again in the
@@ -39,6 +40,17 @@ if [ "$manifest_tag" != "$tag" ]; then
 	echo "release-bind-draft: signed release manifest is for ${manifest_tag}, not ${tag}" >&2
 	exit 1
 fi
+# The signed manifest must name the commit the tag points at: two validly
+# signed manifests for one tag can name different commits, and this is the
+# copy whose bytes are bound below (and, with ASSET_SNAPSHOT, published).
+manifest_commit="$(jq -r .commit "$work/release.json")"
+tag_commit="$(git rev-parse --verify "${tag}^{commit}")"
+if [ "$manifest_commit" != "$tag_commit" ]; then
+	echo "release-bind-draft: signed release manifest names commit ${manifest_commit}, not ${tag}'s ${tag_commit}" >&2
+	exit 1
+fi
+echo "bound signed manifest for ${tag} at ${tag_commit}:"
+sha256sum "$work/release.json" "$work/release.json.sig"
 checksums_sha256="$(jq -r .checksum_file_sha256 "$work/release.json")"
 if ! [[ "$checksums_sha256" =~ ^[0-9a-f]{64}$ ]]; then
 	echo "release-bind-draft: signed release manifest names no checksums.txt digest" >&2

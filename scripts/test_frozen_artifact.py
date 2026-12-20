@@ -283,14 +283,17 @@ class Bind(unittest.TestCase):
         assets = self.tmp / "draft-assets"
         shutil.copytree(self.release, assets)
         signed = hashlib.sha256((assets / "checksums.txt").read_bytes()).hexdigest()
-        def manifest(tag, digest):
-            (assets / "release.json").write_text(json.dumps({"tag": tag, "checksum_file_sha256": digest}))
+        def manifest(tag, digest, commit=COMMIT):
+            (assets / "release.json").write_text(json.dumps({"tag": tag, "commit": commit, "checksum_file_sha256": digest}))
             (assets / "release.json.sig").write_text("sig")
         (stub / "gh").write_text('#!/bin/bash\nwhile [ $# -gt 0 ]; do [ "$1" = --dir ] && dir="$2"; shift; done\ncp "$ASSETS"/* "$dir"/\n')
         (stub / "go").write_text('#!/bin/bash\necho "$@" >> "$ASSETS/../go-calls"\n')
-        for f in ("gh", "go"):
+        # The tag points at COMMIT.
+        (stub / "git").write_text('#!/bin/bash\n[ "$*" = "rev-parse --verify v9.9.9^{commit}" ] && echo "$TAG_COMMIT" && exit 0\nexit 1\n')
+        for f in ("gh", "go", "git"):
             (stub / f).chmod(0o755)
-        env = dict(os.environ, PATH=f"{stub}:{os.environ['PATH']}", ASSETS=str(assets), RUNNER_TEMP=str(self.tmp))
+        env = dict(os.environ, PATH=f"{stub}:{os.environ['PATH']}", ASSETS=str(assets), RUNNER_TEMP=str(self.tmp),
+                   TAG_COMMIT=COMMIT)
         def run():
             return subprocess.run(["bash", str(ROOT / "scripts" / "release-bind-draft.sh"), "v9.9.9", str(self.frozen)],
                                   cwd=ROOT, env=env, capture_output=True, text=True)
@@ -302,6 +305,11 @@ class Bind(unittest.TestCase):
         self.assertIn("is for v9.9.8, not v9.9.9", run().stderr)
         manifest("v9.9.9", "0" * 64)
         self.assertIn("not the one the signed release manifest names", run().stderr)
+        # Review R5-F1: a validly signed manifest for this tag that names another commit.
+        manifest("v9.9.9", signed, commit="d" * 40)
+        refused = run()
+        self.assertNotEqual(refused.returncode, 0)
+        self.assertIn(f"names commit {'d' * 40}, not v9.9.9's {COMMIT}", refused.stderr)
 
         # Review R4-F1: with the publish step's asset snapshot, the downloaded
         # bytes must be exactly the snapshot's GitHub-digested assets.
