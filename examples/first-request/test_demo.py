@@ -6,6 +6,7 @@ import io
 import json
 import os
 from pathlib import Path
+import signal
 import socket
 import subprocess
 import sys
@@ -204,6 +205,41 @@ class FirstRequest(unittest.TestCase):
             (root / "reply").write_text("unexpected")
             with self.assertRaises(ValueError):
                 demo.reference_for_reply(*args)
+
+    def test_interrupted_startup(self):
+        # Signal only the demo process, just as the proxy is being acquired.
+        script = """
+import os, runpy, signal, sys
+from unittest.mock import Mock, patch
+proxy = Mock()
+proxy.wait.return_value = 0
+def start(*args, **kwargs):
+    os.kill(os.getpid(), int(os.environ["DEMO_SIGNAL"]))
+    return proxy
+with patch("subprocess.run"), patch("subprocess.Popen", start), patch("ssl.SSLContext.load_cert_chain"):
+    try:
+        runpy.run_path(sys.argv.pop(1), run_name="__main__")
+    finally:
+        proxy.terminate.assert_called_once()
+        proxy.wait.assert_called_once()
+"""
+        for sig in (signal.SIGTERM, signal.SIGHUP):
+            with self.subTest(sig=sig), tempfile.TemporaryDirectory() as tmp:
+                result = subprocess.run(
+                    [sys.executable, "-c", script, demo.__file__],
+                    env=dict(os.environ, TMPDIR=tmp, DEMO_SIGNAL=str(int(sig))),
+                    capture_output=True, text=True, timeout=10,
+                )
+                self.assertEqual(result.returncode, 128 + sig, result.stderr)
+                self.assertEqual(list(Path(tmp).iterdir()), [])
+
+    def test_listener_defers_tls_handshake(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(
+            demo.ssl.SSLContext, "load_cert_chain"
+        ), patch.object(demo.ssl.SSLContext, "wrap_socket", autospec=True, side_effect=OSError) as wrap:
+            with self.assertRaises(OSError):
+                demo.lookup(Path(tmp), {}, Mock(), False)
+            self.assertIs(wrap.call_args.kwargs.get("do_handshake_on_connect"), False)
 
     def test_failed_shutdown(self):
         proxy = Mock()

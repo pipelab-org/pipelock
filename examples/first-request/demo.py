@@ -16,6 +16,7 @@ import json
 import os
 from pathlib import Path
 import secrets
+import signal
 import socket
 import ssl
 import subprocess
@@ -27,6 +28,30 @@ import time
 HOST = "catalog.vendor.example"
 LOOP = "127.0.0.1"
 REPO = Path(__file__).resolve().parents[2]
+
+
+# Defer termination while acquiring resources or unwinding cleanup callbacks.
+_pending = None
+_interruptible = False
+
+
+def request_stop(signum, frame):
+    global _pending
+    if _pending is None:
+        _pending = signum
+        if _interruptible:
+            raise SystemExit(128 + signum)
+
+
+def interruptible(operation, *args, **kwargs):
+    global _interruptible
+    try:
+        _interruptible = True
+        if _pending is not None:
+            raise SystemExit(128 + _pending)
+        return operation(*args, **kwargs)
+    finally:
+        _interruptible = False
 
 
 @dataclass(frozen=True)
@@ -126,7 +151,8 @@ def lookup(root, env, run, status_only):
         server = cleanup.enter_context(ThreadingHTTPServer((LOOP, 0), Catalog))
         context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         context.load_cert_chain(root / "server.crt", root / "server.key")
-        server.socket = context.wrap_socket(server.socket, server_side=True)
+        server.socket = context.wrap_socket(server.socket, server_side=True,
+                                            do_handshake_on_connect=False)
         threading.Thread(target=server.serve_forever, daemon=True).start()
         cleanup.callback(server.shutdown)
         origin = f"https://{HOST}:{server.server_port}"
@@ -160,7 +186,7 @@ flight_recorder:
             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
         )
         cleanup.callback(stop, proxy)
-        wait_for_proxy(proxy, port)
+        interruptible(wait_for_proxy, proxy, port)
         tool = "./pipelock-playground-webtool"
         if not status_only:
             # Implement just the Playground's "get URL" interface. Keep headers private.
@@ -199,14 +225,14 @@ def run_demo(status_only):
             root = Path(tmp)
             stage = "Build failed. Check Go, the project dependencies and your temporary directory."
             print("Building the demo. The first build may take a few minutes.", flush=True)
-            subprocess.run(["go", "build", "-mod=readonly", "-p=2", "-o", tmp + "/", "./cmd/pipelock",
-                            "./cmd/pipelock-playground-toyagent", "./cmd/pipelock-playground-webtool"],
-                           cwd=REPO, check=True, timeout=180, capture_output=True)
+            build = ["go", "build", "-mod=readonly", "-p=2", "-o", tmp + "/", "./cmd/pipelock",
+                     "./cmd/pipelock-playground-toyagent", "./cmd/pipelock-playground-webtool"]
+            interruptible(subprocess.run, build, cwd=REPO, check=True, timeout=180, capture_output=True)
             env = dict(HOME=tmp, PIPELOCK_HOME=tmp, XDG_CACHE_HOME=str(root / "cache"), PATH="/usr/bin:/bin")
 
             def run(*args):
-                return subprocess.run(args, cwd=root, env=env, check=True, timeout=20,
-                                      stdin=subprocess.DEVNULL, capture_output=True, text=True).stdout
+                return interruptible(subprocess.run, args, cwd=root, env=env, check=True, timeout=20,
+                                     stdin=subprocess.DEVNULL, capture_output=True, text=True).stdout
 
             stage = "Local setup failed. Check OpenSSL and temporary directory access."
             run("./pipelock", "tls", "init", "--out", tmp)
@@ -289,8 +315,11 @@ def main():
         print(NO_SUMMARY, file=sys.stderr)
         return 4
     print("Playground demo - The scripted agent will make one local book lookup. Temporary keys and a signed log are "
-          "deleted after the run. Your system trust settings stay unchanged.", flush=True)
+          "removed on normal exit. A forced kill can leave a proxy and files behind. "
+          "Your system trust settings stay unchanged.", flush=True)
     result = run_demo(args.status_only)
+    if _pending is not None:
+        raise SystemExit(128 + _pending)
     print(result.title)
     print(LIMIT)
     if not result.code:
@@ -306,7 +335,7 @@ def main():
         print(result.details)
     elif not args.report and sys.stdin.isatty():
         with suppress(EOFError):
-            if input("Press Enter for details or type q to finish: ") == "":
+            if interruptible(input, "Press Enter for details or type q to finish: ") == "":
                 print(result.details)
     elif not args.report:
         print("Use --details to see evidence for a new run.")
@@ -314,4 +343,6 @@ def main():
 
 
 if __name__ == "__main__":
+    for sig in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
+        signal.signal(sig, request_stop)
     sys.exit(main())
