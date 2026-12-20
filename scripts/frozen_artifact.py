@@ -1,0 +1,302 @@
+#!/usr/bin/env python3
+# Copyright 2026 Pipelock contributors
+# SPDX-License-Identifier: Apache-2.0
+"""Freeze, check and fetch the one development build CI makes per commit.
+
+ci.yaml's freeze job builds the public release targets once and records each
+binary's SHA-256 in manifest.json. artifact-smoke runs exactly those bytes on
+every shipped platform. A green main push run's frozen artifact is the opt-in
+nightly. These are development builds: no embedded keyrings, a
+scripts/git-version.sh version, and never a release candidate.
+
+  write  DIST OUT          check dist/ against the expected inventory, write the manifest
+  verify DIR GOOS GOARCH   check one platform's files against the manifest, print their paths
+  fetch  DEST              download the newest accepted pipelab-org/pipelock main nightly into a new directory
+
+The expected inventory lives here, not in GoReleaser's output, so a missing
+or extra target fails instead of being recorded.
+"""
+
+import argparse
+import hashlib
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import zipfile
+
+SCHEMA = 1
+IDS = ("pipelock", "pipelock-verifier")
+TARGETS = (
+    ("linux", "amd64"), ("linux", "arm64"),
+    ("darwin", "amd64"), ("darwin", "arm64"),
+    ("windows", "amd64"), ("windows", "arm64"),
+)
+EXPECTED = {(i, goos, goarch) for i in IDS for goos, goarch in TARGETS}
+WORKFLOW_PATH = ".github/workflows/ci.yaml"
+REPOSITORY = "pipelab-org/pipelock"
+# Provenance comes from github.com itself, whatever host the local GitHub CLI defaults to.
+HOST = "github.com"
+
+
+class FrozenError(Exception):
+    pass
+
+
+def sha256_file(path):
+    digest = hashlib.sha256()
+    with open(path, "rb") as handle:
+        for block in iter(lambda: handle.read(1 << 20), b""):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def binary_name(build_id, goos):
+    return build_id + (".exe" if goos == "windows" else "")
+
+
+def check_target_path(key, path):
+    """GoReleaser puts each target in its own <id>_<goos>_<goarch>[_variant] directory."""
+    build_id, goos, goarch = key
+    parts = path.replace("\\", "/").split("/")
+    if (len(parts) != 2 or parts[1] != binary_name(build_id, goos)
+            or not (parts[0] == f"{build_id}_{goos}_{goarch}" or parts[0].startswith(f"{build_id}_{goos}_{goarch}_"))):
+        raise FrozenError(f"{path}: not the {build_id} {goos}/{goarch} binary's own path")
+
+
+def write(dist, out, version, commit, tree, go, run_id, run_attempt):
+    with open(os.path.join(dist, "artifacts.json"), encoding="utf-8") as handle:
+        artifacts = json.load(handle)
+    files, seen = [], set()
+    for artifact in artifacts:
+        if artifact.get("type") != "Binary":
+            continue
+        key = (artifact.get("extra", {}).get("ID"), artifact.get("goos"), artifact.get("goarch"))
+        if key not in EXPECTED:
+            raise FrozenError(f"unexpected build target {key}")
+        if key in seen:
+            raise FrozenError(f"duplicate build target {key}")
+        seen.add(key)
+        path = os.path.relpath(artifact["path"], dist).replace(os.sep, "/")
+        check_target_path(key, path)
+        files.append({"id": key[0], "goos": key[1], "goarch": key[2], "path": path,
+                      "sha256": sha256_file(os.path.join(dist, path))})
+    missing = EXPECTED - seen
+    if missing:
+        raise FrozenError(f"missing build targets {sorted(missing)}")
+    manifest = {"schema": SCHEMA, "version": version, "commit": commit, "tree": tree, "go": go,
+                "run_id": str(run_id), "run_attempt": str(run_attempt),
+                "files": sorted(files, key=lambda f: f["path"])}
+    with open(out, "w", encoding="utf-8") as handle:
+        json.dump(manifest, handle, indent=1, sort_keys=True)
+        handle.write("\n")
+    return manifest
+
+
+def load_manifest(directory, commit=None, version=None, run_id=None, run_attempt=None):
+    with open(os.path.join(directory, "manifest.json"), encoding="utf-8") as handle:
+        manifest = json.load(handle)
+    if manifest.get("schema") != SCHEMA:
+        raise FrozenError("unsupported manifest schema")
+    for field, want in (("commit", commit), ("version", version),
+                        ("run_id", run_id), ("run_attempt", run_attempt)):
+        if want is not None and manifest.get(field) != str(want):
+            raise FrozenError(f"manifest {field} {manifest.get(field)!r} is not {want!r}")
+    keys = [(f["id"], f["goos"], f["goarch"]) for f in manifest.get("files", [])]
+    if len(keys) != len(set(keys)) or set(keys) != EXPECTED:
+        raise FrozenError("manifest does not list exactly the expected targets")
+    paths = [f["path"] for f in manifest["files"]]
+    if len(paths) != len(set(paths)):
+        raise FrozenError("manifest lists one file for two targets")
+    for entry in manifest["files"]:
+        check_target_path((entry["id"], entry["goos"], entry["goarch"]), entry["path"])
+    return manifest
+
+
+def verify(directory, goos, goarch, **expect):
+    directory = os.path.abspath(directory)
+    manifest = load_manifest(directory, **expect)
+    paths = {}
+    for entry in manifest["files"]:
+        if (entry["goos"], entry["goarch"]) != (goos, goarch):
+            continue
+        local = os.path.normpath(os.path.join(directory, entry["path"]))
+        if not local.startswith(os.path.normpath(directory) + os.sep):
+            raise FrozenError(f"{entry['path']}: path leaves the artifact")
+        got = sha256_file(local)
+        if got != entry["sha256"]:
+            raise FrozenError(f"{entry['path']}: sha256 {got} is not the manifest's {entry['sha256']}")
+        paths[entry["id"]] = local
+    if set(paths) != set(IDS):
+        raise FrozenError(f"no complete {goos}/{goarch} build in the manifest")
+    return manifest, paths
+
+
+def gh_json(*args):
+    out = subprocess.run(["gh", "api", "--hostname", HOST, *args], check=True, capture_output=True, text=True).stdout
+    return json.loads(out)
+
+
+def download(repo, artifact, archive):
+    """Download one artifact zip and require GitHub's recorded digest for it."""
+    with open(archive, "wb") as handle:
+        subprocess.run(["gh", "api", "--hostname", HOST, f"repos/{repo}/actions/artifacts/{artifact['id']}/zip"],
+                       check=True, stdout=handle)
+    if "sha256:" + sha256_file(archive) != artifact.get("digest"):
+        raise FrozenError(f"artifact {artifact['id']} does not match GitHub's recorded digest")
+
+
+def extract(archive, directory):
+    os.makedirs(directory)
+    with zipfile.ZipFile(archive) as bundle:
+        for member in bundle.namelist():
+            target = os.path.normpath(os.path.join(directory, member))
+            if not target.startswith(directory + os.sep):
+                raise FrozenError(f"{member}: path leaves the destination")
+        bundle.extractall(directory)
+
+
+GATE_JOB = "build"
+
+
+def job_started(repo, run_id, attempt, name):
+    """started_at of the named job as an attempt lists it, reading every page."""
+    found, page, seen = [], 1, 0
+    while True:
+        listed = gh_json(f"repos/{repo}/actions/runs/{run_id}/attempts/{attempt}/jobs?per_page=50&page={page}")
+        jobs = listed.get("jobs", [])
+        seen += len(jobs)
+        found += [j for j in jobs if j.get("name") == name]
+        if not jobs or seen >= listed.get("total_count", 0):
+            break
+        page += 1
+    if seen != listed.get("total_count") or len(found) != 1 or not found[0].get("started_at"):
+        raise FrozenError(f"run {run_id} attempt {attempt}: no single {name} job in a complete listing")
+    return found[0]["started_at"]
+
+
+def gate_attempt(repo, run):
+    """The attempt in which the build gate actually ran for the run's latest attempt. A rerun of
+    failed jobs copies a reused job into the new attempt with its original started_at, so the
+    earliest attempt with the same started_at is the one that really ran it."""
+    latest = int(run["run_attempt"])
+    started = job_started(repo, run["id"], latest, GATE_JOB)
+    for attempt in range(1, latest):
+        try:
+            if job_started(repo, run["id"], attempt, GATE_JOB) == started:
+                return str(attempt)
+        except FrozenError:
+            continue
+    return str(latest)
+
+
+def accepted_record(repo, run, tmp):
+    """The run's one accepted record, written by the build gate only after every check passed.
+    It names the exact frozen artifact (ID and digest) that run's smoke jobs downloaded."""
+    name = f"accepted-{run['head_sha']}"
+    listed = gh_json(f"repos/{repo}/actions/runs/{run['id']}/artifacts?name={name}&per_page=100")
+    if listed.get("total_count") != len(listed.get("artifacts", [])):
+        raise FrozenError(f"run {run['id']}: artifact listing is incomplete")
+    records = [a for a in listed.get("artifacts", []) if a.get("name") == name]
+    if not records:
+        return None
+    if len(records) != 1 or records[0].get("expired") or (records[0].get("workflow_run") or {}).get("id") != run["id"]:
+        raise FrozenError(f"run {run['id']} has no single unexpired accepted record")
+    archive = os.path.join(tmp, "accepted.zip")
+    download(repo, records[0], archive)
+    extract(archive, os.path.join(tmp, "accepted"))
+    with open(os.path.join(tmp, "accepted", "accepted.json"), encoding="utf-8") as handle:
+        record = json.load(handle)
+    attempt = str(record.get("freeze_attempt", ""))
+    if (record.get("schema") != SCHEMA or record.get("commit") != run["head_sha"]
+            or record.get("run_id") != str(run["id"]) or type(record.get("artifact_id")) is not int
+            or not str(record.get("artifact_digest", "")).startswith("sha256:")
+            or not attempt.isdigit() or not 1 <= int(attempt) <= int(run["run_attempt"])):
+        raise FrozenError(f"run {run['id']}: accepted record does not describe this run")
+    # Review R2-F1: only the record the run's final gate wrote counts, never an earlier attempt's.
+    if record.get("run_attempt") != gate_attempt(repo, run):
+        raise FrozenError(f"run {run['id']}: accepted record is not from the attempt whose gate accepted the run")
+    return record
+
+
+def fetch(dest):
+    """Newest accepted nightly: a successful push run of ci.yaml on main in pipelab-org/pipelock,
+    its accepted record (written by the build gate after every check passed), and exactly the
+    frozen artifact that record names by ID and digest, bound to the same run. Never selected
+    by name: replacing an artifact by name is best effort. Everything is checked in a fresh
+    directory; dest must not exist yet."""
+    repo = REPOSITORY
+    if os.path.lexists(dest):
+        raise FrozenError(f"{dest} already exists; fetch into a new directory")
+    runs = gh_json(f"repos/{repo}/actions/workflows/ci.yaml/runs?branch=main&event=push&status=success&per_page=10")
+    parent = os.path.dirname(os.path.abspath(dest))
+    for run in runs.get("workflow_runs", []):
+        if (run.get("path") != WORKFLOW_PATH or run.get("head_branch") != "main"
+                or run.get("conclusion") != "success" or run["repository"]["full_name"] != repo):
+            continue
+        with tempfile.TemporaryDirectory(dir=parent) as tmp:
+            record = accepted_record(repo, run, tmp)
+            if record is None:
+                continue
+            artifact = gh_json(f"repos/{repo}/actions/artifacts/{record['artifact_id']}")
+            if (artifact.get("id") != record["artifact_id"] or artifact.get("name") != f"frozen-{run['head_sha']}"
+                    or artifact.get("expired") or (artifact.get("workflow_run") or {}).get("id") != run["id"]
+                    or artifact.get("digest") != record["artifact_digest"]):
+                raise FrozenError(f"artifact {record['artifact_id']} is not the one run {run['id']} accepted")
+            archive = os.path.join(tmp, "artifact.zip")
+            download(repo, artifact, archive)
+            staged = os.path.join(tmp, "nightly")
+            extract(archive, staged)
+            manifest = load_manifest(staged, commit=run["head_sha"], run_id=run["id"],
+                                     run_attempt=record["freeze_attempt"])
+            for goos, goarch in TARGETS:
+                _, paths = verify(staged, goos, goarch)
+                if goos != "windows":
+                    # ZIP extraction drops the execute bit; restore it on the verified files.
+                    for path in paths.values():
+                        os.chmod(path, 0o755)
+            os.rename(staged, dest)
+        return run, artifact, manifest
+    raise FrozenError("no accepted main run with a frozen artifact among the newest successful runs")
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = parser.add_subparsers(dest="command", required=True)
+    w = sub.add_parser("write")
+    w.add_argument("dist")
+    w.add_argument("out")
+    for flag in ("--version", "--commit", "--tree", "--go", "--run-id", "--run-attempt"):
+        w.add_argument(flag, required=True)
+    v = sub.add_parser("verify")
+    v.add_argument("directory")
+    v.add_argument("goos")
+    v.add_argument("goarch")
+    for flag in ("--commit", "--version", "--run-id", "--run-attempt"):
+        v.add_argument(flag)
+    f = sub.add_parser("fetch")
+    f.add_argument("dest")
+    args = parser.parse_args(argv)
+    try:
+        if args.command == "write":
+            manifest = write(args.dist, args.out, args.version, args.commit, args.tree, args.go,
+                             args.run_id, args.run_attempt)
+            print(f"{len(manifest['files'])} binaries frozen for {manifest['commit']} as {manifest['version']}")
+        elif args.command == "verify":
+            _, paths = verify(args.directory, args.goos, args.goarch, commit=args.commit, version=args.version,
+                              run_id=args.run_id, run_attempt=args.run_attempt)
+            for build_id in IDS:
+                print(f"{build_id}={paths[build_id]}")
+        else:
+            run, artifact, manifest = fetch(args.dest)
+            print(f"nightly {manifest['version']} from run {run['id']} attempt {run['run_attempt']} "
+                  f"({run['head_sha']}), artifact {artifact['digest']}, all targets verified")
+    except (FrozenError, OSError, KeyError, ValueError, subprocess.CalledProcessError) as exc:
+        print(f"frozen-artifact: {exc}", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

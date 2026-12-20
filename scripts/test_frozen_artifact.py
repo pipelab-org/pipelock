@@ -1,0 +1,439 @@
+#!/usr/bin/env python3
+# Copyright 2026 Pipelock contributors
+# SPDX-License-Identifier: Apache-2.0
+
+"""Contract for the frozen development build: the manifest, its checks and nightly selection."""
+
+from __future__ import annotations
+
+import hashlib
+import io
+import json
+import os
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+import unittest
+import zipfile
+from pathlib import Path
+from unittest import mock
+
+if __package__:
+    from . import frozen_artifact as fa
+else:
+    import frozen_artifact as fa
+
+ROOT = Path(__file__).resolve().parents[1]
+COMMIT = "c" * 40
+
+
+def make_dist(root: Path, skip=(), extra=(), payload=b"bytes"):
+    """A GoReleaser-shaped dist/ with one binary per expected target."""
+    dist = root / "dist"
+    dist.mkdir()
+    artifacts = []
+    for build_id, goos, goarch in sorted(fa.EXPECTED | set(extra)):
+        if (build_id, goos, goarch) in skip:
+            continue
+        folder = dist / f"{build_id}_{goos}_{goarch}"
+        folder.mkdir()
+        binary = folder / fa.binary_name(build_id, goos)
+        binary.write_bytes(payload + f"{build_id}{goos}{goarch}".encode())
+        artifacts.append({"type": "Binary", "path": str(binary), "goos": goos, "goarch": goarch,
+                          "extra": {"ID": build_id}})
+    artifacts.append({"type": "Metadata", "path": str(dist / "metadata.json")})
+    (dist / "artifacts.json").write_text(json.dumps(artifacts))
+    return dist
+
+
+def write(dist: Path, **overrides):
+    args = dict(version="3.8.0-1-gabc", commit=COMMIT, tree="t" * 40, go="go1.26.12", run_id="7", run_attempt="1")
+    args.update(overrides)
+    return fa.write(str(dist), str(dist / "manifest.json"), **args)
+
+
+class Write(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp)
+
+    def test_records_every_expected_target(self):
+        manifest = write(make_dist(self.tmp))
+        self.assertEqual(len(manifest["files"]), 12)
+        self.assertEqual({(f["id"], f["goos"], f["goarch"]) for f in manifest["files"]}, fa.EXPECTED)
+        self.assertTrue(all(len(f["sha256"]) == 64 for f in manifest["files"]))
+
+    def test_missing_target_refuses(self):
+        with self.assertRaisesRegex(fa.FrozenError, "missing build targets"):
+            write(make_dist(self.tmp, skip={("pipelock", "windows", "arm64")}))
+
+    def test_unexpected_target_refuses(self):
+        with self.assertRaisesRegex(fa.FrozenError, "unexpected build target"):
+            write(make_dist(self.tmp, extra={("license-service", "linux", "amd64")}))
+
+    def test_duplicate_target_refuses(self):
+        dist = make_dist(self.tmp)
+        artifacts = json.loads((dist / "artifacts.json").read_text())
+        artifacts.append(dict(artifacts[0]))
+        (dist / "artifacts.json").write_text(json.dumps(artifacts))
+        with self.assertRaisesRegex(fa.FrozenError, "duplicate build target"):
+            write(dist)
+
+    def test_two_targets_cannot_share_one_file(self):
+        # Review R1-F2: twelve labels must be twelve files, each in its own target directory.
+        dist = make_dist(self.tmp)
+        artifacts = json.loads((dist / "artifacts.json").read_text())
+        arm = next(a for a in artifacts if a.get("extra", {}).get("ID") == "pipelock" and a.get("goos") == "darwin" and a["goarch"] == "arm64")
+        amd = next(a for a in artifacts if a.get("extra", {}).get("ID") == "pipelock" and a.get("goos") == "darwin" and a["goarch"] == "amd64")
+        arm["path"] = amd["path"]
+        (dist / "artifacts.json").write_text(json.dumps(artifacts))
+        with self.assertRaisesRegex(fa.FrozenError, "own path"):
+            write(dist)
+
+    def test_unexpected_binary_name_refuses(self):
+        dist = make_dist(self.tmp)
+        artifacts = json.loads((dist / "artifacts.json").read_text())
+        first = Path(artifacts[0]["path"])
+        renamed = first.with_name("other")
+        first.rename(renamed)
+        artifacts[0]["path"] = str(renamed)
+        (dist / "artifacts.json").write_text(json.dumps(artifacts))
+        with self.assertRaisesRegex(fa.FrozenError, "own path"):
+            write(dist)
+
+
+class Verify(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp)
+        self.dist = make_dist(self.tmp)
+        write(self.dist)
+
+    def verify(self, goos="linux", goarch="amd64", **expect):
+        want = dict(commit=COMMIT, version="3.8.0-1-gabc", run_id="7", run_attempt="1")
+        want.update(expect)
+        return fa.verify(str(self.dist), goos, goarch, **want)
+
+    def test_matching_platform_passes(self):
+        _, paths = self.verify("windows", "arm64")
+        self.assertEqual(set(paths), set(fa.IDS))
+        self.assertTrue(paths["pipelock"].endswith("pipelock.exe"))
+
+    def test_changed_bytes_refuse(self):
+        target = self.dist / "pipelock_linux_amd64" / "pipelock"
+        target.write_bytes(b"substituted")
+        with self.assertRaisesRegex(fa.FrozenError, "is not the manifest's"):
+            self.verify()
+
+    def test_other_commit_run_or_attempt_refuses(self):
+        for field, value in (("commit", "d" * 40), ("run_id", "8"), ("run_attempt", "2"), ("version", "3.9.0")):
+            with self.subTest(field=field):
+                with self.assertRaisesRegex(fa.FrozenError, f"manifest {field}"):
+                    self.verify(**{field: value})
+
+    def test_manifest_missing_a_target_refuses(self):
+        manifest = json.loads((self.dist / "manifest.json").read_text())
+        manifest["files"] = [f for f in manifest["files"] if f["goos"] != "darwin"]
+        (self.dist / "manifest.json").write_text(json.dumps(manifest))
+        with self.assertRaisesRegex(fa.FrozenError, "exactly the expected targets"):
+            self.verify()
+
+    def test_manifest_cannot_point_two_targets_at_one_file(self):
+        manifest = json.loads((self.dist / "manifest.json").read_text())
+        amd = next(f for f in manifest["files"] if (f["id"], f["goos"], f["goarch"]) == ("pipelock", "darwin", "amd64"))
+        arm = next(f for f in manifest["files"] if (f["id"], f["goos"], f["goarch"]) == ("pipelock", "darwin", "arm64"))
+        arm["path"], arm["sha256"] = amd["path"], amd["sha256"]
+        (self.dist / "manifest.json").write_text(json.dumps(manifest))
+        with self.assertRaisesRegex(fa.FrozenError, "one file for two targets"):
+            self.verify("darwin", "arm64")
+
+    def test_manifest_path_cannot_leave_the_artifact(self):
+        manifest = json.loads((self.dist / "manifest.json").read_text())
+        for entry in manifest["files"]:
+            if (entry["goos"], entry["goarch"], entry["id"]) == ("linux", "amd64", "pipelock"):
+                entry["path"] = "../outside"
+        (self.dist / "manifest.json").write_text(json.dumps(manifest))
+        with self.assertRaisesRegex(fa.FrozenError, "own path|leaves the artifact"):
+            self.verify()
+
+    def test_relative_directory_verifies(self):
+        # CodeRabbit: a relative directory such as "." must not trip the containment check.
+        cwd = os.getcwd()
+        os.chdir(self.dist)
+        try:
+            _, paths = fa.verify(".", "linux", "amd64", commit=COMMIT)
+        finally:
+            os.chdir(cwd)
+        self.assertTrue(paths["pipelock"].endswith("pipelock_linux_amd64/pipelock"))
+
+    def test_cli_prints_paths_and_fails_closed(self):
+        ok = fa.main(["verify", str(self.dist), "linux", "arm64", "--commit", COMMIT])
+        self.assertEqual(ok, 0)
+        (self.dist / "pipelock-verifier_linux_arm64" / "pipelock-verifier").write_bytes(b"x")
+        self.assertEqual(fa.main(["verify", str(self.dist), "linux", "arm64"]), 1)
+
+
+class Fetch(unittest.TestCase):
+    """Nightly selection with a scripted GitHub API: only the artifact the run's accepted record
+    names, by ID and digest, counts."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp)
+        self.dist = make_dist(self.tmp)
+        write(self.dist, run_id="100", run_attempt="2")
+        self.run = {"id": 100, "run_attempt": 2, "head_sha": COMMIT, "head_branch": "main", "conclusion": "success",
+                    "path": fa.WORKFLOW_PATH, "repository": {"full_name": fa.REPOSITORY}}
+        self.zips = {5: self.bundle()}
+        self.artifacts = {5: {"id": 5, "name": f"frozen-{COMMIT}", "expired": False, "workflow_run": {"id": 100}}}
+        self.record = {"schema": 1, "commit": COMMIT, "run_id": "100", "run_attempt": "2", "freeze_attempt": "2",
+                       "artifact_id": 5}
+        self.total_count = None
+        self.records = None
+        self.gate_started = {1: "2026-12-20T01:00:00Z", 2: "2026-12-20T02:00:00Z"}
+        self.seal()
+
+    def bundle(self, binaries=True):
+        buffer = io.BytesIO()
+        with zipfile.ZipFile(buffer, "w") as bundle:
+            bundle.write(self.dist / "manifest.json", "manifest.json")
+            if binaries:
+                for entry in json.loads((self.dist / "manifest.json").read_text())["files"]:
+                    bundle.write(self.dist / entry["path"], entry["path"])
+        return buffer.getvalue()
+
+    def seal(self):
+        for artifact_id, data in self.zips.items():
+            self.artifacts[artifact_id]["digest"] = "sha256:" + hashlib.sha256(data).hexdigest()
+        self.record.setdefault("artifact_digest", self.artifacts[5]["digest"])
+        buffer = io.BytesIO()
+        with zipfile.ZipFile(buffer, "w") as bundle:
+            bundle.writestr("accepted.json", json.dumps(self.record))
+        self.zips[9] = buffer.getvalue()
+        self.artifacts[9] = {"id": 9, "name": f"accepted-{COMMIT}", "expired": False, "workflow_run": {"id": 100},
+                             "digest": "sha256:" + hashlib.sha256(self.zips[9]).hexdigest()}
+
+    def fetch(self):
+        def fake_run(cmd, check, stdout=None, **kwargs):
+            # CodeRabbit: every download names github.com, never the CLI's default host.
+            self.assertEqual(cmd[:4], ["gh", "api", "--hostname", "github.com"])
+            artifact_id = int(cmd[-1].split("/")[-2])
+            stdout.write(self.zips[artifact_id])
+            return subprocess.CompletedProcess(cmd, 0)
+
+        def api(path):
+            if "/runs?" in path:
+                return {"workflow_runs": [self.run]}
+            if "/jobs?" in path:
+                attempt = int(path.split("/attempts/")[1].split("/")[0])
+                jobs = [{"name": "build-binaries", "started_at": "x"}]
+                if attempt in self.gate_started:
+                    jobs.append({"name": "build", "started_at": self.gate_started[attempt]})
+                total = len(jobs) + getattr(self, "jobs_missing", 0)
+                return {"total_count": total, "jobs": jobs if path.endswith("page=1") else []}
+            if "/artifacts?" in path:
+                self.assertIn(f"artifacts?name=accepted-{COMMIT}&", path)
+                records = self.records if self.records is not None else [self.artifacts[9]]
+                total = self.total_count if self.total_count is not None else len(records)
+                return {"total_count": total, "artifacts": records}
+            return dict(self.artifacts[int(path.rsplit("/", 1)[1])])
+
+        with mock.patch.object(fa, "gh_json", side_effect=api), mock.patch.object(fa.subprocess, "run", fake_run):
+            return fa.fetch(str(self.tmp / "nightly"))
+
+    def test_accepted_artifact_is_fetched_and_verified(self):
+        run, artifact, manifest = self.fetch()
+        self.assertEqual((run["id"], artifact["id"], manifest["commit"]), (100, 5, COMMIT))
+        self.assertTrue((self.tmp / "nightly" / "manifest.json").exists())
+        # CodeRabbit: the fetched unix binaries are runnable, not stripped of their execute bit.
+        linux = self.tmp / "nightly" / "pipelock_linux_amd64" / "pipelock"
+        self.assertTrue(os.access(linux, os.X_OK))
+
+    def test_older_artifact_with_the_same_name_is_never_used(self):
+        # Review R2-F1: a failed best-effort replacement leaves an older frozen-<sha>; the record
+        # names the artifact smoke actually checked, so the older one is never selected.
+        self.zips[4] = self.bundle()
+        self.artifacts[4] = {"id": 4, "name": f"frozen-{COMMIT}", "expired": False, "workflow_run": {"id": 100}}
+        self.seal()
+        run, artifact, manifest = self.fetch()
+        self.assertEqual(artifact["id"], 5)
+
+    def test_accepted_artifact_gone_refuses_instead_of_falling_back(self):
+        self.artifacts[5]["expired"] = True
+        with self.assertRaisesRegex(fa.FrozenError, "not the one run 100 accepted"):
+            self.fetch()
+        self.assertFalse((self.tmp / "nightly").exists())
+
+    def test_record_digest_or_run_mismatch_refuses(self):
+        for field, value, message in (("artifact_digest", "sha256:" + "0" * 64, "not the one run 100 accepted"),
+                                      ("run_id", "99", "does not describe this run"),
+                                      ("commit", "d" * 40, "does not describe this run"),
+                                      ("freeze_attempt", "3", "does not describe this run"),
+                                      ("artifact_id", "5", "does not describe this run")):
+            with self.subTest(field=field):
+                original = self.record[field]
+                self.record[field] = value
+                self.seal()
+                with self.assertRaisesRegex(fa.FrozenError, message):
+                    self.fetch()
+                self.record[field] = original
+                self.seal()
+
+    def test_artifact_bound_to_another_run_refuses(self):
+        self.artifacts[5]["workflow_run"] = {"id": 99}
+        with self.assertRaisesRegex(fa.FrozenError, "not the one run 100 accepted"):
+            self.fetch()
+
+    def test_downloaded_bytes_must_match_githubs_digest(self):
+        self.zips[5] = self.bundle(binaries=False)
+        with self.assertRaisesRegex(fa.FrozenError, "recorded digest"):
+            self.fetch()
+        self.assertFalse((self.tmp / "nightly").exists())
+
+    def test_run_without_an_accepted_record_is_skipped(self):
+        self.records = []
+        with self.assertRaisesRegex(fa.FrozenError, "no accepted main run"):
+            self.fetch()
+
+    def test_truncated_or_duplicate_record_listing_refuses(self):
+        # Review R2-F2.
+        self.total_count = 2
+        with self.assertRaisesRegex(fa.FrozenError, "listing is incomplete"):
+            self.fetch()
+        self.total_count = None
+        self.records = [self.artifacts[9], dict(self.artifacts[9], id=10)]
+        with self.assertRaisesRegex(fa.FrozenError, "no single unexpired accepted record"):
+            self.fetch()
+
+    def test_rerun_of_failed_jobs_keeps_the_freezing_attempt(self):
+        # Review R1-F3: attempt 3 reran only failed jobs, including the gate; the freeze is attempt 2's.
+        self.run["run_attempt"] = 3
+        self.record["run_attempt"] = "3"
+        self.gate_started[3] = "2026-12-20T03:00:00Z"
+        self.seal()
+        run, artifact, manifest = self.fetch()
+        self.assertEqual(manifest["run_attempt"], "2")
+
+    def test_rerun_that_reused_the_gate_keeps_its_record(self):
+        # Attempt 3 reran a job the gate does not need; GitHub copies the gate with attempt 2's start.
+        self.run["run_attempt"] = 3
+        self.gate_started[3] = self.gate_started[2]
+        run, artifact, manifest = self.fetch()
+        self.assertEqual(artifact["id"], 5)
+
+    def test_older_record_after_a_newer_gate_ran_refuses(self):
+        # Review round 4: full retry 3 ran the gate again, but only attempt 2's record survived.
+        self.run["run_attempt"] = 3
+        self.gate_started[3] = "2026-12-20T03:00:00Z"
+        with self.assertRaisesRegex(fa.FrozenError, "not from the attempt whose gate accepted"):
+            self.fetch()
+
+    def test_truncated_job_listing_refuses(self):
+        # The gate is listed, but GitHub reports more jobs than it returned.
+        self.jobs_missing = 1
+        with self.assertRaisesRegex(fa.FrozenError, "no single build job in a complete listing"):
+            self.fetch()
+
+    def test_incomplete_job_listing_refuses(self):
+        self.gate_started = {1: "a"}
+        with self.assertRaisesRegex(fa.FrozenError, "no single build job"):
+            self.fetch()
+
+    def test_manifest_from_another_attempt_refuses(self):
+        self.run["run_attempt"] = 3
+        self.gate_started[3] = self.gate_started[2]
+        self.record["freeze_attempt"] = "3"
+        self.seal()
+        with self.assertRaisesRegex(fa.FrozenError, "manifest run_attempt"):
+            self.fetch()
+
+    def test_existing_destination_is_never_reused(self):
+        # Review R1-F1.
+        (self.tmp / "nightly").mkdir()
+        with self.assertRaisesRegex(fa.FrozenError, "already exists"):
+            self.fetch()
+
+    def test_other_workflow_branch_or_repository_is_never_selected(self):
+        for field, value in (("path", ".github/workflows/other.yaml"), ("head_branch", "feature"),
+                             ("repository", {"full_name": "someone/fork"}), ("conclusion", "failure")):
+            with self.subTest(field=field):
+                original = self.run[field]
+                self.run[field] = value
+                with self.assertRaisesRegex(fa.FrozenError, "no accepted main run"):
+                    self.fetch()
+                self.run[field] = original
+
+    def test_metadata_requests_name_github_com(self):
+        calls = []
+        def fake_run(cmd, check, capture_output=True, text=True):
+            calls.append(cmd)
+            return subprocess.CompletedProcess(cmd, 0, stdout="{}")
+        with mock.patch.object(fa.subprocess, "run", fake_run):
+            fa.gh_json("repos/x")
+        self.assertEqual(calls[0][:4], ["gh", "api", "--hostname", "github.com"])
+
+    def test_trusted_repository_cannot_be_overridden(self):
+        # Review R1-F5.
+        import inspect
+        self.assertEqual(list(inspect.signature(fa.fetch).parameters), ["dest"])
+        with self.assertRaises(SystemExit):
+            fa.main(["fetch", str(self.tmp / "x"), "--repo", "someone/fork"])
+
+
+class Workflow(unittest.TestCase):
+    """ci.yaml wires the freeze into required build evidence without secrets."""
+
+    def setUp(self):
+        import yaml
+        self.jobs = yaml.safe_load((ROOT / ".github" / "workflows" / "ci.yaml").read_text())["jobs"]
+
+    def test_freeze_is_unprivileged_and_required(self):
+        freeze, smoke, build = self.jobs["freeze"], self.jobs["artifact-smoke"], self.jobs["build"]
+        self.assertEqual(freeze["permissions"], {"contents": "read"})
+        self.assertNotIn("secrets.", json.dumps(freeze))
+        self.assertNotIn("secrets.", json.dumps(smoke))
+        self.assertIn("freeze", build["needs"])
+        self.assertIn("artifact-smoke", build["needs"])
+        script = build["steps"][0]["run"]
+        self.assertIn('"$FREEZE_RESULT"', script)
+        self.assertIn('"$ARTIFACT_SMOKE_RESULT"', script)
+
+    def test_smoke_binds_the_freezing_attempt_and_strips_carriage_returns(self):
+        # Review R1-F3 and R1-F4.
+        steps = self.jobs["artifact-smoke"]["steps"]
+        download = next(s for s in steps if "download-artifact" in s.get("uses", ""))
+        # Review R2-F1: by the exact uploaded ID, never by name.
+        self.assertNotIn("name", download["with"])
+        self.assertEqual(download["with"]["artifact-ids"], "${{ needs.freeze.outputs.artifact_id }}")
+        self.assertEqual(download["with"]["digest-mismatch"], "error")
+        self.assertEqual(self.jobs["freeze"]["outputs"]["artifact_id"], "${{ steps.upload.outputs.artifact-id }}")
+        gate = self.jobs["build"]["steps"]
+        record = next(s for s in gate if s.get("name") == "Record the accepted frozen artifact")
+        self.assertEqual(record["env"]["FROZEN_ID"], "${{ needs.freeze.outputs.artifact_id }}")
+        # CodeRabbit: only a main push writes the record a nightly fetch reads.
+        main_push = "github.event_name == 'push' && github.ref == 'refs/heads/main'"
+        self.assertIn(main_push, record["if"])
+        self.assertGreater(gate.index(record), 0)  # after the gate step
+        upload = gate[gate.index(record) + 1]
+        self.assertEqual(upload["with"]["name"], "accepted-${{ github.sha }}")
+        self.assertIn(main_push, upload["if"])
+        run = next(s for s in steps if s.get("name") == "Check and run the frozen bytes")
+        self.assertEqual(run["env"]["ATTEMPT_WANT"], "${{ needs.freeze.outputs.attempt }}")
+        self.assertIn('--run-attempt "$ATTEMPT_WANT" | tr -d \'\\r\'', run["run"])
+
+    def test_smoke_covers_every_shipped_platform(self):
+        matrix = self.jobs["artifact-smoke"]["strategy"]["matrix"]["include"]
+        self.assertEqual({(m["goos"], m["goarch"]) for m in matrix}, set(fa.TARGETS))
+
+    def test_snapshot_version_comes_from_git_version(self):
+        import yaml
+        config = yaml.safe_load((ROOT / ".goreleaser.yaml").read_text())
+        self.assertEqual(config["snapshot"]["version_template"], "{{ .Env.PIPELOCK_SNAPSHOT_VERSION }}")
+        build_step = next(s for s in self.jobs["freeze"]["steps"] if s.get("name") == "Build the public targets once")
+        self.assertIn('PIPELOCK_SNAPSHOT_VERSION="$(./scripts/git-version.sh)"', build_step["run"])
+
+
+if __name__ == "__main__":
+    unittest.main()

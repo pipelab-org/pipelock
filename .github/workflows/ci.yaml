@@ -2447,6 +2447,174 @@ jobs:
           GOOS=windows GOARCH=amd64 go build -tags enterprise -trimpath -o /tmp/pipelock-windows-amd64.exe ./cmd/pipelock
           GOOS=windows GOARCH=arm64 go build -tags enterprise -trimpath -o /tmp/pipelock-windows-arm64.exe ./cmd/pipelock
 
+  # One development build per commit, frozen. The public release targets
+  # (pipelock and pipelock-verifier on six platforms) are built once with the
+  # pinned Go and GoReleaser and the release build flags, and
+  # scripts/frozen_artifact.py records each binary's SHA-256 against an
+  # inventory it holds independently of GoReleaser's output. No secrets: the
+  # binaries embed no keyrings and carry scripts/git-version.sh's development
+  # version, so they are development evidence, never a release candidate.
+  # build-binaries above keeps the OSS build and its checks. artifact-smoke runs
+  # exactly these bytes on each platform. A green main push run's frozen
+  # artifact is the opt-in nightly (scripts/frozen_artifact.py fetch).
+  freeze:
+    needs: [security-scan, changed-files]
+    # Skipped only where build-binaries is: a documentation-only pull request or
+    # a merge group whose tree a green pull request run already tested.
+    if: ${{ !cancelled() && needs.security-scan.result == 'success' && needs.changed-files.outputs.docs_only != 'true' && needs.changed-files.outputs.queue_tree_tested != 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    # Smoke and the accepted record use the exact artifact ID and digest this
+    # upload returned, never the name: replacing an artifact by name is best
+    # effort, so a name can still resolve to an older upload. A rerun of failed
+    # jobs reuses a successful freeze, so smoke binds the manifest to the attempt
+    # that froze, not its own.
+    outputs:
+      version: ${{ steps.manifest.outputs.version }}
+      attempt: ${{ steps.manifest.outputs.attempt }}
+      artifact_id: ${{ steps.upload.outputs.artifact-id }}
+      artifact_digest: ${{ steps.upload.outputs.artifact-digest }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
+        with:
+          go-version: '1.26.12'
+          check-latest: true
+          cache: false
+
+      - name: Verify Go version
+        run: test "$(go env GOVERSION)" = "go1.26.12"
+
+      # The same archive and digest as release.yaml's release-build.
+      - name: Install and verify GoReleaser
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GORELEASER_VERSION: v2.15.4
+          GORELEASER_LINUX_AMD64_SHA256: aae00c71a4a6d55e08cce9273a1516bdce33c1e07cffb7e502fa6fec4377dede
+        run: |
+          set -euo pipefail
+          tool_dir="$RUNNER_TEMP/goreleaser-${GORELEASER_VERSION}"
+          mkdir -p "$tool_dir"
+          gh release download "$GORELEASER_VERSION" \
+            --repo goreleaser/goreleaser \
+            --pattern goreleaser_Linux_x86_64.tar.gz \
+            --dir "$tool_dir"
+          printf '%s  %s\n' \
+            "$GORELEASER_LINUX_AMD64_SHA256" \
+            "$tool_dir/goreleaser_Linux_x86_64.tar.gz" | sha256sum --check
+          tar -xzf "$tool_dir/goreleaser_Linux_x86_64.tar.gz" -C "$tool_dir"
+          got="$($tool_dir/goreleaser --version | awk '/^GitVersion:/ { print $2 }')"
+          test "$got" = "${GORELEASER_VERSION#v}"
+          echo "$tool_dir" >> "$GITHUB_PATH"
+
+      # Development keyrings are empty, as in build-binaries; release-build
+      # alone embeds the real public keyrings.
+      - name: Build the public targets once
+        env:
+          LICENSE_PUBLIC_KEY: ''
+          RULES_KEYRING_HEX: ''
+          RELEASE_KEYRING_HEX: ''
+        run: |
+          set -euo pipefail
+          PIPELOCK_SNAPSHOT_VERSION="$(./scripts/git-version.sh)"
+          GOVERSION="$(go env GOVERSION)"
+          export PIPELOCK_SNAPSHOT_VERSION GOVERSION
+          goreleaser build --snapshot --clean --id pipelock --id pipelock-verifier
+
+      - name: Write the digest manifest
+        id: manifest
+        run: |
+          set -euo pipefail
+          version="$(./scripts/git-version.sh)"
+          python3 scripts/frozen_artifact.py write dist dist/manifest.json \
+            --version "$version" --commit "$GITHUB_SHA" --tree "$(git rev-parse 'HEAD^{tree}')" \
+            --go "$(go env GOVERSION)" --run-id "$GITHUB_RUN_ID" --run-attempt "$GITHUB_RUN_ATTEMPT"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "attempt=$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
+          printf 'manifest sha256 %s\n' "$(sha256sum dist/manifest.json | cut -d' ' -f1)" | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        id: upload
+        with:
+          name: frozen-${{ github.sha }}
+          overwrite: true
+          path: |
+            dist/manifest.json
+            dist/*/pipelock
+            dist/*/pipelock.exe
+            dist/*/pipelock-verifier
+            dist/*/pipelock-verifier.exe
+          if-no-files-found: error
+          retention-days: 30
+
+  # Runs the frozen bytes, never a rebuild, natively on every platform a
+  # release ships. The manifest must name this commit, run and attempt and list
+  # exactly the expected targets, and each file must match its digest.
+  artifact-smoke:
+    needs: [freeze]
+    if: ${{ !cancelled() && needs.freeze.result == 'success' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {os: ubuntu-latest, goos: linux, goarch: amd64}
+          - {os: ubuntu-26.04-arm, goos: linux, goarch: arm64}
+          - {os: macos-latest, goos: darwin, goarch: arm64}
+          - {os: macos-26-intel, goos: darwin, goarch: amd64}
+          - {os: windows-latest, goos: windows, goarch: amd64}
+          - {os: windows-11-arm, goos: windows, goarch: arm64}
+    name: artifact-smoke (${{ matrix.goos }}/${{ matrix.goarch }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.freeze.outputs.artifact_id }}
+          merge-multiple: true
+          digest-mismatch: error
+          path: ${{ runner.temp }}/frozen
+
+      - name: Check and run the frozen bytes
+        shell: bash
+        env:
+          FROZEN: ${{ runner.temp }}/frozen
+          GOOS_WANT: ${{ matrix.goos }}
+          GOARCH_WANT: ${{ matrix.goarch }}
+          VERSION_WANT: ${{ needs.freeze.outputs.version }}
+          ATTEMPT_WANT: ${{ needs.freeze.outputs.attempt }}
+        run: |
+          set -euo pipefail
+          py="$(command -v python3 || command -v python)"
+          paths="$("$py" scripts/frozen_artifact.py verify "$FROZEN" "$GOOS_WANT" "$GOARCH_WANT" \
+            --commit "$GITHUB_SHA" --version "$VERSION_WANT" \
+            --run-id "$GITHUB_RUN_ID" --run-attempt "$ATTEMPT_WANT" | tr -d '\r')"
+          pipelock="$(printf '%s\n' "$paths" | sed -n 's/^pipelock=//p')"
+          verifier="$(printf '%s\n' "$paths" | sed -n 's/^pipelock-verifier=//p')"
+          test -f "$pipelock" && test -f "$verifier"
+          chmod +x "$pipelock" "$verifier"
+          got="$("$pipelock" --version | head -1 | tr -d '\r')"
+          test "$got" = "pipelock version $VERSION_WANT" || { echo "::error::version stamp: $got"; exit 1; }
+          "$verifier" --help > /dev/null
+          count=0
+          for config in configs/*.yaml; do
+            "$pipelock" check --config "$config" > /dev/null
+            count=$((count + 1))
+          done
+          test "$count" -gt 0
+          echo "frozen $GOOS_WANT/$GOARCH_WANT bytes ran: version, verifier and $count shipped configs"
+
   # The /review caller calls a reusable workflow in pipelab-org/agent-review,
   # so without this job nothing here notices the caller drifting: inherited or
   # extra secrets, a branch instead of a commit, another repository, or wider
@@ -2578,7 +2746,7 @@ jobs:
   # so a compilation failure cannot present as a successful required build check.
   # The agent review caller contract flows through it too and never skips.
   build:
-    needs: [security-scan, changed-files, test-go126, test-go127, lint, lint-enterprise, lint-policy, config-examples, test-cross-target, helm, build-binaries, agent-review-contract, benchmark-smoke]
+    needs: [security-scan, changed-files, test-go126, test-go127, lint, lint-enterprise, lint-policy, config-examples, test-cross-target, helm, build-binaries, freeze, artifact-smoke, agent-review-contract, benchmark-smoke]
     if: ${{ always() }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -2597,6 +2765,8 @@ jobs:
           BENCHMARK_SMOKE_RESULT: ${{ needs.benchmark-smoke.result }}
           BENCHMARK_SMOKE_REQUIRED: ${{ needs.changed-files.outputs.benchmark_smoke }}
           BUILD_BINARIES_RESULT: ${{ needs.build-binaries.result }}
+          FREEZE_RESULT: ${{ needs.freeze.result }}
+          ARTIFACT_SMOKE_RESULT: ${{ needs.artifact-smoke.result }}
           AGENT_REVIEW_CONTRACT_RESULT: ${{ needs.agent-review-contract.result }}
           CHANGED_FILES_RESULT: ${{ needs.changed-files.result }}
           DOCS_ONLY: ${{ needs.changed-files.outputs.docs_only }}
@@ -2660,7 +2830,9 @@ jobs:
             "$LINT_ENTERPRISE_RESULT" \
             "$CROSS_TARGET_RESULT" \
             "$HELM_RESULT" \
-            "$BUILD_BINARIES_RESULT"; do
+            "$BUILD_BINARIES_RESULT" \
+            "$FREEZE_RESULT" \
+            "$ARTIFACT_SMOKE_RESULT"; do
             if [ "$result" = skipped ] && { [ "$docs_skip_ok" = true ] || [ "$tree_skip_ok" = true ]; }; then
               continue
             fi
@@ -2669,6 +2841,37 @@ jobs:
               exit 1
             fi
           done
+
+      # Only after the gate above passed, and only on a main push (the only
+      # runs a nightly fetch reads): name the exact frozen artifact this run
+      # accepted. A nightly fetch resolves the build through this record, by
+      # artifact ID and digest, and never by name.
+      - name: Record the accepted frozen artifact
+        if: ${{ needs.freeze.result == 'success' && github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+        env:
+          FROZEN_ID: ${{ needs.freeze.outputs.artifact_id }}
+          FROZEN_DIGEST: ${{ needs.freeze.outputs.artifact_digest }}
+          FROZEN_ATTEMPT: ${{ needs.freeze.outputs.attempt }}
+        run: |
+          set -euo pipefail
+          digest="${FROZEN_DIGEST#sha256:}"
+          [[ "$FROZEN_ID" =~ ^[0-9]+$ && "$digest" =~ ^[0-9a-f]{64}$ && "$FROZEN_ATTEMPT" =~ ^[0-9]+$ ]] || {
+            echo "freeze reported no artifact identity" >&2
+            exit 1
+          }
+          mkdir -p "$RUNNER_TEMP/accepted"
+          printf '{"schema": 1, "commit": "%s", "run_id": "%s", "run_attempt": "%s", "freeze_attempt": "%s", "artifact_id": %s, "artifact_digest": "sha256:%s"}\n' \
+            "$GITHUB_SHA" "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" "$FROZEN_ATTEMPT" "$FROZEN_ID" "$digest" \
+            > "$RUNNER_TEMP/accepted/accepted.json"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ needs.freeze.result == 'success' && github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+        with:
+          name: accepted-${{ github.sha }}
+          path: ${{ runner.temp }}/accepted/accepted.json
+          overwrite: true
+          if-no-files-found: error
+          retention-days: 30
 
       # Only after the gate above passed: record the tree this pull request run
       # proved, so a merge group with the identical tree can reuse the result.
