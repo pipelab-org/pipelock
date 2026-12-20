@@ -144,26 +144,28 @@ func (w *walk) gzip(input *contextBytes, depth int) error {
 		return fmt.Errorf("reading gzip header: %w", err)
 	}
 	defer func() { _ = reader.Close() }()
-	var firstErr error
+	var combined []byte
 	for {
 		if err := w.useEntry(); err != nil {
+			_ = w.addStream(combined, depth)
 			return err
 		}
 		reader.Multistream(false)
 		if err := w.metadata(reader.Name, reader.Comment, string(reader.Extra)); err != nil {
+			_ = w.addStream(combined, depth)
 			return err
 		}
 		data, readErr := w.read(reader)
-		if err := w.addStream(data, depth); err != nil && firstErr == nil {
-			firstErr = err
-		}
+		combined = append(combined, data...)
 		if readErr != nil {
+			_ = w.addStream(combined, depth)
 			return fmt.Errorf("reading gzip member: %w", readErr)
 		}
 		if input.source.Len() == 0 {
-			return firstErr
+			return w.addStream(combined, depth)
 		}
 		if err := reader.Reset(input); err != nil {
+			_ = w.addStream(combined, depth)
 			return fmt.Errorf("reading subsequent gzip header: %w", err)
 		}
 	}

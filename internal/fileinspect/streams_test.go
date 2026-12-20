@@ -81,18 +81,20 @@ func TestInspectStreamFormats(t *testing.T) {
 	}
 	gzipMembers := append(gzipFixture(t, []byte(streamNote), "first"), gzipFixture(t, []byte("second member"), "second")...)
 	pax := tarFixture(t, tar.FormatPAX)
+	splitTarGzip := append(gzipFixture(t, pax[:len(pax)/2], "part1"), gzipFixture(t, pax[len(pax)/2:], "part2")...)
 	for _, tc := range []struct {
 		name  string
 		data  []byte
 		texts []string
 	}{
-		{"gzip", gzipMembers, []string{streamNote, "second member", "first", "first comment", "first extra", "second", "second comment", "second extra"}},
+		{"gzip", gzipMembers, []string{streamNote + "second member", "first", "first comment", "first extra", "second", "second comment", "second extra"}},
 		{"zlib", zlibFixture(t, []byte(streamNote)), []string{streamNote}},
 		{"bzip2", bzip, []string{streamNote + "\n"}},
 		{"ustar", tarFixture(t, tar.FormatUSTAR), []string{streamNote, "notes.txt", "reference"}},
 		{"gnu", tarFixture(t, tar.FormatGNU), []string{streamNote, "notes.txt", "reference"}},
 		{"pax", pax, []string{streamNote, "record value"}},
 		{"tar in gzip", gzipFixture(t, pax, "package"), []string{streamNote, "record value", "package"}},
+		{"split tar across gzip members", splitTarGzip, []string{streamNote, "record value", "part1", "part2"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			r := Inspect(t.Context(), tc.data, Limits{1 << 20, 5})

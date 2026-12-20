@@ -24,13 +24,20 @@ import (
 
 func compressedScannerText(t *testing.T, text string) string {
 	t.Helper()
+	return compressedScannerGzipMembers(t, text)
+}
+
+func compressedScannerGzipMembers(t *testing.T, parts ...string) string {
+	t.Helper()
 	var buf bytes.Buffer
-	w := gzip.NewWriter(&buf)
-	if _, err := w.Write([]byte(text)); err != nil {
-		t.Fatal(err)
-	}
-	if err := w.Close(); err != nil {
-		t.Fatal(err)
+	for _, part := range parts {
+		w := gzip.NewWriter(&buf)
+		if _, err := w.Write([]byte(part)); err != nil {
+			t.Fatal(err)
+		}
+		if err := w.Close(); err != nil {
+			t.Fatal(err)
+		}
 	}
 	return base64.StdEncoding.EncodeToString(buf.Bytes())
 }
@@ -443,5 +450,39 @@ func TestCompressionWalkOversizedView(t *testing.T) {
 	w.inspect(coincidence, 0, 0, 0)
 	if w.issue.kind != "" || w.issue.limited {
 		t.Fatalf("oversized coincidental header refused: %+v", w.issue)
+	}
+}
+
+func TestDLPCompressedGzipMultiMemberBoundaryParity(t *testing.T) {
+	cfg := config.Defaults()
+	cfg.Internal = nil
+	cfg.DLP.Patterns = append(cfg.DLP.Patterns, config.DLPPattern{
+		Name:     "MultiMemberPhrase",
+		Regex:    `blue note continued`,
+		Severity: config.SeverityHigh,
+	})
+	s, err := New(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	single := compressedScannerGzipMembers(t, "blue note continued")
+	split := compressedScannerGzipMembers(t, "blue note ", "continued")
+	for _, tc := range []struct {
+		name string
+		wire string
+	}{
+		{"single-member", single},
+		{"multi-member", split},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			out := s.ScanTextForDLP(t.Context(), tc.wire)
+			if out.Clean || len(out.Matches) == 0 {
+				t.Fatalf("outbound DLP missed %s gzip phrase: %+v", tc.name, out)
+			}
+			in := s.ScanTextForDLPInbound(t.Context(), tc.wire)
+			if in.Clean || len(in.Matches) == 0 {
+				t.Fatalf("inbound DLP missed %s gzip phrase: %+v", tc.name, in)
+			}
+		})
 	}
 }
