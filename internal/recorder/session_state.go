@@ -17,27 +17,28 @@ import (
 // SessionState is the mutable chain/file/checkpoint state of one acquired
 // receipt shard. The directory ceremony and signer remain on Recorder.
 type SessionState struct {
-	writeMu             sync.Mutex
-	sessionID           string
-	seq                 uint64
-	prevHash            string
-	writer              *bufio.Writer
-	file                *os.File
-	runPresence         *os.File
-	evidenceDir         os.FileInfo
-	fileEntryCount      int
-	fileSeqStart        uint64
-	fileGeneration      uint64
-	checkpointThreshold uint64
-	sinceCheckpoint     uint64
-	firstSeqInSpan      uint64
-	durableBatch        *durableBatch
-	durableSyncing      bool
-	durablePending      map[uint64]int
-	lastFileName        string
-	lastFileSize        int64
-	durableFailure      error
-	lastDurableTicket   *DurableTicket
+	writeMu               sync.Mutex
+	sessionID             string
+	seq                   uint64
+	prevHash              string
+	writer                *bufio.Writer
+	file                  *os.File
+	runPresence           *os.File
+	evidenceDir           os.FileInfo
+	fileEntryCount        int
+	fileSeqStart          uint64
+	fileGeneration        uint64
+	checkpointThreshold   uint64
+	sinceCheckpoint       uint64
+	firstSeqInSpan        uint64
+	durableBatch          *durableBatch
+	durableSyncing        bool
+	durablePending        map[uint64]int
+	lastFileName          string
+	lastFileSize          int64
+	durableFailure        error
+	lastDurableTicket     *DurableTicket
+	firstUnnotifiedTicket *DurableTicket
 }
 
 // GroupGateEntryType marks the first entry of each grouped run session.
@@ -96,6 +97,7 @@ func (r *Recorder) saveSessionStateLocked(state *SessionState) {
 	state.lastFileSize = r.lastFileSize
 	state.durableFailure = r.durableFailure
 	state.lastDurableTicket = r.lastDurableTicket
+	state.firstUnnotifiedTicket = r.firstUnnotifiedTicket
 }
 
 func (r *Recorder) loadSessionStateLocked(state *SessionState) {
@@ -120,6 +122,7 @@ func (r *Recorder) loadSessionStateLocked(state *SessionState) {
 	r.lastFileSize = state.lastFileSize
 	r.durableFailure = state.durableFailure
 	r.lastDurableTicket = state.lastDurableTicket
+	r.firstUnnotifiedTicket = state.firstUnnotifiedTicket
 }
 
 func (r *Recorder) clearSessionStateLocked() {
@@ -144,6 +147,7 @@ func (r *Recorder) clearSessionStateLocked() {
 	r.lastFileSize = 0
 	r.durableFailure = nil
 	r.lastDurableTicket = nil
+	r.firstUnnotifiedTicket = nil
 }
 
 func validGroupRunSession(session string) bool {

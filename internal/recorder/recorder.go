@@ -253,8 +253,11 @@ type Recorder struct {
 	// earlier run cannot lose that error after recovery resets active state.
 	abandonedFailures map[string]error
 	// lastDurableTicket is the most recent ticket on the active stream; the
-	// next ticket finishes after it.
-	lastDurableTicket *DurableTicket
+	// next ticket finishes after it. firstUnnotifiedTicket is the oldest
+	// durable ticket on the active stream that has not yet been delivered to
+	// EntryObserver. Both are guarded by mu.
+	lastDurableTicket     *DurableTicket
+	firstUnnotifiedTicket *DurableTicket
 
 	fsyncErrorsGated atomic.Uint64
 }
@@ -694,25 +697,45 @@ func (r *Recorder) confirmDurableWrite(pending durableWrite) error {
 func (r *Recorder) finishDurableWrite(ticket *DurableTicket) error {
 	written := ticket.pending.written
 	r.mu.Lock()
-	r.notifyObserver(written)
+	r.notifyDurableTicketLocked(ticket)
 	// This ticket's own batch already passed File.Sync, and ticket.prev has
-	// already finished so observer order matches the chain. Defer threshold
-	// maintenance while a later durable ticket is still outstanding on this
-	// stream: writing a checkpoint here would cover unnotified later entries
-	// and deliver the checkpoint to EntryObserver ahead of them. Once the
-	// latest durable ticket finishes notifying, it runs maintenance for the
-	// whole span.
+	// already finished so observer order matches the chain. Only run
+	// post-record maintenance when this session still owns the stream and a
+	// checkpoint or rotation threshold is reached; a failure latched by a
+	// later sibling batch must not fail an already-confirmed below-threshold
+	// ticket or suppress its observer notification.
 	var err error
-	if r.lastDurableTicket == ticket &&
-		(written.SessionID == "" || r.sessionID == written.SessionID) &&
+	if (written.SessionID == "" || r.sessionID == written.SessionID) &&
 		(r.sinceCheckpoint >= r.checkpointThreshold || r.fileEntryCount >= r.cfg.MaxEntriesPerFile) {
-		err = r.runPostRecordMaintenanceForTicketLocked(written.SessionID, ticket)
+		err = r.runPostRecordMaintenanceLocked(written.SessionID)
 	}
 	if r.lastDurableTicket == ticket {
 		r.lastDurableTicket = nil
 	}
 	r.mu.Unlock()
 	return err
+}
+
+func (r *Recorder) notifyDurableTicketLocked(ticket *DurableTicket) {
+	if ticket.notified {
+		return
+	}
+	ticket.notified = true
+	if r.firstUnnotifiedTicket == ticket {
+		r.firstUnnotifiedTicket = ticket.next
+	}
+	ticket.next = nil
+	r.notifyObserver(ticket.pending.written)
+}
+
+func (r *Recorder) flushConfirmedUnnotifiedTicketsLocked() {
+	for r.firstUnnotifiedTicket != nil {
+		ticket := r.firstUnnotifiedTicket
+		if r.durablePending[ticket.pending.generation] > 0 {
+			break
+		}
+		r.notifyDurableTicketLocked(ticket)
+	}
 }
 
 // RecordDecision writes a signed decision record through the standard entry
@@ -1041,10 +1064,6 @@ func (r *Recorder) checkMaintenanceSessionLocked(sessionID string) (bool, error)
 // blocking behind unrelated pending writes; any already-latched failure or
 // post-wait failure on sessionID fails closed with ErrDurabilityInherited.
 func (r *Recorder) runPostRecordMaintenanceLocked(sessionID string) error {
-	return r.runPostRecordMaintenanceForTicketLocked(sessionID, nil)
-}
-
-func (r *Recorder) runPostRecordMaintenanceForTicketLocked(sessionID string, ticket *DurableTicket) error {
 	owned, err := r.checkMaintenanceSessionLocked(sessionID)
 	if !owned || err != nil {
 		return err
@@ -1060,11 +1079,6 @@ func (r *Recorder) runPostRecordMaintenanceForTicketLocked(sessionID string, tic
 	owned, err = r.checkMaintenanceSessionLocked(sessionID)
 	if !owned || err != nil {
 		return err
-	}
-	if ticket != nil && r.lastDurableTicket != ticket {
-		// A newer durable ticket was appended while r.mu was released; defer
-		// checkpoint and rotation until that ticket notifies the observer.
-		return nil
 	}
 	if r.sinceCheckpoint >= r.checkpointThreshold {
 		if err := r.checkpointLocked(); err != nil {
@@ -1325,6 +1339,10 @@ func (r *Recorder) checkpointLocked() error {
 		// r.mu. Never append an empty checkpoint with an inverted span.
 		return nil
 	}
+	// All pending syncs for this generation have succeeded. Deliver any
+	// confirmed durable tickets that have not yet reached EntryObserver so the
+	// checkpoint covering their span never arrives ahead of them.
+	r.flushConfirmedUnnotifiedTicketsLocked()
 	cpDetail := CheckpointDetail{
 		EntryCount: r.sinceCheckpoint,
 		FirstSeq:   r.firstSeqInSpan,
@@ -1598,6 +1616,7 @@ func (r *Recorder) resumeSessionLocked(sessionID string) error {
 	// an earlier sync failure no longer leaves an unconfirmed prefix behind it.
 	r.durableFailure = nil
 	r.lastDurableTicket = nil
+	r.firstUnnotifiedTicket = nil
 	return nil
 }
 

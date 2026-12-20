@@ -1961,6 +1961,7 @@ func TestAbandonedRunMaintenanceRefusesPromptlyWhileSuccessorSyncPending(t *test
 					t.Fatal(err)
 				}
 				t.Cleanup(func() {
+					locker.Release()
 					unblockA()
 					_ = goodTicket.Wait()
 					_ = failTicket.Wait()
@@ -2172,18 +2173,19 @@ func TestPostRecordMaintenanceFastFailsWhenDurabilityAlreadyFailed(t *testing.T)
 	}
 }
 
-// A durable ticket whose own batch already passed File.Sync must notify the
-// EntryObserver and return nil even when a later sibling batch fails before
-// the earlier ticket runs finishDurableWrite. Because ticket2 is outstanding
-// behind ticket1, ticket1 defers threshold maintenance to ticket2 (which fails
-// confirmation), so no checkpoint is ever written over the failed stream.
+// A durable ticket whose own batch already passed File.Sync must still notify
+// the EntryObserver even when a later sibling batch fails before the earlier
+// ticket runs finishDurableWrite. When below maintenance thresholds, that
+// already-confirmed ticket must also return nil; when at a threshold, it must
+// still refuse maintenance without writing a checkpoint over the failed batch.
 func TestConfirmedDurableTicketSurvivesLaterBatchFailure(t *testing.T) {
 	for _, tc := range []struct {
 		name               string
 		checkpointInterval int
+		wantFirstErr       bool
 	}{
-		{name: "below_threshold", checkpointInterval: 10},
-		{name: "at_threshold", checkpointInterval: 1},
+		{name: "below_threshold", checkpointInterval: 10, wantFirstErr: false},
+		{name: "at_threshold", checkpointInterval: 1, wantFirstErr: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			dir := t.TempDir()
@@ -2243,8 +2245,13 @@ func TestConfirmedDurableTicketSurvivesLaterBatchFailure(t *testing.T) {
 				return rec.durableFailure != nil && rec.durablePending[rec.fileGeneration] == 0
 			}, "ticket2 batch failure latch")
 
-			if err1 := ticket1.Wait(); err1 != nil {
-				t.Fatalf("%s ticket1.Wait() = %v, want nil", tc.name, err1)
+			err1 := ticket1.Wait()
+			if tc.wantFirstErr {
+				if !errors.Is(err1, ErrDurabilityInherited) || !errors.Is(err1, batch2Err) {
+					t.Fatalf("at-threshold ticket1.Wait() = %v, want ErrDurabilityInherited wrapping %v", err1, batch2Err)
+				}
+			} else if err1 != nil {
+				t.Fatalf("below-threshold ticket1.Wait() = %v, want nil", err1)
 			}
 
 			if err2 := ticket2.Wait(); !errors.Is(err2, ErrDurability) || !errors.Is(err2, batch2Err) {
@@ -2271,9 +2278,9 @@ func TestConfirmedDurableTicketSurvivesLaterBatchFailure(t *testing.T) {
 }
 
 // When several durable tickets are appended before Wait() runs and cross the
-// checkpoint threshold, checkpoint maintenance must wait until the latest
-// durable ticket has notified EntryObserver so observer deliveries remain in
-// strict monotonic sequence order without a sequence gap.
+// checkpoint threshold, checkpointLocked must flush confirmed unnotified
+// tickets in FIFO order before emitting the checkpoint, without duplicate
+// deliveries when later tickets complete.
 func TestDurableCheckpointWaitsForLaterTicketObserverNotification(t *testing.T) {
 	dir := t.TempDir()
 	rec := newDurableTestRecorder(t, Config{
@@ -2316,6 +2323,121 @@ func TestDurableCheckpointWaitsForLaterTicketObserverNotification(t *testing.T) 
 	}
 	if observed[3].Type != checkpointType {
 		t.Fatalf("observer entry[3].Type = %q, want %q", observed[3].Type, checkpointType)
+	}
+	if err := rec.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+}
+
+// Under sustained pipelining where a successor durable ticket is already
+// appended whenever the previous ticket completes, threshold checkpoints must
+// still run on schedule (no starvation) while keeping observer deliveries in
+// strict monotonic sequence order.
+func TestDurableCheckpointUnderSustainedPipelining(t *testing.T) {
+	dir := t.TempDir()
+	rec := newDurableTestRecorder(t, Config{
+		Dir:                dir,
+		CheckpointInterval: 2,
+	})
+	observer := newDurableTestObserver()
+	rec.SetObserver(observer)
+
+	prev, err := rec.AppendDurableWithReceiptScanPreAdvance(Entry{
+		SessionID: "durable-session",
+		Type:      "request",
+		Summary:   "pipe-0",
+	}, nil, nil)
+	if err != nil {
+		t.Fatalf("append pipe-0: %v", err)
+	}
+
+	checkpointsMidStream := 0
+	for i := 1; i <= 5; i++ {
+		next, err := rec.AppendDurableWithReceiptScanPreAdvance(Entry{
+			SessionID: "durable-session",
+			Type:      "request",
+			Summary:   "pipe-" + strconv.Itoa(i),
+		}, nil, nil)
+		if err != nil {
+			t.Fatalf("append pipe-%d: %v", i, err)
+		}
+		if err := prev.Wait(); err != nil {
+			t.Fatalf("wait pipe-%d: %v", i-1, err)
+		}
+		observer.mu.Lock()
+		cpCount := 0
+		for _, e := range observer.entries {
+			if e.Type == checkpointType {
+				cpCount++
+			}
+		}
+		observer.mu.Unlock()
+		if cpCount > checkpointsMidStream {
+			checkpointsMidStream = cpCount
+		}
+		prev = next
+	}
+	if checkpointsMidStream == 0 {
+		t.Fatal("checkpoints starved during sustained pipelining: 0 checkpoints written before final ticket")
+	}
+	if err := prev.Wait(); err != nil {
+		t.Fatalf("wait final ticket: %v", err)
+	}
+
+	observer.mu.Lock()
+	observed := append([]Entry(nil), observer.entries...)
+	observer.mu.Unlock()
+	for i, entry := range observed {
+		if entry.Sequence != uint64(i) {
+			t.Fatalf("observer entry[%d] seq = %d (type=%s), want monotonic seq %d", i, entry.Sequence, entry.Type, i)
+		}
+	}
+	if err := rec.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+}
+
+// When a legacy Record crosses the checkpoint threshold while a confirmed
+// durable ticket has not yet completed Wait(), checkpointLocked must deliver
+// that durable ticket to EntryObserver before emitting the checkpoint and must
+// not duplicate it when the durable ticket later finishes Wait().
+func TestLegacyMaintenanceFlushesConfirmedDurableTicketsBeforeCheckpoint(t *testing.T) {
+	dir := t.TempDir()
+	rec := newDurableTestRecorder(t, Config{
+		Dir:                dir,
+		CheckpointInterval: 2,
+	})
+	observer := newDurableTestObserver()
+	rec.SetObserver(observer)
+
+	ticket, err := rec.AppendDurableWithReceiptScanPreAdvance(Entry{
+		SessionID: "durable-session",
+		Type:      "request",
+		Summary:   "durable-0",
+	}, nil, nil)
+	if err != nil {
+		t.Fatalf("append durable-0: %v", err)
+	}
+	if err := rec.Record(Entry{
+		SessionID: "durable-session",
+		Type:      "request",
+		Summary:   "legacy-1",
+	}); err != nil {
+		t.Fatalf("legacy Record: %v", err)
+	}
+	if err := ticket.Wait(); err != nil {
+		t.Fatalf("ticket.Wait: %v", err)
+	}
+
+	observer.mu.Lock()
+	observed := append([]Entry(nil), observer.entries...)
+	observer.mu.Unlock()
+
+	if len(observed) != 3 {
+		t.Fatalf("observer saw %d entries (%+v), want 3 (durable-0, legacy-1, checkpoint without duplicates)", len(observed), observed)
+	}
+	if observed[2].Type != checkpointType {
+		t.Fatalf("observer entry[2].Type = %q, want trailing %q", observed[2].Type, checkpointType)
 	}
 	if err := rec.Close(); err != nil {
 		t.Fatalf("Close: %v", err)
