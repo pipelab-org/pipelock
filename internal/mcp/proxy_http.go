@@ -84,11 +84,20 @@ func scanMCPListenerHeadersForTarget(
 		for _, canonical := range forwardedNames {
 			values := forwardedHeaders[canonical]
 			for _, value := range values {
+				if value == "" {
+					continue
+				}
+				headerCheck := egressMetrics(ctx).BeginEgressCheck()
 				scanVal := value
 				if canonical == listenerAuthorization && len(values) == 1 {
 					scanVal = scanner.ScrubSigV4AuthorizationForTarget(value, target)
+					if scanVal != value {
+						egressTracker(ctx).observe(headersSite, metrics.EgressFinding, nil)
+					}
 				}
 				result := sc.ScanTextForCoreDLP(ctx, scanVal)
+				egressTracker(ctx).observe(headersSite, egressobserve.Text(result), result.Findings())
+				headerCheck.Finish(egressobserve.Header(result, scanVal != value, false))
 				if !result.Clean {
 					return mcpListenerHeaderDLPFinding(canonical, result)
 				}

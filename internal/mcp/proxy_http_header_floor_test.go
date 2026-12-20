@@ -13,6 +13,7 @@ import (
 
 	"github.com/luckyPipewrench/pipelock/internal/blockreason"
 	"github.com/luckyPipewrench/pipelock/internal/config"
+	"github.com/luckyPipewrench/pipelock/internal/metrics"
 	"github.com/luckyPipewrench/pipelock/internal/scanner"
 )
 
@@ -121,4 +122,56 @@ func TestMCPHTTPListenerHeaderCoreFloor(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestMCPListenerForwardedHeaderCoreEgressCollection(t *testing.T) {
+	cfg := config.Defaults()
+	cfg.ApplyDefaults()
+	cfg.RequestBodyScanning.HeaderMode = config.HeaderModeSensitive
+	cfg.RequestBodyScanning.SensitiveHeaders = []string{"X-Other"}
+	sc := scanner.MustNew(cfg)
+	defer sc.Close()
+
+	t.Run("core finding", func(t *testing.T) {
+		m := metrics.New()
+		h := http.Header{listenerAuthorization: {"Bearer " + "AKIA" + "IOSFODNN7EXAMPLE"}}
+		got := scanMCPListenerHeadersForTarget(withEgressMetrics(t.Context(), m), h, sc, &cfg.RequestBodyScanning, "https://api.vendor.example/mcp")
+		if got == nil || len(got.matches) == 0 {
+			t.Fatalf("expected core finding, got %+v", got)
+		}
+		assertMCPCollection(t, m, 1, 1, 0)
+	})
+
+	t.Run("clean", func(t *testing.T) {
+		m := metrics.New()
+		h := http.Header{listenerAuthorization: {"Bearer ordinary-session"}}
+		got := scanMCPListenerHeadersForTarget(withEgressMetrics(t.Context(), m), h, sc, &cfg.RequestBodyScanning, "https://api.vendor.example/mcp")
+		if got != nil {
+			t.Fatalf("expected clean result, got %+v", got)
+		}
+		assertMCPCollection(t, m, 1, 0, 0)
+	})
+
+	t.Run("canceled", func(t *testing.T) {
+		m := metrics.New()
+		ctx, cancel := context.WithCancel(t.Context())
+		cancel()
+		h := http.Header{listenerAuthorization: {"Bearer ordinary-session"}}
+		got := scanMCPListenerHeadersForTarget(withEgressMetrics(ctx, m), h, sc, &cfg.RequestBodyScanning, "https://api.vendor.example/mcp")
+		if got == nil || got.reason != blockreason.ParseError {
+			t.Fatalf("expected ParseError on cancel, got %+v", got)
+		}
+		assertMCPCollection(t, m, 1, 0, 1)
+	})
+
+	t.Run("sigv4 scrubbed", func(t *testing.T) {
+		m := metrics.New()
+		sigv4 := "AWS4-HMAC-SHA256 Credential=" + "AKIA" + "IOSFODNN7EXAMPLE/20260101/us-east-1/s3/aws4_request, SignedHeaders=host;x-amz-date, Signature=" + strings.Repeat("a", 64)
+		h := http.Header{listenerAuthorization: {sigv4}}
+		got := scanMCPListenerHeadersForTarget(withEgressMetrics(t.Context(), m), h, sc, &cfg.RequestBodyScanning, "https://s3.us-east-1.amazonaws.com/bucket")
+		if got != nil {
+			t.Fatalf("expected clean scrubbed SigV4 result, got %+v", got)
+		}
+		assertMCPCollection(t, m, 1, 1, 0)
+	})
 }

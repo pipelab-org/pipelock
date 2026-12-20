@@ -6,7 +6,9 @@ package scanner
 import (
 	"context"
 	"encoding/base64"
+	"encoding/hex"
 	"errors"
+	"strings"
 	"testing"
 
 	"github.com/luckyPipewrench/pipelock/internal/config"
@@ -14,15 +16,24 @@ import (
 
 func TestScanTextForCoreDLP(t *testing.T) {
 	cfg := config.Defaults()
-	cfg.DLP.Patterns = nil
+	cfg.DLP.Patterns = []config.DLPPattern{{
+		Name:     "CustomNonCoreSecret",
+		Regex:    `CUSTNONCORE[0-9]{12}`,
+		Severity: config.SeverityHigh,
+	}}
 	sc := MustNew(cfg)
 	defer sc.Close()
 	key := "AKIA" + "IOSFODNN7EXAMPLE"
-	for _, text := range []string{key, base64.StdEncoding.EncodeToString([]byte(key))} {
+	reassembledKey := reassemblyBang(hex.EncodeToString([]byte(strings.Repeat("x", 5000) + key)))
+	for _, text := range []string{key, base64.StdEncoding.EncodeToString([]byte(key)), reassembledKey} {
 		got := sc.ScanTextForCoreDLP(t.Context(), text)
 		if got.Clean || len(got.Matches) == 0 || got.Err() != nil {
 			t.Fatalf("missing core finding: %+v", got)
 		}
+	}
+	reassembledNonCore := reassemblyBang(hex.EncodeToString([]byte(strings.Repeat("x", 5000) + "CUSTNONCORE123456789012")))
+	if got := sc.ScanTextForCoreDLP(t.Context(), reassembledNonCore); !got.Clean || len(got.Matches) != 0 {
+		t.Fatalf("non-core operator pattern must not fire in core-only floor: %+v", got)
 	}
 	if got := sc.ScanTextForCoreDLP(t.Context(), "ordinary header value"); !got.Clean {
 		t.Fatalf("clean input: %+v", got)
