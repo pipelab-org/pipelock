@@ -1,6 +1,8 @@
 # Copyright 2026 Pipelock contributors
 # SPDX-License-Identifier: Apache-2.0
 """Run with python3 -m unittest discover -s examples/first-request."""
+import contextlib
+import io
 import json
 import os
 from pathlib import Path
@@ -54,6 +56,32 @@ class FirstRequest(unittest.TestCase):
             with self.assertRaises(FileExistsError):
                 demo.report(path, demo.Result(1, "other", "other"))
             self.assertEqual(path.read_text(), page)
+
+    def test_report_next_step_only_after_success(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            for code, shows_next in ((0, True), (1, False), (3, False)):
+                with self.subTest(code=code):
+                    path = Path(tmp) / f"{code}.html"
+                    demo.report(path, demo.Result(code, "<b>title</b>", "<script>x</script> & more"))
+                    page = path.read_text()
+                    self.assertEqual("Want to try your own client" in page, shows_next)
+                    self.assertIn("Other traffic is untested", page)
+                    self.assertIn("&lt;b&gt;title&lt;/b&gt;", page)
+                    self.assertIn("&lt;script&gt;x&lt;/script&gt; &amp; more", page)
+                    self.assertNotIn("<script>", page)
+
+    def test_report_path_prints_on_ascii_terminal(self):
+        result = demo.Result(0, "ok", "details")
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "caf\u00e9.html"
+            out = io.TextIOWrapper(io.BytesIO(), encoding="ascii", errors="strict")
+            with patch.object(demo, "run_demo", return_value=result), patch.object(
+                sys, "argv", ["demo.py", "--report", str(path)]
+            ), contextlib.redirect_stdout(out):
+                self.assertEqual(demo.main(), 0)
+            out.flush()
+            self.assertIn("caf\\xe9.html", out.buffer.getvalue().decode("ascii"))
+            self.assertTrue(path.exists())
 
     def test_unusable_report_path_fails_before_run(self):
         with tempfile.TemporaryDirectory() as tmp:
