@@ -3,11 +3,12 @@
 #
 # Rehearses the release path without publishing anything: the shared frozen
 # build and its native smoke runs, then GoReleaser's own release packaging
-# (archives and checksums, with publishing, signing and images skipped), then
-# the same digest binding release-build applies. A rehearsal proves the
-# packaged executables are the frozen, smoke-tested bytes and records how long
-# that took, queue and runner startup included. It never creates a tag, draft,
-# image or release, and it holds no keyrings or write token.
+# (archives, checksums and local images, with publishing and signing skipped),
+# then the same archive and image bindings release-build applies and a negative
+# control. A rehearsal shows the packaged executables are the frozen,
+# smoke-tested bytes and records how long that took, queue and runner startup
+# included. Its images stay on the runner; it never creates a tag, draft,
+# pushed image or release, and it holds no keyrings or write token.
 name: Release rehearsal
 
 on:

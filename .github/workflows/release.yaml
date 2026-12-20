@@ -1655,13 +1655,14 @@ jobs:
           # GitHub cannot publish only if the assets are unchanged, and an asset
           # cannot be rewritten in place: replacing one gives it a new ID. So the
           # asset identities read before the binding must still be the ones
-          # attached after publication; otherwise the release goes back to draft
-          # and the job fails. This contains a swap after publication; it cannot
-          # recall a download made in between. If the published assets cannot be
-          # read at all, the result is unknown, so the release also goes back to
-          # draft and the job fails. That trades availability (Homebrew and
-          # direct downloads stop until an operator checks the assets and
-          # republishes) for never leaving unverified bytes public.
+          # attached after publication; otherwise the job fails and tries to
+          # return the release to draft. If the published assets cannot be read
+          # at all, the result is unknown and the same happens. This detects a
+          # swap after publication; it cannot recall a download made in between,
+          # and the return to draft can itself fail, in which case the error says
+          # the release may still be public. A withdrawal trades availability
+          # (Homebrew and direct downloads stop until an operator checks the
+          # assets and republishes) for not leaving unverified bytes public.
           assets() {
             gh release view "$GITHUB_REF_NAME" --json assets \
               --jq '[.assets[] | [.name, .id, .size, .digest]] | sort'
