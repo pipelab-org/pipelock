@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "release_blocked": true,
+  "release_blocked": false,
   "verifiers": [
     {
       "language": "Go",
@@ -21,13 +21,13 @@
       "package": "@pipelock/verifier-ts",
       "version": "0.6.23",
       "install_source": "npm",
-      "artifact_digest": "pending publication",
+      "artifact_digest": "sha512-X67bjbHbVFip3GSvpuQf/eMiOiQE5txHnntbXZ+LoLV09t0816EQU1KmgVRgLxVz1uzLOB+tRuhrHSeskLp2JQ==",
       "publisher": {
         "repository": "pipelab-org/pipelock",
         "workflow": ".github/workflows/publish-verifiers.yaml",
         "environment": "verifier-release",
         "source_ref": "verifier-v0.6.23",
-        "source_commit": "pending publication"
+        "source_commit": "503ce37ecc508224d77ff98c69ad2d7e2dea0a0f"
       }
     },
     {
@@ -35,27 +35,27 @@
       "package": "pipelock-verifier-rs",
       "version": "0.6.23",
       "install_source": "crates.io",
-      "artifact_digest": "pending publication",
+      "artifact_digest": "169f98da1db06617309ab4e97afb1a1ba06e76d6c0b6d3bc5caaf3ef22639a7b",
       "publisher": {
         "repository": "pipelab-org/pipelock",
         "workflow": ".github/workflows/publish-verifiers.yaml",
         "environment": "verifier-release",
         "source_ref": "verifier-v0.6.23",
-        "source_commit": "pending publication"
+        "source_commit": "503ce37ecc508224d77ff98c69ad2d7e2dea0a0f"
       }
     },
     {
       "language": "Python",
       "package": "pipelock-verify",
-      "version": "0.4.1",
+      "version": "0.5.0",
       "install_source": "PyPI",
-      "artifact_digest": "sha256:e00bc0b74a0eb9f4edcd10846e1d56ebb9c95d7ff6218f3012afc2465dfd0707",
+      "artifact_digest": "sha256:a47ba643c51c970a457ffb4a505f6675a4ea4c74da74ff93ebf14f87d891a118",
       "publisher": {
-        "repository": "luckyPipewrench/pipelock-verify-python",
+        "repository": "pipelab-org/pipelock-verify-python",
         "workflow": ".github/workflows/release.yml",
         "environment": "pypi",
-        "source_ref": "v0.4.1",
-        "source_commit": "9afc5fb74e46f2a4762f592614f5672bb7f3f204"
+        "source_ref": "v0.5.0",
+        "source_commit": "bb16f1c008f4a23dc0ea9d11e6f6816eb578140c"
       }
     }
   ]

@@ -1503,8 +1503,12 @@ func TestReleaseVerifierRegistryExitCodes(t *testing.T) {
 					case "Rust":
 						v["artifact_digest"] = strings.Repeat("a", 64)
 					case "Python":
+						v["version"] = "0.4.1"
 						v["artifact_digest"] = "sha256:e00bc0b74a0eb9f4edcd10846e1d56ebb9c95d7ff6218f3012afc2465dfd0707"
-						v["publisher"].(map[string]interface{})["source_commit"] = "9afc5fb74e46f2a4762f592614f5672bb7f3f204"
+						pub := v["publisher"].(map[string]interface{})
+						pub["repository"] = "luckyPipewrench/pipelock-verify-python"
+						pub["source_ref"] = "v0.4.1"
+						pub["source_commit"] = "9afc5fb74e46f2a4762f592614f5672bb7f3f204"
 					}
 				}
 			})

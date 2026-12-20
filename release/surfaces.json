@@ -540,7 +540,7 @@
     {
       "id": "docs-cli-verify-receipt.md-2",
       "path": "docs/cli/verify-receipt.md",
-      "pattern": "(?P<value>v?0\\.4\\.1)",
+      "pattern": "(?P<value>v?0\\.5\\.0)",
       "expected": "source:python_published",
       "count": 1,
       "reason": "Operator instructions name the independently versioned verifier package.",
@@ -1135,7 +1135,7 @@
     {
       "id": "docs-guides-receipt-verification.md-1",
       "path": "docs/guides/receipt-verification.md",
-      "pattern": "(?P<value>v?0\\.4\\.1)",
+      "pattern": "(?P<value>v?0\\.5\\.0)",
       "expected": "source:python_published",
       "count": 2,
       "reason": "Operator instructions name the independently versioned verifier package.",
@@ -1153,10 +1153,10 @@
     {
       "id": "docs-guides-receipt-verification.md-3",
       "path": "docs/guides/receipt-verification.md",
-      "pattern": "(?<![A-Za-z0-9.])(?P<value>v?0\\.6\\.15)(?![A-Za-z0-9-]|\\.[0-9])",
-      "expected": "0.6.15",
+      "pattern": "(?<![A-Za-z0-9.])(?P<value>v?0\\.6\\.23)(?![A-Za-z0-9-]|\\.[0-9])",
+      "expected": "0.6.23",
       "count": 2,
-      "reason": "Published group-capable verifier release (verifier-v0.6.15), pinned in release/verifier-installers.json; see sdk/verifiers/PUBLISHING.md.",
+      "reason": "Published group-capable verifier release (verifier-v0.6.23), pinned in release/verifier-installers.json; see sdk/verifiers/PUBLISHING.md.",
       "format": "version"
     },
     {
@@ -1313,7 +1313,7 @@
     {
       "id": "docs-guides-upgrading-to-3.7.md-4",
       "path": "docs/guides/upgrading-to-3.7.md",
-      "pattern": "(?P<value>v?0\\.4\\.1)",
+      "pattern": "(?P<value>v?0\\.5\\.0)",
       "expected": "source:python_published",
       "count": 1,
       "reason": "Operator instructions name the independently versioned verifier package.",
