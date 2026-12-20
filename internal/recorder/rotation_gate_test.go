@@ -361,6 +361,276 @@ func TestCloseFileSkipsAFileClosedDuringItsWait(t *testing.T) {
 	}
 }
 
+// Two concurrent maintenance callers can both reach the checkpoint path while a
+// size rotation holds the gate. When the rotation finishes, only the first
+// writes the checkpoint; the second must observe sinceCheckpoint == 0 and skip
+// rather than emitting an unverifiable 0-entry checkpoint [seq N-(N-1)].
+func TestConcurrentCheckpointsWaitingForRotationEmitOneNonEmptyCheckpoint(t *testing.T) {
+	rec := newTestRecorderForAcquire(t)
+	session, err := AcquireRunSession(rec, "proxy")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := rec.Record(Entry{SessionID: session, Type: "test", Summary: "first"}); err != nil {
+		t.Fatal(err)
+	}
+	gateEntered := make(chan struct{}, 4)
+	endRotationOnCleanup(t, rec)
+	rec.mu.Lock()
+	rec.checkpointThreshold = 1
+	rec.rotating = true
+	rec.rotationWaitHook = func() {
+		select {
+		case gateEntered <- struct{}{}:
+		default:
+		}
+	}
+	rec.mu.Unlock()
+
+	results := make(chan error, 2)
+	for range 2 {
+		go func() {
+			rec.mu.Lock()
+			defer rec.mu.Unlock()
+			results <- rec.runPostRecordMaintenanceLocked()
+		}()
+	}
+	for range 2 {
+		select {
+		case <-gateEntered:
+		case err := <-results:
+			t.Fatalf("maintenance returned during rotation: %v", err)
+		case <-time.After(testwait.Deadline(10 * time.Second)):
+			t.Fatal("maintenance caller never entered rotation gate")
+		}
+	}
+	rec.mu.Lock()
+	rec.rotating = false
+	rec.durableCond.Broadcast()
+	rec.mu.Unlock()
+
+	for range 2 {
+		if err := <-results; err != nil {
+			t.Fatalf("maintenance: %v", err)
+		}
+	}
+	entries, _ := readSessionFiles(t, rec.Dir(), session)
+	if err := VerifyChain(entries); err != nil {
+		t.Fatalf("VerifyChain: %v", err)
+	}
+	var checkpoints int
+	for _, e := range entries {
+		if e.Type != checkpointType {
+			continue
+		}
+		checkpoints++
+		detailMap, ok := e.Detail.(map[string]any)
+		if !ok {
+			t.Fatalf("checkpoint at seq %d detail has unexpected type %T", e.Sequence, e.Detail)
+		}
+		entryCount, _ := detailMap["entry_count"].(float64)
+		firstSeq, _ := detailMap["first_seq"].(float64)
+		lastSeq, _ := detailMap["last_seq"].(float64)
+		if entryCount <= 0 || firstSeq > lastSeq || lastSeq-firstSeq+1 != entryCount {
+			t.Fatalf("invalid checkpoint at seq %d: summary=%q count=%v span=%v-%v",
+				e.Sequence, e.Summary, entryCount, firstSeq, lastSeq)
+		}
+	}
+	if checkpoints != 1 {
+		t.Fatalf("checkpoints = %d, want 1", checkpoints)
+	}
+}
+
+// Direct callers of checkpointLocked (such as shutdown/finalization) must also
+// skip emitting an empty checkpoint if another caller cleared sinceCheckpoint
+// while awaitRotationLocked released r.mu.
+func TestDirectCheckpointLockedSkipsWhenClearedDuringRotationWait(t *testing.T) {
+	rec := newTestRecorderForAcquire(t)
+	session, err := AcquireRunSession(rec, "proxy")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := rec.Record(Entry{SessionID: session, Type: "test", Summary: "first"}); err != nil {
+		t.Fatal(err)
+	}
+	gateEntered := make(chan struct{}, 2)
+	endRotationOnCleanup(t, rec)
+	rec.mu.Lock()
+	rec.rotating = true
+	rec.rotationWaitHook = func() {
+		select {
+		case gateEntered <- struct{}{}:
+		default:
+		}
+	}
+	rec.mu.Unlock()
+
+	done := make(chan error, 1)
+	go func() {
+		rec.mu.Lock()
+		defer rec.mu.Unlock()
+		done <- rec.checkpointLocked()
+	}()
+	select {
+	case <-gateEntered:
+	case err := <-done:
+		t.Fatalf("checkpointLocked returned during rotation: %v", err)
+	case <-time.After(testwait.Deadline(10 * time.Second)):
+		t.Fatal("checkpointLocked never entered rotation gate")
+	}
+	// Simulate another caller finishing the checkpoint before this waiter wakes.
+	rec.mu.Lock()
+	rec.sinceCheckpoint = 0
+	rec.firstSeqInSpan = rec.seq
+	rec.rotating = false
+	rec.durableCond.Broadcast()
+	rec.mu.Unlock()
+	if err := <-done; err != nil {
+		t.Fatalf("checkpointLocked: %v", err)
+	}
+	entries, _ := readSessionFiles(t, rec.Dir(), session)
+	for _, e := range entries {
+		if e.Type == checkpointType {
+			t.Fatalf("unexpected empty checkpoint written after span was already cleared: seq=%d summary=%q", e.Sequence, e.Summary)
+		}
+	}
+}
+
+// When a durable write becomes pending on the current file while a checkpoint
+// waiter was blocked on rotation, checkpointLocked must wait for that sync
+// (and fail closed if that sync fails) before signing a checkpoint.
+func TestCheckpointWaitsForPendingDurabilityAfterRotation(t *testing.T) {
+	rec := newTestRecorderForAcquire(t)
+	session, err := AcquireRunSession(rec, "proxy")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := rec.Record(Entry{SessionID: session, Type: "test", Summary: "first"}); err != nil {
+		t.Fatal(err)
+	}
+	gateEntered := make(chan struct{}, 2)
+	endRotationOnCleanup(t, rec)
+	rec.mu.Lock()
+	gen := rec.fileGeneration
+	rec.rotating = true
+	rec.rotationWaitHook = func() {
+		select {
+		case gateEntered <- struct{}{}:
+		default:
+		}
+	}
+	rec.mu.Unlock()
+
+	done := make(chan error, 1)
+	go func() {
+		rec.mu.Lock()
+		defer rec.mu.Unlock()
+		done <- rec.checkpointLocked()
+	}()
+	select {
+	case <-gateEntered:
+	case err := <-done:
+		t.Fatalf("checkpointLocked returned during rotation: %v", err)
+	case <-time.After(testwait.Deadline(10 * time.Second)):
+		t.Fatal("checkpointLocked never entered rotation gate")
+	}
+
+	// Clear rotation while a durable sync on the current file is still pending.
+	durableEntered := make(chan struct{}, 2)
+	rec.mu.Lock()
+	rec.durableWaitHook = func() {
+		select {
+		case durableEntered <- struct{}{}:
+		default:
+		}
+	}
+	rec.durablePending[gen] = 1
+	rec.rotating = false
+	rec.durableCond.Broadcast()
+	rec.mu.Unlock()
+
+	select {
+	case <-durableEntered:
+	case err := <-done:
+		t.Fatalf("checkpointLocked returned before pending durable sync settled: %v", err)
+	case <-time.After(testwait.Deadline(10 * time.Second)):
+		t.Fatal("checkpointLocked never waited for pending durability after rotation")
+	}
+
+	// Fail durability and release the pending count: checkpoint must fail closed.
+	rec.mu.Lock()
+	rec.durableFailure = errors.New("post-rotation sync failed")
+	delete(rec.durablePending, gen)
+	rec.durableCond.Broadcast()
+	rec.mu.Unlock()
+
+	if err := <-done; !errors.Is(err, ErrDurabilityInherited) {
+		t.Fatalf("checkpointLocked err = %v, want ErrDurabilityInherited", err)
+	}
+}
+
+// A maintenance caller that woke from a rotation wait after another caller
+// reset sinceCheckpoint (and a small number of new entries arrived below the
+// threshold) must not write a premature checkpoint.
+func TestPostRecordMaintenanceSkipsBelowThresholdAfterRotation(t *testing.T) {
+	rec := newTestRecorderForAcquire(t)
+	session, err := AcquireRunSession(rec, "proxy")
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec.mu.Lock()
+	rec.checkpointThreshold = 5
+	rec.mu.Unlock()
+	for range 4 {
+		if err := rec.Record(Entry{SessionID: session, Type: "test", Summary: "entry"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	gateEntered := make(chan struct{}, 2)
+	endRotationOnCleanup(t, rec)
+	rec.mu.Lock()
+	rec.sinceCheckpoint = 5
+	rec.rotating = true
+	rec.rotationWaitHook = func() {
+		select {
+		case gateEntered <- struct{}{}:
+		default:
+		}
+	}
+	rec.mu.Unlock()
+
+	done := make(chan error, 1)
+	go func() {
+		rec.mu.Lock()
+		defer rec.mu.Unlock()
+		done <- rec.runPostRecordMaintenanceLocked()
+	}()
+	select {
+	case <-gateEntered:
+	case err := <-done:
+		t.Fatalf("maintenance returned during rotation: %v", err)
+	case <-time.After(testwait.Deadline(10 * time.Second)):
+		t.Fatal("maintenance never entered rotation gate")
+	}
+
+	// Simulate another caller checkpointing and one new entry arriving below threshold.
+	rec.mu.Lock()
+	rec.sinceCheckpoint = 1
+	rec.rotating = false
+	rec.durableCond.Broadcast()
+	rec.mu.Unlock()
+
+	if err := <-done; err != nil {
+		t.Fatalf("maintenance: %v", err)
+	}
+	entries, _ := readSessionFiles(t, rec.Dir(), session)
+	for _, e := range entries {
+		if e.Type == checkpointType {
+			t.Fatalf("wrote premature checkpoint below threshold after rotation: seq=%d summary=%q", e.Sequence, e.Summary)
+		}
+	}
+}
+
 // endRotationOnCleanup clears a simulated rotation before the recorder's own
 // cleanup closes it, so a failing test cannot leave Close waiting at the gate.
 func endRotationOnCleanup(t *testing.T, rec *Recorder) {

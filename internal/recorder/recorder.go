@@ -235,6 +235,9 @@ type Recorder struct {
 	// rotationWaitHook, when set by tests, runs each time a caller starts
 	// waiting for a rotation. Callers hold mu.
 	rotationWaitHook func()
+	// durableWaitHook, when set by tests, runs each time a caller starts
+	// waiting for current-file durability syncs. Callers hold mu.
+	durableWaitHook func()
 	// lastFileName and lastFileSize describe the session's evidence file
 	// when none is open: the file closed by the last rotation, or the file a
 	// resumed session continues from. SessionWriteEnd reports them so a
@@ -994,9 +997,9 @@ func (r *Recorder) runPostRecordMaintenanceLocked() error {
 		return nil
 	}
 	// Cond.Wait releases r.mu. Another writer can complete the checkpoint or
-	// rotation while this caller waits, so every maintenance decision below
-	// must use the counters observed after the wait.
-	r.waitDurableForCurrentFileLocked()
+	// rotation while this caller waits, so wait until both rotation and
+	// current-file durability settle before reading counters.
+	r.awaitMaintenanceReadyLocked()
 	if r.sinceCheckpoint >= r.checkpointThreshold {
 		if err := r.checkpointLocked(); err != nil {
 			return fmt.Errorf("writing checkpoint: %w", err)
@@ -1005,7 +1008,7 @@ func (r *Recorder) runPostRecordMaintenanceLocked() error {
 	if r.fileEntryCount >= r.cfg.MaxEntriesPerFile {
 		// A size rotation in progress replaces the file; rotate only if the
 		// count still calls for it afterwards.
-		r.awaitRotationLocked()
+		r.awaitMaintenanceReadyLocked()
 		if r.fileEntryCount < r.cfg.MaxEntriesPerFile {
 			return nil
 		}
@@ -1238,10 +1241,15 @@ func (r *Recorder) close() (retErr error) {
 
 // checkpointLocked writes a signed checkpoint entry. Must be called with mu held.
 func (r *Recorder) checkpointLocked() error {
-	r.awaitRotationLocked()
+	r.awaitMaintenanceReadyLocked()
 	if r.durableFailure != nil {
 		// A signed checkpoint would attest entries whose sync failed.
 		return fmt.Errorf("checkpoint refused: %w: %w", ErrDurabilityInherited, r.durableFailure)
+	}
+	if r.sinceCheckpoint == 0 {
+		// Another caller can finish the checkpoint while Cond.Wait releases
+		// r.mu. Never append an empty checkpoint with an inverted span.
+		return nil
 	}
 	cpDetail := CheckpointDetail{
 		EntryCount: r.sinceCheckpoint,
@@ -1916,11 +1924,30 @@ func (r *Recorder) awaitRotationLocked() {
 	}
 }
 
+// awaitMaintenanceReadyLocked waits until neither a size rotation nor a
+// current-file durability sync is in progress. Callers hold mu and must
+// re-check counters and failure state after this returns.
+func (r *Recorder) awaitMaintenanceReadyLocked() {
+	if r.durableCond == nil {
+		return
+	}
+	for r.rotating || (r.file != nil && r.durablePending[r.fileGeneration] > 0) {
+		if r.rotating {
+			r.awaitRotationLocked()
+			continue
+		}
+		r.waitDurableForCurrentFileLocked()
+	}
+}
+
 func (r *Recorder) waitDurableForCurrentFileLocked() {
 	if r.durableCond == nil || r.file == nil {
 		return
 	}
 	for r.durablePending[r.fileGeneration] > 0 {
+		if r.durableWaitHook != nil {
+			r.durableWaitHook()
+		}
 		r.durableCond.Wait()
 	}
 }
