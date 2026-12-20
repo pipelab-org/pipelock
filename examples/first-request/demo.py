@@ -1,0 +1,288 @@
+# Copyright 2026 Pipelock contributors
+# SPDX-License-Identifier: Apache-2.0
+"""Linux: python3 examples/first-request/demo.py
+
+Uses Go from the source checkout, Python 3.10+, curl and OpenSSL.
+Only the Playground agent's catalog lookup runs. No account needed.
+"""
+import argparse
+from contextlib import ExitStack, suppress
+from dataclasses import dataclass
+from html import escape
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
+import os
+from pathlib import Path
+import secrets
+import socket
+import ssl
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+
+HOST = "catalog.vendor.example"
+LOOP = "127.0.0.1"
+REPO = Path(__file__).resolve().parents[2]
+
+
+@dataclass(frozen=True)
+class Result:
+    code: int
+    title: str
+    details: str
+
+
+def match(rows, reference, origin):
+    """Match the connection first. Never use a client label or nearest timestamp."""
+    if not reference:
+        return None
+    intents = [r for r in rows if r.get("decision_phase") == "intent"]
+    connects = [r for r in intents if r.get("action_id") == reference]
+    if len(connects) != 1:
+        return None
+    conn = connects[0]
+    request = conn.get("request_id")
+    if not request or conn.get("transport") != "connect" or conn.get("method") != "CONNECT":
+        return None
+    inner = [r for r in intents if r.get("transport") == "intercept"
+             and r.get("request_id") == request]
+    if len(inner) != 1:
+        return None
+    action = inner[0]
+    aid = action.get("action_id")
+    if not aid or aid == reference or not action.get("timestamp") or action.get("method") != "GET":
+        return None
+    if any(r.get("target") != origin or r.get("verdict") != "allow" for r in (conn, action)):
+        return None
+    if any(r.get("verdict") != "allow" for r in rows if r.get("action_id") in (aid, reference)):
+        return None
+    return action
+
+
+def verify(root, run):
+    recording, = (root / "records").glob("*.jsonl")
+    result = json.loads(run("./pipelock", "verify-receipt", "--key", "pin",
+                            "--whole-recorder", "--require-seal", "--json", recording))
+    if (result["valid"] is not True or result["end_proof"]["proven"] is not True
+            or result["scope"] != "whole_recorder"):
+        raise ValueError("incomplete recording")
+    entries = map(json.loads, recording.read_text().splitlines())
+    return [e["detail"]["action_record"] for e in entries if e["type"] == "action_receipt"]
+
+
+def wait_for_proxy(proxy, port):
+    # Check the listener belongs to our child before launching the demo.
+    proc = Path(f"/proc/{proxy.pid}")
+    for _ in range(150):
+        if proxy.poll() is not None:
+            break
+        sockets = set()
+        for fd in (proc / "fd").iterdir():
+            with suppress(FileNotFoundError):
+                sockets.add(os.readlink(fd))
+        for line in (proc / "net/tcp").read_text().splitlines()[1:]:
+            row = line.split()
+            if (row[1] == f"0100007F:{port:04X}" and row[3] == "0A"
+                    and f"socket:[{row[9]}]" in sockets):
+                return
+        time.sleep(0.03)
+    raise RuntimeError("proxy unavailable")
+
+
+def stop(proxy):
+    proxy.terminate()
+    try:
+        if proxy.wait(timeout=8):
+            raise RuntimeError("proxy stopped unexpectedly")
+    except subprocess.TimeoutExpired:
+        proxy.kill()
+        proxy.wait()
+        raise
+
+
+def lookup(root, env, run, status_only):
+    path = "/books/" + secrets.token_hex(8)
+    served = []
+
+    class Catalog(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_GET(self):
+            if self.path != path:
+                self.send_error(404)
+                return
+            served.append(self.path)
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(path)))
+            self.end_headers()
+            self.wfile.write(path.encode())
+
+    with ExitStack() as cleanup:
+        server = cleanup.enter_context(ThreadingHTTPServer((LOOP, 0), Catalog))
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        context.load_cert_chain(root / "server.crt", root / "server.key")
+        server.socket = context.wrap_socket(server.socket, server_side=True)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        cleanup.callback(server.shutdown)
+        origin = f"https://{HOST}:{server.server_port}"
+        with socket.socket() as sock:
+            sock.bind((LOOP, 0))
+            port = sock.getsockname()[1]
+        (root / "config.yaml").write_text(f"""fetch_proxy:
+  listen: "{LOOP}:{port}"
+forward_proxy:
+  enabled: true
+dns:
+  host_overrides:
+    {HOST}: [{LOOP}]
+destination_grants:
+  - {{protocol: tcp, host: {HOST}, port: {server.server_port}}}
+tls_interception:
+  enabled: true
+  ca_cert: {json.dumps(str(root / 'ca.pem'))}
+  ca_key: {json.dumps(str(root / 'ca-key.pem'))}
+flight_recorder:
+  enabled: true
+  receipt_format: legacy
+  receipt_chains: 1
+  require_receipts: true
+  signing_key_path: {json.dumps(str(root / 'key.json'))}
+  dir: {json.dumps(str(root / 'records'))}
+""")
+        proxy = subprocess.Popen(
+            ["./pipelock", "run", "--config", "config.yaml"], cwd=root,
+            env=dict(env, SSL_CERT_FILE=str(root / "server.crt")),
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+        cleanup.callback(stop, proxy)
+        wait_for_proxy(proxy, port)
+        tool = "./pipelock-playground-webtool"
+        if not status_only:
+            # Implement just the Playground's "get URL" interface. Keep headers private.
+            adapter = root / "catalog-get"
+            adapter.write_text("""#!/bin/sh
+set -eu
+test "$1" = get
+exec curl -q -fsS --max-time 8 -D headers -o reply -w '%{http_code}\\n' "$2"
+""")
+            adapter.chmod(0o700)
+            tool = "./catalog-get"
+        output = run("./pipelock", "exec", "--config", "config.yaml", "--require-intercept",
+                     "--", "./pipelock-playground-toyagent", "--step", "1",
+                     "--safe-url", origin + path, "--webtool", tool)
+        if served != [path]:
+            raise ValueError("expected one lookup")
+        if status_only:
+            if "-> HTTP 200" not in output:
+                raise ValueError("unexpected status")
+            return origin, None
+        if "[webtool] 200" not in output.splitlines() or (root / "reply").read_text() != path:
+            raise ValueError("unexpected reply")
+        refs = [value.strip() for line in (root / "headers").read_text().splitlines()
+                for key, _, value in [line.partition(":")] if key.lower() == "x-pipelock-receipt"]
+        return origin, refs[0] if len(refs) == 1 else None
+
+
+def run_demo(status_only):
+    stage = "Build failed. Run from a Linux checkout with Go and the project dependencies."
+    try:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            subprocess.run(["go", "build", "-mod=readonly", "-p=2", "-o", tmp + "/", "./cmd/pipelock",
+                            "./cmd/pipelock-playground-toyagent", "./cmd/pipelock-playground-webtool"],
+                           cwd=REPO, check=True, timeout=180, capture_output=True)
+            env = dict(HOME=tmp, PIPELOCK_HOME=tmp, XDG_CACHE_HOME=str(root / "cache"), PATH="/usr/bin:/bin")
+
+            def run(*args):
+                return subprocess.run(args, cwd=root, env=env, check=True, timeout=20,
+                                      stdin=subprocess.DEVNULL, capture_output=True, text=True).stdout
+
+            stage = "Local setup failed. Check OpenSSL and temporary directory access."
+            run("./pipelock", "tls", "init", "--out", tmp)
+            run("./pipelock", "signing", "key", "generate", "--purpose", "receipt-signing",
+                "--out", root / "key.json")
+            run("./pipelock", "signing", "pubkey", "--key-file", root / "key.json", "--out", root / "pin")
+            run("openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
+                "-subj", "/CN=" + HOST, "-addext", "subjectAltName=DNS:" + HOST,
+                "-keyout", "server.key", "-out", "server.crt")
+            stage = "The inspected lookup did not finish. Check curl and local proxy startup."
+            origin, reference = lookup(root, env, run, status_only)
+            stage = "The catalog replied, but the signed recording could not be verified. Retry the demo."
+            rows = verify(root, run)
+            if not reference:
+                return Result(2, "Partial. The catalog replied, but the request is not verified.",
+                              "The tool supplied no receipt reference we could use. Try the default demo.")
+            stage = "The recording did not show one matching allowed lookup. Retry the demo."
+            action = match(rows, reference, origin)
+            if action is None:
+                raise ValueError("no unique allowed request")
+            return Result(0, "This request was verified. Pipelock inspected and allowed the HTTPS "
+                          "lookup. The catalog replied as expected.",
+                          f"GET {origin} at {action['timestamp']}\nAction ID {action['action_id']}\n"
+                          "The tool received the expected reply. Its connection reference matched one "
+                          "allowed GET in the signed, sealed recording. This does not verify every byte.")
+    except (OSError, RuntimeError, subprocess.SubprocessError, ValueError, KeyError, TypeError):
+        return Result(1, "Request not verified.", stage)
+
+
+LIMIT = "Identity was not verified. The receipt cannot identify who sent a request. Other traffic is untested, including your own agent."
+
+
+def report(path, result):
+    # Local, opt-in summary. No raw headers, key files or recording.
+    page = f"""<!doctype html>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Pipelock · Playground lookup</title>
+<style>
+body {{font: 1.1rem/1.55 system-ui; margin: 10vh auto; max-width: 36em; padding: 1em;
+       color: #18332f; background: #f6f8f5; overflow-wrap: anywhere}}
+h1 {{font-size: 1.6rem; line-height: 1.25}}
+summary {{cursor: pointer; font-weight: bold}}
+details {{border-top: 1px solid #abbeb9; padding-top: 1em; white-space: pre-line}}
+</style>
+Pipelock · Playground book lookup
+<h1>{escape(result.title)}</h1>
+<p>{LIMIT}</p>
+<details><summary>What did we check?</summary>{escape(result.details)}</details>
+"""
+    with os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w",
+                   encoding="utf-8") as out:
+        out.write(page)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--details", action="store_true", help="show the evidence immediately")
+    parser.add_argument("--status-only", action="store_true", help="compare a tool without receipt output")
+    parser.add_argument("--report", type=Path, metavar="FILE.html",
+                        help="save a new local summary with expandable details")
+    args = parser.parse_args()
+    print("Playground demo · The scripted agent will make one local book lookup. Temporary keys and a signed log are "
+          "deleted after the run. Your system trust settings stay unchanged.", flush=True)
+    result = run_demo(args.status_only)
+    print(result.title)
+    print(LIMIT)
+    if args.report:
+        try:
+            report(args.report, result)
+        except OSError:
+            print("Could not save the summary. Choose a new writable filename.", file=sys.stderr)
+            return 1
+        print("Open the saved HTML file for details.")
+    if result.code or args.details:
+        print(result.details)
+    elif not args.report and sys.stdin.isatty():
+        with suppress(EOFError):
+            if input("Press Enter for details or type q to finish: ") == "":
+                print(result.details)
+    elif not args.report:
+        print("Use --details to see evidence for a new run.")
+    return result.code
+
+
+if __name__ == "__main__":
+    sys.exit(main())
