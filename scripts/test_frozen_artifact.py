@@ -364,6 +364,14 @@ class BindImage(unittest.TestCase):
         with self.assertRaisesRegex(fa.FrozenError, "not a regular file"):
             fa.bind_image(self.image([("pipelock", b"", "link")]), str(self.frozen), "arm64")
 
+    def test_dot_prefixed_names_are_other_files(self):
+        for name in (".pipelock", "..pipelock", "./.pipelock"):
+            with self.assertRaisesRegex(fa.FrozenError, "found 0"):
+                fa.bind_image(self.image([(name, self.good, "file")]), str(self.frozen), "arm64")
+        for name in ("/pipelock", "./pipelock", ".//pipelock"):
+            self.assertEqual(fa.bind_image(self.image([(name, self.good, "file")]), str(self.frozen), "arm64"),
+                             hashlib.sha256(self.good).hexdigest())
+
     def test_release_binds_both_images_on_both_architectures(self):
         import yaml
         steps = yaml.safe_load((ROOT / ".github" / "workflows" / "release.yaml").read_text())["jobs"]["release-build"]["steps"]

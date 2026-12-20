@@ -1234,6 +1234,22 @@ class TestReleaseArtifacts(unittest.TestCase):
             lines.append(line)
         return lines
 
+    def test_every_draft_binding_has_the_release_keyring(self) -> None:
+        # release-bind-draft.sh verifies the signed release.json, and the
+        # verifier refuses an empty keyring, so every call site needs it.
+        parsed = load_workflow(WORKFLOW)
+        sites = 0
+        for job in parsed["jobs"].values():
+            for step in job.get("steps", []):
+                if "release-bind-draft.sh" in str(step.get("run", "")):
+                    sites += 1
+                    self.assertEqual(
+                        (step.get("env") or {}).get("RELEASE_KEYRING_HEX"),
+                        "${{ secrets.RELEASE_KEYRING_HEX }}",
+                        step.get("name"),
+                    )
+        self.assertEqual(sites, 3)
+
     def test_promotion_is_separate_protected_and_signature_gated(self) -> None:  # noqa: PLR0915
         parsed = load_workflow(WORKFLOW)
         build = parsed["jobs"]["release-build"]

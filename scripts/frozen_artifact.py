@@ -209,7 +209,11 @@ def bind_image(stream, frozen, goarch):
     found = []
     with tarfile.open(fileobj=stream, mode="r|*") as image:
         for member in image:
-            name = member.name.lstrip("./").lstrip("/")
+            # Strip only explicit "/" and "./" prefixes: a name such as ".pipelock"
+            # is a different file and must not count as /pipelock.
+            name = member.name
+            while name.startswith(("./", "/")):
+                name = name[2:] if name.startswith("./") else name[1:]
             if name == "pipelock":
                 if not member.isfile():
                     raise FrozenError("/pipelock in the image is not a regular file")

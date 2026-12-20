@@ -1191,6 +1191,7 @@ jobs:
       - name: Bind the draft release to the frozen bytes before promotion
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_KEYRING_HEX: ${{ secrets.RELEASE_KEYRING_HEX }}
           FROZEN: ${{ runner.temp }}/frozen
         run: scripts/release-bind-draft.sh "$GITHUB_REF_NAME" "$FROZEN"
 
