@@ -1917,6 +1917,10 @@ func TestAbandonedRunMaintenanceRefusesPromptlyWhileSuccessorSyncPending(t *test
 				if err != nil {
 					t.Fatal(err)
 				}
+				t.Cleanup(func() {
+					unblockA()
+					_ = goodTicket.Wait()
+				})
 				// Wait for goodTicket's sync to complete before arming the failing
 				// batch on run A, while holding goodTicket before Wait().
 				testwait.For(t, 5*time.Second, func() bool {
@@ -2023,6 +2027,111 @@ func TestAbandonedRunMaintenanceRefusesPromptlyWhileSuccessorSyncPending(t *test
 			}
 			if got := countCheckpoints(entriesB); got != 1 {
 				t.Fatalf("run B checkpoints = %d, want 1", got)
+			}
+		})
+	}
+}
+
+// R18 regression: RecordGroupGate must reject new shard gates once group
+// shutdown or finalization has set groupClosing and started draining writers,
+// matching Record and AppendDurableWithReceiptScanPreAdvance.
+func TestRecordGroupGateRefusesWhileGroupClosing(t *testing.T) {
+	for _, op := range []string{"close", "finalize"} {
+		t.Run(op, func(t *testing.T) {
+			dir := t.TempDir()
+			_, priv, err := ed25519.GenerateKey(rand.Reader)
+			if err != nil {
+				t.Fatal(err)
+			}
+			rec, err := New(Config{
+				Enabled:            true,
+				Dir:                dir,
+				CheckpointInterval: 10,
+				SignCheckpoints:    true,
+			}, nil, priv)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = rec.Close() })
+
+			sessions := groupSessionIDs(t, 2)
+			if err := rec.AcquireGroupSessions(sessions); err != nil {
+				t.Fatal(err)
+			}
+			gateDetail := map[string]any{"group_id": "g-closing", "shard": 0}
+			if err := rec.RecordGroupGate(Entry{SessionID: sessions[0], Type: GroupGateEntryType, Summary: "gate-0", Detail: gateDetail}); err != nil {
+				t.Fatalf("RecordGroupGate(shard 0): %v", err)
+			}
+
+			release := make(chan struct{})
+			var releaseOnce sync.Once
+			unblock := func() { releaseOnce.Do(func() { close(release) }) }
+			t.Cleanup(unblock)
+			syncStarted := make(chan struct{}, 1)
+			rec.mu.Lock()
+			rec.fileSync = func(f *os.File) error {
+				select {
+				case syncStarted <- struct{}{}:
+				default:
+				}
+				<-release
+				return f.Sync()
+			}
+			rec.mu.Unlock()
+
+			ticket, err := rec.AppendDurableWithReceiptScanPreAdvance(Entry{SessionID: sessions[0], Type: "test", Summary: "pending-0"}, nil, nil)
+			if err != nil {
+				t.Fatalf("AppendDurable(shard 0): %v", err)
+			}
+			t.Cleanup(func() {
+				unblock()
+				_ = ticket.Wait()
+			})
+			waitForDone(t, syncStarted, "shard 0 sync start")
+
+			opDone := make(chan error, 1)
+			go func() {
+				if op == "close" {
+					opDone <- rec.Close()
+					return
+				}
+				opDone <- rec.FinalizeGroupSessions()
+			}()
+			testwait.For(t, 5*time.Second, func() bool {
+				rec.groupMu.Lock()
+				closing := rec.groupClosing
+				rec.groupMu.Unlock()
+				return closing
+			}, "groupClosing never set during drain")
+
+			lateGateErr := rec.RecordGroupGate(Entry{
+				SessionID: sessions[1],
+				Type:      GroupGateEntryType,
+				Summary:   "gate-1-late",
+				Detail:    map[string]any{"group_id": "g-closing", "shard": 1},
+			})
+			if lateGateErr == nil || !strings.Contains(lateGateErr.Error(), "fresh signed shard") {
+				t.Fatalf("RecordGroupGate during %s drain = %v, want fresh signed shard error", op, lateGateErr)
+			}
+
+			unblock()
+			if err := ticket.Wait(); err != nil {
+				t.Fatalf("ticket.Wait: %v", err)
+			}
+			if err := waitForDone(t, opDone, op+" completion"); err != nil {
+				t.Fatalf("%s: %v", op, err)
+			}
+			if op == "finalize" {
+				if err := rec.Close(); err != nil {
+					t.Fatalf("post-finalize Close: %v", err)
+				}
+			}
+			matches, err := filepath.Glob(filepath.Join(dir, "evidence-"+sessions[1]+"-*.jsonl"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(matches) != 0 {
+				t.Fatalf("late shard 1 files = %v, want none", matches)
 			}
 		})
 	}

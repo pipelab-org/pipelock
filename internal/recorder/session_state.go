@@ -302,7 +302,7 @@ func (r *Recorder) RecordGroupGateWithScan(e Entry, bound *ReceiptScan) error {
 	return r.withGroupSessionLocked(e.SessionID, func() error {
 		r.mu.Lock()
 		defer r.mu.Unlock()
-		if r.closed || !r.cfg.SignCheckpoints || r.seq != 0 || r.fileEntryCount != 0 {
+		if r.groupClosing || r.closed || !r.cfg.SignCheckpoints || r.seq != 0 || r.fileEntryCount != 0 {
 			return errors.New("recorder: group gate requires a fresh signed shard")
 		}
 		written, err := r.prepareAndWriteEntryWithScanLocked(e, false, &scan)

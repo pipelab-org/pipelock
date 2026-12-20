@@ -1286,9 +1286,6 @@ func (r *Recorder) close() (retErr error) {
 
 // checkpointLocked writes a signed checkpoint entry. Must be called with mu held.
 func (r *Recorder) checkpointLocked() error {
-	if r.shutdownDone {
-		return errors.New("recorder is closed")
-	}
 	origSession := r.sessionID
 	r.awaitMaintenanceReadyLocked(origSession)
 	if r.shutdownDone {
