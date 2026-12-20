@@ -145,8 +145,25 @@ jobs:
                   open(base + ".frozen", "wb").write(open(frozen_path, "rb").read())
                   for label, path in (("frozen", base + ".frozen"), ("packaged", base + ".packaged")):
                       meta = subprocess.run(["go", "version", "-m", path], capture_output=True, text=True).stdout
-                      print(f"--- {label} {os.path.getsize(path)} bytes")
+                      bid = subprocess.run(["go", "tool", "buildid", path], capture_output=True, text=True).stdout.strip()
+                      print(f"--- {label} {os.path.getsize(path)} bytes, go build ID {bid}")
                       print(meta)
+                  a = open(base + ".frozen", "rb").read()
+                  b = packaged
+                  diffs = [i for i in range(min(len(a), len(b))) if a[i] != b[i]]
+                  print(f"differing bytes: {len(diffs)}; first offsets: {[hex(i) for i in diffs[:16]]}")
+                  if entry["goos"] == "linux":
+                      # Which ELF sections hold the differing bytes.
+                      sections = subprocess.run(["readelf", "-SW", base + ".frozen"], capture_output=True, text=True).stdout
+                      hits = {}
+                      for line in sections.splitlines():
+                          parts = line.replace("[ ", "[").split()
+                          if len(parts) > 6 and parts[0].startswith("[") and parts[0] != "[Nr]":
+                              name, off, size = parts[1], int(parts[4], 16), int(parts[5], 16)
+                              n = sum(1 for i in diffs if off <= i < off + size)
+                              if n:
+                                  hits[name] = n
+                      print(f"differing bytes by section: {hits}")
           PY
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
