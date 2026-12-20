@@ -2418,6 +2418,12 @@ func TestLegacyMaintenanceFlushesConfirmedDurableTicketsBeforeCheckpoint(t *test
 	if err != nil {
 		t.Fatalf("append durable-0: %v", err)
 	}
+	testwait.For(t, 5*time.Second, func() bool {
+		rec.mu.Lock()
+		pending := rec.durablePending[ticket.pending.generation]
+		rec.mu.Unlock()
+		return pending == 0
+	}, "durable-0 sync never confirmed before legacy Record")
 	if err := rec.Record(Entry{
 		SessionID: "durable-session",
 		Type:      "request",
@@ -2455,6 +2461,12 @@ func TestLegacyMaintenanceFlushesConfirmedDurableTicketsBeforeCheckpoint(t *test
 
 	if len(observed) != 4 {
 		t.Fatalf("observer saw %d entries (%+v), want 4 (durable-0, legacy-1, checkpoint, durable-2 without duplicates)", len(observed), observed)
+	}
+	if observed[0].Summary != "durable-0" {
+		t.Fatalf("observer entry[0].Summary = %q, want durable-0", observed[0].Summary)
+	}
+	if observed[1].Summary != "legacy-1" {
+		t.Fatalf("observer entry[1].Summary = %q, want legacy-1", observed[1].Summary)
 	}
 	if observed[2].Type != checkpointType {
 		t.Fatalf("observer entry[2].Type = %q, want %q before durable-2", observed[2].Type, checkpointType)

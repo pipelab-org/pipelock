@@ -1894,6 +1894,7 @@ func (r *Recorder) writeEntryData(data []byte, e Entry, notify bool) error {
 		return err
 	}
 	if notify {
+		r.flushConfirmedUnnotifiedTicketsLocked()
 		r.notifyObserver(e)
 	}
 	return nil
