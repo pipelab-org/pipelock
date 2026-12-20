@@ -564,26 +564,22 @@ func TestForwardTaintRechecksExposureAfterRequiredReceipt(t *testing.T) {
 func TestTaskTaintRecheckReason(t *testing.T) {
 	required := taintDecision{Result: session.PolicyDecisionResult{Decision: session.PolicyAsk, Reason: session.TaskPermissionRequired}}
 	granted := taintDecision{Result: session.PolicyDecisionResult{Decision: session.PolicyAllow, Reason: session.TaskPermissionGranted}}
-	approved := taintDecision{Result: session.PolicyDecisionResult{Decision: session.PolicyAllow, Reason: session.TaskApprovalGranted}}
 	allowed := taintDecision{Result: session.PolicyDecisionResult{Decision: session.PolicyAllow}}
 	for _, tc := range []struct {
-		name         string
-		admitted     taintDecision
-		after        taintDecision
-		reauthorized bool
-		want         string
+		name     string
+		admitted taintDecision
+		after    taintDecision
+		want     string
 	}{
 		{name: "expired_stored_grant", admitted: granted, after: required, want: session.TaskApprovalStale},
-		{name: "expired_grant_after_broad_approval", admitted: granted, after: required, reauthorized: true, want: session.TaskApprovalStale},
-		{name: "one_time_exact_approval_still_covers", admitted: approved, after: required, reauthorized: true, want: ""},
 		{name: "new_requirement_after_clean_admission", admitted: allowed, after: required, want: session.TaskApprovalStale},
 		{name: "grant_still_matches", admitted: granted, after: granted, want: ""},
-		{name: "task_changed_after_approval", admitted: taintDecision{Result: approved.Result, Task: session.TaskContext{CurrentTaskID: "t1"}}, after: taintDecision{Result: allowed.Result, Task: session.TaskContext{CurrentTaskID: "t2"}}, reauthorized: true, want: session.TaskApprovalStale},
+		{name: "task_changed_after_grant", admitted: taintDecision{Result: granted.Result, Task: session.TaskContext{CurrentTaskID: "t1"}}, after: taintDecision{Result: allowed.Result, Task: session.TaskContext{CurrentTaskID: "t2"}}, want: session.TaskApprovalStale},
 		{name: "new_ask_after_clean_admission", admitted: allowed, after: taintDecision{Result: session.PolicyDecisionResult{Decision: session.PolicyAsk, Reason: "external_publish_after_untrusted_external_exposure"}}, want: "external_publish_after_untrusted_external_exposure"},
 		{name: "fresh_allow_survives_rotation", admitted: taintDecision{Result: allowed.Result, Task: session.TaskContext{CurrentTaskID: "t1"}}, after: taintDecision{Result: allowed.Result, Task: session.TaskContext{CurrentTaskID: "t2"}}, want: ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			if got := taskTaintRecheckReason(tc.admitted, tc.after, tc.reauthorized); got != tc.want {
+			if got := taskTaintRecheckReason(tc.admitted, tc.after); got != tc.want {
 				t.Fatalf("reason=%q want %q", got, tc.want)
 			}
 		})

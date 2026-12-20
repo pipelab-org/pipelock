@@ -51,7 +51,7 @@ type ResponseScanResult struct {
 	// ordinary suppression. A non-empty slice here with Clean true means the
 	// operator accepted this exact risk on this exact host in writing.
 	ObservedCoreMatches []ObservedCoreMatch `json:"-"`
-	TransformedContent  string              // set for strip and ask actions
+	TransformedContent  string              // set for strip action
 
 	// StegoDetected fires when the raw response carries combining-mark density
 	// at or above normalize.ZalgoSuspiciousThreshold. The pattern-matching

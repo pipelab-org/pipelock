@@ -154,8 +154,11 @@ func TestMCPTaintDiagnostics_DocsPreserveHeadlessAndHTTPOverrideScope(t *testing
 
 func TestPublishedDocsDoNotAdvertiseRetiredTrafficHITL(t *testing.T) {
 	docs := []string{
+		"../../README.md",
+		"../../CONTRIBUTING.md",
 		"../../docs/configuration.md",
 		"../../docs/comparison.md",
+		"../../docs/bypass-resistance.md",
 		"../../docs/guides/claude-code.md",
 		"../../docs/owasp-mapping.md",
 		"../../docs/owasp-agentic-top15-mapping.md",
@@ -163,14 +166,22 @@ func TestPublishedDocsDoNotAdvertiseRetiredTrafficHITL(t *testing.T) {
 		"../../docs/compliance/eu-ai-act-mapping.md",
 		"../../docs/policy-spec-v0.1.md",
 		"../../docs/security-assurance.md",
+		"../../docs/specs/block-reason-header.md",
 	}
 	forbidden := []string{
 		"pause and prompt the operator for approval",
+		"one-time terminal approval",
 		"Terminal y/N/s prompt",
 		"Yes (terminal y/N/s)",
 		"terminal y/N/s dialog",
 		"HITL module compiled into binary",
 		"Pause for human approval (requires interactive terminal)",
+		"HITL approval",
+		"HITL timeout",
+		"HITL timed out",
+		"HITL modes",
+		"hitl/                Human-in-the-loop",
+		"ask (HITL)",
 	}
 	for _, path := range docs {
 		raw, err := os.ReadFile(path) //nolint:gosec // static repo doc paths in test table

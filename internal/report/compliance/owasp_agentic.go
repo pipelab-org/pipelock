@@ -9,7 +9,7 @@ func OWASPAgenticTop10() Framework {
 		ID:             frameworkOWASPAgenticTop10,
 		Name:           "OWASP Agentic Top 10",
 		Version:        "2026",
-		MappingVersion: 1,
+		MappingVersion: 2,
 		URL:            "https://genai.owasp.org/resource/owasp-top-10-for-agentic-applications-for-2026/",
 		Controls: []ControlMapping{
 			{

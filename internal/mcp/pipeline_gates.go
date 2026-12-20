@@ -704,9 +704,8 @@ func EvaluateMCPInputGates(
 		return eval
 	}
 
-	// taint. Applies to tools/call and A2A method identities. PolicyAsk
-	// triggers the inline approver dialog so HITL runs in the
-	// request-processing goroutine, matching the pre-refactor call site.
+	// taint. Applies to tools/call and A2A method identities. PolicyAsk fails
+	// closed deterministically without interactive prompting.
 	taintIdentity := mcpFrameCollisionSafeCallableIdentity(frame, eval.ContentVerdict.Method)
 	if taintIdentity != "" || frame.IsToolsCall() {
 		// Cross-agent contamination was already observed before the
@@ -1007,9 +1006,8 @@ func evaluateMCPInputGatesStdio(
 		return eval
 	}
 
-	// taint. Applies to tools/call and A2A method identities. PolicyAsk
-	// triggers the inline approver dialog so HITL runs in the
-	// request-processing goroutine, matching the pre-refactor call site.
+	// taint. Applies to tools/call and A2A method identities. PolicyAsk fails
+	// closed deterministically without interactive prompting.
 	taintIdentity := mcpFrameCollisionSafeCallableIdentity(frame, eval.ContentVerdict.Method)
 	if taintIdentity != "" || frame.IsToolsCall() {
 		// Cross-agent contamination was already observed before the

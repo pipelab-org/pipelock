@@ -10,7 +10,7 @@ func MITREATLAS() Framework {
 		ID:             frameworkMITREATLAS,
 		Name:           "MITRE ATLAS",
 		Version:        "2025-2026",
-		MappingVersion: 1,
+		MappingVersion: 2,
 		URL:            "https://atlas.mitre.org/",
 		Controls: []ControlMapping{
 			{

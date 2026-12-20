@@ -168,7 +168,6 @@ func admitInterceptTaint(ic *InterceptContext, w http.ResponseWriter, body *[]by
 	}
 	reason := decision.Result.Reason
 	if decision.Result.Decision == session.PolicyAsk {
-		ic.taintRequiresReauth = true
 		if reason == session.TaskPermissionRequired {
 			var detail string
 			reason, detail = p.resolveForwardTaskApproval(ic.taintTask)
@@ -236,7 +235,7 @@ func recheckInterceptTaint(ic *InterceptContext, r *http.Request, body []byte) s
 	// Only admissions bound to a task (an approved ask or an exact grant) go
 	// stale on rotation; a fresh allow stands on the new task's own state. A
 	// stored grant must still match now, as on the forward path.
-	reason := taskTaintRecheckReason(ic.taint, after, ic.taintRequiresReauth)
+	reason := taskTaintRecheckReason(ic.taint, after)
 	if !ic.Proxy.afterHostileOverrideCurrent(after) ||
 		(after.Result.Decision != session.PolicyBlock && !interceptTaskAdmissionCurrent(ic)) {
 		reason = session.TaskApprovalStale

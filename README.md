@@ -285,11 +285,11 @@ Canonical comparison hub: [AI runtime security comparison](https://pipelab.org/c
 | ASI02 Tool Misuse | **Partial:** proxy as controlled tool, MCP scanning |
 | ASI03 Identity & Privilege Abuse | **Strong:** capability separation + SSRF protection; configured MCP upstreams allow local/private servers but still block cloud metadata endpoints |
 | ASI04 Supply Chain Vulnerabilities | **Partial:** integrity monitoring + MCP scanning |
-| ASI05 Unexpected Code Execution | **Moderate:** HITL approval, fail-closed defaults |
+| ASI05 Unexpected Code Execution | **Moderate:** tool policy, sandbox containment, fail-closed defaults |
 | ASI06 Memory & Context Poisoning | **Moderate:** injection detection + session taint propagation |
 | ASI07 Insecure Inter-Agent Communication | **Partial:** MCP/A2A scanning, agent ID, integrity, signing |
 | ASI08 Cascading Failures | **Moderate:** fail-closed architecture, rate limiting |
-| ASI09 Human-Agent Trust Exploitation | **Partial:** HITL modes, audit logging |
+| ASI09 Human-Agent Trust Exploitation | **Partial:** kill switch, operator task grants, opt-in MCP defer, audit logging |
 | ASI10 Rogue Agents | **Strong:** domain allowlist + rate limiting + capability separation |
 
 Details, config examples, and gap analysis: [docs/owasp-mapping.md](docs/owasp-mapping.md)

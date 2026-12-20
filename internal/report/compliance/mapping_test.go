@@ -60,16 +60,58 @@ func TestCatalog_ReturnsFrameworks(t *testing.T) {
 }
 
 func TestCatalog_ExcludesRetiredInteractiveHITL(t *testing.T) {
+	wantVersions := map[string]int{
+		frameworkEUAIAct:           2,
+		frameworkOWASPAgenticTop10: 2,
+		frameworkMITREATLAS:        2,
+	}
+	seenVersions := make(map[string]int)
+	var sawA14, sawASI02, sawASI09, sawATLAS14 bool
+
 	for _, f := range Catalog() {
+		if want, ok := wantVersions[f.ID]; ok {
+			seenVersions[f.ID] = f.MappingVersion
+			if f.MappingVersion != want {
+				t.Errorf("%s MappingVersion = %d, want %d", f.ID, f.MappingVersion, want)
+			}
+		}
 		for _, c := range f.Controls {
 			for _, feat := range c.Features {
 				if feat == "hitl" {
 					t.Errorf("%s/%s still advertises retired interactive hitl feature", f.ID, c.ID)
 				}
 			}
-			if f.ID == frameworkEUAIAct && c.ID == "A14" && c.Status != StatusPartial {
-				t.Errorf("eu_ai_act/A14 status = %q, want %q after retiring interactive traffic approvals", c.Status, StatusPartial)
+			switch f.ID + "/" + c.ID {
+			case frameworkEUAIAct + "/A14":
+				sawA14 = true
+				if c.Status != StatusPartial {
+					t.Errorf("eu_ai_act/A14 status = %q, want %q", c.Status, StatusPartial)
+				}
+				if len(c.Features) != 2 || c.Features[0] != featureKillSwitch || c.Features[1] != featureSimulate {
+					t.Errorf("eu_ai_act/A14 features = %v, want [%s %s]", c.Features, featureKillSwitch, featureSimulate)
+				}
+			case frameworkOWASPAgenticTop10 + "/ASI02":
+				sawASI02 = true
+				if c.Status != StatusCovered || len(c.Features) != 2 || c.Features[0] != featureMCPToolPolicy || c.Features[1] != featureSandbox {
+					t.Errorf("owasp_agentic_top_10/ASI02 = (%q, %v)", c.Status, c.Features)
+				}
+			case frameworkOWASPAgenticTop10 + "/ASI09":
+				sawASI09 = true
+				if c.Status != StatusPartial || len(c.Features) != 2 || c.Features[0] != featureKillSwitch || c.Features[1] != featureMCPToolPolicy {
+					t.Errorf("owasp_agentic_top_10/ASI09 = (%q, %v)", c.Status, c.Features)
+				}
+			case frameworkMITREATLAS + "/ATLAS14":
+				sawATLAS14 = true
+				if c.Status != StatusPartial || len(c.Features) != 3 || c.Features[2] != featureKillSwitch {
+					t.Errorf("mitre_atlas/ATLAS14 = (%q, %v)", c.Status, c.Features)
+				}
 			}
 		}
+	}
+	if len(seenVersions) != len(wantVersions) {
+		t.Fatalf("missing expected versioned frameworks: saw %v", seenVersions)
+	}
+	if !sawA14 || !sawASI02 || !sawASI09 || !sawATLAS14 {
+		t.Fatalf("missing expected controls: A14=%t ASI02=%t ASI09=%t ATLAS14=%t", sawA14, sawASI02, sawASI09, sawATLAS14)
 	}
 }

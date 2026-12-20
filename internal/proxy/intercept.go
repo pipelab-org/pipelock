@@ -137,7 +137,6 @@ type InterceptContext struct {
 	taintIngress         httpTaintIngress
 	taint                taintDecision
 	taintTask            forwardTaskAction
-	taintRequiresReauth  bool
 	slackStartup         slackIdentityStartup
 	KillSwitch           *killswitch.Controller
 	strictKillSwitch     bool
@@ -2456,18 +2455,17 @@ func newInterceptHandler(
 			ic.taintTask.snapshotPreSendHeader(r)
 			policyHash := envelope.PolicyHashFromHex(ic.Config.CanonicalPolicyHash())
 			if envErr := envEmitter.InjectAndSign(r, interceptBodyBytes, envelope.BuildOpts{
-				ActionID:       actionID,
-				Action:         string(receipt.ClassifyHTTP(r.Method)),
-				Verdict:        config.ActionAllow,
-				SideEffect:     string(receipt.SideEffectFromMethod(r.Method)),
-				Actor:          ic.Agent,
-				ActorAuth:      ic.ActorAuth,
-				PolicyHash:     policyHash,
-				SessionTaint:   ic.taint.Risk.Level.String(),
-				TaskID:         ic.taint.Task.CurrentTaskID,
-				AuthorityKind:  ic.taint.Authority.String(),
-				AuthorityRef:   ic.taint.ActionRef,
-				RequiresReauth: ic.taintRequiresReauth,
+				ActionID:      actionID,
+				Action:        string(receipt.ClassifyHTTP(r.Method)),
+				Verdict:       config.ActionAllow,
+				SideEffect:    string(receipt.SideEffectFromMethod(r.Method)),
+				Actor:         ic.Agent,
+				ActorAuth:     ic.ActorAuth,
+				PolicyHash:    policyHash,
+				SessionTaint:  ic.taint.Risk.Level.String(),
+				TaskID:        ic.taint.Task.CurrentTaskID,
+				AuthorityKind: ic.taint.Authority.String(),
+				AuthorityRef:  ic.taint.ActionRef,
 			}); envErr != nil {
 				blockedErr := newEnvelopeBlockedRequest(envErr)
 				ic.Logger.LogBlocked(actx, blockedErr.layer, blockedErr.detail)

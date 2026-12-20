@@ -1369,8 +1369,8 @@ func ActionDowngraded(oldAction, newAction string) bool {
 
 // reloadActionStrength ranks terminal enforcement outcomes for reload-downgrade
 // detection. Block is strongest because it denies the risky operation outright.
-// Defer and ask both stop automatic forwarding, but defer is stronger because it
-// requires a resolver policy path while ask is direct HITL. Redirect contains the
+// Defer and legacy ask both stop automatic forwarding; defer uses an explicit
+// resolver policy path while legacy ask fails closed deterministically. Redirect contains the
 // action by replacing the destination/tool, strip mutates and forwards sanitized
 // content, warn observes only, and allow/forward are weakest because they proceed.
 func reloadActionStrength(action string) (int, bool) {

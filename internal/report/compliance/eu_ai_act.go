@@ -10,7 +10,7 @@ func EUAIAct() Framework {
 		ID:             frameworkEUAIAct,
 		Name:           "EU AI Act",
 		Version:        "2024/1689",
-		MappingVersion: 1,
+		MappingVersion: 2,
 		URL:            "https://eur-lex.europa.eu/eli/reg/2024/1689/oj/eng",
 		Controls: []ControlMapping{
 			{

@@ -987,11 +987,9 @@ func wildcardMatch(value, pattern string) bool {
 	return true
 }
 
-// taintAdmission is the decision a request was admitted under and whether
-// that admission relied on operator reauthorization.
+// taintAdmission is the decision a request was admitted under.
 type taintAdmission struct {
 	decision           taintDecision
-	reauthorized       bool
 	ingress            httpTaintIngress
 	ingressHasTrailers bool
 }
@@ -999,10 +997,9 @@ type taintAdmission struct {
 // forwardPreSendTaintRecheck re-evaluates taint for a forward request whose
 // admission was decided before a required receipt wait. It returns the live
 // decision and a refusal reason when that decision is stricter than the
-// admitted one: a block; a new ask on a request admitted without approval; a
-// task-permission requirement no current exact grant satisfies (a one-time
-// approval of this exact action still covers it); or a task change for an
-// admission bound to its task. Approval cannot be requested at this point.
+// admitted one: a block; a new ask on a request admitted clean; a
+// task-permission requirement no current exact grant satisfies; or a task
+// change for a task-bound grant.
 func forwardPreSendTaintRecheck(cfg *config.Config, rec session.Recorder, outReq *http.Request, body []byte, task *forwardTaskAction, admission taintAdmission) (taintDecision, string) {
 	bodyCtx := buildHTTPTaintBodyContextWithIngress(cfg, outReq, admission.ingress, body)
 	if bodyCtx != nil && admission.ingressHasTrailers {
@@ -1016,7 +1013,7 @@ func forwardPreSendTaintRecheck(cfg *config.Config, rec session.Recorder, outReq
 		task.action = task.lateRequestTaskAction(outReq, body, taskActionBodyLimit(cfg))
 		after = evaluateHTTPTaskTaintWithBody(cfg, rec, outReq.Method, outReq.URL, requestHasBody(outReq), task, bodyCtx)
 	}
-	return after, taskTaintRecheckReason(admission.decision, after, admission.reauthorized)
+	return after, taskTaintRecheckReason(admission.decision, after)
 }
 
 // taskActionBodyLimit is the largest body an exact task action binds, the
@@ -1098,18 +1095,18 @@ func applyTaintEvidence(opts *receipt.EmitOpts, d taintDecision) {
 
 // taskTaintRecheckReason compares a live taint decision with the admitted one
 // and returns a refusal reason when the live result is stricter.
-func taskTaintRecheckReason(admitted, after taintDecision, reauthorized bool) string {
-	taskBound := reauthorized || admitted.Result.Reason == session.TaskPermissionGranted || admitted.Result.Reason == session.TaskApprovalGranted
+func taskTaintRecheckReason(admitted, after taintDecision) string {
+	taskBound := admitted.Result.Reason == session.TaskPermissionGranted
 	switch {
 	case after.Result.Decision == session.PolicyBlock:
 		return after.Result.Reason
 	case taskBound && after.Task.CurrentTaskID != admitted.Task.CurrentTaskID:
 		return session.TaskApprovalStale
-	case after.Result.Reason == session.TaskPermissionRequired && admitted.Result.Reason != session.TaskApprovalGranted:
-		// A stored grant must still match now; an earlier broad approval or
-		// an expired grant does not cover a new permission requirement.
+	case after.Result.Reason == session.TaskPermissionRequired:
+		// A stored grant must still match now; an expired grant does not
+		// cover a new permission requirement.
 		return session.TaskApprovalStale
-	case after.Result.Decision == session.PolicyAsk && admitted.Result.Decision == session.PolicyAllow && !reauthorized:
+	case after.Result.Decision == session.PolicyAsk && admitted.Result.Decision == session.PolicyAllow:
 		return after.Result.Reason
 	}
 	return ""

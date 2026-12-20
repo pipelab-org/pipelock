@@ -707,7 +707,10 @@ func TestValidate_LegacyAskActionsLoadWithDeprecationWarnings(t *testing.T) {
 		if w.Field == "response_scanning.action" && strings.Contains(w.Message, "deprecated") {
 			sawResp = true
 		}
-		if w.Field == "behavioral_baseline.deviation_action" && strings.Contains(w.Message, "deprecated") {
+		if w.Field == "behavioral_baseline.deviation_action" &&
+			strings.Contains(w.Message, "deprecated") &&
+			strings.Contains(w.Message, "fails closed as \"block\" on HTTP and failed MCP checks") &&
+			strings.Contains(w.Message, "completed MCP deviations are observed as \"warn\" when enforce is false") {
 			sawBase = true
 		}
 	}
