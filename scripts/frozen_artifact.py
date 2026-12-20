@@ -11,7 +11,7 @@ scripts/git-version.sh version, and never a release candidate.
 
   write  DIST OUT          check dist/ against the expected inventory, write the manifest
   verify DIR GOOS GOARCH   check one platform's files against the manifest, print their paths
-  bind   DIST FROZEN       require each pipelock and pipelock-verifier archive in DIST to carry the frozen bytes
+  bind   DIST FROZEN       check the archives for the frozen targets in DIST carry the frozen bytes
   bind-image FROZEN GOARCH  require the image filesystem tar on stdin to hold the frozen linux pipelock
   fetch  DEST              download the newest accepted pipelab-org/pipelock main nightly into a new directory
 
