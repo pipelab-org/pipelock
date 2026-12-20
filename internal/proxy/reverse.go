@@ -638,20 +638,6 @@ func reverseTargetURL(upstream *url.URL, r *http.Request) string {
 	return target.String()
 }
 
-func reverseTargetCoversPathQuery(targetURL string, reqURL *url.URL) bool {
-	if reqURL == nil || reqURL.RawQuery == "" {
-		return false
-	}
-	parsed, err := url.Parse(targetURL)
-	if err != nil {
-		return false
-	}
-	if !strings.HasSuffix(parsed.EscapedPath(), reqURL.EscapedPath()) {
-		return false
-	}
-	return parsed.RawQuery == reqURL.RawQuery || strings.HasSuffix(parsed.RawQuery, "&"+reqURL.RawQuery)
-}
-
 func joinReversePaths(basePath, reqPath string) string {
 	baseSlash := strings.HasSuffix(basePath, "/")
 	reqSlash := strings.HasPrefix(reqPath, "/")
@@ -1144,8 +1130,6 @@ func (rp *ReverseProxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request)
 	egressTracker := rp.newReverseEgressTracker(r.Context(), snap)
 	r = r.WithContext(egressTracker.withContext(r.Context()))
 	defer egressTracker.close(r.Context())
-	var submitURLAllows []scanner.CredentialAudienceAllow
-	var submitURLWarns []scanner.WarnMatch
 	if cfg.ReverseProxy.Profile == config.ReverseProxyProfileSubmit {
 		urlCheck := rp.metrics.BeginEgressCheck()
 		urlResult := sc.Scan(r.Context(), targetURL)
@@ -1196,8 +1180,6 @@ func (rp *ReverseProxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request)
 				reason)
 			return
 		}
-		submitURLAllows = urlResult.CredentialAudienceAllows
-		submitURLWarns = urlResult.WarnMatches
 	}
 
 	// Scan request path and query for DLP patterns. Secrets embedded in
@@ -1219,17 +1201,6 @@ func (rp *ReverseProxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request)
 			return
 		}
 		filteredMatches, audienceAllows := sc.FilterTextDLPMatchesForDestination(pathDLP.Matches, targetURL, "url")
-		// Preserve only query-qualified grants already validated by sc.Scan on
-		// the full HTTPS targetURL in submit profile (matching path and merged
-		// query even when the upstream has a fixed query parameter, with a clean
-		// path without its query), matching exact valueIdentity so distinct
-		// encoded or smuggled tokens are never exempted.
-		if len(submitURLAllows) > 0 && len(filteredMatches) > 0 && reverseTargetCoversPathQuery(targetURL, r.URL) {
-			pathOnlyDLP := sc.ScanTextForDLP(r.Context(), r.URL.EscapedPath())
-			if pathOnlyDLP.Err() == nil && !pathOnlyDLP.Incomplete && pathOnlyDLP.Clean {
-				filteredMatches = sc.FilterQualifiedURLQueryMatches(filteredMatches, submitURLAllows, submitURLWarns)
-			}
-		}
 		pathDLP.Matches = filteredMatches
 		if err := rp.recordCredentialAudienceAllows(cfg, newHTTPAuditContext(r.Context(), rp.logger, httpAuditEvent{Method: r.Method, TargetURL: targetURL, ClientIP: clientIP, RequestID: requestID, Agent: agent}), audienceAllows, r.Method, targetURL, requestID, agent, withReceiptCredentialContext(receiptShardFromContext(r.Context()), r.Context())); err != nil {
 			if refuseReceiptCapacity(w, err) {

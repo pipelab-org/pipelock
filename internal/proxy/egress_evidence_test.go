@@ -1153,17 +1153,18 @@ func TestReverseProxyEgressEvidenceQualifiedGitHubBlobSAS(t *testing.T) {
 		t.Fatalf("QualifiedRule = %q, want %q", gotRule, scanner.AudienceRuleGitHubAttestationBundleSAS)
 	}
 
-	// Verify the handler forwards the qualified HTTPS attestation request
-	// (200 OK, transport executed) and records the exact paired decision on
-	// SiteReverseURLTarget under require_receipts: true.
+	// The reverse proxy keeps released v3.8 behavior: the full-URL scan
+	// records the qualified permit on SiteReverseURLTarget, and the path+query
+	// finding follows request_body_scanning.action (block), so the qualified
+	// HTTPS attestation request is refused and never reaches the upstream.
 	req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, reqPath, nil)
 	w := httptest.NewRecorder()
 	rp.ServeHTTP(w, req)
-	if w.Code != http.StatusOK {
-		t.Fatalf("submit-profile qualified SAS status = %d, want 200 (body=%s)", w.Code, w.Body.String())
+	if w.Code != http.StatusForbidden {
+		t.Fatalf("submit-profile qualified SAS status = %d, want 403 (body=%s)", w.Code, w.Body.String())
 	}
-	if !forwarded {
-		t.Fatal("expected qualified SAS request to reach upstream transport")
+	if forwarded {
+		t.Fatal("qualified SAS request with a path+query finding must not reach upstream transport")
 	}
 
 	// A base64-encoded Azure SAS smuggled in an extra query parameter alongside
@@ -1196,8 +1197,8 @@ func TestReverseProxyEgressEvidenceQualifiedGitHubBlobSAS(t *testing.T) {
 
 	start, end := run.Seal()
 	observeAllReverseSites(t, run, start, end)
-	if got := run.Report(); got.Status != "findings" || got.Observed.Decisions != 2 || !got.Observed.PairedAll {
-		t.Fatalf("report = %+v, want findings with 2 paired decisions (1 qualified permit + 1 smuggled block)", got)
+	if got := run.Report(); got.Status != "findings" || got.Observed.Decisions != 3 || !got.Observed.PairedAll {
+		t.Fatalf("report = %+v, want findings with 3 paired decisions (1 qualified permit + 1 path block + 1 smuggled block)", got)
 	}
 	wantPermitRef := egressRuleID("audience.Azure SAS Token." + scanner.AudienceRuleGitHubAttestationBundleSAS)
 	var sawPermit, sawBlock bool
@@ -1219,7 +1220,7 @@ func TestReverseProxyEgressEvidenceQualifiedGitHubBlobSAS(t *testing.T) {
 		t.Fatalf("expected both qualified permit and smuggled block on SiteReverseURLTarget, got sawPermit=%v sawBlock=%v", sawPermit, sawBlock)
 	}
 
-	// Verify the same qualified SAS still forwards when the submit upstream
+	// The same qualified SAS is refused the same way when the submit upstream
 	// carries a benign fixed query parameter (?download=1).
 	fixedUpstreamURL, err := url.Parse(cfg.ReverseProxy.Upstream + "?download=1")
 	if err != nil {
@@ -1234,8 +1235,8 @@ func TestReverseProxyEgressEvidenceQualifiedGitHubBlobSAS(t *testing.T) {
 	})
 	fixedW := httptest.NewRecorder()
 	rpFixed.ServeHTTP(fixedW, httptest.NewRequestWithContext(t.Context(), http.MethodGet, reqPath, nil))
-	if fixedW.Code != http.StatusOK || !fixedForwarded {
-		t.Fatalf("fixed-query upstream qualified SAS = (status=%d forwarded=%v), want (200, true), body=%s", fixedW.Code, fixedForwarded, fixedW.Body.String())
+	if fixedW.Code != http.StatusForbidden || fixedForwarded {
+		t.Fatalf("fixed-query upstream qualified SAS = (status=%d forwarded=%v), want (403, false), body=%s", fixedW.Code, fixedForwarded, fixedW.Body.String())
 	}
 
 	// Ordinary Azure SAS allowlist must NOT be broadened to the blob host, and
