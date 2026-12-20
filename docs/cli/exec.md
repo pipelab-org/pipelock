@@ -43,7 +43,11 @@ Each distinct CA bundle is written once, as a private file in the user cache und
 
 A successful `exec --dry-run` means the launch checks passed. It sends no application request. To check one real request, match the receipt reference from the launched client to a signed decision.
 
-Use a disposable test proxy with TLS interception enabled for your test origin, a matching CA and a [signed flight recorder](../guides/flight-recorder.md) with `require_receipts: true`. This setting can stop traffic if recording fails. Leave your regular proxy alone. Start with an empty recorder directory, one writer and no other clients. Before starting it, save the trusted signer public key separately. Start the test proxy with `pipelock run --config pipelock.yaml`.
+Use a disposable test proxy with TLS interception enabled for your test origin, a matching CA and a [signed flight recorder](../guides/flight-recorder.md) with an empty directory, one writer and no other clients. Leave your regular proxy alone.
+
+In the test configuration's `flight_recorder` section, set `receipt_format: legacy` and `receipt_chains: 1`. The single-file check below requires one legacy chain. It doesn't support v3 or receipt groups. Set `require_receipts: true` so the proxy returns a receipt reference for an allowed request. This can stop traffic if recording fails.
+
+Before starting the test proxy, save the trusted signer public key separately. Start it with `pipelock run --config pipelock.yaml`.
 
 In a second terminal with a private Bash session, set `TEST_URL` to a harmless HTTPS endpoint you control that returns a known response to a POST. Use the same `pipelock.yaml` as the running test proxy. This starts a fresh curl process for one request. It doesn't install a system CA.
 
