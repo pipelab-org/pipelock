@@ -154,6 +154,40 @@ def extract(archive, directory):
         bundle.extractall(directory)
 
 
+GATE_JOB = "build"
+
+
+def job_started(repo, run_id, attempt, name):
+    """started_at of the named job as an attempt lists it, reading every page."""
+    found, page, seen = [], 1, 0
+    while True:
+        listed = gh_json(f"repos/{repo}/actions/runs/{run_id}/attempts/{attempt}/jobs?per_page=50&page={page}")
+        jobs = listed.get("jobs", [])
+        seen += len(jobs)
+        found += [j for j in jobs if j.get("name") == name]
+        if not jobs or seen >= listed.get("total_count", 0):
+            break
+        page += 1
+    if seen != listed.get("total_count") or len(found) != 1 or not found[0].get("started_at"):
+        raise FrozenError(f"run {run_id} attempt {attempt}: no single {name} job in a complete listing")
+    return found[0]["started_at"]
+
+
+def gate_attempt(repo, run):
+    """The attempt in which the build gate actually ran for the run's latest attempt. A rerun of
+    failed jobs copies a reused job into the new attempt with its original started_at, so the
+    earliest attempt with the same started_at is the one that really ran it."""
+    latest = int(run["run_attempt"])
+    started = job_started(repo, run["id"], latest, GATE_JOB)
+    for attempt in range(1, latest):
+        try:
+            if job_started(repo, run["id"], attempt, GATE_JOB) == started:
+                return str(attempt)
+        except FrozenError:
+            continue
+    return str(latest)
+
+
 def accepted_record(repo, run, tmp):
     """The run's one accepted record, written by the build gate only after every check passed.
     It names the exact frozen artifact (ID and digest) that run's smoke jobs downloaded."""
@@ -177,6 +211,9 @@ def accepted_record(repo, run, tmp):
             or not str(record.get("artifact_digest", "")).startswith("sha256:")
             or not attempt.isdigit() or not 1 <= int(attempt) <= int(run["run_attempt"])):
         raise FrozenError(f"run {run['id']}: accepted record does not describe this run")
+    # Review R2-F1: only the record the run's final gate wrote counts, never an earlier attempt's.
+    if record.get("run_attempt") != gate_attempt(repo, run):
+        raise FrozenError(f"run {run['id']}: accepted record is not from the attempt whose gate accepted the run")
     return record
 
 

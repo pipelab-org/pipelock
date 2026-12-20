@@ -182,6 +182,7 @@ class Fetch(unittest.TestCase):
                        "artifact_id": 5}
         self.total_count = None
         self.records = None
+        self.gate_started = {1: "2026-12-20T01:00:00Z", 2: "2026-12-20T02:00:00Z"}
         self.seal()
 
     def bundle(self, binaries=True):
@@ -213,6 +214,13 @@ class Fetch(unittest.TestCase):
         def api(path):
             if "/runs?" in path:
                 return {"workflow_runs": [self.run]}
+            if "/jobs?" in path:
+                attempt = int(path.split("/attempts/")[1].split("/")[0])
+                jobs = [{"name": "build-binaries", "started_at": "x"}]
+                if attempt in self.gate_started:
+                    jobs.append({"name": "build", "started_at": self.gate_started[attempt]})
+                total = len(jobs) + getattr(self, "jobs_missing", 0)
+                return {"total_count": total, "jobs": jobs if path.endswith("page=1") else []}
             if "/artifacts?" in path:
                 self.assertIn(f"artifacts?name=accepted-{COMMIT}&", path)
                 records = self.records if self.records is not None else [self.artifacts[9]]
@@ -285,15 +293,42 @@ class Fetch(unittest.TestCase):
             self.fetch()
 
     def test_rerun_of_failed_jobs_keeps_the_freezing_attempt(self):
-        # Review R1-F3: attempt 3 reran only failed jobs; the accepted freeze is attempt 2's.
+        # Review R1-F3: attempt 3 reran only failed jobs, including the gate; the freeze is attempt 2's.
         self.run["run_attempt"] = 3
         self.record["run_attempt"] = "3"
+        self.gate_started[3] = "2026-12-20T03:00:00Z"
         self.seal()
         run, artifact, manifest = self.fetch()
         self.assertEqual(manifest["run_attempt"], "2")
 
+    def test_rerun_that_reused_the_gate_keeps_its_record(self):
+        # Attempt 3 reran a job the gate does not need; GitHub copies the gate with attempt 2's start.
+        self.run["run_attempt"] = 3
+        self.gate_started[3] = self.gate_started[2]
+        run, artifact, manifest = self.fetch()
+        self.assertEqual(artifact["id"], 5)
+
+    def test_older_record_after_a_newer_gate_ran_refuses(self):
+        # Review round 4: full retry 3 ran the gate again, but only attempt 2's record survived.
+        self.run["run_attempt"] = 3
+        self.gate_started[3] = "2026-12-20T03:00:00Z"
+        with self.assertRaisesRegex(fa.FrozenError, "not from the attempt whose gate accepted"):
+            self.fetch()
+
+    def test_truncated_job_listing_refuses(self):
+        # The gate is listed, but GitHub reports more jobs than it returned.
+        self.jobs_missing = 1
+        with self.assertRaisesRegex(fa.FrozenError, "no single build job in a complete listing"):
+            self.fetch()
+
+    def test_incomplete_job_listing_refuses(self):
+        self.gate_started = {1: "a"}
+        with self.assertRaisesRegex(fa.FrozenError, "no single build job"):
+            self.fetch()
+
     def test_manifest_from_another_attempt_refuses(self):
         self.run["run_attempt"] = 3
+        self.gate_started[3] = self.gate_started[2]
         self.record["freeze_attempt"] = "3"
         self.seal()
         with self.assertRaisesRegex(fa.FrozenError, "manifest run_attempt"):
