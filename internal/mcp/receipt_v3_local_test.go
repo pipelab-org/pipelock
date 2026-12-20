@@ -2659,6 +2659,17 @@ func TestMCPV3SandboxDrainsNotificationAfterCancellation(t *testing.T) {
 	}
 }
 
+type sandboxDrainOutput struct {
+	observedPipeWriter
+	result chan error
+}
+
+func (w sandboxDrainOutput) Write(p []byte) (int, error) {
+	n, err := w.observedPipeWriter.Write(p)
+	w.result <- err
+	return n, err
+}
+
 func TestMCPV3SandboxDrainInterruptsBlockedOutput(t *testing.T) {
 	deadline, stop := context.WithTimeout(t.Context(), testwait.Deadline(5*time.Second))
 	defer stop()
@@ -2672,7 +2683,10 @@ func TestMCPV3SandboxDrainInterruptsBlockedOutput(t *testing.T) {
 	})
 	reader, output := io.Pipe()
 	defer func() { _ = reader.Close(); _ = output.Close() }()
-	entered := make(chan struct{})
+	out := sandboxDrainOutput{
+		observedPipeWriter: observedPipeWriter{PipeWriter: output, entered: make(chan struct{})},
+		result:             make(chan error, 1),
+	}
 	done := make(chan error, 1)
 	proxyLog := &syncBuffer{}
 	// A timeout here has been seen only on loaded CI runners; report where the
@@ -2682,24 +2696,40 @@ func TestMCPV3SandboxDrainInterruptsBlockedOutput(t *testing.T) {
 		stack := make([]byte, 1<<20)
 		t.Fatalf("%s\nproxy log:\n%s\ngoroutines:\n%s", what, proxyLog.String(), stack[:runtime.Stack(stack, true)])
 	}
+	// Keep cat alive until cancellation. An immediate EOF can start the
+	// shutdown drain before the refusal reaches the blocked writer.
+	input := newClosableInputReader(jsonToolsCallEcho + "\n")
+	defer func() { _ = input.Close() }()
 	go func() {
 		child := exec.CommandContext(deadline, "cat")
-		done <- runProxyWithSandbox(ctx, child, child.Start, strings.NewReader(jsonToolsCallEcho+"\n"),
-			observedPipeWriter{PipeWriter: output, entered: entered}, proxyLog, opts)
+		done <- runProxyWithSandbox(ctx, child, child.Start, input, out, proxyLog, opts)
 	}()
 	select {
-	case <-entered:
+	case <-out.entered:
+	case err := <-done:
+		t.Fatalf("sandbox exited before the denial write: %v", err)
 	case <-deadline.Done():
 		stalled("denial write never started")
 	}
 	cancel()
 	select {
 	case err := <-done:
-		if err != nil && !errors.Is(err, ErrSubprocessExit) && !errors.Is(err, os.ErrClosed) {
+		// The drain closes the pipe. The writer can report that interruption
+		// before or after the sandbox's final nonblocking reply error check.
+		interrupted := errors.Is(err, errMCPDownstreamFrameWrite) && errors.Is(err, io.ErrClosedPipe)
+		if err != nil && !errors.Is(err, ErrSubprocessExit) && !errors.Is(err, os.ErrClosed) && !interrupted {
 			t.Fatalf("sandbox shutdown: %v", err)
 		}
 	case <-deadline.Done():
 		stalled("blocked denial write prevented sandbox shutdown")
+	}
+	select {
+	case err := <-out.result:
+		if !errors.Is(err, io.ErrClosedPipe) {
+			t.Fatalf("denial write returned %v, want closed pipe", err)
+		}
+	case <-deadline.Done():
+		stalled("sandbox did not interrupt the blocked denial write")
 	}
 	testwait.ForContext(t, deadline, func() bool {
 		actions, err := decodeMCPMatrixReceiptFiles(observer.dir, true)
