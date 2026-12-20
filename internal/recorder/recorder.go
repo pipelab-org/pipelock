@@ -218,6 +218,7 @@ type Recorder struct {
 	sinceCheckpoint     uint64
 	firstSeqInSpan      uint64
 	closed              bool
+	shutdownDone        bool
 	closeOnce           sync.Once
 	closeErr            error
 	nop                 bool
@@ -235,6 +236,9 @@ type Recorder struct {
 	// rotationWaitHook, when set by tests, runs each time a caller starts
 	// waiting for a rotation. Callers hold mu.
 	rotationWaitHook func()
+	// durableWaitHook, when set by tests, runs each time a caller starts
+	// waiting for current-file durability syncs. Callers hold mu.
+	durableWaitHook func()
 	// lastFileName and lastFileSize describe the session's evidence file
 	// when none is open: the file closed by the last rotation, or the file a
 	// resumed session continues from. SessionWriteEnd reports them so a
@@ -244,9 +248,16 @@ type Recorder struct {
 	// durableFailure is the first failed sync on the active stream. It is
 	// sticky: see ErrDurabilityInherited.
 	durableFailure error
+	// abandonedFailures retains the durability failure of sessions abandoned by
+	// RecoverTornRunSession so writers still completing maintenance for an
+	// earlier run cannot lose that error after recovery resets active state.
+	abandonedFailures map[string]error
 	// lastDurableTicket is the most recent ticket on the active stream; the
-	// next ticket finishes after it.
-	lastDurableTicket *DurableTicket
+	// next ticket finishes after it. firstUnnotifiedTicket is the oldest
+	// durable ticket on the active stream that has not yet been delivered to
+	// EntryObserver. Both are guarded by mu.
+	lastDurableTicket     *DurableTicket
+	firstUnnotifiedTicket *DurableTicket
 
 	fsyncErrorsGated atomic.Uint64
 }
@@ -572,7 +583,7 @@ func (r *Recorder) record(e Entry, scan *ReceiptScan, advance func()) error {
 	if r.groupSessions == nil {
 		r.legacyStarted = true
 		r.groupMu.Unlock()
-		return r.recordPrepared(e, scan, advance)
+		return r.recordPrepared(e, scan, advance, true)
 	}
 	state := r.groupSessions[e.SessionID]
 	r.groupMu.Unlock()
@@ -586,11 +597,23 @@ func (r *Recorder) record(e Entry, scan *ReceiptScan, advance func()) error {
 	if r.groupClosing {
 		return errors.New("recorder: receipt group is closing")
 	}
-	return r.withGroupSessionLocked(e.SessionID, func() error { return r.recordPrepared(e, scan, advance) })
+	return r.withGroupSessionLocked(e.SessionID, func() error { return r.recordPrepared(e, scan, advance, false) })
 }
 
-func (r *Recorder) recordPrepared(e Entry, scan *ReceiptScan, advance func()) error {
+func (r *Recorder) recordPrepared(e Entry, scan *ReceiptScan, advance func(), legacy bool) error {
 	r.mu.Lock()
+	if legacy {
+		if r.closed {
+			r.mu.Unlock()
+			return errors.New("recorder is closed")
+		}
+		// Close sets r.closed under r.mu before waiting on legacyTickets, so
+		// registering here guarantees Close drains this write through the end
+		// of post-record maintenance before tearing down files and locks.
+		// Registered before defer r.mu.Unlock() so LIFO unlocks r.mu first.
+		r.legacyTickets.Add(1)
+		defer r.legacyTickets.Done()
+	}
 	defer r.mu.Unlock()
 
 	written, err := r.prepareAndWriteEntryWithScanAndAdvanceLocked(e, true, scan, advance)
@@ -606,7 +629,7 @@ func (r *Recorder) recordPrepared(e Entry, scan *ReceiptScan, advance func()) er
 
 	r.sinceCheckpoint++
 	r.fileEntryCount++
-	if err := r.runPostRecordMaintenanceLocked(); err != nil {
+	if err := r.runPostRecordMaintenanceLocked(written.SessionID); err != nil {
 		return err
 	}
 
@@ -671,18 +694,48 @@ func (r *Recorder) confirmDurableWrite(pending durableWrite) error {
 	return r.waitDurability(pending.reservation.batch, pending.generation, pending.written.Sequence)
 }
 
-func (r *Recorder) finishDurableWrite(written Entry) error {
+func (r *Recorder) finishDurableWrite(ticket *DurableTicket) error {
+	written := ticket.pending.written
 	r.mu.Lock()
-	err := r.runPostRecordMaintenanceLocked()
-	r.mu.Unlock()
-	if err != nil {
-		return err
+	r.notifyDurableTicketLocked(ticket)
+	// This ticket's own batch already passed File.Sync, and ticket.prev has
+	// already finished so observer order matches the chain. Only run
+	// post-record maintenance when this session still owns the stream and a
+	// checkpoint or rotation threshold is reached; a failure latched by a
+	// later sibling batch must not fail an already-confirmed below-threshold
+	// ticket or suppress its observer notification.
+	var err error
+	if (written.SessionID == "" || r.sessionID == written.SessionID) &&
+		(r.sinceCheckpoint >= r.checkpointThreshold || r.fileEntryCount >= r.cfg.MaxEntriesPerFile) {
+		err = r.runPostRecordMaintenanceLocked(written.SessionID)
 	}
-
-	r.mu.Lock()
-	r.notifyObserver(written)
+	if r.lastDurableTicket == ticket {
+		r.lastDurableTicket = nil
+	}
 	r.mu.Unlock()
-	return nil
+	return err
+}
+
+func (r *Recorder) notifyDurableTicketLocked(ticket *DurableTicket) {
+	if ticket.notified {
+		return
+	}
+	ticket.notified = true
+	if r.firstUnnotifiedTicket == ticket {
+		r.firstUnnotifiedTicket = ticket.next
+	}
+	ticket.next = nil
+	r.notifyObserver(ticket.pending.written)
+}
+
+func (r *Recorder) flushConfirmedUnnotifiedTicketsLocked() {
+	for r.firstUnnotifiedTicket != nil {
+		ticket := r.firstUnnotifiedTicket
+		if r.durablePending[ticket.pending.generation] > 0 {
+			break
+		}
+		r.notifyDurableTicketLocked(ticket)
+	}
 }
 
 // RecordDecision writes a signed decision record through the standard entry
@@ -986,29 +1039,53 @@ func (r *Recorder) checkedReceiptDetail(detail any, scan *ReceiptScan) (any, err
 	return json.RawMessage(raw), nil
 }
 
+// checkMaintenanceSessionLocked reports whether sessionID still owns the active
+// stream and is free of durability failures or terminal shutdown. Callers hold
+// mu. A false return means the caller must stop maintenance and return err.
+func (r *Recorder) checkMaintenanceSessionLocked(sessionID string) (bool, error) {
+	if r.shutdownDone {
+		return false, errors.New("recorder is closed")
+	}
+	if sessionID != "" && r.sessionID != sessionID {
+		if prevErr := r.abandonedFailures[sessionID]; prevErr != nil {
+			return false, fmt.Errorf("maintenance refused: %w: %w", ErrDurabilityInherited, prevErr)
+		}
+		return false, nil
+	}
+	if r.durableFailure != nil {
+		return false, fmt.Errorf("maintenance refused: %w: %w", ErrDurabilityInherited, r.durableFailure)
+	}
+	return true, nil
+}
+
 // runPostRecordMaintenanceLocked applies checkpoint and rotation thresholds
 // after an entry has already advanced the chain state. The recorder mutex must
-// be held.
-func (r *Recorder) runPostRecordMaintenanceLocked() error {
+// be held. Below-threshold calls on a healthy stream return immediately without
+// blocking behind unrelated pending writes; any already-latched failure or
+// post-wait failure on sessionID fails closed with ErrDurabilityInherited.
+func (r *Recorder) runPostRecordMaintenanceLocked(sessionID string) error {
+	owned, err := r.checkMaintenanceSessionLocked(sessionID)
+	if !owned || err != nil {
+		return err
+	}
 	if r.sinceCheckpoint < r.checkpointThreshold && r.fileEntryCount < r.cfg.MaxEntriesPerFile {
 		return nil
 	}
 	// Cond.Wait releases r.mu. Another writer can complete the checkpoint or
-	// rotation while this caller waits, so every maintenance decision below
-	// must use the counters observed after the wait.
-	r.waitDurableForCurrentFileLocked()
+	// rotation, or recovery can switch sessions while this caller waits, so
+	// wait until rotation settles for sessionID and re-check ownership and
+	// failure before reading counters.
+	r.awaitMaintenanceReadyLocked(sessionID)
+	owned, err = r.checkMaintenanceSessionLocked(sessionID)
+	if !owned || err != nil {
+		return err
+	}
 	if r.sinceCheckpoint >= r.checkpointThreshold {
 		if err := r.checkpointLocked(); err != nil {
 			return fmt.Errorf("writing checkpoint: %w", err)
 		}
 	}
 	if r.fileEntryCount >= r.cfg.MaxEntriesPerFile {
-		// A size rotation in progress replaces the file; rotate only if the
-		// count still calls for it afterwards.
-		r.awaitRotationLocked()
-		if r.fileEntryCount < r.cfg.MaxEntriesPerFile {
-			return nil
-		}
 		if err := r.rotateFile(); err != nil {
 			return fmt.Errorf("rotating file: %w", err)
 		}
@@ -1208,6 +1285,10 @@ func (r *Recorder) close() (retErr error) {
 
 	r.closed = true
 	defer func() {
+		r.shutdownDone = true
+		if r.durableCond != nil {
+			r.durableCond.Broadcast()
+		}
 		if r.runPresence != nil {
 			retErr = errors.Join(retErr, unlockEvidenceFile(r.runPresence), r.runPresence.Close())
 			r.runPresence = nil
@@ -1238,11 +1319,30 @@ func (r *Recorder) close() (retErr error) {
 
 // checkpointLocked writes a signed checkpoint entry. Must be called with mu held.
 func (r *Recorder) checkpointLocked() error {
-	r.awaitRotationLocked()
+	origSession := r.sessionID
+	r.awaitMaintenanceReadyLocked(origSession)
+	if r.shutdownDone {
+		return errors.New("recorder is closed")
+	}
+	if origSession != "" && r.sessionID != origSession {
+		if prevErr := r.abandonedFailures[origSession]; prevErr != nil {
+			return fmt.Errorf("checkpoint refused: %w: %w", ErrDurabilityInherited, prevErr)
+		}
+		return nil
+	}
 	if r.durableFailure != nil {
 		// A signed checkpoint would attest entries whose sync failed.
 		return fmt.Errorf("checkpoint refused: %w: %w", ErrDurabilityInherited, r.durableFailure)
 	}
+	if r.sinceCheckpoint == 0 {
+		// Another caller can finish the checkpoint while Cond.Wait releases
+		// r.mu. Never append an empty checkpoint with an inverted span.
+		return nil
+	}
+	// All pending syncs for this generation have succeeded. Deliver any
+	// confirmed durable tickets that have not yet reached EntryObserver so the
+	// checkpoint covering their span never arrives ahead of them.
+	r.flushConfirmedUnnotifiedTicketsLocked()
 	cpDetail := CheckpointDetail{
 		EntryCount: r.sinceCheckpoint,
 		FirstSeq:   r.firstSeqInSpan,
@@ -1516,6 +1616,7 @@ func (r *Recorder) resumeSessionLocked(sessionID string) error {
 	// an earlier sync failure no longer leaves an unconfirmed prefix behind it.
 	r.durableFailure = nil
 	r.lastDurableTicket = nil
+	r.firstUnnotifiedTicket = nil
 	return nil
 }
 
@@ -1656,10 +1757,22 @@ func (r *Recorder) ensureFile(sessionID string, seqStart uint64) error {
 	dirReplaced := r.evidenceDir != nil && !os.SameFile(dirInfo, r.evidenceDir)
 	if dirReplaced && r.file != nil {
 		// An atomic directory swap never exposes a missing path. Close the
-		// stale file before refreshing the directory lock so the next write
-		// cannot continue through an fd in the old directory inode.
-		if err := r.closeFile(); err != nil {
+		// stale file while holding the rotation gate so no second writer can
+		// select a duplicate sequence while closeFile waits for old syncs.
+		r.rotating = true
+		err := r.closeFile()
+		r.rotating = false
+		if r.durableCond != nil {
+			r.durableCond.Broadcast()
+		}
+		if r.durableFailure != nil {
+			return errors.Join(fmt.Errorf("closing evidence file after directory replacement: %w: %w", ErrDurabilityInherited, r.durableFailure), err)
+		}
+		if err != nil {
 			return fmt.Errorf("closing evidence file after directory replacement: %w", err)
+		}
+		if r.sessionID != sessionID {
+			return fmt.Errorf("recorder: session changed during directory replacement (expected %q)", sessionID)
 		}
 		r.fileEntryCount = 0
 	}
@@ -1781,6 +1894,7 @@ func (r *Recorder) writeEntryData(data []byte, e Entry, notify bool) error {
 		return err
 	}
 	if notify {
+		r.flushConfirmedUnnotifiedTicketsLocked()
 		r.notifyObserver(e)
 	}
 	return nil
@@ -1811,6 +1925,9 @@ func (r *Recorder) ensureEntryCapacityLocked(sessionID string, seq uint64, lineB
 	}
 	if err != nil {
 		return err
+	}
+	if r.sessionID != sessionID {
+		return fmt.Errorf("recorder: session changed during rotation (expected %q)", sessionID)
 	}
 	if err := r.ensureFile(sessionID, seq); err != nil {
 		return fmt.Errorf("opening evidence file: %w", err)
@@ -1901,7 +2018,11 @@ func (r *Recorder) rotateFile() error {
 	if r.durableFailure != nil {
 		return fmt.Errorf("rotation refused: %w: %w", ErrDurabilityInherited, r.durableFailure)
 	}
-	return r.closeFile()
+	err := r.closeFile()
+	if r.durableFailure != nil {
+		return errors.Join(fmt.Errorf("rotation refused: %w: %w", ErrDurabilityInherited, r.durableFailure), err)
+	}
+	return err
 }
 
 // awaitRotationLocked waits while a write's size rotation waits for the old
@@ -1916,11 +2037,47 @@ func (r *Recorder) awaitRotationLocked() {
 	}
 }
 
+// awaitMaintenanceReadyLocked waits until no size rotation is in progress and
+// either durability has already failed, terminal shutdown finished, session
+// ownership changed away from sessionID (when non-empty), or no current-file
+// durability sync is pending. Callers hold mu and must re-check ownership,
+// failure state, and counters after this returns.
+func (r *Recorder) awaitMaintenanceReadyLocked(sessionID string) {
+	if r.durableCond == nil {
+		return
+	}
+	for {
+		if r.shutdownDone {
+			return
+		}
+		if sessionID != "" && r.sessionID != sessionID {
+			return
+		}
+		if r.rotating {
+			if r.rotationWaitHook != nil {
+				r.rotationWaitHook()
+			}
+			r.durableCond.Wait()
+			continue
+		}
+		if r.durableFailure != nil || r.file == nil || r.durablePending[r.fileGeneration] <= 0 {
+			return
+		}
+		if r.durableWaitHook != nil {
+			r.durableWaitHook()
+		}
+		r.durableCond.Wait()
+	}
+}
+
 func (r *Recorder) waitDurableForCurrentFileLocked() {
 	if r.durableCond == nil || r.file == nil {
 		return
 	}
 	for r.durablePending[r.fileGeneration] > 0 {
+		if r.durableWaitHook != nil {
+			r.durableWaitHook()
+		}
 		r.durableCond.Wait()
 	}
 }

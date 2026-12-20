@@ -24,11 +24,13 @@ var ErrDurabilityInherited = errors.New("recorder stream durability failed earli
 // waited exactly once: tickets on a stream finish in append order, so an
 // abandoned ticket would hold back every later one.
 type DurableTicket struct {
-	r       *Recorder
-	state   *SessionState // nil for a single-session (legacy) stream
-	session string
-	pending durableWrite
-	prev    *DurableTicket
+	r        *Recorder
+	state    *SessionState // nil for a single-session (legacy) stream
+	session  string
+	pending  durableWrite
+	prev     *DurableTicket
+	next     *DurableTicket // guarded by r.mu; FIFO order of unnotified tickets
+	notified bool           // guarded by r.mu
 
 	once     sync.Once
 	finished chan struct{}
@@ -121,7 +123,13 @@ func (r *Recorder) appendDurableLocked(e Entry, scan *ReceiptScan, advance func(
 		r: r, state: state, session: e.SessionID, pending: pending,
 		prev: r.lastDurableTicket, finished: make(chan struct{}),
 	}
+	if r.lastDurableTicket != nil && !r.lastDurableTicket.notified {
+		r.lastDurableTicket.next = ticket
+	}
 	r.lastDurableTicket = ticket
+	if r.firstUnnotifiedTicket == nil {
+		r.firstUnnotifiedTicket = ticket
+	}
 	return ticket, nil
 }
 
@@ -161,10 +169,10 @@ func (t *DurableTicket) complete() {
 	}
 	if err == nil {
 		if t.state == nil {
-			err = r.finishDurableWrite(t.pending.written)
+			err = r.finishDurableWrite(t)
 		} else {
 			r.groupMu.Lock()
-			err = r.withGroupSessionLocked(t.session, func() error { return r.finishDurableWrite(t.pending.written) })
+			err = r.withGroupSessionLocked(t.session, func() error { return r.finishDurableWrite(t) })
 			r.groupMu.Unlock()
 		}
 	}
