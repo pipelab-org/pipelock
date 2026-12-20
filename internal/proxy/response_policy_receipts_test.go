@@ -22,7 +22,6 @@ import (
 	"time"
 
 	"github.com/luckyPipewrench/pipelock/internal/config"
-	"github.com/luckyPipewrench/pipelock/internal/hitl"
 	"github.com/luckyPipewrench/pipelock/internal/mcp"
 	"github.com/luckyPipewrench/pipelock/internal/receipt"
 	"github.com/luckyPipewrench/pipelock/internal/recorder"
@@ -59,14 +58,11 @@ func TestRequiredResponsePolicyReceiptsReverse(t *testing.T) {
 func runRequiredResponsePolicyReceipts(t *testing.T, surface string) {
 	artifactKey := installArtifactOfficialKey(t)
 	{
-		for _, shape := range []string{"media", "media relabel", "shield", "shield head", "shield warn", "a2a", "card first", "card adopt", "card signature", "scan warn", "scan strip", "scan hidden", "sse warn", "approve", "approve strip", "artifact", "passthrough"} {
+		for _, shape := range []string{"media", "media relabel", "shield", "shield head", "shield warn", "a2a", "card first", "card adopt", "card signature", "scan warn", "scan strip", "scan hidden", "sse warn", "artifact", "passthrough"} {
 			if (shape == "artifact" && surface != "forward" && surface != "intercept") || (shape == "passthrough" && surface == "fetch") {
 				continue
 			}
 			if (shape == "a2a" || strings.HasPrefix(shape, "card")) && surface != "forward" && surface != "intercept" {
-				continue
-			}
-			if strings.HasPrefix(shape, "approve") && surface != "fetch" {
 				continue
 			}
 			if shape == "sse warn" && surface == "fetch" {
@@ -157,14 +153,6 @@ func runRequiredResponsePolicyReceipts(t *testing.T, surface string) {
 							sc := p.scannerPtr.Load()
 							if shape == "passthrough" {
 								p.responseBodyLimit = 128
-							}
-							if strings.HasPrefix(shape, "approve") {
-								answer := "y\n"
-								if shape == "approve strip" {
-									answer = "s\n"
-								}
-								p.approver = hitl.New(5, hitl.WithInput(strings.NewReader(answer)), hitl.WithOutput(&bytes.Buffer{}), hitl.WithTerminal(true))
-								defer p.approver.Close()
 							}
 
 							var syncs atomic.Int32

@@ -58,7 +58,7 @@ func TestForwardScanned_MalformedToolsListFailsClosed(t *testing.T) {
 				line := string(makeToolsResponse(tc.tools)) + "\n"
 
 				var out, log strings.Builder
-				found, err := fwdScanned(strings.NewReader(line), &out, &log, sc, nil, toolCfg)
+				found, err := fwdScanned(strings.NewReader(line), &out, &log, sc, toolCfg)
 				if err != nil {
 					t.Fatalf("ForwardScanned: %v", err)
 				}
@@ -90,7 +90,7 @@ func TestForwardScanned_BatchToolsListNotForwarded(t *testing.T) {
 		`{"jsonrpc":"2.0","id":2,"result":{"tools":[` + malformedShapeClean + `,"not-a-tool"]}}]` + "\n"
 
 	var out, log strings.Builder
-	if _, err := fwdScanned(strings.NewReader(line), &out, &log, sc, nil, toolCfg); err != nil {
+	if _, err := fwdScanned(strings.NewReader(line), &out, &log, sc, toolCfg); err != nil {
 		t.Fatalf("ForwardScanned: %v", err)
 	}
 	if strings.Contains(out.String(), "not-a-tool") || strings.Contains(out.String(), "read_note") {
@@ -110,7 +110,7 @@ func TestForwardScanned_EmptyAndValidToolsListStillForwarded(t *testing.T) {
 			sc := testScannerWithAction(t, config.ActionWarn)
 			toolCfg := &tools.ToolScanConfig{Action: config.ActionBlock, Baseline: tools.NewToolBaseline()}
 			var out, log strings.Builder
-			found, err := fwdScanned(strings.NewReader(string(makeToolsResponse(tc.tools))+"\n"), &out, &log, sc, nil, toolCfg)
+			found, err := fwdScanned(strings.NewReader(string(makeToolsResponse(tc.tools))+"\n"), &out, &log, sc, toolCfg)
 			if err != nil {
 				t.Fatalf("ForwardScanned: %v", err)
 			}
@@ -173,7 +173,7 @@ func TestForwardScanned_CaseVariantToolsKeyFailsClosed(t *testing.T) {
 				line := `{"jsonrpc":"2.0","id":1,"result":` + tc.result + `}` + "\n"
 
 				var out, log strings.Builder
-				found, err := fwdScanned(strings.NewReader(line), &out, &log, sc, nil, toolCfg)
+				found, err := fwdScanned(strings.NewReader(line), &out, &log, sc, toolCfg)
 				if err != nil {
 					t.Fatalf("ForwardScanned: %v", err)
 				}

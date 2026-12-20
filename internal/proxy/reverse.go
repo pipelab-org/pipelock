@@ -1689,12 +1689,10 @@ func (rp *ReverseProxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request)
 				emitReverseTaintBlock(reverseTaint.Result.Reason)
 				return
 			case session.PolicyAsk:
-				approved, blockReason := rp.owner.resolveTaintAsk(agent, targetURL, r.Method, reverseTaint.Result.Reason)
-				if !approved {
-					setTaintUnavailableHintFor(w, blockReason, reverseTaint.ActionClass, session.TaintRemedyUnsupportedSurface)
-					emitReverseTaintBlock(blockReason)
-					return
-				}
+				blockReason := taintAskRefusalReason(reverseTaint.Result.Reason)
+				setTaintUnavailableHintFor(w, blockReason, reverseTaint.ActionClass, session.TaintRemedyUnsupportedSurface)
+				emitReverseTaintBlock(blockReason)
+				return
 			}
 		}
 

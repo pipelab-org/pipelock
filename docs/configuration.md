@@ -1465,8 +1465,8 @@ Response text classification uses the body bytes, not the declared `Content-Type
 ```yaml template (date-substitution required)
 response_scanning:
   enabled: true
-  action: warn                  # block, strip, warn, or ask
-  ask_timeout_seconds: 30       # HITL approval timeout
+  action: warn                  # block, strip, or warn (legacy ask is deprecated and fails closed as block)
+  ask_timeout_seconds: 30       # deprecated (ignored; interactive traffic approval is retired)
   include_defaults: true
   exempt_domains:               # skip injection scanning for these hosts
     - "api.vendor.example"
@@ -1503,8 +1503,8 @@ response_scanning:
 | Field | Default | Description |
 |-------|---------|-------------|
 | `enabled` | `true` | Enable the configurable response-scanning layer. With `false`, the immutable core response patterns still run on fetch, forward, CONNECT, reverse, WebSocket and agent hooks, and their findings block unless a `core_observe_exceptions` entry covers that host and pattern. |
-| `action` | `"warn"` | block, strip, warn, or ask (HITL) |
-| `ask_timeout_seconds` | `30` | Timeout for human-in-the-loop approval |
+| `action` | `"warn"` | `block`, `strip`, or `warn` (legacy `ask` is accepted with a deprecation warning and deterministically fails closed as `block`) |
+| `ask_timeout_seconds` | `30` | Deprecated no-op retained for backward-compatible config loading; interactive traffic approval is retired |
 | `include_defaults` | `true` | Merge with 32 built-in patterns |
 | `exempt_domains` | `[]` | Hosts to skip injection scanning for (DLP still applies on outbound). Supports `*.example.com` wildcards (also matches the apex `example.com`). |
 | `size_exempt_domains` | `[]` | Trusted hosts whose oversized forward-proxy, TLS-intercepted, or reverse-proxy responses use the larger bounded whole-buffer scan ceiling instead of failing the normal scan cap. Browser Shield also uses that bounded ceiling for whole-body rewriting. |
@@ -4591,7 +4591,7 @@ Standalone `pipelock mcp proxy` serves its task endpoint on `kill_switch.api_lis
 
 Under `mcp proxy --sandbox`, egress-bridge traffic comes only from the sandboxed server and shares the invocation's session and task subject. A grant on that session applies to a bridge request with the exact action digest covering its method, destination, headers, and body.
 
-A grant or terminal approval clears the task check for the exact call. Independent controls, including DLP, tool policy, airlock, live-lock, and the kill switch, may still refuse it. Each terminal prompt has a one-time confirmation. Stdio with piped input cannot prompt on that input. The refusal distinguishes an unavailable channel, an explicit decline, timeout, lost terminal input, and an unconfirmed prompt. See [the session operator guide](cli/session.md#grant-a-task-permission).
+An operator task grant clears the task check for the exact call. Independent controls, including DLP, tool policy, airlock, live-lock, and the kill switch, may still refuse it. Interactive terminal approval on traffic paths is retired; actions without a matching task grant or eligible override fail closed immediately. See [the session operator guide](cli/session.md#grant-a-task-permission).
 
 Task grants live in the process that recorded the exposure. Anonymous HTTP listener requests remain request-local. The check covers MCP subprocess stdio, stdio-to-HTTP/SSE, verified HTTP listener sessions, MCP WebSocket upstream, visible forward HTTP, and TLS-intercepted HTTPS. Opaque CONNECT, including HTTPS with interception disabled or a passthrough domain, remains outside these request and response taint checks. The generic WebSocket relay, native tool hooks, and other processes have no task permission check. HTTP GET and MCP calls classified as browsing may still deliver low-entropy query values outside existing DLP and entropy coverage.
 
@@ -4638,16 +4638,9 @@ taint without any taint-policy enforcement while tuning a deployment, set
 `taint.policy: permissive`; other scanners such as DLP and response scanning
 keep their configured enforcement behavior.
 
-When taint policy returns `decision: "ask"`, Pipelock can only prompt an
-operator if it was started with an interactive terminal. The prompt appears in
-the terminal running Pipelock and accepts allow/block input. In headless
-deployments such as Docker or Kubernetes, an `ask` without a terminal fails
-closed. In headless mode, satisfy a task-permission ask with an exact task grant. For eligible direct actions, you can also configure an exact `after_hostile` override.
-A matching trust override can cover an ordinary taint-policy ask. An allowlist
-changes future source observations. During tuning, `taint.policy: permissive`
-records taint without enforcing taint policy.
+Interactive terminal approval on application traffic is retired: Pipelock never pauses traffic to prompt on a terminal or wait for user input. When taint policy returns `decision: "ask"`, Pipelock returns an immediate fail-closed denial. Satisfy a task-permission ask with an exact operator task grant, or configure an exact `after_hostile` override for eligible direct actions. A matching trust override can cover an ordinary taint-policy ask. An allowlist changes future source observations. During tuning, `taint.policy: permissive` records taint without enforcing taint policy.
 
-MCP stdio uses stdin for JSON-RPC: inline terminal approval is unavailable and ask fails closed. Every MCP session (stdio, HTTP/WS bridges, and listener principal, token and legacy partitions) is invocation-scoped, so admin task boundaries and runtime trust grants are rejected for all of them. A verified invocation can receive an exact task permission on the operator task route; that permission lasts until expiry or process exit because task rotation stays rejected. The hostile task check ignores ordinary trust overrides. An expiring taint.trust_overrides entry with scope: action, after_hostile: true, and an exact action_match can clear the check for eligible direct MCP calls. Leave source_match empty because MCP sources record no origin URL. Secret and exec calls and tool redirects still require their own task decision. pipelock run applies it on reload. The standalone pipelock mcp proxy reads taint config only at startup, and restarting discards that invocation's in-memory history. Source trust classifies future observations, including wording-only findings. Existing hostile history remains in effect. Inline approval cannot override a hostile block.
+Interactive traffic approval is retired: inline terminal approval is unavailable and ask fails closed. Every MCP session (stdio, HTTP/WS bridges, and listener principal, token and legacy partitions) is invocation-scoped, so admin task boundaries and runtime trust grants are rejected for all of them. A verified invocation can receive an exact task permission on the operator task route; that permission lasts until expiry or process exit because task rotation stays rejected. The hostile task check ignores ordinary trust overrides. An expiring taint.trust_overrides entry with scope: action, after_hostile: true, and an exact action_match can clear the check for eligible direct MCP calls. Leave source_match empty because MCP sources record no origin URL. Secret and exec calls and tool redirects still require their own task decision. pipelock run applies it on reload. The standalone pipelock mcp proxy reads taint config only at startup, and restarting discards that invocation's in-memory history. Source trust classifies future observations, including wording-only findings. Existing hostile history remains in effect.
 
 Configured overrides accept risk only within their matching scope and expiry (for MCP, only the action scope can match); they don't remove taint or override another scanner or identity gate. Deferred tool approvals aren't recovery for a taint refusal.
 

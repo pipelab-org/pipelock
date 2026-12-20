@@ -964,9 +964,6 @@ func (s *Server) executeReloadLocked(newCfg *config.Config, restoringPriorPolicy
 	}
 	s.killswitch.Reload(newCfg)
 
-	if needsHITLApprover(newCfg) && !s.hasApprover {
-		_, _ = fmt.Fprintln(s.opts.Stderr, "WARNING: config reloaded to HITL ask mode but approver was not initialized at startup; detections will be blocked")
-	}
 	var oldNotices []string
 	if oldCfg != nil {
 		oldNotices = config.FormatApprovalReachabilityNotices(oldCfg.AssessApprovalReachability(s.approvalReachabilityContext(oldCfg)))
@@ -1605,10 +1602,6 @@ func (s *Server) cleanup() {
 	if s.captureWriter != nil {
 		_ = s.captureWriter.Close()
 		s.captureWriter = nil
-	}
-	if s.approver != nil {
-		s.approver.Close()
-		s.approver = nil
 	}
 	liveScanner := s.scanner
 	if s.proxy != nil {

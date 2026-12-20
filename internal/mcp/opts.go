@@ -24,7 +24,6 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/egressevidence"
 	"github.com/luckyPipewrench/pipelock/internal/envelope"
 	"github.com/luckyPipewrench/pipelock/internal/filesentry"
-	"github.com/luckyPipewrench/pipelock/internal/hitl"
 	"github.com/luckyPipewrench/pipelock/internal/killswitch"
 	"github.com/luckyPipewrench/pipelock/internal/launchcontract"
 	"github.com/luckyPipewrench/pipelock/internal/mcp/chains"
@@ -238,7 +237,6 @@ type MCPProxyOpts struct {
 	// ReloadMu is the publisher's lock, shared with config/scanner reloads.
 	// Request snapshots hold it only while resolving the scanner and policy hash.
 	ReloadMu       *sync.RWMutex
-	Approver       *hitl.Approver
 	InputCfg       *InputScanConfig
 	InputCfgFn     func() *InputScanConfig
 	RequestBodyCfg *config.RequestBodyScanning

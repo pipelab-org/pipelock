@@ -27,7 +27,6 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/config"
 	"github.com/luckyPipewrench/pipelock/internal/edition"
 	"github.com/luckyPipewrench/pipelock/internal/filesentry"
-	"github.com/luckyPipewrench/pipelock/internal/hitl"
 	"github.com/luckyPipewrench/pipelock/internal/httpstream"
 	"github.com/luckyPipewrench/pipelock/internal/killswitch"
 	"github.com/luckyPipewrench/pipelock/internal/mcp"
@@ -360,7 +359,7 @@ func (s *Server) Start(ctx context.Context) (startErr error) {
 
 	// Cleanup order mirrors the original RunCmd deferred closures so
 	// shutdown sequencing (reloader → recorder → capture writer →
-	// approver → scanner → emitter → logger → sentry) is preserved.
+	// scanner → emitter → logger → sentry) is preserved.
 	defer s.cleanup()
 	proxyDrainIncomplete := false
 	defer func() { startErr = errors.Join(startErr, s.finishReceiptV3(proxyDrainIncomplete)) }()
@@ -1079,15 +1078,6 @@ func (s *Server) Start(ctx context.Context) (startErr error) {
 			return &c.MediaPolicy
 		}
 
-		var mcpApprover *hitl.Approver
-		if needsHITLApprover(cfg) {
-			mcpApprover = newRuntimeApprover(cfg)
-			// Closed inside the MCP listener goroutine below, after
-			// RunHTTPListenerProxy returns, so the approver outlives every
-			// request the listener hands it. A function-scoped defer would
-			// close it while the listener goroutine is still serving.
-		}
-
 		// Bind MCP listener synchronously so port conflicts are caught
 		// before the fetch proxy starts. Without this, a bind failure
 		// would be silently swallowed until shutdown.
@@ -1167,9 +1157,6 @@ func (s *Server) Start(ctx context.Context) (startErr error) {
 		lifecycleWG.Add(1)
 		go func() {
 			defer lifecycleWG.Done()
-			if mcpApprover != nil {
-				defer mcpApprover.Close()
-			}
 			var mcpCaptureObs capture.CaptureObserver
 			if s.captureWriter != nil {
 				mcpCaptureObs = s.captureWriter
@@ -1194,7 +1181,6 @@ func (s *Server) Start(ctx context.Context) (startErr error) {
 					return current != nil && !current.EnforceEnabled()
 				},
 				ReloadMu:                 s.proxy.ReloadLock(),
-				Approver:                 mcpApprover,
 				InputCfgFn:               mcpInputCfgFn,
 				RequestBodyFn:            mcpRequestBodyFn,
 				ToolCfgFn:                mcpToolCfgFn,

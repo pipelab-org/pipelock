@@ -134,10 +134,9 @@ func TestMCPTaintDiagnostics_DocsPreserveHeadlessAndHTTPOverrideScope(t *testing
 	section := text[start:end]
 	for _, want := range []string{
 		"the agent sends chat requests through the forward proxy",
-		"When taint policy returns `decision: \"ask\"`, Pipelock can only prompt an operator if it was started with an interactive terminal.",
-		"The prompt appears in the terminal running Pipelock and accepts allow/block input.",
-		"In headless deployments such as Docker or Kubernetes, an `ask` without a terminal fails closed.",
-		"In headless mode, satisfy a task-permission ask with an exact task grant.",
+		"Interactive terminal approval on application traffic is retired: Pipelock never pauses traffic to prompt on a terminal or wait for user input.",
+		"When taint policy returns `decision: \"ask\"`, Pipelock returns an immediate fail-closed denial.",
+		"Satisfy a task-permission ask with an exact operator task grant, or configure an exact `after_hostile` override for eligible direct actions.",
 		"A matching trust override can cover an ordinary taint-policy ask.",
 		"HTTP GET and MCP calls classified as browsing may still deliver low-entropy query values",
 		"Configured overrides accept risk only within their matching scope and expiry (for MCP, only the action scope can match)",
@@ -146,10 +145,10 @@ func TestMCPTaintDiagnostics_DocsPreserveHeadlessAndHTTPOverrideScope(t *testing
 			t.Errorf("common taint guidance omitted %q", want)
 		}
 	}
-	headless := strings.Index(section, "When taint policy returns")
+	headless := strings.Index(section, "Interactive terminal approval on application traffic is retired")
 	mcp := strings.Index(section, MCPTaintRecoveryGuidance)
 	if headless < 0 || mcp <= headless {
-		t.Error("generic headless guidance must precede the unchanged MCP-specific paragraph")
+		t.Error("generic retired-approval guidance must precede the MCP-specific paragraph")
 	}
 }
 

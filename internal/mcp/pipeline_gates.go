@@ -733,23 +733,15 @@ func EvaluateMCPInputGates(
 			eval.TaintAuditDecision = eval.TaintDecision
 			eval.TaintAuditDecisionSet = true
 			if eval.TaintDecision.Result.Reason == session.TaskPermissionRequired {
-				eval.TaintApproved = resolveMCPTaskApproval(opts, &eval.TaintDecision, taintIdentity)
-				if !eval.TaintApproved {
-					eval.TaintAuditDecision = eval.TaintDecision
-					eval.BlockingGate = blockingGateTaintAskDenied
-				}
-				return eval
-			}
-			preview := strings.TrimSpace(fmt.Sprintf("%s %s", taintIdentity, eval.TaintDecision.ActionRef))
-			approved, hasApprover := taintDecisionRequiresApproval(opts, taintIdentity, taintApprovalReason(eval.TaintDecision), preview)
-			if !hasApprover || !approved {
-				eval.TaintDecision.approvalUnavailable = !hasApprover
-				eval.TaintDecision.refusalRemedy = session.TaintRemedyConfigScope
+				resolveMCPTaskApproval(opts, &eval.TaintDecision)
+				eval.TaintAuditDecision = eval.TaintDecision
 				eval.BlockingGate = blockingGateTaintAskDenied
 				return eval
 			}
-			approveTaintDecision(&eval.TaintDecision)
-			eval.TaintApproved = true
+			eval.TaintDecision.approvalUnavailable = true
+			eval.TaintDecision.refusalRemedy = session.TaintRemedyConfigScope
+			eval.BlockingGate = blockingGateTaintAskDenied
+			return eval
 		}
 	}
 
@@ -1044,23 +1036,15 @@ func evaluateMCPInputGatesStdio(
 			eval.TaintAuditDecision = eval.TaintDecision
 			eval.TaintAuditDecisionSet = true
 			if eval.TaintDecision.Result.Reason == session.TaskPermissionRequired {
-				eval.TaintApproved = resolveMCPTaskApproval(opts, &eval.TaintDecision, taintIdentity)
-				if !eval.TaintApproved {
-					eval.TaintAuditDecision = eval.TaintDecision
-					eval.BlockingGate = blockingGateTaintAskDenied
-				}
-				return eval
-			}
-			preview := strings.TrimSpace(fmt.Sprintf("%s %s", taintIdentity, eval.TaintDecision.ActionRef))
-			approved, hasApprover := taintDecisionRequiresApproval(opts, taintIdentity, taintApprovalReason(eval.TaintDecision), preview)
-			if !hasApprover || !approved {
-				eval.TaintDecision.approvalUnavailable = !hasApprover
-				eval.TaintDecision.refusalRemedy = session.TaintRemedyConfigScope
+				resolveMCPTaskApproval(opts, &eval.TaintDecision)
+				eval.TaintAuditDecision = eval.TaintDecision
 				eval.BlockingGate = blockingGateTaintAskDenied
 				return eval
 			}
-			approveTaintDecision(&eval.TaintDecision)
-			eval.TaintApproved = true
+			eval.TaintDecision.approvalUnavailable = true
+			eval.TaintDecision.refusalRemedy = session.TaintRemedyConfigScope
+			eval.BlockingGate = blockingGateTaintAskDenied
+			return eval
 		}
 	}
 

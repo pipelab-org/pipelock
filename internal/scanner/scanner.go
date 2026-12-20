@@ -7162,9 +7162,14 @@ func graphItemIDBounds(path, prefix string) []idSpan {
 
 func appendGraphItemID(spans []idSpan, tail string, start int) []idSpan {
 	segment, _, separated := strings.Cut(tail, "/")
-	// The colon introducing a relative path (ID:/name:) stays scored.
+	// The colon introducing a relative path (ID:/name: or ID%3A/name) stays scored.
 	if separated {
-		segment = strings.TrimSuffix(segment, ":")
+		switch {
+		case strings.HasSuffix(segment, ":"):
+			segment = segment[:len(segment)-1]
+		case len(segment) >= 3 && strings.EqualFold(segment[len(segment)-3:], "%3a"):
+			segment = segment[:len(segment)-3]
+		}
 	}
 	id, err := url.PathUnescape(segment)
 	if err != nil || !graphItemIDPattern.MatchString(id) {

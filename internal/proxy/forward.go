@@ -1751,39 +1751,35 @@ func (p *Proxy) handleForwardHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		case session.PolicyAsk:
 			if forwardTaint.Result.Reason == session.TaskPermissionRequired || forwardDeferredBodyOverride {
-				break // Match or ask once the complete outbound request is available.
+				break // Match once the complete outbound request is available.
 			}
-			forwardRequiresReauth = true
-			approved, blockReason := p.resolveTaintAsk(agent, targetURL, r.Method, forwardTaint.Result.Reason)
-			if !approved {
-				emitForwardReceipt(receipt.EmitOpts{
-					ActionID:            actionID,
-					Verdict:             config.ActionBlock,
-					Layer:               "taint_policy",
-					Pattern:             blockReason,
-					Transport:           "forward",
-					Method:              r.Method,
-					Target:              targetURL,
-					RequestID:           requestID,
-					Agent:               agent,
-					SessionTaintLevel:   forwardTaint.Risk.Level.String(),
-					SessionContaminated: forwardTaint.Risk.Contaminated,
-					RecentTaintSources:  forwardTaint.Risk.Sources,
-					SessionTaskID:       forwardTaint.Task.CurrentTaskID,
-					SessionTaskLabel:    forwardTaint.Task.CurrentTaskLabel,
-					AuthorityKind:       forwardTaint.Authority.String(),
-					TaintDecision:       forwardTaint.Result.Decision.String(),
-					TaintDecisionReason: forwardTaint.Result.Reason,
-					TaskOverrideApplied: forwardTaint.TaskOverrideApplied,
-				})
-				p.metrics.RecordBlocked(r.URL.Hostname(), "taint_policy", time.Since(start), agentLabel)
-				hint := setTaintUnavailableHintFor(w, blockReason, forwardTaint.ActionClass, p.nonTaskTaintRefusalRemedy())
-				writeBlockedError(w,
-					blockInfoFor(blockreason.AuthorityMismatch, "taint_policy").WithRequestID(requestID),
-					withTaintHint("blocked: "+blockReason, hint), http.StatusForbidden)
-				return
-			}
-			forwardTaint.Authority = session.AuthorityOperatorOverride
+			blockReason := taintAskRefusalReason(forwardTaint.Result.Reason)
+			emitForwardReceipt(receipt.EmitOpts{
+				ActionID:            actionID,
+				Verdict:             config.ActionBlock,
+				Layer:               "taint_policy",
+				Pattern:             blockReason,
+				Transport:           "forward",
+				Method:              r.Method,
+				Target:              targetURL,
+				RequestID:           requestID,
+				Agent:               agent,
+				SessionTaintLevel:   forwardTaint.Risk.Level.String(),
+				SessionContaminated: forwardTaint.Risk.Contaminated,
+				RecentTaintSources:  forwardTaint.Risk.Sources,
+				SessionTaskID:       forwardTaint.Task.CurrentTaskID,
+				SessionTaskLabel:    forwardTaint.Task.CurrentTaskLabel,
+				AuthorityKind:       forwardTaint.Authority.String(),
+				TaintDecision:       forwardTaint.Result.Decision.String(),
+				TaintDecisionReason: forwardTaint.Result.Reason,
+				TaskOverrideApplied: forwardTaint.TaskOverrideApplied,
+			})
+			p.metrics.RecordBlocked(r.URL.Hostname(), "taint_policy", time.Since(start), agentLabel)
+			hint := setTaintUnavailableHintFor(w, blockReason, forwardTaint.ActionClass, p.nonTaskTaintRefusalRemedy())
+			writeBlockedError(w,
+				blockInfoFor(blockreason.AuthorityMismatch, "taint_policy").WithRequestID(requestID),
+				withTaintHint("blocked: "+blockReason, hint), http.StatusForbidden)
+			return
 		}
 	}
 
@@ -2701,11 +2697,9 @@ func (p *Proxy) handleForwardHTTP(w http.ResponseWriter, r *http.Request) {
 		forwardTaint = taskTaint
 	case session.TaskPermissionRequired:
 		forwardTaint = taskTaint
-		forwardRequiresReauth = true
-		if reason, detail := p.resolveForwardTaskApproval(forwardRec, forwardTask, &forwardTaint, agent); reason != "" {
-			writeTaskDenial(reason, detail)
-			return
-		}
+		reason, detail := p.resolveForwardTaskApproval(forwardTask)
+		writeTaskDenial(reason, detail)
+		return
 	default:
 		// The session can become more exposed while this request is being
 		// scanned (a concurrent response or shared MCP recorder). Enforce a
@@ -2723,7 +2717,6 @@ func (p *Proxy) handleForwardHTTP(w http.ResponseWriter, r *http.Request) {
 		case session.PolicyAsk:
 			if forwardTaintDeferred || forwardDeferredBodyOverride || forwardTaint.Result.Decision != session.PolicyAsk {
 				forwardTaint = taskTaint
-				forwardRequiresReauth = true
 				if forwardDeferredBodyOverride {
 					p.logger.LogTaintDecision(
 						actx,
@@ -2739,36 +2732,23 @@ func (p *Proxy) handleForwardHTTP(w http.ResponseWriter, r *http.Request) {
 						},
 					)
 				}
-				if approved, blockReason := p.resolveTaintAsk(agent, targetURL, r.Method, taskTaint.Result.Reason); !approved {
-					if forwardDeferredBodyOverride {
-						forwardTaint.Result = session.PolicyDecisionResult{Decision: session.PolicyBlock, Reason: blockReason}
-						emitForwardReceipt(withForwardRedaction(forwardBlockReceiptOpts(ForwardBlockReceiptInput{
-							ActionID: actionID, RequestID: requestID, Agent: agent, Method: r.Method, Target: targetURL,
-							Layer: "taint_policy", Pattern: blockReason, Taint: forwardTaint,
-						})))
-						p.metrics.RecordBlocked(r.URL.Hostname(), "taint_policy", time.Since(start), agentLabel)
-						hint := setTaintUnavailableHintFor(w, blockReason, taskTaint.ActionClass, p.nonTaskTaintRefusalRemedy())
-						writeBlockedError(w,
-							blockInfoFor(blockreason.AuthorityMismatch, "taint_policy").WithRequestID(requestID),
-							withTaintHint("blocked: "+blockReason, hint), http.StatusForbidden)
-						return
-					}
-					setTaintUnavailableHintFor(w, blockReason, taskTaint.ActionClass, p.nonTaskTaintRefusalRemedy())
-					writeTaskDenial(blockReason, "session exposure changed before this request was sent")
+				blockReason := taintAskRefusalReason(taskTaint.Result.Reason)
+				if forwardDeferredBodyOverride {
+					forwardTaint.Result = session.PolicyDecisionResult{Decision: session.PolicyBlock, Reason: blockReason}
+					emitForwardReceipt(withForwardRedaction(forwardBlockReceiptOpts(ForwardBlockReceiptInput{
+						ActionID: actionID, RequestID: requestID, Agent: agent, Method: r.Method, Target: targetURL,
+						Layer: "taint_policy", Pattern: blockReason, Taint: forwardTaint,
+					})))
+					p.metrics.RecordBlocked(r.URL.Hostname(), "taint_policy", time.Since(start), agentLabel)
+					hint := setTaintUnavailableHintFor(w, blockReason, taskTaint.ActionClass, p.nonTaskTaintRefusalRemedy())
+					writeBlockedError(w,
+						blockInfoFor(blockreason.AuthorityMismatch, "taint_policy").WithRequestID(requestID),
+						withTaintHint("blocked: "+blockReason, hint), http.StatusForbidden)
 					return
 				}
-				// Exposure may change again while the operator decides. Only a
-				// result no stricter than the approved ask may proceed.
-				if after := evaluateHTTPTaskTaintWithBody(cfg, forwardRec, outReq.Method, outReq.URL, requestHasBody(outReq), &forwardTask, forwardTaintBodyCtx); after.Result.Decision == session.PolicyBlock ||
-					after.Result.Reason == session.TaskPermissionRequired || after.Task.CurrentTaskID != taskTaint.Task.CurrentTaskID {
-					reason := after.Result.Reason
-					if after.Result.Decision != session.PolicyBlock {
-						reason = session.TaskApprovalStale
-					}
-					writeTaskDenial(reason, "session exposure changed while approval was pending")
-					return
-				}
-				forwardTaint.Authority = session.AuthorityOperatorOverride
+				setTaintUnavailableHintFor(w, blockReason, taskTaint.ActionClass, p.nonTaskTaintRefusalRemedy())
+				writeTaskDenial(blockReason, "session exposure changed before this request was sent")
+				return
 			}
 		}
 	}

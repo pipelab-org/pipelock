@@ -23,7 +23,6 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/config"
 	"github.com/luckyPipewrench/pipelock/internal/edition"
 	"github.com/luckyPipewrench/pipelock/internal/envelope"
-	"github.com/luckyPipewrench/pipelock/internal/hitl"
 	"github.com/luckyPipewrench/pipelock/internal/receipt"
 	"github.com/luckyPipewrench/pipelock/internal/session"
 )
@@ -84,23 +83,10 @@ func responseTaintSessionKey(cfg *config.Config, agent, clientIP string, auth en
 	return ceeSessionKey(cfg, agent, clientIP, auth)
 }
 
-func (p *Proxy) resolveTaintAsk(agent, target, method, reason string) (bool, string) {
-	switch {
-	case p.approver == nil:
-		return false, reason + " (no HITL approver)"
-	case !p.approver.IsTerminal():
-		return false, reason + " (HITL stdin is not a terminal)"
-	}
-	outcome := p.approver.AskOutcome(&hitl.Request{
-		Agent:   agent,
-		URL:     target,
-		Reason:  reason,
-		Preview: fmt.Sprintf("%s %s", method, target),
-	})
-	if outcome == hitl.OutcomeUnavailable {
-		return false, reason + " (no HITL approver)"
-	}
-	return outcome == hitl.OutcomeAllow, reason
+const taintInteractiveApprovalRetiredSuffix = " (interactive approval retired)"
+
+func taintAskRefusalReason(reason string) string {
+	return reason + taintInteractiveApprovalRetiredSuffix
 }
 
 func observeHTTPResponseTaint(rec session.Recorder, cfg *config.Config, rawURL, contentType, kind string, promptHit bool) {
@@ -670,35 +656,17 @@ func forwardRequestTaskAction(req *http.Request, body []byte) session.TaskAction
 	return session.TaskAction{Method: req.Method, Destination: req.URL.String(), Digest: hex.EncodeToString(h.Sum(nil))}
 }
 
-func (p *Proxy) resolveForwardTaskApproval(rec session.Recorder, task forwardTaskAction, decision *taintDecision, agent string) (string, string) {
-	outcome := hitl.OutcomeUnavailable
+func (p *Proxy) resolveForwardTaskApproval(task forwardTaskAction) (string, string) {
 	if !task.action.Valid() {
-		return "task_action_unavailable", "the complete outbound request could not be bound for approval"
+		return "task_action_unavailable", "the complete outbound request could not be bound for task permission"
 	}
-	if p.approver != nil {
-		outcome = p.approver.AskOutcome(&hitl.Request{
-			Agent:        agent,
-			URL:          task.action.Destination,
-			Reason:       session.TaskPermissionRequired + " (SHA-256 " + task.action.Digest + ")",
-			Preview:      task.action.Method + " " + task.action.Destination,
-			Confirmation: session.TaskApprovalConfirmation(),
-		})
+	reason, detail := session.TaskApprovalRefusal()
+	// Name the task POST only when that route can actually install a grant.
+	// A token alone still returns 503 while session profiling is off.
+	if p.taintRefusalRemedy(task) == session.TaintRemedyOperatorGrant {
+		detail += "; an operator can grant this action using POST /api/v1/sessions/{key}/task; digest " + task.action.Digest
 	}
-	if outcome != hitl.OutcomeAllow {
-		reason, detail := session.TaskApprovalRefusal(outcome)
-		// Name the task POST only when that route can actually install a grant.
-		// A token alone still returns 503 while session profiling is off.
-		if p.taintRefusalRemedy(task) == session.TaintRemedyOperatorGrant {
-			detail += "; an operator can grant this action using POST /api/v1/sessions/{key}/task; digest " + task.action.Digest
-		}
-		return reason, detail
-	}
-	if tp, ok := rec.(session.TaskContextProvider); ok && tp.TaskSnapshot().CurrentTaskID != decision.Task.CurrentTaskID {
-		return session.TaskApprovalStale, "the task changed while approval was pending"
-	}
-	decision.Authority = session.AuthorityOperatorOverride
-	decision.Result = session.PolicyDecisionResult{Decision: session.PolicyAllow, Reason: session.TaskApprovalGranted}
-	return "", ""
+	return reason, detail
 }
 
 func forwardTaskAdmissionCurrent(rec session.Recorder, task forwardTaskAction, decision taintDecision) bool {
@@ -1177,7 +1145,7 @@ func (p *Proxy) nonTaskTaintRefusalRemedy() session.TaintRefusalRemedy {
 }
 
 func taintUnavailableHintFor(reason string, class session.ActionClass, remedy session.TaintRefusalRemedy) string {
-	if strings.HasSuffix(reason, " (no HITL approver)") || strings.HasSuffix(reason, " (HITL stdin is not a terminal)") || reason == "task_approval_unavailable" {
+	if strings.HasSuffix(reason, taintInteractiveApprovalRetiredSuffix) || reason == "task_approval_unavailable" {
 		return session.TaintApprovalUnavailableHintFor(class, remedy)
 	}
 	return ""

@@ -6,8 +6,6 @@ package session
 import (
 	"strings"
 	"testing"
-
-	"github.com/luckyPipewrench/pipelock/internal/hitl"
 )
 
 func TestTaskActionValid(t *testing.T) {
@@ -56,36 +54,11 @@ func TestBindTaskSubjectRequiresVerifiedSubjectAndTaskState(t *testing.T) {
 	}
 }
 
-func TestTaskApprovalConfirmationsAreDistinctAndLowercase(t *testing.T) {
+func TestTaskApprovalRefusalReportsRetiredInteractiveApproval(t *testing.T) {
 	t.Parallel()
-	first, second := TaskApprovalConfirmation(), TaskApprovalConfirmation()
-	if first == "" || second == "" || first == second || first != strings.ToLower(first) || second != strings.ToLower(second) {
-		t.Fatal("approval prompts require distinct, nonempty lowercase confirmations")
-	}
-}
-
-func TestTaskApprovalRefusalDistinguishesChannelFailures(t *testing.T) {
-	t.Parallel()
-	const denied = "task_approval_denied"
-	const unavailable = "task_approval_unavailable"
-	for _, tc := range []struct {
-		name, reason, detail string
-		outcome              hitl.Outcome
-	}{
-		{"declined", denied, "the operator did not approve this action", hitl.OutcomeDeclined},
-		{"strip", denied, "the operator did not approve this action", hitl.OutcomeStrip},
-		{"timeout", "task_approval_timeout", "the approval prompt timed out", hitl.OutcomeTimeout},
-		{"input_lost", "task_approval_input_lost", "the approval terminal lost input", hitl.OutcomeInputLost},
-		{"unconfirmed", "task_approval_unconfirmed", "the response did not confirm this one-time prompt", hitl.OutcomeUnconfirmed},
-		{"not_a_terminal", unavailable, "this action is outside the granted task and approval input is not a terminal", hitl.OutcomeNonTerminal},
-		{"no_channel", unavailable, "this action is outside the granted task and no approval channel is available", hitl.OutcomeUnavailable},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			reason, detail := TaskApprovalRefusal(tc.outcome)
-			if reason != tc.reason || detail != tc.detail {
-				t.Errorf("refusal = (%q, %q), want (%q, %q)", reason, detail, tc.reason, tc.detail)
-			}
-		})
+	reason, detail := TaskApprovalRefusal()
+	if reason != "task_approval_unavailable" || detail != "this action is outside the granted task and interactive traffic approval is retired" {
+		t.Errorf("refusal = (%q, %q)", reason, detail)
 	}
 }
 

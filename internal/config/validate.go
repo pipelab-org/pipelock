@@ -858,6 +858,12 @@ func (c *Config) ValidateWithWarnings() ([]Warning, error) {
 	if err := c.validateBehavioralBaseline(); err != nil {
 		return warnings, err
 	}
+	if c.BehavioralBaseline.Enabled && c.BehavioralBaseline.DeviationAction == ActionAsk {
+		warnings = append(warnings, Warning{
+			Field:   "behavioral_baseline.deviation_action",
+			Message: `legacy "ask" action is deprecated (interactive traffic approval is retired) and deterministically fails closed as "block"; update to "block" or "warn"`,
+		})
+	}
 	if err := c.validateAirlock(); err != nil {
 		return warnings, err
 	}
@@ -2485,8 +2491,13 @@ func (c *Config) validateResponseScanning(warnings *[]Warning) error {
 	// Validate response scanning config
 	if c.ResponseScanning.Enabled {
 		switch c.ResponseScanning.Action {
-		case ActionStrip, ActionWarn, ActionBlock, ActionAsk:
+		case ActionStrip, ActionWarn, ActionBlock:
 			// valid
+		case ActionAsk:
+			*warnings = append(*warnings, Warning{
+				Field:   "response_scanning.action",
+				Message: `legacy "ask" action is deprecated (interactive traffic approval is retired) and deterministically fails closed as "block"; update to "block", "strip", or "warn"`,
+			})
 		default:
 			return fmt.Errorf("invalid response_scanning action %q: must be strip, warn, block, or ask", c.ResponseScanning.Action)
 		}

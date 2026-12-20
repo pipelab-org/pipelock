@@ -39,7 +39,6 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/contract/runtime/contractruntimetest"
 	"github.com/luckyPipewrench/pipelock/internal/edition"
 	"github.com/luckyPipewrench/pipelock/internal/envelope"
-	"github.com/luckyPipewrench/pipelock/internal/hitl"
 	"github.com/luckyPipewrench/pipelock/internal/killswitch"
 	"github.com/luckyPipewrench/pipelock/internal/mcp"
 	"github.com/luckyPipewrench/pipelock/internal/metrics"
@@ -1326,7 +1325,7 @@ func doPost(t *testing.T, client *http.Client, targetURL string, body string) *h
 	return resp
 }
 
-func forwardTaintAskPost(t *testing.T, approver *hitl.Approver) (int, string, int32) {
+func forwardTaintAskPost(t *testing.T) (int, string, int32) {
 	t.Helper()
 	var hits atomic.Int32
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
@@ -1342,9 +1341,6 @@ func forwardTaintAskPost(t *testing.T, approver *hitl.Approver) (int, string, in
 		cfg.Taint.Policy = config.ModeStrict
 	})
 	defer cleanup()
-	if approver != nil {
-		p.approver = approver
-	}
 	installForwardTestDialer(p, upstream.Listener.Addr().String())
 
 	sm := p.sessionMgrPtr.Load()
@@ -1381,61 +1377,16 @@ func proxyClient(proxyAddr string) *http.Client {
 	}
 }
 
-func TestForwardProxy_TaintAskNoApproverBlocksWithReason(t *testing.T) {
-	status, body, hits := forwardTaintAskPost(t, nil)
+func TestForwardProxy_TaintAskBlocksDeterministicallyWithReason(t *testing.T) {
+	status, body, hits := forwardTaintAskPost(t)
 	if status != http.StatusForbidden {
 		t.Fatalf("status = %d, want 403; body=%s", status, body)
 	}
 	if hits != 0 {
 		t.Fatalf("upstream hits = %d, want blocked before egress", hits)
 	}
-	if !strings.Contains(body, "external_publish_after_untrusted_external_exposure (no HITL approver)") {
-		t.Fatalf("body missing no-approver taint reason:\n%s", body)
-	}
-}
-
-func TestForwardProxy_TaintAskNonTerminalApproverBlocksWithReason(t *testing.T) {
-	approver := hitl.New(1, hitl.WithTerminal(false))
-	t.Cleanup(approver.Close)
-
-	status, body, hits := forwardTaintAskPost(t, approver)
-	if status != http.StatusForbidden {
-		t.Fatalf("status = %d, want 403; body=%s", status, body)
-	}
-	if hits != 0 {
-		t.Fatalf("upstream hits = %d, want blocked before egress", hits)
-	}
-	if !strings.Contains(body, "external_publish_after_untrusted_external_exposure (HITL stdin is not a terminal)") {
-		t.Fatalf("body missing non-terminal taint reason:\n%s", body)
-	}
-}
-
-func TestForwardProxy_TaintAskClosedApproverBlocksWithReason(t *testing.T) {
-	approver := hitl.New(1, hitl.WithTerminal(true), hitl.WithInput(strings.NewReader("")), hitl.WithOutput(io.Discard))
-	approver.Close()
-	status, body, hits := forwardTaintAskPost(t, approver)
-	if status != http.StatusForbidden || hits != 0 || !strings.Contains(body, "no HITL approver") {
-		t.Fatalf("status=%d hits=%d body=%q", status, hits, body)
-	}
-}
-
-func TestForwardProxy_TaintAskTerminalApproverAllows(t *testing.T) {
-	approver := hitl.New(1,
-		hitl.WithInput(strings.NewReader("y\n")),
-		hitl.WithOutput(io.Discard),
-		hitl.WithTerminal(true),
-	)
-	t.Cleanup(approver.Close)
-
-	status, body, hits := forwardTaintAskPost(t, approver)
-	if status != http.StatusOK {
-		t.Fatalf("status = %d, want 200; body=%s", status, body)
-	}
-	if hits != 1 {
-		t.Fatalf("upstream hits = %d, want approved POST", hits)
-	}
-	if body != "ok" {
-		t.Fatalf("body = %q, want ok", body)
+	if !strings.Contains(body, "external_publish_after_untrusted_external_exposure (interactive approval retired)") {
+		t.Fatalf("body missing retired interactive approval taint reason:\n%s", body)
 	}
 }
 

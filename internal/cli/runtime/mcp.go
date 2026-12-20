@@ -39,7 +39,6 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/edition"
 	"github.com/luckyPipewrench/pipelock/internal/envelope"
 	"github.com/luckyPipewrench/pipelock/internal/filesentry"
-	"github.com/luckyPipewrench/pipelock/internal/hitl"
 	"github.com/luckyPipewrench/pipelock/internal/httpstream"
 	"github.com/luckyPipewrench/pipelock/internal/killswitch"
 	"github.com/luckyPipewrench/pipelock/internal/mcp"
@@ -1190,12 +1189,6 @@ Key-free evidence capture:
 
 			ks := killswitch.New(cfg)
 
-			var approver *hitl.Approver
-			if needsHITLApprover(cfg) {
-				approver = newRuntimeApprover(cfg)
-				defer approver.Close()
-			}
-
 			inputCfg := &mcp.InputScanConfig{
 				Enabled:                cfg.MCPInputScanning.Enabled,
 				Action:                 cfg.MCPInputScanning.Action,
@@ -1812,7 +1805,7 @@ Key-free evidence capture:
 							return cfg.MCPSessionBinding.ListenerRequireStateToken
 						},
 						UpstreamHeaders: extraHeaders,
-						Scanner:         sc, Approver: approver, AuditMode: !cfg.EnforceEnabled(),
+						Scanner:         sc, AuditMode: !cfg.EnforceEnabled(),
 						AuditLogger: auditLogger, CorrelationHeader: cfg.Emit.CorrelationHeader,
 						InputCfg: inputCfg, RequestBodyCfg: &cfg.RequestBodyScanning,
 						ToolCfg: toolCfg, PolicyCfg: policyCfg,
@@ -1853,7 +1846,6 @@ Key-free evidence capture:
 						listenAddr, RedactEndpoint(upstreamURL), formatMCPResponseLogFields(listenerOpts), inputAction, toolAction, policyAction)
 					listenerAuthConfigured := (doorVerifier != nil && len(cfg.MCPDoor.Enrollments) > 0) || listenerAuthToken != ""
 					emitApprovalReachabilityNotices(cmd.ErrOrStderr(), "pipelock: approvals: ", cfg, config.ApprovalReachabilityContext{
-						StdinIsTerminal:           approverIsTerminal(approver),
 						RuntimeSurface:            "mcp_http_listener",
 						MCPTaskAPIConfigured:      &taskOperatorAPI,
 						MCPDeferAPIConfigured:     &deferOperatorAPI,
@@ -1882,7 +1874,7 @@ Key-free evidence capture:
 					}
 					wsOpts := mcp.MCPProxyOpts{
 						TaskOperatorAPI: taskOperatorAPI,
-						Scanner:         sc, Approver: approver, AuditMode: !cfg.EnforceEnabled(),
+						Scanner:         sc, AuditMode: !cfg.EnforceEnabled(),
 						AuditLogger: auditLogger,
 						InputCfg:    inputCfg, ToolCfg: toolCfg, PolicyCfg: policyCfg,
 						KillSwitch: ks, ChainMatcher: chainMatcher,
@@ -1942,7 +1934,7 @@ Key-free evidence capture:
 				}
 				httpOpts := mcp.MCPProxyOpts{
 					TaskOperatorAPI: taskOperatorAPI,
-					Scanner:         sc, Approver: approver, AuditMode: !cfg.EnforceEnabled(),
+					Scanner:         sc, AuditMode: !cfg.EnforceEnabled(),
 					AuditLogger: auditLogger,
 					InputCfg:    inputCfg, ToolCfg: toolCfg, PolicyCfg: policyCfg,
 					KillSwitch: ks, ChainMatcher: chainMatcher,
@@ -2108,7 +2100,7 @@ Key-free evidence capture:
 
 				proxyOpts := mcp.MCPProxyOpts{
 					TaskOperatorAPI: taskOperatorAPI,
-					Scanner:         sc, Approver: approver, AuditMode: !cfg.EnforceEnabled(),
+					Scanner:         sc, AuditMode: !cfg.EnforceEnabled(),
 					AuditLogger: auditLogger,
 					InputCfg:    inputCfg, ToolCfg: toolCfg, PolicyCfg: policyCfg,
 					KillSwitch: ks, ChainMatcher: chainMatcher,
@@ -2306,7 +2298,7 @@ Key-free evidence capture:
 
 			proxyOpts := mcp.MCPProxyOpts{
 				TaskOperatorAPI: taskOperatorAPI,
-				Scanner:         sc, Approver: approver, AuditMode: !cfg.EnforceEnabled(),
+				Scanner:         sc, AuditMode: !cfg.EnforceEnabled(),
 				AuditLogger: auditLogger,
 				InputCfg:    inputCfg, ToolCfg: toolCfg, PolicyCfg: policyCfg,
 				KillSwitch: ks, ChainMatcher: chainMatcher,

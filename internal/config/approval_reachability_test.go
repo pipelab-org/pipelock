@@ -73,6 +73,7 @@ func TestAssessApprovalReachability_ExplicitAskHardcodedBlocksAndTTY(t *testing.
 	cfg.ResponseScanning.Action = ActionAsk
 	cfg.SessionProfiling.Enabled = true
 	cfg.BehavioralBaseline.Enabled = true
+	cfg.BehavioralBaseline.ProfileDir = t.TempDir()
 	cfg.BehavioralBaseline.DeviationAction = ActionAsk
 	cfg.A2AScanning.Enabled = true
 	cfg.A2AScanning.Action = ActionAsk
@@ -85,18 +86,27 @@ func TestAssessApprovalReachability_ExplicitAskHardcodedBlocksAndTTY(t *testing.
 		byKey[a.Surface+"/"+a.Producer] = a
 	}
 
-	// Interactive TTY reaches taint on forward/intercept/reverse/listener and /fetch & listener response_scanning.
+	// Even with StdinIsTerminal=true, interactive traffic approval is retired,
+	// so every ask/taint surface fails closed without an interactive TTY path.
 	for _, key := range []string{
 		"forward_http/taint",
 		"tls_intercept/taint",
 		"reverse_http/taint",
-		"fetch/response_scanning",
 		"mcp_http_listener/taint",
-		"mcp_http_listener/response_scanning",
 	} {
-		if a := byKey[key]; a.Answerability != ApprovalAnswerabilityInteractiveTTY {
-			t.Errorf("%s with TTY = %q, want interactive_tty", key, a.Answerability)
+		a, ok := byKey[key]
+		if !ok {
+			t.Fatalf("missing assessment for %s", key)
 		}
+		if a.Answerability != ApprovalAnswerabilityUnreachableClosed || a.ExplicitAskWarn {
+			t.Errorf("%s with TTY = (%q, warn=%v), want (unreachable_fail_closed, false)", key, a.Answerability, a.ExplicitAskWarn)
+		}
+	}
+	if a, ok := byKey["fetch/response_scanning"]; !ok || a.Answerability != ApprovalAnswerabilityUnreachableClosed || !a.ExplicitAskWarn {
+		t.Errorf("fetch/response_scanning with TTY = (%q, warn=%v, ok=%v), want (unreachable_fail_closed, true, true)", a.Answerability, a.ExplicitAskWarn, ok)
+	}
+	if a, ok := byKey["mcp_http_listener/response_scanning"]; !ok || a.Answerability != ApprovalAnswerabilityUnreachableClosed || a.ExplicitAskWarn {
+		t.Errorf("full-config mcp_http_listener/response_scanning with TTY = (%q, warn=%v, ok=%v), want (unreachable_fail_closed, false, true)", a.Answerability, a.ExplicitAskWarn, ok)
 	}
 
 	// Even with a live TTY, hardcoded fail-closed ActionAsk surfaces cannot prompt.
@@ -684,5 +694,32 @@ func TestAssessApprovalReachability_MCPHTTPListenerRequiresCallerAuth(t *testing
 				t.Fatalf("mcp_http_listener = %+v, want answerability=%s containing %q", got, tc.want, tc.wantSubstr)
 			}
 		})
+	}
+}
+
+func TestValidate_LegacyAskActionsLoadWithDeprecationWarnings(t *testing.T) {
+	cfg := Defaults()
+	cfg.ResponseScanning.Enabled = true
+	cfg.ResponseScanning.Action = ActionAsk
+	cfg.SessionProfiling.Enabled = true
+	cfg.BehavioralBaseline.Enabled = true
+	cfg.BehavioralBaseline.ProfileDir = t.TempDir()
+	cfg.BehavioralBaseline.DeviationAction = ActionAsk
+
+	warnings, err := cfg.ValidateWithWarnings()
+	if err != nil {
+		t.Fatalf("legacy ask config should validate cleanly, got err: %v", err)
+	}
+	var sawResp, sawBase bool
+	for _, w := range warnings {
+		if w.Field == "response_scanning.action" && strings.Contains(w.Message, "deprecated") {
+			sawResp = true
+		}
+		if w.Field == "behavioral_baseline.deviation_action" && strings.Contains(w.Message, "deprecated") {
+			sawBase = true
+		}
+	}
+	if !sawResp || !sawBase {
+		t.Fatalf("expected deprecation warnings for response_scanning.action and behavioral_baseline.deviation_action, got: %+v", warnings)
 	}
 }

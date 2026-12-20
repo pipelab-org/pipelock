@@ -9,38 +9,13 @@ import (
 	"testing"
 
 	"github.com/luckyPipewrench/pipelock/internal/config"
-	"github.com/luckyPipewrench/pipelock/internal/hitl"
 )
 
-func TestHITLApproverHelpers(t *testing.T) {
-	if needsHITLApprover(nil) {
-		t.Fatal("nil config should not need approver")
-	}
-	if got := newRuntimeApprover(nil); got != nil {
-		t.Fatalf("newRuntimeApprover(nil) = %v, want nil", got)
-	}
-	if approverIsTerminal(nil) {
-		t.Fatal("nil approver should not be terminal")
-	}
-
+func TestEmitApprovalReachabilityNotices_NilWriterIsSafe(t *testing.T) {
 	cfgAsk := config.Defaults()
 	cfgAsk.Taint.Enabled = false
 	cfgAsk.ResponseScanning.Action = config.ActionAsk
-	if !needsHITLApprover(cfgAsk) {
-		t.Fatal("response_scanning.action=ask should need approver")
-	}
-	a := newRuntimeApprover(cfgAsk)
-	if a == nil {
-		t.Fatal("expected non-nil approver for action=ask")
-	}
-	a.Close()
-
-	nonTerm := hitl.New(1, hitl.WithTerminal(false))
-	defer nonTerm.Close()
-	if approverIsTerminal(nonTerm) {
-		t.Fatal("non-terminal approver reported terminal=true")
-	}
-	emitApprovalReachabilityNotices(nil, "x", cfgAsk, config.ApprovalReachabilityContext{})
+	emitApprovalReachabilityNotices(nil, "x", cfgAsk, config.ApprovalReachabilityContext{StdinIsTerminal: true})
 }
 
 func TestEmitApprovalReachabilityNotices(t *testing.T) {

@@ -206,7 +206,7 @@ func buildResponseExplainReport(ctx context.Context, cfg *config.Config, cfgLabe
 	case config.ActionStrip:
 		report.Notes = append(report.Notes, "response_scanning.action is strip; runtime redacts matches when transformation is possible, otherwise blocks")
 	case config.ActionAsk:
-		report.Notes = append(report.Notes, "response_scanning.action is ask; runtime prompts an approver before releasing the response, and hard-blocks when none is configured, which is the verdict shown here")
+		report.Notes = append(report.Notes, "response_scanning.action is deprecated ask; interactive traffic approval is retired, so runtime deterministically hard-blocks without prompting")
 	}
 	if len(result.Matches) > 0 {
 		report.Notes = append(report.Notes, "Response finding kinds: "+session.DescribeFindingKinds([]session.HostileFindingKind{session.FindingWording})+".")

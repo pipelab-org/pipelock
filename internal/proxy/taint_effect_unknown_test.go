@@ -136,9 +136,6 @@ func newEffectFixture(t *testing.T, profile string, configure func(*config.Confi
 	// it wrote to. Close is idempotent, so verifiedReceipts may close it first.
 	t.Cleanup(func() { _ = f.receipts.rec.Close() })
 	t.Cleanup(stop)
-	if f.proxy.approver != nil {
-		t.Fatal("fixture must be headless")
-	}
 	f.rec = f.proxy.sessionMgrPtr.Load().GetOrCreate(responseTaintSessionKey(f.proxy.CurrentConfig(), "", "127.0.0.1", envelope.ActorAuth("")))
 	tr := &http.Transport{
 		Proxy:           http.ProxyURL(&url.URL{Scheme: "http", Host: addr}),

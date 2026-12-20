@@ -37,8 +37,7 @@ func approvalAssessmentToDoctorCheck(a config.ApprovalSurfaceAssessment) doctorR
 	reachable := false
 	status := doctorStatusInfo
 	switch a.Answerability {
-	case config.ApprovalAnswerabilityInteractiveTTY,
-		config.ApprovalAnswerabilityOperatorAPIGrant,
+	case config.ApprovalAnswerabilityOperatorAPIGrant,
 		config.ApprovalAnswerabilityDeferResolverOnly:
 		reachable = true
 		status = doctorStatusOK

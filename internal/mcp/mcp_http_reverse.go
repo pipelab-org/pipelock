@@ -279,7 +279,6 @@ func RunHTTPListenerProxy(
 		AuditMode:                 opts.AuditMode,
 		AuditModeFn:               opts.AuditModeFn,
 		ReloadMu:                  opts.ReloadMu,
-		Approver:                  opts.Approver,
 		InputCfg:                  opts.inputCfg(),
 		InputCfgFn:                opts.InputCfgFn,
 		ToolCfg:                   nil,
