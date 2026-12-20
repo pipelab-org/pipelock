@@ -179,7 +179,7 @@ The harness produces three artifacts worth looking at:
 3. **`signing.key.pub` hex output**: the public key printed to
    stdout, the only thing a third party needs to verify the stream.
 
-The harness verifies the stream inline with Python. For an independent v1-only integrity check, install the Python verifier below. This check doesn't prove that the recording is complete; the detector example uses the Go verifier for that.
+The harness verifies the stream inline with Python. For an independent v1/v2 receipt-chain integrity check, install the Python verifier below. This check doesn't prove that the recording is complete; the detector example uses the Go verifier for that.
 
 Choose the run chain being checked, for example the first JSONL file in the example's evidence directory. This checks that one shard, which is the whole run for this short example. For a run with several shards or restarts, verify the full chain with `pipelock verify-receipt --chain evidence --session <session> --whole-recorder --key <public-key-hex>` (see [One chain per process run](flight-recorder.md#one-chain-per-process-run)):
 
@@ -198,9 +198,9 @@ Or use the Go CLI that ships with Pipelock:
 pipelock verify-receipt "$EVIDENCE_FILE" --whole-recorder --key <public-key-hex>
 ```
 
-`pipelock-verify` checks only ActionReceipt v1 integrity. It exits 1 on a signature failure, chain break, or reordering in that chain, and exits 0 when that chain verifies. It doesn't prove that the recording is complete.
+`pipelock-verify` checks ActionReceipt v1 and EvidenceReceipt v2 receipt-chain integrity (0.5.0 also adds `pipelock-verify v3` for v3-core evidence), not the recorder outer hash chain or end proof. It exits 1 on a signature failure, chain break, or reordering in a checked receipt chain, and exits 0 when those chains verify. It doesn't prove that the recording is complete.
 
-`pipelock verify-receipt` also checks the recorder hash chain and the EvidenceReceipt v2 chain. Handle its exit 3 (valid prefix, end unproven) separately from exit 1 (invalid evidence). The Python and Go commands aren't interchangeable completeness checks. The Go command above uses `--whole-recorder`.
+`pipelock verify-receipt` also checks the recorder hash chain and endpoint proof. Handle its exit 3 (valid prefix, end unproven) separately from exit 1 (invalid evidence). The Python and Go commands aren't interchangeable completeness checks. The Go command above uses `--whole-recorder`.
 For an intact single-file run in the per-run session format, with trusted keys,
 its outcomes are:
 

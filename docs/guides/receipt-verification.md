@@ -927,7 +927,7 @@ surface that fits your downstream audit pipeline:
 | Go (in-tree reference) | `sdk/audit-packet/` and `cmd/pipelock-verifier/` | Server-side audit pipelines, CI workflows, EvidenceReceipt v2 receipt/chain verification |
 | TypeScript | [`sdk/verifiers/ts/`](../../sdk/verifiers/ts/) | Node-based audit / SIEM, browser-side evidence inspection |
 | Rust | [`sdk/verifiers/rust/`](../../sdk/verifiers/rust/) | Embedded use, audit-platform sidecars, no-runtime environments |
-| Python (companion) | [`pipelock-verify-python`](https://github.com/luckyPipewrench/pipelock-verify-python) | Python-based audit pipelines and Jupyter analysis. Verifies ActionReceipt v1 chains and individual EvidenceReceipt v2 envelopes; install from PyPI as `pipelock-verify`. It doesn't verify receipt groups or chain end proof. |
+| Python (companion) | [`pipelock-verify-python`](https://github.com/pipelab-org/pipelock-verify-python) | Python-based audit pipelines and Jupyter analysis. Verifies ActionReceipt v1 and EvidenceReceipt v2 chains, individual v1 and v2 receipts, and v3-core evidence (`pipelock-verify v3` in 0.5.0 and later); install from PyPI as `pipelock-verify`. It doesn't verify receipt groups or chain end proof. |
 | Browser wasm (Go implementation) | `cmd/pipelock-verifier-wasm/` | In-browser receipt and chain verification without treating wasm as an independent fifth implementation |
 
 The browser group verifier accepts ZIP bundles up to 8 MiB compressed and 32 MiB uncompressed, with a 32 MiB limit per entry. Larger bundles report `GROUP_INCOMPLETE` with an unsupported-size message. Use a host verifier for those bundles; host native AEL streams have a 256 MiB file limit.
@@ -941,14 +941,14 @@ For TypeScript and Rust CLI directory verification, `--dir` defaults to the lega
 
 ### Receipt v3 readers
 
-This table describes Pipelock 3.9.0 and later. Older Pipelock release binaries and the published `pipelock-verify` package do not read v3. Check the provenance of your verifier build before using it to appraise v3 evidence.
+This table describes Pipelock 3.9.0 and later. Older Pipelock release binaries and `pipelock-verify` releases before 0.5.0 do not read v3. Check the provenance of your verifier build before using it to appraise v3 evidence.
 
 | Reader (3.9.0) | V3-only evidence | Directory with both legacy and v3 evidence |
 |---|---|---|
 | `pipelock verify-receipt --chain <dir>` | Verifies | Verifies the v3 streams and checks legacy evidence against the cutover inventory |
 | Standalone Go `pipelock-verifier chain --dir <dir>` | Verifies | Verifies the v3 streams and checks legacy evidence against the cutover inventory |
 | Browser wasm verifier built from this source | Verifies within browser limits | Verifies within browser limits |
-| In-tree TypeScript, Rust, and Python v3 readers | Verify | Return `USE_HOST_VERIFIER` as an unsupported finding. Use `pipelock verify-receipt --chain <dir>`. |
+| TypeScript (`@pipelock/verifier-ts`), Rust (`pipelock-verifier-rs`), and Python (`pipelock-verify` 0.5.0 and later) v3 readers | Verify v3-core | Return `USE_HOST_VERIFIER` as an unsupported finding (exit 3). Use `pipelock verify-receipt --chain <dir>`. |
 
 The TypeScript, Rust, and Python implementations also return `USE_HOST_VERIFIER` when a stream pins a non-empty cutover inventory, even if you pass only v3 stream files. They have separate commands or APIs for legacy evidence. The browser v3 verifier returns `USE_HOST_VERIFIER` when its input exceeds its archive limits. See the [v3 result and exit codes](../cli/verify-receipt.md#receipt-v3).
 
