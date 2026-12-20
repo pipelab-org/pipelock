@@ -435,6 +435,10 @@ func (r *Recorder) closeGroup() (retErr error) {
 	}
 	retErr = errors.Join(retErr, r.drainGroupVerifier())
 	r.clearSessionStateLocked()
+	r.shutdownDone = true
+	if r.durableCond != nil {
+		r.durableCond.Broadcast()
+	}
 	retErr = errors.Join(retErr, r.releaseGroupOwner())
 	retErr = errors.Join(retErr, r.releaseEvidenceWriterCeremonyLock())
 	return retErr

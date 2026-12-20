@@ -254,6 +254,9 @@ func (r *Recorder) RecoverTornRunSession(base string) (string, error) {
 	r.fileEntryCount = 0
 	r.fileSeqStart = 0
 	r.recoveryPredecessor = predecessor
+	if r.durableCond != nil {
+		r.durableCond.Broadcast()
+	}
 	return next, nil
 }
 

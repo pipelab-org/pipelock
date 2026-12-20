@@ -14,6 +14,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -134,7 +135,7 @@ func (h *heldRotation) startArriving(t *testing.T) chan error {
 		// Tickets complete in append order, so the pending one is waited first.
 		h.unblock()
 		_ = h.pending.Wait()
-		rotationErr := <-h.rotating
+		rotationErr := waitForDone(t, h.rotating, "rotating entry")
 		t.Fatalf("a write arriving during the rotation finished before it: %v (rotation: %v)", err, rotationErr)
 	case <-time.After(testwait.Deadline(30 * time.Second)):
 		t.Fatal("a write arriving during the rotation neither waited nor finished")
@@ -153,10 +154,10 @@ func TestSizeRotationHoldsArrivingWritesBeforeTheyTakeASequence(t *testing.T) {
 	if err := h.pending.Wait(); err != nil {
 		t.Fatalf("pending entry: %v", err)
 	}
-	if err := <-h.rotating; err != nil {
+	if err := waitForDone(t, h.rotating, "rotating entry"); err != nil {
 		t.Fatalf("rotating entry: %v", err)
 	}
-	if err := <-arriving; err != nil {
+	if err := waitForDone(t, arriving, "arriving entry"); err != nil {
 		t.Fatalf("arriving entry: %v", err)
 	}
 
@@ -184,10 +185,10 @@ func TestFailedRotationSyncReleasesWaitingWritesWithAnError(t *testing.T) {
 	}
 	// The rotating write was appended before the failure surfaced, so it can
 	// never be confirmed either.
-	if err := <-h.rotating; !errors.Is(err, ErrDurability) && !errors.Is(err, ErrDurabilityInherited) {
+	if err := waitForDone(t, h.rotating, "rotating entry"); !errors.Is(err, ErrDurability) && !errors.Is(err, ErrDurabilityInherited) {
 		t.Fatalf("rotating entry: %v, want a durability failure", err)
 	}
-	if err := <-arriving; !errors.Is(err, ErrDurabilityInherited) {
+	if err := waitForDone(t, arriving, "arriving entry"); !errors.Is(err, ErrDurabilityInherited) {
 		t.Fatalf("arriving entry: %v, want ErrDurabilityInherited", err)
 	}
 	entries, _ := readSessionFiles(t, h.rec.Dir(), h.session)
@@ -236,7 +237,7 @@ func TestCheckpointWaitsForRotationInProgress(t *testing.T) {
 	rec.rotating = false
 	rec.durableCond.Broadcast()
 	rec.mu.Unlock()
-	if err := <-done; err != nil {
+	if err := waitForDone(t, done, "checkpoint after rotation"); err != nil {
 		t.Fatal(err)
 	}
 	entries, _ := readSessionFiles(t, rec.Dir(), session)
@@ -288,7 +289,7 @@ func TestEntryCountRotationWaitsForSizeRotation(t *testing.T) {
 	rec.rotating = false
 	rec.durableCond.Broadcast()
 	rec.mu.Unlock()
-	if err := <-done; err != nil {
+	if err := waitForDone(t, done, "maintenance after size rotation"); err != nil {
 		t.Fatal(err)
 	}
 	rec.mu.Lock()
@@ -310,6 +311,9 @@ func TestCloseFileSkipsAFileClosedDuringItsWait(t *testing.T) {
 		t.Fatal(err)
 	}
 	release := make(chan struct{})
+	var releaseOnce sync.Once
+	unblock := func() { releaseOnce.Do(func() { close(release) }) }
+	t.Cleanup(unblock)
 	syncStarted := make(chan struct{}, 1)
 	rec.mu.Lock()
 	rec.fileSync = func(f *os.File) error {
@@ -325,10 +329,13 @@ func TestCloseFileSkipsAFileClosedDuringItsWait(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() {
+		unblock()
+		_ = ticket.Wait()
+	})
 	select {
 	case <-syncStarted:
 	case <-time.After(testwait.Deadline(5 * time.Second)):
-		close(release)
 		t.Fatal("sync never started")
 	}
 	closers := make(chan error, 2)
@@ -341,7 +348,7 @@ func TestCloseFileSkipsAFileClosedDuringItsWait(t *testing.T) {
 			rec.mu.Unlock()
 			closers <- err
 		}()
-		<-entered
+		waitForDone(t, entered, "closer entered")
 		// The closer holds mu until its wait for the pending sync releases it.
 		testwait.For(t, 5*time.Second, func() bool {
 			if rec.mu.TryLock() {
@@ -351,12 +358,12 @@ func TestCloseFileSkipsAFileClosedDuringItsWait(t *testing.T) {
 			return false
 		}, "closer never started waiting for the pending sync")
 	}
-	close(release)
+	unblock()
 	if err := ticket.Wait(); err != nil {
 		t.Fatalf("pending entry: %v", err)
 	}
 	for i := 0; i < 2; i++ {
-		if err := <-closers; err != nil {
+		if err := waitForDone(t, closers, "closer completion"); err != nil {
 			t.Fatalf("closer: %v", err)
 		}
 	}
@@ -1387,149 +1394,637 @@ func TestFinalizeGroupSessionsLatchesPerShardSyncFailure(t *testing.T) {
 	}
 }
 
-// R11: If RecoverTornRunSession switches sessions after a failed sync while
-// an ordinary writer from the abandoned run is still waiting in maintenance,
-// that writer must still receive ErrDurabilityInherited rather than nil.
-func TestMaintenanceRetainsFailureAcrossConcurrentRecovery(t *testing.T) {
-	pub, priv, err := ed25519.GenerateKey(rand.Reader)
-	if err != nil {
-		t.Fatal(err)
-	}
-	dir := t.TempDir()
-	rec, err := New(Config{
-		Enabled:            true,
-		Dir:                dir,
-		CheckpointInterval: 3,
-		SignCheckpoints:    true,
-	}, nil, priv)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = rec.Close() })
-	session, err := AcquireRunSession(rec, "proxy")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := rec.Record(Entry{SessionID: session, Type: "test", Summary: "one"}); err != nil {
-		t.Fatal(err)
-	}
+// parkRelockCondLocker wraps rec.mu for sync.Cond so a test can observe the
+// waiter's Unlock and park only its Cond.Wait re-lock (simulating goroutine
+// descheduling after Broadcast) without altering any recorder state.
+type parkRelockCondLocker struct {
+	mu          *sync.Mutex
+	unlocked    chan struct{}
+	unlockOnce  sync.Once
+	relockGate  chan struct{}
+	relockOnce  sync.Once
+	releaseOnce sync.Once
+}
 
-	release := make(chan struct{})
-	released := false
-	unblock := func() {
-		if !released {
-			released = true
-			close(release)
+func newParkRelockCondLocker(t *testing.T, mu *sync.Mutex) *parkRelockCondLocker {
+	t.Helper()
+	l := &parkRelockCondLocker{
+		mu:         mu,
+		unlocked:   make(chan struct{}),
+		relockGate: make(chan struct{}),
+	}
+	t.Cleanup(l.Release)
+	return l
+}
+
+func (l *parkRelockCondLocker) Unlock() {
+	l.mu.Unlock()
+	l.unlockOnce.Do(func() { close(l.unlocked) })
+}
+
+func (l *parkRelockCondLocker) Lock() {
+	l.relockOnce.Do(func() { <-l.relockGate })
+	l.mu.Lock()
+}
+
+func (l *parkRelockCondLocker) Release() {
+	l.releaseOnce.Do(func() { close(l.relockGate) })
+}
+
+func countCheckpoints(entries []Entry) int {
+	var n int
+	for _, e := range entries {
+		if e.Type == checkpointType {
+			n++
 		}
 	}
-	t.Cleanup(unblock)
-	syncStarted := make(chan struct{}, 1)
-	rec.mu.Lock()
-	oldFile := rec.file
-	rec.fileSync = func(f *os.File) error {
-		if f == oldFile {
+	return n
+}
+
+// R11/R15 regression: a writer that entered maintenance before recovery switched
+// sessions must still observe its abandoned session's ErrDurabilityInherited in
+// both wake orders (writerFirst and recoverFirst via real Cond re-lock parking),
+// and the recovered successor must write a verified signed checkpoint.
+func TestMaintenanceRetainsFailureAcrossConcurrentRecovery(t *testing.T) {
+	for _, order := range []string{"writerFirst", "recoverFirst"} {
+		t.Run(order, func(t *testing.T) {
+			dir := t.TempDir()
+			pub, priv, err := ed25519.GenerateKey(rand.Reader)
+			if err != nil {
+				t.Fatal(err)
+			}
+			rec, err := New(Config{
+				Enabled:            true,
+				Dir:                dir,
+				CheckpointInterval: 3,
+				SignCheckpoints:    true,
+			}, nil, priv)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = rec.Close() })
+
+			session, err := AcquireRunSession(rec, "proxy")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := rec.Record(Entry{SessionID: session, Type: "test", Summary: "one"}); err != nil {
+				t.Fatal(err)
+			}
+
+			syncFault := errors.New("held sync fault")
+			release := make(chan struct{})
+			var releaseOnce sync.Once
+			unblock := func() { releaseOnce.Do(func() { close(release) }) }
+			t.Cleanup(unblock)
+			syncStarted := make(chan struct{}, 1)
+			rec.mu.Lock()
+			oldFile := rec.file
+			rec.fileSync = func(f *os.File) error {
+				if f == oldFile {
+					select {
+					case syncStarted <- struct{}{}:
+					default:
+					}
+					<-release
+					return syncFault
+				}
+				return f.Sync()
+			}
+			rec.mu.Unlock()
+
+			pending, err := rec.AppendDurableWithReceiptScanPreAdvance(Entry{SessionID: session, Type: "test", Summary: "two"}, nil, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() {
+				unblock()
+				_ = pending.Wait()
+			})
+			waitForDone(t, syncStarted, "old file sync start")
+
+			locker := newParkRelockCondLocker(t, &rec.mu)
+			rec.mu.Lock()
+			rec.durableCond = sync.NewCond(locker)
+			rec.mu.Unlock()
+
+			writerDone := make(chan error, 1)
+			go func() {
+				writerDone <- rec.Record(Entry{SessionID: session, Type: "test", Summary: "three"})
+			}()
+			waitForDone(t, locker.unlocked, "writer entered maintenance wait")
+
+			unblock()
+			if err := pending.Wait(); !errors.Is(err, ErrDurability) {
+				t.Fatalf("pending err = %v, want ErrDurability", err)
+			}
+
+			var nextSession string
+			if order == "writerFirst" {
+				locker.Release()
+				if err := waitForDone(t, writerDone, "writer completion"); !errors.Is(err, ErrDurabilityInherited) || !errors.Is(err, syncFault) {
+					t.Fatalf("writerFirst err = %v, want ErrDurabilityInherited wrapping %v", err, syncFault)
+				}
+				nextSession, err = rec.RecoverTornRunSession("proxy")
+				if err != nil {
+					t.Fatalf("RecoverTornRunSession: %v", err)
+				}
+			} else {
+				// Recovery completes while the waiting writer is parked at its
+				// Cond.Wait re-lock; releasing it exercises the post-wait check.
+				nextSession, err = rec.RecoverTornRunSession("proxy")
+				if err != nil {
+					t.Fatalf("RecoverTornRunSession: %v", err)
+				}
+				locker.Release()
+				if err := waitForDone(t, writerDone, "post-recovery writer completion"); !errors.Is(err, ErrDurabilityInherited) || !errors.Is(err, syncFault) {
+					t.Fatalf("recoverFirst err = %v, want ErrDurabilityInherited wrapping %v", err, syncFault)
+				}
+			}
+
+			if err := rec.Record(Entry{SessionID: nextSession, Type: "test", Summary: "fresh"}); err != nil {
+				t.Fatalf("fresh Record: %v", err)
+			}
+			if err := rec.Close(); err != nil {
+				t.Fatalf("Close: %v", err)
+			}
+			newEntries, _ := readSessionFiles(t, dir, nextSession)
+			if err := VerifyChain(newEntries, pub); err != nil {
+				t.Fatalf("VerifyChain: %v", err)
+			}
+			if got := countCheckpoints(newEntries); got != 1 {
+				t.Fatalf("recovered session checkpoints = %d, want 1", got)
+			}
+		})
+	}
+}
+
+// R13 regression: an accepted ordinary Record waiting in post-record maintenance
+// must drain before Close tears down the run and releases locks, and no late
+// maintenance or checkpoint call may reopen files, reacquire locks, or sign
+// evidence after terminal shutdown.
+func TestOrdinaryRecordMaintenanceDrainsBeforeCloseAndNeverSignsAfterClose(t *testing.T) {
+	t.Run("contended_close", func(t *testing.T) {
+		dir := t.TempDir()
+		pub, priv, err := ed25519.GenerateKey(rand.Reader)
+		if err != nil {
+			t.Fatal(err)
+		}
+		rec, err := New(Config{
+			Enabled:            true,
+			Dir:                dir,
+			CheckpointInterval: 3,
+			SignCheckpoints:    true,
+		}, nil, priv)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = rec.Close() })
+
+		session, err := AcquireRunSession(rec, "proxy")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := rec.Record(Entry{SessionID: session, Type: "test", Summary: "one"}); err != nil {
+			t.Fatal(err)
+		}
+
+		releaseSync := make(chan struct{})
+		var syncOnce sync.Once
+		unblockSync := func() { syncOnce.Do(func() { close(releaseSync) }) }
+		t.Cleanup(unblockSync)
+		syncStarted := make(chan struct{}, 1)
+		rec.mu.Lock()
+		rec.fileSync = func(f *os.File) error {
 			select {
 			case syncStarted <- struct{}{}:
 			default:
 			}
-			<-release
-			return errors.New("held sync fault")
+			<-releaseSync
+			return f.Sync()
 		}
-		return f.Sync()
-	}
-	rec.mu.Unlock()
+		rec.mu.Unlock()
 
-	pending, err := rec.AppendDurableWithReceiptScanPreAdvance(Entry{SessionID: session, Type: "test", Summary: "two"}, nil, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() {
-		unblock()
-		_ = pending.Wait()
-	})
-	select {
-	case <-syncStarted:
-	case <-time.After(testwait.Deadline(5 * time.Second)):
-		t.Fatal("old file sync never started")
-	}
+		pending, err := rec.AppendDurableWithReceiptScanPreAdvance(Entry{SessionID: session, Type: "test", Summary: "two"}, nil, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() {
+			unblockSync()
+			_ = pending.Wait()
+		})
+		waitForDone(t, syncStarted, "sync start")
 
-	// Simulate an ordinary writer that already appended entry 3 and reached
-	// maintenance, waiting on durablePending; hold it on the rotation gate
-	// after recovery clears the active failure so recovery definitely wins first.
-	maintEntered := make(chan struct{}, 2)
-	rec.mu.Lock()
-	rec.durableWaitHook = func() {
+		locker := newParkRelockCondLocker(t, &rec.mu)
+		rec.mu.Lock()
+		rec.durableCond = sync.NewCond(locker)
+		rec.mu.Unlock()
+
+		writerDone := make(chan error, 1)
+		go func() {
+			writerDone <- rec.Record(Entry{SessionID: session, Type: "test", Summary: "three"})
+		}()
+		waitForDone(t, locker.unlocked, "ordinary record entered maintenance wait")
+
+		// Contend the real directory append lock so checkpoint writes fail.
+		unlockAppend, err := acquireAppendLock(dir)
+		if err != nil {
+			t.Fatalf("acquireAppendLock: %v", err)
+		}
+		var appendOnce sync.Once
+		releaseAppend := func() { appendOnce.Do(unlockAppend) }
+		t.Cleanup(releaseAppend)
+
+		unblockSync()
+		if err := pending.Wait(); !errors.Is(err, ErrAppendLockTimeout) {
+			t.Fatalf("pending.Wait err = %v, want ErrAppendLockTimeout", err)
+		}
+
+		closeDone := make(chan error, 1)
+		go func() { closeDone <- rec.Close() }()
+		testwait.For(t, 5*time.Second, func() bool {
+			rec.mu.Lock()
+			closed := rec.closed
+			rec.mu.Unlock()
+			return closed
+		}, "Close never marked recorder closed")
+
+		// Close must wait for the accepted ordinary writer before releasing locks.
 		select {
-		case maintEntered <- struct{}{}:
+		case err := <-closeDone:
+			t.Fatalf("Close returned early (%v) while ordinary maintenance was still parked", err)
 		default:
 		}
-	}
-	rec.mu.Unlock()
 
-	writerDone := make(chan error, 1)
-	go func() {
-		writerDone <- rec.Record(Entry{SessionID: session, Type: "test", Summary: "three"})
-	}()
-	select {
-	case <-maintEntered:
-	case err := <-writerDone:
-		t.Fatalf("writer returned before pending sync settled: %v", err)
-	case <-time.After(testwait.Deadline(10 * time.Second)):
-		t.Fatal("writer never entered maintenance wait")
-	}
-
-	// Deterministic recover-first order: force recovery while writer waits on
-	// rotation, then release both.
-	endRotationOnCleanup(t, rec)
-	rec.mu.Lock()
-	rec.rotating = true
-	rec.mu.Unlock()
-
-	unblock()
-	if err := pending.Wait(); !errors.Is(err, ErrDurability) {
-		t.Fatalf("pending err = %v, want ErrDurability", err)
-	}
-	// Clear rotating so RecoverTornRunSession runs while we hold writer behind
-	// the lock? Better: directly invoke runPostRecordMaintenanceLocked after
-	// RecoverTornRunSession has already completed, plus verify the concurrent
-	// writer above also fails closed!
-	rec.mu.Lock()
-	rec.rotating = false
-	rec.durableCond.Broadcast()
-	rec.mu.Unlock()
-
-	select {
-	case err := <-writerDone:
-		if !errors.Is(err, ErrDurabilityInherited) {
-			t.Fatalf("concurrent writer err = %v, want ErrDurabilityInherited", err)
+		// Release the parked ordinary writer while the append lock is still held;
+		// both its checkpoint and Close's final checkpoint fail closed cleanly.
+		locker.Release()
+		if err := waitForDone(t, writerDone, "late ordinary writer"); !errors.Is(err, ErrAppendLockTimeout) {
+			t.Fatalf("late Record err = %v, want ErrAppendLockTimeout", err)
 		}
-	case <-time.After(testwait.Deadline(10 * time.Second)):
-		t.Fatal("concurrent writer never finished")
-	}
+		firstCloseErr := waitForDone(t, closeDone, "first Close")
+		if !errors.Is(firstCloseErr, ErrAppendLockTimeout) {
+			t.Fatalf("first Close err = %v, want ErrAppendLockTimeout", firstCloseErr)
+		}
 
-	// Now recover the failed run, then invoke maintenance for the abandoned
-	// session ID directly (deterministic recover-first wake order).
-	nextSession, err := rec.RecoverTornRunSession("proxy")
-	if err != nil {
-		t.Fatalf("RecoverTornRunSession: %v", err)
-	}
-	rec.mu.Lock()
-	staleErr := rec.runPostRecordMaintenanceLocked(session)
-	rec.mu.Unlock()
-	if !errors.Is(staleErr, ErrDurabilityInherited) {
-		t.Fatalf("post-recovery maintenance for abandoned session err = %v, want ErrDurabilityInherited", staleErr)
-	}
+		releaseAppend()
+		if secondCloseErr := rec.Close(); !errors.Is(secondCloseErr, ErrAppendLockTimeout) {
+			t.Fatalf("repeated Close err = %v, want ErrAppendLockTimeout", secondCloseErr)
+		}
 
-	// Successor session remains healthy and seals cleanly.
-	if err := rec.Record(Entry{SessionID: nextSession, Type: "test", Summary: "fresh"}); err != nil {
-		t.Fatalf("fresh Record: %v", err)
-	}
-	if err := rec.Close(); err != nil {
-		t.Fatalf("Close: %v", err)
-	}
-	newEntries, _ := readSessionFiles(t, dir, nextSession)
-	if err := VerifyChain(newEntries, pub); err != nil {
-		t.Fatalf("VerifyChain: %v", err)
+		// Even direct internal maintenance or checkpoint retries after terminal
+		// shutdown must refuse without reopening files or reacquiring locks.
+		rec.mu.Lock()
+		lateMaintErr := rec.runPostRecordMaintenanceLocked(session)
+		lateCPErr := rec.checkpointLocked()
+		closed := rec.closed
+		shutdownDone := rec.shutdownDone
+		openFD := rec.file != nil
+		ceremony := rec.ceremonyLock != nil
+		presence := rec.runPresence != nil
+		rec.mu.Unlock()
+		if lateMaintErr == nil || !strings.Contains(lateMaintErr.Error(), "closed") {
+			t.Fatalf("post-shutdown runPostRecordMaintenanceLocked = %v, want closed error", lateMaintErr)
+		}
+		if lateCPErr == nil || !strings.Contains(lateCPErr.Error(), "closed") {
+			t.Fatalf("post-shutdown checkpointLocked = %v, want closed error", lateCPErr)
+		}
+		if !closed || !shutdownDone || openFD || ceremony || presence {
+			t.Fatalf("post-Close state closed=%v shutdownDone=%v openFD=%v ceremony=%v presence=%v", closed, shutdownDone, openFD, ceremony, presence)
+		}
+
+		entries, files := readSessionFiles(t, dir, session)
+		if files != 1 {
+			t.Fatalf("files = %d, want 1 (no file reopened after Close)", files)
+		}
+		if len(entries) != 3 {
+			t.Fatalf("entries = %d, want 3 (no post-Close checkpoint)", len(entries))
+		}
+		if got := countCheckpoints(entries); got != 0 {
+			t.Fatalf("checkpoints = %d, want 0", got)
+		}
+		if err := VerifyChain(entries, pub); err != nil {
+			t.Fatalf("VerifyChain: %v", err)
+		}
+	})
+
+	t.Run("uncontended_control", func(t *testing.T) {
+		dir := t.TempDir()
+		pub, priv, err := ed25519.GenerateKey(rand.Reader)
+		if err != nil {
+			t.Fatal(err)
+		}
+		rec, err := New(Config{
+			Enabled:            true,
+			Dir:                dir,
+			CheckpointInterval: 3,
+			SignCheckpoints:    true,
+		}, nil, priv)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = rec.Close() })
+
+		session, err := AcquireRunSession(rec, "proxy")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := rec.Record(Entry{SessionID: session, Type: "test", Summary: "one"}); err != nil {
+			t.Fatal(err)
+		}
+
+		releaseSync := make(chan struct{})
+		var syncOnce sync.Once
+		unblockSync := func() { syncOnce.Do(func() { close(releaseSync) }) }
+		t.Cleanup(unblockSync)
+		syncStarted := make(chan struct{}, 1)
+		rec.mu.Lock()
+		rec.fileSync = func(f *os.File) error {
+			select {
+			case syncStarted <- struct{}{}:
+			default:
+			}
+			<-releaseSync
+			return f.Sync()
+		}
+		rec.mu.Unlock()
+
+		pending, err := rec.AppendDurableWithReceiptScanPreAdvance(Entry{SessionID: session, Type: "test", Summary: "two"}, nil, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() {
+			unblockSync()
+			_ = pending.Wait()
+		})
+		waitForDone(t, syncStarted, "sync start")
+
+		locker := newParkRelockCondLocker(t, &rec.mu)
+		rec.mu.Lock()
+		rec.durableCond = sync.NewCond(locker)
+		rec.mu.Unlock()
+
+		writerDone := make(chan error, 1)
+		go func() {
+			writerDone <- rec.Record(Entry{SessionID: session, Type: "test", Summary: "three"})
+		}()
+		waitForDone(t, locker.unlocked, "ordinary record entered maintenance wait")
+
+		unblockSync()
+		if err := pending.Wait(); err != nil {
+			t.Fatalf("pending.Wait: %v", err)
+		}
+		closeDone := make(chan error, 1)
+		go func() { closeDone <- rec.Close() }()
+		locker.Release()
+		if err := waitForDone(t, writerDone, "ordinary writer"); err != nil {
+			t.Fatalf("Record: %v", err)
+		}
+		if err := waitForDone(t, closeDone, "Close"); err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+
+		rec.mu.Lock()
+		openFD := rec.file != nil
+		ceremony := rec.ceremonyLock != nil
+		presence := rec.runPresence != nil
+		rec.mu.Unlock()
+		if openFD || ceremony || presence {
+			t.Fatalf("post-Close handles leaked openFD=%v ceremony=%v presence=%v", openFD, ceremony, presence)
+		}
+		entries, files := readSessionFiles(t, dir, session)
+		if files != 1 || len(entries) != 4 || countCheckpoints(entries) != 1 {
+			t.Fatalf("files=%d entries=%d checkpoints=%d, want 1/4/1", files, len(entries), countCheckpoints(entries))
+		}
+		if err := VerifyChain(entries, pub); err != nil {
+			t.Fatalf("VerifyChain: %v", err)
+		}
+	})
+}
+
+// R14 regression: a failed run's maintenance caller (both ordinary Record and
+// DurableTicket.Wait) must return its retained ErrDurabilityInherited promptly
+// after recovery switches sessions, without waiting for the recovered
+// successor's pending durability syncs.
+func TestAbandonedRunMaintenanceRefusesPromptlyWhileSuccessorSyncPending(t *testing.T) {
+	for _, mode := range []string{"ordinary_record", "durable_ticket_wait"} {
+		t.Run(mode, func(t *testing.T) {
+			dir := t.TempDir()
+			pub, priv, err := ed25519.GenerateKey(rand.Reader)
+			if err != nil {
+				t.Fatal(err)
+			}
+			rec, err := New(Config{
+				Enabled:            true,
+				Dir:                dir,
+				CheckpointInterval: 3,
+				SignCheckpoints:    true,
+			}, nil, priv)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = rec.Close() })
+
+			sessionA, err := AcquireRunSession(rec, "proxy")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := rec.Record(Entry{SessionID: sessionA, Type: "test", Summary: "a1"}); err != nil {
+				t.Fatal(err)
+			}
+
+			faultA := errors.New("run A sync fault")
+			releaseA := make(chan struct{})
+			var releaseAOnce sync.Once
+			unblockA := func() { releaseAOnce.Do(func() { close(releaseA) }) }
+			t.Cleanup(unblockA)
+
+			releaseB := make(chan struct{})
+			var releaseBOnce sync.Once
+			unblockB := func() { releaseBOnce.Do(func() { close(releaseB) }) }
+			t.Cleanup(unblockB)
+
+			syncAStarted := make(chan struct{}, 1)
+			syncBStarted := make(chan struct{}, 1)
+			var holdAFile, holdBFile *os.File
+			var syncMu sync.Mutex
+
+			rec.mu.Lock()
+			holdAFile = rec.file
+			rec.fileSync = func(f *os.File) error {
+				syncMu.Lock()
+				isA := f == holdAFile
+				isB := f == holdBFile
+				syncMu.Unlock()
+				if isA {
+					select {
+					case syncAStarted <- struct{}{}:
+					default:
+					}
+					<-releaseA
+					return faultA
+				}
+				if isB {
+					select {
+					case syncBStarted <- struct{}{}:
+					default:
+					}
+					<-releaseB
+					return f.Sync()
+				}
+				return f.Sync()
+			}
+			rec.mu.Unlock()
+
+			callerDone := make(chan error, 1)
+			var locker *parkRelockCondLocker
+			var failTicket *DurableTicket
+
+			if mode == "ordinary_record" {
+				pendingA, err := rec.AppendDurableWithReceiptScanPreAdvance(Entry{SessionID: sessionA, Type: "test", Summary: "a2"}, nil, nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() {
+					unblockA()
+					_ = pendingA.Wait()
+				})
+				waitForDone(t, syncAStarted, "run A sync start")
+
+				locker = newParkRelockCondLocker(t, &rec.mu)
+				rec.mu.Lock()
+				rec.durableCond = sync.NewCond(locker)
+				rec.mu.Unlock()
+
+				go func() {
+					callerDone <- rec.Record(Entry{SessionID: sessionA, Type: "test", Summary: "a3"})
+				}()
+				waitForDone(t, locker.unlocked, "run A ordinary writer entered wait")
+
+				unblockA()
+				if err := pendingA.Wait(); !errors.Is(err, ErrDurability) {
+					t.Fatalf("pendingA.Wait = %v, want ErrDurability", err)
+				}
+			} else {
+				// First durable ticket succeeds (using a clean sync) while its
+				// post-confirm maintenance hits the checkpoint threshold and
+				// parks on a subsequent failing durable batch in run A.
+				syncMu.Lock()
+				holdAFile = nil
+				syncMu.Unlock()
+
+				goodTicket, err := rec.AppendDurableWithReceiptScanPreAdvance(Entry{SessionID: sessionA, Type: "test", Summary: "a2"}, nil, nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				// Wait for goodTicket's sync to complete before arming the failing
+				// batch on run A, while holding goodTicket before Wait().
+				testwait.For(t, 5*time.Second, func() bool {
+					rec.mu.Lock()
+					defer rec.mu.Unlock()
+					return rec.durablePending[rec.fileGeneration] == 0
+				}, "goodTicket sync completion")
+
+				rec.mu.Lock()
+				syncMu.Lock()
+				holdAFile = rec.file
+				syncMu.Unlock()
+				rec.mu.Unlock()
+
+				failTicket, err = rec.AppendDurableWithReceiptScanPreAdvance(Entry{SessionID: sessionA, Type: "test", Summary: "a3"}, nil, nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() {
+					unblockA()
+					_ = goodTicket.Wait()
+					_ = failTicket.Wait()
+				})
+				waitForDone(t, syncAStarted, "run A failing batch start")
+
+				locker = newParkRelockCondLocker(t, &rec.mu)
+				rec.mu.Lock()
+				rec.durableCond = sync.NewCond(locker)
+				rec.mu.Unlock()
+
+				go func() {
+					callerDone <- goodTicket.Wait()
+				}()
+				waitForDone(t, locker.unlocked, "run A ticket maintenance entered wait")
+
+				unblockA()
+				// failTicket depends on goodTicket.finished, so wait for run A's
+				// batch sync to finish and latch durableFailure before recovery.
+				testwait.For(t, 5*time.Second, func() bool {
+					rec.mu.Lock()
+					defer rec.mu.Unlock()
+					return rec.durableFailure != nil && rec.durablePending[rec.fileGeneration] == 0
+				}, "run A failure latch")
+			}
+
+			// Recover into successor run B and hold a live pending sync on B.
+			sessionB, err := rec.RecoverTornRunSession("proxy")
+			if err != nil {
+				t.Fatalf("RecoverTornRunSession: %v", err)
+			}
+			if err := rec.Record(Entry{SessionID: sessionB, Type: "test", Summary: "b1"}); err != nil {
+				t.Fatalf("b1 Record: %v", err)
+			}
+			rec.mu.Lock()
+			syncMu.Lock()
+			holdBFile = rec.file
+			syncMu.Unlock()
+			var waitedOnB int
+			rec.durableWaitHook = func() { waitedOnB++ }
+			rec.mu.Unlock()
+
+			pendingB, err := rec.AppendDurableWithReceiptScanPreAdvance(Entry{SessionID: sessionB, Type: "test", Summary: "b2"}, nil, nil)
+			if err != nil {
+				t.Fatalf("b2 AppendDurable: %v", err)
+			}
+			t.Cleanup(func() {
+				unblockB()
+				_ = pendingB.Wait()
+			})
+			waitForDone(t, syncBStarted, "run B sync start")
+
+			// Release run A's parked caller WHILE run B's sync is still held.
+			// Run A must return its inherited failure immediately without waiting on B.
+			locker.Release()
+			callerErr := waitForDone(t, callerDone, "abandoned run A caller prompt return")
+			if !errors.Is(callerErr, ErrDurabilityInherited) || !errors.Is(callerErr, faultA) {
+				t.Fatalf("abandoned run A err = %v, want ErrDurabilityInherited wrapping %v", callerErr, faultA)
+			}
+
+			rec.mu.Lock()
+			gotWaitedOnB := waitedOnB
+			rec.durableWaitHook = nil
+			rec.mu.Unlock()
+			if gotWaitedOnB != 0 {
+				t.Fatalf("abandoned run A waited %d time(s) on successor B's pending sync, want 0", gotWaitedOnB)
+			}
+
+			// Unblock run B and drain any remaining run A ticket before Close.
+			unblockB()
+			if err := pendingB.Wait(); err != nil {
+				t.Fatalf("pendingB.Wait: %v", err)
+			}
+			if failTicket != nil {
+				if err := failTicket.Wait(); !errors.Is(err, ErrDurability) {
+					t.Fatalf("failTicket.Wait = %v, want ErrDurability", err)
+				}
+			}
+			if err := rec.Close(); err != nil {
+				t.Fatalf("Close: %v", err)
+			}
+			entriesB, _ := readSessionFiles(t, dir, sessionB)
+			if err := VerifyChain(entriesB, pub); err != nil {
+				t.Fatalf("VerifyChain(B): %v", err)
+			}
+			if got := countCheckpoints(entriesB); got != 1 {
+				t.Fatalf("run B checkpoints = %d, want 1", got)
+			}
+		})
 	}
 }
 
