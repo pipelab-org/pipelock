@@ -4003,11 +4003,9 @@ func (p *Proxy) recordSessionActivityWithUserAgent(opts sessionActivityOptions) 
 		switch baselineResult.Action {
 		case config.ActionWarn:
 			// Observe and allow.
-		case config.ActionAsk:
-			return SessionResult{recorder: sess, Blocked: true, Detail: detail, Level: level, AutoRecoverAt: autoRecoverAt, RecoverHint: recoverHint}
-		case config.ActionBlock:
-			return SessionResult{recorder: sess, Blocked: true, Detail: detail, Level: level, AutoRecoverAt: autoRecoverAt, RecoverHint: recoverHint}
 		default:
+			// ActionBlock, legacy ActionAsk (retired interactive approval), and
+			// any unrecognized action deterministically fail closed.
 			return SessionResult{recorder: sess, Blocked: true, Detail: detail, Level: level, AutoRecoverAt: autoRecoverAt, RecoverHint: recoverHint}
 		}
 	}

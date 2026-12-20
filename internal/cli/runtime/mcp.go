@@ -838,7 +838,7 @@ bidirectional scanning:
   - Responses (server->client) are scanned for prompt injection before forwarding.
   - Requests (client->server) are scanned for DLP leaks and injection in tool arguments.
 
-Response action is controlled by response_scanning.action (warn/block/strip/ask).
+Response action is controlled by response_scanning.action (warn/block/strip; legacy ask is deprecated and fails closed as block).
 Request action is controlled by mcp_input_scanning.action (warn/block).
 
 Input scanning is auto-enabled unless explicitly configured in your config file.
