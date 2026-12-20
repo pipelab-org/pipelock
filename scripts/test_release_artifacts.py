@@ -540,7 +540,7 @@ class TestReleaseArtifacts(unittest.TestCase):
             gate_block,
         )
         self.assertIn(
-            "needs: [release-preflight, release-tests, release-verifier-install]",
+            "needs: [release-preflight, release-tests, release-verifier-install, release-freeze]",
             self.workflow[release_build:],
         )
 
@@ -1211,7 +1211,8 @@ class TestReleaseArtifacts(unittest.TestCase):
         command, and it cannot tell which step a command belongs to.
         """
         parsed = load_workflow(WORKFLOW)
-        steps = parsed["jobs"][job_name]["steps"]
+        # A job that calls a reusable workflow has no steps of its own.
+        steps = parsed["jobs"][job_name].get("steps", [])
         return [
             (step.get("name", ""), step["run"])
             for step in steps

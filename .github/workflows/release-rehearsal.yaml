@@ -1,0 +1,148 @@
+# Copyright 2026 Pipelock contributors
+# SPDX-License-Identifier: Apache-2.0
+#
+# Rehearses the release path without publishing anything: the shared frozen
+# build and its native smoke runs, then GoReleaser's own release packaging
+# (archives and checksums, with publishing, signing and images skipped), then
+# the same digest binding release-build applies. A rehearsal proves the
+# packaged executables are the frozen, smoke-tested bytes and records how long
+# that took, queue and runner startup included. It never creates a tag, draft,
+# image or release, and it holds no keyrings or write token.
+name: Release rehearsal
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - .github/workflows/release-rehearsal.yaml
+      - .github/workflows/frozen-build.yaml
+      - .github/workflows/release.yaml
+      - .goreleaser.yaml
+      - scripts/frozen_artifact.py
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-rehearsal-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  frozen:
+    uses: ./.github/workflows/frozen-build.yaml
+    with:
+      version: 0.0.0-rehearsal.${{ github.run_number }}
+      label: rehearsal
+
+  package:
+    needs: [frozen]
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
+        with:
+          go-version: '1.26.12'
+          check-latest: true
+          cache: false
+
+      - name: Verify Go version
+        run: test "$(go env GOVERSION)" = "go1.26.12"
+
+      # The same archive and digest as release.yaml's release-build.
+      - name: Install and verify GoReleaser
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GORELEASER_VERSION: v2.15.4
+          GORELEASER_LINUX_AMD64_SHA256: aae00c71a4a6d55e08cce9273a1516bdce33c1e07cffb7e502fa6fec4377dede
+        run: |
+          set -euo pipefail
+          tool_dir="$RUNNER_TEMP/goreleaser-${GORELEASER_VERSION}"
+          mkdir -p "$tool_dir"
+          gh release download "$GORELEASER_VERSION" \
+            --repo goreleaser/goreleaser \
+            --pattern goreleaser_Linux_x86_64.tar.gz \
+            --dir "$tool_dir"
+          printf '%s  %s\n' \
+            "$GORELEASER_LINUX_AMD64_SHA256" \
+            "$tool_dir/goreleaser_Linux_x86_64.tar.gz" | sha256sum --check
+          tar -xzf "$tool_dir/goreleaser_Linux_x86_64.tar.gz" -C "$tool_dir"
+          got="$($tool_dir/goreleaser --version | awk '/^GitVersion:/ { print $2 }')"
+          test "$got" = "${GORELEASER_VERSION#v}"
+          echo "$tool_dir" >> "$GITHUB_PATH"
+
+      # GoReleaser's release pipeline builds again and packages; nothing leaves
+      # the runner. IMAGE_NAMESPACE only satisfies templates of the skipped
+      # image steps.
+      - name: Package the release without publishing
+        env:
+          PIPELOCK_SNAPSHOT_VERSION: ${{ needs.frozen.outputs.version }}
+          IMAGE_NAMESPACE: ghcr.io/rehearsal-only
+          LICENSE_PUBLIC_KEY: ''
+          RULES_KEYRING_HEX: ''
+          RELEASE_KEYRING_HEX: ''
+        run: |
+          set -euo pipefail
+          GOVERSION="$(go env GOVERSION)"
+          export GOVERSION
+          goreleaser release --snapshot --clean --skip=publish,sign,docker,sbom,announce,validate
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.frozen.outputs.artifact_id }}
+          merge-multiple: true
+          digest-mismatch: error
+          path: ${{ runner.temp }}/frozen
+
+      - name: Bind the packaged archives to the frozen bytes
+        env:
+          FROZEN: ${{ runner.temp }}/frozen
+        run: python3 scripts/frozen_artifact.py bind dist "$FROZEN"
+
+  timing:
+    needs: [frozen, package]
+    if: ${{ always() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: read
+      contents: read
+    steps:
+      - name: Report the rehearsal clock from GitHub's job timestamps
+        env:
+          GH_TOKEN: ${{ github.token }}
+          FROZEN_RESULT: ${{ needs.frozen.result }}
+          PACKAGE_RESULT: ${{ needs.package.result }}
+        run: |
+          set -euo pipefail
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/attempts/$GITHUB_RUN_ATTEMPT/jobs?per_page=50" > jobs.json
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" > run.json
+          python3 - <<'PY' | tee -a "$GITHUB_STEP_SUMMARY"
+          import json
+          from datetime import datetime
+          t = lambda s: datetime.fromisoformat(s.replace("Z", "+00:00"))
+          run = json.load(open("run.json"))
+          jobs = {j["name"]: j for j in json.load(open("jobs.json"))["jobs"] if j.get("completed_at")}
+          start = t(run["run_started_at"])
+          freeze = next(j for n, j in jobs.items() if n.endswith("freeze"))
+          package = jobs["package"]
+          smoke = [j for n, j in jobs.items() if "artifact-smoke" in n]
+          print("## Release rehearsal clock")
+          print()
+          print("| Stage | Seconds from run start |")
+          print("| --- | --- |")
+          print(f"| frozen artifact ready | {(t(freeze['completed_at']) - start).total_seconds():.0f} |")
+          print(f"| last smoke run accepted | {max((t(j['completed_at']) - start).total_seconds() for j in smoke):.0f} |")
+          print(f"| packaged and bound | {(t(package['completed_at']) - start).total_seconds():.0f} |")
+          print()
+          frozen_to_bound = (t(package["completed_at"]) - t(freeze["completed_at"])).total_seconds()
+          print(f"Frozen artifact to bound release, queue and startup included: {frozen_to_bound:.0f} s")
+          PY
+          test "$FROZEN_RESULT" = success && test "$PACKAGE_RESULT" = success

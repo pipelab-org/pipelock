@@ -11,6 +11,7 @@ scripts/git-version.sh version, and never a release candidate.
 
   write  DIST OUT          check dist/ against the expected inventory, write the manifest
   verify DIR GOOS GOARCH   check one platform's files against the manifest, print their paths
+  bind   DIST FROZEN       require every release archive in DIST to carry the frozen bytes
   fetch  DEST              download the newest accepted pipelab-org/pipelock main nightly into a new directory
 
 The expected inventory lives here, not in GoReleaser's output, so a missing
@@ -23,6 +24,7 @@ import json
 import os
 import subprocess
 import sys
+import tarfile
 import tempfile
 import zipfile
 
@@ -128,6 +130,64 @@ def verify(directory, goos, goarch, **expect):
     if set(paths) != set(IDS):
         raise FrozenError(f"no complete {goos}/{goarch} build in the manifest")
     return manifest, paths
+
+
+ARCHIVE_PROJECT = {"pipelock": "pipelock", "pipelock-verifier": "pipelock-verifier"}
+
+
+def archive_name(build_id, version, goos, goarch):
+    """GoReleaser's archive name_template in .goreleaser.yaml: <project>_<version>_<os>_<arch>."""
+    extension = "zip" if goos == "windows" else "tar.gz"
+    return f"{ARCHIVE_PROJECT[build_id]}_{version}_{goos}_{goarch}.{extension}"
+
+
+def archive_member(path, member_name):
+    """The bytes of the one top-level member with this name; anything else refuses."""
+    if path.endswith(".zip"):
+        with zipfile.ZipFile(path) as bundle:
+            names = [n for n in bundle.namelist() if n.rstrip("/").split("/")[-1] == member_name]
+            if names != [member_name]:
+                raise FrozenError(f"{os.path.basename(path)}: expected one top-level {member_name}, found {names}")
+            return bundle.read(member_name)
+    with tarfile.open(path, "r:gz") as bundle:
+        members = [m for m in bundle.getmembers() if m.name.rstrip("/").split("/")[-1] == member_name]
+        if len(members) != 1 or members[0].name != member_name or not members[0].isfile():
+            raise FrozenError(f"{os.path.basename(path)}: expected one top-level {member_name} file")
+        return bundle.extractfile(members[0]).read()
+
+
+def bind(dist, frozen):
+    """Every release archive the packager made for a frozen target carries exactly the frozen,
+    smoke-tested executable, and checksums.txt names each archive's real digest. A missing,
+    extra or different archive refuses, so a release can only package the bytes that were tested."""
+    manifest = load_manifest(frozen)
+    for goos, goarch in TARGETS:
+        verify(frozen, goos, goarch)
+    sums = {}
+    with open(os.path.join(dist, "checksums.txt"), encoding="utf-8") as handle:
+        for line in handle:
+            digest, _, name = line.strip().partition("  ")
+            if name in sums:
+                raise FrozenError(f"checksums.txt lists {name} twice")
+            sums[name] = digest
+    expected = set()
+    for entry in manifest["files"]:
+        name = archive_name(entry["id"], manifest["version"], entry["goos"], entry["goarch"])
+        expected.add(name)
+        path = os.path.join(dist, name)
+        if not os.path.isfile(path):
+            raise FrozenError(f"{name}: missing from the release")
+        if sums.get(name) != sha256_file(path):
+            raise FrozenError(f"{name}: checksums.txt does not name its digest")
+        payload = hashlib.sha256(archive_member(path, binary_name(entry["id"], entry["goos"]))).hexdigest()
+        if payload != entry["sha256"]:
+            raise FrozenError(f"{name}: packaged {entry['id']} is {payload}, not the frozen {entry['sha256']}")
+    prefixes = tuple(f"{p}_{manifest['version']}_" for p in ARCHIVE_PROJECT.values())
+    extra = sorted(n for n in os.listdir(dist) if n.startswith(prefixes)
+                   and n.endswith((".tar.gz", ".zip")) and n not in expected)
+    if extra:
+        raise FrozenError(f"release archives for no frozen target: {extra}")
+    return manifest, sorted(expected)
 
 
 def gh_json(*args):
@@ -268,6 +328,9 @@ def main(argv=None):
     v.add_argument("goarch")
     for flag in ("--commit", "--version", "--run-id", "--run-attempt"):
         v.add_argument(flag)
+    b = sub.add_parser("bind")
+    b.add_argument("dist")
+    b.add_argument("frozen")
     f = sub.add_parser("fetch")
     f.add_argument("dest")
     args = parser.parse_args(argv)
@@ -276,6 +339,9 @@ def main(argv=None):
             manifest = write(args.dist, args.out, args.version, args.commit, args.tree, args.go,
                              args.run_id, args.run_attempt)
             print(f"{len(manifest['files'])} binaries frozen for {manifest['commit']} as {manifest['version']}")
+        elif args.command == "bind":
+            manifest, names = bind(args.dist, args.frozen)
+            print(f"{len(names)} release archives carry the frozen {manifest['version']} bytes")
         elif args.command == "verify":
             _, paths = verify(args.directory, args.goos, args.goarch, commit=args.commit, version=args.version,
                               run_id=args.run_id, run_attempt=args.run_attempt)

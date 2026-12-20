@@ -39,6 +39,7 @@ jobs:
       contents: read
     outputs:
       image_namespace: ${{ steps.release-identity.outputs.image_namespace }}
+      version: ${{ steps.release-identity.outputs.version }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -55,6 +56,8 @@ jobs:
           set -euo pipefail
           namespace="$(scripts/release-image-namespace.sh "$REPOSITORY")"
           echo "image_namespace=${namespace}" >> "$GITHUB_OUTPUT"
+          # GoReleaser's {{ .Version }} for this tag: the tag without its leading v.
+          echo "version=${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
       # The readiness gate's release-surface registry derives public figures
       # from the runtime stats test (go test), so the preflight needs the same
       # pinned toolchain as the other release jobs rather than whatever Go the
@@ -230,8 +233,23 @@ jobs:
       - name: Install and verify customer receipt verifiers
         run: scripts/release-verifier-install-gate.sh --tag "$GITHUB_REF_NAME"
 
+  # The tag's public targets, built once at the tag's own version and smoke-run
+  # natively on every platform, with no signing and no write token. These are
+  # the tested bytes; release-build's GoReleaser output must reproduce them
+  # exactly (scripts/frozen_artifact.py bind) before anything is promoted.
+  release-freeze:
+    needs: [release-preflight]
+    uses: ./.github/workflows/frozen-build.yaml
+    with:
+      version: ${{ needs.release-preflight.outputs.version }}
+      label: release
+    secrets:
+      LICENSE_PUBLIC_KEY: ${{ secrets.LICENSE_PUBLIC_KEY }}
+      RULES_KEYRING_HEX: ${{ secrets.RULES_KEYRING_HEX }}
+      RELEASE_KEYRING_HEX: ${{ secrets.RELEASE_KEYRING_HEX }}
+
   release-build:
-    needs: [release-preflight, release-tests, release-verifier-install]
+    needs: [release-preflight, release-tests, release-verifier-install, release-freeze]
     runs-on: ubuntu-latest
     env:
       IMAGE_NAMESPACE: ${{ needs.release-preflight.outputs.image_namespace }}
@@ -445,6 +463,21 @@ jobs:
           LICENSE_PUBLIC_KEY: ${{ secrets.LICENSE_PUBLIC_KEY }}
           RULES_KEYRING_HEX: ${{ secrets.RULES_KEYRING_HEX }}
           RELEASE_KEYRING_HEX: ${{ secrets.RELEASE_KEYRING_HEX }}
+
+      # The draft is still private. Every archive GoReleaser just packaged must
+      # carry exactly the frozen, smoke-tested executable; a difference stops the
+      # release here, before the self-update manifest, attestation or promotion.
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.release-freeze.outputs.artifact_id }}
+          merge-multiple: true
+          digest-mismatch: error
+          path: ${{ runner.temp }}/frozen
+
+      - name: Bind the packaged archives to the frozen bytes
+        env:
+          FROZEN: ${{ runner.temp }}/frozen
+        run: python3 scripts/frozen_artifact.py bind dist "$FROZEN"
 
       - name: Generate and upload self-update release manifest
         env:
