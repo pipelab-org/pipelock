@@ -28,6 +28,8 @@ BUILD_GATE_RESULTS = (
     "CROSS_TARGET_RESULT",
     "HELM_RESULT",
     "BUILD_BINARIES_RESULT",
+    "FREEZE_RESULT",
+    "ARTIFACT_SMOKE_RESULT",
     "AGENT_REVIEW_CONTRACT_RESULT",
     "BENCHMARK_SMOKE_RESULT",
 )
@@ -38,6 +40,8 @@ DOCS_SKIPPABLE_RESULTS = (
     "CROSS_TARGET_RESULT",
     "HELM_RESULT",
     "BUILD_BINARIES_RESULT",
+    "FREEZE_RESULT",
+    "ARTIFACT_SMOKE_RESULT",
     # Skippable only because the classifier ruled out benchmark inputs.
     "BENCHMARK_SMOKE_RESULT",
 )
@@ -241,6 +245,8 @@ exit "$DEFAULT_STATUS"
                 "test-cross-target",
                 "helm",
                 "build-binaries",
+                "freeze",
+                "artifact-smoke",
                 "agent-review-contract",
                 "benchmark-smoke",
             },

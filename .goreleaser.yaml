@@ -320,3 +320,9 @@ docker_manifests:
     image_templates:
       - "{{ .Env.IMAGE_NAMESPACE }}/pipelock-license-service:{{ .Version }}-staging-amd64"
       - "{{ .Env.IMAGE_NAMESPACE }}/pipelock-license-service:{{ .Version }}-staging-arm64"
+
+# Snapshot builds (ci.yaml's freeze) take the version from scripts/git-version.sh.
+# GoReleaser's own describe would pick the nearest tag of any series, such as
+# a verifier tag, and stamp a malformed product version.
+snapshot:
+  version_template: "{{ .Env.PIPELOCK_SNAPSHOT_VERSION }}"
