@@ -161,10 +161,10 @@ func (t *DurableTicket) complete() {
 	}
 	if err == nil {
 		if t.state == nil {
-			err = r.finishDurableWrite(t.pending.written)
+			err = r.finishDurableWrite(t)
 		} else {
 			r.groupMu.Lock()
-			err = r.withGroupSessionLocked(t.session, func() error { return r.finishDurableWrite(t.pending.written) })
+			err = r.withGroupSessionLocked(t.session, func() error { return r.finishDurableWrite(t) })
 			r.groupMu.Unlock()
 		}
 	}

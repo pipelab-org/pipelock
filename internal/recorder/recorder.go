@@ -691,19 +691,25 @@ func (r *Recorder) confirmDurableWrite(pending durableWrite) error {
 	return r.waitDurability(pending.reservation.batch, pending.generation, pending.written.Sequence)
 }
 
-func (r *Recorder) finishDurableWrite(written Entry) error {
+func (r *Recorder) finishDurableWrite(ticket *DurableTicket) error {
+	written := ticket.pending.written
 	r.mu.Lock()
 	r.notifyObserver(written)
-	// This ticket's own batch already passed File.Sync, and t.prev has already
-	// finished so observer order matches the chain. Only run post-record
-	// maintenance when this session still owns the stream and a checkpoint or
-	// rotation threshold is reached; a failure latched by a later sibling batch
-	// must not fail an already-confirmed below-threshold ticket or suppress its
-	// observer notification.
+	// This ticket's own batch already passed File.Sync, and ticket.prev has
+	// already finished so observer order matches the chain. Defer threshold
+	// maintenance while a later durable ticket is still outstanding on this
+	// stream: writing a checkpoint here would cover unnotified later entries
+	// and deliver the checkpoint to EntryObserver ahead of them. Once the
+	// latest durable ticket finishes notifying, it runs maintenance for the
+	// whole span.
 	var err error
-	if (written.SessionID == "" || r.sessionID == written.SessionID) &&
+	if r.lastDurableTicket == ticket &&
+		(written.SessionID == "" || r.sessionID == written.SessionID) &&
 		(r.sinceCheckpoint >= r.checkpointThreshold || r.fileEntryCount >= r.cfg.MaxEntriesPerFile) {
-		err = r.runPostRecordMaintenanceLocked(written.SessionID)
+		err = r.runPostRecordMaintenanceForTicketLocked(written.SessionID, ticket)
+	}
+	if r.lastDurableTicket == ticket {
+		r.lastDurableTicket = nil
 	}
 	r.mu.Unlock()
 	return err
@@ -1035,6 +1041,10 @@ func (r *Recorder) checkMaintenanceSessionLocked(sessionID string) (bool, error)
 // blocking behind unrelated pending writes; any already-latched failure or
 // post-wait failure on sessionID fails closed with ErrDurabilityInherited.
 func (r *Recorder) runPostRecordMaintenanceLocked(sessionID string) error {
+	return r.runPostRecordMaintenanceForTicketLocked(sessionID, nil)
+}
+
+func (r *Recorder) runPostRecordMaintenanceForTicketLocked(sessionID string, ticket *DurableTicket) error {
 	owned, err := r.checkMaintenanceSessionLocked(sessionID)
 	if !owned || err != nil {
 		return err
@@ -1050,6 +1060,11 @@ func (r *Recorder) runPostRecordMaintenanceLocked(sessionID string) error {
 	owned, err = r.checkMaintenanceSessionLocked(sessionID)
 	if !owned || err != nil {
 		return err
+	}
+	if ticket != nil && r.lastDurableTicket != ticket {
+		// A newer durable ticket was appended while r.mu was released; defer
+		// checkpoint and rotation until that ticket notifies the observer.
+		return nil
 	}
 	if r.sinceCheckpoint >= r.checkpointThreshold {
 		if err := r.checkpointLocked(); err != nil {

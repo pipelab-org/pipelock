@@ -1907,11 +1907,16 @@ func TestAbandonedRunMaintenanceRefusesPromptlyWhileSuccessorSyncPending(t *test
 				}
 			} else {
 				// First durable ticket succeeds (using a clean sync) while its
-				// post-confirm maintenance hits the checkpoint threshold and
-				// parks on a subsequent failing durable batch in run A.
+				// post-confirm maintenance hits the checkpoint threshold as the
+				// latest durable ticket and parks on an in-flight rotation while
+				// a subsequent failing durable batch in run A latches failure.
 				syncMu.Lock()
 				holdAFile = nil
 				syncMu.Unlock()
+
+				if err := rec.Record(Entry{SessionID: sessionA, Type: "test", Summary: "a1b"}); err != nil {
+					t.Fatal(err)
+				}
 
 				goodTicket, err := rec.AppendDurableWithReceiptScanPreAdvance(Entry{SessionID: sessionA, Type: "test", Summary: "a2"}, nil, nil)
 				if err != nil {
@@ -1921,18 +1926,34 @@ func TestAbandonedRunMaintenanceRefusesPromptlyWhileSuccessorSyncPending(t *test
 					unblockA()
 					_ = goodTicket.Wait()
 				})
-				// Wait for goodTicket's sync to complete before arming the failing
-				// batch on run A, while holding goodTicket before Wait().
+				// Wait for goodTicket's sync to complete before arming the wait
+				// condition on run A, while holding goodTicket before Wait().
 				testwait.For(t, 5*time.Second, func() bool {
 					rec.mu.Lock()
 					defer rec.mu.Unlock()
 					return rec.durablePending[rec.fileGeneration] == 0
 				}, "goodTicket sync completion")
 
+				endRotationOnCleanup(t, rec)
+				locker = newParkRelockCondLocker(t, &rec.mu)
 				rec.mu.Lock()
+				rec.rotating = true
+				rec.durableCond = sync.NewCond(locker)
+				rec.mu.Unlock()
+
+				go func() {
+					callerDone <- goodTicket.Wait()
+				}()
+				waitForDone(t, locker.unlocked, "run A ticket maintenance entered wait")
+
+				// Clear the rotation gate and arm a failing durable batch on run A
+				// while goodTicket stays parked on locker.
+				rec.mu.Lock()
+				rec.rotating = false
 				syncMu.Lock()
 				holdAFile = rec.file
 				syncMu.Unlock()
+				rec.durableCond.Broadcast()
 				rec.mu.Unlock()
 
 				failTicket, err = rec.AppendDurableWithReceiptScanPreAdvance(Entry{SessionID: sessionA, Type: "test", Summary: "a3"}, nil, nil)
@@ -1945,16 +1966,6 @@ func TestAbandonedRunMaintenanceRefusesPromptlyWhileSuccessorSyncPending(t *test
 					_ = failTicket.Wait()
 				})
 				waitForDone(t, syncAStarted, "run A failing batch start")
-
-				locker = newParkRelockCondLocker(t, &rec.mu)
-				rec.mu.Lock()
-				rec.durableCond = sync.NewCond(locker)
-				rec.mu.Unlock()
-
-				go func() {
-					callerDone <- goodTicket.Wait()
-				}()
-				waitForDone(t, locker.unlocked, "run A ticket maintenance entered wait")
 
 				unblockA()
 				// failTicket depends on goodTicket.finished, so wait for run A's
@@ -2161,19 +2172,18 @@ func TestPostRecordMaintenanceFastFailsWhenDurabilityAlreadyFailed(t *testing.T)
 	}
 }
 
-// A durable ticket whose own batch already passed File.Sync must still notify
-// the EntryObserver even when a later sibling batch fails before the earlier
-// ticket runs finishDurableWrite. When below maintenance thresholds, that
-// already-confirmed ticket must also return nil; when at a threshold, it must
-// still refuse maintenance without writing a checkpoint over the failed batch.
+// A durable ticket whose own batch already passed File.Sync must notify the
+// EntryObserver and return nil even when a later sibling batch fails before
+// the earlier ticket runs finishDurableWrite. Because ticket2 is outstanding
+// behind ticket1, ticket1 defers threshold maintenance to ticket2 (which fails
+// confirmation), so no checkpoint is ever written over the failed stream.
 func TestConfirmedDurableTicketSurvivesLaterBatchFailure(t *testing.T) {
 	for _, tc := range []struct {
 		name               string
 		checkpointInterval int
-		wantFirstErr       bool
 	}{
-		{name: "below_threshold", checkpointInterval: 10, wantFirstErr: false},
-		{name: "at_threshold", checkpointInterval: 1, wantFirstErr: true},
+		{name: "below_threshold", checkpointInterval: 10},
+		{name: "at_threshold", checkpointInterval: 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			dir := t.TempDir()
@@ -2233,13 +2243,8 @@ func TestConfirmedDurableTicketSurvivesLaterBatchFailure(t *testing.T) {
 				return rec.durableFailure != nil && rec.durablePending[rec.fileGeneration] == 0
 			}, "ticket2 batch failure latch")
 
-			err1 := ticket1.Wait()
-			if tc.wantFirstErr {
-				if !errors.Is(err1, ErrDurabilityInherited) || !errors.Is(err1, batch2Err) {
-					t.Fatalf("at-threshold ticket1.Wait() = %v, want ErrDurabilityInherited wrapping %v", err1, batch2Err)
-				}
-			} else if err1 != nil {
-				t.Fatalf("below-threshold ticket1.Wait() = %v, want nil", err1)
+			if err1 := ticket1.Wait(); err1 != nil {
+				t.Fatalf("%s ticket1.Wait() = %v, want nil", tc.name, err1)
 			}
 
 			if err2 := ticket2.Wait(); !errors.Is(err2, ErrDurability) || !errors.Is(err2, batch2Err) {
@@ -2262,6 +2267,58 @@ func TestConfirmedDurableTicketSurvivesLaterBatchFailure(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// When several durable tickets are appended before Wait() runs and cross the
+// checkpoint threshold, checkpoint maintenance must wait until the latest
+// durable ticket has notified EntryObserver so observer deliveries remain in
+// strict monotonic sequence order without a sequence gap.
+func TestDurableCheckpointWaitsForLaterTicketObserverNotification(t *testing.T) {
+	dir := t.TempDir()
+	rec := newDurableTestRecorder(t, Config{
+		Dir:                dir,
+		CheckpointInterval: 2,
+	})
+	observer := newDurableTestObserver()
+	rec.SetObserver(observer)
+
+	tickets := make([]*DurableTicket, 0, 3)
+	for i := range 3 {
+		ticket, err := rec.AppendDurableWithReceiptScanPreAdvance(Entry{
+			SessionID: "durable-session",
+			Type:      "request",
+			Summary:   "entry-" + strconv.Itoa(i),
+		}, nil, nil)
+		if err != nil {
+			t.Fatalf("append ticket %d: %v", i, err)
+		}
+		tickets = append(tickets, ticket)
+	}
+
+	for i, ticket := range tickets {
+		if err := ticket.Wait(); err != nil {
+			t.Fatalf("ticket[%d].Wait: %v", i, err)
+		}
+	}
+
+	observer.mu.Lock()
+	observed := append([]Entry(nil), observer.entries...)
+	observer.mu.Unlock()
+
+	if len(observed) != 4 {
+		t.Fatalf("observer saw %d entries (%+v), want 4 (3 requests + 1 trailing checkpoint)", len(observed), observed)
+	}
+	for i, entry := range observed {
+		if entry.Sequence != uint64(i) {
+			t.Fatalf("observer entry[%d] seq = %d (type=%s), want monotonic seq %d", i, entry.Sequence, entry.Type, i)
+		}
+	}
+	if observed[3].Type != checkpointType {
+		t.Fatalf("observer entry[3].Type = %q, want %q", observed[3].Type, checkpointType)
+	}
+	if err := rec.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
 	}
 }
 
