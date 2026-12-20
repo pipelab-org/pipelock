@@ -1266,13 +1266,13 @@ case "$*" in
   "release view v9.9.9 --json databaseId --jq .databaseId") cat "$STATE/id";;
   *"--jq .tag_name") echo "$TAG_OF_ID";;
   *"--jq .draft") echo true;;
-  *"--jq [.tag_name"*) tag=v9.9.9; [ -f "$STATE/published" ] && tag="$TAG_AFTER"; echo "[\"$tag\",[[\"a.zip\",1,1,\"sha256:00\"]]]";;
+  *"--jq [.tag_name"*) tag=v9.9.9; draft=true; [ -f "$STATE/published" ] && tag="$TAG_AFTER" && draft="$DRAFT_AFTER"; echo "[\"$tag\",$draft,[[\"a.zip\",1,1,\"sha256:00\"]]]";;
   *"-F draft=false"*) touch "$STATE/published";;
   *"-X PATCH"*) :;;
   *) exit 3;;
 esac
 """
-        def run_fragment(release_id, tag_of_id="v9.9.9", tag_after="v9.9.9"):
+        def run_fragment(release_id, tag_of_id="v9.9.9", tag_after="v9.9.9", draft_after="false"):
             work = Path(tempfile.mkdtemp())
             self.addCleanup(lambda: subprocess.run(["rm", "-rf", str(work)], check=False))
             (work / "bin").mkdir()
@@ -1285,7 +1285,7 @@ esac
             (work / "state" / "id").write_text(release_id + "\n")
             (work / "step.sh").write_text("set -euo pipefail\nsleep() { :; }\nverify_dir=$PWD/vd; mkdir -p vd\n" + fragment)
             env = dict(os.environ, PATH=f"{work / 'bin'}:{os.environ['PATH']}", LOG=str(work / "log"),
-                       STATE=str(work / "state"), TAG_OF_ID=tag_of_id, TAG_AFTER=tag_after, GITHUB_REF_NAME="v9.9.9",
+                       STATE=str(work / "state"), TAG_OF_ID=tag_of_id, TAG_AFTER=tag_after, DRAFT_AFTER=draft_after, GITHUB_REF_NAME="v9.9.9",
                        GITHUB_REPOSITORY="o/r", FROZEN="/frozen")
             result = subprocess.run(["bash", "step.sh"], cwd=work, env=env, capture_output=True, text=True)
             log = (work / "log").read_text() if (work / "log").exists() else ""
@@ -1309,6 +1309,10 @@ esac
         code, log = run_fragment("101", tag_after="v9.9.8")
         self.assertNotEqual(code, 0)
         self.assertIn("gh api -X PATCH repos/o/r/releases/101 -F draft=true", log)
+        # Review R21-F1: tag and assets unchanged but the release is a draft
+        # again after the publish edit; the step must not report success.
+        code, log = run_fragment("101", draft_after="true")
+        self.assertNotEqual(code, 0)
 
     def test_promotion_is_separate_protected_and_signature_gated(self) -> None:  # noqa: PLR0915
         parsed = load_workflow(WORKFLOW)
@@ -1552,7 +1556,7 @@ esac
         self.assertLess(snapshot_at, bind_at)
         # The re-read runs inside `if`, so a failed read cannot exit before the
         # step tries to return the release to draft.
-        published_at = index_of('if published="$(assets)"; then')
+        published_at = index_of('if state_after="$(release_state)" && published="$(jq -c \'del(.[1])\' <<< "$state_after")"; then')
         unreadable_at = index_of('if [ -z "$published" ]; then')
         compare_at = index_of('if [ "$published" != "$bound" ]; then')
         # An unreadable listing is unknown, and a changed one is a swap: both
@@ -1590,7 +1594,10 @@ esac
         self.assertEqual(promotion_lines[compare_at + 5], "exit 1")
         self.assertNotIn("was_draft", "\n".join(promotion_lines[unreadable_at:compare_at + 6]))
         self.assertNotIn('published="$(assets)"', promotion_lines)
-        self.assertIn("[.tag_name, ([.assets[] | [.name, .id, .size, .digest]] | sort)]", promotion_steps[0])
+        self.assertIn("[.tag_name, .draft, ([.assets[] | [.name, .id, .size, .digest]] | sort)]", promotion_steps[0])
+        public_at = index_of('if [ "$(jq -r \'.[1]\' <<< "$state_after")" != false ]; then')
+        self.assertLess(compare_at, public_at)
+        self.assertEqual(promotion_lines[public_at + 2], "exit 1")
 
         # The same fail-closed treatment for the PRE-promotion gate. Only the
         # publish step was checked this way, so `--verify ... || true` in the

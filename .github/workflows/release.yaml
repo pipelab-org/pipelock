@@ -1685,8 +1685,14 @@ jobs:
             echo "::error::release ${release_id} is not ${GITHUB_REF_NAME}'s release"
             exit 1
           }
+          # One read gives the tag, the draft state and the assets together.
+          # The snapshots compare tag and assets; the draft state after
+          # publication must say the release is public.
+          release_state() {
+            gh api "$release_api" --jq '[.tag_name, .draft, ([.assets[] | [.name, .id, .size, .digest]] | sort)]'
+          }
           assets() {
-            gh api "$release_api" --jq '[.tag_name, ([.assets[] | [.name, .id, .size, .digest]] | sort)]'
+            release_state | jq -c 'del(.[1])'
           }
           # A rerun (for example to finish the floating tag update) can find the
           # release already public; a failed publish edit then leaves it public
@@ -1727,7 +1733,7 @@ jobs:
           fi
           published=""
           for attempt in 1 2 3; do
-            if published="$(assets)"; then
+            if state_after="$(release_state)" && published="$(jq -c 'del(.[1])' <<< "$state_after")"; then
               break
             fi
             published=""
@@ -1744,6 +1750,12 @@ jobs:
             echo "::error::release tag or assets changed between the frozen-bytes binding and publication; ${GITHUB_REF_NAME}: ${state}"
             echo "bound listing: $bound"
             echo "published listing: $published"
+            exit 1
+          fi
+          # A concurrent edit can return the release to draft with tag and
+          # assets unchanged; publication succeeded only if the release is public.
+          if [ "$(jq -r '.[1]' <<< "$state_after")" != false ]; then
+            echo "::error::${GITHUB_REF_NAME} is not public after the publish edit (draft again); nothing after this step runs"
             exit 1
           fi
 
