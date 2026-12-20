@@ -2161,6 +2161,110 @@ func TestPostRecordMaintenanceFastFailsWhenDurabilityAlreadyFailed(t *testing.T)
 	}
 }
 
+// A durable ticket whose own batch already passed File.Sync must still notify
+// the EntryObserver even when a later sibling batch fails before the earlier
+// ticket runs finishDurableWrite. When below maintenance thresholds, that
+// already-confirmed ticket must also return nil; when at a threshold, it must
+// still refuse maintenance without writing a checkpoint over the failed batch.
+func TestConfirmedDurableTicketSurvivesLaterBatchFailure(t *testing.T) {
+	for _, tc := range []struct {
+		name               string
+		checkpointInterval int
+		wantFirstErr       bool
+	}{
+		{name: "below_threshold", checkpointInterval: 10, wantFirstErr: false},
+		{name: "at_threshold", checkpointInterval: 1, wantFirstErr: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			rec := newDurableTestRecorder(t, Config{
+				Dir:                dir,
+				CheckpointInterval: tc.checkpointInterval,
+			})
+			observer := newDurableTestObserver()
+			rec.SetObserver(observer)
+
+			var (
+				syncMu    sync.Mutex
+				failNext  bool
+				batch2Err = errors.New("later sibling batch sync failure")
+			)
+			rec.SetSyncForTest(func(f *os.File) error {
+				syncMu.Lock()
+				fail := failNext
+				syncMu.Unlock()
+				if fail {
+					return batch2Err
+				}
+				return f.Sync()
+			})
+
+			ticket1, err := rec.AppendDurableWithReceiptScanPreAdvance(Entry{
+				SessionID: "durable-session",
+				Type:      "request",
+				Summary:   "confirmed-first",
+			}, nil, nil)
+			if err != nil {
+				t.Fatalf("append ticket1: %v", err)
+			}
+			// Wait for ticket1's own batch sync to succeed before arming the
+			// failing second batch, while leaving ticket1.Wait() uncalled.
+			testwait.For(t, 5*time.Second, func() bool {
+				rec.mu.Lock()
+				defer rec.mu.Unlock()
+				return rec.durablePending[rec.fileGeneration] == 0
+			}, "ticket1 batch sync completion")
+
+			syncMu.Lock()
+			failNext = true
+			syncMu.Unlock()
+
+			ticket2, err := rec.AppendDurableWithReceiptScanPreAdvance(Entry{
+				SessionID: "durable-session",
+				Type:      "request",
+				Summary:   "failing-second",
+			}, nil, nil)
+			if err != nil {
+				t.Fatalf("append ticket2: %v", err)
+			}
+			testwait.For(t, 5*time.Second, func() bool {
+				rec.mu.Lock()
+				defer rec.mu.Unlock()
+				return rec.durableFailure != nil && rec.durablePending[rec.fileGeneration] == 0
+			}, "ticket2 batch failure latch")
+
+			err1 := ticket1.Wait()
+			if tc.wantFirstErr {
+				if !errors.Is(err1, ErrDurabilityInherited) || !errors.Is(err1, batch2Err) {
+					t.Fatalf("at-threshold ticket1.Wait() = %v, want ErrDurabilityInherited wrapping %v", err1, batch2Err)
+				}
+			} else if err1 != nil {
+				t.Fatalf("below-threshold ticket1.Wait() = %v, want nil", err1)
+			}
+
+			if err2 := ticket2.Wait(); !errors.Is(err2, ErrDurability) || !errors.Is(err2, batch2Err) {
+				t.Fatalf("ticket2.Wait() = %v, want ErrDurability wrapping %v", err2, batch2Err)
+			}
+
+			observer.mu.Lock()
+			observed := append([]Entry(nil), observer.entries...)
+			observer.mu.Unlock()
+			if len(observed) != 1 || observed[0].Summary != "confirmed-first" {
+				t.Fatalf("observer entries = %+v, want single confirmed-first entry", observed)
+			}
+
+			if closeErr := rec.Close(); !errors.Is(closeErr, ErrDurabilityInherited) {
+				t.Fatalf("Close = %v, want ErrDurabilityInherited", closeErr)
+			}
+			for _, e := range readEntriesForSession(t, dir) {
+				if e.Type == checkpointType {
+					t.Fatalf("wrote checkpoint over failed stream: %+v", e)
+				}
+			}
+		})
+	}
+}
+
 // endRotationOnCleanup clears a simulated rotation before the recorder's own
 // cleanup closes it, so a failing test cannot leave Close waiting at the gate.
 func endRotationOnCleanup(t *testing.T, rec *Recorder) {

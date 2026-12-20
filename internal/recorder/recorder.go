@@ -693,16 +693,20 @@ func (r *Recorder) confirmDurableWrite(pending durableWrite) error {
 
 func (r *Recorder) finishDurableWrite(written Entry) error {
 	r.mu.Lock()
-	err := r.runPostRecordMaintenanceLocked(written.SessionID)
-	r.mu.Unlock()
-	if err != nil {
-		return err
-	}
-
-	r.mu.Lock()
 	r.notifyObserver(written)
+	// This ticket's own batch already passed File.Sync, and t.prev has already
+	// finished so observer order matches the chain. Only run post-record
+	// maintenance when this session still owns the stream and a checkpoint or
+	// rotation threshold is reached; a failure latched by a later sibling batch
+	// must not fail an already-confirmed below-threshold ticket or suppress its
+	// observer notification.
+	var err error
+	if (written.SessionID == "" || r.sessionID == written.SessionID) &&
+		(r.sinceCheckpoint >= r.checkpointThreshold || r.fileEntryCount >= r.cfg.MaxEntriesPerFile) {
+		err = r.runPostRecordMaintenanceLocked(written.SessionID)
+	}
 	r.mu.Unlock()
-	return nil
+	return err
 }
 
 // RecordDecision writes a signed decision record through the standard entry
