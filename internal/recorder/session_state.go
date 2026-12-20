@@ -17,27 +17,28 @@ import (
 // SessionState is the mutable chain/file/checkpoint state of one acquired
 // receipt shard. The directory ceremony and signer remain on Recorder.
 type SessionState struct {
-	writeMu             sync.Mutex
-	sessionID           string
-	seq                 uint64
-	prevHash            string
-	writer              *bufio.Writer
-	file                *os.File
-	runPresence         *os.File
-	evidenceDir         os.FileInfo
-	fileEntryCount      int
-	fileSeqStart        uint64
-	fileGeneration      uint64
-	checkpointThreshold uint64
-	sinceCheckpoint     uint64
-	firstSeqInSpan      uint64
-	durableBatch        *durableBatch
-	durableSyncing      bool
-	durablePending      map[uint64]int
-	lastFileName        string
-	lastFileSize        int64
-	durableFailure      error
-	lastDurableTicket   *DurableTicket
+	writeMu               sync.Mutex
+	sessionID             string
+	seq                   uint64
+	prevHash              string
+	writer                *bufio.Writer
+	file                  *os.File
+	runPresence           *os.File
+	evidenceDir           os.FileInfo
+	fileEntryCount        int
+	fileSeqStart          uint64
+	fileGeneration        uint64
+	checkpointThreshold   uint64
+	sinceCheckpoint       uint64
+	firstSeqInSpan        uint64
+	durableBatch          *durableBatch
+	durableSyncing        bool
+	durablePending        map[uint64]int
+	lastFileName          string
+	lastFileSize          int64
+	durableFailure        error
+	lastDurableTicket     *DurableTicket
+	firstUnnotifiedTicket *DurableTicket
 }
 
 // GroupGateEntryType marks the first entry of each grouped run session.
@@ -96,6 +97,7 @@ func (r *Recorder) saveSessionStateLocked(state *SessionState) {
 	state.lastFileSize = r.lastFileSize
 	state.durableFailure = r.durableFailure
 	state.lastDurableTicket = r.lastDurableTicket
+	state.firstUnnotifiedTicket = r.firstUnnotifiedTicket
 }
 
 func (r *Recorder) loadSessionStateLocked(state *SessionState) {
@@ -120,6 +122,7 @@ func (r *Recorder) loadSessionStateLocked(state *SessionState) {
 	r.lastFileSize = state.lastFileSize
 	r.durableFailure = state.durableFailure
 	r.lastDurableTicket = state.lastDurableTicket
+	r.firstUnnotifiedTicket = state.firstUnnotifiedTicket
 }
 
 func (r *Recorder) clearSessionStateLocked() {
@@ -144,6 +147,7 @@ func (r *Recorder) clearSessionStateLocked() {
 	r.lastFileSize = 0
 	r.durableFailure = nil
 	r.lastDurableTicket = nil
+	r.firstUnnotifiedTicket = nil
 }
 
 func validGroupRunSession(session string) bool {
@@ -302,7 +306,7 @@ func (r *Recorder) RecordGroupGateWithScan(e Entry, bound *ReceiptScan) error {
 	return r.withGroupSessionLocked(e.SessionID, func() error {
 		r.mu.Lock()
 		defer r.mu.Unlock()
-		if r.closed || !r.cfg.SignCheckpoints || r.seq != 0 || r.fileEntryCount != 0 {
+		if r.groupClosing || r.closed || !r.cfg.SignCheckpoints || r.seq != 0 || r.fileEntryCount != 0 {
 			return errors.New("recorder: group gate requires a fresh signed shard")
 		}
 		written, err := r.prepareAndWriteEntryWithScanLocked(e, false, &scan)
@@ -314,12 +318,14 @@ func (r *Recorder) RecordGroupGateWithScan(e Entry, bound *ReceiptScan) error {
 		r.sinceCheckpoint++
 		r.fileEntryCount++
 		if err := r.fileSync(r.file); err != nil {
+			r.setDurableFailureLocked(r.activeGroupState, err)
 			return fmt.Errorf("sync group gate: %w", err)
 		}
 		if err := r.checkpointLocked(); err != nil {
 			return fmt.Errorf("checkpoint group gate: %w", err)
 		}
 		if err := r.fileSync(r.file); err != nil {
+			r.setDurableFailureLocked(r.activeGroupState, err)
 			return fmt.Errorf("sync group gate checkpoint: %w", err)
 		}
 		return nil
@@ -378,11 +384,15 @@ func (r *Recorder) finalizeGroupShardLocked() error {
 	}
 	if r.file != nil {
 		if err := r.fileSync(r.file); err != nil {
+			r.setDurableFailureLocked(r.activeGroupState, err)
 			return errors.Join(fmt.Errorf("pre-checkpoint sync: %w", err), r.closeFile())
 		}
 	}
 	if r.sinceCheckpoint > 0 {
 		r.waitDurableForCurrentFileLocked()
+		if r.durableFailure != nil {
+			return errors.Join(fmt.Errorf("%w: %w", ErrDurabilityInherited, r.durableFailure), r.closeFile())
+		}
 		if r.sinceCheckpoint > 0 {
 			if err := r.checkpointLocked(); err != nil {
 				return errors.Join(fmt.Errorf("checkpoint: %w", err), r.closeFile())
@@ -391,6 +401,7 @@ func (r *Recorder) finalizeGroupShardLocked() error {
 	}
 	if r.file != nil {
 		if err := r.fileSync(r.file); err != nil {
+			r.setDurableFailureLocked(r.activeGroupState, err)
 			return errors.Join(fmt.Errorf("sync: %w", err), r.closeFile())
 		}
 	}
@@ -407,10 +418,16 @@ func (r *Recorder) closeGroup() (retErr error) {
 	for _, session := range r.groupOrder {
 		state := r.groupSessions[session]
 		r.loadSessionStateLocked(state)
-		if !r.groupFinalizing && r.sinceCheckpoint > 0 {
-			r.waitDurableForCurrentFileLocked()
-			if r.sinceCheckpoint > 0 {
-				retErr = errors.Join(retErr, r.checkpointLocked())
+		if !r.groupFinalizing {
+			if r.durableFailure != nil {
+				retErr = errors.Join(retErr, fmt.Errorf("group shard %q durability failed: %w: %w", session, ErrDurabilityInherited, r.durableFailure))
+			} else if r.sinceCheckpoint > 0 {
+				r.waitDurableForCurrentFileLocked()
+				if r.durableFailure != nil {
+					retErr = errors.Join(retErr, fmt.Errorf("group shard %q durability failed: %w: %w", session, ErrDurabilityInherited, r.durableFailure))
+				} else if r.sinceCheckpoint > 0 {
+					retErr = errors.Join(retErr, r.checkpointLocked())
+				}
 			}
 		}
 		retErr = errors.Join(retErr, r.closeFile())
@@ -422,6 +439,10 @@ func (r *Recorder) closeGroup() (retErr error) {
 	}
 	retErr = errors.Join(retErr, r.drainGroupVerifier())
 	r.clearSessionStateLocked()
+	r.shutdownDone = true
+	if r.durableCond != nil {
+		r.durableCond.Broadcast()
+	}
 	retErr = errors.Join(retErr, r.releaseGroupOwner())
 	retErr = errors.Join(retErr, r.releaseEvidenceWriterCeremonyLock())
 	return retErr

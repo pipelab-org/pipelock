@@ -37,12 +37,20 @@ func TestCheckpointMaintenanceRechecksAfterDurableWait(t *testing.T) {
 	locker := &signalUnlockLocker{mu: &rec.mu, unlocked: make(chan struct{})}
 	rec.durableCond = sync.NewCond(locker)
 	rec.mu.Unlock()
+	// Registered after defer rec.Close() so LIFO clears the synthetic pending
+	// count and wakes any waiter before Close runs on an early fatal.
+	defer func() {
+		rec.mu.Lock()
+		delete(rec.durablePending, generation)
+		rec.durableCond.Broadcast()
+		rec.mu.Unlock()
+	}()
 
 	done := make(chan error, 1)
 	go func() {
 		rec.mu.Lock()
 		defer rec.mu.Unlock()
-		done <- rec.runPostRecordMaintenanceLocked()
+		done <- rec.runPostRecordMaintenanceLocked("checkpoint-wait")
 	}()
 	// The Cond's unlock proves maintenance already observed the threshold
 	// and is waiting; another writer can now satisfy it first.
@@ -97,6 +105,16 @@ func TestCloseRechecksCheckpointAfterDurableWait(t *testing.T) {
 	rec.mu.Unlock()
 
 	done := make(chan error, 1)
+	doneClosed := false
+	defer func() {
+		rec.mu.Lock()
+		delete(rec.durablePending, generation)
+		rec.durableCond.Broadcast()
+		rec.mu.Unlock()
+		if !doneClosed {
+			_ = waitForDone(t, done, "close cleanup completion")
+		}
+	}()
 	go func() { done <- rec.Close() }()
 	waitForDone(t, locker.unlocked, "close durable wait")
 	rec.mu.Lock()
@@ -108,8 +126,10 @@ func TestCloseRechecksCheckpointAfterDurableWait(t *testing.T) {
 	rec.durableCond.Broadcast()
 	rec.mu.Unlock()
 	if err := waitForDone(t, done, "close completion"); err != nil {
+		doneClosed = true
 		t.Fatalf("Close: %v", err)
 	}
+	doneClosed = true
 	entries, err := ReadEntries(filepath.Join(dir, "evidence-close-wait-0.jsonl"))
 	if err != nil {
 		t.Fatalf("ReadEntries: %v", err)

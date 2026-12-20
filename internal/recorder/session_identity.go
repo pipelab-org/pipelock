@@ -175,6 +175,16 @@ func (r *Recorder) RecoverTornRunSession(base string) (string, error) {
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	// Serialize recovery behind any in-flight sequence-owning rotation (size
+	// rotation or directory replacement) and drain pending current-file syncs
+	// so a waiting writer cannot resume onto the successor run.
+	for r.rotating || (r.file != nil && r.durablePending[r.fileGeneration] > 0) {
+		if r.rotating {
+			r.awaitRotationLocked()
+			continue
+		}
+		r.waitDurableForCurrentFileLocked()
+	}
 	if r.closed {
 		return "", errors.New("recorder is closed")
 	}
@@ -206,8 +216,8 @@ func (r *Recorder) RecoverTornRunSession(base string) (string, error) {
 		return "", errors.New("recorder: recovery requires a torn or failed current run")
 	}
 	predecessor := r.sessionID
+	predecessorFailure := r.durableFailure
 	if r.file != nil {
-		r.waitDurableForCurrentFileLocked()
 		if r.writer != nil && r.writer.Buffered() != 0 {
 			return "", errors.New("recorder: refusing recovery with pending buffered evidence")
 		}
@@ -234,10 +244,19 @@ func (r *Recorder) RecoverTornRunSession(base string) (string, error) {
 		_ = presence.Close()
 		return "", err
 	}
+	if predecessorFailure != nil && predecessor != "" {
+		if r.abandonedFailures == nil {
+			r.abandonedFailures = make(map[string]error)
+		}
+		r.abandonedFailures[predecessor] = predecessorFailure
+	}
 	r.runPresence = presence
 	r.fileEntryCount = 0
 	r.fileSeqStart = 0
 	r.recoveryPredecessor = predecessor
+	if r.durableCond != nil {
+		r.durableCond.Broadcast()
+	}
 	return next, nil
 }
 
