@@ -137,6 +137,10 @@ func TestAutoAnchorStreamingMemoryBound(t *testing.T) {
 	}
 	productionWalk := rig.monitor.walkFn
 	measure := func(walk func(string, string, recorder.SessionHistoryPrefix, func(receipt.Receipt) error) error, prefix uint64) uint64 {
+		// The first GC moves pooled buffers into the sync.Pool victim cache.
+		// Drop them before the baseline so their later release cannot offset
+		// the live bytes retained by the walk.
+		runtime.GC()
 		runtime.GC()
 		var base runtime.MemStats
 		runtime.ReadMemStats(&base)
