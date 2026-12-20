@@ -307,6 +307,68 @@ class Bind(unittest.TestCase):
             fa.bind(str(self.release), str(self.frozen))
 
 
+class BindImage(unittest.TestCase):
+    """A release image's /pipelock must be the frozen linux binary for its architecture."""
+
+    def setUp(self):
+        import tarfile
+        self.tarfile = tarfile
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp)
+        self.frozen = make_dist(self.tmp)
+        write(self.frozen)
+        manifest = json.loads((self.frozen / "manifest.json").read_text())
+        entry = next(f for f in manifest["files"] if (f["id"], f["goos"], f["goarch"]) == ("pipelock", "linux", "arm64"))
+        self.good = (self.frozen / entry["path"]).read_bytes()
+
+    def image(self, members):
+        buffer = io.BytesIO()
+        with self.tarfile.open(fileobj=buffer, mode="w") as tar:
+            for name, data, kind in members:
+                info = self.tarfile.TarInfo(name)
+                if kind == "file":
+                    info.size = len(data)
+                    tar.addfile(info, io.BytesIO(data))
+                else:
+                    info.type = self.tarfile.SYMTYPE
+                    info.linkname = "other"
+                    tar.addfile(info)
+        buffer.seek(0)
+        return buffer
+
+    def test_frozen_binary_in_the_image_binds(self):
+        stream = self.image([("etc/ssl/certs/ca-certificates.crt", b"certs", "file"), ("pipelock", self.good, "file")])
+        self.assertEqual(fa.bind_image(stream, str(self.frozen), "arm64"), hashlib.sha256(self.good).hexdigest())
+
+    def test_other_bytes_or_architecture_refuse(self):
+        with self.assertRaisesRegex(fa.FrozenError, "not the frozen linux/arm64"):
+            fa.bind_image(self.image([("pipelock", b"rebuilt", "file")]), str(self.frozen), "arm64")
+        with self.assertRaisesRegex(fa.FrozenError, "not the frozen linux/amd64"):
+            fa.bind_image(self.image([("pipelock", self.good, "file")]), str(self.frozen), "amd64")
+
+    def test_missing_duplicate_or_non_file_refuses(self):
+        with self.assertRaisesRegex(fa.FrozenError, "found 0"):
+            fa.bind_image(self.image([("bin/other", self.good, "file")]), str(self.frozen), "arm64")
+        with self.assertRaisesRegex(fa.FrozenError, "found 2"):
+            fa.bind_image(self.image([("pipelock", self.good, "file"), ("./pipelock", self.good, "file")]), str(self.frozen), "arm64")
+        with self.assertRaisesRegex(fa.FrozenError, "not a regular file"):
+            fa.bind_image(self.image([("pipelock", b"", "link")]), str(self.frozen), "arm64")
+
+    def test_release_binds_both_images_on_both_architectures(self):
+        import yaml
+        steps = yaml.safe_load((ROOT / ".github" / "workflows" / "release.yaml").read_text())["jobs"]["release-build"]["steps"]
+        names = [st.get("name") for st in steps]
+        at = names.index("Bind the release images to the frozen bytes")
+        self.assertEqual(names[at - 1], "Resolve release image platform digests")
+        self.assertLess(at, names.index("Generate and publish platform image SBOMs"))
+        run = steps[at]["run"]
+        for line in ('bind pipelock amd64 "$PIPELOCK_AMD64"', 'bind pipelock arm64 "$PIPELOCK_ARM64"',
+                     'bind pipelock-init amd64 "$PIPELOCK_INIT_AMD64"', 'bind pipelock-init arm64 "$PIPELOCK_INIT_ARM64"'):
+            self.assertIn(line, run)
+        self.assertIn("set -euo pipefail", run)
+        self.assertIn("frozen_artifact.py bind-image", run)
+
+
 class Fetch(unittest.TestCase):
     """Nightly selection with a scripted GitHub API: only the artifact the run's accepted record
     names, by ID and digest, counts."""
@@ -653,7 +715,12 @@ class ReleaseBinding(unittest.TestCase):
         package = self.rehearsal["jobs"]["package"]
         run = next(st for st in package["steps"] if st.get("name") == "Package the release without publishing")["run"]
         self.assertIn("--snapshot", run)
-        self.assertIn("--skip=publish,sign,docker,sbom,announce,validate", run)
+        self.assertIn("--skip=publish,sign,sbom,announce,validate", run)
+        names = [st.get("name") for st in package["steps"]]
+        images = package["steps"][names.index("Bind the rehearsal images to the frozen bytes")]["run"]
+        self.assertIn("docker export", images)
+        self.assertIn("frozen_artifact.py bind-image", images)
+        self.assertNotIn("docker push", text)
         self.assertNotIn("--draft", text)
         bind = next(st for st in package["steps"] if st.get("name") == "Bind the packaged archives to the frozen bytes")
         self.assertIn("frozen_artifact.py bind dist", bind["run"])

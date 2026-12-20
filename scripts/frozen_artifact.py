@@ -12,6 +12,7 @@ scripts/git-version.sh version, and never a release candidate.
   write  DIST OUT          check dist/ against the expected inventory, write the manifest
   verify DIR GOOS GOARCH   check one platform's files against the manifest, print their paths
   bind   DIST FROZEN       require every release archive in DIST to carry the frozen bytes
+  bind-image FROZEN GOARCH  require the image filesystem tar on stdin to hold the frozen linux pipelock
   fetch  DEST              download the newest accepted pipelab-org/pipelock main nightly into a new directory
 
 The expected inventory lives here, not in GoReleaser's output, so a missing
@@ -193,6 +194,29 @@ def bind(dist, frozen, checksums_sha256=None):
     return manifest, sorted(expected)
 
 
+def bind_image(stream, frozen, goarch):
+    """An image filesystem (crane export) carries exactly the frozen linux pipelock at /pipelock.
+    Both release images (pipelock and pipelock-init) copy that one binary to /pipelock."""
+    manifest = load_manifest(frozen)
+    want = [f for f in manifest["files"] if (f["id"], f["goos"], f["goarch"]) == ("pipelock", "linux", goarch)]
+    if len(want) != 1:
+        raise FrozenError(f"no frozen linux/{goarch} pipelock")
+    verify(frozen, "linux", goarch)
+    found = []
+    with tarfile.open(fileobj=stream, mode="r|*") as image:
+        for member in image:
+            name = member.name.lstrip("./").lstrip("/")
+            if name == "pipelock":
+                if not member.isfile():
+                    raise FrozenError("/pipelock in the image is not a regular file")
+                found.append(hashlib.sha256(image.extractfile(member).read()).hexdigest())
+    if len(found) != 1:
+        raise FrozenError(f"expected one /pipelock in the image, found {len(found)}")
+    if found[0] != want[0]["sha256"]:
+        raise FrozenError(f"image /pipelock is {found[0]}, not the frozen linux/{goarch} {want[0]['sha256']}")
+    return found[0]
+
+
 def gh_json(*args):
     out = subprocess.run(["gh", "api", *args], check=True, capture_output=True, text=True).stdout
     return json.loads(out)
@@ -339,6 +363,9 @@ def main(argv=None):
     b.add_argument("dist")
     b.add_argument("frozen")
     b.add_argument("--checksums-sha256", help="require checksums.txt to have this digest (the signed manifest's)")
+    i = sub.add_parser("bind-image")
+    i.add_argument("frozen")
+    i.add_argument("goarch", choices=("amd64", "arm64"))
     f = sub.add_parser("fetch")
     f.add_argument("dest")
     args = parser.parse_args(argv)
@@ -350,6 +377,9 @@ def main(argv=None):
         elif args.command == "bind":
             manifest, names = bind(args.dist, args.frozen, args.checksums_sha256)
             print(f"{len(names)} release archives carry the frozen {manifest['version']} bytes")
+        elif args.command == "bind-image":
+            digest = bind_image(sys.stdin.buffer, args.frozen, args.goarch)
+            print(f"image /pipelock is the frozen linux/{args.goarch} build ({digest})")
         elif args.command == "verify":
             _, paths = verify(args.directory, args.goos, args.goarch, commit=args.commit, version=args.version,
                               run_id=args.run_id, run_attempt=args.run_attempt)
