@@ -998,20 +998,17 @@ func (r *Recorder) runPostRecordMaintenanceLocked() error {
 	}
 	// Cond.Wait releases r.mu. Another writer can complete the checkpoint or
 	// rotation while this caller waits, so wait until both rotation and
-	// current-file durability settle before reading counters.
+	// current-file durability settle before reading counters or failing closed.
 	r.awaitMaintenanceReadyLocked()
+	if r.durableFailure != nil {
+		return fmt.Errorf("maintenance refused: %w: %w", ErrDurabilityInherited, r.durableFailure)
+	}
 	if r.sinceCheckpoint >= r.checkpointThreshold {
 		if err := r.checkpointLocked(); err != nil {
 			return fmt.Errorf("writing checkpoint: %w", err)
 		}
 	}
 	if r.fileEntryCount >= r.cfg.MaxEntriesPerFile {
-		// A size rotation in progress replaces the file; rotate only if the
-		// count still calls for it afterwards.
-		r.awaitMaintenanceReadyLocked()
-		if r.fileEntryCount < r.cfg.MaxEntriesPerFile {
-			return nil
-		}
 		if err := r.rotateFile(); err != nil {
 			return fmt.Errorf("rotating file: %w", err)
 		}
@@ -1664,10 +1661,19 @@ func (r *Recorder) ensureFile(sessionID string, seqStart uint64) error {
 	dirReplaced := r.evidenceDir != nil && !os.SameFile(dirInfo, r.evidenceDir)
 	if dirReplaced && r.file != nil {
 		// An atomic directory swap never exposes a missing path. Close the
-		// stale file before refreshing the directory lock so the next write
-		// cannot continue through an fd in the old directory inode.
-		if err := r.closeFile(); err != nil {
+		// stale file while holding the rotation gate so no second writer can
+		// select a duplicate sequence while closeFile waits for old syncs.
+		r.rotating = true
+		err := r.closeFile()
+		r.rotating = false
+		if r.durableCond != nil {
+			r.durableCond.Broadcast()
+		}
+		if err != nil {
 			return fmt.Errorf("closing evidence file after directory replacement: %w", err)
+		}
+		if r.durableFailure != nil {
+			return fmt.Errorf("closing evidence file after directory replacement: %w: %w", ErrDurabilityInherited, r.durableFailure)
 		}
 		r.fileEntryCount = 0
 	}
@@ -1909,7 +1915,11 @@ func (r *Recorder) rotateFile() error {
 	if r.durableFailure != nil {
 		return fmt.Errorf("rotation refused: %w: %w", ErrDurabilityInherited, r.durableFailure)
 	}
-	return r.closeFile()
+	err := r.closeFile()
+	if r.durableFailure != nil {
+		return errors.Join(fmt.Errorf("rotation refused: %w: %w", ErrDurabilityInherited, r.durableFailure), err)
+	}
+	return err
 }
 
 // awaitRotationLocked waits while a write's size rotation waits for the old

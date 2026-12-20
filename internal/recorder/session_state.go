@@ -314,12 +314,14 @@ func (r *Recorder) RecordGroupGateWithScan(e Entry, bound *ReceiptScan) error {
 		r.sinceCheckpoint++
 		r.fileEntryCount++
 		if err := r.fileSync(r.file); err != nil {
+			r.setDurableFailureLocked(r.activeGroupState, err)
 			return fmt.Errorf("sync group gate: %w", err)
 		}
 		if err := r.checkpointLocked(); err != nil {
 			return fmt.Errorf("checkpoint group gate: %w", err)
 		}
 		if err := r.fileSync(r.file); err != nil {
+			r.setDurableFailureLocked(r.activeGroupState, err)
 			return fmt.Errorf("sync group gate checkpoint: %w", err)
 		}
 		return nil
@@ -378,11 +380,15 @@ func (r *Recorder) finalizeGroupShardLocked() error {
 	}
 	if r.file != nil {
 		if err := r.fileSync(r.file); err != nil {
+			r.setDurableFailureLocked(r.activeGroupState, err)
 			return errors.Join(fmt.Errorf("pre-checkpoint sync: %w", err), r.closeFile())
 		}
 	}
 	if r.sinceCheckpoint > 0 {
 		r.waitDurableForCurrentFileLocked()
+		if r.durableFailure != nil {
+			return errors.Join(fmt.Errorf("%w: %w", ErrDurabilityInherited, r.durableFailure), r.closeFile())
+		}
 		if r.sinceCheckpoint > 0 {
 			if err := r.checkpointLocked(); err != nil {
 				return errors.Join(fmt.Errorf("checkpoint: %w", err), r.closeFile())
@@ -391,6 +397,7 @@ func (r *Recorder) finalizeGroupShardLocked() error {
 	}
 	if r.file != nil {
 		if err := r.fileSync(r.file); err != nil {
+			r.setDurableFailureLocked(r.activeGroupState, err)
 			return errors.Join(fmt.Errorf("sync: %w", err), r.closeFile())
 		}
 	}
@@ -407,10 +414,16 @@ func (r *Recorder) closeGroup() (retErr error) {
 	for _, session := range r.groupOrder {
 		state := r.groupSessions[session]
 		r.loadSessionStateLocked(state)
-		if !r.groupFinalizing && r.sinceCheckpoint > 0 {
-			r.waitDurableForCurrentFileLocked()
-			if r.sinceCheckpoint > 0 {
-				retErr = errors.Join(retErr, r.checkpointLocked())
+		if !r.groupFinalizing {
+			if r.durableFailure != nil {
+				retErr = errors.Join(retErr, fmt.Errorf("group shard %q durability failed: %w: %w", session, ErrDurabilityInherited, r.durableFailure))
+			} else if r.sinceCheckpoint > 0 {
+				r.waitDurableForCurrentFileLocked()
+				if r.durableFailure != nil {
+					retErr = errors.Join(retErr, fmt.Errorf("group shard %q durability failed: %w: %w", session, ErrDurabilityInherited, r.durableFailure))
+				} else if r.sinceCheckpoint > 0 {
+					retErr = errors.Join(retErr, r.checkpointLocked())
+				}
 			}
 		}
 		retErr = errors.Join(retErr, r.closeFile())

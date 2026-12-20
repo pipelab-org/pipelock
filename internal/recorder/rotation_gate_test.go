@@ -6,6 +6,8 @@
 package recorder
 
 import (
+	"crypto/ed25519"
+	"crypto/rand"
 	"errors"
 	"os"
 	"path/filepath"
@@ -548,6 +550,12 @@ func TestCheckpointWaitsForPendingDurabilityAfterRotation(t *testing.T) {
 	rec.rotating = false
 	rec.durableCond.Broadcast()
 	rec.mu.Unlock()
+	t.Cleanup(func() {
+		rec.mu.Lock()
+		delete(rec.durablePending, gen)
+		rec.durableCond.Broadcast()
+		rec.mu.Unlock()
+	})
 
 	select {
 	case <-durableEntered:
@@ -564,8 +572,13 @@ func TestCheckpointWaitsForPendingDurabilityAfterRotation(t *testing.T) {
 	rec.durableCond.Broadcast()
 	rec.mu.Unlock()
 
-	if err := <-done; !errors.Is(err, ErrDurabilityInherited) {
-		t.Fatalf("checkpointLocked err = %v, want ErrDurabilityInherited", err)
+	select {
+	case err := <-done:
+		if !errors.Is(err, ErrDurabilityInherited) {
+			t.Fatalf("checkpointLocked err = %v, want ErrDurabilityInherited", err)
+		}
+	case <-time.After(testwait.Deadline(10 * time.Second)):
+		t.Fatal("checkpointLocked never returned after durability failure")
 	}
 }
 
@@ -628,6 +641,331 @@ func TestPostRecordMaintenanceSkipsBelowThresholdAfterRotation(t *testing.T) {
 		if e.Type == checkpointType {
 			t.Fatalf("wrote premature checkpoint below threshold after rotation: seq=%d summary=%q", e.Sequence, e.Summary)
 		}
+	}
+}
+
+// R1: If an old file's pending durable sync fails while a rotating ordinary
+// Record waits in rotateFile -> closeFile, rotateFile must refuse with
+// ErrDurabilityInherited before opening a second file or appending the entry.
+func TestFailedRotationSyncRefusesOrdinaryRotatingWriter(t *testing.T) {
+	rec := newTestRecorderForAcquire(t)
+	session, err := AcquireRunSession(rec, "proxy")
+	if err != nil {
+		t.Fatal(err)
+	}
+	pad := map[string]string{"pad": strings.Repeat("a", 900_000)}
+	big := func() Entry { return Entry{SessionID: session, Type: "test", Detail: pad} }
+	if err := rec.RecordDurable(big()); err != nil {
+		t.Fatal(err)
+	}
+	line := currentFileSize(t, rec)
+	for currentFileSize(t, rec)+line <= MaxEvidenceReadFileBytes {
+		if err := rec.RecordDurable(big()); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	release := make(chan struct{})
+	released := false
+	unblock := func() {
+		if !released {
+			released = true
+			close(release)
+		}
+	}
+	t.Cleanup(unblock)
+	syncStarted := make(chan struct{}, 1)
+	rec.mu.Lock()
+	oldFile := rec.file
+	rec.fileSync = func(f *os.File) error {
+		if f == oldFile {
+			select {
+			case syncStarted <- struct{}{}:
+			default:
+			}
+			<-release
+			return errors.New("injected old-file sync failure")
+		}
+		return f.Sync()
+	}
+	rec.mu.Unlock()
+
+	pending, err := rec.AppendDurableWithReceiptScanPreAdvance(Entry{SessionID: session, Type: "test", Summary: "pending"}, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-syncStarted:
+	case <-time.After(testwait.Deadline(5 * time.Second)):
+		t.Fatal("old file sync never started")
+	}
+
+	rotating := make(chan error, 1)
+	go func() {
+		rotating <- rec.Record(Entry{SessionID: session, Type: "test", Summary: "rotating-ordinary", Detail: pad})
+	}()
+	probe, err := os.OpenFile(filepath.Join(rec.Dir(), AppendLockFileName), os.O_RDWR, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = probe.Close() })
+	testwait.For(t, 5*time.Second, func() bool {
+		lockErr := lockEvidenceAppend(probe)
+		if lockErr == nil {
+			_ = unlockEvidenceAppend(probe)
+			return false
+		}
+		return errors.Is(lockErr, errAppendLockBusy)
+	}, "rotating ordinary writer never acquired the append lock")
+
+	unblock()
+	if err := pending.Wait(); !errors.Is(err, ErrDurability) {
+		t.Fatalf("pending ticket err = %v, want ErrDurability", err)
+	}
+	if err := <-rotating; !errors.Is(err, ErrDurabilityInherited) {
+		t.Fatalf("rotating ordinary Record err = %v, want ErrDurabilityInherited", err)
+	}
+	entries, files := readSessionFiles(t, rec.Dir(), session)
+	if files != 1 {
+		t.Fatalf("files = %d, want 1 (no new shard opened on failed stream)", files)
+	}
+	for _, e := range entries {
+		if e.Summary == "rotating-ordinary" {
+			t.Fatal("ordinary rotating writer appended to a failed stream")
+		}
+	}
+}
+
+// R2: After awaitMaintenanceReadyLocked returns, runPostRecordMaintenanceLocked
+// must fail closed with ErrDurabilityInherited even if another writer reset
+// counters below threshold while this caller waited.
+func TestPostRecordMaintenanceFailsClosedOnDurabilityFailureAfterCountReset(t *testing.T) {
+	rec := newTestRecorderForAcquire(t)
+	session, err := AcquireRunSession(rec, "proxy")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := rec.Record(Entry{SessionID: session, Type: "test", Summary: "first"}); err != nil {
+		t.Fatal(err)
+	}
+	gateEntered := make(chan struct{}, 2)
+	endRotationOnCleanup(t, rec)
+	rec.mu.Lock()
+	rec.fileEntryCount = rec.cfg.MaxEntriesPerFile
+	rec.rotating = true
+	rec.rotationWaitHook = func() {
+		select {
+		case gateEntered <- struct{}{}:
+		default:
+		}
+	}
+	rec.mu.Unlock()
+
+	done := make(chan error, 1)
+	go func() {
+		rec.mu.Lock()
+		defer rec.mu.Unlock()
+		done <- rec.runPostRecordMaintenanceLocked()
+	}()
+	select {
+	case <-gateEntered:
+	case err := <-done:
+		t.Fatalf("maintenance returned during rotation: %v", err)
+	case <-time.After(testwait.Deadline(10 * time.Second)):
+		t.Fatal("maintenance never entered rotation gate")
+	}
+
+	rec.mu.Lock()
+	rec.fileEntryCount = 0
+	rec.sinceCheckpoint = 0
+	rec.durableFailure = errors.New("successor sync failed")
+	rec.rotating = false
+	rec.durableCond.Broadcast()
+	rec.mu.Unlock()
+
+	if err := <-done; !errors.Is(err, ErrDurabilityInherited) {
+		t.Fatalf("maintenance err = %v, want ErrDurabilityInherited", err)
+	}
+}
+
+// R3: A direct sync failure during RecordGroupGate (before or after the gate
+// checkpoint) must latch durableFailure on that shard so Close refuses to sign
+// the failed gate and reports ErrDurabilityInherited while closing healthy shards.
+func TestGroupGateSyncFailureLatchesAndRefusesCloseSigning(t *testing.T) {
+	for _, failCall := range []int{1, 2} {
+		t.Run("sync_"+strconv.Itoa(failCall), func(t *testing.T) {
+			pub, priv, err := ed25519.GenerateKey(rand.Reader)
+			if err != nil {
+				t.Fatal(err)
+			}
+			dir := t.TempDir()
+			rec, err := New(Config{
+				Enabled:            true,
+				Dir:                dir,
+				CheckpointInterval: 100,
+				SignCheckpoints:    true,
+			}, nil, priv)
+			if err != nil {
+				t.Fatal(err)
+			}
+			sessions := groupSessionIDs(t, 2)
+			if err := rec.AcquireGroupSessions(sessions); err != nil {
+				t.Fatal(err)
+			}
+			syncCalls := 0
+			rec.mu.Lock()
+			rec.fileSync = func(f *os.File) error {
+				syncCalls++
+				if syncCalls == failCall {
+					return errors.New("injected group gate sync failure")
+				}
+				return f.Sync()
+			}
+			rec.mu.Unlock()
+
+			gateErr := rec.RecordGroupGate(Entry{
+				SessionID: sessions[0],
+				Type:      GroupGateEntryType,
+				Summary:   "gate",
+				Detail:    map[string]any{"event": "group_open", "version": 1},
+			})
+			if gateErr == nil || !strings.Contains(gateErr.Error(), "injected group gate sync failure") {
+				t.Fatalf("RecordGroupGate err = %v, want injected group gate sync failure", gateErr)
+			}
+			// Healthy sibling shard can still record and close cleanly.
+			if err := rec.Record(Entry{SessionID: sessions[1], Type: "test", Summary: "healthy"}); err != nil {
+				t.Fatalf("healthy sibling Record: %v", err)
+			}
+			closeErr := rec.Close()
+			if !errors.Is(closeErr, ErrDurabilityInherited) {
+				t.Fatalf("Close err = %v, want ErrDurabilityInherited", closeErr)
+			}
+			entries0, _ := readSessionFiles(t, dir, sessions[0])
+			var cp0 int
+			for _, e := range entries0 {
+				if e.Type == checkpointType {
+					cp0++
+				}
+			}
+			if failCall == 1 && cp0 != 0 {
+				t.Fatalf("failed gate shard had %d checkpoints after Close, want 0 (never sign unsynced gate)", cp0)
+			}
+			entries1, _ := readSessionFiles(t, dir, sessions[1])
+			if err := VerifyChain(entries1, pub); err != nil {
+				t.Fatalf("healthy sibling VerifyChain: %v", err)
+			}
+		})
+	}
+}
+
+// R5: Replacing the evidence directory while a durable sync is pending must
+// hold arriving writers at the rotation gate while closing the stale file, so
+// two concurrent writers cannot receive duplicate sequence numbers.
+func TestDirectoryReplacementDuringSyncSerializesSequences(t *testing.T) {
+	rec := newTestRecorderForAcquire(t)
+	session, err := AcquireRunSession(rec, "proxy")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := rec.RecordDurable(Entry{SessionID: session, Type: "test", Summary: "seed"}); err != nil {
+		t.Fatal(err)
+	}
+	release := make(chan struct{})
+	released := false
+	unblock := func() {
+		if !released {
+			released = true
+			close(release)
+		}
+	}
+	t.Cleanup(unblock)
+	syncStarted := make(chan struct{}, 1)
+	gateEntered := make(chan struct{}, 2)
+	rec.mu.Lock()
+	oldFile := rec.file
+	rec.fileSync = func(f *os.File) error {
+		if f == oldFile {
+			select {
+			case syncStarted <- struct{}{}:
+			default:
+			}
+			<-release
+		}
+		return f.Sync()
+	}
+	rec.rotationWaitHook = func() {
+		select {
+		case gateEntered <- struct{}{}:
+		default:
+		}
+	}
+	rec.mu.Unlock()
+
+	pending, err := rec.AppendDurableWithReceiptScanPreAdvance(Entry{SessionID: session, Type: "test", Summary: "pending"}, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-syncStarted:
+	case <-time.After(testwait.Deadline(5 * time.Second)):
+		t.Fatal("old file sync never started")
+	}
+
+	// Atomically replace the evidence directory while the old file sync is held.
+	origDir := rec.Dir()
+	movedDir := origDir + ".moved"
+	if err := os.Rename(origDir, movedDir); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(movedDir) })
+	if err := os.MkdirAll(origDir, dirPermissions); err != nil {
+		t.Fatal(err)
+	}
+
+	first := make(chan error, 1)
+	second := make(chan error, 1)
+	go func() {
+		first <- rec.Record(Entry{SessionID: session, Type: "test", Summary: "writer-A"})
+	}()
+	// Wait until writer-A has set r.rotating=true and entered closeFile wait.
+	testwait.For(t, 5*time.Second, func() bool {
+		rec.mu.Lock()
+		rot := rec.rotating
+		rec.mu.Unlock()
+		return rot
+	}, "first writer never entered directory-replacement rotation gate")
+
+	go func() {
+		second <- rec.Record(Entry{SessionID: session, Type: "test", Summary: "writer-B"})
+	}()
+	select {
+	case <-gateEntered:
+	case err := <-second:
+		unblock()
+		t.Fatalf("second writer bypassed rotation gate during directory replacement: %v", err)
+	case <-time.After(testwait.Deadline(10 * time.Second)):
+		unblock()
+		t.Fatal("second writer never entered rotation gate")
+	}
+
+	unblock()
+	if err := pending.Wait(); err != nil {
+		t.Fatalf("pending: %v", err)
+	}
+	if err := <-first; err != nil {
+		t.Fatalf("first: %v", err)
+	}
+	if err := <-second; err != nil {
+		t.Fatalf("second: %v", err)
+	}
+	if err := rec.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	oldEntries, _ := readSessionFiles(t, movedDir, session)
+	newEntries, _ := readSessionFiles(t, origDir, session)
+	all := append(oldEntries, newEntries...)
+	if err := VerifyChain(all); err != nil {
+		t.Fatalf("VerifyChain across directory replacement: %v", err)
 	}
 }
 
