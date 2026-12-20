@@ -112,6 +112,51 @@ jobs:
           FROZEN: ${{ runner.temp }}/frozen
         run: python3 scripts/frozen_artifact.py bind dist "$FROZEN"
 
+      # If the binding refuses, show every target that differs and what differs
+      # (build metadata and size), and keep both binaries for comparison.
+      - name: Explain a binding refusal
+        if: ${{ failure() }}
+        env:
+          FROZEN: ${{ runner.temp }}/frozen
+        run: |
+          set -uo pipefail
+          mkdir -p "$RUNNER_TEMP/bind-diff"
+          python3 - <<'PY'
+          import hashlib, json, os, subprocess, sys
+          sys.path.insert(0, "scripts")
+          import frozen_artifact as fa
+          frozen = os.environ["FROZEN"]
+          out = os.path.join(os.environ["RUNNER_TEMP"], "bind-diff")
+          manifest = json.load(open(os.path.join(frozen, "manifest.json")))
+          for entry in manifest["files"]:
+              name = fa.archive_name(entry["id"], manifest["version"], entry["goos"], entry["goarch"])
+              try:
+                  packaged = fa.archive_member(os.path.join("dist", name), fa.binary_name(entry["id"], entry["goos"]))
+              except Exception as exc:
+                  print(f"{name}: {exc}")
+                  continue
+              digest = hashlib.sha256(packaged).hexdigest()
+              same = "same" if digest == entry["sha256"] else "DIFFERS"
+              print(f"{same:8} {entry['id']} {entry['goos']}/{entry['goarch']}")
+              if same == "DIFFERS":
+                  base = os.path.join(out, f"{entry['id']}_{entry['goos']}_{entry['goarch']}")
+                  open(base + ".packaged", "wb").write(packaged)
+                  frozen_path = os.path.join(frozen, entry["path"])
+                  open(base + ".frozen", "wb").write(open(frozen_path, "rb").read())
+                  for label, path in (("frozen", base + ".frozen"), ("packaged", base + ".packaged")):
+                      meta = subprocess.run(["go", "version", "-m", path], capture_output=True, text=True).stdout
+                      print(f"--- {label} {os.path.getsize(path)} bytes")
+                      print(meta)
+          PY
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ failure() }}
+        with:
+          name: rehearsal-bind-diff
+          path: ${{ runner.temp }}/bind-diff
+          if-no-files-found: ignore
+          retention-days: 14
+
       # The same image binding release-build applies, on the locally built images:
       # each image's flattened filesystem must hold the frozen linux pipelock.
       - name: Bind the rehearsal images to the frozen bytes
