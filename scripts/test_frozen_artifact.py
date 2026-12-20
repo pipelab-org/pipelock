@@ -262,6 +262,44 @@ class Bind(unittest.TestCase):
         with self.assertRaisesRegex(fa.FrozenError, "expected one top-level pipelock"):
             fa.bind(str(self.release), str(self.frozen))
 
+    def test_checksums_must_be_the_signed_file(self):
+        # Review R2-F1: a reordered checksums.txt still names every archive's digest, but it is not
+        # the file the signed release manifest names, so self-update would refuse it.
+        signed = hashlib.sha256((self.release / "checksums.txt").read_bytes()).hexdigest()
+        fa.bind(str(self.release), str(self.frozen), checksums_sha256=signed)
+        lines = (self.release / "checksums.txt").read_text().splitlines()
+        (self.release / "checksums.txt").write_text("\n".join(reversed(lines)) + "\n")
+        fa.bind(str(self.release), str(self.frozen))  # every per-archive check still passes
+        with self.assertRaisesRegex(fa.FrozenError, "not the one the signed release manifest names"):
+            fa.bind(str(self.release), str(self.frozen), checksums_sha256=signed)
+
+    def test_release_bind_draft_script(self):
+        # The script the release runs: signed manifest, tag, signed checksums digest, then bind.
+        stub = self.tmp / "bin"
+        stub.mkdir()
+        assets = self.tmp / "draft-assets"
+        shutil.copytree(self.release, assets)
+        signed = hashlib.sha256((assets / "checksums.txt").read_bytes()).hexdigest()
+        def manifest(tag, digest):
+            (assets / "release.json").write_text(json.dumps({"tag": tag, "checksum_file_sha256": digest}))
+            (assets / "release.json.sig").write_text("sig")
+        (stub / "gh").write_text('#!/bin/bash\nwhile [ $# -gt 0 ]; do [ "$1" = --dir ] && dir="$2"; shift; done\ncp "$ASSETS"/* "$dir"/\n')
+        (stub / "go").write_text('#!/bin/bash\necho "$@" >> "$ASSETS/../go-calls"\n')
+        for f in ("gh", "go"):
+            (stub / f).chmod(0o755)
+        env = dict(os.environ, PATH=f"{stub}:{os.environ['PATH']}", ASSETS=str(assets), RUNNER_TEMP=str(self.tmp))
+        def run():
+            return subprocess.run(["bash", str(ROOT / "scripts" / "release-bind-draft.sh"), "v9.9.9", str(self.frozen)],
+                                  cwd=ROOT, env=env, capture_output=True, text=True)
+        manifest("v9.9.9", signed)
+        ok = run()
+        self.assertEqual(ok.returncode, 0, ok.stderr)
+        self.assertIn("--verify --manifest", (self.tmp / "go-calls").read_text())
+        manifest("v9.9.8", signed)
+        self.assertIn("is for v9.9.8, not v9.9.9", run().stderr)
+        manifest("v9.9.9", "0" * 64)
+        self.assertIn("not the one the signed release manifest names", run().stderr)
+
     def test_duplicate_checksum_line_refuses(self):
         text = (self.release / "checksums.txt").read_text()
         (self.release / "checksums.txt").write_text(text + text.splitlines()[0] + "\n")
@@ -569,10 +607,15 @@ class ReleaseBinding(unittest.TestCase):
         self.assertIn("release-freeze", publish["needs"])
         step = next(st for st in publish["steps"] if st.get("name") == "Reverify the release manifest signature and publish")
         run = step["run"]
-        bind_at = run.index("python3 scripts/frozen_artifact.py bind")
-        self.assertLess(run.index("--pattern '*.tar.gz' --pattern '*.zip' --pattern checksums.txt"), bind_at)
+        bind_at = run.index('scripts/release-bind-draft.sh "$GITHUB_REF_NAME" "$FROZEN"')
         self.assertLess(bind_at, run.index("gh release edit \"$GITHUB_REF_NAME\" --draft=false"))
         self.assertEqual(step["env"]["FROZEN"], "${{ runner.temp }}/frozen")
+        # Review R2-F2: the draft is also bound before the first consumer write (Homebrew).
+        names = [st.get("name") or st.get("uses", "") for st in publish["steps"]]
+        early = names.index("Bind the draft release to the frozen bytes before any consumer write")
+        self.assertLess(early, names.index("Publish Homebrew formula"))
+        self.assertIn("download-artifact", names[early - 1])
+        self.assertEqual(publish["steps"][early]["run"], 'scripts/release-bind-draft.sh "$GITHUB_REF_NAME" "$FROZEN"')
 
     def test_shared_build_accepts_every_preflight_version(self):
         # Review R1-F3: hyphenated prereleases such as 1.2.3-rc-hotfix.1 are valid release versions.

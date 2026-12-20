@@ -157,13 +157,15 @@ def archive_member(path, member_name):
         return bundle.extractfile(members[0]).read()
 
 
-def bind(dist, frozen):
+def bind(dist, frozen, checksums_sha256=None):
     """Every release archive the packager made for a frozen target carries exactly the frozen,
     smoke-tested executable, and checksums.txt names each archive's real digest. A missing,
     extra or different archive refuses, so a release can only package the bytes that were tested."""
     manifest = load_manifest(frozen)
     for goos, goarch in TARGETS:
         verify(frozen, goos, goarch)
+    if checksums_sha256 is not None and sha256_file(os.path.join(dist, "checksums.txt")) != checksums_sha256:
+        raise FrozenError("checksums.txt is not the one the signed release manifest names")
     sums = {}
     with open(os.path.join(dist, "checksums.txt"), encoding="utf-8") as handle:
         for line in handle:
@@ -336,6 +338,7 @@ def main(argv=None):
     b = sub.add_parser("bind")
     b.add_argument("dist")
     b.add_argument("frozen")
+    b.add_argument("--checksums-sha256", help="require checksums.txt to have this digest (the signed manifest's)")
     f = sub.add_parser("fetch")
     f.add_argument("dest")
     args = parser.parse_args(argv)
@@ -345,7 +348,7 @@ def main(argv=None):
                              args.run_id, args.run_attempt)
             print(f"{len(manifest['files'])} binaries frozen for {manifest['commit']} as {manifest['version']}")
         elif args.command == "bind":
-            manifest, names = bind(args.dist, args.frozen)
+            manifest, names = bind(args.dist, args.frozen, args.checksums_sha256)
             print(f"{len(names)} release archives carry the frozen {manifest['version']} bytes")
         elif args.command == "verify":
             _, paths = verify(args.directory, args.goos, args.goarch, commit=args.commit, version=args.version,
