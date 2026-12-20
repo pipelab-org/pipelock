@@ -15,7 +15,7 @@ func TestEmitApprovalReachabilityNotices_NilWriterIsSafe(t *testing.T) {
 	cfgAsk := config.Defaults()
 	cfgAsk.Taint.Enabled = false
 	cfgAsk.ResponseScanning.Action = config.ActionAsk
-	emitApprovalReachabilityNotices(nil, "x", cfgAsk, config.ApprovalReachabilityContext{StdinIsTerminal: true})
+	emitApprovalReachabilityNotices(nil, "x", cfgAsk, config.ApprovalReachabilityContext{})
 }
 
 func TestEmitApprovalReachabilityNotices(t *testing.T) {
@@ -26,7 +26,6 @@ func TestEmitApprovalReachabilityNotices(t *testing.T) {
 	var buf bytes.Buffer
 	adminReady := false
 	emitApprovalReachabilityNotices(&buf, "  Approvals: ", cfg, config.ApprovalReachabilityContext{
-		StdinIsTerminal:    false,
 		AdminAPIConfigured: &adminReady,
 	})
 	out := buf.String()
@@ -40,7 +39,6 @@ func TestEmitApprovalReachabilityNotices(t *testing.T) {
 	// Single-surface MCP stdio notice omits HTTP surfaces.
 	buf.Reset()
 	emitApprovalReachabilityNotices(&buf, "pipelock: approvals: ", cfg, config.ApprovalReachabilityContext{
-		StdinIsTerminal:       false,
 		RuntimeSurface:        "mcp_stdio",
 		MCPTaskAPIConfigured:  &adminReady,
 		MCPDeferAPIConfigured: &adminReady,

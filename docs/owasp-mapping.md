@@ -160,13 +160,13 @@ Use `pipelock generate config --preset balanced` for the complete default patter
 
 **Pipelock coverage:**
 
-- **HITL terminal approval:** `action: ask` prompts the human operator with a terminal y/N/s dialog when suspicious content is detected. The human can approve, deny, or strip before the request proceeds.
+- **Operator override and stop controls:** authenticated operator session task grants, opt-in deferred MCP tool policy, hot-reload, and the kill switch let operators bound or halt risky actions without interactive traffic prompts (legacy `action: ask` is retired and fails closed as `block`).
 - **Audit and receipt evidence:** mediated scanner and policy events are logged.
   Signed receipts add tamper evidence for recorded enforcement actions, but do
   not prove that bypassed traffic or every allowed stream frame was captured.
 - **Prometheus metrics:** `/metrics` and `/stats` endpoints surface block rates, scanner hits, and top domains for human oversight dashboards.
 
-**Gap:** No user-facing UI for non-terminal environments. HITL is terminal-only.
+**Gap:** Pipelock returns deterministic policy decisions and does not prompt end users inline on traffic; application-owned approval workflows and human review behavior remain outside the proxy.
 
 ---
 

@@ -95,12 +95,12 @@ How Pipelock addresses the [OWASP Top 10 for Large Language Model Applications (
 
 - **Capability separation:** restrict the agent to mediated network access and give the proxy only the environment and file access its configured functions need. Leak detection can retain selected environment and configured secret-file values in proxy memory.
 - **Domain allowlisting (strict mode):** in strict mode, the agent can only reach explicitly allowed API endpoints. Everything else is blocked. In balanced/audit modes, the allowlist is configured but enforcement depends on the scanner pipeline rather than a hard gate.
-- **MCP tool policy:** pre-execution allow/deny rules with regex argument matching. Shell obfuscation detection catches base64/hex-encoded commands; values that only exist at run time aren't resolved ([limits](bypass-resistance.md#architectural-limits)). Actions: `block` or `ask` (human approval).
+- **MCP tool policy:** pre-execution allow/deny rules with regex argument matching. Shell obfuscation detection catches base64/hex-encoded commands; values that only exist at run time aren't resolved ([limits](bypass-resistance.md#architectural-limits)). Actions: `block`, `warn`, `redirect`, or opt-in `defer`.
 - **Tool chain detection:** subsequence matching on tool call sequences detects multi-step attack patterns (e.g., list files then read then exfiltrate).
-- **HITL terminal approval:** `action: ask` prompts the human operator with a y/N/s dialog when suspicious activity is detected.
+- **Operator override controls:** kill switch, hot-reload, authenticated session task grants, and opt-in deferred MCP policy provide operator intervention points without interactive traffic prompts (legacy `action: ask` fails closed as `block`).
 - **Per-agent profiles (license-gated):** each agent gets independent mode, allowlist, DLP rules, rate limits, and data budget. Multi-agent profiles require a signed license token.
 
-**Coverage: Strong.** Enforces least privilege at the network layer, controls tool execution policy, and supports human-in-the-loop approval.
+**Coverage: Strong.** Enforces least privilege at the network layer, controls tool execution policy, and supports deterministic fail-closed enforcement with operator override APIs.
 
 ---
 

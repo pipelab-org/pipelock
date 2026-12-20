@@ -32,7 +32,6 @@ const (
 // ApprovalReachabilityContext supplies runtime environment facts that static
 // YAML alone cannot establish.
 type ApprovalReachabilityContext struct {
-	StdinIsTerminal bool
 	// RuntimeSurface narrows reporting for single-surface processes such as
 	// standalone `pipelock mcp proxy` ("mcp_stdio", "mcp_http_upstream",
 	// "mcp_http_listener", "mcp_ws"). Empty evaluates all configured surfaces
@@ -67,6 +66,7 @@ type ApprovalSurfaceAssessment struct {
 	Configured      bool                  `json:"configured"`
 	Answerability   ApprovalAnswerability `json:"answerability"`
 	ExplicitAskWarn bool                  `json:"explicit_ask_warn"`
+	AuditObserved   bool                  `json:"audit_observed,omitempty"`
 	Detail          string                `json:"detail"`
 	Next            string                `json:"next,omitempty"`
 }
@@ -285,13 +285,19 @@ func (c *Config) AssessApprovalReachability(ctx ApprovalReachabilityContext) []A
 			})
 		}
 		if mcpInputAsk || baselineAsk {
+			auditObserved := baselineAsk && !mcpInputAsk && !c.EnforceEnabled()
+			detail := fmt.Sprintf("answerability=unreachable_fail_closed: %s input/baseline ask actions fail closed without prompting when enforcing", surface)
+			if auditObserved {
+				detail = fmt.Sprintf("answerability=unreachable_fail_closed: %s behavioral_baseline.deviation_action=ask cannot prompt; completed deviations are observed as warn while enforce=false (failed checks still block)", surface)
+			}
 			out = append(out, ApprovalSurfaceAssessment{
 				Surface:         surface,
 				Producer:        "mcp_input_or_baseline",
 				Configured:      true,
 				Answerability:   ApprovalAnswerabilityUnreachableClosed,
 				ExplicitAskWarn: mcpInputAsk || ctx.RuntimeSurface == surface,
-				Detail:          fmt.Sprintf("answerability=unreachable_fail_closed: %s input/baseline ask actions always fail closed without prompting", surface),
+				AuditObserved:   auditObserved,
+				Detail:          detail,
 				Next:            "Use block or warn for mcp_input_scanning and behavioral_baseline actions.",
 			})
 		}
@@ -344,13 +350,19 @@ func (c *Config) AssessApprovalReachability(ctx ApprovalReachabilityContext) []A
 			})
 		}
 		if mcpInputAsk || baselineAsk {
+			auditObserved := baselineAsk && !mcpInputAsk && !c.EnforceEnabled()
+			detail := "answerability=unreachable_fail_closed: mcp_http_listener input/baseline ask actions fail closed without prompting when enforcing"
+			if auditObserved {
+				detail = "answerability=unreachable_fail_closed: mcp_http_listener behavioral_baseline.deviation_action=ask cannot prompt; completed deviations are observed as warn while enforce=false (failed checks still block)"
+			}
 			out = append(out, ApprovalSurfaceAssessment{
 				Surface:         "mcp_http_listener",
 				Producer:        "mcp_input_or_baseline",
 				Configured:      true,
 				Answerability:   ApprovalAnswerabilityUnreachableClosed,
 				ExplicitAskWarn: mcpInputAsk || ctx.RuntimeSurface == "mcp_http_listener",
-				Detail:          "answerability=unreachable_fail_closed: mcp_http_listener input/baseline ask actions always fail closed without prompting",
+				AuditObserved:   auditObserved,
+				Detail:          detail,
 				Next:            "Use block or warn for mcp_input_scanning and behavioral_baseline actions.",
 			})
 		}
@@ -401,13 +413,19 @@ func (c *Config) AssessApprovalReachability(ctx ApprovalReachabilityContext) []A
 			})
 		}
 		if mcpInputAsk || baselineAsk {
+			auditObserved := baselineAsk && !mcpInputAsk && !c.EnforceEnabled()
+			detail := "answerability=unreachable_fail_closed: mcp_ws input/baseline ask actions fail closed without prompting when enforcing"
+			if auditObserved {
+				detail = "answerability=unreachable_fail_closed: mcp_ws behavioral_baseline.deviation_action=ask cannot prompt; completed deviations are observed as warn while enforce=false (failed checks still block)"
+			}
 			out = append(out, ApprovalSurfaceAssessment{
 				Surface:         "mcp_ws",
 				Producer:        "mcp_input_or_baseline",
 				Configured:      true,
 				Answerability:   ApprovalAnswerabilityUnreachableClosed,
 				ExplicitAskWarn: mcpInputAsk || ctx.RuntimeSurface == "mcp_ws",
-				Detail:          "answerability=unreachable_fail_closed: mcp_ws input/baseline ask actions always fail closed without prompting",
+				AuditObserved:   auditObserved,
+				Detail:          detail,
 				Next:            "Use block or warn for mcp_input_scanning and behavioral_baseline actions.",
 			})
 		}

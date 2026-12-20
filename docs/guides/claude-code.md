@@ -54,7 +54,7 @@ Claude Code  <-->  pipelock mcp proxy --upstream  <-->  Remote MCP Server
 | `warn` | Log detection, forward response unchanged | Tuning patterns, low-risk environments |
 | `block` | Replace response with JSON-RPC error (-32000) | Production, unattended agents |
 | `strip` | Redact matched patterns, forward modified response | When partial content is acceptable |
-| `ask` | Terminal y/N/s prompt with timeout (requires TTY) | Attended sessions, manual review |
+| `ask` | Deprecated; interactive traffic approval is retired and fails closed as `block` | Legacy configs only (migrate to `block`, `strip`, or `warn`) |
 
 ## Configuring Claude Code
 

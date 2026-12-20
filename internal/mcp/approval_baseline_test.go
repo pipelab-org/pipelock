@@ -520,7 +520,6 @@ func TestApprovalBaseline_MCPHTTPListenerAuthParity(t *testing.T) {
 
 			taskAPIReady := true
 			runtimeAssess := cfg.AssessApprovalReachability(config.ApprovalReachabilityContext{
-				StdinIsTerminal:           false,
 				RuntimeSurface:            "mcp_http_listener",
 				MCPTaskAPIConfigured:      &taskAPIReady,
 				MCPListenerAuthConfigured: tc.runtimeListenerAuth,
@@ -534,8 +533,7 @@ func TestApprovalBaseline_MCPHTTPListenerAuthParity(t *testing.T) {
 			}
 
 			staticAssess := cfg.AssessApprovalReachability(config.ApprovalReachabilityContext{
-				StdinIsTerminal: false,
-				RuntimeSurface:  "mcp_http_listener",
+				RuntimeSurface: "mcp_http_listener",
 			})
 			if len(staticAssess) != 1 || staticAssess[0].Producer != "taint" {
 				t.Fatalf("unexpected static assessment: %+v", staticAssess)

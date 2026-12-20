@@ -71,8 +71,7 @@ func TestApprovalReachabilityProducerOracle(t *testing.T) {
 						liveSessionAPIReady := w.Code == http.StatusBadRequest
 
 						got := cfg.AssessApprovalReachability(config.ApprovalReachabilityContext{
-							StdinIsTerminal: false,
-							RuntimeSurface:  "forward_http",
+							RuntimeSurface: "forward_http",
 						})
 						if len(got) != 1 || got[0].Producer != "taint" {
 							t.Fatalf("unexpected forward_http assessments: %+v", got)
@@ -144,8 +143,7 @@ func TestApprovalReachabilityProducerOracle(t *testing.T) {
 							}
 							if err != nil {
 								got := cfg.AssessApprovalReachability(config.ApprovalReachabilityContext{
-									StdinIsTerminal: false,
-									RuntimeSurface:  "mcp_stdio",
+									RuntimeSurface: "mcp_stdio",
 								})
 								for _, a := range got {
 									if a.Answerability == config.ApprovalAnswerabilityOperatorAPIGrant {
@@ -186,8 +184,7 @@ func TestApprovalReachabilityProducerOracle(t *testing.T) {
 							}
 
 							got := cfg.AssessApprovalReachability(config.ApprovalReachabilityContext{
-								StdinIsTerminal: false,
-								RuntimeSurface:  "mcp_stdio",
+								RuntimeSurface: "mcp_stdio",
 							})
 							byProducer := make(map[string]config.ApprovalSurfaceAssessment, len(got))
 							for _, a := range got {
@@ -220,9 +217,7 @@ func TestApprovalReachabilityProducerOracle(t *testing.T) {
 			t.Fatalf("load configs/audit.yaml: %v", err)
 		}
 		var buf bytes.Buffer
-		emitApprovalReachabilityNotices(&buf, "  Approvals: ", cfg, config.ApprovalReachabilityContext{
-			StdinIsTerminal: false,
-		})
+		emitApprovalReachabilityNotices(&buf, "  Approvals: ", cfg, config.ApprovalReachabilityContext{})
 		if buf.Len() != 0 {
 			t.Fatalf("configs/audit.yaml unexpectedly emitted approval reachability notices:\n%s", buf.String())
 		}

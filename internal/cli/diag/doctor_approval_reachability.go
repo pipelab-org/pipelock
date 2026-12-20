@@ -11,13 +11,9 @@ func checkDoctorApprovalReachability(cfg *config.Config) []doctorReportCheck {
 	if cfg == nil {
 		return nil
 	}
-	// Doctor inspects static YAML and cannot know whether the deployed proxy
-	// process runs attached to an interactive terminal. Evaluate headless so an
-	// operator running `pipelock doctor` from SSH never gets a false OK for a
-	// daemon or container deployment.
-	assessments := cfg.AssessApprovalReachability(config.ApprovalReachabilityContext{
-		StdinIsTerminal: false,
-	})
+	// Interactive traffic approval is retired; assess static config reachability
+	// using operator session APIs and opt-in defer resolvers only.
+	assessments := cfg.AssessApprovalReachability(config.ApprovalReachabilityContext{})
 	checks := make([]doctorReportCheck, 0, len(assessments))
 	for _, a := range assessments {
 		checks = append(checks, approvalAssessmentToDoctorCheck(a))
@@ -57,7 +53,7 @@ func approvalAssessmentToDoctorCheck(a config.ApprovalSurfaceAssessment) doctorR
 		Status:     status,
 		Configured: a.Configured,
 		Reachable:  reachable,
-		Enforcing:  a.Answerability == config.ApprovalAnswerabilityUnreachableClosed,
+		Enforcing:  a.Answerability == config.ApprovalAnswerabilityUnreachableClosed && !a.AuditObserved,
 		Detail:     a.Detail,
 		Next:       a.Next,
 	}

@@ -23,8 +23,8 @@ func OWASPAgenticTop10() Framework {
 				ID:       "ASI02",
 				Name:     "Tool Misuse and Exploitation",
 				Status:   StatusCovered,
-				Features: []string{featureMCPToolPolicy, featureSandbox, featureHITL},
-				Evidence: "Tool policy rules block dangerous calls, sandbox contains execution, HITL requires approval.",
+				Features: []string{featureMCPToolPolicy, featureSandbox},
+				Evidence: "Tool policy rules block or defer dangerous calls, and the sandbox contains execution.",
 			},
 			{
 				ID:         "ASI03",
@@ -78,9 +78,9 @@ func OWASPAgenticTop10() Framework {
 				ID:         "ASI09",
 				Name:       "Human-Agent Trust Exploitation",
 				Status:     StatusPartial,
-				Features:   []string{featureHITL, featureKillSwitch},
-				Evidence:   "HITL approval and kill switch provide operator override points.",
-				Limitation: "Human review behavior is outside binary enforcement.",
+				Features:   []string{featureKillSwitch, featureMCPToolPolicy},
+				Evidence:   "Kill switch, operator session task grants, and opt-in deferred MCP policy provide operator override and stop points.",
+				Limitation: "Interactive terminal prompts on traffic are retired; human review behavior remains outside binary enforcement.",
 			},
 			{
 				ID:         "ASI10",

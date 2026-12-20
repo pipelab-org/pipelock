@@ -861,7 +861,7 @@ func (c *Config) ValidateWithWarnings() ([]Warning, error) {
 	if c.BehavioralBaseline.Enabled && c.BehavioralBaseline.DeviationAction == ActionAsk {
 		warnings = append(warnings, Warning{
 			Field:   "behavioral_baseline.deviation_action",
-			Message: `legacy "ask" action is deprecated (interactive traffic approval is retired) and deterministically fails closed as "block"; update to "block" or "warn"`,
+			Message: `legacy "ask" action is deprecated (interactive traffic approval is retired) and fails closed as "block" when enforcing (observed as "warn" when enforce is false); update to "block" or "warn"`,
 		})
 	}
 	if err := c.validateAirlock(); err != nil {

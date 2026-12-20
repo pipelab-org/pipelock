@@ -152,6 +152,40 @@ func TestMCPTaintDiagnostics_DocsPreserveHeadlessAndHTTPOverrideScope(t *testing
 	}
 }
 
+func TestPublishedDocsDoNotAdvertiseRetiredTrafficHITL(t *testing.T) {
+	docs := []string{
+		"../../docs/configuration.md",
+		"../../docs/comparison.md",
+		"../../docs/guides/claude-code.md",
+		"../../docs/owasp-mapping.md",
+		"../../docs/owasp-agentic-top15-mapping.md",
+		"../../docs/owasp-llm-top10-mapping.md",
+		"../../docs/compliance/eu-ai-act-mapping.md",
+		"../../docs/policy-spec-v0.1.md",
+		"../../docs/security-assurance.md",
+	}
+	forbidden := []string{
+		"pause and prompt the operator for approval",
+		"Terminal y/N/s prompt",
+		"Yes (terminal y/N/s)",
+		"terminal y/N/s dialog",
+		"HITL module compiled into binary",
+		"Pause for human approval (requires interactive terminal)",
+	}
+	for _, path := range docs {
+		raw, err := os.ReadFile(path) //nolint:gosec // static repo doc paths in test table
+		if err != nil {
+			t.Fatalf("read %s: %v", path, err)
+		}
+		content := string(raw)
+		for _, phrase := range forbidden {
+			if strings.Contains(content, phrase) {
+				t.Errorf("%s still advertises retired traffic HITL phrase %q", path, phrase)
+			}
+		}
+	}
+}
+
 func TestMCPTaintDiagnostics_PromptHitNoteFollowsWordingMode(t *testing.T) {
 	for _, tc := range []struct {
 		name, body, want, notWant string

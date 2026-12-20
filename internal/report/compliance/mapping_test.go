@@ -58,3 +58,18 @@ func TestCatalog_ReturnsFrameworks(t *testing.T) {
 		}
 	}
 }
+
+func TestCatalog_ExcludesRetiredInteractiveHITL(t *testing.T) {
+	for _, f := range Catalog() {
+		for _, c := range f.Controls {
+			for _, feat := range c.Features {
+				if feat == "hitl" {
+					t.Errorf("%s/%s still advertises retired interactive hitl feature", f.ID, c.ID)
+				}
+			}
+			if f.ID == frameworkEUAIAct && c.ID == "A14" && c.Status != StatusPartial {
+				t.Errorf("eu_ai_act/A14 status = %q, want %q after retiring interactive traffic approvals", c.Status, StatusPartial)
+			}
+		}
+	}
+}

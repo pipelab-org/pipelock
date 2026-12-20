@@ -14,7 +14,7 @@ func TestAssessApprovalReachability_FreshBalancedHeadless(t *testing.T) {
 	cfg.TLSInterception.Enabled = true
 	cfg.WebSocketProxy.Enabled = true
 
-	got := cfg.AssessApprovalReachability(ApprovalReachabilityContext{StdinIsTerminal: false})
+	got := cfg.AssessApprovalReachability(ApprovalReachabilityContext{})
 	byKey := make(map[string]ApprovalSurfaceAssessment, len(got))
 	for _, a := range got {
 		byKey[a.Surface+"/"+a.Producer] = a
@@ -80,14 +80,14 @@ func TestAssessApprovalReachability_ExplicitAskHardcodedBlocksAndTTY(t *testing.
 	cfg.MCPInputScanning.Enabled = true
 	cfg.MCPInputScanning.Action = ActionAsk
 
-	got := cfg.AssessApprovalReachability(ApprovalReachabilityContext{StdinIsTerminal: true})
+	got := cfg.AssessApprovalReachability(ApprovalReachabilityContext{})
 	byKey := make(map[string]ApprovalSurfaceAssessment, len(got))
 	for _, a := range got {
 		byKey[a.Surface+"/"+a.Producer] = a
 	}
 
-	// Even with StdinIsTerminal=true, interactive traffic approval is retired,
-	// so every ask/taint surface fails closed without an interactive TTY path.
+	// Interactive traffic approval is retired, so every ask/taint surface fails
+	// closed without an interactive TTY path.
 	for _, key := range []string{
 		"forward_http/taint",
 		"tls_intercept/taint",
@@ -165,7 +165,7 @@ func TestAssessApprovalReachability_OperatorAPIAndDefer(t *testing.T) {
 		},
 	}}
 
-	got := cfg.AssessApprovalReachability(ApprovalReachabilityContext{StdinIsTerminal: false})
+	got := cfg.AssessApprovalReachability(ApprovalReachabilityContext{})
 	byKey := make(map[string]ApprovalSurfaceAssessment, len(got))
 	for _, a := range got {
 		byKey[a.Surface+"/"+a.Producer] = a
@@ -194,8 +194,7 @@ func TestAssessApprovalReachability_OperatorAPIAndDefer(t *testing.T) {
 		"resolver": {Exec: []string{"/usr/bin/true"}},
 	}
 	gotResolver := cfg.AssessApprovalReachability(ApprovalReachabilityContext{
-		StdinIsTerminal: false,
-		RuntimeSurface:  "mcp_stdio",
+		RuntimeSurface: "mcp_stdio",
 	})
 	foundDefer := false
 	for _, a := range gotResolver {
@@ -213,8 +212,7 @@ func TestAssessApprovalReachability_OperatorAPIAndDefer(t *testing.T) {
 	// Defer on unsupported listener / WS reports unsupported_opaque + warning.
 	for _, surface := range []string{"mcp_http_listener", "mcp_ws"} {
 		gotSurf := cfg.AssessApprovalReachability(ApprovalReachabilityContext{
-			StdinIsTerminal: false,
-			RuntimeSurface:  surface,
+			RuntimeSurface: surface,
 		})
 		found := false
 		for _, a := range gotSurf {
@@ -288,7 +286,6 @@ func TestAssessApprovalReachability_EdgeAndNilBranches(t *testing.T) {
 	cfgListener.ResponseScanning.Enabled = true
 	cfgListener.ResponseScanning.Action = ActionAsk
 	gotListener := cfgListener.AssessApprovalReachability(ApprovalReachabilityContext{
-		StdinIsTerminal:           false,
 		RuntimeSurface:            "mcp_http_listener",
 		MCPTaskAPIConfigured:      &adminTrue,
 		MCPListenerAuthConfigured: &authTrue,
@@ -297,7 +294,6 @@ func TestAssessApprovalReachability_EdgeAndNilBranches(t *testing.T) {
 		t.Fatalf("listener with admin API + caller auth + response ask = %+v", gotListener)
 	}
 	gotListenerNoAuth := cfgListener.AssessApprovalReachability(ApprovalReachabilityContext{
-		StdinIsTerminal:      false,
 		RuntimeSurface:       "mcp_http_listener",
 		MCPTaskAPIConfigured: &adminTrue,
 	})
@@ -477,8 +473,7 @@ func TestAssessApprovalReachability_MCPWSResponseAskWithoutTaint(t *testing.T) {
 	cfg.ResponseScanning.Action = ActionAsk
 
 	got := cfg.AssessApprovalReachability(ApprovalReachabilityContext{
-		StdinIsTerminal: false,
-		RuntimeSurface:  "mcp_ws",
+		RuntimeSurface: "mcp_ws",
 	})
 	if len(got) != 1 {
 		t.Fatalf("mcp_ws with taint=false response_scanning=ask len=%d, want 1: %+v", len(got), got)
@@ -513,7 +508,7 @@ func TestAssessApprovalReachability_MCPTaskAPIRequiresSessionProfiling(t *testin
 		},
 	}}
 
-	got := cfg.AssessApprovalReachability(ApprovalReachabilityContext{StdinIsTerminal: false})
+	got := cfg.AssessApprovalReachability(ApprovalReachabilityContext{})
 	byKey := make(map[string]ApprovalSurfaceAssessment, len(got))
 	for _, a := range got {
 		byKey[a.Surface+"/"+a.Producer] = a
@@ -541,7 +536,6 @@ func TestAssessApprovalReachability_MCPTaskAPIRequiresSessionProfiling(t *testin
 	cfgNoListen.KillSwitch.APIListen = ""
 	cfgNoListen.KillSwitch.APIToken = "synthetic-operator-token"
 	gotNoListen := cfgNoListen.AssessApprovalReachability(ApprovalReachabilityContext{
-		StdinIsTerminal:           false,
 		RuntimeSurface:            "mcp_http_listener",
 		MCPListenerAuthConfigured: &authTrue,
 	})
@@ -552,7 +546,6 @@ func TestAssessApprovalReachability_MCPTaskAPIRequiresSessionProfiling(t *testin
 	cfgWithListen := cfgNoListen.Clone()
 	cfgWithListen.KillSwitch.APIListen = "127.0.0.1:9999"
 	gotWithListen := cfgWithListen.AssessApprovalReachability(ApprovalReachabilityContext{
-		StdinIsTerminal:           false,
 		RuntimeSurface:            "mcp_http_listener",
 		MCPListenerAuthConfigured: &authTrue,
 	})
@@ -685,7 +678,6 @@ func TestAssessApprovalReachability_MCPHTTPListenerRequiresCallerAuth(t *testing
 				tc.setup(cfg)
 			}
 			got := cfg.AssessApprovalReachability(ApprovalReachabilityContext{
-				StdinIsTerminal:           false,
 				RuntimeSurface:            "mcp_http_listener",
 				MCPTaskAPIConfigured:      tc.taskAPI,
 				MCPListenerAuthConfigured: tc.listenerAuth,
@@ -721,5 +713,33 @@ func TestValidate_LegacyAskActionsLoadWithDeprecationWarnings(t *testing.T) {
 	}
 	if !sawResp || !sawBase {
 		t.Fatalf("expected deprecation warnings for response_scanning.action and behavioral_baseline.deviation_action, got: %+v", warnings)
+	}
+}
+
+func TestAssessApprovalReachability_MCPBaselineAskAuditModeObserved(t *testing.T) {
+	cfg := Defaults()
+	enforce := false
+	cfg.Enforce = &enforce
+	cfg.Taint.Enabled = false
+	cfg.SessionProfiling.Enabled = true
+	cfg.BehavioralBaseline.Enabled = true
+	cfg.BehavioralBaseline.ProfileDir = t.TempDir()
+	cfg.BehavioralBaseline.DeviationAction = ActionAsk
+	cfg.MCPInputScanning.Enabled = true
+	cfg.MCPInputScanning.Action = ActionWarn
+
+	got := cfg.AssessApprovalReachability(ApprovalReachabilityContext{})
+	byKey := make(map[string]ApprovalSurfaceAssessment, len(got))
+	for _, a := range got {
+		byKey[a.Surface+"/"+a.Producer] = a
+	}
+	for _, surface := range []string{"mcp_stdio", "mcp_http_upstream", "mcp_http_listener", "mcp_ws"} {
+		a, ok := byKey[surface+"/mcp_input_or_baseline"]
+		if !ok {
+			t.Fatalf("missing %s/mcp_input_or_baseline", surface)
+		}
+		if !a.AuditObserved || !strings.Contains(a.Detail, "observed as warn while enforce=false") {
+			t.Errorf("%s audit baseline ask = %+v, want AuditObserved=true with audit-mode detail", surface, a)
+		}
 	}
 }

@@ -1571,7 +1571,6 @@ func (p *Proxy) handleForwardHTTP(w http.ResponseWriter, r *http.Request) {
 	r = settleUnknownLengthBody(r, unknownLengthBodyWait)
 	forwardTaint := evaluateHTTPTaskTaint(cfg, forwardRec, r.Method, r.URL, requestHasBody(r), &forwardTask)
 	forwardTaintDeferred := shouldBufferBodyForMCPHTTPTaint(cfg, r)
-	forwardRequiresReauth := false
 
 	// Airlock action classification for forward proxy. Admission reads the same
 	// CEE-safe session the writer raised; that key is carried into redirect
@@ -2764,18 +2763,17 @@ func (p *Proxy) handleForwardHTTP(w http.ResponseWriter, r *http.Request) {
 		forwardTask.snapshotPreSendHeader(outReq)
 		policyHash := envelope.PolicyHashFromHex(cfg.CanonicalPolicyHash())
 		if envErr := envEmitter.InjectAndSign(outReq, forwardBodyBytes, envelope.BuildOpts{
-			ActionID:       actionID,
-			Action:         string(receipt.ClassifyHTTP(r.Method)),
-			Verdict:        config.ActionAllow,
-			SideEffect:     string(receipt.SideEffectFromMethod(r.Method)),
-			Actor:          agent,
-			ActorAuth:      id.Auth,
-			SessionTaint:   forwardTaint.Risk.Level.String(),
-			TaskID:         forwardTaint.Task.CurrentTaskID,
-			AuthorityKind:  forwardTaint.Authority.String(),
-			AuthorityRef:   forwardTaint.ActionRef,
-			RequiresReauth: forwardRequiresReauth,
-			PolicyHash:     policyHash,
+			ActionID:      actionID,
+			Action:        string(receipt.ClassifyHTTP(r.Method)),
+			Verdict:       config.ActionAllow,
+			SideEffect:    string(receipt.SideEffectFromMethod(r.Method)),
+			Actor:         agent,
+			ActorAuth:     id.Auth,
+			SessionTaint:  forwardTaint.Risk.Level.String(),
+			TaskID:        forwardTaint.Task.CurrentTaskID,
+			AuthorityKind: forwardTaint.Authority.String(),
+			AuthorityRef:  forwardTaint.ActionRef,
+			PolicyHash:    policyHash,
 		}); envErr != nil {
 			blockedErr := newEnvelopeBlockedRequest(envErr)
 			p.logger.LogBlocked(actx, blockedErr.layer, blockedErr.detail)
@@ -2944,7 +2942,6 @@ func (p *Proxy) handleForwardHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		after, reason := forwardPreSendTaintRecheck(recheckCfg, forwardRec, outReq, forwardBodyBytes, &forwardTask, taintAdmission{
 			decision:           forwardTaint,
-			reauthorized:       forwardRequiresReauth,
 			ingress:            taintIngress,
 			ingressHasTrailers: hasRequestTrailers(r),
 		})

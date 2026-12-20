@@ -294,9 +294,6 @@ func TestEvaluateMCPInputGatesStdio_TaintAskDeterministicBlock(t *testing.T) {
 	if eval.BlockingGate != blockingGateTaintAskDenied {
 		t.Errorf("BlockingGate = %q, want %s", eval.BlockingGate, blockingGateTaintAskDenied)
 	}
-	if eval.TaintApproved {
-		t.Error("TaintApproved = true, want false")
-	}
 	if !eval.TaintDecision.approvalUnavailable {
 		t.Error("approvalUnavailable = false, want true")
 	}

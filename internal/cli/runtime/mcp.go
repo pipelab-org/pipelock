@@ -1908,7 +1908,6 @@ Key-free evidence capture:
 					_, _ = fmt.Fprintf(cmd.ErrOrStderr(), "pipelock: proxying WS upstream %s (%s, input=%s, tools=%s, policy=%s)\n",
 						RedactEndpoint(upstreamURL), formatMCPResponseLogFields(wsOpts), inputAction, toolAction, policyAction)
 					emitApprovalReachabilityNotices(cmd.ErrOrStderr(), "pipelock: approvals: ", cfg, config.ApprovalReachabilityContext{
-						StdinIsTerminal:       false,
 						RuntimeSurface:        "mcp_ws",
 						MCPTaskAPIConfigured:  &taskOperatorAPI,
 						MCPDeferAPIConfigured: &deferOperatorAPI,
@@ -1968,7 +1967,6 @@ Key-free evidence capture:
 				_, _ = fmt.Fprintf(cmd.ErrOrStderr(), "pipelock: proxying upstream %s (%s, input=%s, tools=%s, policy=%s)\n",
 					RedactEndpoint(upstreamURL), formatMCPResponseLogFields(httpOpts), inputAction, toolAction, policyAction)
 				emitApprovalReachabilityNotices(cmd.ErrOrStderr(), "pipelock: approvals: ", cfg, config.ApprovalReachabilityContext{
-					StdinIsTerminal:       false,
 					RuntimeSurface:        "mcp_http_upstream",
 					MCPTaskAPIConfigured:  &taskOperatorAPI,
 					MCPDeferAPIConfigured: &deferOperatorAPI,
@@ -2176,7 +2174,6 @@ Key-free evidence capture:
 					"pipelock: proxying MCP server %v [SANDBOXED] (%s, input=%s, tools=%s, policy=%s, workspace=%s)\n",
 					serverCmd, formatMCPResponseLogFields(proxyOpts), inputAction, toolAction, policyAction, workspace)
 				emitApprovalReachabilityNotices(cmd.ErrOrStderr(), "pipelock: approvals: ", cfg, config.ApprovalReachabilityContext{
-					StdinIsTerminal:       false,
 					RuntimeSurface:        "mcp_stdio",
 					MCPTaskAPIConfigured:  &taskOperatorAPI,
 					MCPDeferAPIConfigured: &deferOperatorAPI,
@@ -2372,7 +2369,6 @@ Key-free evidence capture:
 			_, _ = fmt.Fprintf(cmd.ErrOrStderr(), "pipelock: proxying MCP server %v (%s, input=%s, tools=%s, policy=%s)\n",
 				serverCmd, formatMCPResponseLogFields(proxyOpts), inputAction, toolAction, policyAction)
 			emitApprovalReachabilityNotices(cmd.ErrOrStderr(), "pipelock: approvals: ", cfg, config.ApprovalReachabilityContext{
-				StdinIsTerminal:       false,
 				RuntimeSurface:        "mcp_stdio",
 				MCPTaskAPIConfigured:  &taskOperatorAPI,
 				MCPDeferAPIConfigured: &deferOperatorAPI,

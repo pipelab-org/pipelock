@@ -148,7 +148,7 @@ response:
 | `block` | Reject the response entirely |
 | `strip` | Remove matched text, return the rest |
 | `warn` | Log the finding, return content unchanged |
-| `ask` | Pause for human approval (requires interactive terminal) |
+| `ask` | Deprecated; interactive traffic approval is retired and fails closed as `block` |
 
 ### Normalization Requirements
 

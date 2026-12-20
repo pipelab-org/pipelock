@@ -51,7 +51,7 @@ This is separate from the [OWASP Top 10 for Agentic Applications](owasp-mapping.
 - **Fetch proxy as controlled tool:** in an enforced deployment, the agent's network access is routed through the proxy. Each mediated fetch traverses the ordered URL scanner pipeline.
 - **MCP proxy:** `pipelock mcp proxy` wraps MCP servers and scans tool responses for injection payloads.
 - **Tool description scanning:** `tools/list` responses are scanned for poisoned descriptions containing hidden instructions, file exfiltration directives, or cross-tool manipulation. Rug-pull detection tracks SHA256 hashes per session and alerts on mid-session changes.
-- **HITL approvals:** suspicious requests can trigger human-in-the-loop terminal approval before proceeding.
+- **Deterministic policy and operator overrides:** suspicious requests are blocked deterministically; verified invocations can receive explicit operator session task grants or use opt-in deferred MCP policy.
 
 **Coverage: Strong.** Controls the HTTP fetch tool, scans MCP responses for injection, scans MCP requests for DLP leaks and injection in tool arguments, and detects poisoned tool descriptions. Does not restrict shell/filesystem operations.
 
@@ -132,7 +132,7 @@ This is separate from the [OWASP Top 10 for Agentic Applications](owasp-mapping.
 - **MCP input scanning:** client requests are also scanned for injection patterns and DLP leaks in tool arguments. Catches poisoned payloads being sent *to* tools, not just returned *from* them.
 - **MCP tool scanning:** `tools/list` responses are scanned for poisoned descriptions. SHA256 baseline per session detects rug-pull definition changes.
 - **Response scanning:** fetched web content is scanned with the same injection detector.
-- **Configurable actions:** response scanning supports `block` (reject), `strip` (redact matched text), `warn` (log and pass through), or `ask` (human approval). Input/tool scanning supports `block` or `warn`.
+- **Configurable actions:** response scanning supports `block` (reject), `strip` (redact matched text), or `warn` (log and pass through); legacy `ask` is deprecated and fails closed as `block`. Input/tool scanning supports `block` or `warn`.
 
 **Coverage: Strong.** MCP traffic is scanned bidirectionally (requests, responses, and tool definitions). HTTP channels are scanned for injection.
 
@@ -201,9 +201,9 @@ This is separate from the [OWASP Top 10 for Agentic Applications](owasp-mapping.
 
 **Threat:** Attackers overload human overseers with excessive approval requests to reduce scrutiny.
 
-**Why not yet addressed:** Pipelock's HITL feature (`action: ask`) prompts for human approval, but has no rate limiting or batching of approval requests. High-volume approval flooding could reduce human attention. This is a recognized gap.
+**Why not yet addressed:** Interactive inline approval prompts on traffic are retired (`action: ask` fails closed as `block`), eliminating proxy-driven prompt flooding; rate limiting or batching for external opt-in deferred resolvers remains deployment-owned.
 
-**Roadmap:** Approval rate limiting, auto-escalation thresholds, summary batching.
+**Roadmap:** Summary batching and escalation thresholds for external deferred resolvers.
 
 ### T15: Human Manipulation
 
@@ -223,6 +223,6 @@ Pipelock provides coverage for **12 of 15** threats in the OWASP Agentic AI fram
 - **Not yet addressed (1):** T10
 - **Out of scope (2):** T5, T15
 
-The strongest coverage areas are egress filtering, DLP, audit logging, integrity monitoring, and MCP scanning. The primary gaps are in HITL flood protection (T10), agent identity/authentication (T9), and semantic content analysis (T5/T6).
+The strongest coverage areas are egress filtering, DLP, audit logging, integrity monitoring, and MCP scanning. The primary gaps are in external deferred-resolver batching (T10), agent identity/authentication (T9), and semantic content analysis (T5/T6).
 
 For coverage of the OWASP Top 10 for Agentic Applications (ASI01-ASI10), see [owasp-mapping.md](owasp-mapping.md). For a competitive feature comparison, see [comparison.md](comparison.md).

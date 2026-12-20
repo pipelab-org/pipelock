@@ -282,7 +282,7 @@ func TestApprovalBaseline_FreshInstallHTTP(t *testing.T) {
 		cfg.ForwardProxy.Enabled = true
 		cfg.TLSInterception.Enabled = false
 		cfg.WebSocketProxy.Enabled = true
-		assessments := cfg.AssessApprovalReachability(config.ApprovalReachabilityContext{StdinIsTerminal: false})
+		assessments := cfg.AssessApprovalReachability(config.ApprovalReachabilityContext{})
 		seen := map[string]config.ApprovalAnswerability{}
 		for _, a := range assessments {
 			seen[a.Surface+"/"+a.Producer] = a.Answerability
