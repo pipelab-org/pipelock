@@ -27,6 +27,7 @@ class FirstRequest(unittest.TestCase):
             )
             self.assertEqual(list(Path(tmp).iterdir()), [])
             self.assertIn("Other traffic is untested", result.stdout)
+            self.assertIn("their requests may be logged", result.stdout)
             self.assertNotIn("PRIVATE KEY", result.stdout + result.stderr)
             return result
 
@@ -315,6 +316,38 @@ with patch("subprocess.Popen", start), patch("ssl.SSLContext.load_cert_chain"):
         proxy.wait.return_value = 1
         with self.assertRaises(RuntimeError):
             demo.stop(proxy)
+
+    def test_signal_during_argument_exit(self):
+        original = demo.argparse.ArgumentParser.exit
+
+        def stop(parser, *args, **kwargs):
+            demo.request_stop(signal.SIGTERM, None)
+            original(parser, *args, **kwargs)
+
+        for option in ("--bogus", "--help"):
+            with (
+                self.subTest(option=option),
+                patch.object(demo, "_pending", None),
+                patch.object(demo.argparse.ArgumentParser, "exit", stop),
+                patch.object(sys, "argv", ["demo.py", option]),
+                contextlib.redirect_stdout(io.StringIO()),
+                contextlib.redirect_stderr(io.StringIO()),
+            ):
+                self.assertEqual(demo.main(), 143)
+
+    def test_demo_policy(self):
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            patch.object(demo.ssl.SSLContext, "load_cert_chain"),
+            patch.object(subprocess, "Popen", side_effect=OSError),
+        ):
+            root = Path(tmp)
+            with self.assertRaises(OSError):
+                demo.lookup(root, {}, Mock(), False)
+            config = (root / "config.yaml").read_text()
+            self.assertIn("mode: strict\n", config)
+            self.assertIn(f"api_allowlist: [{demo.HOST}]\n", config)
+            self.assertRegex(config, r"(?s)  connect_ports: \[(\d+)\]\n.*port: \1\}")
 
     def test_invalid_option(self):
         result = subprocess.run([sys.executable, demo.__file__, "--bogus"],

@@ -178,10 +178,13 @@ def lookup(root, env, run, status_only):
         with socket.socket() as sock:
             sock.bind((LOOP, 0))
             port = sock.getsockname()[1]
-        (root / "config.yaml").write_text(f"""fetch_proxy:
+        (root / "config.yaml").write_text(f"""mode: strict
+api_allowlist: [{HOST}]
+fetch_proxy:
   listen: "{LOOP}:{port}"
 forward_proxy:
   enabled: true
+  connect_ports: [{server.server_port}]
 dns:
   host_overrides:
     {HOST}: [{LOOP}]
@@ -323,7 +326,12 @@ Pipelock · Playground book lookup
 
 
 def main():
-    code = run_cli()
+    try:
+        code = run_cli()
+    except SystemExit:
+        if _pending is None:
+            raise
+        return 128 + _pending
     return 128 + _pending if _pending is not None else code
 
 
@@ -337,7 +345,9 @@ def run_cli():
     if args.report and (args.report.exists() or not args.report.parent.is_dir()):
         print(NO_SUMMARY, file=sys.stderr)
         return 4
-    print("Playground demo - The scripted agent will make one local book lookup. Temporary keys and a signed log are "
+    print("Playground demo - The scripted agent will make one local book lookup. "
+          "Other programs on this machine can reach the temporary proxy and their requests may be logged. "
+          "Temporary keys and a signed log are "
           "removed on normal exit. A forced kill can leave a proxy and files behind. "
           "Your system trust settings stay unchanged.", flush=True)
     result = run_demo(args.status_only)
