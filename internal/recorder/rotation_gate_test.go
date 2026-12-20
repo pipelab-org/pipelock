@@ -412,8 +412,13 @@ func TestConcurrentCheckpointsWaitingForRotationEmitOneNonEmptyCheckpoint(t *tes
 	rec.mu.Unlock()
 
 	for range 2 {
-		if err := <-results; err != nil {
-			t.Fatalf("maintenance: %v", err)
+		select {
+		case err := <-results:
+			if err != nil {
+				t.Fatalf("maintenance: %v", err)
+			}
+		case <-time.After(testwait.Deadline(10 * time.Second)):
+			t.Fatal("maintenance caller never finished")
 		}
 	}
 	entries, _ := readSessionFiles(t, rec.Dir(), session)
@@ -487,8 +492,13 @@ func TestDirectCheckpointLockedSkipsWhenClearedDuringRotationWait(t *testing.T) 
 	rec.rotating = false
 	rec.durableCond.Broadcast()
 	rec.mu.Unlock()
-	if err := <-done; err != nil {
-		t.Fatalf("checkpointLocked: %v", err)
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("checkpointLocked: %v", err)
+		}
+	case <-time.After(testwait.Deadline(10 * time.Second)):
+		t.Fatal("checkpointLocked never finished")
 	}
 	entries, _ := readSessionFiles(t, rec.Dir(), session)
 	for _, e := range entries {
@@ -565,10 +575,10 @@ func TestCheckpointWaitsForPendingDurabilityAfterRotation(t *testing.T) {
 		t.Fatal("checkpointLocked never waited for pending durability after rotation")
 	}
 
-	// Fail durability and release the pending count: checkpoint must fail closed.
+	// R8: latch durability failure while pending count is STILL > 0 and
+	// verify checkpointLocked fails closed promptly without waiting for drain.
 	rec.mu.Lock()
 	rec.durableFailure = errors.New("post-rotation sync failed")
-	delete(rec.durablePending, gen)
 	rec.durableCond.Broadcast()
 	rec.mu.Unlock()
 
@@ -578,7 +588,7 @@ func TestCheckpointWaitsForPendingDurabilityAfterRotation(t *testing.T) {
 			t.Fatalf("checkpointLocked err = %v, want ErrDurabilityInherited", err)
 		}
 	case <-time.After(testwait.Deadline(10 * time.Second)):
-		t.Fatal("checkpointLocked never returned after durability failure")
+		t.Fatal("checkpointLocked did not fail closed promptly on durability failure")
 	}
 }
 
@@ -633,8 +643,13 @@ func TestPostRecordMaintenanceSkipsBelowThresholdAfterRotation(t *testing.T) {
 	rec.durableCond.Broadcast()
 	rec.mu.Unlock()
 
-	if err := <-done; err != nil {
-		t.Fatalf("maintenance: %v", err)
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("maintenance: %v", err)
+		}
+	case <-time.After(testwait.Deadline(10 * time.Second)):
+		t.Fatal("maintenance never finished")
 	}
 	entries, _ := readSessionFiles(t, rec.Dir(), session)
 	for _, e := range entries {
@@ -694,6 +709,10 @@ func TestFailedRotationSyncRefusesOrdinaryRotatingWriter(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() {
+		unblock()
+		_ = pending.Wait()
+	})
 	select {
 	case <-syncStarted:
 	case <-time.After(testwait.Deadline(5 * time.Second)):
@@ -722,8 +741,13 @@ func TestFailedRotationSyncRefusesOrdinaryRotatingWriter(t *testing.T) {
 	if err := pending.Wait(); !errors.Is(err, ErrDurability) {
 		t.Fatalf("pending ticket err = %v, want ErrDurability", err)
 	}
-	if err := <-rotating; !errors.Is(err, ErrDurabilityInherited) {
-		t.Fatalf("rotating ordinary Record err = %v, want ErrDurabilityInherited", err)
+	select {
+	case err := <-rotating:
+		if !errors.Is(err, ErrDurabilityInherited) {
+			t.Fatalf("rotating ordinary Record err = %v, want ErrDurabilityInherited", err)
+		}
+	case <-time.After(testwait.Deadline(10 * time.Second)):
+		t.Fatal("rotating ordinary Record never finished")
 	}
 	entries, files := readSessionFiles(t, rec.Dir(), session)
 	if files != 1 {
@@ -783,8 +807,13 @@ func TestPostRecordMaintenanceFailsClosedOnDurabilityFailureAfterCountReset(t *t
 	rec.durableCond.Broadcast()
 	rec.mu.Unlock()
 
-	if err := <-done; !errors.Is(err, ErrDurabilityInherited) {
-		t.Fatalf("maintenance err = %v, want ErrDurabilityInherited", err)
+	select {
+	case err := <-done:
+		if !errors.Is(err, ErrDurabilityInherited) {
+			t.Fatalf("maintenance err = %v, want ErrDurabilityInherited", err)
+		}
+	case <-time.After(testwait.Deadline(10 * time.Second)):
+		t.Fatal("maintenance never finished")
 	}
 }
 
@@ -854,6 +883,26 @@ func TestGroupGateSyncFailureLatchesAndRefusesCloseSigning(t *testing.T) {
 			if err := VerifyChain(entries1, pub); err != nil {
 				t.Fatalf("healthy sibling VerifyChain: %v", err)
 			}
+			var cp1 int
+			for _, e := range entries1 {
+				if e.Type != checkpointType {
+					continue
+				}
+				cp1++
+				detailMap, ok := e.Detail.(map[string]any)
+				if !ok {
+					t.Fatalf("healthy sibling checkpoint detail type = %T", e.Detail)
+				}
+				count, _ := detailMap["entry_count"].(float64)
+				firstSeq, _ := detailMap["first_seq"].(float64)
+				lastSeq, _ := detailMap["last_seq"].(float64)
+				if count != 1 || firstSeq != 0 || lastSeq != 0 {
+					t.Fatalf("healthy sibling checkpoint span = count:%v [%v-%v], want count:1 [0-0]", count, firstSeq, lastSeq)
+				}
+			}
+			if cp1 != 1 {
+				t.Fatalf("healthy sibling checkpoints = %d, want 1", cp1)
+			}
 		})
 	}
 }
@@ -905,6 +954,10 @@ func TestDirectoryReplacementDuringSyncSerializesSequences(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() {
+		unblock()
+		_ = pending.Wait()
+	})
 	select {
 	case <-syncStarted:
 	case <-time.After(testwait.Deadline(5 * time.Second)):
@@ -952,11 +1005,21 @@ func TestDirectoryReplacementDuringSyncSerializesSequences(t *testing.T) {
 	if err := pending.Wait(); err != nil {
 		t.Fatalf("pending: %v", err)
 	}
-	if err := <-first; err != nil {
-		t.Fatalf("first: %v", err)
+	select {
+	case err := <-first:
+		if err != nil {
+			t.Fatalf("first: %v", err)
+		}
+	case <-time.After(testwait.Deadline(10 * time.Second)):
+		t.Fatal("first writer never finished")
 	}
-	if err := <-second; err != nil {
-		t.Fatalf("second: %v", err)
+	select {
+	case err := <-second:
+		if err != nil {
+			t.Fatalf("second: %v", err)
+		}
+	case <-time.After(testwait.Deadline(10 * time.Second)):
+		t.Fatal("second writer never finished")
 	}
 	if err := rec.Close(); err != nil {
 		t.Fatalf("Close: %v", err)
@@ -966,6 +1029,352 @@ func TestDirectoryReplacementDuringSyncSerializesSequences(t *testing.T) {
 	all := append(oldEntries, newEntries...)
 	if err := VerifyChain(all); err != nil {
 		t.Fatalf("VerifyChain across directory replacement: %v", err)
+	}
+}
+
+// R6: Concurrent RecoverTornRunSession while a size rotation waits for a
+// failing old-file sync must wait for the rotation to finish so the old writer
+// always fails closed with ErrDurabilityInherited and never writes onto the
+// successor session or creates an inverted checkpoint span.
+func TestSizeRotationFailureSerializesWithConcurrentRecovery(t *testing.T) {
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	rec, err := New(Config{
+		Enabled:            true,
+		Dir:                dir,
+		CheckpointInterval: 100,
+		SignCheckpoints:    true,
+	}, nil, priv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = rec.Close() })
+	session, err := AcquireRunSession(rec, "proxy")
+	if err != nil {
+		t.Fatal(err)
+	}
+	pad := map[string]string{"pad": strings.Repeat("a", 900_000)}
+	big := func() Entry { return Entry{SessionID: session, Type: "test", Detail: pad} }
+	if err := rec.RecordDurable(big()); err != nil {
+		t.Fatal(err)
+	}
+	line := currentFileSize(t, rec)
+	for currentFileSize(t, rec)+line <= MaxEvidenceReadFileBytes {
+		if err := rec.RecordDurable(big()); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	release := make(chan struct{})
+	released := false
+	unblock := func() {
+		if !released {
+			released = true
+			close(release)
+		}
+	}
+	t.Cleanup(unblock)
+	syncStarted := make(chan struct{}, 1)
+	recWait := make(chan struct{}, 2)
+	rec.mu.Lock()
+	oldFile := rec.file
+	rec.fileSync = func(f *os.File) error {
+		if f == oldFile {
+			select {
+			case syncStarted <- struct{}{}:
+			default:
+			}
+			<-release
+			return errors.New("injected recovery race sync fault")
+		}
+		return f.Sync()
+	}
+	rec.rotationWaitHook = func() {
+		select {
+		case recWait <- struct{}{}:
+		default:
+		}
+	}
+	rec.mu.Unlock()
+
+	pending, err := rec.AppendDurableWithReceiptScanPreAdvance(Entry{SessionID: session, Type: "test", Summary: "pending"}, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		unblock()
+		_ = pending.Wait()
+	})
+	select {
+	case <-syncStarted:
+	case <-time.After(testwait.Deadline(5 * time.Second)):
+		t.Fatal("old file sync never started")
+	}
+
+	writerDone := make(chan error, 1)
+	go func() {
+		writerDone <- rec.Record(Entry{SessionID: session, Type: "test", Summary: "stale-rotating", Detail: pad})
+	}()
+	testwait.For(t, 5*time.Second, func() bool {
+		rec.mu.Lock()
+		rot := rec.rotating
+		rec.mu.Unlock()
+		return rot
+	}, "rotating writer never set r.rotating")
+
+	// Start recovery concurrently while r.rotating is true; it must wait at the rotation gate.
+	type recResult struct {
+		next string
+		err  error
+	}
+	recoverDone := make(chan recResult, 1)
+	go func() {
+		next, rerr := rec.RecoverTornRunSession("proxy")
+		recoverDone <- recResult{next: next, err: rerr}
+	}()
+	select {
+	case <-recWait:
+	case res := <-recoverDone:
+		unblock()
+		t.Fatalf("RecoverTornRunSession bypassed rotation gate: next=%q err=%v", res.next, res.err)
+	case <-time.After(testwait.Deadline(10 * time.Second)):
+		unblock()
+		t.Fatal("RecoverTornRunSession never entered rotation gate")
+	}
+
+	unblock()
+	if err := pending.Wait(); !errors.Is(err, ErrDurability) {
+		t.Fatalf("pending err = %v, want ErrDurability", err)
+	}
+	select {
+	case err := <-writerDone:
+		if !errors.Is(err, ErrDurabilityInherited) {
+			t.Fatalf("stale rotating writer err = %v, want ErrDurabilityInherited", err)
+		}
+	case <-time.After(testwait.Deadline(10 * time.Second)):
+		t.Fatal("rotating writer never finished")
+	}
+	var nextSession string
+	select {
+	case res := <-recoverDone:
+		if res.err != nil {
+			t.Fatalf("RecoverTornRunSession: %v", res.err)
+		}
+		nextSession = res.next
+	case <-time.After(testwait.Deadline(10 * time.Second)):
+		t.Fatal("RecoverTornRunSession never finished")
+	}
+
+	// Write a fresh entry in the recovered session and close cleanly.
+	if err := rec.Record(Entry{SessionID: nextSession, Type: "test", Summary: "recovered-ok"}); err != nil {
+		t.Fatalf("recovered Record: %v", err)
+	}
+	if err := rec.Close(); err != nil {
+		t.Fatalf("Close after recovery: %v", err)
+	}
+
+	oldEntries, oldFiles := readSessionFiles(t, dir, session)
+	if oldFiles != 1 {
+		t.Fatalf("old session files = %d, want 1", oldFiles)
+	}
+	for _, e := range oldEntries {
+		if e.Summary == "stale-rotating" || e.Type == checkpointType {
+			t.Fatalf("unexpected entry in failed old session: seq=%d type=%s summary=%q", e.Sequence, e.Type, e.Summary)
+		}
+	}
+	newEntries, _ := readSessionFiles(t, dir, nextSession)
+	if err := VerifyChain(newEntries, pub); err != nil {
+		t.Fatalf("recovered session VerifyChain: %v", err)
+	}
+	for _, e := range newEntries {
+		if e.SessionID != nextSession {
+			t.Fatalf("cross-session entry in recovered file: %q != %q", e.SessionID, nextSession)
+		}
+		if e.Type == checkpointType {
+			detailMap, _ := e.Detail.(map[string]any)
+			count, _ := detailMap["entry_count"].(float64)
+			firstSeq, _ := detailMap["first_seq"].(float64)
+			lastSeq, _ := detailMap["last_seq"].(float64)
+			if count != 1 || firstSeq != 0 || lastSeq != 0 {
+				t.Fatalf("recovered checkpoint span = count:%v [%v-%v], want count:1 [0-0]", count, firstSeq, lastSeq)
+			}
+		}
+	}
+}
+
+// R7: When directory replacement encounters both a closeFile verifier error
+// and a failed durable sync, ensureFile must join both errors so
+// ErrDurabilityInherited is never hidden behind the close error.
+func TestDirectoryReplacementJoinsCloseAndDurabilityErrors(t *testing.T) {
+	_, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	rec, err := New(Config{
+		Enabled:            true,
+		Dir:                dir,
+		CheckpointInterval: 100,
+		SignCheckpoints:    true,
+	}, nil, priv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = rec.Close() })
+	sessions := groupSessionIDs(t, 2)
+	if err := rec.AcquireGroupSessions(sessions); err != nil {
+		t.Fatal(err)
+	}
+	if err := rec.SetGroupFileVerifier(func(string, string, os.FileInfo) error {
+		return errors.New("seal fault")
+	}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := rec.RecordDurable(Entry{SessionID: sessions[0], Type: "test", Summary: "seed"}); err != nil {
+		t.Fatal(err)
+	}
+
+	release := make(chan struct{})
+	released := false
+	unblock := func() {
+		if !released {
+			released = true
+			close(release)
+		}
+	}
+	t.Cleanup(unblock)
+	syncStarted := make(chan struct{}, 1)
+	rec.SetSyncForTest(func(f *os.File) error {
+		if strings.Contains(filepath.Base(f.Name()), sessions[0]) {
+			select {
+			case syncStarted <- struct{}{}:
+			default:
+			}
+			<-release
+			return errors.New("injected sync fault")
+		}
+		return f.Sync()
+	})
+	pending, err := rec.AppendDurableWithReceiptScanPreAdvance(Entry{SessionID: sessions[0], Type: "test", Summary: "pending"}, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		unblock()
+		_ = pending.Wait()
+	})
+	select {
+	case <-syncStarted:
+	case <-time.After(testwait.Deadline(5 * time.Second)):
+		t.Fatal("sync never started")
+	}
+
+	movedDir := dir + ".moved"
+	if err := os.Rename(dir, movedDir); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(movedDir) })
+	if err := os.MkdirAll(dir, dirPermissions); err != nil {
+		t.Fatal(err)
+	}
+
+	writeDone := make(chan error, 1)
+	go func() {
+		writeDone <- rec.Record(Entry{SessionID: sessions[0], Type: "test", Summary: "after-swap"})
+	}()
+	testwait.For(t, 5*time.Second, func() bool {
+		rec.mu.Lock()
+		rot := rec.rotating
+		rec.mu.Unlock()
+		return rot
+	}, "writer never entered directory-replacement close")
+
+	unblock()
+	if err := pending.Wait(); !errors.Is(err, ErrDurability) {
+		t.Fatalf("pending err = %v, want ErrDurability", err)
+	}
+	select {
+	case err := <-writeDone:
+		if !errors.Is(err, ErrDurabilityInherited) {
+			t.Fatalf("write err = %v, want ErrDurabilityInherited joined with close error", err)
+		}
+		if !strings.Contains(err.Error(), "seal fault") {
+			t.Fatalf("write err = %v, want preserved close error 'seal fault'", err)
+		}
+	case <-time.After(testwait.Deadline(10 * time.Second)):
+		t.Fatal("writer never finished")
+	}
+}
+
+// R10: FinalizeGroupSessions must latch per-shard durability failure on both
+// pre-checkpoint and post-checkpoint sync errors while sealing healthy shards,
+// and subsequent Close must stay cleanup-only with no extra evidence.
+func TestFinalizeGroupSessionsLatchesPerShardSyncFailure(t *testing.T) {
+	for _, failCall := range []int{1, 2} {
+		t.Run("sync_"+strconv.Itoa(failCall), func(t *testing.T) {
+			pub, priv, err := ed25519.GenerateKey(rand.Reader)
+			if err != nil {
+				t.Fatal(err)
+			}
+			dir := t.TempDir()
+			rec, err := New(Config{
+				Enabled:            true,
+				Dir:                dir,
+				CheckpointInterval: 100,
+				SignCheckpoints:    true,
+			}, nil, priv)
+			if err != nil {
+				t.Fatal(err)
+			}
+			sessions := groupSessionIDs(t, 2)
+			if err := rec.AcquireGroupSessions(sessions); err != nil {
+				t.Fatal(err)
+			}
+			for _, s := range sessions {
+				if err := rec.Record(Entry{SessionID: s, Type: "test", Summary: "entry"}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			shard0Syncs := 0
+			rec.SetSyncForTest(func(f *os.File) error {
+				if strings.Contains(filepath.Base(f.Name()), sessions[0]) {
+					shard0Syncs++
+					if shard0Syncs == failCall {
+						return errors.New("injected finalize sync failure")
+					}
+				}
+				return f.Sync()
+			})
+			if err := rec.FinalizeGroupSessions(); err == nil || !strings.Contains(err.Error(), "injected finalize sync failure") {
+				t.Fatalf("FinalizeGroupSessions err = %v, want injected finalize sync failure", err)
+			}
+			rec.mu.Lock()
+			failed0 := rec.groupSessions[sessions[0]].durableFailure != nil
+			failed1 := rec.groupSessions[sessions[1]].durableFailure != nil
+			rec.mu.Unlock()
+			if !failed0 || failed1 {
+				t.Fatalf("durableFailure latched shard0=%v shard1=%v, want true/false", failed0, failed1)
+			}
+			if err := rec.Close(); err != nil {
+				t.Fatalf("Close after failed finalization: %v", err)
+			}
+			entries1, _ := readSessionFiles(t, dir, sessions[1])
+			if err := VerifyChain(entries1, pub); err != nil {
+				t.Fatalf("healthy shard VerifyChain: %v", err)
+			}
+			var cp1 int
+			for _, e := range entries1 {
+				if e.Type == checkpointType {
+					cp1++
+				}
+			}
+			if cp1 != 1 {
+				t.Fatalf("healthy shard checkpoints = %d, want 1", cp1)
+			}
+		})
 	}
 }
 

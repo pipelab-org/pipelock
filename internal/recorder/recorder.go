@@ -993,6 +993,9 @@ func (r *Recorder) checkedReceiptDetail(detail any, scan *ReceiptScan) (any, err
 // after an entry has already advanced the chain state. The recorder mutex must
 // be held.
 func (r *Recorder) runPostRecordMaintenanceLocked() error {
+	if r.durableFailure != nil {
+		return fmt.Errorf("maintenance refused: %w: %w", ErrDurabilityInherited, r.durableFailure)
+	}
 	if r.sinceCheckpoint < r.checkpointThreshold && r.fileEntryCount < r.cfg.MaxEntriesPerFile {
 		return nil
 	}
@@ -1669,11 +1672,14 @@ func (r *Recorder) ensureFile(sessionID string, seqStart uint64) error {
 		if r.durableCond != nil {
 			r.durableCond.Broadcast()
 		}
+		if r.durableFailure != nil {
+			return errors.Join(fmt.Errorf("closing evidence file after directory replacement: %w: %w", ErrDurabilityInherited, r.durableFailure), err)
+		}
 		if err != nil {
 			return fmt.Errorf("closing evidence file after directory replacement: %w", err)
 		}
-		if r.durableFailure != nil {
-			return fmt.Errorf("closing evidence file after directory replacement: %w: %w", ErrDurabilityInherited, r.durableFailure)
+		if r.sessionID != sessionID {
+			return fmt.Errorf("recorder: session changed during directory replacement (expected %q)", sessionID)
 		}
 		r.fileEntryCount = 0
 	}
@@ -1826,6 +1832,9 @@ func (r *Recorder) ensureEntryCapacityLocked(sessionID string, seq uint64, lineB
 	if err != nil {
 		return err
 	}
+	if r.sessionID != sessionID {
+		return fmt.Errorf("recorder: session changed during rotation (expected %q)", sessionID)
+	}
 	if err := r.ensureFile(sessionID, seq); err != nil {
 		return fmt.Errorf("opening evidence file: %w", err)
 	}
@@ -1934,19 +1943,23 @@ func (r *Recorder) awaitRotationLocked() {
 	}
 }
 
-// awaitMaintenanceReadyLocked waits until neither a size rotation nor a
-// current-file durability sync is in progress. Callers hold mu and must
-// re-check counters and failure state after this returns.
+// awaitMaintenanceReadyLocked waits until no size rotation is in progress and
+// either durability has already failed or no current-file durability sync is
+// pending. Callers hold mu and must re-check failure state and counters after
+// this returns.
 func (r *Recorder) awaitMaintenanceReadyLocked() {
 	if r.durableCond == nil {
 		return
 	}
-	for r.rotating || (r.file != nil && r.durablePending[r.fileGeneration] > 0) {
+	for r.rotating || (r.durableFailure == nil && r.file != nil && r.durablePending[r.fileGeneration] > 0) {
 		if r.rotating {
 			r.awaitRotationLocked()
 			continue
 		}
-		r.waitDurableForCurrentFileLocked()
+		if r.durableWaitHook != nil {
+			r.durableWaitHook()
+		}
+		r.durableCond.Wait()
 	}
 }
 
