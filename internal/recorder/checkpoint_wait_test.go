@@ -42,7 +42,7 @@ func TestCheckpointMaintenanceRechecksAfterDurableWait(t *testing.T) {
 	go func() {
 		rec.mu.Lock()
 		defer rec.mu.Unlock()
-		done <- rec.runPostRecordMaintenanceLocked()
+		done <- rec.runPostRecordMaintenanceLocked("checkpoint-wait")
 	}()
 	// The Cond's unlock proves maintenance already observed the threshold
 	// and is waiting; another writer can now satisfy it first.

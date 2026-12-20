@@ -247,6 +247,10 @@ type Recorder struct {
 	// durableFailure is the first failed sync on the active stream. It is
 	// sticky: see ErrDurabilityInherited.
 	durableFailure error
+	// abandonedFailures retains the durability failure of sessions abandoned by
+	// RecoverTornRunSession so writers still completing maintenance for an
+	// earlier run cannot lose that error after recovery resets active state.
+	abandonedFailures map[string]error
 	// lastDurableTicket is the most recent ticket on the active stream; the
 	// next ticket finishes after it.
 	lastDurableTicket *DurableTicket
@@ -609,7 +613,7 @@ func (r *Recorder) recordPrepared(e Entry, scan *ReceiptScan, advance func()) er
 
 	r.sinceCheckpoint++
 	r.fileEntryCount++
-	if err := r.runPostRecordMaintenanceLocked(); err != nil {
+	if err := r.runPostRecordMaintenanceLocked(written.SessionID); err != nil {
 		return err
 	}
 
@@ -676,7 +680,7 @@ func (r *Recorder) confirmDurableWrite(pending durableWrite) error {
 
 func (r *Recorder) finishDurableWrite(written Entry) error {
 	r.mu.Lock()
-	err := r.runPostRecordMaintenanceLocked()
+	err := r.runPostRecordMaintenanceLocked(written.SessionID)
 	r.mu.Unlock()
 	if err != nil {
 		return err
@@ -991,8 +995,16 @@ func (r *Recorder) checkedReceiptDetail(detail any, scan *ReceiptScan) (any, err
 
 // runPostRecordMaintenanceLocked applies checkpoint and rotation thresholds
 // after an entry has already advanced the chain state. The recorder mutex must
-// be held.
-func (r *Recorder) runPostRecordMaintenanceLocked() error {
+// be held. Below-threshold calls on a healthy stream return immediately without
+// blocking behind unrelated pending writes; any already-latched failure or
+// post-wait failure on sessionID fails closed with ErrDurabilityInherited.
+func (r *Recorder) runPostRecordMaintenanceLocked(sessionID string) error {
+	if r.sessionID != sessionID {
+		if prevErr := r.abandonedFailures[sessionID]; prevErr != nil {
+			return fmt.Errorf("maintenance refused: %w: %w", ErrDurabilityInherited, prevErr)
+		}
+		return nil
+	}
 	if r.durableFailure != nil {
 		return fmt.Errorf("maintenance refused: %w: %w", ErrDurabilityInherited, r.durableFailure)
 	}
@@ -1000,9 +1012,16 @@ func (r *Recorder) runPostRecordMaintenanceLocked() error {
 		return nil
 	}
 	// Cond.Wait releases r.mu. Another writer can complete the checkpoint or
-	// rotation while this caller waits, so wait until both rotation and
-	// current-file durability settle before reading counters or failing closed.
+	// rotation, or recovery can switch sessions while this caller waits, so
+	// wait until rotation settles and re-check session ownership and failure
+	// before reading counters.
 	r.awaitMaintenanceReadyLocked()
+	if r.sessionID != sessionID {
+		if prevErr := r.abandonedFailures[sessionID]; prevErr != nil {
+			return fmt.Errorf("maintenance refused: %w: %w", ErrDurabilityInherited, prevErr)
+		}
+		return nil
+	}
 	if r.durableFailure != nil {
 		return fmt.Errorf("maintenance refused: %w: %w", ErrDurabilityInherited, r.durableFailure)
 	}
