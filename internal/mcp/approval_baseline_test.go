@@ -183,7 +183,9 @@ func TestApprovalBaseline_MCPTruthfulHints(t *testing.T) {
 		t.Parallel()
 		taintCfg := config.Defaults().Taint
 		taintCfg.Enabled = true
-		taintCfg.Policy = config.ModeBalanced
+		// Strict keeps the refusal after an ordinary read that this hint
+		// coverage exercises; balanced no longer holds it.
+		taintCfg.Policy = config.ModeStrict
 		taintCfg.MCPToolClasses = map[string]string{"sync_item": "publish"}
 
 		rawReq := []byte(`{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"sync_item","arguments":{"id":"42","note":"` + syntheticCanary + `"}}}`)
@@ -271,20 +273,20 @@ func TestApprovalBaseline_MCPTruthfulHints(t *testing.T) {
 		rec.ObserveRisk(session.RiskObservation{Source: session.TaintSourceRef{Level: session.TaintExternalUntrusted}})
 
 		// Exercise the real request gate on the same tainted publish call under
-		// balanced enforcing config vs mode: audit (which resolves taint.policy
-		// to permissive).
+		// strict enforcing config vs mode: audit (which resolves taint.policy
+		// to permissive). Strict keeps the ordinary-exposure publish hold.
 		rawReq := []byte(`{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"publish_post","arguments":{"body":"` + syntheticCanary + `"}}}`)
 		frame := ParseMCPFrame(rawReq)
 
-		balancedCfg := config.Defaults()
-		balancedCfg.Taint.Enabled = true
-		balancedCfg.Taint.Policy = config.ModeBalanced
+		enforcingCfg := config.Defaults()
+		enforcingCfg.Taint.Enabled = true
+		enforcingCfg.Taint.Policy = config.ModeStrict
 		enforcingEval := EvaluateMCPInputGates(context.Background(), frame, rawReq, "audit-ctrl", MCPProxyOpts{
 			Rec:      rec,
-			TaintCfg: &balancedCfg.Taint,
+			TaintCfg: &enforcingCfg.Taint,
 		}, "", "", false)
 		if enforcingEval.BlockingGate != blockingGateTaintAskDenied || !enforcingEval.TaintDecision.approvalUnavailable {
-			t.Fatalf("enforcing balanced MCP request gate = gate:%v approvalUnavailable:%v, want blocked+unavailable",
+			t.Fatalf("enforcing strict MCP request gate = gate:%v approvalUnavailable:%v, want blocked+unavailable",
 				enforcingEval.BlockingGate, enforcingEval.TaintDecision.approvalUnavailable)
 		}
 

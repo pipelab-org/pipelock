@@ -536,6 +536,7 @@ func classifyHTTPActionTaint(cfg *config.Config, rec session.Recorder, method st
 			ClassificationConfident: classifiedConfident,
 			CheckTaskPermission:     task != nil,
 			TaskPermissionMatched:   matched,
+			AutomaticRedirect:       opts.automaticRedirect,
 		},
 	)
 	afterHostileEligible := !opts.automaticRedirect && parsedURL.User == nil
@@ -595,7 +596,7 @@ func classifyHTTPActionTaint(cfg *config.Config, rec session.Recorder, method st
 		decision.AfterHostileOverride = true
 		decision.AfterHostileRef = afterHostileRef
 	}
-	if httpEffectUnknownAfterUntrusted(cfg, method, body, mcpClassified, parsedURL, opts, decision) {
+	if httpEffectUnknownAfterUntrusted(cfg, method, body, mcpClassified, parsedURL, decision) {
 		// The request carries bytes to the provider; what the provider does with
 		// them is not something Pipelock can see. Keep the publish-derived
 		// references so explicit overrides and the hostile task check match as
@@ -606,22 +607,17 @@ func classifyHTTPActionTaint(cfg *config.Config, rec session.Recorder, method st
 	return decision
 }
 
-// httpEffectUnknownAfterUntrusted reports whether a balanced-profile publish
-// hold rests only on request shape. RFC 9110 leaves a POST's effect to the
-// target resource and defines GET, HEAD, OPTIONS and TRACE as safe; the IETF
-// QUERY method draft (draft-ietf-httpbis-safe-method-w-body) defines QUERY as
-// safe. A body on those methods does not establish a write. PUT, PATCH and DELETE keep
-// their defined state-changing meaning and stay held, as do configured
-// protected or elevated paths, MCP endpoints and classified MCP calls,
-// automatic redirects, and every decision other than the ordinary
-// untrusted-exposure publish hold. Hostile exposure is governed separately.
-func httpEffectUnknownAfterUntrusted(cfg *config.Config, method string, body, mcpClassified bool, parsedURL *url.URL, opts httpTaintEvalOptions, decision taintDecision) bool {
-	if !body || mcpClassified || opts.automaticRedirect || !cfg.Taint.BalancedTaintPolicy() ||
-		cfg.Taint.MatchesMCPHTTPEndpoint(parsedURL) ||
-		decision.ActionClass != session.ActionClassPublish ||
-		decision.Sensitivity != session.SensitivityNormal ||
-		decision.Risk.Level != session.TaintExternalUntrusted ||
-		decision.Result.Reason != session.TaintExternalPublishAfterUntrustedReason {
+// httpEffectUnknownAfterUntrusted reports whether an allowed balanced-profile
+// publish rests only on request shape, so the receipt must not claim a write.
+// RFC 9110 leaves a POST's effect to the target resource and defines GET, HEAD,
+// OPTIONS and TRACE as safe; the IETF QUERY method draft
+// (draft-ietf-httpbis-safe-method-w-body) defines QUERY as safe. PUT, PATCH and
+// DELETE have a defined state-changing meaning, so they and MCP calls keep the
+// publish class in the record. This only labels a decision the policy matrix
+// already allowed.
+func httpEffectUnknownAfterUntrusted(cfg *config.Config, method string, body, mcpClassified bool, parsedURL *url.URL, decision taintDecision) bool {
+	if !body || mcpClassified || cfg.Taint.MatchesMCPHTTPEndpoint(parsedURL) ||
+		decision.Result.Reason != session.TaintPublishObservedReason {
 		return false
 	}
 	switch strings.ToUpper(method) {
@@ -634,11 +630,12 @@ func httpEffectUnknownAfterUntrusted(cfg *config.Config, method string, body, mc
 
 // bodyOverrideMayDecide reports whether a body-constrained trust override
 // could still change this decision once the body is read: an ordinary ask, or
-// a balanced effect-unknown allow that a matching operator override should
-// decide and record instead.
+// a balanced allow after ordinary exposure that a matching operator override
+// should decide and record instead.
 func bodyOverrideMayDecide(decision taintDecision) bool {
 	return (decision.Result.Decision == session.PolicyAsk && decision.Result.Reason != session.TaskPermissionRequired) ||
-		decision.Result.Reason == session.TaintHTTPEffectUnknownReason
+		decision.Result.Reason == session.TaintHTTPEffectUnknownReason ||
+		decision.Result.Reason == session.TaintPublishObservedReason
 }
 
 // forwardRequestTaskAction binds the emitted URL, end-to-end headers, and

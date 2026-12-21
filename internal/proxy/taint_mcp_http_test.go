@@ -825,7 +825,8 @@ func TestForwardProxyMCPHTTPOversizedBodyForwardedIntact(t *testing.T) {
 	cfg.RequestBodyScanning.Enabled = false
 	cfg.RequestBodyScanning.MaxBodyBytes = 1024
 	cfg.Taint.Enabled = true
-	cfg.Taint.Policy = config.ModeBalanced
+	// Strict keeps the untrusted-exposure publish hold this test exercises.
+	cfg.Taint.Policy = config.ModeStrict
 	cfg.Taint.MCPHTTPEndpoints = []string{upstream.URL + "/mcp"}
 	rec := &SessionState{}
 	p, err := New(cfg, logger, sc, m, WithTaintRecorder(rec))
@@ -876,6 +877,8 @@ func TestMCPHTTPParserDifferentialsFailClosed(t *testing.T) {
 	cfg.Taint.Enabled = true
 	cfg.Taint.Policy = config.ModeBalanced
 	cfg.Taint.MCPHTTPEndpoints = []string{endpoint}
+	strict := cfg.Clone()
+	strict.Taint.Policy = config.ModeStrict
 	bodies := map[string]string{
 		"method case alias":         `{"jsonrpc":"2.0","id":1,"method":"tools/call","Method":"tools/list","params":{"name":"send-mail"}}`,
 		"method escaped duplicate":  `{"jsonrpc":"2.0","id":1,"method":"tools/call","m\u0065thod":"tools/list","params":{"name":"send-mail"}}`,
@@ -891,13 +894,33 @@ func TestMCPHTTPParserDifferentialsFailClosed(t *testing.T) {
 	}
 	for name, body := range bodies {
 		t.Run(name, func(t *testing.T) {
-			rec := &SessionState{}
-			rec.ObserveRisk(session.RiskObservation{Source: session.TaintSourceRef{
-				URL: "https://untrusted.example/page", Kind: "http_response", Level: session.TaintExternalUntrusted,
-			}})
-			got := evaluateHTTPRequestTaint(cfg, rec, newMCPHTTPTestRequest(t, endpoint, body), []byte(body), &forwardTaskAction{subject: "forward:test"}, false)
-			if got.ActionClass != session.ActionClassPublish || got.Result.Decision == session.PolicyAllow {
-				t.Fatalf("class=%s decision=%s (%s), want fail-closed publish refusal", got.ActionClass, got.Result.Decision, got.Result.Reason)
+			observe := func(level session.TaintLevel) *SessionState {
+				rec := &SessionState{}
+				rec.ObserveRisk(session.RiskObservation{Source: session.TaintSourceRef{
+					URL: "https://untrusted.example/page", Kind: "http_response", Level: level,
+				}, PromptHit: level == session.TaintExternalHostile})
+				return rec
+			}
+			// Ordinary exposure under strict, and hostile exposure under
+			// balanced, both refuse the ambiguous body as a publish.
+			for _, refused := range []struct {
+				name  string
+				cfg   *config.Config
+				level session.TaintLevel
+			}{
+				{"strict_untrusted", strict, session.TaintExternalUntrusted},
+				{"balanced_hostile", cfg, session.TaintExternalHostile},
+			} {
+				got := evaluateHTTPRequestTaint(refused.cfg, observe(refused.level), newMCPHTTPTestRequest(t, endpoint, body), []byte(body), &forwardTaskAction{subject: "forward:test"}, false)
+				if got.ActionClass != session.ActionClassPublish || got.Result.Decision == session.PolicyAllow {
+					t.Fatalf("%s: class=%s decision=%s (%s), want fail-closed publish refusal", refused.name, got.ActionClass, got.Result.Decision, got.Result.Reason)
+				}
+			}
+			// Balanced after an ordinary read still classifies it as publish,
+			// never as a read.
+			got := evaluateHTTPRequestTaint(cfg, observe(session.TaintExternalUntrusted), newMCPHTTPTestRequest(t, endpoint, body), []byte(body), &forwardTaskAction{subject: "forward:test"}, false)
+			if got.ActionClass != session.ActionClassPublish || got.Result.Reason == "taint_safe_read_only_action" {
+				t.Fatalf("balanced: class=%s decision=%s (%s), want publish not read-only", got.ActionClass, got.Result.Decision, got.Result.Reason)
 			}
 		})
 	}
@@ -927,15 +950,24 @@ func TestMCPHTTPEndpointsPromoteExternalWritesAndHonorToolClasses(t *testing.T) 
 		return rec
 	}
 
-	// Mutating write tools over remote HTTP MCP promote to publish -> ask in balanced.
+	strict := cfg.Clone()
+	strict.Taint.Policy = config.ModeStrict
+
+	// Mutating write tools over remote HTTP MCP promote to publish: asked under
+	// strict, allowed with the observed reason under balanced after an
+	// ordinary read.
 	for _, body := range []string{
 		`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"create.comment","arguments":{"body":"posted"}}}`,
 		`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"merge_request_update_notes","arguments":{"body":"note"}}}`,
 		`{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"custom_vendor_sync","arguments":{"id":"1"}}}`,
 	} {
-		got := evaluateHTTPRequestTaint(cfg, tainted(), newMCPHTTPTestRequest(t, endpoint, body), []byte(body), &forwardTaskAction{subject: "forward:test"}, false)
+		got := evaluateHTTPRequestTaint(strict, tainted(), newMCPHTTPTestRequest(t, endpoint, body), []byte(body), &forwardTaskAction{subject: "forward:test"}, false)
 		if got.ActionClass != session.ActionClassPublish || got.Result.Decision != session.PolicyAsk {
-			t.Fatalf("body=%s class=%s decision=%s (%s), want publish/ask", body, got.ActionClass, got.Result.Decision, got.Result.Reason)
+			t.Fatalf("strict body=%s class=%s decision=%s (%s), want publish/ask", body, got.ActionClass, got.Result.Decision, got.Result.Reason)
+		}
+		got = evaluateHTTPRequestTaint(cfg, tainted(), newMCPHTTPTestRequest(t, endpoint, body), []byte(body), &forwardTaskAction{subject: "forward:test"}, false)
+		if got.ActionClass != session.ActionClassPublish || got.Result.Decision != session.PolicyAllow || got.Result.Reason != session.TaintPublishObservedReason {
+			t.Fatalf("balanced body=%s class=%s decision=%s (%s), want publish/allow %s", body, got.ActionClass, got.Result.Decision, got.Result.Reason, session.TaintPublishObservedReason)
 		}
 	}
 

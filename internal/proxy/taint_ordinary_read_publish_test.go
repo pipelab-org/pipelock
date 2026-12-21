@@ -1,0 +1,370 @@
+// Copyright 2026 Josh Waldrep
+// SPDX-License-Identifier: Apache-2.0
+
+package proxy
+
+import (
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"strings"
+	"sync/atomic"
+	"testing"
+
+	"github.com/luckyPipewrench/pipelock/internal/config"
+	"github.com/luckyPipewrench/pipelock/internal/session"
+)
+
+// After an ordinary outside read, a balanced session no longer holds a
+// publish-class request. The provider owns authorization for the write.
+// Explicit rules, outbound DLP, hostile exposure and the strict profile
+// still refuse before any upstream call.
+
+const (
+	ordinaryDriveUploadPath = "/v1.0/me/drive/root:/Folder/File.txt:/content?@microsoft.graph.conflictBehavior=fail"
+	ordinaryDriveItemPath   = "/v1.0/drives/drive-1/items/item-1/content"
+	ordinaryDrivePatchPath  = "/v1.0/me/drive/items/item-1"
+	ordinaryRecordPath      = "/records/1"
+	ordinaryPutBody         = `{"name":"x"}`
+	ordinaryBlockedStatus   = http.StatusForbidden
+	ordinaryOnlyUpstream    = int32(1)
+	ordinaryIfMatchHeader   = "If-Match"
+	ordinaryIfMatchValue    = `"etag-1"`
+)
+
+type ordinaryPublishCase struct {
+	name, method, path, body string
+	header                   http.Header
+}
+
+func ordinaryPublishCases() []ordinaryPublishCase {
+	return []ordinaryPublishCase{
+		{name: "graph_upload_colon_path", method: http.MethodPut, path: ordinaryDriveUploadPath, body: ordinaryPutBody},
+		{name: "graph_content_if_match", method: http.MethodPut, path: ordinaryDriveItemPath, body: ordinaryPutBody, header: http.Header{ordinaryIfMatchHeader: {ordinaryIfMatchValue}}},
+		{name: "graph_item_patch", method: http.MethodPatch, path: ordinaryDrivePatchPath, body: ordinaryPutBody},
+		{name: "delete_record", method: http.MethodDelete, path: ordinaryRecordPath},
+	}
+}
+
+// sendHeaders is send with extra request headers.
+func (f *effectFixture) sendHeaders(method, target, body string, header http.Header) (int, string, int32) {
+	f.t.Helper()
+	before := f.calls.Load()
+	req, err := http.NewRequestWithContext(f.t.Context(), method, target, strings.NewReader(body))
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	req.Close = true
+	if body != "" {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	for k, v := range header {
+		req.Header[k] = v
+	}
+	resp, err := f.client.Do(req)
+	if err != nil {
+		return 0, err.Error(), f.calls.Load() - before
+	}
+	out, err := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	return resp.StatusCode, string(out), f.calls.Load() - before
+}
+
+func (f *effectFixture) expectHeaders(step string, c ordinaryPublishCase, body string, wantStatus int, wantUpstream int32) {
+	f.t.Helper()
+	status, out, upstream := f.sendHeaders(c.method, f.bizBase+c.path, body, c.header)
+	if status != wantStatus || upstream != wantUpstream {
+		f.t.Fatalf("%s: status=%d upstream=%d, want status=%d upstream=%d; body=%q risk=%+v",
+			step, status, upstream, wantStatus, wantUpstream, out, f.rec.(session.RiskState).RiskSnapshot())
+	}
+}
+
+func (f *effectFixture) makeHostile() {
+	f.t.Helper()
+	f.rec.(session.RiskState).ObserveRisk(session.ClassifyMCPResponseFindings("fixture-evidence", true,
+		[]session.HostileFindingKind{session.FindingInspectionIncomplete}).WithContentFindingsAsWarnings())
+	if got := f.rec.(session.RiskState).RiskSnapshot().Level; got != session.TaintExternalHostile {
+		f.t.Fatalf("exposure=%s, want hostile", got)
+	}
+}
+
+func TestTaintOrdinaryReadPublishReachesUpstreamIntercept(t *testing.T) {
+	f := newEffectFixture(t, config.ModeBalanced, nil)
+	f.readOutside()
+	for _, c := range ordinaryPublishCases() {
+		f.expectHeaders(c.name, c, c.body, http.StatusOK, ordinaryOnlyUpstream)
+		if got := f.rec.(session.RiskState).RiskSnapshot().Level; got != session.TaintExternalUntrusted {
+			t.Fatalf("%s: recorded taint level=%s, want %s", c.name, got, session.TaintExternalUntrusted)
+		}
+	}
+
+	// Controls on the same session, each refused with zero upstream calls.
+	secretBody := `{"name":"` + effectSecret() + `"}`
+	put := ordinaryPublishCases()[0]
+	f.expectHeaders("outbound DLP", put, secretBody, ordinaryBlockedStatus, 0)
+	if got := f.rec.(session.RiskState).RiskSnapshot().Level; got != session.TaintExternalUntrusted {
+		t.Fatalf("DLP refusal changed exposure to %s", got)
+	}
+
+	f.makeHostile()
+	f.expectHeaders("PUT after hostile exposure", put, put.body, ordinaryBlockedStatus, 0)
+
+	chain := f.verifiedReceipts()
+	counts := map[string]int{}
+	for _, r := range chain {
+		a := r.ActionRecord
+		// A DLP-refused PUT also carries the taint allow, but its verdict is block.
+		if a.TaintDecisionReason != session.TaintPublishObservedReason || a.Verdict != config.ActionAllow {
+			continue
+		}
+		if a.TaintDecision != session.PolicyAllow.String() || a.SessionTaintLevel != session.TaintExternalUntrusted.String() {
+			t.Fatalf("observed-publish receipt = %+v", a)
+		}
+		counts[a.Method]++
+	}
+	for method, want := range map[string]int{http.MethodPut: 2, http.MethodPatch: 1, http.MethodDelete: 1} {
+		if counts[method] != want {
+			t.Fatalf("signed observed-publish receipts for %s = %d, want %d (all=%v)", method, counts[method], want, counts)
+		}
+	}
+}
+
+func TestTaintOrdinaryReadPublishControlsIntercept(t *testing.T) {
+	put := ordinaryPublishCases()[0]
+	del := ordinaryPublishCases()[3]
+
+	t.Run("request_policy_deny", func(t *testing.T) {
+		f := newEffectFixture(t, config.ModeBalanced, func(cfg *config.Config) {
+			cfg.RequestPolicy.Rules = append(cfg.RequestPolicy.Rules, config.RequestPolicyRule{
+				Name: "fixture-deny-delete", Action: config.ActionBlock,
+				Route:  config.RequestPolicyRoute{Hosts: []string{effectBizHost}, Methods: []string{http.MethodDelete}, PathPrefixes: []string{ordinaryRecordPath}},
+				Reason: "fixture deletes require an operator",
+			})
+		})
+		f.readOutside()
+		f.expectHeaders("PUT on the same session", put, put.body, http.StatusOK, ordinaryOnlyUpstream)
+		status, out, upstream := f.sendHeaders(del.method, f.bizBase+del.path, "", nil)
+		if status != ordinaryBlockedStatus || upstream != 0 || !strings.Contains(out, "request policy") {
+			t.Fatalf("explicit DELETE deny: status=%d upstream=%d body=%q", status, upstream, out)
+		}
+	})
+
+	t.Run("strict_profile", func(t *testing.T) {
+		f := newEffectFixture(t, config.ModeStrict, nil)
+		f.readOutside()
+		for _, c := range ordinaryPublishCases() {
+			f.expectHeaders("strict "+c.name, c, c.body, ordinaryBlockedStatus, 0)
+		}
+	})
+}
+
+// The forward path (plain HTTP through the proxy) applies the same decision.
+func TestTaintOrdinaryReadPublishForward(t *testing.T) {
+	type fixture struct {
+		p     *Proxy
+		rec   *SessionState
+		calls *int
+	}
+	newFixture := func(t *testing.T, policy string, configure func(*config.Config)) fixture {
+		t.Helper()
+		calls := 0
+		p := newForwardBoundaryProxy(t, func(cfg *config.Config) {
+			cfg.Taint.Enabled = true
+			cfg.Taint.Policy = policy
+			cfg.RequestBodyScanning.Enabled = true
+			cfg.RequestBodyScanning.Action = config.ActionBlock
+			cfg.DLP.ScanEnv = false
+			if configure != nil {
+				configure(cfg)
+			}
+		}, forwardBoundaryRoundTripper(func(r *http.Request) (*http.Response, error) {
+			calls++
+			return &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": {"application/json"}}, Body: io.NopCloser(strings.NewReader(`{"ok":true}`)), Request: r}, nil
+		}))
+		rec := &SessionState{}
+		WithTaintRecorder(rec)(p)
+		observeHTTPResponseTaint(rec, p.CurrentConfig(), "http://reference.vendor.example/ordinary", "text/plain", "forward_response", false)
+		return fixture{p: p, rec: rec, calls: &calls}
+	}
+	send := func(t *testing.T, f fixture, c ordinaryPublishCase, body string) (int, int) {
+		t.Helper()
+		before := *f.calls
+		req := httptest.NewRequestWithContext(t.Context(), c.method, "http://api.vendor.example"+c.path, strings.NewReader(body))
+		req.RemoteAddr = testRemoteAddr
+		if body != "" {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		for k, v := range c.header {
+			req.Header[k] = v
+		}
+		w := httptest.NewRecorder()
+		f.p.handleForwardHTTP(w, req)
+		return w.Code, *f.calls - before
+	}
+
+	t.Run("balanced_reaches_upstream", func(t *testing.T) {
+		f := newFixture(t, config.ModeBalanced, nil)
+		for _, c := range ordinaryPublishCases() {
+			if status, upstream := send(t, f, c, c.body); status != http.StatusOK || upstream != 1 {
+				t.Fatalf("%s: status=%d upstream=%d, want 200/1", c.name, status, upstream)
+			}
+			if got := f.rec.RiskSnapshot().Level; got != session.TaintExternalUntrusted {
+				t.Fatalf("%s: recorded taint level=%s, want %s", c.name, got, session.TaintExternalUntrusted)
+			}
+		}
+		put := ordinaryPublishCases()[0]
+		if status, upstream := send(t, f, put, `{"name":"`+effectSecret()+`"}`); status != ordinaryBlockedStatus || upstream != 0 {
+			t.Fatalf("outbound DLP: status=%d upstream=%d, want refusal", status, upstream)
+		}
+		f.rec.ObserveRisk(session.ClassifyMCPResponseFindings("fixture-evidence", true,
+			[]session.HostileFindingKind{session.FindingInspectionIncomplete}).WithContentFindingsAsWarnings())
+		if status, upstream := send(t, f, put, put.body); status != ordinaryBlockedStatus || upstream != 0 {
+			t.Fatalf("PUT after hostile exposure: status=%d upstream=%d, want refusal", status, upstream)
+		}
+	})
+
+	t.Run("request_policy_deny", func(t *testing.T) {
+		f := newFixture(t, config.ModeBalanced, func(cfg *config.Config) {
+			cfg.RequestPolicy = config.RequestPolicy{
+				Enabled: true, OnParseError: config.ActionBlock, OnOpaqueOperation: config.ActionBlock,
+				Rules: []config.RequestPolicyRule{{
+					Name: "fixture-deny-delete", Action: config.ActionBlock,
+					Route:  config.RequestPolicyRoute{Hosts: []string{"api.vendor.example"}, Methods: []string{http.MethodDelete}, PathPrefixes: []string{ordinaryRecordPath}},
+					Reason: "fixture deletes require an operator",
+				}},
+			}
+		})
+		put, del := ordinaryPublishCases()[0], ordinaryPublishCases()[3]
+		if status, upstream := send(t, f, put, put.body); status != http.StatusOK || upstream != 1 {
+			t.Fatalf("PUT on the same session: status=%d upstream=%d", status, upstream)
+		}
+		if status, upstream := send(t, f, del, ""); status != ordinaryBlockedStatus || upstream != 0 {
+			t.Fatalf("explicit DELETE deny: status=%d upstream=%d, want refusal", status, upstream)
+		}
+	})
+
+	t.Run("strict_refuses", func(t *testing.T) {
+		f := newFixture(t, config.ModeStrict, nil)
+		for _, c := range ordinaryPublishCases() {
+			if status, upstream := send(t, f, c, c.body); status != ordinaryBlockedStatus || upstream != 0 {
+				t.Fatalf("strict %s: status=%d upstream=%d, want refusal", c.name, status, upstream)
+			}
+		}
+	})
+}
+
+// A configured MCP HTTP endpoint classifies the JSON-RPC call itself. After an
+// ordinary read, balanced lets an unknown or write-named tool call through; a
+// hostile session refuses both.
+func TestTaintOrdinaryReadMCPHTTPEndpointToolCalls(t *testing.T) {
+	const endpoint = "https://mcp.vendor.example/mcp"
+	cfg := config.Defaults()
+	cfg.Taint.Enabled = true
+	cfg.Taint.Policy = config.ModeBalanced
+	cfg.Taint.MCPHTTPEndpoints = []string{endpoint}
+
+	bodies := map[string]string{
+		"unknown_tool":     `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"vendor_frobnicate","arguments":{"id":"1"}}}`,
+		"write_named_tool": `{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"create_item","arguments":{"title":"x"}}}`,
+	}
+	observe := func(level session.TaintLevel) *SessionState {
+		rec := &SessionState{}
+		rec.ObserveRisk(session.RiskObservation{Source: session.TaintSourceRef{
+			URL: "https://untrusted.example/page", Kind: "http_response", Level: level,
+		}, PromptHit: level == session.TaintExternalHostile})
+		return rec
+	}
+	for name, body := range bodies {
+		t.Run(name, func(t *testing.T) {
+			ordinary := observe(session.TaintExternalUntrusted)
+			got := evaluateHTTPRequestTaint(cfg, ordinary, newMCPHTTPTestRequest(t, endpoint, body), []byte(body), &forwardTaskAction{subject: "forward:test"}, false)
+			if got.Result.Decision != session.PolicyAllow || got.Result.Reason != session.TaintPublishObservedReason || got.Risk.Level != session.TaintExternalUntrusted {
+				t.Fatalf("ordinary exposure: class=%s decision=%s (%s) level=%s, want allow %s", got.ActionClass, got.Result.Decision, got.Result.Reason, got.Risk.Level, session.TaintPublishObservedReason)
+			}
+			hostile := observe(session.TaintExternalHostile)
+			got = evaluateHTTPRequestTaint(cfg, hostile, newMCPHTTPTestRequest(t, endpoint, body), []byte(body), &forwardTaskAction{subject: "forward:test"}, false)
+			if got.Result.Decision == session.PolicyAllow {
+				t.Fatalf("hostile exposure: decision=%s (%s), want refusal", got.Result.Decision, got.Result.Reason)
+			}
+			strict := cfg.Clone()
+			strict.Taint.Policy = config.ModeStrict
+			got = evaluateHTTPRequestTaint(strict, observe(session.TaintExternalUntrusted), newMCPHTTPTestRequest(t, endpoint, body), []byte(body), &forwardTaskAction{subject: "forward:test"}, false)
+			if got.Result.Decision != session.PolicyAsk {
+				t.Fatalf("strict: decision=%s (%s), want ask", got.Result.Decision, got.Result.Reason)
+			}
+		})
+	}
+}
+
+// The same two calls through the real forward proxy to a configured endpoint.
+func TestTaintOrdinaryReadMCPHTTPEndpointForward(t *testing.T) {
+	var upstreamCalls atomic.Int32
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		upstreamCalls.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"jsonrpc":"2.0","id":1,"result":{"ok":true}}`)
+	}))
+	defer upstream.Close()
+
+	_, _, cfg, sc, logger, m := testInterceptSetup(t)
+	cfg.Internal = nil
+	cfg.ForwardProxy.Enabled = true
+	cfg.RequestBodyScanning.MaxBodyBytes = 1024 * 1024
+	cfg.Taint.Enabled = true
+	cfg.Taint.Policy = config.ModeBalanced
+	cfg.Taint.MCPHTTPEndpoints = []string{upstream.URL + "/mcp"}
+	rec := &SessionState{}
+	rec.ObserveRisk(session.RiskObservation{Source: session.TaintSourceRef{
+		URL: "https://untrusted.example/page", Kind: "http_response", Level: session.TaintExternalUntrusted,
+	}})
+	p, err := New(cfg, logger, sc, m, WithTaintRecorder(rec))
+	if err != nil {
+		t.Fatalf("proxy.New: %v", err)
+	}
+	t.Cleanup(p.Close)
+	proxySrv := httptest.NewServer(p.Handler())
+	defer proxySrv.Close()
+	proxyURL, err := url.Parse(proxySrv.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	client := &http.Client{Transport: &http.Transport{Proxy: http.ProxyURL(proxyURL)}}
+	send := func(body string) (int, int32) {
+		t.Helper()
+		before := upstreamCalls.Load()
+		req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, upstream.URL+"/mcp", strings.NewReader(body))
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Content-Type", "application/json")
+		resp, err := client.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = resp.Body.Close()
+		return resp.StatusCode, upstreamCalls.Load() - before
+	}
+	calls := []string{
+		`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"vendor_frobnicate","arguments":{"id":"1"}}}`,
+		`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"create_item","arguments":{"title":"x"}}}`,
+	}
+	for _, body := range calls {
+		if status, upstreamN := send(body); status != http.StatusOK || upstreamN != 1 {
+			t.Fatalf("ordinary exposure %s: status=%d upstream=%d, want 200/1", body, status, upstreamN)
+		}
+	}
+	if got := rec.RiskSnapshot().Level; got != session.TaintExternalUntrusted {
+		t.Fatalf("recorded taint level=%s, want %s", got, session.TaintExternalUntrusted)
+	}
+	rec.ObserveRisk(session.ClassifyMCPResponseFindings("fixture-evidence", true,
+		[]session.HostileFindingKind{session.FindingInspectionIncomplete}).WithContentFindingsAsWarnings())
+	for _, body := range calls {
+		if status, upstreamN := send(body); status != http.StatusForbidden || upstreamN != 0 {
+			t.Fatalf("hostile exposure %s: status=%d upstream=%d, want 403/0", body, status, upstreamN)
+		}
+	}
+}

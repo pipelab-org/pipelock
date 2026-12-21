@@ -402,6 +402,9 @@ type PolicyEvaluateOptions struct {
 	ClassificationConfident bool
 	CheckTaskPermission     bool
 	TaskPermissionMatched   bool
+	// AutomaticRedirect marks a request the proxy is about to re-issue to a
+	// destination the agent did not name, so it keeps the publish hold.
+	AutomaticRedirect bool
 }
 
 // RiskState is implemented by session recorders that track taint state.
@@ -515,6 +518,11 @@ const TaintExternalPublishAfterUntrustedReason = "external_publish_after_untrust
 // effect is unknown, so ordinary untrusted exposure does not hold it.
 const TaintHTTPEffectUnknownReason = "http_effect_unknown_after_untrusted_exposure"
 
+// TaintPublishObservedReason records a publish-class action that proceeds under
+// balanced after an ordinary untrusted read. The read is evidence of exposure,
+// not evidence that it steered the action.
+const TaintPublishObservedReason = "external_publish_observed_after_untrusted_exposure"
+
 // Evaluate applies the taint policy matrix for the configured profile.
 func (pm PolicyMatrix) Evaluate(
 	taint TaintLevel,
@@ -590,6 +598,12 @@ func (pm PolicyMatrix) EvaluateWithOptions(
 		}
 	case ActionClassPublish:
 		if authority < AuthorityUserExact {
+			// Same tiers as write above: balanced holds only protected targets,
+			// strict holds everything. Hostile exposure returned earlier.
+			confident := !opts.FailSafeClassification || opts.ClassificationConfident
+			if pm.profileMode() != taintProfileStrict && sensitivity < SensitivityProtected && confident && !opts.AutomaticRedirect {
+				return PolicyDecisionResult{Decision: PolicyAllow, Reason: TaintPublishObservedReason}
+			}
 			return PolicyDecisionResult{Decision: PolicyAsk, Reason: TaintExternalPublishAfterUntrustedReason}
 		}
 	case ActionClassNetwork:

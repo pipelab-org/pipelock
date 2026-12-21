@@ -354,9 +354,16 @@ func TestMCPWatchMutationWithIdentifierArguments(t *testing.T) {
 			if got.Class != session.ActionClassPublish {
 				t.Fatalf("%s: mutation lost: %+v", name, got)
 			}
-			decision := (session.PolicyMatrix{}).EvaluateWithOptions(session.TaintExternalUntrusted, got.Class, got.Sensitivity, session.AuthorityUserBroad, session.PolicyEvaluateOptions{FailSafeClassification: failSafe, ClassificationConfident: got.Confident})
+			opts := session.PolicyEvaluateOptions{FailSafeClassification: failSafe, ClassificationConfident: got.Confident}
+			decision := (session.PolicyMatrix{Profile: "strict"}).EvaluateWithOptions(session.TaintExternalUntrusted, got.Class, got.Sensitivity, session.AuthorityUserBroad, opts)
 			if decision.Decision != session.PolicyAsk {
-				t.Fatalf("%s: mutation allowed: %+v", name, decision)
+				t.Fatalf("%s: mutation allowed under strict: %+v", name, decision)
+			}
+			// Balanced no longer holds an ordinary publish; it must still not
+			// be classified as a read-only action.
+			balanced := (session.PolicyMatrix{}).EvaluateWithOptions(session.TaintExternalUntrusted, got.Class, got.Sensitivity, session.AuthorityUserBroad, opts)
+			if balanced.Reason == "taint_safe_read_only_action" {
+				t.Fatalf("%s: mutation treated as read-only under balanced: %+v", name, balanced)
 			}
 		}
 	}

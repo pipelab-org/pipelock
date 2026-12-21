@@ -32,6 +32,10 @@ import (
 
 const interceptTaintHost = "reference.vendor.example"
 
+// strictTaintPolicy runs a fixture under the strict taint profile, which still
+// holds every publish-class action after an ordinary untrusted read.
+func strictTaintPolicy(cfg *config.Config) { cfg.Taint.Policy = config.ModeStrict }
+
 func newTaintInterceptFixture(t *testing.T, configure func(*config.Config)) (*Proxy, http.Handler, *SessionState, string, *InterceptContext) {
 	t.Helper()
 	upstream := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -79,7 +83,7 @@ func newTaintInterceptFixture(t *testing.T, configure func(*config.Config)) (*Pr
 }
 
 func TestInterceptTaintSharedRecorder(t *testing.T) {
-	p, handler, ordinaryRec, target, _ := newTaintInterceptFixture(t, nil)
+	p, handler, ordinaryRec, target, _ := newTaintInterceptFixture(t, strictTaintPolicy)
 	shared := &SessionState{}
 	WithTaintRecorder(shared)(p)
 	if w := interceptTaintRequest(t, handler, http.MethodGet, target); w.Code != http.StatusOK {
@@ -143,7 +147,7 @@ func TestInterceptTaintResponseExposure(t *testing.T) {
 func TestInterceptTaintPublishParity(t *testing.T) {
 	for _, method := range []string{http.MethodPost, http.MethodPut, http.MethodPatch, http.MethodDelete, "QUERY"} {
 		t.Run(method, func(t *testing.T) {
-			p, handler, rec, target, _ := newTaintInterceptFixture(t, nil)
+			p, handler, rec, target, _ := newTaintInterceptFixture(t, strictTaintPolicy)
 			observeHTTPResponseTaint(rec, p.CurrentConfig(), target, "text/plain", "forward_response", false)
 			u, err := url.Parse(target)
 			if err != nil {
@@ -168,7 +172,7 @@ func TestInterceptTaintGETThenPublish(t *testing.T) {
 		wantStatus            int
 		wantLevel             session.TaintLevel
 	}{
-		{name: "balanced", policy: config.ModeBalanced, wantStatus: http.StatusForbidden, wantLevel: session.TaintExternalUntrusted},
+		{name: "balanced", policy: config.ModeBalanced, wantStatus: http.StatusOK, wantLevel: session.TaintExternalUntrusted},
 		{name: "strict", policy: config.ModeStrict, wantStatus: http.StatusForbidden, wantLevel: session.TaintExternalUntrusted},
 		{name: "permissive", policy: config.ModePermissive, wantStatus: http.StatusOK, wantLevel: session.TaintExternalUntrusted},
 		{name: "allowlisted", policy: config.ModeBalanced, allowlisted: true, wantStatus: http.StatusOK, wantLevel: session.TaintAllowlistedReference},
@@ -427,6 +431,7 @@ func TestInterceptTaintMixedPlaintextAndHTTPSParity(t *testing.T) {
 	for _, direction := range []string{"plaintext_to_https", "https_to_plaintext"} {
 		t.Run(direction, func(t *testing.T) {
 			p, interceptHandler, _, httpsTarget, _ := newTaintInterceptFixture(t, func(cfg *config.Config) {
+				strictTaintPolicy(cfg)
 				cfg.ForwardProxy.Enabled = true
 				cfg.DNS.HostOverrides = map[string][]string{interceptTaintHost: {"127.0.0.1"}}
 				cfg.SSRF.IPAllowlist = []string{"127.0.0.0/8"}
@@ -479,7 +484,7 @@ func TestInterceptTaintMixedPlaintextAndHTTPSParity(t *testing.T) {
 }
 
 func TestInterceptTaintReceiptsVerifyChain(t *testing.T) {
-	p, handler, _, target, _ := newTaintInterceptFixture(t, nil)
+	p, handler, _, target, _ := newTaintInterceptFixture(t, strictTaintPolicy)
 	receipts := newReceiptProxyHelperWithMetrics(t, p.metrics)
 	receipts.emitSessionOpen(t)
 	p.receiptEmitterPtr.Store(receipts.emitter)
@@ -672,6 +677,7 @@ func TestInterceptTaintPreSendRechecksRequiredIntent(t *testing.T) {
 		granted bool
 		rotate  bool
 		method  string
+		strict  bool
 	}{
 		{name: "unchanged"},
 		{name: "granted_unchanged", granted: true},
@@ -680,12 +686,18 @@ func TestInterceptTaintPreSendRechecksRequiredIntent(t *testing.T) {
 		{name: "allowed_get_task_rotated_during_intent", rotate: true, method: http.MethodGet},
 		{name: "allowed_head_task_rotated_during_intent", rotate: true, method: http.MethodHead},
 		{name: "granted_task_rotated_during_intent", granted: true, rotate: true},
-		{name: "untrusted_during_intent", expose: true},
+		// An ordinary read during intent is rechecked and still held under
+		// strict; balanced now lets the request through.
+		{name: "untrusted_during_intent", expose: true, strict: true},
+		{name: "untrusted_during_intent_balanced", expose: true},
 		{name: "hostile_during_intent", expose: true, hostile: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			p, _, _, target, ic := newTaintInterceptFixture(t, func(cfg *config.Config) {
 				cfg.FlightRecorder.RequireReceipts = true
+				if tc.strict {
+					strictTaintPolicy(cfg)
+				}
 			})
 			shared := &SessionState{}
 			shared.BeginNewTask("invocation")
@@ -730,7 +742,7 @@ func TestInterceptTaintPreSendRechecksRequiredIntent(t *testing.T) {
 			if method == "" {
 				method = http.MethodPost
 			}
-			refused := tc.expose || (tc.rotate && tc.granted)
+			refused := (tc.expose && (tc.hostile || tc.strict)) || (tc.rotate && tc.granted)
 			w := interceptTaintRequest(t, handler, method, target)
 			wantStatus, wantCalls := http.StatusOK, 1
 			if refused {

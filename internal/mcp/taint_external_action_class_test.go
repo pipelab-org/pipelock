@@ -38,6 +38,8 @@ func TestExternalVsLocalMCPActionClassification(t *testing.T) {
 	t.Run("remote_external_server_promotes_writes_but_allows_reads", func(t *testing.T) {
 		t.Parallel()
 		cfg := config.Defaults()
+		// Strict keeps the ordinary-exposure publish hold these cases classify against.
+		cfg.Taint.Policy = config.ModeStrict
 		cfg.Taint.MCPToolClasses = map[string]string{"edit_page": "write"}
 		opts := MCPProxyOpts{
 			Scanner:             testScannerWithAction(t, config.ActionWarn),
@@ -59,6 +61,21 @@ func TestExternalVsLocalMCPActionClassification(t *testing.T) {
 			}
 		}
 
+		// Balanced no longer holds the same writes after an ordinary read.
+		balancedCfg := cfg.Clone()
+		balancedCfg.Taint.Policy = config.ModeBalanced
+		balancedOpts := opts
+		balancedOpts.Rec = taintedRecorder()
+		balancedOpts.TaintCfg = &balancedCfg.Taint
+		for _, msg := range []string{
+			`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"create.comment","arguments":{"body":"posted"}}}`,
+			`{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"edit_page","arguments":{"id":"p1","content":"v2"}}}`,
+		} {
+			if blocked := scanHTTPInput([]byte(msg), &bytes.Buffer{}, "sess", "sess", balancedOpts); blocked != nil {
+				t.Fatalf("balanced external write after ordinary read blocked: %+v (%s)", blocked, msg)
+			}
+		}
+
 		// Routine reads on the same external server stay allowed with zero prompts.
 		for _, msg := range []string{
 			`{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"list_issues","arguments":{"owner":"o","repo":"r"}}}`,
@@ -73,6 +90,8 @@ func TestExternalVsLocalMCPActionClassification(t *testing.T) {
 	t.Run("local_stdio_workspace_edits_allowed_while_pinned_saas_tools_ask", func(t *testing.T) {
 		t.Parallel()
 		cfg := config.Defaults()
+		// Strict keeps the ordinary-exposure publish hold these cases classify against.
+		cfg.Taint.Policy = config.ModeStrict
 		opts := MCPProxyOpts{
 			Scanner:             testScannerWithAction(t, config.ActionWarn),
 			Rec:                 taintedRecorder(),
@@ -106,6 +125,8 @@ func TestExternalVsLocalMCPActionClassification(t *testing.T) {
 	t.Run("trusted_mcp_server_and_operator_mcp_tool_classes", func(t *testing.T) {
 		t.Parallel()
 		cfg := config.Defaults()
+		// Strict keeps the ordinary-exposure publish hold these cases classify against.
+		cfg.Taint.Policy = config.ModeStrict
 		cfg.Taint.MCPToolClasses = map[string]string{
 			"reply_to_threads": "publish",
 			"edit_scratch":     "write",

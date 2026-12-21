@@ -989,7 +989,8 @@ func TestProxy_DefaultTaintSessionStore(t *testing.T) {
 
 func TestProxy_TaintStoreRefusesUnapprovedWrite(t *testing.T) {
 	var calls int
-	p := newForwardBoundaryProxy(t, nil, forwardBoundaryRoundTripper(func(*http.Request) (*http.Response, error) {
+	// Strict keeps the ordinary-exposure publish hold this test exercises.
+	p := newForwardBoundaryProxy(t, func(cfg *config.Config) { cfg.Taint.Policy = config.ModeStrict }, forwardBoundaryRoundTripper(func(*http.Request) (*http.Response, error) {
 		calls++
 		return nil, io.ErrUnexpectedEOF
 	}))

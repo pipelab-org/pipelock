@@ -219,6 +219,8 @@ func TestScanHTTPInput_A2ASessionBindingDoesNotUseSameNamedTool(t *testing.T) {
 func TestScanHTTPInput_A2ATaintAskDeniedWithoutApprover(t *testing.T) {
 	sc := testScannerWithAction(t, config.ActionWarn)
 	cfg := config.Defaults()
+	// Strict keeps the ordinary-exposure publish hold this test exercises.
+	cfg.Taint.Policy = config.ModeStrict
 	rec := &taintRecorder{}
 	rec.ObserveRisk(session.RiskObservation{
 		Source: session.TaintSourceRef{
@@ -515,6 +517,8 @@ func TestForwardScannedInput_A2ASessionBindingDoesNotUseSameNamedTool(t *testing
 func TestForwardScannedInput_A2ATaintAskDeniedWithoutApprover(t *testing.T) {
 	sc := testScannerWithAction(t, config.ActionWarn)
 	cfg := config.Defaults()
+	// Strict keeps the ordinary-exposure publish hold this test exercises.
+	cfg.Taint.Policy = config.ModeStrict
 	rec := &taintRecorder{}
 	rec.ObserveRisk(session.RiskObservation{
 		Source: session.TaintSourceRef{
