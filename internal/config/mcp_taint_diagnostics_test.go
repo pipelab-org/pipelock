@@ -161,6 +161,7 @@ func TestPublishedDocsDoNotAdvertiseRetiredTrafficHITL(t *testing.T) {
 		"../../docs/bypass-resistance.md",
 		"../../docs/cli/session.md",
 		"../../docs/guides/claude-code.md",
+		"../../docs/guides/upgrading-to-3.9.md",
 		"../../docs/owasp-mapping.md",
 		"../../docs/owasp-agentic-top15-mapping.md",
 		"../../docs/owasp-llm-top10-mapping.md",
@@ -193,6 +194,8 @@ func TestPublishedDocsDoNotAdvertiseRetiredTrafficHITL(t *testing.T) {
 		"Actions are `block`, `strip`, `warn`, or `ask`",
 		"`warn`, `ask`, or `block`",
 		"The downstream human approval (yes/no) resolving to allow/block",
+		"refused when no approver can answer",
+		"whether approval asks can reach an operator",
 	}
 	for _, path := range docs {
 		raw, err := os.ReadFile(path) //nolint:gosec // static repo doc paths in test table

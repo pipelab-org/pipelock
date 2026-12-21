@@ -5,9 +5,12 @@ package proxy
 
 import (
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -97,9 +100,68 @@ func TestA2AResponseDecisionBlocks_LegacyAskParity(t *testing.T) {
 		cfg.A2AScanning.Action = config.ActionWarn
 		cfg.ResponseScanning.Enabled = true
 		cfg.ResponseScanning.Action = tc.action
-		if got := a2aResponseDecisionBlocks(cfg, finding); got != tc.want {
+		if _, got := a2aResponseDecisionBlocks(cfg, finding); got != tc.want {
 			t.Errorf("a2aResponseDecisionBlocks(response_scanning.action=%q) = %t, want %t", tc.action, got, tc.want)
 		}
+	}
+}
+
+func TestProxyA2AResponseLegacyAskAuditMatrix(t *testing.T) {
+	cases := []struct {
+		name            string
+		enforce         bool
+		a2aAction       string
+		responseEnabled bool
+		responseAction  string
+		wantBlock       bool
+	}{
+		{name: "enforce_true_a2a_warn_resp_ask", enforce: true, a2aAction: config.ActionWarn, responseEnabled: true, responseAction: config.ActionAsk, wantBlock: true},
+		{name: "enforce_true_a2a_block_resp_ask", enforce: true, a2aAction: config.ActionBlock, responseEnabled: true, responseAction: config.ActionAsk, wantBlock: true},
+		{name: "enforce_false_a2a_warn_resp_ask", enforce: false, a2aAction: config.ActionWarn, responseEnabled: true, responseAction: config.ActionAsk, wantBlock: true},
+		{name: "enforce_false_a2a_block_resp_ask", enforce: false, a2aAction: config.ActionBlock, responseEnabled: true, responseAction: config.ActionAsk, wantBlock: true},
+		{name: "enforce_false_a2a_block_resp_disabled", enforce: false, a2aAction: config.ActionBlock, responseEnabled: false, responseAction: config.ActionWarn, wantBlock: false},
+	}
+
+	body := `{"url":"https://blocked.example/message"}`
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			cfgPath := filepath.Join(t.TempDir(), "pipelock.yaml")
+			raw := fmt.Sprintf(
+				"version: 1\nenforce: %t\ninternal: null\nflight_recorder: {enabled: false}\nrequest_body_scanning: {enabled: false}\na2a_scanning:\n  enabled: true\n  action: %s\nresponse_scanning:\n  enabled: %t\n  action: %s\nfetch_proxy:\n  monitoring:\n    blocklist:\n      - blocked.example\n",
+				tc.enforce, tc.a2aAction, tc.responseEnabled, tc.responseAction,
+			)
+			if err := os.WriteFile(cfgPath, []byte(raw), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			cfg, err := config.Load(cfgPath)
+			if err != nil {
+				t.Fatalf("config.Load: %v", err)
+			}
+			cfg.Internal = nil // synthetic peer.example host in local intercept fixture
+
+			finding := mcp.A2AScanResult{Clean: false, Action: tc.a2aAction, Reason: "blocked url"}
+			if _, got := a2aResponseDecisionBlocks(cfg, finding); got != tc.wantBlock {
+				t.Fatalf("a2aResponseDecisionBlocks = %t, want %t", got, tc.wantBlock)
+			}
+
+			for _, transport := range []string{"forward", "intercept"} {
+				t.Run(transport, func(t *testing.T) {
+					w, hits, _ := driveProxyA2AHardening(t, transport, `{"text":"hello"}`, body, "application/a2a+json", cfg)
+					if hits != 1 {
+						t.Fatalf("upstream hits = %d, want 1", hits)
+					}
+					if tc.wantBlock {
+						if w.Code != http.StatusForbidden {
+							t.Fatalf("status = %d, want 403; body=%.300s", w.Code, w.Body.String())
+						}
+					} else {
+						if w.Code != http.StatusOK || w.Body.String() != body {
+							t.Fatalf("status = %d body=%.300s, want 200 with original body", w.Code, w.Body.String())
+						}
+					}
+				})
+			}
+		})
 	}
 }
 

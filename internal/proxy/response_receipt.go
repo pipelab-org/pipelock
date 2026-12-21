@@ -55,19 +55,24 @@ func firstReceiptShard(selected, fallback receipt.EmitOpts) receipt.EmitOpts {
 	return fallback
 }
 
-// a2aResponseDecisionBlocks follows the transport's resolved response policy.
-// Legacy ActionAsk deterministically fails closed on every HTTP transport.
-// Positive signature evidence on an already denied card stays best-effort.
-func a2aResponseDecisionBlocks(cfg *config.Config, result mcp.A2AScanResult) bool {
-	if result.Clean {
-		return false
-	}
+// a2aResponseDecisionBlocks resolves the effective A2A response action and
+// reports whether the finding must block. Enabled legacy response_scanning.action: ask
+// deterministically fails closed across enforce modes (response scanning does
+// not read enforce, so a stricter a2a_scanning.action: block under enforce: false
+// cannot weaken a configured legacy response ask). Positive signature evidence
+// on an already denied card stays best-effort.
+func a2aResponseDecisionBlocks(cfg *config.Config, result mcp.A2AScanResult) (string, bool) {
 	action := result.Action
-	if action == "" {
+	if action == "" && cfg != nil {
 		action = cfg.A2AScanning.Action
 	}
-	if cfg.ResponseScanning.Enabled {
+	if cfg != nil && cfg.ResponseScanning.Enabled {
 		action = config.StricterAction(cfg.ResponseScanning.Action, action)
 	}
-	return action == config.ActionAsk || a2aResultBlocks(cfg, action, result)
+	if result.Clean {
+		return action, false
+	}
+	legacyResponseAsk := cfg != nil && cfg.ResponseScanning.Enabled && cfg.ResponseScanning.Action == config.ActionAsk
+	blocked := legacyResponseAsk || action == config.ActionAsk || a2aResultBlocks(cfg, action, result)
+	return action, blocked
 }

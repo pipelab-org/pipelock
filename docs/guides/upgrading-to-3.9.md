@@ -25,13 +25,13 @@ Prompt-injection wording found in a request body or WebSocket client frame now f
 
 ## Review session taint defaults
 
-`pipelock run` without a config, and hand-written configs that leave taint on and profiling off, now retain session taint as the presets already did. After a client receives a response from a domain outside the taint allowlist, `balanced` and `strict` policies can refuse later write requests to non-allowlisted domains unless an approver or an exact task grant authorizes them.
+`pipelock run` without a config, and hand-written configs that leave taint on and profiling off, now retain session taint as the presets already did. After a client receives a response from a domain outside the taint allowlist, `balanced` and `strict` policies deterministically refuse later protected write requests to non-allowlisted domains unless config policy, an eligible trust override, or an exact task grant authorizes them.
 
 Under `balanced`, a request held only because it carries a body is no longer held after untrusted exposure. That covers a `POST`, or a read method with a body. `PUT`, `PATCH`, `DELETE`, bodyless `POST`, protected and elevated paths, `taint.mcp_http_endpoints` and automatic redirects keep the hold, and `strict` keeps every hold. Under `balanced`, DLP, URL and entropy findings in content the agent reads are recorded as warnings and no longer make the session hostile on their own.
 
-Taint `protected_paths` and `elevated_paths` globs that begin with `*/` now match at any directory depth. Defaults such as `*/.github/workflows/*` therefore cover absolute and nested paths, and writes there need approval after untrusted exposure where path sensitivity decides the outcome.
+Taint `protected_paths` and `elevated_paths` globs that begin with `*/` now match at any directory depth. Defaults such as `*/.github/workflows/*` therefore cover absolute and nested paths, and writes there require explicit authorization (config policy, an eligible trust override, or an exact task grant) after untrusted exposure where path sensitivity decides the outcome.
 
-When no approver is reachable, taint refusals carry a hint for the agent. Run `pipelock doctor` to see, per surface, whether approval asks can reach an operator. See [session taint](../configuration.md#taint-aware-policy-escalation-v21).
+Interactive traffic approval is retired, so taint refusals fail closed immediately and carry a hint for the agent. Run `pipelock doctor` to see, per surface, which policy checks enforce deterministically. See [session taint](../configuration.md#taint-aware-policy-escalation-v21).
 
 ## Forward proxy SNI settings
 

@@ -3669,7 +3669,7 @@ func (p *Proxy) handleForwardHTTP(w http.ResponseWriter, r *http.Request) {
 							RequestID:      requestID,
 							Agent:          agent,
 						}), selectedReceiptShard)
-						if a2aResponseDecisionBlocks(cfg, a2aResult) {
+						if _, blocked := a2aResponseDecisionBlocks(cfg, a2aResult); blocked {
 							emitForwardReceipt(signatureReceipt)
 						} else if err := p.confirmResponseDecision(cfg, signatureReceipt, r.Context()); err != nil {
 							p.recordRequiredReceiptBlock(err, TransportForward)
@@ -3702,19 +3702,13 @@ func (p *Proxy) handleForwardHTTP(w http.ResponseWriter, r *http.Request) {
 				responseFindingKinds = session.MergeFindingKinds(responseFindingKinds, mcp.A2ATaintFindingKinds(a2aResult))
 				observeResponseFindings(responseFindingKinds)
 				hasFinding = true
-				a2aAction := a2aResult.Action
-				if a2aAction == "" {
-					a2aAction = cfg.A2AScanning.Action
-				}
-				if cfg.ResponseScanning.Enabled {
-					a2aAction = config.StricterAction(cfg.ResponseScanning.Action, a2aAction)
-				}
+				a2aAction, a2aBlocked := a2aResponseDecisionBlocks(cfg, a2aResult)
 				a2aReason := a2aResult.Reason
 				if a2aReason == "" {
 					a2aReason = "a2a: response finding"
 				}
 				p.logger.LogAnomaly(actx, "a2a_response", a2aReason, 0)
-				if a2aAction == config.ActionAsk || a2aResultBlocks(cfg, a2aAction, a2aResult) {
+				if a2aBlocked {
 					p.metrics.RecordBlocked(r.URL.Hostname(), "a2a_response", time.Since(start), agentLabel)
 					emitForwardReceipt(withForwardRedaction(receipt.EmitOpts{
 						ActionID:            actionID,
