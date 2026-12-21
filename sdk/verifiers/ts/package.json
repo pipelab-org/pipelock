@@ -40,7 +40,7 @@
     "prepack": "npm run build"
   },
   "dependencies": {
-    "@noble/ed25519": "3.2.0",
+    "@noble/ed25519": "3.3.0",
     "@unicode/unicode-15.0.0": "2.0.2",
     "ajv": "8.20.0",
     "ajv-formats": "3.0.1",
@@ -48,7 +48,7 @@
   },
   "devDependencies": {
     "@types/he": "1.2.3",
-    "@types/node": "26.6.11",
+    "@types/node": "26.6.12",
     "prettier": "3.10.2",
     "typescript": "5.9.3"
   },
