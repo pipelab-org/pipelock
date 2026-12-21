@@ -216,6 +216,7 @@ func (w *walk) zlib(input *contextBytes, depth int) error {
 
 func (w *walk) useEntry() error {
 	if w.entries <= 0 {
+		w.entryLimited = true
 		return w.limit("compressed content exceeds the inspection limit")
 	}
 	w.entries--

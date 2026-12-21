@@ -108,10 +108,10 @@ func TestInspectStreamFormats(t *testing.T) {
 			}
 		})
 	}
-	if got := Inspect(t.Context(), pax, Limits{tarBlockSize - 1, 5}); !got.Limited || got.ReadBytes != tarBlockSize-1 {
+	if got := Inspect(t.Context(), pax, Limits{tarBlockSize - 1, 5}); !got.Limited || got.EntryLimited || got.ReadBytes != tarBlockSize-1 {
 		t.Fatalf("tar header budget = %+v", got)
 	}
-	if got := InspectPrefix(t.Context(), pax, Limits{1 << 20, 5}, 1, 5); !got.Limited || got.Complete {
+	if got := InspectPrefix(t.Context(), pax, Limits{1 << 20, 5}, 1, 5); !got.Limited || !got.EntryLimited || got.Complete {
 		t.Fatalf("tar entry budget = %+v", got)
 	}
 }
@@ -254,9 +254,9 @@ func TestInspectPrefixZIPWeakZlibAndEmbeddedArchive(t *testing.T) {
 	if r := InspectPrefix(t.Context(), hkText, Limits{1 << 20, 5}, 100, 5); !r.Recognized || !r.Complete || !slices.Contains(r.Texts, "HK "+streamNote) {
 		t.Fatalf("HK UTF-8 member in ZIP = %+v", r)
 	}
-	// Entry-budget exhaustion on a valid ZIP must set Limited=true.
-	if r := InspectPrefix(t.Context(), hkText, Limits{1 << 20, 5}, 0, 5); !r.Recognized || r.Complete || !r.Limited {
-		t.Fatalf("ZIP entry-budget exhaustion must be Limited=true: %+v", r)
+	// Entry-budget exhaustion on a valid ZIP must set Limited=true and EntryLimited=true.
+	if r := InspectPrefix(t.Context(), hkText, Limits{1 << 20, 5}, 0, 5); !r.Recognized || r.Complete || !r.Limited || !r.EntryLimited {
+		t.Fatalf("ZIP entry-budget exhaustion must be Limited=true and EntryLimited=true: %+v", r)
 	}
 	// Recursive upload inspection must detect self-extracting archives inside gzip/tar streams.
 	gzipStubRAR := gzipFixture(t, []byte("stubRar!\x1a\x07\x00"), "sfx.bin")

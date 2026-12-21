@@ -25,6 +25,7 @@ func (w *walk) preflight(data []byte) error {
 	if err != nil {
 		if errors.Is(err, errMetadataEntryBudget) {
 			w.limited = true
+			w.entryLimited = true
 		}
 		return err
 	}

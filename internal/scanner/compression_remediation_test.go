@@ -122,14 +122,127 @@ func TestCachedDamagedZlibReplayPreservesTextAndLimit(t *testing.T) {
 	}
 }
 
-func TestSlotLimitRefusesFailClosedEvenUnderUploadContext(t *testing.T) {
-	ctx, _ := WithHTTPUploadCompression(t.Context(), 64<<10)
-	// Decode-slot exhaustion keeps uploadZIPLimit=false so unscanned ZIP members
-	// never bypass core DLP under warn or audit policy.
-	slotIssue := compressionIssue{kind: "ZIP", limited: true}
-	if !slotIssue.refuses(ctx) {
-		t.Fatalf("ZIP decode-slot exhaustion must refuse fail-closed even under upload context: %+v", slotIssue)
+func makeTestZIPBase64(t *testing.T, members []struct{ name, body string }) string {
+	t.Helper()
+	var buf bytes.Buffer
+	zw := zip.NewWriter(&buf)
+	for _, m := range members {
+		f, err := zw.Create(m.name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := f.Write([]byte(m.body)); err != nil {
+			t.Fatal(err)
+		}
 	}
+	if err := zw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return base64.StdEncoding.EncodeToString(buf.Bytes())
+}
+
+func TestUploadZIPEntryBudgetRefusesFailClosed(t *testing.T) {
+	carrier := makeTestZIPBase64(t, []struct{ name, body string }{
+		{"a.txt", "first member"},
+		{"b.txt", "second member"},
+		{"c.txt", "third member"},
+	})
+
+	t.Run("member count exceeding remaining slots fails closed", func(t *testing.T) {
+		ctx, unread := WithHTTPUploadCompression(t.Context(), 64<<10)
+		w := &compressionWalk{ctx: ctx}
+		out := w.expandDLP(nil, carrier, 0, maxDecodeCandidates-2)
+		if len(out) != 0 {
+			t.Fatalf("expected no recovered views when preflight entry budget fails, got %d", len(out))
+		}
+		if !w.issue.limited || w.issue.uploadZIPLimit || !w.issue.refuses(ctx) {
+			t.Fatalf("ZIP entry-budget exhaustion must record mandatory fail-closed refusal: issue=%+v", w.issue)
+		}
+		if got := unread(); got != "" {
+			t.Fatalf("ZIP entry-budget exhaustion must not downgrade to governed upload unread: %q", got)
+		}
+	})
+
+	t.Run("sufficient slots control recovers all members cleanly", func(t *testing.T) {
+		ctx, unread := WithHTTPUploadCompression(t.Context(), 64<<10)
+		w := &compressionWalk{ctx: ctx}
+		out := w.expandDLP(nil, carrier, 0, 0)
+		if w.issue.refuses(ctx) || w.issue.kind != "" || unread() != "" {
+			t.Fatalf("sufficient-slot control failed unexpectedly: issue=%+v unread=%q", w.issue, unread())
+		}
+		var joined strings.Builder
+		for _, item := range out {
+			joined.WriteString(item.text)
+			joined.WriteByte('\n')
+		}
+		for _, want := range []string{"first member", "second member", "third member"} {
+			if !strings.Contains(joined.String(), want) {
+				t.Fatalf("sufficient-slot control missing %q in %q", want, joined.String())
+			}
+		}
+	})
+}
+
+func TestSlotLimitOverflowProducersRefuseFailClosed(t *testing.T) {
+	// One-member ZIP with nonempty name and body yields two nonempty texts,
+	// so it passes 1-entry preflight and then overflows 1 remaining text slot.
+	carrier := makeTestZIPBase64(t, []struct{ name, body string }{
+		{"note.txt", "member payload body"},
+	})
+
+	t.Run("expandDLP slot overflow fails closed under upload context", func(t *testing.T) {
+		ctx, unread := WithHTTPUploadCompression(t.Context(), 64<<10)
+		w := &compressionWalk{ctx: ctx}
+		w.expandDLP(nil, carrier, 0, maxDecodeCandidates-1)
+		if !w.issue.limited || w.issue.uploadZIPLimit || !w.issue.refuses(ctx) {
+			t.Fatalf("expandDLP slot overflow must refuse fail-closed: issue=%+v", w.issue)
+		}
+		if got := unread(); got != "" {
+			t.Fatalf("expandDLP slot overflow must not record governed upload unread: %q", got)
+		}
+	})
+
+	t.Run("expandDLP sufficient slots control", func(t *testing.T) {
+		ctx, unread := WithHTTPUploadCompression(t.Context(), 64<<10)
+		w := &compressionWalk{ctx: ctx}
+		out := w.expandDLP(nil, carrier, 0, maxDecodeCandidates-2)
+		if w.issue.refuses(ctx) || w.issue.kind != "" || unread() != "" {
+			t.Fatalf("expandDLP control failed unexpectedly: issue=%+v unread=%q", w.issue, unread())
+		}
+		if len(out) != 2 {
+			t.Fatalf("expandDLP control recovered %d views, want 2: %+v", len(out), out)
+		}
+	})
+
+	t.Run("expandResponseDecodeStep slot overflow fails closed under upload context", func(t *testing.T) {
+		ctx, unread := WithHTTPUploadCompression(t.Context(), 64<<10)
+		w := &compressionWalk{ctx: ctx}
+		expandResponseDecodeStep(ctx, carrier, responseDecodeStepOptions{
+			compression: w,
+			usedSlots:   maxDecodeCandidates - 1,
+		})
+		if !w.issue.limited || w.issue.uploadZIPLimit || !w.issue.refuses(ctx) {
+			t.Fatalf("expandResponseDecodeStep slot overflow must refuse fail-closed: issue=%+v", w.issue)
+		}
+		if got := unread(); got != "" {
+			t.Fatalf("expandResponseDecodeStep slot overflow must not record governed upload unread: %q", got)
+		}
+	})
+
+	t.Run("expandResponseDecodeStep sufficient slots control", func(t *testing.T) {
+		ctx, unread := WithHTTPUploadCompression(t.Context(), 64<<10)
+		w := &compressionWalk{ctx: ctx}
+		views, outcome := expandResponseDecodeStep(ctx, carrier, responseDecodeStepOptions{
+			compression: w,
+			usedSlots:   maxDecodeCandidates - 2,
+		})
+		if outcome.Canceled != nil || w.issue.refuses(ctx) || w.issue.kind != "" || unread() != "" {
+			t.Fatalf("expandResponseDecodeStep control failed unexpectedly: outcome=%+v issue=%+v unread=%q", outcome, w.issue, unread())
+		}
+		if len(views) < 2 {
+			t.Fatalf("expandResponseDecodeStep control recovered %d views, want >= 2: %+v", len(views), views)
+		}
+	})
 }
 
 func TestNamedGzipPreservesWholeMultilineCarrier(t *testing.T) {

@@ -24,13 +24,14 @@ type Limits struct {
 // Result distinguishes unsupported input from a recognized but incomplete file.
 // Texts remain available on an incomplete read so findings are not lost.
 type Result struct {
-	Type       string
-	Recognized bool
-	Complete   bool
-	Reason     string
-	Texts      []string
-	ReadBytes  int
-	Limited    bool
+	Type         string
+	Recognized   bool
+	Complete     bool
+	Reason       string
+	Texts        []string
+	ReadBytes    int
+	Limited      bool
+	EntryLimited bool
 }
 
 type walk struct {
@@ -43,6 +44,7 @@ type walk struct {
 	recurse       bool
 	documentDepth int
 	limited       bool
+	entryLimited  bool
 }
 
 // Inspect reads raw uploads, including recognized self-extracting archives.
@@ -81,6 +83,7 @@ func inspect(ctx context.Context, data []byte, limits Limits, opts inspectOption
 	r.ReadBytes = limits.MaxBytes - w.remaining
 	r.Complete = err == nil
 	r.Limited = w.limited
+	r.EntryLimited = w.entryLimited
 	if err != nil {
 		r.Reason = err.Error()
 	}

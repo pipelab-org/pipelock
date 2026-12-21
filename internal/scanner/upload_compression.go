@@ -46,6 +46,10 @@ func httpUploadCompressionFrom(ctx context.Context) *uploadCompression {
 	return u
 }
 
+func isUploadZIPLimit(r fileinspect.Result) bool {
+	return r.Recognized && !r.Complete && r.Limited && !r.EntryLimited && strings.HasSuffix(r.Type, "ZIP")
+}
+
 func (u *uploadCompression) read(ctx context.Context, key uploadCompressionRead, raw []byte, limits fileinspect.Limits, entries int) (fileinspect.Result, bool) {
 	u.mu.Lock()
 	defer u.mu.Unlock()
@@ -56,18 +60,19 @@ func (u *uploadCompression) read(ctx context.Context, key uploadCompressionRead,
 				kind = fileinspect.PrefixKind(raw)
 			}
 			limited := fileinspect.Result{
-				Type:       kind,
-				Recognized: read.Recognized || len(read.Texts) > 0,
-				Limited:    true,
-				Texts:      read.Texts,
+				Type:         kind,
+				Recognized:   read.Recognized || len(read.Texts) > 0,
+				Limited:      true,
+				EntryLimited: read.EntryLimited,
+				Texts:        read.Texts,
 			}
-			zipLimit := limited.Recognized && strings.HasSuffix(limited.Type, "ZIP")
+			zipLimit := isUploadZIPLimit(limited)
 			if zipLimit {
 				u.unread.record(compressionIssueFor(limited))
 			}
 			return limited, zipLimit
 		}
-		return read, read.Recognized && !read.Complete && read.Limited && strings.HasSuffix(read.Type, "ZIP")
+		return read, isUploadZIPLimit(read)
 	}
 	kind := fileinspect.PrefixKind(raw)
 	if len(u.reads) >= maxDecodeCandidates && kind != "zlib" {
@@ -79,7 +84,7 @@ func (u *uploadCompression) read(ctx context.Context, key uploadCompressionRead,
 	if ctx.Err() != nil {
 		return read, false
 	}
-	zipLimit := read.Recognized && !read.Complete && read.Limited && strings.HasSuffix(read.Type, "ZIP")
+	zipLimit := isUploadZIPLimit(read)
 	if read.Recognized && !read.Complete && (!read.Limited || zipLimit) {
 		u.unread.record(compressionIssueFor(read))
 	}
