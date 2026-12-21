@@ -649,7 +649,7 @@ pipelock evidence view --receipt-dir ./recorder --trusted-signer file=./keys/fli
 
 Use a fresh output filename each time. Only open the new report in your browser if both commands succeeded. Look for a valid, sealed chain and **Signatures verify** against the trusted key. A readable report marked **Unverified** shows recorded events. It can't verify them for you. Without the trusted key or a complete check, say what you observed and leave verification open. A record marked **unverifiable** sits at or after a break in the chain. Don't rely on it.
 
-The verifier’s **Anchor** line checks signed checkpoints in the recorder. The report’s **Anchored** line checks for a separate inclusion proof. You can verify the signatures and still see **Not anchored**. In that case, the report can’t independently confirm the order of events.
+The verifier's **Anchor** line reports signed checkpoints in the recorder. The offline viewer doesn't check separate inclusion proofs, so it always shows **Not anchored**, even when the signatures verify. That label alone can't tell you whether a separate proof exists. See [Anchoring receipts](receipt-verification.md#anchoring-receipts).
 
 1. Check **Session**. This example has one run. With several runs the viewer can show the first one. If you know the session ID, add `--session ID` to the view command. Otherwise don't assume the default is your run.
 2. Use the browser’s Find command for the tool name, such as `office_hours`. Match **Target** and the time in **Timeline**. Select **Seq** to open **Decision Detail**. In older reports, find **Target** in the details and match the sequence number back to the timeline. A reason of `unclassified` can still have a named target.
