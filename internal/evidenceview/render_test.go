@@ -113,6 +113,7 @@ func TestRenderSingleAgentHTML_DecisionDetailRespectsFieldApplicability(t *testi
 				},
 			},
 			wantFields: []string{
+				"Action ID",
 				"Transport",
 				"Policy Hash",
 				"Action Type",
@@ -148,6 +149,7 @@ func TestRenderSingleAgentHTML_DecisionDetailRespectsFieldApplicability(t *testi
 			record: receipt.ActionRecord{
 				Version:             1,
 				ActionID:            "act-block",
+				DecisionPhase:       receipt.DecisionPhaseOutcome,
 				ActionType:          receipt.ActionRead,
 				Timestamp:           fixedTime,
 				Target:              "https://api.vendor.example/blocked",
@@ -167,6 +169,8 @@ func TestRenderSingleAgentHTML_DecisionDetailRespectsFieldApplicability(t *testi
 				ChainPrevHash:       receipt.GenesisHash,
 			},
 			wantFields: []string{
+				"Action ID",
+				"Decision Phase",
 				"Method",
 				"Layer",
 				"Pattern",
@@ -430,6 +434,7 @@ func TestRenderSingleAgentHTML_EscapesEveryTemplateDataSurface(t *testing.T) {
 				Time:         fixedTime,
 				Verdict:      "block " + scriptPayload,
 				Reason:       "dlp / " + imagePayload,
+				Destination:  "dest " + assetPayload,
 				PrevShort:    "prev-" + scriptPayload,
 				HashShort:    "hash-" + imagePayload,
 				Unverifiable: true,
@@ -438,6 +443,7 @@ func TestRenderSingleAgentHTML_EscapesEveryTemplateDataSurface(t *testing.T) {
 	}
 	explanations := []DecisionExplanation{
 		{
+			ActionID:    "act " + imagePayload,
 			Verdict:     ExplanationField{Present: true, Label: "Verdict", Detail: "block " + scriptPayload},
 			ChainSeq:    ExplanationField{Present: true, Label: "Chain Seq", Detail: "7 " + imagePayload},
 			Pattern:     ExplanationField{Present: true, Label: "Pattern", Detail: "pattern " + scriptPayload},
@@ -481,5 +487,106 @@ func TestRenderSingleAgentHTML_EscapesEveryTemplateDataSurface(t *testing.T) {
 		if strings.Contains(html, banned) {
 			t.Fatalf("rendered HTML contains executable/external asset surface %q: %s", banned, html)
 		}
+	}
+}
+
+func TestTimelineExplanationsMatchWindow(t *testing.T) {
+	rows := []receipt.Receipt{
+		{ActionRecord: receipt.ActionRecord{ActionID: "first", ChainSeq: 0}},
+		{ActionRecord: receipt.ActionRecord{ActionID: "second", ChainSeq: 0}},
+		{ActionRecord: receipt.ActionRecord{ActionID: "last", ChainSeq: 1}},
+	}
+	for _, tc := range []struct {
+		limited bool
+		want    []string
+	}{{true, []string{"first", "second"}}, {false, []string{"second", "last"}}} {
+		ev := SessionEvidenceOf("session", rows, nil, tc.limited, 3, 2)
+		details := ev.TimelineExplanations()
+		if len(details) != len(tc.want) {
+			t.Fatalf("got %d details", len(details))
+		}
+		for i, id := range tc.want {
+			if details[i].ActionID != id {
+				t.Errorf("row %d: got %q, want %q", i, details[i].ActionID, id)
+			}
+		}
+		if len(RedactRaw(ev).TimelineExplanations()) != 0 {
+			t.Error("redacted view retained details")
+		}
+	}
+}
+
+func TestRenderSingleAgentHTML_LimitedViewNote(t *testing.T) {
+	const note = "This view is limited and may omit the outcome."
+	rows := []receipt.Receipt{
+		{ActionRecord: receipt.ActionRecord{ActionID: "first", ChainSeq: 0}},
+		{ActionRecord: receipt.ActionRecord{ActionID: "second", ChainSeq: 1}},
+		{ActionRecord: receipt.ActionRecord{ActionID: "last", ChainSeq: 2}},
+	}
+	for _, tc := range []struct {
+		name          string
+		readLimited   bool
+		timelineLimit int
+		want          bool
+	}{
+		{"first window", true, 2, true},
+		{"latest window", false, 2, true},
+		{"complete", false, 3, false},
+	} {
+		ev := SessionEvidenceOf("session", rows, nil, tc.readLimited, 3, tc.timelineLimit)
+		var buf bytes.Buffer
+		if err := RenderSingleAgentHTML(&buf, ev, ev.TimelineExplanations(), RenderOptions{}); err != nil {
+			t.Fatalf("%s: RenderSingleAgentHTML error: %v", tc.name, err)
+		}
+		if got := strings.Contains(buf.String(), note); got != tc.want {
+			t.Errorf("%s: limited-view note present = %v, want %v", tc.name, got, tc.want)
+		}
+	}
+}
+
+func TestRenderSingleAgentHTML_MarksUnverifiableRecords(t *testing.T) {
+	ev := SessionEvidence{
+		ID:              "session",
+		ReceiptsEnabled: true,
+		Timeline: []TimelineItem{
+			{Seq: 0, Verdict: "allow"},
+			{Seq: 1, Verdict: "block", Unverifiable: true},
+		},
+	}
+	seq := func(n string) ExplanationField { return ExplanationField{Present: true, Detail: n} }
+	// One more detail than timeline rows must still render.
+	details := []DecisionExplanation{
+		{ChainSeq: seq("0"), Verdict: seq("allow")},
+		{ChainSeq: seq("1"), Verdict: seq("block")},
+		{ChainSeq: seq("2"), Verdict: seq("allow")},
+	}
+	var buf bytes.Buffer
+	if err := RenderSingleAgentHTML(&buf, ev, details, RenderOptions{}); err != nil {
+		t.Fatalf("RenderSingleAgentHTML error: %v", err)
+	}
+	html := buf.String()
+	for _, want := range []string{
+		"<strong>block</strong> (unverifiable)",
+		"Overall verdict: block · unverifiable",
+		"An action ID alone cannot resolve an ambiguous match",
+		"An allow without a matching outcome does not confirm completion",
+	} {
+		if !strings.Contains(html, want) {
+			t.Errorf("missing %q", want)
+		}
+	}
+	for _, banned := range []string{"<strong>allow</strong> (unverifiable)", "Overall verdict: allow · unverifiable"} {
+		if strings.Contains(html, banned) {
+			t.Errorf("verifiable record marked %q", banned)
+		}
+	}
+
+	// A row without a detail block must not link to one.
+	buf.Reset()
+	if err := RenderSingleAgentHTML(&buf, ev, details[:1], RenderOptions{}); err != nil {
+		t.Fatalf("RenderSingleAgentHTML error: %v", err)
+	}
+	if html := buf.String(); !strings.Contains(html, `href="#decision-0"`) || strings.Contains(html, `href="#decision-1"`) {
+		t.Error("timeline links do not match the rendered details")
 	}
 }

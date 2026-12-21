@@ -29,6 +29,7 @@ const (
 // it did for one receipt. Every field is independently populated; there is no
 // aggregate verdict beyond the receipt's own Verdict.
 type DecisionExplanation struct {
+	ActionID    string `json:"-"`
 	recordClass explanationRecordClass
 
 	// Core verdict
@@ -184,6 +185,7 @@ func ExplainReceipt(r receipt.Receipt) DecisionExplanation {
 	}
 
 	return DecisionExplanation{
+		ActionID:    ar.ActionID,
 		recordClass: recordClass,
 
 		Verdict:       field("Verdict", ar.Verdict),

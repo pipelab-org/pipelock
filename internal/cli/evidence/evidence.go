@@ -397,24 +397,12 @@ func renderSessionHTML(
 		evidenceview.DashboardTimelineLimit,
 	)
 
-	// Build a seq-to-receipt index so explanations match the timeline window.
-	seqIndex := make(map[uint64]int, len(receipts))
-	for i, r := range receipts {
-		seqIndex[r.ActionRecord.ChainSeq] = i
-	}
-	explanations := make([]evidenceview.DecisionExplanation, len(ev.Timeline))
-	for i, ti := range ev.Timeline {
-		if idx, ok := seqIndex[ti.Seq]; ok {
-			explanations[i] = evidenceview.ExplainReceipt(receipts[idx])
-		}
-	}
-
 	var buf bytes.Buffer
 	renderOpts := evidenceview.RenderOptions{
 		Title:       title,
 		GeneratedAt: time.Now(),
 	}
-	if err := evidenceview.RenderSingleAgentHTML(&buf, ev, explanations, renderOpts); err != nil {
+	if err := evidenceview.RenderSingleAgentHTML(&buf, ev, ev.TimelineExplanations(), renderOpts); err != nil {
 		return nil, err
 	}
 	return buf.Bytes(), nil
