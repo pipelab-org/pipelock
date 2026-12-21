@@ -514,6 +514,34 @@ func TestTimelineExplanationsMatchWindow(t *testing.T) {
 	}
 }
 
+func TestRenderSingleAgentHTML_LimitedViewNote(t *testing.T) {
+	const note = "This view is limited and may omit the outcome."
+	rows := []receipt.Receipt{
+		{ActionRecord: receipt.ActionRecord{ActionID: "first", ChainSeq: 0}},
+		{ActionRecord: receipt.ActionRecord{ActionID: "second", ChainSeq: 1}},
+		{ActionRecord: receipt.ActionRecord{ActionID: "last", ChainSeq: 2}},
+	}
+	for _, tc := range []struct {
+		name          string
+		readLimited   bool
+		timelineLimit int
+		want          bool
+	}{
+		{"first window", true, 2, true},
+		{"latest window", false, 2, true},
+		{"complete", false, 3, false},
+	} {
+		ev := SessionEvidenceOf("session", rows, nil, tc.readLimited, 3, tc.timelineLimit)
+		var buf bytes.Buffer
+		if err := RenderSingleAgentHTML(&buf, ev, ev.TimelineExplanations(), RenderOptions{}); err != nil {
+			t.Fatalf("%s: RenderSingleAgentHTML error: %v", tc.name, err)
+		}
+		if got := strings.Contains(buf.String(), note); got != tc.want {
+			t.Errorf("%s: limited-view note present = %v, want %v", tc.name, got, tc.want)
+		}
+	}
+}
+
 func TestRenderSingleAgentHTML_MarksUnverifiableRecords(t *testing.T) {
 	ev := SessionEvidence{
 		ID:              "session",
@@ -539,6 +567,7 @@ func TestRenderSingleAgentHTML_MarksUnverifiableRecords(t *testing.T) {
 		"<strong>block</strong> (unverifiable)",
 		"Overall verdict: block · unverifiable",
 		"An action ID alone cannot resolve an ambiguous match",
+		"An allow without a matching outcome does not confirm completion",
 	} {
 		if !strings.Contains(html, want) {
 			t.Errorf("missing %q", want)
