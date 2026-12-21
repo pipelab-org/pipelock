@@ -255,19 +255,25 @@ func TestInterceptPageOriginEchoAddsNoChannel(t *testing.T) {
 	}))
 	defer site.Close()
 	h := newWebPlatformHarness(t)
-	for _, referer := range []string{
-		"https://" + strings.ToLower(issuerUnissuedSecret()) + ".vendor.example/",
-		"https://" + strings.ToLower(issuedTestToken()) + ".vendor.example/",
-		"https://q7xm2v9kb4zf8wc3yj6rd1ns5th0lp.vendor.example/",
+	for _, tc := range []struct {
+		referer string
+		// control is the status of the Referer alone. Forwarded header values
+		// get core DLP, so a credential in the Referer host is refused there
+		// too; other values are not entropy scored and pass.
+		control int
+	}{
+		{"https://" + strings.ToLower(issuerUnissuedSecret()) + ".vendor.example/", http.StatusForbidden},
+		{"https://" + strings.ToLower(issuedTestToken()) + ".vendor.example/", http.StatusOK},
+		{"https://q7xm2v9kb4zf8wc3yj6rd1ns5th0lp.vendor.example/", http.StatusOK},
 	} {
+		referer := tc.referer
 		origin := strings.TrimSuffix(referer, "/") + ":443"
 		withEcho := h.do(site, webCaptchaPath+"?co="+captchaOriginValue(origin), "agent-one", http.Header{"Referer": {referer}})
 		withoutEcho := h.do(site, webCaptchaPath+"?co=aHR0cHM6Ly9leGFtcGxl", "agent-one", http.Header{"Referer": {referer}})
-		// The Referer header alone is not entropy scored, so it passes on its
-		// own; that channel exists with or without this rule. Echoing the same
-		// data into the query must not be an easier way to send it.
-		if withoutEcho != http.StatusOK {
-			t.Fatalf("referer %q: control request got %d, want the header alone to pass", referer, withoutEcho)
+		// Echoing the same data into the query must not be an easier way to
+		// send it than the header channel that exists without this rule.
+		if withoutEcho != tc.control {
+			t.Fatalf("referer %q: control request got %d, want %d", referer, withoutEcho, tc.control)
 		}
 		if withEcho != http.StatusForbidden {
 			t.Errorf("referer %q: echoing it into the query got %d, want %d", referer, withEcho, http.StatusForbidden)

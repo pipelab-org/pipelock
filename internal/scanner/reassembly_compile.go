@@ -10,14 +10,19 @@ import (
 
 type assembledSyntaxKey struct{ name, expression string }
 
-// Keep only the most recently compiled syntax, rather than a registry of past
-// configurations. Regex syntax and rule order completely determine the raw
-// automata and shape masks. No scanner, validator, keyword context, finding or
-// inspection budget is retained here.
-var assembledSyntaxCache struct {
-	sync.Mutex
+type assembledSyntaxCacheEntry struct {
 	key  []assembledSyntaxKey
 	plan *assembledPlan
+}
+
+// Keep only the two most recently compiled syntaxes (core floor and latest
+// combined DLP plan), rather than a registry of past configurations. Regex
+// syntax and rule order completely determine the raw automata and shape masks.
+// No scanner, validator, keyword context, finding or inspection budget is
+// retained here.
+var assembledSyntaxCache struct {
+	sync.Mutex
+	entries [2]assembledSyntaxCacheEntry
 }
 
 func newAssembledPlan(p *reassemblyPlan) (*assembledPlan, error) {
@@ -27,18 +32,27 @@ func newAssembledPlan(p *reassemblyPlan) (*assembledPlan, error) {
 	}
 	assembledSyntaxCache.Lock()
 	defer assembledSyntaxCache.Unlock()
-	if assembledSyntaxCache.plan == nil || !slices.Equal(key, assembledSyntaxCache.key) {
+	var cached *assembledPlan
+	switch {
+	case assembledSyntaxCache.entries[0].plan != nil && slices.Equal(key, assembledSyntaxCache.entries[0].key):
+		cached = assembledSyntaxCache.entries[0].plan
+	case assembledSyntaxCache.entries[1].plan != nil && slices.Equal(key, assembledSyntaxCache.entries[1].key):
+		assembledSyntaxCache.entries[0], assembledSyntaxCache.entries[1] = assembledSyntaxCache.entries[1], assembledSyntaxCache.entries[0]
+		cached = assembledSyntaxCache.entries[0].plan
+	default:
 		plan, err := compileAssembledPlan(p)
 		if err != nil {
 			return nil, err
 		}
-		assembledSyntaxCache.key, assembledSyntaxCache.plan = key, plan
+		assembledSyntaxCache.entries[1] = assembledSyntaxCache.entries[0]
+		assembledSyntaxCache.entries[0] = assembledSyntaxCacheEntry{key: key, plan: plan}
+		cached = plan
 	}
 	// Share immutable tables, but bind shape validation and card partitions to
 	// this scanner. Identical regexes can have different validators or policy.
-	a := *assembledSyntaxCache.plan
+	a := *cached
 	a.shapes = make([]*assembledShape, 0, len(a.shapes))
-	for _, template := range assembledSyntaxCache.plan.shapes {
+	for _, template := range cached.shapes {
 		shape := *template
 		pattern := p.patterns[shape.id]
 		if shape.validateRule || pattern.cardPrefixRetry {

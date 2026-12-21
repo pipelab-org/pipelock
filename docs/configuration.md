@@ -631,6 +631,24 @@ Scans request bodies and headers for secret exfiltration and prompt injection be
 
 **Scope:** Forward HTTP proxy (`HTTPS_PROXY` and `HTTP_PROXY` absolute-URI requests), reverse proxy, outbound WebSocket client text messages, fetch handler headers, and intercepted CONNECT tunnels (when `tls_interception.enabled` is true).
 
+Forwarded end-to-end header values receive the immutable core DLP floor in both
+header modes. Headers stripped or rewritten before forwarding (canonical
+hop-by-hop headers other than `Upgrade`, headers nominated by `Connection` other
+than `Upgrade`, plus `Host`, `Content-Length`, and `Accept-Encoding`) do not
+receive that per-value floor. `Upgrade` remains in the default `ignore_headers`
+list for non-core scans in `all` mode, but because reverse-proxy upgrade
+requests can forward it, `Upgrade` still receives per-value core inspection.
+`User-Agent`, `Accept`, and `Content-Type` are forwarded and are not ignored by
+default. In `sensitive` mode,
+non-sensitive headers receive only per-value core inspection, without header-name,
+name+value, or joined cross-header scanning. Listed sensitive headers retain full
+DLP and joined-value inspection. In `all` mode, non-ignored headers also receive
+header-name, name+value, and joined cross-header scanning; ignored forwarded
+headers receive only per-value core inspection. Setting `enabled: false` or
+`scan_headers: false` disables generic HTTP header scanning. The MCP HTTP listener
+retains its mandatory authorization, resume cursor, session, and decoded parameter
+checks independently of these switches.
+
 ```yaml template (date-substitution required)
 request_body_scanning:
   enabled: true
@@ -641,7 +659,7 @@ request_body_scanning:
   max_body_bytes: 5242880   # 5MB; fail-closed above this
   scan_headers: true        # scan request headers for DLP
   issuer_bound_session_cookies: true # skip a cookie returned to the HTTPS origin that issued it (TLS interception only)
-  header_mode: sensitive    # "sensitive" (listed headers) or "all" (everything except ignore list)
+  header_mode: sensitive    # full DLP selection; when header scanning is enabled, forwarded values receive core DLP
   sensitive_headers:
     - Authorization
     - Cookie
@@ -697,9 +715,9 @@ request_body_scanning:
 | `max_body_bytes` | `5242880` | Max body size to buffer. A single gzip, x-gzip, or deflate request body is decoded and scanned, and this limit applies to both the compressed bytes and the decoded bytes. Exceeding either is always blocked (fail-closed) |
 | `scan_headers` | `true` | Scan request headers for DLP patterns |
 | `issuer_bound_session_cookies` | `true` | Leave a Cookie pair out of header DLP when the same session received that exact name and value in a `Set-Cookie` on an intercepted HTTPS response that was delivered, and returns it over HTTPS to the issuing host, or, for a valid `Domain` attribute that is not a public suffix, to a host inside that domain, within the cookie's path and expiry. Pipelock also requires the same port as the issuing response, a restriction browsers do not apply to cookies. The allowance applies only to an operator-established agent identity: a per-agent listener binding, a `source_cidrs` match, or `default_agent_identity`. Without a configured default, requests whose identity is self-declared through the agent header or `?agent=`, or that carry no identity, are scanned in full. With an unbound `default_agent_identity`, header-carrying requests share the default identity's allowance and state bucket; set `default_agent_identity` (or bind listeners) for the allowance to take effect. Every other cookie pair, header, URL and body is scanned as before. The same setting and prerequisites also let a query value through query-value entropy when an intercepted HTTPS response from that host issued it to the same trusted session: a JSON string, an HTML link attribute, or the `Location` header of a 201, 202, 204 or 3xx response (an upload URL or an API's next-page link), plus the exact same-origin paths those responses link to for path-segment entropy, and the origin of an HTML document it served for a page-origin echo in a `Referer` or `Origin` value; that evidence is memory-only and cleared on restart or when any prerequisite is disabled. The setting also enables exact query-replay relief for intercepted HTTPS and forward HTTP. Setting it to `false` removes these allowances. Takes effect only with `request_body_scanning.enabled`, `tls_interception.enabled` and header scanning. Set `false` to scan every cookie and to also score issued query values. Keyed cookie evidence persists across enabled reloads and restarts at `$XDG_STATE_HOME/pipelock/proxy/issuer-cookies.json` (default `~/.local/state/pipelock/proxy/issuer-cookies.json`), mode `0600` in a `0750` directory. Disabled prerequisites reset evidence; a missing, invalid, or unreadable file scans all cookies. A plain unencoded JWT in a `Cookie` header follows `request_body_scanning.action` like any other header finding on every transport, including the critical-severity hard-block floor; this allowance is the only automatic exception for a session cookie. See [false-positive tuning](guides/false-positive-tuning.md#browser-session-cookies-on-intercepted-https). |
-| `header_mode` | `sensitive` | `sensitive`: scan only listed headers. `all`: scan all headers except ignore list |
-| `sensitive_headers` | (see above) | Headers to scan in `sensitive` mode |
-| `ignore_headers` | (hop-by-hop + structural) | Headers to skip in `all` mode |
+| `header_mode` | `sensitive` | `sensitive`: full DLP on listed headers; per-value core DLP on other forwarded headers. `all`: full DLP on non-ignored forwarded headers, including header names, name+value, and joined cross-header representations |
+| `sensitive_headers` | (see above) | Headers receiving full DLP in `sensitive` mode |
+| `ignore_headers` | `Connection`, `Keep-Alive`, `Proxy-Authenticate`, `Te`, `Trailer`, `Transfer-Encoding`, `Upgrade`, `Host`, `Content-Length`, `Accept-Encoding` | Headers to skip for non-core DLP in `all` mode; forwarded values still receive immutable core DLP |
 | `content_entropy_enabled` | `true` | Flag opaque high-entropy body content that matches no credential pattern (data exfiltration with no signature). Applies to request bodies, WebSocket client-to-server frames, and A2A message bodies. |
 | `content_entropy_action` | `warn` | `warn` audits and forwards opaque content; it does not prevent opaque exfiltration. `block` rejects (requires enforce mode). General presets ship `warn`; `strict` and `hostile-model` ship `block`. Entropy-only findings never raise the adaptive score or acquire a stronger action. |
 | `content_entropy_threshold` | `4.5` | Shannon entropy (bits/char) above which a value is flagged. A long all-hex value below this is still flagged as opaque-hex content. |
@@ -1638,9 +1656,11 @@ entry. Listener request-header findings use separate `mcp_header_*` labels:
 text DLP checks selected header names and values, while decoded `Mcp-Param-*`
 values also receive response injection scanning. `Last-Event-ID`,
 `Mcp-Param-*`, and `Mcp-Session-Id` are always selected; `Authorization` is
-selected by default. Other selection follows `request_body_scanning.scan_headers`,
-`header_mode`, `sensitive_headers`, and `ignore_headers`, not the MCP input
-action. A failed
+selected by default. Full DLP on other headers follows
+`request_body_scanning.scan_headers`, `header_mode`, `sensitive_headers`, and
+`ignore_headers` (not the MCP input action), while forwarded listener headers
+retain the immutable core DLP floor whenever `request_body_scanning.enabled` and
+`scan_headers` are on. A failed
 or unparseable MCP response uses `mcp_response_inspection` and an operational
 `block_class`; these events do not report an attack technique.
 Malformed upstream responses are blocked and classified as operational even when a raw fallback detects instruction-like content, matching the input inspection-failure rule.
