@@ -1152,7 +1152,7 @@ func appendActionDowngradeWarnings(warnings *[]ReloadWarning, old, updated *Conf
 	appendActionDowngradeWarning(warnings, "request_policy.on_opaque_operation", old.RequestPolicy.OnOpaqueOperation, updated.RequestPolicy.OnOpaqueOperation)
 	appendActionDowngradeWarning(warnings, "request_policy.on_undecodable_encoding", old.RequestPolicy.OnUndecodableEncoding, updated.RequestPolicy.OnUndecodableEncoding)
 	if old.ResponseScanning.Enabled && updated.ResponseScanning.Enabled {
-		appendActionDowngradeWarning(warnings, "response_scanning.action", old.ResponseScanning.Action, updated.ResponseScanning.Action)
+		appendLegacyAskNormalizedActionDowngradeWarning(warnings, "response_scanning.action", old.ResponseScanning.Action, updated.ResponseScanning.Action)
 	}
 	if old.ResponseScanning.SSEStreaming.Enabled && updated.ResponseScanning.SSEStreaming.Enabled {
 		appendActionDowngradeWarning(warnings, "response_scanning.sse_streaming.action", old.ResponseScanning.SSEStreaming.Action, updated.ResponseScanning.SSEStreaming.Action)
@@ -1285,6 +1285,26 @@ func incompleteCheckAction(p MCPToolPolicy) string {
 
 func appendActionDowngradeWarning(warnings *[]ReloadWarning, field, oldAction, newAction string) {
 	if !actionDowngraded(oldAction, newAction) {
+		return
+	}
+	*warnings = append(*warnings, ReloadWarning{
+		Field:   field,
+		Message: fmt.Sprintf("action downgraded from %s to %s", oldAction, newAction),
+	})
+}
+
+// NormalizeLegacyAskAction maps retired traffic "ask" to its effective
+// deterministic runtime action ("block") for reload-downgrade comparisons on
+// response_scanning.action and behavioral_baseline.deviation_action.
+func NormalizeLegacyAskAction(action string) string {
+	if strings.TrimSpace(action) == ActionAsk {
+		return ActionBlock
+	}
+	return action
+}
+
+func appendLegacyAskNormalizedActionDowngradeWarning(warnings *[]ReloadWarning, field, oldAction, newAction string) {
+	if !actionDowngraded(NormalizeLegacyAskAction(oldAction), NormalizeLegacyAskAction(newAction)) {
 		return
 	}
 	*warnings = append(*warnings, ReloadWarning{

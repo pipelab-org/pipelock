@@ -1109,7 +1109,10 @@ func implausibleReloadTeardownReasons(oldCfg, newCfg *config.Config) []string {
 		reasons = append(reasons, "dlp.patterns emptied")
 	}
 	if oldCfg.BehavioralBaseline.Enabled && newCfg.BehavioralBaseline.Enabled &&
-		config.ActionDowngraded(oldCfg.BehavioralBaseline.DeviationAction, newCfg.BehavioralBaseline.DeviationAction) {
+		config.ActionDowngraded(
+			config.NormalizeLegacyAskAction(oldCfg.BehavioralBaseline.DeviationAction),
+			config.NormalizeLegacyAskAction(newCfg.BehavioralBaseline.DeviationAction),
+		) {
 		reasons = append(reasons, "behavioral_baseline.deviation_action downgraded")
 	}
 

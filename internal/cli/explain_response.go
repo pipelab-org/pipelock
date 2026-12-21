@@ -144,6 +144,9 @@ func newResponseExplainReport(cfg *config.Config, cfgLabel string, body []byte) 
 	if !cfg.ResponseScanning.Enabled && cfg.PromptInjectionMode() == config.ActionBlock {
 		report.Notes = append(report.Notes, "response_scanning.enabled is false; only the immutable core response floor ran, and runtime treats those hits as block")
 	}
+	for _, w := range cfg.LegacyAskWarnings() {
+		report.Notes = append(report.Notes, w.Field+": "+w.Message)
+	}
 	return report
 }
 
@@ -205,8 +208,6 @@ func buildResponseExplainReport(ctx context.Context, cfg *config.Config, cfgLabe
 		report.Notes = append(report.Notes, "response_scanning.action is warn, so runtime forwards this response and logs the finding")
 	case config.ActionStrip:
 		report.Notes = append(report.Notes, "response_scanning.action is strip; runtime redacts matches when transformation is possible, otherwise blocks")
-	case config.ActionAsk:
-		report.Notes = append(report.Notes, "response_scanning.action is deprecated ask; interactive traffic approval is retired, so runtime deterministically hard-blocks without prompting")
 	}
 	if len(result.Matches) > 0 {
 		report.Notes = append(report.Notes, "Response finding kinds: "+session.DescribeFindingKinds([]session.HostileFindingKind{session.FindingWording})+".")
