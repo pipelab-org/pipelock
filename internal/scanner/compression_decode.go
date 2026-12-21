@@ -119,7 +119,8 @@ func compactCompressedTexts(texts []string) []string {
 		if t == "" {
 			continue
 		}
-		if fileinspect.PrefixKind([]byte(t)) != "" {
+		trimmed := strings.TrimSpace(t)
+		if fileinspect.PrefixKind([]byte(t)) != "" || decodeCompressionCarrier(trimmed) != nil || decodeCompressionBase32(trimmed) != nil {
 			separate = append(separate, t)
 		} else {
 			plain = append(plain, t)

@@ -5,6 +5,7 @@ package scanner
 
 import (
 	"bytes"
+	"compress/gzip"
 	"compress/zlib"
 	"encoding/base64"
 	"encoding/binary"
@@ -116,6 +117,62 @@ func TestCachedDamagedZlibReplayPreservesTextAndLimit(t *testing.T) {
 	}
 	if !compressionIssueFor(second).refuses(ctx) {
 		t.Fatalf("cached damaged-zlib replay must refuse outbound upload: issue=%+v", compressionIssueFor(second))
+	}
+}
+
+func TestRecordSlotLimitUploadZIPVsNonUpload(t *testing.T) {
+	ctx, unread := WithHTTPUploadCompression(t.Context(), 64<<10)
+	w := &compressionWalk{ctx: ctx}
+	w.recordSlotLimit("ZIP")
+	if got := unread(); got != compressionLimitReason {
+		t.Fatalf("upload ZIP unread callback = %q, want %q", got, compressionLimitReason)
+	}
+	if w.issue.refuses(ctx) {
+		t.Fatalf("upload ZIP slot limit must defer to upload policy, got refusing issue %+v", w.issue)
+	}
+	// Without upload context, ZIP slot exhaustion still refuses fail-closed.
+	plain := &compressionWalk{ctx: t.Context()}
+	plain.recordSlotLimit("ZIP")
+	if !plain.issue.refuses(t.Context()) {
+		t.Fatalf("non-upload ZIP slot limit must refuse fail-closed: %+v", plain.issue)
+	}
+}
+
+func TestCompactCompressedTextsPreservesWholeCarriers(t *testing.T) {
+	gzipBytes := func(name string, payload []byte) []byte {
+		var buf bytes.Buffer
+		gw := gzip.NewWriter(&buf)
+		gw.Name = name
+		if _, err := gw.Write(payload); err != nil {
+			t.Fatal(err)
+		}
+		if err := gw.Close(); err != nil {
+			t.Fatal(err)
+		}
+		return buf.Bytes()
+	}
+	wrapLines := func(s string) string {
+		var b strings.Builder
+		for i := 0; i < len(s); i += 64 {
+			if i > 0 {
+				b.WriteByte('\n')
+			}
+			b.WriteString(s[i:min(len(s), i+64)])
+		}
+		return b.String()
+	}
+	s := inspectionLimitScanner(t)
+	innerSecret := gzipBytes("", []byte(strings.Repeat("note ", 20)+"AK"+"IA"+"Q9W8E7R6T5Y4U3I2"))
+	outerSecret := gzipBytes("file.txt", []byte(wrapLines(base64.StdEncoding.EncodeToString(innerSecret))))
+	gotSecret := s.ScanTextForDLP(t.Context(), base64.StdEncoding.EncodeToString(outerSecret))
+	if gotSecret.Clean || !strings.Contains(gotSecret.Matches[0].PatternName, "AWS Access ID") {
+		t.Fatalf("multiline base64 gzip inside named gzip missed inner secret: %+v", gotSecret)
+	}
+	innerClean := gzipBytes("", []byte(strings.Repeat("ordinary reference note ", 10)))
+	outerClean := gzipBytes("file.txt", []byte(wrapLines(base64.StdEncoding.EncodeToString(innerClean))))
+	gotClean := s.ScanTextForDLP(t.Context(), base64.StdEncoding.EncodeToString(outerClean))
+	if !gotClean.Clean {
+		t.Fatalf("clean multiline base64 gzip inside named gzip falsely refused: %+v", gotClean)
 	}
 }
 
