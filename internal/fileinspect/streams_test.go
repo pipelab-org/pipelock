@@ -292,4 +292,63 @@ func TestInspectPrefixZIPWeakZlibAndEmbeddedArchive(t *testing.T) {
 			t.Errorf("tar metadata missing %q in %v", want, tarRes.Texts)
 		}
 	}
+	// Zlib stream inflating to budget+1 with a corrupt Adler-32 trailer must stay Limited=true.
+	corruptZlib := zlibFixture(t, bytes.Repeat([]byte("a"), 129))
+	corruptZlib[len(corruptZlib)-1] ^= 0xff
+	if r := InspectPrefix(t.Context(), corruptZlib, Limits{128, 5}, 100, 5); !r.Recognized || !r.Limited || r.Complete {
+		t.Errorf("zlib budget+1 corrupt trailer lost expansion-limit classification: %+v", r)
+	}
+	// Global PAX size override must be rejected fail-closed so padding bytes
+	// extracted by standard receivers cannot bypass scanning.
+	var globalSizeTar bytes.Buffer
+	gtw := tar.NewWriter(&globalSizeTar)
+	if err := gtw.WriteHeader(&tar.Header{
+		Typeflag:   tar.TypeXGlobalHeader,
+		Format:     tar.FormatPAX,
+		PAXRecords: map[string]string{"size": "512"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := gtw.WriteHeader(&tar.Header{
+		Name:   "note.txt",
+		Mode:   0o600,
+		Size:   1,
+		Format: tar.FormatUSTAR,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := gtw.Write([]byte("A")); err != nil {
+		t.Fatal(err)
+	}
+	if err := gtw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	rawTar := globalSizeTar.Bytes()
+	// Place a marker inside the member's 512-byte padding tail.
+	copy(rawTar[len(rawTar)-1024-510:], "AK"+"IA"+"Q9W8E7R6T5Y4U3I2")
+	if r := Inspect(t.Context(), rawTar, Limits{1 << 20, 5}); !r.Recognized || r.Complete {
+		t.Errorf("tar with global PAX size override must fail closed: %+v", r)
+	}
+	// Benign global PAX records without size remain accepted.
+	var benignGlobalTar bytes.Buffer
+	btw := tar.NewWriter(&benignGlobalTar)
+	if err := btw.WriteHeader(&tar.Header{
+		Typeflag:   tar.TypeXGlobalHeader,
+		Format:     tar.FormatPAX,
+		PAXRecords: map[string]string{"comment": "harmless"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := btw.WriteHeader(&tar.Header{Name: "ok.txt", Mode: 0o600, Size: 2, Format: tar.FormatPAX}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := btw.Write([]byte("ok")); err != nil {
+		t.Fatal(err)
+	}
+	if err := btw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if r := Inspect(t.Context(), benignGlobalTar.Bytes(), Limits{1 << 20, 5}); !r.Recognized || !r.Complete {
+		t.Errorf("benign global PAX tar rejected: %+v", r)
+	}
 }

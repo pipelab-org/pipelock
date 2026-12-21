@@ -14,6 +14,8 @@ import (
 	"io"
 	"math"
 	"slices"
+	"strconv"
+	"strings"
 )
 
 var (
@@ -48,7 +50,7 @@ func (w *walk) extract(data []byte, kind string, depth int) error {
 	case kindBzip2:
 		return w.stream(bzip2.NewReader(input), depth)
 	case kindTar:
-		return w.tar(input, depth)
+		return w.tar(data, input, depth)
 	default:
 		if depth > 0 {
 			return fmt.Errorf("embedded %s format has no upload reader", kind)
@@ -87,7 +89,7 @@ func (w *walk) read(r io.Reader) ([]byte, error) {
 		if err == nil {
 			err = errExpansionLimit
 		} else {
-			err = fmt.Errorf("compressed content exceeds the inspection limit: %w", err)
+			err = fmt.Errorf("%w: %w", errExpansionLimit, err)
 		}
 	}
 	w.remaining -= len(data)
@@ -217,20 +219,25 @@ func (w *walk) useEntry() error {
 	return nil
 }
 
-func (w *walk) tar(input *contextBytes, depth int) error {
+func (w *walk) tar(data []byte, input *contextBytes, depth int) error {
 	// Next may consume hidden PAX/GNU records and padding before returning
 	// an entry. Bound the raw read and charge all such bytes to this walk.
 	raw := &io.LimitedReader{R: input}
 	reader := tar.NewReader(raw)
 	var firstErr error
 	for {
+		start := len(data) - input.source.Len()
 		limit := int64(min(w.remaining, math.MaxInt64-1)) + 1
 		raw.N = limit
 		header, err := reader.Next()
+		after := len(data) - input.source.Len()
 		used := int(limit - raw.N)
 		w.remaining -= min(w.remaining, used)
 		if raw.N == 0 {
 			return w.limit("tar metadata exceeds the inspection limit")
+		}
+		if start >= 0 && after >= start && after <= len(data) && tarRegionHasGlobalPAXSize(data[start:after]) {
+			return errors.New("tar archive contains unsupported global PAX size record")
 		}
 		if errors.Is(err, io.EOF) {
 			if input.source.Len() > 0 {
@@ -276,4 +283,105 @@ func (w *walk) tar(input *contextBytes, depth int) error {
 			return fmt.Errorf("reading tar member: %w", err)
 		}
 	}
+}
+
+// Go's archive/tar does not apply a global PAX size record (type 'g') to later
+// entries, so a standard receiver can extract bytes that Go skips as padding.
+// Walk the header blocks just consumed by Next and reject any global PAX header
+// that sets "size" or carries an unparseable payload.
+func tarRegionHasGlobalPAXSize(region []byte) bool {
+	const blockSize = 512
+	for off := 0; off+blockSize <= len(region); {
+		hdr := region[off : off+blockSize]
+		allZero := true
+		for _, b := range hdr {
+			if b != 0 {
+				allZero = false
+				break
+			}
+		}
+		if allZero {
+			break
+		}
+		size, ok := parseTarHeaderSize(hdr[124:136])
+		payloadStart := off + blockSize
+		if hdr[156] == tar.TypeXGlobalHeader {
+			if !ok || size < 0 || size > int64(len(region)-payloadStart) {
+				return true
+			}
+			if paxPayloadSetsKey(region[payloadStart:payloadStart+int(size)], "size") {
+				return true
+			}
+		}
+		if !ok || size < 0 {
+			break
+		}
+		if size > int64(len(region)-payloadStart) {
+			break
+		}
+		padded := ((int(size) + blockSize - 1) / blockSize) * blockSize
+		nextOff := payloadStart + padded
+		if nextOff <= off || nextOff > len(region) {
+			break
+		}
+		off = nextOff
+	}
+	return false
+}
+
+func parseTarHeaderSize(field []byte) (int64, bool) {
+	if len(field) == 0 {
+		return 0, false
+	}
+	// GNU base-256 big-endian encoding when high bit is set.
+	if field[0]&0x80 != 0 {
+		if field[0]&0x40 != 0 {
+			return 0, false // negative size
+		}
+		var n uint64
+		n = uint64(field[0] & 0x3f)
+		for _, b := range field[1:] {
+			if n > math.MaxInt64>>8 {
+				return 0, false
+			}
+			n = (n << 8) | uint64(b)
+		}
+		return int64(n), true
+	}
+	s := strings.Trim(string(field), " \x00")
+	if s == "" {
+		return 0, true
+	}
+	v, err := strconv.ParseInt(s, 8, 64)
+	if err != nil || v < 0 {
+		return 0, false
+	}
+	return v, true
+}
+
+func paxPayloadSetsKey(payload []byte, target string) bool {
+	for len(payload) > 0 {
+		sp := bytes.IndexByte(payload, ' ')
+		if sp <= 0 {
+			return true // malformed PAX record: fail closed
+		}
+		recLen, err := strconv.Atoi(string(payload[:sp]))
+		if err != nil || recLen <= sp+1 || recLen > len(payload) {
+			return true
+		}
+		record := payload[sp+1 : recLen]
+		if len(record) == 0 || record[len(record)-1] != '\n' {
+			return true
+		}
+		kv := record[:len(record)-1]
+		eq := bytes.IndexByte(kv, '=')
+		if eq <= 0 {
+			return true
+		}
+		if string(kv[:eq]) == target {
+			return true
+		}
+		payload = payload[recLen:]
+	}
+	return false
 }

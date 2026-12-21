@@ -51,7 +51,12 @@ func (u *uploadCompression) read(ctx context.Context, key uploadCompressionRead,
 	defer u.mu.Unlock()
 	if read, ok := u.reads[key]; ok {
 		if read.ReadBytes > limits.MaxBytes {
-			limited := fileinspect.Result{Type: read.Type, Recognized: read.Recognized, Limited: true}
+			limited := fileinspect.Result{
+				Type:       read.Type,
+				Recognized: read.Recognized || len(read.Texts) > 0,
+				Limited:    true,
+				Texts:      read.Texts,
+			}
 			zipLimit := limited.Recognized && strings.HasSuffix(limited.Type, "ZIP")
 			if zipLimit {
 				u.unread.record(compressionIssueFor(limited))

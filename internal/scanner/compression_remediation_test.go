@@ -4,6 +4,8 @@
 package scanner
 
 import (
+	"bytes"
+	"compress/zlib"
 	"encoding/base64"
 	"encoding/binary"
 	"net/url"
@@ -50,6 +52,42 @@ func TestCompressionInspectionGuidance(t *testing.T) {
 	customName := "Provider Key; " + compressionLimitReason
 	if g, ok := GuidanceForResultWithPatterns(ScannerBodyDLP, "request header contains secret: "+customName, []string{customName}); !ok || strings.Contains(g.OperatorKnob, "expanded size") {
 		t.Fatalf("custom pattern name hijacked into compression guidance: %+v", g)
+	}
+	// Governed-upload limit guidance (e.g., JSON ZIP exceeding budget) keeps upload policy guidance.
+	governedLimit := compressionLimitReason + "; " + IncompleteFileGovernedSuffix
+	if g, ok := GuidanceForResult(ScannerBodyDLP, governedLimit); !ok || g.Immutable || !strings.Contains(g.OperatorKnob, "request_body_scanning.action") {
+		t.Fatalf("governed-upload limit guidance = %+v", g)
+	}
+	combinedLimit := "request body contains secret: Stripe Live Key; " + governedLimit
+	if g, ok := GuidanceForResult(ScannerBodyDLP, combinedLimit); !ok || !strings.Contains(g.OperatorKnob, "secret finding and then an unread upload") {
+		t.Fatalf("combined secret+governed-upload limit guidance = %+v", g)
+	}
+}
+
+func TestCachedDamagedZlibReplayPreservesTextAndLimit(t *testing.T) {
+	var buf bytes.Buffer
+	zw := zlib.NewWriter(&buf)
+	payload := strings.Repeat("note ", 64) + "AK" + "IA" + "Q9W8E7R6T5Y4U3I2"
+	if _, err := zw.Write([]byte(payload)); err != nil {
+		t.Fatal(err)
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	damaged := buf.Bytes()
+	damaged[len(damaged)-1] ^= 0xff // corrupt Adler-32 trailer so zlib returns errWeakSignature with recovered Texts
+
+	ctx, _ := WithHTTPUploadCompression(t.Context(), 64<<10)
+	u := httpUploadCompressionFrom(ctx)
+	key := uploadCompressionRead{digest: sum256String(string(damaged)), depth: 0}
+	first, _ := u.read(ctx, key, damaged, fileinspect.Limits{MaxBytes: 64 << 10, MaxDepth: 4}, 32)
+	if first.Recognized || len(first.Texts) == 0 {
+		t.Fatalf("expected unconfirmed zlib with recovered text, got %+v", first)
+	}
+	// Replay with a smaller budget must neither drop Texts nor clear Recognized+Limited.
+	second, zipLimit := u.read(ctx, key, damaged, fileinspect.Limits{MaxBytes: 16, MaxDepth: 4}, 32)
+	if zipLimit || !second.Recognized || !second.Limited || len(second.Texts) == 0 {
+		t.Fatalf("cached damaged-zlib replay failed open: result=%+v zipLimit=%v", second, zipLimit)
 	}
 }
 

@@ -647,6 +647,12 @@ func compressionInspectionGuidance(reason string) (RemediationGuidance, bool) {
 			clause = strings.TrimPrefix(clause, "response scan incomplete: ")
 			clause = strings.TrimPrefix(clause, injectionInspectionPrefix)
 			if clause == compressionLimitReason {
+				if _, combined := findingBeforeUnread(reason); combined {
+					return RemediationGuidance{}, false
+				}
+				if strings.HasSuffix(reason, IncompleteFileGovernedSuffix) {
+					return incompleteFileHoldGuidance(), true
+				}
 				return RemediationGuidance{
 					OperatorKnob: "Reduce the total expanded size, split the content into smaller requests, or unpack nested archives before sending.",
 					AgentReason:  "Request blocked: compressed content exceeds the inspection limit.",
