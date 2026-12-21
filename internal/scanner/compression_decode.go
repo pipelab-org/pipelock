@@ -104,51 +104,6 @@ func (w *compressionWalk) remember(text string, p compressionParent) {
 	w.parents[key] = p
 }
 
-// compactCompressedTexts preserves every non-empty archive text entry as its
-// own view whenever all entries fit strictly inside the remaining
-// decode-candidate slot budget (preserving anchored ^...$ custom DLP rules on
-// ordinary archives). Only when an archive's entries would reach or exceed
-// room does it join ordinary leaf texts into one view so member count cannot
-// exhaust the decode-candidate ceiling; prefix-bearing and whole-carrier
-// entries always remain separate.
-func compactCompressedTexts(texts []string, room int) []string {
-	nonEmpty := 0
-	for _, t := range texts {
-		if t != "" {
-			nonEmpty++
-		}
-	}
-	if nonEmpty <= 1 || nonEmpty < room {
-		return texts
-	}
-	var separate []string
-	var plain []string
-	for _, t := range texts {
-		if t == "" {
-			continue
-		}
-		trimmed := strings.TrimSpace(t)
-		if fileinspect.PrefixKind([]byte(t)) != "" || decodeCompressionCarrier(trimmed) != nil || decodeCompressionBase32(trimmed) != nil {
-			separate = append(separate, t)
-		} else {
-			plain = append(plain, t)
-		}
-	}
-	if len(plain) > 0 {
-		separate = append(separate, strings.Join(plain, "\n\n"))
-	}
-	return separate
-}
-
-func (w *compressionWalk) recordSlotLimit(kind string) {
-	issue := compressionIssue{kind: kind, limited: true}
-	if upload := httpUploadCompressionFrom(w.ctx); upload != nil && strings.HasSuffix(kind, "ZIP") {
-		issue.uploadZIPLimit = true
-		upload.recordUnread(issue)
-	}
-	w.issue.record(issue)
-}
-
 func (w *compressionWalk) inspect(raw []byte, depth, spent, slots int) fileinspect.Result {
 	if w == nil || scanContextDone(w.ctx) {
 		return fileinspect.Result{}
@@ -250,12 +205,12 @@ func (w *compressionWalk) expandDLP(out []decodedResult, text string, spent, use
 		room := maxDecodeCandidates - usedSlots - len(out)
 		result := w.inspect(raw, parent.depth, spent, room)
 		paddedCarrier = paddedCarrier || result.Recognized && padded
-		for _, decoded := range compactCompressedTexts(result.Texts, room) {
+		for _, decoded := range result.Texts {
 			if decoded == "" {
 				continue
 			}
 			if room <= 0 {
-				w.recordSlotLimit(result.Type)
+				w.issue.record(compressionIssue{kind: result.Type, limited: true})
 				return
 			}
 			w.remember(decoded, compressionParent{depth: parent.depth + 1, raw: true})

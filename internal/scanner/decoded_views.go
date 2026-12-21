@@ -238,12 +238,12 @@ func expandResponseDecodeStep(ctx context.Context, text string, options response
 		if result.Recognized && strings.HasSuffix(carrier.source.text, "=") {
 			paddedCarriers = append(paddedCarriers, carrier.source.end-1)
 		}
-		for _, decoded := range compactCompressedTexts(result.Texts, room) {
+		for _, decoded := range result.Texts {
 			if _, duplicate := seen[decoded]; decoded == "" || duplicate {
 				continue
 			}
 			if room <= 0 {
-				w.recordSlotLimit(result.Type)
+				w.issue.record(compressionIssue{kind: result.Type, limited: true})
 				break
 			}
 			seen[decoded] = struct{}{}

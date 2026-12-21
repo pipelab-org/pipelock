@@ -122,25 +122,17 @@ func TestCachedDamagedZlibReplayPreservesTextAndLimit(t *testing.T) {
 	}
 }
 
-func TestRecordSlotLimitUploadZIPVsNonUpload(t *testing.T) {
-	ctx, unread := WithHTTPUploadCompression(t.Context(), 64<<10)
-	w := &compressionWalk{ctx: ctx}
-	w.recordSlotLimit("ZIP")
-	if got := unread(); got != compressionLimitReason {
-		t.Fatalf("upload ZIP unread callback = %q, want %q", got, compressionLimitReason)
-	}
-	if w.issue.refuses(ctx) {
-		t.Fatalf("upload ZIP slot limit must defer to upload policy, got refusing issue %+v", w.issue)
-	}
-	// Without upload context, ZIP slot exhaustion still refuses fail-closed.
-	plain := &compressionWalk{ctx: t.Context()}
-	plain.recordSlotLimit("ZIP")
-	if !plain.issue.refuses(t.Context()) {
-		t.Fatalf("non-upload ZIP slot limit must refuse fail-closed: %+v", plain.issue)
+func TestSlotLimitRefusesFailClosedEvenUnderUploadContext(t *testing.T) {
+	ctx, _ := WithHTTPUploadCompression(t.Context(), 64<<10)
+	// Decode-slot exhaustion keeps uploadZIPLimit=false so unscanned ZIP members
+	// never bypass core DLP under warn or audit policy.
+	slotIssue := compressionIssue{kind: "ZIP", limited: true}
+	if !slotIssue.refuses(ctx) {
+		t.Fatalf("ZIP decode-slot exhaustion must refuse fail-closed even under upload context: %+v", slotIssue)
 	}
 }
 
-func TestCompactCompressedTextsPreservesWholeCarriers(t *testing.T) {
+func TestNamedGzipPreservesWholeMultilineCarrier(t *testing.T) {
 	gzipBytes := func(name string, payload []byte) []byte {
 		var buf bytes.Buffer
 		gw := gzip.NewWriter(&buf)
