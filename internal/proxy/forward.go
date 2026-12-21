@@ -1476,7 +1476,7 @@ func (p *Proxy) handleForwardHTTP(w http.ResponseWriter, r *http.Request) {
 				reason = "a2a: header finding"
 			}
 			p.logger.LogAnomaly(actx, "a2a_header", reason, 0)
-			if a2aResultBlocks(cfg, action, hdrResult) {
+			if action == config.ActionAsk || a2aResultBlocks(cfg, action, hdrResult) {
 				p.metrics.RecordBlocked(r.URL.Hostname(), "a2a_header", time.Since(start), agentLabel)
 				// Taint fields omitted: forwardTaint is computed after A2A header scanning.
 				emitForwardReceipt(receipt.EmitOpts{
@@ -3669,7 +3669,7 @@ func (p *Proxy) handleForwardHTTP(w http.ResponseWriter, r *http.Request) {
 							RequestID:      requestID,
 							Agent:          agent,
 						}), selectedReceiptShard)
-						if a2aResponseDecisionBlocks(cfg, a2aResult, false) {
+						if a2aResponseDecisionBlocks(cfg, a2aResult) {
 							emitForwardReceipt(signatureReceipt)
 						} else if err := p.confirmResponseDecision(cfg, signatureReceipt, r.Context()); err != nil {
 							p.recordRequiredReceiptBlock(err, TransportForward)
@@ -3714,7 +3714,7 @@ func (p *Proxy) handleForwardHTTP(w http.ResponseWriter, r *http.Request) {
 					a2aReason = "a2a: response finding"
 				}
 				p.logger.LogAnomaly(actx, "a2a_response", a2aReason, 0)
-				if a2aResultBlocks(cfg, a2aAction, a2aResult) {
+				if a2aAction == config.ActionAsk || a2aResultBlocks(cfg, a2aAction, a2aResult) {
 					p.metrics.RecordBlocked(r.URL.Hostname(), "a2a_response", time.Since(start), agentLabel)
 					emitForwardReceipt(withForwardRedaction(receipt.EmitOpts{
 						ActionID:            actionID,

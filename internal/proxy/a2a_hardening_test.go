@@ -15,13 +15,14 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/audit"
 	"github.com/luckyPipewrench/pipelock/internal/config"
 	"github.com/luckyPipewrench/pipelock/internal/extract"
+	"github.com/luckyPipewrench/pipelock/internal/mcp"
 	"github.com/luckyPipewrench/pipelock/internal/metrics"
 	"github.com/luckyPipewrench/pipelock/internal/scanner"
 )
 
 func TestProxyA2AResponseStricterAction(t *testing.T) {
 	for _, transport := range []string{"forward", "intercept"} {
-		for _, action := range []string{config.ActionWarn, config.ActionBlock} {
+		for _, action := range []string{config.ActionWarn, config.ActionAsk, config.ActionBlock} {
 			for _, direction := range []string{"response", "stream"} {
 				t.Run(transport+"/"+action+"/"+direction, func(t *testing.T) {
 					cfg := config.Defaults()
@@ -42,6 +43,7 @@ func TestProxyA2AResponseStricterAction(t *testing.T) {
 					if hits != 1 {
 						t.Fatalf("response scan must decide after reaching upstream: hits=%d", hits)
 					}
+					wantBlock := action == config.ActionBlock || action == config.ActionAsk
 					if direction == "stream" {
 						if w.Body.Len() != 0 {
 							t.Fatalf("single-event finding must be withheld: %.300s", w.Body.String())
@@ -63,19 +65,40 @@ func TestProxyA2AResponseStricterAction(t *testing.T) {
 							}
 						}
 						want := float64(0)
-						if action == config.ActionBlock {
+						if wantBlock {
 							want = 1
 						}
 						if blocks != want {
 							t.Fatalf("stream finding must retain stricter action: blocks=%g want=%g", blocks, want)
 						}
-					} else if action == config.ActionBlock && w.Code != http.StatusForbidden {
+					} else if wantBlock && w.Code != http.StatusForbidden {
 						t.Fatalf("stricter response action must win: status=%d body=%.300s", w.Code, w.Body.String())
 					} else if action == config.ActionWarn && (w.Code != http.StatusOK || w.Body.String() != body) {
 						t.Fatalf("warn finding must retain response: status=%d body=%.300s", w.Code, w.Body.String())
 					}
 				})
 			}
+		}
+	}
+}
+
+func TestA2AResponseDecisionBlocks_LegacyAskParity(t *testing.T) {
+	finding := mcp.A2AScanResult{Clean: false, Action: config.ActionWarn, Reason: "blocked url"}
+	for _, tc := range []struct {
+		action string
+		want   bool
+	}{
+		{action: config.ActionBlock, want: true},
+		{action: config.ActionAsk, want: true},
+		{action: config.ActionWarn, want: false},
+	} {
+		cfg := config.Defaults()
+		cfg.A2AScanning.Enabled = true
+		cfg.A2AScanning.Action = config.ActionWarn
+		cfg.ResponseScanning.Enabled = true
+		cfg.ResponseScanning.Action = tc.action
+		if got := a2aResponseDecisionBlocks(cfg, finding); got != tc.want {
+			t.Errorf("a2aResponseDecisionBlocks(response_scanning.action=%q) = %t, want %t", tc.action, got, tc.want)
 		}
 	}
 }

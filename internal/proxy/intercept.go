@@ -3469,11 +3469,11 @@ func newInterceptHandler(
 							RequestID:      ic.RequestID,
 							Agent:          ic.Agent,
 						})
-						if !a2aResponseDecisionBlocks(ic.Config, a2aRespResult, true) && interceptConfirmResponseOrBlock(ic, w, signatureReceipt, r.Context()) {
+						if !a2aResponseDecisionBlocks(ic.Config, a2aRespResult) && interceptConfirmResponseOrBlock(ic, w, signatureReceipt, r.Context()) {
 							emitBlockedPostRoundTripOutcome(http.StatusForbidden, receiptEmissionFailedLayer)
 							return
 						}
-						if !ic.Config.FlightRecorder.RequireReceipts || a2aResponseDecisionBlocks(ic.Config, a2aRespResult, true) {
+						if !ic.Config.FlightRecorder.RequireReceipts || a2aResponseDecisionBlocks(ic.Config, a2aRespResult) {
 							_ = interceptEmitResponseReceipt(ic, signatureReceipt)
 						}
 					}

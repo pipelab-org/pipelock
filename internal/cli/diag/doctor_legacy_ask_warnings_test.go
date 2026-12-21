@@ -151,3 +151,89 @@ func TestDoctorLegacyAskWarnings_EachFieldIndependently(t *testing.T) {
 		}
 	}
 }
+
+func TestDiagnoseAndTestCmdLegacyAskWarnings(t *testing.T) {
+	dir := t.TempDir()
+	profileDir := filepath.ToSlash(filepath.Join(dir, "profiles"))
+	if err := os.MkdirAll(profileDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	legacyPath := filepath.Join(dir, "legacy-ask.yaml")
+	legacyBody := fmt.Sprintf(
+		"version: 1\nflight_recorder: {enabled: false}\nsession_profiling: {enabled: true}\nresponse_scanning:\n  enabled: true\n  action: ask\nbehavioral_baseline:\n  enabled: true\n  profile_dir: %q\n  deviation_action: ask\n",
+		profileDir,
+	)
+	if err := os.WriteFile(legacyPath, []byte(legacyBody), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cleanPath := filepath.Join(dir, "clean-block.yaml")
+	cleanBody := fmt.Sprintf(
+		"version: 1\nflight_recorder: {enabled: false}\nsession_profiling: {enabled: true}\nresponse_scanning:\n  enabled: true\n  action: block\nbehavioral_baseline:\n  enabled: true\n  profile_dir: %q\n  deviation_action: block\n",
+		profileDir,
+	)
+	if err := os.WriteFile(cleanPath, []byte(cleanBody), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	wantWarnings := []string{
+		`pipelock: warning: response_scanning.action: legacy "ask" action is deprecated`,
+		`pipelock: warning: behavioral_baseline.deviation_action: legacy "ask" action is deprecated`,
+	}
+
+	for _, tc := range []struct {
+		name     string
+		cfgPath  string
+		wantOnce bool
+	}{
+		{name: "legacy", cfgPath: legacyPath, wantOnce: true},
+		{name: "clean", cfgPath: cleanPath, wantOnce: false},
+	} {
+		t.Run("diagnose/"+tc.name, func(t *testing.T) {
+			cmd := DiagnoseCmd()
+			var out, errOut bytes.Buffer
+			cmd.SetOut(&out)
+			cmd.SetErr(&errOut)
+			cmd.SetArgs([]string{"--json", "--config", tc.cfgPath})
+			if err := cmd.Execute(); err != nil {
+				t.Fatalf("diagnose (%s): %v; stderr=%s", tc.name, err, errOut.String())
+			}
+			var parsed map[string]any
+			if err := json.Unmarshal(out.Bytes(), &parsed); err != nil {
+				t.Fatalf("diagnose (%s) stdout JSON invalid: %v; stdout=%s", tc.name, err, out.String())
+			}
+			for _, want := range wantWarnings {
+				wantCount := 0
+				if tc.wantOnce {
+					wantCount = 1
+				}
+				if got := strings.Count(errOut.String(), want); got != wantCount {
+					t.Errorf("diagnose (%s) stderr count for %q = %d, want %d\n%s", tc.name, want, got, wantCount, errOut.String())
+				}
+			}
+		})
+
+		t.Run("test/"+tc.name, func(t *testing.T) {
+			cmd := TestCmd()
+			var out, errOut bytes.Buffer
+			cmd.SetOut(&out)
+			cmd.SetErr(&errOut)
+			cmd.SetArgs([]string{"--json", "--category", "dlp", "--config", tc.cfgPath})
+			if err := cmd.Execute(); err != nil {
+				t.Fatalf("test (%s): %v; stderr=%s", tc.name, err, errOut.String())
+			}
+			var parsed map[string]any
+			if err := json.Unmarshal(out.Bytes(), &parsed); err != nil {
+				t.Fatalf("test (%s) stdout JSON invalid: %v; stdout=%s", tc.name, err, out.String())
+			}
+			for _, want := range wantWarnings {
+				wantCount := 0
+				if tc.wantOnce {
+					wantCount = 1
+				}
+				if got := strings.Count(errOut.String(), want); got != wantCount {
+					t.Errorf("test (%s) stderr count for %q = %d, want %d\n%s", tc.name, want, got, wantCount, errOut.String())
+				}
+			}
+		})
+	}
+}

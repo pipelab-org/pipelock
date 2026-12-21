@@ -56,8 +56,9 @@ func firstReceiptShard(selected, fallback receipt.EmitOpts) receipt.EmitOpts {
 }
 
 // a2aResponseDecisionBlocks follows the transport's resolved response policy.
+// Legacy ActionAsk deterministically fails closed on every HTTP transport.
 // Positive signature evidence on an already denied card stays best-effort.
-func a2aResponseDecisionBlocks(cfg *config.Config, result mcp.A2AScanResult, denyAsk bool) bool {
+func a2aResponseDecisionBlocks(cfg *config.Config, result mcp.A2AScanResult) bool {
 	if result.Clean {
 		return false
 	}
@@ -68,5 +69,5 @@ func a2aResponseDecisionBlocks(cfg *config.Config, result mcp.A2AScanResult, den
 	if cfg.ResponseScanning.Enabled {
 		action = config.StricterAction(cfg.ResponseScanning.Action, action)
 	}
-	return (denyAsk && action == config.ActionAsk) || a2aResultBlocks(cfg, action, result)
+	return action == config.ActionAsk || a2aResultBlocks(cfg, action, result)
 }
