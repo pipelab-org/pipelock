@@ -3051,8 +3051,8 @@ func TestScanRequestHeaders_CustomHeaderSensitiveMode(t *testing.T) {
 	headers.Set("X-Custom-Exfil", fakeAPIKey())
 
 	result := scanRequestHeaders(context.Background(), headers, cfg, sc)
-	if result != nil {
-		t.Fatal("custom header should not be scanned in sensitive mode")
+	if result == nil || result.Clean {
+		t.Fatal("custom forwarded header must receive core DLP in sensitive mode")
 	}
 }
 

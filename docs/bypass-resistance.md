@@ -144,6 +144,23 @@ These techniques try to exfiltrate secrets through request bodies or headers ins
 | Malformed form body | Invalid urlencoded to trigger raw fallback | Tested | Fail-closed block on parse error (prevents parser differential) |
 | Multipart boundary omission | `multipart/form-data` without boundary | Tested | Fail-closed block (missing boundary) |
 
+Forwarded end-to-end header values receive immutable core DLP in both `sensitive`
+and `all` modes, including forwarded values named in `ignore_headers`. In
+`sensitive` mode, other headers receive only per-value core inspection; listed
+sensitive headers retain full DLP and joined-value inspection. In `all` mode,
+non-ignored headers additionally receive header-name, name+value, and joined
+cross-header scans. Stripped hop-by-hop headers other than `Upgrade` (including
+`Connection` nominations other than `Upgrade`) and rewritten `Host`,
+`Content-Length`, and `Accept-Encoding` are excluded from the forwarded-value
+floor; `Upgrade` stays in the default `ignore_headers` list for non-core scans
+in `all` mode but still receives per-value core inspection because reverse-proxy
+upgrade requests can forward it. The default `ignore_headers` list is `Connection`,
+`Keep-Alive`, `Proxy-Authenticate`, `Te`, `Trailer`, `Transfer-Encoding`, `Upgrade`,
+`Host`, `Content-Length`, and `Accept-Encoding`. `enabled: false` or
+`scan_headers: false` under `request_body_scanning` disables generic HTTP header
+scanning. The MCP HTTP listener keeps its mandatory authorization, resume cursor,
+session, and decoded parameter checks.
+
 **Scope note:** Request body and header scanning applies to forward HTTP proxy (absolute-URI requests), fetch handler headers, and intercepted CONNECT tunnels (when `tls_interception.enabled` is true). Unintercepted CONNECT tunnels carry TLS-encrypted traffic where bodies and headers are not visible.
 
 ## Cross-Request Exfiltration

@@ -3309,8 +3309,9 @@ func joinHeaderValuesInOriginalOrder(values []joinedHeaderValue) (string, string
 }
 
 // scanRequestHeaders scans HTTP request headers for DLP patterns.
-// Two modes: "sensitive" scans only listed headers; "all" scans everything
-// except the ignore list. Headers are scanned regardless of destination
+// Both modes inspect forwarded values for core credentials. "sensitive" runs
+// full DLP on listed headers; "all" runs full DLP except on ignored headers.
+// Headers are scanned regardless of destination
 // (no allowlist skip) because agents can exfiltrate secrets in auth headers
 // to any host.
 func scanRequestHeaders(ctx context.Context, headers http.Header, cfg *config.Config, sc *scanner.Scanner) *BodyScanResult {
@@ -3363,6 +3364,29 @@ func headerDLPStopsRequest(scanErr string, hardBlock bool, action string, enforc
 // (including CONNECT and /fetch inbound headers) cannot earn read-only grants.
 type headerDLPMethodKey struct{}
 
+// rewrittenRequestHeaders identifies bytes not forwarded from the client.
+// The hop-by-hop set and Connection nominations follow RFC 7230 section 6.1,
+// matching removeHopByHopHeaders and net/http/httputil (same ASCII-only trim);
+// the remaining fields are rebuilt by transport. Upgrade is not in the set:
+// httputil.ReverseProxy forwards the client's Upgrade value on an upgrade
+// request, so it is always scanned.
+func rewrittenRequestHeaders(headers http.Header) map[string]struct{} {
+	out := make(map[string]struct{}, len(hopByHopHeaders)+3)
+	for _, name := range hopByHopHeaders {
+		out[http.CanonicalHeaderKey(name)] = struct{}{}
+	}
+	delete(out, "Upgrade")
+	for _, name := range []string{"Host", "Content-Length", "Accept-Encoding"} {
+		out[name] = struct{}{}
+	}
+	for _, name := range connectionNominations(headers) {
+		if canonical := http.CanonicalHeaderKey(name); canonical != "Upgrade" {
+			out[canonical] = struct{}{}
+		}
+	}
+	return out
+}
+
 // scanRequestHeadersWithAudience applies the same destination-aware compiled
 // credential exception as URL and body DLP. An empty or invalid target keeps
 // the match, preserving the original fail-closed header behavior.
@@ -3413,7 +3437,8 @@ func scanRequestHeadersWithAudience(ctx context.Context, headers http.Header, cf
 		matchedHeaders[headerName] = struct{}{}
 	}
 
-	// Build the set of headers to scan based on mode.
+	// Select full scans by operator policy. Other forwarded values retain core DLP.
+	rewritten := rewrittenRequestHeaders(headers)
 	var headersToScan map[string][]string
 
 	switch bodyCfg.HeaderMode {
@@ -3426,6 +3451,9 @@ func scanRequestHeadersWithAudience(ctx context.Context, headers http.Header, cf
 		headersToScan = make(map[string][]string)
 		for name, values := range headers {
 			canonical := http.CanonicalHeaderKey(name)
+			if _, stripped := rewritten[canonical]; stripped {
+				continue
+			}
 			if _, ignored := ignoreSet[canonical]; ignored {
 				continue
 			}
@@ -3446,6 +3474,37 @@ func scanRequestHeadersWithAudience(ctx context.Context, headers http.Header, cf
 		}
 	}
 
+	// Unselected headers receive per-value core inspection only: no header-name,
+	// name+value, or joined representations enter the full pipeline here.
+	unselectedNames := make([]string, 0, len(headers))
+	unselectedHeaders := make(map[string][]string, len(headers))
+	for name, values := range headers {
+		canonical := http.CanonicalHeaderKey(name)
+		if _, full := headersToScan[canonical]; full {
+			continue
+		}
+		if _, stripped := rewritten[canonical]; stripped {
+			continue
+		}
+		if _, seen := unselectedHeaders[canonical]; !seen {
+			unselectedNames = append(unselectedNames, canonical)
+		}
+		unselectedHeaders[canonical] = append(unselectedHeaders[canonical], values...)
+	}
+	sort.Strings(unselectedNames)
+	for _, canonical := range unselectedNames {
+		values := unselectedHeaders[canonical]
+		for _, value := range values {
+			scanVal := headerValueForDLP(canonical, value, target, len(values))
+			if observed != nil && scanVal != value {
+				observed.found = true
+			}
+			coreResult := sc.ScanTextForCoreDLP(ctx, scanVal)
+			observed.text(coreResult)
+			addMatches(canonical, scanVal, coreResult.Matches)
+		}
+	}
+
 	// Per-value scanning: catches per-header encoded secrets.
 	headerNames := make([]string, 0, len(headersToScan))
 	for name := range headersToScan {
@@ -3460,6 +3519,7 @@ func scanRequestHeadersWithAudience(ctx context.Context, headers http.Header, cf
 	ctx = scanner.WithStructuredCompressionSources(ctx, originalFields)
 
 	var joinedValues []joinedHeaderValue
+	var orderedValues []joinedHeaderValue
 	scrubbed := false
 	for _, name := range headerNames {
 		values := headersToScan[name]
@@ -3487,6 +3547,7 @@ func scanRequestHeadersWithAudience(ctx context.Context, headers http.Header, cf
 				joinedVal = sc.ScrubAuthorizedHTTPHeaderForJoinedScan(name, scanVal, target, requestMethod)
 			}
 			joinedValues = append(joinedValues, joinedHeaderValue{scanVal, joinedVal})
+			orderedValues = append(orderedValues, joinedHeaderValue{scanVal, joinedVal})
 			scrubbed = scrubbed || joinedVal != scanVal
 			result := sc.ScanTextForDLP(ctx, scanVal)
 			observed.text(result)
@@ -3509,8 +3570,7 @@ func scanRequestHeadersWithAudience(ctx context.Context, headers http.Header, cf
 	// Joined scan: catches split-secret attacks across multiple headers
 	// or repeated values of the same header.
 	// Sort to ensure deterministic ordering (Go map iteration is random).
-	if len(joinedValues) > 1 {
-		joined, scrubbedJoined := joinHeaderValuesInOriginalOrder(joinedValues)
+	scanJoined := func(joined, scrubbedJoined string) {
 		joinedResult := sc.ScanTextForDLP(ctx, joined)
 		observed.text(joinedResult)
 		matches := joinedResult.Matches
@@ -3523,6 +3583,21 @@ func scanRequestHeadersWithAudience(ctx context.Context, headers http.Header, cf
 		if len(matches) > 0 {
 			addMatches("(joined)", joined, matches)
 		}
+	}
+	if len(joinedValues) > 1 {
+		joined, scrubbedJoined := joinHeaderValuesInOriginalOrder(joinedValues)
+		scanJoined(joined, scrubbedJoined)
+	}
+	// Also inspect values in canonical header order without names interleaved
+	// so ordinary forwarded headers (like User-Agent) do not split adjacent
+	// header values in the value-sorted joined view.
+	if bodyCfg.HeaderMode == config.HeaderModeAll && len(orderedValues) > 1 {
+		originals := make([]string, len(orderedValues))
+		scrubbedValues := make([]string, len(orderedValues))
+		for i, value := range orderedValues {
+			originals[i], scrubbedValues[i] = value.original, value.scrubbed
+		}
+		scanJoined(strings.Join(originals, "\n"), strings.Join(scrubbedValues, "\n"))
 	}
 
 	recordUniqueHeaderDLPDrops(dropped, onDropped)

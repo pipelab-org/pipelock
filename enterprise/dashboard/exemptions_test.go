@@ -332,6 +332,7 @@ request_body_scanning:
   scan_headers: true
   header_mode: all
   ignore_headers:
+    - Accept-Encoding
     - Accept
     - X-Provider-Trace
 `)
@@ -344,9 +345,12 @@ request_body_scanning:
 	}
 
 	inventory := NewReadModel(Options{Config: cfg}).Exemptions()
-	// Accept is an auto-filled default header, not an operator-authored
+	// Accept-Encoding is an auto-filled default header, not an operator-authored
 	// exemption, so it is never flagged even when the scanner is disabled.
-	assertEntryState(t, inventory, "request_body_scanning.ignore_headers", "Accept", ExemptionStateActive)
+	assertEntryState(t, inventory, "request_body_scanning.ignore_headers", "Accept-Encoding", ExemptionStateActive)
+	// Accept is no longer a default ignored header, so listing it is an
+	// operator exemption and is inert while the ignore-list is not consumed.
+	assertEntryState(t, inventory, "request_body_scanning.ignore_headers", "Accept", ExemptionStateInert)
 	// X-Provider-Trace is operator-added and non-default, so it is inert while
 	// the ignore-list is not consumed.
 	assertEntryState(t, inventory, "request_body_scanning.ignore_headers", "X-Provider-Trace", ExemptionStateInert)
