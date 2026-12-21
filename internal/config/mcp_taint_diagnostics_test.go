@@ -196,6 +196,9 @@ func TestPublishedDocsDoNotAdvertiseRetiredTrafficHITL(t *testing.T) {
 		"The downstream human approval (yes/no) resolving to allow/block",
 		"refused when no approver can answer",
 		"whether approval asks can reach an operator",
+		"without blocking, stripping, or asking",
+		"takes the normal approval path",
+		"trigger warn/ask",
 	}
 	for _, path := range docs {
 		raw, err := os.ReadFile(path) //nolint:gosec // static repo doc paths in test table
