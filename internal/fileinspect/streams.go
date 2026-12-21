@@ -306,20 +306,21 @@ func tarRegionHasGlobalPAXSize(region []byte) bool {
 		size, ok := parseTarHeaderSize(hdr[124:136])
 		payloadStart := off + blockSize
 		if hdr[156] == tar.TypeXGlobalHeader {
-			if !ok || size < 0 || size > int64(len(region)-payloadStart) {
+			if !ok || size < 0 || size > len(region)-payloadStart {
 				return true
 			}
-			if paxPayloadSetsKey(region[payloadStart:payloadStart+int(size)], "size") {
+			if paxPayloadSetsKey(region[payloadStart:payloadStart+size], "size") {
 				return true
 			}
 		}
-		if !ok || size < 0 {
+		if !ok || size < 0 || size > len(region)-payloadStart {
 			break
 		}
-		if size > int64(len(region)-payloadStart) {
+		rem := len(region) - payloadStart
+		padded := ((size + blockSize - 1) / blockSize) * blockSize
+		if padded < size || padded > rem {
 			break
 		}
-		padded := ((int(size) + blockSize - 1) / blockSize) * blockSize
 		nextOff := payloadStart + padded
 		if nextOff <= off || nextOff > len(region) {
 			break
@@ -329,7 +330,7 @@ func tarRegionHasGlobalPAXSize(region []byte) bool {
 	return false
 }
 
-func parseTarHeaderSize(field []byte) (int64, bool) {
+func parseTarHeaderSize(field []byte) (int, bool) {
 	if len(field) == 0 {
 		return 0, false
 	}
@@ -338,25 +339,28 @@ func parseTarHeaderSize(field []byte) (int64, bool) {
 		if field[0]&0x40 != 0 {
 			return 0, false // negative size
 		}
-		var n uint64
-		n = uint64(field[0] & 0x3f)
+		maxInt := uint64(math.MaxInt)
+		n := uint64(field[0] & 0x3f)
 		for _, b := range field[1:] {
-			if n > math.MaxInt64>>8 {
+			if n > maxInt>>8 {
 				return 0, false
 			}
 			n = (n << 8) | uint64(b)
+			if n > maxInt {
+				return 0, false
+			}
 		}
-		return int64(n), true
+		return int(n), true
 	}
 	s := strings.Trim(string(field), " \x00")
 	if s == "" {
 		return 0, true
 	}
-	v, err := strconv.ParseInt(s, 8, 64)
-	if err != nil || v < 0 {
+	v, err := strconv.ParseInt(s, 8, 0)
+	if err != nil || v < 0 || v > math.MaxInt {
 		return 0, false
 	}
-	return v, true
+	return int(v), true
 }
 
 func paxPayloadSetsKey(payload []byte, target string) bool {
