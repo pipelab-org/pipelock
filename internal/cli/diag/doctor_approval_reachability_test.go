@@ -243,3 +243,35 @@ func TestDoctorCmd_FreshShippedPresetsJSON(t *testing.T) {
 		})
 	}
 }
+
+func TestDoctorApprovalReachability_MCPBaselineAskInAuditModeIsNotEnforcing(t *testing.T) {
+	cfg := config.Defaults()
+	enforce := false
+	cfg.Enforce = &enforce
+	cfg.Taint.Enabled = false
+	cfg.SessionProfiling.Enabled = true
+	cfg.BehavioralBaseline.Enabled = true
+	cfg.BehavioralBaseline.ProfileDir = t.TempDir()
+	cfg.BehavioralBaseline.DeviationAction = config.ActionAsk
+	cfg.MCPInputScanning.Enabled = true
+	cfg.MCPInputScanning.Action = config.ActionWarn
+
+	report := buildDoctorReport(cfg, "audit-baseline-ask")
+	byName := make(map[string]doctorReportCheck, len(report.Checks))
+	for _, c := range report.Checks {
+		byName[c.Name] = c
+	}
+	for _, surface := range []string{"mcp_stdio", "mcp_http_upstream", "mcp_http_listener", "mcp_ws"} {
+		name := "approval_reachability_" + surface + "_mcp_input_or_baseline"
+		chk, ok := byName[name]
+		if !ok {
+			t.Fatalf("missing check %s", name)
+		}
+		if chk.Enforcing {
+			t.Errorf("%s reported enforcing=true in audit mode (enforce=false): %+v", name, chk)
+		}
+		if !strings.Contains(chk.Detail, "observed as warn while enforce=false") {
+			t.Errorf("%s detail missing audit-mode qualification: %q", name, chk.Detail)
+		}
+	}
+}

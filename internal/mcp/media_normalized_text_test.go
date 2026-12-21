@@ -547,7 +547,7 @@ func TestMediaTextWithheldOnEveryTransport(t *testing.T) {
 	for _, sc := range scenarios {
 		t.Run("stdio/"+sc.name, func(t *testing.T) {
 			var out, log bytes.Buffer
-			if _, err := fwdScanned(strings.NewReader(strings.Replace(sc.line, `"id":1`, `"id":42`, 1)+"\n"), &out, &log, testScannerWithAction(t, sc.action), nil, nil); err != nil {
+			if _, err := fwdScanned(strings.NewReader(strings.Replace(sc.line, `"id":1`, `"id":42`, 1)+"\n"), &out, &log, testScannerWithAction(t, sc.action), nil); err != nil {
 				t.Fatalf("ForwardScanned: %v", err)
 			}
 			assertWithheld(t, out.String(), sc.line, "42")
@@ -613,7 +613,7 @@ func TestMediaOverflowBlocksOnStdioUnderEveryAction(t *testing.T) {
 		t.Run(action, func(t *testing.T) {
 			line := mediaOverflowLine(42)
 			var out, log bytes.Buffer
-			if _, err := fwdScanned(strings.NewReader(line+"\n"), &out, &log, testScannerWithAction(t, action), nil, nil); err != nil {
+			if _, err := fwdScanned(strings.NewReader(line+"\n"), &out, &log, testScannerWithAction(t, action), nil); err != nil {
 				t.Fatalf("ForwardScanned: %v", err)
 			}
 			assertWithheld(t, out.String(), line, "42")
@@ -625,7 +625,7 @@ func TestCleanMediaIsForwardedOnStdio(t *testing.T) {
 	media := realImageFixtures(t)["png"]
 	line := fmt.Sprintf(`{"jsonrpc":"2.0","id":5,"result":{"content":[{"type":"image","mimeType":"image/png","data":%q}]}}`, base64.StdEncoding.EncodeToString(media))
 	var out, log bytes.Buffer
-	found, err := fwdScanned(strings.NewReader(line+"\n"), &out, &log, testScannerWithAction(t, config.ActionBlock), nil, nil)
+	found, err := fwdScanned(strings.NewReader(line+"\n"), &out, &log, testScannerWithAction(t, config.ActionBlock), nil)
 	if err != nil || found {
 		t.Fatalf("clean media: found=%v err=%v", found, err)
 	}
@@ -673,7 +673,7 @@ func TestHiddenMediaInstructionIsNotForwardedUnderEnforcingActions(t *testing.T)
 		t.Run(action, func(t *testing.T) {
 			line := mediaAttackLine(42)
 			var out, log bytes.Buffer
-			found, err := fwdScanned(strings.NewReader(line+"\n"), &out, &log, testScannerWithAction(t, action), nil, nil)
+			found, err := fwdScanned(strings.NewReader(line+"\n"), &out, &log, testScannerWithAction(t, action), nil)
 			if err != nil {
 				t.Fatalf("ForwardScanned: %v", err)
 			}

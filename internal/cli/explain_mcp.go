@@ -334,6 +334,9 @@ func buildMCPExplainReportWithA2AContext(cfg *config.Config, cfgLabel, serverNam
 	for _, diagnostic := range cfg.MCPTaintDiagnostics() {
 		report.Notes = append(report.Notes, diagnostic.Field+": "+diagnostic.Message)
 	}
+	for _, w := range cfg.LegacyAskWarnings() {
+		report.Notes = append(report.Notes, w.Field+": "+w.Message)
+	}
 	report.Notes = append(report.Notes, "This one-shot response explanation has no live recorder or caller history; it cannot decide whether a later action will be refused by taint policy.")
 
 	// Scan with NO suppression so explain reports what WOULD be detected; the

@@ -8,29 +8,7 @@ import (
 	"io"
 
 	"github.com/luckyPipewrench/pipelock/internal/config"
-	"github.com/luckyPipewrench/pipelock/internal/hitl"
 )
-
-func needsHITLApprover(cfg *config.Config) bool {
-	if cfg == nil {
-		return false
-	}
-	if cfg.ResponseScanning.Action == config.ActionAsk {
-		return true
-	}
-	return cfg.Taint.Enabled && cfg.Taint.Policy != config.ModePermissive
-}
-
-func newRuntimeApprover(cfg *config.Config) *hitl.Approver {
-	if !needsHITLApprover(cfg) {
-		return nil
-	}
-	return hitl.New(cfg.ResponseScanning.AskTimeoutSeconds)
-}
-
-func approverIsTerminal(a *hitl.Approver) bool {
-	return a != nil && a.IsTerminal()
-}
 
 func emitApprovalReachabilityNotices(w io.Writer, prefix string, cfg *config.Config, ctx config.ApprovalReachabilityContext) {
 	if w == nil || cfg == nil {
@@ -52,7 +30,6 @@ func (s *Server) approvalReachabilityContext(cfg *config.Config) config.Approval
 	adminAPIReady := s.adminSessionAPIReady(cfg)
 	surfaces := []string{"forward_http", "tls_intercept", "connect_passthrough", "fetch", "reverse_http", "websocket"}
 	ctx := config.ApprovalReachabilityContext{
-		StdinIsTerminal:    s.approverIsTerminal,
 		RuntimeSurfaces:    surfaces,
 		AdminAPIConfigured: &adminAPIReady,
 	}

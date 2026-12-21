@@ -232,19 +232,20 @@ type Manager struct {
 
 var integrityHighWaterMu sync.Mutex
 
-// Deviation actions. "warn" is observational; "ask" (HITL) and "block" both
-// take a consequential action on a deviation, so they are enforcing.
+// Deviation actions. "warn" is observational; legacy "ask" (deprecated, fails
+// closed as "block") and "block" both take an enforcing action on a deviation.
 const (
 	deviationActionWarn  = appconfig.ActionWarn
 	deviationActionAsk   = appconfig.ActionAsk
 	deviationActionBlock = appconfig.ActionBlock
 )
 
-// enforces reports whether a deviation from a locked profile takes a
-// consequential action (ask=HITL, block=deny) rather than only observing
-// (warn). Under enforcement, a persisted profile that exists but cannot be
-// read or parsed must fail closed at load: silently skipping it would erase
-// active enforcement for that agent on the next restart (fail-open).
+// enforces reports whether a deviation from a locked profile takes an
+// enforcing action (block or legacy ask, which fails closed as block) rather
+// than only observing (warn). Under enforcement, a persisted profile that
+// exists but cannot be read or parsed must fail closed at load: silently
+// skipping it would erase active enforcement for that agent on the next
+// restart (fail-open).
 func (c Config) enforces() bool {
 	return c.DeviationAction == deviationActionAsk || c.DeviationAction == deviationActionBlock
 }

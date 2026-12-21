@@ -623,7 +623,7 @@ func TestBuildResponseExplainReportNotesEveryConfiguredAction(t *testing.T) {
 	}{
 		{config.ActionWarn, "forwards this response", true},
 		{config.ActionStrip, "redacts matches when transformation is possible", false},
-		{config.ActionAsk, "hard-blocks when none is configured", false},
+		{config.ActionAsk, `legacy "ask" action is deprecated (interactive traffic approval is retired) and deterministically fails closed as "block"`, false},
 	} {
 		t.Run(tc.action, func(t *testing.T) {
 			cfg := config.Defaults()

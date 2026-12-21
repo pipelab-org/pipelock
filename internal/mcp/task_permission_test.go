@@ -27,7 +27,6 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/config"
 	contractruntime "github.com/luckyPipewrench/pipelock/internal/contract/runtime"
 	"github.com/luckyPipewrench/pipelock/internal/deferred"
-	"github.com/luckyPipewrench/pipelock/internal/hitl"
 	"github.com/luckyPipewrench/pipelock/internal/mcp/policy"
 	"github.com/luckyPipewrench/pipelock/internal/mcp/transport"
 	"github.com/luckyPipewrench/pipelock/internal/receipt"
@@ -55,68 +54,12 @@ func TestMCPTaskActionUsesKeyedDigest(t *testing.T) {
 	}
 }
 
-type taskApprovalOutput struct {
-	input        *io.PipeWriter
-	first        string
-	count        int
-	beforeAnswer func()
-}
-
-func (w *taskApprovalOutput) Write(p []byte) (int, error) {
-	const prompt = "enter y "
-	if _, text, ok := strings.Cut(string(p), prompt); ok {
-		challenge, _, _ := strings.Cut(text, ".")
-		w.count++
-		if w.count == 1 {
-			w.first = challenge
-		}
-		if w.beforeAnswer != nil {
-			w.beforeAnswer()
-		}
-		// Approve the first operation. Offer the same response again even
-		// though the second operation has different arguments.
-		if _, err := io.WriteString(w.input, "y "+w.first+"\n"); err != nil {
-			return 0, err
-		}
-	}
-	return len(p), nil
-}
-
-func TestStdioTaskPermissionApprovalIsSingleUseForExactArguments(t *testing.T) {
-	t.Parallel()
-	r, w := io.Pipe()
-	defer func() { _ = r.Close() }()
-	defer func() { _ = w.Close() }()
-	prompts := &taskApprovalOutput{input: w}
-	approver := hitl.New(1, hitl.WithInput(r), hitl.WithOutput(prompts), hitl.WithTerminal(true))
-	defer approver.Close()
-
-	cfg := config.Defaults()
-	rec := &taintRecorder{}
-	rec.ObserveRisk(session.ClassifyMCPResponseFindings("mcp_response", true, []session.HostileFindingKind{session.FindingDLP}))
-	opts := MCPProxyOpts{Scanner: testScannerForHTTP(t), Rec: rec, TaintCfg: &cfg.Taint, Approver: approver}
-	first := principalControlToolCall(1, "write_file", `{"path":"/workspace/status.txt","content":"ready"}`)
-	second := principalControlToolCall(2, "write_file", `{"path":"/workspace/status.txt","content":"changed"}`)
-	in := strings.NewReader(string(first) + "\n" + string(second) + "\n")
-	var out bytes.Buffer
-	blocked := make(chan BlockedRequest, 2)
-	ForwardScannedInput(transport.NewStdioReader(in), transport.NewStdioWriter(&out), io.Discard,
-		config.ActionWarn, config.ActionBlock, blocked, nil, nil, opts)
-	denial := <-blocked
-	if bytes.Count(out.Bytes(), []byte("\n")) != 1 || !bytes.Contains(out.Bytes(), []byte("ready")) || prompts.count != 2 ||
-		!strings.Contains(denial.ErrorMessage, "task_approval_unconfirmed") {
-		t.Fatalf("prompts=%d upstream=%s denial=%q", prompts.count, out.String(), denial.ErrorMessage)
-	}
-}
-
-func TestStdioTaskPermissionNonTerminalApprover(t *testing.T) {
+func TestStdioTaskPermissionRefusesDeterministicallyWithoutInteractivePrompt(t *testing.T) {
 	t.Parallel()
 	cfg := config.Defaults()
 	rec := &taintRecorder{}
 	rec.ObserveRisk(session.ClassifyMCPResponseFindings("mcp_response", true, []session.HostileFindingKind{session.FindingDLP}))
-	approver := hitl.New(1, hitl.WithTerminal(false))
-	defer approver.Close()
-	opts := MCPProxyOpts{Scanner: testScannerForHTTP(t), Rec: rec, TaintCfg: &cfg.Taint, Approver: approver}
+	opts := MCPProxyOpts{Scanner: testScannerForHTTP(t), Rec: rec, TaintCfg: &cfg.Taint}
 	msg := principalControlToolCall(1, "write_file", `{"path":"/workspace/status.txt","content":"ready"}`)
 	var out bytes.Buffer
 	blocked := make(chan BlockedRequest, 1)
@@ -125,7 +68,7 @@ func TestStdioTaskPermissionNonTerminalApprover(t *testing.T) {
 	denial := <-blocked
 	if out.Len() != 0 || !strings.Contains(denial.ErrorMessage, "task_approval_unavailable") ||
 		!strings.Contains(string(denial.ErrorData), session.TaintApprovalUnavailableHintFor(session.ActionClassWrite, session.TaintRemedyUnsupportedSurface)) ||
-		!strings.Contains(denial.ErrorMessage, "not a terminal") {
+		!strings.Contains(denial.ErrorMessage, "interactive traffic approval is retired") {
 		t.Fatalf("upstream=%s denial=%q", out.String(), denial.ErrorMessage)
 	}
 }
@@ -167,9 +110,7 @@ func TestStdioTaskPermissionClassifiesCallsAfterExposure(t *testing.T) {
 			cfg := config.Defaults()
 			cfg.Taint.FailSafeClassification = false
 			rec := &taintRecorder{}
-			approver := hitl.New(1, hitl.WithTerminal(false))
-			defer approver.Close()
-			opts := MCPProxyOpts{Scanner: testScannerWithAction(t, config.ActionWarn), Rec: rec, TaintCfg: &cfg.Taint, TaintExternalSource: !tc.localOnly, Approver: approver}
+			opts := MCPProxyOpts{Scanner: testScannerWithAction(t, config.ActionWarn), Rec: rec, TaintCfg: &cfg.Taint, TaintExternalSource: !tc.localOnly}
 			if tc.finding != "" {
 				observeMCPResponseFindings(opts, []session.HostileFindingKind{tc.finding})
 			}
@@ -226,11 +167,9 @@ func TestStdioTaskPermissionBrowserAndDelegation(t *testing.T) {
 			for _, hostile := range []bool{false, true} {
 				t.Run("hostile="+strconv.FormatBool(hostile), func(t *testing.T) {
 					cfg := config.Defaults()
-					approver := hitl.New(1, hitl.WithTerminal(false))
-					defer approver.Close()
 					opts := MCPProxyOpts{
 						Scanner: testScannerWithAction(t, config.ActionWarn), Rec: &taintRecorder{},
-						TaintCfg: &cfg.Taint, TaintExternalSource: true, Approver: approver,
+						TaintCfg: &cfg.Taint, TaintExternalSource: true,
 					}
 					if hostile {
 						observeMCPResponseFindings(opts, []session.HostileFindingKind{session.FindingToolDrift})
@@ -258,11 +197,9 @@ func TestStdioTaskPermissionBrowserClickExactGrant(t *testing.T) {
 	t.Parallel()
 	cfg := config.Defaults()
 	rec := &httpTaskPermissionRecorder{}
-	approver := hitl.New(1, hitl.WithTerminal(false))
-	defer approver.Close()
 	opts := MCPProxyOpts{
 		Scanner: testScannerForHTTP(t), Rec: rec, TaintCfg: &cfg.Taint, TaintExternalSource: true,
-		Approver: approver, ServerBinding: "test-server", taskSubject: "test-subject",
+		ServerBinding: "test-server", taskSubject: "test-subject",
 	}
 	session.BindTaskSubject(rec, opts.taskSubject)
 	observeMCPResponseFindings(opts, []session.HostileFindingKind{session.FindingToolDrift})
@@ -814,60 +751,34 @@ func TestTaskPermissionRefusesHostileCallsAcrossMCPTransports(t *testing.T) {
 	}
 	for _, mode := range []string{"stdio", "stdio_to_http", "http_listener", "websocket"} {
 		t.Run(mode, func(t *testing.T) {
-			for _, tc := range []struct {
-				name, answer, reason string
-				terminal, timeout    bool
-			}{
-				{name: "unavailable", reason: "task_approval_unavailable"},
-				{name: "declined", answer: "n\n", terminal: true, reason: "task_approval_denied"},
-				{name: "timed_out", timeout: true, terminal: true, reason: "task_approval_timeout"},
-				{name: "input_lost", terminal: true, reason: "task_approval_input_lost"},
-				{name: "unconfirmed", answer: "y\n", terminal: true, reason: "task_approval_unconfirmed"},
-			} {
-				t.Run(tc.name, func(t *testing.T) {
-					t.Parallel()
-					var input io.Reader = strings.NewReader(tc.answer)
-					if tc.timeout {
-						r, w := io.Pipe()
-						t.Cleanup(func() {
-							_ = w.Close()
-							_ = r.Close()
-						})
-						input = r
-					}
-					var approver *hitl.Approver
-					if tc.terminal {
-						approver = hitl.New(1, hitl.WithTerminal(true), hitl.WithInput(input), hitl.WithOutput(io.Discard))
-						t.Cleanup(approver.Close)
-					}
-					observed := &allReceipts{}
-					emitter, _, _, _ := newReceiptTestHarnessWithObserver(t, observed.observe)
-					rec := &listenerDiagnosisRecorder{}
-					rec.ObserveRisk(exposure)
-					opts := MCPProxyOpts{
-						Scanner: testScannerForHTTP(t), TaintCfg: &cfg.Taint, Approver: approver,
-						Store: taskPermissionTestStore{rec: rec}, Rec: rec, ReceiptEmitter: emitter,
-					}
-					response, deliveries := runTaskPermissionMCPCall(t, mode, msg, opts)
-					if !strings.Contains(response, tc.reason) || deliveries != 0 {
-						t.Fatalf("upstream deliveries=%d response=%q, want zero deliveries and %q", deliveries, response, tc.reason)
-					}
-					records := observed.snapshot()
-					if len(records) != 1 || records[0].Verdict != config.ActionBlock || records[0].Pattern != tc.reason {
-						t.Fatalf("receipts = %+v, want one block with %q", records, tc.reason)
-					}
-					record, reference := records[0], stdio[0]
-					if record.TaintDecision != reference.TaintDecision || record.TaintDecisionReason != tc.reason ||
-						record.SessionTaintLevel != reference.SessionTaintLevel || record.AuthorityKind != reference.AuthorityKind ||
-						record.SessionContaminated != reference.SessionContaminated || record.TaskOverrideApplied != reference.TaskOverrideApplied ||
-						len(record.RecentTaintSources) != len(reference.RecentTaintSources) {
-						t.Errorf("signed taint = %s/%s/%s/%s (contaminated=%t, override=%t), want %s/%s/%s/%s (contaminated=%t, override=%t)",
-							record.TaintDecision, record.TaintDecisionReason, record.SessionTaintLevel, record.AuthorityKind,
-							record.SessionContaminated, record.TaskOverrideApplied,
-							reference.TaintDecision, tc.reason, reference.SessionTaintLevel, reference.AuthorityKind,
-							reference.SessionContaminated, reference.TaskOverrideApplied)
-					}
-				})
+			t.Parallel()
+			const reason = "task_approval_unavailable"
+			observed := &allReceipts{}
+			emitter, _, _, _ := newReceiptTestHarnessWithObserver(t, observed.observe)
+			rec := &listenerDiagnosisRecorder{}
+			rec.ObserveRisk(exposure)
+			opts := MCPProxyOpts{
+				Scanner: testScannerForHTTP(t), TaintCfg: &cfg.Taint,
+				Store: taskPermissionTestStore{rec: rec}, Rec: rec, ReceiptEmitter: emitter,
+			}
+			response, deliveries := runTaskPermissionMCPCall(t, mode, msg, opts)
+			if !strings.Contains(response, reason) || deliveries != 0 {
+				t.Fatalf("upstream deliveries=%d response=%q, want zero deliveries and %q", deliveries, response, reason)
+			}
+			records := observed.snapshot()
+			if len(records) != 1 || records[0].Verdict != config.ActionBlock || records[0].Pattern != reason {
+				t.Fatalf("receipts = %+v, want one block with %q", records, reason)
+			}
+			record, reference := records[0], stdio[0]
+			if record.TaintDecision != reference.TaintDecision || record.TaintDecisionReason != reason ||
+				record.SessionTaintLevel != reference.SessionTaintLevel || record.AuthorityKind != reference.AuthorityKind ||
+				record.SessionContaminated != reference.SessionContaminated || record.TaskOverrideApplied != reference.TaskOverrideApplied ||
+				len(record.RecentTaintSources) != len(reference.RecentTaintSources) {
+				t.Errorf("signed taint = %s/%s/%s/%s (contaminated=%t, override=%t), want %s/%s/%s/%s (contaminated=%t, override=%t)",
+					record.TaintDecision, record.TaintDecisionReason, record.SessionTaintLevel, record.AuthorityKind,
+					record.SessionContaminated, record.TaskOverrideApplied,
+					reference.TaintDecision, reason, reference.SessionTaintLevel, reference.AuthorityKind,
+					reference.SessionContaminated, reference.TaskOverrideApplied)
 			}
 		})
 	}
@@ -975,29 +886,6 @@ func runTaskPermissionWS(ctx context.Context, msg []byte, run func(io.Reader) er
 	waitForReply()
 	_ = w.Close()
 	return <-done
-}
-
-func TestMCPTaskPermissionRefusesIfApprovalOutlivesTask(t *testing.T) {
-	t.Parallel()
-	cfg := config.Defaults()
-	rec := &httpTaskPermissionRecorder{}
-	rec.ObserveRisk(session.ClassifyMCPResponseFindings("mcp_response", true, []session.HostileFindingKind{session.FindingDLP}))
-	r, w := io.Pipe()
-	t.Cleanup(func() {
-		_ = w.Close()
-		_ = r.Close()
-	})
-	prompt := &taskApprovalOutput{input: w, beforeAnswer: func() { rec.rotated.Store(true) }}
-	approver := hitl.New(1, hitl.WithInput(r), hitl.WithOutput(prompt), hitl.WithTerminal(true))
-	t.Cleanup(approver.Close)
-	opts := MCPProxyOpts{
-		Scanner: testScannerForHTTP(t), Rec: rec, TaintCfg: &cfg.Taint, Approver: approver,
-		ServerBinding: "test-server", ServerRevision: "v1", TaskOperatorAPI: true, taskSubject: "verified-worker",
-	}
-	response, deliveries := runTaskPermissionMCPCall(t, "stdio", []byte(deferKillTestCall), opts)
-	if !strings.Contains(response, "the task changed while approval was pending") || deliveries != 0 || prompt.count != 1 {
-		t.Fatalf("response=%q deliveries=%d prompts=%d, want refusal of the stale approval", response, deliveries, prompt.count)
-	}
 }
 
 func TestMCPTaskPermissionRefusesChangedRelease(t *testing.T) {

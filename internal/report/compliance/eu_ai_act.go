@@ -10,7 +10,7 @@ func EUAIAct() Framework {
 		ID:             frameworkEUAIAct,
 		Name:           "EU AI Act",
 		Version:        "2024/1689",
-		MappingVersion: 1,
+		MappingVersion: 2,
 		URL:            "https://eur-lex.europa.eu/eli/reg/2024/1689/oj/eng",
 		Controls: []ControlMapping{
 			{
@@ -29,11 +29,12 @@ func EUAIAct() Framework {
 				Limitation: "Provider-facing documentation is only partly represented in the binary.",
 			},
 			{
-				ID:       "A14",
-				Name:     "Article 14 - Human Oversight",
-				Status:   StatusCovered,
-				Features: []string{featureHITL, featureSimulate},
-				Evidence: "Human-in-the-loop approvals and dry-run testing support oversight.",
+				ID:         "A14",
+				Name:       "Article 14 - Human Oversight",
+				Status:     StatusPartial,
+				Features:   []string{featureKillSwitch, featureSimulate},
+				Evidence:   "Kill switch, dry-run simulation, operator session task grants, and opt-in deferred MCP policy support operator oversight.",
+				Limitation: "Interactive inline traffic approval prompts are retired; application-owned user approvals and organizational oversight remain outside the proxy.",
 			},
 			{
 				ID:       "A26",

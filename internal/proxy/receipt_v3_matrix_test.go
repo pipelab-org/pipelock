@@ -1982,7 +1982,6 @@ func TestV3OptionalForwardWithholdsAfterReceiptWriteStarts(t *testing.T) {
 				cfg.SessionProfiling.Enabled = true
 				cfg.Agents = map[string]config.AgentProfile{actor: {}}
 			})
-			p.approver = nil
 			var upstreamCalls int
 			p.client.Transport = roundTripperFunc(func(req *http.Request) (*http.Response, error) {
 				upstreamCalls++

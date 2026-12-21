@@ -134,10 +134,9 @@ func TestMCPTaintDiagnostics_DocsPreserveHeadlessAndHTTPOverrideScope(t *testing
 	section := text[start:end]
 	for _, want := range []string{
 		"the agent sends chat requests through the forward proxy",
-		"When taint policy returns `decision: \"ask\"`, Pipelock can only prompt an operator if it was started with an interactive terminal.",
-		"The prompt appears in the terminal running Pipelock and accepts allow/block input.",
-		"In headless deployments such as Docker or Kubernetes, an `ask` without a terminal fails closed.",
-		"In headless mode, satisfy a task-permission ask with an exact task grant.",
+		"Interactive terminal approval on application traffic is retired: Pipelock never pauses traffic to prompt on a terminal or wait for user input.",
+		"When taint policy returns `decision: \"ask\"`, Pipelock returns an immediate fail-closed denial.",
+		"Satisfy a task-permission ask with an exact operator task grant, or configure an exact `after_hostile` override for eligible direct actions.",
 		"A matching trust override can cover an ordinary taint-policy ask.",
 		"HTTP GET and MCP calls classified as browsing may still deliver low-entropy query values",
 		"Configured overrides accept risk only within their matching scope and expiry (for MCP, only the action scope can match)",
@@ -146,10 +145,74 @@ func TestMCPTaintDiagnostics_DocsPreserveHeadlessAndHTTPOverrideScope(t *testing
 			t.Errorf("common taint guidance omitted %q", want)
 		}
 	}
-	headless := strings.Index(section, "When taint policy returns")
+	headless := strings.Index(section, "Interactive terminal approval on application traffic is retired")
 	mcp := strings.Index(section, MCPTaintRecoveryGuidance)
 	if headless < 0 || mcp <= headless {
-		t.Error("generic headless guidance must precede the unchanged MCP-specific paragraph")
+		t.Error("generic retired-approval guidance must precede the MCP-specific paragraph")
+	}
+}
+
+func TestPublishedDocsDoNotAdvertiseRetiredTrafficHITL(t *testing.T) {
+	docs := []string{
+		"../../README.md",
+		"../../CONTRIBUTING.md",
+		"../../docs/configuration.md",
+		"../../docs/comparison.md",
+		"../../docs/bypass-resistance.md",
+		"../../docs/cli/session.md",
+		"../../docs/guides/claude-code.md",
+		"../../docs/guides/upgrading-to-3.9.md",
+		"../../docs/owasp-mapping.md",
+		"../../docs/owasp-agentic-top15-mapping.md",
+		"../../docs/owasp-llm-top10-mapping.md",
+		"../../docs/observability/agent-threat-detection.md",
+		"../../docs/compliance/eu-ai-act-mapping.md",
+		"../../docs/policy-spec-v0.1.md",
+		"../../docs/security-assurance.md",
+		"../../docs/security/clock-skew-inventory.md",
+		"../../docs/specs/block-reason-header.md",
+	}
+	forbidden := []string{
+		"pause and prompt the operator for approval",
+		"one-time terminal approval",
+		"terminal confirmation authorizes",
+		"Terminal y/N/s prompt",
+		"Yes (terminal y/N/s)",
+		"terminal y/N/s dialog",
+		"HITL terminal approval",
+		"HITL module compiled into binary",
+		"Pause for human approval (requires interactive terminal)",
+		"HITL approval",
+		"HITL timeout",
+		"HITL timed out",
+		"HITL modes",
+		"HITL / defer",
+		"`ask` (human approval)",
+		"internal/hitl",
+		"hitl/                Human-in-the-loop",
+		"ask (HITL)",
+		"Actions are `block`, `strip`, `warn`, or `ask`",
+		"`warn`, `ask`, or `block`",
+		"The downstream human approval (yes/no) resolving to allow/block",
+		"refused when no approver can answer",
+		"whether approval asks can reach an operator",
+		"without blocking, stripping, or asking",
+		"takes the normal approval path",
+		"trigger warn/ask",
+		"don't gain unnecessary prompts",
+		"requires approval but no approval channel is available",
+	}
+	for _, path := range docs {
+		raw, err := os.ReadFile(path) //nolint:gosec // static repo doc paths in test table
+		if err != nil {
+			t.Fatalf("read %s: %v", path, err)
+		}
+		content := string(raw)
+		for _, phrase := range forbidden {
+			if strings.Contains(content, phrase) {
+				t.Errorf("%s still advertises retired traffic HITL phrase %q", path, phrase)
+			}
+		}
 	}
 }
 

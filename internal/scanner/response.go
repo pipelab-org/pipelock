@@ -51,7 +51,7 @@ type ResponseScanResult struct {
 	// ordinary suppression. A non-empty slice here with Clean true means the
 	// operator accepted this exact risk on this exact host in writing.
 	ObservedCoreMatches []ObservedCoreMatch `json:"-"`
-	TransformedContent  string              // set for strip and ask actions
+	TransformedContent  string              // set for strip action
 
 	// StegoDetected fires when the raw response carries combining-mark density
 	// at or above normalize.ZalgoSuspiciousThreshold. The pattern-matching
@@ -525,7 +525,7 @@ func (s *Scanner) scanResponseWithSuppressMemo(ctx context.Context, content, sup
 		result = s.walkAdditionalInjectionViews(ctx, content, suppressTarget, suppress, result, injectionWalkOptions{outboundWorkLimit: outboundInjectionDecodeWorkBytes, rootProof: proof, event: memo.decodeEvent()})
 		s.setInjectionAssessment(&result, result.Assessment.Status != AssessmentNotAssessed)
 	}
-	if result.Clean || result.Failed() || (s.responseAction != config.ActionStrip && s.responseAction != config.ActionAsk) {
+	if result.Clean || result.Failed() || s.responseAction != config.ActionStrip {
 		return result
 	}
 	// Only coordinates that map losslessly to the original string may be

@@ -912,8 +912,8 @@ const ToolPolicyArgSourcePatchTargets = "patch_targets"
 // ResponseScanning configures scanning of fetched page content for prompt injection.
 type ResponseScanning struct {
 	Enabled                        bool                          `yaml:"enabled"`
-	Action                         string                        `yaml:"action"`              // strip, warn, block, ask
-	AskTimeoutSeconds              int                           `yaml:"ask_timeout_seconds"` // timeout for HITL prompt (default 30)
+	Action                         string                        `yaml:"action"`              // strip, warn, block (legacy ask is deprecated and fails closed as block)
+	AskTimeoutSeconds              int                           `yaml:"ask_timeout_seconds"` // deprecated no-op retained for backward-compatible config loading
 	IncludeDefaults                *bool                         `yaml:"include_defaults"`    // nil/true: merge user patterns with defaults; false: user patterns only
 	Patterns                       []ResponseScanPattern         `yaml:"patterns"`
 	ExemptDomains                  []string                      `yaml:"exempt_domains"`                                      // responses from these hosts skip injection scanning (DLP still applies)

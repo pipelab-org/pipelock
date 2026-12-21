@@ -118,3 +118,30 @@ func TestResolveAndReportConfig_MCPCompatibility(t *testing.T) {
 		ResolveAndReportConfig(cfg, config.RuntimeResolveOpts{Mode: mode}, nil, "test")
 	}
 }
+
+func TestResolveAndReportConfig_LegacyAskWarnings(t *testing.T) {
+	profileDir := filepath.ToSlash(t.TempDir())
+	legacyCfg := loadConfigYAML(t, "version: 1\nsession_profiling:\n  enabled: true\nresponse_scanning:\n  enabled: true\n  action: ask\nbehavioral_baseline:\n  enabled: true\n  profile_dir: "+profileDir+"\n  deviation_action: ask\n")
+	for _, mode := range []config.RuntimeMode{config.RuntimeMCPProxy, config.RuntimeForwardWithMCPListener, config.RuntimeMCPScan, config.RuntimeForward} {
+		var stderr bytes.Buffer
+		ResolveAndReportConfig(legacyCfg, config.RuntimeResolveOpts{Mode: mode}, &stderr, "test")
+		out := stderr.String()
+		for _, want := range []string{
+			`pipelock: warning: response_scanning.action: legacy "ask" action is deprecated`,
+			`pipelock: warning: behavioral_baseline.deviation_action: legacy "ask" action is deprecated`,
+		} {
+			if !strings.Contains(out, want) {
+				t.Fatalf("mode %v missing %q in stderr:\n%s", mode, want, out)
+			}
+		}
+		// Passing nil writer must not panic (server/reload/doctor emit via ValidateWithWarnings).
+		ResolveAndReportConfig(legacyCfg, config.RuntimeResolveOpts{Mode: mode}, nil, "test")
+	}
+
+	cleanCfg := loadConfigYAML(t, "version: 1\nsession_profiling:\n  enabled: true\nresponse_scanning:\n  enabled: true\n  action: block\nbehavioral_baseline:\n  enabled: true\n  profile_dir: "+profileDir+"\n  deviation_action: block\n")
+	var cleanStderr bytes.Buffer
+	ResolveAndReportConfig(cleanCfg, config.RuntimeResolveOpts{Mode: config.RuntimeMCPProxy}, &cleanStderr, "proxy")
+	if strings.Contains(cleanStderr.String(), `legacy "ask" action is deprecated`) {
+		t.Fatalf("non-ask config emitted legacy ask warning:\n%s", cleanStderr.String())
+	}
+}

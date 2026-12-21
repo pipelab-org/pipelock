@@ -158,7 +158,7 @@ subsystem:
 - A block verdict on a mediated enforcement path is denied before forwarding.
 - Unknown policy actions, expired context, and security-sensitive validation
   failures are rejected.
-- HITL timeouts and non-terminal operator input block rather than silently
+- Deferred-approval timeouts and legacy `ask` actions block rather than silently
   approving the action.
 - Parse-error behavior is configurable on some inspection surfaces and must be
   reviewed in the deployment configuration.

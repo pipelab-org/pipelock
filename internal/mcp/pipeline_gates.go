@@ -166,17 +166,11 @@ type MCPInputEvaluation struct {
 	// mutated by earlier gates which is why it runs last.
 	TaintDecision taintDecision
 
-	// TaintAuditDecision preserves the raw policy result before any
-	// HITL approval mutates authority / reauth fields for envelope
-	// emission. TaintAuditDecisionSet is true when the decision should
+	// TaintAuditDecision preserves the raw policy result before refusal
+	// formatting. TaintAuditDecisionSet is true when the decision should
 	// be logged by the caller.
 	TaintAuditDecision    taintDecision
 	TaintAuditDecisionSet bool
-
-	// TaintApproved is true iff the taint gate ran, produced a
-	// PolicyAsk decision, and an approver allowed the call. False
-	// in every other case including when the gate did not run.
-	TaintApproved bool
 
 	// BindingAction is the session-binding action ("block" or "warn")
 	// when a binding violation was detected. Empty when binding did not
@@ -521,9 +515,8 @@ func evaluateSessionBinding(check sessionBindingCheck) (action, reason string) {
 //     the stateful gates above so every configured gate contributes
 //     its audit signals before the block verdict is emitted.
 //   - taint evaluation for tools/call and A2A method identities. Reads
-//     session state the earlier gates may have updated. PolicyAsk
-//     triggers the inline approver dialog (HITL); approved sets
-//     TaintApproved.
+//     session state the earlier gates may have updated. PolicyAsk fails
+//     closed immediately without interactive prompting.
 //
 // Adaptive signal recording, audit logging, and receipt emission
 // stay in the caller because those side effects happen at the
@@ -711,9 +704,8 @@ func EvaluateMCPInputGates(
 		return eval
 	}
 
-	// taint. Applies to tools/call and A2A method identities. PolicyAsk
-	// triggers the inline approver dialog so HITL runs in the
-	// request-processing goroutine, matching the pre-refactor call site.
+	// taint. Applies to tools/call and A2A method identities. PolicyAsk fails
+	// closed deterministically without interactive prompting.
 	taintIdentity := mcpFrameCollisionSafeCallableIdentity(frame, eval.ContentVerdict.Method)
 	if taintIdentity != "" || frame.IsToolsCall() {
 		// Cross-agent contamination was already observed before the
@@ -733,23 +725,15 @@ func EvaluateMCPInputGates(
 			eval.TaintAuditDecision = eval.TaintDecision
 			eval.TaintAuditDecisionSet = true
 			if eval.TaintDecision.Result.Reason == session.TaskPermissionRequired {
-				eval.TaintApproved = resolveMCPTaskApproval(opts, &eval.TaintDecision, taintIdentity)
-				if !eval.TaintApproved {
-					eval.TaintAuditDecision = eval.TaintDecision
-					eval.BlockingGate = blockingGateTaintAskDenied
-				}
-				return eval
-			}
-			preview := strings.TrimSpace(fmt.Sprintf("%s %s", taintIdentity, eval.TaintDecision.ActionRef))
-			approved, hasApprover := taintDecisionRequiresApproval(opts, taintIdentity, taintApprovalReason(eval.TaintDecision), preview)
-			if !hasApprover || !approved {
-				eval.TaintDecision.approvalUnavailable = !hasApprover
-				eval.TaintDecision.refusalRemedy = session.TaintRemedyConfigScope
+				resolveMCPTaskApproval(opts, &eval.TaintDecision)
+				eval.TaintAuditDecision = eval.TaintDecision
 				eval.BlockingGate = blockingGateTaintAskDenied
 				return eval
 			}
-			approveTaintDecision(&eval.TaintDecision)
-			eval.TaintApproved = true
+			eval.TaintDecision.approvalUnavailable = true
+			eval.TaintDecision.refusalRemedy = session.TaintRemedyConfigScope
+			eval.BlockingGate = blockingGateTaintAskDenied
+			return eval
 		}
 	}
 
@@ -809,8 +793,8 @@ func EvaluateMCPInputGates(
 //     after the stateful gates so audit signals are recorded before
 //     the block verdict is emitted.
 //   - taint evaluation for tools/call and A2A method identities. Reads
-//     session state the earlier gates may have updated. PolicyAsk
-//     triggers the inline approver dialog; approved sets TaintApproved.
+//     session state the earlier gates may have updated. PolicyAsk fails
+//     closed immediately without interactive prompting.
 //
 // The helper populates MCPInputEvaluation without writing to
 // logW, emitting audit logs, recording metrics, or firing
@@ -1022,9 +1006,8 @@ func evaluateMCPInputGatesStdio(
 		return eval
 	}
 
-	// taint. Applies to tools/call and A2A method identities. PolicyAsk
-	// triggers the inline approver dialog so HITL runs in the
-	// request-processing goroutine, matching the pre-refactor call site.
+	// taint. Applies to tools/call and A2A method identities. PolicyAsk fails
+	// closed deterministically without interactive prompting.
 	taintIdentity := mcpFrameCollisionSafeCallableIdentity(frame, eval.ContentVerdict.Method)
 	if taintIdentity != "" || frame.IsToolsCall() {
 		// Cross-agent contamination was already observed before the
@@ -1044,23 +1027,15 @@ func evaluateMCPInputGatesStdio(
 			eval.TaintAuditDecision = eval.TaintDecision
 			eval.TaintAuditDecisionSet = true
 			if eval.TaintDecision.Result.Reason == session.TaskPermissionRequired {
-				eval.TaintApproved = resolveMCPTaskApproval(opts, &eval.TaintDecision, taintIdentity)
-				if !eval.TaintApproved {
-					eval.TaintAuditDecision = eval.TaintDecision
-					eval.BlockingGate = blockingGateTaintAskDenied
-				}
-				return eval
-			}
-			preview := strings.TrimSpace(fmt.Sprintf("%s %s", taintIdentity, eval.TaintDecision.ActionRef))
-			approved, hasApprover := taintDecisionRequiresApproval(opts, taintIdentity, taintApprovalReason(eval.TaintDecision), preview)
-			if !hasApprover || !approved {
-				eval.TaintDecision.approvalUnavailable = !hasApprover
-				eval.TaintDecision.refusalRemedy = session.TaintRemedyConfigScope
+				resolveMCPTaskApproval(opts, &eval.TaintDecision)
+				eval.TaintAuditDecision = eval.TaintDecision
 				eval.BlockingGate = blockingGateTaintAskDenied
 				return eval
 			}
-			approveTaintDecision(&eval.TaintDecision)
-			eval.TaintApproved = true
+			eval.TaintDecision.approvalUnavailable = true
+			eval.TaintDecision.refusalRemedy = session.TaintRemedyConfigScope
+			eval.BlockingGate = blockingGateTaintAskDenied
+			return eval
 		}
 	}
 

@@ -263,12 +263,9 @@ func TestMCPDenialSinkFailureDoesNotChangeEnforcement(t *testing.T) {
 }
 
 func TestMCPDenialResponseNonDenials(t *testing.T) {
-	for _, action := range []string{config.ActionWarn, config.ActionStrip, config.ActionAsk} {
+	for _, action := range []string{config.ActionWarn, config.ActionStrip} {
 		logger, events := newListenerEventLogger(t)
 		opts := MCPProxyOpts{Scanner: testScannerWithAction(t, action), AuditLogger: logger}
-		if action == config.ActionAsk {
-			opts.Approver = testApproverForMCP(t, "y\n")
-		}
 		var wire bytes.Buffer
 		detected, err := ForwardScanned(transport.NewStdioReader(strings.NewReader(injectionResponse+"\n")), transport.NewStdioWriter(&wire), io.Discard, NewRequestTracker(), opts)
 		if err != nil {

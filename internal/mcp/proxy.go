@@ -26,7 +26,6 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/config"
 	decide "github.com/luckyPipewrench/pipelock/internal/decide"
 	"github.com/luckyPipewrench/pipelock/internal/envcontrol"
-	"github.com/luckyPipewrench/pipelock/internal/hitl"
 	"github.com/luckyPipewrench/pipelock/internal/jsonscan"
 	"github.com/luckyPipewrench/pipelock/internal/killswitch"
 	"github.com/luckyPipewrench/pipelock/internal/launchcontract"
@@ -432,7 +431,6 @@ func ForwardScanned(reader transport.MessageReader, writer transport.MessageWrit
 		}
 	}
 	sc := opts.scanner()
-	approver := opts.Approver
 	toolCfg := opts.toolCfg()
 	if toolCfg != nil && (opts.validateToolHeaders || opts.toolContractDiscovery) {
 		copyCfg := *toolCfg
@@ -1434,53 +1432,10 @@ func ForwardScanned(reader transport.MessageReader, writer transport.MessageWrit
 				outbound = blockResponseForFinding(verdict)
 			}
 		case config.ActionAsk:
-			if approver == nil {
-				_, _ = fmt.Fprintf(logW, "pipelock: line %d: no HITL approver configured, blocking\n", lineNum)
-				effectiveAction = config.ActionBlock
-				outbound = blockResponseForFinding(verdict)
-				writeContext = "writing block response"
-			} else {
-				preview := ""
-				if len(verdict.Matches) > 0 {
-					preview = verdict.Matches[0].MatchText
-				}
-				d := approver.Ask(&hitl.Request{
-					URL:      "mcp-response",
-					Reason:   fmt.Sprintf("%s: %s", label, strings.Join(names, ", ")),
-					Patterns: names,
-					Preview:  preview,
-				})
-				switch d {
-				case hitl.DecisionAllow:
-					_, _ = fmt.Fprintf(logW, "pipelock: line %d: operator allowed\n", lineNum)
-					effectiveAction = config.ActionAllow
-					outbound = line
-					writeContext = "writing line"
-					observeMCPResponseFindings(taintOpts, session.MergeFindingKinds(ResponseTaintFindingKinds(verdict), toolTaintFindingKinds(toolResult, toolPoisonDetected, toolAcknowledged)))
-				case hitl.DecisionStrip:
-					_, _ = fmt.Fprintf(logW, "pipelock: line %d: operator chose strip\n", lineNum)
-					if len(verdict.DLPMatches) > 0 && !scanner.OnlyInformational(verdict.DLPMatches) {
-						// The injection stripper has no lossless DLP rewrite for arbitrary
-						// JSON-RPC result shapes. Never forward an unredacted credential.
-						effectiveAction = config.ActionBlock
-						outbound = blockResponseReason(verdict.ID, "inbound DLP finding cannot be safely stripped")
-						writeContext = "writing block response"
-					} else {
-						actualAction, msg := stripOrBlockMessageWithOptions(line, sc, logW, verdict.ID, opts.warnContext(), respScanOpts)
-						effectiveAction = actualAction
-						outbound = msg
-						writeContext = "writing strip/block response"
-						if actualAction == config.ActionStrip {
-							observeMCPResponseFindings(taintOpts, session.MergeFindingKinds(ResponseTaintFindingKinds(verdict), toolTaintFindingKinds(toolResult, toolPoisonDetected, toolAcknowledged)))
-						}
-					}
-				default: // DecisionBlock
-					_, _ = fmt.Fprintf(logW, "pipelock: line %d: operator blocked\n", lineNum)
-					effectiveAction = config.ActionBlock
-					outbound = blockResponseForFinding(verdict)
-					writeContext = "writing block response"
-				}
-			}
+			_, _ = fmt.Fprintf(logW, "pipelock: line %d: legacy ask action retired, blocking\n", lineNum)
+			effectiveAction = config.ActionBlock
+			outbound = blockResponseForFinding(verdict)
+			writeContext = "writing block response"
 		case config.ActionStrip:
 			if len(verdict.DLPMatches) > 0 && !scanner.OnlyInformational(verdict.DLPMatches) {
 				// The injection stripper has no lossless DLP rewrite for arbitrary

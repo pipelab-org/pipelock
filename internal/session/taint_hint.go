@@ -45,7 +45,7 @@ func TaintApprovalUnavailableHint(action ActionClass) string {
 // request data, branching honestly on whether a runtime grant exists on the
 // refusing surface.
 func TaintApprovalUnavailableHintFor(action ActionClass, remedy TaintRefusalRemedy) string {
-	prefix := "Refused " + action.String() + ": this session read untrusted content and no approver is available"
+	prefix := "Refused " + action.String() + ": this session read untrusted content and interactive traffic approval is retired"
 	switch remedy {
 	case TaintRemedyOperatorGrant:
 		return prefix + ", so a retry will be refused too. Tell the user so they can perform it or grant it via the operator session API."

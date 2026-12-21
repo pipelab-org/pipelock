@@ -4,7 +4,6 @@
 package proxy
 
 import (
-	"bytes"
 	"context"
 	"io"
 	"net/http"
@@ -13,7 +12,6 @@ import (
 	"testing"
 
 	"github.com/luckyPipewrench/pipelock/internal/config"
-	"github.com/luckyPipewrench/pipelock/internal/hitl"
 	"github.com/luckyPipewrench/pipelock/internal/receipt"
 	"github.com/luckyPipewrench/pipelock/internal/scanner"
 )
@@ -21,10 +19,7 @@ import (
 func TestRequiredResponseReceiptAfterAdmission(t *testing.T) {
 	for _, surface := range []string{"fetch", "forward", "intercept", "reverse"} {
 		for _, outage := range []bool{false, true} {
-			for _, shape := range []string{"warn", "strip", "sse warn", "approve", "approve strip"} {
-				if strings.HasPrefix(shape, "approve") && surface != "fetch" {
-					continue
-				}
+			for _, shape := range []string{"warn", "strip", "sse warn"} {
 				if shape == "sse warn" && surface == "fetch" {
 					continue
 				}
@@ -40,9 +35,6 @@ func TestRequiredResponseReceiptAfterAdmission(t *testing.T) {
 					if shape == "strip" {
 						cfg.ResponseScanning.Action = config.ActionStrip
 					}
-					if strings.HasPrefix(shape, "approve") {
-						cfg.ResponseScanning.Action = config.ActionAsk
-					}
 					cfg.ResponseScanning.Patterns = []config.ResponseScanPattern{{Name: "response marker", Regex: "POLICY_MARKER"}}
 					cfg.ResponseScanning.SSEStreaming.Enabled = true
 					cfg.ResponseScanning.SSEStreaming.Action = config.ActionWarn
@@ -52,14 +44,6 @@ func TestRequiredResponseReceiptAfterAdmission(t *testing.T) {
 						t.Fatal(err)
 					}
 					defer p.Close()
-					if strings.HasPrefix(shape, "approve") {
-						answer := "y\n"
-						if shape == "approve strip" {
-							answer = "s\n"
-						}
-						p.approver = hitl.New(5, hitl.WithInput(strings.NewReader(answer)), hitl.WithOutput(&bytes.Buffer{}), hitl.WithTerminal(true))
-						defer p.approver.Close()
-					}
 					target := "https://api.vendor.example/content"
 					var admitted bool
 					retire := func() {

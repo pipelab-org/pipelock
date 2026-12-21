@@ -39,9 +39,9 @@ func TestResponseStripInvariant(t *testing.T) {
 					if result.Clean {
 						t.Fatal("fixture was not detected")
 					}
-					if tc.block {
+					if tc.block || action == config.ActionAsk {
 						if result.TransformedContent != "" {
-							t.Fatal("unsafe strip candidate was released")
+							t.Fatal("unsafe or legacy-ask strip candidate was released")
 						}
 						return
 					}

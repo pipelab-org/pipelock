@@ -644,6 +644,29 @@ func (c *Config) CopyMCPCompatibilityWarningsFrom(src *Config) {
 	c.mcpCompatibilityWarnings = src.MCPCompatibilityWarnings()
 }
 
+// LegacyAskWarnings returns deprecation warnings for retired traffic "ask"
+// actions configured on active response-scanning or behavioral-baseline
+// surfaces.
+func (c *Config) LegacyAskWarnings() []Warning {
+	if c == nil {
+		return nil
+	}
+	var warnings []Warning
+	if c.ResponseScanning.Enabled && c.ResponseScanning.Action == ActionAsk {
+		warnings = append(warnings, Warning{
+			Field:   "response_scanning.action",
+			Message: `legacy "ask" action is deprecated (interactive traffic approval is retired) and deterministically fails closed as "block"; update to "block", "strip", or "warn"`,
+		})
+	}
+	if c.BehavioralBaseline.Enabled && c.BehavioralBaseline.DeviationAction == ActionAsk {
+		warnings = append(warnings, Warning{
+			Field:   "behavioral_baseline.deviation_action",
+			Message: `legacy "ask" action is deprecated (interactive traffic approval is retired) and fails closed as "block" on HTTP and failed MCP checks (completed MCP deviations are observed as "warn" when enforce is false); update to "block" or "warn"`,
+		})
+	}
+	return warnings
+}
+
 // ValidateWithWarnings validates the config and returns any non-fatal
 // advisory warnings alongside the first hard error. Dispatch order matches
 // Validate() exactly. Warnings are returned even when err is non-nil, so
@@ -858,6 +881,7 @@ func (c *Config) ValidateWithWarnings() ([]Warning, error) {
 	if err := c.validateBehavioralBaseline(); err != nil {
 		return warnings, err
 	}
+	warnings = append(warnings, c.LegacyAskWarnings()...)
 	if err := c.validateAirlock(); err != nil {
 		return warnings, err
 	}
@@ -2486,7 +2510,7 @@ func (c *Config) validateResponseScanning(warnings *[]Warning) error {
 	if c.ResponseScanning.Enabled {
 		switch c.ResponseScanning.Action {
 		case ActionStrip, ActionWarn, ActionBlock, ActionAsk:
-			// valid
+			// valid (legacy ActionAsk deprecation warning is emitted by LegacyAskWarnings)
 		default:
 			return fmt.Errorf("invalid response_scanning action %q: must be strip, warn, block, or ask", c.ResponseScanning.Action)
 		}
