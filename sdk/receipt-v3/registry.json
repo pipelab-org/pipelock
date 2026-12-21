@@ -814,7 +814,7 @@
     },
     "internal/proxy/intercept.go/newInterceptHandler/interceptEmitResponseReceipt/9e2d62cf21cc57be": {
       "fields": "`phase` and `effect_relation` record that no release is attempted, `policy.source` is `request_snapshot` with the digest of the config revision that decided this action, retained from that revision; otherwise `unavailable` and `hash` is omitted. A hash read at emit from the live resolver is not that revision, `caller.authn` is `none`, `redaction` is included when an applied rewrite carries its summary, and omitted otherwise. Copy `taint` and `session` when the decision set them.",
-      "when": "`isA2A` and `!a2aRespResult.Clean`. Records `ActionBlock`"
+      "when": "`isA2A`, `!a2aRespResult.Clean`, and `a2aBlocked` (via `a2aResponseDecisionBlocks`). Records `ActionBlock`"
     },
     "internal/proxy/intercept.go/newInterceptHandler/interceptEmitReceipt/9625d77695bb13d3": {
       "fields": "`phase` and `effect_relation` record that no release is attempted, `policy.source` is `request_snapshot` with the digest of the config revision that decided this action, retained from that revision; otherwise `unavailable` and `hash` is omitted. A hash read at emit from the live resolver is not that revision, `caller.authn` is `none`. Copy `taint` and `session` when the decision set them.",
