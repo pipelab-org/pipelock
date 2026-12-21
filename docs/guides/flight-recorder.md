@@ -634,6 +634,29 @@ Generate an X25519 key pair with standard Go tooling or a library of your choice
 
 Raw escrow is off by default. Enable it only if you need forensic replay capability and have a key management process for the escrow private key.
 
+## Find a tool call in the evidence viewer
+
+For a single finished MCP proxy run with signed receipts, start in the folder where you ran `pipelock init`. This example uses the generated paths. Substitute your own recorder path, trusted public key and tool name.
+
+If the call returned `tool_policy_deny`, a specific rule blocked it even if startup said `policy=warn`. Use an allowed tool if it provides the public information you need. For restricted information, ask the policy owner about approved access.
+
+For an existing installation use a public key you already trust from the operator. Don't trust a key just because it came with a report.
+
+```sh
+pipelock verify-receipt --chain ./recorder --whole-recorder --require-seal --key ./keys/flight-recorder-signing.key.pub &&
+pipelock evidence view --receipt-dir ./recorder --trusted-signer file=./keys/flight-recorder-signing.key.pub --out office-report.html
+```
+
+Use a fresh output filename each time. Only open the new report in your browser if both commands succeeded. Look for a valid, sealed chain and **Signatures verify** against the trusted key. A readable report marked **Unverified** shows recorded events. It can't verify them for you. Without the trusted key or a complete check, say what you observed and leave verification open.
+
+1. Check **Session**. This example has one run. With several runs the viewer can show the first one. If you know the session ID, add `--session ID` to the view command. Otherwise don't assume the default is your run.
+2. Use the browser’s Find command for the tool name, such as `office_hours`. Match **Target** and the time in **Timeline**. Select **Seq** to open **Decision Detail**. In older reports, find **Target** in the details and match the sequence number back to the timeline. A reason of `unclassified` can still have a named target.
+3. Read the heading's verdict. A block can still have a separate **Taint Decision** of allow. The heading tells you what happened to the call. For a block, check **Layer** and **Pattern** for the rule.
+4. An allow is permission to proceed. A separate **outcome** with `status=result` and `reason=complete` records a completed result. Look for the same **Action ID** on both records. Older reports may omit the ID. In that case, only pair them if the tool was called once in the complete session. Two entries can describe one call.
+5. If you saved an action ID from a verified report, find the full ID in the same session and check the target and verdict. A matching ID helps group records. It does not authenticate the caller. A limited timeline may omit the event.
+
+Keep the session ID and the relevant sequence numbers together. They locate the receipts in that run. If several calls fit, a nearby time or adjacent row can't identify yours. If nothing fits, say “I couldn't verify that request.” A missing match doesn't tell you whether it ran. Don't repeat an action to prove an earlier one.
+
 ## Session Querying
 
 Query evidence for a specific session:

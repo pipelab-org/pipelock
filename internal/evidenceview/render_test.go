@@ -113,6 +113,7 @@ func TestRenderSingleAgentHTML_DecisionDetailRespectsFieldApplicability(t *testi
 				},
 			},
 			wantFields: []string{
+				"Action ID",
 				"Transport",
 				"Policy Hash",
 				"Action Type",
@@ -167,6 +168,7 @@ func TestRenderSingleAgentHTML_DecisionDetailRespectsFieldApplicability(t *testi
 				ChainPrevHash:       receipt.GenesisHash,
 			},
 			wantFields: []string{
+				"Action ID",
 				"Method",
 				"Layer",
 				"Pattern",
@@ -480,6 +482,32 @@ func TestRenderSingleAgentHTML_EscapesEveryTemplateDataSurface(t *testing.T) {
 	} {
 		if strings.Contains(html, banned) {
 			t.Fatalf("rendered HTML contains executable/external asset surface %q: %s", banned, html)
+		}
+	}
+}
+
+func TestTimelineExplanationsMatchWindow(t *testing.T) {
+	rows := []receipt.Receipt{
+		{ActionRecord: receipt.ActionRecord{ActionID: "first", ChainSeq: 0}},
+		{ActionRecord: receipt.ActionRecord{ActionID: "second", ChainSeq: 0}},
+		{ActionRecord: receipt.ActionRecord{ActionID: "last", ChainSeq: 1}},
+	}
+	for _, tc := range []struct {
+		limited bool
+		want    []string
+	}{{true, []string{"first", "second"}}, {false, []string{"second", "last"}}} {
+		ev := SessionEvidenceOf("session", rows, nil, tc.limited, 3, 2)
+		details := ev.TimelineExplanations()
+		if len(details) != len(tc.want) {
+			t.Fatalf("got %d details", len(details))
+		}
+		for i, id := range tc.want {
+			if details[i].ActionID != id {
+				t.Errorf("row %d: got %q, want %q", i, details[i].ActionID, id)
+			}
+		}
+		if len(RedactRaw(ev).TimelineExplanations()) != 0 {
+			t.Error("redacted view retained details")
 		}
 	}
 }
