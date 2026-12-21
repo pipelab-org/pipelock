@@ -104,13 +104,21 @@ func (w *compressionWalk) remember(text string, p compressionParent) {
 	w.parents[key] = p
 }
 
-// compactCompressedTexts joins ordinary leaf text entries from a multi-entry
-// archive (such as a ZIP with thousands of small members) into one view so
-// member count does not exhaust the decode-candidate slot budget. Entries
-// whose bytes begin with a recognized compression prefix remain separate so
-// nested prefix extraction still sees them at offset 0.
-func compactCompressedTexts(texts []string) []string {
-	if len(texts) <= 1 {
+// compactCompressedTexts preserves every non-empty archive text entry as its
+// own view whenever all entries fit strictly inside the remaining
+// decode-candidate slot budget (preserving anchored ^...$ custom DLP rules on
+// ordinary archives). Only when an archive's entries would reach or exceed
+// room does it join ordinary leaf texts into one view so member count cannot
+// exhaust the decode-candidate ceiling; prefix-bearing and whole-carrier
+// entries always remain separate.
+func compactCompressedTexts(texts []string, room int) []string {
+	nonEmpty := 0
+	for _, t := range texts {
+		if t != "" {
+			nonEmpty++
+		}
+	}
+	if nonEmpty <= 1 || nonEmpty < room {
 		return texts
 	}
 	var separate []string
@@ -242,7 +250,7 @@ func (w *compressionWalk) expandDLP(out []decodedResult, text string, spent, use
 		room := maxDecodeCandidates - usedSlots - len(out)
 		result := w.inspect(raw, parent.depth, spent, room)
 		paddedCarrier = paddedCarrier || result.Recognized && padded
-		for _, decoded := range compactCompressedTexts(result.Texts) {
+		for _, decoded := range compactCompressedTexts(result.Texts, room) {
 			if decoded == "" {
 				continue
 			}

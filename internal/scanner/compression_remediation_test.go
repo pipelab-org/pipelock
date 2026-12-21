@@ -4,6 +4,7 @@
 package scanner
 
 import (
+	"archive/zip"
 	"bytes"
 	"compress/gzip"
 	"compress/zlib"
@@ -13,6 +14,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/luckyPipewrench/pipelock/internal/config"
 	"github.com/luckyPipewrench/pipelock/internal/fileinspect"
 )
 
@@ -173,6 +175,44 @@ func TestCompactCompressedTextsPreservesWholeCarriers(t *testing.T) {
 	gotClean := s.ScanTextForDLP(t.Context(), base64.StdEncoding.EncodeToString(outerClean))
 	if !gotClean.Clean {
 		t.Fatalf("clean multiline base64 gzip inside named gzip falsely refused: %+v", gotClean)
+	}
+}
+
+func TestAnchoredCustomDLPMatchesIndividualArchiveMembers(t *testing.T) {
+	cfg := config.Defaults()
+	cfg.Internal = nil
+	cfg.DLP.Patterns = append(cfg.DLP.Patterns, config.DLPPattern{
+		Name:     "Anchored Member Marker",
+		Regex:    `^INTERNAL-TAG-[0-9]{5}$`,
+		Severity: config.SeverityHigh,
+	})
+	s, err := New(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(s.Close)
+
+	var buf bytes.Buffer
+	zw := zip.NewWriter(&buf)
+	for _, m := range []struct{ name, body string }{
+		{"a.txt", "ordinary note"},
+		{"b.txt", "INTERNAL-TAG-12345"},
+	} {
+		f, err := zw.Create(m.name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := f.Write([]byte(m.body)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	payload := `{"attachment":"` + base64.StdEncoding.EncodeToString(buf.Bytes()) + `"}`
+	got := s.ScanTextForDLP(t.Context(), payload)
+	if got.Clean || len(got.Matches) == 0 || got.Matches[0].PatternName != "Anchored Member Marker" {
+		t.Fatalf("anchored custom DLP rule missed individual ZIP member: %+v", got)
 	}
 }
 

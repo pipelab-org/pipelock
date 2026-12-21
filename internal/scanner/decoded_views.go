@@ -238,7 +238,7 @@ func expandResponseDecodeStep(ctx context.Context, text string, options response
 		if result.Recognized && strings.HasSuffix(carrier.source.text, "=") {
 			paddedCarriers = append(paddedCarriers, carrier.source.end-1)
 		}
-		for _, decoded := range compactCompressedTexts(result.Texts) {
+		for _, decoded := range compactCompressedTexts(result.Texts, room) {
 			if _, duplicate := seen[decoded]; decoded == "" || duplicate {
 				continue
 			}
