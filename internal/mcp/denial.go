@@ -93,7 +93,7 @@ func finishMCPDenial(d *mcpDenial, adapter mcpDenialAdapter) error {
 		}
 		spec, _ := denialSpec(terminal.audit.kind)
 		reason := spec.reason
-		if reason == "" {
+		if reason == "" || (spec.kind == "cee_fragment_decode_limit" && terminal.audit.pattern != "") {
 			reason = terminal.audit.pattern
 		}
 		if reason == "" {

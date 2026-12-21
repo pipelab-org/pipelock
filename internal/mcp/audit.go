@@ -375,7 +375,7 @@ func mcpCeeFragmentLimitDenialAudit() mcpDenialAudit {
 // Decoder-limit refusals keep their own reason so the audit event names the
 // encoding-layer remedy rather than the JSON number and depth one.
 func mcpCeeFragmentDecodeLimitDenialAudit() mcpDenialAudit {
-	return mcpDenialAudit{kind: "cee_fragment_decode_limit"}
+	return mcpDenialAudit{kind: "cee_fragment_decode_limit", pattern: scanner.DecodeFragmentLimitOperatorReason}
 }
 
 func mcpCeeOwnerDenialAudit() mcpDenialAudit { return mcpDenialAudit{kind: "cee_owner"} }

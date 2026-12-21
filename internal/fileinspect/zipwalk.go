@@ -19,10 +19,14 @@ import (
 
 func (w *walk) preflight(data []byte) error {
 	if len(data) > w.limits.MaxBytes {
-		return fmt.Errorf("archive exceeds max_body_bytes")
+		return w.limit("archive exceeds max_body_bytes")
 	}
 	arch, err := parseCanonicalZIP(data, w.entries)
 	if err != nil {
+		if errors.Is(err, errMetadataEntryBudget) {
+			w.limited = true
+			w.entryLimited = true
+		}
 		return err
 	}
 	w.parsed = &arch
@@ -35,7 +39,7 @@ func (w *walk) archive(data []byte, depth int) error {
 		return err
 	}
 	if depth >= w.limits.MaxDepth {
-		return fmt.Errorf("nested archive exceeds extraction depth budget")
+		return w.limit("nested archive exceeds extraction depth budget")
 	}
 	if err := w.preflight(data); err != nil {
 		return err
@@ -93,24 +97,21 @@ func (w *walk) archive(data []byte, depth int) error {
 		}
 		decoded[m.name] = item.payload
 		w.appendMemberLabels(m)
-		if kind := Kind(item.payload); kind != "" {
-			if kind != "ZIP" {
-				w.result.Texts = append(w.result.Texts, string(item.payload))
-				fail(fmt.Errorf("embedded %s format has no upload reader", kind))
-				continue
-			}
+		kind := Kind(item.payload)
+		strongPrefix := kind != "" && kind != kindZIP && kind != kindZlib && PrefixKind(item.payload) == kind
+		if kind != "" && (w.recurse || !strongPrefix || depth+1 >= w.limits.MaxDepth) {
 			before := len(w.result.Texts)
-			if err := w.archive(item.payload, depth+1); err != nil {
-				// A nested archive that could not be parsed added nothing,
-				// so its raw bytes are kept. One that was parsed has put
-				// each member's recoverable bytes in the views;
-				// appending its bytes again at every level would grow the
-				// views with the nesting depth.
-				if len(w.result.Texts) == before {
+			err := w.extract(item.payload, kind, depth+1)
+			if !errors.Is(err, errWeakSignature) {
+				if err != nil && len(w.result.Texts) == before {
 					w.result.Texts = append(w.result.Texts, string(item.payload))
 				}
 				fail(err)
+				continue
 			}
+		}
+		if !w.recurse && strongPrefix {
+			w.result.Texts = append(w.result.Texts, string(item.payload))
 			continue
 		}
 		w.result.Texts = append(w.result.Texts, string(item.payload))
@@ -128,7 +129,7 @@ func (w *walk) archive(data []byte, depth int) error {
 		if utf8.Valid(item.payload) {
 			contentType := parts.contentType(m.name)
 			if isXMLPart(m.name, contentType) {
-				text, xmlErr := xmlText(item.payload, w.limits.MaxDepth, nil)
+				text, xmlErr := xmlText(item.payload, w.documentDepth, nil)
 				if xmlErr != nil {
 					fail(xmlErr)
 					continue
@@ -202,7 +203,7 @@ func (w *walk) memberBytes(m zipMember) ([]byte, bool, error) {
 			// each member's recoverable bytes reach the views, so a parent
 			// need not repeat a parsed nested archive's bytes.
 			w.result.Texts = append(w.result.Texts, string(m.payload))
-			return nil, false, fmt.Errorf("expanded member exceeds max_body_bytes / compression-ratio budget")
+			return nil, false, w.limit("expanded member exceeds max_body_bytes / compression-ratio budget")
 		}
 		w.remaining -= int(m.uncompressed)
 	}
@@ -212,7 +213,7 @@ func (w *walk) memberBytes(m zipMember) ([]byte, bool, error) {
 			w.result.Texts = append(w.result.Texts, string(payload[:w.remaining]))
 		}
 		w.remaining = 0
-		return nil, false, fmt.Errorf("expanded member exceeds max_body_bytes / compression-ratio budget")
+		return nil, false, w.limit("expanded member exceeds max_body_bytes / compression-ratio budget")
 	}
 	// The walk keeps reading after a failed member, so every inflated byte is
 	// charged, read cleanly or not.

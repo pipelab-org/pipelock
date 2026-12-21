@@ -4,7 +4,10 @@
 package scanner
 
 import (
+	"bytes"
+	"compress/gzip"
 	"context"
+	"encoding/base64"
 	"fmt"
 	"go/ast"
 	"go/parser"
@@ -242,7 +245,9 @@ func TestScanRequestField_RequestFactsDoNotBypassMemo(t *testing.T) {
 // text scan, fails here and must be weighed against the memo first.
 func TestCleanScanMemo_ContextReaders(t *testing.T) {
 	want := map[string][]string{
+		"cleanScanCompressionObserverKey":          {"markCleanScanCompressionTouched"},
 		"cleanScanScopeKey":                        {"cleanScanContext"},
+		"compressionSourceKey":                     {"compressionSourceFrom"},
 		"dlpWarnBufferKey":                         {"bufferDLPWarning"},
 		"injectionWarnBufferKey":                   {"bufferInjectionWarning"},
 		"dlpWarnCtxKey":                            {"DLPWarnContextFromCtx"},
@@ -257,9 +262,10 @@ func TestCleanScanMemo_ContextReaders(t *testing.T) {
 		"oauthAuthorizationAllowanceKey":           {"cleanScanContext", "nativeOAuthNestedTarget", "nativeOAuthQueryAllowed", "scanContextCarriesAllowance"},
 		"oauthAuthorizationMethodKey":              {"nativeOAuthAuthorization", "scanContextCarriesAllowance"},
 		"oauthAuthorizationPolicyKey":              {"nativeOAuthAuthorization", "scanContextCarriesAllowance"},
-		"outboundInjectionContextKey":              {"runInjectionWalk", "walkAdditionalInjectionViews"},
+		"outboundInjectionContextKey":              {"buildStreamParent", "runInjectionWalk", "scanResponseWithSuppressMemo", "tryStreamDelta", "walkAdditionalInjectionViews"},
 		"outboundMatchWorkKey":                     {"scanResponseMatchesWithOptions", "tryStreamDelta"},
 		"sharedDecodesKey":                         {"contextDecodes"},
+		"uploadCompressionKey":                     {"httpUploadCompressionFrom"},
 	}
 	got := map[string][]string{}
 	files, err := filepath.Glob("*.go")
@@ -661,4 +667,130 @@ func TestCleanScanMemo_IdleStoreStartsFresh(t *testing.T) {
 	if got, ok := m.lookup(key); !ok || got != 2 {
 		t.Fatal("store reused an expired generation")
 	}
+}
+
+func TestScanRequestField_CompressionContextAndCarriers(t *testing.T) {
+	gzipBytes := func(payload string) []byte {
+		t.Helper()
+		var buf bytes.Buffer
+		zw := gzip.NewWriter(&buf)
+		if _, err := zw.Write([]byte(payload)); err != nil {
+			t.Fatalf("gzip write: %v", err)
+		}
+		if err := zw.Close(); err != nil {
+			t.Fatalf("gzip close: %v", err)
+		}
+		return buf.Bytes()
+	}
+
+	t.Run("ordinary_prose_reuses_memo_under_upload_and_structured_contexts", func(t *testing.T) {
+		s := cleanMemoScanner(t, nil)
+		ctx, reason := WithHTTPUploadCompression(cleanMemoContext(), 64<<10)
+		ctx = WithStructuredCompressionSources(ctx, []string{cleanMemoProse, "second field"})
+		dlpRes := s.ScanRequestFieldForDLP(ctx, cleanMemoProse, cleanMemoProse)
+		injRes := s.ScanRequestFieldForInjection(ctx, cleanMemoProse)
+		if !dlpRes.Clean || !injRes.Clean {
+			t.Fatalf("expected clean prose scan: dlp=%+v inj=%+v", dlpRes, injRes)
+		}
+		if reason() != "" {
+			t.Fatalf("unexpected unread upload reason for ordinary prose: %q", reason())
+		}
+		if got := s.CleanRequestFields(); got != 2 {
+			t.Fatalf("ordinary prose under upload/structured context recorded %d fields, want 2", got)
+		}
+	})
+
+	t.Run("unreadable_upload_never_cached_and_records_reason_on_repeat", func(t *testing.T) {
+		s := cleanMemoScanner(t, nil)
+		corrupt := base64.StdEncoding.EncodeToString(gzipBytes("ordinary payload")[:12])
+		for attempt := range 2 {
+			ctx, reason := WithHTTPUploadCompression(cleanMemoContext(), 64<<10)
+			res := s.ScanRequestFieldForDLP(ctx, corrupt, corrupt)
+			if !res.Clean {
+				t.Fatalf("attempt %d: upload compression context should defer unread refusal to decodedUploadReason, got %+v", attempt, res)
+			}
+			if reason() == "" {
+				t.Fatalf("attempt %d: unreadable compressed upload lost decodedUploadReason", attempt)
+			}
+			if got := s.CleanRequestFields(); got != 0 {
+				t.Fatalf("attempt %d: unreadable compressed upload was cached (%d entries)", attempt, got)
+			}
+		}
+		for attempt := range 2 {
+			ctx, reason := WithHTTPUploadCompression(cleanMemoContext(), 64<<10)
+			res := s.ScanRequestFieldForInjection(ctx, corrupt)
+			if !res.Clean {
+				t.Fatalf("injection attempt %d: upload compression context should defer unread refusal, got %+v", attempt, res)
+			}
+			if reason() == "" {
+				t.Fatalf("injection attempt %d: unreadable compressed upload lost decodedUploadReason", attempt)
+			}
+			if got := s.CleanRequestFields(); got != 0 {
+				t.Fatalf("injection attempt %d: unreadable compressed upload was cached (%d entries)", attempt, got)
+			}
+		}
+	})
+
+	t.Run("clean_compressed_carrier_never_cached_and_enforces_upload_budget", func(t *testing.T) {
+		s := cleanMemoScanner(t, nil)
+		benignGz := base64.StdEncoding.EncodeToString(gzipBytes("quarterly operations summary with ordinary prose"))
+
+		// Keep one structured compression source across both shared-decode calls
+		// so the second call hits sharedDecodes and exercises recordDecode's
+		// cache-hit compression observer for both request fields and inbound
+		// structural views.
+		sharedCtx, release := WithSharedDecodes(cleanMemoContext())
+		defer release()
+		sharedCtx = WithStructuredCompressionSources(sharedCtx, []string{benignGz})
+		for attempt := range 2 {
+			if res := s.ScanRequestFieldForDLP(sharedCtx, benignGz, benignGz); !res.Clean {
+				t.Fatalf("attempt %d: benign gzip unexpectedly blocked: %+v", attempt, res)
+			}
+			if got := s.CleanRequestFields(); got != 0 {
+				t.Fatalf("attempt %d: benign compressed carrier was cached in request field memo (%d entries)", attempt, got)
+			}
+			if res := s.ScanTextForDLPInboundStructuralView(sharedCtx, benignGz, benignGz); !res.Clean {
+				t.Fatalf("attempt %d: benign gzip inbound structural view unexpectedly blocked: %+v", attempt, res)
+			}
+			if s.inboundCleanViews.has(inboundCleanViewKey(benignGz, benignGz)) {
+				t.Fatalf("attempt %d: benign compressed carrier was cached in inboundCleanViews", attempt)
+			}
+		}
+		if res := s.ScanRequestFieldForInjection(sharedCtx, benignGz); !res.Clean {
+			t.Fatalf("benign gzip injection unexpectedly blocked: %+v", res)
+		}
+		if got := s.CleanRequestFields(); got != 0 {
+			t.Fatalf("benign compressed carrier was cached (%d entries)", got)
+		}
+
+		// A later request with zero upload decompression budget must still fail closed.
+		zeroBudgetCtx, _ := WithHTTPUploadCompression(cleanMemoContext(), 0)
+		if res := s.ScanRequestFieldForDLP(zeroBudgetCtx, benignGz, benignGz); res.Clean {
+			t.Fatalf("zero-budget upload scan returned clean for compressed carrier: %+v", res)
+		}
+	})
+
+	t.Run("structured_boundary_masked_carrier_never_cached", func(t *testing.T) {
+		s := cleanMemoScanner(t, nil)
+		truncB64 := base64.StdEncoding.EncodeToString(gzipBytes("quarterly operations summary")[:12])
+		// Embedding truncB64 inside a longer contiguous base64 run causes
+		// compressionCarrierBoundary to return false on the first scan.
+		maskedCtx := WithStructuredCompressionSources(cleanMemoContext(), []string{"AAAA" + truncB64 + "BBBB"})
+		if res := s.ScanRequestFieldForDLP(maskedCtx, truncB64, truncB64); !res.Clean {
+			t.Fatalf("masked carrier unexpectedly flagged: %+v", res)
+		}
+		if res := s.ScanRequestFieldForInjection(maskedCtx, truncB64); !res.Clean {
+			t.Fatalf("masked injection carrier unexpectedly flagged: %+v", res)
+		}
+		if got := s.CleanRequestFields(); got != 0 {
+			t.Fatalf("boundary-masked compressed carrier was cached (%d entries)", got)
+		}
+		// Without the enclosing run, the standalone field must fail closed as uninspectable.
+		if res := s.ScanRequestFieldForDLP(cleanMemoContext(), truncB64, truncB64); res.Clean || len(res.Matches) == 0 {
+			t.Fatalf("standalone DLP scan missed uninspectable previously masked carrier: %+v", res)
+		}
+		if res := s.ScanRequestFieldForInjection(cleanMemoContext(), truncB64); res.Clean {
+			t.Fatalf("standalone injection scan missed uninspectable previously masked carrier: %+v", res)
+		}
+	})
 }

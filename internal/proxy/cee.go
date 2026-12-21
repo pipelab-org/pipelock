@@ -1167,16 +1167,23 @@ func ceeFragmentEvaluate(ctx context.Context, appendResult scanner.FragmentAppen
 		}
 	}
 	detail := fmt.Sprintf("fragment reassembly DLP match: %s", primary.PatternName)
+	if cause := primary.InspectionDetail(); cause != "" {
+		detail += "; " + cause
+	}
 	if !inspectionLimit && coreFragment {
 		detail = fmt.Sprintf("fragment reassembly DLP match: %s; core pattern cannot be downgraded", primary.PatternName)
 	}
 	actx := newHTTPAuditContext(ctx, logger, httpAuditEvent{Method: "CEE", TargetURL: targetURL, ClientIP: clientIP, RequestID: requestID, Agent: agent})
 	if inspectionLimit || enforcedBlock(nil, ceeCfg.Action, coreFragment) {
 		logger.LogBlocked(actx, "cross_request_fragment", detail)
+		reason := ceereason.ClientFragmentMatch
+		if cause := primary.InspectionDetail(); cause != "" {
+			reason += "; " + cause
+		}
 		return &ceeResult{
 			Blocked:     true,
 			FragmentHit: true,
-			Reason:      ceereason.ClientFragmentMatch,
+			Reason:      reason,
 			BlockKind:   primary.PatternName,
 		}
 	}

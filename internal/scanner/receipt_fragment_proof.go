@@ -23,6 +23,7 @@ import (
 
 	"github.com/luckyPipewrench/pipelock/internal/carddlp"
 	"github.com/luckyPipewrench/pipelock/internal/config"
+	"github.com/luckyPipewrench/pipelock/internal/fileinspect"
 	"github.com/luckyPipewrench/pipelock/internal/normalize"
 	"github.com/luckyPipewrench/pipelock/internal/regexscreen"
 	"github.com/luckyPipewrench/pipelock/internal/seedprotect"
@@ -1115,7 +1116,7 @@ func buildReceiptProofGraph(in ReceiptFragmentProofInput) (receiptProofGraph, bo
 // is guaranteed to return a clean ScanTextForReceiptDLP result with zero
 // matches, zero informational matches, and zero budget exhaustion.
 func (s *Scanner) ProveReceiptFragmentsClean(ctx context.Context, in ReceiptFragmentProofInput) bool {
-	if s == nil || ctx.Err() != nil {
+	if s == nil || ctx.Err() != nil || httpUploadCompressionFrom(ctx) != nil {
 		return false
 	}
 	plan := s.getReceiptFragmentPlan()
@@ -3688,6 +3689,9 @@ func (s *Scanner) proveWholeStringBinaryDecodes(ctx context.Context, plan *recei
 // recursive children) clean for all patterns, cards, seeds, known secrets, and
 // terminal reassembly.
 func (s *Scanner) verifySingleDecodedViewClean(ctx context.Context, plan *receiptFragmentPlan, decoded, encoding string, hasSecrets bool, knownMin int, checkSeed bool) (int, int, int, bool) {
+	if fileinspect.PrefixKind([]byte(decoded)) != "" {
+		return 0, 0, 0, false
+	}
 	memo := textDecodingMemo(nil, false, &assembledAllowance{}, s.reassemblyPlan.kindInsensitive)
 	defer memo.releaseTextDecodingMemo()
 	memo.scanCtx = ctx
@@ -3702,7 +3706,7 @@ func (s *Scanner) verifySingleDecodedViewClean(ctx context.Context, plan *receip
 
 	var run decodedRun
 	children := memo.decodeWithRun(decoded, true, &run)
-	if memo.incomplete || memo.reassemblyIncomplete || ctx.Err() != nil {
+	if memo.inspectionIncomplete() || memo.reassemblyIncomplete || ctx.Err() != nil {
 		return 0, 0, 0, false
 	}
 	var viewBuf [16]decodedResult
@@ -3717,7 +3721,7 @@ func (s *Scanner) verifySingleDecodedViewClean(ctx context.Context, plan *receip
 	if hasSecrets && knownMin > 0 {
 		var knownRun decodedRun
 		knownViews := memo.decodeKnownSecretRunAfterBase(decoded, knownMin, children, &knownRun, &run)
-		if memo.incomplete || memo.reassemblyIncomplete || ctx.Err() != nil {
+		if memo.inspectionIncomplete() || memo.reassemblyIncomplete || ctx.Err() != nil {
 			return 0, 0, 0, false
 		}
 		allViews = append(allViews, knownViews...)
@@ -3736,6 +3740,9 @@ func (s *Scanner) verifyDecodedViewSliceClean(ctx context.Context, plan *receipt
 			return 0, 0, 0, false
 		}
 		totalBytes += len(d.text)
+		if d.encoding == encodingCompressed || fileinspect.PrefixKind([]byte(d.text)) != "" {
+			return 0, 0, 0, false
+		}
 		if normalize.ContainsTags(d.text) || strings.Contains(d.text, textURLTokenSeparator) {
 			return 0, 0, 0, false
 		}
@@ -3877,6 +3884,9 @@ func (s *Scanner) verifyDecodedViewSliceClean(ctx context.Context, plan *receipt
 // and proves every decoded view produces zero findings, zero informational
 // matches, zero known-secret hits, zero seed hits, and bounded decode work.
 func (s *Scanner) verifyConcreteDecodeCandidateClean(ctx context.Context, plan *receiptFragmentPlan, cand string, hasSecrets bool, knownMin int, checkSeed bool) (int, int, int, bool) {
+	if fileinspect.PrefixKind([]byte(cand)) != "" {
+		return 0, 0, 0, false
+	}
 	memo := textDecodingMemo(nil, false, &assembledAllowance{}, s.reassemblyPlan.kindInsensitive)
 	defer memo.releaseTextDecodingMemo()
 	memo.scanCtx = ctx
@@ -3891,14 +3901,14 @@ func (s *Scanner) verifyConcreteDecodeCandidateClean(ctx context.Context, plan *
 
 	var run decodedRun
 	baseViews := memo.decodeWithRun(cand, true, &run)
-	if memo.incomplete || memo.reassemblyIncomplete || ctx.Err() != nil {
+	if memo.inspectionIncomplete() || memo.reassemblyIncomplete || ctx.Err() != nil {
 		return 0, 0, 0, false
 	}
 	allViews := baseViews
 	if hasSecrets && knownMin > 0 {
 		var knownRun decodedRun
 		knownViews := memo.decodeKnownSecretRunAfterBase(cand, knownMin, baseViews, &knownRun, &run)
-		if memo.incomplete || memo.reassemblyIncomplete || ctx.Err() != nil {
+		if memo.inspectionIncomplete() || memo.reassemblyIncomplete || ctx.Err() != nil {
 			return 0, 0, 0, false
 		}
 		if len(knownViews) > 0 {
@@ -4727,6 +4737,9 @@ func (s *Scanner) verifyCardDecodedViewFast(ctx context.Context, plan *receiptFr
 // verifyConcreteURLCardCandidateClean verifies one concrete URL-card target
 // string using a real card-only urlCardDecodes memo.
 func (s *Scanner) verifyConcreteURLCardCandidateClean(ctx context.Context, cand string) (int, bool) {
+	if fileinspect.PrefixKind([]byte(cand)) != "" {
+		return 0, false
+	}
 	memo := textDecodingMemo(nil, false, &assembledAllowance{}, s.reassemblyPlan.kindInsensitive)
 	defer memo.releaseTextDecodingMemo()
 	memo.inbound = true
@@ -4741,7 +4754,7 @@ func (s *Scanner) verifyConcreteURLCardCandidateClean(ctx context.Context, cand 
 	memo.reassemblyPatternSelected = true
 
 	views := memo.decode(cand, true)
-	if memo.incomplete || memo.reassemblyIncomplete || ctx.Err() != nil {
+	if memo.inspectionIncomplete() || memo.reassemblyIncomplete || ctx.Err() != nil {
 		return 0, false
 	}
 	checkText := func(txt string) bool {
@@ -4769,6 +4782,9 @@ func (s *Scanner) verifyConcreteURLCardCandidateClean(ctx context.Context, cand 
 		return 0, false
 	}
 	for _, d := range views {
+		if d.encoding == encodingCompressed || fileinspect.PrefixKind([]byte(d.text)) != "" {
+			return 0, false
+		}
 		if normalize.ContainsTags(d.text) || strings.Contains(d.text, textURLTokenSeparator) {
 			return 0, false
 		}

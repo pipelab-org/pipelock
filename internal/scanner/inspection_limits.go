@@ -6,6 +6,7 @@ package scanner
 import (
 	"context"
 	"net/url"
+	"strings"
 
 	"github.com/luckyPipewrench/pipelock/internal/normalize"
 )
@@ -22,10 +23,16 @@ import (
 // same way an incomplete body inspection does.
 const urlInspectionLimitReason = "core DLP inspection limit: URL encoding could not be fully decoded"
 
-func urlInspectionLimitResult() Result {
+func urlInspectionLimitResult(issues ...compressionIssue) Result {
+	reason := urlInspectionLimitReason
+	if len(issues) > 0 {
+		if detail := issues[0].reason(); detail != "" {
+			reason += "; " + detail
+		}
+	}
 	return Result{
 		Allowed: false,
-		Reason:  urlInspectionLimitReason,
+		Reason:  reason,
 		Scanner: ScannerCoreDLP,
 		Score:   1.0,
 	}
@@ -34,7 +41,7 @@ func urlInspectionLimitResult() Result {
 // IsURLInspectionLimitResult reports a URL refused because a decoder bound
 // was reached, rather than for a content match.
 func IsURLInspectionLimitResult(r Result) bool {
-	return !r.Allowed && r.Scanner == ScannerCoreDLP && r.Reason == urlInspectionLimitReason
+	return !r.Allowed && r.Scanner == ScannerCoreDLP && (r.Reason == urlInspectionLimitReason || strings.HasPrefix(r.Reason, urlInspectionLimitReason+"; compressed content"))
 }
 
 // urlPercentDecodeConverges reports whether every percent-encoded URL

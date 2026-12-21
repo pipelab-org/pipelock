@@ -838,6 +838,10 @@ func dlpBlockReason(surface string, match scanner.TextDLPMatch) string {
 	if span := match.Span(); span.Valid() && span.ViewLabel != "" {
 		reason += fmt.Sprintf(" view=%s", span.ViewLabel)
 	}
+	// An unreadable or over-limit compressed wrapper names its cause.
+	if detail := match.InspectionDetail(); detail != "" {
+		reason += "; " + detail
+	}
 	return reason
 }
 

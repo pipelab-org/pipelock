@@ -82,7 +82,7 @@ func TestDecodedMatchReserveSurvivesFullRetention(t *testing.T) {
 		t.Fatal("fixture did not exhaust general retention")
 	}
 	m.retainNormalized("Some Text", "some text")
-	m.retainDecode(decodingMemoKey{text: "aGVsbG8="}, []decodedResult{{text: "hello"}}, true)
+	m.retainDecodeResult(decodingMemoKey{text: "aGVsbG8="}, memoDecode{views: []decodedResult{{text: "hello"}}, complete: true})
 	if len(m.normalized) != 0 || len(m.views) != 0 {
 		t.Fatal("general retention used the result reserve")
 	}

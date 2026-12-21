@@ -4,6 +4,8 @@
 package scanner
 
 import (
+	"bytes"
+	"compress/gzip"
 	"context"
 	"encoding/base32"
 	"encoding/base64"
@@ -1155,6 +1157,158 @@ func TestReceiptFragmentProof_UncoveredAndFallbackHardening(t *testing.T) {
 		if actualBytes > parentBytes || actualCands > parentCands {
 			t.Fatalf("segment upper bound exceeded: actual=(bytes=%d, cands=%d) > bound=(bytes=%d, cands=%d)",
 				actualBytes, actualCands, parentBytes, parentCands)
+		}
+	})
+}
+
+func TestProveReceiptFragmentsClean_DeclinesCompressedCarriers(t *testing.T) {
+	cfg := config.Defaults()
+	cfg.DLP.ScanEnv = false
+	sc, err := New(cfg)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	t.Cleanup(sc.Close)
+
+	secret := "AKIA" + "IOSFODNN7EXAMPLE"
+	var gz bytes.Buffer
+	zw := gzip.NewWriter(&gz)
+	if _, err := zw.Write([]byte("token=" + secret)); err != nil {
+		t.Fatalf("gzip write: %v", err)
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatalf("gzip close: %v", err)
+	}
+	b64 := base64.StdEncoding.EncodeToString(gz.Bytes())
+	half := len(b64) / 2
+	partA, partB := b64[:half], b64[half:]
+
+	t.Run("split_base64_gzip_secret", func(t *testing.T) {
+		in := ReceiptFragmentProofInput{
+			Parts:   []string{partA, partB},
+			MaxSize: 2,
+		}
+		if sc.ProveReceiptFragmentsClean(t.Context(), in) {
+			t.Fatal("ProveReceiptFragmentsClean returned true for split base64 gzip carrier containing a credential")
+		}
+		res := sc.ScanTextForReceiptDLP(t.Context(), partA+partB)
+		if res.Clean || len(res.Matches) == 0 {
+			t.Fatalf("ScanTextForReceiptDLP missed split base64 gzip credential: %+v", res)
+		}
+	})
+
+	t.Run("truncated_base64_gzip_incomplete", func(t *testing.T) {
+		truncB64 := base64.StdEncoding.EncodeToString(gz.Bytes()[:min(12, gz.Len())])
+		tHalf := len(truncB64) / 2
+		in := ReceiptFragmentProofInput{
+			Parts:   []string{truncB64[:tHalf], truncB64[tHalf:]},
+			MaxSize: 2,
+		}
+		if sc.ProveReceiptFragmentsClean(t.Context(), in) {
+			t.Fatal("ProveReceiptFragmentsClean returned true for truncated base64 gzip stream")
+		}
+		res := sc.ScanTextForReceiptDLP(t.Context(), truncB64)
+		if res.Clean || len(res.Matches) == 0 || res.Matches[0].PatternName != "Uninspectable encoded content" {
+			t.Fatalf("ScanTextForReceiptDLP did not flag truncated base64 gzip stream uninspectable: %+v", res)
+		}
+	})
+
+	t.Run("declines_when_upload_compression_context_present", func(t *testing.T) {
+		in := ReceiptFragmentProofInput{
+			Parts:   []string{"ordinary receipt field", "status ok"},
+			MaxSize: 2,
+		}
+		if !sc.ProveReceiptFragmentsClean(t.Context(), in) {
+			t.Fatal("positive control: ordinary clean fragments must prove clean")
+		}
+		uploadCtx, _ := WithHTTPUploadCompression(t.Context(), 64<<10)
+		if sc.ProveReceiptFragmentsClean(uploadCtx, in) {
+			t.Fatal("ProveReceiptFragmentsClean must decline when upload compression context is active")
+		}
+		if !sc.ProveReceiptFragmentsClean(t.Context(), in) {
+			t.Fatal("positive control: ordinary clean fragments must still prove clean after upload decline")
+		}
+	})
+
+	t.Run("declines_compressed_encoding_and_prefix_in_decoded_slice", func(t *testing.T) {
+		plan := sc.getReceiptFragmentPlan()
+		memo := textDecodingMemo(nil, false, &assembledAllowance{}, sc.reassemblyPlan.kindInsensitive)
+		defer memo.releaseTextDecodingMemo()
+		memo.scanCtx = t.Context()
+
+		if _, _, _, ok := sc.verifyDecodedViewSliceClean(t.Context(), plan, memo, []decodedResult{{text: "benign text", encoding: encodingBase64}}, false, false); !ok {
+			t.Fatal("positive control: ordinary decoded view must prove clean")
+		}
+		if _, _, _, ok := sc.verifyDecodedViewSliceClean(t.Context(), plan, memo, []decodedResult{{text: "benign text", encoding: encodingCompressed}}, false, false); ok {
+			t.Fatal("verifyDecodedViewSliceClean must decline encodingCompressed view")
+		}
+
+		var benignGz bytes.Buffer
+		bw := gzip.NewWriter(&benignGz)
+		if _, err := bw.Write([]byte("benign text")); err != nil {
+			t.Fatalf("gzip write: %v", err)
+		}
+		if err := bw.Close(); err != nil {
+			t.Fatalf("gzip close: %v", err)
+		}
+		if _, _, _, ok := sc.verifyDecodedViewSliceClean(t.Context(), plan, memo, []decodedResult{{text: benignGz.String(), encoding: encodingBase64}}, false, false); ok {
+			t.Fatal("verifyDecodedViewSliceClean must decline raw compressed prefix view")
+		}
+	})
+
+	t.Run("declines_compressed_prefix_before_decode_in_single_view", func(t *testing.T) {
+		plan := sc.getReceiptFragmentPlan()
+		posCtx := &cleanMemoChecks{Context: t.Context()}
+		if _, _, _, ok := sc.verifySingleDecodedViewClean(posCtx, plan, "benign text", encodingBase64, false, 0, false); !ok {
+			t.Fatal("positive control: ordinary single decoded view must prove clean")
+		}
+		if posCtx.checks == 0 {
+			t.Fatal("positive control: ordinary single decoded view did not reach decode/context checks")
+		}
+		truncGz := string(gz.Bytes()[:min(12, gz.Len())])
+		guardCtx := &cleanMemoChecks{Context: t.Context()}
+		if _, _, _, ok := sc.verifySingleDecodedViewClean(guardCtx, plan, truncGz, encodingBase64, false, 0, false); ok {
+			t.Fatal("verifySingleDecodedViewClean must decline raw compressed prefix")
+		}
+		if guardCtx.checks != 0 {
+			t.Fatalf("verifySingleDecodedViewClean should decline raw compressed prefix before decoding, observed %d context checks", guardCtx.checks)
+		}
+	})
+
+	t.Run("declines_incomplete_compression_in_single_view", func(t *testing.T) {
+		plan := sc.getReceiptFragmentPlan()
+		countDecodeChecks := func(decoded string) int {
+			m := textDecodingMemo(nil, false, &assembledAllowance{}, sc.reassemblyPlan.kindInsensitive)
+			defer m.releaseTextDecodingMemo()
+			c := &cleanMemoChecks{Context: t.Context()}
+			m.scanCtx = c
+			m.scanStop = true
+			m.receiptCards = true
+			m.reassemblyPlan = sc.reassemblyPlan
+			m.reassemblyPatterns = textDLPAllPatterns
+			m.reassemblyPatternSelected = true
+			var run decodedRun
+			m.decodeWithRun(decoded, true, &run)
+			return c.checks
+		}
+
+		benignDecodeChecks := countDecodeChecks("benign text")
+		posCtx := &cleanMemoChecks{Context: t.Context()}
+		if _, _, _, ok := sc.verifySingleDecodedViewClean(posCtx, plan, "benign text", encodingBase64, false, 0, false); !ok {
+			t.Fatal("positive control: ordinary view must prove clean")
+		}
+		if posCtx.checks <= benignDecodeChecks {
+			t.Fatalf("positive control: ordinary view did not advance past line 3709 (checks=%d, decodeChecks=%d)", posCtx.checks, benignDecodeChecks)
+		}
+
+		truncB64 := base64.StdEncoding.EncodeToString(gz.Bytes()[:min(12, gz.Len())])
+		truncDecodeChecks := countDecodeChecks(truncB64)
+		guardCtx := &cleanMemoChecks{Context: t.Context()}
+		if _, _, _, ok := sc.verifySingleDecodedViewClean(guardCtx, plan, truncB64, encodingBase64, false, 0, false); ok {
+			t.Fatal("verifySingleDecodedViewClean must decline base64 carrier of truncated gzip")
+		}
+		if guardCtx.checks != truncDecodeChecks {
+			t.Fatalf("verifySingleDecodedViewClean did not stop at memo.inspectionIncomplete() (checks=%d, decodeChecks=%d)", guardCtx.checks, truncDecodeChecks)
 		}
 	})
 }

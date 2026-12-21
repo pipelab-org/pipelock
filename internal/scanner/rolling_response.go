@@ -117,7 +117,7 @@ func (r *RollingResponse) ScanEvent(ctx context.Context, sc *Scanner, text, targ
 	r.scanner, r.parent, r.streamParent = sc, nil, nil
 	if ctx.Err() == nil && result.Clean && !result.Failed() && !result.InspectionIncomplete {
 		if r.streamCooldown == 0 && len(result.Matches) == 0 && len(result.WarnedMatches) == 0 && len(result.SuppressedMatches) == 0 && len(result.ObservedCoreMatches) == 0 && !result.StegoDetected {
-			sp := r.buildStreamParent(sc, text)
+			sp := r.buildStreamParent(ctx, sc, text)
 			if ctx.Err() != nil {
 				return ResponseScanResult{
 					Clean:     false,

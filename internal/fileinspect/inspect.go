@@ -1,7 +1,7 @@
 // Copyright 2026 Josh Waldrep
 // SPDX-License-Identifier: Apache-2.0
 
-// Package fileinspect recovers bounded text views from ZIP and Office packages.
+// Package fileinspect recovers bounded text views from compressed files and archives.
 // It makes no traffic-direction or enforcement decision and never rewrites input.
 package fileinspect
 
@@ -24,101 +24,69 @@ type Limits struct {
 // Result distinguishes unsupported input from a recognized but incomplete file.
 // Texts remain available on an incomplete read so findings are not lost.
 type Result struct {
-	Type       string
-	Recognized bool
-	Complete   bool
-	Reason     string
-	Texts      []string
-	ReadBytes  int
-}
-
-// Archive signatures. PKWARE APPNOTE 4.3.7 (local file header) and 4.3.16
-// (end of central directory record); 7-Zip's 7zFormat.txt,
-// SignatureHeader.Signature[6] (https://www.7-zip.org/sdk.html); RAR 4.x and
-// 5.0 archive signatures (https://www.rarlab.com/technote.htm#rarsign).
-var (
-	zipLocalSignature = []byte("PK\x03\x04")
-	zipEndSignature   = []byte("PK\x05\x06")
-	sevenZipSignature = []byte{'7', 'z', 0xbc, 0xaf, 0x27, 0x1c}
-	rar4Signature     = []byte("Rar!\x1a\x07\x00")
-	rar5Signature     = []byte("Rar!\x1a\x07\x01\x00")
-)
-
-// Kind uses format signatures, independently of filenames and MIME labels.
-func Kind(data []byte) string {
-	switch {
-	case bytes.HasPrefix(data, zipLocalSignature), bytes.HasPrefix(data, zipEndSignature):
-		return "ZIP"
-	case bytes.HasPrefix(data, sevenZipSignature):
-		return "7z"
-	case bytes.HasPrefix(data, rar4Signature), bytes.HasPrefix(data, rar5Signature):
-		return "RAR"
-	// APPNOTE 4.1.9 allows data before the archive (a self-extractor stub).
-	// Readers find it from the end record, which starts within the final
-	// 65535+22 bytes because its comment length is a 2-byte field (4.3.16).
-	// Info-ZIP unzip also extracts a prefixed archive whose end record is
-	// further from EOF, so a local header signature anywhere is a ZIP too.
-	// The canonical layout check then leaves either form not fully read.
-	case bytes.Contains(data[max(0, len(data)-endHeaderBytes-65535):], zipEndSignature), bytes.Contains(data, zipLocalSignature):
-		return "ZIP"
-	// A self-extracting module may also precede a RAR archive (the RAR
-	// technote's SFX block) or a 7z archive; 7-Zip and libarchive extract a
-	// 7-Zip SFX executable. These formats have no reader either way.
-	case bytes.Contains(data, sevenZipSignature):
-		return "7z"
-	case bytes.Contains(data, rar4Signature), bytes.Contains(data, rar5Signature):
-		return "RAR"
-	default:
-		return ""
-	}
-}
-
-// embeddedArchive reports an archive signature anywhere in data. A published
-// signature at offset zero accepts a binary member, but says nothing about
-// the bytes after it, and an archive appended to an image remains readable.
-func embeddedArchive(data []byte) bool {
-	for _, sig := range [][]byte{zipLocalSignature, zipEndSignature, sevenZipSignature, rar4Signature, rar5Signature} {
-		if bytes.Contains(data, sig) {
-			return true
-		}
-	}
-	return false
+	Type         string
+	Recognized   bool
+	Complete     bool
+	Reason       string
+	Texts        []string
+	ReadBytes    int
+	Limited      bool
+	EntryLimited bool
 }
 
 type walk struct {
-	ctx       context.Context
-	limits    Limits
-	remaining int
-	entries   int
-	result    *Result
-	parsed    *zipArchive
+	ctx           context.Context
+	limits        Limits
+	remaining     int
+	entries       int
+	result        *Result
+	parsed        *zipArchive
+	recurse       bool
+	documentDepth int
+	limited       bool
+	entryLimited  bool
 }
 
-// Inspect reads every member through EOF, including checksums, before reporting
-// completion. Images are verified as ZIP members but aren't interpreted as text.
-// PDF input has no reader here and retains the consumer's raw scanning behavior.
+// Inspect reads raw uploads, including recognized self-extracting archives.
 func Inspect(ctx context.Context, data []byte, limits Limits) Result {
-	r := Result{Type: Kind(data)}
-	if r.Type == "" {
-		return r
+	return inspect(ctx, data, limits, inspectOptions{Kind(data), limits.MaxBytes / centralHeaderBytes, limits.MaxDepth, true})
+}
+
+// InspectPrefix reads a wrapper at the beginning of a decoded view. Recovered
+// streams may themselves be wrappers. The caller sends them through its walk.
+func InspectPrefix(ctx context.Context, data []byte, limits Limits, entries, documentDepth int) Result {
+	return inspect(ctx, data, limits, inspectOptions{PrefixKind(data), entries, documentDepth, false})
+}
+
+type inspectOptions struct {
+	kind                   string
+	entries, documentDepth int
+	recurse                bool
+}
+
+func inspect(ctx context.Context, data []byte, limits Limits, opts inspectOptions) Result {
+	kind := opts.kind
+	if kind == "" {
+		return Result{}
 	}
-	r.Recognized = true
-	if r.Type != "ZIP" {
-		r.Reason = "format has no upload reader"
-		return r
-	}
-	if ctx == nil || limits.MaxBytes <= 0 || limits.MaxDepth <= 0 {
+	r := Result{Type: kind, Recognized: true}
+	if ctx == nil || limits.MaxBytes < 0 {
 		r.Reason = "invalid inspection budget"
 		return r
 	}
-	w := walk{ctx: ctx, limits: limits, remaining: limits.MaxBytes, entries: limits.MaxBytes / centralHeaderBytes, result: &r}
-	if err := w.archive(data, 0); err != nil {
-		r.ReadBytes = limits.MaxBytes - w.remaining
-		r.Reason = err.Error()
-		return r
+	w := walk{ctx: ctx, limits: limits, remaining: limits.MaxBytes, entries: opts.entries, result: &r, recurse: opts.recurse, documentDepth: opts.documentDepth}
+	err := w.extract(data, kind, 0)
+	if errors.Is(err, errWeakSignature) {
+		// Not recognized, so no refusal; recovered text is still scanned.
+		return Result{ReadBytes: limits.MaxBytes - w.remaining, Texts: r.Texts}
 	}
 	r.ReadBytes = limits.MaxBytes - w.remaining
-	r.Complete = true
+	r.Complete = err == nil
+	r.Limited = w.limited
+	r.EntryLimited = w.entryLimited
+	if err != nil {
+		r.Reason = err.Error()
+	}
 	return r
 }
 

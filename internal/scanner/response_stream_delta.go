@@ -5,10 +5,12 @@ package scanner
 
 import (
 	"context"
+	"encoding/base64"
 	"strings"
 	"unicode/utf8"
 
 	"github.com/luckyPipewrench/pipelock/internal/config"
+	"github.com/luckyPipewrench/pipelock/internal/fileinspect"
 	"github.com/luckyPipewrench/pipelock/internal/normalize"
 )
 
@@ -378,6 +380,24 @@ func proveResponseTextEncodingEmpty(text string, drop, kept int) bool {
 	return true
 }
 
+func hasCompressionCarrierSpan(slice string) bool {
+	found := false
+	maxBase32Padding := base32Alphabets[0].padded.EncodedLen(1) - rawBase32Standard.EncodedLen(1)
+	visitEncodedRunSpans(slice, base64.RawStdEncoding.EncodedLen(4), func(run encodedRunSpan) bool {
+		end := run.end
+		for end < min(len(slice), run.end+maxBase32Padding) && slice[end] == '=' {
+			end++
+		}
+		cand := slice[run.start:end]
+		if decodeCompressionCarrier(cand) != nil || decodeCompressionBase32(cand) != nil {
+			found = true
+			return false
+		}
+		return true
+	})
+	return found
+}
+
 func noPrintableBase64HexRuns(text string) bool {
 	var d responseCarrierDecoder
 	found := false
@@ -388,7 +408,10 @@ func noPrintableBase64HexRuns(text string) bool {
 		})
 		return !found
 	})
-	return !found
+	if found {
+		return false
+	}
+	return !hasCompressionCarrierSpan(text)
 }
 
 func proveBoundaryBase64HexRunsEmpty(text string, drop, kept int) bool {
@@ -402,7 +425,10 @@ func proveBoundaryBase64HexRunsEmpty(text string, drop, kept int) bool {
 			})
 			return !found
 		})
-		return !found
+		if found {
+			return false
+		}
+		return !hasCompressionCarrierSpan(slice)
 	}
 	if drop > 0 {
 		end := 0
@@ -410,7 +436,12 @@ func proveBoundaryBase64HexRunsEmpty(text string, drop, kept int) bool {
 			end++
 		}
 		end = attachBase64Padding(text, end)
-		if end >= minSegmentDecodeLen && !checkSpan(text[:end]) {
+		maxBase32Padding := base32Alphabets[0].padded.EncodedLen(1) - rawBase32Standard.EncodedLen(1)
+		padEnd := end
+		for padEnd < min(len(text), end+maxBase32Padding) && text[padEnd] == '=' {
+			padEnd++
+		}
+		if padEnd >= base64.RawStdEncoding.EncodedLen(4) && !checkSpan(text[:padEnd]) {
 			return false
 		}
 	}
@@ -499,14 +530,20 @@ func transformASCIISliceInto(dst []byte, src string, track int, fold bool) strin
 	return string(dst)
 }
 
-func (r *RollingResponse) buildStreamParent(sc *Scanner, text string) *responseStreamParent {
+func (r *RollingResponse) buildStreamParent(ctx context.Context, sc *Scanner, text string) *responseStreamParent {
 	if sc == nil || sc.responseStream == nil || sc.PromptInjectionMode() == config.ActionAllow {
+		return nil
+	}
+	if ctx != nil && (ctx.Value(outboundInjectionContextKey{}) == true || httpUploadCompressionFrom(ctx) != nil || compressionSourceFrom(ctx) != nil) {
 		return nil
 	}
 	if len(text) < responseStreamMinBytes || len(text) > normalize.StreamTailMaxBytes+(8<<10) {
 		return nil
 	}
 	if !isPrintableASCIIResponse(text) {
+		return nil
+	}
+	if fileinspect.PrefixKind([]byte(text)) != "" {
 		return nil
 	}
 	if hasDataImagePrefixASCII(text) || hasAdditionalInjectionEncoding(text) || hasTextEncoding(text) {
@@ -607,11 +644,15 @@ func (r *RollingResponse) tryStreamDelta(ctx context.Context, sc *Scanner, text 
 		if ctx.Err() != nil {
 			return ResponseScanResult{}, false
 		}
-		if ctx.Value(outboundMatchWorkKey{}) != nil {
+		if ctx.Value(outboundMatchWorkKey{}) != nil || ctx.Value(outboundInjectionContextKey{}) == true ||
+			httpUploadCompressionFrom(ctx) != nil || compressionSourceFrom(ctx) != nil {
 			return ResponseScanResult{}, false
 		}
 	}
 	if len(text) < responseStreamMinBytes || len(text) > normalize.StreamTailMaxBytes+(8<<10) {
+		return ResponseScanResult{}, false
+	}
+	if fileinspect.PrefixKind([]byte(text)) != "" {
 		return ResponseScanResult{}, false
 	}
 

@@ -4,11 +4,14 @@
 package scanner
 
 import (
+	"bytes"
+	"compress/gzip"
 	"context"
 	"encoding/base32"
 	"encoding/base64"
 	"encoding/hex"
 	"fmt"
+	"io"
 	"slices"
 	"strings"
 	"testing"
@@ -1351,5 +1354,216 @@ func TestRollingResponseMap_ByteCapLRUEvictionAndReset(t *testing.T) {
 	m.Reset()
 	if m.Len() != 0 || m.RetainedBytes() != 0 {
 		t.Fatalf("after Reset: Len=%d RetainedBytes=%d, want 0, 0", m.Len(), m.RetainedBytes())
+	}
+}
+
+// benignGzipFixture is the gzip stream compress/gzip wrote for
+// "hello benign stream" under Go 1.26. Newer toolchains store a message this
+// short without compressing it, and the base64 form of those bytes changes
+// which shifted runs read as encoded content, so the fixture is pinned.
+const benignGzipFixture = "1f8b08000000000000ffca48cdc9c957484acdcb4ccf53282e294a4dcc05040000ffff99e6a39a13000000"
+
+func benignGzipBytes(t *testing.T) []byte {
+	t.Helper()
+	gz, err := hex.DecodeString(benignGzipFixture)
+	if err != nil {
+		t.Fatalf("decode gzip fixture: %v", err)
+	}
+	zr, err := gzip.NewReader(bytes.NewReader(gz))
+	if err != nil {
+		t.Fatalf("gzip fixture header: %v", err)
+	}
+	plain, err := io.ReadAll(zr)
+	if err != nil || string(plain) != "hello benign stream" {
+		t.Fatalf("gzip fixture decodes to %q, %v", plain, err)
+	}
+	return gz
+}
+
+func TestRollingResponse_StreamDeltaCompressionGuards(t *testing.T) {
+	cfg := config.Defaults()
+	cfg.Internal = nil
+	cfg.DLP.ScanEnv = false
+	sc := MustNew(cfg)
+	t.Cleanup(sc.Close)
+
+	base := strings.Repeat("ordinary benign prose without encoded carriers. ", 12)
+	gz := benignGzipBytes(t)
+	b64Gz := base64.StdEncoding.EncodeToString(gz)
+	hexGz := hex.EncodeToString(gz)
+	b32Gz := base32.StdEncoding.EncodeToString(gz)
+
+	t.Run("buildStreamParent_refuses_compression_and_context_signals", func(t *testing.T) {
+		outboundCtx := context.WithValue(t.Context(), outboundInjectionContextKey{}, true)
+		uploadCtx, _ := WithHTTPUploadCompression(t.Context(), 64<<10)
+		structuredCtx := WithStructuredCompressionSources(t.Context(), []string{base})
+
+		cases := []struct {
+			name string
+			ctx  context.Context
+			text string
+		}{
+			{"outbound_injection_ctx", outboundCtx, base},
+			{"upload_compression_ctx", uploadCtx, base},
+			{"structured_compression_ctx", structuredCtx, base},
+			{"raw_prefix_kind", t.Context(), "x^" + base},
+			{"base64_gzip_span", t.Context(), base + b64Gz + " tail"},
+			{"hex_gzip_span", t.Context(), base + hexGz + " tail"},
+			{"base32_gzip_span", t.Context(), base + b32Gz + " tail"},
+			// A base64 gzip run shifted by one alphabet character is still
+			// detected, so a parent that hides one never arms.
+			{"misaligned_base64_gzip_span", t.Context(), "lead X" + b64Gz + " " + base},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				var r RollingResponse
+				if sp := r.buildStreamParent(tc.ctx, sc, tc.text); sp != nil {
+					t.Fatalf("buildStreamParent(%s) returned non-nil parent, want nil", tc.name)
+				}
+			})
+		}
+
+		// Control: ordinary benign text with plain context arms streamParent.
+		var okRolling RollingResponse
+		if sp := okRolling.buildStreamParent(t.Context(), sc, base); sp == nil {
+			t.Fatal("buildStreamParent unexpectedly refused ordinary benign text")
+		}
+	})
+
+	t.Run("tryStreamDelta_refuses_contexts_prefix_and_boundary_carriers", func(t *testing.T) {
+		outboundCtx := context.WithValue(t.Context(), outboundInjectionContextKey{}, true)
+		uploadCtx, _ := WithHTTPUploadCompression(t.Context(), 64<<10)
+		structuredCtx := WithStructuredCompressionSources(t.Context(), []string{base})
+
+		deltaCases := []struct {
+			name   string
+			parent string
+			child  string
+			ctx    context.Context
+		}{
+			{"outbound_injection_ctx", base, base + "more clean text ", outboundCtx},
+			{"upload_compression_ctx", base, base + "more clean text ", uploadCtx},
+			{"structured_compression_ctx", base, base + "more clean text ", structuredCtx},
+			{"left_trim_exposes_raw_prefix", "trimme " + "x^" + base, "x^" + base + " ok", t.Context()},
+			{"append_base64_gzip", base, base + b64Gz + " ", t.Context()},
+			{"append_hex_gzip", base, base + hexGz + " ", t.Context()},
+			{"append_base32_gzip", base, base + b32Gz + " ", t.Context()},
+			{"left_trim_exposes_base32_gzip", "lead Z" + b32Gz + " " + base, b32Gz + " " + base, t.Context()},
+		}
+		for _, tc := range deltaCases {
+			t.Run(tc.name, func(t *testing.T) {
+				var r RollingResponse
+				var work ResponseEvent
+				if got := r.ScanEvent(t.Context(), sc, tc.parent, "https://api.vendor.example/stream", nil, &work); !got.Clean || r.streamParent == nil {
+					t.Fatalf("failed to arm clean streamParent for %s", tc.name)
+				}
+				if _, ok := r.tryStreamDelta(tc.ctx, sc, tc.child); ok {
+					t.Fatalf("tryStreamDelta(%s) returned ok=true, want fail-closed fallback ok=false", tc.name)
+				}
+				got := r.ScanEvent(tc.ctx, sc, tc.child, "https://api.vendor.example/stream", nil, &work)
+				if r.streamHits != 0 || r.streamMisses != 1 {
+					t.Fatalf("ScanEvent(%s) did not take canonical fallback: hits=%d misses=%d", tc.name, r.streamHits, r.streamMisses)
+				}
+				if !got.Clean {
+					t.Fatalf("ScanEvent(%s) unexpectedly flagged benign fixture: %+v", tc.name, got)
+				}
+			})
+		}
+
+		// Control: ordinary benign append still hits the fast delta path.
+		var ctrl RollingResponse
+		var work ResponseEvent
+		if got := ctrl.ScanEvent(t.Context(), sc, base, "https://api.vendor.example/stream", nil, &work); !got.Clean || ctrl.streamParent == nil {
+			t.Fatal("failed to arm control streamParent")
+		}
+		if res, ok := ctrl.tryStreamDelta(t.Context(), sc, base+"more clean text "); !ok || !res.Clean {
+			t.Fatalf("control tryStreamDelta failed: ok=%v clean=%v", ok, res.Clean)
+		}
+	})
+}
+
+func TestDLPDelta_CompressionGuards(t *testing.T) {
+	cfg := config.Defaults()
+	cfg.Internal = nil
+	cfg.DLP.ScanEnv = false
+	sc := MustNew(cfg)
+	t.Cleanup(sc.Close)
+
+	ctx, next, release := WithStreamSharedDecodes(t.Context())
+	defer release()
+	shared := sharedDecodesFrom(ctx)
+	next()
+
+	parent := strings.Repeat("ordinary benign prose with spaces. ", 40)
+	child := parent + "more benign prose. "
+	opts := textDLPOptions{scanSecretLeak: true}
+
+	newMemo := func(scanCtx context.Context) *decodingMemo {
+		m := textDecodingMemo(shared, false, &assembledAllowance{}, true)
+		m.scanCtx = scanCtx
+		m.reassemblyPlan = sc.reassemblyPlan
+		return m
+	}
+
+	uploadCtx, _ := WithHTTPUploadCompression(ctx, 64<<10)
+	structuredCtx := WithStructuredCompressionSources(ctx, []string{parent})
+
+	// Refusal on recordDLPDeltaParent for upload context, structured compression sources, and compressionIssue.
+	mUpload := newMemo(uploadCtx)
+	sc.recordDLPDeltaParent(uploadCtx, parent, parent, parent, parent, parent, opts, mUpload)
+	mUpload.releaseTextDecodingMemo()
+	if len(shared.dlpDelta) != 0 {
+		t.Fatal("recordDLPDeltaParent recorded parent under WithHTTPUploadCompression")
+	}
+
+	mStruct := newMemo(structuredCtx)
+	sc.recordDLPDeltaParent(structuredCtx, parent, parent, parent, parent, parent, opts, mStruct)
+	mStruct.releaseTextDecodingMemo()
+	if len(shared.dlpDelta) != 0 {
+		t.Fatal("recordDLPDeltaParent recorded parent under WithStructuredCompressionSources")
+	}
+
+	mIssue := newMemo(ctx)
+	mIssue.compressionIssue.record(compressionIssue{kind: "gzip"})
+	sc.recordDLPDeltaParent(ctx, parent, parent, parent, parent, parent, opts, mIssue)
+	mIssue.releaseTextDecodingMemo()
+	if len(shared.dlpDelta) != 0 {
+		t.Fatal("recordDLPDeltaParent recorded parent when memo had compressionIssue")
+	}
+
+	// Seed a legitimate ordinary parent, then verify tryDLPDeltaClean refuses the three compression conditions.
+	mClean := newMemo(ctx)
+	sc.recordDLPDeltaParent(ctx, parent, parent, parent, parent, parent, opts, mClean)
+	mClean.releaseTextDecodingMemo()
+	if len(shared.dlpDelta) == 0 {
+		t.Fatal("ordinary clean parent was not recorded")
+	}
+	next()
+
+	mTryUpload := newMemo(uploadCtx)
+	if _, ok := sc.tryDLPDeltaClean(uploadCtx, child, opts, mTryUpload); ok {
+		t.Fatal("tryDLPDeltaClean reused parent under WithHTTPUploadCompression")
+	}
+	mTryUpload.releaseTextDecodingMemo()
+
+	mTryStruct := newMemo(structuredCtx)
+	if _, ok := sc.tryDLPDeltaClean(structuredCtx, child, opts, mTryStruct); ok {
+		t.Fatal("tryDLPDeltaClean reused parent under WithStructuredCompressionSources")
+	}
+	mTryStruct.releaseTextDecodingMemo()
+
+	mTryIssue := newMemo(ctx)
+	mTryIssue.compressionIssue.record(compressionIssue{kind: "gzip"})
+	if _, ok := sc.tryDLPDeltaClean(ctx, child, opts, mTryIssue); ok {
+		t.Fatal("tryDLPDeltaClean reused parent when memo had compressionIssue")
+	}
+	mTryIssue.releaseTextDecodingMemo()
+
+	// Control: ordinary benign scan still reuses the clean parent.
+	mTryClean := newMemo(ctx)
+	res, ok := sc.tryDLPDeltaClean(ctx, child, opts, mTryClean)
+	mTryClean.releaseTextDecodingMemo()
+	if !ok || !res.Clean {
+		t.Fatalf("control tryDLPDeltaClean failed: ok=%v clean=%v", ok, res.Clean)
 	}
 }

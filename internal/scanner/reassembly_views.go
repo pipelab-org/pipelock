@@ -4,6 +4,7 @@
 package scanner
 
 import (
+	"context"
 	"encoding/binary"
 	"hash/maphash"
 	"slices"
@@ -229,11 +230,15 @@ func assembledEnoughSymbols(text string, minimum int) bool {
 // can skip a view the first scan proved empty, so an Err call here would
 // not be stable. The stop is not recorded as an inspection limit.
 func (m *decodingMemo) terminalCanceled() bool {
-	if m == nil || m.scanCtx == nil {
+	return m != nil && scanContextDone(m.scanCtx)
+}
+
+func scanContextDone(ctx context.Context) bool {
+	if ctx == nil {
 		return false
 	}
 	select {
-	case <-m.scanCtx.Done():
+	case <-ctx.Done():
 		return true
 	default:
 		return false
@@ -671,10 +676,10 @@ func finishAssembled(result TextDLPResult, memos ...*decodingMemo) TextDLPResult
 		if m.inbound && (m.reassemblyIncomplete || m.inspectionIncomplete()) && !slices.ContainsFunc(result.Matches, func(match TextDLPMatch) bool {
 			return match.PatternName == PartialEncodedContentPattern && match.IsInformational()
 		}) {
-			result.Matches = append(result.Matches, partialEncodedContentMatch())
+			result.Matches = append(result.Matches, partialEncodedContentMatch(m.compressionIssue))
 		}
 		if !m.inbound && m.inspectionIncomplete() && !HasInspectionLimit(result.Matches) {
-			result.Matches = append(result.Matches, uninspectableEncodedContentMatch())
+			result.Matches = append(result.Matches, uninspectableEncodedContentMatchForIssue(m.compressionIssue))
 		}
 	}
 	result.Matches, result.InformationalMatches = partitionTextDLPMatches(result.Matches, result.InformationalMatches)

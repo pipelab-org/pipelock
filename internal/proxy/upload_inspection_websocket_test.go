@@ -5,15 +5,22 @@ package proxy
 
 import (
 	"bytes"
+	"context"
 	"encoding/base64"
+	"errors"
 	"io"
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/gobwas/ws"
+	"github.com/gobwas/ws/wsutil"
 
 	"github.com/luckyPipewrench/pipelock/internal/audit"
 	"github.com/luckyPipewrench/pipelock/internal/config"
@@ -159,9 +166,15 @@ func TestUploadInspectionWebSocketBodyParity(t *testing.T) {
 	}{
 		{"clean", "clean.odt", config.ActionBlock, false, true, false},
 		{"credential", "libreoffice-seeded.docx", config.ActionBlock, false, false, true},
+		// WebSocket client frames follow the HTTP unread-upload policy: block
+		// with enforce withholds; warn or audit delivers with a finding that
+		// names the unread format. Neither reports the content as inspected.
 		{"RAR block", "", config.ActionBlock, false, false, true},
 		{"RAR warn", "", config.ActionWarn, false, false, false},
 		{"RAR audit", "", config.ActionBlock, true, false, false},
+		{"zstd block", "zstd", config.ActionBlock, false, false, true},
+		{"zstd warn", "zstd", config.ActionWarn, false, false, false},
+		{"gzip credential warn", "gzip", config.ActionWarn, false, false, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			cfg := config.Defaults()
@@ -173,7 +186,14 @@ func TestUploadInspectionWebSocketBodyParity(t *testing.T) {
 			sc := scanner.MustNew(cfg)
 			defer sc.Close()
 			data := []byte("Rar!\x1a\x07\x01\x00")
-			if tc.file != "" {
+			switch tc.file {
+			case "zstd":
+				data = []byte("\x28\xb5\x2f\xfd") // RFC 8878 frame magic, no reader.
+			case "gzip":
+				// Readable compression keeps full inspection under warn.
+				data = gzipUpload(t, strings.Repeat("General reference notes. ", 32)+"AK"+"IA"+"Q9W8E7R6T5Y4U3I2")
+			case "":
+			default:
 				var err error
 				data, err = os.ReadFile(filepath.Clean(filepath.Join("..", "fileinspect", "testdata", tc.file)))
 				if err != nil {
@@ -183,10 +203,127 @@ func TestUploadInspectionWebSocketBodyParity(t *testing.T) {
 			msg := []byte(`{"contentBytes":"` + base64.StdEncoding.EncodeToString(data) + `"}`)
 			relay := &wsRelay{cfg: cfg, maxMsg: cfg.RequestBodyScanning.MaxBodyBytes, scanner: sc, hostname: "upload.vendor.example", path: "/socket", targetURL: "wss://upload.vendor.example/socket"}
 			original, result := relay.scanClientMessageBody(t.Context(), msg)
-			held := isFailClosedBodyResult(result, original) || shouldHardBlockBodyCriticalDLP(result, relay.hostname, cfg) || (result.Action == config.ActionBlock && cfg.EnforceEnabled())
-			if result.Clean != tc.clean || held != tc.held || !bytes.Equal(original, msg) {
+			failClosed := isFailClosedBodyResult(result, original)
+			held := failClosed || shouldHardBlockBodyCriticalDLP(result, relay.hostname, cfg) || (result.Action == config.ActionBlock && cfg.EnforceEnabled())
+			// A fail-closed scan returns no body to forward; any other result
+			// leaves the client's message unchanged.
+			if result.Clean != tc.clean || held != tc.held || !failClosed && !bytes.Equal(original, msg) {
 				t.Fatalf("clean=%t held=%t reason=%s", result.Clean, held, result.Reason)
+			}
+			if format, _, unread := strings.Cut(tc.name, " "); unread && (format == "RAR" || format == "zstd") {
+				// Delivered or withheld, the finding names the unread format.
+				if !strings.Contains(result.FileInspectionIncomplete, format) || !strings.Contains(result.Reason, format) {
+					t.Fatalf("unread %s not reported: incomplete=%q reason=%q", format, result.FileInspectionIncomplete, result.Reason)
+				}
+			}
+			if tc.file == "gzip" && len(result.DLPMatches) == 0 {
+				t.Fatalf("credential inside readable gzip not found: %+v", result)
 			}
 		})
 	}
+}
+
+// Live WebSocket client frames run both body scanning and text-DLP scanning.
+// The text-DLP pass must share the same unread-upload policy so warn and audit
+// modes deliver unreadable frames with a finding instead of hard-blocking them.
+func TestUploadInspectionWebSocketLiveRelayPolicy(t *testing.T) {
+	zstdData := []byte("\x28\xb5\x2f\xfd")
+	rarData := []byte("Rar!\x1a\x07\x01\x00")
+	gzipSecret := gzipUpload(t, strings.Repeat("General reference notes. ", 32)+"AK"+"IA"+"Q9W8E7R6T5Y4U3I2")
+	gzipLarge := gzipUpload(t, strings.Repeat(" ", 2*1024*1024))
+	for _, tc := range []struct {
+		name        string
+		data        []byte
+		bodyEnabled bool
+		action      string
+		audit       bool
+		wantDeliver bool
+		wantFormat  string
+	}{
+		{"zstd block", zstdData, true, config.ActionBlock, false, false, "zstd"},
+		{"zstd warn", zstdData, true, config.ActionWarn, false, true, "zstd"},
+		{"zstd audit", zstdData, true, config.ActionBlock, true, true, "zstd"},
+		{"RAR warn", rarData, true, config.ActionWarn, false, true, "RAR"},
+		{"zstd body-disabled block", zstdData, false, config.ActionBlock, false, false, "zstd"},
+		{"zstd body-disabled warn", zstdData, false, config.ActionWarn, false, true, "zstd"},
+		{"gzip credential warn", gzipSecret, true, config.ActionWarn, false, false, ""},
+		{"gzip over-limit warn", gzipLarge, true, config.ActionWarn, false, false, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			backend, closeBackend := wsEchoServer(t)
+			defer closeBackend()
+			cfg := testScannerConfig()
+			cfg.WebSocketProxy.Enabled = true
+			cfg.WebSocketProxy.IdleTimeoutSeconds = 5
+			cfg.RequestBodyScanning.Enabled = tc.bodyEnabled
+			cfg.RequestBodyScanning.Action = tc.action
+			cfg.RequestBodyScanning.MaxBodyBytes = 1 << 20
+			cfg.RequestBodyScanning.ContentEntropyEnabled = false
+			cfg.Enforce = ptrBool(!tc.audit)
+			cfg.AdaptiveEnforcement.Enabled = false
+			var logMu sync.Mutex
+			var logBuf bytes.Buffer
+			logWriter := &lockedTestWriter{mu: &logMu, buf: &logBuf}
+			logger, err := audit.NewWithStream("json", "stdout", "", true, true, logWriter)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(logger.Close)
+			p := newTestProxyWithConfig(t, cfg)
+			p.logger = logger
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+				p.Handler().ServeHTTP(w, req.WithContext(ctx))
+			}))
+			defer server.Close()
+			conn, err := dialWSConn(strings.TrimPrefix(server.URL, "http://"), backend)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = conn.Close() }()
+			_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+			msg := []byte(`{"contentBytes":"` + base64.StdEncoding.EncodeToString(tc.data) + `"}`)
+			if err := wsutil.WriteClientText(conn, msg); err != nil {
+				t.Fatal(err)
+			}
+			got, _, err := wsutil.ReadServerData(conn)
+			if tc.wantDeliver {
+				if err != nil || !bytes.Equal(got, msg) {
+					t.Fatalf("expected delivery under %s, got err=%v body=%q log=%s", tc.name, err, got, logWriter.String())
+				}
+				if tc.wantFormat != "" && !strings.Contains(logWriter.String(), tc.wantFormat) {
+					t.Fatalf("delivered unread %s was not logged: %s", tc.wantFormat, logWriter.String())
+				}
+				return
+			}
+			if err == nil {
+				t.Fatalf("expected withhold under %s, but frame was echoed back: %q", tc.name, got)
+			}
+			var closed wsutil.ClosedError
+			if !errors.As(err, &closed) || closed.Code != ws.StatusPolicyViolation {
+				t.Fatalf("expected StatusPolicyViolation close under %s, got err=%v", tc.name, err)
+			}
+			if tc.wantFormat != "" && !strings.Contains(logWriter.String(), tc.wantFormat) {
+				t.Fatalf("withheld unread %s was not logged: %s", tc.wantFormat, logWriter.String())
+			}
+		})
+	}
+}
+
+type lockedTestWriter struct {
+	mu  *sync.Mutex
+	buf *bytes.Buffer
+}
+
+func (w *lockedTestWriter) Write(p []byte) (int, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.buf.Write(p)
+}
+
+func (w *lockedTestWriter) String() string {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.buf.String()
 }

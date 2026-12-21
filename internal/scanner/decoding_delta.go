@@ -78,7 +78,7 @@ func decodeKnownPrefixDeltaWithArena(key decodingMemoKey, base decodedRun, arena
 					stepArena = &w
 				}
 			}
-			views, complete = decodeEncodingsOnceProbedWithArena(views[:0], text, key.includeURL, key.minPrefix, false, nil, stepArena)
+			views, complete = decodeEncodingsOnceInto(views[:0], text, decodeStepOptions{includeURL: key.includeURL, minPrefix: key.minPrefix, arenaWin: stepArena})
 			if !complete || !deltaDecodePhasesClosed(text, views) {
 				return memoDecode{}, false
 			}

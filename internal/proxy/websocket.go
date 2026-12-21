@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"net/http"
 	"net/url"
@@ -2156,6 +2157,39 @@ func (r *wsRelay) enforceClientControlPayload(ctx context.Context, log *audit.Lo
 	return halt
 }
 
+func (r *wsRelay) clientUploadCompressionContext(ctx context.Context) (context.Context, func() string) {
+	maxBytes := r.maxMsg
+	if cfgMax := r.cfg.RequestBodyScanning.MaxBodyBytes; cfgMax > 0 && (maxBytes <= 0 || cfgMax < maxBytes) {
+		maxBytes = cfgMax
+	}
+	if maxBytes <= 0 {
+		// No message or body limit is set; the scanner caps the budget at
+		// its own total decode allowance.
+		maxBytes = math.MaxInt
+	}
+	return scanner.WithHTTPUploadCompression(ctx, maxBytes)
+}
+
+func (r *wsRelay) handleClientUnreadCompression(log *audit.Logger, msg []byte, unreadReason string) bool {
+	if unreadReason == "" {
+		return false
+	}
+	reason := unreadReason + "; " + scanner.IncompleteFileGovernedSuffix
+	action := r.cfg.RequestBodyScanning.Action
+	auditMode := !r.cfg.EnforceEnabled()
+	fileAction := action
+	if fileAction == "" || auditMode {
+		fileAction = config.ActionWarn
+	}
+	return r.handleClientMessageBodyResult(log, msg, BodyScanResult{
+		Clean:                    false,
+		Action:                   fileAction,
+		Reason:                   reason,
+		FileInspectionIncomplete: reason,
+		FileInspectionBlock:      action == config.ActionBlock && !auditMode,
+	})
+}
+
 func (r *wsRelay) decideClientControlPayload(ctx context.Context, log *audit.Logger, payload []byte, controlTail *[]byte) (halt, blocked bool) {
 	if len(payload) == 0 || !r.scanText {
 		return false, false
@@ -2173,19 +2207,23 @@ func (r *wsRelay) decideClientControlPayload(ctx context.Context, log *audit.Log
 	}
 	*controlTail = updateWSCrossMessageTail(prevTail, payload)
 
+	scanCtx, unreadReason := r.clientUploadCompressionContext(ctx)
 	scanInputCheck := r.egressMetrics().BeginEgressCheck()
-	scanInputResult := r.scanner.ScanTextForDLP(ctx, string(scanInput))
+	scanInputResult := r.scanner.ScanTextForDLP(scanCtx, string(scanInput))
 	scanInputCheck.Finish(egressobserve.Text(scanInputResult))
-	if halt, blocked := r.handleClientTextResult(ctx, log, scanInput, scanInputResult, wsClientTextOptions{crossMessage: true}); halt {
+	if halt, blocked := r.handleClientTextResult(scanCtx, log, scanInput, scanInputResult, wsClientTextOptions{crossMessage: true}); halt {
 		return true, blocked
 	}
 	if joined, ok := joinLabeledWSCrossMessageSuffixes(prevTail, payload); ok {
 		joinedCheck := r.egressMetrics().BeginEgressCheck()
-		joinedResult := r.scanner.ScanTextForDLP(ctx, string(joined))
+		joinedResult := r.scanner.ScanTextForDLP(scanCtx, string(joined))
 		joinedCheck.Finish(egressobserve.Text(joinedResult))
-		if halt, blocked := r.handleClientTextResult(ctx, log, joined, joinedResult, wsClientTextOptions{crossMessage: true}); halt {
+		if halt, blocked := r.handleClientTextResult(scanCtx, log, joined, joinedResult, wsClientTextOptions{crossMessage: true}); halt {
 			return true, blocked
 		}
+	}
+	if r.handleClientUnreadCompression(log, payload, unreadReason()) {
+		return true, true
 	}
 	return false, false
 }
@@ -2307,11 +2345,15 @@ func (r *wsRelay) scanClientTextWithCardView(ctx context.Context, log *audit.Log
 		r.egress.recordIncompleteInspection()
 		return r.handleClientMessageBodyResult(log, nil, BodyScanResult{Action: config.ActionBlock, Reason: "uninspectable Discord Gateway JSON frame"})
 	}
+	scanCtx, unreadReason := r.clientUploadCompressionContext(ctx)
 	dlpResultCheck := r.egressMetrics().BeginEgressCheck()
-	dlpResult := r.scanner.ScanTextForDLPWithCardView(ctx, string(scanInput), string(cardInput))
+	dlpResult := r.scanner.ScanTextForDLPWithCardView(scanCtx, string(scanInput), string(cardInput))
 	dlpResultCheck.Finish(egressobserve.Text(dlpResult))
-	halt, _ := r.handleClientTextResult(ctx, log, scanInput, dlpResult, wsClientTextOptions{surface: surface})
-	return halt
+	halt, _ := r.handleClientTextResult(scanCtx, log, scanInput, dlpResult, wsClientTextOptions{surface: surface})
+	if halt {
+		return true
+	}
+	return r.handleClientUnreadCompression(log, scanInput, unreadReason())
 }
 
 func (r *wsRelay) scanClientNumberText(ctx context.Context, log *audit.Logger, text, cards []byte) bool {
@@ -2592,7 +2634,7 @@ func (r *wsRelay) handleClientTextFindings(log *audit.Logger, dlpMatches []scann
 			names[i] = m.PatternName
 		}
 		wsBundleRules := dlpBundleRules(dlpMatches)
-		diagnostic := BodyScanResult{CredentialAudienceMismatches: scanner.TextDLPCredentialAudienceMismatches(dlpMatches, r.targetURL, "websocket_frame")}
+		diagnostic := BodyScanResult{DLPMatches: dlpMatches, CredentialAudienceMismatches: scanner.TextDLPCredentialAudienceMismatches(dlpMatches, r.targetURL, "websocket_frame")}
 		hardBlock := shouldHardBlockCriticalDLP(dlpMatches, r.cfg.EnforceEnabled())
 		numberOnly := scanner.OnlyInformational(dlpMatches)
 		if hardBlock || (r.cfg.EnforceEnabled() && !numberOnly) {
@@ -3459,12 +3501,17 @@ func (r *wsRelay) clientToUpstream(ctx context.Context, cancel context.CancelFun
 			if r.scanText && len(payload) > 0 {
 				if previous := extendedControl.String(); len(previous) > crossMsgOverlap {
 					joined := previous + string(payload)
-					scanner.SyncStreamWindow(ctx, r.scanner, "ws:control:ext", joined, "")
+					controlCtx, unreadReason := r.clientUploadCompressionContext(ctx)
+					scanner.SyncStreamWindow(controlCtx, r.scanner, "ws:control:ext", joined, "")
 					extCheck := r.egressMetrics().BeginEgressCheck()
-					result := r.scanner.ScanTextForDLP(ctx, joined)
+					result := r.scanner.ScanTextForDLP(controlCtx, joined)
 					extCheck.Finish(egressobserve.Text(result))
-					if halt, policy := r.handleClientTextResult(ctx, log, []byte(joined), result, wsClientTextOptions{crossMessage: true}); halt {
+					if halt, policy := r.handleClientTextResult(controlCtx, log, []byte(joined), result, wsClientTextOptions{crossMessage: true}); halt {
 						blocked = policy
+						return
+					}
+					if r.handleClientUnreadCompression(log, payload, unreadReason()) {
+						blocked = true
 						return
 					}
 				}
@@ -3595,6 +3642,7 @@ func (r *wsRelay) clientToUpstream(ctx context.Context, cancel context.CancelFun
 			}
 		}
 
+		bodyUnreadReported := false
 		if r.cfg.RequestBodyScanning.Enabled && r.scanText {
 			surface := "websocket_binary"
 			if isTextMessage {
@@ -3605,6 +3653,7 @@ func (r *wsRelay) clientToUpstream(ctx context.Context, cancel context.CancelFun
 				r.egress.recordIncompleteInspection()
 				return
 			}
+			bodyUnreadReported = bodyResult.FileInspectionIncomplete != ""
 			wsMergeRedactionReport(&r.redactionLog, bodyResult.RedactionReport)
 			if r.proxy != nil {
 				recordBodyRedactionMetrics(r.proxy.metrics, TransportWS, r.metricAgent, bodyResult.RedactionReport)
@@ -3636,11 +3685,12 @@ func (r *wsRelay) clientToUpstream(ctx context.Context, cancel context.CancelFun
 				blocked = true
 				return
 			}
+			textCtx, textUnreadReason := r.clientUploadCompressionContext(ctx)
 			if !redactionEnabled && scanMessage != nil {
 				msgCheck := r.egressMetrics().BeginEgressCheck()
-				msgResult := r.scanner.ScanTextForDLP(ctx, string(msg))
+				msgResult := r.scanner.ScanTextForDLP(textCtx, string(msg))
 				msgCheck.Finish(egressobserve.Text(msgResult))
-				if halt, policy := r.handleClientTextResult(ctx, log, msg, msgResult, wsClientTextOptions{surface: surface}); halt {
+				if halt, policy := r.handleClientTextResult(textCtx, log, msg, msgResult, wsClientTextOptions{surface: surface}); halt {
 					blocked = policy
 					return
 				}
@@ -3655,7 +3705,7 @@ func (r *wsRelay) clientToUpstream(ctx context.Context, cancel context.CancelFun
 			prevCardTail := crossMsgCardTail
 			numberText, numberCard := extract.JSONNumberStreamViews(scanMessage)
 			if len(crossMsgNumberTail) > 0 && numberText != "" {
-				if halt, policy := r.decideClientNumberText(ctx, log, append(append([]byte(nil), crossMsgNumberTail...), numberText...), append(append([]byte(nil), crossMsgNumberCardTail...), []byte(jsonnumber.NumberBoundary+numberCard)...)); halt {
+				if halt, policy := r.decideClientNumberText(textCtx, log, append(append([]byte(nil), crossMsgNumberTail...), numberText...), append(append([]byte(nil), crossMsgNumberCardTail...), []byte(jsonnumber.NumberBoundary+numberCard)...)); halt {
 					blocked = policy
 					return
 				}
@@ -3687,37 +3737,37 @@ func (r *wsRelay) clientToUpstream(ctx context.Context, cancel context.CancelFun
 				scanStr := string(scanInput)
 				cardStr := string(cardInput)
 				if len(scanStr) > 0 {
-					scanner.SyncStreamWindow(ctx, r.scanner, "ws:fixed", scanStr, "")
+					scanner.SyncStreamWindow(textCtx, r.scanner, "ws:fixed", scanStr, "")
 					if cardStr != scanStr {
-						scanner.SyncStreamWindow(ctx, r.scanner, "ws:fixed:card", cardStr, "")
+						scanner.SyncStreamWindow(textCtx, r.scanner, "ws:fixed:card", cardStr, "")
 					}
 				}
 				resultCheck := r.egressMetrics().BeginEgressCheck()
-				result := r.scanner.ScanTextForDLPWithCardView(ctx, scanStr, cardStr)
+				result := r.scanner.ScanTextForDLPWithCardView(textCtx, scanStr, cardStr)
 				resultCheck.Finish(egressobserve.Text(result))
 				if len(scanInput) > 0 {
-					if halt, policy := r.handleClientTextResult(ctx, log, scanInput, result, wsClientTextOptions{crossMessage: true}); halt {
+					if halt, policy := r.handleClientTextResult(textCtx, log, scanInput, result, wsClientTextOptions{crossMessage: true}); halt {
 						blocked = policy
 						return
 					}
 				}
 				if joined, ok := joinLabeledWSCrossMessageSuffixes(prevTail, scanMessage); ok {
 					joinedCheck := r.egressMetrics().BeginEgressCheck()
-					joinedResult := r.scanner.ScanTextForDLP(ctx, string(joined))
+					joinedResult := r.scanner.ScanTextForDLP(textCtx, string(joined))
 					joinedCheck.Finish(egressobserve.Text(joinedResult))
-					if halt, policy := r.handleClientTextResult(ctx, log, joined, joinedResult, wsClientTextOptions{crossMessage: true}); halt {
+					if halt, policy := r.handleClientTextResult(textCtx, log, joined, joinedResult, wsClientTextOptions{crossMessage: true}); halt {
 						blocked = policy
 						return
 					}
 				}
 			} else if len(prevTail) > 0 {
-				if halt, policy := r.decideClientCrossMessageTextViewsSlot(ctx, log, "ws:fixed", prevTail, scanMessage, prevCardTail, cardMsg); halt {
+				if halt, policy := r.decideClientCrossMessageTextViewsSlot(textCtx, log, "ws:fixed", prevTail, scanMessage, prevCardTail, cardMsg); halt {
 					blocked = policy
 					return
 				}
 			}
 			if previous := extendedMessage.String(); len(previous) > crossMsgOverlap || extendedCard.Len() > crossMsgOverlap {
-				if halt, policy := r.decideClientCrossMessageTextViewsSlot(ctx, log, "ws:ext", []byte(previous), scanMessage, []byte(extendedCard.String()), cardMsg); halt {
+				if halt, policy := r.decideClientCrossMessageTextViewsSlot(textCtx, log, "ws:ext", []byte(previous), scanMessage, []byte(extendedCard.String()), cardMsg); halt {
 					blocked = policy
 					return
 				}
@@ -3730,7 +3780,7 @@ func (r *wsRelay) clientToUpstream(ctx context.Context, cancel context.CancelFun
 				if view.Key != "" {
 					slot = "ws:field:" + view.Key
 				}
-				if halt, policy := r.decideClientCrossMessageTextViewsSlot(ctx, log, slot, []byte(view.Tail), []byte(view.Value), []byte(view.Tail), []byte(view.Value)); halt {
+				if halt, policy := r.decideClientCrossMessageTextViewsSlot(textCtx, log, slot, []byte(view.Tail), []byte(view.Value), []byte(view.Tail), []byte(view.Value)); halt {
 					blocked = policy
 					return
 				}
@@ -3743,6 +3793,10 @@ func (r *wsRelay) clientToUpstream(ctx context.Context, cancel context.CancelFun
 			}
 			fieldTail.Advance(frame, false)
 			tailLost = tailLost || fieldTail.TailLost() != nil
+			if !bodyUnreadReported && r.handleClientUnreadCompression(log, msg, textUnreadReason()) {
+				blocked = true
+				return
+			}
 		}
 
 		if ctx.Err() != nil {

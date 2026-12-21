@@ -146,6 +146,8 @@ Receipt emission is evidence by default, not enforcement by itself. `flight_reco
 
 **Detection is not semantic understanding.** Pipelock uses boundary mediation, policy checks, scanners, and evidence verification. It does not perform general semantic analysis of model intent, source code behavior, or arbitrary retrieved content. New or deeper variants of homoglyph abuse, three-or-more-field splitting, parser differentials, steganography, timing channels, or encrypted exfiltration may require scanner, parser, or deployment updates.
 
+**Compressed content has inspection limits.** The text scanners can open recognized gzip, zlib, bzip2, ZIP, and tar wrappers within fixed work limits. Raw DEFLATE, Brotli, zlib with preset dictionaries, and arbitrary keyed or custom transforms can remain opaque. Raw, multipart, and non-prefix binary uploads opened by the HTTP upload file reader supplement request DLP only and do not feed recovered file text into outbound prompt-injection scanning. An unreadable recognized HTTP upload or WebSocket client frame can be delivered under `request_body_scanning.action: warn` or `enforce: false`. See [the request-body upload policy](docs/configuration.md#request-body-scanning) and [encoding coverage](docs/bypass-resistance.md#encoding-evasion).
+
 **Identity is mediator-attested.** Receipts bind the identity information observed or configured at the mediation boundary to the mediator's signature. That is not the same as agent non-repudiation or proof that a workload signed the action itself.
 
 ## Reporter Credit

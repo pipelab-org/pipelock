@@ -90,7 +90,10 @@ func parseCanonicalZIP(data []byte, entryBudget int) (zipArchive, error) {
 		if count == 65535 || size == 0xffffffff || offset == 0xffffffff {
 			return zipArchive{}, fmt.Errorf("ZIP64 archive is not readable")
 		}
-		if count > entryBudget || int64(count)*centralHeaderBytes > size {
+		if count > entryBudget {
+			return zipArchive{}, fmt.Errorf("%w: member count exceeds metadata budget", errMetadataEntryBudget)
+		}
+		if int64(count)*centralHeaderBytes > size {
 			return zipArchive{}, fmt.Errorf("member count exceeds metadata budget")
 		}
 		if offset+size != int64(i) {
