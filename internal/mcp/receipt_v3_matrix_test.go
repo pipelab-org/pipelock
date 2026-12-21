@@ -1048,8 +1048,17 @@ func TestMCPV3IntentPrecedesWebSocketWriteLock(t *testing.T) {
 			return
 		}
 		frame, err := ws.ReadFrame(conn)
-		if err == nil && frame.Header.OpCode == ws.OpPong {
-			close(pong)
+		if err != nil || frame.Header.OpCode != ws.OpPong {
+			return
+		}
+		close(pong)
+		// The proxy forwards the second request once the pong releases the
+		// intent sync. Closing here would race that write into a reset, so
+		// read until the proxy closes the connection.
+		for {
+			if _, err := ws.ReadFrame(conn); err != nil {
+				return
+			}
 		}
 	}))
 	defer srv.Close()
