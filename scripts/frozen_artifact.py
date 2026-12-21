@@ -27,6 +27,7 @@ import argparse
 import hashlib
 import json
 import os
+import posixpath
 import shutil
 import subprocess
 import sys
@@ -216,16 +217,25 @@ def archive_name(build_id, version, goos, goarch):
     return f"{ARCHIVE_PROJECT[build_id]}_{version}_{goos}_{goarch}.{extension}"
 
 
+def updater_base_name(name):
+    """The base name pipelock's updater matches an archive entry by
+    (internal/cli/selfupdate/verify.go safeEntryName): backslashes become
+    slashes and the path is cleaned before taking the last element."""
+    return posixpath.basename(posixpath.normpath(name.replace("\\", "/")))
+
+
 def archive_member(path, member_name):
-    """The bytes of the one top-level member with this name; anything else refuses."""
+    """The bytes of the one top-level member with this name; anything else refuses.
+    Every entry the updater could select counts, so an alias such as nested\\pipelock
+    cannot hide a different executable ahead of the checked one."""
     if path.endswith(".zip"):
         with zipfile.ZipFile(path) as bundle:
-            names = [n for n in bundle.namelist() if n.rstrip("/").split("/")[-1] == member_name]
+            names = [n for n in bundle.namelist() if updater_base_name(n) == member_name]
             if names != [member_name]:
                 raise FrozenError(f"{os.path.basename(path)}: expected one top-level {member_name}, found {names}")
             return bundle.read(member_name)
     with tarfile.open(path, "r:gz") as bundle:
-        members = [m for m in bundle.getmembers() if m.name.rstrip("/").split("/")[-1] == member_name]
+        members = [m for m in bundle.getmembers() if updater_base_name(m.name) == member_name]
         if len(members) != 1 or members[0].name != member_name or not members[0].isfile():
             raise FrozenError(f"{os.path.basename(path)}: expected one top-level {member_name} file")
         return bundle.extractfile(members[0]).read()

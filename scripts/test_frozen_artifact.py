@@ -262,6 +262,34 @@ class Bind(unittest.TestCase):
         with self.assertRaisesRegex(fa.FrozenError, "expected one top-level pipelock"):
             fa.bind(str(self.release), str(self.frozen))
 
+    def test_backslash_alias_ahead_of_the_executable_refuses(self):
+        # CodeRabbit on #2478: the updater turns backslashes into slashes and takes the
+        # first entry whose base name matches, so nested\\pipelock with other bytes ahead
+        # of the frozen pipelock would be the binary it installs.
+        for goos, goarch in (("linux", "arm64"), ("windows", "amd64")):
+            entry = self.entry(goos, goarch)
+            payload = (self.frozen / entry["path"]).read_bytes()
+            member = fa.binary_name(entry["id"], goos)
+            name = fa.archive_name(entry["id"], self.manifest["version"], goos, goarch)
+            path = self.release / name
+            members = (("nested\\" + member, b"different bytes"), (member, payload))
+            if name.endswith(".zip"):
+                with zipfile.ZipFile(path, "w") as bundle:
+                    for arcname, data in members:
+                        bundle.writestr(arcname, data)
+            else:
+                with self.tarfile.open(path, "w:gz") as bundle:
+                    for arcname, data in members:
+                        info = self.tarfile.TarInfo(arcname)
+                        info.size = len(data)
+                        bundle.addfile(info, io.BytesIO(data))
+            self.sums()
+            with self.assertRaisesRegex(fa.FrozenError, "expected one top-level"):
+                fa.bind(str(self.release), str(self.frozen))
+            self.package(entry, payload)
+            self.sums()
+        fa.bind(str(self.release), str(self.frozen))
+
     def test_checksums_must_be_the_signed_file(self):
         # Review R2-F1: a reordered checksums.txt still names every archive's digest, but it is not
         # the file the signed release manifest names, so self-update would refuse it.
