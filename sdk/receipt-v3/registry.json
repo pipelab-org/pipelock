@@ -504,7 +504,7 @@
       "fields": "`phase` and `effect_relation` record that no release is attempted, `policy.source` is `request_snapshot` with the digest of the config revision that decided this action, retained from that revision; otherwise `unavailable` and `hash` is omitted. A hash read at emit from the live resolver is not that revision, `caller.authn` is `none`, `redaction` is included when an applied rewrite carries its summary, and omitted otherwise.",
       "when": "When `handleForwardHTTP` selects this receipt call"
     },
-    "internal/proxy/forward.go/(*Proxy).handleForwardHTTP/emitForwardReceipt/50e8c62c0428c9a4": {
+    "internal/proxy/forward.go/(*Proxy).handleForwardHTTP/emitForwardReceipt/30afb83336d601ec": {
       "fields": "`phase` and `effect_relation` record that no release is attempted, `policy.source` is `request_snapshot` with the digest of the config revision that decided this action, retained from that revision; otherwise `unavailable` and `hash` is omitted. A hash read at emit from the live resolver is not that revision, `caller.authn` is `none`, `redaction` is included when an applied rewrite carries its summary, and omitted otherwise.",
       "when": "`envEmitter != nil` and `envErr != nil`. Records `ActionBlock`"
     },
@@ -576,13 +576,13 @@
       "fields": "`phase` and `effect_relation` record that no release is attempted, `policy.source` is `request_snapshot` with the digest of the config revision that decided this action, retained from that revision; otherwise `unavailable` and `hash` is omitted. A hash read at emit from the live resolver is not that revision, `caller.authn` is `none`, `shield` is included when the response summary is in scope, and omitted otherwise, `redaction` is included when an applied rewrite carries its summary, and omitted otherwise, `normalization` is included only when that decision built a text-normalization view, and omitted otherwise.",
       "when": "`isA2A && len(respBody) > 0` and `a2aResult.ScanError != \"\"`"
     },
-    "internal/proxy/forward.go/(*Proxy).handleForwardHTTP/emitForwardReceipt/361f055a9f01623f": {
+    "internal/proxy/forward.go/(*Proxy).handleForwardHTTP/emitForwardReceipt/54f7e40195b0e42d": {
       "fields": "`phase` and `effect_relation` record that no release is attempted, `policy.source` is `request_snapshot` with the digest of the config revision that decided this action, retained from that revision; otherwise `unavailable` and `hash` is omitted. A hash read at emit from the live resolver is not that revision, `caller.authn` is `none`, `shield` is included when the response summary is in scope, and omitted otherwise, `redaction` is included when an applied rewrite carries its summary, and omitted otherwise, `normalization` is included only when that decision built a text-normalization view, and omitted otherwise.",
-      "when": "`!a2aResult.Clean` and `a2aResultBlocks(cfg, a2aAction, a2aResult)`. Records `ActionBlock`"
+      "when": "`!a2aResult.Clean` and `a2aBlocked` (via `a2aResponseDecisionBlocks`). Records `ActionBlock`"
     },
-    "internal/proxy/forward.go/(*Proxy).handleForwardHTTP/emitForwardReceipt/ae4c982b32f21bae": {
+    "internal/proxy/forward.go/(*Proxy).handleForwardHTTP/emitForwardReceipt/479ade56cb072324": {
       "fields": "`phase` and `effect_relation` record that no release is attempted, `policy.source` is `request_snapshot` with the digest of the config revision that decided this action, retained from that revision; otherwise `unavailable` and `hash` is omitted. A hash read at emit from the live resolver is not that revision, `caller.authn` is `none`.",
-      "when": "`!hdrResult.Clean` and `a2aResultBlocks(cfg, action, hdrResult)`. Records `ActionBlock`"
+      "when": "`!hdrResult.Clean` and (`action == config.ActionAsk` or `a2aResultBlocks(cfg, action, hdrResult)`). Records `ActionBlock`"
     },
     "internal/proxy/forward.go/(*Proxy).handleForwardHTTP/emitForwardReceipt/4fd03d57e18df401": {
       "fields": "`phase` and `effect_relation` record that no release is attempted, `policy.source` is `request_snapshot` with the digest of the config revision that decided this action, retained from that revision; otherwise `unavailable` and `hash` is omitted. A hash read at emit from the live resolver is not that revision, `caller.authn` is `none`, `shield` is included when the response summary is in scope, and omitted otherwise, `redaction` is included when an applied rewrite carries its summary, and omitted otherwise, `normalization` is included only when that decision built a text-normalization view, and omitted otherwise.",
@@ -604,9 +604,9 @@
       "fields": "`phase` and `effect_relation` record that no release is attempted, `policy.source` is `request_snapshot` with the digest of the config revision that decided this action, retained from that revision; otherwise `unavailable` and `hash` is omitted. A hash read at emit from the live resolver is not that revision, `caller.authn` is `none`.",
       "when": "`session.PolicyBlock`. Records `ActionBlock`"
     },
-    "internal/proxy/forward.go/(*Proxy).handleForwardHTTP/emitForwardReceipt/600a5cbd9f320f8d": {
+    "internal/proxy/forward.go/(*Proxy).handleForwardHTTP/emitForwardReceipt/6771d98ae1d8793d": {
       "fields": "`phase` and `effect_relation` record that no release is attempted, `policy.source` is `request_snapshot` with the digest of the config revision that decided this action, retained from that revision; otherwise `unavailable` and `hash` is omitted. A hash read at emit from the live resolver is not that revision, `caller.authn` is `none`.",
-      "when": "`session.PolicyAsk` and `!approved`. Records `ActionBlock`"
+      "when": "`session.PolicyAsk` (deterministic fail-closed refusal). Records `ActionBlock`"
     },
     "internal/proxy/forward.go/(*Proxy).handleForwardHTTP/emitForwardReceipt/a760573e87698f88": {
       "fields": "`phase` and `effect_relation` record that no release is attempted, `policy.source` is `request_snapshot` with the digest of the config revision that decided this action, retained from that revision; otherwise `unavailable` and `hash` is omitted. A hash read at emit from the live resolver is not that revision, `caller.authn` is `none`, `redaction` is included when an applied rewrite carries its summary, and omitted otherwise.",
@@ -744,7 +744,7 @@
       "fields": "`phase` and `effect_relation` record that no release is attempted, `policy.source` is `request_snapshot` with the digest of the config revision that decided this action, retained from that revision; otherwise `unavailable` and `hash` is omitted. A hash read at emit from the live resolver is not that revision, `caller.authn` is `none`, `redaction` is included when an applied rewrite carries its summary, and omitted otherwise. Copy `taint` and `session` when the decision set them.",
       "when": "`unsupportedInspectionRange(r)`. Records `ActionBlock`"
     },
-    "internal/proxy/intercept.go/newInterceptHandler/interceptEmitReceipt/de5896349bfd5533": {
+    "internal/proxy/intercept.go/newInterceptHandler/interceptEmitReceipt/575818dc37c515d4": {
       "fields": "`phase` and `effect_relation` record that no release is attempted, `policy.source` is `request_snapshot` with the digest of the config revision that decided this action, retained from that revision; otherwise `unavailable` and `hash` is omitted. A hash read at emit from the live resolver is not that revision, `caller.authn` is `none`, `redaction` is included when an applied rewrite carries its summary, and omitted otherwise. Copy `taint` and `session` when the decision set them.",
       "when": "`envEmitter != nil` and `envErr != nil`. Records `ActionBlock`"
     },
@@ -812,7 +812,7 @@
       "fields": "`phase` and `effect_relation` record that no release is attempted, `policy.source` is `request_snapshot` with the digest of the config revision that decided this action, retained from that revision; otherwise `unavailable` and `hash` is omitted. A hash read at emit from the live resolver is not that revision, `caller.authn` is `none`, `redaction` is included when an applied rewrite carries its summary, and omitted otherwise. Copy `taint` and `session` when the decision set them.",
       "when": "`isA2A` and `a2aRespResult.ScanError != \"\"`. Records `ActionBlock`"
     },
-    "internal/proxy/intercept.go/newInterceptHandler/interceptEmitResponseReceipt/20af76a006ed6c0a": {
+    "internal/proxy/intercept.go/newInterceptHandler/interceptEmitResponseReceipt/9e2d62cf21cc57be": {
       "fields": "`phase` and `effect_relation` record that no release is attempted, `policy.source` is `request_snapshot` with the digest of the config revision that decided this action, retained from that revision; otherwise `unavailable` and `hash` is omitted. A hash read at emit from the live resolver is not that revision, `caller.authn` is `none`, `redaction` is included when an applied rewrite carries its summary, and omitted otherwise. Copy `taint` and `session` when the decision set them.",
       "when": "`isA2A` and `!a2aRespResult.Clean`. Records `ActionBlock`"
     },
@@ -1576,9 +1576,9 @@
       "fields": "Request-time MCP decision and authority attribution from the held call, when available.",
       "when": "A hold and its optional parent are confirmed before the hold is exposed to approval."
     },
-    "internal/proxy/forward.go/(*Proxy).handleForwardHTTP/emitForwardReceipt/1b927bddd7a51a53": {
+    "internal/proxy/forward.go/(*Proxy).handleForwardHTTP/emitForwardReceipt/16ca451dc4344a7d": {
       "fields": "`phase` and `effect_relation` record that no release is attempted, `policy.source` is `request_snapshot` with the digest of the config revision that decided this action, retained from that revision; otherwise `unavailable` and `hash` is omitted. A hash read at emit from the live resolver is not that revision, `caller.authn` is `none`, `redaction` is included when an applied rewrite carries its summary, and omitted otherwise.",
-      "when": "`session.PolicyAsk`, `forwardDeferredBodyOverride`, and `!approved`. Records `ActionBlock`"
+      "when": "`session.PolicyAsk` and `forwardDeferredBodyOverride` (deterministic fail-closed refusal). Records `ActionBlock`"
     }
   },
   "emit_exclusions": {
@@ -1630,11 +1630,11 @@
     "tools/gen-shadow-example/main.go/run/EmitBatch/7f91898363de41f6": "This tool generates example or test evidence outside the launch profile.",
     "internal/mcp/response_receipt.go/confirmMCPCardAcceptance/confirmMCPResponseEffect/af458c732b8b48dd": "Writes legacy Agent Card evidence. V3 uses the Agent Card delivery admission batch.",
     "internal/proxy/forward.go/(*Proxy).handleForwardHTTP/confirmResponseDecision/08de6951e2bcd60a": "Writes legacy Agent Card evidence. V3 uses the Agent Card delivery admission batch.",
-    "internal/proxy/forward.go/(*Proxy).handleForwardHTTP/confirmResponseDecision/c059e9e77d038bb5": "Writes legacy Agent Card evidence. V3 uses the Agent Card delivery admission batch.",
-    "internal/proxy/forward.go/(*Proxy).handleForwardHTTP/emitForwardReceipt/f3a404095cd1e234": "Writes legacy Agent Card evidence. V3 uses the Agent Card delivery admission batch.",
-    "internal/proxy/intercept.go/newInterceptHandler/interceptConfirmResponseOrBlock/42878ea8ed935ca4": "Writes legacy Agent Card evidence. V3 uses the Agent Card delivery admission batch.",
+    "internal/proxy/forward.go/(*Proxy).handleForwardHTTP/confirmResponseDecision/53fd39fb26aafdf6": "Writes legacy Agent Card evidence. V3 uses the Agent Card delivery admission batch.",
+    "internal/proxy/forward.go/(*Proxy).handleForwardHTTP/emitForwardReceipt/2140a01c27977a9e": "Writes legacy Agent Card evidence. V3 uses the Agent Card delivery admission batch.",
+    "internal/proxy/intercept.go/newInterceptHandler/interceptConfirmResponseOrBlock/15bfb3fe02d81e85": "Writes legacy Agent Card evidence. V3 uses the Agent Card delivery admission batch.",
     "internal/proxy/intercept.go/newInterceptHandler/interceptConfirmResponseOrBlock/e0da7c8f0ad2828c": "Writes legacy Agent Card evidence. V3 uses the Agent Card delivery admission batch.",
-    "internal/proxy/intercept.go/newInterceptHandler/interceptEmitResponseReceipt/b592cb884d298b03": "Writes legacy Agent Card evidence. V3 uses the Agent Card delivery admission batch.",
+    "internal/proxy/intercept.go/newInterceptHandler/interceptEmitResponseReceipt/195c8f984b15e135": "Writes legacy Agent Card evidence. V3 uses the Agent Card delivery admission batch.",
     "internal/proxy/intercept.go/newInterceptHandler/interceptEmitReceipt/44e99b5f18dac0bc": "Writes a legacy best-effort cancellation receipt only when v3 receipts are disabled; v3 records its upstream effect through the effect gate.",
     "internal/proxy/intercept.go/newInterceptHandler/interceptEmitReceipt/c919f39ef03f6223": "Writes a legacy best-effort cancellation receipt only when v3 receipts are disabled; v3 records its upstream effect through the effect gate.",
     "internal/proxy/intercept.go/newInterceptHandler/interceptEmitReceipt/d19f524fd107496d": "Writes a legacy best-effort cancellation receipt only when v3 receipts are disabled; v3 records its upstream effect through the effect gate.",
@@ -1928,7 +1928,7 @@
     "internal/proxy/forward.go/(*Proxy).handleForwardHTTP/emitForwardReceipt/3cfeb3935da42f61": "none",
     "internal/proxy/forward.go/(*Proxy).handleForwardHTTP/emitForwardReceipt/7593c2ab5ec49abe": "none",
     "internal/proxy/forward.go/(*Proxy).handleForwardHTTP/emitForwardReceipt/9be35ceb3de72fb9": "none",
-    "internal/proxy/forward.go/(*Proxy).handleForwardHTTP/emitForwardReceipt/50e8c62c0428c9a4": "none",
+    "internal/proxy/forward.go/(*Proxy).handleForwardHTTP/emitForwardReceipt/30afb83336d601ec": "none",
     "internal/proxy/forward.go/(*Proxy).handleForwardHTTP/emitForwardReceipt/77f8696c30d341b7": "upstream_send",
     "internal/proxy/forward.go/(*Proxy).handleForwardHTTP/emitForwardReceipt/cd8f05a358132738": "none",
     "internal/proxy/forward.go/(*Proxy).handleForwardHTTP/emitForwardReceipt/cfdc5434c35da2d8": "none",
@@ -1946,14 +1946,14 @@
     "internal/proxy/forward.go/(*Proxy).handleForwardHTTP/emitForwardReceipt/de36e57bce734540": "none",
     "internal/proxy/forward.go/(*Proxy).handleForwardHTTP/emitForwardReceipt/d2cda25a45792e47": "none",
     "internal/proxy/forward.go/(*Proxy).handleForwardHTTP/emitForwardReceipt/d799caff81fa35a6": "none",
-    "internal/proxy/forward.go/(*Proxy).handleForwardHTTP/emitForwardReceipt/361f055a9f01623f": "none",
-    "internal/proxy/forward.go/(*Proxy).handleForwardHTTP/emitForwardReceipt/ae4c982b32f21bae": "none",
+    "internal/proxy/forward.go/(*Proxy).handleForwardHTTP/emitForwardReceipt/54f7e40195b0e42d": "none",
+    "internal/proxy/forward.go/(*Proxy).handleForwardHTTP/emitForwardReceipt/479ade56cb072324": "none",
     "internal/proxy/forward.go/(*Proxy).handleForwardHTTP/emitForwardReceipt/4fd03d57e18df401": "none",
     "internal/proxy/forward.go/(*Proxy).handleForwardHTTP/emitForwardReceipt/b734a4ee4f8271a4": "none",
     "internal/proxy/forward.go/(*Proxy).handleForwardHTTP/emitForwardReceipt/4d5fbace6fc3d3bb": "none",
     "internal/proxy/forward.go/(*Proxy).handleForwardHTTP/emitForwardReceipt/351d024ebc2c3e90": "none",
     "internal/proxy/forward.go/(*Proxy).handleForwardHTTP/emitForwardReceipt/b860f9c7be009ad8": "none",
-    "internal/proxy/forward.go/(*Proxy).handleForwardHTTP/emitForwardReceipt/600a5cbd9f320f8d": "none",
+    "internal/proxy/forward.go/(*Proxy).handleForwardHTTP/emitForwardReceipt/6771d98ae1d8793d": "none",
     "internal/proxy/forward.go/(*Proxy).handleForwardHTTP/emitForwardReceipt/a760573e87698f88": "none",
     "internal/proxy/forward.go/(*Proxy).handleForwardHTTP/emitOutcomeReceiptWithPattern/6cc623550ad8bbeb": "upstream_send",
     "internal/proxy/forward.go/(*Proxy).handleForwardHTTP/emitRequestPolicyReceipt/58c76ccbed0e20bf": "upstream_send",
@@ -1988,7 +1988,7 @@
     "internal/proxy/intercept.go/newInterceptHandler/interceptEmitReceipt/ee928680b10fb138": "none",
     "internal/proxy/intercept.go/newInterceptHandler/interceptEmitReceipt/ef3096b684e7b2fe": "none",
     "internal/proxy/intercept.go/newInterceptHandler/interceptEmitReceipt/dfa0eb683fd2f018": "none",
-    "internal/proxy/intercept.go/newInterceptHandler/interceptEmitReceipt/de5896349bfd5533": "none",
+    "internal/proxy/intercept.go/newInterceptHandler/interceptEmitReceipt/575818dc37c515d4": "none",
     "internal/proxy/intercept.go/newInterceptHandler/interceptEmitReceipt/a1696c16dd080390": "none",
     "internal/proxy/intercept.go/newInterceptHandler/interceptEmitResponseReceipt/37bb5254fa7720d0": "none",
     "internal/proxy/intercept.go/newInterceptHandler/interceptEmitResponseReceipt/5d4842302c9740d3": "none",
@@ -2005,7 +2005,7 @@
     "internal/proxy/intercept.go/newInterceptHandler/interceptEmitResponseReceipt/338d405a8f4f278d": "none",
     "internal/proxy/intercept.go/newInterceptHandler/interceptEmitResponseReceipt/9d30f38908ed4966": "none",
     "internal/proxy/intercept.go/newInterceptHandler/interceptEmitResponseReceipt/ee19cbbdf00219d6": "none",
-    "internal/proxy/intercept.go/newInterceptHandler/interceptEmitResponseReceipt/20af76a006ed6c0a": "none",
+    "internal/proxy/intercept.go/newInterceptHandler/interceptEmitResponseReceipt/9e2d62cf21cc57be": "none",
     "internal/proxy/intercept.go/newInterceptHandler/interceptEmitReceipt/9625d77695bb13d3": "none",
     "internal/proxy/intercept.go/newInterceptHandler/interceptEmitResponseReceipt/ac9e894f436ea11e": "downstream_delivery",
     "internal/proxy/intercept.go/newInterceptHandler/interceptEmitResponseReceipt/222ec08399c80638": "none",
@@ -2196,7 +2196,7 @@
     "internal/mcp/receipt_v3.go/(MCPProxyOpts).refuseV3HoldAdmission/Refuse/ce6a2157d50c8247": "approval_prompt",
     "internal/mcp/receipt_v3.go/(MCPProxyOpts).setupV3Hold/RecordApproval/303677f473e4d501": "approval_prompt",
     "internal/mcp/receipt_v3.go/(MCPProxyOpts).setupV3Hold/RecordApproval/b911cbba2c22a98c": "approval_prompt",
-    "internal/proxy/forward.go/(*Proxy).handleForwardHTTP/emitForwardReceipt/1b927bddd7a51a53": "none"
+    "internal/proxy/forward.go/(*Proxy).handleForwardHTTP/emitForwardReceipt/16ca451dc4344a7d": "none"
   },
   "enums": {
     "action_policy_source": [

@@ -51,7 +51,7 @@ This is separate from the [OWASP Top 10 for Agentic Applications](owasp-mapping.
 - **Fetch proxy as controlled tool:** in an enforced deployment, the agent's network access is routed through the proxy. Each mediated fetch traverses the ordered URL scanner pipeline.
 - **MCP proxy:** `pipelock mcp proxy` wraps MCP servers and scans tool responses for injection payloads.
 - **Tool description scanning:** `tools/list` responses are scanned for poisoned descriptions containing hidden instructions, file exfiltration directives, or cross-tool manipulation. Rug-pull detection tracks SHA256 hashes per session and alerts on mid-session changes.
-- **Deterministic policy and operator overrides:** suspicious requests are blocked deterministically; verified invocations can receive explicit operator session task grants or use opt-in deferred MCP policy.
+- **Deterministic policy and operator overrides:** suspicious requests are blocked deterministically when the configured action and enforcement mode require blocking (matched MCP tool-policy rules configured with `warn` log the finding and forward the call); verified invocations can receive explicit operator session task grants or use opt-in deferred MCP policy.
 
 **Coverage: Strong.** Controls the HTTP fetch tool, scans MCP responses for injection, scans MCP requests for DLP leaks and injection in tool arguments, and detects poisoned tool descriptions. Does not restrict shell/filesystem operations.
 
