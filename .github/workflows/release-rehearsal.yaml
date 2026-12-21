@@ -1,0 +1,295 @@
+# Copyright 2026 Pipelock contributors
+# SPDX-License-Identifier: Apache-2.0
+#
+# Rehearses the release path without publishing anything: the shared frozen
+# build and its native smoke runs, then GoReleaser's own release packaging
+# (archives, checksums and local images, with publishing and signing skipped),
+# then the same archive and image bindings release-build applies and a negative
+# control. A rehearsal shows the packaged executables are the frozen,
+# smoke-tested bytes and records how long that took, queue and runner startup
+# included. It does not run the signed draft checks, which need a real draft.
+# Its images are never pushed; it never creates a tag, draft or release, and it
+# holds no release keyrings and only a read-only GitHub token.
+name: Release rehearsal
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - .github/workflows/release-rehearsal.yaml
+      - .github/workflows/frozen-build.yaml
+      - .github/workflows/release.yaml
+      - .goreleaser.yaml
+      - scripts/frozen_artifact.py
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-rehearsal-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  frozen:
+    uses: ./.github/workflows/frozen-build.yaml
+    with:
+      version: 0.0.0-rehearsal.${{ github.run_number }}
+      label: rehearsal
+
+  package:
+    needs: [frozen]
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
+        with:
+          go-version: '1.26.12'
+          check-latest: true
+          cache: false
+
+      - name: Verify Go version
+        run: test "$(go env GOVERSION)" = "go1.26.12"
+
+      # The same archive and digest as release.yaml's release-build.
+      - name: Install and verify GoReleaser
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GORELEASER_VERSION: v2.15.4
+          GORELEASER_LINUX_AMD64_SHA256: aae00c71a4a6d55e08cce9273a1516bdce33c1e07cffb7e502fa6fec4377dede
+        run: |
+          set -euo pipefail
+          tool_dir="$RUNNER_TEMP/goreleaser-${GORELEASER_VERSION}"
+          mkdir -p "$tool_dir"
+          gh release download "$GORELEASER_VERSION" \
+            --repo goreleaser/goreleaser \
+            --pattern goreleaser_Linux_x86_64.tar.gz \
+            --dir "$tool_dir"
+          printf '%s  %s\n' \
+            "$GORELEASER_LINUX_AMD64_SHA256" \
+            "$tool_dir/goreleaser_Linux_x86_64.tar.gz" | sha256sum --check
+          tar -xzf "$tool_dir/goreleaser_Linux_x86_64.tar.gz" -C "$tool_dir"
+          got="$($tool_dir/goreleaser --version | awk '/^GitVersion:/ { print $2 }')"
+          test "$got" = "${GORELEASER_VERSION#v}"
+          echo "$tool_dir" >> "$GITHUB_PATH"
+
+      # Images are built locally exactly as the release builds them, never pushed.
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.frozen.outputs.artifact_id }}
+          merge-multiple: true
+          digest-mismatch: error
+          path: ${{ runner.temp }}/frozen
+
+      # GoReleaser's release pipeline, as release-build runs it: the post-build
+      # hook swaps in the frozen binaries, then it packages and builds the
+      # images. Nothing is published or pushed; IMAGE_NAMESPACE names local
+      # images only. If the archive binding refuses, the differing binaries are
+      # uploaded as a workflow artifact for diagnosis.
+      - name: Package the release without publishing
+        env:
+          PIPELOCK_SNAPSHOT_VERSION: ${{ needs.frozen.outputs.version }}
+          PIPELOCK_FROZEN_DIR: ${{ runner.temp }}/frozen
+          IMAGE_NAMESPACE: ghcr.io/rehearsal-only
+          LICENSE_PUBLIC_KEY: ''
+          RULES_KEYRING_HEX: ''
+          RELEASE_KEYRING_HEX: ''
+        run: |
+          set -euo pipefail
+          GOVERSION="$(go env GOVERSION)"
+          export GOVERSION
+          goreleaser release --snapshot --clean --skip=publish,sign,sbom,announce,validate
+
+      - name: Bind the packaged archives to the frozen bytes
+        env:
+          FROZEN: ${{ runner.temp }}/frozen
+        run: python3 scripts/frozen_artifact.py bind dist "$FROZEN"
+
+      # If the binding refuses, show every target that differs and what differs
+      # (build metadata and size), and keep both binaries for comparison.
+      - name: Explain a binding refusal
+        if: ${{ failure() }}
+        env:
+          FROZEN: ${{ runner.temp }}/frozen
+        run: |
+          set -uo pipefail
+          mkdir -p "$RUNNER_TEMP/bind-diff"
+          python3 - <<'PY'
+          import hashlib, json, os, subprocess, sys
+          sys.path.insert(0, "scripts")
+          import frozen_artifact as fa
+          frozen = os.environ["FROZEN"]
+          out = os.path.join(os.environ["RUNNER_TEMP"], "bind-diff")
+          manifest = json.load(open(os.path.join(frozen, "manifest.json")))
+          for entry in manifest["files"]:
+              name = fa.archive_name(entry["id"], manifest["version"], entry["goos"], entry["goarch"])
+              try:
+                  packaged = fa.archive_member(os.path.join("dist", name), fa.binary_name(entry["id"], entry["goos"]))
+              except Exception as exc:
+                  print(f"{name}: {exc}")
+                  continue
+              digest = hashlib.sha256(packaged).hexdigest()
+              same = "same" if digest == entry["sha256"] else "DIFFERS"
+              print(f"{same:8} {entry['id']} {entry['goos']}/{entry['goarch']}")
+              if same == "DIFFERS":
+                  base = os.path.join(out, f"{entry['id']}_{entry['goos']}_{entry['goarch']}")
+                  open(base + ".packaged", "wb").write(packaged)
+                  frozen_path = os.path.join(frozen, entry["path"])
+                  open(base + ".frozen", "wb").write(open(frozen_path, "rb").read())
+                  for label, path in (("frozen", base + ".frozen"), ("packaged", base + ".packaged")):
+                      meta = subprocess.run(["go", "version", "-m", path], capture_output=True, text=True).stdout
+                      bid = subprocess.run(["go", "tool", "buildid", path], capture_output=True, text=True).stdout.strip()
+                      print(f"--- {label} {os.path.getsize(path)} bytes, go build ID {bid}")
+                      print(meta)
+                  a = open(base + ".frozen", "rb").read()
+                  b = packaged
+                  # Bounded: count differences and keep only the first offsets.
+                  shared = min(len(a), len(b))
+                  first, count = [], 0
+                  for i in range(shared):
+                      if a[i] != b[i]:
+                          count += 1
+                          if len(first) < 16:
+                              first.append(hex(i))
+                  print(f"differing bytes in the shared {shared}: {count}; "
+                        f"length frozen {len(a)}, packaged {len(b)} ({len(b) - len(a):+d}); "
+                        f"first offsets: {first}")
+                  if entry["goos"] == "linux":
+                      # Which ELF sections hold the differing bytes.
+                      sections = subprocess.run(["readelf", "-SW", base + ".frozen"], capture_output=True, text=True).stdout
+                      hits = {}
+                      for line in sections.splitlines():
+                          parts = line.replace("[ ", "[").split()
+                          if len(parts) > 6 and parts[0].startswith("[") and parts[0] != "[Nr]":
+                              name, off, size = parts[1], int(parts[4], 16), int(parts[5], 16)
+                              end = min(off + size, shared)
+                              n = sum(1 for x, y in zip(a[off:end], b[off:end]) if x != y)
+                              if n:
+                                  hits[name] = n
+                      print(f"differing bytes by section: {hits}")
+          PY
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ failure() }}
+        with:
+          name: rehearsal-bind-diff
+          path: ${{ runner.temp }}/bind-diff
+          if-no-files-found: ignore
+          retention-days: 14
+
+      # The same image binding release-build applies, on the locally built images:
+      # each image's flattened filesystem must hold the frozen linux pipelock.
+      - name: Bind the rehearsal images to the frozen bytes
+        env:
+          FROZEN: ${{ runner.temp }}/frozen
+          VERSION: ${{ needs.frozen.outputs.version }}
+        run: |
+          set -euo pipefail
+          for image in pipelock pipelock-init; do
+            for arch in amd64 arm64; do
+              ref="ghcr.io/rehearsal-only/${image}:${VERSION}-staging-${arch}"
+              cid="$(docker create --platform "linux/${arch}" "$ref")"
+              docker export "$cid" | python3 scripts/frozen_artifact.py bind-image "$FROZEN" "$arch"
+              docker rm "$cid" > /dev/null
+            done
+          done
+
+      # Negative control, on a copy: same archive name and a refreshed checksum,
+      # but a packaged executable that is not the frozen one. The binding must
+      # refuse it for exactly that reason; the real output above is untouched.
+      - name: Refuse a repackaged executable that differs
+        env:
+          FROZEN: ${{ runner.temp }}/frozen
+          VERSION: ${{ needs.frozen.outputs.version }}
+        run: |
+          set -euo pipefail
+          tampered="$RUNNER_TEMP/tampered"
+          rm -rf "$tampered"
+          cp -r dist "$tampered"
+          archive="pipelock_${VERSION}_linux_amd64.tar.gz"
+          work="$RUNNER_TEMP/repack"
+          rm -rf "$work"
+          mkdir -p "$work"
+          tar -xzf "$tampered/$archive" -C "$work"
+          printf 'x' >> "$work/pipelock"
+          # Plain member names, as GoReleaser writes them (no "./" prefix).
+          ( cd "$work" && tar -czf "$tampered/$archive" -- * )
+          ( cd "$tampered" && sha256sum *.tar.gz *.zip > checksums.txt )
+          if out="$(python3 scripts/frozen_artifact.py bind "$tampered" "$FROZEN" 2>&1)"; then
+            echo "::error::binding accepted a repackaged executable that differs"
+            exit 1
+          fi
+          printf '%s\n' "$out"
+          grep -q "${archive}: packaged pipelock is .*, not the frozen" <<< "$out"
+
+  timing:
+    needs: [frozen, package]
+    if: ${{ always() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: read
+      contents: read
+    steps:
+      - name: Report the rehearsal clock from GitHub's job timestamps
+        env:
+          GH_TOKEN: ${{ github.token }}
+          FROZEN_RESULT: ${{ needs.frozen.result }}
+          PACKAGE_RESULT: ${{ needs.package.result }}
+        run: |
+          set -euo pipefail
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/attempts/$GITHUB_RUN_ATTEMPT/jobs?per_page=50" > jobs.json
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" > run.json
+          python3 - <<'PY' | tee -a "$GITHUB_STEP_SUMMARY"
+          import json, os
+          from datetime import datetime
+          t = lambda s: datetime.fromisoformat(s.replace("Z", "+00:00"))
+          run = json.load(open("run.json"))
+          jobs = [j for j in json.load(open("jobs.json"))["jobs"] if j.get("completed_at")]
+          start = t(run["run_started_at"])
+          def find(test):
+              found = [j for j in jobs if test(j["name"])]
+              return found
+          freeze = find(lambda n: n.endswith("freeze"))
+          smoke = find(lambda n: "artifact-smoke" in n)
+          package = find(lambda n: n == "package")
+          print("## Release rehearsal clock")
+          print()
+          # A rerun lists jobs reused from an earlier attempt too; they started
+          # before this attempt did, so they never count toward its clock.
+          ok = (os.environ["FROZEN_RESULT"] == "success" and os.environ["PACKAGE_RESULT"] == "success"
+                and len(freeze) == 1 and len(smoke) == 6 and len(package) == 1
+                and all(j["conclusion"] == "success" and j.get("started_at")
+                        and t(j["started_at"]) >= start for j in freeze + smoke + package))
+          if not ok:
+              # A failed stage, or a rerun that reused jobs from an earlier attempt, has no
+              # complete clock in this attempt; never report it as accepted.
+              fresh = [j for j in freeze + smoke + package
+                       if j.get("started_at") and t(j["started_at"]) >= start]
+              print(f"No complete clock: frozen {os.environ['FROZEN_RESULT']}, package {os.environ['PACKAGE_RESULT']}; "
+                    f"{len(freeze)} freeze, {len(smoke)} smoke and {len(package)} package jobs listed, "
+                    f"{len(fresh)} of them started in this attempt.")
+          else:
+              print("| Stage | Seconds from run start |")
+              print("| --- | --- |")
+              print(f"| frozen artifact ready | {(t(freeze[0]['completed_at']) - start).total_seconds():.0f} |")
+              print(f"| last smoke run accepted | {max((t(j['completed_at']) - start).total_seconds() for j in smoke):.0f} |")
+              print(f"| packaged and bound | {(t(package[0]['completed_at']) - start).total_seconds():.0f} |")
+              print()
+              frozen_to_bound = (t(package[0]["completed_at"]) - t(freeze[0]["completed_at"])).total_seconds()
+              print(f"Frozen artifact to bound release, queue and startup included: {frozen_to_bound:.0f} s")
+          PY
+          test "$FROZEN_RESULT" = success && test "$PACKAGE_RESULT" = success

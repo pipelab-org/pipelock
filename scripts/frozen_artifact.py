@@ -1,16 +1,22 @@
 #!/usr/bin/env python3
 # Copyright 2026 Pipelock contributors
 # SPDX-License-Identifier: Apache-2.0
-"""Freeze, check and fetch the one development build CI makes per commit.
+"""Freeze, check, package and fetch the frozen builds of the public release targets.
 
-ci.yaml's freeze job builds the public release targets once and records each
-binary's SHA-256 in manifest.json. artifact-smoke runs exactly those bytes on
-every shipped platform. A green main push run's frozen artifact is the opt-in
-nightly. These are development builds: no embedded keyrings, a
-scripts/git-version.sh version, and never a release candidate.
+A freeze builds the public release targets once and records each binary's
+SHA-256 in manifest.json; artifact-smoke runs exactly those bytes on every
+shipped platform. ci.yaml freezes one development build per commit (no
+embedded keyrings, a scripts/git-version.sh version, never a release
+candidate); a green main push run's frozen artifact is the opt-in nightly.
+frozen-build.yaml freezes a release at its tag's version with the release
+keyrings (release.yaml's release-freeze) or a rehearsal version.
 
   write  DIST OUT          check dist/ against the expected inventory, write the manifest
   verify DIR GOOS GOARCH   check one platform's files against the manifest, print their paths
+  adopt  ID GOOS GOARCH DEST  GoReleaser post-build hook: copy the frozen binary over DEST (PIPELOCK_FROZEN_DIR)
+  bind   DIST FROZEN       check the archives for the frozen targets in DIST carry the frozen bytes
+  bind-image FROZEN GOARCH  require the image filesystem tar on stdin to hold the frozen linux pipelock
+  match-assets WORK SNAPSHOT  require downloaded draft assets to hash to a gh release asset snapshot
   fetch  DEST              download the newest accepted pipelab-org/pipelock main nightly into a new directory
 
 The expected inventory lives here, not in GoReleaser's output, so a missing
@@ -21,8 +27,11 @@ import argparse
 import hashlib
 import json
 import os
+import posixpath
+import shutil
 import subprocess
 import sys
+import tarfile
 import tempfile
 import zipfile
 
@@ -131,6 +140,172 @@ def verify(directory, goos, goarch, **expect):
     if set(paths) != set(IDS):
         raise FrozenError(f"no complete {goos}/{goarch} build in the manifest")
     return manifest, paths
+
+
+def adopt(frozen, build_id, goos, goarch, dest, version):
+    """Replace a binary GoReleaser just built with the frozen, smoke-tested one.
+
+    Runs as a GoReleaser post-build hook, before archives and images are made,
+    so the release packages the exact bytes the frozen build produced instead
+    of depending on a second build reproducing them. The manifest must be for
+    this version and the frozen file must match its recorded digest."""
+    if not frozen:
+        return None
+    key = (build_id, goos, goarch)
+    if key not in EXPECTED:
+        raise FrozenError(f"{key} is not a frozen target")
+    manifest, paths = verify(frozen, goos, goarch, version=version)
+    source = paths[build_id]
+    if os.path.basename(dest) != binary_name(build_id, goos):
+        raise FrozenError(f"{dest}: not the {build_id} {goos}/{goarch} binary")
+    # Keep the build's timestamps: GoReleaser stamps each binary from
+    # mod_timestamp before post-build hooks run, and the archive headers record
+    # them, so a fresh mtime would make every packaging run's archives differ.
+    stamp = os.stat(dest)
+    tmp = dest + ".frozen-tmp"
+    shutil.copyfile(source, tmp)
+    os.chmod(tmp, 0o755)
+    os.utime(tmp, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+    os.replace(tmp, dest)
+    want = next(f["sha256"] for f in manifest["files"] if (f["id"], f["goos"], f["goarch"]) == key)
+    if sha256_file(dest) != want:
+        raise FrozenError(f"{dest}: adopted bytes do not match the frozen {want}")
+    return want
+
+
+# The assets release-bind-draft.sh downloads, as gh release download patterns.
+DRAFT_PATTERNS = ("release.json", "release.json.sig", "*.tar.gz", "*.tgz", "*.zip", "checksums.txt")
+
+
+def match_assets(work, snapshot):
+    """The files just downloaded are exactly the snapshot's assets that match DRAFT_PATTERNS.
+
+    snapshot is the publish step's asset list for the release (read by ID through the REST API) of
+    [name, id, size, digest]. GitHub computes each asset's sha256 digest itself,
+    so requiring every downloaded file to hash to its snapshot digest ties the
+    checked bytes to the asset identities compared again after publication.
+    Asset IDs and names alone cannot do that: an asset can be renamed by ID."""
+    import fnmatch
+    names = {}
+    for entry in snapshot:
+        if not isinstance(entry, list) or len(entry) != 4:
+            raise FrozenError(f"malformed asset snapshot entry {entry!r}")
+        name, _, size, digest = entry
+        if name in names:
+            raise FrozenError(f"asset {name} listed twice")
+        if not isinstance(digest, str) or not digest.startswith("sha256:") or len(digest) != 71:
+            raise FrozenError(f"asset {name} has no sha256 digest from GitHub")
+        names[name] = (size, digest[len("sha256:"):])
+    want = {n for n in names if any(fnmatch.fnmatchcase(n, p) for p in DRAFT_PATTERNS)}
+    got = set(os.listdir(work))
+    if got != want:
+        raise FrozenError(f"downloaded {sorted(got - want)} not in the snapshot, missing {sorted(want - got)}")
+    for name in sorted(got):
+        path = os.path.join(work, name)
+        size, digest = names[name]
+        if os.path.getsize(path) != size or sha256_file(path) != digest:
+            raise FrozenError(f"{name}: downloaded bytes are not the snapshot's asset {digest}")
+    return sorted(got)
+
+
+ARCHIVE_PROJECT = {"pipelock": "pipelock", "pipelock-verifier": "pipelock-verifier"}
+
+
+def archive_name(build_id, version, goos, goarch):
+    """GoReleaser's archive name_template in .goreleaser.yaml: <project>_<version>_<os>_<arch>."""
+    extension = "zip" if goos == "windows" else "tar.gz"
+    return f"{ARCHIVE_PROJECT[build_id]}_{version}_{goos}_{goarch}.{extension}"
+
+
+def updater_base_name(name):
+    """The base name pipelock's updater matches an archive entry by
+    (internal/cli/selfupdate/verify.go safeEntryName): backslashes become
+    slashes and the path is cleaned before taking the last element."""
+    return posixpath.basename(posixpath.normpath(name.replace("\\", "/")))
+
+
+def archive_member(path, member_name):
+    """The bytes of the one top-level member with this name; anything else refuses.
+    Every entry the updater could select counts, so an alias such as nested\\pipelock
+    cannot hide a different executable ahead of the checked one."""
+    if path.endswith(".zip"):
+        with zipfile.ZipFile(path) as bundle:
+            names = [n for n in bundle.namelist() if updater_base_name(n) == member_name]
+            if names != [member_name]:
+                raise FrozenError(f"{os.path.basename(path)}: expected one top-level {member_name}, found {names}")
+            return bundle.read(member_name)
+    with tarfile.open(path, "r:gz") as bundle:
+        members = [m for m in bundle.getmembers() if updater_base_name(m.name) == member_name]
+        if len(members) != 1 or members[0].name != member_name or not members[0].isfile():
+            raise FrozenError(f"{os.path.basename(path)}: expected one top-level {member_name} file")
+        return bundle.extractfile(members[0]).read()
+
+
+def bind(dist, frozen, checksums_sha256=None, exact_inventory=False):
+    """Each pipelock and pipelock-verifier archive for a frozen target carries exactly the frozen,
+    smoke-tested executable, and checksums.txt names each archive's real digest. A missing or
+    different archive refuses, as does an extra .tar.gz, .tgz or .zip archive of these projects
+    at the manifest's version; with exact_inventory, so does any other .tar.gz, .tgz or .zip
+    archive, whatever its name or version."""
+    manifest = load_manifest(frozen)
+    for goos, goarch in TARGETS:
+        verify(frozen, goos, goarch)
+    if checksums_sha256 is not None and sha256_file(os.path.join(dist, "checksums.txt")) != checksums_sha256:
+        raise FrozenError("checksums.txt is not the one the signed release manifest names")
+    sums = {}
+    with open(os.path.join(dist, "checksums.txt"), encoding="utf-8") as handle:
+        for line in handle:
+            digest, _, name = line.strip().partition("  ")
+            if name in sums:
+                raise FrozenError(f"checksums.txt lists {name} twice")
+            sums[name] = digest
+    expected = set()
+    for entry in manifest["files"]:
+        name = archive_name(entry["id"], manifest["version"], entry["goos"], entry["goarch"])
+        expected.add(name)
+        path = os.path.join(dist, name)
+        if not os.path.isfile(path):
+            raise FrozenError(f"{name}: missing from the release")
+        if sums.get(name) != sha256_file(path):
+            raise FrozenError(f"{name}: checksums.txt does not name its digest")
+        payload = hashlib.sha256(archive_member(path, binary_name(entry["id"], entry["goos"]))).hexdigest()
+        if payload != entry["sha256"]:
+            raise FrozenError(f"{name}: packaged {entry['id']} is {payload}, not the frozen {entry['sha256']}")
+    prefixes = tuple(f"{p}_{manifest['version']}_" for p in ARCHIVE_PROJECT.values())
+    # With exact_inventory, any other .tar.gz, .tgz or .zip file is refused too,
+    # not only those named for these projects. Other file types are not checked.
+    extra = sorted(n for n in os.listdir(dist) if (exact_inventory or n.startswith(prefixes))
+                   and n.endswith((".tar.gz", ".zip", ".tgz")) and n not in expected)
+    if extra:
+        raise FrozenError(f"release archives for no frozen target: {extra}")
+    return manifest, sorted(expected)
+
+
+def bind_image(stream, frozen, goarch):
+    """An image filesystem (crane export) carries exactly the frozen linux pipelock at /pipelock.
+    Both release images (pipelock and pipelock-init) copy that one binary to /pipelock."""
+    manifest = load_manifest(frozen)
+    want = [f for f in manifest["files"] if (f["id"], f["goos"], f["goarch"]) == ("pipelock", "linux", goarch)]
+    if len(want) != 1:
+        raise FrozenError(f"no frozen linux/{goarch} pipelock")
+    verify(frozen, "linux", goarch)
+    found = []
+    with tarfile.open(fileobj=stream, mode="r|*") as image:
+        for member in image:
+            # Strip only explicit "/" and "./" prefixes: a name such as ".pipelock"
+            # is a different file and must not count as /pipelock.
+            name = member.name
+            while name.startswith(("./", "/")):
+                name = name[2:] if name.startswith("./") else name[1:]
+            if name == "pipelock":
+                if not member.isfile():
+                    raise FrozenError("/pipelock in the image is not a regular file")
+                found.append(hashlib.sha256(image.extractfile(member).read()).hexdigest())
+    if len(found) != 1:
+        raise FrozenError(f"expected one /pipelock in the image, found {len(found)}")
+    if found[0] != want[0]["sha256"]:
+        raise FrozenError(f"image /pipelock is {found[0]}, not the frozen linux/{goarch} {want[0]['sha256']}")
+    return found[0]
 
 
 def gh_json(*args):
@@ -275,6 +450,23 @@ def main(argv=None):
     v.add_argument("goarch")
     for flag in ("--commit", "--version", "--run-id", "--run-attempt"):
         v.add_argument(flag)
+    b = sub.add_parser("bind")
+    b.add_argument("dist")
+    b.add_argument("frozen")
+    b.add_argument("--checksums-sha256", help="require checksums.txt to have this digest (the signed manifest's)")
+    b.add_argument("--exact-inventory", action="store_true", help="also refuse any other .tar.gz, .tgz or .zip file in DIST, whatever its name or version")
+    i = sub.add_parser("bind-image")
+    i.add_argument("frozen")
+    i.add_argument("goarch", choices=("amd64", "arm64"))
+    a = sub.add_parser("adopt", help="GoReleaser post-build hook: use the frozen binary (PIPELOCK_FROZEN_DIR)")
+    a.add_argument("build_id")
+    a.add_argument("goos")
+    a.add_argument("goarch")
+    a.add_argument("dest")
+    a.add_argument("--version", required=True)
+    m = sub.add_parser("match-assets", help="downloaded draft assets are exactly a gh release asset snapshot")
+    m.add_argument("work")
+    m.add_argument("snapshot")
     f = sub.add_parser("fetch")
     f.add_argument("dest")
     args = parser.parse_args(argv)
@@ -283,6 +475,21 @@ def main(argv=None):
             manifest = write(args.dist, args.out, args.version, args.commit, args.tree, args.go,
                              args.run_id, args.run_attempt)
             print(f"{len(manifest['files'])} binaries frozen for {manifest['commit']} as {manifest['version']}")
+        elif args.command == "bind":
+            manifest, names = bind(args.dist, args.frozen, args.checksums_sha256, args.exact_inventory)
+            print(f"{len(names)} release archives carry the frozen {manifest['version']} bytes")
+        elif args.command == "bind-image":
+            digest = bind_image(sys.stdin.buffer, args.frozen, args.goarch)
+            print(f"image /pipelock is the frozen linux/{args.goarch} build ({digest})")
+        elif args.command == "adopt":
+            digest = adopt(os.environ.get("PIPELOCK_FROZEN_DIR", ""), args.build_id, args.goos, args.goarch,
+                           args.dest, args.version)
+            if digest:
+                print(f"{args.build_id} {args.goos}/{args.goarch}: packaging the frozen build ({digest})")
+        elif args.command == "match-assets":
+            with open(args.snapshot, encoding="utf-8") as handle:
+                names = match_assets(args.work, json.load(handle))
+            print(f"{len(names)} downloaded assets match the release asset snapshot")
         elif args.command == "verify":
             _, paths = verify(args.directory, args.goos, args.goarch, commit=args.commit, version=args.version,
                               run_id=args.run_id, run_attempt=args.run_attempt)

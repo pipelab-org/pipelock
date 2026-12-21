@@ -175,6 +175,383 @@ class Verify(unittest.TestCase):
         self.assertEqual(fa.main(["verify", str(self.dist), "linux", "arm64"]), 1)
 
 
+class Bind(unittest.TestCase):
+    """Packaged pipelock and pipelock-verifier archives must carry the frozen, smoke-tested executables."""
+
+    def setUp(self):
+        import tarfile
+        self.tarfile = tarfile
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp)
+        self.frozen = make_dist(self.tmp)
+        write(self.frozen)
+        self.release = self.tmp / "release"
+        self.release.mkdir()
+        self.manifest = json.loads((self.frozen / "manifest.json").read_text())
+        for entry in self.manifest["files"]:
+            self.package(entry, (self.frozen / entry["path"]).read_bytes())
+        self.sums()
+
+    def package(self, entry, payload, member=None, extra_member=None):
+        name = fa.archive_name(entry["id"], self.manifest["version"], entry["goos"], entry["goarch"])
+        member = member or fa.binary_name(entry["id"], entry["goos"])
+        path = self.release / name
+        if name.endswith(".zip"):
+            with zipfile.ZipFile(path, "w") as bundle:
+                bundle.writestr(member, payload)
+                bundle.writestr("LICENSE", "license")
+                if extra_member:
+                    bundle.writestr(extra_member, payload)
+        else:
+            with self.tarfile.open(path, "w:gz") as bundle:
+                for arcname, data in ((member, payload), ("LICENSE", b"license")) + (((extra_member, payload),) if extra_member else ()):
+                    info = self.tarfile.TarInfo(arcname)
+                    info.size = len(data)
+                    bundle.addfile(info, io.BytesIO(data))
+        return name
+
+    def sums(self, override=None):
+        lines = []
+        for name in sorted(os.listdir(self.release)):
+            if name.endswith((".tar.gz", ".zip")):
+                digest = hashlib.sha256((self.release / name).read_bytes()).hexdigest()
+                lines.append(f"{(override or {}).get(name, digest)}  {name}")
+        (self.release / "checksums.txt").write_text("\n".join(lines) + "\n")
+
+    def entry(self, goos="linux", goarch="amd64", build_id="pipelock"):
+        return next(e for e in self.manifest["files"] if (e["id"], e["goos"], e["goarch"]) == (build_id, goos, goarch))
+
+    def test_release_carrying_the_frozen_bytes_binds(self):
+        manifest, names = fa.bind(str(self.release), str(self.frozen))
+        self.assertEqual(len(names), 12)
+
+    def test_packaged_executable_that_differs_refuses(self):
+        # The archive name and checksum are right, but the executable inside is not the tested one.
+        self.package(self.entry("windows", "arm64"), b"rebuilt with another input")
+        self.sums()
+        with self.assertRaisesRegex(fa.FrozenError, "not the frozen"):
+            fa.bind(str(self.release), str(self.frozen))
+
+    def test_missing_or_extra_archive_refuses(self):
+        name = fa.archive_name("pipelock", self.manifest["version"], "darwin", "arm64")
+        os.rename(self.release / name, self.tmp / name)
+        self.sums()
+        with self.assertRaisesRegex(fa.FrozenError, "missing from the release"):
+            fa.bind(str(self.release), str(self.frozen))
+        os.rename(self.tmp / name, self.release / name)
+        (self.release / f"pipelock_{self.manifest['version']}_freebsd_amd64.tar.gz").write_bytes(b"x")
+        self.sums()
+        with self.assertRaisesRegex(fa.FrozenError, "no frozen target"):
+            fa.bind(str(self.release), str(self.frozen))
+
+    def test_checksums_must_name_the_real_archive_digest(self):
+        name = fa.archive_name("pipelock-verifier", self.manifest["version"], "linux", "arm64")
+        self.sums({name: "0" * 64})
+        with self.assertRaisesRegex(fa.FrozenError, "checksums.txt does not name its digest"):
+            fa.bind(str(self.release), str(self.frozen))
+
+    def test_duplicate_or_nested_executable_refuses(self):
+        entry = self.entry("linux", "arm64")
+        payload = (self.frozen / entry["path"]).read_bytes()
+        self.package(entry, payload, extra_member="bin/pipelock")
+        self.sums()
+        with self.assertRaisesRegex(fa.FrozenError, "expected one top-level pipelock"):
+            fa.bind(str(self.release), str(self.frozen))
+        self.package(entry, payload, member="nested/pipelock")
+        self.sums()
+        with self.assertRaisesRegex(fa.FrozenError, "expected one top-level pipelock"):
+            fa.bind(str(self.release), str(self.frozen))
+
+    def test_backslash_alias_ahead_of_the_executable_refuses(self):
+        # CodeRabbit on #2478: the updater turns backslashes into slashes and takes the
+        # first entry whose base name matches, so nested\\pipelock with other bytes ahead
+        # of the frozen pipelock would be the binary it installs.
+        for goos, goarch in (("linux", "arm64"), ("windows", "amd64")):
+            entry = self.entry(goos, goarch)
+            payload = (self.frozen / entry["path"]).read_bytes()
+            member = fa.binary_name(entry["id"], goos)
+            name = fa.archive_name(entry["id"], self.manifest["version"], goos, goarch)
+            path = self.release / name
+            members = (("nested\\" + member, b"different bytes"), (member, payload))
+            if name.endswith(".zip"):
+                with zipfile.ZipFile(path, "w") as bundle:
+                    for arcname, data in members:
+                        bundle.writestr(arcname, data)
+            else:
+                with self.tarfile.open(path, "w:gz") as bundle:
+                    for arcname, data in members:
+                        info = self.tarfile.TarInfo(arcname)
+                        info.size = len(data)
+                        bundle.addfile(info, io.BytesIO(data))
+            self.sums()
+            with self.assertRaisesRegex(fa.FrozenError, "expected one top-level"):
+                fa.bind(str(self.release), str(self.frozen))
+            self.package(entry, payload)
+            self.sums()
+        fa.bind(str(self.release), str(self.frozen))
+
+    def test_checksums_must_be_the_signed_file(self):
+        # Review R2-F1: a reordered checksums.txt still names every archive's digest, but it is not
+        # the file the signed release manifest names, so self-update would refuse it.
+        signed = hashlib.sha256((self.release / "checksums.txt").read_bytes()).hexdigest()
+        fa.bind(str(self.release), str(self.frozen), checksums_sha256=signed)
+        lines = (self.release / "checksums.txt").read_text().splitlines()
+        (self.release / "checksums.txt").write_text("\n".join(reversed(lines)) + "\n")
+        fa.bind(str(self.release), str(self.frozen))  # every per-archive check still passes
+        with self.assertRaisesRegex(fa.FrozenError, "not the one the signed release manifest names"):
+            fa.bind(str(self.release), str(self.frozen), checksums_sha256=signed)
+
+    def test_release_bind_draft_script_requires_the_exact_inventory(self):
+        self.assertIn("--exact-inventory", (ROOT / "scripts" / "release-bind-draft.sh").read_text())
+
+    def test_release_bind_draft_script(self):
+        # The script the release runs: signed manifest, tag, signed checksums digest, then bind.
+        stub = self.tmp / "bin"
+        stub.mkdir()
+        assets = self.tmp / "draft-assets"
+        shutil.copytree(self.release, assets)
+        signed = hashlib.sha256((assets / "checksums.txt").read_bytes()).hexdigest()
+        def manifest(tag, digest, commit=COMMIT):
+            (assets / "release.json").write_text(json.dumps({"tag": tag, "commit": commit, "checksum_file_sha256": digest}))
+            (assets / "release.json.sig").write_text("sig")
+        (stub / "gh").write_text('#!/bin/bash\nwhile [ $# -gt 0 ]; do [ "$1" = --dir ] && dir="$2"; shift; done\ncp "$ASSETS"/* "$dir"/\n')
+        (stub / "go").write_text('#!/bin/bash\necho "$@" >> "$ASSETS/../go-calls"\n')
+        # The tag points at COMMIT.
+        (stub / "git").write_text('#!/bin/bash\n[ "$*" = "rev-parse --verify v9.9.9^{commit}" ] && echo "$TAG_COMMIT" && exit 0\nexit 1\n')
+        for f in ("gh", "go", "git"):
+            (stub / f).chmod(0o755)
+        env = dict(os.environ, PATH=f"{stub}:{os.environ['PATH']}", ASSETS=str(assets), RUNNER_TEMP=str(self.tmp),
+                   TAG_COMMIT=COMMIT)
+        def run():
+            return subprocess.run(["bash", str(ROOT / "scripts" / "release-bind-draft.sh"), "v9.9.9", str(self.frozen)],
+                                  cwd=ROOT, env=env, capture_output=True, text=True)
+        manifest("v9.9.9", signed)
+        ok = run()
+        self.assertEqual(ok.returncode, 0, ok.stderr)
+        self.assertIn("--verify --manifest", (self.tmp / "go-calls").read_text())
+        manifest("v9.9.8", signed)
+        self.assertIn("is for v9.9.8, not v9.9.9", run().stderr)
+        manifest("v9.9.9", "0" * 64)
+        self.assertIn("not the one the signed release manifest names", run().stderr)
+        # Review R5-F1: a validly signed manifest for this tag that names another commit.
+        manifest("v9.9.9", signed, commit="d" * 40)
+        refused = run()
+        self.assertNotEqual(refused.returncode, 0)
+        self.assertIn(f"names commit {'d' * 40}, not v9.9.9's {COMMIT}", refused.stderr)
+
+        # Review R4-F1: with the publish step's asset snapshot, the downloaded
+        # bytes must be exactly the snapshot's GitHub-digested assets.
+        manifest("v9.9.9", signed)
+        def snapshot(mutate=None):
+            entries = [[f.name, i, f.stat().st_size, "sha256:" + hashlib.sha256(f.read_bytes()).hexdigest()]
+                       for i, f in enumerate(sorted(assets.iterdir()))]
+            entries.append(["pipelock_9.9.9.sbom.json", 999, 3, "sha256:" + "a" * 64])  # not downloaded
+            if mutate:
+                mutate(entries)
+            path = self.tmp / "assets.json"
+            path.write_text(json.dumps(entries))
+            return path
+        def run_with(path):
+            return subprocess.run(["bash", str(ROOT / "scripts" / "release-bind-draft.sh"), "v9.9.9", str(self.frozen),
+                                   str(path)], cwd=ROOT, env=env, capture_output=True, text=True)
+        ok = run_with(snapshot())
+        self.assertEqual(ok.returncode, 0, ok.stderr)
+        self.assertIn("downloaded assets match the release asset snapshot", ok.stdout)
+        def swapped(entries):
+            entries[0][3] = "sha256:" + "b" * 64
+        self.assertIn("downloaded bytes are not the snapshot's asset", run_with(snapshot(swapped)).stderr)
+        self.assertIn("not in the snapshot", run_with(snapshot(lambda e: e.pop(0))).stderr)
+
+    def test_exact_inventory_refuses_any_other_archive(self):
+        # CodeRabbit on #2478: exact_inventory refuses any other .tar.gz, .tgz or .zip archive.
+        (self.release / "unrelated-tool_1.0_linux_amd64.tar.gz").write_bytes(b"x")
+        fa.bind(str(self.release), str(self.frozen))  # the packaging check only owns its projects
+        with self.assertRaisesRegex(fa.FrozenError, "no frozen target"):
+            fa.bind(str(self.release), str(self.frozen), exact_inventory=True)
+
+    def test_duplicate_checksum_line_refuses(self):
+        text = (self.release / "checksums.txt").read_text()
+        (self.release / "checksums.txt").write_text(text + text.splitlines()[0] + "\n")
+        with self.assertRaisesRegex(fa.FrozenError, "twice"):
+            fa.bind(str(self.release), str(self.frozen))
+
+
+class MatchAssets(unittest.TestCase):
+    """The downloaded draft assets are exactly a GitHub asset snapshot's bytes."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp)
+        self.files = {"pipelock_1.0.0_linux_amd64.tar.gz": b"archive", "checksums.txt": b"sums",
+                      "release.json": b"{}", "release.json.sig": b"sig"}
+        for name, data in self.files.items():
+            (self.tmp / name).write_bytes(data)
+
+    def snapshot(self):
+        entries = [[n, i, len(d), "sha256:" + hashlib.sha256(d).hexdigest()] for i, (n, d) in enumerate(self.files.items())]
+        entries.append(["pipelock_1.0.0.sbom.json", 9, 1, "sha256:" + "c" * 64])
+        return entries
+
+    def test_matching_download_passes(self):
+        self.assertEqual(len(fa.match_assets(str(self.tmp), self.snapshot())), 4)
+
+    def test_swapped_bytes_extra_or_missing_files_refuse(self):
+        snap = self.snapshot()
+        (self.tmp / "checksums.txt").write_bytes(b"other")
+        with self.assertRaisesRegex(fa.FrozenError, "checksums.txt: downloaded bytes are not"):
+            fa.match_assets(str(self.tmp), snap)
+        (self.tmp / "checksums.txt").write_bytes(b"sums")
+        (self.tmp / "extra.zip").write_bytes(b"x")
+        with self.assertRaisesRegex(fa.FrozenError, "not in the snapshot"):
+            fa.match_assets(str(self.tmp), snap)
+        (self.tmp / "extra.zip").unlink()
+        (self.tmp / "release.json.sig").unlink()
+        with self.assertRaisesRegex(fa.FrozenError, "missing"):
+            fa.match_assets(str(self.tmp), snap)
+
+    def test_missing_digest_duplicate_or_malformed_snapshot_refuses(self):
+        for bad in (None, "", "md5:abc", "sha256:" + "a" * 10):
+            snap = self.snapshot()
+            snap[0][3] = bad
+            with self.assertRaisesRegex(fa.FrozenError, "no sha256 digest"):
+                fa.match_assets(str(self.tmp), snap)
+        snap = self.snapshot()
+        snap.append(list(snap[0]))
+        with self.assertRaisesRegex(fa.FrozenError, "listed twice"):
+            fa.match_assets(str(self.tmp), snap)
+        with self.assertRaisesRegex(fa.FrozenError, "malformed"):
+            fa.match_assets(str(self.tmp), [["name", 1, 2]])
+
+
+class Adopt(unittest.TestCase):
+    """Release packaging copies the frozen binary over GoReleaser's own build."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp)
+        self.frozen = make_dist(self.tmp)
+        write(self.frozen)
+        rebuilt = self.tmp / "rebuilt" / "pipelock_darwin_arm64_v8.0"
+        rebuilt.mkdir(parents=True)
+        self.dest = rebuilt / "pipelock"
+        self.dest.write_bytes(b"a rebuild that differs")
+        self.want = (self.frozen / "pipelock_darwin_arm64" / "pipelock").read_bytes()
+
+    def adopt(self, frozen=None, build_id="pipelock", goos="darwin", goarch="arm64", dest=None, version="3.8.0-1-gabc"):
+        return fa.adopt(str(self.frozen) if frozen is None else frozen, build_id, goos, goarch,
+                        str(dest or self.dest), version)
+
+    def test_frozen_bytes_replace_the_rebuild(self):
+        digest = self.adopt()
+        self.assertEqual(self.dest.read_bytes(), self.want)
+        self.assertEqual(digest, hashlib.sha256(self.want).hexdigest())
+        self.assertTrue(os.access(self.dest, os.X_OK))
+
+    def test_adoption_keeps_the_build_timestamp(self):
+        # Hosted review on #2478: archive headers record the binary's mtime, which
+        # GoReleaser sets from mod_timestamp; adopting must not reset it.
+        stamp = 1_700_000_000
+        os.utime(self.dest, (stamp, stamp))
+        self.adopt()
+        self.assertEqual(int(os.stat(self.dest).st_mtime), stamp)
+        self.assertEqual(self.dest.read_bytes(), self.want)
+
+    def test_no_frozen_directory_keeps_the_build(self):
+        self.assertIsNone(self.adopt(frozen=""))
+        self.assertEqual(self.dest.read_bytes(), b"a rebuild that differs")
+
+    def test_wrong_version_tampered_bytes_or_target_refuse(self):
+        with self.assertRaisesRegex(fa.FrozenError, "version"):
+            self.adopt(version="3.9.0")
+        with self.assertRaisesRegex(fa.FrozenError, "not a frozen target"):
+            self.adopt(build_id="license-service", goos="linux", goarch="amd64")
+        with self.assertRaisesRegex(fa.FrozenError, "not the pipelock-verifier"):
+            self.adopt(build_id="pipelock-verifier")
+        (self.frozen / "pipelock_darwin_arm64" / "pipelock").write_bytes(b"tampered")
+        with self.assertRaisesRegex(fa.FrozenError, "not the manifest"):
+            self.adopt()
+        self.assertEqual(self.dest.read_bytes(), b"a rebuild that differs")
+
+    def test_goreleaser_runs_adopt_after_both_public_builds(self):
+        import yaml
+        config = yaml.safe_load((ROOT / ".goreleaser.yaml").read_text())
+        hooks = {b["id"]: b.get("hooks", {}).get("post") for b in config["builds"]}
+        for build_id in fa.IDS:
+            self.assertEqual(hooks[build_id], [{"cmd": f'python3 scripts/frozen_artifact.py adopt {build_id} '
+                                                       '{{ .Os }} {{ .Arch }} "{{ .Path }}" --version {{ .Version }}'}])
+        self.assertIsNone(hooks["license-service"])
+
+
+class BindImage(unittest.TestCase):
+    """A release image's /pipelock must be the frozen linux binary for its architecture."""
+
+    def setUp(self):
+        import tarfile
+        self.tarfile = tarfile
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp)
+        self.frozen = make_dist(self.tmp)
+        write(self.frozen)
+        manifest = json.loads((self.frozen / "manifest.json").read_text())
+        entry = next(f for f in manifest["files"] if (f["id"], f["goos"], f["goarch"]) == ("pipelock", "linux", "arm64"))
+        self.good = (self.frozen / entry["path"]).read_bytes()
+
+    def image(self, members):
+        buffer = io.BytesIO()
+        with self.tarfile.open(fileobj=buffer, mode="w") as tar:
+            for name, data, kind in members:
+                info = self.tarfile.TarInfo(name)
+                if kind == "file":
+                    info.size = len(data)
+                    tar.addfile(info, io.BytesIO(data))
+                else:
+                    info.type = self.tarfile.SYMTYPE
+                    info.linkname = "other"
+                    tar.addfile(info)
+        buffer.seek(0)
+        return buffer
+
+    def test_frozen_binary_in_the_image_binds(self):
+        stream = self.image([("etc/ssl/certs/ca-certificates.crt", b"certs", "file"), ("pipelock", self.good, "file")])
+        self.assertEqual(fa.bind_image(stream, str(self.frozen), "arm64"), hashlib.sha256(self.good).hexdigest())
+
+    def test_other_bytes_or_architecture_refuse(self):
+        with self.assertRaisesRegex(fa.FrozenError, "not the frozen linux/arm64"):
+            fa.bind_image(self.image([("pipelock", b"rebuilt", "file")]), str(self.frozen), "arm64")
+        with self.assertRaisesRegex(fa.FrozenError, "not the frozen linux/amd64"):
+            fa.bind_image(self.image([("pipelock", self.good, "file")]), str(self.frozen), "amd64")
+
+    def test_missing_duplicate_or_non_file_refuses(self):
+        with self.assertRaisesRegex(fa.FrozenError, "found 0"):
+            fa.bind_image(self.image([("bin/other", self.good, "file")]), str(self.frozen), "arm64")
+        with self.assertRaisesRegex(fa.FrozenError, "found 2"):
+            fa.bind_image(self.image([("pipelock", self.good, "file"), ("./pipelock", self.good, "file")]), str(self.frozen), "arm64")
+        with self.assertRaisesRegex(fa.FrozenError, "not a regular file"):
+            fa.bind_image(self.image([("pipelock", b"", "link")]), str(self.frozen), "arm64")
+
+    def test_dot_prefixed_names_are_other_files(self):
+        for name in (".pipelock", "..pipelock", "./.pipelock"):
+            with self.assertRaisesRegex(fa.FrozenError, "found 0"):
+                fa.bind_image(self.image([(name, self.good, "file")]), str(self.frozen), "arm64")
+        for name in ("/pipelock", "./pipelock", ".//pipelock"):
+            self.assertEqual(fa.bind_image(self.image([(name, self.good, "file")]), str(self.frozen), "arm64"),
+                             hashlib.sha256(self.good).hexdigest())
+
+    def test_release_binds_both_images_on_both_architectures(self):
+        import yaml
+        steps = yaml.safe_load((ROOT / ".github" / "workflows" / "release.yaml").read_text())["jobs"]["release-build"]["steps"]
+        names = [st.get("name") for st in steps]
+        at = names.index("Bind the release images to the frozen bytes")
+        self.assertEqual(names[at - 1], "Resolve release image platform digests")
+        self.assertLess(at, names.index("Generate and publish platform image SBOMs"))
+        run = steps[at]["run"]
+        for line in ('bind pipelock amd64 "$PIPELOCK_AMD64"', 'bind pipelock arm64 "$PIPELOCK_ARM64"',
+                     'bind pipelock-init amd64 "$PIPELOCK_INIT_AMD64"', 'bind pipelock-init arm64 "$PIPELOCK_INIT_ARM64"'):
+            self.assertIn(line, run)
+        self.assertIn("set -euo pipefail", run)
+        self.assertIn("frozen_artifact.py bind-image", run)
+
+
 class Fetch(unittest.TestCase):
     """Nightly selection with a scripted GitHub API: only the artifact the run's accepted record
     names, by ID and digest, counts."""
@@ -433,6 +810,161 @@ class Workflow(unittest.TestCase):
         self.assertEqual(config["snapshot"]["version_template"], "{{ .Env.PIPELOCK_SNAPSHOT_VERSION }}")
         build_step = next(s for s in self.jobs["freeze"]["steps"] if s.get("name") == "Build the public targets once")
         self.assertIn('PIPELOCK_SNAPSHOT_VERSION="$(./scripts/git-version.sh)"', build_step["run"])
+
+
+class ReleaseBinding(unittest.TestCase):
+    """release.yaml checks its packaged public executables against the shared frozen build; the rehearsal never publishes."""
+
+    def setUp(self):
+        import yaml
+        wf = ROOT / ".github" / "workflows"
+        self.release = yaml.safe_load((wf / "release.yaml").read_text())["jobs"]
+        self.frozen = yaml.safe_load((wf / "frozen-build.yaml").read_text())
+        self.rehearsal = yaml.safe_load((wf / "release-rehearsal.yaml").read_text())
+
+    def test_release_freeze_uses_the_shared_build_at_the_tag_version(self):
+        freeze = self.release["release-freeze"]
+        self.assertEqual(freeze["uses"], "./.github/workflows/frozen-build.yaml")
+        self.assertEqual(freeze["needs"], ["release-preflight"])
+        self.assertEqual(freeze["with"]["version"], "${{ needs.release-preflight.outputs.version }}")
+        self.assertEqual(set(freeze["secrets"]), {"LICENSE_PUBLIC_KEY", "RULES_KEYRING_HEX", "RELEASE_KEYRING_HEX"})
+        version_line = "echo \"version=${GITHUB_REF_NAME#v}\" >> \"$GITHUB_OUTPUT\""
+        identity = next(st for st in self.release["release-preflight"]["steps"] if st.get("id") == "release-identity")
+        self.assertIn(version_line, identity["run"])
+
+    def test_release_build_binds_before_anything_leaves_the_draft(self):
+        build = self.release["release-build"]
+        self.assertIn("release-freeze", build["needs"])
+        names = [st.get("name") or st.get("uses", "") for st in build["steps"]]
+        goreleaser = names.index("Run GoReleaser")
+        # The frozen binaries arrive first, and GoReleaser's adopt hook packages them.
+        self.assertIn("download-artifact", names[goreleaser - 1])
+        self.assertEqual(names[goreleaser + 1], "Bind the packaged archives to the frozen bytes")
+        self.assertEqual(names[goreleaser + 2], "Generate and upload self-update release manifest")
+        download = build["steps"][goreleaser - 1]
+        self.assertEqual(download["with"]["artifact-ids"], "${{ needs.release-freeze.outputs.artifact_id }}")
+        self.assertEqual(download["with"]["digest-mismatch"], "error")
+        self.assertEqual(build["steps"][goreleaser]["env"]["PIPELOCK_FROZEN_DIR"], download["with"]["path"])
+        self.assertIn("frozen_artifact.py bind dist", build["steps"][goreleaser + 1]["run"])
+
+    def test_rehearsal_clock_ignores_jobs_reused_from_an_earlier_attempt(self):
+        # Review R13-F1: a rerun lists reused jobs that finished before this
+        # attempt started; they must never produce an accepted clock.
+        steps = self.rehearsal["jobs"]["timing"]["steps"]
+        run = next(st["run"] for st in steps if st.get("name", "").startswith("Report the rehearsal clock"))
+        script = run.split("<<'PY'", 1)[1].split("\n", 1)[1].split("\nPY\n", 1)[0]
+
+        def clock(started):
+            work = Path(tempfile.mkdtemp())
+            self.addCleanup(shutil.rmtree, work)
+            names = ["frozen / freeze", "package"] + [f"frozen / artifact-smoke ({p})" for p in range(6)]
+            jobs = [{"name": n, "conclusion": "success", "started_at": started,
+                     "completed_at": started.replace(":00Z", ":30Z")} for n in names]
+            (work / "jobs.json").write_text(json.dumps({"jobs": jobs}))
+            (work / "run.json").write_text(json.dumps({"run_started_at": "2026-12-20T12:00:00Z"}))
+            env = dict(os.environ, FROZEN_RESULT="success", PACKAGE_RESULT="success")
+            return subprocess.run([sys.executable, "-c", script], cwd=work, env=env,
+                                  capture_output=True, text=True, check=True).stdout
+
+        self.assertIn("No complete clock", clock("2026-12-20T11:55:00Z"))
+        fresh = clock("2026-12-20T12:05:00Z")
+        self.assertNotIn("No complete clock", fresh)
+        self.assertIn("| frozen artifact ready | 330 |", fresh)
+
+    def test_rehearsal_packages_through_the_same_adoption(self):
+        steps = self.rehearsal["jobs"]["package"]["steps"]
+        names = [st.get("name") or st.get("uses", "") for st in steps]
+        package = names.index("Package the release without publishing")
+        self.assertIn("download-artifact", names[package - 1])
+        self.assertEqual(steps[package]["env"]["PIPELOCK_FROZEN_DIR"], steps[package - 1]["with"]["path"])
+        # The freeze itself must never adopt: it is what produces the frozen bytes.
+        freeze = next(st for st in self.frozen["jobs"]["freeze"]["steps"] if st.get("name") == "Build the public targets once")
+        self.assertNotIn("PIPELOCK_FROZEN_DIR", json.dumps(freeze))
+
+    def test_shared_build_holds_no_write_access_and_takes_its_version_from_the_caller(self):
+        self.assertEqual(self.frozen["permissions"], {"contents": "read"})
+        for job in self.frozen["jobs"].values():
+            self.assertEqual(job["permissions"], {"contents": "read"})
+        build = next(st for st in self.frozen["jobs"]["freeze"]["steps"] if st.get("name") == "Build the public targets once")
+        self.assertEqual(build["env"]["PIPELOCK_SNAPSHOT_VERSION"], "${{ inputs.version }}")
+        self.assertNotIn("git-version", json.dumps(self.frozen))
+
+    def test_release_freeze_can_read_the_tagged_tree(self):
+        # Review R1-F1: release.yaml defaults to no permissions, and a called workflow cannot raise them.
+        self.assertEqual(self.release["release-freeze"]["permissions"], {"contents": "read"})
+
+    def test_publication_rebinds_the_draft_assets_in_the_publishing_step(self):
+        # Review R1-F2: draft assets stay mutable, so the step that leaves draft re-reads and binds them.
+        publish = self.release["release-publish"]
+        self.assertIn("release-freeze", publish["needs"])
+        step = next(st for st in publish["steps"] if st.get("name") == "Reverify the release manifest signature and publish")
+        run = step["run"]
+        bind_at = run.index('scripts/release-bind-draft.sh "$GITHUB_REF_NAME" "$FROZEN"')
+        self.assertLess(bind_at, run.index('gh api -X PATCH "$release_api" -F draft=false'))
+        self.assertEqual(step["env"]["FROZEN"], "${{ runner.temp }}/frozen")
+        # Review R2-F2: the draft is also bound before the Homebrew update.
+        names = [st.get("name") or st.get("uses", "") for st in publish["steps"]]
+        early = names.index("Bind the draft release to the frozen bytes before the Homebrew update")
+        self.assertLess(early, names.index("Publish Homebrew formula"))
+        self.assertIn("download-artifact", names[early - 1])
+        self.assertEqual(publish["steps"][early]["run"], 'scripts/release-bind-draft.sh "$GITHUB_REF_NAME" "$FROZEN"')
+
+    def test_promotion_binds_the_live_draft_before_its_first_external_write(self):
+        # CodeRabbit on #2478: release-promote writes images and the chart before release-publish.
+        promote = self.release["release-promote"]
+        self.assertIn("release-freeze", promote["needs"])
+        names = [st.get("name") or st.get("uses", "") for st in promote["steps"]]
+        bind = names.index("Bind the draft release to the frozen bytes before promotion")
+        self.assertIn("download-artifact", names[bind - 1])
+        self.assertLess(bind, names.index("Promote verified image manifests"))
+        self.assertLess(bind, names.index("Stage Helm chart locally"))
+        self.assertEqual(promote["steps"][bind]["run"], 'scripts/release-bind-draft.sh "$GITHUB_REF_NAME" "$FROZEN"')
+
+    def test_shared_build_accepts_every_preflight_version(self):
+        # Review R1-F3: hyphenated prereleases such as 1.2.3-rc-hotfix.1 are valid release versions.
+        import re
+        build = next(st for st in self.frozen["jobs"]["freeze"]["steps"] if st.get("name") == "Build the public targets once")
+        pattern = re.search(r'=~ (\^\S+\$) \]\]', build["run"]).group(1)
+        for good in ("3.9.1", "1.2.3-rc-hotfix.1", "0.0.0-rehearsal.12"):
+            self.assertRegex(good, pattern)
+        for bad in ("v3.9.1", "3.9", "3.9.1;rm", "3.9.1-"):
+            if bad != "3.9.1-":
+                self.assertNotRegex(bad, pattern)
+
+    def test_rehearsal_runs_the_negative_control(self):
+        # Review R1-F5: a repackaged executable that differs must be refused for that reason.
+        steps = self.rehearsal["jobs"]["package"]["steps"]
+        names = [st.get("name") for st in steps]
+        control = steps[names.index("Refuse a repackaged executable that differs")]
+        self.assertGreater(names.index("Refuse a repackaged executable that differs"),
+                           names.index("Bind the packaged archives to the frozen bytes"))
+        self.assertIn('cp -r dist "$tampered"', control["run"])
+        self.assertIn("binding accepted a repackaged executable that differs", control["run"])
+        self.assertIn("packaged pipelock is .*, not the frozen", control["run"])
+
+    def test_rehearsal_clock_never_reports_a_failed_or_partial_run(self):
+        # Review R1-F4.
+        report = next(st for st in self.rehearsal["jobs"]["timing"]["steps"] if st.get("name", "").startswith("Report"))["run"]
+        self.assertIn("No complete clock", report)
+        self.assertIn('t(j["started_at"]) >= start for j in freeze + smoke + package', report)
+        self.assertIn("len(smoke) == 6", report)
+
+    def test_rehearsal_never_publishes_or_holds_secrets(self):
+        text = (ROOT / ".github" / "workflows" / "release-rehearsal.yaml").read_text()
+        self.assertNotIn("secrets.", text)
+        self.assertEqual(self.rehearsal["permissions"], {"contents": "read"})
+        package = self.rehearsal["jobs"]["package"]
+        run = next(st for st in package["steps"] if st.get("name") == "Package the release without publishing")["run"]
+        self.assertIn("--snapshot", run)
+        self.assertIn("--skip=publish,sign,sbom,announce,validate", run)
+        names = [st.get("name") for st in package["steps"]]
+        images = package["steps"][names.index("Bind the rehearsal images to the frozen bytes")]["run"]
+        self.assertIn("docker export", images)
+        self.assertIn("frozen_artifact.py bind-image", images)
+        self.assertNotIn("docker push", text)
+        self.assertNotIn("--draft", text)
+        bind = next(st for st in package["steps"] if st.get("name") == "Bind the packaged archives to the frozen bytes")
+        self.assertIn("frozen_artifact.py bind dist", bind["run"])
 
 
 if __name__ == "__main__":
