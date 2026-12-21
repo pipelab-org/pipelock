@@ -812,14 +812,34 @@ func requestBodyInspectionLimitGuidance(names string) (RemediationGuidance, bool
 	}
 }
 
+func isCompressionReasonEnvelope(reason string) bool {
+	for _, prefix := range []string{
+		RequestBodyInspectionLimitPrefix,
+		UninspectableEncodedContentPattern,
+		"DLP match: " + UninspectableEncodedContentPattern,
+		"request body scan failed: ",
+		"response scan incomplete: ",
+		injectionInspectionPrefix,
+		compressionLimitReason,
+		"compressed content (",
+	} {
+		if strings.HasPrefix(reason, prefix) {
+			return true
+		}
+	}
+	return strings.HasSuffix(reason, IncompleteFileGovernedSuffix)
+}
+
 func GuidanceForResult(label, reason string) (RemediationGuidance, bool) {
 	// Generic events retain only the emitted reason. Strip client-chosen query
 	// keys before recognizing the closed set of inspection-refusal formats.
 	// A reason that also names an unread upload is routed by
 	// findingBeforeUnread, whatever order its pattern names take.
 	stripped := stripNestedURLReasonPrefix(reason)
-	if guidance, ok := compressionInspectionGuidance(stripped); ok {
-		return guidance, true
+	if isCompressionReasonEnvelope(stripped) {
+		if guidance, ok := compressionInspectionGuidance(stripped); ok {
+			return guidance, true
+		}
 	}
 	if _, combined := findingBeforeUnread(stripped); !combined {
 		switch label {

@@ -51,8 +51,12 @@ func (u *uploadCompression) read(ctx context.Context, key uploadCompressionRead,
 	defer u.mu.Unlock()
 	if read, ok := u.reads[key]; ok {
 		if read.ReadBytes > limits.MaxBytes {
+			kind := read.Type
+			if kind == "" {
+				kind = fileinspect.PrefixKind(raw)
+			}
 			limited := fileinspect.Result{
-				Type:       read.Type,
+				Type:       kind,
 				Recognized: read.Recognized || len(read.Texts) > 0,
 				Limited:    true,
 				Texts:      read.Texts,

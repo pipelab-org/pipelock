@@ -53,6 +53,9 @@ func TestCompressionInspectionGuidance(t *testing.T) {
 	if g, ok := GuidanceForResultWithPatterns(ScannerBodyDLP, "request header contains secret: "+customName, []string{customName}); !ok || strings.Contains(g.OperatorKnob, "expanded size") {
 		t.Fatalf("custom pattern name hijacked into compression guidance: %+v", g)
 	}
+	if g, ok := GuidanceForResult(ScannerBodyDLP, "request header contains secret: "+customName); !ok || strings.Contains(g.OperatorKnob, "expanded size") {
+		t.Fatalf("generic path hijacked custom pattern name into compression guidance: %+v", g)
+	}
 	// Governed-upload limit guidance (e.g., JSON ZIP exceeding budget) keeps upload policy guidance.
 	governedLimit := compressionLimitReason + "; " + IncompleteFileGovernedSuffix
 	if g, ok := GuidanceForResult(ScannerBodyDLP, governedLimit); !ok || g.Immutable || !strings.Contains(g.OperatorKnob, "request_body_scanning.action") {
@@ -84,10 +87,14 @@ func TestCachedDamagedZlibReplayPreservesTextAndLimit(t *testing.T) {
 	if first.Recognized || len(first.Texts) == 0 {
 		t.Fatalf("expected unconfirmed zlib with recovered text, got %+v", first)
 	}
-	// Replay with a smaller budget must neither drop Texts nor clear Recognized+Limited.
+	// Replay with a smaller budget must neither drop Texts nor clear Recognized+Limited,
+	// and must retain a concrete Type so outbound compression refusal fires.
 	second, zipLimit := u.read(ctx, key, damaged, fileinspect.Limits{MaxBytes: 16, MaxDepth: 4}, 32)
-	if zipLimit || !second.Recognized || !second.Limited || len(second.Texts) == 0 {
+	if zipLimit || second.Type != "zlib" || !second.Recognized || !second.Limited || len(second.Texts) == 0 {
 		t.Fatalf("cached damaged-zlib replay failed open: result=%+v zipLimit=%v", second, zipLimit)
+	}
+	if !compressionIssueFor(second).refuses(ctx) {
+		t.Fatalf("cached damaged-zlib replay must refuse outbound upload: issue=%+v", compressionIssueFor(second))
 	}
 }
 

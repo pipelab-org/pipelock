@@ -236,7 +236,8 @@ func (w *walk) tar(data []byte, input *contextBytes, depth int) error {
 		if raw.N == 0 {
 			return w.limit("tar metadata exceeds the inspection limit")
 		}
-		if start >= 0 && after >= start && after <= len(data) && tarRegionHasGlobalPAXSize(data[start:after]) {
+		aligned := ((start + 511) / 512) * 512
+		if aligned >= 0 && after >= aligned && after <= len(data) && tarRegionHasGlobalPAXSize(data[aligned:after]) {
 			return errors.New("tar archive contains unsupported global PAX size record")
 		}
 		if errors.Is(err, io.EOF) {

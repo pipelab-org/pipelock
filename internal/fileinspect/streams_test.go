@@ -329,6 +329,40 @@ func TestInspectPrefixZIPWeakZlibAndEmbeddedArchive(t *testing.T) {
 	if r := Inspect(t.Context(), rawTar, Limits{1 << 20, 5}); !r.Recognized || r.Complete {
 		t.Errorf("tar with global PAX size override must fail closed: %+v", r)
 	}
+	// Global PAX size override after an unaligned 1-byte member must also fail closed
+	// both directly and inside a gzip wrapper.
+	var unalignedGlobalTar bytes.Buffer
+	utw := tar.NewWriter(&unalignedGlobalTar)
+	if err := utw.WriteHeader(&tar.Header{Name: "first.txt", Mode: 0o600, Size: 1, Format: tar.FormatUSTAR}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := utw.Write([]byte("x")); err != nil {
+		t.Fatal(err)
+	}
+	if err := utw.WriteHeader(&tar.Header{
+		Typeflag:   tar.TypeXGlobalHeader,
+		Format:     tar.FormatPAX,
+		PAXRecords: map[string]string{"size": "512"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := utw.WriteHeader(&tar.Header{Name: "second.txt", Mode: 0o600, Size: 1, Format: tar.FormatUSTAR}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := utw.Write([]byte("A")); err != nil {
+		t.Fatal(err)
+	}
+	if err := utw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	unalignedRaw := unalignedGlobalTar.Bytes()
+	copy(unalignedRaw[len(unalignedRaw)-1024-510:], "AK"+"IA"+"Q9W8E7R6T5Y4U3I2")
+	if r := Inspect(t.Context(), unalignedRaw, Limits{1 << 20, 5}); !r.Recognized || r.Complete {
+		t.Errorf("tar with unaligned member before global PAX size override must fail closed: %+v", r)
+	}
+	if r := Inspect(t.Context(), gzipFixture(t, unalignedRaw, "nested.tar"), Limits{1 << 20, 5}); !r.Recognized || r.Complete {
+		t.Errorf("gzip-wrapped tar with unaligned member before global PAX size override must fail closed: %+v", r)
+	}
 	// Benign global PAX records without size remain accepted.
 	var benignGlobalTar bytes.Buffer
 	btw := tar.NewWriter(&benignGlobalTar)
