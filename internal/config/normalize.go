@@ -747,8 +747,7 @@ func (c *Config) ApplyDefaults() {
 			c.RequestBodyScanning.IgnoreHeaders = []string{
 				"Connection", "Keep-Alive", "Proxy-Authenticate",
 				"Te", "Trailer", "Transfer-Encoding", "Upgrade",
-				"Host", "Content-Length", "Content-Type",
-				"Accept", "Accept-Encoding", "User-Agent",
+				"Host", "Content-Length", "Accept-Encoding",
 			}
 		}
 	}

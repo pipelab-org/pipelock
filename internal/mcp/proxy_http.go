@@ -64,6 +64,47 @@ func scanMCPListenerHeadersForTarget(
 	}
 
 	headersToScan := mcpListenerHeadersToScan(headers, cfg)
+	// Listener routing carriers that generic policy did not select still receive
+	// per-value immutable core inspection. Protocol-mandated carriers below keep
+	// their existing full and decoded-parameter checks, including when disabled.
+	if cfg != nil && cfg.Enabled && cfg.ScanHeaders {
+		forwardedNames := make([]string, 0, len(headers))
+		forwardedHeaders := make(map[string][]string, len(headers))
+		for name, values := range headers {
+			canonical := http.CanonicalHeaderKey(name)
+			if _, full := headersToScan[canonical]; full || !mcpListenerForwardedHeader(canonical) {
+				continue
+			}
+			if _, seen := forwardedHeaders[canonical]; !seen {
+				forwardedNames = append(forwardedNames, canonical)
+			}
+			forwardedHeaders[canonical] = append(forwardedHeaders[canonical], values...)
+		}
+		sort.Strings(forwardedNames)
+		for _, canonical := range forwardedNames {
+			values := forwardedHeaders[canonical]
+			for _, value := range values {
+				if value == "" {
+					continue
+				}
+				headerCheck := egressMetrics(ctx).BeginEgressCheck()
+				scanVal := value
+				if canonical == listenerAuthorization && len(values) == 1 {
+					scanVal = scanner.ScrubSigV4AuthorizationForTarget(value, target)
+					if scanVal != value {
+						egressTracker(ctx).observe(headersSite, metrics.EgressFinding, nil)
+					}
+				}
+				result := sc.ScanTextForCoreDLP(ctx, scanVal)
+				egressTracker(ctx).observe(headersSite, egressobserve.Text(result), result.Findings())
+				headerCheck.Finish(egressobserve.Header(result, scanVal != value, false))
+				if !result.Clean {
+					return mcpListenerHeaderDLPFinding(canonical, result)
+				}
+			}
+		}
+	}
+
 	allValues := make([]string, 0)
 	type namedHeaderValue struct{ name, value string }
 	decodedParamValues := make([]namedHeaderValue, 0)
@@ -234,6 +275,18 @@ func mcpListenerHeadersToScan(headers http.Header, cfg *config.RequestBodyScanni
 		out["Mcp-Session-Id"] = values
 	}
 	return out
+}
+
+// mcpListenerForwardedHeader mirrors forwardListenerUpstreamHeaders. It is
+// conservative about method-specific carriers: inspect before routing decides
+// which of these client-controlled bytes the upstream will receive.
+func mcpListenerForwardedHeader(name string) bool {
+	switch http.CanonicalHeaderKey(name) {
+	case listenerAuthorization, "Mcp-Session-Id", listenerProtocolVersion,
+		listenerMCPMethod, listenerMCPName, "A2a-Extensions", "A2a-Version", http.CanonicalHeaderKey(listenerLastEventID):
+		return true
+	}
+	return strings.HasPrefix(strings.ToLower(name), mcpParamHeaderPrefix)
 }
 
 func mcpListenerExplicitHeaders(headers http.Header, names []string) map[string][]string {
