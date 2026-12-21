@@ -92,6 +92,12 @@ func (u *uploadCompression) read(ctx context.Context, key uploadCompressionRead,
 	return read, zipLimit
 }
 
+func (u *uploadCompression) recordUnread(issue compressionIssue) {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	u.unread.record(issue)
+}
+
 func (i compressionIssue) refuses(ctx context.Context) bool {
 	return i.kind != "" && (i.limited && !i.uploadZIPLimit || httpUploadCompressionFrom(ctx) == nil)
 }

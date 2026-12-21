@@ -386,3 +386,13 @@ func TestInspectPrefixZIPWeakZlibAndEmbeddedArchive(t *testing.T) {
 		t.Errorf("benign global PAX tar rejected: %+v", r)
 	}
 }
+
+func TestZlibDepthLimitRetainsRecoveredText(t *testing.T) {
+	r := Inspect(t.Context(), zlibFixture(t, []byte("marker")), Limits{MaxBytes: 1 << 20, MaxDepth: 0})
+	if !r.Recognized || r.Complete || !r.Limited {
+		t.Fatalf("expected recognized limited incomplete zlib result at MaxDepth=0, got %+v", r)
+	}
+	if !strings.Contains(strings.Join(r.Texts, "\n"), "marker") {
+		t.Fatalf("expected recovered plaintext to be retained on depth-limit refusal, got %+v", r)
+	}
+}

@@ -65,6 +65,27 @@ func TestCompressionInspectionGuidance(t *testing.T) {
 	if g, ok := GuidanceForResult(ScannerBodyDLP, combinedLimit); !ok || !strings.Contains(g.OperatorKnob, "secret finding and then an unread upload") {
 		t.Fatalf("combined secret+governed-upload limit guidance = %+v", g)
 	}
+	// Proxy and MCP cross-request fragment compression refusals get compression guidance,
+	// not the generic action: warn knob that cannot lift an inspection-limit block.
+	for _, tc := range []struct {
+		name        string
+		reason      string
+		instruction string
+	}{
+		{"proxy CEE unsupported", "fragment reassembly DLP match: " + UninspectableEncodedContentPattern + "; compressed content (zstd) cannot be inspected", "Unpack the content"},
+		{"proxy CEE limit", "fragment reassembly DLP match: " + UninspectableEncodedContentPattern + "; " + compressionLimitReason, "expanded size"},
+		{"mcp CEE unsupported", "cross-request fragment refused: " + UninspectableEncodedContentPattern + "; compressed content (zstd) cannot be inspected", "Unpack the content"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			g, ok := GuidanceForResult(AuditCrossRequestFragment, tc.reason)
+			if !ok || !strings.Contains(g.OperatorKnob, tc.instruction) || strings.Contains(g.OperatorKnob, "cross_request_detection.action") {
+				t.Fatalf("CEE compression guidance for %q = %+v", tc.reason, g)
+			}
+		})
+	}
+	if g, ok := GuidanceForResult(AuditCrossRequestFragment, "fragment reassembly DLP match: "+customName); !ok || strings.Contains(g.OperatorKnob, "expanded size") {
+		t.Fatalf("custom pattern name on CEE hijacked into compression guidance: %+v", g)
+	}
 }
 
 func TestCachedDamagedZlibReplayPreservesTextAndLimit(t *testing.T) {
@@ -105,6 +126,9 @@ func TestCompressionURLRefusalReason(t *testing.T) {
 	got := s.Scan(t.Context(), target)
 	if got.Allowed || !IsURLInspectionLimitResult(got) || !strings.Contains(got.Reason, "compressed content (xz) cannot be inspected") {
 		t.Fatalf("unexpected URL verdict: %+v", got)
+	}
+	if g, ok := GuidanceForResult(got.Scanner, got.Reason); !ok || !strings.Contains(g.OperatorKnob, "Unpack the content") || strings.Contains(g.OperatorKnob, "suppress") {
+		t.Fatalf("unexpected URL compression guidance: %+v", g)
 	}
 	if inbound := s.ScanURLCoreFloorWithContext(WithInboundDirection(t.Context()), target); !inbound.Allowed {
 		t.Fatalf("unreadable inbound compression alone refused URL: %+v", inbound)

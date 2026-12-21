@@ -104,6 +104,42 @@ func (w *compressionWalk) remember(text string, p compressionParent) {
 	w.parents[key] = p
 }
 
+// compactCompressedTexts joins ordinary leaf text entries from a multi-entry
+// archive (such as a ZIP with thousands of small members) into one view so
+// member count does not exhaust the decode-candidate slot budget. Entries
+// whose bytes begin with a recognized compression prefix remain separate so
+// nested prefix extraction still sees them at offset 0.
+func compactCompressedTexts(texts []string) []string {
+	if len(texts) <= 1 {
+		return texts
+	}
+	var separate []string
+	var plain []string
+	for _, t := range texts {
+		if t == "" {
+			continue
+		}
+		if fileinspect.PrefixKind([]byte(t)) != "" {
+			separate = append(separate, t)
+		} else {
+			plain = append(plain, t)
+		}
+	}
+	if len(plain) > 0 {
+		separate = append(separate, strings.Join(plain, "\n\n"))
+	}
+	return separate
+}
+
+func (w *compressionWalk) recordSlotLimit(kind string) {
+	issue := compressionIssue{kind: kind, limited: true}
+	if upload := httpUploadCompressionFrom(w.ctx); upload != nil && strings.HasSuffix(kind, "ZIP") {
+		issue.uploadZIPLimit = true
+		upload.recordUnread(issue)
+	}
+	w.issue.record(issue)
+}
+
 func (w *compressionWalk) inspect(raw []byte, depth, spent, slots int) fileinspect.Result {
 	if w == nil || scanContextDone(w.ctx) {
 		return fileinspect.Result{}
@@ -205,12 +241,12 @@ func (w *compressionWalk) expandDLP(out []decodedResult, text string, spent, use
 		room := maxDecodeCandidates - usedSlots - len(out)
 		result := w.inspect(raw, parent.depth, spent, room)
 		paddedCarrier = paddedCarrier || result.Recognized && padded
-		for _, decoded := range result.Texts {
+		for _, decoded := range compactCompressedTexts(result.Texts) {
 			if decoded == "" {
 				continue
 			}
 			if room <= 0 {
-				w.issue.record(compressionIssue{kind: result.Type, limited: true})
+				w.recordSlotLimit(result.Type)
 				return
 			}
 			w.remember(decoded, compressionParent{depth: parent.depth + 1, raw: true})

@@ -199,6 +199,9 @@ func (w *walk) zlib(input *contextBytes, depth int) error {
 		return errWeakSignature
 	}
 	if depth >= w.limits.MaxDepth {
+		if len(data) > 0 {
+			w.result.Texts = append(w.result.Texts, string(data))
+		}
 		return w.limit("nested archive exceeds extraction depth budget")
 	}
 	nestedErr := w.addStream(data, depth)

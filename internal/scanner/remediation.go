@@ -815,6 +815,9 @@ func requestBodyInspectionLimitGuidance(names string) (RemediationGuidance, bool
 func isCompressionReasonEnvelope(reason string) bool {
 	for _, prefix := range []string{
 		RequestBodyInspectionLimitPrefix,
+		urlInspectionLimitReason + "; ",
+		"fragment reassembly DLP match: " + UninspectableEncodedContentPattern + "; ",
+		"cross-request fragment refused: " + UninspectableEncodedContentPattern + "; ",
 		UninspectableEncodedContentPattern,
 		"DLP match: " + UninspectableEncodedContentPattern,
 		"request body scan failed: ",

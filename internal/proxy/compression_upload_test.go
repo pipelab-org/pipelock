@@ -8,9 +8,11 @@ import (
 	"bytes"
 	"compress/gzip"
 	"encoding/base64"
+	"fmt"
 	"net/http"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/luckyPipewrench/pipelock/internal/config"
 )
@@ -137,6 +139,49 @@ func TestCompressedUploadJSONZIPLimitPolicy(t *testing.T) {
 			}
 			if status == http.StatusCreated && (hits != 1 || !intact) || status == http.StatusForbidden && hits != 0 {
 				t.Fatalf("status=%d origin hits=%d intact=%v", status, hits, intact)
+			}
+		})
+	}
+}
+
+// A JSON-embedded ZIP with many small members whose decoded views exceed the
+// 4096 decode-candidate ceiling (2,100 members -> 4,200 non-empty views) is
+// compacted and delivered cleanly under warn and audit policy rather than
+// tripping an unconditional decode-limit 403.
+func TestCompressedUploadJSONZIPManyMembersPolicy(t *testing.T) {
+	var buf bytes.Buffer
+	z := zip.NewWriter(&buf)
+	stamp := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
+	for i := range 2100 {
+		f, err := z.CreateHeader(&zip.FileHeader{
+			Name:          fmt.Sprintf("m%d.txt", i),
+			Method:        zip.Deflate,
+			Modified:      stamp,
+			ExternalAttrs: 0x81a40000,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err = f.Write([]byte("a")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := z.Close(); err != nil {
+		t.Fatal(err)
+	}
+	mediaType, data := compressedUploadCarrier(t, "json", buf.Bytes())
+	for _, tc := range []struct {
+		name   string
+		policy uploadPolicy
+	}{
+		{"warn", uploadPolicy{config.ActionWarn, false}},
+		{"audit", uploadPolicy{config.ActionBlock, true}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newUploadHarness(t, "forward", tc.policy)
+			status, hits, intact, reason, _ := h.exercise(t, http.Header{"Content-Type": {mediaType}}, data)
+			if status != http.StatusCreated || hits != 1 || !intact {
+				t.Fatalf("status=%d want=201 origin hits=%d intact=%v reason=%s", status, hits, intact, reason)
 			}
 		})
 	}
