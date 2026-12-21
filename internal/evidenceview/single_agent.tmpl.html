@@ -341,6 +341,7 @@ code {
     <div class="explanation" id="decision-{{$i}}">
       <h3>Seq {{.ChainSeq.Detail}} · Overall verdict: {{.Verdict.Detail}}{{if lt $i (len $.Evidence.Timeline)}}{{if (index $.Evidence.Timeline $i).Unverifiable}} · unverifiable{{end}}{{end}}</h3>
       {{if .ActionID}}<div class="field"><span class="label">Action ID:</span> <code>{{.ActionID}}</code></div>{{end}}
+      {{if .DecisionPhase.Present}}<div class="field"><span class="label">{{.DecisionPhase.Label}}:</span> <span>{{.DecisionPhase.Detail}}</span></div>{{end}}
       {{range $f := .Fields}}
       <div class="field">
         <span class="label">{{$f.Label}}:</span>

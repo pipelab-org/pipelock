@@ -636,7 +636,9 @@ Raw escrow is off by default. Enable it only if you need forensic replay capabil
 
 ## Find a tool call in the evidence viewer
 
-For a single finished MCP proxy run with signed receipts, start in the folder where you ran `pipelock init`. This example uses the generated paths. Substitute your own recorder path, trusted public key and tool name.
+For a single finished MCP proxy run with signed receipts, open the folder containing the configuration file used for that run. Look for `Config written to:` in the output of `pipelock init`. By default, the file is in your user configuration directory under `pipelock`. If you used `--output`, use the folder containing that file.
+
+The commands below use the generated `recorder` and `keys` folders beside the configuration file. If you customized those paths, substitute the actual recorder directory and trusted public key.
 
 If the call returned `tool_policy_deny`, a specific rule blocked it even if startup said `policy=warn`. Use an allowed tool if it provides the public information you need. For restricted information, ask the policy owner about approved access.
 
@@ -654,7 +656,7 @@ The verifier's **Anchor** line reports signed checkpoints in the recorder. The o
 1. Check **Session**. This example has one run. With several runs the viewer can show the first one. If you know the session ID, add `--session ID` to the view command. Otherwise don't assume the default is your run.
 2. Use the browser’s Find command for the tool name, such as `office_hours`. Match **Target** and the time in **Timeline**. Select **Seq** to open **Decision Detail**. In older reports, find **Target** in the details and match the sequence number back to the timeline. A reason of `unclassified` can still have a named target.
 3. Read the heading's verdict. A block can still have a separate **Taint Decision** of allow. The heading gives the verdict for that one record. For a block, check **Layer** and **Pattern** for the rule.
-4. An allow is permission to proceed. A separate **outcome** with `status=result` and `reason=complete` records a completed result. Look for the same **Action ID** on both records. If the matching outcome says block, the call was stopped. Older reports may omit the ID. In that case, only pair them if the tool was called once in the complete session. Two entries can describe one call.
+4. An allow is permission to proceed. Look for a separate record with **Decision Phase** set to `outcome`. A **Pattern** containing `status=result` and `reason=complete` on that record confirms a result came back. Look for the same **Action ID** on both records. If the matching outcome says block, the call was stopped. Older reports may omit the ID. In that case, only pair them if the tool was called once in the complete session. Two entries can describe one call.
 5. If you saved an action ID from a verified report, find the full ID in the same session and check the target and verdict. A matching ID helps group records. If the ID is shared across calls or is the fallback value `00000000-0000-7000-8000-000000000000`, don’t use it to identify your call. An action ID does not authenticate the caller. A limited timeline may omit the event.
 
 Keep the session ID and the relevant sequence numbers together. They locate the receipts in that run. If several calls fit, a nearby time or adjacent row can't identify yours. If nothing fits, say “I couldn't verify that request.” A missing match doesn't tell you whether it ran. Don't repeat an action to prove an earlier one.

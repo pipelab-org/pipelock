@@ -149,6 +149,7 @@ func TestRenderSingleAgentHTML_DecisionDetailRespectsFieldApplicability(t *testi
 			record: receipt.ActionRecord{
 				Version:             1,
 				ActionID:            "act-block",
+				DecisionPhase:       receipt.DecisionPhaseOutcome,
 				ActionType:          receipt.ActionRead,
 				Timestamp:           fixedTime,
 				Target:              "https://api.vendor.example/blocked",
@@ -169,6 +170,7 @@ func TestRenderSingleAgentHTML_DecisionDetailRespectsFieldApplicability(t *testi
 			},
 			wantFields: []string{
 				"Action ID",
+				"Decision Phase",
 				"Method",
 				"Layer",
 				"Pattern",
