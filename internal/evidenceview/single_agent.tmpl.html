@@ -310,7 +310,7 @@ code {
   <div class="section-head">
     <h2>Timeline ({{len .Evidence.Timeline}} entries{{if .Evidence.TimelineLimited}}, {{.Evidence.TimelineWindow}} window{{end}})</h2>
   </div>
-  <p class="section-body">Find a target or action ID with your browser. Select a sequence number for details. Each row is one record. Records with the same action ID describe one call, so read all of them. A later block means the call was stopped. An allow decision alone does not confirm completion. If several calls fit and you lack a matching reference, you can’t verify which one was yours.</p>
+  <p class="section-body">Find a target or action ID with your browser. Select a sequence number for details. Each verdict applies to one record. Check the matching outcome. A later block stops the call even after an allow. An action ID alone cannot resolve an ambiguous match.{{if or .Evidence.ReadLimited .Evidence.TimelineLimited}} This view is limited and may omit the outcome.{{end}}</p>
   <div class="table-wrap">
     <table>
     <thead><tr><th>Seq</th><th>Time</th><th>Overall verdict</th><th>Target</th><th>Reason</th><th>Prev</th><th>Hash</th></tr></thead>

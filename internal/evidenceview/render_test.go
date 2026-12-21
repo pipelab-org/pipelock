@@ -538,7 +538,7 @@ func TestRenderSingleAgentHTML_MarksUnverifiableRecords(t *testing.T) {
 	for _, want := range []string{
 		"<strong>block</strong> (unverifiable)",
 		"Overall verdict: block · unverifiable",
-		"Records with the same action ID describe one call",
+		"An action ID alone cannot resolve an ambiguous match",
 	} {
 		if !strings.Contains(html, want) {
 			t.Errorf("missing %q", want)
