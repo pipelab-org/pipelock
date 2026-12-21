@@ -30,6 +30,16 @@ func TestScanTextForCoreDLP(t *testing.T) {
 		if got.Clean || len(got.Matches) == 0 || got.Err() != nil {
 			t.Fatalf("missing core finding: %+v", got)
 		}
+		hasAWS := false
+		for _, m := range got.Matches {
+			if m.PatternName == "AWS Access ID" {
+				hasAWS = true
+				break
+			}
+		}
+		if !hasAWS {
+			t.Fatalf("expected AWS Access ID match, got %+v", got.Matches)
+		}
 	}
 	reassembledNonCore := reassemblyBang(hex.EncodeToString([]byte(strings.Repeat("x", 5000) + "CUSTNONCORE123456789012")))
 	if got := sc.ScanTextForCoreDLP(t.Context(), reassembledNonCore); !got.Clean || len(got.Matches) != 0 {

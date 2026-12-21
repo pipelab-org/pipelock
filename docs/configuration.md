@@ -659,7 +659,7 @@ request_body_scanning:
   max_body_bytes: 5242880   # 5MB; fail-closed above this
   scan_headers: true        # scan request headers for DLP
   issuer_bound_session_cookies: true # skip a cookie returned to the HTTPS origin that issued it (TLS interception only)
-  header_mode: sensitive    # full DLP selection; forwarded values always receive core DLP
+  header_mode: sensitive    # full DLP selection; when header scanning is enabled, forwarded values receive core DLP
   sensitive_headers:
     - Authorization
     - Cookie

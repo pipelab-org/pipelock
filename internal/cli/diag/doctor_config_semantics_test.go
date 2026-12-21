@@ -845,6 +845,36 @@ func TestConfigSemanticHelperBranches(t *testing.T) {
 	if !strings.Contains(detail, "header ignore-list scanning is disabled") {
 		t.Fatalf("fallback inert detail = %q", detail)
 	}
+	for _, tc := range []struct {
+		name string
+		cfg  config.RequestBodyScanning
+		want string
+		ban  string
+	}{
+		{
+			name: "body scanning disabled",
+			cfg:  config.RequestBodyScanning{Enabled: false, ScanHeaders: true, HeaderMode: config.HeaderModeAll},
+			want: "core DLP floor, is off",
+			ban:  "still applies",
+		},
+		{
+			name: "scan headers disabled",
+			cfg:  config.RequestBodyScanning{Enabled: true, ScanHeaders: false, HeaderMode: config.HeaderModeAll},
+			want: "core DLP floor, is off",
+			ban:  "still applies",
+		},
+		{
+			name: "sensitive mode keeps floor active",
+			cfg:  config.RequestBodyScanning{Enabled: true, ScanHeaders: true, HeaderMode: config.HeaderModeSensitive},
+			want: "still applies to forwarded headers",
+			ban:  "is off",
+		},
+	} {
+		next := requestHeaderIgnoreListInertNext(tc.cfg)
+		if !strings.Contains(next, tc.want) || strings.Contains(next, tc.ban) {
+			t.Fatalf("%s: requestHeaderIgnoreListInertNext = %q", tc.name, next)
+		}
+	}
 
 	findings := []ConfigSemanticFinding{
 		{Scope: "z", Detail: "b"},
