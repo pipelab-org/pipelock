@@ -432,6 +432,7 @@ func TestRenderSingleAgentHTML_EscapesEveryTemplateDataSurface(t *testing.T) {
 				Time:         fixedTime,
 				Verdict:      "block " + scriptPayload,
 				Reason:       "dlp / " + imagePayload,
+				Destination:  "dest " + assetPayload,
 				PrevShort:    "prev-" + scriptPayload,
 				HashShort:    "hash-" + imagePayload,
 				Unverifiable: true,
@@ -440,6 +441,7 @@ func TestRenderSingleAgentHTML_EscapesEveryTemplateDataSurface(t *testing.T) {
 	}
 	explanations := []DecisionExplanation{
 		{
+			ActionID:    "act " + imagePayload,
 			Verdict:     ExplanationField{Present: true, Label: "Verdict", Detail: "block " + scriptPayload},
 			ChainSeq:    ExplanationField{Present: true, Label: "Chain Seq", Detail: "7 " + imagePayload},
 			Pattern:     ExplanationField{Present: true, Label: "Pattern", Detail: "pattern " + scriptPayload},
@@ -509,5 +511,51 @@ func TestTimelineExplanationsMatchWindow(t *testing.T) {
 		if len(RedactRaw(ev).TimelineExplanations()) != 0 {
 			t.Error("redacted view retained details")
 		}
+	}
+}
+
+func TestRenderSingleAgentHTML_MarksUnverifiableRecords(t *testing.T) {
+	ev := SessionEvidence{
+		ID:              "session",
+		ReceiptsEnabled: true,
+		Timeline: []TimelineItem{
+			{Seq: 0, Verdict: "allow"},
+			{Seq: 1, Verdict: "block", Unverifiable: true},
+		},
+	}
+	seq := func(n string) ExplanationField { return ExplanationField{Present: true, Detail: n} }
+	// One more detail than timeline rows must still render.
+	details := []DecisionExplanation{
+		{ChainSeq: seq("0"), Verdict: seq("allow")},
+		{ChainSeq: seq("1"), Verdict: seq("block")},
+		{ChainSeq: seq("2"), Verdict: seq("allow")},
+	}
+	var buf bytes.Buffer
+	if err := RenderSingleAgentHTML(&buf, ev, details, RenderOptions{}); err != nil {
+		t.Fatalf("RenderSingleAgentHTML error: %v", err)
+	}
+	html := buf.String()
+	for _, want := range []string{
+		"<strong>block</strong> (unverifiable)",
+		"Overall verdict: block · unverifiable",
+		"Records with the same action ID describe one call",
+	} {
+		if !strings.Contains(html, want) {
+			t.Errorf("missing %q", want)
+		}
+	}
+	for _, banned := range []string{"<strong>allow</strong> (unverifiable)", "Overall verdict: allow · unverifiable"} {
+		if strings.Contains(html, banned) {
+			t.Errorf("verifiable record marked %q", banned)
+		}
+	}
+
+	// A row without a detail block must not link to one.
+	buf.Reset()
+	if err := RenderSingleAgentHTML(&buf, ev, details[:1], RenderOptions{}); err != nil {
+		t.Fatalf("RenderSingleAgentHTML error: %v", err)
+	}
+	if html := buf.String(); !strings.Contains(html, `href="#decision-0"`) || strings.Contains(html, `href="#decision-1"`) {
+		t.Error("timeline links do not match the rendered details")
 	}
 }

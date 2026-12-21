@@ -310,7 +310,7 @@ code {
   <div class="section-head">
     <h2>Timeline ({{len .Evidence.Timeline}} entries{{if .Evidence.TimelineLimited}}, {{.Evidence.TimelineWindow}} window{{end}})</h2>
   </div>
-  <p class="section-body">Find a target or action ID with your browser. Select a sequence number for details. An allow decision alone does not confirm completion. If several calls fit and you lack a matching reference, you can’t verify which one was yours.</p>
+  <p class="section-body">Find a target or action ID with your browser. Select a sequence number for details. Each row is one record. Records with the same action ID describe one call, so read all of them. A later block means the call was stopped. An allow decision alone does not confirm completion. If several calls fit and you lack a matching reference, you can’t verify which one was yours.</p>
   <div class="table-wrap">
     <table>
     <thead><tr><th>Seq</th><th>Time</th><th>Overall verdict</th><th>Target</th><th>Reason</th><th>Prev</th><th>Hash</th></tr></thead>
@@ -319,7 +319,7 @@ code {
     <tr{{if .Unverifiable}} class="unverifiable"{{end}}>
       <td class="mono">{{if lt $i (len $.Explanations)}}<a href="#decision-{{$i}}">{{.Seq}}</a>{{else}}{{.Seq}}{{end}}</td>
       <td class="mono">{{.Time.Format "15:04:05"}}</td>
-      <td><strong>{{.Verdict}}</strong></td>
+      <td><strong>{{.Verdict}}</strong>{{if .Unverifiable}} (unverifiable){{end}}</td>
       <td>{{.Destination}}</td>
       <td>{{.Reason}}</td>
       <td><code>{{.PrevShort}}</code></td>
@@ -339,7 +339,7 @@ code {
   <div class="section-body">
     {{range $i, $detail := .Explanations}}
     <div class="explanation" id="decision-{{$i}}">
-      <h3>Seq {{.ChainSeq.Detail}} · Overall verdict: {{.Verdict.Detail}}</h3>
+      <h3>Seq {{.ChainSeq.Detail}} · Overall verdict: {{.Verdict.Detail}}{{if lt $i (len $.Evidence.Timeline)}}{{if (index $.Evidence.Timeline $i).Unverifiable}} · unverifiable{{end}}{{end}}</h3>
       {{if .ActionID}}<div class="field"><span class="label">Action ID:</span> <code>{{.ActionID}}</code></div>{{end}}
       {{range $f := .Fields}}
       <div class="field">
