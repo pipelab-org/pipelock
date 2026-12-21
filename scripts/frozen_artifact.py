@@ -157,9 +157,14 @@ def adopt(frozen, build_id, goos, goarch, dest, version):
     source = paths[build_id]
     if os.path.basename(dest) != binary_name(build_id, goos):
         raise FrozenError(f"{dest}: not the {build_id} {goos}/{goarch} binary")
+    # Keep the build's timestamps: GoReleaser stamps each binary from
+    # mod_timestamp before post-build hooks run, and the archive headers record
+    # them, so a fresh mtime would make every packaging run's archives differ.
+    stamp = os.stat(dest)
     tmp = dest + ".frozen-tmp"
     shutil.copyfile(source, tmp)
     os.chmod(tmp, 0o755)
+    os.utime(tmp, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
     os.replace(tmp, dest)
     want = next(f["sha256"] for f in manifest["files"] if (f["id"], f["goos"], f["goarch"]) == key)
     if sha256_file(dest) != want:

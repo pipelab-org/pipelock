@@ -419,6 +419,15 @@ class Adopt(unittest.TestCase):
         self.assertEqual(digest, hashlib.sha256(self.want).hexdigest())
         self.assertTrue(os.access(self.dest, os.X_OK))
 
+    def test_adoption_keeps_the_build_timestamp(self):
+        # Hosted review on #2478: archive headers record the binary's mtime, which
+        # GoReleaser sets from mod_timestamp; adopting must not reset it.
+        stamp = 1_700_000_000
+        os.utime(self.dest, (stamp, stamp))
+        self.adopt()
+        self.assertEqual(int(os.stat(self.dest).st_mtime), stamp)
+        self.assertEqual(self.dest.read_bytes(), self.want)
+
     def test_no_frozen_directory_keeps_the_build(self):
         self.assertIsNone(self.adopt(frozen=""))
         self.assertEqual(self.dest.read_bytes(), b"a rebuild that differs")
