@@ -114,12 +114,17 @@ func TestProxyA2AResponseLegacyAskAuditMatrix(t *testing.T) {
 		responseEnabled bool
 		responseAction  string
 		wantBlock       bool
+		wantVerdict     string
 	}{
-		{name: "enforce_true_a2a_warn_resp_ask", enforce: true, a2aAction: config.ActionWarn, responseEnabled: true, responseAction: config.ActionAsk, wantBlock: true},
-		{name: "enforce_true_a2a_block_resp_ask", enforce: true, a2aAction: config.ActionBlock, responseEnabled: true, responseAction: config.ActionAsk, wantBlock: true},
-		{name: "enforce_false_a2a_warn_resp_ask", enforce: false, a2aAction: config.ActionWarn, responseEnabled: true, responseAction: config.ActionAsk, wantBlock: true},
-		{name: "enforce_false_a2a_block_resp_ask", enforce: false, a2aAction: config.ActionBlock, responseEnabled: true, responseAction: config.ActionAsk, wantBlock: true},
-		{name: "enforce_false_a2a_block_resp_disabled", enforce: false, a2aAction: config.ActionBlock, responseEnabled: false, responseAction: config.ActionWarn, wantBlock: false},
+		{name: "enforce_true_a2a_warn_resp_ask", enforce: true, a2aAction: config.ActionWarn, responseEnabled: true, responseAction: config.ActionAsk, wantBlock: true, wantVerdict: config.ActionBlock},
+		{name: "enforce_true_a2a_warn_resp_block", enforce: true, a2aAction: config.ActionWarn, responseEnabled: true, responseAction: config.ActionBlock, wantBlock: true, wantVerdict: config.ActionBlock},
+		{name: "enforce_true_a2a_block_resp_ask", enforce: true, a2aAction: config.ActionBlock, responseEnabled: true, responseAction: config.ActionAsk, wantBlock: true, wantVerdict: config.ActionBlock},
+		{name: "enforce_true_a2a_block_resp_block", enforce: true, a2aAction: config.ActionBlock, responseEnabled: true, responseAction: config.ActionBlock, wantBlock: true, wantVerdict: config.ActionBlock},
+		{name: "enforce_false_a2a_warn_resp_ask", enforce: false, a2aAction: config.ActionWarn, responseEnabled: true, responseAction: config.ActionAsk, wantBlock: true, wantVerdict: config.ActionBlock},
+		{name: "enforce_false_a2a_warn_resp_block", enforce: false, a2aAction: config.ActionWarn, responseEnabled: true, responseAction: config.ActionBlock, wantBlock: true, wantVerdict: config.ActionBlock},
+		{name: "enforce_false_a2a_block_resp_ask", enforce: false, a2aAction: config.ActionBlock, responseEnabled: true, responseAction: config.ActionAsk, wantBlock: true, wantVerdict: config.ActionBlock},
+		{name: "enforce_false_a2a_block_resp_block", enforce: false, a2aAction: config.ActionBlock, responseEnabled: true, responseAction: config.ActionBlock, wantBlock: true, wantVerdict: config.ActionBlock},
+		{name: "enforce_false_a2a_block_resp_disabled", enforce: false, a2aAction: config.ActionBlock, responseEnabled: false, responseAction: config.ActionWarn, wantBlock: false, wantVerdict: config.ActionWarn},
 	}
 
 	body := `{"url":"https://blocked.example/message"}`
@@ -140,8 +145,9 @@ func TestProxyA2AResponseLegacyAskAuditMatrix(t *testing.T) {
 			cfg.Internal = nil // synthetic peer.example host in local intercept fixture
 
 			finding := mcp.A2AScanResult{Clean: false, Action: tc.a2aAction, Reason: "blocked url"}
-			if _, got := a2aResponseDecisionBlocks(cfg, finding); got != tc.wantBlock {
-				t.Fatalf("a2aResponseDecisionBlocks = %t, want %t", got, tc.wantBlock)
+			gotVerdict, gotBlock := a2aResponseDecisionBlocks(cfg, finding)
+			if gotBlock != tc.wantBlock || gotVerdict != tc.wantVerdict {
+				t.Fatalf("a2aResponseDecisionBlocks = (%q, %t), want (%q, %t)", gotVerdict, gotBlock, tc.wantVerdict, tc.wantBlock)
 			}
 
 			for _, transport := range []string{"forward", "intercept"} {
