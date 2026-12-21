@@ -199,6 +199,8 @@ func TestPublishedDocsDoNotAdvertiseRetiredTrafficHITL(t *testing.T) {
 		"without blocking, stripping, or asking",
 		"takes the normal approval path",
 		"trigger warn/ask",
+		"don't gain unnecessary prompts",
+		"requires approval but no approval channel is available",
 	}
 	for _, path := range docs {
 		raw, err := os.ReadFile(path) //nolint:gosec // static repo doc paths in test table
