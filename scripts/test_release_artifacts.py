@@ -1251,6 +1251,13 @@ class TestReleaseArtifacts(unittest.TestCase):
                         "${{ secrets.RELEASE_KEYRING_HEX }}",
                         step.get("name"),
                     )
+                    # The draft must still offer the archive the receipt check ran.
+                    self.assertEqual(
+                        (step.get("env") or {}).get("RECEIPT_ARCHIVE_SHA256"),
+                        "${{ needs.release-receipt-check.outputs.archive_sha256 }}",
+                        step.get("name"),
+                    )
+                    self.assertIn("release-receipt-check", job["needs"])
         self.assertEqual(sites, 3)
 
     def test_publish_step_acts_only_on_the_bound_release_id(self) -> None:
@@ -1323,7 +1330,7 @@ esac
         parsed = load_workflow(WORKFLOW)
         build = parsed["jobs"]["release-build"]
         promote = parsed["jobs"]["release-promote"]
-        self.assertEqual(promote["needs"], ["release-build", "release-freeze"])
+        self.assertEqual(promote["needs"], ["release-build", "release-freeze", "release-receipt-check"])
         self.assertEqual(promote["environment"], "release-promotion")
         self.assertEqual(promote["permissions"], {"contents": "write", "packages": "write"})
 
@@ -1335,7 +1342,7 @@ esac
         # digest-verified chart publication; any failure leaves a draft.
         # release-freeze supplies the frozen manifest the publishing step re-binds
         # the draft assets to before leaving draft.
-        self.assertEqual(publish["needs"], ["release-promote", "release-attest-chart", "release-publish-chart", "release-freeze"])
+        self.assertEqual(publish["needs"], ["release-promote", "release-attest-chart", "release-publish-chart", "release-freeze", "release-receipt-check"])
         self.assertNotIn("if", publish, "publish must require both successful dependencies")
         self.assertEqual(publish["permissions"], {"contents": "write"})
         self.assertNotIn("environment", publish)
@@ -1464,6 +1471,7 @@ esac
             build["outputs"],
             {
                 "image_namespace": "${{ needs.release-preflight.outputs.image_namespace }}",
+                "receipt_archive_id": "${{ steps.receipt-archive.outputs.artifact-id }}",
                 **{
                     output: f"${{{{ steps.platform-digests.outputs.{step_output} }}}}"
                     for output, step_output in expected_outputs.items()

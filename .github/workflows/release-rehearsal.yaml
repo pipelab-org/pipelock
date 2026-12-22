@@ -7,7 +7,9 @@
 # then the same archive and image bindings release-build applies and a negative
 # control. A rehearsal shows the packaged executables are the frozen,
 # smoke-tested bytes and records how long that took, queue and runner startup
-# included. It does not run the signed draft checks, which need a real draft.
+# included. The packaged linux/amd64 archive then runs the short receipt check
+# release.yaml runs before promotion, and altered copies of it must be refused.
+# It does not run the signed draft checks, which need a real draft.
 # Its images are never pushed; it never creates a tag, draft or release, and it
 # holds no release keyrings and only a read-only GitHub token.
 name: Release rehearsal
@@ -18,9 +20,12 @@ on:
     paths:
       - .github/workflows/release-rehearsal.yaml
       - .github/workflows/frozen-build.yaml
+      - .github/workflows/receipt-check.yaml
       - .github/workflows/release.yaml
       - .goreleaser.yaml
       - scripts/frozen_artifact.py
+      - scripts/release_receipt_check.py
+      - scripts/receipt-load/**
   workflow_dispatch:
 
 permissions:
@@ -43,6 +48,9 @@ jobs:
     timeout-minutes: 20
     permissions:
       contents: read
+    outputs:
+      archive_artifact_id: ${{ steps.receipt-archive.outputs.artifact-id }}
+      archive_sha256: ${{ steps.archive-digest.outputs.archive_sha256 }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -117,6 +125,27 @@ jobs:
         env:
           FROZEN: ${{ runner.temp }}/frozen
         run: python3 scripts/frozen_artifact.py bind dist "$FROZEN"
+
+      # The exact archive and checksums file the receipt check runs from.
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        id: receipt-archive
+        with:
+          name: packaged-linux-amd64-rehearsal-${{ github.sha }}
+          overwrite: true
+          path: |
+            dist/pipelock_${{ needs.frozen.outputs.version }}_linux_amd64.tar.gz
+            dist/checksums.txt
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Record packaged linux/amd64 archive digest
+        id: archive-digest
+        env:
+          VERSION: ${{ needs.frozen.outputs.version }}
+        run: |
+          set -euo pipefail
+          archive_sha256="$(sha256sum "dist/pipelock_${VERSION}_linux_amd64.tar.gz" | cut -d' ' -f1)"
+          echo "archive_sha256=$archive_sha256" >> "$GITHUB_OUTPUT"
 
       # If the binding refuses, show every target that differs and what differs
       # (build metadata and size), and keep both binaries for comparison.
@@ -235,8 +264,103 @@ jobs:
           printf '%s\n' "$out"
           grep -q "${archive}: packaged pipelock is .*, not the frozen" <<< "$out"
 
-  timing:
+  receipts:
     needs: [frozen, package]
+    permissions:
+      contents: read
+    uses: ./.github/workflows/receipt-check.yaml
+    with:
+      version: ${{ needs.frozen.outputs.version }}
+      label: rehearsal
+      frozen_artifact_id: ${{ needs.frozen.outputs.artifact_id }}
+      freeze_attempt: ${{ needs.frozen.outputs.attempt }}
+      archive_artifact_id: ${{ needs.package.outputs.archive_artifact_id }}
+
+  # Negative controls for the receipt check, on copies of the same two
+  # artifacts. Each must be refused for its own reason before the harness
+  # starts, and none may leave evidence behind.
+  receipt-refusals:
+    needs: [frozen, package]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
+        with:
+          go-version: '1.26.12'
+          check-latest: true
+          cache: false
+
+      - name: Verify Go version
+        run: test "$(go env GOVERSION)" = "go1.26.12"
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.frozen.outputs.artifact_id }}
+          merge-multiple: true
+          digest-mismatch: error
+          path: ${{ runner.temp }}/frozen
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.package.outputs.archive_artifact_id }}
+          merge-multiple: true
+          digest-mismatch: error
+          path: ${{ runner.temp }}/archive
+
+      - name: Refuse archives that are not the packaged one
+        env:
+          VERSION: ${{ needs.frozen.outputs.version }}
+          ATTEMPT: ${{ needs.frozen.outputs.attempt }}
+        run: |
+          set -euo pipefail
+          archive="pipelock_${VERSION}_linux_amd64.tar.gz"
+          tree="$(git rev-parse 'HEAD^{tree}')"
+          evidence="$RUNNER_TEMP/refused.json"
+          # refuse LABEL EXPECTED-REASON DIST [VERSION] [COMMIT] [ATTEMPT]
+          refuse() {
+            local out
+            if out="$(python3 scripts/release_receipt_check.py --dist "$3" --frozen "$RUNNER_TEMP/frozen" \
+              --harness /bin/true --work "$RUNNER_TEMP/refusal-work" --evidence "$evidence" \
+              --version "${4:-$VERSION}" --commit "${5:-$GITHUB_SHA}" --tree "$tree" \
+              --run-id "$GITHUB_RUN_ID" --freeze-attempt "${6:-$ATTEMPT}" 2>&1)"; then
+              echo "::error::$1 was accepted"; exit 1
+            fi
+            echo "$1: $out"
+            grep -q "$2" <<< "$out" || { echo "::error::$1 was refused for another reason"; exit 1; }
+            test ! -e "$evidence" && test ! -e "$RUNNER_TEMP/refusal-work"
+          }
+          # repack DIR EXECUTABLE: same archive name, a refreshed checksum, another executable
+          repack() {
+            local work; work="$(mktemp -d)"
+            mkdir "$1"
+            tar -xzf "$RUNNER_TEMP/archive/$archive" -C "$work"
+            install -m 0755 "$2" "$work/pipelock"
+            ( cd "$work" && tar -czf "$1/$archive" -- * )
+            ( cd "$1" && sha256sum "$archive" > checksums.txt )
+          }
+          go build -trimpath -o "$RUNNER_TEMP/rebuilt" ./cmd/pipelock
+          repack "$RUNNER_TEMP/case-rebuilt" "$RUNNER_TEMP/rebuilt"
+          refuse "an executable rebuilt from the same commit" "packaged pipelock is .*, not the frozen" "$RUNNER_TEMP/case-rebuilt"
+          repack "$RUNNER_TEMP/case-wrong" "$(find "$RUNNER_TEMP/frozen" -path '*pipelock-verifier_linux_amd64*' -name pipelock-verifier)"
+          refuse "another program" "packaged pipelock is .*, not the frozen" "$RUNNER_TEMP/case-wrong"
+          mkdir "$RUNNER_TEMP/case-absent"
+          cp "$RUNNER_TEMP/archive/checksums.txt" "$RUNNER_TEMP/case-absent/"
+          refuse "a missing archive" "$archive: missing" "$RUNNER_TEMP/case-absent"
+          cp -r "$RUNNER_TEMP/archive" "$RUNNER_TEMP/case-changed"
+          printf 'x' >> "$RUNNER_TEMP/case-changed/$archive"
+          refuse "an archive its checksums file does not name" "checksums.txt does not name its digest" "$RUNNER_TEMP/case-changed"
+          refuse "another version" "manifest version" "$RUNNER_TEMP/archive" 9.9.9
+          refuse "another commit" "manifest commit" "$RUNNER_TEMP/archive" "$VERSION" 0000000000000000000000000000000000000000
+          refuse "another freeze attempt" "manifest run_attempt" "$RUNNER_TEMP/archive" "$VERSION" "$GITHUB_SHA" 999
+
+  timing:
+    needs: [frozen, package, receipts, receipt-refusals]
     if: ${{ always() }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -249,6 +373,10 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           FROZEN_RESULT: ${{ needs.frozen.result }}
           PACKAGE_RESULT: ${{ needs.package.result }}
+          RECEIPTS_RESULT: ${{ needs.receipts.result }}
+          REFUSALS_RESULT: ${{ needs.receipt-refusals.result }}
+          PACKAGED_ARCHIVE_SHA256: ${{ needs.package.outputs.archive_sha256 }}
+          RECEIPT_ARCHIVE_SHA256: ${{ needs.receipts.outputs.archive_sha256 }}
         run: |
           set -euo pipefail
           gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/attempts/$GITHUB_RUN_ATTEMPT/jobs?per_page=50" > jobs.json
@@ -266,21 +394,27 @@ jobs:
           freeze = find(lambda n: n.endswith("freeze"))
           smoke = find(lambda n: "artifact-smoke" in n)
           package = find(lambda n: n == "package")
+          receipts = find(lambda n: n == "receipts / check")
           print("## Release rehearsal clock")
           print()
           # A rerun lists jobs reused from an earlier attempt too; they started
           # before this attempt did, so they never count toward its clock.
-          ok = (os.environ["FROZEN_RESULT"] == "success" and os.environ["PACKAGE_RESULT"] == "success"
-                and len(freeze) == 1 and len(smoke) == 6 and len(package) == 1
+          same_archive = (bool(os.environ["RECEIPT_ARCHIVE_SHA256"])
+                          and os.environ["RECEIPT_ARCHIVE_SHA256"] == os.environ["PACKAGED_ARCHIVE_SHA256"])
+          ok = (same_archive and os.environ["FROZEN_RESULT"] == "success" and os.environ["PACKAGE_RESULT"] == "success"
+                and os.environ["RECEIPTS_RESULT"] == "success" and os.environ["REFUSALS_RESULT"] == "success"
+                and len(freeze) == 1 and len(smoke) == 6 and len(package) == 1 and len(receipts) == 1
                 and all(j["conclusion"] == "success" and j.get("started_at")
-                        and t(j["started_at"]) >= start for j in freeze + smoke + package))
+                        and t(j["started_at"]) >= start for j in freeze + smoke + package + receipts))
           if not ok:
               # A failed stage, or a rerun that reused jobs from an earlier attempt, has no
               # complete clock in this attempt; never report it as accepted.
-              fresh = [j for j in freeze + smoke + package
+              fresh = [j for j in freeze + smoke + package + receipts
                        if j.get("started_at") and t(j["started_at"]) >= start]
-              print(f"No complete clock: frozen {os.environ['FROZEN_RESULT']}, package {os.environ['PACKAGE_RESULT']}; "
-                    f"{len(freeze)} freeze, {len(smoke)} smoke and {len(package)} package jobs listed, "
+              print(f"No complete clock: frozen {os.environ['FROZEN_RESULT']}, package {os.environ['PACKAGE_RESULT']}, "
+                    f"receipts {os.environ['RECEIPTS_RESULT']}, refusals {os.environ['REFUSALS_RESULT']}, "
+                    f"checked archive is {'' if same_archive else 'not '}the packaged one; "
+                    f"{len(freeze)} freeze, {len(smoke)} smoke, {len(package)} package and {len(receipts)} receipt jobs listed, "
                     f"{len(fresh)} of them started in this attempt.")
           else:
               print("| Stage | Seconds from run start |")
@@ -288,8 +422,12 @@ jobs:
               print(f"| frozen artifact ready | {(t(freeze[0]['completed_at']) - start).total_seconds():.0f} |")
               print(f"| last smoke run accepted | {max((t(j['completed_at']) - start).total_seconds() for j in smoke):.0f} |")
               print(f"| packaged and bound | {(t(package[0]['completed_at']) - start).total_seconds():.0f} |")
+              print(f"| receipts checked from the packaged archive | {(t(receipts[0]['completed_at']) - start).total_seconds():.0f} |")
               print()
               frozen_to_bound = (t(package[0]["completed_at"]) - t(freeze[0]["completed_at"])).total_seconds()
               print(f"Frozen artifact to bound release, queue and startup included: {frozen_to_bound:.0f} s")
           PY
           test "$FROZEN_RESULT" = success && test "$PACKAGE_RESULT" = success
+          test "$RECEIPTS_RESULT" = success && test "$REFUSALS_RESULT" = success
+          [[ "$RECEIPT_ARCHIVE_SHA256" =~ ^[0-9a-f]{64}$ ]] || { echo "::error::receipt check returned no archive digest"; exit 1; }
+          test "$RECEIPT_ARCHIVE_SHA256" = "$PACKAGED_ARCHIVE_SHA256" || { echo "::error::receipt check returned $RECEIPT_ARCHIVE_SHA256, not packaged $PACKAGED_ARCHIVE_SHA256"; exit 1; }

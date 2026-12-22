@@ -1,0 +1,132 @@
+# Copyright 2026 Pipelock contributors
+# SPDX-License-Identifier: Apache-2.0
+#
+# One short receipt check of a packaged release archive, shared by the release
+# workflow and the release rehearsal. It downloads the linux/amd64 archive the
+# caller just packaged and the frozen build it must match, each by exact
+# artifact ID, then runs the archive's own pipelock executable with ordinary
+# synthetic traffic (scripts/release_receipt_check.py). A wrong, rebuilt,
+# missing or mismatched archive, a failed run, or a missing identity fails the
+# job. It does not replace longer receipt runs. No secrets, no signing and no
+# write token here.
+name: Receipt check
+
+on:
+  workflow_call:
+    inputs:
+      version:
+        description: Version stamped into the frozen build
+        required: true
+        type: string
+      label:
+        description: Artifact name label (release or rehearsal)
+        required: true
+        type: string
+      frozen_artifact_id:
+        required: true
+        type: string
+      freeze_attempt:
+        description: Run attempt that produced the frozen build
+        required: true
+        type: string
+      archive_artifact_id:
+        description: Artifact holding the packaged linux/amd64 archive and checksums.txt
+        required: true
+        type: string
+    outputs:
+      archive_sha256:
+        description: SHA-256 of the archive that passed
+        value: ${{ jobs.check.outputs.archive_sha256 }}
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    permissions:
+      contents: read
+    outputs:
+      archive_sha256: ${{ steps.check.outputs.archive_sha256 }}
+    steps:
+      # An empty ID would make the download step fetch every artifact.
+      - name: Require exact artifact IDs
+        env:
+          FROZEN_ID: ${{ inputs.frozen_artifact_id }}
+          ARCHIVE_ID: ${{ inputs.archive_artifact_id }}
+        run: |
+          set -euo pipefail
+          for id in "$FROZEN_ID" "$ARCHIVE_ID"; do
+            [[ "$id" =~ ^[0-9]+$ ]] || { echo "::error::artifact ID missing or malformed: '$id'"; exit 1; }
+          done
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
+        with:
+          go-version: '1.26.12'
+          check-latest: true
+          cache: false
+
+      - name: Verify Go version
+        run: test "$(go env GOVERSION)" = "go1.26.12"
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ inputs.frozen_artifact_id }}
+          merge-multiple: true
+          digest-mismatch: error
+          path: ${{ runner.temp }}/frozen
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ inputs.archive_artifact_id }}
+          merge-multiple: true
+          digest-mismatch: error
+          path: ${{ runner.temp }}/archive
+
+      - name: Download dependencies
+        run: bash scripts/ci-retry.sh go mod download
+
+      - name: Build the receipt harness
+        run: go build -trimpath -o "$RUNNER_TEMP/receipt-load" ./scripts/receipt-load
+
+      - name: Check receipts from the packaged executable
+        id: check
+        env:
+          VERSION: ${{ inputs.version }}
+          FREEZE_ATTEMPT: ${{ inputs.freeze_attempt }}
+        run: |
+          set -euo pipefail
+          python3 scripts/release_receipt_check.py \
+            --dist "$RUNNER_TEMP/archive" --frozen "$RUNNER_TEMP/frozen" \
+            --harness "$RUNNER_TEMP/receipt-load" --work "$RUNNER_TEMP/receipt-check" \
+            --evidence "$RUNNER_TEMP/receipt-check.json" \
+            --version "$VERSION" --commit "$GITHUB_SHA" --tree "$(git rev-parse 'HEAD^{tree}')" \
+            --run-id "$GITHUB_RUN_ID" --freeze-attempt "$FREEZE_ATTEMPT"
+          archive_sha256="$(jq -er .archive_sha256 "$RUNNER_TEMP/receipt-check.json")"
+          echo "archive_sha256=$archive_sha256" >> "$GITHUB_OUTPUT"
+          { echo '### Receipt check of the packaged linux/amd64 archive'; echo '```json'; cat "$RUNNER_TEMP/receipt-check.json"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: receipt-check-${{ inputs.label }}-${{ github.sha }}
+          overwrite: true
+          path: ${{ runner.temp }}/receipt-check.json
+          if-no-files-found: error
+          retention-days: 30
+
+      # Synthetic traffic only; the run's throwaway signing keys are left out.
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ failure() }}
+        with:
+          name: receipt-check-failure-${{ inputs.label }}-${{ github.sha }}
+          overwrite: true
+          path: |
+            ${{ runner.temp }}/receipt-check/run/*/result.json
+            ${{ runner.temp }}/receipt-check/run/*/proxy.log
+          if-no-files-found: ignore
+          retention-days: 14

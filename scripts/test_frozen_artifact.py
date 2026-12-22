@@ -322,6 +322,8 @@ class Bind(unittest.TestCase):
             (stub / f).chmod(0o755)
         env = dict(os.environ, PATH=f"{stub}:{os.environ['PATH']}", ASSETS=str(assets), RUNNER_TEMP=str(self.tmp),
                    TAG_COMMIT=COMMIT)
+        checked = hashlib.sha256(next(assets.glob("pipelock_*_linux_amd64.tar.gz")).read_bytes()).hexdigest()
+        env["RECEIPT_ARCHIVE_SHA256"] = checked
         def run():
             return subprocess.run(["bash", str(ROOT / "scripts" / "release-bind-draft.sh"), "v9.9.9", str(self.frozen)],
                                   cwd=ROOT, env=env, capture_output=True, text=True)
@@ -329,6 +331,21 @@ class Bind(unittest.TestCase):
         ok = run()
         self.assertEqual(ok.returncode, 0, ok.stderr)
         self.assertIn("--verify --manifest", (self.tmp / "go-calls").read_text())
+        # Same frozen executable, but not the archive file that passed the receipt check.
+        for digest, reason in (("a" * 64, f"is {checked}, not the archive the receipt check passed"),
+                               ("", "no digest of a receipt-checked archive"),
+                               ("A" * 64, "no digest of a receipt-checked archive"),
+                               (checked + "\n", "no digest of a receipt-checked archive"),
+                               (checked + "\n" + checked, "no digest of a receipt-checked archive")):
+            env["RECEIPT_ARCHIVE_SHA256"] = digest
+            refused = run()
+            self.assertNotEqual(refused.returncode, 0, digest)
+            self.assertIn(reason, refused.stderr)
+        env["RECEIPT_ARCHIVE_SHA256"] = "a" * 64
+        self.assertIn("withdraw it with: gh release edit v9.9.9 --draft", run().stderr)
+        del env["RECEIPT_ARCHIVE_SHA256"]
+        self.assertNotEqual(run().returncode, 0)
+        env["RECEIPT_ARCHIVE_SHA256"] = checked
         manifest("v9.9.8", signed)
         self.assertIn("is for v9.9.8, not v9.9.9", run().stderr)
         manifest("v9.9.9", "0" * 64)
@@ -854,15 +871,17 @@ class ReleaseBinding(unittest.TestCase):
         run = next(st["run"] for st in steps if st.get("name", "").startswith("Report the rehearsal clock"))
         script = run.split("<<'PY'", 1)[1].split("\n", 1)[1].split("\nPY\n", 1)[0]
 
-        def clock(started):
+        def clock(started, receipts="success", refusals="success", checked="a" * 64):
             work = Path(tempfile.mkdtemp())
             self.addCleanup(shutil.rmtree, work)
-            names = ["frozen / freeze", "package"] + [f"frozen / artifact-smoke ({p})" for p in range(6)]
+            names = ["frozen / freeze", "package", "receipts / check"] + [f"frozen / artifact-smoke ({p})" for p in range(6)]
             jobs = [{"name": n, "conclusion": "success", "started_at": started,
                      "completed_at": started.replace(":00Z", ":30Z")} for n in names]
             (work / "jobs.json").write_text(json.dumps({"jobs": jobs}))
             (work / "run.json").write_text(json.dumps({"run_started_at": "2026-12-20T12:00:00Z"}))
-            env = dict(os.environ, FROZEN_RESULT="success", PACKAGE_RESULT="success")
+            env = dict(os.environ, FROZEN_RESULT="success", PACKAGE_RESULT="success",
+                       RECEIPTS_RESULT=receipts, REFUSALS_RESULT=refusals,
+                       RECEIPT_ARCHIVE_SHA256=checked, PACKAGED_ARCHIVE_SHA256="a" * 64)
             return subprocess.run([sys.executable, "-c", script], cwd=work, env=env,
                                   capture_output=True, text=True, check=True).stdout
 
@@ -870,6 +889,11 @@ class ReleaseBinding(unittest.TestCase):
         fresh = clock("2026-12-20T12:05:00Z")
         self.assertNotIn("No complete clock", fresh)
         self.assertIn("| frozen artifact ready | 330 |", fresh)
+        self.assertIn("| receipts checked from the packaged archive | 330 |", fresh)
+        self.assertIn("No complete clock", clock("2026-12-20T12:05:00Z", receipts="failure"))
+        self.assertIn("No complete clock", clock("2026-12-20T12:05:00Z", refusals="failure"))
+        for other in ("b" * 64, ""):
+            self.assertIn("checked archive is not the packaged one", clock("2026-12-20T12:05:00Z", checked=other))
 
     def test_rehearsal_packages_through_the_same_adoption(self):
         steps = self.rehearsal["jobs"]["package"]["steps"]
@@ -946,7 +970,7 @@ class ReleaseBinding(unittest.TestCase):
         # Review R1-F4.
         report = next(st for st in self.rehearsal["jobs"]["timing"]["steps"] if st.get("name", "").startswith("Report"))["run"]
         self.assertIn("No complete clock", report)
-        self.assertIn('t(j["started_at"]) >= start for j in freeze + smoke + package', report)
+        self.assertIn('t(j["started_at"]) >= start for j in freeze + smoke + package + receipts', report)
         self.assertIn("len(smoke) == 6", report)
 
     def test_rehearsal_never_publishes_or_holds_secrets(self):
