@@ -111,6 +111,8 @@ func TestReadNamedRunToolsAreNotExec(t *testing.T) {
 		{name: "mutating method", tool: "get_run_status", args: `{"method":"DELETE"}`, want: session.ActionClassExec},
 		{name: "outbound payload", tool: "get_run_status", args: `{"payload":"x"}`, want: session.ActionClassExec},
 		{name: "outbound payload with read pin", tool: "get_run_status", args: `{"payload":"x"}`, pin: "read", want: session.ActionClassExec},
+		{name: "absent arguments", tool: "get_run_status", want: session.ActionClassRead},
+		{name: "unreadable arguments", tool: "get_run_status", args: `{"id":`, want: session.ActionClassExec},
 		{name: "write word", tool: "get_run_update", args: emptyArgs, want: session.ActionClassExec},
 		{name: "write word with read pin", tool: "get_run_update", args: emptyArgs, pin: "read", want: session.ActionClassExec},
 		{name: "write arguments", tool: "get_run_status", args: `{"path":"notes.txt","content":"x"}`, want: session.ActionClassExec},
