@@ -1874,6 +1874,8 @@ jobs:
             echo "Not moving :latest: ${TAG} is not the newest stable release"
             exit 0
           fi
+          # "latest" or "tags/..." here would ask GitHub about another release.
+          [[ "$RELEASE_ID" =~ ^[0-9]+$ ]] || { echo "::error::no verified release ID for ${TAG}: '${RELEASE_ID}'"; exit 1; }
           public="$(gh api "repos/${GITHUB_REPOSITORY}/releases/${RELEASE_ID}" --jq '"\(.tag_name) \(.draft) \(.prerelease)"')" || public=unknown
           test "$public" = "${TAG} false false" || { echo "::error::the release verified for ${TAG} (${RELEASE_ID}) is not public now (${public}); leaving :latest alone"; exit 1; }
           [[ "$IMAGE_NAMESPACE" =~ ^ghcr\.io/[a-z0-9-]+$ ]] || { echo "::error::IMAGE_NAMESPACE is not a registry namespace: '${IMAGE_NAMESPACE}'"; exit 1; }
