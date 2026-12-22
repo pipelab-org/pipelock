@@ -236,6 +236,9 @@ func visitRunnable(cmd *cobra.Command, visit func(*cobra.Command)) {
 // groups. Successful receipt verification must report a valid v3 verdict.
 func RunObservedAccessOracle(t *testing.T, suite AccessOracle) {
 	t.Helper()
+	if suite.Half != nil && *suite.Half != 0 && *suite.Half != 1 {
+		t.Fatalf("access oracle half = %d, want 0 or 1", *suite.Half)
+	}
 	fixtures := oracleFixtures(t)
 	fixture := fixtures[0]
 	calibrateEvidenceWatch(t, fixture)
@@ -255,13 +258,16 @@ func RunObservedAccessOracle(t *testing.T, suite AccessOracle) {
 	visitRunnable(suite.Root, func(cmd *cobra.Command) {
 		name := strings.TrimPrefix(cmd.CommandPath(), suite.Root.Name()+" ")
 		seen[name] = true
+		// Number commands before exclusions, which depend on the host and can
+		// change between the two halves.
+		selected := suite.Half == nil || index%2 == *suite.Half
+		index++
 		if skip, ok := suite.Exclusions[name]; ok {
 			excluded++
 			requireExclusionTest(t, name, skip)
 			return
 		}
-		index++
-		if suite.Half != nil && index%2 != *suite.Half {
+		if !selected {
 			return
 		}
 		tested++
