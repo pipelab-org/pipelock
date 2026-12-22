@@ -159,7 +159,7 @@ if untracked_producers:
 	print(
 		f"check-go-matrix: {ci_path} defines producer job(s) this guard does not "
 		f"track: {', '.join(untracked_producers)}; add them to EXPECTED_CI_JOBS "
-		"above so their Go minor is actually checked against release.yaml",
+		"above so their Go minor is actually checked against release-tests.yaml",
 		file=sys.stderr,
 	)
 	sys.exit(2)
@@ -190,12 +190,12 @@ if not release_minors:
 	sys.exit(2)
 
 print(f"ci.yaml producer-job Go minors: {' '.join(sorted(ci_minors))}")
-print(f"release.yaml release-tests Go minors: {' '.join(sorted(release_minors))}")
+print(f"release-tests.yaml release-tests Go minors: {' '.join(sorted(release_minors))}")
 
 missing = sorted(ci_minors - release_minors)
 if missing:
 	print(
-		"check-go-matrix: release.yaml is missing Go minor(s) that ci.yaml's "
+		"check-go-matrix: release-tests.yaml is missing Go minor(s) that ci.yaml's "
 		f"producer jobs install: {' '.join(missing)}",
 		file=sys.stderr,
 	)
@@ -206,5 +206,5 @@ if missing:
 	)
 	sys.exit(1)
 
-print("check-go-matrix: release.yaml covers every Go minor ci.yaml's producer jobs install.")
+print("check-go-matrix: release-tests.yaml covers every Go minor ci.yaml's producer jobs install.")
 PYEOF

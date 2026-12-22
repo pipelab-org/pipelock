@@ -64,13 +64,32 @@ def job_name(suite: str, go: str, shard: str) -> str:
 
 
 def listing(api: Api, path: str, key: str) -> list[dict]:
-    """Every entry of a paged listing, or a refusal if it is incomplete."""
+    """Every entry of a paged listing, or a refusal if it is incomplete or shifted."""
     entries: list[dict] = []
+    seen: set[int] = set()
+    expected: int | None = None
     for page in range(1, 21):
         value = api(f"{path}{'&' if '?' in path else '?'}per_page={PAGE}&page={page}")
+        if not isinstance(value, dict):
+            raise Refusal(f"the {key} listing is malformed")
+        total = value["total_count"]
         got = value[key]
-        entries += got
-        if len(entries) >= value["total_count"]:
+        if type(total) is not int or total < 0 or not isinstance(got, list):
+            raise Refusal(f"the {key} listing is malformed")
+        if expected is None:
+            expected = total
+        elif total != expected:
+            raise Refusal(f"the {key} listing changed while paging")
+        for entry in got:
+            if not isinstance(entry, dict) or type(entry.get("id")) is not int or entry["id"] <= 0:
+                raise Refusal(f"the {key} listing has a malformed entry")
+            if entry["id"] in seen:
+                raise Refusal(f"the {key} listing shifted while paging")
+            seen.add(entry["id"])
+            entries.append(entry)
+        if len(seen) > expected:
+            raise Refusal(f"the {key} listing exceeded total_count")
+        if len(seen) == expected:
             return entries
         if not got:
             break
@@ -92,11 +111,18 @@ def proof(repo: str, sha: str, api: Api) -> int:
         if (run["status"], run["conclusion"], run["run_attempt"]) != ("completed", "success", 1):
             raise Refusal(f"run {run['id']} on this commit is {run['status']}/{run['conclusion']}, attempt {run['run_attempt']}")
     want = {job_name(suite, go, shard) for suite in SUITES for go in GO_VERSIONS for shard in SHARDS}
+    complete: int | None = None
     for run in runs:
         jobs = listing(api, f"repos/{repo}/actions/runs/{run['id']}/attempts/1/jobs", "jobs")
-        passed = {job["name"] for job in jobs if job["conclusion"] == "success" and job["head_sha"] == sha}
-        if want <= passed:
-            return run["id"]
+        passed: set[str] = set()
+        for job in jobs:
+            if (job["status"], job["conclusion"], job["head_sha"], job["run_attempt"]) != ("completed", "success", sha, 1):
+                raise Refusal(f"job {job.get('name')!r} in run {run['id']} is {job.get('status')}/{job.get('conclusion')}, attempt {job.get('run_attempt')}")
+            passed.add(job["name"])
+        if complete is None and want <= passed:
+            complete = run["id"]
+    if complete is not None:
+        return complete
     raise Refusal("no earlier run on this commit tested every shard")
 
 

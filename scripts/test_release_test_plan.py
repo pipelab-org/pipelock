@@ -10,29 +10,41 @@ import contextlib
 import copy
 import io
 import json
+import os
 import re
+import subprocess
+import tempfile
 import unittest
 from pathlib import Path
 from unittest import mock
 
 if __package__:
     from . import release_test_plan as rp
+    from .yaml_contracts import WorkflowLoader
 else:
     import release_test_plan as rp
+    from yaml_contracts import WorkflowLoader
 
 ROOT = Path(__file__).resolve().parents[1]
 REPO, SHA, TAG = "pipelab-org/pipelock", "c" * 40, "refs/tags/v3.9.1"
 RUN = {"id": 7, "path": rp.WORKFLOW, "event": "push", "head_sha": SHA, "status": "completed", "conclusion": "success", "run_attempt": 1,
        "repository": {"full_name": REPO}, "head_repository": {"full_name": REPO}}
-JOBS = [{"name": rp.job_name(s, g, n), "conclusion": "success", "head_sha": SHA} for s in rp.SUITES for g in rp.GO_VERSIONS for n in rp.SHARDS]
+JOBS = [
+    {"id": index + 1, "name": rp.job_name(s, g, n), "status": "completed", "conclusion": "success", "head_sha": SHA, "run_attempt": 1}
+    for index, (s, g, n) in enumerate((s, g, n) for s in rp.SUITES for g in rp.GO_VERSIONS for n in rp.SHARDS)
+]
 
 
-def api(runs=(RUN,), jobs=JOBS, short_listing=False):
+def api(runs=(RUN,), jobs=JOBS, short_listing=False, jobs_by_run=None):
     def get(path):
-        found = re.fullmatch(r"repos/pipelab-org/pipelock/actions/runs(\?head_sha=c{40}&|/7/attempts/1/jobs\?|/8/attempts/1/jobs\?)per_page=50&page=(\d+)", path)
+        found = re.fullmatch(r"repos/pipelab-org/pipelock/actions/runs(\?head_sha=c{40}&|/(\d+)/attempts/1/jobs\?)per_page=50&page=(\d+)", path)
         assert found, path
-        key, entries = ("workflow_runs", list(runs)) if "head_sha" in found[1] else ("jobs", jobs)
-        page = int(found[2])
+        if "head_sha" in found[1]:
+            key, entries = "workflow_runs", list(runs)
+        else:
+            run_id = int(found[2])
+            key, entries = "jobs", list(jobs_by_run[run_id] if jobs_by_run and run_id in jobs_by_run else jobs)
+        page = int(found[3])
         return {"total_count": len(entries) + short_listing, key: copy.deepcopy(entries[(page - 1) * 50:page * 50])}
     return get
 
@@ -74,11 +86,60 @@ class Plan(unittest.TestCase):
 
     def test_every_job_must_have_passed_on_this_commit(self):
         for i in (0, len(JOBS) // 2, len(JOBS) - 1):
-            for change in ({"conclusion": "failure"}, {"conclusion": "skipped"}, {"conclusion": None}, {"name": "other"}, {"head_sha": "d" * 40}):
+            for change in ({"conclusion": "failure"}, {"conclusion": "skipped"}, {"conclusion": None}, {"status": "in_progress"},
+                           {"run_attempt": 2}, {"name": "other"}, {"head_sha": "d" * 40}):
                 jobs = copy.deepcopy(JOBS)
                 jobs[i].update(change)
                 self.assertEqual(shards(get=api(jobs=jobs)), rp.SHARDS, (i, change))
             self.assertEqual(shards(get=api(jobs=JOBS[:i] + JOBS[i + 1:])), rp.SHARDS, i)
+        extra_failed = copy.deepcopy(JOBS) + [{"id": 9999, "name": "plan", "status": "completed", "conclusion": "failure", "head_sha": SHA, "run_attempt": 1}]
+        self.assertEqual(shards(get=api(jobs=extra_failed)), rp.SHARDS)
+        second = dict(RUN, id=8, event="workflow_dispatch")
+        self.assertEqual(shards(get=api([RUN, second], jobs_by_run={7: JOBS, 8: extra_failed})), rp.SHARDS)
+
+    def test_pagination_shifts_and_malformed_counts_fail_closed(self):
+        other = lambda i: dict(RUN, id=i, path=".github/workflows/ci.yaml", event="schedule")  # noqa: E731
+        good = dict(RUN, id=101)
+
+        def insert_shift(path):
+            if "head_sha" in path:
+                if "&page=1" in path:
+                    return {"total_count": 51, "workflow_runs": [other(i) for i in range(150, 101, -1)] + [good]}
+                return {"total_count": 52, "workflow_runs": [good, other(100)]}
+            return api([good])(path)
+
+        def delete_shift(path):
+            if "head_sha" in path:
+                if "&page=1" in path:
+                    return {"total_count": 51, "workflow_runs": [other(i) for i in range(150, 101, -1)] + [good]}
+                return {"total_count": 50, "workflow_runs": []}
+            return api([good])(path)
+
+        def same_total_shift(path):
+            if "head_sha" in path:
+                if "&page=1" in path:
+                    return {"total_count": 51, "workflow_runs": [other(i) for i in range(150, 101, -1)] + [good]}
+                return {"total_count": 51, "workflow_runs": [good, other(100)]}
+            return api([good])(path)
+
+        def total_grew(path):
+            if "head_sha" in path:
+                if "&page=1" in path:
+                    return {"total_count": 51, "workflow_runs": [other(i) for i in range(150, 101, -1)] + [good]}
+                return {"total_count": 52, "workflow_runs": [other(100)]}
+            return api([good])(path)
+
+        for shifted in (insert_shift, delete_shift, same_total_shift, total_grew):
+            self.assertEqual(shards(get=shifted), rp.SHARDS, shifted.__name__)
+
+        for bad_total in (False, True, -1, "1", None):
+            self.assertEqual(
+                shards(get=lambda p, t=bad_total: {"total_count": t, "workflow_runs": [RUN]} if "head_sha" in p else api([RUN])(p)),
+                rp.SHARDS,
+                bad_total,
+            )
+        for bad_id in (True, 0, -1, "7", None):
+            self.assertEqual(shards(get=api([dict(RUN, id=bad_id)])), rp.SHARDS, bad_id)
 
     def test_lookup_trouble_tests_every_shard(self):
         self.assertEqual(shards(get=api(short_listing=True)), rp.SHARDS)
@@ -100,7 +161,7 @@ class Plan(unittest.TestCase):
 class Wiring(unittest.TestCase):
     def setUp(self):
         import yaml
-        load = lambda name: yaml.safe_load((ROOT / ".github/workflows" / name).read_text())  # noqa: E731
+        load = lambda name: yaml.load((ROOT / ".github/workflows" / name).read_text(encoding="utf-8"), Loader=WorkflowLoader)  # noqa: E731
         self.tests, self.release = load("release-tests.yaml"), load("release.yaml")["jobs"]
         self.job = self.tests["jobs"]["release-tests"]
 
@@ -109,6 +170,10 @@ class Wiring(unittest.TestCase):
         self.assertEqual(tuple(s["name"] for s in matrix["suite"]), rp.SUITES)
         self.assertEqual([s["tags"] for s in matrix["suite"]], ["", "enterprise"])
         self.assertEqual(tuple(g["version"] for g in matrix["go"]), rp.GO_VERSIONS)
+        self.assertEqual([g["expected"] for g in matrix["go"]], [f"go{v}" for v in rp.GO_VERSIONS])
+        verify_go = next(step for step in self.job["steps"] if step.get("name") == "Verify Go version")["run"]
+        self.assertIn("go env GOVERSION", verify_go)
+        self.assertIn('test "$got" = "${{ matrix.go.expected }}"', verify_go)
         self.assertEqual(matrix["shard"], "${{ fromJSON(needs.plan.outputs.shards) }}")
         self.assertFalse({"include", "exclude"} & set(matrix))
         self.assertEqual(self.job["name"], "release-tests (${{ matrix.suite.name }}, go${{ matrix.go.version }}, ${{ matrix.shard }})")
@@ -116,6 +181,7 @@ class Wiring(unittest.TestCase):
 
     def test_no_job_can_be_skipped_or_forgiven(self):
         self.assertEqual(self.job["needs"], ["plan"])
+        self.assertNotIn("concurrency", self.tests)
         for job in self.tests["jobs"].values():
             self.assertNotIn("if", job)
             self.assertNotIn("continue-on-error", job)
@@ -123,7 +189,7 @@ class Wiring(unittest.TestCase):
                 self.assertFalse({"if", "continue-on-error"} & set(step), step)
 
     def test_it_runs_on_release_preparation_commits_and_holds_no_secrets(self):
-        on = self.tests.get("on", self.tests.get(True))
+        on = self.tests["on"]
         self.assertEqual(on["push"], {"branches": ["main"], "paths": ["charts/pipelock/Chart.yaml"]})
         self.assertEqual(set(on), {"push", "workflow_dispatch", "pull_request", "workflow_call"})
         self.assertEqual(self.tests["permissions"], {"contents": "read"})
@@ -138,6 +204,32 @@ class Wiring(unittest.TestCase):
         build = self.release["release-build"]
         self.assertLessEqual({"release-tests", "release-verifier-install"}, set(build["needs"]))
         self.assertNotIn("if", build)
+        preflight = (ROOT / "scripts/check-release-ready.sh").read_text(encoding="utf-8")
+        self.assertIn("scripts.test_release_test_plan", preflight)
+
+    @unittest.skipIf(os.name == "nt", "workflow plan step requires bash")
+    def test_plan_step_surfaces_reason_and_crash_stderr_without_partial_output(self):
+        script = next(step for step in self.tests["jobs"]["plan"]["steps"] if step.get("id") == "plan")["run"]
+        with tempfile.TemporaryDirectory() as directory:
+            temp = Path(directory)
+            output = temp / "output"
+            summary = temp / "summary"
+            env = {**os.environ, "RUNNER_TEMP": str(temp), "GITHUB_OUTPUT": str(output), "GITHUB_STEP_SUMMARY": str(summary),
+                   "GITHUB_EVENT_NAME": "push", "GITHUB_REF": "refs/heads/main", "GITHUB_SHA": SHA, "GITHUB_REPOSITORY": REPO}
+            ok = subprocess.run(["bash", "-c", script], cwd=ROOT, env=env, capture_output=True, text=True, timeout=15)
+            self.assertEqual(ok.returncode, 0, ok.stderr)
+            self.assertEqual(json.loads(output.read_text(encoding="utf-8").strip().removeprefix("shards=")), list(rp.SHARDS))
+            self.assertIn("testing every shard", summary.read_text(encoding="utf-8"))
+            self.assertIn("testing every shard", ok.stderr)
+
+            output.write_text("", encoding="utf-8")
+            summary.write_text("", encoding="utf-8")
+            bad = subprocess.run(["bash", "-c", script.replace("scripts/release_test_plan.py", "scripts/no_such_plan.py")],
+                                 cwd=ROOT, env=env, capture_output=True, text=True, timeout=15)
+            self.assertNotEqual(bad.returncode, 0)
+            self.assertEqual(output.read_text(encoding="utf-8"), "")
+            self.assertIn("no_such_plan.py", bad.stderr)
+            self.assertIn("no_such_plan.py", summary.read_text(encoding="utf-8"))
 
 
 if __name__ == "__main__":

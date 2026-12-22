@@ -160,19 +160,30 @@ class WorkflowGoPinTest(unittest.TestCase):
         # build inputs must not depend on that mutable build/module cache.
         checked = 0
         release = WORKFLOW_DIR / "release.yaml"
-        # Local reusable workflows release.yaml calls build and test the same tag.
-        called = re.findall(r"^\s+uses: \./\.github/workflows/(\S+)$", release.read_text(encoding="utf-8"), re.MULTILINE)
-        for job_name, steps in [pair for path in (release, *(WORKFLOW_DIR / name for name in called)) for pair in _jobs(path)]:
-            for step in steps:
-                if not _is_setup_go_step(step):
-                    continue
-                checked += 1
-                with self.subTest(job=job_name):
-                    self.assertIs(
-                        step.get("with", {}).get("cache"),
-                        False,
-                        f"release.yaml job {job_name!r} must explicitly disable the setup-go cache",
-                    )
+        try:
+            doc = yaml.load(release.read_text(encoding="utf-8"), Loader=WorkflowLoader)
+        except (yaml.YAMLError, ValueError) as exc:
+            self.fail(f"could not parse {release.name}: {exc}")
+        called: list[pathlib.Path] = []
+        if isinstance(doc, dict) and isinstance(doc.get("jobs"), dict):
+            for job in doc["jobs"].values():
+                uses = job.get("uses") if isinstance(job, dict) else None
+                if isinstance(uses, str) and uses.startswith("./.github/workflows/"):
+                    target = WORKFLOW_DIR / uses.removeprefix("./.github/workflows/")
+                    self.assertTrue(target.is_file(), f"release.yaml calls missing workflow {uses!r}")
+                    called.append(target)
+        for path in (release, *called):
+            for job_name, steps in _jobs(path):
+                for step in steps:
+                    if not _is_setup_go_step(step):
+                        continue
+                    checked += 1
+                    with self.subTest(workflow=path.name, job=job_name):
+                        self.assertIs(
+                            step.get("with", {}).get("cache"),
+                            False,
+                            f"{path.name} job {job_name!r} must explicitly disable the setup-go cache",
+                        )
         self.assertGreater(checked, 0, "no release setup-go steps were checked")
 
     def test_setup_go_step_detection_ignores_owner_case(self) -> None:
@@ -204,6 +215,26 @@ class WorkflowGoPinTest(unittest.TestCase):
                         policy.run(result)
                     self.assertEqual(result.errors, [])
                     self.assertEqual(len(result.failures), 0 if value == "false" else 1)
+
+    def test_release_cache_policy_covers_called_reusable_workflows(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            workflow_dir = pathlib.Path(directory)
+            (workflow_dir / "release.yaml").write_text(
+                "jobs:\n  call-tests:\n    uses: './.github/workflows/called.yaml' # inline comment\n",
+                encoding="utf-8",
+            )
+            (workflow_dir / "called.yaml").write_text(
+                "jobs:\n  test:\n    steps:\n"
+                "      - uses: actions/setup-go@pinned\n"
+                "        with:\n          cache: true\n",
+                encoding="utf-8",
+            )
+            result = unittest.TestResult()
+            policy = type(self)("test_release_setup_go_never_restores_the_shared_cache")
+            with mock.patch(f"{__name__}.WORKFLOW_DIR", workflow_dir):
+                policy.run(result)
+            self.assertEqual(result.errors, [])
+            self.assertEqual(len(result.failures), 1)
 
     def test_script_pins_match_the_workflow_each_script_names(self) -> None:
         workflow_names = {p.name for p in WORKFLOW_DIR.glob("*.y*ml")}

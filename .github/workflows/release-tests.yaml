@@ -47,9 +47,14 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
+          status=0
           python3 scripts/release_test_plan.py --event "$GITHUB_EVENT_NAME" --ref "$GITHUB_REF" \
-            --sha "$GITHUB_SHA" --repo "$GITHUB_REPOSITORY" 2> "$RUNNER_TEMP/reason" | tee -a "$GITHUB_OUTPUT"
-          tee -a "$GITHUB_STEP_SUMMARY" < "$RUNNER_TEMP/reason"
+            --sha "$GITHUB_SHA" --repo "$GITHUB_REPOSITORY" > "$RUNNER_TEMP/out" 2> "$RUNNER_TEMP/reason" || status=$?
+          tee -a "$GITHUB_STEP_SUMMARY" < "$RUNNER_TEMP/reason" >&2
+          if [ "$status" -ne 0 ]; then
+            exit "$status"
+          fi
+          tee -a "$GITHUB_OUTPUT" < "$RUNNER_TEMP/out"
 
   release-tests:
     needs: [plan]
