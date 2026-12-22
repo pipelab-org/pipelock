@@ -853,6 +853,14 @@ func TestCompareReleaseVersions(t *testing.T) {
 		{"0.0.0-dev.unknown", "v3.9.0", 0, false},
 		{"", "v3.9.0", 0, false},
 		{"v3.9", "v3.9.0", 0, false},
+		{"3.9.1-preview.1", "v3.9.1-", 0, false},
+		{"3.9.1-", "v3.9.1", 0, false},
+		{"3.9.1-a.1", "v3.9.1-a..b", 0, false},
+		{"3.9.1-alpha.1", "v3.9.1-bad space", 0, false},
+		{"3.9.1-preview.1", "v3.9.1+", 0, false},
+		{"03.9.1", "3.9.1", 0, false},
+		{"3.9.1-rc.01", "3.9.1-rc.1", 0, false},
+		{"3.9.1-rc.99999999999999999999", "3.9.1-rc.100000000000000000000", -1, true},
 	} {
 		order, ok := CompareReleaseVersions(tc.a, tc.b)
 		if order != tc.order || ok != tc.ok {

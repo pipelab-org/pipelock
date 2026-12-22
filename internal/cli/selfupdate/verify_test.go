@@ -524,6 +524,9 @@ func TestIsNewer(t *testing.T) {
 		{"v3.9.0-5-gabc1234-dirty", "v3.9.0", false},
 		{"v3.9.0-dirty", "v3.9.0", false},
 		{"v3.9.0-5-gabc1234", "v3.9.1", true},
+		{"3.9.1-preview.1-5-gabc1234", "v3.9.1", false},
+		{"3.9.1-preview.1", "v3.9.1-", false},
+		{"3.9.1-alpha.1", "v3.9.1-bad space", false},
 		{"unknown", "v2.8.0", true},  // unparseable current -> newer
 		{"v2.7.0", "garbage", false}, // unparseable latest -> not newer
 	}
