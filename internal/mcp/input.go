@@ -504,18 +504,11 @@ func ForwardScannedInput(
 		// arrays. Forwarding would produce a response blackhole and
 		// bypass per-call checks (DoW, chain) due to the aggregated
 		// verdict having no Method field. The message format is not
-		// evidence about the session, so only a finding in its content
-		// adds score.
+		// evidence about the session, so the refusal adds no score.
 		trimmedLine := bytes.TrimSpace(line)
 		if len(trimmedLine) > 0 && trimmedLine[0] == '[' {
 			denialAudit = mcpInputGateBlockAudit(scanner.AuditMCPProtocol, mcpBatchReason, audit.BlockClassProtective)
 			_, _ = fmt.Fprintf(logW, "pipelock: input line %d: blocked batch request (not supported by MCP)\n", lineNum)
-			if rec != nil && adaptiveCfg != nil && adaptiveCfg.Enabled && sc != nil && !opts.stdioInputScanDisabled {
-				if found, scored := refusedBatchFinding(opts, transportMCPStdio, line, sc, action, onParseError, redactionCfg.Matcher != nil); scored {
-					_, _ = fmt.Fprintf(logW, "pipelock: input line %d: refused batch contained %s\n", lineNum, joinInputVerdictReasons(found))
-					recordAdaptiveSignal(session.SignalBlock)
-				}
-			}
 			sendInputDenial(opts, denialAudit, BlockedRequest{
 				ID:           frame.ID,
 				ErrorCode:    -32600,
