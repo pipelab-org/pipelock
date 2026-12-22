@@ -37,14 +37,14 @@ JOBS = [
 
 def api(runs=(RUN,), jobs=JOBS, short_listing=False, jobs_by_run=None):
     def get(path):
-        found = re.fullmatch(r"repos/pipelab-org/pipelock/actions/runs(\?head_sha=c{40}&|/(\d+)/attempts/1/jobs\?)per_page=50&page=(\d+)", path)
+        found = re.fullmatch(r"repos/pipelab-org/pipelock/actions/runs(\?head_sha=c{40}&|/(\d+)/attempts/1/jobs\?|/(\d+)/jobs\?filter=all&)per_page=50&page=(\d+)", path)
         assert found, path
         if "head_sha" in found[1]:
             key, entries = "workflow_runs", list(runs)
         else:
-            run_id = int(found[2])
+            run_id = int(found[2] or found[3])
             key, entries = "jobs", list(jobs_by_run[run_id] if jobs_by_run and run_id in jobs_by_run else jobs)
-        page = int(found[3])
+        page = int(found[4])
         return {"total_count": len(entries) + short_listing, key: copy.deepcopy(entries[(page - 1) * 50:page * 50])}
     return get
 
@@ -83,6 +83,21 @@ class Plan(unittest.TestCase):
             bad = dict(RUN, id=8, event="workflow_dispatch", **other)
             for order in ([RUN, bad], [bad, RUN]):
                 self.assertEqual(shards(get=api(order)), rp.SHARDS, other)
+
+    def test_a_release_run_of_the_commit_that_failed_a_test_is_not_hidden(self):
+        release = dict(RUN, id=9, path=rp.RELEASE_WORKFLOW, status="in_progress", conclusion=None)
+        name = "release-tests / " + rp.job_name("default", "1.27.5", "proxy-3")
+
+        def job(conclusion, job_name=name, attempt=1):
+            return {"id": 1, "name": job_name, "conclusion": conclusion, "run_attempt": attempt}
+        for conclusion in ("failure", "cancelled", "timed_out", "startup_failure", "action_required"):
+            for runs in ([release, RUN], [RUN, release]):
+                self.assertEqual(shards(get=api(runs, jobs_by_run={9: [job(conclusion)]})), rp.SHARDS, conclusion)
+        # An earlier attempt counts although a later one passed.
+        self.assertEqual(shards(get=api([RUN, release], jobs_by_run={9: [job("failure"), dict(job("success", attempt=2), id=2)]})), rp.SHARDS)
+        # Other jobs, and tests that passed or have not run, change nothing.
+        for fine in ([], [job("success")], [job(None)], [job("skipped", "release-tests / release-tests")], [job("failure", "release-build")]):
+            self.assertEqual(shards(get=api([RUN, release], jobs_by_run={9: fine})), rp.SHORT, fine)
 
     def test_every_job_must_have_passed_on_this_commit(self):
         for i in (0, len(JOBS) // 2, len(JOBS) - 1):

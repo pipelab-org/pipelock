@@ -15,7 +15,9 @@ The earlier run counts only if all of this holds:
   on exactly the tag's commit;
 * its first attempt succeeded, and no other run or attempt on that commit
   ended any other way, so a rerun never hides a failure;
-* every suite, Go version and shard has its own successful job in it.
+* every suite, Go version and shard has its own successful job in it;
+* no release run of this commit, this one's earlier attempts included, had one
+  of these test jobs end any other way.
 
 Anything else, including any API or parse error, runs every shard. The reason
 goes to stderr. A pull request that edits this workflow runs the short set,
@@ -38,6 +40,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from ci_test_packages import SHARDS  # noqa: E402
 
 WORKFLOW = ".github/workflows/release-tests.yaml"
+RELEASE_WORKFLOW = ".github/workflows/release.yaml"  # calls WORKFLOW for every tag
 # The job names of the matrix in WORKFLOW. scripts/test_release_test_plan.py
 # keeps these equal to it.
 SUITES = ("default", "enterprise")
@@ -100,8 +103,9 @@ def proof(repo: str, sha: str, api: Api) -> int:
     """The run that already tested this commit completely, or a refusal."""
     if not re.fullmatch(r"[0-9a-f]{40}", sha):
         raise Refusal("the commit is malformed")
+    on_commit = listing(api, f"repos/{repo}/actions/runs?head_sha={sha}", "workflow_runs")
     runs = [
-        run for run in listing(api, f"repos/{repo}/actions/runs?head_sha={sha}", "workflow_runs")
+        run for run in on_commit
         if run["path"] == WORKFLOW and run["event"] in PROOF_EVENTS and run["head_sha"] == sha
         and run["repository"]["full_name"] == repo and run["head_repository"]["full_name"] == repo
     ]
@@ -121,9 +125,16 @@ def proof(repo: str, sha: str, api: Api) -> int:
             passed.add(job["name"])
         if complete is None and want <= passed:
             complete = run["id"]
-    if complete is not None:
-        return complete
-    raise Refusal("no earlier run on this commit tested every shard")
+    if complete is None:
+        raise Refusal("no earlier run on this commit tested every shard")
+    for run in on_commit:
+        if run["path"] != RELEASE_WORKFLOW:
+            continue
+        for job in listing(api, f"repos/{repo}/actions/runs/{run['id']}/jobs?filter=all", "jobs"):
+            # In a called workflow the name is "release-tests / release-tests (...)". Unfinished and never-started jobs say nothing yet.
+            if "release-tests (" in job["name"] and job["conclusion"] not in ("success", "skipped", None):
+                raise Refusal(f"job {job['name']!r} in release run {run['id']} is {job['conclusion']}, attempt {job['run_attempt']}")
+    return complete
 
 
 def plan(event: str, ref: str, sha: str, repo: str, api: Api = gh_api) -> tuple[tuple[str, ...], str]:
