@@ -482,10 +482,10 @@ func (e *Emitter) emit(d Decision, durable bool) error {
 		return nil
 	}
 	// An append that makes a checkpoint or rotation due keeps the chain lock,
-	// so that work never covers a later decision. Others wait unlocked. Either
-	// way the ticket alone settles this decision: it cannot confirm unless
-	// every earlier entry did, and a later write that failed meanwhile must
-	// not turn a confirmed receipt into a refusal.
+	// so that work never covers a later decision of this emitter, and its
+	// failure refuses this one. Others wait unlocked. They fail only by their
+	// own confirmation, which needs every earlier entry confirmed, so a later
+	// failure cannot turn a confirmed receipt into a refusal.
 	due := ticket.MaintenanceDue()
 	if !due {
 		e.mu.Unlock()

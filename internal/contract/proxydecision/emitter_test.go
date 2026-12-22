@@ -1289,6 +1289,47 @@ func TestConfirmedDecisionSurvivesLaterFailure(t *testing.T) {
 	}
 }
 
+// checkpointObserver samples the chain lock while a checkpoint is written.
+type checkpointObserver struct {
+	em   *Emitter
+	seen atomic.Int32
+	open atomic.Bool
+}
+
+func (o *checkpointObserver) ObserveRecorderEntry(entry recorder.Entry) {
+	if entry.Type != "checkpoint" {
+		return
+	}
+	o.seen.Add(1)
+	if o.em.mu.TryLock() {
+		o.em.mu.Unlock()
+		o.open.Store(true)
+	}
+}
+
+// A decision that makes a checkpoint due keeps the chain closed until the
+// checkpoint is written, so no later decision can come between them.
+func TestDueCheckpointKeepsChainClosed(t *testing.T) {
+	_, key, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec, err := recorder.New(recorder.Config{Enabled: true, Dir: t.TempDir(), CheckpointInterval: 1}, nil, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = rec.Close() })
+	em, _, _ := newTestEmitter(t, rec, nil)
+	observer := checkpointObserver{em: em}
+	rec.SetObserver(&observer)
+	if err := em.EmitDurable(validDecision()); err != nil {
+		t.Fatal(err)
+	}
+	if observer.seen.Load() != 1 || observer.open.Load() {
+		t.Fatalf("checkpoints = %d, chain open = %v", observer.seen.Load(), observer.open.Load())
+	}
+}
+
 // Checkpoints and rotations belong to the append that made them due. A later
 // decision's storage failure must not reach an earlier confirmed one through
 // them, and an append's own failed maintenance must still refuse it.
@@ -1354,18 +1395,8 @@ func TestMaintenanceFailureStaysWithItsDecision(t *testing.T) {
 				t.Fatal("a health check waits for storage")
 			}
 			go func() { results[1] <- em.EmitDurable(validDecision()) }()
-			// The second decision has to wait while the first one's own
-			// maintenance is due. Give it the time to append if it does not.
-			if tc.cfg.CheckpointInterval == 1 || tc.cfg.MaxEntriesPerFile == 1 {
-				for range 50 {
-					if em.mu.TryLock() {
-						seq := em.chainSeq
-						em.mu.Unlock()
-						t.Fatalf("chain open at %d while the first decision's maintenance is due", seq)
-					}
-					<-time.After(time.Millisecond)
-				}
-			} else {
+			// Unless the first one has maintenance due, let the second append.
+			if tc.cfg.CheckpointInterval != 1 && tc.cfg.MaxEntriesPerFile != 1 {
 				testwait.For(t, 5*time.Second, func() bool {
 					lines := 0
 					files, _ := filepath.Glob(filepath.Join(tc.cfg.Dir, "evidence-*.jsonl"))
