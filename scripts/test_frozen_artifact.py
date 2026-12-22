@@ -926,12 +926,11 @@ class ReleaseBinding(unittest.TestCase):
         bind_at = run.index('scripts/release-bind-draft.sh "$GITHUB_REF_NAME" "$FROZEN"')
         self.assertLess(bind_at, run.index('gh api -X PATCH "$release_api" -F draft=false'))
         self.assertEqual(step["env"]["FROZEN"], "${{ runner.temp }}/frozen")
-        # Review R2-F2: the draft is also bound before the Homebrew update.
+        # Review R2-F2: Homebrew moves only after that step bound and published the draft.
         names = [st.get("name") or st.get("uses", "") for st in publish["steps"]]
-        early = names.index("Bind the draft release to the frozen bytes before the Homebrew update")
-        self.assertLess(early, names.index("Publish Homebrew formula"))
-        self.assertIn("download-artifact", names[early - 1])
-        self.assertEqual(publish["steps"][early]["run"], 'scripts/release-bind-draft.sh "$GITHUB_REF_NAME" "$FROZEN"')
+        at = publish["steps"].index(step)
+        self.assertTrue(any("download-artifact" in n for n in names[:at]))
+        self.assertLess(at, names.index("Publish Homebrew formula"))
 
     def test_promotion_binds_the_live_draft_before_its_first_external_write(self):
         # CodeRabbit on #2478: release-promote writes images and the chart before release-publish.

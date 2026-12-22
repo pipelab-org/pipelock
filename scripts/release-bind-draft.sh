@@ -20,8 +20,8 @@
 # GitHub-computed digest, so the bytes checked here are the assets the step
 # compares again after publication. Other draft assets are not downloaded.
 #
-# release.yaml runs it before promoting images, before updating Homebrew and in
-# the step that leaves draft, because draft assets stay mutable until then.
+# release.yaml runs it before promoting images and in the step that leaves
+# draft, because draft assets stay mutable until then.
 
 set -euo pipefail
 
