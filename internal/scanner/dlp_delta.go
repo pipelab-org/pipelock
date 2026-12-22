@@ -768,6 +768,10 @@ func (g *dlpDeltaGroup) proveCleanWithEdits(
 	if g == nil || g.pf == nil || len(g.patterns) == 0 {
 		return nil, true
 	}
+	if len(parentBits)*64 < len(g.prefixes) {
+		// The parent kept no prefix record for this view, so it proves nothing.
+		return nil, false
+	}
 	childBits := parentBits
 	childCloned := false
 	setChildBit := func(w int, bit uint64) {
@@ -1776,6 +1780,10 @@ func (s *Scanner) tryDLPDeltaClean(ctx context.Context, text string, opts textDL
 		if !okCore {
 			return TextDLPResult{}, false
 		}
+		if hadDot && dotless == cleaned {
+			// Both views are the same text here, so they hold the same prefixes.
+			nextCoreDotBits = nextCoreCleanBits
+		}
 		if hadDot && dotless != cleaned {
 			nextCoreDotBits, okCore = plan.core.proveClean(dotless, parent.dotless, dotDrop, keptDot, parent.coreDotBits, textDLPAllPatterns, false, false)
 			if !okCore {
@@ -1810,6 +1818,9 @@ func (s *Scanner) tryDLPDeltaClean(ctx context.Context, text string, opts textDL
 			if !proveCardSliceClean(cardTarget, cDrop, cKept) {
 				return TextDLPResult{}, false
 			}
+		}
+		if opts.patterns != textDLPCardPatterns && hadDot && dotless == cleaned {
+			nextDLPDotBits = nextDLPCleanBits
 		}
 		if opts.patterns != textDLPCardPatterns && hadDot && dotless != cleaned {
 			nextDLPDotBits, okDLP = plan.configured.proveClean(dotless, parent.dotless, dotDrop, keptDot, parent.dlpDotBits, textDLPNonCardPatterns, false, true)
