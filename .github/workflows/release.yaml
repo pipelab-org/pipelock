@@ -1546,6 +1546,7 @@ jobs:
       contents: write
     outputs:
       published: ${{ steps.publish.outputs.published }}
+      release_id: ${{ steps.publish.outputs.release_id }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -1736,6 +1737,7 @@ jobs:
           # From here each customer pointer moves on its own: one that fails
           # still fails the run, but does not hold back the others.
           echo "published=true" >> "$GITHUB_OUTPUT"
+          echo "release_id=${release_id}" >> "$GITHUB_OUTPUT"
 
       # Homebrew points at this release's public download URLs, so it moves only
       # once they answer. A failure here leaves brew on the previous release.
@@ -1854,12 +1856,13 @@ jobs:
           password: ${{ secrets.GITHUB_TOKEN }}
 
       # A rerun of this job alone must not point customers at a release that was
-      # withdrawn meanwhile. Drafts are not found by tag, so only a public,
-      # non-prerelease release passes.
+      # withdrawn or replaced meanwhile, so it asks about the exact release the
+      # publishing step verified, by ID.
       - name: Move container latest tags
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ github.ref_name }}
+          RELEASE_ID: ${{ needs.release-publish.outputs.release_id }}
           PIPELOCK_INDEX_DIGEST: ${{ needs.release-build.outputs.pipelock_index }}
           PIPELOCK_INIT_INDEX_DIGEST: ${{ needs.release-build.outputs.pipelock_init_index }}
           LICENSE_SERVICE_INDEX_DIGEST: ${{ needs.release-build.outputs.license_service_index }}
@@ -1871,8 +1874,8 @@ jobs:
             echo "Not moving :latest: ${TAG} is not the newest stable release"
             exit 0
           fi
-          public="$(gh api "repos/${GITHUB_REPOSITORY}/releases/tags/${TAG}" --jq '.draft == false and .prerelease == false')" || public=unknown
-          test "$public" = true || { echo "::error::${TAG} is not a public release (${public}); leaving :latest alone"; exit 1; }
+          public="$(gh api "repos/${GITHUB_REPOSITORY}/releases/${RELEASE_ID}" --jq '"\(.tag_name) \(.draft) \(.prerelease)"')" || public=unknown
+          test "$public" = "${TAG} false false" || { echo "::error::the release verified for ${TAG} (${RELEASE_ID}) is not public now (${public}); leaving :latest alone"; exit 1; }
           [[ "$IMAGE_NAMESPACE" =~ ^ghcr\.io/[a-z0-9-]+$ ]] || { echo "::error::IMAGE_NAMESPACE is not a registry namespace: '${IMAGE_NAMESPACE}'"; exit 1; }
           point_latest() {
             local repository="$1" index_digest="$2"

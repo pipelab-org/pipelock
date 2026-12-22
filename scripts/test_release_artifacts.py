@@ -1326,7 +1326,7 @@ class TestReleaseArtifacts(unittest.TestCase):
         self.assertEqual(newest("v3.9.1", ("v3.9.0", "v4.0.0", "v30.0.0"), "--same-major"), (0, "true"))
         self.assertEqual(newest("v3.9.1", ("v3.10.0", "v4.0.0"), "--same-major"), (0, "false"))
         self.assertNotEqual(newest("v3.9.1", (), "--other")[0], 0)
-        for listing in (None, "", "not json", '{"message": "Bad credentials"}', '{"error": {"message": "unavailable"}}', "[{}]{}", '[{"tag_name": "v3.10.0"}]',
+        for listing in (None, "", "not json", '{"message": "Bad credentials"}', '{"error": {"message": "unavailable"}}', "[{}]{}", '[{"tag_name": "v3.10.0"}]', '[{"draft": false, "prerelease": false}]', '[{"tag_name": "", "draft": false, "prerelease": false}]',
                         '[{"tag_name": "v3.10.0", "draft": null, "prerelease": false}]', '[{"tag_name": "v3.10.0", "draft": false, "prerelease": "no"}]'):
             code, out = newest("v3.9.1", listing)
             self.assertNotEqual(code, 0, listing)
@@ -1340,7 +1340,7 @@ class TestReleaseArtifacts(unittest.TestCase):
         # Only the verified publish step's own output starts it, whatever happened to the other pointers.
         self.assertEqual(job["if"], "${{ !cancelled() && needs.release-publish.outputs.published == 'true' }}")
         publish = load_workflow(WORKFLOW)["jobs"]["release-publish"]
-        self.assertEqual(publish["outputs"], {"published": "${{ steps.publish.outputs.published }}"})
+        self.assertEqual(publish["outputs"], {k: "${{ steps.publish.outputs." + k + " }}" for k in ("published", "release_id")})
         steps = {s["name"]: s for s in publish["steps"] if "name" in s}
         self.assertEqual(steps["Reverify the release manifest signature and publish"]["id"], "publish")
         self.assertEqual([s["name"] for s in publish["steps"] if s.get("id") == "publish"], ["Reverify the release manifest signature and publish"])
@@ -1355,10 +1355,11 @@ class TestReleaseArtifacts(unittest.TestCase):
         self.assertEqual(login_steps[0]["with"]["registry"], "ghcr.io")
         move_step = next(s for s in job["steps"] if s.get("name") == "Move container latest tags")
         self.assertEqual((move_step.get("env") or {}).get("GH_TOKEN"), "${{ github.token }}")
+        self.assertEqual(move_step["env"]["RELEASE_ID"], "${{ needs.release-publish.outputs.release_id }}")
         script = move_step["run"]
         digest = {"pipelock": "sha256:" + "1" * 64, "pipelock-init": "sha256:" + "2" * 64, "pipelock-license-service": "sha256:" + "3" * 64}
 
-        def move(tag="v9.9.9", public="true", tags=("v9.9.8", "v9.9.9"), version_ok=True,
+        def move(tag="v9.9.9", public="v9.9.9 false false", release_id="101", tags=("v9.9.8", "v9.9.9"), version_ok=True,
                  initial_latest=None, image_namespace="ghcr.io/x", pipelock_digest=None):
             with tempfile.TemporaryDirectory() as tmp:
                 work = Path(tmp)
@@ -1369,14 +1370,14 @@ class TestReleaseArtifacts(unittest.TestCase):
                         (work / f"{name}:latest").write_text(init)
                     (work / f"{name}@{d}").write_text(d)
                 stubs = {
-                    "gh": f'case "$*" in {self._stub_releases(work, tags)} "api repos/o/r/releases/tags/{tag} "*) [ {public} = missing ] && exit 1; echo {public};; *) exit 3;; esac',
+                    "gh": f'case "$*" in {self._stub_releases(work, tags)} "api repos/o/r/releases/101 "*) [ "{public}" = missing ] && exit 1; echo "{public}";; *) exit 3;; esac',
                     "crane": 'f() { echo "$WORK/${1#ghcr.io/x/}"; }\ncase "$1" in digest) cat "$(f "$2")";; copy) echo "copy $2 $3" >> "$WORK/copies"; cp "$(f "$2")" "$(f "$3")";; esac',
                 }
                 (work / "bin").mkdir()
                 for name, body in stubs.items():
                     (work / "bin" / name).write_text("#!/bin/bash\n" + body + "\n")
                     (work / "bin" / name).chmod(0o755)
-                env = dict(os.environ, PATH=f"{work / 'bin'}:{os.environ['PATH']}", WORK=str(work), TAG=tag, GITHUB_REPOSITORY="o/r",
+                env = dict(os.environ, PATH=f"{work / 'bin'}:{os.environ['PATH']}", WORK=str(work), TAG=tag, RELEASE_ID=release_id, GITHUB_REPOSITORY="o/r",
                            IMAGE_NAMESPACE=image_namespace,
                            PIPELOCK_INDEX_DIGEST=digest["pipelock"] if pipelock_digest is None else pipelock_digest,
                            PIPELOCK_INIT_INDEX_DIGEST=digest["pipelock-init"], LICENSE_SERVICE_INDEX_DIGEST=digest["pipelock-license-service"])
@@ -1396,7 +1397,8 @@ class TestReleaseArtifacts(unittest.TestCase):
         self.assertEqual((code, latest, len(copies)), (0, list(digest.values()), 2))
         self.assertEqual(move(tags=("v9.9.9", "v9.10.0"))[:2], (0, old))   # an older patch
         self.assertEqual(move(tag="v9.9.9-rc.1")[:2], (0, old))
-        for kw in ({"public": "false"}, {"public": "missing"}, {"tags": None}, {"version_ok": False},
+        for kw in ({"public": "v9.9.9 true false"}, {"public": "v9.9.9 false true"}, {"public": "v9.9.8 false false"}, {"public": "missing"},
+                   {"release_id": ""}, {"release_id": "tags/v9.9.9"}, {"tags": None}, {"version_ok": False},
                    {"image_namespace": ""}, {"image_namespace": "ghcr.io/Bad/Path"}, {"pipelock_digest": ""}):
             code, latest, _, output = move(**kw)
             self.assertNotEqual(code, 0, kw)
@@ -1587,7 +1589,7 @@ esac
             log = (work / "log").read_text() if (work / "log").exists() else ""
             # The pointers wait for this output, so it exists exactly when the step succeeded.
             output = (work / "output").read_text() if (work / "output").exists() else ""
-            self.assertEqual(output, "published=true\n" if result.returncode == 0 else "")
+            self.assertEqual(output, f"published=true\nrelease_id={release_id}\n" if result.returncode == 0 else "")
             return result.returncode, log
 
         # A malformed ID, or an ID whose release is another tag's, stops the step
