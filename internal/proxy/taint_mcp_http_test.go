@@ -995,6 +995,26 @@ func TestMCPHTTPReadableUnrecognizedAfterOrdinaryRead(t *testing.T) {
 			}
 		})
 	}
+	// An unrecognized tool keeps the protected-path hold on what it targets.
+	for name, args := range map[string]string{
+		"one_target":            `{"path":".github/workflows/ci.yml","id":"1"}`,
+		"absolute_target":       `{"path":"/srv/repo/.github/workflows/ci.yml"}`,
+		"protected_among_other": `{"paths":["docs/readme.md",".github/workflows/ci.yml"]}`,
+		"nested_target":         `{"change":{"file_path":".github/workflows/ci.yml"}}`,
+	} {
+		t.Run("refused/protected_"+name, func(t *testing.T) {
+			body := `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"vendor_frobnicate","arguments":` + args + `}}`
+			if got := decide(t, base, session.TaintExternalUntrusted, http.MethodPost, body, nil); got.Result.Decision != session.PolicyAsk || got.Sensitivity != session.SensitivityProtected {
+				t.Fatalf("decision=%s (%s) sensitivity=%s, want a protected hold", got.Result.Decision, got.Result.Reason, got.Sensitivity)
+			}
+		})
+	}
+	t.Run("allowed/unprotected_target", func(t *testing.T) {
+		body := `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"vendor_frobnicate","arguments":{"path":"docs/readme.md"}}}`
+		if got := decide(t, base, session.TaintExternalUntrusted, http.MethodPost, body, nil); got.Result.Decision != session.PolicyAllow {
+			t.Fatalf("decision=%s (%s), want allow", got.Result.Decision, got.Result.Reason)
+		}
+	})
 	t.Run("refused/other_method_with_body", func(t *testing.T) {
 		if got := decide(t, base, session.TaintExternalUntrusted, http.MethodPut, unknownTool, nil); got.Result.Decision == session.PolicyAllow {
 			t.Fatalf("decision=%s (%s), want refusal", got.Result.Decision, got.Result.Reason)
