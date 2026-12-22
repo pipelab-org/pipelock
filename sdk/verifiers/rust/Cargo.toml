@@ -1,6 +1,6 @@
 [package]
 name = "pipelock-verifier-rs"
-version = "0.6.23"
+version = "0.6.24"
 edition = "2021"
 rust-version = "1.95"
 license = "Apache-2.0"
@@ -25,7 +25,7 @@ base64 = "=0.23.1"
 data-encoding = "=2.11.1"
 curve25519-dalek = { version = "=5.1.0", default-features = false }
 ed25519-dalek = { version = "=3.0.0", default-features = false, features = ["alloc", "zeroize"] }
-getrandom = "=0.4.3"
+getrandom = "=0.4.4"
 hex = "=0.4.3"
 html-escape = "=0.3.1"
 hmac = "=0.12.1"
